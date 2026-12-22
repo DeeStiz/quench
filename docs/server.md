@@ -19,7 +19,8 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `--host`, `--port` | 127.0.0.1, 8090 | Listening address |
+| `--host`, `--port` | 127.0.0.1, 8090 | Listening address. Read [who can use the server](#who-can-use-the-server) before opening it to other computers |
+| `--allow-origin ORIGIN` | none | Let web pages of this origin, such as `http://localhost:3000`, use the server, and answer requests addressed to its host name. Repeat it for up to 16 |
 | `--model-name` | model folder name | Primary model ID in `/v1/models` |
 | `--models-dir DIR` | off | [Discover additional chat checkpoints](server-api.md#discover-chat-checkpoints-on-disk) on demand |
 | `--alt-model [NAME=]MODEL` | none | Register up to 15 additional checkpoints, one flag per checkpoint |
@@ -131,7 +132,7 @@ build/quench-server gemma-4-26b-a4b-it-4bit --plan --plan-memory-gib 24 --plan-g
 
 ### Sampling
 
-A request's own `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `repetition_penalty` and `seed` win over the server's options, which win over the family's defaults in [`src/provider_policy.c`](../src/provider_policy.c). Temperature 0 is greedy.
+A request's own `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `repetition_penalty` and `seed` win over the server's options, which win over the family's defaults in [`src/provider_policy.c`](../src/provider_policy.c). Temperature 0 is greedy, and so is a request's `top_p` of 0.
 
 #### Repetition penalty
 
@@ -182,6 +183,24 @@ In [the catalog implementation](../src/server_main.c) and [provider policy table
 
 > Companion documents: [chat & adapter API](server-api.md) · [embeddings, image input and Qwen4 limits](server-lanes.md).
 
+## Who can use the server
+
+By default only programs on this Mac can connect, and they need no key. `--host` opens the server to other computers. Set `--api-key` when you use it. Requests travel unencrypted, so on a network you do not trust, put a tunnel or a TLS proxy in front.
+
+**Web pages** get HTTP 403. A browser sends a page's requests from your Mac, so any site you visit could otherwise use your models and read the replies. To use a web app, allow its origin, which is its address up to the port:
+
+```sh
+build/quench-server "$MODEL" --allow-origin http://localhost:3000
+```
+
+The log names the origin of a page it refuses. Some desktop apps are web pages inside and send one too, such as `app://obsidian.md`. A page opened straight from a file has no origin to allow, so serve it from a local address.
+
+**Host names** work the same way, because a hostile site can point its own name at your Mac. The server answers requests addressed to `localhost`, a loopback address or the `--host` address, and with `--host 0.0.0.0` also to the address the client connected to. Any other name gets HTTP 403 until you allow it with `--allow-origin http://NAME:PORT`. Examples are `host.docker.internal` from a container, a `.local` name, a name or address that Tailscale forwards, and the public name of a tunnel.
+
+Tools that are not web pages, such as OpenCode, Codex, Claude Code and curl, send no `Origin` header and need nothing. The rules are in [`src/server_access.h`](../src/server_access.h), and [SECURITY.md](../SECURITY.md) lists what else the server exposes.
+
+The server checks the page, the host name and the key before it reads a request's body. A request has 60 seconds to arrive, plus one for every 16 KiB of it, and gets HTTP 408 when it falls behind.
+
 ## Request queue
 
 Chat completions and `POST /v1/models/load` share one engine, so they run one at a time. A request that arrives while another holds the engine waits in a queue ([`src/server_queue.c`](../src/server_queue.c)). By default a request that finds the engine free does not wait and is handled exactly as before the queue existed, with the same tokens, sampling, caches and response.
@@ -205,7 +224,7 @@ Chat completions and `POST /v1/models/load` share one engine, so they run one at
 - **Keep-alive.** Off by default. With `--queue-keepalive S`, a request with `"stream": true` that has waited S seconds gets the event-stream head and a `: queued N` comment, and another comment every S seconds, where N is the number of requests ahead of it. The 200 status is then already sent, so a later `queue_timeout` arrives as a `data: {"error": ...}` event, as a failure during generation does, and not as HTTP 503. Clients that act on the HTTP status should leave the option off. A full queue is still refused with HTTP 429, and ordinary requests never get early bytes.
 - **Model switches.** A queued request for another registered model switches the engine when its turn comes. Clients that alternate between two models therefore pay a model load on each turn. A request that names no registered model uses the model that is active when it runs.
 - **Other endpoints.** Health, catalog, queue and progress requests never wait here, nor do chat requests refused as malformed. Image, voice, video and `/v1/systemone` requests use the [lane coordinator](../src/server_lanes.c) as before. One that needs the GPU room held by the chat model waits for the running generation and normally takes the device before the next queued chat request, which then reloads its model.
-- **Threads.** Each connection has its own thread, up to the queue depth plus 64. Beyond that, the accepting threads (`--parallel`) serve connections themselves and further connections wait in the listen backlog, as all connections did before. A waiting request keeps its parsed body in memory.
+- **Threads.** Each connection has its own thread, up to the queue depth plus 64. Past that, a new connection takes the thread of the client that has been silent longest while sending its request, so idle clients cannot shut others out. Only when every thread is answering a request do the accepting threads (`--parallel`) serve connections themselves, and further connections wait in the listen backlog. A waiting request keeps its parsed body in memory.
 
 `GET /v1/quench/queue` reports the queue. It takes only the queue's own lock.
 
@@ -303,6 +322,8 @@ Start with the tokenizer, chat and loop checks. Reuse, parking, sampling, scratc
 | `make server-queue-test` | CPU checks of the [request queue](#request-queue) (`src/server_queue.c`): arrival order within a client, turns across clients, the predicted position against service over 4,000 random steps each with and without background requests, no starvation under a burst, depth and wait limits, cancellation, client identity, and threads passing through the gate (also in `make portable-test`) |
 | `make mistral5-server-test PYTHON=...` | The Mistral 5 chat path through the real HTTP code with no weights and no GPU (`build/quench-server-stub`, NemoChonk's `params.json` and `tekken.json`): rendered prompts against mistral-common 2.0.0rc1 for system, two turns, every effort name and tools; refusals; parsed reasoning, content and tool calls, streamed and not; stops; switching and the prefix reuse flag. `PYTHON` needs mistral-common |
 | `quench-build gpu --consumers-paused -- build/venv/bin/python -I tests/nemochonk_server_test.py [--tts DIR]` | A private server with the primary and NemoChonk: chat, streaming, cached second turn, a tool round trip, a seeded retry, Qwen3-TTS's 503 beside it, switching back and `/health` |
+| `make server-access-test server-http-test server-paths-test chat-utf8-test` | [Who can use the server](#who-can-use-the-server) (Host and Origin rules), request deadlines, connection threads, lane library lookup and model output that is not UTF-8 (also in `make portable-test`) |
+| `make server-security-http-test` | The same through the real HTTP path with no model and no GPU: web pages and host names, a wrong key with a large body, 100 silent clients, invalid output and a downloaded folder with libraries of its own |
 | `make server-queue-http-test` | The queue through the real HTTP path with no model and no GPU: `build/quench-server-stub` is `src/server_main.c` over a scripted engine. Checks unchanged single-client replies, order of service, health and status during a generation, a queued model load, 429 and 503 with `Retry-After`, a queued client that leaves or only closes its write side, keep-alive comments and Glimmer-only OpenCode priority |
 | `python3.15 tools/bench_fairness.py MODE --url URL --model ID` | Against an isolated server: `replies` records a fixed set of replies to compare between builds, `fairness` times a short request behind another client's burst and `/health` meanwhile, `limits` fills the queue |
 | `make server-lanes-test` | CPU concurrency tests for `src/server_lanes.c` & `src/server_media.c`: simultaneous within-budget overlap, 3-lane video eviction, solo oversize admission, keep-warm locking, base64 codec, multipart WAV parsing, and CoreGraphics I2V image normalization |

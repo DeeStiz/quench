@@ -49,6 +49,8 @@ This is the only list of open work. When an item ships or is dropped, delete it 
 - **ACE-Music.** Compare longer tracks on the [real weights](ace-music.md#validation-levels) with upstream, and listen for what each optional precision mode changes.
 - **New formats and families.** Dense GQA (`qwen3`, `llama`), mixed-bit MLX affine and GGUF conversion come first, then `gpt_oss` 20B and Laya. The [specifications](roadmap-models.md) list what each one needs.
 - **Import from the Hub.** Inspect a checkpoint before downloading it, quote its disk and memory cost, and convert weights that can't be used as they are ([plan](runtime.md#import-and-planning-goals)).
+- **Server privacy.** Keep a video request's prompt out of the process list and its pictures out of `/tmp` ([what the server exposes](../SECURITY.md#what-the-server-exposes)).
+- **Started through `PATH`.** `quench-generate` and `quench-decision` look for `stages.metallib` beside the name they were called by. `quench-server` now looks beside the program itself.
 
 ### Speed
 

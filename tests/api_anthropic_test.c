@@ -105,6 +105,44 @@ static void test_request_translation(void) {
   assert(!strcmp(json_string_value(json_object_get(u2, "role")), "user"));
   json_decref(out);
 
+  // What the reply must look like is passed on in OpenAI's words.
+  static const struct {
+    const char *said, *field, *passed;
+  } forms[] = {
+      {"\"tool_choice\":{\"type\":\"any\"}", "tool_choice", "\"required\""},
+      {"\"tool_choice\":{\"type\":\"tool\",\"name\":\"a\"}", "tool_choice",
+       "{\"function\":{\"name\":\"a\"},\"type\":\"function\"}"},
+      {"\"tool_choice\":{\"type\":\"auto\",\"disable_parallel_tool_use\":true}",
+       "parallel_tool_calls", "false"},
+      {"\"output_config\":{\"effort\":\"low\"}", "response_format", NULL},
+      {"\"output_config\":{\"format\":{\"type\":\"json_schema\",\"schema\":{\"type\":\"object\"}}}",
+       "response_format",
+       "{\"json_schema\":{\"name\":\"output\",\"schema\":{\"type\":\"object\"}},\"type\":\"json_schema\"}"},
+      {"\"tools\":[{\"name\":\"a\",\"strict\":true,\"input_schema\":{}}]", "tools",
+       "[{\"function\":{\"name\":\"a\",\"parameters\":{},\"strict\":true},\"type\":\"function\"}]"},
+      {"\"output_config\":{\"format\":{\"type\":\"text\"}}", NULL, NULL}, // refused
+  };
+  for (size_t i = 0; i < sizeof forms / sizeof *forms; ++i) {
+    char text[384];
+    snprintf(text, sizeof text,
+             "{\"max_tokens\":1,\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],%s}",
+             forms[i].said);
+    json_t *in = json_loads(text, 0, NULL), *made = NULL;
+    assert(in);
+    int status = qa_to_openai_request(in, &made, err, sizeof err);
+    json_decref(in);
+    if (!forms[i].field) {
+      assert(status && strstr(err, "output_config.format"));
+      continue;
+    }
+    assert(!status);
+    char *passed = json_dumps(json_object_get(made, forms[i].field),
+                              JSON_ENCODE_ANY | JSON_SORT_KEYS | JSON_COMPACT);
+    assert(forms[i].passed ? passed && !strcmp(passed, forms[i].passed) : !passed);
+    free(passed);
+    json_decref(made);
+  }
+
   // tool_choice "none" and thinking disabled.
   in = json_loads("{\"max_tokens\":8,\"thinking\":{\"type\":\"disabled\"},"
                   "\"tool_choice\":{\"type\":\"none\"},"
@@ -168,6 +206,11 @@ static void test_response_and_errors(void) {
   assert(!strcmp(json_string_value(json_object_get(e, "type")), "error"));
   assert(!strcmp(json_string_value(json_object_get(json_object_get(e, "error"), "type")),
                  "overloaded_error"));
+  json_decref(e);
+  // A page or host name the server refuses.
+  e = qa_error_json(403, "invalid_request_error", "refused");
+  assert(!strcmp(json_string_value(json_object_get(json_object_get(e, "error"), "type")),
+                 "permission_error"));
   json_decref(e);
 }
 
