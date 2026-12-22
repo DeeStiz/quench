@@ -12,9 +12,15 @@ build/int8_prefill_gpu_test: $(OBJ)/tests/int8_prefill_gpu_test.o $(OBJ)/src/int
     $(OBJ)/src/decode_graph.o $(OBJ)/src/stage_device.o $(STAGE_HARDWARE)
 	$(CC) $(LDFLAGS) -fobjc-arc $^ $(APPLE_LIBS) -o $@
 
-.PHONY: int8-prefill-gpu-test
+.PHONY: int8-prefill-gpu-test int8-prefill-engine-test
 int8-prefill-gpu-test: build/int8_prefill_gpu_test build/stages.metallib
 	sh tests/qwen35_gpu_guard.sh build/int8_prefill_gpu_test build/stages.metallib
+
+# GPU, with a Muse Glimmer checkpoint: every fallback, forced, and what the
+# generator, the server's log and /v1/models say about it.
+int8-prefill-engine-test: build/quench-generate build/quench-server build/tokenizer_cli \
+    build/stages.metallib
+	$(PYTHON) tests/int8_prefill_engine_test.py "$(MUSE_GLIMMER_MODEL)"
 
 .PHONY: int8-prefill-test logit-score-test bench-prefill-test
 int8-prefill-test: build/int8_prefill_test
