@@ -291,7 +291,6 @@ VERSION
 src/version.h
 mk/release.mk
 tests/version_test.py
-README.md
 CHANGELOG.md
 packaging/homebrew/quench.rb.in
 packaging/release-notes.md.in

@@ -27,8 +27,8 @@ Each row compares the code just before a change with the code just after it, on 
 | --- | --- | ---: | ---: |
 | Qwen3.8 27B 4-bit | First token after a 4,309-token prompt | 36.44 s | 7.81 s |
 | Qwen3.5 4B 4-bit | First token after a 3,000-token prompt | 3.86 s | 0.85 s |
-| Qwen3.8 27B 4-bit | Writing code, 128 tokens, no draft | 19.8 tokens/s | 27.4 tokens/s |
-| Gemma 4 26B-A4B 4-bit | Writing code, 128 tokens, no draft | 97.2 tokens/s | 108.3 tokens/s |
+| Qwen3.8 27B 4-bit | Writing 128 tokens of code after a one-line prompt | 19.8 tokens/s | 27.4 tokens/s |
+| Gemma 4 26B-A4B 4-bit | Writing 128 tokens of code after a one-line prompt | 97.2 tokens/s | 108.3 tokens/s |
 | Muse Glimmer 1.5 30B with DFlash-2 | Writing a file with a tool | 72 tokens/s | 134 tokens/s |
 | Muse Glimmer 1.5 30B with DFlash-2 | Writing an essay | 43.2 tokens/s | 44.5 tokens/s |
 

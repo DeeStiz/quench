@@ -1,6 +1,6 @@
 # The quench command
 
-`build/quench` lists, runs and serves the models you have. `quench --help` shows the commands, and each takes `--help`.
+`quench` lists, runs and serves the models you have. `quench --help` shows the commands, and each takes `--help`. If you [built it from source](../README.md#build-from-source), it is `build/quench`.
 
 | Command | What it does |
 | --- | --- |
@@ -19,9 +19,9 @@
 ## Chat from the terminal
 
 ```sh
-build/quench run Qwen3.5-4B-4bit "Why is the sky blue?"
-build/quench run Qwen3.5-4B-4bit                          # a chat; /new starts over, /exit leaves
-git diff | build/quench run Qwen3.5-4B-4bit --system "Write a commit message for this diff."
+quench run Qwen3.5-4B-4bit "Why is the sky blue?"
+quench run Qwen3.5-4B-4bit                          # a chat; /new starts over, /exit leaves
+git diff | quench run Qwen3.5-4B-4bit --system "Write a commit message for this diff."
 ```
 
 If a Quench server on port 8090 has the model, `run` uses it. If a server is there without the model, `run` stops and lists what it has, because two engines rarely fit on one GPU. Otherwise `run` starts a private server on a free port and stops it when it ends, so each run loads the model again. Keep `quench serve` running to avoid that.
