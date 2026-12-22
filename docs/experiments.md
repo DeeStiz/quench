@@ -333,7 +333,7 @@ A small interpreter in C (`src/jinja_*.c`) runs the `chat_template` of a checkpo
 | --- | --- |
 | 24 installed checkpoints, 19 requests with three settings each | Same text and token IDs, or refused by both. One difference is intended: a control token's name typed in a message stays text. DeepSeek's template has no place for tools. The reference drops them, Quench refuses the request. |
 | 25 templates from 37 checkpoints, 920 random conversations each | Same text, or refused by both. |
-| About 12,000 random templates and 1,200 damaged copies of real ones | Same text, or refused by name and line. |
+| 20,000 random templates and 1,200 damaged copies of real ones | Same text, or refused by name and line. An iterator can't be used again after a loop or filter took part of it, because Python's result depends on how far it got. |
 | Upper and lower case of every Unicode character | Same as Python 3.15. The C library on macOS got 220 of them wrong, `Ύ` among them, so the interpreter has its own table. |
 | Templates written to hang or to fill memory | Each ended within 7 s in a build with sanitizers, using at most 330 MiB. |
 | Speed on an x86 Linux worker | 82 messages take 0.3–2.7 ms. 4,002 messages (2.4 MB) take up to 70 ms, except on Gemma 4 (0.36 s) and gpt-oss (0.54 s). |
@@ -358,6 +358,22 @@ The renderers in `src/chat_<family>.c` were then compared with the templates on 
 Dust isn't listed because its renderer has a fixed prompt of its own. The random conversations are full of blanks, stray tags and odd schemas, so these shares don't describe ordinary use. Gemma's renderer also refused 331 conversations that its template accepts. One cause matters in practice: a tool parameter with `anyOf`, `$ref`, a list of types or no type fails the whole request.
 
 **Decision.** New families use the template, and existing renderers stay. The agreed rule replaces one only when both give the same prompts for every installed model. Ornith and Gemma 4 can't meet that rule, because their renderers are the side that is wrong or refuses. Making an exception for those two is proposed, not decided. The Qwen4 oQ builds and NemoChonk come without a template, so they keep their renderers.
+
+## December 22, 2026: speech recognition for clips over 30 s
+
+The server accepted recordings up to 120 s, but Qwen3-ASR takes 30 s, so anything in between failed. It now [cuts them at pauses](speech.md#how-long-recordings-are-transcribed). Supertonic 2 spoke a 215-word story, and the voice library built from this change transcribed it on the 48 GiB M5 Max CPU. Each clip ran once in its own process, the story twice with the same text.
+
+| Recording | Wrong words | Time | Peak memory |
+| --- | --- | ---: | ---: |
+| Story, 79.2 s | none | 7.8 and 8.6 s | 4.2 GiB |
+| Every pause cut to 30 ms, 58.7 s | none (one "grey" for "gray") | 7.3 s | 4.2 GiB |
+| Noise 20 dB below the speech, 79.2 s | none (one "harbour" for "harbor") | 8.0 s | 3.9 GiB |
+| Story and the start of a repeat, 119.5 s | one "of" too many, and one "harbour" | 11.4 s | 3.9 GiB |
+| Digital silence, 40 s | "The. The.", one made-up word for each part | 1.7 s | 1.6 GiB |
+
+The library from before the change refused the 79.2 s story. This is one synthetic voice reading clear sentences, so it says nothing about accents, several speakers or real rooms.
+
+**Not compared: the whole recording in one pass.** The trial raised the recognizer's limits to 2,048 rows, 1,024 tokens and 120 s, but the audio features have a 30 s limit of their own (`FISH_MAX_SECONDS`), so it was refused before decoding. One pass would also copy a longer attention cache for every token.
 
 ## December 21, 2026: ideas from Strata 0.2.37
 

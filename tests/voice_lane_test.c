@@ -247,6 +247,53 @@ static void qwen3_tts_checks(void *h) {
   puts("voice_lane_test: Qwen3-TTS lane checks passed (no GPU)");
 }
 
+// Longer than the recognizer takes at once, so the lane has to cut it. One word
+// from every sentence has to come back, in order.
+static void long_clip_check(const qv_voice_lane_api *api, qv_tts *tts, qv_asr *asr) {
+  static const char *const story =
+      "The harbor was quiet when Maria opened the old workshop. "
+      "Dust lay on every bench, and the morning light came through one broken window. "
+      "She had promised her brother that the wooden boat would float again before summer. "
+      "First she swept the floor and carried the rotten planks outside. "
+      "Then she drew a careful plan on the back of a letter. "
+      "The baker across the street brought warm bread and asked about the color of the sails. "
+      "Blue, she told him, because her grandfather had always sailed under blue. "
+      "By noon the rain had started, and water dripped from the roof into a row of tin buckets. "
+      "A gray cat slept beside the stove and ignored the noise. "
+      "Maria measured each board twice and cut it once, just as she had been taught. "
+      "In the evening her brother arrived with a lantern and a box of copper nails. "
+      "They worked without talking until the church bell rang at midnight. "
+      "A week later the hull was tight, and the whole street came to watch the launch. "
+      "The boat slid down the stones, rocked once, and settled gently on the water. "
+      "Nobody cheered at first, because everyone was holding their breath. "
+      "Then the baker laughed, the bell rang again, and the little blue sail filled with wind.";
+  static const char *const words[] = {
+      "harbor",  "dust",  "promised", "planks",  "letter",   "bread",  "grandfather", "buckets",
+      "stove",   "twice", "lantern",  "midnight", "launch",  "settled", "breath",     "wind"};
+  char err[256] = {0};
+  qv_tts_result speech = {0};
+  qv_asr_result heard = {0};
+  if (api->tts_synthesize_wav(tts, story, &speech, err, sizeof err) ||
+      api->asr_transcribe_wav(asr, speech.wav_data, speech.wav_len, &heard, err, sizeof err)) {
+    fprintf(stderr, "long clip failed: %s\n", err);
+    exit(1);
+  }
+  printf("voice_lane_test: %.2fs clip -> ASR in %.2fs: \"%s\"\n", heard.audio_s, heard.total_s,
+         heard.text);
+  assert(heard.audio_s > 30);
+  char low[8192];
+  lower_str(heard.text, low, sizeof low);
+  const char *at = low;
+  for (size_t i = 0; i < sizeof words / sizeof *words; i++) {
+    at = strstr(at, words[i]);
+    if (!at)
+      fprintf(stderr, "missing or out of order: %s\n", words[i]);
+    assert(at);
+  }
+  api->asr_result_free(&heard);
+  api->tts_result_free(&speech);
+}
+
 int main(int argc, char **argv) {
   void *h = dlopen("build/quench_voice_lane.dylib", RTLD_NOW | RTLD_LOCAL);
   if (!h) {
@@ -318,6 +365,7 @@ int main(int argc, char **argv) {
 
     api.asr_result_free(&ares);
     api.tts_result_free(&tres);
+    long_clip_check(&api, tts, asr);
     api.asr_close(asr);
     api.tts_close(tts);
   } else {
