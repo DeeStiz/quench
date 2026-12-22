@@ -167,11 +167,12 @@ kernel void ple_save_conv(device const bfloat *normed, device bfloat *state,
 // (0..255) integer code is bit-exact in BF16 (8-bit significand), so feeding
 // raw integer codes into NAX per affine group and applying s*grp + b*xsum once
 // per group eliminates both inner-loop dequant FMAs and BF16 weight rounding.
-template <uint BITS>
+// The same holds for 5 and 6-bit codes. TABLE is the scales' and biases' type.
+template <uint BITS, typename TABLE = FileBF16>
 kernel void affine_short_nax_fast(device const bfloat *x,
                                   device const FileWord *codes,
-                                  device const FileBF16 *scales,
-                                  device const FileBF16 *biases,
+                                  device const TABLE *scales,
+                                  device const TABLE *biases,
                                   device bfloat *out,
                                   constant uint *p [[buffer(15)]],
                                   uint3 group [[threadgroup_position_in_grid]],
@@ -228,6 +229,18 @@ kernel void affine_short_nax_fast(device const bfloat *x,
             right[8u * t + 4u * r + 1u] = bfloat(float((w >> 8) & 255u));
             right[8u * t + 4u * r + 2u] = bfloat(float((w >> 16) & 255u));
             right[8u * t + 4u * r + 3u] = bfloat(float(w >> 24));
+          } else if (BITS != 4) {
+            // Eight codes take BITS bytes. Either half lies within three of
+            // them, the second starting mid-byte when BITS is odd.
+            uint half_block = (elem >> 2) & 1u;
+            packed_uchar3 b = *(device const packed_uchar3 *)(
+                (device const uchar *)codes + (elem >> 3) * BITS + half_block * (BITS / 2));
+            uint w = uint(b[0]) | uint(b[1]) << 8 | uint(b[2]) << 16;
+            w >>= half_block * (BITS % 2) * 4u;
+            constexpr uint MASK = (1u << BITS) - 1u;
+#pragma clang loop unroll(full)
+            for (uint c = 0; c < 4u; ++c)
+              right[8u * t + 4u * r + c] = bfloat(float((w >> (BITS * c)) & MASK));
           } else {
             uint w = uint(codes[elem >> 3]) >> ((elem & 4u) << 2);
             right[8u * t + 4u * r + 0u] = bfloat(float(w & 15u));
@@ -275,11 +288,16 @@ kernel void affine_short_nax_fast(device const bfloat *x,
     }
   }
 }
-template [[host_name("affine_short_nax_fast_q4")]] kernel void
-affine_short_nax_fast<4>(device const bfloat *, device const FileWord *,
-                         device const FileBF16 *, device const FileBF16 *,
-                         device bfloat *, constant uint *, uint3, uint, uint);
-template [[host_name("affine_short_nax_fast_q8")]] kernel void
-affine_short_nax_fast<8>(device const bfloat *, device const FileWord *,
-                         device const FileBF16 *, device const FileBF16 *,
-                         device bfloat *, constant uint *, uint3, uint, uint);
+#define AFFINE_SHORT(NAME, BITS, TABLE)                                          \
+  template [[host_name(NAME)]] kernel void affine_short_nax_fast<BITS, TABLE>(    \
+      device const bfloat *, device const FileWord *, device const TABLE *,      \
+      device const TABLE *, device bfloat *, constant uint *, uint3, uint, uint);
+AFFINE_SHORT("affine_short_nax_fast_q4", 4, FileBF16)
+AFFINE_SHORT("affine_short_nax_fast_q5", 5, FileBF16)
+AFFINE_SHORT("affine_short_nax_fast_q6", 6, FileBF16)
+AFFINE_SHORT("affine_short_nax_fast_q8", 8, FileBF16)
+AFFINE_SHORT("affine_short_nax_fast_q4_f16", 4, FileF16)
+AFFINE_SHORT("affine_short_nax_fast_q5_f16", 5, FileF16)
+AFFINE_SHORT("affine_short_nax_fast_q6_f16", 6, FileF16)
+AFFINE_SHORT("affine_short_nax_fast_q8_f16", 8, FileF16)
+#undef AFFINE_SHORT

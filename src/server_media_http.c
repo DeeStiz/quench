@@ -12,7 +12,7 @@ static int parse_size_str(const char *s, int min_v, int max_v, int mult, int *w,
                           int *h) {
   if (!s || !*s)
     return -1;
-  char *x = strchr(s, 'x');
+  const char *x = strchr(s, 'x');
   if (!x)
     x = strchr(s, 'X');
   if (!x || x == s || !x[1])

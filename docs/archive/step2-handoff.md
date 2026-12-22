@@ -68,11 +68,11 @@ With local inference consumers paused, run this focused comparison while iterati
 "$PY" -u "$ISOLATE" "$PINNED" "$PY" -u tools/record_run.py "$ARCHIVE/step2" gate projection-full "$MODEL" "$RUN"
 ```
 
-Check `outcome.json` for completion, then `full_fixture_coverage`, `parity_passed` and `gate_status` in `results.json`. A focused replay covers only its named cases. Retain failed and slower candidates. Regenerate the two repo histories from the complete local archive after each benchmark session.
+Check `outcome.json` for completion, then `full_fixture_coverage`, `parity_passed` and `gate_status` in `results.json`. A focused replay covers only its named cases. Retain failed and slower candidates. Regenerate the two repo histories from the complete local archive after each benchmark session. Runs recorded before the December 21, 2026 history rewrite name commits that are no longer public, so set `COMMIT_MAP` to a file with the old and new commit on each line. The export stops if it finds a Quench commit outside the checked-out history.
 
 ```zsh
-"$PY" tools/benchmark_history.py "$ARCHIVE" > benchmarks/speed-history.csv
-"$PY" tools/benchmark_history.py "$ARCHIVE" --samples > benchmarks/trials.csv
+"$PY" tools/benchmark_history.py "$ARCHIVE" --commit-map "$COMMIT_MAP" > benchmarks/speed-history.csv
+"$PY" tools/benchmark_history.py "$ARCHIVE" --commit-map "$COMMIT_MAP" --samples > benchmarks/trials.csv
 ```
 
 ## Evidence to carry forward

@@ -59,20 +59,21 @@ inline void multiply_accumulate(thread F8 &c0, thread F8 &c1, B8 a, B8 b0,
 
 // Code i of 32 packed in BITS words, before masking.
 template <uint BITS> inline uint code(thread const uint *raw, uint i) {
-  if constexpr (BITS == 6) {
-    uint bit = 6 * i, word = bit / 32, shift = bit % 32;
+  if constexpr (32 % BITS) {
+    uint bit = BITS * i, word = bit / 32, shift = bit % 32;
     uint low = raw[word] >> shift;
-    return shift > 26 ? low | (raw[word + 1] << (32 - shift)) : low;
+    return shift + BITS > 32 ? low | (raw[word + 1] << (32 - shift)) : low;
   } else {
     constexpr uint PER = 32 / BITS;
     return raw[i / PER] >> (BITS * (i % PER));
   }
 }
 
-template <uint BITS, uint ROWS>
+// TABLE is the type of the scales and biases.
+template <uint BITS, uint ROWS, typename TABLE>
 inline void staged_accumulate(device const B *x, device const FileWord *codes,
-                              device const FileBF16 *scales,
-                              device const FileBF16 *biases,
+                              device const TABLE *scales,
+                              device const TABLE *biases,
                               uint k, uint n, uint group, uint begin, uint end,
                               uint row, uint col, uint limit, uint expert,
                               threadgroup B *weights, uint sg, uint lane,
@@ -80,8 +81,8 @@ inline void staged_accumulate(device const B *x, device const FileWord *codes,
                               uint block_stride = 16,
                               uint last_row = 0xffffffffu) {
   // Each thread dequantizes 32 values of one output channel: BITS words,
-  // which start on a word for 4, 6 and 8 bits. Six-bit codes form a
-  // little-endian bit stream (MLX packs four in three bytes).
+  // which start on a word at every width. Five and six-bit codes form a
+  // little-endian bit stream (MLX packs eight in five or six bytes).
   constexpr uint WORDS = BITS, MASK = (1u << BITS) - 1;
   // Tile channel c reads output channel col + c % 16 + c / 16 * block_stride
   // (contiguous for the default stride of 16).
@@ -278,19 +279,22 @@ STAGED_KERNEL(affine_staged_q8_rows128, 8, 128)
 
 // The same tiles over exactly m rows: loads of a tail fragment repeat the
 // last real row and only real rows are stored, so x and y need no 16-row
-// padding. Row r goes to y + r * y_row + y_col. With GLU, y is
+// padding. Row r goes to y + r * y_row + y_col. With an ACTIVATION, y is
 // silu(gate) * up from two matrices that share x.
 // p: k (% 64), n (% 64), m, power-of-two affine group size (>= 32), y_row,
 // y_col. Grid (n / 64, (m + 63) / 64), width 128.
-template <uint BITS, bool GLU = false>
+constant uint LINEAR = 0;
+constant uint GLU_BF16 = 1; // MLX's sigmoid, rounded to BF16 at each step
+constant uint GLU_FP32 = 2; // an FP32 sigmoid, as mg15_swiglu computes it
+template <uint BITS, uint ACTIVATION, typename TABLE>
 inline void staged_rows(device const B *x, device const FileWord *codes,
-                        device const FileBF16 *scales,
-                        device const FileBF16 *biases, device B *y,
+                        device const TABLE *scales,
+                        device const TABLE *biases, device B *y,
                         constant uint *p, threadgroup B *weights, uint3 g,
                         uint sg, uint lane,
                         device const FileWord *up_codes = nullptr,
-                        device const FileBF16 *up_scales = nullptr,
-                        device const FileBF16 *up_biases = nullptr) {
+                        device const TABLE *up_scales = nullptr,
+                        device const TABLE *up_biases = nullptr) {
   uint k = p[0], n = p[1], m = p[2], group = p[3];
   uint col = g.x * 64, row = g.y * 64, limit = min(64u, m - row);
   F8 acc[4];
@@ -298,7 +302,7 @@ inline void staged_rows(device const B *x, device const FileWord *codes,
                               col, limit, 0, weights, sg, lane, acc, 63, 16,
                               m - 1);
   B8 gate[4];
-  if constexpr (GLU) {
+  if constexpr (ACTIVATION != LINEAR) {
 #pragma clang loop unroll(full)
     for (uint j = 0; j < 4; ++j)
       gate[j] = B8(acc[j]);
@@ -320,46 +324,65 @@ inline void staged_rows(device const B *x, device const FileWord *codes,
 #pragma clang loop unroll(full)
       for (uint c = 0; c < 4; c++) {
         B value = B(acc[j][h * 4 + c]);
-        if constexpr (GLU) {
+        if constexpr (ACTIVATION == GLU_BF16) {
           B a = gate[j][h * 4 + c];
           value = B(a * gate_probability(a)) * value;
+        } else if constexpr (ACTIVATION == GLU_FP32) {
+          float a = float(gate[j][h * 4 + c]);
+          float open = a >= 0.0f ? 1.0f / (1.0f + exp(-a)) : exp(a) / (1.0f + exp(a));
+          value = B(float(B(a * open)) * float(value));
         }
         out[j * 16 + c] = value;
       }
   }
 }
 
-#define STAGED_ROWS_KERNEL(NAME, BITS)                                         \
+#define STAGED_ROWS_KERNEL(NAME, BITS, TABLE)                                  \
   kernel void NAME(device const B *x, device const FileWord *codes,            \
-                   device const FileBF16 *scales,                              \
-                   device const FileBF16 *biases, device B *y,                 \
+                   device const TABLE *scales,                                 \
+                   device const TABLE *biases, device B *y,                    \
                    constant uint *p [[buffer(15)]],                            \
                    uint3 g [[threadgroup_position_in_grid]],                   \
                    uint sg [[simdgroup_index_in_threadgroup]],                 \
                    uint lane [[thread_index_in_simdgroup]]) {                  \
     threadgroup B weights[2 * TILE];                                           \
-    staged_rows<BITS>(x, codes, scales, biases, y, p, weights, g, sg, lane);   \
+    staged_rows<BITS, LINEAR>(x, codes, scales, biases, y, p, weights, g, sg,  \
+                              lane);                                           \
   }
-STAGED_ROWS_KERNEL(affine_staged_rows_q4, 4)
-STAGED_ROWS_KERNEL(affine_staged_rows_q8, 8)
+STAGED_ROWS_KERNEL(affine_staged_rows_q4, 4, FileBF16)
+STAGED_ROWS_KERNEL(affine_staged_rows_q5, 5, FileBF16)
+STAGED_ROWS_KERNEL(affine_staged_rows_q6, 6, FileBF16)
+STAGED_ROWS_KERNEL(affine_staged_rows_q8, 8, FileBF16)
+STAGED_ROWS_KERNEL(affine_staged_rows_q4_f16, 4, FileF16)
+STAGED_ROWS_KERNEL(affine_staged_rows_q5_f16, 5, FileF16)
+STAGED_ROWS_KERNEL(affine_staged_rows_q6_f16, 6, FileF16)
+STAGED_ROWS_KERNEL(affine_staged_rows_q8_f16, 8, FileF16)
 
-#define STAGED_ROWS_GLU(NAME, BITS)                                            \
+#define STAGED_ROWS_GLU(NAME, BITS, TABLE, ACTIVATION)                         \
   kernel void NAME(device const B *x, device const FileWord *codes,            \
-                   device const FileBF16 *scales,                              \
-                   device const FileBF16 *biases, device B *y,                 \
+                   device const TABLE *scales,                                 \
+                   device const TABLE *biases, device B *y,                    \
                    device const FileWord *up_codes,                            \
-                   device const FileBF16 *up_scales,                           \
-                   device const FileBF16 *up_biases,                           \
+                   device const TABLE *up_scales,                              \
+                   device const TABLE *up_biases,                              \
                    constant uint *p [[buffer(15)]],                            \
                    uint3 g [[threadgroup_position_in_grid]],                   \
                    uint sg [[simdgroup_index_in_threadgroup]],                 \
                    uint lane [[thread_index_in_simdgroup]]) {                  \
     threadgroup B weights[2 * TILE];                                           \
-    staged_rows<BITS, true>(x, codes, scales, biases, y, p, weights, g, sg,    \
-                            lane, up_codes, up_scales, up_biases);             \
+    staged_rows<BITS, ACTIVATION>(x, codes, scales, biases, y, p, weights, g,  \
+                                  sg, lane, up_codes, up_scales, up_biases);   \
   }
-STAGED_ROWS_GLU(affine_staged_rows_q4_glu, 4)
-STAGED_ROWS_GLU(affine_staged_rows_q8_glu, 8)
+STAGED_ROWS_GLU(affine_staged_rows_q4_glu, 4, FileBF16, GLU_BF16)
+STAGED_ROWS_GLU(affine_staged_rows_q8_glu, 8, FileBF16, GLU_BF16)
+STAGED_ROWS_GLU(affine_staged_rows_q4_swiglu, 4, FileBF16, GLU_FP32)
+STAGED_ROWS_GLU(affine_staged_rows_q5_swiglu, 5, FileBF16, GLU_FP32)
+STAGED_ROWS_GLU(affine_staged_rows_q6_swiglu, 6, FileBF16, GLU_FP32)
+STAGED_ROWS_GLU(affine_staged_rows_q8_swiglu, 8, FileBF16, GLU_FP32)
+STAGED_ROWS_GLU(affine_staged_rows_q4_swiglu_f16, 4, FileF16, GLU_FP32)
+STAGED_ROWS_GLU(affine_staged_rows_q5_swiglu_f16, 5, FileF16, GLU_FP32)
+STAGED_ROWS_GLU(affine_staged_rows_q6_swiglu_f16, 6, FileF16, GLU_FP32)
+STAGED_ROWS_GLU(affine_staged_rows_q8_swiglu_f16, 8, FileF16, GLU_FP32)
 
 // A mixed 64-channel tile uses the same left fragment for 32 QKV and 32 Z
 // channels. The wider QKV projection finishes in ordinary 64-channel tiles.
