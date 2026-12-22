@@ -11,7 +11,8 @@ SERVER_STUB_PARTS = $$(ENGINE_OBJECTS) $(CHAT) $$(DECISION) $$(VISION) \
   $(filter-out $(OBJ)/src/check.o,$(PLAN)) \
   $(addprefix $(OBJ)/src/,api_anthropic.o chat_request.o http_body.o provider_policy.o \
     server_lanes.o server_media.o server_media_http.o server_progress.o server_embed.o \
-    server_http.o server_catalog_http.o server_cli.o server_help.o \
+    server_http.o server_access.o server_connections.o server_paths.o \
+    server_catalog_http.o server_cli.o server_help.o \
     server_plan.o server_queue.o server_catalog.o server_memory.o)
 
 $(OBJ)/tests/server_main_stub.o: src/server_main.c tests/server_stub_engine.h Makefile VERSION | $(OBJ)/tests
@@ -27,6 +28,11 @@ build/quench-server-stub: $(OBJ)/tests/server_main_stub.o $(OBJ)/tests/server_st
 .PHONY: server-queue-http-test
 server-queue-http-test: build/quench-server-stub
 	$(PYTHON) tests/server_queue_http_test.py build/quench-server-stub
+
+# Forms of reply the server cannot promise get a 400 that names the field.
+.PHONY: reply-form-http-test
+reply-form-http-test: build/quench-server-stub
+	$(PYTHON) tests/reply_form_http_test.py build/quench-server-stub
 
 .PHONY: server-catalog-test
 server-catalog-test: build/quench-server-stub

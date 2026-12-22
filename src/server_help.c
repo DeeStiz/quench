@@ -18,6 +18,7 @@ static const help_line k_help[] = {
     {"--model-name NAME", "Name clients use for MODEL (its folder name)"},
     {"--api-key KEY", "Require this key"},
     {"--api-key-file PATH", "Read the key from a file"},
+    {"--allow-origin ORIGIN", "Let this web page use the server; repeatable"},
     {"--plan", "Print the memory plan as JSON and exit"},
     {"--version", "Print the version"},
 
