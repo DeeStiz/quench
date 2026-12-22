@@ -104,7 +104,7 @@ def native():
         (Path(tmp) / "config.json").write_text(json.dumps(config))
         bad = sp.run(["build/quench-generate", tmp, "--ids", "2"], capture_output=True,
                      text=True, timeout=10)
-        want_err = "expected Gemma 4 Unified" if is_unified else "expected Gemma 4 with MLX affine"
+        want_err = f"expected Gemma 4{' Unified' if is_unified else ''} text settings"
         assert bad.returncode and want_err in bad.stderr, bad
     return rows, predictions
 
@@ -390,7 +390,8 @@ def http():
         caps = set(info["quench"]["capabilities"])
         if is_unified:
             assert caps == {"chat","sampling","prefix_reuse","parking","copies",
-                            "tools","image_input","video_input","audio_input"}, caps
+                            "tools","image_input","video_input","audio_input",
+                            "repetition_penalty"}, caps
         else:
             assert {"chat","sampling","prefix_reuse","parking","copies","tools"} <= caps, caps
             assert "audio_input" not in caps and "video_input" not in caps, caps

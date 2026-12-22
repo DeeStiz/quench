@@ -41,6 +41,7 @@ qwen4-layout-test
 qwen4-tokenizer-json-test
 bench-engine-test
 gemma4-config-test
+gemma4-ops-test
 gemma4-park-test
 inkling2-config-test
 inkling2-park-test

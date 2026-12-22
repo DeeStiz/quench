@@ -1,11 +1,12 @@
 # Formats and kernels of MLX affine matrices, shared by model families
 # (src/affine_format.h). stages.metal, ple.metal and staged.metal hold the rest
 # of the kernels.
-ENGINE_SOURCES += src/affine_format.c
+ENGINE_SOURCES += src/affine_format.c src/affine_load.c
 STAGE_AIR += build/affine_rows.air
+# One matrix on the CPU, for programs that do not link the engine.
+AFFINE_LOAD := $(OBJ)/src/affine_load.o $(OBJ)/src/affine_format.o $(OBJ)/src/decode_graph.o
 
-build/affine_format_test: $(OBJ)/tests/affine_format_test.o $(OBJ)/src/affine_format.o \
-    $(OBJ)/src/decode_graph.o Makefile | build
+build/affine_format_test: $(OBJ)/tests/affine_format_test.o $(AFFINE_LOAD) $(OBJ)/src/checkpoint.o Makefile | build
 	$(CC) $(LDFLAGS) $(filter-out Makefile,$^) $(JSON_LIBS) -lm -o $@
 
 .PHONY: affine-format-test

@@ -25,7 +25,6 @@ static const qd_signature k_mg15_sigs[] = {
     {"mg15_draft_conv", 4, BIT(3), 0},
     {"mg15_draft_parts", 4, BIT(3), 0},
     {"mg15_q4_embed", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
-    {"mg15_affine_embed", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"mg15_q4_matvec", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"mg15_q4_matvec_m1", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"mg15_q4_swiglu", 8, BIT(4), BIT(1) | BIT(2) | BIT(3) | BIT(5) | BIT(6) | BIT(7)},
@@ -131,7 +130,7 @@ uint32_t mg15_graph_kernels(const mg15_graph *g, const char **names) {
   if (g->draft)
     ADD(mgdf_kernels);
   if (c->affine) {
-    static const char *const embed[] = {"mg15_affine_embed"};
+    static const char *const embed[] = {"affine_embed"};
     ADD(embed);
     n = add_kernels(names, n, qd_affine_kernels(c->head), QD_AFFINE_KERNELS);
     for (uint32_t i = 0; i < c->layers; ++i)
@@ -235,16 +234,18 @@ static int direct_q4(uint32_t k, uint32_t n, uint32_t m) {
 }
 
 static void emit_embed(builder *b, uint32_t ids, uint32_t out, uint32_t rows,
-                       uint32_t eps) {
+                       float eps) {
   const mg15_matrix *w = &b->g->embed;
   const uint32_t *bufs = B(ids, w->packed, w->scale, w->offset, out);
   uint32_t H = b->g->cfg.hidden;
-  if (w->format.bits)
-    emit(b, "mg15_affine_embed", bufs, 5,
-         P(H, rows, eps, w->format.bits, w->format.group,
-           w->format.table == QD_TYPE_F16), 6, 1u, rows, 1u, 256u);
+  qd_op op = {0};
+  if (!w->format.bits)
+    emit(b, "mg15_q4_embed", bufs, 5, P(H, rows, f32_bits(eps)), 3, 1u, rows, 1u, 256u);
+  else if (qd_affine_embed(w->format, H, rows, eps, &op))
+    fail(b, "no affine kernel for a %u-bit embedding", w->format.bits);
   else
-    emit(b, "mg15_q4_embed", bufs, 5, P(H, rows, eps), 3, 1u, rows, 1u, 256u);
+    emit(b, op.kernel, bufs, op.count, op.params, 6, op.groups[0], op.groups[1],
+         op.groups[2], op.width);
 }
 
 static void emit_linear(builder *b, uint32_t x, mg15_matrix w, uint32_t y,
@@ -399,7 +400,7 @@ int mgdf_graph(mg15_graph *g, uint32_t prefix, uint32_t rows, qd_op *ops,
     return -1;
   // The assistant shares the raw embedding table. Its input RMSNorm is
   // applied by the first transformer layer.
-  emit_embed(&b, d->ids, x, m, 0u);
+  emit_embed(&b, d->ids, x, m, 0.0f);
   for (uint32_t i = 0; i < MGDF_LAYERS && !b.failed; ++i) {
     const mgdf_layer *l = &d->layer[i];
     draft_norm(&b, x, l->in_norm, norm, m, 1, prefix);
@@ -538,7 +539,7 @@ int mg15_graph_build(mg15_graph *g, uint32_t pos0, uint32_t rows,
   }
 
   // Embedding lookup + weightless RMSNorm (MuseGlimmerTextNormedEmbedding).
-  emit_embed(&b, g->io_ids, x, rows, eps_pre);
+  emit_embed(&b, g->io_ids, x, rows, c->rms_norm_eps);
 
   for (uint32_t i = 0; i < c->layers && !b.failed; ++i) {
     const mg15_layer_handles *l = &g->layers[i];
