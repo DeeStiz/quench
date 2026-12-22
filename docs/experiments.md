@@ -414,6 +414,24 @@ The 27B's two copied-draft speeds are not comparable. Its reply parts from the o
 
 **Gemma 4 12B's stray copied token.** In the seven-model runs copied drafts changed the 12B's reply from output 62. This is 16-bit rounding at an unstable spot, not an engine bug. Quench's hidden states were slightly closer to a 32-bit reference than mlx-lm's on a typical token, and at output 69 both engines missed the 32-bit pick.
 
+## December 22, 2026: preparing for M1 to M4
+
+Nobody has run Quench on these chips yet. These results are from the 48 GiB M5 Max.
+
+| Idea | Result | Decision |
+| --- | --- | --- |
+| Name the oldest macOS when linking the shaders | Every library built so far, 0.1.1 included, was marked as needing macOS 27.3, because the link named no version. Marked for 26.2, it gave the same IDs on Qwen3.5 4B and Inkling-2 at 512 and 8,192 tokens. | Fixed. `make shader-version-test` checks the finished library. |
+| Compile the kernels for M1 to M4 on this Mac | Apple's offline compiler, `metal-tt`, translates all 511 kernels without tensor operations for M1, M2, M3, M4 and M5 Max. It refuses the other 93 for every GPU. | `make older-gpu-test`. |
+| Look for thread groups that an M1 cannot run | 29 kernels are dispatched with 512 or 1,024 threads. By the registers in the compiled code, an M1 or M2 allows at least that many for each. | They fit, so no narrower versions. |
+| Qwen3.5 prompts without matrix units | On Qwen3.5 4B the row kernels took 4.3 to 4.5 times as long to the first token at 512, 2,048 and 8,192 tokens, with the same IDs. | Still the default below family 10, until someone measures both on such a chip. |
+| Run every model with the defaults of an M3 or M4 (`QUENCH_GPU_FAMILY=9`) | Of 16 models at 512 and 2,048 tokens, 15 copied the expected text and NemoChonk went wrong at the same tokens as on family 10. The stage, fusion, shortlist and verification tests passed too. | No fix needed. |
+| Tune on families 7 to 9 | It had been refused there. Allowed, it finishes as family 7 and as family 9, and the tuning test passes. The three runs differed only in the first two thread-group choices, on one GPU, so that is noise. | `quench tune` runs on every accepted GPU. |
+| Read prompts a few rows at a time, to avoid tensor operations | At 2,048 tokens it took 6 times as long on Gemma 4 12B, 7 to 11 on Inkling-2, Nemotron-H and LFM3, 16 on Muse Glimmer and 24 on Qwen4. | Not a default. The [estimates](hardware.md#kernels-with-tensor-operations) put tensor operations ahead on every chip. |
+| Shorter prompt steps on older chips | macOS let one step of 14.6 seconds finish. With Qwen3.5's row kernels, steps of 512 took 2.5 seconds instead of 2.8 on the 4B and 14.1 to 15.3 instead of 13.8 to 14.6 on Qwen3.8 27B. | Left at 2,048. If macOS stops a step on a slower Mac, 512 costs little. |
+| Choose between the two by timing them on the user's Mac | Not built. It would delay the first start to settle a question that [one report per chip](testing-other-macs.md) answers. | Left open. |
+| Pick Gemma 4's greedy token before the logit cap | Near its limit of 30 the BF16 cap gives one value to raw logits from 87.5 to 103.5, so a tie would go to the smallest ID. Leaving the cap out did not change a wrong copy on the 26B-A4B or the 12B: the logits there were far below the limit, and mlx-lm went wrong at the same tokens. | Not changed. |
+| `xcrun metal` in place of `xcrun -sdk macosx metal` | On this Mac the second reports a missing Metal Toolchain although it is installed. The first finds it. | Changed, so a build from source works without `METALC`. |
+
 ## December 22, 2026: split rules from the tokenizer file
 
 A byte-level `tokenizer.json` without NFC used to get the o200k split rules, or Nemotron-H's, whatever the file said. Quench now reads the pattern and `ignore_merges` from the file. It has code for the five patterns that the installed checkpoints use and refuses any other.

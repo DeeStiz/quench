@@ -1,0 +1,65 @@
+# Test Quench on another Mac
+
+Quench has only run on one Mac, an M5 Max with 48 GB. M1 to M4 have everything it needs [on paper](hardware.md), and M6 should work too, but nobody has tried. If you have one of these Macs, a test takes about 15 minutes. Every run so far was also on macOS 27, so a report from macOS 26 helps whatever the chip.
+
+You need macOS 26.2 or newer and at least 8 GB of memory.
+
+## Run the test
+
+**1. Install Quench** 0.2.0 or newer, or build it from source. The [README](../README.md) has the commands. If you build it, write `build/quench` for `quench` below.
+
+**2. Download a model** that fits your Mac:
+
+| Memory | First | Then, if you have time |
+| --- | --- | --- |
+| 8 GB | `mlx-community/Qwen3.5-0.8B-4bit` (0.6 GB) | `LiquidAI/LFM3-VL-2B-MLX-4bit` (1.6 GB) |
+| 16 GB | `mlx-community/Qwen3.5-4B-4bit` (3 GB) | `mlx-community/gemma-4-12B-it-4bit` (7 GB) |
+| 24 GB | `mlx-community/Qwen3.5-4B-4bit` (3 GB) | `mlx-community/gemma-4-12B-it-4bit` (7 GB) |
+| 32 GB or more | `mlx-community/Qwen3.5-4B-4bit` (3 GB) | `mlx-community/gemma-4-26b-a4b-it-4bit` (15 GB) |
+
+```sh
+hf download mlx-community/Qwen3.5-4B-4bit --local-dir ~/.quench/models/Qwen3.5-4B-4bit
+```
+
+`hf` comes from `brew install hf`. To try a different model, run `quench check MODEL` to see whether it fits.
+
+**3. Measure it.** Plug the Mac in and close other apps first.
+
+```sh
+quench bench Qwen3.5-4B-4bit
+```
+
+This takes about two minutes. A slower Mac skips the longest prompts in that time; `--minutes 10` includes them.
+
+**4. With a Qwen3.5 model, measure it once more** with the GPU code made for the M5:
+
+```sh
+QUENCH_QWEN35_PREFILL=matrix quench bench Qwen3.5-4B-4bit
+```
+
+Quench reads Qwen3.5 prompts with simpler code on M1 to M4. The two reports show which is faster on your chip. If it is the second, please say so in the issue.
+
+**5. With 48 GB or more**, you can also run `quench bench` on a [Qwen4 model](../README.md), then `quench tune --refresh`, which picks the fastest GPU code for it.
+
+## Send the result
+
+[Open an issue](https://github.com/DeeStiz/quench/issues/new) and paste each report whole. A report has no user name, computer name, serial number or file path in it, and Quench sends nothing by itself.
+
+If something failed, add the command and everything it printed. A row that says `wrong from token N`, or an error that names a kernel, helps as much as a good result. If the error mentions `Impacting Interactivity` or `GPU Timeout`, macOS stopped a long piece of GPU work. Add `--chunk 256` to make the pieces shorter, and send that report too.
+
+## More checks, from source
+
+With Python 3.15, NumPy and MLX installed, two test suites cover more of the code. The second needs an idle GPU.
+
+```sh
+make portable-test
+make stage-test
+```
+
+## When a chip counts as supported
+
+A row in the [hardware table](hardware.md) stays "unverified" until all of this has run on that chip:
+
+1. `make portable-test` and `make stage-test` pass.
+2. `quench bench` gives the expected output on models of about 4B, 8B and 27B, on Macs with 16, 24 and 32 GB, with BF16 and NVFP4 context where the model supports both. The thermal state stays below serious.
+3. `build/plan_probe` confirms the share of memory that Metal allows the GPU and the largest buffer, which the [planner](memory-planning.md) assumes for a Mac it has not measured.

@@ -10,6 +10,7 @@ Helper scripts, benchmarks, converters, and offline study harnesses. None of the
 - `command_times.m`, `memory_probe.py`, `request_timeline.py`, `measure_tool.py`, `benchmark_history.py` — Command-buffer timing interposer, memory footprint probes, and latency timeline tools.
 
 ## Checkpoint Conversion, Verification & Reference Oracles
+- `older_gpu_kernels.py` — Compiles the stage shaders for the GPUs of M1 to M4 with Apple's offline compiler, and lists the kernels that use tensor operations (`make older-gpu-test`).
 - `check_accuracy.py`, `pin_check.py`, `capture_inputs.py` — Reference output comparison and revision pinning (`make accuracy-test`).
 - `native_generate.py` — Historical Python oracle driver for Qwen4 (`tests/reference/`).
 - `nemochonk_convert.py`, `nemochonk_alloc_*.json`, `nemochonk_chat_calibration.json` — Mistral 5 NemoChonk checkpoint quantizer/converter (`make nemochonk-convert-test`).
