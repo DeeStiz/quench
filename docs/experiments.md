@@ -273,6 +273,7 @@ At the first rejected proposal, the target's ID was the draft's second choice 33
 | Raw or lightly discounted confidence for the width | The first schedule gained as much on code but slowed the essay, because the assistant is overconfident. Using raw confidence was worse still. | Replaced with a fitted acceptance curve. |
 | Always drafting 15 proposals | About 1.6 ms a block over drafting four, inferred from the essay's 3.5% loss at equal acceptance. | Short drafts while fewer than one proposal a block is accepted. |
 | Exact codes with per-group scaling in the tile | 88 ms for all projections against 45 for the half tile. | Dropped. |
+| Attention split counts as powers of two, as in LFM3 | Only the first 4,096 positions can change, because the count is fixed after that. Three recordings starting at 1,636–2,550 positions, replayed twice per process in two alternating passes against `da2c9cb`, first replay: essay 40.2 → 39.4 IDs/s, rewrite 98.6 → 97.4, tool call 143.3 → 134.8. The unchanged build's second replay in a process was only about 1% faster than its first, so new saved graphs cost little next to Glimmer's longer steps. | Dropped. |
 
 ## December 22, 2026: LFM3-VL and its DFlash2 draft
 
@@ -281,7 +282,7 @@ Tokens per second are over the same [16 prompts](lfm3.md#speed), greedy then sam
 | Idea | Result | Decision |
 | --- | --- | --- |
 | DFlash2 drafting | Final build: 4-bit 261–266 → 296–331 greedy and 260–267 → 287–322 sampled, BF16 127 → 197 and 188. Prose and some translations are slower with it. | On when the draft is present. |
-| Attention split counts as powers of two | The count grew every 64 positions, and each of 16 row counts then needed a new saved graph. Real steps took 10–11.6 ms where the kernels predicted 8.4–9.0; afterwards they agreed (9.4). Glimmer computes its split count the same way (`mg15_decode_parts`) and has not been tried. | Kept. |
+| Attention split counts as powers of two | The count grew every 64 positions, and each of 16 row counts then needed a new saved graph. Real steps took 10–11.6 ms where the kernels predicted 8.4–9.0; afterwards they agreed (9.4). Glimmer computes its split count the same way (`mg15_decode_parts`), but [did not gain from this](#december-22-2026-wider-verification-for-muse-glimmer). | Kept. |
 | One kernel for post-norm, residual add and next norm (`lfm3_residual_norm`) with projections regrouped | 328 → 269 barrier intervals, and a plain step at position 600 went from 4.23 to 3.87 ms across two sessions. | Kept. |
 | Draft projections packed while loading | A draft pass took 3.73 ms in BF16, 2.99 in 8 bits and 2.68 in 4. On the 4-bit model BF16 gave 248 / 229, 8 bits 262 / 240 and 4 bits 260 / 245; on BF16 182 / 177, 191 / 184 and 194 / 184. Four bits cost 0–3% of the tokens per step. | 4 bits, groups of 64. |
 | Matrix-unit tiles from 9 rows instead of 16 | Verifying 9–15 rows of the 4-bit model fell from 11.8–13.0 ms to 7.9. | Kept. |
