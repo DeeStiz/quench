@@ -281,6 +281,7 @@ src/decoder_config.h
 src/decoder_config.c
 src/decoder_graph.h
 src/decoder_graph.c
+src/plan_decoder.c
 src/decoder.metal
 tests/decoder_config_test.c
 tests/decoder_graph_test.c
