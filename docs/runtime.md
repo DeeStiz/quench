@@ -14,7 +14,7 @@ What each family supports, as registered in [`src/model_family.c`](../src/model_
 
 <!-- begin families: written by tools/docs_tables.py from src/model_family.c and docs/data/families.toml -->
 
-Every family has chat, tools, prefix reuse and parking.
+Every family has chat, tools, sampling, prefix reuse and parking.
 
 | Family | `model_type` | Input | Drafting | KV cache | Also |
 | --- | --- | --- | --- | --- | --- |

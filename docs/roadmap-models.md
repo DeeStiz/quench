@@ -222,13 +222,11 @@ It replaces prompt rendering only, which is about 2,300 of the 6,000 lines in `s
 
 ### Tokenizers
 
-No new split rules are needed. Llama 3 splits text exactly as LFM3's tokenizer file asks, gpt-oss as Glimmer's does, and Qwen3 uses a pattern Quench already has. The rules do have to come from the file, though. Today a byte-level tokenizer without NFC normalization gets the o200k rules (or Nemotron-H's) whatever its file says.
-
-That is wrong for LFM3: 38 of 5,327 lines from this repository get different tokens from the reference, and `JavaScript` becomes two. Inkling-2 gets 2 of 5,363 lines wrong because Quench ignores its `ignore_merges` setting. One PR fixes both and refuses unknown patterns. It follows the pending change to `src/tokenizer_hf.c`.
+The split rules come from the tokenizer file, and an unknown pattern is refused ([results](experiments.md#december-22-2026-split-rules-from-the-tokenizer-file)). No new ones are needed: Llama 3 splits text exactly as LFM3's file asks, gpt-oss as Glimmer's does, and Qwen3 as Ornith's does.
 
 ### Order
 
-1. Tokenizer rules.
+1. Tokenizer rules. Done.
 2. The template interpreter, compared with jinja2 and with today's renderers.
 3. The shared decoder, with Qwen3. It merges after the Qwen3.5 decode kernels and the shared weight formats, because it uses both.
 4. Llama. This is the first test of the 12-file, 400-line target.

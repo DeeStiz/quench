@@ -31,7 +31,8 @@ import reasoning_bench as RB  # noqa: E402
 import reasoning_compare as RC  # noqa: E402
 
 # sha256 over the request bytes of all ten original tasks at three efforts,
-# with and without --strict-format, captured from the pre-change tool (origin/main a7374eb).
+# with and without --strict-format, captured from the pre-change tool
+# (origin/main 3baccc46d9d9d5e1b81b9ab76579a28024194649).
 LEGACY_REQUESTS = "04a37ce7a2ab8e409ce213dd76c10f67a6e82ad3db53b6ad30c01a9dc4b42fa7"
 # sha256 over every extended task fingerprint at the default generation seed and size.
 # A deliberate prompt change must update this and SUITE_VERSION together.

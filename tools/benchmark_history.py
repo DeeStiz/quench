@@ -4,6 +4,7 @@ import argparse
 import csv
 import hashlib
 import json
+import subprocess
 import sys
 from datetime import UTC, datetime
 from itertools import chain
@@ -20,6 +21,8 @@ PROVENANCE = [
     "native_metallib",
     "report_sha256",
 ]
+BACKEND = IDENTITY.index("backend")
+REVISION = PROVENANCE.index("engine_revision") - len(PROVENANCE)
 
 
 def legacy_revision(folder):
@@ -194,15 +197,48 @@ def rows(root, samples):
                 ]
 
 
+def public_revisions(table, commits, renamed):
+    """Replace renamed Quench commits, and refuse any that this history lacks."""
+    missing = set()
+    for row in table:
+        revision = row[REVISION]
+        if not revision or not row[BACKEND].startswith(("native", "quench")):
+            continue
+        row[REVISION] = renamed.get(revision, revision)
+        if row[REVISION] not in commits:
+            missing.add(revision)
+    if missing:
+        raise SystemExit(
+            "These Quench commits are not in this checkout's history: "
+            + ", ".join(sorted(missing))
+            + ". If history was rewritten, pass --commit-map."
+        )
+    return table
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("archive", type=Path)
     p.add_argument("--samples", action="store_true", help="export each measured trial")
+    p.add_argument(
+        "--commit-map",
+        type=Path,
+        help="old and new commit on each line, for runs recorded before a history rewrite",
+    )
     a = p.parse_args()
+    renamed = {}
+    if a.commit_map:
+        renamed = dict(line.split() for line in a.commit_map.read_text().splitlines())
+    history = subprocess.check_output(
+        ["git", "-C", str(Path(__file__).resolve().parent), "rev-list", "HEAD"], text=True
+    )
+    table = public_revisions(
+        sorted(rows(a.archive, a.samples)), set(history.split()), renamed
+    )
     writer = csv.writer(sys.stdout, lineterminator="\n")
     measures = ["trial", "value"] if a.samples else ["trials", "median", "min", "max"]
     writer.writerow([*IDENTITY, *measures, *PROVENANCE])
-    writer.writerows(sorted(rows(a.archive, a.samples)))
+    writer.writerows(table)
 
 
 if __name__ == "__main__":

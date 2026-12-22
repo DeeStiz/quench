@@ -49,6 +49,16 @@ uint64_t qt_hash(const uint8_t *s, size_t n) {
   return h ^ (h >> 29);
 }
 
+// The mask of an open-addressing table of at least 2^bits slots that these
+// entries leave half empty. Lookups and inserts stop at an empty slot, so in
+// a full table they would never end.
+uint32_t qt_table_mask(size_t entries, unsigned bits) {
+  size_t slots = (size_t)1 << bits;
+  while (slots / 2 < entries)
+    slots *= 2;
+  return (uint32_t)(slots - 1);
+}
+
 // The rank of a byte string among the base tokens, or QT_NO_RANK.
 uint32_t qt_rank(const qt_tokenizer *t, const uint8_t *s, size_t n) {
   for (uint64_t i = qt_hash(s, n) & t->mask;; i = (i + 1) & t->mask) {
@@ -195,16 +205,19 @@ static int load(qt_tokenizer *t, const char *directory, char *error,
   if (!text)
     return qt_fail(error, size, "cannot read %s", path);
   set_format(t, QD_ARCH_QWEN4); // tiktoken.model is Qwen4's encoding
-  uint32_t lines = 0;
+  // A CR or an LF ends each rank's line. The last line may have neither.
+  size_t lines = 1;
   for (size_t i = 0; i < bytes; ++i)
-    lines += text[i] == '\n';
+    lines += text[i] == '\n' || text[i] == '\r';
+  if (lines > QT_MAX_VOCAB) {
+    free(text);
+    return qt_fail(error, size, "tiktoken.model has more than %d lines", QT_MAX_VOCAB);
+  }
   t->base = 0;
-  t->vocab = lines + QT_SPECIALS + 1;
+  t->vocab = (uint32_t)lines + QT_SPECIALS;
   t->offsets = calloc((size_t)t->vocab + 1, sizeof *t->offsets);
   t->pool = malloc(bytes + (size_t)QT_SPECIALS * 64);
-  t->mask = (1u << QT_TABLE_BITS) - 1;
-  t->table = calloc((size_t)t->mask + 1, sizeof *t->table);
-  if (!t->offsets || !t->pool || !t->table) {
+  if (!t->offsets || !t->pool) {
     free(text);
     return qt_fail(error, size, "out of memory");
   }
@@ -214,11 +227,16 @@ static int load(qt_tokenizer *t, const char *directory, char *error,
   while (*s) {
     const char *end;
     long n = base64(s, &end, t->pool + used);
-    if (n <= 0 || *end != ' ') {
+    unsigned long id = 0;
+    int valid = n > 0 && *end == ' ' && end[1] >= '0' && end[1] <= '9';
+    if (valid) {
+      id = strtoul(end + 1, (char **)&end, 10);
+      valid = !*end || *end == '\n' || *end == '\r';
+    }
+    if (!valid) {
       status = qt_fail(error, size, "invalid line %u in tiktoken.model", t->base);
       break;
     }
-    unsigned long id = strtoul(end + 1, (char **)&end, 10);
     if (id != t->base) {
       status = qt_fail(error, size, "tiktoken.model ranks are not contiguous");
       break;
@@ -233,6 +251,10 @@ static int load(qt_tokenizer *t, const char *directory, char *error,
   free(text);
   if (status)
     return -1;
+  t->mask = qt_table_mask(t->base, QT_TABLE_BITS);
+  t->table = calloc((size_t)t->mask + 1, sizeof *t->table);
+  if (!t->table)
+    return qt_fail(error, size, "out of memory");
   for (uint32_t id = 0; id < t->base; ++id) {
     uint64_t start = t->offsets[id];
     const uint8_t *p = t->pool + start;
@@ -243,6 +265,12 @@ static int load(qt_tokenizer *t, const char *directory, char *error,
     while (t->table[i])
       i = (i + 1) & t->mask;
     t->table[i] = id + 1;
+  }
+  // Text that no merge covers falls back to single bytes.
+  for (unsigned i = 0; i < 256; ++i) {
+    uint8_t byte = (uint8_t)i;
+    if (qt_rank(t, &byte, 1) == QT_NO_RANK)
+      return qt_fail(error, size, "tiktoken.model: byte %u has no rank", i);
   }
   // Special tokens: names from added_tokens_decoder, the rest reserved.
   snprintf(path, sizeof path, "%s/tokenizer_config.json", directory);
@@ -458,10 +486,19 @@ size_t qt_run(qt_text t, size_t i, unsigned want) {
   return i;
 }
 
+// \p{N}{1,most}
+size_t qt_digits(qt_text t, size_t i, int most) {
+  size_t w;
+  for (; most && i < t.len && (qt_class_at(t, i, &w) & QT_NUMBER); --most)
+    i += w;
+  return i;
+}
+
 // The end of the pre-tokenizer match at i (pattern in tokenization_qwen4.py):
 //   (?i:'s|'t|'re|'ve|'m|'ll|'d) | [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+ | \p{N}
 //   | ?[^\s\p{L}\p{M}\p{N}]+[\r\n]* | \s*[\r\n]+ | \s+(?!\S) | \s+
-static size_t piece_end(qt_text t, size_t i, unsigned word) {
+// Other files leave \p{M} out of words or take up to three digits.
+static size_t piece_end(qt_text t, size_t i, unsigned word, int digits) {
   const uint8_t *s = t.s;
   // Contractions; (?i) lets s also match U+017F.
   if (s[i] == '\'' && i + 1 < t.len) {
@@ -487,7 +524,7 @@ static size_t piece_end(qt_text t, size_t i, unsigned word) {
   if (c0 & word)
     return qt_run(t, i, word);
   if (c0 & QT_NUMBER)
-    return i + w0;
+    return qt_digits(t, i, digits);
   //  ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*
   size_t j = i;
   if (s[j] == ' ')
@@ -636,11 +673,13 @@ static int merge(const qt_tokenizer *t, const uint8_t *p, size_t n,
 static int encode_pieces(const qt_tokenizer *t, const uint8_t *s, size_t len,
                          qt_ids *out) {
   qt_text x = {s, len};
+  int cased = t->split == QT_SPLIT_CASED || t->split == QT_SPLIT_CASED_3;
+  int digits = t->split == QT_SPLIT_LETTERS_3 || t->split == QT_SPLIT_CASED_3 ? 3 : 1;
+  unsigned word = t->split == QT_SPLIT_MARKS ? QT_LETTER | QT_MARK : QT_LETTER;
   for (size_t i = 0; i < len;) {
     size_t end = t->tekken ? qt_piece_end_tekken(x, i)
-                 : t->merges && !t->hf_nfc && !(qt_quirks(t) & QD_TOK_TIKTOKEN)
-                   ? qt_piece_end_hf(x, i, (qt_quirks(t) & QD_TOK_NEMOTRON_H) != 0)
-                   : piece_end(x, i, t->hf_nfc == QT_HF_NFC_LETTERS ? QT_LETTER : QT_LETTER | QT_MARK);
+                 : cased ? qt_piece_end_cased(x, i, t->split == QT_SPLIT_CASED_3, digits)
+                         : piece_end(x, i, word, digits);
     if (end <= i)
       end = i + 1;
     int st = t->merges ? qt_merge_hf(t, s + i, end - i, out)
@@ -656,7 +695,7 @@ static int encode_ordinary(const qt_tokenizer *t, const uint8_t *s, size_t len,
                            qt_ids *out) {
   if (qt_quirks(t) & QD_TOK_GEMMA_BPE)
     return qt_gemma_bpe(t, s, len, out);
-  if (!t->hf_nfc)
+  if (!t->nfc)
     return encode_pieces(t, s, len, out);
   size_t i = 0;
   while (i < len && s[i] < 128)
@@ -667,7 +706,7 @@ static int encode_ordinary(const qt_tokenizer *t, const uint8_t *s, size_t len,
     return -1;
 #ifndef __APPLE__
   // NFC needs CoreFoundation here; refuse non-ASCII text rather than
-  // tokenize it unnormalized. Tokenizers without hf_nfc (Qwen4) are unaffected.
+  // tokenize it unnormalized. Tokenizers without NFC (Qwen4) are unaffected.
   return -1;
 #else
   // CF interprets leading U+FEFF as a BOM even for non-external UTF-8.

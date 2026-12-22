@@ -85,8 +85,10 @@ The target verifies 2–16 rows including the pending token. The row limit
 defaults to 16. Up to five rows use vector kernels that reproduce plain
 decoding exactly. From six rows the projections use the M5 matrix units,
 which cost about the same for 6 or 16 rows but round differently, so a
-sampled reply can part from a plain run at a near-tie
-([measurements](muse-glimmer-performance.md#sixteen-row-verification)).
+reply can part from a plain run. Scores stayed close over
+[640 recorded positions](muse-glimmer-performance.md#sixteen-row-verification),
+but not on every test turn with the INT4 file: on a 500-ID prompt the top
+ID went from 33% to 71% ([open question](experiments.md#december-22-2026-mlx-files-for-muse-glimmer)).
 Set `--dflash-max-rows 5` when a run must match plain decoding. The
 [scheduler](muse-glimmer-performance.md#sixteen-row-verification)
 uses the estimated probability of reaching each row and the measured
@@ -113,7 +115,8 @@ use the project interpreter to run the following checks.
 - `tests/muse_glimmer_draft_gpu.py "$MODEL" "$DRAFT" --widths 2 3 4 5 6 8 12 16`
   covers greedy, sampled, interrupted, retried, evicted and restored turns.
   Up to five rows, outputs and final BF16 logits must match plain decoding.
-  Wider blocks follow the plain run's IDs within score and draw limits. Pass `--reference DIR`
+  Wider blocks follow the plain run's IDs within score and draw limits. The
+  INT4 file [exceeds the score limit](experiments.md#december-22-2026-mlx-files-for-muse-glimmer) from six rows. Pass `--reference DIR`
   to compare the candidate's plain and assisted paths with a previous
   build's plain decoder using the same prompts and that build's metallib.
 - `tests/muse_glimmer_draft_http.py "$MODEL" "$DRAFT"` switches from a plain
@@ -165,7 +168,7 @@ For a file it cannot read, Quench names the first such tensor and the formats it
 | `src/affine_format.{h,c}`, `src/affine_rows.metal` | Formats and kernels of [MLX affine matrices](#mlx-affine-checkpoints), shared with `src/ple.metal` and `src/staged.metal`. |
 | `tools/muse_glimmer_reference.py` | Independent MLX reference oracle reading INT4 or MLX shards directly (`--device cpu|gpu`, `--dtype`). |
 
-Tokenizer quirk `QD_TOK_IGNORE_MERGES` enables `ignore_merges: true` on the existing `o200k_base` ByteLevel BPE splitter (contractions and `\p{N}{1,3}` preserved, no Nemotron `[INST]` bracket scanning), and `src/tokenizer_hf.c` builds `added_table` for O(1) lookup of the 2,048 `<|...|>` added tokens.
+`src/tokenizer_hf.c` reads the `o200k_base` split pattern and `ignore_merges: true` from the tokenizer file, and builds `added_table` for O(1) lookup of the 2,048 `<|...|>` added tokens.
 
 ## Verification (48 GiB M5 Max, December 18, 2026)
 
