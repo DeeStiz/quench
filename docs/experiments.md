@@ -304,8 +304,7 @@ Not tried: 4-bit weights expanded to half in a 16 × 32 tile as in Glimmer, a sh
 | Penalty of 1.1, same prompts | Unfinished replies went from 3 to 2 of 16 on 4-bit and from 0 to 1 of 8 on BF16. Two of those three had reached the answer. | The limit was too low to judge by. |
 | Penalty of 1.1, four coding prompts, 12,000 tokens | [Unfinished](lfm3.md) 5 → 1 of 16 on 4-bit and 1 → 0 of 8 on BF16, with 30% and 44% fewer new tokens. Decoding was 8% and 15% slower. | On for LFM3, off elsewhere. |
 | Agreement with mlx-vlm | Of 7,241 greedy penalized IDs, plain and drafted, 7,173 were mlx-vlm's first choice for the same history and the rest were within 0.18 of it. Scored without the penalty, 433 were more than 0.5 away. | Kept. |
-
-Not tried: applying the penalty to the draft's own scores, which could win back some of the accepted proposals.
+| The penalty in the draft's scores too | The selector's 16 candidates per slot got the same penalty, counting earlier proposals of the block. Ten prompts, up to 700 tokens, two alternating passes: 4-bit 269 → 274 tokens per second and BF16 191 → 185, with single passes 4–10% apart. Accepted proposals went from 44.7% to 46.0% and from 43.7% to 45.3%, but slightly fewer were accepted per token. | Dropped. |
 
 ## December 21, 2026: ideas from Strata 0.2.37
 

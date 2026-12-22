@@ -67,7 +67,7 @@ Some shared parts grew a parameter: `q35_rope` can take the frequencies of a wid
 | BF16 | none | 1 of 8 | 37,622 | 246 |
 | BF16 | 1.1 | 0 of 8 | 21,161 | 208 |
 
-The penalty makes a loop less likely but does not rule it out. Set `max_tokens`, or turn thinking off with `reasoning_effort: "none"`. Drafted steps are slower with the penalty because the draft does not know about it and fewer proposals are accepted. The [speeds](#speed) below were measured without it.
+The penalty makes a loop less likely but does not rule it out. Set `max_tokens`, or turn thinking off with `reasoning_effort: "none"`. Drafted decoding is slower with the penalty because fewer proposals are accepted. [Penalizing the draft's own scores](experiments.md#december-22-2026-repetition-penalty-for-lfm3) did not win that back. The [speeds](#speed) below were measured without it.
 
 ## Speed
 
