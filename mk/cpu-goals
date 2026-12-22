@@ -131,3 +131,7 @@ options-doc-test
 shader-version-test
 older-gpu-test
 lfm3-config-test
+jinja-test
+jinja-reference-test
+chat-template-test
+chat-template-models-test

@@ -204,6 +204,20 @@ tests/muse_glimmer_config_test.c
 tools/glimmer_compare.py
 tests/glimmer_compare_test.py
 mk/muse_glimmer.mk
+# Chat templates: the interpreter and its stored cases (src/chat_* is synced anyway).
+mk/jinja.mk
+src/jinja.h
+src/jinja_internal.h
+src/jinja_case.h
+src/jinja_parse.c
+src/jinja_value.c
+src/jinja_render.c
+src/jinja_builtins.c
+tests/jinja_cli.c
+tests/jinja_test.py
+tests/jinja_cases.json
+tests/chat_cli.c
+tests/chat_template_test.py
 # LFM3: config reader, graph builder, memory plan and chat.
 src/affine_quantize.c
 src/affine_quantize.h
