@@ -202,6 +202,22 @@ The [cross-family pass](#december-21-2026-cross-family-host-pipelining-o1-copies
 
 Dust at 1,500 IDs measured the same on both routes (3.04 against 3.09 s over three alternating pairs). An accuracy run had shown 4.31 against 2.37 s, but it ran every row case first.
 
+## December 21, 2026: Qwen4 DFlash2 draft models
+
+Two public fine-tunes of the RadixArk DFlash2 draft load without code changes, since their `config.json` matches the original. We compared them on the 48 GiB M5 Max with the abliterated oQ4 target, the engine at `17ec56b`, BF16 KV, copied drafts, 2,048-row chunks, `--no-autotune` and greedy decoding. Each of 16 prompts ran twice per draft in rotated, then reversed order, in fresh processes at thermal state 1. The same prompt and draft differed by a median 1.1% between runs (at most 6.1%). All 96 runs returned the same IDs for a prompt whichever draft was used.
+
+| Prompts (four each) | RadixArk IDs/s | [incoai](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2) `c5a9152` | [r12](https://huggingface.co/audreyt/Qwen4-35B-A3B-DFlash2-r12) `0ac0b46` | IDs per block |
+| --- | ---: | ---: | ---: | --- |
+| Short tool calls | 139.4 | 176.3 (+26.5%) | 295.6 (+112.0%) | 2.58 / 3.36 / 5.39 |
+| Coding sessions, 7,271–21,895 prompt IDs | 165.7 | 172.2 (+3.9%) | 175.8 (+6.1%) | 2.76 / 3.22 / 3.13 |
+| Code | 193.8 | 182.4 (−5.9%) | 185.7 (−4.2%) | 3.23 / 3.22 / 3.18 |
+| Chat | 157.0 | 150.7 (−4.0%) | 154.8 (−1.4%) | 2.37 / 2.41 / 2.39 |
+| All | 168.9 | 167.2 (−1.0%) | 176.8 (+4.7%) | 2.72 / 2.87 / 2.92 |
+
+Rates pool IDs over the median decode time of each prompt, so long replies weigh most. In the coding sessions three replies of 29–146 IDs gained 21–32% with r12, while a 448-ID explanation lost 1.5%. On code and chat the fine-tunes accept about as many drafts but propose more of them, so their blocks are wider for the same yield. Sampled requests and prompts above 21,895 IDs were not compared. r12 is the better candidate for agent work. The default is unchanged.
+
+We also compared the RadixArk draft with its published greedy tokens per step, at eight rows without copied drafts, on 12 prompts of our own. Counted up to the end of each reply, the oQ4 target gave 5.76 on math, 4.55 on code and 2.10 on chat, and a 4-bit build of the base model gave 6.02, 4.46 and 2.26. The card reports 5.80 (GSM8K), 4.93 (HumanEval) and 3.01 (MT-Bench) on full datasets. This does not suggest a fault in the draft path, but three chat prompts are too few to explain that gap.
+
 ## December 21, 2026: Qwen4 hyper-connection kernels and draft width
 
 Two ideas for faster Qwen4 decode on the 48 GiB M5 Max, both against `17ec56b` with BF16 KV and `--no-autotune`. Neither shipped.
