@@ -36,7 +36,7 @@ build/fish.air: src/fish.metal mk/speech.mk | build
 	$(METALC) -isysroot "$(MACOS_SDK)" -std=metal4.0 -mmacosx-version-min=26.2 -fmetal-math-mode=safe -fmodules-cache-path=build/module-cache $(DEPFLAGS) -c $< -o $@
 
 build/fish.metallib: build/fish.air
-	$(METALC) -isysroot "$(MACOS_SDK)" -o $@ $<
+	$(call link_shaders,26.2) $<
 
 build/speech_chat_test: tests/speech_chat_test.m src/speech_chat.m src/speech_chat.h | build
 	$(CC) $(CPPFLAGS) $(STRICT) -fobjc-arc $< -framework Foundation -lcurl -o $@
