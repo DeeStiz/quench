@@ -132,8 +132,6 @@ void qj_arena_free(qj_arena *a) {
   free_until(a, &a->large, NULL, 0);
   free_until(a, &a->strings, NULL, 0);
   qc_buf_free(&a->scratch);
-  if (a->unicode)
-    freelocale(a->unicode);
 }
 
 // Text

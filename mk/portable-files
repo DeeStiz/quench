@@ -198,6 +198,7 @@ mk/muse_glimmer.mk
 mk/jinja.mk
 src/jinja.h
 src/jinja_internal.h
+src/jinja_case.h
 src/jinja_parse.c
 src/jinja_value.c
 src/jinja_render.c

@@ -1,6 +1,7 @@
 // The filters, tests, methods and functions that chat templates use, with the
 // defaults that Jinja2 and transformers give them. A template that uses one
 // that isn't in these tables is refused when it is opened.
+#include "jinja_case.h"
 #include "jinja_internal.h"
 
 #include <errno.h>
@@ -8,7 +9,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <wctype.h>
 
 #define FAIL(...) qj_fail(&r->arena, n->line, __VA_ARGS__)
 
@@ -33,43 +33,87 @@ static int64_t whole_or(qj_state *r, const qj_node *n, qj_value v, int64_t other
 
 // Text
 
-// One code point stays one code point. Python also has the few that become
-// two or three, such as the capital of the German sharp s.
-static qj_str change_case(qj_state *r, qj_str s, bool upper) {
+static uint32_t changed_case(uint32_t c, bool upper) {
+  if (c < 0x80)
+    return upper ? c - (c >= 'a' && c <= 'z') * 32u : c + (c >= 'A' && c <= 'Z') * 32u;
+  const qj_case_range *ranges = upper ? k_upper : k_lower;
+  size_t low = 0, high = upper ? sizeof k_upper / sizeof *k_upper : sizeof k_lower / sizeof *k_lower;
+  while (low < high) {
+    size_t middle = (low + high) / 2;
+    const qj_case_range *m = &ranges[middle];
+    if (c > m->last)
+      low = middle + 1;
+    else if (c < m->first)
+      high = middle;
+    else
+      return (c - m->first) % m->step ? c : (uint32_t)((int32_t)c + m->by);
+  }
+  return c;
+}
+
+enum { LETTER, BREAK, UNSURE };
+
+// What a character next to a capital sigma says about it: a letter with a
+// case, something that ends the word, or something that would need more of the
+// text or of Unicode's tables to tell, such as an accent or an apostrophe.
+static int beside_sigma(uint32_t c) {
+  if (c < 0x80 ? (c | 32) >= 'a' && (c | 32) <= 'z'
+               : c != 0x345 && (changed_case(c, true) != c || changed_case(c, false) != c))
+    return LETTER;
+  return c >= 0x80 || (c && strchr("'.:^`", (int)c)) ? UNSURE : BREAK;
+}
+
+// A capital sigma at the end of a word has a lower case of its own.
+static uint32_t lower_sigma(qj_state *r, const qj_node *n, qj_str s, size_t at) {
+  size_t next = at + 2, previous = at;
+  while (previous && (s.text[--previous] & 0xC0) == 0x80)
+    ;
+  int before = at ? beside_sigma(qj_code_point(s.text + previous, at - previous)) : BREAK;
+  int after = BREAK;
+  if (next < s.len)
+    after = beside_sigma(qj_code_point(s.text + next, qj_width(s.text + next, s.len - next)));
+  if (before == BREAK || after == LETTER)
+    return 0x3C3;
+  if (before == UNSURE || after == UNSURE)
+    FAIL("'%s' isn't supported for a capital sigma beside an unusual character", n->builtin->name);
+  return 0x3C2;
+}
+
+// As Python's str.upper() and str.lower().
+static qj_str change_case(qj_state *r, const qj_node *n, qj_str s, bool upper) {
   qj_spend(&r->arena, 0, s.len / 2);
   qj_builder out = {.level = r->arena.level};
   for (size_t i = 0, w; i < s.len; i += w) {
     w = qj_width(s.text + i, s.len - i);
-    uint32_t c = qj_code_point(s.text + i, w);
-    char changed[4];
-    if (c < 0x80) {
-      c -= upper ? (c >= 'a' && c <= 'z') * 32u : 0;
-      c += upper ? 0 : (c >= 'A' && c <= 'Z') * 32u;
-    } else {
-      locale_t *l = &r->arena.unicode;
-      if (!*l)
-        *l = newlocale(LC_CTYPE_MASK, "C.UTF-8", 0);
-      if (!*l)
-        *l = newlocale(LC_CTYPE_MASK, "en_US.UTF-8", 0);
-      if (*l)
-        c = (uint32_t)(upper ? towupper_l((wint_t)c, *l) : towlower_l((wint_t)c, *l));
+    uint32_t c = qj_code_point(s.text + i, w), to[3] = {changed_case(c, upper)};
+    if (!upper && c == 0x3A3)
+      to[0] = lower_sigma(r, n, s, i);
+    else if (!upper && c == 0x130)
+      to[0] = 'i', to[1] = 0x307;
+    else if (upper && c >= 0x80 && to[0] == c)
+      for (size_t k = 0; k < sizeof k_upper_longer / sizeof *k_upper_longer; ++k)
+        if (k_upper_longer[k][0] == c)
+          for (int x = 0; x < 3; ++x)
+            to[x] = k_upper_longer[k][x + 1];
+    for (int x = 0; x < 3 && (!x || to[x]); ++x) {
+      char changed[4];
+      uint8_t marks[4];
+      size_t size = qj_utf8(to[x], changed);
+      memset(marks, s.mark[i], sizeof marks);
+      qj_put(&r->arena, &out, (qj_str){changed, marks, size});
     }
-    size_t size = qj_utf8(c, changed);
-    uint8_t marks[4];
-    memset(marks, s.mark[i], sizeof marks);
-    qj_put(&r->arena, &out, (qj_str){changed, marks, size});
   }
   return qj_built(&out);
 }
 
 static qj_value upper(qj_state *r, const qj_node *n, qj_value in, const qj_value *args) {
   (void)args;
-  return qj_string(change_case(r, text(r, n, in), true));
+  return qj_string(change_case(r, n, text(r, n, in), true));
 }
 
 static qj_value lower(qj_state *r, const qj_node *n, qj_value in, const qj_value *args) {
   (void)args;
-  return qj_string(change_case(r, text(r, n, in), false));
+  return qj_string(change_case(r, n, text(r, n, in), false));
 }
 
 static qj_value strip(qj_state *r, const qj_node *n, qj_value in, qj_value chars, int sides) {
@@ -309,16 +353,30 @@ static qj_value last(qj_state *r, const qj_node *n, qj_value in, const qj_value 
   return l.count ? l.items[l.count - 1] : qj_undefined(QJ_EMPTY);
 }
 
-// The value that attribute='a.b' names. A missing one is an undefined value.
+// Digits in a path are an index. A longer number is never one.
+static qj_value path_part(qj_str s) {
+  int64_t i = 0;
+  for (size_t k = 0; k < s.len; ++k) {
+    if (s.text[k] < '0' || s.text[k] > '9')
+      return qj_string(s);
+    i = i > INT32_MAX ? i : 10 * i + (s.text[k] - '0');
+  }
+  return s.len ? qj_int(i) : qj_string(s);
+}
+
+// The value that attribute='a.b' or attribute=0 names. A missing one is an
+// undefined value.
 static qj_value by_name(qj_state *r, const qj_node *n, qj_value v, qj_value attribute) {
   qj_spend(&r->arena, n->line, 1);
   if (attribute.kind == QJ_MISSING || attribute.kind == QJ_NONE)
     return v;
+  if (attribute.kind == QJ_INT)
+    return qj_item(r, n, v, attribute);
   if (attribute.kind != QJ_STRING || memchr(attribute.s.text, ',', attribute.s.len))
     FAIL("'%s' needs the name of one attribute", n->builtin->name);
   for (qj_str rest = attribute.s;;) {
     size_t dot = qj_find(rest, (qj_str){".", NULL, 1}, 0);
-    v = qj_item(r, n, v, qj_string(qj_part(rest, 0, dot == SIZE_MAX ? rest.len : dot)));
+    v = qj_item(r, n, v, path_part(qj_part(rest, 0, dot == SIZE_MAX ? rest.len : dot)));
     if (dot == SIZE_MAX)
       return v;
     rest = qj_part(rest, dot + 1, rest.len);
@@ -406,19 +464,15 @@ static void sort_keyed(qj_state *r, const qj_node *n, keyed *items, keyed *spare
   memcpy(items, spare, count * sizeof *items);
 }
 
-static qj_value fold(qj_state *r, qj_value v, bool case_sensitive) {
-  return v.kind == QJ_STRING && !case_sensitive ? qj_string(change_case(r, v.s, false)) : v;
+static qj_value fold(qj_state *r, const qj_node *n, qj_value v, bool case_sensitive) {
+  return v.kind == QJ_STRING && !case_sensitive ? qj_string(change_case(r, n, v.s, false)) : v;
 }
 
 static qj_value sorted(qj_state *r, const qj_node *n, qj_list l, qj_value attribute, bool sensitive,
                        bool reverse) {
   keyed *items = qj_alloc(&r->arena, 2 * l.count * sizeof *items);
   for (size_t i = 0; i < l.count; ++i)
-    items[i] = (keyed){fold(r, attribute.kind == QJ_INT
-                                   ? l.items[i].list->items[attribute.i]
-                                   : by_name(r, n, l.items[i], attribute),
-                            sensitive),
-                       l.items[i]};
+    items[i] = (keyed){fold(r, n, by_name(r, n, l.items[i], attribute), sensitive), l.items[i]};
   sort_keyed(r, n, items, items + l.count, l.count, reverse);
   qj_value out = qj_new_list(&r->arena, l.count, QJ_ARRAY);
   for (size_t i = 0; i < l.count; ++i)
@@ -434,7 +488,7 @@ static qj_value unique(qj_state *r, const qj_node *n, qj_value in, const qj_valu
   qj_list l = qj_items(r, n, in), seen = {0};
   qj_value out = qj_new_list(&r->arena, 0, QJ_STREAM);
   for (size_t i = 0, k; i < l.count; ++i) {
-    qj_value key = fold(r, by_name(r, n, l.items[i], args[1]), flag(args[0], false));
+    qj_value key = fold(r, n, by_name(r, n, l.items[i], args[1]), flag(args[0], false));
     for (k = 0; k < seen.count && !qj_equal(&r->arena, n->line, seen.items[k], key);)
       ++k;
     if (k < seen.count)

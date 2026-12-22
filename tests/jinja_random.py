@@ -15,7 +15,9 @@ NAMES = "x y s e n t f r l w d o q both multi sp u i m ns missing".split()
 FILTERS = """default('z') | default | d(1, true) | length | upper | lower | trim | trim('a')
  | string | join | join(', ') | join('-', attribute='role') | first | last | list | int | int(5)
  | float | tojson | tojson(indent=2) | tojson(sort_keys=true) | replace('a', 'b')
- | replace('l', 'L', 1) | sort | sort(reverse=true) | sort(attribute='n') | unique | unique|list
+ | replace('l', 'L', 1) | sort | sort(reverse=true) | sort(attribute='n') | sort(attribute=0)|list
+ | sort(attribute=-1) | sort(attribute='n.0') | unique(attribute=1)|list | map(attribute=0)|list
+ | map(attribute=9)|list | map(attribute='role.0')|list | join('-', attribute=-1) | unique | unique|list
  | reverse | reverse|list | items | items|list | dictsort | map('upper') | map('upper')|list
  | map(attribute='role')|list | map('length')|list | select | select|list | reject|list
  | select('string')|list | selectattr('content')|list | selectattr('n', 'gt', 1)|list

@@ -401,6 +401,34 @@
     ["{% set ns = namespace(k=none) %}{% for i in l %}{% set ns.k = loop %}{% endfor %}{{ ns.k.index }}{{ ns.k.last }}{{ ns.k.previtem }}{{ ns.k.nextitem is defined }}", "3True2False"],
     ["{{ s[::-2] }} {{ s[1:9:3] }} {{ s[-1:0:-1] }} {{ s[2:2:2] }}|", "drwolH eoö dlröw olle |"]
   ],
+  "attributes": [
+    ["{{ [1, 2]|sort(attribute=0) }}", "[1, 2]"],
+    ["{{ [[2], [1]]|sort(attribute=-1) }}", "[[1], [2]]"],
+    ["{{ [[2, 'b'], [1, 'a']]|sort(attribute=1) }}", "[[1, 'a'], [2, 'b']]"],
+    ["{{ [[1], [2]]|sort(attribute=1) }}", "[[1], [2]]"],
+    ["{{ [[1], [2]]|sort(attribute=-2) }}", "[[1], [2]]"],
+    ["{{ [[1]]|sort(attribute=99999999999) }}", "[[1]]"],
+    ["{{ ['ba', 'ab']|sort(attribute=1) }}", "['ba', 'ab']"],
+    ["{{ [{'a': [2]}, {'a': [1]}]|sort(attribute='a.0') }}", "[{'a': [1]}, {'a': [2]}]"],
+    ["{{ [{'0': 1}]|map(attribute='0')|list|length }}", "1"],
+    ["{{ [{'a': [3, 4]}]|map(attribute='a.1')|list }}", "[4]"],
+    ["{{ [[1, 2], [3, 4]]|map(attribute=-1)|list }}", "[2, 4]"],
+    ["{{ [[1, 2], [3]]|map(attribute=1, default='-')|list }}", "[2, '-']"],
+    ["{{ [[1, 2], [1, 3], [2, 2]]|unique(attribute=0)|list }}", "[[1, 2], [2, 2]]"],
+    ["{{ [[1, 2], [3, 4]]|join('+', attribute=1) }}", "2+4"],
+    ["{{ [[0, 'x'], [1, 'y']]|selectattr(0)|list }}", "[[1, 'y']]"],
+    ["{{ [[1, 99999999999]]|map(attribute='99999999999999999999')|list|length }}", "1"]
+  ],
+  "case": [
+    ["{{ 'straße ﬃ ΐ'|upper }}", "STRASSE FFI Ϊ́"],
+    ["{{ 'İI'|lower }}", "i̇i"],
+    ["{{ 'ΟΣ ΟΣΟ Σ'|lower }}", "ος οσο σ"],
+    ["{{ 'AΣ' ~ '. Σa'|lower }}", "AΣ. σa"],
+    ["{{ 'ΎΏ ǅ'|lower }}", "ύώ ǆ"],
+    ["{{ 'ǅ ŉ'|upper }}", "Ǆ ʼN"],
+    ["{{ ['ß', 'S', 't']|sort }}", "['S', 't', 'ß']"],
+    ["{{ 'xß'.upper() }}", "XSS"]
+  ],
   "chat": [
     ["{%- if o[0].role == 'system' %}\n    {{- '<|start|>system\\n' + o[0].content + '<|stop|>\\n' }}\n{%- endif %}\n{%- for m in o %}\n    {%- if m.role in ['user', 'assistant'] %}\n        {{- '<|start|>' + m.role + '\\n' + m.content|trim + '<|stop|>\\n' }}\n    {%- elif m.role == 'tool' %}\n        {%- if loop.first or loop.previtem.role != 'tool' %}\n            {{- '<|start|>user' }}\n        {%- endif %}\n        {{- '\\n<result>' ~ m.n ~ '</result>' }}\n        {%- if loop.last or loop.nextitem.role != 'tool' %}\n            {{- '<|stop|>\\n' }}\n        {%- endif %}\n    {%- endif %}\n{%- endfor %}\n{%- if t %}\n    {{- '<|start|>assistant\\n' }}\n    {%- if think is defined and think is false %}\n        {{- '<think>\\n\\n</think>\\n\\n' }}\n    {%- endif %}\n{%- endif %}\n", "<|start|>user\nhi<|stop|>\n<|start|>assistant\nyo<|stop|>\n<|start|>user\n<result>3</result><|stop|>\n<|start|>assistant\n"],
     ["{%- set ns = namespace(last=o|length - 1, seen=false) %}\n{%- for m in o[::-1] %}\n    {%- if not ns.seen and m.role == 'user' and not (m.content.startswith('<result>') and m.content.endswith('</result>')) %}\n        {%- set ns.seen = true %}\n        {%- set ns.last = o|length - 1 - loop.index0 %}\n    {%- endif %}\n{%- endfor %}\n{{- ns.last }} {{ ns.seen }}\n{%- if not ns.seen %}\n    {{- raise_exception('No user message found.') }}\n{%- endif %}\n", "0 True"],
@@ -539,6 +567,9 @@
   "kept": [
     ["{{ 007 }}", "line 1: unsupported number"]
   ],
+  "attributes": [
+    ["{{ [missing]|sort(attribute=0) }}", "line 1: 'missing' is undefined"]
+  ],
   "tags": [
     ["{% include 'x' %}", "line 1: the tag 'include' isn't supported"],
     ["{% extends 'x' %}", "line 1: the tag 'extends' isn't supported"],
@@ -562,6 +593,14 @@
 "refused": {
   "kept": [
     ["{% set ns = namespace(m=none) %}{% for i in l %}{% macro m() %}{{ i }}{% endmacro %}{% if loop.first %}{% set ns.m = m %}{% endif %}{{ ns.m() }}{% endfor %}", "line 1: the macro 'm' belongs to a loop that has moved on"]
+  ],
+  "attributes": [
+    ["{{ [[1], [2]]|sort(attribute=true) }}", "line 1: 'sort' needs the name of one attribute"],
+    ["{{ [[1], [2]]|sort(attribute=1.5) }}", "line 1: 'sort' needs the name of one attribute"]
+  ],
+  "case": [
+    ["{{ 'AΣ́'|lower }}", "line 1: 'lower' isn't supported for a capital sigma beside an unusual character"],
+    ["{{ 'AΣ.'|lower }}", "line 1: 'lower' isn't supported for a capital sigma beside an unusual character"]
   ],
   "tags": [
     ["{% block a %}{% endblock %}", "line 1: the tag 'block' isn't supported"],

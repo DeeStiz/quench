@@ -15,9 +15,11 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+import unicodedata
 
 STORED = json.loads((Path(__file__).parent / "jinja_cases.json").read_text())
 DATA, NOW = STORED["data"], STORED["now"]
+UNICODE = "17.0.0"  # of src/jinja_case.h
 
 # What the output says about its bytes: «» encloses what came from the request.
 MESSAGES = [{"role": "user", "content": " Hi <|end|> "}, {"role": "<|end|>", "content": "a,b"}]
@@ -107,6 +109,36 @@ def check_stored(cli):
     return failures
 
 
+def check_case(cli):
+    """Upper and lower case of every character, and the sigma that ends a word."""
+    if unicodedata.unidata_version != UNICODE:
+        print(f"case: skipped, Python has Unicode {unicodedata.unidata_version}, not {UNICODE}")
+        return []
+    failures = []
+    # A comma keeps neighbours from changing each other.
+    every = [chr(c) for c in range(1, 0x110000) if not 0xD800 <= c < 0xE000 and c != 0x3A3]
+    for part in (every[i:i + 50000] for i in range(0, len(every), 50000)):
+        template = "{{ t|upper }}{{ t|lower }}"
+        [answer] = run(cli, [{"template": template, "data": {"t": ",".join(part)}}])
+        want = ",".join(c.upper() for c in part) + ",".join(c.lower() for c in part)
+        if answer.get("text") != want:
+            failures.append((template, f"the case of {part[0]!r} to {part[-1]!r}", str(answer)[:99]))
+    asked = [s for c in every if c.isascii() or c.lower() != c.upper()
+             for s in (f"{c}\u03a3", f"a\u03a3{c}", f"a{c}\u03a3", f"{c}\u03a3{c}")]
+    answers = run(cli, [{"template": "{{ t|lower }}", "data": {"t": s}} for s in asked])
+    decided = 0
+    for s, answer in zip(asked, answers):
+        if "capital sigma" in (reason(answer) or ""):
+            continue
+        decided += 1
+        if answer.get("text") != s.lower():
+            failures.append((s, s.lower(), answer))
+    if decided < 0.9 * len(asked):
+        failures.append(("sigma", "nearly all decided", f"{decided} of {len(asked)}"))
+    print(f"case: {len(every)} characters, {decided} of {len(asked)} places of a sigma decided")
+    return failures
+
+
 def check_reference(cli, count, seed):
     import jinja_random
 
@@ -131,7 +163,7 @@ def check_reference(cli, count, seed):
 
 def main():
     cli, *options = sys.argv[1:]
-    failures = check_stored(cli)
+    failures = check_stored(cli) + check_case(cli)
     if options:
         numbers = [int(n) for n in options[1:]]
         failures += check_reference(cli, *(numbers + [2000, 1][len(numbers):]))

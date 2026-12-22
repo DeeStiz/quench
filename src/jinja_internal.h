@@ -5,12 +5,8 @@
 #include "chat.h"
 #include "jinja.h"
 
-#include <locale.h>
 #include <setjmp.h>
 #include <stdbool.h>
-#ifdef __APPLE__
-#include <xlocale.h>
-#endif
 
 // The memory of one parse or one render, freed in one go. Every error, running
 // out of memory included, goes through qj_fail(), which jumps back to the entry
@@ -24,9 +20,8 @@ typedef struct {
     uint8_t *marks;
     size_t len;
   } marks[2]; // runs of 0 and of 1 for borrowed text
-  uint64_t steps;   // work done so far
-  qc_buf scratch;   // text being written as JSON or repr()
-  locale_t unicode; // for upper and lower case, opened when first needed
+  uint64_t steps; // work done so far
+  qc_buf scratch; // text being written as JSON or repr()
   char *error;
   size_t error_size;
   jmp_buf trap;
