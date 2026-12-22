@@ -1,0 +1,30 @@
+@CHANGES@
+
+## Install
+
+You need an Apple silicon Mac with macOS 26.2 or later. Quench is tested on an M5 Max. M1 to M4 should work but are [unverified](docs/hardware.md).
+
+With Homebrew:
+
+```sh
+brew install deestiz/tap/quench
+```
+
+Or download the archive in a terminal, check it and unpack it:
+
+```sh
+curl -LO https://github.com/DeeStiz/quench/releases/download/v@VERSION@/quench-v@VERSION@-macos-arm64.tar.gz
+echo "@SHA256@  quench-v@VERSION@-macos-arm64.tar.gz" | shasum -a 256 -c
+tar -xzf quench-v@VERSION@-macos-arm64.tar.gz
+quench-v@VERSION@-macos-arm64/quench --version
+```
+
+The last command prints `quench @VERSION@ (@COMMIT@)`.
+
+Apple has not notarized the programs. If you download the archive in a browser and unpack it in Finder, macOS blocks them until you clear the download mark:
+
+```sh
+xattr -dr com.apple.quarantine quench-v@VERSION@-macos-arm64
+```
+
+Models are separate downloads. The [quickstart](README.md#quickstart) gets and runs a first one.

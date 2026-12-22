@@ -106,6 +106,7 @@ dense-gqa-config-test
 dense-gqa-graph-test
 docs-link-test
 version-test
+release-files-test
 release
 turn-state-test
 cli-test

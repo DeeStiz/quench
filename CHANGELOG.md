@@ -1,0 +1,55 @@
+# Changelog
+
+Changes in each release, newest first. The archives and their checksums are on the [releases page](https://github.com/DeeStiz/quench/releases).
+
+## 0.2.0
+
+You can now install Quench without building it, and ask a model a question with one command.
+
+### New
+
+- **`quench list`, `run` and `serve`.** `list` shows the chat models you have and whether each fits your Mac. `run MODEL "question"` answers in the terminal, or starts a chat when you leave out the question. `serve MODEL` starts the server with a matching draft model and a context that fits. Every program answers `--help`. See the [command guide](docs/commands.md). ([#21](https://github.com/DeeStiz/quench/pull/21))
+- **Homebrew.** `brew install deestiz/tap/quench` installs the command line, the chat server and their Metal library. It does not need Xcode.
+- **LFM3-VL 2B**, in 4-bit or BF16, with images, tools, thinking and a DFlash2 draft model. See the [LFM3 guide](docs/lfm3.md). ([#23](https://github.com/DeeStiz/quench/pull/23))
+- **Prompts that survive a restart.** `--park-dir` saves the start of long prompts on disk for Qwen4, Qwen3.5, Gemma 4, Nemotron-H, Inkling and NemoChonk, so a restarted server does not process them again. ([#4](https://github.com/DeeStiz/quench/pull/4))
+- **Taking turns.** With `--preempt`, a long reply pauses while the server answers another client on the same model, then continues with the same output. ([#7](https://github.com/DeeStiz/quench/pull/7), [#10](https://github.com/DeeStiz/quench/pull/10))
+- **Faster rewrites.** `--bulk-copy` checks long repeated passages 64 or 128 tokens at a time on Qwen4 with DFlash2. Repeating a file with one function renamed went from 289 to 792 tokens/s. It is off by default because a near tie can pick a different token. ([#20](https://github.com/DeeStiz/quench/pull/20))
+- **Repetition penalty.** Set `repetition_penalty` in a request or `--repetition-penalty` on the server. LFM3 uses 1.1 unless you say otherwise, because its 4-bit version sometimes reasoned without ever answering. Qwen4, Inkling and NemoChonk do not support it. ([#25](https://github.com/DeeStiz/quench/pull/25))
+- **Qwen3-TTS** sends audio while it is still speaking, and its 0.6B and CustomVoice models work. ([#13](https://github.com/DeeStiz/quench/pull/13))
+
+Speech, images, video and embeddings are not in the archive or the Homebrew package. They need a [build from source](docs/server-lanes.md).
+
+### Faster
+
+Each row compares the code just before a change with the code just after it, on an M5 Max with 48 GB.
+
+| Model | Measured | Before | After |
+| --- | --- | ---: | ---: |
+| Qwen3.8 27B 4-bit | First token after a 4,309-token prompt | 36.44 s | 7.81 s |
+| Qwen3.5 4B 4-bit | First token after a 3,000-token prompt | 3.86 s | 0.85 s |
+| Qwen3.8 27B 4-bit | Writing code, 128 tokens, no draft | 19.8 tokens/s | 27.4 tokens/s |
+| Gemma 4 26B-A4B 4-bit | Writing code, 128 tokens, no draft | 97.2 tokens/s | 108.3 tokens/s |
+| Muse Glimmer 1.5 30B with DFlash-2 | Writing a file with a tool | 72 tokens/s | 134 tokens/s |
+| Muse Glimmer 1.5 30B with DFlash-2 | Writing an essay | 43.2 tokens/s | 44.5 tokens/s |
+
+Qwen4 with DFlash2 writes 4.5% faster on average over 16 prompts. The two prompt speedups need an M5, because they use its matrix units. ([#12](https://github.com/DeeStiz/quench/pull/12), [#15](https://github.com/DeeStiz/quench/pull/15), [#19](https://github.com/DeeStiz/quench/pull/19), [#22](https://github.com/DeeStiz/quench/pull/22))
+
+### Changed
+
+- LFM3, Muse Glimmer, Gemma 4, Nemotron-H and Qwen3.5 now apply a `repetition_penalty` that a client sends. Earlier versions ignored it. A value below 1 returns error 400.
+- On an M5, Qwen3.5 and Qwen3.8 read prompts with a faster method that rounds differently. When two tokens are almost equally likely, a continued conversation can choose differently from a new one. `QUENCH_QWEN35_PREFILL=rows` brings back the old method.
+- A fixed seed can give a different reply than in 0.1.1 on Qwen4 with DFlash2 and on Muse Glimmer. On Glimmer, `--dflash-max-rows 5` matches plain decoding exactly.
+- After a wrong option, `quench-server` and `quench-generate` point to `--help` instead of printing every option.
+
+### Fixed
+
+- The programs find each other and `stages.metallib` when you start them by name from `PATH` or through a link, which is how Homebrew installs them.
+- `quench check` works out Qwen4's memory from the graph it will run instead of an estimate. ([#8](https://github.com/DeeStiz/quench/pull/8))
+
+## 0.1.1
+
+- The programs run on macOS 26.2 and later. 0.1.0 needed 27.3.
+
+## 0.1.0
+
+The first public release: the command line, the fixed-token generator, the chat server, the tuning and decision tools, and their Metal library.
