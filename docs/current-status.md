@@ -47,7 +47,8 @@ This is the only list of open work. When an item ships or is dropped, delete it 
 - **Muse Glimmer images and video.** Load the vision tower, adapter and projection from shard 4, which stay [unmapped](muse-glimmer.md#checkpoint-format-fractional_q4) today.
 - **Qwen3-TTS.** Clone a voice from a clip plus its transcript, which should sound closer than [the clip alone](qwen3-tts.md). Then decide whether Qwen3-TTS replaces Supertonic 2. ONNX Runtime stays optional, and a Metal port of Qwen3-ASR is [deferred](speech.md#removing-onnx-runtime).
 - **ACE-Music.** Compare longer tracks on the [real weights](ace-music.md#validation-levels) with upstream, and listen for what each optional precision mode changes.
-- **New formats and families.** Dense GQA (`qwen3`, `llama`), mixed-bit MLX affine and GGUF conversion come first, then `gpt_oss` 20B and Laya. The [specifications](roadmap-models.md) list what each one needs.
+- **New formats and families.** Dense GQA (`qwen3`, `llama`), mixed-bit MLX affine and GGUF conversion come first, then `gpt_oss` 20B and Laya. The [specifications](roadmap-models.md) list what each one needs. A [shared decoder](roadmap-models.md#shared-decoder-for-standard-language-models) is proposed for the language models among them, with more families and an order of work.
+- **Tokenizer rules.** Take the split rules and `ignore_merges` from the tokenizer file, and refuse unknown rules. LFM3 and Inkling-2 get a few tokens [wrong today](roadmap-models.md#tokenizers).
 - **Import from the Hub.** Inspect a checkpoint before downloading it, quote its disk and memory cost, and convert weights that can't be used as they are ([plan](runtime.md#import-and-planning-goals)).
 
 ### Speed

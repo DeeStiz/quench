@@ -36,7 +36,7 @@ Required changes before enabling mixed affine:
 
 ### Dense GQA (`qwen3` and `llama`)
 
-A [shared decoder](#shared-decoder-for-standard-language-models) is proposed as the way to finish these two. Target configs verified from Hugging Face:
+Target configs verified from Hugging Face:
 
 | Field | `mlx-community/Qwen3-8B-4bit` | `mlx-community/Meta-Llama-3.1-8B-Instruct-4bit` |
 | --- | --- | --- |
@@ -50,9 +50,7 @@ A [shared decoder](#shared-decoder-for-standard-language-models) is proposed as 
 | `vocab_size` / tied | 151,936 / false | 128,256 / false |
 | Quantization | MLX affine 4-bit g64 | MLX affine 4-bit g64 |
 
-The config parser and tensor manifest ([`src/dense_gqa_config.c`](../src/dense_gqa_config.c)) and the Metal-free graph builder ([`src/dense_gqa_graph.c`](../src/dense_gqa_graph.c)) are in place and tested. A runnable adapter still needs:
-1. `llama3` frequency-band RoPE scaling in the kernels. The config parser already reads it.
-2. Adapter (`src/dense_gqa.c`), planner (`src/plan_dense_gqa.c`), chat formats, `model_family.c` rows, and full GPU parity vs `mlx_lm`.
+The config parser and tensor manifest ([`src/dense_gqa_config.c`](../src/dense_gqa_config.c)) and the Metal-free graph builder ([`src/dense_gqa_graph.c`](../src/dense_gqa_graph.c)) are in place and tested. The [shared decoder](#shared-decoder-for-standard-language-models) proposal covers what is left.
 
 ## Larger models and other Macs
 
@@ -104,7 +102,7 @@ This section proposes one loop, one graph builder and one planner for models mad
 | --- | --- | --- |
 | 1 | Which models use the shared decoder? | Qwen3, Llama, gpt-oss and Qwen3-MoE. Qwen3.5-MoE and Gemma 4 E2B/E4B extend the adapters that already run most of their layers |
 | 2 | Should new families render prompts with the checkpoint's own template? | Yes, through a small Jinja interpreter in C, once its output matches the reference |
-| 3 | May Gemma 4 E2B and E4B go before Qwen3.5-MoE? | Yes. They fit 16 GB Macs, E4B has the highest download count here, and Qwen3.5-MoE has to wait for the Qwen3.5 decode work |
+| 3 | May Gemma 4 E2B and E4B go before Qwen3.5-MoE? | Yes. They fit 16 GB Macs, which a 20 GB Qwen3.5-MoE does not, and E4B has the highest download count here. The drawback is that they would probably decode slower than mlx-lm at first ([speed](#speed)) |
 | 4 | Which checkpoints may be downloaded for testing? | The six [listed below](#checkpoints-for-testing), 16.3 GB in all |
 
 ### Where each family goes
@@ -127,7 +125,7 @@ A model goes to the adapter that already runs its layer types. The shared decode
 
 The alternative for question 1 is to put every model on the shared decoder. That would mean building Qwen3.5's GatedDeltaNet a second time, and Gemma 4's extra norms, logit cap and 256- and 512-wide attention.
 
-### The shared decoder
+### How it works
 
 | File | What it does | Starts from |
 | --- | --- | --- |
@@ -136,7 +134,7 @@ The alternative for question 1 is to put every model on the shared decoder. That
 | `src/decoder_graph.c` | Builds the graph, without Metal | [`src/dense_gqa_graph.c`](../src/dense_gqa_graph.c), [`src/lfm3_graph.c`](../src/lfm3_graph.c) |
 | `src/decoder.c` | The engine loop | About 600 lines of [`src/lfm3.c`](../src/lfm3.c) |
 | `src/plan_decoder.c` | Memory plan for `quench check` | [`src/plan_lfm3.c`](../src/plan_lfm3.c) |
-| `src/decoder.metal` | RoPE from a table, attention for 64- and 128-wide heads | [`src/muse_glimmer.metal`](../src/muse_glimmer.metal) |
+| `src/decoder.metal` | RoPE from a table, attention for 64- and 128-wide heads | [`src/muse_glimmer.metal`](../src/muse_glimmer.metal), the new Qwen3.5 decode kernels |
 
 The `dense_gqa` files are absorbed and their tests kept. Nothing else uses them.
 
@@ -152,7 +150,7 @@ The builder makes no Metal calls, so the planner can run the same code to count 
 
 - **RoPE.** The CPU computes a table of frequencies for the plain, `llama3` and YaRN variants, and one kernel reads it. The tables can be tested without a GPU.
 - **Sliding windows.** The cache is a ring holding the window plus one prompt chunk, as in LFM3, so rejected drafts need no undo.
-- **Head width.** The fast attention kernels that LFM3 and Glimmer share only take 128-wide heads. Llama 3.2 1B and gpt-oss use 64, so the new kernels cover both. Qwen3.5's `q35_attention` also takes 64, but it has a different cache layout and no prompt version below 256. Tests use it as a cross-check.
+- **Attention.** The fast kernels in the tree take 128-wide heads (Glimmer, LFM3) or 256-wide ones (Qwen3.5). Llama 3.2 1B and gpt-oss need 64, so the decoder brings its own for 64 and 128, with 2, 3, 4 or 8 query heads per key/value head. `q35_attention` takes any width up to 256 in steps of 32, but runs a slower loop below 256. Tests use it as a cross-check.
 - **Experts.** One builder for expert layers serves this decoder and the Qwen3.5 adapter. It uses Gemma 4's kernels, which take up to 256 experts of any width divisible by 64. New are a SiLU kernel for short batches and routing without Gemma's per-expert scale.
 - **Activations.** SwiGLU, and gpt-oss's clamped form of it. GeGLU has a value in the layer description, but no planned family on this decoder uses it, so its kernels wait.
 - **F16 scales.** Llama's MLX exports store scales, biases and norms in F16, and the kernels read BF16. The plan is to convert them while loading. In a simulation of a million weights this moved a 4-bit weight by at most 0.09 of a quantization step, where quantizing moves it by up to 0.5. Llama 3.2 1B against its FP32 reference is the check on a real file.
@@ -163,7 +161,21 @@ The loop is copied out of LFM3's, the newest and most general one. It has four h
 
 Existing adapters stay as they are. This adds one more copy of the loop now, and later families add none. LFM3 could move onto it and lose about 600 lines, but that is a separate decision.
 
-**Speed.** LFM3 decodes its 4-bit 2B model at 255–267 tokens per second on an M5 Max with this loop, without drafts. That has not been compared with mlx-lm, so the Qwen3 PR will give the first such number. Where general kernels cost a family too much, its description can name a fused one. LFM3's own fused kernel, with regrouped projections, cut a step from 4.23 to 3.87 ms.
+#### Speed
+
+This is the main risk. Quench decodes slower than mlx-lm on all three dense models that both engines [ran on December 22](experiments.md#december-22-2026-seven-models-on-one-4096-token-prompt):
+
+| 4-bit checkpoint | Quench, tokens/s | mlx-lm, tokens/s |
+| --- | ---: | ---: |
+| Qwen3.5 4B | 124.4 | 148.1 |
+| Qwen3.8 27B | 19.9 | 27.7 |
+| Gemma 4 12B | 38.8 | 48.8 |
+
+Qwen3 and Llama are dense too, so on today's kernels they would probably start with a similar gap. The Qwen3.5 decode work, still in progress, adds kernels that run the norm, the activation and the residual add inside the projection. An early version came close to mlx-lm on both Qwen models, though those numbers aren't in the repository yet. Its projection kernels aren't limited to Qwen3.5's layer sizes, so the shared decoder builds its decode step on them and merges after that work. Its own attention kernels follow the same approach.
+
+That should bring plain decoding about level with mlx-lm, not ahead of it. Drafts can go further when a reply repeats its prompt: in the same test, copied drafts took Gemma 4 12B from 38.8 to 116.6 tokens/s.
+
+Gemma 4 E2B and E4B run on the Gemma adapter, so they would probably start with a gap like the 12B's until its decode gets the same treatment.
 
 #### Registry
 
@@ -215,11 +227,11 @@ That is wrong for LFM3: 38 of 5,327 lines from this repository get different tok
 
 1. Tokenizer rules.
 2. The template interpreter, compared with jinja2 and with today's renderers.
-3. The shared decoder, with Qwen3.
+3. The shared decoder, with Qwen3. It merges after the Qwen3.5 decode work, whose kernels it uses.
 4. Llama. This is the first test of the 12-file, 400-line target.
 5. Text-only LFM3 and Ornith-1.5-9B.
 6. Gemma 4 E2B and E4B, with a run of the 31B on real weights.
-7. Qwen3.5-MoE, after the Qwen3.5 decode work has merged.
+7. Qwen3.5-MoE.
 8. gpt-oss 20B.
 9. Qwen3-MoE.
 
