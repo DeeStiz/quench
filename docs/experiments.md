@@ -372,6 +372,17 @@ These rows all start from one reading of the story, and Supertonic speaks it a l
 | Groups of 128, as in `Uncensored-QAD-Q4-MLX` | The kernels pass the same tests at 128. No such file has been run. | Refused for now. |
 | [Shorter vocabulary](muse-glimmer.md#native-dflash-2) for the assistant | It gathers rows of a packed head. | Off for MLX files. Its cost was not measured. |
 
+**Meta's INT4 file exceeds the draft test's limit from 6 rows.** `tests/muse_glimmer_draft_gpu.py` read each BF16 score with its bytes swapped, so its limit for wide blocks (KL 0.03 from plain decoding) never applied. Read correctly, the MLX file passes and the INT4 file does not. `main` runs the same operations with the same kernels on that file, so MLX support did not cause this.
+
+| Turns of the test, INT4 file | Up to 5 rows | 6 rows | 16 rows |
+| --- | --- | --- | --- |
+| 500-ID prompt, 4 IDs | same as plain | KL 0.367 | KL 0.367 |
+| 2,041-ID prompt, 5 IDs | same as plain | last ID differs | last ID differs |
+| 2,041-ID prompt, 39 IDs | same as plain | KL 0.031 | KL 0.014 |
+| The other 19 | same as plain | KL 0.013 or less | KL 0.013 or less |
+
+On the 500-ID prompt the top ID stays the same but gets 71% instead of 33%. Of 353 draws, 7 differ at 6 rows and 8 at 16, within the test's limit of 5%. The cause is open. An FP32 pass over these turns is under way, to show which side is right.
+
 ## December 21, 2026: ideas from Strata 0.2.37
 
 [Strata 0.2.37](https://github.com/Niko1221/Strata/releases/tag/v0.2.37) (MIT) reworked its Qwen4 engine. No code was taken from it.
