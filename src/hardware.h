@@ -37,8 +37,8 @@ typedef struct {
 // every shading-language feature the kernels use (M1).
 #define QD_MIN_APPLE_FAMILY 7
 // The only family the engine has been run on (a 48 GiB M5 Max). Its measured
-// defaults (kernel calibration profiles, the 131,072-position Qwen4 default)
-// apply from this family up.
+// defaults (the 131,072-position Qwen4 default, Qwen3.5's matrix-unit prompt
+// kernels) apply from this family up.
 #define QD_VERIFIED_APPLE_FAMILY 10
 // The newest family Apple's feature tables name (M6); a larger number is a
 // GPU this build does not know.
@@ -62,8 +62,8 @@ typedef enum {
 
 typedef struct {
   qd_gpu_status status;
-  // The defaults measured on the verified family apply: kernel calibration
-  // profiles and the 131,072-position Qwen4 default (src/tuning.h).
+  // The defaults measured on the verified family apply: the 131,072-position
+  // Qwen4 default (src/tuning.h) and Qwen3.5's matrix-unit prompt kernels.
   uint8_t tuned;
   // The chip generation: "M5" from the device name, else from the family
   // ("M3 or M4"), "future" past the newest known family, "" when unknown.

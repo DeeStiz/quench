@@ -53,7 +53,7 @@ The config parser and tensor manifest ([`src/dense_gqa_config.c`](../src/dense_g
 1. `llama3` frequency-band RoPE scaling in the kernels. The config parser already reads it.
 2. Adapter (`src/dense_gqa.c`), planner (`src/plan_dense_gqa.c`), chat formats, `model_family.c` rows, and full GPU parity vs `mlx_lm`.
 
-## Larger models and other Macs
+## Larger models
 
 ### `gpt_oss` 20B (`mlx-community/gpt-oss-20b-MXFP4-Q8`)
 
@@ -80,10 +80,3 @@ Verified from Hub `encoder/config.json` and model card:
 
 - 763B total parameters, 40 layers, `H = 5120`, `head_dim = 512`, `max_position_embeddings = 1M`.
 - Exceeds 48 GiB unified memory even at 2–4 bits/param; requires a dedicated SSD-streaming/Mac-Studio architecture and custom MLA/attention kernels. Not planned for the 48 GiB M5 Max target.
-
-### M1–M4 and 16–32 GiB Mac portability checklist
-
-[hardware.md](hardware.md) marks Apple GPU families 7–9 (M1–M4) as "expected to work, unverified". Without physical hardware, `quench check --memory-gib G --gpu-family F` only models assumed limits (two-thirds working set below 36 GiB, three-quarters from 36 GiB). Before promoting any family to verified on M1–M4:
-1. Run `make portable-test` and `tests/stage_test.py` on each target chip (check Metal 4 / simdgroup / residency-set limits and `currentAllocatedSize`).
-2. Run `build/plan_probe` and refresh [memory-planning.md](memory-planning.md) working-set and largest-buffer ratios.
-3. Verify BF16 and NVFP4 KV parity + thermal behavior on representative 4B/8B/27B checkpoints at 16, 24 and 32 GiB budgets.
