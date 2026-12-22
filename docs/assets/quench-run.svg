@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 779 340" width="779" height="340">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 779 680" width="779" height="680">
 <style>
 text{font:14px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;animation:show 1ms backwards}
 @keyframes show{from{opacity:0}}
@@ -8,7 +8,7 @@ text{font:14px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;animation:sh
 .prompt{fill:#F97316}
 .typed{fill:#F8FAFC}
 </style>
-<rect x=".5" y=".5" width="778" height="339" rx="10" fill="#0F172A" stroke="#334155"/>
+<rect x=".5" y=".5" width="778" height="679" rx="10" fill="#0F172A" stroke="#334155"/>
 <text class="prompt" x="20.0" y="34" textLength="8.4" style="animation-delay:0.00s">$</text>
 <text class="typed" x="36.8" y="34" textLength="8.4" style="animation-delay:1.00s">q</text>
 <text class="typed" x="45.2" y="34" textLength="8.4" style="animation-delay:1.03s">u</text>
@@ -16,118 +16,138 @@ text{font:14px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;animation:sh
 <text class="typed" x="62.0" y="34" textLength="8.4" style="animation-delay:1.13s">n</text>
 <text class="typed" x="70.4" y="34" textLength="8.4" style="animation-delay:1.17s">c</text>
 <text class="typed" x="78.8" y="34" textLength="8.4" style="animation-delay:1.20s">h</text>
-<text class="typed" x="95.6" y="34" textLength="8.4" style="animation-delay:1.27s">l</text>
+<text class="typed" x="95.6" y="34" textLength="8.4" style="animation-delay:1.30s">l</text>
 <text class="typed" x="104.0" y="34" textLength="8.4" style="animation-delay:1.33s">i</text>
 <text class="typed" x="112.4" y="34" textLength="8.4" style="animation-delay:1.37s">s</text>
-<text class="typed" x="120.8" y="34" textLength="8.4" style="animation-delay:1.40s">t</text>
-<text class="text" x="20.0" y="54" textLength="42.0" style="animation-delay:1.50s">MODEL</text>
-<text class="text" x="372.8" y="54" textLength="50.4" style="animation-delay:1.50s">FAMILY</text>
-<text class="text" x="591.2" y="54" textLength="33.6" style="animation-delay:1.50s">SIZE</text>
-<text class="text" x="641.6" y="54" textLength="109.2" style="animation-delay:1.50s">FITS THIS MAC</text>
-<text class="text" x="20.0" y="74" textLength="159.6" style="animation-delay:1.50s">LFM3-VL-2B-MLX-4bit</text>
-<text class="text" x="372.8" y="74" textLength="33.6" style="animation-delay:1.50s">LFM3</text>
-<text class="text" x="574.4" y="74" textLength="50.4" style="animation-delay:1.50s">1.6 GB</text>
-<text class="text" x="641.6" y="74" textLength="25.2" style="animation-delay:1.50s">yes</text>
-<text class="text" x="20.0" y="94" textLength="336.0" style="animation-delay:1.77s">NemoChonk.2026.Nano.95BA7B.MXFP4-MiSTRAL</text>
-<text class="text" x="372.8" y="94" textLength="159.6" style="animation-delay:1.77s">Mistral 5 NemoChonk</text>
-<text class="text" x="566.0" y="94" textLength="58.8" style="animation-delay:1.77s">63.3 GB</text>
-<text class="text" x="641.6" y="94" textLength="16.8" style="animation-delay:1.77s">no</text>
-<text class="text" x="20.0" y="114" textLength="126.0" style="animation-delay:1.80s">Qwen3.5-4B-4bit</text>
-<text class="text" x="372.8" y="114" textLength="58.8" style="animation-delay:1.80s">Qwen3.5</text>
-<text class="text" x="574.4" y="114" textLength="50.4" style="animation-delay:1.80s">3.1 GB</text>
-<text class="text" x="641.6" y="114" textLength="25.2" style="animation-delay:1.80s">yes</text>
-<text class="text" x="20.0" y="134" textLength="134.4" style="animation-delay:1.80s">Qwen3.8-27B-4bit</text>
-<text class="text" x="372.8" y="134" textLength="58.8" style="animation-delay:1.80s">Qwen3.5</text>
-<text class="text" x="566.0" y="134" textLength="58.8" style="animation-delay:1.80s">16.1 GB</text>
-<text class="text" x="641.6" y="134" textLength="25.2" style="animation-delay:1.80s">yes</text>
-<text class="text" x="20.0" y="154" textLength="193.2" style="animation-delay:1.80s">gemma-4-26b-a4b-it-4bit</text>
-<text class="text" x="372.8" y="154" textLength="58.8" style="animation-delay:1.80s">Gemma 4</text>
-<text class="text" x="566.0" y="154" textLength="58.8" style="animation-delay:1.80s">15.4 GB</text>
-<text class="text" x="641.6" y="154" textLength="25.2" style="animation-delay:1.80s">yes</text>
-<text class="prompt" x="20.0" y="174" textLength="8.4" style="animation-delay:1.83s">$</text>
-<text class="typed" x="36.8" y="174" textLength="8.4" style="animation-delay:2.83s">q</text>
-<text class="typed" x="45.2" y="174" textLength="8.4" style="animation-delay:2.87s">u</text>
-<text class="typed" x="53.6" y="174" textLength="8.4" style="animation-delay:2.90s">e</text>
-<text class="typed" x="62.0" y="174" textLength="8.4" style="animation-delay:2.93s">n</text>
-<text class="typed" x="70.4" y="174" textLength="8.4" style="animation-delay:2.97s">c</text>
-<text class="typed" x="78.8" y="174" textLength="8.4" style="animation-delay:3.03s">h</text>
-<text class="typed" x="95.6" y="174" textLength="8.4" style="animation-delay:3.10s">r</text>
-<text class="typed" x="104.0" y="174" textLength="8.4" style="animation-delay:3.13s">u</text>
-<text class="typed" x="112.4" y="174" textLength="8.4" style="animation-delay:3.17s">n</text>
-<text class="typed" x="129.2" y="174" textLength="8.4" style="animation-delay:3.23s">Q</text>
-<text class="typed" x="137.6" y="174" textLength="8.4" style="animation-delay:3.27s">w</text>
-<text class="typed" x="146.0" y="174" textLength="8.4" style="animation-delay:3.33s">e</text>
-<text class="typed" x="154.4" y="174" textLength="8.4" style="animation-delay:3.37s">n</text>
-<text class="typed" x="162.8" y="174" textLength="8.4" style="animation-delay:3.40s">3</text>
-<text class="typed" x="171.2" y="174" textLength="8.4" style="animation-delay:3.43s">.</text>
-<text class="typed" x="179.6" y="174" textLength="8.4" style="animation-delay:3.47s">5</text>
-<text class="typed" x="188.0" y="174" textLength="8.4" style="animation-delay:3.50s">-</text>
-<text class="typed" x="196.4" y="174" textLength="8.4" style="animation-delay:3.57s">4</text>
-<text class="typed" x="204.8" y="174" textLength="8.4" style="animation-delay:3.60s">B</text>
-<text class="typed" x="213.2" y="174" textLength="8.4" style="animation-delay:3.63s">-</text>
-<text class="typed" x="221.6" y="174" textLength="8.4" style="animation-delay:3.67s">4</text>
-<text class="typed" x="230.0" y="174" textLength="8.4" style="animation-delay:3.70s">b</text>
-<text class="typed" x="238.4" y="174" textLength="8.4" style="animation-delay:3.73s">i</text>
-<text class="typed" x="246.8" y="174" textLength="8.4" style="animation-delay:3.77s">t</text>
-<text class="typed" x="263.6" y="174" textLength="8.4" style="animation-delay:3.87s">"</text>
-<text class="typed" x="272.0" y="174" textLength="8.4" style="animation-delay:3.90s">W</text>
-<text class="typed" x="280.4" y="174" textLength="8.4" style="animation-delay:3.93s">h</text>
-<text class="typed" x="288.8" y="174" textLength="8.4" style="animation-delay:3.97s">y</text>
-<text class="typed" x="305.6" y="174" textLength="8.4" style="animation-delay:4.07s">i</text>
-<text class="typed" x="314.0" y="174" textLength="8.4" style="animation-delay:4.10s">s</text>
-<text class="typed" x="330.8" y="174" textLength="8.4" style="animation-delay:4.17s">t</text>
-<text class="typed" x="339.2" y="174" textLength="8.4" style="animation-delay:4.20s">h</text>
-<text class="typed" x="347.6" y="174" textLength="8.4" style="animation-delay:4.23s">e</text>
-<text class="typed" x="364.4" y="174" textLength="8.4" style="animation-delay:4.33s">s</text>
-<text class="typed" x="372.8" y="174" textLength="8.4" style="animation-delay:4.37s">k</text>
-<text class="typed" x="381.2" y="174" textLength="8.4" style="animation-delay:4.40s">y</text>
-<text class="typed" x="398.0" y="174" textLength="8.4" style="animation-delay:4.47s">b</text>
-<text class="typed" x="406.4" y="174" textLength="8.4" style="animation-delay:4.53s">l</text>
-<text class="typed" x="414.8" y="174" textLength="8.4" style="animation-delay:4.57s">u</text>
-<text class="typed" x="423.2" y="174" textLength="8.4" style="animation-delay:4.60s">e</text>
-<text class="typed" x="431.6" y="174" textLength="8.4" style="animation-delay:4.63s">?</text>
-<text class="typed" x="448.4" y="174" textLength="8.4" style="animation-delay:4.70s">A</text>
-<text class="typed" x="456.8" y="174" textLength="8.4" style="animation-delay:4.73s">n</text>
-<text class="typed" x="465.2" y="174" textLength="8.4" style="animation-delay:4.80s">s</text>
-<text class="typed" x="473.6" y="174" textLength="8.4" style="animation-delay:4.83s">w</text>
-<text class="typed" x="482.0" y="174" textLength="8.4" style="animation-delay:4.87s">e</text>
-<text class="typed" x="490.4" y="174" textLength="8.4" style="animation-delay:4.90s">r</text>
-<text class="typed" x="507.2" y="174" textLength="8.4" style="animation-delay:4.97s">i</text>
-<text class="typed" x="515.6" y="174" textLength="8.4" style="animation-delay:5.00s">n</text>
-<text class="typed" x="532.4" y="174" textLength="8.4" style="animation-delay:5.10s">t</text>
-<text class="typed" x="540.8" y="174" textLength="8.4" style="animation-delay:5.13s">h</text>
-<text class="typed" x="549.2" y="174" textLength="8.4" style="animation-delay:5.17s">r</text>
-<text class="typed" x="557.6" y="174" textLength="8.4" style="animation-delay:5.20s">e</text>
-<text class="typed" x="566.0" y="174" textLength="8.4" style="animation-delay:5.23s">e</text>
-<text class="typed" x="582.8" y="174" textLength="8.4" style="animation-delay:5.33s">s</text>
-<text class="typed" x="591.2" y="174" textLength="8.4" style="animation-delay:5.37s">e</text>
-<text class="typed" x="599.6" y="174" textLength="8.4" style="animation-delay:5.40s">n</text>
-<text class="typed" x="608.0" y="174" textLength="8.4" style="animation-delay:5.43s">t</text>
-<text class="typed" x="616.4" y="174" textLength="8.4" style="animation-delay:5.47s">e</text>
-<text class="typed" x="624.8" y="174" textLength="8.4" style="animation-delay:5.50s">n</text>
-<text class="typed" x="633.2" y="174" textLength="8.4" style="animation-delay:5.57s">c</text>
-<text class="typed" x="641.6" y="174" textLength="8.4" style="animation-delay:5.60s">e</text>
-<text class="typed" x="650.0" y="174" textLength="8.4" style="animation-delay:5.63s">s</text>
-<text class="typed" x="658.4" y="174" textLength="8.4" style="animation-delay:5.67s">.</text>
-<text class="typed" x="666.8" y="174" textLength="8.4" style="animation-delay:5.70s">"</text>
-<text class="text" x="20.0" y="194" textLength="218.4" style="animation-delay:5.83s">Loading Qwen3.5-4B-4bit...</text>
-<text class="text" x="20.0" y="214" textLength="67.2" style="animation-delay:6.80s">Sunlight</text>
-<text class="text" x="95.6" y="214" textLength="319.2" style="animation-delay:6.83s">appears white but is actually composed</text>
-<text class="text" x="423.2" y="214" textLength="168.0" style="animation-delay:6.87s">of all colors of the</text>
-<text class="text" x="599.6" y="214" textLength="159.6" style="animation-delay:6.90s">visible spectrum. W</text>
-<text class="text" x="20.0" y="234" textLength="67.2" style="animation-delay:6.90s">hen this</text>
-<text class="text" x="95.6" y="234" textLength="260.4" style="animation-delay:6.93s">light enters Earth's atmosphere</text>
-<text class="text" x="356.0" y="234" textLength="151.2" style="animation-delay:6.97s">, it collides with</text>
-<text class="text" x="515.6" y="234" textLength="235.2" style="animation-delay:7.00s">gas molecules and particles,</text>
-<text class="text" x="20.0" y="254" textLength="58.8" style="animation-delay:7.00s">causing</text>
-<text class="text" x="87.2" y="254" textLength="268.8" style="animation-delay:7.03s">shorter wavelengths like blue to</text>
-<text class="text" x="364.4" y="254" textLength="294.0" style="animation-delay:7.07s">scatter more frequently than longer</text>
-<text class="text" x="666.8" y="254" textLength="92.4" style="animation-delay:7.10s">wavelengths</text>
-<text class="text" x="28.4" y="274" textLength="117.6" style="animation-delay:7.10s">like red. This</text>
-<text class="text" x="154.4" y="274" textLength="302.4" style="animation-delay:7.13s">scattered blue light is what reaches</text>
-<text class="text" x="465.2" y="274" textLength="168.0" style="animation-delay:7.17s">our eyes, making the</text>
-<text class="text" x="641.6" y="274" textLength="117.6" style="animation-delay:7.20s">sky appear blu</text>
-<text class="text" x="20.0" y="294" textLength="100.8" style="animation-delay:7.20s">e during the</text>
-<text class="text" x="129.2" y="294" textLength="33.6" style="animation-delay:7.23s">day.</text>
-<text class="dim" x="20.0" y="314" textLength="210.0" style="animation-delay:7.23s">68 tokens, 156 per second</text>
+<text class="typed" x="120.8" y="34" textLength="8.4" style="animation-delay:1.43s">t</text>
+<text class="text" x="20.0" y="54" textLength="42.0" style="animation-delay:1.53s">MODEL</text>
+<text class="text" x="372.8" y="54" textLength="50.4" style="animation-delay:1.53s">FAMILY</text>
+<text class="text" x="591.2" y="54" textLength="33.6" style="animation-delay:1.53s">SIZE</text>
+<text class="text" x="641.6" y="54" textLength="109.2" style="animation-delay:1.53s">FITS THIS MAC</text>
+<text class="text" x="20.0" y="74" textLength="159.6" style="animation-delay:1.53s">LFM3-VL-2B-MLX-4bit</text>
+<text class="text" x="372.8" y="74" textLength="33.6" style="animation-delay:1.53s">LFM3</text>
+<text class="text" x="574.4" y="74" textLength="50.4" style="animation-delay:1.53s">1.6 GB</text>
+<text class="text" x="641.6" y="74" textLength="25.2" style="animation-delay:1.53s">yes</text>
+<text class="text" x="20.0" y="94" textLength="336.0" style="animation-delay:1.83s">NemoChonk.2026.Nano.95BA7B.MXFP4-MiSTRAL</text>
+<text class="text" x="372.8" y="94" textLength="159.6" style="animation-delay:1.83s">Mistral 5 NemoChonk</text>
+<text class="text" x="566.0" y="94" textLength="58.8" style="animation-delay:1.83s">63.3 GB</text>
+<text class="text" x="641.6" y="94" textLength="16.8" style="animation-delay:1.83s">no</text>
+<text class="text" x="20.0" y="114" textLength="126.0" style="animation-delay:1.83s">Qwen3.5-4B-4bit</text>
+<text class="text" x="372.8" y="114" textLength="58.8" style="animation-delay:1.83s">Qwen3.5</text>
+<text class="text" x="574.4" y="114" textLength="50.4" style="animation-delay:1.83s">3.1 GB</text>
+<text class="text" x="641.6" y="114" textLength="25.2" style="animation-delay:1.83s">yes</text>
+<text class="text" x="20.0" y="134" textLength="134.4" style="animation-delay:1.87s">Qwen3.8-27B-4bit</text>
+<text class="text" x="372.8" y="134" textLength="58.8" style="animation-delay:1.87s">Qwen3.5</text>
+<text class="text" x="566.0" y="134" textLength="58.8" style="animation-delay:1.87s">16.1 GB</text>
+<text class="text" x="641.6" y="134" textLength="25.2" style="animation-delay:1.87s">yes</text>
+<text class="text" x="20.0" y="154" textLength="193.2" style="animation-delay:1.87s">gemma-4-26b-a4b-it-4bit</text>
+<text class="text" x="372.8" y="154" textLength="58.8" style="animation-delay:1.87s">Gemma 4</text>
+<text class="text" x="566.0" y="154" textLength="58.8" style="animation-delay:1.87s">15.4 GB</text>
+<text class="text" x="641.6" y="154" textLength="25.2" style="animation-delay:1.87s">yes</text>
+<text class="prompt" x="20.0" y="174" textLength="8.4" style="animation-delay:1.87s">$</text>
+<text class="typed" x="36.8" y="174" textLength="8.4" style="animation-delay:2.90s">q</text>
+<text class="typed" x="45.2" y="174" textLength="8.4" style="animation-delay:2.93s">u</text>
+<text class="typed" x="53.6" y="174" textLength="8.4" style="animation-delay:2.97s">e</text>
+<text class="typed" x="62.0" y="174" textLength="8.4" style="animation-delay:3.00s">n</text>
+<text class="typed" x="70.4" y="174" textLength="8.4" style="animation-delay:3.03s">c</text>
+<text class="typed" x="78.8" y="174" textLength="8.4" style="animation-delay:3.10s">h</text>
+<text class="typed" x="95.6" y="174" textLength="8.4" style="animation-delay:3.17s">r</text>
+<text class="typed" x="104.0" y="174" textLength="8.4" style="animation-delay:3.20s">u</text>
+<text class="typed" x="112.4" y="174" textLength="8.4" style="animation-delay:3.23s">n</text>
+<text class="typed" x="129.2" y="174" textLength="8.4" style="animation-delay:3.33s">Q</text>
+<text class="typed" x="137.6" y="174" textLength="8.4" style="animation-delay:3.37s">w</text>
+<text class="typed" x="146.0" y="174" textLength="8.4" style="animation-delay:3.43s">e</text>
+<text class="typed" x="154.4" y="174" textLength="8.4" style="animation-delay:3.47s">n</text>
+<text class="typed" x="162.8" y="174" textLength="8.4" style="animation-delay:3.50s">3</text>
+<text class="typed" x="171.2" y="174" textLength="8.4" style="animation-delay:3.53s">.</text>
+<text class="typed" x="179.6" y="174" textLength="8.4" style="animation-delay:3.57s">5</text>
+<text class="typed" x="188.0" y="174" textLength="8.4" style="animation-delay:3.60s">-</text>
+<text class="typed" x="196.4" y="174" textLength="8.4" style="animation-delay:3.67s">4</text>
+<text class="typed" x="204.8" y="174" textLength="8.4" style="animation-delay:3.70s">B</text>
+<text class="typed" x="213.2" y="174" textLength="8.4" style="animation-delay:3.73s">-</text>
+<text class="typed" x="221.6" y="174" textLength="8.4" style="animation-delay:3.77s">4</text>
+<text class="typed" x="230.0" y="174" textLength="8.4" style="animation-delay:3.80s">b</text>
+<text class="typed" x="238.4" y="174" textLength="8.4" style="animation-delay:3.87s">i</text>
+<text class="typed" x="246.8" y="174" textLength="8.4" style="animation-delay:3.90s">t</text>
+<text class="typed" x="263.6" y="174" textLength="8.4" style="animation-delay:3.97s">"</text>
+<text class="typed" x="272.0" y="174" textLength="8.4" style="animation-delay:4.03s">W</text>
+<text class="typed" x="280.4" y="174" textLength="8.4" style="animation-delay:4.07s">h</text>
+<text class="typed" x="288.8" y="174" textLength="8.4" style="animation-delay:4.10s">y</text>
+<text class="typed" x="305.6" y="174" textLength="8.4" style="animation-delay:4.20s">i</text>
+<text class="typed" x="314.0" y="174" textLength="8.4" style="animation-delay:4.23s">s</text>
+<text class="typed" x="330.8" y="174" textLength="8.4" style="animation-delay:4.30s">t</text>
+<text class="typed" x="339.2" y="174" textLength="8.4" style="animation-delay:4.33s">h</text>
+<text class="typed" x="347.6" y="174" textLength="8.4" style="animation-delay:4.40s">e</text>
+<text class="typed" x="364.4" y="174" textLength="8.4" style="animation-delay:4.47s">s</text>
+<text class="typed" x="372.8" y="174" textLength="8.4" style="animation-delay:4.50s">k</text>
+<text class="typed" x="381.2" y="174" textLength="8.4" style="animation-delay:4.53s">y</text>
+<text class="typed" x="398.0" y="174" textLength="8.4" style="animation-delay:4.63s">b</text>
+<text class="typed" x="406.4" y="174" textLength="8.4" style="animation-delay:4.67s">l</text>
+<text class="typed" x="414.8" y="174" textLength="8.4" style="animation-delay:4.70s">u</text>
+<text class="typed" x="423.2" y="174" textLength="8.4" style="animation-delay:4.77s">e</text>
+<text class="typed" x="431.6" y="174" textLength="8.4" style="animation-delay:4.80s">?</text>
+<text class="typed" x="440.0" y="174" textLength="8.4" style="animation-delay:4.83s">"</text>
+<text class="text" x="20.0" y="194" textLength="218.4" style="animation-delay:4.90s">Loading Qwen3.5-4B-4bit...</text>
+<text class="text" x="20.0" y="214" textLength="201.6" style="animation-delay:5.93s">The sky appears blue due</text>
+<text class="text" x="230.0" y="214" textLength="277.2" style="animation-delay:5.97s">to a phenomenon called **Rayleigh</text>
+<text class="text" x="515.6" y="214" textLength="109.2" style="animation-delay:6.00s">scattering**.</text>
+<text class="text" x="20.0" y="254" textLength="176.4" style="animation-delay:6.00s">When sunlight reaches</text>
+<text class="text" x="204.8" y="254" textLength="218.4" style="animation-delay:6.03s">the Earth's atmosphere, it</text>
+<text class="text" x="431.6" y="254" textLength="327.6" style="animation-delay:6.07s">encounters gas molecules (mostly nitrog</text>
+<text class="text" x="20.0" y="274" textLength="16.8" style="animation-delay:6.07s">en</text>
+<text class="text" x="45.2" y="274" textLength="260.4" style="animation-delay:6.10s">and oxygen) and small particles</text>
+<text class="text" x="305.6" y="274" textLength="176.4" style="animation-delay:6.13s">. Sunlight is made up</text>
+<text class="text" x="490.4" y="274" textLength="243.6" style="animation-delay:6.17s">of a spectrum of colors, each</text>
+<text class="text" x="742.4" y="274" textLength="16.8" style="animation-delay:6.20s">wi</text>
+<text class="text" x="20.0" y="294" textLength="260.4" style="animation-delay:6.20s">th a different wavelength. Blue</text>
+<text class="text" x="288.8" y="294" textLength="294.0" style="animation-delay:6.23s">light has a shorter wavelength than</text>
+<text class="text" x="591.2" y="294" textLength="159.6" style="animation-delay:6.27s">other colors in the</text>
+<text class="text" x="20.0" y="314" textLength="134.4" style="animation-delay:6.27s">visible spectrum</text>
+<text class="text" x="154.4" y="314" textLength="193.2" style="animation-delay:6.30s">, such as red or yellow</text>
+<text class="text" x="347.6" y="314" textLength="8.4" style="animation-delay:6.33s">.</text>
+<text class="text" x="20.0" y="354" textLength="193.2" style="animation-delay:6.33s">Here is how the process</text>
+<text class="text" x="221.6" y="354" textLength="50.4" style="animation-delay:6.37s">works:</text>
+<text class="text" x="20.0" y="394" textLength="16.8" style="animation-delay:6.37s">1.</text>
+<text class="text" x="53.6" y="394" textLength="151.2" style="animation-delay:6.40s">**Scattering**: As</text>
+<text class="text" x="213.2" y="394" textLength="327.6" style="animation-delay:6.43s">sunlight passes through the atmosphere,</text>
+<text class="text" x="549.2" y="394" textLength="210.0" style="animation-delay:6.47s">the shorter blue waveleng</text>
+<text class="text" x="20.0" y="414" textLength="142.8" style="animation-delay:6.47s">ths are scattered</text>
+<text class="text" x="171.2" y="414" textLength="285.6" style="animation-delay:6.50s">more strongly by the gas molecules</text>
+<text class="text" x="465.2" y="414" textLength="268.8" style="animation-delay:6.53s">than the longer red wavelengths.</text>
+<text class="text" x="742.4" y="414" textLength="16.8" style="animation-delay:6.57s">Th</text>
+<text class="text" x="20.0" y="434" textLength="327.6" style="animation-delay:6.57s">is scattering happens in all directions</text>
+<text class="text" x="347.6" y="434" textLength="8.4" style="animation-delay:6.60s">.</text>
+<text class="text" x="20.0" y="454" textLength="16.8" style="animation-delay:6.60s">2.</text>
+<text class="text" x="53.6" y="454" textLength="16.8" style="animation-delay:6.60s">**</text>
+<text class="text" x="70.4" y="454" textLength="268.8" style="animation-delay:6.63s">Our Perspective**: When you look</text>
+<text class="text" x="347.6" y="454" textLength="159.6" style="animation-delay:6.67s">up at the sky (away</text>
+<text class="text" x="515.6" y="454" textLength="184.8" style="animation-delay:6.70s">from the sun), you are</text>
+<text class="text" x="708.8" y="454" textLength="50.4" style="animation-delay:6.73s">seeing</text>
+<text class="text" x="28.4" y="474" textLength="210.0" style="animation-delay:6.73s">this scattered blue light</text>
+<text class="text" x="246.8" y="474" textLength="235.2" style="animation-delay:6.77s">coming from every direction.</text>
+<text class="text" x="20.0" y="494" textLength="16.8" style="animation-delay:6.80s">3.</text>
+<text class="text" x="53.6" y="494" textLength="75.6" style="animation-delay:6.80s">**Why not</text>
+<text class="text" x="137.6" y="494" textLength="226.8" style="animation-delay:6.83s">violet?**: The sun actually</text>
+<text class="text" x="372.8" y="494" textLength="277.2" style="animation-delay:6.87s">emits more violet light than blue</text>
+<text class="text" x="658.4" y="494" textLength="100.8" style="animation-delay:6.90s">light, and v</text>
+<text class="text" x="20.0" y="514" textLength="117.6" style="animation-delay:6.90s">iolet light is</text>
+<text class="text" x="146.0" y="514" textLength="252.0" style="animation-delay:6.93s">scattered even more than blue.</text>
+<text class="text" x="406.4" y="514" textLength="218.4" style="animation-delay:6.97s">However, our eyes are much</text>
+<text class="text" x="633.2" y="514" textLength="117.6" style="animation-delay:7.00s">more sensitive</text>
+<text class="text" x="20.0" y="534" textLength="151.2" style="animation-delay:7.00s">to blue light than</text>
+<text class="text" x="179.6" y="534" textLength="268.8" style="animation-delay:7.03s">violet light. Additionally, some</text>
+<text class="text" x="456.8" y="534" textLength="260.4" style="animation-delay:7.07s">of the violet light is absorbed</text>
+<text class="text" x="725.6" y="534" textLength="33.6" style="animation-delay:7.10s">by t</text>
+<text class="text" x="20.0" y="554" textLength="252.0" style="animation-delay:7.10s">he upper atmosphere. Therefore</text>
+<text class="text" x="272.0" y="554" textLength="268.8" style="animation-delay:7.13s">, our brains perceive the sky as</text>
+<text class="text" x="549.2" y="554" textLength="201.6" style="animation-delay:7.17s">blue rather than violet.</text>
+<text class="text" x="20.0" y="594" textLength="193.2" style="animation-delay:7.20s">**In summary:** The sky</text>
+<text class="text" x="221.6" y="594" textLength="277.2" style="animation-delay:7.23s">is blue because the atmosphere sc</text>
+<text class="text" x="498.8" y="594" textLength="260.4" style="animation-delay:7.27s">atters shorter blue wavelengths</text>
+<text class="text" x="28.4" y="614" textLength="92.4" style="animation-delay:7.27s">of sunlight</text>
+<text class="text" x="129.2" y="614" textLength="344.4" style="animation-delay:7.30s">more effectively than longer wavelengths,</text>
+<text class="text" x="482.0" y="614" textLength="210.0" style="animation-delay:7.33s">and our eyes are tuned to</text>
+<text class="text" x="700.4" y="614" textLength="58.8" style="animation-delay:7.37s">see tha</text>
+<text class="text" x="20.0" y="634" textLength="193.2" style="animation-delay:7.37s">t scattered blue light.</text>
+<text class="dim" x="20.0" y="654" textLength="218.4" style="animation-delay:7.40s">266 tokens, 181 per second</text>
 </svg>

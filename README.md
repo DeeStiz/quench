@@ -11,11 +11,10 @@ Quench runs open language models on your Mac: Qwen, Gemma, Nemotron, LFM and [ot
 On an M5 Max with 48 GB, Qwen3.5 4B writes [175 tokens per second](docs/experiments.md#december-22-2026-qwen35-decode-kernels) and Gemma 4 26B writes [98](docs/experiments.md#december-22-2026-seven-models-on-one-4096-token-prompt), both after a 4,096-token prompt.
 
 <p>
-  <img alt="A terminal. quench list shows five models with their size and whether each fits this Mac. quench run then asks Qwen3.5 4B why the sky is blue, and it answers in three sentences: 68 tokens at 156 per second." src="docs/assets/quench-run.svg" width="779">
+  <img alt="A terminal. quench list shows five models with their size and whether each fits this Mac. quench run then asks Qwen3.5 4B why the sky is blue, and it explains Rayleigh scattering with a numbered list: 266 tokens at 181 per second." src="docs/assets/quench-run.svg" width="779">
 </p>
 
-Qwen3.5 4B on the same Mac, shown at real speed and including the time to load the model. This was recorded just before the change that brought the speed above.
-
+Qwen3.5 4B on the same Mac, shown at real speed and including the time to load the model.
 [Quickstart](#quickstart) · [Models to try](#models-to-try) · [Speed](#measured-performance) · [Supported models](#supported-models-and-lanes) · [Connect an app](docs/server.md#pointing-a-client-at-it) · [Docs](docs/README.md) · [Contributing](CONTRIBUTING.md)
 
 ---
