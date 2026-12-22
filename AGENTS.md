@@ -18,6 +18,12 @@ Read [README.md](README.md) and [current status](docs/current-status.md) first. 
   - Manual stop: `launchctl bootout gui/$(id -u)/<label>`. Killing the process only restarts it.
   - Start: `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/<label>.plist`.
   - After merging a server change, rebuild, pause consumers, drain requests and use `quench-build restart --consumers-paused` on a configured Mac. For manual recovery use `launchctl kickstart -k gui/$(id -u)/<label>`. This drops cached conversations. After a GPU window that validated the change, bring the service up on the new build; there is no need to restore the previous one first.
+- **GPU limits.** On a Mac that also runs the live server, every exclusive window stops it and holds up all other local jobs.
+  - Queue one window per PR, 10 minutes at most, and only when everything else in the PR is ready. If it finds a bug, fix that and queue one more. Ask the maintainer before using more.
+  - Skip models the PR provably does not touch: the operations, compiled kernels, loading code and decode loop are the same as on `main`. Say in the PR which models you skipped and how you know.
+  - Test on the smallest model that runs the changed code. Use a large one only when the change is about that model.
+  - Time only what the PR claims is faster.
+  - Do a dry run without the GPU before queueing, so a wrong path or missing file does not cost a window.
 - **Benchmarks.** Pin the model and reference revisions, inputs, and generation and prefill settings. Alternate fresh processes and check complete output IDs. Record timing boundaries, memory, thermal state and swap. Use oMLX only for comparisons. Keep model data and bulky traces out of commits.
 - **Workflow.** See [CONTRIBUTING.md](CONTRIBUTING.md) for the contributor and PR workflow. There is no GitHub Actions CI: pull requests are reviewed with Codex, and the checks above (portable suite on Linux, GPU checks on macOS) are run locally before merging.
 
