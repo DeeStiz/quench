@@ -278,7 +278,11 @@ mk/gguf.mk
 mk/decoder.mk
 src/decoder_config.h
 src/decoder_config.c
+src/decoder_graph.h
+src/decoder_graph.c
+src/decoder.metal
 tests/decoder_config_test.c
+tests/decoder_graph_test.c
 src/dense_gqa.h
 src/dense_gqa_config.c
 src/dense_gqa_graph.h
