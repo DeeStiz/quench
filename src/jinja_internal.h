@@ -167,7 +167,9 @@ struct qj_node {
   qj_value value;
   qj_node *a, *b, *c, *d, *next;
   const struct qj_builtin *builtin;
-  qj_node **args; // by parameter, NULL when not given; or arg_count targets
+  // arg_count arguments as written, each with its parameter's place as its
+  // symbol and the expression in a; or targets.
+  qj_node **args;
   uint32_t arg_count;
   qj_own *own, *own_else; // of b and c, when they are blocks
 };
@@ -293,6 +295,7 @@ qj_str qj_json(qj_arena *a, uint32_t line, qj_value v, const qj_json_style *styl
 // Evaluation
 qj_value qj_eval(qj_state *r, const qj_node *n);
 qj_value qj_apply(qj_state *r, const qj_node *n, qj_value in); // a filter or test on in
+void qj_check_lazy(qj_state *r, const qj_node *n, qj_value v);
 void qj_arguments(qj_state *r, const qj_node *n, qj_value args[QJ_MAX_PARAMS]);
 qj_value qj_attribute(qj_state *r, const qj_node *n, qj_value v, qj_str name);
 qj_value qj_item(qj_state *r, const qj_node *n, qj_value v, qj_value key);

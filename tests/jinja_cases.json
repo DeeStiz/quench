@@ -3,7 +3,6 @@
 "data": {"x": 3, "y": 0, "s": "Hello wörld", "e": "", "n": null, "t": true, "f": false, "r": 2.5, "l": [1, 2, 3], "w": ["b", "A", "c", "B"], "d": {"b": 1, "A": 2, "c": {"k": "v"}}, "o": [{"role": "user", "content": "hi", "n": 2}, {"role": "assistant", "content": "yo", "n": 1}, {"role": "tool", "n": 3}], "q": "it's", "qq": "say \"hi\"", "both": "it's \"x\"", "multi": "a\nb\tc\\d", "sp": "  pad \n", "u": "\u2003x\u00a0", "html": "<b>&</b>"},
 "renders": {
   "iterators": [
-    ["{% set g = [1,2]|map('int') %}{{ [1,2,1]|select('in', g)|list }}", "[1, 2]"],
     ["{% set g = [1,2]|map('int') %}{{ []|select('in', g|list)|list }}{{ g|list }}", "[][]"],
     ["{% set g = [1,2]|map('int') %}{{ g|select('in', g|list)|list }}", "[]"],
     ["{% set g = [1,2]|map('int') %}{{ [{'a': 1}, {'a': 2}]|rejectattr('a', 'in', g|list)|list }}", "[]"],
@@ -192,6 +191,12 @@
     ["{{ none in [none] }} {{ zz in [none] }}", "True False"]
   ],
   "filters": [
+    ["{% set g = ['a','b']|map('string') %}{{ 'a,b'|replace(new=g|first, old=g|first) }}", "a,a"],
+    ["{% set g = ['a','b']|map('string') %}{{ 'a,b'.replace(g|first, g|first) }}", "b,b"],
+    ["{% set g = ['a','b']|map('string') %}{{ ['a,b']|map('replace', new=g|first, old=g|first)|join }}", "a,a"],
+    ["{{ [[2, 1], [3]]|map('sort')|list }}", "[[1, 2], [3]]"],
+    ["{{ [{'a': [1, 2]}]|map(attribute='a')|map('join', '+')|list }}", "['1+2']"],
+    ["{% set g = [1]|map('int') %}{{ [g]|select('iterable')|list|length }}{{ g|list }}", "1[1]"],
     ["{% set n = namespace(x=1) %}{{ [n]|join(attribute='x') }}", "1"],
     ["{% set n = namespace(x=1) %}{{ ([n, n]|sort(attribute='x')|first).x }}", "1"],
     ["{% set n = namespace(x=1) %}{{ [1]|map('default', n.x)|list }}{{ n.x }}", "[1]1"],
@@ -722,6 +727,10 @@
     ["{% for i in l %}{{ loop.changed(i) }}{% endfor %}", "line 1: 'loop.changed' isn't supported"]
   ],
   "values": [
+    ["{% set g = [1,2]|map('int') %}{{ [1,2,1]|select('in', g)|list }}", "line 1: a filter like map or select can't read the result of a filter here"],
+    ["{% set g = [1,2,3]|map('int') %}{% set h = [g]|map('first') %}{{ g|first }}{{ h|list }}", "line 1: a filter like map or select can't read the result of a filter here"],
+    ["{% for i in [1, 2] %}{% set g = [loop]|map(attribute='index') %}{{ g|list }}{% endfor %}", "line 1: a filter like map or select can't read 'loop' here"],
+    ["{% set g = [1]|map('int') %}{{ [1]|select('in', g)|list }}", "line 1: a filter like map or select can't read the result of a filter here"],
     ["{% set n = namespace(x=1) %}{% set l = [n]|map('first') %}{% set n.x = 3 %}{{ n.x }}", "line 1: a namespace can't be looped over"],
     ["{% set n = namespace(x=1) %}{% set g = [n]|map(attribute='x') %}{% set n.x = 2 %}{{ g|join }}", "line 1: a filter like map or select can't read a namespace here"],
     ["{% set n = namespace(x=1) %}{{ [n]|selectattr('x')|list|length }}", "line 1: a filter like map or select can't read a namespace here"],

@@ -273,11 +273,10 @@ static qj_value *key_of(qj_state *r, const qj_node *n, const qj_dict *d, qj_str 
 qj_value qj_attribute(qj_state *r, const qj_node *n, qj_value v, qj_str name) {
   if (v.kind == QJ_UNDEFINED)
     qj_fail_undefined(&r->arena, n->line, v);
+  if (v.kind == QJ_LOOP || v.kind == QJ_NAMESPACE)
+    qj_check_lazy(r, n, v);
   if (v.kind == QJ_LOOP)
     return loop_attribute(r, v.loop, name);
-  // Between the filter and the first use of its result, 'set' could change it.
-  if (v.kind == QJ_NAMESPACE && r->lazy)
-    FAIL("a filter like map or select can't read a namespace here");
   qj_value *item =
       v.kind == QJ_DICT || v.kind == QJ_NAMESPACE ? key_of(r, n, v.dict, name) : NULL;
   if (item && !(v.kind == QJ_DICT &&
@@ -366,14 +365,23 @@ static qj_value slice(qj_state *r, const qj_node *n, qj_value v) {
   return list ? part : qj_string(text);
 }
 
+// Jinja2 runs filters like map and select when their result is read, and here
+// they run at once. So they can't read what may change in between.
+void qj_check_lazy(qj_state *r, const qj_node *n, qj_value v) {
+  if (r->lazy)
+    FAIL("a filter like map or select can't read %s here", qj_type(v));
+}
+
 qj_list qj_items(qj_state *r, const qj_node *n, qj_value v) {
   if (v.kind == QJ_LIST) {
     qj_list l = *v.list;
     if (l.shared)
       FAIL("the result of a filter can't be read again after a loop or filter took part of it. "
            "Use |list first");
-    if (l.form == QJ_STREAM)
+    if (l.form == QJ_STREAM) {
+      qj_check_lazy(r, n, v);
       v.list->count = 0; // can be read once
+    }
     return l;
   }
   if (v.kind == QJ_DICT) {
@@ -582,9 +590,8 @@ static qj_value call(qj_state *r, const qj_node *n) {
 }
 
 void qj_arguments(qj_state *r, const qj_node *n, qj_value args[QJ_MAX_PARAMS]) {
-  for (uint32_t i = 0; n->args && i < QJ_MAX_PARAMS; ++i)
-    if (n->args[i])
-      args[i] = qj_eval(r, n->args[i]);
+  for (uint32_t i = 0; i < n->arg_count; ++i)
+    args[n->args[i]->symbol] = qj_eval(r, n->args[i]->a);
 }
 
 qj_value qj_apply(qj_state *r, const qj_node *n, qj_value in) {

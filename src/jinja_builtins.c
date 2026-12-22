@@ -440,13 +440,14 @@ static qj_value map(qj_state *r, const qj_node *n, qj_value in, const qj_value *
   inner_call inner = inner_of(r, n);
   qj_list l = items_or_none(r, n, in);
   qj_value out = qj_new_list(&r->arena, l.count, QJ_STREAM);
+  bool outer = r->lazy;
   r->lazy = true;
   for (size_t i = 0; i < l.count; ++i) {
     qj_value v = inner.n ? run_inner(r, &inner, l.items[i]) : by_name(r, n, l.items[i], args[0]);
     bool missing = !inner.n && v.kind == QJ_UNDEFINED && args[1].kind != QJ_MISSING;
     out.list->items[i] = missing ? args[1] : v;
   }
-  r->lazy = false;
+  r->lazy = outer;
   return out;
 }
 
@@ -455,13 +456,14 @@ static qj_value keep(qj_state *r, const qj_node *n, qj_value in, qj_value attrib
   inner_call inner = inner_of(r, n);
   qj_list l = items_or_none(r, n, in);
   qj_value out = qj_new_list(&r->arena, 0, QJ_STREAM);
+  bool outer = r->lazy;
   r->lazy = true;
   for (size_t i = 0; i < l.count; ++i) {
     qj_value v = by_name(r, n, l.items[i], attribute);
     if (qj_truth(inner.n ? run_inner(r, &inner, v) : v) == wanted)
       qj_append(&r->arena, out.list, l.items[i]);
   }
-  r->lazy = false;
+  r->lazy = outer;
   return out;
 }
 
@@ -520,6 +522,7 @@ static qj_value sort(qj_state *r, const qj_node *n, qj_value in, const qj_value 
 static qj_value unique(qj_state *r, const qj_node *n, qj_value in, const qj_value *args) {
   qj_list l = lazy_items(r, n, in), seen = {0};
   qj_value out = qj_new_list(&r->arena, 0, QJ_STREAM);
+  bool outer = r->lazy;
   r->lazy = true;
   for (size_t i = 0, k; i < l.count; ++i) {
     qj_value key = fold(r, n, by_name(r, n, l.items[i], args[1]), flag(args[0], false));
@@ -531,7 +534,7 @@ static qj_value unique(qj_state *r, const qj_node *n, qj_value in, const qj_valu
     qj_append(&r->arena, &seen, key);
     qj_append(&r->arena, out.list, l.items[i]);
   }
-  r->lazy = false;
+  r->lazy = outer;
   return out;
 }
 

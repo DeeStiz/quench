@@ -494,19 +494,25 @@ static qj_node *parse_arguments(parser *p) {
   return first;
 }
 
-// Sorts arguments by the parameters of the built-in that n uses.
-static void bind_arguments(parser *p, qj_node *n, const qj_node *arguments) {
+static bool is_given(const qj_node *n, uint32_t parameter) {
+  for (uint32_t i = 0; i < n->arg_count; ++i)
+    if (n->args[i]->symbol == parameter)
+      return true;
+  return false;
+}
+
+// Finds the parameter of the built-in that n uses for each argument.
+static void bind_arguments(parser *p, qj_node *n, qj_node *arguments) {
   const qj_builtin *b = n->builtin;
   n->args = qj_alloc(p->a, QJ_MAX_PARAMS * sizeof *n->args);
-  uint32_t position = 0;
-  for (const qj_node *arg = arguments; arg; arg = arg->next) {
+  for (qj_node *arg = arguments; arg; arg = arg->next) {
     uint32_t i = 0;
     const char *param = b->params;
     qj_str name = {0};
     for (; *param; ++i) {
       param += *param == '!';
       name = (qj_str){param, NULL, strcspn(param, " ")};
-      if (arg->value.s.len ? qj_same(name, arg->value.s) : i == position)
+      if (arg->value.s.len ? qj_same(name, arg->value.s) : i == n->arg_count)
         break;
       param += name.len;
       param += *param == ' ';
@@ -515,14 +521,14 @@ static void bind_arguments(parser *p, qj_node *n, const qj_node *arguments) {
       qj_fail(p->a, n->line, "'%s' has no argument '%.*s' here", b->name, QJ_PRINT(arg->value.s));
     if (!*param)
       qj_fail(p->a, n->line, "too many arguments for '%s'", b->name);
-    if (n->args[i])
+    if (is_given(n, i))
       qj_fail(p->a, n->line, "'%s' gets its argument '%.*s' twice", b->name, QJ_PRINT(name));
-    n->args[i] = arg->a;
-    position += !arg->value.s.len;
+    arg->symbol = i;
+    n->args[n->arg_count++] = arg;
   }
   const char *param = b->params;
   for (uint32_t i = 0; *param; ++i) {
-    if (*param == '!' && !n->args[i])
+    if (*param == '!' && !is_given(n, i))
       qj_fail(p->a, n->line, "'%s' needs its argument '%.*s'", b->name,
               (int)strcspn(param + 1, " "), param + 1);
     param += strcspn(param, " ");
@@ -546,14 +552,15 @@ static const qj_builtin *need_test(parser *p, uint32_t line, qj_str name) {
 
 // map('upper'), select('string'), selectattr('role', 'equalto', 'user'): the
 // arguments name another filter or test, which gets the rest of them.
-static void bind_inner(parser *p, qj_node *n, const qj_node *arguments) {
+static void bind_inner(parser *p, qj_node *n, qj_node *arguments) {
   const qj_builtin *b = n->builtin;
-  const qj_node *rest = arguments;
+  qj_node *rest = arguments;
   if (b->style == QJ_PER_ATTRIBUTE_TEST) {
     if (!rest || rest->value.s.len)
       qj_fail(p->a, n->line, "'%s' needs the name of an attribute", b->name);
     n->args = qj_alloc(p->a, QJ_MAX_PARAMS * sizeof *n->args);
-    n->args[0] = rest->a;
+    rest->symbol = 0;
+    n->args[n->arg_count++] = rest;
     rest = rest->next;
   } else if (b->style == QJ_PER_FILTER && (!rest || rest->value.s.len)) {
     bind_arguments(p, n, arguments); // map(attribute='name')
