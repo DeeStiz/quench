@@ -325,6 +325,12 @@ tests/voice_asr_test.c
 mk/speech_split.mk
 src/cli.c
 src/cli.h
+src/bench.c
+src/bench.h
+src/bench_host.h
+src/bench_host_portable.c
+mk/bench.mk
+tests/bench_test.py
 src/server_favicon.h
 src/server_help.c
 src/server_main.c

@@ -123,6 +123,7 @@ turn-state-test
 speech-split-test
 voice-asr-test
 cli-test
+bench-test
 options-doc-test
 shader-version-test
 lfm3-config-test
