@@ -7,7 +7,7 @@ build/metal41/%.air: src/%.metal Makefile mk/metal41.mk | build/metal41
 	$(call compile_stage,metal4.1,27.0)
 
 build/metal41/stages.metallib: $$(METAL41_AIR)
-	$(METALC) -isysroot "$(MACOS_SDK)" -o $@ $^
+	$(call link_shaders,27.0) $^
 
 -include $(wildcard build/metal41/*.air.d)
 
