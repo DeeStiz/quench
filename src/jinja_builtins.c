@@ -254,6 +254,7 @@ static qj_value tojson(qj_state *r, const qj_node *n, qj_value in, const qj_valu
 
 static bool parse_number(qj_arena *a, qj_str s, bool real, qj_value *out) {
   char digits[64], *end;
+  qj_spend(a, 0, s.len / 16);
   s = qj_strip(a, s, NULL, QJ_LEFT | QJ_RIGHT);
   if (!s.len || s.len >= sizeof digits)
     return false;
@@ -367,7 +368,7 @@ static qj_value path_part(qj_str s) {
 // The value that attribute='a.b' or attribute=0 names. A missing one is an
 // undefined value.
 static qj_value by_name(qj_state *r, const qj_node *n, qj_value v, qj_value attribute) {
-  qj_spend(&r->arena, n->line, 1);
+  qj_spend(&r->arena, n->line, 1 + (attribute.kind == QJ_STRING ? attribute.s.len / 16 : 0));
   if (attribute.kind == QJ_MISSING || attribute.kind == QJ_NONE)
     return v;
   if (attribute.kind == QJ_INT)
@@ -576,7 +577,7 @@ static qj_value values(qj_state *r, const qj_node *n, qj_value in, const qj_valu
 static qj_value get(qj_state *r, const qj_node *n, qj_value in, const qj_value *args) {
   const qj_value *v = NULL;
   if (qj_contains(r, n, in, args[0]))
-    v = qj_get(in.dict, args[0].s);
+    v = qj_get(&r->arena, in.dict, args[0].s);
   return v ? *v : args[1].kind == QJ_MISSING ? (qj_value){.kind = QJ_NONE} : args[1];
 }
 

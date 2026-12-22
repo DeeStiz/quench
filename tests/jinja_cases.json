@@ -191,6 +191,8 @@
     ["{{ none in [none] }} {{ zz in [none] }}", "True False"]
   ],
   "filters": [
+    ["{% set g = [4,1,-1]|map('int') %}{{ [0,1,2,3,4,5][g|first:g|first:g|first] }}", "[4, 3, 2]"],
+    ["{% set g = [1,3,1]|map('int') %}{{ 'abcdef'[g|first:g|first:g|first] }}", "bc"],
     ["{% set g = ['a','b']|map('string') %}{{ 'a,b'|replace(new=g|first, old=g|first) }}", "a,a"],
     ["{% set g = ['a','b']|map('string') %}{{ 'a,b'.replace(g|first, g|first) }}", "b,b"],
     ["{% set g = ['a','b']|map('string') %}{{ ['a,b']|map('replace', new=g|first, old=g|first)|join }}", "a,a"],

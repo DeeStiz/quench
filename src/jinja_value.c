@@ -395,15 +395,19 @@ qj_value qj_pair(qj_arena *a, qj_value x, qj_value y) {
   return v;
 }
 
-qj_value *qj_get(const qj_dict *d, qj_str key) {
-  for (size_t i = 0; i < d->count; ++i)
+qj_value *qj_get(qj_arena *a, const qj_dict *d, qj_str key) {
+  size_t i = 0, compared = 0;
+  for (; i < d->count; ++i) {
+    compared += d->keys[i].len == key.len ? key.len : 0;
     if (qj_same(d->keys[i], key))
-      return &d->values[i];
-  return NULL;
+      break;
+  }
+  qj_spend(a, 0, i / 4 + compared / 64);
+  return i < d->count ? &d->values[i] : NULL;
 }
 
 void qj_set(qj_arena *a, qj_dict *d, qj_str key, qj_value value) {
-  qj_value *old = qj_get(d, key);
+  qj_value *old = qj_get(a, d, key);
   if (old) {
     *old = value;
     return;
@@ -530,7 +534,7 @@ static bool same_pairs(qj_arena *a, uint32_t line, const qj_dict *x, const qj_di
   if (x->count != y->count)
     return false;
   for (size_t i = 0; i < x->count; ++i) {
-    const qj_value *other = qj_get(y, x->keys[i]);
+    const qj_value *other = qj_get(a, y, x->keys[i]);
     if (!other || !equal(a, line, x->values[i], *other, depth))
       return false;
   }

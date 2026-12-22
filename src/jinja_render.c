@@ -32,8 +32,10 @@ static qj_scope *new_scope(qj_state *r, qj_scope *outer, const qj_own *own) {
 
 static void define(qj_state *r, qj_scope *s, uint32_t symbol, qj_value value) {
   qj_variable *v = s->variables;
-  while (v && v->symbol != symbol)
-    v = v->next;
+  size_t passed = 0;
+  for (; v && v->symbol != symbol; v = v->next)
+    ++passed;
+  qj_spend(&r->arena, 0, passed / 4);
   if (!v) {
     v = qj_alloc(&r->arena, sizeof *v);
     v->next = s->variables;
@@ -43,12 +45,14 @@ static void define(qj_state *r, qj_scope *s, uint32_t symbol, qj_value value) {
   v->value = value;
 }
 
-static qj_value look_up(const qj_state *r, uint32_t symbol) {
-  for (const qj_scope *s = r->scope; s; s = s->outer)
-    for (const qj_variable *v = s->variables; v; v = v->next)
-      if (v->symbol == symbol)
-        return v->value;
-  return qj_undefined(r->t->names[symbol]);
+static qj_value look_up(qj_state *r, uint32_t symbol) {
+  size_t passed = 0;
+  const qj_variable *found = NULL;
+  for (const qj_scope *s = r->scope; s && !found; s = s->outer, ++passed)
+    for (found = s->variables; found && found->symbol != symbol; found = found->next)
+      ++passed;
+  qj_spend(&r->arena, 0, passed / 4);
+  return found ? found->value : qj_undefined(r->t->names[symbol]);
 }
 
 // What a body prints, as one string.
@@ -165,7 +169,8 @@ static void assign_one(qj_state *r, const qj_node *n, qj_scope *s, qj_value valu
   if (*n->value.s.text == '_')
     FAIL("a namespace's attribute can't start with an underscore");
   // A number refers to no memory, so it can replace another value as it is.
-  if (value.kind > QJ_FLOAT || value.kind == QJ_UNDEFINED || !qj_get(space.dict, n->value.s))
+  if (value.kind > QJ_FLOAT || value.kind == QJ_UNDEFINED ||
+      !qj_get(&r->arena, space.dict, n->value.s))
     qj_keep(&r->arena, space.dict->level);
   qj_set(&r->arena, space.dict, n->value.s, value);
 }
@@ -264,12 +269,6 @@ static qj_value method_or_undefined(qj_state *r, qj_value v, qj_str name) {
   return method ? (qj_value){.kind = QJ_METHOD} : qj_undefined(name);
 }
 
-// Looks up a key in time that grows with the mapping, which is charged for.
-static qj_value *key_of(qj_state *r, const qj_node *n, const qj_dict *d, qj_str key) {
-  qj_spend(&r->arena, n->line, d->count / 16);
-  return qj_get(d, key);
-}
-
 qj_value qj_attribute(qj_state *r, const qj_node *n, qj_value v, qj_str name) {
   if (v.kind == QJ_UNDEFINED)
     qj_fail_undefined(&r->arena, n->line, v);
@@ -278,7 +277,7 @@ qj_value qj_attribute(qj_state *r, const qj_node *n, qj_value v, qj_str name) {
   if (v.kind == QJ_LOOP)
     return loop_attribute(r, v.loop, name);
   qj_value *item =
-      v.kind == QJ_DICT || v.kind == QJ_NAMESPACE ? key_of(r, n, v.dict, name) : NULL;
+      v.kind == QJ_DICT || v.kind == QJ_NAMESPACE ? qj_get(&r->arena, v.dict, name) : NULL;
   if (item && !(v.kind == QJ_DICT &&
                 qj_listed("clear copy fromkeys get items keys pop popitem setdefault update values",
                           name)))
@@ -291,7 +290,7 @@ qj_value qj_item(qj_state *r, const qj_node *n, qj_value v, qj_value key) {
   if (v.kind == QJ_UNDEFINED)
     qj_fail_undefined(&r->arena, n->line, v);
   if (key.kind == QJ_STRING) {
-    qj_value *item = v.kind == QJ_DICT ? key_of(r, n, v.dict, key.s) : NULL;
+    qj_value *item = v.kind == QJ_DICT ? qj_get(&r->arena, v.dict, key.s) : NULL;
     return item                  ? *item
            : v.kind == QJ_DICT ? method_or_undefined(r, v, key.s)
                                  : qj_attribute(r, n, v, key.s);
@@ -313,9 +312,8 @@ qj_value qj_item(qj_state *r, const qj_node *n, qj_value v, qj_value key) {
 }
 
 // One end of a slice, moved into range the way Python does it.
-static int64_t slice_end(qj_state *r, const qj_node *n, const qj_node *end, int64_t count,
-                         int64_t step, int64_t missing) {
-  qj_value v = end ? qj_eval(r, end) : (qj_value){.kind = QJ_NONE};
+static int64_t slice_end(qj_state *r, const qj_node *n, qj_value v, int64_t count, int64_t step,
+                         int64_t missing) {
   int64_t i, low = step < 0 ? -1 : 0, high = step < 0 ? count - 1 : count;
   if (v.kind == QJ_NONE)
     return missing;
@@ -333,14 +331,18 @@ static qj_value slice(qj_state *r, const qj_node *n, qj_value v) {
     FAIL("%s can't be sliced", qj_type(v));
   if (!list)
     qj_spend(&r->arena, n->line, v.s.len / 8);
-  qj_value by = n->d ? qj_eval(r, n->d) : (qj_value){.kind = QJ_NONE};
+  const qj_node *const parts[] = {n->b, n->c, n->d};
+  qj_value bounds[3], by;
+  for (int i = 0; i < 3; ++i)
+    bounds[i] = parts[i] ? qj_eval(r, parts[i]) : (qj_value){.kind = QJ_NONE};
+  by = bounds[2];
   int64_t step = 1, count = (int64_t)(list ? v.list->count : qj_characters(v.s));
   if (by.kind != QJ_NONE && (!qj_as_int(by, &step) || !step))
     FAIL("a slice needs a whole number other than 0 as its step");
   // Any longer step also takes just the first item, and could overflow below.
   step = step > count + 1 ? count + 1 : step < -count - 1 ? -count - 1 : step;
-  int64_t from = slice_end(r, n, n->b, count, step, step < 0 ? count - 1 : 0);
-  int64_t to = slice_end(r, n, n->c, count, step, step < 0 ? -1 : count);
+  int64_t from = slice_end(r, n, bounds[0], count, step, step < 0 ? count - 1 : 0);
+  int64_t to = slice_end(r, n, bounds[1], count, step, step < 0 ? -1 : count);
   int64_t size = step > 0 ? (to > from ? (to - from - 1) / step + 1 : 0)
                           : (from > to ? (from - to - 1) / -step + 1 : 0);
   if (!size)
@@ -430,7 +432,7 @@ bool qj_contains(qj_state *r, const qj_node *n, qj_value v, qj_value item) {
   }
   if (v.kind == QJ_DICT) {
     qj_check_key(r, n, item);
-    return item.kind == QJ_STRING && key_of(r, n, v.dict, item.s);
+    return item.kind == QJ_STRING && qj_get(&r->arena, v.dict, item.s);
   }
   qj_list l = qj_items(r, n, v);
   for (size_t i = 0; i < l.count; ++i)
@@ -556,9 +558,11 @@ static qj_value call_macro(qj_state *r, const qj_node *n, const qj_macro *m,
   for (uint32_t i = 0; i < def->arg_count; ++i) {
     qj_str name = def->args[i]->value.s;
     const qj_argument *given = i < position ? &args[i] : NULL;
-    for (uint32_t k = position; k < count && i >= position; ++k)
+    for (uint32_t k = position; k < count && i >= position; ++k) {
+      qj_spend(&r->arena, n->line, name.len / 64);
       if (qj_same(args[k].name, name))
         given = &args[k];
+    }
     used += given != NULL;
     define(r, scope, def->args[i]->symbol, given ? given->value : qj_undefined(name));
     missing[i] = !given;
@@ -712,7 +716,9 @@ static void define_all(qj_state *r, const json_t *variables, uint8_t mark) {
     if (mark && value.kind == QJ_LIST && qj_is(name, "messages"))
       for (size_t k = 0; k < value.list->count; ++k) {
         qj_value m = value.list->items[k];
-        qj_value *role = m.kind == QJ_DICT ? qj_get(m.dict, (qj_str){"role", NULL, 4}) : NULL;
+        if (m.kind != QJ_DICT)
+          continue;
+        qj_value *role = qj_get(&r->arena, m.dict, (qj_str){"role", NULL, 4});
         if (role && role->kind == QJ_STRING && plain_word(role->s))
           role->s = qj_borrow(&r->arena, role->s.text, role->s.len, 0);
       }
