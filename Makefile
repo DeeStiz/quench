@@ -108,7 +108,7 @@ bind-layout-test: build/bind_layout_test
 	build/bind_layout_test
 
 .PHONY: portable-test accuracy-test reasoning-bench-test manifest-lint-test repo-hygiene-test docs-tables-test docs-link-test
-portable-test: test loop-test accuracy-test reasoning-bench-test verify-width-test manifest-lint-test repo-hygiene-test docs-tables-test gguf-test dense-gqa-config-test dense-gqa-graph-test
+portable-test: test loop-test accuracy-test reasoning-bench-test verify-width-test manifest-lint-test repo-hygiene-test docs-tables-test gguf-test decoder-config-test dense-gqa-config-test dense-gqa-graph-test
 ifneq ($(wildcard docs/README.md),)
 portable-test: docs-link-test
 endif

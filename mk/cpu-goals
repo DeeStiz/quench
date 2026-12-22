@@ -102,6 +102,7 @@ copy-draft-test
 park-shed-test
 server-memory-http-test
 gguf-test
+decoder-config-test
 dense-gqa-config-test
 dense-gqa-graph-test
 docs-tables-test
