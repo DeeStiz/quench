@@ -481,9 +481,9 @@ These rows all start from one reading of the story, and Supertonic speaks it a l
 
 ## December 22, 2026: wide draft blocks for Glimmer's INT4 file
 
-Draft blocks of 6 to 16 rows use [matrix kernels](muse-glimmer-performance.md#sixteen-row-verification) that round differently from plain decoding. `tests/muse_glimmer_draft_gpu.py` allows the final scores of a turn a KL of 0.03 from plain decoding. It had read each BF16 score with its bytes swapped, so the limit never applied. Read correctly, the [oQ4e file](#december-22-2026-mlx-files-for-muse-glimmer) passes and Meta's INT4 file does not. MLX support did not cause this: the INT4 file runs the same operations as before.
+Draft blocks of 6 to 16 rows use [matrix kernels](muse-glimmer-performance.md#sixteen-row-verification) that round differently from plain decoding. `tests/muse_glimmer_draft_gpu.py` allowed the final scores of a turn a KL of 0.03 from plain decoding. It had read each BF16 score with its bytes swapped, so the limit never applied. Read correctly, the [oQ4e file](#december-22-2026-mlx-files-for-muse-glimmer) passes and Meta's INT4 file does not. MLX support did not cause this: the INT4 file runs the same operations as before.
 
-**On the test's own prompt, two turns decide.** That prompt repeats one line 330 times. An FP32 pass on the CPU scored seven of its 22 turns, with those over the limit among them. KL to FP32 at the end of each turn:
+**On the test's old prompt, two turns decide.** That prompt repeats one line 330 times. An FP32 pass on the CPU scored seven of its 22 turns, with those over the limit among them. KL to FP32 at the end of each turn:
 
 | Prompt IDs, reply IDs | Plain | 6 rows | 16 rows |
 | --- | --- | --- | --- |
