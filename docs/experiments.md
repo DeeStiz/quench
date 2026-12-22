@@ -607,6 +607,34 @@ Both rounded runs still pick 126 of the 128 tokens correctly. They miss the 54th
 - **Ruled out:** key selection and the FP8 key cache (table above), the kernels chosen for the M5 (with the defaults of an M3 or M4 it goes wrong at the same tokens), prompt steps of 8 and 64, and decode against prefill, which agree.
 - **Not tried:** more precise activations in the engine. They would cost speed and memory on every token, and the model's experts would still tie elsewhere.
 
+## December 22, 2026: coding requests on Qwen4 and Muse Glimmer
+
+The same four greedy requests at low reasoning effort on both models, through [`tools/coding_bench.py`](../tools/coding_bench.py)'s prompts: write a Python cache with tests, return a 1,800-token file with a small edit, find a planted bug in two C files, and write a test for that bug in the same conversation. `quench-server` 0.2.0 at [`73c682a`](https://github.com/DeeStiz/quench/commit/73c682adfb0ae517b880ec4fb73475c9cd7e0b54) ran on the 48 GiB M5 Max with BF16 KV and 2,048-row chunks. Qwen4 oQ4 used the r12 DFlash2 draft and `--bulk-copy`, Glimmer INT4 its DFlash-2 assistant with up to 16 rows. Each round was a fresh server, and the models swapped order in the second. A third round timed Qwen4's draft blocks and is not in the table. macOS recorded no thermal warning, and swap stayed at 7.6 GiB. The table has the means of rounds one and two ([data](../benchmarks/coding-2026-12-22.csv)).
+
+| Request | Prompt tokens, Qwen4 / Glimmer | Qwen4: first token, tokens/s, total | Glimmer: first token, tokens/s, total |
+| --- | ---: | ---: | ---: |
+| Write a module | 187 / 300 | 0.14 s, 277, 6.0 s | 0.19 s, 159, 11.0 s |
+| Edit a file | 1,996 / 1,978 | 0.83 s, 734, 3.6 s | 2.64 s, 193, 12.9 s |
+| Find a bug | 14,620 / 13,355 | 3.50 s, 185, 6.6 s | 18.57 s, 85, 23.4 s |
+| Write a test, conversation reused | 14,895 / 13,649 | 0.12 s, 179, no answer | 0.45 s, 90, 6.0 s |
+
+Both modules passed ten separate checks, both edits changed only what was asked, and both models found the bug. One of Qwen4's own 13 tests was wrong. On the last request it reasoned until the 1,200-token limit and gave no answer. Every reply was identical in all three rounds. The second round was 2 to 18% slower to decode, and the long prompts took 11 and 23% longer. The cause was not measured.
+
+**What stays slow on Muse Glimmer**
+
+- **Reading new prompt text.** It read 680 to 750 tokens/s on the long prompt, against 3,800 to 4,700 for Qwen4. That was 80% of the time for the bug request. A reused conversation starts in under half a second.
+- **The cost of each pass.** One pass over the model takes about 47 to 60 ms, against 15 to 18 for Qwen4, so its speed depends on how many drafts it accepts. A pass gave about 11 tokens on the edit, 8 on the module and 4 to 5 after the long prompt. The passes are counted from the accepted drafts.
+- **No copied drafts.** The edit repeats the file, but the assistant still drafts every token. Copying within today's 16 rows could give at most about 1.4 times the speed there. Qwen4 gets further with blocks of 64 and 128.
+
+**What stays slow on Qwen4**
+
+- **Drafts for reasoning and prose after a long prompt.** A pass gave 2.8 to 2.9 tokens on the last two requests, against 4.8 on the module. The draft model had 40 and 53% of its tokens accepted there, against 71%.
+- **Narrow passes.** On the last request, two thirds of the passes checked three or four rows. Checking three rows took 11.1 ms of GPU time and eight took 20.7, so a pass that keeps one or two tokens is expensive. Checking was 80% of the decode time on the last two requests and drafting 14%.
+- **Text arrives in bursts during bulk copies.** The longest gap was 0.14 to 0.17 s. The total is still the shortest of the four.
+- **Reasoning length.** Low effort did not keep the last request short. This costs more time than any kernel here.
+
+**On both.** Switching models took 3.2 to 4.5 s.
+
 ## December 21, 2026: ideas from Strata 0.2.37
 
 [Strata 0.2.37](https://github.com/Niko1221/Strata/releases/tag/v0.2.37) (MIT) reworked its Qwen4 engine. No code was taken from it.

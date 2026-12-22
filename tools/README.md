@@ -4,6 +4,7 @@ Helper scripts, benchmarks, converters, and offline study harnesses. None of the
 
 ## Benchmarks & Profiling (require exclusive GPU window via `quench-build benchmark --consumers-paused`)
 - `bench_engine.py`, `bench_fairness.py` — End-to-end generation & fair A/B comparison harnesses against oMLX/MLX.
+- `coding_bench.py` — Four fixed coding requests on the chat models of a running server.
 - `bench_kernels.py`, `bench_layers.py`, `bench_matvec.py`, `bench_stages.py`, `bench_prefill_chunks.py` — Microbenchmarks for individual Metal kernels, transformer layers, matvecs, and prefill chunk sizes.
 - `reasoning_bench.py`, `reasoning_compare.py`, `eval_tasks.py` — Deterministic accuracy & reasoning task suite and graders (CPU self-test: `make reasoning-bench-test`).
 - `glimmer_compare.py` — Muse Glimmer comparison report helper (`make muse-glimmer-compare-test`).
