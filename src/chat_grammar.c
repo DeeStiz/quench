@@ -71,7 +71,7 @@ static uint32_t lines(reply *r, uint32_t next) {
 }
 
 static uint32_t refuse(reply *r, const callable *f, const char *why) {
-  if (!*r->error)
+  if (*why && !*r->error)
     snprintf(r->error, r->error_size, "function \"%.64s\": %s", f->name, why);
   return QG_NONE;
 }
