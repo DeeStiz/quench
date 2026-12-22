@@ -635,6 +635,25 @@ Both modules passed ten separate checks, both edits changed only what was asked,
 
 **On both.** Switching models took 3.2 to 4.5 s.
 
+## December 22, 2026: Splash on the same Qwen4 coding requests
+
+[Splash](https://github.com/incoai/splash) 1.9.1 and `quench-server` 0.2.0 at [`73c682a`](https://github.com/DeeStiz/quench/commit/73c682adfb0ae517b880ec4fb73475c9cd7e0b54) answered the requests of `tools/coding_bench.py` on the 48 GiB M5 Max. Both ran the same weights, `Qwen4-35B-A3B-4bit-text`, and the same r12 DFlash2 draft, greedy at low reasoning effort with 131,072 positions. Splash refused our usual oQ4 checkpoint because it lacks tokenizer files. Quench had BF16 KV and `--bulk-copy`. Splash kept its default INT8 KV, with its SSD cache off. The table has the means of three fresh servers each, in the order Q S S Q S Q, with single runs of other settings in between. Times and speeds are from the client. macOS recorded no thermal warning, and swap did not grow ([data](../benchmarks/coding-splash-2026-12-22.csv)).
+
+| Request | Quench: first token, tokens/s | Splash: first token, tokens/s | Splash's speed against Quench | Time per pass, Quench / Splash |
+| --- | ---: | ---: | ---: | ---: |
+| Write a module | 0.11 s, 168 | 0.06 s, 369 | 2.2× | 20.4 / 12.5 ms |
+| Edit a file | 0.72 s, 630 | 0.40 s, 896 | 1.4× | 41.5 / 16.0 ms |
+| Find a bug | 3.39 s, 220 | 2.61 s, 388 | 1.8× | 21.4 / 12.7 ms |
+| Write a test, conversation reused | 0.19 s, 144 | 0.10 s, 260 | 1.8× | 20.0 / 11.8 ms |
+
+**Splash was faster on every request.** Every edit and every bug fix was right on both. Neither is graded on the module or the test, because most of those replies reached the token limit while reasoning. The replies differ, so the speeds are not for the same text. Quench repeated its own replies exactly, and Splash's changed between runs.
+
+- **Most of the gap is the cost of a pass.** Outside the edit, a pass over the model and the draft took 20 to 21 ms on Quench and 12 to 13 on Splash. Splash's own measurements at start give 9.2 ms for three rows, 12.3 for eight and 14.5 for sixteen.
+- **Tokens per pass matter less.** They were 3.4 against 4.6 on the module, and close on the last two requests (4.7 and 4.9, 2.9 and 3.1). Splash can check 16 rows, Quench 8 outside bulk copies.
+- **KV precision does not explain it.** One Splash run with BF16 KV gave 306, 848, 337 and 244 tokens/s. One with Splash's own draft gave 354, 840, 329 and 247.
+- **Without `--bulk-copy`,** Quench edited the file at 250 tokens/s.
+- **This checkpoint is slower than oQ4 on Quench.** Passes took 14.5 to 18 ms with oQ4 in the [test above](#december-22-2026-coding-requests-on-qwen4-and-muse-glimmer). The cause was not examined.
+
 ## December 21, 2026: ideas from Strata 0.2.37
 
 [Strata 0.2.37](https://github.com/Niko1221/Strata/releases/tag/v0.2.37) (MIT) reworked its Qwen4 engine. No code was taken from it.
