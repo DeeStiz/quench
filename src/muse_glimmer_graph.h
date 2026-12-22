@@ -44,6 +44,9 @@ typedef struct {
   // the residual stream of the last row after each decoder layer.
   uint32_t tap;
   struct mg15_draft *draft;
+  // Prompt batches multiply 8-bit inputs (src/int8_prefill.h). Decoding,
+  // verification, the assistant and the last row's logits stay in BF16.
+  int int8_prefill;
   mg15_layer_handles layers[MG15_MAX_LAYERS];
   qd_scratch_pool scratch;
   char error[512];

@@ -11,6 +11,8 @@
 //   "turn_mark": N for qd_engine_request.turn_mark.
 //   Add "progress": true to return the prefill boundaries reported through
 //   prefill_progress, or "cancel_at": N to also cancel at the first one >= N.
+//   Add "dump": PATH to write the BF16 logits behind each output ID (uint16,
+//   one row of the vocabulary per ID). Open the engine without drafts for it.
 //   {"close": true}
 // and prints one JSON result line per request.
 // Glimmer only: "follow_ids" feeds recorded IDs back through the mutable
@@ -41,6 +43,9 @@ typedef struct {
   uint32_t cancel_at;
   uint32_t preempt_at;
   int preempted;
+  qd_engine *e;
+  FILE *dump;
+  int dump_failed;
 } sink;
 
 static int on_preempt(void *context, uint32_t generated) {
@@ -81,6 +86,13 @@ static int valid_path(qd_engine *e, const json_t *path, uint32_t count) {
 
 static int emit(void *context, uint32_t *ids, uint32_t count) {
   sink *s = context;
+  if (s->dump) {
+    uint32_t n = 0;
+    const uint16_t *row = qd_engine_logits(s->e, &n);
+    // A drafted block emits several IDs but keeps one row: refuse it.
+    if (count != 1 || s->result->mtp[0] || !row || fwrite(row, sizeof *row, n, s->dump) != n)
+      s->dump_failed = 1;
+  }
   for (uint32_t i = 0; i < count; ++i) {
     if (s->follow) {
       json_array_append_new(s->steps, json_pack("[i,i,i,f]", (int)ids[i],
@@ -188,7 +200,11 @@ int main(void) {
       uint32_t *stop = array(json_object_get(c, "stops"), &stops);
       sink s = {.out = json_array(),
                 .stop_after = (uint32_t)json_integer_value(json_object_get(c, "stop_after")),
-                .follow = json_object_get(c, "follow_ids")};
+                .follow = json_object_get(c, "follow_ids"),
+                .e = e};
+      const char *dump = json_string_value(json_object_get(c, "dump"));
+      if (dump && !(s.dump = fopen(dump, "wb")))
+        s.dump_failed = 1;
       qd_engine_request q = {
           .ids = ids, .count = count,
           .max_tokens = (uint32_t)json_integer_value(json_object_get(c, "max_tokens")),
@@ -236,10 +252,10 @@ int main(void) {
       int fixed = json_is_true(json_object_get(c, "fixed"));
       int invalid = (s.follow && (fixed || stops || s.stop_after ||
                                   !valid_path(e, s.follow, q.max_tokens))) ||
-                    (want_resume && !saved_turn);
+                    (want_resume && !saved_turn) || (dump && (fixed || s.dump_failed));
+      s.result = &r;
       if (s.follow && !invalid) {
         s.steps = json_array();
-        s.result = &r;
         s.start = seconds();
       }
       if (e && fixed && !invalid) {
@@ -265,8 +281,12 @@ int main(void) {
           new_turn_saved = 1;
         }
       }
+      if (s.dump && fclose(s.dump))
+        s.dump_failed = 1;
+      status = status || s.dump_failed;
       json_t *result = status
-          ? json_pack("{s:s}", "error", invalid ? (want_resume && !saved_turn
+          ? json_pack("{s:s}", "error", s.dump_failed ? "cannot write the logits of each output ID"
+                                        : invalid ? (want_resume && !saved_turn
                                                         ? "no saved turn state"
                                                         : "invalid Glimmer follow_ids")
                                                   : e ? qd_engine_error(e) : "no engine")

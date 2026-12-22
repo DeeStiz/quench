@@ -112,3 +112,5 @@ turn-state-test
 cli-test
 options-doc-test
 lfm3-config-test
+logit-score-test
+int8-prefill-test

@@ -19,6 +19,7 @@
 #include "adapter.h"
 #include "engine.h"
 #include "generate_options.h"
+#include "int8_prefill.h"
 #include "provider_policy.h"
 #include "stage_device.h"
 #include "tuning.h"
@@ -63,6 +64,7 @@ static int help(void) {
        "  --ids-stdin                    Read the prompt as a JSON array\n"
        "  --tokens N                     Tokens to generate (8)\n"
        "  --kv-cache bf16|nvfp4          Context precision (bf16)\n"
+       "  --prefill auto|bf16|int8       Prompt precision (bf16)\n"
        "  --loop-depth N                 LoopRes depth for Sabi-Noema\n\n"
        "Drafting\n"
        "  --mtp DEPTH                    Draft with the model's own head; 0 is off\n"
@@ -193,6 +195,11 @@ int main(int argc, char **argv) {
         o.kv_cache_q4 = 0;
       else
         return usage("invalid --kv-cache (use bf16 or nvfp4)");
+    } else if (!strcmp(a, "--prefill") && i + 1 < argc) {
+      qd_prefill prefill;
+      if (qd_prefill_parse(argv[++i], &prefill))
+        return usage("invalid --prefill (use auto, bf16 or int8)");
+      o.prefill = prefill;
     } else if (!strcmp(a, "--omlx-prefill-schedule")) {
       o.reserve_last = 1;
     } else if (!strcmp(a, "--bulk-copy")) {

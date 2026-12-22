@@ -9,6 +9,8 @@
 #include "checkpoint.h"
 #include "dflash.h"
 #include "graph_ir.h"
+#include "hardware.h"
+#include "int8_prefill.h"
 #include "logit_sampler.h"
 #include "muse_glimmer_config.h"
 #include "muse_glimmer_draft.h"
@@ -1069,7 +1071,10 @@ static qd_adapter *mg15_open(const char *directory, const char *metallib,
     mg15_close((qd_adapter *)e);
     return NULL;
   }
-  if (disk && mg15_prefix_key(directory, options->dflash_dir, metallib,
+  qd_hardware hw;
+  e->g.int8_prefill = !qd_hardware_probe(&hw) &&
+                      qd_int8_prefill((qd_prefill)options->prefill, &hw, NULL, 0);
+  if (disk && mg15_prefix_key(directory, options->dflash_dir, metallib, e->g.int8_prefill,
                               options->capacity, options->chunk, e->disk.key)) {
     fail_msg(error, error_size, "cannot identify files for Glimmer disk prefix reuse");
     mg15_close((qd_adapter *)e);
@@ -1128,7 +1133,7 @@ static qd_adapter *mg15_open(const char *directory, const char *metallib,
   e->park = mg15_park_open(&e->g, stage_data, options->park_count, options->park_bytes);
   if (disk) {
     uint8_t key[32];
-    if (!e->park || mg15_prefix_key(directory, options->dflash_dir, metallib,
+    if (!e->park || mg15_prefix_key(directory, options->dflash_dir, metallib, e->g.int8_prefill,
                                      options->capacity, options->chunk, key) ||
         memcmp(key, e->disk.key, sizeof key)) {
       fail_msg(error, error_size, "cannot establish a stable Glimmer prefix cache");
@@ -1154,8 +1159,11 @@ static qd_adapter *mg15_open(const char *directory, const char *metallib,
     const char *const *kernels = mg15_ops_kernels(&nk);
     uint32_t nd = 0;
     const char *const *extra = mgdf_ops_kernels(&nd);
+    uint32_t ni = 0;
+    const char *const *int8 = qd_int8_kernels(&ni);
     if (stage_compile_pipelines(kernels, nk) ||
         (draft && stage_compile_pipelines(extra, nd)) ||
+        (e->g.int8_prefill && stage_compile_pipelines(int8, ni)) ||
         stage_warm_residency() < 0) {
       fail_msg(error, error_size, "cannot compile Muse Glimmer pipelines");
       mg15_close((qd_adapter *)e);
@@ -1182,6 +1190,10 @@ static const char *mg15_draft_mode(const qd_adapter *a) {
   return ((const mg15_engine *)a)->g.draft ? "dflash2" : "plain";
 }
 
+static const char *mg15_prefill_precision(const qd_adapter *a) {
+  return ((const mg15_engine *)a)->g.int8_prefill ? "int8" : "bf16";
+}
+
 static uint32_t mg15_shed(qd_adapter *a, int level, uint64_t *freed) {
   return mg15_park_shed(((mg15_engine *)a)->park, level, freed);
 }
@@ -1197,6 +1209,7 @@ const qd_adapter_ops qd_muse_glimmer_adapter_ops = {
     .warm = mg15_warm,
     .error = mg15_error,
     .draft_mode = mg15_draft_mode,
+    .prefill = mg15_prefill_precision,
     .set_taps = mg15_set_taps,
     .tap = mg15_tap,
     .logits = mg15_logits,

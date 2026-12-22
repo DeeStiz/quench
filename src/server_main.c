@@ -370,6 +370,7 @@ static qs_model plan_request(const config *cfg, uint32_t i) {
                     .capacity_default = !m->capacity_set,
                     .chunk = cfg->chunk,
                     .kv_nvfp4 = m->cache.kv_cache_q4,
+                    .prefill = m->cache.prefill,
                     .no_dspark = cfg->no_dspark,
                     .no_tune = cfg->tune.disabled || cfg->tune.policy == MEMORY};
 }
@@ -435,10 +436,11 @@ static void update_llm_meta(server *s) {
   if (s->engine) {
     snprintf(s->active_draft, sizeof s->active_draft, "%s",
              qd_engine_draft_mode(s->engine));
+    snprintf(s->active_prefill, sizeof s->active_prefill, "%s", qd_engine_prefill(s->engine));
     const qd_model_family *family = qd_family(m->arch);
     s->active_dflash_cap = qd_plan.cap ? (int)qd_plan.cap : family ? family->dflash_max_rows : 0;
   } else {
-    s->active_draft[0] = 0;
+    s->active_draft[0] = s->active_prefill[0] = 0;
     s->active_dflash_cap = 0;
   }
   pthread_mutex_unlock(&s->meta_lock);
@@ -635,6 +637,7 @@ static int reopen(server *s) {
                          .prefix_bytes = m->park_dir ? m->park_disk_bytes : m->glimmer_prefix_bytes,
                          .park_bytes = (uint64_t)(m->cache.park_gib * (1ull << 30)),
                          .kv_cache_q4 = m->cache.kv_cache_q4,
+                         .prefill = m->cache.prefill,
                          .no_dspark = s->cfg->no_dspark,
                          .dflash_max_rows = m->dflash_max_rows,
                          .dflash_dir = m->dflash[0] ? m->dflash : NULL,
@@ -879,9 +882,9 @@ static int switch_model_held(server *s, uint32_t idx, int *drained, char *error,
     qt_free(previous);
   say("tokenizer %s %.3f s, engine replacement %.3f s", hit ? "cached" : "loaded",
       tokenizer_s, now() - t0 - tokenizer_s);
-  say("switched to %s (%s, kv-cache %s, draft %s) in %.2f s", m->name,
+  say("switched to %s (%s, kv-cache %s, prefill %s, draft %s) in %.2f s", m->name,
       qd_engine_arch(s->engine), m->cache.kv_cache_q4 ? "nvfp4" : "bf16",
-      qd_engine_draft_mode(s->engine), now() - t0);
+      qd_engine_prefill(s->engine), qd_engine_draft_mode(s->engine), now() - t0);
   return 0;
 }
 
@@ -2285,6 +2288,14 @@ int main(int argc, char **argv) {
       } else if (pol->nvfp4_named_only && i && !specified[CACHE_KV][i]) {
         slot->cache.kv_cache_q4 = 0;
       }
+      // An alternate without the kernels ignores the server-wide choice.
+      if ((!i || specified[CACHE_PREFILL][i]) && slot->cache.prefill == QD_PREFILL_INT8 &&
+          !qd_policy_has(pol, QD_CAP_INT8_PREFILL)) {
+        char msg[128];
+        snprintf(msg, sizeof msg, "%s has no 8-bit prompt processing (use --prefill bf16)",
+                 pol->display_name);
+        return usage_exit(msg);
+      }
     }
     if (pol->supports_tuning && !global_kv && !specified[CACHE_KV][i])
       slot->cache.kv_cache_q4 = tune_default_nvfp4();
@@ -2549,13 +2560,13 @@ int main(int argc, char **argv) {
   if (cfg.model_count) {
     const qd_provider_policy *primary_pol =
         qd_provider_policy_for_arch(cfg.models[0].arch);
-    say("serving %s (%s, ~%.1f GiB) on http://%s:%d/v1 (quench %s, context %u, prefix reuse %s, kv-cache %s, draft %s, %u chat + %u image + %u tts + %u asr + %u video, gpu budget %.1f GiB) after %.1f s",
+    say("serving %s (%s, ~%.1f GiB) on http://%s:%d/v1 (quench %s, context %u, prefix reuse %s, kv-cache %s, prefill %s, draft %s, %u chat + %u image + %u tts + %u asr + %u video, gpu budget %.1f GiB) after %.1f s",
         cfg.models[0].name, qd_engine_arch(s.engine),
         (double)llm_resident_bytes(&s, 0) / (double)(1ull << 30), host, port,
         QUENCH_VERSION, cfg.models[0].cache.capacity,
         cfg.reuse && qd_policy_has(primary_pol, QD_CAP_REUSE) ? "on" : "off",
         cfg.models[0].cache.kv_cache_q4 ? "nvfp4" : "bf16",
-        qd_engine_draft_mode(s.engine), cfg.model_count, cfg.image_model_count,
+        qd_engine_prefill(s.engine), qd_engine_draft_mode(s.engine), cfg.model_count, cfg.image_model_count,
         cfg.tts_model_count, cfg.asr_model_count, cfg.video_model_count,
         cfg.gpu_budget_gib, now() - t0);
   }

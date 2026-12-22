@@ -119,7 +119,8 @@ static const qd_model_family k_families[] = {
         MATCHES({"muse_glimmer", "muse_glimmer_text"},
                 {"muse_glimmer_text", QD_ABSENT}),
         .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING | QD_CAP_REPETITION |
-                        QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_DFLASH,
+                        QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_DFLASH |
+                        QD_CAP_INT8_PREFILL,
         .tokenizer_quirks = QD_TOK_IGNORE_MERGES,
         .dflash_min_rows = 2,
         .dflash_max_rows = 16,

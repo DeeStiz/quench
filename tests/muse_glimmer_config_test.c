@@ -26,6 +26,15 @@ static int count_alloc(void *ctx, uint64_t bytes) {
   return ++(*next);
 }
 
+// Records the size behind each handle.
+static uint64_t sizes_by_handle[256];
+static int sized_alloc(void *ctx, uint64_t bytes) {
+  int handle = count_alloc(ctx, bytes);
+  assert(handle < 256);
+  sizes_by_handle[handle] = bytes;
+  return handle;
+}
+
 static void write_synthetic_shard(const char *dir, int align_pad_bytes) {
   // Tiny valid Muse Glimmer 1.5 checkpoint: H=256, FF=256, V=64, L=2
   // (layer 0 sliding, layer 1 full NoPE), heads=2, kv_heads=2, hd=128.
@@ -491,6 +500,80 @@ static void test_assistant(qd_op *ops, uint8_t *plan) {
   qd_scratch_free(&g.scratch);
 }
 
+// Prompt batches on 8-bit inputs: every target projection from 64 rows up, one
+// pack per distinct input, and nothing else.
+static void test_int8(qd_op *ops, uint8_t *plan) {
+  mg15_draft d = {.slots = 4095 + MGDF_BLOCK};
+  mg15_graph g = {.capacity = 65536, .draft = &d, .int8_prefill = 1};
+  g.cfg = (mg15_config){.layers = 52, .hidden = MGDF_H, .vocab = MGDF_VOCAB,
+                         .intermediate = MGDF_FF, .heads = 32, .kv_heads = 2,
+                         .head_dim = 128, .sliding_window = MGDF_WINDOW};
+  for (uint32_t i = 0; i < g.cfg.layers; ++i) {
+    mg15_layer_handles *l = &g.layers[i];
+    g.cfg.is_sliding[i] = i % 4 != 3;
+    l->slots = g.cfg.is_sliding[i] ? 4095 : g.capacity;
+    l->mlp_gate = (mg15_q4){5001, 5002, 5003};
+    l->mlp_up = (mg15_q4){5004, 5005, 5006};
+  }
+  int next = 0;
+  g.scratch = (qd_scratch_pool){.context = &next, .create = sized_alloc, .lowest_handle = 1};
+  assert(!mg15_graph_prime(&g, 2048u, ops, MG15_MAX_OPS));
+  uint64_t primed = g.scratch.bytes;
+  static const uint32_t sizes[] = {1,  8,   15,  16,   63,   64,   65,   127,
+                                   128, 500, 1023, 1024, 1025, 1087, 2047, 2048};
+  for (size_t t = 0; t < sizeof sizes / sizeof *sizes; ++t)
+    for (int logits = 0; logits <= 1; ++logits) {
+      uint32_t rows = sizes[t], n = 0, packs = 0, products = 0, glu = 0, bf16 = 0;
+      uint32_t input = 0, codes = 0, steps = 0, m = 0, k = 0;
+      assert(!mg15_graph_build(&g, 2305u, rows, logits, ops, MG15_MAX_OPS, &n));
+      assert(!qd_plan_ops(ops, n, plan) && g.scratch.bytes == primed);
+      for (uint32_t i = 0; i < n; ++i) {
+        const qd_op *op = &ops[i];
+        if (!strcmp(op->kernel, "int8_pack")) {
+          input = op->buffers[0], codes = op->buffers[1], steps = op->buffers[2];
+          k = op->params[0], m = op->params[2];
+          assert(op->groups[0] == k / 256u && op->groups[1] == (m + 63u) / 64u * 64u);
+          assert(sizes_by_handle[input] >= (uint64_t)k * m * 2u);
+          assert(sizes_by_handle[codes] >= (uint64_t)k * op->groups[1]);
+          assert(sizes_by_handle[steps] >= (uint64_t)k / 256u * op->groups[1] * 8u);
+          ++packs;
+        } else if (!strncmp(op->kernel, "int8_", 5)) {
+          // It reads the codes last packed, for the same shape.
+          assert(op->count == 6 && op->buffers[0] == codes && op->buffers[5] == steps);
+          assert(op->params[0] == k && op->params[2] == m && op->width == 128u);
+          assert(op->groups[0] * 64u == op->params[1] && op->groups[1] == (m + 63u) / 64u);
+          assert(op->buffers[4] != codes && op->buffers[4] != steps);
+          if (strcmp(op->kernel, "int8_packed_q4")) {
+            // The gate's product is in place before the up projection folds it.
+            assert(!strcmp(ops[i - 1].kernel, "int8_packed_q4") && plan[i]);
+            assert(ops[i - 1].buffers[4] == op->buffers[4] && ops[i - 1].buffers[1] == 5001);
+            assert(op->buffers[1] == 5004 && op->params[1] == MGDF_FF);
+            ++glu;
+          }
+          ++products;
+        } else if (!strcmp(op->kernel, "mg15_q4_staged") || !strcmp(op->kernel, "mg15_direct_q4") ||
+                   !strcmp(op->kernel, "mg15_q4_swiglu") || !strcmp(op->kernel, "mg15_direct_swiglu")) {
+          ++bf16;
+        } else {
+          assert(!codes || (op->buffers[0] != codes && op->buffers[0] != steps));
+        }
+      }
+      // Without logits the last layer stops at its keys and values.
+      uint32_t full = g.cfg.layers - !logits, assistant = 1u + 2u * MGDF_LAYERS;
+      int on = rows >= 64u;
+      assert(packs == (on ? 4u * full + !logits : 0u));
+      assert(products == (on ? 8u * full + 2u * !logits : 0u) && glu == (on ? full : 0u));
+      if (rows >= 16u)
+        assert(bf16 == assistant + (on ? 0u : 7u * full + 2u * !logits));
+    }
+  // Drafts are verified on the decode path.
+  uint32_t n = 0;
+  assert(!mg15_graph_build(&g, 100u, MGDF_MAX_VERIFY, MG15_VERIFY, ops, MG15_MAX_OPS, &n));
+  for (uint32_t i = 0; i < n; ++i)
+    assert(strncmp(ops[i].kernel, "int8_", 5));
+  qd_scratch_free(&g.scratch);
+}
+
 
 int main(void) {
   const char *tmp = getenv("TMPDIR");
@@ -644,6 +727,7 @@ int main(void) {
   }
   qd_scratch_free(&g.scratch);
   test_assistant(ops, plan);
+  test_int8(ops, plan);
   free(ops);
   free(plan);
   char rm[1100];

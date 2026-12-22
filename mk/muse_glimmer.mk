@@ -7,6 +7,7 @@ MUSE_GLIMMER_MODEL ?= $(HOME)/models/Muse-Glimmer-1.5-30B-INT4
 
 build/muse_glimmer_config_test: $(OBJ)/tests/muse_glimmer_config_test.o \
     $(OBJ)/src/muse_glimmer_config.o $(OBJ)/src/muse_glimmer_draft.o $(OBJ)/src/muse_glimmer_graph.o \
+    $(OBJ)/src/int8_prefill.o $(OBJ)/src/hardware_common.o \
     $(OBJ)/src/scratch_pool.o $(OBJ)/src/decode_graph.o $(OBJ)/src/checkpoint.o Makefile | build
 	$(CC) $(LDFLAGS) $(filter-out Makefile,$^) $(JSON_LIBS) -lm -o $@
 

@@ -4,6 +4,7 @@
 
 #include "bind_layout.h"
 #include "engine.h"
+#include "int8_prefill.h"
 #include "provider_policy.h"
 #include "tuning.h"
 
@@ -454,6 +455,7 @@ static int resolve(const qd_plan_context *c, const qd_plan_options *o, qd_plan_s
       // tuned families, else BF16).
       .nvfp4 = o->kv_nvfp4 == 1 || (o->kv_nvfp4 < 0 && pol->supports_tuning && tune_default_nvfp4()),
       .batch_verify = pol->batch_verify,
+      .int8_prefill = o->hardware && qd_int8_prefill((qd_prefill)o->prefill, o->hardware, NULL, 0),
       .dspark = (caps & QD_CAP_DSPARK) && (depth > 0 || (pol->batch_verify && !o->no_dspark)),
       .dflash_dir = dflash ? o->dflash_dir : NULL,
       .prompt = o->prompt,

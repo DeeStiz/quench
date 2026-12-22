@@ -5,6 +5,8 @@ By default only the generated length comes from the recorded response. Use
 --follow-output and add "output_ids": [...] to each row for teacher forcing.
 The engine still draws from xhigh at each step. It consumes the recorded ID for
 the next step, keeping tool calls and the next turn's shared history intact.
+--dump DIR keeps the logits behind every ID for tools/logit_score.py (400 KB per
+ID, plain decoding only).
 Output includes generated token IDs. Keep inputs and output local.
 """
 import argparse
@@ -80,7 +82,12 @@ def main():
     parser.add_argument("--greedy", action="store_true")
     parser.add_argument("--follow-output", action="store_true",
                         help="feed recorded output_ids back after each target draw")
+    parser.add_argument("--dump", type=Path, help="write each turn's logits to this new folder")
     args = parser.parse_args()
+    if args.dump:
+        if args.dflash or not args.follow_output:
+            parser.error("--dump needs --follow-output and no --dflash")
+        args.dump.mkdir(mode=0o700)
     if not args.render_only and os.environ.get("QUENCH_SLOT") != "exclusive":
         parser.error("GPU replay requires an exclusive quench-build benchmark window")
     if not (1 <= args.chunk <= 2048 and args.chunk <= args.capacity <= 131072 and
@@ -123,6 +130,8 @@ def main():
             raise RuntimeError("could not open model")
         print(json.dumps(dict(open_s=time.monotonic()-start, options=opts)), flush=True)
         for i, row in enumerate(rows):
+            if args.dump:
+                row["dump"] = str(args.dump.resolve() / f"turn{i}.bf16")
             before = host_state()
             start = time.monotonic()
             result = call(engine, row)
@@ -132,6 +141,8 @@ def main():
             if args.follow_output and (result["out"] != row["follow_ids"] or
                                        len(result.get("steps", [])) != row["max_tokens"]):
                 raise RuntimeError(f"engine did not follow the recorded output at turn {i}")
+            if args.dump:
+                result["dump"] = row["dump"]
             print(json.dumps(dict(turn=i, elapsed_s=elapsed, before=before,
                                   after=host_state(), **result)), flush=True)
         engine.stdin.close()
