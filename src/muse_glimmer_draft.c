@@ -2,6 +2,7 @@
 #include "muse_glimmer_draft.h"
 
 #include <jansson.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -56,25 +57,34 @@ int mgdf_covered(const uint32_t *groups, uint32_t count, uint32_t token,
   return __builtin_popcountll(*misses) < 8;
 }
 
-// Compare expected progress per block, including the cost of proposing
-// the block. The first extra row is cheaper than widening a four-row
-// batch on M5 Max. Use the relative costs from the OpenCode width sweep,
-// keeping some headroom for long high-confidence runs. Confidence comes
-// from the assistant. Only the full target sampler consumes random draws.
-uint32_t mgdf_verify_rows(const float *confidence, uint32_t limit) {
-  static const double cost[MGDF_MAX_VERIFY - 1u] = {
-      1.00, 1.10, 1.30, 1.60, 1.91, 2.22, 2.53};
+// Milliseconds to propose and verify a block on an M5 Max. Narrow blocks
+// use the vector kernels. From MGDF_TILE rows the projections cost the same
+// up to 16 rows, and each row adds attention over the visible keys.
+static double block_ms(uint32_t rows, uint32_t position) {
+  static const double narrow[MGDF_TILE - 2u] = {43.0, 47.0, 54.0, 64.0};
+  if (rows < MGDF_TILE)
+    return narrow[rows - 2u];
+  return 59.0 + rows * (0.5 + 0.062 * (position / 1024.0));
+}
+
+// The share of proposals the target accepts at a given confidence, fitted to
+// 781 recorded blocks. The assistant is well calibrated only near certainty:
+// a confidence of 0.75 was accepted 45% of the time.
+static double accept_rate(double confidence) {
+  return 0.65 * confidence + 0.34 * pow(confidence, 48.0);
+}
+
+// Choose the width with the most expected progress per unit of time. Only the
+// full target sampler consumes random draws.
+uint32_t mgdf_verify_rows(const float *confidence, uint32_t limit, uint32_t position) {
   if (limit <= 2u)
     return limit;
   double reach = 1.0, expected = 1.0, best_rate = 0;
   uint32_t best = 2;
   for (uint32_t i = 0; i < MGDF_MAX_VERIFY - 1u && i + 2u <= limit; ++i) {
-    double p = confidence[i];
-    // Discount uncertain anchors more than predictions conditional on a
-    // matching prefix. The target uses its own distribution.
-    reach *= i ? p * (1.0 + p) * 0.5 : p * p;
+    reach *= accept_rate(confidence[i]);
     expected += reach;
-    double rate = expected / cost[i];
+    double rate = expected / block_ms(i + 2u, position);
     if (rate > best_rate) {
       best_rate = rate;
       best = i + 2u;

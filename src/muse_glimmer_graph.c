@@ -13,16 +13,13 @@ static const qd_signature k_mg15_sigs[] = {
     {"mg15_short_3", 7, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"mg15_short_4", 7, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"mg15_short_5", 7, BIT(4), BIT(1) | BIT(2) | BIT(3)},
-    {"mg15_short_6", 7, BIT(4), BIT(1) | BIT(2) | BIT(3)},
-    {"mg15_short_7", 7, BIT(4), BIT(1) | BIT(2) | BIT(3)},
+    {"mg15_tile_q4", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
+    {"mg15_tile_short", 6, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"mg15_verify_sums", 2, BIT(1), 0},
     {"mg15_verify_2", 6, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"mg15_verify_3", 6, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"mg15_verify_4", 6, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"mg15_verify_5", 6, BIT(4), BIT(1) | BIT(2) | BIT(3)},
-    {"mg15_verify_6", 6, BIT(4), BIT(1) | BIT(2) | BIT(3)},
-    {"mg15_verify_7", 6, BIT(4), BIT(1) | BIT(2) | BIT(3)},
-    {"mg15_verify_8", 6, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"mg15_draft_tap", 2, BIT(1), 0},
     {"mg15_draft_q4", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"mg15_draft_conv", 4, BIT(3), 0},
@@ -78,16 +75,16 @@ const char *const *mg15_ops_kernels(uint32_t *count) {
 
 #define MGDF_SHORT_KERNELS                                                     \
     "mg15_short_2", "mg15_short_3", "mg15_short_4",                            \
-    "mg15_short_5", "mg15_short_6", "mg15_short_7"
+    "mg15_short_5"
 
 static const char *const mgdf_short[] = {MGDF_SHORT_KERNELS};
-static_assert(sizeof mgdf_short / sizeof *mgdf_short == MGDF_MAX_VERIFY - 2u);
 
 static const char *const mgdf_kernels[] = {
     "mg15_verify_2", "mg15_verify_3", "mg15_verify_4", "mg15_verify_5",
-    "mg15_verify_6", "mg15_verify_7", "mg15_verify_8", "mg15_draft_tap",
+    "mg15_draft_tap",
     MGDF_SHORT_KERNELS,
     "mg15_verify_sums", "mg15_draft_q4", "mg15_draft_conv",
+    "mg15_tile_q4", "mg15_tile_short",
     "mg15_draft_parts", "vocab_topk_pass1_16",
     "vocab_topk_pass2_16", "dflash_bf16_linear_small"
 };
@@ -200,6 +197,11 @@ static void emit_linear(builder *b, uint32_t x, mg15_q4 w, uint32_t y,
     // channels. Bound the uncompressed weight index before narrowing.
     if (!k || k % 512u || !n || n % 4u || (uint64_t)k * n > UINT32_MAX) {
       fail(b, "invalid verification matrix %u x %u", k, n);
+      return;
+    }
+    if (m >= MGDF_TILE) {
+      emit(b, "mg15_tile_q4", B(x, w.packed, w.scale, w.offset, y), 5,
+           P(k, n, m), 3, up_div(n, 32u), 1u, 1u, 32u);
       return;
     }
     if (b->sum_input != x || !x)
@@ -370,12 +372,18 @@ int mgdf_graph(mg15_graph *g, uint32_t prefix, uint32_t rows, qd_op *ops,
     choices = d->shortlist;
     if (choices > v || choices < MGDF_TOP || choices % 4u || !d->channels)
       return fail(&b, "invalid DFlash shortlist");
-    emit(&b, "mg15_verify_sums", B(norm, b.sums), 2, P(0u), 1,
-         h / 512u * rows, 1u, 1u, 32u);
-    uint32_t groups = rows < 5u ? 2u : 1u;
-    emit(&b, mgdf_short[rows - 2u],
-         B(norm, g->head.packed, g->head.scale, g->head.offset, scores, b.sums, d->channels), 7,
-         P(h, choices, rows), 3, choices / (2u * groups), 1u, 1u, 32u * groups);
+    if (rows >= MGDF_TILE) {
+      emit(&b, "mg15_tile_short",
+           B(norm, g->head.packed, g->head.scale, g->head.offset, scores, d->channels), 6,
+           P(h, choices, rows), 3, up_div(choices, 32u), 1u, 1u, 32u);
+    } else {
+      emit(&b, "mg15_verify_sums", B(norm, b.sums), 2, P(0u), 1,
+           h / 512u * rows, 1u, 1u, 32u);
+      uint32_t groups = rows < 5u ? 2u : 1u;
+      emit(&b, mgdf_short[rows - 2u],
+           B(norm, g->head.packed, g->head.scale, g->head.offset, scores, b.sums, d->channels), 7,
+           P(h, choices, rows), 3, choices / (2u * groups), 1u, 1u, 32u * groups);
+    }
   } else {
     emit_linear(&b, norm, g->head, scores, h, v, rows);
   }
@@ -404,6 +412,8 @@ int mg15_graph_build(mg15_graph *g, uint32_t pos0, uint32_t rows,
     return 0;
   }
   const uint32_t input_rows = rows;
+  // Verification keeps the decode path's attention at every width.
+  const int small = rows < 16u || want_logits == MG15_VERIFY;
   b.verify = want_logits == MG15_VERIFY;
   if (b.verify && (!g->draft || rows > MGDF_MAX_VERIFY))
     return fail(&b, "invalid DFlash verification width");
@@ -431,7 +441,7 @@ int mg15_graph_build(mg15_graph *g, uint32_t pos0, uint32_t rows,
   uint32_t v = alloc_buf(g, (uint64_t)rows * KV * 2u);
   uint32_t ctx = alloc_buf(g, (uint64_t)rows * Q * 2u);
   uint32_t ff_g = alloc_buf(g, (uint64_t)rows * FF * 2u);
-  uint32_t ff_u = rows < 16u ? alloc_buf(g, (uint64_t)rows * FF * 2u) : 0;
+  uint32_t ff_u = small ? alloc_buf(g, (uint64_t)rows * FF * 2u) : 0;
   if (g->error[0])
     return -1;
 
@@ -442,7 +452,7 @@ int mg15_graph_build(mg15_graph *g, uint32_t pos0, uint32_t rows,
   // stops before a length that would change either partition count.
   uint32_t parallel = b.verify ? 1u : rows;
   uint32_t partial = 0;
-  if (rows < 16u) {
+  if (small) {
     uint32_t max_parts = mg15_decode_parts(pos0 + rows, parallel, 0, c->sliding_window);
     uint32_t loc_parts = mg15_decode_parts(pos0 + rows, parallel, 1, c->sliding_window);
     if (loc_parts > max_parts)
@@ -514,7 +524,7 @@ int mg15_graph_build(mg15_graph *g, uint32_t pos0, uint32_t rows,
            up_div(rows * Q, 256u), 1u, 1u, 256u);
     }
 
-    if (rows < 16u) {
+    if (small) {
       uint32_t parts =
           mg15_decode_parts(pos0 + rows, parallel, sliding, c->sliding_window);
       // A group of query heads can share reads only within one KV head.
@@ -563,7 +573,7 @@ int mg15_graph_build(mg15_graph *g, uint32_t pos0, uint32_t rows,
     emit(&b, "mg15_residual_norm", B(x, norm_h, l->post_attn_norm, l->pre_ff_norm), 4,
          P(H, eps_post, eps_pre, 1u), 4, 1u, rows, 1u, 256u);
 
-    if (rows < 16u) {
+    if (small) {
       emit_linear(&b, norm_h, l->mlp_gate, ff_g, H, FF, rows);
       emit_linear(&b, norm_h, l->mlp_up, ff_u, H, FF, rows);
       emit(&b, "mg15_swiglu", B(ff_g, ff_u, ff_g), 3, P(rows * FF), 1,

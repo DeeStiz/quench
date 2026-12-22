@@ -1,10 +1,37 @@
-"""Bit-exact single-row vs DFlash-2 checks for the released INT4 Glimmer model."""
+"""Single-row vs DFlash-2 checks for the released INT4 Glimmer model.
+
+Blocks of up to EXACT rows must reproduce plain decoding bit for bit. Wider
+blocks use the matrix kernels, so they follow the plain run's IDs and must keep
+its scores and draws within small limits.
+"""
 import argparse
+import array
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
 import time
+
+
+EXACT = 5  # widest block on the exact kernels (MGDF_TILE - 1)
+MAX_KL = 0.03  # per final distribution; 0.0114 was the largest of 640 measured
+MAX_DRAWS = 0.05  # share of target draws that may differ from plain decoding
+
+
+def log_softmax(text):
+    bits = array.array("H", bytes.fromhex(text))
+    wide = array.array("I", (b << 16 for b in bits))
+    scores = array.array("f", wide.tobytes())
+    top = max(scores)
+    assert math.isfinite(top)
+    total = math.log(math.fsum(math.exp(s - top) for s in scores)) + top
+    return [s - total for s in scores]
+
+
+def divergence(a, b):
+    a, b = log_softmax(a), log_softmax(b)
+    return math.fsum(math.exp(p) * (p - q) for p, q in zip(a, b))
 
 
 def main():
@@ -14,7 +41,7 @@ def main():
     ap.add_argument("--build", type=Path, default=Path("build"))
     ap.add_argument("--reference", type=Path,
                     help="also compare against plain decoding with this build and its metallib")
-    ap.add_argument("--widths", type=int, nargs="+", choices=range(2, 9), default=[2, 4, 8])
+    ap.add_argument("--widths", type=int, nargs="+", choices=range(2, 17), default=[2, 4, 5, 6, 16])
     args = ap.parse_args()
     if os.environ.get("QUENCH_SLOT") != "exclusive":
         ap.error("requires an exclusive GPU window")
@@ -48,6 +75,9 @@ def main():
         dict(ids=ids[:4111], max_tokens=17),
         dict(ids=ids[:4159], max_tokens=2, sampling=sample),
         dict(ids=ids[:4160], max_tokens=1, sampling=sample),
+        # Stopping early leaves the scores of a row inside a full-width block.
+        *(dict(ids=ids[:n], max_tokens=40, stop_after=k)
+          for n, k in ((500, 4), (900, 3), (1500, 6), (2041, 5), (3000, 4), (4100, 3))),
     ]
     turns[0]["reuse"] = False
     # Match prefill boundaries in both paths. Crossing 128, 192 and 2048
@@ -73,23 +103,40 @@ def main():
 
             assert call({"open": options})["opened"]
             accepted = proposed = total = 0
+            draws = differ = 0
+            worst = 0.
+            scored = 0
+            exact = width <= EXACT
             decode = 0.
             start = time.monotonic()
             for i, turn in enumerate(turns):
+                if not exact and "stop_after" not in turn and "follow_ids" not in turn:
+                    turn = dict(turn, follow_ids=reference[i]["out"])
                 data = call({"reuse": True, "logits": True, **turn})
                 assert len(data["logits"]) == 202048 * 4
                 assert data["generated"] == turn.get("stop_after", turn["max_tokens"])
                 if "follow_ids" in turn:
-                    assert data["out"] == rare and len(data["steps"]) == len(rare)
+                    assert data["out"] == turn["follow_ids"]
+                    assert len(data["steps"]) == len(data["out"])
                 if index == 0:
                     reference.append(data)
                 else:
                     ref = reference[i]
-                    assert ref["out"] == data["out"], (i, width, ref["out"], data["out"])
-                    assert ref["logits"] == data["logits"], ("logits", i, width)
                     assert ref["reused"] == data["reused"], ("reused", i, width)
+                    if exact:
+                        assert ref["out"] == data["out"], (i, width, ref["out"], data["out"])
+                        assert ref["logits"] == data["logits"], ("logits", i, width)
+                    elif ref["out"] == data["out"]:
+                        kl = divergence(ref["logits"], data["logits"])
+                        worst = max(worst, kl)
+                        scored += "stop_after" in turn and ref["logits"] != data["logits"]
                     if "follow_ids" in turn:
-                        assert [s[0] for s in data["steps"]] == [s[0] for s in ref["steps"]]
+                        # A plain run draws the IDs it emits unless it was fed others.
+                        want = [s[0] for s in ref["steps"]] if "steps" in ref else ref["out"]
+                        wrong = sum(s[0] != w for s, w in zip(data["steps"], want))
+                        assert not exact or not wrong
+                        draws += len(want)
+                        differ += wrong
                     if i == 10:
                         assert data["source"] == 4 and data["reused"] == 4100
                 accepted += data["accepted"]
@@ -98,11 +145,15 @@ def main():
                 decode += data["decode_s"]
             assert (0 < accepted < proposed) if width else (accepted == proposed == 0)
             label = "reference" if args.reference and index == 0 else f"width {width}"
+            if not exact:
+                assert scored, ("no final scores came from a wide block", width)
+                assert worst < MAX_KL and differ <= MAX_DRAWS * draws, (width, worst, differ, draws)
+                label += f", {scored} wide rows, KL at most {worst:.5f}, {differ}/{draws} draws differ"
             print(f"{label}, {total} verified transitions in {time.monotonic() - start:.2f}s, "
                   f"accepted {accepted}/{proposed}, decode {total/decode:.2f} tok/s", flush=True)
             cli.stdin.close()
             assert not cli.wait()
-    print("IDs and all final BF16 logits match at each width")
+    print(f"IDs and final BF16 logits match up to {EXACT} rows, and wider blocks stay within limits")
 
 
 if __name__ == "__main__":

@@ -52,7 +52,8 @@ static json_t *describe_model(server *s, const model_slot *m, const qs_model_pla
   ql_snapshot snap;
   ql_get_snapshot(&s->lanes, &snap);
   char draft[64] = "";
-  int active = 0, dflash_cap = 8;
+  const qd_model_family *family = qd_family(m->arch);
+  int active = 0, dflash_cap = family ? family->dflash_max_rows : 0;
   pthread_mutex_lock(&s->meta_lock);
   if (snap.lanes[QL_LANE_LLM].loaded && s->published_stamp == m->stamp &&
       !strcmp(s->published_name, m->name)) {
@@ -69,8 +70,7 @@ static json_t *describe_model(server *s, const model_slot *m, const qs_model_pla
     json_object_set_new(meta, "discovered", json_true());
   if (m->dflash[0])
     json_object_set_new(meta, "dflash_max_rows",
-                        json_integer(m->dflash_max_rows ? m->dflash_max_rows :
-                                     active ? dflash_cap : 8));
+                        json_integer(m->dflash_max_rows ? m->dflash_max_rows : dflash_cap));
   if (active && draft[0])
     json_object_set_new(meta, "draft_mode", json_string(draft));
   json_t *memory = plan ? qs_memory_json(plan, &s->hardware) : NULL;

@@ -434,7 +434,8 @@ static void update_llm_meta(server *s) {
   if (s->engine) {
     snprintf(s->active_draft, sizeof s->active_draft, "%s",
              qd_engine_draft_mode(s->engine));
-    s->active_dflash_cap = qd_plan.cap ? (int)qd_plan.cap : 8;
+    const qd_model_family *family = qd_family(m->arch);
+    s->active_dflash_cap = qd_plan.cap ? (int)qd_plan.cap : family ? family->dflash_max_rows : 0;
   } else {
     s->active_draft[0] = 0;
     s->active_dflash_cap = 0;
@@ -2180,12 +2181,14 @@ int main(int argc, char **argv) {
   for (uint32_t i = 0; i < limit_count; ++i) {
     const char *arg = row_limits[i], *eq = strchr(arg, '=');
     const char *n = eq ? eq + 1 : arg;
-    if (n[0] < '2' || n[0] > '8' || n[1])
-      return usage_exit("invalid --dflash-max-rows (2 to 8, minimum 3 for Qwen4)");
+    char *end;
+    unsigned long rows = strtoul(n, &end, 10);
+    if (*n < '0' || *n > '9' || *end || !rows || rows > UINT8_MAX)
+      return usage_exit("invalid --dflash-max-rows");
     model_slot *m = eq ? named_slot(&cfg, arg, (size_t)(eq - arg)) : cfg.models;
     if (!m || !m->dflash[0] || m->dflash_max_rows)
       return usage_exit("invalid --dflash-max-rows (requires a unique DFlash2 model)");
-    m->dflash_max_rows = (uint32_t)(n[0] - '0');
+    m->dflash_max_rows = (uint32_t)rows;
   }
   if (!cfg.plan_only && (cfg.plan_memory_gib > 0 || cfg.plan_gpu_family))
     return usage_exit("--plan-memory-gib and --plan-gpu-family require --plan");
@@ -2224,8 +2227,15 @@ int main(int argc, char **argv) {
   for (uint32_t i = 0; i < cfg.model_count; ++i) {
     model_slot *slot = &cfg.models[i];
     slot->arch = qd_detect_arch(slot->dir, error, sizeof error);
-    if (slot->dflash_max_rows == 2 && slot->arch != QD_ARCH_MUSE_GLIMMER)
-      return usage_exit("invalid --dflash-max-rows (minimum 3 outside Muse Glimmer)");
+    const qd_model_family *family = qd_family(slot->arch);
+    if (slot->dflash_max_rows && family &&
+        (slot->dflash_max_rows < family->dflash_min_rows ||
+         slot->dflash_max_rows > family->dflash_max_rows)) {
+      char message[96];
+      snprintf(message, sizeof message, "invalid --dflash-max-rows (%u to %u for %s)",
+               family->dflash_min_rows, family->dflash_max_rows, family->display_name);
+      return usage_exit(message);
+    }
     if (i && slot->arch == QD_ARCH_UNKNOWN && decision_is_checkpoint(slot->dir))
       return usage_exit("register Nemotron Decision with --decision-model");
     if (i && slot->arch == QD_ARCH_UNKNOWN)

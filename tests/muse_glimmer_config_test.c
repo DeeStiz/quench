@@ -211,19 +211,27 @@ static void test_assistant(qd_op *ops, uint8_t *plan) {
   assert(mgdf_channels(all, MGDF_VOCAB / 4u, groups) == MGDF_VOCAB);
   assert(!memcmp(groups, all, sizeof groups));
 
-  float confident[] = {1, 1, 1, 1, 1, 1, 1};
-  float uncertain[] = {0.2f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f};
-  float mixed[] = {1, 1, 1, 0, 1, 1, 1};
-  for (uint32_t n = 1; n <= MGDF_MAX_VERIFY; ++n) {
-    assert(mgdf_verify_rows(confident, n) == n);
-    assert(mgdf_verify_rows(uncertain, n) == (n < 2u ? n : 2u));
-    assert(mgdf_verify_rows(mixed, n) == (n < 4u ? n : 4u));
+  float confident[MGDF_MAX_VERIFY - 1], uncertain[MGDF_MAX_VERIFY - 1];
+  float mixed[MGDF_MAX_VERIFY - 1], likely[MGDF_MAX_VERIFY - 1];
+  for (uint32_t i = 0; i < MGDF_MAX_VERIFY - 1u; ++i) {
+    confident[i] = 1;
+    uncertain[i] = i ? 0.1f : 0.2f;
+    mixed[i] = i != 3u;
+    likely[i] = 0.995f;
   }
+  for (uint32_t n = 1; n <= MGDF_MAX_VERIFY; ++n) {
+    assert(mgdf_verify_rows(confident, n, 0) == n);
+    assert(mgdf_verify_rows(uncertain, n, 0) == (n < 2u ? n : 2u));
+    assert(mgdf_verify_rows(mixed, n, 0) == (n < 4u ? n : 4u));
+  }
+  // Attention makes each extra row dearer in a long conversation.
+  assert(mgdf_verify_rows(likely, MGDF_MAX_VERIFY, 100000) <
+         mgdf_verify_rows(likely, MGDF_MAX_VERIFY, 1000));
   float third[] = {1.0f, 0.5f, 0.3f, 0.5f};
   float fallback[] = {0.25f, 0.9f, 0.95f, 0.9f};
-  assert(mgdf_verify_rows(third, 5) == 3);
-  assert(mgdf_verify_rows(fallback, 5) == 2);
-  assert(mgdf_verify_rows(confident, MGDF_MAX_VERIFY + 1u) == MGDF_MAX_VERIFY);
+  assert(mgdf_verify_rows(third, 5, 0) == 3);
+  assert(mgdf_verify_rows(fallback, 5, 0) == 2);
+  assert(mgdf_verify_rows(confident, MGDF_MAX_VERIFY + 1u, 0) == MGDF_MAX_VERIFY);
   mg15_draft d = {.slots = 4095 + MGDF_BLOCK};
   mg15_graph g = {.capacity = 65536, .draft = &d};
   g.cfg = (mg15_config){.layers = 52, .hidden = MGDF_H, .vocab = MGDF_VOCAB,
@@ -325,7 +333,7 @@ static void test_assistant(qd_op *ops, uint8_t *plan) {
     assert(!qd_plan_ops(ops, n, plan));
     uint32_t taps = 0, head = 0, inputs = 0, projections = 0, residuals = 0;
     uint32_t attention = 0;
-    uint32_t sum = 0, input = 0, elements = 0;
+    uint32_t sum = 0, input = 0, elements = 0, tiles = 0;
     for (uint32_t i = 0; i < n; ++i) {
       const qd_op *op = &ops[i];
       if (!strcmp(op->kernel, "mg15_verify_sums")) {
@@ -341,6 +349,12 @@ static void test_assistant(qd_op *ops, uint8_t *plan) {
         assert(!(op->params[0] % 512u) && !(op->params[1] % 4u));
         assert(op->groups[0] * (op->width / 32u) * 2u == op->params[1]);
         ++projections;
+      } else if (!strcmp(op->kernel, "mg15_tile_q4")) {
+        assert(rows >= MGDF_TILE && op->count == 5 && op->params[2] == rows);
+        assert((uint64_t)op->params[0] * op->params[1] <= UINT32_MAX);
+        assert(!(op->params[0] % 256u) && op->width == 32u);
+        assert(op->groups[0] * 32u == op->params[1]);
+        ++tiles;
       } else {
         sum = 0;
       }
@@ -378,12 +392,17 @@ static void test_assistant(qd_op *ops, uint8_t *plan) {
     assert(taps == MGDF_TAPS && head == 1);
     assert(attention == g.cfg.layers);
     assert(residuals == g.cfg.layers * 2u);
-    assert(inputs && projections > inputs);
+    if (rows < MGDF_TILE)
+      assert(inputs && projections > inputs && !tiles);
+    else
+      assert(!inputs && !projections && tiles > 8u * g.cfg.layers);
     assert(!mgdf_graph(&g, 32019u, rows - 1u, ops, MG15_MAX_OPS, &n));
     assert(!qd_plan_ops(ops, n, plan));
     const qd_op *vocab = &ops[n - 4];
     if (rows == 2u) {
       assert(!strcmp(vocab->kernel, "mg15_q4_matvec_m1"));
+    } else if (rows > MGDF_TILE) {
+      assert(!strcmp(vocab->kernel, "mg15_tile_q4") && vocab->params[2] == rows - 1u);
     } else {
       assert(!strcmp(ops[n - 5].kernel, "mg15_verify_sums"));
       assert(!strncmp(vocab->kernel, "mg15_verify_", 12));
@@ -400,6 +419,12 @@ static void test_assistant(qd_op *ops, uint8_t *plan) {
     if (rows == 2u) {
       assert(!strcmp(vocab->kernel, "mg15_q4_matvec_m1"));
       assert(vocab->params[1] == MGDF_VOCAB);
+    } else if (rows > MGDF_TILE) {
+      assert(!strcmp(vocab->kernel, "mg15_tile_short"));
+      assert(vocab->params[1] == d.shortlist && vocab->params[2] == rows - 1u);
+      assert(vocab->count == 6 && vocab->buffers[5] == d.channels);
+      assert(vocab->groups[0] == (d.shortlist + 31u) / 32u);
+      assert(ops[n - 2].params[0] == d.shortlist);
     } else {
       char name[32];
       snprintf(name, sizeof name, "mg15_short_%u", rows - 1u);
