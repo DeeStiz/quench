@@ -1110,6 +1110,10 @@ static void chat_locked(server *s, connection *c, json_t *body,
     sampling.seed = (uint64_t)json_integer_value(setting);
   if (!qd_policy_has(pol, QD_CAP_REPETITION))
     sampling.repetition = 0;
+  // Asking for none of the probability mass means the likeliest ID. The engines
+  // take 0 for no limit.
+  if (json_is_number(setting = json_object_get(body, "top_p")) && !json_number_value(setting))
+    sampling.temperature = 0;
   // Greedy requests take the engine's argmax, which no penalty reaches. Draw
   // from the single best penalized ID instead.
   if (sampling.repetition > 1 && !(sampling.temperature > 0)) {
@@ -1479,6 +1483,12 @@ static void chat_with_body(server *s, connection *c, request *r, json_t *body) {
   const char *invalid = qc_request_error(body);
   if (invalid) {
     respond_error(c, 400, "invalid_request_error", NULL, invalid);
+    json_decref(body);
+    return;
+  }
+  const char *param;
+  if ((invalid = qc_form_error(body, &param))) {
+    respond_refusal(c, param, invalid);
     json_decref(body);
     return;
   }
