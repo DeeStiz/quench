@@ -279,7 +279,7 @@ The four prompts were:
 - **prose:** "The history of the printing press begins in", 9 IDs.
 - **code:** a `fibonacci` stub, 15 IDs.
 - **chat:** "How many primes are there below 100?" at effort low, 24 IDs.
-- **long:** the first 3,200 characters of this file, 854 IDs, prefilled in three chunks of 256, 256 and 342.
+- **long:** the first 3,200 characters of this file at `f94e807`, 854 IDs, prefilled in three chunks of 256, 256 and 342.
 
 All positions stay under 2,048, so the indexer selects every key.
 
