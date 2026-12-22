@@ -54,6 +54,8 @@ This is the only list of open work. When an item ships or is dropped, delete it 
 - **Chat templates.** Quench can [run a checkpoint's own template](experiments.md#december-22-2026-running-a-checkpoints-own-chat-template), but no model uses that yet. Qwen3 will be the first. Decide whether Ornith, whose prompts are wrong today, and Gemma 4, whose renderer refuses some tool schemas, should switch although their prompts would change.
 - **Tokenizer rules.** Take the split rules and `ignore_merges` from the tokenizer file, and refuse unknown rules. LFM3 and Inkling-2 get a few tokens [wrong today](roadmap-models.md#tokenizers).
 - **Import from the Hub.** Inspect a checkpoint before downloading it, quote its disk and memory cost, and convert weights that can't be used as they are ([plan](runtime.md#import-and-planning-goals)).
+- **Server privacy.** Keep a video request's prompt out of the process list and its pictures out of `/tmp` ([what the server exposes](../SECURITY.md#what-the-server-exposes)).
+- **Started through `PATH`.** `quench-generate` and `quench-decision` look for `stages.metallib` beside the name they were called by. `quench-server` now looks beside the program itself.
 
 ### Speed
 

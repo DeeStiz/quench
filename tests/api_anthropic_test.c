@@ -169,6 +169,11 @@ static void test_response_and_errors(void) {
   assert(!strcmp(json_string_value(json_object_get(json_object_get(e, "error"), "type")),
                  "overloaded_error"));
   json_decref(e);
+  // A page or host name the server refuses.
+  e = qa_error_json(403, "invalid_request_error", "refused");
+  assert(!strcmp(json_string_value(json_object_get(json_object_get(e, "error"), "type")),
+                 "permission_error"));
+  json_decref(e);
 }
 
 static void test_streaming(void) {

@@ -344,3 +344,26 @@ docs/data/speed.toml
 docs/runtime.md
 README.md
 AGENTS.md
+# Crafted tokenizer files (tests/tokenizer_safety_test.py builds them).
+mk/tokenizer_safety.mk
+tests/tokenizer_safety_test.py
+# What strangers can do to quench-server (make server-access-test
+# server-http-test server-paths-test chat-utf8-test).
+mk/server_security.mk
+src/server_access.c
+src/server_access.h
+src/server_connections.c
+src/server_connections.h
+src/server_http.c
+src/server_http.h
+src/server_paths.c
+src/server_paths.h
+tests/server_access_test.c
+tests/server_http_test.c
+tests/server_paths_cli.c
+tests/server_paths_test.py
+tests/planted_lane.c
+tests/chat_cli.c
+tests/chat_utf8_test.py
+# Read, not built, by the lint check.
+src/server_media_http.c

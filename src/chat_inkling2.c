@@ -431,7 +431,7 @@ static int push_inkling(qc_parser *p, uint32_t id) {
   if (id == p->end_msg) {
     if (p->state == QC_REASONING || p->state == QC_CONTENT)
       qc_parser_flush(p, 1);
-    else if (p->state == QC_CALL && read_call_inkling(p))
+    else if (p->state == QC_CALL && qc_read_call(p))
       fprintf(stderr, "quench: dropped a malformed tool call\n");
     p->state = QC_INK_IDLE;
     return 0;

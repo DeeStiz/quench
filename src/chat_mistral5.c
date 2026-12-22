@@ -677,7 +677,7 @@ static int m5_read_call(qc_parser *p) {
 }
 
 static void end_call(qc_parser *p) {
-  if (m5_read_call(p))
+  if (qc_read_call(p))
     fprintf(stderr, "quench: dropped a malformed tool call\n");
   p->state = QC_AFTER_CALL;
 }

@@ -6,14 +6,11 @@
 #define QUENCH_SERVER_MEDIA_H
 
 #include "image_engine.h"
+#include "server_paths.h"
 #include "voice_engine.h"
 
 #include <stddef.h>
 #include <stdint.h>
-
-void *qm_dlopen_sibling(const char *override_path, const char *argv0,
-                        const char *lib_name, const char *fallback,
-                        char *error, size_t err_size);
 
 char *qm_base64_encode(const uint8_t *src, size_t len);
 int qm_base64_decode(const char *src, size_t len, uint8_t **out,
@@ -39,9 +36,10 @@ int qm_multipart_extract_image_edit(const char *content_type,
                                     const uint8_t *body, size_t body_len,
                                     qm_image_edit_parts *out);
 
-int qm_load_image_lane_api(const char *override_path, const char *argv0,
+// Each finds its library as qm_dlopen_sibling does (server_paths.h).
+int qm_load_image_lane_api(const char *override_path, const char *program,
                            qi_lane_api *api, char *error, size_t err_size);
-int qm_load_voice_lane_api(const char *override_path, const char *argv0,
+int qm_load_voice_lane_api(const char *override_path, const char *program,
                            qv_voice_lane_api *api, char *error,
                            size_t err_size);
 
