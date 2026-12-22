@@ -42,16 +42,19 @@ Each row compares the code just before a change with the code just after it, on 
 | Qwen3.8 27B 4-bit | First token after a 4,309-token prompt | 36.44 s | 7.81 s |
 | Qwen3.5 4B 4-bit | First token after a 3,000-token prompt | 3.86 s | 0.85 s |
 | Qwen3.8 27B 4-bit | Writing 128 tokens of code after a one-line prompt | 19.8 tokens/s | 27.4 tokens/s |
+| Qwen3.5 4B 4-bit | Writing 256 tokens after a 4,096-token prompt, no drafts | 130.4 tokens/s | 174.7 tokens/s |
+| Qwen3.8 27B 4-bit | Writing 256 tokens after a 4,096-token prompt, no drafts | 25.5 tokens/s | 33.8 tokens/s |
 | Gemma 4 26B-A4B 4-bit | Writing 128 tokens of code after a one-line prompt | 97.2 tokens/s | 108.3 tokens/s |
 | Muse Glimmer 1.5 30B with DFlash-2 | Writing a file with a tool | 72 tokens/s | 134 tokens/s |
 | Muse Glimmer 1.5 30B with DFlash-2 | Writing an essay | 43.2 tokens/s | 44.5 tokens/s |
 
-Qwen4 with DFlash2 writes 4.5% faster on average over 16 prompts. The two prompt speedups need an M5, because they use its matrix units. ([#12](https://github.com/DeeStiz/quench/pull/12), [#15](https://github.com/DeeStiz/quench/pull/15), [#19](https://github.com/DeeStiz/quench/pull/19), [#22](https://github.com/DeeStiz/quench/pull/22))
+Qwen4 with DFlash2 writes 4.5% faster on average over 16 prompts. The two prompt speedups need an M5, because they use its matrix units. ([#12](https://github.com/DeeStiz/quench/pull/12), [#15](https://github.com/DeeStiz/quench/pull/15), [#19](https://github.com/DeeStiz/quench/pull/19), [#22](https://github.com/DeeStiz/quench/pull/22), [#38](https://github.com/DeeStiz/quench/pull/38))
 
 ### Changed
 
 - LFM3, Muse Glimmer, Gemma 4, Nemotron-H and Qwen3.5 now apply a `repetition_penalty` that a client sends. Earlier versions ignored it. A value below 1 returns error 400.
 - On an M5, Qwen3.5 and Qwen3.8 read prompts with a faster method that rounds differently. When two tokens are almost equally likely, a continued conversation can choose differently from a new one. `QUENCH_QWEN35_PREFILL=rows` brings back the old method.
+- Qwen3.5 and Qwen3.8 also write with new GPU code, on every supported chip. It rounds more precisely than the old code, so a reply can differ from the one 0.1.1 gave. `QUENCH_QWEN35_DECODE=rows` brings back the old code. ([#38](https://github.com/DeeStiz/quench/pull/38))
 - A fixed seed can give a different reply than in 0.1.1 on Qwen4 with DFlash2 and on Muse Glimmer. On Glimmer, `--dflash-max-rows 5` matches plain decoding exactly.
 - LFM3 and Inkling-2 split a few words into tokens differently, because the rules now come from the model's own `tokenizer.json`. A file with rules that Quench does not know is refused. ([#43](https://github.com/DeeStiz/quench/pull/43))
 - A `response_format` that asks for JSON, and a `tool_choice` that forces a tool, return error 400. Earlier versions ignored them. A `top_p` of 0 now means greedy. ([#40](https://github.com/DeeStiz/quench/pull/40))

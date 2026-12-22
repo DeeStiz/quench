@@ -8,13 +8,13 @@
 
 Quench runs open language models on your Mac: Qwen, Gemma, Nemotron, LFM and [others](#supported-models-and-lanes). Ask a question in the terminal, or start a server for the apps you already use, with the OpenAI or Anthropic API. Quench itself is a 3 MB download and needs neither Python nor Xcode.
 
-On an M5 Max with 48 GB, Qwen3.5 4B writes 124 tokens per second and Gemma 4 26B writes 98, both [after a 4,096-token prompt](docs/experiments.md#december-22-2026-seven-models-on-one-4096-token-prompt).
+On an M5 Max with 48 GB, Qwen3.5 4B writes [175 tokens per second](docs/experiments.md#december-22-2026-qwen35-decode-kernels) and Gemma 4 26B writes [98](docs/experiments.md#december-22-2026-seven-models-on-one-4096-token-prompt), both after a 4,096-token prompt.
 
 <p>
   <img alt="A terminal. quench list shows five models with their size and whether each fits this Mac. quench run then asks Qwen3.5 4B why the sky is blue, and it answers in three sentences: 68 tokens at 156 per second." src="docs/assets/quench-run.svg" width="779">
 </p>
 
-Qwen3.5 4B on the same Mac, shown at real speed and including the time to load the model. It is faster here than in the figures above because the prompt is one line.
+Qwen3.5 4B on the same Mac, shown at real speed and including the time to load the model. This was recorded just before the change that brought the speed above.
 
 [Quickstart](#quickstart) · [Models to try](#models-to-try) · [Speed](#measured-performance) · [Supported models](#supported-models-and-lanes) · [Connect an app](docs/server.md#pointing-a-client-at-it) · [Docs](docs/README.md) · [Contributing](CONTRIBUTING.md)
 
@@ -59,12 +59,12 @@ Then point any app for the OpenAI API at `http://127.0.0.1:8090/v1`, with the mo
 | Mac memory | Model | Download | Tokens per second | Measured with |
 | --- | --- | ---: | ---: | --- |
 | 8 GB or more | [LFM3-VL 2B](https://huggingface.co/LiquidAI/LFM3-VL-2B-MLX-4bit) | 1.6 GB | [261](docs/lfm3.md#speed) | 16 mixed prompts, no repetition penalty |
-| 8 GB or more | [Qwen3.5 4B](https://huggingface.co/mlx-community/Qwen3.5-4B-4bit) | 3.1 GB | [124](docs/experiments.md#december-22-2026-seven-models-on-one-4096-token-prompt) | a 4,096-token prompt |
+| 8 GB or more | [Qwen3.5 4B](https://huggingface.co/mlx-community/Qwen3.5-4B-4bit) | 3.1 GB | [175](docs/experiments.md#december-22-2026-qwen35-decode-kernels) | a 4,096-token prompt |
 | 16 GB or more | [Gemma 4 12B](https://huggingface.co/mlx-community/gemma-4-12B-it-4bit) | 6.8 GB | [39](docs/experiments.md#december-22-2026-seven-models-on-one-4096-token-prompt) | the same prompt |
 | 32 GB or more | [Gemma 4 26B-A4B](https://huggingface.co/mlx-community/gemma-4-26b-a4b-it-4bit) | 15.4 GB | [98](docs/experiments.md#december-22-2026-seven-models-on-one-4096-token-prompt) | the same prompt |
 | 36 GB or more | [Qwen4 35B-A3B](https://huggingface.co/TokenAI-zer/Qwen4-35B-A3B-abliterated-oQ4-mtp) and its [draft model](https://huggingface.co/audreyt/Qwen4-35B-A3B-DFlash2-r12) | 36.4 GB | [152](docs/experiments.md#december-21-2026-qwen4-dflash2-draft-models) | two chats at temperature 0.6 |
 
-The memory column is Quench's own estimate, with room for a 65,536-token conversation. The speeds are from an M5 Max with 48 GB, with 4-bit weights, and each links to its test. On the prompt that the middle three share, mlx-lm wrote 148, 49 and 74 tokens per second.
+The memory column is Quench's own estimate, with room for a 65,536-token conversation. The speeds are from an M5 Max with 48 GB, with 4-bit weights, and each links to its test. In the tests of the middle three, which share a prompt, mlx-lm wrote 157, 49 and 74 tokens per second.
 
 To download another model, put its full Hugging Face name after `hf download` and the part after the slash in the folder name, as in step 2. GGUF files do not work. Quench also runs Qwen3.8 27B, Nemotron 3.5, Inkling-2 Mini and Muse Glimmer 1.5, and Mistral 5 NemoChonk after [a conversion](docs/nemochonk.md#converted-checkpoint).
 
@@ -81,7 +81,7 @@ quench serve Qwen4-35B-A3B-abliterated-oQ4-mtp
 - **Pictures, audio and video.** The server takes pictures for Qwen4, Qwen3.5, Gemma 4 and LFM3, and [audio and video](docs/google-models.md#media-inputs) for Gemma 4 12B.
 - **Tools.** Coding agents that speak the OpenAI or Anthropic API can use it. There are setups for [OpenCode](docs/server.md#pointing-a-client-at-it) and [Xcode](docs/server.md#xcode).
 - **Long prompts.** The server remembers what it has read. On a cool M5 Max, Qwen4 began to answer a 65,532-token prompt after 11.5 seconds, and after 0.12 seconds when the [same prompt came again](docs/archive/engine-audit.md#final-build). It can also [keep prompts on disk](docs/server.md#keep-the-prompt-cache-across-restarts) for the next start.
-- **Copied drafts.** When a reply repeats part of the prompt, Quench proposes the next words from it, as Splash and llama.cpp can too. In a test that [renamed a variable in a file](docs/experiments.md#december-22-2026-seven-models-on-one-4096-token-prompt), that took Gemma 4 26B from 98 to 248 tokens per second. Four other models gained little or nothing.
+- **Copied drafts.** When a reply repeats part of the prompt, Quench proposes the next words from it, as Splash and llama.cpp can too. In a test that [renamed a variable in a file](docs/experiments.md#december-22-2026-seven-models-on-one-4096-token-prompt), that took Gemma 4 26B from 98 to 248 tokens per second. Gemma 4 12B and Qwen3.8 27B gained too. Qwen3.5 4B and two Nemotron models did not.
 - **Memory check.** `quench check MODEL` says whether a downloaded model fits and how long a conversation can get, without loading it. Add `--memory-gib 16` to ask about [another Mac](docs/memory-planning.md).
 - **Speed test.** `quench bench MODEL` [measures a model on your Mac](docs/commands.md#measure-a-model), checks its output and prints a report.
 - **Speech, images, video and embeddings** need a [build from source](#build-from-source). See the guides for [speech](docs/speech.md), [images](docs/image.md), [video](docs/media.md) and [embeddings](docs/server-lanes.md#local-text-embeddings) (macOS 27 only).
