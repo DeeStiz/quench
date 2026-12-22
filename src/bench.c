@@ -179,15 +179,22 @@ static int render(const ledger *l, size_t from, size_t count, qt_ids *out, size_
       if (!memcmp(out->ids + i, answer, same * sizeof *answer))
         *at = i;
   }
-  // A format that takes no finished answer: open the reply and write into it.
-  if (*at == SIZE_MAX) {
-    o.generation_prompt = 1;
-    out->count = 0;
-    status = !asked || qc_render(l->t, asked, NULL, &o, out, NULL, error, size);
+  // Write into an opened reply where the format takes no finished answer, and
+  // where the opening holds more than a finished answer keeps: without Gemma's
+  // empty thought block, its models drift off the text.
+  qt_ids opened = {0};
+  o.generation_prompt = 1;
+  status = !asked || qc_render(l->t, asked, NULL, &o, &opened, NULL, error, size);
+  if (*at == SIZE_MAX || (l->effort == QC_EFFORT_OFF && opened.count > *at &&
+                          !memcmp(opened.ids, out->ids, *at * sizeof *out->ids))) {
+    qt_ids finished = *out;
+    *out = opened;
+    opened = finished;
     *at = out->count;
     for (size_t i = 0; i < answer_ids && !status; ++i)
       status = qt_ids_push(out, answer[i]);
   }
+  qt_ids_free(&opened);
   json_decref(asked);
   json_decref(answered);
   qc_buf_free(&user);
