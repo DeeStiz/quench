@@ -1,7 +1,7 @@
 # Qwen4 verification on the M5 Max
 
 December 13, 2026 · 48 GiB · macOS 27.2.1 · Xcode 27.2. The [earlier
-Swift comparison](swift-qwen4.md#greedy-verification) found that changing
+Swift comparison](../swift-qwen4.md#greedy-verification) found that changing
 the number of DFlash2 proposals could change greedy output. Four rows
 avoided some differences on 128-ID answers. It still diverged on Swift
 code at output index 158 when asked for 256 IDs.
@@ -27,7 +27,7 @@ The [later BF16 trials](engine-audit.md#draft-methods) used a six-row ceiling an
 
 ## Checks
 
-Use the [exclusive window](../AGENTS.md). Run `make forward-test` for
+Use the [exclusive window](../../AGENTS.md). Run `make forward-test` for
 the synthetic Q4, Q8 and Q6 comparisons and graph checks. For a real
 checkpoint, build `make all build/chat_cli build/stages.metallib`, then
 run this with each target and with the same prompt IDs. Replace the output
@@ -92,7 +92,7 @@ quench-build benchmark --consumers-paused -- python3.15 tools/adapter_bench.py \
 ## Throughput
 
 Median decoded IDs/s after the first ID. Three fresh processes per cell,
-reversed order on the middle round, 128 output IDs, base `18c19c4`,
+reversed order on the middle round, 128 output IDs, base `c56af42`,
 original oQ4, DFlash2, copy gram 8, NVFP4 KV, 2,048-ID chunks and
 `--no-autotune`. A DFlash2 cap of four still allows wider copies.
 
@@ -128,7 +128,7 @@ three-row logits buffer and the batched argmax. Masked verification keeps
 two single-row projections. Sampling still skips a lone proposal so that
 the seed and number of draws are independent of that difference.
 
-We compared against `066ac12` with the original oQ4 model and the three
+We compared against `e825a7a` with the original oQ4 model and the three
 frozen prompts above. Follow the [two-row procedure](m5-small-rows.md#two-row-verification)
 with `--no-autotune`, NVFP4 KV, a 2,048-row chunk, batched MTP depth one,
 a 32,768-ID draft vocabulary and no copies. Each row reports the median
@@ -149,6 +149,6 @@ comparison measures depth one. It does not predict DFlash2 throughput.
 On Swift oQ4e both depth-one builds matched plain output for all 192 IDs
 on the same tasks. With BF16 KV the original model matched plain output
 for 96 IDs on code and reasoning at depth one, depth two and DFlash2
-capped at four. [The kernel test](../tests/verify_rows_test.py) checks
+capped at four. [The kernel test](../../tests/verify_rows_test.py) checks
 every batched width against individual rows, including a nonzero start
 and a partial final group.

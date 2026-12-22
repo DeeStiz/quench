@@ -135,7 +135,7 @@ quench-build gpu --consumers-paused -- build/quench-media-m5 --model ltx-2.5 \
 
 ### Image and audio measurements on December 15, 2026
 
-The [M5 build](#m5-sampler) on a 48 GiB M5 Max ran the [two fixtures](#decoder-checks-on-december-14-2026) with mapped packed BF16, eight steps and 24 fps. We compared the installed binary from `8bbe76da` against the updated runner. All timed exports used prompt hits and seed 42 unless noted. Each process ran from launch through MP4 publication, excluding Quench isolation and restoration. Peak RSS and physical footprint are the highest readings per row from macOS `time -l`. Both can miss mapped Metal allocations.
+The [M5 build](#m5-sampler) on a 48 GiB M5 Max ran the [two fixtures](#decoder-checks-on-december-14-2026) with mapped packed BF16, eight steps and 24 fps. We compared the installed binary from `cd41a003` against the updated runner. All timed exports used prompt hits and seed 42 unless noted. Each process ran from launch through MP4 publication, excluding Quench isolation and restoration. Peak RSS and physical footprint are the highest readings per row from macOS `time -l`. Both can miss mapped Metal allocations.
 
 | Input | Previous | Updated | Peak RSS, GiB | Peak footprint, GiB |
 | --- | ---: | ---: | ---: | ---: |
@@ -223,7 +223,7 @@ Matching requires the same prompt bytes, dimensions, encoder graph, provider ver
 
 ### Prompt and loading checks on December 14, 2026
 
-On the 48 GiB M5 Max, each measurement started a fresh process with the [same two prompts](#decoder-checks-on-december-14-2026), seed 42, eight steps, 24 fps, one second and the same mux settings. A miss means the embedding cache missed. Filesystem caches were uncontrolled. The 384 × 256 baseline was rerun from `d90c1d6`. The 512 × 512 baseline is the earlier measured clip from that build. Timings include process start through MP4 publication and exclude service isolation. Prompt time includes opening Gemma and its connectors or reading their cached output.
+On the 48 GiB M5 Max, each measurement started a fresh process with the [same two prompts](#decoder-checks-on-december-14-2026), seed 42, eight steps, 24 fps, one second and the same mux settings. A miss means the embedding cache missed. Filesystem caches were uncontrolled. The 384 × 256 baseline was rerun from `e5b0f6e`. The 512 × 512 baseline is the earlier measured clip from that build. Timings include process start through MP4 publication and exclude service isolation. Prompt time includes opening Gemma and its connectors or reading their cached output.
 
 | Input and encoder | Prompt | Video decode | Total | Peak RSS | Peak footprint |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -286,7 +286,7 @@ A separate timing probe multiplied a 2048 × 2048 Q5_K matrix by FP32 inputs on 
 
 ### Transformer checks on December 15, 2026
 
-The comparison used the installed M5 build at `65adb575` and the updated M5 patch with the same provider pins, mapped packed BF16, [fixtures](#decoder-checks-on-december-14-2026), seed 42, one second, 24 fps and eight steps. Each fixture ran once with the updated build and fresh conditioning, then four matched pairs in fresh processes with prompt hits and, for the teapot, image hits. A is the previous build and B is the update. Text ran ABBAABBA and image ran BAABBAAB. Filesystem caches were uncontrolled. Process times include loading and MP4 publication, excluding service isolation.
+The comparison used the installed M5 build at `ca67d3fb` and the updated M5 patch with the same provider pins, mapped packed BF16, [fixtures](#decoder-checks-on-december-14-2026), seed 42, one second, 24 fps and eight steps. Each fixture ran once with the updated build and fresh conditioning, then four matched pairs in fresh processes with prompt hits and, for the teapot, image hits. A is the previous build and B is the update. Text ran ABBAABBA and image ran BAABBAAB. Filesystem caches were uncontrolled. Process times include loading and MP4 publication, excluding service isolation.
 
 Means in seconds for the four cache hits per build. Step 1 includes bringing in mapped weights. Decode wall covers both audio and video.
 

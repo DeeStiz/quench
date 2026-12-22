@@ -272,7 +272,7 @@ The run has four phases:
 3. **Oracle:** one teacher-forced forward over each prompt plus the engine's own continuation, on the CPU at `nice -n 10`.
 4. **Compare.**
 
-Both sides see the same prefix at every position. "Greedy prefix" is the number of steps before the first position where the oracle's argmax differs from the engine's choice. Up to that point it is exactly the oracle's own greedy continuation. The gates were committed (86fb76c) before the first comparison.
+Both sides see the same prefix at every position. "Greedy prefix" is the number of steps before the first position where the oracle's argmax differs from the engine's choice. Up to that point it is exactly the oracle's own greedy continuation. The gates were committed (f94e807) before the first comparison.
 
 The four prompts were:
 
@@ -354,9 +354,9 @@ The oracle run took 684 s (6 threads, `nice -n 10`) with a peak footprint of 5.0
 
 Below 2,048 positions the indexer selects every key, so the gates above never run the sparse path. `tests/nemochonk_long_test.py` does. It prefills a 3,584-ID prompt in two chunks (2,048 + 1,536) and decodes 128 IDs greedily from position 3,584. So the last 1,536 prefill rows and every decode step attend only to the indexer's top 2,048 keys.
 
-- **Prompt:** `docs/nemochonk.md` as merged in #249 (`git show 48ed78b:docs/nemochonk.md`), from character 3,200, cut to 3,584 IDs. The test asserts its sha256.
+- **Prompt:** `docs/nemochonk.md` as merged in [#249](https://github.com/DeeStiz/quench/commit/25fcaf109c21ff8202b4e0bd64bdd6f0614d9bd4) (`git show 25fcaf1:docs/nemochonk.md`), from character 3,200, cut to 3,584 IDs. The test asserts its sha256.
 - **Oracle:** Quench's CPU oracle through the `Converted` policy, as above, with `fp8_index_keys` on to match the engine's FP8 E4M3 indexer-key cache. It is teacher-forced on the prompt plus the engine's continuation. A second, dense variant of the same sequence (top-k past the length, so every key is attended) shows how much the selection moves the logits.
-- **Gates:** committed in 8e57fdf before the engine or the oracle ran. The thresholds are those of the gates below 2,048. The self-checks accept a differing argmax only for an engine tie within 0.25 logits, the case the code step 50 bisection found. The selection gate (engine closer to the sparse oracle than the dense one) applies only when the dense oracle is at least KL 0.01 from the sparse one.
+- **Gates:** committed in 7660eac before the engine or the oracle ran. The thresholds are those of the gates below 2,048. The self-checks accept a differing argmax only for an engine tie within 0.25 logits, the case the code step 50 bisection found. The selection gate (engine closer to the sparse oracle than the dense one) applies only when the dense oracle is at least KL 0.01 from the sparse one.
 
 | Gate (fixed beforehand) | Result |
 | --- | --- |
@@ -425,13 +425,13 @@ Measured with `build/quench-generate` (64 output IDs, chunk 2,048, capacity = pr
 | 3,584 | 128 | 2 | 6.28–6.57 | 65.7–66.2 |
 | 8,192 | 64 | 4 | 16.0–19.2 | 63.3–63.8 |
 
-This supersedes the 2,048 and 8,192 rows of the table above: their 34.3 and 36.6 IDs/s were not reproduced. The cause was not found. Between that table (801d3ad) and the merge, the engine sources changed only in c963034, which adds debug taps that record no ops when off. The earlier run used the 854-ID long prompt's IDs. `build/qwen35_cli` agrees with the rerun: 63 IDs/s over the gates' 128 steps. The 3,584-ID runs generated the same 128 IDs as the gate run. A 2,048-ID prompt decodes entirely past position 2,048, so its decode rate is the sparse path's. No evictions. Opening took 0.7–0.8 s with warm pipelines and page cache, and 9.8 s (all prewarm) the first time.
+This supersedes the 2,048 and 8,192 rows of the table above: their 34.3 and 36.6 IDs/s were not reproduced. The cause was not found. Between that table (fc54e64) and the merge, the engine sources changed only in 61e0d4b, which adds debug taps that record no ops when off. The earlier run used the 854-ID long prompt's IDs. `build/qwen35_cli` agrees with the rerun: 63 IDs/s over the gates' 128 steps. The 3,584-ID runs generated the same 128 IDs as the gate run. A 2,048-ID prompt decodes entirely past position 2,048, so its decode rate is the sparse path's. No evictions. Opening took 0.7–0.8 s with warm pipelines and page cache, and 9.8 s (all prewarm) the first time.
 
 ### Sparse attention on the M5 Max
 
 `nca_index_score` specializes the four indexer heads and `nca_attend` specializes the 256 channels of the converted checkpoint. Other head counts and widths keep the general loops. Both variants use the same dispatches, score bands, FP8 key conversion, top-k cutoff and order of the reductions. The 51 attention fixture cases passed, including rollback across 2,048. Separate exact tests exercise one, four and eight indexer heads and 32-, 96- and 256-wide attention with Metal API and shader validation.
 
-The [kernel comparison](../tools/nemochonk_attention_bench.py) uses synthetic tensors. It starts with 2,048, 3,583, 8,191, 32,767, 65,535 or 130,976 cached positions and appends one or 64 rows. The metallib from `909179d` is the control. The next merge `d69c53d` produced the same control metallib. Build both with `make stage-probe build/stages.metallib`. Pass the two library paths to this command from the candidate checkout after pausing consumers and draining the service.
+The [kernel comparison](../tools/nemochonk_attention_bench.py) uses synthetic tensors. It starts with 2,048, 3,583, 8,191, 32,767, 65,535 or 130,976 cached positions and appends one or 64 rows. The metallib from `cd7bda3` is the control. The next merge `a812489` produced the same control metallib. Build both with `make stage-probe build/stages.metallib`. Pass the two library paths to this command from the candidate checkout after pausing consumers and draining the service.
 
 ```sh
 quench-build benchmark --consumers-paused -- sh tests/qwen35_gpu_guard.sh \
@@ -468,7 +468,7 @@ A 262,144-row input table supplies at most one token per position. The converted
 
 The planner and [checkpoint binder](../src/checkpoint_bind.c) use the same predicate to omit the three tables from resident weights. [State](../src/plan_mistral5.c) includes the three row buffers, rounded separately to 16 KiB. At 2,048 rows they total 3.375 MiB. At 128 rows they total 224 KiB. The CPU mappings still use virtual address space, and pages touched by the lookup can remain in the file cache. The Metal difference does not measure total host memory saved.
 
-On December 18, 2026 we used fresh `qwen35_cli` processes with the same KS33mg checkpoint, BF16 KV and [control](https://github.com/DeeStiz/quench/commit/b052a46a8b17b7f39eb78b3a43bb38ab6c866db1) on the 48 GiB M5 Max. The table compares Metal bytes at open with the new total predicted by `quench check`.
+On December 18, 2026 we used fresh `qwen35_cli` processes with the same KS33mg checkpoint, BF16 KV and [control](https://github.com/DeeStiz/quench/commit/f94c5f375a697327e30ba3e6baf4aed089d119d3) on the 48 GiB M5 Max. The table compares Metal bytes at open with the new total predicted by `quench check`.
 
 | Capacity | Chunk | Control | Staged input | New plan | Measured saving (MiB) |
 | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -498,7 +498,7 @@ The M5 Max comparison used fresh `qwen35_cli` processes, BF16 KV and 24 greedy I
 
 ### Memory
 
-These measurements predate [scratch reuse](#scratch-reuse). They document the original allocation and the full-chunk planning correction in #249.
+These measurements predate [scratch reuse](#scratch-reuse). They document the original allocation and the full-chunk planning correction in [#249](https://github.com/DeeStiz/quench/commit/25fcaf109c21ff8202b4e0bd64bdd6f0614d9bd4).
 
 | Prompt IDs | Metal allocated | Engine scratch | Plan's scratch (`--prompt N --tokens 64`, capacity 65,536) | Process footprint |
 | ---: | ---: | ---: | ---: | ---: |
@@ -510,7 +510,7 @@ These measurements predate [scratch reuse](#scratch-reuse). They document the or
 
 - **Metal allocated** is `metal_allocated_bytes`: the mapped weights plus every buffer.
 - **Process footprint** is `peak_process_bytes`, which `/usr/bin/time -l` confirms as the peak footprint. It counts the engine's own allocations, not the file-mapped weights.
-- **Plan's scratch** is for an engine opened at capacity 65,536 with a 2,048-row chunk, as the server opens it. Such an engine primes and keeps the whole chunk's scratch whatever the prompt length (`nk_open`, `nk_forward_prime`), so `--prompt` no longer shrinks it; an earlier version planned 184.0 MiB for 128 IDs against the 1,443.1 MiB that engine allocates (Codex review, PR #249). `quench-generate` opens with capacity prompt + 63 and a chunk of at most the prompt, so its scratch is smaller. At capacity 65,536, plan and engine agree to the byte.
+- **Plan's scratch** is for an engine opened at capacity 65,536 with a 2,048-row chunk, as the server opens it. Such an engine primes and keeps the whole chunk's scratch whatever the prompt length (`nk_open`, `nk_forward_prime`), so `--prompt` no longer shrinks it; an earlier version planned 184.0 MiB for 128 IDs against the 1,443.1 MiB that engine allocates (Codex review, PR [#249](https://github.com/DeeStiz/quench/commit/25fcaf109c21ff8202b4e0bd64bdd6f0614d9bd4)). `quench-generate` opens with capacity prompt + 63 and a chunk of at most the prompt, so its scratch is smaller. At capacity 65,536, plan and engine agree to the byte.
 
 ### Not verified
 
@@ -608,7 +608,7 @@ Attention KV and FP8 indexer rows are append-only, so the rows below the prompt 
 
 #### Exact reuse (December 20, 2026)
 
-One GPU window compared this branch with `w4-baseline` (`19aca03`, which resumed after the live sequence) on the M5 Max at temperature 0.
+One GPU window compared this branch with `w4-baseline` (`adebf36`, which resumed after the live sequence) on the M5 Max at temperature 0.
 
 - **Engine.** `make nemochonk-prefix-gpu-test` passed 69 checks with 0 failures. A 27-ID extension of the 2,043-ID prompt (the 23 reply IDs fed back plus four new ones) took 68–70 ms to its first ID, against 1,932–2,030 ms cold. The same test run on the baseline engine failed 32 checks. All 14 of its reused requests differed from a fresh whole prefill: 12 in the final logits only and 2 in their output IDs as well. Once a prompt checkpoint is taken after decode-written state, every later resume from it inherits the difference.
 - **HTTP conversation.** Two interleaved conversations with copies (the server default), `--park 6`, a repeated-text turn, a live follow-up, an exact repeat and three parked restores gave nine greedy replies. All nine equalled a `--no-reuse` server's, on this branch and on the baseline. On the baseline with reuse, the live turn X2 and the parked turn Y2 changed inside reasoning. Cached IDs dropped as expected: X2 127 of 280 (baseline 267), parked X3 280 of 427 (402), X4 427 of 545 (518), parked Y2 24 of 196 (183), parked X5 545 of 720 (691), X6 720 of 848 (820). First IDs on those short-reply turns took 0.23–0.29 s, against 0.05–0.06 s on the baseline.
@@ -622,7 +622,7 @@ With `--park` (server default 8) and `--park-gib`, `src/nemochonk_park.c` copies
 
 ### Host sampling
 
-[PR #251](https://github.com/DeeStiz/quench/pull/251) groups identical BF16 scores for unmasked top-p sampling with top-k disabled. The comparison used this converted checkpoint on an M5 Max. All 4,480 seeded draws on a replay of 128 rows of 262,144 logits matched the earlier sampler. At temperature 0.7 and top-p 0.95, the sampler alone took 0.448 ms per draw, down from 21.724 ms.
+[Commit `88b2400`](https://github.com/DeeStiz/quench/commit/88b2400264b6959bfb748bca9af4969675fe5a48) groups identical BF16 scores for unmasked top-p sampling with top-k disabled. The comparison used this converted checkpoint on an M5 Max. All 4,480 seeded draws on a replay of 128 rows of 262,144 logits matched the earlier sampler. At temperature 0.7 and top-p 0.95, the sampler alone took 0.448 ms per draw, down from 21.724 ms.
 
 On the private server, all 45 responses matched across two series at capacity 512 with a 2,048-row chunk setting. Median decode rates rose from 30.65 to 82.45 IDs/s for echo (four pairs), 30.70 to 83.05 for arithmetic (four pairs) and 29.40 to 79.50 for a code response that reached the 256-ID limit (three pairs). Both sides of each timed pair had normal pressure, no swapouts during the request and the same steady nominal or fair thermal level. The second series stopped early on memory pressure.
 

@@ -31,7 +31,7 @@ set to `bf16`.
 
 See [DFlash-2 on the same build](muse-glimmer-performance.md#dflash-2-on-the-same-build)
 for an on/off comparison. On the recorded 12-request xhigh path on
-54e3dca, it reduced model request time from 232.95 to 166.98 seconds.
+144d47d, it reduced model request time from 232.95 to 166.98 seconds.
 
 See [what made xhigh faster](muse-glimmer-engines.md) for the latest
 replay, a fresh tool-driven coding task and the differences between
@@ -131,7 +131,7 @@ use the project interpreter to run the following checks.
   - `weight_offset`: `F16 [N, K/256]` (fractional zero point)
   - Dequantization: `(float(q) + float(offset)) * float(scale)`
 - Shard 3 places 119 packed tensors at `offset % 16 == 8` (all 8-byte aligned). `src/checkpoint_bind.c` and `src/model_plan.c` classify `.weight_scale` groups as quantized so untyped binding maps all 13.38 GiB zero-copy (**0.00 GiB copies**). The Metal kernels use 4-byte `uint` / 2-byte `half` loads (`mg15_check_tensors` enforces 8-byte alignment on every `weight_packed` tensor).
-- Vision tensors (`model.vision_tower.*`, `model.vision_adapter.*`, `model.vision_projection.*`, 1.54 GiB in shard 4) classify as `QD_VISION` and stay unmapped.
+- Vision tensors (`model.vision_tower.*`, `model.vision_adapter.*`, `model.vision_projection.*`, 1.54 GiB in shard 4, `int4_affine` and `int8_symmetric` in groups of 32) classify as `QD_VISION` and stay unmapped.
 - BF16 KV cache: 13 global linear layers (`0.81 GiB` at 65,536 positions) + 39 sliding rings capped at `window + chunk - 1 = 4095` slots (`0.15 GiB`).
 
 ## Files
@@ -185,10 +185,7 @@ Ran in an exclusive GPU window (`build/quench-server "$MODEL" --port 18099 --kv-
 
 ## Remaining work / follow-ups
 
-- **Hybrid Q4 global KV cache.** [The first packed kernel](#sustained-verification-and-attention) cost more time than BF16. Revisit for longer contexts only with memory and quality measurements.
-- **Vision & video encoder:** shard 4 (`model.vision_tower.*`, `int4_affine` gs=32 + `int8_symmetric` gs=32) plus `model.vision_adapter.*` / `model.vision_projection.*` for image/video inputs.
-- **Dynamic INT8 activations.** The [prefill pilot](muse-glimmer-engines.md#int8-prefill-quality) changed 372 of 5,089 sampled choices. Keep BF16 for exact comparisons. Any precision option needs separate validation on completed tasks and paired timing.
-- **Prompt processing.** Compare [stable histories](muse-glimmer-engines.md#keeping-long-histories-stable) on a long session. The [matched MLX projections](muse-glimmer-engines.md#comparing-the-two-large-projections-with-mlx) were already close to Quench.
+Open work is under [Next](current-status.md#next). A packed Q4 global KV cache was [slower than BF16](#sustained-verification-and-attention).
 
 ## Conversation reuse
 
@@ -402,7 +399,7 @@ Remove the plugin entry to disable this behavior.
 In the 12-request xhigh replay below, two overlapping documentation reads
 and a repeated search reduced the last prompt from 43,205 to 38,320 IDs.
 New input across the conversation fell from 39,973 to 35,088 IDs. All
-11 next prompts reused the preceding live prefix. On 52598bd at cap five,
+11 next prompts reused the preceding live prefix. On bfa246f at cap five,
 the original hook took 203.26 s and the repeat index took 186.13 s. Sum to
 first ID fell from 67.96 to 57.77 s. Both followed the 5,089 recorded output
 IDs at normal memory pressure with no swapouts. This single pair measures
@@ -426,7 +423,7 @@ are excluded.
 
 | Fixed-length replay | Requests | First two prompt lengths | Sum to first ID | Decode | Total |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 608b5f7, 65,536 capacity | 14 | 17,447 / 42,912 | 294.87 s | 278.52 s | 573.53 s |
+| dda1be9, 65,536 capacity | 14 | 17,447 / 42,912 | 294.87 s | 278.52 s | 573.53 s |
 | Hook, compact tools, 131,072 capacity | 12 | 15,278 / 19,968 | 59.83 s | 207.09 s | 266.97 s |
 
 The second fixture kept the same 5,089 main output positions and 16,384-token
@@ -521,7 +518,7 @@ identical settings and seeds. Every target draw before replacement and all
 
 | Recorded response path | Sum to first ID | Decode | Total | Scratch |
 | --- | ---: | ---: | ---: | ---: |
-| 7a728d8 | 64.67 s | 213.26 s | 277.97 s | 289,423,360 B |
+| 37a9e3d | 64.67 s | 213.26 s | 277.97 s | 289,423,360 B |
 | Fused prefill | 59.23 s | 220.31 s | 279.58 s | 208,166,912 B |
 
 The first reasoning ID arrived at 22.00 and 17.17 seconds respectively.
@@ -530,7 +527,7 @@ decode offset the prefill gain, leaving total time within 1%.
 
 A second comparison trimmed the fixed-length sampled fixture to 158 output
 positions while preserving its 12 prompts and all 346,745 reused positions.
-Four fresh processes ran in A, B, B, A order, A being 7a728d8. All output
+Four fresh processes ran in A, B, B, A order, A being 37a9e3d. All output
 IDs matched. The cumulative times to first ID were 70.96, 70.53, 74.95 and
 83.84 seconds. The fused mean was 72.74 seconds against 77.40 seconds
 (6.0% lower). The baseline spread was larger than the difference in means.
@@ -644,7 +641,7 @@ and local ring offsets are unchanged.
 The table uses the same OpenCode messages, recorded outputs, assistant,
 settings and timing boundaries as [the cap comparison](#sizing-the-dflash-2-target-batch).
 Each row started a fresh process on the 48 GiB M5 Max. The six replays ran
-back to back, in the order shown, at cap five. The reference is dc8d31f.
+back to back, in the order shown, at cap five. The reference is c26572f.
 The projection-only build used the old attention kernels.
 
 | Kernels | Sum to first ID (s) | Decode (s) | Decode IDs/s | Last turn IDs/s | Total (s) |
@@ -733,20 +730,20 @@ dispatches in this diagnostic make it unsuitable for end-to-end timing.
 
 The following fresh processes ran back to back, each following all
 5,089 recorded output IDs on the same 12 OpenCode prompts at cap five.
-The intermediate builds isolate the changes relative to 85de1d1. The
+The intermediate builds isolate the changes relative to b3c2fe0. The
 non-GPU column subtracts Metal time from decode wall time and includes
 submission, sampling and the replay callback.
 
 | Build in run order | Sum to first ID (s) | Decode (s) | Non-GPU decode (s) | Decode IDs/s | Total (s) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 85de1d1 (start) | 63.34 | 139.31 | 7.76 | 36.44 | 202.69 |
-| Sampler alone (2e093f8 equivalent) | 67.95 | 144.62 | 6.72 | 35.11 | 212.61 |
+| b3c2fe0 (start) | 63.34 | 139.31 | 7.76 | 36.44 | 202.69 |
+| Sampler alone (eae26b3 equivalent) | 67.95 | 144.62 | 6.72 | 35.11 | 212.61 |
 | Mask projection alone | 64.65 | 133.71 | 8.19 | 37.97 | 198.40 |
 | Projection and saved dispatches | 64.32 | 130.25 | 2.71 | 38.98 | 194.61 |
 | Projection and fused norms | 64.81 | 135.80 | 7.00 | 37.39 | 200.65 |
 | All three graph changes | 67.60 | 135.20 | 2.61 | 37.55 | 202.84 |
 | All three with the new sampler | 67.44 | 132.75 | 1.74 | 38.25 | 200.23 |
-| 85de1d1 (end) | 64.11 | 140.44 | 7.83 | 36.15 | 204.59 |
+| b3c2fe0 (end) | 64.11 | 140.44 | 7.83 | 36.15 | 204.59 |
 
 Every process matched the plain reference's 5,089 target draws and 349,831
 reused positions. All accepted 3,179 of 4,594 proposals. Thermal state

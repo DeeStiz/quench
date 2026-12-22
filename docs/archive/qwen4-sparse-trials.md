@@ -1,6 +1,6 @@
 # Qwen4 sparse attention and prefix reuse trials
 
-December 13, 2026 on a 48 GiB M5 Max, starting at `f9367c6`. These are local
+December 13, 2026 on a 48 GiB M5 Max, starting at `558beaf`. These are local
 adaptations of ideas in [mlx-serve #1692](https://github.com/ddalcu/mlx-serve/pull/1692),
 [#1688](https://github.com/ddalcu/mlx-serve/pull/1688) and
 [#1687](https://github.com/ddalcu/mlx-serve/pull/1687). The tests use Quench's
@@ -9,7 +9,7 @@ The fixed-prefix prototype and production implementation are measured separately
 
 ## Production Qwen4 parking
 
-With parking enabled, [the engine](native-engine.md#parked-qwen4-pages)
+With parking enabled, [the engine](../native-engine.md#parked-qwen4-pages)
 automatically shares whole 2,048-position pages after checking both the
 token history and the bytes in every cache part. It can retain multiple
 unrelated histories, release the first page owner, and restore a full history
@@ -17,7 +17,7 @@ or a save point. Rolling state and incomplete pages remain independent.
 One device sequence is active at a time. Continuous batching remains future
 work. The MTP scratch change was not tested on the DFlash2 service.
 
-The following fresh-process runs compare unmodified `f9367c6` with the
+The following fresh-process runs compare unmodified `558beaf` with the
 production code using the same Metal library, model and 16,384-ID prefix as
 the [prototype](#shared-storage-for-parked-conversations). Each row used
 stock, candidate, candidate, stock. Timings sum ten requests per process.
@@ -37,7 +37,7 @@ timing evidence. The new implementation also releases the old spare allocation,
 so the process peak reduction includes more than the shared pages.
 
 For a repeatable correctness check, run `make parking-pages-test` and the
-[GPU comparisons](benchmarks.md#qwen4-parking-comparisons). The host test
+[GPU comparisons](../benchmarks.md#qwen4-parking-comparisons). The host test
 covers mismatched bytes with equal IDs, partial-page reads, eviction and an
 exchange at the 16-slot cap. The GPU branch test passed with both NVFP4 MTP
 and NVFP4 DFlash2. It checks a tight budget against a wider one, including
@@ -53,10 +53,10 @@ tokenization section reports separate counts from the experimental build.
 This is the pre-merge check of #135. Shared parking subsequently merged. The [December 14 service audit](engine-audit.md#local-service) switched the primary to BF16 KV. [Later replay trials](engine-audit.md#returning-to-a-long-prompt) separately tested prompt scores, moving save points and keeping untouched pages in place.
 
 On December 13 the Mac service restarted with the server built from
-`ba60beb` on the shared-parking branch. The installed binary matched the
+`5a5ef61` on the shared-parking branch. The installed binary matched the
 worktree build and both checkouts had the same Metal library. At verification
-time [PR #135](https://github.com/DeeStiz/quench/pull/135) was open and
-`main` remained at `f9367c6`. The service reported healthy, with NVFP4,
+time [PR #135](https://github.com/DeeStiz/quench/commit/5eee8e78d0a68c1e07a4c825940954d5b1f0f537) was open and
+`main` remained at `558beaf`. The service reported healthy, with NVFP4,
 DFlash2, prefix reuse and a 131,072-position primary model.
 
 Three 14,348-token prompts with a common system message returned the requested
