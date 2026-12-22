@@ -514,13 +514,15 @@ int tune_command(int argc, char **argv) {
         @"status" : @(qd_gpu_status_name(support.status)),
         @"summary" : @(support.summary)
       };
-      // What --prefill picks for the families that have the 8-bit kernels.
+      // --prefill for the families that have the 8-bit kernels: what leaving it
+      // out means, and what auto picks here and why.
       char why[160];
-      int int8 = qd_int8_prefill(QD_PREFILL_DEFAULT, &hw, why, sizeof why);
+      int unset = qd_int8_prefill(QD_PREFILL_DEFAULT, &hw, NULL, 0);
+      int chosen = qd_int8_prefill(QD_PREFILL_AUTO, &hw, why, sizeof why);
       report[@"prefill"] = @{
-        @"default" : int8 ? @"int8" : @"bf16",
-        @"auto" : support.int8_prefill ? @"int8" : @"bf16",
-        @"reason" : @(why)
+        @"default" : unset ? @"int8" : @"bf16",
+        @"auto" : chosen ? @"int8" : @"bf16",
+        @"auto_reason" : @(why)
       };
       printJSON(report, stdout);
       return 0;
