@@ -67,7 +67,8 @@ kernel void lfm3_residual_norm(device B *x, device const B *update, device const
                                device const B *next, device B *normed, LFM3_P, LFM3_GROUP,
                                LFM3_TID, uint sg [[simdgroup_index_in_threadgroup]],
                                uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup float part[LFM3_NORM_LANES / 32u];
+  // One buffer a sum: groups may still read the first when others write the second.
+  threadgroup float first[LFM3_NORM_LANES / 32u], second[LFM3_NORM_LANES / 32u];
   uint H = p[0];
   float eps = as_type<float>(p[1]), square = 0.0f;
   ulong row = ulong(g.y) * H;
@@ -75,7 +76,7 @@ kernel void lfm3_residual_norm(device B *x, device const B *update, device const
     float v = float(update[row + c]);
     square = fma(v, v, square);
   }
-  float inv = rsqrt(lfm3_sum(square, part, sg, lane) / float(H) + eps);
+  float inv = rsqrt(lfm3_sum(square, first, sg, lane) / float(H) + eps);
   square = 0.0f;
   for (uint c = tid; c < H; c += LFM3_NORM_LANES) {
     B delta = B(float(post[c]) * float(B(float(update[row + c]) * inv)));
@@ -83,7 +84,7 @@ kernel void lfm3_residual_norm(device B *x, device const B *update, device const
     x[row + c] = v;
     square = fma(float(v), float(v), square);
   }
-  inv = rsqrt(lfm3_sum(square, part, sg, lane) / float(H) + eps);
+  inv = rsqrt(lfm3_sum(square, second, sg, lane) / float(H) + eps);
   for (uint c = tid; c < H; c += LFM3_NORM_LANES)
     normed[row + c] = B(float(next[c]) * float(B(float(x[row + c]) * inv)));
 }
