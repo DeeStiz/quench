@@ -501,8 +501,36 @@ On the 500-ID prompt the top ID stays the same but gets 71% instead of 33%. Of 3
 | 2,048, 49th, right on all sides | five leading scores | within 0.8 | not comparable |
 
 - **512 tokens:** the model does this, not the engine or the conversion. Given the right reply so far at each step, the reference picks 121 of 128 tokens correctly with the converted weights and 118 with the release. The reference is Quench's own reading of the architecture, so an error in that reading would show on both sides.
-- **2,048 tokens:** the engine is probably at fault. It puts the wrong token 5.5 above the right one, and the reference puts it 1.6 below. The [engine gates](nemochonk.md#logit-gates-against-the-oracle) allow 0.25 and 1.5. The converted weights make this token less certain than the release does, so a small error is enough to turn it.
-- **Ruled out:** the kernels chosen for the M5 (with the defaults of an M3 or M4 it goes wrong at the same tokens), prompt steps of 8 and 64, and decode against prefill, which agree. The cause is [open work](current-status.md#models-and-features).
+- **2,048 tokens:** rounding decides this token. The converted weights leave it a thin margin (1.6 logits, against 25 with the release). Experts that nearly tie then turn rounding into a different answer. No kernel or key-selection error was found, so the engine and the check stay as they are.
+
+**What decides the 54th token.** One reference pass ran five variants of the converted weights over the same 2,175 IDs (411 s on the CPU). The last two add rounding to every block's inputs and updates, and nothing else.
+
+| Run | Right token | Engine's wrong token |
+| --- | ---: | ---: |
+| Reference, keys as the engine keeps them | 18.2 | 16.6 |
+| Reference, exact indexer keys (`fp8_index_keys` off) | 18.2 | 16.6 |
+| Reference, every key attended | 18.1 | 16.7 |
+| Reference, rounded to BF16 | 12.8 | 18.0 |
+| Reference, random relative noise of 2^-9 | 11.0 | 18.0 |
+| Engine | 11.4 | 16.9 |
+
+Both rounded runs still pick 126 of the 128 tokens correctly. They miss the 54th and 55th, and the unrounded reference misses the 55th and 82nd.
+
+**First block that differs.** The engine's [debug taps](nemochonk.md#bisecting-the-two-divergences) at position 2,100, which predicts this token, against the unrounded reference. The number is the RMS of the difference over the RMS of the reference's row:
+
+| Block | Engine | Reference, BF16 | Reference, noise | Experts |
+| ---: | ---: | ---: | ---: | --- |
+| 0 to 10 | 0.0034 to 0.0051 | 0.0018 to 0.0035 | 0.0022 to 0.0030 | same on all sides |
+| 11 | 0.012 | 0.012 | 0.011 | none (GDP only) |
+| 12 | 0.019 | 0.020 | 0.020 | same on all sides |
+| 13 | 0.042 | 0.044 | 0.045 | engine and BF16 take 149 for 118, noise 149 for 403; reference margin 9.3e-4 |
+| 18 | 0.29 | 0.31 | 0.27 | two swapped on each |
+| 39 | 0.22 | 0.27 | 0.27 | |
+
+- **Start.** Block 11 is the first above 1%. It chooses no experts, so its difference comes from its input or from earlier positions through its recurrent state. Three positions earlier, block 8 takes expert 425 for 35 in the engine and in both rounded runs (reference margin 1.3e-3). That is the likely source, but it was not isolated.
+- **Growth.** Block 13 is the first swap at this position, in the engine and in both rounded runs. More swaps follow in most later MoE blocks.
+- **Ruled out:** key selection and the FP8 key cache (table above), the kernels chosen for the M5 (with the defaults of an M3 or M4 it goes wrong at the same tokens), prompt steps of 8 and 64, and decode against prefill, which agree.
+- **Not tried:** more precise activations in the engine. They would cost speed and memory on every token, and the model's experts would still tie elsewhere.
 
 ## December 21, 2026: ideas from Strata 0.2.37
 
