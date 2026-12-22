@@ -79,7 +79,7 @@ static int vector(decoder *e, uint32_t *out, const char *stem, const char *name)
   return t ? 0 : -1;
 }
 
-static int matrix(decoder *e, q35_matrix *out, const char *stem, const char *name,
+static int matrix(decoder *e, qd_decoder_matrix *out, const char *stem, const char *name,
                   uint32_t K) {
   char full[256];
   snprintf(full, sizeof full, "%s%s.weight", stem, name);
@@ -94,9 +94,9 @@ static int matrix(decoder *e, q35_matrix *out, const char *stem, const char *nam
     if (!b)
       return -1;
   }
-  *out = (q35_matrix){.weight = t->handle, .scales = s ? s->handle : 0, .biases = b ? b->handle : 0};
-  if (qd_decoder_matrix_format(t->dtype, t->columns, s ? s->columns : 0, K, &out->bits,
-                               &out->group))
+  *out = (qd_decoder_matrix){t->handle, s ? s->handle : 0, b ? b->handle : 0, {0}};
+  if (qd_decoder_matrix_format(t->dtype, t->columns, s ? s->dtype : 0, s ? s->columns : 0, K,
+                               &out->format))
     return EFAIL(e, "unsupported matrix %s", t->name);
   return 0;
 }
@@ -626,7 +626,6 @@ static int open_engine(decoder *e, const char *directory, const char *metallib) 
   if (!ck)
     return -1;
   int status = qd_decoder_check_tensors(&g->c, ck, g->error, sizeof g->error);
-  bool copy = qd_decoder_unaligned(ck);
   qd_checkpoint_close(ck);
   if (status)
     return -1;
@@ -653,9 +652,7 @@ static int open_engine(decoder *e, const char *directory, const char *metallib) 
     return EFAIL(e, "%s", stage_open_error());
   e->opened = 1;
   double t = now();
-  e->weights = copy ? qd_weights_bind_typed(directory, QD_BACKBONE, g->error, sizeof g->error)
-                    : qd_weights_bind(directory, QD_BACKBONE, g->error, sizeof g->error);
-  if (!e->weights ||
+  if (!(e->weights = qd_weights_bind(directory, QD_BACKBONE, g->error, sizeof g->error)) ||
       bind_roles(e) || alloc_state(e))
     return -1;
   e->bind_s = now() - t;

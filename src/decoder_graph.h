@@ -4,6 +4,7 @@
 #ifndef QUENCH_DECODER_GRAPH_H
 #define QUENCH_DECODER_GRAPH_H
 
+#include "affine_format.h"
 #include "decoder_config.h"
 #include "qwen35_ops.h"
 #include "scratch_pool.h"
@@ -21,9 +22,15 @@ typedef enum {
   QD_DECODER_VERIFY, // every row's
 } qd_decoder_output;
 
+// MLX affine, or BF16 when format.bits is 0.
+typedef struct {
+  uint32_t weight, scales, biases;
+  qd_affine format;
+} qd_decoder_matrix;
+
 typedef struct {
   uint32_t attention_norm, mlp_norm;
-  q35_matrix q, k, v, o, gate, up, down;
+  qd_decoder_matrix q, k, v, o, gate, up, down;
   uint32_t q_norm, k_norm;   // 0 without qk_norm
   uint32_t k_cache, v_cache; // BF16 [capacity, kv_heads, head_dim]
 } qd_decoder_layer;
@@ -32,7 +39,7 @@ typedef struct {
 typedef struct {
   qd_decoder_config c;
   uint32_t capacity;
-  q35_matrix embed, head; // the same matrix when tied
+  qd_decoder_matrix embed, head; // the same matrix when tied
   uint32_t norm;
   uint32_t frequencies; // qd_decoder_rope_frequencies(), FP32
   qd_decoder_layer layer[QD_DECODER_MAX_LAYERS];

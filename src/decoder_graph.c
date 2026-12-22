@@ -21,15 +21,14 @@ static const char *const k_kernels[] = {
     "decoder_heads",        "decoder_residual_norm", "mg15_kv_append",
     "mg15_global_gqa_parts", "mg15_global_gqa_pair",  "mg15_global_gqa_quad",
     "mg15_attn_merge",      "mg15_prefill_global",   "vocab_argmax_rows_p1",
-    "vocab_argmax_rows_p2",
+    "vocab_argmax_rows_p2", "mg15_affine_embed",
 };
 
-// From this many rows a matrix-unit tile is faster than the row kernels, and
-// from this many attention runs as a prompt chunk.
-enum { TILE_ROWS = 9, CHUNK_ROWS = 16 };
+// From this many rows attention runs as a prompt chunk.
+enum { CHUNK_ROWS = 16 };
 
 int qd_decoder_register(void) {
-  return q35_ops_register() || mg15_ops_register() ||
+  return q35_ops_register() || mg15_ops_register() || qd_affine_register() ||
          qd_register_signatures(k_signatures, sizeof k_signatures / sizeof *k_signatures);
 }
 
@@ -48,10 +47,46 @@ static uint32_t take(qd_decoder_graph *f, uint64_t bytes) {
   return qd_scratch_alloc(&f->scratch, bytes, f->error, sizeof f->error);
 }
 
-static void project(q35_graph *g, uint32_t x, q35_matrix w, uint32_t y, uint32_t K, uint32_t N,
-                    uint32_t rows) {
-  if (rows < TILE_ROWS || q35_matrix_tile(g, x, w, y, K, N, rows, N, 0))
-    q35_matrix_project(g, x, w, y, K, N, rows, 0, N, 0);
+static void project(q35_graph *g, uint32_t x, qd_decoder_matrix w, uint32_t y, uint32_t K,
+                    uint32_t N, uint32_t rows) {
+  qd_op op = {0};
+  if (!w.format.bits)
+    q35_op_linear(g, x, w.weight, y, K, N, rows);
+  else if (qd_affine_project(w.format, K, N, rows, &op))
+    g->failed = 1;
+  else
+    q35_emit(g, op.kernel, B(x, w.weight, w.scales, w.biases, y), op.count, op.params, 6,
+             op.groups[0], op.groups[1], op.groups[2], op.width);
+}
+
+static void embed(const qd_decoder_graph *f, q35_graph *g, uint32_t x, uint32_t rows) {
+  const qd_decoder_matrix *w = &f->embed;
+  if (!w->format.bits)
+    q35_op_embed(g, f->io_ids, w->weight, x, f->c.hidden, rows);
+  else
+    EMIT(g, "mg15_affine_embed", B(f->io_ids, w->weight, w->scales, w->biases, x),
+         B(f->c.hidden, rows, 0, w->format.bits, w->format.group, w->format.table == QD_TYPE_F16),
+         1, rows, 1, 256);
+}
+
+// silu(gate) * up of the normed rows n. A prompt chunk computes both in one
+// pass if they share a format.
+static void swiglu(const qd_decoder_graph *f, q35_graph *g, const qd_decoder_layer *l, uint32_t n,
+                   uint32_t gate, uint32_t wide, uint32_t rows) {
+  uint32_t H = f->c.hidden, F = f->c.inter;
+  qd_op op = {0};
+  if (rows > CHUNK_ROWS && l->gate.format.bits &&
+      qd_affine_equal(l->gate.format, l->up.format) &&
+      !qd_affine_swiglu(l->gate.format, H, F, rows, &op)) {
+    q35_emit(g, op.kernel,
+             B(n, l->gate.weight, l->gate.scales, l->gate.biases, gate, l->up.weight, l->up.scales,
+               l->up.biases),
+             op.count, op.params, 6, op.groups[0], op.groups[1], op.groups[2], op.width);
+    return;
+  }
+  project(g, n, l->gate, gate, H, F, rows);
+  project(g, n, l->up, wide, H, F, rows);
+  q35_op_swiglu(g, gate, wide, gate, rows * F);
 }
 
 // Norm, if the model has one, and rotary embedding of the query or key heads.
@@ -120,7 +155,7 @@ int qd_decoder_graph_build(qd_decoder_graph *f, uint32_t start, uint32_t rows,
   uint32_t x = take(f, m * H * 2u), n = take(f, m * H * 2u), r = take(f, m * H * 2u);
   uint32_t q = take(f, m * Q * 2u), qr = take(f, m * Q * 2u);
   uint32_t k = take(f, m * KV * 2u), kr = take(f, m * KV * 2u), v = take(f, m * KV * 2u);
-  // Layers whose gate and up projection cannot share a tile need both.
+  // Short batches, and layers that mix two formats, need both.
   uint32_t gate = take(f, m * F * 2u), wide = take(f, m * F * 2u);
   // A verify row is split as a single-row step would split it.
   uint32_t parts = split_keys(start + rows, verify ? 1u : rows), partial = 0;
@@ -128,7 +163,7 @@ int qd_decoder_graph_build(qd_decoder_graph *f, uint32_t start, uint32_t rows,
     partial = take(f, m * c->heads * parts * (c->head_dim + 2u) * 4u);
   if (f->error[0])
     return -1;
-  q35_matrix_embed(&g, f->io_ids, f->embed, x, H, rows);
+  embed(f, &g, x, rows);
   q35_op_rmsnorm(&g, x, f->layer[0].attention_norm, n, H, c->eps, 0, rows, 1, H, 0, H, 0);
   for (uint32_t i = 0; i < c->layers && !g.failed; ++i) {
     const qd_decoder_layer *l = &f->layer[i];
@@ -146,18 +181,14 @@ int qd_decoder_graph_build(qd_decoder_graph *f, uint32_t start, uint32_t rows,
     project(&g, q, l->o, r, Q, H, rows);
     EMIT(&g, "decoder_residual_norm", B(x, r, l->mlp_norm, n), B(H, q35_f32_bits(c->eps)), 1, rows,
          1, 256);
-    if (rows < TILE_ROWS || q35_glu_tile(&g, n, l->gate, l->up, gate, H, F, rows)) {
-      project(&g, n, l->gate, gate, H, F, rows);
-      project(&g, n, l->up, wide, H, F, rows);
-      q35_op_swiglu(&g, gate, wide, gate, rows * F);
-    }
+    swiglu(f, &g, l, n, gate, wide, rows);
     project(&g, gate, l->down, r, F, H, rows);
     EMIT(&g, "decoder_residual_norm",
          B(x, r, i + 1u < c->layers ? f->layer[i + 1u].attention_norm : f->norm, n),
          B(H, q35_f32_bits(c->eps)), 1, rows, 1, 256);
   }
   if (verify) {
-    q35_matrix_project(&g, n, f->head, f->logits, H, V, rows, 0, V, 0);
+    project(&g, n, f->head, f->logits, H, V, rows);
     EMIT(&g, "vocab_argmax_rows_p1", B(f->logits, f->row_values, f->row_ids), B(V, 64), 64, rows, 1,
          256);
     EMIT(&g, "vocab_argmax_rows_p2", B(f->row_values, f->row_ids, f->row_tokens), B(64), 1, rows, 1,
@@ -166,7 +197,7 @@ int qd_decoder_graph_build(qd_decoder_graph *f, uint32_t start, uint32_t rows,
     uint32_t last = n;
     if (rows > 1u)
       q35_op_copy(&g, n, last = r, H, (rows - 1u) * H, 0);
-    q35_matrix_project(&g, last, f->head, f->logits, H, V, 1, 0, V, 0);
+    project(&g, last, f->head, f->logits, H, V, 1);
     q35_op_argmax(&g, f->logits, 0, f->pairs, f->token, f->dummy, V, 0, 0, 0);
   }
   if (g.failed || f->error[0]) {

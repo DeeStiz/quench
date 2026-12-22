@@ -16,10 +16,10 @@ static int counter(void *context, uint64_t bytes) {
 
 static uint32_t take(uint32_t *next) { return (*next)++; }
 
-static q35_matrix matrix(uint32_t *next) {
+static qd_decoder_matrix matrix(uint32_t *next) {
   uint32_t first = *next;
   *next += 3;
-  return (q35_matrix){first, first + 1, first + 2, 4, 64};
+  return (qd_decoder_matrix){first, first + 1, first + 2, {4, QD_TYPE_BF16, 64}};
 }
 
 static uint32_t count_ops(const qd_op *ops, uint32_t n, const char *kernel) {
@@ -72,6 +72,8 @@ static void check(uint32_t hidden, uint32_t inter, uint32_t heads, uint32_t kv_h
         assert(count_ops(ops, n, "decoder_residual_norm") == 2 * (layers - state));
         assert(count_ops(ops, n, "mg15_prefill_global") == (rows >= 16 ? layers - state : 0));
         assert(count_ops(ops, n, "mg15_attn_merge") == (rows < 16 ? layers - state : 0));
+        assert(count_ops(ops, n, "affine_staged_rows_q4_swiglu") ==
+               (rows > 16 ? layers - state : 0));
         assert(!count_ops(ops, n, "q35_argmax") == (output != QD_DECODER_LAST));
         assert(count_ops(ops, n, "vocab_argmax_rows_p2") == (output == QD_DECODER_VERIFY));
         assert(!qd_plan_ops(ops, n, plan));

@@ -3,7 +3,8 @@
 ENGINE_SOURCES += src/decoder_config.c src/decoder_graph.c src/decoder.c
 STAGE_AIR += build/decoder.air
 
-build/decoder_config_test: $(OBJ)/tests/decoder_config_test.o $(OBJ)/src/decoder_config.o $(CHECKPOINT)
+build/decoder_config_test: $(OBJ)/tests/decoder_config_test.o $(OBJ)/src/decoder_config.o \
+    $(OBJ)/src/affine_format.o $(OBJ)/src/decode_graph.o $(CHECKPOINT)
 	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -lm -o $@
 
 .PHONY: decoder-config-test

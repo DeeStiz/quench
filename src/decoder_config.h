@@ -4,6 +4,7 @@
 #ifndef QUENCH_DECODER_CONFIG_H
 #define QUENCH_DECODER_CONFIG_H
 
+#include "affine_format.h"
 #include "checkpoint.h"
 
 #include <stdbool.h>
@@ -42,18 +43,15 @@ int qd_decoder_config_load(const char *directory, qd_decoder_config *c, char *er
 // The angle per position of each of the head_dim / 2 rotated pairs.
 void qd_decoder_rope_frequencies(const qd_decoder_config *c, float *frequencies);
 
-// Code width and group of a K-column matrix from its stored shape: BF16 rows
-// of K values (bits 0), or MLX affine words. 0, or -1 when it is neither.
-int qd_decoder_matrix_format(uint32_t dtype, uint64_t columns, uint64_t scale_columns, uint32_t K,
-                             uint32_t *bits, uint32_t *group);
+// The format of a matrix with K inputs, from the types and columns of its
+// .weight and .scales (0 columns: none). bits is 0 for BF16. -1 when the
+// decoder can't read it.
+int qd_decoder_matrix_format(uint32_t dtype, uint64_t columns, uint32_t scale_dtype,
+                             uint64_t scale_columns, uint32_t K, qd_affine *out);
 
 // Every tensor that the config calls for by name, type and shape, and no others.
 int qd_decoder_check_tensors(const qd_decoder_config *c, const qd_checkpoint *ck, char *error,
                              size_t size);
-
-// Whether the weights have to be copied, because the kernels can't read them
-// where they are in the file.
-bool qd_decoder_unaligned(const qd_checkpoint *ck);
 
 // The config and the tensors of a directory (the planner's check).
 int qd_decoder_validate_checkpoint(const char *directory, char *error, size_t size);

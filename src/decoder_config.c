@@ -177,7 +177,8 @@ int qd_decoder_config_load(const char *directory, qd_decoder_config *c, char *er
   json_t *root = json_load_file(path, 0, &why);
   int status = json_is_object(root)
                    ? parse(root, c, error, size)
-                   : fail(error, size, "cannot read %s: %s", path, root ? "not an object" : why.text);
+                    : fail(error, size, "cannot read %s: %s", path,
+                           root ? "not an object" : why.text);
   json_decref(root);
   return status;
 }
@@ -208,16 +209,17 @@ void qd_decoder_rope_frequencies(const qd_decoder_config *c, float *frequencies)
   }
 }
 
-int qd_decoder_matrix_format(uint32_t dtype, uint64_t columns, uint64_t scale_columns, uint32_t K,
-                             uint32_t *bits, uint32_t *group) {
-  *bits = *group = 0;
+int qd_decoder_matrix_format(uint32_t dtype, uint64_t columns, uint32_t scale_dtype,
+                             uint64_t scale_columns, uint32_t K, qd_affine *out) {
+  *out = (qd_affine){0};
   if (dtype == QD_TYPE_BF16)
     return columns == K && !scale_columns ? 0 : -1;
-  if (dtype != QD_TYPE_U32 || !scale_columns || K % scale_columns)
+  if (dtype != QD_TYPE_U32 || !scale_columns || K % scale_columns || K % 512u ||
+      columns * 32u % K || columns > K)
     return -1;
-  *group = (uint32_t)(K / scale_columns);
-  *bits = columns == K / 8u ? 4u : columns == K / 4u ? 8u : 0u;
-  return *bits && (*group == 32 || *group == 64 || *group == 128) ? 0 : -1;
+  *out = (qd_affine){.bits = (uint8_t)(columns * 32u / K), .table = (uint8_t)scale_dtype,
+                     .group = (uint16_t)(K / scale_columns)};
+  return qd_affine_kernels(*out) ? 0 : -1;
 }
 
 typedef struct {
@@ -256,17 +258,17 @@ static int check_matrix(checker *k, const char *stem, const char *name, uint32_t
   if (!t || (t->dtype == QD_TYPE_U32 &&
              (!(s = get(k, stem, name, "scales")) || !(b = get(k, stem, name, "biases")))))
     return -1;
-  uint32_t bits, group;
-  if (t->rank != 2 || t->rows != n ||
-      qd_decoder_matrix_format(t->dtype, t->columns, s ? s->columns : 0, K, &bits, &group))
+  qd_affine format;
+  if (t->rank != 2 || t->rows != n || (s && n % 64u) ||
+      qd_decoder_matrix_format(t->dtype, t->columns, s ? s->dtype : 0, s ? s->columns : 0, K,
+                               &format))
     return fail(k->error, k->size,
-                "%s: expected [%u, %u] as BF16 or as MLX affine 4 or 8-bit codes in groups of 32, "
-                "64 or 128",
+                "%s: expected [%u, %u] as BF16 or as " QD_AFFINE_SUPPORTED,
                 t->name, n, K);
-  if (s && (s->dtype != QD_TYPE_BF16 || b->dtype != QD_TYPE_BF16 || s->rank != 2 ||
-            b->rank != 2 || s->rows != n || b->rows != n || b->columns != s->columns))
-    return fail(k->error, k->size, "%s: scales and biases must be BF16 [%u, %u]", t->name, n,
-                K / group);
+  if (s && (b->dtype != s->dtype || s->rank != 2 || b->rank != 2 || s->rows != n || b->rows != n ||
+            b->columns != s->columns))
+    return fail(k->error, k->size, "%s: scales and biases must be two [%u, %u] of one type",
+                t->name, n, K / format.group);
   return 0;
 }
 
@@ -274,7 +276,8 @@ int qd_decoder_check_tensors(const qd_decoder_config *c, const qd_checkpoint *ck
                              size_t size) {
   checker *k = &(checker){.ck = ck, .error = error, .size = size};
   uint32_t H = c->hidden, F = c->inter, D = c->head_dim, Q = c->heads * D, KV = c->kv_heads * D;
-  if (check_matrix(k, "model.", "embed_tokens", c->vocab, H) || check_vector(k, "model.", "norm", H) ||
+  if (check_matrix(k, "model.", "embed_tokens", c->vocab, H) ||
+      check_vector(k, "model.", "norm", H) ||
       (!c->tied && check_matrix(k, "", "lm_head", c->vocab, H)))
     return -1;
   for (uint32_t i = 0; i < c->layers; ++i) {
@@ -282,8 +285,10 @@ int qd_decoder_check_tensors(const qd_decoder_config *c, const qd_checkpoint *ck
     snprintf(s, sizeof s, "model.layers.%u.", i);
     if (check_vector(k, s, "input_layernorm", H) ||
         check_vector(k, s, "post_attention_layernorm", H) ||
-        check_matrix(k, s, "self_attn.q_proj", Q, H) || check_matrix(k, s, "self_attn.k_proj", KV, H) ||
-        check_matrix(k, s, "self_attn.v_proj", KV, H) || check_matrix(k, s, "self_attn.o_proj", H, Q) ||
+        check_matrix(k, s, "self_attn.q_proj", Q, H) ||
+        check_matrix(k, s, "self_attn.k_proj", KV, H) ||
+        check_matrix(k, s, "self_attn.v_proj", KV, H) ||
+        check_matrix(k, s, "self_attn.o_proj", H, Q) ||
         check_matrix(k, s, "mlp.gate_proj", F, H) || check_matrix(k, s, "mlp.up_proj", F, H) ||
         check_matrix(k, s, "mlp.down_proj", H, F) ||
         (c->qk_norm && (check_vector(k, s, "self_attn.q_norm", D) ||
@@ -307,11 +312,4 @@ int qd_decoder_validate_checkpoint(const char *directory, char *error, size_t si
   int status = qd_decoder_check_tensors(&c, ck, error, size);
   qd_checkpoint_close(ck);
   return status;
-}
-
-bool qd_decoder_unaligned(const qd_checkpoint *ck) {
-  for (uint32_t i = 0; i < qd_checkpoint_count(ck); ++i)
-    if (qd_checkpoint_tensor(ck, i)->offset % 8u)
-      return true;
-  return false;
 }

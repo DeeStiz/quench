@@ -10,8 +10,7 @@
 static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory_plan *p,
                    char *error, size_t size) {
   qd_bind_bytes b;
-  if (o->dflash_dir || qd_plan_bind_checkpoint(s->checkpoint, QD_BACKBONE,
-                                               qd_decoder_unaligned(s->checkpoint), &b)) {
+  if (o->dflash_dir || qd_plan_bind_checkpoint(s->checkpoint, QD_BACKBONE, 0, &b)) {
     snprintf(error, size, o->dflash_dir ? "this model takes no draft model" : "out of memory");
     return -1;
   }
