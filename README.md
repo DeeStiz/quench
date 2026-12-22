@@ -20,7 +20,7 @@ Quench runs local LLMs and multimodal lanes directly on Apple Silicon. Pure **C2
 
 ## Quickstart
 
-You need an Apple silicon Mac with macOS 26.2 or later and Xcode. Quench is tested on an M5. M1 to M4 should work but are [unverified](docs/hardware.md).
+You need an Apple silicon Mac with macOS 26.2 or later and Xcode. Quench is tested on an M5. M1 to M4 should work but are [unverified](docs/hardware.md). If you have one, [a 15-minute test](docs/testing-other-macs.md) would tell us.
 
 **1. Build it.** If the Metal compiler is missing, run `xcodebuild -downloadComponent MetalToolchain` first.
 
