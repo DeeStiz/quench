@@ -16,7 +16,7 @@
 
 After the last round a barriered native chain and the last oMLX call were checked stage by stage against the captured boundaries. All 32 stage checks passed. Every block ran at nominal thermal state on AC power with zero new host swapouts.
 
-The run used the build at `c05f5c3`, before the [dense attention kernel](dense-attention.md) and the fused index scoring. Native attention-layer times are therefore older than the current graph. The DeltaNet-layer figures are current.
+The run used the build at `e8e055a`, before the [dense attention kernel](dense-attention.md) and the fused index scoring. Native attention-layer times are therefore older than the current graph. The DeltaNet-layer figures are current.
 
 ## Results
 

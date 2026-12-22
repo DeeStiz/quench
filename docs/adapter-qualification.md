@@ -55,7 +55,7 @@ A separate NVFP4 trace over 32 chunks recorded 14.715 s in timestamp intervals. 
 
 ## December 11 follow-up
 
-The following tests used `f1ec1e8` as the baseline on the same 48 GiB M5 Max. The isolated windows ran one engine at a time. Measurements exclude setup unless indicated.
+The following tests used `3622e01` as the baseline on the same 48 GiB M5 Max. The isolated windows ran one engine at a time. Measurements exclude setup unless indicated.
 
 ### Decoder work
 
@@ -114,7 +114,7 @@ These switches missed the two-second goal. Touching mapped pages in parallel too
 
 On the fast DFlash2 path, an intermediate chunk now stops the final attention layer after its K/V and index writes. Draft taps are captured before this point. The final chunk and MTP still run the full layer.
 
-Three alternating pairs of fresh `quench-generate` processes used the oQ4 and DFlash2 weights above, NVFP4 KV, copies, 2,048-row chunks, 32 outputs and the pinned [tool input](#cold-tool-retrieval) or its first 8,192 IDs. The baseline was `b703669`. Order was baseline/candidate, candidate/baseline, baseline/candidate. Each length matched all 32 IDs and accepted draft counts in every run.
+Three alternating pairs of fresh `quench-generate` processes used the oQ4 and DFlash2 weights above, NVFP4 KV, copies, 2,048-row chunks, 32 outputs and the pinned [tool input](#cold-tool-retrieval) or its first 8,192 IDs. The baseline was `615f9dc`. Order was baseline/candidate, candidate/baseline, baseline/candidate. Each length matched all 32 IDs and accepted draft counts in every run.
 
 | Prompt IDs | Baseline first ID (s) | Candidate first ID (s) | Accepted | Peak footprint across both (GiB) |
 | ---: | --- | --- | ---: | ---: |
@@ -145,14 +145,14 @@ Replayed the [saved 12-second piano latent](#decoder-work) with `quench-decode` 
 
 | Mode | Decode wall (s) | Median GPU (s) | Median wall (s) |
 | --- | --- | ---: | ---: |
-| `b703669` FP32 | 14.03, 14.25, 14.17 | 14.00 | 14.17 |
+| `615f9dc` FP32 | 14.03, 14.25, 14.17 | 14.00 | 14.17 |
 | `--fast-decoder` | 1.05, 1.98, 1.73 | 1.38 | 1.73 |
 
 The median ratio was 8.2× on this latent. Each mode repeated its own WAV bytes in all three runs. The rebuilt default decoder also matched the baseline byte for byte in 14.15 s. The integrated synthetic test measured 53.5 dB against FP32 with identical codes. Partial seeks matched the corresponding full decode in each mode. The fast float WAV had SHA-256 `ffa76ad6e9964e1a3c5523e4a05e0c46212966049a3707e17d056deccb36040f`. Compared with FP32, the samples were finite with 62.92 dB SNR, 0.000179 absolute error at the 95th percentile and 0.000794 maximum absolute error. This measures numerical differences on one clip. Listening quality and end-to-end generation speed require separate evaluation. [Both CLIs](audio.md#decoder) retain FP32 by default.
 
 ## Latency experiments
 
-These December 11 tests used the 48 GiB M5 Max, one engine at a time, with `aefedf2` as the baseline. Fixed-ID medians use three pairs of fresh processes in baseline/candidate, candidate/baseline, baseline/candidate order. First-ID time starts after setup. Peak footprint excludes some mapped pages. Swap readings are host-wide.
+These December 11 tests used the 48 GiB M5 Max, one engine at a time, with `381d7b0` as the baseline. Fixed-ID medians use three pairs of fresh processes in baseline/candidate, candidate/baseline, baseline/candidate order. First-ID time starts after setup. Peak footprint excludes some mapped pages. Swap readings are host-wide.
 
 ### Qwen4 prefill and tool latency
 
@@ -171,7 +171,7 @@ We repeated the [same HTTP test](#cold-tool-retrieval) with NVFP4, `QUENCH_PROFI
 
 | Server | Cold tool delta (s) | Cold median (s) | Retry median (s) |
 | --- | --- | ---: | ---: |
-| `aefedf2` | 13.425, 13.205, 13.127 | 13.205 | 0.155 |
+| `381d7b0` | 13.425, 13.205, 13.127 | 13.205 | 0.155 |
 | Shift and pack | 13.083, 13.157, 13.036 | 13.083 | 0.156 |
 
 All sampled thermal states were 0. End footprint was about 2,966 MiB, swap stayed at 12,823 MiB and host swapouts did not increase. We kept the change because it preserved the IDs and reduced cold latency in each cooled pair. The median difference was 0.12 s (0.9%). These runs missed 12 s. The earlier runs show why this small difference cannot predict sustained throughput.
@@ -209,7 +209,7 @@ All 24 runs recorded thermal state 1 at both boundaries. Swap fell from 12,839 t
 
 The installed Qwen3.5 0.8B and 4B models, ACE and NemoChonk all have attention heads with 256 channels. Telling the Metal compiler that each lane has eight values lets it unroll the dot product and value update in `q35_attention`. Other widths keep the runtime loop bounds. Both variants use the same BF16 loads, key order, FP32 online softmax, eight SIMD groups and final merge. The [sparse stage](nemochonk.md#sparse-attention-on-the-m5-max) handles later NemoChonk rows separately.
 
-On December 18, 2026 we used a 48 GiB M5 Max on macOS 27.2.1 to compare the [control](https://github.com/DeeStiz/quench/commit/8ca3e476e3f8adbe87f0a375b3e3d27533e338c6) metallib with a version that changes just this kernel. Their SHA-256 digests start with `16e206bc065e` and `c20c3b964265` respectively. The [stage measurements](../benchmarks/qwen35-attention-2026-12-18.csv) cover causal and bidirectional masks, prefill after a cached prefix, one, two and four KV heads, and every supported width. All 36 outputs matched bit for bit in two runs. Each shape used one warmup submission and the median of 17 timed submissions. A second series used 31. A submission contains six copies of the stage at 64 rows or fewer and one otherwise. Both times are per dispatch. GPU time comes from Metal command buffer start and end timestamps. Wall time runs from the start of encoding through the completion notification. The order of the two libraries alternated by shape. All endpoints recorded normal memory pressure, nominal thermal state and no swapouts.
+On December 18, 2026 we used a 48 GiB M5 Max on macOS 27.2.1 to compare the [control](https://github.com/DeeStiz/quench/commit/37a7abe6f29a070e3a1d38d433bf3760b070c34c) metallib with a version that changes just this kernel. Their SHA-256 digests start with `16e206bc065e` and `c20c3b964265` respectively. The [stage measurements](../benchmarks/qwen35-attention-2026-12-18.csv) cover causal and bidirectional masks, prefill after a cached prefix, one, two and four KV heads, and every supported width. All 36 outputs matched bit for bit in two runs. Each shape used one warmup submission and the median of 17 timed submissions. A second series used 31. A submission contains six copies of the stage at 64 rows or fewer and one otherwise. Both times are per dispatch. GPU time comes from Metal command buffer start and end timestamps. Wall time runs from the start of encoding through the completion notification. The order of the two libraries alternated by shape. All endpoints recorded normal memory pressure, nominal thermal state and no swapouts.
 
 | Causal prefill, 2,048 rows | Control GPU (ms) | Specialized GPU (ms) | Control wall (ms) | Specialized wall (ms) |
 | --- | ---: | ---: | ---: | ---: |
@@ -280,7 +280,7 @@ The decoder comparison uses identical latents. The DiT comparison uses the fast 
 
 ## Qwen4 expert row gather
 
-On the same M5 Max, `6f8463f` was the control. We used the [65,536-ID tool prompt](#cold-tool-retrieval), DFlash2, copies, NVFP4 KV and 2,048-row chunks unless specified.
+On the same M5 Max, `3658876` was the control. We used the [65,536-ID tool prompt](#cold-tool-retrieval), DFlash2, copies, NVFP4 KV and 2,048-row chunks unless specified.
 
 The [prefill trace](benchmarks.md#adapter-comparisons) recorded 14.945 s over 32 chunks. Intervals beginning with `projection_128x64` accounted for 3.483 s, `affine_staged_q4_glu_dual` 2.692 s, `attention_selected_fast_q4` 2.285 s, `affine_staged_q4` 1.321 s and `pack_tokens` 0.131 s. Each interval can include other operations. Precise timestamps change scheduling and prevent PLE overlap. One slow chunk at position 61,440 affected the totals.
 
@@ -330,7 +330,7 @@ The first control logged 87,905 page-ins by the end of the cold request. The can
 
 ### Narrow Q4 expert tiles
 
-On December 13, 2026 the control was `009d4db`. The fast path now computes 32 output channels per threadgroup instead of 64. Four threads unpack each 64-value weight row, each handling 16 codes. The gate and up projections share the same activations and keep the original accumulation and BF16 rounding order. Threadgroup storage fell from 18 to 12 KiB. The distinct kernel name makes an incompatible library fail lookup instead of launching a 64-column shader on a 32-column grid.
+On December 13, 2026 the control was `b83698d`. The fast path now computes 32 output channels per threadgroup instead of 64. Four threads unpack each 64-value weight row, each handling 16 codes. The gate and up projections share the same activations and keep the original accumulation and BF16 rounding order. Threadgroup storage fell from 18 to 12 KiB. The distinct kernel name makes an incompatible library fail lookup instead of launching a 64-column shader on a 32-column grid.
 
 On the 48 GiB M5 Max, 15 synthetic comparisons used 256 experts with K = 2,048, N = 512 and groups of 32, 64 and 128. Each group covered skewed assignments at 65, 512 and 2,048 rows, plus uniform random and full 64-row runs at 2,048. All output words matched. Over 31 interleaved timings per variant the kernel medians fell by 7.2–14.6%. Group 64 with 2,048 skewed rows went from 1.880 to 1.647 ms. [The regression test](../tests/stage_test.py) also compares both row maps with a packed reference at N = 512. API validation passed. Shader instrumentation doubles the packed reference's storage beyond the device's 32 KiB limit, so we compared the instrumented fast path separately with saved reference outputs.
 
@@ -358,7 +358,7 @@ The cold median fell 2.9%. Even the fastest run was above the 12 s target. The r
 
 ### Narrow NVFP4 attention accumulators
 
-On December 13, 2026 we compared against `62c3244` on the same M5 Max. The sparse prefill kernel handles eight heads per KV group. It now carries just those eight rows of the 16-row Metal tensor accumulator between tiles. It restores the unused rows as zero for the next multiply. Row addresses are 32-bit byte offsets within one cache head (at most 131,200 × 160 bytes). Only the last partial tile needs a causal mask. The cache layout, block choices, softmax order and decode kernels are unchanged.
+On December 13, 2026 we compared against `5d73a9c` on the same M5 Max. The sparse prefill kernel handles eight heads per KV group. It now carries just those eight rows of the 16-row Metal tensor accumulator between tiles. It restores the unused rows as zero for the next multiply. Row addresses are 32-bit byte offsets within one cache head (at most 131,200 × 160 bytes). Only the last partial tile needs a causal mask. The cache layout, block choices, softmax order and decode kernels are unchanged.
 
 [The stage test](../tests/stage_test.py) checks representable values against the BF16 kernel across the 512-block boundary, including a padded stride, nonuniform attention and all four block tails. API and shader validation passed for the sparse cases with both Metal 4.0 and 4.1. A separate same-buffer comparison to the prior NVFP4 kernel matched all 25,939,968 output words. The synthetic fixture used two KV heads, a stride of start + rows + 21 and up to 512 randomly selected complete blocks sorted in causal order per query.
 
@@ -388,7 +388,7 @@ All four cold pairs improved, for a 2.1% lower median. Two of four runs beat 12 
 
 ### Parallel expert offsets
 
-On December 13, 2026 we compared against `f605532` on the 48 GiB M5 Max. One thread per expert computes the counts of padded tiles and runs of up to 64 rows. An exclusive sum in each SIMD group followed by a scan of eight subtotals gives each expert its own output range. This keeps the order, bit packing and buffer sizes of the serial loop. The new kernel names require the matching Metal library.
+On December 13, 2026 we compared against `2660c94` on the 48 GiB M5 Max. One thread per expert computes the counts of padded tiles and runs of up to 64 rows. An exclusive sum in each SIMD group followed by a scan of eight subtotals gives each expert its own output range. This keeps the order, bit packing and buffer sizes of the serial loop. The new kernel names require the matching Metal library.
 
 [Stage tests](../tests/stage_test.py) compare bases, tile owners, total rows, run count, packed entries and trailing sentinels against a CPU reference, including zero rows, 31/32 and 127/128 expert boundaries and concentrated assignments. API and shader validation passed with Metal 4.0 and 4.1. The C and Python graphs matched on both banks for 9, 33, 65 and 2,048 rows, with and without final logits. Plain decode and MTP depths one through three matched all 243 state buffers.
 
@@ -460,11 +460,11 @@ A synthetic sweep of the shipping kernels used 95 shapes, 27 shuffled pairs per 
 | Mixer | 8,192 → 256 | 101.72 → 64.40 | 112.83 → 99.47 | 165.89 → 155.35 |
 | Router | 2,048 → 256 | 23.80 → 14.18 | 27.09 → 22.91 | 42.98 → 38.63 |
 
-Entries are median GPU time per dispatch, before → after. For the full generator, 99 fresh pairs compared with `1e64232` using prefixes of the 65,536-ID fixture, 2,048-row chunks, greedy decoding and no autotuning. All 5,376 output IDs per build and all draft statistics matched. The set included a 17-pair pilot, 60 alternating oQ4 pairs at 48 outputs with NVFP4 KV and DFlash2 capped at eight rows, 12 Swift pairs at 64 outputs and four draft rows, and ten plain oQ4 BF16 pairs at 64 outputs. The largest scratch allocation was 826 MiB. Peak process footprint reached 1.55 GiB. There were no swapouts in any series.
+Entries are median GPU time per dispatch, before → after. For the full generator, 99 fresh pairs compared with `c6fe488` using prefixes of the 65,536-ID fixture, 2,048-row chunks, greedy decoding and no autotuning. All 5,376 output IDs per build and all draft statistics matched. The set included a 17-pair pilot, 60 alternating oQ4 pairs at 48 outputs with NVFP4 KV and DFlash2 capped at eight rows, 12 Swift pairs at 64 outputs and four draft rows, and ten plain oQ4 BF16 pairs at 64 outputs. The largest scratch allocation was 826 MiB. Peak process footprint reached 1.55 GiB. There were no swapouts in any series.
 
 On 64–1,024 IDs, the new build reached the first ID sooner in 29 of 32 alternating oQ4 pairs at nominal thermals. Median first-ID time over four pairs fell from 55.55 to 54.50 ms at 64 IDs, from 99.99 to 95.28 ms at 256 and from 204.90 to 204.51 ms at 1,024. It won 16 of 28 pairs on 1,280–11,355 IDs. All four 8,192-ID pairs favored the original. The longer series crossed thermal states. These results support a short-prompt gain only.
 
-The [cooled 65,536-ID server test](#narrow-nvfp4-attention-accumulators) used `dc5abbe` as the control after merging the media request checks. Both sides used the original oQ4 checkpoint, NVFP4 KV, DFlash2 capped at four rows, copies, 2,048-row chunks and no autotuning. Cold latency is the interval from the HTTP request to the first correct tool fragment. Each process started after at least 45 s of cooling. Startup took 0.48–0.71 s separately.
+The [cooled 65,536-ID server test](#narrow-nvfp4-attention-accumulators) used `af4cc20` as the control after merging the media request checks. Both sides used the original oQ4 checkpoint, NVFP4 KV, DFlash2 capped at four rows, copies, 2,048-row chunks and no autotuning. Cold latency is the interval from the HTTP request to the first correct tool fragment. Each process started after at least 45 s of cooling. Startup took 0.48–0.71 s separately.
 
 | Build | Cold first fragment (s) | Median (s) | Exact retry median (s) |
 | --- | --- | ---: | ---: |
@@ -476,7 +476,7 @@ The candidate won three pairs and met 12 s on all four calls. The control met 12
 ## Image encoder timing
 
 On December 13 the 48 GiB M5 Max ran four alternating pairs against
-`0291fbf`. Each fresh server used Qwen4 oQ4, NVFP4 KV, 131,072 positions,
+`fda308c`. Each fresh server used Qwen4 oQ4, NVFP4 KV, 131,072 positions,
 2,048-row prefill, DFlash2 up to eight rows, no autotuning or idle tick,
 and a short text warm-up. Two PNG screenshots swapped order across pairs.
 The client timed the POST through the first streamed content for a greedy

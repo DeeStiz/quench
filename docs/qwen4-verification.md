@@ -92,7 +92,7 @@ quench-build benchmark --consumers-paused -- python3.15 tools/adapter_bench.py \
 ## Throughput
 
 Median decoded IDs/s after the first ID. Three fresh processes per cell,
-reversed order on the middle round, 128 output IDs, base `18c19c4`,
+reversed order on the middle round, 128 output IDs, base `c56af42`,
 original oQ4, DFlash2, copy gram 8, NVFP4 KV, 2,048-ID chunks and
 `--no-autotune`. A DFlash2 cap of four still allows wider copies.
 
@@ -128,7 +128,7 @@ three-row logits buffer and the batched argmax. Masked verification keeps
 two single-row projections. Sampling still skips a lone proposal so that
 the seed and number of draws are independent of that difference.
 
-We compared against `066ac12` with the original oQ4 model and the three
+We compared against `e825a7a` with the original oQ4 model and the three
 frozen prompts above. Follow the [two-row procedure](m5-small-rows.md#two-row-verification)
 with `--no-autotune`, NVFP4 KV, a 2,048-row chunk, batched MTP depth one,
 a 32,768-ID draft vocabulary and no copies. Each row reports the median

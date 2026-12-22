@@ -2,7 +2,7 @@
 
 > [Historical measurements](experiments.md#early-stage-gates). The Python runner moved to [the test oracle](../tests/reference/). Use [native generation](fixed-token-generation.md) for current commands.
 
-Measured December 8, 2026 on the M5 Max with the local model service stopped. Kernel and runner code matched `02d284b`; the profiling options below were added afterward. The prompt was “ the capital of Japan” (`--ids 279 6511 314 6124 --chunk 4 --omlx-prefill-schedule`) with 32 greedy outputs. Every profiled, skipped-free and MTP run emitted the same 32 IDs.
+Measured December 8, 2026 on the M5 Max with the local model service stopped. Kernel and runner code matched `bde8070`; the profiling options below were added afterward. The prompt was “ the capital of Japan” (`--ids 279 6511 314 6124 --chunk 4 --omlx-prefill-schedule`) with 32 greedy outputs. Every profiled, skipped-free and MTP run emitted the same 32 IDs.
 
 ## Run
 
@@ -169,7 +169,7 @@ The first run of each batched configuration was slower, at 73–93 tokens/s.
 
 ### On the December 8 build
 
-After the PLE and kernel changes (`ba7c117`), three rounds of 64 outputs per prompt, cached rows, median tokens/s:
+After the PLE and kernel changes (`4a83b8a`), three rounds of 64 outputs per prompt, cached rows, median tokens/s:
 
 | Prompt | Base | Depth 2, batch verify | Depth 2, batch verify, 32,768-ID draft vocabulary | Accepted / proposed | Target calls |
 | --- | ---: | ---: | ---: | ---: | ---: |

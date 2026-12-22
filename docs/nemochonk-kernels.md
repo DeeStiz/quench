@@ -88,7 +88,7 @@ Step 2 of [Next: Metal](nemochonk.md#next-metal). These are the kernels and the 
 
 ### Rollback
 
-Qwen3.5's adapter has no rollback: it refuses drafts. Qwen4 has two paths in `src/decode_build.c`: per-row snapshots (`causal_conv_checkpoints`, `delta_scan_checkpoints`, used under capture) and deferred replay (`delta_scan_deferred`, from PR #115). Deferred replay rescans the accepted rows of the previous block from the anchor state and keeps no snapshots. This mirrors the snapshot path:
+Qwen3.5's adapter has no rollback: it refuses drafts. Qwen4 has two paths in `src/decode_build.c`: per-row snapshots (`causal_conv_checkpoints`, `delta_scan_checkpoints`, used under capture) and deferred replay (`delta_scan_deferred`, from PR [#115](https://github.com/DeeStiz/quench/commit/03f398f389caec18b0cebdc0dc72b17e34aac5ea)). Deferred replay rescans the accepted rows of the previous block from the anchor state and keeps no snapshots. This mirrors the snapshot path:
 1. A verify batch runs `ncg_decode` and `ncg_conv` with capture. They write the state and conv window after every row.
 2. `ncg_emit_restore(accepted)` copies row `accepted − 1` back.
 
@@ -186,7 +186,7 @@ quench-build gpu --consumers-paused -- make nemochonk-attn-gpu-test
 **Unit test.** Checks the supported dimensions, cache and scratch sizes, the signature table against the `.metal` source, both op lists with their buffers, parameters and grids, the switch at 2,048 keys and the refusals.
 
 **Fixture.** `tools/nemochonk_attn_fixture.py`:
-- Reads 4,100 IDs of `docs/memory-planning.md`, `docs/nemochonk.md`, `docs/server.md` and `docs/experiments.md` at `6a251f8`. Text that does not repeat keeps NoPE keys from duplicating.
+- Reads 4,100 IDs of `docs/memory-planning.md`, `docs/nemochonk.md`, `docs/server.md` and `docs/experiments.md` at `fe91bd2`. Text that does not repeat keeps NoPE keys from duplicating.
 - Hooks the oracle's `_attn` in block 3, the first attention block. Blocks 0–2 are GDP with dense FFNs, so no routed experts are read, and it stops before block 3's MoE.
 - Requantises the block's matrices from the checkpoint's BF16 tensors (the FP8 qscales not applied), as the study's requantising policies do. `wq`, `wk`, `wv`, `wo`, indexer `wq_b` and `wk` become q4g64 and `weights_proj` q8g64.
 - Reruns the oracle's own `_attn` with those weights dequantised as the kernels do, on the BF16-rounded input. Saved: the output, caches, scores and selection with top-k 2,048 over all 4,100 rows, and the same with top-k 64 over the first 320 rows. Controls: dense (no top-k), float32 indexer keys, the checkpoint's own weights, and two layout negatives.

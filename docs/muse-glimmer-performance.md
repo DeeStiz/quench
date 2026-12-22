@@ -39,7 +39,7 @@ excluded from the fresh-process totals.
 
 ## DFlash-2 on the same build
 
-On 54e3dca the only change between runs was whether to load the
+On 144d47d the only change between runs was whether to load the
 assistant at a five-row verification cap. This comparison uses the
 [repeat index](muse-glimmer.md#optional-opencode-context-hook) on the
 recorded question. It gives 35,088 new prompt IDs and 324,705 reused
@@ -89,7 +89,7 @@ saved 2.91%. This measures the change to target verification alone.
 
 | Build | Sum to first ID (s) | Decode (s) | IDs/s | First answer (s) | Total (s) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 2b021c6 | 69.67 | 137.76 | 36.86 | 185.29 | 207.46 |
+| 789a463 | 69.67 | 137.76 | 36.86 | 185.29 | 207.46 |
 | Key tiles | 69.22 | 134.33 | 37.79 | 182.03 | 203.59 |
 
 Both runs matched every target draw and reused length. Both accepted 3,179
@@ -120,7 +120,7 @@ proposals. The target still samples each position with its own causal mask.
 
 | Build | Sum to first ID (s) | Decode (s) | IDs/s | First answer (s) | Total (s) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 30ad63b | 63.85 | 124.47 | 40.79 | 168.05 | 188.36 |
+| f68b789 | 63.85 | 124.47 | 40.79 | 168.05 | 188.36 |
 | Both changes | 63.49 | 121.96 | 41.63 | 165.58 | 185.49 |
 
 All target draws and reused lengths matched. The target accepted
@@ -137,7 +137,7 @@ prefill for the initial request and the prompt restores for the retries.
 
 | Assistant | Decode (s) | GPU decode (s) | IDs/s |
 | --- | ---: | ---: | ---: |
-| 30ad63b | 128.84 | 127.09 | 39.40 |
+| f68b789 | 128.84 | 127.09 | 39.40 |
 | Direct projection | 126.92 | 125.19 | 40.00 |
 | Attention partitions | 127.95 | 126.20 | 39.68 |
 | Both changes | 126.13 | 124.40 | 40.25 |
@@ -211,7 +211,7 @@ norm. Other hidden sizes keep the original loop.
 
 Two diagnostic passes rotated four variants on every fourth batch in
 each width. The first compared indexing and conversion on top of
-`2866e6c`. The second tested normalization with just the conversion
+`7c844c1`. The second tested normalization with just the conversion
 enabled. Each target comparison covered 475 batches and 328,530,048 BF16
 scores. The first also compared 381,870,720 scores in 473 assistant
 batches. Every score matched, including unused speculative rows.
@@ -230,12 +230,12 @@ fresh processes include prefill, sampling, draft and target costs.
 
 | Build in run order | Sum to first ID (s) | Decode (s) | IDs/s | First answer (s) | Total (s) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 2866e6c | 63.78 | 118.72 | 42.76 | 163.40 | 182.55 |
+| 7c844c1 | 63.78 | 118.72 | 42.76 | 163.40 | 182.55 |
 | Conversion alone | 63.84 | 113.11 | 44.88 | 158.73 | 177.00 |
 | Conversion and indexing | 63.55 | 108.66 | 46.72 | 154.57 | 172.26 |
 | Both plus residual | 63.50 | 106.70 | 47.58 | 152.84 | 170.23 |
 | Conversion and indexing | 63.55 | 108.82 | 46.66 | 154.59 | 172.41 |
-| 2866e6c | 63.55 | 118.77 | 42.75 | 163.24 | 182.35 |
+| 7c844c1 | 63.55 | 118.77 | 42.75 | 163.24 | 182.35 |
 
 All six runs matched the reference on 5,089 target draws and 349,831
 reused positions. Each accepted 3,177 of 4,597 proposals. The combined
@@ -281,7 +281,7 @@ prompts shared 3,262 IDs. Only the first 2,048 could be kept at an
 existing chunk boundary. The reader shared 11,415 with the question
 and could use the deeper checkpoint.
 
-The reference was 54e3dca. Both builds used the same xhigh sampling,
+The reference was 144d47d. Both builds used the same xhigh sampling,
 DFlash-2 capped at five rows, eight snapshot slots, a 2 GiB host
 limit and the early prefix option. Each process began empty.
 
@@ -317,7 +317,7 @@ and reset the connection. Immediately send a second streaming xhigh
 request. Measure from that submission to its first nonempty delta.
 The server stays loaded across the two requests.
 
-| Second request | Delay before reset | b9779fd | With disconnect checks | Reused on the new build |
+| Second request | Delay before reset | 2f0c76e | With disconnect checks | Reused on the new build |
 | --- | ---: | ---: | ---: | ---: |
 | New 147-token question | 0.5 s | 20.06 s | 1.98 s | 30 |
 | Same prompt | 0.5 s | 20.46 s | 20.32 s | 2,048 |
@@ -354,7 +354,7 @@ each width. All 1,311,695,616 BF16 target scores and 1,527,684,928
 assistant scores matched byte for byte, including unused rows. The
 assistant changed only its vocabulary projection.
 
-| Change from a76a47b | Target GPU time (s) | Median saving per target batch | Faster batches out of 1,895 |
+| Change from e862d64 | Target GPU time (s) | Median saving per target batch | Faster batches out of 1,895 |
 | --- | ---: | ---: | ---: |
 | Reference | 96.903 | — | — |
 | Attention groups | 96.470 | 0.22% | 1,228 |
@@ -414,7 +414,7 @@ channels keep their earlier paths. Attention uses a separate softmax
 update when all 16 queries can see all 32 keys. Boundary tiles retain the
 causal and sliding masks.
 
-The comparison starts at 8232bfd. Each of the 26 recorded prompt batches
+The comparison starts at 2a9d64a. Each of the 26 recorded prompt batches
 ran on all four paths in rotating order. The test compared all hidden
 rows on 14 intermediate chunks and the final vocabulary scores on the
 other 12. All 193,265,408 BF16 values matched.
@@ -433,7 +433,7 @@ A second diagnostic checked all 1,528,089,024 BF16 assistant scores across
 
 The following fresh processes ran between the extra reference launches
 in the [short-batch test](#distributing-short-verification-batches).
-“Layout only” is 8232bfd. The second group ran in reverse order.
+“Layout only” is 2a9d64a. The second group ran in reverse order.
 
 | Build | Sum to first ID (s) | Decode (s) | Decode IDs/s | First answer (s) | Total (s) |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -469,7 +469,7 @@ Dropping a multiple of 64 keeps the same tile boundaries. Attention uses
 the original positions. The assistant always receives every input row.
 Layer inspection keeps the full graph.
 
-A private probe started at a9d41e3 and ran each of the 26 prompt chunks
+A private probe started at 393efac and ran each of the 26 prompt chunks
 four times in rotating order, toggling each change independently. The
 two runs with each setting give two observations per chunk. For each
 layer the probe compared every new BF16 key and value, including wrapped
@@ -563,7 +563,7 @@ the remaining prompt. The temporary benchmark store was removed.
 ## Verification cost by row count
 
 Retest [the earlier width estimate](muse-glimmer.md#sizing-the-dflash-2-target-batch)
-on the target graph, Metal kernels and sampler from 8232bfd. A private
+on the target graph, Metal kernels and sampler from 2a9d64a. A private
 probe proposes up to seven tokens at each output position. It times
 one target step at a time, rotating through widths 1, 6, 3, 8, 5, 2, 7
 and 4, clipped at turn and attention boundaries. It takes only the
@@ -654,7 +654,7 @@ out code or repeats its input.
 
 ## Assistant cost before the first token
 
-Use the 43,205-ID final prompt by itself on 8232bfd, with 22 prefill
+Use the 43,205-ID final prompt by itself on 2a9d64a, with 22 prefill
 chunks, prefix reuse and parking disabled. Time through the first
 target ID, excluding model load. With a one-token limit the engine
 still projects the assistant features during prefill. It makes no
@@ -706,7 +706,7 @@ per dispatch over eight submissions of twelve calls each.
 ### Repeating each recorded turn
 
 Compare four variants in the same diagnostic process, after the last
-layer change on bf49521. Each turn runs four times with the same
+layer change on ebfd1dd. Each turn runs four times with the same
 xhigh sampling and seed. The first request processes the new input.
 The other three retry it using the saved prompt scores. Times are
 decode seconds only, excluding each first ID. Rotate the order over
@@ -763,7 +763,7 @@ starts over with its own prompt.
 Run the same rotating comparison on the 12-turn question with the
 [repeat index](muse-glimmer.md#optional-opencode-context-hook) enabled.
 That changes the last prompt from 43,205 to 38,320 positions. The
-reference uses b9779fd. This time both the context length rule and
+reference uses 2f0c76e. This time both the context length rule and
 the fallback are enabled. The largest number of misses in any span of 64 tokens was four.
 
 | Decode seconds | Reference | Schedule | Shortlist | Both |
@@ -793,8 +793,8 @@ Keep the map fixed for each request.
 
 Repeat the twelve current requests with no diagnostic switch in the
 inference path. Reference and candidate both use DFlash-2 at the
-five-row cap. The reference in the first set is b9779fd. The second
-set starts from ea43768 and reverses the order. The intervening HTTP
+five-row cap. The reference in the first set is 2f0c76e. The second
+set starts from a026eb3 and reverses the order. The intervening HTTP
 disconnect change has no client callback in these CLI runs.
 
 | Build | Sum to first ID (s) | Decode (s) | Decode IDs/s | First answer (s) | Total (s) |

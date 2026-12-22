@@ -1,6 +1,6 @@
 # Qwen4 small-row experiments, December 12
 
-On the 48 GiB M5 Max we tested two ideas from [TensorFold #7617](https://github.com/ashhart/TensorFold/pull/7617) against Quench at `1782b91`. All kernels here use Quench's affine layouts. TensorFold's TFP6 speed ratios do not predict oQ4 performance.
+On the 48 GiB M5 Max we tested two ideas from [TensorFold #7617](https://github.com/ashhart/TensorFold/pull/7617) against Quench at `dce9a30`. All kernels here use Quench's affine layouts. TensorFold's TFP6 speed ratios do not predict oQ4 performance.
 
 These pairs compare dispatch choices within each mode. For agreement with plain decoding use the later [verification sweep](qwen4-verification.md). The [subsequent Q4 and Q8 trials](engine-audit.md#q4-expert-and-q8-projection-alternatives) kept the existing verification kernels.
 

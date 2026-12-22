@@ -28,7 +28,7 @@ Each identity hashes sorted JSON of filename to SHA-256 for the config, index wh
 
 ## Tiled prefill
 
-The original [#185 implementation](https://github.com/DeeStiz/quench/pull/185) decoded every packed tile again for every input row. The new path decodes once for up to eight rows. It applies to dense projections above eight rows and routed experts from 128 input tokens. Decode and short verification retain the original product kernel.
+The [original implementation](https://github.com/DeeStiz/quench/commit/1194bcf16b10af9832e73ca0132aeadcd5e0f576) decoded every packed tile again for every input row. The new path decodes once for up to eight rows. It applies to dense projections above eight rows and routed experts from 128 input tokens. Decode and short verification retain the original product kernel.
 
 The router groups the eight selections per token by expert. The gate/up and down projections share the same list of slot indices. Gate/up reads the rotated token once per selection and down reads the corresponding expert activation. Both write to the original slots, so dispatch order cannot change the weighted sum. The last partial tile of an expert has invalid slots that never write. The maximum padding is seven slots per expert. The input transform groups each lane’s four adjacent values together across lanes for contiguous reads. Each dot product retains the original order of accumulation and SIMD reduction.
 
@@ -43,7 +43,7 @@ The router groups the eight selections per token by expert. The gate/up and down
 
 On the 48 GiB M5 Max, all three models produced the same 32 IDs as their respective controls on every launch. The timed comparison uses two eligible pairs per model, one pair in each order, on AC power. Values are medians for the 6,184-ID prompt with DFlash2, excluding model load. The table reports the maximum process high-water mark separately from the Metal allocation, which includes file-backed buffers.
 
-| Model | #185 | #186 | Time saved | Metal GiB, both | Process GiB, before / after |
+| Model | [#185](https://github.com/DeeStiz/quench/commit/1194bcf16b10af9832e73ca0132aeadcd5e0f576) | [#186](https://github.com/DeeStiz/quench/commit/fc42042d33858a3837a59070802aae3c3178c463) | Time saved | Metal GiB, both | Process GiB, before / after |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | abliterated oQ4 | 1.202 s | 1.224 s | −1.8% | 21.516 | 1.633 / 1.633 |
 | oQ3h | 11.534 s | 7.932 s | 31.2% | 17.966 | 2.066 / 2.067 |
@@ -57,13 +57,13 @@ The `mtp` series checks depth-two MTP on a 512-ID prefix with batched verificati
 
 The candidate generator and Metal library have SHA-256 digests `96a48aee7ef2920a4189e4790bb2499e8972d07cab6dfaf4e9be4d55781b328e` and `27292a0417c20548bdb90b48fcc4cc5551d37661416ce138ff3b0caaed9af20f`. See [the original digests](#measured-generation) below.
 
-The chat replay covered the primary and both trellis models. All 72 replies across 60 scored tasks and six lookup requests matched #185 on the returned choice and token usage, ignoring generated tool-call identifiers. This includes the six tool follow-ups. With low effort, the primary scored 7/10 and both trellis exports scored 9/10. With thinking disabled, the primary and oQ3h scored 1/10 and oQ4h scored 2/10. All three returned 7684 twice and reused all 6,184 prompt IDs on retry. The replay included fair thermal readings and serves only as a correctness check.
+The chat replay covered the primary and both trellis models. All 72 replies across 60 scored tasks and six lookup requests matched [#185](https://github.com/DeeStiz/quench/commit/1194bcf16b10af9832e73ca0132aeadcd5e0f576) on the returned choice and token usage, ignoring generated tool-call identifiers. This includes the six tool follow-ups. With low effort, the primary scored 7/10 and both trellis exports scored 9/10. With thinking disabled, the primary and oQ3h scored 1/10 and oQ4h scored 2/10. All three returned 7684 twice and reused all 6,184 prompt IDs on retry. The replay included fair thermal readings and serves only as a correctness check.
 
 After deployment, each trellis model answered the live lookup correctly and reused all 6,184 IDs. The first deep calibration chose eight DFlash2 rows on the primary. After cooling, a second calibration chose six. The live server returned to abliterated oQ4 with BF16 KV and 131,072 positions and passed the health and chat checks.
 
 ### Reproduce the comparison
 
-Keep the pinned model folders above. Put the original generator and its matching Metal library from `bdcdcac` in `build/baseline/` before building the candidate. Use the [GPU procedure](../AGENTS.md) and the configured Python 3.15 environment. The harness renders the same depot question on every target and verifies that the 6,184 input IDs agree. Its optional shorter lengths use prefixes of that prompt.
+Keep the pinned model folders above. Put the original generator and its matching Metal library from `1194bcf` in `build/baseline/` before building the candidate. Use the [GPU procedure](../AGENTS.md) and the configured Python 3.15 environment. The harness renders the same depot question on every target and verifies that the 6,184 input IDs agree. Its optional shorter lengths use prefixes of that prompt.
 
 ```sh
 make all build/stages.metallib build/chat_cli build/stage_device.dylib
@@ -122,7 +122,7 @@ Compare all output IDs to each checkpoint’s own plain run. Hash the input and 
 
 ### Measured generation
 
-The generation and chat results below describe [the initial trellis build](https://github.com/DeeStiz/quench/pull/185). Use [tiled prefill](#tiled-prefill) for the subsequent comparison.
+The generation and chat results below describe [the initial trellis build](https://github.com/DeeStiz/quench/commit/1194bcf16b10af9832e73ca0132aeadcd5e0f576). Use [tiled prefill](#tiled-prefill) for the subsequent comparison.
 
 All 30 launches passed on AC power with normal pressure and nominal thermal endpoints, zero new host swapouts during each generation process and process footprints under 28 GiB. All 24 speculative runs matched their own plain controls on all 128 IDs. Different checkpoints answered differently on both prompts. The table shows ID/s after the first ID. The DFlash2 numbers are medians of three runs. Plain and MTP each have one observation per prompt.
 

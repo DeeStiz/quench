@@ -1,6 +1,6 @@
 # ACE-Music-V1-Flash in Quench
 
-[PR #118](https://github.com/DeeStiz/quench/pull/118) merged the experimental `build/quench-music` CLI. It connects a Qwen3.5 LM, [flow solver and timeline](ace-flow.md), [DiT](ace-dit.md) and [audio decoder](audio.md). The integrated CPU dry run passed. The [integrated GPU test](#validation-levels) passed and a short run exercised all three real checkpoints. There is no audio server route.
+[Commit `a71bb64`](https://github.com/DeeStiz/quench/commit/a71bb64076e68f3dea99730d6704aed125cb391c) merged the experimental `build/quench-music` CLI. It connects a Qwen3.5 LM, [flow solver and timeline](ace-flow.md), [DiT](ace-dit.md) and [audio decoder](audio.md). The integrated CPU dry run passed. The [integrated GPU test](#validation-levels) passed and a short run exercised all three real checkpoints. There is no audio server route.
 
 For the latest real-weight evidence see [piano, drums and strings](adapter-qualification.md#full-music-pipeline). Both speed options change samples and default to off. The drum render exceeded full scale even in FP32. Independent upstream comparison and listening on longer tracks are still open.
 
@@ -204,7 +204,7 @@ depth-2 oracle) must be rejected.
 
 ## Validation levels
 
-The [original merge report](https://github.com/DeeStiz/quench/pull/118) covers the CPU and component checks. The December 11 follow-up adds the DiT rerun, integrated test and real render.
+The CPU and component checks passed before [the merge](https://github.com/DeeStiz/quench/commit/a71bb64076e68f3dea99730d6704aed125cb391c). The December 11 follow-up adds the DiT rerun, integrated test and real render.
 
 | Check | Recorded result |
 | --- | --- |

@@ -1,12 +1,12 @@
 # Roadmap Model and Format Specifications
 
-Snapshot date: December 20, 2026 (against `main` after PR #305).
+Snapshot date: December 20, 2026 (against `main` after PR [#305](https://github.com/DeeStiz/quench/commit/f65b7f32622f985ea97f328198640e3baa949a91)).
 
 This document records verified Hugging Face `config.json` facts and clean-room bring-up specifications for Steps 2 and 3. Nothing listed here is registered in `src/model_family.c` or claimed as supported until a Metal adapter passes real Mac GPU parity checks.
 
 ## Step 2: Format and dense-model reach
 
-### GGUF v2/v3 follow-on (after PR #303)
+### GGUF v2/v3 follow-on (after PR [#303](https://github.com/DeeStiz/quench/commit/f0bc5abc6bf28246f91978c452594c221b7e64ad))
 
 [src/gguf.h](../src/gguf.h) and [src/gguf.c](../src/gguf.c) implement header/directory parsing, checked tensor byte counts across scalar, K-quant, I-quant, ternary and MXFP4 types, EOF bounds checks, overlap detection and `quench inspect <file.gguf>`.
 

@@ -6,7 +6,7 @@ Since this handoff, the native engine (`build/quench-generate`) runs the qualifi
 
 ## Earlier Step 2 run
 
-On December 7, 2026 the M5 Max reproduced the passing oQ4 kernel gate from a fresh build of `8876fad`. All 20 stage/offset cases passed in both full runs. The native median was slower than pinned oMLX in 19 of 20 cases in each run. At that point neither performance route had qualified. [Step 2 decision rules](benchmarks.md#kernel-gate)
+On December 7, 2026 the M5 Max reproduced the passing oQ4 kernel gate from a fresh build of `607cbe7`. All 20 stage/offset cases passed in both full runs. The native median was slower than pinned oMLX in 19 of 20 cases in each run. At that point neither performance route had qualified. [Step 2 decision rules](benchmarks.md#kernel-gate)
 
 ## What passed
 

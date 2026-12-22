@@ -10,7 +10,7 @@ Use the [exclusive GPU procedure](../AGENTS.md) and `make build/quench-server bu
 
 - **Original** is the installed TokenAI-zer abliterated oQ4 MTP fine-tune. **Swift** is [mlx-community oQ4e MTP at 5c169c2](https://huggingface.co/mlx-community/Swift-Qwen4-35B-A3B-oQ4e-mtp/tree/5c169c21169f34542a4dfae451243e6491d96a58). The parsed config, tokenizer ranks, 3,260 tensor names, shapes and dtypes match. The seven shard digests, hashed as in [DFlash2](dflash-performance.md#how-to-reproduce), give `d007fb8ed818309926157b49c27aaeb55d04c8a7408633d69005ff50ff045d44` and `b8a7150669a0f70d2e213a28fa38493a0f2dfab29d25f21d53797d70252ae60b` respectively.
 - Both use the same RadixArk draft weights (`50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d`) for DFlash2. MTP uses each model's embedded head. Quantization, abliteration, context, sampling, tasks and serving stack differ from the [publisher evaluation](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B). This comparison cannot isolate post-training effects or reproduce Terminal-Bench.
-- Source starts at `bd59e2c` with the changes in this report. Generator SHA-256 for four-row runs was `27f89f3761668387fcf6b8ab3b3d3d843e1ffa45719332c7fd2d53bb3e2852ff`, Metal library `bd1750c458490bb825537e3bb8e878a2e3f3f6e5ad952cb5f4bdfd9c2ac94634`.
+- Source starts at `6b5e41b` with the changes in this report. Generator SHA-256 for four-row runs was `27f89f3761668387fcf6b8ab3b3d3d843e1ffa45719332c7fd2d53bb3e2852ff`, Metal library `bd1750c458490bb825537e3bb8e878a2e3f3f6e5ad952cb5f4bdfd9c2ac94634`.
 
 ```sh
 BASE="$HOME/models/Qwen4-35B-A3B-abliterated-oQ4-mtp"

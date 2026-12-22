@@ -10,7 +10,7 @@ The dependent layer benchmark feeds each stage into the next, including the atte
 
 All 20 pinned oQ4 stage fixtures passed. The layer 0 replay also passed at all four offsets after wiring the Metal outputs and the corresponding oMLX outputs through the actual layer dependencies. Its native/oMLX median wall times were 9.78/8.64 ms at offset 0 and 9.40/8.45 ms at both long full-chunk offsets.
 
-The append-only attention stage improved at every measured offset. These are median wall times from separate back-to-back runs of the original `06dd0a2` and the append-only implementation. Each arm retained 48 samples at nominal thermals. Both builds passed all four attention fixtures.
+The append-only attention stage improved at every measured offset. These are median wall times from separate back-to-back runs of the original `69b8b59` and the append-only implementation. Each arm retained 48 samples at nominal thermals. Both builds passed all four attention fixtures.
 
 | Incoming tokens | Original Metal | Append-only Metal | Pinned oMLX, append-only run |
 | ---: | ---: | ---: | ---: |
