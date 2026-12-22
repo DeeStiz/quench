@@ -9,6 +9,7 @@ Runs in seconds on Linux or macOS without a GPU, server, or model weights:
 - **Sampling & Speculative Width:** `logit_sampler_test.c`, `qwen4_sampler_test.c`, `verify_width_test.c`
 - **Untrusted Files, Clients & Output:** `tokenizer_safety_test.py`, `tokenizer_rules_test.py`, `server_access_test.c`, `server_http_test.c`, `server_paths_test.py`, `chat_utf8_test.py`
 - **Server Protocol, Queue & Persistence:** `server_queue_test.c`, `http_body_test.c`, `chat_request_test.c`, `api_anthropic_test.c`, `park_store_test.c`, `loop_test.c`
+- **Server Sources:** `make server-compile-test` compiles `src/server_main.c` and the other server sources without linking them, all but `src/server_media.c`, which needs Apple frameworks. On Linux, `apple_headers/` stands in for the two Mach headers
 
 ## Local CPU Checks Using Installed Headers/Tokenizers (`mk/cpu-goals`)
 Run locally on the Mac alongside a live `quench-server` (never open the Metal stage device):
