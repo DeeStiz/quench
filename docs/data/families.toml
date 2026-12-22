@@ -1,0 +1,49 @@
+# What src/model_family.c does not say about a model family, by its registry name.
+# tools/docs_tables.py joins the two into the tables of README.md, docs/runtime.md
+# and AGENTS.md. Run it after editing this file.
+#
+# guide     where the family is documented
+# build     its Make fragments, which list its sources
+# readme    the README's description. {input}, {drafting} and {kv} are filled in
+#           from the registry, so leave those facts out of the text.
+# Paths are relative to the repository root.
+
+[qwen4]
+guide = "docs/qwen4.md"
+build = "mk/qwen4.mk"
+readme = "oQ4, [Swift oQ4e](docs/swift-qwen4.md), [oQ3h/oQ4h trellis](docs/trellis.md) and [4-bit text exports](docs/qwen4.md#mlx-lm-text-exports); {input}; {drafting}; {kv}"
+
+[inkling2_loop]
+guide = "docs/runtime.md#running-a-model"
+build = "mk/inkling2.mk"
+readme = "Inkling-2 Mini; {input}; {drafting}; {kv}"
+
+[nemotron_h]
+guide = "docs/runtime.md#running-a-model"
+build = "mk/nemotron_h.mk"
+readme = "Lightning and Cascade-3 30B-A3B; {input}; {drafting}; {kv}"
+
+[qwen3_5]
+guide = "docs/server-api.md#qwen35-text-chat"
+build = "mk/qwen35*.mk"
+readme = "Plain 0.8B and 4B, Qwen3.8 27B, [Sandflow Dust 9B](docs/server-api.md#sandflow-dust-9b) and [Sabi-Noema 1.5 LoopRes](docs/sabi.md); {input}; {drafting}; {kv}"
+
+[gemma4]
+guide = "docs/google-models.md"
+build = "mk/gemma4.mk"
+readme = "12B Unified, 26B-A4B MoE and 31B Dense (31B kernels tested only); {input} (audio and video on 12B only); {drafting}; {kv}"
+
+[mistral_large5]
+guide = "docs/nemochonk.md"
+build = "mk/nemochonk*.mk, mk/mistral5.mk"
+readme = "Converted KS-33mg checkpoints; {input}; {drafting}; {kv}"
+
+[muse_glimmer]
+guide = "docs/muse-glimmer.md"
+build = "mk/muse_glimmer.mk"
+readme = "Native `fractional_q4` INT4 or [MLX 4 to 8-bit](docs/muse-glimmer.md#mlx-affine-checkpoints), `o200k_base` tokenizer, ATEM tools, optional [DFlash-2](docs/muse-glimmer.md#native-dflash-2) and restart checkpoints"
+
+[lfm3]
+guide = "docs/lfm3.md"
+build = "mk/lfm3.mk"
+readme = "LFM3-VL 2B in BF16 or MLX 4-bit; {input}; {drafting}; {kv}"

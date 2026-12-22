@@ -1,8 +1,8 @@
 # Staged projection kernel
 
-> [Historical stage gate](experiments.md#early-stage-gates). The [later prefill profile](engine-audit.md#prefill-profile) separates packed weight expansion from matrix multiplication.
+> [Historical stage gate](../experiments.md#early-stage-gates). The [later prefill profile](engine-audit.md#prefill-profile) separates packed weight expansion from matrix multiplication.
 
-**Decision at the time.** Hold Step 3. A projection kernel modeled on MLX's own quantized matmul roughly halves warm GPU time in the MoE, DeltaNet and hyper-connection stages, with bit-identical outputs. Three full gates passed all 20 cases. In the one run at nominal thermal state, native GPU time is close to the pinned oMLX stage time, but the native wall-clock median is still higher in 18 of 20 cases. The two exceptions are unchanged sparse-attention cases. Neither qualifying route has evidence yet. [Step 2 decision rules](benchmarks.md#kernel-gate) · [Earlier row-reuse kernels](projection-row-reuse.md)
+**Decision at the time.** Hold Step 3. A projection kernel modeled on MLX's own quantized matmul roughly halves warm GPU time in the MoE, DeltaNet and hyper-connection stages, with bit-identical outputs. Three full gates passed all 20 cases. In the one run at nominal thermal state, native GPU time is close to the pinned oMLX stage time, but the native wall-clock median is still higher in 18 of 20 cases. The two exceptions are unchanged sparse-attention cases. Neither qualifying route has evidence yet. [Step 2 decision rules](../benchmarks.md#kernel-gate) · [Earlier row-reuse kernels](projection-row-reuse.md)
 
 ## Why MLX was faster
 
@@ -17,13 +17,13 @@ The MLX kernel differs from the row-reuse kernel in four ways. Their separate co
 
 ## What changed
 
-`affine_staged_q4` and `affine_staged_q8` in [staged.metal](../src/staged.metal) implement that design for this checkpoint's layouts. The [graph builder](../tests/reference/native_stages.py) uses them for every packed projection with whole 64-channel output tiles outside sparse attention:
+`affine_staged_q4` and `affine_staged_q8` in [staged.metal](../../src/staged.metal) implement that design for this checkpoint's layouts. The [graph builder](../../tests/reference/native_stages.py) uses them for every packed projection with whole 64-channel output tiles outside sparse attention:
 
 - dense projections, including a trailing 32-row half tile;
 - expert-grouped MoE projections, one run of up to two 32-row tiles per threadgroup;
 - the hyper-connection down-projection, which keeps its K partitions and FP32 partial sums.
 
-The 32-channel DeltaNet projections and the short tail chunks keep their existing kernels. The row-reuse kernels are removed. A regression test compares the staged kernel with `affine_projection` on random 4-bit and 8-bit weights without the checkpoint. [MLX license](../THIRD_PARTY_NOTICES.md)
+The 32-channel DeltaNet projections and the short tail chunks keep their existing kernels. The row-reuse kernels are removed. A regression test compares the staged kernel with `affine_projection` on random 4-bit and 8-bit weights without the checkpoint. [MLX license](../../THIRD_PARTY_NOTICES.md)
 
 ## Measurements
 
@@ -71,4 +71,4 @@ Under `$ARCHIVE/step2` (external Step 2 archive; see [step2-handoff.md](step2-ha
 - Full gates at thermal state 1: `20261207T212016Z-staged-full-repeat-cvn89qch` and `20261207T212217Z-staged-full-third-v8cc20le`
 - Stopped attempt, retained: `20261207T211913Z-staged-full-rzhkr7j2`
 
-All three completed gates ran on AC power with normal memory pressure and zero new host swapouts. The [run summaries](../benchmarks/speed-history.csv) and [individual trials](../benchmarks/trials.csv) include them.
+All three completed gates ran on AC power with normal memory pressure and zero new host swapouts. The [run summaries](../../benchmarks/speed-history.csv) and [individual trials](../../benchmarks/trials.csv) include them.

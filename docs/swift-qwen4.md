@@ -2,15 +2,15 @@
 
 December 12, 2026. Swift runs in the existing Qwen4 adapter. The checkpoint changes model behavior. Changing the drafter or reasoning setting is a separate experiment.
 
-The [later verifier](qwen4-verification.md) resolved the width differences on the tested fixtures. In the [December 14 service setup](engine-audit.md#local-service), Swift ran as an NVFP4 alternate with `--dflash-max-rows swift=4`, while abliterated oQ4 ran with BF16 KV and six rows. See [strict task results](engine-audit.md#task-results) before comparing scores across builds.
+The [later verifier](archive/qwen4-verification.md) resolved the width differences on the tested fixtures. In the [December 14 service setup](archive/engine-audit.md#local-service), Swift ran as an NVFP4 alternate with `--dflash-max-rows swift=4`, while abliterated oQ4 ran with BF16 KV and six rows. See [strict task results](archive/engine-audit.md#task-results) before comparing scores across builds.
 
 ## Reproduce
 
 Use the [exclusive GPU procedure](../AGENTS.md) and `make build/quench-server build/quench-generate build/chat_cli build/stages.metallib`. Keep the original checkpoint. The two models are too large to run together on this 48 GiB machine.
 
-- **Original** is the installed TokenAI-zer abliterated oQ4 MTP fine-tune. **Swift** is [mlx-community oQ4e MTP at 5c169c2](https://huggingface.co/mlx-community/Swift-Qwen4-35B-A3B-oQ4e-mtp/tree/5c169c21169f34542a4dfae451243e6491d96a58). The parsed config, tokenizer ranks, 3,260 tensor names, shapes and dtypes match. The seven shard digests, hashed as in [DFlash2](dflash-performance.md#how-to-reproduce), give `d007fb8ed818309926157b49c27aaeb55d04c8a7408633d69005ff50ff045d44` and `b8a7150669a0f70d2e213a28fa38493a0f2dfab29d25f21d53797d70252ae60b` respectively.
+- **Original** is the installed TokenAI-zer abliterated oQ4 MTP fine-tune. **Swift** is [mlx-community oQ4e MTP at 5c169c2](https://huggingface.co/mlx-community/Swift-Qwen4-35B-A3B-oQ4e-mtp/tree/5c169c21169f34542a4dfae451243e6491d96a58). The parsed config, tokenizer ranks, 3,260 tensor names, shapes and dtypes match. The seven shard digests, hashed as in [DFlash2](archive/dflash-performance.md#how-to-reproduce), give `d007fb8ed818309926157b49c27aaeb55d04c8a7408633d69005ff50ff045d44` and `b8a7150669a0f70d2e213a28fa38493a0f2dfab29d25f21d53797d70252ae60b` respectively.
 - Both use the same RadixArk draft weights (`50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d`) for DFlash2. MTP uses each model's embedded head. Quantization, abliteration, context, sampling, tasks and serving stack differ from the [publisher evaluation](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B). This comparison cannot isolate post-training effects or reproduce Terminal-Bench.
-- Source starts at `bd59e2c` with the changes in this report. Generator SHA-256 for four-row runs was `27f89f3761668387fcf6b8ab3b3d3d843e1ffa45719332c7fd2d53bb3e2852ff`, Metal library `bd1750c458490bb825537e3bb8e878a2e3f3f6e5ad952cb5f4bdfd9c2ac94634`.
+- Source starts at `6b5e41b` with the changes in this report. Generator SHA-256 for four-row runs was `27f89f3761668387fcf6b8ab3b3d3d843e1ffa45719332c7fd2d53bb3e2852ff`, Metal library `bd1750c458490bb825537e3bb8e878a2e3f3f6e5ad952cb5f4bdfd9c2ac94634`.
 
 ```sh
 BASE="$HOME/models/Qwen4-35B-A3B-abliterated-oQ4-mtp"
@@ -39,11 +39,11 @@ Fresh processes in plain, MTP, DFlash2 order, reversed in round two. Each model'
 
 All 54 runs matched all 128 IDs for the corresponding model and task. Thermal state 1 at both boundaries. Host swapouts stayed at 123,393,667. Maximum process footprint reported by the generator was 1,423.3 MiB, excluding most file-backed weights. Swift and original ran in separate groups. Small differences across checkpoints need repeated interleaved trials.
 
-**Before the [verification fix](qwen4-verification.md).** With the earlier adaptive ceiling of eight, DFlash2 reached 306.0 and 315.9 IDs/s on Swift coding and reasoning, but differed from plain at zero-based IDs 50 and 49 in both rounds. Original diverged at 71 and 74. MTP matched all three prompts on both. Four rows avoid some wide projection kernels. That matched these fixtures, with no guarantee of equivalence for other prompts, copy blocks, sampling or long runs. Defaults remain unchanged.
+**Before the [verification fix](archive/qwen4-verification.md).** With the earlier adaptive ceiling of eight, DFlash2 reached 306.0 and 315.9 IDs/s on Swift coding and reasoning, but differed from plain at zero-based IDs 50 and 49 in both rounds. Original diverged at 71 and 74. MTP matched all three prompts on both. Four rows avoid some wide projection kernels. That matched these fixtures, with no guarantee of equivalence for other prompts, copy blocks, sampling or long runs. Defaults remain unchanged.
 
 ## Cold prompt and cache reuse
 
-One fresh server per configuration, in table order. Use the [pinned tool procedure](dflash-performance.md#65536-token-tool-request), including the unmodified request model field and the server's active-model fallback. Confirm the active checkpoint via `/v1/models`. All eight calls returned the correct Cedar arguments in 28 tokens. The exact retry reused all 65,536 positions. Seconds to first tool fragment exclude loading.
+One fresh server per configuration, in table order. Use the [pinned tool procedure](archive/dflash-performance.md#65536-token-tool-request), including the unmodified request model field and the server's active-model fallback. Confirm the active checkpoint via `/v1/models`. All eight calls returned the correct Cedar arguments in 28 tokens. The exact retry reused all 65,536 positions. Seconds to first tool fragment exclude loading.
 
 | Model and draft | Cold | Warm | Cold end footprint MiB | Thermal start → end |
 | --- | ---: | ---: | ---: | --- |
@@ -52,7 +52,7 @@ One fresh server per configuration, in table order. Use the [pinned tool procedu
 | Original DFlash2 default | 14.885 | 0.161 | 2837 | 0 → 1 |
 | Swift DFlash2 default | 15.470 | 0.168 | 2836 | 1 → 1 |
 
-No host swapouts during these cold requests. Thermal differences and one pair per arm preclude ranking them. Neither checkpoint met 12 seconds in this trial. The [later matched comparison](engine-audit.md#final-build) met it on the original checkpoint.
+No host swapouts during these cold requests. Thermal differences and one pair per arm preclude ranking them. Neither checkpoint met 12 seconds in this trial. The [later matched comparison](archive/engine-audit.md#final-build) met it on the original checkpoint.
 
 ## Task completion
 

@@ -62,42 +62,57 @@ build/quench serve Qwen4-35B-A3B-abliterated-oQ4-mtp
 
 ## Highlights
 
-- **Nine native LLM adapters** behind one OpenAI- and Anthropic-compatible server (`build/quench-server`) and fixed-token CLI (`build/quench-generate`): **Qwen4** (oQ4, oQ3h/oQ4h trellis, Swift oQ4e, 4-bit text exports), **Inkling-2-Loop**, **Nemotron-H**, **Qwen3.5** (including Dust 9B and Sabi-Noema 1.5), **Gemma 4** (12B Unified, 26B-A4B MoE, 31B Dense), **Mistral 5 NemoChonk**, **Muse Glimmer 1.5** and **LFM3-VL**.
+- **Native LLM adapters** for [these model families](#llm-chat-adapters), behind one OpenAI- and Anthropic-compatible server (`build/quench-server`) and a fixed-token CLI (`build/quench-generate`).
 - **Multi-lane multimodal serving** with dynamic `.dylib` lanes so `quench-server` stays decoupled from MLX, ONNX Runtime, and LiteRT-LM: **FLUX.2 Klein 4B** images (up to 2K + edits), **LTX-2.5** audio-video and I2V, **Supertonic 2** and **Qwen3-ASR 0.6B** on CPU/ONNX, **Qwen3-TTS** Metal voice cloning, **Nemotron Decision** (`/v1/systemone`), and **EmbeddingGemma 2** (`/v1/embeddings` via Core AI).
 - **Preflight memory planning** (`build/quench check MODEL`) inspects checkpoint headers without loading weights and reports hardware verdicts, planned GPU memory, and maximum fitting context.
-- **Native Metal 4 throughput (48 GiB M5 Max):** Up to **286–312 IDs/s** on Qwen4 35B-A3B oQ4 code/reasoning with DFlash2 (**486 IDs/s** on copy-heavy workloads), **11.47 s** cold / **125.7 ms** warm cached time-to-first-fragment at 65,532 prompt IDs, **138 tok/s** on Cascade-3 30B-A3B, and **86 tok/s** (**5,159 tok/s** prefill) on Gemma 4 26B-A4B MoE.
 
 ---
 
 ## Measured performance
 
-All measurements below were recorded on a **48 GiB M5 Max** (macOS 26.2+, nominal thermals, zero host swapouts unless noted). See [docs/current-status.md](docs/current-status.md#current-performance) and [docs/benchmarks.md](docs/benchmarks.md) for exact revisions, inputs, and timing boundaries.
+Each row links to the report with its inputs and run conditions, then to the build that was measured. Compare rows only when they share a report. [Memory planning](docs/memory-planning.md#calibration-m5-max-48-gib-december-20-2026) has measured memory per model.
 
-### LLM throughput and latency
+### Chat models
 
-| Model & precision | Workload / Context | Decode throughput | Latency / Prefill | Memory | Source |
-| --- | --- | ---: | ---: | ---: | --- |
-| **Qwen4 35B-A3B oQ4** (BF16 KV) | Code · 256 IDs (Plain / MTP / DFlash2) | **131.4 / 222.6 / 286.3 IDs/s** | 67.0–67.9 ms first ID | 1.4–1.5 GiB footprint | [engine-audit](docs/engine-audit.md#draft-methods) |
-| **Qwen4 35B-A3B oQ4** (BF16 KV) | Reasoning · 256 IDs (Plain / MTP / DFlash2) | **131.2 / 247.8 / 312.1 IDs/s** | 67.1–68.4 ms first ID | 1.4–1.5 GiB footprint | [engine-audit](docs/engine-audit.md#draft-methods) |
-| **Qwen4 35B-A3B oQ4** (BF16 KV) | Copy-heavy · 3,620 IDs (Plain / MTP / DFlash2) | **124.6 / 481.7 / 486.1 IDs/s** | 608.0–617.5 ms first ID | 1.4–1.5 GiB footprint | [engine-audit](docs/engine-audit.md#draft-methods) |
-| **Qwen4 35B-A3B oQ4** (BF16 KV, DFlash2) | Tool call · 65,532-ID prompt (cold / warm) | — | **11.47 s** cold · **125.7 ms** warm | 5.12 GiB footprint | [engine-audit](docs/engine-audit.md#choosing-the-language-target) |
-| **Qwen4 35B-A3B oQ4** (BF16 KV, DFlash2) | Retrieval · 130,944-ID prompt (cold / warm) | — | **24.56 s** cold · **70 ms** warm | 6.06 GiB footprint | [engine-audit](docs/engine-audit.md#launchagent-verification) |
-| **Nemotron Cascade-3 30B-A3B** (4-bit, BF16 KV) | Short greedy prompts (`copy_gram = 8`) | **138.0–138.5 tok/s** | — | 16.68 GiB Metal | [current-status](docs/current-status.md#what-runs) |
-| **Gemma 4 26B-A4B MoE** (4-bit, BF16 KV) | Short / 32,726-token context | **86.1 / 73.7–74.8 tok/s** wall (104.1 / 90.6–91.4 GPU) | **5,158.6 tok/s** 2K prefill | — | [current-status](docs/current-status.md#what-runs) |
-| **Qwen3.5 0.8B / 4B** (packed Q4, BF16 KV) | 28-ID coding · 4,096-ID context | **414 / 123 IDs/s** (28 IDs) · **291.7 / 108.3 IDs/s** (4K) | **3,550 IDs/s** 3K prefill (4B) | 3.80 GiB (4B @ 32K) | [current-status](docs/current-status.md#what-runs) |
-| **Qwen3.8 27B** (4-bit, BF16 KV) | Short greedy prompts (`copy_gram = 8`) | **24.5–24.6 tok/s** | — | 14.25 GiB Metal | [current-status](docs/current-status.md#what-runs) |
-| **Mistral 5 NemoChonk 95B-A7B** (KS-33mg) | 2,048-ID context · 3,000-ID prefill | **76.96 IDs/s** (2K) · **81–89 IDs/s** (short) | **796 IDs/s** 3K prefill | 33.4–34.3 GiB Metal | [current-status](docs/current-status.md#what-runs) |
-| **Muse Glimmer 1.5 30B** (INT4, DFlash-2) | 12-request coding replay (359K total pos.) | **48.12 IDs/s** avg | **158.53 s** full 12-req replay | — | [current-status](docs/current-status.md#current-performance) |
+<!-- begin speed: written by tools/docs_tables.py from docs/data/speed.toml -->
 
-### Multimodal and auxiliary lanes
+Tokens per second after the first token, and time to the first token, on a 48 GiB M5 Max:
 
-| Lane / Model | Measured workload | Speed / Latency | Memory | Source |
-| --- | --- | ---: | ---: | --- |
-| **Qwen3-TTS 1.7B-Base** (Metal + CPU codec) | Voice cloning (24 kHz WAV) | **13.0 ms** / 80 ms frame (**RTF 0.16–0.21**) · **0.20–0.24 s** first audio | 4.26 GiB Metal | [qwen3-tts](docs/qwen3-tts.md) |
-| **Supertonic 2 TTS / Qwen3-ASR 0.6B** (CPU/ONNX) | 4.44 s clip TTS → ASR round-trip | **0.18–0.19 s** TTS · **0.36–0.53 s** ASR | 0 GiB GPU | [current-status](docs/current-status.md#what-runs) |
-| **FLUX.2 Klein 4B** (MLX C, tiled VAE) | 2048×2048 image generation | **46.0 s** total (**13.95 s** VAE decode) | 31.67 GiB MLX peak | [image](docs/image.md) |
-| **LTX-2.5 22B** (MLX C, FP32 Audio VAE) | 512×512 4 s cached I2V (two-stage Q4 / Q6) | **32.88 s** (`8.22 s/s`) / **34.56 s** (`8.64 s/s`) | — | [media](docs/media.md) |
-| **EmbeddingGemma 2** (Core AI / Neural Engine) | 768-dim warm text embeddings (short / long) | **5.11 ms** / **14.69 ms** (462 ms cached open) | 0 GiB GPU budget | [benchmarks](docs/benchmarks.md#core-ai-text-embedding-measurements) |
+| Model | Workload | Plain | Drafted | First token | Measured |
+| --- | --- | --- | --- | --- | --- |
+| **Qwen4 35B-A3B oQ4** (r12 DFlash2 draft and copied drafts, BF16 KV) | Server: tool calls / 7,271-token coding session / code / chat | — | 327 / 205 / 217 / 164 | — | [Dec 21, 2026](docs/experiments.md#december-21-2026-qwen4-dflash2-draft-models), [`17ec56b`](https://github.com/DeeStiz/quench/commit/17ec56bea3450d694df618db77ebbb3c0115c12b) |
+| **Qwen4 35B-A3B oQ4** (built-in MTP head and copied drafts, BF16 KV) | 256 tokens of code / reasoning / repeated text | 131.4 / 131.2 / 124.6 | 222.6 / 247.8 / 481.7 | — | [Dec 13, 2026](docs/archive/engine-audit.md#draft-methods), [`869eb2d`](https://github.com/DeeStiz/quench/commit/869eb2d3833363b590be02009db26d7f5e68aed7) |
+| **Qwen4 35B-A3B oQ4** (DFlash2 draft, BF16 KV) | Tool call after a 65,532-token prompt | — | — | 11.46 s, repeated 122.5 ms | [Dec 14, 2026](docs/archive/engine-audit.md#final-build), [`6378426`](https://github.com/DeeStiz/quench/commit/6378426b520c122c7a40f901d7d61e66930db522) |
+| **Qwen4 35B-A3B oQ4** (DFlash2 draft, BF16 KV) | Lookup in a 130,944-token prompt | — | — | 24.56 s, repeated 70 ms | [Dec 13, 2026](docs/archive/engine-audit.md#service-workload), [`cdde127`](https://github.com/DeeStiz/quench/commit/cdde127776af5b031fc0335c01a406c1f714301c) |
+| **Nemotron 3.5 Lightning 30B-A3B** (4-bit, copied drafts, BF16 KV) | Rename a variable in a file, 4,096-token prompt | 117.6 | 116.6 | 1.13 s | [Dec 22, 2026](docs/experiments.md#december-22-2026-seven-models-on-one-4096-token-prompt), [`9b0ba5f`](https://github.com/DeeStiz/quench/commit/9b0ba5f8d1e86e49015156e002cef7419f06fee0) |
+| **Nemotron Cascade-3 30B-A3B** (4-bit, copied drafts, BF16 KV) | Rename a variable in a file, 4,097-token prompt | 129.6 | 127.0 | 0.99 s | [Dec 22, 2026](docs/experiments.md#december-22-2026-seven-models-on-one-4096-token-prompt), [`9b0ba5f`](https://github.com/DeeStiz/quench/commit/9b0ba5f8d1e86e49015156e002cef7419f06fee0) |
+| **Qwen3.5 4B** (4-bit, copied drafts, BF16 KV) | Rename a variable in a file, 4,096-token prompt | 124.4 | 125.0 | 1.07 s | [Dec 22, 2026](docs/experiments.md#december-22-2026-seven-models-on-one-4096-token-prompt), [`9b0ba5f`](https://github.com/DeeStiz/quench/commit/9b0ba5f8d1e86e49015156e002cef7419f06fee0) |
+| **Qwen3.8 27B** (4-bit, copied drafts, BF16 KV) | Rename a variable in a file, 4,096-token prompt | 19.9 | 21.7 | 7.96 s | [Dec 22, 2026](docs/experiments.md#december-22-2026-seven-models-on-one-4096-token-prompt), [`9b0ba5f`](https://github.com/DeeStiz/quench/commit/9b0ba5f8d1e86e49015156e002cef7419f06fee0) |
+| **Gemma 4 12B** (4-bit, copied drafts, BF16 KV) | Rename a variable in a file, 4,096-token prompt | 38.8 | 116.6 | 3.41 s | [Dec 22, 2026](docs/experiments.md#december-22-2026-seven-models-on-one-4096-token-prompt), [`9b0ba5f`](https://github.com/DeeStiz/quench/commit/9b0ba5f8d1e86e49015156e002cef7419f06fee0) |
+| **Gemma 4 26B-A4B** (4-bit, copied drafts, BF16 KV) | Rename a variable in a file, 4,096-token prompt | 98.1 | 248.5 | 0.90 s | [Dec 22, 2026](docs/experiments.md#december-22-2026-seven-models-on-one-4096-token-prompt), [`9b0ba5f`](https://github.com/DeeStiz/quench/commit/9b0ba5f8d1e86e49015156e002cef7419f06fee0) |
+| **Mistral 5 NemoChonk 95B-A7B** (KS-33mg, BF16 KV) | 2,048-token prompt | 76.96 | — | — | [Dec 18, 2026](docs/nemochonk.md#sparse-attention-on-the-m5-max), [`2fe407d`](https://github.com/DeeStiz/quench/commit/2fe407dc73edc27378bdca7421a9650452adac26) |
+| **Muse Glimmer 1.5 30B** (INT4, BF16 KV) | Rename a variable in a file, 4,096-token prompt | 23.4 | — | 7.52 s | [Dec 22, 2026](docs/experiments.md#december-22-2026-seven-models-on-one-4096-token-prompt), [`9b0ba5f`](https://github.com/DeeStiz/quench/commit/9b0ba5f8d1e86e49015156e002cef7419f06fee0) |
+| **Muse Glimmer 1.5 30B** (INT4, DFlash-2 draft, BF16 KV) | Recorded replies: essay / file rewrite / tool call | — | 40.2 / 98.6 / 143.3 | — | [Dec 22, 2026](docs/experiments.md#december-22-2026-wider-verification-for-muse-glimmer), [`da2c9cb`](https://github.com/DeeStiz/quench/commit/da2c9cb3fd56e650d3a99117b0561d43312543e7) |
+| **LFM3-VL 2B** (4-bit, DFlash2 draft, no repetition penalty) | 16 prompts, up to 200 new tokens each | 261–266 | 296–331 | — | [Dec 22, 2026](docs/lfm3.md#speed), [`da2c9cb`](https://github.com/DeeStiz/quench/commit/da2c9cb3fd56e650d3a99117b0561d43312543e7) |
+| **LFM3-VL 2B** (BF16, DFlash2 draft, no repetition penalty) | 16 prompts, up to 200 new tokens each | 127 | 197 | — | [Dec 22, 2026](docs/lfm3.md#speed), [`da2c9cb`](https://github.com/DeeStiz/quench/commit/da2c9cb3fd56e650d3a99117b0561d43312543e7) |
+
+<!-- end speed -->
+
+### Speech, images, video and embeddings
+
+<!-- begin lane-speed: written by tools/docs_tables.py from docs/data/speed.toml -->
+
+On a 48 GiB M5 Max:
+
+| Model | Workload | Result | Measured |
+| --- | --- | --- | --- |
+| **Qwen3-TTS 1.7B-Base** (Metal, CPU codec) | Speech in a cloned voice, model loaded | Real-time factor 0.18–0.21, first audio after 0.20–0.24 s | [Dec 17, 2026](docs/qwen3-tts.md#measured), [`8ca0431`](https://github.com/DeeStiz/quench/commit/8ca0431e6b5cbb54b23cb6b897e2296e8b91f224) |
+| **Supertonic 2 and Qwen3-ASR 0.6B** (CPU, ONNX Runtime) | 4.44 s of speech, spoken and then transcribed | 0.18–0.19 s to speak, 0.36–0.53 s to transcribe | [Dec 17, 2026](docs/speech.md#removing-onnx-runtime), [`2c605e2`](https://github.com/DeeStiz/quench/commit/2c605e2511a9850fd2a6b3d75fa261c09f5bb13f) |
+| **FLUX.2 Klein 4B** (MLX C, tiled VAE) | One 2048×2048 image | 46.0 s, 31.67 GiB peak MLX memory | [Dec 16, 2026](docs/image.md#generate-and-edit), [`a685faa`](https://github.com/DeeStiz/quench/commit/a685faa92759746f9999fe3298cb44ccf14abd53) |
+| **LTX-2.5 22B** (MLX C, two-stage) | 4 s of 512×512 video with sound, from an image | 32.88 s with Q4 weights, 34.56 s with Q6 | [Dec 15, 2026](docs/media.md#native-mlx-parity-and-benchmarks-on-december-15-2026), [`b3a44a7`](https://github.com/DeeStiz/quench/commit/b3a44a7729038a8db61032ea8e6dfc3b88981dd7) |
+| **EmbeddingGemma 2** (Core AI, Neural Engine) | A short / long text to 768 dimensions, model loaded | 5.11 ms / 14.69 ms | [Dec 18, 2026](docs/benchmarks.md#core-ai-text-embedding-measurements), [`a812489`](https://github.com/DeeStiz/quench/commit/a81248942aa0c8c13927f60fec1481b11a152236) |
+
+<!-- end lane-speed -->
 
 ---
 
@@ -164,9 +179,9 @@ Make shares engine object files across the server, generator, streaming CLI, and
 
 | Command | Scope | Requirements |
 | --- | --- | --- |
-| `make portable-test` / `bash scripts/check.sh` | C unit tests, scratch/planner/graph checks, inspector, timing, accuracy, [task suite](docs/evaluation.md) self-test, manifest lint, repo hygiene | Jansson, Python 3 / 3.15, NumPy (macOS or Linux; no GPU or models) |
+| `make portable-test` / `bash scripts/check.sh` | C unit tests, scratch/planner/graph checks, inspector, timing, accuracy, [task suite](docs/evaluation.md) self-test, manifest lint, repo hygiene, docs checks | Jansson, Python 3 / 3.15, NumPy (macOS or Linux; no GPU or models) |
 | `make test` | Core C and Python unit checks (omits loop, accuracy, and lint extras) | Jansson, Python, NumPy |
-| `make docs-link-test` | Verifies every internal Markdown link, anchor, and `docs/README.md` entry | Python 3 |
+| `make docs-link-test` | Links, anchors, doc indexes, links to commits, and headline figures against the reports they cite | Python 3, full clone |
 | `make tokenizer-test chat-test MODEL=...` | Qwen4 C tokenizer and chat template parity | `tiktoken` + Qwen4 tokenizer files |
 | `make stage-test` / `make metal41-test` | Metal kernel verification (exclusive GPU window) | Python 3.15 + MLX + NumPy, idle GPU |
 
@@ -190,7 +205,7 @@ Hosts with `~/.config/build-router/quench` opt into `quench-build`; other hosts 
 | --- | --- | --- |
 | `build/quench list` / `run` / `serve` | See your models, chat with one, or start the server with suitable settings | [Commands](docs/commands.md) |
 | `build/quench-server` | Multi-lane OpenAI / Anthropic HTTP server (`--gpu-budget-gib`, `/v1/quench/progress/:id`) | [Server](docs/server.md) · [API](docs/server-api.md) |
-| `build/quench-generate` | Deterministic greedy fixed-token CLI across all seven chat adapters | [Fixed-token generation](docs/fixed-token-generation.md) |
+| `build/quench-generate` | Deterministic greedy fixed-token CLI for every chat adapter | [Fixed-token generation](docs/fixed-token-generation.md) |
 | `build/quench check` | Family, capabilities, planned GPU memory, and max fitting context (headers only) | [Memory planning](docs/memory-planning.md) |
 | `build/quench inspect` | Validate checkpoint index, headers, and byte ranges without inference | [Build and run](#build-and-run) |
 | `build/quench hardware` / `tune` | Local GPU measurements, cached Qwen4 profiles, and manual overrides | [Tuning](docs/tuning.md) |
@@ -198,7 +213,7 @@ Hosts with `~/.config/build-router/quench` opt into `quench-build`; other hosts 
 | `build/quench-image` | FLUX.2 Klein 4B image generation and editing (`256`–`2048`, tiled VAE > `1024`) | [Image generation](docs/image.md) |
 | `build/quench-media` | FLUX.3 Image Klein and LTX-2.5 distilled audio-video + I2V (native MLX C) | [FLUX.3 & LTX-2.5](docs/media.md) |
 | `build/quench-speech` / `quench-tts` | Voice chat (`--listen`), Supertonic 2, Qwen3-ASR, Fish Speech, Qwen3-TTS cloning | [Speech](docs/speech.md) · [Qwen3-TTS](docs/qwen3-tts.md) |
-| `build/quench-music` / `dit` / `decode` | Experimental ACE-Music pipeline (`--fast-dit`, `--fast-decoder` opt-in; [timings](docs/adapter-qualification.md#full-music-pipeline)) | [ACE-Music](docs/ace-music.md) |
+| `build/quench-music` / `dit` / `decode` | Experimental ACE-Music pipeline (`--fast-dit`, `--fast-decoder` opt-in; [timings](docs/archive/adapter-qualification.md#full-music-pipeline)) | [ACE-Music](docs/ace-music.md) |
 | `studio/` (**Quench 3D**) | Native macOS app for Sandflow Dust 9B → sandboxed Blender STL/3MF/GLB exports | [Quench 3D](docs/studio.md) |
 
 ---
@@ -207,18 +222,22 @@ Hosts with `~/.config/build-router/quench` opt into `quench-build`; other hosts 
 
 See [supported models](docs/runtime.md#running-a-model) for the canonical compatibility matrix, exact checkpoint layouts, and adapter-specific KV/drafting semantics.
 
-### LLM chat adapters (7 families)
+### LLM chat adapters
+
+<!-- begin families: written by tools/docs_tables.py from src/model_family.c and docs/data/families.toml -->
 
 | Family | Highlights | Guide |
 | --- | --- | --- |
-| **Qwen4** | oQ4, [Swift oQ4e](docs/swift-qwen4.md), [oQ3h/oQ4h trellis](docs/trellis.md), [4-bit text exports](docs/qwen4.md#mlx-lm-text-exports); MTP / DFlash2, copy drafts, shared parked pages, inline images | [qwen4.md](docs/qwen4.md) |
-| **Inkling-2-Loop** | Copy drafts or optional DSpark sidecar, prefix reuse and parking, BF16 / NVFP4 KV | [runtime.md](docs/runtime.md#running-a-model) |
-| **Nemotron-H** | Lightning & Cascade-3 30B-A3B, Mamba2 rollback, copy drafts, prompt snapshots and parking | [runtime.md](docs/runtime.md#running-a-model) |
-| **Qwen3.5** | Plain 0.8B/4B & Qwen3.8-27B (vision + XML tools), [Sandflow Dust 9B](docs/server-api.md#sandflow-dust-9b), [Sabi-Noema 1.5 LoopRes](docs/sabi.md) | [server-api.md](docs/server-api.md#qwen35-text-chat) |
-| **Gemma 4** | 12B Unified (image/audio/video), 26B-A4B MoE (ViT images), 31B Dense; reuse, parking, copy drafts | [google-models.md](docs/google-models.md) |
-| **Mistral 5 NemoChonk** | Converted KS-33mg checkpoints, `tekken.json`, GDP + sparse attention + latent MoE, reuse and parking | [nemochonk.md](docs/nemochonk.md) |
+| **Qwen4** | oQ4, [Swift oQ4e](docs/swift-qwen4.md), [oQ3h/oQ4h trellis](docs/trellis.md) and [4-bit text exports](docs/qwen4.md#mlx-lm-text-exports); text and images; MTP, DFlash2 or copied drafts; BF16 or NVFP4 KV | [qwen4.md](docs/qwen4.md) |
+| **Inkling-2** | Inkling-2 Mini; text; DSpark or copied drafts; BF16 or NVFP4 KV | [runtime.md](docs/runtime.md#running-a-model) |
+| **Nemotron-H** | Lightning and Cascade-3 30B-A3B; text; copied drafts; BF16 or NVFP4 KV | [runtime.md](docs/runtime.md#running-a-model) |
+| **Qwen3.5** | Plain 0.8B and 4B, Qwen3.8 27B, [Sandflow Dust 9B](docs/server-api.md#sandflow-dust-9b) and [Sabi-Noema 1.5 LoopRes](docs/sabi.md); text and images; copied drafts; BF16 or NVFP4 KV | [server-api.md](docs/server-api.md#qwen35-text-chat) |
+| **Gemma 4** | 12B Unified, 26B-A4B MoE and 31B Dense (31B kernels tested only); text, images, audio and video (audio and video on 12B only); copied drafts; BF16 KV | [google-models.md](docs/google-models.md) |
+| **Mistral 5 NemoChonk** | Converted KS-33mg checkpoints; text; copied drafts; BF16 KV | [nemochonk.md](docs/nemochonk.md) |
 | **Muse Glimmer 1.5** | Native `fractional_q4` INT4 or [MLX 4 to 8-bit](docs/muse-glimmer.md#mlx-affine-checkpoints), `o200k_base` tokenizer, ATEM tools, optional [DFlash-2](docs/muse-glimmer.md#native-dflash-2) and restart checkpoints | [muse-glimmer.md](docs/muse-glimmer.md) |
-| **LFM3-VL 2B** | BF16 or MLX 4-bit, short convolutions with attention, thinking, tools, inline images, optional DFlash2 | [lfm3.md](docs/lfm3.md) |
+| **LFM3** | LFM3-VL 2B in BF16 or MLX 4-bit; text and images; DFlash2 or copied drafts; BF16 KV | [lfm3.md](docs/lfm3.md) |
+
+<!-- end families -->
 
 ### Non-LLM server lanes and standalone models
 
@@ -249,7 +268,7 @@ quench/
 ├── studio/               # Quench 3D macOS app (Sandflow Dust 9B + Blender Sand3D)
 ├── benchmarks/           # Recorded CSV measurement logs
 ├── scripts/              # Fresh-clone portable runner (check.sh) & maintainer review gate
-└── docs/                 # Living guides, architecture specs, experiment decisions & stage gates
+└── docs/                 # Guides and experiment decisions; data/ feeds the tables, archive/ has dated reports
 ```
 
 See the full component diagram in [docs/runtime.md#modular-architecture](docs/runtime.md#modular-architecture).
@@ -265,7 +284,7 @@ Read [AGENTS.md](AGENTS.md) for engine invariants, module routing, and GPU coord
 | **Orient on live status & prior trials** | [docs/current-status.md](docs/current-status.md) · [docs/experiments.md](docs/experiments.md) · [docs/speedup-candidates.md](docs/speedup-candidates.md) |
 | **Add a checkpoint export or model family** | [docs/adding-a-model.md](docs/adding-a-model.md) → register in `src/model_family.c` → run `make model-family-test` |
 | **Add C sources, headers, or test goals** | Wire rules in `mk/*.mk`, list portable inputs in [`mk/portable-files`](mk/portable-files), list GPU-free Mac goals in [`mk/cpu-goals`](mk/cpu-goals) |
-| **Verify before opening a PR** | `bash scripts/check.sh` (or `make portable-test`) + `make docs-link-test` when editing Markdown |
+| **Verify before opening a PR** | `bash scripts/check.sh` (or `make portable-test`), which includes the docs checks |
 | **Benchmark or tune a kernel** | [docs/benchmarks.md](docs/benchmarks.md) — pin revisions/inputs, alternate fresh processes, verify exact output IDs, log memory/thermal/swap |
 | **Run Metal or live-model checks** | Stop or drain any active `quench-server` first; GPU suites require an exclusive GPU window |
 
@@ -279,11 +298,11 @@ Read [AGENTS.md](AGENTS.md) for engine invariants, module routing, and GPU coord
 
 ## Documents
 
-Browse the [complete docs index](docs/README.md) separating living guides from historical stage gates.
+The [docs index](docs/README.md) lists every guide.
 
 | Core guides | Covers |
 | --- | --- |
-| [Current status](docs/current-status.md) | What runs, correctness checks, measured performance, next steps |
+| [Current status](docs/current-status.md) | What runs now, how correctness is checked, open work |
 | [Supported models and runtime design](docs/runtime.md) | Canonical compatibility matrix, modular architecture, hardware scope |
 | [Adding a model](docs/adding-a-model.md) | Family registry, adapter, chat, tokenizer, policy and planner checklist |
 | [Commands](docs/commands.md) | `quench list`, `run`, `serve` and the other subcommands |
@@ -293,7 +312,7 @@ Browse the [complete docs index](docs/README.md) separating living guides from h
 | [Evaluation](docs/evaluation.md) · [Benchmarks](docs/benchmarks.md) | Deterministic 71-task suite, benchmark protocol, CSV guide |
 
 <details>
-<summary><strong>Model, modality, audit, and historical guides</strong></summary>
+<summary><strong>Model guides, engine internals and past reports</strong></summary>
 
 | Document | Covers |
 | --- | --- |
@@ -304,10 +323,10 @@ Browse the [complete docs index](docs/README.md) separating living guides from h
 | [Sabi-Noema 1.5](docs/sabi.md) · [Nemotron Decision](docs/decision.md) · [Quench 3D](docs/studio.md) | Qwen3.5 LoopRes, Decision 8B NVFP4 (`/v1/systemone`), Sandflow Dust 9B macOS app |
 | [Image](docs/image.md) · [FLUX.3 & LTX-2.5](docs/media.md) · [Speech](docs/speech.md) · [Qwen3-TTS](docs/qwen3-tts.md) | FLUX.2 Klein 4B, LTX-2.5 MLX C audio-video + I2V, Supertonic/ASR/Fish, Qwen3-TTS cloning |
 | [ACE-Music](docs/ace-music.md) · [flow](docs/ace-flow.md) · [DiT](docs/ace-dit.md) · [decoder](docs/audio.md) | Experimental music pipeline, stage sessions, validation levels |
-| [Engine audit](docs/engine-audit.md) · [DFlash2](docs/dflash-performance.md) · [Native engine](docs/native-engine.md) | Tool latency, model switching, precision and verifier checks, graph/prefill records |
-| [Experiment decisions](docs/experiments.md) · [Speedup candidates](docs/speedup-candidates.md) · [Roadmap models](docs/roadmap-models.md) | Accepted/rejected trials, untested optimization leads, upcoming model specs |
+| [Native engine](docs/native-engine.md) · [Copied drafts](docs/copy-drafts.md) | Qwen4 graphs, prefill and decode loops, parked pages, drafts copied from earlier text |
+| [Experiment decisions](docs/experiments.md) · [Speedup candidates](docs/speedup-candidates.md) · [Roadmap models](docs/roadmap-models.md) | Accepted and rejected trials, evidence for speed ideas, upcoming model specs |
 
-Historical Qwen4 records: [original measurements](docs/qwen4-history.md), [verification details](docs/qwen4-verification.md), [sparse trials](docs/qwen4-sparse-trials.md), [early stage gates](docs/experiments.md#early-stage-gates), and [benchmark data](docs/benchmarks.md#reading-the-trial-data).
+Dated reports are in the [archive](docs/archive/README.md): the December audits, first measurements and stage gates. [Benchmark data](docs/benchmarks.md#reading-the-trial-data) explains the CSV files.
 
 </details>
 
@@ -315,10 +334,7 @@ Historical Qwen4 records: [original measurements](docs/qwen4-history.md), [verif
 
 ## Remaining work
 
-- **Adapters and validation:** Extend [Gemma 4 validation](docs/google-models.md) to longer tool and media conversations; exercise sparse vs dense key selection, compare GEMM tiles against [many-row projection kernels](docs/experiments.md#december-19-2026-projections-with-the-row-kernels-bits), and add MTP for [Mistral 5 NemoChonk](docs/nemochonk.md#next-metal); evaluate [Glimmer long-history reuse](docs/muse-glimmer-engines.md#keeping-long-histories-stable) and [INT8 prefill](docs/muse-glimmer-engines.md#int8-prefill-quality).
-- **Qwen4 and memory:** Use the [per-dispatch prefill profile](docs/engine-audit.md#prefill-profile) to test large matrix products and routed experts, re-measure Qwen4's full-tail scratch plan and full 64K/128K contexts, and add `plan_probe` coverage for Qwen3-TTS and Nemotron Decision ([memory planning](docs/memory-planning.md#calibration-m5-max-48-gib-december-20-2026)).
-- **Speech and audio:** Decide whether [Qwen3-TTS](docs/qwen3-tts.md) retires Supertonic (the Qwen3-ASR Metal port is deferred; ONNX Runtime stays optional in [speech](docs/speech.md#removing-onnx-runtime)), add clip-plus-transcript ICL cloning to Qwen3-TTS (streaming audio, 0.6B Base/CustomVoice, and 1.7B CustomVoice are verified on official checkpoints), and compare [ACE on real weights](docs/ace-music.md#validation-levels) against an independent upstream run.
-- **Hardware and roadmap:** Validate on M1–M4 and M6 hardware ([hardware](docs/hardware.md)), choose next comparisons from [speedup candidates](docs/speedup-candidates.md), and explore longer-term [runtime plans](docs/runtime.md) (Hub inspection, importer, quantizer, and [oQ6 sizing](docs/qwen4.md#what-oq6-could-fit-on-48-gib)).
+Open work is in one list: [Next](docs/current-status.md#next). [Experiments](docs/experiments.md) has what was tried and dropped.
 
 ---
 

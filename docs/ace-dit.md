@@ -1,8 +1,8 @@
 # ACE-Music DiT in Quench
 
-[PR #118](https://github.com/DeeStiz/quench/pull/118) includes the DiT and `ace_dit_open_in_session` for [quench-music](ace-music.md). The synthetic first and guided windows passed the original gate. Continuation missed it. The [revised gates and streaming correction](#validation) passed on December 11. See [integrated checks](ace-music.md#validation-levels) for the shared session and real weights. See the [flow solver](ace-flow.md) for scheduling and noise.
+[Commit `a71bb64`](https://github.com/DeeStiz/quench/commit/a71bb64076e68f3dea99730d6704aed125cb391c) added the DiT and `ace_dit_open_in_session` for [quench-music](ace-music.md). The synthetic first and guided windows passed the original gate. Continuation missed it. The [revised gates and streaming correction](#validation) passed on December 11. See [integrated checks](ace-music.md#validation-levels) for the shared session and real weights. See the [flow solver](ace-flow.md) for scheduling and noise.
 
-For real-weight comparisons, hold the decoder fixed. On [piano, drums and strings](adapter-qualification.md#full-music-pipeline), tiled projections kept latent cosine above 0.9999 while waveform SNR ranged from 26.91 to 30.86 dB. Keep `--fast-dit` opt-in.
+For real-weight comparisons, hold the decoder fixed. On [piano, drums and strings](archive/adapter-qualification.md#full-music-pipeline), tiled projections kept latent cosine above 0.9999 while waveform SNR ranged from 26.91 to 30.86 dB. Keep `--fast-dit` opt-in.
 
 Oracle: upstream `acemusic/backend/mlx/dit.py` at 7a47038 (`Tower`, `_gdn`,
 `_attention_with_query`, `_apply_refiner`, `AceMusicFlashDiT._forward` / `generate`), cross-read
@@ -193,7 +193,7 @@ ones re-render a 256-frame overlap (redo 16 by default: 240 locked frames, 16 bl
 
 ## Numerics
 
-`quench-dit --fast-dit` and `quench-music --fast-dit` opt into `projection_wide` for BF16 tower and music projections with at least 32 rows and input and output widths divisible by 64. The 64 × 64 tiles use a different summation order. Small and unaligned projections keep the standard kernel. The [real-weight comparison](adapter-qualification.md#full-music-pipeline) measures the resulting drift. Omit this flag for the reference gates.
+`quench-dit --fast-dit` and `quench-music --fast-dit` opt into `projection_wide` for BF16 tower and music projections with at least 32 rows and input and output widths divisible by 64. The 64 × 64 tiles use a different summation order. Small and unaligned projections keep the standard kernel. The [real-weight comparison](archive/adapter-qualification.md#full-music-pipeline) measures the resulting drift. Omit this flag for the reference gates.
 
 Upstream rounds to BF16 wherever MLX materializes a BF16 array. Quench matches that: biased
 linear layers round once (as `addmm`), `proj_in`'s music add is a separate BF16 add (as

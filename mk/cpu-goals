@@ -105,6 +105,7 @@ server-memory-http-test
 gguf-test
 dense-gqa-config-test
 dense-gqa-graph-test
+docs-tables-test
 docs-link-test
 version-test
 release

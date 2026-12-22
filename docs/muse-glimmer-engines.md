@@ -1,6 +1,6 @@
 # Glimmer 1.5 engine comparison and open questions
 
-December 19, 2026. The release through [#291](https://github.com/DeeStiz/quench/pull/291)
+December 19, 2026. The build at [`bca6563`](https://github.com/DeeStiz/quench/commit/bca6563328f872d13e83982843ee8436e82ee0c1)
 uses Meta's INT4 weights, BF16 activations and KV, and an optional
 DFlash-2 assistant. On the 48 GiB M5 Max, the [OpenCode setup](muse-glimmer.md#tuning-an-opencode-session)
 keeps xhigh and limits the target to five rows including the anchor.
@@ -44,8 +44,8 @@ in both directories. The summary queries differed.
 
 | Fresh session | Main IDs | First reasoning | First tool | First final text | CLI exit |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 16955a8, plain | 2,216 | 17.42 s | 26.13 s | 95.01 s | 98.59 s |
-| 2b021c6, assisted with title deferral | 1,746 | 13.79 s | 16.94 s | 40.69 s | 42.49 s |
+| 7f05f03, plain | 2,216 | 17.42 s | 26.13 s | 95.01 s | 98.59 s |
+| 789a463, assisted with title deferral | 1,746 | 13.79 s | 16.94 s | 40.69 s | 42.49 s |
 
 These times include tool execution. OpenCode started with a healthy
 isolated server. The deferred title finished after the second CLI exited.
@@ -76,7 +76,7 @@ The document-heavy session has longer contexts and lower acceptance.
 
 ## How other engines process the same model
 
-The average replay through #291 spent about 53 s waiting for
+The average replay through [#291](https://github.com/DeeStiz/quench/commit/bca6563328f872d13e83982843ee8436e82ee0c1) spent about 53 s waiting for
 first IDs across 12 requests, then 105.5 s generating the remaining
 5,077 IDs. The first interval includes all prompt processing, cache
 and setup work inside each call. It excludes opening the model.
@@ -146,7 +146,7 @@ support the projected 25–40% prefill gain on this workload.
 [oMLX’s DFlash path](https://github.com/jundot/omlx/blob/main/docs/experimental/dflash_mlx_integration.md)
 can use the draft distribution for sampled rows. This trial used the
 same target, assistant, prompt-dependent shortlist, width selector and
-five-row cap as `98b1116`. It changed only the way the proposal is
+five-row cap as `bca6563`. It changed only the way the proposal is
 chosen and accepted. The experimental path stayed out of the server.
 
 With target probabilities *p* after filtering, the usual single best
