@@ -486,10 +486,19 @@ size_t qt_run(qt_text t, size_t i, unsigned want) {
   return i;
 }
 
+// \p{N}{1,most}
+size_t qt_digits(qt_text t, size_t i, int most) {
+  size_t w;
+  for (; most && i < t.len && (qt_class_at(t, i, &w) & QT_NUMBER); --most)
+    i += w;
+  return i;
+}
+
 // The end of the pre-tokenizer match at i (pattern in tokenization_qwen4.py):
 //   (?i:'s|'t|'re|'ve|'m|'ll|'d) | [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+ | \p{N}
 //   | ?[^\s\p{L}\p{M}\p{N}]+[\r\n]* | \s*[\r\n]+ | \s+(?!\S) | \s+
-static size_t piece_end(qt_text t, size_t i, unsigned word) {
+// Other files leave \p{M} out of words or take up to three digits.
+static size_t piece_end(qt_text t, size_t i, unsigned word, int digits) {
   const uint8_t *s = t.s;
   // Contractions; (?i) lets s also match U+017F.
   if (s[i] == '\'' && i + 1 < t.len) {
@@ -515,7 +524,7 @@ static size_t piece_end(qt_text t, size_t i, unsigned word) {
   if (c0 & word)
     return qt_run(t, i, word);
   if (c0 & QT_NUMBER)
-    return i + w0;
+    return qt_digits(t, i, digits);
   //  ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*
   size_t j = i;
   if (s[j] == ' ')
@@ -664,11 +673,13 @@ static int merge(const qt_tokenizer *t, const uint8_t *p, size_t n,
 static int encode_pieces(const qt_tokenizer *t, const uint8_t *s, size_t len,
                          qt_ids *out) {
   qt_text x = {s, len};
+  int cased = t->split == QT_SPLIT_CASED || t->split == QT_SPLIT_CASED_3;
+  int digits = t->split == QT_SPLIT_LETTERS_3 || t->split == QT_SPLIT_CASED_3 ? 3 : 1;
+  unsigned word = t->split == QT_SPLIT_MARKS ? QT_LETTER | QT_MARK : QT_LETTER;
   for (size_t i = 0; i < len;) {
     size_t end = t->tekken ? qt_piece_end_tekken(x, i)
-                 : t->merges && !t->hf_nfc && !(qt_quirks(t) & QD_TOK_TIKTOKEN)
-                   ? qt_piece_end_hf(x, i, (qt_quirks(t) & QD_TOK_NEMOTRON_H) != 0)
-                   : piece_end(x, i, t->hf_nfc == QT_HF_NFC_LETTERS ? QT_LETTER : QT_LETTER | QT_MARK);
+                 : cased ? qt_piece_end_cased(x, i, t->split == QT_SPLIT_CASED_3, digits)
+                         : piece_end(x, i, word, digits);
     if (end <= i)
       end = i + 1;
     int st = t->merges ? qt_merge_hf(t, s + i, end - i, out)
@@ -684,7 +695,7 @@ static int encode_ordinary(const qt_tokenizer *t, const uint8_t *s, size_t len,
                            qt_ids *out) {
   if (qt_quirks(t) & QD_TOK_GEMMA_BPE)
     return qt_gemma_bpe(t, s, len, out);
-  if (!t->hf_nfc)
+  if (!t->nfc)
     return encode_pieces(t, s, len, out);
   size_t i = 0;
   while (i < len && s[i] < 128)
@@ -695,7 +706,7 @@ static int encode_ordinary(const qt_tokenizer *t, const uint8_t *s, size_t len,
     return -1;
 #ifndef __APPLE__
   // NFC needs CoreFoundation here; refuse non-ASCII text rather than
-  // tokenize it unnormalized. Tokenizers without hf_nfc (Qwen4) are unaffected.
+  // tokenize it unnormalized. Tokenizers without NFC (Qwen4) are unaffected.
   return -1;
 #else
   // CF interprets leading U+FEFF as a BOM even for non-external UTF-8.

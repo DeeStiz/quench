@@ -8,6 +8,7 @@ src/ple_layout.h
 tests/tokenizer_cli.c
 tests/qwen4_layout_test.c
 tests/qwen4_tokenizer_json_test.py
+tests/tokenizer_rules_test.py
 src/logit_sampler.c
 src/logit_sampler.h
 mk/sampling.mk

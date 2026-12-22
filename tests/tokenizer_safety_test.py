@@ -18,6 +18,8 @@ import sys
 import tempfile
 import unittest
 
+from qwen4_tokenizer_json_test import PRE_TOKENIZER
+
 CLI = sys.argv.pop(1)
 # Loading and encoding take well under a second. A full table never returns.
 LIMIT = 60
@@ -113,7 +115,7 @@ class Tokenizers(unittest.TestCase):
 
     def write_json(self, vocab, merges=(), added=()):
         (self.root / "tokenizer.json").write_text(json.dumps({
-            "added_tokens": list(added),
+            "added_tokens": list(added), "pre_tokenizer": PRE_TOKENIZER,
             "model": {"type": "BPE", "vocab": vocab, "merges": [" ".join(m) for m in merges]}}))
         (self.root / "config.json").write_text("{}")
 
