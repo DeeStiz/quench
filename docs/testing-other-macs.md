@@ -1,12 +1,12 @@
 # Test Quench on another Mac
 
-Quench has only run on one Mac, an M5 Max with 48 GB. M1 to M4 have everything it needs [on paper](hardware.md), and M6 should work too, but nobody has tried. If you have one of these Macs, a test takes about 15 minutes.
+Quench has only run on one Mac, an M5 Max with 48 GB. M1 to M4 have everything it needs [on paper](hardware.md), and M6 should work too, but nobody has tried. If you have one of these Macs, a test takes about 15 minutes. Every run so far was also on macOS 27, so a report from macOS 26 helps whatever the chip.
 
 You need macOS 26.2 or newer and at least 8 GB of memory.
 
 ## Run the test
 
-**1. Install Quench** 0.2.0 or newer, or [build it from source](../README.md). If you build it, write `build/quench` for `quench` below.
+**1. Install Quench** 0.2.0 or newer, or build it from source. The [README](../README.md) has the commands. If you build it, write `build/quench` for `quench` below.
 
 **2. Download a model** that fits your Mac:
 
