@@ -50,7 +50,7 @@ The reply goes to stdout and everything else to stderr. Set `QUENCH_API_KEY` if 
 ## Measure a model
 
 ```sh
-build/quench bench Qwen3.5-4B-4bit
+quench bench Qwen3.5-4B-4bit
 ```
 
 `bench` runs the model on prompts of 512, 2,048, 8,192 and 32,768 tokens, three times each, and prints a report to paste into an issue.

@@ -22,7 +22,9 @@ Update if you run `quench-server`, or load models from people you do not know.
 
 - **`quench list`, `run` and `serve`.** `list` shows the chat models you have and whether each fits your Mac. `run MODEL "question"` answers in the terminal, or starts a chat when you leave out the question. `serve MODEL` starts the server with a matching draft model and a context that fits. Every program answers `--help`. See the [command guide](docs/commands.md). ([#21](https://github.com/DeeStiz/quench/pull/21))
 - **Homebrew.** `brew install deestiz/tap/quench` installs the command line, the chat server and their Metal library. It does not need Xcode.
+- **`quench bench MODEL`** measures how fast a model runs on your Mac, checks its output and prints a report to paste into an issue. It sends nothing anywhere. See the [command guide](docs/commands.md#measure-a-model). ([#35](https://github.com/DeeStiz/quench/pull/35))
 - **LFM3-VL 2B**, in 4-bit or BF16, with images, tools, thinking and a DFlash2 draft model. See the [LFM3 guide](docs/lfm3.md). ([#23](https://github.com/DeeStiz/quench/pull/23))
+- **MLX versions of Muse Glimmer 1.5** with 4, 5, 6 or 8 bits run, for text. Before, only Meta's INT4 file did. ([#36](https://github.com/DeeStiz/quench/pull/36))
 - **Prompts that survive a restart.** `--early-prefix-mark --park-dir DIR --park-disk-gib 20` [saves the start of long prompts on disk](docs/server.md#keep-the-prompt-cache-across-restarts), unencrypted, so a restarted server does not process them again. It works for Qwen4, Qwen3.5, Gemma 4, Nemotron-H, Inkling and NemoChonk. ([#4](https://github.com/DeeStiz/quench/pull/4))
 - **Taking turns.** With `--preempt`, a long reply pauses while the server answers another client on the same model, then continues with the same output. ([#7](https://github.com/DeeStiz/quench/pull/7), [#10](https://github.com/DeeStiz/quench/pull/10))
 - **Faster rewrites.** `--bulk-copy` checks long repeated passages 64 or 128 tokens at a time on Qwen4 with DFlash2. Repeating a file with one function renamed went from 289 to 792 tokens/s. It is off by default because a near tie can pick a different token. ([#20](https://github.com/DeeStiz/quench/pull/20))
@@ -51,10 +53,13 @@ Qwen4 with DFlash2 writes 4.5% faster on average over 16 prompts. The two prompt
 - LFM3, Muse Glimmer, Gemma 4, Nemotron-H and Qwen3.5 now apply a `repetition_penalty` that a client sends. Earlier versions ignored it. A value below 1 returns error 400.
 - On an M5, Qwen3.5 and Qwen3.8 read prompts with a faster method that rounds differently. When two tokens are almost equally likely, a continued conversation can choose differently from a new one. `QUENCH_QWEN35_PREFILL=rows` brings back the old method.
 - A fixed seed can give a different reply than in 0.1.1 on Qwen4 with DFlash2 and on Muse Glimmer. On Glimmer, `--dflash-max-rows 5` matches plain decoding exactly.
+- LFM3 and Inkling-2 split a few words into tokens differently, because the rules now come from the model's own `tokenizer.json`. A file with rules that Quench does not know is refused. ([#43](https://github.com/DeeStiz/quench/pull/43))
+- A `response_format` that asks for JSON, and a `tool_choice` that forces a tool, return error 400. Earlier versions ignored them. A `top_p` of 0 now means greedy. ([#40](https://github.com/DeeStiz/quench/pull/40))
 - After a wrong option, `quench-server` and `quench-generate` point to `--help` instead of printing every option.
 
 ### Fixed
 
+- The server transcribes recordings of up to two minutes. Those over 30 seconds used to fail. This needs a build from source. ([#34](https://github.com/DeeStiz/quench/pull/34))
 - The programs find each other and `stages.metallib` when you start them by name from `PATH` or through a link, which is how Homebrew installs them.
 - The shader library is now marked for macOS 26.2 and later. Earlier ones were marked for macOS 27.3, so an older macOS may refuse them. ([#33](https://github.com/DeeStiz/quench/pull/33))
 - `quench check` works out Qwen4's memory from the graph it will run instead of an estimate. ([#8](https://github.com/DeeStiz/quench/pull/8))
