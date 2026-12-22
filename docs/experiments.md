@@ -214,7 +214,18 @@ Two public fine-tunes of the RadixArk DFlash2 draft load without code changes, s
 | Chat | 157.0 | 150.7 (−4.0%) | 154.8 (−1.4%) | 2.37 / 2.41 / 2.39 |
 | All | 168.9 | 167.2 (−1.0%) | 176.8 (+4.7%) | 2.72 / 2.87 / 2.92 |
 
-Rates pool IDs over the median decode time of each prompt, so long replies weigh most. In the coding sessions three replies of 29–146 IDs gained 21–32% with r12, while a 448-ID explanation lost 1.5%. On code and chat the fine-tunes accept about as many drafts but propose more of them, so their blocks are wider for the same yield. Sampled requests and prompts above 21,895 IDs were not compared. r12 is the better candidate for agent work. The default is unchanged.
+Rates pool IDs over the median decode time of each prompt, so long replies weigh most. In the coding sessions three replies of 29–146 IDs gained 21–32% with r12, while a 448-ID explanation lost 1.5%. On code and chat the fine-tunes accept about as many drafts but propose more of them, so their blocks are wider for the same yield. Prompts above 21,895 IDs were not compared. r12 is the better candidate for agent work.
+
+A server comparison added sampled requests. Eight fresh `quench-server` processes ran in the order RadixArk, r12, r12, RadixArk, r12, RadixArk, RadixArk, r12, alone on the GPU, with BF16 KV, 2,048-row chunks and a 131,072-ID capacity. Each sent the same 32 streamed requests: eight prompts, each once greedy and three times at temperature 0.6 (top-p 0.95, top-k 20), up to 300 IDs. The Mac cooled for 81–137 s before each process until its thermal pressure level read 0. It read 0 again after six of them and 1 after two r12 runs. Resident memory was 5.3–6.0 GiB, swap in use 6,955–6,979 MiB and one-minute load 2.4–4.6. Rates pool IDs within a process, then take the median of four.
+
+| Prompts | Greedy IDs/s | Change | Temperature 0.6 IDs/s | Change |
+| --- | ---: | ---: | ---: | ---: |
+| Tool calls (3) | 160 → 327 | +105.0% | 149 → 324 | +117.3% |
+| Coding session, 7,271 prompt IDs (1) | 162 → 205 | +26.5% | 162 → 202 | +24.5% |
+| Code (2) | 227 → 217 | −4.5% | 228 → 218 | −4.7% |
+| Chat (2) | 166 → 164 | −1.1% | 155 → 152 | −1.8% |
+
+Every greedy reply matched across drafts. Sampled replies repeated exactly between processes with the same draft and seed, but only 8 of 24 matched across drafts, so changing the draft changes what a seed returns. An earlier four-process run without cooling slowed by up to 23% on code between two RadixArk runs and was discarded. Pass r12 with `--dflash` to use it.
 
 We also compared the RadixArk draft with its published greedy tokens per step, at eight rows without copied drafts, on 12 prompts of our own. Counted up to the end of each reply, the oQ4 target gave 5.76 on math, 4.55 on code and 2.10 on chat, and a 4-bit build of the base model gave 6.02, 4.46 and 2.26. The card reports 5.80 (GSM8K), 4.93 (HumanEval) and 3.01 (MT-Bench) on full datasets. This does not suggest a fault in the draft path, but three chat prompts are too few to explain that gap.
 
