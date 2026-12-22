@@ -297,6 +297,7 @@ tests/turn_state_test.c
 mk/turn_state.mk
 src/cli.c
 src/cli.h
+src/server_favicon.h
 src/server_help.c
 src/server_main.c
 src/server_cli.c
