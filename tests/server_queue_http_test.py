@@ -23,8 +23,7 @@ from pathlib import Path
 SPLIT = (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}|"
          r" ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+")
 STREAM_HEAD = (b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
-               b"Cache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\n"
-               b"Connection: close\r\n\r\n")
+               b"Cache-Control: no-cache\r\nConnection: close\r\n\r\n")
 failures = 0
 overhead = 0  # prompt IDs around the user's text, measured on the first reply
 

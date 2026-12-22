@@ -336,7 +336,7 @@ static int speech_stream_cb(const int16_t *pcm, size_t samples, uint32_t rate,
   if (!samples)
     return 0;
   if (!st->headers_sent) {
-    char head[512];
+    char head[1024];
     int n = snprintf(
         head, sizeof head,
         "HTTP/1.1 200 OK\r\n"
@@ -346,9 +346,8 @@ static int speech_stream_cb(const int16_t *pcm, size_t samples, uint32_t rate,
         "X-Sample-Rate: %u\r\n"
         "X-Audio-Channels: 1\r\n"
         "X-Audio-Format: s16le\r\n"
-        "Access-Control-Allow-Origin: *\r\n"
-        "Connection: close\r\n\r\n",
-        st->as_pcm ? "audio/pcm" : "audio/wav", rate);
+        "%sConnection: close\r\n\r\n",
+        st->as_pcm ? "audio/pcm" : "audio/wav", rate, st->c->cors);
     if (n <= 0 || n >= (int)sizeof head || send_all(st->c, head, (size_t)n))
       return -1;
     st->headers_sent = 1;
