@@ -472,6 +472,20 @@ These rows all start from one reading of the story, and Supertonic speaks it a l
 
 On the 500-ID prompt the top ID stays the same but gets 71% instead of 33%. Of 353 draws, 7 differ at 6 rows and 8 at 16, within the test's limit of 5%. The cause is open. An FP32 pass over these turns is under way, to show which side is right.
 
+## December 22, 2026: NemoChonk copies a ledger wrongly
+
+`quench bench` gives a model the start of a copy, so the right reply is known. NemoChonk's was wrong at two of three lengths. The same prompts went through the CPU reference (`tools/nemochonk_reference.py`), with the converted weights and with Mistral's release. All sides read the same tokens up to the engine's first mistake.
+
+| Prompt, reply token | Engine: its choice, right token | Reference, converted weights | Reference, Mistral's release |
+| --- | --- | --- | --- |
+| 512, 33rd | 21.5, below 11.25 | same wrong token: 19.3, 8.5 | same wrong token: 18.2, 4.7 |
+| 2,048, 54th | 16.9, 11.4 | right token: 16.6, 18.2 | right token: 3.7, 28.7 |
+| 2,048, 49th, right on all sides | five leading scores | within 0.8 | not comparable |
+
+- **512 tokens:** the model does this, not the engine or the conversion. Given the right reply so far at each step, the reference picks 121 of 128 tokens correctly with the converted weights and 118 with the release. The reference is Quench's own reading of the architecture, so an error in that reading would show on both sides.
+- **2,048 tokens:** the engine is probably at fault. It puts the wrong token 5.5 above the right one, and the reference puts it 1.6 below. The [engine gates](nemochonk.md#logit-gates-against-the-oracle) allow 0.25 and 1.5. The converted weights make this token less certain than the release does, so a small error is enough to turn it.
+- **Ruled out:** the kernels chosen for the M5 (with the defaults of an M3 or M4 it goes wrong at the same tokens), prompt steps of 8 and 64, and decode against prefill, which agree. The cause is [open work](current-status.md#models-and-features).
+
 ## December 21, 2026: ideas from Strata 0.2.37
 
 [Strata 0.2.37](https://github.com/Niko1221/Strata/releases/tag/v0.2.37) (MIT) reworked its Qwen4 engine. No code was taken from it.
