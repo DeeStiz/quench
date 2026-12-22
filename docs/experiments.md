@@ -276,6 +276,19 @@ At the first rejected proposal, the target's ID was the draft's second choice 33
 | Exact codes with per-group scaling in the tile | 88 ms for all projections against 45 for the half tile. | Dropped. |
 | Attention split counts as powers of two, as in LFM3 | Only the first 4,096 positions can change, because the count is fixed after that. Three recordings starting at 1,636–2,550 positions, replayed twice per process in two alternating passes against `da2c9cb`, first replay: essay 40.2 → 39.4 IDs/s, rewrite 98.6 → 97.4, tool call 143.3 → 134.8. The unchanged build's second replay in a process was only about 1% faster than its first, so new saved graphs cost little next to Glimmer's longer steps. | Dropped. |
 
+## December 22, 2026: 8-bit prompt inputs for Muse Glimmer
+
+[8-bit prompts](int8-prefill.md) round the inputs of the attention and feedforward projections while a prompt is read. Kernel times are medians of seven alternating rounds at 2,048 rows on the 48 GiB M5 Max, for the 6,656 → 19,968 and 19,968 → 6,656 matrices. Rounds vary by 20–30%, so only large differences count. Accuracy is against FP32 on the CPU over 512 positions of a document, where BF16 has a mean KL of 0.0002.
+
+| Idea | Result | Decision |
+| --- | --- | --- |
+| One rounding step per 256 inputs instead of one per token | The [pilot](muse-glimmer-engines.md#int8-prefill-quality) and the checkpoint's own recipe use one step per token: mean KL 0.0207, 41 of 512 top choices changed. A step per block gives 0.0023 and 13. The rounding moves an input vector by 1–2% instead of 4–9%. The best kernel with block steps was also the fastest one tried. | Kept. |
+| Weight codes unpacked to bytes in threadgroup memory, signed 8-bit products in 64 × 64 tiles | 10.7 → 5.6 ms and 13.3 → 8.4 ms. Packing the inputs adds 0.05 and 0.25 ms. The products alone, without scales, take 6.0 and 6.4 ms, so the unpacking and scaling cost little. | Kept. |
+| Packed 4-bit weights read in place by the matrix units | 8.3 and 9.0 ms with signed inputs, 8.3–8.8 and 9.2–9.5 ms with unsigned inputs and weights. | Dropped. |
+| One SIMD group per tile, or 64 × 128 tiles | 14.2 and 15.3 ms. | Dropped. |
+| One kernel for gate, up and SwiGLU, as the BF16 path has | 17.4 ms at best, against 21.4 ms for the BF16 kernel. Two tiles of weights do not fit beside each other as well as one. | Two separate products. The second multiplies into the gate's output in place, so it needs no buffer. |
+| 8-bit inputs for the DFlash-2 assistant | Its context projection is 33,280 inputs wide, past the buffer sized for the target, and it reads few rows. A graph test caught it before any run. | The assistant stays in BF16. |
+
 ## December 22, 2026: LFM3-VL and its DFlash2 draft
 
 Tokens per second are over the same [16 prompts](lfm3.md#speed), greedy then sampled, on the 48 GiB M5 Max. Plain decoding ran at 255–267 on the 4-bit model and 127–128 on BF16. Runs in different GPU sessions vary by about 10%, so compare within a row.
