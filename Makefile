@@ -272,8 +272,9 @@ test: build/quench build/stdbit_test build/hardware_test build/bind_layout_test 
 	$(PYTHON) tests/server_plan_test.py build/server_plan_cli
 	$(PYTHON) tests/tool_timing_test.py
 
-# Override METALC when the optional Metal component is mounted outside xcrun's path.
-METALC ?= xcrun -sdk macosx metal
+# Without -sdk: with it, xcrun can pick Xcode's placeholder, which reports a missing Metal
+# Toolchain even when that is installed. Override METALC to use another compiler.
+METALC ?= xcrun metal
 MACOS_SDK = $(shell xcrun -sdk macosx --show-sdk-path)
 # Links shaders for macOS $(1). Without a version the linker marks the library as
 # needing this Mac's own macOS, and an older one may refuse to load it.
