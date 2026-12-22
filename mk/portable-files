@@ -176,6 +176,11 @@ src/park_store.c
 src/park_store.h
 tests/park_store_test.c
 mk/park_store.mk
+# Per-matrix MLX affine formats and their kernel table.
+src/affine_format.c
+src/affine_format.h
+tests/affine_format_test.c
+mk/affine.mk
 # Muse Glimmer 1.5: config parser, graph builder, memory plan, chat and tests.
 src/muse_glimmer_config.c
 src/muse_glimmer_config.h

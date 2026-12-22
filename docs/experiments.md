@@ -355,6 +355,34 @@ These rows all start from one reading of the story, and Supertonic speaks it a l
 
 **Not compared: the whole recording in one pass.** The trial raised the recognizer's limits to 2,048 rows, 1,024 tokens and 120 s, but the audio features have a 30 s limit of their own (`FISH_MAX_SECONDS`), so it was refused before decoding. One pass would also copy a longer attention cache for every token.
 
+## December 22, 2026: MLX files for Muse Glimmer
+
+[`mlx-community/Muse-Glimmer-1.5-30B-oQ4e`](https://huggingface.co/mlx-community/Muse-Glimmer-1.5-30B-oQ4e/tree/a1db109ecb5c61a0d95db69aa093311d5c7a0165) on the 48 GiB M5 Max. Its text model has 315 matrices at 4 bits, 98 at 5 and 5 at 6.
+
+- **Accuracy.** Four prompts of 153 to 2,727 IDs, scored against an FP32 pass on the CPU over the first 32 IDs of each reply: mean KL 0.00025, against 0.00024 for mlx-lm 0.32.3.dev8 on the same file. Both chose FP32's top ID at 127 of 128 positions. Prefill chunks of 256 and 2,048 gave the same bytes.
+- **Greedy replies of 256 IDs.** Two of the four equal mlx-lm's. The others part at IDs 49 and 55, where FP32 prefers mlx-lm's ID by 0.18 and 0.07.
+- **Drafting with Meta's INT4 assistant.** Over 22 turns, row limits of 2, 4 and 5 reproduced plain IDs and logits. At 6 and 16 the final scores were at most 0.016 and 0.018 (KL) from plain decoding, and 12 and 13 of 353 draws differed.
+- **Speed.** That test decoded at 27.5 IDs/s without a draft and 55.7 at 16 rows. The INT4 file ran it at 24.9 to 27.5 and 54.5 in separate sessions, so the two are about equal.
+
+| Idea | Result | Decision |
+| --- | --- | --- |
+| Existing affine kernels, with 5 and 6-bit codes and F16 scales added | Against exact products, 1 to 16 rows are as close as rounding the result to BF16 allows. The kernels for more rows round the weights to BF16 first, for 1.39 to 1.48 times that error. A row gets the same bytes in batches of 1 to 5. | Row kernels up to 5 rows, `affine_short_nax_fast` up to 16, staged tiles above. |
+| Gate and up projection in one pass with the existing `_glu` kernels | Their BF16 sigmoid raises the error of `silu(gate) * up` on random inputs, from 0.00237 to 0.00326 with small gates (standard deviation 0.5) and from 0.00235 to 0.00261 at 2. | New `_swiglu` kernels with an FP32 sigmoid. They need gate and up in the same format. |
+| Overflow in `affine_short_nax_fast`, which multiplies raw codes in relaxed precision | None. With one input of 10,000 and code sums up to 2.5 million, the error stays at BF16 rounding for 4 to 8 bits. The largest input times code in this file was 9,238. | Kept as it is. |
+| Groups of 128, as in `Uncensored-QAD-Q4-MLX` | The kernels pass the same tests at 128. No such file has been run. | Refused for now. |
+| [Shorter vocabulary](muse-glimmer.md#native-dflash-2) for the assistant | It gathers rows of a packed head. | Off for MLX files. Its cost was not measured. |
+
+**Meta's INT4 file exceeds the draft test's limit from 6 rows.** `tests/muse_glimmer_draft_gpu.py` read each BF16 score with its bytes swapped, so its limit for wide blocks (KL 0.03 from plain decoding) never applied. Read correctly, the MLX file passes and the INT4 file does not. `main` runs the same operations with the same kernels on that file, so MLX support did not cause this.
+
+| Turns of the test, INT4 file | Up to 5 rows | 6 rows | 16 rows |
+| --- | --- | --- | --- |
+| 500-ID prompt, 4 IDs | same as plain | KL 0.367 | KL 0.367 |
+| 2,041-ID prompt, 5 IDs | same as plain | last ID differs | last ID differs |
+| 2,041-ID prompt, 39 IDs | same as plain | KL 0.031 | KL 0.014 |
+| The other 19 | same as plain | KL 0.013 or less | KL 0.013 or less |
+
+On the 500-ID prompt the top ID stays the same but gets 71% instead of 33%. Of 353 draws, 7 differ at 6 rows and 8 at 16, within the test's limit of 5%. The cause is open. An FP32 pass over these turns is under way, to show which side is right.
+
 ## December 21, 2026: ideas from Strata 0.2.37
 
 [Strata 0.2.37](https://github.com/Niko1221/Strata/releases/tag/v0.2.37) (MIT) reworked its Qwen4 engine. No code was taken from it.

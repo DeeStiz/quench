@@ -29,10 +29,10 @@ Inspection of top-level `config.json` quantization blocks confirmed that recent 
 | `mlx-community/Muse-Glimmer-1.5-30B-oQ4e` | `muse_glimmer` | affine 4-bit g64 | 103 overrides (e.g., `lm_head` 6-bit, `embed_tokens`/selected `o_proj`/`down_proj` 5-bit g64 affine) |
 | `mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp` | `mistral_large5` | affine 4-bit g64 | 275 overrides (selected `o_proj`, `w1`/`w2`, indexer and routed experts 8-bit g64 affine) |
 
-Required changes before enabling mixed affine:
-- Replace single `(bits, group_size)` scalars in per-adapter config structs with per-tensor bit-width derived from `quantization.<module>` (validated against `.weight` shape `in_dim / (32 / bits)` and `.scales`/`.biases` shape `in_dim / group_size`).
-- Reuse existing 4/5/6/8-bit affine dispatch paths where kernels exist (add 5/6-bit packed affine matvec/matmul kernels only where missing; verify precision against `mlx_lm`).
-- Keep `src/muse_glimmer_config.c` rejecting non-`fractional_q4` checkpoints until a dedicated MLX-affine Glimmer binder/kernel path passes GPU parity.
+Muse Glimmer [runs these files](muse-glimmer.md#mlx-affine-checkpoints) since December 22, 2026. To add them to another adapter:
+- Keep one `qd_affine` record per matrix instead of a single `(bits, group_size)` pair. `qd_affine_parse` in [`src/affine_format.h`](../src/affine_format.h) reads `quantization.<module>`, and `qd_affine_words` and `qd_affine_groups` give the shapes to check the tensors against.
+- Take the dispatch from `qd_affine_project`. It covers 4, 5, 6 and 8 bits in groups of 64 with BF16 or F16 scales. Groups of 32 and 128 and 3-bit codes are still refused.
+- Check logits against FP32 and greedy IDs against `mlx_lm`, as [`tests/muse_glimmer_oracle.py`](../tests/muse_glimmer_oracle.py) does.
 
 ### Dense GQA (`qwen3` and `llama`)
 
@@ -142,7 +142,7 @@ The `dense_gqa` files are absorbed and their tests kept. Nothing else uses them.
 
 A family's description gives its config keys, defaults, tensor names and the settings it refuses. When a model opens, this becomes a list of layers. Each layer states its attention (full or sliding), head counts, norms, biases and RoPE table, and its feed-forward (dense or experts, with an activation).
 
-Weight formats come from `src/affine_format.h`, a module in the unmerged work on MLX files. It knows no model family and reads 4, 5, 6 and 8-bit weights in groups of 64, mixed within one file, with BF16 or F16 scales. The decoder uses it instead of adding another format reader.
+Weight formats come from [`src/affine_format.h`](../src/affine_format.h). It knows no model family and reads 4, 5, 6 and 8-bit weights in groups of 64, mixed within one file, with BF16 or F16 scales. The decoder uses it instead of adding another format reader.
 
 An unsupported setting that would change the output is refused by name.
 
