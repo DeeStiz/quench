@@ -12,9 +12,9 @@
 
 enum { MAX_BATCH = 32, MAX_INPUT_BYTES = 32768, MAX_BODY_BYTES = 262144 };
 
-int qe_lane_open(qe_lane *lane, const char *library, const char *argv0,
+int qe_lane_open(qe_lane *lane, const char *library, const char *program,
                  const char *model, char *error, size_t capacity) {
-  void *h = qm_dlopen_sibling(library, argv0, "quench_embed_lane.dylib",
+  void *h = qm_dlopen_sibling(library, program, "quench_embed_lane.dylib",
                               "build/quench_embed_lane.dylib", error, capacity);
   if (!h)
     return -1;
