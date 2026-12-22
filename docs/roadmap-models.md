@@ -142,7 +142,7 @@ The `dense_gqa` files are absorbed and their tests kept. Nothing else uses them.
 
 A family's description gives its config keys, defaults, tensor names and the settings it refuses. When a model opens, this becomes a list of layers. Each layer states its attention (full or sliding), head counts, norms, biases and RoPE table, and its feed-forward (dense or experts, with an activation).
 
-Weight formats come from `src/affine_format.h`, a module in the unmerged work on MLX files. It knows no model family and reads 4, 5, 6 and 8-bit weights in groups of 64, mixed within one file, with BF16 or F16 scales. The decoder uses it instead of adding another format reader.
+Weight formats come from [`src/affine_format.h`](../src/affine_format.h). It knows no model family and reads 4, 5, 6 and 8-bit weights in groups of 64, mixed within one file, with BF16 or F16 scales. The decoder uses it instead of adding another format reader.
 
 An unsupported setting that would change the output is refused by name.
 
