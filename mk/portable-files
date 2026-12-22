@@ -295,6 +295,14 @@ src/turn_state.c
 src/turn_state.h
 tests/turn_state_test.c
 mk/turn_state.mk
+src/speech_split.h
+src/voice_engine.c
+src/fish_voice.h
+src/qwen3_tts_lane.h
+src/qwen_asr.h
+tests/speech_split_test.c
+tests/voice_asr_test.c
+mk/speech_split.mk
 src/cli.c
 src/cli.h
 src/server_favicon.h
