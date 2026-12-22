@@ -49,7 +49,8 @@ This is the only list of open work. When an item ships or is dropped, delete it 
 - **Speech voices.** Use Qwen3-TTS in live chat, which `quench-speech --listen` [can't do yet](speech.md#choose-a-voice). Let the server register more than two speech models (`MAX_VOICE_MODELS`), so that Supertonic 2 and the Base and CustomVoice versions of Qwen3-TTS are available together.
 - **ONNX Runtime outside Homebrew.** Link `build/quench-speech` with the library path that the voice library already gets (`ORT_RPATH` in `mk/speech.mk`). Homebrew's copy is found without it.
 - **ACE-Music.** Compare longer tracks on the [real weights](ace-music.md#validation-levels) with upstream, and listen for what each optional precision mode changes.
-- **New formats and families.** Dense GQA (`qwen3`, `llama`), mixed-bit MLX affine and GGUF conversion come first, then `gpt_oss` 20B and Laya. The [specifications](roadmap-models.md) list what each one needs.
+- **New formats and families.** Dense GQA (`qwen3`, `llama`), mixed-bit MLX affine and GGUF conversion come first, then `gpt_oss` 20B and Laya. The [specifications](roadmap-models.md) list what each one needs. The language models among them will share [one decoder](roadmap-models.md#shared-decoder-for-standard-language-models). That plan covers more families and sets the order of work.
+- **Tokenizer rules.** Take the split rules and `ignore_merges` from the tokenizer file, and refuse unknown rules. LFM3 and Inkling-2 get a few tokens [wrong today](roadmap-models.md#tokenizers).
 - **Import from the Hub.** Inspect a checkpoint before downloading it, quote its disk and memory cost, and convert weights that can't be used as they are ([plan](runtime.md#import-and-planning-goals)).
 
 ### Speed
