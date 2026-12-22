@@ -343,6 +343,34 @@ Nobody has run Quench on these chips yet. These results are from the 48 GiB M5 M
 | Pick Gemma 4's greedy token before the logit cap | Near its limit of 30 the BF16 cap gives one value to raw logits from 87.5 to 103.5, so a tie would go to the smallest ID. Leaving the cap out did not change a wrong copy on the 26B-A4B or the 12B: the logits there were far below the limit, and mlx-lm went wrong at the same tokens. | Not changed. |
 | `xcrun metal` in place of `xcrun -sdk macosx metal` | On this Mac the second reports a missing Metal Toolchain although it is installed. The first finds it. | Changed, so a build from source works without `METALC`. |
 
+## December 22, 2026: split rules from the tokenizer file
+
+A byte-level `tokenizer.json` without NFC used to get the o200k split rules, or Nemotron-H's, whatever the file said. Quench now reads the pattern and `ignore_merges` from the file. It has code for the five patterns that the installed checkpoints use and refuses any other.
+
+| Tokenizer | Before | Now |
+| --- | --- | --- |
+| LFM3 | 38 of 5,327 lines had wrong tokens. `JavaScript` became two. | 0 of 7,965 |
+| Inkling-2 | 2 of 5,363 lines, because `ignore_merges` was ignored | 0 of 7,997 |
+| The 21 other installed `tokenizer.json` files | Not measured again | 0 of about 8,000 each |
+
+The reference is Hugging Face `tokenizers`. "Before" used lines of this repository. "Now" adds random strings of accents, digits, blanks and CJK text. `make tokenizer-reference-test` repeats it on the Mac.
+
+## December 22, 2026: speech recognition for clips over 30 s
+
+The server accepted recordings up to 120 s, but Qwen3-ASR takes 30 s, so anything in between failed. It now [cuts them at pauses](speech.md#how-long-recordings-are-transcribed). Supertonic 2 spoke a 215-word story, and the voice library built from this change transcribed it on the 48 GiB M5 Max CPU. Each clip ran once in its own process, the story twice with the same text.
+
+| Recording | Wrong words | Time | Peak memory |
+| --- | --- | ---: | ---: |
+| Story, 79.2 s | none | 7.8 and 8.6 s | 4.2 GiB |
+| Every pause cut to 30 ms, 58.7 s | none (one "grey" for "gray") | 7.3 s | 4.2 GiB |
+| Noise 20 dB below the speech, 79.2 s | none (one "harbour" for "harbor") | 8.0 s | 3.9 GiB |
+| Story and the start of a repeat, 119.5 s | one "of" too many, and one "harbour" | 11.4 s | 3.9 GiB |
+| Digital silence, 40 s | "The. The.", one made-up word for each part | 1.7 s | 1.6 GiB |
+
+The library from before the change refused the 79.2 s story. This is one synthetic voice reading clear sentences, so it says nothing about accents, several speakers or real rooms.
+
+**Not compared: the whole recording in one pass.** The trial raised the recognizer's limits to 2,048 rows, 1,024 tokens and 120 s, but the audio features have a 30 s limit of their own (`FISH_MAX_SECONDS`), so it was refused before decoding. One pass would also copy a longer attention cache for every token.
+
 ## December 21, 2026: ideas from Strata 0.2.37
 
 [Strata 0.2.37](https://github.com/Niko1221/Strata/releases/tag/v0.2.37) (MIT) reworked its Qwen4 engine. No code was taken from it.

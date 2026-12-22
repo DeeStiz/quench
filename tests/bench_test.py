@@ -55,11 +55,36 @@ for n in range(int(args[args.index("--repeat") + 1])):
     print(json.dumps({"generated_ids": reply, "prompt_ids": len(prompt), "chunk": min(step, len(prompt)),
                       "kv_cache": "bf16", "first_id_s": len(prompt) / speed * (1 + n / 10),
                       "decode_tokens_s": 50.0 + n, "metal_allocated_bytes": 3 << 30,
-                      "peak_process_bytes": 1 << 30, "thermal": [0, n], "shader_library": library}), flush=True)
+                      "peak_process_bytes": 1 << 30, "thermal": [int(mode == "warm"), n], "shader_library": library}), flush=True)
 ''' % sys.executable
 
 
 SPECIAL = {260: "<|im_start|>", 261: "<think>", 262: "</think>", 263: "<|endoftext|>"}
+
+
+# Gemma 4's control tokens where src/tokenizer_hf.c expects them.
+GEMMA = {1: "<eos>", 2: "<bos>", 46: "<|tool>", 47: "<tool|>", 48: "<|tool_call>", 49: "<tool_call|>",
+         50: "<|tool_response>", 51: "<tool_response|>", 52: '<|"|>', 98: "<|think|>", 100: "<|channel>",
+         101: "<channel|>", 105: "<|turn>", 106: "<turn|>", 255999: "<|image>", 256000: "<|audio>",
+         258880: "<|image|>", 258881: "<|audio|>", 258882: "<image|>", 258883: "<audio|>", 258884: "<|video|>"}
+
+
+def write_gemma(folder):
+    """A Gemma 4 tokenizer of single characters. The loader checks the size of
+    the real one, so unused entries and merges fill it up."""
+    names = {**GEMMA, **{300 + i: f"<0x{i:02X}>" for i in range(256)},
+             **{600 + i: c for i, c in enumerate("\n\u2581" + "".join(map(chr, range(33, 127))))}}
+    folder.mkdir(parents=True)
+    (folder / "tokenizer.json").write_text(json.dumps({
+        "added_tokens": [{"id": i, "content": name, "special": True} for i, name in GEMMA.items()],
+        "normalizer": {"type": "Replace", "pattern": {"String": " "}, "content": "\u2581"},
+        "pre_tokenizer": {"type": "Split", "pattern": {"String": " "}, "behavior": "MergedWithPrevious",
+                          "invert": False},
+        "model": {"type": "BPE", "byte_fallback": True, "merges": [["~", "~"]] * 514906,
+                  "vocab": {names.get(i, f"<unused{i}>"): i for i in range(262144)}}}))
+    (folder / "config.json").write_text(json.dumps(
+        {"model_type": "gemma4_unified", "text_config": {"model_type": "gemma4_unified_text"}}))
+    return {i: name.replace("\u2581", " ") for i, name in names.items()}
 
 
 class BenchTests(unittest.TestCase):
@@ -135,6 +160,15 @@ class BenchTests(unittest.TestCase):
             self.assertGreaterEqual(len(answer), 40)
             self.assertGreaterEqual(len(source) - len(answer), 128)
 
+    def test_prompt_opens_the_reply_as_the_model_does(self):
+        # A finished Gemma answer drops the empty thought block that a reply starts with.
+        names = write_gemma(self.models / "publisher/gemma")
+        self.bench("publisher/gemma", "--lengths", "700", "--rounds", "1")
+        text = "".join(names[i] for i in self.calls()[0]["prompt"])
+        user, answer = text.split("<turn|>\n<|turn>model\n<|channel>thought\n<channel|>")
+        self.assertTrue(user.endswith(" again, exactly as above."), user[-80:])
+        self.assertRegex(answer, r"^\d+\. On \d+ ")
+
     def test_json(self):
         library = self.root / "metal41/stages.metallib"
         library.parent.mkdir()
@@ -155,11 +189,17 @@ class BenchTests(unittest.TestCase):
         self.assertEqual(self.calls()[0]["args"][8:],
                          ["--kv-cache", "bf16", "--metallib", str(library), "--chunk", "256"])
 
+    def test_warm_mac(self):
+        hint = "The Mac was already warm"
+        self.assertIn(hint, self.bench("publisher/tiny", "--lengths", "512", mode="warm").stderr)
+        self.assertNotIn(hint, self.bench("publisher/tiny", "--lengths", "512").stderr)
+
     def test_switches(self):
         env = dict(QUENCH_QWEN35_PREFILL="matrix", QUENCH_API_KEY="key-1234", QUENCH_COREAI_CACHE="/x/cache")
         args = ("publisher/tiny", "--lengths", "512", "--rounds", "1")
         text = self.bench(*args, **env).stdout
-        self.assertIn("replies, median of 1 round, QUENCH_QWEN35_PREFILL=matrix\n", text)
+        self.assertIn("replies, 1 round, QUENCH_QWEN35_PREFILL=matrix\n", text)
+        self.assertNotIn("Rounds differ", text)
         report = self.bench(*args, "--json", **env).stdout
         self.assertEqual(json.loads(report)["settings"]["switches"], {"QUENCH_QWEN35_PREFILL": "matrix"})
         for hidden in ("key-1234", "cache"):

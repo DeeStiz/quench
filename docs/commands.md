@@ -57,6 +57,28 @@ build/quench bench Qwen3.5-4B-4bit
 
 Each prompt is a made-up ledger, a request to write its last entries again and the start of that answer. The model only has to finish it, so the right reply is known for any model. `wrong from token N` means this Mac did not produce it. Replies are 128 tokens, always the most likely token, with no draft model, so `quench serve` with a draft can be faster. First-token time covers the whole prompt. GPU memory includes the model file.
 
+This report is from the 48 GB M5 Max on December 22, 2026. The Mac was warm and in use, which probably explains why the rounds differ so much:
+
+```text
+Quench 0.1.1 (d7351a5bc1b4) bench report
+Mac: Apple M5 Max, 40 GPU cores, GPU family 10, 48 GiB memory, macOS 27.3 (26C62)
+Model: mlx-community/Qwen3.5-4B-4bit (Qwen3.5, 4-bit, 3.1 GB), fingerprint 64ac27772a3f
+Shaders: Metal 4.0 library, SHA-256 346958cffed6
+Settings: BF16 context, no draft model, 128-token replies, median of 3 rounds
+
+  Prompt  First token  Prompt tok/s  Reply tok/s  GPU memory  Output
+     512      0.193 s         2,650        112.6    2.35 GiB  as expected
+   2,048      0.806 s         2,542        112.0    2.61 GiB  as expected
+   8,192      3.104 s         2,639        101.8    2.79 GiB  as expected
+  32,768     14.103 s         2,324         54.7    3.54 GiB  as expected
+
+Rounds differ by up to 34.1% (first token) and 29.5% (reply)
+Thermal state: fair at the start, fair at worst
+Swap: 7.4 GiB in use before, 7.3 GiB after, 0 MiB written during the run
+```
+
+**How far to trust the numbers.** A Mac slows down as it warms up, and short prompts show it most. Three such reports in a row put the first token at 0.14 to 0.19 seconds for 512 tokens, 0.73 to 0.87 for 2,048, 3.0 to 3.3 for 8,192 and 14 to 15 for 32,768. On a cool Mac, twelve rounds of 2,048 tokens without a break went from 0.54 to 0.78 seconds. To compare two Macs, use the long prompts, and let both cool first.
+
 A length that does not fit the Mac's memory is left out, and so is one that would run past the time limit. The report says which and why. An error in one length does not stop the others, and Ctrl-C still prints the report.
 
 The report names the chip, macOS, Quench and the model. Two reports with the same fingerprint measured the same model files. The report has no user name, computer name, serial number or file path, and Quench sends it nowhere.
@@ -64,7 +86,7 @@ The report names the chip, macOS, Quench and the model. Two reports with the sam
 | Option | Meaning |
 | --- | --- |
 | `--json` | Print the report as JSON, with every round |
-| `--lengths N,N,...` | Prompt lengths in tokens, 512 to 131,072 |
+| `--lengths N,N,...` | Up to 8 prompt lengths in tokens, 512 to 131,072 |
 | `--rounds N` | Times to run each length (3) |
 | `--minutes N` | Time to spend (2). Longer prompts get fewer rounds or are left out |
 | `--kv-cache bf16\|nvfp4` | Context precision, for models that support NVFP4 |

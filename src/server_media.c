@@ -312,37 +312,6 @@ int qm_multipart_extract_image_edit(const char *content_type,
   return (out->image_data && out->image_len > 0 && out->prompt[0]) ? 0 : -1;
 }
 
-void *qm_dlopen_sibling(const char *override_path, const char *argv0,
-                            const char *lib_name, const char *fallback,
-                            char *error, size_t err_size) {
-  char candidate[PATH_MAX];
-  const char *paths[3] = {NULL, NULL, NULL};
-  int n = 0;
-  if (override_path && *override_path) {
-    paths[n++] = override_path;
-  } else {
-    snprintf(candidate, sizeof candidate, "%s", argv0);
-    char *slash = strrchr(candidate, '/');
-    snprintf(slash ? slash + 1 : candidate,
-             sizeof candidate - (size_t)(slash ? slash + 1 - candidate : 0),
-             "%s", lib_name);
-    paths[n++] = candidate;
-    paths[n++] = fallback;
-  }
-  const char *last_err = "dlopen failed";
-  for (int i = 0; i < n; ++i) {
-    void *h = dlopen(paths[i], RTLD_NOW | RTLD_LOCAL);
-    if (h)
-      return h;
-    const char *e = dlerror();
-    if (e)
-      last_err = e;
-  }
-  snprintf(error, err_size, "cannot load %s (%s); run `make %s`", lib_name,
-           last_err, fallback);
-  return NULL;
-}
-
 static int check_lane_abi(void *h, qd_lane_plugin_kind kind, size_t struct_bytes,
                           const char *lib_name, char *error, size_t err_size) {
   qd_lane_abi_fn fn = (qd_lane_abi_fn)dlsym(h, "quench_lane_abi");
@@ -364,10 +333,10 @@ static int check_lane_abi(void *h, qd_lane_plugin_kind kind, size_t struct_bytes
   return 0;
 }
 
-int qm_load_image_lane_api(const char *override_path, const char *argv0,
+int qm_load_image_lane_api(const char *override_path, const char *program,
                            qi_lane_api *api, char *error, size_t err_size) {
   memset(api, 0, sizeof *api);
-  void *h = qm_dlopen_sibling(override_path, argv0, "quench_image_lane.dylib",
+  void *h = qm_dlopen_sibling(override_path, program, "quench_image_lane.dylib",
                            "build/quench_image_lane.dylib", error, err_size);
   if (!h)
     return -1;
@@ -394,11 +363,11 @@ int qm_load_image_lane_api(const char *override_path, const char *argv0,
   return 0;
 }
 
-int qm_load_voice_lane_api(const char *override_path, const char *argv0,
+int qm_load_voice_lane_api(const char *override_path, const char *program,
                            qv_voice_lane_api *api, char *error,
                            size_t err_size) {
   memset(api, 0, sizeof *api);
-  void *h = qm_dlopen_sibling(override_path, argv0, "quench_voice_lane.dylib",
+  void *h = qm_dlopen_sibling(override_path, program, "quench_voice_lane.dylib",
                            "build/quench_voice_lane.dylib", error, err_size);
   if (!h)
     return -1;
@@ -440,35 +409,6 @@ int qm_load_voice_lane_api(const char *override_path, const char *argv0,
     return -1;
   }
   return 0;
-}
-
-int qm_find_media_bin(const char *override_path, const char *argv0, char *out,
-                      size_t out_size, char *error, size_t err_size) {
-  if (override_path && *override_path) {
-    if (access(override_path, X_OK) == 0) {
-      snprintf(out, out_size, "%s", override_path);
-      return 0;
-    }
-    snprintf(error, err_size, "media binary %s is not executable", override_path);
-    return -1;
-  }
-  char candidate[PATH_MAX];
-  snprintf(candidate, sizeof candidate, "%s", argv0);
-  char *slash = strrchr(candidate, '/');
-  snprintf(slash ? slash + 1 : candidate,
-           sizeof candidate - (size_t)(slash ? slash + 1 - candidate : 0),
-           "quench-media");
-  if (access(candidate, X_OK) == 0) {
-    snprintf(out, out_size, "%s", candidate);
-    return 0;
-  }
-  if (access("build/quench-media", X_OK) == 0) {
-    snprintf(out, out_size, "build/quench-media");
-    return 0;
-  }
-  snprintf(error, err_size,
-           "cannot find quench-media executable; build it with `make build/quench-media`");
-  return -1;
 }
 
 static int file_exists(const char *dir, const char *name) {
