@@ -306,6 +306,24 @@ Not tried: 4-bit weights expanded to half in a 16 × 32 tile as in Glimmer, a sh
 | Agreement with mlx-vlm | Of 7,241 greedy penalized IDs, plain and drafted, 7,173 were mlx-vlm's first choice for the same history and the rest were within 0.18 of it. Scored without the penalty, 433 were more than 0.5 away. | Kept. |
 | The penalty in the draft's scores too | The selector's 16 candidates per slot got the same penalty, counting earlier proposals of the block. Ten prompts, up to 700 tokens, two alternating passes: 4-bit 269 → 274 tokens per second and BF16 191 → 185, with single passes 4–10% apart. Accepted proposals went from 44.7% to 46.0% and from 43.7% to 45.3%, but slightly fewer were accepted per token. | Dropped. |
 
+## December 22, 2026: seven models on one 4,096-token prompt
+
+Seven checkpoints on the 48 GiB M5 Max in one exclusive window, `quench-generate` at `9b0ba5f` against mlx-lm on MLX 0.32.5. The prompt asks for a C file with one variable renamed: the start of `src/tokenizer.c`, cut so that the chat template gives 4,096 tokens (4,097 on Cascade-3). Each run is a fresh process that writes 256 greedy tokens, three per setting in alternating order. Quench ran its defaults, BF16 KV and 2,048-row chunks. mlx-lm read the prompt once before the timed pass. Quench's thermal state was 0 in the first round of the 4B and 1 in every other run. Swap in use fell from 8.4 to 7.0 GiB. Medians from the [data](../benchmarks/models-2026-12-22.csv):
+
+| Checkpoint | Plain, tokens/s | Copied drafts, tokens/s | First token | Metal memory | mlx-lm, tokens/s | mlx-lm, first token |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen3.5 4B, 4-bit | 124.4 | 125.0 | 1.07 s | 2.67 GiB | 148.1 | 0.77 s |
+| Qwen3.8 27B, 4-bit | 19.9 | 21.7 | 7.96 s | 15.03 GiB | 27.7 | 7.63 s |
+| Gemma 4 12B, 4-bit | 38.8 | 116.6 | 3.41 s | 7.54 GiB | 48.8 | 3.60 s |
+| Gemma 4 26B-A4B, 4-bit | 98.1 | 248.5 | 0.90 s | 14.23 GiB | 74.0 | 1.41 s |
+| Cascade-3 30B-A3B, 4-bit | 129.6 | 127.0 | 0.99 s | 17.09 GiB | 138.4 | 1.15 s |
+| Nemotron 3.5 Lightning 30B-A3B, 4-bit | 117.6 | 116.6 | 1.13 s | 17.09 GiB | 112.3 | 1.50 s |
+| Muse Glimmer 1.5 30B, INT4 | 23.4 | — | 7.52 s | 13.78 GiB | did not load | — |
+
+Plain decoding is slower than mlx-lm on the 4B, the 27B, Gemma 4 12B and Cascade-3, and faster on Gemma 4 26B-A4B and Lightning. On the 4B the gap grows with the context: 132.6, 124.4 and 72.7 tokens/s at 160, 4,096 and 16,384 prompt tokens, against 156.6, 148.1 and 127.4 (two runs of 192 tokens at the first and last length).
+
+Every setting repeated its own IDs in all rounds. Copied drafts changed one reply, on Gemma 4 12B from output 62. They pay off where the reply repeats the prompt: Gemma 4 copied 209 of 210 and 216 of 223 proposed tokens, the other models at most 25. The Glimmer adapter has no copied drafts.
+
 ## December 21, 2026: ideas from Strata 0.2.37
 
 [Strata 0.2.37](https://github.com/Niko1221/Strata/releases/tag/v0.2.37) (MIT) reworked its Qwen4 engine. No code was taken from it.
