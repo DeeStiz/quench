@@ -5,7 +5,8 @@
 
 The prompt asks for the start of src/tokenizer.c with one variable renamed, cut
 so that the model's chat template gives --prompt tokens. Copied drafts then have
-something to copy. Each round runs mlx-lm, then Quench without and with copied
+something to copy. That file changes, so compare runs from different commits only
+with the same --source. Each round runs mlx-lm, then Quench without and with copied
 drafts, and every second round runs them in reverse. mlx-lm reads the prompt
 once before its timed pass, which compiles the kernels Quench ships compiled.
 --build NAME=DIR adds another Quench build, such as one from before a change.
@@ -49,8 +50,8 @@ def mlx_child(model):
                       "decode_wall_s": times[-1] - times[1]}))
 
 
-def prompt(model, chat_cli, tokens):
-    code, low, high = (ROOT / "src/tokenizer.c").read_text(), 0, None
+def prompt(model, chat_cli, tokens, source):
+    code, low, high = source.read_text(), 0, None
     while True:
         end = len(code) if high is None else high
         step = max(1, (end - low) // 32)
@@ -88,6 +89,8 @@ def main():
     p.add_argument("--build", action="append", default=[], metavar="NAME=DIR")
     p.add_argument("--prompt", type=int, default=4096)
     p.add_argument("--tokens", type=int, default=256)
+    p.add_argument("--source", type=Path, default=ROOT / "src/tokenizer.c",
+                   help="the C file to print again")
     p.add_argument("--rounds", type=int, default=3)
     p.add_argument("--no-copies", action="store_true", help="skip the runs with copied drafts")
     p.add_argument("--no-mlx", action="store_true", help="only compare Quench builds")
@@ -104,7 +107,8 @@ def main():
         if new:
             table.writeheader()
         for model in a.models:
-            ids, kept = prompt(model, ROOT / "build/chat_cli", a.prompt), {arm: [] for arm in arms}
+            ids = prompt(model, ROOT / "build/chat_cli", a.prompt, a.source)
+            kept = {arm: [] for arm in arms}
             for turn in range(a.rounds):
                 for order, arm in enumerate(arms if turn % 2 == 0 else arms[::-1]):
                     engine, copies = arm
