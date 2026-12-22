@@ -67,6 +67,7 @@ This is the only list of open work. When an item ships or is dropped, delete it 
 - **Muse Glimmer long histories (`G6`).** Replay both [preview policies](muse-glimmer-engines.md#keeping-long-histories-stable) on the same 30 requests and check tool accuracy before changing the OpenCode hook.
 - **Muse Glimmer reasoning drafts.** Reasoning accepts fewer drafts than tool calls: 1,219 of 1,870 reached slots against 1,198 of 1,253 ([assisted path](muse-glimmer.md#checking-the-assisted-path-on-opencode)). Try a separate confidence threshold for reasoning.
 - **Mistral 5 NemoChonk (`O2`, then `O1`).** Decode once ran at 34–37 IDs/s and later at 63–66, and the cause was never found. Explain that first. Then check matrix-unit prefill tiles on a near tie against the CPU oracle: they are over twice as fast as the [row kernels](experiments.md#december-19-2026-projections-with-the-row-kernels-bits) but changed an output ID.
+- **Gemma 4 12B plain decode (`O8`).** It is a fifth slower than mlx-lm. Run its norms and residual adds inside the projections, as the [Qwen3.5 decode kernels](experiments.md#december-22-2026-qwen35-decode-kernels) do.
 - **LFM3-VL drafts.** Three [draft ideas](experiments.md#december-22-2026-lfm3-vl-and-its-dflash2-draft) are untested.
 - **Dust 9B prefill (`O6`).** Its BF16 projections still use the row kernels. A matrix-unit version is the remaining lead.
 - **Model switching (`O3`).** Opening Qwen4 takes 0.50 s, but a switch over HTTP takes 4.65–5.47 s. Time each phase of one switch.

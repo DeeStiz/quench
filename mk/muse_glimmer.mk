@@ -38,6 +38,18 @@ build/muse_glimmer_prefix_test: $(OBJ)/tests/muse_glimmer_prefix_test.o \
 	$(CC) $(LDFLAGS) $^ -o $@
 portable-test: muse-glimmer-prefix-test
 
+# The adapter on a recording stage. The test includes src/muse_glimmer.c.
+.PHONY: muse-glimmer-request-test
+muse-glimmer-request-test: build/muse_glimmer_request_test
+	$<
+build/muse_glimmer_request_test: $(OBJ)/tests/muse_glimmer_request_test.o $(OBJ)/src/muse_glimmer_config.o \
+    $(OBJ)/src/muse_glimmer_draft.o $(OBJ)/src/muse_glimmer_graph.o $(OBJ)/src/muse_glimmer_park.o \
+    $(OBJ)/src/muse_glimmer_prefix.o $(OBJ)/src/park_store.o $(OBJ)/src/scratch_pool.o $(OBJ)/src/decode_graph.o \
+    $(OBJ)/src/checkpoint.o $(OBJ)/src/dflash.o $(OBJ)/src/logit_sampler.o $(OBJ)/src/turn_state.o \
+    $(OBJ)/src/affine_format.o
+	$(CC) $(LDFLAGS) $(DEAD_STRIP_LDFLAGS) $^ $(JSON_LIBS) -lm -o $@
+portable-test: muse-glimmer-request-test
+
 # An MLX conversion against mlx-lm (GPU) and an FP32 pass (CPU, a few minutes
 # per case). Run the reference and oracle goals in an exclusive GPU window.
 MUSE_GLIMMER_MLX ?= $(HOME)/models/mlx-community/Muse-Glimmer-1.5-30B-oQ4e

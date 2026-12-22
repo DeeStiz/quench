@@ -158,7 +158,7 @@ Existing adapters stay as they are. This adds one more copy of the loop now, and
 
 #### Speed
 
-This is the main risk. Quench decodes slower than mlx-lm on all three dense models that both engines [ran on December 22](experiments.md#december-22-2026-seven-models-on-one-4096-token-prompt):
+This is the main risk. Quench decoded slower than mlx-lm on all three dense models that both engines [ran on December 22](experiments.md#december-22-2026-seven-models-on-one-4096-token-prompt):
 
 | 4-bit checkpoint | Quench, tokens/s | mlx-lm, tokens/s |
 | --- | ---: | ---: |
@@ -166,7 +166,7 @@ This is the main risk. Quench decodes slower than mlx-lm on all three dense mode
 | Qwen3.8 27B | 19.9 | 27.7 |
 | Gemma 4 12B | 38.8 | 48.8 |
 
-Qwen3 and Llama are dense too, so on today's kernels they would probably start with a similar gap. The Qwen3.5 decode work, still in progress, adds kernels that run the norm, the activation and the residual add inside the projection. An early version came close to mlx-lm on both Qwen models, though those numbers aren't in the repository yet. Its projection kernels aren't limited to Qwen3.5's layer sizes, so the shared decoder builds its decode step on them and merges after that work. Its own attention kernels follow the same approach.
+Qwen3 and Llama are dense too, so on today's kernels they would probably start with a similar gap. The [Qwen3.5 decode kernels](experiments.md#december-22-2026-qwen35-decode-kernels) run the norm, the activation and the residual add inside the projection. With them the 4B decodes at 174.7 tokens/s against 157.2 for mlx-lm, and the 27B at 33.8 against 31.6. The projection kernels aren't limited to Qwen3.5's layer sizes, so the shared decoder builds its decode step on them. Its own attention kernels follow the same approach.
 
 That should bring plain decoding about level with mlx-lm, not ahead of it. Drafts can go further when a reply repeats its prompt: in the same test, copied drafts took Gemma 4 12B from 38.8 to 116.6 tokens/s.
 

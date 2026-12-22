@@ -92,6 +92,8 @@ src/decode_graph.c
 src/qwen35_ops.c
 src/qwen35_forward.c
 src/qwen35_forward.h
+src/qwen35_step.c
+src/qwen35_step.h
 src/inkling2_graph.c
 src/inkling2_graph.h
 src/inkling2_park.h
@@ -194,6 +196,8 @@ src/muse_glimmer_draft.c
 src/muse_glimmer_draft.h
 tests/muse_glimmer_park_test.c
 tests/muse_glimmer_prefix_test.c
+src/muse_glimmer.c
+tests/muse_glimmer_request_test.c
 src/plan_muse_glimmer.c
 src/chat_muse_glimmer.c
 tests/muse_glimmer_config_test.c

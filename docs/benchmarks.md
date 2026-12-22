@@ -63,6 +63,7 @@ Start with [reproduction and exclusions](archive/engine-audit.md#reproducing-the
 | [Qwen3.5 attention](../benchmarks/qwen35-attention-2026-12-18.csv) | Compare `q35_attention` stage GPU/wall times per shape and head width. | Narrower heads keep the runtime loop and should sit near 1.0×. |
 | [Qwen3.5 shared decode](../benchmarks/qwen35-shared-2026-12-18.csv) | Compare paired 48-ID runs on 0.8B and 4B across prompt lengths. | Discard pairs with thermal changes or swapouts; check ID hashes. |
 | [Seven models](../benchmarks/models-2026-12-22.csv) | Compare within one model and prompt length. `copy_drafts` is 1 where copied drafts were allowed. | mlx-lm is timed on its second pass over the prompt, Quench in a fresh process. |
+| [Qwen3.5 decode kernels](../benchmarks/qwen35-decode-2026-12-22.csv) | Compare within one model, prompt and token count. `build` is `main` or `branch` for Quench, and `copy_drafts` is 1 where copied drafts were allowed. | mlx-lm is timed on its second pass over the prompt, Quench in a fresh process. |
 | [Speed history](../benchmarks/speed-history.csv) & [Trials](../benchmarks/trials.csv) | Historical Step 2 run summaries and individual samples across the December 7 baseline. | Do not compare directly across changed thermal states or KV precisions. |
 
 Compare task-suite runs between builds with [reasoning_compare.py](evaluation.md#comparing-two-builds). It reports flipped tasks and an exact McNemar p-value. On the 71-task suite, the smallest detectable difference is six one-way flips.

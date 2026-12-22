@@ -122,9 +122,15 @@ static uint32_t loop_depth(void) {
   return env && *env ? (uint32_t)strtoul(env, NULL, 10) : 0;
 }
 
+// Copied drafts as q35_open takes them: NVFP4 KV decodes plainly.
+static int copies(const qd_plan_settings *o) {
+  return o->copy_gram && o->batch_verify && !o->nvfp4;
+}
+
 // Graph scratch: the adapter's own graph builder (src/qwen35_forward.c) on a
 // pool that only counts, over the steps an engine takes. A step's requests
-// follow from its rows and whether it has the head, not from its position.
+// follow from its rows and its kind (prefill with or without the head, decode
+// step, verify block), not from its position.
 typedef struct {
   q35_forward f;
   qd_plan_counter counter;
@@ -158,18 +164,19 @@ static int scratch(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
     f->kv_q4 = o->nvfp4;
     f->io_ids = f->dummy = f->logits = f->pairs = f->token = f->allow = QD_PLAN_HANDLE;
     f->scratch = qd_plan_pool(&w->counter, 0);
-    // The whole chunk's graph the engine builds when it opens.
-    st = q35_forward_prime(f, o->chunk, w->ops, Q35_MAX_OPS);
+    f->step = q35_forward_steps(f);
+    // The graphs the engine builds when it opens.
+    st = q35_forward_prime(f, o->chunk, copies(o), w->ops, Q35_MAX_OPS);
     if (!st && o->prompt) {
       // One request: the prompt in chunks, then one row per further output ID.
       int last = 0;
       for (uint32_t at = 0, rows; !st && (rows = qd_plan_chunk_rows(o, at, &last)); at += rows)
         st = step(w, at, rows, last);
       if (!st && o->tokens > 1)
-        st = step(w, o->prompt, 1, 1);
+        st = step(w, o->prompt, 1, Q35_STEP);
     } else if (!st) {
       // A whole chunk and a decode step.
-      st = step(w, 0, (uint32_t)qd_min64(o->chunk, o->capacity), 1) || step(w, 0, 1, 1);
+      st = step(w, 0, (uint32_t)qd_min64(o->chunk, o->capacity), 1) || step(w, 0, 1, Q35_STEP);
     }
     if (st)
       snprintf(error, size, "%s: %s", s->directory, f->error);
@@ -243,7 +250,7 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   // Copied drafts (src/qwen35.c alloc_state): per GatedDeltaNet visit the
   // state before a verify block and the block's qkv, conv, a and b rows;
   // eight logits rows and the per-row argmax. NVFP4 KV decodes plainly.
-  if (o->copy_gram && o->batch_verify && !o->nvfp4) {
+  if (copies(o)) {
     uint64_t cd = 2 * kh * kd + vh * vd, rows = 8;
     p->state += linear * (qd_pg((kernel - 1) * cd * 2) + qd_pg(vh * vd * kd * 4) +
                           2 * qd_pg(rows * cd * 2) + 2 * qd_pg(rows * vh * 2)) +

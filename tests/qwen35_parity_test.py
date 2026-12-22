@@ -28,13 +28,16 @@ distance from float32 on the same contexts as the yardstick:
            where the float32 top-2 gap is itself within tau (ambiguous_steps, about
            half the looped steps here) this accepts either ID, so there only the
            logit gate constrains Quench;
-  taps     each logical layer's prefill rows within TAP_RATIO times MLX BF16's error.
+  taps     each logical layer's prefill rows, and its row of a decode step, within
+           TAP_RATIO times MLX BF16's error.
 
 Routes (--route, set for the engine through QUENCH_QWEN35_PREFILL): `rows` keeps
-prefill on the kernels of a decode step and must pass everything here. `matrix`
-sends chunks of 16 rows or more through the matrix units, whose rounding depends
-on the chunk, so its Quench-against-Quench bit comparisons are reported and not
-gated; the float32 gates apply to it unchanged.
+prefill on the row kernels, whose bits do not depend on the chunk, and must pass
+everything here. `matrix` sends chunks of 16 rows or more through the matrix
+units, whose rounding depends on the chunk, so its Quench-against-Quench bit
+comparisons are reported and not gated; the float32 gates apply to it unchanged.
+Decode steps have their own kernels (src/qwen35_step.metal) on both routes, except
+in ACE loops, which keep the row kernels.
 
 Exact (Quench against Quench, no tolerance; gated on the rows route):
   chunking   prefill as one chunk, token at a time and in split chunks give the same IDs
@@ -48,7 +51,8 @@ Exact (Quench against Quench, no tolerance; gated on the rows route):
              must change at least one choice. Near-optimality as `greedy` with the
              masked float32 oracle;
   taps       rows after a split prefill equal the same rows of the one-chunk prefill;
-             a decode step's tap equals the last row of the prefill that ends there;
+             in ACE loops a decode step's tap equals the last row of the prefill that
+             ends there;
              the last layer's tap, final-normed and projected on the CPU, reproduces the
              logits within BF16 rounding (HEAD_TOL);
   generate   quench-generate's IDs equal qwen35_cli's.
@@ -337,10 +341,20 @@ def check(args):
         record({"check": f"{name}.taps.split_rows_bit_identical",
                 "rows": int(split[layers[0]].shape[0])}, ok, exact=True)
         step = tap_rows(out, f"{name}.tapstep", t["step"])
-        step_ref = tap_rows(out, f"{name}.tapstepref", t["step_prefill"])
-        ok = all(step[layer].shape[0] == 1 and np.array_equal(step[layer][0], step_ref[layer][-1])
-                 for layer in layers)
-        record({"check": f"{name}.taps.decode_step_bit_identical"}, ok, exact=True)
+        if depth is None:
+            ctx = tp + t["step"][0]["out"][:1]
+            exact, approx = f32.hidden(ctx, layers), b16.hidden(ctx, layers)
+            for layer in layers:
+                q, e, b = as_float(step[layer]), exact[layer], approx[layer]
+                scale = float(np.abs(e).max())
+                eq_, eb_ = float(np.abs(q - e[-1:]).max()) / scale, float(np.abs(b - e).max()) / scale
+                record({"check": f"{name}.taps.decode_step.layer{layer}", "err_q": eq_, "err_b": eb_},
+                       q.shape == e[-1:].shape and eq_ <= TAP_RATIO * eb_)
+        else:
+            step_ref = tap_rows(out, f"{name}.tapstepref", t["step_prefill"])
+            ok = all(step[layer].shape[0] == 1 and np.array_equal(step[layer][0], step_ref[layer][-1])
+                     for layer in layers)
+            record({"check": f"{name}.taps.decode_step_bit_identical"}, ok, exact=True)
         # The last layer's tap through the final norm and the tied head (CPU, float64 on
         # the BF16 values) against Quench's logits for that prefill.
         x = as_float(pre[layers[-1]][-1]).astype(np.float64)
