@@ -45,11 +45,12 @@ if mode == "wrong":
     reply[16] += 1
 beside = os.path.join(os.path.dirname(sys.argv[0]), "stages.metallib")
 library = args[args.index("--metallib") + 1] if "--metallib" in args else beside
+step = int(args[args.index("--chunk") + 1]) if "--chunk" in args else 2048
 for n in range(int(args[args.index("--repeat") + 1])):
     if mode == "fail" and n == 1:
         sys.exit("a warning\\nquench-generate: cannot read %%s/x.bin or %%s: '/Volumes/My Disk/it/y.bin' and /Volumes/My Disk/z.bin: I/O error" %% (args[0], library))
     speed = 100 if mode == "slow" else 10000
-    print(json.dumps({"generated_ids": reply, "prompt_ids": len(prompt), "chunk": min(2048, len(prompt)),
+    print(json.dumps({"generated_ids": reply, "prompt_ids": len(prompt), "chunk": min(step, len(prompt)),
                       "kv_cache": "bf16", "first_id_s": len(prompt) / speed * (1 + n / 10),
                       "decode_tokens_s": 50.0 + n, "metal_allocated_bytes": 3 << 30,
                       "peak_process_bytes": 1 << 30, "thermal": [0, n], "shader_library": library}), flush=True)
@@ -137,7 +138,7 @@ class BenchTests(unittest.TestCase):
         library.parent.mkdir()
         library.write_bytes(b"newer")
         r = self.bench("publisher/tiny", "--json", "--lengths", "512", "--rounds", "2", "--metallib",
-                       str(library), "--kv-cache", "bf16")
+                       str(library), "--kv-cache", "bf16", "--chunk", "256")
         report = json.loads(r.stdout)
         self.assertEqual(report["model"], {"name": "publisher/tiny", "family": "Qwen3.5",
                                            "format": "4-bit mixed", "bytes": report["model"]["bytes"]})
@@ -148,13 +149,15 @@ class BenchTests(unittest.TestCase):
         self.assertEqual((one["status"], one["matching_reply_tokens"], len(one["rounds"])), ("ran", 128, 2))
         self.assertAlmostEqual(one["first_token_s"], 0.05376)
         self.assertEqual(report["thermal"], {"start": "nominal", "worst": "fair"})
-        self.assertEqual(self.calls()[0]["args"][8:], ["--kv-cache", "bf16", "--metallib", str(library)])
+        self.assertEqual(report["settings"]["prompt_step"], 256)
+        self.assertEqual(self.calls()[0]["args"][8:],
+                         ["--kv-cache", "bf16", "--metallib", str(library), "--chunk", "256"])
 
     def test_switches(self):
         env = dict(QUENCH_QWEN35_PREFILL="matrix", QUENCH_API_KEY="key-1234", QUENCH_COREAI_CACHE="/x/cache")
         args = ("publisher/tiny", "--lengths", "512", "--rounds", "1")
-        text = self.bench(*args, **env).stdout
-        self.assertIn("replies, median of 1 round, QUENCH_QWEN35_PREFILL=matrix\n", text)
+        text = self.bench(*args, "--chunk", "256", **env).stdout
+        self.assertIn("replies, median of 1 round, 256-token prompt steps, QUENCH_QWEN35_PREFILL=matrix\n", text)
         report = self.bench(*args, "--json", **env).stdout
         self.assertEqual(json.loads(report)["settings"]["switches"], {"QUENCH_QWEN35_PREFILL": "matrix"})
         for hidden in ("key-1234", "cache"):
@@ -213,7 +216,8 @@ class BenchTests(unittest.TestCase):
         self.assertIn("usage: quench bench", self.bench("--help").stdout)
         for bad in ([], ["publisher/tiny", "--lengths", "64"], ["publisher/tiny", "--lengths", "512,x"],
                     ["publisher/tiny", "--lengths", "131073"], ["publisher/tiny", "--rounds", "0"],
-                    ["publisher/tiny", "--kv-cache", "fp8"], ["publisher/tiny", "extra"]):
+                    ["publisher/tiny", "--kv-cache", "fp8"], ["publisher/tiny", "--chunk", "4096"],
+                    ["publisher/tiny", "extra"]):
             with self.subTest(args=bad):
                 self.assertIn("usage: quench bench", self.bench(*bad, status=2).stderr)
         self.assertIn("  publisher/tiny\n", self.bench("absent", status=1).stderr)

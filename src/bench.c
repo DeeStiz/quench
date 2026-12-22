@@ -38,6 +38,7 @@ enum {
   MAX_PROMPT = QD_ENGINE_MAX_CAPACITY - REPLY,
   MAX_LENGTHS = 8,
   MAX_ROUNDS = 20,
+  MAX_STEP = 2048, // the engine's largest prompt step
   SERVER_PORT = 8090
 };
 
@@ -59,6 +60,7 @@ static int bench_usage(FILE *out, int status) {
         "  --rounds N           Times to run each length (3)\n"
         "  --minutes N          Time to spend; longer prompts are left out (2)\n"
         "  --kv-cache bf16|nvfp4  Context precision\n"
+        "  --chunk N            Prompt tokens per step (2048)\n"
         "  --metallib PATH      Metal shader library\n",
         out);
   return status;
@@ -319,6 +321,7 @@ typedef struct {
 
 typedef struct {
   const char *dir, *kv, *library; // the model, --kv-cache and --metallib
+  uint32_t step;                  // --chunk, or 0
   char name[256], format[64], generator[PATH_MAX];
   // As quench-generate reports them.
   char opened[PATH_MAX], precision[16];
@@ -447,10 +450,11 @@ static int add_round(bench *b, const char *line, const uint32_t *expected, outco
 // Runs a prompt of o->length tokens rounds times in one quench-generate.
 // ids holds the prompt and then the expected reply.
 static void run_length(bench *b, const uint32_t *ids, uint32_t rounds, outcome *o) {
-  char repeat[16], reply[16];
+  char repeat[16], reply[16], step[16];
   snprintf(repeat, sizeof repeat, "%u", rounds);
   snprintf(reply, sizeof reply, "%d", REPLY);
-  const char *args[16] = {b->generator, b->dir, "--ids-stdin", "--tokens", reply,
+  snprintf(step, sizeof step, "%u", b->step);
+  const char *args[18] = {b->generator, b->dir, "--ids-stdin", "--tokens", reply,
                           "--mtp", "0", "--repeat", repeat};
   int n = 9, out[2] = {-1, -1};
   if (b->kv) {
@@ -460,6 +464,10 @@ static void run_length(bench *b, const uint32_t *ids, uint32_t rounds, outcome *
   if (b->library) {
     args[n++] = "--metallib";
     args[n++] = b->library;
+  }
+  if (b->step) {
+    args[n++] = "--chunk";
+    args[n++] = step;
   }
   o->status = FAILED;
   double started = cli_now();
@@ -716,6 +724,8 @@ static void print_text(const report *r) {
          : !strcmp(b->precision, "bf16") ? "BF16 context, "
                                          : "",
          REPLY, r->rounds, r->rounds == 1 ? "" : "s");
+  if (b->step)
+    printf(", %u-token prompt steps", b->step);
   for (int i = 0; i < SWITCHES; ++i) {
     char value[24];
     if (switch_value(i, value))
@@ -797,7 +807,7 @@ static uint32_t read_lengths(const char *text, uint32_t out[MAX_LENGTHS]) {
 static int too_large(qd_plan_context *plan, const qd_hardware *hw, const bench *b, outcome *o) {
   qd_plan_options want = {.kv_nvfp4 = b->kv ? !strcmp(b->kv, "nvfp4") : -1, .mtp_depth = 0,
                           .plain = 1, .hardware = hw, .prompt = o->length, .tokens = REPLY,
-                          .capacity = o->length + REPLY - 1};
+                          .capacity = o->length + REPLY - 1, .chunk = b->step};
   qd_memory_plan p;
   char error[512];
   if (!plan || qd_plan_eval(plan, &want, &p, error, sizeof error) || qd_plan_fit(&p, hw) != QD_FIT_NO)
@@ -833,6 +843,8 @@ int quench_bench_main(int argc, char **argv) {
       b.kv = argv[++i];
     } else if (!strcmp(arg, "--metallib") && value) {
       b.library = argv[++i];
+    } else if (!strcmp(arg, "--chunk") && value && !number(value, 1, MAX_STEP, &b.step)) {
+      ++i;
     } else {
       fprintf(stderr, "invalid argument: %s\n\n", arg);
       return bench_usage(stderr, 2);
