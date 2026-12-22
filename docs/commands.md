@@ -53,9 +53,7 @@ The reply goes to stdout and everything else to stderr. Set `QUENCH_API_KEY` if 
 build/quench bench Qwen3.5-4B-4bit
 ```
 
-`bench` runs the model on prompts of 512, 2,048, 8,192 and 32,768 tokens, three times each, and prints a report to paste into an issue:
-
-EXAMPLE
+`bench` runs the model on prompts of 512, 2,048, 8,192 and 32,768 tokens, three times each, and prints a report to paste into an issue.
 
 Each prompt is a made-up ledger, a request to write its last entries again and the start of that answer. The model only has to finish it, so the right reply is known for any model. `wrong from token N` means this Mac did not produce it. Replies are 128 tokens, always the most likely token, with no draft model, so `quench serve` with a draft can be faster. First-token time covers the whole prompt. GPU memory includes the model file.
 
@@ -70,6 +68,7 @@ The report names the chip, macOS, Quench and the model. It has no user name, com
 | `--rounds N` | Times to run each length (3) |
 | `--minutes N` | Time to spend (2). Longer prompts get fewer rounds or are left out |
 | `--kv-cache bf16\|nvfp4` | Context precision, for models that support NVFP4 |
+| `--chunk N` | Prompt tokens per step, up to 2,048. A smaller step keeps the GPU busy for less time at once |
 | `--metallib PATH` | Another build of the Metal shader library |
 
 Stop `quench serve` and other programs that use the GPU first. Exit status is 0 when every length that ran gave the expected reply.
