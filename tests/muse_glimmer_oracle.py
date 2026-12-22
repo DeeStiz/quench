@@ -44,7 +44,7 @@ TOKENS = 256
 CAPACITY = 8192
 CHUNKS = 2048, 256
 BLOCKS = 6, 16
-FAR = 0.03  # KL, the limit of tests/muse_glimmer_draft_gpu.py
+FAR = 0.03  # KL, as in tests/muse_glimmer_draft_gpu.py
 
 
 def prompts(model, chat_cli):
