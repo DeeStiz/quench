@@ -1,4 +1,5 @@
-"""Check the q35_* signature table (src/qwen35_ops.c) against src/qwen35_ops.metal.
+"""Check the q35_* signature tables against the shaders: src/qwen35_ops.c
+against src/qwen35_ops.metal and src/qwen35_step.c against src/qwen35_step.metal.
 
 Usage: python tests/qwen35_signature_test.py build/stage_device.dylib
 
@@ -11,6 +12,7 @@ covers the table. No GPU work.
 import ctypes as ct
 from pathlib import Path
 import re
+import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,6 +31,45 @@ def parse(source):
         writes = {i for i, a in enumerate(slots) if not re.match(r"device\s+const\b", a)}
         kernels[name] = (len(slots), writes)
     return kernels
+
+
+def check_decode_steps():
+    """The decode kernels, which src/qwen35.c registers after the others. Most
+    are macro instances, so the C preprocessor expands the shader first."""
+    lib = ct.CDLL(sys.argv[1])
+    lib.q35_step_signatures.argtypes = [ct.POINTER(ct.c_uint32)]
+    lib.q35_step_signatures.restype = ct.POINTER(Signature)
+    lib.q35_step_register.restype = ct.c_int
+    lib.qd_registered_signature_at.argtypes = [ct.c_uint32]
+    lib.qd_registered_signature_at.restype = ct.POINTER(Signature)
+
+    def registered():
+        names = []
+        while lib.qd_registered_signature_at(len(names)):
+            names.append(lib.qd_registered_signature_at(len(names)).contents.name.decode())
+        return names
+
+    source = (ROOT / "src" / "qwen35_step.metal").read_text()
+    source = subprocess.run(["cc", "-E", "-P", "-x", "c", "-"], text=True, check=True,
+                            input=re.sub(r"^#include.*$", "", source, flags=re.M),
+                            stdout=subprocess.PIPE).stdout
+    expected = parse(source)
+    count = ct.c_uint32()
+    table = lib.q35_step_signatures(ct.byref(count))
+    names = []
+    for i in range(count.value):
+        entry = table[i]
+        name = entry.name.decode()
+        names.append(name)
+        writes = {s for s in range(16) if entry.writes >> s & 1}
+        assert (entry.count, writes) == expected[name], (name, entry.count, writes, expected[name])
+        assert entry.byte_reads == 0, name
+    assert sorted(names) == sorted(expected)
+    before = registered()
+    assert not set(names) & set(before)
+    assert lib.q35_step_register() == 0 and lib.q35_step_register() == 0
+    assert registered() == before + names, "registered twice or out of order"
+    print(f"qwen35 signatures: {len(names)} decode kernels match qwen35_step.metal")
 
 
 def main():
@@ -113,3 +154,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+    check_decode_steps()

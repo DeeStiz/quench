@@ -1,0 +1,58 @@
+// Qwen3.5 decode ops (src/qwen35_step.metal): the signature table and one
+// emit helper per kernel, for one-row steps and copied-draft verify blocks.
+// src/qwen35_forward.c composes them.
+//
+// A residual row travels as three buffers: x (BF16 [rows, H]), and for the
+// norm that reads it next, scaled (x times that norm's weight) and squares
+// (F32 [rows, H / 16] sums of squares of x). verify picks the kernels for up
+// to Q35_STEP_ROWS rows, whose rows have the bits of the one-row kernels.
+#ifndef QUENCH_QWEN35_STEP_H
+#define QUENCH_QWEN35_STEP_H
+
+#include "qwen35_ops.h"
+
+enum { Q35_STEP_ROWS = 8, Q35_STEP_SPAN = 16 };
+
+int q35_step_register(void);
+const qd_signature *q35_step_signatures(uint32_t *count);
+
+typedef struct {
+  uint32_t x, scaled, squares, H, rows;
+  uint32_t offset; // norm weights are stored minus one
+  float eps;
+  int verify;
+} q35_step;
+
+// scaled and squares of x for the norm with weight w.
+void q35_step_norm(q35_graph *g, const q35_step *s, uint32_t w);
+// y[rows, N] = norm(x) . W^T.
+void q35_step_project(q35_graph *g, const q35_step *s, q35_matrix w, uint32_t y, uint32_t N);
+// y[rows, N] = silu(norm(x) . gate^T) * (norm(x) . up^T).
+void q35_step_glu(q35_graph *g, const q35_step *s, q35_matrix gate, q35_matrix up, uint32_t y,
+                  uint32_t N);
+// x += in[rows, K] . W^T, then with normed, scaled and squares for the norm
+// with weight next.
+void q35_step_residual(q35_graph *g, const q35_step *s, uint32_t in, q35_matrix w, uint32_t K,
+                       int normed, uint32_t next);
+// y[rows, C] = silu(causal conv(norm(x) . W^T)), moving the window in state.
+// A verify block also stores the projected rows in save.
+void q35_step_conv(q35_graph *g, const q35_step *s, q35_matrix w, uint32_t taps, uint32_t state,
+                   uint32_t y, uint32_t save, uint32_t C, uint32_t T);
+// The GatedDeltaNet recurrence and its gated norm (Dk = Dv = 128).
+void q35_step_recur(q35_graph *g, uint32_t conv, uint32_t a, uint32_t b, uint32_t z,
+                    uint32_t a_log, uint32_t dt_bias, uint32_t w, uint32_t state, uint32_t out,
+                    uint32_t rows, uint32_t Hk, uint32_t Hv, float qk_eps, float eps);
+// Query and key norms, rotary embedding and cache append (head size 256).
+// positions: packed image positions, or 0 to rotate by pos0 + row.
+void q35_step_heads(q35_graph *g, const q35_step *s, uint32_t qp, uint32_t k, uint32_t v,
+                    uint32_t q_norm, uint32_t k_norm, uint32_t positions, uint32_t q,
+                    uint32_t k_cache, uint32_t v_cache, uint32_t heads, uint32_t kv_heads,
+                    uint32_t pos0, uint32_t cap, float theta);
+// Attention of 2, 4 or 6 query heads per key/value head, through rec
+// (q35_step_record_bytes), with the output gate of qp.
+uint64_t q35_step_record_bytes(uint32_t rows, uint32_t heads, uint32_t kv_heads);
+void q35_step_attention(q35_graph *g, uint32_t q, uint32_t k_cache, uint32_t v_cache, uint32_t rec,
+                        uint32_t qp, uint32_t out, uint32_t pos0, uint32_t rows, uint32_t cap,
+                        uint32_t heads, uint32_t kv_heads, float scale);
+
+#endif

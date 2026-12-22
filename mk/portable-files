@@ -91,6 +91,8 @@ src/decode_graph.c
 src/qwen35_ops.c
 src/qwen35_forward.c
 src/qwen35_forward.h
+src/qwen35_step.c
+src/qwen35_step.h
 src/inkling2_graph.c
 src/inkling2_graph.h
 src/inkling2_park.h
