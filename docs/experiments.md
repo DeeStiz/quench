@@ -349,7 +349,9 @@ The server accepted recordings up to 120 s, but Qwen3-ASR takes 30 s, so anythin
 | Story and the start of a repeat, 119.5 s | one "of" too many, and one "harbour" | 11.4 s | 3.9 GiB |
 | Digital silence, 40 s | "The. The.", one made-up word for each part | 1.7 s | 1.6 GiB |
 
-The library from before the change refused the 79.2 s story. This is one synthetic voice reading clear sentences, so it says nothing about accents, several speakers or real rooms.
+The library from before the change refused the 79.2 s story.
+
+These rows all start from one reading of the story, and Supertonic speaks it a little differently each time. Six readings had 0, 0, 1, 1, 2 and 3 of 215 words wrong or missing, such as "hole" for "hull" and a lost "rocked once". The four readings whose cuts were checked were all cut in silence, so the cutting did not cause those errors. This is one synthetic voice reading clear sentences, so it says nothing about accents, several speakers or real rooms.
 
 **Not compared: the whole recording in one pass.** The trial raised the recognizer's limits to 2,048 rows, 1,024 tokens and 120 s, but the audio features have a 30 s limit of their own (`FISH_MAX_SECONDS`), so it was refused before decoding. One pass would also copy a longer attention cache for every token.
 
