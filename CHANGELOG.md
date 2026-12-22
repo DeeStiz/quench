@@ -44,11 +44,12 @@ Qwen4 with DFlash2 writes 4.5% faster on average over 16 prompts. The two prompt
 ### Fixed
 
 - The programs find each other and `stages.metallib` when you start them by name from `PATH` or through a link, which is how Homebrew installs them.
+- The shader library is now marked for macOS 26.2 and later. Earlier ones were marked for macOS 27.3, so an older macOS may refuse them. ([#33](https://github.com/DeeStiz/quench/pull/33))
 - `quench check` works out Qwen4's memory from the graph it will run instead of an estimate. ([#8](https://github.com/DeeStiz/quench/pull/8))
 
 ## 0.1.1
 
-- The programs run on macOS 26.2 and later. 0.1.0 needed 27.3.
+- The programs are built for macOS 26.2 and later. 0.1.0 needed 27.3. The shader library in this version was still marked for 27.3, which 0.2.0 fixes.
 
 ## 0.1.0
 

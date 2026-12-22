@@ -40,7 +40,7 @@ release:
 		fi; \
 		json_libs="$$static_lib"; \
 	fi; \
-	rm -f $(RELEASE_BINS) $(RELEASE_VERSION_OBJS); \
+	rm -f $(RELEASE_BINS) $(RELEASE_VERSION_OBJS) $(RELEASE_METALLIBS); \
 	$(MAKE) QUENCH_ROUTED=1 JSON_LIBS="$$json_libs" $(RELEASE_BINS) $(RELEASE_METALLIBS)
 	@rm -rf "$(RELEASE_DIR)" "$(RELEASE_TARBALL)" "$(RELEASE_SHA256)"
 	@mkdir -p "$(RELEASE_DIR)/docs/assets"
@@ -51,6 +51,7 @@ release:
 		mkdir -p "$(RELEASE_DIR)/metal41"; \
 		cp build/metal41/stages.metallib "$(RELEASE_DIR)/metal41/"; \
 	fi
+	@$(PYTHON) tests/shader_version_test.py $(MACOS_MIN) "$(RELEASE_DIR)/stages.metallib"
 	@$(PYTHON) tests/version_test.py \
 		"$(RELEASE_DIR)/quench" \
 		"$(RELEASE_DIR)/quench-generate" \
