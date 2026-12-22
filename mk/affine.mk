@@ -1,0 +1,20 @@
+# Formats and kernels of MLX affine matrices, shared by model families
+# (src/affine_format.h). stages.metal, ple.metal and staged.metal hold the rest
+# of the kernels.
+ENGINE_SOURCES += src/affine_format.c
+STAGE_AIR += build/affine_rows.air
+
+build/affine_format_test: $(OBJ)/tests/affine_format_test.o $(OBJ)/src/affine_format.o \
+    $(OBJ)/src/decode_graph.o Makefile | build
+	$(CC) $(LDFLAGS) $(filter-out Makefile,$^) $(JSON_LIBS) -lm -o $@
+
+.PHONY: affine-format-test
+affine-format-test: build/affine_format_test
+	./build/affine_format_test
+portable-test: affine-format-test
+
+# GPU (exclusive window): every kernel against exact products.
+AFFINE_PYTHON ?= $(HOME)/.local/share/omlx-python315/0.8.5/bin/python
+.PHONY: affine-kernels-gpu-test
+affine-kernels-gpu-test: build/stage_device.dylib build/stages.metallib
+	sh tests/qwen35_gpu_guard.sh $(AFFINE_PYTHON) -I tests/affine_kernels_gpu_test.py --verbose

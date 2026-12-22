@@ -104,13 +104,14 @@ static const qd_model_family k_families[] = {
         .name = "mistral_large5",
         .display_name = "Mistral 5 NemoChonk",
         MATCHES({"mistral_large5", NULL}),
-        .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_COPIES,
+        .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING | QD_CAP_REUSE |
+                        QD_CAP_PARK | QD_CAP_COPIES,
         .tokenizer_quirks = QD_TOK_TEKKEN,
         .consolidated = 1,
     },
     {
-        // Meta Muse Glimmer 1.5 (30B dense multimodal): native fractional_q4
-        // (INT4 gs=256) text engine; vision and DFlash-2 are separate follow-ups.
+        // Meta Muse Glimmer 1.5 (30B dense multimodal): text engine for the
+        // publisher's INT4 file and MLX affine conversions, with DFlash-2.
         .arch = QD_ARCH_MUSE_GLIMMER,
         .name = "muse_glimmer",
         .display_name = "Muse Glimmer 1.5",

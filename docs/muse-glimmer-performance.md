@@ -622,7 +622,8 @@ verified 16 rows at a time, the mean KL divergence from plain decoding was
 0.00032 and the largest 0.0114. The top token matched at all 640, and the
 mean negative log likelihood was 0.3424 against 0.3415. Near-ties can still
 change a sampled ID: 40 of 3,600 seeded draws differed over the four
-recordings below, 31 of them in the essay.
+recordings below, 31 of them in the essay. The draft test later found
+[turns that differ far more](experiments.md#december-22-2026-mlx-files-for-muse-glimmer).
 
 **Choosing the width.** The assistant is overconfident except near certainty.
 In 781 recorded blocks, proposals with a confidence near 0.75 were accepted

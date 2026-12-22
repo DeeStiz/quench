@@ -52,10 +52,10 @@ import nemochonk_engine_test as G  # noqa: E402
 
 PROMPT_IDS = 3584            # past the indexer's top-k (2,048) by 1,536 positions
 STEPS = 128                  # decoded IDs, positions 3,584-3,711
-# The prompt text is docs/nemochonk.md as merged in #249, read from Git so later
+# The prompt text is docs/nemochonk.md at this commit, read from Git so later
 # edits to the file do not change the prompt.
-PROMPT_REV = "48ed78b"
-PROMPT_SHA = "aa20c0b5a22d4b83eda6aefa960c1d9704d25d7ca23db060aca41330d2709956"
+PROMPT_REV = "25fcaf109c21ff8202b4e0bd64bdd6f0614d9bd4"
+PROMPT_SHA = "62c0597abf2fd4dfe8146e8ea0a5bbcd54ca4873059e4842e6c4760172cef831"
 SPLITS = [1024, 3000]        # engine-only check: a different chunking past 2,048
 
 # ---- Gates, fixed before the first engine or oracle run -----------------------

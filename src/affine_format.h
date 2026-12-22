@@ -1,0 +1,78 @@
+// Formats of MLX affine matrices, one record per matrix (pure C23 + jansson).
+//
+// MLX stores a quantized matrix as three tensors. .weight holds the codes as
+// a little-endian bit stream in U32 words, .scales and .biases one value per
+// group of inputs, and a weight is code * scale + bias. config.json gives the
+// default bits and group size under "quantization". An entry named after a
+// module overrides them for that module, which is how oQ files mix widths.
+//
+// Nothing here knows a model family. An adapter parses each module's format,
+// compares the stored shapes with qd_affine_words and qd_affine_groups, takes
+// table from the stored .scales, and asks for the dispatch of a projection.
+#ifndef QUENCH_AFFINE_FORMAT_H
+#define QUENCH_AFFINE_FORMAT_H
+
+#include "graph_ir.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+struct json_t;
+
+typedef struct {
+  uint8_t bits;   // 0: the matrix is not MLX affine
+  uint8_t table;  // type of .scales and .biases: QD_TYPE_BF16 or QD_TYPE_F16
+  uint16_t group; // inputs that share a scale and a bias
+} qd_affine;
+
+// What the kernels read, for messages.
+#define QD_AFFINE_SUPPORTED "MLX affine 4, 5, 6 or 8-bit codes in groups of 64"
+
+// Columns of .weight, and of .scales and .biases, for a matrix of k inputs.
+static inline uint64_t qd_affine_words(qd_affine f, uint32_t k) {
+  return (uint64_t)k * f.bits / 32u;
+}
+static inline uint64_t qd_affine_groups(qd_affine f, uint32_t k) {
+  return k / f.group;
+}
+static inline int qd_affine_equal(qd_affine a, qd_affine b) {
+  return a.bits == b.bits && a.table == b.table && a.group == b.group;
+}
+
+// Read module's format from a "quantization" object: its own entry, else the
+// defaults. module names it in messages, key is its entry (NULL: module).
+// Fails for formats without kernels and for a module the file leaves
+// unquantized. table stays 0 until the caller has seen the tensors.
+int qd_affine_parse(const struct json_t *quantization, const char *module,
+                    const char *key, qd_affine *out, char *error, size_t size);
+
+// Kernels of one format, for compiling pipelines ahead of a request.
+enum {
+  QD_AFFINE_ROWS = 5,              // [m - 1] for 1 to 5 rows
+  QD_AFFINE_TILE = QD_AFFINE_ROWS, // up to 16 rows
+  QD_AFFINE_STAGED,                // any number of rows
+  QD_AFFINE_SWIGLU,                // the same for silu(x G^T) * (x U^T)
+  QD_AFFINE_KERNELS
+};
+// QD_AFFINE_KERNELS names, or NULL when the format has none.
+const char *const *qd_affine_kernels(qd_affine f);
+
+// Register the kernels' signatures (idempotent).
+int qd_affine_register(void);
+
+// y[m, n] = x[m, k] W^T for BF16 x and y. Sets op's kernel, params, grid,
+// width and count. The buffers are x, .weight, .scales, .biases, y.
+//
+// 1 to 5 rows run kernels that give a row the same bits whatever the count,
+// so batched verification reproduces single-row decode. More rows run on the
+// matrix units and round differently.
+// Returns -1 when no kernel takes the format or shape: k must be a multiple
+// of 512 and n of 64.
+int qd_affine_project(qd_affine f, uint32_t k, uint32_t n, uint32_t m, qd_op *op);
+
+// y[m, n] = silu(x G^T) * (x U^T) for two matrices of format f. The buffers
+// are x, G's three, y, U's three. Both projections and the SiLU round to BF16
+// before they are used, and the sigmoid is FP32.
+int qd_affine_swiglu(qd_affine f, uint32_t k, uint32_t n, uint32_t m, qd_op *op);
+
+#endif
