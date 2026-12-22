@@ -73,6 +73,7 @@ reasoning-bench-test
 scratch-pool-test
 nemochonk-convert-test
 server-queue-test
+server-compile-test
 server-queue-http-test
 reply-form-http-test
 server-catalog-test
