@@ -1,8 +1,8 @@
 # Attention replay
 
-> [Historical measurements](experiments.md#early-stage-gates). The Python runner moved to [the test oracle](../tests/reference/). Use [native generation](fixed-token-generation.md) for current commands.
+> [Historical measurements](../experiments.md#early-stage-gates). The Python runner moved to [the test oracle](../../tests/reference/). Use [native generation](../fixed-token-generation.md) for current commands.
 
-> This describes the Python runner's layer replay. The C decode loop instead saves each whole graph variant and patches its position-dependent parameters before replaying it, within the [native request bounds](native-engine.md#request-bounds) of up to 131,200 positions ([decode loop](native-engine.md#decode-loop)).
+> This describes the Python runner's layer replay. The C decode loop instead saves each whole graph variant and patches its position-dependent parameters before replaying it, within the [native request bounds](../native-engine.md#request-bounds) of up to 131,200 positions ([decode loop](../native-engine.md#decode-loop)).
 
 For short-row attention, Quench retains the layer's Metal operations and refreshes the append, selection, mask, attention and completed index-block positions before replay. This applies only to one-row decode or verification with up to four rows and context lengths through 8,192 tokens. Other paths use ordinary encoding. Saved parameter buffers are updated only between completed submissions. Operations eligible for replay must have exactly the expected position-dependent operations for its attention layout and must not use temporary CPU uploads.
 

@@ -1,14 +1,14 @@
 # Chained layer timing
 
-> [Historical stage gate](experiments.md#early-stage-gates). Combining submissions helped both engines. The [loader comparison](speed-experiments.md#full-backbone-read-only-mapping) later qualified the other route.
+> [Historical stage gate](../experiments.md#early-stage-gates). Combining submissions helped both engines. The [loader comparison](speed-experiments.md#full-backbone-read-only-mapping) later qualified the other route.
 
-**Decision at the time.** Hold Step 3. One command buffer per layer saves the native engine 0.25 to 0.5 ms per layer over one submission per stage, but oMLX gains as much or more from one evaluation per layer, so native stays behind on every full chunk. Removing the dispatch barriers inside the hyper-connection and DeltaNet stages saves 0.6 to 0.7 ms of GPU time per DeltaNet layer, which makes dependency-aware barriers worth building. This is a diagnostic and does not change the gate status. [Step 2 decision rules](benchmarks.md#kernel-gate) · [Back-to-back timing](back-to-back.md)
+**Decision at the time.** Hold Step 3. One command buffer per layer saves the native engine 0.25 to 0.5 ms per layer over one submission per stage, but oMLX gains as much or more from one evaluation per layer, so native stays behind on every full chunk. Removing the dispatch barriers inside the hyper-connection and DeltaNet stages saves 0.6 to 0.7 ms of GPU time per DeltaNet layer, which makes dependency-aware barriers worth building. This is a diagnostic and does not change the gate status. [Step 2 decision rules](../benchmarks.md#kernel-gate) · [Back-to-back timing](back-to-back.md)
 
 ## Method
 
-[chain_stages.py](../tools/chain_stages.py) builds one layer's four stages in order: attention hyper-connection, mixer, MLP hyper-connection and routed MoE. The DeltaNet chain uses layer 0. Only layer 3's attention stage was captured, so the attention chain uses it with layer 0's other three stages, which have the same shapes. Five arms alternate order by round, in blocks of 12 calls keeping the last 8, four rounds per case:
+[chain_stages.py](../../tools/chain_stages.py) builds one layer's four stages in order: attention hyper-connection, mixer, MLP hyper-connection and routed MoE. The DeltaNet chain uses layer 0. Only layer 3's attention stage was captured, so the attention chain uses it with layer 0's other three stages, which have the same shapes. Five arms alternate order by round, in blocks of 12 calls keeping the last 8, four rounds per case:
 
-- **Native chain:** the whole layer in one command buffer, through `stage_run_mask` in [stage_device.m](../src/stage_device.m).
+- **Native chain:** the whole layer in one command buffer, through `stage_run_mask` in [stage_device.m](../../src/stage_device.m).
 - **Native split:** one submission per stage, as the gate harness does.
 - **Native probe:** the chain without the barriers inside the hyper-connection and DeltaNet stages, 22 to 24 of the layer's dispatch barriers. Those kernels address memory by fixed geometry only, so the race stays in bounds, but their outputs are wrong. The probe is timed and never checked.
 - **oMLX chain:** all four stages evaluated together, then one synchronization.
@@ -16,7 +16,7 @@
 
 After the last round a barriered native chain and the last oMLX call were checked stage by stage against the captured boundaries. All 32 stage checks passed. Every block ran at nominal thermal state on AC power with zero new host swapouts.
 
-The run used the build at `c05f5c3`, before the [dense attention kernel](dense-attention.md) and the fused index scoring. Native attention-layer times are therefore older than the current graph. The DeltaNet-layer figures are current.
+The run used the build at `e8e055a`, before the [dense attention kernel](dense-attention.md) and the fused index scoring. Native attention-layer times are therefore older than the current graph. The DeltaNet-layer figures are current.
 
 ## Results
 

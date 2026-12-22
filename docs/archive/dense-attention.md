@@ -1,8 +1,8 @@
 # Dense attention on the first chunk
 
-> [Historical stage gate](experiments.md#early-stage-gates). For longer inputs see [fused scoring](fused-index-scoring.md). The [later attention gate](engine-audit.md#combining-attention-partitions) compares dense and sparse decode separately.
+> [Historical stage gate](../experiments.md#early-stage-gates). For longer inputs see [fused scoring](fused-index-scoring.md). The [later attention gate](engine-audit.md#combining-attention-partitions) compares dense and sparse decode separately.
 
-**Decision at the time.** Hold Step 3. A new dense attention kernel cuts the native sparse-attention stage at offset 0 from 6.8 ms to 4.0 to 4.2 ms back to back. Pinned oMLX takes 3.4 to 3.8 ms, so native is still 0.4 to 0.6 ms behind there, and the later offsets are unchanged. [Step 2 decision rules](benchmarks.md#kernel-gate) · [Back-to-back timing](back-to-back.md)
+**Decision at the time.** Hold Step 3. A new dense attention kernel cuts the native sparse-attention stage at offset 0 from 6.8 ms to 4.0 to 4.2 ms back to back. Pinned oMLX takes 3.4 to 3.8 ms, so native is still 0.4 to 0.6 ms behind there, and the later offsets are unchanged. [Step 2 decision rules](../benchmarks.md#kernel-gate) · [Back-to-back timing](back-to-back.md)
 
 ## Scope
 
@@ -10,7 +10,7 @@ Rows that see at most 512 four-token blocks attend to every cached token. In the
 
 ## What changed
 
-`attention_dense_tile` ran 32x32x128 matrix products across four simdgroups from device memory, with three barriers per 32-key block. [dense_attention.metal](../src/dense_attention.metal) follows the tiling of MLX's `attention_nax_dsplit`:
+`attention_dense_tile` ran 32x32x128 matrix products across four simdgroups from device memory, with three barriers per 32-key block. [dense_attention.metal](../../src/dense_attention.metal) follows the tiling of MLX's `attention_nax_dsplit`:
 
 - A threadgroup takes 64 query rows of one head. Each simdgroup owns 16 rows and half of the 256 channels.
 - The query slice and output accumulators stay in registers. Scores and weighted values are 16x32x16 multiply-accumulates.

@@ -1,6 +1,6 @@
 # Qwen4 small-row experiments, December 12
 
-On the 48 GiB M5 Max we tested two ideas from [TensorFold #7617](https://github.com/ashhart/TensorFold/pull/7617) against Quench at `1782b91`. All kernels here use Quench's affine layouts. TensorFold's TFP6 speed ratios do not predict oQ4 performance.
+On the 48 GiB M5 Max we tested two ideas from [TensorFold #7617](https://github.com/ashhart/TensorFold/pull/7617) against Quench at `dce9a30`. All kernels here use Quench's affine layouts. TensorFold's TFP6 speed ratios do not predict oQ4 performance.
 
 These pairs compare dispatch choices within each mode. For agreement with plain decoding use the later [verification sweep](qwen4-verification.md). The [subsequent Q4 and Q8 trials](engine-audit.md#q4-expert-and-q8-projection-alternatives) kept the existing verification kernels.
 
@@ -8,9 +8,9 @@ These pairs compare dispatch choices within each mode. For agreement with plain 
 
 The two-row verifier used to launch one grid with the two rows along Y. It read the weights independently for each row. Now two adjacent outputs per SIMD group share activation loads and both input rows share the same packed weights. We reuse the existing specialization for four through eight rows, with N = 2. This matters for batched depth-one MTP and sometimes for the tail of a longer generation. A full DFlash2 verification normally has more rows.
 
-The first experiment changed only two-row dispatch. Median decode IDs/s from three alternating fresh-process pairs on the [original checkpoint](swift-qwen4.md), excluding setup and prefill, were 155.05 → 188.17 on merge sort and 157.91 → 191.52 on divisibility. All six pairs improved and all 128 IDs per run matched the baseline of the same mode. Both depth-one builds differ from plain on divisibility at zero-based index 99. Peak reported footprint stayed below 640 MiB excluding most mapped weights. Thermal state 0 throughout. The first baseline saw 237,572 host swapouts. The other two coding baselines reached 155.05 and 155.15.
+The first experiment changed only two-row dispatch. Median decode IDs/s from three alternating fresh-process pairs on the [original checkpoint](../swift-qwen4.md), excluding setup and prefill, were 155.05 → 188.17 on merge sort and 157.91 → 191.52 on divisibility. All six pairs improved and all 128 IDs per run matched the baseline of the same mode. Both depth-one builds differ from plain on divisibility at zero-based index 99. Peak reported footprint stayed below 640 MiB excluding most mapped weights. Thermal state 0 throughout. The first baseline saw 237,572 host swapouts. The other two coding baselines reached 155.05 and 155.15.
 
-To repeat, render the code and reason prompts in `tools/adapter_bench.py` using `build/chat_cli`. Feed each JSON ID array to fresh baseline and candidate generators, reversing order in round two. Run in an [exclusive window](../AGENTS.md).
+To repeat, render the code and reason prompts in `tools/adapter_bench.py` using `build/chat_cli`. Feed each JSON ID array to fresh baseline and candidate generators, reversing order in round two. Run in an [exclusive window](../../AGENTS.md).
 
 ```sh
 MODEL="$HOME/models/Qwen4-35B-A3B-abliterated-oQ4-mtp"
@@ -47,8 +47,8 @@ Same generator protocol as above. Plain uses `--mtp 0`. DFlash2 uses `--dflash "
 | Plain | 127.26 → 129.14 | 127.27 → 128.77 |
 | DFlash2 | 293.23 → 296.02 | 316.88 → 319.10 |
 
-All six plain pairs improved. The first baseline in each workload ran slower. The DFlash2 differences are small and one pair regressed. These trials do not establish a DFlash2 gain. Thermal state stayed at 0, with no host swapouts during these pairs. Reported peak footprint was under 655 MiB. See [the earlier width comparison](swift-qwen4.md#greedy-verification) for differences between default DFlash2 and plain.
+All six plain pairs improved. The first baseline in each workload ran slower. The DFlash2 differences are small and one pair regressed. These trials do not establish a DFlash2 gain. Thermal state stayed at 0, with no host swapouts during these pairs. Reported peak footprint was under 655 MiB. See [the earlier width comparison](../swift-qwen4.md#greedy-verification) for differences between default DFlash2 and plain.
 
-On isolated servers the [ten strict-format tasks](swift-qwen4.md) passed 10/10 in 13.12 s on original DFlash2 and 10/10 in 18.09 s on Swift capped at four rows. Each model ran once, greedy, low effort, seed 117. The pinned 65,536-token request returned the correct Cedar inventory call on both. Cold / exact-retry first tool deltas were 13.746 / 0.156 s and 14.954 / 0.146 s respectively. Neither met 12 s cold. No paired server baseline was measured.
+On isolated servers the [ten strict-format tasks](../swift-qwen4.md) passed 10/10 in 13.12 s on original DFlash2 and 10/10 in 18.09 s on Swift capped at four rows. Each model ran once, greedy, low effort, seed 117. The pinned 65,536-token request returned the correct Cedar inventory call on both. Cold / exact-retry first tool deltas were 13.746 / 0.156 s and 14.954 / 0.146 s respectively. Neither met 12 s cold. No paired server baseline was measured.
 
 A final repeat of depth-one MTP with both changes enabled won six of six pairs. Coding went from 154.98 to 187.24 IDs/s and divisibility from 153.61 to 192.23. Each set of six runs had identical IDs and draft statistics. Thermal state was 1, peak reported footprint below 635 MiB and no host swapouts during those pairs. Depth one remains opt-in.

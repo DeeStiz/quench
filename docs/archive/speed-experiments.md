@@ -1,6 +1,6 @@
 # Append-only attention and packed-weight experiments
 
-> [Historical measurements](experiments.md#early-stage-gates). The Python runner moved to [the test oracle](../tests/reference/). Use [native generation](fixed-token-generation.md) for current commands.
+> [Historical measurements](../experiments.md#early-stage-gates). The Python runner moved to [the test oracle](../../tests/reference/). Use [native generation](../fixed-token-generation.md) for current commands.
 
 The Qwen4 replay keeps K and V in fixed-stride BF16 buffers. Each chunk appends its new K, V, index keys, and positions. It pools and normalizes the index blocks completed by that append. A replay imported from a fixture seeds its prefix once before timing. The dense path projects only the 128 index-key channels while all visible blocks fit in the dense window.
 
@@ -10,7 +10,7 @@ The dependent layer benchmark feeds each stage into the next, including the atte
 
 All 20 pinned oQ4 stage fixtures passed. The layer 0 replay also passed at all four offsets after wiring the Metal outputs and the corresponding oMLX outputs through the actual layer dependencies. Its native/oMLX median wall times were 9.78/8.64 ms at offset 0 and 9.40/8.45 ms at both long full-chunk offsets.
 
-The append-only attention stage improved at every measured offset. These are median wall times from separate back-to-back runs of the original `06dd0a2` and the append-only implementation. Each arm retained 48 samples at nominal thermals. Both builds passed all four attention fixtures.
+The append-only attention stage improved at every measured offset. These are median wall times from separate back-to-back runs of the original `69b8b59` and the append-only implementation. Each arm retained 48 samples at nominal thermals. Both builds passed all four attention fixtures.
 
 | Incoming tokens | Original Metal | Append-only Metal | Pinned oMLX, append-only run |
 | ---: | ---: | ---: | ---: |
@@ -52,7 +52,7 @@ The existing bundle captures all four stages for layer 0. For a rotated replay a
   build/stage_device.dylib build/stages.metallib >loader-pairs.json
 ```
 
-The loader timer covers reading or mapping the first weight through completion of the GPU touch. It excludes manifest validation and GPU kernel compilation. This measures GPU-ready loading separately from server startup and time to first token. [Step 2 acceptance criteria](benchmarks.md#kernel-gate)
+The loader timer covers reading or mapping the first weight through completion of the GPU touch. It excludes manifest validation and GPU kernel compilation. This measures GPU-ready loading separately from server startup and time to first token. [Step 2 acceptance criteria](../benchmarks.md#kernel-gate)
 
 Five warm-file-cache pairs on the M5 Max touched the same 21,011,529,242 bytes across 2,467 tensors and produced matching GPU checksums. The native loader took 3.45 s median (3.39–3.70 s) and raw MLX took 0.89 s (0.87–0.96 s). Peak process footprints were 19.74 GiB and 19.77 GiB. All measured arms stayed nominal with zero new swapouts. The bounds and checksum pass provide a loader baseline. The measured native path misses the loading threshold.
 
@@ -121,7 +121,7 @@ Quench can map contiguous resident tensor ranges from an open shard into a read-
 
 On the 48 GiB M5 Max the original byte-checksum benchmark loaded all 2,467 tensors in **0.205 s median**, versus **0.729 s** for raw MLX. Each fresh process started with warm file data. Native/reference time ratios in the five alternating pairs were 0.119, 0.362, 0.239, 0.371 and 0.282. All checksums matched, thermals stayed nominal, pressure stayed normal and host swapouts stayed flat. The highest sampled process footprints were 0.16 GiB for Quench and 19.80 GiB for MLX. A preceding writable private mapping incurred 57,396 host swapouts and was discarded.
 
-The fixed-token runner subsequently validated typed GPU reads on odd-offset tensors. Its inference loader qualified the loading route at 0.227 s median versus 0.731 s for raw MLX. [Generation loader measurements](fixed-token-generation.md#loading-the-original-shards) The 2,048-token prefill policy remains the fastest measured oMLX policy on this request. [Cold 64K measurements](prefill-request-timing.md) · [Acceptance thresholds](benchmarks.md#kernel-gate)
+The fixed-token runner subsequently validated typed GPU reads on odd-offset tensors. Its inference loader qualified the loading route at 0.227 s median versus 0.731 s for raw MLX. [Generation loader measurements](../fixed-token-generation.md#loading-the-original-shards) The 2,048-token prefill policy remains the fastest measured oMLX policy on this request. [Cold 64K measurements](prefill-request-timing.md) · [Acceptance thresholds](../benchmarks.md#kernel-gate)
 
 ```sh
 "$PY" tools/bench_loader.py pair "$MODEL" build/quench \
@@ -132,4 +132,4 @@ The fixed-token runner subsequently validated typed GPU reads on odd-offset tens
 
 The native runner reuses encoded dispatches for repeated one-row recurrent layers. On the Japan prompt with 32 output IDs, three alternating-order comparisons gave median decode rates of 34.28 tokens/s with graph reconstruction and 50.91 tokens/s with reuse. Across the 31 post-first tokens, median process CPU time fell from 0.498 s to 0.215 s. Median measured GPU time was 0.372 s and 0.369 s, respectively. All three pairs produced identical IDs under nominal thermals with zero new host swapouts. Use `--rebuild-layers` (now an option of the Python test reference's driver only) for the reconstruction control.
 
-Binding layer outputs directly to their next consumers removed 3,904 copies in the 32-token workload. It improved the paired decode rate by 4.5% at the median of five alternating-order pairs. Reported GPU time stayed between 0.360 s and 0.365 s in those ten arms. Compare against `--copy-boundaries` (now an option of the Python test reference's driver only). The two changes address distinct costs in command encoding and output copying. [Fixed-token generation and controls](fixed-token-generation.md)
+Binding layer outputs directly to their next consumers removed 3,904 copies in the 32-token workload. It improved the paired decode rate by 4.5% at the median of five alternating-order pairs. Reported GPU time stayed between 0.360 s and 0.365 s in those ten arms. Compare against `--copy-boundaries` (now an option of the Python test reference's driver only). The two changes address distinct costs in command encoding and output copying. [Fixed-token generation and controls](../fixed-token-generation.md)

@@ -1,12 +1,12 @@
 # Back-to-back stage timing
 
-> [Historical stage gate](experiments.md#early-stage-gates). The consecutive runs still trailed oMLX. [Submission overhead](submission-overhead.md) separates encoding from GPU time.
+> [Historical stage gate](../experiments.md#early-stage-gates). The consecutive runs still trailed oMLX. [Submission overhead](submission-overhead.md) separates encoding from GPU time.
 
-**Decision at the time.** Hold Step 3. Timed in blocks of consecutive dispatches, with no idle gaps, native is still slower than pinned oMLX in 18 of 20 cases in both runs. The idle gaps in the alternating gate were not hiding a native lead. This is a diagnostic and does not change the gate status. [Step 2 decision rules](benchmarks.md#kernel-gate) · [Submission overhead](submission-overhead.md)
+**Decision at the time.** Hold Step 3. Timed in blocks of consecutive dispatches, with no idle gaps, native is still slower than pinned oMLX in 18 of 20 cases in both runs. The idle gaps in the alternating gate were not hiding a native lead. This is a diagnostic and does not change the gate status. [Step 2 decision rules](../benchmarks.md#kernel-gate) · [Submission overhead](submission-overhead.md)
 
 ## Method
 
-[burst_stages.py](../tools/burst_stages.py) runs each engine in blocks of 12 consecutive dispatches of one stage and keeps the last 8 of each block. Each case has four rounds, and the engine that goes first alternates. The oMLX call arguments and cache objects are built before the block, so nothing runs between timed calls: the longest gap between kept calls was 0.04 ms for either engine. Each oMLX call still evaluates and synchronizes its outputs, and each native call waits for completion.
+[burst_stages.py](../../tools/burst_stages.py) runs each engine in blocks of 12 consecutive dispatches of one stage and keeps the last 8 of each block. Each case has four rounds, and the engine that goes first alternates. The oMLX call arguments and cache objects are built before the block, so nothing runs between timed calls: the longest gap between kept calls was 0.04 ms for either engine. Each oMLX call still evaluates and synchronizes its outputs, and each native call waits for completion.
 
 After the last round, the last oMLX call is checked against the captured boundary and the native output against the frozen tolerance, both untimed. All 20 cases matched in both runs. Both runs were on AC power at nominal thermal state throughout, with normal memory pressure and zero new host swapouts during each measured case.
 

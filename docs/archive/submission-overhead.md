@@ -1,12 +1,12 @@
 # Stage submission overhead
 
-> [Historical stage gate](experiments.md#early-stage-gates). [Chained layers](chained-layers.md) tested whether fewer submissions also helped against a similarly grouped reference.
+> [Historical stage gate](../experiments.md#early-stage-gates). [Chained layers](chained-layers.md) tested whether fewer submissions also helped against a similarly grouped reference.
 
-**Decision at the time.** Hold Step 3. Reusing one command allocator and command buffer removes 0.14 to 0.35 ms of wall time per stage in three of four back-to-back probes; the 32K MoE stage did not change. The alternating gate does not show it: there the native wall median still exceeds native GPU time by 0.16 to 0.70 ms, and the native median is still higher than pinned oMLX in 18 of 20 cases. [Step 2 decision rules](benchmarks.md#kernel-gate) · [Staged projection kernel](staged-projection.md)
+**Decision at the time.** Hold Step 3. Reusing one command allocator and command buffer removes 0.14 to 0.35 ms of wall time per stage in three of four back-to-back probes; the 32K MoE stage did not change. The alternating gate does not show it: there the native wall median still exceeds native GPU time by 0.16 to 0.70 ms, and the native median is still higher than pinned oMLX in 18 of 20 cases. [Step 2 decision rules](../benchmarks.md#kernel-gate) · [Staged projection kernel](staged-projection.md)
 
 ## Where the wall time went
 
-`stage_phase_seconds` in [stage_device.m](../src/stage_device.m) now reports five phases of the last submission. Medians of 25 submissions of the 32K DeltaNet graph, in milliseconds:
+`stage_phase_seconds` in [stage_device.m](../../src/stage_device.m) now reports five phases of the last submission. Medians of 25 submissions of the 32K DeltaNet graph, in milliseconds:
 
 | Phase | New objects, back to back | New objects, after 200 ms idle | Reused, back to back | Reused, after 200 ms idle |
 | --- | ---: | ---: | ---: | ---: |

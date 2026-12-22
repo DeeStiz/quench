@@ -1,8 +1,8 @@
 # Qwen4 oQ4 kernel gate on December 7, 2026
 
-> [Historical measurements](experiments.md#early-stage-gates). The Python runner moved to [the test oracle](../tests/reference/). Use [native generation](fixed-token-generation.md) for current commands.
+> [Historical measurements](../experiments.md#early-stage-gates). The Python runner moved to [the test oracle](../../tests/reference/). Use [native generation](../fixed-token-generation.md) for current commands.
 
-**Initial router-only run.** The Metal 4 router projection passes numerical replay. Across the original run and two repeat runs, MLX finished sooner in 59 of 60 synchronized dispatch pairs on the long-prompt fixtures. The subsequent [four-stage comparison](four-stage-gate.md) covers the routed experts and scatter, Gated DeltaNet, sparse attention, and both hyper-connections. Neither the 12.0-second prefill route nor the GPU-ready loader route has a qualifying native result. [Current full-gate decision](step2-parity.md) · [Decision criteria](benchmarks.md#kernel-gate)
+**Initial router-only run.** The Metal 4 router projection passes numerical replay. Across the original run and two repeat runs, MLX finished sooner in 59 of 60 synchronized dispatch pairs on the long-prompt fixtures. The subsequent [four-stage comparison](four-stage-gate.md) covers the routed experts and scatter, Gated DeltaNet, sparse attention, and both hyper-connections. Neither the 12.0-second prefill route nor the GPU-ready loader route has a qualifying native result. [Current full-gate decision](step2-parity.md) · [Decision criteria](../benchmarks.md#kernel-gate)
 
 ## Pinned server timings
 

@@ -2,7 +2,7 @@
 
 The first target is the installed seven-shard **`TokenAI-zer/Qwen4-35B-A3B-abliterated-oQ4-mtp`** on the 48 GiB M5 Max. The intended Q6 comparison is **`TokenAI-zer/Qwen4-35B-A3B-abliterated-oQ6-mtp`** from the same publisher. Use each checkpoint’s original weights, guided by the upstream model card and the [Qwen4-35B-A3B vLLM serving recipe](https://recipes.vllm.ai/Qwen/Qwen4-35B-A3B). [oQ4 model card](https://huggingface.co/TokenAI-zer/Qwen4-35B-A3B-abliterated-oQ4-mtp) · [oQ6 model card](https://huggingface.co/TokenAI-zer/Qwen4-35B-A3B-abliterated-oQ6-mtp)
 
-The [native engine](native-engine.md) runs oQ4 text with BF16 activations, up to 2,048 prefill rows per chunk and 131,200 positions. [Accuracy comparisons](fixed-token-generation.md#accuracy-against-omlxs-own-noise) use pinned oMLX and specific configurations. The [December 11 tool test](dflash-performance.md) used DFlash2 and NVFP4. The [December 14 matched server build](engine-audit.md#final-build) uses DFlash2 and BF16 KV after the [12,000-ID precision comparison](engine-audit.md#precision-choice). oQ6 fit and throughput are unmeasured.
+The [native engine](native-engine.md) runs oQ4 text with BF16 activations, up to 2,048 prefill rows per chunk and 131,200 positions. [Accuracy comparisons](fixed-token-generation.md#accuracy-against-omlxs-own-noise) use pinned oMLX and specific configurations. The [December 11 tool test](archive/dflash-performance.md) used DFlash2 and NVFP4. The [December 14 matched server build](archive/engine-audit.md#final-build) uses DFlash2 and BF16 KV after the [12,000-ID precision comparison](archive/engine-audit.md#precision-choice). oQ6 fit and throughput are unmeasured.
 
 For Jundot’s mixed-precision trellis exports, see the [oQh v2 layout, validation and comparison](trellis.md). The shard counts, sizes and precision assumptions below describe the TokenAI-zer checkpoints.
 
@@ -60,7 +60,7 @@ Seven chat renders gave the same IDs as the oQ4 tokenizer. A separate comparison
 
 ### Kernel design targets
 
-The following items describe optimization directions. See [measured experiments](qwen4-history.md#experiments-and-findings) for accepted and rejected changes.
+The following items describe optimization directions. See [measured experiments](archive/qwen4-history.md#experiments-and-findings) for accepted and rejected changes.
 
 - **Quantization and hot-kernel coverage.** Read the default and per-module settings from the config and validate the associated weight, scale, and bias tensors. The oQ4 backbone mainly uses affine 4-bit groups of 64. The output head already uses 6-bit groups of 64. Other projections (including hyper-connection projections, which stay homogeneous and fusable when kept at 8-bit g64) use 8-bit groups of 64 or 128, and the n-gram table uses 4-bit groups of 32. The 40 backbone routers and the MTP router store BF16 weights. Read the declared dtype. In Step 0 record the reference input, weight, accumulator and pre-selection score dtypes and cast points. Verify an FP32 compute path against the recorded scores and expert IDs before timing it. oQ6 also needs a 6-bit group-of-32 row decoder for the table and first-class **6-bit affine tensor-op token-grouped `gather_qmm`** (with fused SwiGLU and indirect row mapping) so oQ6 prefill is not stranded on a slow fallback. Keep BF16 and integer tensors in their declared formats. To avoid kernel sprawl across mixed formats, hand-tune only the hot kernels (4-bit and 6-bit g64 MoE/GEMM/GEMV, 1–2-row register column-tile GEMV, skinny verify GEMMs for small multi-row batches `M = 9..48` with higher K-split on vocab-sized heads, Gated DeltaNet, sparse attention, and hyper-connections) and serve non-bottleneck projections through one MSL function-constant-parameterized fallback kernel or compact row decoder.
 - **Architecture-specific kernel fusions (clean-room Metal 4 / MSL designs).**
@@ -70,7 +70,7 @@ The following items describe optimization directions. See [measured experiments]
   - **MoE decode and optional INT8-activation prefill:** Evaluate fusing the dense shared expert with routed MoE during decode/verify alongside low-dispatch launches for `M = 1..4` steps, and prune layer 39’s post-KV compute during prefill to read rows only. Default Qwen4 prefill to **16-bit/BF16 activations** (ecosystem testing showed 4K INT8 prefill gave no speedup on Qwen4 with higher KL, while 64K saw gains on oQ6). Keep register-decoded **QxA8** tensor-op GEMM/MoE prefill—unpacking packed Q4/Q6 weights directly into INT8 tensor-op fragments against dynamically quantized INT8 activations with per-group FP32 affine correction and zero unpacked device-memory staging—strictly as an explicitly opt-in lossy prefill mode (never mixed into the primary 16-bit baseline), keeping decode, verification, down-projections, and MTP on 16-bit activations.
 ### Metadata fingerprints
 
-These SHA-256 fingerprints identify the installed oQ4 metadata and prompt encoder. Pair them with the [shard digests](dflash-performance.md#how-to-reproduce) or the pinned Hub revision when comparing runs.
+These SHA-256 fingerprints identify the installed oQ4 metadata and prompt encoder. Pair them with the [shard digests](archive/dflash-performance.md#how-to-reproduce) or the pinned Hub revision when comparing runs.
 
 | Installed file | SHA-256 |
 | --- | --- |
@@ -112,7 +112,7 @@ The n-gram table (PLE) spans 128 shards × 3 affine tensors (`weight`, `scales`,
 
 In the raw safetensors shards, each row’s `weight`, `scales`, and `biases` reside in three separate tensors, causing up to **3 random SSD page reads per unique row**. Reading through standard buffered `pread` or `mmap` also pulls touched 16 KiB pages into macOS’s unified buffer cache, risking 12–17 GiB of OS file-cache pressure on a 48 GiB Mac.
 
-The engine gathers row pieces concurrently from mapped files. [PLE measurements](baseline.md) cover the switch from separate reads. The following are design options for further I/O experiments. A row LRU and prefetch did not show a reliable win in [earlier trials](qwen4-history.md#experiments-and-findings).
+The engine gathers row pieces concurrently from mapped files. [PLE measurements](archive/baseline.md) cover the switch from separate reads. The following are design options for further I/O experiments. A row LRU and prefetch did not show a reliable win in [earlier trials](archive/qwen4-history.md#experiments-and-findings).
 
 - **Host-side `int64` hashing and early scheduling:** Compute all bigram/trigram row indices on the C23 host in exact 64-bit integer arithmetic as soon as token IDs are known, and start gathers before GPU block `layers.0`. Overlap staging with that first block and wait for the rows before `layers.1` consumes them.
 - **Fast raw-shard path (zero conversion):** Keep n-gram tensors out of resident Metal buffers (see [shard wiring](runtime.md#memory-across-mac-sizes)) and split prefill from decode access:
