@@ -47,4 +47,6 @@ The [first pilot](muse-glimmer-engines.md#int8-prefill-quality) used one step pe
 
 - `make int8-prefill-test` checks which Macs take the path and the size of every dispatch, without a GPU.
 - `make muse-glimmer-config-test` checks each graph: every target projection from 64 rows up, one pack per input, buffers large enough, nothing in drafting.
+- `make int8-prefill-gpu-test` compares the kernels with scalar code on made-up data: each code and step exactly, and the products within the rounding of their FP32 sums. It needs the GPU to itself, so stop a running server first.
+- `tools/bench_prefill.py` times the first token of long prompts with both precisions, in alternating fresh processes.
 - To force a fallback on an M5, set `QUENCH_GPU_FAMILY=9` or `QUENCH_MACOS=26.2` ([hardware](hardware.md#simulating-an-older-gpu)).

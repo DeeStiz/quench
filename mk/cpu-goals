@@ -113,4 +113,5 @@ cli-test
 options-doc-test
 lfm3-config-test
 logit-score-test
+bench-prefill-test
 int8-prefill-test

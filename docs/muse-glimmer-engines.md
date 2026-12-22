@@ -4,8 +4,10 @@ December 19, 2026. The build at [`bca6563`](https://github.com/DeeStiz/quench/co
 uses Meta's INT4 weights, BF16 activations and KV, and an optional
 DFlash-2 assistant. On the 48 GiB M5 Max, the [OpenCode setup](muse-glimmer.md#tuning-an-opencode-session)
 keeps xhigh and limits the target to five rows including the anchor.
-The sampler and INT8 experiments below were private builds.
-Neither changed the release.
+The sampler and INT8 experiments below were private builds and did not
+change that release. INT8 prompts have since become
+[an option](int8-prefill.md) with a finer rounding step than the one tested
+here.
 
 ## What made the session faster?
 
@@ -278,9 +280,9 @@ remain possible confounders. The time over all 24 tasks fell from 351.41
 to 297.98 s, but the model also generated 14,285 IDs instead of 16,088.
 The total conflates faster prefill with shorter replies.
 
-Keep the released BF16 configuration for reproducible comparisons.
-A future precision option would need a broader task sample and paired
-timings without score logging.
+Keep BF16 for reproducible comparisons. The [guide](int8-prefill.md) has the
+wider task sample and paired timings that this pilot lacked, measured on
+the released kernels.
 
 ## Keeping long histories stable
 

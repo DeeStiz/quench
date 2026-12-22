@@ -36,8 +36,9 @@ for an on/off comparison. On the recorded 12-request xhigh path on
 See [what made xhigh faster](muse-glimmer-engines.md) for the latest
 replay, a fresh tool-driven coding task and the differences between
 Quench, MLX and Meta's Mac path. The checkpoint label INT4 describes
-the weights. Quench still uses BF16 activations and KV. The experimental
-sampler and INT8 prompt kernels are unavailable in the server.
+the weights. Quench uses BF16 activations and KV unless
+[8-bit prompts](int8-prefill.md) are turned on. The experimental sampler
+is unavailable in the server.
 
 Use [follow-up timings](muse-glimmer-performance.md) for changes on
 the recorded OpenCode conversation. The tables below document earlier
@@ -141,6 +142,7 @@ use the project interpreter to run the following checks.
 | `src/muse_glimmer_config.{h,c}` | Parses and validates `config.json` (`fractional_q4`, `bits=4`, `group_size=256`, `head_dim=128`, layer pattern and NoPE invariant) and checks every backbone tensor's name, dtype, shape and 8-byte alignment. |
 | `src/muse_glimmer_graph.{h,c}` | Metal-free forward graph builder on `qd_scratch_pool`, shared with the planner; registers `mg15_*` kernel signatures (`byte_reads` marks mapped weight slots including `mg15_norm_rope` slot 1). |
 | `src/muse_glimmer.metal` | `mg15_q4_embed`, `mg15_q4_matvec_m1`, `mg15_q4_matvec`, double-buffered `64×64` MPP `mg15_q4_staged`, fused `mg15_q4_swiglu`, `mg15_norm_rope`, `mg15_kv_append`, GQA-grouped `mg15_local_gqa_parts`/`mg15_global_gqa_parts`/`mg15_attn_merge`, barrier-free `16×32` MPP `mg15_prefill_local`/`mg15_prefill_global`, `mg15_attn_gate`, `mg15_swiglu`, `mg15_residual_add`, `mg15_copy_row`, `mg15_softcap`, `mg15_argmax`. |
+| `src/int8_prefill.{h,c,metal}` | Prompt projections with [8-bit inputs](int8-prefill.md) on an M5, off by default. The assistant and generated tokens never use them. |
 | `src/muse_glimmer.c` | Token engine adapter (`qd_muse_glimmer_adapter_ops`): greedy generation, `qs_sampler` sampling, exact retry and ring-safe live prefix reuse, optional residual taps. |
 | `src/muse_glimmer_draft.{h,c}` | Validates the packed assistant, builds the prompt-specific vocabulary shortlist and selects a verification width. The graph builder emits its taps and predictions. |
 | `src/muse_glimmer_prefix.{h,c}` | Optional restart checkpoint format, validation and disk limits. |

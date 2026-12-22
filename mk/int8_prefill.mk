@@ -16,9 +16,11 @@ build/int8_prefill_gpu_test: $(OBJ)/tests/int8_prefill_gpu_test.o $(OBJ)/src/int
 int8-prefill-gpu-test: build/int8_prefill_gpu_test build/stages.metallib
 	sh tests/qwen35_gpu_guard.sh build/int8_prefill_gpu_test build/stages.metallib
 
-.PHONY: int8-prefill-test logit-score-test
+.PHONY: int8-prefill-test logit-score-test bench-prefill-test
 int8-prefill-test: build/int8_prefill_test
 	./build/int8_prefill_test
 logit-score-test:
 	$(PYTHON) tests/logit_score_test.py
-portable-test: int8-prefill-test logit-score-test
+bench-prefill-test:
+	$(PYTHON) tests/bench_prefill_test.py
+portable-test: int8-prefill-test logit-score-test bench-prefill-test
