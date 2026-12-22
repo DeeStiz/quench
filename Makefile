@@ -58,7 +58,7 @@ PLAN_SOURCES := src/check.c src/model_plan.c src/plan_qwen4.c src/plan_inkling2.
   src/nemotron_h_config.c src/qwen35_config.c src/inkling2_config.c src/gemma4_config.c \
   src/dflash_check.c src/qwen4_config.c src/dspark_check.c src/bind_layout.c \
   src/scratch_pool.c src/decode_graph.c src/decode_build.c src/decode_build_layers.c src/decode_build_draft.c src/nemotron_h_graph.c src/qwen35_ops.c \
-  src/qwen35_forward.c src/inkling2_graph.c src/qwen3_tts_config.c \
+  src/qwen35_forward.c src/qwen35_step.c src/inkling2_graph.c src/qwen3_tts_config.c \
   src/mistral5_config.c src/plan_mistral5.c src/nemochonk_graph.c src/nemochonk_residual.c \
   src/nemochonk_gdp.c src/nemochonk_attn.c src/nemochonk_moe.c \
   src/affine_format.c \
@@ -185,7 +185,7 @@ scratch-pool-test: build/scratch_pool_test
 # The adapters' graph builders, which quench check runs for scratch, against
 # the bytes their engines reported.
 GRAPH_SCRATCH := $(addprefix $(OBJ)/src/,scratch_pool.o decode_graph.o checkpoint.o \
-  nemotron_h_graph.o nemotron_h_config.o qwen35_forward.o qwen35_ops.o qwen35_config.o \
+  nemotron_h_graph.o nemotron_h_config.o qwen35_forward.o qwen35_ops.o qwen35_step.o qwen35_config.o \
   inkling2_graph.o inkling2_config.o)
 build/graph_scratch_test: $(OBJ)/tests/graph_scratch_test.o $(GRAPH_SCRATCH)
 	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -lm -o $@
