@@ -152,6 +152,15 @@ class ManifestLintTest(unittest.TestCase):
             f"portable-test prerequisites missing from mk/cpu-goals: {unchecked}",
         )
 
+    def test_shader_commands_name_a_macos_version(self):
+        # Without one, the linker marks a library as needing the building Mac's
+        # own macOS, and an older one may refuse to load it.
+        for mf in [REPO / "Makefile", *sorted((REPO / "mk").glob("*.mk"))]:
+            for line in mf.read_text().splitlines():
+                if "$(METALC)" in line:
+                    with self.subTest(file=mf.name, line=line.strip()):
+                        self.assertIn("-mmacosx-version-min=", line)
+
     def test_signature_masks_are_well_formed(self):
         synced = synced_portable_set()
         c_files = [
