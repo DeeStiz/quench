@@ -479,16 +479,45 @@ These rows all start from one reading of the story, and Supertonic speaks it a l
 | Groups of 128, as in `Uncensored-QAD-Q4-MLX` | The kernels pass the same tests at 128. No such file has been run. | Refused for now. |
 | [Shorter vocabulary](muse-glimmer.md#native-dflash-2) for the assistant | It gathers rows of a packed head. | Off for MLX files. Its cost was not measured. |
 
-**Meta's INT4 file exceeds the draft test's limit from 6 rows.** `tests/muse_glimmer_draft_gpu.py` read each BF16 score with its bytes swapped, so its limit for wide blocks (KL 0.03 from plain decoding) never applied. Read correctly, the MLX file passes and the INT4 file does not. `main` runs the same operations with the same kernels on that file, so MLX support did not cause this.
+## December 22, 2026: wide draft blocks for Glimmer's INT4 file
 
-| Turns of the test, INT4 file | Up to 5 rows | 6 rows | 16 rows |
+Draft blocks of 6 to 16 rows use [matrix kernels](muse-glimmer-performance.md#sixteen-row-verification) that round differently from plain decoding. `tests/muse_glimmer_draft_gpu.py` allows the final scores of a turn a KL of 0.03 from plain decoding. It had read each BF16 score with its bytes swapped, so the limit never applied. Read correctly, the [oQ4e file](#december-22-2026-mlx-files-for-muse-glimmer) passes and Meta's INT4 file does not. MLX support did not cause this: the INT4 file runs the same operations as before.
+
+**On the test's own prompt, two turns decide.** That prompt repeats one line 330 times. An FP32 pass on the CPU scored seven of its 22 turns, with those over the limit among them. KL to FP32 at the end of each turn:
+
+| Prompt IDs, reply IDs | Plain | 6 rows | 16 rows |
 | --- | --- | --- | --- |
-| 500-ID prompt, 4 IDs | same as plain | KL 0.367 | KL 0.367 |
-| 2,041-ID prompt, 5 IDs | same as plain | last ID differs | last ID differs |
-| 2,041-ID prompt, 39 IDs | same as plain | KL 0.031 | KL 0.014 |
-| The other 19 | same as plain | KL 0.013 or less | KL 0.013 or less |
+| 500, 4 | 0.1865 | 0.0437 | 0.0437 |
+| 2,041, 5 | 0.0904 | 0.2472 | 0.2472 |
+| 2,041, 39 | 0.0045 | 0.0279 | 0.0094 |
+| 3,000, 4 | 0.0107 | 0.0251 | 0.0251 |
+| 4,111, 17 | 0.0037 | 0.0023 | 0.0033 |
+| 900, 3 | 0.0026 | 0.0026 | 0.0026 |
+| 1,500, 6 | 0.0022 | 0.0023 | 0.0023 |
+| Mean | 0.0430 | 0.0501 | 0.0477 |
 
-On the 500-ID prompt the top ID stays the same but gets 71% instead of 33%. Of 353 draws, 7 differ at 6 rows and 8 at 16, within the test's limit of 5%. The cause is open. An FP32 pass over these turns is under way, to show which side is right.
+The first two rows decide the mean. Without the first, wide blocks are 2.7 and 2.5 times as far from FP32 as plain decoding. Without the second, they are 0.5 and 0.4 times as far. On the first, the top ID gets 33% in plain decoding, 71% in wide blocks and 60% in FP32. On the second, wide blocks draw a last ID that neither plain decoding nor FP32 prefers.
+
+**On ordinary text, wide blocks are as close to FP32 as plain decoding.** Four prompts of 153 to 2,727 IDs, scored over the first 32 IDs of each reply, with every block at full width (`make muse-glimmer-wide-test`). The rule was set before the run: a mean KL of at most 1.25 times plain's, at most 2 more positions above 0.03, and at most 2 fewer of FP32's top IDs.
+
+| 128 positions | Plain | 6 rows | 16 rows |
+| --- | --- | --- | --- |
+| Mean KL to FP32 | 0.00028 | 0.00029 | 0.00030 |
+| Positions above 0.03 | 0 | 0 | 0 |
+| FP32's top ID chosen | 128 | 128 | 127 |
+
+Both widths pass, so the limit stays at 16 rows. The largest single change was from 0.0040 to 0.0102, at 16 rows.
+
+**The draft test now checks every position, and fails at 6 rows.** It moved to ordinary text for wide blocks, on sampled and greedy turns of up to 4,160 IDs. Two versions ran on the INT4 file:
+
+| Check against plain decoding | Result at 6 rows |
+| --- | --- |
+| Last row of each turn, KL below 0.03 | at most 0.00096 |
+| Draws that differ, at most 5% | 25 of 381 (the same 25 at 16 rows) |
+| Row behind every ID, KL below 0.03 | 0.373 at the 29th ID after a 4,100-ID prompt |
+
+- **Draws are no measure of accuracy.** The sampler walks the candidates in order of score, so two near-tied IDs that swap places change the draw while the distribution hardly moves. In the FP32 comparison above, a random draw would differ from plain decoding's at 0.93% of positions with FP32's own scores, 0.39% with 6 rows and 0.88% with 16. On one final row with a KL of 0.0005 the chance is 34%. The test now counts these draws without a limit.
+- **The 0.373 is unexplained.** The earlier version looked only at last rows and missed it. The run did not keep its rows and stopped before 16. The test now saves them (`--rows`) and reports every width. Whether plain decoding or the wide block is closer to FP32 there is [open](current-status.md#models-and-features).
 
 ## December 22, 2026: NemoChonk copies a ledger wrongly
 

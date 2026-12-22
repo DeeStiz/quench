@@ -138,24 +138,32 @@ def run(model, saved, out, build, assistant=None):
     np.savez(out, **result)
 
 
+def widen(bf16):
+    return (bf16.astype(np.uint32) << 16).view(np.float32)
+
+
 def wide(model, saved, out, build, assistant):
     todo, build = list(cases(np.load(saved))), Path(build)
     options = {"model": model, "metallib": str(build / "stages.metallib"), "capacity": CAPACITY,
                "chunk": CHUNKS[0]}
     # A block never reaches past max_tokens, so keep going for one more block.
-    count, result = STEPS + max(BLOCKS), {}
+    count, wrong, result = STEPS + max(BLOCKS), 0, {}
     for rows in (1, *BLOCKS):
         draft = {"dflash": assistant, "dflash_max_rows": rows} if rows > 1 else {}
         with tempfile.TemporaryDirectory() as tmp:
             replies = session(build / "stream_wide_cli", options | draft, [
                 {"ids": ids, "max_tokens": count, "follow_ids": made[:count], "row_file": f"{tmp}/{i}"}
                 for i, ids, made in todo])
-            for i, _, _ in todo:
-                raw = np.fromfile(f"{tmp}/{i}", np.uint16)
-                result[f"{rows} rows, {i}"] = raw.reshape(count, -1)[:STEPS]
+            for (i, _, _), reply in zip(todo, replies, strict=True):
+                raw = np.fromfile(f"{tmp}/{i}", np.uint16).reshape(count, -1)
+                result[f"{rows} rows, {i}"] = raw[:STEPS]
+                # The greedy draw shows that a row belongs to its position.
+                scores, drawn = widen(raw), np.array([[step[0]] for step in reply["steps"]])
+                wrong += (np.take_along_axis(scores, drawn, -1)[:, 0] != scores.max(-1)).sum()
         print(f"{rows} rows: accepted {sum(r['accepted'] for r in replies)} of "
               f"{sum(r['proposed'] for r in replies)} drafts", flush=True)
     np.savez(out, **result)
+    assert not wrong, f"{wrong} rows are not the ones their IDs were drawn from"
 
 
 def judge(exact, scores):
@@ -166,7 +174,7 @@ def judge(exact, scores):
     failed = False
     for rows in (1, *BLOCKS):
         raw = np.concatenate([scores[f"{rows} rows, {i}"][:STEPS] for i in names])
-        got = (raw.astype(np.uint32) << 16).view(np.float32)
+        got = widen(raw)
         kl, _ = distance(f32, got)
         far, same = (kl > FAR).sum(), (got.argmax(-1) == f32.argmax(-1)).sum()
         print(f"{'plain' if rows == 1 else f'blocks of {rows}'}, {len(kl)} positions: mean KL to FP32 "

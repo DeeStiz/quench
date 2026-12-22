@@ -16,7 +16,8 @@
 // Glimmer only: "follow_ids" feeds recorded IDs back through the mutable
 // stream callback. "steps" retains each target draw and the draft counters
 // immediately before replacing it, plus elapsed wall time from stream start.
-// "row_file": PATH also writes the BF16 scores behind every draw to PATH.
+// "row_file": PATH writes the BF16 scores behind every draw to PATH, with or
+// without "follow_ids".
 #include "../src/adapter.h"
 #include "../src/engine.h"
 #include "../src/turn_state.h"
@@ -99,9 +100,9 @@ static void write_row(sink *s) {
 static int emit(void *context, uint32_t *ids, uint32_t count) {
   sink *s = context;
   for (uint32_t i = 0; i < count; ++i) {
+    if (s->rows)
+      write_row(s);
     if (s->follow) {
-      if (s->rows)
-        write_row(s);
       json_array_append_new(s->steps, json_pack("[i,i,i,f]", (int)ids[i],
                             (int)s->result->mtp[0], (int)s->result->mtp[1],
                             seconds() - s->start));
@@ -256,12 +257,13 @@ int main(void) {
       const char *row_file = json_string_value(json_object_get(c, "row_file"));
       int invalid = (s.follow && (fixed || stops || s.stop_after ||
                                   !valid_path(e, s.follow, q.max_tokens))) ||
-                    (row_file && (!s.follow || !(s.rows = fopen(row_file, "wb")))) ||
+                    (row_file && (fixed || !e || strcmp(qd_engine_arch(e), "muse_glimmer") ||
+                                  !(s.rows = fopen(row_file, "wb")))) ||
                     (want_resume && !saved_turn);
+      s.result = &r;
+      s.engine = e;
       if (s.follow && !invalid) {
         s.steps = json_array();
-        s.result = &r;
-        s.engine = e;
         s.start = seconds();
       }
       if (e && fixed && !invalid) {
