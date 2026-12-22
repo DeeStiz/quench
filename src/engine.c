@@ -287,9 +287,10 @@ static int setup(qd_engine *e, const char *directory, const char *metallib) {
   if (o->copy_gram && qd_decoder_copy(e->decoder, o->copy_gram, copy_limit(o), NULL, 0,
                                        o->capacity + 1))
     return decoder_error(e, "copy drafts");
-  if (o->bulk_copy && (!o->copy_gram || !e->dflash))
+  const qd_qwen4_options *own = o->ext_arch == QD_ARCH_QWEN4 ? o->arch_ext : NULL;
+  if (own && own->bulk_copy && (!o->copy_gram || !e->dflash))
     return fail(error, size, "bulk copies require DFlash2 and copied drafts");
-  qd_decoder_bulk_copy(e->decoder, o->bulk_copy);
+  qd_decoder_bulk_copy(e->decoder, own && own->bulk_copy);
   if (o->variant_limit &&
       qd_decoder_variant_limit(e->decoder, o->variant_limit))
     return decoder_error(e, "variant limit");

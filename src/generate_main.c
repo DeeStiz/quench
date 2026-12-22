@@ -164,7 +164,9 @@ int main(int argc, char **argv) {
     } else if (!strcmp(a, "--omlx-prefill-schedule")) {
       o.reserve_last = 1;
     } else if (!strcmp(a, "--bulk-copy")) {
-      o.bulk_copy = 1;
+      static const qd_qwen4_options bulk = {.bulk_copy = 1};
+      o.ext_arch = QD_ARCH_QWEN4;
+      o.arch_ext = &bulk;
     } else if (!strcmp(a, "--copy-drafts")) {
       o.copy_gram = 8;
       if (i + 1 < argc && argv[i + 1][0] != '-' &&

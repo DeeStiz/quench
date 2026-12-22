@@ -634,10 +634,14 @@ static int reopen(server *s) {
                          .park_bytes = (uint64_t)(m->cache.park_gib * (1ull << 30)),
                          .kv_cache_q4 = m->cache.kv_cache_q4,
                          .no_dspark = s->cfg->no_dspark,
-                         .bulk_copy = s->cfg->bulk_copy && m->arch == QD_ARCH_QWEN4 && m->dflash[0],
                          .dflash_max_rows = m->dflash_max_rows,
                          .dflash_dir = m->dflash[0] ? m->dflash : NULL,
                          .mtp_optional = 1};
+  static const qd_qwen4_options bulk = {.bulk_copy = 1};
+  if (s->cfg->bulk_copy && m->arch == QD_ARCH_QWEN4 && m->dflash[0]) {
+    o.ext_arch = QD_ARCH_QWEN4;
+    o.arch_ext = &bulk;
+  }
   qd_plan = (tune_plan){0};
   if (pol->supports_tuning) {
     if (s->cfg->chunk) o.chunk = s->cfg->chunk;

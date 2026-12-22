@@ -809,9 +809,8 @@ void qd_decoder_bulk_copy(qd_decoder *d, int on) { d->bulk_copy = on; }
 
 // Rows for a bulk copy block here, or 0. The drafts go to guesses.
 static uint32_t bulk_rows(qd_decoder *d, uint32_t room, uint32_t *guesses) {
-  // The masked plan of short contexts and a presence penalty that changes
-  // between groups of rows stay with ordinary copy blocks.
-  if (!d->bulk_copy || !d->dflash || d->position < 2051 || d->sample.presence != 0.f ||
+  // Short contexts, which take the masked plan, stay with ordinary blocks.
+  if (!d->bulk_copy || !d->dflash || d->position < 2051 ||
       !qd_model_has_fast_decode(d->model) || !d->has_topk_meta ||
       (d->sampling && !d->gpu_topk))
     return 0;
@@ -859,6 +858,8 @@ static int bulk_block(qd_decoder *d, const uint32_t *inputs, uint32_t rows,
         more = 0;
         break;
       }
+      // The next group's presence penalty covers this group's IDs.
+      mark_seen(d, id);
       ++keep;
     }
   }

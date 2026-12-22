@@ -44,7 +44,6 @@ typedef struct {
                           // repeat (with depth and batch_verify); 0 for off
   uint32_t copy_limit;    // copied drafts per block, 1-7; 0 for
                           // QD_ENGINE_COPY_LIMIT
-  int bulk_copy;          // Qwen4 with DFlash2: long copied runs in prefill chunks
   int prime_parts;        // prime the draft head in eight-row folds
   int masked_attention;   // sparse rows take MLX's masked plan and the
                           // 256-thread block selection (the reference's
@@ -73,6 +72,11 @@ typedef struct {
   uint32_t ext_arch;
   const void *arch_ext;
 } qd_engine_options;
+
+// arch_ext with ext_arch QD_ARCH_QWEN4, read while the engine opens.
+typedef struct {
+  int bulk_copy; // with DFlash2 and copied drafts: long copied runs in prefill chunks
+} qd_qwen4_options;
 
 #define QD_ENGINE_SCRATCH_LIMIT (6ull << 30)
 #define QD_ENGINE_MAX_CAPACITY 131200u

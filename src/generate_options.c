@@ -66,7 +66,7 @@ int qd_generate_resolve(qd_arch arch, uint32_t tokens, int depth_set,
                "experimental batch verification requires --mtp or --dflash");
   if (o->vocab_limit && !o->depth)
     return bad(error, error_size, "draft vocabulary requires --mtp");
-  if (o->bulk_copy && (!pol || pol->arch != QD_ARCH_QWEN4 || !o->dflash_dir || !o->copy_gram))
+  if (o->arch_ext && (arch != QD_ARCH_QWEN4 || !o->dflash_dir || !o->copy_gram))
     return bad(error, error_size, "--bulk-copy requires Qwen4 with --dflash and --copy-drafts");
   if (o->copy_limit && !o->copy_gram)
     return bad(error, error_size, "--copy-limit requires --copy-drafts");
