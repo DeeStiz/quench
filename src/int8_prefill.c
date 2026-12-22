@@ -78,7 +78,7 @@ static uint32_t padded(uint32_t m) { return tiles(m, TILE) * TILE; }
 uint64_t qd_int8_code_bytes(uint32_t k, uint32_t m) { return (uint64_t)k * padded(m); }
 
 uint64_t qd_int8_step_bytes(uint32_t k, uint32_t m) {
-  return (uint64_t)(k / BLOCK) * padded(m) * 2u * sizeof(float);
+  return (uint64_t)(k / BLOCK) * padded(m) * 4u * sizeof(float);
 }
 
 static void set(qd_op *op, const char *kernel, uint8_t count, uint32_t k, uint32_t n,

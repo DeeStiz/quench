@@ -6,7 +6,7 @@ DFlash-2 assistant. On the 48 GiB M5 Max, the [OpenCode setup](muse-glimmer.md#t
 keeps xhigh and limits the target to five rows including the anchor.
 The sampler and INT8 experiments below were private builds and did not
 change that release. INT8 prompts have since become
-[an option](int8-prefill.md) with a finer rounding step than the one tested
+[an option](int8-prefill.md) with finer rounding than the one tested
 here.
 
 ## What made the session faster?

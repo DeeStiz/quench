@@ -84,7 +84,7 @@ static void dispatches(void) {
   qd_int8_pack(6656, 65, &op);
   assert(op.groups[0] == 26 && op.groups[1] == 128 && op.width == 32 && op.params[2] == 65);
   assert(qd_int8_code_bytes(6656, 65) == 6656u * 128u);
-  assert(qd_int8_step_bytes(6656, 65) == 26u * 128u * 8u);
+  assert(qd_int8_step_bytes(6656, 65) == 26u * 128u * 16u);
   assert(op.count == qd_lookup(op.kernel)->count);
 
   op = (qd_op){0};

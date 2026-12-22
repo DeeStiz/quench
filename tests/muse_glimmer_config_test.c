@@ -535,7 +535,7 @@ static void test_int8(qd_op *ops, uint8_t *plan) {
           assert(op->groups[0] == k / 256u && op->groups[1] == (m + 63u) / 64u * 64u);
           assert(sizes_by_handle[input] >= (uint64_t)k * m * 2u);
           assert(sizes_by_handle[codes] >= (uint64_t)k * op->groups[1]);
-          assert(sizes_by_handle[steps] >= (uint64_t)k / 256u * op->groups[1] * 8u);
+          assert(sizes_by_handle[steps] >= (uint64_t)k / 256u * op->groups[1] * 16u);
           ++packs;
         } else if (!strncmp(op->kernel, "int8_", 5)) {
           // It reads the codes last packed, for the same shape.

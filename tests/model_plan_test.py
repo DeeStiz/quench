@@ -623,7 +623,7 @@ class Check(unittest.TestCase):
         self.assertEqual(self.scratch(model, "--prefill", "bf16"), plain)
         extra = self.scratch(model, "--prefill", "int8") - plain
         self.assertGreater(extra, 0)
-        self.assertLessEqual(extra, 2048 * 19968 + 2048 * 19968 // 256 * 8)
+        self.assertLessEqual(extra, 2048 * 19968 + 2048 * 19968 // 256 * 16)
         self.assertEqual(self.scratch(model, "--prefill", "auto") - plain, extra)
         # Fewer rows than a tile keep BF16, and so does a Mac before the M5.
         self.assertEqual(self.scratch(model, "--chunk", "63", "--prefill", "int8"),
