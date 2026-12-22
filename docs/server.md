@@ -309,6 +309,33 @@ Xcode lists every model from `/v1/models`, including image and speech models tha
 
 The assistant searches the project and applies edits to files. It does this through plain text, so the model needs no tool calling. Xcode's agents, such as Codex, are separate and don't use this provider.
 
+### Apple's Foundation Models framework
+
+On macOS 27, a Swift app can use Quench through Apple's Foundation Models framework. Add Apple's [foundation-models-utilities](https://github.com/apple/foundation-models-utilities) package, which has the client for servers like this one. Tested with version 1.1.0 and Qwen4.
+
+```swift
+import FoundationModels
+import FoundationModelsUtilities
+
+let model = ChatCompletionsLanguageModel(
+  name: "Qwen4-35B-A3B-abliterated-oQ4-mtp",  // an ID from /v1/models
+  url: URL(string: "http://127.0.0.1:8090/v1")!,
+  supportsGuidedGeneration: false
+)
+let session = LanguageModelSession(model: model)
+print(try await session.respond(to: "What is a paper crane?").content)
+```
+
+With `--api-key`, also pass `additionalHeaders: ["Authorization": "Bearer KEY"]`.
+
+Conversations, streaming, tools and images work. These don't yet:
+
+- **Guided generation** (`respond(to:generating:)`). Keep `supportsGuidedGeneration: false`, so that the framework reports an error. With `true`, the reply is ordinary text that the framework cannot parse.
+- **`.greedy` sampling.** Replies are still sampled.
+- **`toolCallingMode: .required`.** The model may answer without calling a tool.
+
+The package needs macOS 27. On macOS 26, call [`/v1/chat/completions`](server-api.md) from your app directly, for example with `URLSession`.
+
 ## Tests
 
 `make server-catalog-test` runs the directory discovery, queue and OpenCode HTTP checks with synthetic checkpoints and the scripted engine.
