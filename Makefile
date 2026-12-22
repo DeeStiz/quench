@@ -47,7 +47,8 @@ DEPFLAGS = -MMD -MP -MF $@.d -MT $@
 OBJ := build/obj
 TOKENIZER_SOURCES := src/model_family.c src/tokenizer.c src/tokenizer_hf.c src/tokenizer_tekken.c
 TOKENIZER := $(addprefix $(OBJ)/,$(addsuffix .o,$(basename $(TOKENIZER_SOURCES))))
-CHAT_SOURCES := src/chat.c src/chat_qwen4.c src/chat_inkling2.c src/chat_nemotron_h.c src/chat_qwen35.c src/chat_gemma4.c src/chat_mistral5.c src/chat_muse_glimmer.c src/chat_lfm3.c
+CHAT_SOURCES := src/chat.c src/chat_qwen4.c src/chat_inkling2.c src/chat_nemotron_h.c src/chat_qwen35.c src/chat_gemma4.c src/chat_mistral5.c src/chat_muse_glimmer.c src/chat_lfm3.c \
+  src/chat_template.c src/jinja_parse.c src/jinja_value.c src/jinja_render.c src/jinja_builtins.c
 CHAT := $(addprefix $(OBJ)/,$(addsuffix .o,$(basename $(CHAT_SOURCES)))) $(TOKENIZER)
 CHECKPOINT := $(OBJ)/src/checkpoint.o
 # build/quench check: the memory planner (pure C) and a hardware probe that
