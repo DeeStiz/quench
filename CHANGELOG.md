@@ -6,12 +6,24 @@ Changes in each release, newest first. The archives and their checksums are on t
 
 You can now install Quench without building it, and ask a model a question with one command.
 
+### Security
+
+Update if you run `quench-server`, or load models from people you do not know.
+
+- **Websites can no longer use your server.** Any page you had open could send it requests and read the replies. The server now refuses web pages and unknown host names. To allow a web app, a browser extension or a name such as `host.docker.internal`, add `--allow-origin`, for example `--allow-origin http://localhost:3000`. OpenCode, Codex, Claude Code and curl work as before.
+- **Hostile model files are refused.** A crafted tokenizer or config file could crash Quench or make it write outside its memory.
+- **Libraries load only from Quench's own folder** or the path you give, not from the folder you start it in.
+- **Slow clients cannot block the others.** The server checks the key before it reads a request, and a request has about a minute to arrive.
+- **Broken characters in a model's output** no longer crash the server.
+
+[SECURITY.md](SECURITY.md) says what the server exposes and how to report a problem. ([#30](https://github.com/DeeStiz/quench/pull/30))
+
 ### New
 
 - **`quench list`, `run` and `serve`.** `list` shows the chat models you have and whether each fits your Mac. `run MODEL "question"` answers in the terminal, or starts a chat when you leave out the question. `serve MODEL` starts the server with a matching draft model and a context that fits. Every program answers `--help`. See the [command guide](docs/commands.md). ([#21](https://github.com/DeeStiz/quench/pull/21))
 - **Homebrew.** `brew install deestiz/tap/quench` installs the command line, the chat server and their Metal library. It does not need Xcode.
 - **LFM3-VL 2B**, in 4-bit or BF16, with images, tools, thinking and a DFlash2 draft model. See the [LFM3 guide](docs/lfm3.md). ([#23](https://github.com/DeeStiz/quench/pull/23))
-- **Prompts that survive a restart.** `--early-prefix-mark --park-dir DIR --park-disk-gib 20` saves the start of long prompts on disk, unencrypted, so a restarted server does not process them again. It works for Qwen4, Qwen3.5, Gemma 4, Nemotron-H, Inkling and NemoChonk. ([#4](https://github.com/DeeStiz/quench/pull/4))
+- **Prompts that survive a restart.** `--early-prefix-mark --park-dir DIR --park-disk-gib 20` [saves the start of long prompts on disk](docs/server.md#keep-the-prompt-cache-across-restarts), unencrypted, so a restarted server does not process them again. It works for Qwen4, Qwen3.5, Gemma 4, Nemotron-H, Inkling and NemoChonk. ([#4](https://github.com/DeeStiz/quench/pull/4))
 - **Taking turns.** With `--preempt`, a long reply pauses while the server answers another client on the same model, then continues with the same output. ([#7](https://github.com/DeeStiz/quench/pull/7), [#10](https://github.com/DeeStiz/quench/pull/10))
 - **Faster rewrites.** `--bulk-copy` checks long repeated passages 64 or 128 tokens at a time on Qwen4 with DFlash2. Repeating a file with one function renamed went from 289 to 792 tokens/s. It is off by default because a near tie can pick a different token. ([#20](https://github.com/DeeStiz/quench/pull/20))
 - **Repetition penalty.** Set `repetition_penalty` in a request or `--repetition-penalty` on the server. LFM3 uses 1.1 unless you say otherwise, because its 4-bit version sometimes reasoned without ever answering. Qwen4, Inkling and NemoChonk do not support it. ([#25](https://github.com/DeeStiz/quench/pull/25))

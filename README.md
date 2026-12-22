@@ -50,7 +50,7 @@ quench run Qwen3.5-4B-4bit "Why is the sky blue?"
 quench serve Qwen3.5-4B-4bit
 ```
 
-Then point any app for the OpenAI API at `http://127.0.0.1:8090/v1`, with the model name `Qwen3.5-4B-4bit`. Apps for the [Anthropic API](docs/server-api.md) use `http://127.0.0.1:8090`.
+Then point any app for the OpenAI API at `http://127.0.0.1:8090/v1`, with the model name `Qwen3.5-4B-4bit`. Apps for the [Anthropic API](docs/server-api.md) use `http://127.0.0.1:8090`. An app that runs in a web page, or reaches your Mac by another name, must [be allowed first](docs/server.md#who-can-use-the-server).
 
 `quench list` shows your models and whether each fits your Mac. The [command guide](docs/commands.md) covers the rest. Other guides assume a build from source and write `build/quench-server`: leave out `build/`.
 
@@ -79,8 +79,8 @@ quench serve Qwen4-35B-A3B-abliterated-oQ4-mtp
 ## What else it does
 
 - **Pictures, audio and video.** The server takes pictures for Qwen4, Qwen3.5, Gemma 4 and LFM3, and [audio and video](docs/google-models.md#media-inputs) for Gemma 4 12B.
-- **Tools.** Coding agents that speak the OpenAI or Anthropic API can use it. There is a [setup for OpenCode](docs/server.md#pointing-a-client-at-it).
-- **Long prompts.** The server remembers what it has read. On a cool M5 Max, Qwen4 began to answer a 65,532-token prompt after 11.5 seconds, and after 0.12 seconds when the [same prompt came again](docs/archive/engine-audit.md#final-build). It can also [keep prompts on disk](docs/server.md#run) for the next start.
+- **Tools.** Coding agents that speak the OpenAI or Anthropic API can use it. There are setups for [OpenCode](docs/server.md#pointing-a-client-at-it) and [Xcode](docs/server.md#xcode).
+- **Long prompts.** The server remembers what it has read. On a cool M5 Max, Qwen4 began to answer a 65,532-token prompt after 11.5 seconds, and after 0.12 seconds when the [same prompt came again](docs/archive/engine-audit.md#final-build). It can also [keep prompts on disk](docs/server.md#keep-the-prompt-cache-across-restarts) for the next start.
 - **Copied drafts.** When a reply repeats part of the prompt, Quench proposes the next words from it, as Splash and llama.cpp can too. In a test that [renamed a variable in a file](docs/experiments.md#december-22-2026-seven-models-on-one-4096-token-prompt), that took Gemma 4 26B from 98 to 248 tokens per second. Four other models gained little or nothing.
 - **Memory check.** `quench check MODEL` says whether a downloaded model fits and how long a conversation can get, without loading it. Add `--memory-gib 16` to ask about [another Mac](docs/memory-planning.md).
 - **Speech, images, video and embeddings** need a [build from source](#build-from-source). See the guides for [speech](docs/speech.md), [images](docs/image.md), [video](docs/media.md) and [embeddings](docs/server-lanes.md#local-text-embeddings) (macOS 27 only).
