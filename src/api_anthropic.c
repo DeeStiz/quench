@@ -512,7 +512,13 @@ int qa_to_openai_request(const json_t *in, json_t **openai_out, char *err,
              qa_fail(err, err_size, "invalid tool_choice");
     if (!strcmp(tct, "none"))
       json_object_set_new(out, "tool_choice", json_string("none"));
-    else if (strcmp(tct, "auto") && strcmp(tct, "any") && strcmp(tct, "tool"))
+    else if (!strcmp(tct, "any"))
+      json_object_set_new(out, "tool_choice", json_string("required"));
+    else if (!strcmp(tct, "tool"))
+      json_object_set_new(out, "tool_choice",
+                          json_pack("{s:s,s:{s:O?}}", "type", "function", "function",
+                                    "name", json_object_get(tc, "name")));
+    else if (strcmp(tct, "auto"))
       return json_decref(out),
              qa_fail(err, err_size, "unsupported tool_choice type '%s'", tct);
   }
@@ -595,6 +601,8 @@ json_t *qa_error_json(int http_status, const char *type, const char *message) {
     atype = "invalid_request_error";
   else if (http_status == 401)
     atype = "authentication_error";
+  else if (http_status == 403)
+    atype = "permission_error";
   else if (http_status == 404)
     atype = "not_found_error";
   else if (http_status == 429)

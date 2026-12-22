@@ -105,6 +105,29 @@ static void test_request_translation(void) {
   assert(!strcmp(json_string_value(json_object_get(u2, "role")), "user"));
   json_decref(out);
 
+  // A forced call is passed on in OpenAI's words.
+  static const struct {
+    const char *said, *passed;
+  } choices[] = {
+      {"{\"type\":\"any\"}", "\"required\""},
+      {"{\"type\":\"tool\",\"name\":\"a\"}",
+       "{\"function\":{\"name\":\"a\"},\"type\":\"function\"}"},
+  };
+  for (size_t i = 0; i < sizeof choices / sizeof *choices; ++i) {
+    char text[256];
+    snprintf(text, sizeof text,
+             "{\"max_tokens\":1,\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],"
+             "\"tool_choice\":%s}", choices[i].said);
+    json_t *in = json_loads(text, 0, NULL), *made = NULL;
+    assert(in && !qa_to_openai_request(in, &made, err, sizeof err));
+    char *choice = json_dumps(json_object_get(made, "tool_choice"),
+                              JSON_ENCODE_ANY | JSON_SORT_KEYS | JSON_COMPACT);
+    assert(!strcmp(choice, choices[i].passed));
+    free(choice);
+    json_decref(made);
+    json_decref(in);
+  }
+
   // tool_choice "none" and thinking disabled.
   in = json_loads("{\"max_tokens\":8,\"thinking\":{\"type\":\"disabled\"},"
                   "\"tool_choice\":{\"type\":\"none\"},"
@@ -168,6 +191,11 @@ static void test_response_and_errors(void) {
   assert(!strcmp(json_string_value(json_object_get(e, "type")), "error"));
   assert(!strcmp(json_string_value(json_object_get(json_object_get(e, "error"), "type")),
                  "overloaded_error"));
+  json_decref(e);
+  // A page or host name the server refuses.
+  e = qa_error_json(403, "invalid_request_error", "refused");
+  assert(!strcmp(json_string_value(json_object_get(json_object_get(e, "error"), "type")),
+                 "permission_error"));
   json_decref(e);
 }
 

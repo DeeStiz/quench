@@ -45,13 +45,9 @@ enum {
 // Tokenizer behaviours that differ by family (tokenizer.json path only).
 enum {
   QD_TOK_GEMMA_BPE = 1u,     // Gemma 4 Unicode BPE with byte fallback
-  QD_TOK_NEMOTRON_H = 2u,    // ignore_merges, [INST]-style specials
+  QD_TOK_NEMOTRON_H = 2u,    // [INST]-style specials
   QD_TOK_DUST = 4u,          // Sandflow single-turn Sand3D template
   QD_TOK_TEKKEN = 8u,        // Mistral tekken.json: specials at IDs 0-999
-  QD_TOK_IGNORE_MERGES = 16u, // HF ByteLevel BPE ignore_merges without [INST] specials
-  QD_TOK_TIKTOKEN = 32u,     // tokenizer.json of a tiktoken encoding (Qwen4
-                             // mlx-lm exports): tiktoken.model's piece pattern,
-                             // and a piece in the vocabulary is one ID
   QD_TOK_QWEN38_TEMPLATE = 64u, // Qwen3.8 chat_template.jinja on qwen3_5
   QD_TOK_CASCADE3_TEMPLATE = 128u, // Cascade-3 chat_template.jinja on nemotron_h
   QD_TOK_LFM3_TRIM_TEMPLATE = 256u, // LFM3 template revision that trims system

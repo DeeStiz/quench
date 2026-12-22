@@ -336,6 +336,8 @@ Decode tokens/s on the 48 GB M5 Max, medians with the range, over alternating fr
 | Qwen3.5 4B, rename, 4,096 IDs | 157.2 (154.6–160.3) | 130.4 (122.9–130.9) | 174.7 (161.0–179.1) | differs from output 105 over 256 |
 | Qwen3.8 27B, rename, 4,096 IDs | 31.6 (28.2–31.9) | 25.5 (23.4–27.7) | 33.8 (33.6–34.1) | differs from output 47 over 256 |
 
+The first token still comes later than mlx-lm's: 1.02 s against 0.66 s on the 4B and 6.11 s against 5.21 s on the 27B, medians. Prompts keep their kernels, and `main` took 0.98 and 7.03 s.
+
 Dust, Sabi-Noema and the 0.8B passed the accuracy and copied-draft checks below but were not timed.
 
 **Where the time went.** GPU time per step at 4,096 keys, from per-dispatch timestamps:
@@ -411,6 +413,36 @@ The 27B's two copied-draft speeds are not comparable. Its reply parts from the o
 | 1,024-ID prompt chunks on the 4B | 5.92 and 5.90 s to the first ID against 6.33 and 6.09 s with 2,048 at 16,384 IDs, and no difference at 4,096. Not enough to change the default. |
 
 **Gemma 4 12B's stray copied token.** In the seven-model runs copied drafts changed the 12B's reply from output 62. This is 16-bit rounding at an unstable spot, not an engine bug. Quench's hidden states were slightly closer to a 32-bit reference than mlx-lm's on a typical token, and at output 69 both engines missed the 32-bit pick.
+
+## December 22, 2026: split rules from the tokenizer file
+
+A byte-level `tokenizer.json` without NFC used to get the o200k split rules, or Nemotron-H's, whatever the file said. Quench now reads the pattern and `ignore_merges` from the file. It has code for the five patterns that the installed checkpoints use and refuses any other.
+
+| Tokenizer | Before | Now |
+| --- | --- | --- |
+| LFM3 | 38 of 5,327 lines had wrong tokens. `JavaScript` became two. | 0 of 7,965 |
+| Inkling-2 | 2 of 5,363 lines, because `ignore_merges` was ignored | 0 of 7,997 |
+| The 21 other installed `tokenizer.json` files | Not measured again | 0 of about 8,000 each |
+
+The reference is Hugging Face `tokenizers`. "Before" used lines of this repository. "Now" adds random strings of accents, digits, blanks and CJK text. `make tokenizer-reference-test` repeats it on the Mac.
+
+## December 22, 2026: speech recognition for clips over 30 s
+
+The server accepted recordings up to 120 s, but Qwen3-ASR takes 30 s, so anything in between failed. It now [cuts them at pauses](speech.md#how-long-recordings-are-transcribed). Supertonic 2 spoke a 215-word story, and the voice library built from this change transcribed it on the 48 GiB M5 Max CPU. Each clip ran once in its own process, the story twice with the same text.
+
+| Recording | Wrong words | Time | Peak memory |
+| --- | --- | ---: | ---: |
+| Story, 79.2 s | none | 7.8 and 8.6 s | 4.2 GiB |
+| Every pause cut to 30 ms, 58.7 s | none (one "grey" for "gray") | 7.3 s | 4.2 GiB |
+| Noise 20 dB below the speech, 79.2 s | none (one "harbour" for "harbor") | 8.0 s | 3.9 GiB |
+| Story and the start of a repeat, 119.5 s | one "of" too many, and one "harbour" | 11.4 s | 3.9 GiB |
+| Digital silence, 40 s | "The. The.", one made-up word for each part | 1.7 s | 1.6 GiB |
+
+The library from before the change refused the 79.2 s story.
+
+These rows all start from one reading of the story, and Supertonic speaks it a little differently each time. Six readings had 0, 0, 1, 1, 2 and 3 of 215 words wrong or missing, such as "hole" for "hull" and a lost "rocked once". The four readings whose cuts were checked were all cut in silence, so the cutting did not cause those errors. This is one synthetic voice reading clear sentences, so it says nothing about accents, several speakers or real rooms.
+
+**Not compared: the whole recording in one pass.** The trial raised the recognizer's limits to 2,048 rows, 1,024 tokens and 120 s, but the audio features have a 30 s limit of their own (`FISH_MAX_SECONDS`), so it was refused before decoding. One pass would also copy a longer attention cache for every token.
 
 ## December 21, 2026: ideas from Strata 0.2.37
 

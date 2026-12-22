@@ -1,0 +1,25 @@
+# Security
+
+## Report a problem
+
+Report it privately. On GitHub, open the **Security** tab of this repository and choose **Report a vulnerability**. If that button is missing, [open an issue](https://github.com/DeeStiz/quench/issues/new) that only asks for a private contact and says nothing about the problem.
+
+Include what an attacker can do, the steps or a file that show it, your Quench version and your macOS version. Leave out API keys and private prompts.
+
+Checkpoints are data to Quench. It runs no code from a model folder, so a crafted model file that crashes it or writes out of bounds is a security problem worth reporting.
+
+## Versions that get fixes
+
+Fixes go to `main` and into the next release. Only the [latest release](https://github.com/DeeStiz/quench/releases/latest) is supported.
+
+## What the server exposes
+
+These are the defaults of `quench-server` and `quench serve`. The [server guide](docs/server.md#who-can-use-the-server) has the options.
+
+- **Programs on this Mac** can use everything without a key, whichever user runs them. The server listens on `127.0.0.1:8090`. With `--api-key`, only `/health` and the icons answer without the key.
+- **Other computers** cannot connect until you set `--host`. Set a key as well. Requests travel unencrypted, and there is no rate limit.
+- **Web pages** are refused, and so are requests addressed to an unknown host name. `--allow-origin` allows a page. An allowed page can do everything a program on this Mac can.
+- **Models.** Clients can use the models you registered and switch between them. They cannot name a file, a folder or a URL for the server to open.
+- **Disk.** Chat prompts stay in memory. `--park-dir` and `--glimmer-prefix-dir`, both off by default, save them to disk unencrypted. Until a video request ends, other users of the Mac can read its pictures in `/tmp` and its prompt in the process list.
+- **The log** goes to standard error. It names clients and models, and it holds the text of speech transcripts. It does not hold prompts, replies or keys.
+- **Libraries.** Image, speech and embedding libraries and `quench-media` are loaded from the folder of `quench-server` or from the path you give, never from the current folder.
