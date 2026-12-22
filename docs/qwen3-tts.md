@@ -4,7 +4,7 @@
 
 | Stage | Status |
 | --- | --- |
-| a. Configuration, tensor layout, loader, `quench check` row, reference tool | done (#233) |
+| a. Configuration, tensor layout, loader, `quench check` row, reference tool | done ([#233](https://github.com/DeeStiz/quench/commit/6f398fecd7761d56d5687bf735da2549237aa467)) |
 | b. Talker and code predictor on Metal, teacher-forced parity | done ([below](#stage-b-talker-and-code-predictor-on-metal)) |
 | c. Speaker encoder, codec decoder, tokenizer ([CPU](#stage-c-cpu)), `build/quench-tts` ([end to end](#end-to-end-quench-tts)) | done |
 | d. Voice lane (`--tts-model`), GPU admission beside chat | done ([below](#stage-d-server-voice-lane)) |
@@ -150,7 +150,7 @@ Not covered: prefills over 128 rows (the chunked path) and teacher-forced PyTorc
 | Prefill, 10 rows, warm | 19 ms | 18 ms |
 | Encoding one frame's 682 dispatches on the CPU | 0.19 ms | |
 
-- A frame streams about 5.3 GB of weights: 2.8 GB for the talker step and 15 × 0.16 GB for the predictor. At 12.7 ms that is about 420 GB/s, 68% of peak. That is close to what Quench's chat decode reaches with similarly sized dependent steps (360–500 GB/s, [baseline](baseline.md)).
+- A frame streams about 5.3 GB of weights: 2.8 GB for the talker step and 15 × 0.16 GB for the predictor. At 12.7 ms that is about 420 GB/s, 68% of peak. That is close to what Quench's chat decode reaches with similarly sized dependent steps (360–500 GB/s, [baseline](archive/baseline.md)).
 - **First-prefill wall time is unattributed.** Across four processes it took 1,084, 980, 1,129 and 279 ms, against 18–27 ms of GPU time; the warm prefill in the same process took 19 ms. Mapping the 3.6 GiB file into the GPU on first use is the likely cause, but this was not measured. This is about a second before the first frame. Stage d found the same cost after idle gaps and now pins the weights; see [Idle requests and pinned weights](#idle-requests-and-pinned-weights).
 - **Depth.** Teacher-forced over `ref1`'s 600 frames, the median was 14.0 ms a frame and 14.1 ms over the last 50 (positions 560–609), in a separate window from the 13.0 ms runs. Attention over the longer cache is a small share at this depth; positions up to 2,560 were not timed.
 - `MTLDevice.currentAllocatedSize` is 4.15 GiB with 2,560 positions, and it includes the no-copy file buffer: 3.59 GiB of weights plus 0.56 GiB of KV and scratch. That matches the plan above.
@@ -294,7 +294,7 @@ No audio is committed (`examples/speech` is not in git either).
 
 ### Measured beside the Qwen4 primary
 
-The test used one test server on port 8091, built from this branch, inside `quench-build gpu --consumers-paused` (any running service stopped). It ran the primary `Qwen4-35B-A3B-abliterated-oQ4-mtp` (`--kv-cache bf16 --capacity 131072 --dflash Qwen4-35B-A3B-Dflash2 --park-gib 2`), `qwen3-tts`, `supertonic` and `qwen3-asr`. Script: `tests/qwen3_tts_server_test.sh` (committed; the figures in this table come from an earlier version of it at `c216913`, before the admission gates). The primary was loaded and warm before the first speech request.
+The test used one test server on port 8091, built from this branch, inside `quench-build gpu --consumers-paused` (any running service stopped). It ran the primary `Qwen4-35B-A3B-abliterated-oQ4-mtp` (`--kv-cache bf16 --capacity 131072 --dflash Qwen4-35B-A3B-Dflash2 --park-gib 2`), `qwen3-tts`, `supertonic` and `qwen3-asr`. Script: `tests/qwen3_tts_server_test.sh` (committed; the figures in this table come from an earlier version of it at `2dc3017`, before the admission gates). The primary was loaded and warm before the first speech request.
 
 | Request | Audio | Wall | Qwen3-ASR transcript |
 | --- | --- | --- | --- |
@@ -314,7 +314,7 @@ The test used one test server on port 8091, built from this branch, inside `quen
   - A 512×512 image requested while speech was running waited for it to finish (+4.43 s), unloaded the speech engine, evicted the chat model and generated (+8.73 s).
   - Speech requested during the image waited until the image finished, then reloaded and finished at +10.83 s.
   - The chat model then reloaded beside the resident speech engine in 3.53 s (its plan fits, so nothing was drained), answered correctly, and speech kept working.
-- **Rerun with the gates in place** (`tests/qwen3_tts_server_test.sh` at `a2316ac`, one window, primary plus Gemma 4 12B, `flux2-klein`, Decision, `qwen3-tts`, `supertonic` and `qwen3-asr`). All 27 requests returned 200:
+- **Rerun with the gates in place** (`tests/qwen3_tts_server_test.sh` at `84aae44`, one window, primary plus Gemma 4 12B, `flux2-klein`, Decision, `qwen3-tts`, `supertonic` and `qwen3-asr`). All 27 requests returned 200:
   - Speech took 1.02 s for 5.68 s of audio and 4.85 s for 27.08 s.
   - A line of digits, a time and a date (9.28 s) ended on EOS. Qwen3-ASR heard it as written, apart from "415" as "for one five".
   - Chat, 400 tokens: 3.34 s alone and 3.34 s with speech overlapping.

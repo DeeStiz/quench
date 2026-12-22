@@ -1,8 +1,8 @@
 # Step 2 results on the M5 Max
 
-> [Historical stage gate](experiments.md#early-stage-gates). Numerical parity passed here. The [typed loader](speed-experiments.md#full-backbone-read-only-mapping) subsequently qualified the route to generation.
+> [Historical stage gate](../experiments.md#early-stage-gates). Numerical parity passed here. The [typed loader](speed-experiments.md#full-backbone-read-only-mapping) subsequently qualified the route to generation.
 
-**Decision at the time.** Hold Step 3. All 20 oQ4 cases passed the original tolerance across 100 timed pairs. Pinned oMLX reproduced the frozen outputs on all 120 calls including warmups. Eighteen cases matched every output bit. The four-token tail had 3,169 differing attention output values and two differing MLP hyper-connection values, all within tolerance. Every outgoing cache field matched exactly. The native median exceeded the reference in 19 cases. [Decision criteria](benchmarks.md#kernel-gate)
+**Decision at the time.** Hold Step 3. All 20 oQ4 cases passed the original tolerance across 100 timed pairs. Pinned oMLX reproduced the frozen outputs on all 120 calls including warmups. Eighteen cases matched every output bit. The four-token tail had 3,169 differing attention output values and two differing MLP hyper-connection values, all within tolerance. Every outgoing cache field matched exactly. The native median exceeded the reference in 19 cases. [Decision criteria](../benchmarks.md#kernel-gate)
 
 ## Correctness fixes
 
@@ -65,9 +65,9 @@ The [handoff and clean-checkout replay](step2-handoff.md) include repeat timings
 
 ## Retained evidence
 
-The December 7 project archive keeps each run under a unique directory with its input identity, source snapshot, binaries, log and recorded outcome. The kernel tables record full-graph GPU intervals and submitter CPU separately from end-to-end server measurements. [Timing history](../benchmarks/speed-history.csv) · [Individual trials](../benchmarks/trials.csv)
+The December 7 project archive keeps each run under a unique directory with its input identity, source snapshot, binaries, log and recorded outcome. The kernel tables record full-graph GPU intervals and submitter CPU separately from end-to-end server measurements. [Timing history](../../benchmarks/speed-history.csv) · [Individual trials](../../benchmarks/trials.csv)
 
-- Final full gate at `step2/20261207T201341Z-register-full-odqmpk9x` on kernel commit `8dab72f433e05580d63169bbbbc26996479b5cc3`. Report SHA-256 `640707cb43d4c116f7757899eb3d4e6e65394fdb63469907101549cf9c8c17f6`.
+- Final full gate at `step2/20261207T201341Z-register-full-odqmpk9x` on kernel commit `e8387066e68a34b4282922f112d96ca6130a5bba`. Report SHA-256 `640707cb43d4c116f7757899eb3d4e6e65394fdb63469907101549cf9c8c17f6`.
 - Earlier full gate at `step2/20261207T201008Z-moe-hc-sparse-full-wfnrk4yl`. Hardware profile at `step2/20261207T201450Z-register-utilization-ntauijjm`. The first hardware diagnostic was stopped because isolated replays needed to reset routing atomics in graph order. Its log and unsuccessful outcome are retained.
 - Numerical traces are labeled `mismatch-baseline`, `bf16-streams`, `serving-paths`, `reduction-order`, `mixed-precision`, `attention-dot-halves`, `selected-tensor` and `final-boundary-check`. Each trace verifies that its instrumented oMLX response matches its frozen fixture.
 

@@ -1,10 +1,10 @@
 # DeltaNet parity and sparse-attention timings
 
-> [Historical measurements](experiments.md#early-stage-gates). The Python runner moved to [the test oracle](../tests/reference/). Use [native generation](fixed-token-generation.md) for current commands.
+> [Historical measurements](../experiments.md#early-stage-gates). The Python runner moved to [the test oracle](../../tests/reference/). Use [native generation](../fixed-token-generation.md) for current commands.
 
 The [subsequent full gate](step2-parity.md) records how the remaining numerical failures were fixed.
 
-**Earlier decision.** Seven of 20 stage/offset cases passed the frozen oQ4 numerical gate, up from one in the [first full run](four-stage-gate.md). All four DeltaNet cases now reproduce every output and outgoing cache byte. Sparse attention passes two cases. The routed MoE still fails all four, the attention hyper-connection passes one, and the MLP hyper-connection fails all four. Both Step 2 routes require all four stages to pass. [Decision criteria](benchmarks.md#kernel-gate)
+**Earlier decision.** Seven of 20 stage/offset cases passed the frozen oQ4 numerical gate, up from one in the [first full run](four-stage-gate.md). All four DeltaNet cases now reproduce every output and outgoing cache byte. Sparse attention passes two cases. The routed MoE still fails all four, the attention hyper-connection passes one, and the MLP hyper-connection fails all four. Both Step 2 routes require all four stages to pass. [Decision criteria](../benchmarks.md#kernel-gate)
 
 ## First DeltaNet divergence
 
@@ -29,7 +29,7 @@ Each timing is the median of five paired, synchronized calls. The first three sh
 
 The completed run on the 48 GiB M5 Max used pinned oMLX `9f86abb63f5c23066933cc9a96e0f35e4b3c40c7`, the original fixture bundle, and the original tolerance. Each arm received one warmup and five alternating timed calls per case. All 120 oMLX invocations reproduced the captured outputs. All 100 timed pairs ran on AC at nominal thermal readings with normal memory pressure, zero new host swapouts and a maximum sampled process footprint of 5.20 GiB. An earlier attempt observed swapouts and retains its partial trial journal in the archive. Only the completed run supplies the table above. Native end-to-end generation speed and 64K time to first tool delta remain unmeasured.
 
-The accepted local run is `step2/20261207T193052Z-delta-sparse-full-0x9g_249`. Its report SHA-256 is `b19a7386a1b5018e981cf70d0b3a3f480ff92b0b0c12c95f745e49b7149ce9dc`. The archive also holds the baseline, intermediate traces, alternative sparse kernels, per-operation profiles and interrupted attempts. [Timing history](../benchmarks/speed-history.csv) · [Individual completed trials](../benchmarks/trials.csv)
+The accepted local run is `step2/20261207T193052Z-delta-sparse-full-0x9g_249`. Its report SHA-256 is `b19a7386a1b5018e981cf70d0b3a3f480ff92b0b0c12c95f745e49b7149ce9dc`. The archive also holds the baseline, intermediate traces, alternative sparse kernels, per-operation profiles and interrupted attempts. [Timing history](../../benchmarks/speed-history.csv) · [Individual completed trials](../../benchmarks/trials.csv)
 
 ## Recording future runs
 

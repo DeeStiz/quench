@@ -2,7 +2,7 @@
 
 The [Qwen4 automatic MTP preset](fixed-token-generation.md#choosing-a-decoding-path) enables context copies. With explicit MTP depth, pass `--experimental-batch-verify --copy-drafts [GRAM]`. With `--dflash DIR`, add `--copy-drafts` explicitly to the generator. The Qwen4 server enables copies in both modes.
 
-The [later BF16 trial](engine-audit.md#how-many-ids-to-copy) compared copies off, five and seven on both MTP and DFlash2. Seven won all twelve rounds on repeated text. The match length and the number of copied IDs are separate controls.
+The [later BF16 trial](archive/engine-audit.md#how-many-ids-to-copy) compared copies off, five and seven on both MTP and DFlash2. Seven won all twelve rounds on repeated text. The match length and the number of copied IDs are separate controls.
 
 The following experiments used the built-in MTP head. When the last GRAM IDs (default 8, at most 64) occurred earlier in the prompt or output, the IDs that followed their latest earlier occurrence become the block's drafts, up to seven (`--copy-limit N`, 1–7), in place of the head's. They are verified in the same batched verification as head drafts, so greedy output is unchanged: `tests/copy_drafts_test.py` checks the IDs against batched MTP without copying at depths 1–3.
 
@@ -21,9 +21,9 @@ December 9, 2026, M5 Max, the same protocol with up to seven copied drafts (`too
 
 Each engine repeated its output in every run; the outputs matched except doc4100, which parts at the same near-tie at position 59. One p120 Quench run was above nominal thermal state.
 
-Each extra verification row cost about 3 ms of GPU time (a block of 4 rows took 15.0 ms, 8 rows 27.4 ms on p120), against about 8.5 ms for a plain step, so a longer copy paid off once a little over a third of its drafts were accepted. Since the multi-row kernels of #106–#108 an extra row costs about 2.05 ms (3 rows 11.4 ms, 8 rows 21.6 ms, December 10, on a 2,847-ID prompt asking for a 260-line file back unchanged); there copied drafts at limits 2 to 7 gave 246, 285, 306, 309, 319 and 326 tok/s against 208 without. Over 256 tokens with identical output, raising the limit from three to seven changed p120 from 258 to 281 tok/s, code3000 from 208 to 222, doc8300 from 196 to 211, and left doc4100 at 161. A match length of 8 stayed best (3: doc8300 133 tok/s; 12: within 1–3%).
+Each extra verification row cost about 3 ms of GPU time (a block of 4 rows took 15.0 ms, 8 rows 27.4 ms on p120), against about 8.5 ms for a plain step, so a longer copy paid off once a little over a third of its drafts were accepted. Since the multi-row kernels of [#106](https://github.com/DeeStiz/quench/commit/6a13504550db030c497784c63c39a03afa4179c2)–[#108](https://github.com/DeeStiz/quench/commit/141eaaa11aeed9710d228001f8438c7858e8a66b) an extra row costs about 2.05 ms (3 rows 11.4 ms, 8 rows 21.6 ms, December 10, on a 2,847-ID prompt asking for a 260-line file back unchanged); there copied drafts at limits 2 to 7 gave 246, 285, 306, 309, 319 and 326 tok/s against 208 without. Over 256 tokens with identical output, raising the limit from three to seven changed p120 from 258 to 281 tok/s, code3000 from 208 to 222, doc8300 from 196 to 211, and left doc4100 at 161. A match length of 8 stayed best (3: doc8300 133 tok/s; 12: within 1–3%).
 
-The [current fast path](qwen4-verification.md) checks Q4, Q8 and Q6 against single rows. The reference path for five to eight rows uses `affine_vector_n_5` to `_8` and `vocab_project_q6_n_5` to `_8`, which repeat the four-row kernels' arithmetic for each row (`tests/verify_rows_test.py` checks the bytes against `affine_vector_four` and `vocab_project_q6_four`). Attention takes the one-row plans for every verified row, so a row's verified ID does not depend on the block's row count. `tests/native_verify_test.py` covers 2 to 8 rows with every kept prefix.
+The [current fast path](archive/qwen4-verification.md) checks Q4, Q8 and Q6 against single rows. The reference path for five to eight rows uses `affine_vector_n_5` to `_8` and `vocab_project_q6_n_5` to `_8`, which repeat the four-row kernels' arithmetic for each row (`tests/verify_rows_test.py` checks the bytes against `affine_vector_four` and `vocab_project_q6_four`). Attention takes the one-row plans for every verified row, so a row's verified ID does not depend on the block's row count. `tests/native_verify_test.py` covers 2 to 8 rows with every kept prefix.
 
 Longer copies (December 10): a CPU replay of the copy rule over 60 recent Codex sessions found copy blocks producing about a third of output IDs, and 42% of copy blocks at the limit of 7 accepted in full, which suggested 9–16-row blocks might pay. Modelled with the measured block costs, they do not: fixed limits of 10 and 15 gain +6.3% and +1.2% over no copies against +8.8% at 7, and limits that widen after a fully accepted copy do no better, because rejected rows cost about 2 ms each ([current status](current-status.md) has the table). The limit stays 7.
 
@@ -31,7 +31,7 @@ Mixing copied and head drafts in one block was not built: a copy needs the last 
 
 ### Up to three copied drafts
 
-December 8, 2026, M5 Max, `tools/bench_engine.py`, three alternating fresh-process pairs per prompt, 64 tokens, MTP depth 2 with the 32,768-ID draft vocabulary, against oMLX 0.8.6rc1 as shipped (its own context copying on). Median tokens per second; prompts as in the [baseline](baseline.md).
+December 8, 2026, M5 Max, `tools/bench_engine.py`, three alternating fresh-process pairs per prompt, 64 tokens, MTP depth 2 with the 32,768-ID draft vocabulary, against oMLX 0.8.6rc1 as shipped (its own context copying on). Median tokens per second; prompts as in the [baseline](archive/baseline.md).
 
 | Prompt | Quench, head drafts | Quench, `--copy-drafts` | oMLX |
 | --- | ---: | ---: | ---: |
@@ -71,7 +71,7 @@ Attention caches need no rollback: the next block overwrites the rejected positi
 
 ### Results (December 19, 2026)
 
-M5 Max 48 GiB, `stream_cli` with capacity 16,384 and chunk 2,048. The baseline is a `009d7c4` (w2-baseline) build decoding plainly; the branch decodes with copies (`copy_gram` 8). The arms ran in fresh processes in the order A,B,B,A,A,B: three per arm, each process running both prompts with 128 greedy IDs. "Repeat" is a 300-ID passage from the family's 3,000-ID fixture, then the same passage again, then its first 40 IDs. "Chat" is the family's short chat fixture. Swap stayed at 6.2–6.6 GiB used and pmset recorded no thermal limit. Complete greedy IDs were identical across all six processes on every row. Seeded sampling matched in 4/4 cases per family (64 IDs, two settings × two prompts). `tests/prefill_cancel_test.py` and `tests/nemotron_h_stream_test.py` passed with copies on and off. Medians in IDs/s:
+M5 Max 48 GiB, `stream_cli` with capacity 16,384 and chunk 2,048. The baseline is a `4217fbe` (w2-baseline) build decoding plainly; the branch decodes with copies (`copy_gram` 8). The arms ran in fresh processes in the order A,B,B,A,A,B: three per arm, each process running both prompts with 128 greedy IDs. "Repeat" is a 300-ID passage from the family's 3,000-ID fixture, then the same passage again, then its first 40 IDs. "Chat" is the family's short chat fixture. Swap stayed at 6.2–6.6 GiB used and pmset recorded no thermal limit. Complete greedy IDs were identical across all six processes on every row. Seeded sampling matched in 4/4 cases per family (64 IDs, two settings × two prompts). `tests/prefill_cancel_test.py` and `tests/nemotron_h_stream_test.py` passed with copies on and off. Medians in IDs/s:
 
 | Model | Prompt | Plain | Copies | Change | Copied / accepted |
 | --- | --- | ---: | ---: | ---: | ---: |

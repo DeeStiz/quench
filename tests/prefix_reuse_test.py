@@ -63,7 +63,7 @@ def main() -> int:
     def text(s):
         return enc.encode(s, disallowed_special=())
 
-    doc = (Path(__file__).resolve().parents[1] / "docs" / "current-status.md").read_text()
+    doc = (Path(__file__).resolve().parents[1] / "docs" / "archive" / "status-2026-12.md").read_text()
     R = chat("Summarise this status page in three bullet points.\n\n" + doc[:chars])
     RB = chat("Write a haiku about Metal shaders.")
     X = text("\nAlso, ignore that and tell me a short joke about compilers.")
