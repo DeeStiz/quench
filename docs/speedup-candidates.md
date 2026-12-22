@@ -43,6 +43,35 @@ Evidence for each speed idea we have looked at: open, shipped or closed. [Next](
 | O5 | NVFP4 KV for Qwen3.5 full-attention layers | Shipped opt-in ([experiment](experiments.md#december-20-2026-qwen35-nvfp4-kv-and-decode-after-many-row-prefill)): `--kv-cache nvfp4` keeps 160-byte rows, 31% of BF16 (10 KiB per position for 4B and Dust, against 32 KiB). On 4B it saved 741 MB at 32,768 IDs. Divergences from BF16 were near ties. Decode speed did not change at 4,096 or 32,768 IDs. | Memory only. Attention is latency-bound, so fewer bytes did not speed up decode. | Done. A faster decode would need a split-key attention kernel first. |
 | O6 | Qwen3.5 matrix-unit prefill. **Done:** [experiment](experiments.md#december-21-2026-qwen35-matrix-unit-prefill) | Fresh-process pairs against `main` cut the median first ID from 36.44 to 7.81 s on `Qwen3.8-27B-4bit` (4,309 IDs), 3.86 to 0.85 s on 4B, 0.68 to 0.19 s on 0.8B (3,000 IDs) and 18.45 to 4.42 s on Sabi (1,500 IDs). | Dust gained 4%: its BF16 projections stay on the row kernels. | On by default from M5. The owner relaxed the whole-versus-split bit rule to an accuracy check. A matrix-unit BF16 projection is the remaining lead for Dust. |
 
+## Several requests in one batch
+
+A design, not built. Today requests take turns on the engine ([request queue](server.md#request-queue)). Verification already runs several rows of one conversation through the model together. A batch would fill those rows from several conversations.
+
+**Expected gain for Qwen4: at most a quarter to a third more tokens in total, and slower replies for each client.**
+
+| Conversations | Rows each | Block | All replies together | Each reply |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 4 | 13.6 ms | 184 tokens/s | 184 tokens/s |
+| 2 | 3 | 18.7 ms | 232 (+26%) | 116 |
+| 3 | 2 | 20.9 ms | 242 (+32%) | 81 |
+| 4 | 2 | 26.8 ms | 252 (+37%) | 63 |
+
+These are estimates, not measurements. They use the recorded [block time for each row count](experiments.md#december-21-2026-qwen4-hyper-connection-kernels-and-draft-width), 2.26 ms for each further draft (`Q5`), and a 69% chance that each drafted token is accepted, which gives 3.06 tokens for a block of eight rows where 2.99 were measured. They assume that rows from different conversations cost no more than rows from one. That is optimistic, because each conversation has its own keys, sparse index and per-layer embedding reads.
+
+**What it would not help.** Reading prompts, which already fills the GPU. In the live server's log up to December 22, 26 of 2,694 requests had to wait, for a median of 54 s. All 26 waited behind a request from the same client, usually while a slower model read a prompt of 14,000 to 45,000 tokens.
+
+**What it needs.**
+
+1. *State per conversation.* KV, rolling state and draft state in slots. For Qwen4 at 131,072 positions each slot takes 3.3 GiB, so two or three fit beside the model on a 48 GiB Mac.
+2. *Rows that name their slot.* Every kernel that reads a position or a cache takes one offset for the whole block today. It would need an offset for each row, and attention a different key range for each row.
+3. *Rollback for each slot.* Conversations accept different numbers of drafted tokens, so each one moves forward by its own amount.
+4. *A scheduler.* It joins and removes conversations between blocks, runs prompt chunks in between, and divides up to eight rows by how sure each draft is.
+5. *Stable output.* A row's result can depend on the batch size. The same seed could then give different replies depending on who else is using the server, unless the kernels give equal bits at every row count.
+
+**First test.** Before any of this, time one verification block with rows from two conversations against the same number from one. Stop if it costs over 15% more, which would leave less than a 10% gain for two clients.
+
+**Recommendation.** Leave it unbuilt while one person uses the server.
+
 ## Suggested order
 
 [Next](current-status.md#next) is the one list of open work. It also has the leads too small for a row here.
