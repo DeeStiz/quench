@@ -55,7 +55,7 @@ for n in range(int(args[args.index("--repeat") + 1])):
     print(json.dumps({"generated_ids": reply, "prompt_ids": len(prompt), "chunk": min(step, len(prompt)),
                       "kv_cache": "bf16", "first_id_s": len(prompt) / speed * (1 + n / 10),
                       "decode_tokens_s": 50.0 + n, "metal_allocated_bytes": 3 << 30,
-                      "peak_process_bytes": 1 << 30, "thermal": [0, n], "shader_library": library}), flush=True)
+                      "peak_process_bytes": 1 << 30, "thermal": [int(mode == "warm"), n], "shader_library": library}), flush=True)
 ''' % sys.executable
 
 
@@ -189,11 +189,17 @@ class BenchTests(unittest.TestCase):
         self.assertEqual(self.calls()[0]["args"][8:],
                          ["--kv-cache", "bf16", "--metallib", str(library), "--chunk", "256"])
 
+    def test_warm_mac(self):
+        hint = "The Mac was already warm"
+        self.assertIn(hint, self.bench("publisher/tiny", "--lengths", "512", mode="warm").stderr)
+        self.assertNotIn(hint, self.bench("publisher/tiny", "--lengths", "512").stderr)
+
     def test_switches(self):
         env = dict(QUENCH_QWEN35_PREFILL="matrix", QUENCH_API_KEY="key-1234", QUENCH_COREAI_CACHE="/x/cache")
         args = ("publisher/tiny", "--lengths", "512", "--rounds", "1")
         text = self.bench(*args, **env).stdout
-        self.assertIn("replies, median of 1 round, QUENCH_QWEN35_PREFILL=matrix\n", text)
+        self.assertIn("replies, 1 round, QUENCH_QWEN35_PREFILL=matrix\n", text)
+        self.assertNotIn("Rounds differ", text)
         report = self.bench(*args, "--json", **env).stdout
         self.assertEqual(json.loads(report)["settings"]["switches"], {"QUENCH_QWEN35_PREFILL": "matrix"})
         for hidden in ("key-1234", "cache"):

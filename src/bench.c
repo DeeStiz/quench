@@ -59,7 +59,7 @@ static int bench_usage(FILE *out, int status) {
         "report to paste. Nothing is sent anywhere. Stop other programs that use the\n"
         "GPU first, including quench serve.\n\n"
         "  --json               Print the report as JSON\n"
-        "  --lengths N,N,...    Prompt lengths in tokens (512,2048,8192,32768)\n"
+        "  --lengths N,N,...    Up to 8 prompt lengths in tokens (512,2048,8192,32768)\n"
         "  --rounds N           Times to run each length (3)\n"
         "  --minutes N          Time to spend; longer prompts are left out (2)\n"
         "  --kv-cache bf16|nvfp4  Context precision\n"
@@ -771,11 +771,11 @@ static void print_text(const report *r) {
          b->format, (double)r->model_bytes / 1e9, b->mark[0] ? ", fingerprint " : "", b->mark);
   if (r->library[0])
     printf("Shaders: %s library%s%s\n", r->library, r->digest[0] ? ", SHA-256 " : "", r->digest);
-  printf("Settings: %sno draft model, %d-token replies, median of %u round%s",
+  printf("Settings: %sno draft model, %d-token replies, %s%u round%s",
          !strcmp(b->precision, "nvfp4")  ? "NVFP4 context, "
          : !strcmp(b->precision, "bf16") ? "BF16 context, "
                                          : "",
-         REPLY, r->rounds, r->rounds == 1 ? "" : "s");
+         REPLY, r->rounds == 1 ? "" : "median of ", r->rounds, r->rounds == 1 ? "" : "s");
   for (int i = 0; i < SWITCHES; ++i) {
     char value[24];
     if (switch_value(i, value))
@@ -809,9 +809,10 @@ static void print_text(const report *r) {
     reply_spread = spread(o->reply, o->rounds) > reply_spread ? spread(o->reply, o->rounds) : reply_spread;
   }
   putchar('\n');
-  if (b->thermal_start >= 0) {
+  if (r->rounds > 1)
     printf("Rounds differ by up to %.1f%% (first token) and %.1f%% (reply)\n", 100 * first_spread,
            100 * reply_spread);
+  if (b->thermal_start >= 0) {
     printf("Thermal state: %s at the start, %s at worst%s\n", k_thermal[b->thermal_start],
            k_thermal[b->thermal_worst],
            r->before.low_power || r->after.low_power ? "; Low Power Mode was on" : "");
@@ -996,6 +997,9 @@ int quench_bench_main(int argc, char **argv) {
   qt_free(t);
   read_library(&b, &r);
   int bad = 0;
+  if (b.thermal_start > 0)
+    fputs("\nThe Mac was already warm, which slows it down. For steadier numbers, let it cool for\n"
+          "a few minutes and run this again.\n", stderr);
   if (json) {
     bad = print_json(&r);
   } else {
