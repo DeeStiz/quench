@@ -1,8 +1,13 @@
 """Single-row vs DFlash-2 checks for a Glimmer 1.5 model (packed INT4 or MLX).
 
-Blocks of up to EXACT rows must reproduce plain decoding bit for bit. Wider
-blocks use the matrix kernels, so they follow the plain run's IDs and must keep
-its scores and draws within small limits.
+Blocks of up to EXACT rows must reproduce plain decoding bit for bit, on a
+prompt that repeats one line, where the assistant fills its blocks. Wider blocks
+use the matrix kernels, so they follow the plain run's IDs and must keep its
+scores and draws within small limits. They run on ordinary text: the repeated
+line is so sensitive to rounding that plain decoding itself is up to 0.19 (KL)
+from FP32 there. The scheduler rarely picks wide blocks on such text, so
+build/stream_wide_cli gives every block its full width.
+tests/muse_glimmer_oracle.py judges wide blocks against FP32.
 """
 import argparse
 import array
@@ -15,6 +20,7 @@ import sys
 import time
 
 
+ROOT = Path(__file__).resolve().parents[1]
 EXACT = 5  # widest block on the exact kernels (MGDF_TILE - 1)
 MAX_KL = 0.03  # per final distribution; 0.0114 was the largest of 640 measured
 MAX_DRAWS = 0.05  # share of target draws that may differ from plain decoding
@@ -38,24 +44,9 @@ def divergence(a, b):
     return math.fsum(math.exp(p) * (p - q) for p, q in zip(a, b))
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("model", type=Path)
-    ap.add_argument("assistant", type=Path)
-    ap.add_argument("--build", type=Path, default=Path("build"))
-    ap.add_argument("--reference", type=Path,
-                    help="also compare against plain decoding with this build and its metallib")
-    ap.add_argument("--widths", type=int, nargs="+", choices=range(2, 17), default=[2, 4, 5, 6, 16])
-    args = ap.parse_args()
-    if os.environ.get("QUENCH_SLOT") != "exclusive":
-        ap.error("requires an exclusive GPU window")
-    chat = dict(messages=[dict(role="user", content="Explain this code.\n" +
-                               "int f(int x) { return x + 3; }\n" * 330)],
-                reasoning_effort="xhigh")
-    ids = json.loads(subprocess.check_output(
-        [args.build / "chat_cli", args.model], input=json.dumps(chat) + "\n",
-        text=True))["ids"]
-    assert len(ids) > 4100
+def requests(ids):
+    """Turns that cover state changes, with every prompt cut from the same IDs."""
+    assert len(ids) >= 4160
     sample = dict(temperature=1, top_k=64, top_p=0.95, seed=20261219)
     # Force a run of groups absent from the long prompt, then retry the
     # same prompt normally. Compare target draws before replacements too.
@@ -84,19 +75,54 @@ def main():
           for n, k in ((500, 4), (900, 3), (1500, 6), (2041, 5), (3000, 4), (4100, 3))),
     ]
     turns[0]["reuse"] = False
+    return turns
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("model", type=Path)
+    ap.add_argument("assistant", type=Path)
+    ap.add_argument("--build", type=Path, default=Path("build"))
+    ap.add_argument("--reference", type=Path,
+                    help="also compare against plain decoding with this build and its metallib")
+    ap.add_argument("--text", type=Path, default=ROOT / "docs/archive/qwen4-history.md",
+                    help="ordinary text of 4,160 IDs or more for wider blocks")
+    ap.add_argument("--widths", type=int, nargs="+", choices=range(2, 17), default=[2, 4, 5, 6, 16])
+    args = ap.parse_args()
+    if os.environ.get("QUENCH_SLOT") != "exclusive":
+        ap.error("requires an exclusive GPU window")
+
+    def prompt(content):
+        chat = dict(messages=[dict(role="user", content=content)], reasoning_effort="xhigh")
+        out = subprocess.check_output([args.build / "chat_cli", args.model],
+                                      input=json.dumps(chat) + "\n", text=True)
+        return requests(json.loads(out)["ids"])
+
     # Match prefill boundaries in both paths. Crossing 128, 192 and 2048
     # exercises partition count changes while the final turns fill capacity.
-    reference = []
-    runs = [(args.build, w) for w in [0, *args.widths]]
-    if args.reference:
-        runs.insert(0, (args.reference, 0))
-    for index, (build, width) in enumerate(runs):
+    narrow = [w for w in args.widths if w <= EXACT]
+    wide = [w for w in args.widths if w > EXACT]
+    runs = []
+    if narrow or args.reference:
+        turns = prompt("Explain this code.\n" + "int f(int x) { return x + 3; }\n" * 330)
+        runs += [(args.reference, 0, turns)] if args.reference else []
+        runs += [(args.build, w, turns) for w in (0, *narrow)]
+    if wide:
+        turns = prompt("Explain this file.\n" + args.text.read_text())
+        runs += [(args.build, w, turns) for w in (0, *wide)]
+    before = None
+    for index, (build, width, turns) in enumerate(runs):
+        # The first run on each text is the one the others are compared with.
+        first, before = turns is not before, turns
+        if first:
+            reference = []
         options = dict(model=str(args.model), capacity=4160, chunk=256,
                        metallib=str(build / "stages.metallib"),
                        park=3, park_bytes=2**30)
         if width:
             options.update(dflash=str(args.assistant), dflash_max_rows=width)
-        with subprocess.Popen([build / "stream_cli"], text=True,
+        exact = width <= EXACT
+        with subprocess.Popen([build / ("stream_cli" if exact else "stream_wide_cli")], text=True,
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE) as cli:
             def call(body):
                 cli.stdin.write(json.dumps(body) + "\n")
@@ -108,9 +134,8 @@ def main():
             assert call({"open": options})["opened"]
             accepted = proposed = total = 0
             draws = differ = 0
-            worst = 0.
+            worst = 0., 0
             scored = 0
-            exact = width <= EXACT
             decode = 0.
             start = time.monotonic()
             for i, turn in enumerate(turns):
@@ -122,7 +147,7 @@ def main():
                 if "follow_ids" in turn:
                     assert data["out"] == turn["follow_ids"]
                     assert len(data["steps"]) == len(data["out"])
-                if index == 0:
+                if first:
                     reference.append(data)
                 else:
                     ref = reference[i]
@@ -131,8 +156,7 @@ def main():
                         assert ref["out"] == data["out"], (i, width, ref["out"], data["out"])
                         assert ref["logits"] == data["logits"], ("logits", i, width)
                     elif ref["out"] == data["out"]:
-                        kl = divergence(ref["logits"], data["logits"])
-                        worst = max(worst, kl)
+                        worst = max(worst, (divergence(ref["logits"], data["logits"]), i))
                         scored += "stop_after" in turn and ref["logits"] != data["logits"]
                     if "follow_ids" in turn:
                         # A plain run draws the IDs it emits unless it was fed others.
@@ -141,6 +165,10 @@ def main():
                         assert not exact or not wrong
                         draws += len(want)
                         differ += wrong
+                    elif not exact:
+                        # A reply that parts from the plain one has no scores to compare.
+                        draws += len(ref["out"])
+                        differ += ref["out"] != data["out"]
                     if i == 10:
                         assert data["source"] == 4 and data["reused"] == 4100
                 accepted += data["accepted"]
@@ -151,8 +179,9 @@ def main():
             label = "reference" if args.reference and index == 0 else f"width {width}"
             if not exact:
                 assert scored, ("no final scores came from a wide block", width)
-                assert worst < MAX_KL and differ <= MAX_DRAWS * draws, (width, worst, differ, draws)
-                label += f", {scored} wide rows, KL at most {worst:.5f}, {differ}/{draws} draws differ"
+                assert worst[0] < MAX_KL and differ <= MAX_DRAWS * draws, (width, worst, differ, draws)
+                label += (f", {scored} wide rows, KL at most {worst[0]:.5f} (turn {worst[1]}), "
+                          f"{differ}/{draws} draws differ")
             print(f"{label}, {total} verified transitions in {time.monotonic() - start:.2f}s, "
                   f"accepted {accepted}/{proposed}, decode {total/decode:.2f} tok/s", flush=True)
             cli.stdin.close()

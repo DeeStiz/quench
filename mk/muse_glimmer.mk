@@ -64,6 +64,19 @@ muse-glimmer-oracle-test: build/qwen35_cli build/stream_cli build/stages.metalli
 	$(AFFINE_PYTHON) tests/muse_glimmer_oracle.py run "$(MUSE_GLIMMER_MLX)" "$(MUSE_GLIMMER_SAVED)-mlx.npz" "$(MUSE_GLIMMER_SAVED)-quench.npz" build "$(MUSE_GLIMMER_DRAFT)"
 	$(AFFINE_PYTHON) tests/muse_glimmer_oracle.py compare "$(MUSE_GLIMMER_SAVED)-mlx.npz" "$(MUSE_GLIMMER_SAVED)-fp32.npz" "$(MUSE_GLIMMER_SAVED)-quench.npz"
 
+# Wide draft blocks and plain decoding of a packed INT4 file, both scored with
+# FP32, over the IDs mlx-lm made from the MLX file. stream_wide_cli gives every
+# block its full width. The truth goal needs only the CPU, the test a GPU window.
+.PHONY: muse-glimmer-wide-truth muse-glimmer-wide-test
+build/stream_wide_cli: $$(filter-out $(OBJ)/src/muse_glimmer.o,$$(ENGINE_OBJECTS)) \
+    $(OBJ)/tests/muse_glimmer_wide.o $(OBJ)/tests/stream_cli.o
+	$(CC) $(LDFLAGS) -fobjc-arc $^ $(APPLE_LIBS) $(JSON_LIBS) -o $@
+muse-glimmer-wide-truth:
+	$(AFFINE_PYTHON) tests/muse_glimmer_oracle.py truth "$(MUSE_GLIMMER_MODEL)" "$(MUSE_GLIMMER_SAVED)-mlx.npz" build/glimmer-wide-fp32.npz
+muse-glimmer-wide-test: build/stream_wide_cli build/stages.metallib
+	$(AFFINE_PYTHON) tests/muse_glimmer_oracle.py wide "$(MUSE_GLIMMER_MODEL)" "$(MUSE_GLIMMER_SAVED)-mlx.npz" build/glimmer-wide.npz build "$(MUSE_GLIMMER_DRAFT)"
+	$(AFFINE_PYTHON) tests/muse_glimmer_oracle.py judge build/glimmer-wide-fp32.npz build/glimmer-wide.npz
+
 .PHONY: muse-glimmer-compare-test
 muse-glimmer-compare-test:
 	$(PYTHON) tests/glimmer_compare_test.py

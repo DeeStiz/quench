@@ -16,6 +16,7 @@
 // Glimmer only: "follow_ids" feeds recorded IDs back through the mutable
 // stream callback. "steps" retains each target draw and the draft counters
 // immediately before replacing it, plus elapsed wall time from stream start.
+// "row_file": PATH also writes the BF16 scores behind every draw to PATH.
 #include "../src/adapter.h"
 #include "../src/engine.h"
 #include "../src/turn_state.h"
@@ -37,6 +38,9 @@ typedef struct {
   json_t *follow, *steps;
   const qd_engine_result *result;
   double start;
+  qd_engine *engine;
+  FILE *rows;
+  uint32_t call, accepted; // of the block being read, for rows
   json_t *progress;
   uint32_t cancel_at;
   uint32_t preempt_at;
@@ -79,10 +83,25 @@ static int valid_path(qd_engine *e, const json_t *path, uint32_t count) {
   return 1;
 }
 
+// A verified block leaves one row of scores per input. The drafts accepted
+// since it ran say which row the next ID was drawn from.
+static void write_row(sink *s) {
+  const uint32_t *mtp = s->result->mtp;
+  if (mtp[2] != s->call) {
+    s->call = mtp[2];
+    s->accepted = mtp[1];
+  }
+  uint32_t vocab = 0;
+  const uint16_t *rows = qd_engine_logits(s->engine, &vocab);
+  fwrite(rows + (size_t)(mtp[1] - s->accepted) * vocab, sizeof *rows, vocab, s->rows);
+}
+
 static int emit(void *context, uint32_t *ids, uint32_t count) {
   sink *s = context;
   for (uint32_t i = 0; i < count; ++i) {
     if (s->follow) {
+      if (s->rows)
+        write_row(s);
       json_array_append_new(s->steps, json_pack("[i,i,i,f]", (int)ids[i],
                             (int)s->result->mtp[0], (int)s->result->mtp[1],
                             seconds() - s->start));
@@ -234,12 +253,15 @@ int main(void) {
       qd_engine_result r;
       int status = -1;
       int fixed = json_is_true(json_object_get(c, "fixed"));
+      const char *row_file = json_string_value(json_object_get(c, "row_file"));
       int invalid = (s.follow && (fixed || stops || s.stop_after ||
                                   !valid_path(e, s.follow, q.max_tokens))) ||
+                    (row_file && (!s.follow || !(s.rows = fopen(row_file, "wb")))) ||
                     (want_resume && !saved_turn);
       if (s.follow && !invalid) {
         s.steps = json_array();
         s.result = &r;
+        s.engine = e;
         s.start = seconds();
       }
       if (e && fixed && !invalid) {
@@ -265,10 +287,15 @@ int main(void) {
           new_turn_saved = 1;
         }
       }
+      if (s.rows) {
+        int failed = ferror(s.rows);
+        if (fclose(s.rows) || failed)
+          return 1;
+      }
       json_t *result = status
           ? json_pack("{s:s}", "error", invalid ? (want_resume && !saved_turn
                                                         ? "no saved turn state"
-                                                        : "invalid Glimmer follow_ids")
+                                                        : "invalid Glimmer follow_ids or row_file")
                                                   : e ? qd_engine_error(e) : "no engine")
           : json_pack("{s:o,s:i,s:i,s:i,s:f,s:f,s:f,s:i,s:i,s:I,s:i,s:I,s:f,s:i,s:i}", "out", s.out,
                       "reused", (int)r.reused, "source", (int)r.reuse_source,
