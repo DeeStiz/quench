@@ -120,8 +120,8 @@ static qj_value strip(qj_state *r, const qj_node *n, qj_value in, qj_value chars
   bool space = chars.kind == QJ_MISSING || chars.kind == QJ_NONE;
   if (!space && chars.kind != QJ_STRING)
     FAIL("'%s' needs a string, not %s", n->builtin->name, qj_type(chars));
-  qj_str whole = text(r, n, in), rest = qj_strip(whole, space ? NULL : &chars.s, sides);
-  qj_spend(&r->arena, n->line, (whole.len - rest.len) * (space ? 1 : 1 + chars.s.len) / 4);
+  qj_str whole = text(r, n, in), rest = qj_strip(&r->arena, whole, space ? NULL : &chars.s, sides);
+  qj_spend(&r->arena, n->line, (whole.len - rest.len) / 4);
   return qj_string(rest);
 }
 
@@ -144,7 +144,7 @@ static qj_value replace(qj_state *r, const qj_node *n, qj_value in, const qj_val
   size_t from = 0;
   if (!old.len)
     FAIL("'replace' of an empty string isn't supported");
-  qj_spend(&r->arena, n->line, s.len / 64);
+  qj_spend_search(&r->arena, n->line, s, old);
   for (size_t at; left && (at = qj_find(s, old, from)) != SIZE_MAX; --left, from = at + old.len) {
     qj_spend(&r->arena, n->line, 1);
     qj_put(&r->arena, &out, qj_part(s, from, at));
@@ -173,17 +173,17 @@ static qj_value split(qj_state *r, const qj_node *n, qj_value in, const qj_value
   bool spaces = separator.kind == QJ_MISSING || separator.kind == QJ_NONE;
   if (!spaces && (separator.kind != QJ_STRING || !separator.s.len))
     FAIL("'split' needs a string that isn't empty");
-  qj_spend(&r->arena, n->line, in.s.len / 32);
-  qj_str s = spaces ? qj_strip(in.s, NULL, QJ_LEFT) : in.s;
+  qj_spend_search(&r->arena, n->line, in.s, spaces ? QJ_EMPTY : separator.s);
+  qj_str s = spaces ? qj_strip(&r->arena, in.s, NULL, QJ_LEFT) : in.s;
   qj_value parts = qj_new_list(&r->arena, 0, QJ_ARRAY);
   for (bool more = !spaces || s.len; more;) {
     size_t end = s.len, next = s.len;
     more = false;
     if (left && spaces) {
       for (end = 0; end < s.len; end += qj_width(s.text + end, s.len - end))
-        if (qj_strip(qj_part(s, end, s.len), NULL, QJ_LEFT).len < s.len - end)
+        if (qj_strip(&r->arena, qj_part(s, end, s.len), NULL, QJ_LEFT).len < s.len - end)
           break;
-      qj_str rest = qj_strip(qj_part(s, end, s.len), NULL, QJ_LEFT);
+      qj_str rest = qj_strip(&r->arena, qj_part(s, end, s.len), NULL, QJ_LEFT);
       next = s.len - rest.len;
       more = rest.len;
     } else if (left && (end = qj_find(s, separator.s, 0)) != SIZE_MAX) {
@@ -225,7 +225,7 @@ static qj_value ends_with(qj_state *r, const qj_node *n, qj_value in, const qj_v
 static qj_value find(qj_state *r, const qj_node *n, qj_value in, const qj_value *args) {
   if (args[0].kind != QJ_STRING)
     FAIL("'find' needs a string, not %s", qj_type(args[0]));
-  qj_spend(&r->arena, n->line, in.s.len / 32);
+  qj_spend_search(&r->arena, n->line, in.s, args[0].s);
   size_t at = qj_find(in.s, args[0].s, 0);
   return qj_int(at == SIZE_MAX ? -1 : (int64_t)qj_characters(qj_part(in.s, 0, at)));
 }
@@ -252,9 +252,9 @@ static qj_value tojson(qj_state *r, const qj_node *n, qj_value in, const qj_valu
 
 // Numbers
 
-static bool parse_number(qj_str s, bool real, qj_value *out) {
+static bool parse_number(qj_arena *a, qj_str s, bool real, qj_value *out) {
   char digits[64], *end;
-  s = qj_strip(s, NULL, QJ_LEFT | QJ_RIGHT);
+  s = qj_strip(a, s, NULL, QJ_LEFT | QJ_RIGHT);
   if (!s.len || s.len >= sizeof digits)
     return false;
   // strtod() also reads hexadecimal and nan(...), which Python doesn't.
@@ -276,7 +276,8 @@ static qj_value to_float(qj_state *r, const qj_node *n, qj_value in, const qj_va
     qj_fail_undefined(&r->arena, n->line, in);
   if (qj_as_int(in, &i))
     v = (qj_value){.kind = QJ_FLOAT, .f = (double)i};
-  else if (in.kind != QJ_FLOAT && !(in.kind == QJ_STRING && parse_number(in.s, true, &v)))
+  else if (in.kind != QJ_FLOAT &&
+           !(in.kind == QJ_STRING && parse_number(&r->arena, in.s, true, &v)))
     v = args[0].kind == QJ_MISSING ? (qj_value){.kind = QJ_FLOAT} : args[0];
   return v;
 }
@@ -286,7 +287,7 @@ static qj_value to_int(qj_state *r, const qj_node *n, qj_value in, const qj_valu
   qj_value v;
   if (qj_as_int(in, &i))
     return qj_int(i);
-  if (in.kind == QJ_STRING && parse_number(in.s, false, &v))
+  if (in.kind == QJ_STRING && parse_number(&r->arena, in.s, false, &v))
     return v;
   v = to_float(r, n, in, (qj_value[1]){{.kind = QJ_NONE}}); // "42.5" becomes 42
   if (v.kind == QJ_FLOAT && fabs(v.f) < 9e18)
@@ -439,11 +440,13 @@ static qj_value map(qj_state *r, const qj_node *n, qj_value in, const qj_value *
   inner_call inner = inner_of(r, n);
   qj_list l = items_or_none(r, n, in);
   qj_value out = qj_new_list(&r->arena, l.count, QJ_STREAM);
+  r->lazy = true;
   for (size_t i = 0; i < l.count; ++i) {
     qj_value v = inner.n ? run_inner(r, &inner, l.items[i]) : by_name(r, n, l.items[i], args[0]);
     bool missing = !inner.n && v.kind == QJ_UNDEFINED && args[1].kind != QJ_MISSING;
     out.list->items[i] = missing ? args[1] : v;
   }
+  r->lazy = false;
   return out;
 }
 
@@ -452,11 +455,13 @@ static qj_value keep(qj_state *r, const qj_node *n, qj_value in, qj_value attrib
   inner_call inner = inner_of(r, n);
   qj_list l = items_or_none(r, n, in);
   qj_value out = qj_new_list(&r->arena, 0, QJ_STREAM);
+  r->lazy = true;
   for (size_t i = 0; i < l.count; ++i) {
     qj_value v = by_name(r, n, l.items[i], attribute);
     if (qj_truth(inner.n ? run_inner(r, &inner, v) : v) == wanted)
       qj_append(&r->arena, out.list, l.items[i]);
   }
+  r->lazy = false;
   return out;
 }
 
@@ -515,6 +520,7 @@ static qj_value sort(qj_state *r, const qj_node *n, qj_value in, const qj_value 
 static qj_value unique(qj_state *r, const qj_node *n, qj_value in, const qj_value *args) {
   qj_list l = lazy_items(r, n, in), seen = {0};
   qj_value out = qj_new_list(&r->arena, 0, QJ_STREAM);
+  r->lazy = true;
   for (size_t i = 0, k; i < l.count; ++i) {
     qj_value key = fold(r, n, by_name(r, n, l.items[i], args[1]), flag(args[0], false));
     qj_check_key(r, n, key);
@@ -525,6 +531,7 @@ static qj_value unique(qj_state *r, const qj_node *n, qj_value in, const qj_valu
     qj_append(&r->arena, &seen, key);
     qj_append(&r->arena, out.list, l.items[i]);
   }
+  r->lazy = false;
   return out;
 }
 

@@ -249,9 +249,10 @@ static bool one_of(qj_str chars, const char *c, size_t width) {
   return false;
 }
 
-qj_str qj_strip(qj_str s, const qj_str *chars, int sides) {
-  size_t from = 0;
+qj_str qj_strip(qj_arena *a, qj_str s, const qj_str *chars, int sides) {
+  size_t from = 0, work = chars ? 1 + chars->len / 4 : 0;
   while (sides & QJ_LEFT && from < s.len) {
+    qj_spend(a, 0, work);
     const char *c = s.text + from;
     size_t n = chars ? qj_width(c, s.len - from)
                      : qc_space_width((const unsigned char *)c, s.len - from);
@@ -260,6 +261,7 @@ qj_str qj_strip(qj_str s, const qj_str *chars, int sides) {
     from += n;
   }
   while (sides & QJ_RIGHT && s.len > from) {
+    qj_spend(a, 0, work);
     size_t n = 1;
     if (!chars)
       n = space_before((qj_str){s.text + from, NULL, s.len - from});
@@ -280,6 +282,10 @@ size_t qj_find(qj_str s, qj_str part, size_t from) {
     return from;
   const char *at = memmem(s.text + from, s.len - from, part.text, part.len);
   return at ? (size_t)(at - s.text) : SIZE_MAX;
+}
+
+void qj_spend_search(qj_arena *a, uint32_t line, qj_str s, qj_str part) {
+  qj_spend(a, line, (1 + s.len / 64) * (1 + part.len / 32));
 }
 
 size_t qj_characters(qj_str s) {

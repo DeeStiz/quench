@@ -192,6 +192,9 @@
     ["{{ none in [none] }} {{ zz in [none] }}", "True False"]
   ],
   "filters": [
+    ["{% set n = namespace(x=1) %}{{ [n]|join(attribute='x') }}", "1"],
+    ["{% set n = namespace(x=1) %}{{ ([n, n]|sort(attribute='x')|first).x }}", "1"],
+    ["{% set n = namespace(x=1) %}{{ [1]|map('default', n.x)|list }}{{ n.x }}", "[1]1"],
     ["{{ zz|default('a') }} {{ e|default('a') }}| {{ e|default('a', true) }} {{ n|default('a') }} {{ zz|default }}| {{ x|d(5) }} {{ zz|d(5) }} {{ e|default(default_value='q', boolean=true) }} {{ f|default('b', boolean=True) }}", "a | a None | 3 5 q b"],
     ["{{ d.zz|default(d.b) }} {{ zz|default(none) }} {{ zz|default([]) }} {{ zz|default({}) }}", "1 None [] {}"],
     ["{{ s|length }} {{ l|length }} {{ d|length }} {{ e|length }} {{ l|count }} {{ range(4)|length }} {{ (1,2)|length }}", "11 3 3 0 3 4 2"],
@@ -719,6 +722,12 @@
     ["{% for i in l %}{{ loop.changed(i) }}{% endfor %}", "line 1: 'loop.changed' isn't supported"]
   ],
   "values": [
+    ["{% set n = namespace(x=1) %}{% set l = [n]|map('first') %}{% set n.x = 3 %}{{ n.x }}", "line 1: a namespace can't be looped over"],
+    ["{% set n = namespace(x=1) %}{% set g = [n]|map(attribute='x') %}{% set n.x = 2 %}{{ g|join }}", "line 1: a filter like map or select can't read a namespace here"],
+    ["{% set n = namespace(x=1) %}{{ [n]|selectattr('x')|list|length }}", "line 1: a filter like map or select can't read a namespace here"],
+    ["{% set n = namespace(x=1) %}{{ [{'a': n}]|map(attribute='a.x')|list }}", "line 1: a filter like map or select can't read a namespace here"],
+    ["{% set n = namespace(x=1) %}{{ [[n]]|map('join', attribute='x')|list }}", "line 1: a filter like map or select can't read a namespace here"],
+    ["{% set n = namespace(x=1) %}{{ [n]|unique(attribute='x')|list|length }}", "line 1: a filter like map or select can't read a namespace here"],
     ["{{ l * 2 }}", "line 1: '*' doesn't work on a list and an integer"],
     ["{{ x.real }}", "line 1: a method can't be printed"],
     ["{{ [1, 2] < [1, 3] }}", "line 1: can't compare a list with a list"],

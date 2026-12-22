@@ -210,6 +210,7 @@ typedef struct {
   qj_builder *out;
   time_t now;
   uint32_t depth;
+  bool lazy; // running a filter that Jinja2 runs only when its result is read
   bool done;
 } qj_state;
 
@@ -249,8 +250,12 @@ qj_str qj_part(qj_str s, size_t from, size_t to);
 qj_str qj_concat(qj_arena *a, qj_str x, qj_str y);
 enum { QJ_LEFT = 1, QJ_RIGHT = 2 };
 // Without the characters in chars at the given ends; NULL means whitespace.
-qj_str qj_strip(qj_str s, const qj_str *chars, int sides);
+// Only a search in chars is charged for.
+qj_str qj_strip(qj_arena *a, qj_str s, const qj_str *chars, int sides);
 size_t qj_find(qj_str s, qj_str part, size_t from); // SIZE_MAX when it isn't there
+// Charges for finding part anywhere in s. A C library may compare all of part
+// at every place.
+void qj_spend_search(qj_arena *a, uint32_t line, qj_str s, qj_str part);
 size_t qj_width(const char *s, size_t len);         // bytes in the character at s
 uint32_t qj_code_point(const char *s, size_t width);
 size_t qj_characters(qj_str s);

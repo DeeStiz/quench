@@ -275,6 +275,9 @@ qj_value qj_attribute(qj_state *r, const qj_node *n, qj_value v, qj_str name) {
     qj_fail_undefined(&r->arena, n->line, v);
   if (v.kind == QJ_LOOP)
     return loop_attribute(r, v.loop, name);
+  // Between the filter and the first use of its result, 'set' could change it.
+  if (v.kind == QJ_NAMESPACE && r->lazy)
+    FAIL("a filter like map or select can't read a namespace here");
   qj_value *item =
       v.kind == QJ_DICT || v.kind == QJ_NAMESPACE ? key_of(r, n, v.dict, name) : NULL;
   if (item && !(v.kind == QJ_DICT &&
@@ -414,7 +417,7 @@ bool qj_contains(qj_state *r, const qj_node *n, qj_value v, qj_value item) {
   if (v.kind == QJ_STRING) {
     if (item.kind != QJ_STRING)
       FAIL("only a string can be 'in' a string, not %s", qj_type(item));
-    qj_spend(&r->arena, n->line, v.s.len / 64);
+    qj_spend_search(&r->arena, n->line, v.s, item.s);
     return qj_find(v.s, item.s, 0) != SIZE_MAX;
   }
   if (v.kind == QJ_DICT) {

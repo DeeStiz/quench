@@ -87,7 +87,7 @@ static char lex_text(lexer *x) {
   char kind = s[open + 1], sign = open + 2 < x->len ? s[open + 2] : 0;
   size_t end = open;
   if (sign == '-') {
-    end = from + qj_strip((qj_str){s + from, NULL, open - from}, NULL, QJ_RIGHT).len;
+    end = from + qj_strip(x->a, (qj_str){s + from, NULL, open - from}, NULL, QJ_RIGHT).len;
   } else if (sign != '+' && kind != '{') {
     // lstrip_blocks: a tag that comes first on its line takes the spaces
     // before it along.

@@ -45,6 +45,9 @@ MARKS = [
 LONG = "x" * 1_000_000
 LIMITS = [
     ("{% macro m() %}{{ m() }}{% endmacro %}{{ m() }}", "nests too deeply"),
+    ("{{ ('a' * 1000000)|trim(('b' * 1000000) ~ 'a') }}", "takes too long"),
+    *(("{% set s = 'a' * 1000000 %}{% set p = 'a' * 500000 ~ 'b' %}{{ " + use + " }}", "takes too long")
+      for use in ("s.find(p)", "p in s", "s|replace(p, '')", "s.split(p)")),
     ("{{ " + "(" * 5000 + "1" + ")" * 5000 + " }}", "nest too deeply"),
     ("{{ 1" + " + 1" * 50000 + " }}", "nests too deeply"),
     ("{% if 1 %}" * 5000 + "{% endif %}" * 5000, "nests too deeply"),
