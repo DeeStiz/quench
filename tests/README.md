@@ -8,6 +8,7 @@ Runs in seconds on Linux or macOS without a GPU, server, or model weights:
 - **Adapter Configs, Graphs & Parking (CPU):** `qwen4_dims_test.c`, `qwen4_graph_test.c`, `qwen4_layout_test.c`, `parking_pages_test.c`, `inkling2_config_test.c`, `inkling2_park_test.c`, `gemma4_config_test.c`, `gemma4_park_test.c`, `nemotron_h_park_test.c`, `mistral5_config_test.c`, `nemochonk_*_unit_test.c`, `nemochonk_prefix_test.c`, `lfm3_config_test.c`, `muse_glimmer_config_test.c`, `muse_glimmer_park_test.c`, `muse_glimmer_prefix_test.c`, `dflash_config_test.c`, `dspark_config_test.c`, `qwen3_tts_config_test.c`
 - **Sampling & Speculative Width:** `logit_sampler_test.c`, `qwen4_sampler_test.c`, `verify_width_test.c`
 - **Server Protocol, Queue & Persistence:** `server_queue_test.c`, `http_body_test.c`, `chat_request_test.c`, `api_anthropic_test.c`, `park_store_test.c`, `loop_test.c`
+- **Chat Templates:** `jinja_test.py` (stored and hostile templates), `chat_template_test.py` (what a template gets to see)
 
 ## Local CPU Checks Using Installed Headers/Tokenizers (`mk/cpu-goals`)
 Run locally on the Mac alongside a live `quench-server` (never open the Metal stage device):

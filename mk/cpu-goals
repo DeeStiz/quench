@@ -112,3 +112,7 @@ turn-state-test
 cli-test
 options-doc-test
 lfm3-config-test
+jinja-test
+jinja-reference-test
+chat-template-test
+chat-template-models-test

@@ -325,6 +325,39 @@ Plain decoding is slower than mlx-lm on the 4B, the 27B, Gemma 4 12B and Cascade
 
 Every setting repeated its own IDs in all rounds. Copied drafts changed one reply, on Gemma 4 12B from output 62. They pay off where the reply repeats the prompt: Gemma 4 copied 209 of 210 and 216 of 223 proposed tokens, the other models at most 25. The Glimmer adapter has no copied drafts.
 
+## December 22, 2026: running a checkpoint's own chat template
+
+A small interpreter in C (`src/jinja_*.c`) runs the `chat_template` of a checkpoint, and [`src/chat_template.c`](../src/chat_template.c) turns a request into what the template expects. No model uses them yet. The reference is `apply_chat_template()` in transformers 5.25.1 with Jinja2 3.1.6.
+
+| Check | Result |
+| --- | --- |
+| 24 installed checkpoints, 19 requests with three settings each | Same text and token IDs, or refused by both. One difference is intended: a control token's name typed in a message stays text. DeepSeek's template has no place for tools. The reference drops them, Quench refuses the request. |
+| 25 templates from 37 checkpoints, 920 random conversations each | Same text, or refused by both. |
+| About 4,000 random templates and 1,200 damaged copies of real ones | Same text, or refused by name and line. |
+| Templates written to hang or to fill memory | Each ended within 7 s in a build with sanitizers, using at most 330 MiB. |
+| Speed on an x86 Linux worker | 82 messages take 0.3–2.7 ms. 4,002 messages (2.4 MB) take up to 70 ms, except on Gemma 4 (0.36 s) and gpt-oss (0.54 s). |
+
+The interpreter is about 3,600 lines, where the [design](roadmap-models.md#prompt-templates) estimated 1,500.
+
+The renderers in `src/chat_<family>.c` were then compared with the templates on 1,000 random conversations, with the same settings for thinking. Text parts were joined and `developer` messages renamed to `system` first. Counts are of conversations that both accept:
+
+| Checkpoint | Both accept | Same text | Where the rest differ |
+| --- | ---: | ---: | --- |
+| Nemotron 3.5 Lightning | 1,000 | 1,000 | |
+| Qwen4 text export | 986 | 986 | |
+| LFM3-VL 2B | 986 | 986 | |
+| Qwen3.8 27B | 977 | 977 | |
+| Muse Glimmer 1.5 | 461 | 461 | The template also adds the current date, which was removed for this count |
+| Inkling-2 Mini | 845 | 729 | Quench can drop the reasoning of earlier turns, the template can't |
+| Qwen3.5 4B | 977 | 947 | A stray `</think>` in a reply |
+| Cascade-3 | 1,000 | 873 | Blanks around the text before a tool call |
+| Gemma 4 12B | 349 | 260 | `null` arguments, `response` schemas, text next to a call that has no result yet |
+| Ornith-1.5 9B | 977 | 384 | The renderer drops the reasoning of earlier turns, the template keeps it |
+
+Dust isn't listed because its renderer has a fixed prompt of its own. The random conversations are full of blanks, stray tags and odd schemas, so these shares don't describe ordinary use. Gemma's renderer also refused 331 conversations that its template accepts. One cause matters in practice: a tool parameter with `anyOf`, `$ref`, a list of types or no type fails the whole request.
+
+**Decision.** New families use the template, and existing renderers stay. The agreed rule replaces one only when both give the same prompts for every installed model. Ornith and Gemma 4 can't meet that rule, because their renderers are the side that is wrong or refuses. Making an exception for those two is proposed, not decided. The Qwen4 oQ builds and NemoChonk come without a template, so they keep their renderers.
+
 ## December 21, 2026: ideas from Strata 0.2.37
 
 [Strata 0.2.37](https://github.com/Niko1221/Strata/releases/tag/v0.2.37) (MIT) reworked its Qwen4 engine. No code was taken from it.
