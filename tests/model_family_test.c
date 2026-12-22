@@ -3,6 +3,7 @@
 // chat) has its row. The engine table in src/adapter.c links Metal, so a
 // missing engine row is caught there at open ("this build has no ... engine")
 // and its static_assert flags a changed family count.
+#include "../src/chat_grammar.h"
 #include "../src/chat_internal.h"
 #include "../src/model_family.h"
 #include "../src/provider_policy.h"
@@ -59,6 +60,7 @@ int main(void) {
     assert(!p->repetition || (p->repetition >= 1 && (f->capabilities & QD_CAP_REPETITION)));
     const qc_chat_ops *c = qc_chat_ops_for_format((int)f->arch);
     assert(c && c->format == (int)f->arch && c->render && c->parser_init);
+    assert(qc_has_reply_grammar((int)f->arch));
     for (uint32_t j = i + 1; j < qd_family_count(); ++j)
       assert(strcmp(f->name, qd_family_at(j)->name));
   }

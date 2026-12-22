@@ -7,6 +7,7 @@ REPLY_GRAMMAR := $(OBJ)/src/chat_grammar.o $(JSON_GRAMMAR)
 REPLY_FORM := $(OBJ)/src/chat_form.o $(OBJ)/src/chat_guard.o $(REPLY_GRAMMAR)
 
 build/quench-server: $(REPLY_FORM)
+build/model_family_test: $(REPLY_GRAMMAR)
 
 .PHONY: json-grammar-test chat-grammar-test chat-form-test
 portable-test: json-grammar-test chat-grammar-test chat-form-test
