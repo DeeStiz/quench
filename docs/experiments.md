@@ -214,7 +214,18 @@ Two public fine-tunes of the RadixArk DFlash2 draft load without code changes, s
 | Chat | 157.0 | 150.7 (−4.0%) | 154.8 (−1.4%) | 2.37 / 2.41 / 2.39 |
 | All | 168.9 | 167.2 (−1.0%) | 176.8 (+4.7%) | 2.72 / 2.87 / 2.92 |
 
-Rates pool IDs over the median decode time of each prompt, so long replies weigh most. In the coding sessions three replies of 29–146 IDs gained 21–32% with r12, while a 448-ID explanation lost 1.5%. On code and chat the fine-tunes accept about as many drafts but propose more of them, so their blocks are wider for the same yield. Sampled requests and prompts above 21,895 IDs were not compared. r12 is the better candidate for agent work. The default is unchanged.
+Rates pool IDs over the median decode time of each prompt, so long replies weigh most. In the coding sessions three replies of 29–146 IDs gained 21–32% with r12, while a 448-ID explanation lost 1.5%. On code and chat the fine-tunes accept about as many drafts but propose more of them, so their blocks are wider for the same yield. Prompts above 21,895 IDs were not compared. r12 is the better candidate for agent work.
+
+A server check with NVFP4 KV then sent the same 32 streamed requests to each draft in one pass, RadixArk first: eight prompts, each once greedy and three times at temperature 0.6 (top-p 0.95, top-k 20), up to 300 IDs. Other builds were running on the Mac. Pooled decode rates with r12 against RadixArk:
+
+| Prompts | Greedy IDs/s | Temperature 0.6 IDs/s |
+| --- | ---: | ---: |
+| Tool calls (3) | 148 → 317 | 145 → 320 |
+| Coding session, 7,271 prompt IDs (1) | 132 → 194 | 132 → 191 |
+| Code (2) | 205 → 200 | 216 → 210 |
+| Chat (2) | 149 → 149 | 141 → 140 |
+
+The eight greedy replies matched. Sampled replies with the same seed matched in 11 of 24 cases. Pass r12 with `--dflash` to use it.
 
 We also compared the RadixArk draft with its published greedy tokens per step, at eight rows without copied drafts, on 12 prompts of our own. Counted up to the end of each reply, the oQ4 target gave 5.76 on math, 4.55 on code and 2.10 on chat, and a 4-bit build of the base model gave 6.02, 4.46 and 2.26. The card reports 5.80 (GSM8K), 4.93 (HumanEval) and 3.01 (MT-Bench) on full datasets. This does not suggest a fault in the draft path, but three chat prompts are too few to explain that gap.
 
