@@ -416,12 +416,32 @@ static qj_list items_or_none(qj_state *r, const qj_node *n, qj_value in) {
   return qj_truth(in) ? lazy_items(r, n, in) : (qj_list){0};
 }
 
+// The filter or test inside map, select and their kin. Its arguments are
+// evaluated once, before the first item is read.
+typedef struct {
+  const qj_node *n; // NULL if there is none
+  qj_value args[QJ_MAX_PARAMS];
+} inner_call;
+
+static inner_call inner_of(qj_state *r, const qj_node *n) {
+  inner_call c = {.n = n->b};
+  if (c.n)
+    qj_arguments(r, c.n, c.args);
+  return c;
+}
+
+static qj_value run_inner(qj_state *r, const inner_call *c, qj_value in) {
+  qj_spend(&r->arena, c->n->line, 1);
+  return c->n->builtin->run(r, c->n, in, c->args);
+}
+
 static qj_value map(qj_state *r, const qj_node *n, qj_value in, const qj_value *args) {
+  inner_call inner = inner_of(r, n);
   qj_list l = items_or_none(r, n, in);
   qj_value out = qj_new_list(&r->arena, l.count, QJ_STREAM);
   for (size_t i = 0; i < l.count; ++i) {
-    qj_value v = n->b ? qj_apply(r, n->b, l.items[i]) : by_name(r, n, l.items[i], args[0]);
-    bool missing = !n->b && v.kind == QJ_UNDEFINED && args[1].kind != QJ_MISSING;
+    qj_value v = inner.n ? run_inner(r, &inner, l.items[i]) : by_name(r, n, l.items[i], args[0]);
+    bool missing = !inner.n && v.kind == QJ_UNDEFINED && args[1].kind != QJ_MISSING;
     out.list->items[i] = missing ? args[1] : v;
   }
   return out;
@@ -429,11 +449,12 @@ static qj_value map(qj_state *r, const qj_node *n, qj_value in, const qj_value *
 
 // select, reject, selectattr and rejectattr: keep the items that pass a test.
 static qj_value keep(qj_state *r, const qj_node *n, qj_value in, qj_value attribute, bool wanted) {
+  inner_call inner = inner_of(r, n);
   qj_list l = items_or_none(r, n, in);
   qj_value out = qj_new_list(&r->arena, 0, QJ_STREAM);
   for (size_t i = 0; i < l.count; ++i) {
     qj_value v = by_name(r, n, l.items[i], attribute);
-    if (qj_truth(n->b ? qj_apply(r, n->b, v) : v) == wanted)
+    if (qj_truth(inner.n ? run_inner(r, &inner, v) : v) == wanted)
       qj_append(&r->arena, out.list, l.items[i]);
   }
   return out;

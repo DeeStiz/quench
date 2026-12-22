@@ -16,9 +16,17 @@ static flow run(qj_state *r, const qj_node *n);
 
 #define FAIL(...) qj_fail(&r->arena, n->line, __VA_ARGS__)
 
-static qj_scope *new_scope(qj_state *r, qj_scope *outer) {
+static qj_scope *new_scope(qj_state *r, qj_scope *outer, const qj_own *own) {
   qj_scope *s = qj_alloc(&r->arena, sizeof *s);
   s->outer = outer;
+  for (; own; own = own->next) {
+    qj_spend(&r->arena, 0, 1);
+    if (!own->hides)
+      continue;
+    qj_variable *v = qj_alloc(&r->arena, sizeof *v);
+    *v = (qj_variable){s->variables, own->symbol, qj_undefined(r->t->names[own->symbol])};
+    s->variables = v;
+  }
   return s;
 }
 
@@ -74,7 +82,7 @@ static bool has_item(qj_state *r, qj_loop *l, size_t index) {
   while (l->items.count <= index && l->next < l->source.count) {
     qj_value v = l->source.items[l->next++];
     qj_scope *body = r->scope;
-    r->scope = new_scope(r, l->outer);
+    r->scope = new_scope(r, l->outer, NULL);
     assign(r, l->node, r->scope, v);
     if (qj_truth(qj_eval(r, l->node->d))) {
       qj_append(&r->arena, &l->items, v);
@@ -123,7 +131,7 @@ static flow run_for(qj_state *r, const qj_node *n) {
   flow f = NEXT;
   for (size_t i = 0; f != BREAK && has_item(r, l, i); ++i) {
     qj_mark mark = qj_begin(&r->arena);
-    qj_scope *body = new_scope(r, l->outer);
+    qj_scope *body = new_scope(r, l->outer, n->own);
     l->index = i;
     assign(r, n, body, l->items.items[i]);
     define(r, body, QJ_LOOP_SYMBOL, (qj_value){.kind = QJ_LOOP, .loop = l});
@@ -137,7 +145,12 @@ static flow run_for(qj_state *r, const qj_node *n) {
   if (stream && f != BREAK)
     over.list->shared = false; // read to its end
   // As in Jinja2, 'else' also runs when break or continue cut every pass short.
-  return finished ? NEXT : run(r, n->c);
+  if (!finished) {
+    r->scope = new_scope(r, l->outer, n->own_else);
+    f = run(r, n->c);
+    r->scope = l->outer;
+  }
+  return finished ? NEXT : f;
 }
 
 static void assign_one(qj_state *r, const qj_node *n, qj_scope *s, qj_value value) {
@@ -195,7 +208,7 @@ static flow run(qj_state *r, const qj_node *n) {
       assign(r, n, r->scope, qj_eval(r, n->a));
       break;
     case N_SET_BLOCK:
-      assign(r, n, r->scope, qj_string(capture(r, n->b, new_scope(r, r->scope))));
+      assign(r, n, r->scope, qj_string(capture(r, n->b, new_scope(r, r->scope, n->own))));
       break;
     case N_MACRO: {
       qj_macro *m = qj_alloc(&r->arena, sizeof *m);
@@ -204,7 +217,7 @@ static flow run(qj_state *r, const qj_node *n) {
       break;
     }
     case N_SCOPE:
-      qj_put(&r->arena, r->out, capture(r, n->b, new_scope(r, r->scope)));
+      qj_put(&r->arena, r->out, capture(r, n->b, new_scope(r, r->scope, n->own)));
       break;
     case N_BREAK:
       f = BREAK;
@@ -520,29 +533,31 @@ static qj_value call_macro(qj_state *r, const qj_node *n, const qj_macro *m,
                            const qj_argument *args, uint32_t count) {
   const qj_node *def = m->node;
   uint32_t position = 0, used = 0;
+  bool missing[QJ_MAX_ARGUMENTS];
   for (const qj_scope *s = m->scope; s; s = s->outer)
     if (s->over)
       FAIL("the macro '%.*s' belongs to a loop that has moved on", QJ_PRINT(def->value.s));
-  qj_scope *scope = new_scope(r, m->scope), *caller = r->scope;
+  qj_scope *scope = new_scope(r, m->scope, def->own), *caller = r->scope;
   while (position < count && !args[position].name.len)
     ++position;
   if (position > def->arg_count)
     FAIL("too many arguments for the macro '%.*s'", QJ_PRINT(def->value.s));
-  r->scope = scope; // a default can use the parameters before it
   for (uint32_t i = 0; i < def->arg_count; ++i) {
-    const qj_node *param = def->args[i];
+    qj_str name = def->args[i]->value.s;
     const qj_argument *given = i < position ? &args[i] : NULL;
     for (uint32_t k = position; k < count && i >= position; ++k)
-      if (qj_same(args[k].name, param->value.s))
+      if (qj_same(args[k].name, name))
         given = &args[k];
     used += given != NULL;
-    define(r, scope, param->symbol,
-           given      ? given->value
-           : param->a ? qj_eval(r, param->a)
-                      : qj_undefined(param->value.s));
+    define(r, scope, def->args[i]->symbol, given ? given->value : qj_undefined(name));
+    missing[i] = !given;
   }
   if (used < count)
     FAIL("the macro '%.*s' gets an argument it doesn't have", QJ_PRINT(def->value.s));
+  r->scope = scope; // a default can use the other parameters
+  for (uint32_t i = 0; i < def->arg_count; ++i)
+    if (missing[i] && def->args[i]->a)
+      define(r, scope, def->args[i]->symbol, qj_eval(r, def->args[i]->a));
   r->scope = caller;
   return qj_string(capture(r, def->b, scope));
 }
@@ -563,12 +578,16 @@ static qj_value call(qj_state *r, const qj_node *n) {
   FAIL("%s can't be called here", qj_type(callee));
 }
 
-qj_value qj_apply(qj_state *r, const qj_node *n, qj_value in) {
-  qj_spend(&r->arena, n->line, 1);
-  qj_value args[QJ_MAX_PARAMS] = {0};
+void qj_arguments(qj_state *r, const qj_node *n, qj_value args[QJ_MAX_PARAMS]) {
   for (uint32_t i = 0; n->args && i < QJ_MAX_PARAMS; ++i)
     if (n->args[i])
       args[i] = qj_eval(r, n->args[i]);
+}
+
+qj_value qj_apply(qj_state *r, const qj_node *n, qj_value in) {
+  qj_spend(&r->arena, n->line, 1);
+  qj_value args[QJ_MAX_PARAMS] = {0};
+  qj_arguments(r, n, args);
   return n->builtin->run(r, n, in, args);
 }
 
@@ -694,7 +713,7 @@ static void define_all(qj_state *r, const json_t *variables, uint8_t mark) {
 static void render(qj_state *r, const qj_input *in, qj_output *out) {
   qj_builder text = {0};
   r->out = &text;
-  r->scope = new_scope(r, NULL);
+  r->scope = new_scope(r, NULL, NULL);
   const char *function;
   for (uint32_t k = 0; (function = qj_function_name(k)); ++k)
     for (uint32_t i = 0; i < r->t->name_count; ++i)
@@ -702,7 +721,7 @@ static void render(qj_state *r, const qj_input *in, qj_output *out) {
         define(r, r->scope, i, (qj_value){.kind = QJ_FUNCTION, .i = k});
   define_all(r, in->data, 1);
   define_all(r, in->settings, 0);
-  r->scope = new_scope(r, r->scope);
+  r->scope = new_scope(r, r->scope, r->t->own);
   run(r, r->t->body);
   out->text = malloc(text.len + 1);
   out->from_data = malloc(text.len + 1);

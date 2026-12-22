@@ -287,11 +287,34 @@ static const token *lex(qj_arena *a, const char *source, size_t len) {
   return x.tokens;
 }
 
+// The first mention of a variable in a block that hasn't ended.
+typedef struct mention {
+  struct mention *next, *outer; // in this block; of this name, in the blocks around it
+  uint32_t symbol, block;
+} mention;
+
+// What sets variables of its own: a template, a pass of a loop, a macro's body
+// or a set block, but not an if.
+typedef struct block {
+  struct block *outer;
+  mention *mentions;
+  qj_own **own;
+  uint32_t number, branches; // counted from 1; the ifs that are open
+} block;
+
+typedef struct {
+  mention *open;
+  qj_own *own; // with the latest block first
+} name_use;
+
 typedef struct {
   qj_arena *a;
   qj_template *template;
   const token *t; // the next one
   uint32_t depth, loops, macros;
+  block *block;
+  uint32_t blocks;
+  name_use *uses; // by symbol
 } parser;
 
 static bool is(const parser *p, const char *symbol) {
@@ -365,9 +388,49 @@ static uint32_t symbol_of(parser *p, qj_str name) {
     if (t->name_count)
       memcpy(grown, t->names, t->name_count * sizeof *grown);
     t->names = grown;
+    name_use *uses = qj_alloc(p->a, t->name_room * sizeof *uses);
+    if (t->name_count)
+      memcpy(uses, p->uses, t->name_count * sizeof *uses);
+    p->uses = uses;
   }
   t->names[t->name_count] = name;
   return t->name_count++;
+}
+
+static void open_block(parser *p, block *b, qj_own **own) {
+  *b = (block){.outer = p->block, .own = own, .number = ++p->blocks};
+  p->block = b;
+}
+
+static void close_block(parser *p) {
+  for (const mention *m = p->block->mentions; m; m = m->next)
+    p->uses[m->symbol].open = m->outer;
+  p->block = p->block->outer;
+}
+
+static void use_name(parser *p, const qj_node *name, bool assigns) {
+  name_use *u = &p->uses[name->symbol];
+  block *b = p->block;
+  if (u->open && u->open->block == b->number)
+    return;
+  // The blocks in this one share its variable, whatever it holds.
+  for (; u->own && u->own->block > b->number; u->own = u->own->before)
+    u->own->hides = false;
+  if (assigns && !b->branches && !u->open) {
+    qj_own *own = qj_alloc(p->a, sizeof *own);
+    *own = (qj_own){*b->own, u->own, name->symbol, b->number, true};
+    *b->own = u->own = own;
+  }
+  mention *m = qj_alloc(p->a, sizeof *m);
+  *m = (mention){b->mentions, u->open, name->symbol, b->number};
+  b->mentions = u->open = m;
+}
+
+static void use_targets(parser *p, const qj_node *n, bool assigns) {
+  for (uint32_t i = 0; i < n->arg_count; ++i) {
+    bool whole = n->args[i]->kind == N_NAME;
+    use_name(p, whole ? n->args[i] : n->args[i]->a, whole && assigns);
+  }
 }
 
 static qj_node *new_name(parser *p) {
@@ -660,7 +723,9 @@ static qj_node *parse_primary(parser *p) {
   } else if (t->kind == T_NAME) {
     if (p->macros && qj_listed("caller kwargs varargs", t->text))
       qj_fail(p->a, t->line, "'%.*s' in a macro isn't supported", QJ_PRINT(t->text));
-    return new_name(p);
+    n = new_name(p);
+    use_name(p, n, false);
+    return n;
   } else if (take(p, "(")) {
     n = is(p, ")") ? new_node(p, N_TUPLE) : parse_list(p, true);
     need(p, ")");
@@ -858,6 +923,7 @@ static bool take_tag(parser *p, const char *name) {
 
 static qj_node *parse_if(parser *p) {
   qj_node *first = new_node(p, N_IF), *n = first;
+  ++p->block->branches;
   for (;;) {
     n->a = parse_list(p, false);
     need_end(p, T_TAG_END);
@@ -870,6 +936,7 @@ static qj_node *parse_if(parser *p) {
     need_end(p, T_TAG_END);
     n->c = parse_body(p, "endif");
   }
+  --p->block->branches;
   take_tag(p, "endif");
   need_end(p, T_TAG_END);
   return first;
@@ -905,24 +972,34 @@ static qj_node *parse_for(parser *p) {
   if (!take_word(p, "in"))
     unexpected(p, "'in'");
   n->a = parse_list(p, false);
-  if (take_word(p, "if"))
+  block b;
+  if (take_word(p, "if")) {
+    open_block(p, &b, NULL);
+    use_targets(p, n, false);
     n->d = parse_expression(p);
+    close_block(p);
+  }
   if (is_word(p, "recursive"))
     qj_fail(p->a, n->line, "recursive loops aren't supported");
   need_end(p, T_TAG_END);
   ++p->loops;
+  open_block(p, &b, &n->own);
+  use_targets(p, n, false);
   n->b = parse_body(p, "else endfor");
+  close_block(p);
   --p->loops;
   if (take_tag(p, "else")) {
     need_end(p, T_TAG_END);
+    open_block(p, &b, &n->own_else);
     n->c = parse_body(p, "endfor");
+    close_block(p);
   }
   take_tag(p, "endfor");
   need_end(p, T_TAG_END);
   return n;
 }
 
-// A body whose output is captured, so break and continue can't leave it.
+// A block whose output is captured, so break and continue can't leave it.
 static qj_node *parse_captured(parser *p, const char *end) {
   uint32_t loops = p->loops;
   p->loops = 0;
@@ -940,18 +1017,26 @@ static qj_node *parse_set(parser *p) {
   if (take(p, "=")) {
     n->a = parse_list(p, true);
     need_end(p, T_TAG_END);
+    use_targets(p, n, true);
     return n;
   }
   if (is(p, "|"))
     qj_fail(p->a, n->line, "'set' with a filter isn't supported");
   n->kind = N_SET_BLOCK;
+  use_targets(p, n, true);
+  block b;
+  open_block(p, &b, &n->own);
   n->b = parse_captured(p, "endset");
+  close_block(p);
   return n;
 }
 
 static qj_node *parse_macro(parser *p) {
   qj_node *n = new_name(p);
   n->kind = N_MACRO;
+  use_name(p, n, true);
+  block b;
+  open_block(p, &b, &n->own);
   n->args = qj_alloc(p->a, QJ_MAX_ARGUMENTS * sizeof *n->args);
   need(p, "(");
   while (!take(p, ")")) {
@@ -960,11 +1045,13 @@ static qj_node *parse_macro(parser *p) {
     if (n->arg_count == QJ_MAX_ARGUMENTS)
       qj_fail(p->a, n->line, "too many parameters");
     qj_node *param = n->args[n->arg_count++] = new_name(p);
+    use_name(p, param, false);
     if (take(p, "="))
       param->a = parse_expression(p);
   }
   ++p->macros;
   n->b = parse_captured(p, "endmacro");
+  close_block(p);
   --p->macros;
   return n;
 }
@@ -982,7 +1069,10 @@ static qj_node *parse_statement(parser *p) {
     return parse_macro(p);
   if (qj_is(tag, "generation")) {
     qj_node *n = new_node(p, N_SCOPE);
+    block b;
+    open_block(p, &b, &n->own);
     n->b = parse_captured(p, "endgeneration");
+    close_block(p);
     return n;
   }
   if (!qj_listed("break continue", tag))
@@ -1001,6 +1091,8 @@ static void parse(qj_template *t, const char *source, size_t len) {
     qj_fail(&t->arena, 0, "the template isn't UTF-8 text");
   parser p = {.a = &t->arena, .template = t, .t = lex(&t->arena, source, len)};
   symbol_of(&p, (qj_str){"loop", NULL, 4}); // QJ_LOOP_SYMBOL
+  block b;
+  open_block(&p, &b, &t->own);
   t->body = parse_body(&p, NULL);
 }
 

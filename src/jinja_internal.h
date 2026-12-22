@@ -151,6 +151,15 @@ typedef enum {
 
 typedef enum { QJ_EQ = 1, QJ_NE, QJ_LT, QJ_LE, QJ_GT, QJ_GE, QJ_IN, QJ_NOT_IN } qj_comparison;
 
+// A variable that a block assigns before anything else mentions it. Inner blocks
+// that run before the assignment find it undefined. When no outer block mentions
+// the name, that hides a value of the request.
+typedef struct qj_own {
+  struct qj_own *next, *before; // of the block; the last one of this name
+  uint32_t symbol, block;
+  bool hides;
+} qj_own;
+
 typedef struct qj_node qj_node;
 struct qj_node {
   qj_node_kind kind;
@@ -160,12 +169,14 @@ struct qj_node {
   const struct qj_builtin *builtin;
   qj_node **args; // by parameter, NULL when not given; or arg_count targets
   uint32_t arg_count;
+  qj_own *own, *own_else; // of b and c, when they are blocks
 };
 
 enum { QJ_LOOP_SYMBOL = 0 }; // "loop" is the first name of every template
 struct qj_template {
   qj_arena arena;
   qj_node *body;
+  qj_own *own;
   qj_str *names; // of variables, by symbol
   uint32_t name_count, name_room;
 };
@@ -277,6 +288,7 @@ qj_str qj_json(qj_arena *a, uint32_t line, qj_value v, const qj_json_style *styl
 // Evaluation
 qj_value qj_eval(qj_state *r, const qj_node *n);
 qj_value qj_apply(qj_state *r, const qj_node *n, qj_value in); // a filter or test on in
+void qj_arguments(qj_state *r, const qj_node *n, qj_value args[QJ_MAX_PARAMS]);
 qj_value qj_attribute(qj_state *r, const qj_node *n, qj_value v, qj_str name);
 qj_value qj_item(qj_state *r, const qj_node *n, qj_value v, qj_value key);
 qj_list qj_items(qj_state *r, const qj_node *n, qj_value v); // what a for loop visits

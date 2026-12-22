@@ -20,7 +20,8 @@ FILTERS = """default('z') | default | d(1, true) | length | upper | lower | trim
  | map(attribute=9)|list | map(attribute='role.0')|list | join('-', attribute=-1) | unique | unique|list
  | reverse | reverse|list | items | items|list | dictsort | map('upper') | map('upper')|list
  | map(attribute='role')|list | map('length')|list | select | select|list | reject|list
- | select('string')|list | selectattr('content')|list | selectattr('n', 'gt', 1)|list
+ | select('string')|list | select('in', g|list)|list | map('default', g|first)|list
+ | reject('in', w)|list | selectattr('content')|list | selectattr('n', 'gt', 1)|list
  | rejectattr('role', 'equalto', 'user')|list | safe""".replace("\n", "").split(" | ")
 TESTS = """defined, undefined, none, string, number, integer, float, boolean, mapping, sequence,
  iterable, true, false, odd, even, divisibleby 2, divisibleby(3), eq 3, equalto('a'), ne 1, lt 3,
@@ -110,7 +111,7 @@ class Writer:
             lambda: self.loop(depth),
             lambda: self.tag(f"set {r.choice(targets)} = {self.expression(1)}"),
             lambda: around(f"set {r.choice(['i', 'x'])}", "endset"),
-            lambda: around(f"macro mac({r.choice(['', 'a', 'a, b=2', 'x=1, b=x'])})", "endmacro"),
+            lambda: around(f"macro mac({r.choice(['', 'a', 'a, b=2', 'x=1, b=x', 'a=b, b=x', 'x=x'])})", "endmacro"),
             lambda: around("generation", "endgeneration"),
             lambda: "{#" + r.choice(["", "-", "+"]) + " c " + r.choice(["", "-"]) + "#}",
         ], weights=[15, 15, 10, 4, 4, 2, 5])[0]()

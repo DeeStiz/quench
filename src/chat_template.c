@@ -17,11 +17,15 @@ enum { MAX_TEMPLATE = 1 << 20 };
 // JSON text instead of a mapping, which DeepSeek needs.
 typedef enum { AS_GIVEN, EMPTY_CONTENT, TEXT_ARGUMENTS } qc_form;
 
+typedef struct {
+  qj_template *parsed;
+  bool knows_developer; // the role; otherwise it is called system
+} prompt_template;
+
 struct qc_template {
-  qj_template *usual;
-  qj_template *for_tools; // NULL unless requests with tools have their own
-  json_t *tokens;         // bos_token and the other tokens a template can name
-  bool knows_developer;   // the role; otherwise it is called system
+  prompt_template usual;
+  prompt_template for_tools; // empty unless requests with tools have their own
+  json_t *tokens;            // bos_token and the other tokens a template can name
 };
 
 static int join_path(char path[4096], const char *directory, const char *name, char *error,
@@ -80,11 +84,12 @@ static json_t *find_templates(const char *directory, const json_t *config, char 
   return found;
 }
 
-static qj_template *parse(const json_t *source, char *error, size_t size) {
+static prompt_template parse(const json_t *source, char *error, size_t size) {
   char why[400];
-  qj_template *t =
-      qj_parse(json_string_value(source), json_string_length(source), why, sizeof why);
-  if (!t)
+  const char *text = json_string_value(source);
+  prompt_template t = {qj_parse(text, json_string_length(source), why, sizeof why),
+                       strstr(text, "'developer'") || strstr(text, "\"developer\"")};
+  if (!t.parsed)
     qc_fail(error, size, "cannot use this model's chat template: %s", why);
   return t;
 }
@@ -122,12 +127,10 @@ qc_template *qc_template_open(const char *directory, char *error, size_t error_s
   if (p) {
     json_t *usual = json_object_get(found, "default"), *tools = json_object_get(found, "tool_use");
     p->tokens = named_tokens(config);
-    p->knows_developer = strstr(json_string_value(usual), "'developer'") ||
-                         strstr(json_string_value(usual), "\"developer\"");
     p->usual = parse(usual, error, error_size);
     if (tools)
       p->for_tools = parse(tools, error, error_size);
-    if (!p->tokens || !p->usual || (tools && !p->for_tools)) {
+    if (!p->tokens || !p->usual.parsed || (tools && !p->for_tools.parsed)) {
       qc_template_free(p);
       p = NULL;
     }
@@ -140,8 +143,8 @@ qc_template *qc_template_open(const char *directory, char *error, size_t error_s
 void qc_template_free(qc_template *p) {
   if (!p)
     return;
-  qj_free(p->usual);
-  qj_free(p->for_tools);
+  qj_free(p->usual.parsed);
+  qj_free(p->for_tools.parsed);
   json_decref(p->tokens);
   free(p);
 }
@@ -189,7 +192,7 @@ static int set_reasoning(json_t *message) {
   return status;
 }
 
-static int prepare_message(const qc_template *p, qc_segments *s, json_t *m, qc_form form) {
+static int prepare_message(const prompt_template *p, qc_segments *s, json_t *m, qc_form form) {
   const char *key;
   void *next;
   json_t *v;
@@ -229,7 +232,7 @@ static int prepare_message(const qc_template *p, qc_segments *s, json_t *m, qc_f
 }
 
 // The template's variables. NULL with the reason in s if a message is wrong.
-static json_t *prepare(const qc_template *p, qc_segments *s, const qc_template_input *in,
+static json_t *prepare(const prompt_template *p, qc_segments *s, const qc_template_input *in,
                        qc_form form) {
   json_t *data = in->variables ? json_copy((json_t *)in->variables) : json_object();
   json_t *messages = json_array(), *m;
@@ -275,8 +278,8 @@ int qc_template_render(const qc_template *p, const qt_tokenizer *t, const qc_tem
                        qt_ids *ids, qc_buf *text, char *error, size_t error_size) {
   qc_segments s = {.error = error, .error_size = error_size};
   bool tools = json_array_size(in->tools) > 0;
-  const qj_template *template = tools && p->for_tools ? p->for_tools : p->usual;
-  if (tools && !qj_mentions(template, "tools"))
+  const prompt_template *template = tools && p->for_tools.parsed ? &p->for_tools : &p->usual;
+  if (tools && !qj_mentions(template->parsed, "tools"))
     return qc_fail(error, error_size, "this model's chat template doesn't take tools");
   json_t *settings = json_copy(p->tokens);
   if (!settings || json_object_set_new(settings, "documents", json_null()) ||
@@ -289,10 +292,10 @@ int qc_template_render(const qc_template *p, const qt_tokenizer *t, const qc_tem
   qc_form last = last_form(in->messages);
   for (qc_form form = AS_GIVEN; status && form <= last; ++form) {
     char why[400];
-    json_t *data = prepare(p, &s, in, form);
+    json_t *data = prepare(template, &s, in, form);
     if (!data)
       break;
-    status = qj_render(template, &(qj_input){data, settings, in->now}, &out, why, sizeof why);
+    status = qj_render(template->parsed, &(qj_input){data, settings, in->now}, &out, why, sizeof why);
     // An empty content only repairs, so that reason is the better one. Most
     // templates can't take text arguments, so that reason would mislead.
     if (status && form < TEXT_ARGUMENTS)

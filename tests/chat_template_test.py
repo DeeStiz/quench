@@ -66,8 +66,16 @@ def request(messages, tools=None, template=None, **more):
 
 TOOL = [{"type": "function", "function": {"name": "f"}}]
 NAMED = [{"name": "default", "template": "usual"}, {"name": "tool_use", "template": "{{ tools|length }}"}]
+DEVELOPER = {"role": "developer", "content": "x"}
+ROLE = "{{ messages[0].role }}{{ tools is defined }}"
+KNOWS = ROLE + "{% if messages[0].role == 'developer' %}!{% endif %}"
 # (config, files, request, the prompt or part of the error)
 FILES = [
+    # Each template says for itself whether it knows the developer role.
+    *(({"chat_template": [{"name": "default", "template": a}, {"name": "tool_use", "template": b}]}, {},
+       request([DEVELOPER], tools), want)
+      for a, b, tools, want in ((ROLE, KNOWS, TOOL, "developerTrue!"), (ROLE, KNOWS, None, "systemTrue"),
+                                (KNOWS, ROLE, TOOL, "systemTrue"), (KNOWS, ROLE, None, "developerTrue!"))),
     ({"chat_template": "config"}, {}, request([USER]), "config"),
     ({"chat_template": "config"}, {"chat_template.jinja": "file"}, request([USER]), "file"),
     ({"chat_template": NAMED}, {}, request([USER]), "usual"),
