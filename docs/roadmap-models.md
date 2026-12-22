@@ -1,10 +1,8 @@
 # Roadmap Model and Format Specifications
 
-Snapshot date: December 20, 2026 (against `main` after PR [#305](https://github.com/DeeStiz/quench/commit/f65b7f32622f985ea97f328198640e3baa949a91)).
+What each format or model needs before Quench can run it, from Hugging Face configs read on December 20, 2026. [Next](current-status.md#next) has the order of work. Nothing here is registered in `src/model_family.c` or supported until a Metal adapter passes parity checks on a real Mac.
 
-This document records verified Hugging Face `config.json` facts and clean-room bring-up specifications for Steps 2 and 3. Nothing listed here is registered in `src/model_family.c` or claimed as supported until a Metal adapter passes real Mac GPU parity checks.
-
-## Step 2: Format and dense-model reach
+## Formats and dense models
 
 ### GGUF v2/v3 follow-on (after PR [#303](https://github.com/DeeStiz/quench/commit/f0bc5abc6bf28246f91978c452594c221b7e64ad))
 
@@ -51,12 +49,11 @@ Target configs verified from Hugging Face:
 | `vocab_size` / tied | 151,936 / false | 128,256 / false |
 | Quantization | MLX affine 4-bit g64 | MLX affine 4-bit g64 |
 
-The pure-C23 config/manifest foundation lives in `src/dense_gqa.h` and `src/dense_gqa_config.c` (added in the sibling PR `feat/dense-gqa-config`). Remaining work for a runnable adapter:
-1. Metal-free forward graph builder (`src/dense_gqa_graph.c`) on `src/scratch_pool.c` (reusing Qwen3.5/Nemotron-H RMSNorm, SiLU-GLU, GQA, and affine matmul ops).
-2. `llama3` frequency-band RoPE scaling kernel parameter support.
-3. Adapter (`src/dense_gqa.c`), planner (`src/plan_dense_gqa.c`), chat formats, `model_family.c` rows, and full GPU parity vs `mlx_lm`.
+The config parser and tensor manifest ([`src/dense_gqa_config.c`](../src/dense_gqa_config.c)) and the Metal-free graph builder ([`src/dense_gqa_graph.c`](../src/dense_gqa_graph.c)) are in place and tested. A runnable adapter still needs:
+1. `llama3` frequency-band RoPE scaling in the kernels. The config parser already reads it.
+2. Adapter (`src/dense_gqa.c`), planner (`src/plan_dense_gqa.c`), chat formats, `model_family.c` rows, and full GPU parity vs `mlx_lm`.
 
-## Step 3: Frontier model and hardware portability specs
+## Larger models and other Macs
 
 ### `gpt_oss` 20B (`mlx-community/gpt-oss-20b-MXFP4-Q8`)
 

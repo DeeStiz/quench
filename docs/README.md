@@ -6,7 +6,7 @@ Start with [current status](current-status.md) and [supported models](runtime.md
 
 | Document | Purpose |
 | --- | --- |
-| [current-status.md](current-status.md) | What runs today, verification summary, measured performance and next items |
+| [current-status.md](current-status.md) | What runs now, how correctness is checked, and the one list of open work |
 | [runtime.md](runtime.md) | Canonical model compatibility matrix, modular architecture and design goals |
 | [adding-a-model.md](adding-a-model.md) | Checklist for adding a checkpoint export or a new architecture family |
 | [commands.md](commands.md) | The `quench` command: `list`, `run`, `serve` and the rest |

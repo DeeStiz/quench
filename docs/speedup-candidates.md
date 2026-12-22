@@ -1,8 +1,6 @@
 # Speedup candidates
 
-December 21, 2026 · Glimmer measurements through [#291](https://github.com/DeeStiz/quench/commit/bca6563328f872d13e83982843ee8436e82ee0c1) and follow-up experiments through [December 21 cross-family speed pass](experiments.md#december-21-2026-cross-family-host-pipelining-o1-copies-and-bit-exact-q35_affine_linear)
-
-The original estimates used the reports through [#283](https://github.com/DeeStiz/quench/commit/7e348a2ffbfaebbead87268187054f6d3cedfc2a). The Glimmer rows now include follow-up measurements on the 48 GiB M5 Max. Check [experiment decisions](experiments.md) before starting a trial and follow [benchmark acceptance](benchmarks.md#how-to-claim-a-result) when measuring it.
+Evidence for each speed idea we have looked at: open, shipped or closed. [Next](current-status.md#next) lists the open ones. Check [experiment decisions](experiments.md) before starting a trial and follow [benchmark acceptance](benchmarks.md#how-to-claim-a-result) when measuring it. All measurements are from the 48 GiB M5 Max.
 
 ## What the record says first
 
@@ -45,27 +43,15 @@ The original estimates used the reports through [#283](https://github.com/DeeSti
 | O5 | NVFP4 KV for Qwen3.5 full-attention layers | Shipped opt-in ([experiment](experiments.md#december-20-2026-qwen35-nvfp4-kv-and-decode-after-many-row-prefill)): `--kv-cache nvfp4` keeps 160-byte rows, 31% of BF16 (10 KiB per position for 4B and Dust, against 32 KiB). On 4B it saved 741 MB at 32,768 IDs. Divergences from BF16 were near ties. Decode speed did not change at 4,096 or 32,768 IDs. | Memory only. Attention is latency-bound, so fewer bytes did not speed up decode. | Done. A faster decode would need a split-key attention kernel first. |
 | O6 | Qwen3.5 matrix-unit prefill. **Done:** [experiment](experiments.md#december-21-2026-qwen35-matrix-unit-prefill) | Fresh-process pairs against `main` cut the median first ID from 36.44 to 7.81 s on `Qwen3.8-27B-4bit` (4,309 IDs), 3.86 to 0.85 s on 4B, 0.68 to 0.19 s on 0.8B (3,000 IDs) and 18.45 to 4.42 s on Sabi (1,500 IDs). | Dust gained 4%: its BF16 projections stay on the row kernels. | On by default from M5. The owner relaxed the whole-versus-split bit rule to an accuracy check. A matrix-unit BF16 projection is the remaining lead for Dust. |
 
-## Smaller leads
-
-- **Qwen4 decode after large prefill chunks.** Plain decode ran at 83–86 IDs/s after 512- and 2,048-row chunks against 91–93 after 8-row chunks on the two longer prompts. Thermal state differed and the report [leaves it unexplained](native-engine.md#in-the-engine). Repeat with cooling before treating it as real.
-- **Glimmer reasoning acceptance.** Reasoning matched 1,219 of 1,870 reached slots against 1,198 of 1,253 for tool calls ([assisted path](muse-glimmer.md#checking-the-assisted-path-on-opencode)). Reasoning is also most of an xhigh reply. This is a property of the assistant model, so the engine lever is the selector's confidence threshold per span type.
-- **Streaming Qwen3-TTS audio.** First audio is ready after 0.20–0.24 s and a four-second sentence returns in 0.80 s ([Qwen3-TTS](qwen3-tts.md)). Streaming changes when the listener hears the start, not the total. Already item 7 under [next](current-status.md#next).
-- **Settings under sustained load.** The Glimmer replays ran at up to fair thermal state, and uncooled Qwen4 65,536-ID runs took up to 23 s against 11.5 s cooled ([intermediate chunks](archive/adapter-qualification.md#qwen4-intermediate-prefill-chunks)). The Qwen4 service settings were chosen from cooled launches. Whether the same chunk size and row ceiling win at fair thermal state has not been measured.
-
 ## Suggested order
 
-1. **G6.** Test the long history before changing the OpenCode hook. For G3 compare new verification kernels with the measured row costs. Keep the existing sampler after the [sampled acceptance trial](muse-glimmer-engines.md#acceptance-when-sampling).
-2. **Q1, Q2, Q3 and Q5** are complete: weight-streaming projections, MoE Q4 and HC glue dominate (~75–80% of 6-row verify and 2,048-row prefill); plain decode at `1,624` keys (`7.683 ms`/tok) is 2.1% faster than sparse at `2,052` (`7.843 ms`/tok), so Q2's jump was acceptance variance; warm DFlash2 host overhead is only 2.1–2.8%. HC glue and the draft width rule were [tried on December 21](experiments.md#december-21-2026-qwen4-hyper-connection-kernels-and-draft-width) without a gain in the engine. Better drafts are the larger remaining lead: a public fine-tune [doubled tool-call decode](experiments.md#december-21-2026-qwen4-dflash2-draft-models).
-3. **G5** is available for restart workloads. Check the [storage requirements](muse-glimmer.md#restart-checkpoints) before enabling it.
-4. **O1** when NemoChonk is next worked on, after O2 explains the variance.
-5. **G2** needs separate quality and timing checks. Treat it as a precision change.
-6. Leave Q4 and O3 until a workload needs them. O4, O5 and O6 are complete.
+[Next](current-status.md#next) is the one list of open work. It also has the leads too small for a row here.
 
 ## Not candidates
 
 These are settled in the record. Do not repeat them without a new reason.
 
-- Glimmer: other prefill chunk sizes and wider projection tiles ([prefill](muse-glimmer.md#glimmer-prefill)); a fixed four-row cap, and caps of 8 or 16 at the current row cost ([sizing](muse-glimmer.md#sizing-the-dflash-2-target-batch)); INT4 global KV, 10–23% slower than BF16 ([sustained verification](muse-glimmer.md#sustained-verification-and-attention)); more host-side work, since non-GPU decode is down to 1.74 s of 132.75 s ([reducing work](muse-glimmer.md#reducing-work-per-verification)).
+- Glimmer: other prefill chunk sizes and wider projection tiles ([prefill](muse-glimmer.md#glimmer-prefill)); a fixed four-row cap ([sizing](muse-glimmer.md#sizing-the-dflash-2-target-batch)); INT4 global KV, 10–23% slower than BF16 ([sustained verification](muse-glimmer.md#sustained-verification-and-attention)); more host-side work, since non-GPU decode is down to 1.74 s of 132.75 s ([reducing work](muse-glimmer.md#reducing-work-per-verification)).
 - Qwen4: 4,096-row prefill chunks ([prefill and tool latency](archive/adapter-qualification.md#qwen4-prefill-and-tool-latency)); MTP depth three and adaptive depth ([generation trials](experiments.md#qwen4-generation)); removing Q8 weight expansion, bounded at 1.83% of prefill ([prefill profile](archive/engine-audit.md#prefill-profile)); fusion that only removes short dispatches ([decode profile](archive/decode-profile.md#gpu-time-by-kernel-group)); overlapping the PLE read with layer 0 ([decode profile](archive/decode-profile.md#decode-in-different-machine-states)); Metal 4.1 as the default ([language target](archive/engine-audit.md#choosing-the-language-target)); 2-row/SG `affine_vector_fast2`, 4-dispatch compact unique-expert grouped MoE at `R=2..8`, chunkwise WY NAX DeltaNet (`delta_wy_*`), and `hc_window_up8_mix_fast` `C=4` / hoisted `moe_shared_*` ([December 21 trials](experiments.md#december-21-2026-cross-family-host-pipelining-o1-copies-and-bit-exact-q35_affine_linear)).
 - Shared / Qwen3.5: variable-length `min_gram = 4` copy-draft fallback, disk `MTL4PipelineDataSetSerializer` compute archives on macOS 27.3, and TG-staged 64-row `q35_rows64` ([December 21 trials](experiments.md#december-21-2026-cross-family-host-pipelining-o1-copies-and-bit-exact-q35_affine_linear)).
 - Speech: porting Qwen3-ASR or Supertonic for speed ([removing ONNX Runtime](speech.md#removing-onnx-runtime)).

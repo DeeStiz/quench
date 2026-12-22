@@ -71,6 +71,7 @@ Note that this repository does not use GitHub Actions CI. Run the applicable che
   - Model families: `src/model_family.c` and [`docs/data/families.toml`](docs/data/families.toml). Headline speeds: [`docs/data/speed.toml`](docs/data/speed.toml). After changing either, run `python3.15 tools/docs_tables.py` to rewrite the tables in the README, AGENTS.md and docs/runtime.md.
   - Open work: [Next](docs/current-status.md#next).
   - What was tried, kept or dropped: [docs/experiments.md](docs/experiments.md).
+  - Dated reports that nobody needs in order to use or change the engine: [docs/archive](docs/archive/README.md). Move the file, fix its links and list it there.
   - List new guides in [docs/README.md](docs/README.md).
   - Link merge commits instead of pull requests. Pull request numbers started again at 1 when the repository became public.
 

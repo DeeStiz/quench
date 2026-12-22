@@ -180,7 +180,7 @@ Several items in the list below now have a recorded outcome. Read the result bef
 | Larger prefill chunks | Rejected: 4,096 rows was slower at 65,536 IDs and changed output IDs ([prefill and tool latency](archive/adapter-qualification.md#qwen4-prefill-and-tool-latency)). |
 | MTP with three speculative tokens | Rejected: depth two is the default ([generation trials](experiments.md#qwen4-generation)). |
 | DFlash2 block drafting | Done ([draft methods](archive/engine-audit.md#draft-methods)). |
-| Fused Metal top-k and top-p verify sampling | Done: the batched GPU top-k path ([chat server](current-status.md#buildquench-server-chat-server)). |
+| Fused Metal top-k and top-p verify sampling | Done: the batched GPU top-k path ([sampled verification](server-lanes.md#qwen4-behaviour-and-limits)). |
 | Overlapping PLE staging beside layer 0 | Low value: about 0.2 ms of GPU work precedes the read. Concurrent row reads were done instead ([decode profile](archive/decode-profile.md#concurrent-ple-row-reads)). |
 | Low-dispatch and fused decode launches | Low value where only dispatches are removed ([decode profile](archive/decode-profile.md#what-this-implies)). |
 | Shared and routed MoE fusion, skinny verify products | Partly tested: [Q4 and Q8 alternatives](archive/engine-audit.md#q4-expert-and-q8-projection-alternatives) kept the current dispatch. |

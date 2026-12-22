@@ -268,7 +268,7 @@ quench/
 ├── studio/               # Quench 3D macOS app (Sandflow Dust 9B + Blender Sand3D)
 ├── benchmarks/           # Recorded CSV measurement logs
 ├── scripts/              # Fresh-clone portable runner (check.sh) & maintainer review gate
-└── docs/                 # Living guides, architecture specs, experiment decisions & stage gates
+└── docs/                 # Guides and experiment decisions; data/ feeds the tables, archive/ has dated reports
 ```
 
 See the full component diagram in [docs/runtime.md#modular-architecture](docs/runtime.md#modular-architecture).
@@ -298,11 +298,11 @@ Read [AGENTS.md](AGENTS.md) for engine invariants, module routing, and GPU coord
 
 ## Documents
 
-Browse the [complete docs index](docs/README.md) separating living guides from historical stage gates.
+The [docs index](docs/README.md) lists every guide.
 
 | Core guides | Covers |
 | --- | --- |
-| [Current status](docs/current-status.md) | What runs, correctness checks, measured performance, next steps |
+| [Current status](docs/current-status.md) | What runs now, how correctness is checked, open work |
 | [Supported models and runtime design](docs/runtime.md) | Canonical compatibility matrix, modular architecture, hardware scope |
 | [Adding a model](docs/adding-a-model.md) | Family registry, adapter, chat, tokenizer, policy and planner checklist |
 | [Commands](docs/commands.md) | `quench list`, `run`, `serve` and the other subcommands |
@@ -312,7 +312,7 @@ Browse the [complete docs index](docs/README.md) separating living guides from h
 | [Evaluation](docs/evaluation.md) · [Benchmarks](docs/benchmarks.md) | Deterministic 71-task suite, benchmark protocol, CSV guide |
 
 <details>
-<summary><strong>Model, modality, audit, and historical guides</strong></summary>
+<summary><strong>Model guides, engine internals and past reports</strong></summary>
 
 | Document | Covers |
 | --- | --- |
@@ -323,10 +323,10 @@ Browse the [complete docs index](docs/README.md) separating living guides from h
 | [Sabi-Noema 1.5](docs/sabi.md) · [Nemotron Decision](docs/decision.md) · [Quench 3D](docs/studio.md) | Qwen3.5 LoopRes, Decision 8B NVFP4 (`/v1/systemone`), Sandflow Dust 9B macOS app |
 | [Image](docs/image.md) · [FLUX.3 & LTX-2.5](docs/media.md) · [Speech](docs/speech.md) · [Qwen3-TTS](docs/qwen3-tts.md) | FLUX.2 Klein 4B, LTX-2.5 MLX C audio-video + I2V, Supertonic/ASR/Fish, Qwen3-TTS cloning |
 | [ACE-Music](docs/ace-music.md) · [flow](docs/ace-flow.md) · [DiT](docs/ace-dit.md) · [decoder](docs/audio.md) | Experimental music pipeline, stage sessions, validation levels |
-| [Engine audit](docs/archive/engine-audit.md) · [DFlash2](docs/archive/dflash-performance.md) · [Native engine](docs/native-engine.md) | Tool latency, model switching, precision and verifier checks, graph/prefill records |
-| [Experiment decisions](docs/experiments.md) · [Speedup candidates](docs/speedup-candidates.md) · [Roadmap models](docs/roadmap-models.md) | Accepted/rejected trials, untested optimization leads, upcoming model specs |
+| [Native engine](docs/native-engine.md) · [Copied drafts](docs/copy-drafts.md) | Qwen4 graphs, prefill and decode loops, parked pages, drafts copied from earlier text |
+| [Experiment decisions](docs/experiments.md) · [Speedup candidates](docs/speedup-candidates.md) · [Roadmap models](docs/roadmap-models.md) | Accepted and rejected trials, evidence for speed ideas, upcoming model specs |
 
-Historical Qwen4 records: [original measurements](docs/archive/qwen4-history.md), [verification details](docs/archive/qwen4-verification.md), [sparse trials](docs/archive/qwen4-sparse-trials.md), [early stage gates](docs/experiments.md#early-stage-gates), and [benchmark data](docs/benchmarks.md#reading-the-trial-data).
+Dated reports are in the [archive](docs/archive/README.md): the December audits, first measurements and stage gates. [Benchmark data](docs/benchmarks.md#reading-the-trial-data) explains the CSV files.
 
 </details>
 
@@ -334,10 +334,7 @@ Historical Qwen4 records: [original measurements](docs/archive/qwen4-history.md)
 
 ## Remaining work
 
-- **Adapters and validation:** Extend [Gemma 4 validation](docs/google-models.md) to longer tool and media conversations; exercise sparse vs dense key selection, compare GEMM tiles against [many-row projection kernels](docs/experiments.md#december-19-2026-projections-with-the-row-kernels-bits), and add MTP for [Mistral 5 NemoChonk](docs/nemochonk.md#next-metal); evaluate [Glimmer long-history reuse](docs/muse-glimmer-engines.md#keeping-long-histories-stable) and [INT8 prefill](docs/muse-glimmer-engines.md#int8-prefill-quality).
-- **Qwen4 and memory:** Use the [per-dispatch prefill profile](docs/archive/engine-audit.md#prefill-profile) to test large matrix products and routed experts, re-measure Qwen4's full-tail scratch plan and full 64K/128K contexts, and add `plan_probe` coverage for Qwen3-TTS and Nemotron Decision ([memory planning](docs/memory-planning.md#calibration-m5-max-48-gib-december-20-2026)).
-- **Speech and audio:** Decide whether [Qwen3-TTS](docs/qwen3-tts.md) retires Supertonic (the Qwen3-ASR Metal port is deferred; ONNX Runtime stays optional in [speech](docs/speech.md#removing-onnx-runtime)), add clip-plus-transcript ICL cloning to Qwen3-TTS (streaming audio, 0.6B Base/CustomVoice, and 1.7B CustomVoice are verified on official checkpoints), and compare [ACE on real weights](docs/ace-music.md#validation-levels) against an independent upstream run.
-- **Hardware and roadmap:** Validate on M1–M4 and M6 hardware ([hardware](docs/hardware.md)), choose next comparisons from [speedup candidates](docs/speedup-candidates.md), and explore longer-term [runtime plans](docs/runtime.md) (Hub inspection, importer, quantizer, and [oQ6 sizing](docs/qwen4.md#what-oq6-could-fit-on-48-gib)).
+Open work is in one list: [Next](docs/current-status.md#next). [Experiments](docs/experiments.md) has what was tried and dropped.
 
 ---
 
