@@ -15,6 +15,8 @@ import sys
 import tempfile
 import unittest
 
+from qwen4_tokenizer_json_test import PRE_TOKENIZER
+
 CLI = sys.argv.pop(1)
 # A surrogate, overlong forms, a code point past U+10FFFF and stray bytes.
 INVALID = (b"\xed\xa0\x80", b"\xed\xbf\xbf", b"\xe0\x80\x80", b"\xf0\x80\x80\x80", b"\xf4\x90\x80\x80",
@@ -51,6 +53,7 @@ class Replies(unittest.TestCase):
         self.write("config.json", {"model_type": model_type})
         self.write("tokenizer.json", {
             "added_tokens": [{"id": i, "content": s} for s, i in self.special.items()],
+            "pre_tokenizer": PRE_TOKENIZER,
             "model": {"type": "BPE", "vocab": {s: b for b, s in enumerate(byte_symbols())}, "merges": []}})
 
     def mistral(self, *specials):

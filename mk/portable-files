@@ -8,6 +8,7 @@ src/ple_layout.h
 tests/tokenizer_cli.c
 tests/qwen4_layout_test.c
 tests/qwen4_tokenizer_json_test.py
+tests/tokenizer_rules_test.py
 src/logit_sampler.c
 src/logit_sampler.h
 mk/sampling.mk
@@ -318,6 +319,14 @@ src/turn_state.c
 src/turn_state.h
 tests/turn_state_test.c
 mk/turn_state.mk
+src/speech_split.h
+src/voice_engine.c
+src/fish_voice.h
+src/qwen3_tts_lane.h
+src/qwen_asr.h
+tests/speech_split_test.c
+tests/voice_asr_test.c
+mk/speech_split.mk
 src/cli.c
 src/cli.h
 src/server_favicon.h

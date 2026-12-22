@@ -141,9 +141,9 @@ int main(void) {
   assert(qd_family(QD_ARCH_NEMOTRON_H)->tokenizer_quirks == QD_TOK_NEMOTRON_H);
   assert(qd_family(QD_ARCH_MISTRAL5)->tokenizer_quirks == QD_TOK_TEKKEN &&
          qd_family(QD_ARCH_MISTRAL5)->consolidated);
-  assert(qd_family(QD_ARCH_MUSE_GLIMMER)->tokenizer_quirks == QD_TOK_IGNORE_MERGES);
-  assert(qd_family(QD_ARCH_QWEN4)->tokenizer_quirks == QD_TOK_TIKTOKEN);
   assert(!qd_family(QD_ARCH_QWEN35)->tokenizer_quirks &&
+         !qd_family(QD_ARCH_MUSE_GLIMMER)->tokenizer_quirks &&
+         !qd_family(QD_ARCH_LFM3)->tokenizer_quirks && !qd_family(QD_ARCH_QWEN4)->tokenizer_quirks &&
          !qd_family(QD_ARCH_INKLING2)->tokenizer_quirks);
 
   puts("model family registry: ok");
