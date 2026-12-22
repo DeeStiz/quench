@@ -51,10 +51,11 @@ Target configs verified from Hugging Face:
 | `vocab_size` / tied | 151,936 / false | 128,256 / false |
 | Quantization | MLX affine 4-bit g64 | MLX affine 4-bit g64 |
 
-The pure-C23 config/manifest foundation lives in `src/dense_gqa.h` and `src/dense_gqa_config.c` (added in the sibling PR `feat/dense-gqa-config`). Remaining work for a runnable adapter:
-1. Metal-free forward graph builder (`src/dense_gqa_graph.c`) on `src/scratch_pool.c` (reusing Qwen3.5/Nemotron-H RMSNorm, SiLU-GLU, GQA, and affine matmul ops).
-2. `llama3` frequency-band RoPE scaling kernel parameter support.
-3. Adapter (`src/dense_gqa.c`), planner (`src/plan_dense_gqa.c`), chat formats, `model_family.c` rows, and full GPU parity vs `mlx_lm`.
+Two more facts from the tensor headers, read on December 22:
+- Llama's MLX exports store scales, biases and norms as F16. Qwen3's are BF16, which is what the kernels read.
+- `mlx-community/Llama-3.2-1B-Instruct-4bit` has 32 heads of width 64. The 3B and 8B models use 128.
+
+The config reader (`src/dense_gqa_config.c`) and a Metal-free graph builder (`src/dense_gqa_graph.c`) are written but not registered. The [shared decoder design](design/shared-decoder.md) proposes how to finish them and which other families would use the same engine.
 
 ## Step 3: Frontier model and hardware portability specs
 
@@ -65,11 +66,12 @@ Verified `config.json` parameters:
 - `hidden_size = 2880`, `intermediate_size = 2880`, `num_attention_heads = 64`, `num_key_value_heads = 8`, `head_dim = 64`, `vocab_size = 201088`, `tie_word_embeddings = false`.
 - MoE: `num_local_experts = 32`, `experts_per_token = 4`, `swiglu_limit = 7.0`, `attention_bias = true`.
 - RoPE: `rope_theta = 150000`, `rope_scaling` `yarn` (`factor = 32.0`, `beta_fast = 32.0`, `beta_slow = 1.0`, `original_max_position_embeddings = 4096`, `truncate = false`), `max_position_embeddings = 131072`.
+- Attention sinks: every layer has `self_attn.sinks`, one learned score per head that joins the softmax with no value behind it. It is in the tensor headers, not in `config.json`.
 - Quantization: base `mxfp4` (`bits = 4, group_size = 32`) for experts with **122 per-module overrides** at affine 8-bit `group_size = 64` for attention projections, routers, and `lm_head`.
 
 Engineering prerequisites:
 - Mixed quant binder (MXFP4 g32 MoE experts + affine Q8 g64 dense projections) — overlaps with mixed-bit work above.
-- Attention bias, alternating sliding-window=128 ring + full attention, clamped SwiGLU (`limit = 7.0`), and YaRN RoPE scaling.
+- Attention bias and sinks, alternating sliding-window=128 ring + full attention, clamped SwiGLU (`limit = 7.0`), and YaRN RoPE scaling.
 - Estimated footprint fits comfortably in 24–48 GiB unified memory (exact budget requires `src/plan_gpt_oss.c` and real checkpoint headers).
 
 ### `convaiinnovations/laya` (System 1 non-autoregressive)
