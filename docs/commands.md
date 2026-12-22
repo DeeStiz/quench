@@ -55,7 +55,7 @@ build/quench bench Qwen3.5-4B-4bit
 
 `bench` runs the model on prompts of 512, 2,048, 8,192 and 32,768 tokens, three times each, and prints a report to paste into an issue.
 
-Each prompt is a made-up ledger, a request to write its last entries again and the start of that answer. The model only has to finish it, so the right reply is known for any model. `wrong from token N` means this Mac did not produce it. Replies are 128 tokens, always the most likely token, with no draft model, so `quench serve` with a draft can be faster. First-token time covers the whole prompt. GPU memory includes the model file.
+Each prompt is a made-up ledger, a request to write its last entries again and the start of that answer. The model only has to finish it, so the right reply is known beforehand. `wrong from token N` means the reply left it there. On the M5 Max, [NemoChonk](#nemochonk-copies-wrongly) does that too. Replies are 128 tokens, always the most likely token, with no draft model, so `quench serve` with a draft can be faster. First-token time covers the whole prompt. GPU memory includes the model file.
 
 This report is from the 48 GB M5 Max on December 22, 2026. The Mac was warm and in use, which probably explains why the rounds differ so much:
 
@@ -94,3 +94,7 @@ The report names the chip, macOS, Quench and the model. Two reports with the sam
 | `--metallib PATH` | Another build of the Metal shader library |
 
 Stop `quench serve` and other programs that use the GPU first. Exit status is 0 when every length that ran gave the expected reply.
+
+### NemoChonk copies wrongly
+
+On the M5 Max it goes wrong from token 33 at 512 tokens and from token 54 at 2,048, and is right at 8,192. The same numbers on your Mac do not point to your Mac. At 512 tokens the model itself makes the mistake. The one at 2,048 is [still open](current-status.md#models-and-features).

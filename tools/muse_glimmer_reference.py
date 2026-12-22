@@ -1,75 +1,87 @@
 #!/usr/bin/env python3
-"""Independent MLX reference oracle for Muse Glimmer 1.5 INT4 (fractional_q4).
+"""Independent MLX reference oracle for Muse Glimmer 1.5 checkpoints.
 
-Reads meta-models/Muse-Glimmer-1.5-30B-INT4 directly with exact dequantization
-((q + offset) * scale) and follows modeling_muse_glimmer.py op-for-op in BF16/FP32.
+Reads the shards of a packed INT4 file (fractional_q4, (q + offset) * scale) or
+of an MLX affine conversion (q * scale + bias, with the widths taken from the
+tensor shapes) one matrix at a time and follows modeling_muse_glimmer.py
+op-for-op, in BF16/FP32 or with --dtype float32 in FP32 throughout.
 Supports generating greedy token IDs, teacher-forced logits/KL checks, and
 saving per-layer residual taps for bisecting against Quench.
+Use --device cpu with float32: MLX's FP32 has been wrong on the M5 GPU.
 """
 import argparse
 import json
 import math
-import sys
+from pathlib import Path
+import struct
 
 import mlx.core as mx
 import numpy as np
-from safetensors import safe_open
 
 
 class ShardReader:
+    """Tensors read from the shards on request and not kept."""
+
+    TYPES = {"U8": (np.uint8, None), "U32": (np.uint32, None), "F16": (np.uint16, mx.float16),
+             "BF16": (np.uint16, mx.bfloat16)}
+
     def __init__(self, model_dir: str):
-        self.model_dir = model_dir
-        with open(f"{model_dir}/model.safetensors.index.json") as f:
-            self.wmap = json.load(f)["weight_map"]
-        self.files = {}
+        self.index = {}
+        for path in sorted(Path(model_dir).glob("*.safetensors")):
+            with open(path, "rb") as f:
+                size = struct.unpack("<Q", f.read(8))[0]
+                header = json.loads(f.read(size))
+            data = np.memmap(path, np.uint8, "r")
+            for name, t in header.items():
+                if name != "__metadata__":
+                    begin, end = (8 + size + o for o in t["data_offsets"])
+                    self.index[name] = (data, begin, end, t["dtype"], t["shape"])
+        names = ("model.language_model.", "language_model.model.", "model.")
+        self.text = next(p for p in names if f"{p}norm.weight" in self.index)
+        self.affine = f"{self.text}embed_tokens.scales" in self.index
+        self.head = next(p for p in ("lm_head", "language_model.lm_head")
+                         if any(k.startswith(f"{p}.") for k in self.index))
 
-    def _open(self, name: str):
-        shard = self.wmap[name]
-        if shard not in self.files:
-            # Use numpy framework for safetensors so BF16/F16/U8 work without torch.
-            self.files[shard] = mx.load(f"{self.model_dir}/{shard}")
-        return self.files[shard]
+    def get(self, name: str, rows=slice(None)) -> mx.array:
+        data, begin, end, dtype, shape = self.index[name]
+        store, view = self.TYPES[dtype]
+        # The copy also aligns a tensor that starts at an odd byte.
+        a = mx.array(np.frombuffer(data[begin:end].tobytes(), store).reshape(shape)[rows])
+        return a.view(view) if view else a
 
-    def get(self, name: str) -> mx.array:
-        return self._open(name)[name]
-
-    def dequant_q4(self, prefix: str) -> mx.array:
-        packed = self.get(f"{prefix}.weight_packed")   # uint8 [N, K/2]
-        scale = self.get(f"{prefix}.weight_scale")     # float16 [N, K/256]
-        offset = self.get(f"{prefix}.weight_offset")   # float16 [N, K/256]
-        N, half_K = packed.shape
-        K = half_K * 2
+    def matrix(self, module: str, K: int, dtype, rows=slice(None)) -> mx.array:
+        """The dense [N, K] weight, or some of its rows, computed in FP32."""
+        if self.affine:
+            w, scales, biases = (self.get(f"{module}.{leaf}", rows)
+                                 for leaf in ("weight", "scales", "biases"))
+            # The shapes give the format, independently of config.json.
+            bits, group = w.shape[1] * 32 // K, K // scales.shape[1]
+            parts = []
+            # MLX's CPU fallback makes one integer per bit for 5 and 6-bit codes.
+            for i in range(0, w.shape[0], 16384):
+                s, b = (x[i:i + 16384].astype(mx.float32) for x in (scales, biases))
+                parts.append(mx.dequantize(w[i:i + 16384], s, b, group, bits).astype(dtype))
+                mx.eval(parts[-1])
+            return mx.concatenate(parts)
+        packed = self.get(f"{module}.weight_packed", rows)  # uint8 [N, K/2]
+        scale = self.get(f"{module}.weight_scale", rows).astype(mx.float32)  # float16 [N, K/256]
+        offset = self.get(f"{module}.weight_offset", rows).astype(mx.float32)  # float16 [N, K/256]
+        N = packed.shape[0]
         q_even = (packed & 0x0F).astype(mx.float32)
         q_odd = (packed >> 4).astype(mx.float32)
         q = mx.stack([q_even, q_odd], axis=-1).reshape(N, K // 256, 256)
-        w = (q + offset.astype(mx.float32)[..., None]) * scale.astype(mx.float32)[..., None]
-        return w.reshape(N, K).astype(mx.bfloat16)
-
-    def dequant_rows(self, prefix: str, ids: list[int]) -> mx.array:
-        packed = self.get(f"{prefix}.weight_packed")
-        scale = self.get(f"{prefix}.weight_scale")
-        offset = self.get(f"{prefix}.weight_offset")
-        idx = mx.array(ids, dtype=mx.int32)
-        p = packed[idx]
-        s = scale[idx].astype(mx.float32)
-        o = offset[idx].astype(mx.float32)
-        M, half_K = p.shape
-        K = half_K * 2
-        q_even = (p & 0x0F).astype(mx.float32)
-        q_odd = (p >> 4).astype(mx.float32)
-        q = mx.stack([q_even, q_odd], axis=-1).reshape(M, K // 256, 256)
-        w = (q + o[..., None]) * s[..., None]
-        return w.reshape(M, K).astype(mx.bfloat16)
+        return ((q + offset[..., None]) * scale[..., None]).reshape(N, K).astype(dtype)
 
 
 def rms_norm(x: mx.array, weight: mx.array | None, eps: float, centered: bool = False) -> mx.array:
+    """Computed in FP32 and returned in x's type."""
     xf = x.astype(mx.float32)
     inv = mx.rsqrt(mx.mean(xf * xf, axis=-1, keepdims=True) + eps)
     y = xf * inv
     if weight is not None:
         wf = weight.astype(mx.float32)
         y = y * (1.0 + wf if centered else wf)
-    return y.astype(mx.bfloat16)
+    return y.astype(x.dtype)
 
 
 def rotate_half(x: mx.array) -> mx.array:
@@ -88,7 +100,9 @@ def apply_rope(x: mx.array, pos: mx.array, theta: float) -> mx.array:
     return x * cos + rotate_half(x) * sin
 
 
-def forward(reader: ShardReader, cfg: dict, ids: list[int], dump_taps: bool = False):
+def forward(reader: ShardReader, cfg: dict, ids: list[int], dump_taps: bool = False,
+            dtype=mx.bfloat16, rows: int = 1):
+    """Logits of the last rows positions [rows, V], and the last position's taps."""
     tc = cfg["text_config"]
     L = tc["num_hidden_layers"]
     H = tc["hidden_size"]
@@ -104,8 +118,9 @@ def forward(reader: ShardReader, cfg: dict, ids: list[int], dump_taps: bool = Fa
     scale = D ** -0.5
     T = len(ids)
     pos = mx.arange(T, dtype=mx.int32)
+    Q, FF = heads * D, tc["intermediate_size"]
 
-    x = rms_norm(reader.dequant_rows("model.language_model.embed_tokens", ids), None, eps)
+    x = rms_norm(reader.matrix(f"{reader.text}embed_tokens", H, dtype, np.array(ids)), None, eps)
     mx.eval(x)
 
     taps = []
@@ -116,22 +131,22 @@ def forward(reader: ShardReader, cfg: dict, ids: list[int], dump_taps: bool = Fa
     swa_mask = mx.where((ki <= qi) & (ki > qi - win), 0.0, -1e9).astype(mx.float32)
 
     for i in range(L):
-        p = f"model.language_model.layers.{i}"
+        p = f"{reader.text}layers.{i}"
         in_w = reader.get(f"{p}.input_layernorm.weight")
         h = rms_norm(x, in_w, eps, centered=True)
 
-        wq = reader.dequant_q4(f"{p}.self_attn.q_proj")
-        wk = reader.dequant_q4(f"{p}.self_attn.k_proj")
-        wv = reader.dequant_q4(f"{p}.self_attn.v_proj")
-        wg = reader.dequant_q4(f"{p}.self_attn.gate_proj")
-        wo = reader.dequant_q4(f"{p}.self_attn.o_proj")
+        wq = reader.matrix(f"{p}.self_attn.q_proj", H, dtype)
+        wk = reader.matrix(f"{p}.self_attn.k_proj", H, dtype)
+        wv = reader.matrix(f"{p}.self_attn.v_proj", H, dtype)
+        wg = reader.matrix(f"{p}.self_attn.gate_proj", H, dtype)
+        wo = reader.matrix(f"{p}.self_attn.o_proj", Q, dtype)
 
         q = (h @ wq.T).reshape(T, heads, D)
         k = (h @ wk.T).reshape(T, kvh, D)
         v = (h @ wv.T).reshape(T, kvh, D)
         g = h @ wg.T
 
-        q = (rms_norm(q, None, eps) * qk_scale).astype(mx.bfloat16)
+        q = (rms_norm(q, None, eps) * qk_scale).astype(dtype)
         k = rms_norm(k, None, eps)
 
         theta = tc["layer_rope_theta"][i]
@@ -147,37 +162,36 @@ def forward(reader: ShardReader, cfg: dict, ids: list[int], dump_taps: bool = Fa
         scores = (q_t.astype(mx.float32) @ k_rep.transpose(0, 2, 1).astype(mx.float32)) * scale
         mask = swa_mask if tc["layer_types"][i] == "sliding_attention" else causal_mask
         scores = scores + mask[None, :, :]
-        probs = mx.softmax(scores, axis=-1).astype(mx.bfloat16)
+        probs = mx.softmax(scores, axis=-1).astype(dtype)
         attn = (probs @ v_rep).transpose(1, 0, 2).reshape(T, heads * D)
-        attn = (attn * mx.sigmoid(g)).astype(mx.bfloat16)
+        attn = (attn * mx.sigmoid(g)).astype(dtype)
         attn = attn @ wo.T
         post_aw = reader.get(f"{p}.post_attention_layernorm.weight")
-        x = (x + rms_norm(attn, post_aw, post_eps, centered=True)).astype(mx.bfloat16)
+        x = (x + rms_norm(attn, post_aw, post_eps, centered=True)).astype(dtype)
 
         pre_fw = reader.get(f"{p}.pre_feedforward_layernorm.weight")
         h = rms_norm(x, pre_fw, eps, centered=True)
-        mfg = reader.dequant_q4(f"{p}.mlp.gate_proj")
-        mfu = reader.dequant_q4(f"{p}.mlp.up_proj")
-        mfd = reader.dequant_q4(f"{p}.mlp.down_proj")
+        mfg = reader.matrix(f"{p}.mlp.gate_proj", H, dtype)
+        mfu = reader.matrix(f"{p}.mlp.up_proj", H, dtype)
+        mfd = reader.matrix(f"{p}.mlp.down_proj", FF, dtype)
         fg = h @ mfg.T
         fu = h @ mfu.T
-        silu_fg = (fg * mx.sigmoid(fg)).astype(mx.bfloat16)
+        silu_fg = (fg * mx.sigmoid(fg)).astype(dtype)
         ff = (silu_fg * fu) @ mfd.T
         post_fw = reader.get(f"{p}.post_feedforward_layernorm.weight")
-        x = (x + rms_norm(ff, post_fw, post_eps, centered=True)).astype(mx.bfloat16)
+        x = (x + rms_norm(ff, post_fw, post_eps, centered=True)).astype(dtype)
         mx.eval(x)
         if dump_taps:
             taps.append(np.array(x[-1].astype(mx.float32)))
 
-    fn = reader.get("model.language_model.norm.weight")
-    last = rms_norm(x[-1:], fn, eps, centered=False)
-    head = reader.dequant_q4("lm_head")
-    logits = last @ head.T
-    logits = (logits * out_mult).astype(mx.bfloat16)
-    logits = (logits / softcap).astype(mx.bfloat16)
-    logits = (mx.tanh(logits.astype(mx.float32)).astype(mx.bfloat16) * softcap).astype(mx.bfloat16)
+    fn = reader.get(f"{reader.text}norm.weight")
+    last = rms_norm(x[-rows:], fn, eps, centered=False)
+    logits = last @ reader.matrix(reader.head, H, dtype).T
+    logits = (logits * out_mult).astype(dtype)
+    logits = (logits / softcap).astype(dtype)
+    logits = (mx.tanh(logits.astype(mx.float32)).astype(dtype) * softcap).astype(dtype)
     mx.eval(logits)
-    return np.array(logits[0].astype(mx.float32)), (np.stack(taps) if dump_taps else None)
+    return np.array(logits.astype(mx.float32)), (np.stack(taps) if dump_taps else None)
 
 
 def main():
@@ -188,6 +202,7 @@ def main():
     ap.add_argument("--out-logits", help="save last-step logits .npy")
     ap.add_argument("--out-taps", help="save layer taps .npy")
     ap.add_argument("--device", choices=["cpu", "gpu"], default="cpu")
+    ap.add_argument("--dtype", choices=["bfloat16", "float32"], default="bfloat16")
     args = ap.parse_args()
 
     mx.set_default_device(mx.gpu if args.device == "gpu" else mx.cpu)
@@ -198,7 +213,9 @@ def main():
     ids = list(args.ids)
     generated = []
     for step in range(args.tokens):
-        logits, taps = forward(reader, cfg, ids, dump_taps=(step == 0 and bool(args.out_taps)))
+        logits, taps = forward(reader, cfg, ids, dump_taps=(step == 0 and bool(args.out_taps)),
+                               dtype=getattr(mx, args.dtype))
+        logits = logits[0]
         nxt = int(np.argmax(logits))
         top = np.argsort(logits)[-5:][::-1]
         print(f"step {step}: argmax={nxt} top5={[(int(i), round(float(logits[i]), 3)) for i in top]}", flush=True)

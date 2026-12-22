@@ -4,9 +4,10 @@
 // Each prompt is a made-up ledger, a request to write its last entries again
 // and the start of that answer, in the model's own chat format. A model that
 // runs correctly goes on with the answer, so the expected reply is known for
-// any model without a reference run, and no chip's rounding comes near to
-// changing it. Each length runs in its own quench-generate process: a GPU
-// error ends that length, and the report still appears.
+// a model without a reference run, and no chip's rounding comes near to
+// changing it. NemoChonk is the exception (docs/commands.md). Each length runs
+// in its own quench-generate process: a GPU error ends that length, and the
+// report still appears.
 #include "bench.h"
 
 #include "bench_host.h"
@@ -617,6 +618,7 @@ typedef struct {
   qb_host host;
   qb_load before, after;
   const char *family;
+  uint32_t arch;
   uint64_t model_bytes;
   int server; // something, most likely a Quench server, held its port
   char library[24], digest[13];
@@ -784,6 +786,7 @@ static void print_text(const report *r) {
   printf("\n\n%8s  %11s  %12s  %11s  %10s  %s\n", "Prompt", "First token", "Prompt tok/s",
          "Reply tok/s", "GPU memory", "Output");
   double first_spread = 0, reply_spread = 0;
+  int wrong = 0;
   for (uint32_t i = 0; i < r->count; ++i) {
     const outcome *o = &r->runs[i];
     printf("%8s", grouped(o->length, a));
@@ -797,7 +800,7 @@ static void print_text(const report *r) {
     if (o->matching == REPLY)
       fputs("as expected", stdout);
     else
-      printf("wrong from token %u", o->matching + 1);
+      wrong = printf("wrong from token %u", o->matching + 1);
     if (o->step < o->length && o->step < MAX_STEP)
       printf("; prompt in steps of %u", o->step);
     if (o->rounds != r->rounds)
@@ -809,6 +812,9 @@ static void print_text(const report *r) {
     reply_spread = spread(o->reply, o->rounds) > reply_spread ? spread(o->reply, o->rounds) : reply_spread;
   }
   putchar('\n');
+  if (wrong && r->arch == QD_ARCH_MISTRAL5)
+    puts("NemoChonk also goes wrong on an M5 Max: from token 33 at 512, from token 54 at 2,048.\n"
+         "The same numbers here do not point to this Mac.");
   if (r->rounds > 1)
     printf("Rounds differ by up to %.1f%% (first token) and %.1f%% (reply)\n", 100 * first_spread,
            100 * reply_spread);
@@ -934,7 +940,8 @@ int quench_bench_main(int argc, char **argv) {
 
   outcome runs[MAX_LENGTHS] = {0};
   report r = {.b = &b, .runs = runs, .count = count, .rounds = rounds,
-              .family = qd_family(arch)->display_name, .model_bytes = cli_folder_bytes(dir),
+              .family = qd_family(arch)->display_name, .arch = arch,
+              .model_bytes = cli_folder_bytes(dir),
               .server = cli_port_in_use(SERVER_PORT)};
   int known = !qd_hardware_probe(&r.hardware);
   qd_hardware_support(&r.hardware, &r.support);

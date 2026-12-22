@@ -194,6 +194,11 @@ class BenchTests(unittest.TestCase):
         self.assertIn(hint, self.bench("publisher/tiny", "--lengths", "512", mode="warm").stderr)
         self.assertNotIn(hint, self.bench("publisher/tiny", "--lengths", "512").stderr)
 
+    def test_only_nemochonk_is_known_to_go_wrong(self):
+        report = self.bench("publisher/tiny", "--lengths", "512", status=1, mode="wrong").stdout
+        self.assertIn("wrong from token 17", report)
+        self.assertNotIn("NemoChonk", report)
+
     def test_switches(self):
         env = dict(QUENCH_QWEN35_PREFILL="matrix", QUENCH_API_KEY="key-1234", QUENCH_COREAI_CACHE="/x/cache")
         args = ("publisher/tiny", "--lengths", "512", "--rounds", "1")
