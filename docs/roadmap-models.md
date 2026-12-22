@@ -50,7 +50,7 @@ Target configs verified from Hugging Face:
 | `vocab_size` / tied | 151,936 / false | 128,256 / false |
 | Quantization | MLX affine 4-bit g64 | MLX affine 4-bit g64 |
 
-The config parser and tensor manifest ([`src/dense_gqa_config.c`](../src/dense_gqa_config.c)) and the Metal-free graph builder ([`src/dense_gqa_graph.c`](../src/dense_gqa_graph.c)) are in place and tested. The [shared decoder](#shared-decoder-for-standard-language-models) proposal covers what is left.
+The config parser and tensor manifest ([`src/dense_gqa_config.c`](../src/dense_gqa_config.c)) and the Metal-free graph builder ([`src/dense_gqa_graph.c`](../src/dense_gqa_graph.c)) are in place and tested. The [shared decoder](#shared-decoder-for-standard-language-models) plan covers what is left.
 
 ## Larger models and other Macs
 
@@ -90,20 +90,20 @@ Verified from Hub `encoder/config.json` and model card:
 
 ## Shared decoder for standard language models
 
-Proposed December 22, 2026. Nothing in this section is built yet.
+Agreed December 22, 2026. Nothing in this section is built yet.
 
 Adding LFM3 changed 74 files and added 4,672 lines. Its engine loop, config reader, graph and memory planner alone are 1,537 lines, and much of that repeats what other families already have. Seven adapters carry 3,537 lines of loop code between them. Their code for pausing a turn is 73–100% the same text, and their code for copied drafts 97–99%.
 
-This section proposes one loop, one graph builder and one planner for models made of ordinary attention and feed-forward layers. A new family is then a short description and a few table rows. The target is at most 12 files and 400 added lines for a family that needs no new kernel.
+The plan is one loop, one graph builder and one planner for models made of ordinary attention and feed-forward layers. A new family is then a short description and a few table rows. The target is at most 12 files and 400 added lines for a family that needs no new kernel.
 
-### Open questions
+### Decisions
 
-| | Question | Recommendation |
+| | Question | Decision |
 | --- | --- | --- |
 | 1 | Which models use the shared decoder? | Qwen3, Llama, gpt-oss and Qwen3-MoE. Qwen3.5-MoE and Gemma 4 E2B/E4B extend the adapters that already run most of their layers |
-| 2 | Should new families render prompts with the checkpoint's own template? | Yes, through a small Jinja interpreter in C, once its output matches the reference |
-| 3 | May Gemma 4 E2B and E4B go before Qwen3.5-MoE? | Yes. They fit 16 GB Macs, which a 20 GB Qwen3.5-MoE does not, and E4B has the highest download count here. The drawback is that they would probably decode slower than mlx-lm at first ([speed](#speed)) |
-| 4 | Which checkpoints may be downloaded for testing? | The six [listed below](#checkpoints-for-testing), 16.3 GB in all |
+| 2 | Do new families render prompts with the checkpoint's own template? | Yes, through a small Jinja interpreter in C, once its output matches the reference |
+| 3 | Do Gemma 4 E2B and E4B go before Qwen3.5-MoE? | Yes. They fit 16 GB Macs, which a 20 GB Qwen3.5-MoE does not, and E4B has the highest download count here. The drawback is that they would probably decode slower than mlx-lm at first ([speed](#speed)) |
+| 4 | Which checkpoints are downloaded for testing? | The six [listed below](#checkpoints-for-testing), 16.3 GB in all |
 
 ### Where each family goes
 
@@ -123,7 +123,7 @@ A model goes to the adapter that already runs its layer types. The shared decode
 
 `quench check` already accepts Ornith-1.5-9B and Gemma 4 31B. That was tested on their configs and tensor headers only, so both still need a run on real weights.
 
-The alternative for question 1 is to put every model on the shared decoder. That would mean building Qwen3.5's GatedDeltaNet a second time, and Gemma 4's extra norms, logit cap and 256- and 512-wide attention.
+The alternative was to put every model on the shared decoder. That would have meant building Qwen3.5's GatedDeltaNet a second time, and Gemma 4's extra norms, logit cap and 256- and 512-wide attention.
 
 ### How it works
 
@@ -253,7 +253,7 @@ Every model PR reports:
 
 ### Checkpoints for testing
 
-Steps 3 to 5 need these six from Hugging Face:
+Steps 3 to 5 use these six from Hugging Face:
 
 | Checkpoint | Size | Used for |
 | --- | ---: | --- |
