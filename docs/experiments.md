@@ -254,6 +254,8 @@ Measured on the 48 GiB M5 Max with the r12 draft, BF16 KV, copied drafts and `--
 | 4-bit draft weights | The q, o, gate, up and down projections quantized at load in groups of 64, with a fused SwiGLU kernel. Proposals were accepted less often (821 blocks against 808 over eight prompts), for −2.2% wall and −1.5% GPU. With the shortlist it gave +1.1% wall against +0.9% for the shortlist alone, before the fallback. | Dropped. |
 | Draft trees | CPU replay of 1,539 recorded blocks. With seven proposals always verified, a best-first tree yields 3.29 IDs a block against 2.99 for the chain. When both choose their width by the engine's row cost (slope 0.082), the tree gains 1.3% if it costs nothing extra and loses 4.2% at 1 ms a block. Trees of up to 15 nodes gave 1.5%. | Not built. It would also need tree versions of the DeltaNet, sparse attention and PLE kernels. |
 
+With the server's live settings (main, new, new, main), median decode speed over 32 streamed requests rose from 199 to 208 IDs/s greedy (+4.7%) and from 193 to 201 at temperature 0.6 (+4.3%). All eight greedy replies matched. Sampled replies repeated exactly on the same build, and 22 of 24 matched across builds, so the shortlist can change what a seed returns.
+
 At the first rejected proposal, the target's ID was the draft's second choice 33% of the time, its third 14%, and outside its 16 candidates 28%. The replay covers greedy output only.
 
 ## Early stage gates
