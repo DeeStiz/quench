@@ -270,6 +270,9 @@ test: build/quench build/stdbit_test build/hardware_test build/bind_layout_test 
 # Override METALC when the optional Metal component is mounted outside xcrun's path.
 METALC ?= xcrun -sdk macosx metal
 MACOS_SDK = $(shell xcrun -sdk macosx --show-sdk-path)
+# Links shaders for macOS $(1). Without a version the linker marks the library as
+# needing this Mac's own macOS, and an older one may refuse to load it.
+link_shaders = $(METALC) -isysroot "$(MACOS_SDK)" -mmacosx-version-min=$(1) -o $@
 
 .PHONY: router-probe
 router-probe: build/router_gate build/router.metallib
@@ -281,7 +284,7 @@ build/router.air: src/router.metal Makefile | build
 	$(METALC) -isysroot "$(MACOS_SDK)" -std=metal4.0 -mmacosx-version-min=$(MACOS_MIN) -fmodules-cache-path=build/module-cache $(DEPFLAGS) -c $< -o $@
 
 build/router.metallib: build/router.air
-	$(METALC) -isysroot "$(MACOS_SDK)" -o $@ $<
+	$(call link_shaders,$(MACOS_MIN)) $<
 
 STAGE_AIR = build/packed.air build/staged.air build/dense_attention.air build/weight_touch.air build/vocabulary.air build/kv_attention.air build/quant_decode.air
 .PHONY: stage-probe stage-test
@@ -323,9 +326,14 @@ $(STAGE_AIR): build/%.air: src/%.metal Makefile | build
 -include $(wildcard $(OBJ)/src/*.o.d $(OBJ)/tests/*.o.d build/*.air.d)
 
 build/stages.metallib: $(STAGE_AIR)
-	$(METALC) -isysroot "$(MACOS_SDK)" -o $@ $^
+	$(call link_shaders,$(MACOS_MIN)) $^
 
-stage-test: stage-probe
+# The library must load on the oldest macOS Quench supports, not only here.
+.PHONY: shader-version-test
+shader-version-test: build/stages.metallib
+	$(PYTHON) tests/shader_version_test.py $(MACOS_MIN) $<
+
+stage-test: stage-probe shader-version-test
 stage-test: TEST_METALLIB = build/stages.metallib
 stage-test metal41-test:
 	$(PYTHON) tests/stage_test.py --metallib $(TEST_METALLIB)
