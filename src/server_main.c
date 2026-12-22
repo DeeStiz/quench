@@ -29,6 +29,7 @@
 #include "server_lanes.h"
 #include "decision.h"
 #include "server_embed.h"
+#include "server_favicon.h"
 #include "server_media.h"
 #include "vision_input.h"
 #include "engine.h"
@@ -1684,6 +1685,12 @@ static void handle(server *s, int fd) {
   } else if (!strcmp(path, "/health")) {
     respond_json(&c, 200,
                  json_pack("{s:s,s:s}", "status", "ok", "version", QUENCH_VERSION));
+  } else if (!strcmp(r.method, "GET") && !strcmp(path, "/favicon.svg")) {
+    respond(&c, 200, "image/svg+xml", (const char *)quench_favicon_svg,
+            sizeof quench_favicon_svg);
+  } else if (!strcmp(r.method, "GET") && !strcmp(path, "/favicon.ico")) {
+    respond(&c, 200, "image/x-icon", (const char *)quench_favicon_ico,
+            sizeof quench_favicon_ico);
   } else if (!key_ok) {
     respond_error(&c, 401, "invalid_request_error", "invalid_api_key",
                   "missing or wrong API key");

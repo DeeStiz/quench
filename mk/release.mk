@@ -40,8 +40,9 @@ release:
 	rm -f $(RELEASE_BINS) $(RELEASE_VERSION_OBJS); \
 	$(MAKE) QUENCH_ROUTED=1 JSON_LIBS="$$json_libs" $(RELEASE_BINS) $(RELEASE_METALLIBS)
 	@rm -rf "$(RELEASE_DIR)" "$(RELEASE_TARBALL)" "$(RELEASE_SHA256)"
-	@mkdir -p "$(RELEASE_DIR)"
+	@mkdir -p "$(RELEASE_DIR)/docs/assets"
 	@cp $(RELEASE_BINS) build/stages.metallib VERSION LICENSE THIRD_PARTY_NOTICES.md README.md "$(RELEASE_DIR)/"
+	@cp docs/assets/quench-logo-dark.svg docs/assets/quench-logo-light.svg docs/assets/quench-mark.svg docs/assets/quench-icon-1024.png "$(RELEASE_DIR)/docs/assets/"
 	@if [ '$(RELEASE_METAL41)' = '1' ]; then \
 		mkdir -p "$(RELEASE_DIR)/metal41"; \
 		cp build/metal41/stages.metallib "$(RELEASE_DIR)/metal41/"; \
