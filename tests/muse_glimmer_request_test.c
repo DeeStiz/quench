@@ -1,0 +1,168 @@
+// Which requests of the Glimmer adapter reach the GPU. The graph, parking and
+// sampler code is real. The stage below only records what would be submitted.
+#include "../src/muse_glimmer.c"
+
+#include <assert.h>
+
+enum { VOCAB = 64, CAP = 64, CHUNK = 4, IO = 1, LOGITS, TOKEN, BUFFERS, SCRATCH };
+
+static uint32_t io_ids[CHUNK], next_id;
+static uint16_t logits[VOCAB];
+static uint32_t handles = SCRATCH, op_count, saved_count, runs, largest_id;
+
+// ---- Stage and weight binder ------------------------------------------------
+void *stage_data(unsigned h) {
+  static void *const data[BUFFERS] = {[IO] = io_ids, [LOGITS] = logits, [TOKEN] = &next_id};
+  assert(h < BUFFERS && data[h]);
+  return data[h];
+}
+
+static void submitted(void) {
+  ++runs;
+  for (uint32_t i = 0; i < CHUNK; ++i)
+    if (io_ids[i] > largest_id)
+      largest_id = io_ids[i];
+}
+
+double stage_run_saved(uint32_t saved, const uint8_t *barrier) {
+  (void)saved, (void)barrier;
+  submitted();
+  return 0.0;
+}
+int stage_commit_slot(uint32_t slot) {
+  (void)slot;
+  submitted();
+  return 0;
+}
+int stage_encode_saved_slot(uint32_t slot, uint32_t saved, const uint8_t *barrier) {
+  (void)slot, (void)saved, (void)barrier;
+  return 0;
+}
+double stage_wait_slot(uint32_t slot) { (void)slot; return 0.0; }
+void stage_discard_slot(uint32_t slot) { (void)slot; }
+int stage_op_with_read_mask(const char *kernel, const uint32_t *ids, uint32_t count,
+                            const uint32_t *params, uint32_t gx, uint32_t gy, uint32_t gz,
+                            uint32_t width, uint32_t read_mask) {
+  (void)kernel, (void)ids, (void)count, (void)params, (void)gx, (void)gy, (void)gz;
+  (void)width, (void)read_mask;
+  ++op_count;
+  return 0;
+}
+uint32_t stage_op_count(void) { return op_count; }
+void stage_truncate_ops(uint32_t count) { op_count = count; }
+int stage_save_range(uint32_t begin, uint32_t end) {
+  (void)begin, (void)end;
+  return (int)saved_count++;
+}
+int stage_resave_range(uint32_t saved, uint32_t begin, uint32_t end) {
+  (void)saved, (void)begin, (void)end;
+  return 0;
+}
+int stage_patch_saved_u32(uint32_t saved, uint32_t op, uint32_t slot, uint32_t value) {
+  (void)saved, (void)op, (void)slot, (void)value;
+  return 0;
+}
+int stage_buffer(size_t bytes) { (void)bytes; return (int)handles++; }
+const void *stage_mapped_data(unsigned h) { return stage_data(h); }
+double stage_gpu_seconds(void) { return 0.0; }
+int stage_profiling(void) { return 0; }
+int stage_open(const char *path) { (void)path; return -1; }
+const char *stage_open_error(void) { return "no GPU in this test"; }
+void stage_close(void) {}
+int stage_compile_pipelines(const char *const *kernels, uint32_t count) {
+  (void)kernels, (void)count;
+  return -1;
+}
+double stage_warm_residency(void) { return -1.0; }
+
+qd_weights *qd_weights_bind(const char *directory, uint32_t component, char *error, size_t size) {
+  (void)directory, (void)component, (void)error, (void)size;
+  return NULL;
+}
+qd_weights *qd_weights_bind_packed(const struct qd_checkpoint *checkpoint, uint32_t component,
+                                   char *error, size_t size) {
+  (void)checkpoint, (void)component, (void)error, (void)size;
+  return NULL;
+}
+void qd_weights_free(qd_weights *w) { (void)w; }
+uint32_t qd_weights_count(const qd_weights *w) { (void)w; return 0; }
+const qd_bound_tensor *qd_weights_tensor(const qd_weights *w, uint32_t i) {
+  (void)w, (void)i;
+  return NULL;
+}
+
+// ---- Requests ---------------------------------------------------------------
+static const qd_adapter_ops *const ops = &qd_muse_glimmer_adapter_ops;
+
+static mg15_engine *engine(void) {
+  mg15_engine *e = calloc(1, sizeof *e);
+  assert(e && !mg15_ops_register());
+  e->g.cfg = (mg15_config){
+      .hidden = 256, .intermediate = 256, .vocab = VOCAB, .layers = 1, .heads = 2, .kv_heads = 2,
+      .head_dim = 128, .sliding_window = 2048, .max_positions = CAP, .group_size = 256,
+      .rms_norm_eps = 1e-5f, .post_norm_eps = 1e-8f, .qk_scale_factor = 1.0f,
+      .output_multiplier = 1.0f, .final_logit_softcapping = 20.0f};
+  e->g.capacity = CAP;
+  e->g.io_ids = IO, e->g.logits = LOGITS, e->g.token = TOKEN;
+  e->g.layers[0].slots = CAP;
+  e->g.scratch = (qd_scratch_pool){.create = scratch_alloc_cb, .lowest_handle = 1,
+                                   .limit = QD_ENGINE_SCRATCH_LIMIT};
+  e->chunk = CHUNK;
+  e->state.history = calloc(CAP, sizeof *e->state.history);
+  e->state.saved_logits = calloc(VOCAB, sizeof *e->state.saved_logits);
+  e->chunk_s = calloc(CAP, sizeof *e->chunk_s);
+  e->ops = calloc(MG15_MAX_OPS, sizeof *e->ops);
+  assert(e->state.history && e->state.saved_logits && e->chunk_s && e->ops);
+  return e;
+}
+
+static int stream(mg15_engine *e, const uint32_t *ids, uint32_t count, uint32_t tokens,
+                  const qd_engine_sampling *sampling, qd_engine_result *r) {
+  qd_engine_request q = {.ids = ids, .count = count, .max_tokens = tokens, .reuse = 1,
+                         .sampling = sampling};
+  runs = largest_id = 0;
+  memset(io_ids, 0, sizeof io_ids);
+  return ops->stream((qd_adapter *)e, &q, r);
+}
+
+int main(void) {
+  mg15_engine *e = engine();
+  const qd_engine_sampling sampling = {.temperature = 1.0f, .top_p = 1.0f, .repetition = 1.1f};
+  uint32_t ids[6] = {0, 1, 2, 3, 4, VOCAB - 1}, out[1];
+  qd_engine_result r;
+
+  // The last ID of the vocabulary is valid and reaches the GPU.
+  assert(!stream(e, ids, 6, 1, NULL, &r));
+  assert(r.generated == 1 && runs == 2 && largest_id == VOCAB - 1);
+
+  // An ID past it is refused at every position, before any GPU work and
+  // without dropping the conversation held for the next request.
+  static const uint32_t bad[] = {VOCAB, VOCAB + 1, UINT32_MAX};
+  for (uint32_t b = 0; b < 3; ++b)
+    for (uint32_t at = 0; at < 6; ++at)
+      for (int sampled = 0; sampled <= 1; ++sampled) {
+        uint32_t prompt[6];
+        memcpy(prompt, ids, sizeof prompt);
+        prompt[at] = bad[b];
+        e->g.error[0] = 0;
+        assert(stream(e, prompt, 6, 1, sampled ? &sampling : NULL, &r));
+        assert(!runs && strstr(ops->error((qd_adapter *)e), "outside vocabulary"));
+        assert(ops->generate((qd_adapter *)e, prompt, 6, 1, out, &r) && !runs);
+        assert(e->state.valid == 6 && e->state.saved_count == 6);
+      }
+
+  // The engine still answers, from the state it kept.
+  assert(!stream(e, ids, 6, 1, NULL, &r));
+  assert(r.reused == 6 && r.generated == 1 && !runs);
+
+  // A generated ID is checked before it becomes the next input, which is also
+  // the first ID the assistant reads.
+  next_id = VOCAB;
+  ids[0] = 5;
+  assert(stream(e, ids, 6, 3, NULL, &r) && runs == 2);
+  assert(strstr(ops->error((qd_adapter *)e), "invalid replacement ID"));
+
+  ops->close((qd_adapter *)e);
+  puts("Glimmer requests: token IDs outside the vocabulary never reach the GPU");
+  return 0;
+}
