@@ -2,7 +2,7 @@
 //
 // The matrix units of Apple GPU family 10 (M5) multiply small integers about
 // twice as fast as BF16. A prompt batch's projection inputs are rounded to
-// signed 8-bit codes once, with one step per row and block of 256 inputs, and
+// signed 8-bit codes once, with one step and base per row and block of 256, and
 // every projection that reads them multiplies those codes by the stored 4-bit
 // weight codes. A weight group's sum is an exact 32-bit integer. Steps, scales
 // and offsets are applied to it in FP32, so the only new rounding is the

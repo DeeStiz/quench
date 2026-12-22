@@ -6,6 +6,7 @@ Needs an M5 or newer on macOS 27 or later and an exclusive GPU window. Each case
 simulates an older GPU or macOS, asks for a precision and checks the one the
 engine reports. A fallback must give the BF16 run's IDs. The server must name
 the precision in its log and in /v1/models, and the reason for a fallback.
+quench hardware must report the same choices.
 """
 import argparse
 import json
@@ -77,6 +78,11 @@ def main():
     a = p.parse_args()
     if os.environ.get("QUENCH_SLOT") != "exclusive":
         p.error("run in a Quench GPU window")
+    for env, auto, why in (({}, "int8", "an M5"), (OLD_GPU, "bf16", "start with the M5"),
+                           (OLD_MACOS, "bf16", "not been tested on this macOS")):
+        report = json.loads(subprocess.run([a.build / "quench", "hardware"], text=True, check=True,
+                                           stdout=subprocess.PIPE, env=dict(os.environ, **env)).stdout)
+        assert report["prefill"]["auto"] == auto and why in report["prefill"]["auto_reason"], report
     text = (ROOT / "docs/hardware.md").read_text() * 4
     ids = json.loads(subprocess.run([a.build / "tokenizer_cli", a.model], text=True, check=True,
                                     input=json.dumps({"text": text, "special": False}) + "\n",

@@ -17,7 +17,7 @@ Pass `--prefill` to `quench-server`, `quench serve`, `quench-generate` or `quenc
 | `int8` | BF16 | 8-bit | 8-bit |
 
 - The server prints the precision in use in its `serving` and `switched to` lines, and `/v1/models` reports it as `quench.prefill` for the active model. When you asked for more than this Mac or checkpoint can do, a log line gives the reason.
-- `quench hardware` shows what the default and `auto` pick on this Mac, and why.
+- `quench hardware` shows the default, what `auto` picks on this Mac and why.
 - `--prefill NAME=int8` sets one model of a server. A model without the kernels refuses `int8`, and ignores a server-wide one when it is an alternate.
 - Saved prompts are kept apart by precision, so a switch reads a [saved prefix](muse-glimmer.md) again instead of mixing the two.
 
@@ -27,11 +27,11 @@ Pass `--prefill` to `quench-server`, `quench serve`, `quench-generate` or `quenc
 
 `src/int8_prefill.c` chooses the precision and describes the dispatches. `src/int8_prefill.metal` has the kernels.
 
-1. **Pack.** `int8_pack` splits each row of an input into blocks of 256 values. The block's largest absolute value divided by 127 is its step, and each value is rounded to the nearest whole number of steps. Consecutive projections of one input share its codes.
-2. **Multiply.** A 4-bit weight is `(code + offset) * scale`, with one scale and offset per 256 weights. The matrix units multiply the input codes by the weight codes and give an exact 32-bit sum for each group. The step, scale and offset are applied to that sum in FP32.
+1. **Pack.** `int8_pack` splits each row of an input into blocks of 256 values. The block's smallest value takes code -128 and its largest 127, which gives the block a step and a base, and each value is rounded to the nearest code. Consecutive projections of one input share its codes.
+2. **Multiply.** A 4-bit weight is `(code + offset) * scale`, with one scale and offset per 256 weights. The matrix units multiply the input codes by the weight codes and give an exact 32-bit sum for each group. The step, base, scale and offset are applied in FP32.
 3. **Round once.** The groups are added in FP32 and the result is rounded to BF16, as the BF16 kernels do.
 
-So the input's rounding is the only new error. A step per block is finer than the one step per token that the checkpoint was trained with, because a single large value only coarsens its own 256 neighbours.
+So the input's rounding is the only new error. The checkpoint was trained with one step per token, centred on zero. A step per block is finer, because a single large value only coarsens its own 256 neighbours, and the base spends no codes on values the block does not have.
 
 The gate and up projections of the feedforward block are two products. The second multiplies its result into the gate's, already in place, so it needs no further buffer.
 

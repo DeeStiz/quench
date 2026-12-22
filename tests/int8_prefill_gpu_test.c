@@ -63,19 +63,22 @@ static void pack(const uint16_t *x, uint32_t k, uint32_t m, int8_t *codes, float
   for (uint32_t r = 0; r < (m + TILE - 1) / TILE * TILE; ++r) {
     const uint16_t *row = x + (size_t)(r < m ? r : m - 1) * k;
     for (uint32_t b = 0; b < k / BLOCK; ++b) {
-      float peak = 0.0f;
-      for (uint32_t i = 0; i < BLOCK; ++i)
-        peak = fmaxf(peak, fabsf(from_bf16(row[b * BLOCK + i])));
-      float step = fmaxf(peak / 127.0f, 0x1p-120f), inverse = 1.0f / step;
+      float least = INFINITY, most = -INFINITY;
+      for (uint32_t i = 0; i < BLOCK; ++i) {
+        float v = from_bf16(row[b * BLOCK + i]);
+        least = fminf(least, v), most = fmaxf(most, v);
+      }
+      float step = fmaxf((most - least) / 255.0f, 0x1p-120f), inverse = 1.0f / step;
+      float base = fmaf(128.0f, step, least);
       int sum = 0;
       for (uint32_t i = 0; i < BLOCK; ++i) {
         float v = from_bf16(row[b * BLOCK + (i & ~7u) + order[i & 7u]]);
-        int c = (int)fminf(fmaxf(rintf(v * inverse), -127.0f), 127.0f);
+        int c = (int)fminf(fmaxf(rintf((v - base) * inverse), -128.0f), 127.0f);
         codes[(size_t)r * k + b * BLOCK + i] = (int8_t)c;
         sum += c;
       }
-      float *s = steps + ((size_t)r * (k / BLOCK) + b) * 2;
-      s[0] = step, s[1] = step * (float)sum;
+      float *s = steps + ((size_t)r * (k / BLOCK) + b) * 4;
+      s[0] = step, s[1] = base, s[2] = fmaf(step, (float)sum, 256.0f * base), s[3] = 0.0f;
     }
   }
 }
@@ -111,16 +114,18 @@ static uint16_t product(const matrix *w, const uint16_t *x, const int8_t *codes,
   for (uint32_t b = 0; b < w->k / BLOCK; ++b) {
     size_t g = (size_t)j * (w->k / BLOCK) + b;
     float scale = from_fp16(w->scale[g]), offset = from_fp16(w->offset[g]);
-    const float *s = steps + ((size_t)r * (w->k / BLOCK) + b) * 2;
-    int sum = 0;
+    const float *s = steps + ((size_t)r * (w->k / BLOCK) + b) * 4;
+    int sum = 0, tally = 0;
     double part = 0.0;
     for (uint32_t i = 0; i < BLOCK; ++i) {
       uint32_t at = b * BLOCK + i, q = weight(w, j, at);
       sum += (int)q * codes[(size_t)r * w->k + (at & ~7u) + place[at & 7u]];
+      tally += (int)q;
       part += (double)from_bf16(x[(size_t)r * w->k + at]) * ((double)q + offset);
     }
     *exact += part * scale;
-    total = fmaf(fmaf(offset, s[1], s[0] * (float)sum), scale, total);
+    float part32 = fmaf(offset, s[2], fmaf(s[1], (float)tally, s[0] * (float)sum));
+    total = fmaf(part32, scale, total);
   }
   return to_bf16(total);
 }
@@ -192,12 +197,12 @@ static void check(uint32_t k, uint32_t n, uint32_t m, const char *library) {
   assert(seconds >= 0);
 
   int8_t *want_codes = malloc((size_t)k * rows);
-  float *want_steps = malloc((size_t)rows * (k / BLOCK) * 2 * sizeof(float));
+  float *want_steps = malloc((size_t)rows * (k / BLOCK) * 4 * sizeof(float));
   assert(want_codes && want_steps);
   pack(in, k, m, want_codes, want_steps);
   assert(!memcmp(want_codes, stage_data((unsigned)codes), (size_t)k * rows));
   assert(!memcmp(want_steps, stage_data((unsigned)steps),
-                 (size_t)rows * (k / BLOCK) * 2 * sizeof(float)));
+                 (size_t)rows * (k / BLOCK) * 4 * sizeof(float)));
 
   size_t checked = 0, near = 0;
   double error = 0, norm = 0;
