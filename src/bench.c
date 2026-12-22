@@ -21,12 +21,15 @@
 #include "version.h"
 
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <jansson.h>
 #include <limits.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -296,6 +299,50 @@ static void model_format(const char *dir, char *out, size_t size) {
   json_decref(config);
 }
 
+static int model_file(const struct dirent *entry) {
+  const char *name = entry->d_name, *end = strrchr(name, '.');
+  return name[0] != '.' && ((end && !strcmp(end, ".safetensors")) || !strcmp(name, "config.json") ||
+                            !strcmp(name, "tokenizer.json"));
+}
+
+// Tells one copy of a model from another, wherever it is stored: a digest of
+// the sizes of its config, tokenizer and weight files and of 256 blocks from
+// across each. Reading 35 GB whole would take longer than the run. Empty when
+// a file cannot be read.
+static void fingerprint(const char *dir, char out[13]) {
+  enum { BLOCK = 4096, BLOCKS = 256 };
+  uint8_t state[32 + BLOCK] = {0}, digest[32]; // each digest covers the one before
+  struct dirent **names = NULL;
+  int count = scandir(dir, &names, model_file, alphasort), read_all = count > 0;
+  for (int i = 0; i < count; ++i) {
+    char path[PATH_MAX];
+    struct stat st;
+    int fits = snprintf(path, sizeof path, "%s/%s", dir, names[i]->d_name) < (int)sizeof path;
+    int fd = fits ? open(path, O_RDONLY | O_CLOEXEC) : -1;
+    free(names[i]);
+    if (fd < 0 || fstat(fd, &st)) {
+      read_all = 0;
+      st.st_size = 0;
+    }
+    off_t step = st.st_size / BLOCKS > BLOCK ? st.st_size / BLOCKS : BLOCK;
+    for (off_t at = 0; at < st.st_size && read_all; at += step) {
+      ssize_t n = pread(fd, state + 32, BLOCK, at);
+      read_all = n > 0;
+      qp_sha256(state, 32 + (size_t)(n > 0 ? n : 0), digest);
+      memcpy(state, digest, 32);
+    }
+    int n = snprintf((char *)state + 32, BLOCK, "%lld", (long long)st.st_size);
+    qp_sha256(state, 32 + (size_t)n, digest);
+    memcpy(state, digest, 32);
+    if (fd >= 0)
+      close(fd);
+  }
+  free(names);
+  out[0] = 0;
+  for (int i = 0; i < 6 && read_all; ++i)
+    snprintf(out + 2 * i, 3, "%02x", state[i]);
+}
+
 // The value of a switch, or NULL when it is not set.
 static const char *switch_value(int which, char out[24]) {
   const char *value = getenv(k_switches[which]);
@@ -311,7 +358,7 @@ static const char *switch_value(int which, char out[24]) {
 typedef enum { NOT_RUN = 0, RAN, FAILED } run_status;
 
 typedef struct {
-  uint32_t length;
+  uint32_t length, step; // prompt tokens, and how many of them the GPU read at once
   run_status status;
   uint32_t rounds, matching; // rounds that finished; fewest reply tokens as expected in one
   double first[MAX_ROUNDS], reply[MAX_ROUNDS]; // seconds to the first token; tokens a second
@@ -322,10 +369,9 @@ typedef struct {
 typedef struct {
   const char *dir, *kv, *library; // the model, --kv-cache and --metallib
   uint32_t step;                  // --chunk, or 0
-  char name[256], format[64], generator[PATH_MAX];
+  char name[256], format[64], mark[13], generator[PATH_MAX];
   // As quench-generate reports them.
   char opened[PATH_MAX], precision[16];
-  uint32_t chunk;
   int thermal_start, thermal_worst; // -1 until a round finishes
   double overhead;                  // seconds a process spends outside its rounds
 } bench;
@@ -430,8 +476,7 @@ static int add_round(bench *b, const char *line, const uint32_t *expected, outco
   o->process_bytes = process > o->process_bytes ? process : o->process_bytes;
   copy_text(b->opened, sizeof b->opened, json_object_get(r, "shader_library"));
   copy_text(b->precision, sizeof b->precision, json_object_get(r, "kv_cache"));
-  uint32_t chunk = (uint32_t)json_integer_value(json_object_get(r, "chunk"));
-  b->chunk = chunk > b->chunk ? chunk : b->chunk;
+  o->step = (uint32_t)json_integer_value(json_object_get(r, "chunk"));
   size_t i;
   json_t *v;
   json_array_foreach(json_object_get(r, "thermal"), i, v) {
@@ -630,6 +675,7 @@ static int print_json(const report *r) {
       json_object_set_new(one, "reason", json_string(o->note));
     if (o->rounds) {
       double first = median(o->first, o->rounds);
+      json_object_set_new(one, "prompt_step", number_or_null(o->step));
       json_object_set_new(one, "first_token_s", json_real(first));
       json_object_set_new(one, "prompt_tokens_s", json_real(o->length / first));
       json_object_set_new(one, "reply_tokens_s", json_real(median(o->reply, o->rounds)));
@@ -650,18 +696,17 @@ static int print_json(const report *r) {
       json_object_set_new(switches, k_switches[i], json_string(value));
   const qd_hardware *h = &r->hardware;
   json_t *out = json_pack(
-      "{s:{s:s,s:o}, s:{s:o,s:o,s:o,s:b,s:s,s:o,s:o,s:o}, s:{s:s,s:s,s:o,s:I}, s:{s:o,s:o},"
-      " s:{s:o,s:o,s:i,s:i,s:n,s:o}, s:o, s:b, s:{s:o,s:o}, s:b, s:{s:I,s:I,s:I}, s:b}",
+      "{s:{s:s,s:o}, s:{s:o,s:o,s:o,s:b,s:s,s:o,s:o,s:o}, s:{s:s,s:s,s:o,s:I,s:o}, s:{s:o,s:o},"
+      " s:{s:o,s:i,s:i,s:n,s:o}, s:o, s:b, s:{s:o,s:o}, s:b, s:{s:I,s:I,s:I}, s:b}",
       "quench", "version", QUENCH_VERSION, "commit", text_or_null(QUENCH_GIT_SHA),
       "mac", "chip", text_or_null(h->gpu), "gpu_cores", number_or_null(r->host.gpu_cores),
       "gpu_family", number_or_null(h->apple_family), "gpu_family_simulated", h->simulated,
       "gpu_support", qd_gpu_status_name(r->support.status), "memory_bytes", number_or_null(h->memory),
       "macos", text_or_null(r->host.version), "macos_build", text_or_null(r->host.build),
       "model", "name", b->name, "family", r->family, "format", text_or_null(b->format),
-      "bytes", (json_int_t)r->model_bytes,
+      "bytes", (json_int_t)r->model_bytes, "fingerprint", text_or_null(b->mark),
       "shaders", "library", text_or_null(r->library), "sha256_start", text_or_null(r->digest),
-      "settings", "kv_cache", text_or_null(b->precision), "prompt_step", number_or_null(b->chunk),
-      "reply_tokens", REPLY, "rounds", (int)r->rounds, "draft_model", "switches", switches,
+      "settings", "kv_cache", text_or_null(b->precision), "reply_tokens", REPLY, "rounds", (int)r->rounds, "draft_model", "switches", switches,
       "lengths", lengths, "output_as_expected", as_expected(r),
       "thermal", "start", text_or_null(b->thermal_start < 0 ? NULL : k_thermal[b->thermal_start]),
       "worst", text_or_null(b->thermal_worst < 0 ? NULL : k_thermal[b->thermal_worst]),
@@ -715,8 +760,8 @@ static void print_text(const report *r) {
     printf(", %.0f GiB memory", (double)h->memory / GiB);
   if (r->host.version[0])
     printf(", macOS %s (%s)", r->host.version, r->host.build);
-  printf("\nModel: %s (%s%s%s, %.1f GB)\n", b->name, r->family, b->format[0] ? ", " : "", b->format,
-         (double)r->model_bytes / 1e9);
+  printf("\nModel: %s (%s%s%s, %.1f GB)%s%s\n", b->name, r->family, b->format[0] ? ", " : "",
+         b->format, (double)r->model_bytes / 1e9, b->mark[0] ? ", fingerprint " : "", b->mark);
   if (r->library[0])
     printf("Shaders: %s library%s%s\n", r->library, r->digest[0] ? ", SHA-256 " : "", r->digest);
   printf("Settings: %sno draft model, %d-token replies, median of %u round%s",
@@ -724,8 +769,6 @@ static void print_text(const report *r) {
          : !strcmp(b->precision, "bf16") ? "BF16 context, "
                                          : "",
          REPLY, r->rounds, r->rounds == 1 ? "" : "s");
-  if (b->step)
-    printf(", %u-token prompt steps", b->step);
   for (int i = 0; i < SWITCHES; ++i) {
     char value[24];
     if (switch_value(i, value))
@@ -748,6 +791,8 @@ static void print_text(const report *r) {
       fputs("as expected", stdout);
     else
       printf("wrong from token %u", o->matching + 1);
+    if (o->step < o->length && o->step < MAX_STEP)
+      printf("; prompt in steps of %u", o->step);
     if (o->rounds != r->rounds)
       printf(" (%u round%s)", o->rounds, o->rounds == 1 ? "" : "s");
     if (o->status == FAILED)
@@ -869,6 +914,7 @@ int quench_bench_main(int argc, char **argv) {
   }
   model_name(model, dir, b.name, sizeof b.name);
   model_format(dir, b.format, sizeof b.format);
+  fingerprint(dir, b.mark);
   qt_tokenizer *t = qt_open(dir, error, sizeof error);
   ledger text = {.t = t};
   if (!t || build_ledger(&text, lengths[count - 1], error, sizeof error)) {

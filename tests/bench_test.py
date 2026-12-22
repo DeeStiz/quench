@@ -46,6 +46,8 @@ if mode == "wrong":
 beside = os.path.join(os.path.dirname(sys.argv[0]), "stages.metallib")
 library = args[args.index("--metallib") + 1] if "--metallib" in args else beside
 step = int(args[args.index("--chunk") + 1]) if "--chunk" in args else 2048
+if mode == "tuned" and len(prompt) <= 4096:
+    step = 512
 for n in range(int(args[args.index("--repeat") + 1])):
     if mode == "fail" and n == 1:
         sys.exit("a warning\\nquench-generate: cannot read %%s/x.bin or %%s: '/Volumes/My Disk/it/y.bin' and /Volumes/My Disk/z.bin: I/O error" %% (args[0], library))
@@ -104,7 +106,7 @@ class BenchTests(unittest.TestCase):
         report = self.bench("publisher/tiny").stdout
         self.assertTrue(report.startswith("```\nQuench "), report)
         self.assertTrue(report.endswith("```\n"), report)
-        self.assertIn("Model: publisher/tiny (Qwen3.5, 4-bit mixed, 0.0 GB)\n", report)
+        self.assertRegex(report, r"\nModel: publisher/tiny \(Qwen3.5, 4-bit mixed, 0.0 GB\), fingerprint [0-9a-f]{12}\n")
         self.assertIn(f"Shaders: Metal 4.0 library, SHA-256 {hashlib.sha256(b'shaders').hexdigest()[:12]}\n", report)
         self.assertIn("Settings: BF16 context, no draft model, 128-token replies, median of 3 rounds\n", report)
         # The middle of three rounds: 1.1 times the prompt's length / 10,000, and 51 tokens a second.
@@ -140,8 +142,8 @@ class BenchTests(unittest.TestCase):
         r = self.bench("publisher/tiny", "--json", "--lengths", "512", "--rounds", "2", "--metallib",
                        str(library), "--kv-cache", "bf16", "--chunk", "256")
         report = json.loads(r.stdout)
-        self.assertEqual(report["model"], {"name": "publisher/tiny", "family": "Qwen3.5",
-                                           "format": "4-bit mixed", "bytes": report["model"]["bytes"]})
+        self.assertLessEqual({"name": "publisher/tiny", "family": "Qwen3.5", "format": "4-bit mixed"}.items(),
+                             report["model"].items())
         self.assertEqual(report["shaders"], {"library": "Metal 4.1",
                                              "sha256_start": hashlib.sha256(b"newer").hexdigest()[:12]})
         self.assertIs(report["output_as_expected"], True)
@@ -149,20 +151,42 @@ class BenchTests(unittest.TestCase):
         self.assertEqual((one["status"], one["matching_reply_tokens"], len(one["rounds"])), ("ran", 128, 2))
         self.assertAlmostEqual(one["first_token_s"], 0.05376)
         self.assertEqual(report["thermal"], {"start": "nominal", "worst": "fair"})
-        self.assertEqual(report["settings"]["prompt_step"], 256)
+        self.assertEqual(one["prompt_step"], 256)
         self.assertEqual(self.calls()[0]["args"][8:],
                          ["--kv-cache", "bf16", "--metallib", str(library), "--chunk", "256"])
 
     def test_switches(self):
         env = dict(QUENCH_QWEN35_PREFILL="matrix", QUENCH_API_KEY="key-1234", QUENCH_COREAI_CACHE="/x/cache")
         args = ("publisher/tiny", "--lengths", "512", "--rounds", "1")
-        text = self.bench(*args, "--chunk", "256", **env).stdout
-        self.assertIn("replies, median of 1 round, 256-token prompt steps, QUENCH_QWEN35_PREFILL=matrix\n", text)
+        text = self.bench(*args, **env).stdout
+        self.assertIn("replies, median of 1 round, QUENCH_QWEN35_PREFILL=matrix\n", text)
         report = self.bench(*args, "--json", **env).stdout
         self.assertEqual(json.loads(report)["settings"]["switches"], {"QUENCH_QWEN35_PREFILL": "matrix"})
         for hidden in ("key-1234", "cache"):
             self.assertNotIn(hidden, text)
             self.assertNotIn(hidden, report.replace("kv_cache", ""))
+
+    def test_prompt_steps(self):
+        report = self.bench("publisher/tiny", mode="tuned").stdout  # a smaller step for short prompts only
+        self.assertTrue(self.row(report, "512").endswith("as expected"))
+        self.assertTrue(self.row(report, "2,048").endswith("as expected; prompt in steps of 512"))
+        self.assertTrue(self.row(report, "8,192").endswith("as expected"))
+        report = json.loads(self.bench("publisher/tiny", "--json", mode="tuned").stdout)
+        self.assertEqual([one["prompt_step"] for one in report["lengths"]], [512, 512, 2048, 2048])
+
+    def test_fingerprint(self):
+        def mark(folder):
+            r = self.bench(str(folder), "--json", "--lengths", "512", "--rounds", "1")
+            return json.loads(r.stdout)["model"]["fingerprint"]
+        first, copy = self.models / "publisher/tiny", self.root / "copy"
+        (first / "model.safetensors").write_bytes(b"weights" * 300_000)
+        shutil.copytree(first, copy)
+        (copy / "README.md").write_text("notes")
+        self.assertRegex(mark(first), r"^[0-9a-f]{12}$")
+        self.assertEqual(mark(first), mark(copy))
+        for change in (b"another" * 300_000, b"weights" * 300_001):
+            (copy / "model.safetensors").write_bytes(change)
+            self.assertNotEqual(mark(first), mark(copy))
 
     def test_wrong_output(self):
         report = self.bench("publisher/tiny", mode="wrong:2048", status=1).stdout
