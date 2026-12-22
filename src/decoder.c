@@ -587,14 +587,27 @@ static void decoder_close(qd_adapter *a) {
   free(e);
 }
 
+static int prewarm_matrix(const qd_decoder_matrix *m) {
+  const char *const *kernels = m->format.bits ? qd_affine_kernels(m->format) : NULL;
+  return kernels ? stage_compile_pipelines(kernels, QD_AFFINE_KERNELS) : 0;
+}
+
 static int prewarm(decoder *e) {
   uint32_t n[3];
   const char *const *sets[] = {qd_decoder_kernels(&n[0]), q35_ops_kernels(&n[1]),
                                q35_prefill_kernels(&n[2])};
   double t = now();
-  for (int i = 0; i < 3; ++i)
-    if (stage_compile_pipelines(sets[i], n[i]))
-      return EFAIL(e, "cannot compile the pipelines");
+  int status = prewarm_matrix(&e->g.head);
+  for (int i = 0; !status && i < 3; ++i)
+    status = stage_compile_pipelines(sets[i], n[i]);
+  for (uint32_t i = 0; !status && i < e->g.c.layers; ++i) {
+    const qd_decoder_layer *l = &e->g.layer[i];
+    const qd_decoder_matrix *all[] = {&l->q, &l->k, &l->v, &l->o, &l->gate, &l->up, &l->down};
+    for (size_t k = 0; !status && k < sizeof all / sizeof *all; ++k)
+      status = prewarm_matrix(all[k]);
+  }
+  if (status)
+    return EFAIL(e, "cannot compile the pipelines");
   if (stage_warm_residency() < 0)
     return EFAIL(e, "cannot make the weights resident");
   e->prewarm_s = now() - t;

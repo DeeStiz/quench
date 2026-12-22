@@ -1,5 +1,6 @@
-// The shared decoder's config reader on the settings of real checkpoints, and
-// on what it has to refuse (no GPU, no model).
+// The shared decoder's config reader on the settings of real checkpoints, its
+// check of the tensors on small files, and what both have to refuse (no GPU, no
+// model).
 #include "../src/decoder_config.h"
 
 #include <assert.h>
@@ -61,6 +62,102 @@ static void refuse(const char *text, const char *reason) {
   }
 }
 
+// A checkpoint of one layer with zeros for weights.
+typedef struct {
+  uint32_t bits, head_bits;        // 0: BF16
+  const char *scales, *norms;      // types; NULL: BF16
+  const char *without, *extra;     // a tensor to leave out or to add
+  bool qk_norm, tied;
+} tensors;
+
+typedef struct {
+  char json[8192];
+  size_t length;
+  unsigned long long bytes;
+} header;
+
+static void add(header *h, const tensors *t, const char *name, const char *field, const char *type,
+                uint32_t rows, uint32_t columns) {
+  char full[128];
+  snprintf(full, sizeof full, "%s.%s", name, field);
+  if (t->without && !strcmp(full, t->without))
+    return;
+  unsigned long long size = (unsigned long long)rows * (columns ? columns : 1) *
+                            (strcmp(type, "U32") ? 2 : 4);
+  char shape[32];
+  snprintf(shape, sizeof shape, columns ? "%u,%u" : "%u", rows, columns);
+  h->length += (size_t)snprintf(
+      h->json + h->length, sizeof h->json - h->length,
+      "%c\"%s\":{\"dtype\":\"%s\",\"shape\":[%s],\"data_offsets\":[%llu,%llu]}",
+      h->length ? ',' : '{', full, type, shape, h->bytes, h->bytes + size);
+  assert(h->length < sizeof h->json - 2);
+  h->bytes += size;
+}
+
+static void matrix(header *h, const tensors *t, const char *name, uint32_t rows, uint32_t K,
+                   uint32_t bits) {
+  add(h, t, name, "weight", bits ? "U32" : "BF16", rows, bits ? K * bits / 32u : K);
+  for (int i = 0; bits && i < 2; ++i)
+    add(h, t, name, i ? "biases" : "scales", t->scales ? t->scales : "BF16", rows, K / 64u);
+}
+
+// Writes the file and checks it. The reason must contain why (NULL: accepted).
+static void check_file(const tensors t, const char *why) {
+  enum { H = 512, F = 1024, V = 128, D = 128, HEADS = 4, KV = 2 };
+  char path[256], config[1024];
+  const char *norm = t.norms ? t.norms : "BF16";
+  header h = {0};
+  matrix(&h, &t, "model.embed_tokens", V, H, t.bits);
+  add(&h, &t, "model.norm", "weight", norm, H, 0);
+  if (!t.tied)
+    matrix(&h, &t, "lm_head", V, H, t.head_bits ? t.head_bits : t.bits);
+#define L "model.layers.0."
+  add(&h, &t, L "input_layernorm", "weight", norm, H, 0);
+  add(&h, &t, L "post_attention_layernorm", "weight", norm, H, 0);
+  matrix(&h, &t, L "self_attn.q_proj", HEADS * D, H, t.bits);
+  matrix(&h, &t, L "self_attn.k_proj", KV * D, H, t.bits);
+  matrix(&h, &t, L "self_attn.v_proj", KV * D, H, t.bits);
+  matrix(&h, &t, L "self_attn.o_proj", H, HEADS * D, t.bits);
+  if (t.qk_norm) {
+    add(&h, &t, L "self_attn.q_norm", "weight", norm, D, 0);
+    add(&h, &t, L "self_attn.k_norm", "weight", norm, D, 0);
+  }
+  matrix(&h, &t, L "mlp.gate_proj", F, H, t.bits);
+  matrix(&h, &t, L "mlp.up_proj", F, H, t.bits);
+  matrix(&h, &t, L "mlp.down_proj", H, F, t.bits);
+#undef L
+  if (t.extra)
+    add(&h, &t, t.extra, "weight", "BF16", 8, 0);
+  h.json[h.length++] = '}';
+  snprintf(path, sizeof path, "%s/model.safetensors", directory);
+  FILE *f = fopen(path, "wb");
+  uint64_t length = h.length; // little-endian, like every host here
+  assert(f && fwrite(&length, sizeof length, 1, f) == 1 &&
+         fwrite(h.json, 1, h.length, f) == h.length && !fflush(f));
+  assert(!ftruncate(fileno(f), (off_t)(sizeof length + h.length + h.bytes)) && !fclose(f));
+
+  snprintf(config, sizeof config,
+           "{\"model_type\":\"%s\",\"architectures\":[\"%s\"],\"hidden_size\":%d,"
+           "\"intermediate_size\":%d,\"vocab_size\":%d,\"num_hidden_layers\":1,"
+           "\"num_attention_heads\":%d,\"num_key_value_heads\":%d,\"head_dim\":%d,"
+           "\"max_position_embeddings\":4096,\"rms_norm_eps\":1e-6,\"rope_theta\":10000,"
+           "\"tie_word_embeddings\":%s}",
+           t.qk_norm ? "qwen3" : "llama", t.qk_norm ? "Qwen3ForCausalLM" : "LlamaForCausalLM",
+           H, F, V, HEADS, KV, D, t.tied ? "true" : "false");
+  qd_decoder_config c;
+  int status = load(config, &c);
+  if (!status) {
+    qd_checkpoint *ck = qd_checkpoint_open(directory, error, sizeof error);
+    status = ck ? qd_decoder_check_tensors(&c, ck, error, sizeof error) : -1;
+    qd_checkpoint_close(ck);
+  }
+  unlink(path);
+  if (why ? !status || !strstr(error, why) : status) {
+    fprintf(stderr, "expected '%s', got '%s'\n", why ? why : "", error);
+    exit(1);
+  }
+}
+
 int main(void) {
   assert(mkdtemp(directory));
   qd_decoder_config c;
@@ -111,6 +208,18 @@ int main(void) {
   refuse("{" QWEN3 "," THETA ",\"num_key_value_heads\":3}", "unsupported dimensions");
   refuse("{" QWEN3 "," THETA ",\"hidden_size\":-1}", "hidden_size must be a positive integer");
   refuse("{" QWEN3 "," THETA ",\"eos_token_id\":151936}", "outside the vocabulary");
+
+  check_file((tensors){.qk_norm = true, .bits = 4}, NULL);
+  check_file((tensors){.qk_norm = true, .bits = 4, .head_bits = 8, .scales = "F16"}, NULL);
+  check_file((tensors){.tied = true}, NULL);
+  check_file((tensors){.tied = true, .bits = 6}, NULL);
+  check_file((tensors){.qk_norm = true, .bits = 2}, "model.embed_tokens.weight: expected [128, 512]");
+  check_file((tensors){.bits = 4, .norms = "F16"}, "model.norm.weight: expected BF16 [512]");
+  check_file((tensors){.bits = 4, .extra = "model.layers.1.input_layernorm"},
+             "31 tensors, but this decoder uses 30");
+  check_file((tensors){.qk_norm = true, .without = "model.layers.0.self_attn.k_norm.weight"},
+             "missing tensor model.layers.0.self_attn.k_norm.weight");
+  check_file((tensors){.bits = 4, .without = "lm_head.biases"}, "missing tensor lm_head.biases");
   rmdir(directory);
   puts("decoder config: ok");
 }

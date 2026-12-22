@@ -210,6 +210,7 @@ static const qd_provider_policy k_policies[] = {
         .arch = QD_ARCH_QWEN3,
         .display_name = "Qwen3",
         .prefill_progress_sse = 1,
+        .media_label = "images",
         .default_chunk = 2048,
         .default_capacity = 32768,
         .default_copy_gram = 8,

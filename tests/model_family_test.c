@@ -1,8 +1,8 @@
 // Registry checks (CPU only): every family is detected from its own
 // config.json shapes and nothing else, and every family-keyed table (policy,
-// chat) has its row. The engine table in src/adapter.c links Metal, so a
-// missing engine row is caught there at open ("this build has no ... engine")
-// and its static_assert flags a changed family count.
+// chat) has its row. The engine table in src/adapter.c links Metal, so
+// tests/manifest_lint_test.py looks for its rows, and tests/server_plan_test.c
+// for the planners.
 #include "../src/chat_internal.h"
 #include "../src/model_family.h"
 #include "../src/provider_policy.h"
@@ -81,6 +81,11 @@ int main(void) {
   assert(detect("{\"model_type\":\"muse_glimmer_text\"}") == QD_ARCH_MUSE_GLIMMER);
   assert(detect("{\"model_type\":\"lfm3_vl\",\"text_config\":{\"model_type\":\"lfm3\"}}") == QD_ARCH_LFM3);
   assert(detect("{\"model_type\":\"lfm3\"}") == QD_ARCH_UNKNOWN);
+  // Draft models declare their target's model_type, so the class decides.
+  assert(detect("{\"model_type\":\"qwen3\",\"architectures\":[\"Qwen3ForCausalLM\"]}") == QD_ARCH_QWEN3);
+  assert(detect("{\"model_type\":\"qwen3\",\"architectures\":[\"DFlash2DraftModel\"]}") == QD_ARCH_UNKNOWN);
+  assert(detect("{\"model_type\":\"qwen3\",\"architectures\":[\"Qwen3DSparkModel\"]}") == QD_ARCH_UNKNOWN);
+  assert(detect("{\"model_type\":\"qwen3\",\"architectures\":[]}") == QD_ARCH_UNKNOWN);
   assert(detect("{\"model_type\":\"lfm3_dflash2_draft\"}") == QD_ARCH_UNKNOWN);
   // Mistral consolidated checkpoints are matched from params.json, by the
   // model_type vLLM derives (a hybrid pattern with a gdp block).
@@ -132,6 +137,8 @@ int main(void) {
   assert(chat_family("{\"model_type\":\"nemotron_h\"}") == QD_ARCH_NEMOTRON_H);
   assert(chat_family("{\"model_type\":\"fish_omni\"}") == QD_ARCH_QWEN35);
   assert(chat_family("{\"model_type\":\"qwen3\"}") == QD_ARCH_UNKNOWN);
+  assert(chat_family("{\"model_type\":\"qwen3\",\"architectures\":[\"Qwen3ForCausalLM\"]}") ==
+         QD_ARCH_QWEN3);
   assert(chat_family("{\"model_type\":\"qwen3_asr\"}") == QD_ARCH_UNKNOWN);
 
   // 5. Tokenizer quirks belong to exactly the families that need them.

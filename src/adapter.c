@@ -23,8 +23,8 @@ static int fail(char *error, size_t size, const char *format, ...) {
 }
 
 // The engines of families that don't run on the shared decoder. A family
-// without either is recognised but reports that this build has no engine for
-// it; tests/model_family_test.c checks that there is none.
+// without either is recognised, but opening it reports that this build has no
+// engine for it. tests/manifest_lint_test.py checks that every family has one.
 static const qd_adapter_ops *const k_adapters[QD_ARCH_COUNT] = {
     [QD_ARCH_QWEN4] = &qd_qwen4_adapter_ops,
     [QD_ARCH_INKLING2] = &qd_inkling2_adapter_ops,

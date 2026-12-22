@@ -22,3 +22,8 @@ build/decoder_graph_test: $(OBJ)/tests/decoder_graph_test.o $(OBJ)/src/affine_qu
 decoder-graph-test: build/decoder_graph_test
 	build/decoder_graph_test
 portable-test: decoder-graph-test
+
+.PHONY: decoder-chat-test
+decoder-chat-test: build/chat_cli
+	$(PYTHON) tests/decoder_chat_test.py build/chat_cli
+portable-test: decoder-chat-test

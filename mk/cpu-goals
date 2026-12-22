@@ -115,8 +115,6 @@ server-memory-http-test
 gguf-test
 decoder-config-test
 decoder-graph-test
-dense-gqa-config-test
-dense-gqa-graph-test
 docs-tables-test
 docs-link-test
 version-test
@@ -132,4 +130,5 @@ lfm3-config-test
 jinja-test
 jinja-reference-test
 chat-template-test
+decoder-chat-test
 chat-template-models-test

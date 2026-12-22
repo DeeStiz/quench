@@ -73,6 +73,7 @@ def read_families():
         types = re.findall(r'\{(?:NULL, )?"(\w+)"', row)
         caps = re.findall(r"QD_CAP_(\w+)", row)
         rows = re.findall(r"\.dflash_m(?:in|ax)_rows = (\d+)", row)
+        shared = "QD_ENGINE_DECODER" in row
         if name not in notes:
             raise SystemExit(f"docs/data/families.toml has no [{name}]")
         families.append({
@@ -80,8 +81,8 @@ def read_families():
             "arch": arch,
             "title": re.search(r'\.display_name = "(.+?)"', row)[1],
             "types": list(dict.fromkeys(types)),
-            "chat": f"src/chat_{chat[arch]}.c",
-            "plan": f"src/plan_{plan[arch]}.c",
+            "chat": f"src/chat_{'decoder' if shared else chat[arch]}.c",
+            "plan": f"src/plan_{'decoder' if shared else plan[arch]}.c",
             "inputs": ["text"] + [word for bit, word in INPUTS.items() if bit in caps],
             "drafts": [word for bit, word in DRAFTS.items() if bit in caps],
             "rows": "–".join(rows),

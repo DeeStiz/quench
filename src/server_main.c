@@ -650,11 +650,12 @@ static int reopen(server *s) {
 
 // A model's tokenizer must speak its own family's chat protocol: a
 // tokenizer.json whose config names no supported family (or another one) is
-// refused rather than rendered with a borrowed template.
+// refused rather than rendered with a borrowed template. So is a checkpoint
+// whose own template can't be used.
 static int tokenizer_mismatch(const model_slot *m, const qt_tokenizer *t,
                               char *error, size_t size) {
   if (qt_format(t) == (int)m->arch && qc_has_chat(t))
-    return 0;
+    return qc_prepare(t, error, size);
   const qd_model_family *want = qd_family(m->arch);
   const qd_model_family *have = qd_family((qd_arch)qt_format(t));
   snprintf(error, size, "%s: the tokenizer speaks %s, but the model is %s",
