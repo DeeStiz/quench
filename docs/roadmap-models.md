@@ -142,7 +142,9 @@ The `dense_gqa` files are absorbed and their tests kept. Nothing else uses them.
 
 A family's description gives its config keys, defaults, tensor names and the settings it refuses. When a model opens, this becomes a list of layers. Each layer states its attention (full or sliding), head counts, norms, biases and RoPE table, and its feed-forward (dense or experts, with an activation).
 
-Bit widths and group sizes come from the stored tensor shapes, so exports that mix 4-bit and 8-bit tensors need no special list. An unsupported setting that would change the output is refused by name.
+Weight formats come from `src/affine_format.h`, a module in the unmerged work on MLX files. It knows no model family and reads 4, 5, 6 and 8-bit weights in groups of 64, mixed within one file, with BF16 or F16 scales. The decoder uses it instead of adding another format reader.
+
+An unsupported setting that would change the output is refused by name.
 
 #### Graph
 
@@ -153,7 +155,7 @@ The builder makes no Metal calls, so the planner can run the same code to count 
 - **Attention.** The fast kernels in the tree take 128-wide heads (Glimmer, LFM3) or 256-wide ones (Qwen3.5). Llama 3.2 1B and gpt-oss need 64, so the decoder brings its own for 64 and 128, with 2, 3, 4 or 8 query heads per key/value head. `q35_attention` takes any width up to 256 in steps of 32, but runs a slower loop below 256. Tests use it as a cross-check.
 - **Experts.** One builder for expert layers serves this decoder and the Qwen3.5 adapter. It uses Gemma 4's kernels, which take up to 256 experts of any width divisible by 64. New are a SiLU kernel for short batches and routing without Gemma's per-expert scale.
 - **Activations.** SwiGLU, and gpt-oss's clamped form of it. GeGLU has a value in the layer description, but no planned family on this decoder uses it, so its kernels wait.
-- **F16 scales.** Llama's MLX exports store scales, biases and norms in F16, and the kernels read BF16. The plan is to convert them while loading. In a simulation of a million weights this moved a 4-bit weight by at most 0.09 of a quantization step, where quantizing moves it by up to 0.5. Llama 3.2 1B against its FP32 reference is the check on a real file.
+- **F16 scales.** Llama's MLX exports store scales, biases and norms in F16. The shared weight formats handle that, but the Qwen3.5 decode kernels read only BF16. The Llama PR either gives those kernels an F16 form or converts while loading. In a simulation of a million weights, converting moved a 4-bit weight by at most 0.09 of a quantization step, where quantizing moves it by up to 0.5. Llama 3.2 1B against its FP32 reference is the check on a real file.
 
 #### Engine loop
 
@@ -227,7 +229,7 @@ That is wrong for LFM3: 38 of 5,327 lines from this repository get different tok
 
 1. Tokenizer rules.
 2. The template interpreter, compared with jinja2 and with today's renderers.
-3. The shared decoder, with Qwen3. It merges after the Qwen3.5 decode work, whose kernels it uses.
+3. The shared decoder, with Qwen3. It merges after the Qwen3.5 decode kernels and the shared weight formats, because it uses both.
 4. Llama. This is the first test of the 12-file, 400-line target.
 5. Text-only LFM3 and Ornith-1.5-9B.
 6. Gemma 4 E2B and E4B, with a run of the 31B on real weights.
