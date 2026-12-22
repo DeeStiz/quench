@@ -166,7 +166,8 @@ static int classify(context *x, const char *name) {
       !strncmp(name, "model.vision_adapter.", 21) ||
       !strncmp(name, "model.vision_projection.", 24) ||
       !strncmp(name, "vision_tower.", 13) || !strncmp(name, "vision_embedder.", 16) ||
-      !strncmp(name, "embed_vision.", 13))
+      !strncmp(name, "embed_vision.", 13) || !strncmp(name, "multi_modal_projector.", 22) ||
+      !strncmp(name, "model.multi_modal_projector.", 28))
     return QD_VISION;
   if (!strncmp(name, "embed_audio.", 12) || !strncmp(name, "audio_encoder.", 14))
     return QD_AUDIO;

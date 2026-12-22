@@ -10,6 +10,9 @@ typedef struct qv_connector {
   const struct qd_vision_adapter_ops *ops;
   int width, head, ff, depth, out, metal;
   int hf_visual, dust;
+  int kv_heads;         // LFM3: 0 for a tower without grouped K and V
+  uint32_t conv_layers; // LFM3: one bit per convolution layer
+  uint32_t pad, start, end; // the image token and the two around it
 } qv_connector;
 
 typedef struct qd_vision_adapter_ops {
@@ -24,6 +27,9 @@ typedef struct qd_vision_adapter_ops {
 qv_connector qv_probe(qd_arch arch, const char *directory);
 int qv_qwen_weights(const qv_connector *, const qd_checkpoint *);
 int qv_qwen_encode(const qv_connector *, const qd_checkpoint *, qv_image *,
+                   const uint8_t *, int metal, char *, size_t);
+int qv_lfm3_weights(const qv_connector *, const qd_checkpoint *);
+int qv_lfm3_encode(const qv_connector *, const qd_checkpoint *, qv_image *,
                    const uint8_t *, int metal, char *, size_t);
 int qv_gemma4_vit_weights(const qv_connector *, const qd_checkpoint *);
 int qv_gemma4_vit_encode(const qv_connector *, const qd_checkpoint *, qv_image *,

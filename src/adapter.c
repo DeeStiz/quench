@@ -34,9 +34,10 @@ static const qd_adapter_ops *const k_adapters[QD_ARCH_COUNT] = {
     [QD_ARCH_MISTRAL5] = &qd_mistral5_adapter_ops,
     // Official fractional_q4 INT4 checkpoints (text, BF16 KV).
     [QD_ARCH_MUSE_GLIMMER] = &qd_muse_glimmer_adapter_ops,
+    [QD_ARCH_LFM3] = &qd_lfm3_adapter_ops,
 };
 
-static_assert(QD_ARCH_COUNT == 8,
+static_assert(QD_ARCH_COUNT == 9,
               "a new family needs its engine row in k_adapters (or a comment "
               "saying this build has none)");
 

@@ -7,6 +7,7 @@
 #define ACCELERATE_NEW_LAPACK
 #include "vision_input.h"
 #include "vision_metal.h"
+#include "vision_tower.h"
 #include <Accelerate/Accelerate.h>
 #include <dispatch/dispatch.h>
 #include <fcntl.h>
@@ -22,110 +23,24 @@ enum {
   G4V_PATCH_DIM = G4V_PATCH_SIDE * G4V_PATCH_SIDE * 3, // 768
   G4V_POS_TABLE = 10240,
   G4V_MAX_SOFT = 280,
-  G4V_ATTN_TILE = 128,
-  G4V_ATTN_WORKERS = 16,
 };
 
-typedef struct {
-  const qd_checkpoint *ck;
-  const qv_connector *cfg;
-  float *weight;
-  float *vec;
-  void *gpu;
-  char *error;
-  size_t error_size;
-} vit_ctx;
-
-static float bf16_to_f32(uint16_t bits) {
-  uint32_t u = (uint32_t)bits << 16;
-  float f;
-  memcpy(&f, &u, sizeof f);
-  return f;
-}
-
-static uint16_t f32_to_bf16(float f) {
-  uint32_t u;
-  memcpy(&u, &f, sizeof u);
-  return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
-}
-
-static void widen_inplace(float *dst, size_t count) {
-  const unsigned char *raw = (const unsigned char *)dst + count * 2u;
-  size_t j = 0;
-  for (; j + 8 <= count; j += 8) {
-    uint16_t src[8];
-    uint32_t wide[8];
-    memcpy(src, raw + j * 2u, sizeof src);
-    for (int i = 0; i < 8; ++i)
-      wide[i] = (uint32_t)src[i] << 16;
-    memcpy(dst + j, wide, sizeof wide);
-  }
-  for (; j < count; ++j) {
-    uint16_t bits;
-    memcpy(&bits, raw + j * 2u, 2);
-    uint32_t wide = (uint32_t)bits << 16;
-    memcpy(dst + j, &wide, 4);
-  }
-}
-
-static const qd_tensor *find_vision_tensor(const qd_checkpoint *ck,
-                                           const char *name) {
-  uint32_t n = qd_checkpoint_count(ck);
-  for (uint32_t i = 0; i < n; ++i) {
-    const qd_tensor *t = qd_checkpoint_tensor(ck, i);
-    if (t->component == QD_VISION && !strcmp(t->name, name))
-      return t;
-  }
-  return NULL;
-}
-
-static int load_bf16(vit_ctx *ctx, const char *name, uint32_t rank,
-                     uint64_t rows, uint64_t cols, uint64_t depth, float *dst) {
-  const qd_tensor *t = find_vision_tensor(ctx->ck, name);
-  size_t elems =
-      (size_t)rows * (cols ? (size_t)cols : 1u) * (depth ? (size_t)depth : 1u);
-  if (!t || t->dtype != QD_TYPE_BF16 || t->rank != rank || t->rows != rows ||
-      t->columns != cols || t->bytes != elems * 2u) {
-    snprintf(ctx->error, ctx->error_size,
-             "missing or incompatible Gemma 4 vision tensor %s", name);
-    return -1;
-  }
-  if (!dst)
-    return 0;
-  int fd = openat(qd_checkpoint_directory(ctx->ck),
-                  qd_checkpoint_shard(ctx->ck, t->shard), O_RDONLY);
-  if (fd < 0) {
-    snprintf(ctx->error, ctx->error_size, "cannot open shard for %s", name);
-    return -1;
-  }
-  unsigned char *raw = (unsigned char *)dst + t->bytes;
-  ssize_t got = pread(fd, raw, t->bytes, (off_t)t->offset);
-  close(fd);
-  if (got != (ssize_t)t->bytes) {
-    snprintf(ctx->error, ctx->error_size, "short read for %s", name);
-    return -1;
-  }
-  widen_inplace(dst, elems);
-  return 0;
-}
-
-static int load_embed_proj(vit_ctx *ctx, float *dst) {
-  uint32_t out = (uint32_t)ctx->cfg->out;
-  uint32_t in = (uint32_t)ctx->cfg->width;
+static int load_embed_proj(qv_tower *ctx, uint32_t in, uint32_t out,
+                           float *dst) {
   const char *wname = "embed_vision.embedding_projection.weight";
-  const qd_tensor *wt = find_vision_tensor(ctx->ck, wname);
+  const qd_tensor *wt = qv_tower_find(ctx->ck, wname);
   if (!wt) {
     snprintf(ctx->error, ctx->error_size, "missing %s", wname);
     return -1;
   }
   if (wt->dtype == QD_TYPE_BF16)
-    return load_bf16(ctx, wname, 2, out, in, 0, dst);
+    return qv_tower_load(ctx, wname, 2, out, in, 0, dst);
 
   // MLX affine 4-bit, group 64
   const qd_tensor *st =
-      find_vision_tensor(ctx->ck, "embed_vision.embedding_projection.scales");
+      qv_tower_find(ctx->ck, "embed_vision.embedding_projection.scales");
   const qd_tensor *bt =
-      find_vision_tensor(ctx->ck, "embed_vision.embedding_projection.biases");
+      qv_tower_find(ctx->ck, "embed_vision.embedding_projection.biases");
   uint32_t packed = in / 8u, groups = in / 64u;
   if (wt->dtype != QD_TYPE_U32 || wt->rank != 2 || wt->rows != out ||
       wt->columns != packed || wt->bytes != (size_t)out * packed * 4u || !st ||
@@ -163,9 +78,9 @@ static int load_embed_proj(vit_ctx *ctx, float *dst) {
     size_t total = (size_t)out * in;
     for (size_t i = 0; i < total; ++i) {
       uint32_t q = (wraw[i >> 3] >> (4u * (i & 7u))) & 15u;
-      float sc = bf16_to_f32(sraw[i >> 6]);
-      float bi = bf16_to_f32(braw[i >> 6]);
-      dst[i] = bf16_to_f32(f32_to_bf16(fmaf((float)q, sc, bi)));
+      float sc = qv_bf16_to_f32(sraw[i >> 6]);
+      float bi = qv_bf16_to_f32(braw[i >> 6]);
+      dst[i] = qv_bf16_to_f32(qv_f32_to_bf16(fmaf((float)q, sc, bi)));
     }
   } else {
     snprintf(ctx->error, ctx->error_size,
@@ -179,25 +94,26 @@ static int load_embed_proj(vit_ctx *ctx, float *dst) {
 
 int qv_gemma4_vit_weights(const qv_connector *c, const qd_checkpoint *ck) {
   char error[192] = {0};
-  vit_ctx ctx = {.ck = ck, .cfg = c, .error = error, .error_size = sizeof error};
+  qv_tower ctx = {.ck = ck, .family = "Gemma 4", .error = error,
+                  .error_size = sizeof error};
   int D = c->width, H = c->head, FF = c->ff;
-  if (load_bf16(&ctx, "vision_tower.patch_embedder.input_proj.weight", 2,
+  if (qv_tower_load(&ctx, "vision_tower.patch_embedder.input_proj.weight", 2,
                 (uint64_t)D, G4V_PATCH_DIM, 0, NULL) ||
-      load_bf16(&ctx, "vision_tower.patch_embedder.position_embedding_table", 3,
+      qv_tower_load(&ctx, "vision_tower.patch_embedder.position_embedding_table", 3,
                 2, G4V_POS_TABLE, (uint64_t)D, NULL) ||
-      load_bf16(&ctx, "vision_tower.std_bias", 1, (uint64_t)D, 0, 0, NULL) ||
-      load_bf16(&ctx, "vision_tower.std_scale", 1, (uint64_t)D, 0, 0, NULL) ||
-      load_embed_proj(&ctx, NULL))
+      qv_tower_load(&ctx, "vision_tower.std_bias", 1, (uint64_t)D, 0, 0, NULL) ||
+      qv_tower_load(&ctx, "vision_tower.std_scale", 1, (uint64_t)D, 0, 0, NULL) ||
+      load_embed_proj(&ctx, (uint32_t)D, (uint32_t)c->out, NULL))
     return 0;
   for (int l = 0; l < c->depth; ++l) {
     char p[96], k[160];
     snprintf(p, sizeof p, "vision_tower.encoder.layers.%d.", l);
 #define CHK2(suf, r, col)                                                      \
   (snprintf(k, sizeof k, "%s%s", p, suf),                                      \
-   load_bf16(&ctx, k, 2, (uint64_t)(r), (uint64_t)(col), 0, NULL))
+   qv_tower_load(&ctx, k, 2, (uint64_t)(r), (uint64_t)(col), 0, NULL))
 #define CHK1(suf, r)                                                           \
   (snprintf(k, sizeof k, "%s%s", p, suf),                                      \
-   load_bf16(&ctx, k, 1, (uint64_t)(r), 0, 0, NULL))
+   qv_tower_load(&ctx, k, 1, (uint64_t)(r), 0, 0, NULL))
     if (CHK1("input_layernorm.weight", D) ||
         CHK1("post_attention_layernorm.weight", D) ||
         CHK1("pre_feedforward_layernorm.weight", D) ||
@@ -218,56 +134,22 @@ int qv_gemma4_vit_weights(const qv_connector *c, const qd_checkpoint *ck) {
   return 1;
 }
 
-static void rms_norm_rows(const float *x, const float *w, float *y, int rows,
-                          int dim) {
-  for (int i = 0; i < rows; ++i) {
-    const float *xr = x + (size_t)i * dim;
-    float *yr = y + (size_t)i * dim;
-    float sq = 0.0f;
-    vDSP_measqv(xr, 1, &sq, (vDSP_Length)dim);
-    float inv = 1.0f / sqrtf(sq + 1e-6f);
-    if (w) {
-      for (int j = 0; j < dim; ++j)
-        yr[j] = xr[j] * inv * w[j];
-    } else {
-      vDSP_vsmul(xr, 1, &inv, yr, 1, (vDSP_Length)dim);
-    }
-  }
-}
-
-static int matmul(vit_ctx *ctx, const float *x, const float *w, float *y,
-                  int n, int in, int out) {
-  if (ctx->gpu) {
-    if (qv_gpu_linear(ctx->gpu, x, w, y, n, in, out, 0)) {
-      snprintf(ctx->error, ctx->error_size,
-               "Metal Gemma 4 vision projection failed");
-      return -1;
-    }
-    return 0;
-  }
-  cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, n, out, in, 1.0f, x, in,
-              w, in, 0.0f, y, out);
-  return 0;
-}
-
-static int linear_layer(vit_ctx *ctx, int layer, const char *suffix, int n,
+static int linear_layer(qv_tower *ctx, int layer, const char *suffix, int n,
                         int in, int out, const float *x, float *y) {
   char name[160];
   snprintf(name, sizeof name, "vision_tower.encoder.layers.%d.%s", layer,
            suffix);
-  if (load_bf16(ctx, name, 2, (uint64_t)out, (uint64_t)in, 0, ctx->weight))
-    return -1;
-  return matmul(ctx, x, ctx->weight, y, n, in, out);
+  return qv_tower_linear(ctx, name, n, in, out, x, y);
 }
 
-static int norm_layer(vit_ctx *ctx, int layer, const char *suffix, int n,
+static int norm_layer(qv_tower *ctx, int layer, const char *suffix, int n, int dim,
                       const float *x, float *y) {
   char name[160];
   snprintf(name, sizeof name, "vision_tower.encoder.layers.%d.%s", layer,
            suffix);
-  if (load_bf16(ctx, name, 1, (uint64_t)ctx->cfg->width, 0, 0, ctx->vec))
+  if (qv_tower_load(ctx, name, 1, (uint64_t)dim, 0, 0, ctx->vec))
     return -1;
-  rms_norm_rows(x, ctx->vec, y, n, ctx->cfg->width);
+  qv_rms_norm(x, ctx->vec, y, n, dim, 1e-6f);
   return 0;
 }
 
@@ -318,48 +200,10 @@ static void apply_rope_2d(float *x, int n, int n_heads, int head_dim,
   }
 }
 
-static void attention_rows(const float *q, const float *k, const float *v,
-                           int n, int D, int H, int h_off, int start, int rows,
-                           float *scores, float *y) {
-  // Scale is 1.0 (Gemma 4 vision applies QK RMSNorm before attention).
-  cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, rows, n, H, 1.0f,
-              q + (size_t)start * D + h_off, D, k + h_off, D, 0.0f, scores, n);
-  for (int i = 0; i < rows; ++i) {
-    float *s = scores + (size_t)i * n, mx = 0.0f, sum = 0.0f;
-    vDSP_maxv(s, 1, &mx, (vDSP_Length)n);
-    float neg = -mx;
-    vDSP_vsadd(s, 1, &neg, s, 1, (vDSP_Length)n);
-    vvexpf(s, s, &n);
-    vDSP_sve(s, 1, &sum, (vDSP_Length)n);
-    float inv = 1.0f / sum;
-    vDSP_vsmul(s, 1, &inv, s, 1, (vDSP_Length)n);
-  }
-  cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, rows, H, n, 1.0f,
-              scores, n, v + h_off, D, 0.0f, y + (size_t)start * D + h_off, D);
-}
-
-static void attention(const qv_connector *cfg, const float *q, const float *k,
-                      const float *v, int n, float *scores, float *y) {
-  int D = cfg->width, H = cfg->head, n_heads = D / H;
-  int tiles = (n + G4V_ATTN_TILE - 1) / G4V_ATTN_TILE;
-  int jobs = tiles * n_heads;
-  int workers = jobs < G4V_ATTN_WORKERS ? jobs : G4V_ATTN_WORKERS;
-  dispatch_apply((size_t)workers, DISPATCH_APPLY_AUTO, ^(size_t worker) {
-    float *local = scores + worker * (size_t)G4V_ATTN_TILE * n;
-    for (int job = (int)worker; job < jobs; job += workers) {
-      int h_off = (job / tiles) * H;
-      int start = (job % tiles) * G4V_ATTN_TILE;
-      int rows = n - start < G4V_ATTN_TILE ? n - start : G4V_ATTN_TILE;
-      attention_rows(q, k, v, n, D, H, h_off, start, rows, local, y);
-    }
-  });
-}
-
 // Load only rows 0..pW-1 (axis 0) and 0..pH-1 (axis 1) from [2, 10240, D].
-static int add_pos_embed(vit_ctx *ctx, float *x, int pH, int pW) {
-  int D = ctx->cfg->width;
+static int add_pos_embed(qv_tower *ctx, float *x, int D, int pH, int pW) {
   const char *name = "vision_tower.patch_embedder.position_embedding_table";
-  const qd_tensor *t = find_vision_tensor(ctx->ck, name);
+  const qd_tensor *t = qv_tower_find(ctx->ck, name);
   if (!t || t->dtype != QD_TYPE_BF16 || t->rank != 3 || t->rows != 2 ||
       t->columns != G4V_POS_TABLE ||
       t->bytes != (size_t)2 * G4V_POS_TABLE * D * 2u || pW > G4V_POS_TABLE ||
@@ -393,7 +237,7 @@ static int add_pos_embed(vit_ctx *ctx, float *x, int pH, int pW) {
       const uint16_t *row_x = rx + (size_t)px * D;
       float *dst = x + (size_t)(py * pW + px) * D;
       for (int d = 0; d < D; ++d)
-        dst[d] += bf16_to_f32(row_x[d]) + bf16_to_f32(row_y[d]);
+        dst[d] += qv_bf16_to_f32(row_x[d]) + qv_bf16_to_f32(row_y[d]);
     }
   }
   free(rx);
@@ -418,9 +262,9 @@ int qv_gemma4_vit_encode(const qv_connector *cfg, const qd_checkpoint *ck,
   int rc = -1;
   void *gpu = metal ? qv_gpu_open() : NULL;
   size_t max_w = (size_t)(FF > OUT ? FF : OUT) * D;
-  vit_ctx ctx = {
+  qv_tower ctx = {
       .ck = ck,
-      .cfg = cfg,
+      .family = "Gemma 4",
       .weight = qv_alloc(gpu, max_w * sizeof(float)),
       .vec = malloc((size_t)D * sizeof(float)),
       .gpu = gpu,
@@ -434,7 +278,7 @@ int qv_gemma4_vit_encode(const qv_connector *cfg, const qd_checkpoint *ck,
   float *v = qv_alloc(gpu, (size_t)N * D * sizeof(float));
   float *gate = qv_alloc(gpu, (size_t)N * FF * sizeof(float));
   float *up = qv_alloc(gpu, (size_t)N * FF * sizeof(float));
-  size_t attn_sc = (size_t)G4V_ATTN_WORKERS * G4V_ATTN_TILE * N;
+  size_t attn_sc = (size_t)QV_ATTN_WORKERS * QV_ATTN_TILE * N;
   size_t gelu_sc = (size_t)N * FF;
   float *tmp = malloc((attn_sc > gelu_sc ? attn_sc : gelu_sc) * sizeof(float));
   float *cos_tab = malloc((size_t)N * cpd * sizeof(float));
@@ -484,10 +328,10 @@ int qv_gemma4_vit_encode(const qv_connector *cfg, const qd_checkpoint *ck,
     }
   }
 
-  if (load_bf16(&ctx, "vision_tower.patch_embedder.input_proj.weight", 2,
+  if (qv_tower_load(&ctx, "vision_tower.patch_embedder.input_proj.weight", 2,
                 (uint64_t)D, G4V_PATCH_DIM, 0, ctx.weight) ||
-      matmul(&ctx, gate, ctx.weight, x, N, G4V_PATCH_DIM, D) ||
-      add_pos_embed(&ctx, x, pH, pW))
+      qv_tower_matmul(&ctx, gate, ctx.weight, x, N, G4V_PATCH_DIM, D) ||
+      add_pos_embed(&ctx, x, D, pH, pW))
     goto done;
 
   // 2. 27 Vision Transformer layers
@@ -498,32 +342,33 @@ int qv_gemma4_vit_encode(const qv_connector *cfg, const qd_checkpoint *ck,
     snprintf(kn_name, sizeof kn_name,
              "vision_tower.encoder.layers.%d.self_attn.k_norm.weight", l);
 
-    if (norm_layer(&ctx, l, "input_layernorm.weight", N, x, y) ||
+    if (norm_layer(&ctx, l, "input_layernorm.weight", N, D, x, y) ||
         linear_layer(&ctx, l, "self_attn.q_proj.linear.weight", N, D, D, y,
                      q) ||
         linear_layer(&ctx, l, "self_attn.k_proj.linear.weight", N, D, D, y,
                      k) ||
         linear_layer(&ctx, l, "self_attn.v_proj.linear.weight", N, D, D, y,
                      v) ||
-        load_bf16(&ctx, qn_name, 1, (uint64_t)H, 0, 0, ctx.vec))
+        qv_tower_load(&ctx, qn_name, 1, (uint64_t)H, 0, 0, ctx.vec))
       goto done;
-    rms_norm_rows(q, ctx.vec, q, N * n_heads, H);
-    if (load_bf16(&ctx, kn_name, 1, (uint64_t)H, 0, 0, ctx.vec))
+    qv_rms_norm(q, ctx.vec, q, N * n_heads, H, 1e-6f);
+    if (qv_tower_load(&ctx, kn_name, 1, (uint64_t)H, 0, 0, ctx.vec))
       goto done;
-    rms_norm_rows(k, ctx.vec, k, N * n_heads, H);
-    rms_norm_rows(v, NULL, v, N * n_heads, H);
+    qv_rms_norm(k, ctx.vec, k, N * n_heads, H, 1e-6f);
+    qv_rms_norm(v, NULL, v, N * n_heads, H, 1e-6f);
 
     apply_rope_2d(q, N, n_heads, H, cos_tab, sin_tab);
     apply_rope_2d(k, N, n_heads, H, cos_tab, sin_tab);
-    attention(cfg, q, k, v, N, tmp, y);
+    // Scale 1: queries and keys are normalized above.
+    qv_attention(q, k, v, N, H, n_heads, n_heads, 1.0f, tmp, y);
 
     if (linear_layer(&ctx, l, "self_attn.o_proj.linear.weight", N, D, D, y,
                      q) ||
-        norm_layer(&ctx, l, "post_attention_layernorm.weight", N, q, y))
+        norm_layer(&ctx, l, "post_attention_layernorm.weight", N, D, q, y))
       goto done;
     vDSP_vadd(x, 1, y, 1, x, 1, (vDSP_Length)((size_t)N * D));
 
-    if (norm_layer(&ctx, l, "pre_feedforward_layernorm.weight", N, x, y) ||
+    if (norm_layer(&ctx, l, "pre_feedforward_layernorm.weight", N, D, x, y) ||
         linear_layer(&ctx, l, "mlp.gate_proj.linear.weight", N, D, FF, y,
                      gate) ||
         linear_layer(&ctx, l, "mlp.up_proj.linear.weight", N, D, FF, y, up))
@@ -531,14 +376,14 @@ int qv_gemma4_vit_encode(const qv_connector *cfg, const qd_checkpoint *ck,
     geglu(gate, up, N * FF, tmp);
     if (linear_layer(&ctx, l, "mlp.down_proj.linear.weight", N, FF, D, gate,
                      q) ||
-        norm_layer(&ctx, l, "post_feedforward_layernorm.weight", N, q, y))
+        norm_layer(&ctx, l, "post_feedforward_layernorm.weight", N, D, q, y))
       goto done;
     vDSP_vadd(x, 1, y, 1, x, 1, (vDSP_Length)((size_t)N * D));
   }
 
   // 3. 3x3 average pool * sqrt(D), then standardize (x - std_bias) * std_scale
-  if (load_bf16(&ctx, "vision_tower.std_bias", 1, (uint64_t)D, 0, 0, std_b) ||
-      load_bf16(&ctx, "vision_tower.std_scale", 1, (uint64_t)D, 0, 0, std_s))
+  if (qv_tower_load(&ctx, "vision_tower.std_bias", 1, (uint64_t)D, 0, 0, std_b) ||
+      qv_tower_load(&ctx, "vision_tower.std_scale", 1, (uint64_t)D, 0, 0, std_s))
     goto done;
   float pool_scale = sqrtf((float)D) / (float)(G4V_POOL * G4V_POOL);
   for (int sy = 0; sy < sH; ++sy) {
@@ -558,9 +403,9 @@ int qv_gemma4_vit_encode(const qv_connector *cfg, const qd_checkpoint *ck,
   }
 
   // 4. Multimodal embedder: RMSNormNoScale -> embed_vision.embedding_projection
-  rms_norm_rows(pooled, NULL, pooled, M, D);
-  if (load_embed_proj(&ctx, ctx.weight) ||
-      matmul(&ctx, pooled, ctx.weight, proj_out, M, D, OUT))
+  qv_rms_norm(pooled, NULL, pooled, M, D, 1e-6f);
+  if (load_embed_proj(&ctx, (uint32_t)D, (uint32_t)OUT, ctx.weight) ||
+      qv_tower_matmul(&ctx, pooled, ctx.weight, proj_out, M, D, OUT))
     goto done;
 
   size_t total = (size_t)M * OUT;
@@ -569,7 +414,7 @@ int qv_gemma4_vit_encode(const qv_connector *cfg, const qd_checkpoint *ck,
       snprintf(error, size, "nonfinite Gemma 4 vision feature");
       goto done;
     }
-    im->features[j] = f32_to_bf16(proj_out[j]);
+    im->features[j] = qv_f32_to_bf16(proj_out[j]);
   }
   rc = 0;
 

@@ -274,6 +274,25 @@ At the first rejected proposal, the target's ID was the draft's second choice 33
 | Always drafting 15 proposals | About 1.6 ms a block over drafting four, inferred from the essay's 3.5% loss at equal acceptance. | Short drafts while fewer than one proposal a block is accepted. |
 | Exact codes with per-group scaling in the tile | 88 ms for all projections against 45 for the half tile. | Dropped. |
 
+## December 22, 2026: LFM3-VL and its DFlash2 draft
+
+Tokens per second are over the same [16 prompts](lfm3.md#speed), greedy then sampled, on the 48 GiB M5 Max. Plain decoding ran at 255–267 on the 4-bit model and 127–128 on BF16. Runs in different GPU sessions vary by about 10%, so compare within a row.
+
+| Idea | Result | Decision |
+| --- | --- | --- |
+| DFlash2 drafting | Final build: 4-bit 261–266 → 296–331 greedy and 260–267 → 287–322 sampled, BF16 127 → 197 and 188. Prose and some translations are slower with it. | On when the draft is present. |
+| Attention split counts as powers of two | The count grew every 64 positions, and each of 16 row counts then needed a new saved graph. Real steps took 10–11.6 ms where the kernels predicted 8.4–9.0; afterwards they agreed (9.4). Glimmer computes its split count the same way (`mg15_decode_parts`) and has not been tried. | Kept. |
+| One kernel for post-norm, residual add and next norm (`lfm3_residual_norm`) with projections regrouped | 328 → 269 barrier intervals, and a plain step at position 600 went from 4.23 to 3.87 ms across two sessions. | Kept. |
+| Draft projections packed while loading | A draft pass took 3.73 ms in BF16, 2.99 in 8 bits and 2.68 in 4. On the 4-bit model BF16 gave 248 / 229, 8 bits 262 / 240 and 4 bits 260 / 245; on BF16 182 / 177, 191 / 184 and 194 / 184. Four bits cost 0–3% of the tokens per step. | 4 bits, groups of 64. |
+| Matrix-unit tiles from 9 rows instead of 16 | Verifying 9–15 rows of the 4-bit model fell from 11.8–13.0 ms to 7.9. | Kept. |
+| Wide BF16 row kernel from 5 rows instead of 8 | Five to seven rows fell from 12.0–15.9 ms to 8.3–8.4. | Kept. |
+| Verification limit of 5, 8 or 16 rows | 4-bit, mean of two runs: 303 / 286, 312 / 295 and 314 / 305. BF16: 196 / 186 at 8 and 197 / 188 at 16. | 16. |
+| Fitted acceptance curve | Unlike Glimmer's assistant, this draft's confidence is nearly right (0.75 is accepted 60% of the time, 0.93 85%, 0.98 98%). `0.75 p + 0.25 p^8` scored a held-out log loss of 0.473 against 0.484 for the shared rule and 0.519 for Glimmer's curve, but in a replay changed 4-bit speed by under 1% (BF16 +4%). | Shared rule kept. |
+| Pausing the draft while it does badly | Replay: the worst prompt rose from 166 to 208 tokens per second, the average fell or stayed level. | Not built. |
+| MLX FP32 on the GPU as the reference | Up to 10% off on image rows, where Quench agreed with MLX on the CPU. | FP32 references run on the CPU with dequantized weights. |
+
+Not tried: 4-bit weights expanded to half in a 16 × 32 tile as in Glimmer, a shorter vocabulary for the draft's head (0.95 ms of its 2.7), and starting the next draft while the target verifies.
+
 ## December 21, 2026: ideas from Strata 0.2.37
 
 [Strata 0.2.37](https://github.com/Niko1221/Strata/releases/tag/v0.2.37) (MIT) reworked its Qwen4 engine. No code was taken from it.

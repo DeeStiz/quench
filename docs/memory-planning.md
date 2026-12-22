@@ -89,7 +89,7 @@ Process footprint shows the copies (Gemma 26B: 14.65 GiB, against 17.29 GiB coun
 
 ## How each family is planned
 
-Each family has a planner next to its adapter: [`plan_qwen4.c`](../src/plan_qwen4.c), [`plan_inkling2.c`](../src/plan_inkling2.c), [`plan_nemotron_h.c`](../src/plan_nemotron_h.c), [`plan_qwen35.c`](../src/plan_qwen35.c), [`plan_gemma4.c`](../src/plan_gemma4.c) [`plan_mistral5.c`](../src/plan_mistral5.c) (NemoChonk's converted and consolidated formats; [details](nemochonk.md#memory-plan-srcplan_mistral5c)) and [`plan_muse_glimmer.c`](../src/plan_muse_glimmer.c) ([Muse Glimmer](muse-glimmer.md)). Each planner has two functions:
+Each family has a planner next to its adapter: [`plan_qwen4.c`](../src/plan_qwen4.c), [`plan_inkling2.c`](../src/plan_inkling2.c), [`plan_nemotron_h.c`](../src/plan_nemotron_h.c), [`plan_qwen35.c`](../src/plan_qwen35.c), [`plan_gemma4.c`](../src/plan_gemma4.c) [`plan_mistral5.c`](../src/plan_mistral5.c) (NemoChonk's converted and consolidated formats; [details](nemochonk.md#memory-plan-srcplan_mistral5c)), [`plan_muse_glimmer.c`](../src/plan_muse_glimmer.c) ([Muse Glimmer](muse-glimmer.md)) and [`plan_lfm3.c`](../src/plan_lfm3.c) ([LFM3](lfm3.md)). Each planner has two functions:
 
 - `weights` runs once per draft setting.
 - `runtime` runs for each capacity and chunk size.

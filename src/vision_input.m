@@ -260,6 +260,7 @@ int qv_prepare(const qv_connector *c, qv_cache *cache, const char *dir,
   if (!v->count)
     return 0;
   v->dim = c->out;
+  v->pad = c->pad;
   int pressure = 0;
   size_t len = sizeof pressure;
   if (cache &&
@@ -272,9 +273,9 @@ int qv_prepare(const qv_connector *c, qv_cache *cache, const char *dir,
   uint32_t k = 0;
   for (i = 0; i < ids->count; ++i) {
     uint32_t repeat = 1;
-    if (ids->ids[i] == QV_PAD) {
+    if (ids->ids[i] == c->pad) {
       if (k == v->count || !i || i + 1 == ids->count ||
-          ids->ids[i - 1] != 248053 || ids->ids[i + 1] != 248054)
+          ids->ids[i - 1] != c->start || ids->ids[i + 1] != c->end)
         goto mismatch;
       qv_image *im = &v->images[k++];
       im->start = (uint32_t)expanded.count;

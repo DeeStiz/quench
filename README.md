@@ -56,7 +56,7 @@ build/quench serve Qwen4-35B-A3B-abliterated-oQ4-mtp
 
 ## Highlights
 
-- **Seven native LLM adapters** behind one OpenAI- and Anthropic-compatible server (`build/quench-server`) and fixed-token CLI (`build/quench-generate`): **Qwen4** (oQ4, oQ3h/oQ4h trellis, Swift oQ4e, 4-bit text exports), **Inkling-2-Loop**, **Nemotron-H**, **Qwen3.5** (including Dust 9B and Sabi-Noema 1.5), **Gemma 4** (12B Unified, 26B-A4B MoE, 31B Dense), **Mistral 5 NemoChonk**, and **Muse Glimmer 1.5**.
+- **Nine native LLM adapters** behind one OpenAI- and Anthropic-compatible server (`build/quench-server`) and fixed-token CLI (`build/quench-generate`): **Qwen4** (oQ4, oQ3h/oQ4h trellis, Swift oQ4e, 4-bit text exports), **Inkling-2-Loop**, **Nemotron-H**, **Qwen3.5** (including Dust 9B and Sabi-Noema 1.5), **Gemma 4** (12B Unified, 26B-A4B MoE, 31B Dense), **Mistral 5 NemoChonk**, **Muse Glimmer 1.5** and **LFM3-VL**.
 - **Multi-lane multimodal serving** with dynamic `.dylib` lanes so `quench-server` stays decoupled from MLX, ONNX Runtime, and LiteRT-LM: **FLUX.2 Klein 4B** images (up to 2K + edits), **LTX-2.5** audio-video and I2V, **Supertonic 2** and **Qwen3-ASR 0.6B** on CPU/ONNX, **Qwen3-TTS** Metal voice cloning, **Nemotron Decision** (`/v1/systemone`), and **EmbeddingGemma 2** (`/v1/embeddings` via Core AI).
 - **Preflight memory planning** (`build/quench check MODEL`) inspects checkpoint headers without loading weights and reports hardware verdicts, planned GPU memory, and maximum fitting context.
 - **Native Metal 4 throughput (48 GiB M5 Max):** Up to **286–312 IDs/s** on Qwen4 35B-A3B oQ4 code/reasoning with DFlash2 (**486 IDs/s** on copy-heavy workloads), **11.47 s** cold / **125.7 ms** warm cached time-to-first-fragment at 65,532 prompt IDs, **138 tok/s** on Cascade-3 30B-A3B, and **86 tok/s** (**5,159 tok/s** prefill) on Gemma 4 26B-A4B MoE.
@@ -212,6 +212,7 @@ See [supported models](docs/runtime.md#running-a-model) for the canonical compat
 | **Gemma 4** | 12B Unified (image/audio/video), 26B-A4B MoE (ViT images), 31B Dense; reuse, parking, copy drafts | [google-models.md](docs/google-models.md) |
 | **Mistral 5 NemoChonk** | Converted KS-33mg checkpoints, `tekken.json`, GDP + sparse attention + latent MoE, reuse and parking | [nemochonk.md](docs/nemochonk.md) |
 | **Muse Glimmer 1.5** | Native `fractional_q4` INT4, `o200k_base` tokenizer, ATEM tools, optional [DFlash-2](docs/muse-glimmer.md#native-dflash-2) and restart checkpoints | [muse-glimmer.md](docs/muse-glimmer.md) |
+| **LFM3-VL 2B** | BF16 or MLX 4-bit, short convolutions with attention, thinking, tools, inline images, optional DFlash2 | [lfm3.md](docs/lfm3.md) |
 
 ### Non-LLM server lanes and standalone models
 

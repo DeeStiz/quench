@@ -41,6 +41,10 @@ static void fill_rolling(uint8_t v) {
     if (L.state[i].kind == 'L') {
       memset(g_bufs[L.state[i].a], v, CONV);
       memset(g_bufs[L.state[i].b], v + 1, REC);
+    } else if (L.state[i].kind == 'R') {
+      memset(g_bufs[L.state[i].a], v ^ 0x55, L.state[i].a_bytes);
+      if (L.state[i].b_bytes)
+        memset(g_bufs[L.state[i].b], v ^ 0xaa, L.state[i].b_bytes);
     }
   memset(g_bufs[L.logits], v + 2, VOCAB * 2);
   *(uint32_t *)g_bufs[L.token] = v;
@@ -55,6 +59,14 @@ static int rolling_is(uint8_t v) {
           return 0;
       for (int j = 0; j < REC; ++j)
         if (r[j] != (uint8_t)(v + 1))
+          return 0;
+    } else if (L.state[i].kind == 'R') {
+      const uint8_t *a = g_bufs[L.state[i].a], *b = g_bufs[L.state[i].b];
+      for (uint64_t j = 0; j < L.state[i].a_bytes; ++j)
+        if (a[j] != (uint8_t)(v ^ 0x55))
+          return 0;
+      for (uint64_t j = 0; j < L.state[i].b_bytes; ++j)
+        if (b[j] != (uint8_t)(v ^ 0xaa))
           return 0;
     }
   return ((const uint8_t *)g_bufs[L.logits])[VOCAB * 2 - 1] == (uint8_t)(v + 2) &&
@@ -91,9 +103,9 @@ static qd_engine_result resume(q35_park_store *st, const uint32_t *ids, uint32_t
 
 int main(void) {
   // Three logical layers as a loop may visit them: recurrent, attention,
-  // recurrent.
+  // recurrent. Then two rings of their own sizes, one with a single buffer.
   unsigned id = 1;
-  L = (q35_park_layout){.visits = 3, .vocab = VOCAB, .kv_heads = KV_HEADS,
+  L = (q35_park_layout){.visits = 5, .vocab = VOCAB, .kv_heads = KV_HEADS,
                         .kv_row_bytes = ROW, .capacity = CAP, .conv_bytes = CONV,
                         .rec_bytes = REC};
   L.logits = id, g_bufs[id++] = calloc(1, VOCAB * 2);
@@ -102,14 +114,19 @@ int main(void) {
   for (int v = 0; v < 3; ++v) {
     size_t a = kinds[v] == 'L' ? CONV : (size_t)KV_HEADS * CAP * ROW;
     size_t b = kinds[v] == 'L' ? REC : (size_t)KV_HEADS * CAP * ROW;
-    L.state[v] = (q35_park_state){kinds[v], id, id + 1};
+    L.state[v] = (q35_park_state){.kind = kinds[v], .a = id, .b = id + 1};
     g_bufs[id++] = calloc(1, a);
     g_bufs[id++] = calloc(1, b);
   }
+  L.state[3] = (q35_park_state){.kind = 'R', .a = id, .b = id + 1, .a_bytes = 48, .b_bytes = 80};
+  g_bufs[id++] = calloc(1, 48);
+  g_bufs[id++] = calloc(1, 80);
+  L.state[4] = (q35_park_state){.kind = 'R', .a = id, .a_bytes = 24};
+  g_bufs[id++] = calloc(1, 24);
 
   q35_park_store st;
   q35_park_init(&st, &L, 1, 1u << 20); // one slot: restores swap atomically
-  assert(st.rolling_bytes == 2 * (CONV + REC) + VOCAB * 2 + 4);
+  assert(st.rolling_bytes == 2 * (CONV + REC) + 48 + 80 + 24 + VOCAB * 2 + 4);
   assert(st.kv_bytes_per_row == 2 * KV_HEADS * ROW);
 
   // A fresh prompt: nothing to reuse; prefill writes rows 0..3.

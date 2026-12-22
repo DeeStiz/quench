@@ -186,6 +186,24 @@ static const qd_provider_policy k_policies[] = {
         .plain_top_k = 64u,
         .plain_presence = 0.0f,
     },
+    {
+        // Liquid LFM3-VL: temperature and top_k of generation_config.json.
+        // Its repetition penalty of 1.1 has no server-wide default here.
+        .arch = QD_ARCH_LFM3,
+        .display_name = "LFM3",
+        .prefill_progress_sse = 1,
+        .media_label = "images",
+        .default_chunk = 2048,
+        .default_capacity = 65536,
+        .default_copy_gram = 8,
+        .batch_verify = 1,
+        .think_temp = 0.1f,
+        .think_top_p = 1.0f,
+        .think_top_k = 50u,
+        .plain_temp = 0.1f,
+        .plain_top_p = 1.0f,
+        .plain_top_k = 50u,
+    },
 };
 
 const qd_provider_policy *qd_provider_policy_for_arch(qd_arch arch) {

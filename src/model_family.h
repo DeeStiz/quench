@@ -27,6 +27,7 @@ typedef enum {
   QD_ARCH_GEMMA4 = 5,
   QD_ARCH_MISTRAL5 = 6,
   QD_ARCH_MUSE_GLIMMER = 7,
+  QD_ARCH_LFM3 = 8,
   QD_ARCH_COUNT
 } qd_arch;
 
@@ -52,6 +53,8 @@ enum {
                              // and a piece in the vocabulary is one ID
   QD_TOK_QWEN38_TEMPLATE = 64u, // Qwen3.8 chat_template.jinja on qwen3_5
   QD_TOK_CASCADE3_TEMPLATE = 128u, // Cascade-3 chat_template.jinja on nemotron_h
+  QD_TOK_LFM3_TRIM_TEMPLATE = 256u, // LFM3 template revision that trims system
+                                    // and user text (MLX exports)
 };
 
 // Dust ships a stock Qwen3.5 config. Only opt in by exact checkpoint

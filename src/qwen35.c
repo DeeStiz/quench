@@ -394,8 +394,8 @@ static int alloc_state(q35_engine *e) {
   for (uint32_t v = 0; v < e->f.visit_count; ++v) {
     const q35_state *S = &e->f.state[v];
     layout.state[v] = c->kind[e->f.visits[v]] == 'L'
-                          ? (q35_park_state){'L', S->conv, S->rec}
-                          : (q35_park_state){'A', S->k_cache, S->v_cache};
+                          ? (q35_park_state){.kind = 'L', .a = S->conv, .b = S->rec}
+                          : (q35_park_state){.kind = 'A', .a = S->k_cache, .b = S->v_cache};
   }
   q35_park_init(&e->park, &layout, e->options.park_count, e->options.park_bytes);
   e->ops = calloc(Q35_MAX_OPS, sizeof *e->ops);

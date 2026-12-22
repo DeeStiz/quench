@@ -2,6 +2,7 @@
 #define ACCELERATE_NEW_LAPACK
 #include "vision_input.h"
 #include "vision_metal.h"
+#include "vision_tower.h"
 #include <Accelerate/Accelerate.h>
 #include <dispatch/dispatch.h>
 #include <fcntl.h>
@@ -11,7 +12,7 @@
 #include <string.h>
 #include <unistd.h>
 
-enum { PATCH = 1536 };
+enum { PATCH = QV_PATCH };
 
 typedef struct {
   const qd_checkpoint *ck;
@@ -213,19 +214,6 @@ static void attention(const qv_connector *cfg, float *qkv, int n,
   });
 }
 
-// Duplicate the still frame across both temporal slices. Transformers
-// Conv3d weights use C,T,H,W, while MLX uses T,H,W,C.
-static void patch_row(float *row, const uint8_t *rgba, int stride, int hf) {
-  for (int a = 0; a < 16; ++a)
-    for (int b = 0; b < 16; ++b)
-      for (int k = 0; k < 3; ++k) {
-        int i = 16 * a + b;
-        int at = hf ? k * 512 + i : 3 * i + k;
-        float value = rgba[(a * stride + b) * 4 + k] / 127.5f - 1;
-        row[at] = row[at + (hf ? 256 : PATCH / 2)] = value;
-      }
-}
-
 // Patches in each 2x2 merger group are adjacent. The learned square
 // position table uses align-corners interpolation on the unmerged grid.
 static int patches(tower *t, const uint8_t *rgba, int h, int w, float *p,
@@ -235,7 +223,7 @@ static int patches(tower *t, const uint8_t *rgba, int h, int w, float *p,
   int n = h * w;
   for (int i = 0; i < n; ++i) {
     int y = i / 4 / (w / 2) * 2 + i / 2 % 2, z = i / 4 % (w / 2) * 2 + i % 2;
-    patch_row(p + i * PATCH, rgba + (16 * y * 16 * w + 16 * z) * 4,
+    qv_patch_row(p + i * PATCH, rgba + (16 * y * 16 * w + 16 * z) * 4,
               16 * w, t->cfg->hf_visual);
     for (int j = 0; j < half; ++j) {
       float angle =
