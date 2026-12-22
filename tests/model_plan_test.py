@@ -614,12 +614,12 @@ class Check(unittest.TestCase):
 
     def test_glimmer_prefill(self):
         # 8-bit prompts hold one batch's codes and steps of the widest input
-        # beside the BF16 graph's scratch (docs/int8-prefill.md). An engine
-        # reported 250,724,352 bytes for the BF16 graph at 2,048 rows.
+        # beside the BF16 graph's scratch (docs/int8-prefill.md). The engine
+        # reports 208,166,912 bytes for that one (docs/muse-glimmer.md).
         model = self.root / "glimmer"
         write_model(model, GLIMMER, TENSORS)
         plain = self.scratch(model)
-        self.assertEqual(plain, 250724352)
+        self.assertEqual(plain, 208166912)
         self.assertEqual(self.scratch(model, "--prefill", "bf16"), plain)
         extra = self.scratch(model, "--prefill", "int8") - plain
         self.assertGreater(extra, 0)
