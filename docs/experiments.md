@@ -506,18 +506,28 @@ The first two rows decide the mean. Without the first, wide blocks are 2.7 and 2
 | Positions above 0.03 | 0 | 0 | 0 |
 | FP32's top ID chosen | 128 | 128 | 127 |
 
-Both widths pass, so the limit stays at 16 rows. The largest single change was from 0.0040 to 0.0102, at 16 rows.
+Both widths pass. The largest single change was from 0.0040 to 0.0102, at 16 rows.
 
-**The draft test now checks every position, and fails at 6 rows.** It moved to ordinary text for wide blocks, on sampled and greedy turns of up to 4,160 IDs. Two versions ran on the INT4 file:
+**The draft test now checks every position, and fails at 6 and 16 rows.** It moved to ordinary text for wide blocks, on sampled and greedy turns of up to 4,160 IDs. Two versions ran on the INT4 file:
 
-| Check against plain decoding | Result at 6 rows |
+| Check against plain decoding | Result at 6 and at 16 rows |
 | --- | --- |
 | Last row of each turn, KL below 0.03 | at most 0.00096 |
-| Draws that differ, at most 5% | 25 of 381 (the same 25 at 16 rows) |
+| Draws that differ, at most 5% | the same 25 of 381 |
 | Row behind every ID, KL below 0.03 | 0.373 at the 29th ID after a 4,100-ID prompt |
 
-- **Draws are no measure of accuracy.** The sampler walks the candidates in order of score, so two near-tied IDs that swap places change the draw while the distribution hardly moves. In the FP32 comparison above, a random draw would differ from plain decoding's at 0.93% of positions with FP32's own scores, 0.39% with 6 rows and 0.88% with 16. On one final row with a KL of 0.0005 the chance is 34%. The test now counts these draws without a limit.
-- **The 0.373 is unexplained.** The earlier version looked only at last rows and missed it. The run did not keep its rows and stopped before 16. The test now saves them (`--rows`) and reports every width. Whether plain decoding or the wide block is closer to FP32 there is [open](current-status.md#models-and-features).
+- **Draws are no measure of accuracy.** The sampler walks the candidates in order of score, so two near-tied IDs that swap places change the draw while the distribution hardly moves. In the FP32 comparison above, a random draw would differ from plain decoding's at 0.93% of positions with FP32's own scores, 0.39% with 6 rows and 0.88% with 16. On one final row with a KL of 0.0005 the chance is 34%. The test now counts these draws without a limit. `--rows` saves the scores.
+- **One sampled turn moves the mean.** The replies of eight of the test's turns were scored with FP32 too:
+
+| 247 positions of the draft test | Plain | 6 and 16 rows |
+| --- | --- | --- |
+| Mean KL to FP32 | 0.00264 | 0.00433 |
+| Median | 0.00060 | 0.00057 |
+| Positions above 0.03 | 6 | 6 |
+| FP32's top ID chosen | 238 | 237 |
+| Mean without the 4,100-ID turn | 0.00172 | 0.00147 |
+
+The mean is 1.64 times plain's, over the 1.25 of the rule above. The turn with the 4,100-ID prompt causes all of it, with three positions that go from 0.006, 0.162 and 0.039 to 0.177, 0.261 and 0.217. Resampling the positions puts the ratio anywhere from 1.0 to 2.5. The scores themselves are equally precise: over FP32's 1,000 best IDs, the error of wide blocks is 1.01 times plain's (geometric mean) on these positions and on the 128 above. So rounding differs without being larger, and a few positions turn it into a visible change. Plain decoding has such positions too, up to 0.162. The row limit and the test's limit are [undecided](current-status.md#models-and-features).
 
 ## December 22, 2026: NemoChonk copies a ledger wrongly
 

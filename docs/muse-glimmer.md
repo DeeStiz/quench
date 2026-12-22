@@ -87,8 +87,8 @@ decoding exactly. From six rows the projections use the M5 matrix units,
 which cost about the same for 6 or 16 rows but round differently, so a
 reply can part from a plain run. Scores stayed close over
 [640 recorded positions](muse-glimmer-performance.md#sixteen-row-verification),
-and on ordinary text wide blocks are as close to FP32 as plain decoding. On a
-few test positions with the INT4 file they
+and their error against FP32 is no larger than plain decoding's. A few
+test positions with the INT4 file still
 [differ far more](experiments.md#december-22-2026-wide-draft-blocks-for-glimmers-int4-file).
 Set `--dflash-max-rows 5` when a run must match plain decoding. The
 [scheduler](muse-glimmer-performance.md#sixteen-row-verification)
@@ -118,7 +118,7 @@ use the project interpreter to run the following checks.
   Up to five rows, outputs and final BF16 logits must match plain decoding.
   Wider blocks need `build/stream_wide_cli` and follow the plain run's IDs on
   ordinary text, with a score limit at every position. The INT4 file
-  [exceeds it](experiments.md#december-22-2026-wide-draft-blocks-for-glimmers-int4-file) at six rows. `--rows FILE` saves the scores. Pass `--reference DIR`
+  [exceeds it](experiments.md#december-22-2026-wide-draft-blocks-for-glimmers-int4-file) from six rows. `--rows FILE` saves the scores. Pass `--reference DIR`
   to compare the candidate's plain and assisted paths with a previous
   build's plain decoder using the same prompts and that build's metallib.
 - `tests/muse_glimmer_draft_http.py "$MODEL" "$DRAFT"` switches from a plain
