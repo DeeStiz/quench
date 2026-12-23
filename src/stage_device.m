@@ -80,6 +80,7 @@ static void ensure_residency(void) {
     residencyAttached = YES;
   }
 }
+void stage_pin_buffers(void) { ensure_residency(); }
 typedef struct {
   uint8_t valid;
   size_t location;

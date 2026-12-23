@@ -77,6 +77,14 @@ class FileCacheLint(unittest.TestCase):
             if any(why == DROPPED for _, why in found.values()) and path.is_file():
                 self.assertIn("qd_file_cache_drop(", path.read_text())
 
+    def test_copies_are_pinned_first(self):
+        # Else macOS compresses them while they're read (tests/file_cache_server_test.py).
+        for path in sorted(SRC.glob("*.c")):
+            text = path.read_text()
+            if path.name != "weight_read.c" and "qd_weight_read(" in text:
+                with self.subTest(path.name):
+                    self.assertIn("stage_pin_buffers();", text.split("qd_weight_read(")[0])
+
 
 if __name__ == "__main__":
     unittest.main()

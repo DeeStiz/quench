@@ -159,6 +159,8 @@ static int copy_tensors(qd_weights *w, int fd, const qd_bind_record *records, ui
     t->handle = (uint32_t)handle;
     pieces[n++] = (qd_weight_piece){data, t->offset, t->bytes};
   }
+  if (!status && n)
+    stage_pin_buffers();
   if (!status && qd_weight_read(fd, pieces, n))
     status = fail(error, size, "cannot read %s: %s", w->tensors[i].shard, strerror(errno));
   free(pieces);

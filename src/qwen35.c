@@ -124,6 +124,8 @@ static int copy_tensors(q35_engine *e, int fd, const span_entry *list, uint32_t 
       e->handles[list[i].index] = (uint32_t)h;
     }
   }
+  if (!st && count)
+    stage_pin_buffers();
   st = st || qd_weight_read(fd, pieces, count) ? -1 : 0;
   for (uint32_t i = 0; i < n && !st; ++i)
     if (list[i].offset % 8)
