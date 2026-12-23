@@ -98,7 +98,7 @@ static int m5_runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_mem
   int mtp = p->draft_weights > 0;
   uint64_t per_position = st.kv_per_position + st.index_per_position +
                           (mtp ? st.mtp_kv_per_position + st.mtp_index_per_position : 0);
-  p->max_capacity = (uint32_t)qd_min64(c.max_positions, QD_ENGINE_MAX_CAPACITY);
+  p->max_capacity = (uint32_t)qd_min64(c.max_positions, p->max_capacity);
   uint64_t capacity = o->capacity;
   // The engine's buffers, each rounded to the page: per attention layer BF16
   // K and V, FP8 indexer keys and their F32 scales; per GDP layer the F32

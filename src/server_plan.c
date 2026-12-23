@@ -37,14 +37,14 @@ int qs_resolve_capacity(const qs_model *m, const qd_hardware *hw, uint32_t *capa
   qd_plan_context *c = most && !hw ? NULL : qd_plan_open(m->directory, why, sizeof why);
   if (!c) {
     // No plan to check against: only the engine's own ceiling is known.
-    if (!most && m->capacity <= QD_ENGINE_MAX_CAPACITY)
+    if (!most && m->capacity <= qd_family_positions(m->arch))
       return 0;
     if (most)
       snprintf(error, size, "--capacity max needs a memory plan for %s: %s; give a number instead",
                m->name, why);
     else
-      snprintf(error, size, "capacity %u is past the %u positions Quench runs a model at",
-               m->capacity, QD_ENGINE_MAX_CAPACITY);
+      snprintf(error, size, "capacity %u is past the %u positions Quench runs it at",
+               m->capacity, qd_family_positions(m->arch));
     *capacity = 0;
     return -1;
   }

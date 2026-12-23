@@ -430,7 +430,8 @@ uint32_t qd_plan_position_limit(const qd_plan_context *c, uint32_t *model) {
                               qd_plan_uint(c->config, "max_position_embeddings", 0));
   if (model)
     *model = (uint32_t)qd_min64(own, UINT32_MAX);
-  return own ? (uint32_t)qd_min64(own, QD_ENGINE_MAX_CAPACITY) : QD_ENGINE_MAX_CAPACITY;
+  uint32_t engine = qd_family_positions(c->arch);
+  return own ? (uint32_t)qd_min64(own, engine) : engine;
 }
 
 int qd_plan_past_limit(const qd_plan_context *c, uint32_t capacity, char *error, size_t size) {

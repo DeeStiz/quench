@@ -399,8 +399,8 @@ static int alloc_state(q35_engine *e) {
   }
   q35_park_init(&e->park, &layout, e->options.park_count, e->options.park_bytes);
   e->ops = calloc(Q35_MAX_OPS, sizeof *e->ops);
-  e->chunks = malloc((QD_POSITION_LIMIT + 1u) * sizeof *e->chunks);
-  e->chunk_s = malloc((QD_POSITION_LIMIT + 1u) * sizeof *e->chunk_s);
+  e->chunks = malloc((e->options.capacity + 1u) * sizeof *e->chunks);
+  e->chunk_s = malloc((e->options.capacity + 1u) * sizeof *e->chunk_s);
   if (!e->ops || !e->chunks || !e->chunk_s)
     return fail(e->f.error, sizeof e->f.error, "out of memory");
   return 0;
@@ -1394,9 +1394,9 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
               "%s/loop/initial_state.safetensors is missing (write it with "
               "tools/ace_loop_initial_state.py)",
               directory);
-  uint32_t limit = ace ? e->f.loop.initial_rows : QD_POSITION_LIMIT;
-  if (limit > QD_POSITION_LIMIT)
-    limit = QD_POSITION_LIMIT;
+  uint32_t limit = ace ? e->f.loop.initial_rows : QD_ENGINE_MAX_CAPACITY;
+  if (limit > QD_ENGINE_MAX_CAPACITY)
+    limit = QD_ENGINE_MAX_CAPACITY;
   if (!e->options.capacity)
     e->options.capacity = limit < 32768 ? limit : 32768;
   if (!st && e->options.capacity > limit)

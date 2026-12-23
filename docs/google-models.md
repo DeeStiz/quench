@@ -23,7 +23,7 @@ curl -fsS http://127.0.0.1:8090/v1/chat/completions -H 'Content-Type: applicatio
   -d '{"model":"gemma-4-12B-it-4bit","messages":[{"role":"user","content":"What is 2+2? Reply with only the number."}],"temperature":0,"max_tokens":16}'
 ```
 
-Use `"stream":true` for server-sent events or `"enable_thinking":true` for a reasoning channel. The [sampling defaults](server-api.md#gemma-4-chat) follow the checkpoint. The default server capacity is 65,536 positions including the reply. The checkpoint advertises 262,144 positions, above Quench’s 131,200 native limit. The checks below cover shorter prompts.
+Use `"stream":true` for server-sent events or `"enable_thinking":true` for a reasoning channel. The [sampling defaults](server-api.md#gemma-4-chat) follow the checkpoint. The default server capacity is 65,536 positions including the reply. The 12B and larger models allow 262,144 positions, E2B and E4B 131,072, and Quench runs them all at [up to 131,200](memory-planning.md#longest-context). Most checks below cover shorter prompts.
 
 Start with an optional system or developer message, followed by user and assistant messages. Use strings for plain text or an array of parts for mixed inputs. This adapter uses BF16 KV. Other Gemma sizes need separate validation.
 

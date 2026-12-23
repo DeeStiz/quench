@@ -54,6 +54,9 @@ int main(void) {
                ? f->dflash_min_rows >= 2 && f->dflash_max_rows > f->dflash_min_rows
                : !f->dflash_min_rows && !f->dflash_max_rows);
     assert(qd_capabilities(f->arch) == f->capabilities);
+    assert(qd_family_positions(f->arch) ==
+           (f->max_positions ? f->max_positions : QD_BASE_POSITIONS));
+    assert(qd_family_positions(f->arch) <= QD_ENGINE_MAX_CAPACITY);
     const qd_provider_policy *p = qd_provider_policy_for_arch(f->arch);
     assert(!qd_provider_policy_missing(f->arch) && p->arch == f->arch);
     assert(!strcmp(p->display_name, f->display_name));
@@ -69,6 +72,7 @@ int main(void) {
   assert(!qd_family(QD_ARCH_UNKNOWN) && !qd_family(QD_ARCH_COUNT));
   assert(!qc_chat_ops_for_format(QD_ARCH_UNKNOWN));
   assert(qd_capabilities(QD_ARCH_UNKNOWN) == 0);
+  assert(qd_family_positions(QD_ARCH_UNKNOWN) == QD_BASE_POSITIONS);
   assert(!strcmp(qd_arch_name(QD_ARCH_UNKNOWN), "unknown"));
 
   // 2. Shipped config shapes map to their family.
