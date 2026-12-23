@@ -414,7 +414,8 @@ static void resolve_layer(qd_model *m, layer *l, uint32_t kind,
     a->positions = role(m, c * 4, "%s.positions", state);
     a->has_bank = c / 4 > 512;
     if (a->has_bank) {
-      uint64_t width = (c / 4 + 31) / 32 * 32;
+      uint64_t width = m->own_state ? ((c + 3) / 4 + 31) / 32 * 32
+                                    : (c / 4 + 31) / 32 * 32;
       a->index_norm = weight(m, QD_TYPE_BF16, 128, 0, 0, "%s.%s.indexer.k_layernorm.weight", base, p);
       // From 2,052 keys attention selects index blocks with the full
       // projection's index queries.
@@ -423,8 +424,10 @@ static void resolve_layer(qd_model *m, layer *l, uint32_t kind,
       snprintf(name, sizeof name, "%s.%s.indexer.index_qk_proj", base, p);
       resolve_affine(m, &a->index_full, name, "", 1, HIDDEN, 640, 0, 0);
       a->bank = role(m, width * 128 * 2, "%s.bank", state);
-      a->pooled = role(m, width * 128 * 2, "%s.pooled", state);
-      a->block_positions = role(m, width * 4, "%s.block_positions", state);
+      if (!m->own_state) {
+        a->pooled = role(m, width * 128 * 2, "%s.pooled", state);
+        a->block_positions = role(m, width * 4, "%s.block_positions", state);
+      }
     }
   }
   moe *e = &l->moe;

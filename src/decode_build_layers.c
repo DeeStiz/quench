@@ -739,12 +739,18 @@ void qd_db_append_rows(qd_model *m, const attention *a, uint32_t k,
   uint32_t first = start / 4, end = (start + rows) / 4;
   if (a->has_bank && end > first) {
     uint32_t count = end - first;
-    OP(m, "pool_index",
-       B(a->index_cache, a->positions, a->pooled, a->block_positions),
-       P(end, first), count, 1, 1, 128);
-    OP(m, "normalize_rope",
-       B(a->pooled, a->index_norm, a->block_positions, a->bank),
-       P(128, 1, 128, 128, first), 1, count, 1, 32);
+    if (m->own_state) {
+      OP(m, "pool_normalize_bank",
+         B(a->index_cache, a->positions, a->index_norm, a->bank),
+         P(end, first), count, 1, 1, 32);
+    } else {
+      OP(m, "pool_index",
+         B(a->index_cache, a->positions, a->pooled, a->block_positions),
+         P(end, first), count, 1, 1, 128);
+      OP(m, "normalize_rope",
+         B(a->pooled, a->index_norm, a->block_positions, a->bank),
+         P(128, 1, 128, 128, first), 1, count, 1, 32);
+    }
   }
 }
 
@@ -770,9 +776,9 @@ _Static_assert(QD_INDEX_MIN_BAND_BYTES >= ((QD_POSITION_LIMIT / 4 + 31) / 32 * 3
 // The four head scores are reduced into one FP32 score per row and
 // complete block. Consume one band before reusing its scores. The picks
 // remain in prompt order for the full attention dispatch.
-static void select_attention_blocks(qd_model *m, uint32_t iq, uint32_t bank,
-                                    uint32_t picks, uint32_t start,
-                                    uint32_t rows, int fast) {
+static void select_attention_blocks(qd_model *m, uint32_t iq,
+                                    const attention *a, uint32_t picks,
+                                    uint32_t start, uint32_t rows, int fast) {
   uint32_t total = start + rows, width = (total / 4 + 31) / 32 * 32;
   // Keep the selector width of the original chunk even for a short tail.
   const char *selector;
@@ -800,7 +806,7 @@ static void select_attention_blocks(qd_model *m, uint32_t iq, uint32_t bank,
   for (uint32_t first = 0; first < rows; first += band) {
     uint32_t take = rows - first < band ? rows - first : band;
     uint32_t count = (take * 4 + 31) / 32 * 32;
-    OP(m, score, B(iq, bank, combined), P(count, width, take, first),
+    OP(m, score, B(iq, a->bank, combined), P(count, width, take, first),
        (width + 127) / 128, count / 32, 1, 128);
     OP(m, selector, B(combined, picks), P(start + first, width, first),
        take, 1, 1, threads);
@@ -827,7 +833,7 @@ static uint32_t sparse_attention(qd_model *m, const attention *a, uint32_t q,
   uint32_t picks = qd_db_alloc(m, (uint64_t)rows * 512 * 4);
   uint32_t iq = normalized_capacity(m, raw, a->index_q_norm, pos, 128, 4, 640,
                                     128, rows, (count + 3) / 4);
-  select_attention_blocks(m, iq, a->bank, picks, start, rows, 1);
+  select_attention_blocks(m, iq, a, picks, start, rows, 1);
   if (m->quant_kv && rows <= QD_VERIFY_ROWS) {
     uint32_t parts = m->picked_parts ? m->picked_parts : 32u;
     uint32_t partial = qd_db_alloc(m, (uint64_t)rows * 16 * parts * 258 * 4);
@@ -898,7 +904,7 @@ static uint32_t attention_large(qd_model *m, const attention *a, uint32_t x,
     picks = qd_db_alloc(m, (uint64_t)rows * 512 * 4);
     uint32_t iq = normalized_capacity(m, raw, a->index_q_norm, pos, 128, 4, 640,
                                       128, rows, (count + 3) / 4);
-    select_attention_blocks(m, iq, a->bank, picks, start, rows, m->fast_decode);
+    select_attention_blocks(m, iq, a, picks, start, rows, m->fast_decode);
   }
   uint32_t gated = qd_db_alloc(m, (uint64_t)tile_rows(rows) * 4096 * 2);
   if (m->quant_kv) {

@@ -1132,7 +1132,7 @@ class Check(unittest.TestCase):
         linear = 2 * pg(3 * 8192 * 2) + 2 * pg(32 * 128 * 128 * 4)  # conv and recurrent, two banks
         width = (8192 + 3) // 4  # index blocks, already a multiple of 32
         attention = (2 * pg(2 * 8192 * 512) + pg(256 * 8192) + pg(4 * 8192)
-                     + 2 * pg(256 * width) + pg(4 * width))
+                     + pg(256 * width))
         base = plans["q40"]
         self.assertEqual(base["kv_bytes"], 10 * attention)
         for name, linears, attentions in (("q48", 36, 12), ("q8", 6, 2), ("q40al", 20, 20),
