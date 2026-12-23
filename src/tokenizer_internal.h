@@ -9,12 +9,20 @@
 #include <stdint.h>
 
 enum { QT_TABLE_BITS = 19, QT_MERGE_BITS = 20, QT_NO_RANK = UINT32_MAX };
+// More than any real vocabulary. A tokenizer file that asks for more is refused.
+enum { QT_MAX_VOCAB = 1 << 22, QT_MAX_MERGES = 1 << 24 };
+// The longest piece, in bytes, merged by scanning instead of with a heap.
+enum { QT_SHORT_PIECE = 128 };
 
-enum {
-  QT_HF_NFC_NONE = 0,
-  QT_HF_NFC_LETTERS = 1,
-  QT_HF_NFC_MARKS = 2,
-};
+// How text is cut into pieces before merging. Digits form a piece each, or up
+// to three with _3. tokenizer_hf.c has the patterns.
+typedef enum {
+  QT_SPLIT_MARKS,   // words of letters and marks (tiktoken.model as well)
+  QT_SPLIT_LETTERS, // words of letters
+  QT_SPLIT_LETTERS_3,
+  QT_SPLIT_CASED,   // words also end where a capital follows a small letter
+  QT_SPLIT_CASED_3, // and take a contraction with them (o200k)
+} qt_split;
 
 enum {
   QT_LETTER = 1,
@@ -34,6 +42,8 @@ typedef struct {
 } qt_hf_merge;
 
 struct qt_tokenizer {
+  char *directory;
+  qt_extra chat;
   int format;        // QT_FORMAT_* (qd_arch of the chat family)
   uint32_t quirks;   // QD_TOK_* of that family, set with format
   int ignore_merges; // use an existing whole-piece token before BPE
@@ -50,7 +60,8 @@ struct qt_tokenizer {
   size_t *decoded_offsets;
   uint32_t *special_ids;
   uint32_t special_count;
-  int hf_nfc; // QT_HF_NFC_*
+  int nfc; // normalize text to NFC first
+  qt_split split;
   uint32_t *added_table, added_mask;
   size_t added_max_len;
   // Mistral tekken.json (tokenizer_tekken.c): specials are IDs 0..base-1.
@@ -70,6 +81,7 @@ typedef struct {
 int qt_fail(char *error, size_t size, const char *format, ...);
 uint64_t qt_hash(const uint8_t *s, size_t n);
 uint32_t qt_rank(const qt_tokenizer *t, const uint8_t *s, size_t n);
+uint32_t qt_table_mask(size_t entries, unsigned bits);
 uint32_t qt_next_utf8(const uint8_t *s, size_t len, size_t i, size_t *width);
 unsigned qt_class_at(qt_text t, size_t i, size_t *width);
 size_t qt_run(qt_text t, size_t i, unsigned want);
@@ -79,13 +91,16 @@ int qt_load_hf_bpe(qt_tokenizer *t, const char *path, char *error, size_t size);
 // vocab.json + merges.txt (Qwen2 tokenizer without tokenizer.json).
 int qt_load_vocab_merges(qt_tokenizer *t, const char *directory, char *error,
                          size_t size);
-size_t qt_piece_end_hf(qt_text t, size_t i, int nemotron);
+size_t qt_digits(qt_text t, size_t i, int most);
+size_t qt_piece_end_cased(qt_text t, size_t i, int contractions, int digits);
 int qt_merge_hf(const qt_tokenizer *t, const uint8_t *p, size_t n, qt_ids *out);
 int qt_gemma_bpe(const qt_tokenizer *t, const uint8_t *p, size_t len,
                  qt_ids *out);
 
 // Defined in tokenizer_tekken.c
 int qt_load_tekken(qt_tokenizer *t, const char *path, char *error, size_t size);
+// tokenizer.json written from a tekken.json.
+int qt_load_tekken_hf(qt_tokenizer *t, const char *path, char *error, size_t size);
 size_t qt_piece_end_tekken(qt_text t, size_t i);
 
 #endif

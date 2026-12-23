@@ -45,9 +45,11 @@ def run(model, dump, vocab, prompts):
     for i, ids in enumerate(prompts):
         commands.append(dict(ids=ids, max_tokens=16, dump=str(dump / str(i))))
     # The row kernels: only they give packed and expanded weights the same bits.
-    # tests/qwen35_prefill_accuracy.py holds the matrix-unit route to them.
+    # tests/qwen35_prefill_accuracy.py holds the matrix-unit route to them, and
+    # tests/qwen35_decode_accuracy.py the decode kernels.
     result = subprocess.check_output(["build/qwen35_cli"], text=True,
-                                     env=dict(os.environ, QUENCH_QWEN35_PREFILL="rows"),
+                                     env=dict(os.environ, QUENCH_QWEN35_PREFILL="rows",
+                                              QUENCH_QWEN35_DECODE="rows"),
                                      input="".join(json.dumps(c) + "\n" for c in commands))
     opened, *runs = map(json.loads, result.splitlines())
     assert opened["opened"], opened

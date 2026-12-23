@@ -104,6 +104,7 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o,
   g->cfg = c;
   mg15_graph_formats(g);
   g->capacity = cap;
+  g->int8_prefill = o->int8_prefill;
   g->dummy = g->io_ids = g->logits = g->token = QD_PLAN_HANDLE;
   qd_plan_counter counter = {0};
   g->scratch = qd_plan_pool(&counter, 0);

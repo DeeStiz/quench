@@ -139,7 +139,7 @@ static void signatures(const char *path) {
   CHECK(n < sizeof src - 1);
   uint32_t count = 0;
   const qd_signature *sig = ncm_ops_signatures(&count);
-  CHECK(count == 11);
+  CHECK(count == 15);
   unsigned kernels = 0;
   for (const char *p = src; (p = strstr(p, "kernel void ")); p += 12)
     ++kernels;
@@ -309,6 +309,56 @@ static void prefill(void) {
   CHECK(strstr(error, "groups of 64"));
 }
 
+// An oQ export's block: MXFP4 experts (no table) and a BF16 router. Only the
+// router and the two expert steps differ from the packed block.
+static void mxfp4(void) {
+  static qd_op packed[MAX_OPS];
+  ncm_weights w = weights;
+  w.gate = (q35_matrix){10, 0, 0, 0, 0};
+  w.table = w.codes = w.scales = 0;
+  w.up_codes = 60;
+  w.up_scales = 61;
+  w.down_codes = 62;
+  w.down_scales = 63;
+  for (int mode = NCM_PREFILL; mode <= NCM_DECODE; ++mode) {
+    uint32_t rows = mode == NCM_DECODE ? 4 : 100, up = mode == NCM_DECODE ? 5 : 7;
+    q35_graph g = graph();
+    CHECK(ncm_emit_block(&g, &nemochonk, &weights, &scratch, 1, 2, 3, rows,
+                         (uint32_t)mode) == 0);
+    uint32_t count = g.count;
+    memcpy(packed, ops, sizeof packed);
+    g = graph();
+    CHECK(ncm_emit_block(&g, &nemochonk, &w, &scratch, 1, 2, 3, rows,
+                         (uint32_t)mode) == 0);
+    CHECK(g.count == count);
+    for (uint32_t i = 0; i < count; ++i) {
+      const qd_signature *s = qd_lookup(ops[i].kernel);
+      CHECK(s && s->count == ops[i].count);
+      CHECK(!memcmp(ops[i].groups, packed[i].groups, sizeof ops[i].groups) &&
+            ops[i].width == packed[i].width);
+      if (i != 2 && i != up && i != up + 1) {
+        CHECK(!strcmp(ops[i].kernel, packed[i].kernel) &&
+              !memcmp(ops[i].buffers, packed[i].buffers, sizeof ops[i].buffers) &&
+              !memcmp(ops[i].params, packed[i].params, sizeof ops[i].params));
+      }
+    }
+    CHECK(!strcmp(ops[2].kernel, "ncm_router_logits_bf16") &&
+          ops[2].buffers[0] == 40 && ops[2].buffers[1] == 10 &&
+          ops[2].buffers[2] == 42 && ops[2].params[2] == rows);
+    const char *a = mode == NCM_DECODE ? "ncm_expert_up_mxfp4" : "ncm_expert_mm_mxfp4";
+    const char *b = mode == NCM_DECODE ? "ncm_expert_down_mxfp4" : "ncm_expert_mm_mxfp4";
+    CHECK(!strcmp(ops[up].kernel, a) && !strcmp(ops[up + 1].kernel, b));
+    CHECK(ops[up].buffers[2] == 60 && ops[up].buffers[3] == 61 &&
+          ops[up].buffers[4] == 46);
+    CHECK(ops[up + 1].buffers[2] == 62 && ops[up + 1].buffers[3] == 63 &&
+          ops[up + 1].buffers[4] == 47);
+    for (uint32_t i = up; i < up + 2; ++i)
+      CHECK(ops[i].buffers[0] == packed[i].buffers[0] &&
+            ops[i].buffers[1] == packed[i].buffers[1] &&
+            !memcmp(ops[i].params, packed[i].params, sizeof ops[i].params));
+  }
+}
+
 int main(int argc, char **argv) {
   if (argc != 2) {
     fprintf(stderr, "usage: %s src/nemochonk_moe.metal\n", argv[0]);
@@ -320,6 +370,7 @@ int main(int argc, char **argv) {
   signatures(argv[1]);
   decode();
   prefill();
+  mxfp4();
   if (failures) {
     fprintf(stderr, "nemochonk MoE unit test: %d failures\n", failures);
     return 1;

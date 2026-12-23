@@ -49,58 +49,44 @@ float gemma4_embed_scale(uint32_t hidden) {
   return r;
 }
 
-uint32_t gemma4_expected_tensor_count(const gemma4_config *c) {
-  uint32_t total = 4; // embed_tokens.{weight,scales,biases} + norm.weight
-  for (uint32_t i = 0; i < c->layers; i++) {
-    total += c->layer_is_full[i] ? 25u : 28u;
-    if (c->enable_moe)
-      total += 17u; // 9 switch_glu + 3 router.proj + 2 router vecs + 3 norms
-  }
-  return total;
-}
+static const char *const matrix_names[GEMMA4_MATRICES] = {
+    [GEMMA4_Q] = "self_attn.q_proj",
+    [GEMMA4_K] = "self_attn.k_proj",
+    [GEMMA4_V] = "self_attn.v_proj",
+    [GEMMA4_O] = "self_attn.o_proj",
+    [GEMMA4_GATE] = "mlp.gate_proj",
+    [GEMMA4_UP] = "mlp.up_proj",
+    [GEMMA4_DOWN] = "mlp.down_proj",
+    [GEMMA4_ROUTER] = "router.proj",
+    [GEMMA4_EXPERT_GATE] = "experts.switch_glu.gate_proj",
+    [GEMMA4_EXPERT_UP] = "experts.switch_glu.up_proj",
+    [GEMMA4_EXPERT_DOWN] = "experts.switch_glu.down_proj",
+};
 
-static int parse_quantization(json_t *q, uint32_t layers, int enable_moe,
-                              gemma4_config *out) {
-  if (!json_is_object(q) || !num_eq(q, "bits", 4) ||
-      !num_eq(q, "group_size", 64) ||
-      !text_is(json_object_get(q, "mode"), "affine"))
-    return 0;
-  out->bits = 4;
-  out->group = 64;
-  out->router_bits = 4;
-  out->router_group = 64;
-
-  uint32_t router_overrides = 0;
-  uint32_t seen_bits = 0;
-  const char *key;
-  json_t *val;
-  json_object_foreach(q, key, val) {
-    if (!strcmp(key, "bits") || !strcmp(key, "group_size") ||
-        !strcmp(key, "mode"))
-      continue;
-    if (!enable_moe)
-      return 0;
-    unsigned idx = 0;
-    int consumed = 0;
-    if (sscanf(key, "language_model.model.layers.%u.router.proj%n", &idx,
-               &consumed) != 1 ||
-        key[consumed] != '\0' || idx >= layers || !json_is_object(val))
-      return 0;
-    uint32_t rb = 0, rg = 0;
-    if (!uint_field(val, "bits", &rb) || !uint_field(val, "group_size", &rg) ||
-        (rb != 4 && rb != 8) || rg != 64)
-      return 0;
-    if (router_overrides && rb != seen_bits)
-      return 0;
-    seen_bits = rb;
-    router_overrides++;
-  }
-  if (router_overrides) {
-    if (router_overrides != layers)
-      return 0;
-    out->router_bits = seen_bits;
-  }
-  return 1;
+static int parse_formats(const json_t *quantization, gemma4_config *c,
+                         char *error, size_t error_size) {
+  if (!json_is_object(quantization))
+    return fail(error, error_size,
+                "config.json: missing quantization; Quench reads Gemma 4 as "
+                QD_AFFINE_SUPPORTED);
+  if (qd_affine_parse(quantization, "language_model.model.embed_tokens", NULL,
+                      &c->embed, error, error_size))
+    return -1;
+  for (uint32_t i = 0; i < c->layers; i++)
+    for (int m = 0; m < (c->enable_moe ? GEMMA4_MATRICES : GEMMA4_ROUTER); m++) {
+      char module[96];
+      snprintf(module, sizeof module, "language_model.model.layers.%u.%s", i,
+               matrix_names[m]);
+      if (qd_affine_parse(quantization, module, NULL, &c->formats[i][m], error,
+                          error_size)) {
+        // A router may stay in BF16: named as false, or with no entry in a
+        // file whose defaults Quench can't read. Its tensors tell.
+        const json_t *own = json_object_get(quantization, module);
+        if (m != GEMMA4_ROUTER || (own && !json_is_false(own)))
+          return -1;
+      }
+    }
+  return 0;
 }
 
 int gemma4_parse_config(const char *directory, gemma4_config *out, char *error,
@@ -117,7 +103,6 @@ int gemma4_parse_config(const char *directory, gemma4_config *out, char *error,
   }
   json_t *mt = json_object_get(root, "model_type");
   json_t *tc = json_object_get(root, "text_config");
-  json_t *q = json_object_get(root, "quantization");
   int is_unified = text_is(mt, "gemma4_unified") && json_is_object(tc) &&
                    text_is(json_object_get(tc, "model_type"),
                            "gemma4_unified_text");
@@ -150,9 +135,6 @@ int gemma4_parse_config(const char *directory, gemma4_config *out, char *error,
       !uint_field(c, "max_position_embeddings", &out->max_position))
     goto bad;
 
-  if (!parse_quantization(q, out->layers, out->enable_moe, out))
-    goto bad;
-
   json_t *rope = json_object_get(c, "rope_parameters");
   json_t *local = json_object_get(rope, "sliding_attention");
   json_t *global = json_object_get(rope, "full_attention");
@@ -166,7 +148,9 @@ int gemma4_parse_config(const char *directory, gemma4_config *out, char *error,
       out->kv_heads >= 1 && (out->heads % out->kv_heads) == 0 &&
       out->global_kv_heads >= 1 && (out->heads % out->global_kv_heads) == 0 &&
       out->head_dim == 256u && out->global_head_dim == 512u &&
-      out->window == 1024u && out->max_position == 262144u &&
+      out->window == 1024u &&
+      // Some conversions of the 12B give half its positions.
+      (out->max_position == 262144u || out->max_position == 131072u) &&
       num_eq(c, "num_kv_shared_layers", 0) &&
       num_eq(c, "hidden_size_per_layer_input", 0) &&
       num_eq(c, "rms_norm_eps", 1e-6) &&
@@ -205,6 +189,11 @@ int gemma4_parse_config(const char *directory, gemma4_config *out, char *error,
   }
   if (!valid)
     goto bad;
+  if (parse_formats(json_object_get(root, "quantization"), out, error,
+                    error_size)) {
+    json_decref(root);
+    return -1;
+  }
 
   out->embed_scale = gemma4_embed_scale(out->hidden);
   out->rms_eps = 1e-6f;
@@ -218,9 +207,9 @@ int gemma4_parse_config(const char *directory, gemma4_config *out, char *error,
 bad:
   json_decref(root);
   return fail(error, error_size,
-              is_unified
-                  ? "expected Gemma 4 Unified with MLX affine 4-bit, group 64"
-                  : "expected Gemma 4 with MLX affine 4-bit, group 64");
+              "expected Gemma 4%s text settings as in the 12B, 26B-A4B and "
+              "31B releases",
+              is_unified ? " Unified" : "");
 }
 
 static int cmp_ref(const void *a, const void *b) {
@@ -228,169 +217,251 @@ static int cmp_ref(const void *a, const void *b) {
                 ((const gemma4_tensor_ref *)b)->name);
 }
 
-static int find_tensor(const gemma4_tensor_ref *refs, uint32_t count,
-                       const char *prefix, const char *role, const char *suffix,
-                       uint32_t rank, uint64_t rows, uint64_t cols,
-                       uint64_t expected_bytes, uint8_t type, int check_align,
-                       uint32_t *out, char *error, size_t err_size) {
-  char name[224];
-  snprintf(name, sizeof name, "%s%s%s", prefix, role, suffix);
+// One pass over the text tensors. used marks the refs a layer has claimed.
+typedef struct {
+  const gemma4_tensor_ref *refs; // sorted by name
+  uint8_t *used;
+  uint32_t count;
+  int bound;
+  char *error;
+  size_t error_size;
+} binder;
+
+typedef struct {
+  uint8_t rank, dtype;
+  uint64_t dims[3];
+} layout;
+
+static const char *type_name(uint8_t dtype) {
+  switch (dtype) {
+  case QD_TYPE_BF16: return "BF16";
+  case QD_TYPE_U32: return "U32";
+  case QD_TYPE_F16: return "F16";
+  case QD_TYPE_F32: return "F32";
+  case QD_TYPE_U8: return "U8";
+  default: return "another type";
+  }
+}
+
+static uint64_t type_bytes(uint8_t dtype) {
+  return dtype == QD_TYPE_BF16 || dtype == QD_TYPE_F16   ? 2u
+         : dtype == QD_TYPE_U32 || dtype == QD_TYPE_F32 ? 4u
+                                                        : 1u;
+}
+
+static const char *layout_text(char text[96], const layout *l) {
+  int n = snprintf(text, 96, "%s [", type_name(l->dtype));
+  for (uint32_t i = 0; i < l->rank && i < 3 && n < 96; i++)
+    n += snprintf(text + n, 96 - (size_t)n, "%s%llu", i ? ", " : "",
+                  (unsigned long long)l->dims[i]);
+  if (n < 96)
+    snprintf(text + n, 96 - (size_t)n, "]");
+  return text;
+}
+
+// The third dimension of a ref follows from its size.
+static layout ref_layout(const gemma4_tensor_ref *r) {
+  layout l = {.rank = (uint8_t)r->rank, .dtype = r->dtype,
+              .dims = {r->rows, r->cols, 0}};
+  uint64_t slice = r->rows * r->cols * type_bytes(r->dtype);
+  if (r->rank > 2 && slice)
+    l.dims[2] = r->bytes / slice;
+  return l;
+}
+
+static const gemma4_tensor_ref *find(const binder *b, const char *name) {
   gemma4_tensor_ref key = {.name = name};
-  const gemma4_tensor_ref *r =
-      bsearch(&key, refs, count, sizeof *refs, cmp_ref);
+  return bsearch(&key, b->refs, b->count, sizeof *b->refs, cmp_ref);
+}
+
+// format, when given, is what config.json says of the matrix the tensor
+// belongs to.
+static int bind(binder *b, const char *module, const char *leaf, layout want,
+                const qd_affine *format, uint32_t *out) {
+  char name[224], got_text[96], want_text[96], note[96] = "";
+  snprintf(name, sizeof name, "%s%s", module, leaf);
+  const gemma4_tensor_ref *r = find(b, name);
   if (!r)
-    return fail(error, err_size, "missing Gemma tensor: %s", name);
-  if (r->rank != rank || r->rows != rows || r->cols != cols ||
-      r->bytes != expected_bytes || r->dtype != type ||
-      (check_align && r->remainder))
-    return fail(error, err_size, "incorrect Gemma tensor layout: %s", name);
+    return fail(b->error, b->error_size, "missing Gemma tensor: %s", name);
+  layout got = ref_layout(r);
+  uint64_t bytes = type_bytes(want.dtype);
+  for (uint32_t i = 0; i < want.rank; i++)
+    bytes *= want.dims[i];
+  if (r->rank != want.rank || r->dtype != want.dtype || r->bytes != bytes ||
+      got.dims[0] != want.dims[0] ||
+      (want.rank > 1 && got.dims[1] != want.dims[1])) {
+    if (format)
+      snprintf(note, sizeof note,
+               " (config.json: %u-bit codes in groups of %u)", format->bits,
+               format->group);
+    return fail(b->error, b->error_size, "%s is %s; expected %s%s", name,
+                layout_text(got_text, &got), layout_text(want_text, &want),
+                note);
+  }
+  if (b->bound && r->remainder)
+    return fail(b->error, b->error_size, "%s is not aligned", name);
+  b->used[r - b->refs] = 1;
   if (out)
     *out = r->handle;
   return 0;
 }
 
-static int bind_mat2d(const gemma4_tensor_ref *refs, uint32_t count,
-                      const char *prefix, const char *role, uint32_t k,
-                      uint32_t n, uint32_t bits, uint32_t group,
-                      int check_align, q35_matrix *m, char *error,
-                      size_t err_size) {
-  uint32_t packed_k = (k * bits) / 32u;
-  uint32_t groups_k = k / group;
-  m->bits = bits;
-  m->group = group;
-  return find_tensor(refs, count, prefix, role, ".weight", 2, n, packed_k,
-                     (uint64_t)n * packed_k * 4u, QD_TYPE_U32, check_align,
-                     &m->weight, error, err_size) ||
-         find_tensor(refs, count, prefix, role, ".scales", 2, n, groups_k,
-                     (uint64_t)n * groups_k * 2u, QD_TYPE_BF16, check_align,
-                     &m->scales, error, err_size) ||
-         find_tensor(refs, count, prefix, role, ".biases", 2, n, groups_k,
-                     (uint64_t)n * groups_k * 2u, QD_TYPE_BF16, check_align,
-                     &m->biases, error, err_size);
+static int bind_vector(binder *b, const char *prefix, const char *name,
+                       uint32_t count, uint32_t *out) {
+  char module[160];
+  snprintf(module, sizeof module, "%s%s", prefix, name);
+  return bind(b, module, "", (layout){1, QD_TYPE_BF16, {count}}, NULL, out);
 }
 
-static int bind_mat3d(const gemma4_tensor_ref *refs, uint32_t count,
-                      const char *prefix, const char *role, uint32_t e,
-                      uint32_t k, uint32_t n, uint32_t bits, uint32_t group,
-                      int check_align, q35_matrix *m, char *error,
-                      size_t err_size) {
-  uint32_t packed_k = (k * bits) / 32u;
-  uint32_t groups_k = k / group;
-  m->bits = bits;
-  m->group = group;
-  return find_tensor(refs, count, prefix, role, ".weight", 3, e, n,
-                     (uint64_t)e * n * packed_k * 4u, QD_TYPE_U32, check_align,
-                     &m->weight, error, err_size) ||
-         find_tensor(refs, count, prefix, role, ".scales", 3, e, n,
-                     (uint64_t)e * n * groups_k * 2u, QD_TYPE_BF16, check_align,
-                     &m->scales, error, err_size) ||
-         find_tensor(refs, count, prefix, role, ".biases", 3, e, n,
-                     (uint64_t)e * n * groups_k * 2u, QD_TYPE_BF16, check_align,
-                     &m->biases, error, err_size);
+// The three tensors of an n x k matrix, or of one per expert.
+static int bind_matrix(binder *b, const char *module, uint32_t experts,
+                       uint32_t k, uint32_t n, qd_affine f, q35_matrix *m) {
+  uint64_t words = qd_affine_words(f, k), groups = qd_affine_groups(f, k);
+#define LAYOUT(TYPE, COLUMNS)                                                  \
+  (experts ? (layout){3, TYPE, {experts, n, COLUMNS}}                          \
+           : (layout){2, TYPE, {n, COLUMNS}})
+  m->bits = f.bits;
+  m->group = f.group;
+  return bind(b, module, ".weight", LAYOUT(QD_TYPE_U32, words), &f,
+              &m->weight) ||
+         bind(b, module, ".scales", LAYOUT(QD_TYPE_BF16, groups), &f,
+              &m->scales) ||
+         bind(b, module, ".biases", LAYOUT(QD_TYPE_BF16, groups), &f,
+              &m->biases);
+#undef LAYOUT
+}
+
+static int bind_moe(binder *b, const gemma4_config *c, const char *prefix,
+                    const qd_affine *formats, gemma4_moe_layer *l) {
+  uint32_t H = c->hidden, E = c->num_experts, MF = c->moe_ff;
+  char module[160], scales[192];
+  const struct {
+    int which;
+    q35_matrix *m;
+    uint32_t k, n;
+  } experts[] = {{GEMMA4_EXPERT_GATE, &l->gate, H, MF},
+                 {GEMMA4_EXPERT_UP, &l->up, H, MF},
+                 {GEMMA4_EXPERT_DOWN, &l->down, MF, H}};
+  for (size_t i = 0; i < sizeof experts / sizeof *experts; i++) {
+    snprintf(module, sizeof module, "%s%s", prefix,
+             matrix_names[experts[i].which]);
+    if (bind_matrix(b, module, E, experts[i].k, experts[i].n,
+                    formats[experts[i].which], experts[i].m))
+      return -1;
+  }
+  snprintf(module, sizeof module, "%s%s", prefix, matrix_names[GEMMA4_ROUTER]);
+  snprintf(scales, sizeof scales, "%s.scales", module);
+  if (find(b, scales) && formats[GEMMA4_ROUTER].bits) {
+    if (bind_matrix(b, module, 0, H, E, formats[GEMMA4_ROUTER],
+                    &l->router_proj))
+      return -1;
+  } else {
+    // As MLX does, take a router without scales as unquantized.
+    l->router_proj = (q35_matrix){0};
+    if (bind(b, module, ".weight", (layout){2, QD_TYPE_BF16, {E, H}}, NULL,
+             &l->router_proj.weight))
+      return -1;
+  }
+  return bind_vector(b, prefix, "router.scale", H, &l->router_scale) ||
+         bind_vector(b, prefix, "router.per_expert_scale", E,
+                     &l->per_expert_scale) ||
+         bind_vector(b, prefix, "pre_feedforward_layernorm_2.weight", H,
+                     &l->pre_ff2) ||
+         bind_vector(b, prefix, "post_feedforward_layernorm_1.weight", H,
+                     &l->post_ff1) ||
+         bind_vector(b, prefix, "post_feedforward_layernorm_2.weight", H,
+                     &l->post_ff2);
+}
+
+static int bind_layer(binder *b, const gemma4_config *c, uint32_t i,
+                      gemma4_layer *l) {
+  int is_full = c->layer_is_full[i];
+  uint32_t H = c->hidden, FF = c->ff,
+           d = is_full ? c->global_head_dim : c->head_dim,
+           q = c->heads * d,
+           kv = d * (is_full ? c->global_kv_heads : c->kv_heads);
+  char prefix[96], module[160];
+  snprintf(prefix, sizeof prefix, "language_model.model.layers.%u.", i);
+  const struct {
+    q35_matrix *m;
+    uint32_t k, n;
+  } dense[] = {
+      [GEMMA4_Q] = {&l->q, H, q},       [GEMMA4_K] = {&l->k, H, kv},
+      [GEMMA4_V] = {&l->v, H, kv},      [GEMMA4_O] = {&l->o, q, H},
+      [GEMMA4_GATE] = {&l->gate, H, FF}, [GEMMA4_UP] = {&l->up, H, FF},
+      [GEMMA4_DOWN] = {&l->down, FF, H},
+  };
+  for (int m = 0; m < GEMMA4_ROUTER; m++) {
+    if (m == GEMMA4_V && is_full)
+      continue;
+    snprintf(module, sizeof module, "%s%s", prefix, matrix_names[m]);
+    if (bind_matrix(b, module, 0, dense[m].k, dense[m].n, c->formats[i][m],
+                    dense[m].m))
+      return -1;
+  }
+  if (bind_vector(b, prefix, "input_layernorm.weight", H, &l->input) ||
+      bind_vector(b, prefix, "post_attention_layernorm.weight", H, &l->post) ||
+      bind_vector(b, prefix, "pre_feedforward_layernorm.weight", H,
+                  &l->pre_ff) ||
+      bind_vector(b, prefix, "post_feedforward_layernorm.weight", H,
+                  &l->post_ff) ||
+      bind_vector(b, prefix, "self_attn.q_norm.weight", d, &l->qn) ||
+      bind_vector(b, prefix, "self_attn.k_norm.weight", d, &l->kn) ||
+      bind_vector(b, prefix, "layer_scalar", 1, &l->scalar))
+    return -1;
+  return c->enable_moe ? bind_moe(b, c, prefix, c->formats[i], &l->moe) : 0;
 }
 
 int gemma4_bind_refs(const gemma4_config *c, const gemma4_tensor_ref *in_refs,
-                     uint32_t n, int check_bound, gemma4_roles *out,
-                     char *error, size_t error_size) {
-  if (check_bound && n != gemma4_expected_tensor_count(c))
-    return fail(error, error_size,
-                "unexpected Gemma text tensor count (%u, expected %u)", n,
-                gemma4_expected_tensor_count(c));
-
+                     uint32_t n, int bound, gemma4_roles *out, char *error,
+                     size_t error_size) {
   gemma4_tensor_ref *refs = malloc((size_t)(n ? n : 1u) * sizeof *refs);
-  if (!refs)
-    return fail(error, error_size, "out of memory");
+  uint8_t *used = calloc(n ? n : 1u, 1);
+  gemma4_roles *roles = calloc(1, sizeof *roles);
+  int rc = -1;
+  if (!refs || !used || !roles) {
+    fail(error, error_size, "out of memory");
+    goto done;
+  }
   if (n)
     memcpy(refs, in_refs, (size_t)n * sizeof *refs);
   qsort(refs, n, sizeof *refs, cmp_ref);
-
-  gemma4_roles tmp = {0};
-  gemma4_roles *dst = out ? out : &tmp;
-  int ca = check_bound;
-  const char *base = "language_model.model.";
-  uint32_t H = c->hidden, FF = c->ff, V = c->vocab, HEADS = c->heads;
-
-  int rc = bind_mat2d(refs, n, base, "embed_tokens", H, V, c->bits, c->group,
-                      ca, &dst->table, error, error_size) ||
-           find_tensor(refs, n, base, "norm.weight", "", 1, H, 0,
-                       (uint64_t)H * 2u, QD_TYPE_BF16, ca, &dst->norm, error,
-                       error_size);
-
-  for (uint32_t i = 0; !rc && i < c->layers; i++) {
-    gemma4_layer *l = dst->layers + i;
-    int is_full = c->layer_is_full[i];
-    uint32_t d = is_full ? c->global_head_dim : c->head_dim;
-    uint32_t kvh = is_full ? c->global_kv_heads : c->kv_heads;
-    uint32_t kv = d * kvh;
-    char p[96];
-    snprintf(p, sizeof p, "%slayers.%u.", base, i);
-
-#define M2(field, name, k, rows, bits, grp)                                    \
-  bind_mat2d(refs, n, p, name, k, rows, bits, grp, ca, &l->field, error,       \
-             error_size)
-#define V1(field, name, len)                                                   \
-  find_tensor(refs, n, p, name, "", 1, len, 0, (uint64_t)(len) * 2u,           \
-              QD_TYPE_BF16, ca, &l->field, error, error_size)
-    rc = M2(q, "self_attn.q_proj", H, HEADS * d, c->bits, c->group) ||
-         M2(k, "self_attn.k_proj", H, kv, c->bits, c->group) ||
-         (!is_full && M2(v, "self_attn.v_proj", H, kv, c->bits, c->group)) ||
-         M2(o, "self_attn.o_proj", HEADS * d, H, c->bits, c->group) ||
-         M2(gate, "mlp.gate_proj", H, FF, c->bits, c->group) ||
-         M2(up, "mlp.up_proj", H, FF, c->bits, c->group) ||
-         M2(down, "mlp.down_proj", FF, H, c->bits, c->group) ||
-         V1(input, "input_layernorm.weight", H) ||
-         V1(post, "post_attention_layernorm.weight", H) ||
-         V1(pre_ff, "pre_feedforward_layernorm.weight", H) ||
-         V1(post_ff, "post_feedforward_layernorm.weight", H) ||
-         V1(qn, "self_attn.q_norm.weight", d) ||
-         V1(kn, "self_attn.k_norm.weight", d) ||
-         V1(scalar, "layer_scalar", 1);
-
-    if (!rc && c->enable_moe) {
-      gemma4_moe_layer *ml = &l->moe;
-      uint32_t E = c->num_experts, MF = c->moe_ff;
-      rc = bind_mat2d(refs, n, p, "router.proj", H, E, c->router_bits,
-                      c->router_group, ca, &ml->router_proj, error,
-                      error_size) ||
-           find_tensor(refs, n, p, "router.scale", "", 1, H, 0,
-                       (uint64_t)H * 2u, QD_TYPE_BF16, ca, &ml->router_scale,
-                       error, error_size) ||
-           find_tensor(refs, n, p, "router.per_expert_scale", "", 1, E, 0,
-                       (uint64_t)E * 2u, QD_TYPE_BF16, ca,
-                       &ml->per_expert_scale, error, error_size) ||
-           find_tensor(refs, n, p, "pre_feedforward_layernorm_2.weight", "", 1,
-                       H, 0, (uint64_t)H * 2u, QD_TYPE_BF16, ca, &ml->pre_ff2,
-                       error, error_size) ||
-           find_tensor(refs, n, p, "post_feedforward_layernorm_1.weight", "", 1,
-                       H, 0, (uint64_t)H * 2u, QD_TYPE_BF16, ca, &ml->post_ff1,
-                       error, error_size) ||
-           find_tensor(refs, n, p, "post_feedforward_layernorm_2.weight", "", 1,
-                       H, 0, (uint64_t)H * 2u, QD_TYPE_BF16, ca, &ml->post_ff2,
-                       error, error_size) ||
-           bind_mat3d(refs, n, p, "experts.switch_glu.gate_proj", E, H, MF,
-                      c->bits, c->group, ca, &ml->gate, error, error_size) ||
-           bind_mat3d(refs, n, p, "experts.switch_glu.up_proj", E, H, MF,
-                      c->bits, c->group, ca, &ml->up, error, error_size) ||
-           bind_mat3d(refs, n, p, "experts.switch_glu.down_proj", E, MF, H,
-                      c->bits, c->group, ca, &ml->down, error, error_size);
-    }
-#undef V1
-#undef M2
-  }
+  binder b = {refs, used, n, bound, error, error_size};
+  rc = bind_matrix(&b, "language_model.model.embed_tokens", 0, c->hidden,
+                   c->vocab, c->embed, &roles->table) ||
+       bind_vector(&b, "language_model.model.", "norm.weight", c->hidden,
+                   &roles->norm);
+  for (uint32_t i = 0; !rc && i < c->layers; i++)
+    rc = bind_layer(&b, c, i, roles->layers + i);
+  for (uint32_t i = 0; !rc && i < n; i++)
+    if (!used[i])
+      rc = fail(error, error_size, "unexpected Gemma text tensor: %s",
+                refs[i].name);
+  if (!rc && out)
+    *out = *roles;
+done:
   free(refs);
-  return rc;
+  free(used);
+  free(roles);
+  return rc ? -1 : 0;
+}
+
+int gemma4_loads(const char *name) {
+  static const char draft[] = "language_model.mtp.";
+  return strncmp(name, draft, sizeof draft - 1) != 0;
 }
 
 int gemma4_validate_checkpoint(const gemma4_config *c, const qd_checkpoint *ck,
                                char *error, size_t error_size) {
-  uint32_t n = qd_checkpoint_count(ck);
-  gemma4_tensor_ref *refs = malloc((size_t)(n ? n : 1u) * sizeof *refs);
+  uint32_t total = qd_checkpoint_count(ck), n = 0;
+  gemma4_tensor_ref *refs = malloc((size_t)(total ? total : 1u) * sizeof *refs);
   if (!refs)
     return fail(error, error_size, "out of memory");
-  for (uint32_t i = 0; i < n; i++) {
+  for (uint32_t i = 0; i < total; i++) {
     const qd_tensor *t = qd_checkpoint_tensor(ck, i);
-    refs[i] = (gemma4_tensor_ref){t->name, t->rows, t->columns, t->bytes,
-                                  t->rank, 0,       0,          t->dtype};
+    if (t->component == QD_BACKBONE && gemma4_loads(t->name))
+      refs[n++] = (gemma4_tensor_ref){t->name, t->rows, t->columns, t->bytes,
+                                      t->rank, 0,       0,          t->dtype};
   }
   int rc = gemma4_bind_refs(c, refs, n, 0, NULL, error, error_size);
   free(refs);

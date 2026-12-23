@@ -22,8 +22,9 @@ static int fail(char *error, size_t size, const char *format, ...) {
   return -1;
 }
 
-// One engine per family, indexed by arch. A family without a row here is
-// recognised but reports that this build has no engine for it.
+// The engines of families that don't run on the shared decoder. A family
+// without either is recognised, but opening it reports that this build has no
+// engine for it. tests/manifest_lint_test.py checks that every family has one.
 static const qd_adapter_ops *const k_adapters[QD_ARCH_COUNT] = {
     [QD_ARCH_QWEN4] = &qd_qwen4_adapter_ops,
     [QD_ARCH_INKLING2] = &qd_inkling2_adapter_ops,
@@ -37,13 +38,11 @@ static const qd_adapter_ops *const k_adapters[QD_ARCH_COUNT] = {
     [QD_ARCH_LFM3] = &qd_lfm3_adapter_ops,
 };
 
-static_assert(QD_ARCH_COUNT == 9,
-              "a new family needs its engine row in k_adapters (or a comment "
-              "saying this build has none)");
-
 const qd_adapter_ops *qd_adapter_for_arch(qd_arch arch) {
-  return arch > QD_ARCH_UNKNOWN && arch < QD_ARCH_COUNT ? k_adapters[arch]
-                                                       : NULL;
+  const qd_model_family *f = qd_family(arch);
+  if (!f)
+    return NULL;
+  return f->engine == QD_ENGINE_DECODER ? &qd_decoder_adapter_ops : k_adapters[arch];
 }
 
 static const qd_adapter_ops *adapter_for(const char *directory, char *error,
@@ -149,6 +148,10 @@ const char *qd_engine_arch(const qd_engine *e) {
 const char *qd_engine_draft_mode(const qd_engine *e) {
   return e && e->impl && e->ops->draft_mode ? e->ops->draft_mode(e->impl)
                                             : "none";
+}
+
+const char *qd_engine_prefill(const qd_engine *e) {
+  return e && e->impl && e->ops->prefill ? e->ops->prefill(e->impl) : "bf16";
 }
 
 static int unsupported(qd_engine *e, const char *what) {

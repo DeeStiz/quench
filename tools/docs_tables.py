@@ -21,10 +21,9 @@ COMMITS = "https://github.com/DeeStiz/quench/commit/"
 INPUTS = {"IMAGE": "images", "AUDIO": "audio", "VIDEO": "video"}
 DRAFTS = {"MTP": "MTP", "DFLASH": "DFlash2", "DSPARK": "DSpark", "COPIES": "copied drafts"}
 KV = {"NVFP4": "NVFP4"}
-OTHER = {"REPETITION": "repetition penalty", "LOOP_DEPTH": "`--loop-depth`"}
-USUAL = {"CHAT": "chat", "TOOLS": "tools", "REUSE": "prefix reuse", "PARK": "parking"}
-# NemoChonk samples without setting this bit, so a table of it would be wrong.
-UNLISTED = {"SAMPLING"}
+OTHER = {"REPETITION": "repetition penalty", "LOOP_DEPTH": "`--loop-depth`",
+         "INT8_PREFILL": "[8-bit prompts](int8-prefill.md)"}
+USUAL = {"CHAT": "chat", "TOOLS": "tools", "SAMPLING": "sampling", "REUSE": "prefix reuse", "PARK": "parking"}
 
 # Speed table columns by list in speed.toml: field and heading.
 SPEED = {
@@ -61,7 +60,7 @@ def read_families():
     header = read("src/model_family.h")
     source = re.sub(r"//.*", "", read("src/model_family.c"))
     notes = tomllib.loads(read("docs/data/families.toml"))
-    unknown = set(re.findall(r"QD_CAP_(\w+) =", header)) - UNLISTED
+    unknown = set(re.findall(r"QD_CAP_(\w+) =", header))
     unknown -= {bit for bits in (INPUTS, DRAFTS, KV, OTHER, USUAL) for bit in bits}
     if unknown:
         raise SystemExit(f"tools/docs_tables.py has no wording for {sorted(unknown)}")
@@ -75,6 +74,7 @@ def read_families():
         types = re.findall(r'\{(?:NULL, )?"(\w+)"', row)
         caps = re.findall(r"QD_CAP_(\w+)", row)
         rows = re.findall(r"\.dflash_m(?:in|ax)_rows = (\d+)", row)
+        shared = "QD_ENGINE_DECODER" in row
         if name not in notes:
             raise SystemExit(f"docs/data/families.toml has no [{name}]")
         families.append({
@@ -82,8 +82,8 @@ def read_families():
             "arch": arch,
             "title": re.search(r'\.display_name = "(.+?)"', row)[1],
             "types": list(dict.fromkeys(types)),
-            "chat": f"src/chat_{chat[arch]}.c",
-            "plan": f"src/plan_{plan[arch]}.c",
+            "chat": f"src/chat_{'decoder' if shared else chat[arch]}.c",
+            "plan": f"src/plan_{'decoder' if shared else plan[arch]}.c",
             "inputs": ["text"] + [word for bit, word in INPUTS.items() if bit in caps],
             "drafts": [word for bit, word in DRAFTS.items() if bit in caps],
             "rows": "–".join(rows),

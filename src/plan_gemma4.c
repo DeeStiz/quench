@@ -16,7 +16,7 @@ static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
                    char *error, size_t size) {
   (void)o;
   qd_bind_bytes b;
-  if (qd_plan_bind_checkpoint(s->checkpoint, QD_BACKBONE, 1, &b)) {
+  if (qd_plan_bind_selected(s->checkpoint, QD_BACKBONE, gemma4_loads, &b)) {
     snprintf(error, size, "out of memory");
     return -1;
   }
@@ -100,10 +100,15 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
 
 static int validate(const char *directory, char *error, size_t size) {
   gemma4_config *c = calloc(1, sizeof *c);
-  int st = !c ? (snprintf(error, size, "out of memory"), -1)
-              : gemma4_parse_config(directory, c, error, size);
+  qd_checkpoint *ck = NULL;
+  if (!c)
+    snprintf(error, size, "out of memory");
+  int st = !c || gemma4_parse_config(directory, c, error, size) ||
+           !(ck = qd_checkpoint_open(directory, error, size)) ||
+           gemma4_validate_checkpoint(c, ck, error, size);
+  qd_checkpoint_close(ck);
   free(c);
-  return st;
+  return st ? -1 : 0;
 }
 
 const qd_family_planner qd_plan_gemma4 = {weights, runtime, validate};

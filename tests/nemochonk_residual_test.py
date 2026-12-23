@@ -95,13 +95,15 @@ GDims = struct("GDims", [(n, U32) for n in ("heads", "key_dim", "value_dim", "ho
                                              "conv", "dim")] + [("eps", ct.c_float)])
 GWeights = struct("GWeights", [(n, Matrix) for n in ("wq", "wk", "wv", "wo_gate", "w_decay",
                                                      "w_beta", "wo")] +
-                  [(n, U32) for n in ("conv_w", "a_log", "dt_bias", "o_norm")])
+                  [(n, U32) for n in ("conv_w", "a_log", "dt_bias", "o_norm", "wk_row", "wv_row",
+                                     "wo_gate_row", "w_beta_row")])
 GScratch = struct("GScratch", [(n, U32) for n in ("qkv", "ab", "z", "conv_out", "y", "normed")])
 GCache = struct("GCache", [(n, U32) for n in ("state", "conv", "state_ckpt", "conv_ckpt", "dummy")])
 ADims = struct("ADims", [(n, U32) for n in ("heads", "head_dim", "kv_heads", "index_heads",
                                             "index_dim", "topk", "dim")] + [("eps", ct.c_float)])
 AWeights = struct("AWeights", [(n, Matrix) for n in ("wq", "wk", "wv", "wo", "iq", "ik", "iw")] +
-                  [(n, U32) for n in ("q_norm_w", "q_norm_b", "k_norm_w", "k_norm_b")])
+                  [(n, U32) for n in ("q_norm_w", "q_norm_b", "k_norm_w", "k_norm_b",
+                                     "wk_row", "wv_row")])
 AScratch = struct("AScratch", [(n, U32) for n in ("q", "ik", "xn", "iq", "iw", "scores", "sel",
                                                   "attn")])
 ASizes = struct("ASizes", [(n, ct.c_uint64) for n in ("q", "ik", "xn", "iq", "iw", "scores", "sel",
@@ -113,7 +115,8 @@ MDims = struct("MDims", [(n, U32) for n in ("dim", "latent", "hidden", "shared_h
 MWeights = struct("MWeights", [("gate", Matrix), ("router_bias", U32), ("down", Matrix),
                                ("up", Matrix), ("shared_w1", Matrix), ("shared_w2", Matrix)] +
                   [(n, U32) for n in ("latent_norm", "sc_read", "ffn_read", "sc_norm", "ffn_norm",
-                                      "table", "codes", "scales")])
+                                      "table", "codes", "scales", "up_codes", "up_scales",
+                                      "down_codes", "down_scales")])
 M_SCRATCH = ("sc", "xf", "logits", "ids", "wts", "lat", "mid", "y", "normed", "routed", "sh_mid",
              "shared", "pos", "runs", "packed")
 MScratch = struct("MScratch", [(n, U32) for n in M_SCRATCH])

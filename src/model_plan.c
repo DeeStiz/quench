@@ -4,6 +4,7 @@
 
 #include "bind_layout.h"
 #include "engine.h"
+#include "int8_prefill.h"
 #include "provider_policy.h"
 #include "tuning.h"
 
@@ -27,10 +28,16 @@ static const qd_family_planner *const k_planners[QD_ARCH_COUNT] = {
     [QD_ARCH_MUSE_GLIMMER] = &qd_plan_muse_glimmer,
     [QD_ARCH_LFM3] = &qd_plan_lfm3,
 };
-static_assert(QD_ARCH_COUNT == 9, "a new family needs a planner row");
+
+static const qd_family_planner *planner_of(qd_arch arch) {
+  const qd_model_family *f = qd_family(arch);
+  if (!f)
+    return NULL;
+  return f->engine == QD_ENGINE_DECODER ? &qd_plan_decoder : k_planners[arch];
+}
 
 int qd_plan_has_arch(qd_arch arch) {
-  return (unsigned)arch < QD_ARCH_COUNT && k_planners[arch] != NULL;
+  return planner_of(arch) != NULL;
 }
 
 static int fail(char *error, size_t size, const char *format, ...) {
@@ -327,7 +334,7 @@ qd_plan_context *qd_plan_open(const char *directory, char *error, size_t size) {
     return NULL;
   }
   c->arch = arch;
-  c->planner = arch < QD_ARCH_COUNT ? k_planners[arch] : NULL;
+  c->planner = planner_of(arch);
   if (!c->planner) {
     const qd_model_family *f = qd_family(arch);
     fail(error, size, "%s: no memory planner for %s", directory, f ? f->display_name : "this family");
@@ -437,6 +444,8 @@ static int resolve(const qd_plan_context *c, const qd_plan_options *o, qd_plan_s
     return fail(error, size, "MTP and DFlash2 are exclusive");
   if (o->kv_nvfp4 == 1 && !(caps & QD_CAP_NVFP4))
     return fail(error, size, "%s requires --kv-cache bf16", name);
+  if (o->prefill == QD_PREFILL_INT8 && !(caps & QD_CAP_INT8_PREFILL))
+    return fail(error, size, "%s has no 8-bit prompt processing (use --prefill bf16)", name);
   const qd_plan_requant *q = &o->requant;
   if ((q->expert_bits || q->rest_bits || q->no_vision || q->no_mtp) &&
       c->arch != QD_ARCH_MISTRAL5)
@@ -454,6 +463,7 @@ static int resolve(const qd_plan_context *c, const qd_plan_options *o, qd_plan_s
       // tuned families, else BF16).
       .nvfp4 = o->kv_nvfp4 == 1 || (o->kv_nvfp4 < 0 && pol->supports_tuning && tune_default_nvfp4()),
       .batch_verify = pol->batch_verify,
+      .int8_prefill = o->hardware && qd_int8_prefill((qd_prefill)o->prefill, o->hardware, NULL, 0),
       .dspark = (caps & QD_CAP_DSPARK) && (depth > 0 || (pol->batch_verify && !o->no_dspark)),
       .dflash_dir = dflash ? o->dflash_dir : NULL,
       .prompt = o->prompt,

@@ -35,6 +35,7 @@ static json_t *describe_model(server *s, const model_slot *m, const qs_model_pla
   } features[] = {{QD_CAP_CHAT, "chat"},
                   {QD_CAP_SAMPLING, "sampling"},
                   {QD_CAP_REPETITION, "repetition_penalty"},
+                  {QD_CAP_INT8_PREFILL, "int8_prefill"},
                   {QD_CAP_REUSE, "prefix_reuse"},
                   {QD_CAP_PARK, "parking"},
                   {QD_CAP_NVFP4, "nvfp4"},
@@ -52,7 +53,7 @@ static json_t *describe_model(server *s, const model_slot *m, const qs_model_pla
       json_array_append_new(caps, json_string(features[j].key));
   ql_snapshot snap;
   ql_get_snapshot(&s->lanes, &snap);
-  char draft[64] = "";
+  char draft[64] = "", prefill[8] = "";
   const qd_model_family *family = qd_family(m->arch);
   int active = 0, dflash_cap = family ? family->dflash_max_rows : 0;
   pthread_mutex_lock(&s->meta_lock);
@@ -60,6 +61,7 @@ static json_t *describe_model(server *s, const model_slot *m, const qs_model_pla
       !strcmp(s->published_name, m->name)) {
     active = 1;
     snprintf(draft, sizeof draft, "%s", s->active_draft);
+    snprintf(prefill, sizeof prefill, "%s", s->active_prefill);
     if (s->active_dflash_cap)
       dflash_cap = s->active_dflash_cap;
   }
@@ -74,6 +76,8 @@ static json_t *describe_model(server *s, const model_slot *m, const qs_model_pla
                         json_integer(m->dflash_max_rows ? m->dflash_max_rows : dflash_cap));
   if (active && draft[0])
     json_object_set_new(meta, "draft_mode", json_string(draft));
+  if (active && prefill[0])
+    json_object_set_new(meta, "prefill", json_string(prefill));
   json_t *memory = plan ? qs_memory_json(plan, &s->hardware) : NULL;
   if (memory)
     json_object_set_new(meta, "memory", memory);

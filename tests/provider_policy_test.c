@@ -9,7 +9,7 @@ int main(void) {
   // 1. Every known family has its own row.
   const qd_arch arches[] = {QD_ARCH_QWEN4, QD_ARCH_INKLING2, QD_ARCH_NEMOTRON_H,
                             QD_ARCH_QWEN35, QD_ARCH_GEMMA4, QD_ARCH_MISTRAL5,
-                            QD_ARCH_MUSE_GLIMMER, QD_ARCH_LFM3};
+                            QD_ARCH_MUSE_GLIMMER, QD_ARCH_LFM3, QD_ARCH_QWEN3};
   for (size_t i = 0; i < sizeof arches / sizeof *arches; ++i) {
     const qd_provider_policy *by_arch = qd_provider_policy_for_arch(arches[i]);
     assert(!qd_provider_policy_missing(arches[i]));
@@ -17,7 +17,8 @@ int main(void) {
     assert(by_arch->display_name && by_arch->display_name[0]);
     assert(by_arch->media_label && by_arch->media_label[0]);
     assert(by_arch->default_chunk >= 1024);
-    assert(by_arch->default_capacity == 65536);
+    // The first Qwen3 models end at 40,960 positions.
+    assert(by_arch->default_capacity == (arches[i] == QD_ARCH_QWEN3 ? 32768 : 65536));
     // Every adapter reports progress and honours cancellation between
     // prefill chunks (qd_engine_request.prefill_progress).
     assert(by_arch->prefill_progress_sse);
@@ -88,7 +89,8 @@ int main(void) {
   // Live reuse plus host-RAM parking. Preserve reasoning across turns and
   // calls to tools.
   assert(qd_policy_has(m5, QD_CAP_REUSE | QD_CAP_PARK) &&
-         qd_policy_has(m5, QD_CAP_CHAT | QD_CAP_TOOLS) && m5->preserves_thinking_by_default &&
+         qd_policy_has(m5, QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING) &&
+         m5->preserves_thinking_by_default &&
          !m5->supports_reasoning_budget && !m5->accepts_truncate_thinking &&
          m5->supports_early_mark && m5->media_kind == QD_MEDIA_IMAGES &&
          !m5->supports_compact_tools);

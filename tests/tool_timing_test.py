@@ -122,6 +122,22 @@ class TimingTest(unittest.TestCase):
         self.assertEqual(series["fixed_token_generation", "omlx-mtp", "short", "first_id", "s"],
                          ([.4, .5], [True, False], ("pinned", "workload", "")))
 
+    def test_history_names_only_commits_in_this_history(self):
+        from benchmark_history import public_revisions
+
+        def row(backend, revision):
+            return ["utc", "run", "full_gate", backend, "case", "metric", "ms", 1, 2.0,
+                    True, revision, "workload", "lib", "report"]
+
+        table = [row("native", "old"), row("quench-mtp", "new"), row("native", ""),
+                 row("reference", "elsewhere"), row("omlx-mtp", "old")]
+        public = public_revisions([list(r) for r in table], {"new"}, {"old": "new"})
+        self.assertEqual([r[10] for r in public], ["new", "new", "", "elsewhere", "old"])
+        self.assertEqual([r[:10] + r[11:] for r in public], [r[:10] + r[11:] for r in table])
+        for renamed in ({}, {"old": "0" * 40}):
+            with self.assertRaisesRegex(SystemExit, "history: old. .*--commit-map"):
+                public_revisions([row("native", "old")], {"new"}, renamed)
+
     def measure(self, *events):
         body = {"stream": True}
         digest = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()

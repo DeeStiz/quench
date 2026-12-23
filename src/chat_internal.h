@@ -10,6 +10,7 @@
 // Diagnostics & JSON serialization
 int qc_fail(char *error, size_t size, const char *format, ...);
 int qc_dump_string(const char *s, size_t n, qc_buf *out);
+int qc_dump_real(double v, qc_buf *out); // as Python's repr(float), or NaN and Infinity
 typedef struct {
   const char *key;
   size_t len;
@@ -84,6 +85,9 @@ struct qc_parser {
 
 uint32_t qc_special_id(const qt_tokenizer *t, const char *name);
 void qc_parser_flush(qc_parser *p, int all);
+// Makes the buffered tool call valid UTF-8 and hands it to the family's
+// read_call. Returns 0, or -1 for a malformed call. Always call this one.
+int qc_read_call(qc_parser *p);
 int qc_parser_push_default(qc_parser *p, uint32_t id);
 void qc_parser_init_xml(qc_parser *p, const qt_tokenizer *t, int in_reasoning,
                         const char *eos_token);
@@ -98,6 +102,9 @@ const char *qc_str_find(const char *s, size_t n, const char *word);
 // Per-provider chat protocol vtable
 struct qc_chat_ops {
   int format;
+  // Reads what the family needs from the checkpoint, or says why it can't.
+  // NULL when it needs nothing.
+  int (*prepare)(const qt_tokenizer *t, char *error, size_t error_size);
   int (*effort)(int enable_thinking, const char *effort, int *out, char *error,
                 size_t error_size);
   uint32_t (*stop_ids)(const qt_tokenizer *t, uint32_t stops[3]);
@@ -118,6 +125,7 @@ extern const qc_chat_ops qc_gemma4_chat_ops;
 extern const qc_chat_ops qc_mistral5_chat_ops;
 extern const qc_chat_ops qc_muse_glimmer_chat_ops;
 extern const qc_chat_ops qc_lfm3_chat_ops;
+extern const qc_chat_ops qc_qwen3_chat_ops;
 // The protocol registered for a tokenizer format (qd_arch), or NULL.
 const qc_chat_ops *qc_chat_ops_for_format(int format);
 

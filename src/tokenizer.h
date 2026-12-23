@@ -35,6 +35,13 @@ typedef struct qt_tokenizer qt_tokenizer;
 // allow_special).
 qt_tokenizer *qt_open(const char *directory, char *error, size_t error_size);
 void qt_free(qt_tokenizer *t);
+const char *qt_directory(const qt_tokenizer *t); // as given to qt_open()
+// What the chat layer derives from the directory. qt_free() releases it.
+typedef struct {
+  void *value;
+  void (*free)(void *value);
+} qt_extra;
+qt_extra *qt_chat_extra(const qt_tokenizer *t);
 uint32_t qt_vocab(const qt_tokenizer *t);
 // QT_FORMAT_* (a qd_arch value).
 int qt_format(const qt_tokenizer *t);
@@ -45,6 +52,11 @@ uint32_t qt_quirks(const qt_tokenizer *t);
 // ordinary text (disallowed_special=()). Returns 0, or -1 out of memory.
 int qt_encode(const qt_tokenizer *t, const char *text, size_t len,
               int allow_special, qt_ids *out);
+// The same for a rendered prompt, where from_data is 1 for each byte that came
+// from a message or a tool. Special tokens are recognized only in the bytes
+// that didn't.
+int qt_encode_marked(const qt_tokenizer *t, const char *text,
+                     const uint8_t *from_data, size_t len, qt_ids *out);
 // The bytes of one ID (a special token's name), or NULL outside the vocabulary.
 const uint8_t *qt_bytes(const qt_tokenizer *t, uint32_t id, size_t *len);
 // Whether this text starts with an added token (for escaping user data).

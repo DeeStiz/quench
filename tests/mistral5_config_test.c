@@ -507,7 +507,7 @@ static int check_converted(const char *dir, char *error, size_t size, m5_manifes
   if (!k)
     return -1;
   m5_converted v;
-  int st = m5_converted_load(dir, &c, &v, error, size);
+  int st = m5_converted_load(dir, &c, k, &v, error, size);
   if (!st) {
     st = m5_check_converted(&c, &v, k, m, error, size);
     m5_converted_free(&v);

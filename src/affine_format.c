@@ -3,6 +3,7 @@
 #include "checkpoint.h"
 
 #include <jansson.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -53,12 +54,16 @@ int qd_affine_parse(const json_t *quantization, const char *module,
 }
 
 // stages.metal, ple.metal and staged.metal hold the 4 and 8-bit kernels with
-// BF16 tables. affine_rows.metal adds the other row kernels.
+// BF16 tables. affine_rows.metal adds the other row kernels and the embedding.
 #define KERNELS(BITS, TABLE)                                                    \
   {"affine_vector_rows_q" BITS "_r4" TABLE, "affine_vector_n_2_q" BITS "_r2" TABLE, \
    "affine_vector_three_q" BITS "_r2" TABLE, "affine_vector_four_q" BITS "_r2" TABLE, \
    "affine_vector_n_5_q" BITS "_r2" TABLE, "affine_short_nax_fast_q" BITS TABLE, \
    "affine_staged_rows_q" BITS TABLE, "affine_staged_rows_q" BITS "_swiglu" TABLE}
+// Six to eight rows, for qd_affine_rows.
+#define MORE_ROWS(BITS, TABLE)                                                  \
+  {"affine_vector_n_6_q" BITS "_r2" TABLE, "affine_vector_n_7_q" BITS "_r2" TABLE, \
+   "affine_vector_n_8_q" BITS "_r2" TABLE}
 #define FORMATS                                                                 \
   FORMAT(0, "4", "") FORMAT(1, "5", "") FORMAT(2, "6", "") FORMAT(3, "8", "")    \
   FORMAT(4, "4", "_f16") FORMAT(5, "5", "_f16") FORMAT(6, "6", "_f16")          \
@@ -66,6 +71,11 @@ int qd_affine_parse(const json_t *quantization, const char *module,
 
 static const char *const k_kernels[][QD_AFFINE_KERNELS] = {
 #define FORMAT(I, BITS, TABLE) [I] = KERNELS(BITS, TABLE),
+    FORMATS
+#undef FORMAT
+};
+static const char *const k_more_rows[][8 - QD_AFFINE_ROWS] = {
+#define FORMAT(I, BITS, TABLE) [I] = MORE_ROWS(BITS, TABLE),
     FORMATS
 #undef FORMAT
 };
@@ -81,11 +91,15 @@ static const qd_signature k_signatures[] = {
   LINEAR("affine_vector_three_q" BITS "_r2" TABLE)                              \
   LINEAR("affine_vector_four_q" BITS "_r2" TABLE)                               \
   LINEAR("affine_vector_n_5_q" BITS "_r2" TABLE)                                \
+  LINEAR("affine_vector_n_6_q" BITS "_r2" TABLE)                                \
+  LINEAR("affine_vector_n_7_q" BITS "_r2" TABLE)                                \
+  LINEAR("affine_vector_n_8_q" BITS "_r2" TABLE)                                \
   LINEAR("affine_short_nax_fast_q" BITS TABLE)                                  \
   LINEAR("affine_staged_rows_q" BITS TABLE)                                     \
   SWIGLU("affine_staged_rows_q" BITS "_swiglu" TABLE)
     FORMATS
 #undef FORMAT
+    LINEAR("affine_embed")
 };
 
 int qd_affine_register(void) {
@@ -93,12 +107,18 @@ int qd_affine_register(void) {
                                 (uint32_t)(sizeof k_signatures / sizeof *k_signatures));
 }
 
-const char *const *qd_affine_kernels(qd_affine f) {
-  static const uint8_t slot[9] = {[4] = 1, [5] = 2, [6] = 3, [8] = 4};
-  if (f.group != 64u || f.bits > 8u || !slot[f.bits] ||
+// Row of the tables above, or -1.
+static int slot(qd_affine f) {
+  static const int8_t widths[9] = {[4] = 1, [5] = 2, [6] = 3, [8] = 4};
+  if (f.group != 64u || f.bits > 8u || !widths[f.bits] ||
       (f.table != QD_TYPE_BF16 && f.table != QD_TYPE_F16))
-    return NULL;
-  return k_kernels[slot[f.bits] - 1u + (f.table == QD_TYPE_F16 ? 4u : 0u)];
+    return -1;
+  return widths[f.bits] - 1 + (f.table == QD_TYPE_F16 ? 4 : 0);
+}
+
+const char *const *qd_affine_kernels(qd_affine f) {
+  int at = slot(f);
+  return at < 0 ? NULL : k_kernels[at];
 }
 
 static uint32_t tiles(uint32_t n, uint32_t size) { return (n + size - 1u) / size; }
@@ -115,36 +135,84 @@ static void set(qd_op *op, const char *kernel, uint8_t count, const uint32_t par
 }
 
 // Codes and weights are indexed in 32 bits.
-static const char *const *kernels_for(qd_affine f, uint32_t k, uint32_t n, uint32_t m) {
-  if (!k || k % 512u || !n || n % 64u || !m || (uint64_t)k * n > UINT32_MAX)
-    return NULL;
-  return qd_affine_kernels(f);
+static int fits(uint32_t k, uint32_t n, uint32_t m) {
+  return k && k % 64u == 0 && n && n % 64u == 0 && m && (uint64_t)k * n <= UINT32_MAX;
+}
+
+int qd_affine_rows(qd_affine f, uint32_t k, uint32_t n, uint32_t m, qd_op *op) {
+  int at = slot(f);
+  if (at < 0 || !fits(k, n, m) || m > 8u)
+    return -1;
+  // Four output channels a SIMD group and four groups for one row, two and
+  // two for more.
+  uint32_t channels = m == 1u ? 16u : 4u;
+  set(op, m <= QD_AFFINE_ROWS ? k_kernels[at][m - 1u] : k_more_rows[at][m - 1u - QD_AFFINE_ROWS],
+      5, (uint32_t[6]){k, n, f.bits, f.group}, n / channels, 1u, m == 1u ? 128u : 64u);
+  return 0;
 }
 
 int qd_affine_project(qd_affine f, uint32_t k, uint32_t n, uint32_t m, qd_op *op) {
-  const char *const *names = kernels_for(f, k, n, m);
-  if (!names)
+  const char *const *names = qd_affine_kernels(f);
+  if (!names || !fits(k, n, m))
     return -1;
-  if (m <= QD_AFFINE_ROWS) {
-    // Four output channels a SIMD group and four groups for one row, two and
-    // two for more.
-    uint32_t channels = m == 1u ? 16u : 4u;
-    set(op, names[m - 1u], 5, (uint32_t[6]){k, n, f.bits, f.group}, n / channels, 1u,
-        m == 1u ? 128u : 64u);
-  } else if (m <= 16u) {
+  if (m <= QD_AFFINE_ROWS)
+    return qd_affine_rows(f, k, n, m, op);
+  if (m <= 16u)
     set(op, names[QD_AFFINE_TILE], 5, (uint32_t[6]){k, n, f.bits, f.group, m}, n / 32u, 1u, 256u);
-  } else {
+  else
     set(op, names[QD_AFFINE_STAGED], 5, (uint32_t[6]){k, n, m, f.group, n, 0u}, n / 64u,
         tiles(m, 64u), 128u);
-  }
   return 0;
 }
 
 int qd_affine_swiglu(qd_affine f, uint32_t k, uint32_t n, uint32_t m, qd_op *op) {
-  const char *const *names = kernels_for(f, k, n, m);
-  if (!names)
+  const char *const *names = qd_affine_kernels(f);
+  if (!names || !fits(k, n, m))
     return -1;
   set(op, names[QD_AFFINE_SWIGLU], 8, (uint32_t[6]){k, n, m, f.group, n, 0u}, n / 64u,
       tiles(m, 64u), 128u);
   return 0;
+}
+
+int qd_affine_embed(qd_affine f, uint32_t k, uint32_t m, float eps, qd_op *op) {
+  if (slot(f) < 0 || !fits(k, 64u, m))
+    return -1;
+  uint32_t eps_bits;
+  memcpy(&eps_bits, &eps, sizeof eps_bits);
+  set(op, "affine_embed", 5,
+      (uint32_t[6]){k, m, eps_bits, f.bits, f.group, f.table == QD_TYPE_F16}, 1u, m, 256u);
+  return 0;
+}
+
+static float from_bf16(uint32_t v) {
+  float out;
+  v <<= 16;
+  memcpy(&out, &v, sizeof out);
+  return out;
+}
+
+// To the nearest BF16, ties to even.
+static float round_bf16(float v) {
+  uint32_t u;
+  memcpy(&u, &v, sizeof u);
+  return from_bf16((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+
+void qd_affine_weights(qd_affine f, const uint32_t *codes, const uint16_t *scales,
+                       const uint16_t *biases, size_t count, float *out) {
+  uint32_t mask = (1u << f.bits) - 1u;
+  for (size_t at = 0; at < count; at += 32) {
+    // 32 codes fill f.bits words and share a scale and a bias.
+    const uint32_t *words = codes + at / 32 * f.bits;
+    float scale = from_bf16(scales[at / f.group]), bias = from_bf16(biases[at / f.group]);
+    float q[32];
+    for (uint32_t i = 0; i < 32; ++i) {
+      uint32_t bit = i * f.bits, shift = bit % 32, code = words[bit / 32] >> shift;
+      if (shift + f.bits > 32u)
+        code |= words[bit / 32 + 1] << (32u - shift);
+      q[i] = (float)(code & mask);
+    }
+    for (uint32_t i = 0; i < 32; ++i)
+      out[at + i] = round_bf16(fmaf(q[i], scale, bias));
+  }
 }

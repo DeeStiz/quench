@@ -53,8 +53,6 @@ static const qd_model_family k_families[] = {
                         QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_NVFP4 |
                         QD_CAP_COPIES | QD_CAP_MTP | QD_CAP_DFLASH |
                         QD_CAP_IMAGE,
-        // For tokenizer.json exports (mlx-lm); tiktoken.model needs none.
-        .tokenizer_quirks = QD_TOK_TIKTOKEN,
         .dflash_min_rows = 3,
         .dflash_max_rows = 8,
     },
@@ -99,14 +97,16 @@ static const qd_model_family k_families[] = {
     },
     {
         // Mistral 5 hybrid (NemoChonk Nano 95B-A7B Preview): consolidated
-        // params.json, tekken tokenizer. The engine (src/nemochonk.c) runs
-        // converted checkpoints, text only and without MTP (docs/nemochonk.md),
-        // with live reuse and host-RAM parking.
+        // params.json or an oQ export's config.json, tekken tokenizer. The
+        // engine (src/nemochonk.c) runs converted checkpoints and oQ4e files,
+        // text only and without MTP (docs/nemochonk.md), with live reuse and
+        // host-RAM parking.
         .arch = QD_ARCH_MISTRAL5,
         .name = "mistral_large5",
         .display_name = "Mistral 5 NemoChonk",
         MATCHES({"mistral_large5", NULL}),
-        .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_COPIES,
+        .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING | QD_CAP_REUSE |
+                        QD_CAP_PARK | QD_CAP_COPIES,
         .tokenizer_quirks = QD_TOK_TEKKEN,
         .consolidated = 1,
     },
@@ -119,8 +119,8 @@ static const qd_model_family k_families[] = {
         MATCHES({"muse_glimmer", "muse_glimmer_text"},
                 {"muse_glimmer_text", QD_ABSENT}),
         .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING | QD_CAP_REPETITION |
-                        QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_DFLASH,
-        .tokenizer_quirks = QD_TOK_IGNORE_MERGES,
+                        QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_DFLASH |
+                        QD_CAP_INT8_PREFILL,
         .dflash_min_rows = 2,
         .dflash_max_rows = 16,
     },
@@ -136,7 +136,16 @@ static const qd_model_family k_families[] = {
                         QD_CAP_DFLASH | QD_CAP_IMAGE,
         .dflash_min_rows = 2,
         .dflash_max_rows = 16, // LFM3_VERIFY_ROWS
-        .tokenizer_quirks = QD_TOK_IGNORE_MERGES,
+    },
+    {
+        .arch = QD_ARCH_QWEN3,
+        .name = "qwen3",
+        .display_name = "Qwen3",
+        MATCHES({"qwen3", NULL}),
+        .architecture = "Qwen3ForCausalLM",
+        .engine = QD_ENGINE_DECODER,
+        .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING | QD_CAP_REPETITION |
+                        QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_COPIES,
     },
 };
 
@@ -182,6 +191,15 @@ static int field_matches(const char *want, const char *have) {
   return have && !strcmp(want, have);
 }
 
+static int names_class(const json_t *config, const char *want) {
+  const json_t *listed = json_object_get(config, "architectures"), *one;
+  size_t i;
+  json_array_foreach((json_t *)listed, i, one)
+    if (json_is_string(one) && !strcmp(json_string_value(one), want))
+      return 1;
+  return 0;
+}
+
 static void types_of(const json_t *config, const char **mt, const char **tmt) {
   json_t *tc = json_object_get(config, "text_config");
   *mt = json_string_value(json_object_get(config, "model_type"));
@@ -199,10 +217,11 @@ const qd_model_family *qd_family_match_config(const json_t *config) {
     return NULL;
   for (uint32_t i = 0; i < qd_family_count(); ++i) {
     const qd_model_family *f = &k_families[i];
-    for (uint32_t j = 0; !f->consolidated && j < f->match_count; ++j) {
+    for (uint32_t j = 0; j < f->match_count; ++j) {
       const qd_family_match *m = &f->matches[j];
       if (field_matches(m->model_type, mt) &&
-          field_matches(m->text_model_type, tmt))
+          field_matches(m->text_model_type, tmt) &&
+          (!f->architecture || names_class(config, f->architecture)))
         return f;
     }
   }

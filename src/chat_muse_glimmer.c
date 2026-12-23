@@ -919,7 +919,7 @@ static int mg_parser_push(qc_parser *p, uint32_t id) {
     if (p->state == QC_REASONING || p->state == QC_CONTENT)
       qc_parser_flush(p, 1);
     else if (p->state == QC_CALL)
-      mg_read_call(p);
+      qc_read_call(p);
     p->state = QC_INK_IDLE;
     return 1;
   }
@@ -927,7 +927,7 @@ static int mg_parser_push(qc_parser *p, uint32_t id) {
     if (p->state == QC_REASONING || p->state == QC_CONTENT)
       qc_parser_flush(p, 1);
     else if (p->state == QC_CALL)
-      mg_read_call(p);
+      qc_read_call(p);
     p->held.len = 0;
     if (p->held.data)
       p->held.data[0] = 0;

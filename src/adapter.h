@@ -47,6 +47,8 @@ typedef struct {
   double (*warm)(qd_adapter *a);
   const char *(*error)(const qd_adapter *a);
   const char *(*draft_mode)(const qd_adapter *a);
+  // "int8" when prompt batches multiply 8-bit inputs. Optional: "bf16".
+  const char *(*prefill)(const qd_adapter *a);
   // Optional (NULL when unsupported).
   int (*set_head)(qd_adapter *a, const qd_head_restriction *h);
   int (*set_taps)(qd_adapter *a, const uint32_t *layers, uint32_t count);
@@ -73,6 +75,7 @@ extern const qd_adapter_ops qd_gemma4_adapter_ops;
 extern const qd_adapter_ops qd_mistral5_adapter_ops;
 extern const qd_adapter_ops qd_muse_glimmer_adapter_ops;
 extern const qd_adapter_ops qd_lfm3_adapter_ops;
+extern const qd_adapter_ops qd_decoder_adapter_ops; // families marked QD_ENGINE_DECODER
 
 // The engine for a family, or NULL when this build has none.
 const qd_adapter_ops *qd_adapter_for_arch(qd_arch arch);

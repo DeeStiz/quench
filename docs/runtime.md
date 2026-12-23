@@ -14,7 +14,7 @@ What each family supports, as registered in [`src/model_family.c`](../src/model_
 
 <!-- begin families: written by tools/docs_tables.py from src/model_family.c and docs/data/families.toml -->
 
-Every family has chat, tools, prefix reuse and parking.
+Every family has chat, tools, sampling, prefix reuse and parking.
 
 | Family | `model_type` | Input | Drafting | KV cache | Also |
 | --- | --- | --- | --- | --- | --- |
@@ -24,8 +24,9 @@ Every family has chat, tools, prefix reuse and parking.
 | [Qwen3.5](server-api.md#qwen35-text-chat) | `qwen3_5`, `qwen3_5_text` | text, images | copied drafts | BF16, NVFP4 | repetition penalty, `--loop-depth` |
 | [Gemma 4](google-models.md) | `gemma4_unified`, `gemma4`, `gemma4_text` | text, images, audio, video | copied drafts | BF16 | repetition penalty |
 | [Mistral 5 NemoChonk](nemochonk.md) | `mistral_large5` | text | copied drafts | BF16 | — |
-| [Muse Glimmer 1.5](muse-glimmer.md) | `muse_glimmer`, `muse_glimmer_text` | text | DFlash2 (2–16 rows) | BF16 | repetition penalty |
+| [Muse Glimmer 1.5](muse-glimmer.md) | `muse_glimmer`, `muse_glimmer_text` | text | DFlash2 (2–16 rows) | BF16 | repetition penalty, [8-bit prompts](int8-prefill.md) |
 | [LFM3](lfm3.md) | `lfm3_vl` | text, images | DFlash2 (2–16 rows), copied drafts | BF16 | repetition penalty |
+| [Qwen3](runtime.md#shared-decoder) | `qwen3` | text | copied drafts | BF16 | repetition penalty |
 
 <!-- end families -->
 
@@ -39,12 +40,38 @@ Checkpoints we have run, and what differs from the family above:
 | Inkling-2 | `Inkling-2-Mini-MLX-4bit` | Greedy | Sampled or greedy | The DSpark sidecar is optional |
 | Nemotron-H | `NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit`, `Nemotron-Labs-Cascade-3-30B-A3B-MLX-4bit` | Greedy | Sampled or greedy (Cascade-3 template parity [#308](https://github.com/DeeStiz/quench/commit/2ec44fa4fef43aa5f1ef833d5a5ddf591b8521cc); live `enable_thinking: true` tool call verified) | Prompt snapshots; [copied drafts](copy-drafts.md#hybrid-recurrent-adapters) need BF16 KV |
 | [Qwen3.5](ace-music.md#synthetic-qwen35-parity-gates) | Plain `0.8B`/`4B` 4-bit, `Qwen3.8-27B-4bit`, [Sandflow Dust 9B](server-api.md#sandflow-dust-9b), [Sabi-Noema 1.5 LoopRes](sabi.md) | Greedy, ACE or Sabi LoopRes | Text including Sabi, [inline images](server-lanes.md#image-input) on plain checkpoints (`0.8B`/`4B`, `Qwen3.8-27B-4bit` after [#309](https://github.com/DeeStiz/quench/commit/646f1a2231fbf4f32d8e5983366d312810f75e9c)) and Dust 9B, function tools except on Dust, no ACE sidecars | BF16 and [packed MLX affine weights](server-api.md#qwen35-text-chat), restricted heads and hidden taps; [conversation reuse](server-api.md#qwen35-conversation-reuse), [copied drafts](copy-drafts.md#hybrid-recurrent-adapters) on text requests |
-| [Mistral 5 NemoChonk](nemochonk.md#engine) | Converted KS-33mg (`tools/nemochonk_convert.py`) | Greedy (converted checkpoint only) | [Sampled or greedy, reasoning always on](nemochonk.md#chat-server) | [Exact reuse at prompt checkpoint](nemochonk.md#prefix-reuse), [host-RAM parking](nemochonk.md#parking); [copied drafts](copy-drafts.md#hybrid-recurrent-adapters), no MTP. Logits gated against Quench's CPU oracle below 2,048 positions and 3,584–3,711 (sparse attention) |
-| [Gemma 4](google-models.md) | `gemma-4-12B-it-4bit`, `gemma-4-26b-a4b-it-4bit`; `gemma-4-31b-it-4bit` config/kernel-tested only | Greedy, optional copy drafts | Sampled or greedy, thinking, [Unified media (12B) or ViT inline images (26B-A4B / 31B)](google-models.md#media-inputs) | Local rings and GQA-grouped global/sliding decode, repetition-loop guard, 8-token copied drafts by default in the server |
+| [Mistral 5 NemoChonk](nemochonk.md#engine) | Converted KS-33mg (`tools/nemochonk_convert.py`), or `mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp` [as published](nemochonk.md#mlx-files) (needs 96 GB) | Greedy (converted checkpoint only) | [Sampled or greedy, reasoning always on](nemochonk.md#chat-server) | [Exact reuse at prompt checkpoint](nemochonk.md#prefix-reuse), [host-RAM parking](nemochonk.md#parking); [copied drafts](copy-drafts.md#hybrid-recurrent-adapters), no MTP. Logits gated against Quench's CPU oracle below 2,048 positions and 3,584–3,711 (sparse attention) |
+| [Gemma 4](google-models.md) | `gemma-4-12B-it-4bit`, `gemma-4-26b-a4b-it-4bit` and [MLX files with 4, 5, 6 or 8-bit weights or a mix](google-models.md#weight-formats); 31B config/kernel-tested only | Greedy, optional copy drafts | Sampled or greedy, thinking, [Unified media (12B) or ViT inline images (26B-A4B / 31B)](google-models.md#media-inputs) | Local rings and GQA-grouped global/sliding decode, repetition-loop guard, 8-token copied drafts by default in the server |
 | [Muse Glimmer 1.5](muse-glimmer.md) | `meta-models/Muse-Glimmer-1.5-30B-INT4`, `mlx-community/Muse-Glimmer-1.5-30B-oQ4e` | Greedy | Sampled or greedy, thinking (always on), ATEM tools; text only (vision unmapped) | Native `fractional_q4` gs=256 or [MLX affine](muse-glimmer.md#mlx-affine-checkpoints) 4, 5, 6 and 8-bit zero-copy weights, BF16 activations and BF16 KV with 2,048-position sliding windows, exact retries and [bounded parking](muse-glimmer.md#conversation-reuse). Optional [DFlash-2](muse-glimmer.md#native-dflash-2). [Sampled OpenCode comparisons](muse-glimmer-engines.md) |
 | [LFM3-VL](lfm3.md) | `LFM3-VL-2B-MLX-4bit`, `LFM3-VL-2B` | Greedy | Sampled or greedy, thinking, [inline images](server-lanes.md#image-input) | BF16 or MLX affine weights, 256-position windows and convolution rings, optional [DFlash2](lfm3.md#how-quench-runs-it) |
 
-*Not yet runnable (pure-C23 foundations only, unregistered in `src/model_family.c`):* GGUF v2/v3 header reader and `quench inspect` (`src/gguf.{h,c}`, [#303](https://github.com/DeeStiz/quench/commit/f0bc5abc6bf28246f91978c452594c221b7e64ad)), plus `qwen3`/`llama` dense-GQA config/manifest validator and Metal-free graph builder (`src/dense_gqa.{h,c}`, `src/dense_gqa_graph.{h,c}`, [#307](https://github.com/DeeStiz/quench/commit/e5f9a0d8f656ff1179320cf4238ade79f44db571)/[#310](https://github.com/DeeStiz/quench/commit/72657b92792119d8034f27f76acf266f7a38dc72)). See [roadmap-models.md](roadmap-models.md) for specs including mixed-bit `oQ4e`/`oQ3e`, `gpt_oss` 20B, Laya and DeepSeek-V4.1.
+*Not yet runnable (pure-C23 foundations only, unregistered in `src/model_family.c`):* GGUF v2/v3 header reader and `quench inspect` (`src/gguf.{h,c}`, [#303](https://github.com/DeeStiz/quench/commit/f0bc5abc6bf28246f91978c452594c221b7e64ad)). See [roadmap-models.md](roadmap-models.md) for specs including mixed-bit `oQ4e`/`oQ3e`, `gpt_oss` 20B, Laya and DeepSeek-V4.1.
+
+### Shared decoder
+
+Plain language models run on one engine. It reads the model's sizes and settings from `config.json`, so a new family of this kind needs a row in the registry and no engine, graph, planner or chat template of its own. [The plan](roadmap-models.md#shared-decoder-for-standard-language-models) lists the families it is meant for.
+
+| Family | `model_type` and class | Checkpoints |
+| --- | --- | --- |
+| Qwen3 | `qwen3`, `Qwen3ForCausalLM` | [`mlx-community/Qwen3-0.6B-4bit`](https://huggingface.co/mlx-community/Qwen3-0.6B-4bit), [compared with FP32](experiments.md#december-22-2026-qwen3-on-the-shared-decoder). Other dense Qwen3 sizes use the same code but have not been run |
+
+A DFlash2 or DSpark draft model also declares `model_type: qwen3`. It has another class, and Quench refuses it as a chat model.
+
+- **Attention.** Shared key and value heads of 128 values each, with or without an RMS norm on each query and key head. The cache is BF16 and covers the whole context.
+- **Positions.** Rotary embeddings in their plain form, with Llama 3's scaling, or with YaRN. The two scaled forms have only been tested on configs. The CPU works out a table of frequencies once.
+- **Weights.** BF16, or MLX affine with 4, 5, 6 or 8-bit codes in groups of 64. Each matrix may have its own width. Quantized weights are read where they are in the file, at any byte offset.
+- **Decoding.** Where every matrix is BF16, or 4 or 8-bit with BF16 scales, a step runs on [Qwen3.5's decode kernels](server-api.md#qwen35-decode-kernels), which do the norms and the residual inside the projections. Other files, and those whose tensors start at offsets not divisible by 8, take one kernel per operation. Copied drafts are checked in blocks of at most eight rows.
+- **Everything else is refused.** A setting that would change the output, a missing tensor or one that isn't used stops the model from opening, with its name in the message.
+- **Chat.** The prompt comes from the checkpoint's own chat template. A template that uses something Quench can't run is refused when the model opens. Tools need a template that takes them. Thinking is on or off: every `reasoning_effort` other than `none` and `off` turns it on.
+
+| File | What it does |
+| --- | --- |
+| `src/decoder_config.{h,c}` | Reads the config and checks every tensor |
+| `src/decoder_graph.{h,c}` | Records the operations of a step without Metal, so the memory planner runs the same code |
+| `src/decoder.c` | Prompt chunks, decoding, copied drafts, reused and parked conversations, preemption |
+| `src/decoder.metal` | Head norm with rotary embedding, and the residual norm. Attention comes from Muse Glimmer's kernels and the projections from `src/affine_format.h` |
+| `src/plan_decoder.c` | Memory plan |
+| `src/chat_decoder.c` | Chat: prompt, stop IDs, thinking and JSON tool calls |
 
 ### Non-LLM models and lanes
 
@@ -127,11 +154,12 @@ Standalone CLIs & apps (reuse tokenizer + checkpoint + stage_session):
 | Qwen4 | [`mk/qwen4.mk`](../mk/qwen4.mk) | [`src/qwen4_ple.c`](../src/qwen4_ple.c) | [`src/qwen4_park.c`](../src/qwen4_park.c) | [`src/engine.c`](../src/engine.c), `decode_{build,loop}.c`, `dflash.c` | [`src/chat_qwen4.c`](../src/chat_qwen4.c) |
 | Inkling-2 | [`mk/inkling2.mk`](../mk/inkling2.mk) | [`src/inkling2_config.c`](../src/inkling2_config.c) | [`src/inkling2_park.c`](../src/inkling2_park.c) | [`src/inkling2.c`](../src/inkling2.c), `dspark.c` | [`src/chat_inkling2.c`](../src/chat_inkling2.c) |
 | Nemotron-H | [`mk/nemotron_h.mk`](../mk/nemotron_h.mk) | [`src/nemotron_h_config.c`](../src/nemotron_h_config.c) | [`src/nemotron_h_park.c`](../src/nemotron_h_park.c) | [`src/nemotron_h.c`](../src/nemotron_h.c) | [`src/chat_nemotron_h.c`](../src/chat_nemotron_h.c) |
-| Qwen3.5 | [`mk/qwen35.mk`](../mk/qwen35.mk) | [`src/qwen35_config.c`](../src/qwen35_config.c) | Live reuse, prompt mark and host-RAM parking ([`src/qwen35_park.c`](../src/qwen35_park.c)) | [`src/qwen35.c`](../src/qwen35.c), `qwen35_ops.c` | [`src/chat_qwen35.c`](../src/chat_qwen35.c) |
+| Qwen3.5 | [`mk/qwen35.mk`](../mk/qwen35.mk) | [`src/qwen35_config.c`](../src/qwen35_config.c) | Live reuse, prompt mark and host-RAM parking ([`src/qwen35_park.c`](../src/qwen35_park.c)) | [`src/qwen35.c`](../src/qwen35.c), `qwen35_ops.c`, `qwen35_step.c` (decode steps) | [`src/chat_qwen35.c`](../src/chat_qwen35.c) |
 | Mistral 5 NemoChonk | [`mk/nemochonk.mk`](../mk/nemochonk.mk) | [`src/mistral5_config.c`](../src/mistral5_config.c) | [`src/nemochonk_prefix.c`](../src/nemochonk_prefix.c), [`src/nemochonk_park.c`](../src/nemochonk_park.c) | [`src/nemochonk.c`](../src/nemochonk.c), `nemochonk_graph.c`, `nemochonk_{gdp,attn,moe,residual}.c` | [`src/chat_mistral5.c`](../src/chat_mistral5.c) |
 | Gemma 4 | [`mk/gemma4.mk`](../mk/gemma4.mk) | [`src/gemma4_config.c`](../src/gemma4_config.c) | [`src/gemma4_park.c`](../src/gemma4_park.c) | [`src/gemma4.c`](../src/gemma4.c), `gemma4_moe.c`, `gemma4_vit.c` | [`src/chat_gemma4.c`](../src/chat_gemma4.c) |
 | Muse Glimmer 1.5 | [`mk/muse_glimmer.mk`](../mk/muse_glimmer.mk) | [`src/muse_glimmer_config.c`](../src/muse_glimmer_config.c) | [`src/muse_glimmer_park.c`](../src/muse_glimmer_park.c) | [`src/muse_glimmer.c`](../src/muse_glimmer.c), `muse_glimmer_graph.c`, `muse_glimmer_draft.c`, `muse_glimmer.metal` | [`src/chat_muse_glimmer.c`](../src/chat_muse_glimmer.c) |
 | LFM3 | [`mk/lfm3.mk`](../mk/lfm3.mk) | [`src/lfm3_config.c`](../src/lfm3_config.c) | Qwen3.5's store ([`src/qwen35_park.c`](../src/qwen35_park.c)) | [`src/lfm3.c`](../src/lfm3.c), `lfm3_graph.c`, `lfm3_draft.c`, `lfm3_vision.c`, `lfm3.metal` | [`src/chat_lfm3.c`](../src/chat_lfm3.c) |
+| Shared decoder (Qwen3) | [`mk/decoder.mk`](../mk/decoder.mk) | [`src/decoder_config.c`](../src/decoder_config.c) | Qwen3.5's store ([`src/qwen35_park.c`](../src/qwen35_park.c)) | [`src/decoder.c`](../src/decoder.c), `decoder_graph.c`, `decoder.metal` | [`src/chat_decoder.c`](../src/chat_decoder.c) |
 
 Qwen4's rolling state and Inkling-2's and Gemma 4's KV parking go through the shared [`src/park_copy.c`](../src/park_copy.c) (`mk/park_copy.mk`). A batch of up to about 8 MiB copies serially; larger batches split into 1 MiB chunks across threads with `dispatch_apply` (serially on other platforms). The copied bytes are identical either way. On the M5 Max, with load average 9–15 from other work, one thread copied about 65 GB/s and the split copy about 160–185 GB/s at 64–256 MiB (`make park-copy-benchmark`). `make park-copy-test` checks that chunk boundaries inside spans copy exactly. Qwen4's page transfer (`q4_cache_transfer`) keeps its own per-part `dispatch_apply`, because it also compares pages.
 

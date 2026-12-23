@@ -2,8 +2,9 @@
 // sees the extra reads and places barriers before the next layer overwrites
 // these shared buffers. The streaming and generation binaries are unchanged.
 #define qd_build plain_build
-#include "../src/decode_build.c"
+#include "../src/decode_build_layers.c"
 #undef qd_build
+#include "../src/stage_device.h"
 
 static uint32_t boundaries[40];
 static int allocated;
@@ -15,19 +16,19 @@ int qd_build(qd_model *m, uint32_t position, uint32_t bank, qd_op *ops,
   if (plain_build(m, position, bank, ops, max, count))
     return -1;
   if (m->layers != 40 || *count > max || max - *count < m->layers)
-    return fail(m, "not enough space for Qwen4 layer traces");
+    return qd_db_fail(m, "not enough space for Qwen4 layer traces");
 
   // Insert from the end so the remaining original offsets stay valid.
   for (uint32_t n = m->layers; n; --n) {
     if (!allocated) {
       int h = stage_buffer(STREAMS * sizeof(uint16_t));
       if (h < 0)
-        return fail(m, "cannot allocate a layer trace");
+        return qd_db_fail(m, "cannot allocate a layer trace");
       boundaries[n - 1] = (uint32_t)h;
     }
     uint32_t end = m->layer_start[n];
     if (end > *count || end <= m->layer_start[n - 1])
-      return fail(m, "missing layer in trace");
+      return qd_db_fail(m, "missing layer in trace");
     memmove(ops + end + 1, ops + end, (*count - end) * sizeof *ops);
     ops[end] = (qd_op){.kernel = "residual_write",
                        .buffers = {m->boundary, m->output, m->gate, boundaries[n - 1]},

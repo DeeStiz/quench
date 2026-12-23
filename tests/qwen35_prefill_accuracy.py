@@ -27,13 +27,12 @@ GAP, KL_LIMIT = 0.5, 0.02
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def drive(model, route, commands, capacity):
-    env = dict(os.environ, QUENCH_QWEN35_PREFILL=route)
+def drive(model, switches, commands, capacity):
     first = {"open": dict(model=model, metallib="build/stages.metallib", capacity=capacity,
                           chunk=1024)}
     text = "".join(json.dumps(c) + "\n" for c in [first, *commands])
-    out = subprocess.run(["build/qwen35_cli"], input=text, text=True, env=env,
-                         capture_output=True, check=True).stdout
+    out = subprocess.run(["build/qwen35_cli"], input=text, text=True,
+                         env=dict(os.environ, **switches), capture_output=True, check=True).stdout
     opened, *runs = map(json.loads, out.splitlines())
     assert opened["opened"] and len(runs) == len(commands), out[:500]
     assert not any("error" in r for r in runs), runs
@@ -69,7 +68,8 @@ def main():
 
         uneven = {n: sorted({1, n // 3, n // 3 + 17, n - 5}) for n in lengths}
         capacity = max(lengths) + steps + 8
-        refs = drive(args.model, "rows", [command("ref", n) for n in lengths] +
+        refs = drive(args.model, dict(QUENCH_QWEN35_PREFILL="rows"),
+                     [command("ref", n) for n in lengths] +
                      [command("refsplit", n, uneven[n]) for n in lengths[:2]], capacity)
         for i, n in enumerate(lengths[:2]):
             same = (Path(f"{tmp}/ref.{n}.logits").read_bytes() ==
@@ -77,7 +77,7 @@ def main():
             failed += not same
             print(json.dumps({"case": f"rows {n} whole vs split", "bit_identical": same}))
         cases = [(mode, n, i) for i, n in enumerate(lengths) for mode in ("whole", "split")]
-        runs = drive(args.model, "matrix", [
+        runs = drive(args.model, dict(QUENCH_QWEN35_PREFILL="matrix"), [
             command(mode, n, uneven[n] if mode == "split" else (), refs[i]["out"])
             for mode, n, i in cases], capacity)
         for (mode, n, i), run in zip(cases, runs):

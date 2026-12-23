@@ -2,7 +2,7 @@
 
 Quench decides whether it can run on a Mac from the GPU's capabilities. One function, `qd_hardware_support` in [`src/hardware_common.c`](../src/hardware_common.c), gives the verdict that the stage device enforces when it opens (`stage_open` in [`src/stage_device.m`](../src/stage_device.m)) and that [`build/quench check`](memory-planning.md) reports before anything is loaded.
 
-Only one machine has run the engine: a 48 GiB M5 Max. Every other row below comes from Apple's documentation and the SDK headers, with no measurement behind it.
+Only one machine has run the engine: a 48 GiB M5 Max. Every other row below comes from Apple's documentation and the SDK headers, with no measurement behind it. If you have another Mac, [you can test it](testing-other-macs.md).
 
 This covers the Metal stage device, which every chat adapter, the decision model and ACE-Music run on. The image, video and voice lanes use MLX C and ONNX Runtime and were not examined here. Fish speech ([`src/fish_gpu.m`](../src/fish_gpu.m)) and the vision tower ([`src/vision_metal.m`](../src/vision_metal.m)) open their own Metal 3 queue and do not consult the verdict.
 
@@ -53,29 +53,75 @@ QUENCH_GPU_FAMILY=9 build/quench hardware     # "unverified", simulated
 QUENCH_GPU_FAMILY=6 build/quench check MODEL  # refused, exit 1
 ```
 
-It only lowers the family. A value at or above the device's own, or anything that is not a positive number, is ignored, so it cannot carry a GPU past a refusal. It changes which defaults apply and nothing about the kernels: the simulated run still executes on the real GPU. `quench check --gpu-family N`, usually with `--memory-gib G`, plans for another Mac without this variable and accepts any family. That Mac's macOS version and Metal limits are unknown, so only the family is judged.
+`QUENCH_MACOS=N` or `N.M` reports an older macOS in the same way, for the defaults that depend on it:
+
+```sh
+QUENCH_MACOS=26.2 build/quench hardware       # 8-bit prompts are off by default
+```
+
+Each only lowers its value. One at or above the device's own, or anything that is not a number, is ignored, so neither can carry a GPU past a refusal. It changes which defaults apply and nothing about the kernels: the simulated run still executes on the real GPU. On December 22, 2026, 16 installed models from every chat family ran this way as family 9. Fifteen copied the text they were asked to copy, and NemoChonk went wrong at the same two tokens as on family 10. `quench check --gpu-family N`, usually with `--memory-gib G`, plans for another Mac without this variable and accepts any family. That Mac's macOS version and Metal limits are unknown, so only the family is judged.
 
 ## What depends on the chip
 
-The engine runs the same kernels and the same shader library on every accepted GPU. Three defaults were measured on family 10 and apply from family 10 up (`tuned` in `qd_gpu_support`):
+The engine runs the same shader library on every accepted GPU. Three defaults were measured on family 10 and apply from family 10 up (`tuned` in `qd_gpu_support`):
 
 | Default | Family 10 and up | Families 7–9 |
 | --- | --- | --- |
-| Kernel calibration ([`build/quench tune`](tuning.md)) | Sweep, saved per device and shader library | Not run. Built-in kernel choices, with "no usable calibration" at startup |
 | Qwen4 default context with NVFP4 KV | 131,072 positions where `tune_context` allows | 65,536 positions |
 | [Qwen3.5 prefill](server-api.md#qwen35-prefill-route) | Matrix-unit kernels | Row kernels |
+| [Qwen4 checks of 7 or 8 drafted tokens](qwen4.md#checking-seven-or-eight-tokens) | Matrix-unit kernels | Row kernels |
 
-All can be set explicitly on any chip (`--capacity`, `--chunk`, the other [tuning overrides](tuning.md) and `QUENCH_QWEN35_PREFILL`). The planner follows the same rule, so `quench check` and the server agree on the default capacity.
+[8-bit prompt inputs](int8-prefill.md) are an option for Muse Glimmer. `--prefill auto` uses them on family 10 and up with macOS 27 or later (`int8_prefill` in `qd_gpu_support`), and an explicit `int8` also on macOS 26. Families 7–9 lack the integer matrix units and always keep BF16.
 
-Keeping the older families on built-in choices is deliberate. The sweep's candidates and its 3% threshold were chosen from M5 measurements, and a profile is only as good as the runs that validated it. Opening calibration to families 7–9 needs a run on that hardware first.
+All can be set explicitly on any chip (`--capacity`, `--chunk`, the other [tuning overrides](tuning.md), `QUENCH_QWEN35_PREFILL` and `QUENCH_QWEN4_VERIFY`). The planner follows the same rule, so `quench check` and the server agree on the default capacity.
+
+[Kernel calibration](tuning.md) runs on every accepted GPU. It times 16 Qwen4 kernels, none with tensor operations, and picks one only when its output is byte for byte the built-in kernel's on that GPU and it is over 3% faster there. So the choice comes from the Mac itself, not from the chip's name.
 
 ## What is unverified on other chips
 
-- **Any run at all.** No kernel has been compiled into a pipeline, and no token produced, on families 7–9 or 11.
-- **Tensor operations.** Sixteen of the 29 stage shaders (`STAGE_AIR`) reference Metal Performance Primitives `matmul2d` (14 with `matmul2d<` declarations plus `kv_attention.metal` and `qwen35_prefill.metal`). Apple's tables list tensors and machine-learning encoding from family 7, and the operation is resolved by the OS for the GPU at pipeline build time. Where there is no hardware tensor path it is expected to be slower, by an amount nobody has measured here.
+- **Any run at all.** No token has been produced on families 7–9 or 11. Apple's offline compiler does turn the 543 kernels without tensor operations into machine code for M1, M2, M3 and M4 (`make older-gpu-test`). It cannot translate the other 98 for any GPU, the M5 included.
+- **Tensor operations.** 98 of the 641 kernels, in 20 of the 35 stage shaders (`STAGE_AIR`), reach Metal Performance Primitives `matmul2d`. Apple's tables list tensors and machine-learning encoding from family 7, and the operation is resolved by the OS for the GPU at pipeline build time. Chips before the M5 run it without matrix units, more slowly ([which kernels, and the cost](#kernels-with-tensor-operations)).
+- **Thread groups.** Some Qwen4, NemoChonk, Nemotron-H and Gemma 4 kernels are dispatched with 512 or 1,024 threads in a group, and an M1 or M2 allows fewer when a kernel needs many registers. On December 22, 2026 the offline compiler's register counts put all 29 of them within the limit there. If one did not fit, the engine would stop with the kernel's name and both numbers.
 - **Token parity.** The layout of a cooperative tensor and the accumulation order inside `matmul2d` are the implementation's. Outputs on another family can differ in the last bits, and a greedy token can flip. Parity claims in the other documents are for the M5 Max.
 - **Speed and thermals.** Chunk sizes, row limits, fusion choices and thread-group shapes were chosen on the M5 Max.
+- **Long GPU work.** macOS stops GPU work that keeps the display waiting. An MLX user met this on an M2 Pro while training a model, with the display on ([report](https://github.com/ml-explore/mlx/issues/3267)). Quench reads a prompt in steps of up to 2,048 tokens, which take longest on a small GPU. On December 22, 2026 the M5 Max ran a step of 14.6 seconds to its end with the display on (macOS 27.3), but an M1 may need longer than that, and no other Mac or macOS version was tried. `--chunk 256` shortens each step.
 - **Memory fit.** The planner's arithmetic does not depend on the chip, but its calibration was done on one machine ([memory planning](memory-planning.md#calibration-m5-max-48-gib-december-20-2026)). On a 16 GiB Mac most registered models do not fit; `quench check` says which do.
+
+### Kernels with tensor operations
+
+An M5 or M6 GPU runs `matmul2d` on matrix units. An M1 to M4 has none, so its shader cores do the work. `python tools/older_gpu_kernels.py --list` names the 98 kernels that use it. The engine can run 87 of them, 20 only with MLX files for Muse Glimmer:
+
+| Model | Shaders | When they run | Kernels without them |
+| --- | --- | --- | --- |
+| Qwen3.5, Qwen3.8 | `staged`, `qwen35_prefill` | Prompts, with the matrix-unit kernels | [Row kernels](server-api.md#qwen35-prefill-route), the default below family 10 |
+| ACE-Music | `stages`, `audio_dsp` | Optional fast projections and convolutions | The default ones |
+| Nemotron Decision | `decision` | Every question on the GPU | [The CPU engine](decision.md) |
+| Qwen4 | `staged`, `stages`, `packed`, `ple`, `dense_attention`, `sparse`, `vocabulary`, `qwen4_tile` | Prompts, and on M5 and later checking 7 or 8 tokens at once | Up to 4 rows at a time |
+| Nemotron-H | `staged`, `kv_attention` | Prompts | Up to 8 rows at a time |
+| Inkling-2 | `staged`, `kv_attention`, `inkling2`, `quant_decode` | Prompts, and the vocabulary projection of every token | Up to 8 rows at a time, none for the vocabulary |
+| NemoChonk | `staged`, `nemochonk_moe` | Prompts | None |
+| Gemma 4 | `staged`, `gemma4` | Prompts | Up to 15 rows at a time, 8 for the 26B-A4B |
+| LFM3 | `staged`, `muse_glimmer`, `dflash` | Prompts | Up to 8 rows at a time |
+| Muse Glimmer | `muse_glimmer`, `int8_prefill` for [8-bit prompts](int8-prefill.md) on an M5, and `staged` and `ple` for [MLX files](muse-glimmer.md#mlx-affine-checkpoints) | Prompts, and checking 6 or more tokens at once with a draft | Up to 15 rows at a time, 5 with a draft or an MLX file |
+| Draft models | `dflash`, `dspark`, `muse_glimmer`, `ple`, `quant_decode`, `vocabulary` | Every drafted block | None. Decode without a draft |
+
+A row is one token. The kernels for a few rows are the ones that write replies, and `--chunk` with that number makes them read a whole prompt. That is slow: on the M5 Max a 2,048-token prompt took 6 to 24 times as long as with tensor operations, except Qwen3.5 with its row kernels (4 to 5 times).
+
+**Estimated cost.** On the M5 Max, tensor kernels took 63% to 99% of the GPU time of a 2,048-token prompt on seven models, and 22% on NemoChonk. The estimates below scale that share by how much slower [llama.cpp](https://github.com/ggml-org/llama.cpp/discussions/4167) reads prompts on each chip, and the rest by how much slower it writes replies. They assume that `matmul2d` without matrix units is as fast as llama.cpp's own kernels, which nobody has checked.
+
+| Chip (GPU cores) | Prompt time, M5 Max = 1 | Reply time, M5 Max = 1 |
+| --- | ---: | ---: |
+| M1 (8) | 13 to 27 | 8.5 |
+| M2 (10) | 8 to 18 | 5.5 |
+| M3 (10) | 8 to 17 | 5.6 |
+| M4 (10) | 7 to 14 | 5.0 |
+| M4 Pro (20) | 3.5 to 7 | 2.4 |
+| M1 Max (32) | 3 to 6 | 2.0 |
+| M2 Max (38) | 2.5 to 5 | 1.8 |
+| M3 Max (40) | 2.3 to 4 | 1.8 |
+| M4 Max (40) | 1.9 to 3.6 | 1.4 |
+
+By the same estimate, Qwen3.5's matrix-unit kernels would also beat its row kernels on these chips. The [test for other Macs](testing-other-macs.md) measures both, and the default stays until someone has.
 
 ## Discovery: what the engine uses
 
@@ -99,11 +145,11 @@ Each requirement is one of: **(a)** needs Metal 4 and macOS 26 on any Apple sili
 
 ### Shaders
 
-Twenty-eight files in `src/*.metal` (`STAGE_AIR` in `Makefile` and `mk/*.mk`) compile into `build/stages.metallib` with `-std=metal4.0 -mmacosx-version-min=26.2`; three more (`router.metal`, `fish.metal`, `qwen3_tts.metal`) build standalone libraries (31 `.metal` files total).
+Thirty-one files in `src/*.metal` (`STAGE_AIR` in `Makefile` and `mk/*.mk`) compile into `build/stages.metallib` with `-std=metal4.0 -mmacosx-version-min=26.2`; three more (`router.metal`, `fish.metal`, `qwen3_tts.metal`) build standalone libraries (34 `.metal` files total).
 
 | Used by the shaders | Where | First family or version | Class |
 | --- | --- | --- | --- |
-| Tensors and `matmul2d` with cooperative tensors, in `execution_simdgroup` and `execution_simdgroups<N>` scope | 15 `STAGE_AIR` shaders (14 declaring `matmul2d<` plus `kv_attention.metal`, through `src/kv_tiles.h` and `src/mpp_accumulator.h`), plus standalone `router.metal` | 7, MSL 4.0, macOS 26 | (a) |
+| Tensors and `matmul2d` with cooperative tensors, in `execution_simdgroup` and `execution_simdgroups<N>` scope | 18 `STAGE_AIR` shaders, some through `src/kv_tiles.h` and `src/mpp_accumulator.h`, plus standalone `router.metal` | 7, MSL 4.0, macOS 26 | (a) |
 | `bfloat` scalars and vectors | most shaders | 6, MSL 3.1 | (d) |
 | SIMD-scoped permute: `simd_shuffle`, `simd_shuffle_xor`, `simd_shuffle_down` | most shaders | 6 | (d) |
 | SIMD-scoped reduction: `simd_sum`, `simd_max`, `simd_min`, `simd_any`, prefix sums | most shaders | 7 | (b) family 7 |
@@ -119,8 +165,8 @@ So nothing the engine uses is first available above family 7. The earlier thresh
 
 | M5 assumption | Where | Effect elsewhere |
 | --- | --- | --- |
-| Hardware tensor path for `matmul2d` | the 15 `STAGE_AIR` tensor shaders (plus `router.metal`) | Slower. No second kernel set exists. |
-| Kernel sweep candidates and the 3% threshold | `src/tuning.c` | The sweep is not run below family 10. |
+| Hardware tensor path for `matmul2d` | [the 18 `STAGE_AIR` tensor shaders](#kernels-with-tensor-operations) (plus `router.metal`) | Slower prompts. Only Qwen3.5 has a second set of kernels for them. |
+| Kernel sweep candidates and the 3% threshold | `src/tuning.c` | None on correctness. The candidates were written for the M5, so there may be less to win. |
 | 131,072-position default: 48 GiB of memory, a 36 GiB working set, 12 GiB and 3 GiB of headroom | `tune_context` in `src/tuning.h` | Smaller Macs, and families below 10, default to 65,536. |
 | Parking cap of a sixth of memory | `tune_park` in `src/tuning.h` | Scales with memory. |
 | Working set two-thirds or three-quarters of memory, largest buffer half of memory | `qd_hardware_assume`, for `--memory-gib` only | Assumptions for a Mac that is not measured. A measured Mac uses Metal's own figures. |
@@ -131,14 +177,13 @@ So nothing the engine uses is first available above family 7. The earlier thresh
 
 ### The macOS floor
 
-Metal 4 needs macOS 26. The floor is 26.2 because the library is built with that deployment target, and the target selects which tensor-operation entry points the shaders link. On December 16, 2026 all 26 shaders present then compiled at 26.0 and 26.1 as well, but the resulting library is a different binary that has never been run, so the target stays where it was measured. The [Metal 4.1 build](../README.md#build-and-run) targets macOS 27.
+Metal 4 needs macOS 26. The floor is 26.2 because the library is built with that deployment target, and the target selects which tensor-operation entry points the shaders link. The link step names 26.2 too: without it the finished library is marked as needing the macOS of the Mac that built it, and an older one may refuse it. `make shader-version-test` checks the mark. On December 16, 2026 all 26 shaders present then compiled at 26.0 and 26.1 as well, but the resulting library is a different binary that has never been run, so the target stays where it was measured. All recorded runs were on macOS 27.2.1 and 27.3, so macOS 26 itself is untested. The [Metal 4.1 build](../README.md#build-and-run) targets macOS 27.
 
 ## Not built
 
-- **A SIMD-group fallback for `matmul2d`.** Rewriting the tensor call sites (34 declarations when audited on December 16, 2026) as explicit SIMD-group arithmetic is neither small nor equivalent on paper: the accumulation order would differ from the tensor operation's, and so could tokens. Apple's tables list tensors from family 7, so the fallback is not needed to load. It would matter only if the tensor path proved too slow on M1–M4, which needs a measurement first.
+- **A SIMD-group fallback for `matmul2d`.** Rewriting the tensor call sites (34 declarations when audited on December 16, 2026) as explicit SIMD-group arithmetic is neither small nor equivalent on paper: the accumulation order would differ from the tensor operation's, and so could tokens. Apple's tables list tensors from family 7, so the fallback is not needed to load. It would matter only if `matmul2d` were slow on M1–M4 for lack of matrix units, and others found that it is not. On an M4 Max it ran 1.05 to 1.21 times as fast as SIMD-group matrices ([Rigel](https://arxiv.org/abs/2606.12765)). llama.cpp keeps its own tensor kernels off before the M5 because they gained nothing there: an M2 Ultra was about 5% slower and an M4 Max no different ([source](https://github.com/ggml-org/llama.cpp/blob/master/ggml/src/ggml-metal/ggml-metal-device.m)). M1 and M3 have no published figure.
 - **A separate library per capability.** On December 16, 2026 ten of the 26 shaders compiled without tensors at MSL 3.2 and macOS 15. Splitting them out would change the library the M5 loads, and with it every saved tuning profile, for no supported configuration.
 - **A lower deployment target**, for the reason [above](#the-macos-floor).
-- **Calibration on families 7–9**, for the reason given under [what depends on the chip](#what-depends-on-the-chip).
 
 ## Tests
 
@@ -149,4 +194,5 @@ Metal 4 needs macOS 26. The floor is 26.2 because the library is built with that
 - Apple, *Metal feature set tables*, October 23, 2026 edition: the chip for each GPU family, the first family for each feature, and the limits. It states that the Metal 4 programming model is available as of Apple7, and that all Metal 3 and Metal 4 devices support at least the limits in the Apple7 column.
 - The macOS 27.3 SDK headers: `MTLDevice.h` (`MTLGPUFamilyApple1` to `MTLGPUFamilyApple11`, `MTLGPUFamilyMetal4`), the `MTL4*` headers (available from macOS 26.0), `MTLResidencySet.h` (macOS 15.0) and `MetalPerformancePrimitives/MPPTensorOpsMatMul2d.h` (execution scopes and cooperative tensors).
 - The Metal compiler's feature macros, by preprocessing with each `-std=`: `bfloat` needs MSL 3.1 and tensors need MSL 4.0, whatever the deployment target.
+- Mesa's Asahi driver for Apple GPUs, [`agx_performance.c`](https://github.com/chaotic-cx/mesa-mirror/blob/main/src/asahi/compiler/agx_performance.c): the most threads per group for each register count.
 - This Mac, December 16, 2026: Apple M5 Max, `applegpu_g17s`, family 10, Metal 4, macOS 27.2.1, 1,024 threads per thread group, 32,768 bytes of thread-group memory, a 30,150,672,384-byte largest buffer and a 40,200,896,512-byte working set on 51,539,607,552 bytes of memory.

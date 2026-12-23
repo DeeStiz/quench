@@ -25,6 +25,7 @@
 #include "chat_request.h"
 #include "http_body.h"
 #include "lane_abi.h"
+#include "program_path.h"
 #include "provider_policy.h"
 #include "server_lanes.h"
 #include "decision.h"
@@ -53,7 +54,6 @@
 #include <libproc.h>
 #include <mach/mach.h>
 #include <netinet/in.h>
-#include <netinet/tcp.h>
 #include <pthread.h>
 #ifdef __APPLE__
 #include <pthread/qos.h>
@@ -150,19 +150,7 @@ typedef struct {
   struct preempt_ctx *preempt;
 } reply;
 
-// The event-stream head, once: a queued request's keep-alive may have sent it
-// before the reply starts.
-static void sse(reply *x, json_t *chunk) {
-  char *text = json_dumps(chunk, JSON_COMPACT);
-  qc_buf b = {0};
-  qc_buf_puts(&b, "data: ");
-  qc_buf_puts(&b, text);
-  qc_buf_puts(&b, "\n\n");
-  send_all(x->c, b.data, b.len);
-  qc_buf_free(&b);
-  free(text);
-  json_decref(chunk);
-}
+static void sse(reply *x, json_t *chunk) { send_event(x->c, chunk); }
 
 static json_t *chunk(reply *x, json_t *delta, const char *finish) {
   return json_pack("{s:s,s:s,s:I,s:s,s:[{s:i,s:o,s:s?}]}", "id", x->id, "object",
@@ -370,6 +358,7 @@ static qs_model plan_request(const config *cfg, uint32_t i) {
                     .capacity_default = !m->capacity_set,
                     .chunk = cfg->chunk,
                     .kv_nvfp4 = m->cache.kv_cache_q4,
+                    .prefill = m->cache.prefill,
                     .no_dspark = cfg->no_dspark,
                     .no_tune = cfg->tune.disabled || cfg->tune.policy == MEMORY};
 }
@@ -435,10 +424,11 @@ static void update_llm_meta(server *s) {
   if (s->engine) {
     snprintf(s->active_draft, sizeof s->active_draft, "%s",
              qd_engine_draft_mode(s->engine));
+    snprintf(s->active_prefill, sizeof s->active_prefill, "%s", qd_engine_prefill(s->engine));
     const qd_model_family *family = qd_family(m->arch);
     s->active_dflash_cap = qd_plan.cap ? (int)qd_plan.cap : family ? family->dflash_max_rows : 0;
   } else {
-    s->active_draft[0] = 0;
+    s->active_draft[0] = s->active_prefill[0] = 0;
     s->active_dflash_cap = 0;
   }
   pthread_mutex_unlock(&s->meta_lock);
@@ -604,6 +594,19 @@ static uint64_t slot_model_key(const server *s, uint32_t target) {
                               : (uint64_t)target + 1u;
 }
 
+// Say why prompts run in BF16 after --prefill asked for more.
+static void explain_prefill(const server *s, const model_slot *m) {
+  qd_prefill asked = m->cache.prefill;
+  if ((asked != QD_PREFILL_AUTO && asked != QD_PREFILL_INT8) ||
+      !strcmp(qd_engine_prefill(s->engine), "int8"))
+    return;
+  static const qd_hardware unknown;
+  char why[160];
+  if (qd_int8_prefill(asked, s->hardware_known ? &s->hardware : &unknown, why, sizeof why))
+    snprintf(why, sizeof why, "the 8-bit kernels do not read this checkpoint's weights");
+  say("%s: prompts run in BF16: %s", m->name, why);
+}
+
 static int reopen(server *s) {
   char error[512];
   const model_slot *m = &s->cfg->models[s->active];
@@ -635,6 +638,7 @@ static int reopen(server *s) {
                          .prefix_bytes = m->park_dir ? m->park_disk_bytes : m->glimmer_prefix_bytes,
                          .park_bytes = (uint64_t)(m->cache.park_gib * (1ull << 30)),
                          .kv_cache_q4 = m->cache.kv_cache_q4,
+                         .prefill = m->cache.prefill,
                          .no_dspark = s->cfg->no_dspark,
                          .dflash_max_rows = m->dflash_max_rows,
                          .dflash_dir = m->dflash[0] ? m->dflash : NULL,
@@ -658,16 +662,19 @@ static int reopen(server *s) {
     say("engine close %.3f s, open %.3f s", closed - start, now() - closed);
   if (!s->engine)
     say("cannot open the engine: %s", error);
+  else
+    explain_prefill(s, m);
   return s->engine ? 0 : -1;
 }
 
 // A model's tokenizer must speak its own family's chat protocol: a
 // tokenizer.json whose config names no supported family (or another one) is
-// refused rather than rendered with a borrowed template.
+// refused rather than rendered with a borrowed template. So is a checkpoint
+// whose own template can't be used.
 static int tokenizer_mismatch(const model_slot *m, const qt_tokenizer *t,
                               char *error, size_t size) {
   if (qt_format(t) == (int)m->arch && qc_has_chat(t))
-    return 0;
+    return qc_prepare(t, error, size);
   const qd_model_family *want = qd_family(m->arch);
   const qd_model_family *have = qd_family((qd_arch)qt_format(t));
   snprintf(error, size, "%s: the tokenizer speaks %s, but the model is %s",
@@ -879,9 +886,9 @@ static int switch_model_held(server *s, uint32_t idx, int *drained, char *error,
     qt_free(previous);
   say("tokenizer %s %.3f s, engine replacement %.3f s", hit ? "cached" : "loaded",
       tokenizer_s, now() - t0 - tokenizer_s);
-  say("switched to %s (%s, kv-cache %s, draft %s) in %.2f s", m->name,
+  say("switched to %s (%s, kv-cache %s, prefill %s, draft %s) in %.2f s", m->name,
       qd_engine_arch(s->engine), m->cache.kv_cache_q4 ? "nvfp4" : "bf16",
-      qd_engine_draft_mode(s->engine), now() - t0);
+      qd_engine_prefill(s->engine), qd_engine_draft_mode(s->engine), now() - t0);
   return 0;
 }
 
@@ -1123,6 +1130,10 @@ static void chat_locked(server *s, connection *c, json_t *body,
     sampling.seed = (uint64_t)json_integer_value(setting);
   if (!qd_policy_has(pol, QD_CAP_REPETITION))
     sampling.repetition = 0;
+  // Asking for none of the probability mass means the likeliest ID. The engines
+  // take 0 for no limit.
+  if (json_is_number(setting = json_object_get(body, "top_p")) && !json_number_value(setting))
+    sampling.temperature = 0;
   // Greedy requests take the engine's argmax, which no penalty reaches. Draw
   // from the single best penalized ID instead.
   if (sampling.repetition > 1 && !(sampling.temperature > 0)) {
@@ -1495,6 +1506,12 @@ static void chat_with_body(server *s, connection *c, request *r, json_t *body) {
     json_decref(body);
     return;
   }
+  const char *param;
+  if ((invalid = qc_form_error(body, &param))) {
+    respond_refusal(c, param, invalid);
+    json_decref(body);
+    return;
+  }
   sq_pass pass;
   char label[SQ_LABEL] = "";
   int background = s->cfg->defer_opencode && requested && want_idx >= 0 &&
@@ -1655,49 +1672,77 @@ static void load_model(server *s, connection *c, const request *r) {
                                  "changed", changed, "load_s", elapsed));
 }
 
-static void handle(server *s, int fd) {
-  connection c = {.fd = fd, .profile = getenv("QUENCH_PROFILE_DRAFT") != NULL};
-  request r;
-  int status = read_request(&c, &r);
-  if (status) {
-    if (status > 0)
-      respond_error(&c, status, "invalid_request_error", NULL, status_text(status));
-    request_free(&r);
-    return;
+// Refuses a request that a web page may have sent without the user's leave
+// (server_access.h). A log line now and then names the option that allows it.
+static int refuse_access(server *s, connection *c, const request *r) {
+  char local[INET_ADDRSTRLEN] = "";
+  struct sockaddr_in address = {0};
+  socklen_t size = sizeof address;
+  if (!getsockname(c->fd, (struct sockaddr *)&address, &size) && address.sin_family == AF_INET)
+    inet_ntop(AF_INET, &address.sin_addr, local, sizeof local);
+  sa_answer answer = sa_check(&s->cfg->access, r->host, r->origin, local);
+  if (answer == SA_OK) {
+    if (r->origin)
+      allow_page(c, r->origin);
+    return 0;
   }
-  char *query = strchr(r.path, '?');
-  if (query)
-    *query = 0;
-  const char *path = r.path;
-  if (!strncmp(path, "/v1/", 4))
-    path += 3;
-  if (!strcmp(r.method, "POST") && !strcmp(path, "/messages"))
-    c.anthropic = 1;
-  int key_ok = !s->cfg->key ||
-               (r.authorization && !strncmp(r.authorization, "Bearer ", 7) &&
-                !strcmp(r.authorization + 7, s->cfg->key)) ||
-               (c.anthropic && r.x_api_key && !strcmp(r.x_api_key, s->cfg->key));
-  if (!strcmp(r.method, "OPTIONS")) {
-    const char *h = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\n"
-                    "Access-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: "
-                    "GET, POST, OPTIONS\r\nConnection: close\r\n\r\n";
-    send_all(&c, h, strlen(h));
+  int host_ok = answer != SA_HOST_REFUSED;
+  respond_error(c, 403, "invalid_request_error",
+                host_ok ? "origin_not_allowed" : "host_not_allowed",
+                host_ok ? "web pages from this origin may not use the server; "
+                          "start it with --allow-origin ORIGIN to allow them"
+                        : "the server does not answer to this host name; "
+                          "start it with --allow-origin http://NAME:PORT to allow it");
+  static atomic_llong next;
+  long long t = (long long)now(), due = atomic_load(&next);
+  if (t >= due && atomic_compare_exchange_strong(&next, &due, t + 10)) {
+    // The value is the sender's: print it as plain text, cut short.
+    char shown[101];
+    snprintf(shown, sizeof shown, "%s", host_ok ? r->origin : r->host);
+    for (char *p = shown; *p; ++p)
+      if (*p < 0x21 || *p > 0x7e)
+        *p = '?';
+    say("refused a request %s %s (see --allow-origin)",
+        host_ok ? "from the web page" : "addressed to", shown);
+  }
+  return 1;
+}
+
+static int refuse_key(server *s, connection *c, const request *r) {
+  const char *key = s->cfg->key;
+  if (!key ||
+      (r->authorization && !strncmp(r->authorization, "Bearer ", 7) &&
+       !strcmp(r->authorization + 7, key)) ||
+      (c->anthropic && r->x_api_key && !strcmp(r->x_api_key, key)))
+    return 0;
+  respond_error(c, 401, "invalid_request_error", "invalid_api_key",
+                "missing or wrong API key");
+  return 1;
+}
+
+// Endpoints that answer without a key. The server never reads a body for them.
+static int keyless(const request *r, const char *path) {
+  return !strcmp(r->method, "OPTIONS") || !strcmp(path, "/health") ||
+         (!strcmp(r->method, "GET") &&
+          (!strcmp(path, "/favicon.svg") || !strcmp(path, "/favicon.ico")));
+}
+
+static void route(server *s, connection *c, request *r, const char *path) {
+  if (!strcmp(r->method, "OPTIONS")) {
+    respond_preflight(c);
   } else if (!strcmp(path, "/health")) {
-    respond_json(&c, 200,
+    respond_json(c, 200,
                  json_pack("{s:s,s:s}", "status", "ok", "version", QUENCH_VERSION));
-  } else if (!strcmp(r.method, "GET") && !strcmp(path, "/favicon.svg")) {
-    respond(&c, 200, "image/svg+xml", (const char *)quench_favicon_svg,
+  } else if (!strcmp(r->method, "GET") && !strcmp(path, "/favicon.svg")) {
+    respond(c, 200, "image/svg+xml", (const char *)quench_favicon_svg,
             sizeof quench_favicon_svg);
-  } else if (!strcmp(r.method, "GET") && !strcmp(path, "/favicon.ico")) {
-    respond(&c, 200, "image/x-icon", (const char *)quench_favicon_ico,
+  } else if (!strcmp(r->method, "GET") && !strcmp(path, "/favicon.ico")) {
+    respond(c, 200, "image/x-icon", (const char *)quench_favicon_ico,
             sizeof quench_favicon_ico);
-  } else if (!key_ok) {
-    respond_error(&c, 401, "invalid_request_error", "invalid_api_key",
-                  "missing or wrong API key");
-  } else if (!strcmp(r.method, "GET") && (!strcmp(path, "/models") ||
+  } else if (!strcmp(r->method, "GET") && (!strcmp(path, "/models") ||
                                            !strcmp(path, "/opencode/models"))) {
-    list_models(s, &c, !strcmp(path, "/opencode/models"));
-  } else if (!strcmp(r.method, "GET") && !strncmp(path, "/models/", 8) &&
+    list_models(s, c, !strcmp(path, "/opencode/models"));
+  } else if (!strcmp(r->method, "GET") && !strncmp(path, "/models/", 8) &&
              path[8]) {
     char id[256];
     url_decode(path + 8, id, sizeof id);
@@ -1711,101 +1756,81 @@ static void handle(server *s, int fd) {
     else
       found = lookup_non_llm(s, id);
     if (found)
-      respond_json(&c, 200, found);
+      respond_json(c, 200, found);
     else
-      respond_error(&c, 404, "invalid_request_error", "model_not_found",
+      respond_error(c, 404, "invalid_request_error", "model_not_found",
                     "model not found");
-  } else if (!strcmp(r.method, "POST") && !strcmp(path, "/models/load")) {
-    load_model(s, &c, &r);
-  } else if (!strcmp(r.method, "POST") && !strcmp(path, "/chat/completions")) {
-    chat(s, &c, &r);
-  } else if (!strcmp(r.method, "POST") && !strcmp(path, "/messages")) {
-    anthropic_messages(s, &c, &r);
-  } else if (!strcmp(r.method, "POST") && !strcmp(path, "/embeddings")) {
+  } else if (!strcmp(r->method, "POST") && !strcmp(path, "/models/load")) {
+    load_model(s, c, r);
+  } else if (!strcmp(r->method, "POST") && !strcmp(path, "/chat/completions")) {
+    chat(s, c, r);
+  } else if (!strcmp(r->method, "POST") && !strcmp(path, "/messages")) {
+    anthropic_messages(s, c, r);
+  } else if (!strcmp(r->method, "POST") && !strcmp(path, "/embeddings")) {
     int status;
     const char *message;
     json_t *result = qe_request(&s->embeddings, s->cfg->embedding_model.name,
-                                r.body, r.body_len, &status, &message);
+                                r->body, r->body_len, &status, &message);
     if (result)
-      respond_json(&c, status, result);
+      respond_json(c, status, result);
     else
-      respond_error(&c, status, status == 429 ? "rate_limit_error" :
+      respond_error(c, status, status == 429 ? "rate_limit_error" :
                     status == 500 ? "server_error" : "invalid_request_error",
                     status == 404 ? "model_not_found" : NULL, message);
-  } else if (!strcmp(r.method, "POST") && !strcmp(path, "/systemone")) {
-    systemone(s, &c, &r);
-  } else if (!strcmp(r.method, "GET") && !strncmp(path, "/quench/progress/", 17) &&
+  } else if (!strcmp(r->method, "POST") && !strcmp(path, "/systemone")) {
+    systemone(s, c, r);
+  } else if (!strcmp(r->method, "GET") && !strncmp(path, "/quench/progress/", 17) &&
              path[17]) {
-    quench_progress_get(&c, path + 17);
-  } else if (!strcmp(r.method, "GET") && !strcmp(path, "/quench/queue")) {
-    queue_status(s, &c);
-  } else if (!strcmp(r.method, "POST") && !strcmp(path, "/images/generations")) {
-    images_generations(s, &c, &r);
-  } else if (!strcmp(r.method, "POST") && !strcmp(path, "/images/edits")) {
-    images_edits(s, &c, &r);
-  } else if (!strcmp(r.method, "POST") && !strcmp(path, "/audio/speech")) {
-    audio_speech(s, &c, &r);
-  } else if (!strcmp(r.method, "POST") && !strcmp(path, "/audio/transcriptions")) {
-    audio_transcriptions(s, &c, &r);
-  } else if (!strcmp(r.method, "POST") && !strcmp(path, "/videos/generations")) {
-    videos_generations(s, &c, &r);
+    quench_progress_get(c, path + 17);
+  } else if (!strcmp(r->method, "GET") && !strcmp(path, "/quench/queue")) {
+    queue_status(s, c);
+  } else if (!strcmp(r->method, "POST") && !strcmp(path, "/images/generations")) {
+    images_generations(s, c, r);
+  } else if (!strcmp(r->method, "POST") && !strcmp(path, "/images/edits")) {
+    images_edits(s, c, r);
+  } else if (!strcmp(r->method, "POST") && !strcmp(path, "/audio/speech")) {
+    audio_speech(s, c, r);
+  } else if (!strcmp(r->method, "POST") && !strcmp(path, "/audio/transcriptions")) {
+    audio_transcriptions(s, c, r);
+  } else if (!strcmp(r->method, "POST") && !strcmp(path, "/videos/generations")) {
+    videos_generations(s, c, r);
   } else {
-    respond_error(&c, 404, "invalid_request_error", NULL, "unknown endpoint");
+    respond_error(c, 404, "invalid_request_error", NULL, "unknown endpoint");
   }
+}
+
+// Serves one connection. The headers alone settle who is answered, before the
+// server accepts a body.
+static void handle(void *context, int fd, sc_place *place) {
+  server *s = context;
+  connection c = {.fd = fd, .place = place, .read_s = place ? READ_S : READ_BUSY_S,
+                  .profile = getenv("QUENCH_PROFILE_DRAFT") != NULL};
+  request r;
+  int status = read_head(&c, &r);
+  char *query = strchr(r.path, '?');
+  if (query)
+    *query = 0;
+  const char *path = r.path;
+  if (!strncmp(path, "/v1/", 4))
+    path += 3;
+  if (!strcmp(r.method, "POST") && !strcmp(path, "/messages"))
+    c.anthropic = 1;
+  int open_to_all = keyless(&r, path);
+  if (!status && !refuse_access(s, &c, &r) && (open_to_all || !refuse_key(s, &c, &r))) {
+    if (!open_to_all)
+      status = read_body(&c, &r);
+    // A request that needs no key never holds a thread another client needs.
+    if (!status && (open_to_all || !place || !sc_arrived(place)))
+      route(s, &c, &r, path);
+  }
+  if (status > 0)
+    respond_error(&c, status, "invalid_request_error", NULL, status_text(status));
+  if (status >= 0)
+    drain(&c, &r);
   request_free(&r);
 }
 
-// Each connection is served on its own thread, so a request that waits for
-// the generation lane, or holds it, never keeps another connection (a health
-// check, the catalog, the queue status, a media lane) from being read. The
-// threads are bounded by the queue depth plus SPARE_CONNECTIONS; past that,
-// or when no thread can start, the accepting thread serves the connection
-// itself, as every worker did before.
-typedef struct { server *s; int fd; } connection_args;
-static atomic_uint connection_threads;
-
-static void *serve_connection(void *ctx) {
-  connection_args a = *(connection_args *)ctx;
-  free(ctx);
-  handle(a.s, a.fd);
-  close(a.fd);
-  atomic_fetch_sub(&connection_threads, 1);
-  return NULL;
-}
-
-static int spawn_connection(server *s, int fd) {
-  if (atomic_fetch_add(&connection_threads, 1) >= s->cfg->queue_depth + SPARE_CONNECTIONS) {
-    atomic_fetch_sub(&connection_threads, 1);
-    return -1;
-  }
-  connection_args *a = malloc(sizeof *a);
-  pthread_attr_t attr;
-  pthread_t thread;
-  int failed = !a || pthread_attr_init(&attr);
-  if (!failed) {
-    *a = (connection_args){s, fd};
-    // The main thread's stack size: it served every request of a one-worker
-    // server, and the engine runs on whichever thread holds the lane.
-    failed = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED) ||
-             pthread_attr_setstacksize(&attr, 8u << 20);
-#ifdef __APPLE__
-    // Darwin threads start at QOS_CLASS_DEFAULT whatever their creator's
-    // class; the engine runs here, so ask for performance cores.
-    if (!failed)
-      failed = pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INITIATED, 0);
-#endif
-    failed = failed || pthread_create(&thread, &attr, serve_connection, a);
-    pthread_attr_destroy(&attr);
-  }
-  if (failed) {
-    free(a);
-    atomic_fetch_sub(&connection_threads, 1);
-    return -1;
-  }
-  return 0;
-}
-
-typedef struct { server *s; int listener; } worker_args;
+typedef struct { sc_pool *pool; int listener; } worker_args;
 static void *serve_worker(void *ctx) {
   worker_args *args = ctx;
 #ifdef __APPLE__
@@ -1815,27 +1840,8 @@ static void *serve_worker(void *ctx) {
   if (qos_class_self() < QOS_CLASS_USER_INITIATED)
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
 #endif
-  for (;;) {
-    int fd = accept(args->listener, NULL, NULL);
-    if (fd < 0) {
-      if (errno == EINTR || errno == ECONNABORTED) continue;
-      if (errno == EMFILE || errno == ENFILE) {
-        // Every descriptor is in use: wait for a connection to finish.
-        nanosleep(&(struct timespec){.tv_nsec = 50000000}, NULL);
-        continue;
-      }
-      return NULL;
-    }
-    int one = 1;
-    struct timeval wait = {.tv_sec = 60};
-    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &wait, sizeof wait);
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof wait);
-    if (spawn_connection(args->s, fd)) {
-      handle(args->s, fd);
-      close(fd);
-    }
-  }
+  sc_accept(args->pool, args->listener);
+  return NULL;
 }
 
 int main(int argc, char **argv) {
@@ -1869,12 +1875,13 @@ int main(int argc, char **argv) {
   const char *host = "127.0.0.1";
   int port = 8090;
   const char *models_dir = NULL;
-  char metallib[PATH_MAX];
-  snprintf(metallib, sizeof metallib, "%s", argv[0]);
-  char *slash = strrchr(metallib, '/');
-  snprintf(slash ? slash + 1 : metallib,
-           sizeof metallib - (size_t)(slash ? slash + 1 - metallib : 0),
-           "stages.metallib");
+  // The files that come with the server lie beside it (program_path.h).
+  char program[PATH_MAX], metallib[PATH_MAX];
+  if (qd_program_path(program, sizeof program) ||
+      qd_beside(program, "stages.metallib", metallib, sizeof metallib)) {
+    fprintf(stderr, "cannot find the folder quench-server is in\n");
+    return 1;
+  }
   cfg.metallib = metallib;
   const char *prefix_dir = NULL, *park_dir = NULL;
   uint64_t prefix_bytes = 0, park_disk_bytes = 0;
@@ -1997,7 +2004,11 @@ int main(int argc, char **argv) {
       }
     } else if (!strcmp(a, "--host"))
       host = value;
-    else if (!strcmp(a, "--port")) {
+    else if (!strcmp(a, "--allow-origin")) {
+      if (sa_allow(&cfg.access, value))
+        return usage_exit("--allow-origin takes SCHEME://HOST[:PORT], such as "
+                          "http://localhost:3000, up to 16 times");
+    } else if (!strcmp(a, "--port")) {
       long n;
       if (parse_int(value, 0, UINT16_MAX, &n))
         return usage_exit("invalid --port");
@@ -2285,6 +2296,16 @@ int main(int argc, char **argv) {
       } else if (pol->nvfp4_named_only && i && !specified[CACHE_KV][i]) {
         slot->cache.kv_cache_q4 = 0;
       }
+      if (!qd_policy_has(pol, QD_CAP_INT8_PREFILL)) {
+        if ((!i || specified[CACHE_PREFILL][i]) && slot->cache.prefill == QD_PREFILL_INT8) {
+          char msg[128];
+          snprintf(msg, sizeof msg, "%s has no 8-bit prompt processing (use --prefill bf16)",
+                   pol->display_name);
+          return usage_exit(msg);
+        }
+        // An alternate without the kernels ignores the server-wide choice.
+        slot->cache.prefill = QD_PREFILL_BF16;
+      }
     }
     if (pol->supports_tuning && !global_kv && !specified[CACHE_KV][i])
       slot->cache.kv_cache_q4 = tune_default_nvfp4();
@@ -2427,7 +2448,7 @@ int main(int argc, char **argv) {
       say("warning: %s", fit.message);
   }
   if (cfg.embedding_model.dir[0]) {
-    int rc = qe_lane_open(&s.embeddings, cfg.embedding_lane_lib, argv[0],
+    int rc = qe_lane_open(&s.embeddings, cfg.embedding_lane_lib, program,
                           cfg.embedding_model.dir, error, sizeof error);
     if (rc == QD_LANE_ABI_MISMATCH) {
       say("warning: %s; embedding lane disabled", error);
@@ -2456,7 +2477,7 @@ int main(int argc, char **argv) {
   ql_set_evict(&s.lanes, QL_LANE_IMAGE, evict_image_lane, &s);
   double t0 = now();
   if (cfg.image_model_count) {
-    int rc = qm_load_image_lane_api(cfg.image_lane_lib, argv[0], &s.image_api,
+    int rc = qm_load_image_lane_api(cfg.image_lane_lib, program, &s.image_api,
                                     error, sizeof error);
     if (rc == QD_LANE_ABI_MISMATCH) {
       say("warning: %s; image lane disabled", error);
@@ -2476,7 +2497,7 @@ int main(int argc, char **argv) {
     }
   }
   if (cfg.tts_model_count || cfg.asr_model_count) {
-    int rc = qm_load_voice_lane_api(cfg.voice_lane_lib, argv[0], &s.voice_api,
+    int rc = qm_load_voice_lane_api(cfg.voice_lane_lib, program, &s.voice_api,
                                     error, sizeof error);
     if (rc == QD_LANE_ABI_MISMATCH) {
       say("warning: %s; voice lane disabled", error);
@@ -2504,7 +2525,7 @@ int main(int argc, char **argv) {
     }
   }
   if (cfg.video_model_count) {
-    if (qm_find_media_bin(cfg.media_bin, argv[0], s.media_bin,
+    if (qm_find_media_bin(cfg.media_bin, program, s.media_bin,
                           sizeof s.media_bin, error, sizeof error)) {
       fprintf(stderr, "%s\n", error);
       return 1;
@@ -2540,6 +2561,7 @@ int main(int argc, char **argv) {
   int one = 1;
   setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
   struct sockaddr_in address = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port)};
+  cfg.access.bind = host;
   if (inet_pton(AF_INET, host, &address.sin_addr) != 1 ||
       bind(listener, (struct sockaddr *)&address, sizeof address) ||
       listen(listener, 64)) {
@@ -2549,13 +2571,13 @@ int main(int argc, char **argv) {
   if (cfg.model_count) {
     const qd_provider_policy *primary_pol =
         qd_provider_policy_for_arch(cfg.models[0].arch);
-    say("serving %s (%s, ~%.1f GiB) on http://%s:%d/v1 (quench %s, context %u, prefix reuse %s, kv-cache %s, draft %s, %u chat + %u image + %u tts + %u asr + %u video, gpu budget %.1f GiB) after %.1f s",
+    say("serving %s (%s, ~%.1f GiB) on http://%s:%d/v1 (quench %s, context %u, prefix reuse %s, kv-cache %s, prefill %s, draft %s, %u chat + %u image + %u tts + %u asr + %u video, gpu budget %.1f GiB) after %.1f s",
         cfg.models[0].name, qd_engine_arch(s.engine),
         (double)llm_resident_bytes(&s, 0) / (double)(1ull << 30), host, port,
         QUENCH_VERSION, cfg.models[0].cache.capacity,
         cfg.reuse && qd_policy_has(primary_pol, QD_CAP_REUSE) ? "on" : "off",
         cfg.models[0].cache.kv_cache_q4 ? "nvfp4" : "bf16",
-        qd_engine_draft_mode(s.engine), cfg.model_count, cfg.image_model_count,
+        qd_engine_prefill(s.engine), qd_engine_draft_mode(s.engine), cfg.model_count, cfg.image_model_count,
         cfg.tts_model_count, cfg.asr_model_count, cfg.video_model_count,
         cfg.gpu_budget_gib, now() - t0);
   }
@@ -2580,7 +2602,13 @@ int main(int argc, char **argv) {
   if (s.classifier)
     say("serving Decision %s (%s, %d tokens) on http://%s:%d/v1/systemone",
         cfg.decision_model.name, cfg.decision_cpu ? "CPU" : "Metal", DECISION_CONTEXT, host, port);
-  worker_args work = {&s, listener};
+  sc_pool connections = {.serve = handle, .context = &s,
+                         .limit = cfg.queue_depth + SPARE_CONNECTIONS};
+  if (sc_init(&connections)) {
+    say("cannot start the connection threads");
+    return 1;
+  }
+  worker_args work = {&connections, listener};
   pthread_t timer, planner;
   int planning = cfg.model_count > 1 && !pthread_create(&planner, NULL, plan_alternates, &s);
   memory_start(&s);
@@ -2597,7 +2625,7 @@ int main(int argc, char **argv) {
   }
   serve_worker(&work);
   // Other threads may still be serving: leave without tearing the engine down.
-  if (cfg.parallel > 1 || atomic_load(&connection_threads)) exit(1);
+  if (cfg.parallel > 1 || sc_busy(&connections)) exit(1);
   if (cfg.warm > 0) {
     timer_stop = 1;
     ql_wake_all(&s.lanes);

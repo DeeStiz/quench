@@ -32,6 +32,7 @@ typedef struct {
 typedef struct {
   uint32_t capacity, chunk, depth, vocab_limit, copy_gram;
   int nvfp4, batch_verify, dspark;
+  int int8_prefill; // prompt batches multiply 8-bit inputs (src/int8_prefill.h)
   const char *dflash_dir;
   uint32_t prompt, tokens; // one request (tokens at least 1), or prompt 0
   qd_plan_requant requant; // Mistral 5 only
@@ -155,6 +156,6 @@ typedef struct {
 
 extern const qd_family_planner qd_plan_qwen4, qd_plan_inkling2,
     qd_plan_nemotron_h, qd_plan_qwen35, qd_plan_gemma4, qd_plan_mistral5,
-    qd_plan_muse_glimmer, qd_plan_lfm3;
+    qd_plan_muse_glimmer, qd_plan_lfm3, qd_plan_decoder;
 
 #endif

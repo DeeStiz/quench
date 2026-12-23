@@ -50,7 +50,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import nemochonk_reference as R  # noqa: E402
 
-PIN = "6a251f8"  # text source commit
+PIN = "fe91bd2752400ff462f29c404d831d27b98017be"  # text source commit
 TEXT_FILES = ["docs/memory-planning.md", "docs/nemochonk.md", "docs/server.md", "docs/experiments.md"]
 
 MATS4 = ["attention.wq", "attention.wk", "attention.wv", "attention.wo",

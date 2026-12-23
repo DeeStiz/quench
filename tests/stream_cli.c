@@ -11,13 +11,18 @@
 //   "turn_mark": N for qd_engine_request.turn_mark.
 //   Add "progress": true to return the prefill boundaries reported through
 //   prefill_progress, or "cancel_at": N to also cancel at the first one >= N.
+//   Add "dump": PATH to write the BF16 logits behind each output ID (uint16,
+//   one row of the vocabulary per ID). Open the engine without drafts for it.
 //   {"close": true}
 // and prints one JSON result line per request.
 // Glimmer only: "follow_ids" feeds recorded IDs back through the mutable
 // stream callback. "steps" retains each target draw and the draft counters
 // immediately before replacing it, plus elapsed wall time from stream start.
+// "row_file": PATH writes the BF16 scores behind every draw to PATH, with or
+// without "follow_ids".
 #include "../src/adapter.h"
 #include "../src/engine.h"
+#include "../src/int8_prefill.h"
 #include "../src/turn_state.h"
 
 #include <jansson.h>
@@ -37,10 +42,16 @@ typedef struct {
   json_t *follow, *steps;
   const qd_engine_result *result;
   double start;
+  qd_engine *engine;
+  FILE *rows;
+  uint32_t call, accepted; // of the block being read, for rows
   json_t *progress;
   uint32_t cancel_at;
   uint32_t preempt_at;
   int preempted;
+  qd_engine *e;
+  FILE *dump;
+  int dump_failed;
 } sink;
 
 static int on_preempt(void *context, uint32_t generated) {
@@ -79,9 +90,31 @@ static int valid_path(qd_engine *e, const json_t *path, uint32_t count) {
   return 1;
 }
 
+// A verified block leaves one row of scores per input. The drafts accepted
+// since it ran say which row the next ID was drawn from.
+static void write_row(sink *s) {
+  const uint32_t *mtp = s->result->mtp;
+  if (mtp[2] != s->call) {
+    s->call = mtp[2];
+    s->accepted = mtp[1];
+  }
+  uint32_t vocab = 0;
+  const uint16_t *rows = qd_engine_logits(s->engine, &vocab);
+  fwrite(rows + (size_t)(mtp[1] - s->accepted) * vocab, sizeof *rows, vocab, s->rows);
+}
+
 static int emit(void *context, uint32_t *ids, uint32_t count) {
   sink *s = context;
+  if (s->dump) {
+    uint32_t n = 0;
+    const uint16_t *row = qd_engine_logits(s->e, &n);
+    // A drafted block emits several IDs but keeps one row: refuse it.
+    if (count != 1 || s->result->mtp[0] || !row || fwrite(row, sizeof *row, n, s->dump) != n)
+      s->dump_failed = 1;
+  }
   for (uint32_t i = 0; i < count; ++i) {
+    if (s->rows)
+      write_row(s);
     if (s->follow) {
       json_array_append_new(s->steps, json_pack("[i,i,i,f]", (int)ids[i],
                             (int)s->result->mtp[0], (int)s->result->mtp[1],
@@ -123,7 +156,8 @@ int main(void) {
       int plain = arch == QD_ARCH_NEMOTRON_H ||
                   arch == QD_ARCH_QWEN35 || arch == QD_ARCH_GEMMA4 ||
                   arch == QD_ARCH_MISTRAL5 ||
-                  arch == QD_ARCH_MUSE_GLIMMER || arch == QD_ARCH_LFM3;
+                  arch == QD_ARCH_MUSE_GLIMMER || arch == QD_ARCH_LFM3 ||
+                  arch == QD_ARCH_QWEN3;
       json_t *ld = json_object_get(open, "loop_depth");
       if (json_is_integer(ld)) {
         char depth[16];
@@ -136,6 +170,15 @@ int main(void) {
       if (!kv)
         kv = getenv("STREAM_CLI_KV_CACHE");
       const char *df = json_string_value(json_object_get(open, "dflash"));
+      // "prefill": "auto", "bf16" or "int8"; STREAM_CLI_PREFILL is its default.
+      const char *precision = json_string_value(json_object_get(open, "prefill"));
+      if (!precision)
+        precision = getenv("STREAM_CLI_PREFILL");
+      qd_prefill prefill = QD_PREFILL_DEFAULT;
+      if (precision && qd_prefill_parse(precision, &prefill)) {
+        fputs("invalid prefill (auto, bf16 or int8)\n", stderr);
+        return 1;
+      }
       qd_engine_options o = {
           .capacity = (uint32_t)json_integer_value(json_object_get(open, "capacity")),
           .chunk = (uint32_t)json_integer_value(json_object_get(open, "chunk")),
@@ -152,13 +195,13 @@ int main(void) {
                               : (uint64_t)json_integer_value(json_object_get(open, "glimmer_prefix_bytes")),
           .park_count = (uint32_t)json_integer_value(json_object_get(open, "park")),
           .park_bytes = (uint64_t)json_integer_value(json_object_get(open, "park_bytes")),
-          .kv_cache_q4 = kv && !strcmp(kv, "nvfp4"),
+          .kv_cache_q4 = kv && !strcmp(kv, "nvfp4"), .prefill = prefill,
           .no_dspark = json_is_true(json_object_get(open, "no_dspark")),
           .dflash_max_rows = (uint32_t)json_integer_value(json_object_get(open, "dflash_max_rows")),
           .dflash_dir = df, .mtp_optional = arch == QD_ARCH_QWEN4};
       // Copy drafts on the copy-only adapters ("copy_gram": N in open).
       if (arch == QD_ARCH_GEMMA4 || arch == QD_ARCH_NEMOTRON_H || arch == QD_ARCH_QWEN35 ||
-          arch == QD_ARCH_MISTRAL5 || arch == QD_ARCH_LFM3) {
+          arch == QD_ARCH_MISTRAL5 || arch == QD_ARCH_LFM3 || arch == QD_ARCH_QWEN3) {
         // STREAM_CLI_COPY_GRAM supplies a default, so wrapper tests that
         // open their own engines can run with copies on.
         const char *dflt = getenv("STREAM_CLI_COPY_GRAM");
@@ -172,7 +215,7 @@ int main(void) {
       e = qd_engine_open(json_string_value(json_object_get(open, "model")),
                          json_string_value(json_object_get(open, "metallib")), &o,
                          error, sizeof error);
-      printf("{\"opened\": %s}\n", e ? "true" : "false");
+      printf("{\"opened\": %s, \"prefill\": \"%s\"}\n", e ? "true" : "false", qd_engine_prefill(e));
       if (!e)
         fprintf(stderr, "%s\n", error);
     } else if (json_object_get(c, "close")) {
@@ -188,7 +231,11 @@ int main(void) {
       uint32_t *stop = array(json_object_get(c, "stops"), &stops);
       sink s = {.out = json_array(),
                 .stop_after = (uint32_t)json_integer_value(json_object_get(c, "stop_after")),
-                .follow = json_object_get(c, "follow_ids")};
+                .follow = json_object_get(c, "follow_ids"),
+                .e = e};
+      const char *dump = json_string_value(json_object_get(c, "dump"));
+      if (dump && !(s.dump = fopen(dump, "wb")))
+        s.dump_failed = 1;
       qd_engine_request q = {
           .ids = ids, .count = count,
           .max_tokens = (uint32_t)json_integer_value(json_object_get(c, "max_tokens")),
@@ -234,12 +281,16 @@ int main(void) {
       qd_engine_result r;
       int status = -1;
       int fixed = json_is_true(json_object_get(c, "fixed"));
+      const char *row_file = json_string_value(json_object_get(c, "row_file"));
       int invalid = (s.follow && (fixed || stops || s.stop_after ||
                                   !valid_path(e, s.follow, q.max_tokens))) ||
-                    (want_resume && !saved_turn);
+                    (row_file && (fixed || !e || strcmp(qd_engine_arch(e), "muse_glimmer") ||
+                                  !(s.rows = fopen(row_file, "wb")))) ||
+                    (want_resume && !saved_turn) || (dump && (fixed || s.dump_failed));
+      s.result = &r;
+      s.engine = e;
       if (s.follow && !invalid) {
         s.steps = json_array();
-        s.result = &r;
         s.start = seconds();
       }
       if (e && fixed && !invalid) {
@@ -265,10 +316,19 @@ int main(void) {
           new_turn_saved = 1;
         }
       }
+      if (s.rows) {
+        int failed = ferror(s.rows);
+        if (fclose(s.rows) || failed)
+          return 1;
+      }
+      if (s.dump && fclose(s.dump))
+        s.dump_failed = 1;
+      status = status || s.dump_failed;
       json_t *result = status
-          ? json_pack("{s:s}", "error", invalid ? (want_resume && !saved_turn
+          ? json_pack("{s:s}", "error", s.dump_failed ? "cannot write the logits of each output ID"
+                                        : invalid ? (want_resume && !saved_turn
                                                         ? "no saved turn state"
-                                                        : "invalid Glimmer follow_ids")
+                                                        : "invalid Glimmer follow_ids or row_file")
                                                   : e ? qd_engine_error(e) : "no engine")
           : json_pack("{s:o,s:i,s:i,s:i,s:f,s:f,s:f,s:i,s:i,s:I,s:i,s:I,s:f,s:i,s:i}", "out", s.out,
                       "reused", (int)r.reused, "source", (int)r.reuse_source,

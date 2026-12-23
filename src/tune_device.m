@@ -1,6 +1,8 @@
 // Native first-run calibration. Profiles contain numeric choices, never code.
 #include "adapter.h"
 #include "hardware.h"
+#include "int8_prefill.h"
+#include "program_path.h"
 #include "tuning.h"
 #import <CommonCrypto/CommonDigest.h>
 #import <Foundation/Foundation.h>
@@ -20,10 +22,9 @@ static void gpuSupport(id<MTLDevice> gpu, qd_hardware *hw, qd_gpu_support *suppo
   qd_hardware_support(hw, support);
 }
 
-// Whether the defaults measured on the verified GPU family apply here: the
-// kernel calibration profiles and the 131,072-position default. Taken from
-// the capability layer (src/hardware_common.c), which QUENCH_GPU_FAMILY can
-// lower to simulate an older GPU.
+// Whether the defaults measured on the verified GPU family apply here. Taken
+// from the capability layer (src/hardware_common.c), which QUENCH_GPU_FAMILY
+// can lower to simulate an older GPU.
 static BOOL tunedDefaults(id<MTLDevice> gpu) {
   qd_hardware hw;
   qd_gpu_support support;
@@ -33,7 +34,8 @@ static BOOL tunedDefaults(id<MTLDevice> gpu) {
 
 // This record is hashed into the profile key (keyFor) and saved in each
 // profile. Adding, renaming or retyping a key orphans every saved profile,
-// so "apple10" keeps its name: it is true where tunedDefaults is.
+// so "apple10" keeps its name: it is true where tunedDefaults is. It does not
+// decide who is calibrated; it keeps a simulated older GPU's profile apart.
 static NSDictionary *hardware(void) {
   id<MTLDevice> gpu = MTLCreateSystemDefaultDevice();
   NSProcessInfo *host = NSProcessInfo.processInfo;
@@ -146,7 +148,7 @@ static NSDictionary *profile(NSString *library, BOOL refresh, BOOL deep,
                              BOOL show) {
   NSDictionary *hw = hardware();
   NSString *key = keyFor(hw, library);
-  if (!key || ![hw[@"apple10"] boolValue])
+  if (!key)
     return nil;
   NSString *path = [directory()
       stringByAppendingPathComponent:[key stringByAppendingString:@".json"]];
@@ -313,8 +315,8 @@ void tune_apply(tune_options options, const char *model, const char *library,
 }
 
 static NSString *sibling(NSString *file) {
-  return [NSBundle.mainBundle.executablePath.stringByDeletingLastPathComponent
-      stringByAppendingPathComponent:file];
+  char path[PATH_MAX];
+  return qd_beside_program(file.UTF8String, path, sizeof path) ? file : @(path);
 }
 
 static NSDictionary *probe(NSString *model, int chunk, NSArray *ids, int tokens,
@@ -512,6 +514,16 @@ int tune_command(int argc, char **argv) {
         @"simulated" : hw.simulated ? @YES : @NO,
         @"status" : @(qd_gpu_status_name(support.status)),
         @"summary" : @(support.summary)
+      };
+      // --prefill for the families that have the 8-bit kernels: what leaving it
+      // out means, and what auto picks here and why.
+      char why[160];
+      int unset = qd_int8_prefill(QD_PREFILL_DEFAULT, &hw, NULL, 0);
+      int chosen = qd_int8_prefill(QD_PREFILL_AUTO, &hw, why, sizeof why);
+      report[@"prefill"] = @{
+        @"default" : unset ? @"int8" : @"bf16",
+        @"auto" : chosen ? @"int8" : @"bf16",
+        @"auto_reason" : @(why)
       };
       printJSON(report, stdout);
       return 0;

@@ -5,8 +5,8 @@
 # src/stage_session.c is the shared stage device several components borrow
 # (qd_engine_open_in_session); adapter.c refers to it, so every engine binary
 # links it.
-ENGINE_SOURCES += src/qwen35_ops.c src/qwen35_config.c src/qwen35_forward.c src/qwen35.c src/stage_session.c
-STAGE_AIR += build/qwen35_ops.air build/qwen35_prefill.air
+ENGINE_SOURCES += src/qwen35_ops.c src/qwen35_step.c src/qwen35_config.c src/qwen35_forward.c src/qwen35.c src/stage_session.c
+STAGE_AIR += build/qwen35_ops.air build/qwen35_step.air build/qwen35_prefill.air
 
 # Config, loop sidecar and every tensor role against the safetensors headers
 # (CPU only: no Metal, no tensor payloads). QWEN35_MODEL defaults to the
@@ -50,6 +50,17 @@ qwen35-prefill-test: build/stage_device.dylib build/stages.metallib
 # kernels (near ties and prompt-end KL).
 qwen35-prefill-accuracy: build/qwen35_cli build/stages.metallib
 	sh tests/qwen35_gpu_guard.sh $(QWEN35_PYTHON) tests/qwen35_prefill_accuracy.py "$(QWEN35_MODEL)"
+
+# The decode kernels against float64 with the row kernels' error as the
+# yardstick, and blocks against one-row steps bit for bit (GPU, synthetic).
+.PHONY: qwen35-step-test qwen35-decode-accuracy
+qwen35-step-test: build/stage_device.dylib build/stages.metallib
+	sh tests/qwen35_gpu_guard.sh $(QWEN35_PYTHON) tests/qwen35_step_test.py build/stage_device.dylib build/stages.metallib
+
+# Real checkpoint: the decode kernels against the row kernels (near ties and
+# mean KL), and copied drafts against plain decoding.
+qwen35-decode-accuracy: build/qwen35_cli build/quench-generate build/stages.metallib
+	sh tests/qwen35_gpu_guard.sh $(QWEN35_PYTHON) tests/qwen35_decode_accuracy.py "$(QWEN35_MODEL)"
 
 # The opt-in NVFP4 KV append and attention kernels against a numpy encoder and
 # float64 attention, and chunks against one-row steps (GPU, synthetic).

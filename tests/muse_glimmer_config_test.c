@@ -26,6 +26,15 @@ static int count_alloc(void *ctx, uint64_t bytes) {
   return ++(*next);
 }
 
+// Records the size behind each handle.
+static uint64_t sizes_by_handle[256];
+static int sized_alloc(void *ctx, uint64_t bytes) {
+  int handle = count_alloc(ctx, bytes);
+  assert(handle < 256);
+  sizes_by_handle[handle] = bytes;
+  return handle;
+}
+
 typedef struct {
   char name[160];
   const char *dtype;
@@ -698,7 +707,7 @@ static uint32_t count_affine(const qd_op *ops, uint32_t n, uint32_t *packed, uin
   *packed = *gated = 0;
   for (uint32_t i = 0; i < n; ++i) {
     const char *name = ops[i].kernel;
-    affine += !strncmp(name, "affine_", 7);
+    affine += !strncmp(name, "affine_", 7) && strcmp(name, "affine_embed");
     *gated += strstr(name, "affine_") && strstr(name, "_swiglu");
     *packed += strstr(name, "_q4") && !strncmp(name, "mg15_", 5);
     *packed += !strncmp(name, "mg15_direct", 11) || !strncmp(name, "mg15_verify", 11);
@@ -735,6 +744,9 @@ static void test_affine_graphs(qd_op *ops, uint8_t *plan) {
       if (file == 9)
         g.cfg.projection[7][MG15_MLP_UP].bits = 6;
       mg15_graph_formats(&g);
+      // The 8-bit kernels read packed INT4, so an affine file ignores the choice.
+      g.int8_prefill = file & 1u;
+      assert(!mg15_graph_int8(&g));
       assert(g.head.format.bits == f.bits && g.embed.format.table == f.table);
       for (uint32_t i = 0; i < g.cfg.layers; ++i)
         for (uint32_t w = 0; w < MG15_PROJECTIONS; ++w)
@@ -762,7 +774,7 @@ static void test_affine_graphs(qd_op *ops, uint8_t *plan) {
           assert(affine == 52u * 7u + split + (logits ? 1u : 0u) - skipped);
           // The assistant's projections of the prompt stay packed.
           assert(!packed == !draft);
-          assert(!strcmp(ops[0].kernel, "mg15_affine_embed") && ops[0].params[2]);
+          assert(!strcmp(ops[0].kernel, "affine_embed") && ops[0].params[2]);
           assert(ops[0].params[3] == f.bits && ops[0].params[4] == 64u);
           assert(ops[0].params[5] == (f.table == QD_TYPE_F16));
         }
@@ -786,7 +798,7 @@ static void test_affine_graphs(qd_op *ops, uint8_t *plan) {
         assert(!qd_plan_ops(ops, n, plan) && g.scratch.bytes == primed);
         check_kernels(&g, ops, n);
         assert(count_affine(ops, n, &packed, &gated) == 1u && packed && !gated);
-        assert(!strcmp(ops[0].kernel, "mg15_affine_embed") && !ops[0].params[2]);
+        assert(!strcmp(ops[0].kernel, "affine_embed") && !ops[0].params[2]);
         assert(!strcmp(ops[n - 4].kernel,
                        qd_affine_kernels(f)[rows <= 6 ? rows - 2 : QD_AFFINE_TILE]));
         // One proposal never uses the shortlist.
@@ -806,6 +818,81 @@ static void test_affine_graphs(qd_op *ops, uint8_t *plan) {
   uint32_t n = 0;
   assert(mg15_graph_build(&g, 0, 1, 1, ops, MG15_MAX_OPS, &n));
   assert(strstr(g.error, "no affine kernel for a"));
+  qd_scratch_free(&g.scratch);
+}
+
+// Prompt batches on 8-bit inputs: every target projection from 64 rows up, one
+// pack per distinct input, and nothing else.
+static void test_int8(qd_op *ops, uint8_t *plan) {
+  mg15_draft d = {.slots = 4095 + MGDF_BLOCK};
+  mg15_graph g = {.capacity = 65536, .draft = &d, .int8_prefill = 1};
+  g.cfg = (mg15_config){.layers = 52, .hidden = MGDF_H, .vocab = MGDF_VOCAB,
+                         .intermediate = MGDF_FF, .heads = 32, .kv_heads = 2,
+                         .head_dim = 128, .sliding_window = MGDF_WINDOW};
+  for (uint32_t i = 0; i < g.cfg.layers; ++i) {
+    mg15_layer_handles *l = &g.layers[i];
+    g.cfg.is_sliding[i] = i % 4 != 3;
+    l->slots = g.cfg.is_sliding[i] ? 4095 : g.capacity;
+    l->mlp_gate = (mg15_matrix){.packed = 5001, .scale = 5002, .offset = 5003};
+    l->mlp_up = (mg15_matrix){.packed = 5004, .scale = 5005, .offset = 5006};
+  }
+  int next = 0;
+  g.scratch = (qd_scratch_pool){.context = &next, .create = sized_alloc, .lowest_handle = 1};
+  assert(!mg15_graph_prime(&g, 2048u, ops, MG15_MAX_OPS));
+  uint64_t primed = g.scratch.bytes;
+  static const uint32_t sizes[] = {1,  8,   15,  16,   63,   64,   65,   127,
+                                   128, 500, 1023, 1024, 1025, 1087, 2047, 2048};
+  for (size_t t = 0; t < sizeof sizes / sizeof *sizes; ++t)
+    for (int logits = 0; logits <= 1; ++logits) {
+      uint32_t rows = sizes[t], n = 0, packs = 0, products = 0, glu = 0, bf16 = 0;
+      uint32_t input = 0, codes = 0, steps = 0, m = 0, k = 0;
+      assert(!mg15_graph_build(&g, 2305u, rows, logits, ops, MG15_MAX_OPS, &n));
+      assert(!qd_plan_ops(ops, n, plan) && g.scratch.bytes == primed);
+      check_kernels(&g, ops, n);
+      for (uint32_t i = 0; i < n; ++i) {
+        const qd_op *op = &ops[i];
+        if (!strcmp(op->kernel, "int8_pack")) {
+          input = op->buffers[0], codes = op->buffers[1], steps = op->buffers[2];
+          k = op->params[0], m = op->params[2];
+          assert(op->groups[0] == k / 256u && op->groups[1] == (m + 63u) / 64u * 64u);
+          assert(sizes_by_handle[input] >= (uint64_t)k * m * 2u);
+          assert(sizes_by_handle[codes] >= (uint64_t)k * op->groups[1]);
+          assert(sizes_by_handle[steps] >= (uint64_t)k / 256u * op->groups[1] * 16u);
+          ++packs;
+        } else if (!strncmp(op->kernel, "int8_", 5)) {
+          // It reads the codes last packed, for the same shape.
+          assert(op->count == 6 && op->buffers[0] == codes && op->buffers[5] == steps);
+          assert(op->params[0] == k && op->params[2] == m && op->width == 128u);
+          assert(op->groups[0] * 64u == op->params[1] && op->groups[1] == (m + 63u) / 64u);
+          assert(op->buffers[4] != codes && op->buffers[4] != steps);
+          if (strcmp(op->kernel, "int8_packed_q4")) {
+            // The gate's product is in place before the up projection folds it.
+            assert(!strcmp(ops[i - 1].kernel, "int8_packed_q4") && plan[i]);
+            assert(ops[i - 1].buffers[4] == op->buffers[4] && ops[i - 1].buffers[1] == 5001);
+            assert(op->buffers[1] == 5004 && op->params[1] == MGDF_FF);
+            ++glu;
+          }
+          ++products;
+        } else if (!strcmp(op->kernel, "mg15_q4_staged") || !strcmp(op->kernel, "mg15_direct_q4") ||
+                   !strcmp(op->kernel, "mg15_q4_swiglu") || !strcmp(op->kernel, "mg15_direct_swiglu")) {
+          ++bf16;
+        } else {
+          assert(!codes || (op->buffers[0] != codes && op->buffers[0] != steps));
+        }
+      }
+      // Without logits the last layer stops at its keys and values.
+      uint32_t full = g.cfg.layers - !logits, assistant = 1u + 2u * MGDF_LAYERS;
+      int on = rows >= 64u;
+      assert(packs == (on ? 4u * full + !logits : 0u));
+      assert(products == (on ? 8u * full + 2u * !logits : 0u) && glu == (on ? full : 0u));
+      if (rows >= 16u)
+        assert(bf16 == assistant + (on ? 0u : 7u * full + 2u * !logits));
+    }
+  // Drafts are verified on the decode path.
+  uint32_t n = 0;
+  assert(!mg15_graph_build(&g, 100u, MGDF_MAX_VERIFY, MG15_VERIFY, ops, MG15_MAX_OPS, &n));
+  for (uint32_t i = 0; i < n; ++i)
+    assert(strncmp(ops[i].kernel, "int8_", 5));
   qd_scratch_free(&g.scratch);
 }
 
@@ -962,6 +1049,7 @@ int main(void) {
   }
   qd_scratch_free(&g.scratch);
   test_assistant(ops, plan);
+  test_int8(ops, plan);
   test_affine_graphs(ops, plan);
   test_affine_files(dir);
   free(ops);

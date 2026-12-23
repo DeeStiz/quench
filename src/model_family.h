@@ -28,8 +28,13 @@ typedef enum {
   QD_ARCH_MISTRAL5 = 6,
   QD_ARCH_MUSE_GLIMMER = 7,
   QD_ARCH_LFM3 = 8,
+  QD_ARCH_QWEN3 = 9,
   QD_ARCH_COUNT
 } qd_arch;
+
+// What runs a family: an adapter and planner of its own, or the shared decoder
+// (src/decoder.c, src/plan_decoder.c), which reads its shape from the config.
+typedef enum { QD_ENGINE_OWN, QD_ENGINE_DECODER } qd_engine_kind;
 
 // Static family support. Configured modes and loaded weights are separate;
 // media bits are further narrowed per checkpoint by its connector.
@@ -39,19 +44,16 @@ enum {
   QD_CAP_DSPARK = 256u, QD_CAP_IMAGE = 512u, QD_CAP_AUDIO = 1024u,
   QD_CAP_VIDEO = 2048u, QD_CAP_TOOLS = 4096u,
   QD_CAP_REPETITION = 16384u, // applies qd_engine_sampling.repetition
-  QD_CAP_LOOP_DEPTH = 8192u // accepts --loop-depth (an ACE loop sidecar)
+  QD_CAP_LOOP_DEPTH = 8192u, // accepts --loop-depth (an ACE loop sidecar)
+  QD_CAP_INT8_PREFILL = 32768u // accepts --prefill int8 (src/int8_prefill.h)
 };
 
 // Tokenizer behaviours that differ by family (tokenizer.json path only).
 enum {
   QD_TOK_GEMMA_BPE = 1u,     // Gemma 4 Unicode BPE with byte fallback
-  QD_TOK_NEMOTRON_H = 2u,    // ignore_merges, [INST]-style specials
+  QD_TOK_NEMOTRON_H = 2u,    // [INST]-style specials
   QD_TOK_DUST = 4u,          // Sandflow single-turn Sand3D template
   QD_TOK_TEKKEN = 8u,        // Mistral tekken.json: specials at IDs 0-999
-  QD_TOK_IGNORE_MERGES = 16u, // HF ByteLevel BPE ignore_merges without [INST] specials
-  QD_TOK_TIKTOKEN = 32u,     // tokenizer.json of a tiktoken encoding (Qwen4
-                             // mlx-lm exports): tiktoken.model's piece pattern,
-                             // and a piece in the vocabulary is one ID
   QD_TOK_QWEN38_TEMPLATE = 64u, // Qwen3.8 chat_template.jinja on qwen3_5
   QD_TOK_CASCADE3_TEMPLATE = 128u, // Cascade-3 chat_template.jinja on nemotron_h
   QD_TOK_LFM3_TRIM_TEMPLATE = 256u, // LFM3 template revision that trims system
@@ -75,13 +77,17 @@ typedef struct {
   const char *display_name; // human-readable
   const qd_family_match *matches;
   uint32_t match_count;
+  // When set, config.json has to name this class in architectures. Draft models
+  // declare the model_type of their target, but a class of their own.
+  const char *architecture;
+  qd_engine_kind engine;
   uint32_t capabilities;     // QD_CAP_*
   uint32_t tokenizer_quirks; // QD_TOK_*
   // Target rows a DFlash2 step may verify, including the pending token. The
   // maximum is the default. Zero without QD_CAP_DFLASH.
   uint8_t dflash_min_rows, dflash_max_rows;
-  // Matches the model_type derived from a Mistral consolidated params.json
-  // (qd_consolidated_model_type), never a config.json's model_type.
+  // Also matches the model_type derived from a Mistral consolidated
+  // params.json (qd_consolidated_model_type).
   uint8_t consolidated;
 } qd_model_family;
 

@@ -11,6 +11,7 @@ QUENCH_EXPORT_LANE_ABI(QD_LANE_PLUGIN_VOICE, "voice", qv_voice_lane_api)
 #include "qwen3_tts.h"
 #include "qwen3_tts_lane.h"
 #include "qwen_asr.h"
+#include "speech_split.h"
 
 #include <ctype.h>
 #include <math.h>
@@ -721,6 +722,15 @@ void qv_asr_close(qv_asr *a) {
   free(a);
 }
 
+static char *trim(char *s) {
+  while (isspace((unsigned char)*s))
+    ++s;
+  size_t n = strlen(s);
+  while (n > 0 && isspace((unsigned char)s[n - 1]))
+    s[--n] = 0;
+  return s;
+}
+
 int qv_asr_transcribe_wav(qv_asr *a, const uint8_t *wav, size_t wav_len,
                           qv_asr_result *out, char *error, size_t err_size) {
   if (!a || !wav || !out)
@@ -734,25 +744,36 @@ int qv_asr_transcribe_wav(qv_asr *a, const uint8_t *wav, size_t wav_len,
   if (decode_wav_to_16k_mono(wav, wav_len, &pcm, &count, &dur, error, err_size))
     return -1;
 
-  char text[4096] = {0};
-  pthread_mutex_lock(&a->mu);
-  int rc = qwen_asr_transcribe(a->asr, pcm, count, text, sizeof text, NULL);
-  pthread_mutex_unlock(&a->mu);
-  free(pcm);
-  if (rc)
-    return set_error(error, err_size, "Qwen3-ASR transcription failed");
-
-  // Trim leading/trailing whitespace.
-  char *p = text;
-  while (*p && isspace((unsigned char)*p))
-    ++p;
-  size_t n = strlen(p);
-  while (n > 0 && isspace((unsigned char)p[n - 1]))
-    p[--n] = 0;
-
-  out->text = strdup(p);
-  if (!out->text)
+  // Longer clips than the recognizer takes are cut at pauses. Every part but
+  // the last is at least QWEN_ASR_MAX - SPLIT_SEARCH samples, which bounds the
+  // number of parts. Other requests can run between them.
+  char part[4096];
+  size_t used = 0, parts = (size_t)count / (QWEN_ASR_MAX - SPLIT_SEARCH) + 1;
+  char *text = malloc(parts * sizeof part);
+  if (!text) {
+    free(pcm);
     return set_error(error, err_size, "out of memory");
+  }
+  int rc = 0;
+  for (int at = 0, n; at < count && rc >= 0; at += n) {
+    n = speech_split(pcm + at, count - at, QWEN_ASR_MAX);
+    pthread_mutex_lock(&a->mu);
+    rc = qwen_asr_transcribe(a->asr, pcm + at, n, part, sizeof part, NULL);
+    pthread_mutex_unlock(&a->mu);
+    const char *words = rc ? "" : trim(part);
+    if (*words)
+      used += (size_t)snprintf(text + used, parts * sizeof part - used, "%s%s",
+                               used ? " " : "", words);
+  }
+  free(pcm);
+  if (rc < 0 || !used) {
+    free(text);
+    return set_error(error, err_size,
+                     rc < 0 ? "Qwen3-ASR transcription failed"
+                            : "no speech found in the audio");
+  }
+
+  out->text = text;
   out->audio_s = dur;
   out->total_s = now_s() - start;
   return 0;

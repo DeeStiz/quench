@@ -6,6 +6,7 @@
 
 #include "checkpoint.h"
 #include "hardware.h"
+#include "int8_prefill.h"
 #include "model_family.h"
 #include "model_plan.h"
 #include "qwen3_tts.h"
@@ -23,8 +24,8 @@
 
 static int usage(FILE *out, int status) {
   fputs("usage: quench check MODEL [--capacity N] [--chunk N] [--kv-cache bf16|nvfp4]\n"
-        "                    [--mtp N] [--dflash DIR] [--no-dspark] [--plain]\n"
-        "                    [--prompt N [--tokens N]]\n"
+        "                    [--prefill auto|bf16|int8] [--mtp N] [--dflash DIR]\n"
+        "                    [--no-dspark] [--plain] [--prompt N [--tokens N]]\n"
         "                    [--expert-bits B] [--rest-bits B] [--no-vision] [--no-mtp]\n"
         "                    [--memory-gib G [--gpu-family N]] [--json]\n"
         "  Plans MODEL's memory on this Mac, or on a Mac with G GiB of unified memory\n"
@@ -398,6 +399,7 @@ int quench_check_main(int argc, char **argv) {
   int json = 0;
   double memory_gib = 0;
   uint32_t family = 0, depth;
+  qd_prefill prefill;
   for (int i = 3; i < argc; ++i) {
     const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
     if (!strcmp(a, "--json"))
@@ -424,6 +426,8 @@ int quench_check_main(int argc, char **argv) {
       o.mtp_depth = (int)depth, ++i;
     else if (!strcmp(a, "--kv-cache") && (!strcmp(v, "bf16") || !strcmp(v, "nvfp4")))
       o.kv_nvfp4 = !strcmp(v, "nvfp4"), ++i;
+    else if (!strcmp(a, "--prefill") && !qd_prefill_parse(v, &prefill))
+      o.prefill = prefill, ++i;
     else if (!strcmp(a, "--dflash"))
       o.dflash_dir = v, ++i;
     else if (!strcmp(a, "--expert-bits") && parse_bits(v, &o.requant.expert_bits))
@@ -485,9 +489,9 @@ int quench_check_main(int argc, char **argv) {
   uint32_t fits = qd_plan_max_capacity(c, &any, &hw, QD_FIT_YES);
   uint32_t tight = qd_plan_max_capacity(c, &any, &hw, QD_FIT_TIGHT);
   int m5 = p.arch == QD_ARCH_MISTRAL5;
-  // A converted checkpoint runs as stored; the variants table plans the
+  // A packed checkpoint runs as stored; the variants table plans the
   // consolidated preview's requantisations.
-  int m5_variants = m5 && !m5_is_converted(dir);
+  int m5_variants = m5 && !m5_is_packed(dir);
   if (json) {
     json_t *variants = m5_variants ? mistral5_variants(c, &o, &hw, 1) : NULL;
     print_json(dir, &p, fit, &gpu, fits, tight, &hw, &o, variants);
@@ -509,8 +513,8 @@ int quench_check_main(int argc, char **argv) {
       printf("  The engine runs converted checkpoints only (tools/nemochonk_convert.py,\n"
              "  docs/nemochonk.md). This plan of the original is an uncalibrated estimate.\n");
     else if (m5)
-      printf("  Converted checkpoint, planned as the engine binds it: text only, the MTP\n"
-             "  head not counted (docs/nemochonk.md#engine).\n");
+      printf("  Planned as the engine binds this checkpoint: text only, the MTP head not\n"
+             "  counted (docs/nemochonk.md#engine).\n");
     describe_hardware(&hw);
     print_plan(&p);
     if (o.prompt)
