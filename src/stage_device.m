@@ -972,10 +972,43 @@ static void encode_flat_ops(id<MTL4ComputeCommandEncoder> enc,
   }
 }
 
+// The flat ops of several saved graphs end to end, or NULL when one has none or
+// timestamps or skipped kernels need the op objects. Valid until the next call.
+static const StageFlatOp *join_saved(const uint32_t *saved, uint32_t graphs,
+                                     uint32_t *count) {
+  static StageFlatOp *joined;
+  static uint32_t cap;
+  uint32_t total = 0;
+  if (stamps || skipPrefixes)
+    return NULL;
+  for (uint32_t g = 0; g < graphs; ++g) {
+    if (saved[g] >= savedFlatCount || !savedFlat[saved[g]].ops)
+      return NULL;
+    total += savedFlat[saved[g]].count;
+  }
+  *count = total;
+  if (graphs == 1)
+    return savedFlat[saved[0]].ops;
+  if (total > cap) {
+    StageFlatOp *grown = realloc(joined, (size_t)total * sizeof *grown);
+    if (!grown)
+      return NULL;
+    joined = grown;
+    cap = total;
+  }
+  for (uint32_t g = 0, at = 0; g < graphs; ++g) {
+    const StageFlatList *f = &savedFlat[saved[g]];
+    memcpy(joined + at, f->ops, (size_t)f->count * sizeof *joined);
+    at += f->count;
+  }
+  return joined;
+}
+
+// list may be nil when flat holds the end ops to run.
 static double run_op_list(NSArray<StageOp *> *list, const StageFlatOp *flat,
                           uint32_t begin, uint32_t end, const uint8_t *barrier,
                           int (*ready)(void *), void *context) {
-  if (!list || begin >= end || end > list.count || slotPending[0])
+  if ((!list && !flat) || begin >= end || (list && end > list.count) || slotPending[0])
     return -1;
   slotEncoded[0] = NO;
   @autoreleasepool {
@@ -1117,8 +1150,8 @@ int stage_profiling(void) { return stamps != nil; }
 static int encode_op_list_slot(uint32_t slot, NSArray<StageOp *> *list,
                                const StageFlatOp *flat, uint32_t begin,
                                uint32_t end, const uint8_t *barrier) {
-  if (!list || slot > 1 || begin >= end || end > list.count || stamps ||
-      slotPending[slot])
+  if ((!list && !flat) || slot > 1 || begin >= end ||
+      (list && end > list.count) || stamps || slotPending[slot])
     return -1;
   id<MTL4CommandAllocator> alloc = slot ? second_allocator : allocator;
   id<MTL4CommandBuffer> cb = slot ? second_command : command;
@@ -1183,6 +1216,43 @@ int stage_encode_saved_slot(uint32_t slot, uint32_t saved_index,
   const StageFlatOp *flat =
       saved_index < savedFlatCount ? savedFlat[saved_index].ops : NULL;
   return encode_op_list_slot(slot, list, flat, 0, (uint32_t)list.count, barrier);
+}
+
+// Copy saved graphs onto the live op list, for the paths that need op objects.
+static int replay_graphs(const uint32_t *saved, uint32_t graphs) {
+  for (uint32_t g = 0; g < graphs; ++g)
+    if (stage_replay_saved(saved[g])) {
+      stage_truncate_ops(0);
+      return -1;
+    }
+  return 0;
+}
+
+double stage_run_saved_list(const uint32_t *saved, uint32_t graphs,
+                            const uint8_t *barrier, int (*ready)(void *),
+                            void *context) {
+  uint32_t count = 0;
+  const StageFlatOp *flat = join_saved(saved, graphs, &count);
+  if (flat)
+    return run_op_list(nil, flat, 0, count, barrier, ready, context);
+  if (ops.count || replay_graphs(saved, graphs))
+    return -1;
+  double seconds = stage_run_mask_then(0, (uint32_t)ops.count, barrier, ready, context);
+  stage_truncate_ops(0);
+  return seconds;
+}
+
+int stage_encode_saved_list(uint32_t slot, const uint32_t *saved,
+                            uint32_t graphs, const uint8_t *barrier) {
+  uint32_t count = 0;
+  const StageFlatOp *flat = join_saved(saved, graphs, &count);
+  if (flat)
+    return encode_op_list_slot(slot, nil, flat, 0, count, barrier);
+  if (ops.count || replay_graphs(saved, graphs))
+    return -1;
+  int status = stage_encode_slot(slot, 0, (uint32_t)ops.count, barrier);
+  stage_truncate_ops(0);
+  return status;
 }
 
 void stage_discard_slot(uint32_t slot) {

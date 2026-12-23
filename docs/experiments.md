@@ -635,6 +635,28 @@ Both modules passed ten separate checks, both edits changed only what was asked,
 
 **On both.** Switching models took 3.2 to 4.5 s.
 
+## December 22, 2026: Qwen4 graph replay and a full verification profile
+
+Two small ideas for Qwen4 and a profile of whole passes, on the 48 GiB M5 Max with the live server's checkpoint, r12 draft, BF16 KV and `--bulk-copy`, on the requests of `tools/coding_bench.py`. Builds alternated in fresh servers. Every greedy reply was the same on every build.
+
+**Replay from the flat list: kept, for a very small gain.** Qwen4 copied its saved graphs onto the live op list before encoding. It now encodes them directly, as most families do, and joins several saved graphs into one submission. Encoding a verification pass fell from about 0.20 to 0.17 ms of CPU time, with the pass itself taking 10 to 16 ms. Whole replies did not get measurably faster: ten servers ran the edit at 767–774 tokens/s before and 761–774 after. Most of this encoding already overlapped the draft on the GPU.
+
+**Shifts instead of divisions in the affine kernels: dropped.** Replacing `/ group` with `>> ctz(group)` in `stages.metal` and `ple.metal` left replies identical and GPU time a pass unchanged: 9.8, 9.6 and 9.8 ms before and 9.9, 9.8 and 9.8 after at three rows, and 16.2, 16.3 and 16.4 before and 16.3, 17.1 and 16.4 after at eight, on the module request. With both changes the edit ran at 710–726 tokens/s against 760–772. With the replay change alone the gap was gone. Whether the shifts or noise caused it was not tested.
+
+**Where a pass goes.** `QUENCH_TRACE_VERIFY=1` now turns on precise timestamps for a Qwen4 server and names every kernel in an interval. Before, an interval was charged to its first kernel, so `dflash_capture_tap` was blamed for projections that ran beside it. Timestamps slow a pass, from about 16 to 19.4 ms at eight rows.
+
+| Part | 3 rows, 316 passes | 8 rows, 298 passes |
+| --- | ---: | ---: |
+| Routed experts | 2.98 ms | 6.01 ms |
+| Attention and delta projections, with the draft's capture | 3.95 ms | 4.86 ms |
+| Hyper-connections | 2.90 ms | 3.81 ms |
+| Router and shared expert | 1.04 ms | 1.30 ms |
+| Vocabulary | 0.89 ms | 1.19 ms |
+| Attention, delta scan, position and index work | 1.64 ms | 2.20 ms |
+| Whole pass | 13.41 ms | 19.37 ms |
+
+The parts that the [matrix-unit trial](#december-22-2026-matrix-units-for-qwen4s-six--to-eight-row-passes) left out are spread over many small kernels, so none of them is a large target. Hyper-connections are the largest part without a recent trial of a new design. They take three dependent dispatches, 81 times a pass, and write the normalised streams to memory only to read them back twice. `hc_window_merge_norm`, which writes them, takes 1.16 ms at three rows and 0.85 ms at eight.
+
 ## December 22, 2026: matrix units for Qwen4's six- to eight-row passes
 
 A trial on the 48 GiB M5 Max of verifying six or more rows with 16-row matrix-unit kernels, as [Muse Glimmer does](muse-glimmer-performance.md#sixteen-row-verification). **Not shipped:** the gain in real replies was too small to measure clearly, and scores moved more than expected.
