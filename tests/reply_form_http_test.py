@@ -81,7 +81,7 @@ ASKED = [  # what the request adds, and what its reply must be
     ({"tools": [GET, PUT], "tool_choice": named("put"), "parallel_tool_calls": False}, ["put"]),
 ]
 FAMILIES = ["qwen4", "qwen3_5", "nemotron_h", "lfm3", "muse_glimmer", "inkling2", "mistral5", "qwen3",
-            "qwen3, prompts open <think>"]
+            "qwen3, prompts open <think>", "llama"]
 EFFORT = {"muse_glimmer": {"reasoning_effort": "low"}, "mistral5": {}}  # these always reason
 
 

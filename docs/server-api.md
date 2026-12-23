@@ -163,6 +163,7 @@ A function with `"strict": true` gets arguments that follow its `parameters`. So
 - **Limits.** A reply cut off by `max_tokens` has `finish_reason` `length` and its JSON is incomplete.
 - **Prompt.** The model isn't told about `response_format`. Put the schema in a message too, or say there what each field means. Without that, replies have the right form but often [the wrong content](experiments.md#december-22-2026-replies-held-to-a-json-schema-or-a-tool-call).
 - **Fields that used to be ignored.** Up to 0.2.0 the server ignored `parallel_tool_calls`, `strict` on a function, and on `/v1/messages` `output_config.format`, `strict` and `disable_parallel_tool_use`. It now follows them, and `strict` or a format with an unsupported schema gets the error below. Tools without `strict` are never refused for their schema.
+- **Llama 3 with tools.** Llama writes a call as plain JSON, so a request that uses one of these fields gets a call whenever the reply starts with `{`. With `response_format` as well, both JSON and calls are possible, and the JSON never has a `name` next to `parameters` or `arguments`. A schema that requires both is refused, unless `tool_choice` is `none`.
 - **Speed.** Qwen4 wrote the same JSON within 3% of its normal speed.
 - **Errors.** A request the server cannot honour gets HTTP 400 before it queues. The error's `param` names the field, and the message gives the place in the schema, such as `response_format: "not" is not supported (at #/properties/b)`.
 

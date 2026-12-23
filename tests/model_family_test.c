@@ -88,6 +88,8 @@ int main(void) {
   assert(detect("{\"model_type\":\"qwen3\",\"architectures\":[\"DFlash2DraftModel\"]}") == QD_ARCH_UNKNOWN);
   assert(detect("{\"model_type\":\"qwen3\",\"architectures\":[\"Qwen3DSparkModel\"]}") == QD_ARCH_UNKNOWN);
   assert(detect("{\"model_type\":\"qwen3\",\"architectures\":[]}") == QD_ARCH_UNKNOWN);
+  assert(detect("{\"model_type\":\"llama\",\"architectures\":[\"LlamaForCausalLM\"]}") == QD_ARCH_LLAMA);
+  assert(detect("{\"model_type\":\"llama\",\"architectures\":[\"LlamaForCausalLMEagle3\"]}") == QD_ARCH_UNKNOWN);
   assert(detect("{\"model_type\":\"lfm3_dflash2_draft\"}") == QD_ARCH_UNKNOWN);
   // Mistral consolidated checkpoints are matched from params.json, by the
   // model_type vLLM derives (a hybrid pattern with a gdp block).

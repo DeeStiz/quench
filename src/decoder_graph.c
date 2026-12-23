@@ -13,15 +13,20 @@
 static const qd_signature k_signatures[] = {
     {"decoder_heads", 4, BIT(3), 0},
     {"decoder_residual_norm", 4, BIT(0) | BIT(3), 0},
+    {"decoder_spans_64", 4, BIT(3), 0},
+    {"decoder_spans_64_quad", 4, BIT(3), 0},
+    {"decoder_merge_64", 2, BIT(1), 0},
+    {"decoder_prefill_64", 4, BIT(3), 0},
 };
 
-// Its own kernels, and the attention for 128-wide heads it shares with
-// Glimmer and LFM3.
+// Its own kernels, with the attention for 64-wide heads, and the attention for
+// 128-wide ones that it shares with Glimmer and LFM3.
 static const char *const k_kernels[] = {
     "decoder_heads",        "decoder_residual_norm", "mg15_kv_append",
     "mg15_global_gqa_parts", "mg15_global_gqa_pair",  "mg15_global_gqa_quad",
     "mg15_attn_merge",      "mg15_prefill_global",   "vocab_argmax_rows_p1",
-    "vocab_argmax_rows_p2", "affine_embed",
+    "vocab_argmax_rows_p2", "affine_embed",          "decoder_spans_64",
+    "decoder_spans_64_quad", "decoder_merge_64",     "decoder_prefill_64",
 };
 
 // From this many rows attention runs as a prompt chunk.
@@ -126,10 +131,25 @@ static void attention(const qd_decoder_graph *f, q35_graph *g, const qd_decoder_
                       uint32_t q, uint32_t out, uint32_t partial, uint32_t start, uint32_t rows,
                       uint32_t parts) {
   uint32_t heads = f->c.heads, kv = f->c.kv_heads, group = heads / kv;
+  bool narrow = f->c.head_dim == 64u;
   if (rows >= CHUNK_ROWS) {
-    uint32_t pack = group % 4u ? 1u : 4u;
+    uint32_t pack = heads % 4u ? 1u : 4u;
+    if (narrow) {
+      EMIT(g, "decoder_prefill_64", B(q, l->k_cache, l->v_cache, out), B(start, rows, heads, kv),
+           heads / pack, up(rows, 16u), 1, pack * 32u);
+      return;
+    }
+    pack = group % 4u ? 1u : 4u;
     EMIT(g, "mg15_prefill_global", B(q, l->k_cache, l->v_cache, out),
          B(start, rows, f->capacity, heads, kv, 0), heads / pack, up(rows, 16u), 1, pack * 32u);
+    return;
+  }
+  if (narrow) {
+    uint32_t pack = group % 4u ? 1u : 4u, simds = heads / pack % 2u ? 1u : 2u;
+    EMIT(g, pack == 4u ? "decoder_spans_64_quad" : "decoder_spans_64",
+         B(q, l->k_cache, l->v_cache, partial), B(start, parts, heads, kv), heads / (pack * simds),
+         parts, rows, simds * 32u);
+    EMIT(g, "decoder_merge_64", B(partial, out), B(parts, heads), heads, rows, 1, 64);
     return;
   }
   uint32_t pack = rows >= 5u && group % 4u == 0 ? 4u : group % 2u == 0 ? 2u : 1u;
@@ -157,7 +177,7 @@ static void build_step(qd_decoder_graph *f, q35_graph *g, uint32_t start, uint32
   uint32_t H = c->hidden, F = c->inter, Q = c->heads * c->head_dim, KV = c->kv_heads * c->head_dim;
   uint32_t parts = split_keys(start + rows, 1);
   uint64_t m = rows;
-  q35_step s = {.H = H, .rows = rows, .eps = c->eps, .verify = verify};
+  q35_step s = {.H = H, .rows = rows, .eps = c->eps, .verify = verify, .f16 = c->f16};
   s.x = take(f, m * H * 2u);
   s.scaled = take(f, m * H * 2u);
   s.squares = take(f, m * (H / Q35_STEP_SPAN) * 4u);
@@ -213,11 +233,6 @@ int qd_decoder_graph_build(qd_decoder_graph *f, uint32_t start, uint32_t rows,
       (verify && rows > QD_DECODER_VERIFY_ROWS)) {
     snprintf(f->error, sizeof f->error, "cannot run %u rows at position %u of %u", rows, start,
              f->capacity);
-    return -1;
-  }
-  if (c->head_dim != 128u) {
-    snprintf(f->error, sizeof f->error, "attention heads of %u values aren't supported yet",
-             c->head_dim);
     return -1;
   }
   q35_graph g = {.ops = ops, .max = max_ops, .error = f->error, .error_size = sizeof f->error};

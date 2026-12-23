@@ -156,17 +156,66 @@ static uint32_t decoder_arguments(reply *r, const callable *f) {
   return json_arguments(r, f, 0, text(r, "}\n", marker(r, "</tool_call>", QG_END)));
 }
 
-static uint32_t decoder_reply(reply *r) {
-  uint32_t call = marker(r, "<tool_call>", named(r, "\n{\"name\": \"", "\", \"arguments\": ",
-                                                 decoder_arguments));
-  // The reader takes <think> for the start of reasoning, also within content.
-  bar(r, "<think>");
-  uint32_t body = content_or_calls(r, "<tool_call>", as_rule(r, call), 1);
+// The readers of these families take <think> for the start of reasoning, also
+// within content.
+static void bar_thinking(reply *r) { bar(r, "<think>"); }
+
+// Reasoning up to body, when the reply may start with it. Undoes bar_thinking.
+static uint32_t after_thinking(reply *r, uint32_t body) {
   --r->barred_count;
   if (!r->f->in_reasoning)
     return body;
   uint32_t think = through(r, "</think>", body);
   return qc_decoder_opens_thinking(r->t) ? think : qg_or(r->g, body, marker(r, "<think>", think));
+}
+
+static uint32_t decoder_reply(reply *r) {
+  uint32_t call = marker(r, "<tool_call>", named(r, "\n{\"name\": \"", "\", \"arguments\": ",
+                                                 decoder_arguments));
+  bar_thinking(r);
+  return after_thinking(r, content_or_calls(r, "<tool_call>", as_rule(r, call), 1));
+}
+
+// ---- Llama 3 --------------------------------------------------------------------
+
+// A call is JSON without marks, so its reader takes any reply that starts with
+// "{" for one if it can. Without a schema for the content, only calls start so.
+
+static uint32_t llama_arguments(reply *r, const callable *f) {
+  return json_arguments(r, f, 0, text(r, "}", QG_END));
+}
+
+// Calls to the end of the reply, with ";" or a new line between them.
+static uint32_t llama_calls(reply *r) {
+  uint32_t end = lines(r, r->end);
+  uint32_t call = as_rule(r, named(r, "{\"name\": \"", "\", \"parameters\": ", llama_arguments));
+  if (r->f->one_call)
+    return qg_call(r->g, call, end);
+  uint32_t after = qg_loop(r->g), again = qg_call(r->g, call, after);
+  again = qg_or(r->g, again, qg_or(r->g, text(r, " ", again), text(r, "\n", again)));
+  again = qg_or(r->g, text(r, ";", again), text(r, "\n", again));
+  qg_loop_close(r->g, after, again, end);
+  return qg_call(r->g, call, after);
+}
+
+static uint32_t llama_reply(reply *r) {
+  static const uint8_t all[][2] = {{0, 255}}, blanks[][2] = {{'\t', '\n'}, {'\r', '\r'}, {' ', ' '}};
+  static const uint8_t first[][2] = {{0, 8}, {11, 12}, {14, 31}, {'!', 'z'}, {'|', 255}};
+  uint32_t some = r->count ? llama_calls(r) : QG_NONE;
+  uint32_t marked = marker(r, "<|python_tag|>", some), at = qg_or(r->g, some, marked);
+  bar_thinking(r);
+  if (r->content != QG_NONE)
+    return after_thinking(r, lines(r, qg_or(r->g, qg_call(r->g, r->content, r->end), at)));
+  if (r->f->calls != QC_CALLS_AUTO)
+    return after_thinking(r, lines(r, at));
+  // The first token may go on after its first letter, then whole tokens follow.
+  uint32_t rest = qg_loop(r->g);
+  qg_loop_close(r->g, rest, qg_bytes(r->g, all, 1, rest),
+                free_text(r, "<|python_tag|>", qg_or(r->g, r->end, marked)));
+  at = qg_or(r->g, qg_or(r->g, at, r->end), qg_bytes(r->g, first, 5, rest));
+  uint32_t start = qg_loop(r->g);
+  qg_loop_close(r->g, start, qg_bytes(r->g, blanks, 3, start), at);
+  return after_thinking(r, start);
 }
 
 // ---- Mistral 5 -----------------------------------------------------------------
@@ -329,6 +378,7 @@ static uint32_t (*const k_replies[QD_ARCH_COUNT])(reply *) = {
     [QD_ARCH_INKLING2] = inkling_reply,
     [QD_ARCH_MUSE_GLIMMER] = glimmer_reply,
     [QD_ARCH_QWEN3] = decoder_reply,
+    [QD_ARCH_LLAMA] = llama_reply,
 };
 
 int qc_has_reply_grammar(int format) {
@@ -394,6 +444,7 @@ qg_grammar *qc_reply_grammar(const qt_tokenizer *t, const qc_reply_format *f, ch
   for (uint32_t i = 0; i < r.barred_count; ++i)
     r.end = qg_or(r.g, r.end, qg_token(r.g, r.barred[i], QG_END));
   if (f->schema && f->calls < QC_CALLS_SOME) {
+    qjs_no_call(r.json, qt_format(t) == (int)QD_ARCH_LLAMA && r.count);
     r.content = qjs_schema(r.json, f->schema, f->relax, why, sizeof why);
     if (r.content == QG_NONE) {
       qc_fail(error, error_size, "response_format: %s", why);

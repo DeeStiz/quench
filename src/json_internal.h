@@ -8,6 +8,7 @@
 typedef struct {
   const json_t *schema;
   uint32_t rule, text; // text: the plain-text value it was compiled for, or 0
+  int outermost;
 } qjs_known;
 
 struct qjs_builder {
@@ -34,6 +35,8 @@ struct qjs_builder {
   const json_t *root;
   json_t *no_members, *anything; // schemas of an object
   int relax, failed, depth;
+  int no_call; // see qjs_no_call
+  int outermost; // no_call, and the schema describes the whole value, not a part of it
   char *error;
   size_t error_size;
   char *path;

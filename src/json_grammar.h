@@ -29,6 +29,9 @@ void qjs_free(qjs_builder *b);
 uint32_t qjs_schema(qjs_builder *b, const json_t *schema, int relax, char *error,
                    size_t error_size);
 uint32_t qjs_any_object(qjs_builder *b);
+// With on, the value of qjs_schema is never an object that has both a "name" and
+// "parameters" or "arguments", which Llama's reader would take for a tool call.
+void qjs_no_call(qjs_builder *b, int on);
 // The rule for a function's arguments as one JSON object. schema is its
 // "parameters"; without one there are no arguments. sorted puts the object's
 // own members in the order of their names.

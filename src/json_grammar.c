@@ -173,6 +173,7 @@ void qjs_free(qjs_builder *b) {
 }
 
 uint32_t qjs_any_object(qjs_builder *b) { return b->any_object; }
+void qjs_no_call(qjs_builder *b, int on) { b->no_call = on; }
 uint32_t qjs_space(qjs_builder *b) { return b->space; }
 
 // ---- Schemas -------------------------------------------------------------------
@@ -458,7 +459,15 @@ static uint32_t any_text(qjs_builder *b) {
   return b->plain;
 }
 
+static uint32_t typed(qjs_builder *b, const json_t *schema, const char *type);
+
 static uint32_t anything(qjs_builder *b) {
+  static const char *const types[] = {"null", "boolean", "number", "string", "array", "object"};
+  uint32_t at = QG_NONE;
+  for (size_t i = 0; b->outermost && i < sizeof types / sizeof *types; ++i)
+    at = qg_or(b->g, typed(b, b->anything, types[i]), at);
+  if (b->outermost)
+    return at;
   return qg_call(b->g, qjs_is_plain(b) ? any_text(b) : b->any, QG_END);
 }
 
@@ -489,6 +498,9 @@ static uint32_t choices(qjs_builder *b, const json_t *schema, const json_t *valu
   json_array_foreach((json_t *)values, i, v) {
     const json_t *listed = json_object_get(schema, "enum");
     if (!type_allows(json_object_get(schema, "type"), v) || (listed && listed != values && !is_one_of(listed, v)))
+      continue;
+    if (b->outermost && json_object_get(v, "name") &&
+        (json_object_get(v, "parameters") || json_object_get(v, "arguments")))
       continue;
     if (json_is_string(v) &&
         (!plain || reads_back(b, json_string_value(v), json_string_length(v), v))) {
@@ -549,6 +561,8 @@ typedef struct {
   size_t count;
   uint32_t extra; // the rule for the value of an undeclared member, or QG_NONE
 } members;
+
+enum { MORE_NAMES = 2 }; // that object may add
 
 static void free_members(members *all) {
   for (size_t i = 0; all->m && i < all->count; ++i)
@@ -676,7 +690,7 @@ static int read_members(qjs_builder *b, const json_t *schema, const qjs_tags *ta
   else if (extra && !json_is_false(extra))
     lacking(b, "\"additionalProperties\" must be true, false or a schema");
   size_t room = json_object_size(properties) + json_array_size(required);
-  all->m = calloc(room ? room : 1, sizeof *all->m);
+  all->m = calloc(room + MORE_NAMES, sizeof *all->m);
   if (b->failed || !all->m)
     return 0;
 
@@ -744,10 +758,76 @@ static uint32_t undeclared(qjs_builder *b, const char *close, const members *all
   return close ? at : range(b->g, '"', '"', at);
 }
 
+static const json_t *follow_refs(qjs_builder *b, const json_t *schema);
+
+// Whether an object may be written with a member of this name and JSON type.
+static int may_have(qjs_builder *b, const json_t *schema, const members *all, const char *name,
+                    const char *type) {
+  static const char *const other[] = {"anyOf", "oneOf", "allOf", "enum", "const", NULL};
+  const json_t *own = json_object_get(json_object_get(schema, "properties"), name), *types;
+  const char *key;
+  json_t *v;
+  size_t i;
+  if (!own)
+    return all->extra != QG_NONE || names_it(json_object_get(schema, "required"), name);
+  own = follow_refs(b, own);
+  types = json_object_get(own, "type");
+  json_object_foreach((json_t *)own, key, v)
+    if (is(key, other))
+      types = NULL;
+  int found = !types || (json_is_string(types) && !strcmp(json_string_value(types), type));
+  json_array_foreach((json_t *)types, i, v)
+    found |= json_is_string(v) && !strcmp(json_string_value(v), type);
+  return found && !json_is_false(own);
+}
+
+// Keeps a name out of an object's members. Returns whether to go on.
+static int leave_out(qjs_builder *b, members *all, const char *name) {
+  size_t i = 0, len;
+  char *key = written(b, NULL, name, &len);
+  if (!key)
+    return 0;
+  while (i < all->count && strcmp(all->m[i].key, key))
+    ++i;
+  if (i == all->count)
+    all->m[all->count++] = (member){.key = key, .key_len = len};
+  else
+    free(key);
+  all->m[i].barred = 1;
+  return 1;
+}
+
+// See qjs_no_call. Of the names that make a call, one that is not required is left out.
+static int unlike_a_call(qjs_builder *b, const json_t *schema, members *all) {
+  static const char *const second[] = {"parameters", "arguments"};
+  const json_t *required = json_object_get(schema, "required");
+  if (!may_have(b, schema, all, "name", "string"))
+    return 1;
+  for (int i = 0; i < 2; ++i)
+    if (names_it(required, second[i]) && may_have(b, schema, all, second[i], "object")) {
+      if (names_it(required, "name")) {
+        snprintf(b->error, b->error_size, "with \"tools\", this model cannot tell an object with "
+                 "\"name\" and \"%s\" from a tool call", second[i]);
+        b->failed = 1;
+        return 0;
+      }
+      return leave_out(b, all, "name");
+    }
+  for (int i = 0; i < 2; ++i)
+    if (may_have(b, schema, all, second[i], "object") && !leave_out(b, all, second[i]))
+      return 0;
+  return 1;
+}
+
 static uint32_t object(qjs_builder *b, const json_t *schema, int sorted) {
   qg_grammar *g = b->g;
   members all;
-  if (!read_members(b, schema, NULL, sorted, &all)) {
+  const int outermost = b->outermost;
+  b->outermost = 0; // the members' values are parts
+  int go_on = read_members(b, schema, NULL, sorted, &all) &&
+              (!outermost || unlike_a_call(b, schema, &all));
+  b->outermost = outermost;
+  if (!go_on) {
     free_members(&all);
     return QG_NONE;
   }
@@ -975,8 +1055,6 @@ static uint32_t numeric(qjs_builder *b, const json_t *schema, int whole_only) {
   return at;
 }
 
-static uint32_t typed(qjs_builder *b, const json_t *schema, const char *type);
-
 // Anything but a string without quotes in a plain value: JSON, then stop.
 static uint32_t as_json(qjs_builder *b, const json_t *schema, const char *type) {
   const char *stop = b->stop;
@@ -1087,8 +1165,13 @@ static uint32_t typed(qjs_builder *b, const json_t *schema, const char *type) {
     return QG_NONE;
   if (!strcmp(type, "object"))
     return object(b, schema, 0);
-  if (!strcmp(type, "array"))
-    return array(b, schema);
+  if (!strcmp(type, "array")) {
+    const int outermost = b->outermost;
+    b->outermost = 0; // the items are parts
+    uint32_t at = array(b, schema);
+    b->outermost = outermost;
+    return at;
+  }
   if (!strcmp(type, "string"))
     return string(b, schema);
   if (!strcmp(type, "integer") || !strcmp(type, "number"))
@@ -1280,7 +1363,8 @@ static uint32_t body_of(qjs_builder *b, const json_t *schema) {
 // One rule per schema object, so a schema may refer to itself.
 static uint32_t compile(qjs_builder *b, const json_t *schema) {
   for (uint32_t i = 0; i < b->seen_count; ++i)
-    if (b->seen[i].schema == schema && b->seen[i].text == b->text)
+    if (b->seen[i].schema == schema && b->seen[i].text == b->text &&
+        b->seen[i].outermost == b->outermost)
       return b->seen[i].rule;
   if (b->failed)
     return QG_NONE;
@@ -1296,7 +1380,7 @@ static uint32_t compile(qjs_builder *b, const json_t *schema) {
     b->seen_cap = want;
   }
   uint32_t rule = qg_rule(b->g), start = QG_NONE;
-  b->seen[b->seen_count++] = (qjs_known){schema, rule, b->text};
+  b->seen[b->seen_count++] = (qjs_known){schema, rule, b->text, b->outermost};
   if (b->depth == NESTED) {
     if (lacking(b, "schemas nested more than %d deep are not supported", NESTED))
       start = anything(b);
@@ -1312,7 +1396,7 @@ static uint32_t compile(qjs_builder *b, const json_t *schema) {
 static void begin(qjs_builder *b, const json_t *root, int relax, char *error, size_t error_size) {
   b->root = root;
   b->relax = relax;
-  b->failed = b->depth = 0;
+  b->failed = b->depth = b->outermost = 0;
   b->error = error;
   b->error_size = error_size;
   b->seen_count = 0;
@@ -1322,7 +1406,10 @@ static void begin(qjs_builder *b, const json_t *root, int relax, char *error, si
 uint32_t qjs_schema(qjs_builder *b, const json_t *schema, int relax, char *error,
                    size_t error_size) {
   begin(b, schema, relax, error, error_size);
-  return compile(b, schema);
+  b->outermost = b->no_call;
+  uint32_t rule = compile(b, schema);
+  b->outermost = 0;
+  return rule;
 }
 
 // The schema that says what an object's members are, or NULL when it is none.

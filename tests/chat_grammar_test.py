@@ -34,6 +34,8 @@ FAMILIES = {
     "lfm3": ("lfm3", CHATML + ["<function=", "</function>", "<parameter=", "</parameter>"]),
     "qwen3": ("qwen3", CHATML),
     "qwen3, prompts open <think>": ("qwen3", CHATML),
+    "llama": ("llama", ["<|begin_of_text|>", "<|end_of_text|>", "<|start_header_id|>", "<|end_header_id|>",
+                        "<|eom_id|>", "<|eot_id|>", "<|python_tag|>"]),
     "muse_glimmer": ("muse_glimmer_text", ["<|begin_of_text|>", "<|end_of_text|>", "<|start|>", "<|message|>",
                                           "<|eot|>", "<|eom|>"]),
     "inkling2": ("inkling2_loop", ["<|endoftext|>", "<|message_system|>", "<|message_user|>", "<|message_model|>",
@@ -53,12 +55,21 @@ TEMPLATE = (
     "{% if c.function.arguments is string %}{{ c.function.arguments }}{% else %}{{ c.function.arguments|tojson }}"
     "{% endif %}}\n</tool_call>{% endfor %}<|im_end|>\n{% endfor %}<|im_start|>assistant\n"
 )
-STOPS = ["<|im_end|>", "</s>", "<|eot|>", "<|content_model_end_sampling|>", "<|tool_response>", "<turn|>"]
+# In the form of Llama 3's, whose own template takes one call at a time.
+LLAMA = (
+    "{% if tools %}<|start_header_id|>system<|end_header_id|>\n\n{% for t in tools %}{{ t|tojson }}\n{% endfor %}"
+    "<|eot_id|>{% endif %}{% for m in messages %}<|start_header_id|>{{ m.role }}<|end_header_id|>\n\n{{ m.content }}"
+    "{% for c in m.tool_calls or [] %}{% if not loop.first %}; {% endif %}{\"name\": \"{{ c.function.name }}\", "
+    "\"parameters\": {% if c.function.arguments is string %}{{ c.function.arguments }}{% else %}"
+    "{{ c.function.arguments|tojson }}{% endif %}}{% endfor %}<|eot_id|>{% endfor %}"
+    "<|start_header_id|>assistant<|end_header_id|>\n\n"
+)
+STOPS = ["<|eot_id|>", "<|im_end|>", "</s>", "<|eot|>", "<|content_model_end_sampling|>", "<|tool_response>", "<turn|>"]
 # Tokens that cross the seams of a reply's structure.
 PIECES = ['{"', '":', '": ', '", "', '"}', '"]', "}}", '{"a', "\n\n", ">\n", "\n<", "</", "=\"", "\n</", "</parameter",
           ">\n<", "true", "null", "false", '"\n', "\r\n", "&lt;", "é", "日本", "\U0001f600", " to", "=self", "=user",
           "assistant", 'name="', '">', "Paris", "12", "-1", ".5", "call:",
-          "</atem:parameter>", "</atem:invoke>", "\n</parameter>\n", "</function>", "</tool_call>", '<|"|']
+          '"name"', '"parameters"', '"arguments"', ': {}', "</atem:parameter>", "</atem:invoke>", "\n</parameter>\n", "</function>", "</tool_call>", '<|"|']
 
 
 def byte_names():
@@ -106,6 +117,9 @@ def write_tokenizer(root, family):
             config |= {"architectures": ["Qwen3ForCausalLM"], "eos_token_id": len(pieces) + CHATML.index("<|im_end|>")}
             opens = "{% if enable_thinking %}<think>\n{% endif %}" if "open" in family else ""
             (root / "tokenizer_config.json").write_text(json.dumps({"chat_template": TEMPLATE + opens}))
+        if model_type == "llama":
+            config |= {"architectures": ["LlamaForCausalLM"], "eos_token_id": len(pieces) + specials.index("<|eot_id|>")}
+            (root / "tokenizer_config.json").write_text(json.dumps({"chat_template": LLAMA}))
         (root / "tokenizer.json").write_text(json.dumps({
             "normalizer": None if family == "lfm3" else {"type": "NFC"},
             "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
@@ -189,6 +203,22 @@ REQUESTS = [
 ]
 
 
+def call_like(rng):
+    """A schema for content that can look like a call where calls are bare JSON."""
+    if rng.random() < 0.2:
+        return rng.choice([{}, {"type": "object"}, {"type": ["string", "object"]}])
+    names = rng.sample(["name", "parameters", "arguments", "a"], rng.randrange(1, 5))
+    values = [{}, {"type": "object"}, {"type": "string"}, {"type": "array", "items": {"type": "integer"}},
+              {"const": {"name": "get", "parameters": {}}}, {"enum": ["get", "ping"]}]
+    made = {"type": "object", "properties": {n: rng.choice(values) for n in names},
+            "required": rng.sample(names, rng.randrange(len(names) + 1))}
+    if rng.random() < 0.4:
+        made["additionalProperties"] = rng.choice([True, {"type": "object"}, {"type": "string"}, False])
+    if rng.random() < 0.3:
+        made = {"anyOf": [made, {"const": {"name": "ping", "parameters": {}}}, {"type": "array", "items": made}]}
+    return {"$ref": "#/$defs/x", "$defs": {"x": made}} if rng.random() < 0.2 else made
+
+
 def untidy_parameters(rng):
     """An object schema whose members use keywords in any combination."""
     made = {"type": "object", "properties": {n: untidy_schema(rng, 1) for n in rng.sample("abc", rng.randrange(1, 4))}}
@@ -259,12 +289,12 @@ def wrong_with(request, reply):
     return None
 
 
-def template_calls(chat, tools):
+def template_calls(chat, tools, count=2):
     """How the family's template writes two calls, up to the end of the reply, or None."""
     made = [("get_weather", {"location": "Paris <b>\"x\"</b>", "days": 3}),
             ("plan", {"title": "Go", "steps": [{"do": "a\nb"}, {"do": ""}], "ref": "red"})]
     calls = [{"id": f"call{i}abcd", "type": "function", "function": {"name": n, "arguments": json.dumps(a)}}
-             for i, (n, a) in enumerate(made)]
+             for i, (n, a) in enumerate(made[:count])]
     results = [{"role": "tool", "tool_call_id": c["id"], "name": c["function"]["name"], "content": "ok"} for c in calls]
     out = chat({"messages": [{"role": "user", "content": "Weather?"},
                              {"role": "assistant", "content": "", "tool_calls": calls}, *results],
@@ -273,10 +303,10 @@ def template_calls(chat, tools):
     # The last place that opens a call of the first function.
     starts = [text.rfind(o) for o in ("<|message_model|>get_weather", " to=get_weather<|message|>",
                                       "<|tool_call>call:get_weather{", "<tool_call>\n<function=get_weather>",
-                                      '<tool_call>\n{"name": "get_weather"',
+                                      '<tool_call>\n{"name": "get_weather"', '{"name": "get_weather", "parameters"',
                                       "[TOOL_CALLS]get_weather")]
-    if max(starts) < 0:
-        return None
+    if max(starts) < 0: # Llama's own template takes only one
+        return template_calls(chat, tools, 1) if count == 2 else None
     said = text[max(starts):]
     ends = [said.find(s) + len(s) for s in STOPS if s in said]
     return said[:min(ends)] if ends else None
@@ -329,6 +359,13 @@ def check(name, directory, cli, chat_cli, samples, untidy):
             if problem:
                 fail(problem, f"{json.dumps(request['tools'][0]['function']['parameters'])}\n"
                               f"  {json.dumps(reply['tool_calls'])}")
+    for _ in range(untidy // 2):
+        request = {"calls": "auto", "tools": TOOLS, "schema": call_like(rng)}
+        for reply in grammar({**request, "samples": 6}).get("replies", []):
+            replies += 1
+            problem = wrong_with(request, reply)
+            if problem:
+                fail(problem, f"{json.dumps(request['schema'])}\n  {json.dumps(reply)[:600]}")
     if untidy and taken < untidy // 10:
         fail("too few untidy schemas taken", taken)
 
@@ -359,6 +396,14 @@ def check(name, directory, cli, chat_cli, samples, untidy):
         out = grammar({**request, "samples": 1})
         if out.get("error") != error:
             fail("wrong error", f"{out} for {request}")
+    both = {"type": "object", "properties": {"name": {"type": "string"}, "parameters": {"type": "object"}},
+            "required": ["name", "parameters"]}
+    config = directory / "config.json"
+    llama = config.exists() and json.loads(config.read_text())["model_type"] == "llama"
+    out = grammar({"calls": "auto", "tools": TOOLS, "schema": both, "samples": 1})
+    if out.get("error", "") != ('response_format: with "tools", this model cannot tell an object with "name" and '
+                                '"parameters" from a tool call' if llama else ""):
+        fail("content that could be a call", out)
     out = grammar({"calls": "some", "tools": [tool("a", {"type": "object", "properties": {"b": {"not": {}}}})],
                    "samples": 2})
     if "error" in out:
