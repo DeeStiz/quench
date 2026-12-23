@@ -841,8 +841,9 @@ class Check(unittest.TestCase):
         # reports 208,166,912 bytes for that one (docs/muse-glimmer.md).
         model = self.root / "glimmer"
         write_model(model, GLIMMER, TENSORS)
+        self.assertEqual(self.scratch(model, "--plain"), 208166912)
         plain = self.scratch(model)
-        self.assertEqual(plain, 208166912)
+        self.assertEqual(plain, 224327680)
         self.assertEqual(self.scratch(model, "--prefill", "bf16"), plain)
         extra = self.scratch(model, "--prefill", "int8") - plain
         self.assertGreater(extra, 0)

@@ -76,7 +76,7 @@ def main():
             else:
                 raise TimeoutError("loading Glimmer")
             results = []
-            for name, mode, limit in (("plain", "plain", None), ("assisted", "dflash2", 5)):
+            for name, mode, limit in (("plain", "copy", None), ("assisted", "dflash2", 5)):
                 result, _ = load(base, {"model": name})
                 info = result["model"]["quench"]
                 assert info["draft_mode"] == mode and info["kv_cache"] == "bf16", info
@@ -94,8 +94,8 @@ def main():
             output = log.read()
             print(output[-2000:], flush=True)
     counts = [(int(hit), int(total)) for hit, total in re.findall(r"drafts (\d+)/(\d+)", output)]
-    assert len(counts) == 4 and counts[:2] == [(0, 0)] * 2 and sum(h for h, _ in counts) > 0, counts
-    print("Glimmer plain and DFlash-2 xhigh SSE, tool round trip and usage matched")
+    assert len(counts) == 4 and sum(h for h, _ in counts[2:]) > sum(h for h, _ in counts[:2]), counts
+    print("Glimmer copy and DFlash-2 xhigh SSE, tool round trip and usage matched")
 
 
 if __name__ == "__main__":

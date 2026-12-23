@@ -238,8 +238,8 @@ int main(void) {
           .dflash_dir = df, .mtp_optional = arch == QD_ARCH_QWEN4};
       // Copy drafts on the copy-only adapters ("copy_gram": N in open).
       if (arch == QD_ARCH_GEMMA4 || arch == QD_ARCH_NEMOTRON_H || arch == QD_ARCH_QWEN35 ||
-          arch == QD_ARCH_MISTRAL5 || arch == QD_ARCH_LFM3 || arch == QD_ARCH_QWEN3 ||
-          arch == QD_ARCH_LLAMA) {
+          arch == QD_ARCH_MISTRAL5 || arch == QD_ARCH_MUSE_GLIMMER || arch == QD_ARCH_LFM3 ||
+          arch == QD_ARCH_QWEN3 || arch == QD_ARCH_LLAMA) {
         // STREAM_CLI_COPY_GRAM supplies a default, so wrapper tests that
         // open their own engines can run with copies on.
         const char *dflt = getenv("STREAM_CLI_COPY_GRAM");
@@ -247,7 +247,8 @@ int main(void) {
         o.copy_gram = json_is_integer(cg) ? (uint32_t)json_integer_value(cg)
                       : dflt                ? (uint32_t)strtoul(dflt, NULL, 10)
                                             : 0u;
-        o.batch_verify = o.copy_gram != 0;
+        o.copy_limit = (uint32_t)json_integer_value(json_object_get(open, "copy_limit"));
+        o.batch_verify = o.copy_gram != 0 || (df && *df);
       }
       if (json_is_true(json_object_get(open, "plain"))) {
         o.depth = o.vocab_limit = o.copy_gram = 0;

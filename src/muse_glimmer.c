@@ -8,6 +8,7 @@
 // With the optional DFlash-2 assistant the target still draws every output ID.
 #include "adapter.h"
 #include "checkpoint.h"
+#include "copy_draft.h"
 #include "dflash.h"
 #include "graph_ir.h"
 #include "hardware.h"
@@ -40,9 +41,11 @@ enum {
 };
 
 // One replaceable graph for prefill, two alternating single-row decode banks,
-// the assistant, plus a graph per verification width (2 through MGDF_MAX_VERIFY).
+// the assistant, three bulk-copy backbone graphs plus a 16-row head scorer,
+// and a graph per verification width (2 through MGDF_MAX_VERIFY).
 enum {
   MG_GRAPH_PREFILL, MG_GRAPH_SINGLE, MG_GRAPH_SINGLE_ALT, MG_GRAPH_PREDICT,
+  MG_GRAPH_BULK_32, MG_GRAPH_BULK_64, MG_GRAPH_BULK_128, MG_GRAPH_HEAD,
   MG_GRAPH_VERIFY, MG_GRAPH_COUNT = MG_GRAPH_VERIFY + MGDF_MAX_VERIFY - 1
 };
 
@@ -58,6 +61,7 @@ typedef struct {
   qd_checkpoint *draft_ck;
   qd_weights *draft_weights;
   mg15_draft draft;
+  qd_copier copier;
   qs_sampler *sampler;
   mg15_graph g;
   uint32_t chunk;
@@ -213,7 +217,7 @@ static int alloc_state(mg15_engine *e) {
 
   int dummy = stage_buffer(64);
   int io = stage_buffer((size_t)e->chunk * 4u);
-  uint32_t width = g->draft ? MGDF_MAX_VERIFY : 1u;
+  uint32_t width = e->g.can_verify ? MGDF_MAX_VERIFY : 1u;
   int logits = stage_buffer((size_t)c->vocab * 2u * width);
   int token = stage_buffer(4u * width);
   if (dummy <= 0 || io <= 0 || logits <= 0 || token <= 0)
@@ -222,6 +226,13 @@ static int alloc_state(mg15_engine *e) {
   g->io_ids = (uint32_t)io;
   g->logits = (uint32_t)logits;
   g->token = (uint32_t)token;
+  if (e->copier.gram && e->copier.limit >= MG15_BULK_MIN - 1u &&
+      e->chunk >= MG15_BULK_MIN) {
+    int bx = stage_buffer((size_t)MG15_BULK_MAX * c->hidden * 2u);
+    if (bx <= 0)
+      return EFAIL(e, "cannot allocate Muse Glimmer bulk verification buffer");
+    g->bulk_x = (uint32_t)bx;
+  }
 
   for (uint32_t i = 0; i < c->layers; ++i) {
     mg15_layer_handles *l = &g->layers[i];
@@ -352,18 +363,29 @@ static int run_step(mg15_engine *e, const uint32_t *ids, uint32_t pos0,
   unsigned slot = rows == 1u ? MG_GRAPH_SINGLE : MG_GRAPH_PREFILL;
   if (rows > 1u && want_logits == MG15_VERIFY)
     slot = MG_GRAPH_VERIFY + rows - 2u;
+  else if (want_logits == MG15_BULK)
+    slot = rows == MG15_BULK_MAX ? MG_GRAPH_BULK_128
+         : rows == MG15_BULK_MID ? MG_GRAPH_BULK_64
+                                 : MG_GRAPH_BULK_32;
   return submit(e, count, slot);
+}
+
+static int run_head(mg15_engine *e, uint32_t offset, uint32_t count) {
+  if (e->failed)
+    return -1;
+  uint32_t op_count = 0;
+  if (mg15_head_graph_build(&e->g, offset, count, e->ops, MG15_MAX_OPS,
+                            &op_count)) {
+    e->failed = 1;
+    return -1;
+  }
+  return submit(e, op_count, MG_GRAPH_HEAD);
 }
 
 // A verification batch uses the same key partitions as sequential decode.
 // End at a partition boundary so the reduction order stays identical on
 // short prompts as well as for sliding windows and long global contexts.
-static uint32_t verify_width(const mg15_engine *e, uint32_t pos, uint32_t left) {
-  if (!e->g.draft || e->g.tap)
-    return 1u;
-  uint32_t max = e->g.draft->verify_rows;
-  if (max > left)
-    max = left;
+static uint32_t verify_span(const mg15_engine *e, uint32_t pos, uint32_t max) {
   if (max > e->chunk)
     max = e->chunk;
   uint32_t window = e->g.cfg.sliding_window;
@@ -373,6 +395,15 @@ static uint32_t verify_width(const mg15_engine *e, uint32_t pos, uint32_t left) 
           mg15_decode_parts(pos + 1 + i, 1u, local, window))
         return i;
   return max;
+}
+
+static uint32_t verify_width(const mg15_engine *e, uint32_t pos, uint32_t left) {
+  if (!e->g.draft || e->g.tap)
+    return 1u;
+  uint32_t max = e->g.draft->verify_rows;
+  if (max > left)
+    max = left;
+  return verify_span(e, pos, max);
 }
 
 static int propose(mg15_engine *e, uint32_t pos, uint32_t anchor,
@@ -563,6 +594,8 @@ static int pause_mg15_turn(mg15_engine *e, const qd_engine_request *q,
   ts->sampler_rng = sampling ? qs_rng(e->sampler) : 0;
   ts->draft_shortlist = e->g.draft ? e->draft.shortlist : 0;
   ts->draft_shortlist_misses = misses;
+  ts->copy_misses = e->copier.misses;
+  ts->copy_pause = e->copier.pause;
   ts->extra_written = e->state.written;
   ts->reuse = (uint32_t)q->reuse;
   memcpy(ts->stats_mtp, r->mtp, sizeof ts->stats_mtp);
@@ -597,7 +630,9 @@ static int run_request(mg15_engine *e, const qd_engine_request *q,
   double prefill_gpu = 0.0, gpu_base = 0.0;
   uint32_t pos = 0, generated = 0, step = 0, tok = 0;
   double first_id_s = -1.0;
-  uint32_t batch[MGDF_MAX_VERIFY], cursor = 0, pending = 0;
+  uint32_t batch[MG15_BULK_MAX], cursor = 0, pending = 0;
+  uint32_t bulk_total = 0, bulk_offset = 0, bulk_accepted = 0;
+  int copy_stage = 0, last_copied = 0;
   float recent = 4.0f; // running mean of accepted proposals per block
   uint32_t last_verify_w = e->g.draft ? e->g.draft->verify_rows : 0u;
   int single_pre_ready = 0;
@@ -627,6 +662,8 @@ static int run_request(mg15_engine *e, const qd_engine_request *q,
     memcpy(e->state.history, ts->ids, (size_t)ts->pos * sizeof(uint32_t));
     draft->shortlist = ts->draft_shortlist;
     misses = ts->draft_shortlist_misses;
+    e->copier.misses = ts->copy_misses;
+    e->copier.pause = ts->copy_pause;
     if (draft->shortlist) {
       map = stage_data(draft->channels);
       memcpy(map, ts->aux, MGDF_MAP_BYTES);
@@ -663,6 +700,7 @@ static int run_request(mg15_engine *e, const qd_engine_request *q,
   max_tokens = q->max_tokens;
   stop_count = q->stop_count;
   stops = q->stops;
+  e->copier.misses = e->copier.pause = 0;
 
   check_pressure(e->park);
   uint32_t reused = match_prefix(e, q, r);
@@ -820,10 +858,50 @@ static int run_request(mg15_engine *e, const qd_engine_request *q,
     }
     if (draft->shortlist && !mgdf_covered(map, draft->shortlist, tok, &misses))
       draft->shortlist = 0;
-    if (cursor < pending && batch[cursor + 1u] == tok) {
+    if (cursor < pending && batch[bulk_offset + cursor + 1u] == tok) {
       ++cursor;
       ++r->mtp[1];
+      if (last_copied)
+        ++r->copy[2];
+    } else if (bulk_total && cursor == pending &&
+               bulk_offset + cursor + 1u < bulk_total &&
+               batch[bulk_offset + cursor + 1u] == tok) {
+      ++r->mtp[1];
+      ++r->copy[2];
+      bulk_accepted += pending + 1u;
+      bulk_offset += pending + 1u;
+      uint32_t rem = bulk_total - bulk_offset;
+      uint32_t head_w = rem < MGDF_MAX_VERIFY ? rem : MGDF_MAX_VERIFY;
+      if (run_head(e, bulk_offset, head_w))
+        return -1;
+      cursor = 0;
+      pending = head_w - 1u;
     } else {
+      if (last_copied) {
+        uint32_t proposed = bulk_total ? bulk_total - 1u : pending;
+        uint32_t accepted = bulk_total ? bulk_accepted + cursor : cursor;
+        qd_copy_observe(&e->copier, proposed, accepted);
+        if (bulk_total && accepted < bulk_total / 2u)
+          e->copier.pause = 64u;
+        // Ramp copied block width 4 -> 16 -> 64 -> 128 only after full hits
+        // in copy-only mode; with DFlash-2 bulk copies ramp 64 -> 128 directly.
+        if (accepted == proposed && proposed >= 3u) {
+          if (bulk_total >= MG15_BULK_MID)
+            copy_stage = 3;
+          else if (!bulk_total && proposed >= MGDF_MAX_VERIFY - 1u)
+            copy_stage = 2;
+          else if (!bulk_total && copy_stage == 0)
+            copy_stage = 1;
+        } else {
+          copy_stage = 0;
+        }
+      } else {
+        copy_stage = 0;
+        if (pending)
+          recent += 0.25f * ((float)cursor - recent);
+      }
+      bulk_total = bulk_offset = bulk_accepted = 0;
+      last_copied = 0;
       if (!e->g.tap && q->preempt_check && q->turn_out &&
           q->preempt_check(q->context, generated)) {
         if (single_pre_ready) {
@@ -842,26 +920,101 @@ static int run_request(mg15_engine *e, const qd_engine_request *q,
     next_block:
       {
         uint32_t left = max_tokens - generated;
-        uint32_t width = verify_width(e, pos, left);
-        // Scoring 15 proposals takes about 1.6 ms longer than scoring four.
-        // Ask for a short draft while the target accepts less than one a block.
-        if (pending)
-          recent += 0.25f * ((float)cursor - recent);
-        if (recent < 1.0f && width >= MGDF_TILE)
-          width = MGDF_TILE - 1u;
         batch[0] = tok;
+        uint32_t width = 1u;
+        uint32_t bulk_w = 0u;
         int slot1_ready = 0;
-        if (width > 1u) {
+        if (e->copier.gram && !e->g.tap && left > 1u) {
+          e->state.history[pos] = tok;
+          uint32_t room = left < MG15_BULK_MAX ? left : MG15_BULK_MAX;
+          if (room > e->chunk)
+            room = e->chunk;
+          // With 16-row DFlash-2 loaded, only preempt the assistant for bulk
+          // copied runs (>= 32 rows after a 16-token verbatim prompt match);
+          // self-copying short generated boilerplate is slower than DFlash-2.
+          int dflash_bulk_only = e->g.draft && e->g.bulk_x;
+          uint32_t src_limit = dflash_bulk_only ? prompt_count : pos + 1u;
+          uint32_t copied =
+              qd_copy_propose_prefix(&e->copier, e->state.history, pos + 1u,
+                                     src_limit, room, batch + 1u);
+          if (copied) {
+            uint32_t total = copied + 1u;
+            if (dflash_bulk_only) {
+              if (total >= MG15_BULK_MIN) {
+                if (copy_stage >= 3 && total >= MG15_BULK_MAX)
+                  bulk_w = MG15_BULK_MAX;
+                else if (total >= MG15_BULK_MID)
+                  bulk_w = MG15_BULK_MID;
+                else
+                  bulk_w = MG15_BULK_MIN;
+                width = bulk_w;
+              } else {
+                copied = 0;
+              }
+            } else {
+              uint32_t stage_cap = copy_stage == 0 ? 4u
+                                 : copy_stage == 1 ? MGDF_MAX_VERIFY
+                                 : copy_stage == 2 ? MG15_BULK_MID
+                                                   : MG15_BULK_MAX;
+              if (total > stage_cap)
+                total = stage_cap;
+              if (e->g.bulk_x && copy_stage >= 2 && total >= MG15_BULK_MIN) {
+                if (copy_stage >= 3 && total >= MG15_BULK_MAX)
+                  bulk_w = MG15_BULK_MAX;
+                else if (total >= MG15_BULK_MID)
+                  bulk_w = MG15_BULK_MID;
+                else
+                  bulk_w = MG15_BULK_MIN;
+                width = bulk_w;
+              } else {
+                uint32_t cap = total < MGDF_MAX_VERIFY ? total : MGDF_MAX_VERIFY;
+                width = verify_span(e, pos, cap);
+                if (width < 2u)
+                  copied = 0;
+              }
+            }
+            if (copied) {
+              last_copied = 1;
+              ++r->copy[0];
+              r->copy[1] += width - 1u;
+              r->mtp[0] += width - 1u;
+              ++r->mtp[3];
+            }
+          }
+        }
+        if (!last_copied && e->g.draft && !e->g.tap && left > 1u) {
+          width = verify_width(e, pos, left);
+          // Scoring 15 proposals takes about 1.6 ms longer than scoring four.
+          // Ask for a short draft while the target accepts less than one a block.
+          if (recent < 1.0f && width >= MGDF_TILE)
+            width = MGDF_TILE - 1u;
+          if (width > 1u) {
+            if (single_pre_ready) {
+              stage_discard_slot(single_pre_slot);
+              single_pre_ready = 0;
+            }
+            if (propose(e, pos, tok, &width, batch + 1u, &last_verify_w,
+                        &slot1_ready))
+              return -1;
+            r->mtp[0] += width - 1u;
+            ++r->mtp[3];
+          }
+        }
+        if (bulk_w) {
           if (single_pre_ready) {
             stage_discard_slot(single_pre_slot);
             single_pre_ready = 0;
           }
-          if (propose(e, pos, tok, &width, batch + 1, &last_verify_w, &slot1_ready))
+          if (run_step(e, batch, pos, bulk_w, MG15_BULK) ||
+              run_head(e, 0u, MGDF_MAX_VERIFY))
             return -1;
-          r->mtp[0] += width - 1u;
-          ++r->mtp[3];
-        }
-        if (slot1_ready && width > 1u) {
+          bulk_total = bulk_w;
+          bulk_offset = 0;
+          bulk_accepted = 0;
+          cursor = 0;
+          pending = MGDF_MAX_VERIFY - 1u;
+          ++r->mtp[2];
+        } else if (slot1_ready && width > 1u) {
           if (pos + width > e->state.written)
             e->state.written = pos + width;
           memcpy(stage_data(e->g.io_ids), batch, (size_t)width * sizeof *batch);
@@ -871,6 +1024,10 @@ static int run_request(mg15_engine *e, const qd_engine_request *q,
             return EFAIL(e, "Muse Glimmer verify slot 1 failed");
           }
           e->gpu_seconds += stage_gpu_seconds();
+          if (e->g.can_verify)
+            ++r->mtp[2];
+          cursor = 0;
+          pending = width - 1u;
         } else if (width == 1u && !stage_profiling()) {
           uint32_t slot = single_cur_slot;
           unsigned gslot = slot ? MG_GRAPH_SINGLE_ALT : MG_GRAPH_SINGLE;
@@ -934,6 +1091,10 @@ static int run_request(mg15_engine *e, const qd_engine_request *q,
           }
           e->gpu_seconds += stage_gpu_seconds();
           single_cur_slot = slot ^ 1u;
+          if (e->g.can_verify)
+            ++r->mtp[2];
+          cursor = 0;
+          pending = 0;
         } else {
           if (single_pre_ready) {
             stage_discard_slot(single_pre_slot);
@@ -941,11 +1102,11 @@ static int run_request(mg15_engine *e, const qd_engine_request *q,
           }
           if (run_step(e, batch, pos, width, width > 1u ? MG15_VERIFY : 1))
             return -1;
+          if (e->g.can_verify)
+            ++r->mtp[2];
+          cursor = 0;
+          pending = width - 1u;
         }
-        if (e->g.draft)
-          ++r->mtp[2];
-        cursor = 0;
-        pending = width - 1u;
       }
     }
     // Only the anchor and matched inputs become visible to subsequent turns.
@@ -1028,6 +1189,7 @@ static void mg15_close(qd_adapter *a) {
     return;
   mg15_prefix_close(&e->disk);
   mg15_park_close(e->park);
+  qd_copy_free(&e->copier);
   qs_close(e->sampler);
   qd_weights_free(e->draft_weights);
   qd_checkpoint_close(e->draft_ck);
@@ -1048,13 +1210,17 @@ static qd_adapter *mg15_open(const char *directory, const char *metallib,
                              const qd_engine_options *options, char *error,
                              size_t error_size) {
   int draft = options->dflash_dir && *options->dflash_dir;
-  if (options->depth || (!draft && options->batch_verify) ||
-      options->copy_gram || options->vocab_limit || options->kv_cache_q4 ||
+  int copies = options->copy_gram != 0;
+  if (options->depth || (!draft && !copies && options->batch_verify) ||
+      (copies && !options->batch_verify) || options->copy_gram > 64u ||
+      options->copy_limit > QD_ENGINE_COPY_LIMIT ||
+      (!copies && options->copy_limit) || options->vocab_limit ||
+      options->kv_cache_q4 ||
       (options->dflash_max_rows && (!draft || options->dflash_max_rows < 2u ||
                                     options->dflash_max_rows > MGDF_MAX_VERIFY))) {
     fail_msg(error, error_size,
-             "Muse Glimmer 1.5 requires BF16 KV, plain decoding or its INT4 "
-             "DFlash-2 assistant (verification width 2-16)");
+             "Muse Glimmer 1.5 requires BF16 KV, plain decoding, copied drafts "
+             "or its INT4 DFlash-2 assistant (verification width 2-16)");
     return NULL;
   }
   mg15_engine *e = calloc(1, sizeof *e);
@@ -1063,6 +1229,19 @@ static qd_adapter *mg15_open(const char *directory, const char *metallib,
     return NULL;
   }
   e->options = *options;
+  e->g.can_verify = draft || (copies && options->batch_verify);
+  e->copier.gram = options->copy_gram;
+  if (options->copy_limit)
+    e->copier.limit = options->copy_limit;
+  else if (draft && options->dflash_max_rows && options->dflash_max_rows < MGDF_TILE)
+    e->copier.limit = options->dflash_max_rows - 1u;
+  else
+    e->copier.limit = MG15_BULK_MAX - 1u;
+  // With wide DFlash-2 enabled, require a 16-token verbatim match so bulk
+  // copies only preempt the 16-row assistant on genuine long repeats.
+  if (draft && !options->copy_limit && e->copier.gram && e->copier.gram < 16u &&
+      (!options->dflash_max_rows || options->dflash_max_rows >= MGDF_TILE))
+    e->copier.gram = 16u;
   e->chunk = options->chunk && options->chunk <= QD_MAX_CHUNK
                  ? options->chunk
                  : MG15_DEFAULT_CHUNK;
@@ -1188,7 +1367,8 @@ static const char *mg15_error(const qd_adapter *a) {
 }
 
 static const char *mg15_draft_mode(const qd_adapter *a) {
-  return ((const mg15_engine *)a)->g.draft ? "dflash2" : "plain";
+  const mg15_engine *e = (const mg15_engine *)a;
+  return e->g.draft ? "dflash2" : e->copier.gram ? "copy" : "plain";
 }
 
 static const char *mg15_prefill_precision(const qd_adapter *a) {

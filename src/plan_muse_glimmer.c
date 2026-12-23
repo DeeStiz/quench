@@ -75,10 +75,14 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o,
                          ? 2ull * sliding * kv_dim * 2u
                          : 0u);
   p->largest_buffer = qd_max64(p->largest_buffer, qd_max64(global_kv, sliding_kv));
-  // Fixed I/O buffers: io_ids, logits, token, dummy.
-  uint32_t verify = o->dflash_dir ? MGDF_MAX_VERIFY : 1u;
+  // Fixed I/O buffers: io_ids, logits, token, dummy, plus optional bulk_x.
+  int copies = o->copy_gram && o->batch_verify;
+  uint32_t verify = (o->dflash_dir || copies) ? MGDF_MAX_VERIFY : 1u;
   uint64_t io = qd_pg((uint64_t)chunk * 4u) + qd_pg((uint64_t)c.vocab * 2u * verify) +
-                qd_pg(4u) + qd_pg(64u);
+                qd_pg(4u * verify) + qd_pg(64u);
+  int bulk = copies && chunk >= MG15_BULK_MIN;
+  if (bulk)
+    io += qd_pg((uint64_t)MG15_BULK_MAX * c.hidden * 2u);
   p->state += io;
 
   mg15_graph *g = calloc(1, sizeof *g);
@@ -105,7 +109,10 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o,
   mg15_graph_formats(g);
   g->capacity = cap;
   g->int8_prefill = o->int8_prefill;
+  g->can_verify = o->dflash_dir || copies;
   g->dummy = g->io_ids = g->logits = g->token = QD_PLAN_HANDLE;
+  if (bulk)
+    g->bulk_x = QD_PLAN_HANDLE;
   qd_plan_counter counter = {0};
   g->scratch = qd_plan_pool(&counter, 0);
   int st = mg15_graph_prime(g, chunk, ops, MG15_MAX_OPS);

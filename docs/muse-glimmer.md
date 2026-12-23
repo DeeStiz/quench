@@ -98,6 +98,17 @@ cost of wider batches. It shortens uncertain proposals, respects the
 remaining output and chunk limits and splits before an attention
 partition changes. A single row falls back to plain decoding.
 
+**Copied drafts and wide bulk verification.** The server enables copied drafts
+(`copy_gram = 8`) by default, both with and without the DFlash-2 assistant.
+Without the assistant (`draft_mode: "copy"`), repeated spans ramp adaptively
+through `4 → 16 → 64 → 128` rows after full hits; up to five rows (or an
+explicit `--copy-limit` of 4 or less) stay bit-exact with plain decoding, while
+32-, 64- and 128-row bulk blocks run the BF16 prefill backbone into a 1.70 MiB
+staging buffer and score logits in 16-row head chunks up to the first mismatch.
+With wide DFlash-2 enabled (`dflash_max_rows >= 6`), copies require a 16-token
+verbatim match inside the prompt with at least 32 continuation rows so they only
+preempt the 16-row assistant on long verbatim repeats ([measurements](experiments.md#december-23-2026-copied-drafts-and-wide-bulk-copy-verification-for-muse-glimmer)).
+
 The selector is greedy. Only the target consumes random numbers, one draw
 per emitted ID. On a mismatch the sampled ID becomes the next pending token.
 Later verified rows remain outside the live history. The ring high-water

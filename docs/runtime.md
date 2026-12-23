@@ -24,7 +24,7 @@ Every family has chat, tools, sampling, prefix reuse and parking.
 | [Qwen3.5](server-api.md#qwen35-text-chat) | `qwen3_5`, `qwen3_5_text` | text, images | copied drafts | BF16, NVFP4 | repetition penalty, `--loop-depth` |
 | [Gemma 4](google-models.md) | `gemma4_unified`, `gemma4`, `gemma4_text` | text, images, audio, video | copied drafts | BF16 | repetition penalty |
 | [Mistral 5 NemoChonk](nemochonk.md) | `mistral_large5` | text | copied drafts | BF16 | — |
-| [Muse Glimmer 1.5](muse-glimmer.md) | `muse_glimmer`, `muse_glimmer_text` | text | DFlash2 (2–16 rows) | BF16 | repetition penalty, [8-bit prompts](int8-prefill.md) |
+| [Muse Glimmer 1.5](muse-glimmer.md) | `muse_glimmer`, `muse_glimmer_text` | text | DFlash2 (2–16 rows), copied drafts | BF16 | repetition penalty, [8-bit prompts](int8-prefill.md) |
 | [LFM3](lfm3.md) | `lfm3_vl` | text, images | DFlash2 (2–16 rows), copied drafts | BF16 | repetition penalty |
 | [Qwen3](runtime.md#shared-decoder) | `qwen3` | text | copied drafts | BF16 | repetition penalty |
 | [Llama 3](runtime.md#shared-decoder) | `llama` | text | copied drafts | BF16 | repetition penalty |

@@ -98,12 +98,15 @@ void mg15_graph_formats(mg15_graph *g) {
 
 static const char *const mgdf_short[] = {MGDF_SHORT_KERNELS};
 
-static const char *const mgdf_kernels[] = {
+static const char *const k_mg15_verify[] = {
     "mg15_verify_2", "mg15_verify_3", "mg15_verify_4", "mg15_verify_5",
+    "mg15_verify_sums", "mg15_tile_q4",
+};
+
+static const char *const mgdf_kernels[] = {
     "mg15_draft_tap",
     MGDF_SHORT_KERNELS,
-    "mg15_verify_sums", "mg15_draft_q4", "mg15_draft_conv",
-    "mg15_tile_q4", "mg15_tile_short",
+    "mg15_draft_q4", "mg15_draft_conv", "mg15_tile_short",
     "mg15_draft_parts", "vocab_topk_pass1_16",
     "vocab_topk_pass2_16", "dflash_bf16_linear_small"
 };
@@ -130,6 +133,8 @@ uint32_t mg15_graph_kernels(const mg15_graph *g, const char **names) {
   ADD(k_mg15_kernels);
   if (!c->affine || g->draft)
     ADD(k_mg15_packed);
+  if (g->draft || (!c->affine && g->can_verify))
+    ADD(k_mg15_verify);
   if (g->draft)
     ADD(mgdf_kernels);
   if (mg15_graph_int8(g)) {
@@ -302,7 +307,7 @@ static void emit_linear(builder *b, uint32_t x, mg15_matrix w, uint32_t y,
       emit(b, "mg15_verify_sums", B(x, b->sums), 2, P(0u), 1,
            k / 512u * m, 1u, 1u, 32u);
     uint32_t groups = m < 5u ? 2u : 1u;
-    emit(b, mgdf_kernels[m - 2u],
+    emit(b, k_mg15_verify[m - 2u],
          B(x, w.packed, w.scale, w.offset, y, b->sums), 6,
          P(k, n, m), 3, n / (2u * groups), 1u, 1u, 32u * groups);
     b->sum_input = x != y ? x : 0;
@@ -518,10 +523,14 @@ int mg15_graph_build(mg15_graph *g, uint32_t pos0, uint32_t rows,
   }
   const uint32_t input_rows = rows;
   // Verification keeps the decode path's attention at every width.
+  // Bulk copy verification runs the BF16 prefill backbone into g->bulk_x.
+  const int bulk = want_logits == MG15_BULK;
   const int small = rows < 16u || want_logits == MG15_VERIFY;
   b.verify = want_logits == MG15_VERIFY;
-  if (b.verify && (!g->draft || rows > MGDF_MAX_VERIFY))
+  if (b.verify && ((!g->draft && !g->can_verify) || rows > MGDF_MAX_VERIFY))
     return fail(&b, "invalid DFlash verification width");
+  if (bulk && (!g->bulk_x || rows < MG15_BULK_MIN || rows > MG15_BULK_MAX))
+    return fail(&b, "invalid bulk verification width");
   if (pos0 + rows > g->capacity)
     return fail(&b, "position %u+%u exceeds capacity %u", pos0, rows, g->capacity);
 
@@ -550,16 +559,18 @@ int mg15_graph_build(mg15_graph *g, uint32_t pos0, uint32_t rows,
   for (uint32_t i = 0; i < c->layers && !two_ff; ++i)
     two_ff = !fused_swiglu(&g->layers[i]);
   uint32_t ff_u = two_ff ? alloc_buf(g, (uint64_t)rows * FF * 2u) : 0;
-  // The widest input is the down projection's.
-  if (mg15_graph_int8(g) && !small && qd_int8_fits(FF, H, rows)) {
+  // The widest input is the down projection's. Bulk verification stays in BF16.
+  if (mg15_graph_int8(g) && !small && !bulk && qd_int8_fits(FF, H, rows)) {
     b.codes = alloc_buf(g, qd_int8_code_bytes(FF, rows));
     b.steps = alloc_buf(g, qd_int8_step_bytes(FF, rows));
   }
   if (g->error[0])
     return -1;
 
-  if (b.verify && rows > 1u)
-    b.sums = alloc_buf(g, (uint64_t)rows * (MGDF_H * MGDF_TAPS / 16u) * 4u);
+  if (b.verify && rows > 1u) {
+    uint32_t max_k = g->draft ? MGDF_H * MGDF_TAPS : (FF > H ? FF : H);
+    b.sums = alloc_buf(g, (uint64_t)rows * (max_k / 16u) * 4u);
+  }
 
   // Match the per-row decode partition count when verifying. The caller
   // stops before a length that would change either partition count.
@@ -730,7 +741,10 @@ int mg15_graph_build(mg15_graph *g, uint32_t pos0, uint32_t rows,
   // The assistant was not trained for 8-bit inputs, and its widest one has no
   // room in codes.
   b.codes = 0;
-  if (want_logits && !b.failed) {
+  if (bulk && !b.failed) {
+    emit(&b, "mg15_copy_row", B(x, g->bulk_x), 2, P(H * rows, 0u, 0u), 3,
+         up_div(H * rows, 256u), 1u, 1u, 256u);
+  } else if (want_logits && !b.failed) {
     uint32_t output = b.verify ? rows : 1u;
     emit(&b, "mg15_copy_row", B(x, norm_h), 2, P(H * output, (rows - output) * H, 0u),
          3, up_div(H * output, 256u), 1u, 1u, 256u);
@@ -753,16 +767,65 @@ int mg15_graph_build(mg15_graph *g, uint32_t pos0, uint32_t rows,
   return 0;
 }
 
+int mg15_head_graph_build(mg15_graph *g, uint32_t offset, uint32_t count,
+                          qd_op *ops, uint32_t max_ops, uint32_t *out_count) {
+  g->error[0] = 0;
+  if (mg15_ops_register()) {
+    snprintf(g->error, sizeof g->error, "cannot register Muse Glimmer signatures");
+    return -1;
+  }
+  builder b = {.g = g, .ops = ops, .max = max_ops};
+  if (!g->bulk_x || !count || count > MGDF_MAX_VERIFY ||
+      offset + count > MG15_BULK_MAX)
+    return fail(&b, "invalid bulk head range");
+  const mg15_config *c = &g->cfg;
+  uint32_t H = c->hidden, V = c->vocab;
+  uint32_t eps_pre = f32_bits(c->rms_norm_eps);
+  uint32_t out_mult = f32_bits(c->output_multiplier);
+  uint32_t softcap = f32_bits(c->final_logit_softcapping);
+
+  qd_scratch_reset(&g->scratch);
+  uint32_t norm_h = alloc_buf(g, (uint64_t)count * H * 2u);
+  uint32_t x = alloc_buf(g, (uint64_t)count * H * 2u);
+  b.verify = count > 1u;
+  if (b.verify && !g->head.format.bits && count < MGDF_TILE)
+    b.sums = alloc_buf(g, (uint64_t)count * (H / 16u) * 4u);
+  if (g->error[0])
+    return -1;
+
+  emit(&b, "mg15_copy_row", B(g->bulk_x, norm_h), 2,
+       P(H * count, offset * H, 0u), 3, up_div(H * count, 256u), 1u, 1u, 256u);
+  emit(&b, "mg15_norm_rope", B(norm_h, g->final_norm, x), 3,
+       P(H, 1u, eps_pre, 0u, 0u, 0u, 0u), 7, 1u, count, 1u, 256u);
+  emit_linear(&b, x, g->head, g->logits, H, V, count);
+  emit(&b, "mg15_softcap", B(g->logits), 1, P(V * count, out_mult, softcap), 3,
+       up_div(V * count, 256u), 1u, 1u, 256u);
+  emit(&b, "mg15_argmax", B(g->logits, g->token), 2, P(V), 1,
+       1u, count, 1u, 256u);
+  if (b.failed)
+    return -1;
+  if (out_count)
+    *out_count = b.count;
+  return 0;
+}
+
 int mg15_graph_prime(mg15_graph *g, uint32_t chunk, qd_op *ops,
                      uint32_t max_ops) {
   uint32_t rows = chunk < g->capacity ? chunk : g->capacity;
   uint32_t count = 0;
   if (mg15_graph_build(g, 0u, rows, 1, ops, max_ops, &count))
     return -1;
-  if (g->draft) {
+  if (g->draft || g->can_verify) {
     uint32_t width = rows < MGDF_MAX_VERIFY ? rows : MGDF_MAX_VERIFY;
-    if (mg15_graph_build(g, g->capacity - width, width, MG15_VERIFY, ops, max_ops, &count) ||
-        mgdf_graph(g, 0, MGDF_MAX_VERIFY - 1u, ops, max_ops, &count))
+    if (width >= 2u &&
+        mg15_graph_build(g, g->capacity - width, width, MG15_VERIFY, ops, max_ops, &count))
+      return -1;
+    if (g->draft && mgdf_graph(g, 0, MGDF_MAX_VERIFY - 1u, ops, max_ops, &count))
+      return -1;
+  }
+  if (g->bulk_x) {
+    uint32_t head_w = rows < MGDF_MAX_VERIFY ? rows : MGDF_MAX_VERIFY;
+    if (mg15_head_graph_build(g, 0u, head_w, ops, max_ops, &count))
       return -1;
   }
   // The attention partial and the per-row activations are simultaneously
