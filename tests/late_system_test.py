@@ -1,6 +1,6 @@
 """Where each chat format puts a system message that isn't the first message
 (src/chat_late_system.c, for /v1/messages and /v1/responses). Synthetic tokenizers, no model.
-Gemma 4's vocabulary can't be made up: make gemma4-chat-test covers it.
+make gemma4-chat-test compares Gemma 4's with its own template.
 
     make late-system-test
     python3.15 tests/late_system_test.py build/chat_cli
@@ -24,6 +24,7 @@ TOOLS = [{"type": "function", "function": {"name": "look", "description": "d", "
     "type": "object", "properties": {"path": {"type": "string"}}}}}]
 
 CHATML = "<|im_end|>\n<|im_start|>system\n{}<|im_end|>\n"
+GEMMA = "<turn|>\n<|turn>system\n{}<turn|>\n"
 # How a format writes it in its place. The others take one only at the start.
 IN_PLACE = {
     "qwen4": CHATML, "nemotron_h": CHATML, "lfm3": CHATML, "qwen3": CHATML,
@@ -32,6 +33,7 @@ IN_PLACE = {
     "muse_glimmer": "<|eot|><|start|>system<|message|>{}<|eot|>",
     "inkling2": "<|end_message|><|message_system|><|content_text|>{}<|end_message|>",
     "mistral5": "[/INST][SYSTEM_PROMPT]{}[/SYSTEM_PROMPT]",
+    "gemma4": GEMMA, "gemma4, E2B and E4B": GEMMA,
 }
 REMINDER = "<system-reminder>\n{}\n</system-reminder>"
 LOOP = "{% for m in messages %}[{{ m.role }}]{{ m.content }}{% endfor %}"
