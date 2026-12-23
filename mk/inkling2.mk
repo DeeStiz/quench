@@ -25,6 +25,7 @@ INKLING2_ORACLE ?= build/inkling2-oracle
 .PHONY: inkling2-float32 inkling2-oracle-test
 inkling2-float32:
 	$(INKLING2_PYTHON) tests/inkling2_oracle.py float32 "$(INKLING2_MODEL)" "$(INKLING2_ORACLE)"
+	$(INKLING2_PYTHON) tests/inkling2_oracle.py float32-nvfp4 "$(INKLING2_MODEL)" "$(INKLING2_ORACLE)"
 
 inkling2-oracle-test: build/qwen35_cli build/stages.metallib
 	$(INKLING2_PYTHON) tests/inkling2_oracle.py mlx "$(INKLING2_MODEL)" "$(INKLING2_ORACLE)"

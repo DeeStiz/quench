@@ -1,11 +1,12 @@
 """Inkling-2 logits and greedy IDs against mlx-vlm (a test oracle only).
 
-  python tests/inkling2_oracle.py float32 MODEL DIR              # CPU, a few minutes
+  python tests/inkling2_oracle.py float32 MODEL DIR              # CPU, minutes
+  python tests/inkling2_oracle.py float32-nvfp4 MODEL DIR        # CPU, minutes
   python tests/inkling2_oracle.py mlx MODEL DIR                  # GPU
   python tests/inkling2_oracle.py quench MODEL DIR CLI METALLIB  # GPU
   python tests/inkling2_oracle.py judge DIR
 
-`make inkling2-float32` runs the first and `make inkling2-oracle-test`, in an
+`make inkling2-float32` runs the first two and `make inkling2-oracle-test`, in an
 exclusive window, the rest. DIR keeps the token IDs and each run's results, so
 judge can be repeated without a GPU. Every run gets the same IDs, never text.
 
@@ -22,18 +23,26 @@ when its KL divergence, logit and layer errors stay within twice that, and its
 greedy ID differs only where the reference's top two are closer than rounding
 moves them. The same rules are then applied to the distance from a 32-bit run.
 
-Quench runs with 1,024 and 2,048-ID chunks and a BF16 KV cache like MLX's, and
-once with the NVFP4 cache that a server can be started with. To show that the
-rules can fail, the long prompt also goes through MLX with one detail wrong:
-no logarithmic scaling, or a sliding window one ID short. judge prints whether
-it caught them, which does not change its result.
+Those rules look at the worst position, where a few very large activations hide
+small mistakes. MLX runs with one detail wrong (no logarithmic scaling, a
+sliding window one ID short) pass them. So judge checks two more things: each
+visit's median error, by the same factor of two, and how much of each mistake
+is in Quench's output at the first visit the mistake changes (0 none, 1 all).
+
+An NVFP4 cache rounds far more than BF16 does. That run is held to twice the
+distance between the 32-bit runs with and without such a cache instead. judge
+also prints where it fails the BF16 rules, which does not change the result.
+One 32-bit run says little about the worst position, so the two short prompts
+are repeated with the keys and values first rounded to BF16 at random.
 
 float32 runs the reference's own code with 32-bit weights and values on the
 CPU, because MLX's 32-bit results on the M5 GPU have been wrong before
 (docs/lfm3.md). Two parts are replaced so that it finishes: attention takes its
 queries in blocks, through the reference's own cache, and each expert's rows
-share one matrix product.
+share one matrix product. float32-nvfp4 also rounds the cached keys and values
+to NVFP4 as src/nvfp4.h defines it: groups of 16 with a half-precision scale.
 """
+from functools import partial
 import json
 from pathlib import Path
 import subprocess
@@ -49,6 +58,7 @@ from check_accuracy import judge as verdict, noise_envelope  # noqa: E402
 STEPS = 32  # teacher-forced positions: the prompt's last row, then one-row steps
 FREE = 64   # greedy IDs each engine generates on its own
 SLACK = 2.0
+REPEATS = 4  # extra 32-bit NVFP4 runs of the two short prompts
 WRONG = {"scaling": "no logarithmic scaling", "window": "a sliding window one ID short"}
 CHAT = ("<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>"
         "<|message_user|><|content_text|>Why is the sky blue, and why are sunsets red?<|end_message|>")
@@ -249,7 +259,24 @@ class Experts:
         return mx.array(out)
 
 
-def float32(model, folder):
+def round_nvfp4(x, bf16=False):
+    """x as an NVFP4 cache returns it: groups of 16, each with an FP16 scale of its largest value / 6.
+
+    With bf16, x is first rounded up or down to BF16's 8 bits at random."""
+    import mlx.core as mx
+    if bf16:
+        unit = mx.power(2., mx.floor(mx.log2(mx.maximum(mx.abs(x), 1e-30))) - 7)
+        x = mx.floor(x / unit + mx.random.uniform(shape=x.shape)) * unit
+    groups = x.reshape(*x.shape[:-1], -1, 16)
+    top = mx.abs(groups).max(-1, keepdims=True)
+    size = mx.abs(groups) * mx.where(top > 0, 6 / mx.maximum(top, 1e-30), 0)
+    levels = mx.array([0, .5, 1, 1.5, 2, 3, 4, 6])
+    code = sum((size >= t).astype(mx.int32) for t in (.25, .75, 1.25, 1.75, 2.5, 3.5, 5))
+    scale = (top / 6).astype(mx.float16).astype(mx.float32)
+    return (mx.where(groups < 0, -1., 1.) * levels[code] * scale).reshape(x.shape)
+
+
+def float32(model, folder, nvfp4=False):
     from concurrent.futures import ThreadPoolExecutor
     import mlx.core as mx
     import mlx.nn as nn
@@ -294,15 +321,22 @@ def float32(model, folder):
             mx.eval(parts[-1], cache[0].state, cache[1].state)
         return mx.concatenate(parts, axis=1)
     language.Attention.__call__ = in_blocks
+    seed = 0
+    if nvfp4:
+        append = language.AttentionSinkKVCache.update_and_fetch
+        language.AttentionSinkKVCache.update_and_fetch = (
+            lambda self, k, v: append(self, round_nvfp4(k, seed > 0), round_nvfp4(v, seed > 0)))
     visits = tap_visits(language, lambda: STEPS)
-    run = {}
-    for i, (name, ids, _, _) in enumerate(cases):
-        visits.clear()
-        h = net.model(mx.array(ids[:-1])[None], skip_final_norm=True)
-        logits = net._logits_from_norm(net.model.norm(h[:, -STEPS:]))[0]
-        run[f"logits{i}"], run[f"taps{i}"] = np.array(logits), np.array(mx.stack(visits, axis=1))
-        print(name, len(ids) - 1, "IDs", flush=True)
-    np.savez(folder / "float32.npz", **run)
+    for seed in range(1 + REPEATS if nvfp4 else 1):
+        mx.random.seed(seed)
+        run = {}
+        for i, (name, ids, _, _) in enumerate(cases[:2] if seed else cases):
+            visits.clear()
+            h = net.model(mx.array(ids[:-1])[None], skip_final_norm=True)
+            logits = net._logits_from_norm(net.model.norm(h[:, -STEPS:]))[0]
+            run[f"logits{i}"], run[f"taps{i}"] = np.array(logits), np.array(mx.stack(visits, axis=1))
+            print(name, len(ids) - 1, f"IDs{f', repeat {seed}' if seed else ''}", flush=True)
+        np.savez(folder / f"float32{'-nvfp4' if nvfp4 else ''}{f'-{seed}' if seed else ''}.npz", **run)
 
 
 def as_float(a):
@@ -327,15 +361,25 @@ def measure(ref, run, i):
     assert np.isfinite(b).all() and np.isfinite(layers).all(), "a run has non-finite values"
     return dict(positions=STEPS, generated=[STEPS, STEPS], max_kl=float(kl.max()), mean_kl=float(kl.mean()),
                 max_logit_diff=float(np.abs(a - b).max()), max_layer_error=float(layers.max()),
-                worst_visit=int(layers.max(0).argmax()), mean_layer_errors=layers.mean(0).tolist(),
+                worst_visit=int(layers.max(0).argmax()), median_layer_errors=np.median(layers, 0).tolist(),
                 greedy_flips=[dict(position=int(k), margin=float(top[k, 1] - top[k, 0])) for k in flips])
 
 
 def show(name, m):
     flips = ", ".join(f"{f['margin']:.3f}" for f in m["greedy_flips"])
     print(f"  {name:<12} KL mean {m['mean_kl']:.2e} max {m['max_kl']:.2e}  logit {m['max_logit_diff']:.3f}  "
-          f"layer {m['max_layer_error']:.4f} (visit {m['worst_visit']})  greedy {STEPS - len(m['greedy_flips'])}"
+          f"layer {m['max_layer_error']:.3f} median {np.median(m['median_layer_errors']):.4f}  "
+          f"greedy {STEPS - len(m['greedy_flips'])}"
           f"/{STEPS}{f' (margins {flips})' if flips else ''}")
+
+
+def failures(m, noise):
+    """check_accuracy.py's rules, and each visit's median error by the same factor."""
+    floor = np.max([n["median_layer_errors"] for n in noise], 0)
+    ratio = np.array(m["median_layer_errors"]) / np.maximum(floor, 1e-9)
+    m["median_ratio"] = float(ratio.max())
+    late = [f"median error at visit {ratio.argmax()} is {ratio.max():.2f} x noise"] if ratio.max() > SLACK else []
+    return verdict(m, noise_envelope(noise), SLACK), late
 
 
 def judge(folder):
@@ -344,8 +388,9 @@ def judge(folder):
     base = runs["mlx-base"]
     others = [r for r in runs if r.startswith("mlx-") and r != "mlx-base"]
     quench_runs = [r for r in runs if r.startswith("quench-")]
+    exact = [r for r in quench_runs if r != "quench-nvfp4"]
     wrong_runs = [r for r in runs if r.startswith("wrong-")]
-    assert len(others) >= 3 and quench_runs, "run mlx and quench first"
+    assert len(others) >= 3 and exact, "run mlx and quench first"
     report, failed = {}, []
     for i, (name, ids, n, _) in enumerate(cases):
         # Against MLX, and against the 32-bit run when there is one.
@@ -355,15 +400,29 @@ def judge(folder):
             print(f"{name} ({n} IDs) against {truth}")
             measures = {r: measure(runs[truth], runs[r], i) for r in noise + quench_runs + wrong_runs
                         if f"logits{i}" in runs[r]}
-            floor = noise_envelope([measures[r] for r in noise])
             for r, m in measures.items():
                 show(r, m)
-                if r not in noise:
-                    m["failures"] = verdict(m, floor, SLACK)
-                if r in quench_runs:
+                if r in noise:
+                    continue
+                worst, typical = failures(m, [measures[k] for k in noise])
+                m["failures"] = worst + typical
+                if r in exact:
+                    print(f"  {'':<12} median error at most {m['median_ratio']:.2f} x noise at any visit")
                     failed += [f"{name}, {r} against {truth}: {f}" for f in m["failures"]]
                 elif r in wrong_runs:
-                    print(f"  {'':<12} {WRONG[r[6:]]}: {'; '.join(m['failures']) or 'not caught'}")
+                    print(f"  {'':<12} {WRONG[r[6:]]}: {'; '.join(m['failures']) or 'not caught by these rules'}")
+                else:
+                    print(f"  {'':<12} by the BF16 rules: {'; '.join(m['failures']) or 'passes'}")
+            coarse = [r for r in runs if r.startswith("float32-nvfp4") and f"logits{i}" in runs[r]]
+            if truth == "float32" and coarse and "quench-nvfp4" in runs:
+                for r in coarse:
+                    measures[r] = measure(runs[truth], runs[r], i)
+                    show(r[8:], measures[r])
+                ours = measures["quench-nvfp4"]
+                ours["nvfp4_failures"] = sum(failures(ours, [measures[r] for r in coarse]), [])
+                print(f"  {'quench-nvfp4':<12} median error at most {ours['median_ratio']:.2f} x theirs at any visit")
+                failed += [f"{name}, quench-nvfp4 against 32-bit with an NVFP4 cache: {f}"
+                           for f in ours["nvfp4_failures"]]
             report[f"{name} {truth}"] = measures
         free = {}
         for r in ["mlx-alt2", *quench_runs]:
@@ -373,13 +432,29 @@ def judge(folder):
             print(f"  {FREE} greedy IDs, {r}: " + ("all equal" if not differs.size else
                   f"equal up to {differs[0]}, where MLX's top two are {free[r]['margin']:.3f} apart"))
         report[f"{name} greedy"] = free
+    # The share of each mistake in a run's distance from 32-bit, along the change it made in MLX.
+    if "float32" in runs:
+        def taps(r):
+            return as_float(runs[r][f"taps{i}"]).astype(np.float64)
+        for w in wrong_runs:
+            change = taps(w) - taps("mlx-base")
+            v = int(np.flatnonzero(np.abs(change).max((0, 2)))[0])
+            d = change[:, v]
+            share = {r: float(((taps(r) - taps("float32"))[:, v] * d).sum() / (d * d).sum())
+                     for r in [w, "mlx-base", *others, *exact]}
+            print(f"{WRONG[w[6:]]}, share at visit {v}: " + ", ".join(f"{r} {x:.2f}" for r, x in share.items()))
+            report[f"{w} share"] = dict(visit=v, share=share)
+            failed += [f"{r} has {x:.2f} of {WRONG[w[6:]]}" for r, x in share.items() if (abs(x) > .5) != (r == w)]
+    if not {"float32", "float32-nvfp4"} <= runs.keys():
+        print("The 32-bit runs are missing, so nothing was compared with them and the NVFP4 cache was not judged.")
     (folder / "report.json").write_text(json.dumps(report, indent=1))
     print("\n".join(["FAILED", *failed]) if failed else "passed")
     return bool(failed)
 
 
 if __name__ == "__main__":
-    commands = {"float32": (float32, 2), "mlx": (mlx, 2), "quench": (quench, 4), "judge": (judge, 1)}
+    commands = {"float32": (float32, 2), "float32-nvfp4": (partial(float32, nvfp4=True), 2),
+                "mlx": (mlx, 2), "quench": (quench, 4), "judge": (judge, 1)}
     command, count = commands.get(sys.argv[1] if len(sys.argv) > 1 else "", (None, 0))
     if not command or len(sys.argv) != 2 + count:
         sys.exit(__doc__)

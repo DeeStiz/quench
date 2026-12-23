@@ -783,6 +783,26 @@ Only the edit compares the same text, and its ranges overlap. The test request's
 - **Without `--bulk-copy`,** Quench edited the file at 250 tokens/s.
 - **This checkpoint is slower than oQ4 on Quench.** Passes took 14.5 to 18 ms with oQ4 in the [test above](#december-22-2026-coding-requests-on-qwen4-and-muse-glimmer), on other replies. One known difference: the fused small-batch kernels need an 8-bit shared expert, so this file takes the [grouped path](qwen4.md#what-changes-at-load-time). How much that costs was not measured.
 
+## December 22, 2026: Inkling-2 against mlx-vlm
+
+Until now Inkling-2 had only been compared with itself. [`tests/inkling2_oracle.py`](../tests/inkling2_oracle.py) gives Quench and mlx-vlm 0.8.1 (MLX 0.32.5) the same token IDs on `Inkling-2-Mini-MLX-4bit`, without drafts, on the 48 GiB M5 Max with macOS 27.3. It compares logits and the output of all 48 layer visits at the last ID of each prompt and the 31 that follow, then 64 greedy IDs. The most accurate reference is mlx-vlm's own code with 32-bit weights and values on the CPU.
+
+**Quench's output is right.** With the BF16 cache it is as close to the 32-bit run as MLX is. Each cell is the mean and the largest KL divergence from the 32-bit run.
+
+| Run | Chat, 28 IDs | Code, 1,300 IDs | Prose, 12,000 IDs |
+| --- | ---: | ---: | ---: |
+| MLX, four ways to split the prompt | 0.0010–0.0047, 0.088 | 0.0030–0.0058, 0.120 | 0.0062–0.0099, 0.050 |
+| Quench, BF16 cache | 0.0015, 0.008 | 0.0024, 0.033 | 0.0078, 0.031 |
+| 32-bit reference with an NVFP4 cache | 0.0078–0.0132, 0.148 | 0.0029–0.0229, 0.640 | 0.0207, 0.116 |
+| Quench, NVFP4 cache | 0.0194, 0.276 | 0.0072, 0.129 | 0.0203, 0.164 |
+
+- **BF16 cache.** Quench chose the 32-bit run's top ID at all 96 positions. At every layer visit its median error was at most 1.11 times that of the worst MLX run. Prompt chunks of 1,024 and 2,048 gave the same bytes. Of 64 greedy IDs it matched MLX for 63, 64 and 39. Where they part, MLX's top two are 0.28 and 0.11 apart, and rounding alone moves its logits by more than that.
+- **NVFP4 cache.** It costs accuracy: the largest KL is about 3 times MLX's on the chat and the prose, beyond the limit of 2 that BF16 is held to. The format causes that, not a mistake in Quench. The 32-bit reference with [the same rounding](../src/nvfp4.h) of its cache loses about as much: Quench's median error was at most 1.13 times the reference's at any visit. The chat is the narrowest pass: its largest KL is 0.276 against a limit of 0.297, and its mean is above all five reference runs. The top ID still agreed at 94 of 96 positions. BF16 is the default.
+- **Could the test have missed a mistake?** The usual limits on the worst position could. They passed MLX with logarithmic scaling turned off, and with a sliding window one ID short, because a few very large activations hide small errors. Two checks were added after seeing that. The median error per visit catches the missing scaling at 3 times the noise. The second check measures how much of each mistake is in a run at the first visit it changes: 0.97 and 0.98 for the broken runs, within 0.03 of zero for the others, and 0.00 for Quench on both.
+- **One run is not a spread.** Judged against a single 32-bit run with an NVFP4 cache, Quench failed on the chat and the code. Four repeats with the keys and values rounded at random to BF16 first showed that the reference moves that much by itself, at mostly the same positions. The prose has only the single run.
+
+Not covered: DSpark and copied drafts, images, sampling, and prompts past 12,032 IDs. The code prompt is easy to continue, so its greedy IDs prove little. To repeat it, run `make inkling2-float32` (CPU, minutes), then `make inkling2-oracle-test` in an [exclusive window](benchmarks.md), which took 3 minutes.
+
 ## December 21, 2026: ideas from Strata 0.2.37
 
 [Strata 0.2.37](https://github.com/Niko1221/Strata/releases/tag/v0.2.37) (MIT) reworked its Qwen4 engine. No code was taken from it.
