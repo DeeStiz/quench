@@ -1232,4 +1232,16 @@ Inkling-2 Mini (`lmstudio-community/Inkling-2-Mini-MLX-4bit`) on the live server
 - **Effort `none` is a hint.** The checkpoint's template writes "Thinking effort level: 0" and nothing more, and the [model card](https://thinkingmachines.ai/model-card/inkling-2-mini?full=true) says the lowest setting doesn't fully disable reasoning. Quench's prompts equal the template's in 128 cases (eight conversations, with and without tools, every effort). So plain chat stays as it is.
 - **The missing call was our grammar's doing.** Each thought of Inkling-2 is a message of its own, and the grammar let any number follow each other. This prompt needs no tool. Whenever the model went to answer in text, the grammar ruled that out and another thought was the way on. In the long run 1,293 of 1,309 copied draft tokens were accepted, so it was repeating itself.
 - **Change.** A reply that must follow a schema or make a call now gets one thought at most, as in most other families, and none with effort `none`. The template writes earlier replies without a thought too, so the format allows it. Free text with optional tools is as before.
-- **Checked without the GPU.** `make chat-grammar-test` fails without the change. On the real tokenizer, required calls, named calls and schema replies without a thought are read back correctly, and the next turn's prompt repeats all their IDs, so the cache is reused. The change has not run on the GPU yet.
+- **Checked without the GPU.** `make chat-grammar-test` fails without the change. On the real tokenizer, required calls, named calls and schema replies without a thought are read back correctly, and the next turn's prompt repeats all their IDs, so the cache is reused.
+
+Checked on the live server at `eee616a`, with DSpark, temperature 0 and "Tell me about Paris.", one run per case:
+
+| Request | Effort `none` | Thinking on |
+| --- | --- | --- |
+| Required tool call | 32 tokens, no reasoning | 322 tokens, 1,104 characters of reasoning |
+| Named tool call | 32 tokens, no reasoning | Not run |
+| JSON schema | 13 tokens, no reasoning | 207 tokens, 806 characters of reasoning |
+
+The turn with the tool's result reused 133 of the 134 IDs before it, all but the last, and got an answer. That answer is free text, and the model reasoned for 686 characters first. Plain chat still has 101 characters of reasoning. Forced replies without DSpark were not run.
+
+Muse Glimmer's grammar also lets one thought follow another. At effort `low` it made the required call on this prompt after 55 characters of reasoning, 63 tokens in all. Its grammar is unchanged.
