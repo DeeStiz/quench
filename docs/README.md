@@ -15,6 +15,7 @@ Start with [current status](current-status.md) and [supported models](runtime.md
 | [server-lanes.md](server-lanes.md) | Local text embeddings, Qwen4/Qwen3.5 image input, idle wake-up and Qwen4 behaviour/limits |
 | [fixed-token-generation.md](fixed-token-generation.md) | `quench-generate` options, per-adapter draft defaults and validation |
 | [hardware.md](hardware.md) | Apple silicon capability checks, GPU family matrix and unverified chips |
+| [testing-other-macs.md](testing-other-macs.md) | How to test Quench on a Mac it has not run on, and when a chip counts as supported |
 | [memory-planning.md](memory-planning.md) | `quench check`, binder layout, builder-reported scratch, bounded scoring and calibration |
 | [tuning.md](tuning.md) | `quench hardware` and `quench tune` calibration, profiles and context defaults |
 | [int8-prefill.md](int8-prefill.md) | `--prefill`: prompt processing with 8-bit inputs on an M5 |

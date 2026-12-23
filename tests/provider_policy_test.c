@@ -88,7 +88,8 @@ int main(void) {
   // Live reuse plus host-RAM parking. Preserve reasoning across turns and
   // calls to tools.
   assert(qd_policy_has(m5, QD_CAP_REUSE | QD_CAP_PARK) &&
-         qd_policy_has(m5, QD_CAP_CHAT | QD_CAP_TOOLS) && m5->preserves_thinking_by_default &&
+         qd_policy_has(m5, QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING) &&
+         m5->preserves_thinking_by_default &&
          !m5->supports_reasoning_budget && !m5->accepts_truncate_thinking &&
          m5->supports_early_mark && m5->media_kind == QD_MEDIA_IMAGES &&
          !m5->supports_compact_tools);

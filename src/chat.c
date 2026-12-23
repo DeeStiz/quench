@@ -145,7 +145,7 @@ int qc_dump_string(const char *s, size_t n, qc_buf *out) {
 
 // repr(float): the shortest digits that read back, fixed notation when the
 // decimal exponent is in [-4, 16), else d.ddde+XX.
-static int dump_real(double v, qc_buf *out) {
+int qc_dump_real(double v, qc_buf *out) {
   if (isnan(v))
     return qc_buf_puts(out, "NaN");
   if (isinf(v))
@@ -275,7 +275,7 @@ int qc_dump_json(const json_t *v, qc_buf *out, int compact, int sort_keys) {
     snprintf(number, sizeof number, "%lld", (long long)json_integer_value(v));
     return qc_buf_puts(out, number);
   case JSON_REAL:
-    return dump_real(json_real_value(v), out);
+    return qc_dump_real(json_real_value(v), out);
   case JSON_TRUE:
     return qc_buf_puts(out, "true");
   case JSON_FALSE:
@@ -591,7 +591,35 @@ static size_t complete(const char *s, size_t n) {
   return i;
 }
 
-// Replaces invalid UTF-8 with U+FFFD so the text can go into JSON.
+// The bytes of the UTF-8 character at s, or 0. Byte tokens can also spell
+// overlong forms, surrogates and code points past U+10FFFF, which a JSON
+// writer refuses.
+static size_t utf8_width(const char *s, size_t n) {
+  const unsigned char *u = (const unsigned char *)s;
+  size_t need = u[0] < 0x80 ? 1 : u[0] < 0xC2 ? 0 : u[0] < 0xE0 ? 2 : u[0] < 0xF0 ? 3
+                : u[0] < 0xF5 ? 4 : 0;
+  if (!need || need > n)
+    return 0;
+  for (size_t k = 1; k < need; ++k)
+    if ((u[k] & 0xC0) != 0x80)
+      return 0;
+  if ((u[0] == 0xE0 && u[1] < 0xA0) || (u[0] == 0xED && u[1] > 0x9F) ||
+      (u[0] == 0xF0 && u[1] < 0x90) || (u[0] == 0xF4 && u[1] > 0x8F))
+    return 0;
+  return need;
+}
+
+// Appends text that goes into JSON, with U+FFFD for each invalid byte.
+static int put_text(qc_buf *out, const char *s, size_t n) {
+  int status = 0;
+  for (size_t i = 0; i < n && !status;) {
+    size_t width = utf8_width(s + i, n - i);
+    status = width ? qc_buf_put(out, s + i, width) : qc_buf_puts(out, "\xEF\xBF\xBD");
+    i += width ? width : 1;
+  }
+  return status;
+}
+
 static void deliver(qc_parser *p, const char *s, size_t n) {
   if (!n)
     return;
@@ -600,23 +628,7 @@ static void deliver(qc_parser *p, const char *s, size_t n) {
   if (!to)
     return;
   qc_buf clean = {0};
-  for (size_t i = 0; i < n;) {
-    unsigned char c = (unsigned char)s[i];
-    size_t need = c < 0x80 ? 1 : (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3
-                 : (c & 0xF8) == 0xF0 ? 4 : 0;
-    int ok = need && i + need <= n;
-    for (size_t k = 1; ok && k < need; ++k)
-      ok = ((unsigned char)s[i + k] & 0xC0) == 0x80;
-    if (ok && need > 1 && c < 0xC2)
-      ok = 0;
-    if (ok) {
-      qc_buf_put(&clean, s + i, need);
-      i += need;
-    } else {
-      qc_buf_puts(&clean, "\xEF\xBF\xBD");
-      ++i;
-    }
-  }
+  put_text(&clean, s, n);
   to(p->sink.context, clean.data, clean.len);
   qc_buf_free(&clean);
 }
@@ -962,6 +974,21 @@ int qc_render(const qt_tokenizer *t, const json_t *messages,
   return st ? -1 : 0;
 }
 
+int qc_read_call(qc_parser *p) {
+  // Mistral 5 marks where the arguments start. The mark moves with the text.
+  size_t len = p->call.len, split = p->call_split < len ? p->call_split : len;
+  qc_buf clean = {0};
+  int status = len ? put_text(&clean, p->call.data, split) : 0;
+  size_t moved = clean.len;
+  if (len && !status)
+    status = put_text(&clean, p->call.data + split, len - split);
+  if (p->call_split != SIZE_MAX)
+    p->call_split = moved;
+  qc_buf_free(&p->call);
+  p->call = clean;
+  return status || !p->ops->read_call ? -1 : p->ops->read_call(p);
+}
+
 uint32_t qc_special_id(const qt_tokenizer *t, const char *name) {
   int32_t id = qt_special(t, name);
   return id >= 0 ? (uint32_t)id : UINT32_MAX;
@@ -1029,7 +1056,7 @@ int qc_parser_push_default(qc_parser *p, uint32_t id) {
     return 0;
   }
   if (p->state == QC_CALL && id == p->call_close) {
-    if (!p->ops->read_call || p->ops->read_call(p))
+    if (qc_read_call(p))
       fprintf(stderr, "quench: dropped a malformed tool call\n");
     p->state = QC_AFTER_CALL;
     return 0;

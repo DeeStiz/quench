@@ -47,7 +47,8 @@ DEPFLAGS = -MMD -MP -MF $@.d -MT $@
 OBJ := build/obj
 TOKENIZER_SOURCES := src/model_family.c src/tokenizer.c src/tokenizer_hf.c src/tokenizer_tekken.c
 TOKENIZER := $(addprefix $(OBJ)/,$(addsuffix .o,$(basename $(TOKENIZER_SOURCES))))
-CHAT_SOURCES := src/chat.c src/chat_qwen4.c src/chat_inkling2.c src/chat_nemotron_h.c src/chat_qwen35.c src/chat_gemma4.c src/chat_mistral5.c src/chat_muse_glimmer.c src/chat_lfm3.c
+CHAT_SOURCES := src/chat.c src/chat_qwen4.c src/chat_inkling2.c src/chat_nemotron_h.c src/chat_qwen35.c src/chat_gemma4.c src/chat_mistral5.c src/chat_muse_glimmer.c src/chat_lfm3.c \
+  src/chat_template.c src/jinja_parse.c src/jinja_value.c src/jinja_render.c src/jinja_builtins.c
 CHAT := $(addprefix $(OBJ)/,$(addsuffix .o,$(basename $(CHAT_SOURCES)))) $(TOKENIZER)
 CHECKPOINT := $(OBJ)/src/checkpoint.o
 # build/quench check: the memory planner (pure C) and a hardware probe that
@@ -58,7 +59,7 @@ PLAN_SOURCES := src/check.c src/model_plan.c src/plan_qwen4.c src/plan_inkling2.
   src/nemotron_h_config.c src/qwen35_config.c src/inkling2_config.c src/gemma4_config.c \
   src/dflash_check.c src/qwen4_config.c src/dspark_check.c src/bind_layout.c \
   src/scratch_pool.c src/decode_graph.c src/decode_build.c src/decode_build_layers.c src/decode_build_draft.c src/nemotron_h_graph.c src/qwen35_ops.c \
-  src/qwen35_forward.c src/inkling2_graph.c src/qwen3_tts_config.c \
+  src/qwen35_forward.c src/qwen35_step.c src/inkling2_graph.c src/qwen3_tts_config.c \
   src/mistral5_config.c src/plan_mistral5.c src/nemochonk_graph.c src/nemochonk_residual.c \
   src/nemochonk_gdp.c src/nemochonk_attn.c src/nemochonk_moe.c \
   src/affine_format.c \
@@ -87,7 +88,13 @@ $(OBJ)/tests/%.o: tests/%.c Makefile | $(OBJ)/tests
 	$(CC) $(CPPFLAGS) $(STRICT) $(JSON_CFLAGS) $(DEPFLAGS) -c $< -o $@
 
 $(OBJ)/tests/stdbit_test.o $(OBJ)/src/inspect.o: STRICT = $(CFLAGS)
-$(OBJ)/src/inspect.o $(OBJ)/src/generate_main.o $(OBJ)/src/server_main.o $(OBJ)/src/tune_main.o $(OBJ)/src/decision_main.o: VERSION
+# A new version or commit rebuilds only the objects that name it.
+VERSION_OBJECTS := $(addprefix $(OBJ)/src/,inspect.o bench.o generate_main.o server_main.o tune_main.o decision_main.o)
+VERSION_STAMP := $(OBJ)/version-$(QUENCH_VERSION)-$(QUENCH_GIT_SHA)
+$(VERSION_OBJECTS): $(VERSION_STAMP)
+$(VERSION_STAMP): | $(OBJ)/src
+	rm -f $(OBJ)/version-*
+	touch $@
 
 build/quench: $(OBJ)/src/inspect.o $(OBJ)/src/cli.o $(OBJ)/src/gguf.o $(CHECKPOINT) $(PLAN)
 build/tokenizer_cli: $(OBJ)/tests/tokenizer_cli.o $(TOKENIZER)
@@ -179,7 +186,7 @@ scratch-pool-test: build/scratch_pool_test
 # The adapters' graph builders, which quench check runs for scratch, against
 # the bytes their engines reported.
 GRAPH_SCRATCH := $(addprefix $(OBJ)/src/,scratch_pool.o decode_graph.o checkpoint.o \
-  nemotron_h_graph.o nemotron_h_config.o qwen35_forward.o qwen35_ops.o qwen35_config.o \
+  nemotron_h_graph.o nemotron_h_config.o qwen35_forward.o qwen35_ops.o qwen35_step.o qwen35_config.o \
   inkling2_graph.o inkling2_config.o)
 build/graph_scratch_test: $(OBJ)/tests/graph_scratch_test.o $(GRAPH_SCRATCH)
 	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -lm -o $@
@@ -267,9 +274,13 @@ test: build/quench build/stdbit_test build/hardware_test build/bind_layout_test 
 	$(PYTHON) tests/server_plan_test.py build/server_plan_cli
 	$(PYTHON) tests/tool_timing_test.py
 
-# Override METALC when the optional Metal component is mounted outside xcrun's path.
-METALC ?= xcrun -sdk macosx metal
+# Without -sdk: with it, xcrun can pick Xcode's placeholder, which reports a missing Metal
+# Toolchain even when that is installed. Override METALC to use another compiler.
+METALC ?= xcrun metal
 MACOS_SDK = $(shell xcrun -sdk macosx --show-sdk-path)
+# Links shaders for macOS $(1). Without a version the linker marks the library as
+# needing this Mac's own macOS, and an older one may refuse to load it.
+link_shaders = $(METALC) -isysroot "$(MACOS_SDK)" -mmacosx-version-min=$(1) -o $@
 
 .PHONY: router-probe
 router-probe: build/router_gate build/router.metallib
@@ -281,7 +292,7 @@ build/router.air: src/router.metal Makefile | build
 	$(METALC) -isysroot "$(MACOS_SDK)" -std=metal4.0 -mmacosx-version-min=$(MACOS_MIN) -fmodules-cache-path=build/module-cache $(DEPFLAGS) -c $< -o $@
 
 build/router.metallib: build/router.air
-	$(METALC) -isysroot "$(MACOS_SDK)" -o $@ $<
+	$(call link_shaders,$(MACOS_MIN)) $<
 
 STAGE_AIR = build/packed.air build/staged.air build/dense_attention.air build/weight_touch.air build/vocabulary.air build/kv_attention.air build/quant_decode.air
 .PHONY: stage-probe stage-test
@@ -323,9 +334,14 @@ $(STAGE_AIR): build/%.air: src/%.metal Makefile | build
 -include $(wildcard $(OBJ)/src/*.o.d $(OBJ)/tests/*.o.d build/*.air.d)
 
 build/stages.metallib: $(STAGE_AIR)
-	$(METALC) -isysroot "$(MACOS_SDK)" -o $@ $^
+	$(call link_shaders,$(MACOS_MIN)) $^
 
-stage-test: stage-probe
+# The library must load on the oldest macOS Quench supports, not only here.
+.PHONY: shader-version-test
+shader-version-test: build/stages.metallib
+	$(PYTHON) tests/shader_version_test.py $(MACOS_MIN) $<
+
+stage-test: stage-probe shader-version-test
 stage-test: TEST_METALLIB = build/stages.metallib
 stage-test metal41-test:
 	$(PYTHON) tests/stage_test.py --metallib $(TEST_METALLIB)

@@ -36,7 +36,7 @@ def check(base, checkpoint):
     # image_input needs a tower the connector accepts; the engine reuses and
     # parks conversations on every plain checkpoint, and copies drafts.
     assert caps - {"image_input"} == {"chat", "tools", "sampling", "prefix_reuse", "parking",
-                                      "copies", "nvfp4"}, info
+                                      "copies", "nvfp4", "repetition_penalty"}, info
     assert info["kv_cache"] == "bf16", info  # NVFP4 KV is opt-in
     assert "image_input" not in caps or vision_tower(checkpoint), info
     assert info["draft_mode"] == "copy", info

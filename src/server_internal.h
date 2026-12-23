@@ -12,6 +12,7 @@
 #include "lane_abi.h"
 #include "server_catalog.h"
 #include "server_embed.h"
+#include "server_http.h"
 #include "server_lanes.h"
 #include "server_media.h"
 #include "server_memory.h"
@@ -28,8 +29,6 @@
 #include <stdint.h>
 
 enum {
-  MAX_HEADER = 65536,
-  MAX_BODY = 256 << 20,
   MAX_MODELS = 16,
   // Two extra engine slots: a discovered checkpoint and its replacement.
   ENGINE_SLOTS = MAX_MODELS + 2,
@@ -72,6 +71,7 @@ typedef struct {
 
 typedef struct {
   const char *metallib, *key, *image_lane_lib, *voice_lane_lib, *media_bin;
+  sa_rules access; // the listening address and the web pages allowed
   const char *tts_voice; // default reference clip for Qwen3-TTS (--tts-voice)
   model_slot models[ENGINE_SLOTS];
   cache_settings discovery_cache;
@@ -115,29 +115,6 @@ typedef struct {
   double temperature, top_p, presence, repetition;
   long top_k;
 } config;
-
-typedef struct {
-  int fd;
-  int broken; // socket error or failed write
-  int sse;    // the event-stream head is out: an error follows as an event
-  int probed; // a queued request already asked whether its client left
-  int anthropic; // emit Anthropic error / SSE framing (/v1/messages)
-  unsigned retry_after; // seconds, for the Retry-After of a refusal
-  int profile;
-  double send_s;
-} connection;
-
-typedef struct {
-  char method[16], path[256];
-  char *authorization;
-  char *x_api_key;
-  char *content_type;
-  char *request_id;
-  char *user_agent;
-  int http11; // the request line says HTTP/1.1: interim responses are allowed
-  char *body;
-  size_t body_len;
-} request;
 
 typedef struct {
   config *cfg;
@@ -197,20 +174,6 @@ int speech_begin(server *s, qv_tts *engine);
 void speech_end(server *s, int cold);
 int find_media_slot(const media_slot *slots, uint32_t count,
                     const char *requested);
-
-// HTTP framing, response, and URL helpers (server_http.c).
-int send_all(connection *c, const char *data, size_t len);
-int gone(connection *c);
-const char *status_text(int status);
-void respond(connection *c, int status, const char *type, const char *body,
-             size_t len);
-void respond_json(connection *c, int status, json_t *body);
-void respond_error(connection *c, int status, const char *type,
-                   const char *code, const char *message);
-int read_request(connection *c, request *r);
-void request_free(request *r);
-void open_stream(connection *c);
-void url_decode(const char *src, char *dst, size_t size);
 
 // Model catalog and queue status HTTP handlers (server_catalog_http.c).
 json_t *model_json(server *s, uint32_t i, int opencode);

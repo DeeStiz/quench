@@ -17,13 +17,19 @@ static void headers(void) {
   assert(!qh_parse(&h, fixed, 0) && !h.length);
   assert(!qh_parse(&h, fields, 17) && h.length == 17 && !h.chunked);
   assert(!strcmp(h.authorization, "Bearer demo"));
+  assert(!strcmp(h.host, "localhost:8090") && !h.origin);
   assert(!qh_parse(&h, chunks, 17) && h.chunked && h.expect_continue && !h.authorization);
+  char page[] = "origin: \t https://a.example \r\nHOST:\r\n";
+  assert(!qh_parse(&h, page, 0) && !strcmp(h.origin, "https://a.example") && !*h.host);
 
   char invalid[][96] = {
       "Content-Length: -1\r\n", "Content-Length:\r\n", "Content-Length: 1x\r\n",
       "Content-Length: 1\r\nContent-Length: 2\r\n", "Content-Length : 0\r\n",
       "Transfer-Encoding: chunked\r\nContent-Length: 0\r\n",
-      "Transfer-Encoding: other\r\n", "Content-Length: 2", "no colon\r\n"};
+      "Transfer-Encoding: other\r\n", "Content-Length: 2", "no colon\r\n",
+      // The first might be checked and the second believed.
+      "Host: localhost\r\nhost: a.example\r\n", "Host:\r\nHost: localhost\r\n",
+      "Origin: http://localhost\r\nOrigin: https://a.example\r\n"};
   for (size_t i = 0; i < sizeof invalid / sizeof *invalid; ++i)
     assert(qh_parse(&h, invalid[i], 17) == 400);
   char large[] = "Content-Length: 18\r\n";

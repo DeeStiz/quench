@@ -259,9 +259,12 @@ def _topic(name):
 
 # Quench files are read at this commit (git show), so later edits to the docs
 # or sources do not move the rows. CPython 3.15.3 supplies the stdlib and pydoc
-# texts. These are the text hashes the published results used; rows() warns on
-# any mismatch.
-REPO_REV = "edd420444ee683a9f6da36b0333850f2acc41b55"
+# texts. rows() warns when a text no longer has the hash recorded here.
+# The published results used the text from before the repository's history was
+# rewritten for release. Two of these hashes differ from theirs:
+# - docs/server.md was 8174661ee52f3fdb. Its row's 512 IDs are the same.
+# - The mk/ row was 700f8ff8d8b8319f. One word in its 512 IDs differs.
+REPO_REV = "78552febd5d88c0bd43326a360924ea6f253b449"
 EXPECTED_SHA = {
     "pydoc topic 'for'+'while'": "5830ea076cc70552",
     "Lib/fractions.py": "26021be3f65366c0",
@@ -271,14 +274,14 @@ EXPECTED_SHA = {
     "pydoc topic 'class'+'function'": "afecb387d167717d",
     "CPython test/cjkencodings Japanese (utf-8)": "dd49d416607defd6",
     "quench src/delta.metal": "acd2cc3a8d8d798f",
-    "quench mk/qwen4.mk+mk/mistral5.mk+mk/media.mk": "700f8ff8d8b8319f",
+    "quench mk/qwen4.mk+mk/mistral5.mk+mk/media.mk": "8738c6e2f2b609ef",
     "pydoc topic 'if'+'try'": "952bbc7b40a3dd45",
     "Lib/textwrap.py": "b28d4142d06d8b49",
     "quench docs/hardware.md": "887d6c4e7124fc2f",
     "synthetic(seed=2)": "136bbd5e8bf94536",
     "pydoc topic 'with'+'import'": "1cb26962f164296f",
     "Lib/statistics.py": "d2b65e134f51cac5",
-    "quench docs/server.md": "8174661ee52f3fdb",
+    "quench docs/server.md": "edeb3ee634b37ca0",
     "maths(seed=5)": "ed7c7eab1977491e",
     "pydoc topic 'types'": "3f7abaf5cfb33f9e",
     "Lib/json/decoder.py": "19e7d9c023281775",
@@ -396,7 +399,7 @@ def rows(tok, split):
     ids, meta = [], []
     for cat, name, text, sha in sources()[split]:
         if EXPECTED_SHA.get(name) not in (None, sha):
-            print(f"warning: {name} text differs from the published results "
+            print(f"warning: {name} text differs from the recorded one "
                   f"({sha} against {EXPECTED_SHA[name]})", file=sys.stderr)
         t = R.text_tokens(tok, text)
         if len(t) < ROW:

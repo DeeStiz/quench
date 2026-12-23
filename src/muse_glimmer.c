@@ -651,6 +651,9 @@ static int run_request(mg15_engine *e, const qd_engine_request *q,
   if (!qd_request_fits(e->g.capacity, q->count, q->max_tokens))
     return EFAIL(e, "request (%u + %u) exceeds capacity %u", q->count,
                  q->max_tokens, e->g.capacity);
+  for (uint32_t i = 0; i < q->count; ++i)
+    if (q->ids[i] >= vocab)
+      return EFAIL(e, "token ID outside vocabulary");
 
   sampling = q->sampling && q->sampling->temperature > 0.0f;
   samp = q->sampling;
