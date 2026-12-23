@@ -57,8 +57,8 @@ GEMMA = {"<pad>": 0, "<eos>": 1, "<bos>": 2, "<unk>": 3, "<|tool>": 46, "<tool|>
          "<|image|>": 258880, "<|audio|>": 258881, "<image|>": 258882, "<audio|>": 258883, "<|video|>": 258884}
 GEMMA_VOCAB, GEMMA_MERGES = 262144, 514906
 # With thinking off, replies held to a form still may start with reasoning here:
-# two families cannot turn it off, and the prompts of the others make it unlikely.
-MAY_THINK = {"gemma4", "inkling2", "mistral5", "muse_glimmer"}
+# two families cannot turn it off, and Gemma 4's larger models get an empty thought.
+MAY_THINK = {"gemma4", "mistral5", "muse_glimmer"}
 # In the form of Qwen3's own template.
 TEMPLATE = (
     "{% if tools %}<|im_start|>system\n{% for t in tools %}{{ t|tojson }}\n{% endfor %}<|im_end|>\n{% endif %}"
@@ -420,6 +420,17 @@ def check(name, directory, cli, chat_cli, samples, untidy, may_think):
             out = grammar({"calls": mode, "tools": tools, "text": said})
             if out.get("error") or out["accepted"] != out["count"] or not out["complete"]:
                 fail(f"refuses the template's own calls ({mode})", f"{out}\n  {said!r}")
+    # Inkling-2 writes each thought as a message. With a form to keep, one is all
+    # it gets, or it could think again whenever it would rather write text.
+    if name.lower().startswith("inkling"):
+        thought = "<|message_model|><|content_thinking|>a<|end_message|>"
+        for request, most in (({"calls": "some", "tools": tools}, 1), ({"calls": "auto", "tools": tools}, 3),
+                              ({"calls": "auto", "tools": tools, "schema": ANSWER}, 1)):
+            for reasoning, count in itertools.product((False, True), range(4)):
+                out = grammar({**request, "reasoning": reasoning, "text": thought * count + said})
+                fits = out.get("complete") and out["accepted"] == out["count"]
+                if fits != (count <= (most if reasoning or most > 1 else 0)):
+                    fail(f"{count} thoughts, thinking {'on' if reasoning else 'off'}", f"{out} {json.dumps(request)[:80]}")
     refused = [
         ({"calls": "some", "one_call": True, "tools": TOOLS, "function": "nope"}, '"tools" has no function named "nope"'),
         ({"calls": "some", "tools": []}, '"tools" has no function to call'),

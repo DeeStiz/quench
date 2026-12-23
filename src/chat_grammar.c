@@ -283,14 +283,21 @@ static uint32_t inkling_reply(reply *r) {
     bar(r, starts[i]);
   uint32_t call = marker(r, "<|message_model|>", named(r, "", "", inkling_arguments));
   uint32_t body = r->count ? calls(r, as_rule(r, call), 0) : QG_NONE;
-  uint32_t start = qg_loop(r->g);
   if (r->content != QG_NONE) {
     uint32_t json = qg_call(r->g, r->content, marker(r, "<|end_message|>", r->end));
     body = qg_or(r->g, body, inkling_message(r, "<|content_text|>", lines(r, json)));
-  } else if (r->f->calls == QC_CALLS_AUTO) {
-    uint32_t more = through(r, "<|end_message|>", qg_or(r->g, r->end, start));
-    body = qg_or(r->g, body, inkling_message(r, "<|content_text|>", more));
   }
+  if (r->content != QG_NONE || r->f->calls != QC_CALLS_AUTO) {
+    // At most one thought, and none with thinking off. Effort 0 is only a hint
+    // to the model, which would go on in thoughts when the form rules out text.
+    if (!r->f->in_reasoning)
+      return body;
+    uint32_t think = through(r, "<|end_message|>", body);
+    return qg_or(r->g, body, inkling_message(r, "<|content_thinking|>", think));
+  }
+  uint32_t start = qg_loop(r->g);
+  uint32_t more = through(r, "<|end_message|>", qg_or(r->g, r->end, start));
+  body = qg_or(r->g, body, inkling_message(r, "<|content_text|>", more));
   uint32_t think = through(r, "<|end_message|>", start);
   qg_loop_close(r->g, start, inkling_message(r, "<|content_thinking|>", think), body);
   return start;
