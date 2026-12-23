@@ -58,6 +58,10 @@ This is the only list of open work. When an item ships or is dropped, delete it 
 - **DSpark under a schema.** Run `tests/constraint_gpu.py` on an Inkling-2 checkpoint with its DSpark draft.
 - **Import from the Hub.** Inspect a checkpoint before downloading it, quote its disk and memory cost, and convert weights that can't be used as they are ([plan](runtime.md#import-and-planning-goals)).
 - **Second client's conversation under `--preempt`.** Park a finished conversation before a paused reply resumes. Today the next request [reads its whole prompt again](experiments.md#december-22-2026-two-clients-with-and-without---preempt). Then measure again whether `--preempt` should be the default.
+- **Ignored request fields.** `/v1/chat/completions` still ignores some fields it doesn't support without saying so. List them, then follow each one or refuse it by name.
+- **Gemma 4 tool schemas.** A tool with a property that has no string `type` gets a 400, which some clients' tools run into.
+- **Two stale tests.** `make mistral5-chat-test` has 15 mismatches with its reference, and `tests/dust_server_test.py` expects a capability list without `repetition_penalty`. Find out for each whether the test or the server is wrong.
+- **Images in tool results.** `/v1/messages` refuses a `tool_result` that holds an image, which an agent sends after reading a picture.
 - **Server privacy.** Keep a video request's prompt out of the process list and its pictures out of `/tmp` ([what the server exposes](../SECURITY.md#what-the-server-exposes)).
 
 ### Speed

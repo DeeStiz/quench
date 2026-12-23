@@ -124,7 +124,53 @@ static json_t *image_block_to_openai(const json_t *blk, char *err,
   return part;
 }
 
-static int convert_user_message(const json_t *content, json_t *out_msgs,
+// available: tool name -> whether the next reply may call it. A tool declared
+// with defer_loading stays out of the prompt until a message brings it in.
+static int set_available(json_t *available, const char *name, int on, char *err,
+                         size_t err_size) {
+  if (!name || !json_object_get(available, name))
+    return qa_fail(err, err_size, "tool '%s' is not declared in tools", name ? name : "");
+  return json_object_set_new(available, name, json_boolean(on))
+             ? qa_fail(err, err_size, "out of memory")
+             : 0;
+}
+
+static json_t *declared_tools(const json_t *tools) {
+  json_t *available = json_object(), *tool;
+  size_t i;
+  json_array_foreach(tools, i, tool) {
+    const char *name = json_string_value(json_object_get(tool, "name"));
+    if (name)
+      json_object_set_new(available, name,
+                          json_boolean(!json_is_true(json_object_get(tool, "defer_loading"))));
+  }
+  return available;
+}
+
+// A client's own tool search answers with tool_reference blocks. They load
+// tools, and the model reads their names in the result. NULL on error.
+static json_t *load_references(const json_t *content, json_t *available, char *err,
+                               size_t err_size) {
+  json_t *out = json_is_array(content) ? json_array() : json_incref((json_t *)content), *blk;
+  size_t i;
+  json_array_foreach(content, i, blk) {
+    const char *type = json_string_value(json_object_get(blk, "type"));
+    if (!type || strcmp(type, "tool_reference")) {
+      json_array_append(out, blk);
+      continue;
+    }
+    const char *name = json_string_value(json_object_get(blk, "tool_name"));
+    if (set_available(available, name, 1, err, err_size)) {
+      json_decref(out);
+      return NULL;
+    }
+    json_array_append_new(out, json_pack("{s:s,s:o}", "type", "text", "text",
+                                         json_sprintf("%sLoaded tool: %s", i ? "\n" : "", name)));
+  }
+  return out;
+}
+
+static int convert_user_message(const json_t *content, json_t *available, json_t *out_msgs,
                                 char *err, size_t err_size) {
   if (json_is_string(content)) {
     json_t *m = json_pack("{s:s,s:O}", "role", "user", "content", content);
@@ -177,13 +223,17 @@ static int convert_user_message(const json_t *content, json_t *out_msgs,
       }
       char *text = NULL;
       size_t tlen = 0;
-      if (flatten_text_blocks(json_object_get(blk, "content"), &text, &tlen,
-                              "tool_result.content", err, err_size)) {
+      json_t *given = json_object_get(blk, "content");
+      json_t *result = given ? load_references(given, available, err, err_size) : NULL;
+      int bad = (given && !result) ||
+                flatten_text_blocks(result, &text, &tlen, "tool_result.content", err, err_size);
+      json_decref(result);
+      if (bad) {
         json_decref(parts);
         return -1;
       }
       json_t *tm = json_pack("{s:s,s:s,s:s%}", "role", "tool", "tool_call_id",
-                             id, "content", text, tlen);
+                             id, "content", text ? text : "", tlen);
       free(text);
       if (!tm || json_array_append_new(out_msgs, tm)) {
         json_decref(tm);
@@ -321,6 +371,134 @@ fail:
   return -1;
 }
 
+static int has_role(const json_t *msgs, size_t i, const char *role) {
+  const char *r = json_string_value(json_object_get(json_array_get(msgs, i), "role"));
+  return r && !strcmp(r, role);
+}
+
+// The effort of the next reply. A change right after new user input holds for
+// the reply to it, and one anywhere else from the next new input on.
+typedef struct {
+  const char *now, *next;
+  int new_input; // the last turn is a user turn with more than tool results
+} effort_state;
+
+static int read_effort(const json_t *config, const char **level, char *err, size_t err_size) {
+  static const char *const levels[] = {"low", "medium", "high", "xhigh", "max"};
+  const json_t *v = json_object_get(config, "effort");
+  if (!v || json_is_null(v))
+    return 0;
+  for (size_t i = 0; json_is_string(v) && i < sizeof levels / sizeof *levels; ++i)
+    if (!strcmp(json_string_value(v), levels[i])) {
+      *level = levels[i];
+      return 0;
+    }
+  return qa_fail(err, err_size, "output_config.effort must be low, medium, high, xhigh or max");
+}
+
+static void effort_after_user(effort_state *e, const json_t *content) {
+  size_t i;
+  json_t *blk;
+  e->new_input = json_is_string(content);
+  json_array_foreach(content, i, blk) {
+    const char *type = json_string_value(json_object_get(blk, "type"));
+    e->new_input |= !type || strcmp(type, "tool_result");
+  }
+  if (e->new_input && e->next) {
+    e->now = e->next;
+    e->next = NULL;
+  }
+}
+
+// {"role": "system"} inside messages: an instruction from the operator that
+// holds from its place on. Beside text it can add and remove tools or change
+// the effort. qc_place_system (src/chat_late_system.c) then finds it a place
+// in the model's own format.
+static int convert_system_message(const json_t *msgs, size_t at, json_t *available,
+                                  effort_state *effort, json_t *out_msgs, char *err,
+                                  size_t err_size) {
+  const json_t *msg = json_array_get(msgs, at), *content = json_object_get(msg, "content");
+  const json_t *config = json_object_get(msg, "output_config");
+  const json_t *clear = json_object_get(msg, "clear_at");
+  if (!json_is_string(content) && !json_is_array(content))
+    return qa_fail(err, err_size, "messages[%zu].content must be a string or array", at);
+  size_t n = json_array_size(msgs), size = json_is_string(content) ? json_string_length(content)
+                                                                    : json_array_size(content);
+  const char *level = NULL;
+  if (read_effort(config, &level, err, err_size))
+    return -1;
+  if (!size && !level)
+    return qa_fail(err, err_size, "messages[%zu]: a system message needs content", at);
+  if (level)
+    *(effort->new_input ? &effort->now : &effort->next) = level;
+  if (level && effort->new_input)
+    effort->next = NULL;
+
+  int cleared = 0;
+  if (clear && !json_is_null(clear)) {
+    const char *when = json_string_value(clear);
+    if (!when || (strcmp(when, "never") && strcmp(when, "next_user_message")))
+      return qa_fail(err, err_size,
+                     "messages[%zu].clear_at must be \"never\" or \"next_user_message\"", at);
+    if (!strcmp(when, "next_user_message")) {
+      if (level)
+        return qa_fail(err, err_size, "messages[%zu]: clear_at can't be used with output_config", at);
+      for (size_t i = at + 1; i < n; ++i)
+        cleared |= has_role(msgs, i, "user");
+    }
+  }
+  if (!size)
+    return 0;
+
+  // Neighbouring system messages stand or fall together.
+  size_t first = at, last = at;
+  while (first && has_role(msgs, first - 1, "system"))
+    --first;
+  while (last + 1 < n && has_role(msgs, last + 1, "system"))
+    ++last;
+  if (!first || !has_role(msgs, first - 1, "user") ||
+      (last + 1 < n && !has_role(msgs, last + 1, "assistant")))
+    return qa_fail(err, err_size,
+                   "messages[%zu]: a system message must come right after a user message, and "
+                   "be the last message or come before an assistant message", at);
+
+  json_t *texts = json_is_string(content) ? json_incref((json_t *)content) : json_array(), *blk;
+  size_t i;
+  json_array_foreach(content, i, blk) {
+    const char *type = json_string_value(json_object_get(blk, "type"));
+    int adds = type && !strcmp(type, "tool_addition");
+    if (!adds && (!type || strcmp(type, "tool_removal"))) {
+      json_array_append(texts, blk); // flatten_text_blocks refuses anything but text
+      continue;
+    }
+    const json_t *tool = json_object_get(blk, "tool");
+    const char *kind = json_string_value(json_object_get(tool, "type"));
+    int st = clear && !json_is_null(clear) && strcmp(json_string_value(clear), "never")
+                 ? qa_fail(err, err_size, "messages[%zu]: clear_at takes text only", at)
+             : !kind || strcmp(kind, "tool_reference")
+                 ? qa_fail(err, err_size,
+                           "messages[%zu].content[%zu].tool must be a tool_reference to a tool "
+                           "declared in tools", at, i)
+                 : set_available(available, json_string_value(json_object_get(tool, "name")), adds,
+                                 err, err_size);
+    if (st) {
+      json_decref(texts);
+      return -1;
+    }
+  }
+  char field[48], *text = NULL;
+  size_t len = 0;
+  snprintf(field, sizeof field, "messages[%zu].content", at);
+  int st = flatten_text_blocks(texts, &text, &len, field, err, err_size);
+  json_decref(texts);
+  if (!st && len && !cleared &&
+      json_array_append_new(out_msgs, json_pack("{s:s,s:s%}", "role", "system", "content", text,
+                                                len)))
+    st = qa_fail(err, err_size, "out of memory");
+  free(text);
+  return st;
+}
+
 int qa_to_openai_request(const json_t *in, json_t **openai_out, char *err,
                          size_t err_size) {
   *openai_out = NULL;
@@ -371,6 +549,14 @@ int qa_to_openai_request(const json_t *in, json_t **openai_out, char *err,
     free(stext);
   }
 
+  effort_state effort = {0};
+  if (read_effort(json_object_get(in, "output_config"), &effort.now, err, err_size))
+    return json_decref(out), -1;
+  // Kept in out until the tools are written, so that every return frees it.
+  json_t *available = declared_tools(json_object_get(in, "tools"));
+  if (!available || json_object_set_new(out, "tools", available))
+    return json_decref(out), qa_fail(err, err_size, "out of memory");
+
   size_t i;
   json_t *msg;
   json_array_foreach(in_msgs, i, msg) {
@@ -383,15 +569,20 @@ int qa_to_openai_request(const json_t *in, json_t **openai_out, char *err,
       return json_decref(out),
              qa_fail(err, err_size, "messages[%zu] needs role and content", i);
     if (!strcmp(role, "user")) {
-      if (convert_user_message(content, out_msgs, err, err_size))
+      if (convert_user_message(content, available, out_msgs, err, err_size))
         return json_decref(out), -1;
+      effort_after_user(&effort, content);
     } else if (!strcmp(role, "assistant")) {
       if (convert_assistant_message(content, out_msgs, err, err_size))
+        return json_decref(out), -1;
+      effort.new_input = 0;
+    } else if (!strcmp(role, "system")) {
+      if (convert_system_message(in_msgs, i, available, &effort, out_msgs, err, err_size))
         return json_decref(out), -1;
     } else {
       return json_decref(out),
              qa_fail(err, err_size,
-                     "messages[%zu].role must be \"user\" or \"assistant\"", i);
+                     "messages[%zu].role must be \"user\", \"assistant\" or \"system\"", i);
     }
   }
 
@@ -440,6 +631,9 @@ int qa_to_openai_request(const json_t *in, json_t **openai_out, char *err,
              qa_fail(err, err_size, "thinking.type is required");
     if (!strcmp(ttype, "disabled")) {
       json_object_set_new(out, "enable_thinking", json_false());
+      effort.now = NULL; // it has nothing left to set
+    } else if (!strcmp(ttype, "adaptive")) {
+      json_object_set_new(out, "enable_thinking", json_true());
     } else if (!strcmp(ttype, "enabled")) {
       json_object_set_new(out, "enable_thinking", json_true());
       json_t *bt = json_object_get(thinking, "budget_tokens");
@@ -453,9 +647,11 @@ int qa_to_openai_request(const json_t *in, json_t **openai_out, char *err,
     } else {
       return json_decref(out),
              qa_fail(err, err_size,
-                     "thinking.type must be \"enabled\" or \"disabled\"");
+                     "thinking.type must be \"adaptive\", \"enabled\" or \"disabled\"");
     }
   }
+  if (effort.now)
+    json_object_set_new(out, "reasoning_effort", json_string(effort.now));
 
   json_t *tools = json_object_get(in, "tools");
   if (tools) {
@@ -479,6 +675,8 @@ int qa_to_openai_request(const json_t *in, json_t **openai_out, char *err,
           json_decref(out);
           return qa_fail(err, err_size, "tools[%zu] requires name", i);
         }
+        if (!json_is_true(json_object_get(available, name)))
+          continue;
         json_t *fn = json_pack("{s:s}", "name", name);
         json_t *desc = json_object_get(t, "description");
         if (json_is_string(desc))
@@ -500,9 +698,11 @@ int qa_to_openai_request(const json_t *in, json_t **openai_out, char *err,
           return qa_fail(err, err_size, "out of memory");
         }
       }
-      json_object_set_new(out, "tools", otools);
+      json_object_set_new(out, "tools", otools); // frees available
     }
   }
+  if (!json_array_size(json_object_get(out, "tools")))
+    json_object_del(out, "tools");
 
   json_t *format = json_object_get(json_object_get(in, "output_config"), "format");
   if (format && !json_is_null(format)) {

@@ -115,6 +115,7 @@ static void test_request_translation(void) {
       {"\"tool_choice\":{\"type\":\"auto\",\"disable_parallel_tool_use\":true}",
        "parallel_tool_calls", "false"},
       {"\"output_config\":{\"effort\":\"low\"}", "response_format", NULL},
+      {"\"thinking\":{\"type\":\"adaptive\",\"display\":\"omitted\"}", "enable_thinking", "true"},
       {"\"output_config\":{\"format\":{\"type\":\"json_schema\",\"schema\":{\"type\":\"object\"}}}",
        "response_format",
        "{\"json_schema\":{\"name\":\"output\",\"schema\":{\"type\":\"object\"}},\"type\":\"json_schema\"}"},
@@ -173,6 +174,109 @@ static void test_request_translation(void) {
     json_decref(in);
   }
 }
+
+// System messages inside messages, and what else they carry. U and A are a user
+// and an assistant turn, R a turn of tool results only, S(...) a system message.
+#define U "{\"role\":\"user\",\"content\":\"u\"}"
+#define A "{\"role\":\"assistant\",\"content\":\"a\"}"
+#define R "{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"1\"}]}"
+#define S(rest) "{\"role\":\"system\"," rest "}"
+#define EFFORT(level) S("\"content\":[],\"output_config\":{\"effort\":\"" level "\"}")
+#define CHANGE(kind, name) \
+  S("\"content\":[{\"type\":\"" kind "\",\"tool\":{\"type\":\"tool_reference\",\"name\":\"" name "\"}}]")
+#define TOOLS "\"tools\":[{\"name\":\"now\"},{\"name\":\"later\",\"defer_loading\":true}],"
+
+static void test_system_messages(void) {
+  static const struct {
+    const char *top, *messages, *want; // roles and texts, effort, tool names; or !part of the error
+  } cases[] = {
+      {"", U "," S("\"content\":\"s\""), "user:u system:s"},
+      {"", U "," S("\"content\":[{\"type\":\"text\",\"text\":\"s\",\"cache_control\":{}}]"),
+       "user:u system:s"},
+      {"\"system\":\"top\",", U "," S("\"content\":\"s\"") "," A "," U,
+       "system:top user:u system:s assistant:a user:u"},
+      {"", U "," S("\"content\":\"s\"") "," S("\"content\":\"t\"") "," A "," U,
+       "user:u system:s system:t assistant:a user:u"},
+      {"", U "," A "," R "," S("\"content\":\"s\""), "user:u assistant:a tool: system:s"},
+      // Only after a user turn, and only last or before an assistant turn.
+      {"", S("\"content\":\"s\"") "," U, "!messages[0]: a system message must come right after"},
+      {"", U "," A "," S("\"content\":\"s\""), "!messages[2]: a system message must"},
+      {"", U "," S("\"content\":\"s\"") "," U, "!messages[1]: a system message must"},
+      {"", U "," S("\"content\":\"\""), "!messages[1]: a system message needs content"},
+      {"", U "," S("\"content\":[]"), "!messages[1]: a system message needs content"},
+      {"", U "," S("\"content\":7"), "!messages[1].content must be"},
+      {"", U "," S("\"content\":[{\"type\":\"image\"}]"), "!messages[1].content[0] only supports"},
+      {"", U ",{\"role\":\"developer\",\"content\":\"s\"}", "!messages[1].role must be"},
+      // clear_at: gone once a later user turn exists, one of tool results too.
+      {"", U "," S("\"content\":\"s\",\"clear_at\":\"next_user_message\"") "," A, "user:u system:s assistant:a"},
+      {"", U "," S("\"content\":\"s\",\"clear_at\":\"next_user_message\"") "," A "," R,
+       "user:u assistant:a tool:"},
+      {"", U "," S("\"content\":\"s\",\"clear_at\":\"never\"") "," A "," U,
+       "user:u system:s assistant:a user:u"},
+      {"", U "," S("\"content\":\"s\",\"clear_at\":\"soon\""), "!messages[1].clear_at must be"},
+      {TOOLS, U "," S("\"clear_at\":\"next_user_message\",\"content\":[{\"type\":\"tool_removal\","
+                      "\"tool\":{\"type\":\"tool_reference\",\"name\":\"now\"}}]"),
+       "!clear_at takes text only"},
+      // The effort of the next reply.
+      {"\"output_config\":{\"effort\":\"high\"},", U, "user:u effort=high"},
+      {"\"output_config\":{\"effort\":\"high\"},\"thinking\":{\"type\":\"disabled\"},", U, "user:u"},
+      {"\"output_config\":{\"effort\":\"huge\"},", U, "!output_config.effort must be"},
+      {"\"output_config\":{\"effort\":\"high\"},", U "," EFFORT("low"), "user:u effort=low"},
+      {"\"output_config\":{\"effort\":\"high\"},", U "," A "," EFFORT("low") "," U,
+       "user:u assistant:a user:u effort=low"},
+      {"\"output_config\":{\"effort\":\"high\"},", U "," A "," R "," EFFORT("low"),
+       "user:u assistant:a tool: effort=high"},
+      {"\"output_config\":{\"effort\":\"high\"},", U "," A "," R "," EFFORT("low") "," A "," U,
+       "user:u assistant:a tool: assistant:a user:u effort=low"},
+      {"", U "," EFFORT("low") "," A "," EFFORT("max") "," U, "user:u assistant:a user:u effort=max"},
+      {"", U "," EFFORT("huge"), "!output_config.effort must be"},
+      // Deferred tools, and tools that come and go.
+      {TOOLS, U, "user:u +now"},
+      {TOOLS, U "," CHANGE("tool_addition", "later"), "user:u +now +later"},
+      {TOOLS, U "," CHANGE("tool_removal", "now"), "user:u"},
+      {TOOLS, U "," CHANGE("tool_addition", "later") "," A "," U "," CHANGE("tool_removal", "later"),
+       "user:u assistant:a user:u +now"},
+      {TOOLS, U "," CHANGE("tool_addition", "other"), "!tool 'other' is not declared"},
+      {TOOLS, U "," S("\"content\":[{\"type\":\"tool_addition\",\"tool\":{\"type\":\"tool_definition\"}}]"),
+       "!messages[1].content[0].tool must be a tool_reference"},
+      {TOOLS, U "," A ",{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"1\","
+              "\"content\":[{\"type\":\"tool_reference\",\"tool_name\":\"later\"}]}]}",
+       "user:u assistant:a tool:Loaded tool: later +now +later"},
+      {TOOLS, U "," A ",{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"1\","
+              "\"content\":[{\"type\":\"tool_reference\",\"tool_name\":\"x\"}]}]}",
+       "!tool 'x' is not declared"},
+  };
+  for (size_t i = 0; i < sizeof cases / sizeof *cases; ++i) {
+    char text[2048], got[512] = "", err[256] = "";
+    snprintf(text, sizeof text, "{\"max_tokens\":1,%s\"messages\":[%s]}", cases[i].top,
+             cases[i].messages);
+    json_t *in = json_loads(text, 0, NULL), *out = NULL, *v;
+    assert(in);
+    int status = qa_to_openai_request(in, &out, err, sizeof err);
+    json_decref(in);
+    size_t k, len = 0;
+    json_array_foreach(json_object_get(out, "messages"), k, v)
+      len += (size_t)snprintf(got + len, sizeof got - len, "%s%s:%s", k ? " " : "",
+                              json_string_value(json_object_get(v, "role")),
+                              json_string_value(json_object_get(v, "content")));
+    const char *effort = json_string_value(json_object_get(out, "reasoning_effort"));
+    if (effort)
+      len += (size_t)snprintf(got + len, sizeof got - len, " effort=%s", effort);
+    json_array_foreach(json_object_get(out, "tools"), k, v)
+      len += (size_t)snprintf(got + len, sizeof got - len, " +%s",
+                              json_string_value(json_object_get(json_object_get(v, "function"), "name")));
+    int ok = *cases[i].want == '!' ? status && !out && strstr(err, cases[i].want + 1)
+                                   : !status && !strcmp(got, cases[i].want);
+    if (!ok)
+      fprintf(stderr, "%s\n  want %s\n  got  %s%s\n", text, cases[i].want, got, err);
+    assert(ok);
+    json_decref(out);
+  }
+}
+#undef U
+#undef A
+#undef R
+#undef S
 
 static void test_response_and_errors(void) {
   assert(!strcmp(qa_map_stop_reason("tool_calls", 0, 0), "tool_use"));
@@ -245,6 +349,7 @@ static void test_streaming(void) {
 
 int main(void) {
   test_request_translation();
+  test_system_messages();
   test_response_and_errors();
   test_streaming();
   puts("api_anthropic_test: ok");
