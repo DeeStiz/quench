@@ -41,7 +41,7 @@ This is the only list of open work. When an item ships or is dropped, delete it 
 
 ### Models and features
 
-- **Gemma 4.** Extend the [checks](google-models.md) to longer tool conversations and more media. Time copied drafts on and off, sustained generation, and the first tool call on long prompts. 31B Dense has only had its config and kernels tested.
+- **Gemma 4.** Extend the [checks](google-models.md) to longer tool conversations and more media. Time copied drafts on and off, sustained generation, and the first tool call on long prompts. 31B Dense has only had its config and kernels tested. Run published files with [other widths](google-models.md#weight-formats), which have only been tested as converted copies, and time the 26B-A4B in LM Studio's layout.
 - **Mistral 5 NemoChonk.** Find a prompt where sparse and dense attention differ enough to check the key selection. Then add the MTP head, then the vision encoder ([steps](nemochonk.md#next-metal)).
 - **Inkling-2.** Compare its logits and greedy IDs with MLX, which has never been recorded.
 - **Muse Glimmer images and video.** Load the vision tower, adapter and projection from shard 4, which stay [unmapped](muse-glimmer.md#checkpoint-format-fractional_q4) today.
@@ -51,7 +51,7 @@ This is the only list of open work. When an item ships or is dropped, delete it 
 - **Silence in speech recognition.** Qwen3-ASR turns a silent part into "The.", so a long quiet stretch [adds stray words](experiments.md#december-22-2026-speech-recognition-for-clips-over-30-s). Skip parts without speech.
 - **ONNX Runtime outside Homebrew.** Link `build/quench-speech` with the library path that the voice library already gets (`ORT_RPATH` in `mk/speech.mk`). Homebrew's copy is found without it.
 - **ACE-Music.** Compare longer tracks on the [real weights](ace-music.md#validation-levels) with upstream, and listen for what each optional precision mode changes.
-- **New formats and families.** Dense GQA (`qwen3`, `llama`), mixed-bit MLX affine beyond Muse Glimmer and GGUF conversion come first, then `gpt_oss` 20B and Laya. The [specifications](roadmap-models.md) list what each one needs. The language models among them will share [one decoder](roadmap-models.md#shared-decoder-for-standard-language-models). That plan covers more families and sets the order of work.
+- **New formats and families.** Dense GQA (`qwen3`, `llama`), mixed-bit MLX affine beyond Muse Glimmer and Gemma 4, and GGUF conversion come first, then `gpt_oss` 20B and Laya. The [specifications](roadmap-models.md) list what each one needs. The language models among them will share [one decoder](roadmap-models.md#shared-decoder-for-standard-language-models). That plan covers more families and sets the order of work.
 - **Chat templates.** Quench can [run a checkpoint's own template](experiments.md#december-22-2026-running-a-checkpoints-own-chat-template), but no model uses that yet. Qwen3 will be the first. Decide whether Ornith, whose prompts are wrong today, and Gemma 4, whose renderer refuses some tool schemas, should switch although their prompts would change.
 - **Schemas in the prompt.** Decide whether the server should show the model the `response_format` schema. Replies were [right 8 of 8 times with it and never without](experiments.md#december-22-2026-replies-held-to-a-json-schema-or-a-tool-call), but a client that sends it already would send it twice.
 - **DSpark under a schema.** Run `tests/constraint_gpu.py` on an Inkling-2 checkpoint with its DSpark draft.

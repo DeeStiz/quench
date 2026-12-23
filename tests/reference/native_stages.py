@@ -74,6 +74,12 @@ def kernel_signatures(sources=SOURCES):
         for name, sig in macros.items():
             for call in re.finditer(rf"^{name}\(\s*(\w+)", text, re.M):
                 found[call.group(1)] = sig
+        # Template instances that a macro's first argument names.
+        instance = (r"#define\s+(\w+)\((\w+)[^)]*\)\s*template\s*\[\[host_name\(\2\)\]\]"
+                    r"\s*kernel\s+void\s+(\w+)<")
+        for name, _, base in re.findall(instance, text.replace("\\\n", " ")):
+            for call in re.finditer(rf'^{name}\(\s*"(\w+)"', text, re.M):
+                found[call.group(1)] = found[base]
     return found
 
 

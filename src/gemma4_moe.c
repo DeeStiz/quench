@@ -2,6 +2,7 @@
 // See gemma4_moe.h and src/gemma4_moe.metal.
 #include "gemma4_moe.h"
 
+#include "gemma4_ops.h"
 #include "gemma4_scratch.h"
 #include "stage_device.h"
 
@@ -14,29 +15,14 @@
 static const qd_signature moe_signatures[] = {
     {"gemma4_moe_router_norm", 3, BIT(2), 0},
     {"gemma4_moe_route", 4, BIT(2) | BIT(3), 0},
-    {"gemma4_moe_geglu_q4", 9, BIT(8), 0},
-    {"gemma4_moe_down_q4", 7, BIT(6), 0},
     {"gemma4_moe_plan", 5, BIT(1) | BIT(2) | BIT(3) | BIT(4), 0},
     {"gemma4_moe_combine", 4, BIT(3), 0},
     {"gemma4_moe_add", 3, BIT(2), 0},
 };
 
-// The dense backbone (src/gemma4.c) registers and prewarms the fused
-// affine_staged_q4_glu_dual32_geglu the grouped experts also use.
-static const char *const moe_kernel_names[] = {
-    "gemma4_moe_router_norm", "gemma4_moe_route", "gemma4_moe_geglu_q4",
-    "gemma4_moe_down_q4",     "gemma4_moe_plan",  "gemma4_moe_combine",
-    "gemma4_moe_add",         "affine_staged_q8",
-};
-
 int gemma4_moe_register(void) {
   return qd_register_signatures(
       moe_signatures, sizeof moe_signatures / sizeof *moe_signatures);
-}
-
-const char *const *gemma4_moe_kernels(uint32_t *count) {
-  *count = sizeof moe_kernel_names / sizeof *moe_kernel_names;
-  return moe_kernel_names;
 }
 
 int gemma4_moe_alloc(const gemma4_config *c, uint32_t chunk,
@@ -89,18 +75,7 @@ void gemma4_moe_emit(q35_graph *g, const gemma4_config *c,
   q35_emit(g, "gemma4_moe_router_norm", B(x_in, ml->router_scale, s->r_in), 3,
            B(H, q35_f32_bits(inv_sqrt_h), q35_f32_bits(c->rms_eps)), 3, 1, m,
            1, 256);
-  if (m < 16u) {
-    q35_matrix_linear(g, s->r_in, ml->router_proj, s->r_logits, H, E, m);
-  } else {
-    uint32_t rows = (m + 15u) & ~15u;
-    const char *kname =
-        ml->router_proj.bits == 8u ? "affine_staged_q8" : "affine_staged_q4";
-    q35_emit(g, kname,
-             B(s->r_in, ml->router_proj.weight, ml->router_proj.scales,
-               ml->router_proj.biases, s->r_logits, s->r_in, s->r_in),
-             7, B(H, E, rows, ml->router_proj.group, 0, 1), 6, E / 64u,
-             (rows + 63u) / 64u, 1, 128);
-  }
+  gemma4_route(g, s->r_in, ml->router_proj, s->r_logits, H, E, m);
   q35_emit(g, "gemma4_moe_route",
            B(s->r_logits, ml->per_expert_scale, s->ids, s->wts), 4, B(E, K), 2,
            1, m, 1, 256);
@@ -112,30 +87,16 @@ void gemma4_moe_emit(q35_graph *g, const gemma4_config *c,
   // 3. Sparse SwitchGLU experts -> work_buf
   uint32_t slots = m * K;
   if (m <= 8u) {
-    q35_emit(g, "gemma4_moe_geglu_q4",
-             B(s->h2_in, s->ids, ml->gate.weight, ml->gate.scales,
-               ml->gate.biases, ml->up.weight, ml->up.scales, ml->up.biases,
-               s->mid_small),
-             9, B(H, MF, K), 3, UP(MF, 4u), slots, 1, 128);
-    q35_emit(g, "gemma4_moe_down_q4",
-             B(s->mid_small, s->ids, s->wts, ml->down.weight, ml->down.scales,
-               ml->down.biases, work_buf),
-             7, B(H, MF, K), 3, UP(H, 4u), m, 1, 128);
+    gemma4_expert_rows(g, ml, s->h2_in, s->ids, s->wts, s->mid_small, work_buf,
+                       H, MF, K, m);
   } else {
     uint32_t cap = gemma4_grouped_cap(slots, E);
     uint32_t bound = gemma4_grouped_bound(slots, E);
     q35_emit(g, "gemma4_moe_plan",
              B(s->ids, s->pos, s->owner, s->runs, s->source), 5,
              B(slots, E, K), 3, 1, 1, 1, 256);
-    q35_emit(g, "affine_staged_q4_glu_dual32_geglu",
-             B(s->h2_in, ml->gate.weight, ml->gate.scales, ml->gate.biases,
-               s->mid, s->owner, s->runs, ml->up.weight, ml->up.scales,
-               ml->up.biases, s->source),
-             11, B(H, MF, cap, 64, 2, 1), 6, MF / 32u, bound, 1, 128);
-    q35_emit(g, "affine_staged_q4",
-             B(s->mid, ml->down.weight, ml->down.scales, ml->down.biases,
-               s->packed_out, s->owner, s->runs),
-             7, B(MF, H, cap, 64, 2, 1), 6, H / 64u, bound, 1, 128);
+    gemma4_expert_groups(g, ml, s->h2_in, s->owner, s->runs, s->source, s->mid,
+                         s->packed_out, H, MF, cap, bound);
     q35_emit(g, "gemma4_moe_combine",
              B(s->packed_out, s->pos, s->wts, work_buf), 4, B(H, K, m), 3,
              UP(m * H, 256u), 1, 1, 256);

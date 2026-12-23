@@ -50,6 +50,8 @@ src/inkling2_config.c
 src/inkling2_config.h
 src/gemma4_config.c
 src/gemma4_config.h
+src/gemma4_ops.c
+src/gemma4_ops.h
 src/gemma4_scratch.h
 src/decode_graph.h
 src/qwen35_ops.h
@@ -204,6 +206,8 @@ mk/park_store.mk
 # Per-matrix MLX affine formats and their kernel table.
 src/affine_format.c
 src/affine_format.h
+src/affine_load.c
+src/affine_load.h
 tests/affine_format_test.c
 mk/affine.mk
 # Muse Glimmer 1.5: config parser, graph builder, memory plan, chat and tests.
@@ -302,6 +306,7 @@ tests/parking_pages_test.c
 tests/inkling2_config_test.c
 tests/inkling2_park_test.c
 tests/gemma4_config_test.c
+tests/gemma4_ops_test.c
 tests/gemma4_park_test.c
 tests/nemotron_h_park_test.c
 tests/qwen35_park_test.c

@@ -1,6 +1,7 @@
 // Gemma 4 Unified has no separate tower. Normalize the raw 48x48 RGB
 // patches or 640-sample frames and project directly into language space.
 #define ACCELERATE_NEW_LAPACK
+#include "affine_load.h"
 #include "vision_input.h"
 #include <Accelerate/Accelerate.h>
 #include <fcntl.h>
@@ -27,22 +28,18 @@ static uint16_t pack(float f) {
 static float bf(float f) { return unpack(pack(f)); }
 
 // The same shape checks run at catalog discovery and before reading data.
-static int tensor(const qd_checkpoint *ck, const char *prefix,
-                  const char *suffix, unsigned rows, unsigned cols,
-                  unsigned depth, int packed, void **out) {
+static int vector(const qd_checkpoint *ck, const char *suffix, unsigned rows,
+                  float **out) {
+  unsigned cols = rows == 1120 ? 2 : 0, depth = cols ? H : 0;
   char name[128];
-  snprintf(name, sizeof name, "%s%s", prefix, suffix);
+  snprintf(name, sizeof name, "vision_embedder.%s", suffix);
   for (uint32_t i = 0; i < qd_checkpoint_count(ck); i++) {
     const qd_tensor *t = qd_checkpoint_tensor(ck, i);
     if (strcmp(t->name, name))
       continue;
     size_t n = (size_t)rows * (cols ? cols : 1) * (depth ? depth : 1);
-    if (t->rows != rows || t->columns != cols ||
-        t->rank != (depth  ? 3u
-                    : cols ? 2u
-                           : 1u) ||
-        t->dtype != (packed ? QD_TYPE_U32 : QD_TYPE_BF16) ||
-        t->bytes != n * (packed ? 4 : 2))
+    if (t->rows != rows || t->columns != cols || t->rank != (depth ? 3u : 1u) ||
+        t->dtype != QD_TYPE_BF16 || t->bytes != n * 2)
       return -1;
     if (!out)
       return 0;
@@ -50,59 +47,27 @@ static int tensor(const qd_checkpoint *ck, const char *prefix,
                     qd_checkpoint_shard(ck, t->shard), O_RDONLY);
     if (fd < 0)
       return -1;
-    void *raw = malloc(t->bytes);
-    int ok = raw && pread(fd, raw, t->bytes, t->offset) == (ssize_t)t->bytes;
+    uint16_t *raw = malloc(t->bytes);
+    float *v = malloc(n * sizeof *v);
+    int ok = raw && v && pread(fd, raw, t->bytes, t->offset) == (ssize_t)t->bytes;
     close(fd);
-    if (!ok) {
-      free(raw);
-      return -1;
-    }
-    if (!packed) {
-      float *v = malloc(n * sizeof *v);
-      if (!v) {
-        free(raw);
-        return -1;
-      }
+    if (ok)
       for (size_t j = 0; j < n; j++)
-        v[j] = unpack(((uint16_t *)raw)[j]);
-      free(raw);
-      raw = v;
-    }
-    *out = raw;
-    return 0;
+        v[j] = unpack(raw[j]);
+    else
+      free(v);
+    free(raw);
+    *out = ok ? v : NULL;
+    return ok ? 0 : -1;
   }
   return -1;
 }
-static int matrix(const qd_checkpoint *ck, const char *name, int width,
+static int matrix(const qd_checkpoint *ck, const char *name, unsigned width,
                   float **out) {
-  void *w = NULL, *s = NULL, *b = NULL;
-  int rc = tensor(ck, name, ".weight", H, width / 8, 0, 1, out ? &w : NULL) ||
-           tensor(ck, name, ".scales", H, width / 64, 0, 0, out ? &s : NULL) ||
-           tensor(ck, name, ".biases", H, width / 64, 0, 0, out ? &b : NULL);
-  if (!rc && out) {
-    size_t n = (size_t)H * width;
-    float *v = malloc(n * sizeof *v);
-    if (v)
-      for (size_t i = 0; i < n; i++) {
-        unsigned q = (((uint32_t *)w)[i / 8] >> (4 * (i % 8))) & 15;
-        v[i] = bf(fmaf(q, ((float *)s)[i / 64], ((float *)b)[i / 64]));
-      }
-    *out = v;
-    rc = !v;
-  }
-  free(w);
-  free(s);
-  free(b);
-  return rc;
-}
-static int vector(const qd_checkpoint *ck, const char *name, unsigned n,
-                  float **out) {
-  void *data = NULL;
-  int rc = tensor(ck, "vision_embedder.", name, n, n == 1120 ? 2 : 0,
-                  n == 1120 ? H : 0, 0, out ? &data : NULL);
-  if (out)
-    *out = data;
-  return rc;
+  char error[256];
+  if (out && !(*out = malloc((size_t)H * width * sizeof **out)))
+    return -1;
+  return qd_affine_load(ck, name, H, width, out ? *out : NULL, error, sizeof error);
 }
 static int load(const qd_checkpoint *ck, projector *p, int audio, int visual) {
 #define FIELD(k) (p ? &p->k : NULL)
