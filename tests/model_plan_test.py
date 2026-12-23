@@ -681,6 +681,20 @@ class Check(unittest.TestCase):
         self.assertEqual(plan["total"], alone["total"])
         self.assertEqual(plan["total"] - plan["weights"], fours["26B"])
 
+    def test_gemma4_decode_scratch(self):
+        # Decode steps keep 64 runs of attention records for each row and full
+        # head, and every row's logits. Without copied drafts one row's records
+        # fit in the 256 runs the row kernels take. A MoE file has no decode
+        # kernels (src/gemma4_step.h), so its records stay.
+        pages = lambda size: (size + PAGE - 1) // PAGE * PAGE
+        logits = pages(8 * 262144 * 2) - pages(262144 * 2)
+        for name, heads in (("12B", 16), ("31B", 32), ("26B", 0)):
+            config, tensors = gemma4_release(name, {"group_size": 64, "bits": 4}, lambda module: 4)
+            write_model(self.root / name, config, tensors)
+            extra = self.scratch(self.root / name) - self.scratch(self.root / name, "--plain")
+            records = pages(8 * 64 * heads * 514 * 4) - pages(256 * heads * 514 * 4)
+            self.assertEqual(extra, logits + records, name)
+
     def test_gemma4_refusals(self):
         # 3-bit experts, another quantization mode, and a file whose tensors
         # are not in the format its config names.

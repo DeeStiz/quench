@@ -548,6 +548,12 @@ These rows all start from one reading of the story, and Supertonic speaks it a l
 | Groups of 128, as in `Uncensored-QAD-Q4-MLX` | The kernels pass the same tests at 128. No such file has been run. | Refused for now. |
 | [Shorter vocabulary](muse-glimmer.md#native-dflash-2) for the assistant | It gathers rows of a packed head. | Off for MLX files. Its cost was not measured. |
 
+## December 22, 2026: Gemma 4 decode kernels
+
+Plain decoding of `gemma-4-12B-it-4bit` was slower than mlx-lm. 337 of its operations per step were norms and residual adds. Decode steps now have [kernels of their own](google-models.md#decode-kernels).
+
+**The rule, written before the run.** The kernels round differently, so they are judged against an FP32 pass on the CPU, on four prompts of 25 to 4,058 IDs and the first 128 IDs of mlx-lm's replies. The first ID of each comes from the prompt and does not count, which leaves 508 positions. Against the row kernels, the decode kernels must keep a mean KL to FP32 of at most 1.25 times theirs, at most two more positions above 0.03, at most two of FP32's top IDs fewer, and FP32's top ID wherever its margin exceeds 0.5 and the row kernels have it. `make gemma4-decode-accuracy` adds the rule the [Qwen3.5 decode kernels](#december-22-2026-qwen35-decode-kernels) had, and equal replies with and without copied drafts.
+
 ## December 22, 2026: MLX files with other widths for Gemma 4
 
 Gemma 4 now [reads](google-models.md#weight-formats) 5, 6 and 8-bit weights and files that mix widths. No published file in these formats was downloaded. `tests/affine_oracle.py widen` made copies of `gemma-4-12B-it-4bit` and `gemma-4-26b-a4b-it-4bit` on the 48 GiB M5 Max. A 5, 6 or 8-bit copy holds the 4-bit file's exact weights, so it tests the format and the kernels, and says nothing about the quality of a real file at that width. The mixed copy has random low bits, so that every code occurs.

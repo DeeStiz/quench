@@ -5,6 +5,8 @@
   python tests/affine_oracle.py quench MODEL MLX.npz build QUENCH.npz
   python tests/affine_oracle.py truth MODEL MLX.npz TRUTH.npz [CASE ...]
   python tests/affine_oracle.py judge MLX.npz QUENCH.npz TRUTH.npz
+  python tests/affine_oracle.py decode MODEL MLX.npz build DECODE.npz
+  python tests/affine_oracle.py judge-decode MLX.npz DECODE.npz TRUTH.npz
 
 widen copies a 4-bit file into a layout of LAYOUTS with the same weights: code c
 of scale s becomes code c << n of scale s / 2^n, which is the same number. One
@@ -18,12 +20,26 @@ quench feeds Quench those IDs, prefilling the prompt in chunks of 2,048 and of
 runs mlx-lm's layers over the same IDs in FP32 on the CPU, with one layer's
 weights in memory at a time. judge needs no model: Quench must be as close to
 the FP32 logits as mlx-lm is, within a factor, choose the same ID wherever the
-FP32 margin is clear, and part from mlx-lm's IDs only at a near tie. Copied
-drafts may do so elsewhere than plain decoding, since attention splits its keys
-by the rows of a step. mlx and quench use the GPU: run them in an exclusive
-window.
+FP32 margin is clear, and part from mlx-lm's IDs only at a near tie. In
+files without decode kernels, copied drafts may do so elsewhere than plain
+decoding, since attention then splits its keys by the rows of a step.
+
+decode and judge-decode are for the decode kernels (src/gemma4_step.h), which
+round differently from the row kernels they replace. decode feeds the IDs of
+MLX.npz to both after the same prefill. judge-decode measures the two against
+FP32 at every position but each reply's first, which comes from the prompt.
+Over all of them the decode kernels must keep
+  - a mean KL to FP32 of at most NEAR times the row kernels';
+  - at most two positions more above a KL of FAR;
+  - at most two of FP32's top IDs fewer;
+  - FP32's top ID wherever its margin exceeds 0.5 and the row kernels have it.
+It prints mlx-lm's distance too, for comparison only. STEPS=N in the environment
+of every command changes how many IDs of a reply are scored.
+
+mlx, quench and decode use the GPU: run them in an exclusive window.
 """
 import json
+import os
 from pathlib import Path
 import shutil
 import struct
@@ -35,8 +51,9 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "tools"), str(ROOT / "tests")]
 from lfm3_oracle import distance  # noqa: E402
-from muse_glimmer_oracle import CAPACITY, CHUNKS, STEPS, cases, mlx, session  # noqa: E402
+from muse_glimmer_oracle import CAPACITY, CHUNKS, FAR, STEPS, cases, mlx, session  # noqa: E402
 
+NEAR = 1.25  # as muse_glimmer_oracle.py allows its wide draft blocks
 COPIES = {"copy_gram": 8}  # with up to seven drafts, as the server makes them
 
 
@@ -289,6 +306,54 @@ def judge(saved, ours, exact):
     sys.exit(failed)
 
 
+def decode(model, saved, build, out):
+    todo, build, result = list(cases(np.load(saved))), Path(build), {}
+    options = {"model": model, "metallib": str(build / "stages.metallib"), "capacity": CAPACITY,
+               "chunk": CHUNKS[0]}
+    for route in ("rows", "decode"):
+        os.environ["QUENCH_GEMMA4_DECODE"] = route  # anything but rows: the default
+        with tempfile.TemporaryDirectory(dir=Path(out).parent) as tmp:
+            session(build / "qwen35_cli", options, [
+                {"ids": ids, "max_tokens": STEPS, "force": made[:STEPS], "dump": f"{tmp}/{i}"}
+                for i, ids, made in todo])
+            for i, _, _ in todo:
+                result[f"{route}{i}"] = np.fromfile(f"{tmp}/{i}.logits", np.uint16)
+    np.savez(out, **result)
+
+
+def judge_decode(saved, ours, exact):
+    saved, ours, exact = np.load(saved), np.load(ours), np.load(exact)
+    kls, tops = ({route: [] for route in ("mlx", "rows", "decode")} for _ in range(2))
+    clear, where = [], []
+    for i, _, _ in cases(saved):
+        f32 = exact[f"f32{i}"]
+        got = {route: bf16(ours[f"{route}{i}"].tobytes()).reshape(STEPS, -1)
+               for route in ("rows", "decode")} | {"mlx": saved[f"mlx{i}"]}
+        assert (got["rows"][0] == got["decode"][0]).all(), f"case {i}: the prompts were read differently"
+        order = np.partition(f32[1:], -2, -1)
+        clear.append(order[:, -1] - order[:, -2] > 0.5)
+        where += [f"case {i} ID {j}" for j in range(1, STEPS)]
+        for route, scores in got.items():
+            kls[route].append(distance(f32[1:], scores[1:])[0])
+            tops[route].append(scores[1:].argmax(-1) == f32[1:].argmax(-1))
+    clear, routes = np.concatenate(clear), {}
+    for route in kls:
+        kl, same = routes[route] = np.concatenate(kls[route]), np.concatenate(tops[route])
+        print(f"{route}, {len(kl)} positions: mean KL to FP32 {kl.mean():.5f} "
+              f"({', '.join(f'{x.mean():.5f}' for x in kls[route])}), "
+              f"{(kl > FAR).sum()} above {FAR}, FP32's top ID at {same.sum()}")
+    (kl0, same0), (kl, same) = routes["rows"], routes["decode"]
+    lost = clear & same0 & ~same
+    ok = (kl.mean() <= NEAR * kl0.mean() and (kl > FAR).sum() <= (kl0 > FAR).sum() + 2 and
+          same.sum() >= same0.sum() - 2 and not lost.any())
+    print(f"{kl.mean() / kl0.mean():.2f} times the row kernels' mean, {lost.sum()} clear choices "
+          f"lost: {'ok' if ok else 'FAILED'}")
+    change = np.argsort(kl - kl0)
+    for name, picks in (("further", change[:-6:-1]), ("closer", change[:5])):
+        print(f"  {name}: " + ", ".join(f"{where[p]} {kl0[p]:.4f} to {kl[p]:.4f}" for p in picks))
+    sys.exit(not ok)
+
+
 if __name__ == "__main__":
-    {"widen": widen, "mlx": mlx, "quench": quench, "truth": truth,
-     "judge": judge}[sys.argv[1]](*sys.argv[2:])
+    {"widen": widen, "mlx": mlx, "quench": quench, "truth": truth, "judge": judge,
+     "decode": decode, "judge-decode": judge_decode}[sys.argv[1]](*sys.argv[2:])
