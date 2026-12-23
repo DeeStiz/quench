@@ -1013,7 +1013,7 @@ static void chat_locked(server *s, connection *c, json_t *body,
     int full = mode && json_string_length(budget) == 9 && !strcmp(mode, "unlimited");
     if (!pol->supports_reasoning_budget ||
         (!steps && !adaptive && !full && (!json_is_integer(budget) ||
-          json_integer_value(budget) < 1 || json_integer_value(budget) > QD_ENGINE_MAX_CAPACITY))) {
+          json_integer_value(budget) < 1 || json_integer_value(budget) > QD_BASE_POSITIONS))) {
       respond_error(c, 400, "invalid_request_error", NULL,
                     "reasoning_budget requires a model family that supports it (Qwen4) and steps, auto, unlimited or 1-131200");
       return;

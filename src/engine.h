@@ -80,7 +80,11 @@ typedef struct {
 } qd_qwen4_options;
 
 #define QD_ENGINE_SCRATCH_LIMIT (6ull << 30)
-#define QD_ENGINE_MAX_CAPACITY 131200u
+// The most positions any family runs at. Each has its own limit
+// (qd_family_positions in model_family.h): QD_BASE_POSITIONS until its longer
+// contexts have been checked.
+#define QD_ENGINE_MAX_CAPACITY 262144u
+#define QD_BASE_POSITIONS 131200u
 #define QD_ENGINE_COPY_LIMIT 7
 
 // Use a wider sum before comparing positions. A zero-length range is
@@ -133,7 +137,7 @@ qd_engine *qd_engine_open(const char *directory, const char *metallib,
                           const qd_engine_options *options, char *error,
                           size_t error_size);
 // tokens IDs into out, the first from prefill. The prompt and output must
-// stay within QD_POSITION_LIMIT positions (131,200) and the capacity. Each request after the
+// stay within the family's positions and the capacity. Each request after the
 // first starts with an empty prefix (reset_s). A failed generation can make
 // the engine refuse further requests.
 int qd_engine_generate(qd_engine *e, const uint32_t *ids, uint32_t count,

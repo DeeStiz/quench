@@ -49,7 +49,7 @@ typedef struct {
 int qd_plan_ops(const qd_op *ops, uint32_t count, uint8_t *plan);
 
 enum {
-  QD_POSITION_LIMIT = QD_ENGINE_MAX_CAPACITY,
+  QD_POSITION_LIMIT = QD_BASE_POSITIONS, // families still at the first limit
   QD_MAX_CHUNK = 2048,
   QD_INDEX_MIN_BAND_BYTES = 32u << 20,
   QD_VERIFY_ROWS = 8,

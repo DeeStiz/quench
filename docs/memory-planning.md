@@ -151,6 +151,20 @@ What the plan leaves out:
 
 Two tests hold this without a GPU. `make graph-scratch-test` runs the three builders on a counting pool: Nemotron-H's requests against sizes worked out by hand (186,368 B for one row, 495,117,056 B for a 2,048-row chunk), every family's requests over the runs in the table, one step's buffers in creation order with and without sampling, snapshots, taps and ID ranges, every position against the one-graph-per-split rule, and a long-lived engine for each family (Lightning 30B, Qwen3.5 4B, Dust 9B, Sabi LoopRes and Inkling-2 Mini verifying up to eight rows) whose pool stays at the whole chunk's bytes over the prompts above. `make scratch-pool-test` covers the pool itself, including the larger-buffer rule against a model that keeps every buffer's state.
 
+## Longest context
+
+The context stops at the smallest of three limits: the model's own maximum (`max_position_embeddings`), the most Quench runs its family at (`max_positions` in [`src/model_family.c`](../src/model_family.c)) and what fits the Mac.
+
+| Family | Quench runs it at up to | Largest maximum among supported models |
+| --- | ---: | ---: |
+| Nemotron-H | 262,144 | 262,144 (Lightning), 1,048,576 (Cascade 3) |
+| Qwen3.5, Qwen3.8 | 131,200 | 262,144 |
+| Gemma 4 | 131,200 | 262,144 (E2B and E4B 131,072) |
+| Qwen4, Inkling-2, Muse Glimmer, NemoChonk | 131,200 | 1,048,576 |
+| LFM3, Qwen3, Llama 3 | 131,200 | 131,072 or less in the models tested |
+
+To raise a family, check that its buffers, 32-bit offsets and operation counts hold at the new length and set its `max_positions`. Before merging that, run [`tests/long_context_test.py`](../tests/long_context_test.py) on it: facts to find on both sides of the old limit, and scores against mlx-lm. Nemotron-H passed. Qwen3.5 and Gemma 4 [have not yet](experiments.md#december-23-2026-contexts-past-131200-positions). Qwen4 needs more than a new number: its image positions have 18 bits, and its block selector counts ties in 16 bits.
+
 ## Bounded index scoring
 
 Each Qwen4 sparse attention layer scores every query row against complete four-token blocks. The [original fused scoring kernel](archive/fused-index-scoring.md) reduces four head scores to one FP32 value per block. At 65,536 positions a 2,048-row chunk writes 128 MiB of these scores. At 131,072 it writes 256 MiB. The selector needs only one row at a time.

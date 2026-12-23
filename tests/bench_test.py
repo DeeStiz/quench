@@ -284,7 +284,7 @@ class BenchTests(unittest.TestCase):
     def test_usage(self):
         self.assertIn("usage: quench bench", self.bench("--help").stdout)
         for bad in ([], ["publisher/tiny", "--lengths", "64"], ["publisher/tiny", "--lengths", "512,x"],
-                    ["publisher/tiny", "--lengths", "131073"], ["publisher/tiny", "--rounds", "0"],
+                    ["publisher/tiny", "--lengths", "262144"], ["publisher/tiny", "--rounds", "0"],
                     ["publisher/tiny", "--kv-cache", "fp8"], ["publisher/tiny", "--chunk", "4096"],
                     ["publisher/tiny", "extra"]):
             with self.subTest(args=bad):

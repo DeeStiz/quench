@@ -57,8 +57,7 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
     snprintf(error, size, o->nvfp4 ? "LFM3 requires --kv-cache bf16" : "no LFM3 text decoder");
     return -1;
   }
-  p->max_capacity = c.max_positions < QD_ENGINE_MAX_CAPACITY ? c.max_positions
-                                                             : QD_ENGINE_MAX_CAPACITY;
+  p->max_capacity = (uint32_t)qd_min64(c.max_positions, p->max_capacity);
   uint32_t cap = o->capacity, chunk = o->chunk < cap ? o->chunk : cap;
   for (uint32_t i = 0; i < c.layers; ++i) {
     uint64_t a, b;

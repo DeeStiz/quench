@@ -6,7 +6,8 @@
 //                 "presence": R, "seed": S},
 //    "stops": [...], "stop_after": N}
 //   {"fixed": true, "ids": [...], "max_tokens": N} uses qd_engine_generate
-//   Add "measure": true for thermal endpoints, process peak and GPU decode time.
+//   Add "measure": true for thermal endpoints, process peak, Metal bytes and GPU
+//   decode time.
 //   Add "logits": true to return the last BF16 row as hex words, and
 //   "turn_mark": N for qd_engine_request.turn_mark.
 //   Add "progress": true to return the prefill boundaries reported through
@@ -26,6 +27,7 @@
 #include "../src/adapter.h"
 #include "../src/engine.h"
 #include "../src/int8_prefill.h"
+#include "../src/stage_device.h"
 #include "../src/turn_state.h"
 
 #include <jansson.h>
@@ -37,7 +39,6 @@
 #include <string.h>
 #include <time.h>
 
-int stage_thermal(void);
 
 typedef struct {
   json_t *out;
@@ -253,7 +254,7 @@ int main(void) {
       if (json_is_true(json_object_get(open, "plain"))) {
         o.depth = o.vocab_limit = o.copy_gram = 0;
         o.batch_verify = 0;
-        o.no_dspark = 1;
+        o.no_dspark = is_ink; // others refuse the option
       }
       char error[512];
       e = qd_engine_open(json_string_value(json_object_get(open, "model")),
@@ -421,6 +422,7 @@ int main(void) {
         json_object_set_new(result, "peak_bytes",
                             json_integer((json_int_t)usage.ri_lifetime_max_phys_footprint));
         json_object_set_new(result, "thermal", json_pack("[i,i]", initial_thermal, stage_thermal()));
+        json_object_set_new(result, "metal_bytes", json_integer((json_int_t)stage_bytes()));
         json_object_set_new(result, "chunks", json_integer(r.chunks));
         json_object_set_new(result, "decode_gpu_s", json_real(r.decode_gpu_s));
       }

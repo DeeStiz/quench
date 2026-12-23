@@ -86,7 +86,7 @@ The report names the chip, macOS, Quench and the model. Two reports with the sam
 | Option | Meaning |
 | --- | --- |
 | `--json` | Print the report as JSON, with every round |
-| `--lengths N,N,...` | Up to 8 prompt lengths in tokens, 512 to 131,072 |
+| `--lengths N,N,...` | Up to 8 prompt lengths in tokens, 512 to 131,072, or 262,016 for Nemotron-H |
 | `--rounds N` | Times to run each length (3) |
 | `--minutes N` | Time to spend (2). Longer prompts get fewer rounds or are left out |
 | `--kv-cache bf16\|nvfp4` | Context precision, for models that support NVFP4 |

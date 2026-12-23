@@ -57,8 +57,7 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
     snprintf(error, size, "this model requires --kv-cache bf16");
     return -1;
   }
-  p->max_capacity = c.max_positions < QD_ENGINE_MAX_CAPACITY ? c.max_positions
-                                                             : QD_ENGINE_MAX_CAPACITY;
+  p->max_capacity = (uint32_t)qd_min64(c.max_positions, p->max_capacity);
   uint32_t cap = o->capacity, chunk = o->chunk < cap ? o->chunk : cap;
   for (uint32_t i = 0; i < qd_decoder_caches(&c) * c.layers; ++i)
     qd_plan_add(p, &p->kv, qd_pg(qd_decoder_cache_bytes(&c, cap)));

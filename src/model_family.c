@@ -1,5 +1,6 @@
 // Model family registry. See model_family.h.
 #include "model_family.h"
+#include "engine.h"
 
 #include <jansson.h>
 
@@ -67,6 +68,7 @@ static const qd_model_family k_families[] = {
     },
     {
         .arch = QD_ARCH_NEMOTRON_H,
+        .max_positions = 262144,
         .name = "nemotron_h",
         .display_name = "Nemotron-H",
         MATCHES({"nemotron_h", NULL}),
@@ -201,6 +203,11 @@ const char *qd_arch_name(qd_arch arch) {
 uint32_t qd_capabilities(qd_arch arch) {
   const qd_model_family *f = qd_family(arch);
   return f ? f->capabilities : 0;
+}
+
+uint32_t qd_family_positions(qd_arch arch) {
+  const qd_model_family *f = qd_family(arch);
+  return f && f->max_positions ? f->max_positions : QD_BASE_POSITIONS;
 }
 
 static int field_matches(const char *want, const char *have) {
