@@ -451,3 +451,13 @@ tests/server_stub_engine.c
 tests/server_stub_engine.h
 tests/apple_headers/libproc.h
 tests/apple_headers/mach/mach.h
+src/decoder.c
+src/engine.c
+src/gemma4.c
+src/inkling2.c
+src/lfm3.c
+src/nemochonk.c
+src/nemotron_h.c
+src/qwen35.c
+src/gemma4_moe.h
+src/inkling2.h
