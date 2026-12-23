@@ -1,12 +1,14 @@
 """Shared decoder: copied drafts and conversation state against plain decoding, on the GPU.
 
-  python tests/decoder_state_test.py MODEL build/stream_cli build/stages.metallib [TOKENS]
+  python tests/decoder_state_test.py run MODEL build/stream_cli build/stages.metallib OUT.json
+  python tests/decoder_state_test.py judge MODEL OUT.json
 
 Replies with copied drafts and after reuse, parking and a pause must equal the
 plain reply. Rows verified together go through other kernels than one row, so a
 reply may leave the plain one, but only where float32 logits after the same
 tokens (mlx-lm on the CPU) put the two choices within MARGIN of each other.
-Prints decode speed and accepted drafts.
+run needs the GPU and lists such replies in OUT.json, and judge checks them on
+the CPU afterwards. Prints decode speed and accepted drafts.
 """
 import json
 from pathlib import Path
@@ -16,9 +18,23 @@ import decoder_oracle as oracle
 from lfm3_state_test import MARGIN, ROOT, Engine
 
 
-def main(model, cli, metallib, tokens="256"):
+def judge(model, saved):
+    failed, net = False, None
+    for case in json.loads(Path(saved).read_text()):
+        if not net:
+            net = oracle.load(model)
+            oracle.to_f32(net)
+        last = oracle.logits(net, case["ids"])[-1]
+        gap = abs((last[case["got"]] - last[case["want"]]).item())
+        failed |= gap > MARGIN
+        print(f"{'ok' if gap <= MARGIN else 'FAILED':6} {case['label']}: {gap:.3f} apart in FP32",
+              flush=True)
+    sys.exit(failed)
+
+
+def run_all(model, cli, metallib, out):
     from transformers import AutoTokenizer
-    tokens, failed, net = int(tokens), 0, None
+    tokens, failed, differ = 256, 0, []
     tok, template = oracle.tokenizer(model), AutoTokenizer.from_pretrained(model)
     config = json.loads(Path(model, "config.json").read_text())
     eos = config["eos_token_id"]
@@ -42,19 +58,16 @@ def main(model, cli, metallib, tokens="256"):
         return engine.send(ids=ids, max_tokens=tokens, stops=stops, **extra)
 
     def check(label, ids, got, want):
-        nonlocal failed, net
+        nonlocal failed
         same = next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), None)
         if same is None:
-            ok, note = len(got) == len(want), f"same {len(got)} IDs"
+            ok = len(got) == len(want)
+            failed += not ok
+            print(f"{'ok' if ok else 'FAILED':6} {label}: same {len(got)} IDs", flush=True)
         else:
-            if not net:
-                net = oracle.load(model)
-                oracle.to_f32(net)
-            last = oracle.logits(net, ids + want[:same])[-1]
-            gap = abs((last[got[same]] - last[want[same]]).item())
-            ok, note = gap <= MARGIN, f"leaves at {same}/{len(want)}, {gap:.3f} apart in FP32"
-        failed += not ok
-        print(f"{'ok' if ok else 'FAILED':6} {label}: {note}", flush=True)
+            differ.append({"label": label, "ids": ids + want[:same], "got": got[same],
+                           "want": want[same]})
+            print(f"judge  {label}: leaves at {same}/{len(want)}", flush=True)
 
     plain = Engine(cli, **base)
     fresh = {name: run(plain, ids) for name, ids in cases.items()}
@@ -94,8 +107,9 @@ def main(model, cli, metallib, tokens="256"):
         check(f"copies, {n} IDs to the end of the context", ids, got, want)
     engine.close()
     plain.close()
+    Path(out).write_text(json.dumps(differ))
     sys.exit(bool(failed))
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:])
+    {"run": run_all, "judge": judge}[sys.argv[1]](*sys.argv[2:])

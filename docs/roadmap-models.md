@@ -123,8 +123,7 @@ The alternative was to put every model on the shared decoder. That would have me
 
 | File | What it does | Starts from |
 | --- | --- | --- |
-| `src/decoder_families.c` | One description per family | New |
-| `src/decoder_config.c` | Reads the config, checks every tensor, lists the layers | The `dense_gqa` config reader |
+| `src/decoder_config.c` | Knows each family's settings, reads the config, checks every tensor | The `dense_gqa` config reader |
 | `src/decoder_graph.c` | Builds the graph, without Metal | The `dense_gqa` graph builder, [`src/lfm3_graph.c`](../src/lfm3_graph.c) |
 | `src/decoder.c` | The engine loop | About 600 lines of [`src/lfm3.c`](../src/lfm3.c) |
 | `src/plan_decoder.c` | Memory plan for `quench check` | [`src/plan_lfm3.c`](../src/plan_lfm3.c) |

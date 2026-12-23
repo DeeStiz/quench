@@ -141,9 +141,9 @@ static q35_matrix step_matrix(qd_decoder_matrix w) {
                       .bits = w.format.bits, .group = w.format.group};
 }
 
-// The layers and logits of one row, or of a verify block, whose rows get the
-// bits they would get alone. The norms, the residual and the gate run inside
-// the projections (src/qwen35_step.metal).
+// The layers and logits of one row, or of a verify block. The norms, the
+// residual and the gate run inside the projections (src/qwen35_step.metal),
+// which give each row of a block the bits it would get alone.
 static void build_step(qd_decoder_graph *f, q35_graph *g, uint32_t start, uint32_t rows,
                        bool verify) {
   const qd_decoder_config *c = &f->c;

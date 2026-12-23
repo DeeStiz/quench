@@ -60,6 +60,7 @@ A DFlash2 or DSpark draft model also declares `model_type: qwen3`. It has anothe
 - **Attention.** Shared key and value heads of 128 values each, with or without an RMS norm on each query and key head. The cache is BF16 and covers the whole context.
 - **Positions.** Rotary embeddings in their plain form, with Llama 3's scaling, or with YaRN. The CPU works out a table of frequencies once.
 - **Weights.** BF16, or MLX affine with 4, 5, 6 or 8-bit codes in groups of 64. Each matrix may have its own width. Quantized weights are read where they are in the file, at any byte offset.
+- **Decoding.** Where every matrix is BF16, or 4 or 8-bit with BF16 scales, a step runs on [Qwen3.5's decode kernels](server-api.md#qwen35-decode-kernels), which do the norms and the residual inside the projections. Other files, and those whose tensors start at offsets not divisible by 8, take one kernel per operation. Copied drafts are checked in blocks of at most eight rows.
 - **Everything else is refused.** A setting that would change the output, a missing tensor or one that isn't used stops the model from opening, with its name in the message.
 - **Chat.** The prompt comes from the checkpoint's own chat template. A template that uses something Quench can't run is refused when the model opens. Tools need a template that takes them. Thinking is on or off: every `reasoning_effort` other than `none` and `off` turns it on.
 
