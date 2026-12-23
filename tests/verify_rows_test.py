@@ -9,7 +9,8 @@ many rows the block verifies. This test runs both on the same random inputs:
 the N-row kernel over all rows, the four-row kernel over the first four rows
 and over the last four. Separately check the fast Q4 and Q8 projections
 and the shared-sum Q6 target against every single row. Drafts may use a
-different arithmetic order.
+different arithmetic order. The matrix-unit projections of seven and eight
+rows only have to stay within rounding.
 """
 import argparse
 from pathlib import Path
@@ -89,6 +90,33 @@ def vocabulary(d, rows):
     compare(d, f"vocab_project_q6_n_{rows}", rows, whole, parts, size)
 
 
+def matrix(d, rows):
+    """The matrix-unit projections of wide verification, within rounding of the single-row kernels."""
+    def near(name, want, got, n):
+        x, y = ((d.read(h, (rows, n), np.uint16).astype(np.uint32) << 16).view(np.float32).astype(np.float64)
+                for h in (want, got))
+        error = np.sqrt(((x - y) ** 2).mean(1) / (x**2).mean(1)).max()
+        assert error < 0.004, f"{name}, {rows} rows: relative error {error:.5f}"
+
+    def weights(n, k, bits, group):
+        return [d.upload(rng.integers(0, 2**32, size=(n, k * bits // 32), dtype=np.uint32)),
+                *(d.upload(bf16((n, k // group), 0.01)) for _ in range(2))]
+
+    for bits, k in ((8, 2048), (8, 4096), (4, 2048)):
+        x, w, n = d.upload(bf16((rows, k))), weights(1024, k, bits, 64), 1024
+        one, tile = d.alloc(rows * n * 2), d.alloc(rows * n * 2)
+        d.op(f"affine_vector_fast_q{bits}_r{rows}", [x, *w, one], [k, n, bits, 64], (n // 4, 1, 1), 128)
+        d.op(f"affine_short_nax_fast_q{bits}", [x, *w, tile], [k, n, bits, 64, rows], (n // 32, 1, 1), 256)
+        d.run()
+        near(f"affine_short_nax_fast_q{bits} K={k}", one, tile, n)
+    x, w, gate = d.upload(bf16((rows, 512))), weights(2048, 512, 8, 128), d.upload(bf16((rows,)))
+    one, tile = d.alloc(rows * 4096), d.alloc(rows * 4096)
+    d.op(f"moe_shared_down_r{rows}", [x, *w, gate, one], [], (512, 1, 1), 64)
+    d.op("qt_shared_down", [x, *w, gate, tile], [rows], (64, 1, 1), 128)
+    d.run()
+    near("qt_shared_down", one, tile, 2048)
+
+
 def fast_vocabulary(d, rows):
     size = 4100  # final partial SIMD group
     hidden = bf16((rows + 1, 2048))
@@ -138,6 +166,9 @@ def main():
             if rows >= 5:
                 vocabulary(d, rows)
                 cases += 1
+            if rows >= 7:
+                matrix(d, rows)
+                cases += 4
         finally:
             d.close()
     print(f"Qwen4 verification kernels matched single-row and fallback references: {cases} cases")
