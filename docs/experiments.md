@@ -635,6 +635,23 @@ Both modules passed ten separate checks, both edits changed only what was asked,
 
 **On both.** Switching models took 3.2 to 4.5 s.
 
+## December 22, 2026: two-step hyper-connections for Qwen4
+
+A trial on the 48 GiB M5 Max of merging the branch, normalising the streams and projecting down in one dispatch, for 79 of the 81 hyper-connections a pass. Each SIMD group of the down projection already reads one whole stream, so it summed the squares as it went and passed four scale factors a row to the up projection. **Not shipped:** it was not faster, and its replies were wrong.
+
+| Rows | Three dispatches, GPU time a pass | Two dispatches |
+| ---: | --- | --- |
+| 3 | 10.09, 10.71, 10.84 ms | 10.01, 10.29, 10.62 ms |
+| 4 | 11.06, 11.81, 11.96 ms | 11.34, 11.79, 12.26 ms |
+| 5 | 12.05, 12.95, 13.24 ms | 12.34, 13.08, 13.49 ms |
+| 6 | 13.35, 14.81, 15.09 ms | 14.31, 15.11, 15.72 ms |
+| 7 | 14.71, 15.66, 15.70 ms | 16.88, 16.79, 15.25 ms |
+
+- **Why it is not faster.** Every SIMD group repeats the merge and the scaling for its column, and that work grows with the rows. With timestamps on, hyper-connections went from 2.90 to 2.62 ms at three rows, but from 3.81 to 4.87 ms at eight (18 passes).
+- **The replies were garbage**, although the kernel tests passed. The most likely cause, not confirmed, is that the checkpoint stores these matrices at odd byte offsets and the new kernel read their codes four at a time, which needs aligned addresses. The tests upload aligned matrices. Reading single bytes, as the current kernel does, would not be faster, so it was not fixed or timed again. The passes above therefore ran on other tokens than the baseline's.
+
+**A rounding-noise floor for verification.** The same replay as in the [matrix-unit trial](#december-22-2026-matrix-units-for-qwen4s-six--to-eight-row-passes) was run with `fast_decode` turned off after the prompt. Those older kernels do the same arithmetic in another order. Against the current kernels their mean KL divergence was 0.0086 and the top token changed at 46 of 1,600 positions. Use this as the noise when judging a new verification kernel.
+
 ## December 22, 2026: Qwen4 graph replay and a full verification profile
 
 Two small ideas for Qwen4 and a profile of whole passes, on the 48 GiB M5 Max with the live server's checkpoint, r12 draft, BF16 KV and `--bulk-copy`, on the requests of `tools/coding_bench.py`. Builds alternated in fresh servers. Every greedy reply was the same on every build.
@@ -659,7 +676,7 @@ The parts that the [matrix-unit trial](#december-22-2026-matrix-units-for-qwen4s
 
 ## December 22, 2026: matrix units for Qwen4's six- to eight-row passes
 
-A trial on the 48 GiB M5 Max of verifying six or more rows with 16-row matrix-unit kernels, as [Muse Glimmer does](muse-glimmer-performance.md#sixteen-row-verification). **Not shipped:** the gain in real replies was too small to measure clearly, and scores moved more than expected.
+A trial on the 48 GiB M5 Max of verifying six or more rows with 16-row matrix-unit kernels, as [Muse Glimmer does](muse-glimmer-performance.md#sixteen-row-verification). **Not shipped:** the gain in real replies was too small to measure clearly. Scores also moved past the limit set beforehand, which a later run showed was too strict.
 
 **Kernels alone.** Random weights in the oQ4 checkpoint's formats, both variants alternating after a warm-up. A pass here is the 40 layers' projections, hyper-connections and experts, without attention, the vocabulary, the router, PLE or the draft.
 
@@ -686,7 +703,7 @@ A first run was discarded. It always timed the current kernels first, on a GPU t
 
 Only the edit compares the same text, and its ranges overlap. The test request's higher figure comes from another reply whose drafts were accepted more often. GPU time a pass, adjusted for its rows with the [measured widths](#december-21-2026-qwen4-hyper-connection-kernels-and-draft-width), fell by an estimated 1 to 5%. The three requests other than the edit averaged 4 to 7 rows a pass, so many passes stay below six.
 
-**Accuracy.** Four recorded replies, 400 tokens each, were fed back eight at a time. Against the single-row kernels the mean KL divergence was 0.0085 and the largest 0.32. The top token changed at 51 of 1,600 positions, at up to 1.1 between the top two logits. The mean negative log likelihood did not get worse (0.7390 and 0.7391). The trial failed the limit set beforehand, a mean KL of 0.001 or twice the rounding noise. The noise run, a prompt read in 512-token chunks, gave the same bytes as 2,048 and so measured nothing. A second try would need pinned oMLX runs for the noise, as in `tools/check_accuracy.py`.
+**Accuracy.** Four recorded replies, 400 tokens each, were fed back eight at a time. Against the single-row kernels the mean KL divergence was 0.0085 and the largest 0.32. The top token changed at 51 of 1,600 positions, at up to 1.1 between the top two logits. The mean negative log likelihood did not get worse (0.7390 and 0.7391). The trial failed the limit set beforehand, a mean KL of 0.001 or twice the rounding noise. The noise run, a prompt read in 512-token chunks, gave the same bytes as 2,048 and so measured nothing. A [later run](#december-22-2026-two-step-hyper-connections-for-qwen4) measured that noise at a mean KL of 0.0086 with 46 changed tokens, so this trial's 0.0085 and 51 are within twice the noise. Its accuracy would have passed. The small, unclear gain is the remaining reason not to ship it.
 
 ## December 22, 2026: Splash on the same Qwen4 coding requests
 
