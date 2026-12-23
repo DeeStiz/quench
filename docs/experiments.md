@@ -548,6 +548,46 @@ These rows all start from one reading of the story, and Supertonic speaks it a l
 | Groups of 128, as in `Uncensored-QAD-Q4-MLX` | The kernels pass the same tests at 128. No such file has been run. | Refused for now. |
 | [Shorter vocabulary](muse-glimmer.md#native-dflash-2) for the assistant | It gathers rows of a packed head. | Off for MLX files. Its cost was not measured. |
 
+## December 22, 2026: MLX files with other widths for Gemma 4
+
+Gemma 4 now [reads](google-models.md#weight-formats) 5, 6 and 8-bit weights and files that mix widths. No published file in these formats was downloaded. `tests/affine_oracle.py widen` made copies of `gemma-4-12B-it-4bit` and `gemma-4-26b-a4b-it-4bit` on the 48 GiB M5 Max. A 5, 6 or 8-bit copy holds the 4-bit file's exact weights, so it tests the format and the kernels, and says nothing about the quality of a real file at that width. The mixed copy has random low bits, so that every code occurs.
+
+**Files that loaded before give the same output.** The first 32 scores of four replies, at chunks of 256 and 2,048, are bit for bit those of `main` on both 4-bit files.
+
+**Accuracy.** Four prompts of 25 to 2,856 IDs against an FP32 pass on the CPU, over 32 forced IDs each, on mlx-lm with MLX 0.32.5:
+
+| File | Mean KL, Quench | Mean KL, mlx-lm | Quench has FP32's top ID |
+| --- | ---: | ---: | ---: |
+| 12B 4-bit | 0.00080 | 0.00077 | 127 of 128 |
+| 12B 5-bit | 0.00064 | 0.00064 | 127 of 128 |
+| 12B 6-bit | 0.00064 | 0.00071 | 127 of 128 |
+| 12B 8-bit | 0.00058 | 0.00054 | 127 of 128 |
+| 12B mixed | 0.00138 | 0.00127 | 127 of 128 |
+| 26B 4-bit | 0.00347 | 0.00328 | 128 of 128 |
+| 26B, LM Studio's layout (dense layers and router at 8 bits) | 0.00319 | 0.00619 | 128 of 128 |
+
+**Three limits were missed.** They were set beforehand and have not been changed:
+
+- **The 2,856-ID prompt at 6 and 8 bits.** Mean KL 0.00052 and 0.00065, against 0.00020 and 0.00016 for mlx-lm. The limit is twice mlx-lm's plus 0.0001. Today's 4-bit file has 0.00056 on that prompt. All 32 top IDs are FP32's.
+- **One ID of a 26B reply.** Quench parts from mlx-lm at ID 38, where FP32 prefers mlx-lm's ID by 0.513. The limit is 0.5. `main` gives the same scores on this file.
+- **One ID of a reply on the mixed copy.** At ID 42 Quench's choice is FP32's 19th and loses 2.78 to its best. mlx-lm's is 8th and loses 1.75. A rule for telling a bug from an unclear case was written before the two were scored again. FP32's best score there is 2.3, where about 25 is usual, and both engines are far less exact than elsewhere: an RMS error of 1.34 for Quench and 1.17 for mlx-lm, against at most 0.33 over 128 other positions of that copy. Replaying the reply gave the same choice. Reading it as a prompt gave mlx-lm's choice, with an error of 0.76. Over the 31 positions around it Quench's mean KL is 0.00015 and mlx-lm's 0.00057. By the rule that is an unclear case, with no sign of a bug.
+
+**Speed of the 12B.** The [4,096-token rename prompt](../benchmarks/gemma-formats-2026-12-22.csv), 256 greedy tokens, medians of three fresh processes. Every run wrote mlx-lm's 256 IDs:
+
+| Copy | Plain, tokens/s | Copied drafts, tokens/s | First token | mlx-lm, tokens/s | mlx-lm, first token |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4-bit | 47.7 | 184 | 2.71 s | 51.7 | 2.72 s |
+| 5-bit | 40.4 | 114 | 3.48 s | 37.7 | 3.42 s |
+| 8-bit | 31.0 | 113 | 3.06 s | 31.8 | 3.16 s |
+
+The 8-bit copy ran in a later session than the other two. The 6-bit runs were cut short after two rounds: 37 to 40 tokens/s plain and 116 to 119 with copied drafts, against 34.7 in mlx-lm's only run. `quench check` planned 14.053 GB for the 8-bit copy, and the run with copied drafts allocated 14.053 GB.
+
+| Idea | Result | Decision |
+| --- | --- | --- |
+| The shared `qd_affine_project` for every row count | It changes kernels, and rounding, at 6 and at 17 rows, so a verified row could differ from the same row decoded alone. | `qd_affine_rows` keeps up to eight rows on the row kernels. |
+| The shared kernels for 4-bit files too | They round differently from the kernels Gemma has always run. | 4-bit matrices and 8-bit routers keep theirs. |
+| Glimmer's embedding kernel for Gemma | It read out of bounds for the ID that marks an image or audio row. | One shared `affine_embed`, which skips those rows, for both families. |
+
 ## December 22, 2026: wide draft blocks for Glimmer's INT4 file
 
 Draft blocks of 6 to 16 rows use [matrix kernels](muse-glimmer-performance.md#sixteen-row-verification) that round differently from plain decoding. `tests/muse_glimmer_draft_gpu.py` allowed the final scores of a turn a KL of 0.03 from plain decoding. It had read each BF16 score with its bytes swapped, so the limit never applied. Read correctly, the [oQ4e file](#december-22-2026-mlx-files-for-muse-glimmer) passes and Meta's INT4 file does not. MLX support did not cause this: the INT4 file runs the same operations as before.

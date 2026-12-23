@@ -1,11 +1,16 @@
-// Formats, kernel names and dispatch sizes of MLX affine matrices (CPU only).
+// Formats, kernel names, dispatch sizes and CPU loads of MLX affine matrices
+// (CPU only).
 #include "../src/affine_format.h"
+#include "../src/affine_load.h"
 #include "../src/checkpoint.h"
 
 #include <assert.h>
 #include <jansson.h>
+#include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static char error[512];
 
@@ -125,12 +130,14 @@ static void test_dispatch(void) {
       }
       // Shapes no kernel takes, including a code index past 32 bits.
       qd_op op = {0};
-      assert(qd_affine_project(f, 256, n, 1, &op) && qd_affine_project(f, k, 96, 1, &op));
+      assert(qd_affine_project(f, 96, n, 1, &op) && qd_affine_project(f, k, 96, 1, &op));
       assert(qd_affine_project(f, 0, n, 1, &op) && qd_affine_project(f, k, 0, 1, &op));
       assert(qd_affine_project(f, k, n, 0, &op));
       assert(qd_affine_project(f, 1u << 16, 1u << 16, 1, &op));
-      assert(qd_affine_swiglu(f, 256, n, 1, &op) && qd_affine_swiglu(f, 1u << 16, 1u << 16, 1, &op));
+      assert(qd_affine_swiglu(f, 96, n, 1, &op) && qd_affine_swiglu(f, 1u << 16, 1u << 16, 1, &op));
       assert(!op.kernel);
+      // k need not fill the eight groups of a SIMD-group round.
+      assert(!qd_affine_project(f, 704, n, 1, &op) && !qd_affine_project(f, 3840, n, 40, &op));
     }
   // No kernels before the tables' type is known, or for other formats.
   const qd_affine none[] = {{0},
@@ -147,9 +154,213 @@ static void test_dispatch(void) {
   assert(!qd_affine_equal(none[2], none[3]) && !qd_affine_equal(none[3], none[4]));
 }
 
+// Up to eight rows on kernels that give a row its single-row bits.
+static void test_rows(void) {
+  static const char *const names[] = {"rows_q%u_r4%s",  "n_2_q%u_r2%s", "three_q%u_r2%s",
+                                      "four_q%u_r2%s", "n_5_q%u_r2%s", "n_6_q%u_r2%s",
+                                      "n_7_q%u_r2%s",  "n_8_q%u_r2%s"};
+  static const uint8_t bits[] = {4, 5, 6, 8};
+  for (int t = 0; t < 2; ++t)
+    for (size_t b = 0; b < 4; ++b) {
+      qd_affine f = {.bits = bits[b], .table = t ? QD_TYPE_F16 : QD_TYPE_BF16, .group = 64};
+      for (uint32_t m = 1; m <= 8; ++m) {
+        qd_op op = {0}, same = {0};
+        char name[64], suffix[48];
+        assert(!qd_affine_rows(f, 2816, 2112, m, &op));
+        snprintf(suffix, sizeof suffix, names[m - 1], bits[b], t ? "_f16" : "");
+        snprintf(name, sizeof name, "affine_vector_%s", suffix);
+        assert(!strcmp(op.kernel, name));
+        assert(op.count == 5 && op.params[0] == 2816 && op.params[1] == 2112);
+        assert(op.params[2] == bits[b] && op.params[3] == 64 && !op.params[4] && !op.params[5]);
+        assert(op.groups[0] == 2112 / (m == 1 ? 16 : 4) && op.groups[1] == 1 && op.groups[2] == 1);
+        assert(op.width == (m == 1 ? 128 : 64));
+        const qd_signature *s = qd_lookup(op.kernel);
+        assert(s && s->count == 5 && s->writes == 1u << 4 && s->byte_reads == 0x0e);
+        if (m <= QD_AFFINE_ROWS)
+          assert(!qd_affine_project(f, 2816, 2112, m, &same) && !memcmp(&op, &same, sizeof op));
+      }
+      qd_op op = {0};
+      assert(qd_affine_rows(f, 2816, 2112, 9, &op) && qd_affine_rows(f, 2816, 2112, 0, &op));
+      assert(qd_affine_rows(f, 100, 2112, 1, &op) && !op.kernel);
+
+      assert(!qd_affine_embed(f, 5376, 700, 1e-6f, &op));
+      float eps;
+      memcpy(&eps, op.params + 2, sizeof eps);
+      assert(!strcmp(op.kernel, "affine_embed") && op.count == 5 && eps == 1e-6f);
+      assert(op.params[0] == 5376 && op.params[1] == 700 && op.params[3] == bits[b]);
+      assert(op.params[4] == 64 && op.params[5] == (uint32_t)t);
+      assert(op.groups[0] == 1 && op.groups[1] == 700 && op.groups[2] == 1 && op.width == 256);
+      assert(qd_affine_embed(f, 5376, 0, 0, &op) && qd_affine_embed(f, 100, 1, 0, &op));
+    }
+  const qd_signature *s = qd_lookup("affine_embed");
+  assert(s && s->count == 5 && s->writes == 1u << 4 && s->byte_reads == 0x0e);
+  qd_op op = {0};
+  const qd_affine three = {.bits = 3, .table = QD_TYPE_BF16, .group = 64};
+  assert(qd_affine_rows(three, 512, 64, 1, &op) && qd_affine_embed(three, 512, 1, 0, &op));
+}
+
+enum { K = 192, N = 3 };
+
+static uint32_t next(void) {
+  static uint32_t state = 1;
+  return state = state * 1664525u + 1013904223u;
+}
+
+static float widen(uint16_t v) {
+  uint32_t u = (uint32_t)v << 16;
+  float f;
+  memcpy(&f, &u, sizeof f);
+  return f;
+}
+
+// Any scale and bias of ordinary size.
+static uint16_t table_value(void) { return (uint16_t)((next() >> 16 & 0x807f) | 0x3c00); }
+
+typedef struct {
+  uint32_t codes[N * K / 32 * 8];
+  uint16_t scales[N * K / 64], biases[N * K / 64];
+  float weights[N * K];
+} sample;
+
+// Codes and their weights, with the codes placed one bit at a time.
+static void fill(sample *m, uint32_t bits) {
+  memset(m, 0, sizeof *m);
+  for (size_t i = 0; i < N * K / 64; ++i)
+    m->scales[i] = table_value(), m->biases[i] = table_value();
+  for (size_t i = 0; i < N * K; ++i) {
+    uint32_t code = next() >> (32 - bits);
+    for (uint32_t b = 0; b < bits; ++b)
+      m->codes[(i * bits + b) / 32] |= (code >> b & 1u) << (i * bits + b) % 32;
+    float exact = fmaf((float)code, widen(m->scales[i / 64]), widen(m->biases[i / 64]));
+    // The nearest BF16 is one of the two around it, the even one in a tie.
+    uint32_t u;
+    memcpy(&u, &exact, sizeof u);
+    float down = widen((uint16_t)(u >> 16)), up = widen((uint16_t)((u >> 16) + 1));
+    float a = fabsf(exact - down), b = fabsf(up - exact);
+    m->weights[i] = a < b || (a == b && !(u >> 16 & 1)) ? down : up;
+  }
+}
+
+static void test_weights(void) {
+  static const uint8_t bits[] = {4, 5, 6, 8};
+  static sample m;
+  static float out[N * K];
+  for (size_t b = 0; b < 4; ++b)
+    for (int round = 0; round < 20; ++round) {
+      fill(&m, bits[b]);
+      qd_affine f = {.bits = bits[b], .table = QD_TYPE_BF16, .group = 64};
+      qd_affine_weights(f, m.codes, m.scales, m.biases, N * K, out);
+      assert(!memcmp(out, m.weights, sizeof out));
+    }
+}
+
+typedef struct {
+  FILE *body;
+  char header[4096];
+  size_t length;
+  long at;
+} writer;
+
+static void tensor(writer *w, const char *name, const char *dtype, unsigned rows, unsigned columns,
+                   const void *data, size_t bytes) {
+  w->length += (size_t)snprintf(
+      w->header + w->length, sizeof w->header - w->length,
+      "%s\"%s\":{\"dtype\":\"%s\",\"shape\":[%u,%u],\"data_offsets\":[%ld,%ld]}",
+      w->length ? "," : "{", name, dtype, rows, columns, w->at, w->at + (long)bytes);
+  assert(w->length < sizeof w->header - 2);
+  assert(fwrite(data, 1, bytes, w->body) == bytes);
+  w->at += (long)bytes;
+}
+
+static void affine(writer *w, const char *module, const sample *m, unsigned bits) {
+  char name[128];
+  snprintf(name, sizeof name, "%s.weight", module);
+  tensor(w, name, "U32", N, K * bits / 32, m->codes, N * K * bits / 8);
+  snprintf(name, sizeof name, "%s.scales", module);
+  tensor(w, name, "BF16", N, K / 64, m->scales, sizeof m->scales);
+  snprintf(name, sizeof name, "%s.biases", module);
+  tensor(w, name, "BF16", N, K / 64, m->biases, sizeof m->biases);
+}
+
+static void put(const char *dir, const char *name, const void *data, size_t bytes) {
+  char path[128];
+  snprintf(path, sizeof path, "%s/%s", dir, name);
+  FILE *f = fopen(path, "wb");
+  assert(f && fwrite(data, 1, bytes, f) == bytes && !fclose(f));
+}
+
+// Whole modules from a file, each in its own format.
+static void test_load(void) {
+  char dir[] = "/tmp/affine_load_test_XXXXXX", path[128];
+  assert(mkdtemp(dir));
+  static sample five, eight, two;
+  fill(&five, 5), fill(&eight, 8), fill(&two, 4);
+  static uint16_t plain[N * K];
+  for (size_t i = 0; i < N * K; ++i)
+    plain[i] = table_value();
+  static const char config[] =
+      "{\"quantization\":{\"bits\":5,\"group_size\":64,"
+      "\"embed_vision.wide\":{\"bits\":8,\"group_size\":64},"
+      "\"embed_vision.two\":{\"bits\":2,\"group_size\":64},"
+      "\"embed_vision.wrong\":{\"bits\":6,\"group_size\":64}}}";
+  put(dir, "config.json", config, sizeof config - 1);
+  writer w = {.body = tmpfile()};
+  assert(w.body);
+  tensor(&w, "embed_vision.plain.weight", "BF16", N, K, plain, sizeof plain);
+  affine(&w, "embed_vision.narrow", &five, 5);
+  affine(&w, "embed_vision.wide", &eight, 8);
+  affine(&w, "embed_vision.two", &two, 4);
+  affine(&w, "embed_vision.wrong", &two, 4);
+  tensor(&w, "embed_vision.half.weight", "F16", N, K, plain, sizeof plain);
+  w.header[w.length++] = '}';
+  while (w.length % 8)
+    w.header[w.length++] = ' ';
+  snprintf(path, sizeof path, "%s/model.safetensors", dir);
+  FILE *f = fopen(path, "wb");
+  uint64_t length = w.length;
+  assert(f && fwrite(&length, 1, 8, f) == 8 && fwrite(w.header, 1, w.length, f) == w.length);
+  rewind(w.body);
+  for (int c; (c = getc(w.body)) != EOF;)
+    putc(c, f);
+  assert(!fclose(f) && !fclose(w.body));
+
+  qd_checkpoint *ck = qd_checkpoint_open(dir, error, sizeof error);
+  if (!ck) {
+    fprintf(stderr, "%s\n", error);
+    abort();
+  }
+  static float out[N * K];
+#define LOAD(MODULE, ROWS, COLUMNS, OUT)                                                      \
+  qd_affine_load(ck, "embed_vision." MODULE, ROWS, COLUMNS, OUT, error, sizeof error)
+  assert(!LOAD("narrow", N, K, NULL) && !LOAD("narrow", N, K, out));
+  assert(!memcmp(out, five.weights, sizeof out));
+  assert(!LOAD("wide", N, K, out) && !memcmp(out, eight.weights, sizeof out));
+  assert(!LOAD("plain", N, K, out));
+  for (size_t i = 0; i < N * K; ++i)
+    assert(out[i] == widen(plain[i]));
+  out[0] = 42;
+  assert(LOAD("two", N, K, out) && strstr(error, "embed_vision.two has 2-bit codes"));
+  assert(LOAD("wrong", N, K, out));
+  assert(!strcmp(error, "embed_vision.wrong does not hold [3, 192] weights as 6-bit codes in "
+                        "groups of 64 with BF16 scales (config.json)"));
+  assert(LOAD("wide", N, K + 64, NULL) && LOAD("wide", N + 1, K, NULL));
+  assert(LOAD("plain", N, K + 64, out) && strstr(error, "embed_vision.plain.weight is missing"));
+  assert(LOAD("half", N, K, out) && LOAD("absent", N, K, out) && LOAD("wid", N, K, out));
+  assert(out[0] == 42);
+#undef LOAD
+  qd_checkpoint_close(ck);
+  unlink(path);
+  snprintf(path, sizeof path, "%s/config.json", dir);
+  unlink(path);
+  rmdir(dir);
+}
+
 int main(void) {
   test_parse();
   test_dispatch();
+  test_rows();
+  test_weights();
+  test_load();
   puts("affine_format_test: ok");
   return 0;
 }

@@ -3,12 +3,13 @@
 //   router: rms_norm(x, scale * H^-0.5) -> router.proj -> top-k -> softmax(top-k)
 //           * per_expert_scale[top-k]
 //   experts: sum_k weight_k * down[e_k](geglu(gate[e_k](h2), up[e_k](h2)))
-// Prefill (m > 8) gathers the original input rows in the fused Q4 GeGLU.
+// Prefill (m > 8) gathers the original input rows in the fused GeGLU of
+// staged.metal.
 #include <metal_simdgroup>
 #include <metal_stdlib>
 using namespace metal;
 
-#include "file_affine.h"
+#include "affine_codes.h"
 #include "expert_runs.h"
 
 typedef bfloat B;
@@ -105,54 +106,50 @@ kernel void gemma4_moe_route(device const B *scores,
   }
 }
 
-// ---- One simdgroup dot of BF16 x[0..k) with MLX affine 4-bit group-64 -------
-static inline float g4m_q4_dot(device const B *x, device const FileWord *w,
-                               device const FileBF16 *s,
-                               device const FileBF16 *b, ulong at, uint k,
-                               uint lane) {
-  float sum = 0.0f;
-  for (uint start = lane * 16u; start < k; start += 512u) {
-    ulong widx = (at + start) >> 3;
-    uint w0 = w[widx], w1 = w[widx + 1u];
-    ulong gr = (at + start) >> 6;
-    float sc = float(s[gr]), bi = float(b[gr]);
-    float4 q0 = float4(float(w0 & 15u), float((w0 >> 4) & 15u),
-                       float((w0 >> 8) & 15u), float((w0 >> 12) & 15u));
-    float4 q1 = float4(float((w0 >> 16) & 15u), float((w0 >> 20) & 15u),
-                       float((w0 >> 24) & 15u), float((w0 >> 28) & 15u));
-    float4 q2 = float4(float(w1 & 15u), float((w1 >> 4) & 15u),
-                       float((w1 >> 8) & 15u), float((w1 >> 12) & 15u));
-    float4 q3 = float4(float((w1 >> 16) & 15u), float((w1 >> 20) & 15u),
-                       float((w1 >> 24) & 15u), float((w1 >> 28) & 15u));
-    device const B *xs = x + start;
-    float4 x0 = float4(*(device const bfloat4 *)(xs));
-    float4 x1 = float4(*(device const bfloat4 *)(xs + 4));
-    float4 x2 = float4(*(device const bfloat4 *)(xs + 8));
-    float4 x3 = float4(*(device const bfloat4 *)(xs + 12));
-    float tot = ((x0.x + x0.y) + (x0.z + x0.w)) +
-                ((x1.x + x1.y) + (x1.z + x1.w)) +
-                ((x2.x + x2.y) + (x2.z + x2.w)) +
-                ((x3.x + x3.y) + (x3.z + x3.w));
-    float dot = fma(q0.x, x0.x, fma(q0.y, x0.y, fma(q0.z, x0.z, q0.w * x0.w)));
-    dot = fma(q1.x, x1.x, fma(q1.y, x1.y, fma(q1.z, x1.z, fma(q1.w, x1.w, dot))));
-    dot = fma(q2.x, x2.x, fma(q2.y, x2.y, fma(q2.z, x2.z, fma(q2.w, x2.w, dot))));
-    dot = fma(q3.x, x3.x, fma(q3.y, x3.y, fma(q3.z, x3.z, fma(q3.w, x3.w, dot))));
-    sum += fma(sc, dot, bi * tot);
+// ---- Sixteen products of a lane with MLX affine codes, group 64 -------------
+// Every width adds them in one order.
+template <uint BITS>
+static inline float g4m_dot16(device const uchar *codes, ulong at,
+                              thread const float4 (&x)[4]) {
+  uint raw[(BITS + 1) / 2];
+  affine_load16<BITS>(codes + at / 16 * (2 * BITS), raw);
+  float dot = 0.0f;
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < 4; ++i) {
+    float4 q = float4(affine_code16<BITS>(raw, 4 * i), affine_code16<BITS>(raw, 4 * i + 1),
+                      affine_code16<BITS>(raw, 4 * i + 2), affine_code16<BITS>(raw, 4 * i + 3));
+    float last = i ? fma(q.w, x[i].w, dot) : q.w * x[i].w;
+    dot = fma(q.x, x[i].x, fma(q.y, x[i].y, fma(q.z, x[i].z, last)));
   }
-  return simd_sum(sum);
+  return dot;
+}
+
+static inline void g4m_load16(device const B *at, thread float4 (&x)[4]) {
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < 4; ++i)
+    x[i] = float4(*(device const bfloat4 *)(at + 4 * i));
+}
+
+static inline float g4m_total(thread const float4 (&x)[4]) {
+  return ((x[0].x + x[0].y) + (x[0].z + x[0].w)) +
+         ((x[1].x + x[1].y) + (x[1].z + x[1].w)) +
+         ((x[2].x + x[2].y) + (x[2].z + x[2].w)) +
+         ((x[3].x + x[3].y) + (x[3].z + x[3].w));
 }
 
 // ---- Decode/short-batch fused expert gate+up+GeGLU (m <= 8) -----------------
-// Reads x[row] once for both gate[e, o] and up[e, o].
+// Reads x[row] once for both gate[e, o] and up[e, o], whose codes may differ
+// in width.
 // p: H, MF, K. Grid ((MF + 3) / 4, rows * K, 1), width 128.
-kernel void gemma4_moe_geglu_q4(device const B *x, device const uint *ids,
-                                device const FileWord *gw,
-                                device const FileBF16 *gs,
-                                device const FileBF16 *gb,
-                                device const FileWord *uw,
-                                device const FileBF16 *us,
-                                device const FileBF16 *ub, device B *mid,
-                                G4M_P, G4M_GROUP, G4M_SG, G4M_LANE) {
+template <uint GATE, uint UP>
+kernel void gemma4_moe_geglu(device const B *x, device const uint *ids,
+                             device const uchar *gw,
+                             device const FileBF16 *gs,
+                             device const FileBF16 *gb,
+                             device const uchar *uw,
+                             device const FileBF16 *us,
+                             device const FileBF16 *ub, device B *mid,
+                             G4M_P, G4M_GROUP, G4M_SG, G4M_LANE) {
   uint H = p[0], MF = p[1], K = p[2];
   uint o = g.x * 4u + sg;
   if (o >= MF)
@@ -162,51 +159,12 @@ kernel void gemma4_moe_geglu_q4(device const B *x, device const uint *ids,
   device const B *xr = x + ulong(row) * H;
   float gsum = 0.0f, usum = 0.0f;
   for (uint start = lane * 16u; start < H; start += 512u) {
-    ulong widx = (at + start) >> 3;
     ulong gr = (at + start) >> 6;
-    device const B *xs = xr + start;
-    float4 x0 = float4(*(device const bfloat4 *)(xs));
-    float4 x1 = float4(*(device const bfloat4 *)(xs + 4));
-    float4 x2 = float4(*(device const bfloat4 *)(xs + 8));
-    float4 x3 = float4(*(device const bfloat4 *)(xs + 12));
-    float tot = ((x0.x + x0.y) + (x0.z + x0.w)) +
-                ((x1.x + x1.y) + (x1.z + x1.w)) +
-                ((x2.x + x2.y) + (x2.z + x2.w)) +
-                ((x3.x + x3.y) + (x3.z + x3.w));
-    {
-      uint w0 = gw[widx], w1 = gw[widx + 1u];
-      float sc = float(gs[gr]), bi = float(gb[gr]);
-      float4 q0 = float4(float(w0 & 15u), float((w0 >> 4) & 15u),
-                         float((w0 >> 8) & 15u), float((w0 >> 12) & 15u));
-      float4 q1 = float4(float((w0 >> 16) & 15u), float((w0 >> 20) & 15u),
-                         float((w0 >> 24) & 15u), float((w0 >> 28) & 15u));
-      float4 q2 = float4(float(w1 & 15u), float((w1 >> 4) & 15u),
-                         float((w1 >> 8) & 15u), float((w1 >> 12) & 15u));
-      float4 q3 = float4(float((w1 >> 16) & 15u), float((w1 >> 20) & 15u),
-                         float((w1 >> 24) & 15u), float((w1 >> 28) & 15u));
-      float dot = fma(q0.x, x0.x, fma(q0.y, x0.y, fma(q0.z, x0.z, q0.w * x0.w)));
-      dot = fma(q1.x, x1.x, fma(q1.y, x1.y, fma(q1.z, x1.z, fma(q1.w, x1.w, dot))));
-      dot = fma(q2.x, x2.x, fma(q2.y, x2.y, fma(q2.z, x2.z, fma(q2.w, x2.w, dot))));
-      dot = fma(q3.x, x3.x, fma(q3.y, x3.y, fma(q3.z, x3.z, fma(q3.w, x3.w, dot))));
-      gsum += fma(sc, dot, bi * tot);
-    }
-    {
-      uint w0 = uw[widx], w1 = uw[widx + 1u];
-      float sc = float(us[gr]), bi = float(ub[gr]);
-      float4 q0 = float4(float(w0 & 15u), float((w0 >> 4) & 15u),
-                         float((w0 >> 8) & 15u), float((w0 >> 12) & 15u));
-      float4 q1 = float4(float((w0 >> 16) & 15u), float((w0 >> 20) & 15u),
-                         float((w0 >> 24) & 15u), float((w0 >> 28) & 15u));
-      float4 q2 = float4(float(w1 & 15u), float((w1 >> 4) & 15u),
-                         float((w1 >> 8) & 15u), float((w1 >> 12) & 15u));
-      float4 q3 = float4(float((w1 >> 16) & 15u), float((w1 >> 20) & 15u),
-                         float((w1 >> 24) & 15u), float((w1 >> 28) & 15u));
-      float dot = fma(q0.x, x0.x, fma(q0.y, x0.y, fma(q0.z, x0.z, q0.w * x0.w)));
-      dot = fma(q1.x, x1.x, fma(q1.y, x1.y, fma(q1.z, x1.z, fma(q1.w, x1.w, dot))));
-      dot = fma(q2.x, x2.x, fma(q2.y, x2.y, fma(q2.z, x2.z, fma(q2.w, x2.w, dot))));
-      dot = fma(q3.x, x3.x, fma(q3.y, x3.y, fma(q3.z, x3.z, fma(q3.w, x3.w, dot))));
-      usum += fma(sc, dot, bi * tot);
-    }
+    float4 xs[4];
+    g4m_load16(xr + start, xs);
+    float tot = g4m_total(xs);
+    gsum += fma(float(gs[gr]), g4m_dot16<GATE>(gw, at + start, xs), float(gb[gr]) * tot);
+    usum += fma(float(us[gr]), g4m_dot16<UP>(uw, at + start, xs), float(ub[gr]) * tot);
   }
   float gv = g4m_bf(simd_sum(gsum));
   float uv = g4m_bf(simd_sum(usum));
@@ -220,12 +178,13 @@ kernel void gemma4_moe_geglu_q4(device const B *x, device const uint *ids,
 // ---- Decode/short-batch expert down + weighted combine (m <= 8) -------------
 // out[row, o] = bf16(sum_k bf16(bf16(mid[slot] . down[e, o]) * wts[slot])).
 // p: H, MF, K. Grid ((H + 3) / 4, rows, 1), width 128.
-kernel void gemma4_moe_down_q4(device const B *mid, device const uint *ids,
-                               device const float *wts,
-                               device const FileWord *w,
-                               device const FileBF16 *s,
-                               device const FileBF16 *b, device B *out, G4M_P,
-                               G4M_GROUP, G4M_SG, G4M_LANE) {
+template <uint BITS>
+kernel void gemma4_moe_down(device const B *mid, device const uint *ids,
+                            device const float *wts,
+                            device const uchar *w,
+                            device const FileBF16 *s,
+                            device const FileBF16 *b, device B *out, G4M_P,
+                            G4M_GROUP, G4M_SG, G4M_LANE) {
   uint H = p[0], MF = p[1], K = p[2];
   uint o = g.x * 4u + sg;
   if (o >= H)
@@ -235,12 +194,42 @@ kernel void gemma4_moe_down_q4(device const B *mid, device const uint *ids,
   for (uint k = 0; k < K; ++k) {
     uint slot = row * K + k;
     ulong at = (ulong(ids[slot]) * H + o) * MF;
-    float y = g4m_bf(g4m_q4_dot(mid + ulong(slot) * MF, w, s, b, at, MF, lane));
+    device const B *ms = mid + ulong(slot) * MF;
+    float sum = 0.0f;
+    for (uint start = lane * 16u; start < MF; start += 512u) {
+      ulong gr = (at + start) >> 6;
+      float4 xs[4];
+      g4m_load16(ms + start, xs);
+      sum += fma(float(s[gr]), g4m_dot16<BITS>(w, at + start, xs),
+                 float(b[gr]) * g4m_total(xs));
+    }
+    float y = g4m_bf(simd_sum(sum));
     acc += g4m_bf(y * wts[slot]);
   }
   if (!lane)
     out[ulong(row) * H + o] = B(acc);
 }
+
+#define G4M_GEGLU(GATE, UP)                                                    \
+  template [[host_name("gemma4_moe_geglu_q" #GATE "_q" #UP)]] kernel void      \
+  gemma4_moe_geglu<GATE, UP>(                                                  \
+      device const B *, device const uint *, device const uchar *,             \
+      device const FileBF16 *, device const FileBF16 *, device const uchar *,  \
+      device const FileBF16 *, device const FileBF16 *, device B *,            \
+      constant uint *, uint3, uint, uint);
+#define G4M_WIDTH(BITS)                                                        \
+  G4M_GEGLU(BITS, 4) G4M_GEGLU(BITS, 5) G4M_GEGLU(BITS, 6) G4M_GEGLU(BITS, 8)  \
+  template [[host_name("gemma4_moe_down_q" #BITS)]] kernel void                \
+  gemma4_moe_down<BITS>(device const B *, device const uint *,                 \
+                        device const float *, device const uchar *,            \
+                        device const FileBF16 *, device const FileBF16 *,      \
+                        device B *, constant uint *, uint3, uint, uint);
+G4M_WIDTH(4)
+G4M_WIDTH(5)
+G4M_WIDTH(6)
+G4M_WIDTH(8)
+#undef G4M_WIDTH
+#undef G4M_GEGLU
 
 // ---- Expert-grouped prefill planning, gather, and combine (m > 8) ----------
 // One threadgroup builds 16-row expert tiles and runs of up to 64 rows.
