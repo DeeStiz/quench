@@ -28,6 +28,8 @@ typedef struct {
 void q35_step_norm(q35_graph *g, const q35_step *s, uint32_t w);
 // y[rows, N] = norm(x) . W^T.
 void q35_step_project(q35_graph *g, const q35_step *s, q35_matrix w, uint32_t y, uint32_t N);
+// Terminal projection only. May consume the partial sums in place.
+void q35_step_head(q35_graph *g, const q35_step *s, q35_matrix w, uint32_t y, uint32_t N, int tuned);
 // y[rows, N] = silu(norm(x) . gate^T) * (norm(x) . up^T).
 void q35_step_glu(q35_graph *g, const q35_step *s, q35_matrix gate, q35_matrix up, uint32_t y,
                   uint32_t N);

@@ -205,7 +205,7 @@ void gemma4_step_build(q35_graph *g, const gemma4_config *c, const gemma4_roles 
     gemma4_step_out(g, b->act, l->input_proj, b->update, b->update_squares, P, H, rows, verify);
     gemma4_step_join(g, &s, b->update, b->update_squares, l->post_input, l->scalar, next);
   }
-  q35_step_project(g, &s, r->table, b->logits, V);
+  q35_step_head(g, &s, r->table, b->logits, V, 0);
   EMIT(g, "gemma_softcap", B(b->logits), B(rows * V), up_div(rows * V, 256), 1, 1, 256);
   if (verify)
     EMIT(g, "gemma_pick", B(b->logits, b->token), B(V), rows, 1, 1, 256);

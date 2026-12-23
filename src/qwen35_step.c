@@ -2,6 +2,8 @@
 #include "qwen35_step.h"
 
 #include <math.h>
+#include <stdlib.h>
+#include <string.h>
 
 #define BIT(n) (1u << (n))
 
@@ -15,6 +17,9 @@
 #define F16_TABLES(NAME, COUNT, WRITES)                                                            \
   FORMAT(NAME, "q4_f16", COUNT, WRITES), FORMAT(NAME, "q8_f16", COUNT, WRITES)
 static const qd_signature signatures[] = {
+    {"q35_step_inverse", 1, BIT(0), 0},
+    FORMAT("head", "q4", 6, BIT(5)),
+    FORMAT("head", "q4_f16", 6, BIT(5)),
     FORMATS("project", 6, BIT(5)),
     FORMATS("glu", 9, BIT(8)),
     FORMATS("residual", 8, BIT(5) | BIT(6) | BIT(7)),
@@ -76,10 +81,30 @@ void q35_step_norm(q35_graph *g, const q35_step *s, uint32_t w) {
        s->H / Q35_STEP_SPAN, s->rows, 1, 32);
 }
 
-void q35_step_project(q35_graph *g, const q35_step *s, q35_matrix w, uint32_t y, uint32_t N) {
-  EMIT(g, PICK_TABLE("project", w, s),
+static void project(q35_graph *g, const q35_step *s, q35_matrix w, uint32_t y, uint32_t N,
+                    int head, int tuned) {
+  // Process configuration is fixed before constructing any saved graph.
+  static thread_local uint32_t simds;
+  if (!simds) {
+    const char *width = getenv("QUENCH_PROJECT_SIMDS");
+    simds = width && !strcmp(width, "8") ? 8u : width && !strcmp(width, "2") ? 2u : 4u;
+  }
+  const char *mode = head ? getenv("QUENCH_HEAD_RMS") : NULL;
+  int shared = w.bits == 4 && (mode ? !strcmp(mode, "1") : tuned);
+  if (shared)
+    EMIT(g, "q35_step_inverse", B(s->squares), B(s->H, q35_f32_bits(s->eps)), 1, s->rows, 1, 32);
+  EMIT(g, shared ? PICK_TABLE("head", w, s) : PICK_TABLE("project", w, s),
        B(s->scaled, s->squares, w.weight, scales(w), biases(w), y),
-       B(s->H, N, s->rows, w.group, q35_f32_bits(s->eps)), up(N, 4u * columns(s)), 1, 1, 128);
+       B(s->H, N, s->rows, w.group, q35_f32_bits(s->eps)),
+       up(N, simds * columns(s)), 1, 1, simds * 32u);
+}
+
+void q35_step_project(q35_graph *g, const q35_step *s, q35_matrix w, uint32_t y, uint32_t N) {
+  project(g, s, w, y, N, 0, 0);
+}
+
+void q35_step_head(q35_graph *g, const q35_step *s, q35_matrix w, uint32_t y, uint32_t N, int tuned) {
+  project(g, s, w, y, N, 1, tuned);
 }
 
 void q35_step_glu(q35_graph *g, const q35_step *s, q35_matrix gate, q35_matrix upw, uint32_t y,

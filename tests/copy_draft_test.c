@@ -57,6 +57,19 @@ int main(void) {
   assert(n == 4 && out[0] == 99 && out[1] == 98 && out[2] == 97 && out[3] == 96);
   qd_copy_free(&c2);
 
+  // Only full blocks use the optional two-hit rule. A short match still
+  // resets the streak, and pausing uses the existing serializable state.
+  qd_copier cost = {0};
+  qd_copy_observe_cost(&cost, 7, 1, 0);
+  assert(!cost.misses);
+  qd_copy_observe_cost(&cost, 7, 1, 1);
+  assert(cost.misses == 1);
+  qd_copy_observe_cost(&cost, 3, 1, 1);
+  assert(!cost.misses);
+  qd_copy_observe_cost(&cost, 7, 1, 1);
+  qd_copy_observe_cost(&cost, 7, 0, 1);
+  assert(!cost.misses && cost.pause == QD_COPY_PAUSE);
+
   // 5. Miss backoff pauses for QD_COPY_PAUSE steps after QD_COPY_MISSES misses.
   qd_copy_observe(&c, 4, 0);
   qd_copy_observe(&c, 4, 0);

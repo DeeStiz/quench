@@ -106,6 +106,74 @@ kernel void decoder_merge_64(device const float *records, device B *out, DECODER
   out[head * 64u + tid] = B(sum / total);
 }
 
+#if defined(QUENCH_LINEAR_273)
+// Same host ABI as the 16-row kernel. Each SIMD group owns a 32-row
+// tile. Surplus groups return uniformly, including on an odd tail.
+using Layout = matmul2d_cooperative_tensor_layout;
+template <typename Op, typename L, typename R>
+inline auto linear_result(thread Op &op, thread L &, thread R &) {
+  return op.template get_destination_cooperative_tensor<L, R, float, int, Layout::linear>();
+}
+
+kernel void decoder_prefill_64(device const B *q, device const B *k, device const B *v,
+                               device B *out, DECODER_P, DECODER_GROUP, DECODER_SG, DECODER_LANE,
+                               uint simds [[simdgroups_per_threadgroup]]) {
+  uint past = p[0], count = p[1], heads = p[2], kv_heads = p[3];
+  uint head = g.x * simds + sg, first = g.y * 32u;
+  if (first >= count)
+    return;
+  uint limit = past + min(first + 32u, count);
+  uint kv = head / (heads / kv_heads) * 64u;
+  using shape = dextents<int, 2>;
+  using matrix = tensor<device B, shape, tensor_inline>;
+  matrix queries(const_cast<device B *>(q), shape(heads * 64, count));
+  matrix keys(const_cast<device B *>(k), shape(kv_heads * 64, limit));
+  matrix values(const_cast<device B *>(v), shape(kv_heads * 64, limit));
+  constexpr auto score_desc = matmul2d_descriptor(32, 32, 64, false, true);
+  constexpr auto value_desc = matmul2d_descriptor(32, 64, 32, false, false, true,
+      matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<score_desc, execution_simdgroup> score_op;
+  matmul2d<value_desc, execution_simdgroup> value_op;
+  auto a = queries.slice(head * 64, first);
+  auto b = keys.slice(kv, 0);
+  auto scores = linear_result(score_op, a, b);
+  auto prob = value_op.get_left_input_cooperative_tensor<float, B, float, int, Layout::linear>();
+  auto val = values.slice(kv, 0);
+  auto acc = linear_result(value_op, prob, val);
+  uint row = first + scores.get_multidimensional_index(ushort(0))[1];
+  float peak = LOWEST, total = 0;
+  for (ushort i = 0; i < 64; ++i)
+    acc[i] = 0;
+  for (uint t = 0; t < limit; t += 32) {
+    auto key = keys.slice(kv, t);
+    score_op.run(a, key, scores);
+    float next = peak;
+    for (ushort i = 0; i < 32; ++i) {
+      scores[i] = t + i <= past + row ? scores[i] * (SCALE * KV_LOG2E) : LOWEST;
+      next = max(next, scores[i]);
+    }
+    float keep = fast::exp2(peak - next);
+    peak = next;
+    // Match the baseline's four partial sums and XOR reduction order.
+    float4 mass = 0;
+    for (ushort i = 0; i < 32; ++i) {
+      float w = t + i <= past + row ? fast::exp2(scores[i] - peak) : 0.0f;
+      prob[i] = w;
+      mass[(i / 4) % 4] += w;
+    }
+    total = total * keep + ((mass.x + mass.y) + (mass.z + mass.w));
+    for (ushort i = 0; i < 64; ++i)
+      acc[i] *= keep;
+    auto value = values.slice(kv, t);
+    value_op.run(prob, value, acc);
+  }
+  if (row < count) {
+    float inv = 1.0f / total;
+    for (ushort i = 0; i < 64; ++i)
+      out[(ulong(row) * heads + head) * 64 + i] = B(acc[i] * inv);
+  }
+}
+#else
 // Causal attention of a prompt chunk on the 16x32x16 matrix steps of
 // src/kv_tiles.h, one head and 16 rows per SIMD group.
 // p: past, rows, heads, KV heads. Grid (heads / SIMD groups, (rows + 15) / 16, 1).
@@ -185,3 +253,4 @@ kernel void decoder_prefill_64(device const B *q, device const B *k, device cons
         out[base[h] + i * 16u + j] = B(sum[i][4u * h + j] * inv);
   }
 }
+#endif

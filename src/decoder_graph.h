@@ -49,6 +49,7 @@ typedef struct {
 // Buffer handles are filled in by whoever builds: the adapter or the planner.
 typedef struct {
   qd_decoder_config c;
+  bool paired_step; // measured fused KV + terminal inverse RMS combination
   uint32_t capacity;
   qd_decoder_matrix embed, head; // the same matrix when tied
   uint32_t norm;

@@ -3,6 +3,8 @@
 #include "muse_glimmer_graph.h"
 
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 #define BIT(n) ((uint16_t)(1u << (n)))
 #define B(...) ((const uint32_t[]){__VA_ARGS__})
@@ -11,6 +13,7 @@
            sizeof(params) / sizeof(uint32_t), gx, gy, gz, width)
 
 static const qd_signature k_signatures[] = {
+    {"decoder_kv_heads", 6, BIT(4) | BIT(5), 0},
     {"decoder_heads", 4, BIT(3), 0},
     {"decoder_residual_norm", 4, BIT(0) | BIT(3), 0},
     {"decoder_spans_64", 4, BIT(3), 0},
@@ -22,7 +25,7 @@ static const qd_signature k_signatures[] = {
 // Its own kernels, with the attention for 64-wide heads, and the attention for
 // 128-wide ones that it shares with Glimmer and LFM3.
 static const char *const k_kernels[] = {
-    "decoder_heads",        "decoder_residual_norm", "mg15_kv_append",
+    "decoder_kv_heads",     "decoder_heads",        "decoder_residual_norm", "mg15_kv_append",
     "mg15_global_gqa_parts", "mg15_global_gqa_pair",  "mg15_global_gqa_quad",
     "mg15_attn_merge",      "mg15_prefill_global",   "vocab_argmax_rows_p1",
     "vocab_argmax_rows_p2", "affine_embed",          "decoder_spans_64",
@@ -198,6 +201,8 @@ static void build_step(qd_decoder_graph *f, q35_graph *g, uint32_t start, uint32
   uint32_t H = c->hidden, Q = c->heads * c->head_dim, KV = c->kv_heads * c->head_dim;
   uint32_t parts = split_keys(start + rows, 1);
   uint64_t m = rows;
+  const char *mode = getenv("QUENCH_FUSE_KV");
+  bool fused = mode ? !strcmp(mode, "1") : f->paired_step;
   q35_step s = {.H = H, .rows = rows, .eps = c->eps, .verify = verify, .f16 = c->f16};
   s.x = take(f, m * H * 2u);
   s.scaled = take(f, m * H * 2u);
@@ -213,6 +218,7 @@ static void build_step(qd_decoder_graph *f, q35_graph *g, uint32_t start, uint32
     q = lw.context;
   } else {
     q = take(f, m * Q * 2u), qr = take(f, m * Q * 2u);
+    // Keep the planner and runtime scratch layouts identical across tuning choices.
     k = take(f, m * KV * 2u), kr = take(f, m * KV * 2u), v = take(f, m * KV * 2u);
     partial = take(f, m * c->heads * parts * (c->head_dim + 2u) * 4u);
   }
@@ -233,8 +239,16 @@ static void build_step(qd_decoder_graph *f, q35_graph *g, uint32_t start, uint32
       q35_step_project(g, &s, qd_decoder_shared_matrix(l->k), k, KV);
       q35_step_project(g, &s, qd_decoder_shared_matrix(l->v), v, KV);
       rotate(f, g, q, l->q_norm, qr, c->heads, start, rows);
-      rotate(f, g, k, l->k_norm, kr, c->kv_heads, start, rows);
-      append(f, g, l, kr, v, start, rows);
+      if (fused) {
+        float scale = c->rope.type == QD_ROPE_YARN ? c->rope.attention_factor : 1.0f;
+        EMIT(g, "decoder_kv_heads",
+             B(k, l->k_norm ? l->k_norm : f->dummy, f->frequencies, v, l->k_cache, l->v_cache),
+             B(c->head_dim, c->kv_heads, q35_f32_bits(c->eps), l->k_norm != 0, start,
+               q35_f32_bits(scale)), c->kv_heads, rows, 1, c->head_dim);
+      } else {
+        rotate(f, g, k, l->k_norm, kr, c->kv_heads, start, rows);
+        append(f, g, l, kr, v, start, rows);
+      }
       attention(f, g, l, qr, q, partial, start, rows, parts);
     }
     q35_step_residual(g, &s, q, qd_decoder_shared_matrix(l->o), Q, 1, l->mlp_norm);
@@ -247,7 +261,7 @@ static void build_step(qd_decoder_graph *f, q35_graph *g, uint32_t start, uint32
       q35_step_norm(g, &s, next);
     }
   }
-  q35_step_project(g, &s, qd_decoder_shared_matrix(f->head), f->logits, c->vocab);
+  q35_step_head(g, &s, qd_decoder_shared_matrix(f->head), f->logits, c->vocab, f->paired_step);
 }
 
 static void verify_argmax(const qd_decoder_graph *f, q35_graph *g, uint32_t rows) {

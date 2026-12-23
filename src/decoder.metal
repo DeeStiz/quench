@@ -14,18 +14,16 @@ typedef bfloat B;
 // position of each pair, so every rotary variant runs the same code.
 // p: D, heads, eps, normed, pos0, scale of sine and cosine.
 // Grid (heads, rows, 1), width D.
-kernel void decoder_heads(device const B *x, device const B *w, device const float *frequencies,
-                          device B *y, DECODER_P, DECODER_GROUP, DECODER_TID,
-                          uint simds [[simdgroups_per_threadgroup]],
-                          uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup float sums[8];
+inline void rotate_head(device const B *in, device const B *w, device const float *frequencies,
+                        device B *out, constant uint *p, uint3 g, uint tid, uint simds,
+                        uint sg, threadgroup float *sums) {
   uint D = p[0], half_d = D / 2u;
-  device const B *in = x + (ulong(g.y) * p[1] + g.x) * D;
-  device B *out = y + (ulong(g.y) * p[1] + g.x) * D;
   float inv = 1.0f;
   if (p[3]) {
     float v = float(in[tid]);
-    sums[sg] = simd_sum(v * v);
+    float sum = simd_sum(v * v);
+    if (tid % 32u == 0u)
+      sums[sg] = sum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float square = 0.0f;
     for (uint i = 0; i < simds; ++i)
@@ -43,6 +41,28 @@ kernel void decoder_heads(device const B *x, device const B *w, device const flo
   float s = sin(angle) * scale, c = cos(angle) * scale;
   out[tid] = B(a * c - b * s);
   out[tid + half_d] = B(a * s + b * c);
+}
+
+kernel void decoder_heads(device const B *x, device const B *w, device const float *frequencies,
+                          device B *y, DECODER_P, DECODER_GROUP, DECODER_TID,
+                          uint simds [[simdgroups_per_threadgroup]],
+                          uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float sums[8];
+  ulong offset = (ulong(g.y) * p[1] + g.x) * p[0];
+  rotate_head(x + offset, w, frequencies, y + offset, p, g, tid, simds, sg, sums);
+}
+
+// The graph bounds start + rows by cache capacity. No intermediate rotated
+// key buffer or separate cache append dispatch is needed.
+kernel void decoder_kv_heads(device const B *k, device const B *w, device const float *frequencies,
+                             device const B *v, device B *kc, device B *vc, DECODER_P,
+                             DECODER_GROUP, DECODER_TID, uint simds [[simdgroups_per_threadgroup]],
+                             uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float sums[8];
+  ulong src = (ulong(g.y) * p[1] + g.x) * p[0];
+  ulong dst = src + ulong(p[4]) * p[1] * p[0];
+  vc[dst + tid] = v[src + tid];
+  rotate_head(k + src, w, frequencies, kc + dst, p, g, tid, simds, sg, sums);
 }
 
 // x += update, then normed = RMSNorm(x) with weight next.

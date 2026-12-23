@@ -51,6 +51,7 @@ static void check(uint32_t hidden, uint32_t inter, uint32_t heads, uint32_t kv_h
                              .max_positions = 40960, .eps = 1e-6f, .rope = {.theta = 1e6f},
                              .qk_norm = qk_norm, .tied = tied, .steps = steps,
                              .f16 = table == QD_TYPE_F16};
+  f->paired_step = hidden <= 2048;
   f->capacity = CAPACITY;
   uint32_t next = 1;
   f->embed = f->head = matrix(&next);
@@ -84,11 +85,18 @@ static void check(uint32_t hidden, uint32_t inter, uint32_t heads, uint32_t kv_h
         for (int i = 0; i < 3; ++i)
           snprintf(names[i], 64, "q35_step_%s_q4%s%s", (const char *[]){"project", "glu", "residual"}[i],
                    table == QD_TYPE_F16 ? "_f16" : "", output == QD_DECODER_VERIFY ? "_rows" : "");
-        assert(count_ops(ops, n, project) == (step ? 3 * layers + 1 : 0));
+        char head[64];
+        snprintf(head, sizeof head, "q35_step_head_q4%s%s", table == QD_TYPE_F16 ? "_f16" : "",
+                 output == QD_DECODER_VERIFY ? "_rows" : "");
+        assert(count_ops(ops, n, project) == (step ? 3 * layers + !f->paired_step : 0));
+        assert(count_ops(ops, n, head) == (step && f->paired_step ? 1 : 0));
         assert(count_ops(ops, n, glu) == (step ? layers : 0));
         assert(count_ops(ops, n, residual) == (step ? 2 * layers : 0));
-        assert(count_ops(ops, n, "mg15_kv_append") == layers);
-        assert(count_ops(ops, n, "decoder_heads") == 2 * layers - state);
+        bool fused = step && f->paired_step;
+        assert(count_ops(ops, n, "q35_step_inverse") == (fused ? 1 : 0));
+        assert(count_ops(ops, n, "mg15_kv_append") == (fused ? 0 : layers));
+        assert(count_ops(ops, n, "decoder_kv_heads") == (fused ? layers : 0));
+        assert(count_ops(ops, n, "decoder_heads") == (fused ? layers : 2 * layers - state));
         assert(count_ops(ops, n, "decoder_residual_norm") == (step ? 0 : 2 * (layers - state)));
         bool narrow = head_dim == 64;
         assert(count_ops(ops, n, narrow ? "decoder_prefill_64" : "mg15_prefill_global") ==
@@ -105,7 +113,7 @@ static void check(uint32_t hidden, uint32_t inter, uint32_t heads, uint32_t kv_h
           known(ops[i].kernel);
         // Every norm is the one its place asks for, the last one the model's.
         for (uint32_t i = 0; i < n; ++i)
-          if (!strcmp(ops[i].kernel, "decoder_heads"))
+          if (!strcmp(ops[i].kernel, "decoder_heads") || !strcmp(ops[i].kernel, "decoder_kv_heads"))
             assert(ops[i].params[3] == qk_norm && ops[i].buffers[2] == f->frequencies);
       }
   assert(f->scratch.bytes == bytes); // the primed pool holds every shape

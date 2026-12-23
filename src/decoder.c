@@ -9,6 +9,7 @@
 #include "copy_draft.h"
 #include "decoder_graph.h"
 #include "graph_cache.h"
+#include "hardware.h"
 #include "logit_sampler.h"
 #include "qwen35_park.h"
 #include "stage_device.h"
@@ -770,6 +771,18 @@ static int open_engine(decoder *e, const char *directory, const char *metallib) 
                                                                        g->error, sizeof g->error);
   if (!e->weights || bind_roles(e) || alloc_state(e))
     return -1;
+  // Limit the automatic pair to the two measured dense shapes. No timing
+  // or calibration runs on a request. Other configurations stay opt-in.
+  const qd_decoder_config *c = &g->c;
+  bool measured = (c->hidden == 1024 && c->vocab == 151936 && c->layers == 28 &&
+                   c->heads == 16 && c->head_dim == 128 && c->qk_norm && !c->f16) ||
+                  (c->hidden == 2048 && c->vocab == 128256 && c->layers == 16 &&
+                   c->heads == 32 && c->head_dim == 64 && !c->qk_norm && c->f16);
+  qd_hardware hw;
+  g->paired_step = measured && c->steps && c->kv_heads == 8 && c->tied && !c->latent &&
+                   !c->experts && g->head.format.bits == 4 && g->head.format.group == 64 &&
+                   !qd_hardware_probe(&hw) && !hw.simulated && !strcmp(hw.gpu, "Apple M5 Max") &&
+                   hw.os_major == 27 && hw.os_minor == 3;
   e->bind_s = now() - t;
   return qd_decoder_graph_prime(g, e->options.chunk, e->copier.gram ? QD_DECODER_VERIFY_ROWS : 0,
                                 e->ops, QD_DECODER_MAX_OPS) ||
