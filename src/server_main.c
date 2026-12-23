@@ -8,7 +8,7 @@
 //   [--temperature T] [--top-p P] [--top-k K] [--presence-penalty X]
 //
 // POST /v1/chat/completions (streaming or not), GET /v1/models,
-// GET /v1/models/:id, GET /v1/opencode/models, GET /health, GET /v1/quench/queue.
+// GET /v1/models/:id, GET /v1/opencode/models, GET /v1/codex/models, GET /health, GET /v1/quench/queue.
 // Every connection has its own thread; requests for the one engine wait in a
 // fair queue (server_queue.h): first come, first served for each client,
 // round-robin across clients.
@@ -1729,7 +1729,7 @@ static void load_model(server *s, connection *c, const request *r) {
   int rc = switch_model(s, target, error, sizeof error);
   double elapsed = now() - begin;
   llm_release(s);
-  json_t *loaded = rc ? NULL : model_json(s, target, 0);
+  json_t *loaded = rc ? NULL : model_json(s, target, QS_LIST_OPENAI);
   sq_gate_leave(&s->queue);
   if (rc) {
     respond_error(c, rc == -2 ? 503 : 500, "server_error",
@@ -1807,9 +1807,12 @@ static void route(server *s, connection *c, request *r, const char *path) {
   } else if (!strcmp(r->method, "GET") && !strcmp(path, "/favicon.ico")) {
     respond(c, 200, "image/x-icon", (const char *)quench_favicon_ico,
             sizeof quench_favicon_ico);
-  } else if (!strcmp(r->method, "GET") && (!strcmp(path, "/models") ||
-                                           !strcmp(path, "/opencode/models"))) {
-    list_models(s, c, !strcmp(path, "/opencode/models"));
+  } else if (!strcmp(r->method, "GET") && !strcmp(path, "/models")) {
+    list_models(s, c, QS_LIST_OPENAI);
+  } else if (!strcmp(r->method, "GET") && !strcmp(path, "/opencode/models")) {
+    list_models(s, c, QS_LIST_OPENCODE);
+  } else if (!strcmp(r->method, "GET") && !strcmp(path, "/codex/models")) {
+    list_models(s, c, QS_LIST_CODEX);
   } else if (!strcmp(r->method, "GET") && !strncmp(path, "/models/", 8) &&
              path[8]) {
     char id[256];
@@ -1818,9 +1821,9 @@ static void route(server *s, connection *c, request *r, const char *path) {
     qs_entry entry;
     json_t *found;
     if (idx >= 0)
-      found = model_json(s, (uint32_t)idx, 0);
+      found = model_json(s, (uint32_t)idx, QS_LIST_OPENAI);
     else if (qs_catalog_find(s->catalog, id, &entry))
-      found = discovered_json(s, &entry, 0);
+      found = discovered_json(s, &entry, QS_LIST_OPENAI);
     else
       found = lookup_non_llm(s, id);
     if (found)
