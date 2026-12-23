@@ -1170,7 +1170,34 @@ Decoding is 74% faster than mlx-lm on E2B and 13% on E4B. Reading the prompt is 
 
 **Server, both models.** After the merge each one answered a chat, called a tool, used its result, took a follow-up turn on the kept conversation, wrote a long reply and refused an image.
 
-**Thinking off under a schema.** The same check found that both models reasoned before a JSON reply although thinking was off: 2,211 characters and 546 tokens in all on E2B, 2,798 and 730 on E4B, at temperature 0. The 12B needed 11 tokens. Their prompts don't close an empty thought as the larger models' do, and the reply grammar let every Gemma 4 reply start with one. Once the schema ruled out ordinary text, the models took that way out. The grammar now leaves it out for these two when thinking is off, also for required and named tool calls. `make chat-grammar-test` covers it on a made-up Gemma vocabulary. The fix has not run on the GPU yet.
+**Thinking off under a schema.** The same check found that both models reasoned before a JSON reply although thinking was off: 2,211 characters and 546 tokens in all on E2B, 2,798 and 730 on E4B, at temperature 0. The 12B needed 11 tokens. Their prompts don't close an empty thought as the larger models' do, and the reply grammar let every Gemma 4 reply start with one. Once the schema ruled out ordinary text, the models took that way out. The grammar now leaves it out for these two when thinking is off, also for required and named tool calls. `make chat-grammar-test` covers it on a made-up Gemma vocabulary.
+
+Checked on the live server at `2263ece`, at temperature 0, with one prompt per case:
+
+| Request | E2B | E4B |
+| --- | --- | --- |
+| Schema, thinking off | 17 tokens, no reasoning | 22 tokens, no reasoning |
+| Required or named call, thinking off | 15 tokens, no reasoning | 15 tokens, no reasoning |
+| Schema, thinking on | 1,698 characters of reasoning, then valid JSON | 2,548 characters, then valid JSON |
+
+The 12B still takes 11 tokens. With thinking off, a schema reply after a tool result had no reasoning on E2B, E4B, 12B or 26B-A4B. The grammar would still let the 12B and 26B-A4B think there.
+
+The same check led to [a fix for Inkling-2](#december-23-2026-forced-replies-on-inkling-2-with-thinking-off).
 
 - **The per-layer input table stays out of Metal.** Copying each step's rows from the mapped file saves 1.23 GiB of Metal memory on E2B and 1.48 on E4B.
 - **Three kernels are new and three have a version for the 512-position window.** The 1,977 checks of `tests/gemma4_step_test.py` on synthetic data pass, including the shapes of both models.
+
+## December 23, 2026: forced replies on Inkling-2 with thinking off
+
+Inkling-2 Mini (`lmstudio-community/Inkling-2-Mini-MLX-4bit`) on the live server at `2263ece`, with its DSpark draft, effort `none` and temperature 0. The schema and the call used the prompt "Tell me about Paris.":
+
+| Request | Result |
+| --- | --- |
+| Plain chat, two prompts | 101 and 391 characters of reasoning, then an answer |
+| JSON schema | 391 characters of reasoning, then valid JSON |
+| Required tool call | Never came: still reasoning at 300 and at 2,000 tokens (7,157 characters) |
+
+- **Effort `none` is a hint.** The checkpoint's template writes "Thinking effort level: 0" and nothing more, and the [model card](https://thinkingmachines.ai/model-card/inkling-2-mini?full=true) says the lowest setting doesn't fully disable reasoning. Quench's prompts equal the template's in 128 cases (eight conversations, with and without tools, every effort). So plain chat stays as it is.
+- **The missing call was our grammar's doing.** Each thought of Inkling-2 is a message of its own, and the grammar let any number follow each other. This prompt needs no tool. Whenever the model went to answer in text, the grammar ruled that out and another thought was the way on. In the long run 1,293 of 1,309 copied draft tokens were accepted, so it was repeating itself.
+- **Change.** A reply that must follow a schema or make a call now gets one thought at most, as in most other families, and none with effort `none`. The template writes earlier replies without a thought too, so the format allows it. Free text with optional tools is as before.
+- **Checked without the GPU.** `make chat-grammar-test` fails without the change. On the real tokenizer, required calls, named calls and schema replies without a thought are read back correctly, and the next turn's prompt repeats all their IDs, so the cache is reused. The change has not run on the GPU yet.
