@@ -26,3 +26,12 @@ build/model_family_test: $(OBJ)/tests/model_family_test.o $(OBJ)/src/provider_po
 
 build/generate_options_test: $(OBJ)/tests/generate_options_test.o $(OBJ)/src/generate_options.o $(OBJ)/src/provider_policy.o $(OBJ)/src/model_family.o
 	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -o $@
+
+.PHONY: optimization-policy-test
+optimization-policy-test: build/optimization_policy_test
+	build/optimization_policy_test
+
+portable-test: optimization-policy-test
+
+build/optimization_policy_test: $(OBJ)/tests/optimization_policy_test.o $(OBJ)/src/provider_policy.o $(OBJ)/src/model_family.o
+	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -o $@

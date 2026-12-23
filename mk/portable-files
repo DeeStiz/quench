@@ -322,6 +322,7 @@ mk/portable-files
 mk/cpu-goals
 tests/model_family_test.c
 tests/provider_policy_test.c
+tests/optimization_policy_test.c
 tests/generate_options_test.c
 tests/parking_pages_test.c
 tests/inkling2_config_test.c
