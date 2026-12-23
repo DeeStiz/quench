@@ -14,6 +14,10 @@ static const qd_signature k_signatures[] = {
     {"latent_spans", 4, BIT(3), 0},    {"latent_merge", 2, BIT(1), 0},
     {"latent_tiles", 2, BIT(0) | BIT(1), 0},
     {"latent_prefill", 4, BIT(3), 0},  {"latent_join", 2, BIT(1), 0},
+    {"latent_turn_queries", 2, BIT(0), 0},
+    {"latent_matrices_q4", 4, BIT(3), 0}, {"latent_matrices_q5", 4, BIT(3), 0},
+    {"latent_matrices_q6", 4, BIT(3), 0}, {"latent_matrices_q8", 4, BIT(3), 0},
+    {"latent_expand", 5, BIT(3) | BIT(4), 0},
 };
 
 int qd_latent_register(void) {
@@ -59,23 +63,40 @@ int qd_latent_take_step(qd_latent_work *w, const qd_latent_shape *a, qd_scratch_
   return failed ? -1 : 0;
 }
 
+// Rows of 256 channels for the keys, and as many for the values: every head's if
+// that takes up to 192 MiB, and else at least four heads', so that a dispatch
+// still fills the GPU.
+static uint64_t expanded_rows(const qd_latent_shape *a, uint32_t capacity) {
+  uint64_t all = (uint64_t)a->heads * capacity, room = (192ull << 20) / (4u * QD_LATENT_QUERY);
+  room = room > 4ull * capacity ? room : 4ull * capacity;
+  return all < room ? all : room;
+}
+
 int qd_latent_take_chunk(qd_latent_work *w, const qd_latent_shape *a, qd_scratch_pool *pool,
-                         uint32_t rows, char *error, size_t size) {
+                         uint32_t rows, uint32_t capacity, char *error, size_t size) {
   int failed = 0;
   uint64_t m = rows, tiles = up(rows, 16), heads = tiles * 16u * a->heads;
   *w = (qd_latent_work){0};
   w->low = TAKE(m * a->q_rank * 2u);
   w->scaled = TAKE(m * a->q_rank * 2u);
   w->query = TAKE(m * a->heads * QD_LATENT_QUERY * 2u);
+  w->kv = TAKE(m * QD_LATENT_ROW * 2u);
+  w->context = TAKE(m * a->heads * QD_LATENT_VALUE * 2u);
+  if (rows >= QD_LATENT_EXPAND_ROWS) {
+    w->room = expanded_rows(a, capacity);
+    w->embed = TAKE((uint64_t)a->heads * QD_LATENT * QD_LATENT_PLAIN * 2u);
+    w->unembed = TAKE((uint64_t)a->heads * QD_LATENT * QD_LATENT_VALUE * 2u);
+    w->keys = TAKE(w->room * QD_LATENT_QUERY * 2u);
+    w->heads_values = TAKE(w->room * QD_LATENT_VALUE * 2u);
+    return failed ? -1 : 0;
+  }
   w->plain = TAKE(heads * QD_LATENT_PLAIN * 2u);
   w->rotary = TAKE(heads * QD_LATENT_ROTARY * 2u);
   w->embedded = TAKE(heads * QD_LATENT * 2u);
-  w->kv = TAKE(m * QD_LATENT_ROW * 2u);
   w->averaged = TAKE(heads * QD_LATENT * 2u);
   w->values = TAKE(heads * QD_LATENT_VALUE * 2u);
   w->owner = TAKE(tiles * a->heads * 4u);
   w->runs = TAKE((1u + (uint64_t)up(rows, 64) * a->heads) * 4u);
-  w->context = TAKE(m * a->heads * QD_LATENT_VALUE * 2u);
   return failed ? -1 : 0;
 }
 
@@ -146,6 +167,8 @@ static void bank(q35_graph *g, const qd_latent_shape *a, const qd_latent_work *w
 
 void qd_latent_begin(q35_graph *g, const qd_latent_shape *a, const qd_latent_work *w,
                      uint32_t rows) {
+  if (rows >= QD_LATENT_EXPAND_ROWS)
+    return;
   EMIT(g, "latent_tiles", B(w->owner, w->runs), B(a->heads, up(rows, 16)),
        up(a->heads * up(rows, 16), 256), 1, 1, 256);
 }
@@ -156,12 +179,49 @@ void qd_latent_append(q35_graph *g, const qd_latent_shape *a, const qd_latent_la
   append(g, a, l, w, start, rows);
 }
 
+// m unpacked, BF16 [heads, N, K], or transposed.
+static void unpack(q35_graph *g, const qd_latent_shape *a, q35_matrix m, uint32_t out, uint32_t N,
+                   uint32_t K, uint32_t transpose) {
+  EMIT(g,
+       m.bits == 4   ? "latent_matrices_q4"
+       : m.bits == 5 ? "latent_matrices_q5"
+       : m.bits == 6 ? "latent_matrices_q6"
+                     : "latent_matrices_q8",
+       B(m.weight, m.scales, m.biases, out), B(a->heads, N, K, m.group, transpose),
+       a->heads * (N * K / 4096u), 1, 1, 256);
+}
+
+// Attention over the keys and values of every head, for as many heads at a time
+// as there is room for.
+static void attend_expanded(q35_graph *g, const qd_latent_shape *a, const qd_latent_layer *l,
+                            const qd_latent_work *w, uint32_t start, uint32_t rows) {
+  uint32_t keys = start + rows;
+  uint64_t fit = w->room / keys;
+  uint32_t some = fit < a->heads ? (uint32_t)fit : a->heads;
+  EMIT(g, "latent_turn_queries", B(w->query, a->frequencies), B(a->heads, start), a->heads, rows, 1,
+       32);
+  unpack(g, a, l->embed, w->embed, QD_LATENT, QD_LATENT_PLAIN, 0);
+  unpack(g, a, l->unembed, w->unembed, QD_LATENT_VALUE, QD_LATENT, 1);
+  for (uint32_t first = 0; first < a->heads; first += some) {
+    uint32_t heads = a->heads - first < some ? a->heads - first : some;
+    EMIT(g, "latent_expand", B(l->cache, w->embed, w->unembed, w->keys, w->heads_values),
+         B(first, keys), heads, up(keys, 16), 2, 256);
+    EMIT(g, "q35_attention_prefill", B(w->query, w->keys, w->heads_values, w->context),
+         B(start, rows, keys, a->heads, a->heads, QD_LATENT_QUERY, q35_f32_bits(0.0625f), first),
+         heads, up(rows, 64), 1, 256);
+  }
+}
+
 void qd_latent_attend(q35_graph *g, const qd_latent_shape *a, const qd_latent_layer *l,
                       const qd_latent_work *w, uint32_t x, uint32_t start, uint32_t rows) {
   uint32_t R = a->q_rank, padded = up(rows, 16) * 16u;
   project(g, x, l->q_down, w->low, a->hidden, R, rows);
   q35_op_rmsnorm(g, w->low, l->q_norm, w->scaled, R, a->eps, 0, rows, 1, R, 0, R, 0);
   project(g, w->scaled, l->q_up, w->query, R, a->heads * QD_LATENT_QUERY, rows);
+  if (rows >= QD_LATENT_EXPAND_ROWS) {
+    attend_expanded(g, a, l, w, start, rows);
+    return;
+  }
   split(g, a, w, start, rows, padded, 1);
   bank(g, a, w, w->plain, l->embed, w->embedded, QD_LATENT_PLAIN, QD_LATENT, rows);
   EMIT(g, "latent_prefill", B(w->embedded, w->rotary, l->cache, w->averaged),

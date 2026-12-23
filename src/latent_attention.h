@@ -5,8 +5,12 @@
 // All heads share one cached row per position, BF16 [capacity, QD_LATENT_ROW]:
 // the normed latent, then the rotated part of the key. A head's plain key is
 // latent . embed[head] and its value latent . unembed[head]^T. Neither is ever
-// computed: the query goes through embed instead, the softmax averages latents,
-// and unembed maps the average. So the cache stays small whatever the heads.
+// cached, so the cache stays small whatever the heads. Few rows don't compute
+// them at all: the query goes through embed instead, the softmax averages
+// latents, and unembed maps the average. That costs each row 1,088 products per
+// head and cached row. A longer prompt chunk computes keys and values for some
+// heads at a time, 448 x 512 products per head and cached row, and then needs
+// 512 per row, on the attention kernel that Qwen3.5 has.
 #ifndef QUENCH_LATENT_ATTENTION_H
 #define QUENCH_LATENT_ATTENTION_H
 
@@ -25,6 +29,7 @@ enum {
   QD_LATENT_QUERY = QD_LATENT_PLAIN + QD_LATENT_ROTARY,
   QD_LATENT_ROW = QD_LATENT + QD_LATENT_ROTARY,
   QD_LATENT_HEADS = 4,  // heads are a multiple of this
+  QD_LATENT_EXPAND_ROWS = 192, // chunks from here on compute keys and values
 };
 
 typedef struct {
@@ -48,7 +53,10 @@ typedef struct {
   uint32_t low, scaled, squares; // the queries' bottleneck and its norm
   uint32_t query, plain, rotary, embedded;
   uint32_t kv, partial, averaged, values;
-  uint32_t owner, runs; // chunks: the head of each tile of 16 rows
+  uint32_t owner, runs; // short chunks: the head of each tile of 16 rows
+  uint32_t embed, unembed, keys, heads_values; // long chunks: the matrices, BF16, and
+                                               // some heads' keys and values
+  uint64_t room;        // how many rows of 256 channels both of the last hold
   uint32_t context;     // the result, BF16 [rows, heads * QD_LATENT_VALUE]
   uint32_t parts;       // steps: threadgroups that split a row's keys
 } qd_latent_work;
@@ -60,11 +68,11 @@ static inline uint64_t qd_latent_cache_bytes(uint32_t capacity) {
 }
 
 // Take the scratch of a step (up to Q35_STEP_ROWS rows, `keys` positions with
-// them) or of a chunk. -1 with a message.
+// them) or of a chunk in a cache of `capacity` rows. -1 with a message.
 int qd_latent_take_step(qd_latent_work *w, const qd_latent_shape *a, qd_scratch_pool *pool,
                         uint32_t rows, uint32_t keys, char *error, size_t size);
 int qd_latent_take_chunk(qd_latent_work *w, const qd_latent_shape *a, qd_scratch_pool *pool,
-                         uint32_t rows, char *error, size_t size);
+                         uint32_t rows, uint32_t capacity, char *error, size_t size);
 
 // One row, or a verify block: cache rows start .. start + s->rows of the
 // residual that s holds, and attend. A row's result does not depend on the
