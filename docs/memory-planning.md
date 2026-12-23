@@ -62,15 +62,18 @@ These are reported separately and kept out of the total:
 
 ### Copied weights stay out of the file cache
 
-A tensor that the GPU can't read in place is copied into a buffer of its own. A plain `read` for that also leaves the file's pages in macOS's file cache, so for a while the model takes its size twice, and macOS compresses other programs' memory to make room ([measured](experiments.md#december-23-2026-copied-weights-and-the-file-cache)). The planner can't see this, because the second copy isn't Quench's.
+A tensor that the GPU can't read in place is copied into a buffer of its own. A plain `read` for that also leaves the file's pages in macOS's file cache, so for a while the model takes its size twice ([measured](experiments.md#december-23-2026-copied-weights-and-the-file-cache)). The planner can't see this, because the second copy isn't Quench's.
 
 So every loader copies weights through [`src/weight_read.c`](../src/weight_read.c). It reads whole pages past the cache with `F_NOCACHE`, four windows of 8 MiB at once, and copies the tensors out. The flag alone isn't enough: with reads that don't start and end on a page, most of the file still ends up cached. Weights read in place are mapped, and the file cache holds their only copy, so they don't go through it.
 
-Three tests keep it that way:
+The cache also gets in the way when models are switched. After a model that is read in place closes, its pages stay cached. If the next one copies its weights, macOS used to compress those new buffers while they were being filled, and keep the old pages. So the binders allocate the buffers of a file, pin them with `stage_pin_buffers`, and only then read. macOS can't compress pinned memory, so it drops the old model's pages.
 
-- `make file-cache-lint-test` lists every call in `src/` that reads or maps a file, with its reason. A new one fails until it uses the reader or is listed.
+Four tests keep it that way:
+
+- `make file-cache-lint-test` lists every call in `src/` that reads or maps a file, with its reason. A new one fails until it uses the reader or is listed. A loader that reads many tensors must pin them first.
 - `make weight-read-test` reads a file and asks macOS which of its pages are cached. None may be. It runs on the Mac before each `make portable-test`.
 - `tests/file_cache_gpu_test.py` loads real models and fails if more is cached than the weights they read in place.
+- `tests/file_cache_server_test.py` switches a running server from Qwen4 to other models, and fails if macOS compresses their weights.
 
 ### Spans hold only tensors read in place
 

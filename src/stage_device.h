@@ -33,6 +33,10 @@ int stage_map_file(int fd, uint64_t offset, size_t bytes);
 int stage_mapped_slice(unsigned source, size_t skip, size_t size);
 int stage_seal_buffer(unsigned index);
 uint64_t stage_footprint(void);
+// Pins every buffer allocated so far. Call it before weights are read into new
+// buffers: until they are pinned, macOS compresses them to make room, and keeps
+// the pages that the last model left in the file cache.
+void stage_pin_buffers(void);
 int stage_read_file(uint32_t index, int fd, uint64_t offset, size_t size);
 
 int stage_pread_gather(const int32_t *fds, const uint64_t *offsets,
