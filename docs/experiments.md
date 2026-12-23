@@ -1170,7 +1170,19 @@ Decoding is 74% faster than mlx-lm on E2B and 13% on E4B. Reading the prompt is 
 
 **Server, both models.** After the merge each one answered a chat, called a tool, used its result, took a follow-up turn on the kept conversation, wrote a long reply and refused an image.
 
-**Thinking off under a schema.** The same check found that both models reasoned before a JSON reply although thinking was off: 2,211 characters and 546 tokens in all on E2B, 2,798 and 730 on E4B, at temperature 0. The 12B needed 11 tokens. Their prompts don't close an empty thought as the larger models' do, and the reply grammar let every Gemma 4 reply start with one. Once the schema ruled out ordinary text, the models took that way out. The grammar now leaves it out for these two when thinking is off, also for required and named tool calls. `make chat-grammar-test` covers it on a made-up Gemma vocabulary. The fix has not run on the GPU yet.
+**Thinking off under a schema.** The same check found that both models reasoned before a JSON reply although thinking was off: 2,211 characters and 546 tokens in all on E2B, 2,798 and 730 on E4B, at temperature 0. The 12B needed 11 tokens. Their prompts don't close an empty thought as the larger models' do, and the reply grammar let every Gemma 4 reply start with one. Once the schema ruled out ordinary text, the models took that way out. The grammar now leaves it out for these two when thinking is off, also for required and named tool calls. `make chat-grammar-test` covers it on a made-up Gemma vocabulary.
+
+Checked on the live server at `2263ece`, at temperature 0, with one prompt per case:
+
+| Request | E2B | E4B |
+| --- | --- | --- |
+| Schema, thinking off | 17 tokens, no reasoning | 22 tokens, no reasoning |
+| Required or named call, thinking off | 15 tokens, no reasoning | 15 tokens, no reasoning |
+| Schema, thinking on | 1,698 characters of reasoning, then valid JSON | 2,548 characters, then valid JSON |
+
+The 12B still takes 11 tokens. With thinking off, a schema reply after a tool result had no reasoning on E2B, E4B, 12B or 26B-A4B. The grammar would still let the 12B and 26B-A4B think there.
+
+**Inkling-2 thinks with effort `none`.** The same check found this, and the cause isn't only the grammar: two plain chats had 101 and 391 characters of reasoning. With a schema it reasoned for 391 characters and then wrote valid JSON. A required tool call never came. It was still reasoning at 300 tokens and at 2,000 (7,157 characters), so the reply ended with `finish_reason` `length` and no content.
 
 - **The per-layer input table stays out of Metal.** Copying each step's rows from the mapped file saves 1.23 GiB of Metal memory on E2B and 1.48 on E4B.
 - **Three kernels are new and three have a version for the 512-position window.** The 1,977 checks of `tests/gemma4_step_test.py` on synthetic data pass, including the shapes of both models.
