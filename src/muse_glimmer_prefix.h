@@ -10,8 +10,11 @@ typedef struct {
   uint8_t key[32];
 } mg15_prefix;
 
+// int8_prefill: 8-bit prompt projections leave other keys and values, so the
+// two routes never read each other's checkpoints.
 int mg15_prefix_key(const char *target, const char *assistant, const char *library,
-                    uint32_t capacity, uint32_t chunk, uint8_t key[32]);
+                    int int8_prefill, uint32_t capacity, uint32_t chunk,
+                    uint8_t key[32]);
 int mg15_prefix_open(mg15_prefix *d, const char *root, uint64_t budget,
                      char *error, size_t size);
 void mg15_prefix_close(mg15_prefix *d);

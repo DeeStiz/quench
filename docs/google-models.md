@@ -23,13 +23,13 @@ curl -fsS http://127.0.0.1:8090/v1/chat/completions -H 'Content-Type: applicatio
 
 Use `"stream":true` for server-sent events or `"enable_thinking":true` for a reasoning channel. The [sampling defaults](server-api.md#gemma-4-chat) follow the checkpoint. The default server capacity is 65,536 positions including the reply. The checkpoint advertises 262,144 positions, above Quench’s 131,200 native limit. The checks below cover shorter prompts.
 
-Start with an optional system or developer message, followed by user and assistant messages. Use strings for plain text or an array of parts for mixed inputs. This adapter uses BF16 KV. Other Gemma sizes and packing formats need separate validation.
+Start with an optional system or developer message, followed by user and assistant messages. Use strings for plain text or an array of parts for mixed inputs. This adapter uses BF16 KV. Other Gemma sizes need separate validation.
 
 ## Long prompts in OpenCode
 
 Switching a long conversation to Gemma sends the history to a newly loaded model. On December 14, OpenCode switched after a 39,648-token Nemotron prompt. Gemma opened in 3.27 s. More than nine minutes later there was still no reply. A stack sample showed Quench waiting on Metal in Gemma prefill. The serial worker could not answer a health check. The turn was interrupted, so the exact Gemma token count and time to completion are unknown.
 
-The [adapter](../src/gemma4.c) now uses staged 4-bit projections and [tiled attention](../src/gemma4.metal) from 16 rows. Each SIMD group processes 128 channels and shares partial scores with its peers. For short decode and verification batches (`m < 16`), global attention from 512 prior tokens uses GQA-grouped partitioned decode (`gemma_global_gqa_parts`, one threadgroup per KV head reading `bfloat4` vectors once across all grouped query heads — 8× less KV traffic on 26B-A4B/31B and 16× less on 12B) and sliding attention from 128 prior tokens uses partitioned branchless decode (`gemma_local_gqa_parts` + `gemma_local_merge`). The partial results use about 8 MiB of scratch at the server capacity. Sliding layers preserve their 1,024-token window and bidirectional image spans. Global layers remain causal, so later chunks can take longer. The server sends SSE comments between chunks. It checks for disconnection there and discards an unfinished prefix if the stream fails. Clients need not display comments.
+The [adapter](../src/gemma4.c) now uses staged projections and [tiled attention](../src/gemma4.metal) from 16 rows. Each SIMD group processes 128 channels and shares partial scores with its peers. For short decode and verification batches (`m < 16`), global attention from 512 prior tokens uses GQA-grouped partitioned decode (`gemma_global_gqa_parts`, one threadgroup per KV head reading `bfloat4` vectors once across all grouped query heads — 8× less KV traffic on 26B-A4B/31B and 16× less on 12B) and sliding attention from 128 prior tokens uses partitioned branchless decode (`gemma_local_gqa_parts` + `gemma_local_merge`). The partial results use about 8 MiB of scratch at the server capacity. Sliding layers preserve their 1,024-token window and bidirectional image spans. Global layers remain causal, so later chunks can take longer. The server sends SSE comments between chunks. It checks for disconnection there and discards an unfinished prefix if the stream fails. Clients need not display comments.
 
 To check progress on this Mac, watch `~/.local/state/quench/server.log` for `Gemma prefill`. Prompt and response text are not logged by this check. An identical text retry can reuse all prompt tokens. A model switch, a media request or a branch older than the ring can require another cold pass.
 
@@ -44,6 +44,25 @@ The [long test](../tests/gemma4_test.py) on the 48 GiB M5 Max uses 2,400 invento
 | Shared scores and partitioned global decode | 28.05 s | 16.4 tokens/s | 4 ms |
 
 These are individual functional runs with the model already loaded. The final cold request took 30.03 s to first content including the tail of the cancelled request. The last change applies to short batches and does not explain the variation in cold prefill. These times cannot establish sustained rates or a speedup against the interrupted OpenCode request. The test also compares attention with a NumPy reference including wrap, partial tiles and image spans, and compares partitioned decode to tiled attention for 1, 8 and 15 rows.
+
+## Weight formats
+
+Quench runs MLX conversions of the three sizes with 4, 5, 6 or 8-bit codes in groups of 64. The width may change from one matrix to the next. oQ and OptiQ files do that, and so do recent 4-bit files of the 26B-A4B, which keep its dense layers at 8 bits. The 26B-A4B's router and the image and audio projections can also stay in BF16. Scales, biases and norms must be BF16. Any other format is refused with the name of the matrix, except in an image or audio projection: the text model still loads and `/v1/models` leaves out `image_input` or `audio_input`.
+
+`quench check` plans this much memory for 65,536 positions:
+
+| Published files | Weights | Memory |
+| --- | --- | --- |
+| `lmstudio-community/gemma-4-12B-it-MLX-` `4bit`, `5bit`, `6bit`, `8bit` | One width | 8.48, 9.87, 11.25 and 14.03 GiB |
+| `Jundot/gemma-4-12B-it-oQ4e-mtp` | 4-bit, some matrices at 5, 6 or 8 | 8.90 GiB |
+| `lmstudio-community/gemma-4-26B-A4B-it-MLX-` `4bit`, `5bit`, `6bit`, `8bit`, `gemma-4-26B-A4B-it-QAT-MLX-4bit` | One width for attention and experts, 8 bits for the dense layers and the router | 15.66, 18.53, 21.40 and 27.15 GiB, QAT 15.66 GiB |
+| `Jundot/gemma-4-26B-A4B-it-oQ4e-mtp` | 4-bit experts, 8-bit dense layers and attention, BF16 router | 16.27 GiB |
+| `mlx-community/gemma-4-26B-A4B-it-OptiQ-4bit` | 4 and 8 bits, also within the experts | 18.60 GiB |
+| `lmstudio-community/gemma-4-31B-it-MLX-` `4bit`, `5bit`, `6bit`, `8bit` | One width | 23.93, 27.50, 31.08 and 38.22 GiB. The last does not fit on a 48 GB Mac at this length |
+
+These figures come from the published settings and tensor headers. Of 85 public MLX files of these sizes checked that way on December 22, 2026, 63 load. They make up 96% of the downloads. Images work with 52 of them, and the other 11 are text-only conversions without image weights. Quench refuses the remaining 22, and names the first matrix it cannot read, its format and the formats it supports. They use MXFP4, MXFP8, NVFP4 or 3-bit codes, groups of 32, F16 or F32 scales, or other tensor names. The MTP head in oQ files (`language_model.mtp.*`) is not loaded.
+
+Tested with copies of the 12B and 26B-A4B that hold the 4-bit weights in the wider formats, not with the published files above. Over four prompts Quench was on average about as close to an FP32 reference as mlx-lm was, and three checks [missed their limits](experiments.md#december-22-2026-mlx-files-with-other-widths-for-gemma-4). The 12B decoded at 40 tokens/s with 5-bit weights and 31 with 8-bit ones, and copied drafts reached 113.
 
 ## Media inputs
 
@@ -96,15 +115,16 @@ To prevent runaway repetition loops on long prompts, the server enables the sent
 
 ## Adapter integration
 
-The Gemma 4 stack is split into five independent modules:
+The Gemma 4 stack is split into these modules:
 
-- **Config & role validation ([`src/gemma4_config.h`](../src/gemma4_config.h), [`src/gemma4_config.c`](../src/gemma4_config.c)):** Pure C23 with no Metal dependency (tested on CPU by `make gemma4-config-test`). Parses `config.json` for `gemma4_unified` (`gemma4_unified_text`) and `gemma4` (`gemma4_text`), including per-layer 8-bit `router.proj` quantization overrides on 26B-A4B, and validates exact 1D/2D/3D tensor shapes, dtypes, byte lengths and alignment (`1,324` text tensors for 12B, `1,339` for 26B-A4B, `1,654` for 31B).
-- **Mixture-of-Experts subsystem ([`src/gemma4_moe.h`](../src/gemma4_moe.h), [`src/gemma4_moe.c`](../src/gemma4_moe.c), [`src/gemma4_moe.metal`](../src/gemma4_moe.metal)):** Allocated and emitted only when `enable_moe_block` is true. Implements `gemma4_moe_router_norm` (`rms_norm(x, scale * H^-0.5)`), 8-bit/4-bit `router.proj` (`q35_matrix_linear` for `m < 16`, `affine_staged_q8`/`q4` for `m >= 16`), `gemma4_moe_route` (top-`K` selection with softmax over the selected `K` logits × `per_expert_scale`), fused decode/short-batch kernels (`gemma4_moe_geglu_q4` + `gemma4_moe_down_q4` for `m <= 8`), and [expert-grouped prefill](#fused-expert-prefill) (`gemma4_moe_plan`, `affine_staged_q4_glu_dual32_geglu`, `affine_staged_q4` in mode `p[4]=2`, `gemma4_moe_combine` for `m > 8`), then `post_feedforward_layernorm_2` + `gemma4_moe_add` (`h1 + h2`) before the shared `post_feedforward_layernorm`.
+- **Config & role validation ([`src/gemma4_config.h`](../src/gemma4_config.h), [`src/gemma4_config.c`](../src/gemma4_config.c)):** Pure C23 with no Metal dependency (tested on CPU by `make gemma4-config-test`). Parses `config.json` for `gemma4_unified` (`gemma4_unified_text`) and `gemma4` (`gemma4_text`), including the [format of each matrix](#weight-formats), and validates exact 1D/2D/3D tensor shapes, dtypes, byte lengths and alignment (`1,324` text tensors for 12B, `1,339` for 26B-A4B, `1,654` for 31B).
+- **Matrix kernels ([`src/gemma4_ops.h`](../src/gemma4_ops.h), [`src/gemma4_ops.c`](../src/gemma4_ops.c)):** Pure C23 with no Metal dependency (tested on CPU by `make gemma4-ops-test`). Picks the kernel of each projection from its width and the number of rows. 4-bit matrices and 8-bit routers keep the kernels Gemma has always run, because its saved outputs depend on their rounding. The other widths use [`src/affine_format.h`](../src/affine_format.h): row kernels up to 8 rows, where a row gets the same bits as when it runs alone, short tiles up to 16 and staged tiles above.
+- **Mixture-of-Experts subsystem ([`src/gemma4_moe.h`](../src/gemma4_moe.h), [`src/gemma4_moe.c`](../src/gemma4_moe.c), [`src/gemma4_moe.metal`](../src/gemma4_moe.metal)):** Allocated and emitted only when `enable_moe_block` is true. Implements `gemma4_moe_router_norm` (`rms_norm(x, scale * H^-0.5)`), `router.proj` at any of the widths or in BF16, `gemma4_moe_route` (top-`K` selection with softmax over the selected `K` logits × `per_expert_scale`), fused decode/short-batch kernels (`gemma4_moe_geglu_q{gate}_q{up}` + `gemma4_moe_down_q{down}` for `m <= 8`), and [expert-grouped prefill](#fused-expert-prefill) (`gemma4_moe_plan`, `affine_staged_q{gate}_q{up}_glu_dual32_geglu`, `affine_staged_q{down}` in mode `p[4]=2`, `gemma4_moe_combine` for `m > 8`), then `post_feedforward_layernorm_2` + `gemma4_moe_add` (`h1 + h2`) before the shared `post_feedforward_layernorm`.
 - **Host-RAM conversation parking ([`src/gemma4_park.h`](../src/gemma4_park.h), [`src/gemma4_park.c`](../src/gemma4_park.c)):** Pure C23 with no Metal dependency (tested on CPU by `make gemma4-park-test`). Provides bounded-byte LRU storage of global KV prefixes, wrapped sliding ring slices, token histories and exact-prompt logits, with atomic `gemma4_park_swap` (safe even with a 1-slot budget).
-- **Shared text backbone ([`src/gemma4.c`](../src/gemma4.c), [`src/gemma4.metal`](../src/gemma4.metal)):** Dispatched from [`src/adapter.c`](../src/adapter.c) as architecture `"gemma4"`. Shares packed matrix helpers ([`src/qwen35_ops.metal`](../src/qwen35_ops.metal), [`src/staged.metal`](../src/staged.metal)). Parameterizes `H`, `FF`, `embed_scale`, `n_heads`, `kv_heads`, `global_kv_heads` and `layer_types` per model (`16/8/1` on 12B, `16/8/2` on 26B-A4B, `32/16/4` on 31B). Global layers share `k_proj` with values before normalization and apply proportional RoPE (`partial_rotary_factor = 0.25`, `theta = 1e6`). Sliding KV rings hold `1,024 + chunk - 1` rows; only sliding layers attend bidirectionally within an image or video frame.
+- **Shared text backbone ([`src/gemma4.c`](../src/gemma4.c), [`src/gemma4.metal`](../src/gemma4.metal)):** Dispatched from [`src/adapter.c`](../src/adapter.c) as architecture `"gemma4"`. Shares packed matrix helpers ([`src/qwen35_ops.metal`](../src/qwen35_ops.metal), [`src/affine_rows.metal`](../src/affine_rows.metal), [`src/staged.metal`](../src/staged.metal)). Parameterizes `H`, `FF`, `embed_scale`, `n_heads`, `kv_heads`, `global_kv_heads` and `layer_types` per model (`16/8/1` on 12B, `16/8/2` on 26B-A4B, `32/16/4` on 31B). Global layers share `k_proj` with values before normalization and apply proportional RoPE (`partial_rotary_factor = 0.25`, `theta = 1e6`). Sliding KV rings hold `1,024 + chunk - 1` rows; only sliding layers attend bidirectionally within an image or video frame.
 - **Modular media connectors:** Per-connector capability masks in [`src/vision_input.h`](../src/vision_input.h) and [`src/vision_adapter.c`](../src/vision_adapter.c) ensure `/v1/models` and [`src/gemma_media.m`](../src/gemma_media.m) advertise and accept only supported modalities per checkpoint:
   - **12B Unified ([`src/gemma_project.c`](../src/gemma_project.c)):** Direct 48 × 48 RGB patch and 640-sample audio projection (`image_input`, `audio_input`, `video_input`).
-  - **26B-A4B / 31B ViT ([`src/gemma4_vit.c`](../src/gemma4_vit.c)):** Standalone 27-layer `gemma4_vision` ViT (`H=1152`, 16 heads × `d=72`, 16 × 16 patches, 2D learned position embeddings, 2D RoPE `theta=100`, QKV RMSNorm, `scale=1` bidirectional attention, GeGLU MLP, 3 × 3 pooling × `sqrt(1152)`, `std_bias`/`std_scale`, and `embed_vision` `RMSNormNoScale` + 4-bit/BF16 linear projection) over MPS (`vision_metal.h`) and Accelerate (`image_input` only when `audio_config` is null).
+  - **26B-A4B / 31B ViT ([`src/gemma4_vit.c`](../src/gemma4_vit.c)):** Standalone 27-layer `gemma4_vision` ViT (`H=1152`, 16 heads × `d=72`, 16 × 16 patches, 2D learned position embeddings, 2D RoPE `theta=100`, QKV RMSNorm, `scale=1` bidirectional attention, GeGLU MLP, 3 × 3 pooling × `sqrt(1152)`, `std_bias`/`std_scale`, and `embed_vision` `RMSNormNoScale` + a linear projection in BF16 or any of the [weight formats](#weight-formats)) over MPS (`vision_metal.h`) and Accelerate (`image_input` only when `audio_config` is null).
 - **Tokenizer & chat ([`src/tokenizer.c`](../src/tokenizer.c), [`src/tokenizer_hf.c`](../src/tokenizer_hf.c), [`src/chat.c`](../src/chat.c), [`src/chat_gemma4.c`](../src/chat_gemma4.c)):** Matches `gemma4_unified`, `gemma4` and `gemma4_text` as `QT_FORMAT_GEMMA4` (the 26B-A4B `chat_template.jinja` is byte-for-byte identical to 12B Unified). Normalizes spaces to `▁`, applies ranked Unicode BPE merges, formats BOS/turn/thought/tool tokens, suppresses IDs 258882 and 258883 during generation, and stops on 1, 106 or 50.
 
 ## Reproducing the checks
@@ -113,7 +133,7 @@ Use the repository Python 3.15 environment with tokenizers 0.23.3 and Jinja2 3.1
 
 ```sh
 make all build/stages.metallib build/stream_cli build/stage_device.dylib
-make portable-test gemma4-config-test gemma4-park-test vision-input-test
+make portable-test gemma4-config-test gemma4-ops-test gemma4-park-test vision-input-test
 make gemma4-chat-test
 make gemma4-chat-test GEMMA4_MODEL="$HOME/models/gemma-4-26b-a4b-it-4bit"
 build/gemma4_config_test "$HOME/models/gemma-4-12B-it-4bit" "$HOME/models/gemma-4-26b-a4b-it-4bit"
@@ -129,6 +149,20 @@ quench-build gpu --consumers-paused -- python3.15 tests/gemma4_test.py "$HOME/mo
 quench-build gpu --consumers-paused -- python3.15 tests/gemma4_test.py "$HOME/models/gemma-4-12B-it-4bit" --long
 quench-build gpu --consumers-paused -- python3.15 tests/gemma4_test.py "$HOME/models/gemma-4-26b-a4b-it-4bit"
 quench-build gpu --consumers-paused -- python3.15 tests/gemma4_test.py "$HOME/models/gemma-4-26b-a4b-it-4bit" --features
+```
+
+The [other weight formats](#weight-formats) have their own checks. The kernel test covers every mix of widths. [`affine_oracle.py`](../tests/affine_oracle.py) then copies a 4-bit file into another format without changing a weight, so that one FP32 forward on the CPU can judge both engines on every copy.
+
+```sh
+make build/chat_cli build/qwen35_cli build/stream_cli
+model="$HOME/models/gemma-4-12B-it-4bit"
+python3.15 tests/affine_oracle.py widen "$model" build/12b-5bit 5bit
+# Only inside the approved maintenance procedure
+quench-build gpu --consumers-paused -- make affine-kernels-gpu-test gemma4-kernels-gpu-test
+quench-build gpu --consumers-paused -- python3.15 tests/affine_oracle.py mlx build/12b-5bit build/chat_cli build/mlx.npz
+quench-build gpu --consumers-paused -- python3.15 tests/affine_oracle.py quench build/12b-5bit build/mlx.npz build build/quench.npz
+python3.15 tests/affine_oracle.py truth "$model" build/mlx.npz build/truth.npz
+python3.15 tests/affine_oracle.py judge build/mlx.npz build/quench.npz build/truth.npz
 ```
 
 The [CPU test](../tests/gemma4_chat_test.py) matched 136 tokenizer round trips and 25 rendered prompts against the checkpoint, including Unicode, byte fallback, whitespace, prior reasoning thinking on/off, mixed media markers, function declarations and call history. It also checks channel parsing and rejection of unsupported messages. The two shards total 6,741,039,511 bytes, including headers. Their SHA-256 values in shard order are `0d58feed0c98a69c07317b4481aeae5ab2785f12a496ea96ab24c4842808de78` and `5b00a1bcb596ce6e827b4cdea6ecf2a0f35bb01306eb87c1ea4b3bcde36c7755`.
@@ -194,7 +228,7 @@ text += "Give the value of record 000113."
 
 ### Fused dense prefill
 
-Every step of 16 or more rows runs the dense FFN's gate and up projections and GeGLU in one `affine_staged_q4_glu_dual32_geglu` dispatch. This is the expert kernel above in non-grouped mode (`p[4] = 0`), tiled 64 rows by 32 channels. It reads activation rows through an identity row map. The fused steps leave the `up` buffer unused, so the map lives there and scratch does not change. Steps under 16 rows keep `q35_matrix_linear` and the separate `gemma_geglu`. Each projection adds its 16-input slices in the same order as `affine_staged_q4` and rounds to BF16 before `gemma_geglu_value`. `StageTest.test_gemma_dense_fused_geglu_matches_separate_geglu` checks that every BF16 output matches the three-step path, with tails at 16, 37, 80 and 257 rows. All layers take the fused path or none do, because the unfused path writes the buffer that holds the map.
+Every step of 16 or more rows runs the dense FFN's gate and up projections and GeGLU in one dispatch, `affine_staged_q4_glu_dual32_geglu` for 4-bit weights and `affine_staged_q{gate}_q{up}_glu_dual32_geglu` for the other widths. This is the expert kernel above in non-grouped mode (`p[4] = 0`), tiled 64 rows by 32 channels. It reads activation rows through an identity row map. The fused steps leave the `up` buffer unused, so the map lives there and scratch does not change. Steps under 16 rows keep the two projections and the separate `gemma_geglu`. Each projection adds its 16-input slices in the same order as the staged kernels and rounds to BF16 before `gemma_geglu_value`. `StageTest.test_gemma_dense_fused_geglu_matches_separate_geglu` checks that every BF16 output matches the three-step path, with tails at 16, 37, 80 and 257 rows. All layers take the fused path or none do, because the unfused path writes the buffer that holds the map.
 
 On December 20, 2026 the change was checked against `68cb945` in one exclusive window on the 48 GiB M5 Max, thermal state 1, with zero swap-outs. 12B and 26B-A4B matched complete output IDs in all 12 greedy cases. The cases used the 86-ID and 3,000-ID fixtures, chunks of 2,048, 1,024 and 997, and copied drafts (`--copy-drafts 8 --copy-limit 7`). Seeded sampling matched all 16 64-ID runs. In `stream_cli`, a 2,000-ID prompt matched the baseline's last-row logits bit for bit, whole and in four split layouts, one with a 9-row step. Its 128 generated IDs matched too. Splits at 700/709/1,400 and 333/1,000/1,500/1,990 change the logits and later IDs against the whole prompt on both builds. That is existing behaviour.
 

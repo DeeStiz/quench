@@ -2,9 +2,10 @@
 // Implements the 27-layer Gemma4VisionModel (16x16 patches, 2D learned position
 // embeddings, 2D RoPE theta=100, QKV RMSNorm, scale=1 bidirectional attention,
 // GeGLU MLP, 3x3 average pooling * sqrt(H), std_bias/std_scale, and
-// embed_vision RMSNormNoScale + affine Q4/BF16 linear projection).
+// embed_vision RMSNormNoScale + linear projection, affine or BF16).
 // Shares MPS linear execution (vision_metal.h) and Accelerate vDSP/BLAS.
 #define ACCELERATE_NEW_LAPACK
+#include "affine_load.h"
 #include "vision_input.h"
 #include "vision_metal.h"
 #include "vision_tower.h"
@@ -27,69 +28,8 @@ enum {
 
 static int load_embed_proj(qv_tower *ctx, uint32_t in, uint32_t out,
                            float *dst) {
-  const char *wname = "embed_vision.embedding_projection.weight";
-  const qd_tensor *wt = qv_tower_find(ctx->ck, wname);
-  if (!wt) {
-    snprintf(ctx->error, ctx->error_size, "missing %s", wname);
-    return -1;
-  }
-  if (wt->dtype == QD_TYPE_BF16)
-    return qv_tower_load(ctx, wname, 2, out, in, 0, dst);
-
-  // MLX affine 4-bit, group 64
-  const qd_tensor *st =
-      qv_tower_find(ctx->ck, "embed_vision.embedding_projection.scales");
-  const qd_tensor *bt =
-      qv_tower_find(ctx->ck, "embed_vision.embedding_projection.biases");
-  uint32_t packed = in / 8u, groups = in / 64u;
-  if (wt->dtype != QD_TYPE_U32 || wt->rank != 2 || wt->rows != out ||
-      wt->columns != packed || wt->bytes != (size_t)out * packed * 4u || !st ||
-      st->dtype != QD_TYPE_BF16 || st->rank != 2 || st->rows != out ||
-      st->columns != groups || st->bytes != (size_t)out * groups * 2u || !bt ||
-      bt->dtype != QD_TYPE_BF16 || bt->rank != 2 || bt->rows != out ||
-      bt->columns != groups || bt->bytes != (size_t)out * groups * 2u) {
-    snprintf(ctx->error, ctx->error_size,
-             "incompatible embed_vision.embedding_projection layout");
-    return -1;
-  }
-  if (!dst)
-    return 0;
-
-  uint32_t *wraw = malloc(wt->bytes);
-  uint16_t *sraw = malloc(st->bytes);
-  uint16_t *braw = malloc(bt->bytes);
-  int ok = wraw && sraw && braw;
-  if (ok) {
-    const qd_tensor *ts[3] = {wt, st, bt};
-    void *ps[3] = {wraw, sraw, braw};
-    for (int k = 0; ok && k < 3; ++k) {
-      int fd = openat(qd_checkpoint_directory(ctx->ck),
-                      qd_checkpoint_shard(ctx->ck, ts[k]->shard), O_RDONLY);
-      if (fd < 0)
-        ok = 0;
-      else {
-        ok = pread(fd, ps[k], ts[k]->bytes, (off_t)ts[k]->offset) ==
-             (ssize_t)ts[k]->bytes;
-        close(fd);
-      }
-    }
-  }
-  if (ok) {
-    size_t total = (size_t)out * in;
-    for (size_t i = 0; i < total; ++i) {
-      uint32_t q = (wraw[i >> 3] >> (4u * (i & 7u))) & 15u;
-      float sc = qv_bf16_to_f32(sraw[i >> 6]);
-      float bi = qv_bf16_to_f32(braw[i >> 6]);
-      dst[i] = qv_bf16_to_f32(qv_f32_to_bf16(fmaf((float)q, sc, bi)));
-    }
-  } else {
-    snprintf(ctx->error, ctx->error_size,
-             "cannot read embed_vision.embedding_projection");
-  }
-  free(wraw);
-  free(sraw);
-  free(braw);
-  return ok ? 0 : -1;
+  return qd_affine_load(ctx->ck, "embed_vision.embedding_projection", out, in,
+                        dst, ctx->error, ctx->error_size);
 }
 
 int qv_gemma4_vit_weights(const qv_connector *c, const qd_checkpoint *ck) {

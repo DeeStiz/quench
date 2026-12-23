@@ -21,7 +21,7 @@ typedef struct {
   // Prefill expert-grouped buffers (allocated when chunk > 8)
   uint32_t pos;        // [chunk * K] U32 packed row index per slot
   uint32_t owner;      // [max_tiles] U32 expert owner per 16-row tile
-  uint32_t runs;       // [max_bound + 1] U32 run table for affine_staged_q4
+  uint32_t runs;       // [max_bound + 1] U32 run table for affine_staged_q*
   uint32_t source;     // [max_cap] U32 token row per padded expert slot
   uint32_t mid;        // [max_cap, moe_ff] BF16 expert-grouped GeGLU
   uint32_t packed_out; // [max_cap, H] BF16 expert-grouped down output
@@ -31,9 +31,6 @@ typedef struct {
 
 // Register gemma4_moe_* kernel signatures with the barrier planner (idempotent).
 int gemma4_moe_register(void);
-
-// Kernel names to precompile when warming a Gemma 4 MoE model.
-const char *const *gemma4_moe_kernels(uint32_t *count);
 
 // Allocate MoE scratch buffers on the active stage device and accumulate bytes
 // into *scratch_bytes, enforcing limit.

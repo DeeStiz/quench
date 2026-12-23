@@ -49,6 +49,7 @@ chat-utf8-test
 server-security-http-test
 bench-engine-test
 gemma4-config-test
+gemma4-ops-test
 gemma4-park-test
 gemma4-step-graph-test
 inkling2-config-test
@@ -107,6 +108,8 @@ muse-glimmer-prefix-test
 muse-glimmer-request-test
 muse-glimmer-tokenizer-test
 muse-glimmer-chat-test
+muse-glimmer-truth
+muse-glimmer-wide-truth
 verify-width-test
 manifest-lint-test
 repo-hygiene-test
@@ -120,6 +123,7 @@ dense-gqa-graph-test
 docs-tables-test
 docs-link-test
 version-test
+release-files-test
 release
 turn-state-test
 speech-split-test
@@ -130,3 +134,10 @@ options-doc-test
 shader-version-test
 older-gpu-test
 lfm3-config-test
+logit-score-test
+bench-prefill-test
+int8-prefill-test
+jinja-test
+jinja-reference-test
+chat-template-test
+chat-template-models-test

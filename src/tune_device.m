@@ -1,6 +1,8 @@
 // Native first-run calibration. Profiles contain numeric choices, never code.
 #include "adapter.h"
 #include "hardware.h"
+#include "int8_prefill.h"
+#include "program_path.h"
 #include "tuning.h"
 #import <CommonCrypto/CommonDigest.h>
 #import <Foundation/Foundation.h>
@@ -313,8 +315,8 @@ void tune_apply(tune_options options, const char *model, const char *library,
 }
 
 static NSString *sibling(NSString *file) {
-  return [NSBundle.mainBundle.executablePath.stringByDeletingLastPathComponent
-      stringByAppendingPathComponent:file];
+  char path[PATH_MAX];
+  return qd_beside_program(file.UTF8String, path, sizeof path) ? file : @(path);
 }
 
 static NSDictionary *probe(NSString *model, int chunk, NSArray *ids, int tokens,
@@ -512,6 +514,16 @@ int tune_command(int argc, char **argv) {
         @"simulated" : hw.simulated ? @YES : @NO,
         @"status" : @(qd_gpu_status_name(support.status)),
         @"summary" : @(support.summary)
+      };
+      // --prefill for the families that have the 8-bit kernels: what leaving it
+      // out means, and what auto picks here and why.
+      char why[160];
+      int unset = qd_int8_prefill(QD_PREFILL_DEFAULT, &hw, NULL, 0);
+      int chosen = qd_int8_prefill(QD_PREFILL_AUTO, &hw, why, sizeof why);
+      report[@"prefill"] = @{
+        @"default" : unset ? @"int8" : @"bf16",
+        @"auto" : chosen ? @"int8" : @"bf16",
+        @"auto_reason" : @(why)
       };
       printJSON(report, stdout);
       return 0;

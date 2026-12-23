@@ -47,7 +47,8 @@ DEPFLAGS = -MMD -MP -MF $@.d -MT $@
 OBJ := build/obj
 TOKENIZER_SOURCES := src/model_family.c src/tokenizer.c src/tokenizer_hf.c src/tokenizer_tekken.c
 TOKENIZER := $(addprefix $(OBJ)/,$(addsuffix .o,$(basename $(TOKENIZER_SOURCES))))
-CHAT_SOURCES := src/chat.c src/chat_qwen4.c src/chat_inkling2.c src/chat_nemotron_h.c src/chat_qwen35.c src/chat_gemma4.c src/chat_mistral5.c src/chat_muse_glimmer.c src/chat_lfm3.c
+CHAT_SOURCES := src/chat.c src/chat_qwen4.c src/chat_inkling2.c src/chat_nemotron_h.c src/chat_qwen35.c src/chat_gemma4.c src/chat_mistral5.c src/chat_muse_glimmer.c src/chat_lfm3.c \
+  src/chat_template.c src/jinja_parse.c src/jinja_value.c src/jinja_render.c src/jinja_builtins.c
 CHAT := $(addprefix $(OBJ)/,$(addsuffix .o,$(basename $(CHAT_SOURCES)))) $(TOKENIZER)
 CHECKPOINT := $(OBJ)/src/checkpoint.o
 # build/quench check: the memory planner (pure C) and a hardware probe that
@@ -63,7 +64,7 @@ PLAN_SOURCES := src/check.c src/model_plan.c src/plan_qwen4.c src/plan_inkling2.
   src/nemochonk_gdp.c src/nemochonk_attn.c src/nemochonk_moe.c \
   src/affine_format.c \
   src/muse_glimmer_config.c src/muse_glimmer_graph.c src/muse_glimmer_draft.c src/plan_muse_glimmer.c \
-  src/lfm3_config.c src/lfm3_graph.c src/lfm3_draft.c src/plan_lfm3.c
+  src/lfm3_config.c src/lfm3_graph.c src/lfm3_draft.c src/plan_lfm3.c src/int8_prefill.c
 PLAN := $(addprefix $(OBJ)/,$(addsuffix .o,$(basename $(PLAN_SOURCES))))
 ifeq ($(shell uname -s),Darwin)
 PLAN += $(OBJ)/src/hardware_apple.o

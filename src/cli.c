@@ -5,8 +5,10 @@
 
 #include "bench.h"
 #include "hardware.h"
+#include "int8_prefill.h"
 #include "model_family.h"
 #include "model_plan.h"
+#include "program_path.h"
 #include "provider_policy.h"
 
 #include <arpa/inet.h>
@@ -25,9 +27,6 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
-#ifdef __APPLE__
-#include <mach-o/dyld.h>
-#endif
 
 enum { DEFAULT_PORT = 8090, MIN_CONTEXT = 4096, MAX_FOUND = 256 };
 
@@ -395,24 +394,6 @@ static int list_main(int argc, char **argv) {
 
 // ---- Starting the server ----
 
-int cli_beside(const char *name, char *out, size_t size) {
-#ifdef __APPLE__
-  uint32_t n = (uint32_t)size;
-  if (_NSGetExecutablePath(out, &n))
-    return -1;
-#else
-  ssize_t n = readlink("/proc/self/exe", out, size - 1);
-  if (n <= 0)
-    return -1;
-  out[n] = 0;
-#endif
-  char *slash = strrchr(out, '/');
-  if (!slash || (size_t)(slash + 1 - out) + strlen(name) + 1 > size)
-    return -1;
-  memcpy(slash + 1, name, strlen(name) + 1);
-  return 0;
-}
-
 // Prints what was chosen and appends it to args. Returns the new count.
 static int add_settings(const settings *s, const char **args, int n, char *capacity, size_t size) {
   if (s->draft[0]) {
@@ -485,11 +466,16 @@ static int serve_main(int argc, char **argv) {
         given.chunk = (uint32_t)strtoul(v, NULL, 10);
       else if (!strcmp(argv[i], "--kv-cache"))
         given.kv_nvfp4 = !strcmp(v, "nvfp4");
+      else if (!strcmp(argv[i], "--prefill")) {
+        qd_prefill prefill;
+        if (!qd_prefill_parse(v, &prefill)) // the server reports a bad value
+          given.prefill = prefill;
+      }
     }
   int status = choose(dir, given, want_draft, &s);
   if (status)
     return status;
-  if (cli_beside("quench-server", server, sizeof server)) {
+  if (qd_beside_program("quench-server", server, sizeof server)) {
     fputs("cannot locate quench-server\n", stderr);
     return 1;
   }
@@ -682,7 +668,7 @@ static int start_server(const char *dir, const settings *s) {
   int probe = socket(AF_INET, SOCK_STREAM, 0);
   if (probe < 0 || bind(probe, (struct sockaddr *)&a, sizeof a) ||
       getsockname(probe, (struct sockaddr *)&a, &size) ||
-      cli_beside("quench-server", server, sizeof server)) {
+      qd_beside_program("quench-server", server, sizeof server)) {
     fputs("cannot start quench-server\n", stderr);
     if (probe >= 0)
       close(probe);

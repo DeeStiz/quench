@@ -7,7 +7,7 @@ MUSE_GLIMMER_MODEL ?= $(HOME)/models/Muse-Glimmer-1.5-30B-INT4
 
 build/muse_glimmer_config_test: $(OBJ)/tests/muse_glimmer_config_test.o \
     $(OBJ)/src/muse_glimmer_config.o $(OBJ)/src/muse_glimmer_draft.o $(OBJ)/src/muse_glimmer_graph.o \
-    $(OBJ)/src/affine_format.o \
+    $(OBJ)/src/affine_format.o $(OBJ)/src/int8_prefill.o $(OBJ)/src/hardware_common.o \
     $(OBJ)/src/scratch_pool.o $(OBJ)/src/decode_graph.o $(OBJ)/src/checkpoint.o Makefile | build
 	$(CC) $(LDFLAGS) $(filter-out Makefile,$^) $(JSON_LIBS) -lm -o $@
 
@@ -46,7 +46,7 @@ build/muse_glimmer_request_test: $(OBJ)/tests/muse_glimmer_request_test.o $(OBJ)
     $(OBJ)/src/muse_glimmer_draft.o $(OBJ)/src/muse_glimmer_graph.o $(OBJ)/src/muse_glimmer_park.o \
     $(OBJ)/src/muse_glimmer_prefix.o $(OBJ)/src/park_store.o $(OBJ)/src/scratch_pool.o $(OBJ)/src/decode_graph.o \
     $(OBJ)/src/checkpoint.o $(OBJ)/src/dflash.o $(OBJ)/src/logit_sampler.o $(OBJ)/src/turn_state.o \
-    $(OBJ)/src/affine_format.o
+    $(OBJ)/src/affine_format.o $(OBJ)/src/int8_prefill.o $(OBJ)/src/hardware_common.o
 	$(CC) $(LDFLAGS) $(DEAD_STRIP_LDFLAGS) $^ $(JSON_LIBS) -lm -o $@
 portable-test: muse-glimmer-request-test
 
@@ -63,6 +63,19 @@ muse-glimmer-truth:
 muse-glimmer-oracle-test: build/qwen35_cli build/stream_cli build/stages.metallib
 	$(AFFINE_PYTHON) tests/muse_glimmer_oracle.py run "$(MUSE_GLIMMER_MLX)" "$(MUSE_GLIMMER_SAVED)-mlx.npz" "$(MUSE_GLIMMER_SAVED)-quench.npz" build "$(MUSE_GLIMMER_DRAFT)"
 	$(AFFINE_PYTHON) tests/muse_glimmer_oracle.py compare "$(MUSE_GLIMMER_SAVED)-mlx.npz" "$(MUSE_GLIMMER_SAVED)-fp32.npz" "$(MUSE_GLIMMER_SAVED)-quench.npz"
+
+# Wide draft blocks and plain decoding of a packed INT4 file, both scored with
+# FP32, over the IDs mlx-lm made from the MLX file. stream_wide_cli gives every
+# block its full width. The truth goal needs only the CPU, the test a GPU window.
+.PHONY: muse-glimmer-wide-truth muse-glimmer-wide-test
+build/stream_wide_cli: $$(filter-out $(OBJ)/src/muse_glimmer.o,$$(ENGINE_OBJECTS)) \
+    $(OBJ)/tests/muse_glimmer_wide.o $(OBJ)/tests/stream_cli.o
+	$(CC) $(LDFLAGS) -fobjc-arc $^ $(APPLE_LIBS) $(JSON_LIBS) -o $@
+muse-glimmer-wide-truth:
+	$(AFFINE_PYTHON) tests/muse_glimmer_oracle.py truth "$(MUSE_GLIMMER_MODEL)" "$(MUSE_GLIMMER_SAVED)-mlx.npz" build/glimmer-wide-fp32.npz
+muse-glimmer-wide-test: build/stream_wide_cli build/stages.metallib
+	$(AFFINE_PYTHON) tests/muse_glimmer_oracle.py wide "$(MUSE_GLIMMER_MODEL)" "$(MUSE_GLIMMER_SAVED)-mlx.npz" build/glimmer-wide.npz build "$(MUSE_GLIMMER_DRAFT)"
+	$(AFFINE_PYTHON) tests/muse_glimmer_oracle.py judge build/glimmer-wide-fp32.npz build/glimmer-wide.npz
 
 .PHONY: muse-glimmer-compare-test
 muse-glimmer-compare-test:

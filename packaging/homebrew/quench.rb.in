@@ -1,0 +1,40 @@
+class QuenchMacOSRequirement < Requirement
+  fatal true
+  satisfy(build_env: false) { OS.mac? && MacOS.full_version >= "26.2" }
+
+  def message
+    "Quench needs macOS 26.2 or later."
+  end
+end
+
+class Quench < Formula
+  desc "Run language models on Apple silicon and serve them to your apps"
+  homepage "https://github.com/DeeStiz/quench"
+  url "https://github.com/DeeStiz/quench/releases/download/v@VERSION@/quench-v@VERSION@-macos-arm64.tar.gz"
+  sha256 "@SHA256@"
+  license "Apache-2.0"
+
+  depends_on arch: :arm64
+  depends_on macos: :tahoe
+  depends_on QuenchMacOSRequirement
+
+  def install
+    # The programs look for stages.metallib and each other in their own folder.
+    libexec.install Dir["*"]
+    bin.install_symlink Dir[libexec/"quench*"]
+  end
+
+  def caveats
+    <<~TEXT
+      Download a model with hf (brew install hf), then ask it something:
+        hf download mlx-community/Qwen3.5-4B-4bit --local-dir ~/.quench/models/Qwen3.5-4B-4bit
+        quench run Qwen3.5-4B-4bit "Why is the sky blue?"
+    TEXT
+  end
+
+  test do
+    assert_match version.to_s, shell_output("#{bin}/quench --version")
+    ENV["QUENCH_MODELS"] = testpath
+    assert_match "No chat models", shell_output("#{bin}/quench list")
+  end
+end

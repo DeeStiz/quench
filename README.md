@@ -2,35 +2,36 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/quench-logo-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/quench-logo-light.svg">
-    <img alt="Quench — C23 · Metal 4" src="docs/assets/quench-logo-light.svg" width="380">
+    <img alt="Quench" src="docs/assets/quench-logo-light.svg" width="380">
   </picture>
 </p>
 
-**Native C23 and Metal 4 inference engine for Apple Silicon.**
+Quench runs open language models on your Mac: Qwen, Gemma, Nemotron, LFM and [others](#supported-models-and-lanes). Ask a question in the terminal, or start a server for the apps you already use, with the OpenAI or Anthropic API. Quench itself is a 3 MB download and needs neither Python nor Xcode.
 
-[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-2f81f7.svg?style=flat-square)](LICENSE)
-[![Platform: Apple Silicon](https://img.shields.io/badge/Apple_Silicon-macOS_26.2+-111111.svg?style=flat-square)](docs/hardware.md)
-[![Stack: C23 · Metal 4 · ObjC](https://img.shields.io/badge/Stack-C23_%C2%B7_Metal_4_%C2%B7_ObjC-555555.svg?style=flat-square)](docs/runtime.md#modular-architecture)
+On an M5 Max with 48 GB, Qwen3.5 4B writes [175 tokens per second](docs/experiments.md#december-22-2026-qwen35-decode-kernels) and Gemma 4 26B writes [98](docs/experiments.md#december-22-2026-seven-models-on-one-4096-token-prompt), both after a 4,096-token prompt.
 
-Quench runs local LLMs and multimodal lanes directly on Apple Silicon. Pure **C23** drives inference, memory planning, tokenization, and HTTP serving; **Metal 4** executes the GPU kernels; **Objective-C** bridges Apple frameworks. Python is strictly limited to tests, reference oracles, and offline tooling.
+<p>
+  <img alt="A terminal. quench list shows five models with their size and whether each fits this Mac. quench run then asks Qwen3.5 4B why the sky is blue, and it explains Rayleigh scattering with a numbered list: 266 tokens at 181 per second." src="docs/assets/quench-run.svg" width="779">
+</p>
 
-[Quickstart](#quickstart) · [Performance](#measured-performance) · [Entry points](#entry-points) · [Supported models](#supported-models-and-lanes) · [Repository layout](#repository-layout) · [For agents](#for-agents-and-contributors) · [Current status](docs/current-status.md) · [Docs index](docs/README.md) · [Contributing](CONTRIBUTING.md)
+Qwen3.5 4B on the same Mac, shown at real speed and including the time to load the model.
+[Quickstart](#quickstart) · [Models to try](#models-to-try) · [Speed](#measured-performance) · [Supported models](#supported-models-and-lanes) · [Connect an app](docs/server.md#pointing-a-client-at-it) · [Docs](docs/README.md) · [Contributing](CONTRIBUTING.md)
 
 ---
 
 ## Quickstart
 
-You need an Apple silicon Mac with macOS 26.2 or later and Xcode. Quench is tested on an M5. M1 to M4 should work but are [unverified](docs/hardware.md). If you have one, [a 15-minute test](docs/testing-other-macs.md) would tell us.
+You need an Apple silicon Mac with macOS 26.2 or later. Quench is tested on an M5 Max with macOS 27. M1 to M4 and macOS 26 should work but are [unverified](docs/hardware.md). If you have one, [a 15-minute test](docs/testing-other-macs.md) would tell us.
 
-**1. Build it.** If the Metal compiler is missing, run `xcodebuild -downloadComponent MetalToolchain` first.
+**1. Install it** with [Homebrew](https://brew.sh), together with `hf`, which downloads models from Hugging Face. Homebrew asks once whether you trust a formula from outside its own collection.
 
 ```sh
-brew install pkgconf jansson hf
-git clone https://github.com/DeeStiz/quench.git && cd quench
-make all build/stages.metallib
+brew install deestiz/tap/quench hf
 ```
 
-**2. Download a model.** This one is 3 GB and suits most Macs.
+Without Homebrew, [download the archive](https://github.com/DeeStiz/quench/releases/latest) and add its folder to your `PATH`, or [build it from source](#build-from-source). Then install [`hf`](https://huggingface.co/docs/huggingface_hub/guides/cli) too.
+
+**2. Download a model.** This one is 3 GB. By Quench's own estimate, it fits a Mac with 8 GB of memory.
 
 ```sh
 hf download mlx-community/Qwen3.5-4B-4bit --local-dir ~/.quench/models/Qwen3.5-4B-4bit
@@ -39,32 +40,52 @@ hf download mlx-community/Qwen3.5-4B-4bit --local-dir ~/.quench/models/Qwen3.5-4
 **3. Ask it something.** Leave out the question to chat.
 
 ```sh
-build/quench run Qwen3.5-4B-4bit "Why is the sky blue?"
+quench run Qwen3.5-4B-4bit "Why is the sky blue?"
 ```
 
-**4. Connect your apps.** Start the server, then point any OpenAI-compatible app at `http://127.0.0.1:8090/v1` with the model name `Qwen3.5-4B-4bit`. Anthropic-compatible apps [work too](docs/server-api.md).
+**4. Connect your apps.** Start the server and leave it running.
 
 ```sh
-build/quench serve Qwen3.5-4B-4bit
+quench serve Qwen3.5-4B-4bit
 ```
 
-`build/quench list` shows your models and whether each fits your Mac. The [command guide](docs/commands.md) covers the rest.
+Then point any app for the OpenAI API at `http://127.0.0.1:8090/v1`, with the model name `Qwen3.5-4B-4bit`. Apps for the [Anthropic API](docs/server-api.md) use `http://127.0.0.1:8090`. An app that runs in a web page, or reaches your Mac by another name, must [be allowed first](docs/server.md#who-can-use-the-server).
 
-**A larger model.** Qwen4 35B with a draft model is the main setup measured below, on a Mac with 48 GB. `run` and `serve` find the draft on their own. The model is a 35 GB download, and its publisher asks you to accept terms on [its page](https://huggingface.co/TokenAI-zer/Qwen4-35B-A3B-abliterated-oQ4-mtp) and sign in with `hf auth login`. It is an "abliterated" variant, meaning its refusals were removed.
+`quench list` shows your models and whether each fits your Mac. The [command guide](docs/commands.md) covers the rest. Other guides assume a build from source and write `build/quench-server`: leave out `build/`.
+
+## Models to try
+
+| Mac memory | Model | Download | Tokens per second | Measured with |
+| --- | --- | ---: | ---: | --- |
+| 8 GB or more | [LFM3-VL 2B](https://huggingface.co/LiquidAI/LFM3-VL-2B-MLX-4bit) | 1.6 GB | [261](docs/lfm3.md#speed) | 16 mixed prompts, no repetition penalty |
+| 8 GB or more | [Qwen3.5 4B](https://huggingface.co/mlx-community/Qwen3.5-4B-4bit) | 3.1 GB | [175](docs/experiments.md#december-22-2026-qwen35-decode-kernels) | a 4,096-token prompt |
+| 16 GB or more | [Gemma 4 12B](https://huggingface.co/mlx-community/gemma-4-12B-it-4bit) | 6.8 GB | [39](docs/experiments.md#december-22-2026-seven-models-on-one-4096-token-prompt) | the same prompt |
+| 32 GB or more | [Gemma 4 26B-A4B](https://huggingface.co/mlx-community/gemma-4-26b-a4b-it-4bit) | 15.4 GB | [98](docs/experiments.md#december-22-2026-seven-models-on-one-4096-token-prompt) | the same prompt |
+| 36 GB or more | [Qwen4 35B-A3B](https://huggingface.co/TokenAI-zer/Qwen4-35B-A3B-abliterated-oQ4-mtp) and its [draft model](https://huggingface.co/audreyt/Qwen4-35B-A3B-DFlash2-r12) | 36.4 GB | [152](docs/experiments.md#december-21-2026-qwen4-dflash2-draft-models) | two chats at temperature 0.6 |
+
+The memory column is Quench's own estimate, with room for a 65,536-token conversation. The speeds are from an M5 Max with 48 GB, with 4-bit weights, and each links to its test. In the tests of the middle three, which share a prompt, mlx-lm wrote 157, 49 and 74 tokens per second.
+
+To download another model, put its full Hugging Face name after `hf download` and the part after the slash in the folder name, as in step 2. GGUF files do not work. Quench also runs Qwen3.8 27B, Nemotron 3.5, Inkling-2 Mini and Muse Glimmer 1.5, and Mistral 5 NemoChonk after [a conversion](docs/nemochonk.md#converted-checkpoint).
+
+**Qwen4** reaches that speed with a draft model, a small one that proposes tokens for the large one to check. `run` and `serve` find it on their own. About 13 GB of the download stays on disk and is read as needed. The publisher asks you to accept terms on the model's page and to sign in with `hf auth login`. The model is an "abliterated" variant, meaning its refusals were removed.
 
 ```sh
 hf download TokenAI-zer/Qwen4-35B-A3B-abliterated-oQ4-mtp --local-dir ~/.quench/models/Qwen4-35B-A3B-abliterated-oQ4-mtp
 hf download audreyt/Qwen4-35B-A3B-DFlash2-r12 --local-dir ~/.quench/models/Qwen4-35B-A3B-DFlash2-r12
-build/quench serve Qwen4-35B-A3B-abliterated-oQ4-mtp
+quench serve Qwen4-35B-A3B-abliterated-oQ4-mtp
 ```
 
----
+## What else it does
 
-## Highlights
+- **Pictures, audio and video.** The server takes pictures for Qwen4, Qwen3.5, Gemma 4 and LFM3, and [audio and video](docs/google-models.md#media-inputs) for Gemma 4 12B.
+- **Tools.** Coding agents that speak the OpenAI or Anthropic API can use it. There are setups for [OpenCode](docs/server.md#pointing-a-client-at-it) and [Xcode](docs/server.md#xcode).
+- **Long prompts.** The server remembers what it has read. On a cool M5 Max, Qwen4 began to answer a 65,532-token prompt after 11.5 seconds, and after 0.12 seconds when the [same prompt came again](docs/archive/engine-audit.md#final-build). It can also [keep prompts on disk](docs/server.md#keep-the-prompt-cache-across-restarts) for the next start.
+- **Copied drafts.** When a reply repeats part of the prompt, Quench proposes the next words from it, as Splash and llama.cpp can too. In a test that [renamed a variable in a file](docs/experiments.md#december-22-2026-seven-models-on-one-4096-token-prompt), that took Gemma 4 26B from 98 to 248 tokens per second. Gemma 4 12B and Qwen3.8 27B gained too. Qwen3.5 4B and two Nemotron models did not.
+- **Memory check.** `quench check MODEL` says whether a downloaded model fits and how long a conversation can get, without loading it. Add `--memory-gib 16` to ask about [another Mac](docs/memory-planning.md).
+- **Speed test.** `quench bench MODEL` [measures a model on your Mac](docs/commands.md#measure-a-model), checks its output and prints a report.
+- **Speech, images, video and embeddings** need a [build from source](#build-from-source). See the guides for [speech](docs/speech.md), [images](docs/image.md), [video](docs/media.md) and [embeddings](docs/server-lanes.md#local-text-embeddings) (macOS 27 only).
 
-- **Native LLM adapters** for [these model families](#llm-chat-adapters), behind one OpenAI- and Anthropic-compatible server (`build/quench-server`) and a fixed-token CLI (`build/quench-generate`).
-- **Multi-lane multimodal serving** with dynamic `.dylib` lanes so `quench-server` stays decoupled from MLX, ONNX Runtime, and LiteRT-LM: **FLUX.2 Klein 4B** images (up to 2K + edits), **LTX-2.5** audio-video and I2V, **Supertonic 2** and **Qwen3-ASR 0.6B** on CPU/ONNX, **Qwen3-TTS** Metal voice cloning, **Nemotron Decision** (`/v1/systemone`), and **EmbeddingGemma 2** (`/v1/embeddings` via Core AI).
-- **Preflight memory planning** (`build/quench check MODEL`) inspects checkpoint headers without loading weights and reports hardware verdicts, planned GPU memory, and maximum fitting context.
+Quench is written in C23, Metal 4 and Objective-C.
 
 ---
 
@@ -80,6 +101,7 @@ Tokens per second after the first token, and time to the first token, on a 48 Gi
 
 | Model | Workload | Plain | Drafted | First token | Measured |
 | --- | --- | --- | --- | --- | --- |
+| **Qwen4 35B-A3B oQ4** (r12 DFlash2 draft, bulk copies, BF16 KV) | Coding: write a module / edit a file / find a bug / write a test | — | 277 / 734 / 185 / 179 | 0.14 / 0.83 / 3.50 / 0.12 s | [Dec 22, 2026](docs/experiments.md#december-22-2026-coding-requests-on-qwen4-and-muse-glimmer), [`73c682a`](https://github.com/DeeStiz/quench/commit/73c682adfb0ae517b880ec4fb73475c9cd7e0b54) |
 | **Qwen4 35B-A3B oQ4** (r12 DFlash2 draft and copied drafts, BF16 KV) | Server: tool calls / 7,271-token coding session / code / chat | — | 327 / 205 / 217 / 164 | — | [Dec 21, 2026](docs/experiments.md#december-21-2026-qwen4-dflash2-draft-models), [`17ec56b`](https://github.com/DeeStiz/quench/commit/17ec56bea3450d694df618db77ebbb3c0115c12b) |
 | **Qwen4 35B-A3B oQ4** (built-in MTP head and copied drafts, BF16 KV) | 256 tokens of code / reasoning / repeated text | 131.4 / 131.2 / 124.6 | 222.6 / 247.8 / 481.7 | — | [Dec 13, 2026](docs/archive/engine-audit.md#draft-methods), [`869eb2d`](https://github.com/DeeStiz/quench/commit/869eb2d3833363b590be02009db26d7f5e68aed7) |
 | **Qwen4 35B-A3B oQ4** (DFlash2 draft, BF16 KV) | Tool call after a 65,532-token prompt | — | — | 11.46 s, repeated 122.5 ms | [Dec 14, 2026](docs/archive/engine-audit.md#final-build), [`6378426`](https://github.com/DeeStiz/quench/commit/6378426b520c122c7a40f901d7d61e66930db522) |
@@ -93,6 +115,7 @@ Tokens per second after the first token, and time to the first token, on a 48 Gi
 | **Mistral 5 NemoChonk 95B-A7B** (KS-33mg, BF16 KV) | 2,048-token prompt | 76.96 | — | — | [Dec 18, 2026](docs/nemochonk.md#sparse-attention-on-the-m5-max), [`2fe407d`](https://github.com/DeeStiz/quench/commit/2fe407dc73edc27378bdca7421a9650452adac26) |
 | **Muse Glimmer 1.5 30B** (INT4, BF16 KV) | Rename a variable in a file, 4,096-token prompt | 23.4 | — | 7.52 s | [Dec 22, 2026](docs/experiments.md#december-22-2026-seven-models-on-one-4096-token-prompt), [`9b0ba5f`](https://github.com/DeeStiz/quench/commit/9b0ba5f8d1e86e49015156e002cef7419f06fee0) |
 | **Muse Glimmer 1.5 30B** (INT4, DFlash-2 draft, BF16 KV) | Recorded replies: essay / file rewrite / tool call | — | 40.2 / 98.6 / 143.3 | — | [Dec 22, 2026](docs/experiments.md#december-22-2026-wider-verification-for-muse-glimmer), [`da2c9cb`](https://github.com/DeeStiz/quench/commit/da2c9cb3fd56e650d3a99117b0561d43312543e7) |
+| **Muse Glimmer 1.5 30B** (INT4, DFlash-2 draft, BF16 KV) | Coding: write a module / edit a file / find a bug / write a test | — | 159 / 193 / 85 / 90 | 0.19 / 2.64 / 18.57 / 0.45 s | [Dec 22, 2026](docs/experiments.md#december-22-2026-coding-requests-on-qwen4-and-muse-glimmer), [`73c682a`](https://github.com/DeeStiz/quench/commit/73c682adfb0ae517b880ec4fb73475c9cd7e0b54) |
 | **LFM3-VL 2B** (4-bit, DFlash2 draft, no repetition penalty) | 16 prompts, up to 200 new tokens each | 261–266 | 296–331 | — | [Dec 22, 2026](docs/lfm3.md#speed), [`da2c9cb`](https://github.com/DeeStiz/quench/commit/da2c9cb3fd56e650d3a99117b0561d43312543e7) |
 | **LFM3-VL 2B** (BF16, DFlash2 draft, no repetition penalty) | 16 prompts, up to 200 new tokens each | 127 | 197 | — | [Dec 22, 2026](docs/lfm3.md#speed), [`da2c9cb`](https://github.com/DeeStiz/quench/commit/da2c9cb3fd56e650d3a99117b0561d43312543e7) |
 
@@ -118,32 +141,39 @@ On a 48 GiB M5 Max:
 
 ## Build and run
 
+### Build from source
+
+You need Xcode. If its Metal compiler is missing, run `xcodebuild -downloadComponent MetalToolchain` first.
+
+```sh
+brew install pkgconf jansson
+git clone https://github.com/DeeStiz/quench.git && cd quench
+make all build/stages.metallib
+```
+
+The programs are in `build/`, so type `build/quench` where the steps above say `quench`. The portable tests also need Python 3.15 and NumPy, or Python 3 and NumPy on Linux. Speech, images, video and embeddings have their own build steps in [their guides](docs/README.md).
+
 ### Hardware and prerequisites
 
 | Mac | Metal 4 engine status | Notes |
 | --- | --- | --- |
-| **M5** | Supported | Verified and measured on a 48 GiB M5 Max (macOS 26.2+). |
+| **M5** | Supported | Verified and measured on a 48 GiB M5 Max with macOS 27. |
 | **M1 – M4** | Expected to work, unverified | Apple documents all required Metal features from M1; untested here. |
 | **M6+** | Expected to work, unverified | Accepted on capability checks; untested here. |
 | **Intel** | Not supported | Requires Apple Silicon GPU with Metal 4. |
 
 > [!NOTE]
-> Model weights do not ship with Quench and keep their publishers' licenses. Run `build/quench check MODEL` to check hardware compatibility and memory fit on your Mac ([hardware details](docs/hardware.md)). Optional MLX, ONNX, and Core AI media lanes have their own dependencies in their respective guides.
-
-**Dependencies (macOS):** Apple Clang (`-std=c23`), Metal 4 compiler, Make, `pkg-config`, and Jansson (`brew install pkgconf jansson`). Portable tests also use Python 3.15 + NumPy (or Python 3 + NumPy on Linux).
+> Model weights do not ship with Quench and keep their publishers' licenses. Run `build/quench check MODEL` to check hardware compatibility and memory fit on your Mac ([hardware details](docs/hardware.md)).
 
 ### Check a build and a checkpoint
 
 ```sh
-# 1. Build executables and the Metal 4.0 shader library
-make all build/stages.metallib
-
-# 2. Check and inspect a local checkpoint directory (headers only, no GPU)
-MODEL="$HOME/.quench/models/Qwen4-35B-A3B-abliterated-oQ4-mtp"
+# Check and inspect a local checkpoint directory (headers only, no GPU)
+MODEL="$HOME/.quench/models/Qwen3.5-4B-4bit"
 build/quench check "$MODEL"
 build/quench inspect "$MODEL"
 
-# 3. Run the model-free portable test suite
+# Run the model-free portable test suite
 make portable-test
 ```
 
@@ -233,7 +263,7 @@ See [supported models](docs/runtime.md#running-a-model) for the canonical compat
 | **Inkling-2** | Inkling-2 Mini; text; DSpark or copied drafts; BF16 or NVFP4 KV | [runtime.md](docs/runtime.md#running-a-model) |
 | **Nemotron-H** | Lightning and Cascade-3 30B-A3B; text; copied drafts; BF16 or NVFP4 KV | [runtime.md](docs/runtime.md#running-a-model) |
 | **Qwen3.5** | Plain 0.8B and 4B, Qwen3.8 27B, [Sandflow Dust 9B](docs/server-api.md#sandflow-dust-9b) and [Sabi-Noema 1.5 LoopRes](docs/sabi.md); text and images; copied drafts; BF16 or NVFP4 KV | [server-api.md](docs/server-api.md#qwen35-text-chat) |
-| **Gemma 4** | 12B Unified, 26B-A4B MoE and 31B Dense (31B kernels tested only); text, images, audio and video (audio and video on 12B only); copied drafts; BF16 KV | [google-models.md](docs/google-models.md) |
+| **Gemma 4** | 12B Unified, 26B-A4B MoE and 31B Dense (31B kernels tested only), [4 to 8-bit](docs/google-models.md#weight-formats); text, images, audio and video (audio and video on 12B only); copied drafts; BF16 KV | [google-models.md](docs/google-models.md) |
 | **Mistral 5 NemoChonk** | Converted KS-33mg checkpoints; text; copied drafts; BF16 KV | [nemochonk.md](docs/nemochonk.md) |
 | **Muse Glimmer 1.5** | Native `fractional_q4` INT4 or [MLX 4 to 8-bit](docs/muse-glimmer.md#mlx-affine-checkpoints), `o200k_base` tokenizer, ATEM tools, optional [DFlash-2](docs/muse-glimmer.md#native-dflash-2) and restart checkpoints | [muse-glimmer.md](docs/muse-glimmer.md) |
 | **LFM3** | LFM3-VL 2B in BF16 or MLX 4-bit; text and images; DFlash2 or copied drafts; BF16 KV | [lfm3.md](docs/lfm3.md) |
@@ -341,9 +371,9 @@ Open work is in one list: [Next](docs/current-status.md#next). [Experiments](doc
 
 ## Naming and release
 
-Quench is named for the fast cooling step that hardens metal. Releases at `DeeStiz/quench` track recorded dependency and model provenance, reproducible benchmark fixtures with redistribution rights, and the tested combinations of checkpoint, quantization, and hardware.
+Quench is named for the fast cooling step that hardens metal.
 
-The release version lives in [`VERSION`](VERSION) (`quench --version`, `quench-generate --version`, `quench-server --version`, and `GET /health`). On Apple Silicon macOS, `make release` builds a self-contained arm64 tarball targeting macOS 26.2+ (with `libjansson.a` linked statically) and a SHA-256 checksum under `build/release/`.
+[CHANGELOG.md](CHANGELOG.md) lists what changed in each version. The number is in [`VERSION`](VERSION), and `quench --version` also prints the commit it was built from. `make release` builds the archive, its checksum, the release text and the Homebrew formula. [packaging/README.md](packaging/README.md) has the steps.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for building, testing, and submitting changes.
 

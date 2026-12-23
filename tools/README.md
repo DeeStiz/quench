@@ -4,7 +4,11 @@ Helper scripts, benchmarks, converters, and offline study harnesses. None of the
 
 ## Benchmarks & Profiling (require exclusive GPU window via `quench-build benchmark --consumers-paused`)
 - `bench_engine.py`, `bench_fairness.py` — End-to-end generation & fair A/B comparison harnesses against oMLX/MLX.
+- `coding_bench.py` — Four fixed coding requests on the chat models of a running server.
+- `mlx_lm_compare.py` — First-token time, plain and copied-draft decoding and Metal memory of one or more MLX files, against mlx-lm and other Quench builds.
 - `bench_kernels.py`, `bench_layers.py`, `bench_matvec.py`, `bench_stages.py`, `bench_prefill_chunks.py` — Microbenchmarks for individual Metal kernels, transformer layers, matvecs, and prefill chunk sizes.
+- `bench_prefill.py` — First-token time of long prompts with two `--prefill` choices, in alternating fresh processes (`make bench-prefill-test`).
+- `glimmer_replay.py`, `logit_score.py` — A recorded OpenCode session through the engine, and what a precision change did to its scores (`make logit-score-test`).
 - `reasoning_bench.py`, `reasoning_compare.py`, `eval_tasks.py` — Deterministic accuracy & reasoning task suite and graders (CPU self-test: `make reasoning-bench-test`).
 - `glimmer_compare.py` — Muse Glimmer comparison report helper (`make muse-glimmer-compare-test`).
 - `command_times.m`, `memory_probe.py`, `request_timeline.py`, `measure_tool.py`, `benchmark_history.py` — Command-buffer timing interposer, memory footprint probes, and latency timeline tools.

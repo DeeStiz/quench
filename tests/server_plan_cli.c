@@ -3,9 +3,11 @@
 // tests/server_plan_test.py; the server itself needs Metal to build.
 //
 // server_plan_cli MODEL [--name NAME] [--capacity N] [--chunk N]
-//   [--kv-cache bf16|nvfp4] [--dflash DIR] [--no-dspark] [--no-tune]
+//   [--kv-cache bf16|nvfp4] [--prefill auto|bf16|int8] [--dflash DIR]
+//   [--no-dspark] [--no-tune]
 //   [--memory-gib G] [--gpu-family N] [--resident-gib G] [--switch]
 //   [--allow-overcommit]
+#include "../src/int8_prefill.h"
 #include "../src/model_family.h"
 #include "../src/server_plan.h"
 
@@ -55,7 +57,12 @@ int main(int argc, char **argv) {
       m.chunk = (uint32_t)strtoul(v, NULL, 10), ++i;
     else if (!strcmp(a, "--kv-cache"))
       m.kv_nvfp4 = !strcmp(v, "nvfp4"), ++i;
-    else if (!strcmp(a, "--dflash"))
+    else if (!strcmp(a, "--prefill")) {
+      qd_prefill prefill;
+      if (qd_prefill_parse(v, &prefill))
+        return 2;
+      m.prefill = prefill, ++i;
+    } else if (!strcmp(a, "--dflash"))
       m.dflash_dir = v, ++i;
     else if (!strcmp(a, "--memory-gib"))
       memory_gib = strtod(v, NULL), ++i;

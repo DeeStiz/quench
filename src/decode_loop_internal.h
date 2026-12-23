@@ -187,6 +187,8 @@ variant *qd_dl_find_variant(qd_decoder *d, const qd_op *ops, uint32_t count,
 int qd_dl_replay_segments(qd_decoder *d, const uint32_t *starts,
                           uint32_t segments, uint32_t count, variant **used,
                           int skip_first_barrier);
+int qd_dl_encode(qd_decoder *d, uint32_t slot, variant *const *used,
+                 uint32_t segments);
 int qd_dl_submit_segments(qd_decoder *d, const uint32_t *starts,
                           uint32_t segments, uint32_t count,
                           int (*ready)(void *), double start,

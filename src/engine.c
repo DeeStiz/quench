@@ -9,6 +9,7 @@
 #include "checkpoint.h"
 #include "decode_graph.h"
 #include "dflash.h"
+#include "hardware.h"
 #include "ple_layout.h"
 #include "stage_device.h"
 #include "turn_state.h"
@@ -21,6 +22,24 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+// Whether wide verifications take the matrix units: from the first GPU family
+// they were measured on (src/hardware.h). QUENCH_QWEN4_VERIFY=rows keeps the
+// kernels that give every row a single row's bytes; =matrix asks for the
+// matrix units on any GPU.
+static int matrix_verify(void) {
+  const char *route = getenv("QUENCH_QWEN4_VERIFY");
+  if (route && !strcmp(route, "rows"))
+    return 0;
+  if (route && !strcmp(route, "matrix"))
+    return 1;
+  qd_hardware hw;
+  qd_gpu_support support;
+  if (qd_hardware_probe(&hw))
+    return 0;
+  qd_hardware_support(&hw, &support);
+  return support.tuned != 0;
+}
 
 static uint32_t copy_limit(const qd_engine_options *o) {
   return o->copy_limit ? o->copy_limit : QD_ENGINE_COPY_LIMIT;
@@ -204,6 +223,7 @@ static int setup(qd_engine *e, const char *directory, const char *metallib) {
     const char *parts = getenv("QUENCH_PICKED_PARTS");
     qd_model_long_attention(e->model, parts ? (uint32_t)atoi(parts) : 32, 1);
     qd_model_fast_decode(e->model, 1);
+    qd_model_matrix_verify(e->model, matrix_verify());
     if (o->kv_cache_q4)
       qd_model_quant_kv(e->model, 1);
     if (batch)

@@ -8,6 +8,7 @@
 #include "decision.h"
 #include "engine.h"
 #include "hardware.h"
+#include "int8_prefill.h"
 #include "lane_abi.h"
 #include "server_catalog.h"
 #include "server_embed.h"
@@ -44,6 +45,7 @@ typedef struct {
   int kv_cache_q4;
   double park_gib;
   int park_set;
+  qd_prefill prefill; // --prefill
 } cache_settings;
 
 typedef struct {
@@ -126,6 +128,7 @@ typedef struct {
   qe_lane embeddings;
   uint32_t active;
   char active_draft[64];
+  char active_prefill[8]; // "int8" or "bf16"; empty without an engine
   int active_dflash_cap;
   qd_engine *engine;
   uint64_t engine_gen;
@@ -180,7 +183,7 @@ json_t *lookup_non_llm(server *s, const char *id);
 void queue_status(server *s, connection *c);
 
 // CLI parsing and --plan output helpers (server_cli.c).
-enum cache_key { CACHE_KV, CACHE_CAPACITY, CACHE_PARK, CACHE_KEYS };
+enum cache_key { CACHE_KV, CACHE_CAPACITY, CACHE_PARK, CACHE_PREFILL, CACHE_KEYS };
 char *read_key(const char *path);
 int usage_exit(const char *message);
 int server_help(void); // src/server_help.c

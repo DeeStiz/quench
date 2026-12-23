@@ -29,10 +29,11 @@ Inspection of top-level `config.json` quantization blocks confirmed that recent 
 | `mlx-community/Muse-Glimmer-1.5-30B-oQ4e` | `muse_glimmer` | affine 4-bit g64 | 103 overrides (e.g., `lm_head` 6-bit, `embed_tokens`/selected `o_proj`/`down_proj` 5-bit g64 affine) |
 | `mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp` | `mistral_large5` | affine 4-bit g64 | 275 overrides (selected `o_proj`, `w1`/`w2`, indexer and routed experts 8-bit g64 affine) |
 
-Muse Glimmer [runs these files](muse-glimmer.md#mlx-affine-checkpoints) since December 22, 2026. To add them to another adapter:
+Muse Glimmer [runs these files](muse-glimmer.md#mlx-affine-checkpoints) since December 22, 2026, and [Gemma 4](google-models.md#weight-formats) does too. To add them to another adapter:
 - Keep one `qd_affine` record per matrix instead of a single `(bits, group_size)` pair. `qd_affine_parse` in [`src/affine_format.h`](../src/affine_format.h) reads `quantization.<module>`, and `qd_affine_words` and `qd_affine_groups` give the shapes to check the tensors against.
-- Take the dispatch from `qd_affine_project`. It covers 4, 5, 6 and 8 bits in groups of 64 with BF16 or F16 scales. Groups of 32 and 128 and 3-bit codes are still refused.
-- Check logits against FP32 and greedy IDs against `mlx_lm`, as [`tests/muse_glimmer_oracle.py`](../tests/muse_glimmer_oracle.py) does.
+- Take the dispatch from `qd_affine_project`. It covers 4, 5, 6 and 8 bits in groups of 64 with BF16 or F16 scales. Groups of 32 and 128 and 3-bit codes are still refused. Above eight rows its kernels round differently from the row kernels, so use `qd_affine_rows` where a row must get the same bits as when it runs alone.
+- Copy tables on the CPU with `qd_affine_load` ([`src/affine_load.h`](../src/affine_load.h)), as Gemma's image and audio projections do.
+- Check logits against FP32 and greedy IDs against `mlx_lm`, as [`tests/affine_oracle.py`](../tests/affine_oracle.py) does for Gemma 4. Without a file in a format, its `widen` command makes one from a 4-bit file with the same weights.
 
 ### Dense GQA (`qwen3` and `llama`)
 
@@ -83,7 +84,7 @@ Verified from Hub `encoder/config.json` and model card:
 
 ## Shared decoder for standard language models
 
-Agreed December 22, 2026. Nothing in this section is built yet.
+Agreed December 22, 2026. The [template interpreter](#prompt-templates) is built, but no model uses it yet. The rest isn't built.
 
 Adding LFM3 changed 74 files and added 4,672 lines. Its engine loop, config reader, graph and memory planner alone are 1,537 lines, and much of that repeats what other families already have. Seven adapters carry 3,537 lines of loop code between them. Their code for pausing a turn is 73–100% the same text, and their code for copied drafts 97–99%.
 
@@ -203,12 +204,12 @@ Each renderer in `src/chat_<family>.c` is written by hand against one version of
 
 DeepSeek-R1-0528-Qwen3-8B, the most downloaded `qwen3` build, has DeepSeek's template instead of Qwen's.
 
-A small interpreter would run the checkpoint's `chat_template` instead. The 31 checkpoints surveyed have 22 different templates. All of them parse with `if`, `for`, `set`, macros, about 20 filters and a few string methods. None uses includes, inheritance or recursion. The estimate is about 1,500 lines of C.
+A small interpreter ([`src/jinja.h`](../src/jinja.h)) runs the checkpoint's `chat_template` instead. The 37 checkpoints surveyed have 25 different templates, and it [gives the reference's prompts for all of them](experiments.md#december-22-2026-running-a-checkpoints-own-chat-template). None uses includes, inheritance or recursion.
 
 It replaces prompt rendering only, which is about 2,300 of the 6,000 lines in `src/chat*.c`. Reading replies (reasoning, tool calls) stays in C.
 
 - It parses the template when the model opens. An unsupported construct is refused by name and line.
-- Templates come with the download, so steps, nesting and output size are limited.
+- Templates come with the download, so steps, nesting and memory are limited.
 - It records which bytes came from messages, so text in a message can't act as a control token.
 - New families use it from the start. An existing renderer is replaced only after both give the same prompts for every installed model, and as a separate decision.
 
@@ -219,7 +220,7 @@ The split rules come from the tokenizer file, and an unknown pattern is refused 
 ### Order
 
 1. Tokenizer rules. Done.
-2. The template interpreter, compared with jinja2 and with today's renderers.
+2. The template interpreter, compared with jinja2 and with today's renderers. Done.
 3. The shared decoder, with Qwen3. It merges after the Qwen3.5 decode kernels and the shared weight formats, because it uses both.
 4. Llama. This is the first test of the 12-file, 400-line target.
 5. Text-only LFM3 and Ornith-1.5-9B.
