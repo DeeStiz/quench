@@ -7,8 +7,8 @@ Quench runs instruction-tuned [Gemma 4 releases](https://gemma.ai/models/release
 | **Gemma 4 12B Unified** | [`mlx-community/gemma-4-12B-it-4bit`](https://huggingface.co/mlx-community/gemma-4-12B-it-4bit/tree/73bcf09092aa277861d5a191b989b666f7f32e8f) (`73bcf09092aa277861d5a191b989b666f7f32e8f`) | Text, tools, thinking, reuse, copy drafts, image/audio/video verified vs MLX-LM | `image_input`, `audio_input`, `video_input` |
 | **Gemma 4 26B-A4B MoE** | [`mlx-community/gemma-4-26b-a4b-it-4bit`](https://huggingface.co/mlx-community/gemma-4-26b-a4b-it-4bit/tree/0d77464eeb233a2da68ebf9d7dc4edaac7db956d) (`0d77464eeb233a2da68ebf9d7dc4edaac7db956d`, 15.34 GB) | Text, tools, thinking, reuse, copy drafts, and inline images (`gemma4_vit`) verified vs MLX-LM / MLX-VLM | `image_input` only (`audio_config: null`) |
 | **Gemma 4 31B Dense** | [`mlx-community/gemma-4-31b-it-4bit`](https://huggingface.co/mlx-community/gemma-4-31b-it-4bit/tree/696d436c404745a59f30e4939a658162b0a9e57f) (`696d436c404745a59f30e4939a658162b0a9e57f`) | Config parser (`1,654` expected text tensors) and `32/16` + `32/4` attention kernels unit-tested; full checkpoint run not yet measured | `image_input` (when checkpoint is installed) |
-| **Gemma 4 E2B** | [`mlx-community/gemma-4-e2b-it-4bit`](https://huggingface.co/mlx-community/gemma-4-e2b-it-4bit/tree/238767527555cb75a05732a84dff5d6ba0dd6809) (`238767527555cb75a05732a84dff5d6ba0dd6809`, 3.58 GB) | [Config, tensor headers, memory plan and graphs](#e2b-and-e4b) tested. Not yet run on real weights | Text only |
-| **Gemma 4 E4B** | [`lmstudio-community/gemma-4-E4B-it-MLX-4bit`](https://huggingface.co/lmstudio-community/gemma-4-E4B-it-MLX-4bit) (6.86 GB) | As E2B | Text only |
+| **Gemma 4 E2B** | [`mlx-community/gemma-4-e2b-it-4bit`](https://huggingface.co/mlx-community/gemma-4-e2b-it-4bit/tree/238767527555cb75a05732a84dff5d6ba0dd6809) (`238767527555cb75a05732a84dff5d6ba0dd6809`, 3.58 GB) | Text, tools, thinking, JSON schemas, reuse, parking and copy drafts [checked against FP32 and mlx-lm](#e2b-and-e4b) | Text only |
+| **Gemma 4 E4B** | [`lmstudio-community/gemma-4-E4B-it-MLX-4bit`](https://huggingface.co/lmstudio-community/gemma-4-E4B-it-MLX-4bit/tree/ce713a0013bb7090305edfb8e3773a07ccae35c1) (`ce713a0013bb7090305edfb8e3773a07ccae35c1`, 6.86 GB) | Text and copy drafts [checked against FP32 and mlx-lm](#e2b-and-e4b). Tools, reuse and parking only tested on E2B | Text only |
 
 Keep each checkpoint's config, index, weight shards, tokenizer and chat template together. The tested local directories are `~/models/gemma-4-12B-it-4bit` and `~/models/gemma-4-26b-a4b-it-4bit`.
 
@@ -65,6 +65,8 @@ The second table takes 1.23 GiB in a 4-bit E2B file and 1.48 GiB in E4B's. A ste
 | E4B, 4-bit with an 8-bit feed-forward (LM Studio) | 4.47 GiB | 5.34 GiB |
 
 These are plans from the tensor headers, not measurements.
+
+On an M5 Max E2B decodes 231 tokens/s and E4B 91, against 133 and 80 for mlx-lm. mlx-lm reads a 4,096-token prompt about twice as fast ([results](experiments.md#december-23-2026-gemma-4-e2b-and-e4b)).
 
 Only text works. The small models have their own image and audio encoders, which Quench doesn't run. The server answers a request that contains an image, audio or video with status 400, and `/v1/models` leaves those capabilities out.
 
