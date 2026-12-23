@@ -132,20 +132,11 @@ static uint32_t content_or_calls(reply *r, const char *open, uint32_t call, int 
 
 // ---- Qwen4, Qwen3.5, LFM3 and Nemotron-H: calls as XML -------------------------
 
-static const char *shared_kind(const json_t *schema) {
-  const char *type = qc_schema_type(schema);
-  return type && strcmp(type, "other") ? type : NULL;
-}
-
-static const char *nemotron_kind(const json_t *schema) {
-  return qc_nemotron_typed(schema) ? "" : NULL;
-}
-
 static uint32_t xml_arguments(reply *r, const callable *f) {
-  qjs_tags tags = {"<parameter=", ">\n", "\n</parameter>", "\n", NULL, shared_kind};
+  qjs_tags tags = {"<parameter=", ">\n", "\n</parameter>", "\n", NULL, qc_decode_value_json};
   char why[300] = "";
   if (qt_format(r->t) == QT_FORMAT_NEMOTRON_H)
-    tags.kind = nemotron_kind;
+    tags.read = qc_nemotron_decode;
   uint32_t close = text(r, "</function>\n", marker(r, "</tool_call>", QG_END));
   uint32_t at = qjs_members(r->json, f->parameters, &tags, !f->strict, close, why, sizeof why);
   return at == QG_NONE ? refuse(r, f, why) : at;
@@ -259,7 +250,7 @@ static uint32_t glimmer_next(reply *r, uint32_t next) {
 
 static uint32_t glimmer_arguments(reply *r, const callable *f) {
   static const qjs_tags tags = {"<atem:parameter name=\"", "\">", "</atem:parameter>", "\n",
-                               glimmer_name, shared_kind};
+                               glimmer_name, qc_decode_value_json};
   static const char *const taken[] = {"self", "user", "commentary"};
   char why[300] = "";
   for (int i = 0; i < 3; ++i)

@@ -347,12 +347,10 @@ static unsigned nh_schema_types(const json_t *schema) {
   return mask;
 }
 
-int qc_nemotron_typed(const json_t *schema) { return nh_schema_types(schema) != 0; }
-
 // Nemotron's template spells booleans and None like Python. Trim only the
 // typed interpretation; a text argument (even one that looks like JSON)
 // retains its original bytes, including any surrounding whitespace.
-static json_t *nh_decode_value(const char *raw, size_t n, const json_t *schema) {
+json_t *qc_nemotron_decode(const char *raw, size_t n, const json_t *schema) {
   unsigned types = nh_schema_types(schema);
   if (types == NH_STRING)
     return json_stringn(raw, n);
@@ -419,7 +417,7 @@ static void nemotron_parser_init(qc_parser *p, const qt_tokenizer *t,
 }
 
 static int nemotron_read_call(qc_parser *p) {
-  return qc_xml_read_call(p, nh_decode_value, 1);
+  return qc_xml_read_call(p, qc_nemotron_decode, 1);
 }
 
 const qc_chat_ops qc_nemotron_h_chat_ops = {

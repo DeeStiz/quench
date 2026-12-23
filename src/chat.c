@@ -655,7 +655,7 @@ static const char *type_name(const char *name) {
 }
 
 // _schema_type
-const char *qc_schema_type(const json_t *schema) {
+static const char *schema_type(const json_t *schema) {
   if (!json_is_object(schema))
     return NULL;
   const json_t *direct = json_object_get(schema, "type");
@@ -676,7 +676,7 @@ const char *qc_schema_type(const json_t *schema) {
       size_t i;
       json_t *choice;
       json_array_foreach((json_t *)choices, i, choice) {
-        const char *k = qc_schema_type(choice);
+        const char *k = schema_type(choice);
         if (k && strcmp(k, "null"))
           return k;
       }
@@ -711,27 +711,35 @@ const char *qc_schema_type(const json_t *schema) {
 
 // _decode_value: a new reference.
 static int allows_null(const json_t *schema) {
-  static const char *const lists[] = {"type", "enum", "anyOf", "oneOf"};
-  const char *type = json_string_value(json_object_get(schema, "type"));
-  if ((type && !strcmp(type, "null")) || json_is_null(json_object_get(schema, "const")))
-    return 1;
-  for (int k = 0; k < 4; ++k) {
-    size_t i;
-    json_t *v;
-    json_array_foreach(json_object_get(schema, lists[k]), i, v)
-      if (k > 1 ? allows_null(v)
-                : json_is_null(v) || (!k && json_is_string(v) &&
-                                      !strcmp(json_string_value(v), "null")))
+  static const char *const unions[] = {"anyOf", "oneOf"};
+  const json_t *type = json_object_get(schema, "type"), *one = json_object_get(schema, "const");
+  const json_t *values = json_object_get(schema, "enum");
+  size_t i;
+  json_t *v;
+  int listed = 0;
+  json_array_foreach((json_t *)values, i, v)
+    listed |= json_is_null(v);
+  if ((one && !json_is_null(one)) || (values && !listed))
+    return 0;
+  if (json_is_string(type))
+    return !strcmp(json_string_value(type), "null");
+  json_array_foreach((json_t *)type, i, v)
+    if (json_is_string(v) && !strcmp(json_string_value(v), "null"))
+      return 1;
+  if (type)
+    return 0;
+  for (int k = 0; k < 2; ++k)
+    json_array_foreach(json_object_get(schema, unions[k]), i, v)
+      if (allows_null(v))
         return 1;
-  }
-  return 0;
+  return one || listed;
 }
 
 json_t *qc_decode_value_json(const char *raw, size_t n, const json_t *schema) {
   // An optional text argument is left out by writing null.
   if (n == 4 && !memcmp(raw, "null", 4) && allows_null(schema))
     return json_null();
-  const char *kind = qc_schema_type(schema);
+  const char *kind = schema_type(schema);
   if (kind && !strcmp(kind, "string"))
     return json_stringn(raw, n);
   json_error_t e;

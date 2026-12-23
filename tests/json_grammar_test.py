@@ -190,7 +190,7 @@ def random_schema(rng, depth):
     return made
 
 
-VALUES = [None, True, False, 0, 1, 1.0, 2, -1, 0.5, "", "a", "b", "ab", [], [0], ["a"], [0, "a"], [[]], {},
+VALUES = [None, True, False, 0, 1, 1.0, 2, -1, 0.5, "", "a", "b", "ab", "null", "true", "1", "[]", [], [0], ["a"], [0, "a"], [[]], {},
           {"a": 0}, {"a": "a"}, {"b": 1}, {"a": 1, "b": "a"}, {"c": None}, {"a": None, "c": 0}, {"a": {"a": 0}}]
 
 
@@ -220,7 +220,7 @@ def untidy_schema(rng, depth):
         "maxItems": lambda: rng.randrange(3),
         "minLength": lambda: rng.randrange(3),
         "maxLength": lambda: rng.randrange(3),
-        "pattern": lambda: rng.choice(["^a", "b$", "^$"]),
+        "pattern": lambda: rng.choice(["^a", "b$", "^$", "^[0-9]$", "^null$"]),
         "minimum": lambda: rng.choice([-1, 0, 0.5, 1]),
         "maximum": lambda: rng.choice([0, 0.5, 1, 2]),
         "exclusiveMinimum": lambda: rng.choice([-1, 0]),

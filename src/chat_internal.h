@@ -92,12 +92,7 @@ int qc_parser_push_default(qc_parser *p, uint32_t id);
 void qc_parser_init_xml(qc_parser *p, const qt_tokenizer *t, int in_reasoning,
                         const char *eos_token);
 json_t *qc_decode_value_json(const char *raw, size_t n, const json_t *schema);
-// The JSON Schema type qc_decode_value_json reads a value as. "other" for an
-// unknown type name; NULL when the schema names none, so that any value goes.
-const char *qc_schema_type(const json_t *schema);
-// 1 when Nemotron-H's reader finds types in the schema. It then reads a value
-// as any one of them.
-int qc_nemotron_typed(const json_t *schema);
+json_t *qc_nemotron_decode(const char *raw, size_t n, const json_t *schema);
 int qc_xml_read_call(qc_parser *p,
                      json_t *(*decode_fn)(const char *, size_t, const json_t *),
                      int map_crlf);

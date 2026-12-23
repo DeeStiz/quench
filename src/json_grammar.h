@@ -44,12 +44,10 @@ typedef struct {
   // A name as it is written, for the caller to free, or NULL if it cannot be.
   // Without this function a name stands as it is.
   char *(*name)(const char *name);
-  // What the reader of the reply makes of a declared member's text, whose
-  // schema this is. A type: only that type, null and strings can be written.
-  // "": any type the schema lists. NULL: it reads any JSON value and takes the
-  // rest as text, so most strings need quotes. Undeclared members are read
-  // that way too.
-  const char *(*kind)(const json_t *schema);
+  // What the reader of the reply makes of a member's text: a new reference.
+  // schema is the member's own, or NULL when the reader cannot find it. Text
+  // that it would take for something else is never written.
+  json_t *(*read)(const char *text, size_t len, const json_t *schema);
 } qjs_tags;
 
 // A function's arguments (as in qjs_object) one by one, then next. QG_NONE with

@@ -17,7 +17,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from json_grammar_test import valid
+from json_grammar_test import untidy_schema, valid
 
 ROOT = Path(__file__).resolve().parent.parent
 SPLIT = (
@@ -174,6 +174,20 @@ REQUESTS = [
 ]
 
 
+def untidy_parameters(rng):
+    """An object schema whose members use keywords in any combination."""
+    made = {"type": "object", "properties": {n: untidy_schema(rng, 1) for n in rng.sample("abc", rng.randrange(1, 4))}}
+    if rng.random() < 0.6:
+        made["required"] = rng.sample("abc", rng.randrange(1, 3))
+    if rng.random() < 0.3:
+        made["additionalProperties"] = untidy_schema(rng, 0)
+    if rng.random() < 0.2:
+        made = {"$ref": "#/$defs/all", "$defs": {"all": made}}
+        if rng.random() < 0.3:
+            made["required"] = ["a"]
+    return made
+
+
 class Tool:
     """A line-by-line JSON process."""
 
@@ -252,7 +266,7 @@ def template_calls(chat, tools):
     return said[:min(ends)] if ends else None
 
 
-def check(name, directory, cli, chat_cli, samples):
+def check(name, directory, cli, chat_cli, samples, untidy):
     grammar, chat = Tool(cli, str(directory)), Tool(chat_cli, str(directory))
     failures = replies = 0
 
@@ -277,6 +291,30 @@ def check(name, directory, cli, chat_cli, samples):
                     reply.pop("ids", None)
                     fail(problem, f"{json.dumps(request)[:200]}\n  {json.dumps(reply)}")
 
+    # A string that looks like another value: written so that it reads back, or refused.
+    for value in ({"type": ["string", "null"], "const": "null"}, {"type": ["integer", "string"], "enum": ["12"]},
+                  {"type": ["string", "integer"], "minimum": 5}):
+        request = {"calls": "some", "one_call": True, "tools": [tool("get", {
+            "type": "object", "properties": {"a": value}, "required": ["a"]}, strict=True)]}
+        for reply in grammar({**request, "samples": 20}).get("replies", []):
+            replies += 1
+            if wrong_with(request, reply):
+                fail("a string read as another type", f"{value} {reply['tool_calls']}")
+
+    rng, taken = random.Random(name), 0
+    for _ in range(untidy):
+        request = {"calls": "some", "one_call": True, "tools": [tool("get", untidy_parameters(rng), strict=True)]}
+        out = grammar({**request, "samples": 4})
+        taken += "error" not in out
+        for reply in out.get("replies", []):
+            replies += 1
+            problem = wrong_with(request, reply)
+            if problem:
+                fail(problem, f"{json.dumps(request['tools'][0]['function']['parameters'])}\n"
+                              f"  {json.dumps(reply['tool_calls'])}")
+    if untidy and taken < untidy // 10:
+        fail("too few untidy schemas taken", taken)
+
     # What the template writes must be accepted as it stands.
     tools, said = TOOLS, template_calls(chat, TOOLS)
     if not said:
@@ -295,6 +333,9 @@ def check(name, directory, cli, chat_cli, samples):
          'response_format: "not" is not supported (at #)'),
         ({"calls": "some", "tools": [tool("a", {"type": "object", "properties": {"b": {"not": {}}}}, strict=True)]},
          'function "a": "not" is not supported (at #/properties/b)'),
+        ({"calls": "some", "tools": [tool("a", {"$ref": "#/$defs/b", "required": ["x"], "$defs": {"b": {
+            "type": "object", "properties": {"x": {"type": "integer"}}}}}, strict=True)]},
+         'function "a": "required" next to "$ref" is not supported (at #)'),
         ({"calls": "some", "tools": [tool("a b")]}, 'function "a b": a call with this name cannot be enforced'),
     ]
     for request, error in refused:
@@ -318,9 +359,9 @@ def main():
     for family in FAMILIES:
         with tempfile.TemporaryDirectory() as folder:
             write_tokenizer(Path(folder), family)
-            failures += check(family, Path(folder), cli, chat_cli, 25)
+            failures += check(family, Path(folder), cli, chat_cli, 25, 400)
     for model in models:
-        failures += check(Path(model).name, Path(model), cli, chat_cli, 6)
+        failures += check(Path(model).name, Path(model), cli, chat_cli, 6, 60)
     print(f"chat_grammar_test.py: {failures} failures")
     return failures != 0
 

@@ -367,33 +367,6 @@ static int type_allows(const json_t *type, const json_t *v) {
   return 0;
 }
 
-// Whether a plain value of this type reads back as that type. Strings stand
-// without quotes, except where the reader takes any JSON value.
-static int writable(const qjs_builder *b, const char *type) {
-  return !b->kind || !*b->kind || !strcmp(type, b->kind) || !strcmp(type, "string") ||
-         !strcmp(type, "null") || (!strcmp(type, "integer") && !strcmp(b->kind, "number"));
-}
-
-// Whether a reader that looks for any JSON value finds one in this text.
-static int is_json(const char *s, size_t len) {
-  json_t *v = json_loadb(s, len, JSON_DECODE_ANY | JSON_ALLOW_NUL, NULL);
-  json_decref(v);
-  return v != NULL;
-}
-
-// Any text up to stop, in a plain value.
-static uint32_t any_text(qjs_builder *b) {
-  if (b->plain_stop != b->stop) {
-    b->plain_stop = b->stop;
-    b->plain = qjs_rule_of(b->g, qjs_string_rest(b, 0, UINT32_MAX, QG_END));
-  }
-  return b->plain;
-}
-
-static uint32_t anything(qjs_builder *b) {
-  return qg_call(b->g, qjs_is_plain(b) ? any_text(b) : b->any, QG_END);
-}
-
 // Equal as JSON Schema counts it: 1 and 1.0 are the same number.
 static int same_value(const json_t *x, const json_t *y) {
   const char *key;
@@ -414,6 +387,46 @@ static int same_value(const json_t *x, const json_t *y) {
     return 1;
   }
   return json_equal(x, y);
+}
+
+// Whether the reader of a plain value makes v of this text.
+static int reads_back(const qjs_builder *b, const char *text, size_t len, const json_t *v) {
+  json_t *got = b->read ? b->read(text, len, b->member) : NULL;
+  int same = !b->read || same_value(got, v);
+  json_decref(got);
+  return same;
+}
+
+// One plain text for each type that is written without quotes.
+static const struct {
+  const char *type, *text;
+} k_bare[] = {{"null", "null"}, {"boolean", "true"}, {"integer", "1"},
+              {"number", "0.5"}, {"object", "{}"}, {"array", "[]"}};
+enum { BARE = sizeof k_bare / sizeof *k_bare };
+
+// Whether the reader of a plain value can make a value of this type.
+static int writable(const qjs_builder *b, const char *type) {
+  int is = 1;
+  for (size_t i = 0; i < BARE && b->read; ++i)
+    if (!strcmp(type, k_bare[i].type)) {
+      json_t *got = b->read(k_bare[i].text, strlen(k_bare[i].text), b->member);
+      is = has_type(got, type);
+      json_decref(got);
+    }
+  return is;
+}
+
+// Any text up to stop, in a plain value.
+static uint32_t any_text(qjs_builder *b) {
+  if (b->plain_stop != b->stop) {
+    b->plain_stop = b->stop;
+    b->plain = qjs_rule_of(b->g, qjs_string_rest(b, 0, UINT32_MAX, QG_END));
+  }
+  return b->plain;
+}
+
+static uint32_t anything(qjs_builder *b) {
+  return qg_call(b->g, qjs_is_plain(b) ? any_text(b) : b->any, QG_END);
 }
 
 static int is_one_of(const json_t *values, const json_t *v) {
@@ -439,18 +452,20 @@ static uint32_t choices(qjs_builder *b, const json_t *schema, const json_t *valu
   if (!words)
     return QG_NONE;
   uint32_t close = qjs_close(b, QG_END);
-  // Text that is no JSON value reads back as itself even where any JSON goes.
-  int quotes = qjs_is_plain(b) && !b->kind;
+  int plain = qjs_is_plain(b), lost = 0;
   json_array_foreach((json_t *)values, i, v) {
     const json_t *listed = json_object_get(schema, "enum");
     if (!type_allows(json_object_get(schema, "type"), v) || (listed && listed != values && !is_one_of(listed, v)))
       continue;
-    if (json_is_string(v) && !(quotes && is_json(json_string_value(v), json_string_length(v)))) {
+    if (json_is_string(v) &&
+        (!plain || reads_back(b, json_string_value(v), json_string_length(v), v))) {
       words[strings].next = close;
       words[strings].text = inside(b, v, &words[strings].len);
       strings += words[strings].text != NULL;
     }
-    if (json_is_string(v) && !quotes)
+    else if (json_is_string(v))
+      ++lost;
+    if (json_is_string(v) && !(plain && b->quotes))
       continue;
     size_t type = 0;
     while (type < sizeof types / sizeof *types && !has_type(v, types[type]))
@@ -458,12 +473,16 @@ static uint32_t choices(qjs_builder *b, const json_t *schema, const json_t *valu
     if (b->mark != QG_NONE && type >= 4 &&
         !lacking(b, "a list or an object in \"%s\" is not supported for this model", key))
       break;
-    if ((b->mark != QG_NONE && type >= 4) ||
-        (qjs_is_plain(b) && !quotes && !writable(b, types[type])))
+    if (b->mark != QG_NONE && type >= 4)
       continue;
     qg_word *w = &words[slots - 1 - others];
-    w->next = qjs_is_plain(b) ? close : QG_END;
+    w->next = plain ? close : QG_END;
     w->text = literal(v, &w->len);
+    if (w->text && plain && !reads_back(b, w->text, w->len, v)) {
+      free((char *)w->text);
+      w->text = NULL;
+      ++lost;
+    }
     others += w->text != NULL;
   }
   uint32_t at = QG_NONE;
@@ -472,7 +491,8 @@ static uint32_t choices(qjs_builder *b, const json_t *schema, const json_t *valu
   if (others)
     at = qg_or(b->g, at, qg_words(b->g, words + slots - others, others));
   if (!strings && !others)
-    lacking(b, "\"%s\" leaves no value to choose", key);
+    lacking(b, lost ? "\"%s\" has no value that this model's tool calls can write"
+                    : "\"%s\" leaves no value to choose", key);
   for (i = 0; i < slots; ++i)
     free((char *)words[i].text);
   free(words);
@@ -533,10 +553,17 @@ static uint32_t member_value(qjs_builder *b, const qjs_tags *tags, int declared,
   if (!tags)
     return compile_at(b, key, strlen(key), schema);
   b->stop = tags->stop;
-  b->kind = declared && tags->kind ? tags->kind(schema) : NULL;
+  b->read = tags->read;
+  b->member = declared && !b->unseen ? schema : NULL;
+  json_t *got = b->read ? b->read("\"x\"", 3, b->member) : NULL;
+  b->quotes = json_string_length(got) == 1;
+  json_decref(got);
   b->text = ++b->texts;
   uint32_t rule = compile_at(b, key, strlen(key), schema);
-  b->stop = b->kind = NULL;
+  b->stop = NULL;
+  b->read = NULL;
+  b->member = NULL;
+  b->quotes = 0;
   b->text = 0;
   return rule;
 }
@@ -921,24 +948,6 @@ static uint32_t as_json(qjs_builder *b, const json_t *schema, const char *type) 
   return qg_call(b->g, rule, qjs_close(b, QG_END));
 }
 
-static uint32_t typed(qjs_builder *b, const json_t *schema, const char *type) {
-  if (qjs_is_plain(b) && (strcmp(type, "string") || !b->kind))
-    return as_json(b, schema, type);
-  if (!strcmp(type, "object"))
-    return object(b, schema, 0);
-  if (!strcmp(type, "array"))
-    return array(b, schema);
-  if (!strcmp(type, "string"))
-    return string(b, schema);
-  if (!strcmp(type, "integer") || !strcmp(type, "number"))
-    return numeric(b, schema, *type == 'i');
-  if (!strcmp(type, "boolean"))
-    return qg_or(b->g, text(b, "true", QG_END), text(b, "false", QG_END));
-  if (!strcmp(type, "null"))
-    return text(b, "null", QG_END);
-  return lacking(b, "unknown type \"%.40s\"", type) ? anything(b) : QG_NONE;
-}
-
 // The schema a local "$ref" names, or NULL.
 static const json_t *resolve(const json_t *root, const char *ref) {
   if (*ref++ != '#')
@@ -975,6 +984,77 @@ static const json_t *follow_refs(qjs_builder *b, const json_t *schema) {
     schema = resolve(b->root, ref);
   }
   return NULL;
+}
+
+static int is_a(const char *type, const char *name) {
+  return !strcmp(type, name) || (!strcmp(type, "integer") && !strcmp(name, "number"));
+}
+
+// Whether a schema accepts every value of a type.
+static int takes_all(qjs_builder *b, const json_t *schema, const char *type, int depth) {
+  static const char *const unions[] = {"anyOf", "oneOf"};
+  static const struct {
+    const char *type, *keys[6];
+  } limits[] = {{"integer", {"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf"}},
+                {"number", {"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf"}},
+                {"array", {"items", "prefixItems", "minItems", "maxItems", "uniqueItems"}},
+                {"object", {"properties", "required", "additionalProperties"}}};
+  const json_t *types;
+  size_t i;
+  json_t *v;
+  schema = follow_refs(b, schema);
+  if (json_is_true(schema))
+    return 1;
+  if (!json_is_object(schema) || depth > 16 || json_object_get(schema, "const") ||
+      json_object_get(schema, "enum") || json_object_get(schema, "allOf"))
+    return 0;
+  for (int k = 0; k < 2; ++k)
+    if (json_object_get(schema, unions[k])) {
+      json_array_foreach(json_object_get(schema, unions[k]), i, v)
+        if (takes_all(b, v, type, depth + 1))
+          return 1;
+      return 0;
+    }
+  int named = !(types = json_object_get(schema, "type"));
+  if (json_is_string(types))
+    named = is_a(type, json_string_value(types));
+  json_array_foreach((json_t *)types, i, v)
+    named |= json_is_string(v) && is_a(type, json_string_value(v));
+  for (size_t k = 0; named && k < sizeof limits / sizeof *limits; ++k)
+    for (size_t n = 0; !strcmp(type, limits[k].type) && limits[k].keys[n]; ++n)
+      if (json_object_get(schema, limits[k].keys[n]))
+        return 0;
+  return named;
+}
+
+// A string without quotes can look like another type to the reader, such as 12
+// where a number may stand too. Then every value of that type must be allowed.
+static int tells_apart(qjs_builder *b) {
+  for (size_t i = 0; i < BARE && b->read; ++i)
+    if (writable(b, k_bare[i].type) && !takes_all(b, b->member, k_bare[i].type, 0))
+      return lacking(b, "this model's tool calls cannot tell a string from this schema's other "
+                        "values");
+  return 1;
+}
+
+static uint32_t typed(qjs_builder *b, const json_t *schema, const char *type) {
+  if (qjs_is_plain(b) && (strcmp(type, "string") || b->quotes))
+    return as_json(b, schema, type);
+  if (qjs_is_plain(b) && !tells_apart(b))
+    return QG_NONE;
+  if (!strcmp(type, "object"))
+    return object(b, schema, 0);
+  if (!strcmp(type, "array"))
+    return array(b, schema);
+  if (!strcmp(type, "string"))
+    return string(b, schema);
+  if (!strcmp(type, "integer") || !strcmp(type, "number"))
+    return numeric(b, schema, *type == 'i');
+  if (!strcmp(type, "boolean"))
+    return qg_or(b->g, text(b, "true", QG_END), text(b, "false", QG_END));
+  if (!strcmp(type, "null"))
+    return text(b, "null", QG_END);
+  return lacking(b, "unknown type \"%.40s\"", type) ? anything(b) : QG_NONE;
 }
 
 enum { OBJECT_BIT = 1 << 4 };
@@ -1204,11 +1284,17 @@ uint32_t qjs_schema(qjs_builder *b, const json_t *schema, int relax, char *error
 
 // The schema that says what an object's members are, or NULL when it is none.
 static const json_t *object_schema(qjs_builder *b, const json_t *schema) {
+  static const char *const ref_only[] = {"$ref", NULL};
   static const char *const with[] = {"type", "properties", "required", "additionalProperties",
                                      NULL};
   if (!schema || json_is_null(schema))
     return b->no_members;
-  schema = follow_refs(b, schema);
+  for (int hops = 0; json_object_get(schema, "$ref") && hops < 64; ++hops) {
+    const char *ref = json_string_value(json_object_get(schema, "$ref"));
+    if (!only(b, schema, "$ref", ref_only))
+      return NULL;
+    schema = ref ? resolve(b->root, ref) : NULL;
+  }
   const json_t *type = json_object_get(schema, "type");
   if (!json_is_object(schema) || (type && !(json_is_string(type)
                                                 ? !strcmp(json_string_value(type), "object")
@@ -1230,7 +1316,9 @@ uint32_t qjs_members(qjs_builder *b, const json_t *schema, const qjs_tags *tags,
   qg_grammar *g = b->g;
   members all = {0};
   begin(b, schema, relax, error, error_size);
+  const json_t *given = schema;
   schema = object_schema(b, schema);
+  b->unseen = schema != given; // the readers do not follow a "$ref" there
   uint32_t at = next;
   if (!schema || !read_members(b, schema, tags, 0, &all)) {
     at = QG_NONE;
@@ -1250,6 +1338,7 @@ uint32_t qjs_members(qjs_builder *b, const json_t *schema, const qjs_tags *tags,
       at = m->required ? one : qg_or(g, one, at);
     }
   }
+  b->unseen = 0;
   free_members(&all);
   return at;
 }

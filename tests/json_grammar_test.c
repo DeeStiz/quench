@@ -40,7 +40,7 @@ typedef enum {
   SORTED, // a function's arguments as JSON, by name
 } form;
 
-// What the shared tool-call reader makes of a value (schema_type in chat.c).
+// What the shared tool-call reader makes of a value (chat.c).
 static const char *kind_of(const json_t *schema) {
   const json_t *type = json_object_get(schema, "type"), *v;
   size_t i;
@@ -57,8 +57,22 @@ static const char *kind_of(const json_t *schema) {
   return json_is_string(json_array_get(json_object_get(schema, "enum"), 0)) ? "string" : NULL;
 }
 
+static json_t *read_value(const char *text, size_t len, const json_t *schema) {
+  const char *kind = schema ? kind_of(schema) : NULL;
+  char *spelled = schema ? json_dumps(schema, JSON_ENCODE_ANY) : NULL;
+  int nullable = spelled && strstr(spelled, "null");
+  json_t *v = json_loadb(text, len, JSON_DECODE_ANY, NULL);
+  free(spelled);
+  if (v && (!kind || (json_is_null(v) && nullable) || (json_is_integer(v) && !strcmp(kind, "integer")) ||
+            (json_is_number(v) && !strcmp(kind, "number")) || (json_is_boolean(v) && !strcmp(kind, "boolean")) ||
+            (json_is_array(v) && !strcmp(kind, "array")) || (json_is_object(v) && !strcmp(kind, "object"))))
+    return v;
+  json_decref(v);
+  return json_stringn(text, len);
+}
+
 static int open_as(machine *m, form as, const char *schema, int relax) {
-  static const qjs_tags tags = {"<p=", ">\n", "\n</p>", "\n", NULL, kind_of};
+  static const qjs_tags tags = {"<p=", ">\n", "\n</p>", "\n", NULL, read_value};
   *m = (machine){.g = qg_new()};
   json_error_t e;
   json_t *json = json_loads(schema, JSON_DECODE_ANY, &e);
