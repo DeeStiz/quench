@@ -2,6 +2,7 @@
 #import <Metal/Metal.h>
 #include "hardware.h"
 #include "stage_device.h"
+#include "weight_read.h"
 #include <errno.h>
 #include <libproc.h>
 #include <stdint.h>
@@ -467,7 +468,7 @@ uint64_t stage_footprint(void) {
     return 0;
   return usage.ri_phys_footprint;
 }
-// Read directly into the final shared allocation, with bounded read sizes.
+// Read into the final shared allocation, leaving nothing in the file cache.
 int stage_read_file(uint32_t index, int fd, uint64_t offset, size_t size) {
   if (mapped_span(index)) {
     errno = EACCES;
@@ -478,22 +479,7 @@ int stage_read_file(uint32_t index, int fd, uint64_t offset, size_t size) {
     errno = EINVAL;
     return -1;
   }
-  char *dst = buffer_contents(index);
-  while (size) {
-    size_t request = MIN(size, 8u * 1024u * 1024u);
-    ssize_t n = pread(fd, dst, request, (off_t)offset);
-    if (n < 0 && errno == EINTR)
-      continue;
-    if (n <= 0) {
-      if (!n)
-        errno = EIO;
-      return -1;
-    }
-    dst += n;
-    size -= (size_t)n;
-    offset += (uint64_t)n;
-  }
-  return 0;
+  return qd_weight_read_one(fd, buffer_contents(index), offset, size);
 }
 
 // A read-only map of each file the gather reads, made on first use. PLE

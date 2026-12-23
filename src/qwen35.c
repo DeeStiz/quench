@@ -31,6 +31,7 @@
 #include "qwen35_park.h"
 #include "stage_device.h"
 #include "turn_state.h"
+#include "weight_read.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -105,22 +106,30 @@ static int by_offset(const void *a, const void *b) {
   return (p->offset > q->offset) - (p->offset < q->offset);
 }
 
-// An aligned, sealed copy of a tensor whose file offset is not 8-byte aligned
-// (the BF16 linear kernels load 8 bytes at a time).
-static int copy_tensor(int fd, uint64_t offset, uint64_t bytes) {
-  int h = stage_buffer(bytes);
-  uint8_t *data = h < 0 ? NULL : stage_data((unsigned)h);
-  if (!data)
-    return -1;
-  for (uint64_t done = 0; done < bytes;) {
-    ssize_t n = pread(fd, data + done, bytes - done, (off_t)(offset + done));
-    if (n < 0 && errno == EINTR)
+// Aligned, sealed copies of the tensors whose file offset is not 8-byte aligned
+// (the BF16 linear kernels load 8 bytes at a time), all in one read.
+static int copy_tensors(q35_engine *e, int fd, const span_entry *list, uint32_t n) {
+  qd_weight_piece *pieces = malloc(n * sizeof *pieces);
+  uint32_t count = 0;
+  int st = pieces ? 0 : -1;
+  for (uint32_t i = 0; i < n && !st; ++i) {
+    if (!(list[i].offset % 8))
       continue;
-    if (n <= 0)
-      return -1;
-    done += (uint64_t)n;
+    int h = stage_buffer(list[i].bytes);
+    void *data = h < 0 ? NULL : stage_data((unsigned)h);
+    if (!data)
+      st = -1;
+    else {
+      pieces[count++] = (qd_weight_piece){data, list[i].offset, list[i].bytes};
+      e->handles[list[i].index] = (uint32_t)h;
+    }
   }
-  return stage_seal_buffer((unsigned)h) ? -1 : h;
+  st = st || qd_weight_read(fd, pieces, count) ? -1 : 0;
+  for (uint32_t i = 0; i < n && !st; ++i)
+    if (list[i].offset % 8)
+      st = stage_seal_buffer(e->handles[list[i].index]);
+  free(pieces);
+  return st;
 }
 
 // Map every bound tensor: spans of adjacent payloads (at most 1 GiB from the
@@ -150,6 +159,8 @@ static int bind_weights(q35_engine *e, const char *directory) {
       st = fail(e->f.error, sizeof e->f.error, "%s: %s", path, strerror(errno));
       break;
     }
+    if (copy_tensors(e, fd, list, n))
+      st = fail(e->f.error, sizeof e->f.error, "cannot copy the weights of %s", path);
     for (uint32_t i = 0; i < n && !st;) {
       uint32_t first = i;
       uint64_t start = list[i].offset, end = start + list[i].bytes;
@@ -159,19 +170,13 @@ static int bind_weights(q35_engine *e, const char *directory) {
       int backing = -1;
       for (uint32_t j = first; j < i && !st; ++j) {
         const span_entry *t = &list[j];
-        int h;
-        if (t->offset % 8) {
-          h = copy_tensor(fd, t->offset, t->bytes);
-        } else {
-          if (backing < 0 &&
-              (backing = stage_map_file(fd, start, end - start)) < 0) {
-            st = fail(e->f.error, sizeof e->f.error, "cannot map %s: %s", path,
-                      strerror(errno));
-            break;
-          }
-          h = stage_mapped_slice((unsigned)backing, t->offset - start,
-                                 t->bytes);
+        if (t->offset % 8)
+          continue; // copied above
+        if (backing < 0 && (backing = stage_map_file(fd, start, end - start)) < 0) {
+          st = fail(e->f.error, sizeof e->f.error, "cannot map %s: %s", path, strerror(errno));
+          break;
         }
+        int h = stage_mapped_slice((unsigned)backing, t->offset - start, t->bytes);
         if (h < 0)
           st = fail(e->f.error, sizeof e->f.error, "cannot bind %s",
                     m->tensors[t->index].name);

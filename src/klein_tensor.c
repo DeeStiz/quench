@@ -1,4 +1,5 @@
 #include "klein.h"
+#include "weight_read.h"
 #include <string.h>
 mlx_stream stream;
 const A none = {0};
@@ -118,6 +119,10 @@ void close_stage(void) {
     weights[i].ctx = NULL;
     weights_owned[i] = 0;
   }
+  // Kept arrays are in memory by now, so the copy that MLX left in the file cache
+  // is a second one.
+  for (int i = 0; i < stage_cache_count; i++)
+    qd_file_cache_drop(stage_cache[i].path);
   check(mlx_clear_cache());
 }
 void klein_unload_all(void) {

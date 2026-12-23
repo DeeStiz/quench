@@ -2,6 +2,7 @@
 // Un-normalizes video latents with VAE per_channel_statistics, runs 3D ResBlocks
 // + 2D Conv/PixelShuffle(2) + 3D post-ResBlocks, then re-normalizes for Stage 2.
 #include "ltx.h"
+#include "weight_read.h"
 #include <mlx/c/mlx.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -253,6 +254,7 @@ sd_tensor_t *ltx_upscale_latent(const char *dir, const sd_tensor_t *latent) {
   u_release(&ctx, 0);
   if (ctx.up_w.ctx)
     mlx_map_string_to_array_free(ctx.up_w);
+  qd_file_cache_drop(up_path); // MLX read it through the file cache
   if (ctx.vae_w.ctx)
     mlx_map_string_to_array_free(ctx.vae_w);
   mlx_stream_free(ctx.stream);

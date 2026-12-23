@@ -1403,6 +1403,46 @@ Times this long vary: in the window before, 16,000 IDs took 28.2 s on `main` and
 
 **A test limit that was wrong.** `make latent-experts-gpu-test` compared the token where a copied-draft reply leaves the plain one with FP32, and allowed 0.05 standard deviations. New random prompts failed that, by 0.07 and 0.52. They have 72 rows, where the operations and compiled kernels are those from before this change. mlx-lm in BF16 parts from itself on such prompts by up to 1.26 when it reads the same IDs in one pass and in steps, because rounding can send a row to another expert. Without experts it stays within 0.043.
 
-So the limit now holds only for the model without experts. With them, at most 10% of a reply's IDs may be further off than 0.05. mlx-lm's own replies have up to 6.5%. As a control, one expert's output was removed: all 16 replies of the models with 16 experts then failed, but only 2 of 8 with 48 experts, so the rule doesn't see a small fault there. The changed rule has only run on mlx-lm's replies, not yet on Quench's.
+So the limit now holds only for the model without experts. With them, at most 10% of a reply's IDs may be further off than 0.05. mlx-lm's own replies have up to 6.5%. As a control, one expert's output was removed: all 16 replies of the models with 16 experts then failed, but only 2 of 8 with 48 experts, so the rule doesn't see a small fault there. Quench's own replies pass the changed rule, with at most 2.0%.
 
 To repeat the timing, run `tools/mlx_lm_compare.py` with `--build main=DIR` for a build from before the change.
+
+## December 23, 2026: copied weights and the file cache
+
+**Kept.** Weights that Quench copies are now read past macOS's file cache ([how, and the tests that guard it](memory-planning.md#copied-weights-stay-out-of-the-file-cache)). [MLX PR 5098](https://github.com/ml-explore/mlx/pull/5098) described the problem in MLX's loader. Quench's engine doesn't use that loader, but its own had the same one. It never made an answer wrong. It took memory from everything else on the Mac.
+
+On the live server, before the change, loading GLM-4.7-Flash left 7.9 GiB of its file cached next to the 15.7 GiB copy, and the memory held by macOS's compressor went from 2.3 to 11.4 GiB within seconds.
+
+Each model below started with nothing cached, loaded and wrote 32 tokens (M5 Max, 48 GB, server stopped, one run each). "Cached" is what macOS then held of its files. The replies are the same on both builds.
+
+| Model | Copied weights | Cached before | Cached after | Load before | Load after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Llama 3.2 1B | 0.65 GiB | 0.65 GiB | 0 | 0.18 s | 0.18 s |
+| DeepSeek-R1 8B | 4.29 GiB | 4.29 GiB | 0 | 0.73 s | 0.46 s |
+| Ornith 1.5 9B | 4.69 GiB | 4.69 GiB | 0 | 0.81 s | 0.49 s |
+| Qwen3.8 27B | 14.10 GiB | 11.49 GiB | 0 | 3.84 s | 1.41 s |
+| GLM-4.7-Flash | 15.70 GiB | 10.69 GiB | 0 | 3.82 s | 1.51 s |
+| Gemma 4 E2B | 1.12 GiB | 2.62 GiB | 1.31 GiB | 0.72 s | 0.55 s |
+| Gemma 4 E4B | 4.01 GiB | 5.48 GiB | 1.48 GiB | 0.99 s | 0.86 s |
+| Gemma 4 12B | 5.11 GiB | 6.26 GiB | 1.13 GiB | 1.07 s | 0.80 s |
+| Gemma 4 26B | 12.21 GiB | 11.00 GiB | 1.03 GiB | 3.70 s | 1.46 s |
+
+What stays cached for Gemma is weights the GPU reads in place. Muse Glimmer, LFM3-VL and Nemotron-H copy next to nothing and pass the same test. The live Qwen4 copies 0.08 of 19.6 GiB.
+
+Load times vary: a second pair gave GLM 3.00 s before and 3.47 s after, and Qwen3.8 3.77 and 1.37 s. So the change doesn't make GLM reliably faster. Loading a model again soon after no longer finds it in the cache.
+
+**How it reads.** One 663 MiB file, starting uncached, with other work running:
+
+| Read | Still cached | Speed |
+| --- | ---: | ---: |
+| Plain | 663 MiB | 12.6 GB/s |
+| `F_NOCACHE`, tensors of 19.5 MiB at their own offsets | 628 MiB | 10.6 GB/s |
+| `F_NOCACHE`, whole pages, one thread | 0 | 8.0 GB/s |
+| The same with four threads, 8 MiB each | 0 | 12.1 GB/s |
+| The same with eight threads | 0 | 12.3 GB/s |
+
+MLX reads past the cache only when a file takes at least half of the free memory. Quench always does. The result then doesn't depend on what else is running, and a test can check it.
+
+**FLUX and LTX** load through MLX, whose release with that fix isn't out yet. Quench drops the file from the cache once MLX holds its own copy: after an image, FLUX had 4.71 GiB cached before and 0 now, and the image is the same to the byte. The LTX change is built but not run, since the model isn't on this Mac.
+
+**Not run on a model:** ACE-Music and NemoChonk's MXFP4 file, which use the same reader. ONNX Runtime opens the small Supertonic and Qwen3-ASR files itself, and that is unchanged.

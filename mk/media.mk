@@ -12,7 +12,7 @@ MEDIA_LIBS = -Wl,-rpath,$(SD_PREFIX)/lib -framework Foundation -framework CoreGr
 build/quench-media-m5: override SD_PREFIX = $(SD_M5_PREFIX)
 build/quench-media-m5: $(SD_M5_PREFIX)/lib/libstable-diffusion.dylib
 build/quench-media: $(SD_LIB)
-build/quench-media build/quench-media-m5: $(MEDIA_OBJ) $(OBJ)/src/klein_tensor.o $(OBJ)/src/image_io.o
+build/quench-media build/quench-media-m5: $(MEDIA_OBJ) $(OBJ)/src/klein_tensor.o $(OBJ)/src/image_io.o $(OBJ)/src/weight_read.o
 	$(CC) $(LDFLAGS) $^ $(MEDIA_LIBS) $(JSON_LIBS) -L$(MLX_PREFIX)/lib -lmlxc -o $@
 
 build/media_output_test: $(OBJ)/tests/media_output_test.o $(OBJ)/src/media_output.o $(OBJ)/src/image_io.o $(SD_LIB)

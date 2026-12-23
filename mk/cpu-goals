@@ -153,3 +153,5 @@ jinja-reference-test
 chat-template-test
 decoder-chat-test
 chat-template-models-test
+weight-read-test
+file-cache-lint-test

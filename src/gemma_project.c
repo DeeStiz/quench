@@ -3,6 +3,7 @@
 #define ACCELERATE_NEW_LAPACK
 #include "affine_load.h"
 #include "vision_input.h"
+#include "weight_read.h"
 #include <Accelerate/Accelerate.h>
 #include <fcntl.h>
 #include <math.h>
@@ -49,7 +50,7 @@ static int vector(const qd_checkpoint *ck, const char *suffix, unsigned rows,
       return -1;
     uint16_t *raw = malloc(t->bytes);
     float *v = malloc(n * sizeof *v);
-    int ok = raw && v && pread(fd, raw, t->bytes, t->offset) == (ssize_t)t->bytes;
+    int ok = raw && v && !qd_weight_read_one(fd, raw, t->offset, t->bytes);
     close(fd);
     if (ok)
       for (size_t j = 0; j < n; j++)

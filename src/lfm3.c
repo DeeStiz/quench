@@ -19,13 +19,13 @@
 #include "turn_state.h"
 #include "verify_width.h"
 #include "weights_bind.h"
+#include "weight_read.h"
 
 #include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -183,17 +183,17 @@ static int pack_draft(void *context, q35_matrix *w, const char *name, uint32_t r
     return -1;
   int fd = openat(qd_checkpoint_directory(e->draft_ck), qd_checkpoint_shard(e->draft_ck, t->shard),
                   O_RDONLY);
-  uint64_t skip = t->offset % (uint64_t)getpagesize();
-  char *file = fd < 0 ? MAP_FAILED
-                      : mmap(NULL, t->bytes + skip, PROT_READ, MAP_PRIVATE, fd,
-                             (off_t)(t->offset - skip));
+  uint16_t *source = fd < 0 ? NULL : malloc(t->bytes);
+  int failed = !source || qd_weight_read_one(fd, source, t->offset, t->bytes);
   if (fd >= 0)
     close(fd);
-  if (file == MAP_FAILED)
+  if (failed) {
+    free(source);
     return EFAIL(e, "cannot read %s of the LFM3 draft", name);
-  qd_affine_quantize((const uint16_t *)(file + skip), rows, columns, w->group, w->bits,
+  }
+  qd_affine_quantize(source, rows, columns, w->group, w->bits,
                      stage_data(w->weight), stage_data(w->scales), stage_data(w->biases));
-  munmap(file, t->bytes + skip);
+  free(source);
   return 0;
 }
 

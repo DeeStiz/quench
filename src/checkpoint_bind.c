@@ -14,6 +14,7 @@
 #include "checkpoint.h"
 #include "decode_graph.h"
 #include "stage_device.h"
+#include "weight_read.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -136,23 +137,35 @@ static int sealed_copy(const void *data, uint64_t size) {
   return stage_seal_buffer((unsigned)handle) ? -1 : handle;
 }
 
-static int copy_tensor(int fd, qd_bound_tensor *t) {
-  int handle = stage_buffer(t->bytes);
-  uint8_t *data = handle < 0 ? NULL : stage_data((unsigned)handle);
-  if (!data)
-    return -1;
-  for (uint64_t done = 0; done < t->bytes;) {
-    ssize_t n = pread(fd, data + done, t->bytes - done, (off_t)(t->offset + done));
-    if (n < 0 && errno == EINTR)
+// Copies the tensors [i, end) of a shard that the GPU can't read in place, all in
+// one read.
+static int copy_tensors(qd_weights *w, int fd, const qd_bind_record *records, uint32_t i,
+                        uint32_t end, char *error, size_t size) {
+  qd_weight_piece *pieces = malloc((end - i) * sizeof *pieces);
+  if (!pieces)
+    return fail(error, size, "out of memory%s%s", "", "");
+  uint32_t n = 0;
+  int status = 0;
+  for (uint32_t j = i; j < end && !status; ++j) {
+    qd_bound_tensor *t = &w->tensors[j];
+    if (records[j].zero_copy)
       continue;
-    if (n <= 0)
-      return -1;
-    done += (uint64_t)n;
+    int handle = stage_buffer(t->bytes);
+    void *data = handle < 0 ? NULL : stage_data((unsigned)handle);
+    if (!data) {
+      status = fail(error, size, "cannot copy %s%s", t->name, "");
+      break;
+    }
+    t->handle = (uint32_t)handle;
+    pieces[n++] = (qd_weight_piece){data, t->offset, t->bytes};
   }
-  if (stage_seal_buffer((unsigned)handle))
-    return -1;
-  t->handle = (uint32_t)handle;
-  return 0;
+  if (!status && qd_weight_read(fd, pieces, n))
+    status = fail(error, size, "cannot read %s: %s", w->tensors[i].shard, strerror(errno));
+  free(pieces);
+  for (uint32_t j = i; j < end && !status; ++j)
+    if (!records[j].zero_copy && stage_seal_buffer(w->tensors[j].handle))
+      status = fail(error, size, "cannot copy %s%s", w->tensors[j].name, "");
+  return status;
 }
 
 // Binds tensors [i, end) of one shard: a tensor read in place is a slice of
@@ -162,13 +175,12 @@ static int bind_shard(qd_weights *w, int fd, const qd_bind_record *records,
                       uint32_t end, char *error, size_t size) {
   int backing = -1;
   uint32_t mapped = UINT32_MAX;
+  if (copy_tensors(w, fd, records, i, end, error, size))
+    return -1;
   for (; i < end; ++i) {
     qd_bound_tensor *t = &w->tensors[i];
-    if (!records[i].zero_copy) {
-      if (copy_tensor(fd, t))
-        return fail(error, size, "cannot copy %s%s", t->name, "");
+    if (!records[i].zero_copy)
       continue;
-    }
     while (*k < spans && layout[*k].first + layout[*k].count <= i)
       ++*k;
     if (*k == spans || layout[*k].first > i)

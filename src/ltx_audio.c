@@ -2,6 +2,7 @@
 // Self-contained (no shared mutable globals with ltx_decode/ltx_dit) so audio
 // and video decoding can run sequentially or concurrently safely.
 #include "ltx.h"
+#include "weight_read.h"
 #include <math.h>
 #include <mlx/c/mlx.h>
 #include <stdbool.h>
@@ -470,6 +471,7 @@ sd_tensor_t *ltx_audio_decode(const char *dir, const sd_tensor_t *latent,
 
   a_release(&ctx, 0);
   mlx_map_string_to_array_free(ctx.weights);
+  qd_file_cache_drop(path); // MLX read it through the file cache
   mlx_stream_free(ctx.stream);
   mlx_clear_cache();
   return out;

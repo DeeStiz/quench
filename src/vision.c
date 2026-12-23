@@ -3,6 +3,7 @@
 #include "vision_input.h"
 #include "vision_metal.h"
 #include "vision_tower.h"
+#include "weight_read.h"
 #include <Accelerate/Accelerate.h>
 #include <dispatch/dispatch.h>
 #include <fcntl.h>
@@ -69,9 +70,9 @@ static int load(tower *t, int layer, const char *name, const char *suffix,
       break;
     // Read into the upper half of the scratch buffer, then widen in place.
     unsigned char *raw = (unsigned char *)dst + q->bytes;
-    ssize_t n = pread(fd, raw, q->bytes, (off_t)q->offset);
+    int failed = qd_weight_read_one(fd, raw, q->offset, q->bytes);
     close(fd);
-    if (n != (ssize_t)q->bytes)
+    if (failed)
       break;
     widen(dst, rows * cols);
     return 0;

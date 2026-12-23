@@ -9,6 +9,7 @@
 #include "vision_input.h"
 #include "vision_metal.h"
 #include "vision_tower.h"
+#include "weight_read.h"
 #include <Accelerate/Accelerate.h>
 #include <dispatch/dispatch.h>
 #include <fcntl.h>
@@ -160,10 +161,8 @@ static int add_pos_embed(qv_tower *ctx, float *x, int D, int pH, int pW) {
   size_t bx = (size_t)pW * D * 2u, by = (size_t)pH * D * 2u;
   uint16_t *rx = malloc(bx), *ry = malloc(by);
   int ok = rx && ry &&
-           pread(fd, rx, bx, (off_t)t->offset) == (ssize_t)bx &&
-           pread(fd, ry, by,
-                 (off_t)(t->offset + (size_t)G4V_POS_TABLE * D * 2u)) ==
-               (ssize_t)by;
+           !qd_weight_read_one(fd, rx, t->offset, bx) &&
+           !qd_weight_read_one(fd, ry, t->offset + (size_t)G4V_POS_TABLE * D * 2u, by);
   close(fd);
   if (!ok) {
     free(rx);
