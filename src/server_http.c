@@ -77,6 +77,8 @@ void respond(connection *c, int status, const char *type,
   if (c->sse) {
     if (c->anthropic)
       send_all(c, "event: error\n", 13);
+    if (c->responses)
+      send_all(c, "event: response.failed\n", 23);
     send_all(c, "data: ", 6);
     send_all(c, body, len);
     send_all(c, "\n\n", 2);
@@ -109,6 +111,14 @@ void respond_error(connection *c, int status, const char *type,
     respond_json(c, status, qa_error_json(status, type, message));
     return;
   }
+  if (c->responses && c->sse) {
+    respond_json(c, status,
+                 json_pack("{s:s,s:i,s:{s:s,s:s,s:s,s:[],s:{s:s,s:s}}}", "type", "response.failed",
+                           "sequence_number", 0, "response", "id", "resp_0", "object", "response",
+                           "status", "failed", "output", "error", "code", code ? code : type,
+                           "message", message));
+    return;
+  }
   respond_json(c, status,
                json_pack("{s:{s:s,s:s,s:s?}}", "error", "message", message,
                          "type", type, "code", code));
@@ -117,9 +127,11 @@ void respond_error(connection *c, int status, const char *type,
 void respond_refusal(connection *c, const char *param, const char *message) {
   const char *type = "invalid_request_error", *openai = "response_format:";
   char named[600];
-  if (c->anthropic && !strncmp(message, openai, strlen(openai))) {
-    snprintf(named, sizeof named, "output_config.format:%s", message + strlen(openai));
+  const char *own = c->anthropic ? "output_config.format" : c->responses ? "text.format" : NULL;
+  if (own && !strncmp(message, openai, strlen(openai))) {
+    snprintf(named, sizeof named, "%s:%s", own, message + strlen(openai));
     message = named;
+    param = own;
   }
   respond_json(c, 400, c->anthropic
                            ? qa_error_json(400, type, message)

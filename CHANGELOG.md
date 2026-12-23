@@ -6,6 +6,7 @@ Changes in each release, newest first. The archives and their checksums are on t
 
 - **Replies in the form you ask for.** `response_format` holds a reply to JSON or to a JSON Schema, and `tool_choice` can require a tool call or name the function. 0.2.0 refuses these requests, and older versions ignored the fields. Apple's Foundation Models framework can use guided generation with Quench. See [structured replies](docs/server-api.md#structured-replies).
 - **Claude Code works with its tools.** Its requests got a 400, because `/v1/messages` refused system messages inside a conversation and `adaptive` thinking. It now takes both, follows `output_config.effort`, and leaves out tools marked `defer_loading` until they are needed. A tool result without content no longer fails. See [how to connect it](docs/server.md#claude-code).
+- **Codex.** The server answers `/v1/responses`, the only API that current versions of the Codex CLI speak, with streaming, function tools, reasoning and output schemas. See [the setup](docs/server.md#codex) and [what is supported](docs/server-api.md#responses-api).
 
 ## 0.2.0
 

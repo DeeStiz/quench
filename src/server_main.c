@@ -21,6 +21,7 @@
 #include "server_internal.h"
 #include "adapter.h"
 #include "api_anthropic.h"
+#include "api_responses.h"
 #include "chat.h"
 #include "chat_form.h"
 #include "chat_request.h"
@@ -129,6 +130,7 @@ typedef struct {
   int stream;
   int anthropic;
   qa_stream qa;
+  qr_reply qr; // for /v1/responses, which c->responses says
   const char *id, *model;
   long created;
   qc_parser *parser;
@@ -167,6 +169,13 @@ static int qa_emit_conn(void *ctx, const char *data, size_t len) {
 }
 
 static void flush_sse(reply *x) {
+  if (x->c->responses) {
+    // Only one of the two holds text (deliver_content, out_reasoning).
+    qr_push(&x->qr, 1, x->sse_reasoning.data, x->sse_reasoning.len);
+    qr_push(&x->qr, 0, x->sse_content.data, x->sse_content.len);
+    x->sse_reasoning.len = x->sse_content.len = 0;
+    return;
+  }
   if (x->anthropic) {
     if (x->sse_reasoning.len) {
       qa_stream_push_thinking(&x->qa, x->sse_reasoning.data,
@@ -243,6 +252,9 @@ static void out_call(void *context, const char *name, const char *arguments) {
     flush_sse(x);
     if (x->anthropic) {
       qa_stream_push_tool_use(&x->qa, id, name, arguments);
+      json_decref(call);
+    } else if (x->c->responses) {
+      qr_push_call(&x->qr, id, name, arguments);
       json_decref(call);
     } else {
       sse(x, chunk(x, json_pack("{s:[o]}", "tool_calls", call), NULL));
@@ -974,7 +986,7 @@ static void chat_locked(server *s, connection *c, json_t *body,
                   switched == -2 ? "insufficient_memory" : NULL, error);
     return;
   }
-  if (c->anthropic && qc_place_system(s->tokenizer, messages)) {
+  if ((c->anthropic || c->responses) && qc_place_system(s->tokenizer, messages)) {
     respond_error(c, 500, "server_error", NULL, "out of memory");
     return;
   }
@@ -1172,7 +1184,9 @@ static void chat_locked(server *s, connection *c, json_t *body,
              .created = (long)time(NULL), .calls = json_array(), .loop = loop, .guard = guard,
              .think_close = qc_reasoning_close_id(s->tokenizer)};
   char id[48];
-  snprintf(id, sizeof id, x.anthropic ? "msg_%08x%08x" : "chatcmpl-%08x%08x",
+  snprintf(id, sizeof id, x.anthropic    ? "msg_%08x%08x"
+                          : c->responses ? "resp_%08x%08x"
+                                         : "chatcmpl-%08x%08x",
            arc4random(), arc4random());
   x.id = id;
   x.model = requested ? requested : s->cfg->models[s->active].name;
@@ -1194,6 +1208,8 @@ static void chat_locked(server *s, connection *c, json_t *body,
     if (x.anthropic) {
       qa_stream_init(&x.qa, qa_emit_conn, c);
       qa_stream_start(&x.qa, x.id, x.model, count, 0);
+    } else if (c->responses) {
+      qr_start(&x.qr, c->responses, x.id, x.model, x.created, qa_emit_conn, c);
     } else {
       sse(&x, chunk(&x, json_pack("{s:s,s:s}", "role", "assistant", "content", ""), NULL));
     }
@@ -1328,6 +1344,8 @@ static void chat_locked(server *s, connection *c, json_t *body,
     say("request failed: %s", why);
     if (x.stream && x.anthropic)
       qa_stream_error(&x.qa, "api_error", why);
+    else if (x.stream && c->responses)
+      qr_fail(&x.qr, NULL, why);
     else if (x.stream)
       sse(&x, json_pack("{s:{s:s,s:s}}", "error", "message", why, "type", "server_error"));
     else
@@ -1337,6 +1355,33 @@ static void chat_locked(server *s, connection *c, json_t *body,
   } else if (x.stream && x.anthropic) {
     const char *sr = qa_map_stop_reason(finish, x.call_count > 0, sequence != NULL);
     qa_stream_finish(&x.qa, sr, sequence, completion);
+  } else if (c->responses) {
+    if (!x.stream) {
+      qr_start(&x.qr, c->responses, x.id, x.model, x.created, NULL, NULL);
+      qr_push(&x.qr, 1, x.reasoning.data, x.reasoning.len);
+      qr_push(&x.qr, 0, x.content.data, x.content.len);
+      size_t i;
+      json_t *call;
+      json_array_foreach(x.calls, i, call) {
+        const json_t *fn = json_object_get(call, "function");
+        qr_push_call(&x.qr, json_string_value(json_object_get(call, "id")),
+                     json_string_value(json_object_get(fn, "name")),
+                     json_string_value(json_object_get(fn, "arguments")));
+      }
+    }
+    json_t *spent = usage(count, completion, result.reused, &x);
+    json_t *whole = qr_finish(&x.qr, finish, spent);
+    json_decref(spent);
+    if (!whole || x.qr.failed) {
+      json_decref(whole);
+      // A stream that lost its reader needs no last event.
+      if (!c->broken)
+        respond_error(c, 500, "server_error", NULL, "the reply could not be written as JSON");
+    } else if (x.stream) {
+      json_decref(whole);
+    } else {
+      respond_json(c, 200, whole);
+    }
   } else if (x.stream) {
     sse(&x, chunk(&x, json_object(), finish));
     json_t *options = json_object_get(body, "stream_options");
@@ -1410,6 +1455,7 @@ cleanup:
   qc_buf_free(&x.sse_reasoning);
   qc_buf_free(&x.sse_content);
   qc_stops_free(&x.stops);
+  qr_reply_free(&x.qr);
   json_decref(x.calls);
   qt_ids_free(&ids);
 }
@@ -1609,6 +1655,24 @@ static void anthropic_messages(server *s, connection *c, request *r) {
   chat_with_body(s, c, r, body);
 }
 
+static void openai_responses(server *s, connection *c, request *r) {
+  json_error_t je;
+  json_t *in = json_loadb(r->body ? r->body : "", r->body_len, JSON_ALLOW_NUL, &je);
+  json_t *body = NULL;
+  qr_request asked = {0};
+  char err[512] = "the body is not a JSON object";
+  int bad = !json_is_object(in) || qr_to_chat_request(in, &body, &asked, err, sizeof err);
+  json_decref(in);
+  if (bad) {
+    respond_error(c, 400, "invalid_request_error", NULL, err);
+    return;
+  }
+  c->responses = &asked;
+  chat_with_body(s, c, r, body);
+  c->responses = NULL;
+  qr_request_free(&asked);
+}
+
 static void systemone(server *s, connection *c, const request *r) {
   if (!s->classifier) {
     respond_error(c, 404, "invalid_request_error", "no_decision_model",
@@ -1792,6 +1856,8 @@ static void route(server *s, connection *c, request *r, const char *path) {
     chat(s, c, r);
   } else if (!strcmp(r->method, "POST") && !strcmp(path, "/messages")) {
     anthropic_messages(s, c, r);
+  } else if (!strcmp(r->method, "POST") && !strcmp(path, "/responses")) {
+    openai_responses(s, c, r);
   } else if (!strcmp(r->method, "POST") && !strcmp(path, "/embeddings")) {
     int status;
     const char *message;

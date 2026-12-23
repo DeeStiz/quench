@@ -7,6 +7,7 @@ Companion to [server.md](server.md) and [server-lanes.md](server-lanes.md).
 - [`POST /v1/systemone`](decision.md) returns a single JSON response with named decisions.
 - `POST /v1/chat/completions`, streaming (server-sent events, with `stream_options.include_usage`) or not.
 - `POST /v1/messages` ([`src/api_anthropic.c`](../src/api_anthropic.c)), a thin Anthropic Messages API translator over the same chat queue, renderer and engine path. Accepts `x-api-key` or `Authorization: Bearer` when `--api-key` is set, `system`, `messages` (`text`, base64 `image`, `thinking`, `tool_use`, `tool_result`, and [system messages](#system-messages-inside-a-conversation)), `tools`, `tool_choice` (all four types, and `disable_parallel_tool_use`), `output_config.format` and a tool's `strict` ([structured replies](#structured-replies)), [`thinking` and `output_config.effort`](#thinking-and-effort-on-v1messages), `stop_sequences`, `metadata.user_id`, and `stream` (emitting `message_start`, `content_block_*`, `message_delta` and `message_stop`). When a stop string ends a reply, `stop_sequence` names the match in the response or final `message_delta`. Errors return Anthropic `{"type":"error","error":{...}}` JSON.
+- `POST /v1/responses` ([`src/api_responses.c`](../src/api_responses.c)), the part of the OpenAI Responses API that the Codex CLI uses, over the same path. See [what it supports](#responses-api).
 - `GET /health` reports service health.
 - `GET /v1/quench/queue` reports the [request queue](server.md#request-queue): the running request's age, the requests waiting, and counts since startup.
 - `GET /v1/opencode/models` serves [OpenCode discovery](server.md#pointing-a-client-at-it) with the same API key policy as `/v1/models`.
@@ -160,6 +161,8 @@ For Qwen4, each tool call is sent whole when its closing tag arrives, with argum
 
 ### System messages inside a conversation
 
+This applies to `/v1/messages`, and to later `system` and `developer` messages on [`/v1/responses`](#responses-api).
+
 On `/v1/messages`, `messages` can hold `{"role": "system"}` entries, as the [Messages API](https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages) defines them: instructions from the operator that hold from their place on. Claude Code sends one after your first message. Such a message must come right after a `user` message, and be the last message or come before an `assistant` message. Anywhere else gets a 400 that names it. So does content of an unknown type.
 
 Where it goes depends on the model's chat format ([`src/chat_late_system.c`](../src/chat_late_system.c)):
@@ -168,8 +171,8 @@ Where it goes depends on the model's chat format ([`src/chat_late_system.c`](../
 |---|---|
 | Qwen4, Inkling-2, Muse Glimmer, Nemotron-H, LFM3, Gemma 4 | A system turn where the message stands |
 | Qwen3, Llama 3 | The same, if the checkpoint's own template allows it. Qwen's and Meta's do |
-| Mistral 5 NemoChonk | A system turn after a user message, and as below after a tool result |
-| Qwen3.5, Qwen3.8 and templates that refuse, drop or move it | At the end of the user turn before it, inside `<system-reminder>` tags |
+| Mistral 5 NemoChonk | A system turn after a user message, and as below after a tool result or an answer |
+| Qwen3.5, Qwen3.8 and templates that refuse, drop or move it | At the end of the user turn before it, inside `<system-reminder>` tags. After a tool result or an answer it gets a user turn of its own |
 
 The last row is what the API documentation advises for models without this role. No text is lost, but the model reads it as part of a user turn, so it has no more authority than the user.
 
@@ -181,7 +184,7 @@ The last row is what the API documentation advises for models without this role.
 
 A tool with `defer_loading: true` stays out of the prompt until a `tool_addition` block, or a `tool_reference` block in a tool result, names it. Tools are listed at the start of the prompt, so after a change the model reads the whole prompt again.
 
-## Thinking and effort on `/v1/messages`
+### Thinking and effort on `/v1/messages`
 
 | Field | Effect |
 |---|---|
@@ -192,7 +195,35 @@ A tool with `defer_loading: true` stays out of the prompt until a `tool_addition
 
 Quench returns the full thinking text whatever `thinking.display` says, without a signature. Send it back unchanged: with some models it is part of the next prompt. `context_management` is ignored, so nothing is cleared from the history.
 
-## Structured replies
+### Responses API
+
+`POST /v1/responses` covers what the Codex CLI 0.179 sends ([setup](server.md#codex)). Other clients can use the same part. A field, item or tool that isn't listed here gets a 400 that names it.
+
+| Field | Support |
+|---|---|
+| `input` | A string, or an array of the items below |
+| `instructions` | Goes before the first message |
+| `tools` | `function`, with optional `strict`. Functions in a `namespace` reach the model as `NAMESPACE__NAME`, and calls come back with `namespace` and `name` apart. `web_search` is accepted because Codex always sends it, but the model isn't shown it and nothing is searched |
+| `tool_choice`, `parallel_tool_calls`, `text.format` | As in [structured replies](#structured-replies). `text.format` is `response_format` with the schema one level higher |
+| `reasoning` | `effort` as `reasoning_effort`. `summary` is accepted, but no summary is written: you get the reasoning itself |
+| `include` | Only `reasoning.encrypted_content` |
+| `max_output_tokens`, `temperature`, `top_p`, `stream` | As in chat completions |
+| `store` | Only `false`, which is also the default here. There is no `previous_response_id`, so send the whole conversation |
+| `truncation` | Only `disabled` |
+| `metadata`, `client_metadata`, `user`, `safety_identifier`, `prompt_cache_key`, `prompt_cache_options`, `prompt_cache_retention`, `service_tier`, `stream_options` | Accepted without effect on the reply. `user` tells clients apart in the [request queue](server.md#request-queue) |
+
+| Input item | Content |
+|---|---|
+| `message` | `input_text` for `user`, `system` and `developer`, `output_text` and `refusal` for `assistant`. A `user` message can hold `input_image` with a `data:` URL, if the model takes images |
+| `reasoning` | Its `content`, or an `encrypted_content` that Quench wrote |
+| `function_call` | `call_id`, `name`, `namespace`, `arguments` |
+| `function_call_output` | Text, or an array of `input_text` and `input_image`. Images go into a user message after the tool results, because chat formats take them only there |
+
+- **Output.** The reply holds `reasoning`, `message` and `function_call` items. A stream sends the published events for them and ends with `response.completed`, `response.incomplete` when `max_output_tokens` or the context ran out, or `response.failed`. There is no `[DONE]`.
+- **Reasoning isn't encrypted.** With `include`, `encrypted_content` holds the reasoning as plain text after `quench-reasoning:`. Codex sends back only that field, and some models need their earlier reasoning in the prompt. Reasoning from another service can't be read and gets a 400, so start a new thread when you switch a client to Quench.
+- **Prompt reuse.** When you send the output items back unchanged, the next prompt starts with the same tokens and only the new part is read.
+
+### Structured replies
 
 A request can fix the form of its reply. The server then rules out every token that would break it, in all chat families and with any kind of drafting. Reasoning stays free.
 

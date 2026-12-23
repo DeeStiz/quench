@@ -10,10 +10,14 @@
 
 #define FIRST "quench-first"
 #define LATER "quench-later"
+#define NEXT "quench-next"
 
-static json_t *example(const char *role, int after_tool) {
+// The turn that a system message follows.
+enum { AFTER_USER, AFTER_TOOL, AFTER_ASSISTANT, PLACES };
+
+static json_t *example(const char *role, int place) {
   json_t *m = json_pack("[{s:s,s:s}]", "role", "user", "content", FIRST);
-  if (after_tool) {
+  if (place == AFTER_TOOL) {
     json_array_append_new(
         m, json_pack("{s:s,s:s,s:[{s:s,s:s,s:{s:s,s:s}}]}", "role", "assistant", "content", "",
                      "tool_calls", "id", "call00001", "type", "function", "function", "name",
@@ -21,12 +25,16 @@ static json_t *example(const char *role, int after_tool) {
     json_array_append_new(m, json_pack("{s:s,s:s,s:s,s:s}", "role", "tool", "tool_call_id",
                                        "call00001", "name", "look", "content", FIRST));
   }
+  if (place == AFTER_ASSISTANT)
+    json_array_append_new(m, json_pack("{s:s,s:s}", "role", "assistant", "content", FIRST));
   json_array_append_new(m, json_pack("{s:s,s:s}", "role", role, "content", LATER));
+  if (place == AFTER_ASSISTANT)
+    json_array_append_new(m, json_pack("{s:s,s:s}", "role", "user", "content", NEXT));
   return m;
 }
 
-static int render(const qt_tokenizer *t, const char *role, int after_tool, qc_buf *text) {
-  json_t *messages = example(role, after_tool);
+static int render(const qt_tokenizer *t, const char *role, int place, qc_buf *text) {
+  json_t *messages = example(role, place);
   char why[512];
   qt_ids ids = {0};
   int status = qc_render(t, messages, NULL,
@@ -38,17 +46,19 @@ static int render(const qt_tokenizer *t, const char *role, int after_tool, qc_bu
   return status;
 }
 
-// 1 when the format writes a system message after a user turn, or after a tool
-// result, in that place and not as if the user had written it.
-static int keeps_place(const qt_tokenizer *t, int after_tool) {
+// 1 when the format writes a system message at this place where it stands, and
+// not as if the user had written it.
+static int keeps_place(const qt_tokenizer *t, int place) {
   qc_buf system = {0}, user = {0};
   int keeps = 0;
-  if (!render(t, "system", after_tool, &system)) {
-    const char *first = system.data, *next;
+  if (!render(t, "system", place, &system)) {
+    const char *first = system.data, *next, *later, *end;
     while (first && (next = strstr(first + 1, FIRST)))
       first = next;
-    keeps = first != system.data && strstr(first, LATER) &&
-            (render(t, "user", after_tool, &user) || strcmp(system.data, user.data));
+    later = first ? strstr(first, LATER) : NULL;
+    end = later && place == AFTER_ASSISTANT ? strstr(later, NEXT) : later;
+    keeps = first != system.data && end &&
+            (render(t, "user", place, &user) || strcmp(system.data, user.data));
   }
   qc_buf_free(&system);
   qc_buf_free(&user);
@@ -65,7 +75,7 @@ static int put(qc_buf *b, const json_t *string) {
 }
 
 // Moves the system message at place into the user turn before it, or into a
-// user turn of its own after a tool result.
+// user turn of its own after a tool result or an answer.
 static int remind(json_t *messages, size_t place) {
   const json_t *text = json_object_get(json_array_get(messages, place), "content");
   json_t *before = json_array_get(messages, place - 1), *given = json_object_get(before, "content");
@@ -88,7 +98,7 @@ static int remind(json_t *messages, size_t place) {
 }
 
 int qc_place_system(const qt_tokenizer *t, json_t *messages) {
-  int keeps[2] = {-1, -1};
+  int keeps[PLACES] = {-1, -1, -1};
   for (size_t i = 1; i < json_array_size(messages);) {
     if (!is(json_array_get(messages, i), "system")) {
       ++i;
@@ -97,10 +107,13 @@ int qc_place_system(const qt_tokenizer *t, json_t *messages) {
     size_t turn = i - 1;
     while (turn && is(json_array_get(messages, turn), "system"))
       --turn;
-    int after_tool = is(json_array_get(messages, turn), "tool");
-    if (keeps[after_tool] < 0)
-      keeps[after_tool] = keeps_place(t, after_tool);
-    if (keeps[after_tool]) {
+    const json_t *before = json_array_get(messages, turn);
+    int place = is(before, "tool")        ? AFTER_TOOL
+                : is(before, "assistant") ? AFTER_ASSISTANT
+                                          : AFTER_USER;
+    if (keeps[place] < 0)
+      keeps[place] = keeps_place(t, place);
+    if (keeps[place]) {
       ++i;
       continue;
     }

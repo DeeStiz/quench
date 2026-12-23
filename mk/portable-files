@@ -171,6 +171,10 @@ src/api_anthropic.c
 src/api_anthropic.h
 tests/api_anthropic_test.c
 mk/api_anthropic.mk
+src/api_responses.c
+src/api_responses.h
+tests/api_responses_test.c
+mk/api_responses.mk
 # Both chat endpoints use the same stop matcher.
 mk/chat_request.mk
 src/chat_request.c
