@@ -83,6 +83,10 @@ static uint32_t other_name(qjs_builder *b, const char *close, const spelled *nam
                            size_t depth, uint32_t other, uint32_t next) {
   uint32_t taken[4] = {0}, at = QG_NONE;
   int special = 0, declared = count && names->len == depth;
+  // Names have no part of the text that strings must not contain.
+  const uint8_t never = b->never && !close ? (uint8_t)*b->never : 0;
+  if (never)
+    taken[never >> 5] |= 1u << (never & 31);
   while (count && names->len == depth)
     ++names, --count;
   while (count && qg_places(b->g) < QG_MAX_PLACES) {
@@ -90,7 +94,7 @@ static uint32_t other_name(qjs_builder *b, const char *close, const spelled *nam
     uint8_t c = (uint8_t)names->name[depth];
     while (same < count && (uint8_t)names[same].name[depth] == c)
       ++same;
-    if (c >= 0x80 || c == '\\') {
+    if (c >= 0x80 || c == '\\' || c == never) {
       special = 1;
     } else {
       taken[c >> 5] |= 1u << (c & 31);
@@ -151,6 +155,7 @@ qjs_builder *qjs_new(qg_grammar *g, uint32_t mark, const char *spelled) {
   b->g = g;
   b->mark = mark;
   b->stop = mark == QG_NONE ? NULL : spelled;
+  b->never = mark == QG_NONE ? spelled : NULL;
   b->no_members = json_pack("{s:{}}", "properties");
   b->anything = json_object();
   prepare(b);
@@ -300,6 +305,23 @@ static int contains(const char *s, size_t n, const char *part) {
   return 0;
 }
 
+// JSON text without b->never, by a needless escape: "<\/a>" is "</a>".
+static char *guarded(const qjs_builder *b, char *json, size_t *len) {
+  size_t k = b->never ? strlen(b->never) : 0, n = 0;
+  if (!json || !k || !contains(json, *len, b->never))
+    return json;
+  char *out = malloc(*len + *len / k + 1);
+  for (size_t i = 0; out && i < *len; ++i) {
+    out[n++] = json[i];
+    if (*len - i >= k && !memcmp(json + i, b->never, k))
+      out[n++] = '\\';
+  }
+  free(json);
+  if (out)
+    out[*len = n] = 0;
+  return out;
+}
+
 // A string's text between what opens and closes it, or NULL when that cannot
 // hold it.
 static char *inside(const qjs_builder *b, const json_t *v, size_t *len) {
@@ -313,7 +335,7 @@ static char *inside(const qjs_builder *b, const json_t *v, size_t *len) {
     *len = n;
     return copy;
   }
-  char *out = quoted(s, n, len);
+  char *out = guarded(b, quoted(s, n, len), len);
   if (out) {
     *len -= 2;
     memmove(out, out + 1, *len);
@@ -489,7 +511,7 @@ static uint32_t choices(qjs_builder *b, const json_t *schema, const json_t *valu
       continue;
     qg_word *w = &words[slots - 1 - others];
     w->next = plain ? close : QG_END;
-    w->text = literal(v, &w->len);
+    w->text = guarded(b, literal(v, &w->len), &w->len);
     if (w->text && plain && !reads_back(b, w->text, w->len, v)) {
       free((char *)w->text);
       w->text = NULL;
@@ -604,7 +626,7 @@ static char *written(const qjs_builder *b, const qjs_tags *tags, const char *nam
     if (n && !name[n])
       out = strdup(name);
   } else {
-    return quoted(name, strlen(name), len);
+    return guarded(b, quoted(name, strlen(name), len), len);
   }
   *len = out ? strlen(out) : 0;
   return out;

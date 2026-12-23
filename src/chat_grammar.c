@@ -24,7 +24,7 @@ typedef struct {
   const qc_reply_format *f;
   qg_grammar *g;
   qjs_builder *json;    // writes values as JSON
-  qjs_builder *marked;  // writes them as Gemma 4 does
+  qjs_builder *special; // writes them as Gemma 4's or Muse Glimmer's calls need them
   callable *functions;
   size_t count;
   uint32_t content; // the rule for JSON content, or QG_NONE
@@ -194,7 +194,7 @@ static uint32_t gemma_arguments(reply *r, const callable *f) {
   char why[300] = "";
   if (f->name[strspn(f->name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")])
     return refuse(r, f, "this model's tool calls cannot write the name");
-  uint32_t rule = qjs_object(r->marked, f->parameters, 1, !f->strict, why, sizeof why);
+  uint32_t rule = qjs_object(r->special, f->parameters, 1, !f->strict, why, sizeof why);
   return rule == QG_NONE ? refuse(r, f, why)
                          : qg_call(r->g, rule, marker(r, "<tool_call|>", QG_END));
 }
@@ -245,6 +245,9 @@ static uint32_t inkling_reply(reply *r) {
 
 // ---- Muse Glimmer: a reply of several messages, each with an addressee -----------
 
+// The reader ends a value here, even within the quotes of a JSON string.
+static const char k_glimmer_stop[] = "</atem:parameter>";
+
 // Names in tags are written as buf_put_esc_attr in src/chat_muse_glimmer.c does.
 static char *glimmer_name(const char *name) {
   static const char *const escapes[] = {"&&amp;", "\"&quot;", "'&#39;", "<&lt;", ">&gt;"};
@@ -270,7 +273,7 @@ static uint32_t glimmer_next(reply *r, uint32_t next) {
 }
 
 static uint32_t glimmer_arguments(reply *r, const callable *f) {
-  static const qjs_tags tags = {"<atem:parameter name=\"", "\">", "</atem:parameter>", "\n",
+  static const qjs_tags tags = {"<atem:parameter name=\"", "\">", k_glimmer_stop, "\n",
                                glimmer_name, qc_decode_value_json};
   static const char *const taken[] = {"self", "user", "commentary"};
   char why[300] = "";
@@ -278,7 +281,7 @@ static uint32_t glimmer_arguments(reply *r, const callable *f) {
     if (!strcmp(f->name, taken[i]))
       return refuse(r, f, "this model's tool calls cannot write the name");
   uint32_t at = text(r, "</atem:invoke>\n</atem:function_calls>", QG_END);
-  at = qjs_members(r->json, f->parameters, &tags, !f->strict, at, why, sizeof why);
+  at = qjs_members(r->special, f->parameters, &tags, !f->strict, at, why, sizeof why);
   if (at == QG_NONE)
     return refuse(r, f, why);
   char *name = glimmer_name(f->name);
@@ -379,7 +382,9 @@ qg_grammar *qc_reply_grammar(const qt_tokenizer *t, const qc_reply_format *f, ch
   r.barred_count = qc_stop_ids(t, r.barred);
   if (!r.g || !(r.json = qjs_new(r.g, QG_NONE, NULL)) ||
       (qt_format(t) == QT_FORMAT_GEMMA4 &&
-       !(r.marked = qjs_new(r.g, qc_special_id(t, "<|\"|>"), "<|\"|>")))) {
+       !(r.special = qjs_new(r.g, qc_special_id(t, "<|\"|>"), "<|\"|>"))) ||
+      (qt_format(t) == QT_FORMAT_MUSE_GLIMMER &&
+       !(r.special = qjs_new(r.g, QG_NONE, k_glimmer_stop)))) {
     qc_fail(error, error_size, "out of memory");
     goto done;
   }
@@ -408,7 +413,7 @@ qg_grammar *qc_reply_grammar(const qt_tokenizer *t, const qc_reply_format *f, ch
   }
 done:
   qjs_free(r.json);
-  qjs_free(r.marked);
+  qjs_free(r.special);
   free(r.functions);
   if (start != QG_NONE)
     return r.g;

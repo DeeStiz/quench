@@ -438,10 +438,11 @@ static int holds(const pattern *p, const charset *s, uint32_t c) {
 // One character of the set, as it is written inside a string.
 static uint32_t one_of(pattern *p, charset *s, uint32_t next) {
   const char *stop = p->b->stop; // without it, JSON's escapes apply
+  const unsigned never = !stop && p->b->never ? (uint8_t)*p->b->never : 0;
   uint8_t plain[64][2];
   size_t n = 0;
   for (unsigned c = stop ? 1 : 0x20; c < 0x7F; ++c) {
-    if ((stop ? c == '\r' || c == (uint8_t)*stop : c == '"' || c == '\\') || !holds(p, s, c))
+    if ((stop ? c == '\r' || c == (uint8_t)*stop : c == '"' || c == '\\') || c == never || !holds(p, s, c))
       continue;
     if (n && plain[n - 1][1] == c - 1)
       plain[n - 1][1] = (uint8_t)c;
@@ -467,6 +468,8 @@ static uint32_t one_of(pattern *p, charset *s, uint32_t next) {
       snprintf(text[count++], sizeof *text, "\\\"");
     if (!stop && holds(p, s, '\\'))
       snprintf(text[count++], sizeof *text, "\\\\");
+    if (never && holds(p, s, never))
+      snprintf(text[count++], sizeof *text, "\\u%04x", never);
     for (size_t i = 0; i < count; ++i)
       words[i] = (qg_word){text[i], strlen(text[i]), QG_END};
     uint32_t start = qg_words(p->g, words, count);

@@ -20,6 +20,7 @@ struct qjs_builder {
   //            up to the text stop, which also ends every other value.
   const char *stop;
   uint32_t mark;
+  const char *never; // JSON: text that no string contains as it stands, or NULL
   // plain: the reader of qjs_tags and the schema it knows, and whether it takes
   // quotes off a string.
   json_t *(*read)(const char *text, size_t len, const json_t *schema);

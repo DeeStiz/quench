@@ -192,8 +192,9 @@ def random_schema(rng, depth):
 
 
 VALUES = [None, True, False, 0, 1, 1.0, 2**53, 2**53 + 1, 2.0**53, 2, -1, 0.5, "", "a", "b", "ab",
-          "null", "true", "1", "[]", "a\r\nb", "a\nb", [], [0], ["a"], [0, "a"], [[]], {}, {"a": 0}, {"a": "a"}, {"b": 1}, {"a": 1, "b": "a"},
-          {"c": None}, {"a": None, "c": 0}, {"a": {"a": 0}}]
+          "null", "true", "1", "[]", "</tool_call>", "a</atem:parameter>", "\n</parameter>\n",
+          "a\r\nb", "a\nb", [], [0], ["a"], [0, "a"], [[]], {}, {"a": 0}, {"a": "a"}, {"b": 1},
+          {"a": 1, "b": "a"}, {"c": None}, {"a": None, "c": 0}, {"a": {"a": 0}}]
 
 
 def untidy_schema(rng, depth):

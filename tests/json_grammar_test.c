@@ -38,6 +38,7 @@ typedef enum {
   TAGGED, // the members of an object, between tags
   MARKED, // Gemma 4's: bare names, and strings between two MARKERs
   SORTED, // a function's arguments as JSON, by name
+  GUARDED, // JSON whose strings never contain "</p>" as it stands
 } form;
 
 // What the shared tool-call reader makes of a value (chat.c).
@@ -80,7 +81,8 @@ static int open_as(machine *m, form as, const char *schema, int relax) {
     fprintf(stderr, "bad test schema: %s\n%s\n", e.text, schema);
     exit(2);
   }
-  qjs_builder *b = as == MARKED ? qjs_new(m->g, MARKER, "<|\"|>") : qjs_new(m->g, QG_NONE, NULL);
+  qjs_builder *b = as == MARKED ? qjs_new(m->g, MARKER, "<|\"|>")
+                              : qjs_new(m->g, QG_NONE, as == GUARDED ? "</p>" : NULL);
   uint32_t rule = QG_NONE;
   if (as == TAGGED) {
     uint32_t start = qjs_members(b, json, &tags, relax, QG_END, m->error, sizeof m->error);
@@ -401,6 +403,26 @@ static const example k_sorted[] = {
      {"{}", "{\"a\":null,\"b\":{\"z\":1,\"y\":2}}", "{\"b\":{}}"}, {"{\"b\":{},\"a\":null}", "{\"b\":{\"y\":1,\"z\":2}}"}},
     {"null", {"{}", "{ }"}, {"{\"a\":1}", "null", ""}},
     {"{}", {"{}", "{\"a\":[1]}"}, {"1"}},
+};
+
+// As JSON, but the reader takes "</p>" for the end even inside a string.
+static const example k_guarded[] = {
+    {"{\"const\":\"</p>\"}", {"\"<\\/p>\""}, {"\"</p>\""}},
+    {"{\"type\":\"string\"}",
+     {"\"<p></b><</\"", "\"<\\/p>\"", "\"\\u003c/p>\"", "\"é</\""},
+     {"\"</p>\"", "\"<</p>\"", "\"a</p>b\""}},
+    {"{\"type\":\"string\",\"minLength\":2,\"maxLength\":5}",
+     {"\"<</b\"", "\"</\"", "\"<\\/p>\""},
+     {"\"</p>\"", "\"a</p>\"", "\"<\"", "\"<</b>b\""}},
+    {"{\"type\":\"string\",\"maxLength\":5000}", {"\"a<b<<\"", "\"<\\/p>\""}, {"\"</p>\""}},
+    {"{\"type\":\"string\",\"pattern\":\"^<[a-z/]+>$\"}", {"\"\\u003c/p>\""}, {"\"</p>\""}},
+    {"{\"enum\":[[\"</p>\"],{\"x\":\"a</p>\"}]}",
+     {"[\"<\\/p>\"]", "{\"x\":\"a<\\/p>\"}"},
+     {"[\"</p>\"]", "{\"x\":\"a</p>\"}"}},
+    {"{\"type\":\"object\",\"properties\":{\"</p>\":{}},\"additionalProperties\":{}}",
+     {"{\"<\\/p>\":1}", "{\"a\":\"<\"}"},
+     {"{\"</p>\":1}", "{\"a\":\"</p>\"}", "{\"a</p>\":1}"}},
+    {"{}", {"{\"a\":[\"</b>\"]}"}, {"{\"a\":[\"</p>\"]}", "{\"</p>\":1}"}},
 };
 
 static const struct {
@@ -735,6 +757,7 @@ int main(int argc, char **argv) {
   check_examples(TAGGED, k_tagged, sizeof k_tagged / sizeof *k_tagged);
   check_examples(MARKED, k_marked, sizeof k_marked / sizeof *k_marked);
   check_examples(SORTED, k_sorted, sizeof k_sorted / sizeof *k_sorted);
+  check_examples(GUARDED, k_guarded, sizeof k_guarded / sizeof *k_guarded);
   for (size_t i = 0; i < sizeof k_refused_forms / sizeof *k_refused_forms; ++i) {
     machine m;
     int ok = open_as(&m, k_refused_forms[i].as, k_refused_forms[i].schema, 0);

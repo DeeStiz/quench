@@ -10,6 +10,9 @@ enum {
   // In bare strings, which have neither quotes nor escapes:
   C_START = C_QUOTE, // the first byte of what ends the string
   C_WANTED = C_ESCAPE, // its next byte
+  // In JSON strings that must not contain a text (b->never):
+  C_FIRST = C_F4 + 1, // its first byte
+  C_NEXT, // the byte that would go on with it
 };
 
 static void json_classes(uint8_t c[256]) {
@@ -132,6 +135,8 @@ uint32_t qjs_character(qjs_builder *b, uint32_t next, uint32_t end) {
   to[C_PLAIN] = next;
   if (!b->stop) {
     json_classes(classes);
+    if (b->never) // only as an escape
+      classes[(uint8_t)*b->never] = C_BAD;
     to[C_QUOTE] = end;
     to[C_ESCAPE] = qg_call(b->g, b->escape, next);
     return qg_switch(b->g, classes, to);
@@ -159,6 +164,50 @@ static uint32_t quoted_rest(qjs_builder *b, uint32_t min, uint32_t max, uint32_t
   while (max--)
     at = qjs_character(b, at, max >= min ? next : QG_NONE);
   return at;
+}
+
+// The same without the text b->never, whose first byte occurs in it once. Place
+// (n, k) is after n characters, the last k of which are the beginning of that
+// text. Long counted strings leave out its first two bytes, which takes fewer
+// places. An escape can stand for any of them.
+static uint32_t guarded_rest(qjs_builder *b, uint32_t min, uint32_t max, uint32_t next) {
+  enum { FEW = 4096 };
+  qg_grammar *g = b->g;
+  const int endless = max == UINT32_MAX;
+  const uint32_t rows = (endless ? min : max) + 1; // endless: the last row is "or more"
+  uint32_t length = (uint32_t)strlen(b->never);
+  if (rows > FEW / length)
+    length = 2;
+  uint32_t *at = calloc((size_t)rows * length, sizeof *at);
+  if (!at)
+    return QG_NONE;
+  for (uint32_t k = 0; k < length; ++k)
+    at[(rows - 1) * length + k] = endless ? qg_loop(g) : QG_NONE;
+  for (uint32_t n = rows; n-- && qg_places(g) < QG_MAX_PLACES;) {
+    const uint32_t *after = n + 1 < rows ? at + (n + 1) * length : endless ? at + n * length : NULL;
+    for (uint32_t k = length; k--;) {
+      uint32_t to[QG_CLASSES], other = after ? after[0] : QG_NONE;
+      uint8_t classes[256];
+      nowhere(to);
+      json_classes(classes);
+      classes[(uint8_t)b->never[0]] = C_FIRST;
+      classes[(uint8_t)b->never[k]] = C_NEXT;
+      beyond_ascii(b, to, other);
+      to[C_PLAIN] = other;
+      to[C_QUOTE] = n >= min ? next : QG_NONE;
+      to[C_ESCAPE] = qg_call(g, b->escape, other);
+      to[C_FIRST] = after ? after[1] : QG_NONE;
+      to[C_NEXT] = after && k + 1 < length ? after[k + 1] : QG_NONE;
+      uint32_t here = qg_switch(g, classes, to);
+      if (endless && n + 1 == rows)
+        qg_loop_close(g, at[n * length + k], here, QG_NONE);
+      else
+        at[n * length + k] = here;
+    }
+  }
+  uint32_t start = at[0];
+  free(at);
+  return start;
 }
 
 // A bare string ends where stop first appears in full; until then, what
@@ -211,5 +260,7 @@ static uint32_t bare_rest(qjs_builder *b, uint32_t min, uint32_t max, uint32_t n
 }
 
 uint32_t qjs_string_rest(qjs_builder *b, uint32_t min, uint32_t max, uint32_t next) {
-  return b->stop ? bare_rest(b, min, max, next) : quoted_rest(b, min, max, next);
+  return b->stop    ? bare_rest(b, min, max, next)
+         : b->never ? guarded_rest(b, min, max, next)
+                    : quoted_rest(b, min, max, next);
 }

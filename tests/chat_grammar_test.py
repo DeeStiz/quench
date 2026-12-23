@@ -57,7 +57,8 @@ STOPS = ["<|im_end|>", "</s>", "<|eot|>", "<|content_model_end_sampling|>", "<|t
 # Tokens that cross the seams of a reply's structure.
 PIECES = ['{"', '":', '": ', '", "', '"}', '"]', "}}", '{"a', "\n\n", ">\n", "\n<", "</", "=\"", "\n</", "</parameter",
           ">\n<", "true", "null", "false", '"\n', "\r\n", "&lt;", "é", "日本", "\U0001f600", " to", "=self", "=user",
-          "assistant", 'name="', '">', "Paris", "12", "-1", ".5", "call:"]
+          "assistant", 'name="', '">', "Paris", "12", "-1", ".5", "call:",
+          "</atem:parameter>", "</atem:invoke>", "\n</parameter>\n", "</function>", "</tool_call>", '<|"|']
 
 
 def byte_names():

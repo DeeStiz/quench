@@ -17,6 +17,8 @@ typedef struct qjs_builder qjs_builder;
 // Shares common rules (strings, blank space) between the schemas of one
 // grammar. mark is QG_NONE for JSON. Gemma 4 writes values with bare names and
 // with strings between two tokens instead: mark is that token, spelled its text.
+// Without a mark, spelled is NULL or a text that no JSON string contains as it
+// stands, because the reader takes it for the end of the value.
 // The builder and every schema must outlive their use, not the run.
 qjs_builder *qjs_new(qg_grammar *g, uint32_t mark, const char *spelled);
 void qjs_free(qjs_builder *b);
