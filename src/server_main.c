@@ -1194,15 +1194,6 @@ static void chat_locked(server *s, connection *c, json_t *body,
   }
   uint32_t stops[3];
   uint32_t stop_count = qc_stop_ids(s->tokenizer, stops);
-  // The last turn opener (Qwen chat formats): where the assistant turn the
-  // engine is about to write starts, for qd_engine_request.turn_mark.
-  uint32_t turn_mark = 0;
-  int32_t opener = qt_special(s->tokenizer, "<|im_start|>");
-  for (uint32_t i = count; opener >= 0 && i-- > 1;)
-    if (ids.ids[i] == (uint32_t)opener) {
-      turn_mark = i;
-      break;
-    }
   uint64_t start_gen = s->engine_gen;
   preempt_ctx pc = {.s = s,
                     .c = c,
@@ -1215,7 +1206,7 @@ static void chat_locked(server *s, connection *c, json_t *body,
                          .context = &x,
                          .reuse = !vision.count && s->cfg->reuse && qd_policy_has(pol, QD_CAP_REUSE),
                          .early_mark = s->cfg->early_mark && pol->supports_early_mark,
-                         .turn_mark = turn_mark,
+                         .turn_mark = qc_reply_start(s->tokenizer, ids.ids, count),
                          .prefill_progress = pol->prefill_progress_sse ? on_prefill : NULL,
                          .vision = vision.count ? &vision : NULL,
                          .sampling = &sampling,

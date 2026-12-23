@@ -1329,6 +1329,7 @@ Decoding is 45% faster than mlx-lm, and the first token 30% later. Both engines 
 - **The memory planner needs the matrix formats.** Latent attention and experts only take packed matrices, so the planner fills in 4-bit ones. The width doesn't change the scratch.
 - **Enforced calls and `</arg_value>`.** GLM's reader ends an argument at that text even within a JSON string, so the grammar keeps it out of strings, as it does for Muse Glimmer.
 - **Gemma 4 26B** groups its tokens by expert with the same kernels under new names. All 487 cases of its kernel test pass.
+- **The next turn of a conversation** reread its whole prompt on the server at first. GLM's prompt ends in `<|assistant|><think>` and its history has `<|assistant|></think>`, and the server only knew `<|im_start|>` as the start of a reply, where it saves the state for the next turn. It now knows `<|assistant|>` too.
 - **Not covered.** Only the 4-bit file has been run. GLM-4.7-Flash's MTP layer isn't in the MLX file.
 
 To repeat it, run `tests/decoder_oracle.py` and `tests/decoder_state_test.py` as their first lines say, and `tools/mlx_lm_compare.py` for the speed.

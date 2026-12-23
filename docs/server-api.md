@@ -87,7 +87,7 @@ No published 5-bit, 6-bit or mixed file has been run, because none was downloade
 | Starts with the whole live sequence | After the last ID consumed (`live`). Nothing is copied. |
 | Equals the last prompt | The mark, with its logits and greedy ID (`exact`). Sampling redraws from the saved logits. |
 | Leaves the live sequence inside the reply (an edited reply) | The mark, then prefill of the rest (`snapshot`). |
-| Leaves it inside the generation prompt (the next turn: history drops the empty thinking block) | The turn mark, taken where the final `<|im_start|>assistant` header starts (`snapshot`). The server finds that header in the prompt IDs and passes it as `turn_mark`; prefill splits there, which gives the same IDs as one chunk. |
+| Leaves it inside the generation prompt (the next turn: history drops the empty thinking block) | The turn mark, taken where the reply starts (`snapshot`): the last `<|im_start|>` or `<|assistant|>` (GLM) token. The server finds it in the prompt IDs and passes it as `turn_mark`; prefill splits there, which gives the same IDs as one chunk. |
 | Matches a parked conversation further | Restores it from host memory (`parked`), whole or at its mark, and parks the live one. |
 | Leaves every held sequence inside its prompt, image requests, head restrictions | Full prefill. |
 

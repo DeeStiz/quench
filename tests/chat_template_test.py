@@ -13,7 +13,8 @@ import tempfile
 
 from qwen4_tokenizer_json_test import PATTERN, byte_symbols
 
-CONTROL = {"<s>": 256, "<|im_start|>": 257, "<|im_end|>": 258, "<think>": 259}
+CONTROL = {"<s>": 256, "<|im_start|>": 257, "<|im_end|>": 258, "<think>": 259,
+           "<|assistant|>": 260}
 USER = {"role": "user", "content": "Hi"}
 PLAIN = "{% for m in messages %}[{{ m.role }}:{{ m.content }}]{% endfor %}"
 SHOW = "{{ messages[-1]|tojson }}"
@@ -159,6 +160,22 @@ REQUESTS = [
 ]
 
 
+def check_reply_start(cli, root):
+    """The next turn shares its prompt up to here, whichever token opens a reply."""
+    turns = [USER, {"role": "assistant", "content": "Yes"}, {"role": "user", "content": "<|assistant|><|im_start|>"}]
+    for i, opener in enumerate(("<|im_start|>", "<|assistant|>", "<s>")):
+        body = ("{% for m in messages %}{{ '" + opener + "' if m.role == 'assistant' else '<s>' }}"
+                "{{ m.content }}{% endfor %}")
+        write_checkpoint(root / f"start{i}", {}, {"chat_template.jinja": body + opener + "<think>"})
+        lines = "".join(json.dumps(request(m, reply_start=True)) + "\n" for m in (turns, turns[:1]))
+        run = subprocess.run([cli, str(root / f"start{i}")], input=lines, capture_output=True,
+                             text=True, encoding="utf-8")
+        for got in map(json.loads, run.stdout.splitlines()):
+            want = 0 if opener == "<s>" else len(got["ids"]) - 2
+            assert got["reply_start"] == want and got["ids"][-2:] == [CONTROL[opener], 259], (opener, got)
+        assert len(run.stdout.splitlines()) == 2, run.stderr
+
+
 def main():
     cli = sys.argv[1]
     cases = FILES + [({}, {"chat_template.jinja": t}, r, want) for t, r, want in REQUESTS]
@@ -177,6 +194,7 @@ def main():
             if not good:
                 failed += 1
                 print(f"{files or config} {asked}\n  want {want!r}\n  got  {got}")
+        check_reply_start(cli, Path(tmp))
     if failed:
         raise SystemExit(f"{failed} of {len(cases)} failed")
     print(f"chat template: {len(cases)} requests ok")
