@@ -22,5 +22,5 @@ portable-test: logit-sampler-test qwen4-sampler-test
 qwen4-sampler-test: build/qwen4_sampler_test
 	build/qwen4_sampler_test
 
-build/qwen4_sampler_test: $(OBJ)/tests/qwen4_sampler_test.o $(OBJ)/src/target_sampling.o
+build/qwen4_sampler_test: $(OBJ)/tests/qwen4_sampler_test.o $(OBJ)/src/target_sampling.o $(OBJ)/src/logit_sampler.o
 	$(CC) $(LDFLAGS) $(DEAD_STRIP_LDFLAGS) $^ -lm -o $@

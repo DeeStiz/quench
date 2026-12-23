@@ -391,7 +391,7 @@ def http():
         if is_unified:
             assert caps == {"chat","sampling","prefix_reuse","parking","copies",
                             "tools","image_input","video_input","audio_input",
-                            "repetition_penalty"}, caps
+                            "repetition_penalty","structured_outputs"}, caps
         else:
             assert {"chat","sampling","prefix_reuse","parking","copies","tools"} <= caps, caps
             assert "audio_input" not in caps and "video_input" not in caps, caps

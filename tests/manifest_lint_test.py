@@ -171,6 +171,15 @@ class ManifestLintTest(unittest.TestCase):
                     with self.subTest(file=mf.name, line=line.strip()):
                         self.assertIn("-mmacosx-version-min=", line)
 
+    def test_every_engine_holds_replies(self):
+        # The server lists structured_outputs for every family with a reply grammar.
+        engines = [p for p in (REPO / "src").glob("*.c")
+                   if re.search(r"qd_adapter_ops qd_\w+_adapter_ops = \{", p.read_text())]
+        self.assertGreater(len(engines), 8)
+        for path in engines:
+            with self.subTest(path.name):
+                self.assertRegex(path.read_text(), r"\b(qs_hold|qd_decoder_constrain)\(")
+
     def test_every_family_has_an_engine(self):
         registry = re.sub(r"//.*", "", (REPO / "src/model_family.c").read_text())
         rows = re.findall(r"\.arch = (QD_ARCH_\w+)(.*?)\.capabilities", registry, re.S)

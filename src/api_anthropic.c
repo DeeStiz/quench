@@ -490,6 +490,8 @@ int qa_to_openai_request(const json_t *in, json_t **openai_out, char *err,
           json_object_set_new(fn, "parameters",
                               json_pack("{s:s,s:{}}", "type", "object",
                                         "properties"));
+        if (json_is_true(json_object_get(t, "strict")))
+          json_object_set_new(fn, "strict", json_true());
         json_t *ot = json_pack("{s:s,s:o}", "type", "function", "function", fn);
         if (!ot || json_array_append_new(otools, ot)) {
           json_decref(ot);
@@ -502,6 +504,19 @@ int qa_to_openai_request(const json_t *in, json_t **openai_out, char *err,
     }
   }
 
+  json_t *format = json_object_get(json_object_get(in, "output_config"), "format");
+  if (format && !json_is_null(format)) {
+    const char *type = json_string_value(json_object_get(format, "type"));
+    json_t *schema = json_object_get(format, "schema");
+    if (!type || strcmp(type, "json_schema") || !json_is_object(schema))
+      return json_decref(out),
+             qa_fail(err, err_size,
+                     "output_config.format needs type \"json_schema\" and a schema object");
+    json_object_set_new(out, "response_format",
+                        json_pack("{s:s,s:{s:s,s:O}}", "type", "json_schema",
+                                  "json_schema", "name", "output", "schema", schema));
+  }
+
   json_t *tc = json_object_get(in, "tool_choice");
   if (tc) {
     const char *tct = json_is_object(tc)
@@ -510,6 +525,8 @@ int qa_to_openai_request(const json_t *in, json_t **openai_out, char *err,
     if (!tct)
       return json_decref(out),
              qa_fail(err, err_size, "invalid tool_choice");
+    if (json_is_true(json_object_get(tc, "disable_parallel_tool_use")))
+      json_object_set_new(out, "parallel_tool_calls", json_false());
     if (!strcmp(tct, "none"))
       json_object_set_new(out, "tool_choice", json_string("none"));
     else if (!strcmp(tct, "any"))

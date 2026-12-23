@@ -6,7 +6,7 @@ Companion to [server.md](server.md) and [server-lanes.md](server-lanes.md).
 
 - [`POST /v1/systemone`](decision.md) returns a single JSON response with named decisions.
 - `POST /v1/chat/completions`, streaming (server-sent events, with `stream_options.include_usage`) or not.
-- `POST /v1/messages` ([`src/api_anthropic.c`](../src/api_anthropic.c)), a thin Anthropic Messages API translator over the same chat queue, renderer and engine path. Accepts `x-api-key` or `Authorization: Bearer` when `--api-key` is set, `system`, `messages` (`text`, base64 `image`, `thinking`, `tool_use`, `tool_result`), `tools`, `tool_choice` (`auto`, or `none` to drop the tools; `any` and `tool` get a 400), `thinking` (`enabled` with optional `budget_tokens`, or `disabled`), `stop_sequences`, `metadata.user_id`, and `stream` (emitting `message_start`, `content_block_*`, `message_delta` and `message_stop`). When a stop string ends a reply, `stop_sequence` names the match in the response or final `message_delta`. Errors return Anthropic `{"type":"error","error":{...}}` JSON.
+- `POST /v1/messages` ([`src/api_anthropic.c`](../src/api_anthropic.c)), a thin Anthropic Messages API translator over the same chat queue, renderer and engine path. Accepts `x-api-key` or `Authorization: Bearer` when `--api-key` is set, `system`, `messages` (`text`, base64 `image`, `thinking`, `tool_use`, `tool_result`), `tools`, `tool_choice` (all four types, and `disable_parallel_tool_use`), `output_config.format` and a tool's `strict` ([structured replies](#structured-replies)), `thinking` (`enabled` with optional `budget_tokens`, or `disabled`), `stop_sequences`, `metadata.user_id`, and `stream` (emitting `message_start`, `content_block_*`, `message_delta` and `message_stop`). When a stop string ends a reply, `stop_sequence` names the match in the response or final `message_delta`. Errors return Anthropic `{"type":"error","error":{...}}` JSON.
 - `GET /health` reports service health.
 - `GET /v1/quench/queue` reports the [request queue](server.md#request-queue): the running request's age, the requests waiting, and counts since startup.
 - `GET /v1/opencode/models` serves [OpenCode discovery](server.md#pointing-a-client-at-it) with the same API key policy as `/v1/models`.
@@ -142,13 +142,13 @@ Supply exactly one `model` field with a nonempty string. Malformed bodies return
 
 The server logs close and open times during replacement. The first successful completion after open also logs how much setup time went to binding and prewarming. These setup times precede generation.
 
-Each catalog entry has a `quench` object with `architecture`, `capabilities`, `active` and `kv_cache`. Capabilities describe adapter support. Only the active entry includes `draft_mode` and `prefill`, which report the loaded configuration. `prefill` is the [prompt precision](int8-prefill.md) in use, `bf16` or `int8`. For example, an Inkling adapter can support DSpark without a sidecar installed.
+Each catalog entry has a `quench` object with `architecture`, `capabilities`, `active` and `kv_cache`. Capabilities describe adapter support. Only the active entry includes `draft_mode` and `prefill`, which report the loaded configuration. `prefill` is the [prompt precision](int8-prefill.md) in use, `bf16` or `int8`. For example, an Inkling adapter can support DSpark without a sidecar installed. `structured_outputs` means that the model takes the fields under [structured replies](#structured-replies).
 
 Only the primary loads at startup. On a switch the server checks the new model's memory plan, opens the new tokenizer, closes the old engine and loads the new one. This loses resident and parked conversations. If engine loading fails it attempts to reopen the previous model and returns HTTP 500. The switch log separates tokenizer load or cache hit from engine replacement. `--cache-tokenizers` trades host memory for faster return visits. It never retains a second engine. A catalog entry alone does not guarantee a successful load.
 
 ### Messages and replies
 
-Qwen4 request fields include `messages` (system, developer, user, assistant and tool roles, with [inline images](server-lanes.md#image-input) supported in user messages), `tools`, `tool_choice` (`"auto"`, or `"none"` to drop the tools; `"required"` or a named function gets a 400), `response_format` (only `{"type": "text"}`; `json_object` and `json_schema` get a 400), `max_tokens` / `max_completion_tokens`, `stop` (up to four strings, applied to the content), `reasoning_effort` (`none`/`off`, `minimal`/`low`, `medium`/`high`, `xhigh`/`max`), `enable_thinking` and `chat_template_kwargs` (`enable_thinking`, `reasoning_effort`, `preserve_thinking`). Without them the checkpoint's default applies: high effort, earlier reasoning kept.
+Qwen4 request fields include `messages` (system, developer, user, assistant and tool roles, with [inline images](server-lanes.md#image-input) supported in user messages), `tools`, `tool_choice`, `parallel_tool_calls` and `response_format` ([structured replies](#structured-replies)), `max_tokens` / `max_completion_tokens`, `stop` (up to four strings, applied to the content), `reasoning_effort` (`none`/`off`, `minimal`/`low`, `medium`/`high`, `xhigh`/`max`), `enable_thinking` and `chat_template_kwargs` (`enable_thinking`, `reasoning_effort`, `preserve_thinking`). Without them the checkpoint's default applies: high effort, earlier reasoning kept.
 
 Use a positive integer for either output limit. When both are present, `max_completion_tokens` wins. Omit the limits to use the remaining context. A request with `n` must ask for exactly one choice. Use a boolean for `stream` and integers for `seed` and `top_k`. Both `0` and `-1` disable top-k filtering. The server checks these options, sampling ranges and stop strings before switching to a requested model. Invalid values return HTTP 400.
 
@@ -157,6 +157,51 @@ A stop can be a nonempty string or a list of up to four nonempty strings without
 Responses carry `reasoning_content` (as oMLX sends it), `content`, `tool_calls` and `usage`, whose `prompt_tokens_details.cached_tokens` counts the prompt positions reused from earlier state. `usage.completion_tokens_details.reasoning_tokens` counts generated payload IDs inside reasoning, including truncated reasoning. Channel markers, end tokens, answers and tool calls are excluded. These IDs already count toward `completion_tokens`. `finish_reason` is `tool_calls`, `stop` (an end token or stop string) or `length`.
 
 For Qwen4, each tool call is sent whole when its closing tag arrives, with arguments typed by the tool's JSON schema as the checkpoint's `qwen4_detector.py` types them: a string parameter stays a string even when it looks like JSON. Text after the first tool call is dropped, as the detector drops it.
+
+### Structured replies
+
+A request can fix the form of its reply. The server then rules out every token that would break it, in all chat families and with any kind of drafting. Reasoning stays free.
+
+| Field | Value | The reply |
+| --- | --- | --- |
+| `response_format` | `{"type": "json_schema", "json_schema": {"name": …, "schema": …}}` | JSON that follows the schema |
+| | `{"type": "json_object"}` | Any JSON object |
+| | `{"type": "text"}` or absent | Free |
+| `tool_choice` | `"required"` | One or more tool calls and no text |
+| | `{"type": "function", "function": {"name": …}}` | One call of that function |
+| | `"auto"` or absent | Text or tool calls, as the model decides |
+| | `"none"` | Text; the model isn't shown the tools |
+| `parallel_tool_calls` | `false` | At most one tool call |
+
+A function with `"strict": true` gets arguments that follow its `parameters`. So does every other function in a request that uses one of the fields above, as far as its schema is supported.
+
+`/v1/messages` takes the same requests as `tool_choice` `any` and `tool`, `disable_parallel_tool_use`, `strict` on a tool and `output_config.format`.
+
+- **Limits.** A reply cut off by `max_tokens` has `finish_reason` `length` and its JSON is incomplete.
+- **Prompt.** The model isn't told about `response_format`. Put the schema in a message too, or say there what each field means. Without that, replies have the right form but often [the wrong content](experiments.md#december-22-2026-replies-held-to-a-json-schema-or-a-tool-call).
+- **Fields that used to be ignored.** Up to 0.2.0 the server ignored `parallel_tool_calls`, `strict` on a function, and on `/v1/messages` `output_config.format`, `strict` and `disable_parallel_tool_use`. It now follows them, and `strict` or a format with an unsupported schema gets the error below. Tools without `strict` are never refused for their schema.
+- **Llama 3 with tools.** Llama writes a call as plain JSON, so a request that uses one of these fields gets a call whenever the reply starts with `{`. With `response_format` as well, both JSON and calls are possible, and the JSON never has a `name` next to `parameters` or `arguments`. A schema that requires both is refused, unless `tool_choice` is `none`.
+- **Speed.** Qwen4 wrote the same JSON within 3% of its normal speed.
+- **Errors.** A request the server cannot honour gets HTTP 400 before it queues. The error's `param` names the field, and the message gives the place in the schema, such as `response_format: "not" is not supported (at #/properties/b)`.
+
+#### Supported JSON Schema
+
+| Values | Keywords |
+| --- | --- |
+| All | `type` (also a list), `enum`, `const`, `anyOf`, `oneOf` when its options cannot overlap, `allOf` with one entry, `$ref` within the schema (`#/...`), also recursive, but not inside a nested schema with its own `$id` |
+| Objects | `properties`, `required`, `additionalProperties` |
+| Lists | `items`, `prefixItems`, `additionalItems`, `minItems`, `maxItems` |
+| Strings | `minLength`, `maxLength`, `pattern`, `format` (`date`, `time`, `date-time`, `duration`, `email`, `hostname`, `ipv4`, `ipv6`, `uuid`) |
+| Numbers | `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum` |
+
+These are refused: `not`, `if`, `patternProperties`, `propertyNames`, `minProperties`, `maxProperties`, `dependentRequired`, `dependentSchemas`, `unevaluatedProperties`, `unevaluatedItems`, `contains`, `uniqueItems`, `multipleOf` (other than 1 for integers), an `allOf` with several entries, and `pattern` together with `format` or a length. So are bounds beyond ±9,007,199,254,740,991 and string lengths above 65,536. For tool arguments that a family writes outside JSON quotes (Qwen4, Qwen3.5, Nemotron-H, LFM3 and Muse Glimmer), the length limit is lower. There an argument that can be a string or something else is refused if the other type has limits, because `12` could be either. Patterns cannot use look-around, back-references, `\b`, `\p` or an inner `^` or `$`. Gemma 4 also refuses lists and objects inside an `enum`. With `"strict": false` in `json_schema`, the server ignores these keywords instead. Annotations such as `title` and `description` are always ignored.
+
+Some valid JSON is never written:
+
+- Members come in the order the schema lists them. Other names appear only where `additionalProperties` allows them, or where the schema lists none.
+- Integers have at most 16 digits.
+- A `hostname` has up to three labels of any allowed length, or up to ten of 24 characters.
+- In the families named above that write tool arguments outside JSON quotes, a string from `enum` or `const` cannot contain a carriage return. If no other value is left, the schema is refused.
 
 ### Experimental OpenCode tool descriptions
 

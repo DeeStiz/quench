@@ -39,6 +39,8 @@ typedef struct {
   const uint32_t *ids;
   qd_candidate *c;
   double *probs;
+  const uint32_t *allowed; // one bit per ID that may be drawn, for a direct
+                           // draw from the full row; NULL for every ID
 } qd_target_row;
 
 // The actual distribution used to propose one token. A NULL proposal

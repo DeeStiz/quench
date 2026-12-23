@@ -832,18 +832,16 @@ static int mg_read_call(qc_parser *p) {
     qc_buf_free(&nm);
     return -1;
   }
-  const char *body = name_e + 2;
-  const char *body_end =
-      qc_str_find(body, n - (size_t)(body - s), "</atem:invoke>");
-  if (!body_end)
-    body_end = s + n;
+  const char *body_end = s + n;
   const json_t *schemas = qc_tool_properties(p->tools, nm.data);
   json_t *args_obj = json_object();
-  const char *cur = body;
+  const char *cur = name_e + 2;
   while (cur < body_end) {
     const char *open =
         qc_str_find(cur, (size_t)(body_end - cur), "<atem:parameter name=\"");
-    if (!open)
+    // The call ends at this tag, unless it is part of a value.
+    const char *close = qc_str_find(cur, (size_t)(body_end - cur), "</atem:invoke>");
+    if (!open || (close && close < open))
       break;
     const char *k_s = open + 22;
     const char *k_e = qc_str_find(k_s, (size_t)(body_end - k_s), "\">");

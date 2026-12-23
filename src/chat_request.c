@@ -108,23 +108,6 @@ const char *qc_request_error(const json_t *body) {
   return NULL;
 }
 
-static int is(const json_t *v, const char *text) {
-  return json_string_length(v) == strlen(text) && json_is_string(v) &&
-         !memcmp(json_string_value(v), text, strlen(text));
-}
-
-const char *qc_form_error(const json_t *body, const char **param) {
-  const json_t *v = setting(body, *param = "response_format");
-  if (v && !is(json_object_get(v, "type"), "text"))
-    return "response_format can only be {\"type\": \"text\"}: "
-           "this server cannot hold a reply to JSON or to a schema yet";
-  v = setting(body, *param = "tool_choice");
-  if (v && !is(v, "auto") && !is(v, "none"))
-    return "tool_choice can only be \"auto\" or \"none\": "
-           "this server cannot force a tool call yet";
-  return NULL;
-}
-
 uint32_t qc_completion_limit(const json_t *body, uint32_t capacity,
                              uint32_t prompt) {
   // The engine can predict an extra ID without feeding it back. HTTP counts

@@ -150,6 +150,12 @@ static int render(const qt_tokenizer *t, qc_segments *s, const json_t *messages,
   return s->failed ? -1 : 0;
 }
 
+int qc_decoder_opens_thinking(const qt_tokenizer *t) {
+  char why[256];
+  const decoder_chat *c = chat_of(t, why, sizeof why);
+  return c && c->opens_thinking;
+}
+
 static void parser_init(qc_parser *p, const qt_tokenizer *t, int in_reasoning) {
   char why[256];
   const decoder_chat *c = chat_of(t, why, sizeof why);
