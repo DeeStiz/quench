@@ -46,7 +46,7 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 | `--capacity [NAME=]N` | [Automatic per model](tuning.md#context-capacity) | Context positions, prompt plus output, up to 131,200 |
 | `--dflash DIR` | off | Use a matching DFlash2 assistant for the primary Qwen4, [Muse Glimmer](muse-glimmer.md#native-dflash-2) or [LFM3](lfm3.md) model |
 | `--alt-dflash NAME=DIR` | off | Configure a drafter for one registered Qwen4, Muse Glimmer or LFM3 alternate, by its exact model ID. Order is independent of `--alt-model`. |
-| `--dflash-max-rows [NAME=]N` | 8 for Qwen4, 16 for Muse Glimmer and LFM3 | Limit DFlash2 target verification to 3–8 rows for Qwen4 or 2–16 for Muse Glimmer and LFM3, including the pending token. Omit the name for the primary. Named limits affect only the selected DFlash2 registration. The limit for copied drafts stays separate. Muse Glimmer matches plain decoding exactly only [up to five rows](muse-glimmer.md#native-dflash-2). The cap controls verification work independently of reasoning effort. |
+| `--dflash-max-rows [NAME=]N` | 8 for Qwen4, 16 for Muse Glimmer and LFM3 | Limit DFlash2 target verification to 3–8 rows for Qwen4 or 2–16 for Muse Glimmer and LFM3, including the pending token. Omit the name for the primary. Named limits affect only the selected DFlash2 registration. The limit for copied drafts stays separate. Muse Glimmer matches plain decoding exactly only [up to five rows](muse-glimmer.md#native-dflash-2), and Qwen4 on M5 and later [up to six](qwen4.md#checking-seven-or-eight-tokens). The cap controls verification work independently of reasoning effort. |
 | `--bulk-copy` | off | On Qwen4 models with DFlash2, verify [long copied runs](copy-drafts.md#bulk-copies-with-dflash2) 64 or 128 IDs at a time. Greedy text can differ from plain decoding at near ties. |
 | `--omlx-tool-descriptions` | off | Fill absent descriptions on top-level Qwen4 tool parameters with an empty string for the [pinned tool test](archive/dflash-performance.md) |
 | `--no-reuse` | reuse on | Start every request with an [empty prefix](native-engine.md#empty-prefix-resets) |
@@ -70,6 +70,7 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 | `--queue-keepalive S` | 0 (off) | Send a waiting streaming request the event-stream head and a comment every S seconds. Changes how a later queue timeout is reported |
 | `--parallel N` | 1, or 4 with media or Decision lanes | Threads accepting connections, 1–8. Each connection gets its own thread, so this matters only [past the thread limit](#request-queue) |
 | `--kv-cache [NAME=]bf16\|nvfp4` | bf16 | KV precision for Qwen4, Inkling and Nemotron-H. Qwen3.5 takes NVFP4 only as the primary or when named (`NAME=nvfp4`). A server-wide `nvfp4` leaves Qwen3.5 alternates on BF16. Qwen3.5 with NVFP4 decodes without copies. Gemma 4 uses BF16. NVFP4 shrinks K/V storage. Other state and parked snapshots have separate costs. |
+| `--prefill [NAME=]auto\|bf16\|int8` | bf16 | [Prompt precision](int8-prefill.md) for Muse Glimmer. `int8` rounds the inputs of prompt projections to 8 bits, which an M5 multiplies faster. `auto` does so on an M5 or newer with macOS 27 and keeps BF16 elsewhere. The log's `serving` line names the precision in use |
 | `--temperature`, `--top-p`, `--top-k`, `--presence-penalty` | see [Sampling](#sampling) | Sampling for requests that leave it out |
 | `--repetition-penalty X` | 1.1 for LFM3, else off | [Repetition penalty](#repetition-penalty) for requests that leave it out; 1 turns it off |
 | `--metallib PATH` | beside the executable | Metal library |
@@ -132,7 +133,7 @@ build/quench-server gemma-4-26b-a4b-it-4bit --plan --plan-memory-gib 24 --plan-g
 
 ### Sampling
 
-A request's own `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `repetition_penalty` and `seed` win over the server's options, which win over the family's defaults in [`src/provider_policy.c`](../src/provider_policy.c). Temperature 0 is greedy.
+A request's own `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `repetition_penalty` and `seed` win over the server's options, which win over the family's defaults in [`src/provider_policy.c`](../src/provider_policy.c). Temperature 0 is greedy, and so is a request's `top_p` of 0.
 
 #### Repetition penalty
 
@@ -349,9 +350,8 @@ With `--api-key`, also pass `additionalHeaders: ["Authorization": "Bearer KEY"]`
 
 Conversations, streaming, tools and images work. These don't yet:
 
-- **Guided generation** (`respond(to:generating:)`). Keep `supportsGuidedGeneration: false`, so that the framework reports an error. With `true`, the reply is ordinary text that the framework cannot parse.
-- **`.greedy` sampling.** Replies are still sampled.
-- **`toolCallingMode: .required`.** The model may answer without calling a tool.
+- **Guided generation** (`respond(to:generating:)`). Keep `supportsGuidedGeneration: false`, so that the framework reports an error. With `true`, the server refuses the request with HTTP 400.
+- **`toolCallingMode: .required`.** The server refuses the request with HTTP 400.
 
 The package needs macOS 27. On macOS 26, call [`/v1/chat/completions`](server-api.md) from your app directly, for example with `URLSession`.
 

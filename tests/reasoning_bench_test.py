@@ -31,7 +31,8 @@ import reasoning_bench as RB  # noqa: E402
 import reasoning_compare as RC  # noqa: E402
 
 # sha256 over the request bytes of all ten original tasks at three efforts,
-# with and without --strict-format, captured from the pre-change tool (origin/main a7374eb).
+# with and without --strict-format, captured from the pre-change tool
+# (origin/main 3baccc46d9d9d5e1b81b9ab76579a28024194649).
 LEGACY_REQUESTS = "04a37ce7a2ab8e409ce213dd76c10f67a6e82ad3db53b6ad30c01a9dc4b42fa7"
 # sha256 over every extended task fingerprint at the default generation seed and size.
 # A deliberate prompt change must update this and SUITE_VERSION together.
@@ -897,7 +898,8 @@ class FakeServer:
     """A loopback stand-in for quench-server that answers every task correctly,
     except for the names in wrong."""
 
-    def __init__(self, tasks, wrong=()):
+    def __init__(self, tasks, wrong=(), arch="qwen4"):
+        self.top_k = set()
         self.by_user = {}
         for t in tasks:
             for i, turn in enumerate(t.turns):
@@ -924,7 +926,7 @@ class FakeServer:
                 # alternate, and a CPU voice lane that is always active.
                 self.send(json.dumps({"data": [
                     {"id": "M", "quench": {"active": True, "lane": "llm",
-                                           "architecture": "qwen4"}},
+                                           "architecture": arch}},
                     {"id": "other", "quench": {"active": False, "lane": "llm",
                                                "architecture": "gemma4"}},
                     {"id": "supertonic", "quench": {"active": True, "lane": "tts",
@@ -940,6 +942,7 @@ class FakeServer:
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
 
     def answer(self, body):
+        self.top_k.add(body.get("top_k"))
         msgs = body["messages"]
         users = [i for i, m in enumerate(msgs) if m["role"] == "user"]
         text = msgs[users[-1]]["content"]
@@ -1004,6 +1007,18 @@ class EndToEndTest(unittest.TestCase):
         finally:
             good.close()
             bad.close()
+
+    def test_each_family_keeps_its_top_k(self):
+        tasks = E.build_tasks(haystack=800)
+        for arch, top_k in RB.TOP_K.items():
+            server = FakeServer(tasks, arch=arch)
+            try:
+                with scratch() as d, contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(RB.main(["M", str(Path(d) / "a.jsonl"), "--port", str(server.port),
+                                              "--suite", "full", "--only", "patch,arith_product"]), 0)
+                self.assertEqual(server.top_k, {top_k})
+            finally:
+                server.close()
 
 
 if __name__ == "__main__":

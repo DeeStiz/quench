@@ -1,5 +1,6 @@
 // Muse Glimmer 1.5 forward graph builder. See muse_glimmer_graph.h.
 #include "muse_glimmer_graph.h"
+#include "int8_prefill.h"
 #include "muse_glimmer_draft.h"
 
 #include <stdarg.h>
@@ -25,6 +26,7 @@ static const qd_signature k_mg15_sigs[] = {
     {"mg15_draft_conv", 4, BIT(3), 0},
     {"mg15_draft_parts", 4, BIT(3), 0},
     {"mg15_q4_embed", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
+    {"mg15_affine_embed", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"mg15_q4_matvec", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"mg15_q4_matvec_m1", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"mg15_q4_swiglu", 8, BIT(4), BIT(1) | BIT(2) | BIT(3) | BIT(5) | BIT(6) | BIT(7)},
@@ -50,27 +52,45 @@ static const qd_signature k_mg15_sigs[] = {
     {"mg15_argmax", 2, BIT(1), 0},
 };
 
+// Kernels of every checkpoint.
 static const char *const k_mg15_kernels[] = {
-    "mg15_q4_embed",        "mg15_q4_matvec",        "mg15_q4_matvec_m1",
-    "mg15_direct_q4",       "mg15_direct_swiglu",
-    "mg15_q4_staged",       "mg15_norm_rope",        "mg15_kv_append",
+    "mg15_norm_rope",       "mg15_kv_append",
     "mg15_local_gqa_parts", "mg15_global_gqa_parts", "mg15_attn_merge",
     "mg15_residual_norm",
     "mg15_local_gqa_quad",  "mg15_global_gqa_pair",  "mg15_global_gqa_quad",
     "mg15_prefill_local",   "mg15_prefill_global",   "mg15_attn_gate",
     "mg15_swiglu",          "mg15_residual_add",     "mg15_copy_row",
-    "mg15_softcap",         "mg15_argmax",           "mg15_q4_swiglu",
+    "mg15_softcap",         "mg15_argmax",
+};
+
+// Projections of packed INT4 matrices: the target's, or the assistant's next
+// to an affine target.
+static const char *const k_mg15_packed[] = {
+    "mg15_q4_embed",      "mg15_q4_matvec", "mg15_q4_matvec_m1", "mg15_direct_q4",
+    "mg15_direct_swiglu", "mg15_q4_staged", "mg15_q4_swiglu",
 };
 
 int mg15_ops_register(void) {
   return qd_register_signatures(
-      k_mg15_sigs, (uint32_t)(sizeof k_mg15_sigs / sizeof *k_mg15_sigs));
+             k_mg15_sigs, (uint32_t)(sizeof k_mg15_sigs / sizeof *k_mg15_sigs)) ||
+         qd_int8_register() || qd_affine_register();
 }
 
-const char *const *mg15_ops_kernels(uint32_t *count) {
-  if (count)
-    *count = (uint32_t)(sizeof k_mg15_kernels / sizeof *k_mg15_kernels);
-  return k_mg15_kernels;
+mg15_matrix *mg15_layer_matrix(mg15_layer_handles *l, uint32_t which) {
+  mg15_matrix *const all[MG15_PROJECTIONS] = {
+      [MG15_Q] = &l->q,       [MG15_K] = &l->k,
+      [MG15_V] = &l->v,       [MG15_GATE] = &l->gate,
+      [MG15_O] = &l->o,       [MG15_MLP_GATE] = &l->mlp_gate,
+      [MG15_MLP_UP] = &l->mlp_up, [MG15_MLP_DOWN] = &l->mlp_down};
+  return all[which];
+}
+
+void mg15_graph_formats(mg15_graph *g) {
+  g->embed.format = g->cfg.embed;
+  g->head.format = g->cfg.head;
+  for (uint32_t i = 0; i < g->cfg.layers; ++i)
+    for (uint32_t w = 0; w < MG15_PROJECTIONS; ++w)
+      mg15_layer_matrix(&g->layers[i], w)->format = g->cfg.projection[i][w];
 }
 
 #define MGDF_SHORT_KERNELS                                                     \
@@ -90,9 +110,44 @@ static const char *const mgdf_kernels[] = {
 };
 #undef MGDF_SHORT_KERNELS
 
-const char *const *mgdf_ops_kernels(uint32_t *count) {
-  *count = (uint32_t)(sizeof mgdf_kernels / sizeof *mgdf_kernels);
-  return mgdf_kernels;
+static uint32_t add_kernels(const char **names, uint32_t count,
+                            const char *const *add, size_t extra) {
+  for (size_t i = 0; add && i < extra; ++i) {
+    uint32_t j = 0;
+    while (j < count && strcmp(names[j], add[i]))
+      ++j;
+    if (j == count && count < MG15_MAX_KERNELS)
+      names[count++] = add[i];
+  }
+  return count;
+}
+
+int mg15_graph_int8(const mg15_graph *g) { return g->int8_prefill && !g->cfg.affine; }
+
+uint32_t mg15_graph_kernels(const mg15_graph *g, const char **names) {
+#define ADD(LIST) n = add_kernels(names, n, LIST, sizeof LIST / sizeof *LIST)
+  uint32_t n = 0;
+  const mg15_config *c = &g->cfg;
+  ADD(k_mg15_kernels);
+  if (!c->affine || g->draft)
+    ADD(k_mg15_packed);
+  if (g->draft)
+    ADD(mgdf_kernels);
+  if (mg15_graph_int8(g)) {
+    uint32_t extra;
+    const char *const *int8 = qd_int8_kernels(&extra);
+    n = add_kernels(names, n, int8, extra);
+  }
+  if (c->affine) {
+    static const char *const embed[] = {"mg15_affine_embed"};
+    ADD(embed);
+    n = add_kernels(names, n, qd_affine_kernels(c->head), QD_AFFINE_KERNELS);
+    for (uint32_t i = 0; i < c->layers; ++i)
+      for (uint32_t w = 0; w < MG15_PROJECTIONS; ++w)
+        n = add_kernels(names, n, qd_affine_kernels(c->projection[i][w]), QD_AFFINE_KERNELS);
+  }
+#undef ADD
+  return n;
 }
 
 static inline uint32_t f32_bits(float v) {
@@ -128,6 +183,9 @@ typedef struct {
   uint32_t count, max;
   int failed, verify;
   uint32_t sums, sum_input;
+  // 8-bit prompt projections: the input's codes and steps (codes is 0 for a
+  // batch in BF16) and the input they were made from.
+  uint32_t codes, steps, coded;
 } builder;
 
 static int fail(builder *b, const char *fmt, ...) {
@@ -150,8 +208,9 @@ static void emit(builder *b, const char *kernel, const uint32_t *bufs,
     b->failed = 1;
     return;
   }
-  // A projection can only reuse its immediate sibling's activation sums.
-  b->sum_input = 0;
+  // A projection can only reuse its immediate sibling's activation sums or
+  // 8-bit codes.
+  b->sum_input = b->coded = 0;
   if (b->count >= b->max) {
     fail(b, "Muse Glimmer graph exceeded %u ops", b->max);
     return;
@@ -187,9 +246,43 @@ static int direct_q4(uint32_t k, uint32_t n, uint32_t m) {
                          n == MGDF_KV || n == MGDF_FF);
 }
 
-static void emit_linear(builder *b, uint32_t x, mg15_q4 w, uint32_t y,
+static void emit_op(builder *b, const qd_op *op, const uint32_t *bufs) {
+  emit(b, op->kernel, bufs, op->count, op->params, 3, op->groups[0], op->groups[1],
+       op->groups[2], op->width);
+}
+
+// The codes of x, made once for consecutive projections of the same input.
+static void emit_codes(builder *b, uint32_t x, uint32_t k, uint32_t m) {
+  if (x && b->coded == x)
+    return;
+  qd_op op = {0};
+  qd_int8_pack(k, m, &op);
+  emit_op(b, &op, B(x, b->codes, b->steps));
+}
+
+static void emit_embed(builder *b, uint32_t ids, uint32_t out, uint32_t rows,
+                       uint32_t eps) {
+  const mg15_matrix *w = &b->g->embed;
+  const uint32_t *bufs = B(ids, w->packed, w->scale, w->offset, out);
+  uint32_t H = b->g->cfg.hidden;
+  if (w->format.bits)
+    emit(b, "mg15_affine_embed", bufs, 5,
+         P(H, rows, eps, w->format.bits, w->format.group,
+           w->format.table == QD_TYPE_F16), 6, 1u, rows, 1u, 256u);
+  else
+    emit(b, "mg15_q4_embed", bufs, 5, P(H, rows, eps), 3, 1u, rows, 1u, 256u);
+}
+
+static void emit_linear(builder *b, uint32_t x, mg15_matrix w, uint32_t y,
                         uint32_t k, uint32_t n, uint32_t m) {
-  if (m == 1u) {
+  if (w.format.bits) {
+    qd_op op = {0};
+    if (qd_affine_project(w.format, k, n, m, &op))
+      fail(b, "no affine kernel for a %u-bit %u x %u matrix", w.format.bits, n, k);
+    else
+      emit(b, op.kernel, B(x, w.packed, w.scale, w.offset, y), op.count, op.params, 6,
+           op.groups[0], op.groups[1], op.groups[2], op.width);
+  } else if (m == 1u) {
     emit(b, "mg15_q4_matvec_m1", B(x, w.packed, w.scale, w.offset, y), 5,
          P(k, n, 1u), 3, up_div(n, 8u), 1u, 1u, 256u);
   } else if (b->verify) {
@@ -215,6 +308,12 @@ static void emit_linear(builder *b, uint32_t x, mg15_q4 w, uint32_t y,
   } else if (m < 16u) {
     emit(b, "mg15_q4_matvec", B(x, w.packed, w.scale, w.offset, y), 5,
          P(k, n, m), 3, up_div(n, 4u), 1u, 1u, 128u);
+  } else if (b->codes && qd_int8_fits(k, n, m)) {
+    qd_op op = {0};
+    qd_int8_packed(k, n, m, &op);
+    emit_codes(b, x, k, m);
+    emit_op(b, &op, B(b->codes, w.packed, w.scale, w.offset, y, b->steps));
+    b->coded = x != y ? x : 0;
   } else if (direct_q4(k, n, m)) {
     emit(b, "mg15_direct_q4", B(x, w.packed, w.scale, w.offset, y), 5,
          P(k, n, m), 3, n / 64u, up_div(m, 32u), 1u, 64u);
@@ -222,6 +321,12 @@ static void emit_linear(builder *b, uint32_t x, mg15_q4 w, uint32_t y,
     emit(b, "mg15_q4_staged", B(x, w.packed, w.scale, w.offset, y), 5,
          P(k, n, m), 3, n / 64u, up_div(m, 64u), 1u, 128u);
   }
+}
+
+// The kernels that compute silu(gate) * up in one pass take two matrices of
+// one format. An affine file may mix them within a layer.
+static int fused_swiglu(const mg15_layer_handles *l) {
+  return qd_affine_equal(l->mlp_gate.format, l->mlp_up.format);
 }
 
 static void draft_norm(builder *b, uint32_t in, uint32_t weight, uint32_t out,
@@ -275,7 +380,7 @@ static void draft_conv(builder *b, mgdf_conv conv, uint32_t x, uint32_t delta,
 
 // A single mask block always covers all 16 rows. Two SIMD groups
 // cover adjacent tiles on the wider query and feedforward projections.
-static void draft_linear(builder *b, uint32_t x, mg15_q4 w, uint32_t out,
+static void draft_linear(builder *b, uint32_t x, mg15_matrix w, uint32_t out,
                          uint32_t k, uint32_t n) {
   uint32_t groups = n == MGDF_Q || n == MGDF_FF ? 2u : 1u;
   emit(b, "mg15_draft_q4", B(x, w.packed, w.scale, w.offset, out), 5,
@@ -326,9 +431,7 @@ int mgdf_graph(mg15_graph *g, uint32_t prefix, uint32_t rows, qd_op *ops,
     return -1;
   // The assistant shares the raw embedding table. Its input RMSNorm is
   // applied by the first transformer layer.
-  emit(&b, "mg15_q4_embed",
-       B(d->ids, g->embed.packed, g->embed.scale, g->embed.offset, x), 5,
-       P(h, m, 0u), 3, 1u, m, 1u, 256u);
+  emit_embed(&b, d->ids, x, m, 0u);
   for (uint32_t i = 0; i < MGDF_LAYERS && !b.failed; ++i) {
     const mgdf_layer *l = &d->layer[i];
     draft_norm(&b, x, l->in_norm, norm, m, 1, prefix);
@@ -370,7 +473,8 @@ int mgdf_graph(mg15_graph *g, uint32_t prefix, uint32_t rows, qd_op *ops,
   uint32_t choices = v;
   if (rows > 1u && d->shortlist) {
     choices = d->shortlist;
-    if (choices > v || choices < MGDF_TOP || choices % 4u || !d->channels)
+    if (choices > v || choices < MGDF_TOP || choices % 4u || !d->channels ||
+        g->head.format.bits)
       return fail(&b, "invalid DFlash shortlist");
     if (rows >= MGDF_TILE) {
       emit(&b, "mg15_tile_short",
@@ -441,7 +545,15 @@ int mg15_graph_build(mg15_graph *g, uint32_t pos0, uint32_t rows,
   uint32_t v = alloc_buf(g, (uint64_t)rows * KV * 2u);
   uint32_t ctx = alloc_buf(g, (uint64_t)rows * Q * 2u);
   uint32_t ff_g = alloc_buf(g, (uint64_t)rows * FF * 2u);
-  uint32_t ff_u = small ? alloc_buf(g, (uint64_t)rows * FF * 2u) : 0;
+  int two_ff = small;
+  for (uint32_t i = 0; i < c->layers && !two_ff; ++i)
+    two_ff = !fused_swiglu(&g->layers[i]);
+  uint32_t ff_u = two_ff ? alloc_buf(g, (uint64_t)rows * FF * 2u) : 0;
+  // The widest input is the down projection's.
+  if (mg15_graph_int8(g) && !small && qd_int8_fits(FF, H, rows)) {
+    b.codes = alloc_buf(g, qd_int8_code_bytes(FF, rows));
+    b.steps = alloc_buf(g, qd_int8_step_bytes(FF, rows));
+  }
   if (g->error[0])
     return -1;
 
@@ -463,9 +575,7 @@ int mg15_graph_build(mg15_graph *g, uint32_t pos0, uint32_t rows,
   }
 
   // Embedding lookup + weightless RMSNorm (MuseGlimmerTextNormedEmbedding).
-  emit(&b, "mg15_q4_embed",
-       B(g->io_ids, g->embed.packed, g->embed.scale, g->embed.offset, x), 5,
-       P(H, rows, eps_pre), 3, 1u, rows, 1u, 256u);
+  emit_embed(&b, g->io_ids, x, rows, eps_pre);
 
   for (uint32_t i = 0; i < c->layers && !b.failed; ++i) {
     const mg15_layer_handles *l = &g->layers[i];
@@ -573,11 +683,28 @@ int mg15_graph_build(mg15_graph *g, uint32_t pos0, uint32_t rows,
     emit(&b, "mg15_residual_norm", B(x, norm_h, l->post_attn_norm, l->pre_ff_norm), 4,
          P(H, eps_post, eps_pre, 1u), 4, 1u, rows, 1u, 256u);
 
-    if (small) {
+    if (small || !fused_swiglu(l)) {
       emit_linear(&b, norm_h, l->mlp_gate, ff_g, H, FF, rows);
       emit_linear(&b, norm_h, l->mlp_up, ff_u, H, FF, rows);
       emit(&b, "mg15_swiglu", B(ff_g, ff_u, ff_g), 3, P(rows * FF), 1,
            up_div(rows * FF, 256u), 1u, 1u, 256u);
+    } else if (b.codes && qd_int8_fits(H, FF, rows)) {
+      // Two products from the same codes; the second folds the gate in place.
+      emit_linear(&b, norm_h, l->mlp_gate, ff_g, H, FF, rows);
+      qd_op op = {0};
+      qd_int8_packed_swiglu(H, FF, rows, &op);
+      emit_op(&b, &op, B(b.codes, l->mlp_up.packed, l->mlp_up.scale, l->mlp_up.offset, ff_g,
+                         b.steps));
+    } else if (l->mlp_gate.format.bits) {
+      qd_op op = {0};
+      if (qd_affine_swiglu(l->mlp_gate.format, H, FF, rows, &op))
+        fail(&b, "no affine kernel for a %u-bit %u x %u matrix",
+             l->mlp_gate.format.bits, FF, H);
+      else
+        emit(&b, op.kernel,
+             B(norm_h, l->mlp_gate.packed, l->mlp_gate.scale, l->mlp_gate.offset,
+               ff_g, l->mlp_up.packed, l->mlp_up.scale, l->mlp_up.offset),
+             op.count, op.params, 6, op.groups[0], op.groups[1], op.groups[2], op.width);
     } else {
       int direct = direct_q4(H, FF, rows);
       emit(&b, direct ? "mg15_direct_swiglu" : "mg15_q4_swiglu",
@@ -599,6 +726,9 @@ int mg15_graph_build(mg15_graph *g, uint32_t pos0, uint32_t rows,
     }
   }
 
+  // The assistant was not trained for 8-bit inputs, and its widest one has no
+  // room in codes.
+  b.codes = 0;
   if (want_logits && !b.failed) {
     uint32_t output = b.verify ? rows : 1u;
     emit(&b, "mg15_copy_row", B(x, norm_h), 2, P(H * output, (rows - output) * H, 0u),

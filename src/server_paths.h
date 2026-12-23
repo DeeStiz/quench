@@ -6,13 +6,6 @@
 
 #include <stddef.h>
 
-// The running program's own path, with links resolved. Returns 0, or -1.
-int qm_program_path(char *out, size_t size);
-
-// The path of a file beside program. Returns 0, or -1 when program names no
-// folder or the result does not fit.
-int qm_beside(const char *program, const char *name, char *out, size_t size);
-
 // Opens override_path, or lib_name beside program. target is what the user can
 // make when it is missing. Returns the handle, or NULL with the reason.
 void *qm_dlopen_sibling(const char *override_path, const char *program,

@@ -194,7 +194,7 @@ static int tensor(loader *b, uint32_t *handle, const char *prefix, const char *n
   return bad(b->error, b->size, key);
 }
 
-static int matrix(loader *b, mg15_q4 *w, const char *p, const char *name,
+static int matrix(loader *b, mg15_matrix *w, const char *p, const char *name,
                   uint32_t n, uint32_t k) {
   char prefix[128];
   snprintf(prefix, sizeof prefix, "%s%s.", p, name);

@@ -22,14 +22,18 @@ enum {
   MG15_NORM_QK_SCALE = 8u,  // multiply BF16-rounded norm output by qk_scale
 };
 
+// A weight matrix: the handles of weight_packed, weight_scale and
+// weight_offset in packed INT4, or of .weight, .scales and .biases in the MLX
+// affine format that format names.
 typedef struct {
   uint32_t packed, scale, offset;
-} mg15_q4;
+  qd_affine format; // zero for packed INT4
+} mg15_matrix;
 
 typedef struct {
   uint32_t input_norm, post_attn_norm, pre_ff_norm, post_ff_norm;
-  mg15_q4 q, k, v, gate, o;
-  mg15_q4 mlp_gate, mlp_up, mlp_down;
+  mg15_matrix q, k, v, gate, o;
+  mg15_matrix mlp_gate, mlp_up, mlp_down;
   uint32_t kc, vc;
   uint32_t slots;
 } mg15_layer_handles;
@@ -37,21 +41,40 @@ typedef struct {
 typedef struct {
   mg15_config cfg;
   uint32_t capacity;
-  mg15_q4 embed, head;
+  mg15_matrix embed, head;
   uint32_t final_norm;
   uint32_t io_ids, logits, token, dummy;
   // Optional debug tap buffer (0 = disabled): [layers, hidden] BF16 storing
   // the residual stream of the last row after each decoder layer.
   uint32_t tap;
   struct mg15_draft *draft;
+  // Prompt batches multiply 8-bit inputs (src/int8_prefill.h) if the weights
+  // are packed INT4. Decoding, verification, the assistant and the last row's
+  // logits stay in BF16.
+  int int8_prefill;
   mg15_layer_handles layers[MG15_MAX_LAYERS];
   qd_scratch_pool scratch;
   char error[512];
 } mg15_graph;
 
-// Register mg15_* kernel signatures with qd_register_signatures (idempotent).
+// Register mg15_* and affine kernel signatures with qd_register_signatures
+// (idempotent).
 int mg15_ops_register(void);
-const char *const *mg15_ops_kernels(uint32_t *count);
+
+// A layer's matrix by its MG15_* index.
+mg15_matrix *mg15_layer_matrix(mg15_layer_handles *l, uint32_t which);
+
+// Copy the formats of cfg to the matrices. Every graph depends on them, so
+// the engine and the planner call this before they build one.
+void mg15_graph_formats(mg15_graph *g);
+
+// Whether prompt batches take the 8-bit kernels with this checkpoint.
+int mg15_graph_int8(const mg15_graph *g);
+
+// The kernels this checkpoint's graphs use, without duplicates: fills names
+// (MG15_MAX_KERNELS) and returns their number.
+enum { MG15_MAX_KERNELS = 128 };
+uint32_t mg15_graph_kernels(const mg15_graph *g, const char **names);
 
 // Number of key partitions for GQA-grouped decode attention (rows < 16).
 uint32_t mg15_decode_parts(uint32_t span, uint32_t rows, int is_sliding,

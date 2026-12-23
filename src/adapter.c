@@ -32,7 +32,7 @@ static const qd_adapter_ops *const k_adapters[QD_ARCH_COUNT] = {
     [QD_ARCH_GEMMA4] = &qd_gemma4_adapter_ops,
     // Converted checkpoints only (tools/nemochonk_convert.py); text, no MTP.
     [QD_ARCH_MISTRAL5] = &qd_mistral5_adapter_ops,
-    // Official fractional_q4 INT4 checkpoints (text, BF16 KV).
+    // Official fractional_q4 INT4 and MLX affine checkpoints (text, BF16 KV).
     [QD_ARCH_MUSE_GLIMMER] = &qd_muse_glimmer_adapter_ops,
     [QD_ARCH_LFM3] = &qd_lfm3_adapter_ops,
 };
@@ -149,6 +149,10 @@ const char *qd_engine_arch(const qd_engine *e) {
 const char *qd_engine_draft_mode(const qd_engine *e) {
   return e && e->impl && e->ops->draft_mode ? e->ops->draft_mode(e->impl)
                                             : "none";
+}
+
+const char *qd_engine_prefill(const qd_engine *e) {
+  return e && e->impl && e->ops->prefill ? e->ops->prefill(e->impl) : "bf16";
 }
 
 static int unsupported(qd_engine *e, const char *what) {

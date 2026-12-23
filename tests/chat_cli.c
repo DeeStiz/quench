@@ -2,9 +2,12 @@
 //   {"messages": [...], "tools": [...], "enable_thinking": null|bool,
 //    "reasoning_effort": null|str, "preserve_thinking": bool}
 //     -> {"ids": [...], "text": "..."} or {"error": "..."}
+//   {"messages": [...], "tools": [...], "template": {more variables}, "now": seconds}
+//     -> the same, rendered with the checkpoint's own chat template
 //   {"parse": [IDs], "tools": [...], "reasoning": bool}
 //     -> {"reasoning": "...", "content": "...", "tool_calls": [...]}
 #include "../src/chat.h"
+#include "../src/chat_template.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,6 +31,15 @@ static void on_call(void *c, const char *name, const char *arguments) {
                                   json_loads(arguments, 0, &e)));
 }
 
+static json_t *prompt(int failed, const qt_ids *ids, const qc_buf *text, const char *error) {
+  if (failed)
+    return json_pack("{s:s}", "error", error);
+  json_t *list = json_array();
+  for (size_t i = 0; i < ids->count; ++i)
+    json_array_append_new(list, json_integer(ids->ids[i]));
+  return json_pack("{s:o,s:s%}", "ids", list, "text", text->data ? text->data : "", text->len);
+}
+
 int main(int argc, char **argv) {
   if (argc != 2)
     return 2;
@@ -37,6 +49,7 @@ int main(int argc, char **argv) {
     fprintf(stderr, "%s\n", error);
     return 1;
   }
+  qc_template *template = NULL;
   size_t cap = 0;
   char *line = NULL;
   ssize_t n;
@@ -74,6 +87,22 @@ int main(int argc, char **argv) {
                       p.content.len, "tool_calls", p.calls);
       qc_buf_free(&p.reasoning);
       qc_buf_free(&p.content);
+    } else if (json_object_get(r, "template")) {
+      qt_ids ids = {0};
+      qc_buf text = {0};
+      qc_template_input in = {
+          .messages = json_object_get(r, "messages"),
+          .tools = tools,
+          .variables = json_object_get(r, "template"),
+          .generation_prompt = !json_is_false(json_object_get(r, "add_generation_prompt")),
+          .now = (time_t)json_integer_value(json_object_get(r, "now"))};
+      if (!template)
+        template = qc_template_open(argv[1], error, sizeof error);
+      out = prompt(!template || qc_template_render(template, t, &in, &ids, &text, error,
+                                                   sizeof error),
+                   &ids, &text, error);
+      qt_ids_free(&ids);
+      qc_buf_free(&text);
     } else {
       json_t *et = json_object_get(r, "enable_thinking");
       json_t *pt = json_object_get(r, "preserve_thinking");
@@ -85,19 +114,12 @@ int main(int argc, char **argv) {
                               : !json_is_false(pt)};
       qt_ids ids = {0};
       qc_buf text = {0};
-      if (qc_effort_for(t, !et || json_is_null(et) ? -1 : json_is_true(et),
-                        json_string_value(json_object_get(r, "reasoning_effort")),
-                        &o.effort, error, sizeof error) ||
-          qc_render(t, json_object_get(r, "messages"), tools, &o, &ids, &text,
-                    error, sizeof error)) {
-        out = json_pack("{s:s}", "error", error);
-      } else {
-        json_t *list = json_array();
-        for (size_t i = 0; i < ids.count; ++i)
-          json_array_append_new(list, json_integer(ids.ids[i]));
-        out = json_pack("{s:o,s:s%}", "ids", list, "text",
-                        text.data ? text.data : "", text.len);
-      }
+      out = prompt(qc_effort_for(t, !et || json_is_null(et) ? -1 : json_is_true(et),
+                                 json_string_value(json_object_get(r, "reasoning_effort")),
+                                 &o.effort, error, sizeof error) ||
+                       qc_render(t, json_object_get(r, "messages"), tools, &o, &ids, &text,
+                                 error, sizeof error),
+                   &ids, &text, error);
       qt_ids_free(&ids);
       qc_buf_free(&text);
     }
@@ -109,6 +131,7 @@ int main(int argc, char **argv) {
     json_decref(r);
   }
   free(line);
+  qc_template_free(template);
   qt_free(t);
   return 0;
 }

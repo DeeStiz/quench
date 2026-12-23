@@ -53,9 +53,10 @@ typedef struct {
   uint32_t park_count;
   uint64_t park_bytes;
   int kv_cache_q4;       // QAT-native NVFP4 KV cache (160 B/row, 3.2x smaller)
+  int prefill;           // qd_prefill: precision of prompt projections (src/int8_prefill.h)
   const char *dflash_dir; // DFlash2 draft checkpoint directory (mutually exclusive with depth)
   int no_dspark;          // Inkling copy-only benchmark, ignore the optional sidecar
-  uint32_t dflash_max_rows; // Qwen4 3-8, Glimmer 2-8, including the pending ID. 0 uses 8.
+  uint32_t dflash_max_rows; // Qwen4 3-8, Glimmer 2-16, including the pending ID. 0: the most.
   int mtp_optional;       // depth is a default: decode plainly when the
                           // checkpoint has no MTP head (an explicit depth errors)
   // Optional content-addressed SSD cache of aligned prompt prefix checkpoints
@@ -205,6 +206,8 @@ uint32_t qd_engine_capacity(const qd_engine *e);
 const char *qd_engine_error(const qd_engine *e);
 const char *qd_engine_arch(const qd_engine *e);
 const char *qd_engine_draft_mode(const qd_engine *e);
+// Precision of the prompt projections' inputs: "int8" or "bf16".
+const char *qd_engine_prefill(const qd_engine *e);
 // One small GPU submission, so the GPU does not idle between requests;
 // returns its seconds, or -1 (also while a request runs).
 double qd_engine_warm(qd_engine *e);
