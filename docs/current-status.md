@@ -27,7 +27,7 @@ The [README](../README.md#measured-performance) has one table of headline speeds
 
 ## How correctness is checked
 
-Most families are compared with an independent implementation. Their drafted, reused and restored output is then compared with their own plain, fresh runs. The guides give the references and results for [Gemma 4](google-models.md), [Mistral 5 NemoChonk](nemochonk.md), [Muse Glimmer](muse-glimmer.md) and [LFM3](lfm3.md). Nemotron Cascade-3 and Qwen3.8 27B matched mlx-lm on [three prompts each](archive/status-2026-12.md#what-runs). Inkling-2 has passed only the second kind of check: no comparison with another implementation is recorded.
+Most families are compared with an independent implementation. Their drafted, reused and restored output is then compared with their own plain, fresh runs. The guides give the references and results for [Gemma 4](google-models.md), [Mistral 5 NemoChonk](nemochonk.md), [Muse Glimmer](muse-glimmer.md) and [LFM3](lfm3.md). Nemotron Cascade-3 and Qwen3.8 27B matched mlx-lm on [three prompts each](archive/status-2026-12.md#what-runs). Inkling-2 [matched mlx-vlm](experiments.md#december-22-2026-inkling-2-against-mlx-vlm) within rounding on three prompts, judged by a 32-bit run on the CPU.
 
 For Qwen4, keep three comparisons separate.
 
@@ -43,7 +43,6 @@ This is the only list of open work. When an item ships or is dropped, delete it 
 
 - **Gemma 4.** Extend the [checks](google-models.md) to longer tool conversations and more media. Time copied drafts on and off, sustained generation, and the first tool call on long prompts. 31B Dense has only had its config and kernels tested. Run published files with [other widths](google-models.md#weight-formats), which have only been tested as converted copies, and time the 26B-A4B in LM Studio's layout.
 - **Mistral 5 NemoChonk.** Find a prompt where sparse and dense attention differ enough to check the key selection. Then add the MTP head, then the vision encoder ([steps](nemochonk.md#next-metal)).
-- **Inkling-2.** Compare its logits and greedy IDs with MLX, which has never been recorded.
 - **Muse Glimmer images and video.** Load the vision tower, adapter and projection from shard 4, which stay [unmapped](muse-glimmer.md#checkpoint-format-fractional_q4) today.
 - **Muse Glimmer MLX files.** Run a file with F16 scales, an 8-bit one and one with a top-level head on [real weights](muse-glimmer.md#mlx-affine-checkpoints). Accept groups of 128, which the kernels already pass. Then measure a shorter assistant vocabulary with an MLX head on prompts past 4,096 IDs.
 - **Qwen3-TTS.** Clone a voice from a clip plus its transcript, which should sound closer than [the clip alone](qwen3-tts.md). Then decide whether Qwen3-TTS replaces Supertonic 2. ONNX Runtime stays optional, and a Metal port of Qwen3-ASR is [deferred](speech.md#removing-onnx-runtime).

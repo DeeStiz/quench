@@ -133,6 +133,7 @@ options-doc-test
 shader-version-test
 older-gpu-test
 lfm3-config-test
+inkling2-float32
 logit-score-test
 bench-prefill-test
 int8-prefill-test
