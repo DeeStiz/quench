@@ -210,7 +210,87 @@ kernel void latent_tiles(device uint *owner, device uint *runs, LATENT_P,
   }
 }
 
-// Causal attention of a prompt chunk on the 16x32x16 matrix steps of
+// Turn the rotated channels of the query heads [rows, heads, 256] in place.
+// p: heads, start. Grid (heads, rows, 1), width 32.
+kernel void latent_turn_queries(device B *q, device const float *frequencies, LATENT_P,
+                                LATENT_GROUP, LATENT_TID) {
+  device B *at = q + (ulong(g.y) * p[0] + g.x) * QUERY + PLAIN + 2u * tid;
+  float2 r = latent_turn(float2(at[0], at[1]), float(p[1] + g.y) * frequencies[tid]);
+  at[0] = B(r.x);
+  at[1] = B(r.y);
+}
+
+// Unpack a bank of matrices [heads, N, K] to BF16, as [heads, N, K] or with
+// p[4] as [heads, K, N]. p: heads, N, K, group, transpose.
+// Grid (heads * N * K / 4096, 1, 1), width 256, 16 weights per thread.
+template <uint BITS>
+kernel void latent_matrices(device const uint *w, device const B *scales, device const B *biases,
+                            device B *out, LATENT_P, uint i [[thread_position_in_grid]]) {
+  uint N = p[1], K = p[2], runs = K / 16u, row = i / runs, at = i % runs * 16u;
+  if (row >= p[0] * N)
+    return;
+  half4 v[4];
+  step_weights<BITS>(step_column_at<BITS>(w, scales, biases, row, K), at, ctz(p[3]), v);
+  ulong bank = ulong(row / N) * N * K;
+#pragma clang loop unroll(full)
+  for (uint j = 0; j < 16u; ++j)
+    out[bank + (p[4] ? (at + j) * N + row % N : row % N * K + at + j)] = B(v[j / 4u][j % 4u]);
+}
+#define LATENT_MATRICES(BITS)                                                                      \
+  template [[host_name("latent_matrices_q" #BITS)]] kernel void latent_matrices<BITS>(             \
+      device const uint *, device const B *, device const B *, device B *, constant uint *, uint);
+LATENT_MATRICES(4)
+LATENT_MATRICES(5)
+LATENT_MATRICES(6)
+LATENT_MATRICES(8)
+
+// Keys and values of some heads from the cached latents, BF16 [heads, keys, 256]
+// each. A SIMD group makes 32 channels of 16 keys: six groups the plain part of
+// the keys, eight the values, and two copy the rotated part of the keys.
+// embed: [heads, 512, 192], unembed: [heads, 512, 256], both from latent_matrices.
+// p: first head, keys. Grid (heads, (keys + 15) / 16, 2), width 256.
+kernel void latent_expand(device const B *cache, device const B *embed, device const B *unembed,
+                          device B *k, device B *v, LATENT_P, LATENT_GROUP, LATENT_SG,
+                          LATENT_LANE) {
+  uint keys = p[1], first = g.y * 16u, run = g.z * 8u + sg;
+  ulong head = p[0] + g.x, bank = ulong(g.x) * keys;
+  if (run >= 14u) {
+    uint t = first + lane % 16u, at = (run - 14u) * 32u + lane / 16u * 16u;
+    if (t >= keys)
+      return;
+    device const B4 *from = (device const B4 *)(cache + ulong(t) * ROW + LATENT + at);
+    device B4 *to = (device B4 *)(k + (bank + t) * QUERY + PLAIN + at);
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 4u; ++i)
+      to[i] = from[i];
+    return;
+  }
+  bool value = run >= PLAIN / 32u;
+  uint N = value ? VALUE : PLAIN, col = (value ? run - PLAIN / 32u : run) * 32u;
+  uint2 at = kv_patch(lane);
+  uint2 row = first + at.y + uint2(0u, 8u);
+  ulong2 from = ulong2(min(row, uint2(keys - 1u))) * ROW + at.x;
+  device const B *w = (value ? unembed : embed) + head * LATENT * N + col + at.x;
+  F8 sum[2] = {F8(0.0f), F8(0.0f)};
+  for (uint j = 0; j < LATENT; j += 16u) {
+    device const B *a = w + (j + at.y) * N, *b = a + 8u * N;
+    kv_value_step(sum[0], sum[1], kv_load_dev(cache + from.x + j, cache + from.y + j),
+                  kv_load_dev(a, b), kv_load_dev(a + 16u, b + 16u));
+  }
+  device B *out = (value ? v : k) + bank * 256u + col + at.x;
+#pragma clang loop unroll(full)
+  for (uint h = 0; h < 2u; ++h) {
+    if (row[h] >= keys)
+      continue;
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 2u; ++i)
+#pragma clang loop unroll(full)
+      for (uint j = 0; j < 4u; ++j)
+        out[ulong(row[h]) * 256u + i * 16u + j] = B(sum[i][4u * h + j]);
+  }
+}
+
+// Causal attention of a short prompt chunk on the 16x32x16 matrix steps of
 // src/kv_tiles.h, one head and 16 rows per threadgroup. Each of its four SIMD
 // groups holds 128 latent channels and 16 rotated ones, and adds the scores of
 // the others to its own.
