@@ -17,6 +17,7 @@ SCHEMAS = [
     {"type": "number", "minimum": -12.5, "maximum": 0.125},
     {"type": "number", "exclusiveMinimum": 3},
     {"type": "integer", "exclusiveMaximum": -99},
+    {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
     {"type": "array", "items": {"type": "integer", "minimum": 8, "maximum": 1203}, "minItems": 1, "maxItems": 4},
     {"type": ["array", "null"], "prefixItems": [{"type": "boolean"}, {"const": "x"}], "items": {"type": "number"}},
     {

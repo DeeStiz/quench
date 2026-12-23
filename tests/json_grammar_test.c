@@ -154,6 +154,8 @@ static const example k_examples[] = {
     {"{\"type\":\"number\",\"minimum\":-1.5,\"maximum\":2.25}",
      {"-1.5", "-1.50", "-1.49", "-1", "0", "2.25", "2.2", "2", "2.249"},
      {"-1.51", "-2", "2.26", "2.3", "3", "-1.500001", "2.2500001"}},
+    {"{\"type\":\"integer\",\"minimum\":-9007199254740991,\"maximum\":9007199254740991}",
+     {"0", "9007199254740991", "-9007199254740991", "12"}, {"9007199254740992", "-9007199254740992", "1.5"}},
     {"{\"type\":\"number\",\"minimum\":99.5}", {"99.5", "99.51", "100", "123456"}, {"99", "99.4", "9", "99.49"}},
     {"{\"enum\":[\"red\",\"green\",\"re\",3,null,true,1.5]}",
      {"\"red\"", "\"re\"", "\"green\"", "3", "null", "true", "1.5"},
@@ -189,6 +191,11 @@ static const example k_examples[] = {
       "{\"ab\":1,\"ac\":null,\"ad\":true}"},
      {"{\"x\":true}", "{\"ab\":1,\"ac\":true}", "{\"ab\":1,\"ab\":true}", "{\"ab\":1,\"x\":1}",
       "{\"ab\":1,\"\":true}"}},
+    {"{\"type\":\"object\",\"properties\":{\"no\":false},\"additionalProperties\":true}",
+     {"{}", "{\"n\":1}", "{\"nob\":1,\"x\":2}"}, {"{\"no\":1}", "{\"x\":1,\"no\":1}"}},
+    {"{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"null\"},\"no\":false},\"required\":[\"a\"],"
+     "\"additionalProperties\":{\"type\":\"integer\"}}",
+     {"{\"a\":null}", "{\"a\":null,\"n\":1}"}, {"{\"a\":null,\"no\":1}", "{\"no\":1}"}},
     {"{\"type\":\"object\"}", {"{}", "{\"a\":1}", "{\"a\":{\"b\":[1,null]}, \"c\":\"d\"}"}, {"[]", "{a:1}", "{\"a\"}"}},
     {"{\"type\":\"object\",\"additionalProperties\":{\"type\":\"integer\"}}", {"{}", "{\"x\":1,\"y\":2}"},
      {"{\"x\":\"1\"}"}},
@@ -203,6 +210,9 @@ static const example k_examples[] = {
      "\"required\":[\"kind\",\"x\"]},{\"type\":\"object\",\"properties\":{\"kind\":{\"const\":\"b\"}},"
      "\"required\":[\"kind\"]}]}",
      {"{\"kind\":\"a\",\"x\":1}", "{\"kind\":\"b\"}"}, {"{\"kind\":\"a\"}", "{\"kind\":\"c\"}"}},
+    {"{\"oneOf\":[{\"properties\":{\"k\":{\"const\":1}},\"required\":[\"k\"]},"
+     "{\"properties\":{\"k\":{\"const\":2}},\"required\":[\"k\"]}]}",
+     {"{\"k\":1}", "{\"k\":2}"}, {"{\"k\":3}", "{}", "null"}},
     {"{\"allOf\":[{\"type\":\"integer\"}],\"description\":\"x\"}", {"1"}, {"\"1\""}},
     {"{\"$ref\":\"#/$defs/n\",\"$defs\":{\"n\":{\"type\":\"integer\"}}}", {"1"}, {"\"1\""}},
     {"{\"$defs\":{\"t\":{\"type\":\"object\",\"properties\":{\"v\":{\"type\":\"integer\"},\"next\":"
@@ -239,6 +249,10 @@ static const example k_examples[] = {
     {"{\"type\":\"string\",\"format\":\"duration\"}", {"\"P3D\"", "\"PT5M\"", "\"P1Y2M3DT4H5M6S\""}, {"\"P\"", "\"3D\"", "\"PT\""}},
 };
 
+#define ONE_OF                                                                          \
+  "\"oneOf\" choices 0 and 1 can both match; give them different types or a required "    \
+  "property with different \"const\" values, or use \"anyOf\" (at #)"
+
 static const struct {
   const char *schema, *error;
 } k_refused[] = {
@@ -258,9 +272,15 @@ static const struct {
     {"{\"anyOf\":[{\"type\":\"null\"}],\"type\":\"object\"}", "\"type\" next to \"anyOf\" is not supported (at #)"},
     {"{\"anyOf\":[]}", "\"anyOf\" must be a list of schemas (at #)"},
     {"{\"oneOf\":[{\"type\":\"integer\"},{\"type\":\"number\"}]}",
-     "\"oneOf\" choices 0 and 1 can both match; give them different types or a required property with "
-     "different \"const\" values, or use \"anyOf\" (at #)"},
+     ONE_OF},
+    {"{\"oneOf\":[{\"properties\":{\"k\":{\"type\":\"string\"}},\"required\":[\"k\"]},{\"type\":\"null\"}]}",
+     ONE_OF},
+    {"{\"oneOf\":[{\"properties\":{\"k\":{\"const\":1}},\"required\":[\"k\"]},"
+     "{\"properties\":{\"k\":{\"const\":1.0}},\"required\":[\"k\"]}]}",
+     ONE_OF},
     {"{\"type\":\"integer\",\"minimum\":5,\"maximum\":1}", "no number is between its bounds (at #)"},
+    {"{\"type\":\"integer\",\"maximum\":9007199254740992}",
+     "a bound must be at most 9007199254740991 with at most 15 decimal places (at #)"},
     {"{\"type\":\"integer\",\"minimum\":1.2,\"maximum\":1.8}", "no number is between its bounds (at #)"},
     {"{\"type\":\"string\",\"minLength\":3,\"maxLength\":1}", "\"minLength\" is above \"maxLength\" (at #)"},
     {"{\"type\":\"string\",\"minLength\":-1}", "\"minLength\" must be a whole number of 0 or more (at #)"},
@@ -287,6 +307,8 @@ static const struct {
 
 // Members between tags. A value is plain text up to "\n</p>\n".
 static const example k_tagged[] = {
+    {"{\"type\":\"object\",\"properties\":{\"no\":false},\"additionalProperties\":{\"type\":\"integer\"}}",
+     {"", P("n", "1"), P("nob", "1") P("x", "2")}, {P("no", "1"), P("x", "1") P("no", "1")}},
     {OBJECT("\"a\":{\"type\":\"string\"},\"n\":{\"type\":\"integer\"}", "\"a\""),
      {P("a", "hello"), P("a", ""), P("a", "\n"), P("a", "x\n</p\n</q>"), P("a", "\"q\" \\n \t{}"),
       P("a", "\xc3\xa9\n\n<\xf0\x9f\x98\x80") P("n", "-5"), P("a", "1"), P("a", "a\r\nb")},

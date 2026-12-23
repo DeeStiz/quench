@@ -455,6 +455,7 @@ typedef struct {
   uint32_t value; // the rule for its value
   uint32_t rank;  // members are written in this order
   int required;
+  int barred; // never written, only kept out of the undeclared names
 } member;
 
 typedef struct {
@@ -588,8 +589,14 @@ static int read_members(qjs_builder *b, const json_t *schema, const qjs_tags *ta
 
   before = enter(b, "properties", 10);
   json_object_foreach((json_t *)properties, key, value) {
-    if (json_is_false(value))
-      continue; // never present
+    if (json_is_false(value)) {
+      member *m = &all->m[all->count];
+      if (all->extra != QG_NONE && (m->key = written(b, tags, key, &m->key_len))) {
+        m->barred = 1;
+        ++all->count;
+      }
+      continue; // a name that cannot be written needs no bar
+    }
     uint32_t rank = (uint32_t)names_it(order, key);
     if (!add_member(b, tags, all, key, member_value(b, tags, 1, key, value),
                     rank ? rank : (uint32_t)(json_array_size(order) + all->count + 1),
@@ -663,6 +670,8 @@ static uint32_t object(qjs_builder *b, const json_t *schema, int sorted) {
   int optional = 1; // everything from here on may be left out
   for (size_t i = all.count; i--;) {
     const member *m = &all.m[i];
+    if (m->barred)
+      continue;
     uint32_t one = qg_call(g, m->value, had);
     one = qg_text(g, m->key, m->key_len, range(g, ':', ':', blank(b, one)));
     pick = m->required ? one : qg_or(g, one, pick);
@@ -936,8 +945,10 @@ static const json_t *follow_refs(qjs_builder *b, const json_t *schema) {
   return NULL;
 }
 
-// The JSON types a schema can produce, one bit each, or all when unknown.
-static unsigned types_of(const json_t *schema) {
+enum { OBJECT_BIT = 1 << 4 };
+
+// The JSON types a schema accepts, one bit each, or all when unknown.
+static unsigned accepted(const json_t *schema) {
   static const char *const names[] = {"string", "number", "boolean", "null", "object", "array"};
   const json_t *type = json_object_get(schema, "type"), *only_value = json_object_get(schema, "const");
   const json_t *values = json_object_get(schema, "enum");
@@ -959,17 +970,28 @@ static unsigned types_of(const json_t *schema) {
         if (has_type(v, names[i]))
           bits |= 1u << i;
   }
-  if (!bits && json_object_get(schema, "properties"))
-    bits = 1u << 4;
   return bits ? bits : 63;
 }
 
-// 1 when no value can satisfy both: other types, or objects whose shared
-// required property takes different fixed values.
+// The JSON types written for it: "properties" without a type means an object,
+// although any other value satisfies such a schema too.
+static unsigned written_types(const json_t *schema) {
+  unsigned bits = accepted(schema);
+  return bits == 63 && json_object_get(schema, "properties") ? OBJECT_BIT : bits;
+}
+
+static int same_value(const json_t *x, const json_t *y) {
+  if (json_is_number(x) && json_is_number(y))
+    return json_number_value(x) == json_number_value(y);
+  return json_equal(x, y);
+}
+
+// 1 when no value written for one can satisfy the other: other types, or objects
+// whose shared required property takes different fixed values.
 static int exclusive(qjs_builder *b, const json_t *x, const json_t *y) {
-  if (!(types_of(x) & types_of(y)))
+  if (!(written_types(x) & accepted(y)) && !(accepted(x) & written_types(y)))
     return 1;
-  if (types_of(x) != 1u << 4 || types_of(y) != 1u << 4)
+  if (written_types(x) != OBJECT_BIT || written_types(y) != OBJECT_BIT)
     return 0;
   const char *key;
   json_t *p;
@@ -985,7 +1007,7 @@ static int exclusive(qjs_builder *b, const json_t *x, const json_t *y) {
     int same = !n || !k;
     for (size_t i = 0; i < n && !same; ++i)
       for (size_t j = 0; j < k && !same; ++j)
-        same = json_equal(left ? left : json_array_get(many, i),
+        same = same_value(left ? left : json_array_get(many, i),
                           right ? right : json_array_get(others, j));
     if (!same)
       return 1;
@@ -1194,6 +1216,8 @@ uint32_t qjs_members(qjs_builder *b, const json_t *schema, const qjs_tags *tags,
     }
     for (size_t i = all.count; i--;) {
       const member *m = &all.m[i];
+      if (m->barred)
+        continue;
       uint32_t one = qg_call(g, m->value, text(b, tags->end, at));
       one = qg_text(g, m->key, m->key_len, text(b, tags->after, one));
       one = text(b, tags->before, one);

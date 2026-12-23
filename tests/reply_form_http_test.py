@@ -61,6 +61,17 @@ REFUSED = [
     ("parallel_tool_calls", {"tools": [GET], "parallel_tool_calls": "no"}),
     ("tools", {"tools": [STRICT]}),
 ]
+# Shaped like the tools of Codex, Claude Code and OpenCode.
+AGENT = [
+    ("exec_command", {"type": "object", "properties": {
+        "cmd": {"type": "string", "description": "Shell command to execute."}, "tty": {"type": "boolean"},
+        "max_output_tokens": {"type": "number"}, "prefix_rule": {"type": "array", "items": {"type": "string"}}},
+        "required": ["cmd"], "additionalProperties": False}),
+    ("list_agent_models", {"type": "object", "properties": {}, "additionalProperties": False}),
+    ("read", {"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object", "properties": {
+        "path": {"type": "string"},
+        "offset": {"type": "integer", "minimum": 0, "maximum": 9007199254740991}}, "required": ["path"]}),
+]
 PROSE = 'Sure! Here it is: {"city": "Paris", "ok": true, "n": 41} Anything else?'
 ASKED = [  # what the request adds, and what its reply must be
     ({"response_format": schema(ANSWER)}, ANSWER),
@@ -162,6 +173,12 @@ def replies(binary, root, family):
     os.environ["QUENCH_STUB_SCRIPT"] = str(script)
     effort = EFFORT.get(family, {"reasoning_effort": "none"})
     with Server(binary, model, token_ms=0) as server:
+        for strict in ({}, {"strict": False}, {"strict": True}):
+            for one in ({}, {"parallel_tool_calls": False}, {"parallel_tool_calls": True}):
+                tools = [{"type": "function", "function": {"name": n, "parameters": p, **strict}} for n, p in AGENT]
+                status, _, reply, _ = server.post("/v1/chat/completions", chat(
+                    "hi", 4, **effort, tools=tools, tool_choice="auto", **one))
+                check(f"{family}: a coding agent's tools, {strict} {one}", status == 200, f"{status} {reply}")
         for extra, want in ASKED:
             body = chat("hi", 400, **effort, **extra)
             status, _, reply, _ = server.post("/v1/chat/completions", body)

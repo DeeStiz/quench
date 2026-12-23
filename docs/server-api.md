@@ -162,6 +162,7 @@ A function with `"strict": true` gets arguments that follow its `parameters`. So
 
 - **Limits.** A reply cut off by `max_tokens` has `finish_reason` `length` and its JSON is incomplete.
 - **Prompt.** The model isn't told about `response_format`. Put the schema in a message too, or say there what each field means. Without that, replies have the right form but often [the wrong content](experiments.md#december-22-2026-replies-held-to-a-json-schema-or-a-tool-call).
+- **Fields that used to be ignored.** Up to 0.2.0 the server ignored `parallel_tool_calls`, `strict` on a function, and on `/v1/messages` `output_config.format`, `strict` and `disable_parallel_tool_use`. It now follows them, and `strict` or a format with an unsupported schema gets the error below. Tools without `strict` are never refused for their schema.
 - **Speed.** Qwen4 wrote the same JSON within 3% of its normal speed.
 - **Errors.** A request the server cannot honour gets HTTP 400 before it queues. The error's `param` names the field, and the message gives the place in the schema, such as `response_format: "not" is not supported (at #/properties/b)`.
 
@@ -175,7 +176,7 @@ A function with `"strict": true` gets arguments that follow its `parameters`. So
 | Strings | `minLength`, `maxLength`, `pattern`, `format` (`date`, `time`, `date-time`, `duration`, `email`, `hostname`, `ipv4`, `ipv6`, `uuid`) |
 | Numbers | `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum` |
 
-These are refused: `not`, `if`, `patternProperties`, `propertyNames`, `minProperties`, `maxProperties`, `dependentRequired`, `dependentSchemas`, `unevaluatedProperties`, `unevaluatedItems`, `contains`, `uniqueItems`, `multipleOf` (other than 1 for integers), an `allOf` with several entries, and `pattern` together with `format` or a length. Patterns cannot use look-around, back-references, `\b`, `\p` or an inner `^` or `$`. Gemma 4 also refuses lists and objects inside an `enum`. With `"strict": false` in `json_schema`, the server ignores these keywords instead. Annotations such as `title` and `description` are always ignored.
+These are refused: `not`, `if`, `patternProperties`, `propertyNames`, `minProperties`, `maxProperties`, `dependentRequired`, `dependentSchemas`, `unevaluatedProperties`, `unevaluatedItems`, `contains`, `uniqueItems`, `multipleOf` (other than 1 for integers), an `allOf` with several entries, and `pattern` together with `format` or a length. So are bounds beyond ±9,007,199,254,740,991 and string lengths above 65,536. For tool arguments that a family writes outside JSON quotes, the length limit is lower. Patterns cannot use look-around, back-references, `\b`, `\p` or an inner `^` or `$`. Gemma 4 also refuses lists and objects inside an `enum`. With `"strict": false` in `json_schema`, the server ignores these keywords instead. Annotations such as `title` and `description` are always ignored.
 
 Some valid JSON is never written:
 

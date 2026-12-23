@@ -127,7 +127,7 @@ static uint32_t positive(span *s) {
 static int digits(double v, bound *out) {
   char s[64];
   v = fabs(v);
-  if (!(v < 1e15))
+  if (!(v < 0x1p53)) // past it a double can stand for several integers
     return -1;
   // The shortest text that reads back as v, so 0.1 stays 0.1.
   int places = 0;
@@ -152,7 +152,7 @@ uint32_t qjs_number(qg_grammar *g, const double *lo, int lo_open, const double *
   uint32_t at = QG_NONE;
   if (!lo && !hi)
     return whole ? integer(g, next) : number(g, next);
-  *why = "a bound must be below 1e15 with at most 15 decimal places";
+  *why = "a bound must be at most 9007199254740991 with at most 15 decimal places";
   if (!hi || *hi >= 0) { // zero and up
     span s = {.g = g, .integer = whole, .next = next};
     if (lo && *lo >= 0) {
