@@ -77,8 +77,8 @@ typedef struct {
   // Target rows a DFlash2 step may verify, including the pending token. The
   // maximum is the default. Zero without QD_CAP_DFLASH.
   uint8_t dflash_min_rows, dflash_max_rows;
-  // Matches the model_type derived from a Mistral consolidated params.json
-  // (qd_consolidated_model_type), never a config.json's model_type.
+  // Also matches the model_type derived from a Mistral consolidated
+  // params.json (qd_consolidated_model_type).
   uint8_t consolidated;
 } qd_model_family;
 

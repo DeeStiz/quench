@@ -97,6 +97,8 @@ int qt_gemma_bpe(const qt_tokenizer *t, const uint8_t *p, size_t len,
 
 // Defined in tokenizer_tekken.c
 int qt_load_tekken(qt_tokenizer *t, const char *path, char *error, size_t size);
+// tokenizer.json written from a tekken.json.
+int qt_load_tekken_hf(qt_tokenizer *t, const char *path, char *error, size_t size);
 size_t qt_piece_end_tekken(qt_text t, size_t i);
 
 #endif

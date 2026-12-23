@@ -588,6 +588,16 @@ The 8-bit copy ran in a later session than the other two. The 6-bit runs were cu
 | The shared kernels for 4-bit files too | They round differently from the kernels Gemma has always run. | 4-bit matrices and 8-bit routers keep theirs. |
 | Glimmer's embedding kernel for Gemma | It read out of bounds for the ID that marks an image or audio row. | One shared `affine_embed`, which skips those rows, for both families. |
 
+## December 22, 2026: an MLX file for NemoChonk
+
+[`mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp`](nemochonk.md#mlx-files), whose layout was read from its published headers. The whole file does not fit on the 48 GiB M5 Max, so [five blocks in its layout](nemochonk.md#checks-of-the-mlx-layout) were checked against FP32.
+
+| Idea | Result | Decision |
+| --- | --- | --- |
+| Convert the file to the engine's KS-33mg format | Measured on Mistral's release: mean KL 0.181 and top-1 85.3%, against 0.039 and 92.4% for the study's mix nearest to the oQ4e file. It needs a second copy of the model on disk. | Dropped. The engine reads the file directly. |
+| Map its weights in place | None of its text tensors starts on a 16-byte offset. | All 48.8 GiB are copied when the model opens. |
+| Decode MXFP4 to BF16 before the kernels | Exact, but four times the experts' 44.6 GiB. | The kernels read the codes. |
+
 ## December 22, 2026: wide draft blocks for Glimmer's INT4 file
 
 Draft blocks of 6 to 16 rows use [matrix kernels](muse-glimmer-performance.md#sixteen-row-verification) that round differently from plain decoding. `tests/muse_glimmer_draft_gpu.py` allowed the final scores of a turn a KL of 0.03 from plain decoding. It had read each BF16 score with its bytes swapped, so the limit never applied. Read correctly, the [oQ4e file](#december-22-2026-mlx-files-for-muse-glimmer) passes and Meta's INT4 file does not. MLX support did not cause this: the INT4 file runs the same operations as before.

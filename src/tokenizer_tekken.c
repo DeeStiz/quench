@@ -1,7 +1,8 @@
 // Mistral tekken tokenizer (tekken.json): tiktoken byte-pair ranks with the
 // special tokens at IDs 0..num_special-1 and every rank shifted past them, as
 // mistral-common's Tekkenizer encodes. Special-token text in content is
-// ordinary text: only the chat renderer emits control IDs.
+// ordinary text: only the chat renderer emits control IDs. The tokenizer.json
+// of an MLX export of the same model loads into the same tables.
 #include "tokenizer_internal.h"
 
 #include <jansson.h>
@@ -72,6 +73,61 @@ static int read_settings(qt_tokenizer *t, const json_t *builder, char *error, si
   return 0;
 }
 
+typedef struct {
+  const uint8_t *s;
+  size_t n;
+} span;
+
+// Fills t from ns special names (IDs from 0) and count token byte strings in
+// rank order (IDs from ns).
+static int build(qt_tokenizer *t, const char *path, const span *specials, uint32_t ns,
+                 const span *tokens, uint32_t count, char *error, size_t size) {
+  uint32_t nv = ns + count;
+  size_t pool = 0;
+  for (uint32_t i = 0; i < ns; ++i)
+    pool += specials[i].n;
+  for (uint32_t r = 0; r < count; ++r)
+    pool += tokens[r].n;
+  t->tekken = 1;
+  t->base = ns;
+  t->vocab = nv;
+  t->offsets = calloc((size_t)nv + 1, sizeof *t->offsets);
+  t->pool = malloc(pool + 1);
+  t->mask = (1u << QT_TABLE_BITS) - 1;
+  while (t->mask < 2 * nv)
+    t->mask = t->mask * 2 + 1;
+  t->table = calloc((size_t)t->mask + 1, sizeof *t->table);
+  t->special_ids = calloc(ns, sizeof *t->special_ids);
+  if (!t->offsets || !t->pool || !t->table || !t->special_ids)
+    return qt_fail(error, size, "out of memory");
+  uint64_t used = 0;
+  for (uint32_t id = 0; id < nv; ++id) {
+    span s = id < ns ? specials[id] : tokens[id - ns];
+    memcpy(t->pool + used, s.s, s.n);
+    t->offsets[id] = used;
+    used += s.n;
+    t->offsets[id + 1] = used;
+    if (id < ns) {
+      t->special_ids[id] = id;
+      continue;
+    }
+    if (qt_rank(t, t->pool + t->offsets[id], s.n) != QT_NO_RANK)
+      return qt_fail(error, size, "%s: duplicate token bytes at rank %u", path, id - ns);
+    uint64_t i = qt_hash(t->pool + t->offsets[id], s.n) & t->mask;
+    while (t->table[i])
+      i = (i + 1) & t->mask;
+    t->table[i] = id + 1;
+  }
+  t->special_count = ns;
+  // tiktoken needs every single byte as a rank.
+  for (unsigned c = 0; c < 256; ++c) {
+    uint8_t byte = (uint8_t)c;
+    if (qt_rank(t, &byte, 1) == QT_NO_RANK)
+      return qt_fail(error, size, "%s: byte %u has no rank", path, c);
+  }
+  return 0;
+}
+
 int qt_load_tekken(qt_tokenizer *t, const char *path, char *error, size_t size) {
   json_error_t je;
   // token_str holds an escaped NUL for byte 0; only token_bytes is read.
@@ -102,80 +158,158 @@ int qt_load_tekken(qt_tokenizer *t, const char *path, char *error, size_t size) 
   }
   uint32_t ns = (uint32_t)nspecial, nv = (uint32_t)total;
   snprintf(t->tekken_version, sizeof t->tekken_version, "%s", version);
-  t->tekken = 1;
-  t->base = ns;
-  t->vocab = nv;
-  // Pool: special names, then each token's bytes.
-  size_t pool = (size_t)ns * 24;
+  // Filler names, then each token's bytes.
+  enum { FILLER = 24 };
+  size_t pool = (size_t)ns * FILLER;
   for (uint32_t r = 0; r < nv - ns; ++r) {
     const char *b = json_string_value(json_object_get(json_array_get(vocab, r), "token_bytes"));
     pool += b ? strlen(b) : 0;
   }
-  t->offsets = calloc((size_t)nv + 1, sizeof *t->offsets);
-  t->pool = malloc(pool + 1);
-  t->mask = (1u << QT_TABLE_BITS) - 1;
-  while (t->mask < 2 * nv)
-    t->mask = t->mask * 2 + 1;
-  t->table = calloc((size_t)t->mask + 1, sizeof *t->table);
-  t->special_ids = calloc(ns, sizeof *t->special_ids);
-  if (!t->offsets || !t->pool || !t->table || !t->special_ids) {
-    json_decref(root);
-    return qt_fail(error, size, "out of memory");
-  }
-  uint64_t used = 0;
+  uint8_t *bytes = malloc(pool + 1);
+  span *spans = calloc(nv, sizeof *spans);
+  if (!bytes || !spans)
+    st = qt_fail(error, size, "out of memory");
   for (uint32_t id = 0; id < ns && !st; ++id) {
-    char filler[32];
-    const char *name = NULL;
     const json_t *entry = json_array_get(specials, id);
-    if (entry) {
-      name = json_string_value(json_object_get(entry, "token_str"));
-      if (json_integer_value(json_object_get(entry, "rank")) != id || !name || strlen(name) > 23)
-        st = qt_fail(error, size, "%s: special token %u is out of order or unreadable", path, id);
-    } else {
-      snprintf(filler, sizeof filler, "<SPECIAL_%u>", id); // Tekkenizer's filler names
-      name = filler;
-    }
-    if (st)
+    const char *name = json_string_value(json_object_get(entry, "token_str"));
+    if (!entry) {
+      name = (char *)bytes + (size_t)id * FILLER;
+      snprintf((char *)name, FILLER, "<SPECIAL_%u>", id); // Tekkenizer's filler names
+    } else if (json_integer_value(json_object_get(entry, "rank")) != id || !name ||
+               strlen(name) > 23) {
+      st = qt_fail(error, size, "%s: special token %u is out of order or unreadable", path, id);
       break;
-    size_t n = strlen(name);
-    memcpy(t->pool + used, name, n);
-    t->offsets[id] = used;
-    used += n;
-    t->offsets[id + 1] = used;
-    t->special_ids[id] = id;
+    }
+    spans[id] = (span){(const uint8_t *)name, strlen(name)};
   }
-  t->special_count = ns;
+  size_t used = (size_t)ns * FILLER;
   for (uint32_t r = 0; r < nv - ns && !st; ++r) {
     const json_t *entry = json_array_get(vocab, r);
     const char *b = json_string_value(json_object_get(entry, "token_bytes"));
     long n = b && json_integer_value(json_object_get(entry, "rank")) == r
-                 ? decode64(b, strlen(b), t->pool + used)
+                 ? decode64(b, strlen(b), bytes + used)
                  : -1;
     if (n <= 0) {
       st = qt_fail(error, size, "%s: vocab entry %u is out of order or unreadable", path, r);
       break;
     }
-    uint32_t id = ns + r;
-    t->offsets[id] = used;
-    used += (uint64_t)n;
-    t->offsets[id + 1] = used;
-    if (qt_rank(t, t->pool + t->offsets[id], (size_t)n) != QT_NO_RANK) {
-      st = qt_fail(error, size, "%s: duplicate token bytes at rank %u", path, r);
-      break;
-    }
-    uint64_t i = qt_hash(t->pool + t->offsets[id], (size_t)n) & t->mask;
-    while (t->table[i])
-      i = (i + 1) & t->mask;
-    t->table[i] = id + 1;
-  }
-  // tiktoken needs every single byte as a rank.
-  for (unsigned c = 0; c < 256 && !st; ++c) {
-    uint8_t byte = (uint8_t)c;
-    if (qt_rank(t, &byte, 1) == QT_NO_RANK)
-      st = qt_fail(error, size, "%s: byte %u has no rank", path, c);
+    spans[ns + r] = (span){bytes + used, (size_t)n};
+    used += (size_t)n;
   }
   if (!st)
+    st = build(t, path, spans, ns, spans + ns, nv - ns, error, size);
+  if (!st)
     st = read_settings(t, json_object_get(root, "model_settings_builder"), error, size);
+  free(spans);
+  free(bytes);
+  json_decref(root);
+  return st;
+}
+
+// Decodes ByteLevel text into out. The byte count, or -1 for a character
+// outside the alphabet.
+static long byte_level(const int16_t byte_of[324], const char *text, uint8_t *out) {
+  size_t len = strlen(text), w;
+  long n = 0;
+  for (size_t i = 0; i < len; i += w) {
+    uint32_t c = qt_next_utf8((const uint8_t *)text, len, i, &w);
+    if (c >= 324 || byte_of[c] < 0)
+      return -1;
+    out[n++] = (uint8_t)byte_of[c];
+  }
+  return n;
+}
+
+// The tokenizer.json an MLX export writes from tekken.json: the special
+// tokens as added tokens from ID 0, every other token at its rank past them in
+// ByteLevel text, and the same pattern. It leaves out the reasoning settings,
+// which are the release's: low, high and max, high by default.
+int qt_load_tekken_hf(qt_tokenizer *t, const char *path, char *error, size_t size) {
+  json_error_t je;
+  json_t *root = json_load_file(path, JSON_ALLOW_NUL, &je);
+  if (!root)
+    return qt_fail(error, size, "cannot read %s: %s", path, je.text);
+  const json_t *model = json_object_get(root, "model");
+  const json_t *vocab = json_object_get(model, "vocab");
+  const json_t *added = json_object_get(root, "added_tokens");
+  const json_t *stages = json_object_get(json_object_get(root, "pre_tokenizer"), "pretokenizers");
+  const json_t *split = json_array_get(stages, 0), *bytelevel = json_array_get(stages, 1);
+  const char *pattern =
+      json_string_value(json_object_get(json_object_get(split, "pattern"), "Regex"));
+  const char *behavior = json_string_value(json_object_get(split, "behavior"));
+  const char *kind = json_string_value(json_object_get(bytelevel, "type"));
+  size_t total = json_object_size(vocab), ns = json_array_size(added);
+  const json_t *normalizer = json_object_get(root, "normalizer");
+  int st = 0;
+  if (!json_is_object(vocab) || !json_is_true(json_object_get(model, "ignore_merges")) ||
+      json_array_size(stages) != 2 || !pattern || strcmp(pattern, k_pattern) || !behavior ||
+      strcmp(behavior, "Isolated") || !json_is_false(json_object_get(split, "invert")) || !kind ||
+      strcmp(kind, "ByteLevel") || !json_is_false(json_object_get(bytelevel, "use_regex")) ||
+      !json_is_false(json_object_get(bytelevel, "add_prefix_space")) ||
+      (normalizer && !json_is_null(normalizer)))
+    st = qt_fail(error, size,
+                 "%s: not a tokenizer.json made from a v13/v15 tekken.json (its pattern, "
+                 "ByteLevel text and ignore_merges)",
+                 path);
+  else if (!ns || ns > 65536 || total <= ns || total > (1 << 22))
+    st = qt_fail(error, size, "%s: inconsistent vocabulary sizes", path);
+  size_t pool = 0;
+  const char *key;
+  json_t *v;
+  if (!st)
+    json_object_foreach((json_t *)vocab, key, v)
+      pool += strlen(key);
+  uint8_t *bytes = st ? NULL : malloc(pool + 1);
+  span *spans = st ? NULL : calloc(total, sizeof *spans);
+  if (!st && (!bytes || !spans))
+    st = qt_fail(error, size, "out of memory");
+  int settings = 0;
+  for (size_t i = 0; i < ns && !st; ++i) {
+    const json_t *entry = json_array_get(added, i);
+    const char *name = json_string_value(json_object_get(entry, "content"));
+    const json_t *id = json_object_get(entry, "id");
+    if (!json_is_integer(id) || json_integer_value(id) != (json_int_t)i || !name || !*name)
+      st = qt_fail(error, size, "%s: added token %zu is out of order or unreadable", path, i);
+    else
+      spans[i] = (span){(const uint8_t *)name, strlen(name)};
+    settings |= name && !strcmp(name, "[MODEL_SETTINGS]");
+  }
+  // The ByteLevel alphabet: printable bytes stand for themselves, the others
+  // take the characters from 256 on.
+  int16_t byte_of[324];
+  memset(byte_of, -1, sizeof byte_of);
+  for (int b = 0, extra = 256; b < 256; ++b) {
+    int printable = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || b >= 174;
+    byte_of[printable ? b : extra++] = (int16_t)b;
+  }
+  size_t used = 0;
+  if (!st)
+    json_object_foreach((json_t *)vocab, key, v) {
+      json_int_t id = json_is_integer(v) ? json_integer_value(v) : -1;
+      if (id >= 0 && id < (json_int_t)ns)
+        continue; // named by added_tokens
+      long n = id < 0 || id >= (json_int_t)total || spans[id].s ? -1
+                                                                           : byte_level(byte_of, key, bytes + used);
+      if (n <= 0) {
+        st = qt_fail(error, size, "%s: vocab entry %lld is repeated or unreadable", path,
+                     (long long)id);
+        break;
+      }
+      spans[id] = (span){bytes + used, (size_t)n};
+      used += (size_t)n;
+    }
+  for (size_t id = ns; id < total && !st; ++id)
+    if (!spans[id].s)
+      st = qt_fail(error, size, "%s: no token has ID %zu", path, id);
+  if (!st)
+    st = build(t, path, spans, (uint32_t)ns, spans + ns, (uint32_t)(total - ns), error, size);
+  if (!st && settings) {
+    t->tekken_settings = 1;
+    snprintf(t->tekken_efforts, sizeof t->tekken_efforts, "low,high,max");
+    snprintf(t->tekken_effort_default, sizeof t->tekken_effort_default, "high");
+  }
+  free(spans);
+  free(bytes);
   json_decref(root);
   return st;
 }

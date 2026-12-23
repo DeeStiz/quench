@@ -49,11 +49,11 @@ static int m5_weights(const qd_plan_source *s, const qd_plan_settings *o, qd_mem
   if (config(s, &c, error, size))
     return -1;
   const qd_plan_requant *q = &o->requant;
-  if (m5_is_converted(s->directory)) {
-    // The converted checkpoint as the engine binds it: the text trunk only.
+  if (m5_is_packed(s->directory)) {
+    // The checkpoint as the engine binds it: the text trunk only.
     // The engine does not bind the MTP head yet, so it is not counted.
     if (!stored(o)) {
-      snprintf(error, size, "a converted checkpoint is planned as stored; --expert-bits and "
+      snprintf(error, size, "this checkpoint is planned as stored; --expert-bits and "
                             "--rest-bits plan the consolidated preview");
       return -1;
     }
@@ -136,7 +136,7 @@ static int m5_runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_mem
               qd_pg((c.vocab + Q35_ARGMAX_SPAN - 1) / Q35_ARGMAX_SPAN * 8) + 2 * qd_pg(256);
   // Keep the weight plan independent of capacity and chunk length.
   // Charge the three input buffers to state for the selected settings.
-  if (m5_is_converted(s->directory)) {
+  if (m5_is_packed(s->directory)) {
     for (uint32_t i = 0; i < qd_checkpoint_count(s->checkpoint); ++i) {
       const qd_tensor *t = qd_checkpoint_tensor(s->checkpoint, i);
       if (nk_input_table(t->name) < 0)
@@ -183,13 +183,21 @@ static int m5_validate(const char *directory, char *error, size_t size) {
   if (!checkpoint)
     return -1;
   m5_manifest m;
-  int st;
-  if (m5_is_converted(directory)) {
+  int st, mlx = 0;
+  if (m5_is_packed(directory)) {
     m5_converted v;
-    st = m5_converted_load(directory, &c, &v, error, size);
+    st = m5_converted_load(directory, &c, checkpoint, &v, error, size);
     if (!st) {
       st = m5_check_converted(&c, &v, checkpoint, &m, error, size);
+      mlx = v.mlx;
       m5_converted_free(&v);
+    }
+    // The sizes the kernels take, as nk_open checks them. The converter writes
+    // no others.
+    if (!st && mlx) {
+      ncr_model_dims d;
+      nk_dims(&c, &d);
+      st = nk_dims_check(&d, error, size);
     }
   } else {
     st = m5_check_tensors(&c, checkpoint, &m, error, size);
