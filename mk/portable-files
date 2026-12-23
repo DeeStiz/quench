@@ -374,6 +374,15 @@ docs/data/speed.toml
 docs/runtime.md
 README.md
 AGENTS.md
+mk/int8_prefill.mk
+tools/logit_score.py
+tests/logit_score_test.py
+tools/bench_prefill.py
+tools/memory_probe.py
+tests/bench_prefill_test.py
+src/int8_prefill.c
+src/int8_prefill.h
+tests/int8_prefill_test.c
 # Crafted tokenizer files (tests/tokenizer_safety_test.py builds them).
 mk/tokenizer_safety.mk
 tests/tokenizer_safety_test.py

@@ -11,6 +11,8 @@
 //   "turn_mark": N for qd_engine_request.turn_mark.
 //   Add "progress": true to return the prefill boundaries reported through
 //   prefill_progress, or "cancel_at": N to also cancel at the first one >= N.
+//   Add "dump": PATH to write the BF16 logits behind each output ID (uint16,
+//   one row of the vocabulary per ID). Open the engine without drafts for it.
 //   {"close": true}
 // and prints one JSON result line per request.
 // Glimmer only: "follow_ids" feeds recorded IDs back through the mutable
@@ -20,6 +22,7 @@
 // without "follow_ids".
 #include "../src/adapter.h"
 #include "../src/engine.h"
+#include "../src/int8_prefill.h"
 #include "../src/turn_state.h"
 
 #include <jansson.h>
@@ -46,6 +49,9 @@ typedef struct {
   uint32_t cancel_at;
   uint32_t preempt_at;
   int preempted;
+  qd_engine *e;
+  FILE *dump;
+  int dump_failed;
 } sink;
 
 static int on_preempt(void *context, uint32_t generated) {
@@ -99,6 +105,13 @@ static void write_row(sink *s) {
 
 static int emit(void *context, uint32_t *ids, uint32_t count) {
   sink *s = context;
+  if (s->dump) {
+    uint32_t n = 0;
+    const uint16_t *row = qd_engine_logits(s->e, &n);
+    // A drafted block emits several IDs but keeps one row: refuse it.
+    if (count != 1 || s->result->mtp[0] || !row || fwrite(row, sizeof *row, n, s->dump) != n)
+      s->dump_failed = 1;
+  }
   for (uint32_t i = 0; i < count; ++i) {
     if (s->rows)
       write_row(s);
@@ -156,6 +169,15 @@ int main(void) {
       if (!kv)
         kv = getenv("STREAM_CLI_KV_CACHE");
       const char *df = json_string_value(json_object_get(open, "dflash"));
+      // "prefill": "auto", "bf16" or "int8"; STREAM_CLI_PREFILL is its default.
+      const char *precision = json_string_value(json_object_get(open, "prefill"));
+      if (!precision)
+        precision = getenv("STREAM_CLI_PREFILL");
+      qd_prefill prefill = QD_PREFILL_DEFAULT;
+      if (precision && qd_prefill_parse(precision, &prefill)) {
+        fputs("invalid prefill (auto, bf16 or int8)\n", stderr);
+        return 1;
+      }
       qd_engine_options o = {
           .capacity = (uint32_t)json_integer_value(json_object_get(open, "capacity")),
           .chunk = (uint32_t)json_integer_value(json_object_get(open, "chunk")),
@@ -172,7 +194,7 @@ int main(void) {
                               : (uint64_t)json_integer_value(json_object_get(open, "glimmer_prefix_bytes")),
           .park_count = (uint32_t)json_integer_value(json_object_get(open, "park")),
           .park_bytes = (uint64_t)json_integer_value(json_object_get(open, "park_bytes")),
-          .kv_cache_q4 = kv && !strcmp(kv, "nvfp4"),
+          .kv_cache_q4 = kv && !strcmp(kv, "nvfp4"), .prefill = prefill,
           .no_dspark = json_is_true(json_object_get(open, "no_dspark")),
           .dflash_max_rows = (uint32_t)json_integer_value(json_object_get(open, "dflash_max_rows")),
           .dflash_dir = df, .mtp_optional = arch == QD_ARCH_QWEN4};
@@ -192,7 +214,7 @@ int main(void) {
       e = qd_engine_open(json_string_value(json_object_get(open, "model")),
                          json_string_value(json_object_get(open, "metallib")), &o,
                          error, sizeof error);
-      printf("{\"opened\": %s}\n", e ? "true" : "false");
+      printf("{\"opened\": %s, \"prefill\": \"%s\"}\n", e ? "true" : "false", qd_engine_prefill(e));
       if (!e)
         fprintf(stderr, "%s\n", error);
     } else if (json_object_get(c, "close")) {
@@ -208,7 +230,11 @@ int main(void) {
       uint32_t *stop = array(json_object_get(c, "stops"), &stops);
       sink s = {.out = json_array(),
                 .stop_after = (uint32_t)json_integer_value(json_object_get(c, "stop_after")),
-                .follow = json_object_get(c, "follow_ids")};
+                .follow = json_object_get(c, "follow_ids"),
+                .e = e};
+      const char *dump = json_string_value(json_object_get(c, "dump"));
+      if (dump && !(s.dump = fopen(dump, "wb")))
+        s.dump_failed = 1;
       qd_engine_request q = {
           .ids = ids, .count = count,
           .max_tokens = (uint32_t)json_integer_value(json_object_get(c, "max_tokens")),
@@ -259,7 +285,7 @@ int main(void) {
                                   !valid_path(e, s.follow, q.max_tokens))) ||
                     (row_file && (fixed || !e || strcmp(qd_engine_arch(e), "muse_glimmer") ||
                                   !(s.rows = fopen(row_file, "wb")))) ||
-                    (want_resume && !saved_turn);
+                    (want_resume && !saved_turn) || (dump && (fixed || s.dump_failed));
       s.result = &r;
       s.engine = e;
       if (s.follow && !invalid) {
@@ -294,8 +320,12 @@ int main(void) {
         if (fclose(s.rows) || failed)
           return 1;
       }
+      if (s.dump && fclose(s.dump))
+        s.dump_failed = 1;
+      status = status || s.dump_failed;
       json_t *result = status
-          ? json_pack("{s:s}", "error", invalid ? (want_resume && !saved_turn
+          ? json_pack("{s:s}", "error", s.dump_failed ? "cannot write the logits of each output ID"
+                                        : invalid ? (want_resume && !saved_turn
                                                         ? "no saved turn state"
                                                         : "invalid Glimmer follow_ids or row_file")
                                                   : e ? qd_engine_error(e) : "no engine")

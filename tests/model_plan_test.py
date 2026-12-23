@@ -128,6 +128,19 @@ QWEN4_TEXT = {
                         "type": "default"}}
 
 
+# Muse Glimmer 1.5 30B's widths, with three sliding layers and one full one.
+GLIMMER = {
+    "model_type": "muse_glimmer_text", "quantization_config": {
+        "quant_method": "fractional_q4", "format": "packed", "bits": 4, "group_size": 256},
+    "hidden_size": 6656, "intermediate_size": 19968, "vocab_size": 202048,
+    "num_hidden_layers": 4, "num_attention_heads": 32, "num_key_value_heads": 2,
+    "head_dim": 128, "sliding_window": 2048, "max_position_embeddings": 1048576,
+    "rms_norm_eps": 1e-5, "post_norm_eps": 1e-8, "qk_scale_factor": 3.87,
+    "output_multiplier": 0.196, "final_logit_softcapping": 20.0, "hidden_activation": "silu",
+    "layer_types": ["sliding_attention"] * 3 + ["full_attention"],
+    "layer_rope_theta": [500000.0] * 3 + [0]}
+
+
 def qwen4_config(layers=40, pattern="LLLA", **changes):
     """The released settings with layers layer kinds from pattern (L or A, repeated)."""
     kinds = ["full_attention" if pattern[i % len(pattern)] == "A" else "linear_attention"
@@ -607,6 +620,29 @@ class Check(unittest.TestCase):
                                           "64"), 2266560)
             self.assertEqual(self.scratch(checkpoint, "--chunk", "2048", "--prompt", "2500",
                                           "--tokens", "64"), 578851904)
+
+    def test_glimmer_prefill(self):
+        # 8-bit prompts hold one batch's codes and steps of the widest input
+        # beside the BF16 graph's scratch (docs/int8-prefill.md). The engine
+        # reports 208,166,912 bytes for that one (docs/muse-glimmer.md).
+        model = self.root / "glimmer"
+        write_model(model, GLIMMER, TENSORS)
+        plain = self.scratch(model)
+        self.assertEqual(plain, 208166912)
+        self.assertEqual(self.scratch(model, "--prefill", "bf16"), plain)
+        extra = self.scratch(model, "--prefill", "int8") - plain
+        self.assertGreater(extra, 0)
+        self.assertLessEqual(extra, 2048 * 19968 + 2048 * 19968 // 256 * 16)
+        self.assertEqual(self.scratch(model, "--prefill", "auto") - plain, extra)
+        # Fewer rows than a tile keep BF16, and so does a Mac before the M5.
+        self.assertEqual(self.scratch(model, "--chunk", "63", "--prefill", "int8"),
+                         self.scratch(model, "--chunk", "63"))
+        self.assertEqual(self.scratch(model, "--prefill", "int8", "--gpu-family", "9"), plain)
+        # A family without the kernels refuses the option instead of ignoring it.
+        write_model(self.root / "q35", QWEN35, TENSORS)
+        _, r = self.check(str(self.root / "q35"), "--prefill", "int8")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("no 8-bit prompt processing", r.stderr + r.stdout)
 
     def test_one_request(self):
         write_model(self.root / "nem", NEMOTRON, TENSORS)

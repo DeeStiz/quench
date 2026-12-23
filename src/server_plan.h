@@ -23,6 +23,7 @@ typedef struct {
   int capacity_default;   // capacity is the server's default, not --capacity
   uint32_t chunk;         // --chunk, or 0; only tuned families take it
   int kv_nvfp4;           // the resolved KV format
+  int prefill;            // qd_prefill (--prefill)
   int no_dspark;
   int no_tune;            // --no-autotune or --optimize memory
 } qs_model;

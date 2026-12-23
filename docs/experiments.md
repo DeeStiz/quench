@@ -276,6 +276,41 @@ At the first rejected proposal, the target's ID was the draft's second choice 33
 | Exact codes with per-group scaling in the tile | 88 ms for all projections against 45 for the half tile. | Dropped. |
 | Attention split counts as powers of two, as in LFM3 | Only the first 4,096 positions can change, because the count is fixed after that. Three recordings starting at 1,636–2,550 positions, replayed twice per process in two alternating passes against `da2c9cb`, first replay: essay 40.2 → 39.4 IDs/s, rewrite 98.6 → 97.4, tool call 143.3 → 134.8. The unchanged build's second replay in a process was only about 1% faster than its first, so new saved graphs cost little next to Glimmer's longer steps. | Dropped. |
 
+## December 22, 2026: 8-bit prompt inputs for Muse Glimmer
+
+[8-bit prompts](int8-prefill.md) round the inputs of the attention and feedforward projections while a prompt is read. Kernel times are medians of seven to nine alternating rounds at 2,048 rows on the 48 GiB M5 Max, for the 6,656 → 19,968 and 19,968 → 6,656 matrices. Two sessions are quoted, and the BF16 kernels took 10.7 and 13.3 ms in the first, 9.3 and 9.8 ms in the second. Compare only times from the same session. Accuracy is against FP32 on the CPU over 512 positions of a document, where BF16 has a mean KL of 0.0002. **Shipped as an option, off by default.** In the engine it cut the time to the first token of an 8,192-token prompt from 12.96 to 8.74 s, and replies to four long prompts scored 0.45% worse ([speed and quality](int8-prefill.md#quality)).
+
+| Idea | Result | Decision |
+| --- | --- | --- |
+| One rounding step per 256 inputs instead of one per token | The [pilot](muse-glimmer-engines.md#int8-prefill-quality) and the checkpoint's own recipe use one step per token: mean KL 0.0207, 41 of 512 top choices changed. A step per block gives 0.0023 and 13. The rounding moves an input vector by 1–2% instead of 4–9%. The best kernel with block steps was also the fastest one tried. | Kept. |
+| A zero point per block, so its smallest and largest values take the end codes | Mean KL 0.0023 → 0.0011, 13 → 11 of 512 top choices changed. That study always kept zero inside a block's range. The kernel does not, so its steps are the same size or smaller. Second session: 5.83 → 5.86 ms and 6.28 → 6.26 ms. A whole feedforward block took 19.0 ms without and 19.8 ms with it, within the spread of both (17.7–21.9 and 17.8–22.2), against 30.8 ms in BF16. | Kept. |
+| Weight codes unpacked to bytes in threadgroup memory, signed 8-bit products in 64 × 64 tiles | First session: 10.7 → 5.6 ms and 13.3 → 8.4 ms. Second: 9.3 → 5.8 ms and 9.8 → 6.3 ms. Packing the inputs adds 0.05 and 0.25 ms. The products alone, without scales, take 6.0 and 6.4 ms, so the unpacking and scaling cost little. | Kept. |
+| Packed 4-bit weights read in place by the matrix units | First session: 8.3 and 9.0 ms with signed inputs, 8.3–8.8 and 9.2–9.5 ms with unsigned inputs and weights. | Dropped. |
+| One SIMD group per tile, or 64 × 128 tiles | First session: 14.2 and 15.3 ms for the first matrix. | Dropped. |
+| 8-bit inputs from 64 rows up, not only for full chunks | Second session, 64 rows: 0.39 → 0.31 ms and 0.52 → 0.43 ms. | Kept. |
+| One kernel for gate, up and SwiGLU, as the BF16 path has | First session: 17.4 ms at best, against 21.4 ms for the BF16 kernel. Second: 12.5 ms for two separate products (symmetric rounding), against 19.9 ms. | Two separate products. The second multiplies into the gate's output in place, so it needs no buffer. |
+| 8-bit inputs for the DFlash-2 assistant | Its context projection is 33,280 inputs wide, past the buffer sized for the target, which a graph test caught before any run. Its share of the prompt time was not measured. | The assistant stays in BF16. |
+
+## December 22, 2026: trials for 8-bit prompts in MLX files, and Metal 4.1 FP8
+
+Kernel timings and CPU studies on the 48 GiB M5 Max. None of these kernels has run in the engine, so nothing here is a speed claim for a model.
+
+MLX files keep one scale per 64 weights, too few for one matrix product. The trial re-rounds each 256 weights to signed bytes with one step while it unpacks them. Times are medians of nine rounds for 5,120 ↔ 17,408 matrices, the size of Qwen3.8 27B's feedforward layers. KL is against FP32 on the CPU, over 512 positions of one document for Qwen3.5 4B and 256 for Qwen3.8 27B.
+
+| Idea | Result | Decision |
+| --- | --- | --- |
+| 8-bit inputs with one step per 256, weights re-rounded | A feedforward block: 26.4 → 18.9 ms at 2,048 rows, 7.2 → 4.4 at 512, 1.76 → 1.25 at 128. Mean KL 0.0110 for the 4B and 0.0029 for the 27B, against 0.0004 for both in BF16. | Open: try it in the engine. |
+| The same with a zero point per block | Mean KL 0.0054 and 0.0019. The trial kernel took 19.3 ms and is wrong: 3–5% from the exact sum of its own codes, where the kernel without a zero point is within 0.5%. | Open: fix the kernel first. |
+| One step per token | Mean KL 0.0530 and 0.0344. | Dropped. |
+| Gemma 4 | FP32 itself scored a perplexity above 4,000 on the document, with and without `<bos>` for the 12B. The cause is not known, so its numbers are not used. | Open: compare with unmodified mlx-lm. |
+
+Metal 4.1 multiplies FP8 weights directly. Only Nemotron Decision has such weights, in 99 projections with 24% of its multiply-adds. The estimates add up kernel medians for those projections.
+
+| Idea | Result | Decision |
+| --- | --- | --- |
+| Native FP8 products | 30.9 → 14.1 ms per read at 128 rows, 75.7 → 52.7 at 512 and 269.8 → 214.8 at 2,048. Whole reads take 171 ms at 232 tokens, 672 at 670 and 5,429 at 2,183, so the saving would be about 11%, 4% and 1%. | Not enough alone for a second shader library. The whole 4.0 and 4.1 libraries have still to be compared. |
+| Metal 4.0 products that expand FP8 inside the tile | 17.9, 59.2 and 237.0 ms, with the same accuracy. Most of the gain comes from no longer writing expanded weights to memory. | Open: this one also runs on macOS 26. |
+
 ## December 22, 2026: LFM3-VL and its DFlash2 draft
 
 Tokens per second are over the same [16 prompts](lfm3.md#speed), greedy then sampled, on the 48 GiB M5 Max. Plain decoding ran at 255–267 on the 4-bit model and 127–128 on BF16. Runs in different GPU sessions vary by about 10%, so compare within a row.

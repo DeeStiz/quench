@@ -132,6 +132,9 @@ options-doc-test
 shader-version-test
 older-gpu-test
 lfm3-config-test
+logit-score-test
+bench-prefill-test
+int8-prefill-test
 jinja-test
 jinja-reference-test
 chat-template-test

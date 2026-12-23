@@ -4,6 +4,7 @@
 
 #include "bind_layout.h"
 #include "engine.h"
+#include "int8_prefill.h"
 #include "provider_policy.h"
 #include "tuning.h"
 
@@ -437,6 +438,8 @@ static int resolve(const qd_plan_context *c, const qd_plan_options *o, qd_plan_s
     return fail(error, size, "MTP and DFlash2 are exclusive");
   if (o->kv_nvfp4 == 1 && !(caps & QD_CAP_NVFP4))
     return fail(error, size, "%s requires --kv-cache bf16", name);
+  if (o->prefill == QD_PREFILL_INT8 && !(caps & QD_CAP_INT8_PREFILL))
+    return fail(error, size, "%s has no 8-bit prompt processing (use --prefill bf16)", name);
   const qd_plan_requant *q = &o->requant;
   if ((q->expert_bits || q->rest_bits || q->no_vision || q->no_mtp) &&
       c->arch != QD_ARCH_MISTRAL5)
@@ -454,6 +457,7 @@ static int resolve(const qd_plan_context *c, const qd_plan_options *o, qd_plan_s
       // tuned families, else BF16).
       .nvfp4 = o->kv_nvfp4 == 1 || (o->kv_nvfp4 < 0 && pol->supports_tuning && tune_default_nvfp4()),
       .batch_verify = pol->batch_verify,
+      .int8_prefill = o->hardware && qd_int8_prefill((qd_prefill)o->prefill, o->hardware, NULL, 0),
       .dspark = (caps & QD_CAP_DSPARK) && (depth > 0 || (pol->batch_verify && !o->no_dspark)),
       .dflash_dir = dflash ? o->dflash_dir : NULL,
       .prompt = o->prompt,

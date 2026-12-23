@@ -1,6 +1,7 @@
 // Native first-run calibration. Profiles contain numeric choices, never code.
 #include "adapter.h"
 #include "hardware.h"
+#include "int8_prefill.h"
 #include "program_path.h"
 #include "tuning.h"
 #import <CommonCrypto/CommonDigest.h>
@@ -513,6 +514,16 @@ int tune_command(int argc, char **argv) {
         @"simulated" : hw.simulated ? @YES : @NO,
         @"status" : @(qd_gpu_status_name(support.status)),
         @"summary" : @(support.summary)
+      };
+      // --prefill for the families that have the 8-bit kernels: what leaving it
+      // out means, and what auto picks here and why.
+      char why[160];
+      int unset = qd_int8_prefill(QD_PREFILL_DEFAULT, &hw, NULL, 0);
+      int chosen = qd_int8_prefill(QD_PREFILL_AUTO, &hw, why, sizeof why);
+      report[@"prefill"] = @{
+        @"default" : unset ? @"int8" : @"bf16",
+        @"auto" : chosen ? @"int8" : @"bf16",
+        @"auto_reason" : @(why)
       };
       printJSON(report, stdout);
       return 0;

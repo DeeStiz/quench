@@ -30,8 +30,10 @@ typedef struct {
   const char *dflash_dir; // DFlash2 draft checkpoint (Qwen4 or Muse Glimmer)
   int no_dspark;          // ignore Inkling's DSpark sidecar
   int plain;              // no drafts and one row per decode step (quench-generate --mtp 0)
+  int prefill;            // qd_prefill (src/int8_prefill.h)
   // The Mac whose server defaults apply (Qwen4 with NVFP4 KV defaults to
-  // 131,072 positions where tune_context allows); NULL for 65,536.
+  // 131,072 positions where tune_context allows; 8-bit prompt projections);
+  // NULL for 65,536 and BF16.
   const qd_hardware *hardware;
   // Scratch for one request on a fresh engine: prompt IDs prefilled in chunks,
   // then tokens output IDs (0 for 1). With prompt 0, scratch is for whole

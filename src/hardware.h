@@ -40,6 +40,10 @@ typedef struct {
 // defaults (the 131,072-position Qwen4 default, Qwen3.5's matrix-unit prompt
 // kernels) apply from this family up.
 #define QD_VERIFIED_APPLE_FAMILY 10
+// The oldest macOS the 8-bit prompt kernels (src/int8_prefill.h) have been run
+// on. They compile for QD_MIN_MACOS_MAJOR too, so --prefill int8 takes them
+// there, but no Mac chooses them by itself until they have been tested on it.
+#define QD_INT8_MACOS_MAJOR 27
 // The newest family Apple's feature tables name (M6); a larger number is a
 // GPU this build does not know.
 #define QD_NEWEST_KNOWN_APPLE_FAMILY 11
@@ -65,6 +69,12 @@ typedef struct {
   // The defaults measured on the verified family apply: the 131,072-position
   // Qwen4 default (src/tuning.h) and Qwen3.5's matrix-unit prompt kernels.
   uint8_t tuned;
+  // The matrix units multiply integers faster than BF16 (family 10 and up).
+  uint8_t integer_units;
+  // ...and the 8-bit prompt kernels have been run on this macOS, so
+  // --prefill auto takes them. An assumed Mac with no macOS version counts as
+  // one that has, which plans the larger scratch.
+  uint8_t int8_prefill;
   // The chip generation: "M5" from the device name, else from the family
   // ("M3 or M4"), "future" past the newest known family, "" when unknown.
   char generation[24];
@@ -95,9 +105,10 @@ int qd_hardware_probe_device(qd_hardware *h, void *metal_device);
 
 // For tests: QUENCH_GPU_FAMILY=N makes a measured Apple GPU report the lower
 // family N (and sets simulated), so one Mac can exercise the verdict for an
-// older one. It only lowers: a value at or above the measured family, or on a
-// GPU of no Apple family, changes nothing, so it cannot carry a GPU past a
-// refusal. Returns 1 when it changed the family.
+// older one. QUENCH_MACOS=N[.M] does the same for the macOS version. Both only
+// lower: a value at or above the measured one, or on a GPU of no Apple family,
+// changes nothing, so neither can carry a Mac past a refusal. Returns 1 when
+// either changed something.
 int qd_hardware_apply_override(qd_hardware *h);
 
 // A hypothetical Apple silicon Mac with memory bytes of unified memory, with
