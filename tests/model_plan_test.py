@@ -6,6 +6,7 @@ the capacity cases pin the verdicts and the context search on 4-64 GiB Macs.
 """
 
 import json
+import math
 import os
 from pathlib import Path
 import struct
@@ -110,6 +111,84 @@ GEMMA = {
     "num_attention_heads": 2, "head_dim": 32, "global_head_dim": 64,
     "num_key_value_heads": 1, "num_global_key_value_heads": 1, "sliding_window": 1024,
     "max_position_embeddings": 32768}
+# The Gemma 4 releases: type, hidden, dense MLP, layers, heads, KV heads, KV
+# heads of global layers, experts.
+GEMMA4 = {"12B": ("gemma4_unified", 3840, 15360, 48, 16, 8, 1, 0),
+          "26B": ("gemma4", 2816, 2112, 30, 16, 8, 2, 128),
+          "31B": ("gemma4", 5376, 21504, 60, 32, 16, 4, 0)}
+
+
+def gemma4_release(name, quantization, bits):
+    """config.json and full-size tensor headers of a release's text tower.
+    bits(module) is the width of a matrix's codes, 0 for a plain BF16 one."""
+    kind, hidden, ff, layers, heads, kv, global_kv, experts = GEMMA4[name]
+    text = {"model_type": kind + "_text", "hidden_size": hidden, "intermediate_size": ff,
+            "vocab_size": 262144, "num_hidden_layers": layers, "num_attention_heads": heads,
+            "num_key_value_heads": kv, "num_global_key_value_heads": global_kv, "head_dim": 256,
+            "global_head_dim": 512, "sliding_window": 1024, "num_kv_shared_layers": 0,
+            "hidden_size_per_layer_input": 0, "rms_norm_eps": 1e-6,
+            "final_logit_softcapping": 30.0, "max_position_embeddings": 262144,
+            "tie_word_embeddings": True, "attention_k_eq_v": True,
+            "enable_moe_block": bool(experts), "attention_bias": False,
+            "use_double_wide_mlp": False, "hidden_activation": "gelu_pytorch_tanh",
+            "layer_types": ["full_attention" if i % 6 == 5 else "sliding_attention"
+                            for i in range(layers)],
+            "rope_parameters": {
+                "sliding_attention": {"rope_type": "default", "rope_theta": 10000},
+                "full_attention": {"rope_type": "proportional", "rope_theta": 1000000,
+                                   "partial_rotary_factor": 0.25}}}
+    if experts:
+        text.update(num_experts=experts, top_k_experts=8, moe_intermediate_size=704)
+    out = []
+
+    def matrix(module, n, k, *bank):
+        module, b = "language_model.model." + module, bits(module)
+        if not b:
+            out.append((module + ".weight", "BF16", [*bank, n, k]))
+            return
+        out.append((module + ".weight", "U32", [*bank, n, k * b // 32]))
+        out.append((module + ".scales", "BF16", [*bank, n, k // 64]))
+        out.append((module + ".biases", "BF16", [*bank, n, k // 64]))
+
+    def vector(module, n):
+        out.append(("language_model.model." + module, "BF16", [n]))
+
+    matrix("embed_tokens", 262144, hidden)
+    vector("norm.weight", hidden)
+    for i, layer in enumerate(text["layer_types"]):
+        at, d = f"layers.{i}.", 256 if layer == "sliding_attention" else 512
+        keys = d * (kv if d == 256 else global_kv)
+        vector(at + "layer_scalar", 1)
+        matrix(at + "self_attn.q_proj", d * heads, hidden)
+        matrix(at + "self_attn.k_proj", keys, hidden)
+        if d == 256:  # global layers use their keys as values
+            matrix(at + "self_attn.v_proj", keys, hidden)
+        matrix(at + "self_attn.o_proj", hidden, d * heads)
+        vector(at + "self_attn.q_norm.weight", d)
+        vector(at + "self_attn.k_norm.weight", d)
+        matrix(at + "mlp.gate_proj", ff, hidden)
+        matrix(at + "mlp.up_proj", ff, hidden)
+        matrix(at + "mlp.down_proj", hidden, ff)
+        norms = ["input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm",
+                 "post_feedforward_layernorm"]
+        if experts:
+            matrix(at + "router.proj", experts, hidden)
+            matrix(at + "experts.switch_glu.gate_proj", 704, hidden, experts)
+            matrix(at + "experts.switch_glu.up_proj", 704, hidden, experts)
+            matrix(at + "experts.switch_glu.down_proj", hidden, 704, experts)
+            vector(at + "router.scale", hidden)
+            vector(at + "router.per_expert_scale", experts)
+            norms += ["pre_feedforward_layernorm_2", "post_feedforward_layernorm_1",
+                      "post_feedforward_layernorm_2"]
+        for norm in norms:
+            vector(at + norm + ".weight", hidden)
+    return {"model_type": kind, "quantization": quantization, "text_config": text}, out
+
+
+def size_of(tensors):
+    return sum(math.prod(shape) * SIZES[dtype] for _, dtype, shape in tensors)
+
+
 # The text settings of the released Qwen4-35B-A3B exports (src/qwen4_config.h).
 QWEN4_TEXT = {
     "model_type": "qwen4_moe_text", "hidden_size": 2048, "hc_count": 4, "hc_lowrank": 256,
@@ -380,7 +459,8 @@ class Check(unittest.TestCase):
                  ("gemma5", "gemma4", "a newer version of"),
                  ("gemma3", "gemma4", "an older relative of"),
                  ("qwen3", "qwen3_5", "an older relative of"),
-                 ("qwen3_asr", None, None), ("llama", None, None))
+                 ("llama", "llama", "a variant of"),  # without Llama's class
+                 ("qwen3_asr", None, None), ("phi3", None, None))
         for model_type, nearest, relation in cases:
             config = {"model_type": model_type}
             write_model(self.root / model_type, config, [("language_model.w", "BF16", [64])])
@@ -406,9 +486,15 @@ class Check(unittest.TestCase):
         self.assertEqual(plan["model"], str(root))
 
     def test_single_file_qwen35(self):
-        write_model(self.root / "q35", QWEN35, [("language_model.w", "BF16", [64])], index=False)
+        text = ("language_model.w", "BF16", [64])
+        write_model(self.root / "q35", QWEN35, [text], index=False)
         plan, _ = self.check(str(self.root / "q35"), "--memory-gib", "64", code=0)
         self.assertEqual(plan["family"], "qwen3_5")
+        # The engine does not load a draft head.
+        draft = ("language_model.mtp.fc.weight", "BF16", [4096, 4096])
+        write_model(self.root / "q35-mtp", QWEN35, [text, draft], index=False)
+        same, _ = self.check(str(self.root / "q35-mtp"), "--memory-gib", "64", code=0)
+        self.assertEqual(same["weights"], plan["weights"])
 
     def test_layer_lists_follow_the_engine(self):
         # Nemotron-H: the engine reads hybrid_override_pattern, layers_block_type
@@ -554,6 +640,70 @@ class Check(unittest.TestCase):
                 buffers += [slots * 4, cap // 16 * 4, (bound + 1) * 4,
                             cap * 4, cap * 704 * 2, cap * 2816 * 2]
             self.assertEqual(extra, sum((size + 16383) // 16384 * 16384 for size in buffers))
+
+    def gemma4(self, name, quantization, bits, extra=(), code=0, memory="512"):
+        """quench check, with the adapter's own checks, on a full-size file."""
+        config, tensors = gemma4_release(name, quantization, bits)
+        write_model(self.root / name, config, [*tensors, *extra])
+        env = {k: v for k, v in os.environ.items() if k != "QUENCH_PLAN_SKIP_ADAPTER_CHECK"}
+        r = subprocess.run([RUNNER, "check", str(self.root / name), "--memory-gib", memory,
+                            "--gpu-family", "10", "--json"], capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, code, r.stderr + r.stdout)
+        return json.loads(r.stdout) if not code else r.stderr, size_of(tensors)
+
+    def test_gemma4_formats(self):
+        # What a format adds to a plan is what it adds to the file: Metal holds
+        # each text tensor once, in whole pages.
+        def holds(plan, size):
+            self.assertGreaterEqual(plan["weights"], size)
+            self.assertLess(plan["weights"], size + (2 * plan["weight_buffers"] + 2) * PAGE
+                            + plan["weight_duplicates"])
+
+        fours = {}
+        for name in GEMMA4:
+            for bits in (4, 5, 6, 8):
+                plan, size = self.gemma4(name, {"group_size": 64, "bits": bits, "mode": "affine"},
+                                         lambda module: bits)
+                holds(plan, size)
+                # Only the weights depend on the format.
+                other = plan["total"] - plan["weights"]
+                self.assertEqual(fours.setdefault(name, other), other)
+        # As oQ writes its 26B file: experts at the default 4 bits, the rest
+        # wider, routers left in BF16 without an entry, and an MTP head that
+        # the engine does not load.
+        def oq(module):
+            if module.endswith("router.proj"):
+                return 0
+            return 5 if "embed" in module else 4 if "experts" in module else 8
+
+        _, tensors = gemma4_release("26B", {}, oq)
+        entries = {name[:-7]: {"group_size": 64, "bits": oq(name[:-7]), "mode": "affine"}
+                   for name, kind, _ in tensors if kind == "U32" and oq(name[:-7]) != 4}
+        quantization = {"group_size": 64, "bits": 4, "mode": "affine", **entries}
+        head = [("language_model.mtp.layers.0.mlp.up_proj.weight", "BF16", [8192, 2816]),
+                ("language_model.mtp.norm.weight", "BF16", [2816])]
+        plan, size = self.gemma4("26B", quantization, oq, head)
+        holds(plan, size)
+        alone, _ = self.gemma4("26B", quantization, oq)
+        self.assertEqual(plan["total"], alone["total"])
+        self.assertEqual(plan["total"] - plan["weights"], fours["26B"])
+
+    def test_gemma4_refusals(self):
+        # 3-bit experts, another quantization mode, and a file whose tensors
+        # are not in the format its config names.
+        up = "language_model.model.layers.0.experts.switch_glu.up_proj"
+        three = {"group_size": 64, "bits": 4, up: {"group_size": 64, "bits": 3}}
+        four = {"group_size": 64, "bits": 4, "mode": "affine"}
+        for name, quantization, expected in (
+                ("26B", three, f"{up} has 3-bit codes in groups of 64"),
+                ("12B", {"group_size": 32, "bits": 8, "mode": "mxfp8"}, "'mxfp8'"),
+                ("12B", dict(four, bits=6), "language_model.model.embed_tokens.weight is U32 "
+                 "[262144, 480]; expected U32 [262144, 720]"),
+                ("31B", {**four, "language_model.model.layers.7.mlp.down_proj": False},
+                 "language_model.model.layers.7.mlp.down_proj is not quantized")):
+            error, _ = self.gemma4(name, quantization, lambda module: 4, code=3)
+            self.assertIn("would refuse", error)
+            self.assertIn(expected, error)
 
     def test_scratch_is_what_the_engine_reports(self):
         # scratch_bytes from quench-generate for an 8-ID and a 2,500-ID prompt

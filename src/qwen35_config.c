@@ -1,5 +1,6 @@
 // Qwen3.5 config.json, ACE and Sabi loop sidecars, and checkpoint manifest
 // check. CPU only: no Metal, no tensor payloads (see qwen35.h).
+#include "affine_format.h"
 #include "qwen35.h"
 
 #include <errno.h>
@@ -38,6 +39,43 @@ static int get_u32(json_t *o, const char *key, uint32_t *out, int required,
   return 0;
 }
 
+// The MLX quantization block of config.json, or NULL.
+static const json_t *quantization_of(const json_t *root) {
+  const json_t *q = json_object_get(root, "quantization");
+  if (!q)
+    q = json_object_get(root, "quantization_config");
+  return json_is_null(q) ? NULL : q;
+}
+
+// One setting for the whole file, or per-module settings.
+static int is_mixed(const json_t *quantization) {
+  const char *name;
+  json_t *entry;
+  json_object_foreach((json_t *)quantization, name, entry) {
+    if (json_is_object(entry))
+      return 1;
+  }
+  return 0;
+}
+
+// The format of a packed matrix. A file with one 4 or 8-bit setting may also
+// have groups of 32 or 128.
+static int format_of(const json_t *quantization, const char *module,
+                     qd_affine *out, char *error, size_t size) {
+  uint32_t bits = 4, group = 64;
+  const json_t *mode = json_object_get(quantization, "mode");
+  if (!is_mixed(quantization) &&
+      (!mode || (json_is_string(mode) &&
+                 !strcmp(json_string_value(mode), "affine"))) &&
+      get_u32((json_t *)quantization, "bits", &bits, 0, error, size) >= 0 &&
+      get_u32((json_t *)quantization, "group_size", &group, 0, error, size) >= 0 &&
+      (bits == 4 || bits == 8) && (group == 32 || group == 128)) {
+    *out = (qd_affine){.bits = (uint8_t)bits, .group = (uint16_t)group};
+    return 0;
+  }
+  return qd_affine_parse(quantization, module, NULL, out, error, size);
+}
+
 int q35_config_load(const char *directory, q35_config *c, char *error,
                     size_t error_size) {
   memset(c, 0, sizeof *c);
@@ -59,25 +97,14 @@ int q35_config_load(const char *directory, q35_config *c, char *error,
         (tmt && !strcmp(tmt, "qwen3_5_text"))))
     st = fail(error, error_size, "%s: model_type is not qwen3_5", path);
 
-  json_t *quant = json_object_get(root, "quantization");
-  if (!quant)
-    quant = json_object_get(root, "quantization_config");
-  if (!st && quant && !json_is_null(quant)) {
-    json_t *mode = json_object_get(quant, "mode");
-    if ((mode && (!json_is_string(mode) || strcmp(json_string_value(mode), "affine"))) ||
-        get_u32(quant, "bits", &c->quant_bits, 1, error, error_size) ||
-        get_u32(quant, "group_size", &c->quant_group, 1, error, error_size) ||
-        (c->quant_bits != 4 && c->quant_bits != 8) ||
-        (c->quant_group != 32 && c->quant_group != 64 && c->quant_group != 128))
-      st = fail(error, error_size, "expected MLX affine 4/8-bit groups of 32, 64 or 128");
-    const char *name;
-    json_t *override;
-    json_object_foreach(quant, name, override) {
-      if (json_is_object(override)) {
-        st = fail(error, error_size, "per-module quantization is unsupported: %s", name);
-        break;
-      }
-    }
+  const json_t *quant = quantization_of(root);
+  if (!st && quant) {
+    // All packed matrices of a file have the same group size. With per-module
+    // settings that is 64, and q35_manifest_check reads each matrix's own.
+    qd_affine f = {.group = 64};
+    if (!json_is_object(quant) || !is_mixed(quant))
+      st = format_of(quant, "the model", &f, error, error_size);
+    c->quant_group = f.group;
   }
 
 #define U32(key, field)                                                        \
@@ -524,7 +551,7 @@ const q35_tensor *q35_manifest_find(const q35_manifest *m, const char *name) {
 
 typedef struct {
   q35_manifest *m;
-  const q35_config *c;
+  const json_t *quantization; // NULL in an unquantized file
   char *error;
   size_t size;
 } checker;
@@ -547,17 +574,24 @@ static int expect(checker *k, uint32_t dims, uint32_t d0, uint32_t d1,
   if (dims == 1 && t->dims == 1 && len >= 6 &&
       !strcmp(name + len - 6, ".A_log") && !strcmp(t->dtype, "F32"))
     ok = 1;
-  uint32_t bits = k->c->quant_bits, group = k->c->quant_group;
-  if (bits && dims == 2 && !strcmp(t->dtype, "U32") &&
+  if (k->quantization && dims == 2 && !strcmp(t->dtype, "U32") &&
       len > 7 && !strcmp(name + len - 7, ".weight")) {
-    if (t->dims != 2 || d1 % group || t->shape[0] != d0 ||
-        t->shape[1] != d1 / (32 / bits))
-      return fail(k->error, k->size, "wrong packed shape for %s", name);
+    char module[256];
+    snprintf(module, sizeof module, "%.*s", (int)len - 7, name);
+    qd_affine f;
+    if (format_of(k->quantization, module, &f, k->error, k->size))
+      return -1;
+    if (t->dims != 2 || d1 % f.group || t->shape[0] != d0 ||
+        t->shape[1] != qd_affine_words(f, d1))
+      return fail(k->error, k->size,
+                  "%s is U32 [%u, %u], but config.json gives %u-bit codes in "
+                  "groups of %u for [%u, %u] weights",
+                  name, t->shape[0], t->shape[1], f.bits, f.group, d0, d1);
     char sibling[256];
     for (int i = 0; i < 2; ++i) {
-      snprintf(sibling, sizeof sibling, "%.*s.%s", (int)len - 7, name,
+      snprintf(sibling, sizeof sibling, "%.240s.%s", module,
                i ? "biases" : "scales");
-      if (expect(k, 2, d0, d1 / group, 0, "%s", sibling))
+      if (expect(k, 2, d0, qd_affine_groups(f, d1), 0, "%s", sibling))
         return -1;
       uint32_t index = (uint32_t)(find(k->m, sibling) - k->m->tensors);
       if (i)
@@ -565,7 +599,7 @@ static int expect(checker *k, uint32_t dims, uint32_t d0, uint32_t d1,
       else
         t->scale_index = index;
     }
-    t->bits = bits;
+    t->bits = f.bits;
     want[1] = t->shape[1];
     ok = 1;
   }
@@ -658,7 +692,10 @@ int q35_manifest_check(const char *directory, const q35_config *c,
     return fail(error, error_size, "%s: no embed_tokens.weight", directory);
   }
   const char *P = m->prefix;
-  checker k = {m, c, error, error_size};
+  // q35_config_load has checked the file; this is for its per-module widths.
+  snprintf(path, sizeof path, "%s/config.json", directory);
+  json_t *root = json_load_file(path, 0, NULL);
+  checker k = {m, quantization_of(root), error, error_size};
   uint32_t H = c->hidden, V = c->vocab, I = c->inter, cd = q35_conv_dim(c);
   uint32_t vd = q35_value_dim(c), q = c->n_heads * c->head_dim;
   uint32_t kv = c->n_kv * c->head_dim;
@@ -768,6 +805,7 @@ int q35_manifest_check(const char *directory, const q35_config *c,
                   need[i]);
     }
   }
+  json_decref(root);
   // Every other tensor must be one we know to skip.
   for (uint32_t i = 0; !st && i < m->count; ++i) {
     const q35_tensor *t = &m->tensors[i];

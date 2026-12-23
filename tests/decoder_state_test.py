@@ -1,0 +1,178 @@
+"""Shared decoder: copied drafts and conversation state against plain decoding, on the GPU.
+
+  python tests/decoder_state_test.py run MODEL build/stream_cli build/stages.metallib OUT
+  python tests/decoder_state_test.py judge MODEL OUT
+
+Replies with copied drafts and after reuse, parking and a pause must equal the
+plain reply. run needs the GPU. It saves every reply in the folder OUT as it
+finishes, with the logits behind each ID where nothing is drafted.
+
+Reuse splits the prompt at another place, and rows that are computed together
+round differently, so a reply may leave the plain one. judge decides on the CPU
+whether that was rounding, with mlx-lm in float32 on the same IDs. It was if
+  - both choices are at most MARGIN (0.5) below the best float32 logit,
+  - the mean KL from float32, up to and including that ID, is at most PLAIN_KL
+    (oracle.F16_KL for a file with F16 scales) for the plain reply, and at most
+    twice the plain reply's plus 0.0005 for the other one,
+  - and the other reply's KL at that ID is at most twice the largest that the
+    plain reply has up to there.
+A drafted reply has no logits, so only the first rule applies to it.
+"""
+import json
+from pathlib import Path
+import sys
+
+import numpy as np
+
+import decoder_oracle as oracle
+from lfm3_oracle import distance
+from lfm3_state_test import MARGIN, ROOT, Engine
+
+TOKENS = 256
+PLAIN_KL = 0.004  # what tests/decoder_oracle.py allows Qwen3 0.6B, 4 * 0.0007 + 0.001
+
+
+def differ(got, want):
+    """The first index where two replies differ, or None."""
+    if got == want:
+        return None
+    return next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), min(len(got), len(want)))
+
+
+def scores(path, count, vocab):
+    raw = np.fromfile(path, np.uint16, count * vocab).astype(np.uint32) << 16
+    return raw.view(np.float32).reshape(count, vocab)
+
+
+def judge(model, folder):
+    folder, failed, net = Path(folder), False, None
+    saved = json.loads((folder / "replies.json").read_text())
+    limit = oracle.F16_KL if oracle.f16(model) else PLAIN_KL
+    for label, got, want in saved["pairs"]:
+        got, want = saved["replies"][got], saved["replies"][want]
+        at = differ(got["out"], want["out"])
+        if at is None:
+            continue
+        if at == min(len(got["out"]), len(want["out"])):
+            failed = True
+            print(f"FAILED {label}: one reply stops at {at}")
+            continue
+        if not net:
+            net = oracle.load(model)
+            oracle.to_f32(net)
+        ids = want["ids"] + want["out"][:at]
+        f32 = np.array(oracle.logits(net, ids)[-at - 1:])
+        below = [float(f32[-1].max() - f32[-1][r["out"][at]]) for r in (got, want)]
+        ok = max(below) <= MARGIN
+        note = f"{below[0]:.3f} and {below[1]:.3f} below the best FP32 logit"
+        if got["scores"] and want["scores"]:
+            kl, plain = (distance(f32, scores(folder / r["scores"], at + 1, f32.shape[1]))[0]
+                         for r in (got, want))
+            ok &= bool(plain.mean() <= limit and kl.mean() <= 2 * plain.mean() + 5e-4 and
+                       kl[-1] <= 2 * plain.max())
+            note += (f"; mean KL {kl.mean():.2e} (plain {plain.mean():.2e}), there {kl[-1]:.2e} "
+                     f"(plain {plain[-1]:.2e}, at most {plain.max():.2e})")
+        failed |= not ok
+        print(f"{'ok' if ok else 'FAILED':6} {label}: leaves at {at}, {note}", flush=True)
+    sys.exit(failed)
+
+
+def run_all(model, cli, metallib, folder):
+    from transformers import AutoTokenizer
+    folder, failed = Path(folder), False
+    folder.mkdir(parents=True, exist_ok=True)
+    saved = {"replies": {}, "pairs": []}
+    tok, template = oracle.tokenizer(model), AutoTokenizer.from_pretrained(model)
+    config = json.loads(Path(model, "config.json").read_text())
+    eos = config["eos_token_id"]
+    stops = eos if isinstance(eos, list) else [eos]
+
+    def chat(*texts):
+        roles = ("user", "assistant")
+        text = template.apply_chat_template(
+            [{"role": roles[i % 2], "content": t} for i, t in enumerate(texts)],
+            tokenize=False, add_generation_prompt=True, enable_thinking=False)
+        return tok.encode(text, add_special_tokens=False).ids
+
+    source = (ROOT / "src/scratch_pool.c").read_text()
+    cases = {"code": chat("Write a Python class for an LRU cache with get, put and a max size, "
+                          "with type hints and unit tests."),
+             "prose": chat("Write a short story about a lighthouse keeper who finds a letter."),
+             "edit": chat(f"Repeat this file, renaming scratch to temp:\n\n{source[:6000]}")}
+    base = {"model": model, "metallib": metallib}
+
+    def save():
+        (folder / "replies.json").write_text(json.dumps(saved))
+
+    def keep(name, ids, out, dumped=False):
+        saved["replies"][name] = {"ids": ids, "out": out, "scores": dumped and f"{name}.logits"}
+        save()
+
+    def run(engine, name, ids, dump=True, max_tokens=TOKENS, **extra):
+        if dump:
+            extra["dump"] = str(folder / f"{name}.logits")
+        reply = engine.send(ids=ids, max_tokens=max_tokens, stops=stops, **extra)
+        keep(name, ids, reply["out"], dump)
+        return reply
+
+    def check(label, got, want):
+        nonlocal failed
+        saved["pairs"].append([label, got, want])
+        save()
+        got, want = saved["replies"][got]["out"], saved["replies"][want]["out"]
+        at = differ(got, want)
+        failed |= at == min(len(got), len(want))
+        print(f"ok     {label}: same {len(got)} IDs" if at is None else
+              f"judge  {label}: leaves at {at}/{len(want)}", flush=True)
+
+    plain = Engine(cli, **base)
+    fresh = {name: run(plain, name, ids) for name, ids in cases.items()}
+    engine = Engine(cli, **base, copy_gram=8)
+    for name, ids in cases.items():
+        got = run(engine, f"copies-{name}", ids, dump=False)
+        rate = (got["generated"] - 1) / got["decode_s"]
+        check(f"copies {name}, {rate:.0f} tok/s, accepted {got['accepted']}/{got['proposed']}",
+              f"copies-{name}", name)
+    engine.close()
+
+    engine = Engine(cli, **base, park=4, park_bytes=1 << 30)
+    a, b = cases["edit"], cases["prose"]
+    first = run(engine, "first", a, reuse=True)["out"]
+    check("first turn", "first", "edit")
+    turn = chat("Now say in one paragraph what it does.")
+    ends = [i for i, token in enumerate(turn) if token in stops]
+    if first[-1] not in stops:
+        first = first + [turn[ends[-1]]]
+    # Llama's template starts every conversation with a system turn.
+    follow = a + first + turn[ends[-2] + 1 if len(ends) > 1 else 0:]
+    run(plain, "follow", follow)
+    for step in ("live", "parked"):
+        got = run(engine, step, follow, reuse=True)
+        check(f"{step} reuse of {got['reused']}/{len(follow)}", step, "follow")
+        failed |= got["reused"] < len(a) // 2
+        run(engine, f"after-{step}", b, reuse=True)
+        check("other conversation", f"after-{step}", "prose")
+    paused = run(engine, "paused", a, dump=False, preempt_at=20, turn_max_bytes=1 << 32)
+    assert paused.get("paused"), paused
+    run(engine, "between", b, dump=False)
+    rest = engine.send(ids=[], max_tokens=TOKENS, stops=stops, resume_turn=True,
+                       turn_max_bytes=1 << 32)
+    whole = len(rest["out"]) >= len(fresh["edit"]["out"])
+    keep("resumed", a, rest["out"] if whole else paused["out"] + rest["out"])
+    check(f"pause at {len(paused['out'])} and resume", "resumed", "edit")
+    engine.close()
+
+    # Replies that end on the last position: no drafted row may go past it.
+    engine = Engine(cli, **base, copy_gram=8, capacity=512, chunk=512)
+    for n in (2, 3, 17, 40):
+        ids = cases["edit"][:513 - n]
+        run(engine, f"end-{n}", ids, dump=False, max_tokens=n)
+        run(plain, f"plain-end-{n}", ids, max_tokens=n)
+        check(f"copies, {n} IDs to the end of the context", f"end-{n}", f"plain-end-{n}")
+    engine.close()
+    plain.close()
+    sys.exit(failed)
+
+
+if __name__ == "__main__":
+    {"run": run_all, "judge": judge}[sys.argv[1]](*sys.argv[2:])

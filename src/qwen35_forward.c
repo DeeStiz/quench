@@ -267,7 +267,7 @@ static int step_build(q35_forward *f, q35_graph *g, uint32_t start,
     uint32_t act = scratch_alloc(f, (uint64_t)rows * I * 2);
     if (L->gate.bits == L->up.bits) {
       q35_step_glu(g, &s, L->gate, L->up, act, I);
-    } else { // one of them stored in BF16
+    } else { // different widths, or one of them stored in BF16
       uint32_t gate = scratch_alloc(f, (uint64_t)rows * I * 2);
       uint32_t up = scratch_alloc(f, (uint64_t)rows * I * 2);
       q35_step_project(g, &s, L->gate, gate, I);

@@ -35,6 +35,13 @@ typedef struct qt_tokenizer qt_tokenizer;
 // allow_special).
 qt_tokenizer *qt_open(const char *directory, char *error, size_t error_size);
 void qt_free(qt_tokenizer *t);
+const char *qt_directory(const qt_tokenizer *t); // as given to qt_open()
+// What the chat layer derives from the directory. qt_free() releases it.
+typedef struct {
+  void *value;
+  void (*free)(void *value);
+} qt_extra;
+qt_extra *qt_chat_extra(const qt_tokenizer *t);
 uint32_t qt_vocab(const qt_tokenizer *t);
 // QT_FORMAT_* (a qd_arch value).
 int qt_format(const qt_tokenizer *t);
@@ -56,6 +63,8 @@ const uint8_t *qt_bytes(const qt_tokenizer *t, uint32_t id, size_t *len);
 int qt_starts_special(const qt_tokenizer *t, const char *text, size_t len);
 // The ID of a special token's name, or -1.
 int32_t qt_special(const qt_tokenizer *t, const char *name);
+// One byte per ID, 1 for the added tokens above, for the caller to free.
+uint8_t *qt_special_map(const qt_tokenizer *t);
 // Mistral tekken.json: 1 for a control ID (0 to the special count - 1).
 int qt_is_control(const qt_tokenizer *t, uint32_t id);
 // 1 when tekken.json's model_settings_builder has a reasoning_effort enum.

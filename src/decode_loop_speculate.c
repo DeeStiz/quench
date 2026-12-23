@@ -491,15 +491,38 @@ static int emit_new(qd_decoder *d, uint32_t *ids, uint32_t count) {
 
 void qd_decoder_seen(qd_decoder *d, uint32_t id) { mark_seen(d, id); }
 
+// The host's view of the logits behind every pick.
+static int bind_scores(qd_decoder *d) {
+  if (qd_binding(d->model, "vocab.scores", &d->scores))
+    return qd_dl_fail(d, "no vocabulary scores");
+  for (uint32_t r = 3; d->batch && r <= QD_VERIFY_ROWS; ++r) {
+    char name[48];
+    snprintf(name, sizeof name, "vocab.batch_scores.%u", r);
+    if (qd_binding(d->model, name, &d->batch_scores[r]))
+      return qd_dl_fail(d, "no batched vocabulary scores");
+  }
+  return 0;
+}
+
+int qd_decoder_constrain(qd_decoder *d, const qd_constraint *c) {
+  if (c && bind_scores(d))
+    return -1;
+  d->constraint = c;
+  return 0;
+}
+
 int qd_decoder_sampling(qd_decoder *d, const qd_sampling *s) {
   d->sampling = s && s->temperature > 0;
   d->gpu_topk = 0;
+  d->constraint = NULL;
   if (!d->sampling) {
     qd_model_sampling_mode(d->model, 0, NULL);
     return 0;
   }
   if (!d->batch && (d->mtp || d->dflash))
     return qd_dl_fail(d, "sampling with drafts needs batched verification");
+  if (bind_scores(d))
+    return -1;
   d->sample = *s;
   if (!d->seen && !(d->seen = malloc(VOCAB / 8 + 1)))
     return qd_dl_fail(d, "out of memory");
@@ -510,19 +533,11 @@ int qd_decoder_sampling(qd_decoder *d, const qd_sampling *s) {
     return qd_dl_fail(d, "out of memory");
   memset(d->seen, 0, VOCAB / 8 + 1);
   qd_model *m = d->model;
-  if (qd_binding(m, "vocab.scores", &d->scores))
-    return qd_dl_fail(d, "no vocabulary scores");
   if (!d->batch) {
     // Each plain step projects a single full vocabulary. Use the same
     // target sampler as prefill and leave the draft buffers unbound.
     qd_model_sampling_mode(m, 0, NULL);
     return 0;
-  }
-  for (uint32_t r = 3; r <= QD_VERIFY_ROWS; ++r) {
-    char name[48];
-    snprintf(name, sizeof name, "vocab.batch_scores.%u", r);
-    if (qd_binding(m, name, &d->batch_scores[r]))
-      return qd_dl_fail(d, "no batched vocabulary scores");
   }
   int has_gpu = qd_model_has_fast_decode(m) &&
                 !qd_binding(m, "vocab.seen", &d->seen_buf) &&
@@ -594,6 +609,44 @@ static inline double sample_uniform(uint64_t seed, uint32_t index, uint32_t tag)
          0x1.0p-53;
 }
 
+// What qs_hold does, for output index, in this decoder's own way to draw.
+static uint32_t hold(qd_decoder *d, uint32_t id, qd_target_row row, uint32_t index) {
+  const qd_constraint *c = d->constraint;
+  if (!c || !d->sampling)
+    return qs_hold(c, id, row.logits, VOCAB, NULL);
+  if (id >= VOCAB || c->accept(c->context, id))
+    return id;
+  if (!(row.allowed = c->mask(c->context, VOCAB)))
+    return VOCAB;
+  id = qd_target_pick(row, NULL, sample_uniform(d->sample.seed, index, 4), 0);
+  if (id < VOCAB)
+    c->accept(c->context, id);
+  return id;
+}
+
+uint32_t qd_decoder_hold(qd_decoder *d, uint32_t id, const uint16_t *logits,
+                         uint32_t index) {
+  return hold(d, id, (qd_target_row){.sample = &d->sample, .vocab = VOCAB, .logits = logits,
+                                     .seen = d->seen, .c = d->candidates, .probs = d->probs},
+              index);
+}
+
+// Holds the greedy IDs of a verified block, up to the one that ends it.
+static int hold_rows(qd_decoder *d, uint32_t count, uint32_t cursor,
+                     const uint32_t *guesses, uint32_t *verified) {
+  const uint16_t *logits = stage_data(count ? d->batch_scores[count + 1] : d->scores);
+  if (!logits || count == 1)
+    return qd_dl_fail(d, "unmapped vocabulary scores");
+  for (uint32_t r = 0; r <= count; ++r) {
+    verified[r] = qd_decoder_hold(d, verified[r], logits + (size_t)r * VOCAB, cursor + r);
+    if (verified[r] >= VOCAB)
+      return qd_dl_fail(d, "no ID may come next");
+    if (r == count || verified[r] != guesses[r] || is_stop(d, verified[r]))
+      break;
+  }
+  return 0;
+}
+
 static int sampled_rows(qd_decoder *d, uint32_t count, uint32_t cursor,
                         int copied, const uint32_t *guesses, uint32_t *verified) {
   // Sampled verification uses one row or three through eight rows.
@@ -609,7 +662,7 @@ static int sampled_rows(qd_decoder *d, uint32_t count, uint32_t cursor,
   for (uint32_t r = 0; r <= count; ++r) {
     qd_target_row row = {&d->sample, VOCAB, logits + (size_t)r * VOCAB,
                          d->seen, intra, intra_n, values + r * 64, ids + r * 64,
-                         d->candidates, d->probs};
+                         d->candidates, d->probs, NULL};
     qd_proposal q = {0};
     int propose = r < count && !copied;
     if (propose) {
@@ -630,6 +683,7 @@ static int sampled_rows(qd_decoder *d, uint32_t count, uint32_t cursor,
     uint32_t x = qd_target_pick(row, propose ? &q : NULL,
                                 sample_uniform(d->sample.seed, cursor + r, propose ? 2 : 0),
                                 sample_uniform(d->sample.seed, cursor + r, 1));
+    x = hold(d, x, row, cursor + r);
     if (x >= VOCAB)
       return qd_dl_fail(d, "invalid sampling distribution");
     verified[r] = x;
@@ -676,6 +730,8 @@ int qd_decoder_plain_stream(qd_decoder *d, uint32_t first, uint32_t max_tokens,
       return -1;
     if (i && d->sampling)
       next = qd_decoder_draw(d, stage_data(d->scores), i);
+    if (i && d->constraint)
+      next = qd_decoder_hold(d, next, stage_data(d->scores), i);
     if (next >= VOCAB)
       return qd_dl_fail(d, "invalid output token");
     tokens[i] = next;
@@ -843,6 +899,9 @@ static int bulk_block(qd_decoder *d, const uint32_t *inputs, uint32_t rows,
       if (!picks)
         return qd_dl_fail(d, "unmapped top-k metadata");
       memcpy(out + base, picks, QD_VERIFY_ROWS * sizeof *out);
+      if (d->constraint &&
+          hold_rows(d, MAX_COPY, cursor + base, inputs + base + 1, out + base))
+        return -1;
     }
     for (uint32_t r = 0; r < QD_VERIFY_ROWS; ++r) {
       uint32_t id = out[base + r];
@@ -943,7 +1002,8 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
     count = remaining - 1 < d->depth ? remaining - 1 : d->depth;
     // Keep one sampling schedule across fast and masked plans. The masked
     // two-row plan overwrites its first logits, so skip a lone proposal.
-    if (d->sampling && count == 1)
+    const int reads_logits = d->batch && (d->sampling || d->constraint);
+    if (reads_logits && count == 1)
       count = 0;
     // Drafts copied from the context replace the head's when the last IDs
     // repeat; they are verified like the head's, in one batch.
@@ -955,7 +1015,7 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
         uint32_t room = remaining - 1 < c->limit ? remaining - 1 : c->limit;
         copied = copy_propose(c, guesses, room);
         // A single copy would reintroduce the two-row case above.
-        if (copied < 2 && (d->sampling || copied < room))
+        if (copied < 2 && (reads_logits || copied < room))
           copied = 0;
       }
     }
@@ -1148,13 +1208,15 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
                              : stage_data(d->scores);
           if (!logits)
             return qd_dl_fail(d, "unmapped vocabulary scores");
-          verified[r] = qd_decoder_draw(d, logits, n + r);
+          verified[r] = qd_decoder_hold(d, qd_decoder_draw(d, logits, n + r), logits, n + r);
           if (verified[r] >= VOCAB)
             return qd_dl_fail(d, "invalid sampled token");
           if (r == count || verified[r] != guesses[r] || is_stop(d, guesses[r]))
             break;
           qd_decoder_seen(d, guesses[r]);
         }
+      } else if (d->constraint && hold_rows(d, count, n, guesses, verified)) {
+        return -1;
       }
       while (keep < count && verified[keep] == guesses[keep] &&
              !is_stop(d, guesses[keep]))
@@ -1174,6 +1236,9 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
       uint32_t input = i ? guesses[i - 1] : pending;
       if (qd_dl_trunk_step(d, input, 1, &verified[rows]))
         return -1;
+      verified[rows] = qd_decoder_hold(d, verified[rows], stage_data(d->scores), n + i);
+      if (verified[rows] >= VOCAB)
+        return qd_dl_fail(d, "invalid output token");
       memcpy(verified_hidden[rows], stage_data(d->residual[d->bank]), STREAMS * 2);
       ++rows;
       ++calls;

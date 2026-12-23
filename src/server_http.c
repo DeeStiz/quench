@@ -115,7 +115,12 @@ void respond_error(connection *c, int status, const char *type,
 }
 
 void respond_refusal(connection *c, const char *param, const char *message) {
-  const char *type = "invalid_request_error";
+  const char *type = "invalid_request_error", *openai = "response_format:";
+  char named[600];
+  if (c->anthropic && !strncmp(message, openai, strlen(openai))) {
+    snprintf(named, sizeof named, "output_config.format:%s", message + strlen(openai));
+    message = named;
+  }
   respond_json(c, 400, c->anthropic
                            ? qa_error_json(400, type, message)
                            : json_pack("{s:{s:s,s:s,s:s,s:n}}", "error", "message", message,

@@ -5,8 +5,9 @@
 #include <assert.h>
 
 static uint16_t logits[VOCAB];
-static uint32_t ids[64];
-static float scores[64];
+static uint16_t block[3 * VOCAB]; // the logits of a three-row verification
+static uint32_t ids[3 * 64];
+static float scores[3 * 64];
 static uint8_t seen[VOCAB / 8 + 1];
 static qd_candidate candidates[2 * VOCAB];
 static double probs[VOCAB];
@@ -16,6 +17,7 @@ void *stage_data(unsigned index) {
   case 1: return logits;
   case 2: return scores;
   case 3: return ids;
+  case 4: return block;
   default: return NULL;
   }
 }
@@ -98,6 +100,133 @@ static void compare_filters(void) {
         }
       }
   puts("528 CPU and GPU-shortlist comparisons matched the full-sort oracle");
+}
+
+// Draws among the allowed IDs, against a qsort of those alone.
+static void compare_allowed(void) {
+  enum { V = 521 };
+  const uint32_t widths[] = {0, 1, 20, 300};
+  const uint32_t steps[] = {1, 2, 7, V}; // every, each second, each seventh, one ID
+  uint32_t state = 77, drawn = 0;
+  for (uint32_t i = 0; i < V; ++i) {
+    state = state * 1664525u + 1013904223u;
+    logits[i] = pack(((int)(state % 79) - 39) / 8.f);
+  }
+  memset(seen, 0x80, sizeof seen);
+  const uint32_t intra[] = {14, 32, 100};
+  for (unsigned a = 0; a < sizeof widths / sizeof *widths; ++a)
+    for (unsigned b = 0; b < sizeof steps / sizeof *steps; ++b)
+      for (unsigned v = 0; v < 8; ++v) {
+        qd_sampling s = {.top_k = widths[a], .temperature = .8f,
+                         .presence = v & 1 ? 1.123f : 0, .top_p = v & 2 ? .9f : 1,
+                         .min_p = v & 4 ? .02f : 0};
+        uint32_t allowed[V / 32 + 1] = {0}, n = 0, keep = 0;
+        qd_candidate all[V];
+        for (uint32_t i = 0; i < V; i += steps[b]) {
+          allowed[i >> 5] |= 1u << (i & 31);
+          int old = (i & 7) == 7 || i == 14 || i == 32 || i == 100;
+          all[n++] = (qd_candidate){bf16(logits[i]) - (old ? s.presence : 0), i};
+        }
+        qsort(all, n, sizeof *all, descending);
+        if (s.top_k && s.top_k < n)
+          n = s.top_k;
+        double w[V], sum = 0, mass = 0;
+        for (uint32_t i = 0; i < n; ++i)
+          sum += w[i] = exp((double)(all[i].logit - all[0].logit) / s.temperature);
+        while (keep < n && mass < sum * s.top_p && w[keep] >= s.min_p)
+          mass += w[keep++];
+        qd_target_row row = {.sample = &s, .vocab = V, .logits = logits, .seen = seen,
+                             .intra = intra, .intra_n = 3, .c = candidates, .probs = probs,
+                             .allowed = allowed};
+        for (unsigned j = 0; j < 101; ++j) {
+          double u = (j + .3713) / 101, rest = u * mass;
+          uint32_t i = 0;
+          while (i + 1 < keep && (rest -= w[i]) >= 0)
+            ++i;
+          assert(qd_target_pick(row, NULL, u, 0) == all[i].id);
+          ++drawn;
+        }
+      }
+  const uint32_t none[V / 32 + 1] = {0};
+  qd_sampling s = {.temperature = 1, .top_p = 1};
+  qd_target_row row = {.sample = &s, .vocab = V, .logits = logits, .seen = seen,
+                       .c = candidates, .probs = probs, .allowed = none};
+  assert(qd_target_pick(row, NULL, .5, 0) == V);
+  printf("%u draws among allowed IDs matched the full-sort oracle\n", drawn);
+}
+
+// Lets even IDs follow an even number of others and odd IDs an odd number.
+typedef struct {
+  uint32_t taken, masks, bits[VOCAB / 32 + 1];
+} turns;
+static int turns_accept(void *context, uint32_t id) {
+  turns *t = context;
+  if ((id ^ t->taken) & 1)
+    return 0;
+  ++t->taken;
+  return 1;
+}
+static const uint32_t *turns_mask(void *context, uint32_t vocab) {
+  turns *t = context;
+  assert(vocab == VOCAB);
+  memset(t->bits, t->taken & 1 ? 0xaa : 0x55, sizeof t->bits);
+  ++t->masks;
+  return t->bits;
+}
+
+// A block of three rows whose largest logits are at the IDs in best, which
+// the rows' own order of even and odd IDs may refuse.
+static void hold_blocks(qd_decoder *d) {
+  static turns t;
+  const qd_constraint c = {&t, turns_accept, turns_mask};
+  const uint32_t stops[] = {500};
+  assert(!qd_decoder_stream(d, NULL, NULL, stops, 1));
+  d->constraint = &c;
+  d->batch_scores[3] = 4;
+  d->sample = (qd_sampling){.temperature = 1, .top_k = 1, .top_p = 1, .seed = 3};
+  memset(seen, 0, sizeof seen);
+  const struct {
+    uint32_t best[3], second[3], guesses[2], want[3], rows, masks;
+  } cases[] = {
+      {{10, 21, 30}, {11, 20, 31}, {10, 21}, {10, 21, 30}, 3, 0}, // nothing to change
+      {{10, 20, 30}, {11, 21, 31}, {10, 20}, {10, 21}, 2, 1},     // a broken guess ends it
+      {{10, 20, 30}, {11, 21, 31}, {10, 21}, {10, 21, 30}, 3, 1}, // the new pick is the guess
+      {{11, 21, 30}, {10, 20, 31}, {11, 21}, {10}, 1, 1},         // broken at once
+      {{500, 21, 30}, {10, 20, 31}, {500, 21}, {500}, 1, 0},      // a stop ID ends it
+      {{10, 21, 31}, {11, 20, 30}, {10, 21}, {10, 21, 30}, 3, 1}, // the row after the guesses
+  };
+  for (unsigned i = 0; i < sizeof cases / sizeof *cases; ++i)
+    for (d->sampling = 0; d->sampling < 2; ++d->sampling) {
+      uint32_t verified[3];
+      for (uint32_t r = 0; r < 3; ++r) {
+        uint16_t *row = block + (size_t)r * VOCAB;
+        for (uint32_t id = 0; id < VOCAB; ++id)
+          row[id] = pack(-4);
+        row[cases[i].best[r]] = pack(3);
+        row[cases[i].second[r]] = pack(2);
+        verified[r] = cases[i].best[r]; // the GPU's greedy picks
+        for (uint32_t k = 0; k < 64; ++k) // and its shortlist
+          scores[r * 64 + k] = k > 1 ? -4 : 3 - (float)k, ids[r * 64 + k] = 1000 + k;
+        ids[r * 64] = cases[i].best[r];
+        ids[r * 64 + 1] = cases[i].second[r];
+      }
+      t.taken = t.masks = 0;
+      assert(!(d->sampling ? sampled_rows(d, 2, 0, 1, cases[i].guesses, verified)
+                           : hold_rows(d, 2, 0, cases[i].guesses, verified)));
+      assert(t.taken == cases[i].rows && t.masks == cases[i].masks);
+      assert(!memcmp(verified, cases[i].want, cases[i].rows * sizeof *verified));
+    }
+  // Two rows leave no first logits to pick from, and a row may offer nothing.
+  uint32_t verified[2] = {1, 1};
+  assert(hold_rows(d, 1, 0, cases[0].guesses, verified) < 0);
+  d->sampling = 0;
+  t.taken = 0;
+  assert(qd_decoder_hold(d, 1, NULL, 0) == VOCAB);
+  d->constraint = NULL;
+  assert(qd_decoder_hold(d, 1, NULL, 0) == 1);
+  assert(!qd_decoder_stream(d, NULL, NULL, NULL, 0));
+  d->sampling = 1;
+  puts("constrained blocks: greedy and sampled picks replaced where refused");
 }
 
 // Check the unrestricted histogram against the materialized distribution.
@@ -228,6 +357,8 @@ int main(void) {
   d->sample.presence = -INFINITY;
   assert(qd_decoder_draw(d, logits, 0) == VOCAB);
   compare_filters();
+  compare_allowed();
+  hold_blocks(d);
   free(d);
   puts("Qwen4 sampler passed");
 }

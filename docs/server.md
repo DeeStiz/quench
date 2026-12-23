@@ -341,8 +341,7 @@ import FoundationModelsUtilities
 
 let model = ChatCompletionsLanguageModel(
   name: "Qwen4-35B-A3B-abliterated-oQ4-mtp",  // an ID from /v1/models
-  url: URL(string: "http://127.0.0.1:8090/v1")!,
-  supportsGuidedGeneration: false
+  url: URL(string: "http://127.0.0.1:8090/v1")!
 )
 let session = LanguageModelSession(model: model)
 print(try await session.respond(to: "What is a paper crane?").content)
@@ -350,10 +349,9 @@ print(try await session.respond(to: "What is a paper crane?").content)
 
 With `--api-key`, also pass `additionalHeaders: ["Authorization": "Bearer KEY"]`.
 
-Conversations, streaming, tools and images work. These don't yet:
+Conversations, streaming, tools, images, `respond(to:generating:)` and `toolCallingMode: .required` work. The framework doesn't tell the model about your `@Generable` type, so say in the prompt what you want in each field.
 
-- **Guided generation** (`respond(to:generating:)`). Keep `supportsGuidedGeneration: false`, so that the framework reports an error. With `true`, the server refuses the request with HTTP 400.
-- **`toolCallingMode: .required`.** The server refuses the request with HTTP 400.
+With `.required`, the framework asks for another call after every result. Throw an error from the tool to stop, or [change the mode](https://developer.apple.com/documentation/foundationmodels/generationoptions/toolcallingmode-swift.struct) after the first call.
 
 The package needs macOS 27. On macOS 26, call [`/v1/chat/completions`](server-api.md) from your app directly, for example with `URLSession`.
 

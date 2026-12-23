@@ -645,31 +645,28 @@ int qc_str_prefix(const char *s, size_t n, const char *word) {
   return n >= k && !memcmp(s, word, k);
 }
 
+static const char *type_name(const char *name) {
+  static const char *const names[] = {"string", "integer", "number", "boolean",
+                                      "object", "array",   "null"};
+  for (size_t i = 0; i < sizeof names / sizeof *names; ++i)
+    if (!strcasecmp(name, names[i]))
+      return names[i];
+  return "other";
+}
+
 // _schema_type
 static const char *schema_type(const json_t *schema) {
   if (!json_is_object(schema))
     return NULL;
-  static char lowered[32];
   const json_t *direct = json_object_get(schema, "type");
-  if (json_is_string(direct)) {
-    snprintf(lowered, sizeof lowered, "%s", json_string_value(direct));
-    for (char *c = lowered; *c; ++c)
-      if (*c >= 'A' && *c <= 'Z')
-        *c = (char)(*c + 32);
-    return lowered;
-  }
+  if (json_is_string(direct))
+    return type_name(json_string_value(direct));
   if (json_is_array(direct)) {
     size_t i;
     json_t *item;
-    json_array_foreach((json_t *)direct, i, item) {
-      if (json_is_string(item) && strcmp(json_string_value(item), "null")) {
-        snprintf(lowered, sizeof lowered, "%s", json_string_value(item));
-        for (char *c = lowered; *c; ++c)
-          if (*c >= 'A' && *c <= 'Z')
-            *c = (char)(*c + 32);
-        return lowered;
-      }
-    }
+    json_array_foreach((json_t *)direct, i, item)
+      if (json_is_string(item) && strcmp(json_string_value(item), "null"))
+        return type_name(json_string_value(item));
     return "null";
   }
   static const char *const unions[] = {"anyOf", "oneOf"};
@@ -713,7 +710,35 @@ static const char *schema_type(const json_t *schema) {
 }
 
 // _decode_value: a new reference.
+static int allows_null(const json_t *schema) {
+  static const char *const unions[] = {"anyOf", "oneOf"};
+  const json_t *type = json_object_get(schema, "type"), *one = json_object_get(schema, "const");
+  const json_t *values = json_object_get(schema, "enum");
+  size_t i;
+  json_t *v;
+  int listed = 0;
+  json_array_foreach((json_t *)values, i, v)
+    listed |= json_is_null(v);
+  if ((one && !json_is_null(one)) || (values && !listed))
+    return 0;
+  if (json_is_string(type))
+    return !strcmp(json_string_value(type), "null");
+  json_array_foreach((json_t *)type, i, v)
+    if (json_is_string(v) && !strcmp(json_string_value(v), "null"))
+      return 1;
+  if (type)
+    return 0;
+  for (int k = 0; k < 2; ++k)
+    json_array_foreach(json_object_get(schema, unions[k]), i, v)
+      if (allows_null(v))
+        return 1;
+  return one || listed;
+}
+
 json_t *qc_decode_value_json(const char *raw, size_t n, const json_t *schema) {
+  // An optional text argument is left out by writing null.
+  if (n == 4 && !memcmp(raw, "null", 4) && allows_null(schema))
+    return json_null();
   const char *kind = schema_type(schema);
   if (kind && !strcmp(kind, "string"))
     return json_stringn(raw, n);
@@ -894,6 +919,8 @@ static const qc_chat_ops *const k_chat_ops[QD_ARCH_COUNT] = {
     [QD_ARCH_MISTRAL5] = &qc_mistral5_chat_ops,
     [QD_ARCH_MUSE_GLIMMER] = &qc_muse_glimmer_chat_ops,
     [QD_ARCH_LFM3] = &qc_lfm3_chat_ops,
+    [QD_ARCH_QWEN3] = &qc_qwen3_chat_ops,
+    [QD_ARCH_LLAMA] = &qc_llama_chat_ops,
 };
 
 const qc_chat_ops *qc_chat_ops_for_format(int format) {
@@ -906,6 +933,11 @@ static const qc_chat_ops *chat_ops_for(const qt_tokenizer *t) {
 }
 
 int qc_has_chat(const qt_tokenizer *t) { return chat_ops_for(t) != NULL; }
+
+int qc_prepare(const qt_tokenizer *t, char *error, size_t size) {
+  const qc_chat_ops *ops = chat_ops_for(t);
+  return ops && ops->prepare ? ops->prepare(t, error, size) : 0;
+}
 
 static int no_chat(char *error, size_t size) {
   return qc_fail(error, size,
@@ -1082,6 +1114,8 @@ int qc_parser_push(qc_parser *p, uint32_t id) {
 }
 
 uint32_t qc_parser_finish(qc_parser *p) {
+  if (p->ops->parser_finish)
+    p->ops->parser_finish(p);
   if (p->state == QC_REASONING || p->state == QC_CONTENT)
     qc_parser_flush(p, 1);
   else if (p->state == QC_CALL)

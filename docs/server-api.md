@@ -6,7 +6,7 @@ Companion to [server.md](server.md) and [server-lanes.md](server-lanes.md).
 
 - [`POST /v1/systemone`](decision.md) returns a single JSON response with named decisions.
 - `POST /v1/chat/completions`, streaming (server-sent events, with `stream_options.include_usage`) or not.
-- `POST /v1/messages` ([`src/api_anthropic.c`](../src/api_anthropic.c)), a thin Anthropic Messages API translator over the same chat queue, renderer and engine path. Accepts `x-api-key` or `Authorization: Bearer` when `--api-key` is set, `system`, `messages` (`text`, base64 `image`, `thinking`, `tool_use`, `tool_result`), `tools`, `tool_choice` (`auto`, or `none` to drop the tools; `any` and `tool` get a 400), `thinking` (`enabled` with optional `budget_tokens`, or `disabled`), `stop_sequences`, `metadata.user_id`, and `stream` (emitting `message_start`, `content_block_*`, `message_delta` and `message_stop`). When a stop string ends a reply, `stop_sequence` names the match in the response or final `message_delta`. Errors return Anthropic `{"type":"error","error":{...}}` JSON.
+- `POST /v1/messages` ([`src/api_anthropic.c`](../src/api_anthropic.c)), a thin Anthropic Messages API translator over the same chat queue, renderer and engine path. Accepts `x-api-key` or `Authorization: Bearer` when `--api-key` is set, `system`, `messages` (`text`, base64 `image`, `thinking`, `tool_use`, `tool_result`), `tools`, `tool_choice` (all four types, and `disable_parallel_tool_use`), `output_config.format` and a tool's `strict` ([structured replies](#structured-replies)), `thinking` (`enabled` with optional `budget_tokens`, or `disabled`), `stop_sequences`, `metadata.user_id`, and `stream` (emitting `message_start`, `content_block_*`, `message_delta` and `message_stop`). When a stop string ends a reply, `stop_sequence` names the match in the response or final `message_delta`. Errors return Anthropic `{"type":"error","error":{...}}` JSON.
 - `GET /health` reports service health.
 - `GET /v1/quench/queue` reports the [request queue](server.md#request-queue): the running request's age, the requests waiting, and counts since startup.
 - `GET /v1/opencode/models` serves [OpenCode discovery](server.md#pointing-a-client-at-it) with the same API key policy as `/v1/models`.
@@ -59,6 +59,23 @@ Decode steps and copied-draft verification use [`src/qwen35_step.metal`](../src/
 
 These kernels round to BF16 less often than the row kernels, so a decoded ID's logits differ slightly from a prefill of the same IDs, which is a second way a resumed conversation can differ from a fresh one. A block of copied drafts gives each row the bits of a one-row step, so copies never change the output. Set `QUENCH_QWEN35_DECODE=rows` to decode on the row kernels. `make qwen35-decode-accuracy QWEN35_MODEL=DIR` holds the decode kernels to them on a real checkpoint and compares runs with and without copies.
 
+#### Qwen3.5 weight formats
+
+The dense Qwen3.5 and Qwen3.8 models load from BF16 files and from MLX files:
+
+| Codes | Groups | Examples |
+| --- | --- | --- |
+| 4 or 8 bits, one setting for the file | 32, 64 or 128 | `mlx-community/Qwen3.8-27B-4bit` |
+| 5 or 6 bits, one setting for the file | 64 | `lmstudio-community/Qwen3.8-27B-MLX-5bit`, `…-6bit` |
+| 4, 5, 6 and 8 bits, chosen per matrix | 64 | `Jundot/Qwen3.8-27B-oQ4e-mtp`, `mlx-community/Qwen3.5-4B-OptiQ-4bit` |
+
+- **Checks.** Each matrix's width comes from the `quantization` block of `config.json` and must match the shapes of its codes, scales and biases. Quench refuses anything else and names the matrix: MXFP4 and MXFP8, 3-bit codes, F16 scales, and groups of 32 in a file with per-matrix settings.
+- **Public files.** Of 69 checked by their settings and tensor headers on December 22, 2026, 63 pass. Six are refused: three MXFP4 or MXFP8 files, two with groups of 32 in some matrices and one with F16 scales.
+- **Kernels.** 5 and 6-bit matrices have their own row, step and prefill kernels in the same files as the 4 and 8-bit ones. Gate and up projections of different widths run as two projections instead of one.
+- **MTP heads** in these files are not loaded, and `quench check` leaves them out.
+
+No published 5-bit, 6-bit or mixed file has been run, because none was downloaded. [The results](experiments.md#december-23-2026-mlx-files-with-other-widths-for-qwen35) are from copies of 4-bit files in those formats. They match FP32 as closely as the 4-bit file does.
+
 #### Qwen3.5 conversation reuse
 
 `src/qwen35_park.c` keeps the IDs the device holds (the prompt and every output ID fed back) and a mark: each GatedDeltaNet visit's conv window and recurrent state, the logits and the greedy ID at the end of the last prompt. Attention caches are position indexed, so resuming at the prompt restores only the mark and overwrites the later rows.
@@ -74,7 +91,7 @@ These kernels round to BF16 less often than the row kernels, so a decoded ID's l
 
 With `--park` and `--park-gib`, a request that shares nothing with the live conversation first copies it to host memory: the rolling state, the attention rows it filled and its marks: up to three times the rolling state (BF16 logits plus each linear-attention visit's conv window and F32 recurrent state) plus `2 × kv_heads × head_dim × 2` bytes per position for each full-attention visit. The oldest is dropped first. A prompt cancelled between chunks drops the live conversation; parked ones stay. `make qwen35-park-test` (portable) checks the store with host buffers.
 
-For a primary Qwen3.5 model, use `--kv-cache bf16` (or opt-in `--kv-cache nvfp4` for full-attention layers with `head_dim 256`, which turns copies off). A server-wide `--kv-cache nvfp4` leaves Qwen3.5 alternates on BF16 unless named explicitly (`NAME=nvfp4`). The loader accepts BF16 weights and uniform MLX affine U32 matrices at 4 or 8 bits with BF16 scales and biases, in groups of 32, 64 or 128. Embeddings, dense projections and restricted heads read codes directly in Metal. The kernels round each unpacked value to BF16 before multiplication. Per-head `A_log` decay vectors may be BF16 or F32. [Checkpoint validation](archive/adapter-qualification.md#qwen35-packed-decode) compares all logits and Metal allocation with a BF16 control for 0.8B and 4B Q4 models.
+For a primary Qwen3.5 model, use `--kv-cache bf16` (or opt-in `--kv-cache nvfp4` for full-attention layers with `head_dim 256`, which turns copies off). A server-wide `--kv-cache nvfp4` leaves Qwen3.5 alternates on BF16 unless named explicitly (`NAME=nvfp4`). The loader accepts [BF16 and MLX affine weights](#qwen35-weight-formats). Embeddings, dense projections and restricted heads read codes directly in Metal. The kernels round each unpacked value to BF16 before multiplication. Per-head `A_log` decay vectors may be BF16 or F32. [Checkpoint validation](archive/adapter-qualification.md#qwen35-packed-decode) compares all logits and Metal allocation with a BF16 control for 0.8B and 4B Q4 models.
 
 ### Sandflow Dust 9B
 
@@ -125,13 +142,13 @@ Supply exactly one `model` field with a nonempty string. Malformed bodies return
 
 The server logs close and open times during replacement. The first successful completion after open also logs how much setup time went to binding and prewarming. These setup times precede generation.
 
-Each catalog entry has a `quench` object with `architecture`, `capabilities`, `active` and `kv_cache`. Capabilities describe adapter support. Only the active entry includes `draft_mode` and `prefill`, which report the loaded configuration. `prefill` is the [prompt precision](int8-prefill.md) in use, `bf16` or `int8`. For example, an Inkling adapter can support DSpark without a sidecar installed.
+Each catalog entry has a `quench` object with `architecture`, `capabilities`, `active` and `kv_cache`. Capabilities describe adapter support. Only the active entry includes `draft_mode` and `prefill`, which report the loaded configuration. `prefill` is the [prompt precision](int8-prefill.md) in use, `bf16` or `int8`. For example, an Inkling adapter can support DSpark without a sidecar installed. `structured_outputs` means that the model takes the fields under [structured replies](#structured-replies).
 
 Only the primary loads at startup. On a switch the server checks the new model's memory plan, opens the new tokenizer, closes the old engine and loads the new one. This loses resident and parked conversations. If engine loading fails it attempts to reopen the previous model and returns HTTP 500. The switch log separates tokenizer load or cache hit from engine replacement. `--cache-tokenizers` trades host memory for faster return visits. It never retains a second engine. A catalog entry alone does not guarantee a successful load.
 
 ### Messages and replies
 
-Qwen4 request fields include `messages` (system, developer, user, assistant and tool roles, with [inline images](server-lanes.md#image-input) supported in user messages), `tools`, `tool_choice` (`"auto"`, or `"none"` to drop the tools; `"required"` or a named function gets a 400), `response_format` (only `{"type": "text"}`; `json_object` and `json_schema` get a 400), `max_tokens` / `max_completion_tokens`, `stop` (up to four strings, applied to the content), `reasoning_effort` (`none`/`off`, `minimal`/`low`, `medium`/`high`, `xhigh`/`max`), `enable_thinking` and `chat_template_kwargs` (`enable_thinking`, `reasoning_effort`, `preserve_thinking`). Without them the checkpoint's default applies: high effort, earlier reasoning kept.
+Qwen4 request fields include `messages` (system, developer, user, assistant and tool roles, with [inline images](server-lanes.md#image-input) supported in user messages), `tools`, `tool_choice`, `parallel_tool_calls` and `response_format` ([structured replies](#structured-replies)), `max_tokens` / `max_completion_tokens`, `stop` (up to four strings, applied to the content), `reasoning_effort` (`none`/`off`, `minimal`/`low`, `medium`/`high`, `xhigh`/`max`), `enable_thinking` and `chat_template_kwargs` (`enable_thinking`, `reasoning_effort`, `preserve_thinking`). Without them the checkpoint's default applies: high effort, earlier reasoning kept.
 
 Use a positive integer for either output limit. When both are present, `max_completion_tokens` wins. Omit the limits to use the remaining context. A request with `n` must ask for exactly one choice. Use a boolean for `stream` and integers for `seed` and `top_k`. Both `0` and `-1` disable top-k filtering. The server checks these options, sampling ranges and stop strings before switching to a requested model. Invalid values return HTTP 400.
 
@@ -140,6 +157,51 @@ A stop can be a nonempty string or a list of up to four nonempty strings without
 Responses carry `reasoning_content` (as oMLX sends it), `content`, `tool_calls` and `usage`, whose `prompt_tokens_details.cached_tokens` counts the prompt positions reused from earlier state. `usage.completion_tokens_details.reasoning_tokens` counts generated payload IDs inside reasoning, including truncated reasoning. Channel markers, end tokens, answers and tool calls are excluded. These IDs already count toward `completion_tokens`. `finish_reason` is `tool_calls`, `stop` (an end token or stop string) or `length`.
 
 For Qwen4, each tool call is sent whole when its closing tag arrives, with arguments typed by the tool's JSON schema as the checkpoint's `qwen4_detector.py` types them: a string parameter stays a string even when it looks like JSON. Text after the first tool call is dropped, as the detector drops it.
+
+### Structured replies
+
+A request can fix the form of its reply. The server then rules out every token that would break it, in all chat families and with any kind of drafting. Reasoning stays free.
+
+| Field | Value | The reply |
+| --- | --- | --- |
+| `response_format` | `{"type": "json_schema", "json_schema": {"name": …, "schema": …}}` | JSON that follows the schema |
+| | `{"type": "json_object"}` | Any JSON object |
+| | `{"type": "text"}` or absent | Free |
+| `tool_choice` | `"required"` | One or more tool calls and no text |
+| | `{"type": "function", "function": {"name": …}}` | One call of that function |
+| | `"auto"` or absent | Text or tool calls, as the model decides |
+| | `"none"` | Text; the model isn't shown the tools |
+| `parallel_tool_calls` | `false` | At most one tool call |
+
+A function with `"strict": true` gets arguments that follow its `parameters`. So does every other function in a request that uses one of the fields above, as far as its schema is supported.
+
+`/v1/messages` takes the same requests as `tool_choice` `any` and `tool`, `disable_parallel_tool_use`, `strict` on a tool and `output_config.format`.
+
+- **Limits.** A reply cut off by `max_tokens` has `finish_reason` `length` and its JSON is incomplete.
+- **Prompt.** The model isn't told about `response_format`. Put the schema in a message too, or say there what each field means. Without that, replies have the right form but often [the wrong content](experiments.md#december-22-2026-replies-held-to-a-json-schema-or-a-tool-call).
+- **Fields that used to be ignored.** Up to 0.2.0 the server ignored `parallel_tool_calls`, `strict` on a function, and on `/v1/messages` `output_config.format`, `strict` and `disable_parallel_tool_use`. It now follows them, and `strict` or a format with an unsupported schema gets the error below. Tools without `strict` are never refused for their schema.
+- **Llama 3 with tools.** Llama writes a call as plain JSON, so a request that uses one of these fields gets a call whenever the reply starts with `{`. With `response_format` as well, both JSON and calls are possible, and the JSON never has a `name` next to `parameters` or `arguments`. A schema that requires both is refused, unless `tool_choice` is `none`.
+- **Speed.** Qwen4 wrote the same JSON within 3% of its normal speed.
+- **Errors.** A request the server cannot honour gets HTTP 400 before it queues. The error's `param` names the field, and the message gives the place in the schema, such as `response_format: "not" is not supported (at #/properties/b)`.
+
+#### Supported JSON Schema
+
+| Values | Keywords |
+| --- | --- |
+| All | `type` (also a list), `enum`, `const`, `anyOf`, `oneOf` when its options cannot overlap, `allOf` with one entry, `$ref` within the schema (`#/...`), also recursive, but not inside a nested schema with its own `$id` |
+| Objects | `properties`, `required`, `additionalProperties` |
+| Lists | `items`, `prefixItems`, `additionalItems`, `minItems`, `maxItems` |
+| Strings | `minLength`, `maxLength`, `pattern`, `format` (`date`, `time`, `date-time`, `duration`, `email`, `hostname`, `ipv4`, `ipv6`, `uuid`) |
+| Numbers | `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum` |
+
+These are refused: `not`, `if`, `patternProperties`, `propertyNames`, `minProperties`, `maxProperties`, `dependentRequired`, `dependentSchemas`, `unevaluatedProperties`, `unevaluatedItems`, `contains`, `uniqueItems`, `multipleOf` (other than 1 for integers), an `allOf` with several entries, and `pattern` together with `format` or a length. So are bounds beyond ±9,007,199,254,740,991 and string lengths above 65,536. For tool arguments that a family writes outside JSON quotes (Qwen4, Qwen3.5, Nemotron-H, LFM3 and Muse Glimmer), the length limit is lower. There an argument that can be a string or something else is refused if the other type has limits, because `12` could be either. Patterns cannot use look-around, back-references, `\b`, `\p` or an inner `^` or `$`. Gemma 4 also refuses lists and objects inside an `enum`. With `"strict": false` in `json_schema`, the server ignores these keywords instead. Annotations such as `title` and `description` are always ignored.
+
+Some valid JSON is never written:
+
+- Members come in the order the schema lists them. Other names appear only where `additionalProperties` allows them, or where the schema lists none.
+- Integers have at most 16 digits.
+- A `hostname` has up to three labels of any allowed length, or up to ten of 24 characters.
+- In the families named above that write tool arguments outside JSON quotes, a string from `enum` or `const` cannot contain a carriage return. If no other value is left, the schema is refused.
 
 ### Experimental OpenCode tool descriptions
 
@@ -226,6 +288,8 @@ On December 12, 2026 both modes repaired page rounding and ring indexing over 65
 ### Inkling-2-Loop
 
 When testing reuse, fork a conversation, overwrite its suffix, then request the first branch again. [The branch regression](archive/engine-audit.md#inkling-branches) showed that a full cache hit could replay the wrong list. Inkling now drops snapshots beyond the fork before writing new global attention rows. A parked conversation keeps the snapshot taken at the end of its last prompt (when the budget admits it), so repeating that prompt, or re-rendering the reply differently (the chat template drops reasoning from history), restores the conversation at the prompt boundary. Before this, parking discarded the snapshots and HTTP switches reported 0 cached IDs, because a parked history only matched when the new prompt extended every ID it had generated.
+
+Its logits [match mlx-vlm's](experiments.md#december-22-2026-inkling-2-against-mlx-vlm) within rounding. An NVFP4 cache loses more accuracy than BF16 does.
 
 Inkling uses its own chat renderer and streamed tool parser. It distinguishes minimal, low, medium, high and extra-high effort. Its sampling defaults are temperature 1, top-p 1, top-k 0 and presence penalty 0. The server uses 1,024-row chunks, enables copied drafts and loads the DSpark sidecar (`mtp.safetensors`) when available. It supports prefix reuse and parking. DFlash2 is available on Qwen4 and [Muse Glimmer 1.5](muse-glimmer.md#native-dflash-2), not Inkling.
 

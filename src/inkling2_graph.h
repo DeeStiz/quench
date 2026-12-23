@@ -97,6 +97,10 @@ typedef struct {
 
   const ink_drafter *drafter; // NULL without a drafter
 
+  // Optional debug tap buffer (0 = off): [visits, hidden] BF16, the last
+  // row's block after each visit.
+  uint32_t tap;
+
   // The request's sampling (the verify head's shortlist pass):
   int sampling;
   qd_engine_sampling sample;

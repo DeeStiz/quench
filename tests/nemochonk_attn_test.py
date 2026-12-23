@@ -95,7 +95,8 @@ class Matrix(ct.Structure):
 
 class Weights(ct.Structure):
     _fields_ = [(n, Matrix) for n in ("wq", "wk", "wv", "wo", "iq", "ik", "iw")] + \
-               [(n, U32) for n in ("q_norm_w", "q_norm_b", "k_norm_w", "k_norm_b")]
+               [(n, U32) for n in ("q_norm_w", "q_norm_b", "k_norm_w", "k_norm_b",
+                                  "wk_row", "wv_row")]
 
 
 class Scratch(ct.Structure):

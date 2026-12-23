@@ -46,6 +46,16 @@ int qs_begin(qs_sampler **slot, uint32_t vocab, const qd_engine_sampling *option
              const uint32_t *prompt, uint32_t prompt_count);
 int64_t qs_draw(qs_sampler *s, const uint16_t *logits, const uint32_t *allowed);
 void qs_record(qs_sampler *s, uint32_t id);
+// The largest of the allowed logits (ties: lowest ID), or vocab for none.
+uint32_t qs_best(const uint16_t *logits, uint32_t vocab, const uint32_t *allowed);
+// Holds a pick to a request's constraint (NULL for none): id, as picked from
+// this row, where it may come next, else another pick among the IDs that may.
+// The largest logit also is the largest of fewer IDs, and a drawn ID keeps its
+// probability among them, so the check changes no pick that needs no change.
+// s is the sampler that drew id, or NULL for a greedy pick. Returns vocab or
+// more when there is no pick.
+uint32_t qs_hold(const qd_constraint *c, uint32_t id, const uint16_t *logits,
+                 uint32_t vocab, qs_sampler *s);
 uint64_t qs_rng(const qs_sampler *s);
 int qs_restore(qs_sampler **slot, uint32_t vocab, const qd_engine_sampling *options,
                uint64_t rng, const uint32_t *ids, uint32_t prompt_count,

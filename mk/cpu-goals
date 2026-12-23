@@ -30,6 +30,9 @@ tuning-test
 parking-pages-test
 qwen4-sampler-test
 chat-request-test
+json-grammar-test
+chat-grammar-test
+chat-form-test
 engine-abi-test
 http-body-test
 draft-config-test
@@ -49,10 +52,12 @@ chat-utf8-test
 server-security-http-test
 bench-engine-test
 gemma4-config-test
+gemma4-ops-test
 gemma4-park-test
 inkling2-config-test
 inkling2-park-test
 nemotron-h-park-test
+qwen35-formats-test
 qwen35-park-test
 nemochonk-park-test
 provider-policy-test
@@ -87,6 +92,8 @@ mistral5-tokenizer-test
 mistral5-chat-test
 mistral5-server-test
 mistral5-config-test
+nemochonk-mlx-test
+nemochonk-tokenizer-json-test
 nemochonk-embedding-test
 nemochonk-prefix-test
 nemochonk-gdp-unit-test
@@ -116,8 +123,8 @@ copy-draft-test
 park-shed-test
 server-memory-http-test
 gguf-test
-dense-gqa-config-test
-dense-gqa-graph-test
+decoder-config-test
+decoder-graph-test
 docs-tables-test
 docs-link-test
 version-test
@@ -132,10 +139,12 @@ options-doc-test
 shader-version-test
 older-gpu-test
 lfm3-config-test
+inkling2-float32
 logit-score-test
 bench-prefill-test
 int8-prefill-test
 jinja-test
 jinja-reference-test
 chat-template-test
+decoder-chat-test
 chat-template-models-test

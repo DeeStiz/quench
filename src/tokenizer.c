@@ -134,8 +134,8 @@ static int load(qt_tokenizer *t, const char *directory, char *error,
   char path[4096];
   size_t bytes;
   struct stat st;
-  // A Mistral consolidated checkpoint: tekken.json, with the family from
-  // params.json (plain tekken when params.json names none).
+  // tekken.json without a tokenizer.json, with the family from params.json or
+  // config.json (plain tekken when they name none).
   snprintf(path, sizeof path, "%s/tekken.json", directory);
   if (stat(path, &st) == 0) {
     char other[4096];
@@ -145,7 +145,8 @@ static int load(qt_tokenizer *t, const char *directory, char *error,
       int consolidated = 0;
       char ignored[256];
       json_t *cfg = qd_load_model_config(directory, &consolidated, ignored, sizeof ignored);
-      const qd_model_family *f = consolidated ? qd_family_match_params(cfg) : NULL;
+      const qd_model_family *f =
+          consolidated ? qd_family_match_params(cfg) : qd_family_match_config(cfg);
       set_format(t, f ? f->arch : QD_ARCH_UNKNOWN);
       json_decref(cfg);
       return qt_load_tekken(t, path, error, size);
@@ -188,6 +189,8 @@ static int load(qt_tokenizer *t, const char *directory, char *error,
       if (arch && !strcmp(arch, "NemotronForDecision") && t->format == QT_FORMAT_PLAIN)
         t->quirks = QD_TOK_NEMOTRON_H;
       json_decref(cfg);
+      if (t->quirks & QD_TOK_TEKKEN)
+        return qt_load_tekken_hf(t, path, error, size);
       return qt_load_hf_bpe(t, path, error, size);
     }
     // Qwen2 byte-level BPE shipped as vocab.json + merges.txt (Qwen3-TTS):
@@ -304,6 +307,11 @@ qt_tokenizer *qt_open(const char *directory, char *error, size_t error_size) {
     qt_fail(error, error_size, "out of memory");
     return NULL;
   }
+  if (!(t->directory = strdup(directory))) {
+    qt_fail(error, error_size, "out of memory");
+    qt_free(t);
+    return NULL;
+  }
   if (load(t, directory, error, error_size)) {
     qt_free(t);
     return NULL;
@@ -322,6 +330,9 @@ qt_tokenizer *qt_open(const char *directory, char *error, size_t error_size) {
 void qt_free(qt_tokenizer *t) {
   if (!t)
     return;
+  if (t->chat.free)
+    t->chat.free(t->chat.value);
+  free(t->directory);
   free(t->decoded);
   free(t->decoded_offsets);
   free(t->pool);
@@ -335,6 +346,8 @@ void qt_free(qt_tokenizer *t) {
 
 uint32_t qt_vocab(const qt_tokenizer *t) { return t->vocab; }
 int qt_format(const qt_tokenizer *t) { return t->format; }
+const char *qt_directory(const qt_tokenizer *t) { return t->directory; }
+qt_extra *qt_chat_extra(const qt_tokenizer *t) { return &((qt_tokenizer *)t)->chat; }
 uint32_t qt_quirks(const qt_tokenizer *t) { return t->quirks; }
 
 const uint8_t *qt_bytes(const qt_tokenizer *t, uint32_t id, size_t *len) {
@@ -382,6 +395,18 @@ int32_t qt_special(const qt_tokenizer *t, const char *name) {
       return (int32_t)id;
   }
   return -1;
+}
+
+uint8_t *qt_special_map(const qt_tokenizer *t) {
+  uint8_t *map = calloc(t->vocab ? t->vocab : 1, 1);
+  if (!map)
+    return NULL;
+  for (uint32_t k = 0; k < t->special_count; ++k)
+    if (t->special_ids[k] < t->vocab)
+      map[t->special_ids[k]] = 1;
+  for (uint32_t id = t->base; !t->special_count && id < t->vocab; ++id)
+    map[id] = 1;
+  return map;
 }
 
 // ---- Unicode classes ----------------------------------------------------

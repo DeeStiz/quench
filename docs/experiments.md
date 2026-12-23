@@ -548,6 +548,56 @@ These rows all start from one reading of the story, and Supertonic speaks it a l
 | Groups of 128, as in `Uncensored-QAD-Q4-MLX` | The kernels pass the same tests at 128. No such file has been run. | Refused for now. |
 | [Shorter vocabulary](muse-glimmer.md#native-dflash-2) for the assistant | It gathers rows of a packed head. | Off for MLX files. Its cost was not measured. |
 
+## December 22, 2026: MLX files with other widths for Gemma 4
+
+Gemma 4 now [reads](google-models.md#weight-formats) 5, 6 and 8-bit weights and files that mix widths. No published file in these formats was downloaded. `tests/affine_oracle.py widen` made copies of `gemma-4-12B-it-4bit` and `gemma-4-26b-a4b-it-4bit` on the 48 GiB M5 Max. A 5, 6 or 8-bit copy holds the 4-bit file's exact weights, so it tests the format and the kernels, and says nothing about the quality of a real file at that width. The mixed copy has random low bits, so that every code occurs.
+
+**Files that loaded before give the same output.** The first 32 scores of four replies, at chunks of 256 and 2,048, are bit for bit those of `main` on both 4-bit files.
+
+**Accuracy.** Four prompts of 25 to 2,856 IDs against an FP32 pass on the CPU, over 32 forced IDs each, on mlx-lm with MLX 0.32.5:
+
+| File | Mean KL, Quench | Mean KL, mlx-lm | Quench has FP32's top ID |
+| --- | ---: | ---: | ---: |
+| 12B 4-bit | 0.00080 | 0.00077 | 127 of 128 |
+| 12B 5-bit | 0.00064 | 0.00064 | 127 of 128 |
+| 12B 6-bit | 0.00064 | 0.00071 | 127 of 128 |
+| 12B 8-bit | 0.00058 | 0.00054 | 127 of 128 |
+| 12B mixed | 0.00138 | 0.00127 | 127 of 128 |
+| 26B 4-bit | 0.00347 | 0.00328 | 128 of 128 |
+| 26B, LM Studio's layout (dense layers and router at 8 bits) | 0.00319 | 0.00619 | 128 of 128 |
+
+**Three limits were missed.** They were set beforehand and have not been changed:
+
+- **The 2,856-ID prompt at 6 and 8 bits.** Mean KL 0.00052 and 0.00065, against 0.00020 and 0.00016 for mlx-lm. The limit is twice mlx-lm's plus 0.0001. Today's 4-bit file has 0.00056 on that prompt. All 32 top IDs are FP32's.
+- **One ID of a 26B reply.** Quench parts from mlx-lm at ID 38, where FP32 prefers mlx-lm's ID by 0.513. The limit is 0.5. `main` gives the same scores on this file.
+- **One ID of a reply on the mixed copy.** At ID 42 Quench's choice is FP32's 19th and loses 2.78 to its best. mlx-lm's is 8th and loses 1.75. A rule for telling a bug from an unclear case was written before the two were scored again. FP32's best score there is 2.3, where about 25 is usual, and both engines are far less exact than elsewhere: an RMS error of 1.34 for Quench and 1.17 for mlx-lm, against at most 0.33 over 128 other positions of that copy. Replaying the reply gave the same choice. Reading it as a prompt gave mlx-lm's choice, with an error of 0.76. Over the 31 positions around it Quench's mean KL is 0.00015 and mlx-lm's 0.00057. By the rule that is an unclear case, with no sign of a bug.
+
+**Speed of the 12B.** The [4,096-token rename prompt](../benchmarks/gemma-formats-2026-12-22.csv), 256 greedy tokens, medians of three fresh processes. Every run wrote mlx-lm's 256 IDs:
+
+| Copy | Plain, tokens/s | Copied drafts, tokens/s | First token | mlx-lm, tokens/s | mlx-lm, first token |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4-bit | 47.7 | 184 | 2.71 s | 51.7 | 2.72 s |
+| 5-bit | 40.4 | 114 | 3.48 s | 37.7 | 3.42 s |
+| 8-bit | 31.0 | 113 | 3.06 s | 31.8 | 3.16 s |
+
+The 8-bit copy ran in a later session than the other two. The 6-bit runs were cut short after two rounds: 37 to 40 tokens/s plain and 116 to 119 with copied drafts, against 34.7 in mlx-lm's only run. `quench check` planned 14.053 GB for the 8-bit copy, and the run with copied drafts allocated 14.053 GB.
+
+| Idea | Result | Decision |
+| --- | --- | --- |
+| The shared `qd_affine_project` for every row count | It changes kernels, and rounding, at 6 and at 17 rows, so a verified row could differ from the same row decoded alone. | `qd_affine_rows` keeps up to eight rows on the row kernels. |
+| The shared kernels for 4-bit files too | They round differently from the kernels Gemma has always run. | 4-bit matrices and 8-bit routers keep theirs. |
+| Glimmer's embedding kernel for Gemma | It read out of bounds for the ID that marks an image or audio row. | One shared `affine_embed`, which skips those rows, for both families. |
+
+## December 22, 2026: an MLX file for NemoChonk
+
+[`mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp`](nemochonk.md#mlx-files), whose layout was read from its published headers. The whole file does not fit on the 48 GiB M5 Max, so [five blocks in its layout](nemochonk.md#checks-of-the-mlx-layout) were checked against FP32.
+
+| Idea | Result | Decision |
+| --- | --- | --- |
+| Convert the file to the engine's KS-33mg format | Measured on Mistral's release: mean KL 0.181 and top-1 85.3%, against 0.039 and 92.4% for the study's mix nearest to the oQ4e file. It needs a second copy of the model on disk. | Dropped. The engine reads the file directly. |
+| Map its weights in place | None of its text tensors starts on a 16-byte offset. | All 48.8 GiB are copied when the model opens. |
+| Decode MXFP4 to BF16 before the kernels | Exact, but four times the experts' 44.6 GiB. | The kernels read the codes. |
+
 ## December 22, 2026: wide draft blocks for Glimmer's INT4 file
 
 Draft blocks of 6 to 16 rows use [matrix kernels](muse-glimmer-performance.md#sixteen-row-verification) that round differently from plain decoding. `tests/muse_glimmer_draft_gpu.py` allowed the final scores of a turn a KL of 0.03 from plain decoding. It had read each BF16 score with its bytes swapped, so the limit never applied. Read correctly, the [oQ4e file](#december-22-2026-mlx-files-for-muse-glimmer) passes and Meta's INT4 file does not. MLX support did not cause this: the INT4 file runs the same operations as before.
@@ -812,6 +862,168 @@ What does [`--park-dir`](server.md#keep-the-prompt-cache-across-restarts) save a
 | Restarted with the saved prompt | 1.60, 1.62 and 1.70 s | 12,288 |
 
 All eight replies were the same. The saved part took 319 MiB on disk. Its limit of 12,288 tokens leaves 7,911 to read. The operating system still held the file in memory, so a restart of the Mac would make the first read slower.
+
+## December 22, 2026: replies held to a JSON schema or a tool call
+
+[Structured replies](server-api.md#structured-replies) check each token the model picks and choose again only when the request's form rules it out. Measured on the 48 GiB M5 Max with macOS 27.3. `tests/constraint_gpu.py` checks the engines, and the rest went through `quench-server` with `Qwen4-35B-A3B-abliterated-oQ4-mtp` and its r12 DFlash2 draft.
+
+**Speed.** No measurable cost. Two prompts asked for a list as compact JSON, with and without the matching schema, eight alternating runs each. Both forms gave the same text.
+
+| Prompt, sampling | Tokens | Free, tokens/s | Held to the schema | Change |
+| --- | ---: | ---: | ---: | ---: |
+| Planets, greedy | 304 | 190.0 | 189.4 | −0.3% |
+| Planets, temperature 0.6 | 293 | 188.8 | 183.6 | −2.8% |
+| Cities, greedy | 380 | 154.2 | 155.3 | +0.7% |
+| Cities, temperature 0.6 | 336 | 143.7 | 144.6 | +0.6% |
+
+**Correctness.** A made-up rule that depends on the earlier tokens was never broken in 160 tokens, greedy or seeded, with or without drafts, or across a pause. A rule that refuses nothing changed no reply. This ran on Qwen4 with DFlash2 and with MTP, Inkling-2 Mini with copied drafts, Qwen3.5 0.8B with copied drafts and LFM3-VL 2B with DFlash2. For the comparison with plain decoding, Qwen4 and Qwen3.5 used the kernels that give every row a single row's bytes. LFM3 has none, and its drafted replies left the plain ones at two near ties, 0.0625 and 0.0000 apart. Inkling-2's DSpark draft was not tested, and Gemma 4, Nemotron-H, NemoChonk and Muse Glimmer were tested only without their weights. The shared decoder passed the same test on December 23 with copied drafts, on `Qwen3-0.6B-4bit` and `Llama-3.2-1B-Instruct-4bit`.
+
+**The model has to see the schema.** The test gave a German sentence, and only the schema's descriptions said what to extract.
+
+| Schema in the message | Right in every field | What the others did |
+| --- | ---: | --- |
+| Yes | 8 of 8 | |
+| No | 0 of 8 | Valid JSON with an essay in the first field, or no end within 1,500 tokens |
+
+| Decision | Reason |
+| --- | --- |
+| Hold replies by checking the pick first | The mask is worked out only for a refused token, which keeps drafts and speed. |
+| Don't add the schema to the prompt yet | Clients that already write it in a message would send it twice. The guide tells callers to include it. |
+
+## December 22, 2026: Inkling-2 against mlx-vlm
+
+Until now Inkling-2 had only been compared with itself. [`tests/inkling2_oracle.py`](../tests/inkling2_oracle.py) gives Quench and mlx-vlm 0.8.1 (MLX 0.32.5) the same token IDs on `Inkling-2-Mini-MLX-4bit`, without drafts, on the 48 GiB M5 Max with macOS 27.3. It compares logits and the output of all 48 layer visits at the last ID of each prompt and the 31 that follow, then 64 greedy IDs. The most accurate reference is mlx-vlm's own code with 32-bit weights and values on the CPU.
+
+**Quench's output is right.** With the BF16 cache it is as close to the 32-bit run as MLX is. Each cell is the mean and the largest KL divergence from the 32-bit run.
+
+| Run | Chat, 28 IDs | Code, 1,300 IDs | Prose, 12,000 IDs |
+| --- | ---: | ---: | ---: |
+| MLX, four ways to split the prompt | 0.0010–0.0047, 0.088 | 0.0030–0.0058, 0.120 | 0.0062–0.0099, 0.050 |
+| Quench, BF16 cache | 0.0015, 0.008 | 0.0024, 0.033 | 0.0078, 0.031 |
+| 32-bit reference with an NVFP4 cache | 0.0089–0.0236, 0.394 | 0.0032–0.0128, 0.362 | 0.0207, 0.116 |
+| Quench, NVFP4 cache | 0.0194, 0.276 | 0.0072, 0.129 | 0.0203, 0.164 |
+
+- **BF16 cache.** Quench chose the 32-bit run's top ID at all 96 positions. At every layer visit its median error was at most 1.11 times that of the worst MLX run. Prompt chunks of 1,024 and 2,048 gave the same bytes. Of 64 greedy IDs it matched MLX for 63, 64 and 39. Where they part, MLX's top two are 0.28 and 0.11 apart, and rounding alone moves its logits by more than that.
+- **NVFP4 cache.** It costs accuracy: the largest KL is about 3 times MLX's on the chat and the prose, beyond the limit of 2 that BF16 is held to. The format causes that, not a mistake in Quench. The 32-bit reference with [the same rounding](../src/nvfp4.h) of its cache loses about as much: Quench's median error was at most 1.12 times the reference's at any visit. The top ID still agreed at 94 of 96 positions. BF16 is the default.
+- **Could the test have missed a mistake?** The usual limits on the worst position could. They passed MLX with logarithmic scaling turned off, and with a sliding window one ID short, because a few very large activations hide small errors. Two checks were added after seeing that. The median error per visit catches the missing scaling at 3 times the noise. The second check measures how much of each mistake is in a run at the first visit it changes: 0.97 and 0.98 for the broken runs, within 0.03 of zero for the others, and 0.00 for Quench on both.
+- **One run is not a spread.** Judged against a single 32-bit run with an NVFP4 cache, Quench failed on the chat and the code. Four repeats with the keys and values rounded at random to BF16 first showed that the reference moves that much by itself, mostly at the same positions. Another four, with different random rounding, reached only 0.148 on the chat, where Quench still passed, just inside the limit of 0.297. The prose has only the single run.
+
+Not covered: DSpark and copied drafts, images, sampling, and prompts past 12,032 IDs. The code prompt is easy to continue, so its greedy IDs prove little. To repeat it, run `make inkling2-float32` (CPU, minutes), then `make inkling2-oracle-test` in an [exclusive window](benchmarks.md), which took 3 minutes.
+
+## December 22, 2026: Qwen3 on the shared decoder
+
+The first model on the [shared decoder](runtime.md#shared-decoder), `mlx-community/Qwen3-0.6B-4bit` at `57cd3e6` on the 48 GiB M5 Max.
+
+**Accuracy.** The reference is mlx-lm in FP32 on the CPU, with the 4-bit weights unpacked. Quench reads the first part of each text as a prompt and the last 24 IDs one at a time. The limits were committed before the first GPU run: the same greedy ID wherever FP32 puts the best two more than 0.5 apart, and a mean KL below four times that of mlx-lm in the checkpoint's own BF16, plus 0.001. All three texts pass.
+
+| Text | IDs | Mean KL, Quench | Mean KL, mlx-lm BF16 | Greedy IDs as FP32 |
+| --- | ---: | ---: | ---: | ---: |
+| A short chat | 49 | 0.00059 | 0.00058 | 23 of 24 |
+| C source | 601 | 0.00029 | 0.00029 | 24 of 24 |
+| This repository's guides | 2,700 | 0.00083 | 0.00073 | 24 of 24 |
+
+**Speed.** The [4,096-token rename prompt](../benchmarks/qwen3-2026-12-22.csv), 256 greedy tokens, medians of three fresh processes per setting in alternating order:
+
+| | Tokens/s | First token |
+| --- | ---: | ---: |
+| mlx-lm | 378.9 | 0.143 s |
+| Quench | 391.7 | 0.126 s |
+| Quench with copied drafts | 440.8 | 0.127 s |
+
+The ranges do not overlap. Quench's reply leaves mlx-lm's at token 180, and is the same with and without copied drafts. The larger Qwen3 models have not been timed.
+
+**Prompts.** Ten conversations, with and without thinking, a system message, tools and a tool result, gave the same IDs as transformers' own rendering of the checkpoint's template.
+
+**Saved conversations** (at `ee2b94e`). Eleven of thirteen replies equal the plain run's, with copied drafts, after another conversation, after a pause and up to the last position. The other two continue a reused conversation, live and parked, and leave the plain reply at token 165. That is rounding by limits written down before the run ([`tests/decoder_state_test.py`](../tests/decoder_state_test.py)): reuse splits the prompt at another place, and rows computed together round differently.
+
+| At token 165 | Limit | Plain | Reused |
+| --- | ---: | ---: | ---: |
+| Choice below FP32's best logit | 0.5 | 0.010 | 0.000 |
+| Mean KL from FP32 up to there | 0.004 plain, 0.0014 reused | 0.00047 | 0.00051 |
+| KL from FP32 there | 0.0093 reused | 0.0008 | 0.0013 |
+
+The limits for the reused reply follow from the plain one: twice its mean plus 0.0005, and twice its largest KL so far.
+
+**Tools.** Asked through the server to use `get_weather` for Oslo, the model called it with `{"city": "Oslo"}`. Asked only for the weather, it answers without the tool, as FP32 does.
+
+**Memory.** `quench check` plans 0.84 GiB for the speed runs, and Metal allocated 0.84.
+
+- **A renamed kernel cost a GPU window.** The builder named an embedding kernel that `main` had renamed, and the barrier planner accepts kernels it has no signature for. `make decoder-graph-test` now looks up every kernel the builder names.
+- **Not covered.** YaRN, which DeepSeek-R1-0528-Qwen3-8B needs, has only been tested on its config: the file names a scale for sine and cosine that transformers and mlx-lm ignore. Files in other widths, and 4-bit files whose tensors are not aligned to 8 bytes, take kernels that this checkpoint doesn't use.
+
+To repeat it, run `tests/decoder_oracle.py` and `tests/decoder_state_test.py` as their first lines say, and `tools/mlx_lm_compare.py` for the speed.
+
+## December 23, 2026: Llama on the shared decoder
+
+The second family on the [shared decoder](runtime.md#shared-decoder), `mlx-community/Llama-3.2-1B-Instruct-4bit` at `0823137` on the 48 GiB M5 Max. It has heads of 64 values, scales and norms in F16, and tensors at odd byte offsets, none of which Qwen3's file has.
+
+**Accuracy.** As for [Qwen3](#december-22-2026-qwen3-on-the-shared-decoder), against mlx-lm in FP32 on the CPU. mlx-lm runs this file in F16, which is finer than the BF16 between Quench's kernels, so a multiple of its error is no fair limit. Instead the mean KL had to stay below 0.002 on each text, and the greedy ID had to be FP32's wherever its best two are more than 0.5 apart. Both were committed before Quench had produced any output. All three texts pass.
+
+| Text | IDs | Mean KL, Quench | Mean KL, mlx-lm F16 | Greedy IDs as FP32 |
+| --- | ---: | ---: | ---: | ---: |
+| A short chat | 71 | 0.00036 | 0.000006 | 24 of 24 |
+| C source | 601 | 0.00021 | 0.000005 | 24 of 24 |
+| This repository's guides | 2,700 | 0.00037 | 0.000009 | 22 of 24 |
+
+Quench is much further from FP32 than mlx-lm is here. Rounding FP32's own logits to BF16, and nothing else, already gives a mean KL of 0.00012 to 0.00028 on these texts.
+
+**Speed.** The [4,096-token rename prompt](../benchmarks/llama-2026-12-23.csv), 256 greedy tokens, medians of three fresh processes per setting in alternating order. The Mac had 8.4 GB in swap, unchanged during the runs.
+
+| | Tokens/s | First token |
+| --- | ---: | ---: |
+| mlx-lm | 363.8 | 0.169 s |
+| Quench | 449.9 | 0.174 s |
+| Quench with copied drafts | 1,389.0 | 0.175 s |
+
+All nine runs wrote the same 256 IDs. Decoding is 24% faster than mlx-lm, and the first token 3% later. Copied drafts help this much because the reply repeats the prompt: all 214 proposed IDs were right.
+
+**Prompts.** Eight conversations with system messages, tools and tool results gave the same IDs as transformers' own rendering of the checkpoint's template, for this file and for Llama 3.1 8B.
+
+**Saved conversations.** Eleven of thirteen replies equal the plain run's. The other two continue a reused conversation, live and parked, and differ from the plain reply at its first token. [The same rules](../tests/decoder_state_test.py) as for Qwen3, with 0.002 as the plain limit, call that rounding: the reused replies start with FP32's best choice, and the plain one with a choice 0.078 below it. The KL there is 0.0003 reused and 0.0008 plain.
+
+**Tools.** Asked through the server to use `get_weather` for Oslo, the model called it with `{"city": "Oslo"}`. Asked for the text `{"city": "Oslo"}` with the same tool available, it wrote that as text.
+
+**Memory.** `quench check` plans 0.89 GiB for the speed runs, and Metal allocated 0.89. The weights count in full, because they are copied into aligned memory.
+
+- **F16 scales have their own decode kernels.** About 31% of this file's scales change when rounded to BF16, by up to 0.4%. The norms don't change at all, so they are converted when the model opens. Qwen3.5's 31 decode kernels share their source with the new ones, and compile to the same code as before.
+- **Dropped: decode kernels that read weights at any offset.** Copying the weights once needs no second set of kernels. It costs their size in memory.
+- **Not covered.** Llama 3.1 8B has only been checked for prompts and memory. Llama models whose query heads don't divide by four per key head, or with 5 or 6-bit weights, take kernels this file doesn't use.
+
+To repeat it, run the tools named for [Qwen3](#december-22-2026-qwen3-on-the-shared-decoder) on this checkpoint.
+
+## December 23, 2026: MLX files with other widths for Qwen3.5
+
+Qwen3.5 and Qwen3.8 now [read](server-api.md#qwen35-weight-formats) 5 and 6-bit weights and files that mix 4, 5, 6 and 8 bits. As [for Gemma 4](#december-22-2026-mlx-files-with-other-widths-for-gemma-4), no published file was downloaded. `tests/affine_oracle.py widen` made copies of `Qwen3.5-0.8B-4bit` and `Qwen3.8-27B-4bit` on the 48 GiB M5 Max. The 5, 6 and 8-bit copies hold the 4-bit file's exact weights, so they test the format and say nothing about the quality of a real file at that width. The mixed copy has random low bits.
+
+**Files that loaded before give the same output.** All the kernels `main` had compile to the same code. On the 0.8B at 4 bits, the first 32 scores of four replies at chunks of 256 and 2,048, and 256 IDs with and without copied drafts, are those of `main` bit for bit.
+
+**Accuracy of the 0.8B.** Four prompts of 24 to 3,891 IDs against an FP32 pass on the CPU, over 32 forced IDs each. Every case met the limit, twice mlx-lm's mean KL plus 0.0001:
+
+| File | Mean KL, Quench | Mean KL, mlx-lm | Quench has FP32's top ID |
+| --- | ---: | ---: | ---: |
+| 4-bit | 0.00061 | 0.00080 | 126 of 128 |
+| 5-bit | 0.00055 | 0.00086 | 126 of 128 |
+| 6-bit | 0.00071 | 0.00172 | 126 of 128 |
+| 8-bit | 0.00071 | 0.00172 | 126 of 128 |
+| Mixed | 0.00071 | 0.00102 | 127 of 128 |
+
+- **Same weights, same scores.** Where they continue from the same IDs, the 5, 6 and 8-bit copies give the 4-bit file's scores bit for bit. The means differ because each file is scored on mlx-lm's reply to it.
+- **Against mlx-lm.** 18 of the 20 replies part from mlx-lm's within 256 IDs. FP32 prefers Quench's ID in 15 of them and mlx-lm's in three, by at most 0.15. Copied drafts changed no reply.
+
+**Speed of the 27B.** The [4,096-token rename prompt](../benchmarks/qwen35-formats-2026-12-23.csv) and 256 greedy tokens, one fresh process per setting:
+
+| Copy | Plain, tokens/s | Copied drafts, tokens/s | First token | mlx-lm, tokens/s | mlx-lm, first token |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 5-bit | 26.3 | 32.2 | 5.99 s | 25.3 | 5.17 s |
+| 6-bit | 22.9 | 27.2 | 6.32 s | 21.5 | 4.63 s |
+
+Quench's reply parts from mlx-lm's at the third ID, a near tie: after the first two, FP32's best three choices are within 0.09 of each other. Both copies gave the same reply in each engine.
+
+In mlx-lm the prompt was read once before the timed pass, in Quench not. `quench check` planned 19.679 GB for the 5-bit copy and 23.041 GB for the 6-bit one. The runs with copied drafts allocated 19.673 and 23.035 GB.
+
+**The 5 and 6-bit kernels.** `tests/qwen35_formats_gpu_test.py` stores the same weights at 8 bits, and all 698 results are equal bit for bit. It also compares the row kernels with an FP64 product. They round each weight to BF16, and against such weights their largest error is 0.0032 at 5 bits and 0.0035 at 6, with a limit of 0.0039. Against unrounded weights it is 0.0038 and 0.0064, so the rounding costs more than the arithmetic. The first run used unrounded weights and stopped at the first 6-bit shape with 0.00405, which a CPU product with rounded weights reproduces. The reference was changed and the limit was not.
+
+**The decode kernel test compares with real errors now.** `tests/qwen35_step_test.py` passed a row stride of 0, so the kernels it uses as a yardstick wrote all rows to one place. Their errors came out near 1, and its 28 comparisons could not fail. With the stride fixed those errors are 0.0020 to 0.0074, and on the GPU the decode kernels pass all 28 with the limit unchanged. That settles whether the kernels already on `main` are accurate enough. A 5% error put into a CPU copy of the kernels passed all 28 before and fails all 28 now. The test also refuses a yardstick above 0.05.
 
 ## December 21, 2026: ideas from Strata 0.2.37
 

@@ -88,7 +88,8 @@ class Weights(ct.Structure):
     _fields_ = [("gate", Matrix), ("router_bias", U32), ("down", Matrix), ("up", Matrix),
                 ("shared_w1", Matrix), ("shared_w2", Matrix)] + \
                [(n, U32) for n in ("latent_norm", "sc_read", "ffn_read", "sc_norm", "ffn_norm",
-                                   "table", "codes", "scales")]
+                                   "table", "codes", "scales", "up_codes", "up_scales",
+                                   "down_codes", "down_scales")]
 
 
 SCRATCH = ("sc", "xf", "logits", "ids", "wts", "lat", "mid", "y", "normed", "routed", "sh_mid",

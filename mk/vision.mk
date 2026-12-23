@@ -5,7 +5,7 @@ build/quench-server: LDFLAGS += -framework MetalPerformanceShaders -framework Ac
 $(OBJ)/src/vision_input.o $(OBJ)/src/gemma_media.o $(OBJ)/src/vision_metal.o: $(OBJ)/src/%.o: src/%.m Makefile | $(OBJ)/src
 	$(CC) $(CPPFLAGS) $(STRICT) -fobjc-arc $(JSON_CFLAGS) $(DEPFLAGS) -c $< -o $@
 
-build/vision_input_test: $(OBJ)/tests/vision_input_test.o $(VISION) $(CHECKPOINT) $(TOKENIZER)
+build/vision_input_test: $(OBJ)/tests/vision_input_test.o $(VISION) $(AFFINE_LOAD) $(CHECKPOINT) $(TOKENIZER)
 	$(CC) $(LDFLAGS) $^ $(APPLE_LIBS) $(JSON_LIBS) -framework MetalPerformanceShaders -framework Accelerate -framework CoreGraphics -framework ImageIO -framework AVFoundation -framework CoreMedia -o $@
 
 build/vision_math_test: $(OBJ)/tests/vision_math_test.o
@@ -17,5 +17,5 @@ vision-input-test: build/vision_input_test build/vision_math_test
 	build/vision_input_test $(if $(IMAGE_REQUEST),"$(MODEL)" "$(IMAGE_REQUEST)")
 
 # Any connector's tower on raw pixels (tests/lfm3_oracle.py).
-build/lfm3_vision_cli: $(OBJ)/tests/lfm3_vision_cli.o $(VISION) $(CHECKPOINT) $(TOKENIZER)
+build/lfm3_vision_cli: $(OBJ)/tests/lfm3_vision_cli.o $(VISION) $(AFFINE_LOAD) $(CHECKPOINT) $(TOKENIZER)
 	$(CC) $(LDFLAGS) $^ $(APPLE_LIBS) $(JSON_LIBS) -framework MetalPerformanceShaders -framework Accelerate -framework CoreGraphics -framework ImageIO -framework AVFoundation -framework CoreMedia -o $@

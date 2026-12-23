@@ -133,6 +133,7 @@ typedef struct {
   qd_engine *engine;
   uint64_t engine_gen;
   qt_tokenizer *tokenizer, *cached[ENGINE_SLOTS];
+  struct qg_vocab *vocab; // the tokenizer's, once a reply had to be constrained
   int report_setup;
   qv_cache *images;
   qi_lane_api image_api;

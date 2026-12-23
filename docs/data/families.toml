@@ -26,17 +26,17 @@ readme = "Lightning and Cascade-3 30B-A3B; {input}; {drafting}; {kv}"
 [qwen3_5]
 guide = "docs/server-api.md#qwen35-text-chat"
 build = "mk/qwen35*.mk"
-readme = "Plain 0.8B and 4B, Qwen3.8 27B, [Sandflow Dust 9B](docs/server-api.md#sandflow-dust-9b) and [Sabi-Noema 1.5 LoopRes](docs/sabi.md); {input}; {drafting}; {kv}"
+readme = "Plain 0.8B and 4B, Qwen3.8 27B, [4 to 8-bit](docs/server-api.md#qwen35-weight-formats), [Sandflow Dust 9B](docs/server-api.md#sandflow-dust-9b) and [Sabi-Noema 1.5 LoopRes](docs/sabi.md); {input}; {drafting}; {kv}"
 
 [gemma4]
 guide = "docs/google-models.md"
 build = "mk/gemma4.mk"
-readme = "12B Unified, 26B-A4B MoE and 31B Dense (31B kernels tested only); {input} (audio and video on 12B only); {drafting}; {kv}"
+readme = "12B Unified, 26B-A4B MoE and 31B Dense (31B kernels tested only), [4 to 8-bit](docs/google-models.md#weight-formats); {input} (audio and video on 12B only); {drafting}; {kv}"
 
 [mistral_large5]
 guide = "docs/nemochonk.md"
 build = "mk/nemochonk*.mk, mk/mistral5.mk"
-readme = "Converted KS-33mg checkpoints; {input}; {drafting}; {kv}"
+readme = "Converted KS-33mg or oQ4e MLX checkpoints; {input}; {drafting}; {kv}"
 
 [muse_glimmer]
 guide = "docs/muse-glimmer.md"
@@ -47,3 +47,13 @@ readme = "Native `fractional_q4` INT4 or [MLX 4 to 8-bit](docs/muse-glimmer.md#m
 guide = "docs/lfm3.md"
 build = "mk/lfm3.mk"
 readme = "LFM3-VL 2B in BF16 or MLX 4-bit; {input}; {drafting}; {kv}"
+
+[qwen3]
+guide = "docs/runtime.md#shared-decoder"
+build = "mk/decoder.mk"
+readme = "Dense Qwen3 (tested on 0.6B) in BF16 or MLX 4, 5, 6 or 8-bit; {input}; {drafting}; {kv}"
+
+[llama]
+guide = "docs/runtime.md#shared-decoder"
+build = "mk/decoder.mk"
+readme = "Llama 3.1 and 3.2 text models (tested on 3.2 1B) in BF16 or MLX 4, 5, 6 or 8-bit; {input}; {drafting}; {kv}"

@@ -13,6 +13,7 @@ wherever the float32 margin is clear. vision runs one synthetic image through
 both towers from the same pixels, so it does not cover image resizing. The FP32
 runs use the CPU, the rest the GPU: run all three in an exclusive window.
 """
+from contextlib import nullcontext
 import json
 from pathlib import Path
 import subprocess
@@ -91,7 +92,7 @@ def distance(truth, x):
     return (np.exp(p) * (p - q)).sum(-1), np.abs(truth - x).max(-1)
 
 
-def compare(model, saved, cli, metallib):
+def compare(model, saved, cli, metallib, limit=None, keep=None):
     truth = np.load(saved)
     cases = []
     while f"ids{len(cases)}" in truth:
@@ -99,7 +100,7 @@ def compare(model, saved, cli, metallib):
         cases.append((ids, len(ids) - STEPS))
     assert cases, "the reference has no IDs: make lfm3-reference again"
     failed = False
-    with tempfile.TemporaryDirectory() as tmp:
+    with nullcontext(keep) if keep else tempfile.TemporaryDirectory() as tmp:
         lines = [{"open": {"model": model, "metallib": metallib, "capacity": 4096, "chunk": 1024}}]
         for i, (ids, n) in enumerate(cases):
             lines.append({"ids": ids[:n], "max_tokens": STEPS, "force": ids[n:],
@@ -118,9 +119,9 @@ def compare(model, saved, cli, metallib):
             order = np.sort(f32, -1)
             clear = order[:, -1] - order[:, -2] > 0.5
             same = got.argmax(-1) == f32.argmax(-1)
-            ok = same[clear].all() and kl.mean() < 4 * kl0.mean() + 1e-3
+            ok = same[clear].all() and kl.mean() < (limit or 4 * kl0.mean() + 1e-3)
             failed |= not ok
-            print(f"case {i}: KL {kl.mean():.2e} (reference BF16 {kl0.mean():.2e}), largest logit "
+            print(f"case {i}: KL {kl.mean():.2e} (reference's own precision {kl0.mean():.2e}), largest logit "
                   f"error {worst.max():.2f} ({worst0.max():.2f}), greedy {same.sum()}/{STEPS}: "
                   f"{'ok' if ok else 'FAILED'}")
     sys.exit(failed)

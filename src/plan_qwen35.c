@@ -80,7 +80,8 @@ static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   }
   for (uint32_t i = 0; i < total; ++i) {
     const qd_tensor *x = qd_checkpoint_tensor(s->checkpoint, i);
-    if (x->component == QD_BACKBONE && x->bytes)
+    // MLX files keep a draft head under the text model's name. It is not loaded.
+    if (x->component == QD_BACKBONE && x->bytes && !strstr(x->name, ".mtp."))
       t[n++] = (item){qd_checkpoint_shard(s->checkpoint, x->shard), x->offset, x->bytes};
   }
   qsort(t, n, sizeof *t, by_place);

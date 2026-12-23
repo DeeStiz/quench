@@ -2,7 +2,7 @@
 
     python tests/qwen35_step_test.py build/stage_device.dylib build/stages.metallib
 
-Every kernel, for 4-bit, 8-bit and BF16 weights at Qwen3.5 0.8B, 4B and 27B
+Every kernel, for 4, 5, 6 and 8-bit and BF16 weights at Qwen3.5 0.8B, 4B and 27B
 shapes:
   - against float64, with the error of the kernels it replaces (the ones a
     one-row prefill chunk runs) as the yardstick;
@@ -24,7 +24,7 @@ ROWS = 8
 
 class Step(ct.Structure):
     _fields_ = [("x", U32), ("scaled", U32), ("squares", U32), ("H", U32), ("rows", U32),
-                ("offset", U32), ("eps", F32), ("verify", ct.c_int)]
+                ("offset", U32), ("eps", F32), ("verify", ct.c_int), ("f16", ct.c_int)]
 
 
 def to_bf16(x):
@@ -65,9 +65,8 @@ def dense(dev, w, N, K):
     """A weight matrix as float64."""
     if not w.bits:
         return bf16_float(dev.read(w.w, np.uint16)).reshape(-1, K)[:N].astype(np.float64)
-    words = dev.read(w.w, np.uint32)
-    shifts = np.arange(0, 32, w.bits, dtype=np.uint32)
-    codes = ((words[:, None] >> shifts) & (2 ** w.bits - 1)).reshape(-1, K)[:N].astype(np.float64)
+    stream = np.unpackbits(dev.read(w.w, np.uint8), bitorder="little").reshape(-1, w.bits)
+    codes = np.packbits(stream, axis=1, bitorder="little").reshape(-1, K)[:N].astype(np.float64)
     groups = K // w.group
     s = bf16_float(dev.read(w.s, np.uint16)).reshape(-1, groups)[:N].astype(np.float64)
     b = bf16_float(dev.read(w.b, np.uint16)).reshape(-1, groups)[:N].astype(np.float64)
@@ -103,6 +102,7 @@ class Test:
 
     def judge(self, what, new, old, limit):
         # Two roundings to BF16 give about 0.0025 of a row's RMS.
+        assert old < 0.05, f"{what}: the replaced kernels' error of {old:.6f} is no yardstick"
         assert new <= max(old * 1.05, limit), f"{what}: error {new:.6f} against {old:.6f}"
         self.checks += 1
         self.lines.append((what, new, old))
@@ -179,7 +179,7 @@ class Test:
         y, = self.blocks(f"project {tag}", whole, ones, [(I, np.uint16)],
                          lambda g, s, o, r: L.q35_step_project(g, ct.byref(s), up.matrix(), o[0], I))
         U = dense(d, up, I, H)
-        old = lambda g: L.q35_matrix_range(g, old_in, up.matrix(), separate, H, I, ROWS, 0, 0, 0)
+        old = lambda g: L.q35_matrix_range(g, old_in, up.matrix(), separate, H, I, ROWS, 0, I, 0)
         d.run(old)
         self.judge(f"project {tag}", error(bf16_float(y), N @ U.T),
                    error(self.f(separate, ROWS, I), N @ U.T), 0.0025)
@@ -201,8 +201,8 @@ class Test:
         ga, ua = self.half(ROWS, I), self.half(ROWS, I)
 
         def old(g):
-            L.q35_matrix_range(g, old_in, gate.matrix(), ga, H, I, ROWS, 0, 0, 0)
-            L.q35_matrix_range(g, old_in, up.matrix(), ua, H, I, ROWS, 0, 0, 0)
+            L.q35_matrix_range(g, old_in, gate.matrix(), ga, H, I, ROWS, 0, I, 0)
+            L.q35_matrix_range(g, old_in, up.matrix(), ua, H, I, ROWS, 0, I, 0)
             L.q35_op_swiglu(g, ga, ua, separate, ROWS * I)
         d.run(old)
         self.judge(f"glu {tag}", error(bf16_float(y), want), error(self.f(separate, ROWS, I), want),
@@ -243,7 +243,7 @@ class Test:
         x0 = d.buffer(X)
 
         def old(g):
-            L.q35_matrix_range(g, act, down.matrix(), r_old, I, H, ROWS, 0, 0, 0)
+            L.q35_matrix_range(g, act, down.matrix(), r_old, I, H, ROWS, 0, H, 0)
             L.q35_op_add_rmsnorm(g, x0, r_old, 0, w, h_old, n_old, r_old, H, EPS, offset, ROWS)
         d.run(old)
         self.judge(f"residual {tag}", error(h, want), error(self.f(h_old, ROWS, H), want), 0.0025)
@@ -299,7 +299,7 @@ class Test:
         proj = self.half(ROWS, C)
 
         def old(g):
-            L.q35_matrix_range(g, old_in, qkv.matrix(), proj, H, C, ROWS, 0, 0, 0)
+            L.q35_matrix_range(g, old_in, qkv.matrix(), proj, H, C, ROWS, 0, C, 0)
             L.q35_op_conv_silu(g, proj, taps, state, again, ROWS, C, T, C)
         fresh(None)
         d.run(old)
@@ -462,9 +462,12 @@ def main():
     for H, I, bits, group, offset in ((1024, 3584, 4, 64, 0), (2560, 9216, 4, 64, 0),
                                       (2560, 1056, 4, 32, 1), (1152, 1664, 4, 128, 0),
                                       (1024, 1600, 8, 64, 0), (1088, 1568, 8, 32, 1),
-                                      (4096, 1536, 0, 0, 0), (1088, 1552, 0, 0, 1)):
+                                      (4096, 1536, 0, 0, 0), (1088, 1552, 0, 0, 1),
+                                      (2560, 9216, 5, 64, 0), (1088, 1600, 5, 64, 1),
+                                      (1024, 3584, 6, 64, 0), (1088, 1600, 6, 64, 1)):
         t.projections(H, I, bits, group, offset)
-    for H, Hk, Hv, bits in ((1024, 16, 16, 4), (2560, 16, 32, 4), (1024, 16, 48, 8), (1088, 16, 32, 0)):
+    for H, Hk, Hv, bits in ((1024, 16, 16, 4), (2560, 16, 32, 4), (1024, 16, 48, 8), (1088, 16, 32, 0),
+                            (2560, 16, 32, 5), (1024, 16, 16, 6)):
         t.linear_attention(H, Hk, Hv, bits, 64)
     for heads, kvh, offset, image, pos0 in ((8, 2, 0, 0, 0), (16, 4, 0, 0, 57), (24, 4, 1, 0, 700),
                                             (8, 4, 0, 0, 1088), (16, 4, 0, 1, 300)):

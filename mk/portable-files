@@ -1,5 +1,6 @@
 # Sources the portable Linux build needs beyond the router's base list,
 # one path per line. The build router syncs each listed file that exists.
+src/adapter.c
 src/adapter.h
 src/engine.h
 src/affine_widen.h
@@ -50,6 +51,8 @@ src/inkling2_config.c
 src/inkling2_config.h
 src/gemma4_config.c
 src/gemma4_config.h
+src/gemma4_ops.c
+src/gemma4_ops.h
 src/gemma4_scratch.h
 src/decode_graph.h
 src/qwen35_ops.h
@@ -109,6 +112,8 @@ src/mistral5_config.c
 src/mistral5_config.h
 src/plan_mistral5.c
 tests/mistral5_config_test.c
+tests/nemochonk_mlx_test.c
+tests/nemochonk_tokenizer_json_test.py
 # The NemoChonk forward graph's scratch requests, which the planner counts.
 src/nemochonk_graph.c
 src/nemochonk_graph.h
@@ -168,6 +173,29 @@ mk/chat_request.mk
 src/chat_request.c
 src/chat_request.h
 tests/chat_request_test.c
+# Constrained decoding: grammars, JSON Schema and each family's reply format.
+mk/structured_output.mk
+src/chat_form.c
+src/chat_form.h
+src/chat_grammar.c
+src/chat_grammar.h
+src/chat_guard.c
+src/chat_guard.h
+src/grammar.c
+src/grammar.h
+src/json_grammar.c
+src/json_grammar.h
+src/json_internal.h
+src/json_number.c
+src/json_pattern.c
+src/json_string.c
+tests/chat_cli.c
+tests/chat_form_test.c
+tests/chat_grammar_cli.c
+tests/chat_grammar_test.py
+tests/chat_guard_test.c
+tests/json_grammar_test.c
+tests/json_grammar_test.py
 # Pure-C23 F_NOCACHE persistent SSD parking/prefix blob store and its CPU test.
 src/park_copy.c
 src/park_copy.h
@@ -181,6 +209,8 @@ mk/park_store.mk
 # Per-matrix MLX affine formats and their kernel table.
 src/affine_format.c
 src/affine_format.h
+src/affine_load.c
+src/affine_load.h
 tests/affine_format_test.c
 mk/affine.mk
 # Muse Glimmer 1.5: config parser, graph builder, memory plan, chat and tests.
@@ -218,6 +248,7 @@ tests/jinja_test.py
 tests/jinja_cases.json
 tests/chat_cli.c
 tests/chat_template_test.py
+tests/decoder_chat_test.py
 # LFM3: config reader, graph builder, memory plan and chat.
 src/affine_quantize.c
 src/affine_quantize.h
@@ -228,6 +259,7 @@ src/lfm3_graph.h
 src/lfm3_draft.c
 src/lfm3_draft.h
 src/plan_lfm3.c
+src/chat_decoder.c
 src/chat_lfm3.c
 tests/lfm3_config_test.c
 mk/lfm3.mk
@@ -251,6 +283,7 @@ src/nemotron_h_park.c
 src/nemotron_h_park.h
 src/qwen35_park.c
 src/qwen35_park.h
+mk/qwen35_formats.mk
 mk/qwen35_park.mk
 src/target_sampling.c
 src/decode_loop.c
@@ -279,8 +312,10 @@ tests/parking_pages_test.c
 tests/inkling2_config_test.c
 tests/inkling2_park_test.c
 tests/gemma4_config_test.c
+tests/gemma4_ops_test.c
 tests/gemma4_park_test.c
 tests/nemotron_h_park_test.c
+tests/qwen35_formats_test.c
 tests/qwen35_park_test.c
 tests/http_body_test.c
 tests/qwen4_sampler_test.c
@@ -299,13 +334,16 @@ src/gguf.h
 tests/gguf_test.c
 mk/gguf.mk
 # Pure-C23 dense GQA (qwen3/llama) config and safetensors manifest validator.
-src/dense_gqa.h
-src/dense_gqa_config.c
-src/dense_gqa_graph.h
-src/dense_gqa_graph.c
-tests/dense_gqa_config_test.c
-tests/dense_gqa_graph_test.c
-mk/dense_gqa.mk
+mk/decoder.mk
+src/decoder_config.h
+src/decoder_config.c
+src/decoder_graph.h
+src/decoder_graph.c
+src/plan_decoder.c
+src/decoder.metal
+src/decoder_attention.metal
+tests/decoder_config_test.c
+tests/decoder_graph_test.c
 src/park_shed.h
 src/server_memory.c
 src/server_memory.h
@@ -416,3 +454,13 @@ tests/server_stub_engine.c
 tests/server_stub_engine.h
 tests/apple_headers/libproc.h
 tests/apple_headers/mach/mach.h
+src/decoder.c
+src/engine.c
+src/gemma4.c
+src/inkling2.c
+src/lfm3.c
+src/nemochonk.c
+src/nemotron_h.c
+src/qwen35.c
+src/gemma4_moe.h
+src/inkling2.h

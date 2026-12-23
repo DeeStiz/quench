@@ -42,6 +42,8 @@ typedef struct {
 } qt_hf_merge;
 
 struct qt_tokenizer {
+  char *directory;
+  qt_extra chat;
   int format;        // QT_FORMAT_* (qd_arch of the chat family)
   uint32_t quirks;   // QD_TOK_* of that family, set with format
   int ignore_merges; // use an existing whole-piece token before BPE
@@ -97,6 +99,8 @@ int qt_gemma_bpe(const qt_tokenizer *t, const uint8_t *p, size_t len,
 
 // Defined in tokenizer_tekken.c
 int qt_load_tekken(qt_tokenizer *t, const char *path, char *error, size_t size);
+// tokenizer.json written from a tekken.json.
+int qt_load_tekken_hf(qt_tokenizer *t, const char *path, char *error, size_t size);
 size_t qt_piece_end_tekken(qt_text t, size_t i);
 
 #endif

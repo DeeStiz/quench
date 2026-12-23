@@ -782,6 +782,13 @@ static int run_request(mg15_engine *e, const qd_engine_request *q,
     } else {
       tok = tokens[cursor];
     }
+    tok = qs_hold(q->constraint, tok, logits + (size_t)cursor * vocab, vocab,
+                  sampling ? e->sampler : NULL);
+    if (q->constraint && tok >= vocab) {
+      if (single_pre_ready)
+        stage_discard_slot(single_pre_slot);
+      return EFAIL(e, "no ID may come next");
+    }
     if (first_id_s < 0.0)
       first_id_s = now() - t0;
     int stop = q->emit && q->emit(q->context, &tok, 1u);

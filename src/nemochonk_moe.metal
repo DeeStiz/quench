@@ -11,6 +11,11 @@
 // table of NCM_RECORD words per expert: bits, up code word, up scale index,
 // down code word, down scale index. A weight is fma(code, scale, bias).
 //
+// The *_mxfp4 kernels read the experts of oQ4e files instead: one tensor per
+// layer and matrix, codes [experts, rows, cols / 8] of eight E2M1 values a word
+// and one exponent byte per 32 columns. A weight is value * 2^(byte - 127),
+// exact in BF16.
+//
 // The prefill matrix kernel's tiling follows affine_staged in src/staged.metal,
 // itself after qmm_t_nax_staged_impl in MLX 0.32.5
 // (mlx/backend/metal/kernels/quantized_nax.h, Copyright © 2023-2024 Apple
@@ -57,6 +62,12 @@ template <uint BITS> static inline uint ncm_code(thread const uint *raw, uint i)
     v |= raw[word + 1] << (32 - shift);
   return v & ((1u << BITS) - 1u);
 }
+
+// E2M1 values by code, and the scale of an exponent byte. Byte 0 stands for
+// 2^-127, which the GPU flushes to zero. Weights that small do not matter.
+constant float NCM_E2M1[16] = {0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+                               -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
+static inline float ncm_exponent(uchar b) { return as_type<float>(uint(b) << 23); }
 
 // ---- Residual-stream reader and RMSNorm --------------------------------------
 // v = sum_s sigmoid(logit[s]) * x[row, s] over S streams (x [rows, S, n]), or
@@ -147,6 +158,41 @@ kernel void ncm_router_logits(device const B *x, device const uint *w,
       float v = simd_sum(acc[j][r]);
       if (!lane)
         out[ulong(row0 + r) * E + e0 + j] = v;
+    }
+}
+
+// The same product for a BF16 W [E, K]. p: K (% 256), E (% 8), rows. Same grid.
+kernel void ncm_router_logits_bf16(device const B *x, device const B *w,
+                                   device float *out, NCM_P, NCM_GROUP, NCM_SG,
+                                   NCM_LANE) {
+  uint K = p[0], E = p[1], M = p[2];
+  uint e0 = g.x * 8u + sg * 2u, row0 = g.y * 8u;
+  uint rows = min(8u, M - row0);
+  float4 acc[2][8];
+  for (uint j = 0; j < 2; ++j)
+    for (uint r = 0; r < 8; ++r)
+      acc[j][r] = 0.0f;
+  for (uint k = lane * 8u; k < K; k += 256u) {
+    float4 lo[2], hi[2];
+    for (uint j = 0; j < 2; ++j) {
+      device const B *wr = w + ulong(e0 + j) * K + k;
+      lo[j] = float4(*(device const B4 *)wr);
+      hi[j] = float4(*(device const B4 *)(wr + 4));
+    }
+    for (uint r = 0; r < rows; ++r) {
+      device const B *xr = x + ulong(row0 + r) * K + k;
+      float4 x0 = float4(*(device const B4 *)xr);
+      float4 x1 = float4(*(device const B4 *)(xr + 4));
+      for (uint j = 0; j < 2; ++j)
+        acc[j][r] = fma(hi[j], x1, fma(lo[j], x0, acc[j][r]));
+    }
+  }
+  for (uint r = 0; r < rows; ++r)
+    for (uint j = 0; j < 2; ++j) {
+      float4 v = acc[j][r];
+      float sum = simd_sum((v.x + v.y) + (v.z + v.w));
+      if (!lane)
+        out[ulong(row0 + r) * E + e0 + j] = sum;
     }
 }
 
@@ -305,6 +351,73 @@ kernel void ncm_expert_down(device const float *mid, device const uint *ids,
     y[ulong(slot) * L + o] = v;
 }
 
+// The same two for MXFP4 experts. Each thread takes runs of 32 codes, four
+// words under one exponent.
+static inline float ncm_mxfp4_run(device const uint *w, float scale, float4 x0,
+                                  float4 x1, float4 x2, float4 x3, float4 x4,
+                                  float4 x5, float4 x6, float4 x7) {
+#define NCM_Q4(word, s)                                                        \
+  float4(NCM_E2M1[(word >> (s)) & 15u], NCM_E2M1[(word >> ((s) + 4)) & 15u],   \
+         NCM_E2M1[(word >> ((s) + 8)) & 15u], NCM_E2M1[(word >> ((s) + 12)) & 15u])
+  uint a = w[0], b = w[1], c = w[2], d = w[3];
+  float4 v = NCM_Q4(a, 0) * x0;
+  v = fma(NCM_Q4(a, 16), x1, v);
+  v = fma(NCM_Q4(b, 0), x2, v);
+  v = fma(NCM_Q4(b, 16), x3, v);
+  v = fma(NCM_Q4(c, 0), x4, v);
+  v = fma(NCM_Q4(c, 16), x5, v);
+  v = fma(NCM_Q4(d, 0), x6, v);
+  v = fma(NCM_Q4(d, 16), x7, v);
+#undef NCM_Q4
+  return scale * ((v.x + v.y) + (v.z + v.w));
+}
+
+kernel void ncm_expert_up_mxfp4(device const B *x, device const uint *ids,
+                                device const uint *codes, device const uchar *scales,
+                                device float *mid, NCM_P, NCM_GROUP, NCM_SG,
+                                NCM_LANE) {
+  uint K = p[0], L = p[2], H = p[3];
+  float clamp_c = as_type<float>(p[1]);
+  uint slot = g.y, o = g.x * 16u + sg * 4u + lane / 8u, part = lane % 8u;
+  ulong row = (ulong(ids[slot]) * H + o) * (L / 32u);
+  device const uint *w = codes + row * 4u;
+  device const uchar *s = scales + row;
+  device const B4 *xr = (device const B4 *)(x + ulong(slot / K) * L);
+  float acc = 0.0f;
+  for (uint c = part; c < L / 32u; c += 8u) {
+    device const B4 *v = xr + c * 8u;
+    acc += ncm_mxfp4_run(w + c * 4u, ncm_exponent(s[c]), float4(v[0]), float4(v[1]),
+                         float4(v[2]), float4(v[3]), float4(v[4]), float4(v[5]),
+                         float4(v[6]), float4(v[7]));
+  }
+  acc += simd_shuffle_xor(acc, 1);
+  acc += simd_shuffle_xor(acc, 2);
+  acc += simd_shuffle_xor(acc, 4);
+  if (!part)
+    mid[ulong(slot) * H + o] = ncm_clamped_relu2(acc, clamp_c);
+}
+
+kernel void ncm_expert_down_mxfp4(device const float *mid, device const uint *ids,
+                                  device const uint *codes, device const uchar *scales,
+                                  device float *y, NCM_P, NCM_GROUP, NCM_SG,
+                                  NCM_LANE) {
+  uint L = p[0], H = p[1];
+  uint slot = g.y, o = g.x * 4u + sg;
+  ulong row = (ulong(ids[slot]) * L + o) * (H / 32u);
+  device const uint *w = codes + row * 4u;
+  device const uchar *s = scales + row;
+  device const float4 *m = (device const float4 *)(mid + ulong(slot) * H);
+  float acc = 0.0f;
+  for (uint c = lane; c < H / 32u; c += 32u) {
+    device const float4 *v = m + c * 8u;
+    acc += ncm_mxfp4_run(w + c * 4u, ncm_exponent(s[c]), v[0], v[1], v[2], v[3], v[4],
+                         v[5], v[6], v[7]);
+  }
+  acc = simd_sum(acc);
+  if (!lane)
+    y[ulong(slot) * L + o] = acc;
+}
+
 // ---- Weighted combine and the latent RMSNorm -------------------------------------
 // acc = sum_k wts[slot] * y[at(slot)], slot = row * K + k, at = pos[slot]
 // (grouped) or slot; out[row] = bf16(rmsnorm(acc) * w). y F32.
@@ -451,41 +564,74 @@ static inline void ncm_mac(thread F8 &c0, thread F8 &c1, B8 a, B8 b0, B8 b1) {
   }
 }
 
-// x [rows, k] BF16 (rows of the run from row on, limit of them valid in
-// 16-row tiles); W rows col..col+63 of an [n, k] matrix of BITS-bit codes at
-// word code_off, scales at sb_off and biases n * k / 128 after them.
-template <uint BITS>
-static inline void ncm_mm_accumulate(device const B *x, device const uint *codes,
-                                     device const ushort *sb, uint code_off,
-                                     uint sb_off, uint k, uint n, uint row,
-                                     uint col, uint limit,
-                                     threadgroup B *weights, uint sg, uint lane,
-                                     thread F8 (&acc)[4]) {
-  // Each thread decodes 32 values of one output channel: BITS words (32
-  // codes of BITS bits fill exactly BITS words, and every row starts on a
-  // word), one scale and one bias.
-  uint index = sg * 32 + lane, channel = index >> 1, shift = (index & 1) * 32;
-  uint groups = k / NCM_QGROUP;
-  device const uint *wrow = codes + code_off + (col + channel) * (k * BITS / 32);
-  device const ushort *srow = sb + sb_off + (col + channel) * groups;
-  device const ushort *brow = srow + n * groups;
+// One output channel's weights, fetched and decoded 32 at a time. Rows start
+// on a word and 32 codes fill whole words.
+template <uint BITS> struct ncm_packed_row {
+  device const uint *codes;
+  device const ushort *scales, *biases;
   uint raw[BITS];
   float scale, bias;
-#define FETCH(first)                                                           \
-  {                                                                            \
-    device const uint *word = wrow + ((first) + shift) / 32 * BITS;            \
-    _Pragma("clang loop unroll(full)")                                         \
-    for (uint i = 0; i < BITS; i++)                                            \
-      raw[i] = word[i];                                                        \
-    scale = ncm_bf(srow[((first) + shift) / NCM_QGROUP]);                      \
-    bias = ncm_bf(brow[((first) + shift) / NCM_QGROUP]);                       \
+  // Row o of an [n, k] matrix with codes at word code_off, scales at sb_off
+  // and biases n * k / 128 after them.
+  ncm_packed_row(device const uint *c, device const ushort *sb, uint code_off,
+                 uint sb_off, uint k, uint n, uint o) {
+    uint groups = k / NCM_QGROUP;
+    codes = c + code_off + o * (k * BITS / 32);
+    scales = sb + sb_off + o * groups;
+    biases = scales + n * groups;
   }
+  void fetch(uint first) {
+    device const uint *word = codes + first / 32 * BITS;
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < BITS; i++)
+      raw[i] = word[i];
+    scale = ncm_bf(scales[first / NCM_QGROUP]);
+    bias = ncm_bf(biases[first / NCM_QGROUP]);
+  }
+  B value(uint i) const thread {
+    return B(fma(float(ncm_code<BITS>(raw, i)), scale, bias));
+  }
+};
+
+struct ncm_mxfp4_row {
+  device const uint *codes;
+  device const uchar *scales;
+  uint raw[4];
+  float scale;
+  // Row o of expert e's [n, k] matrix.
+  ncm_mxfp4_row(device const uint *c, device const uchar *s, uint e, uint k,
+                uint n, uint o) {
+    ulong at = (ulong(e) * n + o) * (k / 32);
+    codes = c + at * 4;
+    scales = s + at;
+  }
+  void fetch(uint first) {
+    device const uint *word = codes + first / 32 * 4;
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 4; i++)
+      raw[i] = word[i];
+    scale = ncm_exponent(scales[first / 32]);
+  }
+  B value(uint i) const thread {
+    return B(NCM_E2M1[(raw[i / 8] >> (4 * (i % 8))) & 15u] * scale);
+  }
+};
+
+// x [rows, k] BF16 (rows of the run from row on, limit of them valid in
+// 16-row tiles) times 64 rows of W, each thread decoding half of the channel
+// source points at.
+template <typename Row>
+static inline void ncm_mm_accumulate(device const B *x, thread Row &source, uint k,
+                                     uint row, uint limit, threadgroup B *weights,
+                                     uint sg, uint lane, thread F8 (&acc)[4]) {
+  uint index = sg * 32 + lane, channel = index >> 1, shift = (index & 1) * 32;
+#define FETCH(first) source.fetch((first) + shift);
 #define STORE(tile)                                                            \
   {                                                                            \
     B v[32];                                                                   \
     _Pragma("clang loop unroll(full)")                                         \
     for (uint i = 0; i < 32; i++)                                              \
-      v[i] = B(fma(float(ncm_code<BITS>(raw, i)), scale, bias));               \
+      v[i] = source.value(i);                                                  \
     threadgroup B *dst = weights + (tile) * NCM_TILE + channel * NCM_STRIDE + shift; \
     _Pragma("clang loop unroll(full)")                                         \
     for (uint i = 0; i < 32; i += 8)                                           \
@@ -564,6 +710,27 @@ static inline void ncm_mm_accumulate(device const B *x, device const uint *codes
 #undef STORE
 }
 
+// The run's rows of the product, from acc.
+static inline void ncm_mm_store(device void *out, thread const F8 (&acc)[4], uint n,
+                                uint row, uint col, uint down, float clamp_c,
+                                uint sg, uint lane) {
+  uint2 at = ncm_fragment(lane);
+  ulong base = ulong(row + sg * 16 + at.y) * n + col + at.x;
+#pragma clang loop unroll(full)
+  for (uint j = 0; j < 4; j++)
+#pragma clang loop unroll(full)
+    for (uint h = 0; h < 2; h++)
+#pragma clang loop unroll(full)
+      for (uint c = 0; c < 4; c++) {
+        ulong index = base + h * 8 * ulong(n) + j * 16 + c;
+        float v = acc[j][h * 4 + c];
+        if (down)
+          ((device float *)out)[index] = v;
+        else
+          ((device B *)out)[index] = B(ncm_clamped_relu2(v, clamp_c));
+      }
+}
+
 // out = x . W_e^T over run g.y's rows, W_e the run's expert's up (down = 0:
 // act(...) to BF16) or down matrix (down = 1: F32). x and out hold packed rows.
 // p: k (% 128), n (% 64), down, clamp bits. Grid (n / 64, run bound), width 128.
@@ -580,31 +747,43 @@ kernel void ncm_expert_mm(device const B *x, device const uint *runs,
   uint row = (run & 0xffffffu) * NCM_TILE_ROWS, limit = (run >> 24) * NCM_TILE_ROWS;
   uint col = g.x * 64u;
   uint code_off = rec[down ? 3 : 1], sb_off = rec[down ? 4 : 2];
+  uint channel = col + sg * 16 + lane / 2;
   threadgroup B weights[2 * NCM_TILE];
   F8 acc[4];
+#define PACKED(BITS)                                                           \
+  case BITS: {                                                                 \
+    ncm_packed_row<BITS> source(codes, sb, code_off, sb_off, k, n, channel);   \
+    ncm_mm_accumulate(x, source, k, row, limit, weights, sg, lane, acc);       \
+    break;                                                                     \
+  }
   switch (rec[0]) {
-  case 2: ncm_mm_accumulate<2>(x, codes, sb, code_off, sb_off, k, n, row, col, limit, weights, sg, lane, acc); break;
-  case 3: ncm_mm_accumulate<3>(x, codes, sb, code_off, sb_off, k, n, row, col, limit, weights, sg, lane, acc); break;
-  case 4: ncm_mm_accumulate<4>(x, codes, sb, code_off, sb_off, k, n, row, col, limit, weights, sg, lane, acc); break;
+    PACKED(2)
+    PACKED(3)
+    PACKED(4)
   default: return;
   }
-  if (sg * 16 >= limit)
+#undef PACKED
+  if (sg * 16 < limit)
+    ncm_mm_store(out, acc, n, row, col, down, clamp_c, sg, lane);
+}
+
+// The same over MXFP4 experts [E, n, k].
+kernel void ncm_expert_mm_mxfp4(device const B *x, device const uint *runs,
+                                device const uint *codes, device const uchar *scales,
+                                device void *out, NCM_P, NCM_GROUP, NCM_SG,
+                                NCM_LANE) {
+  uint k = p[0], n = p[1], down = p[2];
+  if (g.y >= runs[0])
     return;
-  uint2 at = ncm_fragment(lane);
-  ulong base = ulong(row + sg * 16 + at.y) * n + col + at.x;
-#pragma clang loop unroll(full)
-  for (uint j = 0; j < 4; j++)
-#pragma clang loop unroll(full)
-    for (uint h = 0; h < 2; h++)
-#pragma clang loop unroll(full)
-      for (uint c = 0; c < 4; c++) {
-        ulong index = base + h * 8 * ulong(n) + j * 16 + c;
-        float v = acc[j][h * 4 + c];
-        if (down)
-          ((device float *)out)[index] = v;
-        else
-          ((device B *)out)[index] = B(ncm_clamped_relu2(v, clamp_c));
-      }
+  uint run = runs[1u + 2u * g.y], expert = runs[2u + 2u * g.y];
+  uint row = (run & 0xffffffu) * NCM_TILE_ROWS, limit = (run >> 24) * NCM_TILE_ROWS;
+  uint col = g.x * 64u;
+  threadgroup B weights[2 * NCM_TILE];
+  F8 acc[4];
+  ncm_mxfp4_row source(codes, scales, expert, k, n, col + sg * 16 + lane / 2);
+  ncm_mm_accumulate(x, source, k, row, limit, weights, sg, lane, acc);
+  if (sg * 16 < limit)
+    ncm_mm_store(out, acc, n, row, col, down, as_type<float>(p[3]), sg, lane);
 }
 
 // ---- Elementwise -----------------------------------------------------------------

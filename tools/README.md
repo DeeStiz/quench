@@ -5,6 +5,7 @@ Helper scripts, benchmarks, converters, and offline study harnesses. None of the
 ## Benchmarks & Profiling (require exclusive GPU window via `quench-build benchmark --consumers-paused`)
 - `bench_engine.py`, `bench_fairness.py` — End-to-end generation & fair A/B comparison harnesses against oMLX/MLX.
 - `coding_bench.py` — Four fixed coding requests on the chat models of a running server.
+- `mlx_lm_compare.py` — First-token time, plain and copied-draft decoding and Metal memory of one or more MLX files, against mlx-lm and other Quench builds.
 - `bench_kernels.py`, `bench_layers.py`, `bench_matvec.py`, `bench_stages.py`, `bench_prefill_chunks.py` — Microbenchmarks for individual Metal kernels, transformer layers, matvecs, and prefill chunk sizes.
 - `bench_prefill.py` — First-token time of long prompts with two `--prefill` choices, in alternating fresh processes (`make bench-prefill-test`).
 - `glimmer_replay.py`, `logit_score.py` — A recorded OpenCode session through the engine, and what a precision change did to its scores (`make logit-score-test`).
@@ -17,6 +18,7 @@ Helper scripts, benchmarks, converters, and offline study harnesses. None of the
 - `check_accuracy.py`, `pin_check.py`, `capture_inputs.py` — Reference output comparison and revision pinning (`make accuracy-test`).
 - `native_generate.py` — Historical Python oracle driver for Qwen4 (`tests/reference/`).
 - `nemochonk_convert.py`, `nemochonk_alloc_*.json`, `nemochonk_chat_calibration.json` — Mistral 5 NemoChonk checkpoint quantizer/converter (`make nemochonk-convert-test`).
+- `nemochonk_mlx_cut.py` — writes NemoChonk's first blocks in the oQ4e MLX layout and compares the engine with the FP32 oracle on them ([checks](../docs/nemochonk.md#checks-of-the-mlx-layout)).
 - `nemochonk_reference.py`, `nemochonk_*_fixture.py`, `nemochonk_quant_study.py`, `nemochonk_expert_layout.{m,metal,py,sh}`, `nemochonk_tap_bisect.py` — NemoChonk PyTorch reference oracle, block fixture generators, and quantization/layout studies (`mk/nemochonk_*.mk`).
 
 ## Non-LLM Media & Voice Packers
