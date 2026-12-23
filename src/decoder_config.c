@@ -271,8 +271,10 @@ static int check_matrix(checker *k, const char *stem, const char *name, uint32_t
             b->columns != s->columns))
     return fail(k->error, k->size, "%s: scales and biases must be two [%u, %u] of one type",
                 t->name, n, K / format.group);
-  k->steps &= t->offset % 8u == 0 && (!format.bits || ((format.bits == 4 || format.bits == 8) &&
-                                                      format.table == QD_TYPE_BF16));
+  k->steps &= t->offset % 8u == 0;
+  if (s)
+    k->steps &= (format.bits == 4 || format.bits == 8) && format.table == QD_TYPE_BF16 &&
+                s->offset % 2u == 0 && b->offset % 2u == 0;
   k->last = format;
   return 0;
 }
