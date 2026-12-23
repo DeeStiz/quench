@@ -574,6 +574,8 @@ No choice that FP32 makes by more than 0.5 was lost.
 
 On the four chat prompts above the same figure is 0.00045. The run did not keep its scores, so it does not say which kernels are nearer to FP32 on this text. Copied drafts gave the plain reply on both prompts that repeat themselves.
 
+**The rule for these three cases, written before their scores exist.** `tests/affine_oracle.py raw` would score them again and keep the scores. The run must first reproduce the KL figures in the table. Each case must then keep the four FP32 limits by itself, over its 63 positions. At the position at 2.23 the decode kernels' KL to FP32 may be at most 1.25 times the larger of the row kernels' and mlx-lm's. Passing would not undo the missed limit above.
+
 **Speed.** The [4,096-token rename prompt](../benchmarks/gemma4-decode-2026-12-22.csv), 256 greedy tokens without copied drafts, medians of three alternating fresh processes. Every run wrote mlx-lm's 256 IDs. The Mac had 8.7 GB in swap, unchanged during the runs:
 
 | Engine | Tokens/s | Range |

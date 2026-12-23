@@ -7,6 +7,10 @@
   python tests/affine_oracle.py judge MLX.npz QUENCH.npz TRUTH.npz
   python tests/affine_oracle.py decode MODEL MLX.npz build DECODE.npz
   python tests/affine_oracle.py judge-decode MLX.npz DECODE.npz TRUTH.npz
+  python tests/affine_oracle.py raw MODEL IDS.json build DIR
+  python tests/affine_oracle.py raw-mlx MODEL DIR
+  python tests/affine_oracle.py raw-truth MODEL DIR
+  python tests/affine_oracle.py judge-raw DIR
 
 widen copies a 4-bit file into a layout of LAYOUTS with the same weights: code c
 of scale s becomes code c << n of scale s / 2^n, which is the same number. One
@@ -36,7 +40,17 @@ Over all of them the decode kernels must keep
 It prints mlx-lm's distance too, for comparison only. STEPS=N in the environment
 of every command changes how many IDs of a reply are scored.
 
-mlx, quench and decode use the GPU: run them in an exclusive window.
+raw, raw-mlx, raw-truth and judge-raw look at the three cases that missed the
+limits of tests/qwen35_decode_accuracy.py: documentation as raw text, where the
+row kernels' own 64 greedy IDs are the reply. IDS.json holds the prompts. Each
+case is saved to DIR as soon as it is scored. First the scores must reproduce
+the KL between the two sets of kernels that the first run printed (RAW). Then
+every case must keep the four limits above by itself, over its 63 positions,
+and at the position with a KL of 2.23 between them (3,000 prompt IDs) the decode
+kernels' KL to FP32 must be at most NEAR times the larger of the row kernels'
+and mlx-lm's. The same figures are printed for the other two cases.
+
+mlx, quench, decode, raw and raw-mlx use the GPU: run them in an exclusive window.
 """
 import json
 import os
@@ -54,6 +68,11 @@ from lfm3_oracle import distance  # noqa: E402
 from muse_glimmer_oracle import CAPACITY, CHUNKS, FAR, STEPS, cases, mlx, session  # noqa: E402
 
 NEAR = 1.25  # as muse_glimmer_oracle.py allows its wide draft blocks
+# Prompt IDs: mean and largest KL(row kernels || decode kernels), first run.
+RAW = {27: (0.00832217299307186, 0.2114560105462294),
+       600: (0.01974364927620489, 0.2992148374903294),
+       3000: (0.07397592349967662, 2.2300887872388855)}
+RAW_STEPS = 64
 COPIES = {"copy_gram": 8}  # with up to seven drafts, as the server makes them
 
 
@@ -321,39 +340,116 @@ def decode(model, saved, build, out):
     np.savez(out, **result)
 
 
-def judge_decode(saved, ours, exact):
-    saved, ours, exact = np.load(saved), np.load(ours), np.load(exact)
-    kls, tops = ({route: [] for route in ("mlx", "rows", "decode")} for _ in range(2))
-    clear, where = [], []
-    for i, _, _ in cases(saved):
-        f32 = exact[f"f32{i}"]
-        got = {route: bf16(ours[f"{route}{i}"].tobytes()).reshape(STEPS, -1)
-               for route in ("rows", "decode")} | {"mlx": saved[f"mlx{i}"]}
-        assert (got["rows"][0] == got["decode"][0]).all(), f"case {i}: the prompts were read differently"
-        order = np.partition(f32[1:], -2, -1)
-        clear.append(order[:, -1] - order[:, -2] > 0.5)
-        where += [f"case {i} ID {j}" for j in range(1, STEPS)]
-        for route, scores in got.items():
-            kls[route].append(distance(f32[1:], scores[1:])[0])
-            tops[route].append(scores[1:].argmax(-1) == f32[1:].argmax(-1))
-    clear, routes = np.concatenate(clear), {}
-    for route in kls:
-        kl, same = routes[route] = np.concatenate(kls[route]), np.concatenate(tops[route])
-        print(f"{route}, {len(kl)} positions: mean KL to FP32 {kl.mean():.5f} "
-              f"({', '.join(f'{x.mean():.5f}' for x in kls[route])}), "
+def limits(f32, rows, decode, mlx, name):
+    """The rule of judge-decode over the given positions, and each KL to FP32."""
+    order = np.partition(f32, -2, -1)
+    clear = order[:, -1] - order[:, -2] > 0.5
+    routes = {}
+    for route, scores in (("mlx", mlx), ("rows", rows), ("decode", decode)):
+        kl, same = routes[route] = (distance(f32, scores)[0], scores.argmax(-1) == f32.argmax(-1))
+        print(f"{name}{route}, {len(kl)} positions: mean KL to FP32 {kl.mean():.5f}, "
               f"{(kl > FAR).sum()} above {FAR}, FP32's top ID at {same.sum()}")
     (kl0, same0), (kl, same) = routes["rows"], routes["decode"]
     lost = clear & same0 & ~same
     ok = (kl.mean() <= NEAR * kl0.mean() and (kl > FAR).sum() <= (kl0 > FAR).sum() + 2 and
           same.sum() >= same0.sum() - 2 and not lost.any())
-    print(f"{kl.mean() / kl0.mean():.2f} times the row kernels' mean, {lost.sum()} clear choices "
-          f"lost: {'ok' if ok else 'FAILED'}")
+    print(f"{name}{kl.mean() / kl0.mean():.2f} times the row kernels' mean, {lost.sum()} clear "
+          f"choices lost: {'ok' if ok else 'FAILED'}")
+    return ok, {route: kl for route, (kl, _) in routes.items()}
+
+
+def judge_decode(saved, ours, exact):
+    saved, ours, exact = np.load(saved), np.load(ours), np.load(exact)
+    parts, where = [], []
+    for i, _, _ in cases(saved):
+        rows, decode = (bf16(ours[f"{route}{i}"].tobytes()).reshape(STEPS, -1)
+                        for route in ("rows", "decode"))
+        assert (rows[0] == decode[0]).all(), f"case {i}: the prompts were read differently"
+        parts.append([x[1:] for x in (exact[f"f32{i}"], rows, decode, saved[f"mlx{i}"])])
+        where += [f"case {i} ID {j}" for j in range(1, STEPS)]
+    ok, kls = limits(*map(np.concatenate, zip(*parts)), "")
+    kl0, kl = kls["rows"], kls["decode"]
     change = np.argsort(kl - kl0)
     for name, picks in (("further", change[:-6:-1]), ("closer", change[:5])):
         print(f"  {name}: " + ", ".join(f"{where[p]} {kl0[p]:.4f} to {kl[p]:.4f}" for p in picks))
     sys.exit(not ok)
 
 
+def raw(model, prompts, build, out):
+    from qwen35_prefill_accuracy import drive
+    prompts, out = json.loads(Path(prompts).read_text()), Path(out)
+    assert [len(ids) for ids in prompts] == list(RAW) and str(build) == "build"
+    out.mkdir(parents=True, exist_ok=True)
+    for ids in prompts:
+        n, made, scores = len(ids), None, {}
+        with tempfile.TemporaryDirectory(dir=out) as tmp:
+            for route in ("rows", "decode"):
+                command = {"ids": ids, "max_tokens": RAW_STEPS, "dump": f"{tmp}/{route}"}
+                reply, = drive(model, {"QUENCH_GEMMA4_DECODE": route},
+                               [command | ({"force": made} if made else {})],
+                               max(RAW) + RAW_STEPS + 8)
+                made = made or reply["out"]
+                scores[route] = np.fromfile(f"{tmp}/{route}.logits", np.uint16).reshape(RAW_STEPS, -1)
+        np.savez(out / f"quench{n}.npz", ids=np.array(ids), made=np.array(made), **scores)
+        print(f"{n} prompt IDs: saved", flush=True)
+
+
+def raw_mlx(model, out):
+    import mlx.core as mx
+    from mlx_lm.models.cache import make_prompt_cache
+    from mlx_lm.utils import load_model
+    net, _ = load_model(Path(model))
+    for n in RAW:
+        case = np.load(Path(out) / f"quench{n}.npz")
+        ids, made = case["ids"].tolist(), case["made"].tolist()
+        cache, kept = make_prompt_cache(net), []
+        if n > 1:
+            net(mx.array(ids[:-1])[None], cache=cache)
+            mx.eval([c.state for c in cache])
+        for token in [ids[-1], *made[:-1]]:  # one ID a step, as it decodes
+            kept.append(np.array(net(mx.array([[token]]), cache=cache)[0, -1].astype(mx.float32)))
+        np.savez(Path(out) / f"mlx{n}.npz", mlx=np.stack(kept))
+        print(f"{n} prompt IDs: saved", flush=True)
+
+
+def raw_truth(model, out):
+    out, joined = Path(out), {}
+    for i, n in enumerate(RAW):
+        case = np.load(out / f"quench{n}.npz")
+        joined |= {f"ids{i}": case["ids"], f"made{i}": case["made"]}
+    np.savez(out / "cases.npz", **joined)
+    assert STEPS == RAW_STEPS, f"set STEPS={RAW_STEPS}"
+    truth(model, out / "cases.npz", out / "truth.npz")
+
+
+def judge_raw(out):
+    from qwen35_prefill_accuracy import log_softmax
+    out, failed = Path(out), False
+    exact = np.load(out / "truth.npz")
+    for i, (n, (mean, largest)) in enumerate(RAW.items()):
+        case, f32 = np.load(out / f"quench{n}.npz"), exact[f"f32{i}"]
+        rows, decode = (bf16(case[route].tobytes()).reshape(RAW_STEPS, -1)
+                        for route in ("rows", "decode"))
+        assert len(f32) == RAW_STEPS and (rows[0] == decode[0]).all()
+        lr, ld = (log_softmax(x.astype(np.float64)) for x in (rows, decode))
+        between = (np.exp(lr) * (lr - ld)).sum(-1)
+        again = np.allclose([between[1:].mean(), between.max()], [mean, largest], rtol=1e-6)
+        print(f"{n}: KL between the kernels {between[1:].mean():.5f}, largest {between.max():.4f}: "
+              f"{'as in the first run' if again else 'FAILED to reproduce the first run'}")
+        mlx = np.load(out / f"mlx{n}.npz")["mlx"]
+        ok, kls = limits(f32[1:], rows[1:], decode[1:], mlx[1:], f"{n}: ")
+        at = between[1:].argmax()
+        ours, others = kls["decode"][at], max(kls["rows"][at], kls["mlx"][at])
+        judged = n == 3000  # the position at 2.23
+        near = not judged or ours <= NEAR * others
+        print(f"{n}: at ID {at + 1}, where the kernels differ most, KL to FP32 is {ours:.4f}, "
+              f"rows {kls['rows'][at]:.4f}, mlx-lm {kls['mlx'][at]:.4f}: "
+              f"{('ok' if near else 'FAILED') if judged else 'not judged'}")
+        failed |= not (again and ok and near)
+    sys.exit(failed)
+
+
 if __name__ == "__main__":
     {"widen": widen, "mlx": mlx, "quench": quench, "truth": truth, "judge": judge,
-     "decode": decode, "judge-decode": judge_decode}[sys.argv[1]](*sys.argv[2:])
+     "decode": decode, "judge-decode": judge_decode, "raw": raw, "raw-mlx": raw_mlx,
+     "raw-truth": raw_truth, "judge-raw": judge_raw}[sys.argv[1]](*sys.argv[2:])
