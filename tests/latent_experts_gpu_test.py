@@ -12,8 +12,15 @@ tie, so in any precision a few rows take another expert.) Replies with copied
 drafts must equal the plain ones up to a near tie: a block that crosses 128, 256,
 ... positions splits the cached rows into other parts than a single row does, and
 so rounds differently. Where a reply leaves the plain one, both choices must be
-within TIE of float32's best, in standard deviations of its logits. run it inside
-the GPU guard.
+within TIE of float32's best, in standard deviations of its logits. With experts
+that is too strict for single IDs: rounding can send a row to another expert, and
+mlx-lm's own BF16 replies to such prompts have up to 13 of 200 IDs further off than
+TIE, by as much as 1.3. There at most FAR of a reply's IDs may be. Experts keep no
+state, so the model without them, "attention", is the one that shows a wrong
+cached row. run saves the replies as replies.json beside each model. A prompt so
+long that keys and values no longer fit for all heads at once must give the same
+logits in chunks that compute them and in short ones that don't, up to SAME. run
+it inside the GPU guard.
 """
 import json
 from pathlib import Path
@@ -24,7 +31,9 @@ import numpy as np
 
 STEPS, VOCAB, CHUNK, LIMIT = 6, 1024, 256, 3.0
 TIE = 0.05  # the engine's own error is about 0.01, and the largest of 1,024 IDs is some four times that
-PROMPTS = (1, 2, 15, 16, 17, 255, 700)
+FAR = 0.1
+PROMPTS = (1, 2, 15, 16, 17, 191, 192, 255, 700)
+LONG, SAME = 18000, 0.03  # rows, and the error between two roundings of one prompt
 # Sizes that the 30B model has not: heads, a query bottleneck and experts of
 # other widths, and two shared experts.
 SHAPES = {
@@ -39,7 +48,7 @@ BASE = {
     "num_attention_heads": 4, "num_key_value_heads": 4, "n_shared_experts": 1, "n_routed_experts": 16,
     "routed_scaling_factor": 1.8, "kv_lora_rank": 512, "q_lora_rank": 128, "qk_rope_head_dim": 64,
     "qk_nope_head_dim": 192, "v_head_dim": 256, "topk_method": "noaux_tc", "norm_topk_prob": True, "n_group": 1,
-    "topk_group": 1, "num_experts_per_tok": 4, "first_k_dense_replace": 1, "max_position_embeddings": 8192,
+    "topk_group": 1, "num_experts_per_tok": 4, "first_k_dense_replace": 1, "max_position_embeddings": 32768,
     "rms_norm_eps": 1e-5, "rope_theta": 1e6, "attention_bias": False, "tie_word_embeddings": False,
     "num_nextn_predict_layers": 0, "eos_token_id": VOCAB - 1,
 }
@@ -97,16 +106,22 @@ def error(got, truth):
     return np.sqrt(((got - truth) ** 2).mean(-1) / (spread ** 2).mean(-1))
 
 
-def leaves(root, ids, plain, other):
-    """How far below float32's best the choices are where two replies part, or None. CPU only."""
+def leaves(root, ids, plain, other, experts):
+    """Where a reply leaves the plain one, how far below float32's best the choices there are, the
+    larger share of both replies' IDs that are further below it than TIE, and whether that passes;
+    or None. CPU only."""
     if plain == other:
         return None
     from decoder_oracle import f32_logits
     at = next((i for i, (a, b) in enumerate(zip(plain, other)) if a != b), None)
     if at is None:
-        return len(plain), float("inf")  # one just stops
-    y = np.array(f32_logits(root, [ids + plain[:at]])[0][-1])
-    return at, float((y.max() - y[[plain[at], other[at]]].min()) / y.std())
+        return len(plain), float("inf"), 1.0, False  # one just stops
+    below = []
+    for out, y in zip((plain, other), f32_logits(root, [ids + plain[:-1], ids + other[:-1]])):
+        y = np.array(y[len(ids) - 1:])
+        below.append((y.max(-1) - y[np.arange(len(out)), out]) / y.std(-1))
+    gap, far = float(max(x[at] for x in below)), float(max((x > TIE).mean() for x in below))
+    return at, gap, far, far <= FAR if experts else gap <= TIE
 
 
 def run_all(folder, cli, stream, metallib):
@@ -127,16 +142,31 @@ def run_all(folder, cli, stream, metallib):
             if not ok or n == PROMPTS[-1]:
                 print(f"{'ok' if ok else 'FAILED':6} {name}, {bits} bits, {n} rows: error {mine[0]:.4f} after the "
                       f"prompt, median {np.median(mine):.4f} (mlx-lm in BF16 {np.median(theirs):.4f})", flush=True)
+        if name == "wide":
+            x = (ids[-1] * (LONG // len(ids[-1]) + 1))[:LONG + STEPS]
+            long = []
+            for chunk in (100, 1024):
+                talk(cli, {"open": base | {"capacity": LONG + 64, "chunk": chunk}},
+                     {"ids": x[:LONG], "max_tokens": STEPS, "force": x[LONG:], "dump": str(root / f"long{chunk}")},
+                     {"close": True})
+                raw = np.fromfile(root / f"long{chunk}.logits", np.uint16).astype(np.uint32) << 16
+                long.append(raw.view(np.float32).reshape(STEPS, -1))
+            apart = np.median(error(long[1], long[0]))
+            ok = apart <= SAME
+            failed += not ok
+            print(f"{'ok' if ok else 'FAILED':6} {name}, {bits} bits, {LONG} rows: chunks of 1024 and of 100 are "
+                  f"{apart:.4f} apart", flush=True)
         prompts = [x[:24] * 3 for x in ids if len(x) >= 24]
         replies = [talk(stream, {"open": base | {"copy_gram": gram}},
                         *({"ids": x, "max_tokens": 200} for x in prompts), {"close": True})[1:-1] for gram in (0, 2)]
-        parted = [leaves(root, x, a["out"], b["out"]) for x, a, b in zip(prompts, *replies)]
-        good = all(p is None or p[1] <= TIE for p in parted)
+        (root / "replies.json").write_text(json.dumps([prompts, *([r["out"] for r in x] for x in replies)]))
+        parted = [leaves(root, x, a["out"], b["out"], name != "attention") for x, a, b in zip(prompts, *replies)]
+        good = all(p is None or p[3] for p in parted)
         used = sum(b["accepted"] for b in replies[1]), sum(b["proposed"] for b in replies[1])
         failed += not good or not used[1]
         print(f"{'ok' if good and used[1] else 'FAILED':6} {name}, {bits} bits, copied drafts: {parted.count(None)} of "
               f"{len(parted)} replies the same, {used[0]} of {used[1]} IDs accepted"
-              + "".join(f", one leaves at ID {p[0]}, {p[1]:.4f} below the best" for p in parted if p), flush=True)
+              + "".join(f", one leaves at ID {p[0]}, {p[1]:.4f} below the best, {p[2]:.1%} of IDs far off" for p in parted if p), flush=True)
     sys.exit(bool(failed))
 
 

@@ -301,7 +301,7 @@ int qd_decoder_graph_build(qd_decoder_graph *f, uint32_t start, uint32_t rows,
   qd_latent_work lw = {0};
   qd_expert_work ew = {0};
   if (c->latent) {
-    qd_latent_take_chunk(&lw, &latent, &f->scratch, rows, f->error, sizeof f->error);
+    qd_latent_take_chunk(&lw, &latent, &f->scratch, rows, f->capacity, f->error, sizeof f->error);
     q = lw.context;
   } else {
     q = take(f, m * Q * 2u), qr = take(f, m * Q * 2u);
@@ -381,6 +381,10 @@ int qd_decoder_graph_prime(qd_decoder_graph *f, uint32_t chunk, uint32_t verify_
                            uint32_t max_ops) {
   uint32_t rows = chunk < f->capacity ? chunk : f->capacity, count;
   int st = qd_decoder_graph_build(f, 0, rows, QD_DECODER_LAST, ops, max_ops, &count);
+  // Shorter chunks have scratch of their own under latent attention.
+  if (f->c.latent && rows >= QD_LATENT_EXPAND_ROWS && !st)
+    st = qd_decoder_graph_build(f, 0, QD_LATENT_EXPAND_ROWS - 1u, QD_DECODER_LAST, ops, max_ops,
+                                &count);
   // Short batches also hold attention partials, which grow with the context.
   for (uint32_t m = rows < CHUNK_ROWS ? rows : CHUNK_ROWS - 1u; m && !st; --m)
     st = qd_decoder_graph_build(f, f->capacity - m, m, QD_DECODER_LAST, ops, max_ops, &count);

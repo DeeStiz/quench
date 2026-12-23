@@ -9,8 +9,9 @@
 // chunk beyond which 32-key blocks are masked.
 //
 // q [rows, heads, 256], caches [kv_heads, cap, 256], out [rows, heads, 256].
-// p as q35_attention: pos0, rows, cap, heads, kv_heads, 256, scale, 0.
-// Grid (heads, (rows + 63) / 64), width 256.
+// p as q35_attention: pos0, rows, cap, heads, kv_heads, 256, scale, and the first
+// head to compute. The caches start with that head's. Grid (heads, (rows + 63) / 64),
+// width 256.
 #include "kv_tiles.h"
 
 kernel void q35_attention_prefill(device const B *q, device const B *k_cache,
@@ -30,7 +31,7 @@ kernel void q35_attention_prefill(device const B *q, device const B *k_cache,
   // barriers.
   uint limit = min(total, past + g.y * 64 + 64);
   uint channel = side * 128 + at.x;
-  ulong2 base = (ulong2(safe) * heads + g.x) * 256 + channel;
+  ulong2 base = (ulong2(safe) * heads + p[7] + g.x) * 256 + channel;
   ulong kv = ulong(g.x / (heads / p[4])) * cap * 256 + channel;
   device const B *kb = k_cache + kv, *vb = v_cache + kv;
   B8 query[8];
