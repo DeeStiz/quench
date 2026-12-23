@@ -1546,3 +1546,59 @@ automatically on M5 Max running 27.3. `QUENCH_COPY_COST=2` changes the miss
 threshold for seven proposed copies. Use `--metallib build/metal273/stages.metallib`
 only on macOS 27.3 or later. None of these controls converts weights or changes
 the stored precision.
+
+## December 23, 2026 — Qwen4 routed experts on M5 Max
+
+Keep the original dispatches. Tiling gate/up looked promising in the first
+comparison, but the isolated kernel's result depended on launch order.
+
+At `4a778159492e`, `QUENCH_GRAPH_SHAPES=1` showed 40 calls each to
+`moe_routed_glu` and `moe_routed_down_combine` per verification graph.
+Across 70 passes on the three prompts, `QUENCH_TRACE_VERIFY=1` attributed
+237.7 ms (22.85%) to gate/up and 117.2 ms (11.27%) to down/combine.
+These are shares of stamped verification intervals. Tracing changes
+submission timing, so all throughput measurements below used fresh,
+untraced processes.
+
+The 48 GiB M5 Max ran macOS 27.3. We used
+`Qwen4-35B-A3B-abliterated-oQ4-mtp` (weight index SHA-256 prefix
+`39da622cc8b0`) with `Qwen4-35B-A3B-DFlash2-r12` (config `62812584d0cb`),
+greedy BF16 KV, 2,048-ID chunks, eight verification rows maximum,
+`--no-autotune --bulk-copy --copy-drafts 8`. The built-in
+`tools/adapter_bench.py` code, reasoning and copy inputs had 38, 42 and
+3,620 IDs. Production was stopped. Each pair compares IDs/s after the
+first ID, excluding load and prompt processing.
+
+We varied SIMD groups per threadgroup and split columns into tiles so
+successive rows could reuse expert weights. Each SIMD group retained
+its dot product and reduction order. An initial indexing error produced
+nonfinite logits. We discarded that run and used the same flattened
+row and expert slot for reads and writes. A 128-ID sweep of 12 layouts
+on code and reasoning selected the lowest summed stamped time for
+each kernel. Gate/up used 8 tiles of 64 columns and 64 threads per
+group. Down/combine used 16 tiles of 128 columns and 128 threads.
+The original used 128 threads and one tile for each.
+
+Median paired throughput changes over six rounds per cell follow.
+The first three rows used a common experimental shader library with
+independent grid controls versus the original binary and library.
+The last two rows used a separate gate/up entry point for 2–8 rows,
+restoring the original down/combine code. We alternated launch order.
+
+| Change | Output IDs | Code | Reasoning | Copy |
+| --- | ---: | ---: | ---: | ---: |
+| Gate/up | 256 | +2.67% | +0.08% | +0.85% |
+| Down/combine | 256 | +3.34% | −1.66% | +0.69% |
+| Both | 256 | +1.47% | −0.43% | −0.10% |
+| Isolated gate/up | 256 | +0.55% | +0.12% | −0.36% |
+| Isolated gate/up | 512 | +2.69% | +0.91% | +5.57% |
+
+All timed outputs matched the complete baseline ID sequences. In the
+isolated comparison all 36 pairs also matched draft counters. The tiled
+build won 20/36, with total decode wall time falling from 37.212 to
+36.985 s and total time to first ID rising from 11.158 to 11.225 s.
+With baseline first it won 8/18 (median −0.39%), with tiled first 12/18
+(+1.04%). Thermal state moved from nominal to fair, swap usage ranged
+from 2,716.5 to 2,740.5 MiB across the two comparisons, and peak Metal
+allocation reached 22.94 GB. The longer outputs ran later in the window.
+This does not establish a reliable gain or a length threshold.
