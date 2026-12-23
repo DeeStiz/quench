@@ -94,7 +94,9 @@ def run(base):
         assert "tools" in entry["supported_parameters"]
         assert "reasoning" in entry["supported_parameters"]
         assert entry["pricing"]["prompt"] == "0"
-        assert server.get("/v1/models/stub")[1]["quench"]["active"]
+        stub = server.get("/v1/models/stub")[1]["quench"]
+        assert stub["active"] and stub["prefill"] == "bf16", stub
+        assert "prefill" not in found["quench"], found
         assert load(server, "quench/one")["changed"]
         assert f"vendor/one park_bytes={8 << 30}\n" in server.log()
         assert not load(server, "one")["changed"]

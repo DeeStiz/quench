@@ -20,13 +20,15 @@ The default output budget is eight IDs. The built-in chunk size is 2,048, capped
 | [Muse Glimmer 1.5](muse-glimmer.md#native-dflash-2) | Plain greedy with BF16 KV. Add `--dflash DIR` for the matching INT4 assistant. To measure sampled xhigh tool use, follow the [OpenCode replay procedure](muse-glimmer.md#opencode-replay). |
 | [Mistral 5 NemoChonk](nemochonk.md#engine) | Converted KS-33mg checkpoint only (`tools/nemochonk_convert.py`). Plain greedy by default with BF16 KV; `--copy-drafts` enables verified [copied drafts](copy-drafts.md#hybrid-recurrent-adapters) with GDP checkpoint rollback. Refuses `--mtp`, DFlash2 and NVFP4 KV. |
 
-For long prompts, `--ids-stdin` reads a single JSON array of unsigned token IDs instead of `--ids ID...`. The same position limit applies. For an Inkling copy-only baseline, use `--copy-drafts 8 --no-dspark` even when the sidecar is installed. See [matched comparisons](benchmarks.md#adapter-comparisons).
+For long prompts, `--ids-stdin` reads a single JSON array of unsigned token IDs instead of `--ids ID...`. The same position limit applies. `--repeat N` runs the request N times on one engine, each from an empty context, and prints one line of JSON each. For an Inkling copy-only baseline, use `--copy-drafts 8 --no-dspark` even when the sidecar is installed. See [matched comparisons](benchmarks.md#adapter-comparisons).
 
 `--bulk-copy` verifies [long copied runs](copy-drafts.md#bulk-copies-with-dflash2) in larger steps on Qwen4 with DFlash2.
 
 Additional tuning, path and diagnostic flags accepted by `quench-generate`: `--optimize auto|latency|throughput|memory`, `--explain`, `--metallib PATH`, `--no-overlap`, `--no-prewarm`, `--prime-parts`, `--scratch-limit-gib GIB`, `--experimental-batch-verify` and `--experimental-draft-vocab`.
 
 `--kv-cache bf16` is the default. Qwen4, Inkling and Nemotron-H also accept `--kv-cache nvfp4`; Qwen3.5 accepts `--kv-cache nvfp4` opt-in for full-attention layers with `head_dim 256` (copies off). On Qwen4, `QUENCH_KV_CACHE=nvfp4` supplies the command-line default when the option is omitted. An explicit `--kv-cache bf16` wins. C callers set `kv_cache_q4` directly. `--masked-attention` selects the reference plan and skips the NVFP4 path. Do not use that flag to benchmark compressed KV.
+
+`--prefill auto|bf16|int8` sets the [prompt precision](int8-prefill.md) for Muse Glimmer; `bf16` is the default. The result's `prefill` field names the one that ran.
 
 ## Run
 

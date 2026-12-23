@@ -2,6 +2,7 @@
 //   server_paths_cli library OVERRIDE PROGRAM   loads quench_planted_lane.dylib
 //   server_paths_cli media OVERRIDE PROGRAM     prints the quench-media path
 //   server_paths_cli program                    prints its own path
+#include "../src/program_path.h"
 #include "../src/server_paths.h"
 
 #include <limits.h>
@@ -19,7 +20,7 @@ int main(int argc, char **argv) {
     if (!failed)
       puts(path);
   } else if (argc == 2 && !strcmp(argv[1], "program")) {
-    failed = qm_program_path(path, sizeof path);
+    failed = qd_program_path(path, sizeof path);
     if (!failed)
       puts(path);
   }

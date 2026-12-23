@@ -26,41 +26,86 @@ static int count_alloc(void *ctx, uint64_t bytes) {
   return ++(*next);
 }
 
+// Records the size behind each handle.
+static uint64_t sizes_by_handle[256];
+static int sized_alloc(void *ctx, uint64_t bytes) {
+  int handle = count_alloc(ctx, bytes);
+  assert(handle < 256);
+  sizes_by_handle[handle] = bytes;
+  return handle;
+}
+
+typedef struct {
+  char name[160];
+  const char *dtype;
+  uint64_t r, c;
+  int rank;
+  uint64_t bytes;
+} entry;
+
+typedef struct {
+  entry list[128];
+  size_t n;
+} shard;
+
+static void add(shard *s, const char *name, const char *dtype, uint64_t r, uint64_t c,
+                uint64_t bytes) {
+  assert(s->n < sizeof s->list / sizeof *s->list);
+  entry *e = &s->list[s->n++];
+  snprintf(e->name, sizeof e->name, "%s", name);
+  e->dtype = dtype;
+  e->r = r;
+  e->c = c;
+  e->rank = c ? 2 : 1;
+  e->bytes = bytes;
+}
+
+// Zero-filled tensors. The first starts align bytes past a multiple of 8.
+static void write_shard(const char *dir, const shard *s, size_t align) {
+  static char hdr[65536];
+  size_t pos = 0;
+  uint64_t off = 0;
+  pos += (size_t)snprintf(hdr + pos, sizeof hdr - pos, "{");
+  for (size_t i = 0; i < s->n; ++i) {
+    const entry *e = &s->list[i];
+    char shape[64];
+    if (e->rank == 1)
+      snprintf(shape, sizeof shape, "%llu", (unsigned long long)e->r);
+    else
+      snprintf(shape, sizeof shape, "%llu,%llu", (unsigned long long)e->r,
+               (unsigned long long)e->c);
+    pos += (size_t)snprintf(
+        hdr + pos, sizeof hdr - pos,
+        "%s\"%s\":{\"dtype\":\"%s\",\"shape\":[%s],\"data_offsets\":[%llu,%llu]}",
+        i ? "," : "", e->name, e->dtype, shape, (unsigned long long)off,
+        (unsigned long long)(off + e->bytes));
+    off += e->bytes;
+  }
+  pos += (size_t)snprintf(hdr + pos, sizeof hdr - pos, "}");
+  assert(pos + 8 < sizeof hdr);
+  while ((8 + pos) % 8 != align % 8)
+    hdr[pos++] = ' ';
+
+  char path[1024];
+  snprintf(path, sizeof path, "%s/model.safetensors", dir);
+  FILE *f = fopen(path, "wb");
+  assert(f);
+  uint64_t hlen = (uint64_t)pos;
+  assert(fwrite(&hlen, 8, 1, f) == 1);
+  assert(fwrite(hdr, 1, pos, f) == pos);
+  uint8_t *zeros = calloc(1, off);
+  assert(zeros);
+  assert(fwrite(zeros, 1, off, f) == off);
+  free(zeros);
+  assert(!fclose(f));
+}
+
 static void write_synthetic_shard(const char *dir, int align_pad_bytes) {
   // Tiny valid Muse Glimmer 1.5 checkpoint: H=256, FF=256, V=64, L=2
   // (layer 0 sliding, layer 1 full NoPE), heads=2, kv_heads=2, hd=128.
-  const char *hdr_tmpl =
-      "{"
-      "\"__metadata__\":{\"format\":\"pt\"},"
-      "\"model.language_model.embed_tokens.weight_packed\":{\"dtype\":\"U8\",\"shape\":[64,128],\"data_offsets\":[%llu,%llu]},"
-      "\"model.language_model.embed_tokens.weight_scale\":{\"dtype\":\"F16\",\"shape\":[64,1],\"data_offsets\":[%llu,%llu]},"
-      "\"model.language_model.embed_tokens.weight_offset\":{\"dtype\":\"F16\",\"shape\":[64,1],\"data_offsets\":[%llu,%llu]},"
-      "\"lm_head.weight_packed\":{\"dtype\":\"U8\",\"shape\":[64,128],\"data_offsets\":[%llu,%llu]},"
-      "\"lm_head.weight_scale\":{\"dtype\":\"F16\",\"shape\":[64,1],\"data_offsets\":[%llu,%llu]},"
-      "\"lm_head.weight_offset\":{\"dtype\":\"F16\",\"shape\":[64,1],\"data_offsets\":[%llu,%llu]},"
-      "\"model.language_model.norm.weight\":{\"dtype\":\"BF16\",\"shape\":[256],\"data_offsets\":[%llu,%llu]}";
-  (void)hdr_tmpl;
-  (void)align_pad_bytes;
-  // Build dynamically with a simple list of tensors.
-  struct entry {
-    char name[160];
-    const char *dtype;
-    uint64_t r, c;
-    int rank;
-    uint64_t bytes;
-  } list[128];
-  size_t n = 0;
-#define ADD(nm, dt, rr, cc, rk, by)                                            \
-  do {                                                                         \
-    assert(n < sizeof list / sizeof *list);                                    \
-    snprintf(list[n].name, sizeof list[n].name, "%s", (nm));                   \
-    list[n].dtype = (dt);                                                      \
-    list[n].r = (rr);                                                          \
-    list[n].c = (cc);                                                          \
-    list[n].rank = (rk);                                                       \
-    list[n].bytes = (by);                                                      \
-    ++n;                                                                       \
-  } while (0)
+  static shard s;
+  s.n = 0;
+#define ADD(nm, dt, rr, cc, rk, by) add(&s, nm, dt, rr, cc, by)
 #define ADD_Q4(prefix, rr, kk)                                                 \
   do {                                                                         \
     char tmp[160];                                                             \
@@ -106,46 +151,194 @@ static void write_synthetic_shard(const char *dir, int align_pad_bytes) {
   ADD("model.vision_adapter.fc1.weight", "BF16", 16, 16, 2, 512);
   ADD("model.vision_projection.weight", "BF16", 16, 16, 2, 512);
 
-  char hdr[32768];
-  size_t pos = 0;
-  pos += (size_t)snprintf(hdr + pos, sizeof hdr - pos, "{");
-  uint64_t off = 0;
-  for (size_t i = 0; i < n; ++i) {
-    if (i)
-      pos += (size_t)snprintf(hdr + pos, sizeof hdr - pos, ",");
-    if (list[i].rank == 1)
-      pos += (size_t)snprintf(
-          hdr + pos, sizeof hdr - pos,
-          "\"%s\":{\"dtype\":\"%s\",\"shape\":[%llu],\"data_offsets\":[%llu,%llu]}",
-          list[i].name, list[i].dtype, (unsigned long long)list[i].r,
-          (unsigned long long)off, (unsigned long long)(off + list[i].bytes));
-    else
-      pos += (size_t)snprintf(
-          hdr + pos, sizeof hdr - pos,
-          "\"%s\":{\"dtype\":\"%s\",\"shape\":[%llu,%llu],\"data_offsets\":[%llu,%llu]}",
-          list[i].name, list[i].dtype, (unsigned long long)list[i].r,
-          (unsigned long long)list[i].c, (unsigned long long)off,
-          (unsigned long long)(off + list[i].bytes));
-    off += list[i].bytes;
-  }
-  pos += (size_t)snprintf(hdr + pos, sizeof hdr - pos, "}");
-  // Pad header with spaces to hit 8-byte alignment (or intentionally misalign).
-  while (((8 + pos) % 8) != (size_t)(align_pad_bytes & 7))
-    hdr[pos++] = ' ';
-  hdr[pos] = 0;
+  write_shard(dir, &s, (size_t)align_pad_bytes);
+#undef ADD
+#undef ADD_Q4
+}
 
-  char path[1024];
-  snprintf(path, sizeof path, "%s/model.safetensors", dir);
-  FILE *f = fopen(path, "wb");
-  assert(f);
-  uint64_t hlen = (uint64_t)pos;
-  assert(fwrite(&hlen, 8, 1, f) == 1);
-  assert(fwrite(hdr, 1, pos, f) == pos);
-  uint8_t *zeros = calloc(1, off);
-  assert(zeros);
-  assert(fwrite(zeros, 1, off, f) == off);
-  free(zeros);
-  assert(!fclose(f));
+// An MLX conversion: H=512, FF=1024, V=128, heads=4 (Q=512), kv_heads=2
+// (KV=256), one sliding and one full layer. Zero fields mean a plain file.
+typedef struct {
+  const char *text, *head;    // module prefixes of the tensors
+  const char *table;          // type of .scales and .biases
+  const char *entries;        // more "quantization" entries
+  const char *defaults;       // instead of 4 bits in groups of 64
+  const char *wide;           // module whose tensors hold 5-bit codes
+  const char *skip, *extra;   // tensor left out, tensor added
+  const char *retype, *dtype; // tensor of another type
+  size_t align;               // first tensor's offset past a multiple of 8
+} conversion;
+
+static void add_affine(shard *s, const conversion *v, const char *module, uint64_t n,
+                       uint64_t k, uint64_t bits) {
+  static const char *const leaves[] = {"weight", "scales", "biases"};
+  if (v->wide && !strcmp(v->wide, module))
+    bits = 5;
+  for (size_t i = 0; i < 3; ++i) {
+    char name[192];
+    snprintf(name, sizeof name, "%s.%s", module, leaves[i]);
+    if (v->skip && !strcmp(v->skip, name))
+      continue;
+    const char *dtype = !i ? "U32" : v->table ? v->table : "BF16";
+    if (v->retype && !strcmp(v->retype, name))
+      dtype = v->dtype;
+    uint64_t columns = !i ? k * bits / 32 : k / 64;
+    add(s, name, dtype, n, columns, n * columns * (strstr(dtype, "32") ? 4 : 2));
+  }
+}
+
+// bits: the width of each projection by its MG15_* index.
+static void write_conversion(const char *dir, const conversion *v, const uint8_t *bits,
+                             uint8_t embed_bits, uint8_t head_bits) {
+  static const char *const norms[] = {"input_layernorm", "post_attention_layernorm",
+                                      "pre_feedforward_layernorm",
+                                      "post_feedforward_layernorm"};
+  static const struct {
+    const char *name;
+    uint64_t n, k;
+  } projections[MG15_PROJECTIONS] = {
+      {"self_attn.q_proj", 512, 512},    {"self_attn.k_proj", 256, 512},
+      {"self_attn.v_proj", 256, 512},    {"self_attn.gate_proj", 512, 512},
+      {"self_attn.o_proj", 512, 512},    {"mlp.gate_proj", 1024, 512},
+      {"mlp.up_proj", 1024, 512},        {"mlp.down_proj", 512, 1024}};
+  const char *text = v->text ? v->text : "language_model.model.";
+  char name[160], config[4096];
+  static shard s;
+  s.n = 0;
+  snprintf(name, sizeof name, "%sembed_tokens", text);
+  add_affine(&s, v, name, 128, 512, embed_bits);
+  add_affine(&s, v, v->head ? v->head : "language_model.lm_head", 128, 512, head_bits);
+  snprintf(name, sizeof name, "%snorm.weight", text);
+  add(&s, name, v->retype && !strcmp(v->retype, name) ? v->dtype : "BF16", 512, 0, 1024);
+  for (int l = 0; l < 2; ++l) {
+    for (size_t i = 0; i < sizeof norms / sizeof *norms; ++i) {
+      snprintf(name, sizeof name, "%slayers.%d.%s.weight", text, l, norms[i]);
+      add(&s, name, "BF16", 512, 0, 1024);
+    }
+    for (size_t i = 0; i < MG15_PROJECTIONS; ++i) {
+      snprintf(name, sizeof name, "%slayers.%d.%s", text, l, projections[i].name);
+      add_affine(&s, v, name, projections[i].n, projections[i].k, bits[i]);
+    }
+  }
+  // The vision tower's names in MLX files. Its formats are not read.
+  add(&s, "vision_tower.ln_pre.weight", "BF16", 64, 0, 128);
+  add(&s, "vision_adapter.fc1.weight", "U32", 16, 8, 512);
+  add(&s, "vision_projection.weight", "BF16", 16, 16, 512);
+  if (v->extra)
+    add(&s, v->extra, "BF16", 512, 0, 1024);
+  write_shard(dir, &s, v->align);
+  int n = snprintf(
+      config, sizeof config,
+      "{\"model_type\":\"muse_glimmer\",\"quantization\":{%s%s%s},"
+      "\"text_config\":{\"model_type\":\"muse_glimmer_text\","
+      "\"hidden_size\":512,\"intermediate_size\":1024,\"vocab_size\":128,"
+      "\"num_hidden_layers\":2,\"num_attention_heads\":4,\"num_key_value_heads\":2,"
+      "\"head_dim\":128,\"sliding_window\":2048,\"max_position_embeddings\":4096,"
+      "\"rms_norm_eps\":1e-5,\"post_norm_eps\":1e-8,\"qk_scale_factor\":3.87,"
+      "\"output_multiplier\":0.19611613513818404,\"final_logit_softcapping\":20.0,"
+      "\"hidden_activation\":\"silu\",\"attention_bias\":false,\"tie_word_embeddings\":false,"
+      "\"layer_types\":[\"sliding_attention\",\"full_attention\"],"
+      "\"layer_rope_theta\":[500000.0,0]}}",
+      v->defaults ? v->defaults : "\"group_size\":64,\"bits\":4,\"mode\":\"affine\"",
+      v->entries ? "," : "", v->entries ? v->entries : "");
+  assert(n > 0 && (size_t)n < sizeof config);
+  write_text(dir, "config.json", config);
+}
+
+static void test_affine_files(const char *dir) {
+  static const uint8_t plain[MG15_PROJECTIONS] = {4, 4, 4, 4, 4, 4, 4, 4};
+  char err[512];
+  mg15_config c;
+#define READS(BITS, EMBED, HEAD, ...)                                          \
+  do {                                                                         \
+    write_conversion(dir, &(conversion){__VA_ARGS__}, BITS, EMBED, HEAD);      \
+    int bad = mg15_read_checkpoint(dir, &c, err, sizeof err);                  \
+    if (bad)                                                                   \
+      fprintf(stderr, "line %d: %s\n", __LINE__, err);                         \
+    assert(!bad && c.affine);                                                  \
+  } while (0)
+#define REFUSES(REASON, NAME, ...)                                             \
+  do {                                                                         \
+    write_conversion(dir, &(conversion){__VA_ARGS__}, plain, 4, 4);            \
+    assert(mg15_read_checkpoint(dir, &c, err, sizeof err) == -1);              \
+    if (!strstr(err, REASON) || !strstr(err, NAME))                            \
+      fprintf(stderr, "line %d: %s\n", __LINE__, err);                         \
+    assert(strstr(err, REASON) && strstr(err, NAME));                          \
+  } while (0)
+  // Names of mlx-vlm conversions, of a head left at the top level, and of
+  // the two other layouts mlx-vlm and mlx-lm load. Tables of both types, and
+  // tensors at any byte.
+  READS(plain, 4, 4, .align = 5);
+  assert(!strcmp(c.text, "language_model.model.") && !strcmp(c.head_name, "language_model.lm_head"));
+  assert(c.head.bits == 4 && c.head.table == QD_TYPE_BF16 && c.head.group == 64);
+  READS(plain, 4, 4, .head = "lm_head", .table = "F16");
+  assert(!strcmp(c.text, "language_model.model.") && !strcmp(c.head_name, "lm_head"));
+  assert(c.head.table == QD_TYPE_F16 && c.projection[1][MG15_MLP_DOWN].table == QD_TYPE_F16);
+  READS(plain, 4, 4, .text = "model.language_model.", .head = "lm_head");
+  assert(!strcmp(c.text, "model.language_model."));
+  READS(plain, 4, 4, .text = "model.", .head = "lm_head");
+  assert(!strcmp(c.text, "model."));
+  assert(!mg15_validate_checkpoint(dir, err, sizeof err));
+
+  // Mixed widths, named with and without the leading "language_model.".
+  static const uint8_t mixed[MG15_PROJECTIONS] = {5, 5, 6, 4, 5, 8, 8, 5};
+#define LAYER(PREFIX, L)                                                       \
+  "\"" PREFIX "layers." L ".self_attn.q_proj\":{\"group_size\":64,\"bits\":5},"  \
+  "\"" PREFIX "layers." L ".self_attn.k_proj\":{\"bits\":5,\"mode\":\"affine\"},"  \
+  "\"" PREFIX "layers." L ".self_attn.v_proj\":{\"bits\":6},"                    \
+  "\"" PREFIX "layers." L ".self_attn.gate_proj\":true,"                         \
+  "\"" PREFIX "layers." L ".self_attn.o_proj\":{\"bits\":5},"                    \
+  "\"" PREFIX "layers." L ".mlp.gate_proj\":{\"bits\":8},"                       \
+  "\"" PREFIX "layers." L ".mlp.up_proj\":{\"bits\":8},"                         \
+  "\"" PREFIX "layers." L ".mlp.down_proj\":{\"bits\":5},"                       \
+  "\"" PREFIX "layers." L ".input_layernorm\":false"
+#define ENTRIES(PREFIX, HEAD)                                                  \
+  LAYER(PREFIX, "0") "," LAYER(PREFIX, "1") ",\"" PREFIX "embed_tokens\":"       \
+  "{\"bits\":5},\"" HEAD "\":{\"bits\":6},\"vision_tower.a\":{\"bits\":3},"          \
+  "\"vision_projection\":false"
+  static const char *const entries[] = {ENTRIES("language_model.model.", "language_model.lm_head"),
+                                        ENTRIES("model.", "lm_head")};
+  for (size_t e = 0; e < 2; ++e) {
+    READS(mixed, 5, 6, .entries = entries[e]);
+    assert(c.embed.bits == 5 && c.head.bits == 6);
+    for (uint32_t l = 0; l < 2; ++l)
+      for (uint32_t w = 0; w < MG15_PROJECTIONS; ++w) {
+        assert(c.projection[l][w].bits == mixed[w]);
+        assert(c.projection[l][w].table == QD_TYPE_BF16 && c.projection[l][w].group == 64);
+      }
+  }
+  static const uint8_t eight[MG15_PROJECTIONS] = {8, 8, 8, 8, 8, 8, 8, 8};
+  READS(eight, 8, 8, .defaults = "\"group_size\":64,\"bits\":8");
+
+  // Formats without kernels, and files that disagree with their config.
+#define Q1 "language_model.model.layers.1.self_attn.q_proj"
+  REFUSES("3-bit codes in groups of 64", Q1, .entries = "\"" Q1 "\":{\"bits\":3}");
+  REFUSES("groups of 128; Quench reads " QD_AFFINE_SUPPORTED, "language_model.model.embed_tokens",
+          .defaults = "\"group_size\":128,\"bits\":4");
+  REFUSES("not quantized", "language_model.lm_head", .entries = "\"lm_head\":false");
+  REFUSES("quantization mode 'mxfp8'", Q1,
+          .entries = "\"model.layers.1.self_attn.q_proj\":{\"mode\":\"mxfp8\"}");
+  REFUSES("is U32 [512, 80]; expected U32 [512, 64] (config.json: 4-bit codes in groups of 64)",
+          Q1 ".weight", .wide = Q1);
+  REFUSES("is U32 [512, 64]; expected U32 [512, 80] (config.json: 5-bit", Q1 ".weight",
+          .entries = "\"" Q1 "\":{\"bits\":5}");
+  REFUSES("is F16 [512, 8]; expected BF16 [512, 8]", Q1 ".biases", .retype = Q1 ".biases",
+          .dtype = "F16");
+  REFUSES("is F32 [512, 8]; expected BF16 or F16 [512, 8]", Q1 ".scales", .retype = Q1 ".scales",
+          .dtype = "F32");
+  REFUSES("is F16 [512]; expected BF16 [512]", "language_model.model.norm.weight",
+          .retype = "language_model.model.norm.weight", .dtype = "F16");
+  REFUSES("missing backbone tensor", "language_model.model.layers.0.mlp.up_proj.biases",
+          .skip = "language_model.model.layers.0.mlp.up_proj.biases");
+  REFUSES("missing backbone tensor", "language_model.model.embed_tokens.weight",
+          .skip = "language_model.model.embed_tokens.weight");
+  REFUSES("unexpected backbone tensor", "language_model.model.layers.2.input_layernorm.weight",
+          .extra = "language_model.model.layers.2.input_layernorm.weight");
+#undef Q1
+#undef READS
+#undef REFUSES
+#undef LAYER
+#undef ENTRIES
 }
 
 // Exercise the assistant and target graphs with production dimensions and
@@ -491,6 +684,217 @@ static void test_assistant(qd_op *ops, uint8_t *plan) {
   qd_scratch_free(&g.scratch);
 }
 
+// Every op has a signature with its buffer count, so the barrier planner
+// does not fence it as unknown, and its pipeline is compiled at load.
+static void check_kernels(const mg15_graph *g, const qd_op *ops, uint32_t n) {
+  const char *compiled[MG15_MAX_KERNELS];
+  uint32_t count = mg15_graph_kernels(g, compiled);
+  assert(count && count < MG15_MAX_KERNELS);
+  for (uint32_t i = 0; i < n; ++i) {
+    const qd_signature *s = qd_lookup(ops[i].kernel);
+    uint32_t j = 0;
+    while (j < count && strcmp(compiled[j], ops[i].kernel))
+      ++j;
+    if (!s || s->count != ops[i].count || j == count)
+      fprintf(stderr, "%s: %u buffers\n", ops[i].kernel, ops[i].count);
+    assert(s && s->count == ops[i].count && j < count);
+  }
+}
+
+// Affine projections of a graph, and kernels that only read packed INT4.
+static uint32_t count_affine(const qd_op *ops, uint32_t n, uint32_t *packed, uint32_t *gated) {
+  uint32_t affine = 0;
+  *packed = *gated = 0;
+  for (uint32_t i = 0; i < n; ++i) {
+    const char *name = ops[i].kernel;
+    affine += !strncmp(name, "affine_", 7);
+    *gated += strstr(name, "affine_") && strstr(name, "_swiglu");
+    *packed += strstr(name, "_q4") && !strncmp(name, "mg15_", 5);
+    *packed += !strncmp(name, "mg15_direct", 11) || !strncmp(name, "mg15_verify", 11);
+  }
+  return affine;
+}
+
+static void test_affine_graphs(qd_op *ops, uint8_t *plan) {
+  static const uint8_t bits[] = {4, 5, 6, 8};
+  static const uint32_t sizes[] = {1, 2, 3, 4, 5, 6, 15, 16, 17, 64, 129, 1024, 1087, 2048};
+  static mg15_draft d = {.slots = 4095 + MGDF_BLOCK};
+  static mg15_graph g;
+  g.capacity = 65536;
+  g.cfg = (mg15_config){.layers = 52, .hidden = MGDF_H, .vocab = MGDF_VOCAB,
+                        .intermediate = MGDF_FF, .heads = 32, .kv_heads = 2,
+                        .head_dim = 128, .sliding_window = MGDF_WINDOW,
+                        .rms_norm_eps = 1e-5f, .affine = 1};
+  // Eight uniform formats, a mixed file whose layers fuse the SwiGLU, and one
+  // with a layer whose gate and up projections differ.
+  for (uint32_t file = 0; file < 10; ++file)
+    for (int draft = 0; draft <= 1; ++draft) {
+      qd_affine f = {.bits = bits[file % 4], .group = 64,
+                     .table = file / 4 == 1 ? QD_TYPE_F16 : QD_TYPE_BF16};
+      g.cfg.embed = g.cfg.head = f;
+      for (uint32_t i = 0; i < g.cfg.layers; ++i) {
+        g.cfg.is_sliding[i] = i % 4 != 3;
+        g.layers[i].slots = g.cfg.is_sliding[i] ? 4095 : g.capacity;
+        for (uint32_t w = 0; w < MG15_PROJECTIONS; ++w) {
+          g.cfg.projection[i][w] = f;
+          if (file >= 8 && w != MG15_MLP_GATE && w != MG15_MLP_UP)
+            g.cfg.projection[i][w].bits = bits[(i + w) % 4];
+        }
+      }
+      if (file == 9)
+        g.cfg.projection[7][MG15_MLP_UP].bits = 6;
+      mg15_graph_formats(&g);
+      // The 8-bit kernels read packed INT4, so an affine file ignores the choice.
+      g.int8_prefill = file & 1u;
+      assert(!mg15_graph_int8(&g));
+      assert(g.head.format.bits == f.bits && g.embed.format.table == f.table);
+      for (uint32_t i = 0; i < g.cfg.layers; ++i)
+        for (uint32_t w = 0; w < MG15_PROJECTIONS; ++w)
+          assert(qd_affine_equal(mg15_layer_matrix(&g.layers[i], w)->format,
+                                 g.cfg.projection[i][w]));
+      g.draft = draft ? &d : NULL;
+      int next = 1;
+      g.scratch = (qd_scratch_pool){.context = &next, .create = count_alloc, .lowest_handle = 1};
+      if (mg15_graph_prime(&g, 2048u, ops, MG15_MAX_OPS))
+        fprintf(stderr, "%s\n", g.error);
+      assert(!g.error[0]);
+      uint64_t primed = g.scratch.bytes;
+      uint32_t n = 0, packed, gated;
+      for (size_t t = 0; t < sizeof sizes / sizeof *sizes; ++t)
+        for (int logits = 0; logits <= 1; ++logits) {
+          uint32_t rows = sizes[t];
+          assert(!mg15_graph_build(&g, 32019u, rows, logits, ops, MG15_MAX_OPS, &n));
+          assert(!qd_plan_ops(ops, n, plan) && g.scratch.bytes == primed);
+          check_kernels(&g, ops, n);
+          uint32_t split = rows < 16u ? 52u : file == 9;
+          uint32_t affine = count_affine(ops, n, &packed, &gated);
+          // Without logits the last layer only appends its keys and values.
+          uint32_t skipped = logits ? 0u : 5u + (rows < 16u);
+          assert(gated == (rows < 16u ? 0u : 52u - split - !logits));
+          assert(affine == 52u * 7u + split + (logits ? 1u : 0u) - skipped);
+          // The assistant's projections of the prompt stay packed.
+          assert(!packed == !draft);
+          assert(!strcmp(ops[0].kernel, "mg15_affine_embed") && ops[0].params[2]);
+          assert(ops[0].params[3] == f.bits && ops[0].params[4] == 64u);
+          assert(ops[0].params[5] == (f.table == QD_TYPE_F16));
+        }
+      for (uint32_t rows = 2; draft && rows <= MGDF_MAX_VERIFY; ++rows) {
+        assert(!mg15_graph_build(&g, 32019u, rows, MG15_VERIFY, ops, MG15_MAX_OPS, &n));
+        assert(!qd_plan_ops(ops, n, plan) && g.scratch.bytes == primed);
+        check_kernels(&g, ops, n);
+        assert(count_affine(ops, n, &packed, &gated) == 52u * 8u - gated + 1u);
+        // Rows that must match single-row decode use the same family.
+        const char *head = qd_affine_kernels(f)[rows <= 5 ? rows - 1 : QD_AFFINE_TILE];
+        uint32_t heads = 0;
+        for (uint32_t i = 0; i < n; ++i)
+          if (ops[i].params[1] == MGDF_VOCAB && ops[i].params[0] == MGDF_H) {
+            assert(!strcmp(ops[i].kernel, head));
+            ++heads;
+          }
+        assert(heads == 1);
+        // The assistant reads the raw affine embedding and scores with the
+        // target's affine head, always over the full vocabulary.
+        assert(!mgdf_graph(&g, 32019u, rows - 1u, ops, MG15_MAX_OPS, &n));
+        assert(!qd_plan_ops(ops, n, plan) && g.scratch.bytes == primed);
+        check_kernels(&g, ops, n);
+        assert(count_affine(ops, n, &packed, &gated) == 1u && packed && !gated);
+        assert(!strcmp(ops[0].kernel, "mg15_affine_embed") && !ops[0].params[2]);
+        assert(!strcmp(ops[n - 4].kernel,
+                       qd_affine_kernels(f)[rows <= 6 ? rows - 2 : QD_AFFINE_TILE]));
+        // One proposal never uses the shortlist.
+        d.shortlist = 69732u;
+        d.channels = 4096u;
+        assert(!mgdf_graph(&g, 32019u, rows - 1u, ops, MG15_MAX_OPS, &n) == (rows == 2u));
+        d.shortlist = d.channels = 0u;
+        g.error[0] = 0;
+      }
+      qd_scratch_free(&g.scratch);
+    }
+  // A shape the affine kernels cannot read fails instead of running.
+  g.cfg.projection[3][MG15_K].table = 0;
+  mg15_graph_formats(&g);
+  int next = 1;
+  g.scratch = (qd_scratch_pool){.context = &next, .create = count_alloc, .lowest_handle = 1};
+  uint32_t n = 0;
+  assert(mg15_graph_build(&g, 0, 1, 1, ops, MG15_MAX_OPS, &n));
+  assert(strstr(g.error, "no affine kernel for a"));
+  qd_scratch_free(&g.scratch);
+}
+
+// Prompt batches on 8-bit inputs: every target projection from 64 rows up, one
+// pack per distinct input, and nothing else.
+static void test_int8(qd_op *ops, uint8_t *plan) {
+  mg15_draft d = {.slots = 4095 + MGDF_BLOCK};
+  mg15_graph g = {.capacity = 65536, .draft = &d, .int8_prefill = 1};
+  g.cfg = (mg15_config){.layers = 52, .hidden = MGDF_H, .vocab = MGDF_VOCAB,
+                         .intermediate = MGDF_FF, .heads = 32, .kv_heads = 2,
+                         .head_dim = 128, .sliding_window = MGDF_WINDOW};
+  for (uint32_t i = 0; i < g.cfg.layers; ++i) {
+    mg15_layer_handles *l = &g.layers[i];
+    g.cfg.is_sliding[i] = i % 4 != 3;
+    l->slots = g.cfg.is_sliding[i] ? 4095 : g.capacity;
+    l->mlp_gate = (mg15_matrix){.packed = 5001, .scale = 5002, .offset = 5003};
+    l->mlp_up = (mg15_matrix){.packed = 5004, .scale = 5005, .offset = 5006};
+  }
+  int next = 0;
+  g.scratch = (qd_scratch_pool){.context = &next, .create = sized_alloc, .lowest_handle = 1};
+  assert(!mg15_graph_prime(&g, 2048u, ops, MG15_MAX_OPS));
+  uint64_t primed = g.scratch.bytes;
+  static const uint32_t sizes[] = {1,  8,   15,  16,   63,   64,   65,   127,
+                                   128, 500, 1023, 1024, 1025, 1087, 2047, 2048};
+  for (size_t t = 0; t < sizeof sizes / sizeof *sizes; ++t)
+    for (int logits = 0; logits <= 1; ++logits) {
+      uint32_t rows = sizes[t], n = 0, packs = 0, products = 0, glu = 0, bf16 = 0;
+      uint32_t input = 0, codes = 0, steps = 0, m = 0, k = 0;
+      assert(!mg15_graph_build(&g, 2305u, rows, logits, ops, MG15_MAX_OPS, &n));
+      assert(!qd_plan_ops(ops, n, plan) && g.scratch.bytes == primed);
+      check_kernels(&g, ops, n);
+      for (uint32_t i = 0; i < n; ++i) {
+        const qd_op *op = &ops[i];
+        if (!strcmp(op->kernel, "int8_pack")) {
+          input = op->buffers[0], codes = op->buffers[1], steps = op->buffers[2];
+          k = op->params[0], m = op->params[2];
+          assert(op->groups[0] == k / 256u && op->groups[1] == (m + 63u) / 64u * 64u);
+          assert(sizes_by_handle[input] >= (uint64_t)k * m * 2u);
+          assert(sizes_by_handle[codes] >= (uint64_t)k * op->groups[1]);
+          assert(sizes_by_handle[steps] >= (uint64_t)k / 256u * op->groups[1] * 16u);
+          ++packs;
+        } else if (!strncmp(op->kernel, "int8_", 5)) {
+          // It reads the codes last packed, for the same shape.
+          assert(op->count == 6 && op->buffers[0] == codes && op->buffers[5] == steps);
+          assert(op->params[0] == k && op->params[2] == m && op->width == 128u);
+          assert(op->groups[0] * 64u == op->params[1] && op->groups[1] == (m + 63u) / 64u);
+          assert(op->buffers[4] != codes && op->buffers[4] != steps);
+          if (strcmp(op->kernel, "int8_packed_q4")) {
+            // The gate's product is in place before the up projection folds it.
+            assert(!strcmp(ops[i - 1].kernel, "int8_packed_q4") && plan[i]);
+            assert(ops[i - 1].buffers[4] == op->buffers[4] && ops[i - 1].buffers[1] == 5001);
+            assert(op->buffers[1] == 5004 && op->params[1] == MGDF_FF);
+            ++glu;
+          }
+          ++products;
+        } else if (!strcmp(op->kernel, "mg15_q4_staged") || !strcmp(op->kernel, "mg15_direct_q4") ||
+                   !strcmp(op->kernel, "mg15_q4_swiglu") || !strcmp(op->kernel, "mg15_direct_swiglu")) {
+          ++bf16;
+        } else {
+          assert(!codes || (op->buffers[0] != codes && op->buffers[0] != steps));
+        }
+      }
+      // Without logits the last layer stops at its keys and values.
+      uint32_t full = g.cfg.layers - !logits, assistant = 1u + 2u * MGDF_LAYERS;
+      int on = rows >= 64u;
+      assert(packs == (on ? 4u * full + !logits : 0u));
+      assert(products == (on ? 8u * full + 2u * !logits : 0u) && glu == (on ? full : 0u));
+      if (rows >= 16u)
+        assert(bf16 == assistant + (on ? 0u : 7u * full + 2u * !logits));
+    }
+  // Drafts are verified on the decode path.
+  uint32_t n = 0;
+  assert(!mg15_graph_build(&g, 100u, MGDF_MAX_VERIFY, MG15_VERIFY, ops, MG15_MAX_OPS, &n));
+  for (uint32_t i = 0; i < n; ++i)
+    assert(strncmp(ops[i].kernel, "int8_", 5));
+  qd_scratch_free(&g.scratch);
+}
 
 int main(void) {
   const char *tmp = getenv("TMPDIR");
@@ -551,6 +955,7 @@ int main(void) {
   assert(!mg15_parse_config(dir, &g.cfg, err, sizeof err));
   g.capacity = 4096;
   g.dummy = g.io_ids = g.logits = g.token = 1u;
+  const mg15_matrix ones = {.packed = 1, .scale = 1, .offset = 1};
   int next = 1;
   g.scratch = (qd_scratch_pool){.create = count_alloc, .context = &next, .lowest_handle = 1};
   for (uint32_t i = 0; i < g.cfg.layers; ++i) {
@@ -558,10 +963,10 @@ int main(void) {
     g.layers[i].slots = g.cfg.is_sliding[i] ? 2048 + 255 : 4096;
     g.layers[i].input_norm = g.layers[i].post_attn_norm = 1u;
     g.layers[i].pre_ff_norm = g.layers[i].post_ff_norm = 1u;
-    g.layers[i].q = g.layers[i].k = g.layers[i].v = g.layers[i].gate = g.layers[i].o = (mg15_q4){1, 1, 1};
-    g.layers[i].mlp_gate = g.layers[i].mlp_up = g.layers[i].mlp_down = (mg15_q4){1, 1, 1};
+    g.layers[i].q = g.layers[i].k = g.layers[i].v = g.layers[i].gate = g.layers[i].o = ones;
+    g.layers[i].mlp_gate = g.layers[i].mlp_up = g.layers[i].mlp_down = ones;
   }
-  g.embed = g.head = (mg15_q4){1, 1, 1};
+  g.embed = g.head = ones;
   g.final_norm = 1u;
 
   qd_op *ops = calloc(MG15_MAX_OPS, sizeof *ops);
@@ -644,6 +1049,9 @@ int main(void) {
   }
   qd_scratch_free(&g.scratch);
   test_assistant(ops, plan);
+  test_int8(ops, plan);
+  test_affine_graphs(ops, plan);
+  test_affine_files(dir);
   free(ops);
   free(plan);
   char rm[1100];
