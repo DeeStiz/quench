@@ -10,6 +10,7 @@
 #include <metal_simdgroup>
 #include <metal_stdlib>
 #include <metal_tensor>
+#include "affine_codes.h"
 #include "mpp_accumulator.h"
 #include "gemma4_geglu.h"
 using namespace metal;
@@ -274,6 +275,7 @@ inline void staged(device const B *x, device const FileWord *codes,
 STAGED_KERNEL(affine_staged_q4, 4, 64)
 STAGED_KERNEL(affine_staged_q8, 8, 64)
 STAGED_KERNEL(affine_staged_q6, 6, 64)
+STAGED_KERNEL(affine_staged_q5, 5, 64)
 STAGED_KERNEL(affine_staged_q4_rows128, 4, 128)
 STAGED_KERNEL(affine_staged_q8_rows128, 8, 128)
 
@@ -488,29 +490,32 @@ kernel void affine_staged_q4_glu(
 // separates rows in threadgroup memory. Two 32-channel tiles take 12 KiB.
 constant uint GLU_STRIDE = 96, GLU_TILE = 32 * GLU_STRIDE;
 
-struct Q4Slice {
-  uint2 codes;
+template <uint BITS> struct Slice {
+  uint raw[(BITS + 1) / 2];
   float scale, bias;
 };
 
-inline Q4Slice fetch_slice(device const FileWord *codes,
-                           device const FileBF16 *scales,
-                           device const FileBF16 *biases, uint index,
-                           uint group) {
-  uint at = index >> ctz(group);
-  return {uint2(codes[index / 8], codes[index / 8 + 1]), scales[at], biases[at]};
+template <uint BITS>
+inline Slice<BITS> fetch_slice(device const FileWord *codes,
+                               device const FileBF16 *scales,
+                               device const FileBF16 *biases, uint index,
+                               uint group) {
+  Slice<BITS> slice;
+  affine_load16<BITS>((device const uchar *)codes + index / 16 * (2 * BITS), slice.raw);
+  slice.scale = scales[index >> ctz(group)];
+  slice.bias = biases[index >> ctz(group)];
+  return slice;
 }
 
-inline void stage_slice(threadgroup B *dst, Q4Slice slice) {
+template <uint BITS>
+inline void stage_slice(threadgroup B *dst, thread const Slice<BITS> &slice) {
 #pragma clang loop unroll(full)
-  for (uint i = 0; i < 2; ++i) {
+  for (uint i = 0; i < 16; i += 8) {
     B8 values;
 #pragma clang loop unroll(full)
-    for (uint c = 0; c < 8; ++c) {
-      uint code = (slice.codes[i] >> (4 * c)) & 15u;
-      values[c] = B(fma(float(code), slice.scale, slice.bias));
-    }
-    *(threadgroup B8 *)(dst + 8 * i) = values;
+    for (uint c = 0; c < 8; ++c)
+      values[c] = B(fma(affine_code16<BITS>(slice.raw, i + c), slice.scale, slice.bias));
+    *(threadgroup B8 *)(dst + i) = values;
   }
 }
 
@@ -536,10 +541,10 @@ inline void glu_accumulate(thread const B4 (&current)[4][2],
 }
 
 // Gather each activation from its original token row and reuse it for both
-// gate and up. The output stays in expert order for the down projection.
-// Grid: (n / 32, bound, 1), width 128.
-template <bool GEGLU>
-kernel void affine_staged_q4_glu_dual32(
+// gate and up, which may have codes of different widths. The output stays in
+// expert order for the down projection. Grid: (n / 32, bound, 1), width 128.
+template <uint GATE, uint UP, bool GEGLU>
+kernel void affine_staged_glu_dual32(
     device const B *x, device const FileWord *gate,
     device const FileBF16 *gate_scales, device const FileBF16 *gate_biases,
     device B *out, device const uint *owner, device const uint *runs,
@@ -569,8 +574,8 @@ kernel void affine_staged_q4_glu_dual32(
     // Gemma's configurable expert bank can span more than 2^32 codes.
     // Move to its slice once, keeping the hot loop's offsets 32-bit.
     ulong offset = ulong(expert) * n * k;
-    gate += offset / 8;
-    up += offset / 8;
+    gate += offset / 32 * GATE;
+    up += offset / 32 * UP;
     gate_scales += offset / group;
     up_scales += offset / group;
     gate_biases += offset / group;
@@ -588,7 +593,7 @@ kernel void affine_staged_q4_glu_dual32(
   B4 current[4][2];
   F8 acc_g[2] = {F8(0), F8(0)}, acc_u[2] = {F8(0), F8(0)};
 
-  stage_slice(dst, fetch_slice(gate, gate_scales, gate_biases, value, group));
+  stage_slice(dst, fetch_slice<GATE>(gate, gate_scales, gate_biases, value, group));
   if (active) {
 #pragma clang loop unroll(full)
     for (uint s = 0; s < 4; s++) {
@@ -600,15 +605,15 @@ kernel void affine_staged_q4_glu_dual32(
 
   for (uint first = 0; first < k; first += 64) {
     bool more = first + 64 < k;
-    Q4Slice u = fetch_slice(up, up_scales, up_biases, value + first, group);
+    Slice<UP> u = fetch_slice<UP>(up, up_scales, up_biases, value + first, group);
     if (active)
       glu_accumulate(current, tile, acc_g);
     stage_slice(dst + GLU_TILE, u);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    Q4Slice next;
+    Slice<GATE> next;
     if (more)
-      next = fetch_slice(gate, gate_scales, gate_biases, value + first + 64, group);
+      next = fetch_slice<GATE>(gate, gate_scales, gate_biases, value + first + 64, group);
     if (active)
       glu_accumulate(current, tile + GLU_TILE, acc_u);
     if (more) {
@@ -642,13 +647,21 @@ kernel void affine_staged_q4_glu_dual32(
       }
 }
 
-#define DUAL_GLU(GEGLU, NAME)                                                 \
-  template [[host_name(NAME)]] kernel void affine_staged_q4_glu_dual32<GEGLU>( \
+#define DUAL_GLU(NAME, GATE, UP, GEGLU)                                       \
+  template [[host_name(NAME)]] kernel void                                    \
+  affine_staged_glu_dual32<GATE, UP, GEGLU>(                                  \
       device const B *, device const FileWord *, device const FileBF16 *,     \
       device const FileBF16 *, device B *, device const uint *,               \
       device const uint *, device const FileWord *, device const FileBF16 *,  \
       device const FileBF16 *, device const uint *, constant uint *, uint3,   \
       uint, uint);
-DUAL_GLU(false, "affine_staged_q4_glu_dual32")
-DUAL_GLU(true, "affine_staged_q4_glu_dual32_geglu")
+DUAL_GLU("affine_staged_q4_glu_dual32", 4, 4, false)
+DUAL_GLU("affine_staged_q4_glu_dual32_geglu", 4, 4, true)
+#define DUAL_GEGLU(GATE, UP)                                                  \
+  DUAL_GLU("affine_staged_q" #GATE "_q" #UP "_glu_dual32_geglu", GATE, UP, true)
+DUAL_GEGLU(4, 5) DUAL_GEGLU(4, 6) DUAL_GEGLU(4, 8)
+DUAL_GEGLU(5, 4) DUAL_GEGLU(5, 5) DUAL_GEGLU(5, 6) DUAL_GEGLU(5, 8)
+DUAL_GEGLU(6, 4) DUAL_GEGLU(6, 5) DUAL_GEGLU(6, 6) DUAL_GEGLU(6, 8)
+DUAL_GEGLU(8, 4) DUAL_GEGLU(8, 5) DUAL_GEGLU(8, 6) DUAL_GEGLU(8, 8)
+#undef DUAL_GEGLU
 #undef DUAL_GLU

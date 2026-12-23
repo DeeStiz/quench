@@ -3,17 +3,18 @@
 Usage: python tests/affine_kernels_gpu_test.py [--host build/stage_device.dylib]
        [--metallib build/stages.metallib] [--verbose]
 
-Every dispatch comes from qd_affine_project and qd_affine_swiglu, as in an
-engine graph. For scales and biases in BF16 and in F16 the test compares
+Every dispatch comes from src/affine_format.c, as in an engine graph. For
+scales and biases in BF16 and in F16 the test compares
 
 - each projection with the double-precision product, against the error of
   rounding the exact product to BF16;
-- every row of a 1 to 5-row batch with the row computed alone, byte for byte;
+- every row of a batch of up to 5 rows, or 8 from qd_affine_rows, with the row
+  computed alone, byte for byte;
 - 5, 6 and 8-bit codes below 16 with the same codes at 4 bits, and F16 tables
   with the same values in BF16, byte for byte;
 - tensors at odd file offsets with aligned ones, byte for byte;
 - the one-pass SwiGLU with two projections and mg15_swiglu, byte for byte;
-- mg15_affine_embed with the exact weights and with their RMSNorm.
+- the embedding with the exact weights and with their RMSNorm.
 
 A pattern after every output catches writes past the last row.
 """
@@ -102,8 +103,9 @@ class Bench:
     def __init__(self, host, metallib):
         self.d = Device(host, metallib)
         api = self.api = self.d.api
-        for call in (api.qd_affine_project, api.qd_affine_swiglu):
+        for call in (api.qd_affine_project, api.qd_affine_rows, api.qd_affine_swiglu):
             call.argtypes = [Affine, ct.c_uint32, ct.c_uint32, ct.c_uint32, ct.POINTER(Op)]
+        api.qd_affine_embed.argtypes = [Affine, ct.c_uint32, ct.c_uint32, ct.c_float, ct.POINTER(Op)]
         self.d._mapping_api()
         api.stage_op_with_read_mask.argtypes = [*api.stage_op.argtypes, ct.c_uint32]
 
@@ -145,9 +147,16 @@ class Bench:
         self.dispatch(op.kernel, buffers, params, op.groups, op.width, {4})
         return op.kernel.decode()
 
-    def project(self, x, w, handles, m, group=None):
+    def project(self, x, w, handles, m, group=None, rows=False):
         out = self.output(m * w.n)
-        return out, self.affine(self.api.qd_affine_project, w, m, [x, *handles, out], group)
+        call = self.api.qd_affine_rows if rows else self.api.qd_affine_project
+        return out, self.affine(call, w, m, [x, *handles, out], group)
+
+    def embed(self, ids, w, handles, eps):
+        op, out = Op(), self.output(ids.size * w.k)
+        assert not self.api.qd_affine_embed(w.format, w.k, ids.size, eps, ct.byref(op))
+        self.dispatch(op.kernel, [self.d.upload(ids), *handles, out], op.params, op.groups, op.width, {4})
+        return out
 
     def swiglu(self, x, gate, up, handles, m):
         out = self.output(m * gate.n)
@@ -179,16 +188,19 @@ def label(w):
 
 
 def check_projection(bench, w, report, offset=0, group=None):
-    """Accuracy of each row count, and single-row bytes up to ROWS_EXACT."""
+    """Accuracy of each row count, and single-row bytes on the row kernels."""
     x = activations(130, w.k)
     exact = from_bf16(x).astype(np.float64) @ w.dense().T
     handles = bench.matrix(w, offset)
     counts = [*range(1, ROWS_EXACT + 1), 6, 9, 15, 16, 17, 64, 65, 130]
     batches = [(m, *bench.project(bench.d.upload(x[:m]), w, handles, m, group)) for m in counts]
-    alone = [bench.project(bench.d.upload(x[i:i + 1]), w, handles, 1, group)[0]
-             for i in range(ROWS_EXACT)]
+    more = [(m, *bench.project(bench.d.upload(x[:m]), w, handles, m, group, rows=True)) for m in (6, 7, 8)]
+    alone = [bench.project(bench.d.upload(x[i:i + 1]), w, handles, 1, group)[0] for i in range(8)]
     bench.run()
     single = np.concatenate([bench.result(h, 1, w.n, "one row") for h in alone])
+    for m, handle, name in more:
+        np.testing.assert_array_equal(bench.result(handle, m, w.n, name), single[:m],
+                                      err_msg=f"{name} and single rows")
     for m, handle, name in batches:
         got = bench.result(handle, m, w.n, name)
         error = relative(from_bf16(got).astype(np.float64), exact[:m])
@@ -255,26 +267,22 @@ def check_embedding(bench, bits, table):
     ids = np.array([0, 255, 7, 7, 128], np.uint32)
     scales, biases = (np.repeat(v.astype(np.float64), 64, axis=1)[ids] for v in w.values())
     exact = (w.codes[ids] * scales + biases)
-    eps = np.float32(1e-5)
-    norm = exact / np.sqrt((exact**2).mean(-1, keepdims=True) + float(eps))
+    eps = float(np.float32(1e-5))
+    norm = exact / np.sqrt((exact**2).mean(-1, keepdims=True) + eps)
     cases = []
     for offset in (0, 1):
         handles = bench.matrix(w, offset)
-        for value in (0, int(eps.view(np.uint32))):
-            out = bench.output(ids.size * w.k)
-            bench.dispatch(b"mg15_affine_embed", [bench.d.upload(ids), *handles, out],
-                           [w.k, ids.size, value, bits, 64, int(table == F16)], (1, ids.size, 1), 256, {4})
-            cases.append((value, out))
+        cases += [(value, bench.embed(ids, w, handles, value)) for value in (0, eps)]
     bench.run()
     for value, out in cases:
-        got = bench.result(out, ids.size, w.k, "mg15_affine_embed")
+        got = bench.result(out, ids.size, w.k, "affine_embed")
         if not value:
             # fma rounds once to FP32, then the store rounds to BF16.
             np.testing.assert_array_equal(got, to_bf16(exact.astype(np.float32)))
             continue
         error = relative(from_bf16(got).astype(np.float64), norm)
         ideal = relative(from_bf16(to_bf16(norm)).astype(np.float64), norm)
-        assert error < 1.01 * ideal, f"mg15_affine_embed {label(w)}: {error:.3e}, rounding {ideal:.3e}"
+        assert error < 1.01 * ideal, f"affine_embed {label(w)}: {error:.3e}, rounding {ideal:.3e}"
     return len(cases)
 
 
@@ -289,7 +297,10 @@ def main():
         for bits in (4, 5, 6, 8):
             bench = Bench(a.host, a.metallib)
             try:
-                for n, k in ((128, 512), (256, 6656), (640, 4096), (64, 19968)):
+                # Glimmer's widths, then Gemma 4's, which are odd multiples
+                # of 64 in places.
+                for n, k in ((128, 512), (256, 6656), (640, 4096), (64, 19968),
+                             (192, 704), (128, 2112), (64, 2816), (128, 3840), (64, 5376)):
                     w = Matrix(n, k, bits, table)
                     x, aligned = check_projection(bench, w, report)
                     del bench.d.graph[:]

@@ -3,12 +3,114 @@
 #include "../src/vision_input.h"
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+
+// The image and audio input of a Gemma 4 12B file: its settings and the headers
+// of its tensors. The probe reads no weights, so the file holds none.
+typedef struct {
+  char header[4096];
+  size_t length;
+  uint64_t bytes;
+} media_file;
+
+static void tensor(media_file *f, const char *name, const char *dtype, unsigned rows,
+                   unsigned columns, unsigned depth) {
+  uint64_t bytes = (uint64_t)rows * (columns ? columns : 1) * (depth ? depth : 1) *
+                   (*dtype == 'U' ? 4 : 2);
+  char shape[48];
+  snprintf(shape, sizeof shape, depth ? "%u,%u,%u" : columns ? "%u,%u" : "%u", rows, columns, depth);
+  f->length += (size_t)snprintf(
+      f->header + f->length, sizeof f->header - f->length,
+      "%c\"%s\":{\"dtype\":\"%s\",\"shape\":[%s],\"data_offsets\":[%llu,%llu]}",
+      f->length ? ',' : '{', name, dtype, shape, (unsigned long long)f->bytes,
+      (unsigned long long)(f->bytes + bytes));
+  assert(f->length < sizeof f->header - 16);
+  f->bytes += bytes;
+}
+
+// bits 0: BF16 projections.
+static int gemma_probe(unsigned bits, const char *vision, const char *audio) {
+  char dir[] = "/tmp/quench-vision-input.XXXXXX", path[64], name[96];
+  assert(mkdtemp(dir));
+  snprintf(path, sizeof path, "%s/config.json", dir);
+  FILE *out = fopen(path, "w");
+  assert(out);
+  fprintf(out,
+          "{\"model_type\":\"gemma4_unified\",\"image_token_id\":258880,\"audio_token_id\":258881,"
+          "\"video_token_id\":258884,\"boi_token_id\":255999,\"eoi_token_id\":258882,"
+          "\"boa_token_id\":256000,\"eoa_token_index\":258883,"
+          "\"quantization\":{\"group_size\":64,\"bits\":%u},"
+          "\"vision_config\":{\"mm_embed_dim\":3840,\"mm_posemb_size\":1120,%s},"
+          "\"audio_config\":{%s}}",
+          bits ? bits : 4, vision, audio);
+  assert(!fclose(out));
+
+  media_file f = {0};
+  const struct {
+    const char *name;
+    unsigned columns;
+  } matrices[] = {{"embed_audio.embedding_projection", 640},
+                  {"embed_vision.embedding_projection", 3840},
+                  {"vision_embedder.patch_dense", 6912}};
+  for (int i = 0; i < 3; ++i) {
+    unsigned k = matrices[i].columns;
+    snprintf(name, sizeof name, "%s.weight", matrices[i].name);
+    tensor(&f, name, bits ? "U32" : "BF16", 3840, bits ? k * bits / 32 : k, 0);
+    for (int part = 0; bits && part < 2; ++part) {
+      snprintf(name, sizeof name, "%s.%s", matrices[i].name, part ? "biases" : "scales");
+      tensor(&f, name, "BF16", 3840, k / 64, 0);
+    }
+  }
+  static const char *const vectors[] = {"patch_dense.bias", "patch_ln1.weight", "patch_ln1.bias",
+                                        "patch_ln2.weight", "patch_ln2.bias",   "pos_norm.weight",
+                                        "pos_norm.bias"};
+  for (int i = 0; i < 7; ++i) {
+    snprintf(name, sizeof name, "vision_embedder.%s", vectors[i]);
+    tensor(&f, name, "BF16", i == 1 || i == 2 ? 6912 : 3840, 0, 0);
+  }
+  tensor(&f, "vision_embedder.pos_embedding", "BF16", 1120, 2, 3840);
+  f.header[f.length++] = '}';
+  while (f.length % 8)
+    f.header[f.length++] = ' ';
+  snprintf(path, sizeof path, "%s/model.safetensors", dir);
+  out = fopen(path, "wb");
+  uint64_t length = f.length;
+  assert(out && fwrite(&length, 1, 8, out) == 8 && fwrite(f.header, 1, f.length, out) == f.length);
+  assert(!fflush(out) && !ftruncate(fileno(out), (off_t)(8 + f.length + f.bytes)) && !fclose(out));
+
+  qv_connector c = qv_probe(QD_ARCH_GEMMA4, dir);
+  assert(!c.ops || c.out == 3840);
+  assert(!unlink(path));
+  snprintf(path, sizeof path, "%s/config.json", dir);
+  assert(!unlink(path) && !rmdir(dir));
+  return c.ops != NULL;
+}
+
+static void test_gemma_probe(void) {
+  const char *const vision = "\"patch_size\":16,\"pooling_kernel_size\":3,\"model_patch_size\":48",
+                    *const audio = "\"audio_embed_dim\":640,\"audio_samples_per_token\":640,"
+                                   "\"output_proj_dims\":640";
+  static const unsigned widths[] = {0, 4, 5, 6, 8};
+  for (int i = 0; i < 5; ++i)
+    assert(gemma_probe(widths[i], vision, audio));
+  assert(!gemma_probe(2, vision, audio));
+  // The published QAT files leave out the sizes that follow from the others.
+  const char *const patch = "\"patch_size\":16,\"pooling_kernel_size\":3",
+                    *const frame = "\"audio_embed_dim\":640";
+  assert(gemma_probe(4, patch, frame));
+  assert(!gemma_probe(4, "\"patch_size\":16,\"pooling_kernel_size\":2", frame));
+  assert(!gemma_probe(4, "\"patch_size\":16,\"pooling_kernel_size\":3,\"model_patch_size\":32", frame));
+  assert(!gemma_probe(4, patch, "\"audio_embed_dim\":512"));
+  assert(!gemma_probe(4, patch, "\"audio_embed_dim\":640,\"audio_samples_per_token\":320"));
+}
 
 int main(int argc, char **argv) {
   qv_prompt v = {.count = 2,
                  .images = {{.start = 3, .height = 2, .width = 3},
                             {.start = 11, .height = 3, .width = 1}}};
+  test_gemma_probe();
   assert(qv_position(NULL, 131199) == 131199);
   assert(qv_position(&v, 2) == 2 && qv_position(&v, 3) == 3);
   assert(qv_position(&v, 8) == (3 | (1 << 18) | (2 << 25)));

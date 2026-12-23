@@ -707,7 +707,7 @@ static uint32_t count_affine(const qd_op *ops, uint32_t n, uint32_t *packed, uin
   *packed = *gated = 0;
   for (uint32_t i = 0; i < n; ++i) {
     const char *name = ops[i].kernel;
-    affine += !strncmp(name, "affine_", 7);
+    affine += !strncmp(name, "affine_", 7) && strcmp(name, "affine_embed");
     *gated += strstr(name, "affine_") && strstr(name, "_swiglu");
     *packed += strstr(name, "_q4") && !strncmp(name, "mg15_", 5);
     *packed += !strncmp(name, "mg15_direct", 11) || !strncmp(name, "mg15_verify", 11);
@@ -774,7 +774,7 @@ static void test_affine_graphs(qd_op *ops, uint8_t *plan) {
           assert(affine == 52u * 7u + split + (logits ? 1u : 0u) - skipped);
           // The assistant's projections of the prompt stay packed.
           assert(!packed == !draft);
-          assert(!strcmp(ops[0].kernel, "mg15_affine_embed") && ops[0].params[2]);
+          assert(!strcmp(ops[0].kernel, "affine_embed") && ops[0].params[2]);
           assert(ops[0].params[3] == f.bits && ops[0].params[4] == 64u);
           assert(ops[0].params[5] == (f.table == QD_TYPE_F16));
         }
@@ -798,7 +798,7 @@ static void test_affine_graphs(qd_op *ops, uint8_t *plan) {
         assert(!qd_plan_ops(ops, n, plan) && g.scratch.bytes == primed);
         check_kernels(&g, ops, n);
         assert(count_affine(ops, n, &packed, &gated) == 1u && packed && !gated);
-        assert(!strcmp(ops[0].kernel, "mg15_affine_embed") && !ops[0].params[2]);
+        assert(!strcmp(ops[0].kernel, "affine_embed") && !ops[0].params[2]);
         assert(!strcmp(ops[n - 4].kernel,
                        qd_affine_kernels(f)[rows <= 6 ? rows - 2 : QD_AFFINE_TILE]));
         // One proposal never uses the shortlist.
