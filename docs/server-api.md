@@ -161,7 +161,8 @@ A function with `"strict": true` gets arguments that follow its `parameters`. So
 `/v1/messages` takes the same requests as `tool_choice` `any` and `tool`, `disable_parallel_tool_use`, `strict` on a tool and `output_config.format`.
 
 - **Limits.** A reply cut off by `max_tokens` has `finish_reason` `length` and its JSON is incomplete.
-- **Prompt.** The model isn't told about `response_format`. Say in a message what the fields mean.
+- **Prompt.** The model isn't told about `response_format`. Put the schema in a message too, or say there what each field means. Without that, replies have the right form but often [the wrong content](experiments.md#december-22-2026-replies-held-to-a-json-schema-or-a-tool-call).
+- **Speed.** Qwen4 wrote the same JSON within 3% of its normal speed.
 - **Errors.** A request the server cannot honour gets HTTP 400 before it queues. The error's `param` names the field, and the message gives the place in the schema, such as `response_format: "not" is not supported (at #/properties/b)`.
 
 #### Supported JSON Schema

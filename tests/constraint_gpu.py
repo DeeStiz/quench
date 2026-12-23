@@ -3,7 +3,9 @@
   1. A constraint that refuses nothing leaves greedy and seeded replies alone.
   2. A rule that depends on the IDs before is never broken, with and without
      drafts, and when the reply is paused and resumed.
-  3. Drafted and plain greedy replies agree under the rule, if they agree without it.
+  3. Drafted greedy replies under the rule are the plain ones. They may part only
+     where the two IDs score within TIE, since some families round a block of
+     rows differently from single rows.
 
   quench-build gpu --consumers-paused -- python3.15 tests/constraint_gpu.py \\
       MODEL [--copy-gram 8] [--dflash DIR] [--kv-cache nvfp4]
@@ -11,6 +13,8 @@
 import argparse
 import os
 from pathlib import Path
+import struct
+import tempfile
 
 # Blocks of any width then pick the IDs of plain decoding.
 os.environ["QUENCH_QWEN4_VERIFY"] = os.environ["QUENCH_QWEN35_DECODE"] = "rows"
@@ -19,6 +23,7 @@ from turn_state_parity_gpu import make_prompt_ids, run_session
 
 TEXT = ("Repeat these lines exactly, then add four more in the same style.\n"
         + "".join(f"item {i}: colour red, size {i * 3}, shelf A{i}\n" for i in range(1, 9)))
+TIE = 0.25
 SAMPLING = {"temperature": 0.8, "top_p": 0.95, "top_k": 40, "seed": 11}
 
 
@@ -29,6 +34,14 @@ def obeys(ids, every):
             return False
         last = i
     return True
+
+
+def score(dump, length, at, token):
+    """The BF16 score of token behind output ID `at`, from stream_cli's dump."""
+    row = dump.stat().st_size // length
+    with dump.open("rb") as f:
+        f.seek(at * row + 2 * token)
+        return struct.unpack("<f", b"\0\0" + f.read(2))[0]
 
 
 def main():
@@ -58,9 +71,12 @@ def main():
         drafts["copy_gram"] = a.copy_gram
     if a.dflash:
         drafts["dflash"] = str(a.dflash)
-    replies = {}
+    replies, scratch = {}, tempfile.TemporaryDirectory()
+    dumps = {i: Path(scratch.name) / str(i) for i in (0, 2, 3)}
     for name, extra in (("plain", {"plain": True}), ("drafted", drafts)):
-        r = run_session(a.build / "stream_cli", {**opened, **extra}, requests)
+        asked = [{**q, "dump": str(dumps[i])} if name == "plain" and i in dumps else q
+                 for i, q in enumerate(requests)]
+        r = run_session(a.build / "stream_cli", {**opened, **extra}, asked)
         out = [x["out"] for x in r]
         assert out[1] == out[0], f"{name}: checking every ID changed the greedy reply"
         assert out[5] == out[4], f"{name}: checking every ID changed the seeded reply"
@@ -73,12 +89,16 @@ def main():
         assert out[8] + out[10] == out[2], f"{name}: pausing changed the reply under the rule"
         replies[name] = out
         print(f"{name}: drafts accepted {r[0]['accepted']}/{r[0]['proposed']}, under the rule "
-              f"{r[2]['accepted']}/{r[2]['proposed']}, refused {r[2]['held'][1]} of {a.max_tokens}")
-    for i in (0, 2, 3):
-        same = replies["plain"][i] == replies["drafted"][i]
-        assert same or replies["plain"][0] != replies["drafted"][0], f"drafts changed request {i}"
-        if not same:
-            print(f"note: plain and drafted differ on request {i}, as they do without a rule")
+              f"{r[2]['accepted']}/{r[2]['proposed']} and {r[3]['accepted']}/{r[3]['proposed']}, "
+              f"refused {r[2]['held'][1]} and {r[3]['held'][1]} of {a.max_tokens}")
+    for i, dump in dumps.items():
+        plain, drafted = replies["plain"][i], replies["drafted"][i]
+        at = next((k for k, (x, y) in enumerate(zip(plain, drafted)) if x != y), None)
+        if at is None:
+            continue
+        gap = score(dump, len(plain), at, plain[at]) - score(dump, len(plain), at, drafted[at])
+        print(f"request {i}: drafted parts from plain at ID {at}, {gap:.4f} apart")
+        assert 0 <= gap <= TIE, f"drafts changed request {i}"
     print(f"PASS constraint ({a.model.name})")
 
 

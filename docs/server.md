@@ -349,6 +349,8 @@ With `--api-key`, also pass `additionalHeaders: ["Authorization": "Bearer KEY"]`
 
 Conversations, streaming, tools, images, `respond(to:generating:)` and `toolCallingMode: .required` work. The framework doesn't tell the model about your `@Generable` type, so say in the prompt what you want in each field.
 
+With `.required`, the framework asks for another call after every result. Throw an error from the tool to stop, or [change the mode](https://developer.apple.com/documentation/foundationmodels/generationoptions/toolcallingmode-swift.struct) after the first call.
+
 The package needs macOS 27. On macOS 26, call [`/v1/chat/completions`](server-api.md) from your app directly, for example with `URLSession`.
 
 ## Tests
