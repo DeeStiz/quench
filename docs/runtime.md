@@ -57,7 +57,7 @@ Plain language models run on one engine. It reads the model's sizes and settings
 | --- | --- | --- |
 | Qwen3 | `qwen3`, `Qwen3ForCausalLM` | [`mlx-community/Qwen3-0.6B-4bit`](https://huggingface.co/mlx-community/Qwen3-0.6B-4bit), [compared with FP32](experiments.md#december-22-2026-qwen3-on-the-shared-decoder). Other dense Qwen3 sizes use the same code but have not been run |
 | Llama 3 | `llama`, `LlamaForCausalLM` | [`mlx-community/Llama-3.2-1B-Instruct-4bit`](https://huggingface.co/mlx-community/Llama-3.2-1B-Instruct-4bit), [compared with FP32](experiments.md#december-23-2026-llama-on-the-shared-decoder). Llama 3.1 8B uses the same code but has only been checked for prompts and memory |
-| GLM-4.7-Flash | `glm4_moe_lite`, `Glm4MoeLiteForCausalLM` | [`mlx-community/GLM-4.7-Flash-4bit`](https://huggingface.co/mlx-community/GLM-4.7-Flash-4bit), 16.9 GB. Other GLMs are refused; `quench check` [recognises GLM-5.4](roadmap-models.md#glm-54) |
+| GLM-4.7-Flash | `glm4_moe_lite`, `Glm4MoeLiteForCausalLM` | [`mlx-community/GLM-4.7-Flash-4bit`](https://huggingface.co/mlx-community/GLM-4.7-Flash-4bit), 16.9 GB, [compared with FP32](experiments.md#december-23-2026-glm-47-flash-on-the-shared-decoder). Other GLMs are refused; `quench check` [recognises GLM-5.4](roadmap-models.md#glm-54) |
 
 A DFlash2 or DSpark draft model also declares `model_type: qwen3`. It has another class, and Quench refuses it as a chat model.
 

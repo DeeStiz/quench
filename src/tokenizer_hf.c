@@ -299,6 +299,8 @@ static int load_root(qt_tokenizer *t, json_t *root, const char *path, char *erro
       by_id[id] = c;
       is_raw[id] = 1;
       t->special_ids[t->special_count++] = id;
+      if (*c && *c != '<')
+        t->special_start[(uint8_t)*c] = 1, t->special_starts = 1;
     }
   }
 

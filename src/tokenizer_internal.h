@@ -60,6 +60,8 @@ struct qt_tokenizer {
   size_t *decoded_offsets;
   uint32_t *special_ids;
   uint32_t special_count;
+  uint8_t special_start[256]; // whether a special token starts with this byte, other than "<"
+  int special_starts;         // whether any does
   int nfc; // normalize text to NFC first
   qt_split split;
   uint32_t *added_table, added_mask;

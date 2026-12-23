@@ -8,9 +8,12 @@ bits, with mlx-lm's logits for them in float32 and in BF16. It needs only the
 CPU. run compares Quench's logits: prompts of one row up to several chunks, then
 one row at a time. The median error of a prompt's rows against float32 may be at
 most LIMIT times that of mlx-lm's BF16. (Not the largest: random routers nearly
-tie, so in any precision a few rows take another expert.) Replies with copied drafts, whose rows are verified in blocks, must
-equal the plain ones: a row's result does not depend on the block it is in. run it
-inside the GPU guard.
+tie, so in any precision a few rows take another expert.) Replies with copied
+drafts must equal the plain ones up to a near tie: a block that crosses 128, 256,
+... positions splits the cached rows into other parts than a single row does, and
+so rounds differently. Where a reply leaves the plain one, both choices must be
+within TIE of float32's best, in standard deviations of its logits. run it inside
+the GPU guard.
 """
 import json
 from pathlib import Path
@@ -20,6 +23,7 @@ import sys
 import numpy as np
 
 STEPS, VOCAB, CHUNK, LIMIT = 6, 1024, 256, 3.0
+TIE = 0.05  # the engine's own error is about 0.01, and the largest of 1,024 IDs is some four times that
 PROMPTS = (1, 2, 15, 16, 17, 255, 700)
 # Sizes that the 30B model has not: heads, a query bottleneck and experts of
 # other widths, and two shared experts.
@@ -93,6 +97,18 @@ def error(got, truth):
     return np.sqrt(((got - truth) ** 2).mean(-1) / (spread ** 2).mean(-1))
 
 
+def leaves(root, ids, plain, other):
+    """How far below float32's best the choices are where two replies part, or None. CPU only."""
+    if plain == other:
+        return None
+    from decoder_oracle import f32_logits
+    at = next((i for i, (a, b) in enumerate(zip(plain, other)) if a != b), None)
+    if at is None:
+        return len(plain), float("inf")  # one just stops
+    y = np.array(f32_logits(root, [ids + plain[:at]])[0][-1])
+    return at, float((y.max() - y[[plain[at], other[at]]].min()) / y.std())
+
+
 def run_all(folder, cli, stream, metallib):
     failed = 0
     for name, bits in CASES:
@@ -114,11 +130,13 @@ def run_all(folder, cli, stream, metallib):
         prompts = [x[:24] * 3 for x in ids if len(x) >= 24]
         replies = [talk(stream, {"open": base | {"copy_gram": gram}},
                         *({"ids": x, "max_tokens": 200} for x in prompts), {"close": True})[1:-1] for gram in (0, 2)]
-        same = [a["out"] == b["out"] for a, b in zip(*replies)]
+        parted = [leaves(root, x, a["out"], b["out"]) for x, a, b in zip(prompts, *replies)]
+        good = all(p is None or p[1] <= TIE for p in parted)
         used = sum(b["accepted"] for b in replies[1]), sum(b["proposed"] for b in replies[1])
-        failed += not all(same) or not used[1]
-        print(f"{'ok' if all(same) and used[1] else 'FAILED':6} {name}, {bits} bits, copied drafts: {sum(same)} of "
-              f"{len(same)} replies the same, {used[0]} of {used[1]} IDs accepted", flush=True)
+        failed += not good or not used[1]
+        print(f"{'ok' if good and used[1] else 'FAILED':6} {name}, {bits} bits, copied drafts: {parted.count(None)} of "
+              f"{len(parted)} replies the same, {used[0]} of {used[1]} IDs accepted"
+              + "".join(f", one leaves at ID {p[0]}, {p[1]:.4f} below the best" for p in parted if p), flush=True)
     sys.exit(bool(failed))
 
 
