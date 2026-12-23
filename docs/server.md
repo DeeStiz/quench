@@ -315,7 +315,7 @@ OpenCode v2.6.0 and later support [gateway model discovery](https://opencode.ai/
 }
 ```
 
-The path is relative to the server origin. Replace `unused` with your configured key if required. Quench returns OpenRouter-format metadata locally. Chat still goes to the same Quench server. Only general chat models appear in this list. Dust's fixed single-turn protocol and separate media, embedding and classification lanes stay out of the picker. Capabilities include supported input types and tool calling. The output reserve is a quarter of the context, capped at 16,384 tokens.
+The path is relative to the server origin. Replace `unused` with your configured key if required. Quench returns OpenRouter-format metadata locally. Chat still goes to the same Quench server. Only general chat models appear in this list. Dust's fixed single-turn protocol and separate media, embedding and classification lanes stay out of the picker. Capabilities include supported input types, tool calling and the [thinking options](server-api.md#thinking-options), from which OpenCode builds each model's effort menu. It has no entry for the model's default. For a model that can turn thinking off, OpenCode asks for its short session titles with `none`. The output reserve is a quarter of the context, capped at 16,384 tokens.
 
 OpenCode checks for changes every ten minutes and when its configuration changes. To check each side, compare `curl -fsS http://127.0.0.1:8090/v1/opencode/models` with `opencode models | grep '^quench/'`. The first request after a new drop can take longer while Quench checks the files.
 

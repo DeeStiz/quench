@@ -97,6 +97,10 @@ json_t *qc_nemotron_decode(const char *raw, size_t n, const json_t *schema);
 // Shared decoder families: 1 when prompts that ask for thinking end inside
 // <think>. The model opens it itself otherwise.
 int qc_decoder_opens_thinking(const qt_tokenizer *t);
+// What the checkpoint's own template says: whether the model thinks, and
+// whether enable_thinking turns that off. -1 with the reason in error.
+int qc_decoder_thinking(const qt_tokenizer *t, bool *thinks, bool *can_stop, char *error,
+                        size_t error_size);
 int qc_xml_read_call(qc_parser *p,
                      json_t *(*decode_fn)(const char *, size_t, const json_t *),
                      int map_crlf);
@@ -110,8 +114,6 @@ struct qc_chat_ops {
   // Reads what the family needs from the checkpoint, or says why it can't.
   // NULL when it needs nothing.
   int (*prepare)(const qt_tokenizer *t, char *error, size_t error_size);
-  int (*effort)(int enable_thinking, const char *effort, int *out, char *error,
-                size_t error_size);
   uint32_t (*stop_ids)(const qt_tokenizer *t, uint32_t stops[3]);
   uint32_t (*reasoning_close_id)(const qt_tokenizer *t);
   int (*render)(const qt_tokenizer *t, qc_segments *s, const json_t *messages,

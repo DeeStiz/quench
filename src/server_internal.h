@@ -62,6 +62,7 @@ typedef struct {
   uint64_t glimmer_prefix_bytes;
   const char *park_dir;
   uint64_t park_disk_bytes;
+  qc_thinking thinking; // set before arch when that is only known later
 } model_slot;
 
 typedef struct {

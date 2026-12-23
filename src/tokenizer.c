@@ -129,6 +129,57 @@ static void set_format(qt_tokenizer *t, qd_arch family) {
   t->quirks = f ? f->tokenizer_quirks : 0;
 }
 
+// The quirks that a family's checkpoints differ by, from what they ship.
+static uint32_t template_quirks(const char *directory, int format, const json_t *cfg) {
+  uint32_t quirks = 0;
+  if (format == QT_FORMAT_QWEN35 && qd_is_dust(cfg, directory))
+    quirks |= QD_TOK_DUST;
+  else if (format == QT_FORMAT_QWEN35 ||
+           format == QT_FORMAT_NEMOTRON_H || format == QT_FORMAT_LFM3 ||
+           format == QT_FORMAT_GEMMA4) {
+    char tpl_path[4096];
+    size_t tpl_bytes = 0;
+    snprintf(tpl_path, sizeof tpl_path, "%s/chat_template.jinja", directory);
+    char *tpl = read_file(tpl_path, &tpl_bytes);
+    // Without a template, only E2B and E4B have per-layer inputs.
+    if (!tpl && format == QT_FORMAT_GEMMA4) {
+      const json_t *text = json_object_get(cfg, "text_config");
+      if (json_integer_value(json_object_get(json_is_object(text) ? text : cfg,
+                                             "hidden_size_per_layer_input")) > 0)
+        quirks |= QD_TOK_GEMMA_PLAIN_REPLY;
+    }
+    if (tpl) {
+      if (tpl_bytes < 65536) {
+        if (format == QT_FORMAT_QWEN35 &&
+            strstr(tpl, "Reasoning effort is set to xhigh."))
+          quirks |= QD_TOK_QWEN38_TEMPLATE;
+        else if (format == QT_FORMAT_NEMOTRON_H &&
+                 strstr(tpl, "render_tool_as_user") &&
+                 strstr(tpl, "truncate_history_thinking if truncate_history_thinking is defined else False"))
+          quirks |= QD_TOK_CASCADE3_TEMPLATE;
+        else if (format == QT_FORMAT_LFM3 &&
+                 strstr(tpl, "parse_content(messages[0][\"content\"]) | trim"))
+          quirks |= QD_TOK_LFM3_TRIM_TEMPLATE;
+        else if (format == QT_FORMAT_GEMMA4 &&
+                 !strstr(tpl, "<|channel>thought\\n<channel|>"))
+          quirks |= QD_TOK_GEMMA_PLAIN_REPLY;
+      }
+      free(tpl);
+    }
+  }
+  return quirks;
+}
+
+uint32_t qt_quirks_in(const char *directory, qd_arch family) {
+  const qd_model_family *f = qd_family(family);
+  char path[4096];
+  int n = snprintf(path, sizeof path, "%s/config.json", directory);
+  json_t *cfg = n > 0 && (size_t)n < sizeof path ? json_load_file(path, 0, NULL) : NULL;
+  uint32_t quirks = (f ? f->tokenizer_quirks : 0) | template_quirks(directory, (int)family, cfg);
+  json_decref(cfg);
+  return quirks;
+}
+
 static int load(qt_tokenizer *t, const char *directory, char *error,
                 size_t size) {
   char path[4096];
@@ -160,41 +211,7 @@ static int load(qt_tokenizer *t, const char *directory, char *error,
       snprintf(config_path, sizeof config_path, "%s/config.json", directory);
       json_t *cfg = json_load_file(config_path, 0, NULL);
       set_format(t, qd_chat_family_of_config(cfg));
-      if (t->format == QT_FORMAT_QWEN35 && qd_is_dust(cfg, directory))
-        t->quirks |= QD_TOK_DUST;
-      else if (t->format == QT_FORMAT_QWEN35 ||
-               t->format == QT_FORMAT_NEMOTRON_H || t->format == QT_FORMAT_LFM3 ||
-               t->format == QT_FORMAT_GEMMA4) {
-        char tpl_path[4096];
-        size_t tpl_bytes = 0;
-        snprintf(tpl_path, sizeof tpl_path, "%s/chat_template.jinja", directory);
-        char *tpl = read_file(tpl_path, &tpl_bytes);
-        // Without a template, only E2B and E4B have per-layer inputs.
-        if (!tpl && t->format == QT_FORMAT_GEMMA4) {
-          const json_t *text = json_object_get(cfg, "text_config");
-          if (json_integer_value(json_object_get(json_is_object(text) ? text : cfg,
-                                                 "hidden_size_per_layer_input")) > 0)
-            t->quirks |= QD_TOK_GEMMA_PLAIN_REPLY;
-        }
-        if (tpl) {
-          if (tpl_bytes < 65536) {
-            if (t->format == QT_FORMAT_QWEN35 &&
-                strstr(tpl, "Reasoning effort is set to xhigh."))
-              t->quirks |= QD_TOK_QWEN38_TEMPLATE;
-            else if (t->format == QT_FORMAT_NEMOTRON_H &&
-                     strstr(tpl, "render_tool_as_user") &&
-                     strstr(tpl, "truncate_history_thinking if truncate_history_thinking is defined else False"))
-              t->quirks |= QD_TOK_CASCADE3_TEMPLATE;
-            else if (t->format == QT_FORMAT_LFM3 &&
-                     strstr(tpl, "parse_content(messages[0][\"content\"]) | trim"))
-              t->quirks |= QD_TOK_LFM3_TRIM_TEMPLATE;
-            else if (t->format == QT_FORMAT_GEMMA4 &&
-                     !strstr(tpl, "<|channel>thought\\n<channel|>"))
-              t->quirks |= QD_TOK_GEMMA_PLAIN_REPLY;
-          }
-          free(tpl);
-        }
-      }
+      t->quirks |= template_quirks(directory, t->format, cfg);
       // Decision uses the same BPE rules as Lightning, but has no chat protocol.
       const char *arch = json_string_value(json_array_get(json_object_get(cfg, "architectures"), 0));
       if (arch && !strcmp(arch, "NemotronForDecision") && t->format == QT_FORMAT_PLAIN)

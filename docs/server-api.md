@@ -11,7 +11,7 @@ Companion to [server.md](server.md) and [server-lanes.md](server-lanes.md).
 - `GET /health` reports service health.
 - `GET /v1/quench/queue` reports the [request queue](server.md#request-queue): the running request's age, the requests waiting, and counts since startup.
 - `GET /v1/opencode/models` serves [OpenCode discovery](server.md#pointing-a-client-at-it) with the same API key policy as `/v1/models`.
-- `GET /v1/models` lists registered and discovered IDs. `GET /v1/models/:id` looks up a URL-encoded ID and returns HTTP 404 (`model_not_found`) for an unknown ID. Both report the configured capacity as `context_length` and `max_model_len`, and each LLM's [planned memory](server.md#memory-planning) as `quench.memory`.
+- `GET /v1/models` lists registered and discovered IDs. `GET /v1/models/:id` looks up a URL-encoded ID and returns HTTP 404 (`model_not_found`) for an unknown ID. Both report the configured capacity as `context_length` and `max_model_len`, and each LLM's [planned memory](server.md#memory-planning) as `quench.memory`. `reasoning` holds the model's [thinking options](#thinking-options).
 - `POST /v1/models/load` selects a registered model without generating a reply. See [selecting a model](#selecting-a-model).
 - `POST /v1/images/generations` and `POST /v1/images/edits` (multipart `image` + `prompt`) run FLUX.2 Klein 4B (`256`–`2048` multiples of 16) on `QL_LANE_IMAGE`.
 - `POST /v1/audio/speech` and `POST /v1/audio/transcriptions` run Supertonic 2 TTS (44.1 kHz) and Qwen3-ASR 0.6B on CPU ONNX without GPU contention. A [Qwen3-TTS](qwen3-tts.md#stage-d-server-voice-lane) Base or CustomVoice model answers `POST /v1/audio/speech` with 24 kHz audio on Metal (CustomVoice needs no `--tts-voice`, falls back from OpenAI default voice names, and rejects unknown speaker names with HTTP 400 listing valid speakers). Pass optional `"language"` (default `"auto"`, rejected with 400 if unknown on Qwen3-TTS), `"response_format": "wav" | "b64_json" | "pcm"`, and `"stream": true` or `"stream_format": "audio"` for chunked streaming audio (`audio/wav` with streaming `0xFFFFFFFF` sizes or raw s16le `audio/pcm`, with `X-Sample-Rate`, `X-Audio-Channels: 1` and `X-Audio-Format: s16le`; HTTP 200 headers wait for the first audio chunk so 400/500/503 errors stay JSON; streaming + `"b64_json"` returns 400). It returns 503 when Qwen3-TTS Metal memory does not fit. `/v1/models` exposes `quench.streaming`, `quench.sample_rate`, and for Qwen3-TTS `quench.variant`, `quench.size` (when set), and sorted `quench.speakers` (when present). Real-weight GPU verification currently covers 1.7B-Base only; CustomVoice and 0.6B have synthetic test coverage.
@@ -184,13 +184,44 @@ The last row is what the API documentation advises for models without this role.
 
 A tool with `defer_loading: true` stays out of the prompt until a `tool_addition` block, or a `tool_reference` block in a tool result, names it. Tools are listed at the start of the prompt, so after a change the model reads the whole prompt again.
 
+### Thinking options
+
+`/v1/models`, `/v1/models/:id` and `/v1/opencode/models` say what each chat model's thinking can be set to, in a `reasoning` object with the names OpenRouter uses. This is Qwen4's:
+
+```json
+"reasoning": {"mandatory": false, "default_enabled": true, "supported_efforts": ["xhigh", "high", "low", "none"], "default_effort": "high"}
+```
+
+| Model | Thinking | `supported_efforts` | `default_effort` |
+|---|---|---|---|
+| Qwen4 | Levels | `xhigh`, `high`, `low`, `none` | `high` |
+| Inkling-2 | Levels | `xhigh`, `high`, `medium`, `low`, `minimal`, `none` | `high` |
+| Qwen3.8, Sabi-Noema 1.5 | Levels | `xhigh`, `medium`, `low`, `none` | `xhigh` |
+| Muse Glimmer 1.5 | Levels | `xhigh`, `high`, `medium`, `low` | `xhigh` |
+| Mistral 5 NemoChonk | Levels | `max`, `high`, `low` | `high` |
+| Nemotron-H, Cascade 3 | On or off | `high`, `none` | `high` |
+| LFM3 | On or off | `high`, `none` | `high` |
+| Qwen3 | On or off | `high`, `none` | `high` |
+| Qwen3.5, Ornith-1.5 | On or off | `high`, `none` | `none` |
+| Gemma 4 | On or off | `high`, `none` | `none` |
+| DeepSeek-R1-0528-Qwen3 | Always on | | |
+| Llama 3, Dust | None | | |
+
+- Every listed effort gives a prompt of its own. The options come from one table in [`src/chat_thinking.c`](../src/chat_thinking.c), which also reads each request's effort, and `make thinking-options-test` checks them, and this list, against the prompts.
+- A model that only turns thinking on or off lists `high` and `none`. `quench.thinking` in `/v1/models` tells the two kinds apart: `levels`, `switch`, `always` or `never`.
+- `mandatory` is true for a model that can't stop thinking. `reasoning_effort: "none"` and `enable_thinking: false` then get a 400.
+- A model that always thinks and has nothing to set has an empty `supported_efforts` and no `default_effort`. A model that never thinks has no `reasoning` at all.
+- For Qwen3, DeepSeek and Llama the options come from the checkpoint's own chat template, so another release can differ from the table.
+
+`reasoning_effort` takes `none` (or `off`), `minimal`, `low`, `medium`, `high`, `xhigh` and `max` with every model, because clients send one without knowing the model. An effort that the model doesn't list becomes the next higher one it has, or its highest. `max` and `xhigh` are the same. A model that never thinks accepts every effort and ignores it. `enable_thinking: true` without an effort uses the model's default, or `high` where the default is off.
+
 ### Thinking and effort on `/v1/messages`
 
 | Field | Effect |
 |---|---|
 | `thinking.type: "adaptive"` | Thinking is on, and the model decides how long |
 | `thinking.type: "enabled"` | Thinking is on. `budget_tokens` limits it on Qwen4 |
-| `thinking.type: "disabled"` | Thinking is off, and the effort is ignored |
+| `thinking.type: "disabled"` | Thinking is off, and the effort is ignored. A model that [always thinks](#thinking-options) answers with a 400 |
 | `output_config.effort` | `low`, `medium`, `high`, `xhigh` or `max`, used as `reasoning_effort`. A model with fewer levels uses a near one |
 
 Quench returns the full thinking text whatever `thinking.display` says, without a signature. Send it back unchanged: with some models it is part of the next prompt. `context_management` is ignored, so nothing is cleared from the history.
@@ -385,7 +416,7 @@ limit. Earlier forks without a matching prompt snapshot recompute from zero.
 
 The converted [NemoChonk](nemochonk.md#chat-server) checkpoint (`tools/nemochonk_convert.py`) runs as an alternate: `--alt-model ~/.quench/models/NemoChonk-95B-A7B-KS33mg-quench`. It [plans 34.03 GiB](nemochonk.md#memory-plan-srcplan_mistral5c) at the default 65,536 positions with copied drafts ("tight" on the 48 GiB M5 Max) with BF16 KV whatever `--kv-cache` says.
 
-- **Requests.** System, multi-turn, tools and streaming work as for other families, with the Mistral v15 format checked against mistral-common. The model always reasons. `reasoning_effort` maps `minimal`/`low` to low, `medium`/`high` to high and `xhigh`/`max` to max, with high as the default. `"none"` and `enable_thinking: false` get 400. Earlier reasoning is always rendered, and `preserve_thinking` is ignored.
+- **Requests.** System, multi-turn, tools and streaming work as for other families, with the Mistral v15 format checked against mistral-common. The model always reasons. It has [three efforts](#thinking-options): low, high and max, with high as the default. `"none"` and `enable_thinking: false` get 400. Earlier reasoning is always rendered, and `preserve_thinking` is ignored.
 - **Limits.**
   - [Prefix reuse](nemochonk.md#prefix-reuse) keeps the active conversation and its last prompt. Repeating a prompt reuses all its IDs. A continuation, including the next turn, resumes at the end of the last prompt and replays the previous reply as prefill, so its reply equals a fresh request's; `cached_tokens` counts only the prompt. An earlier edit or a model switch starts a fresh prefill. With `--park`, a conversation another request would overwrite moves to host memory and comes back at its prompt when its IDs return ([parking](nemochonk.md#parking)). Pass `--no-reuse` to turn this off.
   - No MTP and no image input. Copied drafts are on by default.

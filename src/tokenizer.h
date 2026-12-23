@@ -47,6 +47,8 @@ uint32_t qt_vocab(const qt_tokenizer *t);
 int qt_format(const qt_tokenizer *t);
 // QD_TOK_* behaviours of the format's family.
 uint32_t qt_quirks(const qt_tokenizer *t);
+// The same for a checkpoint of this family, without reading its vocabulary.
+uint32_t qt_quirks_in(const char *directory, qd_arch family);
 // Appends the IDs of len bytes of UTF-8 text. allow_special recognizes the
 // special-token strings (tiktoken's allowed_special="all"); otherwise they are
 // ordinary text (disallowed_special=()). Returns 0, or -1 out of memory.

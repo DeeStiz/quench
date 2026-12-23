@@ -248,36 +248,6 @@ uint32_t qc_auto_budget(const json_t *messages, const json_t *tools) {
   return 0;
 }
 
-int qc_effort(int enable_thinking, const char *effort, int *out, char *error,
-              size_t size) {
-  int level = -1;
-  if (effort) {
-    static const struct { const char *name; int value; } map[] = {
-        {"off", QC_EFFORT_OFF}, {"low", QC_EFFORT_LOW},
-        {"high", QC_EFFORT_HIGH}, {"xhigh", QC_EFFORT_XHIGH}};
-    for (size_t i = 0; i < sizeof map / sizeof *map; ++i)
-      if (!strcmp(effort, map[i].name))
-        level = map[i].value;
-    if (level < 0)
-      return qc_fail(error, size,
-                  "unsupported reasoning_effort value: '%s', expected one of "
-                  "xhigh, high, low, off",
-                  effort);
-  }
-  // THINKING_MAPPING
-  if (enable_thinking < 0)
-    *out = level < 0 ? QC_EFFORT_HIGH : level;
-  else if (!enable_thinking && (level < 0 || level == QC_EFFORT_OFF))
-    *out = QC_EFFORT_OFF;
-  else if (enable_thinking && level != QC_EFFORT_OFF)
-    *out = level < 0 ? QC_EFFORT_HIGH : level;
-  else
-    return qc_fail(error, size, "conflicting thinking settings: enable_thinking=%s "
-                "reasoning_effort=%s",
-                enable_thinking ? "True" : "False", effort ? effort : "None");
-  return 0;
-}
-
 static void render_content(qc_segments *s, const json_t *content) {
   if (!content || json_is_null(content))
     return;
@@ -754,7 +724,6 @@ static int qwen4_read_call(qc_parser *p) {
 
 const qc_chat_ops qc_qwen4_chat_ops = {
     .format = QT_FORMAT_QWEN4,
-    .effort = qc_effort,
     .stop_ids = qwen4_stop_ids,
     .reasoning_close_id = qwen4_reasoning_close_id,
     .render = qwen4_render,

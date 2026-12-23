@@ -67,7 +67,7 @@ The renderer follows mistral-common's `InstructTokenizerV15` with the V15 normal
 - There is no generation header: the model opens `[THINK]` itself after `[/INST]` or `[/TOOL_RESULTS]`.
 - Validation runs on the normalized messages, as mistral-common does. It covers the first and last roles (only a final assistant is refused; a final system message renders, as mistral-common 2.0.0rc1 allows), role order, assistant content or calls, call IDs present, function names, and results paired with the latest calls by ID.
 
-Reasoning effort comes from `tekken.json`'s `model_settings_builder`: `low`, `high` (the default) or `max`. `xhigh` is taken as max. Any other value (`medium`, `none` and so on) and `enable_thinking=false` are refused with the reason: this model always reasons. The stop ID is `</s>` and the reasoning close is `[/THINK]`.
+Reasoning effort comes from `tekken.json`'s `model_settings_builder`: `low`, `high` (the default) or `max`. `xhigh` is taken as max, `medium` as high and `minimal` as low, though mistral-common refuses those names. `none` and `enable_thinking=false` are refused with the reason: this model always reasons. The stop ID is `</s>` and the reasoning close is `[/THINK]`.
 
 The response parser reads `[THINK]...[/THINK]` as reasoning, then content, and each `[TOOL_CALLS]name[ARGS]{json}` as one call, ending at the next `[TOOL_CALLS]` or `</s>`.
 
@@ -75,7 +75,7 @@ The response parser reads `[THINK]...[/THINK]` as reasoning, then content, and e
 
 Tried and dropped: the oracle was first mistral-common 1.13.1. It renders an empty `reasoning` field as `[THINK][/THINK]` and validates the request before merging messages, so two of 39 cases differed. 2.0.0rc1 treats empty reasoning as absent, as the generated chat templates do, and validates after merging. Quench follows 2.0.0rc1.
 
-The registry has no reasoning-effort capability (`QD_CAP_*`): effort is handled by the chat format and the provider policy row (thinking preserved across turns).
+The registry has no reasoning-effort capability (`QD_CAP_*`): its levels are a row in [`src/chat_thinking.c`](../src/chat_thinking.c), and the provider policy row has thinking preserved across turns.
 
 ### Memory plan (`src/plan_mistral5.c`)
 
@@ -592,7 +592,7 @@ build/quench-server ~/.quench/models/Qwen4-35B-A3B-abliterated-oQ4-mtp ... \
 The model ID is the folder name, `NemoChonk-95B-A7B-KS33mg-quench`, unless it is given as `NAME=DIR`. With a 2,048-row chunk the defaults, copied drafts included, plan 34.03 GiB at 65,536 positions. The 131,072-position plan is 34.59 GiB. Both are tight on the 48 GiB M5 Max. See [token embedding memory](#token-embedding-memory) for measured allocations.
 
 - **Chat format.** `src/chat_mistral5.c` handles system messages (`developer` too), multi-turn history, tools, tool calls and results. Reasoning from earlier assistant turns (`reasoning_content` or `reasoning`) is always rendered, as mistral-common does. `chat_template_kwargs.preserve_thinking` is accepted and ignored.
-- **Reasoning effort.** The model always reasons. Requests go through the server's mapping: `minimal` and `low` become low, `medium` and `high` become high, and `xhigh` and `max` become max. With no effort, the default is high. `reasoning_effort: "none"` and `enable_thinking: false` are refused with 400 ("use reasoning_effort=low"). `reasoning_budget` is Qwen4-only and is refused.
+- **Reasoning effort.** The model always reasons. Requests go through the server's mapping: `minimal` and `low` become low, `medium` and `high` become high, and `xhigh` and `max` become max. With no effort, the default is high. `reasoning_effort: "none"` and `enable_thinking: false` are refused with 400, naming the lowest effort. `reasoning_budget` is Qwen4-only and is refused.
 - **Replies.** `[THINK]…[/THINK]` becomes `reasoning_content`, and `[TOOL_CALLS]name[ARGS]{json}` becomes `tool_calls` with finish reason `tool_calls`. Streaming, stop strings, `max_tokens` (finish `length`) and the `</s>` stop ID behave as for other families.
 - **[Prefix reuse](#prefix-reuse).** The engine resumes at the last prompt and replays the rest, so a reused reply equals a fresh one. `usage.prompt_tokens_details.cached_tokens` counts the input IDs actually skipped. [Parking](#parking) keeps other conversations in host memory.
 - **Sampling.** The policy defaults are temperature 0.7, top-p 0.95, no top-k. They are provisional: the preview's card gives none. With `temperature` 0 the engine picks the argmax on the GPU. Sampling reads the logits back to the host and draws there. The [grouped BF16 sampler](#host-sampling) resets the seed and penalty history for each request.

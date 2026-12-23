@@ -42,7 +42,6 @@ CASES = [
     ("effort low", [U("Hi")], None, "low"),
     ("effort max", [U("Hi")], None, "max"),
     ("effort high", [U("Hi")], None, "high"),
-    ("effort medium", [U("Hi")], None, "medium"),
     ("effort none", [U("Hi")], None, "none"),
     ("system", [S("Be brief."), U("Hi")], None, None),
     ("system later", [U("Hi"), S("Now answer in French."), U("Again")], None, None),

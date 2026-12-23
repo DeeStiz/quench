@@ -5,37 +5,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-static int inkling2_effort(int enable_thinking, const char *effort, int *out,
-                           char *error, size_t size) {
-  int level = -1;
-  if (effort) {
-    static const struct { const char *name; int value; } map[] = {
-        {"none", QC_EFFORT_OFF},        {"off", QC_EFFORT_OFF},
-        {"minimal", QC_EFFORT_MINIMAL}, {"low", QC_EFFORT_LOW},
-        {"medium", QC_EFFORT_MEDIUM},   {"high", QC_EFFORT_HIGH},
-        {"xhigh", QC_EFFORT_XHIGH},     {"max", QC_EFFORT_XHIGH}};
-    for (size_t i = 0; i < sizeof map / sizeof *map; ++i)
-      if (!strcmp(effort, map[i].name))
-        level = map[i].value;
-    if (level < 0)
-      return qc_fail(error, size,
-                     "unsupported reasoning_effort value: '%s', expected one of "
-                     "none, off, minimal, low, medium, high, xhigh, max",
-                     effort);
-  }
-  if (enable_thinking < 0)
-    *out = level < 0 ? QC_EFFORT_HIGH : level;
-  else if (!enable_thinking && (level < 0 || level == QC_EFFORT_OFF))
-    *out = QC_EFFORT_OFF;
-  else if (enable_thinking && level != QC_EFFORT_OFF)
-    *out = level < 0 ? QC_EFFORT_HIGH : level;
-  else
-    return qc_fail(error, size, "conflicting thinking settings: enable_thinking=%s "
-                   "reasoning_effort=%s",
-                   enable_thinking ? "True" : "False", effort ? effort : "None");
-  return 0;
-}
-
 static uint32_t inkling2_stop_ids(const qt_tokenizer *t, uint32_t stops[3]) {
   uint32_t n = 0;
   int32_t a = qt_special(t, "<|content_model_end_sampling|>");
@@ -503,7 +472,6 @@ static void inkling2_parser_init(qc_parser *p, const qt_tokenizer *t,
 
 const qc_chat_ops qc_inkling2_chat_ops = {
     .format = QT_FORMAT_INKLING2,
-    .effort = inkling2_effort,
     .stop_ids = inkling2_stop_ids,
     .reasoning_close_id = inkling2_reasoning_close_id,
     .render = inkling2_render,

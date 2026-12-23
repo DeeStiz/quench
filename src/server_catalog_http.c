@@ -31,7 +31,7 @@ static json_t *describe_model(server *s, const model_slot *m, const qs_model_pla
     }
   }
   if (opencode)
-    return qs_opencode_model(m->name, m->cache.capacity, flags);
+    return qs_opencode_model(m->name, m->cache.capacity, flags, &m->thinking);
   static const struct { uint32_t flag; const char *key;
   } features[] = {{QD_CAP_CHAT, "chat"},
                   {QD_CAP_SAMPLING, "sampling"},
@@ -84,10 +84,13 @@ static json_t *describe_model(server *s, const model_slot *m, const qs_model_pla
   json_t *memory = plan ? qs_memory_json(plan, &s->hardware) : NULL;
   if (memory)
     json_object_set_new(meta, "memory", memory);
-  return json_pack("{s:s,s:s,s:i,s:s,s:i,s:i,s:o}", "id", m->name,
+  if (flags & QD_CAP_CHAT)
+    json_object_set_new(meta, "thinking", json_string(qc_thinking_name(&m->thinking)));
+  return json_pack("{s:s,s:s,s:i,s:s,s:i,s:i,s:o*,s:o}", "id", m->name,
                    "object", "model", "created", 0, "owned_by", "quench",
                    "context_length", (int)m->cache.capacity, "max_model_len",
-                   (int)m->cache.capacity, "quench", meta);
+                   (int)m->cache.capacity, "reasoning",
+                   qc_thinking_json(&m->thinking), "quench", meta);
 }
 
 json_t *model_json(server *s, uint32_t i, int opencode) {

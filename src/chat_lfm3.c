@@ -251,32 +251,6 @@ static int lfm3_render(const qt_tokenizer *t, qc_segments *s, const json_t *mess
   return st ? -1 : 0;
 }
 
-// The model thinks or it does not; every level above off means thinking.
-static int lfm3_effort(int enable_thinking, const char *effort, int *out, char *error,
-                       size_t size) {
-  static const struct {
-    const char *name;
-    int value;
-  } levels[] = {{"off", QC_EFFORT_OFF},     {"none", QC_EFFORT_OFF},
-                {"low", QC_EFFORT_LOW},     {"medium", QC_EFFORT_MEDIUM},
-                {"high", QC_EFFORT_HIGH},   {"xhigh", QC_EFFORT_XHIGH}};
-  int level = -1;
-  for (size_t i = 0; effort && i < sizeof levels / sizeof *levels; ++i)
-    if (!strcmp(effort, levels[i].name))
-      level = levels[i].value;
-  if (effort && level < 0)
-    return qc_fail(error, size,
-                   "unsupported reasoning_effort value: '%s', expected one of xhigh, high, "
-                   "medium, low, off",
-                   effort);
-  if (effort && enable_thinking >= 0 && (enable_thinking != 0) != (level != QC_EFFORT_OFF))
-    return qc_fail(error, size,
-                   "conflicting thinking settings: enable_thinking=%s reasoning_effort=%s",
-                   enable_thinking ? "True" : "False", effort);
-  *out = level >= 0 ? level : enable_thinking ? QC_EFFORT_HIGH : QC_EFFORT_OFF;
-  return 0;
-}
-
 static uint32_t lfm3_stop_ids(const qt_tokenizer *t, uint32_t stops[3]) {
   static const char *const names[] = {"<|im_end|>", "<|endoftext|>"};
   uint32_t n = 0;
@@ -300,7 +274,6 @@ static int lfm3_read_call(qc_parser *p) { return qc_xml_read_call(p, qc_decode_v
 
 const qc_chat_ops qc_lfm3_chat_ops = {
     .format = QT_FORMAT_LFM3,
-    .effort = lfm3_effort,
     .stop_ids = lfm3_stop_ids,
     .reasoning_close_id = lfm3_reasoning_close_id,
     .render = lfm3_render,

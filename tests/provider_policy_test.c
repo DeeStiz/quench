@@ -45,7 +45,7 @@ int main(void) {
 
   const qd_provider_policy *ink = qd_provider_policy_for_arch(QD_ARCH_INKLING2);
   assert(ink->default_chunk == 1024 && ink->default_copy_gram == 8 &&
-         ink->native_effort_names && ink->overlap && ink->batch_verify &&
+         ink->overlap && ink->batch_verify &&
          ink->auto_drafts && ink->supports_early_mark);
   assert(ink->think_temp == 1.0f && ink->think_top_p == 1.0f &&
          ink->think_top_k == 0u);
@@ -80,13 +80,12 @@ int main(void) {
          !g4->repetition && !q35->repetition && !q4->repetition);
 
   // Mistral 5's engine is text only: copied drafts but no MTP, tuning or
-  // NVFP4; effort names go through the server's mapping (medium -> high,
-  // max -> xhigh).
+  // NVFP4.
   const qd_provider_policy *m5 = qd_provider_policy_for_arch(QD_ARCH_MISTRAL5);
   assert(!qd_policy_has(m5, QD_CAP_NVFP4) && !qd_policy_has(m5, QD_CAP_MTP) &&
          qd_policy_has(m5, QD_CAP_COPIES) && m5->batch_verify && m5->default_copy_gram == 8 &&
          !m5->auto_drafts && !m5->supports_tuning && !m5->default_mtp_depth &&
-         !m5->native_effort_names && m5->default_chunk == 2048);
+         m5->default_chunk == 2048);
   // Live reuse plus host-RAM parking. Preserve reasoning across turns and
   // calls to tools.
   assert(qd_policy_has(m5, QD_CAP_REUSE | QD_CAP_PARK) &&
@@ -98,7 +97,7 @@ int main(void) {
 
   const qd_provider_policy *mg = qd_provider_policy_for_arch(QD_ARCH_MUSE_GLIMMER);
   assert(!qd_policy_has(mg, QD_CAP_NVFP4) && !qd_policy_has(mg, QD_CAP_MTP) &&
-         !mg->auto_drafts && !mg->supports_tuning && mg->native_effort_names &&
+         !mg->auto_drafts && !mg->supports_tuning &&
          mg->preserves_thinking_by_default && mg->supports_compact_tools &&
          mg->default_chunk == 2048 && mg->prefill_progress_sse);
   assert(mg->supports_early_mark && qd_policy_has(mg, QD_CAP_CHAT | QD_CAP_TOOLS |

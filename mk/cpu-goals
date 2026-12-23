@@ -104,6 +104,7 @@ nemochonk-residual-unit-test
 api-anthropic-test
 anthropic-http-test
 late-system-test
+thinking-options-test
 api-responses-test
 responses-http-test
 park-store-test

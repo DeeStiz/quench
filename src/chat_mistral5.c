@@ -22,29 +22,6 @@
 enum { M5_SYSTEM, M5_USER, M5_ASSISTANT, M5_TOOL };
 static const char *const k_role[] = {"system", "user", "assistant", "tool"};
 
-static int m5_effort(int enable_thinking, const char *effort, int *out, char *error,
-                     size_t size) {
-  int level = QC_EFFORT_HIGH; // tekken.json model_settings_builder default
-  if (effort) {
-    if (!strcmp(effort, "low"))
-      level = QC_EFFORT_LOW;
-    else if (!strcmp(effort, "high"))
-      level = QC_EFFORT_HIGH;
-    else if (!strcmp(effort, "max") || !strcmp(effort, "xhigh"))
-      level = QC_EFFORT_XHIGH;
-    else
-      return qc_fail(error, size,
-                     "unsupported reasoning_effort value: '%s'; this model accepts low, high "
-                     "or max (xhigh means max) and always reasons",
-                     effort);
-  }
-  if (enable_thinking == 0)
-    return qc_fail(error, size, "this model cannot turn reasoning off (enable_thinking=False); "
-                                "use reasoning_effort=low");
-  *out = level;
-  return 0;
-}
-
 static const char *effort_value(int effort) {
   return effort == QC_EFFORT_LOW    ? "low"
          : effort == QC_EFFORT_HIGH ? "high"
@@ -732,7 +709,6 @@ static int m5_parser_push(qc_parser *p, uint32_t id) {
 
 const qc_chat_ops qc_mistral5_chat_ops = {
     .format = QT_FORMAT_MISTRAL5,
-    .effort = m5_effort,
     .stop_ids = m5_stop_ids,
     .reasoning_close_id = m5_reasoning_close_id,
     .render = m5_render,

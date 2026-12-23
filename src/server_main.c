@@ -317,31 +317,6 @@ static int on_ids(void *context, uint32_t *ids, uint32_t count) {
   return x->ended || x->stops.sequence || gone(x->c);
 }
 
-static const char *effort_name(const qd_provider_policy *pol, uint32_t quirks,
-                               const char *requested) {
-  if (!requested)
-    return NULL;
-  if (pol->native_effort_names) {
-    static const struct { const char *from, *to; } map[] = {
-        {"none", "none"},     {"off", "off"},         {"minimal", "minimal"},
-        {"low", "low"},       {"medium", "medium"},   {"high", "high"},
-        {"xhigh", "xhigh"},   {"max", "max"}};
-    for (size_t i = 0; i < sizeof map / sizeof *map; ++i)
-      if (!strcasecmp(requested, map[i].from))
-        return map[i].to;
-    return requested;
-  }
-  if ((quirks & QD_TOK_QWEN38_TEMPLATE) && !strcasecmp(requested, "medium"))
-    return "medium";
-  static const struct { const char *from, *to; } map[] = {
-      {"none", "off"}, {"off", "off"},       {"minimal", "low"}, {"low", "low"},
-      {"medium", "high"}, {"high", "high"}, {"xhigh", "xhigh"}, {"max", "xhigh"}};
-  for (size_t i = 0; i < sizeof map / sizeof *map; ++i)
-    if (!strcasecmp(requested, map[i].from))
-      return map[i].to;
-  return requested; // qc_effort rejects it
-}
-
 static json_t *usage(uint32_t prompt, uint32_t completion, uint32_t cached,
                      const reply *x) {
   json_t *result = json_pack("{s:i,s:i,s:i,s:{s:i},s:{s:i}}", "prompt_tokens", (int)prompt,
@@ -846,6 +821,10 @@ static int switch_model_held(server *s, uint32_t idx, int *drained, char *error,
       say("cannot open %s: %s", m->name, error);
       return -1;
     }
+    if (qc_thinking_in(m->dir, arch, &((model_slot *)m)->thinking, error, err_size)) {
+      say("cannot open %s: %s", m->name, error);
+      return -1;
+    }
     ((model_slot *)m)->arch = arch;
   }
   if (idx != s->active) {
@@ -913,7 +892,8 @@ static int switch_model_held(server *s, uint32_t idx, int *drained, char *error,
 // Only the generation queue owner writes these slots. The catalog and HTTP
 // threads use independent snapshots. A switch can still reopen its predecessor.
 void discovered_slot(const config *cfg, model_slot *m, const qs_entry *e) {
-  *m = (model_slot){.arch = e->arch, .vision = e->vision, .stamp = e->stamp,
+  *m = (model_slot){.arch = e->arch, .thinking = e->thinking, .vision = e->vision,
+                    .stamp = e->stamp,
                     .cache = cfg->discovery_cache,
                     .est_bytes = e->plan.plan.total};
   m->cache.capacity = e->plan.capacity;
@@ -1017,9 +997,7 @@ static void chat_locked(server *s, connection *c, json_t *body,
                                                    : default_preserve)};
   if (qc_effort_for(s->tokenizer,
                     json_is_boolean(thinking) ? json_is_true(thinking) : -1,
-                    effort_name(pol, qt_quirks(s->tokenizer),
-                                json_string_value(effort_v)),
-                    &o.effort, error, sizeof error)) {
+                    json_string_value(effort_v), &o.effort, error, sizeof error)) {
     respond_error(c, 400, "invalid_request_error", NULL, error);
     return;
   }
@@ -2409,6 +2387,10 @@ int main(int argc, char **argv) {
       slot->cache.capacity = qs_default_capacity(&request, hardware_known ? &hardware : NULL);
     }
     slot->vision = qv_probe(slot->arch, slot->dir);
+    char unread[256];
+    if (slot->arch != QD_ARCH_UNKNOWN &&
+        qc_thinking_in(slot->dir, slot->arch, &slot->thinking, unread, sizeof unread))
+      say("warning: cannot read the thinking options of %s: %s", slot->name, unread);
     const char *backend = getenv("QUENCH_VISION_BACKEND");
     slot->vision.metal = !backend || strcmp(backend, "cpu");
     uint64_t wbytes = ql_estimate_safetensors_bytes(slot->dir);

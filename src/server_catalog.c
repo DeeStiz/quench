@@ -182,7 +182,8 @@ static int inspect(qs_catalog *c, const candidate *item, qs_entry *row) {
   if (!t)
     return 0;
   int chat = qt_format(t) == (int)m.arch && qc_has_chat(t) &&
-             !qc_prepare(t, error, sizeof error);
+             !qc_prepare(t, error, sizeof error) &&
+             !qc_thinking_for(t, &row->thinking, error, sizeof error);
   qt_free(t);
   if (!chat)
     return 0;
@@ -312,21 +313,25 @@ void qs_catalog_close(qs_catalog *c) {
   free(c);
 }
 
-json_t *qs_opencode_model(const char *id, uint32_t capacity, uint32_t flags) {
+json_t *qs_opencode_model(const char *id, uint32_t capacity, uint32_t flags,
+                          const qc_thinking *thinking) {
   if (!(flags & QD_CAP_CHAT))
     return NULL;
   json_t *input = json_pack("[s]", "text");
   if (flags & QD_CAP_IMAGE) json_array_append_new(input, json_string("image"));
   if (flags & QD_CAP_AUDIO) json_array_append_new(input, json_string("audio"));
   if (flags & QD_CAP_VIDEO) json_array_append_new(input, json_string("video"));
-  json_t *params = json_pack("[s,s]", "max_tokens", "reasoning");
+  json_t *params = json_pack("[s]", "max_tokens"), *reasoning = qc_thinking_json(thinking);
+  if (reasoning) json_array_append_new(params, json_string("reasoning"));
+  if (json_object_get(reasoning, "default_effort"))
+    json_array_append_new(params, json_string("reasoning_effort"));
   if (flags & QD_CAP_TOOLS) json_array_append_new(params, json_string("tools"));
   if (flags & QD_CAP_SAMPLING) json_array_append_new(params, json_string("temperature"));
   uint32_t output = capacity / 4 < 16384 ? capacity / 4 : 16384;
-  return json_pack("{s:s,s:s,s:i,s:{s:o,s:[s]},s:{s:i},s:o,s:{s:s,s:s,s:s,s:s}}",
+  return json_pack("{s:s,s:s,s:i,s:{s:o,s:[s]},s:{s:i},s:o,s:o*,s:{s:s,s:s,s:s,s:s}}",
                    "id", id, "name", id, "context_length", (int)capacity,
                    "architecture", "input_modalities", input, "output_modalities", "text",
                    "top_provider", "max_completion_tokens", (int)output,
-                   "supported_parameters", params, "pricing", "prompt", "0",
+                   "supported_parameters", params, "reasoning", reasoning, "pricing", "prompt", "0",
                    "completion", "0", "input_cache_read", "0", "input_cache_write", "0");
 }

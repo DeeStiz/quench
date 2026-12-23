@@ -39,6 +39,8 @@ cases = [
     (dict(messages=[user([dict(type="text", text=desc)])], add_generation_prompt=False),
      prompt(desc, generate=False)),
     (dict(messages=[system, user(flat + "\n\n" + desc)]), prompt(desc, flat)),
+    # It never thinks, and clients ask every model to.
+    (dict(messages=[user(desc)], enable_thinking=True, reasoning_effort="high"), prompt(desc)),
     (dict(messages=[user([image])]), prompt(marker)),
     (dict(messages=[user([image] * 4)]), prompt("\n".join([marker] * 4))),
     (dict(messages=[system, user([dict(type="text", text=flat + "\n\n"), image])]),
@@ -47,8 +49,7 @@ cases = [
 bad = [dict(messages=[user(content)]) for content in
        ["", "a\0b", "<think>hello", marker, [image] * 5, [dict(type="text", text=desc), image],
         [dict(type="video")], header]]
-bad.extend([dict(messages=[user(desc)], enable_thinking=True),
-            dict(messages=[user(desc)], tools=[{}]),
+bad.extend([dict(messages=[user(desc)], tools=[{}]),
             dict(messages=[user(desc), user(desc)]),
             dict(messages=[dict(role="system", content="Other"), user(desc)])])
 payload = "".join(json.dumps(v) + "\n" for v in [c for c, _ in cases] + bad)
