@@ -2,6 +2,7 @@
 #include "adapter.h"
 #include "hardware.h"
 #include "int8_prefill.h"
+#include "model_dirs.h"
 #include "program_path.h"
 #include "tuning.h"
 #import <CommonCrypto/CommonDigest.h>

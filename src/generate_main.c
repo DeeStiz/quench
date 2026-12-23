@@ -21,6 +21,7 @@
 #include "engine.h"
 #include "generate_options.h"
 #include "int8_prefill.h"
+#include "model_dirs.h"
 #include "program_path.h"
 #include "provider_policy.h"
 #include "stage_device.h"

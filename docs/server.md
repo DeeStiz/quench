@@ -15,7 +15,7 @@ make build/quench-server build/stages.metallib
 build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 ```
 
-`MODEL` is a model folder, or the name of one in `~/.quench/models` (`$QUENCH_MODELS` overrides that folder); an argument with a slash, or naming an existing folder in the working directory, is used as a path. `quench-generate` takes `MODEL` the same way.
+`MODEL` is a model folder, or the name of a model in [Quench's folder or another app's](commands.md#where-models-are-found). An existing folder in the working directory comes first. `quench-generate` takes `MODEL` the same way.
 
 | Option | Default | Meaning |
 | --- | --- | --- |

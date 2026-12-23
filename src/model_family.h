@@ -132,9 +132,4 @@ uint32_t qd_family_positions(qd_arch arch);
 // without its engine), else QD_ARCH_UNKNOWN (plain encoding, no chat).
 qd_arch qd_chat_family_of_config(const json_t *config);
 
-// The model folder a command-line argument names: an existing directory or an
-// absolute or ./ path as given, else that name (or publisher/name) in
-// $QUENCH_MODELS, or in ~/.quench/models without it. Writes into out.
-const char *qd_model_dir(const char *arg, char *out, size_t size);
-
 #endif

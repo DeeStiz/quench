@@ -12,6 +12,7 @@
 #include "checkpoint.h"
 #include "cli.h"
 #include "gguf.h"
+#include "model_dirs.h"
 #include "model_family.h"
 #include "program_path.h"
 #include "version.h"
