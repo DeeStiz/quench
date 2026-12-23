@@ -26,6 +26,8 @@ Read [README.md](README.md) and [current status](docs/current-status.md) first. 
   - Do a dry run without the GPU before queueing, so a wrong path or missing file does not cost a window.
 - **Benchmarks.** Pin the model and reference revisions, inputs, and generation and prefill settings. Alternate fresh processes and check complete output IDs. Record timing boundaries, memory, thermal state and swap. Use oMLX only for comparisons. Keep model data and bulky traces out of commits.
 - **Workflow.** See [CONTRIBUTING.md](CONTRIBUTING.md) for the contributor and PR workflow. There is no GitHub Actions CI: pull requests are reviewed with Codex, and the checks above (portable suite on Linux, GPU checks on macOS) are run locally before merging.
+  - **No merge without a review.** This holds for every coding agent, whichever tool it runs in, and for every pull request, however small. Merge only when Codex has finished reviewing the exact head commit and every finding is fixed or answered. A push after the review needs a new one. A missing review is not a pass, and passing tests don't replace it.
+  - The maintainer's agents check this with `codex-pr-review wait DeeStiz/quench N FULL_HEAD_SHA` (`node scripts/codex-gate.cjs wait ...` in the cloud), which has to exit 0, and pass that commit to `gh pr merge` with `--match-head-commit`. If you can't run it, leave the pull request open and say so.
 
 ## Model families
 
