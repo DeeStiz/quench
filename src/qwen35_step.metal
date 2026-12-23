@@ -49,16 +49,16 @@ kernel void q35_step_norm(device const B *x, device const B *w,
 // y[r, n] = bf16(inverse RMS * scaled[r, :] . W[n, :]).
 // p: K, N, rows, group, eps_bits. COLS columns per SIMD group; N is any count.
 // Grid (N / (COLS * SIMD groups), 1, 1), rounded up.
-template <uint BITS, uint ROWS, uint COLS>
+template <uint BITS, uint ROWS, uint COLS, typename T>
 static inline void step_project(device const B *x, device const float *squares,
-                                device const uint *w, device const B *scales,
-                                device const B *biases, device B *y,
+                                device const uint *w, device const T *scales,
+                                device const T *biases, device B *y,
                                 constant uint *p, uint index, uint lane) {
   uint K = p[0], N = p[1], rows = ROWS == 1u ? 1u : p[2];
   uint first = index * COLS;
   if (first >= N)
     return;
-  step_column c[COLS];
+  step_column_of<T> c[COLS];
 #pragma clang loop unroll(full)
   for (uint n = 0; n < COLS; ++n)
     c[n] = step_column_at<BITS>(w, scales, biases, min(first + n, N - 1u), K);
@@ -82,9 +82,9 @@ static inline void step_project(device const B *x, device const float *squares,
 // scaled = bf16(h * w) and squares. p: K, N, rows, group, flags (1: offset
 // norm weights, 2: a norm follows). 16 columns per threadgroup, whose SIMD
 // groups then share out the rows. Grid (N / 16, 1, 1).
-template <uint BITS, uint ROWS, uint COLS>
+template <uint BITS, uint ROWS, uint COLS, typename T>
 static inline void step_residual(device const B *x, device const uint *w,
-                                 device const B *scales, device const B *biases,
+                                 device const T *scales, device const T *biases,
                                  device const B *norm, device B *h,
                                  device B *scaled, device float *squares,
                                  constant uint *p, uint g, uint sg, uint sgs,
@@ -92,7 +92,7 @@ static inline void step_residual(device const B *x, device const uint *w,
                                  threadgroup float (&part)[ROWS][STEP_SPAN]) {
   uint K = p[0], N = p[1], rows = ROWS == 1u ? 1u : p[2], flags = p[4];
   uint first = sg * COLS;
-  step_column c[COLS];
+  step_column_of<T> c[COLS];
 #pragma clang loop unroll(full)
   for (uint n = 0; n < COLS; ++n)
     c[n] = step_column_at<BITS>(w, scales, biases, g * STEP_SPAN + first + n, K);
@@ -180,28 +180,28 @@ static inline void step_conv(device const B *x, device const float *squares,
     state[ulong(k) * C + n] = B(window[k]);
 }
 
-#define STEP_WEIGHTS                                                           \
-  device const uint *w, device const B *scales, device const B *biases
-#define STEP_PROJECT(NAME, BITS, ROWS, COLS)                                   \
+#define STEP_WEIGHTS(T)                                                        \
+  device const uint *w, device const T *scales, device const T *biases
+#define STEP_PROJECT(NAME, BITS, T, ROWS, COLS)                                \
   kernel void q35_step_project_##NAME(                                         \
-      device const B *x, device const float *squares, STEP_WEIGHTS,            \
+      device const B *x, device const float *squares, STEP_WEIGHTS(T),         \
       device B *y, STEP_P, uint g [[threadgroup_position_in_grid]], STEP_SG,   \
       uint sgs [[simdgroups_per_threadgroup]], STEP_LANE) {                    \
     step_project<BITS, ROWS, COLS>(x, squares, w, scales, biases, y, p,        \
                                    g * sgs + sg, lane);                        \
   }
-#define STEP_GLU(NAME, BITS, ROWS, OUT)                                        \
+#define STEP_GLU(NAME, BITS, T, ROWS, OUT)                                     \
   kernel void q35_step_glu_##NAME(                                             \
-      device const B *x, device const float *squares, STEP_WEIGHTS,            \
-      device const uint *uw, device const B *us, device const B *ub,           \
+      device const B *x, device const float *squares, STEP_WEIGHTS(T),         \
+      device const uint *uw, device const T *us, device const T *ub,           \
       device B *y, STEP_P, uint g [[threadgroup_position_in_grid]], STEP_SG,   \
       uint sgs [[simdgroups_per_threadgroup]], STEP_LANE) {                    \
     step_glu<step_silu_gate, BITS, ROWS, OUT>(x, squares, w, scales, biases, uw, us, ub, y, p, \
                               g * sgs + sg, lane);                             \
   }
-#define STEP_RESIDUAL(NAME, BITS, ROWS, COLS)                                  \
+#define STEP_RESIDUAL(NAME, BITS, T, ROWS, COLS)                               \
   kernel void q35_step_residual_##NAME(                                        \
-      device const B *x, STEP_WEIGHTS, device const B *norm, device B *h,      \
+      device const B *x, STEP_WEIGHTS(T), device const B *norm, device B *h,   \
       device B *scaled, device float *squares, STEP_P,                         \
       uint g [[threadgroup_position_in_grid]], STEP_SG,                        \
       uint sgs [[simdgroups_per_threadgroup]], STEP_LANE) {                    \
@@ -211,7 +211,7 @@ static inline void step_conv(device const B *x, device const float *squares,
   }
 #define STEP_CONV(NAME, BITS, ROWS, COLS)                                      \
   kernel void q35_step_conv_##NAME(                                            \
-      device const B *x, device const float *squares, STEP_WEIGHTS,            \
+      device const B *x, device const float *squares, STEP_WEIGHTS(B),         \
       device const B *taps, device B *state, device B *y, device B *save,      \
       STEP_P, uint g [[threadgroup_position_in_grid]], STEP_SG,                \
       uint sgs [[simdgroups_per_threadgroup]], STEP_LANE) {                    \
@@ -219,18 +219,26 @@ static inline void step_conv(device const B *x, device const float *squares,
                                 save, p, g * sgs + sg, lane);                  \
   }
 
-#define STEP_FORMAT(NAME, BITS)                                                \
-  STEP_PROJECT(NAME, BITS, 1, 2)                                               \
-  STEP_GLU(NAME, BITS, 1, 1)                                                   \
-  STEP_RESIDUAL(NAME, BITS, 1, 2)                                              \
+// T: the type of the scales and biases. No model with F16 ones has a
+// convolution.
+#define STEP_FORMAT(NAME, BITS, T)                                             \
+  STEP_PROJECT(NAME, BITS, T, 1, 2)                                            \
+  STEP_GLU(NAME, BITS, T, 1, 1)                                                \
+  STEP_RESIDUAL(NAME, BITS, T, 1, 2)                                           \
+  STEP_PROJECT(NAME##_rows, BITS, T, STEP_ROWS, 4)                             \
+  STEP_GLU(NAME##_rows, BITS, T, STEP_ROWS, 2)                                 \
+  STEP_RESIDUAL(NAME##_rows, BITS, T, STEP_ROWS, 4)
+#define STEP_CONVS(NAME, BITS)                                                 \
   STEP_CONV(NAME, BITS, 1, 2)                                                  \
-  STEP_PROJECT(NAME##_rows, BITS, STEP_ROWS, 4)                                \
-  STEP_GLU(NAME##_rows, BITS, STEP_ROWS, 2)                                    \
-  STEP_RESIDUAL(NAME##_rows, BITS, STEP_ROWS, 4)                               \
   STEP_CONV(NAME##_rows, BITS, STEP_ROWS, 4)
-STEP_FORMAT(q4, 4)
-STEP_FORMAT(q8, 8)
-STEP_FORMAT(bf16, 0)
+STEP_FORMAT(q4, 4, B)
+STEP_FORMAT(q8, 8, B)
+STEP_FORMAT(bf16, 0, B)
+STEP_FORMAT(q4_f16, 4, half)
+STEP_FORMAT(q8_f16, 8, half)
+STEP_CONVS(q4, 4)
+STEP_CONVS(q8, 8)
+STEP_CONVS(bf16, 0)
 
 // ---- GatedDeltaNet: recurrence and gated norm -----------------------------------------
 // One value head per threadgroup (128 value rows of 128 key channels, eight

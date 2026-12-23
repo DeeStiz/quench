@@ -41,21 +41,23 @@ static inline float step_inverse(device const float *squares, uint row, uint n,
 
 // ---- Row times column products ----------------------------------------------
 // One weight column of K channels: BITS 4 or 8, MLX affine codes with a scale
-// and bias per group; BITS 0, BF16. `first` is where the column starts, in
-// words of `code` (BF16: in runs of 4 channels), so 32 bits reach 16 GiB. One
-// offset takes a register where three pointers take six, and the sums of a
-// verify block need them.
-struct step_column {
+// and bias of type T (BF16 or F16) per group; BITS 0, BF16. `first` is where
+// the column starts, in words of `code` (BF16: in runs of 4 channels), so 32
+// bits reach 16 GiB. One offset takes a register where three pointers take
+// six, and the sums of a verify block need them.
+template <typename T> struct step_column_of {
   device const uint *code;
-  device const B *scale, *bias;
+  device const T *scale, *bias;
   uint first;
 };
+typedef step_column_of<B> step_column;
 
-template <uint BITS>
-static inline step_column step_column_at(device const uint *w,
-                                         device const B *scales,
-                                         device const B *biases, uint n,
-                                         uint K) {
+// T follows from the tables' type, here and in the functions below.
+template <uint BITS, typename T>
+static inline step_column_of<T> step_column_at(device const uint *w,
+                                               device const T *scales,
+                                               device const T *biases, uint n,
+                                               uint K) {
   return {w, scales, biases, n * (K / (BITS ? 32u / BITS : 4u))};
 }
 
@@ -63,8 +65,8 @@ template <uint BITS> struct step_vector { typedef half4 type; };
 template <> struct step_vector<0u> { typedef B4 type; };
 
 // The 4 * V channels of a column from channel `at`, which share a group.
-template <uint BITS, uint V, typename W>
-static inline void step_weights(step_column c, uint at, uint shift,
+template <uint BITS, uint V, typename T, typename W>
+static inline void step_weights(step_column_of<T> c, uint at, uint shift,
                                 thread W (&v)[V]) {
   if constexpr (BITS == 0u) {
     device const B4 *w = (device const B4 *)c.code + (c.first + at / 4u);
@@ -97,9 +99,9 @@ static inline void step_weights(step_column c, uint at, uint shift,
 // 16 at once; a verify block reads 8 at a time, because its sums need the
 // registers. ROWS is a constant for the same reason: a shorter block repeats
 // its last row, and the caller drops the copies.
-template <uint BITS, uint ROWS, uint COLS>
+template <uint BITS, uint ROWS, uint COLS, typename T>
 static inline void step_dots(device const B *x,
-                             thread const step_column (&w)[COLS], uint K,
+                             thread const step_column_of<T> (&w)[COLS], uint K,
                              uint group, uint rows, uint lane,
                              thread float (&sum)[ROWS][COLS]) {
   constexpr uint V = ROWS == 1u ? 4u : 2u;
@@ -143,17 +145,17 @@ static inline void step_dots(device const B *x,
 // y = bf16(ACT::apply(gate) * up), both projections of the same normalized row
 // (scaled x and squares). p: K, N, rows, group, eps_bits. OUT outputs per SIMD
 // group.
-template <typename ACT, uint BITS, uint ROWS, uint OUT>
+template <typename ACT, uint BITS, uint ROWS, uint OUT, typename T>
 static inline void step_glu(device const B *x, device const float *squares,
-                            device const uint *gw, device const B *gs,
-                            device const B *gb, device const uint *uw,
-                            device const B *us, device const B *ub, device B *y,
+                            device const uint *gw, device const T *gs,
+                            device const T *gb, device const uint *uw,
+                            device const T *us, device const T *ub, device B *y,
                             constant uint *p, uint index, uint lane) {
   uint K = p[0], N = p[1], rows = ROWS == 1u ? 1u : p[2];
   uint first = index * OUT;
   if (first >= N)
     return;
-  step_column c[2u * OUT];
+  step_column_of<T> c[2u * OUT];
 #pragma clang loop unroll(full)
   for (uint n = 0; n < OUT; ++n) {
     c[n] = step_column_at<BITS>(gw, gs, gb, first + n, K);
