@@ -1285,3 +1285,50 @@ Memory at a capacity of 262,144 matched the plan:
 - **Gemma 4 stays at 131,200.** It answered `48213, own`: right for the code at position 3,088, wrong for the one at 132,899. The time ran out before mlx-lm read that prompt, so the cause is unknown. It may also affect prompts just under the limit.
 - **Not covered:** NVFP4 KV, copied drafts and reuse from disk at these lengths.
 - **A first window** stopped Lightning and Gemma at setup. The driver passed Gemma an option it refuses, and Nemotron-H had no way to return its scores.
+
+## December 23, 2026: GLM-4.7-Flash on the shared decoder
+
+The third family on the [shared decoder](runtime.md#shared-decoder), and the first there with latent attention and expert layers: `mlx-community/GLM-4.7-Flash-4bit` at `1454cff` on the 48 GiB M5 Max.
+
+**Accuracy.** Against mlx-lm in FP32 on the CPU, with the rule Qwen3 had: a mean KL of at most four times that of mlx-lm in BF16 plus 0.001, and FP32's greedy ID wherever its best two are more than 0.5 apart. All three texts pass.
+
+| Text | IDs | Mean KL, Quench | Mean KL, mlx-lm BF16 | Greedy IDs as FP32 |
+| --- | ---: | ---: | ---: | ---: |
+| A short chat | 39 | 0.0031 | 0.0046 | 23 of 24 |
+| C source | 601 | 0.0019 | 0.0009 | 24 of 24 |
+| This repository's guides | 2,700 | 0.0091 | 0.0106 | 21 of 24 |
+
+Both engines are several times further from FP32 than on Qwen3 0.6B. Where two experts nearly tie, rounding decides which one a token gets.
+
+**Speed.** The [4,096-token rename prompt](../benchmarks/glm-2026-12-23.csv), 256 greedy tokens, medians of three fresh processes per setting in alternating order.
+
+| | Tokens/s | First token |
+| --- | ---: | ---: |
+| mlx-lm | 78.2 | 1.589 s |
+| Quench | 113.1 | 2.066 s |
+| Quench with copied drafts | 110.5 | 1.950 s |
+
+Decoding is 45% faster than mlx-lm, and the first token 30% later. Both engines got the same IDs, made before the `[gMASK]` fix below, so the prompt starts with three ordinary tokens where that special one belongs. All six Quench runs wrote the same 256 IDs. mlx-lm's reply leaves them at ID 46. Copied drafts don't help here, because the model thinks before it repeats the file: 33 of 101 proposed IDs were right. In a reply that repeats its prompt at once, 129 of 154 were, at 175 tokens/s.
+
+**Why prompts are slower.** The likely reason, not measured, is that a prompt chunk scores in the latent space, where each head multiplies 576 values per cached row and sums 512. Keys and values unpacked for the chunk have 256 each. A step of one row gains from the shared rows, a chunk of 2,048 doesn't.
+
+**Small models.** `make latent-experts-gpu-test` runs seven random models of one and three layers at 4, 5, 6 and 8 bits, with other numbers of heads and experts. Their median error against FP32 is 0.6 to 0.7 times that of mlx-lm in BF16. Of 14 replies with copied drafts, 13 equal the plain one. The other leaves it at a tie, where the two choices are 0.0015 standard deviations apart.
+
+**Saved conversations.** Three replies with copied drafts, a paused and resumed reply, other conversations in between and drafts up to the last position all equal plain decoding. A follow-up that reuses the earlier conversation, live or parked, leaves the fresh reply at its tenth token. That is rounding:
+
+- **At that token** the reused reply has two words exactly tied at 94.5, where BF16 moves in steps of 0.5. FP32 has them 0.96 apart.
+- **Over the whole reply** the mean KL from FP32 is 0.0097 reused and 0.0100 fresh. Eleven other BF16 roundings of the same conversation, made in mlx-lm by moving the input embeddings by up to 1/256, have 0.0098 to 0.0140. None of them flips the word, and the reused reply's KL at that token, 0.078, is above their highest, 0.055.
+- **No cached row is wrong.** A mean can't show that: one wrong row adds only 0.003. So the test takes the change that a wrong row makes to FP32's logits and measures how much of it a reply's error holds. With a wrong row added on purpose that is 1.26. For eight such changes near the end of the reused rows it is 0.02 to 0.27 in the reused replies, and 0.01 to 0.27 in the fresh one, which reused nothing.
+
+`tests/decoder_state_test.py judge` failed both replies at first. Its limits came from Qwen3 0.6B, and it judged the token where two replies part by its own KL, although replies part where the error is largest. It now judges whole replies, allows two BF16 steps between the choices and looks for wrong rows as above.
+
+**Prompts.** Sixteen conversations, with and without thinking, system messages, tools and tool results, gave the same IDs as transformers' own rendering of the checkpoint's template. They didn't at first: the tokenizer only looked for special tokens that start with `<`, or with `[` in two families, and split GLM's `[gMASK]` into three ordinary ones. It now takes the first characters from the file.
+
+**Memory.** `quench check` plans 17.7 GiB for 32,768 positions. The weights are copied into aligned memory when the model opens.
+
+- **The memory planner needs the matrix formats.** Latent attention and experts only take packed matrices, so the planner fills in 4-bit ones. The width doesn't change the scratch.
+- **Enforced calls and `</arg_value>`.** GLM's reader ends an argument at that text even within a JSON string, so the grammar keeps it out of strings, as it does for Muse Glimmer.
+- **Gemma 4 26B** groups its tokens by expert with the same kernels under new names. All 487 cases of its kernel test pass.
+- **Not covered.** Only the 4-bit file has been run. GLM-4.7-Flash's MTP layer isn't in the MLX file.
+
+To repeat it, run `tests/decoder_oracle.py` and `tests/decoder_state_test.py` as their first lines say, and `tools/mlx_lm_compare.py` for the speed.

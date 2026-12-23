@@ -11,17 +11,24 @@ finishes, with the logits behind each ID where nothing is drafted.
 Reuse splits the prompt at another place, and rows that are computed together
 round differently, so a reply may leave the plain one. judge decides on the CPU
 whether that was rounding, with mlx-lm in float32 on the same IDs. It was if
-  - both choices are at most MARGIN (0.5) below the best float32 logit,
-  - the mean KL from float32, up to and including that ID, is at most PLAIN_KL
-    (oracle.F16_KL for a file with F16 scales) for the plain reply, and at most
-    twice the plain reply's plus 0.0005 for the other one,
-  - and the other reply's KL at that ID is at most twice the largest that the
-    plain reply has up to there.
-A drafted reply has no logits, so only the first rule applies to it. For Gemma 4
+  - both choices are at most MARGIN (0.5) below the best float32 logit, or two
+    steps of a BF16 number of that size where that is more,
+  - the mean KL from float32 over the whole reply is at most PLAIN_KL for its
+    model (oracle.F16_KL for a file with F16 scales) for the plain reply, and at
+    most twice the plain reply's plus 0.0005 for the other one,
+  - and no cached row at the end of the reused ones is wrong. A mean KL can't
+    see a single wrong row. So the test takes the change that such a row makes
+    to the float32 logits, and measures how much of it the reply's error holds:
+    about 1 if the row is wrong, and 0 to 0.3 from rounding. WRONG_ROW is the limit.
+The ID where two replies part isn't judged by its own KL, because it's where the
+error happened to be largest.
+A drafted reply has no logits, so only the first rule applies to it, and the last
+one only to a reply that reused rows. For Gemma 4
 tests/affine_oracle.py judges the plain replies, so PLAIN_KL is not applied.
 """
 import json
 from pathlib import Path
+import re
 import sys
 
 import numpy as np
@@ -32,6 +39,10 @@ from lfm3_state_test import MARGIN, ROOT, Engine
 
 TOKENS = 256
 PLAIN_KL = 0.004  # what tests/decoder_oracle.py allows Qwen3 0.6B, 4 * 0.0007 + 0.001
+# mlx-lm in BF16 has 0.001 to 0.011 on this model, and 0.010 to 0.014 with 11
+# other roundings of one conversation (docs/experiments.md, December 23).
+MODEL_KL = {"glm4_moe_lite": 0.02}
+WRONG_ROW = 0.5
 
 
 def differ(got, want):
@@ -46,11 +57,28 @@ def scores(path, count, vocab):
     return raw.view(np.float32).reshape(count, vocab)
 
 
+def centered(x):
+    return (x - x.mean(-1, keepdims=True)).astype(np.float64)
+
+
+def wrong_rows(model, ids, out, reused, f32, error):
+    """How much of the change that a wrong row near the end of the reused ones makes is in error."""
+    last = reused - 1
+    prompts = [ids[:last] + ids[last + 1:]] + [ids[:i] + [ids[i // 2]] + ids[i + 1:]
+                                               for i in (last - 1, last)]
+    shares = []
+    for logits in oracle.f32_logits(model, [p + out for p in prompts]):
+        change = centered(np.array(logits[-len(out) - 1:-1]) - f32)
+        shares.append(float((centered(error) * change).sum() / max((change * change).sum(), 1e-12)))
+    return shares
+
+
 def judge(model, folder):
-    folder, failed, net = Path(folder), False, None
+    folder, failed = Path(folder), False
     saved = json.loads((folder / "replies.json").read_text())
-    limit = oracle.F16_KL if oracle.f16(model) else PLAIN_KL
-    if json.loads(Path(model, "config.json").read_text())["model_type"].startswith("gemma4"):
+    kind = json.loads(Path(model, "config.json").read_text())["model_type"]
+    limit = oracle.F16_KL if oracle.f16(model) else MODEL_KL.get(kind, PLAIN_KL)
+    if kind.startswith("gemma4"):
         limit = np.inf
     for label, got, want in saved["pairs"]:
         got, want = saved["replies"][got], saved["replies"][want]
@@ -61,21 +89,24 @@ def judge(model, folder):
             failed = True
             print(f"FAILED {label}: one reply stops at {at}")
             continue
-        if not net:
-            net = oracle.load(model)
-            oracle.to_f32(net)
-        ids = want["ids"] + want["out"][:at]
-        f32 = np.array(oracle.logits(net, ids)[-at - 1:])
-        below = [float(f32[-1].max() - f32[-1][r["out"][at]]) for r in (got, want)]
-        ok = max(below) <= MARGIN
-        note = f"{below[0]:.3f} and {below[1]:.3f} below the best FP32 logit"
+        truth = [np.array(x[-len(r["out"]) - 1:-1]) for r, x in
+                 zip((got, want), oracle.f32_logits(model, [r["ids"] + r["out"] for r in (got, want)]))]
+        best = float(truth[1][at].max())
+        below = [best - float(truth[1][at][r["out"][at]]) for r in (got, want)]
+        margin = max(MARGIN, 2 * 2.0 ** (np.floor(np.log2(max(abs(best), 1e-6))) - 7))
+        ok = max(below) <= margin
+        note = f"{below[0]:.3f} and {below[1]:.3f} below the best FP32 logit (at most {margin:.2f})"
         if got["scores"] and want["scores"]:
-            kl, plain = (distance(f32, scores(folder / r["scores"], at + 1, f32.shape[1]))[0]
-                         for r in (got, want))
-            ok &= bool(plain.mean() <= limit and kl.mean() <= 2 * plain.mean() + 5e-4 and
-                       kl[-1] <= 2 * plain.max())
-            note += (f"; mean KL {kl.mean():.2e} (plain {plain.mean():.2e}), there {kl[-1]:.2e} "
-                     f"(plain {plain[-1]:.2e}, at most {plain.max():.2e})")
+            ours = [scores(folder / r["scores"], *x.shape) for r, x in zip((got, want), truth)]
+            kl, plain = (float(distance(x, y)[0].mean()) for x, y in zip(truth, ours))
+            ok &= plain <= limit and kl <= 2 * plain + 5e-4
+            note += f"; mean KL {kl:.2e} (plain {plain:.2e})"
+            reuse = re.search(r"reuse of (\d+)/", label)
+            if reuse and int(reuse[1]) > 1:
+                shares = wrong_rows(model, got["ids"], got["out"], int(reuse[1]), truth[0],
+                                    ours[0] - truth[0])
+                ok &= max(shares) <= WRONG_ROW
+                note += "; wrong rows " + ", ".join(f"{x:.2f}" for x in shares)
         failed |= not ok
         print(f"{'ok' if ok else 'FAILED':6} {label}: leaves at {at}, {note}", flush=True)
     sys.exit(failed)

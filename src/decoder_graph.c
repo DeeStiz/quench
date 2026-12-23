@@ -34,6 +34,7 @@ enum { CHUNK_ROWS = 16 };
 
 int qd_decoder_register(void) {
   return q35_ops_register() || q35_step_register() || mg15_ops_register() || qd_affine_register() ||
+         qd_latent_register() || qd_expert_register() ||
          qd_register_signatures(k_signatures, sizeof k_signatures / sizeof *k_signatures);
 }
 
@@ -44,8 +45,12 @@ const char *const *qd_decoder_kernels(uint32_t *count) {
 
 static uint32_t up(uint32_t n, uint32_t d) { return (n + d - 1u) / d; }
 
+uint32_t qd_decoder_cache_row(const qd_decoder_config *c) {
+  return c->latent ? QD_LATENT_ROW * 2u : c->kv_heads * c->head_dim * 2u;
+}
+
 uint64_t qd_decoder_cache_bytes(const qd_decoder_config *c, uint32_t capacity) {
-  return (uint64_t)capacity * c->kv_heads * c->head_dim * 2u;
+  return (uint64_t)capacity * qd_decoder_cache_row(c);
 }
 
 static uint32_t take(qd_decoder_graph *f, uint64_t bytes) {
@@ -64,6 +69,8 @@ static void project(q35_graph *g, uint32_t x, qd_decoder_matrix w, uint32_t y, u
   qd_op op = {0};
   if (!w.format.bits)
     q35_op_linear(g, x, w.weight, y, K, N, rows);
+  else if (K % 512u) // the kernels for a few rows take whole runs of 512 inputs
+    g->failed |= q35_matrix_tile(g, x, qd_decoder_shared_matrix(w), y, K, N, rows, N, 0) != 0;
   else if (qd_affine_project(w.format, K, N, rows, &op))
     g->failed = 1;
   else
@@ -81,11 +88,11 @@ static void embed(const qd_decoder_graph *f, q35_graph *g, uint32_t x, uint32_t 
     emit_affine(g, &op, f->io_ids, w, x);
 }
 
-// silu(gate) * up of the normed rows n. A prompt chunk computes both in one
-// pass if they share a format.
+// silu(gate) * up of the normed rows n, F channels. A prompt chunk computes
+// both in one pass if they share a format.
 static void swiglu(const qd_decoder_graph *f, q35_graph *g, const qd_decoder_layer *l, uint32_t n,
-                   uint32_t gate, uint32_t wide, uint32_t rows) {
-  uint32_t H = f->c.hidden, F = f->c.inter;
+                   uint32_t gate, uint32_t wide, uint32_t F, uint32_t rows) {
+  uint32_t H = f->c.hidden;
   qd_op op = {0};
   if (rows > CHUNK_ROWS && l->gate.format.bits &&
       qd_affine_equal(l->gate.format, l->up.format) &&
@@ -163,9 +170,23 @@ static void attention(const qd_decoder_graph *f, q35_graph *g, const qd_decoder_
   EMIT(g, "mg15_attn_merge", B(partial, out), B(parts, heads), heads, rows, 1, f->c.head_dim);
 }
 
-static q35_matrix step_matrix(qd_decoder_matrix w) {
-  return (q35_matrix){.weight = w.weight, .scales = w.scales, .biases = w.biases,
-                      .bits = w.format.bits, .group = w.format.group};
+static qd_latent_shape latent_shape(const qd_decoder_graph *f) {
+  return (qd_latent_shape){.hidden = f->c.hidden, .heads = f->c.heads, .q_rank = f->c.q_rank,
+                           .frequencies = f->frequencies, .eps = f->c.eps};
+}
+
+static qd_expert_shape expert_shape(const qd_decoder_config *c) {
+  return (qd_expert_shape){.hidden = c->hidden, .inter = c->expert_inter, .experts = c->experts,
+                           .top_k = c->top_k, .scale = c->expert_scale};
+}
+
+// Channels of a layer's MLP, 0 for experts alone, and the most of any layer's.
+static uint32_t mlp_width(const qd_decoder_config *c, uint32_t layer) {
+  return qd_decoder_has_experts(c, layer) ? c->shared_inter : c->inter;
+}
+static uint32_t widest_mlp(const qd_decoder_config *c) {
+  uint32_t first = mlp_width(c, 0), last = mlp_width(c, c->layers - 1u);
+  return first > last ? first : last;
 }
 
 // The layers and logits of one row, or of a verify block. The norms, the
@@ -174,35 +195,59 @@ static q35_matrix step_matrix(qd_decoder_matrix w) {
 static void build_step(qd_decoder_graph *f, q35_graph *g, uint32_t start, uint32_t rows,
                        bool verify) {
   const qd_decoder_config *c = &f->c;
-  uint32_t H = c->hidden, F = c->inter, Q = c->heads * c->head_dim, KV = c->kv_heads * c->head_dim;
+  uint32_t H = c->hidden, Q = c->heads * c->head_dim, KV = c->kv_heads * c->head_dim;
   uint32_t parts = split_keys(start + rows, 1);
   uint64_t m = rows;
   q35_step s = {.H = H, .rows = rows, .eps = c->eps, .verify = verify, .f16 = c->f16};
   s.x = take(f, m * H * 2u);
   s.scaled = take(f, m * H * 2u);
   s.squares = take(f, m * (H / Q35_STEP_SPAN) * 4u);
-  uint32_t q = take(f, m * Q * 2u), qr = take(f, m * Q * 2u), act = take(f, m * F * 2u);
-  uint32_t k = take(f, m * KV * 2u), kr = take(f, m * KV * 2u), v = take(f, m * KV * 2u);
-  uint32_t partial = take(f, m * c->heads * parts * (c->head_dim + 2u) * 4u);
+  uint32_t q = 0, qr = 0, k = 0, kr = 0, v = 0, partial = 0;
+  uint32_t widest = widest_mlp(c), act = widest ? take(f, m * widest * 2u) : 0;
+  qd_latent_shape latent = latent_shape(f);
+  qd_expert_shape experts = expert_shape(c);
+  qd_latent_work lw = {0};
+  qd_expert_work ew = {0};
+  if (c->latent) {
+    qd_latent_take_step(&lw, &latent, &f->scratch, rows, start + rows, f->error, sizeof f->error);
+    q = lw.context;
+  } else {
+    q = take(f, m * Q * 2u), qr = take(f, m * Q * 2u);
+    k = take(f, m * KV * 2u), kr = take(f, m * KV * 2u), v = take(f, m * KV * 2u);
+    partial = take(f, m * c->heads * parts * (c->head_dim + 2u) * 4u);
+  }
+  if (c->experts)
+    qd_expert_take_step(&ew, &experts, &f->scratch, rows, f->error, sizeof f->error);
   if (f->error[0])
     return;
   embed(f, g, s.x, rows);
   q35_step_norm(g, &s, f->layer[0].attention_norm);
   for (uint32_t i = 0; i < c->layers && !g->failed; ++i) {
     const qd_decoder_layer *l = &f->layer[i];
-    q35_step_project(g, &s, step_matrix(l->q), q, Q);
-    q35_step_project(g, &s, step_matrix(l->k), k, KV);
-    q35_step_project(g, &s, step_matrix(l->v), v, KV);
-    rotate(f, g, q, l->q_norm, qr, c->heads, start, rows);
-    rotate(f, g, k, l->k_norm, kr, c->kv_heads, start, rows);
-    append(f, g, l, kr, v, start, rows);
-    attention(f, g, l, qr, q, partial, start, rows, parts);
-    q35_step_residual(g, &s, q, step_matrix(l->o), Q, 1, l->mlp_norm);
-    q35_step_glu(g, &s, step_matrix(l->gate), step_matrix(l->up), act, F);
-    q35_step_residual(g, &s, act, step_matrix(l->down), F, 1,
-                      i + 1u < c->layers ? f->layer[i + 1u].attention_norm : f->norm);
+    uint32_t next = i + 1u < c->layers ? f->layer[i + 1u].attention_norm : f->norm;
+    uint32_t F = mlp_width(c, i);
+    if (c->latent) {
+      qd_latent_step(g, &latent, &l->latent, &lw, &s, start);
+    } else {
+      q35_step_project(g, &s, qd_decoder_shared_matrix(l->q), q, Q);
+      q35_step_project(g, &s, qd_decoder_shared_matrix(l->k), k, KV);
+      q35_step_project(g, &s, qd_decoder_shared_matrix(l->v), v, KV);
+      rotate(f, g, q, l->q_norm, qr, c->heads, start, rows);
+      rotate(f, g, k, l->k_norm, kr, c->kv_heads, start, rows);
+      append(f, g, l, kr, v, start, rows);
+      attention(f, g, l, qr, q, partial, start, rows, parts);
+    }
+    q35_step_residual(g, &s, q, qd_decoder_shared_matrix(l->o), Q, 1, l->mlp_norm);
+    if (qd_decoder_has_experts(c, i))
+      qd_expert_step(g, &experts, &l->experts, &ew, &s);
+    if (F) {
+      q35_step_glu(g, &s, qd_decoder_shared_matrix(l->gate), qd_decoder_shared_matrix(l->up), act, F);
+      q35_step_residual(g, &s, act, qd_decoder_shared_matrix(l->down), F, 1, next);
+    } else {
+      q35_step_norm(g, &s, next);
+    }
   }
-  q35_step_project(g, &s, step_matrix(f->head), f->logits, c->vocab);
+  q35_step_project(g, &s, qd_decoder_shared_matrix(f->head), f->logits, c->vocab);
 }
 
 static void verify_argmax(const qd_decoder_graph *f, q35_graph *g, uint32_t rows) {
@@ -236,7 +281,7 @@ int qd_decoder_graph_build(qd_decoder_graph *f, uint32_t start, uint32_t rows,
     return -1;
   }
   q35_graph g = {.ops = ops, .max = max_ops, .error = f->error, .error_size = sizeof f->error};
-  uint32_t H = c->hidden, F = c->inter, V = c->vocab;
+  uint32_t H = c->hidden, V = c->vocab;
   uint32_t Q = c->heads * c->head_dim, KV = c->kv_heads * c->head_dim;
   uint64_t m = rows;
   qd_scratch_reset(&f->scratch);
@@ -249,38 +294,75 @@ int qd_decoder_graph_build(qd_decoder_graph *f, uint32_t start, uint32_t rows,
     return finish(f, &g, count);
   }
   uint32_t x = take(f, m * H * 2u), n = take(f, m * H * 2u), r = take(f, m * H * 2u);
-  uint32_t q = take(f, m * Q * 2u), qr = take(f, m * Q * 2u);
-  uint32_t k = take(f, m * KV * 2u), kr = take(f, m * KV * 2u), v = take(f, m * KV * 2u);
-  // Short batches, and layers that mix two formats, need both.
-  uint32_t gate = take(f, m * F * 2u), wide = take(f, m * F * 2u);
-  // A verify row is split as a single-row step would split it.
-  uint32_t parts = split_keys(start + rows, verify ? 1u : rows), partial = 0;
-  if (rows < CHUNK_ROWS)
-    partial = take(f, m * c->heads * parts * (c->head_dim + 2u) * 4u);
+  uint32_t sum = c->experts ? take(f, m * H * 2u) : 0;
+  uint32_t q = 0, qr = 0, k = 0, kr = 0, v = 0, partial = 0, parts = 0;
+  qd_latent_shape latent = latent_shape(f);
+  qd_expert_shape experts = expert_shape(c);
+  qd_latent_work lw = {0};
+  qd_expert_work ew = {0};
+  if (c->latent) {
+    qd_latent_take_chunk(&lw, &latent, &f->scratch, rows, f->error, sizeof f->error);
+    q = lw.context;
+  } else {
+    q = take(f, m * Q * 2u), qr = take(f, m * Q * 2u);
+    k = take(f, m * KV * 2u), kr = take(f, m * KV * 2u), v = take(f, m * KV * 2u);
+    // A verify row is split as a single-row step would split it.
+    parts = split_keys(start + rows, verify ? 1u : rows);
+    if (rows < CHUNK_ROWS)
+      partial = take(f, m * c->heads * parts * (c->head_dim + 2u) * 4u);
+  }
+  if (c->experts)
+    qd_expert_take_chunk(&ew, &experts, &f->scratch, rows, f->error, sizeof f->error);
+  // Short batches, and layers that mix two formats, need both. Latent
+  // attention comes with one format (qd_decoder_check_tensors).
+  uint64_t widest = widest_mlp(c);
+  uint32_t gate = widest ? take(f, m * widest * 2u) : 0;
+  uint32_t wide = widest && (!c->latent || rows <= CHUNK_ROWS) ? take(f, m * widest * 2u) : 0;
   if (f->error[0])
     return -1;
+  if (c->latent)
+    qd_latent_begin(&g, &latent, &lw, rows);
   embed(f, &g, x, rows);
   q35_op_rmsnorm(&g, x, f->layer[0].attention_norm, n, H, c->eps, 0, rows, 1, H, 0, H, 0);
   for (uint32_t i = 0; i < c->layers && !g.failed; ++i) {
     const qd_decoder_layer *l = &f->layer[i];
-    project(&g, n, l->k, k, H, KV, rows);
-    project(&g, n, l->v, v, H, KV, rows);
-    rotate(f, &g, k, l->k_norm, kr, c->kv_heads, start, rows);
-    append(f, &g, l, kr, v, start, rows);
+    uint32_t next = i + 1u < c->layers ? f->layer[i + 1u].attention_norm : f->norm;
+    uint32_t F = mlp_width(c, i);
+    if (c->latent) {
+      qd_latent_append(&g, &latent, &l->latent, &lw, n, start, rows);
+    } else {
+      project(&g, n, l->k, k, H, KV, rows);
+      project(&g, n, l->v, v, H, KV, rows);
+      rotate(f, &g, k, l->k_norm, kr, c->kv_heads, start, rows);
+      append(f, &g, l, kr, v, start, rows);
+    }
     // Without logits nothing reads the last layer's output.
     if (output == QD_DECODER_STATE && i + 1u == c->layers)
       break;
-    project(&g, n, l->q, q, H, Q, rows);
-    rotate(f, &g, q, l->q_norm, qr, c->heads, start, rows);
-    attention(f, &g, l, qr, q, partial, start, rows, parts);
+    if (c->latent) {
+      qd_latent_attend(&g, &latent, &l->latent, &lw, n, start, rows);
+    } else {
+      project(&g, n, l->q, q, H, Q, rows);
+      rotate(f, &g, q, l->q_norm, qr, c->heads, start, rows);
+      attention(f, &g, l, qr, q, partial, start, rows, parts);
+    }
     project(&g, q, l->o, r, Q, H, rows);
     EMIT(&g, "decoder_residual_norm", B(x, r, l->mlp_norm, n), B(H, q35_f32_bits(c->eps)), 1, rows,
          1, 256);
-    swiglu(f, &g, l, n, gate, wide, rows);
-    project(&g, gate, l->down, r, F, H, rows);
-    EMIT(&g, "decoder_residual_norm",
-         B(x, r, i + 1u < c->layers ? f->layer[i + 1u].attention_norm : f->norm, n),
-         B(H, q35_f32_bits(c->eps)), 1, rows, 1, 256);
+    if (qd_decoder_has_experts(c, i))
+      qd_expert_chunk(&g, &experts, &l->experts, &ew, n, rows);
+    if (F) {
+      swiglu(f, &g, l, n, gate, wide, F, rows);
+      project(&g, gate, l->down, r, F, H, rows);
+    }
+    if (F && qd_decoder_has_experts(c, i)) {
+      q35_op_add_rmsnorm(&g, x, r, ew.out, next, sum, n, f->dummy, H, c->eps, 0, rows);
+      uint32_t old = x;
+      x = sum, sum = old;
+    } else {
+      EMIT(&g, "decoder_residual_norm", B(x, F ? r : ew.out, next, n), B(H, q35_f32_bits(c->eps)),
+           1, rows, 1, 256);
+    }
   }
   if (verify) {
     project(&g, n, f->head, f->logits, H, V, rows);

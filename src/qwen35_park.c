@@ -46,10 +46,11 @@ static void transfer_state(const q35_park_store *st, q35_stage_data_fn data_fn,
       if (s->b_bytes)
         p = queue(&b, p, data_fn(s->b), s->b_bytes, restore);
     } else if (rows) {
-      unsigned char *k = data_fn(s->a), *vv = data_fn(s->b);
+      unsigned char *k = data_fn(s->a), *vv = s->kind == 'C' ? NULL : data_fn(s->b);
       for (uint32_t h = 0; h < l->kv_heads; ++h) {
         p = queue(&b, p, k + h * stride, n, restore);
-        p = queue(&b, p, vv + h * stride, n, restore);
+        if (vv)
+          p = queue(&b, p, vv + h * stride, n, restore);
       }
     }
   }
@@ -148,7 +149,8 @@ void q35_park_init(q35_park_store *st, const q35_park_layout *layout,
     else if (layout->state[v].kind == 'R')
       st->rolling_bytes += layout->state[v].a_bytes + layout->state[v].b_bytes;
     else
-      st->kv_bytes_per_row += 2ull * layout->kv_heads * layout->kv_row_bytes;
+      st->kv_bytes_per_row +=
+          (layout->state[v].kind == 'C' ? 1ull : 2ull) * layout->kv_heads * layout->kv_row_bytes;
 }
 
 void q35_park_free(q35_park_store *st) {

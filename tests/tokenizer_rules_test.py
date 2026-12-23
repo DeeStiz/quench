@@ -128,6 +128,24 @@ def check_pieces(cli, root):
             assert got == want, (family, name, error, [t for t, g, w in zip(texts, got, want) if g != w])
 
 
+def check_special(cli, root):
+    """Special tokens are found whatever they start with. GLM has [gMASK] and /nothink."""
+    made = tokenizer(PATTERNS["marks"])
+    first = len(made["model"]["vocab"])
+    names = ["<|user|>", "[gMASK]", "[gMASK]]", "/nothink"]
+    made["added_tokens"] = [{"id": first + i, "content": n, "special": True} for i, n in enumerate(names)]
+    (root / "config.json").write_text(json.dumps({"model_type": "unknown"}))
+    (root / "tokenizer.json").write_text(json.dumps(made))
+    lines = [{"text": "[gMASK]<|user|>[a/nothink/[gMASK]]", "special": True}, {"text": "[gMASK]", "special": False}]
+    out = subprocess.run([cli, str(root)], input="".join(json.dumps(x) + "\n" for x in lines),
+                         capture_output=True, text=True)
+    vocab, symbols = made["model"]["vocab"], byte_symbols()
+    plain = lambda text: [vocab[symbols[b]] for b in text.encode()]
+    want = [[first + 1, first, *plain("[a"), first + 3, *plain("/"), first + 2], plain("[gMASK]")]
+    got = [json.loads(line) for line in out.stdout.splitlines()]
+    assert got == want, (got, want, out.stderr)
+
+
 def check_refused(cli, root):
     def change(path, value):
         made = copy.deepcopy(tokenizer(PATTERNS["marks"]))
@@ -190,6 +208,7 @@ def main():
         return
     with tempfile.TemporaryDirectory() as tmp:
         check_pieces(cli, Path(tmp))
+        check_special(cli, Path(tmp))
         check_refused(cli, Path(tmp))
     print("tokenizer rules: ok")
 

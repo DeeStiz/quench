@@ -6,6 +6,8 @@
 
 #include "affine_format.h"
 #include "decoder_config.h"
+#include "expert_layer.h"
+#include "latent_attention.h"
 #include "qwen35_step.h"
 #include "scratch_pool.h"
 
@@ -28,11 +30,20 @@ typedef struct {
   qd_affine format;
 } qd_decoder_matrix;
 
+// The same matrix for the emitters of src/qwen35_ops.h.
+static inline q35_matrix qd_decoder_shared_matrix(qd_decoder_matrix w) {
+  return (q35_matrix){.weight = w.weight, .scales = w.scales, .biases = w.biases,
+                      .bits = w.format.bits, .group = w.format.group};
+}
+
 typedef struct {
   uint32_t attention_norm, mlp_norm;
-  qd_decoder_matrix q, k, v, o, gate, up, down;
-  uint32_t q_norm, k_norm;   // 0 without qk_norm
-  uint32_t k_cache, v_cache; // BF16 [capacity, kv_heads, head_dim]
+  qd_decoder_matrix q, k, v, o;
+  qd_decoder_matrix gate, up, down; // the MLP, or the one beside the experts
+  uint32_t q_norm, k_norm;          // 0 without qk_norm
+  uint32_t k_cache, v_cache;        // BF16 [capacity, kv_heads, head_dim]
+  qd_latent_layer latent;           // latent attention: instead of q, k, v and theirs
+  qd_expert_layer experts;          // of qd_decoder_has_experts() layers
 } qd_decoder_layer;
 
 // Buffer handles are filled in by whoever builds: the adapter or the planner.
@@ -52,7 +63,10 @@ typedef struct {
 int qd_decoder_register(void); // kernel signatures (idempotent)
 const char *const *qd_decoder_kernels(uint32_t *count);
 
-// Bytes of one layer's keys, and of its values.
+// One layer's caches: keys and values, or the one of latent attention.
+static inline uint32_t qd_decoder_caches(const qd_decoder_config *c) { return c->latent ? 1u : 2u; }
+// Bytes of one of them, and of a position in it.
+uint32_t qd_decoder_cache_row(const qd_decoder_config *c);
 uint64_t qd_decoder_cache_bytes(const qd_decoder_config *c, uint32_t capacity);
 
 // Record rows starting at start. Rejected rows of a verify block need no

@@ -220,18 +220,18 @@ def run_groups(bench, layer, bank, x, ids, weights):
     (m, top), experts = ids.shape, 128
     slots = m * top
     active = min(slots, experts)
-    cap = (active + (slots - active) // 16) * 16  # gemma4_grouped_cap
-    bound = active + (slots - active) // 64  # gemma4_grouped_bound
+    cap = (active + (slots - active) // 16) * 16  # qd_expert_rows
+    bound = active + (slots - active) // 64  # qd_expert_runs
     sizes = {"pos": slots, "owner": cap // 16, "runs": bound + 1, "source": cap}
     at = {k: bench.d.upload(np.zeros(v, np.uint32)) for k, v in sizes.items()}
     chosen = bench.d.upload(ids)
-    bench.dispatch(b"gemma4_moe_plan", [chosen, *at.values()], [slots, experts, top], (1, 1, 1), 256,
+    bench.dispatch(b"expert_plan", [chosen, *at.values()], [slots, experts, top], (1, 1, 1), 256,
                    {1, 2, 3, 4})
     mid, packed = bench.d.alloc(cap * bank.ff * 2), bench.d.alloc(cap * bank.hidden * 2)
     bench.emit(bench.api.gemma4_expert_groups, ct.byref(layer), bench.d.upload(x), at["owner"],
                at["runs"], at["source"], mid, packed, bank.hidden, bank.ff, cap, bound)
     y = bench.output(m * bank.hidden)
-    bench.dispatch(b"gemma4_moe_combine", [packed, at["pos"], bench.d.upload(weights), y],
+    bench.dispatch(b"expert_combine", [packed, at["pos"], bench.d.upload(weights), y],
                    [bank.hidden, top, m], ((m * bank.hidden + 255) // 256, 1, 1), 256, {3})
     return y
 

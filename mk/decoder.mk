@@ -2,6 +2,9 @@
 # graph, engine loop and its kernels.
 ENGINE_SOURCES += src/decoder_config.c src/decoder_graph.c src/decoder.c
 STAGE_AIR += build/decoder.air build/decoder_attention.air
+# Latent attention and mixture-of-experts layers, which know no model family.
+ENGINE_SOURCES += src/latent_attention.c src/expert_layer.c
+STAGE_AIR += build/latent_attention.air build/expert_layer.air
 
 build/decoder_config_test: $(OBJ)/tests/decoder_config_test.o $(OBJ)/src/decoder_config.o \
     $(OBJ)/src/affine_format.o $(OBJ)/src/decode_graph.o $(CHECKPOINT)
@@ -27,3 +30,13 @@ portable-test: decoder-graph-test
 decoder-chat-test: build/chat_cli
 	$(PYTHON) tests/decoder_chat_test.py build/chat_cli
 portable-test: decoder-chat-test
+
+# Latent attention and expert layers on tiny random models. The first goal makes
+# them on the CPU with mlx-lm; the second needs a quench-build gpu window.
+DECODER_PYTHON ?= $(HOME)/.local/share/omlx-python315/0.8.5/bin/python
+LATENT_EXPERTS_DIR ?= build/latent-experts
+.PHONY: latent-experts-models latent-experts-gpu-test
+latent-experts-models:
+	$(DECODER_PYTHON) tests/latent_experts_gpu_test.py make $(LATENT_EXPERTS_DIR)
+latent-experts-gpu-test: build/qwen35_cli build/stream_cli build/stages.metallib
+	$(DECODER_PYTHON) tests/latent_experts_gpu_test.py run $(LATENT_EXPERTS_DIR) build/qwen35_cli build/stream_cli build/stages.metallib

@@ -104,11 +104,71 @@ static int get_rope(reader *r, const json_t *root, qd_rope *rope) {
 // target's type, so the architecture has to match as well.
 static const struct {
   const char *model_type, *architecture;
-  bool qk_norm;
+  bool qk_norm, latent;
 } k_models[] = {
-    {"qwen3", "Qwen3ForCausalLM", true},
-    {"llama", "LlamaForCausalLM", false},
+    {"qwen3", "Qwen3ForCausalLM", true, false},
+    {"llama", "LlamaForCausalLM", false, false},
+    {"glm4_moe_lite", "Glm4MoeLiteForCausalLM", false, true},
 };
+
+static bool is_number(const json_t *root, const char *key, double want) {
+  const json_t *v = json_object_get(root, key);
+  return !v || json_is_null(v) || json_number_value(v) == want;
+}
+
+// Latent attention and the expert layers of DeepSeek's design, as GLM has them.
+static int get_latent(reader *r, const json_t *root, qd_decoder_config *c) {
+  static const struct {
+    const char *key;
+    double only;
+  } fixed[] = {
+      {"kv_lora_rank", QD_LATENT},   {"qk_rope_head_dim", QD_LATENT_ROTARY},
+      {"qk_nope_head_dim", QD_LATENT_PLAIN}, {"v_head_dim", QD_LATENT_VALUE},
+      {"n_group", 1}, {"topk_group", 1}, {"moe_layer_freq", 1}, {"partial_rotary_factor", 1},
+  };
+  for (size_t i = 0; i < sizeof fixed / sizeof *fixed; ++i)
+    if (!is_number(root, fixed[i].key, fixed[i].only))
+      return fail(r->error, r->size, "config.json: %s must be %g", fixed[i].key, fixed[i].only);
+  static const char *const names[][2] = {{"topk_method", "noaux_tc"}, {"scoring_func", "sigmoid"}};
+  for (size_t i = 0; i < sizeof names / sizeof *names; ++i) {
+    const char *given = json_string_value(json_object_get(root, names[i][0]));
+    if (given && strcmp(given, names[i][1]))
+      return fail(r->error, r->size, "config.json: %s '%s' is not supported", names[i][0], given);
+  }
+  static const char *const on[] = {"norm_topk_prob", "rope_interleave"};
+  for (size_t i = 0; i < sizeof on / sizeof *on; ++i)
+    if (json_is_false(json_object_get(root, on[i])))
+      return fail(r->error, r->size, "config.json: %s false is not supported", on[i]);
+  c->latent = true;
+  c->kv_heads = 1;
+  c->head_dim = QD_LATENT_PLAIN + QD_LATENT_ROTARY;
+  c->q_rank = get_uint(r, root, "q_lora_rank", 0);
+  c->experts = get_uint(r, root, "n_routed_experts", 0);
+  c->top_k = get_uint(r, root, "num_experts_per_tok", 0);
+  c->expert_inter = get_uint(r, root, "moe_intermediate_size", 0);
+  uint32_t shared = get_uint(r, root, "n_shared_experts", 0);
+  // Any count of leading dense layers, 0 included.
+  const json_t *dense = json_object_get(root, "first_k_dense_replace");
+  json_int_t first = json_is_integer(dense) ? json_integer_value(dense) : -1;
+  if (!r->bad && (first < 0 || first > c->layers))
+    return fail(r->error, r->size,
+                "config.json: first_k_dense_replace must be between 0 and %u", c->layers);
+  c->expert_scale = get_float(r, root, "routed_scaling_factor", 1.0);
+  if (r->bad)
+    return -1;
+  c->dense_layers = (uint32_t)first;
+  if (c->q_rank > 8192 || c->q_rank % 64 || c->experts > 256 || c->experts % 16 ||
+      c->top_k > 16 || c->top_k > c->experts || c->expert_inter > 16384 ||
+      c->expert_inter % 64 || shared > 8 || c->heads % QD_LATENT_HEADS)
+    return fail(r->error, r->size,
+                "config.json: unsupported dimensions (%u heads, query rank %u, %u of %u experts x "
+                "%u, %u shared)",
+                c->heads, c->q_rank, c->top_k, c->experts, c->expert_inter, shared);
+  c->shared_inter = shared * c->expert_inter;
+  if (c->rope.type != QD_ROPE_DEFAULT)
+    return fail(r->error, r->size, "config.json: latent attention takes no rope scaling");
+  return 0;
+}
 
 static int parse(const json_t *root, qd_decoder_config *c, char *error, size_t size) {
   const char *type = json_string_value(json_object_get(root, "model_type"));
@@ -143,12 +203,13 @@ static int parse(const json_t *root, qd_decoder_config *c, char *error, size_t s
   c->head_dim = get_uint(&r, root, "head_dim", c->hidden / c->heads);
   c->max_positions = get_uint(&r, root, "max_position_embeddings", 0);
   c->eps = get_float(&r, root, "rms_norm_eps", 0.0);
-  if (r.bad || get_rope(&r, root, &c->rope))
+  if (r.bad || get_rope(&r, root, &c->rope) ||
+      (k_models[i].latent && get_latent(&r, root, c)))
     return -1;
   // Bounds first: later products stay inside 32 bits.
   if (c->hidden > 16384 || c->inter > 65536 || c->vocab > 1u << 20 || c->heads > 256 ||
       c->layers > QD_DECODER_MAX_LAYERS || c->kv_heads > c->heads || c->heads % c->kv_heads ||
-      (c->head_dim != 64 && c->head_dim != 128) || c->hidden % 64 || c->inter % 64)
+      (!c->latent && c->head_dim != 64 && c->head_dim != 128) || c->hidden % 64 || c->inter % 64)
     return fail(error, size,
                 "config.json: unsupported dimensions (hidden %u, intermediate %u, vocab %u, "
                 "layers %u, heads %u/%u x %u)",
@@ -185,7 +246,7 @@ int qd_decoder_config_load(const char *directory, qd_decoder_config *c, char *er
 
 void qd_decoder_rope_frequencies(const qd_decoder_config *c, float *frequencies) {
   const qd_rope *r = &c->rope;
-  const double pi = 3.14159265358979323846, D = c->head_dim, theta = r->theta;
+  const double pi = 3.14159265358979323846, D = qd_decoder_rotary(c), theta = r->theta;
   double low = 0.0, high = 0.0;
   if (r->type == QD_ROPE_YARN) {
     low = D * log(r->original_positions / (r->beta_fast * 2.0 * pi)) / (2.0 * log(theta));
@@ -194,7 +255,7 @@ void qd_decoder_rope_frequencies(const qd_decoder_config *c, float *frequencies)
     high = fmin(ceil(high), D - 1.0);
     high += high == low ? 0.001 : 0.0;
   }
-  for (uint32_t i = 0; i < c->head_dim / 2u; ++i) {
+  for (uint32_t i = 0; i < qd_decoder_rotary(c) / 2u; ++i) {
     double f = pow(theta, -2.0 * i / D), slow = f / r->factor;
     if (r->type == QD_ROPE_LLAMA3) {
       double turns = r->original_positions * f / (2.0 * pi); // over the original context
@@ -214,7 +275,7 @@ int qd_decoder_matrix_format(uint32_t dtype, uint64_t columns, uint32_t scale_dt
   *out = (qd_affine){0};
   if (dtype == QD_TYPE_BF16)
     return columns == K && !scale_columns ? 0 : -1;
-  if (dtype != QD_TYPE_U32 || !scale_columns || K % scale_columns || K % 512u ||
+  if (dtype != QD_TYPE_U32 || !scale_columns || K % scale_columns || K % 64u ||
       columns * 32u % K || columns > K)
     return -1;
   *out = (qd_affine){.bits = (uint8_t)(columns * 32u / K), .table = (uint8_t)scale_dtype,
@@ -225,7 +286,7 @@ int qd_decoder_matrix_format(uint32_t dtype, uint64_t columns, uint32_t scale_dt
 typedef struct {
   const qd_checkpoint *ck;
   uint32_t found;
-  bool steps, copied;
+  bool latent, steps, copied;
   uint8_t table; // type of the first scales
   qd_affine last; // of the matrix checked last
   char *error;
@@ -262,7 +323,8 @@ static int check_matrix(checker *k, const char *stem, const char *name, uint32_t
              (!(s = get(k, stem, name, "scales")) || !(b = get(k, stem, name, "biases")))))
     return -1;
   qd_affine format;
-  if (t->rank != 2 || t->rows != n || (s && n % 64u) ||
+  // The row kernels of 4 and 8-bit codes take whole runs of 512 inputs.
+  if (t->rank != 2 || t->rows != n || (s && (n % 64u || (!k->latent && K % 512u))) ||
       qd_decoder_matrix_format(t->dtype, t->columns, s ? s->dtype : 0, s ? s->columns : 0, K,
                                &format))
     return fail(k->error, k->size,
@@ -274,15 +336,93 @@ static int check_matrix(checker *k, const char *stem, const char *name, uint32_t
                 t->name, n, K / format.group);
   if (s && !k->table)
     k->table = format.table;
-  k->steps &= !s || ((format.bits == 4 || format.bits == 8) && format.table == k->table);
+  k->steps &= s ? (k->latent || format.bits == 4 || format.bits == 8) && format.table == k->table
+                : !k->latent;
   k->copied |= t->offset % 8u || (s && (s->offset % 2u || b->offset % 2u));
   k->last = format;
   return 0;
 }
 
+// count packed matrices of n rows of K values in one tensor: a head's or an
+// expert's each.
+static int check_bank(checker *k, const char *stem, const char *name, uint32_t count, uint32_t n,
+                      uint32_t K) {
+  const qd_tensor *t = get(k, stem, name, "weight"), *s, *b;
+  if (!t)
+    return -1;
+  qd_affine format = {0};
+  if (t->dtype != QD_TYPE_U32 || t->rank != 3 || t->rows != count || t->columns != n)
+    return fail(k->error, k->size, "%s: expected [%u, %u, %u] as " QD_AFFINE_SUPPORTED, t->name,
+                count, n, K);
+  if (!(s = get(k, stem, name, "scales")) || !(b = get(k, stem, name, "biases")))
+    return -1;
+  if (s->rank != 3 || b->rank != 3 || s->rows != count || b->rows != count || s->columns != n ||
+      b->columns != n || s->dtype != b->dtype || s->bytes != b->bytes ||
+      qd_decoder_matrix_format(t->dtype, qd_decoder_width(t->rank, t->rows, t->columns, t->bytes, 4),
+                               s->dtype,
+                               qd_decoder_width(s->rank, s->rows, s->columns, s->bytes, 2), K,
+                               &format))
+    return fail(k->error, k->size, "%s: expected [%u, %u, %u] as " QD_AFFINE_SUPPORTED, t->name,
+                count, n, K);
+  if (!k->table)
+    k->table = format.table;
+  k->steps &= format.table == k->table;
+  k->copied |= t->offset % 8u || s->offset % 2u || b->offset % 2u;
+  k->last = format;
+  return 0;
+}
+
+// A gated MLP of F channels, or a bank of count experts of that size.
+static int check_mlp(checker *k, const char *stem, const char *name, uint32_t count, uint32_t H,
+                     uint32_t F) {
+  qd_affine format[2];
+  for (int i = 0; i < 3; ++i) {
+    static const char *const parts[] = {"gate_proj", "up_proj", "down_proj"};
+    char full[64];
+    snprintf(full, sizeof full, "%s.%s", name, parts[i]);
+    uint32_t n = i < 2 ? F : H, K = i < 2 ? H : F;
+    if (count ? check_bank(k, stem, full, count, n, K) : check_matrix(k, stem, full, n, K))
+      return -1;
+    if (i < 2)
+      format[i] = k->last;
+  }
+  k->steps &= qd_affine_equal(format[0], format[1]) != 0;
+  return 0;
+}
+
+static int check_latent(checker *k, const qd_decoder_config *c, const char *s) {
+  uint32_t H = c->hidden;
+  return check_matrix(k, s, "self_attn.q_a_proj", c->q_rank, H) ||
+         check_vector(k, s, "self_attn.q_a_layernorm", c->q_rank) ||
+         check_matrix(k, s, "self_attn.q_b_proj", c->heads * c->head_dim, c->q_rank) ||
+         check_matrix(k, s, "self_attn.kv_a_proj_with_mqa", QD_LATENT_ROW, H) ||
+         check_vector(k, s, "self_attn.kv_a_layernorm", QD_LATENT) ||
+         check_bank(k, s, "self_attn.embed_q", c->heads, QD_LATENT, QD_LATENT_PLAIN) ||
+         check_bank(k, s, "self_attn.unembed_out", c->heads, QD_LATENT_VALUE, QD_LATENT) ||
+         check_matrix(k, s, "self_attn.o_proj", H, c->heads * QD_LATENT_VALUE);
+}
+
+static int check_experts(checker *k, const qd_decoder_config *c, const char *s) {
+  uint32_t H = c->hidden;
+  const qd_tensor *t = get(k, s, "mlp.gate", "weight");
+  if (!t)
+    return -1;
+  if (t->dtype != QD_TYPE_BF16 || t->rank != 2 || t->rows != c->experts || t->columns != H)
+    return fail(k->error, k->size, "%s: expected BF16 [%u, %u]", t->name, c->experts, H);
+  k->copied |= t->offset % 8u != 0;
+  if (!(t = get(k, s, "mlp.gate", "e_score_correction_bias")))
+    return -1;
+  if (t->dtype != QD_TYPE_F32 || t->rank != 1 || t->rows != c->experts)
+    return fail(k->error, k->size, "%s: expected F32 [%u]", t->name, c->experts);
+  k->copied |= t->offset % 4u != 0;
+  return check_mlp(k, s, "mlp.switch_mlp", c->experts, H, c->expert_inter) ||
+         (c->shared_inter && check_mlp(k, s, "mlp.shared_experts", 0, H, c->shared_inter));
+}
+
 int qd_decoder_check_tensors(qd_decoder_config *c, const qd_checkpoint *ck, char *error,
                              size_t size) {
-  checker *k = &(checker){.ck = ck, .steps = true, .error = error, .size = size};
+  checker *k = &(checker){.ck = ck, .latent = c->latent, .steps = true, .error = error,
+                          .size = size};
   uint32_t H = c->hidden, F = c->inter, D = c->head_dim, Q = c->heads * D, KV = c->kv_heads * D;
   if (check_matrix(k, "model.", "embed_tokens", c->vocab, H) ||
       check_vector(k, "model.", "norm", H) ||
@@ -293,17 +433,13 @@ int qd_decoder_check_tensors(qd_decoder_config *c, const qd_checkpoint *ck, char
     snprintf(s, sizeof s, "model.layers.%u.", i);
     if (check_vector(k, s, "input_layernorm", H) ||
         check_vector(k, s, "post_attention_layernorm", H) ||
-        check_matrix(k, s, "self_attn.q_proj", Q, H) ||
-        check_matrix(k, s, "self_attn.k_proj", KV, H) ||
-        check_matrix(k, s, "self_attn.v_proj", KV, H) ||
-        check_matrix(k, s, "self_attn.o_proj", H, Q) ||
-        check_matrix(k, s, "mlp.gate_proj", F, H))
-      return -1;
-    qd_affine gate = k->last;
-    if (check_matrix(k, s, "mlp.up_proj", F, H))
-      return -1;
-    k->steps &= qd_affine_equal(gate, k->last) != 0;
-    if (check_matrix(k, s, "mlp.down_proj", H, F) ||
+        (c->latent ? check_latent(k, c, s)
+                   : check_matrix(k, s, "self_attn.q_proj", Q, H) ||
+                         check_matrix(k, s, "self_attn.k_proj", KV, H) ||
+                         check_matrix(k, s, "self_attn.v_proj", KV, H) ||
+                         check_matrix(k, s, "self_attn.o_proj", H, Q)) ||
+        (qd_decoder_has_experts(c, i) ? check_experts(k, c, s)
+                                      : check_mlp(k, s, "mlp", 0, H, F)) ||
         (c->qk_norm && (check_vector(k, s, "self_attn.q_norm", D) ||
                         check_vector(k, s, "self_attn.k_norm", D))))
       return -1;
@@ -315,6 +451,10 @@ int qd_decoder_check_tensors(qd_decoder_config *c, const qd_checkpoint *ck, char
   c->steps = k->steps && H % 64u == 0 && F % 16u == 0 && Q % 16u == 0;
   c->copied = c->steps && k->copied;
   c->f16 = c->steps && k->table == QD_TYPE_F16;
+  if (c->latent && (!c->steps || k->table != QD_TYPE_BF16))
+    return fail(k->error, k->size,
+                "latent attention needs packed matrices with BF16 scales and biases, and gate and "
+                "up projections of one format");
   return 0;
 }
 

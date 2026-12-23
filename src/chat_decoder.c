@@ -200,6 +200,71 @@ static int read_call(qc_parser *p) {
   return status ? -1 : 0;
 }
 
+// ---- GLM --------------------------------------------------------------------
+// <tool_call>NAME, then for each argument <arg_key>KEY</arg_key> and
+// <arg_value>VALUE</arg_value>. Strings stand as they are, other values as JSON.
+
+static void skip_space(const char **s, const char *end) {
+  while (*s < end && strchr(" \t\r\n", **s))
+    ++*s;
+}
+
+// The text from open, which must come next, to the first close. NULL without either.
+static const char *tagged(const char **s, const char *end, const char *open, const char *close,
+                          size_t *len) {
+  skip_space(s, end);
+  size_t skip = strlen(open);
+  if ((size_t)(end - *s) < skip || memcmp(*s, open, skip))
+    return NULL;
+  const char *text = *s + skip, *stop = qc_str_find(text, (size_t)(end - text), close);
+  if (!stop)
+    return NULL;
+  *len = (size_t)(stop - text);
+  *s = stop + strlen(close);
+  return text;
+}
+
+static int glm_read_call(qc_parser *p) {
+  const char *s = p->call.data ? p->call.data : "", *end = s + p->call.len;
+  const char *first = qc_str_find(s, p->call.len, "<arg_key>");
+  qc_buf name = {0}, out = {0};
+  json_t *arguments = json_object();
+  qc_strip_copy(s, (size_t)((first ? first : end) - s), &name, &(qc_segments){0});
+  int status = !arguments || !name.len;
+  const json_t *schemas = status ? NULL : qc_tool_properties(p->tools, name.data);
+  for (s = first ? first : end, skip_space(&s, end); !status && s < end; skip_space(&s, end)) {
+    size_t key_len = 0, len = 0;
+    const char *key = tagged(&s, end, "<arg_key>", "</arg_key>", &key_len);
+    const char *value = key ? tagged(&s, end, "<arg_value>", "</arg_value>", &len) : NULL;
+    qc_buf k = {0};
+    status = !value || qc_buf_put(&k, key, key_len) ||
+             json_object_set_new(arguments, k.data,
+                                 qc_decode_value_json(value, len, json_object_get(schemas, k.data)));
+    qc_buf_free(&k);
+  }
+  status = status || qc_dumps(arguments, &out);
+  if (!status) {
+    if (p->sink.tool_call)
+      p->sink.tool_call(p->sink.context, name.data, out.data);
+    ++p->calls;
+  }
+  qc_buf_free(&name);
+  qc_buf_free(&out);
+  json_decref(arguments);
+  return status ? -1 : 0;
+}
+
+const qc_chat_ops qc_glm_chat_ops = {
+    .format = QD_ARCH_GLM,
+    .prepare = prepare,
+    .stop_ids = stop_ids,
+    .reasoning_close_id = reasoning_close_id,
+    .render = render,
+    .parser_init = parser_init,
+    .parser_push = parser_push,
+    .read_call = glm_read_call,
+};
+
 // ---- Llama ------------------------------------------------------------------
 // A Llama 3 call is a reply of nothing but JSON, {"name": ..., "parameters":
 // {...}}, several with ; between them, and maybe <|python_tag|> in front. So a

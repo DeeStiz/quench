@@ -35,6 +35,18 @@ static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   return 0;
 }
 
+// Latent attention and experts take packed matrices only. Which width they have
+// makes no difference to the scratch.
+static void pack_placeholders(qd_decoder_graph *g) {
+  const q35_matrix w = {.bits = 4, .group = 64};
+  for (uint32_t i = 0; i < g->c.layers; ++i) {
+    qd_latent_layer *a = &g->layer[i].latent;
+    qd_expert_layer *e = &g->layer[i].experts;
+    a->q_down = a->q_up = a->kv_down = a->embed = a->unembed = w;
+    e->gate = e->up = e->down = w;
+  }
+}
+
 static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory_plan *p,
                    char *error, size_t size) {
   qd_decoder_config c;
@@ -47,13 +59,13 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   }
   p->max_capacity = (uint32_t)qd_min64(c.max_positions, p->max_capacity);
   uint32_t cap = o->capacity, chunk = o->chunk < cap ? o->chunk : cap;
-  for (uint32_t i = 0; i < 2u * c.layers; ++i)
+  for (uint32_t i = 0; i < qd_decoder_caches(&c) * c.layers; ++i)
     qd_plan_add(p, &p->kv, qd_pg(qd_decoder_cache_bytes(&c, cap)));
-  p->per_position = 4ull * c.layers * c.kv_heads * c.head_dim;
+  p->per_position = (uint64_t)c.layers * qd_decoder_caches(&c) * qd_decoder_cache_row(&c);
   bool verify = o->copy_gram && o->batch_verify;
   uint32_t rows = verify ? QD_DECODER_VERIFY_ROWS : 1u;
   qd_plan_add(p, &p->state, qd_pg((uint64_t)rows * c.vocab * 2u));
-  p->state += qd_pg((uint64_t)chunk * 4u) + qd_pg(256) + qd_pg(64) + qd_pg(c.head_dim * 2u) +
+  p->state += qd_pg((uint64_t)chunk * 4u) + qd_pg(256) + qd_pg(64) + qd_pg(qd_decoder_rotary(&c) * 2u) +
               qd_pg((c.vocab + Q35_ARGMAX_SPAN - 1u) / Q35_ARGMAX_SPAN * 8u) +
               2u * qd_pg(rows * 64u * 4u) + qd_pg(rows * 4u);
 
@@ -65,6 +77,8 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
     g->capacity = cap;
     qd_plan_counter counter = {0};
     g->scratch = qd_plan_pool(&counter, 0);
+    if (c.latent)
+      pack_placeholders(g);
     st = qd_decoder_graph_prime(g, chunk, verify ? rows : 0, ops, QD_DECODER_MAX_OPS);
     if (st)
       snprintf(error, size, "%s", g->error);

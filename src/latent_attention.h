@@ -1,0 +1,84 @@
+// Latent attention (DeepSeek's MLA): graph ops for one-row steps, verify blocks
+// and prompt chunks (src/latent_attention.metal). Any model family can compose
+// them. Sizes and buffers are parameters, and nothing here knows a model.
+//
+// All heads share one cached row per position, BF16 [capacity, QD_LATENT_ROW]:
+// the normed latent, then the rotated part of the key. A head's plain key is
+// latent . embed[head] and its value latent . unembed[head]^T. Neither is ever
+// computed: the query goes through embed instead, the softmax averages latents,
+// and unembed maps the average. So the cache stays small whatever the heads.
+#ifndef QUENCH_LATENT_ATTENTION_H
+#define QUENCH_LATENT_ATTENTION_H
+
+#include "qwen35_step.h"
+#include "scratch_pool.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+// The sizes that the kernels are written for.
+enum {
+  QD_LATENT = 512,       // kv_lora_rank
+  QD_LATENT_ROTARY = 64, // qk_rope_head_dim
+  QD_LATENT_PLAIN = 192, // qk_nope_head_dim
+  QD_LATENT_VALUE = 256, // v_head_dim
+  QD_LATENT_QUERY = QD_LATENT_PLAIN + QD_LATENT_ROTARY,
+  QD_LATENT_ROW = QD_LATENT + QD_LATENT_ROTARY,
+  QD_LATENT_HEADS = 4,  // heads are a multiple of this
+};
+
+typedef struct {
+  uint32_t hidden, heads;
+  uint32_t q_rank;      // the queries' bottleneck
+  uint32_t frequencies; // FP32 [QD_LATENT_ROTARY / 2]: the angle per position of
+                        // each pair of adjacent channels
+  float eps;            // of both norms
+} qd_latent_shape;
+
+// Packed matrices with BF16 scales and biases. embed and unembed hold one
+// matrix per head: [heads, 512, 192] and [heads, 256, 512].
+typedef struct {
+  q35_matrix q_down, q_up, kv_down, embed, unembed;
+  uint32_t q_norm, kv_norm;
+  uint32_t cache;
+} qd_latent_layer;
+
+// Scratch that every layer of a graph can share.
+typedef struct {
+  uint32_t low, scaled, squares; // the queries' bottleneck and its norm
+  uint32_t query, plain, rotary, embedded;
+  uint32_t kv, partial, averaged, values;
+  uint32_t owner, runs; // chunks: the head of each tile of 16 rows
+  uint32_t context;     // the result, BF16 [rows, heads * QD_LATENT_VALUE]
+  uint32_t parts;       // steps: threadgroups that split a row's keys
+} qd_latent_work;
+
+int qd_latent_register(void); // kernel signatures (idempotent)
+
+static inline uint64_t qd_latent_cache_bytes(uint32_t capacity) {
+  return (uint64_t)capacity * QD_LATENT_ROW * 2u;
+}
+
+// Take the scratch of a step (up to Q35_STEP_ROWS rows, `keys` positions with
+// them) or of a chunk. -1 with a message.
+int qd_latent_take_step(qd_latent_work *w, const qd_latent_shape *a, qd_scratch_pool *pool,
+                        uint32_t rows, uint32_t keys, char *error, size_t size);
+int qd_latent_take_chunk(qd_latent_work *w, const qd_latent_shape *a, qd_scratch_pool *pool,
+                         uint32_t rows, char *error, size_t size);
+
+// One row, or a verify block: cache rows start .. start + s->rows of the
+// residual that s holds, and attend. A row's result does not depend on the
+// others.
+void qd_latent_step(q35_graph *g, const qd_latent_shape *a, const qd_latent_layer *l,
+                    const qd_latent_work *w, const q35_step *s, uint32_t start);
+
+// A prompt chunk of any number of rows, x normed. begin once per graph, then
+// for each layer append, and attend unless nothing reads the result.
+void qd_latent_begin(q35_graph *g, const qd_latent_shape *a, const qd_latent_work *w,
+                     uint32_t rows);
+void qd_latent_append(q35_graph *g, const qd_latent_shape *a, const qd_latent_layer *l,
+                      const qd_latent_work *w, uint32_t x, uint32_t start, uint32_t rows);
+void qd_latent_attend(q35_graph *g, const qd_latent_shape *a, const qd_latent_layer *l,
+                      const qd_latent_work *w, uint32_t x, uint32_t start, uint32_t rows);
+
+#endif

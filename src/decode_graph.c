@@ -132,6 +132,7 @@ static const qd_signature signatures[] = {
     {"hc_injection", 2, BIT(1), 0},
     {"hc_prefill_inject_q8", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"affine_staged_q4", 7, BIT(4), BIT(1) | BIT(2) | BIT(3)},
+    {"affine_staged_q5", 7, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"affine_staged_q6", 7, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"affine_projection", 7, BIT(0) | BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"delta_gate_partials", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
@@ -256,6 +257,12 @@ static const qd_signature signatures[] = {
     {"projection_32x64", 3, BIT(2), 0},
     {"projection_128x64", 3, BIT(2), 0},
     {"affine_staged_q4_glu_dual32", 11, BIT(4),
+     BIT(1) | BIT(2) | BIT(3) | BIT(7) | BIT(8) | BIT(9)},
+    {"affine_staged_q5_glu_dual32", 11, BIT(4),
+     BIT(1) | BIT(2) | BIT(3) | BIT(7) | BIT(8) | BIT(9)},
+    {"affine_staged_q6_glu_dual32", 11, BIT(4),
+     BIT(1) | BIT(2) | BIT(3) | BIT(7) | BIT(8) | BIT(9)},
+    {"affine_staged_q8_glu_dual32", 11, BIT(4),
      BIT(1) | BIT(2) | BIT(3) | BIT(7) | BIT(8) | BIT(9)},
     // Step 7 fused prefill sparse attention.
     {"attention_selected_fast", 6, BIT(5), 0},
@@ -435,7 +442,7 @@ static const qd_signature signatures[] = {
 };
 
 // Tables registered by modules with their own kernels (static storage).
-enum { QD_MODULE_TABLES = 32, QD_SIG_HASH_CAP = 2048 };
+enum { QD_MODULE_TABLES = 48, QD_SIG_HASH_CAP = 2048 };
 static struct {
   const qd_signature *table;
   uint32_t count;

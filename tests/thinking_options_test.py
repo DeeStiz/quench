@@ -41,6 +41,7 @@ CASES = [
     ("LFM3", "lfm3", None, None),
     ("Qwen3", "qwen3", TEMPLATE + CLOSES, None),
     ("Qwen3", "qwen3, prompts open <think>", None, None),
+    ("GLM-4.7-Flash", "glm", None, None),
     ("Qwen3.5 4B, Ornith-1.5", "qwen3_5", QWEN35_ON, None),
     ("Qwen3.5 0.8B", "qwen3_5", QWEN35_OFF, None),
     ("Qwen3.5 0.8B", "qwen3_5", None, None),  # a checkpoint without a template

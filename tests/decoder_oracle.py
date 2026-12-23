@@ -6,6 +6,7 @@
   python tests/decoder_oracle.py yarn MODEL
 
 reference runs whole token sequences in one uncached pass in float32 on the CPU,
+one layer at a time, so that a model needs little more memory than one layer,
 and native adds the same in the checkpoint's own precision on the GPU. compare
 prefills the first part of each and feeds the rest back one ID at a time, so it
 covers chunked prefill and single-row decoding. It keeps Quench's logits in DIR,
@@ -50,11 +51,11 @@ def sequences(model):
     return [(ids, len(ids) - STEPS) for ids in (chat, code[:601], prose[:2700])]
 
 
-def load(model, gpu=False):
+def load(model, gpu=False, lazy=False):
     import mlx.core as mx
     from mlx_lm.utils import load_model
     mx.set_default_device(mx.gpu if gpu else mx.cpu)
-    return load_model(Path(model))[0]
+    return load_model(Path(model), lazy=lazy)[0]
 
 
 def to_f32(net):
@@ -62,6 +63,8 @@ def to_f32(net):
     import mlx.core as mx
     import mlx.nn as nn
     from mlx.utils import tree_map_with_path
+    from mlx_lm.models.mla import QuantizedMultiLinear
+    from mlx_lm.models.switch_layers import QuantizedSwitchLinear
 
     class Dense(nn.Module):
         def __init__(self, m):
@@ -79,8 +82,26 @@ def to_f32(net):
         def as_linear(self, x):
             return x @ self.weight().T
 
-    quantized = (nn.QuantizedLinear, nn.QuantizedEmbedding)
-    net.update_modules(tree_map_with_path(lambda _, m: Dense(m) if isinstance(m, quantized) else m,
+    class Heads(Dense):  # one matrix per head
+        def __call__(self, x, transpose=True):
+            w = self.weight()
+            return x @ (w.swapaxes(-1, -2) if transpose else w)
+
+    class Experts(Dense):  # one per expert, each unpacked for the rows that take it
+        def __call__(self, x, indices, sorted_indices=False):
+            ids = np.array(indices).reshape(-1)
+            rows = mx.broadcast_to(x[..., 0, :], (*indices.shape, x.shape[-1])).reshape(len(ids), -1)
+            order = np.argsort(ids, kind="stable")
+            parts = []
+            for e in np.unique(ids):
+                parts.append(rows[mx.array(np.flatnonzero(ids == e))] @ self.weight(int(e)).T)
+                mx.eval(parts[-1])
+            y = mx.concatenate(parts)[mx.array(np.argsort(order))]
+            return y.reshape(*indices.shape, 1, -1)
+
+    kinds = {nn.QuantizedLinear: Dense, nn.QuantizedEmbedding: Dense, QuantizedMultiLinear: Heads,
+             QuantizedSwitchLinear: Experts}
+    net.update_modules(tree_map_with_path(lambda _, m: kinds[type(m)](m) if type(m) in kinds else m,
                                           net.leaf_modules(), is_leaf=nn.Module.is_module))
     net.set_dtype(mx.float32)
 
@@ -92,14 +113,35 @@ def logits(net, ids):
     return y
 
 
+def f32_logits(model, sequences):
+    """The float32 logits of each sequence of IDs. A layer's weights are read when it runs, then dropped."""
+    import mlx.core as mx
+    from mlx_lm.models.base import create_attention_mask
+    net = load(model, lazy=True)
+    to_f32(net)
+    body = net.model
+    rows = [body.embed_tokens(mx.array(ids)[None]) for ids in sequences]
+    masks = [create_attention_mask(h, None, return_array=True) for h in rows]
+    for i in range(len(body.layers)):
+        rows = [body.layers[i](h, mask, None) for h, mask in zip(rows, masks)]
+        mx.eval(rows)
+        body.layers[i] = None
+        mx.clear_cache()
+    head = net.lm_head if "lm_head" in net else body.embed_tokens.as_linear
+    result = []
+    for h in rows:
+        y = head(body.norm(h))[0].astype(mx.float32)
+        mx.eval(y)
+        result.append(y)
+    return result
+
+
 def reference(model, out):
     cases = sequences(model)
     result = {f"ids{i}": np.array(ids) for i, (ids, _) in enumerate(cases)}
-    net = load(model)
-    to_f32(net)
-    for i, (ids, n) in enumerate(cases):
-        result[f"f32{i}"] = np.array(logits(net, ids)[n - 1:-1])
-        print("f32", i, len(ids), flush=True)
+    for i, y in enumerate(f32_logits(model, [ids for ids, _ in cases])):
+        result[f"f32{i}"] = np.array(y[cases[i][1] - 1:-1])
+        print("f32", i, len(cases[i][0]), flush=True)
     np.savez(out, **result)
 
 

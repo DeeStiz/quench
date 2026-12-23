@@ -77,9 +77,30 @@ LLAMA = [
         'Call {"name": "f", "parameters": {}}')),
 ]
 
+# And for GLM, whose arguments are tagged: strings as they stand, the rest as JSON.
+GLM_TOOL = [{"type": "function", "function": {"name": "f", "parameters": {
+    "type": "object", "properties": {"s": {"type": "string"}, "n": {"type": "integer"}}}}}]
+
+
+def glm_call(name, *arguments, gap=""):
+    return "<tool_call>" + name + "".join(
+        f"{gap}<arg_key>{k}</arg_key>{gap}<arg_value>{v}</arg_value>" for k, v in arguments) + gap + "</tool_call>"
+
+
+GLM = [
+    (OPENS, True, "why</think>" + glm_call("f", ("s", " 1\n<b>"), ("n", 2), ("x", "[1, {}]"), ("y", "plain")) + "<|im_end|>",
+     answer("", "why", [{"name": "f", "arguments": {"s": " 1\n<b>", "n": 2, "x": [1, {}], "y": "plain"}}])),
+    (OPENS, False, "ok" + glm_call("f") + glm_call("f", ("n", 1), gap="\n") + "<|im_end|>",
+     answer("ok", calls=[{"name": "f", "arguments": {}}, {"name": "f", "arguments": {"n": 1}}])),
+    *((OPENS, False, f"<tool_call>{call}</tool_call><|im_end|>", answer("")) for call in (
+        "", "<arg_key>n</arg_key><arg_value>1</arg_value>", "f<arg_key>n</arg_key>", "f<arg_key>n<arg_value>1</arg_value>",
+        "f<arg_key>n</arg_key><arg_value>1", "f<arg_key>n</arg_key><arg_value>1</arg_value>x")),
+]
+
 
 def main(cli):
-    names = ("</think>", "<tool_call>", "</tool_call>", "<|endoftext|>", "<|python_tag|>")
+    names = ("</think>", "<tool_call>", "</tool_call>", "<|endoftext|>", "<|python_tag|>",
+             "<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>")
     base.CONTROL.update({name: 260 + i for i, name in enumerate(names)})
     failures = []
     with tempfile.TemporaryDirectory() as tmp:
@@ -98,9 +119,12 @@ def main(cli):
                   else got.get("ids") == base.ids_of(want))
             if not ok:
                 failures.append((template, more, want, got))
-        for i, (template, thinks, reply, want) in enumerate(REPLIES + LLAMA, len(PROMPTS)):
-            family = ("llama", "LlamaForCausalLM") if i >= len(PROMPTS + REPLIES) else ("qwen3", "Qwen3ForCausalLM")
-            got = ask(i, template, {"parse": base.ids_of(reply), "tools": TOOL, "reasoning": thinks}, family)
+        families = [("qwen3", "Qwen3ForCausalLM", TOOL)] * len(REPLIES)
+        families += [("llama", "LlamaForCausalLM", TOOL)] * len(LLAMA)
+        families += [("glm4_moe_lite", "Glm4MoeLiteForCausalLM", GLM_TOOL)] * len(GLM)
+        cases = zip(REPLIES + LLAMA + GLM, families)
+        for i, ((template, thinks, reply, want), (*family, tools)) in enumerate(cases, len(PROMPTS)):
+            got = ask(i, template, {"parse": base.ids_of(reply), "tools": tools, "reasoning": thinks}, family)
             got = {**got, "content": got.get("content", "").strip(),
                    "reasoning": got.get("reasoning", "").strip(),
                    "tool_calls": got.get("tool_calls") or []}

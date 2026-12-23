@@ -24,7 +24,7 @@ typedef struct {
   const qc_reply_format *f;
   qg_grammar *g;
   qjs_builder *json;    // writes values as JSON
-  qjs_builder *special; // writes them as Gemma 4's or Muse Glimmer's calls need them
+  qjs_builder *special; // writes them as Gemma 4's, Muse Glimmer's or GLM's calls need them
   callable *functions;
   size_t count;
   uint32_t content; // the rule for JSON content, or QG_NONE
@@ -172,6 +172,30 @@ static uint32_t after_thinking(reply *r, uint32_t body) {
 static uint32_t decoder_reply(reply *r) {
   uint32_t call = marker(r, "<tool_call>", named(r, "\n{\"name\": \"", "\", \"arguments\": ",
                                                  decoder_arguments));
+  bar_thinking(r);
+  return after_thinking(r, content_or_calls(r, "<tool_call>", as_rule(r, call), 1));
+}
+
+// ---- GLM ------------------------------------------------------------------------
+
+// The reader ends a value here, even within the quotes of a JSON string.
+static const char k_glm_stop[] = "</arg_value>";
+
+static char *glm_name(const char *name) {
+  return *name && !strpbrk(name, "\r\n") && !strstr(name, "</arg_key>") ? strdup(name) : NULL;
+}
+
+static uint32_t glm_arguments(reply *r, const callable *f) {
+  static const qjs_tags tags = {"<arg_key>", "</arg_key><arg_value>", k_glm_stop, "",
+                               glm_name, qc_decode_value_json};
+  char why[300] = "";
+  uint32_t at = qjs_members(r->special, f->parameters, &tags, !f->strict,
+                           marker(r, "</tool_call>", QG_END), why, sizeof why);
+  return at == QG_NONE ? refuse(r, f, why) : at;
+}
+
+static uint32_t glm_reply(reply *r) {
+  uint32_t call = marker(r, "<tool_call>", named(r, "", "", glm_arguments));
   bar_thinking(r);
   return after_thinking(r, content_or_calls(r, "<tool_call>", as_rule(r, call), 1));
 }
@@ -390,6 +414,7 @@ static uint32_t (*const k_replies[QD_ARCH_COUNT])(reply *) = {
     [QD_ARCH_MUSE_GLIMMER] = glimmer_reply,
     [QD_ARCH_QWEN3] = decoder_reply,
     [QD_ARCH_LLAMA] = llama_reply,
+    [QD_ARCH_GLM] = glm_reply,
 };
 
 int qc_has_reply_grammar(int format) {
@@ -445,7 +470,8 @@ qg_grammar *qc_reply_grammar(const qt_tokenizer *t, const qc_reply_format *f, ch
       (qt_format(t) == QT_FORMAT_GEMMA4 &&
        !(r.special = qjs_new(r.g, qc_special_id(t, "<|\"|>"), "<|\"|>"))) ||
       (qt_format(t) == QT_FORMAT_MUSE_GLIMMER &&
-       !(r.special = qjs_new(r.g, QG_NONE, k_glimmer_stop)))) {
+       !(r.special = qjs_new(r.g, QG_NONE, k_glimmer_stop))) ||
+      (qt_format(t) == QD_ARCH_GLM && !(r.special = qjs_new(r.g, QG_NONE, k_glm_stop)))) {
     qc_fail(error, error_size, "out of memory");
     goto done;
   }
@@ -499,8 +525,9 @@ static const uint8_t *token_bytes(void *context, uint32_t id, size_t *len, int *
 }
 
 qg_vocab *qc_reply_vocab(const qt_tokenizer *t) {
-  // Tokens of their own that a reader takes for the text they spell (LFM3).
-  static const char *const tags[] = {"<function=", "</function>", "<parameter=", "</parameter>"};
+  // Tokens of their own that a reader takes for the text they spell (LFM3, GLM).
+  static const char *const tags[] = {"<function=",  "</function>", "<parameter=", "</parameter>",
+                                     "<arg_key>",    "</arg_key>",  "<arg_value>", "</arg_value>"};
   uint8_t *special = qt_special_map(t);
   if (!special)
     return NULL;

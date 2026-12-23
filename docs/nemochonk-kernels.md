@@ -321,7 +321,7 @@ The replays repeat the same rows, so in decode the same ten experts stay warm. E
 - **BF16 gate logits** (`q35_affine_linear`, or `nh_moe_route`'s BF16 rounding). Not built. The keys' smallest 10th-to-11th margins in the fixture are 6.4e-7 and 7.4e-6, below BF16's resolution of the logits. So the router keeps F32 logits and exact weights.
 - **The staged q8 kernel's F32 split-K partials for the prefill router.** Not built. Its BF16 weight tiles would make prefill and decode pick differently at near-ties. The router kernel is the same for both.
 - **32-row tiles,** as Gemma 4 and Nemotron-H group. Not built. At an average of 10 rows an expert they would pad 3.2× against about 1.6× for 16-row tiles.
-- **The existing plan kernels** (`gemma4_moe_plan`, `nh_moe_plan`). They hold 256 experts in threadgroup memory and loop every slot per expert. `ncm_plan` counts with threadgroup atomics for up to 1,024 experts.
+- **The existing plan kernels** (`expert_plan`, `nh_moe_plan`). They hold 256 experts in threadgroup memory and loop every slot per expert. `ncm_plan` counts with threadgroup atomics for up to 1,024 experts.
 - **Reference on the F32 reader output.** Measured in the fixture as a diagnostic: routing on the F32 reader output instead of its BF16 rounding moves 10 (block 3) and 17 (block 4) rows' top 10. The reference therefore rounds the reader output as the kernels do, and the fixture prints the count.
 - **Tighter gates, changed after measuring.**
   - Routing weights at 1e-4. The worst row reached 1.7e-4, from reader outputs that land on a neighbouring BF16 value. The gate is now 1e-3.

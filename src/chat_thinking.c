@@ -40,6 +40,7 @@ static const struct {
     {QD_ARCH_LFM3, 0, 0, {OFF | ON, QC_EFFORT_HIGH, NULL}},
     {QD_ARCH_QWEN3, 0, 1, {0}},
     {QD_ARCH_LLAMA, 0, 1, {0}},
+    {QD_ARCH_GLM, 0, 1, {0}},
 };
 enum { ROWS = sizeof k_rows / sizeof *k_rows };
 

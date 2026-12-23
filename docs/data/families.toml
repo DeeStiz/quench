@@ -57,3 +57,8 @@ readme = "Dense Qwen3 (tested on 0.6B) in BF16 or MLX 4, 5, 6 or 8-bit; {input};
 guide = "docs/runtime.md#shared-decoder"
 build = "mk/decoder.mk"
 readme = "Llama 3.1 and 3.2 text models (tested on 3.2 1B) in BF16 or MLX 4, 5, 6 or 8-bit; {input}; {drafting}; {kv}"
+
+[glm]
+guide = "docs/runtime.md#shared-decoder"
+build = "mk/decoder.mk"
+readme = "GLM-4.7-Flash, 30B with experts, in MLX 4, 5, 6 or 8-bit; {input}; {drafting}; {kv}"

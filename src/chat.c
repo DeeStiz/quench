@@ -921,6 +921,7 @@ static const qc_chat_ops *const k_chat_ops[QD_ARCH_COUNT] = {
     [QD_ARCH_LFM3] = &qc_lfm3_chat_ops,
     [QD_ARCH_QWEN3] = &qc_qwen3_chat_ops,
     [QD_ARCH_LLAMA] = &qc_llama_chat_ops,
+    [QD_ARCH_GLM] = &qc_glm_chat_ops,
 };
 
 const qc_chat_ops *qc_chat_ops_for_format(int format) {

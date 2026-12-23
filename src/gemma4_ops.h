@@ -37,7 +37,7 @@ void gemma4_geglu(q35_graph *g, uint32_t x, q35_matrix gate, q35_matrix up,
 void gemma4_expert_rows(q35_graph *g, const gemma4_moe_layer *l, uint32_t x,
                         uint32_t ids, uint32_t weights, uint32_t mid, uint32_t y,
                         uint32_t H, uint32_t MF, uint32_t K, uint32_t m);
-// More rows: the slots are grouped by expert (gemma4_moe_plan), cap of them in
+// More rows: the slots are grouped by expert (qd_expert_plan), cap of them in
 // at most bound runs.
 void gemma4_expert_groups(q35_graph *g, const gemma4_moe_layer *l, uint32_t x,
                           uint32_t owner, uint32_t runs, uint32_t source,

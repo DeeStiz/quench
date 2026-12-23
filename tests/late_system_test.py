@@ -30,6 +30,7 @@ IN_PLACE = {
     "qwen4": CHATML, "nemotron_h": CHATML, "lfm3": CHATML, "qwen3": CHATML,
     "qwen3, prompts open <think>": CHATML,
     "llama": "<|eot_id|><|start_header_id|>system<|end_header_id|>\n\n{}<|eot_id|>",
+    "glm": "<|system|>{}",
     "muse_glimmer": "<|eot|><|start|>system<|message|>{}<|eot|>",
     "inkling2": "<|end_message|><|message_system|><|content_text|>{}<|end_message|>",
     "mistral5": "[/INST][SYSTEM_PROMPT]{}[/SYSTEM_PROMPT]",

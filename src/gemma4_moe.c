@@ -15,13 +15,11 @@
 static const qd_signature moe_signatures[] = {
     {"gemma4_moe_router_norm", 3, BIT(2), 0},
     {"gemma4_moe_route", 4, BIT(2) | BIT(3), 0},
-    {"gemma4_moe_plan", 5, BIT(1) | BIT(2) | BIT(3) | BIT(4), 0},
-    {"gemma4_moe_combine", 4, BIT(3), 0},
     {"gemma4_moe_add", 3, BIT(2), 0},
 };
 
 int gemma4_moe_register(void) {
-  return qd_register_signatures(
+  return qd_expert_register() || qd_register_signatures(
       moe_signatures, sizeof moe_signatures / sizeof *moe_signatures);
 }
 
@@ -30,9 +28,9 @@ int gemma4_moe_alloc(const gemma4_config *c, uint32_t chunk,
                      uint64_t limit, char *error, size_t error_size) {
   memset(s, 0, sizeof *s);
   uint32_t max_slots = chunk * c->top_k;
-  s->max_cap = chunk > 8u ? gemma4_grouped_cap(max_slots, c->num_experts) : 0u;
+  s->max_cap = chunk > 8u ? qd_expert_rows(max_slots, c->num_experts) : 0u;
   s->max_bound =
-      chunk > 8u ? gemma4_grouped_bound(max_slots, c->num_experts) : 0u;
+      chunk > 8u ? qd_expert_runs(max_slots, c->num_experts) : 0u;
 
   // One buffer per nonzero size in gemma4_moe_scratch_sizes, in its order.
   size_t bytes[GEMMA4_MOE_SCRATCH];
@@ -90,16 +88,12 @@ void gemma4_moe_emit(q35_graph *g, const gemma4_config *c,
     gemma4_expert_rows(g, ml, s->h2_in, s->ids, s->wts, s->mid_small, work_buf,
                        H, MF, K, m);
   } else {
-    uint32_t cap = gemma4_grouped_cap(slots, E);
-    uint32_t bound = gemma4_grouped_bound(slots, E);
-    q35_emit(g, "gemma4_moe_plan",
-             B(s->ids, s->pos, s->owner, s->runs, s->source), 5,
-             B(slots, E, K), 3, 1, 1, 1, 256);
+    uint32_t cap = qd_expert_rows(slots, E);
+    uint32_t bound = qd_expert_runs(slots, E);
+    qd_expert_plan(g, s->ids, s->pos, s->owner, s->runs, s->source, slots, E, K);
     gemma4_expert_groups(g, ml, s->h2_in, s->owner, s->runs, s->source, s->mid,
                          s->packed_out, H, MF, cap, bound);
-    q35_emit(g, "gemma4_moe_combine",
-             B(s->packed_out, s->pos, s->wts, work_buf), 4, B(H, K, m), 3,
-             UP(m * H, 256u), 1, 1, 256);
+    qd_expert_combine(g, s->packed_out, s->pos, s->wts, work_buf, H, K, m);
   }
 
   // 4. h2 = post_feedforward_layernorm_2(experts_out); work_buf = h1 + h2

@@ -864,7 +864,7 @@ class StageTest(unittest.TestCase):
         marker = 0xDEADBEEF
         buf = [d.upload(np.full(n + 1, marker, np.uint32)) for n in sizes]
         start = d.count()
-        d.op("gemma4_moe_plan", [d.upload(ids), *buf], [slots, e, top], (1, 1, 1), 256)
+        d.op("expert_plan", [d.upload(ids), *buf], [slots, e, top], (1, 1, 1), 256)
         d.run_range(start, d.count())
         pos, owner, runs, source = [d.read(b, (n + 1,), "uint32") for b, n in zip(buf, sizes)]
         for a in (pos, owner, runs, source):
@@ -915,7 +915,7 @@ class StageTest(unittest.TestCase):
             pos, owner, runs = d.alloc(slots * 4), d.alloc(used // 16 * 4), d.alloc((bound + 1) * 4)
             source = d.upload(np.full(used, 0xFFFFFFFF, np.uint32))
             start = d.count()
-            d.op("gemma4_moe_plan", [d.upload(ids), pos, owner, runs, source],
+            d.op("expert_plan", [d.upload(ids), pos, owner, runs, source],
                  [slots, e, top], (1, 1, 1), 256)
             d.run_range(start, d.count())
             # Atomics may order the rows within an expert differently on

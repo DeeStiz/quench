@@ -1,11 +1,13 @@
-// Configuration of the shared decoder: pre-norm language models with grouped
-// attention, rotary embeddings and a gated MLP, such as Qwen3 and Llama
-// (pure C23 + jansson, no Metal). See docs/roadmap-models.md.
+// Configuration of the shared decoder: pre-norm language models with grouped or
+// latent attention, rotary embeddings and a gated MLP or expert layers, such as
+// Qwen3, Llama and GLM-4.7-Flash (pure C23 + jansson, no Metal). See
+// docs/roadmap-models.md.
 #ifndef QUENCH_DECODER_CONFIG_H
 #define QUENCH_DECODER_CONFIG_H
 
 #include "affine_format.h"
 #include "checkpoint.h"
+#include "latent_attention.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -31,6 +33,14 @@ typedef struct {
   float eps;
   qd_rope rope;
   bool qk_norm; // RMS norm of each query and key head
+  bool latent;  // latent attention: head_dim is the query's, and kv_heads is 1
+  uint32_t q_rank;       // latent: the queries' bottleneck
+  uint32_t experts;      // routed experts of a layer, 0: none
+  uint32_t top_k;        // experts a token takes
+  uint32_t expert_inter; // width of one
+  uint32_t shared_inter; // width of the MLP that every token takes besides
+  uint32_t dense_layers; // leading layers with a plain MLP instead
+  float expert_scale;    // of the routed experts' sum
   bool tied;    // the output head is the embedding
   uint32_t eos[QD_DECODER_MAX_EOS], eos_count;
   // Set by qd_decoder_check_tensors:
@@ -44,8 +54,23 @@ typedef struct {
 // which declares its target's model_type.
 int qd_decoder_config_load(const char *directory, qd_decoder_config *c, char *error, size_t size);
 
-// The angle per position of each of the head_dim / 2 rotated pairs.
+// Channels of a query or key head that are rotated.
+static inline uint32_t qd_decoder_rotary(const qd_decoder_config *c) {
+  return c->latent ? QD_LATENT_ROTARY : c->head_dim;
+}
+static inline bool qd_decoder_has_experts(const qd_decoder_config *c, uint32_t layer) {
+  return c->experts && layer >= c->dense_layers;
+}
+
+// The angle per position of each of the qd_decoder_rotary / 2 rotated pairs.
 void qd_decoder_rope_frequencies(const qd_decoder_config *c, float *frequencies);
+
+// The last dimension of a matrix, or of a bank of them (three dimensions, of
+// which the readers keep two), whose elements have `size` bytes.
+static inline uint64_t qd_decoder_width(uint32_t rank, uint64_t rows, uint64_t columns,
+                                        uint64_t bytes, uint32_t size) {
+  return rank < 3u ? columns : rows && columns ? bytes / size / rows / columns : 0;
+}
 
 // The format of a matrix with K inputs, from the types and columns of its
 // .weight and .scales (0 columns: none). bits is 0 for BF16. -1 when the
@@ -55,9 +80,11 @@ int qd_decoder_matrix_format(uint32_t dtype, uint64_t columns, uint32_t scale_dt
 
 // Every tensor that the config calls for by name, type and shape, and no others.
 // Sets steps: one-row steps and verify blocks can take the kernels of
-// src/qwen35_step.h, which want BF16 or 4 or 8-bit codes, and one type for all
-// scales and biases: f16 says which. They load whole words, so weights at
-// offsets not divisible by 8, or tables at odd ones, also set copied. MLX files have either, by the length of their header.
+// src/qwen35_step.h, which want BF16 or 4 or 8-bit codes (any width with latent
+// attention, which has no other path), and one type for all scales and biases:
+// f16 says which. They load whole words, so weights at offsets not divisible by
+// 8, or tables at odd ones, also set copied. MLX files have either, by the
+// length of their header.
 int qd_decoder_check_tensors(qd_decoder_config *c, const qd_checkpoint *ck, char *error,
                              size_t size);
 

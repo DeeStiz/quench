@@ -166,8 +166,44 @@ static uint64_t safetensors_bytes(const char *dir) {
   return total;
 }
 
+// The size that the index of a checkpoint gives, for one without its weights.
+static uint64_t indexed_bytes(const char *dir) {
+  char path[4096];
+  snprintf(path, sizeof path, "%s/model.safetensors.index.json", dir);
+  json_t *index = json_load_file(path, 0, NULL);
+  double total = json_number_value(json_object_get(json_object_get(index, "metadata"), "total_size"));
+  json_decref(index);
+  return total > 0 && total < 1e18 ? (uint64_t)total : 0;
+}
+
+// Models that are no version of a supported one by their name, but whose needs
+// are known.
+static const struct {
+  const char *model_type, *name;
+  qd_arch relative; // supported, and the closest in design
+  const char *needs;
+} k_known[] = {
+    {"glm_loop", "GLM-5.4", QD_ARCH_GLM,
+     "It runs its middle layers twice and attends to selected positions, which no engine here "
+     "does yet\n  (docs/roadmap-models.md#glm-54)."},
+};
+
+// One position's rows of latent attention in every stored layer, 0 for other
+// models. A repeated layer keeps only a short window more.
+static uint64_t latent_row_bytes(const json_t *config) {
+  const json_t *text = json_object_get(config, "text_config");
+  text = text ? text : config;
+  json_int_t layers = json_integer_value(json_object_get(text, "num_hidden_layers"));
+  json_int_t latent = json_integer_value(json_object_get(text, "kv_lora_rank"));
+  json_int_t rotary = json_integer_value(json_object_get(text, "qk_rope_head_dim"));
+  if (layers <= 0 || layers > 4096 || latent <= 0 || latent > 65536 || rotary < 0 || rotary > 65536)
+    return 0;
+  return (uint64_t)layers * (uint64_t)(latent + rotary) * 2u;
+}
+
 // An unsupported model: what it resembles and whether its weights would fit.
-static int unsupported(const char *dir, const char *reason, const qd_hardware *hw, int json) {
+static int unsupported(const char *dir, const char *reason, const qd_hardware *hw,
+                       uint32_t capacity, int json) {
   int consolidated;
   char ignored[512];
   json_t *config = qd_load_model_config(dir, &consolidated, ignored, sizeof ignored);
@@ -189,11 +225,21 @@ static int unsupported(const char *dir, const char *reason, const qd_hardware *h
   uint64_t weights = c ? qd_checkpoint_payload(c, QD_BACKBONE) + qd_checkpoint_payload(c, QD_MTP)
                        : safetensors_bytes(dir);
   qd_checkpoint_close(c);
+  if (!weights)
+    weights = indexed_bytes(dir);
+  const char *name = NULL, *needs = NULL;
+  for (size_t i = 0; type && i < sizeof k_known / sizeof *k_known; ++i)
+    if (!strcmp(type, k_known[i].model_type)) {
+      name = k_known[i].name, needs = k_known[i].needs;
+      f = qd_family(k_known[i].relative), relation = "related to";
+    }
+  capacity = capacity ? capacity : 65536u;
+  uint64_t cache = name ? latent_row_bytes(config) * capacity : 0;
   if (json) {
-    json_t *out = json_pack("{s:b,s:s,s:s?,s:s?,s:s?,s:s?,s:I}", "supported", 0, "model", dir,
-                            "model_type", type, "nearest_family", f ? f->name : NULL,
+    json_t *out = json_pack("{s:b,s:s,s:s?,s:s?,s:s?,s:s?,s:s?,s:I,s:I}", "supported", 0, "model", dir,
+                            "model_type", type, "name", name, "nearest_family", f ? f->name : NULL,
                             "relation", relation, "chat_format", speaks ? speaks->name : NULL,
-                            "weights_bytes", (json_int_t)weights);
+                            "weights_bytes", (json_int_t)weights, "kv_bytes", (json_int_t)cache);
     if (out)
       json_dumpf(out, stdout, JSON_COMPACT), puts("");
     json_decref(out);
@@ -201,7 +247,9 @@ static int unsupported(const char *dir, const char *reason, const qd_hardware *h
     return 3;
   }
   printf("%s: not supported\n  %s\n", dir, reason);
-  if (f)
+  if (needs)
+    printf("  This is %s. %s\n", name, needs);
+  else if (f)
     printf("  It is %s %s; running it needs an adapter (docs/adding-a-model.md).\n", relation,
            f->display_name);
   else if (speaks)
@@ -212,6 +260,9 @@ static int unsupported(const char *dir, const char *reason, const qd_hardware *h
            (double)weights / GiB, weights < limit ? "would fit within" : "exceeds",
            (double)limit / GiB);
   }
+  if (cache)
+    printf("  Its attention cache would take %.1f GiB more for %u positions.\n",
+           (double)cache / GiB, capacity);
   json_decref(config);
   return 3;
 }
@@ -474,7 +525,7 @@ int quench_check_main(int argc, char **argv) {
   if (!c) {
     char probe[64];
     if (qd_detect_arch(dir, probe, sizeof probe) == QD_ARCH_UNKNOWN)
-      return unsupported(dir, error, &hw, json);
+      return unsupported(dir, error, &hw, o.capacity, json);
     fprintf(stderr, "%s\n", error);
     return 3;
   }

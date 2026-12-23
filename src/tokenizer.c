@@ -848,14 +848,15 @@ int qt_encode_marked(const qt_tokenizer *t, const char *data,
                      const uint8_t *from_data, size_t len, qt_ids *out) {
   const uint8_t *s = (const uint8_t *)data;
   int brackets = t->tekken || (qt_quirks(t) & QD_TOK_NEMOTRON_H);
+  int only_angles = !brackets && !t->special_starts;
   size_t start = 0, end = from_data ? 0 : len; // of the template's text around i
   for (size_t i = 0; i < len; ++i) {
-    if (!brackets) {
+    if (only_angles) {
       const uint8_t *marker = memchr(s + i, '<', len - i);
       if (!marker)
         break;
       i = (size_t)(marker - s);
-    } else if (s[i] != '<' && s[i] != '[')
+    } else if (s[i] != '<' && !(brackets && s[i] == '[') && !t->special_start[s[i]])
       continue;
     if (i >= end) {
       const uint8_t *next = memchr(from_data + i, 1, len - i);

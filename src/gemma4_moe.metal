@@ -10,7 +10,6 @@
 using namespace metal;
 
 #include "affine_codes.h"
-#include "expert_runs.h"
 
 typedef bfloat B;
 #define G4M_P constant uint *p [[buffer(15)]]
@@ -231,53 +230,7 @@ G4M_WIDTH(8)
 #undef G4M_WIDTH
 #undef G4M_GEGLU
 
-// ---- Expert-grouped prefill planning, gather, and combine (m > 8) ----------
-// One threadgroup builds 16-row expert tiles and runs of up to 64 rows.
-// p: slots (rows * K), E (<= 256), K. Each active slot gets a unique row.
-// The inverse map restores the original top-K summation order.
-kernel void gemma4_moe_plan(device const uint *ids, device uint *pos,
-                            device uint *owner, device uint *runs,
-                            device uint *source, G4M_P, G4M_TID, G4M_LANE) {
-  uint slots = p[0];
-  threadgroup atomic_uint counts[256];
-  threadgroup uint base[256];
-  threadgroup uint2 offsets[8];
-  atomic_store_explicit(counts + tid, 0u, memory_order_relaxed);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint s = tid; s < slots; s += 256u)
-    pos[s] = atomic_fetch_add_explicit(counts + ids[s], 1u, memory_order_relaxed);
-  threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
-
-  uint count = atomic_load_explicit(counts + tid, memory_order_relaxed);
-  uint first = build_expert_runs<16>(count, owner, nullptr, runs, tid, lane, offsets);
-  base[tid] = first;
-  // Inactive lanes of the last tile must still load a valid input token.
-  for (uint j = count; j < ((count + 15u) & ~15u); ++j)
-    source[first + j] = 0;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint s = tid; s < slots; s += 256u) {
-    uint at = base[ids[s]] + pos[s];
-    pos[s] = at;
-    source[at] = s / p[2];
-  }
-}
-
-// Weighted sum of expert-grouped down outputs into row order.
-// p: H, K, rows. Grid ((rows * H + 255) / 256, 1, 1), width 256.
-kernel void gemma4_moe_combine(device const B *y, device const uint *pos,
-                               device const float *wts, device B *out, G4M_P,
-                               uint i [[thread_position_in_grid]]) {
-  uint H = p[0], K = p[1];
-  if (i >= p[2] * H)
-    return;
-  uint row = i / H, o = i % H;
-  float acc = 0.0f;
-  for (uint k = 0; k < K; ++k) {
-    uint slot = row * K + k;
-    acc += g4m_bf(float(y[ulong(pos[slot]) * H + o]) * wts[slot]);
-  }
-  out[i] = B(acc);
-}
+// Prefill (m > 8) plans and combines with src/expert_layer.metal.
 
 // Elementwise BF16 add: out[i] = bf16(a[i] + b[i]). p: count.
 kernel void gemma4_moe_add(device const B *a, device const B *b, device B *out,

@@ -5,6 +5,7 @@
 #ifndef QUENCH_GEMMA4_SCRATCH_H
 #define QUENCH_GEMMA4_SCRATCH_H
 
+#include "expert_layer.h"
 #include "gemma4_config.h"
 #include "gemma4_step.h"
 #include "gemma4_table.h"
@@ -78,19 +79,6 @@ static inline void gemma4_scratch_sizes(const gemma4_config *c, uint32_t chunk,
     bytes[i] = sizes[i];
 }
 
-// Each active expert consumes a tile (or run) for its first selection,
-// then one more per full tile (or run) of additional selections. These
-// bounds grow monotonically with the number of active experts.
-static inline uint32_t gemma4_grouped_cap(uint32_t slots, uint32_t experts) {
-  uint32_t active = slots < experts ? slots : experts;
-  return (active + (slots - active) / 16u) * 16u;
-}
-
-static inline uint32_t gemma4_grouped_bound(uint32_t slots, uint32_t experts) {
-  uint32_t active = slots < experts ? slots : experts;
-  return active + (slots - active) / 64u;
-}
-
 // The MoE block's buffers. Steps of at most eight rows take only the first
 // seven; the grouped buffers are zero then.
 static inline void gemma4_moe_scratch_sizes(const gemma4_config *c, uint32_t chunk,
@@ -99,8 +87,8 @@ static inline void gemma4_moe_scratch_sizes(const gemma4_config *c, uint32_t chu
   uint32_t H = c->hidden, E = c->num_experts, K = c->top_k, MF = c->moe_ff;
   uint32_t max_slots = chunk * K;
   uint32_t small_slots = (chunk < 8u ? chunk : 8u) * K;
-  uint32_t max_cap = chunk > 8u ? gemma4_grouped_cap(max_slots, E) : 0u;
-  uint32_t max_bound = chunk > 8u ? gemma4_grouped_bound(max_slots, E) : 0u;
+  uint32_t max_cap = chunk > 8u ? qd_expert_rows(max_slots, E) : 0u;
+  uint32_t max_bound = chunk > 8u ? qd_expert_runs(max_slots, E) : 0u;
   const size_t sizes[GEMMA4_MOE_SCRATCH] = {
       (size_t)m * H * 2u,                                  // r_in
       (size_t)m * E * 2u,                                  // r_logits
