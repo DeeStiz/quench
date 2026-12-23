@@ -877,7 +877,19 @@ The ranges do not overlap. Quench's reply leaves mlx-lm's at token 180, and is t
 
 **Prompts.** Ten conversations, with and without thinking, a system message, tools and a tool result, gave the same IDs as transformers' own rendering of the checkpoint's template.
 
-**Memory.** `quench check` plans 0.84 GiB for this run, and Metal allocated 0.84.
+**Saved conversations** (at `ee2b94e`). Eleven of thirteen replies equal the plain run's, with copied drafts, after another conversation, after a pause and up to the last position. The other two continue a reused conversation, live and parked, and leave the plain reply at token 165. That is rounding by limits written down before the run ([`tests/decoder_state_test.py`](../tests/decoder_state_test.py)): reuse splits the prompt at another place, and rows computed together round differently.
+
+| At token 165 | Limit | Plain | Reused |
+| --- | ---: | ---: | ---: |
+| Choice below FP32's best logit | 0.5 | 0.010 | 0.000 |
+| Mean KL from FP32 up to there | 0.004 plain, 0.0014 reused | 0.00047 | 0.00051 |
+| KL from FP32 there | 0.0093 reused | 0.0008 | 0.0013 |
+
+The limits for the reused reply follow from the plain one: twice its mean plus 0.0005, and twice its largest KL so far.
+
+**Tools.** Asked through the server to use `get_weather` for Oslo, the model called it with `{"city": "Oslo"}`. Asked only for the weather, it answers without the tool, as FP32 does.
+
+**Memory.** `quench check` plans 0.84 GiB for the speed runs, and Metal allocated 0.84.
 
 - **A renamed kernel cost a GPU window.** The builder named an embedding kernel that `main` had renamed, and the barrier planner accepts kernels it has no signature for. `make decoder-graph-test` now looks up every kernel the builder names.
 - **Not covered.** YaRN, which DeepSeek-R1-0528-Qwen3-8B needs, has only been tested on its config: the file names a scale for sine and cosine that transformers and mlx-lm ignore. Files in other widths, and 4-bit files whose tensors are not aligned to 8 bytes, take kernels that this checkpoint doesn't use.
