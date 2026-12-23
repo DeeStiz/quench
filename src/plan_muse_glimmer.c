@@ -56,9 +56,7 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o,
     snprintf(error, size, "Muse Glimmer 1.5 requires --kv-cache bf16");
     return -1;
   }
-  uint32_t max_cap =
-      c.max_positions < QD_ENGINE_MAX_CAPACITY ? c.max_positions
-                                             : QD_ENGINE_MAX_CAPACITY;
+  uint32_t max_cap = (uint32_t)qd_min64(c.max_positions, p->max_capacity);
   p->max_capacity = max_cap;
   uint32_t cap = o->capacity;
   uint32_t chunk = o->chunk < cap ? o->chunk : cap;

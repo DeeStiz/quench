@@ -57,6 +57,17 @@ static const qd_adapter_ops *adapter_for(const char *directory, char *error,
   return ops;
 }
 
+// A capacity past the family's positions, which some adapters size arrays by.
+static int past_limit(const char *directory, const qd_engine_options *o, char *error,
+                      size_t error_size) {
+  char ignored[256];
+  uint32_t limit = qd_family_positions(qd_detect_arch(directory, ignored, sizeof ignored));
+  if (!o || o->capacity <= limit)
+    return 0;
+  fail(error, error_size, "capacity %u exceeds %u positions", o->capacity, limit);
+  return 1;
+}
+
 qd_engine *qd_engine_open_in_session(qd_stage_session *s, const char *directory,
                                      const qd_engine_options *options,
                                      char *error, size_t error_size) {
@@ -65,7 +76,7 @@ qd_engine *qd_engine_open_in_session(qd_stage_session *s, const char *directory,
     return NULL;
   }
   const qd_adapter_ops *ops = adapter_for(directory, error, error_size);
-  if (!ops)
+  if (!ops || past_limit(directory, options, error, error_size))
     return NULL;
   if (!ops->open_in_session) {
     fail(error, error_size, "%s cannot share a stage session", ops->name);
@@ -95,7 +106,7 @@ qd_engine *qd_engine_open(const char *directory, const char *metallib,
     return NULL;
   }
   const qd_adapter_ops *ops = adapter_for(directory, error, error_size);
-  if (!ops)
+  if (!ops || past_limit(directory, options, error, error_size))
     return NULL;
 
   qd_engine *e = calloc(1, sizeof *e);

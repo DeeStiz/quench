@@ -923,6 +923,11 @@ int quench_bench_main(int argc, char **argv) {
     fprintf(stderr, "%s\n", error);
     return 1;
   }
+  if (lengths[count - 1] > qd_family_positions(arch) - REPLY) {
+    fprintf(stderr, "%s runs prompts of up to %u tokens here\n", qd_family(arch)->display_name,
+            qd_family_positions(arch) - REPLY);
+    return 2;
+  }
   if (qd_beside_program("quench-generate", b.generator, sizeof b.generator)) {
     fputs("cannot locate quench-generate\n", stderr);
     return 1;

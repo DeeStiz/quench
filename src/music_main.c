@@ -537,9 +537,9 @@ int main(int argc, char **argv) {
   }
   if (!dry && (!plan || !codes_file)) {
     uint64_t capacity = (uint64_t)prompt.count + (uint64_t)plan_limit + 256 + budget;
-    if (capacity > QD_ENGINE_MAX_CAPACITY) {
+    if (capacity > QD_BASE_POSITIONS) {
       fprintf(stderr, "prompt, plan and music budget need %llu positions (limit %u)\n",
-              (unsigned long long)capacity, QD_ENGINE_MAX_CAPACITY);
+              (unsigned long long)capacity, QD_BASE_POSITIONS);
       goto done;
     }
     qd_engine_options o = {.capacity = (uint32_t)capacity, .chunk = 512, .prewarm = 1};

@@ -225,7 +225,7 @@ static int alloc_state(nh_engine *e) {
   nh_park_init(&e->park, c, &ph, e->options.capacity, kv_row_bytes(e),
                e->options.park_count, e->options.park_bytes);
   e->ops = calloc(NH_MAX_OPS, sizeof *e->ops);
-  e->chunk_s = malloc((QD_POSITION_LIMIT + 1u) * sizeof *e->chunk_s);
+  e->chunk_s = malloc((e->options.capacity + 1u) * sizeof *e->chunk_s);
   if (!e->ops || !e->chunk_s)
     return fail(e->g.error, sizeof e->g.error, "out of memory");
   return 0;
@@ -1017,7 +1017,7 @@ static qd_adapter *nh_open(const char *directory, const char *metallib,
   e->options = *options;
   if (!e->options.chunk || e->options.chunk > QD_MAX_CHUNK)
     e->options.chunk = 512;
-  if (!e->options.capacity || e->options.capacity > QD_POSITION_LIMIT)
+  if (!e->options.capacity || e->options.capacity > QD_ENGINE_MAX_CAPACITY)
     e->options.capacity = 32768;
   // A verify block must match one-row steps exactly: the NVFP4 KV path
   // attends through the prefill kernel, which is not checked for that, so it
@@ -1098,6 +1098,13 @@ static double nh_warm(qd_adapter *a) { return a ? stage_warm_residency() : -1.0;
 static const char *nh_error(const qd_adapter *a) {
   return ((const nh_engine *)a)->g.error;
 }
+// The last step's row. A verify block leaves one row per ID, so there is no single one.
+static const uint16_t *nh_logits(const qd_adapter *a, uint32_t *count) {
+  const nh_engine *e = (const nh_engine *)a;
+  if (count)
+    *count = e->g.c.vocab;
+  return e->copier.gram ? NULL : stage_data(e->g.logits);
+}
 static const char *nh_draft_mode(const qd_adapter *a) {
   return ((const nh_engine *)a)->copier.gram ? "copy" : "plain";
 }
@@ -1116,6 +1123,7 @@ const qd_adapter_ops qd_nemotron_h_adapter_ops = {
     .capacity = nh_capacity,
     .warm = nh_warm,
     .error = nh_error,
+    .logits = nh_logits,
     .draft_mode = nh_draft_mode,
     .shed_parked = nh_shed,
 };

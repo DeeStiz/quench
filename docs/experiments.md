@@ -1253,3 +1253,35 @@ Measured on the 48 GiB M5 Max against `Qwen4-35B-A3B-abliterated-oQ4-mtp` + `Qwe
 - **Shipped — fused `pool_normalize_bank` and compact indexer state (100% bit-exact).** Fusing `pool_index` and `normalize_rope` into one 32-lane simdgroup kernel (`pool_normalize_bank` in `src/sparse.metal`, exchanging RoPE peers with `simd_shuffle_xor(v, 8)`) eliminates the permanent `pooled` and `block_positions` device buffers when `own_state` is active (`src/decode_build.c`, `src/decode_build_layers.c`, `src/plan_qwen4.c`). Verified `0 / 131,072` BF16 bit differences against `pool_index` + `normalize_rope`, `128 / 128` greedy ID match at both 60K BF16-KV and 116K NVFP4-KV, and exact sparse parking/restore parity (`source = 4`, `5,117` reused IDs). Cuts planned and allocated GPU memory by **81.25 MiB at 131,072 capacity** (`1,348.7 → 1,263.5 MB` KV+indexer across 10 attention layers; **89.38 MiB** with MTP, **40.63 MiB** at 65,536, `-72.4 MiB` measured Metal allocation at 115,948 positions) and halves block-pooling dispatches (`20 → 10` per block-completing step). Keeps `pool_index` + `normalize_rope` when `!own_state` so `tests/reference/` oracle tests stay unchanged.
 - **Tried and dropped — software-unpacked FP8 E4M3 indexer bank (`pool_normalize_bank_fp8` + `index_scores_fp8_32x128`).** Quantizing `bank` to E4M3 (`128 B` codes + `4 B` F32 scale per 4-token block) saved an additional `38.75 MiB` at 131K (`-120 MiB` total with fused pooling; exact parking/restore parity passed), but dequantizing via a 256-entry constant LUT into a 16 KiB staging union for two `K = 64` MPP `matmul2d` passes ran **1.6–4.0× slower** than direct BF16 NAX (`0.020 → 0.039 ms/layer` at 131K 6-row, `0.017 → 0.027 ms` at 64K 6-row, `0.529 → 2.086 ms` at 131K 512-row) because M5 Max NAX reads BF16 directly from SLC without TG unpacking. E4M3's 3-bit mantissa also reduced top-512 block overlap to `97.0%–98.4%` (`corr 0.9995`), causing greedy output divergence (`3/128` at 60K, `1/128` at 116K; both still recovered the needle) and `4.7%–8.1%` slower prefill (`13.16 → 13.78 s` at 60K, `31.10 → 33.61 s` at 116K). Dropped; keep BF16 `bank` on M5 Max.
 - **Tried and dropped — 2-pass `select_blocks` with 11-bit (`v >> 20`) histogram and in-TG tie resolution.** Verified 100% bit-exact across 10 adversarial cases (`513..32,800` blocks, exact bin boundaries, intra-bin ties, massive-tie radix fallback, all-zeros) on `256`/`512`/`1024` threads. With a 45-barrier bitonic sort (`15.5 KiB` TG memory), it ran `1.18–1.31×` faster at 131K (`0.044 → 0.037 ms/layer` at 6-row, `0.586 → 0.448 ms` at 512-row) and `0.95–0.99×` at 64K 1–8 rows. Replacing the bitonic sort with a 3-barrier bitset scatter reached `1.63×` at 131K 6-row (`0.051 → 0.032 ms`) and `1.26×` at 64K 8-row, but regressed 2,048-row prefill (`1.790 → 2.488 ms` at 131K, `1.380 → 1.903 ms` at 64K) due to scattered `selected[at++]` writes and lower TG occupancy (`15.5 KiB` vs `1.1 KiB`). Reverted to `main`'s 1.1 KiB `select_row` (the whole kernel is `< 0.3%` of 131K decode and `< 0.02%` of prefill).
+
+## December 23, 2026: contexts past 131,200 positions
+
+Every family stopped at 131,200 positions, although many models allow 262,144 or more. Each family now has its own limit, and Nemotron-H's is 262,144.
+
+[`tests/long_context_test.py`](../tests/long_context_test.py) hides codes in this repository's docs and source. One conversation answers at about 140,000 IDs and again at about 262,100, asking each time for a code near the start and one past 131,200. mlx-lm then scores Quench's reply (24 IDs) on the same prompt. The runs used greedy decoding without drafts, BF16 KV, 2,048-row chunks and a capacity of 262,144, on a 48 GiB M5 Max, one run each.
+
+| Model | Prompt IDs | Codes found | Same first choice as mlx-lm | Mean KL | Whole prompt | mlx-lm's |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Lightning 30B-A3B | 8,148 | 2 of 2 | 24 of 24 | 0.0011 | 1.9 s | 7.3 s |
+| | 139,999 | 2 of 2 | 24 of 24 | 0.0012 | 73.7 s | 81.2 s |
+| | 262,092 | 2 of 2 | not run | | 234.7 s | |
+| Qwen3.5 0.8B | 8,156 | 2 of 2 | 23 of 24 | 0.0091 | 0.6 s | 0.4 s |
+| | 139,945 | 0 of 2 | 24 of 24 | 0.0005 | 26.1 s | 23.2 s |
+| | 262,106 | 0 of 2 | 24 of 24 | 0.0003 | 81.6 s | 78.5 s |
+| Gemma 4 26B-A4B | 8,190 | 2 of 2 | not run | | 2.3 s | |
+| | 139,936 | 1 of 2 | not run | | 134.4 s | |
+
+The longest prompts continue the conversation before them, so their time adds both parts. Lightning decoded 127, 54 and 40 IDs/s at the three lengths. It ran warm at the end (thermal level 1). Its scores past 140,000 IDs have no reference.
+
+Memory at a capacity of 262,144 matched the plan:
+
+| Model | Planned | Metal |
+| --- | ---: | ---: |
+| Lightning 30B-A3B | 18.567 GiB | 18.564 GiB |
+| Qwen3.5 0.8B | 3.574 GiB | 3.571 GiB |
+| Gemma 4 26B-A4B | 19.153 GiB | 19.149 GiB |
+
+- **Qwen3.5 stays at 131,200 for now.** Its scores match at full length, but the 0.8B continues the documents instead of answering, and mlx-lm makes the same choices. The 4B, which should be able to answer, got no time.
+- **Gemma 4 stays at 131,200.** It answered `48213, own`: right for the code at position 3,088, wrong for the one at 132,899. The time ran out before mlx-lm read that prompt, so the cause is unknown. It may also affect prompts just under the limit.
+- **Not covered:** NVFP4 KV, copied drafts and reuse from disk at these lengths.
+- **A first window** stopped Lightning and Gemma at setup. The driver passed Gemma an option it refuses, and Nemotron-H had no way to return its scores.
