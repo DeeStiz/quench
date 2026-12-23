@@ -170,12 +170,12 @@ The context stops at the smallest of three limits: the model's own maximum (`max
 | Family | Quench runs it at up to | Largest maximum among supported models |
 | --- | ---: | ---: |
 | Nemotron-H | 262,144 | 262,144 (Lightning), 1,048,576 (Cascade 3) |
-| Qwen3.5, Qwen3.8 | 131,200 | 262,144 |
+| Qwen3.5, Qwen3.8 | 262,144 | 262,144 |
 | Gemma 4 | 131,200 | 262,144 (E2B and E4B 131,072) |
 | Qwen4, Inkling-2, Muse Glimmer, NemoChonk | 131,200 | 1,048,576 |
 | LFM3, Qwen3, Llama 3 | 131,200 | 131,072 or less in the models tested |
 
-To raise a family, check that its buffers, 32-bit offsets and operation counts hold at the new length and set its `max_positions`. Before merging that, run [`tests/long_context_test.py`](../tests/long_context_test.py) on it: facts to find on both sides of the old limit, and scores against mlx-lm. Nemotron-H passed. Qwen3.5 and Gemma 4 [have not yet](experiments.md#december-23-2026-contexts-past-131200-positions). Qwen4 needs more than a new number: its image positions have 18 bits, and its block selector counts ties in 16 bits.
+To raise a family, check that its buffers, 32-bit offsets and operation counts hold at the new length and set its `max_positions`. Before merging that, run [`tests/long_context_test.py`](../tests/long_context_test.py) on it: facts to find on both sides of the old limit, and scores against mlx-lm. Nemotron-H and Qwen3.5 passed. Gemma 4 [has not](experiments.md#december-23-2026-contexts-past-131200-positions). Qwen4 needs more than a new number: its image positions have 18 bits, and its block selector counts ties in 16 bits.
 
 ## Bounded index scoring
 

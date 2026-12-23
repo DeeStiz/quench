@@ -434,12 +434,12 @@ class Check(unittest.TestCase):
             if tight:  # the plan at the reported capacity fits; the next does not
                 at, _ = self.check(model, "--capacity", str(tight), "--memory-gib", str(gib))
                 self.assertNotEqual(at["fit"], "does not fit")
-                if tight < 131072:
+                if tight < 262144:
                     past, r = self.check(model, "--capacity", str(tight + 1024),
                                          "--memory-gib", str(gib))
                     self.assertEqual(past["fit"], "does not fit")
                     self.assertEqual(r.returncode, 1)
-        self.assertEqual(last, 131072)  # whole KiB within the 131,200 Qwen3.5 runs at
+        self.assertEqual(last, 262144)  # Qwen3.5's positions (src/model_family.c)
         plan, _ = self.check(model, "--memory-gib", "4", code=1)
         self.assertEqual(plan["fit"], "does not fit")
         # "fits" keeps an eighth of the 2.67 GiB working set free; "tight" uses it.
