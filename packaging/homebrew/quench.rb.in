@@ -26,7 +26,9 @@ class Quench < Formula
 
   def caveats
     <<~TEXT
-      Download a model with hf (brew install hf), then ask it something:
+      See which models you have, including those of LM Studio and the Hugging Face cache:
+        quench list
+      If there are none, download one with hf (brew install hf), then ask it something:
         hf download mlx-community/Qwen3.5-4B-4bit --local-dir ~/.quench/models/Qwen3.5-4B-4bit
         quench run Qwen3.5-4B-4bit "Why is the sky blue?"
     TEXT

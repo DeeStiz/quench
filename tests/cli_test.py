@@ -80,8 +80,43 @@ class CliTests(unittest.TestCase):
             (folder / "config.json").write_text('{"model_type": "qwen3_5"}')
         self.port = free_port()
         self.env = dict(os.environ, QUENCH_MODELS=str(self.models), STUB_LOG=str(self.log),
-                        TMPDIR=str(root))
-        self.env.pop("QUENCH_API_KEY", None)
+                        TMPDIR=str(root), HOME=str(root / "home"))
+        for name in ("QUENCH_API_KEY", "HF_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "XDG_CACHE_HOME",
+                     "OMLX_BASE_PATH", "OSU_MODELS_DIR"):
+            self.env.pop(name, None)
+        self.home = root / "home"
+        self.home.mkdir()
+
+    def add_model(self, folder, shards=("model.safetensors",), missing=()):
+        folder.mkdir(parents=True)
+        (folder / "config.json").write_text('{"model_type": "qwen3_5"}')
+        if len(shards) > 1:
+            (folder / "model.safetensors.index.json").write_text(
+                json.dumps({"weight_map": {f"t{i}": s for i, s in enumerate(shards)}}))
+        for shard in set(shards) - set(missing):
+            (folder / shard).write_bytes(b"weights")
+        return folder
+
+    def add_hub(self, repo, commit="abc123", root=".cache/huggingface/hub", main=True, **kw):
+        """A repository as huggingface_hub 2.8 stores it: links through blobs/ to a shared store."""
+        hub = self.home / root
+        folder = hub / ("models--" + repo.replace("/", "--"))
+        snapshot = self.add_model(folder / "snapshots" / commit, **kw)
+        (folder / "blobs").mkdir(exist_ok=True)
+        (hub / "blobs/ab").mkdir(parents=True, exist_ok=True)
+        for file in list(snapshot.iterdir()):
+            etag = f"{folder.name}-{commit}-{file.name}"
+            file.rename(hub / "blobs/ab" / etag)
+            (folder / "blobs" / etag).symlink_to(f"../../blobs/ab/{etag}")
+            file.symlink_to(f"../../blobs/{etag}")
+        if main:
+            (folder / "refs").mkdir(exist_ok=True)
+            (folder / "refs/main").write_text(commit)
+        return snapshot
+
+    def found(self, name, **env):
+        r = self.quench("serve", name, "--dry-run", "--no-draft", **env)
+        return Path(r.stdout.split()[1])
 
     def quench(self, *args, stdin="", status=0, **env):
         r = subprocess.run([self.bin / "quench", *args], input=stdin, capture_output=True,
@@ -127,6 +162,82 @@ class CliTests(unittest.TestCase):
         r = self.quench("serve", "absent", status=1)
         self.assertIn("  tiny\n", r.stderr)
         self.assertIn("  publisher/nested\n", r.stderr)
+
+    def test_plain_name_finds_a_publisher_folder(self):
+        self.assertEqual(self.found("nested"), self.models / "publisher/nested")
+        flat = self.add_model(self.models / "nested")
+        self.assertEqual(self.found("nested"), flat)
+        self.assertEqual(self.found("publisher/nested"), self.models / "publisher/nested")
+
+    def test_finds_models_of_other_apps(self):
+        hub = self.add_hub("org/cached")
+        studio = self.add_model(self.home / ".lmstudio/models/org/from-studio", shards=("a.safetensors", "b.safetensors"))
+        omlx = self.add_model(self.home / ".omlx/models/omlx-flat")
+        osaurus = self.add_model(self.home / "MLXModels/org/osaurus-one")
+        for name, folder, app in (("cached", hub, "Hugging Face"), ("from-studio", studio, "LM Studio"),
+                                  ("omlx-flat", omlx, "oMLX"), ("osaurus-one", osaurus, "Osaurus")):
+            with self.subTest(app=app):
+                self.assertEqual(self.found(name), folder)
+                self.assertIn(f"Using the copy from {app}: ~/", self.quench("serve", name, "--dry-run").stderr)
+                self.assertIn(name, self.quench("serve", "absent", status=1).stderr)
+        self.assertEqual(self.found("org/cached"), hub)
+        self.assertEqual(self.found("org/from-studio"), studio)
+        # Quench's own copy wins, and says nothing.
+        own = self.add_model(self.models / "cached")
+        r = self.quench("serve", "cached", "--dry-run")
+        self.assertEqual((r.stdout.split()[1], r.stderr), (str(own), ""))
+
+    def test_run_names_a_cached_model_by_its_repository(self):
+        self.add_hub("org/cached")
+        r = self.run_model("cached", "hi")
+        self.assertEqual(r.stdout, "you said hi\n")
+        self.assertIn("Loading cached...", r.stderr)
+        self.assertEqual(self.records("body")[0]["model"], "cached")
+
+    def test_other_apps_can_move_their_folders(self):
+        self.add_hub("org/one", root="cache-a")
+        self.add_hub("org/two", root="hf/hub")
+        self.assertTrue(self.found("one", HF_HUB_CACHE="~/cache-a").is_dir())
+        self.assertTrue(self.found("two", HF_HOME=str(self.home / "hf")).is_dir())
+        lm = self.home / "lm"
+        (self.home / ".lmstudio-home-pointer").write_text(f"{lm}\n")
+        lm.mkdir()
+        (lm / "settings.json").write_text(json.dumps({"downloadsFolder": str(self.home / "big disk")}))
+        self.add_model(self.home / "big disk/org/three")
+        self.assertIn("big disk/org/three", self.quench("serve", "three", "--dry-run").stdout)
+        base = self.home / "Library/Application Support/oMLX"
+        base.mkdir(parents=True)
+        (base / "base-path").write_text(str(self.home / "omlx"))
+        (self.home / "omlx").mkdir()
+        (self.home / "omlx/settings.json").write_text(
+            json.dumps({"model": {"model_dirs": [str(self.home / "m1"), str(self.home / "m2")]}}))
+        four = self.add_model(self.home / "m2/four")
+        self.assertEqual(self.found("four"), four)
+
+    def test_skips_incomplete_downloads(self):
+        self.add_model(self.home / ".lmstudio/models/org/partial", shards=("a.safetensors", "b.safetensors"),
+                       missing=("b.safetensors",))
+        self.add_hub("org/config-only", missing=("model.safetensors",))
+        for name in ("partial", "config-only"):
+            self.assertIn(f"No model named {name}", self.quench("serve", name, status=1).stderr)
+        # An update in progress leaves the earlier snapshot in use.
+        old = self.add_hub("org/updated", commit="old")
+        self.add_hub("org/updated", commit="new", missing=("model.safetensors",))
+        self.assertEqual(self.found("updated"), old)
+        (old.parents[1] / "refs/main").write_text("../../elsewhere")
+        self.assertEqual(self.found("updated"), old)
+
+    def test_a_linked_folder_is_one_model(self):
+        (self.home / ".omlx").mkdir()
+        (self.home / ".omlx/models").symlink_to(self.models)
+        r = self.quench("serve", "absent", status=1)
+        self.assertEqual(r.stderr.count("  tiny\n"), 1)
+
+    def test_missing_model_says_how_to_get_it(self):
+        r = self.quench("serve", "org/tiny", status=1)
+        self.assertIn(f"hf download org/tiny --local-dir {self.models}/tiny\n", r.stderr)
+        self.assertIn("leave out the publisher", r.stderr)
+        self.assertNotIn("hf download", self.quench("serve", "absent", status=1).stderr)
 
     def test_serve_passes_options(self):
         r = self.quench("serve", "publisher/nested", "--dry-run", "--no-draft", "--port", "9", "--bulk-copy")
@@ -187,6 +298,10 @@ class CliTests(unittest.TestCase):
         r = self.run_model("nested", "hi", status=1)
         self.assertIn("already running", r.stderr)
         self.assertIn("  tiny\n", r.stderr)
+        self.assertIn("publisher/nested,\nbut that server does not offer it", r.stderr)
+        r = self.run_model("org/absent", "hi", status=1)
+        self.assertIn("not on this Mac", r.stderr)
+        self.assertIn("hf download org/absent", r.stderr)
         self.assertEqual(len(self.records("args")), 1)
         self.assertIsNone(server.poll())
 

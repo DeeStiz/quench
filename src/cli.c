@@ -6,6 +6,7 @@
 #include "bench.h"
 #include "hardware.h"
 #include "int8_prefill.h"
+#include "model_dirs.h"
 #include "model_family.h"
 #include "model_plan.h"
 #include "program_path.h"
@@ -28,7 +29,7 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { DEFAULT_PORT = 8090, MIN_CONTEXT = 4096, MAX_FOUND = 256 };
+enum { DEFAULT_PORT = 8090, MIN_CONTEXT = 4096 };
 
 void quench_help(FILE *out) {
   fputs("Quench runs language models on Apple silicon.\n\n"
@@ -46,7 +47,8 @@ void quench_help(FILE *out) {
         "  backbone-manifest CHECKPOINT  Print where each backbone tensor is stored\n"
         "  version                    Print the version\n\n"
         "MODEL is a folder, or the name of one in ~/.quench/models ($QUENCH_MODELS\n"
-        "overrides that folder). Add --help to a command for its options.\n",
+        "overrides that folder) or in another app's folder, such as the Hugging Face\n"
+        "cache. Add --help to a command for its options.\n",
         out);
 }
 
@@ -89,54 +91,13 @@ double cli_now(void) {
 
 // ---- Installed models ----
 
-static void models_root(char *out, size_t size) {
-  const char *base = getenv("QUENCH_MODELS"), *home = getenv("HOME");
-  if (base && base[0])
-    snprintf(out, size, "%s", base);
-  else
-    snprintf(out, size, "%s/.quench/models", home ? home : "");
-}
-
-static int has_file(const char *dir, const char *name) {
-  char path[PATH_MAX];
-  struct stat st;
-  return snprintf(path, sizeof path, "%s/%s", dir, name) < (int)sizeof path &&
-         stat(path, &st) == 0 && S_ISREG(st.st_mode);
-}
-
-static int by_name(const void *a, const void *b) {
-  return strcmp(*(char *const *)a, *(char *const *)b);
-}
-
-// Checkpoint folders in root and, for publisher/name layouts, one level down,
-// sorted. The names are relative to root.
-static uint32_t find_checkpoints(const char *root, char **names, uint32_t count, const char *sub) {
-  char dir[PATH_MAX];
-  snprintf(dir, sizeof dir, "%s%s%s", root, sub ? "/" : "", sub ? sub : "");
-  DIR *d = opendir(dir);
-  if (!d)
-    return count;
-  for (struct dirent *e; count < MAX_FOUND && (e = readdir(d));) {
-    if (e->d_name[0] == '.')
-      continue;
-    char name[PATH_MAX], path[PATH_MAX];
-    struct stat st;
-    if (snprintf(name, sizeof name, "%s%s%s", sub ? sub : "", sub ? "/" : "", e->d_name) >=
-            (int)sizeof name ||
-        snprintf(path, sizeof path, "%s/%s", root, name) >= (int)sizeof path || stat(path, &st) ||
-        !S_ISDIR(st.st_mode))
-      continue;
-    if (has_file(path, "config.json") || has_file(path, "params.json")) {
-      if ((names[count] = strdup(name)))
-        ++count;
-    } else if (!sub) {
-      count = find_checkpoints(root, names, count, name);
-    }
-  }
-  closedir(d);
-  if (!sub)
-    qsort(names, count, sizeof *names, by_name);
-  return count;
+// A path as people write it, with ~ for the home folder.
+static const char *short_path(const char *path, char *out, size_t size) {
+  const char *home = getenv("HOME");
+  size_t n = home ? strlen(home) : 0;
+  int inside = n > 1 && !strncmp(path, home, n) && path[n] == '/';
+  snprintf(out, size, "%s%s", inside ? "~" : "", path + (inside ? n : 0));
+  return out;
 }
 
 static json_t *load_config(const char *dir) {
@@ -176,9 +137,10 @@ typedef struct {
   qd_arch arch;
 } settings;
 
-// The newest DFlash2 draft (by its config.json) beside the target or in the models folder that has
-// the target's shape and that the planner accepts. A draft only proposes
-// tokens, so a poor match costs speed and never changes what the target picks.
+// The newest DFlash2 draft (by its config.json), beside the target or among the
+// installed models, that has the target's shape and that the planner accepts. A
+// draft only proposes tokens, so a poor match costs speed and never changes what
+// the target picks.
 static void find_draft(const char *target, qd_plan_context *plan, const qd_plan_options *given,
                        settings *s) {
   const qd_hardware *hw = given->hardware;
@@ -188,31 +150,34 @@ static void find_draft(const char *target, qd_plan_context *plan, const qd_plan_
   json_decref(config);
   if (!hidden || !vocab)
     return;
-  char roots[2][PATH_MAX], real[2][PATH_MAX];
-  models_root(roots[0], sizeof roots[0]);
-  snprintf(roots[1], sizeof roots[1], "%s", target);
-  size_t end = strlen(roots[1]);
-  while (end > 1 && roots[1][end - 1] == '/')
-    roots[1][--end] = 0;
-  char *slash = strrchr(roots[1], '/');
+  char beside[PATH_MAX];
+  snprintf(beside, sizeof beside, "%s", target);
+  size_t end = strlen(beside);
+  while (end > 1 && beside[end - 1] == '/')
+    beside[--end] = 0;
+  char *slash = strrchr(beside, '/');
   if (slash)
-    slash[slash == roots[1]] = 0;
+    slash[slash == beside] = 0;
   else
-    snprintf(roots[1], sizeof roots[1], ".");
-  int same = realpath(roots[0], real[0]) && realpath(roots[1], real[1]) && !strcmp(real[0], real[1]);
+    snprintf(beside, sizeof beside, ".");
+  qd_found_model *lists[2];
+  uint32_t counts[2] = {qd_find_models(&lists[0]), qd_find_models_in(beside, &lists[1])};
   time_t newest = 0;
   uint32_t found = 0;
-  for (int r = 0; r < (same ? 1 : 2); ++r) {
-    char *names[MAX_FOUND];
-    uint32_t count = find_checkpoints(roots[r], names, 0, NULL);
-    for (uint32_t i = 0; i < count; ++i) {
-      char dir[PATH_MAX], file[PATH_MAX], error[512];
+  for (int r = 0; r < 2; ++r) {
+    for (uint32_t i = 0; i < counts[r]; ++i) {
+      const char *dir = lists[r][i].dir;
+      char file[PATH_MAX], error[512];
       struct stat st;
-      int ok = snprintf(dir, sizeof dir, "%s/%s", roots[r], names[i]) < (int)sizeof dir &&
-               snprintf(file, sizeof file, "%s/config.json", dir) < (int)sizeof file &&
+      int ok = snprintf(file, sizeof file, "%s/config.json", dir) < (int)sizeof file &&
                !stat(file, &st);
-      free(names[i]);
-      if (!ok)
+      // A folder beside the target may be in the first list too.
+      for (uint32_t j = 0; r && ok && j < counts[0]; ++j) {
+        struct stat other;
+        ok = stat(lists[0][j].dir, &other) || stat(dir, &st) || other.st_dev != st.st_dev ||
+             other.st_ino != st.st_ino;
+      }
+      if (!ok || stat(file, &st))
         continue;
       json_t *draft = load_config(dir);
       ok = is_draft_config(draft) && config_int(draft, "hidden_size") == hidden && config_int(draft, "vocab_size") == vocab;
@@ -230,6 +195,8 @@ static void find_draft(const char *target, qd_plan_context *plan, const qd_plan_
       }
     }
   }
+  free(lists[0]);
+  free(lists[1]);
   s->others = found ? found - 1 : 0;
 }
 
@@ -275,9 +242,18 @@ static int choose(const char *dir, qd_plan_options given, int want_draft, settin
   return 0;
 }
 
-static const char *base_name(const char *path) {
-  const char *slash = strrchr(path, '/');
-  return slash && slash[1] ? slash + 1 : path;
+// How to get a model that is nowhere on this Mac: the one asked for when it is
+// a repository, else a small one.
+static void print_download(FILE *out, const char *arg) {
+  char root[PATH_MAX], where[PATH_MAX];
+  qd_models_root(root, sizeof root);
+  short_path(root, where, sizeof where);
+  const char *slash = arg ? strchr(arg, '/') : NULL;
+  if (slash && slash[1] && !strchr("/.~", arg[0]) && !strchr(slash + 1, '/'))
+    fprintf(out, "To download it:\n  hf download %s --local-dir %s/%s\n", arg, where, slash + 1);
+  else
+    fprintf(out, "Download one first. This one is 3 GB and runs on most Macs:\n"
+                 "  hf download mlx-community/Qwen3.5-4B-4bit --local-dir %s/Qwen3.5-4B-4bit\n", where);
 }
 
 // The model's folder, without a trailing slash. 0 when it exists; otherwise
@@ -288,23 +264,35 @@ int cli_find_model(const char *arg, char *dir, size_t size) {
   size_t n = strlen(dir);
   while (n > 1 && dir[n - 1] == '/')
     dir[--n] = 0;
-  if (!stat(dir, &st) && S_ISDIR(st.st_mode))
+  int missing = stat(dir, &st) || !S_ISDIR(st.st_mode);
+  char where[PATH_MAX], name[PATH_MAX];
+  qd_found_model *models;
+  uint32_t count = qd_find_models(&models), shown = 0;
+  if (!missing) {
+    for (uint32_t i = 0; i < count; ++i)
+      if (models[i].app && !strcmp(models[i].dir, dir) && strcmp(arg, dir))
+        fprintf(stderr, "Using the copy from %s: %s\n", models[i].app,
+                short_path(dir, where, sizeof where));
+    free(models);
     return 0;
-  char root[PATH_MAX], *names[MAX_FOUND];
-  models_root(root, sizeof root);
-  fprintf(stderr, "No model at %s.\n", dir);
-  uint32_t count = find_checkpoints(root, names, 0, NULL), shown = 0;
-  for (uint32_t i = 0; i < count; ++i) {
-    char path[PATH_MAX], error[256];
-    if (snprintf(path, sizeof path, "%s/%s", root, names[i]) < (int)sizeof path &&
-        qd_detect_arch(path, error, sizeof error) != QD_ARCH_UNKNOWN)
-      fprintf(stderr, "%s  %s\n", shown++ ? "" : "Installed models:\n", names[i]);
-    free(names[i]);
   }
-  if (!shown)
-    fprintf(stderr, "Download one first. This one is 3 GB and runs on most Macs:\n"
-                    "  hf download mlx-community/Qwen3.5-4B-4bit --local-dir %s/Qwen3.5-4B-4bit\n",
-            root);
+  int path = arg[0] == '/' || arg[0] == '.';
+  fprintf(stderr, path ? "No model at %s.\n" : "No model named %s on this Mac.\n", arg);
+  qd_model_name(arg, name, sizeof name);
+  int similar = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    char error[256], other[PATH_MAX];
+    if (qd_detect_arch(models[i].dir, error, sizeof error) == QD_ARCH_UNKNOWN)
+      continue;
+    fprintf(stderr, "%s  %s\n", shown++ ? "" : "Installed models:\n", models[i].name);
+    qd_model_name(models[i].name, other, sizeof other);
+    similar |= !strcmp(name, other);
+  }
+  free(models);
+  if (similar && !path)
+    fprintf(stderr, "To use the installed %s, leave out the publisher.\n", name);
+  if (!shown || (!path && strchr(arg, '/')))
+    print_download(stderr, arg);
   return 1;
 }
 
@@ -330,33 +318,32 @@ static int list_main(int argc, char **argv) {
     int help = argc == 3 && (!strcmp(argv[2], "--help") || !strcmp(argv[2], "-h"));
     fputs("usage: quench list\n\n"
           "Shows the chat models in ~/.quench/models ($QUENCH_MODELS overrides that folder)\n"
-          "and whether each fits this Mac at the server's default context.\n",
+          "and those that other apps have downloaded, and whether each fits this Mac at\n"
+          "the server's default context.\n",
           help ? stdout : stderr);
     return help ? 0 : 2;
   }
-  char root[PATH_MAX], *names[MAX_FOUND];
-  models_root(root, sizeof root);
-  uint32_t count = find_checkpoints(root, names, 0, NULL), shown = 0, drafts = 0, rest = 0;
+  qd_found_model *models;
+  uint32_t count = qd_find_models(&models), shown = 0, drafts = 0, rest = 0;
   qd_hardware hw;
   int known = !qd_hardware_probe(&hw);
-  int width = 5;
-  for (uint32_t i = 0; i < count; ++i)
-    if ((int)strlen(names[i]) > width)
-      width = (int)strlen(names[i]);
+  int width = 5, others = 0;
   for (uint32_t i = 0; i < count; ++i) {
-    char dir[PATH_MAX], error[1024], fits[64] = "unknown";
-    if (snprintf(dir, sizeof dir, "%s/%s", root, names[i]) >= (int)sizeof dir) {
-      free(names[i]);
-      continue;
-    }
+    if ((int)strlen(models[i].name) > width)
+      width = (int)strlen(models[i].name);
+    others |= models[i].app != NULL;
+  }
+  for (uint32_t i = 0; i < count; ++i) {
+    const char *dir = models[i].dir;
+    char error[1024], fits[64] = "unknown";
     qd_arch arch = qd_detect_arch(dir, error, sizeof error);
     qd_plan_context *plan = arch == QD_ARCH_UNKNOWN ? NULL : qd_plan_open(dir, error, sizeof error);
     if (!plan) {
       if (is_draft(dir))
         ++drafts;
-      else
+      else if (!models[i].app)
         ++rest;
-      free(names[i]);
+      models[i].dir[0] = 0; // not shown
       continue;
     }
     qd_plan_options o = {.kv_nvfp4 = -1, .mtp_depth = -1, .hardware = known ? &hw : NULL};
@@ -373,14 +360,27 @@ static int list_main(int argc, char **argv) {
     }
     qd_plan_close(plan);
     if (!shown++)
-      printf("%-*s  %-20s %9s  %s\n", width, "MODEL", "FAMILY", "SIZE", "FITS THIS MAC");
-    printf("%-*s  %-20s %6.1f GB  %s\n", width, names[i],
-           qd_provider_policy_for_arch(arch)->display_name, (double)cli_folder_bytes(dir) / 1e9, fits);
-    free(names[i]);
+      printf("%-*s  %-20s %9s  %-*s%s\n", width, "MODEL", "FAMILY", "SIZE", others ? 21 : 0,
+             "FITS THIS MAC", others ? "FROM" : "");
+    printf("%-*s  %-20s %6.1f GB  %-*s%s\n", width, models[i].name,
+           qd_provider_policy_for_arch(arch)->display_name, (double)cli_folder_bytes(dir) / 1e9,
+           models[i].app ? 21 : 0, fits, models[i].app ? models[i].app : "");
   }
+  for (uint32_t i = 0; i < count; ++i) {
+    char a[PATH_MAX], b[PATH_MAX], name[PATH_MAX];
+    const qd_found_model *first = models[i].copy ? &models[models[i].copy - 1] : NULL;
+    if (!first || !first->dir[0] || !models[i].dir[0])
+      continue;
+    qd_model_name(models[i].name, name, sizeof name);
+    printf("\nTwo folders are named %s. Quench uses the first:\n  %s\n  %s\n", name,
+           short_path(first->dir, a, sizeof a), short_path(models[i].dir, b, sizeof b));
+  }
+  free(models);
   if (!shown) {
-    printf("No chat models in %s.\nDownload one first. This one is 3 GB and runs on most Macs:\n"
-           "  hf download mlx-community/Qwen3.5-4B-4bit --local-dir %s/Qwen3.5-4B-4bit\n", root, root);
+    char root[PATH_MAX], where[PATH_MAX];
+    qd_models_root(root, sizeof root);
+    printf("No chat models in %s or in other apps' folders.\n", short_path(root, where, sizeof where));
+    print_download(stdout, NULL);
     return 0;
   }
   if (drafts)
@@ -397,7 +397,9 @@ static int list_main(int argc, char **argv) {
 // Prints what was chosen and appends it to args. Returns the new count.
 static int add_settings(const settings *s, const char **args, int n, char *capacity, size_t size) {
   if (s->draft[0]) {
-    fprintf(stderr, "Draft model: %s", base_name(s->draft));
+    char name[PATH_MAX];
+    qd_model_name(s->draft, name, sizeof name);
+    fprintf(stderr, "Draft model: %s", name);
     if (s->others)
       fprintf(stderr, " (newest of %u; choose with --dflash)", s->others + 1);
     fputc('\n', stderr);
@@ -447,7 +449,9 @@ static int serve_main(int argc, char **argv) {
   qd_plan_options given = k_defaults;
   char draft[PATH_MAX];
   int asked = 0; // --capacity given: a number, or max for the server to work out
-  const char *name = base_name(dir);
+  char own[PATH_MAX];
+  qd_model_name(dir, own, sizeof own);
+  const char *name = own;
   for (int i = 3; i + 1 < argc; ++i)
     if (!strcmp(argv[i], "--model-name"))
       name = argv[i + 1];
@@ -695,7 +699,9 @@ static int start_server(const char *dir, const settings *s) {
   args[n++] = number;
   n = add_settings(s, args, n, capacity, sizeof capacity);
   args[n] = NULL;
-  fprintf(stderr, "Loading %s...\n", base_name(dir));
+  char name[PATH_MAX];
+  qd_model_name(dir, name, sizeof name);
+  fprintf(stderr, "Loading %s...\n", name);
   struct sigaction stop = {.sa_handler = on_signal};
   sigemptyset(&stop.sa_mask);
   sigset_t held, before;
@@ -926,7 +932,7 @@ static int converse(const chat *c) {
 
 // The model's ID on a Quench server at port: 1 found, 0 no server there, -1
 // after a message when a server is there without the model.
-static int on_server(int port, const char *name) {
+static int on_server(int port, const char *name, const char *arg) {
   reader r;
   int status = request(&r, port, "/v1/models", NULL, 10);
   if (status < 0) {
@@ -955,6 +961,9 @@ static int on_server(int port, const char *name) {
   if (!found) {
     // A second engine rarely fits beside the first, so do not start one.
     fprintf(stderr, "A server is already running on port %d without %s.\n", port, name);
+    char dir[PATH_MAX], where[PATH_MAX];
+    struct stat st;
+    int here = !stat(qd_model_dir(arg, dir, sizeof dir), &st) && S_ISDIR(st.st_mode);
     if (json_array_size(data)) {
       fputs("It has:\n", stderr);
       json_array_foreach(data, i, entry) {
@@ -962,7 +971,15 @@ static int on_server(int port, const char *name) {
         fprintf(stderr, "  %s\n", id ? id : "?");
       }
     }
-    fputs("Use one of those, or stop that server and try again.\n", stderr);
+    if (here) {
+      fprintf(stderr, "The model is on this Mac, in %s,\nbut that server does not offer it. "
+                      "Use one of those, or stop that server and try again.\n",
+              short_path(dir, where, sizeof where));
+    } else {
+      fputs("Use one of those. The model is not on this Mac.\n", stderr);
+      if (strchr(arg, '/'))
+        print_download(stderr, arg);
+    }
   }
   json_decref(list);
   return found ? 1 : -1;
@@ -1056,14 +1073,15 @@ static int run_main(int argc, char **argv) {
   char dir[PATH_MAX];
   int status = 1;
   // Tab completion ends a folder with a slash, which is not part of its name.
-  char name[PATH_MAX];
-  snprintf(name, sizeof name, "%s", model);
-  for (size_t n = strlen(name); n > 1 && name[n - 1] == '/';)
-    name[--n] = 0;
-  model = name;
+  char arg[PATH_MAX], name[PATH_MAX];
+  snprintf(arg, sizeof arg, "%s", model);
+  for (size_t n = strlen(arg); n > 1 && arg[n - 1] == '/';)
+    arg[--n] = 0;
+  model = arg;
+  qd_model_name(model, name, sizeof name);
   // A running server may know the model by a name that is not a folder here.
-  int found = on_server(c.port, base_name(model));
-  c.model = base_name(model);
+  int found = on_server(c.port, name, model);
+  c.model = name;
   if (!found && !cli_find_model(model, dir, sizeof dir)) {
     settings s;
     char draft[PATH_MAX];
@@ -1073,7 +1091,7 @@ static int run_main(int argc, char **argv) {
     if (!choose(dir, given, want_draft, &s)) {
       if (dflash)
         snprintf(s.draft, sizeof s.draft, "%s", draft);
-      c.model = base_name(dir);
+      qd_model_name(dir, name, sizeof name);
       c.port = start_server(dir, &s);
       found = c.port > 0;
     }

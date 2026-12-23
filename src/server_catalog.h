@@ -15,6 +15,7 @@ typedef struct {
   qc_thinking thinking;
   char dir[PATH_MAX];
   uint64_t stamp;
+  int hidden; // another folder has this ID and is offered instead
 } qs_entry;
 
 // The request's chunk, dspark and tuning policy apply to newly found models.

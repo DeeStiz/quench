@@ -7,6 +7,7 @@
 #include "checkpoint.h"
 #include "hardware.h"
 #include "int8_prefill.h"
+#include "model_dirs.h"
 #include "model_family.h"
 #include "model_plan.h"
 #include "qwen3_tts.h"

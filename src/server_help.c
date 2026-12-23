@@ -93,9 +93,9 @@ static const help_line k_help[] = {
 int server_help(void) {
   puts("usage: quench-server MODEL [options]\n\n"
        "Serves OpenAI- and Anthropic-compatible APIs at http://127.0.0.1:8090/v1.\n"
-       "MODEL is a folder, or the name of one in ~/.quench/models. MODEL is the only\n"
-       "thing you need; quench serve MODEL also picks a draft model and a context that\n"
-       "fits. Defaults are in brackets. Details: docs/server.md");
+       "MODEL is a folder, or the name of a model that quench list shows. MODEL is the\n"
+       "only thing you need; quench serve MODEL also picks a draft model and a context\n"
+       "that fits. Defaults are in brackets. Details: docs/server.md");
   for (size_t i = 0; i < sizeof k_help / sizeof *k_help; ++i)
     if (k_help[i].help)
       printf("  %-32s %s\n", k_help[i].option, k_help[i].help);
