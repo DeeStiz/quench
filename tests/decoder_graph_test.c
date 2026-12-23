@@ -30,7 +30,7 @@ static uint32_t count_ops(const qd_op *ops, uint32_t n, const char *kernel) {
 }
 
 static void check(uint32_t hidden, uint32_t inter, uint32_t heads, uint32_t kv_heads,
-                  uint32_t layers, bool qk_norm, bool tied) {
+                  uint32_t layers, bool qk_norm, bool tied, bool steps) {
   static qd_op ops[QD_DECODER_MAX_OPS];
   static uint8_t plan[QD_DECODER_MAX_OPS];
   qd_decoder_graph *f = calloc(1, sizeof *f);
@@ -38,7 +38,7 @@ static void check(uint32_t hidden, uint32_t inter, uint32_t heads, uint32_t kv_h
   f->c = (qd_decoder_config){.hidden = hidden, .inter = inter, .vocab = 151936, .layers = layers,
                              .heads = heads, .kv_heads = kv_heads, .head_dim = 128,
                              .max_positions = 40960, .eps = 1e-6f, .rope = {.theta = 1e6f},
-                             .qk_norm = qk_norm, .tied = tied};
+                             .qk_norm = qk_norm, .tied = tied, .steps = steps};
   f->capacity = CAPACITY;
   uint32_t next = 1;
   f->embed = f->head = matrix(&next);
@@ -67,9 +67,13 @@ static void check(uint32_t hidden, uint32_t inter, uint32_t heads, uint32_t kv_h
           continue;
         assert(!qd_decoder_graph_build(f, starts[s], rows, output, ops, QD_DECODER_MAX_OPS, &n));
         bool state = output == QD_DECODER_STATE;
+        bool step = steps && (output == QD_DECODER_VERIFY || (rows == 1 && !state));
+        assert(count_ops(ops, n, output == QD_DECODER_VERIFY ? "q35_step_residual_q4_rows"
+                                                             : "q35_step_residual_q4") ==
+               (step ? 2 * layers : 0));
         assert(count_ops(ops, n, "mg15_kv_append") == layers);
         assert(count_ops(ops, n, "decoder_heads") == 2 * layers - state);
-        assert(count_ops(ops, n, "decoder_residual_norm") == 2 * (layers - state));
+        assert(count_ops(ops, n, "decoder_residual_norm") == (step ? 0 : 2 * (layers - state)));
         assert(count_ops(ops, n, "mg15_prefill_global") == (rows >= 16 ? layers - state : 0));
         assert(count_ops(ops, n, "mg15_attn_merge") == (rows < 16 ? layers - state : 0));
         assert(count_ops(ops, n, "affine_staged_rows_q4_swiglu") ==
@@ -97,9 +101,11 @@ static void check(uint32_t hidden, uint32_t inter, uint32_t heads, uint32_t kv_h
 
 int main(void) {
   assert(!qd_decoder_register() && !qd_decoder_register());
-  check(1024, 3072, 16, 8, 28, true, true);
-  check(4096, 12288, 32, 8, 36, true, false);
-  check(3072, 8192, 24, 8, 28, false, true); // Llama 3.2 3B
+  for (int steps = 0; steps < 2; ++steps) {
+    check(1024, 3072, 16, 8, 28, true, true, steps);
+    check(4096, 12288, 32, 8, 36, true, false, steps);
+    check(3072, 8192, 24, 8, 28, false, true, steps); // Llama 3.2 3B
+  }
   qd_decoder_config c = {.kv_heads = 8, .head_dim = 128};
   assert(qd_decoder_cache_bytes(&c, 100) == 100 * 8 * 128 * 2);
   puts("decoder graph: ok");

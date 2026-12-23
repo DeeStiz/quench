@@ -6,14 +6,14 @@
 
 #include "affine_format.h"
 #include "decoder_config.h"
-#include "qwen35_ops.h"
+#include "qwen35_step.h"
 #include "scratch_pool.h"
 
 #include <stdint.h>
 
 enum {
   QD_DECODER_MAX_OPS = 4096,
-  QD_DECODER_VERIFY_ROWS = 16, // most rows of a verify block
+  QD_DECODER_VERIFY_ROWS = Q35_STEP_ROWS, // most rows of a verify block
 };
 
 typedef enum {

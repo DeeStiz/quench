@@ -225,6 +225,8 @@ int qd_decoder_matrix_format(uint32_t dtype, uint64_t columns, uint32_t scale_dt
 typedef struct {
   const qd_checkpoint *ck;
   uint32_t found;
+  bool steps;
+  qd_affine last; // of the matrix checked last
   char *error;
   size_t size;
 } checker;
@@ -269,12 +271,15 @@ static int check_matrix(checker *k, const char *stem, const char *name, uint32_t
             b->columns != s->columns))
     return fail(k->error, k->size, "%s: scales and biases must be two [%u, %u] of one type",
                 t->name, n, K / format.group);
+  k->steps &= t->offset % 8u == 0 && (!format.bits || ((format.bits == 4 || format.bits == 8) &&
+                                                      format.table == QD_TYPE_BF16));
+  k->last = format;
   return 0;
 }
 
-int qd_decoder_check_tensors(const qd_decoder_config *c, const qd_checkpoint *ck, char *error,
+int qd_decoder_check_tensors(qd_decoder_config *c, const qd_checkpoint *ck, char *error,
                              size_t size) {
-  checker *k = &(checker){.ck = ck, .error = error, .size = size};
+  checker *k = &(checker){.ck = ck, .steps = true, .error = error, .size = size};
   uint32_t H = c->hidden, F = c->inter, D = c->head_dim, Q = c->heads * D, KV = c->kv_heads * D;
   if (check_matrix(k, "model.", "embed_tokens", c->vocab, H) ||
       check_vector(k, "model.", "norm", H) ||
@@ -289,8 +294,13 @@ int qd_decoder_check_tensors(const qd_decoder_config *c, const qd_checkpoint *ck
         check_matrix(k, s, "self_attn.k_proj", KV, H) ||
         check_matrix(k, s, "self_attn.v_proj", KV, H) ||
         check_matrix(k, s, "self_attn.o_proj", H, Q) ||
-        check_matrix(k, s, "mlp.gate_proj", F, H) || check_matrix(k, s, "mlp.up_proj", F, H) ||
-        check_matrix(k, s, "mlp.down_proj", H, F) ||
+        check_matrix(k, s, "mlp.gate_proj", F, H))
+      return -1;
+    qd_affine gate = k->last;
+    if (check_matrix(k, s, "mlp.up_proj", F, H))
+      return -1;
+    k->steps &= qd_affine_equal(gate, k->last) != 0;
+    if (check_matrix(k, s, "mlp.down_proj", H, F) ||
         (c->qk_norm && (check_vector(k, s, "self_attn.q_norm", D) ||
                         check_vector(k, s, "self_attn.k_norm", D))))
       return -1;
@@ -299,6 +309,7 @@ int qd_decoder_check_tensors(const qd_decoder_config *c, const qd_checkpoint *ck
   uint32_t count = qd_checkpoint_count(k->ck);
   if (count != k->found)
     return fail(k->error, k->size, "%u tensors, but this decoder uses %u", count, k->found);
+  c->steps = k->steps && H % 64u == 0 && F % 16u == 0 && Q % 16u == 0;
   return 0;
 }
 

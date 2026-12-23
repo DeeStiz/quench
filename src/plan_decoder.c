@@ -25,7 +25,8 @@ static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
 static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory_plan *p,
                    char *error, size_t size) {
   qd_decoder_config c;
-  if (qd_decoder_config_load(s->directory, &c, error, size))
+  if (qd_decoder_config_load(s->directory, &c, error, size) ||
+      qd_decoder_check_tensors(&c, s->checkpoint, error, size))
     return -1;
   if (o->nvfp4) {
     snprintf(error, size, "this model requires --kv-cache bf16");

@@ -592,12 +592,25 @@ static int prewarm_matrix(const qd_decoder_matrix *m) {
   return kernels ? stage_compile_pipelines(kernels, QD_AFFINE_KERNELS) : 0;
 }
 
+// The kernels that a one-row step or the largest verify block names.
+static int prewarm_step(decoder *e, uint32_t rows, qd_decoder_output output) {
+  static const char *names[QD_DECODER_MAX_OPS];
+  uint32_t count;
+  if (qd_decoder_graph_build(&e->g, 0, rows, output, e->ops, QD_DECODER_MAX_OPS, &count))
+    return -1;
+  for (uint32_t i = 0; i < count; ++i)
+    names[i] = e->ops[i].kernel;
+  return stage_compile_pipelines(names, count);
+}
+
 static int prewarm(decoder *e) {
   uint32_t n[3];
   const char *const *sets[] = {qd_decoder_kernels(&n[0]), q35_ops_kernels(&n[1]),
                                q35_prefill_kernels(&n[2])};
   double t = now();
-  int status = prewarm_matrix(&e->g.head);
+  int status = prewarm_matrix(&e->g.head) || prewarm_step(e, 1, QD_DECODER_LAST) ||
+               (e->copier.gram && e->options.chunk >= QD_DECODER_VERIFY_ROWS &&
+                prewarm_step(e, QD_DECODER_VERIFY_ROWS, QD_DECODER_VERIFY));
   for (int i = 0; !status && i < 3; ++i)
     status = stage_compile_pipelines(sets[i], n[i]);
   for (uint32_t i = 0; !status && i < e->g.c.layers; ++i) {

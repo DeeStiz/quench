@@ -67,7 +67,8 @@ typedef struct {
   uint32_t bits, head_bits;        // 0: BF16
   const char *scales, *norms;      // types; NULL: BF16
   const char *without, *extra;     // a tensor to leave out or to add
-  bool qk_norm, tied;
+  bool qk_norm, tied, misaligned;
+  bool no_steps; // not for the decode kernels
 } tensors;
 
 typedef struct {
@@ -90,7 +91,7 @@ static void add(header *h, const tensors *t, const char *name, const char *field
       h->json + h->length, sizeof h->json - h->length,
       "%c\"%s\":{\"dtype\":\"%s\",\"shape\":[%s],\"data_offsets\":[%llu,%llu]}",
       h->length ? ',' : '{', full, type, shape, h->bytes, h->bytes + size);
-  assert(h->length < sizeof h->json - 2);
+  assert(h->length < sizeof h->json - 16);
   h->bytes += size;
 }
 
@@ -129,6 +130,10 @@ static void check_file(const tensors t, const char *why) {
   if (t.extra)
     add(&h, &t, t.extra, "weight", "BF16", 8, 0);
   h.json[h.length++] = '}';
+  while (h.length % 8u) // padded, as real files are
+    h.json[h.length++] = ' ';
+  if (t.misaligned)
+    h.json[h.length++] = ' ';
   snprintf(path, sizeof path, "%s/model.safetensors", directory);
   FILE *f = fopen(path, "wb");
   uint64_t length = h.length; // little-endian, like every host here
@@ -149,6 +154,7 @@ static void check_file(const tensors t, const char *why) {
   if (!status) {
     qd_checkpoint *ck = qd_checkpoint_open(directory, error, sizeof error);
     status = ck ? qd_decoder_check_tensors(&c, ck, error, sizeof error) : -1;
+    assert(status || c.steps == !t.no_steps);
     qd_checkpoint_close(ck);
   }
   unlink(path);
@@ -210,9 +216,11 @@ int main(void) {
   refuse("{" QWEN3 "," THETA ",\"eos_token_id\":151936}", "outside the vocabulary");
 
   check_file((tensors){.qk_norm = true, .bits = 4}, NULL);
-  check_file((tensors){.qk_norm = true, .bits = 4, .head_bits = 8, .scales = "F16"}, NULL);
+  check_file((tensors){.qk_norm = true, .bits = 4, .head_bits = 8}, NULL);
+  check_file((tensors){.qk_norm = true, .bits = 4, .scales = "F16", .no_steps = true}, NULL);
   check_file((tensors){.tied = true}, NULL);
-  check_file((tensors){.tied = true, .bits = 6}, NULL);
+  check_file((tensors){.bits = 4, .misaligned = true, .no_steps = true}, NULL);
+  check_file((tensors){.tied = true, .bits = 6, .no_steps = true}, NULL);
   check_file((tensors){.qk_norm = true, .bits = 2}, "model.embed_tokens.weight: expected [128, 512]");
   check_file((tensors){.bits = 4, .norms = "F16"}, "model.norm.weight: expected BF16 [512]");
   check_file((tensors){.bits = 4, .extra = "model.layers.1.input_layernorm"},

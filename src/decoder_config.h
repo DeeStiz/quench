@@ -33,6 +33,7 @@ typedef struct {
   bool qk_norm; // RMS norm of each query and key head
   bool tied;    // the output head is the embedding
   uint32_t eos[QD_DECODER_MAX_EOS], eos_count;
+  bool steps; // the weights suit the decode kernels (qd_decoder_check_tensors)
 } qd_decoder_config;
 
 // Read <directory>/config.json. 0, or -1 with a message. A setting that would
@@ -50,7 +51,10 @@ int qd_decoder_matrix_format(uint32_t dtype, uint64_t columns, uint32_t scale_dt
                              uint64_t scale_columns, uint32_t K, qd_affine *out);
 
 // Every tensor that the config calls for by name, type and shape, and no others.
-int qd_decoder_check_tensors(const qd_decoder_config *c, const qd_checkpoint *ck, char *error,
+// Sets steps: one-row steps and verify blocks can take the kernels of
+// src/qwen35_step.h, which want BF16 or 4 or 8-bit codes with BF16 tables, at
+// offsets divisible by 8.
+int qd_decoder_check_tensors(qd_decoder_config *c, const qd_checkpoint *ck, char *error,
                              size_t size);
 
 // The config and the tensors of a directory (the planner's check).
