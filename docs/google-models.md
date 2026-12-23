@@ -121,7 +121,7 @@ A layer whose gate and up matrices have different widths, any 5 or 6-bit matrix,
 
 The decode kernels round to BF16 less often than the row kernels, so a decoded ID's logits differ slightly from a prefill of the same IDs, and a resumed conversation can part from a fresh one at a near tie. Attention splits a row's keys into the same runs at every length and block size, so a block of copied drafts gives each row the bits of a one-row step, and copies never change the output. A copy that ends with the history goes on with its period to fill the block.
 
-Set `QUENCH_GEMMA4_DECODE=rows` to decode on the row kernels. `make gemma4-decode-accuracy` holds the decode kernels to them on a real checkpoint and compares runs with and without copies. `tests/affine_oracle.py decode` and `judge-decode` measure both against an FP32 forward ([results](experiments.md#december-22-2026-gemma-4-decode-kernels)).
+Set `QUENCH_GEMMA4_DECODE=rows` to decode on the row kernels. `make gemma4-decode-accuracy` compares the two on a real checkpoint, and runs with and without copies. On `gemma-4-12B-it-4bit` it fails: on raw text the kernels differ by a mean KL of up to 0.074, above its limit of 0.005. They ship [as an exception](experiments.md#december-22-2026-gemma-4-decode-kernels). `tests/affine_oracle.py decode` and `judge-decode` measure both against an FP32 forward ([results](experiments.md#december-22-2026-gemma-4-decode-kernels)).
 
 ## Adapter integration
 

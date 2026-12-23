@@ -593,6 +593,8 @@ At the position at 2.23 the decode kernels are the ones near FP32: their KL is 0
 - mlx-lm also loses both clear choices, to the same IDs. After 3,000 IDs the row kernels miss one clear choice that the decode kernels keep.
 - All three engines are 45 to 75 times further from FP32 on this text, by mean KL, than on the chat prompts. Three texts are few, and errors carry over from one position to the next, so a small real difference could be hidden. After 600 IDs the decode kernels' logits were further off at 43 of 63 positions.
 
+**Decision: shipped, as an exception.** The maintainer accepted both misses, the 0.005 limit and two of the three raw-text cases, for the speed below. Neither limit was changed, so `make gemma4-decode-accuracy` still fails on this file. `QUENCH_GEMMA4_DECODE=rows` selects the row kernels.
+
 **Speed.** The [4,096-token rename prompt](../benchmarks/gemma4-decode-2026-12-22.csv), 256 greedy tokens without copied drafts, medians of three alternating fresh processes. Every run wrote mlx-lm's 256 IDs. The Mac had 8.7 GB in swap, unchanged during the runs:
 
 | Engine | Tokens/s | Range |
@@ -600,6 +602,8 @@ At the position at 2.23 the decode kernels are the ones near FP32: their KL is 0
 | Decode kernels | 62.9 | 60.3 to 63.0 |
 | Row kernels (`main`) | 51.2 | 48.9 to 52.9 |
 | mlx-lm | 56.4 | 54.8 to 58.3 |
+
+Decoding with copied drafts was compared for equal output but not timed. The 26B-A4B keeps the row kernels and was not run. The 31B is not on this Mac: its decode kernels passed the synthetic test only.
 
 ## December 22, 2026: MLX files with other widths for Gemma 4
 
