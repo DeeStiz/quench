@@ -7,7 +7,7 @@ biases. The weights are then equal, so every kernel must return the same bytes:
 embedding rows, projections of one to many rows (also from a weight row onwards
 and into part of a wider output), the matrix-unit prefill tiles and their GLU.
 The row kernels are also held to the FP64 product of the weights rounded to
-BF16, as they round them.
+BF16, as they round them. Their error against the unrounded weights is printed.
 tests/qwen35_ops_test.py, qwen35_rows_test.py and qwen35_prefill_test.py hold
 the 8-bit kernels to references. Run inside the GPU guard.
 """
@@ -79,6 +79,7 @@ def main():
     def ok(call, *args):
         assert call(*args) == 0
 
+    worst = {}  # per width: largest error against rounded and unrounded weights
     for bits in (5, 6):
         for K, N, group in SHAPES:
             (w, up), exact, rounded = zip(*(pair(dev, rng, N, K, bits, group) for _ in range(2)))
@@ -92,7 +93,9 @@ def main():
                                  lambda g, i, y: L.q35_matrix_range(g, x, w[i], y, K, N, M, 0, N, 0),
                                  (M + 1, N))
                 assert (got[M] == CANARY).all(), f"{name} M={M} wrote past the last row"
-                error = np.abs(bf16_float(got[:M]) - near[:M]).max() / np.abs(near[:M]).max()
+                error, plain = (np.abs(bf16_float(got[:M]) - to[:M]).max() / np.abs(to[:M]).max()
+                                for to in (near, want))
+                worst[bits] = np.maximum(worst.get(bits, 0), (error, plain))
                 assert error < 2.0 ** -8, f"{name} M={M}: relative error {error}"
                 for call in ("q35_matrix_rows", "q35_matrix_project"):
                     again = check.same(f"{name} M={M} {call}",
@@ -137,6 +140,9 @@ def main():
     L.q35_wide_table.restype = ct.POINTER(type(L.qd_lookup(b"q35_copy").contents))
     table = L.q35_wide_table(ct.byref(count))
     assert wide == {table[i].name.decode() for i in range(count.value)}, wide
+    for bits, (error, plain) in worst.items():
+        print(f"{bits}-bit row kernels: largest error {error:.6f} against BF16-rounded weights "
+              f"(limit {2.0 ** -8:.6f}), {plain:.6f} against unrounded ones")
     print(f"Qwen3.5 5 and 6-bit kernels: {check.count} results equal the 8-bit ones ({len(wide)} kernels)")
 
 
