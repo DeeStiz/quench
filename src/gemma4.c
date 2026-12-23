@@ -1,7 +1,7 @@
 // Gemma 4 text adapter for MLX affine files (12B Unified, 26B-A4B MoE, 31B
 // Dense). Config/role validation lives in gemma4_config.c, the kernels of each
-// matrix format in gemma4_ops.c; MoE routing and SwitchGLU live in
-// gemma4_moe.c + gemma4_moe.metal.
+// matrix format in gemma4_ops.c, decode steps in gemma4_step.c; MoE routing and
+// SwitchGLU live in gemma4_moe.c + gemma4_moe.metal.
 #include "adapter.h"
 #include "checkpoint.h"
 #include "copy_draft.h"
@@ -10,6 +10,7 @@
 #include "gemma4_ops.h"
 #include "gemma4_park.h"
 #include "gemma4_scratch.h"
+#include "gemma4_step.h"
 #include "graph_cache.h"
 #include "logit_sampler.h"
 #include "qwen35_ops.h"
@@ -54,7 +55,8 @@ typedef struct {
   uint32_t *history;
   uint16_t *saved;
   uint32_t ids, x, hidden, q, k, v, qr, kr, vr, context, update, gate, up, last,
-      logits, pairs, token, partial;
+      logits, pairs, token, partial, squares, update_squares;
+  int steps; // decode steps take the kernels of gemma4_step.c
   uint64_t scratch;
   int opened, failed;
   double bind_s, prewarm_s, gpu_s, *times;
@@ -108,8 +110,11 @@ static int state(gemma *e, uint64_t limit) {
       &e->ids,    &e->ends, &e->x,      &e->hidden,  &e->update,
       &e->q,      &e->qr,   &e->context, &e->k,      &e->v,
       &e->kr,     &e->vr,   &e->gate,   &e->up,      &e->last,
-      &e->partial, &e->logits, &e->pairs, &e->token};
+      &e->partial, &e->logits, &e->pairs, &e->token, &e->squares,
+      &e->update_squares};
   for (size_t i = 0; i < GEMMA4_SCRATCH; i++) {
+    if (!bytes[i])
+      continue;
     e->scratch += bytes[i];
     if (e->scratch > limit)
       return fail(e, "Gemma scratch limit exceeded");
@@ -171,8 +176,37 @@ static void stage_inputs(gemma *e, const uint32_t *ids, uint32_t pos,
   }
 }
 
-static int build_forward(gemma *e, uint32_t pos, uint32_t m, uint32_t head,
-                         const qv_prompt *vision, uint32_t *out_count) {
+// A decode step: one row, or a row and its copied drafts.
+static int build_decode(gemma *e, uint32_t pos, uint32_t m,
+                        uint32_t *out_count) {
+  const gemma4_step_buffers b = {.ids = e->ids,
+                                 .x = e->x,
+                                 .scaled = e->hidden,
+                                 .squares = e->squares,
+                                 .update = e->update,
+                                 .update_squares = e->update_squares,
+                                 .q = e->q,
+                                 .k = e->k,
+                                 .v = e->v,
+                                 .query = e->qr,
+                                 .parts = e->partial,
+                                 .context = e->context,
+                                 .act = e->gate,
+                                 .logits = e->logits,
+                                 .pairs = e->pairs,
+                                 .token = e->token};
+  q35_graph g = {.ops = e->ops,
+                 .max = MAX_OPS,
+                 .error = e->error,
+                 .error_size = sizeof e->error};
+  gemma4_step_build(&g, &e->cfg, &e->roles, &b, pos, m, m > 1);
+  *out_count = g.count;
+  return g.failed ? -1 : 0;
+}
+
+// The rows of a prompt chunk, or of a decode step without kernels of its own.
+static int build_rows(gemma *e, uint32_t pos, uint32_t m, uint32_t head,
+                      const qv_prompt *vision, uint32_t *out_count) {
   const gemma4_config *c = &e->cfg;
   uint32_t H = c->hidden, FF = c->ff, V = c->vocab, L = c->layers,
            HEADS = c->heads;
@@ -281,11 +315,19 @@ static int build_forward(gemma *e, uint32_t pos, uint32_t m, uint32_t head,
   return 0;
 }
 
+static int build_step(gemma *e, uint32_t pos, uint32_t m, uint32_t *count) {
+  return e->steps ? build_decode(e, pos, m, count)
+                  : build_rows(e, pos, m, m, NULL, count);
+}
+
+// decode: a decode step, which scores every row. Otherwise a prompt chunk,
+// which scores its last row if head is set.
 static int forward(gemma *e, const uint32_t *ids, uint32_t pos, uint32_t m,
-                   uint32_t head, const qv_prompt *vision) {
+                   int decode, uint32_t head, const qv_prompt *vision) {
   stage_inputs(e, ids, pos, m, vision);
   uint32_t count = 0;
-  if (build_forward(e, pos, m, head, vision, &count))
+  if (decode ? build_step(e, pos, m, &count)
+             : build_rows(e, pos, m, head, vision, &count))
     return -1;
   return qd_graph_cache_run(&e->cache, e->ops, count, &e->gpu_s, e->error,
                             sizeof e->error);
@@ -393,7 +435,15 @@ static uint32_t propose(gemma *e, uint32_t n, uint32_t *block, uint32_t room) {
   if (!e->gram || n <= e->gram || room < 2u)
     return 0;
   uint32_t max_room = room < e->chunk ? room : e->chunk;
-  return qd_copy_propose(&e->copier, e->history, n, max_room, block + 1);
+  uint32_t drafts =
+      qd_copy_propose(&e->copier, e->history, n, max_room, block + 1);
+  // A copy that ends with the history is one period of text that repeats. Go
+  // on with it: the decode kernels take as long for a shorter block.
+  if (e->steps)
+    for (uint32_t period = drafts;
+         drafts && drafts < e->limit && drafts + 1u < max_room; ++drafts)
+      block[drafts + 1u] = block[drafts + 1u - period];
+  return drafts;
 }
 
 static int media_valid(const qd_engine_request *q, uint32_t hidden,
@@ -613,7 +663,8 @@ static int run(gemma *e, const qd_engine_request *q, uint32_t *out,
           end = im->start == pos ? last : im->start;
       }
     double t = now();
-    if (forward(e, q->ids + pos, pos, end - pos, end == q->count, q->vision))
+    if (forward(e, q->ids + pos, pos, end - pos, 0, end == q->count,
+                q->vision))
       return -1;
     e->times[r->chunks++] = now() - t;
     pos = end;
@@ -742,7 +793,7 @@ static int run(gemma *e, const qd_engine_request *q, uint32_t *out,
         }
         stage_inputs(e, block, step_pos, 1u, NULL);
         uint32_t op_count = 0;
-        if (build_forward(e, step_pos, 1u, 1u, NULL, &op_count) ||
+        if (build_step(e, step_pos, 1u, &op_count) ||
             qd_graph_cache_encode_slot(&e->cache, slot, e->ops, op_count, &var,
                                        e->error, sizeof e->error))
           return -1;
@@ -755,7 +806,7 @@ static int run(gemma *e, const qd_engine_request *q, uint32_t *out,
       if (i + 2u < max_tokens) {
         uint32_t next_slot = slot ^ 1u;
         uint32_t next_count = 0;
-        if (!build_forward(e, step_pos + 1u, 1u, 1u, NULL, &next_count)) {
+        if (!build_step(e, step_pos + 1u, 1u, &next_count)) {
           qd_graph_variant *nvar = NULL;
           int enc = qd_graph_cache_encode_slot(&e->cache, next_slot, e->ops,
                                                next_count, &nvar, e->error,
@@ -785,7 +836,7 @@ static int run(gemma *e, const qd_engine_request *q, uint32_t *out,
         stage_discard_slot(pre_slot);
         pre_ready = 0;
       }
-      if (forward(e, block, pos - 1, drafts + 1, drafts + 1, NULL))
+      if (forward(e, block, pos - 1, drafts + 1, 1, drafts + 1, NULL))
         return -1;
     }
   }
@@ -851,14 +902,18 @@ static int prewarm(gemma *e) {
   // The kernels change with the rows of a step and, up to 15 rows, with its
   // position.
   static const uint32_t rows[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17};
+  const uint32_t kinds = 2 * sizeof rows / sizeof *rows;
   const char *names[128];
   uint32_t count = 0;
-  for (size_t i = 0; i < 2 * sizeof rows / sizeof *rows; i++) {
-    uint32_t m = rows[i / 2], ops = 0;
+  // Then the decode steps of gemma4_step.c, which only differ between one row
+  // and more.
+  for (uint32_t i = 0; i < kinds + (e->steps ? e->limit ? 2u : 1u : 0u); i++) {
+    uint32_t m = i < kinds ? rows[i / 2] : i == kinds ? 1u : 2u, ops = 0;
     if (m > e->chunk)
-      break;
+      continue;
     uint32_t head = m <= e->limit + 1u ? m : 1u;
-    if (build_forward(e, i % 2 ? 512u : 0u, m, head, NULL, &ops))
+    if (i < kinds ? build_rows(e, i % 2 ? 512u : 0u, m, head, NULL, &ops)
+                  : build_decode(e, 0, m, &ops))
       return -1;
     for (uint32_t j = 0; j < ops; j++) {
       uint32_t k = 0;
@@ -873,6 +928,15 @@ static int prewarm(gemma *e) {
   if (stage_compile_pipelines(names, count) || stage_warm_residency() < 0)
     return fail(e, "cannot prewarm Gemma pipelines");
   return 0;
+}
+
+// QUENCH_GEMMA4_DECODE=rows keeps decode steps on the kernels of a short prompt
+// chunk, the reference tests/qwen35_decode_accuracy.py measures the others
+// against.
+static int step_kernels(const gemma *e) {
+  const char *route = getenv("QUENCH_GEMMA4_DECODE");
+  return !(route && !strcmp(route, "rows")) &&
+         gemma4_step_formats(&e->cfg, &e->roles);
 }
 
 static qd_adapter *open_model(const char *dir, const char *lib,
@@ -927,7 +991,7 @@ static qd_adapter *open_model(const char *dir, const char *lib,
   if (!e->ck ||
       gemma4_validate_checkpoint(&e->cfg, e->ck, e->error, sizeof e->error))
     goto bad;
-  if (gemma4_ops_register() ||
+  if (gemma4_ops_register() || gemma4_step_register() ||
       qd_register_signatures(signatures,
                              sizeof signatures / sizeof *signatures) ||
       (e->cfg.enable_moe && gemma4_moe_register())) {
@@ -945,6 +1009,7 @@ static qd_adapter *open_model(const char *dir, const char *lib,
   if (!e->weights || bind_weights(e) ||
       state(e, o->scratch_limit ? o->scratch_limit : QD_ENGINE_SCRATCH_LIMIT))
     goto bad;
+  e->steps = step_kernels(e);
   if (o->park_count && o->park_bytes)
     e->park = gemma4_park_open(o->park_count, o->park_bytes);
   if (disk) {

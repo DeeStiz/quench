@@ -548,6 +548,63 @@ These rows all start from one reading of the story, and Supertonic speaks it a l
 | Groups of 128, as in `Uncensored-QAD-Q4-MLX` | The kernels pass the same tests at 128. No such file has been run. | Refused for now. |
 | [Shorter vocabulary](muse-glimmer.md#native-dflash-2) for the assistant | It gathers rows of a packed head. | Off for MLX files. Its cost was not measured. |
 
+## December 22, 2026: Gemma 4 decode kernels
+
+Plain decoding of `gemma-4-12B-it-4bit` was slower than mlx-lm. 337 of its operations per step were norms and residual adds. Decode steps now have [kernels of their own](google-models.md#decode-kernels).
+
+**The rule, written before the run.** The kernels round differently, so they are judged against an FP32 pass on the CPU, on four prompts of 25 to 4,058 IDs and the first 128 IDs of mlx-lm's replies. The first ID of each comes from the prompt and does not count, which leaves 508 positions. Against the row kernels, the decode kernels must keep a mean KL to FP32 of at most 1.25 times theirs, at most two more positions above 0.03, at most two of FP32's top IDs fewer, and FP32's top ID wherever its margin exceeds 0.5 and the row kernels have it. `make gemma4-decode-accuracy` adds the rule the [Qwen3.5 decode kernels](#december-22-2026-qwen35-decode-kernels) had, and equal replies with and without copied drafts.
+
+**Against FP32 the rule is met.** 508 positions on the 48 GiB M5 Max, mlx-lm with the same IDs for comparison:
+
+| Kernels | Mean KL to FP32 | Positions above 0.03 | FP32's top ID |
+| --- | ---: | ---: | ---: |
+| Decode kernels | 0.00078 | 0 | 502 |
+| Row kernels (`main`) | 0.00091 | 0 | 504 |
+| mlx-lm | 0.00108 | 1 | 501 |
+
+No choice that FP32 makes by more than 0.5 was lost.
+
+**Against the row kernels one limit was missed.** `make gemma4-decode-accuracy` continues this repository's documentation as raw text, without a chat template. It allows a mean KL of 0.005 between the two sets of kernels and a loss of 0.5 logits per choice. The limits have not been changed:
+
+| Prompt IDs | Mean KL | Largest KL | Choices that differ, of 64 | Largest loss, logits |
+| ---: | ---: | ---: | ---: | ---: |
+| 27 | 0.0083 | 0.21 | 1 | 1.63 |
+| 600 | 0.0197 | 0.30 | 1 | 0.81 |
+| 3,000 | 0.0740 | 2.23 | 2 | 0.38 |
+
+On the four chat prompts above the same figure is 0.00045. The run did not keep its scores, so it does not say which kernels are nearer to FP32 on this text. Copied drafts gave the plain reply on both prompts that repeat themselves.
+
+**The rule for these three cases, written before their scores exist.** `tests/affine_oracle.py raw` would score them again and keep the scores. The run must first reproduce the KL figures in the table. Each case must then keep the four FP32 limits by itself, over its 63 positions. At the position at 2.23 the decode kernels' KL to FP32 may be at most 1.25 times the larger of the row kernels' and mlx-lm's. Passing would not undo the missed limit above.
+
+**December 23, 2026: the rule was missed on two of the three cases.** The run gave the KL figures in the table again. Each case has 63 positions, and [every position is listed](../benchmarks/gemma4-raw-accuracy-2026-12-23.csv):
+
+| Prompt IDs | Mean KL to FP32: decode kernels | Row kernels | mlx-lm | Above 0.03, same order | Clear choices lost | Rule |
+| ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 27 | 0.0217 | 0.0168 | 0.0281 | 8, 8, 12 | 1 | Missed: 1.29 times the mean, one choice |
+| 600 | 0.0427 | 0.0276 | 0.0319 | 11, 5, 10 | 1 | Missed: 1.55 times the mean, six more positions above 0.03, one choice |
+| 3,000 | 0.1111 | 0.1412 | 0.0847 | 15, 18, 17 | 0 | Met: 0.79 times the mean |
+
+At the position at 2.23 the decode kernels are the ones near FP32: their KL is 0.007, the row kernels' 0.98 and mlx-lm's 0.20.
+
+**It looks like rounding, not a bug.** This was worked out after the scores were known and changes nothing about the rule:
+
+- Every kernel check passes on the GPU, 834 of 834, within 0.0035 of float64.
+- Over all 189 positions the two sets of kernels are about equally far from FP32. The mean KL is 0.058 for the decode kernels, 0.062 for the row kernels and 0.048 for mlx-lm. The error of the logits is 1.02 times the row kernels' (95% interval 0.89 to 1.18, resampling runs of 16 positions). On the 508 chat positions it is 0.90 times (0.88 to 0.92).
+- mlx-lm also loses both clear choices, to the same IDs. After 3,000 IDs the row kernels miss one clear choice that the decode kernels keep.
+- All three engines are 45 to 75 times further from FP32 on this text, by mean KL, than on the chat prompts. Three texts are few, and errors carry over from one position to the next, so a small real difference could be hidden. After 600 IDs the decode kernels' logits were further off at 43 of 63 positions.
+
+**Decision: shipped, as an exception.** The maintainer accepted both misses, the 0.005 limit and two of the three raw-text cases, for the speed below. Neither limit was changed, so `make gemma4-decode-accuracy` still fails on this file. `QUENCH_GEMMA4_DECODE=rows` selects the row kernels.
+
+**Speed.** The [4,096-token rename prompt](../benchmarks/gemma4-decode-2026-12-22.csv), 256 greedy tokens without copied drafts, medians of three alternating fresh processes. Every run wrote mlx-lm's 256 IDs. The Mac had 8.7 GB in swap, unchanged during the runs:
+
+| Engine | Tokens/s | Range |
+| --- | ---: | ---: |
+| Decode kernels | 62.9 | 60.3 to 63.0 |
+| Row kernels (`main`) | 51.2 | 48.9 to 52.9 |
+| mlx-lm | 56.4 | 54.8 to 58.3 |
+
+Decoding with copied drafts was compared for equal output but not timed. The 26B-A4B keeps the row kernels and was not run. The 31B is not on this Mac: its decode kernels passed the synthetic test only.
+
 ## December 22, 2026: MLX files with other widths for Gemma 4
 
 Gemma 4 now [reads](google-models.md#weight-formats) 5, 6 and 8-bit weights and files that mix widths. No published file in these formats was downloaded. `tests/affine_oracle.py widen` made copies of `gemma-4-12B-it-4bit` and `gemma-4-26b-a4b-it-4bit` on the 48 GiB M5 Max. A 5, 6 or 8-bit copy holds the 4-bit file's exact weights, so it tests the format and the kernels, and says nothing about the quality of a real file at that width. The mixed copy has random low bits, so that every code occurs.

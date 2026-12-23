@@ -56,7 +56,7 @@ CHECKPOINT := $(OBJ)/src/checkpoint.o
 PLAN_SOURCES := src/check.c src/model_plan.c src/plan_qwen4.c src/plan_inkling2.c \
   src/plan_nemotron_h.c src/plan_qwen35.c src/plan_gemma4.c src/hardware_common.c \
   src/provider_policy.c src/model_family.c \
-  src/nemotron_h_config.c src/qwen35_config.c src/inkling2_config.c src/gemma4_config.c \
+  src/nemotron_h_config.c src/qwen35_config.c src/inkling2_config.c src/gemma4_config.c src/gemma4_step.c \
   src/dflash_check.c src/qwen4_config.c src/dspark_check.c src/bind_layout.c \
   src/scratch_pool.c src/decode_graph.c src/decode_build.c src/decode_build_layers.c src/decode_build_draft.c src/nemotron_h_graph.c src/qwen35_ops.c \
   src/qwen35_forward.c src/qwen35_step.c src/inkling2_graph.c src/qwen3_tts_config.c \

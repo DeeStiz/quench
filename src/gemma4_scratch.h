@@ -6,6 +6,7 @@
 #define QUENCH_GEMMA4_SCRATCH_H
 
 #include "gemma4_config.h"
+#include "gemma4_step.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -13,7 +14,7 @@
 enum {
   GEMMA4_PARTS = 256,              // split-K parts of a global attention step
   GEMMA4_GLOBAL_RECORD = 512 + 2,  // values each part keeps for a head
-  GEMMA4_SCRATCH = 19,             // buffers state() creates
+  GEMMA4_SCRATCH = 21,             // buffers state() creates (zero: none)
   GEMMA4_MOE_SCRATCH = 13,         // buffers gemma4_moe_alloc creates (zero: none)
 };
 
@@ -32,6 +33,13 @@ static inline void gemma4_scratch_sizes(const gemma4_config *c, uint32_t chunk,
   uint32_t loc_kv = c->kv_heads * c->head_dim;
   uint32_t glb_kv = c->global_kv_heads * c->global_head_dim;
   uint32_t max_kv = loc_kv > glb_kv ? loc_kv : glb_kv;
+  // Decode steps have kernels of their own (gemma4_step.h) at these sizes. A
+  // file whose widths those lack keeps the row kernels and the same buffers.
+  uint32_t rows = gemma4_step_shapes(c) ? copy_limit + 1u : 0u;
+  size_t partial =
+      capacity > 128 ? (size_t)GEMMA4_PARTS * HEADS * GEMMA4_GLOBAL_RECORD * 4u
+                     : 4u;
+  size_t step_parts = (size_t)gemma4_step_part_bytes(c, rows);
   const size_t sizes[GEMMA4_SCRATCH] = {
       (size_t)m * 4u,          // ids
       (size_t)m * 4u,          // ends
@@ -48,11 +56,12 @@ static inline void gemma4_scratch_sizes(const gemma4_config *c, uint32_t chunk,
       (size_t)m * FF * 2u,     // gate
       (size_t)m * FF * 2u,     // up
       (size_t)H * 2u,          // last
-      capacity > 128 ? (size_t)GEMMA4_PARTS * HEADS * GEMMA4_GLOBAL_RECORD * 4u
-                     : 4u,                       // partial
+      partial > step_parts ? partial : step_parts, // partial
       (size_t)V * 2u * (copy_limit + 1u),        // logits
       (size_t)(V / Q35_ARGMAX_SPAN) * 8u,        // pairs
       4u * ((size_t)copy_limit + 1u),            // token
+      (size_t)rows * (H / 16u) * 4u,             // squares
+      (size_t)rows * (H / 16u) * 4u,             // update_squares
   };
   for (uint32_t i = 0; i < GEMMA4_SCRATCH; i++)
     bytes[i] = sizes[i];

@@ -54,6 +54,7 @@ bench-engine-test
 gemma4-config-test
 gemma4-ops-test
 gemma4-park-test
+gemma4-step-graph-test
 inkling2-config-test
 inkling2-park-test
 nemotron-h-park-test
