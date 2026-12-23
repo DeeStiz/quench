@@ -964,7 +964,9 @@ Quench's reply parts from mlx-lm's at the third ID, a near tie: after the first 
 
 In mlx-lm the prompt was read once before the timed pass, in Quench not. `quench check` planned 19.679 GB for the 5-bit copy and 23.041 GB for the 6-bit one. The runs with copied drafts allocated 19.673 and 23.035 GB.
 
-**The decode kernel test compares with real errors now.** `tests/qwen35_step_test.py` passed a row stride of 0, so the kernels it uses as a yardstick wrote all rows to one place. Their errors came out near 1, and its 28 comparisons could not fail. With the stride fixed those errors are 0.0020 to 0.0074, and the decode kernels pass all 28 with the limit unchanged. A 5% error put into a CPU copy of the kernels passed all 28 before and fails all 28 now. The test also refuses a yardstick above 0.05.
+**The 5 and 6-bit kernels.** `tests/qwen35_formats_gpu_test.py` stores the same weights at 8 bits, and all 698 results are equal bit for bit. It also compares the row kernels with an FP64 product. They round each weight to BF16, and against such weights their largest error is 0.0032 at 5 bits and 0.0035 at 6, with a limit of 0.0039. Against unrounded weights it is 0.0038 and 0.0064, so the rounding costs more than the arithmetic. The first run used unrounded weights and stopped at the first 6-bit shape with 0.00405, which a CPU product with rounded weights reproduces. The reference was changed and the limit was not.
+
+**The decode kernel test compares with real errors now.** `tests/qwen35_step_test.py` passed a row stride of 0, so the kernels it uses as a yardstick wrote all rows to one place. Their errors came out near 1, and its 28 comparisons could not fail. With the stride fixed those errors are 0.0020 to 0.0074, and on the GPU the decode kernels pass all 28 with the limit unchanged. That settles whether the kernels already on `main` are accurate enough. A 5% error put into a CPU copy of the kernels passed all 28 before and fails all 28 now. The test also refuses a yardstick above 0.05.
 
 ## December 21, 2026: ideas from Strata 0.2.37
 
