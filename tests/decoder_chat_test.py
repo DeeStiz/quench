@@ -57,6 +57,10 @@ REPLIES = [
      answer(calls=[{"name": "f", "arguments": {}}])),
     (CLOSED, False, '<tool_call>{"name": "f", "arguments": "{\\"a\\": 1}"}</tool_call><|im_end|>',
      answer(calls=[{"name": "f", "arguments": {"a": 1}}])),
+    # A call that can't be read isn't passed on, least of all without its arguments.
+    *((CLOSED, False, f"<tool_call>{call}</tool_call><|im_end|>", answer(""))
+      for call in ('{"name": "f", "arguments": "{a}"}', '{"name": "f", "arguments": [1]}',
+                   '{"name": "f", "arguments": {a}}', '{"arguments": {}}')),
 ]
 
 

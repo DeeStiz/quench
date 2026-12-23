@@ -181,11 +181,12 @@ static int parser_push(qc_parser *p, uint32_t id) {
 static int read_call(qc_parser *p) {
   json_t *call = json_loadb(p->call.data ? p->call.data : "", p->call.len, 0, NULL);
   const char *name = json_string_value(json_object_get(call, "name"));
-  json_t *arguments = json_object_get(call, "arguments"), *parsed = NULL;
-  if (json_is_string(arguments))
-    arguments = parsed = json_loads(json_string_value(arguments), 0, NULL);
+  json_t *given = json_object_get(call, "arguments"), *parsed = NULL;
+  const json_t *arguments = given;
+  if (json_is_string(given))
+    arguments = parsed = json_loads(json_string_value(given), 0, NULL);
   qc_buf text = {0};
-  int status = !name || !*name || (arguments && !json_is_object(arguments)) ||
+  int status = !name || !*name || (given && !json_is_object(arguments)) ||
                (arguments ? qc_dumps(arguments, &text) : qc_buf_puts(&text, "{}"));
   if (!status) {
     if (p->sink.tool_call)
