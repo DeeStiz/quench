@@ -6,7 +6,8 @@ against plain decoding, on the GPU.
 
 Replies with copied drafts and after reuse, parking and a pause must equal the
 plain reply. run needs the GPU. It saves every reply in the folder OUT as it
-finishes, with the logits behind each ID where nothing is drafted.
+finishes, with the logits behind each ID where nothing is drafted. One engine is
+open at a time, because each has its own copy of the weights.
 
 Reuse splits the prompt at another place, and rows that are computed together
 round differently, so a reply may leave the plain one. judge decides on the CPU
@@ -160,20 +161,11 @@ def run_all(model, cli, metallib, folder):
         print(f"ok     {label}: same {len(got)} IDs" if at is None else
               f"judge  {label}: leaves at {at}/{len(want)}", flush=True)
 
-    plain = Engine(cli, **base)
-    fresh = {name: run(plain, name, ids) for name, ids in cases.items()}
-    engine = Engine(cli, **base, copy_gram=8)
-    for name, ids in cases.items():
-        got = run(engine, f"copies-{name}", ids, dump=False)
-        rate = (got["generated"] - 1) / got["decode_s"]
-        check(f"copies {name}, {rate:.0f} tok/s, accepted {got['accepted']}/{got['proposed']}",
-              f"copies-{name}", name)
-    engine.close()
-
-    engine = Engine(cli, **base, park=4, park_bytes=1 << 30)
+    # Every plain reply first, so that this engine can close before the others open.
+    engine = Engine(cli, **base)
+    fresh = {name: run(engine, name, ids) for name, ids in cases.items()}
     a, b = cases["edit"], cases["prose"]
-    first = run(engine, "first", a, reuse=True)["out"]
-    check("first turn", "first", "edit")
+    first = fresh["edit"]["out"]
     turn = chat("Now say in one paragraph what it does.")
     ends = [i for i, token in enumerate(turn) if token in stops]
     if first[-1] not in stops:
@@ -183,7 +175,23 @@ def run_all(model, cli, metallib, folder):
     # Gemma's starts every one with <bos>.
     start = start or int(turn[0] == tok.token_to_id("<bos>"))
     follow = a + first + turn[start:]
-    run(plain, "follow", follow)
+    run(engine, "follow", follow)
+    tails = {n: a[:513 - n] for n in (2, 3, 17, 40)}
+    for n, ids in tails.items():
+        run(engine, f"plain-end-{n}", ids, max_tokens=n)
+    engine.close()
+
+    engine = Engine(cli, **base, copy_gram=8)
+    for name, ids in cases.items():
+        got = run(engine, f"copies-{name}", ids, dump=False)
+        rate = (got["generated"] - 1) / got["decode_s"]
+        check(f"copies {name}, {rate:.0f} tok/s, accepted {got['accepted']}/{got['proposed']}",
+              f"copies-{name}", name)
+    engine.close()
+
+    engine = Engine(cli, **base, park=4, park_bytes=1 << 30)
+    run(engine, "first", a, reuse=True)
+    check("first turn", "first", "edit")
     for step in ("live", "parked"):
         got = run(engine, step, follow, reuse=True)
         check(f"{step} reuse of {got['reused']}/{len(follow)}", step, "follow")
@@ -202,13 +210,10 @@ def run_all(model, cli, metallib, folder):
 
     # Replies that end on the last position: no drafted row may go past it.
     engine = Engine(cli, **base, copy_gram=8, capacity=512, chunk=512)
-    for n in (2, 3, 17, 40):
-        ids = cases["edit"][:513 - n]
+    for n, ids in tails.items():
         run(engine, f"end-{n}", ids, dump=False, max_tokens=n)
-        run(plain, f"plain-end-{n}", ids, max_tokens=n)
         check(f"copies, {n} IDs to the end of the context", f"end-{n}", f"plain-end-{n}")
     engine.close()
-    plain.close()
     sys.exit(failed)
 
 
