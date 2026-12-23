@@ -554,6 +554,34 @@ Plain decoding of `gemma-4-12B-it-4bit` was slower than mlx-lm. 337 of its opera
 
 **The rule, written before the run.** The kernels round differently, so they are judged against an FP32 pass on the CPU, on four prompts of 25 to 4,058 IDs and the first 128 IDs of mlx-lm's replies. The first ID of each comes from the prompt and does not count, which leaves 508 positions. Against the row kernels, the decode kernels must keep a mean KL to FP32 of at most 1.25 times theirs, at most two more positions above 0.03, at most two of FP32's top IDs fewer, and FP32's top ID wherever its margin exceeds 0.5 and the row kernels have it. `make gemma4-decode-accuracy` adds the rule the [Qwen3.5 decode kernels](#december-22-2026-qwen35-decode-kernels) had, and equal replies with and without copied drafts.
 
+**Against FP32 the rule is met.** 508 positions on the 48 GiB M5 Max, mlx-lm with the same IDs for comparison:
+
+| Kernels | Mean KL to FP32 | Positions above 0.03 | FP32's top ID |
+| --- | ---: | ---: | ---: |
+| Decode kernels | 0.00078 | 0 | 502 |
+| Row kernels (`main`) | 0.00091 | 0 | 504 |
+| mlx-lm | 0.00108 | 1 | 501 |
+
+No choice that FP32 makes by more than 0.5 was lost.
+
+**Against the row kernels one limit was missed.** `make gemma4-decode-accuracy` continues this repository's documentation as raw text, without a chat template. It allows a mean KL of 0.005 between the two sets of kernels and a loss of 0.5 logits per choice. The limits have not been changed:
+
+| Prompt IDs | Mean KL | Largest KL | Choices that differ, of 64 | Largest loss, logits |
+| ---: | ---: | ---: | ---: | ---: |
+| 27 | 0.0083 | 0.21 | 1 | 1.63 |
+| 600 | 0.0197 | 0.30 | 1 | 0.81 |
+| 3,000 | 0.0740 | 2.23 | 2 | 0.38 |
+
+On the four chat prompts above the same figure is 0.00045. The run did not keep its scores, so it does not say which kernels are nearer to FP32 on this text. Copied drafts gave the plain reply on both prompts that repeat themselves.
+
+**Speed.** The [4,096-token rename prompt](../benchmarks/gemma4-decode-2026-12-22.csv), 256 greedy tokens without copied drafts, medians of three alternating fresh processes. Every run wrote mlx-lm's 256 IDs. The Mac had 8.7 GB in swap, unchanged during the runs:
+
+| Engine | Tokens/s | Range |
+| --- | ---: | ---: |
+| Decode kernels | 62.9 | 60.3 to 63.0 |
+| Row kernels (`main`) | 51.2 | 48.9 to 52.9 |
+| mlx-lm | 56.4 | 54.8 to 58.3 |
+
 ## December 22, 2026: MLX files with other widths for Gemma 4
 
 Gemma 4 now [reads](google-models.md#weight-formats) 5, 6 and 8-bit weights and files that mix widths. No published file in these formats was downloaded. `tests/affine_oracle.py widen` made copies of `gemma-4-12B-it-4bit` and `gemma-4-26b-a4b-it-4bit` on the 48 GiB M5 Max. A 5, 6 or 8-bit copy holds the 4-bit file's exact weights, so it tests the format and the kernels, and says nothing about the quality of a real file at that width. The mixed copy has random low bits, so that every code occurs.
