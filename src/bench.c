@@ -50,7 +50,7 @@ enum {
 static const uint32_t k_lengths[] = {512, 2048, 8192, 32768};
 static const char *const k_thermal[] = {"nominal", "fair", "serious", "critical"};
 // Switches that change how a model runs. No others are reported: one may hold a key or a path.
-static const char *const k_switches[] = {"QUENCH_QWEN35_PREFILL", "QUENCH_LOOP_DEPTH",
+static const char *const k_switches[] = {"QUENCH_QWEN35_PREFILL", "QUENCH_QWEN4_VERIFY", "QUENCH_LOOP_DEPTH",
                                          "QUENCH_PICKED_PARTS"};
 enum { SWITCHES = sizeof k_switches / sizeof *k_switches };
 #define GiB (1024.0 * 1024.0 * 1024.0)

@@ -80,7 +80,8 @@ def main():
         p.error("expected named, nonempty ID arrays")
     exe = Path("build/quench-generate")
     env = os.environ.copy()
-    for key in ("QUENCH_KV_CACHE", "QUENCH_PROFILE_DRAFT", "QUENCH_PICKED_PARTS", "QUENCH_LOOP_DEPTH"):
+    for key in ("QUENCH_KV_CACHE", "QUENCH_PROFILE_DRAFT", "QUENCH_PICKED_PARTS", "QUENCH_LOOP_DEPTH",
+                "QUENCH_QWEN4_VERIFY"):
         env.pop(key, None)
     base = [str(exe), str(a.model), "--ids-stdin", "--tokens", str(a.tokens),
             "--chunk", str(a.chunk), "--kv-cache", a.kv_cache]

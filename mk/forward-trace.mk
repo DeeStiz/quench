@@ -4,6 +4,11 @@ forward-trace-test:
 
 forward-test: forward-trace-test
 
+# Wide verification against single-row arithmetic (exclusive GPU window).
+.PHONY: qwen4-wide-verify-test
+qwen4-wide-verify-test: build/qwen4_trace.dylib build/stages.metallib
+	$(AFFINE_PYTHON) -I tests/qwen4_wide_verify_test.py "$(MODEL)" "$(CASES)" build/qwen4-wide
+
 # Instrumented native forward passes, only for tools/native_trace.py.
 build/qwen4_trace.dylib: $(OBJ)/tests/trace_graph.o $(OBJ)/tests/trace_qwen4.o \
                          $$(filter-out $$(OBJ)/src/decode_build_layers.o $$(OBJ)/src/engine.o,$$(ENGINE_OBJECTS))

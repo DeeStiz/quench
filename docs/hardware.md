@@ -57,21 +57,22 @@ It only lowers the family. A value at or above the device's own, or anything tha
 
 ## What depends on the chip
 
-The engine runs the same shader library on every accepted GPU. Two defaults were measured on family 10 and apply from family 10 up (`tuned` in `qd_gpu_support`):
+The engine runs the same shader library on every accepted GPU. Three defaults were measured on family 10 and apply from family 10 up (`tuned` in `qd_gpu_support`):
 
 | Default | Family 10 and up | Families 7–9 |
 | --- | --- | --- |
 | Qwen4 default context with NVFP4 KV | 131,072 positions where `tune_context` allows | 65,536 positions |
 | [Qwen3.5 prefill](server-api.md#qwen35-prefill-route) | Matrix-unit kernels | Row kernels |
+| [Qwen4 checks of 7 or 8 drafted tokens](qwen4.md#checking-seven-or-eight-tokens) | Matrix-unit kernels | Row kernels |
 
-All can be set explicitly on any chip (`--capacity`, `--chunk`, the other [tuning overrides](tuning.md) and `QUENCH_QWEN35_PREFILL`). The planner follows the same rule, so `quench check` and the server agree on the default capacity.
+All can be set explicitly on any chip (`--capacity`, `--chunk`, the other [tuning overrides](tuning.md), `QUENCH_QWEN35_PREFILL` and `QUENCH_QWEN4_VERIFY`). The planner follows the same rule, so `quench check` and the server agree on the default capacity.
 
 [Kernel calibration](tuning.md) runs on every accepted GPU. It times 16 Qwen4 kernels, none with tensor operations, and picks one only when its output is byte for byte the built-in kernel's on that GPU and it is over 3% faster there. So the choice comes from the Mac itself, not from the chip's name.
 
 ## What is unverified on other chips
 
-- **Any run at all.** No token has been produced on families 7–9 or 11. Apple's offline compiler does turn the 511 kernels without tensor operations into machine code for M1, M2, M3 and M4 (`make older-gpu-test`). It cannot translate the other 93 for any GPU, the M5 included.
-- **Tensor operations.** 93 of the 604 kernels, in 18 of the 32 stage shaders (`STAGE_AIR`), reach Metal Performance Primitives `matmul2d`. Apple's tables list tensors and machine-learning encoding from family 7, and the operation is resolved by the OS for the GPU at pipeline build time. Chips before the M5 run it without matrix units, more slowly ([which kernels, and the cost](#kernels-with-tensor-operations)).
+- **Any run at all.** No token has been produced on families 7–9 or 11. Apple's offline compiler does turn the 542 kernels without tensor operations into machine code for M1, M2, M3 and M4 (`make older-gpu-test`). It cannot translate the other 96 for any GPU, the M5 included.
+- **Tensor operations.** 96 of the 638 kernels, in 19 of the 34 stage shaders (`STAGE_AIR`), reach Metal Performance Primitives `matmul2d`. Apple's tables list tensors and machine-learning encoding from family 7, and the operation is resolved by the OS for the GPU at pipeline build time. Chips before the M5 run it without matrix units, more slowly ([which kernels, and the cost](#kernels-with-tensor-operations)).
 - **Thread groups.** Some Qwen4, NemoChonk, Nemotron-H and Gemma 4 kernels are dispatched with 512 or 1,024 threads in a group, and an M1 or M2 allows fewer when a kernel needs many registers. On December 22, 2026 the offline compiler's register counts put all 29 of them within the limit there. If one did not fit, the engine would stop with the kernel's name and both numbers.
 - **Token parity.** The layout of a cooperative tensor and the accumulation order inside `matmul2d` are the implementation's. Outputs on another family can differ in the last bits, and a greedy token can flip. Parity claims in the other documents are for the M5 Max.
 - **Speed and thermals.** Chunk sizes, row limits, fusion choices and thread-group shapes were chosen on the M5 Max.
@@ -80,14 +81,14 @@ All can be set explicitly on any chip (`--capacity`, `--chunk`, the other [tunin
 
 ### Kernels with tensor operations
 
-An M5 or M6 GPU runs `matmul2d` on matrix units. An M1 to M4 has none, so its shader cores do the work. `python tools/older_gpu_kernels.py --list` names the 93 kernels that use it. The engine can run 82 of them, 20 only with MLX files for Muse Glimmer:
+An M5 or M6 GPU runs `matmul2d` on matrix units. An M1 to M4 has none, so its shader cores do the work. `python tools/older_gpu_kernels.py --list` names the 96 kernels that use it. The engine can run 85 of them, 20 only with MLX files for Muse Glimmer:
 
 | Model | Shaders | When they run | Kernels without them |
 | --- | --- | --- | --- |
 | Qwen3.5, Qwen3.8 | `staged`, `qwen35_prefill` | Prompts, with the matrix-unit kernels | [Row kernels](server-api.md#qwen35-prefill-route), the default below family 10 |
 | ACE-Music | `stages`, `audio_dsp` | Optional fast projections and convolutions | The default ones |
 | Nemotron Decision | `decision` | Every question on the GPU | [The CPU engine](decision.md) |
-| Qwen4 | `staged`, `stages`, `packed`, `ple`, `dense_attention`, `sparse`, `vocabulary` | Prompts | Up to 4 rows at a time |
+| Qwen4 | `staged`, `stages`, `packed`, `ple`, `dense_attention`, `sparse`, `vocabulary`, `qwen4_tile` | Prompts, and on M5 and later checking 7 or 8 tokens at once | Up to 4 rows at a time |
 | Nemotron-H | `staged`, `kv_attention` | Prompts | Up to 8 rows at a time |
 | Inkling-2 | `staged`, `kv_attention`, `inkling2`, `quant_decode` | Prompts, and the vocabulary projection of every token | Up to 8 rows at a time, none for the vocabulary |
 | NemoChonk | `staged`, `nemochonk_moe` | Prompts | None |

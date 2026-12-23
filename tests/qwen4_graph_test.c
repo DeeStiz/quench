@@ -538,6 +538,30 @@ static void score_bands(int fast, int quant) {
   close_model();
 }
 
+// Seven rows are the first to take the matrix units, and only when asked to.
+static uint32_t matrix_ops(uint32_t rows) {
+  uint32_t count, found = 0;
+  if (qd_build_verify_rows(model, 1028, 0, rows, ops, TEST_MAX_OPS, &count))
+    die("matrix verify");
+  for (uint32_t i = 0; i < count; ++i)
+    found += !strncmp(ops[i].kernel, "qt_", 3) ||
+             !strncmp(ops[i].kernel, "affine_short_nax_fast", 21);
+  return found;
+}
+
+static void matrix_route(const spec *s) {
+  open_capacity(s, CAPACITY, 1, 0);
+  uint32_t off = matrix_ops(7);
+  qd_model_matrix_verify(model, 1);
+  uint32_t narrow = matrix_ops(6), wide = matrix_ops(7), widest = matrix_ops(8);
+  if (off || narrow || wide < 6 * s->layers || widest != wide) {
+    fprintf(stderr, "matrix verification: %u ops off, %u at six rows, %u at seven, %u at eight\n",
+            off, narrow, wide, widest);
+    exit(1);
+  }
+  close_model();
+}
+
 int main(int argc, char **argv) {
   score_bands(1, 0);
   score_bands(1, 1);
@@ -556,6 +580,9 @@ int main(int argc, char **argv) {
     }
   }
   architecture = architectures[0];
+
+  spec wide = make(40, "LLLA", 0, 1, 0);
+  matrix_route(&wide);
 
   // Layer counts. Each added LLLA group adds the same ops and bindings and no
   // scratch: nothing in the builder is sized for 40.

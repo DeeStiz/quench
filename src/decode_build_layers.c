@@ -218,6 +218,21 @@ static const char *wide_verify(const affine *a, uint32_t rows) {
   return names[a->bits == 8][rows];
 }
 
+// Whether a verification of these rows runs on the matrix units. They compute
+// up to 16 rows at once, which pays from seven. Scores then round differently
+// from a single row's (qd_model_matrix_verify).
+static int matrix_rows(const qd_model *m, uint32_t rows) {
+  return m->matrix_verify && m->fast_decode && m->verify_rows && rows >= 7;
+}
+
+static const char *matrix_projection(const qd_model *m, const affine *a,
+                                     uint32_t rows) {
+  if (!matrix_rows(m, rows) || a->n % 32 || a->k < 1024 || a->k % 512 ||
+      a->group != 64 || (a->bits != 4 && a->bits != 8))
+    return NULL;
+  return a->bits == 8 ? "affine_short_nax_fast_q8" : "affine_short_nax_fast_q4";
+}
+
 uint32_t qd_db_linear_rows(qd_model *m, uint32_t x, const affine *a,
                             int window, uint32_t rows) {
   return qd_db_linear_rows_nax(m, x, a, window, rows, 1);
@@ -248,6 +263,12 @@ uint32_t qd_db_linear_rows_nax(qd_model *m, uint32_t x, const affine *a,
   int choice = qd_plan.active && a->bits == 8 && shape >= 0 && rows <= 4
                    ? qd_plan.projection[shape][rows] : 0;
   if (rows > 1 && m->verify_rows) {
+    const char *matrix = nax ? matrix_projection(m, a, rows) : NULL;
+    if (matrix) {
+      OP(m, matrix, B(x, a->w, a->s, a->b, y),
+         P(k, n, a->bits, a->group, rows), n / 32, 1, 1, 256);
+      return y;
+    }
     const char *wide = m->fast_decode ? wide_verify(a, rows) : NULL;
     if (wide) {
       OP(m, wide, B(x, a->w, a->s, a->b, y), P(k, n, a->bits, a->group),
@@ -523,14 +544,24 @@ hyper_out qd_db_hyper_rows(qd_model *m, const hyper *h, uint32_t x,
         [7] = "hc_window_up8_mix_fast_r7", [8] = "hc_window_up8_mix_fast_r8"};
     const affine *inj = h->has_inject ? &h->inject : down;
     uint32_t injection = h->has_inject ? (injection_to ? injection_to : qd_db_alloc(m, rows * 4 * 2)) : active;
-    OP(m, down_inj[rows],
-       B(norm, down->w, down->s, down->b, inj->w, inj->s, inj->b, active, injection),
-       P(down->k, down->n, down->group, inj->group),
-       h->has_inject ? 65 : 64, 1, 1, 512);
+    int matrix = matrix_rows(m, rows);
+    if (matrix)
+      OP(m, "qt_hc_down",
+         B(norm, down->w, down->s, down->b, inj->w, inj->s, inj->b, active, injection),
+         P(rows, down->group, inj->group), h->has_inject ? 9 : 8, 1, 1, 256);
+    else
+      OP(m, down_inj[rows],
+         B(norm, down->w, down->s, down->b, inj->w, inj->s, inj->b, active, injection),
+         P(down->k, down->n, down->group, inj->group),
+         h->has_inject ? 65 : 64, 1, 1, 512);
     uint32_t mixed = mixed_to ? mixed_to : qd_db_alloc(m, PADDED * HIDDEN * 2);
     uint32_t up_cols = rows <= 4 ? 2 : 1;
-    OP(m, up_fast[rows], B(active, up->w, up->s, up->b, norm, mixed),
-       P(up->k, up->n, up->group), HIDDEN / up_cols, 1, 1, 128);
+    if (matrix)
+      OP(m, "qt_hc_up", B(active, up->w, up->s, up->b, norm, mixed),
+         P(rows, up->group), HIDDEN / 32, 1, 1, 128);
+    else
+      OP(m, up_fast[rows], B(active, up->w, up->s, up->b, norm, mixed),
+         P(up->k, up->n, up->group), HIDDEN / up_cols, 1, 1, 128);
     out.mixed = mixed;
     out.residual = x;
     if (h->has_inject)
@@ -1272,8 +1303,12 @@ void qd_db_moe_block(qd_model *m, const moe *e, uint32_t x, uint32_t out,
     // Interval 2: route_rows + shared expert down (shared down hides route_rows latency!).
     uint32_t ids = qd_db_alloc(m, rows * 8 * 4), probs = qd_db_alloc(m, rows * 8 * 2);
     OP(m, "route_rows", B(logits, ids, probs), P(1), rows, 1, 1, 32);
-    OP(m, sh_down[rows], B(sh_hidden, d[3], d[4], d[5], gate, sh_out),
-       NONE, HIDDEN / 4, 1, 1, 64);
+    if (matrix_rows(m, rows))
+      OP(m, "qt_shared_down", B(sh_hidden, d[3], d[4], d[5], gate, sh_out),
+         P(rows), HIDDEN / 32, 1, 1, 128);
+    else
+      OP(m, sh_down[rows], B(sh_hidden, d[3], d[4], d[5], gate, sh_out),
+         NONE, HIDDEN / 4, 1, 1, 64);
     // Interval 3: pure Q4 routed GLU (fused gate+up sharing x loads).
     uint32_t hidden = qd_db_alloc(m, rows * 8 * 512 * 2);
     OP(m, "moe_routed_glu",
@@ -1322,8 +1357,12 @@ static uint32_t ple_project(qd_model *m, uint32_t x, const affine *a,
     return y;
   }
   uint32_t y = qd_db_alloc(m, (uint64_t)rows * a->n * 2);
+  const char *matrix = matrix_projection(m, a, rows);
   const char *wide = m->fast_decode && m->verify_rows ? wide_verify(a, rows) : NULL;
-  if (wide)
+  if (matrix)
+    OP(m, matrix, B(x, a->w, a->s, a->b, y), P(HIDDEN, a->n, a->bits, a->group, rows),
+       a->n / 32, 1, 1, 256);
+  else if (wide)
     OP(m, wide, B(x, a->w, a->s, a->b, y), P(HIDDEN, a->n, 8, 64),
        a->n / 4, 1, 1, 128);
   else if (m->fast_decode && !m->verify_rows && rows >= 5 && a->n % 32 == 0)
@@ -1624,6 +1663,10 @@ void qd_model_fast_decode(qd_model *m, int on) {
 }
 
 int qd_model_has_trellis(const qd_model *m) { return m->trellis; }
+
+void qd_model_matrix_verify(qd_model *m, int on) {
+  m->matrix_verify = on;
+}
 
 int qd_model_has_fast_decode(const qd_model *m) {
   return m->fast_decode;
