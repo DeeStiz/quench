@@ -27,6 +27,7 @@ Every family has chat, tools, sampling, prefix reuse and parking.
 | [Muse Glimmer 1.5](muse-glimmer.md) | `muse_glimmer`, `muse_glimmer_text` | text | DFlash2 (2–16 rows) | BF16 | repetition penalty, [8-bit prompts](int8-prefill.md) |
 | [LFM3](lfm3.md) | `lfm3_vl` | text, images | DFlash2 (2–16 rows), copied drafts | BF16 | repetition penalty |
 | [Qwen3](runtime.md#shared-decoder) | `qwen3` | text | copied drafts | BF16 | repetition penalty |
+| [Llama 3](runtime.md#shared-decoder) | `llama` | text | copied drafts | BF16 | repetition penalty |
 
 <!-- end families -->
 

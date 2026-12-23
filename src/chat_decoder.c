@@ -27,7 +27,7 @@ static void add_stop(decoder_chat *c, int64_t id, uint32_t vocab) {
 
 static void read_stops(decoder_chat *c, const qt_tokenizer *t) {
   static const char *const files[] = {"generation_config.json", "config.json"};
-  static const char *const names[] = {"<|im_end|>", "<|endoftext|>"};
+  static const char *const names[] = {"<|im_end|>", "<|endoftext|>", "<|eot_id|>"};
   for (size_t f = 0; f < sizeof files / sizeof *files; ++f) {
     char path[4096];
     int n = snprintf(path, sizeof path, "%s/%s", qt_directory(t), files[f]);
@@ -198,6 +198,100 @@ static int read_call(qc_parser *p) {
   json_decref(call);
   return status ? -1 : 0;
 }
+
+// ---- Llama ------------------------------------------------------------------
+// A Llama 3 call is a reply of nothing but JSON, {"name": ..., "parameters":
+// {...}}, several with ; between them, and maybe <|python_tag|> in front. So a
+// reply to a request with tools is held back while it may be one.
+
+static void llama_parser_init(qc_parser *p, const qt_tokenizer *t, int in_reasoning) {
+  parser_init(p, t, in_reasoning);
+  p->call_open = qc_special_id(t, "<|python_tag|>");
+  p->call_close = UINT32_MAX;
+}
+
+static int llama_parser_push(qc_parser *p, uint32_t id) {
+  if (is_stop(p, id))
+    return 1;
+  bool tools = json_array_size(p->tools) > 0;
+  if (id == p->call_open) {
+    if (tools && p->state == QC_CONTENT) {
+      qc_parser_flush(p, 1);
+      p->state = QC_CALL;
+    }
+    return 0;
+  }
+  if (tools && p->state == QC_CONTENT && !p->content_started) {
+    size_t len, i = 0;
+    const uint8_t *bytes = qt_bytes(p->t, id, &len);
+    while (bytes && i < len && strchr(" \t\r\n", bytes[i]))
+      ++i;
+    p->content_started = bytes && i < len;
+    if (p->content_started && bytes[i] == '{')
+      p->state = QC_CALL;
+  }
+  return parser_push(p, id);
+}
+
+// Every object must be a call: any other JSON is the reply's text.
+static int llama_calls(qc_parser *p, bool emit) {
+  const char *text = p->call.data ? p->call.data : "";
+  size_t at = 0, count = 0;
+  int status = 0;
+  while (!status) {
+    while (at < p->call.len && strchr(count ? " \t\r\n;" : " \t\r\n", text[at]))
+      ++at;
+    if (at == p->call.len)
+      break;
+    json_error_t end;
+    json_t *call = json_loadb(text + at, p->call.len - at, JSON_DISABLE_EOF_CHECK, &end);
+    const char *name = json_string_value(json_object_get(call, "name"));
+    const json_t *arguments = json_object_get(call, "parameters");
+    arguments = arguments ? arguments : json_object_get(call, "arguments");
+    qc_buf out = {0};
+    status = !name || !*name || !json_is_object(arguments) || qc_dumps(arguments, &out);
+    if (!status && emit) {
+      if (p->sink.tool_call)
+        p->sink.tool_call(p->sink.context, name, out.data);
+      ++p->calls;
+    }
+    at += call ? (size_t)end.position : 0;
+    ++count;
+    qc_buf_free(&out);
+    json_decref(call);
+  }
+  return status || !count ? -1 : 0;
+}
+
+static int llama_read_call(qc_parser *p) {
+  return llama_calls(p, false) ? -1 : llama_calls(p, true);
+}
+
+static void llama_parser_finish(qc_parser *p) {
+  if (p->state != QC_CALL)
+    return;
+  if (!qc_read_call(p)) {
+    p->state = QC_AFTER_CALL;
+    return;
+  }
+  qc_buf_free(&p->held);
+  p->held = p->call;
+  p->call = (qc_buf){0};
+  p->state = QC_CONTENT;
+}
+
+const qc_chat_ops qc_llama_chat_ops = {
+    .format = QD_ARCH_LLAMA,
+    .prepare = prepare,
+    .effort = effort_of,
+    .stop_ids = stop_ids,
+    .reasoning_close_id = reasoning_close_id,
+    .render = render,
+    .parser_init = llama_parser_init,
+    .parser_push = llama_parser_push,
+    .read_call = llama_read_call,
+    .parser_finish = llama_parser_finish,
+};
 
 const qc_chat_ops qc_qwen3_chat_ops = {
     .format = QD_ARCH_QWEN3,

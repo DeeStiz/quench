@@ -9,10 +9,23 @@
 
 static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory_plan *p,
                    char *error, size_t size) {
+  qd_decoder_config c;
+  if (qd_decoder_config_load(s->directory, &c, error, size) ||
+      qd_decoder_check_tensors(&c, s->checkpoint, error, size))
+    return -1;
   qd_bind_bytes b;
-  if (o->dflash_dir || qd_plan_bind_checkpoint(s->checkpoint, QD_BACKBONE, 0, &b)) {
+  if (o->dflash_dir || qd_plan_bind_checkpoint(s->checkpoint, QD_BACKBONE, c.copied, &b)) {
     snprintf(error, size, o->dflash_dir ? "this model takes no draft model" : "out of memory");
     return -1;
+  }
+  // F16 norms are bound as they are and converted into BF16 buffers.
+  for (uint32_t i = 0; i < qd_checkpoint_count(s->checkpoint); ++i) {
+    const qd_tensor *t = qd_checkpoint_tensor(s->checkpoint, i);
+    if (t->dtype != QD_TYPE_F16 || t->rank != 1)
+      continue;
+    b.copies += qd_pg(t->rows * 2u);
+    b.total += qd_pg(t->rows * 2u);
+    ++b.buffers;
   }
   p->weights = b.total;
   p->weight_copies = b.copies;
