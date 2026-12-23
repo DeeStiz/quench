@@ -361,7 +361,7 @@ def main():
             write_tokenizer(Path(folder), family)
             failures += check(family, Path(folder), cli, chat_cli, 25, 400)
     for model in models:
-        failures += check(Path(model).name, Path(model), cli, chat_cli, 6, 60)
+        failures += check(Path(model).name, Path(model), cli, chat_cli, 12, 60)
     print(f"chat_grammar_test.py: {failures} failures")
     return failures != 0
 
