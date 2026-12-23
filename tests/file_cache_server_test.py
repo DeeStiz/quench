@@ -50,9 +50,11 @@ def main(quench, server, first, *models):
 
         thread = threading.Thread(target=watch)
         thread.start()
-        took = ask(server, Path(model).name)
-        done.set()
-        thread.join()
+        try:
+            took = ask(server, Path(model).name)
+        finally:
+            done.set()
+            thread.join()
         grew = max(seen) - before
         ok = grew <= copied / 4
         failed += not ok
