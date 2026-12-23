@@ -179,7 +179,7 @@ def quench(model, saved, build, out):
     for name, extra in (("plain", {}), ("copies", COPIES)):
         outs = session(build / "stream_cli", options | {"chunk": CHUNKS[0]} | extra,
                        [{"ids": ids, "max_tokens": len(made)} for _, ids, made in todo])
-        result |= {f"{name}{i}": np.array(ids) for i, ids in enumerate(outs)}
+        result |= {f"{name}{i}": np.array(reply["out"]) for i, reply in enumerate(outs)}
     np.savez(out, **result)
 
 

@@ -76,7 +76,7 @@ def native():
     proc = sp.run(["build/stream_cli"], input="".join(json.dumps(c) + "\n" for c in commands),
                   text=True, stdout=sp.PIPE, timeout=180, check=True)
     results = [json.loads(line) for line in proc.stdout.splitlines()]
-    assert len(results) == len(commands) and results[:2] == [{"opened": False}, {"opened": True}], results[:2]
+    assert len(results) == len(commands) and [r["opened"] for r in results[:2]] == [False, True], results[:2]
     rows, predictions = [], []
     for i, ids in enumerate(cases):
         first, full = results[2+i*2:4+i*2]

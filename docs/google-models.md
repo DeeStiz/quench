@@ -62,6 +62,8 @@ Quench runs MLX conversions of the three sizes with 4, 5, 6 or 8-bit codes in gr
 
 These figures come from the published settings and tensor headers. Of 85 public MLX files of these sizes checked that way on December 22, 2026, 63 load. They make up 96% of the downloads. Images work with 52 of them, and the other 11 are text-only conversions without image weights. Quench refuses the remaining 22, and names the first matrix it cannot read, its format and the formats it supports. They use MXFP4, MXFP8, NVFP4 or 3-bit codes, groups of 32, F16 or F32 scales, or other tensor names. The MTP head in oQ files (`language_model.mtp.*`) is not loaded.
 
+Tested with copies of the 12B and 26B-A4B that hold the 4-bit weights in the wider formats, not with the published files above. Over four prompts Quench was on average about as close to an FP32 reference as mlx-lm was, and three checks [missed their limits](experiments.md#december-22-2026-mlx-files-with-other-widths-for-gemma-4). The 12B decoded at 40 tokens/s with 5-bit weights and 31 with 8-bit ones, and copied drafts reached 113.
+
 ## Media inputs
 
 Check for `image_input`, `audio_input` and `video_input` under `quench.capabilities`. The server checks the projection tensors at registration. Send up to four attachments across the request, each at most 16 MiB decoded. Use inline data in user messages. Remote URLs and filesystem paths are rejected. Replace the ellipses below with base64 data without line breaks.
