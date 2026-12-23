@@ -138,8 +138,12 @@ static int run(qd_op *op, const int *ids) {
     assert(ids[i] >= 0);
     bound[i] = (uint32_t)ids[i];
   }
-  return stage_op(op->kernel, bound, op->count, op->params, op->groups[0], op->groups[1],
-                  op->groups[2], op->width);
+  // As the engine does: only arguments the kernel reads may be file mappings.
+  const qd_signature *sig = qd_lookup(op->kernel);
+  assert(sig && sig->count == op->count);
+  return stage_op_with_read_mask(op->kernel, bound, op->count, op->params, op->groups[0],
+                                 op->groups[1], op->groups[2], op->width,
+                                 ((1u << op->count) - 1u) & ~sig->writes);
 }
 
 // A matrix of random codes in a file, bound from 8 bytes past an aligned

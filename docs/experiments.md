@@ -278,7 +278,7 @@ At the first rejected proposal, the target's ID was the draft's second choice 33
 
 ## December 22, 2026: 8-bit prompt inputs for Muse Glimmer
 
-[8-bit prompts](int8-prefill.md) round the inputs of the attention and feedforward projections while a prompt is read. Kernel times are medians of seven to nine alternating rounds at 2,048 rows on the 48 GiB M5 Max, for the 6,656 → 19,968 and 19,968 → 6,656 matrices. Two sessions are quoted, and the BF16 kernels took 10.7 and 13.3 ms in the first, 9.3 and 9.8 ms in the second. Compare only times from the same session. Accuracy is against FP32 on the CPU over 512 positions of a document, where BF16 has a mean KL of 0.0002.
+[8-bit prompts](int8-prefill.md) round the inputs of the attention and feedforward projections while a prompt is read. Kernel times are medians of seven to nine alternating rounds at 2,048 rows on the 48 GiB M5 Max, for the 6,656 → 19,968 and 19,968 → 6,656 matrices. Two sessions are quoted, and the BF16 kernels took 10.7 and 13.3 ms in the first, 9.3 and 9.8 ms in the second. Compare only times from the same session. Accuracy is against FP32 on the CPU over 512 positions of a document, where BF16 has a mean KL of 0.0002. **Shipped as an option, off by default.** In the engine it cut the time to the first token of an 8,192-token prompt from 12.96 to 8.74 s, and replies to four long prompts scored 0.45% worse ([speed and quality](int8-prefill.md#quality)).
 
 | Idea | Result | Decision |
 | --- | --- | --- |
