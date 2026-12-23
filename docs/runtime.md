@@ -55,22 +55,24 @@ Plain language models run on one engine. It reads the model's sizes and settings
 | Family | `model_type` and class | Checkpoints |
 | --- | --- | --- |
 | Qwen3 | `qwen3`, `Qwen3ForCausalLM` | [`mlx-community/Qwen3-0.6B-4bit`](https://huggingface.co/mlx-community/Qwen3-0.6B-4bit), [compared with FP32](experiments.md#december-22-2026-qwen3-on-the-shared-decoder). Other dense Qwen3 sizes use the same code but have not been run |
+| Llama 3 | `llama`, `LlamaForCausalLM` | [`mlx-community/Llama-3.2-1B-Instruct-4bit`](https://huggingface.co/mlx-community/Llama-3.2-1B-Instruct-4bit), [compared with FP32](experiments.md#december-23-2026-llama-on-the-shared-decoder). Llama 3.1 8B uses the same code but has only been checked for prompts and memory |
 
 A DFlash2 or DSpark draft model also declares `model_type: qwen3`. It has another class, and Quench refuses it as a chat model.
 
-- **Attention.** Shared key and value heads of 128 values each, with or without an RMS norm on each query and key head. The cache is BF16 and covers the whole context.
-- **Positions.** Rotary embeddings in their plain form, with Llama 3's scaling, or with YaRN. The two scaled forms have only been tested on configs. The CPU works out a table of frequencies once.
-- **Weights.** BF16, or MLX affine with 4, 5, 6 or 8-bit codes in groups of 64. Each matrix may have its own width. Quantized weights are read where they are in the file, at any byte offset.
-- **Decoding.** Where every matrix is BF16, or 4 or 8-bit with BF16 scales, a step runs on [Qwen3.5's decode kernels](server-api.md#qwen35-decode-kernels), which do the norms and the residual inside the projections. Other files, and those whose tensors start at offsets not divisible by 8, take one kernel per operation. Copied drafts are checked in blocks of at most eight rows.
+- **Attention.** Shared key and value heads of 64 or 128 values each, with or without an RMS norm on each query and key head. The cache is BF16 and covers the whole context.
+- **Positions.** Rotary embeddings in their plain form, with Llama 3's scaling, or with YaRN. YaRN has only been tested on configs. The CPU works out a table of frequencies once.
+- **Weights.** BF16, or MLX affine with 4, 5, 6 or 8-bit codes in groups of 64. Each matrix may have its own width. Scales, biases and norms are BF16 or F16. Norms in F16 are converted to BF16 when the model opens, which loses nothing if the original model had them in BF16, as Llama's did.
+- **Decoding.** Where every matrix is BF16, or 4 or 8-bit with scales of one type, a step runs on [Qwen3.5's decode kernels](server-api.md#qwen35-decode-kernels), which do the norms and the residual inside the projections. They need aligned weights. In a file whose tensors start at offsets not divisible by 8, as both Llama files below do, the weights are copied into aligned memory when the model opens. Other files take one kernel per operation and are read where they are, at any byte offset. Copied drafts are checked in blocks of at most eight rows.
 - **Everything else is refused.** A setting that would change the output, a missing tensor or one that isn't used stops the model from opening, with its name in the message.
-- **Chat.** The prompt comes from the checkpoint's own chat template. A template that uses something Quench can't run is refused when the model opens. Tools need a template that takes them. Thinking is on or off: every `reasoning_effort` other than `none` and `off` turns it on.
+- **Chat.** The prompt comes from the checkpoint's own chat template. A template that uses something Quench can't run is refused when the model opens. Tools need a template that takes them. For a model that thinks, every `reasoning_effort` other than `none` and `off` turns it on. Llama writes a tool call as bare JSON, so with tools given, a reply that starts with `{` is held back until it ends, and is sent as text unless all of it is calls.
 
 | File | What it does |
 | --- | --- |
 | `src/decoder_config.{h,c}` | Reads the config and checks every tensor |
 | `src/decoder_graph.{h,c}` | Records the operations of a step without Metal, so the memory planner runs the same code |
 | `src/decoder.c` | Prompt chunks, decoding, copied drafts, reused and parked conversations, preemption |
-| `src/decoder.metal` | Head norm with rotary embedding, and the residual norm. Attention comes from Muse Glimmer's kernels and the projections from `src/affine_format.h` |
+| `src/decoder.metal` | Head norm with rotary embedding, and the residual norm. The projections come from `src/affine_format.h` |
+| `src/decoder_attention.metal` | Attention for heads of 64 values. Heads of 128 use Muse Glimmer's kernels |
 | `src/plan_decoder.c` | Memory plan |
 | `src/chat_decoder.c` | Chat: prompt, stop IDs, thinking and JSON tool calls |
 
@@ -160,7 +162,7 @@ Standalone CLIs & apps (reuse tokenizer + checkpoint + stage_session):
 | Gemma 4 | [`mk/gemma4.mk`](../mk/gemma4.mk) | [`src/gemma4_config.c`](../src/gemma4_config.c) | [`src/gemma4_park.c`](../src/gemma4_park.c) | [`src/gemma4.c`](../src/gemma4.c), `gemma4_moe.c`, `gemma4_vit.c` | [`src/chat_gemma4.c`](../src/chat_gemma4.c) |
 | Muse Glimmer 1.5 | [`mk/muse_glimmer.mk`](../mk/muse_glimmer.mk) | [`src/muse_glimmer_config.c`](../src/muse_glimmer_config.c) | [`src/muse_glimmer_park.c`](../src/muse_glimmer_park.c) | [`src/muse_glimmer.c`](../src/muse_glimmer.c), `muse_glimmer_graph.c`, `muse_glimmer_draft.c`, `muse_glimmer.metal` | [`src/chat_muse_glimmer.c`](../src/chat_muse_glimmer.c) |
 | LFM3 | [`mk/lfm3.mk`](../mk/lfm3.mk) | [`src/lfm3_config.c`](../src/lfm3_config.c) | Qwen3.5's store ([`src/qwen35_park.c`](../src/qwen35_park.c)) | [`src/lfm3.c`](../src/lfm3.c), `lfm3_graph.c`, `lfm3_draft.c`, `lfm3_vision.c`, `lfm3.metal` | [`src/chat_lfm3.c`](../src/chat_lfm3.c) |
-| Shared decoder (Qwen3) | [`mk/decoder.mk`](../mk/decoder.mk) | [`src/decoder_config.c`](../src/decoder_config.c) | Qwen3.5's store ([`src/qwen35_park.c`](../src/qwen35_park.c)) | [`src/decoder.c`](../src/decoder.c), `decoder_graph.c`, `decoder.metal` | [`src/chat_decoder.c`](../src/chat_decoder.c) |
+| Shared decoder (Qwen3, Llama 3) | [`mk/decoder.mk`](../mk/decoder.mk) | [`src/decoder_config.c`](../src/decoder_config.c) | Qwen3.5's store ([`src/qwen35_park.c`](../src/qwen35_park.c)) | [`src/decoder.c`](../src/decoder.c), `decoder_graph.c`, `decoder.metal` | [`src/chat_decoder.c`](../src/chat_decoder.c) |
 
 Qwen4's rolling state and Inkling-2's and Gemma 4's KV parking go through the shared [`src/park_copy.c`](../src/park_copy.c) (`mk/park_copy.mk`). A batch of up to about 8 MiB copies serially; larger batches split into 1 MiB chunks across threads with `dispatch_apply` (serially on other platforms). The copied bytes are identical either way. On the M5 Max, with load average 9–15 from other work, one thread copied about 65 GB/s and the split copy about 160–185 GB/s at 64–256 MiB (`make park-copy-benchmark`). `make park-copy-test` checks that chunk boundaries inside spans copy exactly. Qwen4's page transfer (`q4_cache_transfer`) keeps its own per-part `dispatch_apply`, because it also compares pages.
 
