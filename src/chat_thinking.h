@@ -23,6 +23,10 @@ typedef enum {
 qc_thinking_kind qc_thinking_kind_of(const qc_thinking *k);
 // "never", "always", "switch" or "levels".
 const char *qc_thinking_name(const qc_thinking *k);
+// Quench's own object, the same four fields for every chat model: kind (the
+// name above), efforts (highest first), default (an effort, or null without a
+// choice) and can_disable.
+json_t *qc_thinking_quench(const qc_thinking *k);
 // OpenRouter's "reasoning" object: mandatory, default_enabled,
 // supported_efforts (highest first) and default_effort. NULL for a model that
 // never thinks. A switch has two efforts, high and none.

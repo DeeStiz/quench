@@ -117,19 +117,35 @@ static const char *name_of(const qc_thinking *k, int level) {
   return level == QC_EFFORT_XHIGH && k->top ? k->top : k_names[level].name;
 }
 
-json_t *qc_thinking_json(const qc_thinking *k) {
+static bool has_choice(const qc_thinking *k) {
   qc_thinking_kind kind = qc_thinking_kind_of(k);
-  if (kind == QC_THINKS_NEVER)
-    return NULL;
+  return kind == QC_THINKS_SWITCH || kind == QC_THINKS_LEVELS;
+}
+
+// The efforts that differ, the highest first; none without a choice.
+static json_t *efforts_of(const qc_thinking *k) {
   json_t *efforts = json_array();
-  // Without a choice the list is empty, not missing: OpenCode makes up low,
-  // medium and high for a model that doesn't say.
-  for (int level = QC_EFFORT_XHIGH; kind != QC_THINKS_ALWAYS && level >= 0; --level)
+  for (int level = QC_EFFORT_XHIGH; has_choice(k) && level >= 0; --level)
     if (k->levels & 1u << level)
       json_array_append_new(efforts, json_string(name_of(k, level)));
+  return efforts;
+}
+
+json_t *qc_thinking_quench(const qc_thinking *k) {
+  return json_pack("{s:s,s:o,s:s?,s:b}", "kind", qc_thinking_name(k), "efforts", efforts_of(k),
+                   "default", has_choice(k) ? name_of(k, k->standard) : NULL, "can_disable",
+                   has_choice(k) && k->levels & OFF);
+}
+
+json_t *qc_thinking_json(const qc_thinking *k) {
+  if (qc_thinking_kind_of(k) == QC_THINKS_NEVER)
+    return NULL;
+  // Without a choice the list is empty, not missing: OpenCode makes up low,
+  // medium and high for a model that doesn't say.
   json_t *out = json_pack("{s:b,s:b,s:o}", "mandatory", !(k->levels & OFF), "default_enabled",
-                          k->standard != QC_EFFORT_OFF, "supported_efforts", efforts);
-  if (out && kind != QC_THINKS_ALWAYS)
+                          k->standard != QC_EFFORT_OFF, "supported_efforts",
+                          efforts_of(k));
+  if (out && has_choice(k))
     json_object_set_new(out, "default_effort", json_string(name_of(k, k->standard)));
   return out;
 }

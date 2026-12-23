@@ -85,7 +85,7 @@ static json_t *describe_model(server *s, const model_slot *m, const qs_model_pla
   if (memory)
     json_object_set_new(meta, "memory", memory);
   if (flags & QD_CAP_CHAT)
-    json_object_set_new(meta, "thinking", json_string(qc_thinking_name(&m->thinking)));
+    json_object_set_new(meta, "thinking", qc_thinking_quench(&m->thinking));
   return json_pack("{s:s,s:s,s:i,s:s,s:i,s:i,s:o*,s:o}", "id", m->name,
                    "object", "model", "created", 0, "owned_by", "quench",
                    "context_length", (int)m->cache.capacity, "max_model_len",

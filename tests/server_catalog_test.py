@@ -97,7 +97,8 @@ def run(base):
                   "supported_efforts": ["high", "none"], "default_effort": "none"}
         assert {"reasoning", "reasoning_effort"} <= set(entry["supported_parameters"]), entry
         assert entry["reasoning"] == found["reasoning"] == switch, (entry, found)
-        assert found["quench"]["thinking"] == "switch", found
+        assert found["quench"]["thinking"] == {"kind": "switch", "efforts": ["high", "none"],
+                                               "default": "none", "can_disable": True}, found
         assert entry["pricing"]["prompt"] == "0"
         stub = server.get("/v1/models/stub")[1]["quench"]
         assert stub["active"] and stub["prefill"] == "bf16", stub
@@ -201,7 +202,8 @@ def thinking(base):
         catalog = {m["id"]: m for m in server.get("/v1/opencode/models")[1]["data"]}
         for family, _, kind, mandatory, efforts, default in THINKING:
             one, other = listed[family], catalog[family]
-            assert one["quench"]["thinking"] == kind, one
+            own = {"kind": kind, "efforts": efforts or [], "default": default, "can_disable": mandatory is False}
+            assert one["quench"]["thinking"] == own, one
             assert server.get(f"/v1/models/{family}")[1].get("reasoning") == one.get("reasoning")
             assert one.get("reasoning") == other.get("reasoning"), (one, other)
             named = {"reasoning", "reasoning_effort"} & set(other["supported_parameters"])

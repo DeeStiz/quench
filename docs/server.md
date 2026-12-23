@@ -319,6 +319,19 @@ The path is relative to the server origin. Replace `unused` with your configured
 
 OpenCode checks for changes every ten minutes and when its configuration changes. To check each side, compare `curl -fsS http://127.0.0.1:8090/v1/opencode/models` with `opencode models | grep '^quench/'`. The first request after a new drop can take longer while Quench checks the files.
 
+What each tool finds out by itself:
+
+| Tool | Detects | You set |
+|---|---|---|
+| OpenCode | Models, context, images, tools and each model's efforts, with the `discovery` entry above | The provider entry. The default effort isn't shown |
+| [Codex](#codex) | Nothing about the model | Model, context, and the effort if you don't want the model's default |
+| [Claude Code](#claude-code) | Nothing. It has no way to learn a local model's efforts or context | Model and address |
+| Hermes, with a custom endpoint | Models and context. It has no way to learn efforts | Address, and `agent.reasoning_effort`. Without it, Hermes sends `medium` |
+| [Xcode](#xcode) | Models | Port |
+| Your own client | All of it, from [`quench.thinking`](server-api.md#thinking-options) and the rest of `/v1/models` | |
+
+Where a tool can't detect the efforts, any it sends still works: the server uses the nearest one the model has. Only turning thinking off is refused, and only by a [model that always thinks](server-api.md#thinking-options).
+
 ### Claude Code
 
 ```bash

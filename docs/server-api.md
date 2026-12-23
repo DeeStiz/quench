@@ -208,7 +208,8 @@ A tool with `defer_loading: true` stays out of the prompt until a `tool_addition
 | Llama 3, Dust | None | | |
 
 - Every listed effort gives a prompt of its own. The options come from one table in [`src/chat_thinking.c`](../src/chat_thinking.c), which also reads each request's effort, and `make thinking-options-test` checks them, and this list, against the prompts.
-- A model that only turns thinking on or off lists `high` and `none`. `quench.thinking` in `/v1/models` tells the two kinds apart: `levels`, `switch`, `always` or `never`.
+- A model that only turns thinking on or off lists `high` and `none`.
+- For your own client, `quench.thinking` in `/v1/models` has the same four fields for every chat model, for example `{"kind": "switch", "efforts": ["high", "none"], "default": "high", "can_disable": true}`. `kind` is `levels`, `switch`, `always` or `never`. `efforts` lists what to send as `reasoning_effort` and is empty when there is nothing to choose, and `default` is then `null`. Show a switch as on and off, and send `high` and `none`.
 - `mandatory` is true for a model that can't stop thinking. `reasoning_effort: "none"` and `enable_thinking: false` then get a 400.
 - A model that always thinks and has nothing to set has an empty `supported_efforts` and no `default_effort`. A model that never thinks has no `reasoning` at all.
 - For Qwen3, DeepSeek and Llama the options come from the checkpoint's own chat template, so another release can differ from the table.
