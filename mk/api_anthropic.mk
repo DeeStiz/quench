@@ -8,6 +8,12 @@ build/api_anthropic_test: $(OBJ)/tests/api_anthropic_test.o $(OBJ)/src/api_anthr
 api-anthropic-test: build/api_anthropic_test
 	build/api_anthropic_test
 
+# Where each chat format puts a system message that isn't the first message.
+.PHONY: late-system-test
+late-system-test: build/chat_cli
+	$(PYTHON) tests/late_system_test.py build/chat_cli
+portable-test: late-system-test
+
 .PHONY: anthropic-http-test
 anthropic-http-test: build/quench-server-stub
 	$(PYTHON) tests/anthropic_http_test.py build/quench-server-stub

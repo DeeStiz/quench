@@ -63,6 +63,13 @@ int qc_render(const qt_tokenizer *t, const json_t *messages,
               const json_t *tools, const qc_options *o, qt_ids *ids,
               qc_buf *text, char *error, size_t error_size);
 
+// Gives every system message after the first message a place this model's
+// format has. One the format can render where it stands stays as it is. Any
+// other joins the user turn before it, as a <system-reminder> block, which is
+// what the Messages API documentation advises for a model that can't take the
+// role there. -1 when out of memory.
+int qc_place_system(const qt_tokenizer *t, json_t *messages);
+
 // Reads generated IDs as they arrive. Reasoning (until </think>) and content
 // are passed on as UTF-8 text, holding back incomplete characters; each
 // complete <tool_call> becomes one call with its arguments as a JSON object,

@@ -319,6 +319,14 @@ The path is relative to the server origin. Replace `unused` with your configured
 
 OpenCode checks for changes every ten minutes and when its configuration changes. To check each side, compare `curl -fsS http://127.0.0.1:8090/v1/opencode/models` with `opencode models | grep '^quench/'`. The first request after a new drop can take longer while Quench checks the files.
 
+### Claude Code
+
+```bash
+ANTHROPIC_BASE_URL=http://127.0.0.1:8090 ANTHROPIC_API_KEY=unused ANTHROPIC_MODEL=MODEL ANTHROPIC_DEFAULT_HAIKU_MODEL=MODEL claude
+```
+
+Replace `MODEL` with a name from `/v1/models`, and `unused` with your key if the server has one. The last variable is the model for small jobs such as titles. Claude Code's own instructions and tools take about 12,000 tokens, so give the server a context of at least 32,768. Its instructions arrive partly as a [system message inside the conversation](server-api.md#system-messages-inside-a-conversation).
+
 ### Xcode
 
 Xcode's coding assistant can chat with a local model. Tested with Xcode 27.3 and Qwen4.

@@ -974,6 +974,10 @@ static void chat_locked(server *s, connection *c, json_t *body,
                   switched == -2 ? "insufficient_memory" : NULL, error);
     return;
   }
+  if (c->anthropic && qc_place_system(s->tokenizer, messages)) {
+    respond_error(c, 500, "server_error", NULL, "out of memory");
+    return;
+  }
   json_t *tools = json_object_get(body, "tools");
   const char *choice = json_string_value(json_object_get(body, "tool_choice"));
   if (choice && !strcmp(choice, "none"))

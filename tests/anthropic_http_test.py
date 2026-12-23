@@ -4,6 +4,7 @@ No model weights and no GPU required.
 """
 import http.client
 import json
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -42,6 +43,93 @@ def parse_sse(raw):
             events.append((cur_event, json.loads(line[6:])))
             cur_event = None
     return events
+
+
+# The shape of Claude Code 2.1's main request: the instructions about its
+# surroundings are a system message after the first user message, a tool is
+# declared but held back, and thinking is adaptive. All text here is made up.
+AGENT = {
+    "model": "stub", "max_tokens": 6, "metadata": {"user_id": "user_1"},
+    "system": [{"type": "text", "text": "You edit code."},
+               {"type": "text", "text": "Be brief.", "cache_control": {"type": "ephemeral"}}],
+    "tools": [
+        {"name": "Read", "description": "Reads a file", "input_schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object",
+            "properties": {"file_path": {"type": "string"}}, "required": ["file_path"],
+            "additionalProperties": False}},
+        {"name": "ToolSearch", "description": "Finds tools", "input_schema": {
+            "type": "object", "properties": {"query": {"type": "string"}}}},
+        {"name": "Held", "description": "Not yet", "defer_loading": True, "input_schema": {
+            "type": "object", "properties": {}}}],
+    "thinking": {"type": "adaptive", "display": "omitted"},
+    "context_management": {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]},
+    "output_config": {"effort": "high"},
+}
+ASK = {"role": "user", "content": [
+    {"type": "text", "text": "<context>made up</context>"},
+    {"type": "text", "text": "Read notes.txt", "cache_control": {"type": "ephemeral"}}]}
+PLACE = "# Environment\nThe folder is /work."
+
+
+def agent_requests():
+    """The first request, and the one after a tool ran. The system message
+    comes back as a string where it was a block before."""
+    blocks = {"role": "system", "content": [
+        {"type": "text", "text": PLACE, "cache_control": {"type": "ephemeral"}}]}
+    history = [
+        {"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "I should look."},
+            {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {"file_path": "notes.txt"}}]},
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "toolu_1", "content": "buy milk",
+             "cache_control": {"type": "ephemeral"}}]}]
+    yield {**AGENT, "messages": [ASK, blocks]}
+    yield {**AGENT, "messages": [ASK, {"role": "system", "content": PLACE}, *history]}
+
+
+def check_agent(binary, tmp):
+    """In its place where the format has one (Muse Glimmer), and in the user's
+    turn where it has none (Qwen3.5)."""
+    kinds = {
+        "muse_glimmer_text": "Read notes.txt<|eot|><|start|>system<|message|>" + PLACE + "<|eot|>",
+        "qwen3_5_text": "Read notes.txt\n\n<system-reminder>\n" + PLACE + "\n</system-reminder><|im_end|>\n",
+    }
+    for kind, turn in kinds.items():
+        model = Path(tmp) / kind
+        model.mkdir()
+        helper.write_model(model, kind)
+        names = {t["id"]: t["content"] for t in json.loads((model / "tokenizer.json").read_text())["added_tokens"]}
+        prompts = Path(tmp) / f"{kind}.prompts"
+        os.environ["QUENCH_STUB_PROMPTS"] = str(prompts)
+        try:
+            with helper.Server(binary, model, token_ms=1) as srv:
+                for stream in (False, True):
+                    for body in agent_requests():
+                        st, raw = post_json(srv.port, "/v1/messages?beta=true", {**body, "stream": stream})
+                        check(f"{kind} agent request stream={stream}", st == 200, f"{st} {raw[:600]}")
+                for name, change in {
+                    "system first": [{"role": "system", "content": "x"}, ASK],
+                    "system before a user turn": [ASK, {"role": "system", "content": "x"}, ASK],
+                    "an unknown tool": [ASK, {"role": "system", "content": [
+                        {"type": "tool_addition", "tool": {"type": "tool_reference", "name": "None"}}]}],
+                }.items():
+                    st, raw = post_json(srv.port, "/v1/messages", {**AGENT, "messages": change})
+                    error = json.loads(raw).get("error", {})
+                    check(f"{kind} refuses {name}", st == 400 and error.get("type") == "invalid_request_error"
+                          and error.get("message"), f"{st} {raw}")
+        finally:
+            del os.environ["QUENCH_STUB_PROMPTS"]
+        texts = []
+        for line in prompts.read_text().splitlines():
+            ids = [int(i) for i in line.split(",")]
+            texts.append(b"".join(names[i].encode() if i >= 256 else bytes([i]) for i in ids).decode())
+        check(f"{kind} four prompts", len(texts) == 4 and texts[:2] == texts[2:], len(texts))
+        first, second = texts[:2]
+        check(f"{kind} the system message keeps its place", turn in first and first.count(PLACE) == 1, first)
+        check(f"{kind} the tools", '"Read"' in first and "ToolSearch" in first and "Held" not in first, first)
+        before = first[:first.index(turn) + len(turn)]
+        check(f"{kind} the next prompt starts the same", second.startswith(before), second)
+        check(f"{kind} the tool's result", "buy milk" in second[len(before):], second)
 
 
 def main():
@@ -137,6 +225,8 @@ def main():
                   and md[0]["delta"]["stop_sequence"] is None
                   and md[0]["usage"]["output_tokens"] == 5,
                   str(md))
+
+        check_agent(binary, tmp)
 
     print(f"anthropic_http_test: {failures} failure(s)")
     return 1 if failures else 0

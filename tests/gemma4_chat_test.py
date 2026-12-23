@@ -49,6 +49,9 @@ messages = [
     [{"role": "developer", "content": "  Français. "}, query],
     [query, {"role": "assistant", "content": "<|channel>thought\nsecret<channel|>4"},
      {"role": "user", "content": " And +1? "}],
+    [{"role": "system", "content": "Brief."}, query, {"role": "system", "content": " Now in French. "}],
+    [query, {"role": "system", "content": [{"type": "text", "text": " Now "}, {"type": "text", "text": "loud."}]},
+     {"role": "assistant", "content": "4!"}, query],
     [{"role": "user", "content": [{"type": "text", "text": " a "},
                                   {"type": "text", "text": " 🐠 "}]}],
 ]
@@ -61,7 +64,8 @@ tools = [dict(type="function", function=dict(name="weather",description="Find we
 call = dict(role="assistant",content="",tool_calls=[dict(id="a",type="function",
             function=dict(name="weather",arguments={"city":"Paris","days":2}))])
 result = dict(role="tool",tool_call_id="a",content="Sunny")
-for history in ([query],[query,call,result],[query,call,result,dict(role="assistant",content="Sunny!"),query]):
+late = dict(role="system",content="Reply in French.")
+for history in ([query],[query,call,result],[query,call,result,late],[query,late,call,result],[query,call,result,dict(role="assistant",content="Sunny!"),query]):
     cases.append(dict(messages=history,tools=tools,enable_thinking=False,add_generation_prompt=True))
 mixed = [dict(type="image", image="still"), dict(type="text", text="Describe"),
          dict(type="audio", audio="speech"), dict(type="video", video="clip")]
@@ -71,7 +75,9 @@ for request, line in zip(cases, invoke("chat_cli", cases), strict=True):
     expected = template.render(**request, bos_token="<bos>")
     result = json.loads(line)
     assert result == dict(text=expected, ids=encode(expected)), (request, expected, result)
-negative = [dict(messages=[query], tools=[{}]), dict(messages=[{"role": "user",
+negative = [dict(messages=[query, {"role": "developer", "content": "x"}]),
+            dict(messages=[query, {"role": "system", "content": [{"type": "image", "image": "x"}]}]),
+            dict(messages=[query], tools=[{}]), dict(messages=[{"role": "user",
             "content": [{"type": "image_url"}]}]), dict(messages=[{"role": "tool", "content": "x"}])]
 negative += [dict(messages=[query], tools=[dict(tools[0], type="custom")]),
              dict(messages=[query, call, dict(role="tool", tool_call_id="unknown", content="x")]),

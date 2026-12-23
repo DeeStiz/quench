@@ -2,6 +2,7 @@
 //   {"messages": [...], "tools": [...], "enable_thinking": null|bool,
 //    "reasoning_effort": null|str, "preserve_thinking": bool}
 //     -> {"ids": [...], "text": "..."} or {"error": "..."}
+//   with "place_system": true, after qc_place_system as /v1/messages does
 //   {"messages": [...], "tools": [...], "template": {more variables}, "now": seconds}
 //     -> the same, rendered with the checkpoint's own chat template
 //   {"parse": [IDs], "tools": [...], "reasoning": bool}
@@ -64,6 +65,9 @@ int main(int argc, char **argv) {
     json_t *tools = json_object_get(r, "tools");
     if (json_is_true(json_object_get(r, "quench_compact_tools")) &&
         qc_compact_tools(tools, qt_format(t)))
+      return 1;
+    if (json_is_true(json_object_get(r, "place_system")) &&
+        qc_place_system(t, json_object_get(r, "messages")))
       return 1;
     if (json_object_get(r, "parse")) {
       parsed p = {.calls = json_array()};

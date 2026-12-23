@@ -6,7 +6,7 @@ Companion to [server.md](server.md) and [server-lanes.md](server-lanes.md).
 
 - [`POST /v1/systemone`](decision.md) returns a single JSON response with named decisions.
 - `POST /v1/chat/completions`, streaming (server-sent events, with `stream_options.include_usage`) or not.
-- `POST /v1/messages` ([`src/api_anthropic.c`](../src/api_anthropic.c)), a thin Anthropic Messages API translator over the same chat queue, renderer and engine path. Accepts `x-api-key` or `Authorization: Bearer` when `--api-key` is set, `system`, `messages` (`text`, base64 `image`, `thinking`, `tool_use`, `tool_result`), `tools`, `tool_choice` (all four types, and `disable_parallel_tool_use`), `output_config.format` and a tool's `strict` ([structured replies](#structured-replies)), `thinking` (`enabled` with optional `budget_tokens`, or `disabled`), `stop_sequences`, `metadata.user_id`, and `stream` (emitting `message_start`, `content_block_*`, `message_delta` and `message_stop`). When a stop string ends a reply, `stop_sequence` names the match in the response or final `message_delta`. Errors return Anthropic `{"type":"error","error":{...}}` JSON.
+- `POST /v1/messages` ([`src/api_anthropic.c`](../src/api_anthropic.c)), a thin Anthropic Messages API translator over the same chat queue, renderer and engine path. Accepts `x-api-key` or `Authorization: Bearer` when `--api-key` is set, `system`, `messages` (`text`, base64 `image`, `thinking`, `tool_use`, `tool_result`, and [system messages](#system-messages-inside-a-conversation)), `tools`, `tool_choice` (all four types, and `disable_parallel_tool_use`), `output_config.format` and a tool's `strict` ([structured replies](#structured-replies)), [`thinking` and `output_config.effort`](#thinking-and-effort-on-v1messages), `stop_sequences`, `metadata.user_id`, and `stream` (emitting `message_start`, `content_block_*`, `message_delta` and `message_stop`). When a stop string ends a reply, `stop_sequence` names the match in the response or final `message_delta`. Errors return Anthropic `{"type":"error","error":{...}}` JSON.
 - `GET /health` reports service health.
 - `GET /v1/quench/queue` reports the [request queue](server.md#request-queue): the running request's age, the requests waiting, and counts since startup.
 - `GET /v1/opencode/models` serves [OpenCode discovery](server.md#pointing-a-client-at-it) with the same API key policy as `/v1/models`.
@@ -158,7 +158,41 @@ Responses carry `reasoning_content` (as oMLX sends it), `content`, `tool_calls` 
 
 For Qwen4, each tool call is sent whole when its closing tag arrives, with arguments typed by the tool's JSON schema as the checkpoint's `qwen4_detector.py` types them: a string parameter stays a string even when it looks like JSON. Text after the first tool call is dropped, as the detector drops it.
 
-### Structured replies
+### System messages inside a conversation
+
+On `/v1/messages`, `messages` can hold `{"role": "system"}` entries, as the [Messages API](https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages) defines them: instructions from the operator that hold from their place on. Claude Code sends one after your first message. Such a message must come right after a `user` message, and be the last message or come before an `assistant` message. Anywhere else gets a 400 that names it. So does content of an unknown type.
+
+Where it goes depends on the model's chat format ([`src/chat_late_system.c`](../src/chat_late_system.c)):
+
+| Model | Place in the prompt |
+|---|---|
+| Qwen4, Inkling-2, Muse Glimmer, Nemotron-H, LFM3, Gemma 4 | A system turn where the message stands |
+| Qwen3, Llama 3 | The same, if the checkpoint's own template allows it. Qwen's and Meta's do |
+| Mistral 5 NemoChonk | A system turn after a user message, and as below after a tool result |
+| Qwen3.5, Qwen3.8 and templates that refuse, drop or move it | At the end of the user turn before it, inside `<system-reminder>` tags |
+
+The last row is what the API documentation advises for models without this role. No text is lost, but the model reads it as part of a user turn, so it has no more authority than the user.
+
+| Field | Effect |
+|---|---|
+| `clear_at: "next_user_message"` | The message counts until a later `user` message follows, including one that holds only tool results |
+| `output_config.effort` | Changes the effort. `content` can be `[]`, and then the message can stand anywhere |
+| `tool_addition`, `tool_removal` blocks | Add or remove a tool that `tools` declares, named by a `tool_reference`. Other kinds of `tool` get a 400 |
+
+A tool with `defer_loading: true` stays out of the prompt until a `tool_addition` block, or a `tool_reference` block in a tool result, names it. Tools are listed at the start of the prompt, so after a change the model reads the whole prompt again.
+
+## Thinking and effort on `/v1/messages`
+
+| Field | Effect |
+|---|---|
+| `thinking.type: "adaptive"` | Thinking is on, and the model decides how long |
+| `thinking.type: "enabled"` | Thinking is on. `budget_tokens` limits it on Qwen4 |
+| `thinking.type: "disabled"` | Thinking is off, and the effort is ignored |
+| `output_config.effort` | `low`, `medium`, `high`, `xhigh` or `max`, used as `reasoning_effort`. A model with fewer levels uses a near one |
+
+Quench returns the full thinking text whatever `thinking.display` says, without a signature. Send it back unchanged: with some models it is part of the next prompt. `context_management` is ignored, so nothing is cleared from the history.
+
+## Structured replies
 
 A request can fix the form of its reply. The server then rules out every token that would break it, in all chat families and with any kind of drafting. Reasoning stays free.
 

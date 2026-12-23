@@ -221,6 +221,7 @@ static int gem_response(qc_buf *b, json_t *calls, json_t *result) {
   }
   return qc_buf_puts(b, "<tool_response|>");
 }
+enum { NOT_SYSTEM, LEADING_SYSTEM, LATER_SYSTEM };
 static int gemma_text(qc_segments *s, qc_buf *out, json_t *value, int model,
                       int system) {
   int parts = json_is_array(value);
@@ -272,7 +273,7 @@ static int gemma_text(qc_segments *s, qc_buf *out, json_t *value, int model,
     }
     qc_strip_copy(p, strlen(p), out, s);
     qc_buf_free(&clean);
-    if (s->failed || (parts && system && qc_buf_puts(out, " ")))
+    if (s->failed || (parts && system == LEADING_SYSTEM && qc_buf_puts(out, " ")))
       return -1;
   }
   return 0;
@@ -299,10 +300,12 @@ static int encode_gemma(qc_segments *s, const json_t *messages,
     const char *role = qc_role_of(m);
     if (!role)
       return qc_seg_bad(s, "missing Gemma 4 role");
-    int system = !i && (!strcmp(role, "system") || !strcmp(role, "developer"));
+    int system = !i && (!strcmp(role, "system") || !strcmp(role, "developer")) ? LEADING_SYSTEM
+                 : i && !strcmp(role, "system")                                ? LATER_SYSTEM
+                                                                               : NOT_SYSTEM;
     int model = !strcmp(role, "assistant");
     if (!system && !model && strcmp(role, "user"))
-      return qc_seg_bad(s, "expected optional leading system or developer, user and "
+      return qc_seg_bad(s, "expected optional leading system or developer, system, user and "
                     "assistant text");
     json_t *calls = json_object_get(m, "tool_calls");
     if ((calls && !json_is_null(calls) && (!model || !json_is_array(calls))) ||
@@ -311,16 +314,18 @@ static int encode_gemma(qc_segments *s, const json_t *messages,
     if (!i && (system || thinking || json_array_size(tools))) {
       if (qc_buf_puts(b, "<|turn>system\n") ||
           (thinking && qc_buf_puts(b, "<|think|>\n")) ||
-          (system && gemma_text(s, b, json_object_get(m, "content"), 0, 1)) ||
+          (system && gemma_text(s, b, json_object_get(m, "content"), 0, LEADING_SYSTEM)) ||
           gem_tools(b, tools) || qc_buf_puts(b, "<turn|>\n"))
         return qc_seg_bad(s, "invalid Gemma system message or function declaration");
       if (system)
         continue;
     }
-    if (!model)
+    if (!model && !system)
       user = 1;
     if ((!(model && previous_model) &&
-         qc_buf_puts(b, model ? "<|turn>model\n" : "<|turn>user\n")))
+         qc_buf_puts(b, model    ? "<|turn>model\n"
+                        : system ? "<|turn>system\n"
+                                 : "<|turn>user\n")))
       return -1;
     pending = json_array_size(calls) > 0;
     json_t *content = json_object_get(m, "content");
@@ -350,7 +355,7 @@ static int encode_gemma(qc_segments *s, const json_t *messages,
     }
     size_t start = b->len;
     if ((!pending || (content && !json_is_null(content))) &&
-        gemma_text(s, b, content, model, 0))
+        gemma_text(s, b, content, model, system))
       return -1;
     if ((!pending || b->len > start) && qc_buf_puts(b, "<turn|>\n"))
       return -1;
