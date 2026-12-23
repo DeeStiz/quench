@@ -3,11 +3,12 @@ and replies as the family's template writes them, which the grammar must take.
 
     python tests/chat_grammar_test.py build/chat_grammar_cli build/chat_cli [MODEL ...]
 
-It makes a small tokenizer for every family except Gemma 4, whose loader takes
-only the real vocabulary, and then checks the MODELs given.
+It makes a small tokenizer for every family (for Gemma 4 a made-up one of the
+real size, which its loader insists on), and then checks the MODELs given.
 """
 
 import base64
+import itertools
 import json
 import random
 import re
@@ -46,7 +47,18 @@ FAMILIES = {
     "mistral5": (None, ["<unk>", "<s>", "</s>", "[INST]", "[/INST]", "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]",
                         "[TOOL_RESULTS]", "[/TOOL_RESULTS]", "[TOOL_CALLS]", "[ARGS]", "[THINK]", "[/THINK]",
                         "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]", "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]"]),
+    "gemma4": ("gemma4_text", None),
+    "gemma4, E2B and E4B": ("gemma4_text", None),
 }
+# The IDs that src/tokenizer_hf.c checks.
+GEMMA = {"<pad>": 0, "<eos>": 1, "<bos>": 2, "<unk>": 3, "<|tool>": 46, "<tool|>": 47, "<|tool_call>": 48,
+         "<tool_call|>": 49, "<|tool_response>": 50, "<tool_response|>": 51, '<|"|>': 52, "<|think|>": 98,
+         "<|channel>": 100, "<channel|>": 101, "<|turn>": 105, "<turn|>": 106, "<|image>": 255999, "<|audio>": 256000,
+         "<|image|>": 258880, "<|audio|>": 258881, "<image|>": 258882, "<audio|>": 258883, "<|video|>": 258884}
+GEMMA_VOCAB, GEMMA_MERGES = 262144, 514906
+# With thinking off, replies held to a form still may start with reasoning here:
+# two families cannot turn it off, and the prompts of the others make it unlikely.
+MAY_THINK = {"gemma4", "inkling2", "mistral5", "muse_glimmer"}
 # In the form of Qwen3's own template.
 TEMPLATE = (
     "{% if tools %}<|im_start|>system\n{% for t in tools %}{{ t|tojson }}\n{% endfor %}<|im_end|>\n{% endif %}"
@@ -81,8 +93,30 @@ def byte_names():
     return names
 
 
+def write_gemma(root, small):
+    """Gemma 4's control IDs and byte tokens, and otherwise made-up words. No merges, so text becomes single letters."""
+    taken = set(GEMMA.values())
+    free = (i for i in range(GEMMA_VOCAB) if i not in taken)
+    words = [f"<0x{b:02X}>" for b in range(256)] + [chr(b) for b in range(33, 127)] + ["\n", "▁"]
+    words += [w.replace(" ", "▁") for w in PIECES]
+    words += map("".join, itertools.product(string.ascii_lowercase + '"\\{}[]:,\n▁>=_', repeat=4))
+    vocab = GEMMA | dict(zip(dict.fromkeys(words), free))
+    split = {"type": "Split", "pattern": {"String": " "}, "behavior": "MergedWithPrevious", "invert": False}
+    (root / "tokenizer.json").write_text(json.dumps({
+        "normalizer": {"type": "Replace", "pattern": {"String": " "}, "content": "▁"},
+        "pre_tokenizer": split,
+        "model": {"type": "BPE", "byte_fallback": True, "vocab": vocab, "merges": [0] * GEMMA_MERGES},
+        "added_tokens": [{"id": i, "content": s, "special": True} for s, i in GEMMA.items()],
+    }))
+    (root / "config.json").write_text(json.dumps({"model_type": "gemma4_text"}))
+    # The part of the templates by which src/tokenizer.c tells them apart.
+    (root / "chat_template.jinja").write_text("" if small else "{{- '<|channel>thought\\n<channel|>' -}}")
+
+
 def write_tokenizer(root, family):
     model_type, specials = FAMILIES[family]
+    if model_type == "gemma4_text":
+        return write_gemma(root, family != "gemma4")
     letters = string.ascii_lowercase + '"\\{}[]:,\n </>=_'
     pick = random.Random(5)
     words = list(PIECES)
@@ -312,7 +346,7 @@ def template_calls(chat, tools, count=2):
     return said[:min(ends)] if ends else None
 
 
-def check(name, directory, cli, chat_cli, samples, untidy):
+def check(name, directory, cli, chat_cli, samples, untidy, may_think):
     grammar, chat = Tool(cli, str(directory)), Tool(chat_cli, str(directory))
     failures = replies = 0
 
@@ -330,6 +364,12 @@ def check(name, directory, cli, chat_cli, samples, untidy):
                 continue
             if not out["replies"]:
                 fail("no reply came to an end", json.dumps(request)[:150])
+            held = request.get("schema") or request["calls"] == "some"
+            thoughts = sum(bool(reply.get("reasoning")) for reply in out["replies"])
+            if held and thoughts and not reasoning and not may_think:
+                fail("reasoning with thinking off", f"{thoughts} of {len(out['replies'])}: {json.dumps(request)[:150]}")
+            if held and not thoughts and reasoning and not name.startswith("llama"):
+                fail("no reasoning with thinking on", json.dumps(request)[:150])
             for reply in out["replies"]:
                 replies += 1
                 problem = wrong_with(request, reply)
@@ -421,9 +461,9 @@ def main():
     for family in FAMILIES:
         with tempfile.TemporaryDirectory() as folder:
             write_tokenizer(Path(folder), family)
-            failures += check(family, Path(folder), cli, chat_cli, 25, 400)
+            failures += check(family, Path(folder), cli, chat_cli, 25, 400, family in MAY_THINK)
     for model in models:
-        failures += check(Path(model).name, Path(model), cli, chat_cli, 12, 60)
+        failures += check(Path(model).name, Path(model), cli, chat_cli, 12, 60, True)
     print(f"chat_grammar_test.py: {failures} failures")
     return failures != 0
 

@@ -70,7 +70,7 @@ On an M5 Max E2B decodes 231 tokens/s and E4B 91, against 133 and 80 for mlx-lm.
 
 Only text works. The small models have their own image and audio encoders, which Quench doesn't run. The server answers a request that contains an image, audio or video with status 400, and `/v1/models` leaves those capabilities out.
 
-With thinking off, the templates of the larger models open a reply with an empty thought. Those of E2B and E4B don't. Quench reads which one applies from the checkpoint's `chat_template.jinja`.
+With thinking off, the templates of the larger models open a reply with an empty thought. Those of E2B and E4B don't. Quench reads which one applies from the checkpoint's `chat_template.jinja`. A [structured reply](server-api.md#structured-replies) from E2B or E4B with thinking off therefore isn't allowed to start with a thought ([why](experiments.md#december-23-2026-gemma-4-e2b-and-e4b)).
 
 ## Weight formats
 

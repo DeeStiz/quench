@@ -251,6 +251,10 @@ static uint32_t gemma_arguments(reply *r, const callable *f) {
 static uint32_t gemma_reply(reply *r) {
   uint32_t call = marker(r, "<|tool_call>", named(r, "call:", "", gemma_arguments));
   uint32_t body = content_or_calls(r, "<|tool_call>", as_rule(r, call), 0);
+  // With thinking off, the prompts of E2B and E4B close no empty thought. The
+  // models would open one here, because the form rules out the prose they start with.
+  if (!r->f->in_reasoning && qt_quirks(r->t) & QD_TOK_GEMMA_PLAIN_REPLY)
+    return body;
   return qg_or(r->g, body, marker(r, "<|channel>", through(r, "<channel|>", body)));
 }
 
