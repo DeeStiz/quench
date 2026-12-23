@@ -238,6 +238,17 @@ static const example k_examples[] = {
      {"{\"v\":1}", "{\"v\":1,\"next\":{}}"}},
     {"{\"type\":\"array\",\"items\":{\"$ref\":\"#\"}}", {"[]", "[[],[[]]]"}, {"[1]"}},
     {"{\"definitions\":{\"a/b~c\":{\"type\":\"null\"}},\"$ref\":\"#/definitions/a~1b~0c\"}", {"null"}, {"1"}},
+    // The fragment is decoded before "~1", "~0" and "/" are read.
+    {"{\"$defs\":{\"x/y\":{\"const\":1},\"x~1y\":{\"const\":2}},\"$ref\":\"#/$defs/x%7E1y\"}", {"1"}, {"2"}},
+    {"{\"$defs\":{\"x/y\":{\"const\":1},\"x~1y\":{\"const\":2}},\"$ref\":\"#/$defs/x~01y\"}", {"2"}, {"1"}},
+    {"{\"$defs\":{\"x/y\":{\"const\":1},\"x\":{\"y\":{\"const\":2}}},\"$ref\":\"#/$defs/x%2Fy\"}", {"2"}, {"1"}},
+    {"{\"$defs\":{\"a b\":{\"const\":1},\"a%20b\":{\"const\":2}},\"$ref\":\"#/$defs/a%20b\"}", {"1"}, {"2"}},
+    {"{\"$defs\":{\"a b\":{\"const\":1},\"a%20b\":{\"const\":2}},\"$ref\":\"#/$defs/a%2520b\"}", {"2"}, {"1"}},
+    {"{\"type\":\"array\",\"prefixItems\":[{\"const\":1},{\"$ref\":\"#/prefixItems/0\"}],\"minItems\":2,"
+     "\"items\":false}", {"[1,1]"}, {"[1,2]"}},
+    // A schema with its own "$id" is fine as long as nothing in it refers.
+    {"{\"$id\":\"https://example.com/s\",\"$defs\":{\"n\":{\"$id\":\"n\",\"type\":\"integer\"}},"
+     "\"$ref\":\"#/$defs/n\"}", {"1"}, {"\"1\""}},
     {"{\"type\":\"string\",\"pattern\":\"^[a-z]{2,3}$\"}", {"\"ab\"", "\"abc\""},
      {"\"a\"", "\"abcd\"", "\"aB\"", "\"\""}},
     {"{\"type\":\"string\",\"pattern\":\"b+\"}", {"\"b\"", "\"abba\"", "\"\\nb\""}, {"\"\"", "\"aca\""}},
@@ -287,6 +298,19 @@ static const struct {
     {"{\"type\":\"thing\"}", "unknown type \"thing\" (at #)"},
     {"{\"$ref\":\"#/$defs/x\"}", "\"$ref\" to \"#/$defs/x\" is not in this schema (at #)"},
     {"{\"$ref\":\"https://example.com/s\"}", "\"$ref\" to \"https://example.com/s\" is not in this schema (at #)"},
+    {"{\"$ref\":\"#/$defs/x%00y\",\"$defs\":{\"x\":{}}}",
+     "\"$ref\" to \"#/$defs/x%00y\" is not in this schema (at #)"},
+    {"{\"$ref\":\"#/$defs/x~2\",\"$defs\":{\"x~2\":{}}}",
+     "\"$ref\" to \"#/$defs/x~2\" is not in this schema (at #)"},
+    {"{\"type\":\"array\",\"prefixItems\":[{\"const\":1},{\"$ref\":\"#/prefixItems/x\"}]}",
+     "\"$ref\" to \"#/prefixItems/x\" is not in this schema (at #/prefixItems/1)"},
+    {"{\"type\":\"array\",\"prefixItems\":[{\"const\":1},{\"$ref\":\"#/prefixItems/00\"}]}",
+     "\"$ref\" to \"#/prefixItems/00\" is not in this schema (at #/prefixItems/1)"},
+    {"{\"$defs\":{\"n\":{\"const\":1}},\"type\":\"array\",\"items\":{\"$id\":\"inner\",\"type\":\"array\","
+     "\"$defs\":{\"n\":{\"const\":2}},\"items\":{\"$ref\":\"#/$defs/n\"}}}",
+     "\"$ref\" inside a schema with its own \"$id\" is not supported (at #/items/items)"},
+    {"{\"$defs\":{\"n\":{\"$id\":\"inner\",\"$defs\":{\"m\":{\"const\":1}}}},\"$ref\":\"#/$defs/n/$defs/m\"}",
+     "\"$ref\" to \"#/$defs/n/$defs/m\" is not in this schema (at #)"},
     {"{\"$ref\":\"#\"}", "it refers to itself without reading anything"},
     {"{\"allOf\":[{},{}]}", "\"allOf\" with more than one schema is not supported (at #)"},
     {"{\"anyOf\":[{\"type\":\"null\"}],\"type\":\"object\"}", "\"type\" next to \"anyOf\" is not supported (at #)"},

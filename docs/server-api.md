@@ -188,7 +188,7 @@ A function with `"strict": true` gets arguments that follow its `parameters`. So
 
 | Values | Keywords |
 | --- | --- |
-| All | `type` (also a list), `enum`, `const`, `anyOf`, `oneOf` when its options cannot overlap, `allOf` with one entry, `$ref` within the schema, also recursive |
+| All | `type` (also a list), `enum`, `const`, `anyOf`, `oneOf` when its options cannot overlap, `allOf` with one entry, `$ref` within the schema (`#/...`), also recursive, but not inside a nested schema with its own `$id` |
 | Objects | `properties`, `required`, `additionalProperties` |
 | Lists | `items`, `prefixItems`, `additionalItems`, `minItems`, `maxItems` |
 | Strings | `minLength`, `maxLength`, `pattern`, `format` (`date`, `time`, `date-time`, `duration`, `email`, `hostname`, `ipv4`, `ipv6`, `uuid`) |

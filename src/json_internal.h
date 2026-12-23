@@ -35,6 +35,7 @@ struct qjs_builder {
   const json_t *root;
   json_t *no_members, *anything; // schemas of an object
   int relax, failed, depth;
+  int own_document; // inside a schema with its own "$id"
   int no_call; // see qjs_no_call
   int outermost; // no_call, and the schema describes the whole value, not a part of it
   char *error;

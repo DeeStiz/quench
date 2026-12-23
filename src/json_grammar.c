@@ -1069,32 +1069,58 @@ static uint32_t as_json(qjs_builder *b, const json_t *schema, const char *type) 
   return qg_call(b->g, rule, qjs_close(b, QG_END));
 }
 
-// The schema a local "$ref" names, or NULL.
-static const json_t *resolve(const json_t *root, const char *ref) {
-  if (*ref++ != '#')
+// Whether a schema inside another is a document of its own: "#" in it then
+// means that schema and not the whole one. "$id": "#x" only gives it a name.
+static int own_document(const json_t *schema) {
+  const char *id = json_string_value(json_object_get(schema, "$id"));
+  return id && *id && *id != '#';
+}
+
+// The next character of a URI fragment, or 0 at its end.
+static char fragment_char(const char **at) {
+  const char *s = *at;
+  if (*s == '%' && strspn(s + 1, "0123456789abcdefABCDEF") >= 2) {
+    *at += 3;
+    return (char)strtol((char[]){s[1], s[2], 0}, NULL, 16);
+  }
+  *at += *s != 0;
+  return *s;
+}
+
+// Entry number name of a list. A JSON Pointer writes it without leading zeros.
+static const json_t *entry(const json_t *list, const char *name) {
+  size_t digits = strspn(name, "0123456789");
+  if (!digits || digits > 9 || name[digits] || (*name == '0' && digits > 1))
     return NULL;
-  while (root && *ref) {
+  return json_array_get(list, strtoul(name, NULL, 10));
+}
+
+// The schema a local "$ref" names, or NULL. The fragment is decoded first, so
+// "%7E1" is "~1" and stands for a slash inside a name, while "%2F" ends one.
+static const json_t *resolve(const json_t *root, const char *ref) {
+  const json_t *at = root;
+  if (*ref++ != '#' || strstr(ref, "%00"))
+    return NULL;
+  for (char c = fragment_char(&ref); at && c;) {
     char part[256];
     size_t n = 0;
-    if (*ref++ != '/')
+    if (c != '/' || (at != root && own_document(at)))
       return NULL;
-    while (*ref && *ref != '/') {
-      char c = *ref++;
-      if (c == '~' && (*ref == '0' || *ref == '1'))
-        c = *ref++ == '0' ? '~' : '/';
-      else if (c == '%' && strspn(ref, "0123456789abcdefABCDEF") >= 2) {
-        c = (char)strtol((char[]){ref[0], ref[1], 0}, NULL, 16);
-        ref += 2;
+    while ((c = fragment_char(&ref)) && c != '/') {
+      if (c == '~') {
+        c = fragment_char(&ref);
+        if (c != '0' && c != '1')
+          return NULL;
+        c = c == '0' ? '~' : '/';
       }
       if (n + 1 >= sizeof part)
         return NULL;
       part[n++] = c;
     }
     part[n] = 0;
-    root = json_is_array(root) ? json_array_get(root, strtoul(part, NULL, 10))
-                               : json_object_get(root, part);
+    at = json_is_array(at) ? entry(at, part) : json_object_get(at, part);
   }
-  return root;
+  return at;
 }
 
 static const json_t *follow_refs(qjs_builder *b, const json_t *schema) {
@@ -1303,6 +1329,8 @@ static uint32_t body_of(qjs_builder *b, const json_t *schema) {
     const json_t *target = ref ? resolve(b->root, ref) : NULL;
     if (!only(b, schema, "$ref", ref_only))
       return QG_NONE;
+    if (b->own_document && target)
+      return lacking(b, "\"$ref\" inside a schema with its own \"$id\" is not supported") ? any : QG_NONE;
     if (!target)
       return lacking(b, "\"$ref\" to \"%.80s\" is not in this schema", ref ? ref : "?") ? any : QG_NONE;
     return qg_call(g, compile(b, target), QG_END);
@@ -1385,8 +1413,11 @@ static uint32_t compile(qjs_builder *b, const json_t *schema) {
     if (lacking(b, "schemas nested more than %d deep are not supported", NESTED))
       start = anything(b);
   } else {
+    int own = schema != b->root && own_document(schema);
     ++b->depth;
+    b->own_document += own;
     start = body_of(b, schema);
+    b->own_document -= own;
     --b->depth;
   }
   qg_define(b->g, rule, start);
@@ -1396,7 +1427,7 @@ static uint32_t compile(qjs_builder *b, const json_t *schema) {
 static void begin(qjs_builder *b, const json_t *root, int relax, char *error, size_t error_size) {
   b->root = root;
   b->relax = relax;
-  b->failed = b->depth = b->outermost = 0;
+  b->failed = b->depth = b->own_document = b->outermost = 0;
   b->error = error;
   b->error_size = error_size;
   b->seen_count = 0;
