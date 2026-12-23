@@ -32,7 +32,7 @@ def judge(model, saved):
     sys.exit(failed)
 
 
-def run_all(model, cli, metallib, out):
+def run_all(model, cli, metallib, saved):
     from transformers import AutoTokenizer
     tokens, failed, differ = 256, 0, []
     tok, template = oracle.tokenizer(model), AutoTokenizer.from_pretrained(model)
@@ -107,7 +107,7 @@ def run_all(model, cli, metallib, out):
         check(f"copies, {n} IDs to the end of the context", ids, got, want)
     engine.close()
     plain.close()
-    Path(out).write_text(json.dumps(differ))
+    Path(saved).write_text(json.dumps(differ))
     sys.exit(bool(failed))
 
 

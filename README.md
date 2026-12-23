@@ -267,7 +267,7 @@ See [supported models](docs/runtime.md#running-a-model) for the canonical compat
 | **Mistral 5 NemoChonk** | Converted KS-33mg checkpoints; text; copied drafts; BF16 KV | [nemochonk.md](docs/nemochonk.md) |
 | **Muse Glimmer 1.5** | Native `fractional_q4` INT4 or [MLX 4 to 8-bit](docs/muse-glimmer.md#mlx-affine-checkpoints), `o200k_base` tokenizer, ATEM tools, optional [DFlash-2](docs/muse-glimmer.md#native-dflash-2) and restart checkpoints | [muse-glimmer.md](docs/muse-glimmer.md) |
 | **LFM3** | LFM3-VL 2B in BF16 or MLX 4-bit; text and images; DFlash2 or copied drafts; BF16 KV | [lfm3.md](docs/lfm3.md) |
-| **Qwen3** | Dense Qwen3 (0.6B and 8B) in BF16 or MLX 4, 5, 6 or 8-bit; text; copied drafts; BF16 KV | [runtime.md](docs/runtime.md#shared-decoder) |
+| **Qwen3** | Dense Qwen3 (tested on 0.6B) in BF16 or MLX 4, 5, 6 or 8-bit; text; copied drafts; BF16 KV | [runtime.md](docs/runtime.md#shared-decoder) |
 
 <!-- end families -->
 

@@ -53,12 +53,12 @@ Plain language models run on one engine. It reads the model's sizes and settings
 
 | Family | `model_type` and class | Checkpoints |
 | --- | --- | --- |
-| Qwen3 | `qwen3`, `Qwen3ForCausalLM` | Dense Qwen3 such as [`mlx-community/Qwen3-0.6B-4bit`](https://huggingface.co/mlx-community/Qwen3-0.6B-4bit) |
+| Qwen3 | `qwen3`, `Qwen3ForCausalLM` | [`mlx-community/Qwen3-0.6B-4bit`](https://huggingface.co/mlx-community/Qwen3-0.6B-4bit), [compared with FP32](experiments.md#december-22-2026-qwen3-on-the-shared-decoder). Other dense Qwen3 sizes use the same code but have not been run |
 
 A DFlash2 or DSpark draft model also declares `model_type: qwen3`. It has another class, and Quench refuses it as a chat model.
 
 - **Attention.** Shared key and value heads of 128 values each, with or without an RMS norm on each query and key head. The cache is BF16 and covers the whole context.
-- **Positions.** Rotary embeddings in their plain form, with Llama 3's scaling, or with YaRN. The CPU works out a table of frequencies once.
+- **Positions.** Rotary embeddings in their plain form, with Llama 3's scaling, or with YaRN. The two scaled forms have only been tested on configs. The CPU works out a table of frequencies once.
 - **Weights.** BF16, or MLX affine with 4, 5, 6 or 8-bit codes in groups of 64. Each matrix may have its own width. Quantized weights are read where they are in the file, at any byte offset.
 - **Decoding.** Where every matrix is BF16, or 4 or 8-bit with BF16 scales, a step runs on [Qwen3.5's decode kernels](server-api.md#qwen35-decode-kernels), which do the norms and the residual inside the projections. Other files, and those whose tensors start at offsets not divisible by 8, take one kernel per operation. Copied drafts are checked in blocks of at most eight rows.
 - **Everything else is refused.** A setting that would change the output, a missing tensor or one that isn't used stops the model from opening, with its name in the message.
