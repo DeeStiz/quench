@@ -32,6 +32,7 @@ def bits(x):
 class Test(Base):
     def __init__(self, dev):
         super().__init__(dev)
+        self.names, self.failures = {}, []
         P, S, L = ct.c_void_p, ct.POINTER(Step), self.lib
         for name, args in {
                 "gemma4_step_out": [P, U32, Matrix] + [U32] * 5 + [ct.c_int],
@@ -53,9 +54,28 @@ class Test(Base):
         assert L.gemma4_step_register() == 0
         assert L.qd_register_signatures(self.table, len(self.table)) == 0
 
+    # Every failure is reported, not only the first.
+    def check(self, ok, what):
+        self.checks += 1
+        if not ok:
+            self.failures.append(what)
+            print(f"FAILED {what}", flush=True)
+
+    def same(self, what, a, b):
+        self.check(np.array_equal(a, b), f"{what}: {np.mean(a != b):.4%} of the values differ")
+
+    def judge(self, what, new, old, limit):
+        """old: the error of the replaced kernels, None where none is measured."""
+        print(f"{what}: {new:.6f}" + ("" if old is None else f" (before {old:.6f})"), flush=True)
+        self.check(new <= max(limit, 1.05 * (old or 0)), f"{what}: error {new:.6f}, limit {limit}")
+        # A yardstick that is far off would let anything pass.
+        self.check(old is None or old <= 4 * limit, f"{what}: the replaced kernels are off by {old}")
+
     def emit(self, g, kernel, buffers, params, x, y, width=256):
+        # The graph keeps the pointer, so the name must outlive this call.
+        kernel = self.names.setdefault(kernel, kernel.encode())
         b, p = (U32 * len(buffers))(*buffers), (U32 * len(params))(*params)
-        self.lib.q35_emit(g, kernel.encode(), b, len(b), p, len(p), x, y, 1, width)
+        self.lib.q35_emit(g, kernel, b, len(b), p, len(p), x, y, 1, width)
 
     def vector(self, H):
         w = to_bf16(np.abs(self.rng.standard_normal(H)).astype(np.float32) + 0.2)
@@ -78,8 +98,7 @@ class Test(Base):
         d.run(lambda g: L.q35_matrix_range(g, x, w.matrix(), old, K, H, ROWS, 0, 0, 0))
         self.judge(tag, error(bf16_float(y), want), error(self.f(old, ROWS, H), want), 0.0025)
         exact = np.sum(bf16_float(y).astype(np.float64).reshape(ROWS, -1, 16) ** 2, 2)
-        assert np.max(np.abs(squares / exact - 1)) < 1e-6, f"{tag}: squares"
-        self.checks += 1
+        self.check(np.max(np.abs(squares / exact - 1)) < 1e-6, f"{tag}: squares")
 
     def geglu(self, H, FF, width, group):
         d, L = self.dev, self.lib
@@ -110,8 +129,7 @@ class Test(Base):
         y = self.half(16)
         d.run(lambda g: L.gemma4_step_geglu(g, ct.byref(s), w.matrix(), w.matrix(), y, 16))
         got = self.f(y, 16)
-        assert np.isfinite(got).all(), got
-        self.checks += 1
+        self.check(np.isfinite(got).all(), f"geglu tails: {got}")
 
     # ---- Norm, residual add, next norm --------------------------------------------
     def join(self, H):
@@ -156,7 +174,7 @@ class Test(Base):
             v = bf16_float(h)
             self.same(f"{tag}: weighted rows", scaled, to_bf16(v * wn.astype(np.float32)))
             exact = np.sum(v.astype(np.float64).reshape(ROWS, -1, 16) ** 2, 2)
-            assert np.max(np.abs(sums / exact - 1)) < 1e-6, f"{tag}: squares"
+            self.check(np.max(np.abs(sums / exact - 1)) < 1e-6, f"{tag}: squares")
 
     # ---- Attention --------------------------------------------------------------------
     def heads(self, n, kvh, full, pos, slots):
@@ -241,7 +259,7 @@ class Test(Base):
                 s = keys @ bf16_float(Q[r, h * D:(h + 1) * D]).astype(np.float64)
                 p = np.exp(s - s.max())
                 want[r, h] = p @ values / p.sum()
-        self.judge(tag, error(bf16_float(one), want), 0, 0.004)
+        self.judge(tag, error(bf16_float(one), want), None, 0.004)
 
 
 def main():
@@ -263,10 +281,9 @@ def main():
         for pos in (0, 9, 700):
             t.attention(n, full, 1, pos, 1024)
     t.tails()
-    for what, new, old in t.lines:
-        print(f"{what}: {new:.6f} (before {old:.6f})")
-    print(f"gemma4 decode kernels: {t.checks} checks passed")
+    print(f"gemma4 decode kernels: {t.checks - len(t.failures)} of {t.checks} checks passed")
+    return bool(t.failures)
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
