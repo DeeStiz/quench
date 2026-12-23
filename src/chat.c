@@ -951,6 +951,20 @@ uint32_t qc_stop_ids(const qt_tokenizer *t, uint32_t stops[3]) {
   return ops ? ops->stop_ids(t, stops) : 0;
 }
 
+uint32_t qc_reply_start(const qt_tokenizer *t, const uint32_t *ids, uint32_t count) {
+  // ChatML (Qwen, LFM) and GLM. Text that spells one isn't that token. Models whose
+  // prompt ends right at the marker (DeepSeek-R1) or without a thought need none.
+  static const char *const openers[] = {"<|im_start|>", "<|assistant|>"};
+  uint32_t start = 0;
+  for (size_t k = 0; k < sizeof openers / sizeof *openers; ++k) {
+    int32_t opener = qt_special(t, openers[k]);
+    for (uint32_t i = count; opener >= 0 && i-- > start + 1;)
+      if (ids[i] == (uint32_t)opener)
+        start = i;
+  }
+  return start;
+}
+
 uint32_t qc_reasoning_close_id(const qt_tokenizer *t) {
   const qc_chat_ops *ops = chat_ops_for(t);
   return ops ? ops->reasoning_close_id(t) : UINT32_MAX;

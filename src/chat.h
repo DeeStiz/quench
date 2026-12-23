@@ -45,6 +45,9 @@ int qc_effort_for(const qt_tokenizer *t, int enable_thinking,
 
 // End-of-generation token IDs for t (writes up to 3 IDs, returns count).
 uint32_t qc_stop_ids(const qt_tokenizer *t, uint32_t stops[3]);
+// Where the reply that a prompt asks for starts: the index of its last token that
+// opens a turn, for qd_engine_request.turn_mark. 0 if there is none.
+uint32_t qc_reply_start(const qt_tokenizer *t, const uint32_t *ids, uint32_t count);
 // Token ID that closes an active reasoning block (</think>, <|end_message|> or <channel|>).
 uint32_t qc_reasoning_close_id(const qt_tokenizer *t);
 

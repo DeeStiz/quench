@@ -125,6 +125,9 @@ int main(int argc, char **argv) {
       out = prompt(!template || qc_template_render(template, t, &in, &ids, &text, error,
                                                    sizeof error),
                    &ids, &text, error);
+      if (json_is_true(json_object_get(r, "reply_start")))
+        json_object_set_new(out, "reply_start",
+                            json_integer(qc_reply_start(t, ids.ids, (uint32_t)ids.count)));
       qt_ids_free(&ids);
       qc_buf_free(&text);
     } else {
