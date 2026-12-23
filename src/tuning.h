@@ -15,7 +15,7 @@ static inline int tune_default_nvfp4(void) {
 typedef enum { AUTO, LATENCY, THROUGHPUT, MEMORY } tune_policy;
 typedef struct {
   tune_policy policy;
-  int disabled, explain, chunk_set, park_set, depth_set, server;
+  int disabled, explain, chunk_set, park_set, depth_set, server, copy_set;
 } tune_options;
 
 // The native stage has a single owner. Reset these before each model switch.

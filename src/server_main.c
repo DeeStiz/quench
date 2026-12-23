@@ -642,7 +642,7 @@ static int reopen(server *s) {
     o.ext_arch = QD_ARCH_QWEN4;
     o.arch_ext = &bulk;
   }
-  if (pol->supports_tuning && s->cfg->chunk)
+  if (s->cfg->chunk)
     o.chunk = s->cfg->chunk;
   tune_options tune = s->cfg->tune;
   tune.park_set = m->cache.park_set;

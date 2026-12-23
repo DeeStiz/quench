@@ -8,6 +8,8 @@ build/quench tune --show
 build/quench tune --explain --model "$MODEL" --kv-cache nvfp4
 ```
 
+All text families participate in [local plan selection](optimization-policy.md#local-calibration). On a cache miss, an eligible server open can spend up to 30 seconds comparing plans in addition to the Qwen4-specific work below.
+
 The first Qwen4 generator or server run measures GPU kernels. The server also runs a short prefill comparison before opening an uncached model if capacity is at least 2,100, the stock shader library and generator are available, and the chunk size and picked parts are unpinned. The generator can use a cached model profile without launching child processes. To prepare profiles before serving, run these commands separately on an idle GPU.
 
 ```sh
@@ -42,7 +44,7 @@ Both executables accept `--explain` to print the applied configuration on stderr
 | `--optimize throughput` | Decode wall time for a fixed output count |
 | `--optimize memory` | Scratch bytes |
 
-The first three apply calibrated chunks only through 4,096 prompt IDs. Memory mode uses the smaller allocation across lengths. The server caps the default parked conversation budget at one sixth of physical memory, or one thirty-second in memory mode. This does not increase the normal budget or guarantee the checkpoint fits.
+For Qwen4 the first three apply calibrated chunks only through 4,096 prompt IDs. Memory mode uses the smaller allocation across lengths. The server caps the default parked conversation budget at one sixth of physical memory, or one thirty-second in memory mode. This does not increase the normal budget or guarantee the checkpoint fits.
 
 The Qwen4 parking budget counts identical full prefix pages once across
 parked conversations. The actual process peak can include a temporary exchange,

@@ -1,9 +1,40 @@
 // Exercise native profile parsing without opening a Metal device.
 #import "../src/tune_device.m"
+#import "../src/optimization_probe.m"
 #include <assert.h>
+
+// The child protocol is also checked without launching a model. Fail closed
+// on incomplete or non-representative output before comparing plans.
+static void checkChildOutput(void) {
+  qd_engine_options e = {0};
+  qd_candidate plan = {.chunk = 512};
+  probe_sample sample;
+  json_t *ids = json_array();
+  for (unsigned i = 0; i < PROBE_TOKENS; ++i)
+    json_array_append_new(ids, json_integer(500 + i));
+  json_t *result = json_pack("{s:o,s:[ii],s:i,s:i,s:i,s:s,s:s,s:f,s:f,s:n}",
+                             "generated_ids", ids, "thermal", 0, 1, "prompt_ids", 600,
+                             "chunk", 512, "mtp_depth", 0, "kv_cache", "bf16",
+                             "prefill", "bf16", "first_id_s", .25, "decode_wall_s", .5,
+                             "mtp");
+  assert(result && sample_read(result, &e, plan, 0, 600, 2048, &sample));
+  json_object_set_new(result, "calibration_build", json_string(QUENCH_VERSION "/" QUENCH_GIT_SHA));
+  assert(result && !sample_read(result, &e, plan, 0, 600, 2048, &sample));
+  assert(sample.total == .75 && sample.ids[PROBE_TOKENS - 1] == 500 + PROBE_TOKENS - 1);
+  assert(sample_read(result, &e, plan, 0, 600, 512, &sample));
+  assert(sample_read(result, &e, plan, 0, 599, 2048, &sample));
+  json_array_set_new(json_object_get(result, "thermal"), 1, json_integer(2));
+  assert(sample_read(result, &e, plan, 0, 600, 2048, &sample));
+  json_array_set_new(json_object_get(result, "thermal"), 1, json_integer(0));
+  json_array_remove(ids, 0);
+  assert(sample_read(result, &e, plan, 0, 600, 2048, &sample));
+  json_decref(result);
+}
+
 
 int main(void) {
   @autoreleasepool {
+    checkChildOutput();
     NSMutableSet *keys = [NSMutableSet set];
     NSString *fixture = @"src/tuning.h";
     for (NSString *gpu in @[
@@ -37,6 +68,16 @@ int main(void) {
         @{@"cap" : @8,
           @"trials" : @{@"8" : @{@"exact" : @NO}}},
         @"trials", @"cap", 3, 8));
+    qd_probe_result results[] = {{1, 1, {1, 1}}, {1, 1, {.8, .9}}};
+    NSDictionary *record = planRecord(@"key", results, 2);
+    assert(readWinner(record, @"key", 2) == 1);
+    assert(readWinner(record, @"stale", 2) == -1);
+    assert(readWinner(record, @"key", 1) == -1);
+    assert(readWinner(@{@"key": @"key", @"trials": @[@1]}, @"key", 1) == -1);
+    results[1].exact = 0;
+    assert(readWinner(planRecord(@"key", results, 2), @"key", 2) == 0);
+    results[1].total_s[0] = NAN;
+    assert(!planRecord(@"key", results, 2));
     puts("Profile isolation and invalid candidate checks passed");
   }
 }

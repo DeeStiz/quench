@@ -50,7 +50,7 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 | `--bulk-copy` | off | On Qwen4 models with DFlash2, verify [long copied runs](copy-drafts.md#bulk-copies-with-dflash2) 64 or 128 IDs at a time. Greedy text can differ from plain decoding at near ties. |
 | `--omlx-tool-descriptions` | off | Fill absent descriptions on top-level Qwen4 tool parameters with an empty string for the [pinned tool test](archive/dflash-performance.md) |
 | `--no-reuse` | reuse on | Start every request with an [empty prefix](native-engine.md#empty-prefix-resets) |
-| `--chunk N` | 2,048, or tuned for Qwen4 | Prompt tokens processed per step, up to 2,048 |
+| `--chunk N` | Adapter default or [local calibration](optimization-policy.md#local-calibration) | Pin prompt tokens per step for all models, up to 2,048 |
 | `--no-autotune` | tuning on | Ignore saved [tuning](tuning.md) profiles and skip calibration |
 | `--explain` | off | Print the settings tuning applied |
 | `--optimize MODE` | `auto` | Tuning objective: `auto`, `latency`, `throughput` or `memory` ([tuning](tuning.md)) |

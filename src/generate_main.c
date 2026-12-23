@@ -211,14 +211,17 @@ int main(int argc, char **argv) {
       o.ext_arch = QD_ARCH_QWEN4;
       o.arch_ext = &bulk;
     } else if (!strcmp(a, "--copy-drafts")) {
+      tune.copy_set = 1;
       o.copy_gram = 8;
       if (i + 1 < argc && argv[i + 1][0] != '-' &&
           (number(argv[++i], &o.copy_gram) || !o.copy_gram || o.copy_gram > 64))
         return usage("invalid --copy-drafts");
     } else if (!strcmp(a, "--copy-limit") && i + 1 < argc) {
+      tune.copy_set = 1;
       if (number(argv[++i], &o.copy_limit) || !o.copy_limit || o.copy_limit > 7)
         return usage("invalid --copy-limit");
     } else if (!strcmp(a, "--experimental-batch-verify")) {
+      tune.copy_set = 1;
       o.batch_verify = 1;
     } else if (!strcmp(a, "--no-prewarm")) {
       o.prewarm = 0;
@@ -313,6 +316,8 @@ int main(int argc, char **argv) {
            count, o.chunk, r.chunks, o.kv_cache_q4 ? "nvfp4" : "bf16", qd_engine_prefill(e),
            o.dflash_dir ? (o.dflash_max_rows ? o.dflash_max_rows : family->dflash_max_rows) - 1u
                         : o.depth);
+    if (getenv("QUENCH_CALIBRATION_CHILD"))
+      printf("\"calibration_build\": \"%s/%s\", ", QUENCH_VERSION, QUENCH_GIT_SHA);
     int has_draft = o.depth || o.dflash_dir || (copy_only && o.copy_gram);
     if (has_draft)
       printf(

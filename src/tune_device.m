@@ -1,11 +1,16 @@
 // Native first-run calibration. Profiles contain numeric choices, never code.
 #include "adapter.h"
+#include "optimization_apply.h"
+#include "optimization_runtime.h"
+#include "optimization_score.h"
+#include "park_store.h"
 #include "hardware.h"
 #include "int8_prefill.h"
 #include "model_dirs.h"
 #include "program_path.h"
 #include "stage_device.h"
 #include "tune_report.h"
+#include "version.h"
 #import <CommonCrypto/CommonDigest.h>
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -228,7 +233,7 @@ static NSDictionary *modelTune(NSString *model, NSString *key, BOOL deep,
 
 // Version model probes separately from the device-only kernel measurements.
 // Bump when an automatic verifier change can alter timings or token IDs.
-static const unsigned kModelPolicyVersion = 1;
+static const unsigned kModelPolicyVersion = 2;
 
 static NSString *modelKey(NSString *key, BOOL nvfp4) {
   if (!key)
@@ -345,6 +350,149 @@ static NSString *sibling(NSString *file) {
   return qd_beside_program(file.UTF8String, path, sizeof path) ? file : @(path);
 }
 
+// Profile scope tracks the installed build and model, independently of
+// capability checks. Recompute the winner from evidence on every cache hit.
+static NSString *planKey(qd_arch arch, const char *dir, const char *library,
+                         const qd_engine_options *e, const qd_candidate *plans, unsigned count) {
+  uint8_t ns[32];
+  if (qp_model_namespace_hash("calibration", qd_family(arch)->name,
+                              1, dir, NULL, library, 0, e->chunk, ns))
+    return nil;
+  NSString *generator = sibling(@"quench-generate");
+  if (![NSFileManager.defaultManager isExecutableFileAtPath:generator])
+    return nil;
+  NSString *device = keyFor(hardware(), @(library));
+  NSData *binary = [NSData dataWithContentsOfFile:generator options:NSDataReadingMappedIfSafe
+                                            error:nil];
+  if (!device || !binary.length || binary.length > UINT32_MAX)
+    return nil;
+  NSMutableArray *choices = [NSMutableArray array];
+  for (unsigned i = 0; i < count; ++i)
+    [choices addObject:@[@(plans[i].chunk), @(plans[i].copy_gram), @(plans[i].verifier)]];
+  NSMutableDictionary *env = [NSMutableDictionary dictionary];
+  NSDictionary *environment = NSProcessInfo.processInfo.environment;
+  for (NSString *key in environment)
+    if ([key hasPrefix:@"QUENCH_"])
+      env[key] = environment[key];
+  NSArray *inputs = @[
+    @1, @(QUENCH_VERSION "/" QUENCH_GIT_SHA), device, digest(binary), digest([NSData dataWithBytes:ns length:sizeof ns]),
+    @(arch), @(e->capacity ? MIN(e->capacity, QD_PROBE_CAPACITY) : QD_PROBE_CAPACITY),
+    @(e->depth), @(e->vocab_limit), @(e->prefill), @(e->kv_cache_q4),
+    @(e->batch_verify), @(e->copy_limit), @(e->no_dspark), @(e->overlap), @(e->short_chunk),
+    digest([NSData dataWithBytes:&qd_plan length:sizeof qd_plan]), env, choices
+  ];
+  return digest([NSJSONSerialization dataWithJSONObject:inputs
+                                                options:NSJSONWritingSortedKeys error:nil]);
+}
+
+static NSDictionary *planRecord(NSString *key, const qd_probe_result *r, unsigned count) {
+  NSMutableArray *rows = [NSMutableArray array];
+  for (unsigned i = 0; i < count; ++i) {
+    if (!qd_valid_cost(r + i))
+      return nil;
+    [rows addObject:@[@(!!r[i].exact), @(!!r[i].exercised),
+                      @(r[i].total_s[0]), @(r[i].total_s[1])]];
+  }
+  return @{@"key": key, @"trials": rows};
+}
+
+static int readWinner(NSDictionary *profile, NSString *key, unsigned count) {
+  NSArray *rows = profile[@"trials"];
+  if (![profile[@"key"] isEqual:key] || ![rows isKindOfClass:NSArray.class] ||
+      count > QD_MAX_CANDIDATES || rows.count != count)
+    return -1;
+  qd_probe_result r[QD_MAX_CANDIDATES] = {0};
+  for (unsigned i = 0; i < count; ++i) {
+    NSArray *row = rows[i];
+    if (![row isKindOfClass:NSArray.class] || row.count != 4 ||
+        !integer(row[0], 0, 1) || !integer(row[1], 0, 1) ||
+        ![row[2] isKindOfClass:NSNumber.class] || ![row[3] isKindOfClass:NSNumber.class])
+      return -1;
+    r[i] = (qd_probe_result){[row[0] intValue], [row[1] intValue],
+                             {[row[2] doubleValue], [row[3] doubleValue]}};
+    if (!qd_valid_cost(r + i))
+      return -1;
+  }
+  return qd_best_candidate(r, count);
+}
+
+void tune_optimize(qd_arch arch, tune_options options, const char *dir, const char *library,
+                   qd_engine_options *engine, qd_qwen4_options *q4) {
+  @autoreleasepool {
+    if (getenv("QUENCH_CALIBRATION_CHILD") || !dir || !library || !directory() ||
+        engine->dflash_dir || engine->masked_attention || engine->prime_parts ||
+        engine->reserve_last || engine->scratch_limit || !engine->prewarm ||
+        (arch == QD_ARCH_QWEN4 && getenv("QUENCH_QWEN4_VERIFY")) ||
+        ![[@(library) stringByResolvingSymlinksInPath]
+           isEqual:sibling(@"stages.metallib").stringByResolvingSymlinksInPath])
+      return;
+    qd_hardware hw;
+    if (qd_hardware_probe(&hw) || !hw.measured || hw.simulated)
+      return;
+    qd_engine_options effective = *engine;
+    if (arch == QD_ARCH_QWEN4) {
+      qd_engine_resolve_mtp(dir, &effective);
+      if (!effective.depth)
+        return;
+      if (effective.short_chunk && effective.short_chunk < effective.chunk)
+        effective.chunk = effective.short_chunk;
+    }
+    qd_candidate plans[QD_MAX_CANDIDATES];
+    unsigned count = qd_candidates(arch, &effective, &hw, options, plans);
+    if (count < 2)
+      return;
+    if (arch == QD_ARCH_QWEN4) {
+      qd_optimization base = qd_resolve_optimization(arch, &effective, &hw, 1, dir, library);
+      int corrected = base.selected == QD_VERIFY_ROWS_MTP ||
+                      (qd_rows_mtp_settings(&effective) && qd_optimization_qualified(dir, library));
+      count = qd_normalize_plans(plans, count, base.selected, corrected);
+      if (count < 2)
+        return;
+    }
+    NSString *key = planKey(arch, dir, library, &effective, plans, count);
+    if (!key)
+      return;
+    NSString *path = [directory() stringByAppendingPathComponent:
+                                   [key stringByAppendingString:@".plans.json"]];
+    int winner = readWinner(readProfile(path), key, count);
+    BOOL cached = winner >= 0;
+    // Only a server opening a model starts probes. Generator invocations
+    // can reuse the result and never pay for an automatic model search.
+    // Model switches share a single server owner. Even a timeout or
+    // unwritable cache must not repeat a search on every reopen.
+    static NSMutableSet<NSString *> *attempted;
+    if (!cached && options.server && ![attempted containsObject:key]) {
+      if (!attempted)
+        attempted = [NSMutableSet set];
+      [attempted addObject:key];
+      qd_probe_result results[QD_MAX_CANDIDATES] = {0};
+      if (!qd_probe_candidates(arch, dir, library, &effective, plans, count, results) &&
+          [key isEqual:planKey(arch, dir, library, &effective, plans, count)]) {
+        NSDictionary *record = planRecord(key, results, count);
+        winner = readWinner(record, key, count);
+        if (winner >= 0)
+          writeProfile(path, record);
+      }
+    }
+    if (options.explain)
+      fprintf(stderr, "quench: %u compatible plans, %s, choice %d\n", count,
+              cached ? "cached" : winner >= 0 ? "measured" : "no complete local comparison", winner);
+    if (winner <= 0)
+      return;
+    qd_candidate chosen = plans[winner];
+    qd_apply_candidate(arch, &effective, chosen);
+    if (arch == QD_ARCH_QWEN4) {
+      if (chosen.chunk < plans[0].chunk)
+        engine->short_chunk = chosen.chunk;
+      q4->calibrated_verifier = chosen.verifier;
+    } else {
+      engine->chunk = effective.chunk;
+    }
+    engine->copy_gram = effective.copy_gram;
+    engine->batch_verify = effective.batch_verify;
+  }
+}
+
 static NSDictionary *probe(NSString *model, int chunk, NSArray *ids, int tokens,
                            NSArray *mode, BOOL nvfp4, NSNumber *slope) {
   NSTask *task = [NSTask new];
@@ -359,12 +507,11 @@ static NSDictionary *probe(NSString *model, int chunk, NSArray *ids, int tokens,
   for (NSNumber *token in ids)
     [args addObject:token.stringValue];
   task.arguments = args;
-  if (slope) {
-    NSMutableDictionary *env =
-        [NSProcessInfo.processInfo.environment mutableCopy];
+  NSMutableDictionary *env = [NSProcessInfo.processInfo.environment mutableCopy];
+  env[@"QUENCH_CALIBRATION_CHILD"] = @"1";
+  if (slope)
     env[@"QUENCH_DFLASH_SLOPE"] = @(slope.doubleValue / 1000).stringValue;
-    task.environment = env;
-  }
+  task.environment = env;
   NSPipe *pipe = [NSPipe pipe];
   task.standardOutput = pipe;
   if (![task launchAndReturnError:nil])
