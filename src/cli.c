@@ -72,7 +72,7 @@ static int serve_usage(FILE *out, int status) {
         "Starts quench-server with a matching draft model when you have one, and a\n"
         "context that fits this Mac. It listens on http://127.0.0.1:8090/v1.\n\n"
         "  --port N           Listen on another port\n"
-        "  --capacity N       Set the context length, prompt plus reply\n"
+        "  --capacity N|max   Set the context length, or use the most that fits\n"
         "  --dflash DIR       Use this draft model\n"
         "  --no-draft         Do not look for a draft model\n"
         "  --dry-run          Print the quench-server command and exit\n\n"
@@ -446,6 +446,7 @@ static int serve_main(int argc, char **argv) {
   // reports a bad value itself.
   qd_plan_options given = k_defaults;
   char draft[PATH_MAX];
+  int asked = 0; // --capacity given: a number, or max for the server to work out
   const char *name = base_name(dir);
   for (int i = 3; i + 1 < argc; ++i)
     if (!strcmp(argv[i], "--model-name"))
@@ -461,7 +462,7 @@ static int serve_main(int argc, char **argv) {
       else if (!v || (v != argv[i + 1]) != named)
         continue;
       else if (!strcmp(argv[i], "--capacity"))
-        given.capacity = (uint32_t)strtoul(v, NULL, 10);
+        given.capacity = (uint32_t)strtoul(v, NULL, 10), asked = 1;
       else if (!strcmp(argv[i], "--chunk"))
         given.chunk = (uint32_t)strtoul(v, NULL, 10);
       else if (!strcmp(argv[i], "--kv-cache"))
@@ -475,6 +476,8 @@ static int serve_main(int argc, char **argv) {
   int status = choose(dir, given, want_draft, &s);
   if (status)
     return status;
+  if (asked)
+    s.capacity = 0;
   if (qd_beside_program("quench-server", server, sizeof server)) {
     fputs("cannot locate quench-server\n", stderr);
     return 1;

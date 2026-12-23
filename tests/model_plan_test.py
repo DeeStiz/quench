@@ -461,7 +461,11 @@ class Check(unittest.TestCase):
         write_model(self.root / "gem", GEMMA, TENSORS)
         gem = str(self.root / "gem")
         _, r = self.check(gem, "--capacity", "40960", code=2)
-        self.assertIn("32768", r.stderr)
+        self.assertIn("the model's maximum of 32768 positions", r.stderr)
+        self.assertIn("positions fit this Mac", r.stderr)
+        most, _ = self.check(gem, "--capacity", "max", "--memory-gib", "64", code=0)
+        self.assertEqual((most["capacity"], most["engine_max_capacity"], most["model_max_context"]),
+                         (32768, 32768, 32768))
         # The family default stops at the model's positions instead.
         plan, _ = self.check(gem, "--memory-gib", "64", code=0)
         self.assertEqual(plan["capacity"], 32768)

@@ -2388,6 +2388,26 @@ int main(int argc, char **argv) {
     if (!slot->capacity_set) {
       qs_model request = plan_request(&cfg, i);
       slot->cache.capacity = qs_default_capacity(&request, hardware_known ? &hardware : NULL);
+    } else {
+      qs_model request = plan_request(&cfg, i);
+      int most = slot->cache.capacity == QS_CAPACITY_MAX;
+      char why[1280];
+      if (qs_resolve_capacity(&request, hardware_known ? &hardware : NULL, &slot->cache.capacity,
+                              why, sizeof why)) {
+        // A value for every model must not stop the start over an alternate:
+        // that one opens with the most it allows, or its default.
+        if (!i || specified[CACHE_CAPACITY][i]) {
+          fprintf(stderr, "%s\n", why);
+          return 2;
+        }
+        if (!slot->cache.capacity) {
+          slot->capacity_set = 0;
+          request.capacity = 0;
+          slot->cache.capacity = qs_default_capacity(&request, hardware_known ? &hardware : NULL);
+        }
+        fprintf(stderr, "warning: %s; %s opens with %u\n", why, slot->name, slot->cache.capacity);
+      } else if (most)
+        fprintf(stderr, "%s: --capacity max is %u positions\n", slot->name, slot->cache.capacity);
     }
     slot->vision = qv_probe(slot->arch, slot->dir);
     char unread[256];

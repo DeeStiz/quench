@@ -16,7 +16,8 @@ from server_queue_http_test import Server, chat, write_model
 def checkpoint(path):
     path.mkdir(parents=True, exist_ok=True)
     write_model(path)
-    mp.write_model(path, mp.QWEN35, [("language_model.w", "BF16", [64])])
+    text = {**mp.QWEN35["text_config"], "max_position_embeddings": 262144}
+    mp.write_model(path, {**mp.QWEN35, "text_config": text}, [("language_model.w", "BF16", [64])])
 
 
 def ids(server, route="/v1/models"):
@@ -89,6 +90,7 @@ def run(base):
         assert found["quench"]["active"] is False
         assert found["quench"]["discovered"] is True
         assert found["quench"]["kv_cache"] == "bf16"
+        assert found["quench"]["model_max_context"] == 262144  # the model's own, not the server's
         entry = next(m for m in server.get(gateway)[1]["data"] if m["id"] == "one")
         assert entry["context_length"] == found["context_length"] == 65536
         assert entry["top_provider"]["max_completion_tokens"] == 16384

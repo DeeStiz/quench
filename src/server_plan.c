@@ -13,6 +13,75 @@ uint32_t qs_default_capacity(const qs_model *m, const qd_hardware *hw) {
                                   m->no_tune ? NULL : hw);
 }
 
+// reopen(): the family's chunk unless a tuned family was given --chunk, the
+// policy's draft depth unless DFlash2 replaces it, the slot's KV format.
+static qd_plan_options options_for(const qs_model *m, const qd_hardware *hw, uint32_t capacity) {
+  const qd_provider_policy *pol = qd_provider_policy_for_arch(m->arch);
+  return (qd_plan_options){.capacity = capacity,
+                           .chunk = pol->supports_tuning ? m->chunk : 0,
+                           .kv_nvfp4 = m->kv_nvfp4 ? 1 : 0,
+                           .mtp_depth = -1,
+                           .dflash_dir = m->dflash_dir && *m->dflash_dir ? m->dflash_dir : NULL,
+                           .no_dspark = m->no_dspark,
+                           .prefill = m->prefill,
+                           .hardware = hw};
+}
+
+int qs_resolve_capacity(const qs_model *m, const qd_hardware *hw, uint32_t *capacity,
+                        char *error, size_t size) {
+  int most = m->capacity == QS_CAPACITY_MAX;
+  *capacity = m->capacity;
+  if (hw && !hw->memory)
+    hw = NULL;
+  char why[768] = "this machine's memory could not be read";
+  qd_plan_context *c = most && !hw ? NULL : qd_plan_open(m->directory, why, sizeof why);
+  if (!c) {
+    // No plan to check against: only the engine's own ceiling is known.
+    if (!most && m->capacity <= QD_ENGINE_MAX_CAPACITY)
+      return 0;
+    if (most)
+      snprintf(error, size, "--capacity max needs a memory plan for %s: %s; give a number instead",
+               m->name, why);
+    else
+      snprintf(error, size, "capacity %u is past the %u positions Quench runs a model at",
+               m->capacity, QD_ENGINE_MAX_CAPACITY);
+    *capacity = 0;
+    return -1;
+  }
+  int rc = 0;
+  qd_plan_options o = options_for(m, hw, 0);
+  if (most) {
+    qd_memory_plan p;
+    if (qd_plan_eval(c, &o, &p, why, sizeof why)) {
+      snprintf(error, size, "--capacity max needs a memory plan for %s: %s; give a number instead",
+               m->name, why);
+      rc = -1;
+    } else {
+      *capacity = qd_plan_max_capacity(c, &o, hw, QD_FIT_YES);
+      if (*capacity < QS_CAPACITY_MIN)
+        *capacity = qd_plan_max_capacity(c, &o, hw, QD_FIT_TIGHT);
+      if (*capacity < QS_CAPACITY_MIN) {
+        snprintf(error, size, "%s does not fit this Mac at any context length; run quench check "
+                              "for the figures", m->name);
+        rc = -1;
+      }
+    }
+    if (rc)
+      *capacity = 0;
+  } else if (qd_plan_past_limit(c, m->capacity, why, sizeof why)) {
+    uint32_t fits = hw ? qd_plan_max_capacity(c, &o, hw, QD_FIT_TIGHT) : 0;
+    *capacity = qd_plan_position_limit(c, NULL);
+    if (fits)
+      snprintf(error, size, "%s: %s; up to %u positions fit this Mac (--capacity max picks the "
+                            "most with room to spare)", m->name, why, fits);
+    else
+      snprintf(error, size, "%s: %s", m->name, why);
+    rc = -1;
+  }
+  qd_plan_close(c);
+  return rc;
+}
+
 void qs_plan_model(const qs_model *m, const qd_hardware *hw, qs_model_plan *out) {
   memset(out, 0, sizeof *out);
   snprintf(out->name, sizeof out->name, "%s", m->name ? m->name : "");
@@ -29,17 +98,7 @@ void qs_plan_model(const qs_model *m, const qd_hardware *hw, qs_model_plan *out)
   qd_plan_context *c = qd_plan_open(m->directory, out->note, sizeof out->note);
   if (!c)
     return;
-  // reopen(): the family's chunk unless a tuned family was given --chunk, the
-  // policy's draft depth unless DFlash2 replaces it, the slot's KV format.
-  const qd_provider_policy *pol = qd_provider_policy_for_arch(m->arch);
-  qd_plan_options o = {.capacity = out->capacity,
-                       .chunk = pol->supports_tuning ? m->chunk : 0,
-                       .kv_nvfp4 = m->kv_nvfp4 ? 1 : 0,
-                       .mtp_depth = -1,
-                       .dflash_dir = m->dflash_dir && *m->dflash_dir ? m->dflash_dir : NULL,
-                       .no_dspark = m->no_dspark,
-                       .prefill = m->prefill,
-                       .hardware = hw};
+  qd_plan_options o = options_for(m, hw, out->capacity);
   if (!qd_plan_eval(c, &o, &out->plan, out->note, sizeof out->note)) {
     out->max_fits = qd_plan_max_capacity(c, &o, hw, QD_FIT_YES);
     out->max_tight = qd_plan_max_capacity(c, &o, hw, QD_FIT_TIGHT);
@@ -128,10 +187,12 @@ void qs_plan_line(const qs_model_plan *p, const qd_hardware *hw, char *out, size
                    qd_fit_name(qd_plan_fit(m, hw)));
   if (n > 0 && (size_t)n < size) {
     if (p->max_tight)
-      snprintf(out + n, size - (size_t)n, "; up to %u positions fit", p->max_tight);
+      n += snprintf(out + n, size - (size_t)n, "; up to %u positions fit", p->max_tight);
     else
-      snprintf(out + n, size - (size_t)n, "; no context length fits");
+      n += snprintf(out + n, size - (size_t)n, "; no context length fits");
   }
+  if (n > 0 && (size_t)n < size && m->model_positions)
+    snprintf(out + n, size - (size_t)n, "; the model's own maximum is %u", m->model_positions);
 }
 
 json_t *qs_memory_json(const qs_model_plan *p, const qd_hardware *hw) {
@@ -160,7 +221,7 @@ json_t *qs_plan_json(const qs_model_plan *p, const qd_hardware *hw, const qs_dec
   const qd_memory_plan *m = &p->plan;
   const qd_model_family *f = qd_family(m->arch);
   json_t *plan = json_pack(
-      "{s:s,s:I,s:s,s:s,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:s,s:s,s:I,s:I,s:I,s:I}", "family",
+      "{s:s,s:I,s:s,s:s,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:s,s:s,s:I,s:I,s:I,s:I,s:I,s:I}", "family",
       f ? f->name : "", "chunk", (json_int_t)m->chunk, "kv", m->kv_nvfp4 ? "nvfp4" : "bf16",
       "drafts", m->drafts, "total", (json_int_t)m->total, "weights", (json_int_t)m->weights,
       "draft_weights", (json_int_t)m->draft_weights, "state", (json_int_t)m->state, "kv_bytes",
@@ -168,7 +229,9 @@ json_t *qs_plan_json(const qs_model_plan *p, const qd_hardware *hw, const qs_dec
       (json_int_t)m->largest_buffer, "working_set", (json_int_t)qd_hardware_gpu_limit(hw),
       "verdict", qd_fit_name(qd_plan_fit(m, hw)), "fit", qd_fit_name(d->fit), "available",
       (json_int_t)d->available, "shortfall", (json_int_t)d->shortfall, "max_capacity_fits",
-      (json_int_t)p->max_fits, "max_capacity_tight", (json_int_t)p->max_tight);
+      (json_int_t)p->max_fits, "max_capacity_tight", (json_int_t)p->max_tight,
+      "engine_max_capacity", (json_int_t)m->max_capacity, "model_max_context",
+      (json_int_t)m->model_positions);
   if (plan)
     json_object_update(out, plan);
   json_decref(plan);

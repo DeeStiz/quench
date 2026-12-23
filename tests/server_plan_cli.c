@@ -2,7 +2,7 @@
 // (src/server_plan.c), as JSON, on this machine or a simulated Mac. For
 // tests/server_plan_test.py; the server itself needs Metal to build.
 //
-// server_plan_cli MODEL [--name NAME] [--capacity N] [--chunk N]
+// server_plan_cli MODEL [--name NAME] [--capacity N|max] [--chunk N]
 //   [--kv-cache bf16|nvfp4] [--prefill auto|bf16|int8] [--dflash DIR]
 //   [--no-dspark] [--no-tune]
 //   [--memory-gib G] [--gpu-family N] [--resident-gib G] [--switch]
@@ -52,7 +52,8 @@ int main(int argc, char **argv) {
     else if (!strcmp(a, "--name"))
       m.name = v, ++i;
     else if (!strcmp(a, "--capacity"))
-      m.capacity = (uint32_t)strtoul(v, NULL, 10), m.capacity_default = 0, ++i;
+      m.capacity = strcmp(v, "max") ? (uint32_t)strtoul(v, NULL, 10) : QS_CAPACITY_MAX,
+      m.capacity_default = 0, ++i;
     else if (!strcmp(a, "--chunk"))
       m.chunk = (uint32_t)strtoul(v, NULL, 10), ++i;
     else if (!strcmp(a, "--kv-cache"))
@@ -88,6 +89,20 @@ int main(int argc, char **argv) {
     hw.unified = 1;
     hw.metal4 = QD_HW_UNKNOWN;
     hw.os_major = hw.os_minor = 0;
+  }
+  if (m.capacity) {
+    // As quench-server resolves --capacity before it plans.
+    char why[1280];
+    uint32_t capacity;
+    if (qs_resolve_capacity(&m, known ? &hw : NULL, &capacity, why, sizeof why)) {
+      json_t *refused = json_pack("{s:s,s:I}", "capacity_error", why, "capacity",
+                                  (json_int_t)capacity);
+      json_dumpf(refused, stdout, JSON_COMPACT);
+      puts("");
+      json_decref(refused);
+      return 2;
+    }
+    m.capacity = capacity;
   }
   qs_model_plan plan;
   qs_decision fit;
