@@ -648,7 +648,7 @@ A trial on the 48 GiB M5 Max of verifying six or more rows with 16-row matrix-un
 | 8 | 10.64 ms | 8.20 ms |
 | 16 | none | 13.29 ms |
 
-A first run was discarded. It always timed the current kernels first, on a GPU that had been idle, and made them look two to three times slower.
+A first run was discarded. It always timed the current kernels first, on a GPU that had been idle, and some of them looked up to five times slower than in the second run.
 
 - **Routed experts are the largest part**, 4.8 of the 8.2 ms at eight rows. Grouping rows by expert into tiles was slower: 150 against 120 µs a layer at eight rows, and equal at 16 (237 and 238). On four coding replies, blocks of 3, 8 and 16 consecutive tokens used 17–19, 33–37 and 49–57 different experts a layer, of 24, 64 and 128 picks.
 - **Shared gate and up projections** did not gain at up to eight rows.
