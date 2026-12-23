@@ -40,11 +40,12 @@ static inline float step_inverse(device const float *squares, uint row, uint n,
 }
 
 // ---- Row times column products ----------------------------------------------
-// One weight column of K channels: BITS 4 or 8, MLX affine codes with a scale
-// and bias of type T (BF16 or F16) per group; BITS 0, BF16. `first` is where
-// the column starts, in words of `code` (BF16: in runs of 4 channels), so 32
-// bits reach 16 GiB. One offset takes a register where three pointers take
-// six, and the sums of a verify block need them.
+// One weight column of K channels: BITS 4, 5, 6 or 8, MLX affine codes with a
+// scale and bias of type T (BF16 or F16) per group; BITS 0, BF16. `first` is
+// where the column starts, in words of `code` (BF16: in runs of 4 channels), so
+// 32 bits reach 16 GiB. At 5 and 6 bits it counts runs of 8 channels, which are
+// BITS bytes long, and 32 bits reach 4 GiB. One offset takes a register where
+// three pointers take six, and the sums of a verify block need them.
 template <typename T> struct step_column_of {
   device const uint *code;
   device const T *scale, *bias;
@@ -58,7 +59,9 @@ static inline step_column_of<T> step_column_at(device const uint *w,
                                                device const T *scales,
                                                device const T *biases, uint n,
                                                uint K) {
-  return {w, scales, biases, n * (K / (BITS ? 32u / BITS : 4u))};
+  constexpr bool STREAM = BITS == 5u || BITS == 6u;
+  return {w, scales, biases,
+          n * (K / (STREAM ? 8u : BITS ? 32u / BITS : 4u))};
 }
 
 template <uint BITS> struct step_vector { typedef half4 type; };
@@ -82,6 +85,21 @@ static inline void step_weights(step_column_of<T> c, uint at, uint shift,
     for (uint i = 0; i < V; ++i) {
       uint4 shifts = uint4(0, 4, 8, 12) + 16u * (i & 1u);
       v[i] = W(fma(float4((uint4(w[i / 2u]) >> shifts) & 15u), s, b));
+    }
+  } else if constexpr (BITS == 5u || BITS == 6u) {
+    uint run = c.first + at / 8u, group = run >> (shift - 3u);
+    float4 s = float(c.scale[group]), b = float(c.bias[group]);
+    constexpr uint MASK = (1u << BITS) - 1u;
+    const uint4 step = uint4(0, 1, 2, 3) * BITS;
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < V / 2u; ++i) {
+      // A run starts on a byte, and two words hold its 40 or 48 bits.
+      uint byte = (run + i) * BITS, off = (byte & 3u) * 8u;
+      uint2 w = uint2(*(device const packed_uint2 *)(c.code + (byte >> 2)));
+      uint low = (w.x >> off) | ((w.y << (31u - off)) << 1u);
+      uint high = (low >> (4u * BITS)) | ((w.y >> off) << (32u - 4u * BITS));
+      v[2u * i] = W(fma(float4((uint4(low) >> step) & MASK), s, b));
+      v[2u * i + 1u] = W(fma(float4((uint4(high) >> step) & MASK), s, b));
     }
   } else {
     uint word = c.first + at / 4u, group = word >> (shift - 2u);

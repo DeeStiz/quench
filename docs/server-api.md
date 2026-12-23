@@ -59,6 +59,23 @@ Decode steps and copied-draft verification use [`src/qwen35_step.metal`](../src/
 
 These kernels round to BF16 less often than the row kernels, so a decoded ID's logits differ slightly from a prefill of the same IDs, which is a second way a resumed conversation can differ from a fresh one. A block of copied drafts gives each row the bits of a one-row step, so copies never change the output. Set `QUENCH_QWEN35_DECODE=rows` to decode on the row kernels. `make qwen35-decode-accuracy QWEN35_MODEL=DIR` holds the decode kernels to them on a real checkpoint and compares runs with and without copies.
 
+#### Qwen3.5 weight formats
+
+The dense Qwen3.5 and Qwen3.8 models load from BF16 files and from MLX files:
+
+| Codes | Groups | Examples |
+| --- | --- | --- |
+| 4 or 8 bits, one setting for the file | 32, 64 or 128 | `mlx-community/Qwen3.8-27B-4bit` |
+| 5 or 6 bits, one setting for the file | 64 | `lmstudio-community/Qwen3.8-27B-MLX-5bit`, `…-6bit` |
+| 4, 5, 6 and 8 bits, chosen per matrix | 64 | `Jundot/Qwen3.8-27B-oQ4e-mtp`, `mlx-community/Qwen3.5-4B-OptiQ-4bit` |
+
+- **Checks.** Each matrix's width comes from the `quantization` block of `config.json` and must match the shapes of its codes, scales and biases. Quench refuses anything else and names the matrix: MXFP4 and MXFP8, 3-bit codes, F16 scales, and groups of 32 in a file with per-matrix settings.
+- **Public files.** Of 69 checked by their settings and tensor headers on December 22, 2026, 63 pass. Six are refused: three MXFP4 or MXFP8 files, two with groups of 32 in some matrices and one with F16 scales.
+- **Kernels.** 5 and 6-bit matrices have their own row, step and prefill kernels in the same files as the 4 and 8-bit ones. Gate and up projections of different widths run as two projections instead of one.
+- **MTP heads** in these files are not loaded, and `quench check` leaves them out.
+
+No published 5-bit, 6-bit or mixed file has been run, because none was downloaded. [The results](experiments.md#december-23-2026-mlx-files-with-other-widths-for-qwen35) are from copies of 4-bit files in those formats. They match FP32 as closely as the 4-bit file does.
+
 #### Qwen3.5 conversation reuse
 
 `src/qwen35_park.c` keeps the IDs the device holds (the prompt and every output ID fed back) and a mark: each GatedDeltaNet visit's conv window and recurrent state, the logits and the greedy ID at the end of the last prompt. Attention caches are position indexed, so resuming at the prompt restores only the mark and overwrites the later rows.
@@ -74,7 +91,7 @@ These kernels round to BF16 less often than the row kernels, so a decoded ID's l
 
 With `--park` and `--park-gib`, a request that shares nothing with the live conversation first copies it to host memory: the rolling state, the attention rows it filled and its marks: up to three times the rolling state (BF16 logits plus each linear-attention visit's conv window and F32 recurrent state) plus `2 × kv_heads × head_dim × 2` bytes per position for each full-attention visit. The oldest is dropped first. A prompt cancelled between chunks drops the live conversation; parked ones stay. `make qwen35-park-test` (portable) checks the store with host buffers.
 
-For a primary Qwen3.5 model, use `--kv-cache bf16` (or opt-in `--kv-cache nvfp4` for full-attention layers with `head_dim 256`, which turns copies off). A server-wide `--kv-cache nvfp4` leaves Qwen3.5 alternates on BF16 unless named explicitly (`NAME=nvfp4`). The loader accepts BF16 weights and uniform MLX affine U32 matrices at 4 or 8 bits with BF16 scales and biases, in groups of 32, 64 or 128. Embeddings, dense projections and restricted heads read codes directly in Metal. The kernels round each unpacked value to BF16 before multiplication. Per-head `A_log` decay vectors may be BF16 or F32. [Checkpoint validation](archive/adapter-qualification.md#qwen35-packed-decode) compares all logits and Metal allocation with a BF16 control for 0.8B and 4B Q4 models.
+For a primary Qwen3.5 model, use `--kv-cache bf16` (or opt-in `--kv-cache nvfp4` for full-attention layers with `head_dim 256`, which turns copies off). A server-wide `--kv-cache nvfp4` leaves Qwen3.5 alternates on BF16 unless named explicitly (`NAME=nvfp4`). The loader accepts [BF16 and MLX affine weights](#qwen35-weight-formats). Embeddings, dense projections and restricted heads read codes directly in Metal. The kernels round each unpacked value to BF16 before multiplication. Per-head `A_log` decay vectors may be BF16 or F32. [Checkpoint validation](archive/adapter-qualification.md#qwen35-packed-decode) compares all logits and Metal allocation with a BF16 control for 0.8B and 4B Q4 models.
 
 ### Sandflow Dust 9B
 

@@ -486,9 +486,15 @@ class Check(unittest.TestCase):
         self.assertEqual(plan["model"], str(root))
 
     def test_single_file_qwen35(self):
-        write_model(self.root / "q35", QWEN35, [("language_model.w", "BF16", [64])], index=False)
+        text = ("language_model.w", "BF16", [64])
+        write_model(self.root / "q35", QWEN35, [text], index=False)
         plan, _ = self.check(str(self.root / "q35"), "--memory-gib", "64", code=0)
         self.assertEqual(plan["family"], "qwen3_5")
+        # The engine does not load a draft head.
+        draft = ("language_model.mtp.fc.weight", "BF16", [4096, 4096])
+        write_model(self.root / "q35-mtp", QWEN35, [text, draft], index=False)
+        same, _ = self.check(str(self.root / "q35-mtp"), "--memory-gib", "64", code=0)
+        self.assertEqual(same["weights"], plan["weights"])
 
     def test_layer_lists_follow_the_engine(self):
         # Nemotron-H: the engine reads hybrid_override_pattern, layers_block_type

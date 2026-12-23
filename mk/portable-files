@@ -283,6 +283,7 @@ src/nemotron_h_park.c
 src/nemotron_h_park.h
 src/qwen35_park.c
 src/qwen35_park.h
+mk/qwen35_formats.mk
 mk/qwen35_park.mk
 src/target_sampling.c
 src/decode_loop.c
@@ -314,6 +315,7 @@ tests/gemma4_config_test.c
 tests/gemma4_ops_test.c
 tests/gemma4_park_test.c
 tests/nemotron_h_park_test.c
+tests/qwen35_formats_test.c
 tests/qwen35_park_test.c
 tests/http_body_test.c
 tests/qwen4_sampler_test.c
