@@ -29,6 +29,15 @@ static uint32_t count_ops(const qd_op *ops, uint32_t n, const char *kernel) {
   return found;
 }
 
+// The barrier planner accepts a kernel without a signature, but the library
+// has none for a misspelled one.
+static void known(const char *kernel) {
+  if (qd_lookup(kernel))
+    return;
+  fprintf(stderr, "no kernel is called %s\n", kernel);
+  exit(1);
+}
+
 static void check(uint32_t hidden, uint32_t inter, uint32_t heads, uint32_t kv_heads,
                   uint32_t layers, bool qk_norm, bool tied, bool steps) {
   static qd_op ops[QD_DECODER_MAX_OPS];
@@ -81,6 +90,8 @@ static void check(uint32_t hidden, uint32_t inter, uint32_t heads, uint32_t kv_h
         assert(!count_ops(ops, n, "q35_argmax") == (output != QD_DECODER_LAST));
         assert(count_ops(ops, n, "vocab_argmax_rows_p2") == (output == QD_DECODER_VERIFY));
         assert(!qd_plan_ops(ops, n, plan));
+        for (uint32_t i = 0; i < n; ++i)
+          known(ops[i].kernel);
         // Every norm is the one its place asks for, the last one the model's.
         for (uint32_t i = 0; i < n; ++i)
           if (!strcmp(ops[i].kernel, "decoder_heads"))
@@ -101,6 +112,10 @@ static void check(uint32_t hidden, uint32_t inter, uint32_t heads, uint32_t kv_h
 
 int main(void) {
   assert(!qd_decoder_register() && !qd_decoder_register());
+  uint32_t kernels;
+  const char *const *names = qd_decoder_kernels(&kernels);
+  for (uint32_t i = 0; i < kernels; ++i)
+    known(names[i]);
   for (int steps = 0; steps < 2; ++steps) {
     check(1024, 3072, 16, 8, 28, true, true, steps);
     check(4096, 12288, 32, 8, 36, true, false, steps);

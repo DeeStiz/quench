@@ -21,7 +21,7 @@ static const char *const k_kernels[] = {
     "decoder_heads",        "decoder_residual_norm", "mg15_kv_append",
     "mg15_global_gqa_parts", "mg15_global_gqa_pair",  "mg15_global_gqa_quad",
     "mg15_attn_merge",      "mg15_prefill_global",   "vocab_argmax_rows_p1",
-    "vocab_argmax_rows_p2", "mg15_affine_embed",
+    "vocab_argmax_rows_p2", "affine_embed",
 };
 
 // From this many rows attention runs as a prompt chunk.
@@ -47,6 +47,13 @@ static uint32_t take(qd_decoder_graph *f, uint64_t bytes) {
   return qd_scratch_alloc(&f->scratch, bytes, f->error, sizeof f->error);
 }
 
+// op, which src/affine_format.c filled, with x, w and y for its buffers.
+static void emit_affine(q35_graph *g, const qd_op *op, uint32_t x, const qd_decoder_matrix *w,
+                        uint32_t y) {
+  q35_emit(g, op->kernel, B(x, w->weight, w->scales, w->biases, y), op->count, op->params, 6,
+           op->groups[0], op->groups[1], op->groups[2], op->width);
+}
+
 static void project(q35_graph *g, uint32_t x, qd_decoder_matrix w, uint32_t y, uint32_t K,
                     uint32_t N, uint32_t rows) {
   qd_op op = {0};
@@ -55,18 +62,18 @@ static void project(q35_graph *g, uint32_t x, qd_decoder_matrix w, uint32_t y, u
   else if (qd_affine_project(w.format, K, N, rows, &op))
     g->failed = 1;
   else
-    q35_emit(g, op.kernel, B(x, w.weight, w.scales, w.biases, y), op.count, op.params, 6,
-             op.groups[0], op.groups[1], op.groups[2], op.width);
+    emit_affine(g, &op, x, &w, y);
 }
 
 static void embed(const qd_decoder_graph *f, q35_graph *g, uint32_t x, uint32_t rows) {
   const qd_decoder_matrix *w = &f->embed;
+  qd_op op = {0};
   if (!w->format.bits)
     q35_op_embed(g, f->io_ids, w->weight, x, f->c.hidden, rows);
+  else if (qd_affine_embed(w->format, f->c.hidden, rows, 0.0f, &op))
+    g->failed = 1;
   else
-    EMIT(g, "mg15_affine_embed", B(f->io_ids, w->weight, w->scales, w->biases, x),
-         B(f->c.hidden, rows, 0, w->format.bits, w->format.group, w->format.table == QD_TYPE_F16),
-         1, rows, 1, 256);
+    emit_affine(g, &op, f->io_ids, w, x);
 }
 
 // silu(gate) * up of the normed rows n. A prompt chunk computes both in one
