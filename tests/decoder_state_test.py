@@ -47,7 +47,7 @@ def scores(path, count, vocab):
 
 
 def judge(model, folder):
-    folder, failed, net = Path(folder), False, None
+    folder, failed = Path(folder), False
     saved = json.loads((folder / "replies.json").read_text())
     limit = oracle.F16_KL if oracle.f16(model) else PLAIN_KL
     if json.loads(Path(model, "config.json").read_text())["model_type"].startswith("gemma4"):
@@ -61,11 +61,8 @@ def judge(model, folder):
             failed = True
             print(f"FAILED {label}: one reply stops at {at}")
             continue
-        if not net:
-            net = oracle.load(model)
-            oracle.to_f32(net)
         ids = want["ids"] + want["out"][:at]
-        f32 = np.array(oracle.logits(net, ids)[-at - 1:])
+        f32 = np.array(oracle.f32_logits(model, [ids])[0][-at - 1:])
         below = [float(f32[-1].max() - f32[-1][r["out"][at]]) for r in (got, want)]
         ok = max(below) <= MARGIN
         note = f"{below[0]:.3f} and {below[1]:.3f} below the best FP32 logit"

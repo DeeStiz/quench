@@ -37,6 +37,9 @@ FAMILIES = {
     "qwen3, prompts open <think>": ("qwen3", CHATML),
     "llama": ("llama", ["<|begin_of_text|>", "<|end_of_text|>", "<|start_header_id|>", "<|end_header_id|>",
                         "<|eom_id|>", "<|eot_id|>", "<|python_tag|>"]),
+    "glm": ("glm4_moe_lite", ["<|endoftext|>", "[gMASK]", "<sop>", "<|system|>", "<|user|>", "<|assistant|>",
+                              "<|observation|>", "<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>",
+                              "</tool_response>", "<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>"]),
     "muse_glimmer": ("muse_glimmer_text", ["<|begin_of_text|>", "<|end_of_text|>", "<|start|>", "<|message|>",
                                           "<|eot|>", "<|eom|>"]),
     "inkling2": ("inkling2_loop", ["<|endoftext|>", "<|message_system|>", "<|message_user|>", "<|message_model|>",
@@ -76,12 +79,22 @@ LLAMA = (
     "{{ c.function.arguments|tojson }}{% endif %}}{% endfor %}<|eot_id|>{% endfor %}"
     "<|start_header_id|>assistant<|end_header_id|>\n\n"
 )
-STOPS = ["<|eot_id|>", "<|im_end|>", "</s>", "<|eot|>", "<|content_model_end_sampling|>", "<|tool_response>", "<turn|>"]
+# In the form of GLM-4.7-Flash's.
+GLM = (
+    "[gMASK]<sop>{% if tools %}<|system|>\n{% for t in tools %}{{ t|tojson }}\n{% endfor %}{% endif %}"
+    "{% for m in messages %}{% if m.role == 'tool' %}{% if loop.first or messages[loop.index0 - 1].role != 'tool' %}"
+    "<|observation|>{% endif %}<tool_response>{{ m.content }}</tool_response>{% else %}<|{{ m.role }}|>"
+    "{% if m.role == 'assistant' %}</think>{% endif %}{{ m.content }}{% for c in m.tool_calls or [] %}"
+    "<tool_call>{{ c.function.name }}{% for k, v in c.function.arguments.items() %}<arg_key>{{ k }}</arg_key>"
+    "<arg_value>{{ v if v is string else v|tojson }}</arg_value>{% endfor %}</tool_call>{% endfor %}{% endif %}"
+    "{% endfor %}<|assistant|>{{ '</think>' if enable_thinking is false else '<think>' }}"
+)
+STOPS = ["<|observation|>", "<|eot_id|>", "<|im_end|>", "</s>", "<|eot|>", "<|content_model_end_sampling|>", "<|tool_response>", "<turn|>"]
 # Tokens that cross the seams of a reply's structure.
 PIECES = ['{"', '":', '": ', '", "', '"}', '"]', "}}", '{"a', "\n\n", ">\n", "\n<", "</", "=\"", "\n</", "</parameter",
           ">\n<", "true", "null", "false", '"\n', "\r\n", "&lt;", "é", "日本", "\U0001f600", " to", "=self", "=user",
           "assistant", 'name="', '">', "Paris", "12", "-1", ".5", "call:",
-          '"name"', '"parameters"', '"arguments"', ': {}', "</atem:parameter>", "</atem:invoke>", "\n</parameter>\n", "</function>", "</tool_call>", '<|"|']
+          '"name"', '"parameters"', '"arguments"', ': {}', "</atem:parameter>", "</atem:invoke>", "\n</parameter>\n", "</function>", "</tool_call>", '<|"|', "</arg", "_value>", "</arg_value"]
 
 
 def byte_names():
@@ -154,8 +167,12 @@ def write_tokenizer(root, family):
         if model_type == "llama":
             config |= {"architectures": ["LlamaForCausalLM"], "eos_token_id": len(pieces) + specials.index("<|eot_id|>")}
             (root / "tokenizer_config.json").write_text(json.dumps({"chat_template": LLAMA}))
+        if family == "glm":
+            config |= {"architectures": ["Glm4MoeLiteForCausalLM"], "eos_token_id": [
+                len(pieces) + specials.index(s) for s in ("<|endoftext|>", "<|user|>", "<|observation|>")]}
+            (root / "tokenizer_config.json").write_text(json.dumps({"chat_template": GLM}))
         (root / "tokenizer.json").write_text(json.dumps({
-            "normalizer": None if family == "lfm3" else {"type": "NFC"},
+            "normalizer": None if family in ("lfm3", "glm") else {"type": "NFC"},
             "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
                 {"type": "Split", "pattern": {"Regex": SPLIT}, "behavior": "Isolated", "invert": False},
                 {"type": "ByteLevel", "add_prefix_space": False, "use_regex": False}]},
@@ -338,7 +355,8 @@ def template_calls(chat, tools, count=2):
     starts = [text.rfind(o) for o in ("<|message_model|>get_weather", " to=get_weather<|message|>",
                                       "<|tool_call>call:get_weather{", "<tool_call>\n<function=get_weather>",
                                       '<tool_call>\n{"name": "get_weather"', '{"name": "get_weather", "parameters"',
-                                      "[TOOL_CALLS]get_weather")]
+                                      "[TOOL_CALLS]get_weather",
+                                      "<tool_call>get_weather<arg_key>")]
     if max(starts) < 0: # Llama's own template takes only one
         return template_calls(chat, tools, 1) if count == 2 else None
     said = text[max(starts):]
@@ -398,7 +416,7 @@ def check(name, directory, cli, chat_cli, samples, untidy, may_think):
             problem = wrong_with(request, reply)
             if problem:
                 fail(problem, f"{json.dumps(request['tools'][0]['function']['parameters'])}\n"
-                              f"  {json.dumps(reply['tool_calls'])}")
+                              f"  {json.dumps(reply)[:600]}")
     for _ in range(untidy // 2):
         request = {"calls": "auto", "tools": TOOLS, "schema": call_like(rng)}
         for reply in grammar({**request, "samples": 6}).get("replies", []):

@@ -477,11 +477,58 @@ class Check(unittest.TestCase):
         self.assertEqual(r.returncode, 0)
         self.assertIn("usage", r.stdout)
 
+    def test_latent_attention_plans_one_small_cache(self):
+        """A GLM of two layers: 576 BF16 values per layer and position, whatever its heads."""
+        h, tensors = 512, []
+
+        def packed(name, *shape):
+            *rows, k = shape
+            tensors.append((name + ".weight", "U32", [*rows, k // 8]))
+            tensors.extend((f"{name}.{table}", "BF16", [*rows, k // 64]) for table in ("scales", "biases"))
+
+        packed("model.embed_tokens", 128, h)
+        packed("lm_head", 128, h)
+        tensors.append(("model.norm.weight", "BF16", [h]))
+        for i in range(2):
+            at = f"model.layers.{i}."
+            tensors += [(at + name + ".weight", "BF16", [n]) for name, n in (
+                ("input_layernorm", h), ("post_attention_layernorm", h), ("self_attn.q_a_layernorm", 64),
+                ("self_attn.kv_a_layernorm", 512))]
+            packed(at + "self_attn.q_a_proj", 64, h)
+            packed(at + "self_attn.q_b_proj", 4 * 256, 64)
+            packed(at + "self_attn.kv_a_proj_with_mqa", 576, h)
+            packed(at + "self_attn.embed_q", 4, 512, 192)
+            packed(at + "self_attn.unembed_out", 4, 256, 512)
+            packed(at + "self_attn.o_proj", h, 4 * 256)
+            mlp = [("mlp.", ())]
+            if i:
+                tensors += [(at + "mlp.gate.weight", "BF16", [16, h]),
+                            (at + "mlp.gate.e_score_correction_bias", "F32", [16])]
+                mlp = [("mlp.shared_experts.", ()), ("mlp.switch_mlp.", (16,))]
+            for part, count in mlp:
+                packed(at + part + "gate_proj", *count, 192, h)
+                packed(at + part + "up_proj", *count, 192, h)
+                packed(at + part + "down_proj", *count, h, 192)
+        root = self.root / "glm"
+        write_model(root, {
+            "model_type": "glm4_moe_lite", "architectures": ["Glm4MoeLiteForCausalLM"], "hidden_size": h,
+            "intermediate_size": 192, "moe_intermediate_size": 192, "vocab_size": 128, "num_hidden_layers": 2,
+            "num_attention_heads": 4, "num_key_value_heads": 4, "q_lora_rank": 64, "kv_lora_rank": 512,
+            "n_routed_experts": 16, "num_experts_per_tok": 4, "n_shared_experts": 1, "first_k_dense_replace": 1,
+            "routed_scaling_factor": 1.8, "max_position_embeddings": 65536, "rms_norm_eps": 1e-5,
+            "rope_theta": 1e6}, tensors)
+        plan, _ = self.check(str(root), "--memory-gib", "64", "--capacity", "4096", code=0)
+        self.assertEqual((plan["family"], plan["per_position"]), ("glm", 2 * 576 * 2))
+        self.assertEqual(plan["kv_bytes"], 2 * 4096 * 576 * 2)
+        more, _ = self.check(str(root), "--memory-gib", "64", "--capacity", "4096", "--chunk", "1024", code=0)
+        self.assertLess(more["scratch"], plan["scratch"])
+
     def test_unsupported_models_name_a_relative(self):
         cases = (("qwen5_moe", "qwen4", "a newer version of"),
                  ("gemma5", "gemma4", "a newer version of"),
                  ("gemma3", "gemma4", "an older relative of"),
                  ("qwen3", "qwen3_5", "an older relative of"),
+                 ("glm4_moe_lite", "glm", "a variant of"),  # without GLM's class
                  ("llama", "llama", "a variant of"),  # without Llama's class
                  ("qwen3_asr", None, None), ("phi3", None, None))
         for model_type, nearest, relation in cases:
@@ -492,6 +539,20 @@ class Check(unittest.TestCase):
             self.assertEqual(plan["nearest_family"], nearest, model_type)
             self.assertEqual(plan.get("relation"), relation, model_type)
             self.assertEqual(plan["weights_bytes"], 128)
+        # GLM-5.4 by name, with what it needs. Only its config and index are here.
+        glm = self.root / "glm54"
+        glm.mkdir()
+        (glm / "config.json").write_text(json.dumps({"model_type": "glm_loop", "text_config": {
+            "model_type": "glm_loop_text", "num_hidden_layers": 78, "kv_lora_rank": 512, "qk_rope_head_dim": 64}}))
+        (glm / "model.safetensors.index.json").write_text(json.dumps(
+            {"metadata": {"total_size": 780 * 10**9}, "weight_map": {"a": "model-00001.safetensors"}}))
+        plan, _ = self.check(str(glm), "--memory-gib", "48", "--capacity", "1000", code=3)
+        self.assertEqual((plan["name"], plan["nearest_family"], plan["relation"]), ("GLM-5.4", "glm", "related to"))
+        self.assertEqual((plan["weights_bytes"], plan["kv_bytes"]), (780 * 10**9, 78 * 576 * 2 * 1000))
+        text = subprocess.run([RUNNER, "check", str(glm), "--memory-gib", "48"], capture_output=True, text=True).stdout
+        self.assertIn("This is GLM-5.4. It runs its middle layers twice", text)
+        self.assertIn("726.4 GiB, which exceeds", text)
+        self.assertIn("5.5 GiB more for 65536 positions", text)
         # Without a readable index, the size comes from the files.
         write_model(self.root / "odd", {"model_type": "odd"}, [("weird.w", "BF16", [64])],
                     index=False)

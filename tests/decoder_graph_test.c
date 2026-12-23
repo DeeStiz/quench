@@ -1,5 +1,5 @@
 // The shared decoder's graph for the shapes of Qwen3 0.6B and 8B and Llama 3.2
-// 1B and 3B: what a step records, and that a primed pool holds every later step (no GPU, no model).
+// 1B and 3B, and of GLM-4.7-Flash: what a step records, and that a primed pool holds every later step (no GPU, no model).
 #include "../src/decoder_graph.h"
 
 #include <assert.h>
@@ -118,6 +118,84 @@ static void check(uint32_t hidden, uint32_t inter, uint32_t heads, uint32_t kv_h
   free(f);
 }
 
+static q35_matrix shared(uint32_t *next, uint8_t bits) {
+  qd_decoder_matrix w = matrix(next);
+  w.format.bits = bits;
+  return qd_decoder_shared_matrix(w);
+}
+
+// Latent attention in every layer, and experts after the dense ones.
+static void check_glm(uint32_t layers, uint32_t dense, bool with_shared, uint8_t bits) {
+  static qd_op ops[QD_DECODER_MAX_OPS];
+  static uint8_t plan[QD_DECODER_MAX_OPS];
+  qd_decoder_graph *f = calloc(1, sizeof *f);
+  assert(f);
+  table = QD_TYPE_BF16;
+  f->c = (qd_decoder_config){.hidden = 2048, .inter = 10240, .vocab = 154880, .layers = layers,
+                             .heads = 20, .kv_heads = 1, .head_dim = 256, .max_positions = 202752,
+                             .eps = 1e-5f, .rope = {.theta = 1e6f}, .latent = true, .q_rank = 768,
+                             .experts = 64, .top_k = 4, .expert_inter = 1536,
+                             .shared_inter = with_shared ? 1536 : 0, .dense_layers = dense,
+                             .expert_scale = 1.8f, .steps = true};
+  f->capacity = CAPACITY;
+  uint32_t next = 1, n;
+  f->embed = matrix(&next);
+  f->head = matrix(&next);
+  uint32_t *single[] = {&f->norm, &f->frequencies, &f->io_ids, &f->dummy, &f->logits, &f->pairs,
+                        &f->token, &f->row_values, &f->row_ids, &f->row_tokens};
+  for (size_t i = 0; i < sizeof single / sizeof *single; ++i)
+    *single[i] = take(&next);
+  for (uint32_t i = 0; i < layers; ++i) {
+    qd_decoder_layer *l = &f->layer[i];
+    *l = (qd_decoder_layer){.attention_norm = take(&next), .mlp_norm = take(&next),
+                            .o = matrix(&next), .gate = matrix(&next), .up = matrix(&next),
+                            .down = matrix(&next)};
+    l->latent = (qd_latent_layer){shared(&next, bits), shared(&next, bits), shared(&next, bits),
+                                  shared(&next, bits), shared(&next, bits), take(&next),
+                                  take(&next),         take(&next)};
+    l->experts = (qd_expert_layer){{.weight = take(&next)}, take(&next), shared(&next, bits),
+                                   shared(&next, bits), shared(&next, bits)};
+  }
+  f->scratch.create = counter;
+  f->scratch.context = &next;
+  f->scratch.lowest_handle = 1;
+  if (qd_decoder_graph_prime(f, CHUNK, VERIFY, ops, QD_DECODER_MAX_OPS)) {
+    fprintf(stderr, "GLM: %s\n", f->error);
+    exit(1);
+  }
+  uint64_t bytes = f->scratch.bytes;
+  uint32_t starts[] = {0, 1, 700, CAPACITY - CHUNK}, moe = layers - dense;
+  char glu[64], heads[64];
+  snprintf(glu, sizeof glu, "expert_glu_q%u", bits);
+  snprintf(heads, sizeof heads, "latent_heads_q%u", bits);
+  for (size_t s = 0; s < sizeof starts / sizeof *starts; ++s)
+    for (uint32_t rows = 1; rows <= CHUNK; rows += rows < 20 ? 1 : 41)
+      for (int output = QD_DECODER_STATE; output <= QD_DECODER_VERIFY; ++output) {
+        if (output == QD_DECODER_VERIFY && rows > VERIFY)
+          continue;
+        if (qd_decoder_graph_build(f, starts[s], rows, output, ops, QD_DECODER_MAX_OPS, &n)) {
+          fprintf(stderr, "GLM at %u, %u rows: %s\n", starts[s], rows, f->error);
+          exit(1);
+        }
+        for (uint32_t i = 0; i < n; ++i)
+          known(ops[i].kernel);
+        bool state = output == QD_DECODER_STATE;
+        bool step = output == QD_DECODER_VERIFY || (rows == 1 && !state);
+        assert(count_ops(ops, n, "latent_append") == layers);
+        assert(count_ops(ops, n, "latent_prefill") == (step ? 0 : layers - state));
+        assert(count_ops(ops, n, "latent_merge") == (step ? layers : 0));
+        assert(count_ops(ops, n, "expert_plan") == (step ? 0 : moe - (state && moe)));
+        assert(count_ops(ops, n, "expert_route") == moe - (state && moe));
+        assert(count_ops(ops, n, glu) == (step ? moe : 0));
+        assert(count_ops(ops, n, heads) >= (step ? layers : 0));
+        assert(!qd_plan_ops(ops, n, plan));
+      }
+  assert(f->scratch.bytes == bytes); // the primed pool holds every shape
+  assert(qd_decoder_cache_bytes(&f->c, 100) == 100 * 576 * 2 && qd_decoder_caches(&f->c) == 1);
+  qd_scratch_free(&f->scratch);
+  free(f);
+}
+
 int main(void) {
   assert(!qd_decoder_register() && !qd_decoder_register());
   uint32_t kernels;
@@ -132,6 +210,10 @@ int main(void) {
     check(3072, 8192, 24, 8, 128, 28, false, true, steps);
     check(2048, 8192, 32, 8, 64, 16, false, true, steps); // Llama 3.2 1B
   }
+  for (uint8_t bits = 4; bits <= 8; bits += bits == 6 ? 2 : 1)
+    check_glm(47, 1, true, bits);
+  check_glm(3, 3, true, 4);  // no expert layers at all
+  check_glm(3, 0, false, 4); // and nothing else, without an MLP beside them
   qd_decoder_config c = {.kv_heads = 8, .head_dim = 128};
   assert(qd_decoder_cache_bytes(&c, 100) == 100 * 8 * 128 * 2);
   puts("decoder graph: ok");

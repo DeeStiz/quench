@@ -355,6 +355,13 @@ src/decoder_config.h
 src/decoder_config.c
 src/decoder_graph.h
 src/decoder_graph.c
+src/latent_attention.h
+src/latent_attention.c
+src/latent_attention.metal
+src/expert_layer.h
+src/expert_layer.c
+src/expert_layer.metal
+src/expert_runs.h
 src/plan_decoder.c
 src/decoder.metal
 src/decoder_attention.metal

@@ -82,6 +82,45 @@ Verified from Hub `encoder/config.json` and model card:
 - 763B total parameters, 40 layers, `H = 5120`, `head_dim = 512`, `max_position_embeddings = 1M`.
 - Exceeds 48 GiB unified memory even at 2–4 bits/param; requires a dedicated SSD-streaming/Mac-Studio architecture and custom MLA/attention kernels. Not planned for the 48 GiB M5 Max target.
 
+### GLM-5.4
+
+`zai-org/GLM-5.4` (`glm_loop`) runs its middle layers twice. `quench check` names it, refuses it and works out its attention cache. Agreed December 23, 2026: the loop engine waits for a looped GLM that fits a Mac. [GLM-4.7-Flash](runtime.md#shared-decoder) runs today and has the same latent attention and the same kind of expert layers. What follows comes from the model's config and tensor index, the [open transformers pull request](https://github.com/huggingface/transformers/pull/52355) at `253bd4a`, and vLLM's and xLLM's code for it, read on December 23. None of it has been run here.
+
+**Size.** The published MXFP8 files are 780 GB, for about 754 billion parameters. A 4-bit copy would be near 424 GB and a 2-bit one 212 to 236 GB (estimates), so no Mac with 48 GB can hold it.
+
+| Setting | GLM-5.4 | GLM-4.7-Flash |
+| --- | --- | --- |
+| Layers | 78 stored, 106 run | 47 |
+| Width, heads | 6,144, 64 | 2,048, 20 |
+| Latent attention: query rank, cached row | 2,048, 576 values | 768, 576 values |
+| Experts per layer, used per token | 256, 8 | 64, 4 |
+| Leading dense layers | 3 | 1 |
+| Attention | to 2,048 selected positions | to all positions |
+| Context | 1M | 202,752 |
+| Other parts | one MTP layer, a 24-layer image encoder | none in the MLX file |
+
+**The loop.** Layers 0–25 run once, layers 26–53 twice and layers 54–77 once. The second pass uses the same weights, so the model does 36% more work with no more to store. After each pass *k* a gate decides, for each position, how much of the pass to keep:
+
+```text
+beta = sigmoid(gate_k(rms_norm(x_in)))      # the norm has no weights, the gate is one row and a bias
+x    = x_in + beta * (x_out - x_in)
+```
+
+The gates are `loop_region_gate_1_0` and `loop_region_gate_1_1`.
+
+**Selected positions.** One layer in four has an indexer, which scores every earlier position with 32 small heads of 128 values and keeps the best 2,048. The three layers after it use the same positions. Layers in the second pass have no indexer. Each attends in one softmax to two sets of keys: its own from the last 128 tokens, and those its first pass saw, at the positions the first pass had selected. A token in both sets counts twice. Layers from 54 on continue with the selection the first pass ended with.
+
+**What an engine needs:**
+
+| Part | State here |
+| --- | --- |
+| Latent attention, expert layers | Built as modules that know no family: `src/latent_attention.{h,c,metal}`, `src/expert_layer.{h,c,metal}` |
+| A schedule that visits layers twice | [Sabi-Noema](sabi.md) has one (`q35_visits`), with a whole cache for each visit and learned attention over depth in place of the gate |
+| Gate after a pass | Missing, one small kernel |
+| Indexer and attention to selected positions | Missing. NemoChonk [selects keys](nemochonk.md) too, by another rule |
+| Cache for the second pass | Missing. It needs only a ring of 128 rows per layer, about 4 MB in all |
+| Undoing a rejected draft | The ring must keep rows from before the draft, and the selection has to be restored with them |
+
 ## Shared decoder for standard language models
 
 Agreed December 22, 2026. The [template interpreter](#prompt-templates) is built, but no model uses it yet. The rest isn't built.
@@ -108,7 +147,7 @@ A model goes to the adapter that already runs its layer types. The shared decode
 | `qwen3` | Shared decoder | YaRN RoPE scaling, which the most popular build (DeepSeek-R1-0528-Qwen3-8B) needs | 177,000 |
 | `llama` | Shared decoder | Nothing for 3.1 and 3.2 text models | 328,000 |
 | `gpt_oss` 20B | Shared decoder | MXFP4 experts, attention sinks, biases, YaRN RoPE scaling, a reply parser | 164,000 |
-| `qwen3_moe` | Shared decoder | Expert layers: 8 of 128 experts per token | 71,000 |
+| `qwen3_moe` | Shared decoder | A softmax router. GLM-4.7-Flash brought the [expert layers](runtime.md#shared-decoder), 8 of 128 experts per token fit them | 71,000 |
 | `qwen3_5_moe` | `qwen35` adapter | Expert layers. Its attention, GatedDeltaNet and tokenizer are ones the adapter has | 255,000 |
 | Gemma 4 E2B, E4B | `gemma4` adapter | Nothing for [text](google-models.md#e2b-and-e4b). Images and audio need their own encoders | 1,220,000 |
 | Text-only LFM3 | `lfm3` adapter | Accepting a config without `text_config` | 8,000 |

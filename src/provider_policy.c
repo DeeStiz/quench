@@ -233,6 +233,21 @@ static const qd_provider_policy k_policies[] = {
         .plain_temp = 0.6f,
         .plain_top_p = 0.9f,
     },
+    {
+        // generation_config.json, and the model card for top-p.
+        .arch = QD_ARCH_GLM,
+        .display_name = "GLM-4.7-Flash",
+        .prefill_progress_sse = 1,
+        .media_label = "images",
+        .default_chunk = 2048,
+        .default_capacity = 32768,
+        .default_copy_gram = 8,
+        .batch_verify = 1,
+        .think_temp = 1.0f,
+        .think_top_p = 0.95f,
+        .plain_temp = 1.0f,
+        .plain_top_p = 0.95f,
+    },
 };
 
 const qd_provider_policy *qd_provider_policy_for_arch(qd_arch arch) {

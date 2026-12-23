@@ -41,8 +41,6 @@ static const char *const staged[WIDTHS] = {"affine_staged_q4", "affine_staged_q5
 #define EXPERT_DOWN(BITS)                                                      \
   {"gemma4_moe_down_q" #BITS, 7, BIT(6), BIT(3) | BIT(4) | BIT(5)}
 static const qd_signature signatures[] = {
-    // decode_graph.c has the other widths of this one.
-    {"affine_staged_q5", 7, BIT(4), TABLES},
     GLUS("affine_staged_q4_glu_dual32_geglu"),
     GLUS(GLU(4, 5)), GLUS(GLU(4, 6)), GLUS(GLU(4, 8)),
     GLUS(GLU(5, 4)), GLUS(GLU(5, 5)), GLUS(GLU(5, 6)), GLUS(GLU(5, 8)),

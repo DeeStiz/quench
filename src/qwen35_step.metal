@@ -19,11 +19,6 @@
 #include "step_products.h"
 
 static inline float step_sigmoid(float x) { return 1.0f / (1.0f + exp(-x)); }
-static inline float step_silu(float x) { return x / (1.0f + exp(-x)); }
-
-struct step_silu_gate {
-  static float apply(float x) { return step_silu(x); }
-};
 
 // ---- Norm on its own ----------------------------------------------------------
 // scaled = bf16(x * w) and squares for a residual no projection has just

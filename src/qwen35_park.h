@@ -31,7 +31,8 @@ typedef void *(*q35_stage_data_fn)(unsigned index);
 
 // One logical layer's device state. kind 'L': a = conv window, b =
 // recurrent state. kind 'A': a = K cache, b = V cache, each
-// [kv_heads, capacity, kv_row_bytes]. kind 'R': rolling state of its own
+// [kv_heads, capacity, kv_row_bytes]. kind 'C': a = the one cache of latent
+// attention, of the same shape, and no b. kind 'R': rolling state of its own
 // size, a_bytes and b_bytes (0: no buffer), as LFM3's rings.
 typedef struct {
   char kind;

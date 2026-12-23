@@ -28,6 +28,7 @@ Every family has chat, tools, sampling, prefix reuse and parking.
 | [LFM3](lfm3.md) | `lfm3_vl` | text, images | DFlash2 (2–16 rows), copied drafts | BF16 | repetition penalty |
 | [Qwen3](runtime.md#shared-decoder) | `qwen3` | text | copied drafts | BF16 | repetition penalty |
 | [Llama 3](runtime.md#shared-decoder) | `llama` | text | copied drafts | BF16 | repetition penalty |
+| [GLM-4.7-Flash](runtime.md#shared-decoder) | `glm4_moe_lite` | text | copied drafts | BF16 | repetition penalty |
 
 <!-- end families -->
 
@@ -56,10 +57,13 @@ Plain language models run on one engine. It reads the model's sizes and settings
 | --- | --- | --- |
 | Qwen3 | `qwen3`, `Qwen3ForCausalLM` | [`mlx-community/Qwen3-0.6B-4bit`](https://huggingface.co/mlx-community/Qwen3-0.6B-4bit), [compared with FP32](experiments.md#december-22-2026-qwen3-on-the-shared-decoder). Other dense Qwen3 sizes use the same code but have not been run |
 | Llama 3 | `llama`, `LlamaForCausalLM` | [`mlx-community/Llama-3.2-1B-Instruct-4bit`](https://huggingface.co/mlx-community/Llama-3.2-1B-Instruct-4bit), [compared with FP32](experiments.md#december-23-2026-llama-on-the-shared-decoder). Llama 3.1 8B uses the same code but has only been checked for prompts and memory |
+| GLM-4.7-Flash | `glm4_moe_lite`, `Glm4MoeLiteForCausalLM` | [`mlx-community/GLM-4.7-Flash-4bit`](https://huggingface.co/mlx-community/GLM-4.7-Flash-4bit), 16.9 GB. Other GLMs are refused; `quench check` [recognises GLM-5.4](roadmap-models.md#glm-54) |
 
 A DFlash2 or DSpark draft model also declares `model_type: qwen3`. It has another class, and Quench refuses it as a chat model.
 
 - **Attention.** Shared key and value heads of 64 or 128 values each, with or without an RMS norm on each query and key head. The cache is BF16 and covers the whole context.
+- **Latent attention.** GLM-4.7-Flash caches one row of 576 values per position and layer, which all 20 heads share: 512 that keys and values are both made from, and 64 rotated ones. That is 1,152 bytes, so 65,536 positions take 3.5 GB over 47 layers. Each head turns its query into the latent space instead of unpacking every cached row into keys, and its values come out of the averaged latent. Several SIMD groups split the cached rows of a step, and four heads read each row together.
+- **Expert layers.** A sigmoid router picks up to 16 of at most 256 experts for each token, and a dense MLP that every token takes can sit beside them. A prompt chunk groups its tokens by expert first, so that each expert's matrices multiply whole tiles.
 - **Positions.** Rotary embeddings in their plain form, with Llama 3's scaling, or with YaRN. YaRN has only been tested on configs. The CPU works out a table of frequencies once.
 - **Weights.** BF16, or MLX affine with 4, 5, 6 or 8-bit codes in groups of 64. Each matrix may have its own width. Scales, biases and norms are BF16 or F16. Norms in F16 are converted to BF16 when the model opens, which loses nothing if the original model had them in BF16, as Llama's did.
 - **Decoding.** Where every matrix is BF16, or 4 or 8-bit with scales of one type, a step runs on [Qwen3.5's decode kernels](server-api.md#qwen35-decode-kernels), which do the norms and the residual inside the projections. They need aligned weights. In a file whose tensors start at offsets not divisible by 8, as both Llama files below do, the weights are copied into aligned memory when the model opens. Other files take one kernel per operation and are read where they are, at any byte offset. Copied drafts are checked in blocks of at most eight rows.
@@ -73,8 +77,10 @@ A DFlash2 or DSpark draft model also declares `model_type: qwen3`. It has anothe
 | `src/decoder.c` | Prompt chunks, decoding, copied drafts, reused and parked conversations, preemption |
 | `src/decoder.metal` | Head norm with rotary embedding, and the residual norm. The projections come from `src/affine_format.h` |
 | `src/decoder_attention.metal` | Attention for heads of 64 values. Heads of 128 use Muse Glimmer's kernels |
+| `src/latent_attention.{h,c,metal}` | Latent attention, for any adapter: it takes sizes and buffers and knows no family |
+| `src/expert_layer.{h,c,metal}` | Router and expert layers, likewise. Gemma 4 26B groups its tokens with the same kernels |
 | `src/plan_decoder.c` | Memory plan |
-| `src/chat_decoder.c` | Chat: prompt, stop IDs, thinking and JSON tool calls |
+| `src/chat_decoder.c` | Chat: prompt, stop IDs, thinking, and tool calls in JSON or GLM's tags |
 
 ### Non-LLM models and lanes
 

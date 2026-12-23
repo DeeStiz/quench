@@ -269,6 +269,7 @@ See [supported models](docs/runtime.md#running-a-model) for the canonical compat
 | **LFM3** | LFM3-VL 2B in BF16 or MLX 4-bit; text and images; DFlash2 or copied drafts; BF16 KV | [lfm3.md](docs/lfm3.md) |
 | **Qwen3** | Dense Qwen3 (tested on 0.6B) in BF16 or MLX 4, 5, 6 or 8-bit; text; copied drafts; BF16 KV | [runtime.md](docs/runtime.md#shared-decoder) |
 | **Llama 3** | Llama 3.1 and 3.2 text models (tested on 3.2 1B) in BF16 or MLX 4, 5, 6 or 8-bit; text; copied drafts; BF16 KV | [runtime.md](docs/runtime.md#shared-decoder) |
+| **GLM-4.7-Flash** | GLM-4.7-Flash, 30B with experts, in MLX 4, 5, 6 or 8-bit; text; copied drafts; BF16 KV | [runtime.md](docs/runtime.md#shared-decoder) |
 
 <!-- end families -->
 

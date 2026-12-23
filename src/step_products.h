@@ -159,6 +159,12 @@ static inline void step_dots(device const B *x,
   }
 }
 
+static inline float step_silu(float x) { return x / (1.0f + exp(-x)); }
+
+struct step_silu_gate {
+  static float apply(float x) { return step_silu(x); }
+};
+
 // ---- Gated MLP inputs -----------------------------------------------------------
 // y = bf16(ACT::apply(gate) * up), both projections of the same normalized row
 // (scaled x and squares). p: K, N, rows, group, eps_bits. OUT outputs per SIMD

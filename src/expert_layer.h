@@ -1,0 +1,77 @@
+// Mixture-of-experts layers with a sigmoid router (DeepSeek's design): graph ops
+// for one-row steps, verify blocks and prompt chunks (src/expert_layer.metal).
+// Any model family can compose them. Sizes and buffers are parameters, and
+// nothing here knows a model.
+//
+// A token takes the top_k experts with the highest sigmoid(score) + bias and
+// sums their outputs, weighted by the sigmoids' shares of their sum.
+#ifndef QUENCH_EXPERT_LAYER_H
+#define QUENCH_EXPERT_LAYER_H
+
+#include "qwen35_step.h"
+#include "scratch_pool.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+enum { QD_EXPERTS_MAX = 256, QD_EXPERTS_TOP_MAX = 16 };
+
+typedef struct {
+  uint32_t hidden, inter; // channels of the model and of an expert, both % 64
+  uint32_t experts, top_k;
+  float scale; // of the weighted sum
+} qd_expert_shape;
+
+// gate, up and down hold one packed matrix per expert, with BF16 scales and
+// biases; gate and up share a format.
+typedef struct {
+  q35_matrix router; // [experts, hidden]
+  uint32_t bias;     // FP32 [experts]
+  q35_matrix gate, up, down;
+} qd_expert_layer;
+
+// Scratch that every layer of a graph can share.
+typedef struct {
+  uint32_t scores, ids, weights, mid;
+  uint32_t pos, owner, runs, source, packed; // chunks
+  uint32_t out;                              // chunks: the sum, BF16 [rows, hidden]
+} qd_expert_work;
+
+int qd_expert_register(void); // kernel signatures (idempotent)
+
+// A chunk computes the experts in tiles of 16 slots (a row's choice of one
+// expert) and in runs of up to four tiles of one expert. The most rows of all
+// tiles, and the most runs: each expert in use takes a tile (or run) for its
+// first slot, then one more for every full one of further slots.
+static inline uint32_t qd_expert_rows(uint32_t slots, uint32_t experts) {
+  uint32_t active = slots < experts ? slots : experts;
+  return (active + (slots - active) / 16u) * 16u;
+}
+static inline uint32_t qd_expert_runs(uint32_t slots, uint32_t experts) {
+  uint32_t active = slots < experts ? slots : experts;
+  return active + (slots - active) / 64u;
+}
+// Group the slots of ids by expert, and add the outputs of their experts up
+// again. Any router can use them.
+void qd_expert_plan(q35_graph *g, uint32_t ids, uint32_t pos, uint32_t owner, uint32_t runs,
+                    uint32_t source, uint32_t slots, uint32_t experts, uint32_t top_k);
+void qd_expert_combine(q35_graph *g, uint32_t packed, uint32_t pos, uint32_t weights, uint32_t out,
+                       uint32_t hidden, uint32_t top_k, uint32_t rows);
+
+// Take the scratch of a step (up to Q35_STEP_ROWS rows) or of a chunk. -1 with
+// a message.
+int qd_expert_take_step(qd_expert_work *w, const qd_expert_shape *e, qd_scratch_pool *pool,
+                        uint32_t rows, char *error, size_t size);
+int qd_expert_take_chunk(qd_expert_work *w, const qd_expert_shape *e, qd_scratch_pool *pool,
+                         uint32_t rows, char *error, size_t size);
+
+// One row, or a verify block: s->x += the experts of the normed residual that s
+// holds. The caller adds what else the layer has and prepares the next norm. A
+// row's result does not depend on the others.
+void qd_expert_step(q35_graph *g, const qd_expert_shape *e, const qd_expert_layer *l,
+                    const qd_expert_work *w, const q35_step *s);
+// A prompt chunk of any number of rows: w->out = the experts of x, normed.
+void qd_expert_chunk(q35_graph *g, const qd_expert_shape *e, const qd_expert_layer *l,
+                     const qd_expert_work *w, uint32_t x, uint32_t rows);
+
+#endif

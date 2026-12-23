@@ -658,6 +658,9 @@ kernel void affine_staged_glu_dual32(
       device const FileBF16 *, device const uint *, constant uint *, uint3,   \
       uint, uint);
 DUAL_GLU("affine_staged_q4_glu_dual32", 4, 4, false)
+DUAL_GLU("affine_staged_q5_glu_dual32", 5, 5, false)
+DUAL_GLU("affine_staged_q6_glu_dual32", 6, 6, false)
+DUAL_GLU("affine_staged_q8_glu_dual32", 8, 8, false)
 DUAL_GLU("affine_staged_q4_glu_dual32_geglu", 4, 4, true)
 #define DUAL_GEGLU(GATE, UP)                                                  \
   DUAL_GLU("affine_staged_q" #GATE "_q" #UP "_glu_dual32_geglu", GATE, UP, true)

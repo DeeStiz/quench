@@ -125,16 +125,76 @@ static int matrix(decoder *e, qd_decoder_matrix *out, const char *stem, const ch
       return -1;
   }
   *out = (qd_decoder_matrix){t->handle, s ? s->handle : 0, b ? b->handle : 0, {0}};
-  if (qd_decoder_matrix_format(t->dtype, t->columns, s ? s->dtype : 0, s ? s->columns : 0, K,
-                               &out->format))
+  if (qd_decoder_matrix_format(
+          t->dtype, qd_decoder_width(t->rank, t->rows, t->columns, t->bytes, 4), s ? s->dtype : 0,
+          s ? qd_decoder_width(s->rank, s->rows, s->columns, s->bytes, 2) : 0, K, &out->format))
     return EFAIL(e, "unsupported matrix %s", t->name);
+  return 0;
+}
+
+// The same for a module that src/latent_attention.h or src/expert_layer.h reads.
+static int shared(decoder *e, q35_matrix *out, const char *stem, const char *name, uint32_t K) {
+  qd_decoder_matrix m;
+  if (matrix(e, &m, stem, name, K))
+    return -1;
+  *out = qd_decoder_shared_matrix(m);
+  return 0;
+}
+
+static int bind_attention(decoder *e, qd_decoder_layer *l, const char *s) {
+  const qd_decoder_config *c = &e->g.c;
+  uint32_t H = c->hidden;
+  if (matrix(e, &l->o, s, "self_attn.o_proj", c->heads * c->head_dim))
+    return -1;
+  if (!c->latent)
+    return matrix(e, &l->q, s, "self_attn.q_proj", H) ||
+           matrix(e, &l->k, s, "self_attn.k_proj", H) ||
+           matrix(e, &l->v, s, "self_attn.v_proj", H) ||
+           (c->qk_norm && (vector(e, &l->q_norm, s, "self_attn.q_norm") ||
+                           vector(e, &l->k_norm, s, "self_attn.k_norm")));
+  qd_latent_layer *a = &l->latent;
+  return shared(e, &a->q_down, s, "self_attn.q_a_proj", H) ||
+         vector(e, &a->q_norm, s, "self_attn.q_a_layernorm") ||
+         shared(e, &a->q_up, s, "self_attn.q_b_proj", c->q_rank) ||
+         shared(e, &a->kv_down, s, "self_attn.kv_a_proj_with_mqa", H) ||
+         vector(e, &a->kv_norm, s, "self_attn.kv_a_layernorm") ||
+         shared(e, &a->embed, s, "self_attn.embed_q", QD_LATENT_PLAIN) ||
+         shared(e, &a->unembed, s, "self_attn.unembed_out", QD_LATENT);
+}
+
+static int bind_mlp(decoder *e, uint32_t layer, qd_decoder_layer *l, const char *s) {
+  const qd_decoder_config *c = &e->g.c;
+  uint32_t H = c->hidden, F = c->inter;
+  const char *name = "mlp";
+  char full[96];
+  if (qd_decoder_has_experts(c, layer)) {
+    qd_expert_layer *x = &l->experts;
+    snprintf(full, sizeof full, "%smlp.gate.e_score_correction_bias", s);
+    const qd_bound_tensor *bias = bound(e, full);
+    if (!bias || shared(e, &x->router, s, "mlp.gate", H) ||
+        shared(e, &x->gate, s, "mlp.switch_mlp.gate_proj", H) ||
+        shared(e, &x->up, s, "mlp.switch_mlp.up_proj", H) ||
+        shared(e, &x->down, s, "mlp.switch_mlp.down_proj", c->expert_inter))
+      return -1;
+    x->bias = bias->handle;
+    if (!(F = c->shared_inter))
+      return 0;
+    name = "mlp.shared_experts";
+  }
+  qd_decoder_matrix *const parts[] = {&l->gate, &l->up, &l->down};
+  static const char *const names[] = {"gate_proj", "up_proj", "down_proj"};
+  for (int i = 0; i < 3; ++i) {
+    snprintf(full, sizeof full, "%s.%s", name, names[i]);
+    if (matrix(e, parts[i], s, full, i < 2 ? H : F))
+      return -1;
+  }
   return 0;
 }
 
 static int bind_roles(decoder *e) {
   qd_decoder_graph *g = &e->g;
   const qd_decoder_config *c = &g->c;
-  uint32_t H = c->hidden, Q = c->heads * c->head_dim;
+  uint32_t H = c->hidden;
   if (matrix(e, &g->embed, "model.", "embed_tokens", H) || vector(e, &g->norm, "model.", "norm") ||
       (!c->tied && matrix(e, &g->head, "", "lm_head", H)))
     return -1;
@@ -146,12 +206,7 @@ static int bind_roles(decoder *e) {
     snprintf(s, sizeof s, "model.layers.%u.", i);
     if (vector(e, &l->attention_norm, s, "input_layernorm") ||
         vector(e, &l->mlp_norm, s, "post_attention_layernorm") ||
-        matrix(e, &l->q, s, "self_attn.q_proj", H) || matrix(e, &l->k, s, "self_attn.k_proj", H) ||
-        matrix(e, &l->v, s, "self_attn.v_proj", H) || matrix(e, &l->o, s, "self_attn.o_proj", Q) ||
-        matrix(e, &l->gate, s, "mlp.gate_proj", H) || matrix(e, &l->up, s, "mlp.up_proj", H) ||
-        matrix(e, &l->down, s, "mlp.down_proj", c->inter) ||
-        (c->qk_norm && (vector(e, &l->q_norm, s, "self_attn.q_norm") ||
-                        vector(e, &l->k_norm, s, "self_attn.k_norm"))))
+        bind_attention(e, l, s) || bind_mlp(e, i, l, s))
       return -1;
   }
   return 0;
@@ -165,7 +220,7 @@ static int alloc_state(decoder *e) {
   uint32_t cap = g->capacity, rows = e->copier.gram ? QD_DECODER_VERIFY_ROWS : 1u;
   uint32_t blocks = (c->vocab + Q35_ARGMAX_SPAN - 1u) / Q35_ARGMAX_SPAN;
   if (!(g->io_ids = buffer(e, (uint64_t)e->options.chunk * 4u)) || !(g->dummy = buffer(e, 256)) ||
-      !(g->frequencies = buffer(e, c->head_dim / 2u * 4u)) ||
+      !(g->frequencies = buffer(e, qd_decoder_rotary(c) / 2u * 4u)) ||
       !(g->logits = buffer(e, (uint64_t)rows * c->vocab * 2u)) ||
       !(g->pairs = buffer(e, (uint64_t)blocks * 8u)) || !(g->token = buffer(e, 64)) ||
       !(g->row_values = buffer(e, rows * 64u * 4u)) || !(g->row_ids = buffer(e, rows * 64u * 4u)) ||
@@ -177,10 +232,16 @@ static int alloc_state(decoder *e) {
   qd_decoder_rope_frequencies(c, frequencies);
   q35_park_layout layout = {.visits = c->layers, .logits = g->logits, .token = g->token,
                             .vocab = c->vocab, .kv_heads = 1,
-                            .kv_row_bytes = c->kv_heads * c->head_dim * 2u, .capacity = cap};
+                            .kv_row_bytes = qd_decoder_cache_row(c), .capacity = cap};
   uint64_t bytes = qd_decoder_cache_bytes(c, cap);
   for (uint32_t i = 0; i < c->layers; ++i) {
     qd_decoder_layer *l = &g->layer[i];
+    if (c->latent) {
+      if (!(l->latent.cache = buffer(e, bytes)))
+        return -1;
+      layout.state[i] = (q35_park_state){.kind = 'C', .a = l->latent.cache, .a_bytes = bytes};
+      continue;
+    }
     if (!(l->k_cache = buffer(e, bytes)) || !(l->v_cache = buffer(e, bytes)))
       return -1;
     layout.state[i] = (q35_park_state){.kind = 'A', .a = l->k_cache, .b = l->v_cache,
