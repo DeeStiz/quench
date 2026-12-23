@@ -1,0 +1,187 @@
+// Attention of the shared decoder for heads of 64 values (src/decoder_graph.c).
+// Heads of 128 use the kernels of src/muse_glimmer.metal. Queries, keys and
+// values are BF16; caches are [positions, kv_heads, 64]. Scores, exponentials
+// and sums are FP32, with the softmax kept relative to the highest score so far.
+#include "kv_tiles.h"
+
+#define DECODER_P constant uint *p [[buffer(15)]]
+#define DECODER_GROUP uint3 g [[threadgroup_position_in_grid]]
+#define DECODER_SG uint sg [[simdgroup_index_in_threadgroup]]
+#define DECODER_LANE uint lane [[thread_index_in_simdgroup]]
+
+constant float SCALE = 0.125f; // 1 / sqrt(64)
+// Below every score, and finite: fast::exp promises nothing for infinities.
+constant float LOWEST = -1e30f;
+
+// One SIMD group scores HEADS query heads of one key/value head against its
+// part of the row's keys, four keys at a time; a lane holds two channels. A
+// row's result does not depend on the other rows of its dispatch.
+// Records: 64 sums, the highest score and the total, per head and part.
+// p: position, parts, heads, KV heads.
+// Grid (heads / (HEADS * SIMD groups), parts, rows).
+template <uint HEADS>
+inline void decoder_spans(device const B *q, device const B *k, device const B *v,
+                          device float *records, constant uint *p, uint3 g, uint sg, uint lane,
+                          uint simds) {
+  typedef vec<B, 2> B2;
+  uint keys = p[0] + g.z + 1u, parts = p[1], heads = p[2], kv_heads = p[3];
+  uint head = (g.x * simds + sg) * HEADS, stride = kv_heads * 64u;
+  uint first = uint(ulong(keys) * g.y / parts), stop = uint(ulong(keys) * (g.y + 1u) / parts);
+  uint col = lane * 2u, at = head / (heads / kv_heads) * 64u + col;
+  float2 query[HEADS], sum[HEADS];
+  float peak[HEADS], total[HEADS];
+#pragma clang loop unroll(full)
+  for (uint h = 0; h < HEADS; ++h) {
+    query[h] = float2(*(device const B2 *)(q + (ulong(g.z) * heads + head + h) * 64u + col)) * SCALE;
+    sum[h] = 0.0f;
+    peak[h] = LOWEST;
+    total[h] = 0.0f;
+  }
+  for (uint t = first; t < stop; t += 4u) {
+    // Past the end the last key repeats, with a weight of zero.
+    uint4 key = t + uint4(0, 1, 2, 3);
+    bool4 used = key < stop;
+    ulong4 from = ulong4(min(key, stop - 1u)) * stride + at;
+    float2 kr[4], vr[4];
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 4u; ++i) {
+      kr[i] = float2(*(device const B2 *)(k + from[i]));
+      vr[i] = float2(*(device const B2 *)(v + from[i]));
+    }
+#pragma clang loop unroll(full)
+    for (uint h = 0; h < HEADS; ++h) {
+      float4 s = simd_sum(float4(dot(query[h], kr[0]), dot(query[h], kr[1]),
+                                 dot(query[h], kr[2]), dot(query[h], kr[3])));
+      s = select(LOWEST, s, used);
+      float next = max(peak[h], max(max(s.x, s.y), max(s.z, s.w)));
+      float keep = fast::exp(peak[h] - next);
+      float4 e = select(0.0f, fast::exp(s - next), used);
+      total[h] = total[h] * keep + ((e.x + e.y) + (e.z + e.w));
+      float2 a = sum[h] * keep;
+#pragma clang loop unroll(full)
+      for (uint i = 0; i < 4u; ++i)
+        a = fma(e[i], vr[i], a);
+      sum[h] = a;
+      peak[h] = next;
+    }
+  }
+#pragma clang loop unroll(full)
+  for (uint h = 0; h < HEADS; ++h) {
+    device float *out = records + ((ulong(g.z) * heads + head + h) * parts + g.y) * 66u;
+    out[col] = sum[h].x;
+    out[col + 1u] = sum[h].y;
+    if (!lane) {
+      out[64] = peak[h];
+      out[65] = total[h];
+    }
+  }
+}
+
+#define DECODER_SPANS(NAME, HEADS)                                                                 \
+  kernel void NAME(device const B *q, device const B *k, device const B *v,                        \
+                   device float *records, DECODER_P, DECODER_GROUP, DECODER_SG, DECODER_LANE,      \
+                   uint simds [[simdgroups_per_threadgroup]]) {                                    \
+    decoder_spans<HEADS>(q, k, v, records, p, g, sg, lane, simds);                                 \
+  }
+DECODER_SPANS(decoder_spans_64, 1)
+DECODER_SPANS(decoder_spans_64_quad, 4)
+
+// Merge the parts of each head. p: parts, heads. Grid (heads, rows, 1), width 64.
+kernel void decoder_merge_64(device const float *records, device B *out, DECODER_P, DECODER_GROUP,
+                             uint tid [[thread_index_in_threadgroup]], DECODER_LANE) {
+  uint parts = p[0];
+  ulong head = ulong(g.y) * p[1] + g.x;
+  device const float *from = records + head * parts * 66u;
+  float highest = LOWEST;
+  for (uint i = lane; i < parts; i += 32u)
+    highest = max(highest, from[i * 66u + 64u]);
+  highest = simd_max(highest);
+  float sum = 0.0f, total = 0.0f;
+  for (uint i = 0; i < parts; ++i) {
+    device const float *r = from + i * 66u;
+    float e = fast::exp(r[64] - highest);
+    total += e * r[65];
+    sum = fma(e, r[tid], sum);
+  }
+  out[head * 64u + tid] = B(sum / total);
+}
+
+// Causal attention of a prompt chunk on the 16x32x16 matrix steps of
+// src/kv_tiles.h, one head and 16 rows per SIMD group.
+// p: past, rows, heads, KV heads. Grid (heads / SIMD groups, (rows + 15) / 16, 1).
+kernel void decoder_prefill_64(device const B *q, device const B *k, device const B *v,
+                               device B *out, DECODER_P, DECODER_GROUP, DECODER_SG, DECODER_LANE,
+                               uint simds [[simdgroups_per_threadgroup]]) {
+  uint past = p[0], count = p[1], heads = p[2], kv_heads = p[3];
+  uint head = g.x * simds + sg, first = g.y * 16u;
+  uint2 at = kv_patch(lane);
+  uint2 row = first + at.y + uint2(0u, 8u), safe = min(row, uint2(count - 1u));
+  uint limit = past + min(first + 16u, count);
+  ulong2 base = (ulong2(safe) * heads + head) * 64u + at.x;
+  uint stride = kv_heads * 64u, kv = head / (heads / kv_heads) * 64u + at.x;
+  B8 query[4];
+  F8 sum[4];
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < 4u; ++i) {
+    query[i] = kv_load_dev(q + base.x + i * 16u, q + base.y + i * 16u);
+    sum[i] = F8(0.0f);
+  }
+  float2 peak = LOWEST, total = 0.0f;
+  for (uint t = 0; t < limit; t += 32u) {
+    // Past the end the last key repeats, and the mask drops it.
+    ulong4 off = ulong4(min(t + at.y + uint4(0u, 8u, 16u, 24u), uint4(limit - 1u))) * stride + kv;
+    F8 s[2] = {F8(0.0f), F8(0.0f)};
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 4u; ++i)
+      kv_score_step(s[0], s[1], query[i], kv_load_dev(k + off.x + i * 16u, k + off.y + i * 16u),
+                    kv_load_dev(k + off.z + i * 16u, k + off.w + i * 16u));
+    float2 next = peak;
+    bool seen[2][8];
+#pragma clang loop unroll(full)
+    for (uint f = 0; f < 2u; ++f)
+#pragma clang loop unroll(full)
+      for (uint i = 0; i < 8u; ++i) {
+        seen[f][i] = t + f * 16u + at.x + (i & 3u) <= past + safe[i >> 2];
+        s[f][i] = seen[f][i] ? s[f][i] * (SCALE * KV_LOG2E) : LOWEST;
+        next[i >> 2] = max(next[i >> 2], s[f][i]);
+      }
+    // Lanes 0, 1, 8 and 9 (and their peers) hold the same query rows.
+    next = max(next, simd_shuffle_xor(next, 1));
+    next = max(next, simd_shuffle_xor(next, 8));
+    float2 keep = fast::exp2(peak - next), sums = 0.0f;
+    peak = next;
+#pragma clang loop unroll(full)
+    for (uint f = 0; f < 2u; ++f)
+#pragma clang loop unroll(full)
+      for (uint i = 0; i < 8u; ++i) {
+        s[f][i] = seen[f][i] ? fast::exp2(s[f][i] - peak[i >> 2]) : 0.0f;
+        sums[i >> 2] += s[f][i];
+      }
+    sums += simd_shuffle_xor(sums, 1);
+    sums += simd_shuffle_xor(sums, 8);
+    total = total * keep + sums;
+    F8 decay = F8(keep.x, keep.x, keep.x, keep.x, keep.y, keep.y, keep.y, keep.y);
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 4u; i += 2u) {
+      sum[i] *= decay;
+      sum[i + 1u] *= decay;
+#pragma clang loop unroll(full)
+      for (uint f = 0; f < 2u; ++f) {
+        device const B *a = v + off[f * 2u] + i * 16u, *b = v + off[f * 2u + 1u] + i * 16u;
+        kv_value_step(sum[i], sum[i + 1u], s[f], kv_load_dev(a, b),
+                      kv_load_dev(a + 16u, b + 16u));
+      }
+    }
+  }
+#pragma clang loop unroll(full)
+  for (uint h = 0; h < 2u; ++h) {
+    if (row[h] >= count)
+      continue;
+    float inv = 1.0f / total[h];
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 4u; ++i)
+#pragma clang loop unroll(full)
+      for (uint j = 0; j < 4u; ++j)
+        out[base[h] + i * 16u + j] = B(sum[i][4u * h + j] * inv);
+  }
+}

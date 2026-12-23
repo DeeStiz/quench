@@ -1,0 +1,148 @@
+"""Shared decoder logits against mlx-lm (a test oracle only).
+
+  python tests/decoder_oracle.py reference MODEL OUT.npz
+  python tests/decoder_oracle.py native MODEL OUT.npz
+  python tests/decoder_oracle.py compare MODEL OUT.npz build/qwen35_cli build/stages.metallib [DIR]
+  python tests/decoder_oracle.py yarn MODEL
+
+reference runs whole token sequences in one uncached pass in float32 on the CPU,
+and native adds the same in the checkpoint's own precision on the GPU. compare
+prefills the first part of each and feeds the rest back one ID at a time, so it
+covers chunked prefill and single-row decoding. It keeps Quench's logits in DIR,
+if given. Quench must stay as close to the float32 logits as the
+reference's own precision does (within a factor), with the same greedy IDs
+wherever the float32 margin is clear. A file with F16 scales, such as Llama's, is
+held to a mean KL of F16_KL instead: mlx-lm runs it in F16, which is finer than
+the BF16 that Quench keeps between kernels. native and compare use the GPU: run
+them in an exclusive window. yarn prints the loss on this repository's text with the scale
+that mlx-lm gives YaRN's sine and cosine and with none, for checkpoints that
+name one the references don't read (docs/runtime.md#shared-decoder).
+"""
+from pathlib import Path
+import sys
+
+import numpy as np
+
+from lfm3_oracle import ROOT, STEPS
+import lfm3_oracle
+
+F16_KL = 0.002
+
+
+def tokenizer(model):
+    from tokenizers import Tokenizer
+    return Tokenizer.from_file(f"{model}/tokenizer.json")
+
+
+def sequences(model):
+    """(IDs, prompt length): a chat, one odd chunk, and more than two chunks."""
+    from transformers import AutoTokenizer
+    tok = tokenizer(model)
+    prose = tok.encode("".join((ROOT / f"docs/{name}.md").read_text()
+                               for name in ("adding-a-model", "commands"))).ids
+    code = tok.encode((ROOT / "src/scratch_pool.c").read_text()).ids
+    chat = AutoTokenizer.from_pretrained(model).apply_chat_template(
+        [{"role": "user", "content": "What is the capital of France?"},
+         {"role": "assistant", "content": "The capital of France is Paris. It lies on the Seine, in "
+          "the north of the country, and has about two million inhabitants."}], tokenize=False)
+    assert len(code) >= 601 and len(prose) >= 2700
+    chat = tok.encode(chat, add_special_tokens=False).ids
+    return [(ids, len(ids) - STEPS) for ids in (chat, code[:601], prose[:2700])]
+
+
+def load(model, gpu=False):
+    import mlx.core as mx
+    from mlx_lm.utils import load_model
+    mx.set_default_device(mx.gpu if gpu else mx.cpu)
+    return load_model(Path(model))[0]
+
+
+def to_f32(net):
+    """FP32 weights, unpacked as they're used so that 8B fits beside other work."""
+    import mlx.core as mx
+    import mlx.nn as nn
+    from mlx.utils import tree_map_with_path
+
+    class Dense(nn.Module):
+        def __init__(self, m):
+            super().__init__()
+            self._m, self.embedding = m, isinstance(m, nn.QuantizedEmbedding)
+
+        def weight(self, rows=...):
+            m = self._m
+            return mx.dequantize(m.weight[rows], m.scales[rows].astype(mx.float32),
+                                 m.biases[rows].astype(mx.float32), m.group_size, m.bits)
+
+        def __call__(self, x):
+            return self.weight(x) if self.embedding else x @ self.weight().T
+
+        def as_linear(self, x):
+            return x @ self.weight().T
+
+    quantized = (nn.QuantizedLinear, nn.QuantizedEmbedding)
+    net.update_modules(tree_map_with_path(lambda _, m: Dense(m) if isinstance(m, quantized) else m,
+                                          net.leaf_modules(), is_leaf=nn.Module.is_module))
+    net.set_dtype(mx.float32)
+
+
+def logits(net, ids):
+    import mlx.core as mx
+    y = net(mx.array(ids)[None])[0].astype(mx.float32)
+    mx.eval(y)
+    return y
+
+
+def reference(model, out):
+    cases = sequences(model)
+    result = {f"ids{i}": np.array(ids) for i, (ids, _) in enumerate(cases)}
+    net = load(model)
+    to_f32(net)
+    for i, (ids, n) in enumerate(cases):
+        result[f"f32{i}"] = np.array(logits(net, ids)[n - 1:-1])
+        print("f32", i, len(ids), flush=True)
+    np.savez(out, **result)
+
+
+def native(model, saved):
+    result = dict(np.load(saved))
+    net = load(model, gpu=True)
+    for i in range(sum(name.startswith("ids") for name in result)):
+        result[f"native{i}"] = np.array(logits(net, result[f"ids{i}"].tolist())[-STEPS - 1:-1])
+    np.savez(saved, **result)
+
+
+def f16(model):
+    import mlx.core as mx
+    return any(x.dtype == mx.float16 for path in Path(model).glob("*.safetensors")
+               for x in mx.load(str(path)).values())
+
+
+def compare(model, saved, cli, metallib, keep=None):
+    if keep:
+        Path(keep).mkdir(parents=True, exist_ok=True)
+    lfm3_oracle.compare(model, saved, cli, metallib, F16_KL if f16(model) else None, keep)
+
+
+def yarn(model):
+    import mlx.core as mx
+    import mlx.nn as nn
+    net, tok = load(model), tokenizer(model)
+    to_f32(net)
+    ropes = [m for _, m in net.named_modules() if hasattr(m, "mscale")]
+    assert ropes, "the model has no YaRN positions"
+    scale = ropes[0].mscale
+    names = ("docs/adding-a-model.md", "docs/hardware.md", "src/scratch_pool.c", "src/chat_lfm3.c")
+    for value in (scale, 1.0):
+        for rope in ropes:
+            rope.mscale = value
+        losses = []
+        for name in names:
+            ids = tok.encode((ROOT / name).read_text()).ids[:1500]
+            y = logits(net, ids[:-1])
+            losses.append(nn.losses.cross_entropy(y, mx.array(ids[1:]), reduction="mean").item())
+        print(f"scale {value:.4f}: loss " + ", ".join(f"{x:.4f}" for x in losses) +
+              f", mean {np.mean(losses):.4f}", flush=True)
+
+
+if __name__ == "__main__":
+    {"reference": reference, "native": native, "compare": compare, "yarn": yarn}[sys.argv[1]](*sys.argv[2:])

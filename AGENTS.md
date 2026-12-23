@@ -41,5 +41,7 @@ Read [README.md](README.md) and [current status](docs/current-status.md) first. 
 | Mistral 5 NemoChonk | `mk/nemochonk*.mk`, `mk/mistral5.mk` | `src/chat_mistral5.c` | `src/plan_mistral5.c` | [nemochonk.md](docs/nemochonk.md) |
 | Muse Glimmer 1.5 | `mk/muse_glimmer.mk` | `src/chat_muse_glimmer.c` | `src/plan_muse_glimmer.c` | [muse-glimmer.md](docs/muse-glimmer.md) |
 | LFM3 | `mk/lfm3.mk` | `src/chat_lfm3.c` | `src/plan_lfm3.c` | [lfm3.md](docs/lfm3.md) |
+| Qwen3 | `mk/decoder.mk` | `src/chat_decoder.c` | `src/plan_decoder.c` | [runtime.md](docs/runtime.md#shared-decoder) |
+| Llama 3 | `mk/decoder.mk` | `src/chat_decoder.c` | `src/plan_decoder.c` | [runtime.md](docs/runtime.md#shared-decoder) |
 
 <!-- end families -->

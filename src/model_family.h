@@ -28,8 +28,14 @@ typedef enum {
   QD_ARCH_MISTRAL5 = 6,
   QD_ARCH_MUSE_GLIMMER = 7,
   QD_ARCH_LFM3 = 8,
+  QD_ARCH_QWEN3 = 9,
+  QD_ARCH_LLAMA = 10,
   QD_ARCH_COUNT
 } qd_arch;
+
+// What runs a family: an adapter and planner of its own, or the shared decoder
+// (src/decoder.c, src/plan_decoder.c), which reads its shape from the config.
+typedef enum { QD_ENGINE_OWN, QD_ENGINE_DECODER } qd_engine_kind;
 
 // Static family support. Configured modes and loaded weights are separate;
 // media bits are further narrowed per checkpoint by its connector.
@@ -72,6 +78,10 @@ typedef struct {
   const char *display_name; // human-readable
   const qd_family_match *matches;
   uint32_t match_count;
+  // When set, config.json has to name this class in architectures. Draft models
+  // declare the model_type of their target, but a class of their own.
+  const char *architecture;
+  qd_engine_kind engine;
   uint32_t capabilities;     // QD_CAP_*
   uint32_t tokenizer_quirks; // QD_TOK_*
   // Target rows a DFlash2 step may verify, including the pending token. The

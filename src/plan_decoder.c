@@ -1,0 +1,83 @@
+// Memory plan for the families on the shared decoder: weights from the shared
+// binder, the engine's state buffers (src/decoder.c) and its graph builder on
+// a counting pool.
+#include "decoder_graph.h"
+#include "model_plan_internal.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+
+static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory_plan *p,
+                   char *error, size_t size) {
+  qd_decoder_config c;
+  if (qd_decoder_config_load(s->directory, &c, error, size) ||
+      qd_decoder_check_tensors(&c, s->checkpoint, error, size))
+    return -1;
+  qd_bind_bytes b;
+  if (o->dflash_dir || qd_plan_bind_checkpoint(s->checkpoint, QD_BACKBONE, c.copied, &b)) {
+    snprintf(error, size, o->dflash_dir ? "this model takes no draft model" : "out of memory");
+    return -1;
+  }
+  // F16 norms are bound as they are and converted into BF16 buffers.
+  for (uint32_t i = 0; i < qd_checkpoint_count(s->checkpoint); ++i) {
+    const qd_tensor *t = qd_checkpoint_tensor(s->checkpoint, i);
+    if (t->dtype != QD_TYPE_F16 || t->rank != 1)
+      continue;
+    b.copies += qd_pg(t->rows * 2u);
+    b.total += qd_pg(t->rows * 2u);
+    ++b.buffers;
+  }
+  p->weights = b.total;
+  p->weight_copies = b.copies;
+  p->weight_duplicates = b.duplicates;
+  p->largest_buffer = b.largest;
+  p->weight_buffers = b.buffers;
+  return 0;
+}
+
+static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory_plan *p,
+                   char *error, size_t size) {
+  qd_decoder_config c;
+  if (qd_decoder_config_load(s->directory, &c, error, size) ||
+      qd_decoder_check_tensors(&c, s->checkpoint, error, size))
+    return -1;
+  if (o->nvfp4) {
+    snprintf(error, size, "this model requires --kv-cache bf16");
+    return -1;
+  }
+  p->max_capacity = c.max_positions < QD_ENGINE_MAX_CAPACITY ? c.max_positions
+                                                             : QD_ENGINE_MAX_CAPACITY;
+  uint32_t cap = o->capacity, chunk = o->chunk < cap ? o->chunk : cap;
+  for (uint32_t i = 0; i < 2u * c.layers; ++i)
+    qd_plan_add(p, &p->kv, qd_pg(qd_decoder_cache_bytes(&c, cap)));
+  p->per_position = 4ull * c.layers * c.kv_heads * c.head_dim;
+  bool verify = o->copy_gram && o->batch_verify;
+  uint32_t rows = verify ? QD_DECODER_VERIFY_ROWS : 1u;
+  qd_plan_add(p, &p->state, qd_pg((uint64_t)rows * c.vocab * 2u));
+  p->state += qd_pg((uint64_t)chunk * 4u) + qd_pg(256) + qd_pg(64) + qd_pg(c.head_dim * 2u) +
+              qd_pg((c.vocab + Q35_ARGMAX_SPAN - 1u) / Q35_ARGMAX_SPAN * 8u) +
+              2u * qd_pg(rows * 64u * 4u) + qd_pg(rows * 4u);
+
+  qd_decoder_graph *g = calloc(1, sizeof *g);
+  qd_op *ops = calloc(QD_DECODER_MAX_OPS, sizeof *ops);
+  int st = -1;
+  if (g && ops) {
+    g->c = c;
+    g->capacity = cap;
+    qd_plan_counter counter = {0};
+    g->scratch = qd_plan_pool(&counter, 0);
+    st = qd_decoder_graph_prime(g, chunk, verify ? rows : 0, ops, QD_DECODER_MAX_OPS);
+    if (st)
+      snprintf(error, size, "%s", g->error);
+    else
+      qd_plan_take_scratch(p, &g->scratch, &counter);
+    qd_scratch_free(&g->scratch);
+  } else {
+    snprintf(error, size, "out of memory");
+  }
+  free(ops);
+  free(g);
+  return st;
+}
+
+const qd_family_planner qd_plan_decoder = {weights, runtime, qd_decoder_validate_checkpoint};

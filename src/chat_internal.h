@@ -75,6 +75,7 @@ struct qc_parser {
   json_t *tools;
   qc_sink sink;
   int state, gemma_header;
+  int content_started; // Llama: the reply has more than spaces
   uint32_t think_open, think_close, call_open, call_close, im_end, eos;
   uint32_t msg_model, text_open, tool_err_open, tool_text_open, end_msg;
   qc_buf held; // undelivered bytes of the current channel
@@ -102,6 +103,9 @@ const char *qc_str_find(const char *s, size_t n, const char *word);
 // Per-provider chat protocol vtable
 struct qc_chat_ops {
   int format;
+  // Reads what the family needs from the checkpoint, or says why it can't.
+  // NULL when it needs nothing.
+  int (*prepare)(const qt_tokenizer *t, char *error, size_t error_size);
   int (*effort)(int enable_thinking, const char *effort, int *out, char *error,
                 size_t error_size);
   uint32_t (*stop_ids)(const qt_tokenizer *t, uint32_t stops[3]);
@@ -112,6 +116,8 @@ struct qc_chat_ops {
   void (*parser_init)(qc_parser *p, const qt_tokenizer *t, int in_reasoning);
   int (*parser_push)(qc_parser *p, uint32_t id);
   int (*read_call)(qc_parser *p);
+  // Runs before qc_parser_finish delivers what is held. NULL: nothing to do.
+  void (*parser_finish)(qc_parser *p);
 };
 
 extern const qc_chat_ops qc_qwen4_chat_ops;
@@ -122,6 +128,8 @@ extern const qc_chat_ops qc_gemma4_chat_ops;
 extern const qc_chat_ops qc_mistral5_chat_ops;
 extern const qc_chat_ops qc_muse_glimmer_chat_ops;
 extern const qc_chat_ops qc_lfm3_chat_ops;
+extern const qc_chat_ops qc_qwen3_chat_ops;
+extern const qc_chat_ops qc_llama_chat_ops;
 // The protocol registered for a tokenizer format (qd_arch), or NULL.
 const qc_chat_ops *qc_chat_ops_for_format(int format);
 

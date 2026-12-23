@@ -35,6 +35,13 @@ typedef struct qt_tokenizer qt_tokenizer;
 // allow_special).
 qt_tokenizer *qt_open(const char *directory, char *error, size_t error_size);
 void qt_free(qt_tokenizer *t);
+const char *qt_directory(const qt_tokenizer *t); // as given to qt_open()
+// What the chat layer derives from the directory. qt_free() releases it.
+typedef struct {
+  void *value;
+  void (*free)(void *value);
+} qt_extra;
+qt_extra *qt_chat_extra(const qt_tokenizer *t);
 uint32_t qt_vocab(const qt_tokenizer *t);
 // QT_FORMAT_* (a qd_arch value).
 int qt_format(const qt_tokenizer *t);

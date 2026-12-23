@@ -21,6 +21,7 @@ typedef struct {
   uint32_t offset; // norm weights are stored minus one
   float eps;
   int verify;
+  int f16; // scales and biases are F16, not BF16; no convolution takes them
 } q35_step;
 
 // scaled and squares of x for the norm with weight w.

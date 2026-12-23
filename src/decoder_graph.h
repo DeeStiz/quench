@@ -1,0 +1,68 @@
+// Forward graph of the shared decoder: the ops and scratch requests of one
+// step, recorded without Metal. The adapter runs what is recorded, and the
+// memory planner runs the same builder on a counting pool.
+#ifndef QUENCH_DECODER_GRAPH_H
+#define QUENCH_DECODER_GRAPH_H
+
+#include "affine_format.h"
+#include "decoder_config.h"
+#include "qwen35_step.h"
+#include "scratch_pool.h"
+
+#include <stdint.h>
+
+enum {
+  QD_DECODER_MAX_OPS = 4096,
+  QD_DECODER_VERIFY_ROWS = Q35_STEP_ROWS, // most rows of a verify block
+};
+
+typedef enum {
+  QD_DECODER_STATE,  // only the keys and values
+  QD_DECODER_LAST,   // also the last row's logits and greedy ID
+  QD_DECODER_VERIFY, // every row's
+} qd_decoder_output;
+
+// MLX affine, or BF16 when format.bits is 0.
+typedef struct {
+  uint32_t weight, scales, biases;
+  qd_affine format;
+} qd_decoder_matrix;
+
+typedef struct {
+  uint32_t attention_norm, mlp_norm;
+  qd_decoder_matrix q, k, v, o, gate, up, down;
+  uint32_t q_norm, k_norm;   // 0 without qk_norm
+  uint32_t k_cache, v_cache; // BF16 [capacity, kv_heads, head_dim]
+} qd_decoder_layer;
+
+// Buffer handles are filled in by whoever builds: the adapter or the planner.
+typedef struct {
+  qd_decoder_config c;
+  uint32_t capacity;
+  qd_decoder_matrix embed, head; // the same matrix when tied
+  uint32_t norm;
+  uint32_t frequencies; // qd_decoder_rope_frequencies(), FP32
+  qd_decoder_layer layer[QD_DECODER_MAX_LAYERS];
+  uint32_t io_ids, dummy, logits, pairs, token;
+  uint32_t row_values, row_ids, row_tokens; // QD_DECODER_VERIFY
+  qd_scratch_pool scratch;
+  char error[512];
+} qd_decoder_graph;
+
+int qd_decoder_register(void); // kernel signatures (idempotent)
+const char *const *qd_decoder_kernels(uint32_t *count);
+
+// Bytes of one layer's keys, and of its values.
+uint64_t qd_decoder_cache_bytes(const qd_decoder_config *c, uint32_t capacity);
+
+// Record rows starting at start. Rejected rows of a verify block need no
+// undo: the next step starts at an earlier position and overwrites them.
+int qd_decoder_graph_build(qd_decoder_graph *f, uint32_t start, uint32_t rows,
+                           qd_decoder_output output, qd_op *ops, uint32_t max_ops,
+                           uint32_t *count);
+
+// Build the largest graphs once so later ones find their scratch in the pool.
+int qd_decoder_graph_prime(qd_decoder_graph *f, uint32_t chunk, uint32_t verify_rows, qd_op *ops,
+                           uint32_t max_ops);
+
+#endif

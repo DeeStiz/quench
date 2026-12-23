@@ -181,7 +181,8 @@ static int inspect(qs_catalog *c, const candidate *item, qs_entry *row) {
   qt_tokenizer *t = qt_open(m.directory, error, sizeof error);
   if (!t)
     return 0;
-  int chat = qt_format(t) == (int)m.arch && qc_has_chat(t);
+  int chat = qt_format(t) == (int)m.arch && qc_has_chat(t) &&
+             !qc_prepare(t, error, sizeof error);
   qt_free(t);
   if (!chat)
     return 0;

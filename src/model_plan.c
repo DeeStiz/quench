@@ -28,10 +28,16 @@ static const qd_family_planner *const k_planners[QD_ARCH_COUNT] = {
     [QD_ARCH_MUSE_GLIMMER] = &qd_plan_muse_glimmer,
     [QD_ARCH_LFM3] = &qd_plan_lfm3,
 };
-static_assert(QD_ARCH_COUNT == 9, "a new family needs a planner row");
+
+static const qd_family_planner *planner_of(qd_arch arch) {
+  const qd_model_family *f = qd_family(arch);
+  if (!f)
+    return NULL;
+  return f->engine == QD_ENGINE_DECODER ? &qd_plan_decoder : k_planners[arch];
+}
 
 int qd_plan_has_arch(qd_arch arch) {
-  return (unsigned)arch < QD_ARCH_COUNT && k_planners[arch] != NULL;
+  return planner_of(arch) != NULL;
 }
 
 static int fail(char *error, size_t size, const char *format, ...) {
@@ -328,7 +334,7 @@ qd_plan_context *qd_plan_open(const char *directory, char *error, size_t size) {
     return NULL;
   }
   c->arch = arch;
-  c->planner = arch < QD_ARCH_COUNT ? k_planners[arch] : NULL;
+  c->planner = planner_of(arch);
   if (!c->planner) {
     const qd_model_family *f = qd_family(arch);
     fail(error, size, "%s: no memory planner for %s", directory, f ? f->display_name : "this family");

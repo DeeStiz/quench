@@ -51,7 +51,7 @@ Target configs verified from Hugging Face:
 | `vocab_size` / tied | 151,936 / false | 128,256 / false |
 | Quantization | MLX affine 4-bit g64 | MLX affine 4-bit g64 |
 
-The config parser and tensor manifest ([`src/dense_gqa_config.c`](../src/dense_gqa_config.c)) and the Metal-free graph builder ([`src/dense_gqa_graph.c`](../src/dense_gqa_graph.c)) are in place and tested. The [shared decoder](#shared-decoder-for-standard-language-models) plan covers what is left.
+Both run on the [shared decoder](runtime.md#shared-decoder).
 
 ## Larger models
 
@@ -106,7 +106,7 @@ A model goes to the adapter that already runs its layer types. The shared decode
 | Model | Runs on | What is missing | Downloads |
 | --- | --- | --- | ---: |
 | `qwen3` | Shared decoder | YaRN RoPE scaling, which the most popular build (DeepSeek-R1-0528-Qwen3-8B) needs | 177,000 |
-| `llama` | Shared decoder | `llama3` RoPE scaling, F16 scales, 64-wide heads in the 1B | 328,000 |
+| `llama` | Shared decoder | Nothing for 3.1 and 3.2 text models | 328,000 |
 | `gpt_oss` 20B | Shared decoder | MXFP4 experts, attention sinks, biases, YaRN RoPE scaling, a reply parser | 164,000 |
 | `qwen3_moe` | Shared decoder | Expert layers: 8 of 128 experts per token | 71,000 |
 | `qwen3_5_moe` | `qwen35` adapter | Expert layers. Its attention, GatedDeltaNet and tokenizer are ones the adapter has | 255,000 |
@@ -123,14 +123,13 @@ The alternative was to put every model on the shared decoder. That would have me
 
 | File | What it does | Starts from |
 | --- | --- | --- |
-| `src/decoder_families.c` | One description per family | New |
-| `src/decoder_config.c` | Reads the config, checks every tensor, lists the layers | [`src/dense_gqa_config.c`](../src/dense_gqa_config.c) |
-| `src/decoder_graph.c` | Builds the graph, without Metal | [`src/dense_gqa_graph.c`](../src/dense_gqa_graph.c), [`src/lfm3_graph.c`](../src/lfm3_graph.c) |
+| `src/decoder_config.c` | Knows each family's settings, reads the config, checks every tensor | The `dense_gqa` config reader |
+| `src/decoder_graph.c` | Builds the graph, without Metal | The `dense_gqa` graph builder, [`src/lfm3_graph.c`](../src/lfm3_graph.c) |
 | `src/decoder.c` | The engine loop | About 600 lines of [`src/lfm3.c`](../src/lfm3.c) |
 | `src/plan_decoder.c` | Memory plan for `quench check` | [`src/plan_lfm3.c`](../src/plan_lfm3.c) |
 | `src/decoder.metal` | RoPE from a table, attention for 64- and 128-wide heads | [`src/muse_glimmer.metal`](../src/muse_glimmer.metal), the new Qwen3.5 decode kernels |
 
-The `dense_gqa` files are absorbed and their tests kept. Nothing else uses them.
+The `dense_gqa` files are gone. Their checks moved into `tests/decoder_config_test.c` and `tests/decoder_graph_test.c`.
 
 #### Config
 
@@ -142,14 +141,14 @@ An unsupported setting that would change the output is refused by name.
 
 #### Graph
 
-The builder makes no Metal calls, so the planner can run the same code to count memory. It emits the `qd_op` records of [`src/graph_ir.h`](../src/graph_ir.h) instead of `dense_gqa`'s private list. Saved graphs and barrier planning then work as they do for other families.
+The builder makes no Metal calls, so the planner can run the same code to count memory. It emits the `qd_op` records of [`src/graph_ir.h`](../src/graph_ir.h). Saved graphs and barrier planning then work as they do for other families.
 
 - **RoPE.** The CPU computes a table of frequencies for the plain, `llama3` and YaRN variants, and one kernel reads it. The tables can be tested without a GPU.
 - **Sliding windows.** The cache is a ring holding the window plus one prompt chunk, as in LFM3, so rejected drafts need no undo.
 - **Attention.** The fast kernels in the tree take 128-wide heads (Glimmer, LFM3) or 256-wide ones (Qwen3.5). Llama 3.2 1B and gpt-oss need 64, so the decoder brings its own for 64 and 128, with 2, 3, 4 or 8 query heads per key/value head. `q35_attention` takes any width up to 256 in steps of 32, but runs a slower loop below 256. Tests use it as a cross-check.
 - **Experts.** One builder for expert layers serves this decoder and the Qwen3.5 adapter. It uses Gemma 4's kernels, which take up to 256 experts of any width divisible by 64. New are a SiLU kernel for short batches and routing without Gemma's per-expert scale.
 - **Activations.** SwiGLU, and gpt-oss's clamped form of it. GeGLU has a value in the layer description, but no planned family on this decoder uses it, so its kernels wait.
-- **F16 scales.** Llama's MLX exports store scales, biases and norms in F16. The shared weight formats handle that, but the Qwen3.5 decode kernels read only BF16. The Llama PR either gives those kernels an F16 form or converts while loading. In a simulation of a million weights, converting moved a 4-bit weight by at most 0.09 of a quantization step, where quantizing moves it by up to 0.5. Llama 3.2 1B against its FP32 reference is the check on a real file.
+- **F16 scales.** Llama's MLX exports store scales, biases and norms in F16. The shared weight formats handle that, but the Qwen3.5 decode kernels read only BF16 at first. The Llama PR gave those kernels an F16 form instead of converting while loading. In a simulation of a million weights, converting moved a 4-bit weight by at most 0.09 of a quantization step, where quantizing moves it by up to 0.5. Llama 3.2 1B has been [compared with its FP32 reference](experiments.md#december-23-2026-llama-on-the-shared-decoder).
 
 #### Engine loop
 
@@ -222,7 +221,7 @@ The split rules come from the tokenizer file, and an unknown pattern is refused 
 1. Tokenizer rules. Done.
 2. The template interpreter, compared with jinja2 and with today's renderers. Done.
 3. The shared decoder, with Qwen3. It merges after the Qwen3.5 decode kernels and the shared weight formats, because it uses both.
-4. Llama. This is the first test of the 12-file, 400-line target.
+4. Llama. This was the first test of the 12-file, 400-line target. Done ([results](experiments.md#december-23-2026-llama-on-the-shared-decoder)).
 5. Text-only LFM3 and Ornith-1.5-9B.
 6. Gemma 4 E2B and E4B, with a run of the 31B on real weights.
 7. Qwen3.5-MoE.
