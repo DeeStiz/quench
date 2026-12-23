@@ -1,5 +1,6 @@
 // Model catalog JSON serialization and queue status HTTP handlers.
 #include "server_internal.h"
+#include "chat_grammar.h"
 #include "model_family.h"
 #include "server_catalog.h"
 #include "server_embed.h"
@@ -51,6 +52,8 @@ static json_t *describe_model(server *s, const model_slot *m, const qs_model_pla
   for (size_t j = 0; j < sizeof features / sizeof *features; ++j)
     if (flags & features[j].flag)
       json_array_append_new(caps, json_string(features[j].key));
+  if (qc_has_reply_grammar((int)m->arch)) // response_format, required calls and strict tools
+    json_array_append_new(caps, json_string("structured_outputs"));
   ql_snapshot snap;
   ql_get_snapshot(&s->lanes, &snap);
   char draft[64] = "", prefill[8] = "";

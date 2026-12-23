@@ -1,5 +1,6 @@
 # Sources the portable Linux build needs beyond the router's base list,
 # one path per line. The build router syncs each listed file that exists.
+src/adapter.c
 src/adapter.h
 src/engine.h
 src/affine_widen.h
@@ -247,6 +248,7 @@ tests/jinja_test.py
 tests/jinja_cases.json
 tests/chat_cli.c
 tests/chat_template_test.py
+tests/decoder_chat_test.py
 # LFM3: config reader, graph builder, memory plan and chat.
 src/affine_quantize.c
 src/affine_quantize.h
@@ -257,6 +259,7 @@ src/lfm3_graph.h
 src/lfm3_draft.c
 src/lfm3_draft.h
 src/plan_lfm3.c
+src/chat_decoder.c
 src/chat_lfm3.c
 tests/lfm3_config_test.c
 mk/lfm3.mk
@@ -329,13 +332,15 @@ src/gguf.h
 tests/gguf_test.c
 mk/gguf.mk
 # Pure-C23 dense GQA (qwen3/llama) config and safetensors manifest validator.
-src/dense_gqa.h
-src/dense_gqa_config.c
-src/dense_gqa_graph.h
-src/dense_gqa_graph.c
-tests/dense_gqa_config_test.c
-tests/dense_gqa_graph_test.c
-mk/dense_gqa.mk
+mk/decoder.mk
+src/decoder_config.h
+src/decoder_config.c
+src/decoder_graph.h
+src/decoder_graph.c
+src/plan_decoder.c
+src/decoder.metal
+tests/decoder_config_test.c
+tests/decoder_graph_test.c
 src/park_shed.h
 src/server_memory.c
 src/server_memory.h

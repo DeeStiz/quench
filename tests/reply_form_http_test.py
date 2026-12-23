@@ -80,7 +80,8 @@ ASKED = [  # what the request adds, and what its reply must be
     ({"tools": [GET, PUT], "tool_choice": named("get")}, ["get"]),
     ({"tools": [GET, PUT], "tool_choice": named("put"), "parallel_tool_calls": False}, ["put"]),
 ]
-FAMILIES = ["qwen4", "qwen3_5", "nemotron_h", "lfm3", "muse_glimmer", "inkling2", "mistral5"]
+FAMILIES = ["qwen4", "qwen3_5", "nemotron_h", "lfm3", "muse_glimmer", "inkling2", "mistral5", "qwen3",
+            "qwen3, prompts open <think>"]
 EFFORT = {"muse_glimmer": {"reasoning_effort": "low"}, "mistral5": {}}  # these always reason
 
 
@@ -173,6 +174,8 @@ def replies(binary, root, family):
     os.environ["QUENCH_STUB_SCRIPT"] = str(script)
     effort = EFFORT.get(family, {"reasoning_effort": "none"})
     with Server(binary, model, token_ms=0) as server:
+        listed = server.get("/v1/models")[1]["data"][0].get("quench", {}).get("capabilities", [])
+        check(f"{family}: the model list says so", "structured_outputs" in listed, listed)
         for strict in ({}, {"strict": False}, {"strict": True}):
             for one in ({}, {"parallel_tool_calls": False}, {"parallel_tool_calls": True}):
                 tools = [{"type": "function", "function": {"name": n, "parameters": p, **strict}} for n, p in AGENT]

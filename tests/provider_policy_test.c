@@ -9,7 +9,7 @@ int main(void) {
   // 1. Every known family has its own row.
   const qd_arch arches[] = {QD_ARCH_QWEN4, QD_ARCH_INKLING2, QD_ARCH_NEMOTRON_H,
                             QD_ARCH_QWEN35, QD_ARCH_GEMMA4, QD_ARCH_MISTRAL5,
-                            QD_ARCH_MUSE_GLIMMER, QD_ARCH_LFM3};
+                            QD_ARCH_MUSE_GLIMMER, QD_ARCH_LFM3, QD_ARCH_QWEN3};
   for (size_t i = 0; i < sizeof arches / sizeof *arches; ++i) {
     const qd_provider_policy *by_arch = qd_provider_policy_for_arch(arches[i]);
     assert(!qd_provider_policy_missing(arches[i]));
@@ -17,7 +17,8 @@ int main(void) {
     assert(by_arch->display_name && by_arch->display_name[0]);
     assert(by_arch->media_label && by_arch->media_label[0]);
     assert(by_arch->default_chunk >= 1024);
-    assert(by_arch->default_capacity == 65536);
+    // The first Qwen3 models end at 40,960 positions.
+    assert(by_arch->default_capacity == (arches[i] == QD_ARCH_QWEN3 ? 32768 : 65536));
     // Every adapter reports progress and honours cancellation between
     // prefill chunks (qd_engine_request.prefill_progress).
     assert(by_arch->prefill_progress_sse);

@@ -32,6 +32,8 @@ FAMILIES = {
     "qwen3_5": ("qwen3_5_text", CHATML),
     "nemotron_h": ("nemotron_h", CHATML + ["</s>"]),
     "lfm3": ("lfm3", CHATML + ["<function=", "</function>", "<parameter=", "</parameter>"]),
+    "qwen3": ("qwen3", CHATML),
+    "qwen3, prompts open <think>": ("qwen3", CHATML),
     "muse_glimmer": ("muse_glimmer_text", ["<|begin_of_text|>", "<|end_of_text|>", "<|start|>", "<|message|>",
                                           "<|eot|>", "<|eom|>"]),
     "inkling2": ("inkling2_loop", ["<|endoftext|>", "<|message_system|>", "<|message_user|>", "<|message_model|>",
@@ -43,6 +45,14 @@ FAMILIES = {
                         "[TOOL_RESULTS]", "[/TOOL_RESULTS]", "[TOOL_CALLS]", "[ARGS]", "[THINK]", "[/THINK]",
                         "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]", "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]"]),
 }
+# In the form of Qwen3's own template.
+TEMPLATE = (
+    "{% if tools %}<|im_start|>system\n{% for t in tools %}{{ t|tojson }}\n{% endfor %}<|im_end|>\n{% endif %}"
+    "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}{% for c in m.tool_calls or [] %}"
+    "{% if not loop.first %}\n{% endif %}<tool_call>\n{\"name\": \"{{ c.function.name }}\", \"arguments\": "
+    "{% if c.function.arguments is string %}{{ c.function.arguments }}{% else %}{{ c.function.arguments|tojson }}"
+    "{% endif %}}\n</tool_call>{% endfor %}<|im_end|>\n{% endfor %}<|im_start|>assistant\n"
+)
 STOPS = ["<|im_end|>", "</s>", "<|eot|>", "<|content_model_end_sampling|>", "<|tool_response>", "<turn|>"]
 # Tokens that cross the seams of a reply's structure.
 PIECES = ['{"', '":', '": ', '", "', '"}', '"]', "}}", '{"a', "\n\n", ">\n", "\n<", "</", "=\"", "\n</", "</parameter",
@@ -91,6 +101,10 @@ def write_tokenizer(root, family):
         config = {"model_type": model_type}
         if family == "lfm3":
             config = {"model_type": "lfm3_vl", "text_config": {"model_type": "lfm3"}}
+        if model_type == "qwen3":
+            config |= {"architectures": ["Qwen3ForCausalLM"], "eos_token_id": len(pieces) + CHATML.index("<|im_end|>")}
+            opens = "{% if enable_thinking %}<think>\n{% endif %}" if "open" in family else ""
+            (root / "tokenizer_config.json").write_text(json.dumps({"chat_template": TEMPLATE + opens}))
         (root / "tokenizer.json").write_text(json.dumps({
             "normalizer": None if family == "lfm3" else {"type": "NFC"},
             "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
@@ -258,6 +272,7 @@ def template_calls(chat, tools):
     # The last place that opens a call of the first function.
     starts = [text.rfind(o) for o in ("<|message_model|>get_weather", " to=get_weather<|message|>",
                                       "<|tool_call>call:get_weather{", "<tool_call>\n<function=get_weather>",
+                                      '<tool_call>\n{"name": "get_weather"',
                                       "[TOOL_CALLS]get_weather")]
     if max(starts) < 0:
         return None

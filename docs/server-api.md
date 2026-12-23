@@ -125,7 +125,7 @@ Supply exactly one `model` field with a nonempty string. Malformed bodies return
 
 The server logs close and open times during replacement. The first successful completion after open also logs how much setup time went to binding and prewarming. These setup times precede generation.
 
-Each catalog entry has a `quench` object with `architecture`, `capabilities`, `active` and `kv_cache`. Capabilities describe adapter support. Only the active entry includes `draft_mode` and `prefill`, which report the loaded configuration. `prefill` is the [prompt precision](int8-prefill.md) in use, `bf16` or `int8`. For example, an Inkling adapter can support DSpark without a sidecar installed.
+Each catalog entry has a `quench` object with `architecture`, `capabilities`, `active` and `kv_cache`. Capabilities describe adapter support. Only the active entry includes `draft_mode` and `prefill`, which report the loaded configuration. `prefill` is the [prompt precision](int8-prefill.md) in use, `bf16` or `int8`. For example, an Inkling adapter can support DSpark without a sidecar installed. `structured_outputs` means that the model takes the fields under [structured replies](#structured-replies).
 
 Only the primary loads at startup. On a switch the server checks the new model's memory plan, opens the new tokenizer, closes the old engine and loads the new one. This loses resident and parked conversations. If engine loading fails it attempts to reopen the previous model and returns HTTP 500. The switch log separates tokenizer load or cache hit from engine replacement. `--cache-tokenizers` trades host memory for faster return visits. It never retains a second engine. A catalog entry alone does not guarantee a successful load.
 

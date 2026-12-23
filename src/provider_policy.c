@@ -205,6 +205,23 @@ static const qd_provider_policy k_policies[] = {
         .plain_top_k = 50u,
         .repetition = 1.1f,
     },
+    {
+        // generation_config.json, and the model card for replies without thinking.
+        .arch = QD_ARCH_QWEN3,
+        .display_name = "Qwen3",
+        .prefill_progress_sse = 1,
+        .media_label = "images",
+        .default_chunk = 2048,
+        .default_capacity = 32768,
+        .default_copy_gram = 8,
+        .batch_verify = 1,
+        .think_temp = 0.6f,
+        .think_top_p = 0.95f,
+        .think_top_k = 20u,
+        .plain_temp = 0.7f,
+        .plain_top_p = 0.8f,
+        .plain_top_k = 20u,
+    },
 };
 
 const qd_provider_policy *qd_provider_policy_for_arch(qd_arch arch) {

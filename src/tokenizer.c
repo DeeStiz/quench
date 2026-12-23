@@ -307,6 +307,11 @@ qt_tokenizer *qt_open(const char *directory, char *error, size_t error_size) {
     qt_fail(error, error_size, "out of memory");
     return NULL;
   }
+  if (!(t->directory = strdup(directory))) {
+    qt_fail(error, error_size, "out of memory");
+    qt_free(t);
+    return NULL;
+  }
   if (load(t, directory, error, error_size)) {
     qt_free(t);
     return NULL;
@@ -325,6 +330,9 @@ qt_tokenizer *qt_open(const char *directory, char *error, size_t error_size) {
 void qt_free(qt_tokenizer *t) {
   if (!t)
     return;
+  if (t->chat.free)
+    t->chat.free(t->chat.value);
+  free(t->directory);
   free(t->decoded);
   free(t->decoded_offsets);
   free(t->pool);
@@ -338,6 +346,8 @@ void qt_free(qt_tokenizer *t) {
 
 uint32_t qt_vocab(const qt_tokenizer *t) { return t->vocab; }
 int qt_format(const qt_tokenizer *t) { return t->format; }
+const char *qt_directory(const qt_tokenizer *t) { return t->directory; }
+qt_extra *qt_chat_extra(const qt_tokenizer *t) { return &((qt_tokenizer *)t)->chat; }
 uint32_t qt_quirks(const qt_tokenizer *t) { return t->quirks; }
 
 const uint8_t *qt_bytes(const qt_tokenizer *t, uint32_t id, size_t *len) {

@@ -148,6 +148,27 @@ static uint32_t xml_reply(reply *r) {
   return r->f->in_reasoning ? through(r, "</think>", body) : body;
 }
 
+// ---- Families on the shared decoder: calls as JSON -----------------------------
+
+static uint32_t json_arguments(reply *r, const callable *f, int sorted, uint32_t next);
+
+static uint32_t decoder_arguments(reply *r, const callable *f) {
+  return json_arguments(r, f, 0, text(r, "}\n", marker(r, "</tool_call>", QG_END)));
+}
+
+static uint32_t decoder_reply(reply *r) {
+  uint32_t call = marker(r, "<tool_call>", named(r, "\n{\"name\": \"", "\", \"arguments\": ",
+                                                 decoder_arguments));
+  // The reader takes <think> for the start of reasoning, also within content.
+  bar(r, "<think>");
+  uint32_t body = content_or_calls(r, "<tool_call>", as_rule(r, call), 1);
+  --r->barred_count;
+  if (!r->f->in_reasoning)
+    return body;
+  uint32_t think = through(r, "</think>", body);
+  return qc_decoder_opens_thinking(r->t) ? think : qg_or(r->g, body, marker(r, "<think>", think));
+}
+
 // ---- Mistral 5 -----------------------------------------------------------------
 
 static uint32_t json_arguments(reply *r, const callable *f, int sorted, uint32_t next) {
@@ -304,6 +325,7 @@ static uint32_t (*const k_replies[QD_ARCH_COUNT])(reply *) = {
     [QD_ARCH_GEMMA4] = gemma_reply,
     [QD_ARCH_INKLING2] = inkling_reply,
     [QD_ARCH_MUSE_GLIMMER] = glimmer_reply,
+    [QD_ARCH_QWEN3] = decoder_reply,
 };
 
 int qc_has_reply_grammar(int format) {
