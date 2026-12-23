@@ -118,6 +118,7 @@ static void bind(uint64_t bytes, const char *format, ...) {
 
 // base.{weight,scales,biases}<suffix> of experts stacked [n, k] matrices.
 static uint64_t hyper_group = 64; // weights a scale in the hyper-connections
+static uint32_t shared_bits = 8, shared_group = 128;
 
 static void affine(const char *base, const char *suffix, uint64_t experts, uint64_t k,
                    uint64_t n, uint64_t bits, uint64_t group) {
@@ -220,12 +221,12 @@ static void layer(const spec *s, const char *base, uint32_t kind) {
       snprintf(name, sizeof name, "%s.mlp.%s.%s", base,
                shared ? "shared_expert" : "switch_mlp", parts[j]);
       affine(name, "", shared ? 1 : 256, j == 2 ? 512 : HIDDEN, j == 2 ? HIDDEN : 512,
-             shared ? 8 : 4, shared ? 128 : 64);
+             shared ? shared_bits : 4, shared ? shared_group : 64);
     }
   if (s->aligned) {
-    bind(HIDDEN * 512, "%s.mlp.shared_expert.down_proj.weight@aligned", base);
-    bind(HIDDEN * 4 * 2, "%s.mlp.shared_expert.down_proj.scales@aligned", base);
-    bind(HIDDEN * 4 * 2, "%s.mlp.shared_expert.down_proj.biases@aligned", base);
+    bind((uint64_t)HIDDEN * 512 * shared_bits / 8, "%s.mlp.shared_expert.down_proj.weight@aligned", base);
+    bind((uint64_t)HIDDEN * (512 / shared_group) * 2, "%s.mlp.shared_expert.down_proj.scales@aligned", base);
+    bind((uint64_t)HIDDEN * (512 / shared_group) * 2, "%s.mlp.shared_expert.down_proj.biases@aligned", base);
   }
 }
 
@@ -569,8 +570,27 @@ static void matrix_route(const spec *s) {
   qd_model_matrix_verify(model, 1);
   if (matrix_ops(8, "qt_hc_") || matrix_ops(8, "affine_short_nax_fast") != projections)
     die("groups of 32 on the hyper-connection tiles");
+  // 4-bit g64 shared experts take the fused fast-decode path (no moe_scatter,
+  // no Q8-only qt_shared_down) and fall back to moe_grouped when fast_decode=0.
+  shared_bits = 4;
+  shared_group = 64;
+  open_capacity(s, CAPACITY, 1, 0);
+  qd_model_matrix_verify(model, 1);
+  if (matrix_ops(8, "moe_shared_glu_q4_r8") != s->layers ||
+      matrix_ops(8, "moe_shared_down_q4_r8") != s->layers ||
+      matrix_ops(8, "qt_shared_down") != 0 ||
+      matrix_ops(8, "moe_scatter") != 0 ||
+      matrix_ops(3, "moe_shared_glu_q4_r3") != s->layers ||
+      matrix_ops(3, "moe_shared_down_q4_r3") != s->layers)
+    die("Q4 shared-expert fast_decode route");
   close_model();
-  hyper_group = 64;
+  open_capacity(s, CAPACITY, 0, 0);
+  if (matrix_ops(4, "moe_scatter") != s->layers ||
+      matrix_ops(4, "moe_one_glu") != 0)
+    die("Q4 shared-expert non-fast fallback");
+  close_model();
+  shared_bits = 8;
+  shared_group = 128;
 }
 
 int main(int argc, char **argv) {

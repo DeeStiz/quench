@@ -1707,6 +1707,130 @@ MOE_SH_DOWN(1) MOE_SH_DOWN(2) MOE_SH_DOWN(3) MOE_SH_DOWN(4)
 MOE_SH_DOWN(5) MOE_SH_DOWN(6) MOE_SH_DOWN(7) MOE_SH_DOWN(8)
 #undef MOE_SH_DOWN
 
+// Shared expert 4-bit g64 gate+up+SwiGLU for R rows (used by mlx-lm 4-bit
+// checkpoints): reads Q4 weights once for all R rows and loads x once for both
+// gate and up. Matches affine_vector + swiglu bit for bit. Grid (512/groups, 1, 1).
+template <uint R>
+kernel void moe_shared_glu_q4(
+    device const B *x,
+    device const FileWord *gate_w, device const FileBF16 *gate_s, device const FileBF16 *gate_b,
+    device const FileWord *up_w, device const FileBF16 *up_s, device const FileBF16 *up_b,
+    device B *out, GROUP, LANE, uint sg [[simdgroup_index_in_threadgroup]],
+    uint sgs [[simdgroups_per_threadgroup]]) {
+  uint col = g.x * sgs + sg;
+  uint base = col * 2048;
+  float gsum[R], usum[R];
+  for (uint r = 0; r < R; ++r)
+    gsum[r] = usum[r] = 0;
+  for (uint start = lane * 16; start < 2048; start += 512) {
+    uint widx = (base + start) / 8;
+    uint gw0 = gate_w[widx], gw1 = gate_w[widx + 1];
+    uint uw0 = up_w[widx],   uw1 = up_w[widx + 1];
+    uint gr = (base + start) / 64;
+    float gs = float(gate_s[gr]), gb = float(gate_b[gr]);
+    float us = float(up_s[gr]),   ub = float(up_b[gr]);
+    float4 gq0 = float4(float(gw0 & 15u), float((gw0 >> 4) & 15u), float((gw0 >> 8) & 15u), float((gw0 >> 12) & 15u));
+    float4 gq1 = float4(float((gw0 >> 16) & 15u), float((gw0 >> 20) & 15u), float((gw0 >> 24) & 15u), float((gw0 >> 28) & 15u));
+    float4 gq2 = float4(float(gw1 & 15u), float((gw1 >> 4) & 15u), float((gw1 >> 8) & 15u), float((gw1 >> 12) & 15u));
+    float4 gq3 = float4(float((gw1 >> 16) & 15u), float((gw1 >> 20) & 15u), float((gw1 >> 24) & 15u), float((gw1 >> 28) & 15u));
+    float4 uq0 = float4(float(uw0 & 15u), float((uw0 >> 4) & 15u), float((uw0 >> 8) & 15u), float((uw0 >> 12) & 15u));
+    float4 uq1 = float4(float((uw0 >> 16) & 15u), float((uw0 >> 20) & 15u), float((uw0 >> 24) & 15u), float((uw0 >> 28) & 15u));
+    float4 uq2 = float4(float(uw1 & 15u), float((uw1 >> 4) & 15u), float((uw1 >> 8) & 15u), float((uw1 >> 12) & 15u));
+    float4 uq3 = float4(float((uw1 >> 16) & 15u), float((uw1 >> 20) & 15u), float((uw1 >> 24) & 15u), float((uw1 >> 28) & 15u));
+    for (uint r = 0; r < R; ++r) {
+      device const B *xr = x + r * 2048 + start;
+      float4 x0 = float4(*(device const bfloat4 *)(xr));
+      float4 x1 = float4(*(device const bfloat4 *)(xr + 4));
+      float4 x2 = float4(*(device const bfloat4 *)(xr + 8));
+      float4 x3 = float4(*(device const bfloat4 *)(xr + 12));
+      float total = (((x0.x + x0.y) + x0.z) + x0.w) +
+                    (((x1.x + x1.y) + x1.z) + x1.w) +
+                    (((x2.x + x2.y) + x2.z) + x2.w) +
+                    (((x3.x + x3.y) + x3.z) + x3.w);
+      float gp0 = fma(x0.w, gq0.w, fma(x0.z, gq0.z, fma(x0.y, gq0.y, x0.x * gq0.x)));
+      float gp1 = fma(x1.w, gq1.w, fma(x1.z, gq1.z, fma(x1.y, gq1.y, x1.x * gq1.x)));
+      float gp2 = fma(x2.w, gq2.w, fma(x2.z, gq2.z, fma(x2.y, gq2.y, x2.x * gq2.x)));
+      float gp3 = fma(x3.w, gq3.w, fma(x3.z, gq3.z, fma(x3.y, gq3.y, x3.x * gq3.x)));
+      float gdot = ((gp0 + gp1) + gp2) + gp3;
+      float up0 = fma(x0.w, uq0.w, fma(x0.z, uq0.z, fma(x0.y, uq0.y, x0.x * uq0.x)));
+      float up1 = fma(x1.w, uq1.w, fma(x1.z, uq1.z, fma(x1.y, uq1.y, x1.x * uq1.x)));
+      float up2 = fma(x2.w, uq2.w, fma(x2.z, uq2.z, fma(x2.y, uq2.y, x2.x * uq2.x)));
+      float up3 = fma(x3.w, uq3.w, fma(x3.z, uq3.z, fma(x3.y, uq3.y, x3.x * uq3.x)));
+      float udot = ((up0 + up1) + up2) + up3;
+      gsum[r] += fma(gs, gdot, gb * total);
+      usum[r] += fma(us, udot, ub * total);
+    }
+  }
+  for (uint r = 0; r < R; ++r) {
+    B gate = B(simd_sum(gsum[r]));
+    B up = B(simd_sum(usum[r]));
+    if (!lane)
+      out[r * 512 + col] = B(gate * gate_probability(gate)) * up;
+  }
+}
+#define MOE_SH_GLU_Q4(R)                                                           \
+  template [[host_name("moe_shared_glu_q4_r" #R)]] kernel void                     \
+  moe_shared_glu_q4<R>(                                                            \
+      device const B *, device const FileWord *, device const FileBF16 *,          \
+      device const FileBF16 *, device const FileWord *, device const FileBF16 *,   \
+      device const FileBF16 *, device B *, uint3, uint, uint, uint);
+MOE_SH_GLU_Q4(1) MOE_SH_GLU_Q4(2) MOE_SH_GLU_Q4(3) MOE_SH_GLU_Q4(4)
+MOE_SH_GLU_Q4(5) MOE_SH_GLU_Q4(6) MOE_SH_GLU_Q4(7) MOE_SH_GLU_Q4(8)
+#undef MOE_SH_GLU_Q4
+
+// Shared expert 4-bit g64 down projection + shared_gate scaling for R rows.
+// Single K-iteration (32 lanes x 16 = 512). Grid (2048/4, 1, 1), width 64.
+template <uint R>
+kernel void moe_shared_down_q4(
+    device const B *x,
+    device const FileWord *w, device const FileBF16 *scales, device const FileBF16 *biases,
+    device const B *shared_gate, device B *out, GROUP, LANE,
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  uint col0 = g.x * 4 + sg * 2;
+  uint start = lane * 16;
+  float4 xv0[R], xv1[R], xv2[R], xv3[R];
+  float total[R];
+  for (uint r = 0; r < R; ++r) {
+    device const B *xr = x + r * 512 + start;
+    xv0[r] = float4(*(device const bfloat4 *)(xr));
+    xv1[r] = float4(*(device const bfloat4 *)(xr + 4));
+    xv2[r] = float4(*(device const bfloat4 *)(xr + 8));
+    xv3[r] = float4(*(device const bfloat4 *)(xr + 12));
+    total[r] = (((xv0[r].x + xv0[r].y) + xv0[r].z) + xv0[r].w) +
+               (((xv1[r].x + xv1[r].y) + xv1[r].z) + xv1[r].w) +
+               (((xv2[r].x + xv2[r].y) + xv2[r].z) + xv2[r].w) +
+               (((xv3[r].x + xv3[r].y) + xv3[r].z) + xv3[r].w);
+  }
+  for (uint c = 0; c < 2; ++c) {
+    uint base = (col0 + c) * 512 + start;
+    uint w0 = w[base / 8], w1 = w[base / 8 + 1];
+    uint gr = base / 64;
+    float s = float(scales[gr]), b = float(biases[gr]);
+    float4 q0 = float4(float(w0 & 15u), float((w0 >> 4) & 15u), float((w0 >> 8) & 15u), float((w0 >> 12) & 15u));
+    float4 q1 = float4(float((w0 >> 16) & 15u), float((w0 >> 20) & 15u), float((w0 >> 24) & 15u), float((w0 >> 28) & 15u));
+    float4 q2 = float4(float(w1 & 15u), float((w1 >> 4) & 15u), float((w1 >> 8) & 15u), float((w1 >> 12) & 15u));
+    float4 q3 = float4(float((w1 >> 16) & 15u), float((w1 >> 20) & 15u), float((w1 >> 24) & 15u), float((w1 >> 28) & 15u));
+    for (uint r = 0; r < R; ++r) {
+      float p0 = fma(xv0[r].w, q0.w, fma(xv0[r].z, q0.z, fma(xv0[r].y, q0.y, xv0[r].x * q0.x)));
+      float p1 = fma(xv1[r].w, q1.w, fma(xv1[r].z, q1.z, fma(xv1[r].y, q1.y, xv1[r].x * q1.x)));
+      float p2 = fma(xv2[r].w, q2.w, fma(xv2[r].z, q2.z, fma(xv2[r].y, q2.y, xv2[r].x * q2.x)));
+      float p3 = fma(xv3[r].w, q3.w, fma(xv3[r].z, q3.z, fma(xv3[r].y, q3.y, xv3[r].x * q3.x)));
+      float dot = ((p0 + p1) + p2) + p3;
+      B v = B(simd_sum(fma(s, dot, b * total[r])));
+      if (!lane)
+        out[r * 2048 + col0 + c] = B(v * gate_probability(shared_gate[r]));
+    }
+  }
+}
+#define MOE_SH_DOWN_Q4(R)                                                          \
+  template [[host_name("moe_shared_down_q4_r" #R)]] kernel void                    \
+  moe_shared_down_q4<R>(                                                           \
+      device const B *, device const FileWord *, device const FileBF16 *,          \
+      device const FileBF16 *, device const B *, device B *, uint3, uint, uint);
+MOE_SH_DOWN_Q4(1) MOE_SH_DOWN_Q4(2) MOE_SH_DOWN_Q4(3) MOE_SH_DOWN_Q4(4)
+MOE_SH_DOWN_Q4(5) MOE_SH_DOWN_Q4(6) MOE_SH_DOWN_Q4(7) MOE_SH_DOWN_Q4(8)
+#undef MOE_SH_DOWN_Q4
+
 // Pure Q4 routed-expert gate+up+SwiGLU: loads x once per K-step for both gate
 // and up using bfloat4, with no 8-bit shared-expert straggler. Bit-exact to
 // moe_one_glu (g.y < 8). Grid (512/4, 8, rows), width 128.

@@ -1082,6 +1082,28 @@ In mlx-lm the prompt was read once before the timed pass, in Quench not. `quench
 
 **The decode kernel test compares with real errors now.** `tests/qwen35_step_test.py` passed a row stride of 0, so the kernels it uses as a yardstick wrote all rows to one place. Their errors came out near 1, and its 28 comparisons could not fail. With the stride fixed those errors are 0.0020 to 0.0074, and on the GPU the decode kernels pass all 28 with the limit unchanged. That settles whether the kernels already on `main` are accurate enough. A 5% error put into a CPU copy of the kernels passed all 28 before and fails all 28 now. The test also refuses a yardstick above 0.05.
 
+## December 23, 2026: fused 4-bit shared-expert kernels for Qwen4
+
+`Qwen4-35B-A3B-4bit-text` keeps its shared expert at 4 bits in groups of 64. Previously `src/decode_build_layers.c` required an 8-bit group-128 shared expert (`shared_q8`) for the four-dispatch `fast_decode` MoE path, sending `4bit-text` through the 13-dispatch `moe_grouped` fallback. Adding bit-exact `moe_shared_glu_q4_r1..8` and `moe_shared_down_q4_r1..8` in `src/stages.metal` puts `4bit-text` on the same four-dispatch verify/decode path as `oQ4` (keeping `qt_shared_down` gated on Q8 and preserving `moe_grouped` when `fast_decode=0`).
+
+**Correctness.** `tests/verify_rows_test.py` matched `affine_vector` + `swiglu` + exact BF16 `gate_probability` bit for bit across all 79 cases (`rows = 1..8`). `tests/qwen4_mlx_stream_test.py` passed on `Qwen4-35B-A3B-4bit-text` (fixed IDs, stops, cancellation, live reuse and seeded replay).
+
+**Speed.** Two alternating fresh-server pairs (`main`, `branch`, `branch`, `main`, `dbd07b7` vs branch) on the 48 GiB M5 Max running `tools/coding_bench.py` on `Qwen4-35B-A3B-4bit-text` with `Qwen4-35B-A3B-DFlash2-r12`, `--dflash-max-rows 8 --bulk-copy --kv-cache bf16 --capacity 131072`. Swap used fell from 10.74 to 8.04 GiB across the window with no thermal warning.
+
+| Request | `main`, tokens/s | Branch, tokens/s | Change | GPU ms/token (`main` → branch) |
+| --- | ---: | ---: | ---: | ---: |
+| Write a module | 165.7, 138.3 | 220.2, 212.4 | +42.3% | 5.67–6.94 → 4.26–4.49 |
+| Edit a file | 641.3, 519.2 | 731.0, 696.4 | +23.0% | 1.50–1.87 → 1.30–1.39 |
+| Find a bug | 171.5, 139.0 | 260.7, 250.0 | +64.5% | 5.45–6.93 → 3.61–3.81 |
+| Write a test, reused | 138.9, 117.0 | 210.6, 199.8 | +60.4% | 6.83–8.20 → 4.47–4.79 |
+
+- **Replies.** Both branch runs produced identical replies and solved `edit` and `fix`. Replies differed from `main` because `main` used `moe_grouped` (`route` with `P(rows)` and `moe_scatter`), whereas the branch runs single-token verify arithmetic (`route_rows` with `P(1)` and `moe_routed_down_combine`), matching `oQ4`.
+
+**Tried and dropped in synthetic M5 Max benchmarks (not shipped).**
+
+- **Deduplicated mini-batch Q4 routed experts at 3–8 rows.** A 4-dispatch bit-exact bucketing path (`bucket` → `dedup_glu` → `dedup_down` → `combine`, `MAX_C=4` and `8`) over 40 simulated layers (~2.53 GiB physical Q4 weights, realistic 18/29/35/45/53 unique experts at 3/6/8/12/16 rows) matched `moe_routed_glu` + `moe_routed_down_combine` bit for bit, but was slower at 3–8 rows (`2.56 → 2.77 ms` at 3, `4.22 → 4.39` at 6, `5.22 → 5.36` at 8): M5 Max's L2/SLC already deduplicates the 38 MB/layer unique GLU weights within one dispatch, so the extra 80 barriers/pass hurt. At 12–16 rows (where unique GLU weights spill past SLC), `C4` deduplication won: `7.35 → 7.15 ms` (−3%) at 12 rows and **`10.62 → 9.22 ms` (−13%) at 16 rows**.
+- **Scalar-norm hyper-connections (omitting the `norm` buffer).** Over 81 physical HCs (~347 MiB Q8 weights, `+1` odd byte offset), emitting only `merged` + 4 inverse-norm scalars per row and recomputing `B(merged * inv * (1 + weight))` on load matched bit for bit but was slower across every row count: `+16–24%` on row kernels (`1.35 → 1.57 ms` at 3 rows, `2.31 → 2.87` at 8) and `+2–5%` on `qt_hc_*` (`2.14 → 2.26 ms` at 8 rows). In the same benchmark, `qt_hc_*` stayed nearly flat from 8 to 16 rows (`2.14 → 2.30 ms`), while `BaseRow` beat `qt_hc_*` at 3–6 rows (`1.35` vs `2.16 ms` at 3; `1.95` vs `2.13 ms` at 6), confirming the existing `rows >= 7` threshold.
+
 ## December 21, 2026: ideas from Strata 0.2.37
 
 [Strata 0.2.37](https://github.com/Niko1221/Strata/releases/tag/v0.2.37) (MIT) reworked its Qwen4 engine. No code was taken from it.
