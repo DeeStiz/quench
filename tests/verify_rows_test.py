@@ -149,18 +149,79 @@ def fast_vocabulary(d, rows):
                                       err_msg=f"fast Q6 row {i} of {rows}")
 
 
+def shared_q4(d, rows):
+    """Fused Q4 g64 shared-expert GLU and down kernels match affine_vector bit for bit."""
+    x_glu = d.upload(bf16((rows, 2048)))
+    dummy = d.alloc(4)
+    gw = [d.upload(rng.integers(0, 2**32, size=(512, 2048 // 8), dtype=np.uint32)),
+          *(d.upload(bf16((512, 2048 // 64), 0.01)) for _ in range(2))]
+    uw = [d.upload(rng.integers(0, 2**32, size=(512, 2048 // 8), dtype=np.uint32)),
+          *(d.upload(bf16((512, 2048 // 64), 0.01)) for _ in range(2))]
+    fused_glu = d.alloc(rows * 512 * 2)
+    ref_g, ref_u, ref_glu = d.alloc(rows * 512 * 2), d.alloc(rows * 512 * 2), d.alloc(rows * 512 * 2)
+    d.op(f"moe_shared_glu_q4_r{rows}", [x_glu, *gw, *uw, fused_glu], [], (512 // 2, 1, 1), 64)
+    d.op("affine_vector", [x_glu, *gw, ref_g, dummy, dummy], [2048, 512, 4, 64, 0], (512, rows, 1))
+    d.op("affine_vector", [x_glu, *uw, ref_u, dummy, dummy], [2048, 512, 4, 64, 0], (512, rows, 1))
+    d.op("swiglu", [ref_g, ref_u, ref_glu], [rows * 512], ((rows * 512 + 255) // 256, 1, 1), 256)
+
+    x_down = d.upload(bf16((rows, 512)))
+    dw = [d.upload(rng.integers(0, 2**32, size=(2048, 512 // 8), dtype=np.uint32)),
+          *(d.upload(bf16((2048, 512 // 64), 0.01)) for _ in range(2))]
+    gate_raw = bf16((rows,))
+    gate = d.upload(gate_raw)
+    fused_down, ref_down = d.alloc(rows * 2048 * 2), d.alloc(rows * 2048 * 2)
+    d.op(f"moe_shared_down_q4_r{rows}", [x_down, *dw, gate, fused_down], [], (2048 // 4, 1, 1), 64)
+    d.op("affine_vector", [x_down, *dw, ref_down, dummy, dummy], [512, 2048, 4, 64, 0], (2048, rows, 1))
+    d.run()
+
+    np.testing.assert_array_equal(
+        d.read(fused_glu, (rows, 512), np.uint16),
+        d.read(ref_glu, (rows, 512), np.uint16),
+        err_msg=f"moe_shared_glu_q4_r{rows}",
+    )
+    # Match bf16_gate.h gate_probability(shared_gate[r]) in exact BF16 arithmetic.
+    def f32_to_bf16(v):
+        u = np.asarray(v, dtype=np.float32).view(np.uint32)
+        return ((u + 0x7FFF + ((u >> 16) & 1)) >> 16).astype(np.uint16)
+
+    def bf16_to_f32(u):
+        return (u.astype(np.uint32) << 16).view(np.float32)
+
+    g_f = bf16_to_f32(gate_raw)
+    exp_bf = f32_to_bf16(np.exp(np.abs(g_f)))
+    one_plus = f32_to_bf16(1.0 + bf16_to_f32(exp_bf))
+    lower = f32_to_bf16(1.0 / bf16_to_f32(one_plus))
+    upper = f32_to_bf16(1.0 - bf16_to_f32(lower))
+    prob = np.where(g_f < 0.0, lower, upper)
+    ref_v = bf16_to_f32(d.read(ref_down, (rows, 2048), np.uint16))
+    want_down = f32_to_bf16(ref_v * bf16_to_f32(prob)[:, None])
+    np.testing.assert_array_equal(
+        d.read(fused_down, (rows, 2048), np.uint16),
+        want_down,
+        err_msg=f"moe_shared_down_q4_r{rows}",
+    )
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--host", type=Path, default=ROOT / "build/stage_device.dylib")
     p.add_argument("--metallib", type=Path, default=ROOT / "build/stages.metallib")
     a = p.parse_args()
     cases = 0
+    d1 = Device(a.host, a.metallib)
+    try:
+        shared_q4(d1, 1)
+        cases += 2
+    finally:
+        d1.close()
     for rows in range(2, 9):
         d = Device(a.host, a.metallib)
         try:
             for bits, k, group in ((4, 2048, 64), (4, 4096, 128), (8, 2048, 64), (8, 4096, 64)):
                 affine(d, rows, bits, k, group)
                 cases += 1 + (rows >= 5)
+            shared_q4(d, rows)
+            cases += 2
             fast_vocabulary(d, rows)
             cases += 1
             if rows >= 5:

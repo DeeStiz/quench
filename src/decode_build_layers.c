@@ -1009,10 +1009,17 @@ uint32_t qd_db_attention_block(qd_model *m, const attention *a, uint32_t x,
 }
 
 
-// The fused small-batch MoE kernels decode the shared expert as Q8 g128.
+// The fused small-batch MoE kernels decode the shared expert as Q8 g128 or Q4 g64.
 static int shared_q8(const moe *e) {
   for (int j = 0; j < 3; ++j)
     if (e->shared[j].bits != 8 || e->shared[j].group != 128)
+      return 0;
+  return 1;
+}
+
+static int shared_q4(const moe *e) {
+  for (int j = 0; j < 3; ++j)
+    if (e->shared[j].bits != 4 || e->shared[j].group != 64)
       return 0;
   return 1;
 }
@@ -1021,21 +1028,32 @@ static const char *const routers[9] = {
     [1] = "moe_router_r1", [2] = "moe_router_r2", [3] = "moe_router_r3",
     [4] = "moe_router_r4", [5] = "moe_router_r5", [6] = "moe_router_r6",
     [7] = "moe_router_r7", [8] = "moe_router_r8"};
+static const char *const sh_glu_q8[9] = {
+    [1] = "moe_shared_glu_r1", [2] = "moe_shared_glu_r2", [3] = "moe_shared_glu_r3",
+    [4] = "moe_shared_glu_r4", [5] = "moe_shared_glu_r5", [6] = "moe_shared_glu_r6",
+    [7] = "moe_shared_glu_r7", [8] = "moe_shared_glu_r8"};
+static const char *const sh_down_q8[9] = {
+    [1] = "moe_shared_down_r1", [2] = "moe_shared_down_r2", [3] = "moe_shared_down_r3",
+    [4] = "moe_shared_down_r4", [5] = "moe_shared_down_r5", [6] = "moe_shared_down_r6",
+    [7] = "moe_shared_down_r7", [8] = "moe_shared_down_r8"};
+static const char *const sh_glu_q4[9] = {
+    [1] = "moe_shared_glu_q4_r1", [2] = "moe_shared_glu_q4_r2", [3] = "moe_shared_glu_q4_r3",
+    [4] = "moe_shared_glu_q4_r4", [5] = "moe_shared_glu_q4_r5", [6] = "moe_shared_glu_q4_r6",
+    [7] = "moe_shared_glu_q4_r7", [8] = "moe_shared_glu_q4_r8"};
+static const char *const sh_down_q4[9] = {
+    [1] = "moe_shared_down_q4_r1", [2] = "moe_shared_down_q4_r2", [3] = "moe_shared_down_q4_r3",
+    [4] = "moe_shared_down_q4_r4", [5] = "moe_shared_down_q4_r5", [6] = "moe_shared_down_q4_r6",
+    [7] = "moe_shared_down_q4_r7", [8] = "moe_shared_down_q4_r8"};
 
 // Stage.moe for 2-8 prefill rows: route, group the rows by expert in 32-row
 // tiles, run the routed GLU per group, the shared expert over all rows, and
 // scatter the weighted sum.
 static void moe_grouped(qd_model *m, const moe *e, uint32_t x, uint32_t out,
                         uint32_t rows) {
-  if (m->fast_decode && rows <= QD_VERIFY_ROWS && shared_q8(e)) {
-    static const char *const sh_glu[9] = {
-        [1] = "moe_shared_glu_r1", [2] = "moe_shared_glu_r2", [3] = "moe_shared_glu_r3",
-        [4] = "moe_shared_glu_r4", [5] = "moe_shared_glu_r5", [6] = "moe_shared_glu_r6",
-        [7] = "moe_shared_glu_r7", [8] = "moe_shared_glu_r8"};
-    static const char *const sh_down[9] = {
-        [1] = "moe_shared_down_r1", [2] = "moe_shared_down_r2", [3] = "moe_shared_down_r3",
-        [4] = "moe_shared_down_r4", [5] = "moe_shared_down_r5", [6] = "moe_shared_down_r6",
-        [7] = "moe_shared_down_r7", [8] = "moe_shared_down_r8"};
+  int q8 = shared_q8(e), q4 = !q8 && shared_q4(e);
+  if (m->fast_decode && rows <= QD_VERIFY_ROWS && (q8 || q4)) {
+    const char *const *sh_glu = q8 ? sh_glu_q8 : sh_glu_q4;
+    const char *const *sh_down = q8 ? sh_down_q8 : sh_down_q4;
     uint32_t logits = qd_db_alloc(m, PADDED * 256 * 2);
     uint32_t sh_hidden = qd_db_alloc(m, rows * 512 * 2);
     uint32_t sh_out = qd_db_alloc(m, rows * HIDDEN * 2);
@@ -1274,8 +1292,11 @@ void qd_db_moe_block(qd_model *m, const moe *e, uint32_t x, uint32_t out,
     moe_large(m, e, x, out, rows);
     return;
   }
-  // The fused shared-expert kernels read Q8 g128 only.
-  if ((rows > 1 && !m->verify_rows) || !shared_q8(e)) {
+  // The fused fast-decode kernels read Q8 g128 or Q4 g64; the non-fast
+  // moe_one_* fallback reads Q8 g128 only.
+  int q8 = shared_q8(e), q4 = !q8 && shared_q4(e);
+  if ((rows > 1 && !m->verify_rows) ||
+      !(q8 || (q4 && m->fast_decode && rows <= QD_VERIFY_ROWS))) {
     moe_grouped(m, e, x, out, rows);
     return;
   }
@@ -1283,14 +1304,8 @@ void qd_db_moe_block(qd_model *m, const moe *e, uint32_t x, uint32_t out,
   // positions. P(1) selects single-token softmax arithmetic for every
   // grid row. The grouped prefill above keeps its original reduction.
   if (m->fast_decode && rows <= QD_VERIFY_ROWS) {
-    static const char *const sh_glu[9] = {
-        [1] = "moe_shared_glu_r1", [2] = "moe_shared_glu_r2", [3] = "moe_shared_glu_r3",
-        [4] = "moe_shared_glu_r4", [5] = "moe_shared_glu_r5", [6] = "moe_shared_glu_r6",
-        [7] = "moe_shared_glu_r7", [8] = "moe_shared_glu_r8"};
-    static const char *const sh_down[9] = {
-        [1] = "moe_shared_down_r1", [2] = "moe_shared_down_r2", [3] = "moe_shared_down_r3",
-        [4] = "moe_shared_down_r4", [5] = "moe_shared_down_r5", [6] = "moe_shared_down_r6",
-        [7] = "moe_shared_down_r7", [8] = "moe_shared_down_r8"};
+    const char *const *sh_glu = q8 ? sh_glu_q8 : sh_glu_q4;
+    const char *const *sh_down = q8 ? sh_down_q8 : sh_down_q4;
     uint32_t logits = qd_db_alloc(m, PADDED * 256 * 2);
     uint32_t sh_hidden = qd_db_alloc(m, rows * 512 * 2);
     uint32_t sh_out = qd_db_alloc(m, rows * HIDDEN * 2);
@@ -1305,7 +1320,7 @@ void qd_db_moe_block(qd_model *m, const moe *e, uint32_t x, uint32_t out,
     // Interval 2: route_rows + shared expert down (shared down hides route_rows latency!).
     uint32_t ids = qd_db_alloc(m, rows * 8 * 4), probs = qd_db_alloc(m, rows * 8 * 2);
     OP(m, "route_rows", B(logits, ids, probs), P(1), rows, 1, 1, 32);
-    if (matrix_rows(m, rows))
+    if (matrix_rows(m, rows) && q8)
       OP(m, "qt_shared_down", B(sh_hidden, d[3], d[4], d[5], gate, sh_out),
          P(rows), HIDDEN / 32, 1, 1, 128);
     else

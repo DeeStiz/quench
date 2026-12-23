@@ -238,6 +238,7 @@ class ForwardDevice(Device):
         "hc_window_down8_low", "hc_window_down8_low_r2", "hc_window_up8_mix_r2", "hc_window_down8_low_r3", "hc_window_up8_mix_r3", "hc_window_down8_low_r4", "hc_window_up8_mix_r4", "hc_window_down8_low_r5", "hc_window_up8_mix_r5", "hc_window_down8_low_r6", "hc_window_up8_mix_r6", "hc_window_down8_low_r7", "hc_window_up8_mix_r7", "hc_window_down8_low_r8", "hc_window_up8_mix_r8",
         *(f"hc_window_up8_mix_fast_r{r}" for r in range(1, 9)),
         *(f"moe_shared_down_r{r}" for r in range(1, 9)),
+        *(f"moe_shared_down_q4_r{r}" for r in range(1, 9)),
         "moe_routed_down_combine",
         "hc_up_combine", "vocab_embed_q8", "vocab_project_q6", "vocab_project_q6_three", "vocab_project_q6_four", "vocab_project_q6_n_5",
         "vocab_project_q6_n_6", "vocab_project_q6_n_7", "vocab_project_q6_n_8", "vocab_project_q6_nax", "vocab_project_q6_wide",
@@ -248,6 +249,7 @@ class ForwardDevice(Device):
     ), (1, 2, 3)) | {
         **dict.fromkeys((*(f"hc_window_down8_inject_r{r}" for r in range(1, 9)),
                          *(f"moe_shared_glu_r{r}" for r in range(1, 9)),
+                         *(f"moe_shared_glu_q4_r{r}" for r in range(1, 9)),
                          "moe_routed_glu"), range(1, 7)),
         "weight_touch": (0,), "moe_one_glu": range(1, 13),
         "moe_one_down": range(1, 7), "affine": (0, 1, 2),
