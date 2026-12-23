@@ -103,6 +103,7 @@ class Test:
 
     def judge(self, what, new, old, limit):
         # Two roundings to BF16 give about 0.0025 of a row's RMS.
+        assert old < 0.05, f"{what}: the replaced kernels' error of {old:.6f} is no yardstick"
         assert new <= max(old * 1.05, limit), f"{what}: error {new:.6f} against {old:.6f}"
         self.checks += 1
         self.lines.append((what, new, old))
@@ -179,7 +180,7 @@ class Test:
         y, = self.blocks(f"project {tag}", whole, ones, [(I, np.uint16)],
                          lambda g, s, o, r: L.q35_step_project(g, ct.byref(s), up.matrix(), o[0], I))
         U = dense(d, up, I, H)
-        old = lambda g: L.q35_matrix_range(g, old_in, up.matrix(), separate, H, I, ROWS, 0, 0, 0)
+        old = lambda g: L.q35_matrix_range(g, old_in, up.matrix(), separate, H, I, ROWS, 0, I, 0)
         d.run(old)
         self.judge(f"project {tag}", error(bf16_float(y), N @ U.T),
                    error(self.f(separate, ROWS, I), N @ U.T), 0.0025)
@@ -201,8 +202,8 @@ class Test:
         ga, ua = self.half(ROWS, I), self.half(ROWS, I)
 
         def old(g):
-            L.q35_matrix_range(g, old_in, gate.matrix(), ga, H, I, ROWS, 0, 0, 0)
-            L.q35_matrix_range(g, old_in, up.matrix(), ua, H, I, ROWS, 0, 0, 0)
+            L.q35_matrix_range(g, old_in, gate.matrix(), ga, H, I, ROWS, 0, I, 0)
+            L.q35_matrix_range(g, old_in, up.matrix(), ua, H, I, ROWS, 0, I, 0)
             L.q35_op_swiglu(g, ga, ua, separate, ROWS * I)
         d.run(old)
         self.judge(f"glu {tag}", error(bf16_float(y), want), error(self.f(separate, ROWS, I), want),
@@ -243,7 +244,7 @@ class Test:
         x0 = d.buffer(X)
 
         def old(g):
-            L.q35_matrix_range(g, act, down.matrix(), r_old, I, H, ROWS, 0, 0, 0)
+            L.q35_matrix_range(g, act, down.matrix(), r_old, I, H, ROWS, 0, H, 0)
             L.q35_op_add_rmsnorm(g, x0, r_old, 0, w, h_old, n_old, r_old, H, EPS, offset, ROWS)
         d.run(old)
         self.judge(f"residual {tag}", error(h, want), error(self.f(h_old, ROWS, H), want), 0.0025)
@@ -299,7 +300,7 @@ class Test:
         proj = self.half(ROWS, C)
 
         def old(g):
-            L.q35_matrix_range(g, old_in, qkv.matrix(), proj, H, C, ROWS, 0, 0, 0)
+            L.q35_matrix_range(g, old_in, qkv.matrix(), proj, H, C, ROWS, 0, C, 0)
             L.q35_op_conv_silu(g, proj, taps, state, again, ROWS, C, T, C)
         fresh(None)
         d.run(old)
