@@ -563,6 +563,9 @@ int ink_graph_forward(ink_graph *g, uint32_t start_pos, uint32_t rows,
          B(moe_out, l->mlp_sconv_w, st->conv_mlp, next_x, residual, snap_m),
          P(H, rows, mlp_fl), (H + 255u) / 256u, 1, 1, 256);
     cur_x = next_x;
+    if (g->tap)
+      EMIT(&b, "ink_copy_bf16", B(cur_x, g->tap), P(H, 1, v, rows - 1u),
+           (H + 255u) / 256u, 1, 1, 256);
   }
 
   // Final BlockAttentionResidual + final RMSNorm (fused!) + optional DSpark tap 48 & commit + LM head

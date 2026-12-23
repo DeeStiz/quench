@@ -66,10 +66,11 @@ typedef struct {
   uint32_t gdp_blocks, attention_blocks, moe_blocks, dense_blocks, indexer_blocks;
 } m5_config;
 
-// Parses and checks a params.json object. 0, or -1 with "params.json: FIELD
-// is VALUE; REASON" (or a structural message) in error.
+// Parses and checks a params.json object, or the config.json of an oQ export
+// (one with a text_config). 0, or -1 with "params.json: FIELD is VALUE;
+// REASON" (or a structural message) in error.
 int m5_config_parse(const json_t *params, m5_config *c, char *error, size_t size);
-// Reads DIRECTORY/params.json and parses it.
+// Reads DIRECTORY/config.json, or params.json without one, and parses it.
 int m5_config_load(const char *directory, m5_config *c, char *error, size_t size);
 
 // Byte categories of the stored checkpoint (payload bytes as indexed).
@@ -161,7 +162,12 @@ typedef struct {
   uint64_t rows, columns;
 } m5_quant;
 
+//
+// The same calls read an oQ export of the model (config.json, MLX names;
+// docs/nemochonk.md, "MLX files") through the converted names. There m5_quant
+// also lists matrices left in BF16, with bits 0, and the experts are MXFP4.
 typedef struct {
+  int mlx;          // an oQ export
   int mtp;          // the MTP head was converted
   m5_quant *quant;  // sorted by name
   uint32_t quant_count;
@@ -169,12 +175,28 @@ typedef struct {
 
 // DIRECTORY holds quench_nemochonk.json.
 int m5_is_converted(const char *directory);
+// A NemoChonk checkpoint the engine runs as stored: a converted one, or one
+// with a config.json.
+int m5_is_packed(const char *directory);
+
+// Where an oQ export keeps a tensor or module of the converted checkpoint:
+// its name, and for a part of a matrix that several share, the part's first
+// row and the matrix's rows (0: not shared).
+typedef struct {
+  char name[160];
+  uint32_t row, rows;
+} m5_place;
+// 0, or -1 for a name the export does not have.
+int m5_mlx_name(const m5_config *c, const char *name, m5_place *out);
+
 // Reads DIRECTORY/quench_nemochonk.json and checks it against c: the format,
 // the expert layout, the dimensions and blocks it records, that vision is
 // absent, and the quant map (bits 4 or 8 with groups of 64, which the kernels
-// take). 0, or -1 with a message.
-int m5_converted_load(const char *directory, const m5_config *c, m5_converted *out,
-                      char *error, size_t size);
+// take). For an oQ export it reads config.json's quantization instead, and
+// the tensor names say which matrices without an entry are quantized. 0, or
+// -1 with a message.
+int m5_converted_load(const char *directory, const m5_config *c, const qd_checkpoint *checkpoint,
+                      m5_converted *out, char *error, size_t size);
 void m5_converted_free(m5_converted *v);
 // The packed matrix NAME (without .weight), or NULL.
 const m5_quant *m5_converted_matrix(const m5_converted *v, const char *name);

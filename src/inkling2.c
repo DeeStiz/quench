@@ -56,7 +56,8 @@ typedef struct {
   // from (src/inkling2_graph.h).
   ink_graph g;
   uint32_t pos;
-
+  uint32_t tap_buf;  // every visit's last row (inkling2_set_taps)
+  int fresh_logits;  // logits_buf holds the row behind the request's last ID
 
   // Graph ops & variant cache:
   qd_op *ops;
@@ -446,6 +447,7 @@ static int run_prefill_chunk(ink_engine *e, const uint32_t *ids, uint32_t rows,
       submit_ops(e, e->ops, op_count))
     return -1;
   e->pos += rows;
+  e->fresh_logits = want_logits;
   if (want_logits && first_out) {
     uint32_t tok = *(const uint32_t *)stage_data(e->g.vocab_token);
     if (tok >= e->g.unpadded_vocab)
@@ -467,6 +469,7 @@ static int run_verify_rows(ink_engine *e, const uint32_t *inputs, uint32_t rows,
       submit_ops(e, e->ops, op_count))
     return -1;
   e->pos += rows;
+  e->fresh_logits = 1;
   const uint32_t *meta = stage_data(e->g.topk_meta);
   if (!meta)
     return fail(e->g.error, sizeof e->g.error, "unmapped topk_meta");
@@ -1545,6 +1548,7 @@ static int inkling2_stream(qd_adapter *a, const qd_engine_request *q,
   double begin = now();
   uint32_t from = 0, first = 0;
   int have_first = 0;
+  e->fresh_logits = 0;
   r->reuse_source = QD_REUSE_NONE;
 
   if (q->reuse && e->used) {
@@ -1721,6 +1725,46 @@ static uint32_t inkling2_shed(qd_adapter *a, int level, uint64_t *freed) {
   return ink_park_shed(&((ink_engine *)a)->park, level, freed);
 }
 
+// ---- Test hooks (tests/inkling2_oracle.py) ----------------------------------
+
+// Any nonempty list taps every visit (ink_graph.tap); tap 0 holds them all.
+static int inkling2_set_taps(qd_adapter *a, const uint32_t *layers, uint32_t count) {
+  ink_engine *e = (ink_engine *)a;
+  (void)layers;
+  if (count && !e->tap_buf &&
+      !(e->tap_buf = alloc_zero_buf(e, (size_t)e->g.num_visits * e->g.hidden * 2u)))
+    return -1;
+  e->g.tap = count ? e->tap_buf : 0;
+  return 0;
+}
+
+static const uint16_t *inkling2_tap(const qd_adapter *a, uint32_t i, uint32_t *rows,
+                                    uint32_t *width) {
+  const ink_engine *e = (const ink_engine *)a;
+  if (!e->g.tap || i)
+    return NULL;
+  if (rows)
+    *rows = e->g.num_visits;
+  if (width)
+    *width = e->g.hidden;
+  return stage_data(e->g.tap);
+}
+
+// NULL when the last ID has no row of its own: a drafting engine verifies
+// several at once, and an exact prefix hit answers without a forward.
+static const uint16_t *inkling2_logits(const qd_adapter *a, uint32_t *count) {
+  const ink_engine *e = (const ink_engine *)a;
+  if (e->options.batch_verify || !e->fresh_logits)
+    return NULL;
+  if (count)
+    *count = e->g.unpadded_vocab;
+  return stage_data(e->g.logits_buf);
+}
+
+static uint32_t inkling2_visits(const qd_adapter *a) {
+  return ((const ink_engine *)a)->g.num_visits;
+}
+
 const qd_adapter_ops qd_inkling2_adapter_ops = {
     .arch = QD_ARCH_INKLING2,
     .name = "inkling2_loop",
@@ -1732,5 +1776,9 @@ const qd_adapter_ops qd_inkling2_adapter_ops = {
     .warm = inkling2_warm,
     .error = inkling2_error,
     .draft_mode = inkling2_draft_mode,
+    .set_taps = inkling2_set_taps,
+    .tap = inkling2_tap,
+    .logits = inkling2_logits,
+    .logical_layers = inkling2_visits,
     .shed_parked = inkling2_shed,
 };

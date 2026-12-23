@@ -114,6 +114,8 @@ src/mistral5_config.c
 src/mistral5_config.h
 src/plan_mistral5.c
 tests/mistral5_config_test.c
+tests/nemochonk_mlx_test.c
+tests/nemochonk_tokenizer_json_test.py
 # The NemoChonk forward graph's scratch requests, which the planner counts.
 src/nemochonk_graph.c
 src/nemochonk_graph.h

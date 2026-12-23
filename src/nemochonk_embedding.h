@@ -11,16 +11,25 @@
 enum { NK_CODES, NK_SCALES, NK_BIASES, NK_TABLES };
 
 static inline int nk_input_table(const char *name) {
-  if (!strcmp(name, "tok_embeddings.weight"))
-    return NK_CODES;
-  if (!strcmp(name, "tok_embeddings.scales"))
-    return NK_SCALES;
-  if (!strcmp(name, "tok_embeddings.biases"))
-    return NK_BIASES;
+  // Converted checkpoints, then oQ exports.
+  static const char *const modules[] = {"tok_embeddings.", "language_model.model.embed_tokens."};
+  static const char *const tables[NK_TABLES] = {"weight", "scales", "biases"};
+  for (int m = 0; m < 2; ++m) {
+    size_t n = strlen(modules[m]);
+    if (strncmp(name, modules[m], n))
+      continue;
+    for (int i = 0; i < NK_TABLES; ++i)
+      if (!strcmp(name + n, tables[i]))
+        return i;
+  }
   return -1;
 }
 
-static inline int nk_resident(const char *name) { return nk_input_table(name) < 0; }
+// Backbone tensors the engine binds. An export's MTP head is under the text
+// model's prefix and is not run.
+static inline int nk_resident(const char *name) {
+  return nk_input_table(name) < 0 && strncmp(name, "language_model.mtp.", 19);
+}
 
 // Both the planner and the engine use the validated tensor's row stride.
 // Quantization bits and group size can differ between conversions.

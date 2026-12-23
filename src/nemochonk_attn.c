@@ -20,6 +20,7 @@ static const qd_signature nca_signatures[] = {
 static const char *const nca_kernels[] = {
     "nca_layernorm", "nca_index_key", "nca_index_score", "nca_select",
     "nca_attend",    "q35_affine_linear", "q35_affine_rows_q4", "q35_affine_rows_q8", "q35_attention",
+    "quant_bf16_linear_small", "q35_linear_range", "q35_linear_rows",
 };
 
 int nca_ops_register(void) {
@@ -164,8 +165,8 @@ int nca_emit_block(q35_graph *g, const nca_dims *d, const nca_weights *w,
   uint32_t Hi = d->index_heads, Di = d->index_dim;
   q35_matrix_project(g, x, w->wq, s->q, K, qw, rows, 0, qw, 0);
   // One KV head: cache row pos0 + r is element (pos0 + r) * D.
-  q35_matrix_project(g, x, w->wk, c->k, K, D, rows, 0, D, pos0 * D);
-  q35_matrix_project(g, x, w->wv, c->v, K, D, rows, 0, D, pos0 * D);
+  q35_matrix_project(g, x, w->wk, c->k, K, D, rows, w->wk_row, D, pos0 * D);
+  q35_matrix_project(g, x, w->wv, c->v, K, D, rows, w->wv_row, D, pos0 * D);
   q35_matrix_project(g, x, w->ik, s->ik, K, Di, rows, 0, Di, 0);
   EMIT(g, "nca_index_key", B(s->ik, w->k_norm_w, w->k_norm_b, c->ik, c->iks),
        B(rows, pos0, q35_f32_bits(d->eps)), rows, 1, 1, 32);

@@ -89,6 +89,8 @@ mistral5-tokenizer-test
 mistral5-chat-test
 mistral5-server-test
 mistral5-config-test
+nemochonk-mlx-test
+nemochonk-tokenizer-json-test
 nemochonk-embedding-test
 nemochonk-prefix-test
 nemochonk-gdp-unit-test
@@ -134,6 +136,7 @@ options-doc-test
 shader-version-test
 older-gpu-test
 lfm3-config-test
+inkling2-float32
 logit-score-test
 bench-prefill-test
 int8-prefill-test
