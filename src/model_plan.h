@@ -62,7 +62,8 @@ typedef struct {
   uint64_t largest_buffer;  // largest single Metal allocation
   uint64_t disk_bytes;      // checkpoint shards on disk
   uint64_t host_bytes;      // memory-mapped outside Metal (Qwen4 PLE tables)
-  uint32_t max_capacity;    // positions the engine allows
+  uint32_t max_capacity;    // positions the engine allows for this model
+  uint32_t model_positions; // the model's own maximum (max_position_embeddings); 0 unknown
 } qd_memory_plan;
 
 typedef struct qd_plan_context qd_plan_context;
@@ -106,6 +107,16 @@ uint32_t qd_plan_default_capacity(qd_arch arch, const char *directory,
 qd_fit qd_plan_fit(const qd_memory_plan *plan, const qd_hardware *hw);
 uint64_t qd_plan_scratch_limit(void);
 const char *qd_fit_name(qd_fit fit);
+
+// The positions the engine allows for this model, and in *model (when not NULL)
+// the model's own maximum, 0 when its configuration has none. An adapter can
+// stop earlier for a rarer reason (a Qwen3.5 loop's initial state), which only
+// a plan's max_capacity reports.
+uint32_t qd_plan_position_limit(const qd_plan_context *c, uint32_t *model);
+
+// 1 with a message when capacity is past those positions; it names the model's
+// maximum and the engine's.
+int qd_plan_past_limit(const qd_plan_context *c, uint32_t capacity, char *error, size_t size);
 
 // The largest capacity (a multiple of 1,024, at most the engine's limit)
 // whose plan fits at least as well as want, or 0 when none does.

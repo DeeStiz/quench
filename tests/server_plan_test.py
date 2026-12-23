@@ -149,8 +149,37 @@ class ServerPlan(unittest.TestCase):
         plan = cli(self.q35, "--memory-gib", 4, "--switch", "--allow-overcommit", code=0)
         self.assertEqual(plan["action"], "warn")
 
+    def test_capacity_max_is_what_fits(self):
+        for gib in (4, 6, 16, 64):
+            default = cli(self.q35, "--memory-gib", gib)
+            most = cli(self.q35, "--capacity", "max", "--memory-gib", gib, code=0)
+            self.assertEqual(most["capacity"], default["max_capacity_fits"], gib)
+            self.assertEqual((most["action"], most["verdict"]), ("load", "fits"), gib)
+        # Never past the model's own maximum, even where its default would be.
+        self.assertEqual(cli(self.gem, "--capacity", "max", "--memory-gib", 64, code=0)["capacity"],
+                         32768)
+        # Without a plan there is no answer, and it says to give a number.
+        odd = self.root / "odd"
+        mp.write_model(odd, {"model_type": "llama"}, mp.TENSORS)
+        out = cli(odd, "--capacity", "max", "--memory-gib", 64, code=2)
+        self.assertIn("give a number", out["capacity_error"])
+        self.assertEqual(out["capacity"], 0)
+
+    def test_a_capacity_past_the_limit_names_both_limits(self):
+        out = cli(self.gem, "--capacity", 40000, "--memory-gib", 64, code=2)
+        self.assertIn("the model's maximum of 32768 positions", out["capacity_error"])
+        self.assertIn("up to 32768 positions fit this Mac", out["capacity_error"])
+        self.assertEqual(out["capacity"], 32768)
+        long = self.root / "long"
+        mp.write_model(long, mp.NEMOTRON | {"max_position_embeddings": 262144}, mp.TENSORS)
+        out = cli(long, "--capacity", 262145, "--memory-gib", 64, code=2)
+        self.assertIn("262144", out["capacity_error"])
+        plan = cli(long, "--memory-gib", 64, code=0)
+        self.assertEqual(plan["model_max_context"], 262144)
+        self.assertIn("the model's own maximum is 262144", plan["line"])
+
     def test_unplannable_models_load_as_before(self):
-        # No family, a capacity past the model's positions, an option the
+        # No family, a default past the model's positions, an option the
         # planner rejects and a checkpoint its adapter check refuses: no plan,
         # no refusal, and the capacity the server always used.
         odd = self.root / "odd"
@@ -333,6 +362,33 @@ class ServerPlanFlag(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual([m["action"] for m in out["models"]], ["load", "refuse"])
         self.assertIn("warning: big does not fit", r.stderr)
+
+    def test_capacity_max_and_limits(self):
+        mac = ("--plan", "--plan-memory-gib", 16, "--plan-gpu-family", 10)
+        out, r = self.server(self.q35, "--capacity", "max", *mac)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        plan = out["models"][0]
+        self.assertEqual((plan["capacity"], plan["capacity_source"], plan["action"]),
+                         (plan["max_capacity_fits"], "explicit", "load"))
+        self.assertIn(f"--capacity max is {plan['capacity']} positions", r.stderr)
+        gem = self.root / "gem"
+        mp.write_model(gem, mp.GEMMA, mp.TENSORS)
+        _, r = self.server(gem, "--capacity", 40000, *mac)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("the model's maximum of 32768 positions", r.stderr)
+        for bad in ("most", "63", "-1", "8k"):
+            _, r = self.server(gem, "--capacity", bad, *mac)
+            self.assertEqual(r.returncode, 2, bad)
+            self.assertIn("64 or more, or max", r.stderr)
+        # A value for every model is lowered on an alternate that allows less; a
+        # value naming the alternate stops the start.
+        alt = (self.nem, "--alt-model", f"small={gem}")
+        out, r = self.server(*alt, "--capacity", 65536, *mac)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([m["capacity"] for m in out["models"]], [65536, 32768])
+        self.assertIn("small opens with 32768", r.stderr)
+        _, r = self.server(*alt, "--capacity", "small=65536", *mac)
+        self.assertEqual(r.returncode, 2)
 
     def test_plan_options_need_plan(self):
         _, r = self.server(self.q35, "--plan-memory-gib", 16)

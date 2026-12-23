@@ -88,8 +88,12 @@ int cache_value(cache_settings *cache, enum cache_key key, const char *value) {
     cache->kv_cache_q4 = !strcmp(value, "nvfp4");
   } else if (key == CACHE_CAPACITY) {
     long capacity;
-    if (parse_int(value, 64, QD_ENGINE_MAX_CAPACITY, &capacity))
-      return usage_exit("capacity outside 64-131,200");
+    // The model's own limits are checked once every option is known
+    // (qs_resolve_capacity).
+    if (!strcmp(value, "max"))
+      capacity = QS_CAPACITY_MAX;
+    else if (parse_int(value, QS_CAPACITY_MIN, INT32_MAX, &capacity))
+      return usage_exit("--capacity takes a number of positions, 64 or more, or max");
     cache->capacity = (uint32_t)capacity;
   } else if (key == CACHE_PREFILL) {
     if (qd_prefill_parse(value, &cache->prefill))

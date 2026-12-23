@@ -424,6 +424,30 @@ uint32_t qd_plan_default_capacity(qd_arch arch, const char *directory,
   return tune_context(hw->memory, hw->working_set, weights + draft, (tune_options){0});
 }
 
+uint32_t qd_plan_position_limit(const qd_plan_context *c, uint32_t *model) {
+  const json_t *text = json_object_get(c->config, "text_config");
+  uint64_t own = qd_plan_uint(text, "max_position_embeddings",
+                              qd_plan_uint(c->config, "max_position_embeddings", 0));
+  if (model)
+    *model = (uint32_t)qd_min64(own, UINT32_MAX);
+  return own ? (uint32_t)qd_min64(own, QD_ENGINE_MAX_CAPACITY) : QD_ENGINE_MAX_CAPACITY;
+}
+
+int qd_plan_past_limit(const qd_plan_context *c, uint32_t capacity, char *error, size_t size) {
+  uint32_t own, limit = qd_plan_position_limit(c, &own);
+  if (capacity <= limit)
+    return 0;
+  if (own == limit)
+    fail(error, size, "capacity %u is past the model's maximum of %u positions", capacity, own);
+  else if (own)
+    fail(error, size, "capacity %u is past the %u positions Quench runs %s at (the model's own "
+                      "maximum is %u)", capacity, limit, qd_family(c->arch)->display_name, own);
+  else
+    fail(error, size, "capacity %u is past the %u positions Quench runs %s at", capacity, limit,
+         qd_family(c->arch)->display_name);
+  return 1;
+}
+
 static int resolve(const qd_plan_context *c, const qd_plan_options *o, qd_plan_settings *s,
                    char *error, size_t size) {
   static const qd_plan_options none = {.kv_nvfp4 = -1, .mtp_depth = -1};
@@ -483,8 +507,10 @@ static int resolve(const qd_plan_context *c, const qd_plan_options *o, qd_plan_s
   if (!o->capacity)
     s->capacity = qd_plan_default_capacity(c->arch, c->directory, s->dflash_dir, s->nvfp4,
                                            o->hardware);
-  if (!s->capacity || s->capacity > QD_ENGINE_MAX_CAPACITY)
-    return fail(error, size, "capacity must be 1 to %u", QD_ENGINE_MAX_CAPACITY);
+  // A default stops at the model's positions; a request does not.
+  if (o->capacity && qd_plan_past_limit(c, o->capacity, error, size))
+    return -1;
+  s->capacity = (uint32_t)qd_min64(s->capacity, qd_plan_position_limit(c, NULL));
   if (!s->chunk || s->chunk > 2048)
     return fail(error, size, "chunk must be 1 to 2048");
   if (s->prompt && !qd_request_fits(s->capacity, s->prompt, s->tokens))
@@ -507,8 +533,8 @@ int qd_plan_eval(qd_plan_context *c, const qd_plan_options *options, qd_memory_p
       strcmp(c->cached_dflash, dflash) ||
       memcmp(&c->cached_requant, &s.requant, sizeof s.requant)) {
     c->weights = (qd_memory_plan){.arch = c->arch,
-                                  .disk_bytes = qd_checkpoint_disk_bytes(c->checkpoint),
-                                  .max_capacity = QD_ENGINE_MAX_CAPACITY};
+                                  .disk_bytes = qd_checkpoint_disk_bytes(c->checkpoint)};
+    c->weights.max_capacity = qd_plan_position_limit(c, &c->weights.model_positions);
     if (c->planner->weights(&src, &s, &c->weights, error, size)) {
       c->cached = 0;
       return -1;
@@ -536,13 +562,13 @@ int qd_plan_eval(qd_plan_context *c, const qd_plan_options *options, qd_memory_p
   if (c->planner->runtime(&src, &s, p, error, size))
     return -1;
   if (s.capacity > p->max_capacity) {
-    // The family default stops at the model's positions; a request does not.
+    // This adapter stops before the model's own maximum (a Qwen3.5 loop).
     if (options && options->capacity)
-      return fail(error, size, "capacity %u is past the model's %u positions", s.capacity,
+      return fail(error, size, "capacity %u is past the %u positions this model runs at", s.capacity,
                   p->max_capacity);
     s.capacity = base.capacity = p->max_capacity;
     if (s.prompt && !qd_request_fits(s.capacity, s.prompt, s.tokens))
-      return fail(error, size, "a prompt of %u IDs and %u output IDs is past the model's %u positions",
+      return fail(error, size, "a prompt of %u IDs and %u output IDs is past the %u positions this model runs at",
                   s.prompt, s.tokens, s.capacity);
     *p = base;
     if (c->planner->runtime(&src, &s, p, error, size))
