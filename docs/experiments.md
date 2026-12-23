@@ -635,6 +635,37 @@ Both modules passed ten separate checks, both edits changed only what was asked,
 
 **On both.** Switching models took 3.2 to 4.5 s.
 
+## December 22, 2026: matrix units for Qwen4's six- to eight-row passes
+
+A trial on the 48 GiB M5 Max of verifying six or more rows with 16-row matrix-unit kernels, as [Muse Glimmer does](muse-glimmer-performance.md#sixteen-row-verification). **Not shipped:** the gain in real replies was too small to measure clearly, and scores moved more than expected.
+
+**Kernels alone.** Random weights in the oQ4 checkpoint's formats, both variants alternating after a warm-up. A pass here is the 40 layers' projections, hyper-connections and experts, without attention, the vocabulary, the router, PLE or the draft.
+
+| Rows | Single-row kernels | Matrix units, except the routed experts |
+| ---: | ---: | ---: |
+| 3 | 5.86 ms | 5.57 ms, within variation |
+| 6 | 7.83 ms | 8.00 ms (7.11 without the shared expert), noisy |
+| 8 | 10.64 ms | 8.20 ms |
+| 16 | none | 13.29 ms |
+
+A first run was discarded. It always timed the current kernels first, on a GPU that had been idle, and made them look two to three times slower.
+
+- **Routed experts are the largest part**, 4.8 of the 8.2 ms at eight rows. Grouping rows by expert into tiles was slower: 150 against 120 µs a layer at eight rows, and equal at 16 (237 and 238). On four coding replies, blocks of 3, 8 and 16 consecutive tokens used 17–19, 33–37 and 49–57 different experts a layer, of 24, 64 and 128 picks.
+- **Shared gate and up projections** did not gain at up to eight rows.
+
+**In the engine.** From six rows, the projections, both hyper-connection projections and the shared down projection took the matrix units. Six fresh servers alternated the two routes on the requests of `tools/coding_bench.py`, with the live server's checkpoint, r12 draft, BF16 KV and `--bulk-copy`.
+
+| Request | Single-row kernels, tokens/s | Matrix units, tokens/s | Same reply |
+| --- | --- | --- | --- |
+| Write a module | 279, 274, 273 | 271, 269, 275 | no |
+| Edit a file | 732, 640, 683 | 726, 745, 693 | yes |
+| Find a bug | 177, 173, 182 | 176, 179, 171 | no |
+| Write a test | 173, 172, 170 | 212, 218, 204 | no |
+
+Only the edit compares the same text, and its ranges overlap. The test request's higher figure comes from another reply whose drafts were accepted more often. GPU time a pass, adjusted for its rows with the [measured widths](#december-21-2026-qwen4-hyper-connection-kernels-and-draft-width), fell by an estimated 1 to 5%. The three requests other than the edit averaged 4 to 7 rows a pass, so many passes stay below six.
+
+**Accuracy.** Four recorded replies, 400 tokens each, were fed back eight at a time. Against the single-row kernels the mean KL divergence was 0.0085 and the largest 0.32. The top token changed at 51 of 1,600 positions, at up to 1.1 between the top two logits. The mean negative log likelihood did not get worse (0.7390 and 0.7391). The trial failed the limit set beforehand, a mean KL of 0.001 or twice the rounding noise. The noise run, a prompt read in 512-token chunks, gave the same bytes as 2,048 and so measured nothing. A second try would need pinned oMLX runs for the noise, as in `tools/check_accuracy.py`.
+
 ## December 22, 2026: Splash on the same Qwen4 coding requests
 
 [Splash](https://github.com/incoai/splash) 1.9.1 and `quench-server` 0.2.0 at [`73c682a`](https://github.com/DeeStiz/quench/commit/73c682adfb0ae517b880ec4fb73475c9cd7e0b54) answered the requests of `tools/coding_bench.py` on the 48 GiB M5 Max. Both ran the same weights, `Qwen4-35B-A3B-4bit-text`, and the same r12 DFlash2 draft, greedy at low reasoning effort with 131,072 positions. Splash refused our usual oQ4 checkpoint because it lacks tokenizer files. Quench had BF16 KV and `--bulk-copy`. Splash kept its default INT8 KV, with its SSD cache off. The table has the means of three fresh servers each, in the order Q S S Q S Q, with single runs of other settings in between. Times and speeds are from the client. macOS recorded no thermal warning, and swap did not grow ([data](../benchmarks/coding-splash-2026-12-22.csv)).
