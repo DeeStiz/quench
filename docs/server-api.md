@@ -74,7 +74,7 @@ The dense Qwen3.5 and Qwen3.8 models load from BF16 files and from MLX files:
 - **Kernels.** 5 and 6-bit matrices have their own row, step and prefill kernels in the same files as the 4 and 8-bit ones. Gate and up projections of different widths run as two projections instead of one.
 - **MTP heads** in these files are not loaded, and `quench check` leaves them out.
 
-@@QWENRESULTS@@
+No published 5-bit, 6-bit or mixed file has been run, because none was downloaded. [The results](experiments.md#december-23-2026-mlx-files-with-other-widths-for-qwen35) are from copies of 4-bit files in those formats. They match FP32 as closely as the 4-bit file does.
 
 #### Qwen3.5 conversation reuse
 
