@@ -341,6 +341,8 @@ static void test_affine_files(const char *dir) {
 #undef ENTRIES
 }
 
+static void check_kernels(const mg15_graph *g, const qd_op *ops, uint32_t n);
+
 // Exercise the assistant and target graphs with production dimensions and
 // counting handles. These tests require neither the weights nor Metal.
 static void test_assistant(qd_op *ops, uint8_t *plan) {
@@ -681,6 +683,42 @@ static void test_assistant(qd_op *ops, uint8_t *plan) {
   g.cfg.vocab = MGDF_VOCAB;
   g.draft = NULL;
   assert(mg15_graph_build(&g, 0, 2, MG15_VERIFY, ops, MG15_MAX_OPS, &n));
+  // Copy-only verification and bulk copy graphs (32/64/128 rows) + head chunks.
+  g.can_verify = 1;
+  g.bulk_x = 4097u;
+  g.int8_prefill = 1;
+  assert(!mg15_graph_prime(&g, 2048u, ops, MG15_MAX_OPS));
+  primed = g.scratch.bytes;
+  assert(!mg15_graph_build(&g, 32019u, 4, MG15_VERIFY, ops, MG15_MAX_OPS, &n));
+  assert(!qd_plan_ops(ops, n, plan) && g.scratch.bytes == primed);
+  check_kernels(&g, ops, n);
+  static const uint32_t bulk_sizes[] = {MG15_BULK_MIN, MG15_BULK_MID, MG15_BULK_MAX};
+  for (size_t i = 0; i < sizeof bulk_sizes / sizeof *bulk_sizes; ++i) {
+    uint32_t rows = bulk_sizes[i];
+    assert(!mg15_graph_build(&g, 32019u, rows, MG15_BULK, ops, MG15_MAX_OPS, &n));
+    assert(!qd_plan_ops(ops, n, plan) && g.scratch.bytes == primed);
+    check_kernels(&g, ops, n);
+    // Bulk copy stays in BF16 (no int8_* ops) and ends by copying x into bulk_x.
+    for (uint32_t j = 0; j < n; ++j)
+      assert(strncmp(ops[j].kernel, "int8_", 5));
+    assert(!strcmp(ops[n - 1].kernel, "mg15_copy_row") &&
+           ops[n - 1].buffers[1] == g.bulk_x &&
+           ops[n - 1].params[0] == rows * MGDF_H);
+  }
+  for (uint32_t off = 0; off < MG15_BULK_MAX; off += MGDF_MAX_VERIFY) {
+    assert(!mg15_head_graph_build(&g, off, MGDF_MAX_VERIFY, ops, MG15_MAX_OPS, &n));
+    assert(!qd_plan_ops(ops, n, plan) && g.scratch.bytes == primed);
+    check_kernels(&g, ops, n);
+    assert(n == 5u && !strcmp(ops[0].kernel, "mg15_copy_row") &&
+           ops[0].buffers[0] == g.bulk_x && ops[0].params[1] == off * MGDF_H);
+    assert(!strcmp(ops[2].kernel, "mg15_tile_q4") && ops[2].params[2] == MGDF_MAX_VERIFY);
+    assert(!strcmp(ops[4].kernel, "mg15_argmax") && ops[4].groups[1] == MGDF_MAX_VERIFY);
+  }
+  assert(mg15_graph_build(&g, 0, 16, MG15_BULK, ops, MG15_MAX_OPS, &n));
+  assert(mg15_head_graph_build(&g, MG15_BULK_MAX, 1, ops, MG15_MAX_OPS, &n));
+  g.can_verify = 0;
+  g.bulk_x = 0;
+  g.int8_prefill = 0;
   qd_scratch_free(&g.scratch);
 }
 

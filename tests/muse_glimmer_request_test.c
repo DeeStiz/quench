@@ -4,16 +4,19 @@
 
 #include <assert.h>
 
-enum { VOCAB = 64, CAP = 64, CHUNK = 4, IO = 1, LOGITS, TOKEN, BUFFERS, SCRATCH };
+enum { VOCAB = 64, CAP = 1024, CHUNK = 128, IO = 1, LOGITS, TOKEN, BULK_X, BUFFERS, SCRATCH };
 
-static uint32_t io_ids[CHUNK], next_id;
-static uint16_t logits[VOCAB];
+static uint32_t io_ids[CHUNK], next_ids[MGDF_MAX_VERIFY];
+static uint16_t logits[VOCAB * MGDF_MAX_VERIFY];
 static uint32_t handles = SCRATCH, op_count, saved_count, runs, largest_id;
+static uint32_t script_tokens[512], script_len, script_pos;
 static const char *embed; // the kernel that looks up the token IDs
 
 // ---- Stage and weight binder ------------------------------------------------
 void *stage_data(unsigned h) {
-  static void *const data[BUFFERS] = {[IO] = io_ids, [LOGITS] = logits, [TOKEN] = &next_id};
+  static uint16_t bulk_x[MG15_BULK_MAX * 512];
+  static void *const data[BUFFERS] = {
+      [IO] = io_ids, [LOGITS] = logits, [TOKEN] = next_ids, [BULK_X] = bulk_x};
   assert(h < BUFFERS && data[h]);
   return data[h];
 }
@@ -23,6 +26,10 @@ static void submitted(void) {
   for (uint32_t i = 0; i < CHUNK; ++i)
     if (io_ids[i] > largest_id)
       largest_id = io_ids[i];
+  if (script_len) {
+    for (uint32_t i = 0; i < MGDF_MAX_VERIFY; ++i)
+      next_ids[i] = script_pos + i < script_len ? script_tokens[script_pos + i] : 0u;
+  }
 }
 
 double stage_run_saved(uint32_t saved, const uint8_t *barrier) {
@@ -143,7 +150,7 @@ static void check(int affine) {
 
   // The last ID of the vocabulary is valid and reaches the GPU.
   assert(!stream(e, ids, 6, 1, NULL, &r));
-  assert(r.generated == 1 && runs == 2 && largest_id == VOCAB - 1);
+  assert(r.generated == 1 && runs == 1 && largest_id == VOCAB - 1);
   assert(!strcmp(embed, affine ? "affine_embed" : "mg15_q4_embed"));
 
   // An ID past it is refused at every position, before any GPU work and
@@ -168,18 +175,61 @@ static void check(int affine) {
 
   // A generated ID is checked before it becomes the next input, which is also
   // the first ID the assistant reads.
-  next_id = VOCAB;
+  next_ids[0] = VOCAB;
   ids[0] = 5;
-  assert(stream(e, ids, 6, 3, NULL, &r) && runs == 2);
+  assert(stream(e, ids, 6, 3, NULL, &r) && runs == 1);
   assert(strstr(ops->error((qd_adapter *)e), "invalid replacement ID"));
 
-  next_id = 0;
+  next_ids[0] = 0;
+  ops->close((qd_adapter *)e);
+}
+
+static int emit_advance(void *ctx, uint32_t *ids, uint32_t count) {
+  uint32_t *out = ctx;
+  for (uint32_t i = 0; i < count; ++i) {
+    out[script_pos++] = ids[i];
+  }
+  return 0;
+}
+
+static void check_bulk_copy(void) {
+  mg15_engine *e = engine(0);
+  e->g.can_verify = 1;
+  e->g.bulk_x = BULK_X;
+  e->copier.gram = 4;
+  e->copier.limit = MG15_BULK_MAX - 1u;
+  // Prompt contains a unique 260-token pattern followed by its first 4 tokens.
+  uint32_t prompt[264];
+  for (uint32_t i = 0; i < 260; ++i)
+    prompt[i] = (i * 7u + i / 3u) % (VOCAB - 1u) + 1u;
+  memcpy(prompt + 260, prompt, 4u * sizeof(uint32_t));
+  // Target reproduces prompt[4..259] verbatim (256 tokens), then switches to 0.
+  script_len = 260;
+  for (uint32_t i = 0; i < 256; ++i)
+    script_tokens[i] = prompt[4u + i];
+  for (uint32_t i = 256; i < 260; ++i)
+    script_tokens[i] = 0u;
+  script_pos = 0;
+  uint32_t emitted[260] = {0};
+  qd_engine_request q = {
+      .ids = prompt, .count = 264, .max_tokens = 260, .reuse = 0,
+      .emit = emit_advance, .context = emitted};
+  qd_engine_result r;
+  runs = 0;
+  assert(!ops->stream((qd_adapter *)e, &q, &r));
+  assert(r.generated == 260 && script_pos == 260);
+  assert(!memcmp(emitted, script_tokens, 260u * sizeof(uint32_t)));
+  // Ramp 4 -> 16 -> 64 -> 128 accepts > 230 copies across all four stages.
+  assert(r.copy[0] >= 4 && r.copy[1] >= 200 && r.copy[2] >= 230);
+  script_len = script_pos = 0;
+  next_ids[0] = 0;
   ops->close((qd_adapter *)e);
 }
 
 int main(void) {
   check(0); // packed INT4
   check(1); // MLX affine
+  check_bulk_copy();
   puts("Glimmer requests: token IDs outside the vocabulary never reach the GPU");
   return 0;
 }

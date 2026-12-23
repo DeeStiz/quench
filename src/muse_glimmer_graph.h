@@ -15,6 +15,10 @@
 enum {
   MG15_MAX_OPS = 2048,
   MG15_VERIFY = 2, // Compute target logits for every verification input.
+  MG15_BULK = 3,   // Run the prefill backbone for a wide copied block into bulk_x.
+  MG15_BULK_MIN = 32,
+  MG15_BULK_MID = 64,
+  MG15_BULK_MAX = 128,
   MG15_ARGMAX_SPAN = 4096,
   MG15_NORM_OFFSET = 1u,    // (1 + w) centered RMSNorm
   MG15_NORM_NO_WEIGHT = 2u, // weightless RMSNorm (qk_norm, embed_norm)
@@ -44,6 +48,10 @@ typedef struct {
   mg15_matrix embed, head;
   uint32_t final_norm;
   uint32_t io_ids, logits, token, dummy;
+  // Optional wide copied-block residual staging buffer [MG15_BULK_MAX, H] BF16.
+  uint32_t bulk_x;
+  // Nonzero when multi-row verification (DFlash-2 or copied drafts) is enabled.
+  int can_verify;
   // Optional debug tap buffer (0 = disabled): [layers, hidden] BF16 storing
   // the residual stream of the last row after each decoder layer.
   uint32_t tap;
@@ -83,9 +91,16 @@ uint32_t mg15_decode_parts(uint32_t span, uint32_t rows, int is_sliding,
 // Record a forward pass for `rows` tokens at positions [pos0, pos0 + rows).
 // When `want_logits` is nonzero, projects the last row through lm_head,
 // applies output_multiplier + tanh softcap, and writes greedy argmax to token.
+// MG15_VERIFY projects all rows (2..MGDF_MAX_VERIFY); MG15_BULK copies all
+// post-backbone rows (MG15_BULK_MIN..MG15_BULK_MAX) into g->bulk_x.
 int mg15_graph_build(mg15_graph *g, uint32_t pos0, uint32_t rows,
                      int want_logits, qd_op *ops, uint32_t max_ops,
                      uint32_t *out_count);
+
+// Project `count` (1..MGDF_MAX_VERIFY) rows from g->bulk_x starting at `offset`
+// through final_norm, lm_head, softcap and argmax into g->logits and g->token.
+int mg15_head_graph_build(mg15_graph *g, uint32_t offset, uint32_t count,
+                          qd_op *ops, uint32_t max_ops, uint32_t *out_count);
 
 // Prime the scratch pool with the largest chunk graph and worst-case decode
 // partition buffer so subsequent calls never allocate scratch.

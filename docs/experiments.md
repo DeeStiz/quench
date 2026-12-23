@@ -1104,6 +1104,38 @@ In mlx-lm the prompt was read once before the timed pass, in Quench not. `quench
 - **Deduplicated mini-batch Q4 routed experts at 3–8 rows.** A 4-dispatch bit-exact bucketing path (`bucket` → `dedup_glu` → `dedup_down` → `combine`, `MAX_C=4` and `8`) over 40 simulated layers (~2.53 GiB physical Q4 weights, realistic 18/29/35/45/53 unique experts at 3/6/8/12/16 rows) matched `moe_routed_glu` + `moe_routed_down_combine` bit for bit, but was slower at 3–8 rows (`2.56 → 2.77 ms` at 3, `4.22 → 4.39` at 6, `5.22 → 5.36` at 8): M5 Max's L2/SLC already deduplicates the 38 MB/layer unique GLU weights within one dispatch, so the extra 80 barriers/pass hurt. At 12–16 rows (where unique GLU weights spill past SLC), `C4` deduplication won: `7.35 → 7.15 ms` (−3%) at 12 rows and **`10.62 → 9.22 ms` (−13%) at 16 rows**.
 - **Scalar-norm hyper-connections (omitting the `norm` buffer).** Over 81 physical HCs (~347 MiB Q8 weights, `+1` odd byte offset), emitting only `merged` + 4 inverse-norm scalars per row and recomputing `B(merged * inv * (1 + weight))` on load matched bit for bit but was slower across every row count: `+16–24%` on row kernels (`1.35 → 1.57 ms` at 3 rows, `2.31 → 2.87` at 8) and `+2–5%` on `qt_hc_*` (`2.14 → 2.26 ms` at 8 rows). In the same benchmark, `qt_hc_*` stayed nearly flat from 8 to 16 rows (`2.14 → 2.30 ms`), while `BaseRow` beat `qt_hc_*` at 3–6 rows (`1.35` vs `2.16 ms` at 3; `1.95` vs `2.13 ms` at 6), confirming the existing `rows >= 7` threshold.
 
+## December 23, 2026: copied drafts and wide bulk copy verification for Muse Glimmer
+
+Muse Glimmer 1.5 now supports copied drafts (`QD_CAP_COPIES`, `default_copy_gram = 8`), including wide blocks of 32, 64 and 128 rows (`MG15_BULK`) that run the BF16 prefill backbone into a 1.70 MiB residual staging buffer (`bulk_x`) and score logits in 16-row head chunks (`mg15_head_graph_build`), stopping on the first mismatch without projecting rejected rows' logits. In copy-only mode (without DFlash-2), matches ramp adaptively through `4 → 16 → 64 → 128` rows after full block hits. With 16-row DFlash-2 loaded (`dflash_max_rows >= 6`), copies require a 16-token verbatim match strictly inside the prompt (`qd_copy_propose_prefix`) with at least 32 rows available and jump directly into `64 → 128`-row bulk verification, so short generated repeats never preempt the assistant.
+
+**Correctness.** On a 381-ID verbatim-repeat prompt (`stream_cli`, 420 generated IDs, `Muse-Glimmer-1.5-30B-INT4`), `copy_gram = 8, copy_limit = 4` matched plain decoding on all 420 IDs and all 202,048 final BF16 logits bit for bit. `tests/muse_glimmer_draft_http.py` passed: `copy` mode (without DFlash-2, `21/37` copied in 5 blocks) and `dflash2` (`--dflash-max-rows 5`, `70/92` drafts with `15/17` copied) produced identical xhigh SSE streams, tool calls (`inventory({"code": "AX"})`), answers and token usage.
+
+**Copy-only speed (no DFlash-2 assistant, 420 IDs on the repeat prompt, M5 Max).**
+
+| Mode | Decode tokens/s | Wall (s) | Accepted / proposed |
+| --- | ---: | ---: | ---: |
+| Plain | 32.9 | 13.19 | 0 / 0 |
+| Copy (`copy_limit = 4`, bit-exact) | 59.9 (+82%) | 7.38 | 193 / 196 |
+| Copy with bulk (`4 → 16 → 64 → 128`) | 97.3 (+196%) | 4.78 | 293 / 424 |
+
+**DFlash-2 + bulk copy speed.** Two alternating fresh-server pairs (`main` `984daca`, branch, branch, `main`) on the 48 GiB M5 Max running `tools/coding_bench.py` plus a 900-ID high-effort math reasoning prompt on `Muse-Glimmer-1.5-30B-INT4` + `Muse-Glimmer-1.5-30B-INT4-assistant` (`--kv-cache bf16 --capacity 131072 --chunk 2048 --park 4 --park-gib 2`). Swap used stayed at 5.95–5.98 GiB with no thermal warning. All five requests produced identical greedy replies on both builds.
+
+| Request | `main`, tokens/s | Branch, tokens/s | Change | Copied drafts (branch) | GPU ms/token (`main` → branch) |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Write a module (1,725 IDs) | 150.4, 141.0 | 150.0, 144.0 | +0.9% | 0 / 0 | 6.57–7.02 → 6.57–6.87 |
+| Edit a file (1,987 IDs) | 192.4, 160.3 | 220.1, 200.0 | +19.1% | 728 / 951 (9 blocks) | 5.14–6.19 → 4.50–4.97 |
+| Find a bug (407 IDs) | 84.3, 79.8 | 81.8, 70.3 | −7.3% | 111 / 190 (2 blocks) | 11.78–12.45 → 12.14–14.10 |
+| Write a test, reused (500 IDs) | 88.3, 87.0 | 78.8, 81.1 | −8.8% | 0 / 0 | 11.25–11.44 → 12.26–12.62 |
+| High-effort reasoning (900 IDs) | 80.0, 78.8 | 73.1, 77.5 | −5.2% | 0 / 0 | 12.31–12.53 → 12.73–13.52 |
+
+On `test` and `reason`, branch ran zero copied blocks and identical draft counts (`393/564` and `677/1031`), so the middle-pair dip reflects warm thermal state across consecutive rounds. The 64-block bulk pause after a `< 50%` accepted bulk block limited `edit` to 9 copied blocks (`210.0` tok/s mean); without that pause in an earlier run (`19` copied blocks, `1,577/2,029` accepted), `edit` reached `233.6` tok/s (`+28.9%`), leaving shorter bulk-pause tuning as a follow-up.
+
+**Tried and dropped in this work (not shipped).**
+
+- **Immediate 64-row bulk copy on the first 8-gram hit.** Short boilerplate matches triggered 64-row blocks (`23/189` copied in `muse_glimmer_draft_http.py`, `18/134` on the repeat prompt), hurting throughput and breaking exactness on short prompts. Replaced by the `4 → 16 → 64 → 128` ramp in copy-only mode.
+- **8-gram preemption and full-history self-copying alongside 16-row DFlash-2.** On `write`, DFlash-2 already achieved 80% acceptance (`1,516/1,902`, `145–150` tok/s), while 8-gram copies preempted it 46 times (`190/526`, −15.4%) and even 16-gram self-copies across generated `unittest` setup lines fired 15 low-hit 64-row blocks (`174/945`, −18.1%). Restricting DFlash-2 bulk copies to prompt text (`qd_copy_propose_prefix`) eliminated all false triggers on `write` (`0/0` copies, `+0.9%`).
+- **Online acceptance-ratio scaling (`cal_scale`) in `mgdf_verify_rows`.** Scaling `accept_rate(c)` by EMA `(obs + 2) / (pred + 2)` in `[0.50, 1.25]` with 1-row backoff when `recent < 0.35` inflated `cal_scale` above `1.0` on greedy (`T=0`) reasoning (where acceptance exceeds the `T=1` curve), widening blocks (`677/1,031 → 669/1,199`) and slowing `reason` by −3.9% (`74.8 → 71.9` tok/s). Reverted.
+
 ## December 21, 2026: ideas from Strata 0.2.37
 
 [Strata 0.2.37](https://github.com/Niko1221/Strata/releases/tag/v0.2.37) (MIT) reworked its Qwen4 engine. No code was taken from it.

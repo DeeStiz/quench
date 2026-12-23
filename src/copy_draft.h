@@ -82,13 +82,16 @@ static inline void qd_copy_index_advance(qd_copier *c, const uint32_t *h,
 }
 
 // Up to min(limit, room - 1) IDs into out: the IDs that followed the latest
-// earlier exact match of h[n - gram, n). Matches the exact newest linear scan
-// in O(1) via the 4-way hash index, falling back to scanning older positions
-// only when a bucket overflows with hash collisions.
-static inline uint32_t qd_copy_propose(qd_copier *c, const uint32_t *h, uint32_t n,
-                                       uint32_t room, uint32_t *out) {
+// earlier exact match of h[n - gram, n) whose continuation starts before
+// src_limit (and does not cross src_limit). Passing src_limit == n searches
+// the full history; passing src_limit == prompt_count matches only prompt text.
+static inline uint32_t qd_copy_propose_prefix(qd_copier *c, const uint32_t *h,
+                                              uint32_t n, uint32_t src_limit,
+                                              uint32_t room, uint32_t *out) {
   uint32_t gram = c->gram;
-  if (!gram || n <= gram || room < 2u)
+  if (src_limit > n)
+    src_limit = n;
+  if (!gram || n <= gram || src_limit <= gram || room < 2u)
     return 0;
   if (c->pause) {
     --c->pause;
@@ -97,20 +100,20 @@ static inline uint32_t qd_copy_propose(qd_copier *c, const uint32_t *h, uint32_t
   uint32_t limit = c->limit < room - 1u ? c->limit : room - 1u;
   if (!limit)
     return 0;
-  qd_copy_index_advance(c, h, n);
-  uint32_t fallback_from = n - 1u;
+  qd_copy_index_advance(c, h, src_limit);
+  uint32_t fallback_from = src_limit - 1u;
   if (c->buckets) {
     uint32_t b = qd_copy_hash(h + n - gram, gram);
     const int32_t *slot = c->buckets + (size_t)b * QD_COPY_WAYS;
     for (uint32_t w = 0; w < QD_COPY_WAYS; ++w) {
       int32_t cand = slot[w];
-      if (cand < (int32_t)gram || (uint32_t)cand >= n)
+      if (cand < (int32_t)gram || (uint32_t)cand >= src_limit)
         return 0; // empty way: no older entry could have been evicted
       uint32_t pos = (uint32_t)cand;
       if (h[pos - 1u] == h[n - 1u] &&
           !memcmp(h + pos - gram, h + n - gram, gram * sizeof *h)) {
-        if (limit > n - pos)
-          limit = n - pos;
+        if (limit > src_limit - pos)
+          limit = src_limit - pos;
         memcpy(out, h + pos, limit * sizeof *h);
         return limit;
       }
@@ -125,12 +128,17 @@ static inline uint32_t qd_copy_propose(qd_copier *c, const uint32_t *h, uint32_t
     if (h[j - 1u] != h[n - 1u] ||
         memcmp(h + j - gram, h + n - gram, gram * sizeof *h))
       continue;
-    if (limit > n - j)
-      limit = n - j;
+    if (limit > src_limit - j)
+      limit = src_limit - j;
     memcpy(out, h + j, limit * sizeof *h);
     return limit;
   }
   return 0;
+}
+
+static inline uint32_t qd_copy_propose(qd_copier *c, const uint32_t *h, uint32_t n,
+                                       uint32_t room, uint32_t *out) {
+  return qd_copy_propose_prefix(c, h, n, n, room, out);
 }
 
 // After a block of proposed copies, accepted of them matched.

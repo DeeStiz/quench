@@ -117,6 +117,19 @@ int main(void) {
       assert(sl[i] == -1 || sl[i] != sl[j]);
   qd_copy_free(&c3);
 
+  // 8. Prompt-only prefix search matches prompt text but ignores generated self-repeats.
+  qd_copier c4 = {.gram = 4, .limit = 8};
+  uint32_t h5[24] = {
+      10, 11, 12, 13, 50, 51, 52, 53, // prompt (len 8)
+      20, 21, 22, 23, 60, 61, 62, 63, // generated boilerplate #1
+      20, 21, 22, 23,                 // generated boilerplate #2 (must NOT match)
+      10, 11, 12, 13                  // matches prompt[0..4) -> 50,51,52,53
+  };
+  assert(qd_copy_propose_prefix(&c4, h5, 20, 8, 16, out) == 0);
+  n = qd_copy_propose_prefix(&c4, h5, 24, 8, 16, out);
+  assert(n == 4 && out[0] == 50 && out[1] == 51 && out[2] == 52 && out[3] == 53);
+  qd_copy_free(&c4);
+
   qd_copy_free(&c);
   puts("copy_draft_test: ok");
   return 0;
