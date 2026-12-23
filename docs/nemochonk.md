@@ -273,10 +273,21 @@ With 64 GB, use the smaller [converted checkpoint](#converted-checkpoint). No Ma
 | The published file's `config.json` and tensor headers, with no weight data | All 1,697 tensors match the reader's names, types and shapes |
 | A small synthetic export: names, joined rows, formats and refusals (`make nemochonk-mlx-test`) | Passes |
 | `tokenizer.json` against `tekken.json` (`make nemochonk-tokenizer-json-test`) | Same IDs |
-| The new kernels against FP64 (`make nemochonk-mlx-gpu-test`) | Not run yet |
-| The first five blocks of Mistral's release, written in the oQ4e layout, against the FP32 oracle (`tools/nemochonk_mlx_cut.py`) | Not run yet |
-| The converted checkpoint's IDs and scores before and after the change | Not run yet |
+| The new kernels against FP64 (`make nemochonk-mlx-gpu-test`) | 39 of 39 checks pass |
+| The first five blocks of Mistral's release, written in the oQ4e layout, against the FP32 oracle on the CPU (`tools/nemochonk_mlx_cut.py`) | FP32's top ID at all 68 positions, 9 to 2,400 prompt IDs. KL at most 0.0001 |
+| Prompt reuse and parking on those five blocks (`tests/nemochonk_prefix_test.py`) | 68 of 69 checks pass, among them every comparison with a fresh request. The other check needs an accepted copied draft, and the cut model's replies never repeat the prompt |
+| The converted checkpoint before and after the change | Same IDs and final scores in four replies, 7 to 3,000 prompt IDs. All 69 reuse checks pass |
 | The whole export | Not run: it needs a Mac with 96 GB |
+
+The five blocks hold every kind of module and format in the published file. They came from Mistral's release, so the export's own weights have not been read. mlx-lm 0.32.3 has no `mistral_large5` model to compare with.
+
+The expert steps of one MoE block on the 48 GiB M5 Max, with 512 experts:
+
+| Rows | MXFP4 | Packed 4-bit |
+| ---: | ---: | ---: |
+| 1, decode | 0.124 ms | 0.078 ms |
+| 4, decode | 0.276 ms | 0.236 ms |
+| 160, prefill | 3.44 ms | 3.18 ms |
 
 ## Engine
 

@@ -590,7 +590,7 @@ The 8-bit copy ran in a later session than the other two. The 6-bit runs were cu
 
 ## December 22, 2026: an MLX file for NemoChonk
 
-[`mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp`](nemochonk.md#mlx-files), whose layout was read from its published headers.
+[`mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp`](nemochonk.md#mlx-files), whose layout was read from its published headers. The whole file does not fit on the 48 GiB M5 Max, so [five blocks in its layout](nemochonk.md#checks-of-the-mlx-layout) were checked against FP32.
 
 | Idea | Result | Decision |
 | --- | --- | --- |
