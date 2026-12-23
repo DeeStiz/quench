@@ -1,4 +1,4 @@
-// Gemma 4 text tower (12B Unified, 26B-A4B MoE, 31B Dense). BF16 activations and FP32 reductions.
+// Gemma 4 text tower (12B Unified, 26B-A4B MoE, 31B Dense, E2B, E4B). BF16 activations and FP32 reductions.
 #include "kv_tiles.h"
 #include "gemma4_geglu.h"
 using namespace metal;
@@ -25,6 +25,35 @@ kernel void gemma_geglu(device bfloat *gate, device const bfloat *up,
                          PARAMS, INDEX) {
   if (i >= p[0]) return;
   gate[i] = gemma_geglu_value(gate[i], up[i]);
+}
+
+// The inputs of every layer (E2B and E4B), 256 values each:
+// y = (table * 16 + norm(y / sqrt(H)) * w) / sqrt(2). y holds the projection of
+// the scaled embedding, table the unpacked rows of the tokens.
+// p: layers, 1 / sqrt(H) bits, eps bits. Grid (layers, m), width 256.
+kernel void gemma_layer_inputs(device bfloat *y, device const bfloat *table,
+                               device const bfloat *w, PARAMS,
+                               uint2 g [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]],
+                               uint lane [[thread_index_in_simdgroup]],
+                               uint sg [[simdgroup_index_in_threadgroup]]) {
+  ulong at = (ulong(g.y) * p[0] + g.x) * 256u + tid;
+  float x = float(y[at]) * as_type<float>(p[1]);
+  threadgroup float sums[8];
+  float part = simd_sum(x * x);
+  if (!lane) sums[sg] = part;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float inv = rsqrt(simd_sum(lane < 8 ? sums[lane] : 0.f) / 256.f + as_type<float>(p[2]));
+  y[at] = bfloat((float(table[at]) * 16.f + x * inv * float(w[tid])) * M_SQRT1_2_F);
+}
+
+// gate[r] = gelu(gate[r]) * the inputs of one layer. p: layers, layer.
+// Grid (m), width 256.
+kernel void gemma_input_glu(device bfloat *gate, device const bfloat *inputs, PARAMS,
+                            uint row [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]]) {
+  ulong at = ulong(row) * 256u + tid;
+  gate[at] = gemma_geglu_value(gate[at], inputs[(ulong(row) * p[0] + p[1]) * 256u + tid]);
 }
 
 kernel void gemma_softcap(device bfloat *logits, PARAMS, INDEX) {
@@ -80,14 +109,15 @@ kernel void gemma_append(device const bfloat *k, device const bfloat *v,
 
 // Eight disjoint key streams per query head. Combine their online softmax
 // numerators using the same max correction as the denominators. Scale is 1.
-kernel void gemma_attention(device const bfloat *query, device const bfloat *kc,
+template <uint WINDOW>
+kernel void gemma_attention_kernel(device const bfloat *query, device const bfloat *kc,
                             device const bfloat *vc, device bfloat *out, device const uint *ends,
                             PARAMS, uint2 g [[threadgroup_position_in_grid]],
                             uint lane [[thread_index_in_simdgroup]],
                             uint sg [[simdgroup_index_in_threadgroup]]) {
   uint d = p[0], heads = p[1], end = p[2] + g.y + 1;
   uint n_heads = p[4] ? p[4] : 16u;
-  uint start = d == 256 && end > 1024 ? end-1024 : 0;
+  uint start = d == 256 && end > WINDOW ? end-WINDOW : 0;
   // Only local layers can see the rest of their image/frame.
   if(d==256)end=max(end,ends[g.y]);
   uint kv = g.x / (n_heads / heads), base = (g.y * n_heads + g.x) * d;
@@ -129,6 +159,12 @@ kernel void gemma_attention(device const bfloat *query, device const bfloat *kc,
   for (uint j = 0; j < d/32; ++j)
     out[base + 32*j + lane] = bfloat(acc[j]/denom);
 }
+
+// A sliding layer sees 1,024 positions, and 512 in E2B and E4B.
+#define GEMMA_WINDOW(NAME, KERNEL, WINDOW)                                     \
+  template [[host_name(NAME)]] kernel decltype(KERNEL<WINDOW>) KERNEL<WINDOW>;
+GEMMA_WINDOW("gemma_attention", gemma_attention_kernel, 1024)
+GEMMA_WINDOW("gemma_attention_w512", gemma_attention_kernel, 512)
 
 // A long global prefix leaves too few groups busy at decode. Partition
 // the keys by position, with adjacent heads consuming the same K/V range.
@@ -249,9 +285,10 @@ kernel void gemma_global_gqa_parts(device const B *q, device const B *k,
 }
 
 // Partitioned, GQA-grouped sliding-window decode (d = 256, causal, branchless
-// ring wrap). Saturates wide Apple GPUs across the 1,024-key window.
+// ring wrap). Saturates wide Apple GPUs across the window.
 // p: pos, parts, slots, n_heads, kv_heads. Grid (kv_heads, parts, m), width group*32.
-kernel void gemma_local_gqa_parts(device const B *q, device const B *k,
+template <uint WINDOW>
+kernel void gemma_local_gqa_kernel(device const B *q, device const B *k,
                                   device const B *v, device float *parts,
                                   PARAMS, uint3 g [[threadgroup_position_in_grid]],
                                   uint sg [[simdgroup_index_in_threadgroup]],
@@ -259,7 +296,7 @@ kernel void gemma_local_gqa_parts(device const B *q, device const B *k,
   uint end = p[0] + g.z + 1u, count = p[1], slots = p[2];
   uint n_heads = p[3], kv_heads = p[4];
   uint group = n_heads / kv_heads;
-  uint start = end > 1024u ? end - 1024u : 0u;
+  uint start = end > WINDOW ? end - WINDOW : 0u;
   uint len = end - start;
   uint first = start + len * g.y / count;
   uint stop = start + len * (g.y + 1u) / count;
@@ -296,6 +333,10 @@ kernel void gemma_local_gqa_parts(device const B *q, device const B *k,
   }
 }
 
+GEMMA_WINDOW("gemma_local_gqa_parts", gemma_local_gqa_kernel, 1024)
+GEMMA_WINDOW("gemma_local_gqa_parts_w512", gemma_local_gqa_kernel, 512)
+#undef GEMMA_WINDOW
+
 kernel void gemma_local_merge(device const float *parts, device B *out, PARAMS,
                               uint2 g [[threadgroup_position_in_grid]],
                               uint tid [[thread_index_in_threadgroup]],
@@ -323,7 +364,7 @@ kernel void gemma_local_merge(device const float *parts, device B *out, PARAMS,
 // group keeps 128 channels of Q and the result in registers. Exchange
 // partial QK scores so all channels use the same softmax (dense_attention).
 // K/V rows are token-major. Local rows wrap, global rows never wrap.
-template <uint D>
+template <uint D, uint WINDOW>
 inline void gemma_prefill(device const B *q, device const B *k,
                           device const B *v, device B *out,
                           device const uint *ends, constant uint *p,
@@ -338,11 +379,11 @@ inline void gemma_prefill(device const B *q, device const B *k,
   uint2 row = first + at.y + uint2(0, 8);
   uint2 safe = min(row, uint2(count - 1));
   uint2 end = past + safe + 1;
-  uint2 begin = D == 256 ? max(end, uint2(1024)) - 1024 : uint2(0);
+  uint2 begin = D == 256 ? max(end, uint2(WINDOW)) - WINDOW : uint2(0);
   if (D == 256)
     end = max(end, uint2(ends[safe.x], ends[safe.y]));
   uint limit = simd_max(max(end.x, end.y));
-  uint start = D == 256 ? max(past + first + 1, 1024u) - 1024 : 0;
+  uint start = D == 256 ? max(past + first + 1, WINDOW) - WINDOW : 0;
   uint channel = sg * 128 + at.x;
   uint2 base = (safe * n_heads + g.x) * D + channel;
   uint kv = (g.x / (n_heads / heads)) * D + channel;
@@ -434,17 +475,18 @@ inline void gemma_prefill(device const B *q, device const B *k,
   }
 }
 
-#define GEMMA_PREFILL(NAME, D)                                                \
+#define GEMMA_PREFILL(NAME, D, WINDOW)                                         \
   kernel void NAME(device const B *q, device const B *k, device const B *v,    \
                    device B *out, device const uint *ends, PARAMS,            \
                    uint3 g [[threadgroup_position_in_grid]],                 \
                    uint lane [[thread_index_in_simdgroup]],                   \
                    uint sg [[simdgroup_index_in_threadgroup]]) {              \
     threadgroup F8 exchange[D / 128 * 64];                                   \
-    gemma_prefill<D>(q, k, v, out, ends, p, g, lane, sg, exchange);           \
+    gemma_prefill<D, WINDOW>(q, k, v, out, ends, p, g, lane, sg, exchange);   \
   }
-GEMMA_PREFILL(gemma_local_prefill, 256)
-GEMMA_PREFILL(gemma_global_prefill, 512)
+GEMMA_PREFILL(gemma_local_prefill, 256, 1024)
+GEMMA_PREFILL(gemma_local_prefill_w512, 256, 512)
+GEMMA_PREFILL(gemma_global_prefill, 512, 0)
 #undef GEMMA_PREFILL
 
 // One threadgroup per verification row. Resolve ties by smallest token ID.

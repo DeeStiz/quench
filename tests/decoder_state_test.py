@@ -1,4 +1,5 @@
-"""Shared decoder: copied drafts and conversation state against plain decoding, on the GPU.
+"""Shared decoder and Gemma 4 E2B and E4B: copied drafts and conversation state
+against plain decoding, on the GPU.
 
   python tests/decoder_state_test.py run MODEL build/stream_cli build/stages.metallib OUT
   python tests/decoder_state_test.py judge MODEL OUT
@@ -16,7 +17,8 @@ whether that was rounding, with mlx-lm in float32 on the same IDs. It was if
     twice the plain reply's plus 0.0005 for the other one,
   - and the other reply's KL at that ID is at most twice the largest that the
     plain reply has up to there.
-A drafted reply has no logits, so only the first rule applies to it.
+A drafted reply has no logits, so only the first rule applies to it. For Gemma 4
+tests/affine_oracle.py judges the plain replies, so PLAIN_KL is not applied.
 """
 import json
 from pathlib import Path
@@ -48,6 +50,8 @@ def judge(model, folder):
     folder, failed, net = Path(folder), False, None
     saved = json.loads((folder / "replies.json").read_text())
     limit = oracle.F16_KL if oracle.f16(model) else PLAIN_KL
+    if json.loads(Path(model, "config.json").read_text())["model_type"].startswith("gemma4"):
+        limit = np.inf
     for label, got, want in saved["pairs"]:
         got, want = saved["replies"][got], saved["replies"][want]
         at = differ(got["out"], want["out"])
@@ -144,7 +148,10 @@ def run_all(model, cli, metallib, folder):
     if first[-1] not in stops:
         first = first + [turn[ends[-1]]]
     # Llama's template starts every conversation with a system turn.
-    follow = a + first + turn[ends[-2] + 1 if len(ends) > 1 else 0:]
+    start = ends[-2] + 1 if len(ends) > 1 else 0
+    # Gemma's starts every one with <bos>.
+    start = start or int(turn[0] == tok.token_to_id("<bos>"))
+    follow = a + first + turn[start:]
     run(plain, "follow", follow)
     for step in ("live", "parked"):
         got = run(engine, step, follow, reuse=True)

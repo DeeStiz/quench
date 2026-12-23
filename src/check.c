@@ -506,6 +506,15 @@ int quench_check_main(int argc, char **argv) {
         caps_bits &= ~QD_CAP_TOOLS;
       json_decref(cfg);
     }
+    if (p.arch == QD_ARCH_GEMMA4) {
+      // No connector for the encoders of E2B and E4B (src/vision_adapter.c).
+      int consolidated;
+      json_t *cfg = qd_load_model_config(dir, &consolidated, NULL, 0);
+      if (json_integer_value(json_object_get(json_object_get(cfg, "text_config"),
+                                             "hidden_size_per_layer_input")) > 0)
+        caps_bits &= ~(uint32_t)(QD_CAP_IMAGE | QD_CAP_AUDIO | QD_CAP_VIDEO);
+      json_decref(cfg);
+    }
     char caps[256];
     capability_list(caps_bits, caps, sizeof caps);
     printf("%s: %s\n  Can: %s\n", dir, f->display_name, caps);

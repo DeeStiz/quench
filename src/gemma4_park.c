@@ -87,6 +87,8 @@ static void copy_kv(const gemma4_config *cfg, const gemma4_roles *roles,
   size_t loc_row = (size_t)cfg->kv_heads * cfg->head_dim * 2u;
   pc_batch b = {0};
   for (uint32_t i = 0; i < cfg->layers; ++i) {
+    if (!gemma4_owns_kv(cfg, i))
+      continue; // reads the cache of an earlier layer
     const gemma4_layer *l = &roles->layers[i];
     uint8_t *cache[2] = {data_fn(l->kc), data_fn(l->vc)};
     for (int kv = 0; kv < 2; ++kv) {
@@ -147,6 +149,8 @@ static uint64_t kv_payload_bytes(const gemma4_config *cfg, uint32_t valid,
   uint64_t glb_row = (uint64_t)cfg->global_kv_heads * cfg->global_head_dim * 2u;
   uint64_t loc_row = (uint64_t)cfg->kv_heads * cfg->head_dim * 2u;
   for (uint32_t i = 0; i < cfg->layers; ++i) {
+    if (!gemma4_owns_kv(cfg, i))
+      continue;
     if (cfg->layer_is_full[i])
       total += (uint64_t)valid * glb_row * 2u;
     else

@@ -1,7 +1,13 @@
 // Gemma 4 architecture configuration and checkpoint role validator.
 // Pure C23 (no Metal dependency): parses config.json and validates unbound or
 // bound safetensors layouts for Gemma 4 Unified (12B), Gemma 4 MoE (26B-A4B),
-// and Gemma 4 Dense (31B).
+// Gemma 4 Dense (31B) and the small E2B and E4B.
+//
+// The small models differ in four ways. Their last layers have no keys and
+// values of their own and read an earlier layer's. Each layer adds an input of
+// its own, looked up by token in one table (gemma4_table.h) and projected from
+// the scaled embedding. Full layers project their values. And E2B's last layers
+// have a feed-forward twice as wide.
 #ifndef QUENCH_GEMMA4_CONFIG_H
 #define QUENCH_GEMMA4_CONFIG_H
 
@@ -19,7 +25,7 @@ enum { GEMMA4_MAX_LAYERS = 64 };
 enum {
   GEMMA4_Q,
   GEMMA4_K,
-  GEMMA4_V, // sliding layers only
+  GEMMA4_V, // full layers have it only with full_values
   GEMMA4_O,
   GEMMA4_GATE,
   GEMMA4_UP,
@@ -28,7 +34,11 @@ enum {
   GEMMA4_EXPERT_GATE,
   GEMMA4_EXPERT_UP,
   GEMMA4_EXPERT_DOWN,
-  GEMMA4_MATRICES
+  GEMMA4_MATRICES,
+  // In files with per-layer inputs only.
+  GEMMA4_INPUT_GATE = GEMMA4_MATRICES,
+  GEMMA4_INPUT_PROJ,
+  GEMMA4_FORMATS
 };
 
 typedef struct {
@@ -48,6 +58,10 @@ typedef struct {
   uint32_t top_k;
   uint32_t moe_ff;
   uint32_t max_position;
+  uint32_t shared;       // last layers that read an earlier layer's K/V
+  uint32_t shared_ff;    // width of their feed-forward, 0: ff
+  uint32_t layer_inputs; // width of the per-layer input, 0: none
+  int full_values;       // full layers have a value projection
   float embed_scale;
   float rms_eps;
   float softcap;
@@ -58,8 +72,31 @@ typedef struct {
   // Formats from config.json. gemma4_bind_refs checks them against the tensors
   // and finds the routers a file leaves in BF16, which config.json omits.
   qd_affine embed;
-  qd_affine formats[GEMMA4_MAX_LAYERS][GEMMA4_MATRICES];
+  qd_affine input_table, input_proj; // with layer_inputs
+  qd_affine formats[GEMMA4_MAX_LAYERS][GEMMA4_FORMATS];
 } gemma4_config;
+
+// Whether a layer computes keys and values, and the layer whose cache it reads:
+// itself, or the last one of its kind that does.
+static inline int gemma4_owns_kv(const gemma4_config *c, uint32_t layer) {
+  return layer + c->shared < c->layers;
+}
+static inline uint32_t gemma4_kv_layer(const gemma4_config *c, uint32_t layer) {
+  uint32_t i = layer;
+  while (i && !(gemma4_owns_kv(c, i) &&
+                c->layer_is_full[i] == c->layer_is_full[layer]))
+    --i;
+  return i;
+}
+static inline int gemma4_has_values(const gemma4_config *c, uint32_t layer) {
+  return !c->layer_is_full[layer] || c->full_values;
+}
+static inline uint32_t gemma4_ff(const gemma4_config *c, uint32_t layer) {
+  return c->shared_ff && !gemma4_owns_kv(c, layer) ? c->shared_ff : c->ff;
+}
+static inline uint32_t gemma4_max_ff(const gemma4_config *c) {
+  return c->shared_ff > c->ff ? c->shared_ff : c->ff;
+}
 
 typedef struct {
   q35_matrix router_proj;
@@ -73,13 +110,16 @@ typedef struct {
 
 typedef struct {
   q35_matrix q, k, v, o, gate, up, down;
+  q35_matrix input_gate, input_proj; // of the per-layer input
   uint32_t input, post, pre_ff, post_ff, qn, kn, scalar, kc, vc, slots;
+  uint32_t post_input;
   gemma4_moe_layer moe;
 } gemma4_layer;
 
 typedef struct {
   q35_matrix table;
-  uint32_t norm;
+  q35_matrix input_proj; // embedding to the inputs of every layer
+  uint32_t norm, input_norm;
   gemma4_layer layers[GEMMA4_MAX_LAYERS];
 } gemma4_roles;
 
@@ -102,7 +142,10 @@ int gemma4_bind_refs(const gemma4_config *c, const gemma4_tensor_ref *refs,
                      uint32_t count, int bound, gemma4_roles *out, char *error,
                      size_t error_size);
 
-// Whether the engine loads a text tensor. oQ files may add a draft head
+// The table of per-layer inputs, which stays out of Metal (gemma4_table.h).
+#define GEMMA4_TABLE_NAME "language_model.model.embed_tokens_per_layer"
+int gemma4_is_table(const char *name);
+// Whether the engine binds a text tensor. oQ files may add a draft head
 // (language_model.mtp.*), which Quench does not run for Gemma.
 int gemma4_loads(const char *name);
 

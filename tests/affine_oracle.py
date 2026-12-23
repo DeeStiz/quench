@@ -228,10 +228,39 @@ class Gemma4:
         # Both engines round the scale of the embedding to BF16, as the original does.
         self.scale = bf16(to_bf16(np.array([self.args.hidden_size**0.5])).tobytes()).item()
         self.head = "model.embed_tokens"
+        self.owners = self.args.num_hidden_layers - (self.args.num_kv_shared_layers or 0)
+        self.inputs, self.kv = {}, {}
 
-    def run(self, layer, i, h, causal):
-        sliding = self.args.layer_types[i] == "sliding_attention"
-        return layer(h, causal(h.shape[1], window_size=self.args.sliding_window if sliding else None))[0]
+    def begin(self, n, ids, h, dense):
+        """The per-layer inputs of case n (E2B and E4B), from its IDs and scaled embedding."""
+        import mlx.core as mx
+        width, layers = self.args.hidden_size_per_layer_input, self.args.num_hidden_layers
+        if not width:
+            return
+        table = dense("model.embed_tokens_per_layer.weight", np.array(ids)) * width**0.5
+        projected = h[0] @ dense("model.per_layer_model_projection.weight").T
+        projected = mx.fast.rms_norm(
+            (projected * self.args.hidden_size**-0.5).reshape(len(ids), layers, width),
+            dense("model.per_layer_projection_norm.weight"), self.args.rms_norm_eps)
+        self.inputs[n] = (projected + table.reshape(len(ids), layers, width)) * 2**-0.5
+        mx.eval(self.inputs[n])
+
+    def reads(self, i, name):
+        """Whether layer i uses a tensor: some files keep projections that none does."""
+        return i < self.owners or not name.startswith(
+            ("self_attn.k_proj", "self_attn.v_proj", "self_attn.k_norm"))
+
+    def run(self, layer, i, h, causal, n):
+        kind = self.args.layer_types[i]
+        window = self.args.sliding_window if kind == "sliding_attention" else None
+        shared, offset = self.kv.get((n, kind), (None, None)) if i >= self.owners else (None, None)
+        inputs = self.inputs[n][None, :, i] if n in self.inputs else None
+        h, kv, offset = layer(h, causal(h.shape[1], window_size=window), per_layer_input=inputs,
+                              shared_kv=shared, offset=offset)
+        # Later layers without a cache read the last one of their kind.
+        if i < self.owners and self.owners < self.args.num_hidden_layers:
+            self.kv[n, kind] = kv, offset
+        return h
 
     def scores(self, logits):
         cap = self.args.final_logit_softcapping
@@ -247,7 +276,13 @@ class Qwen35:
         tied = config["text_config"].get("tie_word_embeddings", config.get("tie_word_embeddings"))
         self.head = "model.embed_tokens" if tied else "lm_head"
 
-    def run(self, layer, i, h, causal):
+    def begin(self, n, ids, h, dense):
+        pass
+
+    def reads(self, i, name):
+        return True
+
+    def run(self, layer, i, h, causal, n):
         return layer(h, None if layer.is_linear else causal(h.shape[1]))
 
     def scores(self, logits):
@@ -285,12 +320,15 @@ def truth(model, saved, out, *only):
     todo = [c for c in cases(np.load(saved)) if not only or str(c[0]) in only]
     states = [dense("model.embed_tokens.weight", np.array(ids + made[:-1]))[None] * family.scale
               for _, ids, made in todo]
+    for n, (_, ids, made) in enumerate(todo):
+        family.begin(n, ids + made[:-1], states[n], dense)
     for i in range(args.num_hidden_layers):
         layer, at = family.layer(i), f"model.layers.{i}."
         layer.load_weights([(name.removeprefix(at), dense(name)) for name in tensors
-                            if name.startswith(at) and not name.endswith((".scales", ".biases"))])
+                            if name.startswith(at) and not name.endswith((".scales", ".biases"))
+                            and family.reads(i, name.removeprefix(at))])
         for n, h in enumerate(states):
-            states[n] = family.run(layer, i, h, create_causal_mask)
+            states[n] = family.run(layer, i, h, create_causal_mask, n)
             mx.eval(states[n])
         print(f"layer {i}", flush=True)
     norm = dense("model.norm.weight")

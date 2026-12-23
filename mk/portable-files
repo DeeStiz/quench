@@ -54,6 +54,8 @@ src/gemma4_config.h
 src/gemma4_ops.c
 src/gemma4_ops.h
 src/gemma4_scratch.h
+src/gemma4_table.c
+src/gemma4_table.h
 src/decode_graph.h
 src/qwen35_ops.h
 src/dflash_check.c

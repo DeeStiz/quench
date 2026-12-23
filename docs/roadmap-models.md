@@ -110,7 +110,7 @@ A model goes to the adapter that already runs its layer types. The shared decode
 | `gpt_oss` 20B | Shared decoder | MXFP4 experts, attention sinks, biases, YaRN RoPE scaling, a reply parser | 164,000 |
 | `qwen3_moe` | Shared decoder | Expert layers: 8 of 128 experts per token | 71,000 |
 | `qwen3_5_moe` | `qwen35` adapter | Expert layers. Its attention, GatedDeltaNet and tokenizer are ones the adapter has | 255,000 |
-| Gemma 4 E2B, E4B | `gemma4` adapter | Layers that reuse an earlier layer's keys and values, a small extra input per layer, a double-width feed-forward in E2B | 1,220,000 |
+| Gemma 4 E2B, E4B | `gemma4` adapter | Nothing for [text](google-models.md#e2b-and-e4b). Images and audio need their own encoders | 1,220,000 |
 | Text-only LFM3 | `lfm3` adapter | Accepting a config without `text_config` | 8,000 |
 | Ornith-1.5-9B | `qwen35` adapter | Its own prompt template | 303,000 |
 | Gemma 4 31B | `gemma4` adapter | Nothing found so far | 131,000 |
@@ -170,7 +170,7 @@ Qwen3 and Llama are dense too, so on today's kernels they would probably start w
 
 That should bring plain decoding about level with mlx-lm, not ahead of it. Drafts can go further when a reply repeats its prompt: in the same test, copied drafts took Gemma 4 12B from 38.8 to 116.6 tokens/s.
 
-Gemma 4 E2B and E4B run on the Gemma adapter, so they would probably start with a gap like the 12B's until its decode gets the same treatment.
+Gemma 4 E2B and E4B run on the Gemma adapter with its decode kernels. They [decode faster than mlx-lm](experiments.md#december-23-2026-gemma-4-e2b-and-e4b) and read prompts more slowly.
 
 #### Registry
 
@@ -223,7 +223,7 @@ The split rules come from the tokenizer file, and an unknown pattern is refused 
 3. The shared decoder, with Qwen3. It merges after the Qwen3.5 decode kernels and the shared weight formats, because it uses both.
 4. Llama. This was the first test of the 12-file, 400-line target. Done ([results](experiments.md#december-23-2026-llama-on-the-shared-decoder)).
 5. Text-only LFM3 and Ornith-1.5-9B.
-6. Gemma 4 E2B and E4B, with a run of the 31B on real weights.
+6. Gemma 4 E2B and E4B. Done for text ([results](experiments.md#december-23-2026-gemma-4-e2b-and-e4b)). The 31B still needs a run on real weights.
 7. Qwen3.5-MoE.
 8. gpt-oss 20B.
 9. Qwen3-MoE.
@@ -257,4 +257,4 @@ Steps 3 to 5 use these six from Hugging Face:
 
 The text encoder of FLUX.2 klein is a complete Qwen3-4B in BF16. Where that model is installed, the decoder's first comparison needs no download.
 
-Later steps ask again: Gemma 4 31B (18.4 GB), E4B (6.9 GB), E2B (3.6 GB), Qwen3.6-35B (20.4 GB), gpt-oss 20B (12.1 GB) and Qwen3-Coder-30B (17.2 GB).
+Gemma 4 E2B (3.6 GB) and E4B (6.9 GB) came later. The remaining steps ask again: Gemma 4 31B (18.4 GB), Qwen3.6-35B (20.4 GB), gpt-oss 20B (12.1 GB) and Qwen3-Coder-30B (17.2 GB).

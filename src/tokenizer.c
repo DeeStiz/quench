@@ -163,11 +163,19 @@ static int load(qt_tokenizer *t, const char *directory, char *error,
       if (t->format == QT_FORMAT_QWEN35 && qd_is_dust(cfg, directory))
         t->quirks |= QD_TOK_DUST;
       else if (t->format == QT_FORMAT_QWEN35 ||
-               t->format == QT_FORMAT_NEMOTRON_H || t->format == QT_FORMAT_LFM3) {
+               t->format == QT_FORMAT_NEMOTRON_H || t->format == QT_FORMAT_LFM3 ||
+               t->format == QT_FORMAT_GEMMA4) {
         char tpl_path[4096];
         size_t tpl_bytes = 0;
         snprintf(tpl_path, sizeof tpl_path, "%s/chat_template.jinja", directory);
         char *tpl = read_file(tpl_path, &tpl_bytes);
+        // Without a template, only E2B and E4B have per-layer inputs.
+        if (!tpl && t->format == QT_FORMAT_GEMMA4) {
+          const json_t *text = json_object_get(cfg, "text_config");
+          if (json_integer_value(json_object_get(json_is_object(text) ? text : cfg,
+                                                 "hidden_size_per_layer_input")) > 0)
+            t->quirks |= QD_TOK_GEMMA_PLAIN_REPLY;
+        }
         if (tpl) {
           if (tpl_bytes < 65536) {
             if (t->format == QT_FORMAT_QWEN35 &&
@@ -180,6 +188,9 @@ static int load(qt_tokenizer *t, const char *directory, char *error,
             else if (t->format == QT_FORMAT_LFM3 &&
                      strstr(tpl, "parse_content(messages[0][\"content\"]) | trim"))
               t->quirks |= QD_TOK_LFM3_TRIM_TEMPLATE;
+            else if (t->format == QT_FORMAT_GEMMA4 &&
+                     !strstr(tpl, "<|channel>thought\\n<channel|>"))
+              t->quirks |= QD_TOK_GEMMA_PLAIN_REPLY;
           }
           free(tpl);
         }

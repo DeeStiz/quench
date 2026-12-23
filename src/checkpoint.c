@@ -171,7 +171,8 @@ static int classify(context *x, const char *name) {
       !strncmp(name, "embed_vision.", 13) || !strncmp(name, "multi_modal_projector.", 22) ||
       !strncmp(name, "model.multi_modal_projector.", 28))
     return QD_VISION;
-  if (!strncmp(name, "embed_audio.", 12) || !strncmp(name, "audio_encoder.", 14))
+  if (!strncmp(name, "embed_audio.", 12) || !strncmp(name, "audio_encoder.", 14) ||
+      !strncmp(name, "audio_tower.", 12))
     return QD_AUDIO;
   // Qwen4 mlx-lm exports put per-head PLE tables under model.layers.
   if (!strncmp(name, "model.layers.", 13) && ngram_table(name))

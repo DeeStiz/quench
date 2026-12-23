@@ -1103,3 +1103,48 @@ These reports preserve the order of decisions. A hold in a report applies to tha
 2. [Back-to-back trials](archive/back-to-back.md) ruled out idle gaps as the explanation. [Reusing submissions](archive/submission-overhead.md), [dependency barriers](archive/hazard-barriers.md) and [chaining layers](archive/chained-layers.md) saved work without closing the whole gap.
 3. [Dense attention](archive/dense-attention.md) narrowed the short-context gap. [Fused index scoring](archive/fused-index-scoring.md) improved long context. [Staged projections](archive/staged-projection.md) superseded [row reuse](archive/projection-row-reuse.md).
 4. [Byte-safe mapped loading](archive/speed-experiments.md#full-backbone-read-only-mapping) qualified the loader. [Python attention replay](archive/attention-replay.md) and [decode profiling](archive/decode-profile.md) preceded the [native loop](native-engine.md). The [rc1 fixed-ID baseline](archive/baseline.md) and [earlier request timeline](archive/prefill-request-timing.md) measure different clocks from the [rc2 service comparison](archive/engine-audit.md#final-build).
+
+## December 23, 2026: Gemma 4 E2B and E4B
+
+These rules were committed before either model had run on Quench. The checkpoints are `mlx-community/gemma-4-e2b-it-4bit` at `23876752` and `lmstudio-community/gemma-4-E4B-it-MLX-4bit` at `ce713a00`. Both models must pass each rule, and the FP32 reference runs on the CPU over the same 4-bit weights.
+
+- **Prompts and replies** (`tests/affine_oracle.py judge`). Four prompts, read in chunks of 2,048 and of 256 tokens, with 32 IDs scored in each reply. The mean KL to FP32 must stay below twice mlx-lm's plus 0.0001 for each prompt and chunk size. Quench must pick FP32's top ID wherever its margin is above 0.5. Of the 256 generated IDs, the first that differs from mlx-lm's must be a choice FP32 separates by less than 0.5.
+- **Decode kernels** (`judge-decode`). Their mean KL to FP32 may be at most 1.25 times the row kernels', with at most two more positions above 0.03 and at most two fewer top IDs. They must keep FP32's top ID wherever the margin is above 0.5 and the row kernels have it.
+- **Conversation state, E2B only** (`tests/decoder_state_test.py`). Copied drafts, reuse, parking and a pause must give the plain reply, or leave it where both choices are within 0.5 of FP32's best. The KL limits there are relative to the plain reply.
+- **12B and 26B-A4B.** The same 128 IDs as `main`, with and without copied drafts.
+
+Speed against mlx-lm is reported and decides nothing.
+
+**Accuracy.** The test programs pass both models on every rule, but one sentence above is stricter than its program and E2B misses it. On the first prompt its reply leaves mlx-lm's at the ninth ID, where FP32 separates the two choices by 0.542, more than the 0.5 the sentence allows. FP32 prefers Quench's choice there. The program only limits how far Quench's choice may fall below mlx-lm's.
+
+| Mean KL to FP32 by prompt length | E2B, Quench | E2B, mlx-lm | E4B, Quench | E4B, mlx-lm |
+| --- | ---: | ---: | ---: | ---: |
+| 21 IDs | 0.0016 | 0.0072 | 0.0006 | 0.0011 |
+| 24 IDs | 0.0011 | 0.0010 | 0.0003 | 0.0002 |
+| 1,458 IDs | 0.0012 | 0.0015 | 0.0005 | 0.0012 |
+| 4,030 IDs | 0.0013 | 0.0015 | 0.0007 | 0.0007 |
+
+Both chunk sizes gave the same figures to three digits. Of 128 scored IDs per model, 127 are FP32's top ID. All four E2B replies leave mlx-lm's at some point, and FP32 prefers Quench's choice in three. Two of E4B's match for all 256 IDs, and FP32 prefers one choice of each engine in the other two. Copied drafts never changed a reply.
+
+**Decode kernels.** Over 124 positions their mean KL is 0.63 times the row kernels' on E2B and 1.05 times on E4B, and no clear choice is lost.
+
+**Conversation state.** On E2B, eleven of thirteen replies equal the plain run's. The other two, a reused conversation live and parked, leave it at ID 90, where their choice is 0.311 below FP32's best. That is within the rule. E4B's saved conversations were not tested.
+
+**12B and 26B-A4B.** Same 128 IDs as `dbd07b7` on a 1,462-ID prompt, with and without copied drafts. Their kernels compile to the same code as before.
+
+**Speed.** The [4,096-token rename prompt](../benchmarks/gemma4-small-2026-12-23.csv) on the 48 GiB M5 Max, 256 greedy tokens, medians of three fresh processes per setting in alternating order. The Mac had 6.1 to 6.5 GB in swap.
+
+| | E2B tokens/s | E2B first token | E4B tokens/s | E4B first token |
+| --- | ---: | ---: | ---: | ---: |
+| mlx-lm | 132.6 | 0.180 s | 80.1 | 0.652 s |
+| Quench | 230.8 | 0.421 s | 90.9 | 1.034 s |
+| Quench with copied drafts | 735.7 | 0.424 s | 370.0 | 0.977 s |
+
+Decoding is 74% faster than mlx-lm on E2B and 13% on E4B. Reading the prompt is slower: the first token takes 2.3 times as long on E2B and 1.6 times on E4B. All nine runs of each model wrote the same 256 IDs. Copied drafts help this much because the reply repeats the prompt.
+
+**Memory.** For the speed runs `quench check` plans 1.58 GB on E2B and 4.73 on E4B, and Metal allocated 1.57 and 4.72. The peak of the whole process was 1.63 and 4.87 GB.
+
+**Server, E2B.** It answered a chat, called `get_weather` for Oslo, thought before a reply and followed a JSON schema. An image and an audio clip were refused by name with status 400.
+
+- **The per-layer input table stays out of Metal.** Copying each step's rows from the mapped file saves 1.23 GiB of Metal memory on E2B and 1.48 on E4B.
+- **Three kernels are new and three have a version for the 512-position window.** The 1,977 checks of `tests/gemma4_step_test.py` on synthetic data pass, including the shapes of both models.

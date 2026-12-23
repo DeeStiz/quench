@@ -7,6 +7,7 @@
 
 #include "gemma4_config.h"
 #include "gemma4_step.h"
+#include "gemma4_table.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -14,7 +15,7 @@
 enum {
   GEMMA4_PARTS = 256,              // split-K parts of a global attention step
   GEMMA4_GLOBAL_RECORD = 512 + 2,  // values each part keeps for a head
-  GEMMA4_SCRATCH = 21,             // buffers state() creates (zero: none)
+  GEMMA4_SCRATCH = 26,             // buffers state() creates (zero: none)
   GEMMA4_MOE_SCRATCH = 13,         // buffers gemma4_moe_alloc creates (zero: none)
 };
 
@@ -23,7 +24,12 @@ enum {
 static inline void gemma4_scratch_sizes(const gemma4_config *c, uint32_t chunk,
                                         uint32_t capacity, uint32_t copy_limit,
                                         size_t bytes[GEMMA4_SCRATCH]) {
-  uint32_t H = c->hidden, FF = c->ff, V = c->vocab, HEADS = c->heads;
+  uint32_t H = c->hidden, FF = gemma4_max_ff(c), V = c->vocab, HEADS = c->heads;
+  // The inputs of every layer for a row, unpacked in the gate buffer.
+  uint32_t P = c->layers * c->layer_inputs;
+  uint32_t gate = FF > P ? FF : P, summed = H > P ? H : P;
+  size_t table[GEMMA4_TABLE_PARTS];
+  gemma4_table_strides(c, table);
   // The packed projection writes complete 16-row fragments, including
   // the tail. Only real rows reach normalization, attention and the cache.
   uint32_t m = (chunk + 15u) & ~15u;
@@ -53,7 +59,7 @@ static inline void gemma4_scratch_sizes(const gemma4_config *c, uint32_t chunk,
       (size_t)m * max_kv * 2u, // v
       (size_t)m * max_kv * 2u, // kr
       (size_t)m * max_kv * 2u, // vr
-      (size_t)m * FF * 2u,     // gate
+      (size_t)m * gate * 2u,   // gate
       (size_t)m * FF * 2u,     // up
       (size_t)H * 2u,          // last
       partial > step_parts ? partial : step_parts, // partial
@@ -61,7 +67,12 @@ static inline void gemma4_scratch_sizes(const gemma4_config *c, uint32_t chunk,
       (size_t)(V / Q35_ARGMAX_SPAN) * 8u,        // pairs
       4u * ((size_t)copy_limit + 1u),            // token
       (size_t)rows * (H / 16u) * 4u,             // squares
-      (size_t)rows * (H / 16u) * 4u,             // update_squares
+      (size_t)rows * (summed / 16u) * 4u,        // update_squares
+      P ? (size_t)m * 4u : 0u,                   // table_rows
+      (size_t)m * table[0],                      // table_codes
+      (size_t)m * table[1],                      // table_scales
+      (size_t)m * table[2],                      // table_biases
+      (size_t)m * P * 2u,                        // inputs
   };
   for (uint32_t i = 0; i < GEMMA4_SCRATCH; i++)
     bytes[i] = sizes[i];
