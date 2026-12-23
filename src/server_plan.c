@@ -13,12 +13,11 @@ uint32_t qs_default_capacity(const qs_model *m, const qd_hardware *hw) {
                                   m->no_tune ? NULL : hw);
 }
 
-// reopen(): the family's chunk unless a tuned family was given --chunk, the
+// reopen(): the family's chunk unless given --chunk, the
 // policy's draft depth unless DFlash2 replaces it, the slot's KV format.
 static qd_plan_options options_for(const qs_model *m, const qd_hardware *hw, uint32_t capacity) {
-  const qd_provider_policy *pol = qd_provider_policy_for_arch(m->arch);
   return (qd_plan_options){.capacity = capacity,
-                           .chunk = pol->supports_tuning ? m->chunk : 0,
+                           .chunk = m->chunk,
                            .kv_nvfp4 = m->kv_nvfp4 ? 1 : 0,
                            .mtp_depth = -1,
                            .dflash_dir = m->dflash_dir && *m->dflash_dir ? m->dflash_dir : NULL,

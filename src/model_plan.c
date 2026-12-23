@@ -509,8 +509,8 @@ static int resolve(const qd_plan_context *c, const qd_plan_options *o, qd_plan_s
                               .vocab_limit = s->vocab_limit, .copy_gram = s->copy_gram,
                               .prefill = o->prefill, .kv_cache_q4 = s->nvfp4,
                               .dflash_dir = s->dflash_dir};
-  qd_optimization choice = qd_resolve_optimization(c->arch, &engine, o->hardware,
-                                                   !o->nonauto, c->directory, o->metallib);
+  qd_optimization choice = qd_resolve_optimization_checkpoint(
+      c->arch, &engine, o->hardware, !o->nonauto, c->config, c->checkpoint, o->metallib);
   s->verifier = qd_verify_name(choice.selected);
   // quench-server's default for tuned families with NVFP4 KV (tune_context).
   if (!o->capacity)

@@ -1,34 +1,23 @@
 # Automatic optimization policy
 
-The generator and server apply a common policy at model open. With no tuning flags, Quench keeps each adapter’s qualified defaults and uses the [Qwen4 selection below](#automatic-qwen4-selection) when the checkpoint, settings and hardware match. Use [tuning controls](tuning.md#controls) to pin individual choices.
+Quench resolves a plan at model open. The [operation registry](../src/optimization_registry.h) describes the choices each adapter can run. Hardware checks, model layout and explicit settings narrow those choices. The server can compare eligible combinations locally. The generator can reuse matching results without starting a search.
 
-## Starting point
+## Controls and scope
 
-Qwen4 is the only family with saved hardware and model calibration. All families already register capabilities and server defaults. Other adapters select their own kernels and execution paths from the checkpoint, request and hardware. The calibration code measures Qwen4 kernels on the local GPU and can reuse saved model results. Some server opens also run a short prefill comparison. Deep draft trials are explicit. Failed calibration retains built-in choices. See [current tuning behavior](tuning.md) and the [adapter matrix](runtime.md#running-a-model).
+- Use `--explain` to see the selection. `--no-autotune` skips measurements and profiles while retaining built-in choices. The local search runs only under the default `--optimize auto` objective. See [tuning controls](tuning.md#controls).
+- Explicit `--chunk` pins the prefill chunk for all families, including alternate models. Explicit draft options keep their existing meaning. The search never changes KV format, prefill precision, sampling parameters or context capacity.
+- All 11 families can compare the current prefill chunk with half its size when the current chunk is at least 1,024 rows. Nemotron-H, Qwen3.5 and NemoChonk can also try disabling verified copies on BF16 KV, both alone and with the smaller chunk. Qwen4 can compare row verification and corrected batched MTP at both chunk sizes. The corrected route couples residual prediction and parallel routed expert down. Neither component is offered alone by this graph.
+- DFlash2, custom shader libraries and simulated devices skip the new search. Existing adapter-specific controls and Qwen4 kernel, prefill and deep tuning still apply. The memory planner uses the requested or default chunk and draft settings before calibration. A local winner can reduce a chunk or remove copies. Planning does not subtract those potential savings in advance.
 
-The existing objectives are `auto`, `latency`, `throughput` and `memory`. `--explain` reports applied tuning, and `--no-autotune` skips calibration and profile use. Explicit settings such as chunk size, draft limits, named cache formats and context capacity retain their existing meaning. See [controls](tuning.md#controls) and the [fixed-token presets](fixed-token-generation.md#choosing-a-decoding-path).
+## Local calibration
 
-## Design goals for shared resolution
+On an eligible cache miss the server runs the sibling generator with fixed in-vocabulary IDs before opening the model. The [probe](../src/optimization_probe.m) budgets up to 30 seconds for the new comparison, with up to eight seconds per process. This cost is separate from existing Qwen4 calibration. A failed comparison leaves the built-in or previously tuned settings in place. The server attempts a given search at most once per process.
 
-Use the existing family registry as the entry point. Each family supplies compatible paths and baseline defaults. A shared resolver chooses among the paths at model open. Pass its effective options to the adapter and memory planner, and expose its decision to the generator, server and diagnostics. Keep eligibility and graph decisions in the owning adapter when they depend on its tensor layout or request state.
+Each round compares 40 greedy output IDs with plain decoding. The second round reverses candidate order and appends 16 reference IDs to the prompt. It prefills this history from scratch. Each candidate must match every output ID in both rounds and exercise the changed path. A combination can win when its components lose individually. With an exact baseline the winner must save at least 3% of first-ID plus decode time in **both** rounds. If the baseline differs from plain decoding, prefer the fastest eligible exact match. The comparison excludes process startup. A timeout, incomplete data or serious thermal pressure blocks a new profile.
 
-Apply precedence per setting.
+Profiles under `~/.quench/tuning/*.plans.json` contain numeric evidence. Quench rechecks eligibility and [scores the measurements](../src/optimization_score.h) on reuse. The key covers device and OS, generator and shader library, file metadata for the checkpoint, runtime settings, tuning inputs and available combinations. A hardware, model or build change can therefore invalidate timings without excluding the new configuration from consideration.
 
-1. Validate explicit overrides against available hardware, adapter capabilities and memory accounting. Honor valid overrides and surface conflicts clearly.
-2. Treat the requested objective as the ranking rule for eligible paths. In `auto`, measure first ID plus decode time on representative workloads.
-3. Apply qualified profile results where the inputs still match and no explicit override pins the setting.
-4. Use qualified built-in selections with their published applicability.
-5. Fall back to the existing compatible family default when evidence is missing, the profile is invalid or calibration fails.
-
-Treat `accuracy` and `deterministic` as proposed objectives. Accuracy would choose the path closest to an adapter's documented reference. Deterministic would pin the relevant graph, precision and sampling choices and state the hardware and build scope of reproducibility. Switching within a request requires evidence that the participating paths preserve the same contract, including seeded output or sampling distribution as applicable. Explicit user settings and model capabilities still govern.
-
-Extend `--explain` to show the effective objective, model and device, precision, context and chunk, draft and verifier, and selected backend. Label each decision by source, such as explicit, profile, built-in, or fallback. Give a reason for fallback and list the accuracy qualification scope when available. Display the selected configuration without running inference for diagnostics.
-
-## Decision lifetime
-
-Resolve the effective head, KV format, prefill precision and depth after applying any profile. Pass a single immutable decision to planning and graph construction. Derive the persisted prefix namespace from the effective verifier as well as the existing checkpoint and build identity. A cache created with matrix verification must not silently carry over to a row-verification session. Include the route in calibration records so a result measured with one verifier cannot select another.
-
-Some inputs, including sampling and grammar constraints, arrive after model open. Plan the memory needed for the supported alternatives before accepting the request. If the engine cannot isolate graph and cache state by route, choose the compatible fallback for the whole session. Do not change process-wide environment variables to implement per-request choices. Never probe a new policy in the middle of a user request. A failed or stale profile must leave explicit settings intact.
+These local checks establish parity on their fixtures only. They do not certify task accuracy, sampled output, grammar constraints, long contexts or parked state. Those require separate [acceptance tests](benchmarks.md) before changing an adapter's correctness contract. The selected plan stays fixed for the engine session.
 
 ## Adapter inventory
 
@@ -75,19 +64,10 @@ Report both typical and total request cost. In the archived final comparison, th
 
 ## Automatic Qwen4 selection
 
-The planner and engine use the [same resolver](../src/optimization_runtime.h). The engine resolves the optional head and applies one verification route for the session. The automatic rows-mtp route requires all of the following.
+The [runtime and planner](../src/optimization_runtime.h) use the same capability and layout checks. The built-in `rows-mtp` route requires a measured, supported Metal 4 GPU with the engine's threadgroup capacity in the tuned hardware class (Apple GPU family 10 or newer). Earlier compatible Apple GPUs can qualify it through local measurement. The engine still checks its deployment target and available memory. Eligibility does not depend on a GPU name, installed RAM size, OS point release or checkpoint hash.
 
-- A measured Apple M5 Max, family 10, 48 GiB, macOS 27.3 and Metal 4.
-- The stock stages.metallib beside the executable and matching SHA-256 digests of config.json and model.safetensors.index.json for Qwen4-35B-A3B-abliterated-oQ4-mtp. This checks metadata only. A repack with unchanged metadata can also match.
-- The auto objective, fast attention, BF16 KV, default or BF16 prefill, batched embedded MTP at depth two, 32,768 draft IDs, copy gram eight and the standard seven-token copy limit.
+The stock shader path requires a compatible Qwen4 configuration, an embedded head and the expected routed down tensor types and shapes in the trunk and head. See the [structural checks](../src/optimization_identity.h). The validated preset uses fast attention, BF16 KV, default or BF16 prefill, batched depth two, 32,768 draft IDs, copy gram eight and the standard seven-token copy limit. These settings describe the qualified combination.
 
-The decision stays fixed across requests. GPU sampling skips residual correction. The greedy benchmark does not establish equality across sampled or constrained requests. DFlash2, headless exports, other objectives and unmatched configurations retain hardware selection. Masked attention uses rows. Use QUENCH_QWEN4_VERIFY=matrix or rows to pin the verifier, or rows-mtp to request the combination on compatible paths. Unknown or incompatible values fall back to hardware selection. Use --explain to see the decision at open.
+Set `QUENCH_QWEN4_VERIFY=rows`, `matrix` or `rows-mtp` to pin a compatible verifier. Masked attention uses rows. Unknown or incompatible choices fall back to hardware selection. Disk prefixes include the effective verifier. GPU sampling skips residual correction. A greedy result can differ from matrix verification because of rounding. See [Qwen4 verification](qwen4.md#checking-seven-or-eight-tokens).
 
-Disk prefixes include the effective verifier. Model calibration keys include the policy version and override. Disabling calibration leaves built-in choices enabled. Run `make optimization-policy-test` for [CPU selection checks](../tests/optimization_policy_test.c) across the registry.
-
-## Rollout and tests
-
-1. Unify selection and explanation for a narrow, already qualified path and retain its explicit override. Test input precedence, unknown capabilities, unsupported modes, missing and stale profiles, memory limits, and agreement between planner and runtime using synthetic inputs.
-2. Register qualified defaults and shared kernels for additional families. Carry forward existing adapter defaults while that evidence is collected. Test the smallest representative checkpoint for any changed graph and the real target when the decision depends on its layout.
-3. Add bounded calibration for each family as it gains several qualified implementations. Compare first-open cost and cached behavior, and keep exploratory benchmarks out of the ordinary request path.
-4. Qualify accuracy and deterministic objectives with explicit contracts for each adapter. Add workload-aware switching one path at a time when it improves the objective without changing the promised output behavior.
+Run `make optimization-policy-test` for CPU-only capability, override and combination checks and `make tuning-test` for native profile and child-output validation without inference.

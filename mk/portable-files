@@ -20,6 +20,9 @@ src/tuning.h
 src/optimization_apply.h
 src/optimization_identity.h
 src/optimization_policy.h
+src/optimization_probe.h
+src/optimization_score.h
+src/optimization_registry.h
 src/optimization_runtime.h
 src/provider_policy.c
 src/provider_policy.h

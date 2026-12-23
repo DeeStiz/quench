@@ -170,6 +170,17 @@ static int setup(qd_engine *e, const char *directory, const char *metallib) {
   const qd_hardware *device = qd_hardware_probe(&hw) ? NULL : &hw;
   qd_optimization choice = qd_resolve_optimization(
       QD_ARCH_QWEN4, o, device, !policy || !policy->nonauto, directory, metallib);
+  // Recheck eligibility at graph construction. Calibration can select
+  // strict rows or corrected MTP, never opt a row path into matrix rounding.
+  if (policy && !policy->nonauto && !getenv("QUENCH_QWEN4_VERIFY") &&
+      qd_optimization_device(device) && qd_rows_mtp_compatible(o)) {
+    if (policy->calibrated_verifier == QD_VERIFY_ROWS_ONLY)
+      choice = (qd_optimization){QD_VERIFY_ROWS_ONLY, "local exact-ID comparison"};
+    else if (policy->calibrated_verifier == QD_VERIFY_ROWS_MTP &&
+             choice.selected != QD_VERIFY_ROWS_MTP && qd_rows_mtp_settings(o) &&
+             qd_optimization_qualified(directory, metallib))
+      choice = (qd_optimization){QD_VERIFY_ROWS_MTP, "local exact-ID comparison"};
+  }
   const char *route = qd_verify_name(choice.selected);
   if (policy && policy->explain)
     fprintf(stderr, "quench: Qwen4, verifier %s (%s), depth %u, chunk %u, KV %s\n",

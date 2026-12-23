@@ -7,6 +7,9 @@
 #include "provider_policy.h"
 #include <stdio.h>
 
+void tune_optimize(qd_arch arch, tune_options options, const char *dir, const char *library,
+                   qd_engine_options *engine, qd_qwen4_options *q4);
+
 static inline void qd_apply_optimization(qd_arch arch, tune_options tune,
                                           const char *dir, const char *library,
                                           qd_engine_options *e, qd_qwen4_options *q4) {
@@ -22,7 +25,10 @@ static inline void qd_apply_optimization(qd_arch arch, tune_options tune,
     q4->explain = tune.explain;
     e->ext_arch = QD_ARCH_QWEN4;
     e->arch_ext = q4;
-  } else if (tune.explain) {
+  }
+  if (!tune.disabled && tune.policy == AUTO)
+    tune_optimize(arch, tune, dir, library, e, q4);
+  if (arch != QD_ARCH_QWEN4 && tune.explain) {
     qd_optimization d = qd_select_optimization(arch, e, NULL, tune.policy == AUTO, 0, NULL);
     fprintf(stderr, "quench: %s, %s, chunk %u, KV %s, copy gram %u, draft %s\n",
             family->display_name, d.reason, e->chunk, e->kv_cache_q4 ? "nvfp4" : "bf16",

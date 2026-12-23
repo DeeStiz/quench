@@ -80,10 +80,7 @@ class ServerPlan(unittest.TestCase):
         for model, args in ((self.q35, ("--capacity", 4096)), (self.q35, ()),
                             (self.nem, ("--chunk", 512)), (self.nem, ("--kv-cache", "nvfp4"))):
             got = cli(model, *args, "--memory-gib", 16)
-            # Only tuned families (Qwen4) take the server's --chunk.
-            check = [a for a in map(str, args)]
-            if "--chunk" in check:
-                check = []
+            check = list(map(str, args))
             r = subprocess.run([quench, "check", str(model), *check, "--memory-gib", "16",
                                 "--json"], capture_output=True, text=True)
             want = json.loads(r.stdout)
@@ -290,11 +287,11 @@ class ServerPlanFlag(unittest.TestCase):
                 self.assertEqual(got[key], want[key], (got["id"], key))
         self.assertEqual((main["capacity_source"], side["capacity_source"]),
                          ("explicit", "default"))
-        self.assertEqual((main["chunk"], side["chunk"]), (2048, 2048))  # --chunk is Qwen4's
+        self.assertEqual((main["chunk"], side["chunk"]), (512, 512))
         self.assertEqual(side["kv"], "nvfp4")
         # One log line per model, as at startup.
         self.assertIn("memory plan for main: ", r.stderr)
-        self.assertIn("at 8192 positions, chunk 2048, KV bf16, drafts copy: fits", r.stderr)
+        self.assertIn("at 8192 positions, chunk 512, KV bf16, drafts copy: fits", r.stderr)
         self.assertIn("memory plan for side: ", r.stderr)
 
     def test_qwen35_nvfp4_is_named_only(self):
