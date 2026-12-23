@@ -124,6 +124,26 @@ static q35_matrix shared(uint32_t *next, uint8_t bits) {
   return qd_decoder_shared_matrix(w);
 }
 
+// A long chunk computes every head's keys and values once, some heads at a time,
+// and attends with each before the next ones replace them. Returns the batches.
+static uint32_t check_expanded(const qd_op *ops, uint32_t n, uint32_t heads, uint32_t start,
+                               uint32_t rows) {
+  uint32_t next = 0, batches = 0;
+  for (uint32_t i = 0; i < n; ++i) {
+    if (strcmp(ops[i].kernel, "latent_expand"))
+      continue;
+    const qd_op *a = &ops[i], *b = &ops[i + 1];
+    assert(i + 1 < n && !strcmp(b->kernel, "q35_attention_prefill"));
+    assert(a->params[0] == next && b->params[7] == next && a->groups[0] == b->groups[0]);
+    assert(a->params[1] == start + rows && b->params[2] == start + rows);
+    assert(a->buffers[3] == b->buffers[1] && a->buffers[4] == b->buffers[2]);
+    next = (next + a->groups[0]) % heads;
+    ++batches;
+  }
+  assert(!next);
+  return batches;
+}
+
 // Latent attention in every layer, and experts after the dense ones.
 static void check_glm(uint32_t layers, uint32_t dense, bool with_shared, uint8_t bits) {
   static qd_op ops[QD_DECODER_MAX_OPS];
@@ -182,7 +202,10 @@ static void check_glm(uint32_t layers, uint32_t dense, bool with_shared, uint8_t
         bool state = output == QD_DECODER_STATE;
         bool step = output == QD_DECODER_VERIFY || (rows == 1 && !state);
         assert(count_ops(ops, n, "latent_append") == layers);
-        assert(count_ops(ops, n, "latent_prefill") == (step ? 0 : layers - state));
+        bool expand = !step && rows >= QD_LATENT_EXPAND_ROWS;
+        assert(count_ops(ops, n, "latent_prefill") == (step || expand ? 0 : layers - state));
+        assert(check_expanded(ops, n, f->c.heads, starts[s], rows) ==
+               (expand ? layers - state : 0));
         assert(count_ops(ops, n, "latent_merge") == (step ? layers : 0));
         assert(count_ops(ops, n, "expert_plan") == (step ? 0 : moe - (state && moe)));
         assert(count_ops(ops, n, "expert_route") == moe - (state && moe));
@@ -191,6 +214,28 @@ static void check_glm(uint32_t layers, uint32_t dense, bool with_shared, uint8_t
         assert(!qd_plan_ops(ops, n, plan));
       }
   assert(f->scratch.bytes == bytes); // the primed pool holds every shape
+  // A long context takes the heads in batches, and scratch stays far below the
+  // 20 KiB per position that all keys and values would need.
+  qd_scratch_free(&f->scratch);
+  f->scratch.create = counter;
+  f->scratch.context = &next;
+  f->scratch.lowest_handle = 1;
+  f->capacity = 131072;
+  assert(!qd_decoder_graph_prime(f, CHUNK, VERIFY, ops, QD_DECODER_MAX_OPS));
+  assert(f->scratch.bytes < 1024ull << 20);
+  bytes = f->scratch.bytes;
+  const uint32_t ends[][2] = {{16384, 1}, {32768, 2}, {131072, 5}};
+  for (size_t i = 0; i < sizeof ends / sizeof *ends; ++i) {
+    assert(!qd_decoder_graph_build(f, ends[i][0] - CHUNK, CHUNK, QD_DECODER_LAST, ops,
+                                   QD_DECODER_MAX_OPS, &n));
+    assert(!qd_plan_ops(ops, n, plan));
+    uint32_t batches = check_expanded(ops, n, f->c.heads, ends[i][0] - CHUNK, CHUNK);
+    if (batches != ends[i][1] * layers) {
+      fprintf(stderr, "%u keys: %u batches in %u layers\n", ends[i][0], batches, layers);
+      exit(1);
+    }
+  }
+  assert(f->scratch.bytes == bytes);
   assert(qd_decoder_cache_bytes(&f->c, 100) == 100 * 576 * 2 && qd_decoder_caches(&f->c) == 1);
   qd_scratch_free(&f->scratch);
   free(f);

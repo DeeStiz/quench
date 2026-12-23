@@ -1310,7 +1310,7 @@ Both engines are several times further from FP32 than on Qwen3 0.6B. Where two e
 
 Decoding is 45% faster than mlx-lm, and the first token 30% later. Both engines got the same IDs, made before the `[gMASK]` fix below, so the prompt starts with three ordinary tokens where that special one belongs. All six Quench runs wrote the same 256 IDs. mlx-lm's reply leaves them at ID 46. Copied drafts don't help here, because the model thinks before it repeats the file: 33 of 101 proposed IDs were right. In a reply that repeats its prompt at once, 129 of 154 were, at 175 tokens/s.
 
-**Why prompts are slower.** The likely reason, not measured, is that a prompt chunk scores in the latent space, where each head multiplies 576 values per cached row and sums 512. Keys and values unpacked for the chunk have 256 each. A step of one row gains from the shared rows, a chunk of 2,048 doesn't.
+**Why prompts were slower.** This was the reason, and [later that day](#december-23-2026-faster-glm-prompts) the first token came down to 0.97 s. A prompt chunk scored in the latent space, where each head multiplied 576 values per cached row and summed 512. Keys and values unpacked for the chunk have 256 each. A step of one row gains from the shared rows, a chunk of 2,048 doesn't.
 
 **Small models.** `make latent-experts-gpu-test` runs seven random models of one and three layers at 4, 5, 6 and 8 bits, with other numbers of heads and experts. Their median error against FP32 is 0.6 to 0.7 times that of mlx-lm in BF16. Of 14 replies with copied drafts, 13 equal the plain one. The other leaves it at a tie, where the two choices are 0.0015 standard deviations apart.
 
@@ -1333,3 +1333,42 @@ Decoding is 45% faster than mlx-lm, and the first token 30% later. Both engines 
 - **Not covered.** Only the 4-bit file has been run. GLM-4.7-Flash's MTP layer isn't in the MLX file.
 
 To repeat it, run `tests/decoder_oracle.py` and `tests/decoder_state_test.py` as their first lines say, and `tools/mlx_lm_compare.py` for the speed.
+
+## December 23, 2026: faster GLM prompts
+
+A long prompt chunk of [latent attention](runtime.md#shared-decoder) now computes keys and values for every head and attends with those. The cache is the same, and so are steps of one row and chunks under 192 rows.
+
+**Why.** Scoring in the latent space costs a head 1,088 products per cached row for every row of the chunk. With keys and values it costs 512, after 229,376 to make them, which a chunk of 2,048 rows shares. They also fit Qwen3.5's prompt attention, which by earlier timings does about three times as many products a second as the latent kernel.
+
+**Speed.** GLM-4.7-Flash 4-bit on the 48 GiB M5 Max, fresh processes in alternating order ([data](../benchmarks/glm-prompts-2026-12-23.csv)).
+
+| Prompt | Chunk | Runs | First token before | After | mlx-lm |
+| ---: | ---: | --- | ---: | ---: | ---: |
+| 4,096 | 2,048 | Median of 3 | 1.876 s | **0.967 s** | 1.563 s |
+| 16,000 | 2,048 | One pair | 23.6 s | **6.8 s** | |
+| 1,024 | 1,024 | Mean of 2 | 0.234 s | 0.200 s | |
+| 4,096 | 256 | Mean of 2 | 2.89 s | 2.31 s | |
+| 4,096 | 192 | Mean of 2 | 2.30 s | 2.03 s | |
+| 4,096 | 128 | Mean of 2 | 3.12 s | 3.39 s | |
+
+Times this long vary: in the window before, 16,000 IDs took 28.2 s on `main` and 10.4 and 11.6 s after the change. Decoding is unchanged: 113 IDs/s, and 110 before. Chunks of 128 rows didn't gain, so the change starts at 192. The first version started at 128.
+
+**Accuracy.** The rule and texts of the [first comparison](#december-23-2026-glm-47-flash-on-the-shared-decoder) pass.
+
+| Text | IDs | Mean KL, Quench | Mean KL, mlx-lm BF16 | Greedy IDs as FP32 |
+| --- | ---: | ---: | ---: | ---: |
+| A short chat | 39 | 0.0031 | 0.0046 | 23 of 24 |
+| C source | 601 | 0.0015 | 0.0009 | 24 of 24 |
+| This repository's guides | 2,700 | 0.0094 | 0.0106 | 19 of 24 |
+
+- **One changed token.** After the 1,024-ID prompt the second token differs from before. FP32 has the two 0.40 apart, a near tie by the same rule.
+- **Heads in turns.** Two random models with 12 heads read 18,000 rows in chunks of 1,024, where not every head fits, and in chunks of 100. The logits are 0.006 apart, less than the 0.009 that either is from FP32 on shorter prompts.
+- **Saved conversations.** Drafts, pauses and the end of the context equal plain decoding. Both reused replies leave the fresh one at its tenth token, as before, and pass `tests/decoder_state_test.py judge`.
+
+**Memory.** `quench check` plans 0.09 GiB more at 32,768 positions, 0.15 at 65,536 and 0.40 at 131,072. All keys and values at once would take 2.5 GiB there.
+
+**A test limit that was wrong.** `make latent-experts-gpu-test` compared the token where a copied-draft reply leaves the plain one with FP32, and allowed 0.05 standard deviations. New random prompts failed that, by 0.07 and 0.52. They have 72 rows, where the operations and compiled kernels are those from before this change. mlx-lm in BF16 parts from itself on such prompts by up to 1.26 when it reads the same IDs in one pass and in steps, because rounding can send a row to another expert. Without experts it stays within 0.043.
+
+So the limit now holds only for the model without experts. With them, at most 10% of a reply's IDs may be further off than 0.05. mlx-lm's own replies have up to 6.5%. As a control, one expert's output was removed: all 16 replies of the models with 16 experts then failed, but only 2 of 8 with 48 experts, so the rule doesn't see a small fault there. The changed rule has only run on mlx-lm's replies, not yet on Quench's.
+
+To repeat the timing, run `tools/mlx_lm_compare.py` with `--build main=DIR` for a build from before the change.
