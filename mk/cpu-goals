@@ -27,6 +27,7 @@ dust-chat-test
 sabi-test
 vision-input-test
 tuning-test
+tune-report-test
 parking-pages-test
 qwen4-sampler-test
 chat-request-test

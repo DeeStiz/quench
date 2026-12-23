@@ -7,6 +7,7 @@ Changes in each release, newest first. The archives and their checksums are on t
 - **Models you already have.** Quench now finds and runs the models that LM Studio, oMLX, Osaurus and the Hugging Face cache have on your Mac, so you don't need to download them again. `quench list` shows them. See [where models are found](docs/commands.md#where-models-are-found).
 - **Two copies of a model no longer hide it.** With `--models-dir`, a server dropped a model when two folders had the same name. It now offers one and logs the other, and `quench list` shows both folders.
 - **Clearer messages.** When a running server lacks a model, `quench run` says whether the model is on your Mac. When it is not, Quench prints the command that downloads it.
+- **A readable `quench tune`.** It now says in plain words whether it measured this Mac or read a saved result, and how many settings differ from the defaults. Scripts that read its JSON need the new `--json` option. `quench hardware` still prints JSON.
 
 ## 0.3.0
 

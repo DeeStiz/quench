@@ -1,10 +1,18 @@
-ENGINE_SOURCES += src/tuning.c src/tune_device.m
+ENGINE_SOURCES += src/tuning.c src/tune_report.c src/tune_device.m
 $(OBJ)/src/tune_device.o: src/tune_device.m Makefile | $(OBJ)/src
 	$(CC) $(CPPFLAGS) $(STRICT) -fobjc-arc $(JSON_CFLAGS) $(DEPFLAGS) -c $< -o $@
 
 all: build/quench-tune
 build/quench-tune: $(OBJ)/src/tune_main.o $$(ENGINE_OBJECTS)
 	$(CC) $(LDFLAGS) -fobjc-arc $^ $(APPLE_LIBS) $(JSON_LIBS) -o $@
+
+# The text of `quench tune`, without Metal.
+.PHONY: tune-report-test
+tune-report-test: build/tune_report_test
+	build/tune_report_test
+build/tune_report_test: $(OBJ)/tests/tune_report_test.o $(OBJ)/src/tune_report.o
+	$(CC) $(LDFLAGS) $^ -o $@
+portable-test: tune-report-test
 
 .PHONY: tuning-test
 tuning-test: build/tuning_test build/tune_profile_test

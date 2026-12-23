@@ -9,7 +9,7 @@
 | `quench serve MODEL` | Starts the [server](server.md) with suitable settings |
 | `quench check MODEL` | Shows a model's [memory use](memory-planning.md) and longest context |
 | `quench bench MODEL` | [Measures](#measure-a-model) a model's speed, checks its output and prints a report to paste |
-| `quench tune` | Measures this Mac and saves faster [Qwen4 settings](tuning.md) |
+| `quench tune` | Measures this Mac, saves the fastest [Qwen4 settings](tuning.md) and says how many differ from the defaults |
 | `quench hardware` | Prints this Mac's GPU details as JSON |
 | `quench inspect CHECKPOINT` | Validates a checkpoint's files and prints its sizes, or a GGUF file's contents |
 | `quench backbone-manifest CHECKPOINT` | Prints where each backbone tensor is stored |
