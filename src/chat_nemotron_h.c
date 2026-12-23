@@ -422,7 +422,6 @@ static int nemotron_read_call(qc_parser *p) {
 
 const qc_chat_ops qc_nemotron_h_chat_ops = {
     .format = QT_FORMAT_NEMOTRON_H,
-    .effort = qc_effort,
     .stop_ids = nemotron_stop_ids,
     .reasoning_close_id = nemotron_reasoning_close_id,
     .render = nemotron_render,

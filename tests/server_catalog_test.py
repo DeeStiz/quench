@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import time
 
+from chat_grammar_test import TEMPLATE, write_tokenizer
 import model_plan_test as mp  # takes argv[1], skips adapter checks for tiny weights
 from server_queue_http_test import Server, chat, write_model
 
@@ -92,7 +93,12 @@ def run(base):
         assert entry["top_provider"]["max_completion_tokens"] == 16384
         assert entry["architecture"] == {"input_modalities": ["text"], "output_modalities": ["text"]}
         assert "tools" in entry["supported_parameters"]
-        assert "reasoning" in entry["supported_parameters"]
+        switch = {"mandatory": False, "default_enabled": False,
+                  "supported_efforts": ["high", "none"], "default_effort": "none"}
+        assert {"reasoning", "reasoning_effort"} <= set(entry["supported_parameters"]), entry
+        assert entry["reasoning"] == found["reasoning"] == switch, (entry, found)
+        assert found["quench"]["thinking"] == {"kind": "switch", "efforts": ["high", "none"],
+                                               "default": "none", "can_disable": True}, found
         assert entry["pricing"]["prompt"] == "0"
         stub = server.get("/v1/models/stub")[1]["quench"]
         assert stub["active"] and stub["prefill"] == "bf16", stub
@@ -168,7 +174,59 @@ def run(base):
         assert server.post("/v1/chat/completions", {**chat("test", 1), "model": "other"})[0] == 200
 
 
+# The families whose lists differ in kind: (tokenizer, template, quench.thinking,
+# mandatory, supported_efforts, default_effort).
+THINKING = [
+    ("qwen4", None, "levels", False, ["xhigh", "high", "low", "none"], "high"),
+    ("muse_glimmer", None, "levels", True, ["xhigh", "high", "medium", "low"], "xhigh"),
+    ("nemotron_h", None, "switch", False, ["high", "none"], "high"),
+    ("qwen3", TEMPLATE + "<think>\n", "always", True, [], None),
+    ("llama", None, "never", None, None, None),
+]
+
+
+def thinking(base):
+    """The options of models that aren't open, and what a chat does with an effort."""
+    primary = base / "primary"
+    checkpoint(primary)
+    flags = []
+    for family, template, *_ in THINKING:
+        root = base / family
+        root.mkdir()
+        write_tokenizer(root, family)
+        if template:
+            (root / "tokenizer_config.json").write_text(json.dumps({"chat_template": template}))
+        flags += ["--alt-model", f"{family}={root}"]
+    with Server(mp.RUNNER, primary, *flags) as server:
+        listed = {m["id"]: m for m in server.get("/v1/models")[1]["data"]}
+        catalog = {m["id"]: m for m in server.get("/v1/opencode/models")[1]["data"]}
+        for family, _, kind, mandatory, efforts, default in THINKING:
+            one, other = listed[family], catalog[family]
+            own = {"kind": kind, "efforts": efforts or [], "default": default, "can_disable": mandatory is False}
+            assert one["quench"]["thinking"] == own, one
+            assert server.get(f"/v1/models/{family}")[1].get("reasoning") == one.get("reasoning")
+            assert one.get("reasoning") == other.get("reasoning"), (one, other)
+            named = {"reasoning", "reasoning_effort"} & set(other["supported_parameters"])
+            assert len(named) == {"never": 0, "always": 1}.get(kind, 2), other
+            if kind == "never":
+                assert "reasoning" not in one, one
+                continue
+            says = one["reasoning"]
+            assert says["mandatory"] == mandatory and says["supported_efforts"] == efforts, says
+            assert says.get("default_effort") == default, says
+        for family, _, kind, mandatory, *_ in THINKING:
+            for more in [{"reasoning_effort": "medium"}, {"reasoning_effort": "max", "enable_thinking": True},
+                         {"reasoning_effort": "none"}, {"enable_thinking": False}]:
+                off = more.get("reasoning_effort") == "none" or more.get("enable_thinking") is False
+                status, _, reply, _ = server.post("/v1/chat/completions", {**chat("x", 2), "model": family, **more})
+                assert status == (400 if off and mandatory else 200), (family, more, status, reply)
+                if status == 400:
+                    assert "always reasons" in reply["error"]["message"], reply
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         run(Path(tmp))
+    with tempfile.TemporaryDirectory() as tmp:
+        thinking(Path(tmp))
     print("Directory discovery, OpenCode catalog, queue and model switches passed")

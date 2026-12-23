@@ -36,12 +36,10 @@ int qc_compact_tools(json_t *tools, int format);
 uint32_t qc_step_budget(const json_t *messages, const json_t *tools,
                         const char **step);
 uint32_t qc_auto_budget(const json_t *messages, const json_t *tools);
-// Qwen4ChatEncoder.normalize_thinking_controls: enable_thinking is -1 (unset),
-// 0 or 1; effort is NULL or "xhigh", "high", "low" or "off".
-int qc_effort(int enable_thinking, const char *effort, int *out, char *error,
-              size_t error_size);
-// Model-aware effort resolution: Qwen4 uses qc_effort; Inkling2 also accepts
-// "none", "minimal", "medium", and "max".
+// A request's thinking settings as the QC_EFFORT_* its prompt is rendered with.
+// enable_thinking is -1 (unset), 0 or 1. effort is NULL or none (or off),
+// minimal, low, medium, high, xhigh or max; a level the model doesn't have
+// becomes the next one up, or its highest. src/chat_thinking.h says which it has.
 int qc_effort_for(const qt_tokenizer *t, int enable_thinking,
                   const char *effort, int *out, char *error, size_t error_size);
 

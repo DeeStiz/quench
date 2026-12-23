@@ -13,6 +13,8 @@ typedef struct qc_template qc_template;
 // interpreter doesn't support.
 qc_template *qc_template_open(const char *directory, char *error, size_t error_size);
 void qc_template_free(qc_template *p);
+// Whether the text of the template that chats without tools use has this in it.
+bool qc_template_names(const qc_template *p, const char *text);
 
 typedef struct {
   const json_t *messages;  // as in the OpenAI API

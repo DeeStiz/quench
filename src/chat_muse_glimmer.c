@@ -8,34 +8,6 @@
 #include <string.h>
 #include <strings.h>
 
-static int mg_effort(int enable_thinking, const char *effort, int *out,
-                     char *error, size_t size) {
-  int level = QC_EFFORT_XHIGH;
-  if (enable_thinking == 0)
-    return qc_fail(error, size,
-                   "Muse Glimmer 1.5 always reasons; enable_thinking=false is "
-                   "not supported (use reasoning_effort='low')");
-  if (effort) {
-    if (!strcmp(effort, "low"))
-      level = QC_EFFORT_LOW;
-    else if (!strcmp(effort, "medium"))
-      level = QC_EFFORT_MEDIUM;
-    else if (!strcmp(effort, "high"))
-      level = QC_EFFORT_HIGH;
-    else if (!strcmp(effort, "xhigh") || !strcmp(effort, "max"))
-      level = QC_EFFORT_XHIGH;
-    else if (!strcmp(effort, "minimal"))
-      level = QC_EFFORT_LOW;
-    else
-      return qc_fail(error, size,
-                     "unsupported reasoning_effort '%s'; expected one of: "
-                     "low, medium, high, xhigh",
-                     effort);
-  }
-  *out = level;
-  return 0;
-}
-
 static uint32_t mg_stop_ids(const qt_tokenizer *t, uint32_t stops[3]) {
   uint32_t n = 0;
   int32_t eot = qt_special(t, "<|eot|>");
@@ -968,7 +940,6 @@ static int mg_parser_push(qc_parser *p, uint32_t id) {
 
 const qc_chat_ops qc_muse_glimmer_chat_ops = {
     .format = QT_FORMAT_MUSE_GLIMMER,
-    .effort = mg_effort,
     .stop_ids = mg_stop_ids,
     .reasoning_close_id = mg_reasoning_close_id,
     .render = mg_render,

@@ -442,13 +442,6 @@ done:
 }
 #undef GQUOTE
 
-static int gemma4_effort(int enable_thinking, const char *effort, int *out,
-                         char *error, size_t size) {
-  if (enable_thinking < 0 && !effort)
-    enable_thinking = 0;
-  return qc_effort(enable_thinking, effort, out, error, size);
-}
-
 static uint32_t gemma4_stop_ids(const qt_tokenizer *t, uint32_t stops[3]) {
   (void)t;
   stops[0] = 1;
@@ -521,7 +514,6 @@ static int gemma4_parser_push(qc_parser *p, uint32_t id) {
 
 const qc_chat_ops qc_gemma4_chat_ops = {
     .format = QT_FORMAT_GEMMA4,
-    .effort = gemma4_effort,
     .stop_ids = gemma4_stop_ids,
     .reasoning_close_id = gemma4_reasoning_close_id,
     .render = gemma4_render,

@@ -315,9 +315,22 @@ OpenCode v2.6.0 and later support [gateway model discovery](https://opencode.ai/
 }
 ```
 
-The path is relative to the server origin. Replace `unused` with your configured key if required. Quench returns OpenRouter-format metadata locally. Chat still goes to the same Quench server. Only general chat models appear in this list. Dust's fixed single-turn protocol and separate media, embedding and classification lanes stay out of the picker. Capabilities include supported input types and tool calling. The output reserve is a quarter of the context, capped at 16,384 tokens.
+The path is relative to the server origin. Replace `unused` with your configured key if required. Quench returns OpenRouter-format metadata locally. Chat still goes to the same Quench server. Only general chat models appear in this list. Dust's fixed single-turn protocol and separate media, embedding and classification lanes stay out of the picker. Capabilities include supported input types, tool calling and the [thinking options](server-api.md#thinking-options), from which OpenCode builds each model's effort menu. It has no entry for the model's default. For a model that can turn thinking off, OpenCode asks for its short session titles with `none`. The output reserve is a quarter of the context, capped at 16,384 tokens.
 
 OpenCode checks for changes every ten minutes and when its configuration changes. To check each side, compare `curl -fsS http://127.0.0.1:8090/v1/opencode/models` with `opencode models | grep '^quench/'`. The first request after a new drop can take longer while Quench checks the files.
+
+What each tool finds out by itself:
+
+| Tool | Detects | You set |
+|---|---|---|
+| OpenCode | Models, context, images, tools and each model's efforts, with the `discovery` entry above | The provider entry. The default effort isn't shown |
+| [Codex](#codex) | Nothing about the model | Model, context, and the effort if you don't want the model's default |
+| [Claude Code](#claude-code) | Nothing. It has no way to learn a local model's efforts or context | Model and address |
+| Hermes, with a custom endpoint | Models and context. It has no way to learn efforts | Address, and `agent.reasoning_effort`. Without it, Hermes sends `medium` |
+| [Xcode](#xcode) | Models | Port |
+| Your own client | All of it, from [`quench.thinking`](server-api.md#thinking-options) and the rest of `/v1/models` | |
+
+Where a tool can't detect the efforts, any it sends still works: the server uses the nearest one the model has. Only turning thinking off is refused, and only by a [model that always thinks](server-api.md#thinking-options).
 
 ### Claude Code
 

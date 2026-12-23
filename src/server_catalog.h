@@ -3,6 +3,7 @@
 #define QUENCH_SERVER_CATALOG_H
 
 #include <limits.h>
+#include "chat_thinking.h"
 #include "server_plan.h"
 #include "vision_input.h"
 
@@ -11,6 +12,7 @@ typedef struct {
   qs_model_plan plan;
   qv_connector vision;
   qd_arch arch;
+  qc_thinking thinking;
   char dir[PATH_MAX];
   uint64_t stamp;
 } qs_entry;
@@ -28,5 +30,6 @@ int qs_catalog_find(qs_catalog *catalog, const char *id, qs_entry *out);
 int qs_checkpoint_current(const char *dir, uint64_t signature);
 
 // OpenRouter-compatible chat discovery for OpenCode.
-json_t *qs_opencode_model(const char *id, uint32_t capacity, uint32_t flags);
+json_t *qs_opencode_model(const char *id, uint32_t capacity, uint32_t flags,
+                          const qc_thinking *thinking);
 #endif

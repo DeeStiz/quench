@@ -5,10 +5,13 @@
 //   with "place_system": true, after qc_place_system as /v1/messages does
 //   {"messages": [...], "tools": [...], "template": {more variables}, "now": seconds}
 //     -> the same, rendered with the checkpoint's own chat template
+//   {"thinking": true}
+//     -> {"family": "gemma4", "kind": "switch", "reasoning": as the model lists report it}
 //   {"parse": [IDs], "tools": [...], "reasoning": bool}
 //     -> {"reasoning": "...", "content": "...", "tool_calls": [...]}
 #include "../src/chat.h"
 #include "../src/chat_template.h"
+#include "../src/chat_thinking.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -44,6 +47,11 @@ static json_t *prompt(int failed, const qt_ids *ids, const qc_buf *text, const c
 int main(int argc, char **argv) {
   if (argc != 2)
     return 2;
+  if (!strcmp(argv[1], "--families")) {
+    for (uint32_t i = 0; i < qd_family_count(); ++i)
+      puts(qd_family_at(i)->name);
+    return 0;
+  }
   char error[512];
   qt_tokenizer *t = qt_open(argv[1], error, sizeof error);
   if (!t) {
@@ -69,7 +77,19 @@ int main(int argc, char **argv) {
     if (json_is_true(json_object_get(r, "place_system")) &&
         qc_place_system(t, json_object_get(r, "messages")))
       return 1;
-    if (json_object_get(r, "parse")) {
+    if (json_object_get(r, "thinking")) {
+      // From the directory alone, as for a registered model that isn't open.
+      qc_thinking k, open;
+      if (qc_thinking_in(argv[1], (qd_arch)qt_format(t), &k, error, sizeof error) ||
+          qc_thinking_for(t, &open, error, sizeof error))
+        out = json_pack("{s:s}", "error", error);
+      else if (k.levels != open.levels || k.standard != open.standard)
+        out = json_pack("{s:s}", "error", "the open tokenizer has other options");
+      else
+        out = json_pack("{s:s,s:s,s:o?}", "family", qd_arch_name((qd_arch)qt_format(t)), "kind",
+                        qc_thinking_name(&k), "reasoning",
+                        qc_thinking_json(&k));
+    } else if (json_object_get(r, "parse")) {
       parsed p = {.calls = json_array()};
       qc_parser *q = qc_parser_new(t, tools, json_is_true(json_object_get(r, "reasoning")),
                                    (qc_sink){on_reasoning, on_content, on_call, &p});

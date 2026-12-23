@@ -945,16 +945,6 @@ static int no_chat(char *error, size_t size) {
                  "names no supported model family)");
 }
 
-int qc_effort_for(const qt_tokenizer *t, int enable_thinking,
-                  const char *effort, int *out, char *error, size_t size) {
-  const qc_chat_ops *ops = chat_ops_for(t);
-  // Qwen3.8 defaults to xhigh, unlike the Qwen3.5 and Dust templates.
-  if (ops && enable_thinking < 0 && !effort && (qt_quirks(t) & QD_TOK_QWEN38_TEMPLATE))
-    effort = "xhigh";
-  return ops ? ops->effort(enable_thinking, effort, out, error, size)
-             : no_chat(error, size);
-}
-
 uint32_t qc_stop_ids(const qt_tokenizer *t, uint32_t stops[3]) {
   const qc_chat_ops *ops = chat_ops_for(t);
   return ops ? ops->stop_ids(t, stops) : 0;

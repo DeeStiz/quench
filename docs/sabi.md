@@ -21,7 +21,7 @@ The converter uses 4-bit affine groups of 64 with BF16 scales and biases. It con
 
 Register the directory with a LoopRes-capable server using
 `--alt-model Sabi-Noema-1.5-MLX-4bit --capacity Sabi-Noema-1.5-MLX-4bit=65536`.
-Use the same ID for chat. The [Qwen3.5 text chat](server-api.md#qwen35-text-chat) defaults apply, including thinking off. This path does not implement the publisher's effort-specific system instructions, tools, images or speculative decoding.
+Use the same ID for chat. The [Qwen3.5 text chat](server-api.md#qwen35-text-chat) defaults for the Qwen3.8 template apply: the model thinks, with the effort `xhigh`, unless a request [says otherwise](server-api.md#thinking-options). This path does not implement tools, images or speculative decoding.
 
 The host test checks the manifest, negative cases, template IDs, dispatch parameters and planner. With [exclusive GPU approval and consumers paused](../AGENTS.md), run
 `quench-build gpu --consumers-paused -- make sabi-gpu-test`.

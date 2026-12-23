@@ -14,6 +14,7 @@ typedef struct {
   qc_template *template;
   uint32_t stops[3], stop_count;
   bool opens_thinking; // prompts end inside <think>
+  bool thinks, can_stop; // the model thinks; enable_thinking changes the prompt
 } decoder_chat;
 
 static void add_stop(decoder_chat *c, int64_t id, uint32_t vocab) {
@@ -58,16 +59,26 @@ static int render_with(const decoder_chat *c, const qt_tokenizer *t, const json_
 }
 
 // Renders a short question, which also shows that the template works at all.
+// A template that names </think> is one of a model that thinks: it writes the
+// tag, or removes the thoughts of earlier replies. <think> in the vocabulary
+// alone says nothing, since the plain Qwen3 releases have it too.
 static int probe(decoder_chat *c, const qt_tokenizer *t, char *error, size_t size) {
   json_t *messages = json_pack("[{s:s,s:s}]", "role", "user", "content", "Hi");
-  qt_ids ids = {0};
+  qt_ids ids = {0}, off = {0};
   int status = messages ? render_with(c, t, messages, NULL, true, true, &ids, NULL, error, size)
                         : qc_fail(error, size, "out of memory");
+  char refusal[256]; // a template may refuse to turn thinking off
+  bool plain = !status && !render_with(c, t, messages, NULL, false, true, &off, NULL, refusal,
+                                       sizeof refusal);
   uint32_t open = qc_special_id(t, "<think>"), close = qc_special_id(t, "</think>");
   for (size_t i = 0; !status && i < ids.count; ++i)
     if (ids.ids[i] == open || ids.ids[i] == close)
       c->opens_thinking = ids.ids[i] == open;
+  c->can_stop = plain && (ids.count != off.count ||
+                          (ids.count && memcmp(ids.ids, off.ids, ids.count * sizeof *ids.ids)));
+  c->thinks = c->can_stop || c->opens_thinking || qc_template_names(c->template, "</think>");
   qt_ids_free(&ids);
+  qt_ids_free(&off);
   json_decref(messages);
   return status;
 }
@@ -106,32 +117,6 @@ static int prepare(const qt_tokenizer *t, char *error, size_t size) {
   return chat_of(t, error, size) ? 0 : -1;
 }
 
-// The templates know thinking only as on or off.
-static int effort_of(int enable_thinking, const char *effort, int *out, char *error, size_t size) {
-  static const struct {
-    const char *name;
-    int value;
-  } levels[] = {{"none", QC_EFFORT_OFF},     {"off", QC_EFFORT_OFF},
-                {"minimal", QC_EFFORT_LOW},  {"low", QC_EFFORT_LOW},
-                {"medium", QC_EFFORT_MEDIUM}, {"high", QC_EFFORT_HIGH},
-                {"xhigh", QC_EFFORT_XHIGH}};
-  int level = -1;
-  for (size_t i = 0; effort && i < sizeof levels / sizeof *levels; ++i)
-    if (!strcmp(effort, levels[i].name))
-      level = levels[i].value;
-  if (effort && level < 0)
-    return qc_fail(error, size,
-                   "unsupported reasoning_effort value: '%s', expected one of xhigh, high, "
-                   "medium, low, off",
-                   effort);
-  if (effort && enable_thinking >= 0 && (enable_thinking != 0) != (level != QC_EFFORT_OFF))
-    return qc_fail(error, size,
-                   "conflicting thinking settings: enable_thinking=%s reasoning_effort=%s",
-                   enable_thinking ? "True" : "False", effort);
-  *out = effort ? level : enable_thinking ? QC_EFFORT_HIGH : QC_EFFORT_OFF;
-  return 0;
-}
-
 static uint32_t stop_ids(const qt_tokenizer *t, uint32_t stops[3]) {
   char why[256];
   const decoder_chat *c = chat_of(t, why, sizeof why);
@@ -154,6 +139,16 @@ int qc_decoder_opens_thinking(const qt_tokenizer *t) {
   char why[256];
   const decoder_chat *c = chat_of(t, why, sizeof why);
   return c && c->opens_thinking;
+}
+
+int qc_decoder_thinking(const qt_tokenizer *t, bool *thinks, bool *can_stop, char *error,
+                        size_t size) {
+  const decoder_chat *c = chat_of(t, error, size);
+  if (!c)
+    return -1;
+  *thinks = c->thinks;
+  *can_stop = c->can_stop;
+  return 0;
 }
 
 static void parser_init(qc_parser *p, const qt_tokenizer *t, int in_reasoning) {
@@ -289,7 +284,6 @@ static void llama_parser_finish(qc_parser *p) {
 const qc_chat_ops qc_llama_chat_ops = {
     .format = QD_ARCH_LLAMA,
     .prepare = prepare,
-    .effort = effort_of,
     .stop_ids = stop_ids,
     .reasoning_close_id = reasoning_close_id,
     .render = render,
@@ -302,7 +296,6 @@ const qc_chat_ops qc_llama_chat_ops = {
 const qc_chat_ops qc_qwen3_chat_ops = {
     .format = QD_ARCH_QWEN3,
     .prepare = prepare,
-    .effort = effort_of,
     .stop_ids = stop_ids,
     .reasoning_close_id = reasoning_close_id,
     .render = render,

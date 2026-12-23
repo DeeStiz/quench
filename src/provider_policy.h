@@ -40,7 +40,6 @@ typedef struct {
   uint8_t supports_early_mark;
   uint8_t preserves_thinking_by_default;
   uint8_t accepts_truncate_thinking;
-  uint8_t native_effort_names;
   uint8_t loop_guard_always;
   uint8_t loop_detect_cycles;
   uint8_t prefill_progress_sse;

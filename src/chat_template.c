@@ -26,6 +26,7 @@ struct qc_template {
   prompt_template usual;
   prompt_template for_tools; // empty unless requests with tools have their own
   json_t *tokens;            // bos_token and the other tokens a template can name
+  json_t *text;              // the usual template's source
 };
 
 static int join_path(char path[4096], const char *directory, const char *name, char *error,
@@ -127,6 +128,7 @@ qc_template *qc_template_open(const char *directory, char *error, size_t error_s
   if (p) {
     json_t *usual = json_object_get(found, "default"), *tools = json_object_get(found, "tool_use");
     p->tokens = named_tokens(config);
+    p->text = json_incref(usual);
     p->usual = parse(usual, error, error_size);
     if (tools)
       p->for_tools = parse(tools, error, error_size);
@@ -146,7 +148,12 @@ void qc_template_free(qc_template *p) {
   qj_free(p->usual.parsed);
   qj_free(p->for_tools.parsed);
   json_decref(p->tokens);
+  json_decref(p->text);
   free(p);
+}
+
+bool qc_template_names(const qc_template *p, const char *text) {
+  return strstr(json_string_value(p->text), text) != NULL;
 }
 
 // The API sends a call's arguments as JSON text, but most templates want the

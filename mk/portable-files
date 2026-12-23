@@ -203,6 +203,7 @@ tests/chat_form_test.c
 tests/chat_grammar_cli.c
 tests/chat_grammar_test.py
 tests/late_system_test.py
+tests/thinking_options_test.py
 tests/chat_guard_test.c
 tests/json_grammar_test.c
 tests/json_grammar_test.py
@@ -271,6 +272,8 @@ src/lfm3_draft.h
 src/plan_lfm3.c
 src/chat_decoder.c
 src/chat_late_system.c
+src/chat_thinking.c
+src/chat_thinking.h
 src/chat_lfm3.c
 tests/lfm3_config_test.c
 mk/lfm3.mk
@@ -413,6 +416,7 @@ mk/cli.mk
 tests/cli_test.py
 tests/options_doc_test.py
 docs/commands.md
+docs/server-api.md
 docs/server.md
 docs/fixed-token-generation.md
 docs/memory-planning.md
