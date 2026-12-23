@@ -95,7 +95,7 @@ class Test(Base):
             g, x if r is None else single[r], w.matrix(), o[0], o[1], K, H, s.rows, s.verify))
         want = self.f(x, ROWS, K) @ dense(d, w, H, K).T
         old = self.half(ROWS, H)
-        d.run(lambda g: L.q35_matrix_range(g, x, w.matrix(), old, K, H, ROWS, 0, 0, 0))
+        d.run(lambda g: L.q35_matrix_range(g, x, w.matrix(), old, K, H, ROWS, 0, H, 0))
         self.judge(tag, error(bf16_float(y), want), error(self.f(old, ROWS, H), want), 0.0025)
         exact = np.sum(bf16_float(y).astype(np.float64).reshape(ROWS, -1, 16) ** 2, 2)
         self.check(np.max(np.abs(squares / exact - 1)) < 1e-6, f"{tag}: squares")
@@ -112,8 +112,8 @@ class Test(Base):
         a, b = self.half(ROWS, FF), self.half(ROWS, FF)
 
         def old(g):
-            L.q35_matrix_range(g, old_in, gate.matrix(), a, H, FF, ROWS, 0, 0, 0)
-            L.q35_matrix_range(g, old_in, up.matrix(), b, H, FF, ROWS, 0, 0, 0)
+            L.q35_matrix_range(g, old_in, gate.matrix(), a, H, FF, ROWS, 0, FF, 0)
+            L.q35_matrix_range(g, old_in, up.matrix(), b, H, FF, ROWS, 0, FF, 0)
             self.emit(g, "gemma_geglu", [a, b], [ROWS * FF], ROWS * FF // 256, 1)
         d.run(old)
         self.judge(tag, error(bf16_float(y), want), error(self.f(a, ROWS, FF), want), 0.004)
