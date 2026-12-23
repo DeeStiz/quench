@@ -77,6 +77,7 @@ typedef struct {
 // arch_ext with ext_arch QD_ARCH_QWEN4, read while the engine opens.
 typedef struct {
   int bulk_copy; // with DFlash2 and copied drafts: long copied runs in prefill chunks
+  int nonauto, explain; // Optimization objective and diagnostics at open.
 } qd_qwen4_options;
 
 #define QD_ENGINE_SCRATCH_LIMIT (6ull << 30)

@@ -24,6 +24,7 @@ static qd_plan_options options_for(const qs_model *m, const qd_hardware *hw, uin
                            .dflash_dir = m->dflash_dir && *m->dflash_dir ? m->dflash_dir : NULL,
                            .no_dspark = m->no_dspark,
                            .prefill = m->prefill,
+                           .nonauto = m->nonauto, .metallib = m->metallib,
                            .hardware = hw};
 }
 

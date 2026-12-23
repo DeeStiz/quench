@@ -56,7 +56,7 @@ CHAT := $(addprefix $(OBJ)/,$(addsuffix .o,$(basename $(CHAT_SOURCES)))) $(TOKEN
 CHECKPOINT := $(OBJ)/src/checkpoint.o
 # build/quench check: the memory planner (pure C) and a hardware probe that
 # uses Metal on macOS and the OS elsewhere (docs/memory-planning.md).
-PLAN_SOURCES := src/check.c src/model_plan.c src/plan_qwen4.c src/plan_inkling2.c \
+PLAN_SOURCES := src/park_store.c src/check.c src/model_plan.c src/plan_qwen4.c src/plan_inkling2.c \
   src/plan_nemotron_h.c src/plan_qwen35.c src/plan_gemma4.c src/hardware_common.c \
   src/provider_policy.c src/model_family.c src/model_dirs.c \
   src/nemotron_h_config.c src/qwen35_config.c src/inkling2_config.c src/gemma4_config.c src/gemma4_step.c src/gemma4_table.c \

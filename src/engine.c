@@ -23,22 +23,7 @@
 #include <string.h>
 #include <time.h>
 
-// Whether wide verifications take the matrix units: from the first GPU family
-// they were measured on (src/hardware.h). QUENCH_QWEN4_VERIFY=rows keeps the
-// kernels that give every row a single row's bytes; =matrix asks for the
-// matrix units on any GPU.
-static int matrix_verify(const char *route) {
-  if (route && !strcmp(route, "rows"))
-    return 0;
-  if (route && !strcmp(route, "matrix"))
-    return 1;
-  qd_hardware hw;
-  qd_gpu_support support;
-  if (qd_hardware_probe(&hw))
-    return 0;
-  qd_hardware_support(&hw, &support);
-  return support.tuned != 0;
-}
+#include "optimization_runtime.h"
 
 static uint32_t copy_limit(const qd_engine_options *o) {
   return o->copy_limit ? o->copy_limit : QD_ENGINE_COPY_LIMIT;
@@ -180,12 +165,21 @@ static int setup(qd_engine *e, const char *directory, const char *metallib) {
       (disk && (!o->park_count || !o->park_bytes)))
     return fail(error, size,
                 "Qwen4 disk prefix reuse requires a directory, a disk budget and host parking");
+  const qd_qwen4_options *policy = o->ext_arch == QD_ARCH_QWEN4 ? o->arch_ext : NULL;
+  qd_hardware hw;
+  const qd_hardware *device = qd_hardware_probe(&hw) ? NULL : &hw;
+  qd_optimization choice = qd_resolve_optimization(
+      QD_ARCH_QWEN4, o, device, !policy || !policy->nonauto, directory, metallib);
+  const char *route = qd_verify_name(choice.selected);
+  if (policy && policy->explain)
+    fprintf(stderr, "quench: Qwen4, verifier %s (%s), depth %u, chunk %u, KV %s\n",
+            route, choice.reason, o->depth, o->chunk, o->kv_cache_q4 ? "nvfp4" : "bf16");
   uint8_t disk_key[32] = {0};
   if (disk && q4_park_disk_key(directory, o->dflash_dir, metallib,
                                o->kv_cache_q4, o->depth, o->batch_verify,
                                o->vocab_limit, o->masked_attention,
                                o->prime_parts, o->short_chunk, o->capacity,
-                               o->chunk, disk_key))
+                               o->chunk, route, disk_key))
     return fail(error, size, "cannot identify files for Qwen4 disk prefix reuse");
   qwen4_config *c = &e->config;
   if (qwen4_config_read(directory, c, error, size))
@@ -222,9 +216,8 @@ static int setup(qd_engine *e, const char *directory, const char *metallib) {
     const char *parts = getenv("QUENCH_PICKED_PARTS");
     qd_model_long_attention(e->model, parts ? (uint32_t)atoi(parts) : 32, 1);
     qd_model_fast_decode(e->model, 1);
-    const char *route = getenv("QUENCH_QWEN4_VERIFY");
     if (!qd_model_rows_mtp(e->model, route, o->depth, batch, o->kv_cache_q4))
-      qd_model_matrix_verify(e->model, matrix_verify(route));
+      qd_model_matrix_verify(e->model, choice.selected == QD_VERIFY_MATRIX);
     if (o->kv_cache_q4)
       qd_model_quant_kv(e->model, 1);
     if (batch)
@@ -283,7 +276,7 @@ static int setup(qd_engine *e, const char *directory, const char *metallib) {
     if (q4_park_disk_key(directory, o->dflash_dir, metallib, o->kv_cache_q4,
                          o->depth, o->batch_verify, o->vocab_limit,
                          o->masked_attention, o->prime_parts, o->short_chunk,
-                         o->capacity, o->chunk, check) ||
+                         o->capacity, o->chunk, route, check) ||
         memcmp(check, disk_key, sizeof check))
       return fail(error, size, "cannot establish a stable Qwen4 prefix cache");
     if (q4_park_disk_open(&e->park, o->prefix_dir, o->prefix_bytes, disk_key,

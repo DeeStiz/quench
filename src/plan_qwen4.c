@@ -343,7 +343,8 @@ static int builder_scratch(const qd_plan_source *s, const qd_plan_settings *o,
   }
   qd_model_long_attention(m, 32, 1);
   qd_model_fast_decode(m, 1);
-  qd_model_rows_mtp(m, getenv("QUENCH_QWEN4_VERIFY"), o->depth, batch, o->nvfp4);
+  if (!qd_model_rows_mtp(m, o->verifier, o->depth, batch, o->nvfp4))
+    qd_model_matrix_verify(m, o->verifier && !strcmp(o->verifier, "matrix"));
   if (o->nvfp4)
     qd_model_quant_kv(m, 1);
   if (batch)

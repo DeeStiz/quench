@@ -53,13 +53,13 @@ Seven chat renders gave the same IDs as the oQ4 tokenizer. A separate comparison
 
 ## Checking seven or eight tokens
 
-With drafts, one pass checks the pending token and up to seven drafted ones. On M5 and later, a pass over seven or eight tokens runs the projections, both hyper-connection projections and the shared expert's down projection on the GPU's matrix units ([`src/qwen4_tile.metal`](../src/qwen4_tile.metal)). It takes [less GPU time](experiments.md#december-22-2026-matrix-units-for-qwen4-from-seven-rows): 7 to 11% at eight tokens and 3 to 6% at seven.
+With drafts, one pass checks the pending token and up to seven drafted ones. On M5 and later, unless [row verification applies](#depth-two-mtp-verification), a pass over seven or eight tokens runs the projections, both hyper-connection projections and the shared expert's down projection on the GPU's matrix units ([`src/qwen4_tile.metal`](../src/qwen4_tile.metal)). It takes [less GPU time](experiments.md#december-22-2026-matrix-units-for-qwen4-from-seven-rows): 7 to 11% at eight tokens and 3 to 6% at seven.
 
 These kernels round differently from the ones that check fewer tokens, so at a near tie greedy text with drafts can differ from plain decoding. Set `QUENCH_QWEN4_VERIFY=rows` to give every token the bytes of plain decoding, or `=matrix` to use the matrix-unit kernels on an older chip.
 
-### Optional depth-two MTP verification
+### Depth-two MTP verification
 
-Set `QUENCH_QWEN4_VERIFY=rows-mtp` before launching the generator or
+The [qualified automatic configuration](optimization-policy.md#automatic-qwen4-selection) selects `rows-mtp`. You can also set `QUENCH_QWEN4_VERIFY=rows-mtp` before launching the generator or
 server to combine row verification, a corrected second draft and
 parallel routed expert down projections. This option requires fast
 decode with the embedded depth-two head, batched verification and BF16
@@ -70,7 +70,7 @@ continues to select row verification alone.
 The correction estimates the target residual for the second prediction.
 It skips the GPU sampling path. The target still checks every proposal.
 Changing the verification kernels can change greedy output relative to
-the M5 default and slow long copy runs. See the [paired measurements](experiments.md#qwen4-mtp-on-a-wider-workload-set).
+matrix verification and slow long copy runs. See the [paired measurements](experiments.md#qwen4-mtp-on-a-wider-workload-set).
 
 ## Checkpoint contract
 

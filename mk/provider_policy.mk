@@ -33,5 +33,5 @@ optimization-policy-test: build/optimization_policy_test
 
 portable-test: optimization-policy-test
 
-build/optimization_policy_test: $(OBJ)/tests/optimization_policy_test.o $(OBJ)/src/provider_policy.o $(OBJ)/src/model_family.o
+build/optimization_policy_test: $(OBJ)/tests/optimization_policy_test.o $(OBJ)/src/hardware_common.o $(OBJ)/src/park_store.o $(OBJ)/src/provider_policy.o $(OBJ)/src/model_family.o
 	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -o $@

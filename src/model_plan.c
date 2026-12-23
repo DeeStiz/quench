@@ -7,6 +7,7 @@
 #include "int8_prefill.h"
 #include "provider_policy.h"
 #include "tuning.h"
+#include "optimization_runtime.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -504,6 +505,13 @@ static int resolve(const qd_plan_context *c, const qd_plan_options *o, qd_plan_s
     s->depth = s->vocab_limit = s->copy_gram = 0;
     s->batch_verify = s->dspark = 0;
   }
+  qd_engine_options engine = {.depth = s->depth, .batch_verify = s->batch_verify,
+                              .vocab_limit = s->vocab_limit, .copy_gram = s->copy_gram,
+                              .prefill = o->prefill, .kv_cache_q4 = s->nvfp4,
+                              .dflash_dir = s->dflash_dir};
+  qd_optimization choice = qd_resolve_optimization(c->arch, &engine, o->hardware,
+                                                   !o->nonauto, c->directory, o->metallib);
+  s->verifier = qd_verify_name(choice.selected);
   // quench-server's default for tuned families with NVFP4 KV (tune_context).
   if (!o->capacity)
     s->capacity = qd_plan_default_capacity(c->arch, c->directory, s->dflash_dir, s->nvfp4,

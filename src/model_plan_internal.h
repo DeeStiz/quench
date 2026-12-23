@@ -32,6 +32,7 @@ typedef struct {
 typedef struct {
   uint32_t capacity, chunk, depth, vocab_limit, copy_gram;
   int nvfp4, batch_verify, dspark;
+  const char *verifier; // resolved Qwen4 route, shared with the engine
   int int8_prefill; // prompt batches multiply 8-bit inputs (src/int8_prefill.h)
   const char *dflash_dir;
   uint32_t prompt, tokens; // one request (tokens at least 1), or prompt 0

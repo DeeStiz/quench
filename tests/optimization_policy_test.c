@@ -1,14 +1,16 @@
-// Executable design example for docs/optimization-policy.md. No engine opens,
-// device probes, environment changes or profile reads. Inputs represent the
-// final options after resolving any optional head and applying tuning.
-#include "../src/hardware.h"
-#include "../src/int8_prefill.h"
-#include "../src/provider_policy.h"
-#include "../src/tuning.h"
+#include "../src/optimization_runtime.h"
+#include "../src/optimization_apply.h"
 
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+
+// Stand in for device calibration. Every open must clear the previous plan.
+tune_plan qd_plan;
+void tune_apply(tune_options options, const char *model, const char *library,
+                qd_engine_options *engine) {
+  assert(!qd_plan.active && options.disabled && !model && !library && engine);
+}
 
 typedef struct {
   qd_arch arch;
@@ -16,105 +18,94 @@ typedef struct {
   qd_hardware hw;
   tune_options tune;
   const char *override;
-  // The caller checks full model, library, build and request compatibility.
-  // A checkpoint name or a timing improvement alone is insufficient.
-  int qualified, sampled, constrained, has_head;
+  int qualified;
 } input;
 
-typedef enum { FAMILY, ROWS, MATRIX, ROWS_MTP, INVALID } route;
-typedef struct {
-  route selected;
-  const char *reason;
-} decision;
-
-static decision preview(const input *in) {
-  const qd_provider_policy *family = qd_provider_policy_for_arch(in->arch);
-  const qd_engine_options *e = &in->engine;
-  const qd_hardware *h = &in->hw;
-  if (family->arch != QD_ARCH_QWEN4)
-    return (decision){FAMILY, "adapter defaults"};
-  int compatible = in->has_head && !e->dflash_dir && !e->masked_attention &&
-                   !e->kv_cache_q4 && e->batch_verify && e->depth == 2;
-  if (in->override) {
-    if (!strcmp(in->override, "rows"))
-      return (decision){ROWS, "explicit row verification"};
-    if (!strcmp(in->override, "matrix"))
-      return (decision){MATRIX, "explicit matrix verification"};
-    if (!strcmp(in->override, "rows-mtp"))
-      return compatible ? (decision){ROWS_MTP, "explicit corrected draft"}
-                        : (decision){FAMILY, "incompatible override"};
-    return (decision){INVALID, "unknown verifier"};
-  }
-  if (!compatible || in->sampled || in->constrained ||
-      e->vocab_limit != 32768 || e->copy_gram != 8 ||
-      e->prefill != QD_PREFILL_BF16)
-    return (decision){FAMILY, "unqualified request"};
-  if (!h->measured || h->simulated || strcmp(h->gpu, "Apple M5 Max") ||
-      h->apple_family != 10 || h->memory != (48ull << 30) ||
-      h->os_major != 27 || h->os_minor != 3 || h->metal4 != QD_HW_YES)
-    return (decision){FAMILY, "unqualified device"};
-  if (!in->qualified || in->tune.policy != AUTO)
-    return (decision){FAMILY, "no matching qualification"};
-  return (decision){ROWS_MTP, "qualified balanced default"};
+static qd_optimization resolve(const input *in) {
+  return qd_select_optimization(in->arch, &in->engine, &in->hw,
+                                in->tune.policy == AUTO, in->qualified, in->override);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
   input x = {.arch = QD_ARCH_QWEN4,
              .engine = {.depth = 2, .batch_verify = 1, .copy_gram = 8,
                         .vocab_limit = 32768, .prefill = QD_PREFILL_BF16},
-             .hw = {.gpu = "Apple M5 Max", .apple_family = 10, .measured = 1,
+             .hw = {.gpu = "Apple M5 Max", .apple_family = 10, .measured = 1, .unified = 1,
                     .memory = 48ull << 30, .os_major = 27, .os_minor = 3,
                     .metal4 = QD_HW_YES},
-             .qualified = 1, .has_head = 1};
+             .qualified = 1};
+  // Optional local smoke check reads only the two metadata files.
+  if (argc == 3) {
+    assert(qd_resolve_optimization(x.arch, &x.engine, &x.hw, 1, argv[1], argv[2]).selected ==
+           QD_VERIFY_ROWS_MTP);
+    assert(qd_resolve_optimization(x.arch, &x.engine, &x.hw, 1, argv[1], argv[0]).selected ==
+           QD_VERIFY_MATRIX);
+    puts("checkpoint metadata and library checks passed");
+  }
   for (int i = QD_ARCH_UNKNOWN; i < QD_ARCH_COUNT; ++i) {
     input candidate = x;
     candidate.arch = (qd_arch)i;
     assert(qd_provider_policy_for_arch(candidate.arch)->arch == candidate.arch);
-    decision d = preview(&candidate);
-    assert(d.selected == (i == QD_ARCH_QWEN4 ? ROWS_MTP : FAMILY));
+    qd_plan.active = 1;
+    qd_qwen4_options old = {.bulk_copy = 1}, applied = {0};
+    qd_engine_options opened = {.chunk = 127, .capacity = 4096, .kv_cache_q4 = 1,
+                                .ext_arch = QD_ARCH_QWEN4, .arch_ext = &old};
+    qd_apply_optimization(candidate.arch, (tune_options){.disabled = 1, .policy = MEMORY},
+                          NULL, NULL, &opened, &applied);
+    assert(!qd_plan.active && opened.chunk == 127 && opened.capacity == 4096 && opened.kv_cache_q4);
+    if (i == QD_ARCH_QWEN4)
+      assert(opened.arch_ext == &applied && applied.bulk_copy && applied.nonauto);
+    else
+      assert(opened.arch_ext == &old);
+    qd_optimization d = resolve(&candidate);
+    assert(d.selected == (i == QD_ARCH_QWEN4 ? QD_VERIFY_ROWS_MTP : QD_VERIFY_FAMILY));
     assert(d.reason && d.reason[0]);
     if (i != QD_ARCH_QWEN4) {
       candidate.override = "rows-mtp";
-      assert(preview(&candidate).selected == FAMILY);
+      assert(resolve(&candidate).selected == QD_VERIFY_FAMILY);
     }
   }
 #define EXPECT(field, value, expected) do { \
     input test = x;                         \
     test.field = (value);                   \
-    assert(preview(&test).selected == (expected)); \
+    assert(resolve(&test).selected == (expected)); \
   } while (0)
-  EXPECT(qualified, 0, FAMILY);
-  EXPECT(sampled, 1, FAMILY);
-  EXPECT(constrained, 1, FAMILY);
-  EXPECT(has_head, 0, FAMILY);
-  EXPECT(engine.dflash_dir, "draft", FAMILY);
-  EXPECT(engine.depth, 3, FAMILY);
-  EXPECT(engine.batch_verify, 0, FAMILY);
-  EXPECT(engine.copy_gram, 0, FAMILY);
-  EXPECT(engine.vocab_limit, 16384, FAMILY);
-  EXPECT(engine.kv_cache_q4, 1, FAMILY);
-  EXPECT(engine.masked_attention, 1, FAMILY);
-  EXPECT(engine.prefill, QD_PREFILL_INT8, FAMILY);
-  EXPECT(hw.simulated, 1, FAMILY);
-  EXPECT(hw.measured, 0, FAMILY);
-  EXPECT(hw.apple_family, 11, FAMILY);
-  EXPECT(hw.os_minor, 2, FAMILY);
-  EXPECT(hw.memory, 32ull << 30, FAMILY);
-  EXPECT(hw.metal4, QD_HW_UNKNOWN, FAMILY);
-  EXPECT(tune.policy, MEMORY, FAMILY);
-  EXPECT(tune.policy, LATENCY, FAMILY);
-  EXPECT(tune.policy, THROUGHPUT, FAMILY);
+  assert(!qd_optimization_qualified(NULL, NULL));
+  assert(!qd_optimization_qualified(".", "missing-library"));
+  EXPECT(engine.depth, 0, QD_VERIFY_MATRIX);
+  EXPECT(engine.copy_limit, 1, QD_VERIFY_MATRIX);
+  EXPECT(engine.prefill, QD_PREFILL_DEFAULT, QD_VERIFY_ROWS_MTP);
+  EXPECT(hw.unified, 0, QD_VERIFY_ROWS_ONLY);
+  EXPECT(hw.apple_family, 9, QD_VERIFY_ROWS_ONLY);
+  EXPECT(qualified, 0, QD_VERIFY_MATRIX);
+  EXPECT(engine.dflash_dir, "draft", QD_VERIFY_MATRIX);
+  EXPECT(engine.depth, 3, QD_VERIFY_MATRIX);
+  EXPECT(engine.batch_verify, 0, QD_VERIFY_MATRIX);
+  EXPECT(engine.copy_gram, 0, QD_VERIFY_MATRIX);
+  EXPECT(engine.vocab_limit, 16384, QD_VERIFY_MATRIX);
+  EXPECT(engine.kv_cache_q4, 1, QD_VERIFY_MATRIX);
+  EXPECT(engine.masked_attention, 1, QD_VERIFY_ROWS_ONLY);
+  EXPECT(engine.prefill, QD_PREFILL_INT8, QD_VERIFY_MATRIX);
+  EXPECT(hw.simulated, 1, QD_VERIFY_MATRIX);
+  EXPECT(hw.measured, 0, QD_VERIFY_MATRIX);
+  EXPECT(hw.apple_family, 11, QD_VERIFY_MATRIX);
+  EXPECT(hw.os_minor, 2, QD_VERIFY_MATRIX);
+  EXPECT(hw.memory, 32ull << 30, QD_VERIFY_MATRIX);
+  EXPECT(hw.metal4, QD_HW_UNKNOWN, QD_VERIFY_MATRIX);
+  EXPECT(tune.policy, MEMORY, QD_VERIFY_MATRIX);
+  EXPECT(tune.policy, LATENCY, QD_VERIFY_MATRIX);
+  EXPECT(tune.policy, THROUGHPUT, QD_VERIFY_MATRIX);
   // Disabling calibration still permits built-in defaults.
-  EXPECT(tune.disabled, 1, ROWS_MTP);
-  EXPECT(override, "matrix", MATRIX);
-  EXPECT(override, "rows", ROWS);
-  EXPECT(override, "typo", INVALID);
+  EXPECT(tune.disabled, 1, QD_VERIFY_ROWS_MTP);
+  EXPECT(override, "matrix", QD_VERIFY_MATRIX);
+  EXPECT(override, "rows", QD_VERIFY_ROWS_ONLY);
+  EXPECT(override, "typo", QD_VERIFY_MATRIX);
   x.qualified = 0;
-  EXPECT(override, "rows-mtp", ROWS_MTP);
+  EXPECT(override, "rows-mtp", QD_VERIFY_ROWS_MTP);
   x.override = "rows-mtp";
-  EXPECT(engine.depth, 1, FAMILY);
+  EXPECT(engine.depth, 1, QD_VERIFY_MATRIX);
 #undef EXPECT
-  printf("policy preview: %d families, unknown fallback and override checks passed\n",
+  printf("runtime policy: %d families, unknown fallback and override checks passed\n",
          QD_ARCH_COUNT - 1);
   return 0;
 }
