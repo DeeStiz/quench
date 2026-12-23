@@ -162,7 +162,7 @@ int q4_park_disk_key(const char *model_dir, const char *dflash_dir,
                      int batch_verify, uint32_t vocab_limit,
                      int masked_attention, int prime_parts,
                      uint32_t short_chunk, uint32_t capacity, uint32_t chunk,
-                     uint8_t key[32]);
+                     const char *verifier, uint8_t key[32]);
 int q4_park_disk_open(qwen4_park_state *e, const char *root, uint64_t budget,
                       const uint8_t key[32], char *err, size_t err_size);
 void q4_park_disk_close(qwen4_park_state *e);

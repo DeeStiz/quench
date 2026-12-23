@@ -31,6 +31,8 @@ Run quench tune --refresh to measure again.
 
 ## Controls
 
+The [automatic policy](optimization-policy.md#automatic-qwen4-selection) applies at model open even with `--no-autotune`. Use `--explain` to see the Qwen4 verifier and its selection reason or the other adapter’s defaults. Changing the verifier override or policy version separates saved model profiles. Device kernel calibration remains reusable.
+
 Both executables accept `--explain` to print the applied configuration on stderr. Generator JSON stays on stdout. `--no-autotune` skips calibration and profile use. Explicit `--chunk`, generator `--mtp`, `--dflash-max-rows` and server `--park-gib` take precedence for their respective settings. The tuner preserves explicit context capacity, precision, model selection, sampling options and copy settings.
 
 | Option | Prefill trial objective |

@@ -25,6 +25,8 @@ typedef struct {
   int kv_nvfp4;           // the resolved KV format
   int prefill;            // qd_prefill (--prefill)
   int no_dspark;
+  int nonauto;
+  const char *metallib;
   int no_tune;            // --no-autotune or --optimize memory
 } qs_model;
 

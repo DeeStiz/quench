@@ -46,6 +46,7 @@
 #include "park_shed.h"
 #include "turn_state.h"
 #include "tuning.h"
+#include "optimization_apply.h"
 #include "version.h"
 
 #include <arpa/inet.h>
@@ -352,6 +353,7 @@ static qs_model plan_request(const config *cfg, uint32_t i) {
                     .kv_nvfp4 = m->cache.kv_cache_q4,
                     .prefill = m->cache.prefill,
                     .no_dspark = cfg->no_dspark,
+                    .nonauto = cfg->tune.policy != AUTO, .metallib = cfg->metallib,
                     .no_tune = cfg->tune.disabled || cfg->tune.policy == MEMORY};
 }
 
@@ -640,13 +642,12 @@ static int reopen(server *s) {
     o.ext_arch = QD_ARCH_QWEN4;
     o.arch_ext = &bulk;
   }
-  qd_plan = (tune_plan){0};
-  if (pol->supports_tuning) {
-    if (s->cfg->chunk) o.chunk = s->cfg->chunk;
-    tune_options tune = s->cfg->tune;
-    tune.park_set = m->cache.park_set;
-    tune_apply(tune, m->dir, s->cfg->metallib, &o);
-  }
+  if (pol->supports_tuning && s->cfg->chunk)
+    o.chunk = s->cfg->chunk;
+  tune_options tune = s->cfg->tune;
+  tune.park_set = m->cache.park_set;
+  qd_qwen4_options policy = {0};
+  qd_apply_optimization(m->arch, tune, m->dir, s->cfg->metallib, &o, &policy);
   s->engine = qd_engine_open(m->dir, s->cfg->metallib, &o, error, sizeof error);
   s->report_setup = s->engine != NULL;
   update_llm_meta(s);
@@ -2503,6 +2504,7 @@ int main(int argc, char **argv) {
     for (uint32_t i = 0; i < cfg.model_count; ++i)
       dirs[i] = cfg.models[i].dir;
     qs_model defaults = {.chunk = cfg.chunk, .no_dspark = cfg.no_dspark,
+                         .nonauto = cfg.tune.policy != AUTO, .metallib = cfg.metallib,
                          .no_tune = cfg.tune.disabled || cfg.tune.policy == MEMORY};
     s.catalog = qs_catalog_open(models_dir, all_names, name_count, dirs,
                                 cfg.model_count, defaults, hardware_known ? &s.hardware : NULL);

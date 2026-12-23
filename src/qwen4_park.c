@@ -659,14 +659,14 @@ int q4_park_disk_key(const char *model_dir, const char *dflash_dir,
                      int batch_verify, uint32_t vocab_limit,
                      int masked_attention, int prime_parts,
                      uint32_t short_chunk, uint32_t capacity, uint32_t chunk,
-                     uint8_t key[32]) {
+                     const char *verifier, uint8_t key[32]) {
   int use_df = dflash_dir && dflash_dir[0];
   char fmt[128];
-  snprintf(fmt, sizeof fmt, "%s-%s-d%u-b%d-v%u-m%d-p%d-sc%u",
+  snprintf(fmt, sizeof fmt, "%s-%s-d%u-b%d-v%u-m%d-p%d-sc%u-%s",
            kv_cache_q4 ? "nvfp4" : "bf16",
            use_df ? "df" : (depth ? "mtp" : "plain"), depth,
            batch_verify != 0, vocab_limit, masked_attention != 0,
-           prime_parts != 0, short_chunk);
+           prime_parts != 0, short_chunk, verifier);
   return qp_model_namespace_hash("qwen4", fmt, 1, model_dir,
                                  use_df ? dflash_dir : NULL, library_path,
                                  capacity, chunk, key);

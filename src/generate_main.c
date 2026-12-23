@@ -26,6 +26,7 @@
 #include "provider_policy.h"
 #include "stage_device.h"
 #include "tuning.h"
+#include "optimization_apply.h"
 #include "version.h"
 
 #include <jansson.h>
@@ -266,8 +267,9 @@ int main(int argc, char **argv) {
       o.kv_cache_q4 = tune_default_nvfp4();
     if (o.masked_attention)
       o.kv_cache_q4 = 0;
-    tune_apply(tune, model, metallib, &o);
   }
+  qd_qwen4_options policy = {0};
+  qd_apply_optimization(arch, tune, model, metallib, &o, &policy);
   if (count <= 4096 && o.short_chunk && o.short_chunk < o.chunk)
     o.chunk = o.short_chunk;
   // A chunk longer than the prompt prefills the same single chunk; size the

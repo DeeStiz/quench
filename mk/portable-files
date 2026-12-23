@@ -17,6 +17,10 @@ tests/logit_sampler_test.c
 tests/logit_sampler_bench.c
 src/stage_session.h
 src/tuning.h
+src/optimization_apply.h
+src/optimization_identity.h
+src/optimization_policy.h
+src/optimization_runtime.h
 src/provider_policy.c
 src/provider_policy.h
 src/check.c

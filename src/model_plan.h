@@ -39,6 +39,8 @@ typedef struct {
   // then tokens output IDs (0 for 1). With prompt 0, scratch is for whole
   // chunks and every decode step up to capacity (docs/memory-planning.md).
   uint32_t prompt, tokens;
+  int nonauto; // retain hardware verification when optimizing a specific objective
+  const char *metallib; // NULL selects the library beside the executable
   qd_plan_requant requant;
 } qd_plan_options;
 

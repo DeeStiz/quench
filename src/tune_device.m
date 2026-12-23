@@ -226,8 +226,18 @@ static NSString *sibling(NSString *file);
 static NSDictionary *modelTune(NSString *model, NSString *key, BOOL deep,
                                NSString *draft, BOOL nvfp4);
 
+// Version model probes separately from the device-only kernel measurements.
+// Bump when an automatic verifier change can alter timings or token IDs.
+static const unsigned kModelPolicyVersion = 1;
+
 static NSString *modelKey(NSString *key, BOOL nvfp4) {
-  return [key stringByAppendingString:nvfp4 ? @"-nvfp4" : @"-bf16"];
+  if (!key)
+    return nil;
+  const char *route = getenv("QUENCH_QWEN4_VERIFY");
+  return [NSString stringWithFormat:@"%@-%@-policy%u-%s-%@",
+                                   key, nvfp4 ? @"nvfp4" : @"bf16",
+                                   kModelPolicyVersion, route ? "explicit" : "auto",
+                                   route ? (@(route) ?: @"invalid") : @""];
 }
 
 static BOOL qualified(NSDictionary *plan, NSString *trial, NSString *choice,
@@ -276,7 +286,12 @@ void tune_apply(tune_options options, const char *model, const char *library,
       modelPlan = modelTune(@(model), key, NO, nil, nvfp4);
     }
     if ([modelPlan[@"key"] isEqual:key] && !options.depth_set) {
-      if (engine->depth && qualified(modelPlan, @"mtp_trials", @"mtp", 1, 3))
+      // Deep probes use the automatic objective and inherit explicit
+      // verification. A rows-mtp override needs depth two to stay effective.
+      const char *route = getenv("QUENCH_QWEN4_VERIFY");
+      if (engine->depth && (options.policy == AUTO || route) &&
+          (!route || strcmp(route, "rows-mtp")) &&
+          qualified(modelPlan, @"mtp_trials", @"mtp", 1, 3))
         engine->depth = [modelPlan[@"mtp"] intValue];
       if (engine->dflash_dir && !engine->dflash_max_rows &&
           qualified(modelPlan, @"dflash_trials", @"cap", 3, 8) &&
@@ -335,7 +350,8 @@ static NSDictionary *probe(NSString *model, int chunk, NSArray *ids, int tokens,
   NSTask *task = [NSTask new];
   task.executableURL = [NSURL fileURLWithPath:sibling(@"quench-generate")];
   NSMutableArray *args = [@[
-    model, @"--chunk", @(chunk).stringValue, @"--tokens", @(tokens).stringValue
+    model, @"--optimize", @"auto", @"--chunk", @(chunk).stringValue,
+    @"--tokens", @(tokens).stringValue
   ] mutableCopy];
   [args addObjectsFromArray:mode];
   [args addObjectsFromArray:@[ @"--kv-cache", nvfp4 ? @"nvfp4" : @"bf16" ]];
