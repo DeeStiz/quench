@@ -57,6 +57,7 @@ This is the only list of open work. When an item ships or is dropped, delete it 
 - **Schemas in the prompt.** Decide whether the server should show the model the `response_format` schema. Replies were [right 8 of 8 times with it and never without](experiments.md#december-22-2026-replies-held-to-a-json-schema-or-a-tool-call), but a client that sends it already would send it twice.
 - **DSpark under a schema.** Run `tests/constraint_gpu.py` on an Inkling-2 checkpoint with its DSpark draft.
 - **Import from the Hub.** Inspect a checkpoint before downloading it, quote its disk and memory cost, and convert weights that can't be used as they are ([plan](runtime.md#import-and-planning-goals)).
+- **Second client's conversation under `--preempt`.** Park a finished conversation before a paused reply resumes. Today the next request [reads its whole prompt again](experiments.md#december-22-2026-two-clients-with-and-without---preempt). Then measure again whether `--preempt` should be the default.
 - **Server privacy.** Keep a video request's prompt out of the process list and its pictures out of `/tmp` ([what the server exposes](../SECURITY.md#what-the-server-exposes)).
 
 ### Speed

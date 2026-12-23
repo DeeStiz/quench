@@ -833,6 +833,36 @@ Only the edit compares the same text, and its ranges overlap. The test request's
 - **Without `--bulk-copy`,** Quench edited the file at 250 tokens/s.
 - **This checkpoint is slower than oQ4 on Quench.** Passes took 14.5 to 18 ms with oQ4 in the [test above](#december-22-2026-coding-requests-on-qwen4-and-muse-glimmer), on other replies. One known difference: the fused small-batch kernels need an 8-bit shared expert, so this file takes the [grouped path](qwen4.md#what-changes-at-load-time). How much that costs was not measured.
 
+## December 22, 2026: two clients with and without --preempt
+
+Does [`--preempt`](server.md#pausing-a-running-generation) help enough to be the default? One client asked for 900 tokens on a 20,199-token OpenCode prompt that was already in memory. 1.5 s later a second client sent two Xcode requests, one after the other, for 150 tokens each. The model was `Qwen4-35B-A3B-abliterated-oQ4-mtp` with its r12 DFlash2 draft on the 48 GiB M5 Max with macOS 27.3. Fresh servers ran in the order off, on, on, off, each greedy and at temperature 0.6. The table has the medians of four runs.
+
+| | Off | On |
+| --- | ---: | ---: |
+| Second client, first token | 3.63 s | 0.36 s |
+| Second client, first reply complete | 4.64 s | 2.54 s |
+| Second client, first token of its next request | 0.10 s | 1.01 s |
+| Second client, both replies | 5.6 s | 5.7 s |
+| First client, whole reply | 4.9 s | 8.2 s |
+| Highest memory use, greedy | 5.7 GiB | 8.8 GiB |
+
+- **Paused replies are the same.** The first client's text matched its uninterrupted run in all four paused replies.
+- **The second client loses its conversation.** Its next request reused 952 or 1,354 tokens without `--preempt` and none with it. The log shows that its finished conversation isn't kept when the paused reply resumes. Reading the whole prompt again also changed the text of that second reply.
+
+**Decision: off by default.** The rule was identical output and a clear gain. The second client's follow-up differs, and only its first reply comes sooner. Real use has shown no need either: in the live server's log up to December 22, all 26 requests that waited were behind the same client, which `--preempt` never interrupts.
+
+## December 22, 2026: the prompt cache on disk
+
+What does [`--park-dir`](server.md#keep-the-prompt-cache-across-restarts) save after a restart? The same OpenCode prompt, model and Mac as above, 48 tokens, greedy, with a fresh server for each request.
+
+| Server | First token | Tokens reused |
+| --- | --- | ---: |
+| No directory | 3.62 and 3.81 s | 0 |
+| Empty directory | 3.78, 4.39 and 4.55 s | 0 |
+| Restarted with the saved prompt | 1.60, 1.62 and 1.70 s | 12,288 |
+
+All eight replies were the same. The saved part took 319 MiB on disk. Its limit of 12,288 tokens leaves 7,911 to read. The operating system still held the file in memory, so a restart of the Mac would make the first read slower.
+
 ## December 22, 2026: replies held to a JSON schema or a tool call
 
 [Structured replies](server-api.md#structured-replies) check each token the model picks and choose again only when the request's form rules it out. Measured on the 48 GiB M5 Max with macOS 27.3. `tests/constraint_gpu.py` checks the engines, and the rest went through `quench-server` with `Qwen4-35B-A3B-abliterated-oQ4-mtp` and its r12 DFlash2 draft.
@@ -846,7 +876,7 @@ Only the edit compares the same text, and its ranges overlap. The test request's
 | Cities, greedy | 380 | 154.2 | 155.3 | +0.7% |
 | Cities, temperature 0.6 | 336 | 143.7 | 144.6 | +0.6% |
 
-**Correctness.** A made-up rule that depends on the earlier tokens was never broken in 160 tokens, greedy or seeded, with or without drafts, or across a pause. A rule that refuses nothing changed no reply. This ran on Qwen4 with DFlash2 and with MTP, Inkling-2 Mini with copied drafts, Qwen3.5 0.8B with copied drafts and LFM3-VL 2B with DFlash2. For the comparison with plain decoding, Qwen4 and Qwen3.5 used the kernels that give every row a single row's bytes. LFM3 has none, and its drafted replies left the plain ones at two near ties, 0.0625 and 0.0000 apart. Inkling-2's DSpark draft was not tested, and Gemma 4, Nemotron-H, NemoChonk and Muse Glimmer were tested only without their weights.
+**Correctness.** A made-up rule that depends on the earlier tokens was never broken in 160 tokens, greedy or seeded, with or without drafts, or across a pause. A rule that refuses nothing changed no reply. This ran on Qwen4 with DFlash2 and with MTP, Inkling-2 Mini with copied drafts, Qwen3.5 0.8B with copied drafts and LFM3-VL 2B with DFlash2. For the comparison with plain decoding, Qwen4 and Qwen3.5 used the kernels that give every row a single row's bytes. LFM3 has none, and its drafted replies left the plain ones at two near ties, 0.0625 and 0.0000 apart. Inkling-2's DSpark draft was not tested, and Gemma 4, Nemotron-H, NemoChonk and Muse Glimmer were tested only without their weights. The shared decoder passed the same test on December 23 with copied drafts, on `Qwen3-0.6B-4bit` and `Llama-3.2-1B-Instruct-4bit`.
 
 **The model has to see the schema.** The test gave a German sentence, and only the schema's descriptions said what to extract.
 

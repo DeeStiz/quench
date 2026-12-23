@@ -45,6 +45,35 @@ Evidence for each speed idea we have looked at: open, shipped or closed. [Next](
 | O7 | Qwen3.5 decode kernels. **Done:** [experiment](experiments.md#december-22-2026-qwen35-decode-kernels) | Decode steps read each key/value head once for all its query heads, and run the small operations inside the projections. On a 4,096-ID prompt the 4B went from 130.4 to 174.7 tokens/s and the 27B from 25.5 to 33.8, against 157.2 and 31.6 for mlx-lm. At 16,384 keys the 4B's GPU step went from 11.79 to 6.07 ms. | Taken. What is left is mostly the products themselves. | On by default on every GPU, held to the row kernels by an accuracy check. |
 | O8 | Gemma 4 12B plain decode | It ran at 38.8 tokens/s against 48.8 for mlx-lm ([seven models](experiments.md#december-22-2026-seven-models-on-one-4096-token-prompt)). Its 22.3 ms step spends 3.4 ms in 241 `gemma_norm` calls and 1.0 ms in 96 `gemma_residual` calls. | Up to about 4 ms per step from running norms and residual adds beside the projections, as `O7` does. Fusing the same kind of steps took LFM3 from 4.23 to 3.87 ms. | The `q35_step_` products take its width of 3,840 as they are. It also needs a GELU gate, a projection that leaves sums of squares for the norm after it, and one kernel for that norm, the residual and the next norm. Hold it to the current kernels on accuracy. |
 
+## Several requests in one batch
+
+A design, not built. Today requests take turns on the engine ([request queue](server.md#request-queue)). Verification already runs several rows of one conversation through the model together. A batch would fill those rows from several conversations.
+
+**Expected gain for Qwen4: at most a quarter to a third more tokens in total, and slower replies for each client.**
+
+| Conversations | Rows each | Block | All replies together | Each reply |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 4 | 13.6 ms | 184 tokens/s | 184 tokens/s |
+| 2 | 3 | 18.7 ms | 232 (+26%) | 116 |
+| 3 | 2 | 20.9 ms | 242 (+32%) | 81 |
+| 4 | 2 | 26.8 ms | 252 (+37%) | 63 |
+
+These are estimates, not measurements. They use the recorded [block time for each row count](experiments.md#december-21-2026-qwen4-hyper-connection-kernels-and-draft-width), 2.26 ms for each further draft (`Q5`), and a 69% chance that each drafted token is accepted, which gives 3.06 tokens for a block of eight rows where 2.99 were measured. They assume that rows from different conversations cost no more than rows from one. That is optimistic, because each conversation has its own keys, sparse index and per-layer embedding reads.
+
+**What it would not help.** Reading prompts, which already fills the GPU. In the live server's log up to December 22, 26 of 2,694 requests had to wait, for a median of 54 s. All 26 waited behind a request from the same client, usually while a slower model read a prompt of 14,000 to 45,000 tokens.
+
+**What it needs.**
+
+1. *State per conversation.* KV, rolling state and draft state in slots. For Qwen4 at 131,072 positions each slot takes 3.3 GiB, so two or three fit beside the model on a 48 GiB Mac.
+2. *Rows that name their slot.* Every kernel that reads a position or a cache takes one offset for the whole block today. It would need an offset for each row, and attention a different key range for each row.
+3. *Rollback for each slot.* Conversations accept different numbers of drafted tokens, so each one moves forward by its own amount.
+4. *A scheduler.* It joins and removes conversations between blocks, runs prompt chunks in between, and divides up to eight rows by how sure each draft is.
+5. *Stable output.* A row's result can depend on the batch size. The same seed could then give different replies depending on who else is using the server, unless the kernels give equal bits at every row count.
+
+**First test.** Before any of this, time one verification block with rows from two conversations against the same number from one. Stop if it costs over 15% more, which would leave less than a 10% gain for two clients.
+
+**Recommendation.** Leave it unbuilt while one person uses the server.
+
 ## Suggested order
 
 [Next](current-status.md#next) is the one list of open work. It also has the leads too small for a row here.
