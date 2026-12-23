@@ -52,7 +52,6 @@ The other rows are from [#68](https://github.com/DeeStiz/quench/pull/68) and [#7
 ### Changed
 
 - **Qwen3.5 4B and Ornith-1.5 think by default**, as their own templates do. Send `reasoning_effort: "none"` for the quick replies they gave before. ([#79](https://github.com/DeeStiz/quench/pull/79))
-- `reasoning_effort: "none"` on DeepSeek-R1-0528-Qwen3, which always thinks, returns error 400. ([#76](https://github.com/DeeStiz/quench/pull/76))
 - The server now follows `strict` on a function and `parallel_tool_calls: false`, and on `/v1/messages` also `output_config.format` and `disable_parallel_tool_use`. 0.2.0 ignored them. A schema it cannot enforce returns error 400. ([#62](https://github.com/DeeStiz/quench/pull/62))
 - A `--capacity` past the model's own maximum stops the server from starting, and the message names the limit. ([#81](https://github.com/DeeStiz/quench/pull/81))
 - Gemma 4 12B writes with new GPU code that rounds differently, so a reply can differ from the one 0.2.0 gave. On raw text it missed two of our accuracy limits, and we accepted that for the speed. On chat prompts it met them. [The numbers](docs/experiments.md#december-22-2026-gemma-4-decode-kernels) are in the report. `QUENCH_GEMMA4_DECODE=rows` brings back the old code. ([#68](https://github.com/DeeStiz/quench/pull/68))
