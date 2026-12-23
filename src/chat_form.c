@@ -104,16 +104,16 @@ static int read_form(const json_t *body, const json_t *tools, form *w, char *err
 // Compiles one schema by itself: the content's, or a strict function's.
 static int compiles(const json_t *schema, int content, int relax, char *why, size_t size) {
   qg_grammar *g = qg_new();
-  qj_builder *b = g ? qj_new(g, QG_NONE, NULL) : NULL;
+  qjs_builder *b = g ? qjs_new(g, QG_NONE, NULL) : NULL;
   uint32_t rule = QG_NONE;
   *why = 0;
   if (b)
-    rule = content ? qj_schema(b, schema, relax, why, size)
-                   : qj_object(b, schema, 0, relax, why, size);
+    rule = content ? qjs_schema(b, schema, relax, why, size)
+                   : qjs_object(b, schema, 0, relax, why, size);
   int ok = rule != QG_NONE && !qg_finish(g, rule, why, size);
   if (!ok && !*why)
     qc_fail(why, size, "out of memory");
-  qj_free(b);
+  qjs_free(b);
   qg_free(g);
   return ok;
 }

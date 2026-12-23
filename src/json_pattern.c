@@ -26,7 +26,7 @@ typedef struct {
 } node;
 
 typedef struct {
-  qj_builder *b;
+  qjs_builder *b;
   qg_grammar *g;
   const unsigned char *s, *end;
   const char *why;
@@ -473,7 +473,7 @@ static uint32_t one_of(pattern *p, charset *s, uint32_t next) {
     for (uint32_t i = 0; i < s->count; ++i) {
       span one = p->spans[s->first + i];
       if (one.lo <= 0x80 && one.hi == LAST_CHAR)
-        start = qg_or(p->g, start, qj_beyond_ascii(p->b, QG_END));
+        start = qg_or(p->g, start, qjs_beyond_ascii(p->b, QG_END));
       else if (one.hi >= 0x80)
         start = qg_or(p->g, start, utf8(p->g, one.lo < 0x80 ? 0x80 : one.lo, one.hi));
     }
@@ -518,16 +518,16 @@ static uint32_t emit(pattern *p, uint32_t index, uint32_t next) {
   }
 }
 
-uint32_t qj_pattern(qj_builder *b, const char *text, size_t len, uint32_t next,
+uint32_t qjs_pattern(qjs_builder *b, const char *text, size_t len, uint32_t next,
                     const char **why) {
   qg_grammar *g = b->g;
   pattern p = {.b = b, .g = g, .s = (const unsigned char *)text};
   p.end = p.s + len;
   // The expression may match anywhere, so each choice without an anchor may
   // have any text before or after it.
-  uint32_t end = qj_close(b, next), start = QG_NONE;
+  uint32_t end = qjs_close(b, next), start = QG_NONE;
   uint32_t loose = qg_loop(g);
-  qg_loop_close(g, loose, qj_character(b, loose, next), QG_NONE);
+  qg_loop_close(g, loose, qjs_character(b, loose, next), QG_NONE);
   do {
     int from = p.s < p.end && *p.s == '^';
     p.s += from;
@@ -539,7 +539,7 @@ uint32_t qj_pattern(qj_builder *b, const char *text, size_t len, uint32_t next,
     uint32_t at = emit(&p, root, to ? end : loose);
     if (!from) {
       uint32_t before = qg_loop(g);
-      qg_loop_close(g, before, qj_character(b, before, QG_NONE), at);
+      qg_loop_close(g, before, qjs_character(b, before, QG_NONE), at);
       at = before;
     }
     start = qg_or(g, start, at);

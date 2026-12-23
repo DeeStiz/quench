@@ -12,28 +12,28 @@
 
 #include <jansson.h>
 
-typedef struct qj_builder qj_builder;
+typedef struct qjs_builder qjs_builder;
 
 // Shares common rules (strings, blank space) between the schemas of one
 // grammar. mark is QG_NONE for JSON. Gemma 4 writes values with bare names and
 // with strings between two tokens instead: mark is that token, spelled its text.
 // The builder and every schema must outlive their use, not the run.
-qj_builder *qj_new(qg_grammar *g, uint32_t mark, const char *spelled);
-void qj_free(qj_builder *b);
+qjs_builder *qjs_new(qg_grammar *g, uint32_t mark, const char *spelled);
+void qjs_free(qjs_builder *b);
 
 // The rule for one JSON value that satisfies schema, or QG_NONE with a reason
 // such as `"not" is not supported (at #/properties/name)`. With relax, a part
 // that cannot be enforced accepts more than it should instead of failing.
-uint32_t qj_schema(qj_builder *b, const json_t *schema, int relax, char *error,
+uint32_t qjs_schema(qjs_builder *b, const json_t *schema, int relax, char *error,
                    size_t error_size);
-uint32_t qj_any_object(qj_builder *b);
+uint32_t qjs_any_object(qjs_builder *b);
 // The rule for a function's arguments as one JSON object. schema is its
 // "parameters"; without one there are no arguments. sorted puts the object's
 // own members in the order of their names.
-uint32_t qj_object(qj_builder *b, const json_t *schema, int sorted, int relax, char *error,
+uint32_t qjs_object(qjs_builder *b, const json_t *schema, int sorted, int relax, char *error,
                    size_t error_size);
 // Nothing, one space, or a new line and its indentation.
-uint32_t qj_space(qj_builder *b);
+uint32_t qjs_space(qjs_builder *b);
 
 // How a reply writes an object one member at a time, as XML-like tool calls
 // do: before NAME after VALUE stop end. Strings stand as they are, without
@@ -50,11 +50,11 @@ typedef struct {
   // rest as text, so most strings need quotes. Undeclared members are read
   // that way too.
   const char *(*kind)(const json_t *schema);
-} qj_tags;
+} qjs_tags;
 
-// A function's arguments (as in qj_object) one by one, then next. QG_NONE with
-// a reason as in qj_schema.
-uint32_t qj_members(qj_builder *b, const json_t *schema, const qj_tags *tags, int relax,
+// A function's arguments (as in qjs_object) one by one, then next. QG_NONE with
+// a reason as in qjs_schema.
+uint32_t qjs_members(qjs_builder *b, const json_t *schema, const qjs_tags *tags, int relax,
                     uint32_t next, char *error, size_t error_size);
 
 #endif

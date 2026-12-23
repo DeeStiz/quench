@@ -15,24 +15,24 @@ enum {
 static uint32_t up_to(qg_grammar *g, unsigned count, uint32_t next) {
   uint32_t at = next;
   while (count--)
-    at = qg_or(g, next, qj_range(g, '0', '9', at));
+    at = qg_or(g, next, qjs_range(g, '0', '9', at));
   return at;
 }
 
 static uint32_t digits_before(qg_grammar *g, uint32_t next) {
-  return qg_or(g, qj_range(g, '0', '0', next), qj_range(g, '1', '9', up_to(g, DIGITS - 1, next)));
+  return qg_or(g, qjs_range(g, '0', '0', next), qjs_range(g, '1', '9', up_to(g, DIGITS - 1, next)));
 }
 
 static uint32_t integer(qg_grammar *g, uint32_t next) {
   uint32_t n = digits_before(g, next);
-  return qg_or(g, n, qj_range(g, '-', '-', n));
+  return qg_or(g, n, qjs_range(g, '-', '-', n));
 }
 
 static uint32_t number(qg_grammar *g, uint32_t next) {
   static const uint8_t e[][2] = {{'e', 'e'}, {'E', 'E'}}, sign[][2] = {{'+', '+'}, {'-', '-'}};
-  uint32_t power = qj_range(g, '0', '9', up_to(g, 1, next));
+  uint32_t power = qjs_range(g, '0', '9', up_to(g, 1, next));
   uint32_t end = qg_or(g, next, qg_bytes(g, e, 2, qg_or(g, power, qg_bytes(g, sign, 2, power))));
-  uint32_t fraction = qj_range(g, '.', '.', qj_range(g, '0', '9', up_to(g, FRACTION - 1, end)));
+  uint32_t fraction = qjs_range(g, '.', '.', qjs_range(g, '0', '9', up_to(g, FRACTION - 1, end)));
   return integer(g, qg_or(g, end, fraction));
 }
 
@@ -62,30 +62,30 @@ static uint32_t fraction_from(span *s, unsigned j, int tight_lo, int tight_hi) {
   uint32_t more = QG_NONE;
   if (!tight_lo && !tight_hi) {
     if (!j)
-      more = qj_range(s->g, '0', '9', up_to(s->g, FRACTION - 1, s->next));
+      more = qjs_range(s->g, '0', '9', up_to(s->g, FRACTION - 1, s->next));
     else
       return up_to(s->g, FRACTION - j, s->next);
   } else {
     char lo = tight_lo ? s->lo.fraction[j] : '0', hi = tight_hi ? s->hi.fraction[j] : '9';
     if (lo == hi && tight_lo && tight_hi) {
-      more = qj_range(s->g, (uint8_t)lo, (uint8_t)lo, fraction_from(s, j + 1, 1, 1));
+      more = qjs_range(s->g, (uint8_t)lo, (uint8_t)lo, fraction_from(s, j + 1, 1, 1));
     } else {
       if (tight_lo && lo <= hi) {
-        more = qj_range(s->g, (uint8_t)lo, (uint8_t)lo, fraction_from(s, j + 1, 1, 0));
+        more = qjs_range(s->g, (uint8_t)lo, (uint8_t)lo, fraction_from(s, j + 1, 1, 0));
         ++lo;
       }
       if (tight_hi && lo <= hi) {
         more = qg_or(s->g, more,
-                     qj_range(s->g, (uint8_t)hi, (uint8_t)hi, fraction_from(s, j + 1, 0, 1)));
+                     qjs_range(s->g, (uint8_t)hi, (uint8_t)hi, fraction_from(s, j + 1, 0, 1)));
         --hi;
       }
       if (lo <= hi)
-        more = qg_or(s->g, more, qj_range(s->g, (uint8_t)lo, (uint8_t)hi,
+        more = qg_or(s->g, more, qjs_range(s->g, (uint8_t)lo, (uint8_t)hi,
                                        up_to(s->g, FRACTION - j - 1, s->next)));
     }
   }
   if (!j)
-    more = qj_range(s->g, '.', '.', more);
+    more = qjs_range(s->g, '.', '.', more);
   return qg_or(s->g, at, more);
 }
 
@@ -98,18 +98,18 @@ static uint32_t whole_from(span *s, unsigned i, unsigned n, int tight_lo, int ti
   if (lo > hi)
     return QG_NONE;
   if (tight_lo && tight_hi && lo == hi)
-    return qj_range(s->g, (uint8_t)lo, (uint8_t)lo, whole_from(s, i + 1, n, 1, 1));
+    return qjs_range(s->g, (uint8_t)lo, (uint8_t)lo, whole_from(s, i + 1, n, 1, 1));
   uint32_t at = QG_NONE;
   if (tight_lo) {
-    at = qj_range(s->g, (uint8_t)lo, (uint8_t)lo, whole_from(s, i + 1, n, 1, 0));
+    at = qjs_range(s->g, (uint8_t)lo, (uint8_t)lo, whole_from(s, i + 1, n, 1, 0));
     ++lo;
   }
   if (tight_hi && lo <= hi) {
-    at = qg_or(s->g, at, qj_range(s->g, (uint8_t)hi, (uint8_t)hi, whole_from(s, i + 1, n, 0, 1)));
+    at = qg_or(s->g, at, qjs_range(s->g, (uint8_t)hi, (uint8_t)hi, whole_from(s, i + 1, n, 0, 1)));
     --hi;
   }
   if (lo <= hi)
-    at = qg_or(s->g, at, qj_range(s->g, (uint8_t)lo, (uint8_t)hi, whole_from(s, i + 1, n, 0, 0)));
+    at = qg_or(s->g, at, qjs_range(s->g, (uint8_t)lo, (uint8_t)hi, whole_from(s, i + 1, n, 0, 0)));
   return at;
 }
 
@@ -147,7 +147,7 @@ static int digits(double v, bound *out) {
   return 0;
 }
 
-uint32_t qj_number(qg_grammar *g, const double *lo, int lo_open, const double *hi, int hi_open,
+uint32_t qjs_number(qg_grammar *g, const double *lo, int lo_open, const double *hi, int hi_open,
                    int whole, uint32_t next, const char **why) {
   uint32_t at = QG_NONE;
   if (!lo && !hi)
@@ -185,7 +185,7 @@ uint32_t qj_number(qg_grammar *g, const double *lo, int lo_open, const double *h
       if (digits(*lo, &s.hi))
         return QG_NONE;
     }
-    at = qg_or(g, at, qj_range(g, '-', '-', positive(&s)));
+    at = qg_or(g, at, qjs_range(g, '-', '-', positive(&s)));
   }
   *why = "no number is between its bounds";
   return at;

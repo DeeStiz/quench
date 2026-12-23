@@ -37,11 +37,11 @@ static void bare_classes(uint8_t c[256], const char *stop, size_t at, int counte
   c[(uint8_t)stop[at]] = C_WANTED;
 }
 
-uint32_t qj_range(qg_grammar *g, uint8_t lo, uint8_t hi, uint32_t next) {
+uint32_t qjs_range(qg_grammar *g, uint8_t lo, uint8_t hi, uint32_t next) {
   return qg_bytes(g, (const uint8_t[][2]){{lo, hi}}, 1, next);
 }
 
-uint32_t qj_rule_of(qg_grammar *g, uint32_t start) {
+uint32_t qjs_rule_of(qg_grammar *g, uint32_t start) {
   uint32_t rule = qg_rule(g);
   qg_define(g, rule, start);
   return rule;
@@ -66,29 +66,29 @@ static uint32_t escape_rule(qg_grammar *g) {
   static const uint8_t low[][2] = {{'c', 'f'}, {'C', 'F'}};
   uint32_t two = hex(g, 2, QG_END), three = hex(g, 1, two);
   uint32_t zeros = qg_bytes(g, above0, 3, QG_END); // 000x
-  zeros = qg_or(g, qj_range(g, '0', '0', zeros), qg_bytes(g, above0, 3, hex(g, 1, QG_END)));
-  zeros = qg_or(g, qj_range(g, '0', '0', zeros), qg_bytes(g, above0, 3, two));
+  zeros = qg_or(g, qjs_range(g, '0', '0', zeros), qg_bytes(g, above0, 3, hex(g, 1, QG_END)));
+  zeros = qg_or(g, qjs_range(g, '0', '0', zeros), qg_bytes(g, above0, 3, two));
   uint32_t second = qg_text(g, "\\u", 2, qg_bytes(g, d, 2, qg_bytes(g, low, 2, two)));
   uint32_t pair = qg_bytes(g, high, 3, hex(g, 2, second));
-  uint32_t unit = qg_or(g, qj_range(g, '0', '0', zeros), qg_bytes(g, first, 5, three));
-  unit = qg_or(g, unit, qg_bytes(g, d, 2, qg_or(g, qj_range(g, '0', '7', two), pair)));
-  return qj_rule_of(g, qg_or(g, qg_bytes(g, simple, 8, QG_END), qj_range(g, 'u', 'u', unit)));
+  uint32_t unit = qg_or(g, qjs_range(g, '0', '0', zeros), qg_bytes(g, first, 5, three));
+  unit = qg_or(g, unit, qg_bytes(g, d, 2, qg_or(g, qjs_range(g, '0', '7', two), pair)));
+  return qjs_rule_of(g, qg_or(g, qg_bytes(g, simple, 8, QG_END), qjs_range(g, 'u', 'u', unit)));
 }
 
-void qj_prepare_strings(qj_builder *b) {
+void qjs_prepare_strings(qjs_builder *b) {
   qg_grammar *g = b->g;
-  b->tail1 = qj_rule_of(g, qj_range(g, 0x80, 0xBF, QG_END));
-  b->tail2 = qj_rule_of(g, qj_range(g, 0x80, 0xBF, qj_range(g, 0x80, 0xBF, QG_END)));
-  b->tail3 = qj_rule_of(g, qj_range(g, 0x80, 0xBF, qg_call(g, b->tail2, QG_END)));
-  b->after_e0 = qj_rule_of(g, qj_range(g, 0xA0, 0xBF, qg_call(g, b->tail1, QG_END)));
-  b->after_ed = qj_rule_of(g, qj_range(g, 0x80, 0x9F, qg_call(g, b->tail1, QG_END)));
-  b->after_f0 = qj_rule_of(g, qj_range(g, 0x90, 0xBF, qg_call(g, b->tail2, QG_END)));
-  b->after_f4 = qj_rule_of(g, qj_range(g, 0x80, 0x8F, qg_call(g, b->tail2, QG_END)));
+  b->tail1 = qjs_rule_of(g, qjs_range(g, 0x80, 0xBF, QG_END));
+  b->tail2 = qjs_rule_of(g, qjs_range(g, 0x80, 0xBF, qjs_range(g, 0x80, 0xBF, QG_END)));
+  b->tail3 = qjs_rule_of(g, qjs_range(g, 0x80, 0xBF, qg_call(g, b->tail2, QG_END)));
+  b->after_e0 = qjs_rule_of(g, qjs_range(g, 0xA0, 0xBF, qg_call(g, b->tail1, QG_END)));
+  b->after_ed = qjs_rule_of(g, qjs_range(g, 0x80, 0x9F, qg_call(g, b->tail1, QG_END)));
+  b->after_f0 = qjs_rule_of(g, qjs_range(g, 0x90, 0xBF, qg_call(g, b->tail2, QG_END)));
+  b->after_f4 = qjs_rule_of(g, qjs_range(g, 0x80, 0x8F, qg_call(g, b->tail2, QG_END)));
   b->escape = escape_rule(g);
 }
 
 // Where the lead byte of a character outside ASCII continues.
-static void beyond_ascii(qj_builder *b, uint32_t to[QG_CLASSES], uint32_t next) {
+static void beyond_ascii(qjs_builder *b, uint32_t to[QG_CLASSES], uint32_t next) {
   to[C_TWO] = qg_call(b->g, b->tail1, next);
   to[C_E0] = qg_call(b->g, b->after_e0, next);
   to[C_THREE] = qg_call(b->g, b->tail2, next);
@@ -103,7 +103,7 @@ static void nowhere(uint32_t to[QG_CLASSES]) {
     to[i] = QG_NONE;
 }
 
-uint32_t qj_beyond_ascii(qj_builder *b, uint32_t next) {
+uint32_t qjs_beyond_ascii(qjs_builder *b, uint32_t next) {
   uint32_t to[QG_CLASSES];
   uint8_t classes[256];
   nowhere(to);
@@ -112,19 +112,19 @@ uint32_t qj_beyond_ascii(qj_builder *b, uint32_t next) {
   return qg_switch(b->g, classes, to);
 }
 
-uint32_t qj_open(qj_builder *b, uint32_t next) {
+uint32_t qjs_open(qjs_builder *b, uint32_t next) {
   if (b->mark != QG_NONE)
     return qg_token(b->g, b->mark, next);
-  return b->stop ? next : qj_range(b->g, '"', '"', next);
+  return b->stop ? next : qjs_range(b->g, '"', '"', next);
 }
 
-uint32_t qj_close(qj_builder *b, uint32_t next) {
+uint32_t qjs_close(qjs_builder *b, uint32_t next) {
   if (b->mark != QG_NONE)
     return qg_token(b->g, b->mark, next);
-  return b->stop ? qg_text(b->g, b->stop, strlen(b->stop), next) : qj_range(b->g, '"', '"', next);
+  return b->stop ? qg_text(b->g, b->stop, strlen(b->stop), next) : qjs_range(b->g, '"', '"', next);
 }
 
-uint32_t qj_character(qj_builder *b, uint32_t next, uint32_t end) {
+uint32_t qjs_character(qjs_builder *b, uint32_t next, uint32_t end) {
   uint32_t to[QG_CLASSES];
   uint8_t classes[256];
   nowhere(to);
@@ -137,27 +137,27 @@ uint32_t qj_character(qj_builder *b, uint32_t next, uint32_t end) {
     return qg_switch(b->g, classes, to);
   }
   bare_classes(classes, b->stop, 0, 1);
-  if (qj_is_plain(b))
+  if (qjs_is_plain(b))
     to[C_WANTED] = qg_text(b->g, b->stop + 1, strlen(b->stop) - 1, end);
   uint32_t at = qg_switch(b->g, classes, to);
-  return qj_is_plain(b) ? at : qg_or(b->g, at, qg_token(b->g, b->mark, end));
+  return qjs_is_plain(b) ? at : qg_or(b->g, at, qg_token(b->g, b->mark, end));
 }
 
-uint32_t qj_longest(const qj_builder *b) {
+uint32_t qjs_longest(const qjs_builder *b) {
   return QG_MAX_PLACES / 16 / (b->stop ? (uint32_t)strlen(b->stop) : 1);
 }
 
-static uint32_t quoted_rest(qj_builder *b, uint32_t min, uint32_t max, uint32_t next) {
+static uint32_t quoted_rest(qjs_builder *b, uint32_t min, uint32_t max, uint32_t next) {
   uint32_t at;
   if (max == UINT32_MAX) {
     at = qg_loop(b->g);
-    qg_loop_close(b->g, at, qj_character(b, at, next), QG_NONE);
+    qg_loop_close(b->g, at, qjs_character(b, at, next), QG_NONE);
     max = min;
   } else {
-    at = qj_character(b, QG_NONE, next);
+    at = qjs_character(b, QG_NONE, next);
   }
   while (max--)
-    at = qj_character(b, at, max >= min ? next : QG_NONE);
+    at = qjs_character(b, at, max >= min ? next : QG_NONE);
   return at;
 }
 
@@ -165,7 +165,7 @@ static uint32_t quoted_rest(qj_builder *b, uint32_t min, uint32_t max, uint32_t 
 // matches of it so far still belongs to the string. Place (n, k) is after n
 // characters and then the first k bytes of stop. stop's first byte appears in
 // it once, so a match that breaks off starts over at 0, or at 1 on that byte.
-static uint32_t bare_rest(qj_builder *b, uint32_t min, uint32_t max, uint32_t next) {
+static uint32_t bare_rest(qjs_builder *b, uint32_t min, uint32_t max, uint32_t next) {
   enum { LONGEST_STOP = 32 };
   qg_grammar *g = b->g;
   const uint32_t length = (uint32_t)strlen(b->stop);
@@ -210,6 +210,6 @@ static uint32_t bare_rest(qj_builder *b, uint32_t min, uint32_t max, uint32_t ne
   return start;
 }
 
-uint32_t qj_string_rest(qj_builder *b, uint32_t min, uint32_t max, uint32_t next) {
+uint32_t qjs_string_rest(qjs_builder *b, uint32_t min, uint32_t max, uint32_t next) {
   return b->stop ? bare_rest(b, min, max, next) : quoted_rest(b, min, max, next);
 }

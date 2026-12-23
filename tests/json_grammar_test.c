@@ -58,7 +58,7 @@ static const char *kind_of(const json_t *schema) {
 }
 
 static int open_as(machine *m, form as, const char *schema, int relax) {
-  static const qj_tags tags = {"<p=", ">\n", "\n</p>", "\n", NULL, kind_of};
+  static const qjs_tags tags = {"<p=", ">\n", "\n</p>", "\n", NULL, kind_of};
   *m = (machine){.g = qg_new()};
   json_error_t e;
   json_t *json = json_loads(schema, JSON_DECODE_ANY, &e);
@@ -66,18 +66,18 @@ static int open_as(machine *m, form as, const char *schema, int relax) {
     fprintf(stderr, "bad test schema: %s\n%s\n", e.text, schema);
     exit(2);
   }
-  qj_builder *b = as == MARKED ? qj_new(m->g, MARKER, "<|\"|>") : qj_new(m->g, QG_NONE, NULL);
+  qjs_builder *b = as == MARKED ? qjs_new(m->g, MARKER, "<|\"|>") : qjs_new(m->g, QG_NONE, NULL);
   uint32_t rule = QG_NONE;
   if (as == TAGGED) {
-    uint32_t start = qj_members(b, json, &tags, relax, QG_END, m->error, sizeof m->error);
+    uint32_t start = qjs_members(b, json, &tags, relax, QG_END, m->error, sizeof m->error);
     if (start != QG_NONE)
       qg_define(m->g, rule = qg_rule(m->g), start);
   } else if (as == SORTED) {
-    rule = qj_object(b, json, 1, relax, m->error, sizeof m->error);
+    rule = qjs_object(b, json, 1, relax, m->error, sizeof m->error);
   } else {
-    rule = qj_schema(b, json, relax, m->error, sizeof m->error);
+    rule = qjs_schema(b, json, relax, m->error, sizeof m->error);
   }
-  qj_free(b);
+  qjs_free(b);
   json_decref(json);
   if (rule == QG_NONE || qg_finish(m->g, rule, m->error, sizeof m->error))
     return 0;

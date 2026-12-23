@@ -23,8 +23,8 @@ typedef struct {
   const qt_tokenizer *t;
   const qc_reply_format *f;
   qg_grammar *g;
-  qj_builder *json;    // writes values as JSON
-  qj_builder *marked;  // writes them as Gemma 4 does
+  qjs_builder *json;    // writes values as JSON
+  qjs_builder *marked;  // writes them as Gemma 4 does
   callable *functions;
   size_t count;
   uint32_t content; // the rule for JSON content, or QG_NONE
@@ -142,12 +142,12 @@ static const char *nemotron_kind(const json_t *schema) {
 }
 
 static uint32_t xml_arguments(reply *r, const callable *f) {
-  qj_tags tags = {"<parameter=", ">\n", "\n</parameter>", "\n", NULL, shared_kind};
+  qjs_tags tags = {"<parameter=", ">\n", "\n</parameter>", "\n", NULL, shared_kind};
   char why[300] = "";
   if (qt_format(r->t) == QT_FORMAT_NEMOTRON_H)
     tags.kind = nemotron_kind;
   uint32_t close = text(r, "</function>\n", marker(r, "</tool_call>", QG_END));
-  uint32_t at = qj_members(r->json, f->parameters, &tags, !f->strict, close, why, sizeof why);
+  uint32_t at = qjs_members(r->json, f->parameters, &tags, !f->strict, close, why, sizeof why);
   return at == QG_NONE ? refuse(r, f, why) : at;
 }
 
@@ -161,7 +161,7 @@ static uint32_t xml_reply(reply *r) {
 
 static uint32_t json_arguments(reply *r, const callable *f, int sorted, uint32_t next) {
   char why[300] = "";
-  uint32_t rule = qj_object(r->json, f->parameters, sorted, !f->strict, why, sizeof why);
+  uint32_t rule = qjs_object(r->json, f->parameters, sorted, !f->strict, why, sizeof why);
   return rule == QG_NONE ? refuse(r, f, why) : qg_call(r->g, rule, next);
 }
 
@@ -182,7 +182,7 @@ static uint32_t gemma_arguments(reply *r, const callable *f) {
   char why[300] = "";
   if (f->name[strspn(f->name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")])
     return refuse(r, f, "this model's tool calls cannot write the name");
-  uint32_t rule = qj_object(r->marked, f->parameters, 1, !f->strict, why, sizeof why);
+  uint32_t rule = qjs_object(r->marked, f->parameters, 1, !f->strict, why, sizeof why);
   return rule == QG_NONE ? refuse(r, f, why)
                          : qg_call(r->g, rule, marker(r, "<tool_call|>", QG_END));
 }
@@ -258,7 +258,7 @@ static uint32_t glimmer_next(reply *r, uint32_t next) {
 }
 
 static uint32_t glimmer_arguments(reply *r, const callable *f) {
-  static const qj_tags tags = {"<atem:parameter name=\"", "\">", "</atem:parameter>", "\n",
+  static const qjs_tags tags = {"<atem:parameter name=\"", "\">", "</atem:parameter>", "\n",
                                glimmer_name, shared_kind};
   static const char *const taken[] = {"self", "user", "commentary"};
   char why[300] = "";
@@ -266,7 +266,7 @@ static uint32_t glimmer_arguments(reply *r, const callable *f) {
     if (!strcmp(f->name, taken[i]))
       return refuse(r, f, "this model's tool calls cannot write the name");
   uint32_t at = text(r, "</atem:invoke>\n</atem:function_calls>", QG_END);
-  at = qj_members(r->json, f->parameters, &tags, !f->strict, at, why, sizeof why);
+  at = qjs_members(r->json, f->parameters, &tags, !f->strict, at, why, sizeof why);
   if (at == QG_NONE)
     return refuse(r, f, why);
   char *name = glimmer_name(f->name);
@@ -364,9 +364,9 @@ qg_grammar *qc_reply_grammar(const qt_tokenizer *t, const qc_reply_format *f, ch
     goto done;
   }
   r.barred_count = qc_stop_ids(t, r.barred);
-  if (!r.g || !(r.json = qj_new(r.g, QG_NONE, NULL)) ||
+  if (!r.g || !(r.json = qjs_new(r.g, QG_NONE, NULL)) ||
       (qt_format(t) == QT_FORMAT_GEMMA4 &&
-       !(r.marked = qj_new(r.g, qc_special_id(t, "<|\"|>"), "<|\"|>")))) {
+       !(r.marked = qjs_new(r.g, qc_special_id(t, "<|\"|>"), "<|\"|>")))) {
     qc_fail(error, error_size, "out of memory");
     goto done;
   }
@@ -376,7 +376,7 @@ qg_grammar *qc_reply_grammar(const qt_tokenizer *t, const qc_reply_format *f, ch
   for (uint32_t i = 0; i < r.barred_count; ++i)
     r.end = qg_or(r.g, r.end, qg_token(r.g, r.barred[i], QG_END));
   if (f->schema && f->calls < QC_CALLS_SOME) {
-    r.content = qj_schema(r.json, f->schema, f->relax, why, sizeof why);
+    r.content = qjs_schema(r.json, f->schema, f->relax, why, sizeof why);
     if (r.content == QG_NONE) {
       qc_fail(error, error_size, "response_format: %s", why);
       goto done;
@@ -394,8 +394,8 @@ qg_grammar *qc_reply_grammar(const qt_tokenizer *t, const qc_reply_format *f, ch
     start = QG_NONE;
   }
 done:
-  qj_free(r.json);
-  qj_free(r.marked);
+  qjs_free(r.json);
+  qjs_free(r.marked);
   free(r.functions);
   if (start != QG_NONE)
     return r.g;
