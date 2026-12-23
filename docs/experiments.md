@@ -1662,3 +1662,133 @@ standalone and fused results separately. At 24 bits the two sweeps had
 Errors include weight and activation conversion and different reduction
 and rounding behavior. These results do not establish ANE token parity
 or cover long prefill, other chips or different compiler backends.
+
+## December 23, 2026 — Qwen4 Yukon experiments on M5 Max
+
+Keep the current defaults. We adapted four ideas from
+[MLXFast Yukon](https://github.com/Layr-Labs/mlxfast-qwen4-35b-a3b-engine/tree/d81696c17187e632e53166d27ad1754145d198bb)
+to the Quench graph at `0a9376533b02`. We measured Quench against its
+own unchanged executable and Metal library on a 48 GiB M5 Max with
+production offline. These results apply to our implementations.
+
+The target was `Qwen4-35B-A3B-abliterated-oQ4-mtp` (index SHA-256 prefix
+`39da622cc8b0`), with either its embedded MTP head or
+`Qwen4-35B-A3B-DFlash2-r12` (config `62812584d0cb`). We used greedy BF16
+KV, 2,048-ID chunks, autotuning off and the code, reasoning and copy inputs
+from `tools/adapter_bench.py`. DFlash2 used eight verification rows,
+eight-token copy matching and bulk copy. MTP used batched verification
+with a 32,768-ID draft vocabulary and copy matching at depth two only.
+
+Each round launched fresh processes in the reverse order of the previous
+round. Percentages are medians of per-round changes against the same
+prompt, depth and draft engine. Decode rate excludes the first ID, prompt
+processing and load. Request time adds first-ID latency to decode time.
+The first sweep included cold setup. Thermal readings ranged from 0 to 1
+and swap used stayed at 2,572.50 MiB. Compare within rounds only.
+
+### A. Routed experts
+
+Eight SIMD groups computed one rank each for two channels. A threadgroup
+barrier preceded the original ordered BF16 reduction and shared add.
+We crossed this with masked Q4 arithmetic in gate/up and interleaved
+down scales and biases in all seven combinations on code and reasoning.
+Packing cost another 640 MiB for 40 layers and hurt process time.
+In four further 128-ID rounds, folding shared Q8 down into the routed
+dispatch where the original used vector math cost 2.7% on code and
+1.8% on reasoning. With parallel ranks it cost 5.4% and 1.5%.
+The matrix shared-down path remained intact.
+Six 256-ID DFlash2 pairs per input put parallel ranks alone at +0.09%
+on code (three wins) and +0.32% on reasoning (four wins). These are
+too small to call a repeatable improvement.
+
+### B. Reordered matrix accumulation
+
+For 128-row blocks we accumulated alternate 64-wide K slices separately.
+An extra matrix product accumulated absolute products. For Q8 we tested
+whether both ends of an error interval rounded to the same BF16 value.
+The experimental half-width was `(K + 4) × 2^-22 × sumAbs + 1e-30`.
+For Q4 we tested whether the absolute sum fit below 2^23 units at
+the smallest BF16 product quantum in the fragment. Either test sent
+a whole 16×64 SIMD group back to the original accumulation order on
+any uncertainty. These are conservative screening experiments, without
+a general proof for Metal matrix arithmetic.
+
+In a separate 384-ID copy trace, 132,677,047 of 141,557,760 Q8 values
+and all 315,129,856 Q4 values triggered repair. Every group recomputed.
+In two untraced rounds Q8 cost 40.0% in decode rate, Q4 cost 29.2%
+and both cost 48.9%. Adding parallel ranks and the final prompt trim
+still cost 47.4%. A finer repair unit alone would leave most work intact.
+
+### C. Prompt processing
+
+The original already holds gate/up accumulators in registers. We tested
+three-slice weight lookahead, buffering the next activation tile in
+registers and keeping just the final 64 rows of the last prompt MoE
+for DFlash2. The trim follows KV updates and tap capture. It discards
+earlier expert outputs and requires separate prefix reuse validation.
+On the 3,620-ID copy input we tested all seven combinations with
+384 generated IDs. The trim alone led the two-round screen with 7.3%
+less time to first ID, versus 3.2% less with all three.
+In four further rounds the trim saved 1.1% to first ID and added
+1.4% to request time. Paired with parallel ranks it gained 2.9%
+in decode but added 1.0% to request time. The trim runs only during
+prefill, so treat movement in decode as a warning about noise.
+
+### D. Embedded MTP
+
+We tried retaining the last target residual, adding half the difference
+between the head and target mixer outputs to each residual stream,
+shrinking the draft vocabulary by 8,192 IDs per depth and disabling
+host overlap. We paired the vocabulary change with each alternative.
+The target verifier retained its full vocabulary.
+
+In four 128-ID depth-three rounds the correction raised accepted drafts
+from 76 to 81 on code and lowered them from 78 to 76 on reasoning.
+Accepted drafts per decode second moved from 107.6 to 132.6 and
+106.8 to 98.5 respectively. Decode rate changed by +13.0% and −2.5%.
+With parallel ranks the changes were +15.5% and −4.7%.
+At depth two the same correction gained 3.3% on code and 2.0% on
+reasoning. Adding parallel ranks raised those gains to 4.9% and 3.2%,
+winning seven of eight pairs. Shrinking the vocabulary alone changed
+decode rate by +0.02% and −1.5%. With the correction it gained 3.8%
+and 3.0%.
+
+Extending depth two to 256 IDs gave the following paired decode gains.
+
+| Prompt | Parallel down | Correction | Both | Wins with both | Accepted drafts with correction vs baseline |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Code | +1.6% | +7.0% | +7.4% | 3/4 | 151 vs 144 |
+| Reasoning | +0.4% | +2.4% | +3.6% | 4/4 | 159 vs 156 |
+| Copy | +7.9% | +5.5% | +5.8% | 1/2 | 221 vs 221 |
+
+Both changes together saved 6.5% of code request time and 3.3% on
+reasoning. Copy reversed with launch order and its reference ranged
+from 308 to 377 IDs/s. Prioritize the depth-two correction for broader
+testing. Most of the gain survived without changing the target kernels.
+
+### Interactions and correctness
+
+For a full factorial test we inserted 90 newline IDs before the code
+question so that exactly 128 prompt rows exercised both matrix paths.
+A trace confirmed parallel down (A), both screened projections (B),
+both prefetch changes (C) and depth-three correction (D) in one request.
+The DFlash2-only trim and the embedded draft head cannot run together.
+Two rounds covered all 16 combinations. Paired changes in request
+time follow, with negative numbers indicating faster requests. The
+90 added newlines make this a dispatch test. Use the original inputs
+above to judge usefulness on real prompts.
+
+| Options | Neither C nor D | C | D | C and D |
+| --- | ---: | ---: | ---: | ---: |
+| Neither A nor B | baseline | +3.4% | −3.5% | −3.7% |
+| A | −2.3% | +11.0% | −1.7% | −2.5% |
+| B | +34.5% | +44.7% | +33.1% | +40.5% |
+| A and B | +46.6% | +42.2% | +33.4% | +37.6% |
+
+All 309 candidate runs matched the complete corresponding reference
+sequence (56,960 candidate IDs including diagnostics, 377 processes
+including references). Separate diagnostic runs compared 224,870,400 BF16
+gate/up and combined-output elements across five expert configurations
+with zero differing bits. We did not qualify sampled generation, prefix
+reuse or arbitrary rollback and continuation. No experimental kernel
+or runtime switch ships with this report.
