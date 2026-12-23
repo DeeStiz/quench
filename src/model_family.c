@@ -78,6 +78,7 @@ static const qd_model_family k_families[] = {
     },
     {
         .arch = QD_ARCH_QWEN35,
+        .max_positions = 262144,
         .name = "qwen3_5",
         .display_name = "Qwen3.5",
         MATCHES({"qwen3_5", NULL}, {"qwen3_5_text", NULL},
