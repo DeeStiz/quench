@@ -62,9 +62,9 @@ The second table takes 1.23 GiB in a 4-bit E2B file and 1.48 GiB in E4B's. A ste
 | --- | ---: | ---: |
 | E2B, 4-bit | 1.50 GiB | 1.83 GiB |
 | E4B, 4-bit | 2.90 GiB | 3.77 GiB |
-| E4B, 4-bit with an 8-bit feed-forward (LM Studio) | 4.44 GiB | 5.31 GiB |
+| E4B, 4-bit with an 8-bit feed-forward (LM Studio) | 4.47 GiB | 5.34 GiB |
 
-These are plans from full-size tensor headers, not measurements.
+These are plans from the tensor headers, not measurements.
 
 Only text works. The small models have their own image and audio encoders, which Quench doesn't run. The server answers a request that contains an image, audio or video with status 400, and `/v1/models` leaves those capabilities out.
 

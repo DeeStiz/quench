@@ -1103,3 +1103,14 @@ These reports preserve the order of decisions. A hold in a report applies to tha
 2. [Back-to-back trials](archive/back-to-back.md) ruled out idle gaps as the explanation. [Reusing submissions](archive/submission-overhead.md), [dependency barriers](archive/hazard-barriers.md) and [chaining layers](archive/chained-layers.md) saved work without closing the whole gap.
 3. [Dense attention](archive/dense-attention.md) narrowed the short-context gap. [Fused index scoring](archive/fused-index-scoring.md) improved long context. [Staged projections](archive/staged-projection.md) superseded [row reuse](archive/projection-row-reuse.md).
 4. [Byte-safe mapped loading](archive/speed-experiments.md#full-backbone-read-only-mapping) qualified the loader. [Python attention replay](archive/attention-replay.md) and [decode profiling](archive/decode-profile.md) preceded the [native loop](native-engine.md). The [rc1 fixed-ID baseline](archive/baseline.md) and [earlier request timeline](archive/prefill-request-timing.md) measure different clocks from the [rc2 service comparison](archive/engine-audit.md#final-build).
+
+## December 23, 2026: Gemma 4 E2B and E4B
+
+These rules were committed before either model had run on Quench. The checkpoints are `mlx-community/gemma-4-e2b-it-4bit` at `23876752` and `lmstudio-community/gemma-4-E4B-it-MLX-4bit` at `ce713a00`. Both models must pass each rule, and the FP32 reference runs on the CPU over the same 4-bit weights.
+
+- **Prompts and replies** (`tests/affine_oracle.py judge`). Four prompts, read in chunks of 2,048 and of 256 tokens, with 32 IDs scored in each reply. The mean KL to FP32 must stay below twice mlx-lm's plus 0.0001 for each prompt and chunk size. Quench must pick FP32's top ID wherever its margin is above 0.5. Of the 256 generated IDs, the first that differs from mlx-lm's must be a choice FP32 separates by less than 0.5.
+- **Decode kernels** (`judge-decode`). Their mean KL to FP32 may be at most 1.25 times the row kernels', with at most two more positions above 0.03 and at most two fewer top IDs. They must keep FP32's top ID wherever the margin is above 0.5 and the row kernels have it.
+- **Conversation state, E2B only** (`tests/decoder_state_test.py`). Copied drafts, reuse, parking and a pause must give the plain reply, or leave it where both choices are within 0.5 of FP32's best. The KL limits there are relative to the plain reply.
+- **12B and 26B-A4B.** The same 128 IDs as `main`, with and without copied drafts.
+
+Speed against mlx-lm is reported and decides nothing.
