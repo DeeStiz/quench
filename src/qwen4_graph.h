@@ -49,6 +49,9 @@ void qd_model_fast_decode(qd_model *m, int on);
 // Verify seven or more rows on the matrix units. Their scores round differently
 // from a single row's, so a near tie can pick another token.
 void qd_model_matrix_verify(qd_model *m, int on);
+// Configure once before building graphs. Returns true if this mode took over
+// verification. Other combinations keep the normal device policy.
+int qd_model_rows_mtp(qd_model *m, const char *route, uint32_t depth, int batch, int quant_kv);
 int qd_model_has_fast_decode(const qd_model *m);
 int qd_model_has_trellis(const qd_model *m);
 void qd_model_quant_kv(qd_model *m, int on);

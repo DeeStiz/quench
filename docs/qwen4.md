@@ -57,6 +57,21 @@ With drafts, one pass checks the pending token and up to seven drafted ones. On 
 
 These kernels round differently from the ones that check fewer tokens, so at a near tie greedy text with drafts can differ from plain decoding. Set `QUENCH_QWEN4_VERIFY=rows` to give every token the bytes of plain decoding, or `=matrix` to use the matrix-unit kernels on an older chip.
 
+### Optional depth-two MTP verification
+
+Set `QUENCH_QWEN4_VERIFY=rows-mtp` before launching the generator or
+server to combine row verification, a corrected second draft and
+parallel routed expert down projections. This option requires fast
+decode with the embedded depth-two head, batched verification and BF16
+KV. Other configurations follow the normal hardware policy. Unset
+the variable to restore the default. The existing `rows` option
+continues to select row verification alone.
+
+The correction estimates the target residual for the second prediction.
+It skips the GPU sampling path. The target still checks every proposal.
+Changing the verification kernels can change greedy output relative to
+the M5 default and slow long copy runs. See the [paired measurements](experiments.md#qwen4-mtp-on-a-wider-workload-set).
+
 ## Checkpoint contract
 
 - **Chat.** The C tokenizer and renderer implement the publisher’s `tiktoken.model` and encoder, reasoning controls and XML tool calls. The checkpoint has no Jinja template. The [server](server-lanes.md#qwen4-behaviour-and-limits) uses thinking temperature 0.6 (publisher recommendation 1.0), top-p 0.95 and top-k 20. Thinking off uses 0.7, 0.8, 20 and presence penalty 1.5. The repetition guard can close looping reasoning. Strict EOS masking inside a thought remains a proposal.

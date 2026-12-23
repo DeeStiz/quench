@@ -1792,3 +1792,123 @@ gate/up and combined-output elements across five expert configurations
 with zero differing bits. We did not qualify sampled generation, prefix
 reuse or arbitrary rollback and continuation. No experimental kernel
 or runtime switch ships with this report.
+
+## Qwen4 MTP on a wider workload set
+
+The two short prompts in the Yukon experiment missed a problem.
+Changing the draft can change the output of the default verifier.
+Keep the defaults until a faster path meets the intended parity
+contract. These trials used an offline generator and stream driver.
+The engine exposes C + P with row verification as an opt-in mode.
+Adaptive depth and the individual trial switches remain experimental.
+
+### Setup
+
+At `72e0c6ece6b6` on the 48 GiB M5 Max we tested
+`Qwen4-35B-A3B-abliterated-oQ4-mtp` (index SHA-256 prefix
+`39da622cc8b0`) with the server unloaded. The three independent changes
+were as follows.
+
+- **C** adds half the difference between the head and target mixed
+  outputs to each of the four residual streams before the next draft.
+  The last prediction skips this work.
+- **A** starts at depth two and uses depth three when at least four
+  of the last six eligible blocks accepted both initial drafts. Count
+  only head blocks with at least two proposals. Skip copy blocks,
+  sampling and constraints. Restart the history on entry to generation.
+- **P** computes the eight routed down projections in parallel in one
+  threadgroup, preserving BF16 rounding and rank order.
+
+Use greedy BF16 KV, 2,048-ID chunks, autotuning off, batched MTP,
+32,768 draft IDs and copy gram eight. The baseline uses depth two.
+A uses the depth-three configuration with a per-block cap. All
+combinations ran in fresh processes, with a seeded permutation per
+prompt followed by the reverse order. The first sweep used normal
+verification and included an unchanged build, a candidate build
+with all changes disabled and fixed depth three. The second used
+[`QUENCH_QWEN4_VERIFY=rows`](qwen4.md#checking-seven-or-eight-tokens)
+for both the reference and all seven candidates. The default M5 path
+uses different arithmetic for seven and eight rows. Changing how many
+drafts survive can change which copied spans reach those widths.
+
+The 16 prompts ranged from 53 to 14,688 IDs. They covered the cache
+module, terminal capture edit and queue bug in `tools/coding_bench.py`,
+a follow-up test with a fixed assistant reply, scheduling, Python
+execution tracing, arithmetic, two tool requests with four schemas,
+multi-turn SQL teaching, Spanish email, documentation synthesis,
+record copying, SQL generation, support writing and JSON extraction.
+The coding fixtures came from `73c682adfb0a`. We generated 40–256 IDs
+per run even across stop tokens. Tool timing therefore measures a
+fixed budget. Streaming checks used stop IDs separately.
+
+### Paired results
+
+Each cell compares with the original engine using the same verifier.
+Rates are medians of paired percentage changes after the first token.
+Request savings include time to first ID and decode, excluding process
+setup. The default column only times pairs with identical complete
+outputs. Its subsets differ and cannot rank the candidates fairly.
+All 224 strict candidate sequences matched their strict references.
+
+| Changes | Default matches | Default decode on matches | Strict wins | Strict decode | Strict request saved |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| C | 22/32 | +3.87% | 27/32 | +3.00% | +1.98% |
+| A | 26/32 | +0.71% | 9/32 | −1.12% | −0.57% |
+| P | 32/32 | +0.19% | 16/32 | +0.07% | +0.13% |
+| C + A | 20/32 | +3.68% | 20/32 | +3.06% | +1.55% |
+| C + P | 22/32 | +3.86% | 28/32 | +4.08% | +3.36% |
+| A + P | 26/32 | +0.36% | 14/32 | −0.68% | −0.30% |
+| C + A + P | 20/32 | +2.34% | 24/32 | +2.84% | +2.54% |
+
+The disabled build matched 32/32 and measured −0.44% with normal
+verification. Fixed depth three matched 22/32 and measured −4.77%
+on matches. Under strict verification A selected depth three in
+608 of 1,842 eligible blocks, or 690 of 1,766 with C. The policy
+did activate. The extra accepted drafts often failed to repay the
+additional head and verification work.
+
+C + P under strict verification gained 8.3% on log lookup, 6.8% on
+SQL teaching and 3.1% on queue debugging, but lost 0.7% on both
+the Python trace and record copying. C + A matched the default
+reference on documentation and JSON where C alone diverged, but
+introduced mismatches on other inputs. Two rounds per prompt are
+a screen for interactions, with thermal readings of 0 or 1 across
+the sweeps. They cannot establish small gains per prompt.
+
+### Streaming and plain decoding
+
+In 16 offline sessions of 25 stream commands, all 32 interruptions
+(one greedy and one seeded per session) reproduced the uninterrupted
+output of their own configuration. Returning to an interleaved edit
+request reused 2,044 IDs every time. Rewriting the prefix reused zero.
+The two tool requests stopped after 69 and 99 IDs in the reference.
+We checked ID sequences, without executing tools or grading responses.
+
+Strict C + P matched the strict reference on the streaming cases.
+With default verification C + P differed on the Spanish email, cache
+module, arithmetic and JSON requests. Under both verifiers every A
+configuration differed on three of four seeded streams. The driver
+opened at depth three for A. Skipping adaptation for sampling left
+that depth in place. Keep depth two for seeded requests. A different
+sample does not establish worse quality, but fails repeatability.
+
+We generated each prompt again without drafts (`--mtp 0`). Every
+strict run matched that plain greedy sequence. The original default
+matched plain on eight of the 16 prompts. These are exact ID checks,
+not task quality scores. A different output is not proof of an error.
+
+### Final opt-in build
+
+A separate 96-process comparison alternated the untouched binary,
+the new build with defaults and the new build with
+`QUENCH_QWEN4_VERIFY=rows-mtp`. Each prompt ran in both orders.
+The disabled build reproduced the original in 32/32 pairs and its
+median decode change was −0.30%. The opt-in matched plain decoding
+in 32/32 and the original default in 16/32. In those 16 identical
+pairs it won 13, improved decode by 4.50% and saved 3.27% of request
+time. Across all 32 pairs, including different texts, it won 23,
+improved decode by 3.53% and saved 2.46% of request time. Log lookup
+gained 7.7% in decode while the whole-file edit lost 5.7% and record
+copying lost 3.0%. Another two 25-command streams compared the final
+opt-in against the original with `rows` and matched, including both
+interrupted continuations. Production remained offline.

@@ -160,6 +160,7 @@ struct qd_model {
   int fast_decode;
   // qd_model_matrix_verify: verify seven or more rows on the matrix units.
   int matrix_verify;
+  int rows_mtp;  // Strict depth-two verification with corrected draft state.
   // qd_model_quant_kv: QAT-native NVFP4 KV cache (160 B/row, 3.2x smaller).
   int quant_kv;
   uint32_t ple_slot;

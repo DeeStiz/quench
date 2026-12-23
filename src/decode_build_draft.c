@@ -44,7 +44,7 @@ static uint32_t head_inputs(qd_model *m, uint32_t rows, uint32_t embedded,
 static uint32_t emit_head(qd_model *m, uint32_t offset, uint32_t rows,
                           int predict, uint32_t vocab_limit, uint32_t ids,
                           uint32_t hidden, uint32_t pos, uint32_t token_out,
-                          int draft_idx, uint32_t rng_u_bits) {
+                          int draft_idx, uint32_t rng_u_bits, int correct_next) {
   // A fold takes up to eight rows (NativeMTP.prime with a prefill chunk),
   // or with qd_build_prime a whole chunk.
   uint32_t most = predict ? 1 : m->max_rows > 8 ? m->max_rows : 8;
@@ -120,6 +120,16 @@ static uint32_t emit_head(qd_model *m, uint32_t offset, uint32_t rows,
     OP(m, "vocab_argmax", B(m->scores, m->winners, token_out), P(blocks, 1, 1),
        1, 1, 1, 256);
   }
+  // Estimate the next target residual from the change in mixer output.
+  // This scratch result feeds only a subsequent draft. Verification and
+  // accepted history still use the actual trunk outputs.
+  if (correct_next && !m->sampling_mode && !m->error[0]) {
+    hyper_out target = qd_db_hyper_block(m, &m->mixer, hidden, NULL, 0, 0, 0);
+    uint32_t next = qd_db_alloc(m, STREAMS * 2);
+    FLAT(m, "mtp_correct_residual", B(hidden, mixer.mixed, target.mixed, next),
+         STREAMS, P(STREAMS));
+    return next;
+  }
   return mixer.residual;
 }
 
@@ -134,7 +144,7 @@ int qd_build_head(qd_model *m, uint32_t offset, uint32_t rows, int predict,
   m->op_max = max;
   m->op_count = 0;
   uint32_t r = emit_head(m, offset, rows, predict, vocab_limit, m->head_ids,
-                         m->head_hidden, m->head_positions, m->token, -1, 0);
+                         m->head_hidden, m->head_positions, m->token, -1, 0, 0);
   if (residual)
     *residual = r;
   m->ops = NULL;
@@ -156,7 +166,7 @@ int qd_build_prime(qd_model *m, uint32_t offset, uint32_t rows, uint32_t bank,
   m->op_max = max;
   m->op_count = 0;
   emit_head(m, offset, rows, 0, VOCAB, m->head_ids, m->residual[bank],
-            m->head_positions, m->token, -1, 0);
+            m->head_positions, m->token, -1, 0, 0);
   m->ops = NULL;
   if (m->error[0])
     return -1;
@@ -250,14 +260,15 @@ int qd_build_block(qd_model *m, const qd_block *b, qd_op *ops, uint32_t max,
   if (b->fold_rows) {
     starts[(*segments)++] = m->op_count;
     emit_head(m, b->fold_offset, b->fold_rows, 0, VOCAB, m->head_ids,
-              m->head_hidden, m->head_positions, m->token, -1, 0);
+              m->head_hidden, m->head_positions, m->token, -1, 0, 0);
   }
   for (uint32_t i = 0; i < b->predicts && !m->error[0]; ++i) {
     starts[(*segments)++] = m->op_count;
     uint32_t residual = emit_head(
         m, b->predict_offset + i, 1, 1, b->vocab_limit,
         i ? m->draft_token[i - 1] : m->draft_ids, m->draft_hidden[i],
-        m->draft_positions[i], m->draft_token[i], (int)i, b->draft_rng_u[i]);
+        m->draft_positions[i], m->draft_token[i], (int)i, b->draft_rng_u[i],
+        m->rows_mtp && i + 1 < b->predicts);
     if (i + 1 < b->predicts)
       FLAT(m, "forward_copy_bf16", B(residual, m->draft_hidden[i + 1]), STREAMS,
            P(STREAMS));

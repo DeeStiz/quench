@@ -563,6 +563,31 @@ static uint32_t matrix_ops(uint32_t rows, const char *kernel) {
   return found;
 }
 
+static void rows_mtp_route(const spec *s) {
+  open_capacity(s, CAPACITY, 1, 0);
+  qd_model_matrix_verify(model, 1);
+  CHECK(!qd_model_rows_mtp(model, NULL, 2, 1, 0) &&
+        !qd_model_rows_mtp(model, "rows", 2, 1, 0) &&
+        !qd_model_rows_mtp(model, "rows-mtp", 3, 1, 0) &&
+        !qd_model_rows_mtp(model, "rows-mtp", 2, 0, 0) &&
+        !qd_model_rows_mtp(model, "rows-mtp", 2, 1, 1), "unexpected opt-in");
+  CHECK(!matrix_ops(3, "moe_routed_down_parallel") && matrix_ops(7, "qt_"),
+        "unexpected change to normal verification");
+  CHECK(qd_model_rows_mtp(model, "rows-mtp", 2, 1, 0), "no depth-two opt-in");
+  CHECK(!matrix_ops(7, "qt_") && matrix_ops(3, "moe_routed_down_parallel") == s->layers,
+        "wrong rows-mtp verify route");
+  for (uint32_t n = 1; n <= 2; ++n) {
+    qd_block b = {.predicts = n, .predict_offset = 1028, .vocab_limit = 32768};
+    uint32_t count, starts[8], segments, corrections = 0;
+    if (qd_build_block(model, &b, ops, TEST_MAX_OPS, &count, starts, &segments))
+      die("rows-mtp predictions");
+    for (uint32_t i = 0; i < count; ++i)
+      corrections += !strcmp(ops[i].kernel, "mtp_correct_residual");
+    CHECK(corrections == n - 1, "wrong correction count for %u predictions", n);
+  }
+  close_model();
+}
+
 static void matrix_route(const spec *s) {
   open_capacity(s, CAPACITY, 1, 0);
   uint32_t off = matrix_ops(7, "qt_") + matrix_ops(7, "affine_short_nax_fast");
@@ -626,6 +651,7 @@ int main(int argc, char **argv) {
 
   spec wide = make(40, "LLLA", 0, 1, 0);
   matrix_route(&wide);
+  rows_mtp_route(&wide);
 
   // Layer counts. Each added LLLA group adds the same ops and bindings and no
   // scratch: nothing in the builder is sized for 40.
