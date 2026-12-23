@@ -6,7 +6,7 @@ build/qwen3_tts.air: src/qwen3_tts.metal mk/qwen3_tts.mk | build
 	$(METALC) -isysroot "$(MACOS_SDK)" -std=metal4.0 -mmacosx-version-min=26.2 -fmetal-math-mode=safe -fmodules-cache-path=build/module-cache $(DEPFLAGS) -c $< -o $@
 
 build/qwen3_tts.metallib: build/qwen3_tts.air
-	$(METALC) -isysroot "$(MACOS_SDK)" -o $@ $<
+	$(call link_shaders,26.2) $<
 
 # GPU: run only in a quench-build gpu window (not a CPU goal).
 build/qwen3_tts_talker_test: $(OBJ)/tests/qwen3_tts_talker_test.o $(OBJ)/src/qwen3_tts_gpu.o $(OBJ)/src/qwen3_tts_config.o $(CHECKPOINT) build/qwen3_tts.metallib

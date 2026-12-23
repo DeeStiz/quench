@@ -1,6 +1,6 @@
 // build/quench-generate: one greedy request from token IDs, entirely in C.
 //
-// quench-generate MODEL --ids ID... [--tokens N] [--chunk N (default 2,048)]
+// quench-generate MODEL --ids ID... [--tokens N] [--repeat N] [--chunk N (default 2,048)]
 //   [--omlx-prefill-schedule] [--mtp DEPTH] [--experimental-batch-verify]
 //   [--copy-drafts [GRAM]] [--copy-limit N] [--bulk-copy] [--no-dspark] [--prime-parts] [--masked-attention]
 //   [--experimental-draft-vocab SIZE] [--no-prewarm] [--no-overlap]
@@ -15,10 +15,13 @@
 // Nemotron-H and Qwen3.5 decode plainly. --loop-depth (1-3) sets a Qwen3.5
 // loop sidecar's core visits (QUENCH_LOOP_DEPTH; default the sidecar's).
 //
-// Prints one JSON object whose fields follow tools/native_generate.py.
+// Prints one JSON object whose fields follow tools/native_generate.py. With
+// --repeat, one per line: each request starts from an empty context.
 #include "adapter.h"
 #include "engine.h"
 #include "generate_options.h"
+#include "int8_prefill.h"
+#include "program_path.h"
 #include "provider_policy.h"
 #include "stage_device.h"
 #include "tuning.h"
@@ -62,7 +65,9 @@ static int help(void) {
        "  --ids ID...                    Prompt token IDs\n"
        "  --ids-stdin                    Read the prompt as a JSON array\n"
        "  --tokens N                     Tokens to generate (8)\n"
+       "  --repeat N                     Run it N times, one line of JSON each (1)\n"
        "  --kv-cache bf16|nvfp4          Context precision (bf16)\n"
+       "  --prefill auto|bf16|int8       Prompt precision (bf16)\n"
        "  --loop-depth N                 LoopRes depth for Sabi-Noema\n\n"
        "Drafting\n"
        "  --mtp DEPTH                    Draft with the model's own head; 0 is off\n"
@@ -112,7 +117,7 @@ int main(int argc, char **argv) {
   char model_dir[PATH_MAX], dflash_dir[PATH_MAX];
   const char *model = qd_model_dir(argv[1], model_dir, sizeof model_dir);
   qd_engine_options o = {.chunk = 2048, .prewarm = 1, .overlap = 1};
-  uint32_t tokens = 8, count = 0;
+  uint32_t tokens = 8, count = 0, repeat = 1;
   int depth_set = 0, kv_set = 0;
   tune_options tune = {0};
   uint32_t *ids = calloc(QD_ENGINE_MAX_CAPACITY, sizeof *ids);
@@ -120,12 +125,8 @@ int main(int argc, char **argv) {
   if (!ids)
     return usage("cannot allocate input buffer");
   char metallib[PATH_MAX];
-  // Default: stages.metallib beside the executable.
-  snprintf(metallib, sizeof metallib, "%s", argv[0]);
-  char *slash = strrchr(metallib, '/');
-  snprintf(slash ? slash + 1 : metallib,
-           sizeof metallib - (size_t)(slash ? slash + 1 - metallib : 0),
-           "stages.metallib");
+  if (qd_beside_program("stages.metallib", metallib, sizeof metallib))
+    return usage("cannot locate stages.metallib");
   for (int i = 2; i < argc; ++i) {
     const char *a = argv[i];
     if (!strcmp(a, "--no-autotune")) { tune.disabled = 1; continue; }
@@ -160,6 +161,9 @@ int main(int argc, char **argv) {
     } else if (!strcmp(a, "--tokens") && i + 1 < argc) {
       if (number(argv[++i], &tokens) || !tokens)
         return usage("invalid --tokens");
+    } else if (!strcmp(a, "--repeat") && i + 1 < argc) {
+      if (number(argv[++i], &repeat) || !repeat)
+        return usage("invalid --repeat");
     } else if (!strcmp(a, "--chunk") && i + 1 < argc) {
       tune.chunk_set = 1;
       if (number(argv[++i], &o.chunk))
@@ -193,6 +197,11 @@ int main(int argc, char **argv) {
         o.kv_cache_q4 = 0;
       else
         return usage("invalid --kv-cache (use bf16 or nvfp4)");
+    } else if (!strcmp(a, "--prefill") && i + 1 < argc) {
+      qd_prefill prefill;
+      if (qd_prefill_parse(argv[++i], &prefill))
+        return usage("invalid --prefill (use auto, bf16 or int8)");
+      o.prefill = prefill;
     } else if (!strcmp(a, "--omlx-prefill-schedule")) {
       o.reserve_last = 1;
     } else if (!strcmp(a, "--bulk-copy")) {
@@ -270,7 +279,6 @@ int main(int argc, char **argv) {
     return 1;
   }
   o.capacity = count + tokens - 1;
-  int thermal[2] = {stage_thermal(), 0};
   char error[512];
   if (arch == QD_ARCH_QWEN4)
     qd_engine_resolve_mtp(model, &o);
@@ -281,67 +289,75 @@ int main(int argc, char **argv) {
   }
   double ready = now();
   uint32_t *out = calloc(tokens, sizeof *out);
-  qd_engine_result r;
-  if (!out || qd_engine_generate(e, ids, count, tokens, out, &r)) {
-    fprintf(stderr, "quench-generate: %s\n", out ? qd_engine_error(e) : "out of memory");
-    qd_engine_close(e);
-    return 1;
+  json_t *path = json_string(metallib);
+  char *library = json_dumps(path, JSON_ENCODE_ANY);
+  json_decref(path);
+  for (uint32_t round = 0; round < repeat; ++round) {
+    int thermal[2] = {stage_thermal(), 0};
+    qd_engine_result r;
+    if (!out || qd_engine_generate(e, ids, count, tokens, out, &r)) {
+      fprintf(stderr, "quench-generate: %s\n", out ? qd_engine_error(e) : "out of memory");
+      qd_engine_close(e);
+      return 1;
+    }
+    thermal[1] = stage_thermal();
+    printf("{\"generated_ids\": [");
+    for (uint32_t i = 0; i < tokens; ++i)
+      printf("%s%u", i ? ", " : "", out[i]);
+    printf("], \"prompt_ids\": %u, \"chunk\": %u, \"prefill_chunks\": %u, "
+           "\"kv_cache\": \"%s\", \"prefill\": \"%s\", \"mtp_depth\": %u, ",
+           count, o.chunk, r.chunks, o.kv_cache_q4 ? "nvfp4" : "bf16", qd_engine_prefill(e),
+           o.dflash_dir ? (o.dflash_max_rows ? o.dflash_max_rows : family->dflash_max_rows) - 1u
+                        : o.depth);
+    int has_draft = o.depth || o.dflash_dir || (copy_only && o.copy_gram);
+    if (has_draft)
+      printf(
+          "\"mtp\": {\"verifier\": \"%s\", \"proposed\": %u, \"accepted\": %u, "
+          "\"target_calls\": %u, \"verification_blocks\": %u, "
+          "\"replayed_prefixes\": 0",
+          copy_only
+              ? qd_engine_draft_mode(e)
+              : (o.dflash_dir
+                     ? "dflash2"
+                     : (o.batch_verify ? "experimental_batch" : "single_row")),
+          r.mtp[0], r.mtp[1], r.mtp[2], r.mtp[3]);
+    if (has_draft && o.copy_gram)
+      printf(", \"copy_gram\": %u, \"copy_blocks\": %u, \"copy_proposed\": %u, "
+             "\"copy_accepted\": %u",
+             o.copy_gram, r.copy[0], r.copy[1], r.copy[2]);
+    if (has_draft && !copy_only && (qd_capabilities(arch) & QD_CAP_MTP))
+      printf("}, \"draft_vocab_limit\": %u, ",
+             o.vocab_limit ? o.vocab_limit : 248320);
+    else if (has_draft)
+      printf("}, \"draft_vocab_limit\": null, ");
+    else
+      printf("\"mtp\": null, \"draft_vocab_limit\": null, ");
+    printf("\"load_and_setup_s\": %.6f, \"bind_s\": %.6f, ", ready - started, r.bind_s);
+    if (o.prewarm)
+      printf("\"native_prewarm\": {\"seconds\": %.4f, \"variants\": %u}, ",
+             r.prewarm_s, r.prewarm_variants);
+    else
+      printf("\"native_prewarm\": null, ");
+    printf("\"first_id_s\": %.6f, \"prefill_chunk_s\": [", r.first_id_s);
+    for (uint32_t i = 0; i < r.chunks; ++i)
+      printf("%s%.6f", i ? ", " : "", r.chunk_seconds[i]);
+    printf("], \"scratch_bytes\": %llu, \"decode_wall_s\": %.6f, \"decode_gpu_s\": %.6f, ",
+           (unsigned long long)r.scratch_bytes, r.decode_wall_s, r.decode_gpu_s);
+    if (tokens > 1)
+      printf("\"decode_tokens_s\": %.4f, ", (tokens - 1) / r.decode_wall_s);
+    else
+      printf("\"decode_tokens_s\": null, ");
+    printf("\"metal_allocated_bytes\": %llu, ", (unsigned long long)stage_bytes());
+    printf("\"native_prefill\": true, \"native_variants\": %u, "
+           "\"native_evictions\": %u, "
+           "\"native_overlapped_verifications\": %u, \"thermal\": [%d, %d], "
+           "\"peak_process_bytes\": %llu, \"shader_library\": %s}\n",
+           r.variants, r.evictions, r.overlapped, thermal[0], thermal[1],
+           (unsigned long long)peak_footprint(), library ? library : "null");
+    fflush(stdout);
   }
-  thermal[1] = stage_thermal();
-  printf("{\"generated_ids\": [");
-  for (uint32_t i = 0; i < tokens; ++i)
-    printf("%s%u", i ? ", " : "", out[i]);
-  printf("], \"prompt_ids\": %u, \"chunk\": %u, \"prefill_chunks\": %u, "
-         "\"mtp_depth\": %u, ",
-         count, o.chunk, r.chunks,
-         o.dflash_dir ? (o.dflash_max_rows ? o.dflash_max_rows : family->dflash_max_rows) - 1u
-                      : o.depth);
-  int has_draft = o.depth || o.dflash_dir || (copy_only && o.copy_gram);
-  if (has_draft)
-    printf(
-        "\"mtp\": {\"verifier\": \"%s\", \"proposed\": %u, \"accepted\": %u, "
-        "\"target_calls\": %u, \"verification_blocks\": %u, "
-        "\"replayed_prefixes\": 0",
-        copy_only
-            ? qd_engine_draft_mode(e)
-            : (o.dflash_dir
-                   ? "dflash2"
-                   : (o.batch_verify ? "experimental_batch" : "single_row")),
-        r.mtp[0], r.mtp[1], r.mtp[2], r.mtp[3]);
-  if (has_draft && o.copy_gram)
-    printf(", \"copy_gram\": %u, \"copy_blocks\": %u, \"copy_proposed\": %u, "
-           "\"copy_accepted\": %u",
-           o.copy_gram, r.copy[0], r.copy[1], r.copy[2]);
-  if (has_draft && !copy_only && (qd_capabilities(arch) & QD_CAP_MTP))
-    printf("}, \"draft_vocab_limit\": %u, ",
-           o.vocab_limit ? o.vocab_limit : 248320);
-  else if (has_draft)
-    printf("}, \"draft_vocab_limit\": null, ");
-  else
-    printf("\"mtp\": null, \"draft_vocab_limit\": null, ");
-  printf("\"load_and_setup_s\": %.6f, \"bind_s\": %.6f, ", ready - started, r.bind_s);
-  if (o.prewarm)
-    printf("\"native_prewarm\": {\"seconds\": %.4f, \"variants\": %u}, ",
-           r.prewarm_s, r.prewarm_variants);
-  else
-    printf("\"native_prewarm\": null, ");
-  printf("\"first_id_s\": %.6f, \"prefill_chunk_s\": [", r.first_id_s);
-  for (uint32_t i = 0; i < r.chunks; ++i)
-    printf("%s%.6f", i ? ", " : "", r.chunk_seconds[i]);
-  printf("], \"scratch_bytes\": %llu, \"decode_wall_s\": %.6f, \"decode_gpu_s\": %.6f, ",
-         (unsigned long long)r.scratch_bytes, r.decode_wall_s, r.decode_gpu_s);
-  if (tokens > 1)
-    printf("\"decode_tokens_s\": %.4f, ", (tokens - 1) / r.decode_wall_s);
-  else
-    printf("\"decode_tokens_s\": null, ");
-  printf("\"metal_allocated_bytes\": %llu, ", (unsigned long long)stage_bytes());
-  printf("\"native_prefill\": true, \"native_variants\": %u, "
-         "\"native_evictions\": %u, "
-         "\"native_overlapped_verifications\": %u, \"thermal\": [%d, %d], "
-         "\"peak_process_bytes\": %llu}\n",
-         r.variants, r.evictions, r.overlapped, thermal[0], thermal[1],
-         (unsigned long long)peak_footprint());
   qd_engine_close(e);
+  free(library);
   free(out);
   free(ids);
   return 0;

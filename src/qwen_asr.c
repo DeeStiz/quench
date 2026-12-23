@@ -204,8 +204,8 @@ done:
 
 int qwen_asr_transcribe(qwen_asr *q, const float *pcm, int count, char *text,
                         size_t size, _Atomic bool *cancel) {
-  if ((cancel && *cancel) || !q || !pcm || count <= 200 || count > 480000 ||
-      !text || size < 2)
+  if ((cancel && *cancel) || !q || !pcm || count <= 200 ||
+      count > QWEN_ASR_MAX || !text || size < 2)
     return -1;
   float *x = malloc(MAX_PROMPT * WIDTH * sizeof(float));
   if (!x)
@@ -216,10 +216,8 @@ int qwen_asr_transcribe(qwen_asr *q, const float *pcm, int count, char *text,
   for (int i = 0; n > 0 && i < MAX_NEW && !(cancel && *cancel); i++) {
     int id = next_token(q, &cache, x, n);
     if (id == 151643 || id == 151645) {
-      if (used) {
-        text[used] = 0;
-        rc = 0;
-      }
+      text[used] = 0;
+      rc = !used;
       break;
     }
     if (id < 0 || id >= 151643)

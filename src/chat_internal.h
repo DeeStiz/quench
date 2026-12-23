@@ -10,6 +10,7 @@
 // Diagnostics & JSON serialization
 int qc_fail(char *error, size_t size, const char *format, ...);
 int qc_dump_string(const char *s, size_t n, qc_buf *out);
+int qc_dump_real(double v, qc_buf *out); // as Python's repr(float), or NaN and Infinity
 typedef struct {
   const char *key;
   size_t len;
@@ -84,6 +85,9 @@ struct qc_parser {
 
 uint32_t qc_special_id(const qt_tokenizer *t, const char *name);
 void qc_parser_flush(qc_parser *p, int all);
+// Makes the buffered tool call valid UTF-8 and hands it to the family's
+// read_call. Returns 0, or -1 for a malformed call. Always call this one.
+int qc_read_call(qc_parser *p);
 int qc_parser_push_default(qc_parser *p, uint32_t id);
 void qc_parser_init_xml(qc_parser *p, const qt_tokenizer *t, int in_reasoning,
                         const char *eos_token);

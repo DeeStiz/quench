@@ -1,18 +1,19 @@
-# Version checks (portable) and self-contained macOS release archives.
-.PHONY: version-test release
+# Version and release text checks (portable), and self-contained macOS release archives (packaging/README.md).
+.PHONY: version-test release-files-test release
 
-portable-test: version-test
+portable-test: version-test release-files-test
 
 version-test: build/quench
 	$(PYTHON) tests/version_test.py build/quench
+
+release-files-test:
+	$(PYTHON) tests/release_files_test.py
 
 RELEASE_NAME := quench-v$(QUENCH_VERSION)-macos-arm64
 RELEASE_DIR := build/release/$(RELEASE_NAME)
 RELEASE_TARBALL := build/release/$(RELEASE_NAME).tar.gz
 RELEASE_SHA256 := $(RELEASE_TARBALL).sha256
 RELEASE_BINS := build/quench build/quench-generate build/quench-server build/quench-tune build/quench-decision
-RELEASE_VERSION_OBJS := $(OBJ)/src/inspect.o $(OBJ)/src/generate_main.o $(OBJ)/src/server_main.o \
-  $(OBJ)/src/tune_main.o $(OBJ)/src/decision_main.o
 RELEASE_STATIC_JANSSON ?= 1
 RELEASE_METAL41 ?= 0
 
@@ -37,16 +38,18 @@ release:
 		fi; \
 		json_libs="$$static_lib"; \
 	fi; \
-	rm -f $(RELEASE_BINS) $(RELEASE_VERSION_OBJS); \
+	rm -f $(RELEASE_BINS) $(VERSION_OBJECTS) $(RELEASE_METALLIBS); \
 	$(MAKE) QUENCH_ROUTED=1 JSON_LIBS="$$json_libs" $(RELEASE_BINS) $(RELEASE_METALLIBS)
 	@rm -rf "$(RELEASE_DIR)" "$(RELEASE_TARBALL)" "$(RELEASE_SHA256)"
 	@mkdir -p "$(RELEASE_DIR)/docs/assets"
-	@cp $(RELEASE_BINS) build/stages.metallib VERSION LICENSE THIRD_PARTY_NOTICES.md README.md "$(RELEASE_DIR)/"
-	@cp docs/assets/quench-logo-dark.svg docs/assets/quench-logo-light.svg docs/assets/quench-mark.svg docs/assets/quench-icon-1024.png "$(RELEASE_DIR)/docs/assets/"
+	@cp $(RELEASE_BINS) build/stages.metallib VERSION LICENSE THIRD_PARTY_NOTICES.md "$(RELEASE_DIR)/"
+	@$(PYTHON) tools/release_files.py readme "$(RELEASE_DIR)/README.md"
+	@cp docs/assets/quench-logo-dark.svg docs/assets/quench-logo-light.svg docs/assets/quench-mark.svg docs/assets/quench-icon-1024.png docs/assets/quench-run.svg "$(RELEASE_DIR)/docs/assets/"
 	@if [ '$(RELEASE_METAL41)' = '1' ]; then \
 		mkdir -p "$(RELEASE_DIR)/metal41"; \
 		cp build/metal41/stages.metallib "$(RELEASE_DIR)/metal41/"; \
 	fi
+	@$(PYTHON) tests/shader_version_test.py $(MACOS_MIN) "$(RELEASE_DIR)/stages.metallib"
 	@$(PYTHON) tests/version_test.py \
 		"$(RELEASE_DIR)/quench" \
 		"$(RELEASE_DIR)/quench-generate" \
@@ -70,6 +73,10 @@ release:
 			fi; \
 		done; \
 	fi
-	@COPYFILE_DISABLE=1 tar -czf "$(RELEASE_TARBALL)" -C build/release "$(RELEASE_NAME)"
+	@COPYFILE_DISABLE=1 /usr/bin/tar --uid 0 --gid 0 --uname root --gname wheel \
+		-czf "$(RELEASE_TARBALL)" -C build/release "$(RELEASE_NAME)"
 	@(cd build/release && shasum -a 256 "$(RELEASE_NAME).tar.gz" > "$(RELEASE_NAME).tar.gz.sha256")
+	@sha256="$$(cut -d' ' -f1 "$(RELEASE_SHA256)")"; \
+	$(PYTHON) tools/release_files.py formula "$$sha256" build/release/quench.rb && \
+	$(PYTHON) tools/release_files.py notes "$$sha256" "$(QUENCH_GIT_SHA)" build/release/notes.md
 	@cat "$(RELEASE_SHA256)"

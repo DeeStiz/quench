@@ -50,6 +50,11 @@ qd_decoder *qd_decoder_new(qd_model *m) {
     return NULL;
   }
   d->has_packed_alt = !qd_binding(m, "ple.packed.1", &d->packed_alt);
+#ifdef __APPLE__
+  // Times every pass with precise timestamps, which slow it down.
+  if (getenv("QUENCH_TRACE_VERIFY") && !stage_profiling())
+    stage_profile_dispatches(1);
+#endif
   return d;
 }
 
@@ -421,11 +426,9 @@ variant *qd_dl_find_variant(qd_decoder *d, const qd_op *ops, uint32_t count,
   return oldest;
 }
 
-// Replay d->ops as one submission of separately saved segments, each
-// starting at starts[i], with a barrier between segments. ready(d) runs
-// between encoding and commit. A failed run ends the session.
-// Patch the saved variants of d->ops' segments and replay them onto the
-// device's op list, with d->plan as the combined barrier plan. Unless
+// Patch the saved variants of d->ops' segments, each starting at starts[i],
+// and join their barrier plans in d->plan, with a barrier between segments.
+// used receives the variants, for qd_dl_encode or a run. Unless
 // d->in_flight_count is zero, only saved variants that the pending head
 // submission does not use may be patched; otherwise return 1 and change
 // nothing that the GPU reads.
@@ -459,10 +462,6 @@ int qd_dl_replay_segments(qd_decoder *d, const uint32_t *starts,
     used[s] = v;
   }
   for (uint32_t s = 0; s < segments; ++s) {
-    if (stage_replay_saved((uint32_t)used[s]->saved)) {
-      stage_truncate_ops(0);
-      return qd_dl_fail(d, "cannot replay the decode graph");
-    }
     memcpy(d->plan + starts[s], used[s]->plan, used[s]->count);
     if (s && !(s == 1 && skip_first_barrier))
       d->plan[starts[s]] = 1;
@@ -470,6 +469,22 @@ int qd_dl_replay_segments(qd_decoder *d, const uint32_t *starts,
   return 0;
 }
 
+static void saved_handles(variant *const *used, uint32_t segments,
+                          uint32_t handles[SEGMENTS]) {
+  for (uint32_t s = 0; s < segments; ++s)
+    handles[s] = (uint32_t)used[s]->saved;
+}
+
+// Encode the variants of qd_dl_replay_segments into slot.
+int qd_dl_encode(qd_decoder *d, uint32_t slot, variant *const *used,
+                 uint32_t segments) {
+  uint32_t handles[SEGMENTS];
+  saved_handles(used, segments, handles);
+  return stage_encode_saved_list(slot, handles, segments, d->plan);
+}
+
+// Run d->ops as one submission. ready(d) runs between encoding and commit. A
+// failed run ends the session.
 int qd_dl_submit_segments(qd_decoder *d, const uint32_t *starts,
                            uint32_t segments, uint32_t count,
                            int (*ready)(void *), double built,
@@ -478,7 +493,9 @@ int qd_dl_submit_segments(qd_decoder *d, const uint32_t *starts,
   if (qd_dl_replay_segments(d, starts, segments, count, used, skip_first_barrier))
     return -1;
   double patched = qd_dl_now();
-  double seconds = stage_run_mask_then(0, count, d->plan, ready, d);
+  uint32_t handles[SEGMENTS];
+  saved_handles(used, segments, handles);
+  double seconds = stage_run_saved_list(handles, segments, d->plan, ready, d);
   if (seconds > 0) {
     double wait_s = stage_phase_seconds(3) + stage_gpu_seconds() +
                     stage_phase_seconds(4);
@@ -486,7 +503,6 @@ int qd_dl_submit_segments(qd_decoder *d, const uint32_t *starts,
   } else {
     d->last_wait_s = 0;
   }
-  stage_truncate_ops(0);
   if (!(seconds > 0)) {
     // A short row read abandons the encoded command buffer uncommitted; that
     // path is untested, so any failed submission ends the session.
@@ -558,10 +574,13 @@ int qd_dl_trunk_rows(qd_decoder *d, const uint32_t *tokens, uint32_t rows,
   if (verify && stage_profiling() && getenv("QUENCH_TRACE_VERIFY")) {
     uint32_t stamps = stage_stamp_count();
     for (uint32_t k = 0; k + 1 < stamps; ++k) {
-      uint32_t op = stage_stamp_op(k);
-      fprintf(stderr, "verify\t%u\t%u\t%u\t%s\t%.9f\n", d->position, rows, op,
-              stage_stamp_kernel(k),
+      uint32_t op = stage_stamp_op(k), end = stage_stamp_op(k + 1);
+      fprintf(stderr, "verify\t%u\t%u\t%u\t%.9f\t", d->position, rows, op,
               stage_stamp_seconds(k + 1) - stage_stamp_seconds(k));
+      // Kernels without a barrier between them share an interval.
+      for (uint32_t i = op; i < end && i < count; ++i)
+        fprintf(stderr, "%s%s", i > op ? "+" : "", d->ops[i].kernel);
+      fputc('\n', stderr);
     }
   }
   return qd_dl_trunk_advance(d, tokens, rows, verify, next);
@@ -900,8 +919,7 @@ int qd_decoder_prefill(qd_decoder *d, const uint32_t *ids, uint32_t count,
         return -1;
       }
       d->phases[1] += qd_dl_now() - t1;
-      int encoded = stage_encode_slot(0, 0, n, d->plan);
-      stage_truncate_ops(0);
+      int encoded = qd_dl_encode(d, 0, used, 1);
       if (encoded || qd_dl_ple_finish(d) || stage_commit_slot(0)) {
         d->broken = 1;
         qd_model_ple_slot(d->model, 0);

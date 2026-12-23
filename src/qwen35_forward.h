@@ -9,6 +9,7 @@
 #include "adapter.h"
 #include "qwen35.h"
 #include "qwen35_ops.h"
+#include "qwen35_step.h"
 #include "scratch_pool.h"
 #include "vision.h"
 
@@ -56,6 +57,9 @@ struct q35_forward {
   // The scratch requests are the same either way.
   int matrix_prefill;
   int kv_q4; // NVFP4 attention caches (opt-in; head_dim 256)
+  // Decode steps and verify blocks take the src/qwen35_step.metal kernels
+  // (needs q35_forward_steps). Off: the kernels of a one-row prefill chunk.
+  int step;
 
   q35_matrix embed, head, loop_proj;
   uint32_t norm_f, loop_scale, loop_decay, loop_initial;
@@ -94,16 +98,23 @@ struct q35_forward {
 // writes every row's logits and greedy ID (row_tokens), saves the
 // GatedDeltaNet state and inputs into the per-visit save buffers, and
 // requires them to be bound.
-enum { Q35_VERIFY = 2, Q35_VERIFY_ROWS = 8 };
+enum { Q35_VERIFY = 2, Q35_STEP = 3, Q35_VERIFY_ROWS = 8 };
 int q35_forward_build(q35_forward *f, uint32_t start, uint32_t rows, int logits,
                       qd_op *ops, uint32_t max_ops, uint32_t *out_count);
 
-// Build, without running it, the largest graph the engine takes: a whole
-// chunk (or the capacity when smaller) at position 0 with the head. The
-// engine does this once when it opens, before any other graph, and the
-// planner does the same, so every later graph takes its scratch from these
-// buffers (src/scratch_pool.h) and the pool stays at one chunk's working set.
-int q35_forward_prime(q35_forward *f, uint32_t chunk, qd_op *ops, uint32_t max_ops);
+// Rows of the longest verify block the capacity holds.
+uint32_t q35_verify_rows(const q35_forward *f);
+
+// Whether every shape of the checkpoint fits the decode kernels.
+int q35_forward_steps(const q35_forward *f);
+
+// Build, without running them, the graphs an engine takes its scratch from:
+// a whole chunk (or the capacity when smaller) at position 0 with the head,
+// then with copies a whole verify block, then a decode step. The engine does
+// this once when it opens, before any other graph, and the memory planner
+// does the same, so scratch_bytes and the plan cover every later graph
+// (src/scratch_pool.h).
+int q35_forward_prime(q35_forward *f, uint32_t chunk, int copies, qd_op *ops, uint32_t max_ops);
 
 // After a Q35_VERIFY block, return every GatedDeltaNet visit to its state
 // after the block's first keep rows: restore the saved state and rerun the

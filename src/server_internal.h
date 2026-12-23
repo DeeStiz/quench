@@ -8,9 +8,11 @@
 #include "decision.h"
 #include "engine.h"
 #include "hardware.h"
+#include "int8_prefill.h"
 #include "lane_abi.h"
 #include "server_catalog.h"
 #include "server_embed.h"
+#include "server_http.h"
 #include "server_lanes.h"
 #include "server_media.h"
 #include "server_memory.h"
@@ -27,8 +29,6 @@
 #include <stdint.h>
 
 enum {
-  MAX_HEADER = 65536,
-  MAX_BODY = 256 << 20,
   MAX_MODELS = 16,
   // Two extra engine slots: a discovered checkpoint and its replacement.
   ENGINE_SLOTS = MAX_MODELS + 2,
@@ -45,6 +45,7 @@ typedef struct {
   int kv_cache_q4;
   double park_gib;
   int park_set;
+  qd_prefill prefill; // --prefill
 } cache_settings;
 
 typedef struct {
@@ -70,6 +71,7 @@ typedef struct {
 
 typedef struct {
   const char *metallib, *key, *image_lane_lib, *voice_lane_lib, *media_bin;
+  sa_rules access; // the listening address and the web pages allowed
   const char *tts_voice; // default reference clip for Qwen3-TTS (--tts-voice)
   model_slot models[ENGINE_SLOTS];
   cache_settings discovery_cache;
@@ -115,29 +117,6 @@ typedef struct {
 } config;
 
 typedef struct {
-  int fd;
-  int broken; // socket error or failed write
-  int sse;    // the event-stream head is out: an error follows as an event
-  int probed; // a queued request already asked whether its client left
-  int anthropic; // emit Anthropic error / SSE framing (/v1/messages)
-  unsigned retry_after; // seconds, for the Retry-After of a refusal
-  int profile;
-  double send_s;
-} connection;
-
-typedef struct {
-  char method[16], path[256];
-  char *authorization;
-  char *x_api_key;
-  char *content_type;
-  char *request_id;
-  char *user_agent;
-  int http11; // the request line says HTTP/1.1: interim responses are allowed
-  char *body;
-  size_t body_len;
-} request;
-
-typedef struct {
   config *cfg;
   qs_catalog *catalog;
   char published_name[256];
@@ -149,6 +128,7 @@ typedef struct {
   qe_lane embeddings;
   uint32_t active;
   char active_draft[64];
+  char active_prefill[8]; // "int8" or "bf16"; empty without an engine
   int active_dflash_cap;
   qd_engine *engine;
   uint64_t engine_gen;
@@ -195,20 +175,6 @@ void speech_end(server *s, int cold);
 int find_media_slot(const media_slot *slots, uint32_t count,
                     const char *requested);
 
-// HTTP framing, response, and URL helpers (server_http.c).
-int send_all(connection *c, const char *data, size_t len);
-int gone(connection *c);
-const char *status_text(int status);
-void respond(connection *c, int status, const char *type, const char *body,
-             size_t len);
-void respond_json(connection *c, int status, json_t *body);
-void respond_error(connection *c, int status, const char *type,
-                   const char *code, const char *message);
-int read_request(connection *c, request *r);
-void request_free(request *r);
-void open_stream(connection *c);
-void url_decode(const char *src, char *dst, size_t size);
-
 // Model catalog and queue status HTTP handlers (server_catalog_http.c).
 json_t *model_json(server *s, uint32_t i, int opencode);
 json_t *discovered_json(server *s, const qs_entry *e, int opencode);
@@ -217,7 +183,7 @@ json_t *lookup_non_llm(server *s, const char *id);
 void queue_status(server *s, connection *c);
 
 // CLI parsing and --plan output helpers (server_cli.c).
-enum cache_key { CACHE_KV, CACHE_CAPACITY, CACHE_PARK, CACHE_KEYS };
+enum cache_key { CACHE_KV, CACHE_CAPACITY, CACHE_PARK, CACHE_PREFILL, CACHE_KEYS };
 char *read_key(const char *path);
 int usage_exit(const char *message);
 int server_help(void); // src/server_help.c

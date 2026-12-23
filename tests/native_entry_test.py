@@ -38,6 +38,7 @@ def run(command):
     env = os.environ.copy()
     for key in ("QUENCH_KV_CACHE", "QUENCH_PICKED_PARTS", "QUENCH_REFERENCE_PICKED"):
         env.pop(key, None)
+    env["QUENCH_QWEN4_VERIFY"] = "rows"  # the reference has no matrix-unit verification
     # reference_generate.py refuses to measure under memory pressure; wait it out.
     for attempt in range(6):
         done = subprocess.run(command, capture_output=True, text=True, env=env)

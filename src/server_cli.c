@@ -76,6 +76,8 @@ enum cache_key cache_key_for(const char *option) {
     return CACHE_CAPACITY;
   if (!strcmp(option, "--park-gib"))
     return CACHE_PARK;
+  if (!strcmp(option, "--prefill"))
+    return CACHE_PREFILL;
   return CACHE_KEYS;
 }
 
@@ -89,6 +91,9 @@ int cache_value(cache_settings *cache, enum cache_key key, const char *value) {
     if (parse_int(value, 64, QD_ENGINE_MAX_CAPACITY, &capacity))
       return usage_exit("capacity outside 64-131,200");
     cache->capacity = (uint32_t)capacity;
+  } else if (key == CACHE_PREFILL) {
+    if (qd_prefill_parse(value, &cache->prefill))
+      return usage_exit("invalid --prefill (use auto, bf16 or int8)");
   } else {
     if (parse_real(value, 0, 0x1p34, &cache->park_gib) || cache->park_gib >= 0x1p34)
       return usage_exit("invalid --park-gib");
