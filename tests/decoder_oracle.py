@@ -10,7 +10,9 @@ and native adds the same in the checkpoint's own precision on the GPU. compare p
 and feeds the rest back one ID at a time, so it covers chunked prefill and
 single-row decoding. Quench must stay as close to the float32 logits as the
 reference's own precision does (within a factor), with the same greedy IDs
-wherever the float32 margin is clear. native and compare use the GPU: run them in
+wherever the float32 margin is clear. A file with F16 scales, such as Llama's, is
+held to a mean KL of F16_KL instead: mlx-lm runs it in F16, which is finer than
+the BF16 that Quench keeps between kernels. native and compare use the GPU: run them in
 an exclusive window. yarn prints the loss on this repository's text with the scale
 that mlx-lm gives YaRN's sine and cosine and with none, for checkpoints that
 name one the references don't read (docs/runtime.md#shared-decoder).
@@ -20,7 +22,10 @@ import sys
 
 import numpy as np
 
-from lfm3_oracle import ROOT, STEPS, compare
+from lfm3_oracle import ROOT, STEPS
+import lfm3_oracle
+
+F16_KL = 0.002
 
 
 def tokenizer(model):
@@ -103,6 +108,16 @@ def native(model, saved):
     for i in range(sum(name.startswith("ids") for name in result)):
         result[f"native{i}"] = np.array(logits(net, result[f"ids{i}"].tolist())[-STEPS - 1:-1])
     np.savez(saved, **result)
+
+
+def f16(model):
+    import mlx.core as mx
+    return any(x.dtype == mx.float16 for path in Path(model).glob("*.safetensors")
+               for x in mx.load(str(path)).values())
+
+
+def compare(model, saved, cli, metallib):
+    lfm3_oracle.compare(model, saved, cli, metallib, F16_KL if f16(model) else None)
 
 
 def yarn(model):

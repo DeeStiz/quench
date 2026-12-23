@@ -91,7 +91,7 @@ def distance(truth, x):
     return (np.exp(p) * (p - q)).sum(-1), np.abs(truth - x).max(-1)
 
 
-def compare(model, saved, cli, metallib):
+def compare(model, saved, cli, metallib, limit=None):
     truth = np.load(saved)
     cases = []
     while f"ids{len(cases)}" in truth:
@@ -118,9 +118,9 @@ def compare(model, saved, cli, metallib):
             order = np.sort(f32, -1)
             clear = order[:, -1] - order[:, -2] > 0.5
             same = got.argmax(-1) == f32.argmax(-1)
-            ok = same[clear].all() and kl.mean() < 4 * kl0.mean() + 1e-3
+            ok = same[clear].all() and kl.mean() < (limit or 4 * kl0.mean() + 1e-3)
             failed |= not ok
-            print(f"case {i}: KL {kl.mean():.2e} (reference BF16 {kl0.mean():.2e}), largest logit "
+            print(f"case {i}: KL {kl.mean():.2e} (reference's own precision {kl0.mean():.2e}), largest logit "
                   f"error {worst.max():.2f} ({worst0.max():.2f}), greedy {same.sum()}/{STEPS}: "
                   f"{'ok' if ok else 'FAILED'}")
     sys.exit(failed)
