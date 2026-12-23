@@ -2,13 +2,65 @@
 
 Changes in each release, newest first. The archives and their checksums are on the [releases page](https://github.com/DeeStiz/quench/releases).
 
-## Unreleased
+## 0.3.0
 
-- **Replies in the form you ask for.** `response_format` holds a reply to JSON or to a JSON Schema, and `tool_choice` can require a tool call or name the function. 0.2.0 refuses these requests, and older versions ignored the fields. Apple's Foundation Models framework can use guided generation with Quench. See [structured replies](docs/server-api.md#structured-replies).
-- **Claude Code works with its tools.** Its requests got a 400, because `/v1/messages` refused system messages inside a conversation and `adaptive` thinking. It now takes both, follows `output_config.effort`, and leaves out tools marked `defer_loading` until they are needed. A tool result without content no longer fails. See [how to connect it](docs/server.md#claude-code).
-- **Codex.** The server answers `/v1/responses`, the only API that current versions of the Codex CLI speak, with streaming, function tools, reasoning and output schemas. With `model_catalog_url` set to `/v1/codex/models`, Codex also learns each model's context and efforts. See [the setup](docs/server.md#codex) and [what is supported](docs/server-api.md#responses-api).
-- **Each model's real thinking options.** The model lists say whether a model thinks, whether that can be turned off, which efforts it has and which is the default. OpenCode showed low, medium and high for every model, even those that don't think, and now shows the real ones. `reasoning_effort: "none"` on DeepSeek-R1-0528-Qwen3, which always thinks, now gets a 400 instead of being ignored. See [thinking options](docs/server-api.md#thinking-options).
-- **Qwen3.5 4B and Ornith-1.5 think by default**, as their own templates do. Send `reasoning_effort: "none"` for the quick replies they gave before.
+Quench runs five more models, works with Codex, and can hold a reply to a JSON Schema.
+
+### New models
+
+Speeds are for a 4,096-token prompt and 256 new tokens on an M5 Max with 48 GB, next to mlx-lm on the same files.
+
+| Model | Quench | mlx-lm | First token | mlx-lm |
+| --- | ---: | ---: | ---: | ---: |
+| [GLM-4.7-Flash 4-bit](https://huggingface.co/mlx-community/GLM-4.7-Flash-4bit) | 113 tokens/s | 78 tokens/s | 0.97 s | 1.56 s |
+| [Gemma 4 E2B 4-bit](https://huggingface.co/mlx-community/gemma-4-e2b-it-4bit) | 231 tokens/s | 133 tokens/s | 0.42 s | 0.18 s |
+| [Gemma 4 E4B 4-bit](https://huggingface.co/lmstudio-community/gemma-4-E4B-it-MLX-4bit) | 91 tokens/s | 80 tokens/s | 1.03 s | 0.65 s |
+| [Llama 3.2 1B 4-bit](https://huggingface.co/mlx-community/Llama-3.2-1B-Instruct-4bit) | 450 tokens/s | 364 tokens/s | 0.17 s | 0.17 s |
+| [Qwen3 0.6B 4-bit](https://huggingface.co/mlx-community/Qwen3-0.6B-4bit) | 392 tokens/s | 379 tokens/s | 0.13 s | 0.14 s |
+
+- **All five take text only**, including Gemma 4 E2B and E4B. Other sizes of Qwen3, and Llama 3.1 8B, use the same code but have not been tested in full. See [what each family supports](docs/runtime.md#running-a-model). ([#64](https://github.com/DeeStiz/quench/pull/64), [#65](https://github.com/DeeStiz/quench/pull/65), [#71](https://github.com/DeeStiz/quench/pull/71), [#84](https://github.com/DeeStiz/quench/pull/84), [#87](https://github.com/DeeStiz/quench/pull/87))
+- **More MLX files of Gemma 4, Qwen3.5 and Qwen3.8.** Files with 5 or 6-bit weights open, and so do files that mix widths, such as oQ4e. Gemma 4 also takes 8-bit files. ([#60](https://github.com/DeeStiz/quench/pull/60), [#66](https://github.com/DeeStiz/quench/pull/66))
+- **NemoChonk's oQ4e file** opens [without a conversion](docs/nemochonk.md#mlx-files). It needs a Mac with 96 GB. We do not have one, so we tested its parts but never ran the whole model. ([#63](https://github.com/DeeStiz/quench/pull/63))
+
+### New
+
+- **Replies in the form you ask for.** `response_format` holds a reply to JSON or to a JSON Schema, and `tool_choice` can require a tool call or name the function. 0.2.0 refuses these requests, and older versions ignored the fields. Apple's Foundation Models framework can use guided generation with Quench. See [structured replies](docs/server-api.md#structured-replies). ([#62](https://github.com/DeeStiz/quench/pull/62))
+- **Codex.** The server answers `/v1/responses`, the only API that current versions of the Codex CLI speak, with streaming, function tools, reasoning and output schemas. With `model_catalog_url` set to `/v1/codex/models`, Codex also learns each model's context and efforts. See [the setup](docs/server.md#codex) and [what is supported](docs/server-api.md#responses-api). ([#70](https://github.com/DeeStiz/quench/pull/70), [#78](https://github.com/DeeStiz/quench/pull/78))
+- **Each model's real thinking options.** The model lists say whether a model thinks, whether that can be turned off, which efforts it has and which is the default. OpenCode showed low, medium and high for every model, even those that don't think, and now shows the real ones. See [thinking options](docs/server-api.md#thinking-options). ([#76](https://github.com/DeeStiz/quench/pull/76))
+- **Longer conversations.** Nemotron-H, Qwen3.5 and Qwen3.8 run up to 262,144 tokens, twice as many as before. `--capacity max` takes the longest context that fits your Mac, and `quench check` prints the model's own maximum. See [longest context](docs/memory-planning.md#longest-context). ([#81](https://github.com/DeeStiz/quench/pull/81), [#83](https://github.com/DeeStiz/quench/pull/83), [#88](https://github.com/DeeStiz/quench/pull/88))
+- **Faster prompts on Muse Glimmer, as an option.** On an M5, `--prefill int8` reads prompts with 8-bit inputs. The first token after 8,192 tokens came after 8.7 seconds instead of 13.0. It is off by default because it rounds more. See the [guide](docs/int8-prefill.md). ([#59](https://github.com/DeeStiz/quench/pull/59))
+
+### Faster
+
+Each row compares the code just before a change with the code just after it, on an M5 Max with 48 GB.
+
+| Model | Measured | Before | After |
+| --- | --- | ---: | ---: |
+| Qwen4 35B-A3B MLX 4-bit with DFlash2 | Finding a bug | 155 tokens/s | 255 tokens/s |
+| Qwen4 35B-A3B MLX 4-bit with DFlash2 | Writing a module | 152 tokens/s | 216 tokens/s |
+| Muse Glimmer 1.5 30B with DFlash-2 | Editing a file | 176 tokens/s | 210 tokens/s |
+| Gemma 4 12B 4-bit | Writing 256 tokens after a 4,096-token prompt, no drafts | 51.2 tokens/s | 62.9 tokens/s |
+| Qwen3.8 27B 4-bit | Loading, right after Qwen4 was closed | 4.1 s | 1.6 s |
+| Gemma 4 26B-A4B 4-bit | Loading, right after Qwen4 was closed | 3.9 s | 1.7 s |
+
+- Weights that Quench has to copy no longer leave a second copy in macOS's file cache. That was 11.5 GiB for Qwen3.8 27B. ([#90](https://github.com/DeeStiz/quench/pull/90), [#91](https://github.com/DeeStiz/quench/pull/91))
+- On an M5, Qwen4 checks seven or eight drafted tokens at once with 3 to 11% less GPU time. ([#58](https://github.com/DeeStiz/quench/pull/58))
+- Muse Glimmer now copies repeated passages from the prompt, also without a draft model. ([#77](https://github.com/DeeStiz/quench/pull/77))
+
+The other rows are from [#68](https://github.com/DeeStiz/quench/pull/68) and [#72](https://github.com/DeeStiz/quench/pull/72).
+
+### Changed
+
+- **Qwen3.5 4B and Ornith-1.5 think by default**, as their own templates do. Send `reasoning_effort: "none"` for the quick replies they gave before. ([#79](https://github.com/DeeStiz/quench/pull/79))
+- The server now follows `strict` on a function and `parallel_tool_calls: false`, and on `/v1/messages` also `output_config.format` and `disable_parallel_tool_use`. 0.2.0 ignored them. A schema it cannot enforce returns error 400. ([#62](https://github.com/DeeStiz/quench/pull/62))
+- A `--capacity` past the model's own maximum stops the server from starting, and the message names the limit. ([#81](https://github.com/DeeStiz/quench/pull/81))
+- Gemma 4 12B writes with new GPU code that rounds differently, so a reply can differ from the one 0.2.0 gave. On raw text it missed two of our accuracy limits, and we accepted that for the speed. On chat prompts it met them. [The numbers](docs/experiments.md#december-22-2026-gemma-4-decode-kernels) are in the report. `QUENCH_GEMMA4_DECODE=rows` brings back the old code. ([#68](https://github.com/DeeStiz/quench/pull/68))
+- On an M5, Qwen4 with drafts can choose differently from plain decoding when two tokens are almost equally likely. `QUENCH_QWEN4_VERIFY=rows` brings back the exact check. ([#58](https://github.com/DeeStiz/quench/pull/58))
+- The MLX 4-bit version of Qwen4 can also reply differently than in 0.2.0. ([#72](https://github.com/DeeStiz/quench/pull/72))
+
+### Fixed
+
+- **Claude Code works with its tools.** Its requests got a 400, because `/v1/messages` refused system messages inside a conversation and `adaptive` thinking. It now takes both, follows `output_config.effort`, and leaves out tools marked `defer_loading` until they are needed. A tool result without content no longer fails. See [how to connect it](docs/server.md#claude-code). ([#69](https://github.com/DeeStiz/quench/pull/69))
 
 ## 0.2.0
 

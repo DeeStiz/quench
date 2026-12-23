@@ -6,7 +6,7 @@
   </picture>
 </p>
 
-Quench runs open language models on your Mac: Qwen, Gemma, Nemotron, LFM and [others](#supported-models-and-lanes). Ask a question in the terminal, or start a server for the apps you already use, with the OpenAI or Anthropic API. Quench itself is a 3 MB download and needs neither Python nor Xcode.
+Quench runs open language models on your Mac: Qwen, Gemma, Nemotron, LFM and [others](#supported-models-and-lanes). Ask a question in the terminal, or start a server for the apps you already use, with the OpenAI or Anthropic API. Quench itself is a 4 MB download and needs neither Python nor Xcode.
 
 On an M5 Max with 48 GB, Qwen3.5 4B writes [175 tokens per second](docs/experiments.md#december-22-2026-qwen35-decode-kernels) and Gemma 4 26B writes [98](docs/experiments.md#december-22-2026-seven-models-on-one-4096-token-prompt), both after a 4,096-token prompt.
 
@@ -65,7 +65,7 @@ Then point any app for the OpenAI API at `http://127.0.0.1:8090/v1`, with the mo
 
 The memory column is Quench's own estimate, with room for a 65,536-token conversation. The speeds are from an M5 Max with 48 GB, with 4-bit weights, and each links to its test. In the tests of the middle three, which share a prompt, mlx-lm wrote 157, 49 and 74 tokens per second.
 
-To download another model, put its full Hugging Face name after `hf download` and the part after the slash in the folder name, as in step 2. GGUF files do not work. Quench also runs Qwen3.8 27B, Nemotron 3.5, Inkling-2 Mini and Muse Glimmer 1.5, and Mistral 5 NemoChonk after [a conversion](docs/nemochonk.md#converted-checkpoint).
+To download another model, put its full Hugging Face name after `hf download` and the part after the slash in the folder name, as in step 2. GGUF files do not work. Quench also runs Qwen3.8 27B, GLM-4.7-Flash, Nemotron 3.5, Inkling-2 Mini and Muse Glimmer 1.5, small Qwen3 and Llama 3 models, and Mistral 5 NemoChonk after [a conversion](docs/nemochonk.md#converted-checkpoint).
 
 **Qwen4** reaches that speed with a draft model, a small one that proposes tokens for the large one to check. `run` and `serve` find it on their own. About 13 GB of the download stays on disk and is read as needed. The publisher asks you to accept terms on the model's page and to sign in with `hf auth login`. The model is an "abliterated" variant, meaning its refusals were removed.
 

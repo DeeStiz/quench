@@ -19,11 +19,11 @@ Nothing is uploaded by any of these. A later commit that changes a program or a 
 Tag the commit that the archive was built from. `quench --version` prints it.
 
 ```sh
-git tag v0.2.0 COMMIT
-git push origin v0.2.0
-gh release create v0.2.0 -R DeeStiz/quench --verify-tag --title "Quench 0.2.0" --notes-file build/release/notes.md \
-  build/release/quench-v0.2.0-macos-arm64.tar.gz build/release/quench-v0.2.0-macos-arm64.tar.gz.sha256 \
-  build/release/quench-0.2.0.arm64_tahoe.bottle.tar.gz
+git tag v0.3.0 COMMIT
+git push origin v0.3.0
+gh release create v0.3.0 -R DeeStiz/quench --verify-tag --title "Quench 0.3.0" --notes-file build/release/notes.md \
+  build/release/quench-v0.3.0-macos-arm64.tar.gz build/release/quench-v0.3.0-macos-arm64.tar.gz.sha256 \
+  build/release/quench-0.3.0.arm64_tahoe.bottle.tar.gz
 ```
 
 Then copy `build/release/quench.rb` to `Formula/quench.rb` in `DeeStiz/homebrew-tap` and push. The formula downloads from the release, so publish the release first. Check the result with `brew install deestiz/tap/quench`.
@@ -59,7 +59,7 @@ The message is a window titled “quench” Not Opened. It says "Apple could not
 - **Clear the mark from the whole folder.** The release text tells people to do this, and it worked in our test.
 
   ```sh
-  xattr -dr com.apple.quarantine quench-v0.2.0-macos-arm64
+  xattr -dr com.apple.quarantine quench-v0.3.0-macos-arm64
   ```
 
 - **Allow it in System Settings.** We have not tried this. [Apple's steps](https://support.apple.com/guide/mac-help/mh40616/mac): within about an hour of the warning, open System Settings > Privacy & Security, go to Security, click Open, then Open Anyway, and enter your login password. That allows the program you tried to start, and Quench has five.
