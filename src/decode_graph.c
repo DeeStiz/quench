@@ -238,6 +238,8 @@ static const qd_signature signatures[] = {
     {"moe_shared_down_q4_r7", 6, BIT(5), BIT(1) | BIT(2) | BIT(3)},
     {"moe_shared_down_q4_r8", 6, BIT(5), BIT(1) | BIT(2) | BIT(3)},
     {"moe_routed_glu", 9, BIT(8), SPAN(1, 6)},
+    {"mtp_correct_residual", 4, BIT(3), 0},
+    {"moe_routed_down_parallel", 8, BIT(7), BIT(1) | BIT(2) | BIT(3)},
     {"moe_routed_down_combine", 8, BIT(7), BIT(1) | BIT(2) | BIT(3)},
     // GPU top-64 and stochastic draft sampling.
     {"vocab_topk_pass1", 5, BIT(2) | BIT(3) | BIT(4), 0},

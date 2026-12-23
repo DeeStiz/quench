@@ -1879,6 +1879,30 @@ kernel void moe_routed_glu(
     out[(row * 8 + g.y) * 512 + col] = B(gate * gate_probability(gate)) * up;
 }
 
+inline B routed_down_rank(device const B *xj, device const FileWord *routed,
+                          device const FileBF16 *routed_s, device const FileBF16 *routed_b,
+                          uint expert, uint col, uint lane) {
+  float4 x0 = float4(*(device const bfloat4 *)(xj));
+  float4 x1 = float4(*(device const bfloat4 *)(xj + 4));
+  float4 x2 = float4(*(device const bfloat4 *)(xj + 8));
+  float4 x3 = float4(*(device const bfloat4 *)(xj + 12));
+  float total = (((x0.x + x0.y) + x0.z) + x0.w) +
+                (((x1.x + x1.y) + x1.z) + x1.w) +
+                (((x2.x + x2.y) + x2.z) + x2.w) +
+                (((x3.x + x3.y) + x3.z) + x3.w);
+  uint base = (expert * 2048 + col) * 512 + lane * 16;
+  uint widx = base / 8;
+  uint w0 = routed[widx], w1 = routed[widx + 1];
+  float p0 = fma(x0.w, float((w0 >> 12) & 15), fma(x0.z, float((w0 >> 8) & 15), fma(x0.y, float((w0 >> 4) & 15), x0.x * float(w0 & 15))));
+  float p1 = fma(x1.w, float((w0 >> 28) & 15), fma(x1.z, float((w0 >> 24) & 15), fma(x1.y, float((w0 >> 20) & 15), x1.x * float((w0 >> 16) & 15))));
+  float p2 = fma(x2.w, float((w1 >> 12) & 15), fma(x2.z, float((w1 >> 8) & 15), fma(x2.y, float((w1 >> 4) & 15), x2.x * float(w1 & 15))));
+  float p3 = fma(x3.w, float((w1 >> 28) & 15), fma(x3.z, float((w1 >> 24) & 15), fma(x3.y, float((w1 >> 20) & 15), x3.x * float((w1 >> 16) & 15))));
+  float dot = ((p0 + p1) + p2) + p3;
+  uint gr = base / 64;
+  B val = B(simd_sum(fma(float(routed_s[gr]), dot, float(routed_b[gr]) * total)));
+  return val;
+}
+
 // Pure Q4 routed-expert down projection fused with weighted combine + shared
 // expert sum. Loops over all 8 routed experts per (row, col), eliminating the
 // projected scratch buffer and 40 moe_one_combine dispatches/barriers. Bit-exact
@@ -1895,30 +1919,44 @@ kernel void moe_routed_down_combine(
   device const B *w = weights + row * 8;
   B sum = 0;
   for (uint j = 0; j < 8; ++j) {
-    device const B *xj = xr + j * 512;
-    float4 x0 = float4(*(device const bfloat4 *)(xj));
-    float4 x1 = float4(*(device const bfloat4 *)(xj + 4));
-    float4 x2 = float4(*(device const bfloat4 *)(xj + 8));
-    float4 x3 = float4(*(device const bfloat4 *)(xj + 12));
-    float total = (((x0.x + x0.y) + x0.z) + x0.w) +
-                  (((x1.x + x1.y) + x1.z) + x1.w) +
-                  (((x2.x + x2.y) + x2.z) + x2.w) +
-                  (((x3.x + x3.y) + x3.z) + x3.w);
-    uint base = (id[j] * 2048 + col) * 512 + lane * 16;
-    uint widx = base / 8;
-    uint w0 = routed[widx], w1 = routed[widx + 1];
-    float p0 = fma(x0.w, float((w0 >> 12) & 15), fma(x0.z, float((w0 >> 8) & 15), fma(x0.y, float((w0 >> 4) & 15), x0.x * float(w0 & 15))));
-    float p1 = fma(x1.w, float((w0 >> 28) & 15), fma(x1.z, float((w0 >> 24) & 15), fma(x1.y, float((w0 >> 20) & 15), x1.x * float((w0 >> 16) & 15))));
-    float p2 = fma(x2.w, float((w1 >> 12) & 15), fma(x2.z, float((w1 >> 8) & 15), fma(x2.y, float((w1 >> 4) & 15), x2.x * float(w1 & 15))));
-    float p3 = fma(x3.w, float((w1 >> 28) & 15), fma(x3.z, float((w1 >> 24) & 15), fma(x3.y, float((w1 >> 20) & 15), x3.x * float((w1 >> 16) & 15))));
-    float dot = ((p0 + p1) + p2) + p3;
-    uint gr = base / 64;
-    B val = B(simd_sum(fma(float(routed_s[gr]), dot, float(routed_b[gr]) * total)));
+    B val = routed_down_rank(xr + j * 512, routed, routed_s, routed_b, id[j], col, lane);
     if (!lane)
       sum = B(sum + B(val * w[j]));
   }
   if (!lane)
     out[row * 2048 + col] = B(sum + shared_out[row * 2048 + col]);
+}
+
+// One SIMD group per expert, two adjacent output columns. Round the
+// weighted values before reducing in the same rank order as the serial path.
+kernel void moe_routed_down_parallel(
+    device const B *x,
+    device const FileWord *routed, device const FileBF16 *routed_s, device const FileBF16 *routed_b,
+    device const uint *ids, device const B *weights, device const B *shared_out,
+    device B *out, GROUP, LANE, uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup B partial[16];
+  uint slot = g.y * 8 + sg;
+  device const B *xr = x + slot * 512 + lane * 16;
+  for (uint ch = 0; ch < 2; ++ch) {
+    B val = routed_down_rank(xr, routed, routed_s, routed_b, ids[slot], g.x * 2 + ch, lane);
+    if (!lane)
+      partial[2 * sg + ch] = B(val * weights[slot]);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (!sg && lane < 2) {
+    B sum = 0;
+    for (uint rank = 0; rank < 8; ++rank)
+      sum = B(sum + partial[2 * rank + lane]);
+    uint index = g.y * 2048 + 2 * g.x + lane;
+    out[index] = B(sum + shared_out[index]);
+  }
+}
+
+// Each of Qwen4's four residual streams receives the same half-step.
+kernel void mtp_correct_residual(device const B *input, device const B *head,
+                                 device const B *target, device B *out, GLOBAL) {
+  uint channel = i % 2048;
+  out[i] = B(float(input[i]) + 0.5f * (float(head[channel]) - float(target[channel])));
 }
 
 // Verification of 5-8 rows. Unpack each pair of weight words once

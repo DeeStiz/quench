@@ -27,8 +27,7 @@
 // they were measured on (src/hardware.h). QUENCH_QWEN4_VERIFY=rows keeps the
 // kernels that give every row a single row's bytes; =matrix asks for the
 // matrix units on any GPU.
-static int matrix_verify(void) {
-  const char *route = getenv("QUENCH_QWEN4_VERIFY");
+static int matrix_verify(const char *route) {
   if (route && !strcmp(route, "rows"))
     return 0;
   if (route && !strcmp(route, "matrix"))
@@ -223,7 +222,9 @@ static int setup(qd_engine *e, const char *directory, const char *metallib) {
     const char *parts = getenv("QUENCH_PICKED_PARTS");
     qd_model_long_attention(e->model, parts ? (uint32_t)atoi(parts) : 32, 1);
     qd_model_fast_decode(e->model, 1);
-    qd_model_matrix_verify(e->model, matrix_verify());
+    const char *route = getenv("QUENCH_QWEN4_VERIFY");
+    if (!qd_model_rows_mtp(e->model, route, o->depth, batch, o->kv_cache_q4))
+      qd_model_matrix_verify(e->model, matrix_verify(route));
     if (o->kv_cache_q4)
       qd_model_quant_kv(e->model, 1);
     if (batch)

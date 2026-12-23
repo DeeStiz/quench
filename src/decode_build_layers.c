@@ -1082,9 +1082,9 @@ static void moe_grouped(qd_model *m, const moe *e, uint32_t x, uint32_t out,
        B(x, g[0], g[1], g[2], g[3], g[4], g[5], ids, hidden),
        NONE, 512 / 4, 8, rows, 128);
     // Interval 4: pure Q4 routed down fused with weighted combine + shared sum.
-    OP(m, "moe_routed_down_combine",
+    OP(m, m->rows_mtp ? "moe_routed_down_parallel" : "moe_routed_down_combine",
        B(hidden, d[0], d[1], d[2], ids, probs, sh_out, out),
-       NONE, HIDDEN / 4, rows, 1, 128);
+       NONE, HIDDEN / (m->rows_mtp ? 2 : 4), rows, 1, m->rows_mtp ? 256 : 128);
     return;
   }
   uint32_t logits = qd_db_alloc(m, PADDED * 256 * 2);
@@ -1338,9 +1338,9 @@ void qd_db_moe_block(qd_model *m, const moe *e, uint32_t x, uint32_t out,
        B(x, g[0], g[1], g[2], g[3], g[4], g[5], ids, hidden),
        NONE, 512 / 4, 8, rows, 128);
     // Interval 4: pure Q4 routed down fused with weighted combine + shared sum.
-    OP(m, "moe_routed_down_combine",
+    OP(m, m->rows_mtp ? "moe_routed_down_parallel" : "moe_routed_down_combine",
        B(hidden, d[0], d[1], d[2], ids, probs, sh_out, out),
-       NONE, HIDDEN / 4, rows, 1, 128);
+       NONE, HIDDEN / (m->rows_mtp ? 2 : 4), rows, 1, m->rows_mtp ? 256 : 128);
     return;
   }
   uint32_t logits = qd_db_alloc(m, PADDED * 256 * 2);
@@ -1689,6 +1689,14 @@ int qd_model_has_trellis(const qd_model *m) { return m->trellis; }
 
 void qd_model_matrix_verify(qd_model *m, int on) {
   m->matrix_verify = on;
+}
+
+int qd_model_rows_mtp(qd_model *m, const char *route, uint32_t depth, int batch, int quant_kv) {
+  m->rows_mtp = m->fast_decode && depth == 2 && batch && !quant_kv &&
+                route && !strcmp(route, "rows-mtp");
+  if (m->rows_mtp)
+    m->matrix_verify = 0;
+  return m->rows_mtp;
 }
 
 int qd_model_has_fast_decode(const qd_model *m) {
