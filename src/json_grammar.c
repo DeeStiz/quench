@@ -368,13 +368,23 @@ static int type_allows(const json_t *type, const json_t *v) {
   return 0;
 }
 
+// Without rounding: neighbouring integers above 2^53 are the same double.
+static int same_number(const json_t *x, const json_t *y) {
+  if (json_is_real(x) == json_is_real(y))
+    return json_is_real(x) ? json_real_value(x) == json_real_value(y)
+                           : json_integer_value(x) == json_integer_value(y);
+  double real = json_real_value(json_is_real(x) ? x : y);
+  return real >= -0x1p63 && real < 0x1p63 && real == floor(real) &&
+         (json_int_t)real == json_integer_value(json_is_real(x) ? y : x);
+}
+
 // Equal as JSON Schema counts it: 1 and 1.0 are the same number.
 static int same_value(const json_t *x, const json_t *y) {
   const char *key;
   json_t *v;
   size_t i;
   if (json_is_number(x) && json_is_number(y))
-    return json_number_value(x) == json_number_value(y);
+    return same_number(x, y);
   if (json_is_array(x) && json_is_array(y) && json_array_size(x) == json_array_size(y)) {
     json_array_foreach((json_t *)x, i, v)
       if (!same_value(v, json_array_get(y, i)))

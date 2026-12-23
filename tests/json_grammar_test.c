@@ -254,6 +254,7 @@ static const example k_examples[] = {
      {"\"\xf0\x9f\x98\x90\"", "\"a\""}},
     {"{\"type\":\"string\",\"pattern\":\"^a{2}{$\"}", {"\"aa{\""}, {"\"aa\""}},
     {"{\"type\":\"object\",\"required\":[\"a\",\"a\"]}", {"{\"a\":1}"}, {"{\"a\":1,\"a\":2}", "{}"}},
+    {"{\"enum\":[9007199254740992.0,7],\"type\":\"integer\"}", {"9007199254740992", "7"}, {"9007199254740993"}},
     {"{\"type\":\"string\",\"format\":\"date\"}", {"\"2026-12-22\""}, {"\"2026-13-01\"", "\"2026-1-1\"", "\"\""}},
     {"{\"type\":\"string\",\"format\":\"date-time\"}", {"\"2026-12-22T10:00:00Z\"", "\"2026-12-22T10:00:00.5+01:00\""},
      {"\"2026-12-22\"", "\"2026-12-22T25:00:00Z\"", "\"2026-12-22T10:00:00\""}},
@@ -273,6 +274,8 @@ static const struct {
 } k_refused[] = {
     {"{\"not\":{}}", "\"not\" is not supported (at #)"},
     {"false", "the schema \"false\" allows nothing (at #)"},
+    {"{\"const\":9007199254740993,\"enum\":[9007199254740992]}", "\"const\" leaves no value to choose (at #)"},
+    {"{\"const\":9007199254740993,\"enum\":[9007199254740992.0]}", "\"const\" leaves no value to choose (at #)"},
     {"3", "a schema must be an object (at #)"},
     {"{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"object\",\"patternProperties\":{}}}}",
      "\"patternProperties\" is not supported (at #/properties/a)"},
