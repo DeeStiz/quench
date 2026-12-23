@@ -188,7 +188,7 @@ scratch-pool-test: build/scratch_pool_test
 # the bytes their engines reported.
 GRAPH_SCRATCH := $(addprefix $(OBJ)/src/,scratch_pool.o decode_graph.o checkpoint.o \
   nemotron_h_graph.o nemotron_h_config.o qwen35_forward.o qwen35_ops.o qwen35_step.o qwen35_config.o \
-  inkling2_graph.o inkling2_config.o)
+  affine_format.o inkling2_graph.o inkling2_config.o)
 build/graph_scratch_test: $(OBJ)/tests/graph_scratch_test.o $(GRAPH_SCRATCH)
 	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -lm -o $@
 

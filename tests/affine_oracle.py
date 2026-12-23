@@ -1,4 +1,5 @@
-"""Gemma 4 in the MLX affine formats against mlx-lm and an FP32 forward (test oracles only).
+"""Gemma 4 and Qwen3.5 in the MLX affine formats against mlx-lm and an FP32 forward
+(test oracles only).
 
   python tests/affine_oracle.py widen MODEL COPY LAYOUT [noise]
   python tests/affine_oracle.py mlx MODEL build/chat_cli MLX.npz
@@ -237,7 +238,23 @@ class Gemma4:
         return np.tanh(logits / cap) * cap
 
 
-FAMILIES = {"gemma4": Gemma4, "gemma4_unified": Gemma4}
+class Qwen35:
+    def __init__(self, config):
+        from mlx_lm.models import qwen3_5
+        self.args = qwen3_5.TextModelArgs.from_dict(config["text_config"])
+        self.layer = lambda i: qwen3_5.DecoderLayer(self.args, i)
+        self.scale = 1
+        tied = config["text_config"].get("tie_word_embeddings", config.get("tie_word_embeddings"))
+        self.head = "model.embed_tokens" if tied else "lm_head"
+
+    def run(self, layer, i, h, causal):
+        return layer(h, None if layer.is_linear else causal(h.shape[1]))
+
+    def scores(self, logits):
+        return logits
+
+
+FAMILIES = {"gemma4": Gemma4, "gemma4_unified": Gemma4, "qwen3_5": Qwen35}
 
 
 def truth(model, saved, out, *only):

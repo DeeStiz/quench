@@ -23,6 +23,8 @@ int q35_ops_register(void);
 // precompilation); *count receives the length.
 const qd_signature *q35_ops_signatures(uint32_t *count);
 const char *const *q35_ops_kernels(uint32_t *count);
+// The kernels of 5 and 6-bit matrices, which neither of the lists has.
+const qd_signature *q35_wide_table(uint32_t *count);
 
 typedef struct {
   qd_op *ops;
@@ -57,7 +59,7 @@ void q35_matrix_linear(q35_graph *g, uint32_t x, q35_matrix w, uint32_t y,
                        uint32_t K, uint32_t N, uint32_t M);
 
 // q35_matrix_range for projections that may have many rows. At
-// Q35_ROWS_MIN rows or more, BF16 and affine Q4/Q8 matrices with K % 8 == 0
+// Q35_ROWS_MIN rows or more, BF16 and affine matrices with K % 8 == 0
 // take q35_matrix_rows; fewer rows keep the row kernels. Same bits either way.
 enum { Q35_ROWS_MIN = 8 };
 void q35_matrix_project(q35_graph *g, uint32_t x, q35_matrix w, uint32_t y,

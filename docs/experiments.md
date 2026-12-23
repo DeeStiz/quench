@@ -970,6 +970,40 @@ All nine runs wrote the same 256 IDs. Decoding is 24% faster than mlx-lm, and th
 
 To repeat it, run the tools named for [Qwen3](#december-22-2026-qwen3-on-the-shared-decoder) on this checkpoint.
 
+## December 23, 2026: MLX files with other widths for Qwen3.5
+
+Qwen3.5 and Qwen3.8 now [read](server-api.md#qwen35-weight-formats) 5 and 6-bit weights and files that mix 4, 5, 6 and 8 bits. As [for Gemma 4](#december-22-2026-mlx-files-with-other-widths-for-gemma-4), no published file was downloaded. `tests/affine_oracle.py widen` made copies of `Qwen3.5-0.8B-4bit` and `Qwen3.8-27B-4bit` on the 48 GiB M5 Max. The 5, 6 and 8-bit copies hold the 4-bit file's exact weights, so they test the format and say nothing about the quality of a real file at that width. The mixed copy has random low bits.
+
+**Files that loaded before give the same output.** All the kernels `main` had compile to the same code. On the 0.8B at 4 bits, the first 32 scores of four replies at chunks of 256 and 2,048, and 256 IDs with and without copied drafts, are those of `main` bit for bit.
+
+**Accuracy of the 0.8B.** Four prompts of 24 to 3,891 IDs against an FP32 pass on the CPU, over 32 forced IDs each. Every case met the limit, twice mlx-lm's mean KL plus 0.0001:
+
+| File | Mean KL, Quench | Mean KL, mlx-lm | Quench has FP32's top ID |
+| --- | ---: | ---: | ---: |
+| 4-bit | 0.00061 | 0.00080 | 126 of 128 |
+| 5-bit | 0.00055 | 0.00086 | 126 of 128 |
+| 6-bit | 0.00071 | 0.00172 | 126 of 128 |
+| 8-bit | 0.00071 | 0.00172 | 126 of 128 |
+| Mixed | 0.00071 | 0.00102 | 127 of 128 |
+
+- **Same weights, same scores.** Where they continue from the same IDs, the 5, 6 and 8-bit copies give the 4-bit file's scores bit for bit. The means differ because each file is scored on mlx-lm's reply to it.
+- **Against mlx-lm.** 18 of the 20 replies part from mlx-lm's within 256 IDs. FP32 prefers Quench's ID in 15 of them and mlx-lm's in three, by at most 0.15. Copied drafts changed no reply.
+
+**Speed of the 27B.** The [4,096-token rename prompt](../benchmarks/qwen35-formats-2026-12-23.csv) and 256 greedy tokens, one fresh process per setting:
+
+| Copy | Plain, tokens/s | Copied drafts, tokens/s | First token | mlx-lm, tokens/s | mlx-lm, first token |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 5-bit | 26.3 | 32.2 | 5.99 s | 25.3 | 5.17 s |
+| 6-bit | 22.9 | 27.2 | 6.32 s | 21.5 | 4.63 s |
+
+Quench's reply parts from mlx-lm's at the third ID, a near tie: after the first two, FP32's best three choices are within 0.09 of each other. Both copies gave the same reply in each engine.
+
+In mlx-lm the prompt was read once before the timed pass, in Quench not. `quench check` planned 19.679 GB for the 5-bit copy and 23.041 GB for the 6-bit one. The runs with copied drafts allocated 19.673 and 23.035 GB.
+
+**The 5 and 6-bit kernels.** `tests/qwen35_formats_gpu_test.py` stores the same weights at 8 bits, and all 698 results are equal bit for bit. It also compares the row kernels with an FP64 product. They round each weight to BF16, and against such weights their largest error is 0.0032 at 5 bits and 0.0035 at 6, with a limit of 0.0039. Against unrounded weights it is 0.0038 and 0.0064, so the rounding costs more than the arithmetic. The first run used unrounded weights and stopped at the first 6-bit shape with 0.00405, which a CPU product with rounded weights reproduces. The reference was changed and the limit was not.
+
+**The decode kernel test compares with real errors now.** `tests/qwen35_step_test.py` passed a row stride of 0, so the kernels it uses as a yardstick wrote all rows to one place. Their errors came out near 1, and its 28 comparisons could not fail. With the stride fixed those errors are 0.0020 to 0.0074, and on the GPU the decode kernels pass all 28 with the limit unchanged. That settles whether the kernels already on `main` are accurate enough. A 5% error put into a CPU copy of the kernels passed all 28 before and fails all 28 now. The test also refuses a yardstick above 0.05.
+
 ## December 21, 2026: ideas from Strata 0.2.37
 
 [Strata 0.2.37](https://github.com/Niko1221/Strata/releases/tag/v0.2.37) (MIT) reworked its Qwen4 engine. No code was taken from it.
