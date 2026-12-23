@@ -86,12 +86,16 @@ def kind(value):
         return "null"
     if isinstance(value, bool):
         return "boolean"
-    if isinstance(value, int):
+    if isinstance(value, int) or (isinstance(value, float) and value.is_integer()):
         return "integer"
     return {float: "number", str: "string", list: "array", dict: "object"}[type(value)]
 
 
 def same(a, b):
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(map(same, a, b))
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(same(a[k], b[k]) for k in a)
     return kind(a) == kind(b) and a == b
 
 
@@ -108,6 +112,8 @@ def valid(schema, value, root):
     if "enum" in schema and not any(same(e, value) for e in schema["enum"]):
         return False
     if "anyOf" in schema and not any(valid(s, value, root) for s in schema["anyOf"]):
+        return False
+    if not all(valid(s, value, root) for s in schema.get("allOf", [])):
         return False
     if "oneOf" in schema and sum(valid(s, value, root) for s in schema["oneOf"]) != 1:
         return False
@@ -184,6 +190,69 @@ def random_schema(rng, depth):
     return made
 
 
+VALUES = [None, True, False, 0, 1, 1.0, 2, -1, 0.5, "", "a", "b", "ab", [], [0], ["a"], [0, "a"], [[]], {},
+          {"a": 0}, {"a": "a"}, {"b": 1}, {"a": 1, "b": "a"}, {"c": None}, {"a": None, "c": 0}, {"a": {"a": 0}}]
+
+
+def untidy_schema(rng, depth):
+    """Keywords in any combination, most of them without a type."""
+    def inner():
+        return untidy_schema(rng, depth - 1) if depth else rng.choice([True, False, {}, {"type": "integer"}])
+
+    if rng.random() < 0.15:
+        return rng.choice([True, False, {}])
+    made = {}
+    if rng.random() < 0.5:
+        types = ["null", "boolean", "integer", "number", "string", "array", "object"]
+        made["type"] = rng.choice(types) if rng.random() < 0.7 else rng.sample(types, 2)
+    keywords = {
+        "const": lambda: rng.choice(VALUES),
+        "enum": lambda: rng.sample(VALUES, rng.randrange(1, 5)),
+        "anyOf": lambda: [inner() for _ in range(rng.randrange(1, 4))],
+        "oneOf": lambda: [inner() for _ in range(rng.randrange(1, 4))],
+        "allOf": lambda: [inner() for _ in range(rng.choice([1, 1, 2]))],
+        "properties": lambda: {n: inner() for n in rng.sample("abc", rng.randrange(1, 4))},
+        "required": lambda: rng.sample("abc", rng.randrange(3)),
+        "additionalProperties": inner,
+        "items": inner,
+        "prefixItems": lambda: [inner() for _ in range(rng.randrange(1, 3))],
+        "minItems": lambda: rng.randrange(3),
+        "maxItems": lambda: rng.randrange(3),
+        "minLength": lambda: rng.randrange(3),
+        "maxLength": lambda: rng.randrange(3),
+        "pattern": lambda: rng.choice(["^a", "b$", "^$"]),
+        "minimum": lambda: rng.choice([-1, 0, 0.5, 1]),
+        "maximum": lambda: rng.choice([0, 0.5, 1, 2]),
+        "exclusiveMinimum": lambda: rng.choice([-1, 0]),
+        "exclusiveMaximum": lambda: rng.choice([1, 2]),
+    }
+    for key in rng.sample(sorted(keywords), rng.choice([1, 1, 2, 2, 3])):
+        made[key] = keywords[key]()
+    return made
+
+
+def untidy(count, judge=None):
+    """Whatever the grammar of an untidy schema accepts must be valid."""
+    rng = random.Random(20261223)
+    schemas = [untidy_schema(rng, 2) for _ in range(count)]
+    texts = [json.dumps(v, separators=(",", ":")) for v in VALUES]
+    lines = "".join(json.dumps([s, texts]) + "\n" for s in schemas)
+    out = subprocess.run([sys.argv[1], "accept"], input=lines, capture_output=True, text=True, check=True)
+    answers = out.stdout.splitlines()
+    assert len(answers) == count, (len(answers), count)
+    taken, failures = 0, []
+    for schema, answer in zip(schemas, answers, strict=True):
+        if answer.startswith("refused"):
+            continue
+        taken += 1
+        for value, text, yes in zip(VALUES, texts, answer, strict=True):
+            if yes == "1" and not (judge or valid)(schema, value, schema):
+                failures.append(f"accepted but not valid: {text} for {json.dumps(schema)}")
+    print(f"json_grammar_test.py: {taken} of {count} untidy schemas taken, {len(failures)} failures")
+    assert taken > count // 10, taken
+    return failures
+
+
 def no_repeats(pairs):
     names = [k for k, _ in pairs]
     if len(names) != len(set(names)):
@@ -219,6 +288,7 @@ def main():
             if not valid(schema, value, schema):
                 failures.append(f"not valid: {text!r} for {declared}")
     assert len(groups) == len(schemas) + 1, (len(groups), len(schemas))
+    failures += untidy(6000)
     for line in failures[:20]:
         print("FAIL", line)
     print(f"json_grammar_test.py: {total} texts for {len(schemas)} schemas, {len(failures)} failures")

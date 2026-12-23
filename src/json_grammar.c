@@ -394,7 +394,38 @@ static uint32_t anything(qjs_builder *b) {
   return qg_call(b->g, qjs_is_plain(b) ? any_text(b) : b->any, QG_END);
 }
 
-// The given values, those of the schema's type only.
+// Equal as JSON Schema counts it: 1 and 1.0 are the same number.
+static int same_value(const json_t *x, const json_t *y) {
+  const char *key;
+  json_t *v;
+  size_t i;
+  if (json_is_number(x) && json_is_number(y))
+    return json_number_value(x) == json_number_value(y);
+  if (json_is_array(x) && json_is_array(y) && json_array_size(x) == json_array_size(y)) {
+    json_array_foreach((json_t *)x, i, v)
+      if (!same_value(v, json_array_get(y, i)))
+        return 0;
+    return 1;
+  }
+  if (json_is_object(x) && json_is_object(y) && json_object_size(x) == json_object_size(y)) {
+    json_object_foreach((json_t *)x, key, v)
+      if (!same_value(v, json_object_get(y, key)))
+        return 0;
+    return 1;
+  }
+  return json_equal(x, y);
+}
+
+static int is_one_of(const json_t *values, const json_t *v) {
+  size_t i;
+  json_t *one;
+  json_array_foreach((json_t *)values, i, one)
+    if (same_value(one, v))
+      return 1;
+  return 0;
+}
+
+// The given values, those that the schema's type and enum allow.
 static uint32_t choices(qjs_builder *b, const json_t *schema, const json_t *values,
                         const char *key) {
   static const char *const with[] = {"type", "enum", "const", NULL};
@@ -411,7 +442,8 @@ static uint32_t choices(qjs_builder *b, const json_t *schema, const json_t *valu
   // Text that is no JSON value reads back as itself even where any JSON goes.
   int quotes = qjs_is_plain(b) && !b->kind;
   json_array_foreach((json_t *)values, i, v) {
-    if (!type_allows(json_object_get(schema, "type"), v))
+    const json_t *listed = json_object_get(schema, "enum");
+    if (!type_allows(json_object_get(schema, "type"), v) || (listed && listed != values && !is_one_of(listed, v)))
       continue;
     if (json_is_string(v) && !(quotes && is_json(json_string_value(v), json_string_length(v)))) {
       words[strings].next = close;
@@ -978,12 +1010,6 @@ static unsigned accepted(const json_t *schema) {
 static unsigned written_types(const json_t *schema) {
   unsigned bits = accepted(schema);
   return bits == 63 && json_object_get(schema, "properties") ? OBJECT_BIT : bits;
-}
-
-static int same_value(const json_t *x, const json_t *y) {
-  if (json_is_number(x) && json_is_number(y))
-    return json_number_value(x) == json_number_value(y);
-  return json_equal(x, y);
 }
 
 // 1 when no value written for one can satisfy the other: other types, or objects

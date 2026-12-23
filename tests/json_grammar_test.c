@@ -273,6 +273,7 @@ static const struct {
     {"{\"anyOf\":[]}", "\"anyOf\" must be a list of schemas (at #)"},
     {"{\"oneOf\":[{\"type\":\"integer\"},{\"type\":\"number\"}]}",
      ONE_OF},
+    {"{\"type\":\"string\",\"const\":\"blocked\",\"enum\":[\"allowed\"]}", "\"const\" leaves no value to choose (at #)"},
     {"{\"oneOf\":[{\"properties\":{\"k\":{\"type\":\"string\"}},\"required\":[\"k\"]},{\"type\":\"null\"}]}",
      ONE_OF},
     {"{\"oneOf\":[{\"properties\":{\"k\":{\"const\":1}},\"required\":[\"k\"]},"
@@ -632,6 +633,33 @@ static int sample(machine *m, char *out, size_t size) {
   }
 }
 
+// For each line [schema, [text, ...]]: a 1 or 0 for every text, or the reason
+// the schema is refused.
+static int acceptance(void) {
+  char *line = NULL;
+  size_t cap = 0, i;
+  while (getline(&line, &cap, stdin) > 0) {
+    json_t *in = json_loads(line, 0, NULL), *text;
+    char *schema = json_dumps(json_array_get(in, 0), JSON_ENCODE_ANY);
+    machine m;
+    if (!open_schema(&m, schema, 0)) {
+      printf("refused: %s", m.error);
+    } else {
+      json_array_foreach(json_array_get(in, 1), i, text) {
+        qg_start(m.r, &m.at);
+        putchar('0' + (feed(&m, json_string_value(text), json_string_length(text)) &&
+                       qg_complete(&m.at)));
+      }
+    }
+    putchar('\n');
+    close_machine(&m);
+    free(schema);
+    json_decref(in);
+  }
+  free(line);
+  return 0;
+}
+
 static int samples(uint32_t count) {
   char *line = NULL;
   size_t cap = 0;
@@ -675,6 +703,8 @@ static void check_examples(form as, const example *list, size_t count) {
 }
 
 int main(int argc, char **argv) {
+  if (argc == 2 && !strcmp(argv[1], "accept"))
+    return acceptance();
   if (argc == 3 && !strcmp(argv[1], "sample"))
     return samples((uint32_t)strtoul(argv[2], NULL, 10));
   make_words();
