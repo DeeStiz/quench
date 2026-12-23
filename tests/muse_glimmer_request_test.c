@@ -144,7 +144,7 @@ static void check(int affine) {
   // The last ID of the vocabulary is valid and reaches the GPU.
   assert(!stream(e, ids, 6, 1, NULL, &r));
   assert(r.generated == 1 && runs == 2 && largest_id == VOCAB - 1);
-  assert(!strcmp(embed, affine ? "mg15_affine_embed" : "mg15_q4_embed"));
+  assert(!strcmp(embed, affine ? "affine_embed" : "mg15_q4_embed"));
 
   // An ID past it is refused at every position, before any GPU work and
   // without dropping the conversation held for the next request.
