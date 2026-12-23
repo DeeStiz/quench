@@ -2,6 +2,7 @@
 #include "adapter.h"
 #include "hardware.h"
 #include "int8_prefill.h"
+#include "model_dirs.h"
 #include "program_path.h"
 #include "stage_device.h"
 #include "tune_report.h"
@@ -558,10 +559,13 @@ int tune_command(int argc, char **argv) {
     BOOL nvfp4 = tune_default_nvfp4();
     BOOL show = NO, refresh = NO, deep = NO, explain = NO, json = NO;
     NSString *model = nil, *draft = nil;
+    const char *asked = NULL;
+    char name[PATH_MAX];
     for (int i = 2; i < argc; ++i) {
       if (!strcmp(argv[i], "--model") && i + 1 < argc) {
         char path[PATH_MAX];
-        model = @(qd_model_dir(argv[++i], path, sizeof path));
+        asked = argv[++i];
+        model = @(qd_model_dir(asked, path, sizeof path));
       } else if (!strcmp(argv[i], "--dflash") && i + 1 < argc) {
         char path[PATH_MAX];
         draft = @(qd_model_dir(argv[++i], path, sizeof path));
@@ -611,13 +615,13 @@ int tune_command(int argc, char **argv) {
       NSString *key = modelKey(obj[@"key"], nvfp4);
       NSDictionary *m = show ? readProfile(modelPath(model, key))
                              : modelTune(model, key, deep, draft, nvfp4);
-      const char *name = model.lastPathComponent.UTF8String;
+      qd_model_name(model.fileSystemRepresentation, name, sizeof name);
       if (!m) {
         if (show)
           fprintf(stderr,
                   "%s is not tuned yet with this cache. Run "
                   "quench tune --model %s --kv-cache %s.\n",
-                  name, name, nvfp4 ? "nvfp4" : "bf16");
+                  name, asked, nvfp4 ? "nvfp4" : "bf16");
         else
           fprintf(stderr, "Could not measure %s.\n", name);
         return 1;

@@ -37,6 +37,7 @@
 #include "vision_input.h"
 #include "engine.h"
 #include "hardware.h"
+#include "model_dirs.h"
 #include "model_plan.h"
 #include "server_plan.h"
 #include "server_catalog.h"

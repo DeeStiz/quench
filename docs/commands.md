@@ -15,7 +15,26 @@
 | `quench backbone-manifest CHECKPOINT` | Prints where each backbone tensor is stored |
 | `quench version` | Prints the version |
 
-`MODEL` is a folder, or the name of one in `~/.quench/models`. `$QUENCH_MODELS` overrides that folder. A `publisher/name` folder inside it works too.
+`MODEL` is a folder, or the name of a model that `quench list` shows.
+
+## Where models are found
+
+Quench runs models where they are, so you don't need a second copy of one that another app has downloaded. It looks in these folders, in this order, and never changes the other apps' files:
+
+| Folder | Where |
+| --- | --- |
+| Quench's own | `~/.quench/models`, or `$QUENCH_MODELS` |
+| Hugging Face cache (`hf download` without `--local-dir`, mlx-lm, transformers) | `~/.cache/huggingface/hub`, or where `HF_HUB_CACHE`, `HF_HOME` or `XDG_CACHE_HOME` puts it |
+| LM Studio | `~/.lmstudio/models`, or the folder chosen in its settings |
+| oMLX | `~/.omlx/models`, or the folders in its settings |
+| Osaurus | `~/MLXModels`, or `$OSU_MODELS_DIR` |
+
+- **Names.** `Qwen3.5-4B-4bit` finds the model in any publisher's folder. `mlx-community/Qwen3.5-4B-4bit` finds only that publisher's. When there are several, the first in the order above is used, and a folder without a publisher comes before one with. `quench list` says when two folders have the same name, and `run` and `serve` say when they use another app's copy.
+- **Unfinished downloads.** A model in another app's folder counts only when all its weight files are there.
+- **Removing models.** If you delete a model in the other app, Quench loses it too.
+- **Ollama** keeps models as numbered blobs rather than as model folders, so Quench cannot use them. GGUF files do not work either.
+
+When a model is nowhere on the Mac, Quench prints the `hf download` command that puts it in its own folder. It never downloads anything itself.
 
 ## Chat from the terminal
 
@@ -25,7 +44,7 @@ quench run Qwen3.5-4B-4bit                          # a chat; /new starts over, 
 git diff | quench run Qwen3.5-4B-4bit --system "Write a commit message for this diff."
 ```
 
-If a Quench server on port 8090 has the model, `run` uses it. If a server is there without the model, `run` stops and lists what it has, because two engines rarely fit on one GPU. Otherwise `run` starts a private server on a free port and stops it when it ends, so each run loads the model again. Keep `quench serve` running to avoid that.
+If a Quench server on port 8090 has the model, `run` uses it. If a server is there without the model, `run` stops and lists what it has, because two engines rarely fit on one GPU. It also says whether the model is on this Mac. Otherwise `run` starts a private server on a free port and stops it when it ends, so each run loads the model again. Keep `quench serve` running to avoid that.
 
 | Option | Meaning |
 | --- | --- |
@@ -42,7 +61,7 @@ The reply goes to stdout and everything else to stderr. Set `QUENCH_API_KEY` if 
 
 `quench serve MODEL` runs `quench-server` with settings chosen for the model and the Mac. It accepts every [server option](server.md#run), and an option you give replaces the automatic choice.
 
-- **Draft model.** Qwen4, Muse Glimmer and [LFM3](lfm3.md) reply faster with a DFlash2 draft model. `serve` uses one from the models folder, or from the folder beside the model, when its shape matches, the [memory planner](memory-planning.md) accepts it and both fit. With several, it takes the newest file and says so. Choose with `--dflash DIR`, or turn this off with `--no-draft`.
+- **Draft model.** Qwen4, Muse Glimmer and [LFM3](lfm3.md) reply faster with a DFlash2 draft model. `serve` uses one of the [installed models](#where-models-are-found), or one from the folder beside the model, when its shape matches, the [memory planner](memory-planning.md) accepts it and both fit. With several, it takes the newest file and says so. Choose with `--dflash DIR`, or turn this off with `--no-draft`.
 - **Context.** When the default context does not fit, `serve` uses the longest that does. The plan uses the draft, `--kv-cache` and `--chunk` you give. A model that cannot hold 4,096 tokens is refused. Set your own with `--capacity N`, or ask for the longest that fits with `--capacity max`.
 
 `--port N` listens on another port, and `--dry-run` prints the `quench-server` command without starting it. Use that command for a [LaunchAgent](server.md#running-as-a-macos-launchagent).

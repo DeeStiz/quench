@@ -76,13 +76,15 @@ def run(base):
                            "--plan", "--plan-memory-gib", "48", "--plan-gpu-family", "10"],
                           check=True, capture_output=True, text=True)
     rows = json.loads(plan.stdout)["models"]
-    assert [(m["id"], m["role"]) for m in rows] == [("stub", "primary"), ("one", "discovered")], rows
+    assert [(m["id"], m["role"]) for m in rows] == [
+        ("stub", "primary"), ("private", "discovered"), ("one", "discovered")], rows
+    assert f"offering {root}/private, not {root}/vendor/private" in plan.stderr, plan.stderr
     small = subprocess.run([mp.RUNNER, primary, "--model-name", "stub", *flags,
                             "--plan", "--plan-memory-gib", "1", "--plan-gpu-family", "10"],
                            check=True, capture_output=True, text=True)
     assert [m["id"] for m in json.loads(small.stdout)["models"]] == ["stub"]
     with Server(mp.RUNNER, primary, *flags) as server:
-        names = {"stub", "one"}
+        names = {"stub", "one", "private"}  # one of the two folders named private
         wait_for(server, names)
         gateway = "/v1/opencode/models"
         assert ids(server, gateway) == names
@@ -110,11 +112,17 @@ def run(base):
         assert load(server, "quench/one")["changed"]
         assert f"vendor/one park_bytes={8 << 30}\n" in server.log()
         assert not load(server, "one")["changed"]
-        # Finish a shard in place, drop in a new model, and clear a duplicate.
+        # The offered copy goes, and the other takes over.
+        assert server.log().count("two folders are named private") == 1, server.log()
+        shutil.rmtree(root / "private")
+        assert ids(server) == names
+        assert load(server, "private")["changed"]
+        assert f"{root}/vendor/private" in server.log().split("two folders are named private")[1], server.log()
+        assert load(server, "one")["changed"]
+        # Finish a shard in place and drop in a new model.
         checkpoint(root / "unfinished")
         checkpoint(root / "two")
-        shutil.rmtree(root / "vendor" / "private")
-        names |= {"two", "unfinished", "private"}
+        names |= {"two", "unfinished"}
         wait_for(server, names)
         assert ids(server, gateway) == names
         assert server.get("/v1/models/one")[1]["quench"]["active"]
@@ -262,7 +270,7 @@ def thinking(base):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
-        run(Path(tmp))
+        run(Path(tmp).resolve())
     with tempfile.TemporaryDirectory() as tmp:
         thinking(Path(tmp))
     print("Directory discovery, OpenCode catalog, queue and model switches passed")

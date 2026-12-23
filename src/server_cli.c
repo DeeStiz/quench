@@ -1,5 +1,6 @@
 // CLI option parsers and --plan JSON reporting for quench-server.
 #include "server_internal.h"
+#include "model_dirs.h"
 #include "model_family.h"
 #include "model_plan.h"
 #include "server_catalog.h"
@@ -51,8 +52,7 @@ int parse_int(const char *s, long min, long max, long *result) {
 }
 
 void default_model_name(const char *dir, char *out, size_t size) {
-  const char *base = strrchr(dir, '/');
-  snprintf(out, size, "%s", base && base[1] ? base + 1 : dir);
+  qd_model_name(dir, out, size);
   if (!out[0])
     snprintf(out, size, "quench");
 }

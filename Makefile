@@ -48,7 +48,7 @@ all: build/quench build/quench-generate build/quench-server
 # units. Keep the inspector and the CLI tools usable without Apple frameworks.
 DEPFLAGS = -MMD -MP -MF $@.d -MT $@
 OBJ := build/obj
-TOKENIZER_SOURCES := src/model_family.c src/tokenizer.c src/tokenizer_hf.c src/tokenizer_tekken.c
+TOKENIZER_SOURCES := src/model_family.c src/model_dirs.c src/tokenizer.c src/tokenizer_hf.c src/tokenizer_tekken.c
 TOKENIZER := $(addprefix $(OBJ)/,$(addsuffix .o,$(basename $(TOKENIZER_SOURCES))))
 CHAT_SOURCES := src/chat.c src/chat_qwen4.c src/chat_inkling2.c src/chat_nemotron_h.c src/chat_qwen35.c src/chat_gemma4.c src/chat_mistral5.c src/chat_muse_glimmer.c src/chat_lfm3.c src/chat_decoder.c src/chat_late_system.c src/chat_thinking.c \
   src/chat_template.c src/jinja_parse.c src/jinja_value.c src/jinja_render.c src/jinja_builtins.c
@@ -58,7 +58,7 @@ CHECKPOINT := $(OBJ)/src/checkpoint.o
 # uses Metal on macOS and the OS elsewhere (docs/memory-planning.md).
 PLAN_SOURCES := src/check.c src/model_plan.c src/plan_qwen4.c src/plan_inkling2.c \
   src/plan_nemotron_h.c src/plan_qwen35.c src/plan_gemma4.c src/hardware_common.c \
-  src/provider_policy.c src/model_family.c \
+  src/provider_policy.c src/model_family.c src/model_dirs.c \
   src/nemotron_h_config.c src/qwen35_config.c src/inkling2_config.c src/gemma4_config.c src/gemma4_step.c src/gemma4_table.c \
   src/dflash_check.c src/qwen4_config.c src/dspark_check.c src/bind_layout.c src/weight_read.c \
   src/scratch_pool.c src/decode_graph.c src/decode_build.c src/decode_build_layers.c src/decode_build_draft.c src/nemotron_h_graph.c src/qwen35_ops.c \
@@ -316,7 +316,7 @@ stage-probe: build/stage_device.dylib build/stages.metallib
 # The stage device takes its go/no-go from the hardware capability layer
 # (src/hardware_common.c), so every link with stage_device.o needs both.
 STAGE_HARDWARE := $(OBJ)/src/hardware_common.o $(OBJ)/src/hardware_apple.o $(OBJ)/src/weight_read.o
-ENGINE_SOURCES := src/stage_device.m src/hardware_common.c src/hardware_apple.m src/decode_graph.c src/checkpoint.c src/checkpoint_bind.c src/weight_read.c src/bind_layout.c src/model_family.c src/adapter.c src/scratch_pool.c
+ENGINE_SOURCES := src/stage_device.m src/hardware_common.c src/hardware_apple.m src/decode_graph.c src/checkpoint.c src/checkpoint_bind.c src/weight_read.c src/bind_layout.c src/model_family.c src/model_dirs.c src/adapter.c src/scratch_pool.c
 # Module fragments (mk/<module>.mk) append to ENGINE_SOURCES and STAGE_AIR
 # and add their own targets, so new models and components do not edit the
 # shared rules. Included before ENGINE_OBJECTS expands ENGINE_SOURCES. A

@@ -196,6 +196,30 @@ static int inspect(qs_catalog *c, const candidate *item, qs_entry *row) {
   return qs_checkpoint_current(row->dir, row->stamp);
 }
 
+// NAME directly in the folder comes before PUBLISHER/NAME, as quench run finds
+// them, then the first path.
+static int preferred(const qs_catalog *c, const qs_entry *a, const qs_entry *b) {
+  size_t root = strlen(c->root) + 1;
+  int nested = !!strchr(a->dir + root, '/') - !!strchr(b->dir + root, '/');
+  return nested ? nested < 0 : strcmp(a->dir, b->dir) < 0;
+}
+
+// Offers one folder for each ID. Says so once for each folder it leaves out.
+static void hide_copies(const qs_catalog *c, qs_entry *entries, int count) {
+  for (int i = 0; i < count; ++i) {
+    const qs_entry *best = &entries[i];
+    int before = best->hidden;
+    for (int j = 0; j < count && best->arch != QD_ARCH_UNKNOWN; ++j)
+      if (entries[j].arch != QD_ARCH_UNKNOWN && !strcmp(entries[j].plan.name, best->plan.name) &&
+          preferred(c, &entries[j], best))
+        best = &entries[j];
+    entries[i].hidden = best != &entries[i];
+    if (entries[i].hidden && !before)
+      fprintf(stderr, "two folders are named %s: offering %s, not %s\n", best->plan.name,
+              best->dir, entries[i].dir);
+  }
+}
+
 // A catalog read never opens a Metal engine. Reuse positive and negative
 // results until a file changes, and publish only one version of each ID.
 static int refresh(qs_catalog *c) {
@@ -229,21 +253,15 @@ static int refresh(qs_catalog *c) {
     }
   }
   free(items);
+  hide_copies(c, next, count);
   free(c->entries);
   c->entries = next;
   c->count = count;
   return 0;
 }
 
-static int unique(qs_catalog *c, int index) {
-  const qs_entry *entry = &c->entries[index];
-  if (entry->arch == QD_ARCH_UNKNOWN)
-    return 0;
-  for (int i = 0; i < c->count; ++i)
-    if (i != index && c->entries[i].arch != QD_ARCH_UNKNOWN &&
-        !strcmp(c->entries[i].plan.name, entry->plan.name))
-      return 0;
-  return 1;
+static int offered(const qs_entry *entry) {
+  return entry->arch != QD_ARCH_UNKNOWN && !entry->hidden;
 }
 
 int qs_catalog_list(qs_catalog *c, qs_entry **entries) {
@@ -255,7 +273,7 @@ int qs_catalog_list(qs_catalog *c, qs_entry **entries) {
   if (!refresh(c) && (*entries = calloc((size_t)c->count + 1, sizeof **entries))) {
     n = 0;
     for (int i = 0; i < c->count; ++i)
-      if (unique(c, i))
+      if (offered(&c->entries[i]))
         (*entries)[n++] = c->entries[i];
   }
   pthread_mutex_unlock(&c->lock);
@@ -271,7 +289,7 @@ int qs_catalog_find(qs_catalog *c, const char *id, qs_entry *out) {
   pthread_mutex_lock(&c->lock);
   if (!refresh(c))
     for (int i = 0; i < c->count; ++i)
-      if (!strcmp(c->entries[i].plan.name, id) && unique(c, i)) {
+      if (!strcmp(c->entries[i].plan.name, id) && offered(&c->entries[i])) {
         *out = c->entries[i];
         found = 1;
         break;

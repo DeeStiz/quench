@@ -395,6 +395,8 @@ tests/voice_asr_test.c
 mk/speech_split.mk
 src/cli.c
 src/cli.h
+src/model_dirs.c
+src/model_dirs.h
 src/program_path.h
 src/bench.c
 src/bench.h

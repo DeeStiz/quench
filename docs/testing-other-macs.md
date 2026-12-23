@@ -8,7 +8,7 @@ You need macOS 26.2 or newer and at least 8 GB of memory.
 
 **1. Install Quench** 0.2.0 or newer, or build it from source. The [README](../README.md) has the commands. If you build it, write `build/quench` for `quench` below.
 
-**2. Download a model** that fits your Mac:
+**2. Get a model** that fits your Mac. If `quench list` shows it, you have it already. Otherwise download it:
 
 | Memory | First | Then, if you have time |
 | --- | --- | --- |
