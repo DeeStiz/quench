@@ -148,7 +148,7 @@ static int parse(const json_t *root, qd_decoder_config *c, char *error, size_t s
   // Bounds first: later products stay inside 32 bits.
   if (c->hidden > 16384 || c->inter > 65536 || c->vocab > 1u << 20 || c->heads > 256 ||
       c->layers > QD_DECODER_MAX_LAYERS || c->kv_heads > c->heads || c->heads % c->kv_heads ||
-      c->head_dim > QD_DECODER_MAX_HEAD || c->head_dim % 32 || c->hidden % 64 || c->inter % 64)
+      (c->head_dim != 64 && c->head_dim != 128) || c->hidden % 64 || c->inter % 64)
     return fail(error, size,
                 "config.json: unsupported dimensions (hidden %u, intermediate %u, vocab %u, "
                 "layers %u, heads %u/%u x %u)",
@@ -225,7 +225,8 @@ int qd_decoder_matrix_format(uint32_t dtype, uint64_t columns, uint32_t scale_dt
 typedef struct {
   const qd_checkpoint *ck;
   uint32_t found;
-  bool steps;
+  bool steps, copied;
+  uint8_t table; // type of the first scales
   qd_affine last; // of the matrix checked last
   char *error;
   size_t size;
@@ -249,8 +250,8 @@ static int check_vector(checker *k, const char *stem, const char *name, uint32_t
   const qd_tensor *t = get(k, stem, name, "weight");
   if (!t)
     return -1;
-  if (t->dtype != QD_TYPE_BF16 || t->rank != 1 || t->rows != n)
-    return fail(k->error, k->size, "%s: expected BF16 [%u]", t->name, n);
+  if ((t->dtype != QD_TYPE_BF16 && t->dtype != QD_TYPE_F16) || t->rank != 1 || t->rows != n)
+    return fail(k->error, k->size, "%s: expected BF16 or F16 [%u]", t->name, n);
   return 0;
 }
 
@@ -271,10 +272,10 @@ static int check_matrix(checker *k, const char *stem, const char *name, uint32_t
             b->columns != s->columns))
     return fail(k->error, k->size, "%s: scales and biases must be two [%u, %u] of one type",
                 t->name, n, K / format.group);
-  k->steps &= t->offset % 8u == 0;
-  if (s)
-    k->steps &= (format.bits == 4 || format.bits == 8) && format.table == QD_TYPE_BF16 &&
-                s->offset % 2u == 0 && b->offset % 2u == 0;
+  if (s && !k->table)
+    k->table = format.table;
+  k->steps &= !s || ((format.bits == 4 || format.bits == 8) && format.table == k->table);
+  k->copied |= t->offset % 8u || (s && (s->offset % 2u || b->offset % 2u));
   k->last = format;
   return 0;
 }
@@ -312,6 +313,8 @@ int qd_decoder_check_tensors(qd_decoder_config *c, const qd_checkpoint *ck, char
   if (count != k->found)
     return fail(k->error, k->size, "%u tensors, but this decoder uses %u", count, k->found);
   c->steps = k->steps && H % 64u == 0 && F % 16u == 0 && Q % 16u == 0;
+  c->copied = c->steps && k->copied;
+  c->f16 = c->steps && k->table == QD_TYPE_F16;
   return 0;
 }
 

@@ -12,8 +12,8 @@ round differently, so a reply may leave the plain one. judge decides on the CPU
 whether that was rounding, with mlx-lm in float32 on the same IDs. It was if
   - both choices are at most MARGIN (0.5) below the best float32 logit,
   - the mean KL from float32, up to and including that ID, is at most PLAIN_KL
-    for the plain reply, and at most twice the plain reply's plus 0.0005 for
-    the other one,
+    (oracle.F16_KL for a file with F16 scales) for the plain reply, and at most
+    twice the plain reply's plus 0.0005 for the other one,
   - and the other reply's KL at that ID is at most twice the largest that the
     plain reply has up to there.
 A drafted reply has no logits, so only the first rule applies to it.
@@ -29,7 +29,7 @@ from lfm3_oracle import distance
 from lfm3_state_test import MARGIN, ROOT, Engine
 
 TOKENS = 256
-PLAIN_KL = 0.004  # what tests/decoder_oracle.py allows this model, 4 * 0.0007 + 0.001
+PLAIN_KL = 0.004  # what tests/decoder_oracle.py allows Qwen3 0.6B, 4 * 0.0007 + 0.001
 
 
 def differ(got, want):
@@ -47,6 +47,7 @@ def scores(path, count, vocab):
 def judge(model, folder):
     folder, failed, net = Path(folder), False, None
     saved = json.loads((folder / "replies.json").read_text())
+    limit = oracle.F16_KL if oracle.f16(model) else PLAIN_KL
     for label, got, want in saved["pairs"]:
         got, want = saved["replies"][got], saved["replies"][want]
         at = differ(got["out"], want["out"])
@@ -67,7 +68,7 @@ def judge(model, folder):
         if got["scores"] and want["scores"]:
             kl, plain = (distance(f32, scores(folder / r["scores"], at + 1, f32.shape[1]))[0]
                          for r in (got, want))
-            ok &= bool(plain.mean() <= PLAIN_KL and kl.mean() <= 2 * plain.mean() + 5e-4 and
+            ok &= bool(plain.mean() <= limit and kl.mean() <= 2 * plain.mean() + 5e-4 and
                        kl[-1] <= 2 * plain.max())
             note += (f"; mean KL {kl.mean():.2e} (plain {plain.mean():.2e}), there {kl[-1]:.2e} "
                      f"(plain {plain[-1]:.2e}, at most {plain.max():.2e})")
@@ -138,8 +139,12 @@ def run_all(model, cli, metallib, folder):
     a, b = cases["edit"], cases["prose"]
     first = run(engine, "first", a, reuse=True)["out"]
     check("first turn", "first", "edit")
-    ended = first[-1] in stops
-    follow = a + first + ([] if ended else [stops[0]]) + chat("Now say in one paragraph what it does.")
+    turn = chat("Now say in one paragraph what it does.")
+    ends = [i for i, token in enumerate(turn) if token in stops]
+    if first[-1] not in stops:
+        first = first + [turn[ends[-1]]]
+    # Llama's template starts every conversation with a system turn.
+    follow = a + first + turn[ends[-2] + 1 if len(ends) > 1 else 0:]
     run(plain, "follow", follow)
     for step in ("live", "parked"):
         got = run(engine, step, follow, reuse=True)

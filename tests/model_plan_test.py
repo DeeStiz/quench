@@ -459,7 +459,8 @@ class Check(unittest.TestCase):
                  ("gemma5", "gemma4", "a newer version of"),
                  ("gemma3", "gemma4", "an older relative of"),
                  ("qwen3", "qwen3_5", "an older relative of"),
-                 ("qwen3_asr", None, None), ("llama", None, None))
+                 ("llama", "llama", "a variant of"),  # without Llama's class
+                 ("qwen3_asr", None, None), ("phi3", None, None))
         for model_type, nearest, relation in cases:
             config = {"model_type": model_type}
             write_model(self.root / model_type, config, [("language_model.w", "BF16", [64])])

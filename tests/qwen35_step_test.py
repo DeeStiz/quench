@@ -24,7 +24,7 @@ ROWS = 8
 
 class Step(ct.Structure):
     _fields_ = [("x", U32), ("scaled", U32), ("squares", U32), ("H", U32), ("rows", U32),
-                ("offset", U32), ("eps", F32), ("verify", ct.c_int)]
+                ("offset", U32), ("eps", F32), ("verify", ct.c_int), ("f16", ct.c_int)]
 
 
 def to_bf16(x):
