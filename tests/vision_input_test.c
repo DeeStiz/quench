@@ -88,6 +88,46 @@ static int gemma_probe(unsigned bits, const char *vision, const char *audio) {
   return c.ops != NULL;
 }
 
+// E2B and E4B have encoders Quench lacks, so neither Gemma connector takes them
+// and the server refuses their images and audio.
+static void test_small_gemma_probe(void) {
+  char dir[] = "/tmp/quench-vision-small.XXXXXX", path[64];
+  assert(mkdtemp(dir));
+  snprintf(path, sizeof path, "%s/config.json", dir);
+  FILE *out = fopen(path, "w");
+  assert(out);
+  fputs("{\"model_type\":\"gemma4\",\"image_token_id\":258880,\"audio_token_id\":258881,"
+        "\"video_token_id\":258884,\"boi_token_id\":255999,\"eoi_token_id\":258882,"
+        "\"boa_token_id\":256000,\"eoa_token_index\":258883,"
+        "\"text_config\":{\"model_type\":\"gemma4_text\",\"hidden_size\":1536},"
+        "\"vision_config\":{\"model_type\":\"gemma4_vision\",\"hidden_size\":768,"
+        "\"num_attention_heads\":12,\"num_key_value_heads\":12,\"head_dim\":64,"
+        "\"intermediate_size\":3072,\"num_hidden_layers\":16,\"patch_size\":16,"
+        "\"pooling_kernel_size\":3,\"position_embedding_size\":10240,"
+        "\"default_output_length\":280,\"standardize\":false,\"use_clipped_linears\":true,"
+        "\"hidden_activation\":\"gelu_pytorch_tanh\","
+        "\"rope_parameters\":{\"rope_type\":\"default\",\"rope_theta\":100.0}},"
+        "\"audio_config\":{\"model_type\":\"gemma4_audio\",\"hidden_size\":1024}}", out);
+  assert(!fclose(out));
+  qv_connector none = qv_probe(QD_ARCH_GEMMA4, dir);
+  assert(!none.ops);
+  static const char *const kinds[][2] = {
+      {"image_url", "image"}, {"input_audio", "audio"}, {"video_url", "video"}};
+  for (int i = 0; i < 3; ++i) {
+    json_t *messages = json_pack("[{s:s,s:[{s:s,s:{}}]}]", "role", "user", "content", "type",
+                                 kinds[i][0], kinds[i][0]);
+    char error[256], want[96];
+    snprintf(want, sizeof want, "does not support %s input", kinds[i][1]);
+    qt_ids ids = {0};
+    qv_prompt prompt = {0};
+    assert(messages && qv_gemma_prepare(&none, dir, NULL, messages, &ids, 64, &prompt, error,
+                                        sizeof error) == -1);
+    assert(strstr(error, want) && !prompt.count);
+    json_decref(messages);
+  }
+  assert(!unlink(path) && !rmdir(dir));
+}
+
 static void test_gemma_probe(void) {
   const char *const vision = "\"patch_size\":16,\"pooling_kernel_size\":3,\"model_patch_size\":48",
                     *const audio = "\"audio_embed_dim\":640,\"audio_samples_per_token\":640,"
@@ -111,6 +151,7 @@ int main(int argc, char **argv) {
                  .images = {{.start = 3, .height = 2, .width = 3},
                             {.start = 11, .height = 3, .width = 1}}};
   test_gemma_probe();
+  test_small_gemma_probe();
   assert(qv_position(NULL, 131199) == 131199);
   assert(qv_position(&v, 2) == 2 && qv_position(&v, 3) == 3);
   assert(qv_position(&v, 8) == (3 | (1 << 18) | (2 << 25)));

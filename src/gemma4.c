@@ -1,5 +1,5 @@
 // Gemma 4 text adapter for MLX affine files (12B Unified, 26B-A4B MoE, 31B
-// Dense). Config/role validation lives in gemma4_config.c, the kernels of each
+// Dense, E2B, E4B). Config/role validation lives in gemma4_config.c, the kernels of each
 // matrix format in gemma4_ops.c, decode steps in gemma4_step.c; MoE routing and
 // SwitchGLU live in gemma4_moe.c + gemma4_moe.metal.
 #include "adapter.h"
@@ -11,6 +11,7 @@
 #include "gemma4_park.h"
 #include "gemma4_scratch.h"
 #include "gemma4_step.h"
+#include "gemma4_table.h"
 #include "graph_cache.h"
 #include "logit_sampler.h"
 #include "qwen35_ops.h"
@@ -39,7 +40,11 @@ static const qd_signature signatures[] = {
     {"gemma_global_parts", 4, 8, 0},   {"gemma_global_gqa_parts", 4, 8, 0},
     {"gemma_global_merge", 2, 2, 0},   {"gemma_local_gqa_parts", 4, 8, 0},
     {"gemma_local_merge", 2, 2, 0},    {"gemma_attention", 5, 8, 0},
-    {"gemma_pick", 2, 2, 0}};
+    {"gemma_pick", 2, 2, 0},           {"gemma_layer_inputs", 3, 1, 0},
+    {"gemma_input_glu", 2, 1, 0},
+    // E2B and E4B: a window of 512 positions
+    {"gemma_attention_w512", 5, 8, 0}, {"gemma_local_gqa_parts_w512", 4, 8, 0},
+    {"gemma_local_prefill_w512", 5, 8, 0}};
 
 typedef struct {
   qd_checkpoint *ck; // holds the names in weights
@@ -49,6 +54,8 @@ typedef struct {
   gemma4_config cfg;
   gemma4_roles roles;
   gemma4_moe_scratch moe;
+  gemma4_table table; // of the per-layer inputs, with buffers for a step's rows
+  gemma4_input_buffers in;
   uint32_t cap, chunk, ends;
   uint32_t gram, limit, row, valid, written, saved_count, saved_token;
   qd_copier copier;
@@ -96,6 +103,12 @@ static int state(gemma *e, uint64_t limit) {
     uint32_t kvh = is_full ? c->global_kv_heads : c->kv_heads;
     uint32_t ring = WINDOW + e->chunk - 1u;
     l->slots = is_full || e->cap < ring ? e->cap : ring;
+    if (!gemma4_owns_kv(c, i)) {
+      const gemma4_layer *from = e->roles.layers + gemma4_kv_layer(c, i);
+      l->kc = from->kc;
+      l->vc = from->vc;
+      continue;
+    }
     size_t bytes = (size_t)l->slots * d * kvh * 2u;
     int k = stage_buffer(bytes), v = stage_buffer(bytes);
     if (k < 0 || v < 0)
@@ -111,7 +124,8 @@ static int state(gemma *e, uint64_t limit) {
       &e->q,      &e->qr,   &e->context, &e->k,      &e->v,
       &e->kr,     &e->vr,   &e->gate,   &e->up,      &e->last,
       &e->partial, &e->logits, &e->pairs, &e->token, &e->squares,
-      &e->update_squares};
+      &e->update_squares, &e->in.rows, &e->in.table.weight, &e->in.table.scales,
+      &e->in.table.biases, &e->in.inputs};
   for (size_t i = 0; i < GEMMA4_SCRATCH; i++) {
     if (!bytes[i])
       continue;
@@ -122,6 +136,13 @@ static int state(gemma *e, uint64_t limit) {
     if (h < 0)
       return fail(e, "Gemma scratch allocation failed");
     *handle[i] = (uint32_t)h;
+  }
+  if (c->layer_inputs) {
+    e->in.table.bits = c->input_table.bits;
+    e->in.table.group = c->input_table.group;
+    uint32_t *rows = stage_data(e->in.rows);
+    for (uint32_t i = 0; i < ((e->chunk + 15u) & ~15u); i++)
+      rows[i] = i;
   }
   if (c->enable_moe && gemma4_moe_alloc(c, e->chunk, &e->moe, &e->scratch,
                                         limit, e->error, sizeof e->error))
@@ -146,6 +167,7 @@ static int state(gemma *e, uint64_t limit) {
 // buffer the fused one reads its row map from.
 static int fused_geglu(uint32_t m) { return m >= 16; }
 
+// Every ID is below the vocabulary size (run checks them).
 static void stage_inputs(gemma *e, const uint32_t *ids, uint32_t pos,
                          uint32_t m, const qv_prompt *vision) {
   if (pos + m > e->written)
@@ -153,6 +175,11 @@ static void stage_inputs(gemma *e, const uint32_t *ids, uint32_t pos,
   uint32_t *local = stage_data(e->ids), *ends = stage_data(e->ends);
   memcpy(local, ids, m * sizeof *ids);
   memset(ends, 0, 4 * m);
+  if (e->cfg.layer_inputs)
+    gemma4_table_copy(&e->table, ids, m,
+                      (uint8_t *const[]){stage_data(e->in.table.weight),
+                                         stage_data(e->in.table.scales),
+                                         stage_data(e->in.table.biases)});
   // The fused GeGLU reads activation rows through a row map. Its steps
   // leave the up buffer unused, so it holds the identity map, padded rows
   // included (unfused steps overwrite it).
@@ -194,7 +221,8 @@ static int build_decode(gemma *e, uint32_t pos, uint32_t m,
                                  .act = e->gate,
                                  .logits = e->logits,
                                  .pairs = e->pairs,
-                                 .token = e->token};
+                                 .token = e->token,
+                                 .in = e->in};
   q35_graph g = {.ops = e->ops,
                  .max = MAX_OPS,
                  .error = e->error,
@@ -208,8 +236,8 @@ static int build_decode(gemma *e, uint32_t pos, uint32_t m,
 static int build_rows(gemma *e, uint32_t pos, uint32_t m, uint32_t head,
                       const qv_prompt *vision, uint32_t *out_count) {
   const gemma4_config *c = &e->cfg;
-  uint32_t H = c->hidden, FF = c->ff, V = c->vocab, L = c->layers,
-           HEADS = c->heads;
+  uint32_t H = c->hidden, V = c->vocab, L = c->layers, HEADS = c->heads,
+           P = c->layer_inputs;
   int fuse = fused_geglu(m);
   q35_graph g = {.ops = e->ops,
                  .max = MAX_OPS,
@@ -218,23 +246,33 @@ static int build_rows(gemma *e, uint32_t pos, uint32_t m, uint32_t head,
   gemma4_embed(&g, e->ids, e->roles.table, e->x, H, m);
   EMIT("gemma_embed_scale", B(e->x, e->ids),
        B(m * H, H, q35_f32_bits(c->embed_scale)), up_div(m * H, 256u), 1);
+  if (P) {
+    gemma4_project(&g, e->x, e->roles.input_proj, e->in.inputs, H, L * P, m);
+    gemma4_layer_inputs(&g, c, &e->roles, &e->in, e->gate, m);
+  }
   for (uint32_t i = 0; i < L; ++i) {
     gemma4_layer *l = e->roles.layers + i;
-    int is_full = c->layer_is_full[i];
+    int is_full = c->layer_is_full[i], values = gemma4_has_values(c, i);
     uint32_t d = is_full ? c->global_head_dim : c->head_dim;
     uint32_t heads = is_full ? c->global_kv_heads : c->kv_heads;
+    uint32_t FF = gemma4_ff(c, i);
     uint32_t kv = d * heads;
     NORM(e->x, l->input, e->hidden, H, 1, 0, 0);
     gemma4_project(&g, e->hidden, l->q, e->q, H, HEADS * d, m);
-    gemma4_project(&g, e->hidden, l->k, e->k, H, kv, m);
-    if (!is_full)
-      gemma4_project(&g, e->hidden, l->v, e->v, H, kv, m);
+    if (gemma4_owns_kv(c, i)) {
+      gemma4_project(&g, e->hidden, l->k, e->k, H, kv, m);
+      if (values)
+        gemma4_project(&g, e->hidden, l->v, e->v, H, kv, m);
+    }
     NORM(e->q, l->qn, e->qr, d, HEADS, 1, 0);
-    NORM(e->k, l->kn, e->kr, d, heads, 1, 0);
-    // Global K and V share the projection, before K normalization and RoPE.
-    NORM(is_full ? e->k : e->v, l->kn, e->vr, d, heads, 0, 1);
-    EMIT("gemma_append", B(e->kr, e->vr, l->kc, l->vc), B(kv, m, pos, l->slots),
-         up_div(m * kv, 256u), 1);
+    if (gemma4_owns_kv(c, i)) {
+      NORM(e->k, l->kn, e->kr, d, heads, 1, 0);
+      // Without values of their own, full layers take the keys before their
+      // normalization and RoPE.
+      NORM(values ? e->v : e->k, l->kn, e->vr, d, heads, 0, 1);
+      EMIT("gemma_append", B(e->kr, e->vr, l->kc, l->vc), B(kv, m, pos, l->slots),
+           up_div(m * kv, 256u), 1);
+    }
     if (is_full && m < 16 && pos >= 512) {
       // Group all query heads sharing each global KV head in one threadgroup
       // so each K/V row is read once per partition with vectorized loads.
@@ -258,16 +296,18 @@ static int build_rows(gemma *e, uint32_t pos, uint32_t m, uint32_t head,
       if (!parts)
         parts = 1u;
       uint32_t group = HEADS / heads;
-      q35_emit(&g, "gemma_local_gqa_parts", B(e->qr, l->kc, l->vc, e->partial),
+      q35_emit(&g, gemma4_local_kernel(c, "gemma_local_gqa_parts"), B(e->qr, l->kc, l->vc, e->partial),
                4, B(pos, parts, l->slots, HEADS, heads), 5, heads, parts, m,
                group * 32u);
       q35_emit(&g, "gemma_local_merge", B(e->partial, e->context), 2,
                B(parts, HEADS), 2, HEADS, m, 1, 128);
     } else if (m < 16) {
-      EMIT("gemma_attention", B(e->qr, l->kc, l->vc, e->context, e->ends),
+      EMIT(gemma4_local_kernel(c, "gemma_attention"), B(e->qr, l->kc, l->vc, e->context, e->ends),
            B(d, heads, pos, l->slots, HEADS), HEADS, m);
     } else {
-      q35_emit(&g, is_full ? "gemma_global_prefill" : "gemma_local_prefill",
+      q35_emit(&g,
+               is_full ? "gemma_global_prefill"
+                       : gemma4_local_kernel(c, "gemma_local_prefill"),
                B(e->qr, l->kc, l->vc, e->context, e->ends), 5,
                B(pos, m, l->slots, HEADS, heads), 5, HEADS, (m + 15) / 16, 1,
                d / 4);
@@ -292,6 +332,14 @@ static int build_rows(gemma *e, uint32_t pos, uint32_t m, uint32_t head,
                       pos);
     }
     NORM(e->update, l->post_ff, e->hidden, H, 1, 0, 0);
+    EMIT("gemma_residual", B(e->x, e->hidden, l->scalar), B(m * H, !P),
+         up_div(m * H, 256u), 1);
+    if (!P)
+      continue;
+    gemma4_project(&g, e->x, l->input_gate, e->gate, H, P, m);
+    gemma4_input_glu(&g, c, e->gate, e->in.inputs, i, m);
+    gemma4_project(&g, e->gate, l->input_proj, e->update, P, H, m);
+    NORM(e->update, l->post_input, e->hidden, H, 1, 0, 0);
     EMIT("gemma_residual", B(e->x, e->hidden, l->scalar), B(m * H, 1),
          up_div(m * H, 256u), 1);
   }
@@ -869,6 +917,7 @@ static void close_model(qd_adapter *a) {
     return;
   qs_close(e->sampler);
   gemma4_park_close(e->park);
+  gemma4_table_close(&e->table);
   qd_copy_free(&e->copier);
   free(e->times);
   free(e->history);
@@ -1007,6 +1056,8 @@ static qd_adapter *open_model(const char *dir, const char *lib,
   e->weights = qd_weights_bind_selected(e->ck, QD_BACKBONE, gemma4_loads,
                                         e->error, sizeof e->error);
   if (!e->weights || bind_weights(e) ||
+      (e->cfg.layer_inputs &&
+       gemma4_table_open(&e->table, &e->cfg, e->ck, e->error, sizeof e->error)) ||
       state(e, o->scratch_limit ? o->scratch_limit : QD_ENGINE_SCRATCH_LIMIT))
     goto bad;
   e->steps = step_kernels(e);

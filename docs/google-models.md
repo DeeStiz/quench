@@ -1,4 +1,4 @@
-# Gemma 4 (12B Unified, 26B-A4B MoE, 31B Dense)
+# Gemma 4 (E2B, E4B, 12B Unified, 26B-A4B MoE, 31B Dense)
 
 Quench runs instruction-tuned [Gemma 4 releases](https://gemma.ai/models/releases/) locally on Apple Silicon through a modular adapter (`gemma4_config`, `gemma4_moe`, `gemma4_park`, `gemma4` text backbone, and standalone `gemma4_vit` / `gemma_project` media connectors).
 
@@ -7,6 +7,8 @@ Quench runs instruction-tuned [Gemma 4 releases](https://gemma.ai/models/release
 | **Gemma 4 12B Unified** | [`mlx-community/gemma-4-12B-it-4bit`](https://huggingface.co/mlx-community/gemma-4-12B-it-4bit/tree/73bcf09092aa277861d5a191b989b666f7f32e8f) (`73bcf09092aa277861d5a191b989b666f7f32e8f`) | Text, tools, thinking, reuse, copy drafts, image/audio/video verified vs MLX-LM | `image_input`, `audio_input`, `video_input` |
 | **Gemma 4 26B-A4B MoE** | [`mlx-community/gemma-4-26b-a4b-it-4bit`](https://huggingface.co/mlx-community/gemma-4-26b-a4b-it-4bit/tree/0d77464eeb233a2da68ebf9d7dc4edaac7db956d) (`0d77464eeb233a2da68ebf9d7dc4edaac7db956d`, 15.34 GB) | Text, tools, thinking, reuse, copy drafts, and inline images (`gemma4_vit`) verified vs MLX-LM / MLX-VLM | `image_input` only (`audio_config: null`) |
 | **Gemma 4 31B Dense** | [`mlx-community/gemma-4-31b-it-4bit`](https://huggingface.co/mlx-community/gemma-4-31b-it-4bit/tree/696d436c404745a59f30e4939a658162b0a9e57f) (`696d436c404745a59f30e4939a658162b0a9e57f`) | Config parser (`1,654` expected text tensors) and `32/16` + `32/4` attention kernels unit-tested; full checkpoint run not yet measured | `image_input` (when checkpoint is installed) |
+| **Gemma 4 E2B** | [`mlx-community/gemma-4-e2b-it-4bit`](https://huggingface.co/mlx-community/gemma-4-e2b-it-4bit/tree/238767527555cb75a05732a84dff5d6ba0dd6809) (`238767527555cb75a05732a84dff5d6ba0dd6809`, 3.58 GB) | [Config, tensor headers, memory plan and graphs](#e2b-and-e4b) tested. Not yet run on real weights | Text only |
+| **Gemma 4 E4B** | [`lmstudio-community/gemma-4-E4B-it-MLX-4bit`](https://huggingface.co/lmstudio-community/gemma-4-E4B-it-MLX-4bit) (6.86 GB) | As E2B | Text only |
 
 Keep each checkpoint's config, index, weight shards, tokenizer and chat template together. The tested local directories are `~/models/gemma-4-12B-it-4bit` and `~/models/gemma-4-26b-a4b-it-4bit`.
 
@@ -45,9 +47,32 @@ The [long test](../tests/gemma4_test.py) on the 48 GiB M5 Max uses 2,400 invento
 
 These are individual functional runs with the model already loaded. The final cold request took 30.03 s to first content including the tail of the cancelled request. The last change applies to short batches and does not explain the variation in cold prefill. These times cannot establish sustained rates or a speedup against the interrupted OpenCode request. The test also compares attention with a NumPy reference including wrap, partial tiles and image spans, and compares partitioned decode to tiled attention for 1, 8 and 15 rows.
 
+## E2B and E4B
+
+The two small models run on the same adapter as the larger ones. They add four things:
+
+- **Shared caches.** The last 20 of E2B's 35 layers and the last 18 of E4B's 42 compute only queries. They read the keys and values of the last earlier layer of their kind, sliding or full, so only 15 and 24 layers have a cache.
+- **Inputs for every layer.** A second embedding table gives each token 256 values per layer. A projection of the token's normal embedding is added to them, and each layer mixes its share in after its feed-forward.
+- **A window of 512 positions** in the sliding layers, against 1,024 in the larger models. Full layers have their own value projection.
+- **A feed-forward twice as wide** in E2B's shared layers.
+
+The second table takes 1.23 GiB in a 4-bit E2B file and 1.48 GiB in E4B's. A step reads one row per token, so Quench maps the table from the file, copies the rows of the current step ([`src/gemma4_table.c`](../src/gemma4_table.c)) and never gives the table to Metal. `quench check` lists it as read from disk as needed. The rest needs this much Metal memory:
+
+| File | 8,192 positions | 65,536 positions |
+| --- | ---: | ---: |
+| E2B, 4-bit | 1.50 GiB | 1.83 GiB |
+| E4B, 4-bit | 2.90 GiB | 3.77 GiB |
+| E4B, 4-bit with an 8-bit feed-forward (LM Studio) | 4.44 GiB | 5.31 GiB |
+
+These are plans from full-size tensor headers, not measurements.
+
+Only text works. The small models have their own image and audio encoders, which Quench doesn't run. The server answers a request that contains an image, audio or video with status 400, and `/v1/models` leaves those capabilities out.
+
+With thinking off, the templates of the larger models open a reply with an empty thought. Those of E2B and E4B don't. Quench reads which one applies from the checkpoint's `chat_template.jinja`.
+
 ## Weight formats
 
-Quench runs MLX conversions of the three sizes with 4, 5, 6 or 8-bit codes in groups of 64. The width may change from one matrix to the next. oQ and OptiQ files do that, and so do recent 4-bit files of the 26B-A4B, which keep its dense layers at 8 bits. The 26B-A4B's router and the image and audio projections can also stay in BF16. Scales, biases and norms must be BF16. Any other format is refused with the name of the matrix, except in an image or audio projection: the text model still loads and `/v1/models` leaves out `image_input` or `audio_input`.
+Quench runs MLX conversions of the larger three sizes with 4, 5, 6 or 8-bit codes in groups of 64. The width may change from one matrix to the next. oQ and OptiQ files do that, and so do recent 4-bit files of the 26B-A4B, which keep its dense layers at 8 bits. The 26B-A4B's router and the image and audio projections can also stay in BF16. Scales, biases and norms must be BF16. Any other format is refused with the name of the matrix, except in an image or audio projection: the text model still loads and `/v1/models` leaves out `image_input` or `audio_input`.
 
 `quench check` plans this much memory for 65,536 positions:
 
@@ -127,7 +152,7 @@ Set `QUENCH_GEMMA4_DECODE=rows` to decode on the row kernels. `make gemma4-decod
 
 The Gemma 4 stack is split into these modules:
 
-- **Config & role validation ([`src/gemma4_config.h`](../src/gemma4_config.h), [`src/gemma4_config.c`](../src/gemma4_config.c)):** Pure C23 with no Metal dependency (tested on CPU by `make gemma4-config-test`). Parses `config.json` for `gemma4_unified` (`gemma4_unified_text`) and `gemma4` (`gemma4_text`), including the [format of each matrix](#weight-formats), and validates exact 1D/2D/3D tensor shapes, dtypes, byte lengths and alignment (`1,324` text tensors for 12B, `1,339` for 26B-A4B, `1,654` for 31B).
+- **Config & role validation ([`src/gemma4_config.h`](../src/gemma4_config.h), [`src/gemma4_config.c`](../src/gemma4_config.c)):** Pure C23 with no Metal dependency (tested on CPU by `make gemma4-config-test`). Parses `config.json` for `gemma4_unified` (`gemma4_unified_text`) and `gemma4` (`gemma4_text`), including the [format of each matrix](#weight-formats), and validates exact 1D/2D/3D tensor shapes, dtypes, byte lengths and alignment (`1,324` text tensors for 12B, `1,339` for 26B-A4B, `1,654` for 31B, `1,096` for E2B, `1,355` for E4B).
 - **Matrix kernels ([`src/gemma4_ops.h`](../src/gemma4_ops.h), [`src/gemma4_ops.c`](../src/gemma4_ops.c)):** Pure C23 with no Metal dependency (tested on CPU by `make gemma4-ops-test`). Picks the kernel of each projection from its width and the number of rows. 4-bit matrices and 8-bit routers keep the kernels Gemma has always run, because its saved outputs depend on their rounding. The other widths use [`src/affine_format.h`](../src/affine_format.h): row kernels up to 8 rows, where a row gets the same bits as when it runs alone, short tiles up to 16 and staged tiles above.
 - **Decode steps ([`src/gemma4_step.h`](../src/gemma4_step.h), [`src/gemma4_step.c`](../src/gemma4_step.c), [`src/gemma4_step.metal`](../src/gemma4_step.metal)):** Pure C23 graph builder (tested on CPU by `make gemma4-step-graph-test`) for one row or a block of up to eight. See [decode kernels](#decode-kernels).
 - **Mixture-of-Experts subsystem ([`src/gemma4_moe.h`](../src/gemma4_moe.h), [`src/gemma4_moe.c`](../src/gemma4_moe.c), [`src/gemma4_moe.metal`](../src/gemma4_moe.metal)):** Allocated and emitted only when `enable_moe_block` is true. Implements `gemma4_moe_router_norm` (`rms_norm(x, scale * H^-0.5)`), `router.proj` at any of the widths or in BF16, `gemma4_moe_route` (top-`K` selection with softmax over the selected `K` logits × `per_expert_scale`), fused decode/short-batch kernels (`gemma4_moe_geglu_q{gate}_q{up}` + `gemma4_moe_down_q{down}` for `m <= 8`), and [expert-grouped prefill](#fused-expert-prefill) (`gemma4_moe_plan`, `affine_staged_q{gate}_q{up}_glu_dual32_geglu`, `affine_staged_q{down}` in mode `p[4]=2`, `gemma4_moe_combine` for `m > 8`), then `post_feedforward_layernorm_2` + `gemma4_moe_add` (`h1 + h2`) before the shared `post_feedforward_layernorm`.

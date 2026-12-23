@@ -49,7 +49,7 @@ float gemma4_embed_scale(uint32_t hidden) {
   return r;
 }
 
-static const char *const matrix_names[GEMMA4_MATRICES] = {
+static const char *const matrix_names[GEMMA4_FORMATS] = {
     [GEMMA4_Q] = "self_attn.q_proj",
     [GEMMA4_K] = "self_attn.k_proj",
     [GEMMA4_V] = "self_attn.v_proj",
@@ -61,6 +61,8 @@ static const char *const matrix_names[GEMMA4_MATRICES] = {
     [GEMMA4_EXPERT_GATE] = "experts.switch_glu.gate_proj",
     [GEMMA4_EXPERT_UP] = "experts.switch_glu.up_proj",
     [GEMMA4_EXPERT_DOWN] = "experts.switch_glu.down_proj",
+    [GEMMA4_INPUT_GATE] = "per_layer_input_gate",
+    [GEMMA4_INPUT_PROJ] = "per_layer_projection",
 };
 
 static int parse_formats(const json_t *quantization, gemma4_config *c,
@@ -72,8 +74,20 @@ static int parse_formats(const json_t *quantization, gemma4_config *c,
   if (qd_affine_parse(quantization, "language_model.model.embed_tokens", NULL,
                       &c->embed, error, error_size))
     return -1;
+  if (c->layer_inputs &&
+      (qd_affine_parse(quantization, GEMMA4_TABLE_NAME, NULL, &c->input_table,
+                       error, error_size) ||
+       qd_affine_parse(quantization,
+                       "language_model.model.per_layer_model_projection", NULL,
+                       &c->input_proj, error, error_size)))
+    return -1;
   for (uint32_t i = 0; i < c->layers; i++)
-    for (int m = 0; m < (c->enable_moe ? GEMMA4_MATRICES : GEMMA4_ROUTER); m++) {
+    for (int m = 0; m < GEMMA4_FORMATS; m++) {
+      if (m >= GEMMA4_INPUT_GATE ? !c->layer_inputs
+          : m >= GEMMA4_ROUTER   ? !c->enable_moe
+                                 : (m == GEMMA4_K || m == GEMMA4_V) &&
+                                       !gemma4_owns_kv(c, i))
+        continue;
       char module[96];
       snprintf(module, sizeof module, "language_model.model.layers.%u.%s", i,
                matrix_names[m]);
@@ -87,6 +101,53 @@ static int parse_formats(const json_t *quantization, gemma4_config *c,
       }
     }
   return 0;
+}
+
+// How the layers share keys and values, and what the small models add.
+static int parse_layers(json_t *c, gemma4_config *out) {
+  json_t *types = json_object_get(c, "layer_types"),
+         *wide = json_object_get(c, "use_double_wide_mlp"),
+         *same = json_object_get(c, "attention_k_eq_v");
+  if (json_array_size(types) != out->layers || !json_is_boolean(wide) ||
+      !json_is_boolean(same) ||
+      !uint_field(c, "num_kv_shared_layers", &out->shared) ||
+      !uint_field(c, "hidden_size_per_layer_input", &out->layer_inputs) ||
+      out->shared >= out->layers)
+    return 0;
+  for (uint32_t i = 0; i < out->layers; i++) {
+    json_t *type = json_array_get(types, i);
+    out->layer_is_full[i] = (uint8_t)text_is(type, "full_attention");
+    if (!out->layer_is_full[i] && !text_is(type, "sliding_attention"))
+      return 0;
+  }
+  // Each layer without a cache needs an earlier one of its kind that has it.
+  for (uint32_t i = 0; i < out->layers; i++) {
+    uint32_t from = gemma4_kv_layer(out, i);
+    if (!gemma4_owns_kv(out, from) ||
+        out->layer_is_full[from] != out->layer_is_full[i])
+      return 0;
+  }
+  if (json_is_true(wide)) {
+    if (!out->shared || out->ff > 32768)
+      return 0;
+    out->shared_ff = 2 * out->ff;
+  }
+  // Without a projection shared by keys and values, full layers have the key
+  // heads of sliding ones.
+  out->full_values = json_is_false(same);
+  json_t *full_heads = json_object_get(c, "num_global_key_value_heads");
+  if (out->full_values && (!full_heads || json_is_null(full_heads)))
+    out->global_kv_heads = out->kv_heads;
+  else if (!uint_field(c, "num_global_key_value_heads", &out->global_kv_heads) ||
+           (out->full_values && out->global_kv_heads != out->kv_heads))
+    return 0;
+  // The kernels take 256 values per layer and token.
+  if (out->layer_inputs &&
+      (out->layer_inputs != 256 || !num_eq(c, "vocab_size_per_layer_input", out->vocab)))
+    return 0;
+  // No release combines these with experts.
+  return !out->enable_moe ||
+         (!out->shared && !out->layer_inputs && !out->full_values);
 }
 
 int gemma4_parse_config(const char *directory, gemma4_config *out, char *error,
@@ -128,7 +189,6 @@ int gemma4_parse_config(const char *directory, gemma4_config *out, char *error,
       !uint_field(c, "num_hidden_layers", &out->layers) ||
       !uint_field(c, "num_attention_heads", &out->heads) ||
       !uint_field(c, "num_key_value_heads", &out->kv_heads) ||
-      !uint_field(c, "num_global_key_value_heads", &out->global_kv_heads) ||
       !uint_field(c, "head_dim", &out->head_dim) ||
       !uint_field(c, "global_head_dim", &out->global_head_dim) ||
       !uint_field(c, "sliding_window", &out->window) ||
@@ -138,34 +198,29 @@ int gemma4_parse_config(const char *directory, gemma4_config *out, char *error,
   json_t *rope = json_object_get(c, "rope_parameters");
   json_t *local = json_object_get(rope, "sliding_attention");
   json_t *global = json_object_get(rope, "full_attention");
-  json_t *types = json_object_get(c, "layer_types");
 
   int valid =
       out->hidden >= 256 && out->hidden <= 16384 && (out->hidden % 64u) == 0 &&
       out->ff >= 64 && out->ff <= 65536 && (out->ff % 64u) == 0 &&
       out->vocab == 262144u && out->layers >= 1 &&
       out->layers <= GEMMA4_MAX_LAYERS && out->heads >= 1 && out->heads <= 64 &&
+      parse_layers(c, out) &&
       out->kv_heads >= 1 && (out->heads % out->kv_heads) == 0 &&
       out->global_kv_heads >= 1 && (out->heads % out->global_kv_heads) == 0 &&
       out->head_dim == 256u && out->global_head_dim == 512u &&
-      out->window == 1024u &&
-      // Some conversions of the 12B give half its positions.
+      (out->window == 1024u || out->window == 512u) &&
+      // Half as many in the small models and some conversions of the 12B.
       (out->max_position == 262144u || out->max_position == 131072u) &&
-      num_eq(c, "num_kv_shared_layers", 0) &&
-      num_eq(c, "hidden_size_per_layer_input", 0) &&
       num_eq(c, "rms_norm_eps", 1e-6) &&
       num_eq(c, "final_logit_softcapping", 30) &&
       json_is_true(json_object_get(c, "tie_word_embeddings")) &&
-      json_is_true(json_object_get(c, "attention_k_eq_v")) &&
       json_is_false(json_object_get(c, "attention_bias")) &&
-      json_is_false(json_object_get(c, "use_double_wide_mlp")) &&
       text_is(json_object_get(c, "hidden_activation"), "gelu_pytorch_tanh") &&
       text_is(json_object_get(local, "rope_type"), "default") &&
       num_eq(local, "rope_theta", 10000) &&
       text_is(json_object_get(global, "rope_type"), "proportional") &&
       num_eq(global, "rope_theta", 1000000) &&
-      num_eq(global, "partial_rotary_factor", 0.25) &&
-      json_array_size(types) == out->layers;
+      num_eq(global, "partial_rotary_factor", 0.25);
 
   if (valid && out->enable_moe) {
     valid = uint_field(c, "num_experts", &out->num_experts) &&
@@ -178,15 +233,6 @@ int gemma4_parse_config(const char *directory, gemma4_config *out, char *error,
             (out->num_experts % 64u) == 0;
   }
 
-  for (uint32_t i = 0; valid && i < out->layers; i++) {
-    json_t *lt = json_array_get(types, i);
-    if (text_is(lt, "full_attention"))
-      out->layer_is_full[i] = 1;
-    else if (text_is(lt, "sliding_attention"))
-      out->layer_is_full[i] = 0;
-    else
-      valid = 0;
-  }
   if (!valid)
     goto bad;
   if (parse_formats(json_object_get(root, "quantization"), out, error,
@@ -207,8 +253,8 @@ int gemma4_parse_config(const char *directory, gemma4_config *out, char *error,
 bad:
   json_decref(root);
   return fail(error, error_size,
-              "expected Gemma 4%s text settings as in the 12B, 26B-A4B and "
-              "31B releases",
+              "expected Gemma 4%s text settings as in the E2B, E4B, 12B, "
+              "26B-A4B and 31B releases",
               is_unified ? " Unified" : "");
 }
 
@@ -331,6 +377,19 @@ static int bind_matrix(binder *b, const char *module, uint32_t experts,
 #undef LAYOUT
 }
 
+// Accept tensors that no layer reads: the key and value projections that some
+// files keep for layers without a cache.
+static void ignore(binder *b, const char *prefix, const char *module) {
+  static const char *const leaves[] = {".weight", ".scales", ".biases"};
+  for (size_t i = 0; i < sizeof leaves / sizeof *leaves; i++) {
+    char name[224];
+    snprintf(name, sizeof name, "%s%s%s", prefix, module, leaves[i]);
+    const gemma4_tensor_ref *r = find(b, name);
+    if (r)
+      b->used[r - b->refs] = 1;
+  }
+}
+
 static int bind_moe(binder *b, const gemma4_config *c, const char *prefix,
                     const qd_affine *formats, gemma4_moe_layer *l) {
   uint32_t H = c->hidden, E = c->num_experts, MF = c->moe_ff;
@@ -375,8 +434,8 @@ static int bind_moe(binder *b, const gemma4_config *c, const char *prefix,
 
 static int bind_layer(binder *b, const gemma4_config *c, uint32_t i,
                       gemma4_layer *l) {
-  int is_full = c->layer_is_full[i];
-  uint32_t H = c->hidden, FF = c->ff,
+  int is_full = c->layer_is_full[i], owner = gemma4_owns_kv(c, i);
+  uint32_t H = c->hidden, FF = gemma4_ff(c, i), P = c->layer_inputs,
            d = is_full ? c->global_head_dim : c->head_dim,
            q = c->heads * d,
            kv = d * (is_full ? c->global_kv_heads : c->kv_heads);
@@ -392,8 +451,12 @@ static int bind_layer(binder *b, const gemma4_config *c, uint32_t i,
       [GEMMA4_DOWN] = {&l->down, FF, H},
   };
   for (int m = 0; m < GEMMA4_ROUTER; m++) {
-    if (m == GEMMA4_V && is_full)
+    if (m == GEMMA4_V && !gemma4_has_values(c, i))
       continue;
+    if ((m == GEMMA4_K || m == GEMMA4_V) && !owner) {
+      ignore(b, prefix, matrix_names[m]);
+      continue;
+    }
     snprintf(module, sizeof module, "%s%s", prefix, matrix_names[m]);
     if (bind_matrix(b, module, 0, dense[m].k, dense[m].n, c->formats[i][m],
                     dense[m].m))
@@ -406,9 +469,29 @@ static int bind_layer(binder *b, const gemma4_config *c, uint32_t i,
       bind_vector(b, prefix, "post_feedforward_layernorm.weight", H,
                   &l->post_ff) ||
       bind_vector(b, prefix, "self_attn.q_norm.weight", d, &l->qn) ||
-      bind_vector(b, prefix, "self_attn.k_norm.weight", d, &l->kn) ||
       bind_vector(b, prefix, "layer_scalar", 1, &l->scalar))
     return -1;
+  if (!owner)
+    ignore(b, prefix, "self_attn.k_norm");
+  else if (bind_vector(b, prefix, "self_attn.k_norm.weight", d, &l->kn))
+    return -1;
+  if (P) {
+    const struct {
+      int which;
+      q35_matrix *m;
+      uint32_t k, n;
+    } inputs[] = {{GEMMA4_INPUT_GATE, &l->input_gate, H, P},
+                  {GEMMA4_INPUT_PROJ, &l->input_proj, P, H}};
+    for (size_t j = 0; j < sizeof inputs / sizeof *inputs; j++) {
+      snprintf(module, sizeof module, "%s%s", prefix, matrix_names[inputs[j].which]);
+      if (bind_matrix(b, module, 0, inputs[j].k, inputs[j].n,
+                      c->formats[i][inputs[j].which], inputs[j].m))
+        return -1;
+    }
+    if (bind_vector(b, prefix, "post_per_layer_input_norm.weight", H,
+                    &l->post_input))
+      return -1;
+  }
   return c->enable_moe ? bind_moe(b, c, prefix, c->formats[i], &l->moe) : 0;
 }
 
@@ -431,6 +514,18 @@ int gemma4_bind_refs(const gemma4_config *c, const gemma4_tensor_ref *in_refs,
                    c->vocab, c->embed, &roles->table) ||
        bind_vector(&b, "language_model.model.", "norm.weight", c->hidden,
                    &roles->norm);
+  if (!rc && c->layer_inputs)
+    rc = bind_matrix(&b, "language_model.model.per_layer_model_projection", 0,
+                     c->hidden, c->layers * c->layer_inputs, c->input_proj,
+                     &roles->input_proj) ||
+         bind_vector(&b, "language_model.model.",
+                     "per_layer_projection_norm.weight", c->layer_inputs,
+                     &roles->input_norm);
+  // The table is checked in the index and never bound.
+  q35_matrix unbound;
+  if (!rc && c->layer_inputs && !bound)
+    rc = bind_matrix(&b, GEMMA4_TABLE_NAME, 0, c->layers * c->layer_inputs,
+                     c->vocab, c->input_table, &unbound);
   for (uint32_t i = 0; !rc && i < c->layers; i++)
     rc = bind_layer(&b, c, i, roles->layers + i);
   for (uint32_t i = 0; !rc && i < n; i++)
@@ -446,9 +541,13 @@ done:
   return rc ? -1 : 0;
 }
 
+int gemma4_is_table(const char *name) {
+  return !strncmp(name, GEMMA4_TABLE_NAME ".", sizeof GEMMA4_TABLE_NAME);
+}
+
 int gemma4_loads(const char *name) {
   static const char draft[] = "language_model.mtp.";
-  return strncmp(name, draft, sizeof draft - 1) != 0;
+  return strncmp(name, draft, sizeof draft - 1) != 0 && !gemma4_is_table(name);
 }
 
 int gemma4_validate_checkpoint(const gemma4_config *c, const qd_checkpoint *ck,
@@ -459,7 +558,8 @@ int gemma4_validate_checkpoint(const gemma4_config *c, const qd_checkpoint *ck,
     return fail(error, error_size, "out of memory");
   for (uint32_t i = 0; i < total; i++) {
     const qd_tensor *t = qd_checkpoint_tensor(ck, i);
-    if (t->component == QD_BACKBONE && gemma4_loads(t->name))
+    if (t->component == QD_BACKBONE &&
+        (gemma4_loads(t->name) || gemma4_is_table(t->name)))
       refs[n++] = (gemma4_tensor_ref){t->name, t->rows, t->columns, t->bytes,
                                       t->rank, 0,       0,          t->dtype};
   }

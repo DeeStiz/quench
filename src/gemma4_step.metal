@@ -140,6 +140,39 @@ kernel void gemma_step_heads(device const B *q, device const B *k,
   out[other] = B(x.y);
 }
 
+// The queries alone, for a layer that reads an earlier layer's cache: the
+// operations of gemma_step_heads.
+// p: heads, D, pos0, rotated pairs, log2_theta_bits, eps_bits.
+// Grid (heads, rows, 1), width D / 2.
+kernel void gemma_step_query(device const B *q, device const B *q_norm,
+                             device B *q_out, STEP_P,
+                             uint3 g [[threadgroup_position_in_grid]],
+                             uint tid [[thread_index_in_threadgroup]], STEP_SG,
+                             uint sgs [[simdgroups_per_threadgroup]],
+                             STEP_LANE) {
+  threadgroup float part[8];
+  uint D = p[1], other = tid + D / 2u;
+  ulong at = (ulong(g.y) * p[0] + g.x) * D;
+  float2 x = float2(float(q[at + tid]), float(q[at + other]));
+  float s = simd_sum(dot(x, x));
+  if (!lane)
+    part[sg] = s;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  s = 0.0f;
+  for (uint i = 0; i < sgs; ++i)
+    s += part[i];
+  x *= rsqrt(s / float(D) + as_type<float>(p[5]));
+  x *= float2(float(q_norm[tid]), float(q_norm[other]));
+  if (tid < p[3]) {
+    float angle = float(p[2] + g.y) *
+                  exp2(-(2.0f * float(tid) / float(D)) * as_type<float>(p[4]));
+    float c = cos(angle), n = sin(angle);
+    x = float2(x.x * c - x.y * n, x.x * n + x.y * c);
+  }
+  q_out[at + tid] = B(x.x);
+  q_out[at + other] = B(x.y);
+}
+
 #define STEP_WEIGHTS                                                           \
   device const uint *w, device const B *scales, device const B *biases
 #define GEMMA_OUT(NAME, BITS, ROWS, COLS)                                      \

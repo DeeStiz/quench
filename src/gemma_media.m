@@ -160,7 +160,7 @@ int qv_gemma_prepare(const qv_connector *c, const char *dir,
         goto done;
       if (!strcmp(key, "text") || !strcmp(key, "input_text"))
         continue;
-      if (!c->ops || n >= QV_IMAGES)
+      if (n >= QV_IMAGES)
         goto done;
       types[n] =
           (!strcmp(key, "image") || !strcmp(key, "image_url"))     ? GEM_IMAGE
@@ -172,8 +172,13 @@ int qv_gemma_prepare(const qv_connector *c, const char *dir,
           : types[n] == GEM_AUDIO ? QD_CAP_AUDIO
           : types[n] == GEM_VIDEO ? QD_CAP_VIDEO
                                   : 0;
-      if (!types[n] || !(c->ops->capabilities & need_cap))
+      if (!types[n])
         goto done;
+      if (!c->ops || !(c->ops->capabilities & need_cap)) {
+        snprintf(error, size, "this Gemma checkpoint does not support %s input in Quench",
+                 types[n] == GEM_IMAGE ? "image" : types[n] == GEM_AUDIO ? "audio" : "video");
+        goto done;
+      }
       parts[n++] = json_object_get(part, key);
     }
   }

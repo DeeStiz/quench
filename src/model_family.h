@@ -59,6 +59,8 @@ enum {
   QD_TOK_CASCADE3_TEMPLATE = 128u, // Cascade-3 chat_template.jinja on nemotron_h
   QD_TOK_LFM3_TRIM_TEMPLATE = 256u, // LFM3 template revision that trims system
                                     // and user text (MLX exports)
+  QD_TOK_GEMMA_PLAIN_REPLY = 512u, // Gemma 4 E2B and E4B templates: no empty
+                                   // thought block before a reply
 };
 
 // Dust ships a stock Qwen3.5 config. Only opt in by exact checkpoint

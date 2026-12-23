@@ -32,17 +32,20 @@ static void rm_store(const char *root, const char *sub) {
 static uint8_t *mock_bufs[16];
 static void *mock_data(unsigned h) { return mock_bufs[h]; }
 
-int main(void) {
+// shared: add two layers that read the caches of the first two, as the last
+// layers of E2B and E4B do. Parking then holds the same bytes.
+static void check(uint32_t shared) {
   // Small synthetic Gemma 4 config: 2 layers (1 sliding window=16, 1 global)
   gemma4_config cfg = {
-      .layers = 2,
+      .layers = 2 + shared,
+      .shared = shared,
       .vocab = 32,
       .window = 16,
       .kv_heads = 2,
       .head_dim = 4,
       .global_kv_heads = 1,
       .global_head_dim = 8,
-      .layer_is_full = {0, 1},
+      .layer_is_full = {0, 1, 0, 1},
   };
   // Sliding ring slots = 16 + 16 - 1 = 31, global cap = 128
   gemma4_roles roles = {0};
@@ -52,6 +55,10 @@ int main(void) {
   roles.layers[1].slots = 128;
   roles.layers[1].kc = 2;
   roles.layers[1].vc = 3;
+  for (uint32_t i = 2; i < cfg.layers; ++i)
+    roles.layers[i] = roles.layers[i - 2];
+  // 45 positions: 45 full rows and the last 16 sliding ones, keys and values.
+  assert(gemma4_park_turn_bytes(&cfg, 45, 29) == 2 * 16 * (45 + 16));
 
   size_t loc_row = 2 * 4 * 2; // 16 bytes
   size_t glb_row = 1 * 8 * 2; // 16 bytes
@@ -223,6 +230,11 @@ int main(void) {
 
   for (int i = 0; i < 4; ++i)
     free(mock_bufs[i]);
+}
+
+int main(void) {
+  check(0);
+  check(2);
   printf("gemma4_park_test: all checks passed\n");
   return 0;
 }

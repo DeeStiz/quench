@@ -16,11 +16,13 @@ static const qd_signature adapter[] = {
     {"gemma_embed_scale", 2, 1, 0},      {"gemma_softcap", 1, 1, 0},
     {"gemma_global_gqa_parts", 4, 8, 0}, {"gemma_global_merge", 2, 2, 0},
     {"gemma_local_gqa_parts", 4, 8, 0},  {"gemma_local_merge", 2, 2, 0},
-    {"gemma_pick", 2, 2, 0}};
+    {"gemma_pick", 2, 2, 0},             {"gemma_layer_inputs", 3, 1, 0},
+    {"gemma_input_glu", 2, 1, 0},        {"gemma_local_gqa_parts_w512", 4, 8, 0}};
 
 static gemma4_config config;
 static gemma4_roles roles;
-static const gemma4_step_buffers buffers = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+static const gemma4_step_buffers buffers = {
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, {17, {18, 19, 20, 4, 64}, 21}};
 static qd_op one[MAX_OPS], block[MAX_OPS];
 
 static uint32_t handle = 100;
@@ -47,6 +49,40 @@ static void model(void) {
     for (size_t j = 0; j < sizeof v / sizeof *v; ++j)
       *v[j] = handle++;
     l->slots = config.layer_is_full[i] ? 65536 : 3071;
+  }
+  roles.norm = ++handle;
+}
+
+// E2B: 35 layers, every fifth one full, and the last 20 without a cache.
+static void small_model(void) {
+  config = (gemma4_config){.hidden = 1536, .ff = 6144, .vocab = V, .layers = 35, .heads = 8,
+                           .kv_heads = 1, .global_kv_heads = 1, .head_dim = 256,
+                           .global_head_dim = 512, .window = 512, .embed_scale = 39.25f,
+                           .rms_eps = 1e-6f, .shared = 20, .shared_ff = 12288,
+                           .layer_inputs = 256, .full_values = 1};
+  memset(&roles, 0, sizeof roles);
+  roles.table = matrix(4);
+  roles.input_proj = matrix(4);
+  handle += 3;
+  roles.input_norm = handle++;
+  for (uint32_t i = 0; i < config.layers; ++i) {
+    config.layer_is_full[i] = i % 5 == 4;
+    gemma4_layer *l = &roles.layers[i];
+    int owner = gemma4_owns_kv(&config, i);
+    q35_matrix *w[] = {&l->q, &l->o, &l->gate, &l->up, &l->down, &l->input_gate, &l->input_proj,
+                       &l->k, &l->v};
+    for (size_t j = 0; j < (owner ? 9u : 7u); ++j)
+      *w[j] = matrix(4);
+    handle += 3;
+    uint32_t *v[] = {&l->input, &l->post, &l->pre_ff, &l->post_ff, &l->qn, &l->scalar,
+                     &l->post_input, &l->kn, &l->kc, &l->vc};
+    for (size_t j = 0; j < (owner ? 10u : 7u); ++j)
+      *v[j] = handle++;
+    l->slots = config.layer_is_full[i] ? 65536 : 2559;
+    if (!owner) {
+      l->kc = roles.layers[gemma4_kv_layer(&config, i)].kc;
+      l->vc = roles.layers[gemma4_kv_layer(&config, i)].vc;
+    }
   }
   roles.norm = ++handle;
 }
@@ -178,6 +214,57 @@ static void check_formats(void) {
   assert(gemma4_step_part_bytes(&config, 8) == 8ull * 16 * 64 * 514 * 4);
 }
 
+static uint32_t count(const qd_op *ops, uint32_t n, const char *prefix) {
+  uint32_t found = 0;
+  for (uint32_t i = 0; i < n; ++i)
+    found += is(&ops[i], prefix);
+  return found;
+}
+
+static void check_small(void) {
+  small_model();
+  assert(gemma4_step_shapes(&config) && gemma4_step_formats(&config, &roles));
+  uint32_t n = build(one, 700, 1, 0);
+  // 15 layers write their caches, 20 only turn queries. Sliding layers take the
+  // kernel of their window.
+  assert(count(one, n, "gemma_step_heads") == 15 && count(one, n, "gemma_step_query") == 20);
+  assert(count(one, n, "gemma_local_gqa_parts") == 28 &&
+         count(one, n, "gemma_local_gqa_parts_w512") == 28 &&
+         count(one, n, "gemma_global_gqa_parts") == 7);
+  assert(count(one, n, "gemma_layer_inputs") == 1 && count(one, n, "gemma_input_glu") == 35 &&
+         count(one, n, "gemma_step_join") == 3 * 35);
+  uint32_t layer = 0, geglu = 0, seen = 0;
+  for (uint32_t i = 0; i < n; ++i) {
+    if (is(&one[i], "gemma_step_geglu")) {
+      assert(one[i].params[1] == (geglu < 15 ? 6144u : 12288u));
+      ++geglu;
+    } else if (is(&one[i], "gemma_input_glu")) {
+      // Between the feed-forward and the layer's scale: gate, GLU, projection
+      // and the only join that applies the scale.
+      assert(one[i].params[1] == layer && is(&one[i - 1], "gemma_step_out") &&
+             one[i - 1].buffers[0] == buffers.x && is(&one[i - 2], "gemma_step_join") &&
+             !one[i - 2].params[2] && is(&one[i + 1], "gemma_step_out") &&
+             is(&one[i + 2], "gemma_step_join") && one[i + 2].params[2] &&
+             one[i + 2].buffers[3] == roles.layers[layer].scalar);
+      ++layer;
+    } else if (is(&one[i], "gemma_local_gqa_parts") || is(&one[i], "gemma_global_gqa_parts")) {
+      uint32_t from = gemma4_kv_layer(&config, seen++);
+      assert(one[i].buffers[1] == roles.layers[from].kc && one[i].buffers[2] == roles.layers[from].vc);
+    }
+  }
+  // A verify block runs the same operations.
+  for (uint32_t rows = 1; rows <= GEMMA4_STEP_ROWS; ++rows) {
+    uint32_t m = build(block, 700, rows, 1), same = 0;
+    while (same < m && same < n && !strncmp(one[same].kernel, block[same].kernel,
+                                            strlen(one[same].kernel)))
+      ++same;
+    assert(same == m - 1 || same == m); // all but the greedy pick
+  }
+  roles.layers[20].input_gate.bits = 6;
+  assert(!gemma4_step_formats(&config, &roles));
+  roles.layers[20].input_gate.bits = 4;
+}
+
 int main(void) {
   assert(!q35_ops_register() && !gemma4_step_register() && !gemma4_step_register());
   assert(!qd_register_signatures(adapter, sizeof adapter / sizeof *adapter));
@@ -186,6 +273,7 @@ int main(void) {
   check_blocks();
   check_stages();
   check_formats();
+  check_small();
   puts("gemma4 decode graph: ok");
   return 0;
 }

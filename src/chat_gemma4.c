@@ -279,8 +279,11 @@ static int gemma_text(qc_segments *s, qc_buf *out, json_t *value, int model,
   return 0;
 }
 
+// plain: the small models' template, which starts a reply without thinking right
+// after the turn marker instead of after an empty thought.
 static int encode_gemma(qc_segments *s, const json_t *messages,
-                        const json_t *tools, const qc_options *o, qc_buf *b) {
+                        const json_t *tools, const qc_options *o, int plain,
+                        qc_buf *b) {
   if (tools && !json_is_null(tools) && !json_is_array(tools))
     return qc_seg_bad(s, "expected a tools array");
   int pending = 0;
@@ -365,7 +368,7 @@ static int encode_gemma(qc_segments *s, const json_t *messages,
     return qc_seg_bad(s, "Gemma 4 requires a user query");
   return o->generation_prompt && !pending &&
          (qc_buf_puts(b, "<|turn>model\n") ||
-          (!thinking && qc_buf_puts(b, "<|channel>thought\n<channel|>")));
+          (!thinking && !plain && qc_buf_puts(b, "<|channel>thought\n<channel|>")));
 }
 
 // One call's text between the control IDs, as _CALL_RE and _decode_call read
@@ -463,7 +466,8 @@ static int gemma4_render(const qt_tokenizer *t, qc_segments *s,
                          const json_t *messages, const json_t *tools,
                          const qc_options *o, qt_ids *ids, qc_buf *text) {
   qc_buf prompt = {0};
-  int st = encode_gemma(s, messages, tools, o, &prompt) ||
+  int st = encode_gemma(s, messages, tools, o,
+                        (qt_quirks(t) & QD_TOK_GEMMA_PLAIN_REPLY) != 0, &prompt) ||
            qc_render_prompt_buf(t, s, &prompt, ids, text);
   qc_buf_free(&prompt);
   return st ? -1 : 0;

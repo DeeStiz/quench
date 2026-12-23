@@ -110,7 +110,7 @@ A model goes to the adapter that already runs its layer types. The shared decode
 | `gpt_oss` 20B | Shared decoder | MXFP4 experts, attention sinks, biases, YaRN RoPE scaling, a reply parser | 164,000 |
 | `qwen3_moe` | Shared decoder | Expert layers: 8 of 128 experts per token | 71,000 |
 | `qwen3_5_moe` | `qwen35` adapter | Expert layers. Its attention, GatedDeltaNet and tokenizer are ones the adapter has | 255,000 |
-| Gemma 4 E2B, E4B | `gemma4` adapter | Layers that reuse an earlier layer's keys and values, a small extra input per layer, a double-width feed-forward in E2B | 1,220,000 |
+| Gemma 4 E2B, E4B | `gemma4` adapter | A run on real weights. The [text code](google-models.md#e2b-and-e4b) is written | 1,220,000 |
 | Text-only LFM3 | `lfm3` adapter | Accepting a config without `text_config` | 8,000 |
 | Ornith-1.5-9B | `qwen35` adapter | Its own prompt template | 303,000 |
 | Gemma 4 31B | `gemma4` adapter | Nothing found so far | 131,000 |

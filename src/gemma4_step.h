@@ -26,11 +26,20 @@ enum {
   GEMMA4_STEP_RECORD = 512 + 2, // F32 values a full layer keeps per head and run
 };
 
+// The buffers of the per-layer inputs: the packed table rows of the step's
+// tokens, their indexes 0, 1, ..., and the inputs of every layer.
+typedef struct {
+  uint32_t rows;
+  q35_matrix table;
+  uint32_t inputs;
+} gemma4_input_buffers;
+
 // The adapter's buffers a step uses, each for up to GEMMA4_STEP_ROWS rows.
 typedef struct {
   uint32_t ids, x, scaled, squares, update, update_squares;
   uint32_t q, k, v, query, parts, context, act;
   uint32_t logits, pairs, token;
+  gemma4_input_buffers in; // E2B and E4B only
 } gemma4_step_buffers;
 
 // Register the signatures (idempotent). gemma4_step_build also names kernels
@@ -51,6 +60,16 @@ uint64_t gemma4_step_part_bytes(const gemma4_config *c, uint32_t rows);
 void gemma4_step_build(q35_graph *g, const gemma4_config *c, const gemma4_roles *r,
                        const gemma4_step_buffers *b, uint32_t pos, uint32_t rows, int verify);
 
+// inputs[rows, layers * 256]: the unpacked table rows, in spare until then, plus
+// the normalized projection of the scaled embedding already in inputs.
+void gemma4_layer_inputs(q35_graph *g, const gemma4_config *c, const gemma4_roles *r,
+                         const gemma4_input_buffers *in, uint32_t spare, uint32_t rows);
+// act[rows, 256] = gelu(act) * the inputs of a layer.
+void gemma4_input_glu(q35_graph *g, const gemma4_config *c, uint32_t act, uint32_t inputs,
+                      uint32_t layer, uint32_t rows);
+// A sliding-window kernel for the model's window.
+const char *gemma4_local_kernel(const gemma4_config *c, const char *name);
+
 // ---- Kernels, for tests ----------------------------------------------------------
 
 // y[rows, H] = in[rows, K] . W^T and its sums of squares.
@@ -64,13 +83,15 @@ void gemma4_step_join(q35_graph *g, const q35_step *s, uint32_t update, uint32_t
 void gemma4_step_geglu(q35_graph *g, const q35_step *s, q35_matrix gate, q35_matrix up, uint32_t y,
                        uint32_t N);
 // Query and key norms, rotary embedding and cache append. full: a full layer
-// (512-wide heads), whose keys and values share a projection.
+// (512-wide heads). k 0: a layer that reads an earlier one's cache, which turns
+// its queries only.
 void gemma4_step_heads(q35_graph *g, uint32_t q, uint32_t k, uint32_t v, uint32_t q_norm,
                        uint32_t k_norm, uint32_t query, uint32_t k_cache, uint32_t v_cache,
                        uint32_t heads, uint32_t kv_heads, int full, uint32_t pos, uint32_t slots,
                        uint32_t rows, float eps);
 void gemma4_step_attention(q35_graph *g, uint32_t query, uint32_t k_cache, uint32_t v_cache,
                            uint32_t parts, uint32_t out, uint32_t heads, uint32_t kv_heads,
-                           int full, uint32_t pos, uint32_t slots, uint32_t rows);
+                           int full, uint32_t window, uint32_t pos, uint32_t slots,
+                           uint32_t rows);
 
 #endif

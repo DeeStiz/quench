@@ -115,23 +115,32 @@ GEMMA = {
 # heads of global layers, experts.
 GEMMA4 = {"12B": ("gemma4_unified", 3840, 15360, 48, 16, 8, 1, 0),
           "26B": ("gemma4", 2816, 2112, 30, 16, 8, 2, 128),
-          "31B": ("gemma4", 5376, 21504, 60, 32, 16, 4, 0)}
+          "31B": ("gemma4", 5376, 21504, 60, 32, 16, 4, 0),
+          "E2B": ("gemma4", 1536, 6144, 35, 8, 1, 1, 0),
+          "E4B": ("gemma4", 2560, 10240, 42, 8, 2, 2, 0)}
+# What E2B and E4B add: layers that read an earlier one's cache, how often a full
+# layer comes, whether the former have a feed-forward twice as wide.
+GEMMA4_SMALL = {"E2B": (20, 5, True), "E4B": (18, 6, False)}
 
 
 def gemma4_release(name, quantization, bits):
     """config.json and full-size tensor headers of a release's text tower.
     bits(module) is the width of a matrix's codes, 0 for a plain BF16 one."""
     kind, hidden, ff, layers, heads, kv, global_kv, experts = GEMMA4[name]
+    shared, period, wide = GEMMA4_SMALL.get(name, (0, 6, False))
+    inputs = 256 if shared else 0
     text = {"model_type": kind + "_text", "hidden_size": hidden, "intermediate_size": ff,
             "vocab_size": 262144, "num_hidden_layers": layers, "num_attention_heads": heads,
             "num_key_value_heads": kv, "num_global_key_value_heads": global_kv, "head_dim": 256,
-            "global_head_dim": 512, "sliding_window": 1024, "num_kv_shared_layers": 0,
-            "hidden_size_per_layer_input": 0, "rms_norm_eps": 1e-6,
-            "final_logit_softcapping": 30.0, "max_position_embeddings": 262144,
-            "tie_word_embeddings": True, "attention_k_eq_v": True,
+            "global_head_dim": 512, "sliding_window": 512 if shared else 1024,
+            "num_kv_shared_layers": shared,
+            "hidden_size_per_layer_input": inputs, "rms_norm_eps": 1e-6,
+            "final_logit_softcapping": 30.0,
+            "max_position_embeddings": 131072 if shared else 262144,
+            "tie_word_embeddings": True, "attention_k_eq_v": not shared,
             "enable_moe_block": bool(experts), "attention_bias": False,
-            "use_double_wide_mlp": False, "hidden_activation": "gelu_pytorch_tanh",
-            "layer_types": ["full_attention" if i % 6 == 5 else "sliding_attention"
+            "use_double_wide_mlp": wide, "hidden_activation": "gelu_pytorch_tanh",
+            "layer_types": ["full_attention" if i % period == period - 1 else "sliding_attention"
                             for i in range(layers)],
             "rope_parameters": {
                 "sliding_attention": {"rope_type": "default", "rope_theta": 10000},
@@ -139,6 +148,9 @@ def gemma4_release(name, quantization, bits):
                                    "partial_rotary_factor": 0.25}}}
     if experts:
         text.update(num_experts=experts, top_k_experts=8, moe_intermediate_size=704)
+    if shared:
+        text.update(num_global_key_value_heads=None, num_experts=None, top_k_experts=None,
+                    vocab_size_per_layer_input=262144)
     out = []
 
     def matrix(module, n, k, *bank):
@@ -155,20 +167,31 @@ def gemma4_release(name, quantization, bits):
 
     matrix("embed_tokens", 262144, hidden)
     vector("norm.weight", hidden)
+    if shared:
+        matrix("embed_tokens_per_layer", 262144, layers * inputs)
+        matrix("per_layer_model_projection", layers * inputs, hidden)
+        vector("per_layer_projection_norm.weight", inputs)
     for i, layer in enumerate(text["layer_types"]):
         at, d = f"layers.{i}.", 256 if layer == "sliding_attention" else 512
         keys = d * (kv if d == 256 else global_kv)
         vector(at + "layer_scalar", 1)
         matrix(at + "self_attn.q_proj", d * heads, hidden)
-        matrix(at + "self_attn.k_proj", keys, hidden)
-        if d == 256:  # global layers use their keys as values
+        owner = i < layers - shared
+        width = ff if owner or not wide else 2 * ff
+        if owner:
+            matrix(at + "self_attn.k_proj", keys, hidden)
+            vector(at + "self_attn.k_norm.weight", d)
+        if owner and (d == 256 or shared):  # the large models' global layers use keys as values
             matrix(at + "self_attn.v_proj", keys, hidden)
         matrix(at + "self_attn.o_proj", hidden, d * heads)
         vector(at + "self_attn.q_norm.weight", d)
-        vector(at + "self_attn.k_norm.weight", d)
-        matrix(at + "mlp.gate_proj", ff, hidden)
-        matrix(at + "mlp.up_proj", ff, hidden)
-        matrix(at + "mlp.down_proj", hidden, ff)
+        matrix(at + "mlp.gate_proj", width, hidden)
+        matrix(at + "mlp.up_proj", width, hidden)
+        matrix(at + "mlp.down_proj", hidden, width)
+        if shared:
+            matrix(at + "per_layer_input_gate", inputs, hidden)
+            matrix(at + "per_layer_projection", hidden, inputs)
+            vector(at + "post_per_layer_input_norm.weight", hidden)
         norms = ["input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm",
                  "post_feedforward_layernorm"]
         if experts:
@@ -655,6 +678,7 @@ class Check(unittest.TestCase):
         # What a format adds to a plan is what it adds to the file: Metal holds
         # each text tensor once, in whole pages.
         def holds(plan, size):
+            size -= plan["host_bytes"]  # the small models' table stays out of Metal
             self.assertGreaterEqual(plan["weights"], size)
             self.assertLess(plan["weights"], size + (2 * plan["weight_buffers"] + 2) * PAGE
                             + plan["weight_duplicates"])
@@ -666,7 +690,13 @@ class Check(unittest.TestCase):
                                          lambda module: bits)
                 holds(plan, size)
                 # Only the weights depend on the format.
+                # The small models also hold a chunk's packed table rows.
                 other = plan["total"] - plan["weights"]
+                if name in GEMMA4_SMALL:
+                    self.assertEqual(plan["host_bytes"],
+                                     262144 * GEMMA4[name][3] * 256 // 64 * (8 * bits + 4))
+                    continue
+                self.assertEqual(plan["host_bytes"], 0)
                 self.assertEqual(fours.setdefault(name, other), other)
         # As oQ writes its 26B file: experts at the default 4 bits, the rest
         # wider, routers left in BF16 without an entry, and an MTP head that
@@ -687,6 +717,26 @@ class Check(unittest.TestCase):
         alone, _ = self.gemma4("26B", quantization, oq)
         self.assertEqual(plan["total"], alone["total"])
         self.assertEqual(plan["total"] - plan["weights"], fours["26B"])
+
+    def test_gemma4_small_memory(self):
+        # Only the layers that compute keys and values have caches: 12 sliding
+        # and 3 full ones in E2B, 20 and 4 in E4B.
+        pages = lambda size: (size + PAGE - 1) // PAGE * PAGE
+        for name, sliding, full, kv in (("E2B", 12, 3, 1), ("E4B", 20, 4, 2)):
+            config, tensors = gemma4_release(name, {"group_size": 64, "bits": 4}, lambda module: 4)
+            write_model(self.root / name, config, tensors)
+            plan, _ = self.check(str(self.root / name), "--memory-gib", "512", "--gpu-family", "10",
+                                 "--capacity", "8192", "--chunk", "2048", code=0)
+            self.assertEqual(plan["kv_bytes"], 2 * full * pages(8192 * 512 * kv * 2))
+            # No connector reads their encoders, so the text report offers no media.
+            text = subprocess.run([RUNNER, "check", str(self.root / name), "--memory-gib", "512",
+                                   "--gpu-family", "10"], capture_output=True, text=True).stdout
+            can = next(line for line in text.splitlines() if line.startswith("  Can: "))
+            self.assertIn("tools", can)
+            for kind in ("images", "audio", "video"):
+                self.assertNotIn(kind, can)
+            self.assertEqual(plan["state"] - (1 << 20),
+                             2 * sliding * pages((512 + 2047) * 256 * kv * 2))
 
     def test_gemma4_decode_scratch(self):
         # Decode steps keep 64 runs of attention records for each row and full

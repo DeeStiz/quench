@@ -25,6 +25,10 @@ static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   p->weight_duplicates = b.duplicates;
   p->largest_buffer = b.largest;
   p->weight_buffers = b.buffers;
+  // The table of per-layer inputs is mapped outside Metal (src/gemma4_table.h).
+  for (uint32_t i = 0; i < qd_checkpoint_count(s->checkpoint); ++i)
+    if (gemma4_is_table(qd_checkpoint_tensor(s->checkpoint, i)->name))
+      p->host_bytes += qd_checkpoint_tensor(s->checkpoint, i)->bytes;
   return 0;
 }
 
@@ -37,7 +41,8 @@ static void scratch(qd_memory_plan *p, uint64_t bytes) {
 static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory_plan *p,
                    char *error, size_t size) {
   const json_t *t = s->text, *types = json_object_get(t, "layer_types");
-  uint64_t layers = json_array_size(types), full = qd_plan_count(types, "full_attention");
+  uint64_t layers = json_array_size(types), shared = qd_plan_uint(t, "num_kv_shared_layers", 0),
+           inputs = qd_plan_uint(t, "hidden_size_per_layer_input", 0);
   uint64_t H = qd_plan_uint(t, "hidden_size", 0), FF = qd_plan_uint(t, "intermediate_size", 0),
            V = qd_plan_uint(t, "vocab_size", 0), heads = qd_plan_uint(t, "num_attention_heads", 0),
            hd = qd_plan_uint(t, "head_dim", 0), ghd = qd_plan_uint(t, "global_head_dim", hd),
@@ -45,7 +50,8 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
            gkvh = qd_plan_uint(t, "num_global_key_value_heads", kvh),
            window = qd_plan_uint(t, "sliding_window", 0),
            positions = qd_plan_uint(t, "max_position_embeddings", 0);
-  if (!layers || !H || !FF || !V || !heads || !hd || !kvh || !window) {
+  if (!layers || layers > GEMMA4_MAX_LAYERS || shared >= layers || inputs > 256 || !H || !FF ||
+      !V || !heads || !hd || !kvh || !window) {
     snprintf(error, size, "%s: incomplete Gemma 4 text_config", s->directory);
     return -1;
   }
@@ -54,9 +60,18 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   uint64_t c = o->capacity, k = qd_min64(o->chunk, o->capacity); // gemma4.c clamps
   uint64_t ring = window + k - 1, sliding_slots = qd_min64(c, ring);
   uint64_t full_kv = qd_pg(c * ghd * gkvh * 2), sliding_kv = qd_pg(sliding_slots * hd * kvh * 2);
+  // The last shared layers read the caches of earlier ones.
+  uint64_t full = 0, sliding = 0;
+  for (uint64_t i = 0; i + shared < layers; ++i) {
+    const char *type = json_string_value(json_array_get(types, i));
+    if (type && !strcmp(type, "full_attention"))
+      ++full;
+    else
+      ++sliding;
+  }
   p->kv = 2 * full * full_kv;
-  p->state = 2 * (layers - full) * sliding_kv; // sliding rings stop growing at the window
-  p->per_position = 2 * full * ghd * gkvh * 2 + (c < ring ? 2 * (layers - full) * hd * kvh * 2 : 0);
+  p->state = 2 * sliding * sliding_kv; // sliding rings stop growing at the window
+  p->per_position = 2 * full * ghd * gkvh * 2 + (c < ring ? 2 * sliding * hd * kvh * 2 : 0);
   p->largest_buffer = qd_max64(p->largest_buffer, qd_max64(full_kv, sliding_kv));
   // The buffers state() and gemma4_moe_alloc create, from the adapter's lists.
   const json_t *moe = json_object_get(t, "enable_moe_block");
@@ -72,18 +87,31 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
     snprintf(error, size, "%s: unsupported Gemma 4 text_config", s->directory);
     return -1;
   }
-  const gemma4_config g = {.enable_moe = json_is_true(moe),
-                           .hidden = (uint32_t)H,
-                           .ff = (uint32_t)FF,
-                           .vocab = (uint32_t)V,
-                           .heads = (uint32_t)heads,
-                           .kv_heads = (uint32_t)kvh,
-                           .global_kv_heads = (uint32_t)gkvh,
-                           .head_dim = (uint32_t)hd,
-                           .global_head_dim = (uint32_t)ghd,
-                           .num_experts = (uint32_t)E,
-                           .top_k = (uint32_t)top,
-                           .moe_ff = (uint32_t)MF};
+  gemma4_config g = {.enable_moe = json_is_true(moe),
+                     .hidden = (uint32_t)H,
+                     .ff = (uint32_t)FF,
+                     .vocab = (uint32_t)V,
+                     .heads = (uint32_t)heads,
+                     .kv_heads = (uint32_t)kvh,
+                     .global_kv_heads = (uint32_t)gkvh,
+                     .head_dim = (uint32_t)hd,
+                     .global_head_dim = (uint32_t)ghd,
+                     .num_experts = (uint32_t)E,
+                     .top_k = (uint32_t)top,
+                     .moe_ff = (uint32_t)MF,
+                     .layers = (uint32_t)layers,
+                     .layer_inputs = (uint32_t)inputs,
+                     .shared = (uint32_t)shared};
+  if (json_is_true(json_object_get(t, "use_double_wide_mlp"))) {
+    if (FF > UINT32_MAX / 2) {
+      snprintf(error, size, "%s: unsupported Gemma 4 text_config", s->directory);
+      return -1;
+    }
+    g.shared_ff = 2 * (uint32_t)FF;
+  }
+  if (inputs && qd_affine_parse(json_object_get(s->config, "quantization"), GEMMA4_TABLE_NAME,
+                                NULL, &g.input_table, error, size))
+    return -1;
   size_t bytes[GEMMA4_SCRATCH], moe_bytes[GEMMA4_MOE_SCRATCH];
   gemma4_scratch_sizes(&g, (uint32_t)k, o->capacity, o->copy_gram ? COPY_LIMIT : 0, bytes);
   p->scratch = 0;

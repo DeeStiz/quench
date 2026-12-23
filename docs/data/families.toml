@@ -31,7 +31,7 @@ readme = "Plain 0.8B and 4B, Qwen3.8 27B, [4 to 8-bit](docs/server-api.md#qwen35
 [gemma4]
 guide = "docs/google-models.md"
 build = "mk/gemma4.mk"
-readme = "12B Unified, 26B-A4B MoE and 31B Dense (31B kernels tested only), [4 to 8-bit](docs/google-models.md#weight-formats); {input} (audio and video on 12B only); {drafting}; {kv}"
+readme = "12B Unified, 26B-A4B MoE and 31B Dense (31B kernels tested only), [E2B and E4B](docs/google-models.md#e2b-and-e4b) (text only, not yet run on real weights), [4 to 8-bit](docs/google-models.md#weight-formats); {input} (audio and video on 12B only); {drafting}; {kv}"
 
 [mistral_large5]
 guide = "docs/nemochonk.md"
