@@ -4,6 +4,7 @@ second implementation that shares nothing with the C code.
     python tests/json_grammar_test.py build/json_grammar_test
 """
 
+import datetime
 import json
 import random
 import re
@@ -190,7 +191,7 @@ def random_schema(rng, depth):
     return made
 
 
-VALUES = [None, True, False, 0, 1, 1.0, 2, -1, 0.5, "", "a", "b", "ab", "null", "true", "1", "[]", [], [0], ["a"], [0, "a"], [[]], {},
+VALUES = [None, True, False, 0, 1, 1.0, 2, -1, 0.5, "", "a", "b", "ab", "null", "true", "1", "[]", "a\r\nb", "a\nb", [], [0], ["a"], [0, "a"], [[]], {},
           {"a": 0}, {"a": "a"}, {"b": 1}, {"a": 1, "b": "a"}, {"c": None}, {"a": None, "c": 0}, {"a": {"a": 0}}]
 
 
@@ -253,6 +254,36 @@ def untidy(count, judge=None):
     return failures
 
 
+def is_date(text):
+    try:
+        return datetime.date.fromisoformat(text) is not None
+    except ValueError:
+        return False
+
+
+def formats():
+    """Every day of some years against the calendar, and the longest names."""
+    dates = [f"{y}-{m:02}-{d:02}" for y in ("0004", "0100", "1900", "2000", "2023", "2024", "2026", "2100", "2400")
+             for m in range(14) for d in range(33)]
+    long, label = "a" * 63, "b" * 24
+    hosts = {"a": 1, "a.b.c.d.e.f": 1, f"{long}.{long}.com": 1, ".".join([label] * 10): 1, "a" * 64: 0,
+             ".".join([long] * 4): 0, ".".join([label] * 11): 0, "-a": 0, "a-": 0, "a..b": 0}
+    emails = {"a.b+c@d.org": 1, "a" * 64 + "@d.org": 1, "a" * 65 + "@d.org": 0, "a@d": 0, ".a@d.org": 0,
+              ".".join(["a" * 16] * 4) + "@d.org": 0, "a@" + ".".join([long] * 4): 0}
+    wanted = [({"format": "date"}, {d: is_date(d) for d in dates}),
+              ({"format": "date-time"}, {d + "T12:00:00Z": is_date(d) for d in dates}),
+              ({"format": "hostname"}, hosts), ({"format": "email"}, emails)]
+    lines = "".join(json.dumps([{"type": "string", **s}, [json.dumps(t) for t in texts]]) + "\n" for s, texts in wanted)
+    out = subprocess.run([sys.argv[1], "accept"], input=lines, capture_output=True, text=True, check=True)
+    failures, answers = [], out.stdout.splitlines()
+    assert len(answers) == len(wanted), out.stdout[:300]
+    for (schema, texts), answer in zip(wanted, answers, strict=True):
+        assert len(answer) == len(texts), answer[:200]
+        failures += [f"{text!r} as {schema}: {yes}" for (text, ok), yes in zip(texts.items(), answer, strict=True)
+                     if (yes == "1") != bool(ok)]
+    return failures
+
+
 def no_repeats(pairs):
     names = [k for k, _ in pairs]
     if len(names) != len(set(names)):
@@ -288,7 +319,7 @@ def main():
             if not valid(schema, value, schema):
                 failures.append(f"not valid: {text!r} for {declared}")
     assert len(groups) == len(schemas) + 1, (len(groups), len(schemas))
-    failures += untidy(6000)
+    failures += untidy(6000) + formats()
     for line in failures[:20]:
         print("FAIL", line)
     print(f"json_grammar_test.py: {total} texts for {len(schemas)} schemas, {len(failures)} failures")

@@ -293,7 +293,8 @@ def check(name, directory, cli, chat_cli, samples, untidy):
 
     # A string that looks like another value: written so that it reads back, or refused.
     for value in ({"type": ["string", "null"], "const": "null"}, {"type": ["integer", "string"], "enum": ["12"]},
-                  {"type": ["string", "integer"], "minimum": 5}):
+                  {"type": ["string", "integer"], "minimum": 5}, {"type": "string", "const": "a\r\nb"},
+                  {"type": "string", "enum": ["a\r\nb", "a\nb", "\r"]}):
         request = {"calls": "some", "one_call": True, "tools": [tool("get", {
             "type": "object", "properties": {"a": value}, "required": ["a"]}, strict=True)]}
         for reply in grammar({**request, "samples": 20}).get("replies", []):

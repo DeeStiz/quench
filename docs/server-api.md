@@ -182,6 +182,8 @@ Some valid JSON is never written:
 
 - Members come in the order the schema lists them. Other names appear only where `additionalProperties` allows them, or where the schema lists none.
 - Integers have at most 16 digits.
+- A `hostname` has up to three labels of any allowed length, or up to ten of 24 characters.
+- In the families named above that write tool arguments outside JSON quotes, a string from `enum` or `const` cannot contain a carriage return. If no other value is left, the schema is refused.
 
 ### Experimental OpenCode tool descriptions
 

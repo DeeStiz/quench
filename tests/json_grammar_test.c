@@ -253,6 +253,7 @@ static const example k_examples[] = {
     {"{\"type\":\"string\",\"pattern\":\"^[\xf0\x9f\x98\x80-\xf0\x9f\x98\x8f]$\"}", {"\"\xf0\x9f\x98\x8a\""},
      {"\"\xf0\x9f\x98\x90\"", "\"a\""}},
     {"{\"type\":\"string\",\"pattern\":\"^a{2}{$\"}", {"\"aa{\""}, {"\"aa\""}},
+    {"{\"type\":\"object\",\"required\":[\"a\",\"a\"]}", {"{\"a\":1}"}, {"{\"a\":1,\"a\":2}", "{}"}},
     {"{\"type\":\"string\",\"format\":\"date\"}", {"\"2026-12-22\""}, {"\"2026-13-01\"", "\"2026-1-1\"", "\"\""}},
     {"{\"type\":\"string\",\"format\":\"date-time\"}", {"\"2026-12-22T10:00:00Z\"", "\"2026-12-22T10:00:00.5+01:00\""},
      {"\"2026-12-22\"", "\"2026-12-22T25:00:00Z\"", "\"2026-12-22T10:00:00\""}},
@@ -367,6 +368,8 @@ static const example k_tagged[] = {
     {"{\"type\":\"object\",\"properties\":{\"ab\":{\"type\":\"null\"}},\"additionalProperties\":{\"type\":\"string\"}}",
      {P("ab", "null"), P("abc", "\"x\""), P("a", "\"x\"") P("b", "\"\""), P("ab", "null") P("c", "\"1\"")},
      {P("abc", "x"), P("a", "1"), P("a", "\"x\"") P("ab", "null")}},
+    {OBJECT("\"a\":{\"enum\":[\"x\\r\\ny\",\"\\r\",\"x\\ny\"]}", ""), {P("a", "x\ny")},
+     {P("a", "x\r\ny"), P("a", "\r")}},
     {"{}", {"", P("a", "x")}, {"x"}},
     {OBJECT("", ""), {""}, {P("a", "x")}},
     {"{\"type\":\"object\",\"x-order\":[\"b\",\"a\"],\"properties\":{\"a\":{\"type\":\"null\"},"

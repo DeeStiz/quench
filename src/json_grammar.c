@@ -306,7 +306,8 @@ static char *inside(const qjs_builder *b, const json_t *v, size_t *len) {
   const char *s = json_string_value(v);
   size_t n = json_string_length(v);
   if (b->stop) {
-    if (memchr(s, 0, n) || contains(s, n, b->stop))
+    // The readers of plain values may drop a carriage return.
+    if (memchr(s, 0, n) || contains(s, n, b->stop) || (qjs_is_plain(b) && memchr(s, '\r', n)))
       return NULL;
     char *copy = strdup(s);
     *len = n;
@@ -461,10 +462,11 @@ static uint32_t choices(qjs_builder *b, const json_t *schema, const json_t *valu
         (!plain || reads_back(b, json_string_value(v), json_string_length(v), v))) {
       words[strings].next = close;
       words[strings].text = inside(b, v, &words[strings].len);
+      lost += !words[strings].text;
       strings += words[strings].text != NULL;
-    }
-    else if (json_is_string(v))
+    } else if (json_is_string(v)) {
       ++lost;
+    }
     if (json_is_string(v) && !(plain && b->quotes))
       continue;
     size_t type = 0;
@@ -671,8 +673,8 @@ static int read_members(qjs_builder *b, const json_t *schema, const qjs_tags *ta
       continue;
     }
     const json_t *declared = json_object_get(properties, name);
-    if (declared && !json_is_false(declared))
-      continue;
+    if ((declared && !json_is_false(declared)) || (size_t)names_it(required, name) != i + 1)
+      continue; // declared above, or listed twice
     if (declared || (extra && all->extra == QG_NONE)) {
       if (!lacking(b, "required property \"%.60s\" is not allowed by the schema", name))
         return 0;
@@ -810,17 +812,26 @@ done:
 static const struct {
   const char *name, *pattern;
 } k_formats[] = {
-#define DATE "\\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\\d|3[01])"
+// Every month's days, and February 29 in leap years only.
+#define DATE "(\\d{4}-((0[13578]|1[02])-(0[1-9]|[12]\\d|3[01])|(0[469]|11)-(0[1-9]|[12]\\d|30)" \
+             "|02-(0[1-9]|1\\d|2[0-8]))" \
+             "|(\\d\\d(0[48]|[2468][048]|[13579][26])|([02468][048]|[13579][26])00)-02-29)"
 #define TIME "([01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(\\.\\d{1,9})?(Z|[+-]([01]\\d|2[0-3]):[0-5]\\d)"
 #define BYTE4 "(25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)"
-#define LABEL "[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+// A host is at most 253 characters: three labels of any length, or ten of up to 24.
+#define LABEL(inner) "[A-Za-z0-9]([A-Za-z0-9-]{0," inner "}[A-Za-z0-9])?"
+#define HOST(dots) "(" LABEL("61") "(\\." LABEL("61") "){" dots ",2}|" \
+                   LABEL("22") "(\\." LABEL("22") "){" dots ",9})"
+// What stands before the @ is at most 64.
+#define ATOM "[A-Za-z0-9_+-]"
+#define LOCAL "(" ATOM "{1,64}|" ATOM "{1,16}(\\." ATOM "{1,15}){1,3})"
     {"date", "^" DATE "$"},
     {"time", "^" TIME "$"},
     {"date-time", "^" DATE "T" TIME "$"},
     {"duration", "^P(\\d+W|(\\d+Y)?(\\d+M)?\\d+D(T\\d+H(\\d+M)?(\\d+S)?)?|(\\d+Y)?\\d+M|\\d+Y"
                  "|(\\d+D)?T(\\d+H(\\d+M(\\d+S)?)?|\\d+M(\\d+S)?|\\d+S))$"},
-    {"email", "^[A-Za-z0-9_+-]+(\\.[A-Za-z0-9_+-]+)*@" LABEL "(\\." LABEL ")+$"},
-    {"hostname", "^" LABEL "(\\." LABEL ")*$"},
+    {"email", "^" LOCAL "@" HOST("1") "$"},
+    {"hostname", "^" HOST("0") "$"},
     {"ipv4", "^" BYTE4 "(\\." BYTE4 "){3}$"},
     {"ipv6", "^([0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}$"},
     {"uuid", "^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$"},
