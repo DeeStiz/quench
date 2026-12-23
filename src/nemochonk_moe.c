@@ -11,13 +11,17 @@
 static const qd_signature ncm_signatures[] = {
     {"ncm_read_norm", 4, BIT(3), 0},
     {"ncm_router_logits", 5, BIT(4), 0},
+    {"ncm_router_logits_bf16", 3, BIT(2), 0},
     {"ncm_route", 4, BIT(2) | BIT(3), 0},
     {"ncm_expert_up", 6, BIT(5), 0},
     {"ncm_expert_down", 6, BIT(5), 0},
+    {"ncm_expert_up_mxfp4", 5, BIT(4), 0},
+    {"ncm_expert_down_mxfp4", 5, BIT(4), 0},
     {"ncm_combine_norm", 5, BIT(4), 0},
     {"ncm_plan", 3, BIT(1) | BIT(2), 0},
     {"ncm_pack", 3, BIT(2), 0},
     {"ncm_expert_mm", 6, BIT(5), 0},
+    {"ncm_expert_mm_mxfp4", 5, BIT(4), 0},
     {"ncm_act", 1, BIT(0), 0},
     {"ncm_add", 3, BIT(2), 0},
 };
@@ -28,6 +32,8 @@ static const char *const ncm_kernels[] = {
     "ncm_plan",        "ncm_pack",          "ncm_expert_mm",
     "ncm_act",         "ncm_add",           "q35_affine_linear",
     "affine_staged_q4", "affine_staged_q8",
+    "ncm_router_logits_bf16", "ncm_expert_up_mxfp4",
+    "ncm_expert_down_mxfp4",  "ncm_expert_mm_mxfp4",
 };
 
 int ncm_ops_register(void) {
@@ -201,7 +207,7 @@ int ncm_emit_block(q35_graph *g, const ncm_dims *d, const ncm_weights *w,
     return fail(g, "MoE: unknown mode");
   if (mode == NCM_DECODE && rows > NCM_DECODE_ROWS)
     return fail(g, "MoE: decode takes at most 8 rows");
-  if (!matrix_ok(w->gate) || !matrix_ok(w->down) || !matrix_ok(w->up) ||
+  if ((w->gate.bits && !matrix_ok(w->gate)) || !matrix_ok(w->down) || !matrix_ok(w->up) ||
       !matrix_ok(w->shared_w1) || !matrix_ok(w->shared_w2))
     return fail(g, "MoE: matrices must be 4- or 8-bit with groups of 64");
   uint32_t D = d->dim, L = d->latent, H = d->hidden, SH = d->shared_hidden;
@@ -211,27 +217,46 @@ int ncm_emit_block(q35_graph *g, const ncm_dims *d, const ncm_weights *w,
        B(D, d->streams, eps), 1, rows, 1, 256);
   EMIT(g, "ncm_read_norm", B(streams_mid, w->ffn_read, w->ffn_norm, s->xf),
        B(D, d->streams, eps), 1, rows, 1, 256);
-  EMIT(g, "ncm_router_logits",
-       B(s->sc, w->gate.weight, w->gate.scales, w->gate.biases, s->logits),
-       B(D, E, rows, w->gate.bits), E / 8u, up(rows, 8), 1, 128);
+  if (w->gate.bits)
+    EMIT(g, "ncm_router_logits",
+         B(s->sc, w->gate.weight, w->gate.scales, w->gate.biases, s->logits),
+         B(D, E, rows, w->gate.bits), E / 8u, up(rows, 8), 1, 128);
+  else
+    EMIT(g, "ncm_router_logits_bf16", B(s->sc, w->gate.weight, s->logits), B(D, E, rows),
+         E / 8u, up(rows, 8), 1, 128);
   EMIT(g, "ncm_route", B(s->logits, w->router_bias, s->ids, s->wts),
        B(E, K, q35_f32_bits(d->routed_scale)), 1, rows, 1, 512);
   linear(g, s->sc, w->down, s->lat, D, L, rows, mode);
+  int mxfp4 = !w->table;
   if (mode == NCM_DECODE) {
-    EMIT(g, "ncm_expert_up", B(s->lat, s->ids, w->table, w->codes, w->scales, s->mid),
-         B(K, clamp, L, H), H / 16u, slots, 1, 128);
-    EMIT(g, "ncm_expert_down", B(s->mid, s->ids, w->table, w->codes, w->scales, s->y),
-         B(L, H), L / 4u, slots, 1, 128);
+    if (mxfp4) {
+      EMIT(g, "ncm_expert_up_mxfp4", B(s->lat, s->ids, w->up_codes, w->up_scales, s->mid),
+           B(K, clamp, L, H), H / 16u, slots, 1, 128);
+      EMIT(g, "ncm_expert_down_mxfp4", B(s->mid, s->ids, w->down_codes, w->down_scales, s->y),
+           B(L, H), L / 4u, slots, 1, 128);
+    } else {
+      EMIT(g, "ncm_expert_up", B(s->lat, s->ids, w->table, w->codes, w->scales, s->mid),
+           B(K, clamp, L, H), H / 16u, slots, 1, 128);
+      EMIT(g, "ncm_expert_down", B(s->mid, s->ids, w->table, w->codes, w->scales, s->y),
+           B(L, H), L / 4u, slots, 1, 128);
+    }
     EMIT(g, "ncm_combine_norm", B(s->y, s->wts, s->ids, w->latent_norm, s->normed),
          B(L, K, eps, 0), 1, rows, 1, 256);
   } else {
     uint32_t bound = ncm_grouped_runs(d, rows);
     EMIT(g, "ncm_plan", B(s->ids, s->pos, s->runs), B(slots, E), 1, 1, 1, 512);
     EMIT(g, "ncm_pack", B(s->lat, s->pos, s->packed), B(L, K), slots, 1, 1, 256);
-    EMIT(g, "ncm_expert_mm", B(s->packed, s->runs, w->table, w->codes, w->scales, s->mid),
-         B(L, H, 0, clamp), H / 64u, bound, 1, 128);
-    EMIT(g, "ncm_expert_mm", B(s->mid, s->runs, w->table, w->codes, w->scales, s->y),
-         B(H, L, 1, clamp), L / 64u, bound, 1, 128);
+    if (mxfp4) {
+      EMIT(g, "ncm_expert_mm_mxfp4", B(s->packed, s->runs, w->up_codes, w->up_scales, s->mid),
+           B(L, H, 0, clamp), H / 64u, bound, 1, 128);
+      EMIT(g, "ncm_expert_mm_mxfp4", B(s->mid, s->runs, w->down_codes, w->down_scales, s->y),
+           B(H, L, 1, clamp), L / 64u, bound, 1, 128);
+    } else {
+      EMIT(g, "ncm_expert_mm", B(s->packed, s->runs, w->table, w->codes, w->scales, s->mid),
+           B(L, H, 0, clamp), H / 64u, bound, 1, 128);
+      EMIT(g, "ncm_expert_mm", B(s->mid, s->runs, w->table, w->codes, w->scales, s->y),
+           B(H, L, 1, clamp), L / 64u, bound, 1, 128);
+    }
     EMIT(g, "ncm_combine_norm", B(s->y, s->wts, s->pos, w->latent_norm, s->normed),
          B(L, K, eps, 1), 1, rows, 1, 256);
   }

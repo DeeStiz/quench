@@ -17,6 +17,8 @@
 //                   ncm_expert_down, one slot per simdgroup row set; prefill:
 //                   ncm_plan, ncm_pack and ncm_expert_mm over expert-grouped
 //                   16-row tiles in runs of up to four;
+//                   MXFP4 experts take the *_mxfp4 kernels and a BF16 router
+//                   ncm_router_logits_bf16, over the same grids;
 //   ncm_combine_norm   weighted sum of the K expert outputs, latent RMSNorm;
 //   latent up, shared expert (w1, ncm_act, w2), ncm_add.
 // Matrices other than the routed experts go through q35_affine_linear for
@@ -84,7 +86,7 @@ const qd_signature *ncm_ops_signatures(uint32_t *count);
 const char *const *ncm_ops_kernels(uint32_t *count);
 
 typedef struct {
-  q35_matrix gate;        // router [experts, dim], 4 or 8 bits, group 64
+  q35_matrix gate;        // router [experts, dim], BF16 or 4 or 8 bits, group 64
   uint32_t router_bias;   // F32 [experts]
   q35_matrix down, up;    // latent [latent, dim] and [dim, latent]
   q35_matrix shared_w1;   // [shared_hidden, dim]
@@ -93,6 +95,9 @@ typedef struct {
   uint32_t sc_read, ffn_read; // F32 [streams] read logits
   uint32_t sc_norm, ffn_norm; // BF16 [dim]
   uint32_t table, codes, scales; // routed experts (see NCM_REC_*)
+  // MXFP4 experts, used when table is 0: codes U32 [experts, rows, cols / 8]
+  // and exponents U8 [experts, rows, cols / 32].
+  uint32_t up_codes, up_scales, down_codes, down_scales;
 } ncm_weights;
 
 typedef struct {

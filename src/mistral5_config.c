@@ -2,6 +2,7 @@
 // accounting and state sizes. See mistral5_config.h and docs/nemochonk.md.
 #include "mistral5_config.h"
 
+#include "affine_format.h"
 #include "checkpoint.h"
 #include "model_family.h"
 
@@ -43,7 +44,7 @@ int m5_is_consolidated(const char *directory) {
 // another value is refused with the reason. Optional keys default to the value
 // the reader implements.
 
-typedef enum { S_UINT, S_NUM, S_BOOL, S_STR, S_NULL, S_OBJ, S_OBJ_NULL, S_STR_NULL, S_ANY_UINT } kind;
+typedef enum { S_UINT, S_NUM, S_BOOL, S_STR, S_NULL, S_OBJ, S_OBJ_NULL, S_STR_NULL, S_ANY_UINT, S_ANY } kind;
 
 typedef struct spec spec;
 struct spec {
@@ -66,6 +67,8 @@ struct spec {
 #define NUL(k, w) {.key = k, .kind = S_NULL, .why = w}
 #define OBJ(k, s) {.key = k, .kind = S_OBJ, .required = 1, .sub = s}
 #define OBJN(k, s) {.key = k, .kind = S_OBJ_NULL, .sub = s}
+#define ANY(k) {.key = k, .kind = S_ANY}
+#define LIST(k) {.key = k, .kind = S_ANY, .required = 1}
 #define END {.key = NULL}
 #define BIG 0xFFFFFFFFull
 
@@ -241,6 +244,60 @@ static const spec k_params[] = {
     OBJN("converted", k_converted),
     END};
 
+// config.json's text_config in the oQ exports of the same model. Fields the
+// text engine does not read (the MTP head, token IDs) take any value.
+static const spec k_text[] = {
+    STR("model_type", "mistral_large5", "other conversions name and store their tensors differently"),
+    U("vocab_size", 1, 1u << 22, NULL),
+    U("hidden_size", 64, 1u << 16, NULL),
+    U("num_hidden_layers", 1, M5_MAX_BLOCKS, NULL),
+    U("num_attention_heads", 1, 256, NULL),
+    U("num_key_value_heads", 1, 256, NULL),
+    U("head_dim", 1, 1024, NULL),
+    U("v_head_dim", 1, 1024, NULL),
+    U("intermediate_size", 1, 1u << 20, NULL),
+    NUM("rms_norm_eps"),
+    U("max_position_embeddings", 1, 1ull << 32, NULL),
+    B("tie_word_embeddings", 0, "tied embeddings are not implemented"),
+    STR("hybrid_layer_pattern", NULL, NULL),
+    LIST("layer_types"),
+    LIST("ffn_layer_types"),
+    LIST("index_topk_pattern"),
+    NUM("activation_tanh_clamp_scale"),
+    U("num_residual_streams", 1, 16, NULL),
+    NUM("wide_residual_max_forget"),
+    U("linear_num_key_heads", 1, 256, NULL),
+    U("linear_num_value_heads", 1, 256, NULL),
+    U("linear_key_head_dim", 1, 1024, NULL),
+    U("linear_value_head_dim", 1, 1024, NULL),
+    U("linear_conv_kernel_dim", 2, 8, NULL),
+    U("linear_num_householder", 1, 8, NULL),
+    NUL("linear_decay_lower_bound", "a decay lower bound needs another recurrence, not implemented"),
+    U("n_routed_experts", 1, 4096, NULL),
+    U("num_experts_per_tok", 1, 64, NULL),
+    U("moe_intermediate_size", 32, 1u << 20, NULL),
+    U("moe_latent_size", 32, 1u << 20, NULL),
+    U("n_shared_experts", 1, 1, "exactly one shared expert is implemented"),
+    NUM("routed_scaling_factor"),
+    B("use_load_balancing_bias", 1, "routing reads the load-balancing bias (router_biases)"),
+    STR("router_bias_space", "score",
+        "the bias is added to sigmoid scores; a logit-space bias is not implemented"),
+    STR("scoring_func", "sigmoid", "only normalised sigmoid routing is implemented"),
+    B("norm_topk_prob", 1, "only normalised sigmoid routing is implemented"),
+    U("index_topk", 1, 1u << 20, NULL),
+    U("index_n_heads", 1, 64, NULL),
+    U("index_head_dim", 1, 1024, NULL),
+    NUM("indexer_norm_eps"),
+    BOPT("unemb_logits_in_fp32", -1, NULL),
+    ANY("mtp_config"),
+    ANY("num_nextn_predict_layers"),
+    ANY("eos_token_id"),
+    ANY("bos_token_id"),
+    ANY("pad_token_id"),
+    ANY("dtype"),
+    ANY("torch_dtype"),
+    END};
+
 static void show(const json_t *v, char *out, size_t size) {
   char *text = json_dumps(v, JSON_ENCODE_ANY | JSON_COMPACT);
   snprintf(out, size, "%s", text ? text : "?");
@@ -249,16 +306,15 @@ static void show(const json_t *v, char *out, size_t size) {
   free(text);
 }
 
-static int refuse(char *error, size_t size, const char *path, const json_t *v, const char *how,
-                  const char *why) {
+static int refuse(char *error, size_t size, const char *file, const char *path, const json_t *v,
+                  const char *how, const char *why) {
   char value[96];
   show(v, value, sizeof value);
-  return fail(error, size, "params.json: %s is %s; %s", path, value,
-              why ? why : how);
+  return fail(error, size, "%s: %s is %s; %s", file, path, value, why ? why : how);
 }
 
-static int check_object(const json_t *obj, const spec *s, const char *prefix, char *error,
-                        size_t size) {
+static int check_object(const json_t *obj, const spec *s, const char *file,
+                        const char *prefix, char *error, size_t size) {
   char path[160];
   const char *key;
   json_t *value;
@@ -268,7 +324,7 @@ static int check_object(const json_t *obj, const spec *s, const char *prefix, ch
       ++f;
     if (!f->key) {
       snprintf(path, sizeof path, "%s%s", prefix, key);
-      return refuse(error, size, path, value,
+      return refuse(error, size, file, path, value,
                     "not a field this reader knows; a newer checkpoint format needs a reader update",
                     NULL);
     }
@@ -278,13 +334,15 @@ static int check_object(const json_t *obj, const spec *s, const char *prefix, ch
     const json_t *v = json_object_get(obj, f->key);
     if (!v) {
       if (f->required)
-        return fail(error, size, "params.json: missing %s", path);
+        return fail(error, size, "%s: missing %s", file, path);
       continue;
     }
     switch (f->kind) {
+    case S_ANY:
+      break;
     case S_UINT: {
       if (!json_is_integer(v) || json_integer_value(v) < 0)
-        return refuse(error, size, path, v, "expected a nonnegative integer", NULL);
+        return refuse(error, size, file, path, v, "expected a nonnegative integer", NULL);
       uint64_t x = (uint64_t)json_integer_value(v);
       if (x < f->lo || x > f->hi) {
         char how[96];
@@ -293,58 +351,58 @@ static int check_object(const json_t *obj, const spec *s, const char *prefix, ch
         else
           snprintf(how, sizeof how, "this reader accepts %llu to %llu", (unsigned long long)f->lo,
                    (unsigned long long)f->hi);
-        return refuse(error, size, path, v, how, f->why);
+        return refuse(error, size, file, path, v, how, f->why);
       }
       break;
     }
     case S_ANY_UINT:
       if (!json_is_integer(v) || json_integer_value(v) < 0)
-        return refuse(error, size, path, v, "expected a nonnegative integer", NULL);
+        return refuse(error, size, file, path, v, "expected a nonnegative integer", NULL);
       break;
     case S_NUM:
       if (!json_is_number(v))
-        return refuse(error, size, path, v, "expected a number", NULL);
+        return refuse(error, size, file, path, v, "expected a number", NULL);
       break;
     case S_BOOL:
       if (!json_is_boolean(v))
-        return refuse(error, size, path, v, "expected true or false", NULL);
+        return refuse(error, size, file, path, v, "expected true or false", NULL);
       if (f->want_bool >= 0 && json_is_true(v) != f->want_bool)
-        return refuse(error, size, path, v,
+        return refuse(error, size, file, path, v,
                       f->want_bool ? "this reader implements true" : "this reader implements false",
                       f->why);
       break;
     case S_STR:
       if (!json_is_string(v))
-        return refuse(error, size, path, v, "expected a string", NULL);
+        return refuse(error, size, file, path, v, "expected a string", NULL);
       if (f->want && strcmp(json_string_value(v), f->want)) {
         char how[96];
         snprintf(how, sizeof how, "this reader implements \"%s\"", f->want);
         if (f->why) {
           char both[512];
           snprintf(both, sizeof both, "%s (this reader implements \"%s\")", f->why, f->want);
-          return refuse(error, size, path, v, NULL, both);
+          return refuse(error, size, file, path, v, NULL, both);
         }
-        return refuse(error, size, path, v, how, NULL);
+        return refuse(error, size, file, path, v, how, NULL);
       }
       break;
     case S_STR_NULL:
       if (!json_is_string(v) && !json_is_null(v))
-        return refuse(error, size, path, v, "expected a string or null", NULL);
+        return refuse(error, size, file, path, v, "expected a string or null", NULL);
       break;
     case S_NULL:
       if (!json_is_null(v))
-        return refuse(error, size, path, v, "this reader implements null", f->why);
+        return refuse(error, size, file, path, v, "this reader implements null", f->why);
       break;
     case S_OBJ:
     case S_OBJ_NULL:
       if (f->kind == S_OBJ_NULL && json_is_null(v))
         break;
       if (!json_is_object(v))
-        return refuse(error, size, path, v, "expected an object", NULL);
+        return refuse(error, size, file, path, v, "expected an object", NULL);
       {
         char sub[160];
         snprintf(sub, sizeof sub, "%s.", path);
-        if (check_object(v, f->sub, sub, error, size))
+        if (check_object(v, f->sub, file, sub, error, size))
           return -1;
       }
       break;
@@ -379,14 +437,175 @@ static int sharing_at(const char *list, uint32_t sublayers, uint32_t at, char *o
   return 0;
 }
 
+// The blocks of a hybrid pattern (vLLM parse_hybrid_layer_pattern), which has
+// one character for each of c->sublayers.
+static int parse_pattern(m5_config *c, const char *file, const char *pattern, char *error,
+                         size_t size) {
+  size_t len = c->sublayers;
+  memcpy(c->pattern, pattern, len + 1);
+  int32_t block = -1;
+  for (uint32_t i = 0; i < len; ++i) {
+    char ch = pattern[i];
+    if (ch == 'M' || ch == '*') {
+      if (++block >= M5_MAX_BLOCKS)
+        return fail(error, size, "%s: more than %d blocks", file, M5_MAX_BLOCKS);
+      c->block[block] = (m5_block){.mixer = ch == 'M' ? M5_MIXER_GDP : M5_MIXER_ATTENTION,
+                                   .mixer_sublayer = (uint16_t)i,
+                                   .ffn_sublayer = (uint16_t)i};
+      if (ch == 'M')
+        ++c->gdp_blocks;
+      else
+        ++c->attention_blocks;
+    } else if ((ch == '-' || ch == 'E') && block >= 0 && c->block[block].ffn == M5_FFN_NONE) {
+      c->block[block].ffn = ch == '-' ? M5_FFN_DENSE : M5_FFN_MOE;
+      c->block[block].ffn_sublayer = (uint16_t)i;
+      if (ch == '-')
+        ++c->dense_blocks;
+      else
+        ++c->moe_blocks;
+    } else {
+      return fail(error, size,
+                  "%s: hybrid_layer_pattern has '%c' at %u; blocks are a mixer (M or *) "
+                  "and at most one feed-forward (- or E)",
+                  file, ch, i);
+    }
+    c->block_of[i] = (int16_t)block;
+  }
+  c->blocks = (uint32_t)(block + 1);
+  return 0;
+}
+
+// An array of one string per block, each the one want gives.
+static int check_blocks(const m5_config *c, const json_t *text, const char *key,
+                        const char *(*want)(const m5_block *), char *error, size_t size) {
+  const json_t *list = json_object_get(text, key);
+  if (!json_is_array(list) || json_array_size(list) != c->blocks)
+    return fail(error, size, "config.json: text_config.%s does not list the %u blocks of "
+                             "hybrid_layer_pattern", key, c->blocks);
+  for (uint32_t b = 0; b < c->blocks; ++b) {
+    const char *have = json_string_value(json_array_get(list, b));
+    const char *expect = want(&c->block[b]);
+    if (!have || strcmp(have, expect))
+      return fail(error, size,
+                  "config.json: text_config.%s is \"%s\" at block %u; hybrid_layer_pattern "
+                  "makes it \"%s\"",
+                  key, have ? have : "?", b, expect);
+  }
+  return 0;
+}
+
+static const char *mixer_type(const m5_block *k) {
+  return k->mixer == M5_MIXER_GDP ? "linear_attention" : "full_attention";
+}
+static const char *ffn_type(const m5_block *k) {
+  return k->ffn == M5_FFN_DENSE ? "dense" : k->ffn == M5_FFN_MOE ? "moe" : "none";
+}
+static const char *indexer_type(const m5_block *k) {
+  return k->mixer == M5_MIXER_ATTENTION ? "F" : "D";
+}
+
+// An oQ export's config.json. Its vision tower and MTP head are not read, so
+// they stay out of the configuration.
+static int parse_mlx(const json_t *config, m5_config *c, char *error, size_t size) {
+  const json_t *t = json_object_get(config, "text_config");
+  if (!json_is_object(json_object_get(config, "quantization")))
+    return fail(error, size,
+                "config.json: no quantization; Quench reads this model as an oQ4e MLX file, or as "
+                "Mistral's consolidated release converted with tools/nemochonk_convert.py");
+  if (check_object(t, k_text, "config.json", "text_config.", error, size))
+    return -1;
+  c->dim = u32(t, "hidden_size");
+  c->hidden_dim = u32(t, "intermediate_size");
+  c->heads = u32(t, "num_attention_heads");
+  c->kv_heads = u32(t, "num_key_value_heads");
+  c->head_dim = u32(t, "head_dim");
+  c->vocab = u32(t, "vocab_size");
+  c->max_positions = (uint64_t)json_integer_value(json_object_get(t, "max_position_embeddings"));
+  c->norm_eps = num(t, "rms_norm_eps");
+  c->unembed_fp32 = json_is_true(json_object_get(t, "unemb_logits_in_fp32"));
+  c->tanh_clamp = num(t, "activation_tanh_clamp_scale");
+  c->gdp_heads = u32(t, "linear_num_key_heads");
+  c->gdp_qk_dim = u32(t, "linear_key_head_dim");
+  c->gdp_v_dim = u32(t, "linear_value_head_dim");
+  c->gdp_conv = u32(t, "linear_conv_kernel_dim");
+  c->gdp_householder = u32(t, "linear_num_householder");
+  c->index_topk = u32(t, "index_topk");
+  c->index_heads = u32(t, "index_n_heads");
+  c->index_head_dim = u32(t, "index_head_dim");
+  c->index_norm_eps = num(t, "indexer_norm_eps");
+  c->fp8_indexer = 1; // the indexer keys the engine keeps
+  c->experts = u32(t, "n_routed_experts");
+  c->experts_per_token = u32(t, "num_experts_per_tok");
+  c->expert_hidden = u32(t, "moe_intermediate_size");
+  c->expert_latent = u32(t, "moe_latent_size");
+  c->shared_experts = u32(t, "n_shared_experts");
+  c->routed_scale = num(t, "routed_scaling_factor");
+  c->residual_streams = u32(t, "num_residual_streams");
+  c->max_forget = num(t, "wide_residual_max_forget");
+  c->qscale_block = 32;
+
+  if (u32(t, "linear_num_value_heads") != c->gdp_heads)
+    return fail(error, size,
+                "config.json: text_config.linear_num_value_heads is %u and linear_num_key_heads "
+                "%u; GDP needs equal head counts",
+                u32(t, "linear_num_value_heads"), c->gdp_heads);
+  if (u32(t, "v_head_dim") != c->head_dim)
+    return fail(error, size,
+                "config.json: text_config.v_head_dim is %u and head_dim %u; attention needs equal "
+                "head dimensions",
+                u32(t, "v_head_dim"), c->head_dim);
+  if (c->heads % c->kv_heads)
+    return fail(error, size,
+                "config.json: text_config.num_attention_heads %u is not a multiple of "
+                "num_key_value_heads %u",
+                c->heads, c->kv_heads);
+  if (c->experts_per_token > c->experts)
+    return fail(error, size,
+                "config.json: text_config.num_experts_per_tok %u exceeds n_routed_experts %u",
+                c->experts_per_token, c->experts);
+  if (c->expert_latent % 32 || c->expert_hidden % 32)
+    return fail(error, size, "config.json: MXFP4 experts need widths that are multiples of 32");
+  const char *pattern = json_string_value(json_object_get(t, "hybrid_layer_pattern"));
+  size_t len = strlen(pattern);
+  if (!len || len > M5_MAX_SUBLAYERS)
+    return fail(error, size,
+                "config.json: text_config.hybrid_layer_pattern has %zu sublayers; this reader "
+                "accepts 1 to %d",
+                len, M5_MAX_SUBLAYERS);
+  c->sublayers = (uint32_t)len;
+  if (parse_pattern(c, "config.json", pattern, error, size))
+    return -1;
+  if (c->blocks != u32(t, "num_hidden_layers"))
+    return fail(error, size,
+                "config.json: text_config.hybrid_layer_pattern has %u blocks but "
+                "num_hidden_layers is %u",
+                c->blocks, u32(t, "num_hidden_layers"));
+  if (check_blocks(c, t, "layer_types", mixer_type, error, size) ||
+      check_blocks(c, t, "ffn_layer_types", ffn_type, error, size) ||
+      check_blocks(c, t, "index_topk_pattern", indexer_type, error, size))
+    return -1;
+  for (uint32_t b = 0; b < c->blocks; ++b)
+    if (c->block[b].mixer == M5_MIXER_ATTENTION) {
+      c->block[b].indexer = 1;
+      ++c->indexer_blocks;
+    }
+  return 0;
+}
+
 int m5_config_parse(const json_t *params, m5_config *c, char *error, size_t size) {
   memset(c, 0, sizeof *c);
+  if (json_is_object(json_object_get(params, "text_config")))
+    return parse_mlx(params, c, error, size);
   if (!json_is_object(params))
     return fail(error, size, "params.json: not an object");
+  if (json_object_get(params, "model_type"))
+    return fail(error, size,
+                "config.json: no text_config; Quench reads this model as an oQ4e MLX file, or as "
+                "a converted checkpoint without a config.json");
   if (!qd_consolidated_model_type(params))
     return fail(error, size,
                 "params.json: not a Mistral 5 hybrid checkpoint (no hybrid_layer_pattern and gdp)");
-  if (check_object(params, k_params, "", error, size))
+  if (check_object(params, k_params, "params.json", "", error, size))
     return -1;
   const json_t *dsa = json_object_get(params, "dsa"), *moe = json_object_get(params, "moe");
   const json_t *gdp = json_object_get(params, "gdp");
@@ -457,36 +676,8 @@ int m5_config_parse(const json_t *params, m5_config *c, char *error, size_t size
     return fail(error, size,
                 "params.json: hybrid_layer_pattern has %zu sublayers but n_layers is %u", len,
                 c->sublayers);
-  memcpy(c->pattern, pattern, len + 1);
-  int32_t block = -1;
-  for (uint32_t i = 0; i < len; ++i) {
-    char ch = pattern[i];
-    if (ch == 'M' || ch == '*') {
-      if (++block >= M5_MAX_BLOCKS)
-        return fail(error, size, "params.json: more than %d blocks", M5_MAX_BLOCKS);
-      c->block[block] = (m5_block){.mixer = ch == 'M' ? M5_MIXER_GDP : M5_MIXER_ATTENTION,
-                                   .mixer_sublayer = (uint16_t)i,
-                                   .ffn_sublayer = (uint16_t)i};
-      if (ch == 'M')
-        ++c->gdp_blocks;
-      else
-        ++c->attention_blocks;
-    } else if ((ch == '-' || ch == 'E') && block >= 0 && c->block[block].ffn == M5_FFN_NONE) {
-      c->block[block].ffn = ch == '-' ? M5_FFN_DENSE : M5_FFN_MOE;
-      c->block[block].ffn_sublayer = (uint16_t)i;
-      if (ch == '-')
-        ++c->dense_blocks;
-      else
-        ++c->moe_blocks;
-    } else {
-      return fail(error, size,
-                  "params.json: hybrid_layer_pattern has '%c' at %u; blocks are a mixer (M or *) "
-                  "and at most one feed-forward (- or E)",
-                  ch, i);
-    }
-    c->block_of[i] = (int16_t)block;
-  }
-  c->blocks = (uint32_t)(block + 1);
+  if (parse_pattern(c, "params.json", pattern, error, size))
+    return -1;
 
   // Index sharing per sublayer: full at each attention mixer, off elsewhere.
   const json_t *sharing = json_object_get(dsa, "sharing");
@@ -550,7 +741,10 @@ int m5_config_parse(const json_t *params, m5_config *c, char *error, size_t size
 
 int m5_config_load(const char *directory, m5_config *c, char *error, size_t size) {
   char path[4096];
-  snprintf(path, sizeof path, "%s/params.json", directory);
+  struct stat st_config;
+  snprintf(path, sizeof path, "%s/config.json", directory);
+  if (stat(path, &st_config) && errno == ENOENT)
+    snprintf(path, sizeof path, "%s/params.json", directory);
   json_error_t je;
   json_t *params = json_load_file(path, JSON_REJECT_DUPLICATES, &je);
   if (!params)
@@ -583,6 +777,19 @@ static int is_vision(const char *name) {
 }
 
 static int category(const char *name) {
+  // Names of an oQ export; the rest are Mistral's.
+  if (starts(name, "language_model.mtp."))
+    return M5_BYTES_MTP;
+  if (starts(name, "vision_tower.") || starts(name, "multi_modal_projector."))
+    return M5_BYTES_VISION;
+  if (starts(name, "language_model.model.embed_tokens."))
+    return M5_BYTES_EMBED;
+  if (starts(name, "language_model.lm_head."))
+    return M5_BYTES_HEAD;
+  if (strstr(name, ".switch_mlp."))
+    return M5_BYTES_EXPERTS;
+  if (strstr(name, ".self_attn."))
+    return M5_BYTES_MIXERS;
   if (starts(name, "mtp_"))
     return M5_BYTES_MTP;
   if (is_vision(name))
@@ -853,22 +1060,25 @@ static void free_entries(entries *e) {
 
 // Compares the expected list with the checkpoint's tensors by canonical key
 // (consumes want_list). An expected vector with rows 0 takes any length.
+// Tensors skip names are counted but not compared (NULL: none).
 static int compare(const m5_config *c, entries *want_list_in, const qd_checkpoint *checkpoint,
-                   m5_manifest *out, char *error, size_t size) {
+                   int (*skip)(const char *), m5_manifest *out, char *error, size_t size) {
   memset(out, 0, sizeof *out);
   entries want_list = *want_list_in, have = {0};
   uint32_t n = qd_checkpoint_count(checkpoint);
   int st = 0;
   for (uint32_t i = 0; i < n && !st; ++i) {
     const qd_tensor *t = qd_checkpoint_tensor(checkpoint, i);
+    out->bytes[category(t->name)] += t->bytes;
+    out->total += t->bytes;
+    if (skip && skip(t->name))
+      continue;
     char *key = canonical(c, t->name, error, size);
     if (!key) {
       st = -1;
       break;
     }
     push(&have, key, t->dtype, (uint8_t)t->rank, t->rows, t->columns, t->bytes, (int32_t)i);
-    out->bytes[category(t->name)] += t->bytes;
-    out->total += t->bytes;
   }
   out->tensors = n;
   if (!st && (want_list.oom || have.oom))
@@ -932,7 +1142,7 @@ int m5_check_tensors(const m5_config *c, const qd_checkpoint *checkpoint, m5_man
                      char *error, size_t size) {
   entries want_list = {0};
   expected(c, &want_list);
-  return compare(c, &want_list, checkpoint, out, error, size);
+  return compare(c, &want_list, checkpoint, NULL, out, error, size);
 }
 
 // ---- Requantised variants ------------------------------------------------------
@@ -1052,6 +1262,13 @@ int m5_is_converted(const char *directory) {
   return !stat(path, &st) && S_ISREG(st.st_mode);
 }
 
+int m5_is_packed(const char *directory) {
+  char path[4096];
+  struct stat st;
+  snprintf(path, sizeof path, "%s/config.json", directory);
+  return m5_is_converted(directory) || (!stat(path, &st) && S_ISREG(st.st_mode));
+}
+
 static int by_quant(const void *a, const void *b) {
   return strcmp(((const m5_quant *)a)->name, ((const m5_quant *)b)->name);
 }
@@ -1090,9 +1307,16 @@ static int64_t juint(const json_t *o, const char *path) {
   return json_is_integer(v) && json_integer_value(v) >= 0 ? (int64_t)json_integer_value(v) : -1;
 }
 
-int m5_converted_load(const char *directory, const m5_config *c, m5_converted *out,
-                      char *error, size_t size) {
+static int mlx_load(const char *directory, const m5_config *c, const qd_checkpoint *checkpoint,
+                    m5_converted *out, char *error, size_t size);
+static int check_mlx(const m5_config *c, const m5_converted *v, const qd_checkpoint *checkpoint,
+                     m5_manifest *out, char *error, size_t size);
+
+int m5_converted_load(const char *directory, const m5_config *c, const qd_checkpoint *checkpoint,
+                      m5_converted *out, char *error, size_t size) {
   memset(out, 0, sizeof *out);
+  if (!m5_is_converted(directory))
+    return mlx_load(directory, c, checkpoint, out, error, size);
   char path[4096];
   snprintf(path, sizeof path, "%s/quench_nemochonk.json", directory);
   json_error_t je;
@@ -1396,6 +1620,8 @@ static int check_tables(const m5_config *c, const qd_checkpoint *checkpoint, cha
 int m5_check_converted(const m5_config *c, const m5_converted *v,
                        const qd_checkpoint *checkpoint, m5_manifest *out, char *error,
                        size_t size) {
+  if (v->mlx)
+    return check_mlx(c, v, checkpoint, out, error, size);
   entries want_list = {0};
   char problem[512] = "";
   expected_converted(c, v, &want_list, problem, sizeof problem);
@@ -1404,7 +1630,337 @@ int m5_check_converted(const m5_config *c, const m5_converted *v,
     free_entries(&want_list);
     return fail(error, size, "%s", problem);
   }
-  if (compare(c, &want_list, checkpoint, out, error, size))
+  if (compare(c, &want_list, checkpoint, NULL, out, error, size))
     return -1;
   return check_tables(c, checkpoint, error, size);
+}
+
+// ---- oQ exports ------------------------------------------------------------------
+//
+// The same model as MLX files hold it (docs/nemochonk.md, "MLX files"). The
+// engine asks for the converted checkpoint's names; this table says where an
+// export keeps each one.
+
+enum { FUSE_NONE, FUSE_WQ, FUSE_WK, FUSE_WV, FUSE_GATE, FUSE_DECAY, FUSE_BETA };
+
+static const struct {
+  const char *name, *mlx; // under layers.<sublayer> and language_model.model.layers.<block>
+  int8_t mixer;           // M5_MIXER_*, or -1 for both
+  uint8_t fuse;           // its rows of a matrix several share
+} k_mlx_names[] = {
+    {"attention_norm", "input_layernorm", -1, 0},
+    {"attention_connection.reader", "attention_wide_residual", -1, 0},
+    {"attention_connection.writer.discount", "attention_wide_residual", -1, 0},
+    {"attention_connection.writer", "attention_wide_residual", -1, 0},
+    {"ffn_norm", "post_attention_layernorm", -1, 0},
+    {"ffn_connection.reader", "ffn_wide_residual", -1, 0},
+    {"ffn_connection.writer.discount", "ffn_wide_residual", -1, 0},
+    {"ffn_connection.writer", "ffn_wide_residual", -1, 0},
+    {"attention.wq", "self_attn.wqkv_gate", M5_MIXER_GDP, FUSE_WQ},
+    {"attention.wk", "self_attn.wqkv_gate", M5_MIXER_GDP, FUSE_WK},
+    {"attention.wv", "self_attn.wqkv_gate", M5_MIXER_GDP, FUSE_WV},
+    {"attention.wo_gate", "self_attn.wqkv_gate", M5_MIXER_GDP, FUSE_GATE},
+    {"attention.w_decay", "self_attn.w_decay_beta", M5_MIXER_GDP, FUSE_DECAY},
+    {"attention.w_beta", "self_attn.w_decay_beta", M5_MIXER_GDP, FUSE_BETA},
+    {"attention.conv_w", "self_attn.conv1d.weight", M5_MIXER_GDP, 0},
+    {"attention.decay", "self_attn", M5_MIXER_GDP, 0},
+    {"attention.o_norm", "self_attn.o_norm", M5_MIXER_GDP, 0},
+    {"attention.wq", "self_attn.qkv_proj", M5_MIXER_ATTENTION, FUSE_WQ},
+    {"attention.wk", "self_attn.qkv_proj", M5_MIXER_ATTENTION, FUSE_WK},
+    {"attention.wv", "self_attn.qkv_proj", M5_MIXER_ATTENTION, FUSE_WV},
+    {"attention.indexer", "self_attn.indexer", M5_MIXER_ATTENTION, 0},
+    {"attention.wo", "self_attn.o_proj", -1, 0},
+    {"ffn.ffn", "mlp", -1, 0},
+    {"gate", "mlp.gate", -1, 0},
+    {"router_biases", "mlp.router_biases", -1, 0},
+    {"routed_expert_down_proj", "mlp.routed_expert_down_proj", -1, 0},
+    {"routed_expert_up_proj", "mlp.routed_expert_up_proj", -1, 0},
+    {"routed_expert_norm", "mlp.routed_expert_norm", -1, 0},
+    {"shortcut_moe_pre_norm", "mlp.shortcut_norm", -1, 0},
+    {"shortcut_moe_reader", "mlp.shortcut_wide_residual", -1, 0},
+    {"shared_experts", "mlp.shared_experts", -1, 0},
+    {"experts", "mlp.switch_mlp", -1, 0},
+};
+
+static const struct {
+  const char *name, *mlx;
+} k_mlx_top[] = {
+    {"tok_embeddings", "language_model.model.embed_tokens"},
+    {"norm", "language_model.model.norm"},
+    {"output", "language_model.lm_head"},
+    {"wide_residual_readout", "language_model.model.wide_residual_readout"},
+};
+
+// What follows module in name ("" or ".rest"), or NULL.
+static const char *after(const char *name, const char *module) {
+  size_t n = strlen(module);
+  return !strncmp(name, module, n) && (!name[n] || name[n] == '.') ? name + n : NULL;
+}
+
+int m5_mlx_name(const m5_config *c, const char *name, m5_place *out) {
+  *out = (m5_place){0};
+  const char *rest;
+  if (!starts(name, "layers.")) {
+    for (size_t i = 0; i < sizeof k_mlx_top / sizeof *k_mlx_top; ++i)
+      if ((rest = after(name, k_mlx_top[i].name))) {
+        int n = snprintf(out->name, sizeof out->name, "%s%s", k_mlx_top[i].mlx, rest);
+        return n > 0 && (size_t)n < sizeof out->name ? 0 : -1;
+      }
+    return -1;
+  }
+  char *end;
+  unsigned long sub = strtoul(name + 7, &end, 10);
+  if (end == name + 7 || *end != '.' || sub >= c->sublayers)
+    return -1;
+  int block = c->block_of[sub];
+  int mixer = c->block[block].mixer;
+  for (size_t i = 0; i < sizeof k_mlx_names / sizeof *k_mlx_names; ++i) {
+    if ((k_mlx_names[i].mixer >= 0 && k_mlx_names[i].mixer != mixer) ||
+        !(rest = after(end + 1, k_mlx_names[i].name)))
+      continue;
+    // Row counts of the fused matrices' parts, in their order.
+    int gdp = mixer == M5_MIXER_GDP;
+    uint32_t h = c->gdp_heads, hh = c->gdp_householder;
+    uint32_t q = gdp ? h * c->gdp_qk_dim : c->heads * c->head_dim;
+    uint32_t k = gdp ? hh * q : c->kv_heads * c->head_dim;
+    uint32_t v = gdp ? hh * h * c->gdp_v_dim : k;
+    uint32_t gate = gdp ? h * c->gdp_v_dim : 0;
+    switch (k_mlx_names[i].fuse) {
+    case FUSE_WQ: out->rows = q + k + v + gate; break;
+    case FUSE_WK: out->rows = q + k + v + gate, out->row = q; break;
+    case FUSE_WV: out->rows = q + k + v + gate, out->row = q + k; break;
+    case FUSE_GATE: out->rows = q + k + v + gate, out->row = q + k + v; break;
+    case FUSE_DECAY: out->rows = h + hh * h; break;
+    case FUSE_BETA: out->rows = h + hh * h, out->row = h; break;
+    default: break;
+    }
+    int n = snprintf(out->name, sizeof out->name, "language_model.model.layers.%d.%s%s", block,
+                     k_mlx_names[i].mlx, rest);
+    return n > 0 && (size_t)n < sizeof out->name ? 0 : -1;
+  }
+  return -1;
+}
+
+// The parts of an export the text engine does not load.
+static int mlx_unread(const char *name) {
+  return starts(name, "language_model.mtp.") || starts(name, "vision_tower.") ||
+         starts(name, "multi_modal_projector.");
+}
+
+// One matrix of the trunk that holds input projections, not convolutions.
+static int is_matrix(const entry *w) {
+  return w->dtype == QD_TYPE_BF16 && w->rank == 2 && !is_vision(w->key) &&
+         !starts(w->key, "mtp_") && !strstr(w->key, "_conv1d.");
+}
+
+// Matrices whose kernels read codes only; the rest also take BF16.
+static int needs_codes(const char *stem) {
+  return !strcmp(stem, "tok_embeddings") || !strcmp(stem, "output") || strstr(stem, ".ffn.ffn.") ||
+         strstr(stem, ".shared_experts.") || strstr(stem, ".routed_expert_");
+}
+
+static int by_name(const void *a, const void *b) {
+  return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+// The routed experts' format: one MXFP4 tensor per matrix and layer.
+static int check_mxfp4(const json_t *quantization, const char *module, char *error, size_t size) {
+  const json_t *e = json_object_get(quantization, module);
+  if (!e || json_is_true(e))
+    e = quantization;
+  const char *mode = json_string_value(json_object_get(e, "mode"));
+  if (!mode)
+    mode = json_is_object(e) ? "affine" : "none";
+  int64_t bits = juint(e, "bits"), group = juint(e, "group_size");
+  // MLX's own defaults for the mode.
+  bits = bits < 0 ? 4 : bits;
+  group = group < 0 ? (!strcmp(mode, "affine") ? 64 : 32) : group;
+  if (strcmp(mode, "mxfp4") || bits != 4 || group != 32)
+    return fail(error, size,
+                "config.json: %s is %lld-bit %s in groups of %lld; NemoChonk's routed experts are "
+                "read as 4-bit mxfp4 in groups of 32",
+                module, (long long)bits, mode, (long long)group);
+  return 0;
+}
+
+static int mlx_load(const char *directory, const m5_config *c, const qd_checkpoint *checkpoint,
+                    m5_converted *out, char *error, size_t size) {
+  char path[4096];
+  snprintf(path, sizeof path, "%s/config.json", directory);
+  json_error_t je;
+  json_t *config = json_load_file(path, 0, &je);
+  const json_t *quantization = json_object_get(config, "quantization");
+  if (!json_is_object(quantization)) {
+    json_decref(config);
+    return fail(error, size, "%s: no quantization object", path);
+  }
+  out->mlx = 1;
+  uint32_t n = qd_checkpoint_count(checkpoint);
+  const char **names = malloc((n + 1) * sizeof *names);
+  entries src = {0};
+  expected(c, &src);
+  out->quant = calloc(src.count + 1, sizeof *out->quant);
+  int st = names && out->quant && !src.oom ? 0 : fail(error, size, "out of memory");
+  if (!st) {
+    for (uint32_t i = 0; i < n; ++i)
+      names[i] = qd_checkpoint_tensor(checkpoint, i)->name;
+    qsort(names, n, sizeof *names, by_name);
+  }
+  for (size_t i = 0; i < src.count && !st; ++i) {
+    const entry *w = &src.items[i];
+    int experts = ends(w->key, ".experts.0.w1.weight") && !starts(w->key, "mtp_");
+    if (!is_matrix(w) && !experts)
+      continue;
+    char *stem = checkpoint_name(c, w->key);
+    if (!stem) {
+      st = fail(error, size, "out of memory");
+      break;
+    }
+    m5_place at;
+    if (experts) {
+      strcpy(strstr(stem, ".experts.") + strlen(".experts."), "w1");
+      st = m5_mlx_name(c, stem, &at) || check_mxfp4(quantization, at.name, error, size);
+      stem[strlen(stem) - 1] = '2';
+      st = st || m5_mlx_name(c, stem, &at) || check_mxfp4(quantization, at.name, error, size) ? -1
+                                                                                              : 0;
+      free(stem);
+      continue;
+    }
+    stem[strlen(stem) - strlen(".weight")] = 0;
+    if (m5_mlx_name(c, stem, &at)) {
+      st = fail(error, size, "no MLX name for %s", stem);
+      free(stem);
+      break;
+    }
+    // A module with its own entry has that format. One without takes the
+    // defaults if the file holds its scales, else it is BF16.
+    const json_t *own = json_object_get(quantization, at.name);
+    char scales[sizeof at.name + 8];
+    snprintf(scales, sizeof scales, "%s.scales", at.name);
+    const char *key = scales;
+    int coded = own ? !json_is_false(own)
+                    : bsearch(&key, names, n, sizeof *names, by_name) != NULL;
+    qd_affine f = {0};
+    if (coded)
+      st = qd_affine_parse(quantization, at.name, NULL, &f, error, size);
+    if (!st && coded && f.bits != 4 && f.bits != 8)
+      st = fail(error, size,
+                "%s has %u-bit codes; NemoChonk's kernels read MLX affine 4 or 8-bit codes in "
+                "groups of 64",
+                at.name, f.bits);
+    if (!st && !coded && needs_codes(stem))
+      st = fail(error, size,
+                "%s is not quantized; NemoChonk reads it as MLX affine 4 or 8-bit codes in groups "
+                "of 64",
+                at.name);
+    if (!st && coded && w->columns % f.group)
+      st = fail(error, size, "%s has %llu inputs, which do not fill groups of %u", at.name,
+                (unsigned long long)w->columns, f.group);
+    if (st) {
+      free(stem);
+      break;
+    }
+    out->quant[out->quant_count++] = (m5_quant){
+        .name = stem, .bits = f.bits, .group = f.group, .rows = w->rows, .columns = w->columns};
+  }
+  if (!st)
+    qsort(out->quant, out->quant_count, sizeof *out->quant, by_quant);
+  free_entries(&src);
+  free(names);
+  json_decref(config);
+  if (st)
+    m5_converted_free(out);
+  return st ? -1 : 0;
+}
+
+// A tensor of three dimensions: compare() sees its first and its bytes.
+static int check_second(const qd_checkpoint *checkpoint, const char *name, uint64_t second,
+                        char *error, size_t size) {
+  const qd_tensor *t = find_tensor(checkpoint, name);
+  if (t && t->rank == 3 && t->columns == second)
+    return 0;
+  return fail(error, size, "%s has rank %u and second dimension %llu; expected 3 and %llu", name,
+              t ? t->rank : 0, t ? (unsigned long long)t->columns : 0, (unsigned long long)second);
+}
+
+static int check_mlx(const m5_config *c, const m5_converted *v, const qd_checkpoint *checkpoint,
+                     m5_manifest *out, char *error, size_t size) {
+  entries src = {0}, list = {0};
+  expected(c, &src);
+  int st = 0;
+  for (size_t i = 0; i < src.count && !src.oom && !list.oom && !st; ++i) {
+    const entry *w = &src.items[i];
+    int conv = ends(w->key, ".attention.q_conv1d.weight");
+    int experts = ends(w->key, ".experts.0.w1.weight");
+    if (is_vision(w->key) || starts(w->key, "mtp_") || ends(w->key, ".qscale_weight") ||
+        (strstr(w->key, ".experts.") && !experts) || (strstr(w->key, "_conv1d.") && !conv))
+      continue;
+    char *name = checkpoint_name(c, w->key);
+    if (!name) {
+      list.oom = 1;
+      break;
+    }
+    if (conv)
+      strcpy(name + strlen(name) - strlen("q_conv1d.weight"), "conv_w");
+    if (experts)
+      strstr(name, ".experts.")[strlen(".experts")] = 0;
+    int matrix = is_matrix(w);
+    if (matrix)
+      name[strlen(name) - strlen(".weight")] = 0;
+    m5_place at;
+    if (m5_mlx_name(c, name, &at)) {
+      st = fail(error, size, "no MLX name for %s", name);
+    } else if (conv) {
+      uint64_t h = c->gdp_heads, hh = c->gdp_householder;
+      want(&list, QD_TYPE_BF16, h * c->gdp_qk_dim * (1 + hh) + hh * h * c->gdp_v_dim, c->gdp_conv,
+           "%s", at.name);
+    } else if (experts) {
+      uint64_t E = c->experts, H = c->expert_hidden, L = c->expert_latent;
+      want(&list, QD_TYPE_U32, E, H * (L / 8), "%s.w1.weight", at.name);
+      want(&list, QD_TYPE_U8, E, H * (L / 32), "%s.w1.scales", at.name);
+      want(&list, QD_TYPE_U32, E, L * (H / 8), "%s.w2.weight", at.name);
+      want(&list, QD_TYPE_U8, E, L * (H / 32), "%s.w2.scales", at.name);
+    } else if (matrix) {
+      // A fused matrix is listed once, by its first part.
+      const m5_quant *q = m5_converted_matrix(v, name);
+      uint64_t rows = at.rows ? at.rows : w->rows;
+      if (!q) {
+        st = fail(error, size, "no format for %s", at.name);
+      } else if (!at.row && q->bits) {
+        want(&list, QD_TYPE_U32, rows, w->columns * q->bits / 32, "%s.weight", at.name);
+        want(&list, QD_TYPE_BF16, rows, w->columns / q->group, "%s.scales", at.name);
+        want(&list, QD_TYPE_BF16, rows, w->columns / q->group, "%s.biases", at.name);
+      } else if (!at.row) {
+        want(&list, QD_TYPE_BF16, rows, w->columns, "%s.weight", at.name);
+      }
+    } else {
+      int wide = ends(name, "_logit") || strstr(name, ".attention.decay.");
+      want(&list, wide ? QD_TYPE_F32 : w->dtype, w->rows, w->columns, "%s", at.name);
+    }
+    free(name);
+  }
+  list.oom |= src.oom;
+  free_entries(&src);
+  if (st) {
+    memset(out, 0, sizeof *out);
+    free_entries(&list);
+    return st;
+  }
+  if (compare(c, &list, checkpoint, mlx_unread, out, error, size))
+    return -1;
+  for (uint32_t b = 0; b < c->blocks && !st; ++b) {
+    char name[128];
+#define SECOND(suffix, n)                                                                          \
+  (snprintf(name, sizeof name, "language_model.model.layers.%u." suffix, b),                       \
+   check_second(checkpoint, name, n, error, size))
+    if (c->block[b].mixer == M5_MIXER_GDP)
+      st = SECOND("self_attn.conv1d.weight", c->gdp_conv);
+    if (!st && c->block[b].ffn == M5_FFN_MOE)
+      st = SECOND("mlp.switch_mlp.w1.weight", c->expert_hidden) ||
+           SECOND("mlp.switch_mlp.w1.scales", c->expert_hidden) ||
+           SECOND("mlp.switch_mlp.w2.weight", c->expert_latent) ||
+           SECOND("mlp.switch_mlp.w2.scales", c->expert_latent);
+#undef SECOND
+  }
+  return st ? -1 : 0;
 }

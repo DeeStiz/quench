@@ -155,7 +155,6 @@ static const qd_op *find(const q35_graph *g, const char *kernel) {
 }
 
 static void block(void) {
-  (void)mat;
   q35_graph g = graph();
   CHECK(ncg_emit_block(&g, &nemochonk, &weights, &scratch, &cache, 1, 2, 13,
                        NCG_PREFILL) == 0);
@@ -256,6 +255,34 @@ static void block(void) {
   CHECK(ops[1].params[0] == 25344 && ops[1].params[1] == 2 * 25344);
 }
 
+// An oQ export's block: q, k, v and the output gate are one matrix, decay and
+// beta another. Each projection reads its own rows of it, at any row count.
+static void shared_matrices(void) {
+  ncg_weights w = weights;
+  w.wq = w.wk = w.wv = w.wo_gate = mat(10, 4);
+  w.w_decay = w.w_beta = (q35_matrix){22, 0, 0, 0, 0};
+  w.row.wk = 3072;
+  w.row.wv = 12288;
+  w.row.wo_gate = 16896;
+  w.row.w_beta = 24;
+  const uint32_t first[] = {0, 3072, 12288, 0, 24, 16896};
+  for (uint32_t rows = 1; rows <= 13; rows += 4) {
+    q35_graph g = graph();
+    CHECK(ncg_emit_block(&g, &nemochonk, &w, &scratch, &cache, 1, 2, rows,
+                         NCG_PREFILL) == 0);
+    for (uint32_t i = 0; i < 6; ++i) {
+      CHECK(ops[i].params[3] == first[i]);
+      int half = i == 3 || i == 4;
+      CHECK(ops[i].buffers[1] == (half ? 22u : 10u));
+      const char *k = half ? rows >= Q35_ROWS_MIN ? "q35_linear_rows" : "q35_linear_range"
+                           : rows >= Q35_ROWS_MIN ? "q35_affine_rows_q4" : "q35_affine_linear";
+      CHECK(!strcmp(ops[i].kernel, k));
+      const qd_signature *s = qd_lookup(ops[i].kernel);
+      CHECK(s && s->count == ops[i].count);
+    }
+  }
+}
+
 int main(int argc, char **argv) {
   if (argc != 2) {
     fprintf(stderr, "usage: %s src/nemochonk_gdp.metal\n", argv[0]);
@@ -264,6 +291,7 @@ int main(int argc, char **argv) {
   dims();
   signatures(argv[1]);
   block();
+  shared_matrices();
   if (failures) {
     fprintf(stderr, "nemochonk GDP unit test: %d failures\n", failures);
     return 1;

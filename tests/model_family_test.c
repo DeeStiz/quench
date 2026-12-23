@@ -115,9 +115,9 @@ int main(void) {
   };
   for (size_t i = 0; i < sizeof unclaimed / sizeof *unclaimed; ++i)
     assert(detect(unclaimed[i]) == QD_ARCH_UNKNOWN);
-  // A config.json never claims the params.json-only family, and other
-  // Mistral consolidated layouts (Large 3/4: MoE and MLA, no gdp) are not it.
-  assert(detect("{\"model_type\":\"mistral_large5\"}") == QD_ARCH_UNKNOWN);
+  // An MLX export of the params.json family has a config.json. Other Mistral
+  // consolidated layouts (Large 3/4: MoE and MLA, no gdp) are not it.
+  assert(detect("{\"model_type\":\"mistral_large5\"}") == QD_ARCH_MISTRAL5);
   const char *unclaimed_params[] = {
       "{\"dim\":7168,\"moe\":{\"num_experts\":128},\"q_lora_rank\":1536}",
       "{\"hybrid_layer_pattern\":\"M-*E\",\"gdp\":{}}",

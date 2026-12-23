@@ -31,3 +31,10 @@ nemochonk-moe-fixture:
 nemochonk-moe-gpu-test: build/stage_device.dylib build/stages.metallib
 	sh tests/qwen35_gpu_guard.sh $(NEMOCHONK_PYTHON) -I tests/nemochonk_moe_test.py \
 	    "$(NEMOCHONK_MOE_FIXTURE)" build/stage_device.dylib build/stages.metallib
+
+# GPU (exclusive window): the layers an oQ4e export stores differently, on
+# random weights (docs/nemochonk.md#mlx-files). Needs numpy only.
+.PHONY: nemochonk-mlx-gpu-test
+nemochonk-mlx-gpu-test: build/stage_device.dylib build/stages.metallib
+	sh tests/qwen35_gpu_guard.sh $(NEMOCHONK_PYTHON) -I tests/nemochonk_mlx_gpu_test.py \
+	    build/stage_device.dylib build/stages.metallib

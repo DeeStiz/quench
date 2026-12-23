@@ -1,6 +1,7 @@
 // Test driver for src/tokenizer.c: each stdin line is a JSON object
-// {"text": "...", "special": true|false} or {"decode": [IDs]}; each output
-// line is the IDs as a JSON array, or the decoded bytes as hex.
+// {"text": "...", "special": true|false}, {"decode": [IDs]} or {"format": true};
+// each output line is the IDs as a JSON array, the decoded bytes as hex, or the
+// chat format's number.
 #include "../src/tokenizer.h"
 
 #include <jansson.h>
@@ -41,6 +42,8 @@ int main(int argc, char **argv) {
           printf("%02x", b[k]);
       }
       putchar('\n');
+    } else if (json_object_get(request, "format")) {
+      printf("%d\n", qt_format(t));
     } else {
       json_t *text = json_object_get(request, "text");
       ids.count = 0;
