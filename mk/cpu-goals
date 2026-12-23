@@ -63,6 +63,7 @@ qwen35-formats-test
 qwen35-park-test
 nemochonk-park-test
 provider-policy-test
+optimization-policy-test
 server-lanes-test
 gemma4-chat-test
 speech-test
