@@ -232,11 +232,15 @@ static inline void step_conv(device const B *x, device const float *squares,
   STEP_CONV(NAME, BITS, 1, 2)                                                  \
   STEP_CONV(NAME##_rows, BITS, STEP_ROWS, 4)
 STEP_FORMAT(q4, 4, B)
+STEP_FORMAT(q5, 5, B)
+STEP_FORMAT(q6, 6, B)
 STEP_FORMAT(q8, 8, B)
 STEP_FORMAT(bf16, 0, B)
 STEP_FORMAT(q4_f16, 4, half)
 STEP_FORMAT(q8_f16, 8, half)
 STEP_CONVS(q4, 4)
+STEP_CONVS(q5, 5)
+STEP_CONVS(q6, 6)
 STEP_CONVS(q8, 8)
 STEP_CONVS(bf16, 0)
 

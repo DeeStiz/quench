@@ -2,7 +2,7 @@
 
     python tests/qwen35_step_test.py build/stage_device.dylib build/stages.metallib
 
-Every kernel, for 4-bit, 8-bit and BF16 weights at Qwen3.5 0.8B, 4B and 27B
+Every kernel, for 4, 5, 6 and 8-bit and BF16 weights at Qwen3.5 0.8B, 4B and 27B
 shapes:
   - against float64, with the error of the kernels it replaces (the ones a
     one-row prefill chunk runs) as the yardstick;
@@ -65,9 +65,8 @@ def dense(dev, w, N, K):
     """A weight matrix as float64."""
     if not w.bits:
         return bf16_float(dev.read(w.w, np.uint16)).reshape(-1, K)[:N].astype(np.float64)
-    words = dev.read(w.w, np.uint32)
-    shifts = np.arange(0, 32, w.bits, dtype=np.uint32)
-    codes = ((words[:, None] >> shifts) & (2 ** w.bits - 1)).reshape(-1, K)[:N].astype(np.float64)
+    stream = np.unpackbits(dev.read(w.w, np.uint8), bitorder="little").reshape(-1, w.bits)
+    codes = np.packbits(stream, axis=1, bitorder="little").reshape(-1, K)[:N].astype(np.float64)
     groups = K // w.group
     s = bf16_float(dev.read(w.s, np.uint16)).reshape(-1, groups)[:N].astype(np.float64)
     b = bf16_float(dev.read(w.b, np.uint16)).reshape(-1, groups)[:N].astype(np.float64)
@@ -463,9 +462,12 @@ def main():
     for H, I, bits, group, offset in ((1024, 3584, 4, 64, 0), (2560, 9216, 4, 64, 0),
                                       (2560, 1056, 4, 32, 1), (1152, 1664, 4, 128, 0),
                                       (1024, 1600, 8, 64, 0), (1088, 1568, 8, 32, 1),
-                                      (4096, 1536, 0, 0, 0), (1088, 1552, 0, 0, 1)):
+                                      (4096, 1536, 0, 0, 0), (1088, 1552, 0, 0, 1),
+                                      (2560, 9216, 5, 64, 0), (1088, 1600, 5, 64, 1),
+                                      (1024, 3584, 6, 64, 0), (1088, 1600, 6, 64, 1)):
         t.projections(H, I, bits, group, offset)
-    for H, Hk, Hv, bits in ((1024, 16, 16, 4), (2560, 16, 32, 4), (1024, 16, 48, 8), (1088, 16, 32, 0)):
+    for H, Hk, Hv, bits in ((1024, 16, 16, 4), (2560, 16, 32, 4), (1024, 16, 48, 8), (1088, 16, 32, 0),
+                            (2560, 16, 32, 5), (1024, 16, 16, 6)):
         t.linear_attention(H, Hk, Hv, bits, 64)
     for heads, kvh, offset, image, pos0 in ((8, 2, 0, 0, 0), (16, 4, 0, 0, 57), (24, 4, 1, 0, 700),
                                             (8, 4, 0, 0, 1088), (16, 4, 0, 1, 300)):
