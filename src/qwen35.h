@@ -23,7 +23,7 @@ enum {
 };
 
 typedef struct {
-  uint32_t quant_bits, quant_group; // MLX affine matrices, zero for BF16
+  uint32_t quant_group; // of every packed matrix, zero for BF16
   uint32_t hidden, layers, vocab, inter;
   // Gated GQA attention ('A' layers): q_proj holds query and gate per head.
   uint32_t n_heads, n_kv, head_dim, rot_dims;
@@ -100,7 +100,7 @@ typedef struct {
   uint64_t bytes;
   uint32_t dims, shape[Q35_MAX_DIMS];
   char dtype[8];
-  uint32_t bits, scale_index, bias_index; // packed affine matrices only
+  uint32_t bits, scale_index, bias_index; // MLX affine matrices only
   int role; // nonzero once the manifest bound it
 } q35_tensor;
 

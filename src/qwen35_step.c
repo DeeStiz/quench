@@ -9,7 +9,8 @@
 #define FORMAT(NAME, FORMAT, COUNT, WRITES)                                                        \
   {"q35_step_" NAME "_" FORMAT, COUNT, WRITES, 0}, {"q35_step_" NAME "_" FORMAT "_rows", COUNT, WRITES, 0}
 #define FORMATS(NAME, COUNT, WRITES)                                                               \
-  FORMAT(NAME, "q4", COUNT, WRITES), FORMAT(NAME, "q8", COUNT, WRITES),                            \
+  FORMAT(NAME, "q4", COUNT, WRITES), FORMAT(NAME, "q5", COUNT, WRITES),                            \
+      FORMAT(NAME, "q6", COUNT, WRITES), FORMAT(NAME, "q8", COUNT, WRITES),                        \
       FORMAT(NAME, "bf16", COUNT, WRITES)
 #define F16_TABLES(NAME, COUNT, WRITES)                                                            \
   FORMAT(NAME, "q4_f16", COUNT, WRITES), FORMAT(NAME, "q8_f16", COUNT, WRITES)
@@ -56,6 +57,8 @@ static uint32_t biases(q35_matrix w) { return w.bits ? w.biases : w.weight; }
 #define ROWS(NAME, verify) ((verify) ? "q35_step_" NAME "_rows" : "q35_step_" NAME)
 #define PICK(NAME, w, verify)                                                                      \
   ((w).bits == 4   ? ROWS(NAME "_q4", verify)                                                      \
+   : (w).bits == 5 ? ROWS(NAME "_q5", verify)                                                      \
+   : (w).bits == 6 ? ROWS(NAME "_q6", verify)                                                      \
    : (w).bits == 8 ? ROWS(NAME "_q8", verify)                                                      \
                    : ROWS(NAME "_bf16", verify))
 #define PICK_TABLE(NAME, w, s)                                                                     \

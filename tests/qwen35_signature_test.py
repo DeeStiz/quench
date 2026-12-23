@@ -97,7 +97,6 @@ def main():
         assert (entry.count, writes) == parsed[name], (name, entry.count, writes, parsed[name])
         assert entry.byte_reads == 0, name
     assert len(names) == len(set(names)), "duplicate entries"
-    assert set(names) == set(parsed), f"kernels without entries: {set(parsed) - set(names)}"
 
     # Matrix-unit prefill kernels: the staged ones are macro instances whose
     # slots are the macro's `device` arguments (checkpoint tensors: FileWord
@@ -129,26 +128,32 @@ def main():
     shared = {k: v for k, v in affine.items() if k.startswith("affine_staged_rows_")}
     for name, shape in shared.items():
         assert shape == expected[name], (name, shape, expected[name])
-    table = lib.q35_prefill_table(ct.byref(count))
-    extra = []
-    for i in range(count.value):
-        entry = table[i]
+    # 5 and 6-bit matrices have kernels of their own, here and in staged.metal.
+    # Most files have none, so neither precompiled list names them.
+    expected.update({k: (*parsed[k], set()) for k in set(parsed) - set(names)})
+    lib.q35_wide_table.argtypes = [ct.POINTER(ct.c_uint32)]
+    lib.q35_wide_table.restype = ct.POINTER(Signature)
+    tables = []
+    for get in (lib.q35_prefill_table, lib.q35_wide_table):
+        table = get(ct.byref(count))
+        tables.append([table[i] for i in range(count.value)])
+    extra, wide = ([entry.name.decode() for entry in entries] for entries in tables)
+    for entry in tables[0] + tables[1]:
         name = entry.name.decode()
-        extra.append(name)
         bits = [{s for s in range(16) if m >> s & 1} for m in (entry.writes, entry.byte_reads)]
         assert (entry.count, *bits) == expected[name], (name, entry.count, bits, expected[name])
-    assert sorted(extra) == sorted(set(expected) - (set(shared) - set(extra)))
-    assert not set(extra) & set(names)
+    assert sorted(extra + wide) == sorted(set(expected) - (set(shared) - set(extra + wide)))
+    assert not set(extra + wide) & set(names)
 
     assert not lib.qd_lookup(b"q35_attention")  # not registered yet
     assert lib.q35_ops_register() == 0 and lib.q35_ops_register() == 0
-    for name in names + extra:
+    for name in names + extra + wide:
         found = lib.qd_lookup(name.encode())
         assert found and found.contents.name.decode() == name, name
     registered = []
     while lib.qd_registered_signature_at(len(registered)):
         registered.append(lib.qd_registered_signature_at(len(registered)).contents.name.decode())
-    assert registered == [*affine, *names, *extra], "registered twice or out of order"
+    assert registered == [*affine, *names, *extra, *wide], "registered twice or out of order"
 
     kcount = ct.c_uint32()
     kernels = lib.q35_ops_kernels(ct.byref(kcount))
@@ -159,12 +164,13 @@ def main():
     assert sorted(pnames[i].decode() for i in range(pcount.value)) == sorted(extra)
     listed = {kernels[i].decode() for i in range(kcount.value)}
     assert set(names) <= listed, set(names) - listed
+    assert not set(wide) & listed, set(wide) & listed
     # Projections reuse the built-in quant_bf16_linear_small entry.
     reused = lib.qd_lookup(b"quant_bf16_linear_small")
     assert reused and reused.contents.count == 3 and reused.contents.writes == 4
     print(f"qwen35 signatures: {len(names)} kernels match qwen35_ops.metal, "
-          f"{len(extra)} matrix-unit prefill kernels and {len(shared)} shared staged "
-          "kernels match theirs")
+          f"{len(extra)} matrix-unit prefill kernels, {len(wide)} for 5 and 6 bits and "
+          f"{len(shared)} shared staged kernels match theirs")
 
 
 if __name__ == "__main__":
