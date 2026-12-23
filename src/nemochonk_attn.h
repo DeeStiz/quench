@@ -72,6 +72,7 @@ typedef struct {
   q35_matrix iw; // indexer weights_proj, applied to x
   uint32_t q_norm_w, q_norm_b; // BF16 [dim]: indexer q_input_norm
   uint32_t k_norm_w, k_norm_b; // BF16 [128]: indexer k_norm
+  uint32_t wk_row, wv_row; // first rows, when wq, wk and wv are one matrix
 } nca_weights;
 
 typedef struct {

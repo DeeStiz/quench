@@ -1,6 +1,6 @@
 # Mistral 5 NemoChonk
 
-NemoChonk Nano 95B-A7B Preview is a Mistral 5 hybrid: 40 blocks of Gated DeltaProduct (GDP) linear attention or sparse one-KV-head attention, each with a dense or latent-MoE feed-forward, three residual streams, a one-layer MTP head and a Pixtral-style vision encoder. vLLM calls the layout `mistral_large5`. Quench reads it in C, and a C/Metal [engine](#engine) runs the [converted checkpoint](#converted-checkpoint) (text only, no MTP yet). A Python CPU oracle and a requantisation study (below) picked the converted format and gate the engine.
+NemoChonk Nano 95B-A7B Preview is a Mistral 5 hybrid: 40 blocks of Gated DeltaProduct (GDP) linear attention or sparse one-KV-head attention, each with a dense or latent-MoE feed-forward, three residual streams, a one-layer MTP head and a Pixtral-style vision encoder. vLLM calls the layout `mistral_large5`. Quench reads it in C, and a C/Metal [engine](#engine) runs the [converted checkpoint](#converted-checkpoint) or an [oQ4e MLX file](#mlx-files) (text only, no MTP yet). A Python CPU oracle and a requantisation study (below) picked the converted format and gate the engine.
 
 ## C reader, tokenizer and memory plan
 
@@ -10,12 +10,12 @@ The checkpoint is `~/models/NemoChonk.2026.Nano.95BA7B.MXFP4-MiSTRAL`: `params.j
 
 ### Detection
 
-A directory with `params.json` and no `config.json` is a Mistral consolidated checkpoint. Its model type is the one vLLM derives (`transformers_utils/configs/mistral.py`): `mistral_large5` when `params.json` has a non-empty `hybrid_layer_pattern` and `gdp` block, nothing otherwise.
+A directory with `config.json` is an [MLX file](#mlx-files), whose `model_type` is `mistral_large5`. One with `params.json` and no `config.json` is a Mistral consolidated checkpoint. Its model type is the one vLLM derives (`transformers_utils/configs/mistral.py`): `mistral_large5` when `params.json` has a non-empty `hybrid_layer_pattern` and `gdp` block, nothing otherwise.
 
 - `qd_load_model_config` (`src/model_family.c`) returns `config.json`, or `params.json` for a consolidated checkpoint. `qd_detect_arch`, `qd_plan_open`, `quench check` and the tokenizer use it.
-- The family row (`QD_ARCH_MISTRAL5`, tokenizer quirk `QD_TOK_TEKKEN`, [capabilities](runtime.md#chat--llm-adapters)) is marked `consolidated`: it matches only the derived type, so a `config.json` that says `mistral_large5` is not claimed. A consolidated checkpoint without the hybrid pattern (Mistral Large 3 or 4, for example) is reported unsupported.
+- The family row (`QD_ARCH_MISTRAL5`, tokenizer quirk `QD_TOK_TEKKEN`, [capabilities](runtime.md#chat--llm-adapters)) is marked `consolidated`: it also matches the type derived from `params.json`. A consolidated checkpoint without the hybrid pattern (Mistral Large 3 or 4, for example) is reported unsupported.
 - `src/checkpoint.c` reads `consolidated.safetensors.index.json` when there is no `model.safetensors.index.json`, and sorts tensors into backbone, MTP (`mtp_*`) and vision (`vision_encoder.`, `patch_merger.`, `pre_mm_projector_norm.`, `vision_language_adapter.`). An unknown namespace is refused.
-- A folder with `quench_nemochonk.json` is the [converted checkpoint](#converted-checkpoint): `src/checkpoint.c` reads its `model.safetensors.index.json` with the consolidated names (`tok_embeddings.` and `output.` prefixes for the packed embedding and head), and its `__pad__.<n>` alignment tensors fill the payload without becoming tensors. The [engine](#engine) (`src/adapter.c` row) opens only this format and refuses the original with a "convert it first" message.
+- A folder with `quench_nemochonk.json` is the [converted checkpoint](#converted-checkpoint): `src/checkpoint.c` reads its `model.safetensors.index.json` with the consolidated names (`tok_embeddings.` and `output.` prefixes for the packed embedding and head), and its `__pad__.<n>` alignment tensors fill the payload without becoming tensors. The [engine](#engine) (`src/adapter.c` row) opens this format and [oQ4e MLX files](#mlx-files), and refuses the original with a "convert it first" message.
 
 ### Reader (`src/mistral5_config.c`)
 
@@ -246,9 +246,52 @@ The converted checkpoint reproduces the study's row to the head's difference (0.
 | A torch converter | | | numpy only, so the core's tests run on Linux without torch |
 | Zero gaps between tensors without index entries | | the first conversion did this; `safetensors` 0.x refused the two rest shards ("invalid offset"), and the format forbids holes in the byte buffer | gaps are now `__pad__.<n>` U8 tensors; every shard opens with `safe_open` |
 
+## MLX files
+
+Quench opens the oQ4e export of this model without converting it:
+
+| File | Format | |
+| --- | --- | --- |
+| [`mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp`](https://huggingface.co/mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp) | MXFP4 experts as Mistral published them, other matrices at 8 bits | Opens. 50.1 GiB of Metal memory at 65,536 positions, so it needs a Mac with 96 GB |
+| `…-oQ3e-mtp` | 3-bit affine experts | Refused |
+| `…-3bit-MLX`, `…-MLX-MXFP4-BF16-MTP` (`model_type` `nemochonk`) | Other names and layouts | Refused |
+
+With 64 GB, use the smaller [converted checkpoint](#converted-checkpoint). No Mac here can hold the whole export, so it has been checked in parts ([results](#checks-of-the-mlx-layout)).
+
+- **What is read.** The text model. The MTP head and the vision encoder stay on disk, as with the converted checkpoint.
+- **Formats.** Every module's format comes from the `quantization` block of `config.json` and is checked against its tensors. The routed experts must be MXFP4 in groups of 32. The embedding, head, latent projections, shared experts and dense FFNs must be affine at 4 or 8 bits in groups of 64. Any other matrix may be affine or BF16. Anything else is refused with the module's name and its format.
+- **Joined matrices.** The export keeps a GDP block's `wq`, `wk`, `wv` and `wo_gate` as rows of one matrix, `wqkv_gate`, its decay and beta in `w_decay_beta`, and an attention block's `wq`, `wk` and `wv` in `qkv_proj`. `m5_mlx_name` (`src/mistral5_config.c`) gives the MLX name and first row of each converted name, and the emitters pass that row to the shared projection kernels.
+- **Experts.** `ncm_expert_up_mxfp4`, `ncm_expert_down_mxfp4` and `ncm_expert_mm_mxfp4` (`src/nemochonk_moe.metal`) multiply by the published 4-bit codes and exponents. Every MXFP4 weight is exact in BF16, so nothing is lost in the matrix-unit kernel's tiles. `ncm_router_logits_bf16` reads the BF16 router.
+- **Loading.** No text tensor of the export starts on a 16-byte offset, which Metal needs to map it in place. All 48.8 GiB are copied into Metal buffers when the model opens.
+- **Tokenizer.** `tokenizer.json` holds the vocabulary of `tekken.json` in another form. `qt_load_tekken_hf` (`src/tokenizer_tekken.c`) rebuilds the same tables from it.
+- **Prompt reuse, parking and copied drafts** use the engine's usual paths and stay [exact](#exact-reuse-december-20-2026).
+
+### Checks of the MLX layout
+
+| Check | Result |
+| --- | --- |
+| The published file's `config.json` and tensor headers, with no weight data | All 1,697 tensors match the reader's names, types and shapes |
+| A small synthetic export: names, joined rows, formats and refusals (`make nemochonk-mlx-test`) | Passes |
+| `tokenizer.json` against `tekken.json` (`make nemochonk-tokenizer-json-test`) | Same IDs |
+| The new kernels against FP64 (`make nemochonk-mlx-gpu-test`) | 39 of 39 checks pass |
+| The first five blocks of Mistral's release, written in the oQ4e layout, against the FP32 oracle on the CPU (`tools/nemochonk_mlx_cut.py`) | FP32's top ID at all 68 positions, 9 to 2,400 prompt IDs. KL at most 0.0001 |
+| Prompt reuse and parking on those five blocks (`tests/nemochonk_prefix_test.py`) | 68 of 69 checks pass, among them every comparison with a fresh request. The other check needs an accepted copied draft, and the cut model's replies never repeat the prompt |
+| The converted checkpoint before and after the change | Same IDs and final scores in four replies, 7 to 3,000 prompt IDs. All 69 reuse checks pass |
+| The whole export | Not run: it needs a Mac with 96 GB |
+
+The five blocks hold every kind of module and format in the published file. They came from Mistral's release, so the export's own weights have not been read. mlx-lm 0.32.3 has no `mistral_large5` model to compare with.
+
+The expert steps of one MoE block on the 48 GiB M5 Max, with 512 experts:
+
+| Rows | MXFP4 | Packed 4-bit |
+| ---: | ---: | ---: |
+| 1, decode | 0.124 ms | 0.078 ms |
+| 4, decode | 0.276 ms | 0.236 ms |
+| 160, prefill | 3.44 ms | 3.18 ms |
+
 ## Engine
 
-`src/nemochonk.c` (`mk/nemochonk.mk`) is the `QD_ARCH_MISTRAL5` adapter. It runs the converted checkpoint through the merged kernels, wired by the Metal-free graph builder `src/nemochonk_graph.c`, whose scratch requests the planner also counts.
+`src/nemochonk.c` (`mk/nemochonk.mk`) is the `QD_ARCH_MISTRAL5` adapter. It runs the converted checkpoint or an [oQ4e MLX file](#mlx-files) through the merged kernels, wired by the Metal-free graph builder `src/nemochonk_graph.c`, whose scratch requests the planner also counts.
 
 - **Open.** Opening reads `params.json` and `quench_nemochonk.json` and checks every tensor and expert table (`m5_check_converted`). It maps the trunk's shards in place (the MTP head stays on disk) and binds each block's mixer and FFN by the names in [files and tensor names](#files-and-tensor-names). Buffer 0 is reserved, so a handle of 0 always means "unbound".
 - **Refused.** The original checkpoint ("convert it with tools/nemochonk_convert.py"), `--mtp N`, DFlash, quantized KV and image input.

@@ -6,13 +6,14 @@
 # mistral-common 2.0.0rc1 (the oracle; tests only) in $(PYTHON)'s environment.
 MISTRAL5_MODEL ?= $(HOME)/models/NemoChonk.2026.Nano.95BA7B.MXFP4-MiSTRAL
 
-MISTRAL5_TEST := $(OBJ)/tests/mistral5_config_test.o $(filter-out $(OBJ)/src/check.o,$(PLAN)) $(CHECKPOINT)
+MISTRAL5_READER := $(filter-out $(OBJ)/src/check.o,$(PLAN)) $(CHECKPOINT)
+MISTRAL5_TESTS := build/mistral5_config_test build/nemochonk_mlx_test
 ifeq ($(shell uname -s),Darwin)
-build/mistral5_config_test: LDFLAGS += -framework Foundation -framework Metal
+$(MISTRAL5_TESTS): LDFLAGS += -framework Foundation -framework Metal
 else
-build/mistral5_config_test: LDFLAGS += -pthread
+$(MISTRAL5_TESTS): LDFLAGS += -pthread
 endif
-build/mistral5_config_test: $(MISTRAL5_TEST)
+$(MISTRAL5_TESTS): build/%: $(OBJ)/tests/%.o $(MISTRAL5_READER)
 	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -lm -o $@
 
 .PHONY: mistral5-config-test mistral5-check mistral5-tokenizer-test mistral5-chat-test \
@@ -20,6 +21,17 @@ build/mistral5_config_test: $(MISTRAL5_TEST)
 mistral5-config-test: build/mistral5_config_test build/quench
 	build/mistral5_config_test build/mistral5_fixture
 	build/quench check build/mistral5_fixture --memory-gib 48 > /dev/null
+
+# The same model as an oQ MLX export: its config.json, formats, tensors and
+# plan over a tiny synthetic file, and its tokenizer.json against the
+# tekken.json it is made from. NEMOCHONK_MLX_MODEL also checks a real export.
+.PHONY: nemochonk-mlx-test nemochonk-tokenizer-json-test
+portable-test: nemochonk-mlx-test nemochonk-tokenizer-json-test
+nemochonk-mlx-test: build/nemochonk_mlx_test build/quench
+	build/nemochonk_mlx_test build/nemochonk_mlx_fixture $(NEMOCHONK_MLX_MODEL)
+	build/quench check build/nemochonk_mlx_fixture --memory-gib 48 > /dev/null
+nemochonk-tokenizer-json-test: build/tokenizer_cli
+	$(PYTHON) tests/nemochonk_tokenizer_json_test.py build/tokenizer_cli
 
 # The real checkpoint: every params.json field and tensor, then the plan.
 mistral5-check: build/mistral5_config_test build/quench

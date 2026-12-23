@@ -42,6 +42,7 @@ This is the only list of open work. When an item ships or is dropped, delete it 
 ### Models and features
 
 - **Gemma 4.** Extend the [checks](google-models.md) to longer tool conversations and more media. Time copied drafts on and off, sustained generation, and the first tool call on long prompts. 31B Dense has only had its config and kernels tested. Run published files with [other widths](google-models.md#weight-formats), which have only been tested as converted copies, and time the 26B-A4B in LM Studio's layout.
+- **Mistral 5 NemoChonk MLX files.** Run the whole [oQ4e export](nemochonk.md#mlx-files) on a Mac with 96 GB or more, compare it with the FP32 oracle and measure its speed. Only a cut of five blocks has been run.
 - **Mistral 5 NemoChonk.** Find a prompt where sparse and dense attention differ enough to check the key selection. Then add the MTP head, then the vision encoder ([steps](nemochonk.md#next-metal)).
 - **Muse Glimmer images and video.** Load the vision tower, adapter and projection from shard 4, which stay [unmapped](muse-glimmer.md#checkpoint-format-fractional_q4) today.
 - **Muse Glimmer MLX files.** Run a file with F16 scales, an 8-bit one and one with a top-level head on [real weights](muse-glimmer.md#mlx-affine-checkpoints). Accept groups of 128, which the kernels already pass. Then measure a shorter assistant vocabulary with an MLX head on prompts past 4,096 IDs.
