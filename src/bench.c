@@ -18,6 +18,7 @@
 #include "model_family.h"
 #include "model_plan.h"
 #include "park_store.h"
+#include "program_path.h"
 #include "tokenizer.h"
 #include "version.h"
 
@@ -49,7 +50,7 @@ enum {
 static const uint32_t k_lengths[] = {512, 2048, 8192, 32768};
 static const char *const k_thermal[] = {"nominal", "fair", "serious", "critical"};
 // Switches that change how a model runs. No others are reported: one may hold a key or a path.
-static const char *const k_switches[] = {"QUENCH_QWEN35_PREFILL", "QUENCH_LOOP_DEPTH",
+static const char *const k_switches[] = {"QUENCH_QWEN35_PREFILL", "QUENCH_QWEN4_VERIFY", "QUENCH_LOOP_DEPTH",
                                          "QUENCH_PICKED_PARTS"};
 enum { SWITCHES = sizeof k_switches / sizeof *k_switches };
 #define GiB (1024.0 * 1024.0 * 1024.0)
@@ -629,7 +630,7 @@ typedef struct {
 static void read_library(const bench *b, report *r) {
   char beside[PATH_MAX];
   size_t n = strlen(b->opened), tail = sizeof "/metal41/stages.metallib" - 1;
-  int found = !cli_beside("stages.metallib", beside, sizeof beside);
+  int found = !qd_beside_program("stages.metallib", beside, sizeof beside);
   if (!n)
     return;
   if (n >= tail && !strcmp(b->opened + n - tail, "/metal41/stages.metallib"))
@@ -922,7 +923,7 @@ int quench_bench_main(int argc, char **argv) {
     fprintf(stderr, "%s\n", error);
     return 1;
   }
-  if (cli_beside("quench-generate", b.generator, sizeof b.generator)) {
+  if (qd_beside_program("quench-generate", b.generator, sizeof b.generator)) {
     fputs("cannot locate quench-generate\n", stderr);
     return 1;
   }

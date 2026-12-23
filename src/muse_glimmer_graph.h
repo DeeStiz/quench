@@ -48,6 +48,10 @@ typedef struct {
   // the residual stream of the last row after each decoder layer.
   uint32_t tap;
   struct mg15_draft *draft;
+  // Prompt batches multiply 8-bit inputs (src/int8_prefill.h) if the weights
+  // are packed INT4. Decoding, verification, the assistant and the last row's
+  // logits stay in BF16.
+  int int8_prefill;
   mg15_layer_handles layers[MG15_MAX_LAYERS];
   qd_scratch_pool scratch;
   char error[512];
@@ -63,6 +67,9 @@ mg15_matrix *mg15_layer_matrix(mg15_layer_handles *l, uint32_t which);
 // Copy the formats of cfg to the matrices. Every graph depends on them, so
 // the engine and the planner call this before they build one.
 void mg15_graph_formats(mg15_graph *g);
+
+// Whether prompt batches take the 8-bit kernels with this checkpoint.
+int mg15_graph_int8(const mg15_graph *g);
 
 // The kernels this checkpoint's graphs use, without duplicates: fills names
 // (MG15_MAX_KERNELS) and returns their number.

@@ -150,6 +150,10 @@ const char *qd_engine_draft_mode(const qd_engine *e) {
                                             : "none";
 }
 
+const char *qd_engine_prefill(const qd_engine *e) {
+  return e && e->impl && e->ops->prefill ? e->ops->prefill(e->impl) : "bf16";
+}
+
 static int unsupported(qd_engine *e, const char *what) {
   if (e)
     snprintf(e->error, sizeof e->error, "%s: %s is not supported",

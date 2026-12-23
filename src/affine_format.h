@@ -66,13 +66,27 @@ int qd_affine_register(void);
 // 1 to 5 rows run kernels that give a row the same bits whatever the count,
 // so batched verification reproduces single-row decode. More rows run on the
 // matrix units and round differently.
-// Returns -1 when no kernel takes the format or shape: k must be a multiple
-// of 512 and n of 64.
+// Returns -1 when no kernel takes the format or shape: k and n must be
+// multiples of 64.
 int qd_affine_project(qd_affine f, uint32_t k, uint32_t n, uint32_t m, qd_op *op);
 
 // y[m, n] = silu(x G^T) * (x U^T) for two matrices of format f. The buffers
 // are x, G's three, y, U's three. Both projections and the SiLU round to BF16
 // before they are used, and the sigmoid is FP32.
 int qd_affine_swiglu(qd_affine f, uint32_t k, uint32_t n, uint32_t m, qd_op *op);
+
+// qd_affine_project for up to 8 rows, on the row kernels alone: a row has the
+// same bits as when it is computed alone.
+int qd_affine_rows(qd_affine f, uint32_t k, uint32_t n, uint32_t m, qd_op *op);
+
+// y[m, k] = the rows ids[m] of a matrix of k inputs, as BF16. With eps, each
+// row is divided by sqrt(mean(row^2) + eps) first. The buffers are ids,
+// .weight, .scales, .biases, y.
+int qd_affine_embed(qd_affine f, uint32_t k, uint32_t m, float eps, qd_op *op);
+
+// The first count weights of a matrix on the CPU, each rounded once to BF16.
+// The tables are BF16, and count is a multiple of the group.
+void qd_affine_weights(qd_affine f, const uint32_t *codes, const uint16_t *scales,
+                       const uint16_t *biases, size_t count, float *out);
 
 #endif

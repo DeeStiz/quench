@@ -20,6 +20,8 @@
 #include "adapter.h"
 #include "engine.h"
 #include "generate_options.h"
+#include "int8_prefill.h"
+#include "program_path.h"
 #include "provider_policy.h"
 #include "stage_device.h"
 #include "tuning.h"
@@ -65,6 +67,7 @@ static int help(void) {
        "  --tokens N                     Tokens to generate (8)\n"
        "  --repeat N                     Run it N times, one line of JSON each (1)\n"
        "  --kv-cache bf16|nvfp4          Context precision (bf16)\n"
+       "  --prefill auto|bf16|int8       Prompt precision (bf16)\n"
        "  --loop-depth N                 LoopRes depth for Sabi-Noema\n\n"
        "Drafting\n"
        "  --mtp DEPTH                    Draft with the model's own head; 0 is off\n"
@@ -122,12 +125,8 @@ int main(int argc, char **argv) {
   if (!ids)
     return usage("cannot allocate input buffer");
   char metallib[PATH_MAX];
-  // Default: stages.metallib beside the executable.
-  snprintf(metallib, sizeof metallib, "%s", argv[0]);
-  char *slash = strrchr(metallib, '/');
-  snprintf(slash ? slash + 1 : metallib,
-           sizeof metallib - (size_t)(slash ? slash + 1 - metallib : 0),
-           "stages.metallib");
+  if (qd_beside_program("stages.metallib", metallib, sizeof metallib))
+    return usage("cannot locate stages.metallib");
   for (int i = 2; i < argc; ++i) {
     const char *a = argv[i];
     if (!strcmp(a, "--no-autotune")) { tune.disabled = 1; continue; }
@@ -198,6 +197,11 @@ int main(int argc, char **argv) {
         o.kv_cache_q4 = 0;
       else
         return usage("invalid --kv-cache (use bf16 or nvfp4)");
+    } else if (!strcmp(a, "--prefill") && i + 1 < argc) {
+      qd_prefill prefill;
+      if (qd_prefill_parse(argv[++i], &prefill))
+        return usage("invalid --prefill (use auto, bf16 or int8)");
+      o.prefill = prefill;
     } else if (!strcmp(a, "--omlx-prefill-schedule")) {
       o.reserve_last = 1;
     } else if (!strcmp(a, "--bulk-copy")) {
@@ -301,8 +305,8 @@ int main(int argc, char **argv) {
     for (uint32_t i = 0; i < tokens; ++i)
       printf("%s%u", i ? ", " : "", out[i]);
     printf("], \"prompt_ids\": %u, \"chunk\": %u, \"prefill_chunks\": %u, "
-           "\"kv_cache\": \"%s\", \"mtp_depth\": %u, ",
-           count, o.chunk, r.chunks, o.kv_cache_q4 ? "nvfp4" : "bf16",
+           "\"kv_cache\": \"%s\", \"prefill\": \"%s\", \"mtp_depth\": %u, ",
+           count, o.chunk, r.chunks, o.kv_cache_q4 ? "nvfp4" : "bf16", qd_engine_prefill(e),
            o.dflash_dir ? (o.dflash_max_rows ? o.dflash_max_rows : family->dflash_max_rows) - 1u
                         : o.depth);
     int has_draft = o.depth || o.dflash_dir || (copy_only && o.copy_gram);

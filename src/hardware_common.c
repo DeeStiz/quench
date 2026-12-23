@@ -21,19 +21,45 @@ uint64_t qd_hardware_gpu_limit(const qd_hardware *h) {
   return h->working_set ? h->working_set : working_set_estimate(h->memory);
 }
 
-int qd_hardware_apply_override(qd_hardware *h) {
-  const char *value = getenv("QUENCH_GPU_FAMILY");
-  if (!value || !*value || !h->measured || !h->apple_family)
-    return 0;
-  if (*value < '0' || *value > '9') // strtoul would take a sign or spaces
-    return 0;
+// Digits only: strtoul would take a sign or spaces.
+static int digits(const char **text, unsigned long *out) {
+  if (**text < '0' || **text > '9')
+    return -1;
   char *end;
-  unsigned long family = strtoul(value, &end, 10);
-  if (*end || !family || family >= h->apple_family)
+  *out = strtoul(*text, &end, 10);
+  *text = end;
+  return 0;
+}
+
+static int lower_family(qd_hardware *h) {
+  const char *value = getenv("QUENCH_GPU_FAMILY");
+  unsigned long family;
+  if (!value || digits(&value, &family) || *value || !family || family >= h->apple_family)
     return 0;
   h->apple_family = (uint32_t)family;
   h->simulated = 1;
   return 1;
+}
+
+static int lower_macos(qd_hardware *h) {
+  const char *value = getenv("QUENCH_MACOS");
+  unsigned long major, minor = 0;
+  if (!value || !h->os_major || digits(&value, &major) || !major)
+    return 0;
+  if (*value == '.' && (++value, digits(&value, &minor)))
+    return 0;
+  if (*value || major > h->os_major || (major == h->os_major && minor >= h->os_minor))
+    return 0;
+  h->os_major = (uint16_t)major;
+  h->os_minor = (uint16_t)(minor < UINT16_MAX ? minor : UINT16_MAX);
+  return 1;
+}
+
+int qd_hardware_apply_override(qd_hardware *h) {
+  if (!h->measured || !h->apple_family)
+    return 0;
+  int family = lower_family(h);
+  return lower_macos(h) || family;
 }
 
 // The M-series generation of an Apple GPU family (Apple's Metal feature set
@@ -139,7 +165,9 @@ void qd_hardware_support(const qd_hardware *h, qd_gpu_support *out) {
       return;
     }
   }
-  out->tuned = family >= QD_VERIFIED_APPLE_FAMILY;
+  out->tuned = out->integer_units = family >= QD_VERIFIED_APPLE_FAMILY;
+  out->int8_prefill =
+      out->integer_units && (!h->os_major || h->os_major >= QD_INT8_MACOS_MAJOR);
   if (family == QD_VERIFIED_APPLE_FAMILY) {
     out->status = QD_GPU_VERIFIED;
     say(out, "%s: supported, verified on an M5 Max", label);

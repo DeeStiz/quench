@@ -51,6 +51,8 @@ src/inkling2_config.c
 src/inkling2_config.h
 src/gemma4_config.c
 src/gemma4_config.h
+src/gemma4_ops.c
+src/gemma4_ops.h
 src/gemma4_scratch.h
 src/decode_graph.h
 src/qwen35_ops.h
@@ -93,6 +95,8 @@ src/decode_graph.c
 src/qwen35_ops.c
 src/qwen35_forward.c
 src/qwen35_forward.h
+src/qwen35_step.c
+src/qwen35_step.h
 src/inkling2_graph.c
 src/inkling2_graph.h
 src/inkling2_park.h
@@ -180,6 +184,8 @@ mk/park_store.mk
 # Per-matrix MLX affine formats and their kernel table.
 src/affine_format.c
 src/affine_format.h
+src/affine_load.c
+src/affine_load.h
 tests/affine_format_test.c
 mk/affine.mk
 # Muse Glimmer 1.5: config parser, graph builder, memory plan, chat and tests.
@@ -195,6 +201,8 @@ src/muse_glimmer_draft.c
 src/muse_glimmer_draft.h
 tests/muse_glimmer_park_test.c
 tests/muse_glimmer_prefix_test.c
+src/muse_glimmer.c
+tests/muse_glimmer_request_test.c
 src/plan_muse_glimmer.c
 src/chat_muse_glimmer.c
 tests/muse_glimmer_config_test.c
@@ -278,6 +286,7 @@ tests/parking_pages_test.c
 tests/inkling2_config_test.c
 tests/inkling2_park_test.c
 tests/gemma4_config_test.c
+tests/gemma4_ops_test.c
 tests/gemma4_park_test.c
 tests/nemotron_h_park_test.c
 tests/qwen35_park_test.c
@@ -316,6 +325,11 @@ VERSION
 src/version.h
 mk/release.mk
 tests/version_test.py
+CHANGELOG.md
+packaging/homebrew/quench.rb.in
+packaging/release-notes.md.in
+tools/release_files.py
+tests/release_files_test.py
 src/turn_state.c
 src/turn_state.h
 tests/turn_state_test.c
@@ -330,6 +344,7 @@ tests/voice_asr_test.c
 mk/speech_split.mk
 src/cli.c
 src/cli.h
+src/program_path.h
 src/bench.c
 src/bench.h
 src/bench_host.h
@@ -369,6 +384,15 @@ docs/data/speed.toml
 docs/runtime.md
 README.md
 AGENTS.md
+mk/int8_prefill.mk
+tools/logit_score.py
+tests/logit_score_test.py
+tools/bench_prefill.py
+tools/memory_probe.py
+tests/bench_prefill_test.py
+src/int8_prefill.c
+src/int8_prefill.h
+tests/int8_prefill_test.c
 # Crafted tokenizer files (tests/tokenizer_safety_test.py builds them).
 mk/tokenizer_safety.mk
 tests/tokenizer_safety_test.py

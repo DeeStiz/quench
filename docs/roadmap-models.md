@@ -29,10 +29,11 @@ Inspection of top-level `config.json` quantization blocks confirmed that recent 
 | `mlx-community/Muse-Glimmer-1.5-30B-oQ4e` | `muse_glimmer` | affine 4-bit g64 | 103 overrides (e.g., `lm_head` 6-bit, `embed_tokens`/selected `o_proj`/`down_proj` 5-bit g64 affine) |
 | `mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp` | `mistral_large5` | affine 4-bit g64 | 275 overrides (selected `o_proj`, `w1`/`w2`, indexer and routed experts 8-bit g64 affine) |
 
-Muse Glimmer [runs these files](muse-glimmer.md#mlx-affine-checkpoints) since December 22, 2026. To add them to another adapter:
+Muse Glimmer [runs these files](muse-glimmer.md#mlx-affine-checkpoints) since December 22, 2026, and [Gemma 4](google-models.md#weight-formats) does too. To add them to another adapter:
 - Keep one `qd_affine` record per matrix instead of a single `(bits, group_size)` pair. `qd_affine_parse` in [`src/affine_format.h`](../src/affine_format.h) reads `quantization.<module>`, and `qd_affine_words` and `qd_affine_groups` give the shapes to check the tensors against.
-- Take the dispatch from `qd_affine_project`. It covers 4, 5, 6 and 8 bits in groups of 64 with BF16 or F16 scales. Groups of 32 and 128 and 3-bit codes are still refused.
-- Check logits against FP32 and greedy IDs against `mlx_lm`, as [`tests/muse_glimmer_oracle.py`](../tests/muse_glimmer_oracle.py) does.
+- Take the dispatch from `qd_affine_project`. It covers 4, 5, 6 and 8 bits in groups of 64 with BF16 or F16 scales. Groups of 32 and 128 and 3-bit codes are still refused. Above eight rows its kernels round differently from the row kernels, so use `qd_affine_rows` where a row must get the same bits as when it runs alone.
+- Copy tables on the CPU with `qd_affine_load` ([`src/affine_load.h`](../src/affine_load.h)), as Gemma's image and audio projections do.
+- Check logits against FP32 and greedy IDs against `mlx_lm`, as [`tests/affine_oracle.py`](../tests/affine_oracle.py) does for Gemma 4. Without a file in a format, its `widen` command makes one from a 4-bit file with the same weights.
 
 ### Dense GQA (`qwen3` and `llama`)
 
@@ -52,7 +53,7 @@ Target configs verified from Hugging Face:
 
 Qwen3 runs on the [shared decoder](runtime.md#shared-decoder). [Llama is next](#shared-decoder-for-standard-language-models).
 
-## Larger models and other Macs
+## Larger models
 
 ### `gpt_oss` 20B (`mlx-community/gpt-oss-20b-MXFP4-Q8`)
 
@@ -80,13 +81,6 @@ Verified from Hub `encoder/config.json` and model card:
 
 - 763B total parameters, 40 layers, `H = 5120`, `head_dim = 512`, `max_position_embeddings = 1M`.
 - Exceeds 48 GiB unified memory even at 2–4 bits/param; requires a dedicated SSD-streaming/Mac-Studio architecture and custom MLA/attention kernels. Not planned for the 48 GiB M5 Max target.
-
-### M1–M4 and 16–32 GiB Mac portability checklist
-
-[hardware.md](hardware.md) marks Apple GPU families 7–9 (M1–M4) as "expected to work, unverified". Without physical hardware, `quench check --memory-gib G --gpu-family F` only models assumed limits (two-thirds working set below 36 GiB, three-quarters from 36 GiB). Before promoting any family to verified on M1–M4:
-1. Run `make portable-test` and `tests/stage_test.py` on each target chip (check Metal 4 / simdgroup / residency-set limits and `currentAllocatedSize`).
-2. Run `build/plan_probe` and refresh [memory-planning.md](memory-planning.md) working-set and largest-buffer ratios.
-3. Verify BF16 and NVFP4 KV parity + thermal behavior on representative 4B/8B/27B checkpoints at 16, 24 and 32 GiB budgets.
 
 ## Shared decoder for standard language models
 
@@ -165,7 +159,7 @@ Existing adapters stay as they are. This adds one more copy of the loop now, and
 
 #### Speed
 
-This is the main risk. Quench decodes slower than mlx-lm on all three dense models that both engines [ran on December 22](experiments.md#december-22-2026-seven-models-on-one-4096-token-prompt):
+This is the main risk. Quench decoded slower than mlx-lm on all three dense models that both engines [ran on December 22](experiments.md#december-22-2026-seven-models-on-one-4096-token-prompt):
 
 | 4-bit checkpoint | Quench, tokens/s | mlx-lm, tokens/s |
 | --- | ---: | ---: |
@@ -173,7 +167,7 @@ This is the main risk. Quench decodes slower than mlx-lm on all three dense mode
 | Qwen3.8 27B | 19.9 | 27.7 |
 | Gemma 4 12B | 38.8 | 48.8 |
 
-Qwen3 and Llama are dense too, so on today's kernels they would probably start with a similar gap. The Qwen3.5 decode work, still in progress, adds kernels that run the norm, the activation and the residual add inside the projection. An early version came close to mlx-lm on both Qwen models, though those numbers aren't in the repository yet. Its projection kernels aren't limited to Qwen3.5's layer sizes, so the shared decoder builds its decode step on them and merges after that work. Its own attention kernels follow the same approach.
+Qwen3 and Llama are dense too, so on today's kernels they would probably start with a similar gap. The [Qwen3.5 decode kernels](experiments.md#december-22-2026-qwen35-decode-kernels) run the norm, the activation and the residual add inside the projection. With them the 4B decodes at 174.7 tokens/s against 157.2 for mlx-lm, and the 27B at 33.8 against 31.6. The projection kernels aren't limited to Qwen3.5's layer sizes, so the shared decoder builds its decode step on them. Its own attention kernels follow the same approach.
 
 That should bring plain decoding about level with mlx-lm, not ahead of it. Drafts can go further when a reply repeats its prompt: in the same test, copied drafts took Gemma 4 12B from 38.8 to 116.6 tokens/s.
 

@@ -2,6 +2,18 @@
 "now": 1766401234,
 "data": {"x": 3, "y": 0, "s": "Hello wörld", "e": "", "n": null, "t": true, "f": false, "r": 2.5, "l": [1, 2, 3], "w": ["b", "A", "c", "B"], "d": {"b": 1, "A": 2, "c": {"k": "v"}}, "o": [{"role": "user", "content": "hi", "n": 2}, {"role": "assistant", "content": "yo", "n": 1}, {"role": "tool", "n": 3}], "q": "it's", "qq": "say \"hi\"", "both": "it's \"x\"", "multi": "a\nb\tc\\d", "sp": "  pad \n", "u": "\u2003x\u00a0", "html": "<b>&</b>"},
 "renders": {
+  "numbers and views": [
+    ["{{ '1_000'|int }} {{ '١٢'|int }} {{ '1_000.5'|float }} {{ '１２_३'|int }} {{ ' -1_0 '|int }}", "1000 12 1000.5 123 -10"],
+    ["{{ '1__0'|int }} {{ '_1'|int }} {{ '1_'|int }} {{ '1_.5'|float }} {{ '1_e5'|float }} {{ '_'|int }} {{ '²'|int(7) }}", "0 0 0 0.0 0.0 0 7"],
+    ["{{ ('0' * 80 ~ '12')|int }} {{ ('1' ~ '0' * 80)|float }}", "12 1e+80"],
+    ["{{ '9223372036854775807'|int }} {{ '-9223372036854775808'|int }} {{ '9.1e18'|int }} {{ 'inf'|int(5) }} {{ 'nan'|int(6) }}", "9223372036854775807 -9223372036854775808 9100000000000000000 5 6"],
+    ["{{ 9007199254740993 == 9007199254740992.0 }}{{ 9007199254740993 > 9007199254740992.0 }}{{ 9007199254740992.0 < 9007199254740993 }}{{ 9007199254740992 == 9007199254740992.0 }}", "FalseTrueTrueTrue"],
+    ["{{ 9223372036854775807 == 9223372036854775807.0 }}{{ 9223372036854775807 < 9223372036854775807.0 }}{{ 2 < 2.5 }}{{ -2 > -2.5 }}{{ 3 > 2.5 }}{{ true == 1.0 }}{{ 1.0 in [1] }}", "FalseTrueTrueTrueTrueTrueTrue"],
+    ["{% set s, t = 'nan', 'inf' %}{% set n, i = s|float, t|float %}{{ n == n }}{{ n == 1 }}{{ 1 == n }}{{ n != 1 }}{{ 5 < i }}{{ 5 > -i }}", "FalseFalseFalseTrueTrueTrue"],
+    ["{{ {'a': 1}.keys() == {'a': 2}.keys() }}{{ {'a': 1}.items() == {'a': 1}.items() }}{{ {'a': 1}.items() == {'a': 2}.items() }}{{ {'a': 1}.values() == {'a': 1}.values() }}", "TrueTrueFalseFalse"],
+    ["{{ {'a': 1, 'b': [2]}.items() == {'b': [2], 'a': 1}.items() }}{{ {'a': 1, 'b': 2}.keys() == {'b': 1, 'a': 2}.keys() }}{{ {'a': 1}.keys() == {'b': 1}.keys() }}{{ {'a': 1}.keys() == ['a'] }}{{ {}.keys() == {}.items() }}", "TrueTrueFalseFalseTrue"],
+    ["{% set v = d.values() %}{{ v == v }}{{ d.values() != d.values() }}{{ d.values().isdisjoint is defined }}{{ d.values().mapping is defined }}{{ d.keys().isdisjoint is defined }}", "TrueTrueFalseTrueTrue"]
+  ],
   "iterators": [
     ["{% set g = [1,2]|map('int') %}{{ []|select('in', g|list)|list }}{{ g|list }}", "[][]"],
     ["{% set g = [1,2]|map('int') %}{{ g|select('in', g|list)|list }}", "[]"],
@@ -752,6 +764,9 @@
     ["{{ s.upper }}", "line 1: a method can't be printed"],
     ["{{ x is sameas 3 }}", "line 1: 'sameas' works with true, false and none only"],
     ["{{ 9223372036854775807 + 1 }}", "line 1: a number is out of range"],
+    ["{{ '99999999999999999999'|int }}", "line 1: a number is out of range"],
+    ["{{ '1e30'|int }}", "line 1: a number is out of range"],
+    ["{{ 1e30|int }}", "line 1: a number is out of range"],
     ["{{ '\\N{BULLET}' }}", "line 1: \\N{...} in a string isn't supported"],
     ["{{ 'a,b'|replace('', '-') }}", "line 1: 'replace' of an empty string isn't supported"],
     ["{{ d|tojson(ensure_ascii=true) }}", "line 1: 'tojson' with ensure_ascii isn't supported"],

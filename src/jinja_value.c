@@ -482,12 +482,33 @@ bool qj_as_int(qj_value v, int64_t *out) {
   return true;
 }
 
-static bool as_real(qj_value v, double *out) {
-  int64_t i;
-  if (v.kind != QJ_FLOAT && !qj_as_int(v, &i))
-    return false;
-  *out = v.kind == QJ_FLOAT ? v.f : (double)i;
-  return true;
+static bool is_number(qj_value v) {
+  return v.kind == QJ_INT || v.kind == QJ_BOOL || v.kind == QJ_FLOAT;
+}
+
+// The order of two numbers, exactly: a large integer isn't rounded to a float.
+// False if one of them is nan.
+static bool order_numbers(qj_value x, qj_value y, int *order) {
+  int64_t i, j;
+  if (!qj_as_int(x, &i)) {
+    if (y.kind == QJ_FLOAT) {
+      *order = (x.f > y.f) - (x.f < y.f);
+      return !isnan(x.f) && !isnan(y.f);
+    }
+    bool ordered = order_numbers(y, x, order);
+    *order = -*order;
+    return ordered;
+  }
+  if (qj_as_int(y, &j)) {
+    *order = (i > j) - (i < j);
+  } else if (!(y.f >= -0x1p63 && y.f < 0x1p63)) {
+    *order = y.f > 0 ? -1 : 1;
+  } else {
+    j = (int64_t)y.f;
+    double rest = y.f - (double)j;
+    *order = i != j ? (i > j) - (i < j) : (rest < 0) - (rest > 0);
+  }
+  return y.kind != QJ_FLOAT || !isnan(y.f);
 }
 
 bool qj_truth(qj_value v) {
@@ -519,11 +540,17 @@ static bool same_items(qj_arena *a, uint32_t line, const qj_list *x, const qj_li
                        uint32_t depth) {
   if (x == y)
     return true;
-  if (x->form != y->form || x->form >= QJ_VIEW || x->count != y->count)
+  if (x->form != y->form || x->form > QJ_VIEW || x->count != y->count)
     return false;
-  for (size_t i = 0; i < x->count; ++i)
-    if (!equal(a, line, x->items[i], y->items[i], depth))
+  // Views have no order and no item twice. Most have the same order anyway.
+  size_t tries = x->form == QJ_VIEW ? x->count : 1;
+  for (size_t i = 0; i < x->count; ++i) {
+    size_t t = 0;
+    while (t < tries && !equal(a, line, x->items[i], y->items[(i + t) % x->count], depth))
+      ++t;
+    if (t == tries)
       return false;
+  }
   return true;
 }
 
@@ -542,17 +569,14 @@ static bool same_pairs(qj_arena *a, uint32_t line, const qj_dict *x, const qj_di
 }
 
 static bool equal(qj_arena *a, uint32_t line, qj_value x, qj_value y, uint32_t depth) {
-  int64_t i, j;
-  double f, g;
+  int order;
   if (depth > MAX_DATA_DEPTH)
     qj_fail(a, line, "the value nests more than %d levels deep", MAX_DATA_DEPTH);
   qj_spend(a, line, 1);
   if (x.kind == QJ_STRING || x.kind == QJ_DICT)
     qj_spend(a, line, x.kind == QJ_STRING ? x.s.len / 64 : x.dict->count);
-  if (qj_as_int(x, &i) && qj_as_int(y, &j))
-    return i == j;
-  if (as_real(x, &f) && as_real(y, &g))
-    return f == g;
+  if (is_number(x) && is_number(y))
+    return order_numbers(x, y, &order) && !order;
   if (x.kind != y.kind)
     return false;
   switch (x.kind) {
@@ -578,12 +602,9 @@ bool qj_equal(qj_arena *a, uint32_t line, qj_value x, qj_value y) {
 }
 
 int qj_compare(qj_arena *a, uint32_t line, qj_value x, qj_value y) {
-  int64_t i, j;
-  double f, g;
-  if (qj_as_int(x, &i) && qj_as_int(y, &j))
-    return (i > j) - (i < j);
-  if (as_real(x, &f) && as_real(y, &g) && !isnan(f) && !isnan(g))
-    return (f > g) - (f < g);
+  int order;
+  if (is_number(x) && is_number(y) && order_numbers(x, y, &order))
+    return order;
   if (x.kind == QJ_STRING && y.kind == QJ_STRING) {
     qj_spend(a, line, x.s.len / 64);
     return qj_order(x.s, y.s);
@@ -599,6 +620,7 @@ const char *qj_type(qj_value v) {
       [QJ_TUPLE] = "a tuple",
       [QJ_RANGE] = "a range",
       [QJ_VIEW] = "a view of a mapping",
+      [QJ_VALUES] = "a view of a mapping",
       [QJ_STREAM] = "the result of a filter",
   };
   static const char *const names[] = {

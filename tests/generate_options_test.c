@@ -1,6 +1,7 @@
 // quench-generate option resolution per family (CPU only). The expected
 // values are the per-family branches generate_main.c had before the registry.
 #include "../src/generate_options.h"
+#include "../src/int8_prefill.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -57,6 +58,14 @@ int main(void) {
     assert(!st && o.batch_verify && o.copy_gram == 8 && !o.depth);
     assert(qd_generate_copy_only(hybrid[i]));
   }
+  // 8-bit prompt inputs: only families with the kernels. "auto" leaves the
+  // others as they are.
+  o = resolve(QD_ARCH_MUSE_GLIMMER, 64, 0, (qd_engine_options){.prefill = QD_PREFILL_INT8}, &st);
+  assert(!st && o.prefill == QD_PREFILL_INT8);
+  o = resolve(QD_ARCH_QWEN4, 64, 0, (qd_engine_options){.prefill = QD_PREFILL_AUTO}, &st);
+  assert(!st);
+  o = resolve(QD_ARCH_QWEN4, 64, 0, (qd_engine_options){.prefill = QD_PREFILL_INT8}, &st);
+  assert(st);
   // Loop depth: only families with an ACE loop sidecar.
   char error[256];
   qd_engine_options p = {0};

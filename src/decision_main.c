@@ -1,4 +1,5 @@
 #include "decision.h"
+#include "program_path.h"
 #include "version.h"
 #include <limits.h>
 #include <stdio.h>
@@ -16,8 +17,10 @@ int main(int argc, char **argv) {
     return 0;
   }
   char path[PATH_MAX];
-  const char *slash = strrchr(argv[0], '/');
-  snprintf(path, sizeof path, "%.*sstages.metallib", slash ? (int)(slash + 1 - argv[0]) : 0, argv[0]);
+  if (qd_beside_program("stages.metallib", path, sizeof path)) {
+    fputs("cannot locate stages.metallib\n", stderr);
+    return 1;
+  }
   const char *library = path, *device = "metal";
   int i = 2;
   for (; i + 1 < argc; i += 2) {

@@ -36,8 +36,9 @@ for an on/off comparison. On the recorded 12-request xhigh path on
 See [what made xhigh faster](muse-glimmer-engines.md) for the latest
 replay, a fresh tool-driven coding task and the differences between
 Quench, MLX and Meta's Mac path. The checkpoint label INT4 describes
-the weights. Quench still uses BF16 activations and KV. The experimental
-sampler and INT8 prompt kernels are unavailable in the server.
+the weights. Quench uses BF16 activations and KV unless
+[8-bit prompts](int8-prefill.md) are turned on. The experimental sampler
+is unavailable in the server.
 
 Use [follow-up timings](muse-glimmer-performance.md) for changes on
 the recorded OpenCode conversation. The tables below document earlier
@@ -87,8 +88,9 @@ decoding exactly. From six rows the projections use the M5 matrix units,
 which cost about the same for 6 or 16 rows but round differently, so a
 reply can part from a plain run. Scores stayed close over
 [640 recorded positions](muse-glimmer-performance.md#sixteen-row-verification),
-but not on every test turn with the INT4 file: on a 500-ID prompt the top
-ID went from 33% to 71% ([open question](experiments.md#december-22-2026-mlx-files-for-muse-glimmer)).
+and their error against FP32 is no larger than plain decoding's. A few
+test positions with the INT4 file still
+[differ far more](experiments.md#december-22-2026-wide-draft-blocks-for-glimmers-int4-file).
 Set `--dflash-max-rows 5` when a run must match plain decoding. The
 [scheduler](muse-glimmer-performance.md#sixteen-row-verification)
 uses the estimated probability of reaching each row and the measured
@@ -115,8 +117,10 @@ use the project interpreter to run the following checks.
 - `tests/muse_glimmer_draft_gpu.py "$MODEL" "$DRAFT" --widths 2 3 4 5 6 8 12 16`
   covers greedy, sampled, interrupted, retried, evicted and restored turns.
   Up to five rows, outputs and final BF16 logits must match plain decoding.
-  Wider blocks follow the plain run's IDs within score and draw limits. The
-  INT4 file [exceeds the score limit](experiments.md#december-22-2026-mlx-files-for-muse-glimmer) from six rows. Pass `--reference DIR`
+  Wider blocks need `build/stream_wide_cli` and follow the plain run's IDs on
+  ordinary text. Their scores must stay
+  [close at nearly every position](experiments.md#december-22-2026-wide-draft-blocks-for-glimmers-int4-file).
+  `--rows FILE` saves them. Pass `--reference DIR`
   to compare the candidate's plain and assisted paths with a previous
   build's plain decoder using the same prompts and that build's metallib.
 - `tests/muse_glimmer_draft_http.py "$MODEL" "$DRAFT"` switches from a plain
@@ -159,6 +163,7 @@ For a file it cannot read, Quench names the first such tensor and the formats it
 | `src/muse_glimmer_config.{h,c}` | Parses and validates `config.json` (`fractional_q4`, `bits=4`, `group_size=256`, or MLX `quantization`; `head_dim=128`, layer pattern and NoPE invariant) and checks every backbone tensor's name, dtype and shape, and 8-byte alignment in the INT4 file. |
 | `src/muse_glimmer_graph.{h,c}` | Metal-free forward graph builder on `qd_scratch_pool`, shared with the planner; registers `mg15_*` kernel signatures (`byte_reads` marks mapped weight slots including `mg15_norm_rope` slot 1). |
 | `src/muse_glimmer.metal` | `mg15_q4_embed`, `mg15_q4_matvec_m1`, `mg15_q4_matvec`, double-buffered `64×64` MPP `mg15_q4_staged`, fused `mg15_q4_swiglu`, `mg15_norm_rope`, `mg15_kv_append`, GQA-grouped `mg15_local_gqa_parts`/`mg15_global_gqa_parts`/`mg15_attn_merge`, barrier-free `16×32` MPP `mg15_prefill_local`/`mg15_prefill_global`, `mg15_attn_gate`, `mg15_swiglu`, `mg15_residual_add`, `mg15_copy_row`, `mg15_softcap`, `mg15_argmax`. |
+| `src/int8_prefill.{h,c,metal}` | Prompt projections with [8-bit inputs](int8-prefill.md) on an M5, off by default. The assistant and generated tokens never use them. |
 | `src/muse_glimmer.c` | Token engine adapter (`qd_muse_glimmer_adapter_ops`): greedy generation, `qs_sampler` sampling, exact retry and ring-safe live prefix reuse, optional residual taps. |
 | `src/muse_glimmer_draft.{h,c}` | Validates the packed assistant, builds the prompt-specific vocabulary shortlist and selects a verification width. The graph builder emits its taps and predictions. |
 | `src/muse_glimmer_prefix.{h,c}` | Optional restart checkpoint format, validation and disk limits. |

@@ -252,22 +252,69 @@ static qj_value tojson(qj_state *r, const qj_node *n, qj_value in, const qj_valu
 
 // Numbers
 
-static bool parse_number(qj_arena *a, qj_str s, bool real, qj_value *out) {
-  char digits[64], *end;
-  qj_spend(a, 0, s.len / 16);
+// The zeros of the decimal digits outside ASCII in Unicode 17. Each is followed
+// by its 1 to 9. tests/jinja_test.py checks them.
+static const uint32_t k_zeros[] = {
+    0x660, 0x6F0, 0x7C0, 0x966, 0x9E6, 0xA66, 0xAE6, 0xB66, 0xBE6, 0xC66, 0xCE6, 0xD66, 0xDE6,
+    0xE50, 0xED0, 0xF20, 0x1040, 0x1090, 0x17E0, 0x1810, 0x1946, 0x19D0, 0x1A80, 0x1A90, 0x1B50,
+    0x1BB0, 0x1C40, 0x1C50, 0xA620, 0xA8D0, 0xA900, 0xA9D0, 0xA9F0, 0xAA50, 0xABF0, 0xFF10,
+    0x104A0, 0x10D30, 0x10D40, 0x11066, 0x110F0, 0x11136, 0x111D0, 0x112F0, 0x11450, 0x114D0,
+    0x11650, 0x116C0, 0x116D0, 0x116DA, 0x11730, 0x118E0, 0x11950, 0x11BF0, 0x11C50, 0x11D50,
+    0x11DA0, 0x11DE0, 0x11F50, 0x16130, 0x16A60, 0x16AC0, 0x16B50, 0x16D70, 0x1CCF0, 0x1D7CE,
+    0x1D7D8, 0x1D7E2, 0x1D7EC, 0x1D7F6, 0x1E140, 0x1E2F0, 0x1E4F0, 0x1E5F1, 0x1E950, 0x1FBF0,
+};
+
+// The value of the decimal digit at the start of s, or -1. *width gets its bytes.
+static int digit(const char *s, size_t len, size_t *width) {
+  const unsigned char *c = (const unsigned char *)s;
+  *width = qj_width(s, len);
+  if (*width == 1)
+    return *c >= '0' && *c <= '9' ? *c - '0' : -1;
+  uint32_t code = *c & (0x7f >> *width);
+  for (size_t i = 1; i < *width; ++i)
+    code = code << 6 | (c[i] & 0x3f);
+  for (size_t i = 0; i < sizeof k_zeros / sizeof *k_zeros; ++i)
+    if (code >= k_zeros[i] && code < k_zeros[i] + 10)
+      return (int)(code - k_zeros[i]);
+  return -1;
+}
+
+// Text as Python's int() and float() read it: spaces around it, digits of any
+// script, and single underscores between digits.
+static bool parse_number(qj_state *r, const qj_node *n, qj_str s, bool real, qj_value *out) {
+  qj_arena *a = &r->arena;
+  char *plain = NULL, *end;
+  size_t len = 0;
+  bool after_digit = false;
+  qj_spend(a, n->line, s.len / 16);
   s = qj_strip(a, s, NULL, QJ_LEFT | QJ_RIGHT);
-  if (!s.len || s.len >= sizeof digits)
-    return false;
-  // strtod() also reads hexadecimal and nan(...), which Python doesn't.
-  for (size_t i = 0; i < s.len; ++i)
-    if (!strchr("+-.0123456789eEinfatyINFATY", s.text[i]) || !s.text[i])
+  for (size_t i = 0, width, next; i < s.len; i += width) {
+    int d = digit(s.text + i, s.len - i, &width);
+    if (d < 0 && s.text[i] == '_') {
+      if (!after_digit || i + 1 == s.len || digit(s.text + i + 1, s.len - i - 1, &next) < 0)
+        return false;
+      continue;
+    }
+    // strtod() also reads hexadecimal and nan(...), which Python doesn't.
+    if (d < 0 && (!s.text[i] || !strchr("+-.eEinfatyINFATY", s.text[i])))
       return false;
-  memcpy(digits, s.text, s.len);
-  digits[s.len] = 0;
+    if (!plain)
+      plain = qj_alloc(a, s.len + 1);
+    plain[len++] = d < 0 ? s.text[i] : (char)('0' + d);
+    after_digit = d >= 0;
+  }
+  if (!len)
+    return false;
+  qj_spend(a, n->line, len);
+  plain[len] = 0;
   errno = 0;
-  *out = real ? (qj_value){.kind = QJ_FLOAT, .f = strtod(digits, &end)}
-              : qj_int(strtoll(digits, &end, 10));
-  return end == digits + s.len && (real || !errno);
+  *out = real ? (qj_value){.kind = QJ_FLOAT, .f = strtod(plain, &end)}
+              : qj_int(strtoll(plain, &end, 10));
+  if (end != plain + len)
+    return false;
+  if (!real && errno)
+    FAIL("a number is out of range");
+  return true;
 }
 
 static qj_value to_float(qj_state *r, const qj_node *n, qj_value in, const qj_value *args) {
@@ -278,7 +325,7 @@ static qj_value to_float(qj_state *r, const qj_node *n, qj_value in, const qj_va
   if (qj_as_int(in, &i))
     v = (qj_value){.kind = QJ_FLOAT, .f = (double)i};
   else if (in.kind != QJ_FLOAT &&
-           !(in.kind == QJ_STRING && parse_number(&r->arena, in.s, true, &v)))
+           !(in.kind == QJ_STRING && parse_number(r, n, in.s, true, &v)))
     v = args[0].kind == QJ_MISSING ? (qj_value){.kind = QJ_FLOAT} : args[0];
   return v;
 }
@@ -288,11 +335,14 @@ static qj_value to_int(qj_state *r, const qj_node *n, qj_value in, const qj_valu
   qj_value v;
   if (qj_as_int(in, &i))
     return qj_int(i);
-  if (in.kind == QJ_STRING && parse_number(&r->arena, in.s, false, &v))
+  if (in.kind == QJ_STRING && parse_number(r, n, in.s, false, &v))
     return v;
   v = to_float(r, n, in, (qj_value[1]){{.kind = QJ_NONE}}); // "42.5" becomes 42
-  if (v.kind == QJ_FLOAT && fabs(v.f) < 9e18)
+  if (v.kind == QJ_FLOAT && v.f >= -0x1p63 && v.f < 0x1p63)
     return qj_int((int64_t)v.f);
+  // Python has the integer, or an error for a float that is infinite.
+  if (v.kind == QJ_FLOAT && !isnan(v.f) && (in.kind == QJ_FLOAT || !isinf(v.f)))
+    FAIL("a number is out of range");
   return args[0].kind == QJ_MISSING ? qj_int(0) : args[0];
 }
 
@@ -571,7 +621,7 @@ static qj_value keys(qj_state *r, const qj_node *n, qj_value in, const qj_value 
 static qj_value values(qj_state *r, const qj_node *n, qj_value in, const qj_value *args) {
   (void)n;
   (void)args;
-  return list_of(r, (qj_list){.items = in.dict->values, .count = in.dict->count}, QJ_VIEW);
+  return list_of(r, (qj_list){.items = in.dict->values, .count = in.dict->count}, QJ_VALUES);
 }
 
 static qj_value get(qj_state *r, const qj_node *n, qj_value in, const qj_value *args) {

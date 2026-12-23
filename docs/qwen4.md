@@ -51,6 +51,12 @@ The records prefix is `"".join(f"item {n} is {n*7}.\n" for n in range(255))`. Al
 
 Seven chat renders gave the same IDs as the oQ4 tokenizer. A separate comparison with Hugging Face tokenizers 0.23.3 used the export's `tokenizer.json` with added tokens enabled, and the same model without the added-token list for Quench's literal mode. Both modes matched on 42,278 cases in total plus all 33 added names in both modes.
 
+## Checking seven or eight tokens
+
+With drafts, one pass checks the pending token and up to seven drafted ones. On M5 and later, a pass over seven or eight tokens runs the projections, both hyper-connection projections and the shared expert's down projection on the GPU's matrix units ([`src/qwen4_tile.metal`](../src/qwen4_tile.metal)). It takes [less GPU time](experiments.md#december-22-2026-matrix-units-for-qwen4-from-seven-rows): 7 to 11% at eight tokens and 3 to 6% at seven.
+
+These kernels round differently from the ones that check fewer tokens, so at a near tie greedy text with drafts can differ from plain decoding. Set `QUENCH_QWEN4_VERIFY=rows` to give every token the bytes of plain decoding, or `=matrix` to use the matrix-unit kernels on an older chip.
+
 ## Checkpoint contract
 
 - **Chat.** The C tokenizer and renderer implement the publisher’s `tiktoken.model` and encoder, reasoning controls and XML tool calls. The checkpoint has no Jinja template. The [server](server-lanes.md#qwen4-behaviour-and-limits) uses thinking temperature 0.6 (publisher recommendation 1.0), top-p 0.95 and top-k 20. Thinking off uses 0.7, 0.8, 20 and presence penalty 1.5. The repetition guard can close looping reasoning. Strict EOS masking inside a thought remains a proposal.

@@ -44,7 +44,8 @@ enum {
   QD_CAP_DSPARK = 256u, QD_CAP_IMAGE = 512u, QD_CAP_AUDIO = 1024u,
   QD_CAP_VIDEO = 2048u, QD_CAP_TOOLS = 4096u,
   QD_CAP_REPETITION = 16384u, // applies qd_engine_sampling.repetition
-  QD_CAP_LOOP_DEPTH = 8192u // accepts --loop-depth (an ACE loop sidecar)
+  QD_CAP_LOOP_DEPTH = 8192u, // accepts --loop-depth (an ACE loop sidecar)
+  QD_CAP_INT8_PREFILL = 32768u // accepts --prefill int8 (src/int8_prefill.h)
 };
 
 // Tokenizer behaviours that differ by family (tokenizer.json path only).

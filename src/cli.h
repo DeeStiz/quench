@@ -20,8 +20,6 @@ double cli_now(void);
 int cli_find_model(const char *arg, char *dir, size_t size);
 // The total size of the files directly in dir.
 uint64_t cli_folder_bytes(const char *dir);
-// The path of a file that ships beside this program. 0, or -1.
-int cli_beside(const char *name, char *out, size_t size);
 // 1 when something listens on this port of 127.0.0.1.
 int cli_port_in_use(int port);
 

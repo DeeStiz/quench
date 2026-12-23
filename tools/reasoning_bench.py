@@ -1,4 +1,4 @@
-"""Score bounded Qwen4 tasks on an isolated, already loaded Quench server.
+"""Score bounded tasks on an isolated, already loaded Quench server.
 
 Record the full requests, replies and token usage locally. Never run generated
 code or tools. Tool responses are fixed fixtures, not a tool executor.
@@ -19,6 +19,9 @@ from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import eval_tasks  # noqa: E402
+
+# The top-k each family's server uses by default (src/provider_policy.c).
+TOP_K = {"qwen4": 20, "qwen35": 20, "gemma4": 64, "muse_glimmer": 64}
 
 CASES = {
     "patch": (
@@ -111,7 +114,7 @@ def http_send(base, timeout=240):
     return send
 
 
-def trial(base, model, name, seed, effort, temperature, limit, strict_format, send=None):
+def trial(base, model, name, seed, effort, temperature, limit, strict_format, send=None, top_k=20):
     """One original task. The request bytes are pinned by tests/reasoning_bench_test.py."""
     send = send or http_send(base)
     if name == "tool":
@@ -121,7 +124,7 @@ def trial(base, model, name, seed, effort, temperature, limit, strict_format, se
     else:
         prompt, expected = (CODE if name in CODE else CASES)[name]
     body = dict(model=model, messages=[dict(role="user", content=prompt)],
-                temperature=temperature, top_p=0.95, top_k=20, presence_penalty=0,
+                temperature=temperature, top_p=0.95, top_k=top_k, presence_penalty=0,
                 seed=seed, reasoning_effort=effort, max_tokens=limit)
     if strict_format:
         body["messages"].insert(0, dict(role="system", content=(
@@ -197,7 +200,7 @@ def usage_sums(turns):
                                   for u in usage))
 
 
-def run_task(task, send, model, seed, effort, temperature, limit, strict_format):
+def run_task(task, send, model, seed, effort, temperature, limit, strict_format, top_k=20):
     """Run one eval_tasks.Task through send(bytes) -> bytes and grade every turn."""
     limit = max(limit, task.min_limit)
     messages = [dict(role="system", content=STRICT)] if strict_format else []
@@ -210,7 +213,7 @@ def run_task(task, send, model, seed, effort, temperature, limit, strict_format)
             remaining = list(turn.calls)
             for _ in range(len(turn.calls) + 1):
                 body = dict(model=model, messages=messages, temperature=temperature, top_p=0.95,
-                            top_k=20, presence_penalty=0, seed=seed, reasoning_effort=effort,
+                            top_k=top_k, presence_penalty=0, seed=seed, reasoning_effort=effort,
                             max_tokens=limit)
                 if task.tools:
                     body["tools"] = task.tools
@@ -285,7 +288,7 @@ def run_task(task, send, model, seed, effort, temperature, limit, strict_format)
 def run_legacy(base, model, name, args, send):
     try:
         row = trial(base, model, name, args.seed, args.effort, args.temperature, args.limit,
-                    args.strict_format, send=send)
+                    args.strict_format, send=send, top_k=args.top_k)
     except (OSError, ValueError, KeyError, IndexError, TypeError) as e:
         row = dict(case=name, seed=args.seed, passed=False, seconds=0, turns=[],
                    reason=f"error: {type(e).__name__}: {e}", error=f"{type(e).__name__}: {e}")
@@ -376,11 +379,12 @@ def main(argv=None, send=None):
             # The CPU voice lanes report active alongside the one resident LLM.
             active, = [m for m in json.load(f)["data"]
                        if m["quench"]["active"] and m["quench"].get("lane", "llm") == "llm"]
-        if active["id"] != args.model or active["quench"]["architecture"] != "qwen4":
-            p.error("select the requested Qwen4 checkpoint before timing")
+        if active["id"] != args.model or active["quench"]["architecture"] not in TOP_K:
+            p.error(f"select the requested checkpoint before timing ({', '.join(TOP_K)})")
         send = http_send(base, args.timeout)
     else:
         active = dict(id=args.model, quench=dict(active=True, architecture="test"))
+    args.top_k = TOP_K.get(active["quench"]["architecture"], 20)
     legacy_only = args.suite in SUITES
     rows = []
     started = time.time()
@@ -388,7 +392,8 @@ def main(argv=None, send=None):
         for name in names:
             if legacy_only:  # the original behaviour: errors propagate
                 row = dict(trial(base, args.model, name, args.seed, args.effort,
-                                 args.temperature, args.limit, args.strict_format, send=send),
+                                 args.temperature, args.limit, args.strict_format, send=send,
+                                 top_k=args.top_k),
                            category="legacy", effort=args.effort,
                            fingerprint=legacy_fingerprint(name))
             else:
@@ -399,7 +404,7 @@ def main(argv=None, send=None):
                   row.get("reasoning"), row["reason"], flush=True)
         for task in tasks:
             row = run_task(task, send, args.model, args.seed, args.effort, args.temperature,
-                           args.limit, args.strict_format)
+                           args.limit, args.strict_format, top_k=args.top_k)
             rows.append(row)
             print(json.dumps(dict(active=active, **row)), file=out, flush=True)
             print(task.name, row["passed"], round(row["seconds"], 3), row["tokens"],
