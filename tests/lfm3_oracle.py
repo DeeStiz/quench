@@ -13,6 +13,7 @@ wherever the float32 margin is clear. vision runs one synthetic image through
 both towers from the same pixels, so it does not cover image resizing. The FP32
 runs use the CPU, the rest the GPU: run all three in an exclusive window.
 """
+from contextlib import nullcontext
 import json
 from pathlib import Path
 import subprocess
@@ -91,7 +92,7 @@ def distance(truth, x):
     return (np.exp(p) * (p - q)).sum(-1), np.abs(truth - x).max(-1)
 
 
-def compare(model, saved, cli, metallib, limit=None):
+def compare(model, saved, cli, metallib, limit=None, keep=None):
     truth = np.load(saved)
     cases = []
     while f"ids{len(cases)}" in truth:
@@ -99,7 +100,7 @@ def compare(model, saved, cli, metallib, limit=None):
         cases.append((ids, len(ids) - STEPS))
     assert cases, "the reference has no IDs: make lfm3-reference again"
     failed = False
-    with tempfile.TemporaryDirectory() as tmp:
+    with nullcontext(keep) if keep else tempfile.TemporaryDirectory() as tmp:
         lines = [{"open": {"model": model, "metallib": metallib, "capacity": 4096, "chunk": 1024}}]
         for i, (ids, n) in enumerate(cases):
             lines.append({"ids": ids[:n], "max_tokens": STEPS, "force": ids[n:],
