@@ -61,6 +61,7 @@ enum {
                                     // and user text (MLX exports)
   QD_TOK_GEMMA_PLAIN_REPLY = 512u, // Gemma 4 E2B and E4B templates: no empty
                                    // thought block before a reply
+  QD_TOK_QWEN35_THINKS = 1024u, // Qwen3.5 template that thinks unless told not to
 };
 
 // Dust ships a stock Qwen3.5 config. Only opt in by exact checkpoint

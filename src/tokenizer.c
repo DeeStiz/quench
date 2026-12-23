@@ -153,6 +153,8 @@ static uint32_t template_quirks(const char *directory, int format, const json_t 
         if (format == QT_FORMAT_QWEN35 &&
             strstr(tpl, "Reasoning effort is set to xhigh."))
           quirks |= QD_TOK_QWEN38_TEMPLATE;
+        else if (format == QT_FORMAT_QWEN35 && strstr(tpl, "enable_thinking is false"))
+          quirks |= QD_TOK_QWEN35_THINKS;
         else if (format == QT_FORMAT_NEMOTRON_H &&
                  strstr(tpl, "render_tool_as_user") &&
                  strstr(tpl, "truncate_history_thinking if truncate_history_thinking is defined else False"))

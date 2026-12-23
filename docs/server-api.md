@@ -45,7 +45,7 @@ channel. Use temperature zero for greedy output. Sampling defaults to temperatur
 
 [Sabi-Noema 1.5](sabi.md) uses this text route with a two-pass LoopRes adapter and separate state for each pass. See its guide for conversion and verification.
 
-Use a plain `qwen3_5` or `qwen3_5_text` checkpoint with the Qwen NFC ByteLevel tokenizer. A leading system message is optional. Include a user query and use strings or OpenAI text parts. Thinking defaults to off. Set `enable_thinking` to true for a reasoning prefix. The renderer discards prior reasoning through the last user turn. Compatible checkpoints also accept [inline images](server-lanes.md#image-input) in user messages. Plain checkpoints support function tools, XML tool calls and grouped tool results. Dust rejects tools. Audio, video and ACE loop sidecars are rejected. Sampling is supported. [Conversation reuse](#qwen35-conversation-reuse) keeps the live conversation and parks others in host memory. Text requests with BF16 KV enable [copied drafts](copy-drafts.md#hybrid-recurrent-adapters) (`copy_gram = 8`) by default; image prompts, NVFP4 KV, restricted heads and hidden taps decode plainly.
+Use a plain `qwen3_5` or `qwen3_5_text` checkpoint with the Qwen NFC ByteLevel tokenizer. A leading system message is optional. Include a user query and use strings or OpenAI text parts. Thinking starts as the checkpoint's `chat_template.jinja` has it: on for Qwen3.5 4B and Ornith-1.5, off for Qwen3.5 0.8B and for a checkpoint without that file. Set `enable_thinking` to change it. The renderer discards prior reasoning through the last user turn. Compatible checkpoints also accept [inline images](server-lanes.md#image-input) in user messages. Plain checkpoints support function tools, XML tool calls and grouped tool results. Dust rejects tools. Audio, video and ACE loop sidecars are rejected. Sampling is supported. [Conversation reuse](#qwen35-conversation-reuse) keeps the live conversation and parks others in host memory. Text requests with BF16 KV enable [copied drafts](copy-drafts.md#hybrid-recurrent-adapters) (`copy_gram = 8`) by default; image prompts, NVFP4 KV, restricted heads and hidden taps decode plainly.
 
 When the checkpoint uses the Qwen3.8 template, thinking defaults to `xhigh` and prior reasoning is preserved by default. Set `reasoning_effort` to `medium` for no extra reasoning instruction or `low` for a brief one. Set `enable_thinking` to false to turn thinking off.
 
@@ -203,7 +203,8 @@ A tool with `defer_loading: true` stays out of the prompt until a `tool_addition
 | Nemotron-H, Cascade 3 | On or off | `high`, `none` | `high` |
 | LFM3 | On or off | `high`, `none` | `high` |
 | Qwen3 | On or off | `high`, `none` | `high` |
-| Qwen3.5, Ornith-1.5 | On or off | `high`, `none` | `none` |
+| Qwen3.5 4B, Ornith-1.5 | On or off | `high`, `none` | `high` |
+| Qwen3.5 0.8B | On or off | `high`, `none` | `none` |
 | Gemma 4 | On or off | `high`, `none` | `none` |
 | DeepSeek-R1-0528-Qwen3 | Always on | | |
 | Llama 3, Dust | None | | |
@@ -213,7 +214,7 @@ A tool with `defer_loading: true` stays out of the prompt until a `tool_addition
 - For your own client, `quench.thinking` in `/v1/models` has the same four fields for every chat model, for example `{"kind": "switch", "efforts": ["high", "none"], "default": "high", "can_disable": true}`. `kind` is `levels`, `switch`, `always` or `never`. `efforts` lists what to send as `reasoning_effort` and is empty when there is nothing to choose, and `default` is then `null`. Show a switch as on and off, and send `high` and `none`.
 - `mandatory` is true for a model that can't stop thinking. `reasoning_effort: "none"` and `enable_thinking: false` then get a 400.
 - A model that always thinks and has nothing to set has an empty `supported_efforts` and no `default_effort`. A model that never thinks has no `reasoning` at all.
-- For Qwen3, DeepSeek and Llama the options come from the checkpoint's own chat template, so another release can differ from the table.
+- For Qwen3.5 the default, and for Qwen3, DeepSeek and Llama all the options, come from the checkpoint's own chat template, so another release can differ from the table.
 
 `reasoning_effort` takes `none` (or `off`), `minimal`, `low`, `medium`, `high`, `xhigh` and `max` with every model, because clients send one without knowing the model. An effort that the model doesn't list becomes the next higher one it has, or its highest. `max` and `xhigh` are the same. A model that never thinks accepts every effort and ignores it. `enable_thinking: true` without an effort uses the model's default, or `high` where the default is off.
 

@@ -8,6 +8,7 @@ Changes in each release, newest first. The archives and their checksums are on t
 - **Claude Code works with its tools.** Its requests got a 400, because `/v1/messages` refused system messages inside a conversation and `adaptive` thinking. It now takes both, follows `output_config.effort`, and leaves out tools marked `defer_loading` until they are needed. A tool result without content no longer fails. See [how to connect it](docs/server.md#claude-code).
 - **Codex.** The server answers `/v1/responses`, the only API that current versions of the Codex CLI speak, with streaming, function tools, reasoning and output schemas. With `model_catalog_url` set to `/v1/codex/models`, Codex also learns each model's context and efforts. See [the setup](docs/server.md#codex) and [what is supported](docs/server-api.md#responses-api).
 - **Each model's real thinking options.** The model lists say whether a model thinks, whether that can be turned off, which efforts it has and which is the default. OpenCode showed low, medium and high for every model, even those that don't think, and now shows the real ones. `reasoning_effort: "none"` on DeepSeek-R1-0528-Qwen3, which always thinks, now gets a 400 instead of being ignored. See [thinking options](docs/server-api.md#thinking-options).
+- **Qwen3.5 4B and Ornith-1.5 think by default**, as their own templates do. Send `reasoning_effort: "none"` for the quick replies they gave before.
 
 ## 0.2.0
 

@@ -25,6 +25,8 @@ KINDS = {"levels": "Levels", "switch": "On or off", "always": "Always on", "neve
 SPLITS = "{% if false %}{{ ''.split('</think>') }}{% endif %}"  # as a template that drops earlier thoughts
 CLOSES = "{% if enable_thinking is defined and enable_thinking is false %}<think>\n\n</think>\n\n{% endif %}"
 REFUSES = "{% if enable_thinking is false %}{{ raise_exception('no') }}{% endif %}<think>\n"
+QWEN35_ON = "{% if enable_thinking is defined and enable_thinking is false %}"
+QWEN35_OFF = "{% if enable_thinking is defined and enable_thinking is true %}"
 QWEN38 = "Reasoning effort is set to xhigh."
 CASCADE3 = "render_tool_as_user truncate_history_thinking if truncate_history_thinking is defined else False"
 # (the row in the docs, the fixture, its template if not the fixture's own, the folder if its name counts)
@@ -39,7 +41,9 @@ CASES = [
     ("LFM3", "lfm3", None, None),
     ("Qwen3", "qwen3", TEMPLATE + CLOSES, None),
     ("Qwen3", "qwen3, prompts open <think>", None, None),
-    ("Qwen3.5, Ornith-1.5", "qwen3_5", None, None),
+    ("Qwen3.5 4B, Ornith-1.5", "qwen3_5", QWEN35_ON, None),
+    ("Qwen3.5 0.8B", "qwen3_5", QWEN35_OFF, None),
+    ("Qwen3.5 0.8B", "qwen3_5", None, None),  # a checkpoint without a template
     ("Gemma 4", "gemma4", None, None),
     ("Gemma 4", "gemma4, E2B and E4B", None, None),
     ("Always thinks", "mistral5", None, None),  # tekken.json without settings

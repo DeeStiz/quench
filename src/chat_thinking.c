@@ -31,6 +31,8 @@ static const struct {
     {QD_ARCH_QWEN35, QD_TOK_QWEN38_TEMPLATE, 0,
      {OFF | LOW | MEDIUM | XHIGH, QC_EFFORT_XHIGH, NULL}},
     {QD_ARCH_QWEN35, QD_TOK_DUST, 0, {0, QC_EFFORT_OFF, NULL}},
+    // The releases of Qwen3.5 differ in what their templates do when not told.
+    {QD_ARCH_QWEN35, QD_TOK_QWEN35_THINKS, 0, {OFF | ON, QC_EFFORT_HIGH, NULL}},
     {QD_ARCH_QWEN35, 0, 0, {OFF | ON, QC_EFFORT_OFF, NULL}},
     {QD_ARCH_GEMMA4, 0, 0, {OFF | ON, QC_EFFORT_OFF, NULL}},
     {QD_ARCH_MISTRAL5, 0, 1, {LOW | HIGH | XHIGH, QC_EFFORT_HIGH, "max"}},
