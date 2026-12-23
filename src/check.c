@@ -23,7 +23,7 @@
 #define GiB (1024.0 * 1024.0 * 1024.0)
 
 static int usage(FILE *out, int status) {
-  fputs("usage: quench check MODEL [--capacity N] [--chunk N] [--kv-cache bf16|nvfp4]\n"
+  fputs("usage: quench check MODEL [--capacity N|max] [--chunk N] [--kv-cache bf16|nvfp4]\n"
         "                    [--prefill auto|bf16|int8] [--mtp N] [--dflash DIR]\n"
         "                    [--no-dspark] [--plain] [--prompt N [--tokens N]]\n"
         "                    [--expert-bits B] [--rest-bits B] [--no-vision] [--no-mtp]\n"
@@ -291,7 +291,7 @@ static void print_json(const char *dir, const qd_memory_plan *p, qd_fit fit,
   const qd_model_family *f = qd_family(p->arch);
   json_t *out = json_pack(
       "{s:b,s:s,s:s,s:I,s:I,s:s,s:s,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,"
-      "s:s,s:s,s:s,s:s,s:I,s:I,s:I,s:I,s:{s:I,s:I,s:I,s:I,s:b,s:b,s:s}}",
+      "s:s,s:s,s:s,s:s,s:I,s:I,s:I,s:I,s:I,s:I,s:{s:I,s:I,s:I,s:I,s:b,s:b,s:s}}",
       "supported", 1, "model", dir, "family", f ? f->name : "", "capacity",
       (json_int_t)p->capacity, "chunk", (json_int_t)p->chunk, "kv", p->kv_nvfp4 ? "nvfp4" : "bf16",
       "drafts", p->drafts, "weights", (json_int_t)p->weights, "weight_copies",
@@ -304,7 +304,8 @@ static void print_json(const char *dir, const qd_memory_plan *p, qd_fit fit,
       (json_int_t)p->disk_bytes, "fit", qd_fit_name(fit), "gpu",
       qd_gpu_status_name(gpu->status), "gpu_generation", gpu->generation, "gpu_summary",
       gpu->summary, "max_capacity_fits", (json_int_t)fits, "max_capacity_tight",
-      (json_int_t)tight, "prompt", (json_int_t)o->prompt, "tokens",
+      (json_int_t)tight, "engine_max_capacity", (json_int_t)p->max_capacity, "model_max_context",
+      (json_int_t)p->model_positions, "prompt", (json_int_t)o->prompt, "tokens",
       (json_int_t)(o->prompt ? o->tokens ? o->tokens : 1 : 0), "hardware", "memory",
       (json_int_t)hw->memory, "working_set", (json_int_t)qd_hardware_gpu_limit(hw), "max_buffer",
       (json_int_t)hw->max_buffer, "apple_family", (json_int_t)hw->apple_family, "measured",
@@ -450,6 +451,7 @@ int quench_check_main(int argc, char **argv) {
   int json = 0;
   double memory_gib = 0;
   uint32_t family = 0, depth;
+  int most = 0; // --capacity max
   qd_prefill prefill;
   for (int i = 3; i < argc; ++i) {
     const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
@@ -465,8 +467,10 @@ int quench_check_main(int argc, char **argv) {
       o.requant.no_mtp = 1;
     else if (!v)
       return usage(stderr, 2);
+    else if (!strcmp(a, "--capacity") && !strcmp(v, "max"))
+      most = 1, o.capacity = 0, ++i;
     else if (!strcmp(a, "--capacity") && !parse_uint(v, UINT32_MAX, &o.capacity))
-      ++i;
+      most = 0, ++i;
     else if (!strcmp(a, "--chunk") && !parse_uint(v, 2048, &o.chunk))
       ++i;
     else if (!strcmp(a, "--prompt") && !parse_uint(v, UINT32_MAX, &o.prompt))
@@ -526,8 +530,24 @@ int quench_check_main(int argc, char **argv) {
     return 3;
   }
   qd_memory_plan p;
+  if (most) {
+    // What the server's --capacity max opens. When nothing fits, the default is
+    // planned, which says so.
+    qd_plan_options any = o;
+    any.prompt = any.tokens = 0;
+    o.capacity = qd_plan_max_capacity(c, &any, &hw, QD_FIT_YES);
+    if (o.capacity < 64)
+      o.capacity = qd_plan_max_capacity(c, &any, &hw, QD_FIT_TIGHT);
+  }
   if (qd_plan_eval(c, &o, &p, error, sizeof error)) {
     fprintf(stderr, "%s\n", error);
+    if (o.capacity > qd_plan_position_limit(c, NULL)) {
+      o.capacity = o.prompt = o.tokens = 0;
+      uint32_t fits = qd_plan_max_capacity(c, &o, &hw, QD_FIT_TIGHT);
+      if (fits)
+        fprintf(stderr, "Up to %u positions fit this Mac. --capacity max plans the most with "
+                        "room to spare.\n", fits);
+    }
     qd_plan_close(c);
     return 2;
   }
@@ -601,6 +621,11 @@ int quench_check_main(int argc, char **argv) {
       printf("  Longest context with room to spare: %u positions\n", fits);
     if (tight > fits)
       printf("  Longest context that fits at all: %u positions\n", tight);
+    if (p.model_positions)
+      printf("  The model's own maximum: %u positions%s\n", p.model_positions,
+             p.model_positions > p.max_capacity ? "" : ", which Quench can run");
+    if (p.model_positions > p.max_capacity)
+      printf("  Quench runs this model at up to %u positions.\n", p.max_capacity);
     if (!tight)
       printf("  No context length fits with these settings%s.\n",
              p.kv_nvfp4 || !(qd_capabilities(p.arch) & QD_CAP_NVFP4)

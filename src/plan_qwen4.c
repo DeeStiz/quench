@@ -164,9 +164,9 @@ static uint64_t attention_layer(uint64_t c, uint64_t unit, uint64_t *largest) {
   uint64_t kv = qd_pg(2 * c * unit);
   *largest = qd_max64(*largest, kv);
   uint64_t bytes = 2 * kv + qd_pg(256 * c) + qd_pg(4 * c);
-  if (c / 4 > 512) { // sparse attention's block bank
+  if (c / 4 > 512) { // sparse attention's BF16 block bank (fused pool_normalize_bank)
     uint64_t w = qd_round_up((c + 3) / 4, 32);
-    bytes += 2 * qd_pg(256 * w) + qd_pg(4 * w);
+    bytes += qd_pg(256 * w);
   }
   return bytes;
 }

@@ -28,6 +28,20 @@ typedef struct {
   int no_tune;            // --no-autotune or --optimize memory
 } qs_model;
 
+// --capacity max, before qs_resolve_capacity turns it into a number, and the
+// smallest capacity the server opens.
+#define QS_CAPACITY_MAX UINT32_MAX
+#define QS_CAPACITY_MIN 64u
+
+// Checks m->capacity as the user gave it: a number, or QS_CAPACITY_MAX for the
+// longest context that fits with room to spare (or, when none does, that fits
+// at all). 0 with the positions in *capacity. -1 with a message naming the
+// model's maximum and what fits this Mac; *capacity is then the most the engine
+// allows for a number past it, or 0 when max has no answer. A number that is
+// allowed but does not fit is left to qs_decide.
+int qs_resolve_capacity(const qs_model *m, const qd_hardware *hw, uint32_t *capacity,
+                        char *error, size_t size);
+
 // A model's plan at the capacity the server opens it with.
 typedef struct {
   int planned;            // 0: no plan (note says why); the server acts as before

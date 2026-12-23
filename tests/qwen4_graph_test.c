@@ -313,6 +313,18 @@ static void open_capacity(const spec *s, uint32_t capacity, int fast, int quant)
   qd_model_own_state(model, 1);
   if (qd_prepare(model))
     die("qd_prepare");
+  for (uint32_t i = 0; i < s->layers; ++i) {
+    if (s->kinds[i] != QD_ATTENTION)
+      continue;
+    uint32_t unused = 0;
+    snprintf(name, sizeof name, "state.layers.%u.pooled", i);
+    if (!qd_binding(model, name, &unused))
+      die("own_state allocated dead pooled buffer");
+    snprintf(name, sizeof name, "state.layers.%u.block_positions", i);
+    if (!qd_binding(model, name, &unused))
+      die("own_state allocated dead block_positions buffer");
+    break;
+  }
 }
 
 static void close_model(void) {

@@ -461,7 +461,11 @@ class Check(unittest.TestCase):
         write_model(self.root / "gem", GEMMA, TENSORS)
         gem = str(self.root / "gem")
         _, r = self.check(gem, "--capacity", "40960", code=2)
-        self.assertIn("32768", r.stderr)
+        self.assertIn("the model's maximum of 32768 positions", r.stderr)
+        self.assertIn("positions fit this Mac", r.stderr)
+        most, _ = self.check(gem, "--capacity", "max", "--memory-gib", "64", code=0)
+        self.assertEqual((most["capacity"], most["engine_max_capacity"], most["model_max_context"]),
+                         (32768, 32768, 32768))
         # The family default stops at the model's positions instead.
         plan, _ = self.check(gem, "--memory-gib", "64", code=0)
         self.assertEqual(plan["capacity"], 32768)
@@ -1193,7 +1197,7 @@ class Check(unittest.TestCase):
         linear = 2 * pg(3 * 8192 * 2) + 2 * pg(32 * 128 * 128 * 4)  # conv and recurrent, two banks
         width = (8192 + 3) // 4  # index blocks, already a multiple of 32
         attention = (2 * pg(2 * 8192 * 512) + pg(256 * 8192) + pg(4 * 8192)
-                     + 2 * pg(256 * width) + pg(4 * width))
+                     + pg(256 * width))
         base = plans["q40"]
         self.assertEqual(base["kv_bytes"], 10 * attention)
         for name, linears, attentions in (("q48", 36, 12), ("q8", 6, 2), ("q40al", 20, 20),

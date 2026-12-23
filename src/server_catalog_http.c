@@ -86,6 +86,8 @@ static json_t *describe_model(server *s, const model_slot *m, const qs_model_pla
   json_t *memory = plan ? qs_memory_json(plan, &s->hardware) : NULL;
   if (memory)
     json_object_set_new(meta, "memory", memory);
+  if (plan && plan->planned && plan->plan.model_positions)
+    json_object_set_new(meta, "model_max_context", json_integer(plan->plan.model_positions));
   if (flags & QD_CAP_CHAT)
     json_object_set_new(meta, "thinking", qc_thinking_quench(&m->thinking));
   return json_pack("{s:s,s:s,s:i,s:s,s:i,s:i,s:o*,s:o}", "id", m->name,

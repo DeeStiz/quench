@@ -14,7 +14,7 @@ build/quench check ~/models/some-new-model --json
 - **This Mac**: memory, Metal's recommended GPU working set and the Apple GPU family. The family is probed past the SDK's newest named value, so a newer chip reports its own number.
 - **GPU support**, from the same function the stage device uses to accept or refuse a GPU (`qd_hardware_support` in [`src/hardware_common.c`](../src/hardware_common.c)). Family 10 (M5) is "supported". Families 7 to 9 (M1 to M4) and 11 and up (M6 and later) are "expected to work, unverified": every capability is documented and the engine has not run there. Below family 7, on an older macOS than 26.2 or without an Apple silicon GPU, the GPU is "not supported", the line names the missing capability, and the memory plan is shown for reference. [Hardware support](hardware.md) has the table and the reasons.
 - **The planned Metal allocation**: weights (and the part copied), drafts, fixed state, KV cache and graph scratch.
-- **The verdict** and the longest context that fits.
+- **The verdict**, the longest context that fits and the model's own maximum.
 
 For a model that no family claims, `check` names a supported family with the same name apart from the version: "a newer version of Qwen4" for `qwen5_moe`, or "an older relative of Gemma 4" for `gemma3`. It also names a shared chat format, as for `fish_omni`, and says whether the weights alone would fit.
 
@@ -30,7 +30,7 @@ Options mirror the server's: `--capacity`, `--chunk`, `--kv-cache bf16|nvfp4`, `
 - `--expert-bits B`, `--rest-bits B`, `--no-vision` and `--no-mtp` plan a requantised [Mistral 5 NemoChonk](nemochonk.md) without converting it.
 - Without `--kv-cache`, KV is BF16 unless `QUENCH_KV_CACHE=nvfp4` is set for Qwen4, as in the server.
 - Qwen4 with NVFP4 KV defaults to the server's rule (`qd_plan_default_capacity`, which the server calls too): 131,072 positions where `tune_context` allows (this Mac), else 65,536. It needs GPU family 10 or newer, where that default was measured, so `--memory-gib` without `--gpu-family 10` plans 65,536, as does family 9 or older. `check` has no `--no-autotune` or `--optimize memory`, which keep 65,536 in the server.
-- A default capacity above the model's position limit is lowered to the limit. An explicit one past it is an error.
+- A default capacity above the model's position limit is lowered to the limit. An explicit one past it is an error that names the model's own maximum and what fits. `--capacity max` plans the longest context that fits with room to spare. JSON output has `engine_max_capacity` and `model_max_context`.
 - NVFP4 on a family without it is refused, as the server refuses it.
 - `--prefill auto|bf16|int8` plans the scratch of [8-bit prompt projections](int8-prefill.md) when that GPU would run them.
 

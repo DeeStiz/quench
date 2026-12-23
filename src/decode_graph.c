@@ -82,6 +82,7 @@ static const qd_signature signatures[] = {
     {"ple_norm", 3, BIT(2), 0},
     {"ple_save_conv", 2, BIT(1), 0},
     {"pool_index", 4, BIT(2) | BIT(3), 0},
+    {"pool_normalize_bank", 4, BIT(3), 0},
     {"residual_write", 4, BIT(3), 0},
     {"route_rows", 3, BIT(1) | BIT(2), 0},
     {"vocab_argmax", 3, BIT(2), 0},

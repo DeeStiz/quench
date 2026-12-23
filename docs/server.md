@@ -43,7 +43,7 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 | `--strict-model` | off | Reject unregistered chat model names before switching or rendering |
 | `--cache-tokenizers` | off | Retain a tokenizer per successfully loaded model until shutdown |
 | `--api-key KEY`, `--api-key-file PATH` | none | Require `Authorization: Bearer KEY` |
-| `--capacity [NAME=]N` | [Automatic per model](tuning.md#context-capacity) | Context positions, prompt plus output, up to 131,200 |
+| `--capacity [NAME=]N\|max` | [Automatic per model](tuning.md#context-capacity) | Context positions, prompt plus output, up to 131,200 or the model's own maximum if that is lower. `max` takes the [most that fits](#memory-planning) |
 | `--dflash DIR` | off | Use a matching DFlash2 assistant for the primary Qwen4, [Muse Glimmer](muse-glimmer.md#native-dflash-2) or [LFM3](lfm3.md) model |
 | `--alt-dflash NAME=DIR` | off | Configure a drafter for one registered Qwen4, Muse Glimmer or LFM3 alternate, by its exact model ID. Order is independent of `--alt-model`. |
 | `--dflash-max-rows [NAME=]N` | 8 for Qwen4, 16 for Muse Glimmer and LFM3 | Limit DFlash2 target verification to 3–8 rows for Qwen4 or 2–16 for Muse Glimmer and LFM3, including the pending token. Omit the name for the primary. Named limits affect only the selected DFlash2 registration. The limit for copied drafts stays separate. Muse Glimmer matches plain decoding exactly only [up to five rows](muse-glimmer.md#native-dflash-2), and Qwen4 on M5 and later [up to six](qwen4.md#checking-seven-or-eight-tokens). The cap controls verification work independently of reasoning effort. |
@@ -104,14 +104,16 @@ The server plans each LLM with the [memory planner](memory-planning.md) behind `
 - **Startup.** Before anything is opened the log gets one line for the primary:
 
   ```
-  memory plan for Qwen4-35B-A3B-abliterated-oQ4-mtp: 24.72 GiB of a 37.44 GiB GPU working set (weights 19.62, drafts 0.50, state 0.35, KV 2.97, scratch 1.28) at 131072 positions, chunk 2048, KV bf16, drafts dflash2: fits; up to 131072 positions fit
+  memory plan for Qwen4-35B-A3B-abliterated-oQ4-mtp: 24.72 GiB of a 37.44 GiB GPU working set (weights 19.62, drafts 0.50, state 0.35, KV 2.97, scratch 1.28) at 131072 positions, chunk 2048, KV bf16, drafts dflash2: fits; up to 131072 positions fit; the model's own maximum is 1048576
   ```
 
 - **An explicit `--capacity` that does not fit stops the start.** The message gives the shortfall and the longest context that fits. Exit status is 1.
+- **`--capacity max` takes the longest context that fits with room to spare**, an eighth of the working set, or the longest that fits at all when there is no such room. The log says what it chose. It plans the model alone, so with image or video lanes a smaller number leaves them space. The start stops when nothing fits or the model cannot be planned.
+- **A `--capacity` past the model's limit stops the start.** The message names the model's own maximum, the most Quench runs it at and the longest context that fits this Mac. Exit status is 2. When the value was given for every model, an alternate that allows less opens at its limit with a warning. An alternate that `max` cannot plan keeps its default.
 - **The default capacity never changes.** It is 65,536, or 131,072 for [eligible Qwen4 with NVFP4 KV](tuning.md#context-capacity). When the plan says it does not fit, the server warns, names the capacity that would, and starts as before.
 - **A switch is refused before anything is closed.** The plan is compared with the GPU working set less what the image and video lanes hold after the lane coordinator's own evictions. When it does not fit, the request gets HTTP 503 with `"code": "insufficient_memory"` and the shortfall in the message. The active model keeps serving. Reloading the model that was already active is not checked.
 - **`--allow-overcommit`** turns both refusals into warnings. Metal's working set is a recommendation, and the Qwen4 plan runs up to 2.4% high at long contexts, so a refusal near the limit may be loadable.
-- **A model without a plan loads as before**: an unknown family, a checkpoint the adapter's own check refuses, a capacity past the positions the planner allows, or a Mac whose memory cannot be read. The startup line then reads `memory plan for NAME: none (reason)`.
+- **A model without a plan loads as before**: an unknown family, a checkpoint the adapter's own check refuses, a default capacity past the model's own maximum, or a Mac whose memory cannot be read. The startup line then reads `memory plan for NAME: none (reason)`.
 
 Each LLM in `/v1/models` has `quench.memory` once it has been planned:
 
@@ -120,7 +122,7 @@ Each LLM in `/v1/models` has `quench.memory` once it has been planned:
            "max_capacity_fits": 131072, "max_capacity_tight": 131072}
 ```
 
-`verdict` is `fits`, `tight` or `does not fit` against the working set alone, as in `quench check`. The primary is planned at startup and the alternates on a background thread right after, so the endpoint only reads cached values. An entry without a plan has no `memory` object.
+`verdict` is `fits`, `tight` or `does not fit` against the working set alone, as in `quench check`. The primary is planned at startup and the alternates on a background thread right after, so the endpoint only reads cached values. An entry without a plan has no `memory` object. `quench.model_max_context` beside it is the model's own maximum (`max_position_embeddings`), which can be more than Quench runs or this Mac holds.
 
 The lane coordinator admits and evicts LLM slots using the cached planner total (`qs_lane_bytes` in `src/server_plan.c`) once planned, falling back to `1.25 × safetensors + 0.5 GiB` only for unplanned models or before the background alternate plan completes. This avoids counting disk-backed tables (such as Qwen4's 12 GiB PLE tables) as GPU RAM.
 
