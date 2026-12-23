@@ -163,6 +163,23 @@ static int build_flat_list(NSArray<StageOp *> *list, StageFlatList *out) {
       };
     }
   }
+  // Once per saved variant, off the replay path. Never dump parameters
+  // (they can contain token IDs) or buffer contents.
+  const char *trace = getenv("QUENCH_GRAPH_SHAPES");
+  if (trace && !strcmp(trace, "1")) {
+    @autoreleasepool {
+      NSCountedSet<NSString *> *shapes = [NSCountedSet new];
+      for (StageOp *op in list) {
+        MTLSize g = op.groups;
+        [shapes addObject:[NSString stringWithFormat:@"%@ %lu %lu %lu %lu", op.kernel,
+                           (unsigned long)g.width, (unsigned long)g.height,
+                           (unsigned long)g.depth, (unsigned long)op.width]];
+      }
+      for (NSString *shape in [shapes.allObjects sortedArrayUsingSelector:@selector(compare:)])
+        fprintf(stderr, "quench-shape %s %lu\n", shape.UTF8String,
+                (unsigned long)[shapes countForObject:shape]);
+    }
+  }
   out->ops = flat;
   out->count = n;
   return 0;

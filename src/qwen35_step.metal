@@ -40,11 +40,21 @@ kernel void q35_step_norm(device const B *x, device const B *w,
     squares[g.y * (H / STEP_SPAN) + g.x] = q;
 }
 
+// One SIMD group per row. Only the terminal projection can destroy squares.
+kernel void q35_step_inverse(device float *squares, STEP_P,
+                             uint3 g [[threadgroup_position_in_grid]], STEP_LANE) {
+  float inv = step_inverse(squares, g.y, p[0], as_type<float>(p[1]), lane);
+  simdgroup_barrier(mem_flags::mem_device);
+  if (!lane)
+    squares[g.y * (p[0] / STEP_SPAN)] = inv;
+}
+
 // ---- Projection of a normalized row -------------------------------------------
 // y[r, n] = bf16(inverse RMS * scaled[r, :] . W[n, :]).
-// p: K, N, rows, group, eps_bits. COLS columns per SIMD group; N is any count.
+// p: K, N, rows, group, eps_bits.
+// COLS columns per SIMD group; N is any count.
 // Grid (N / (COLS * SIMD groups), 1, 1), rounded up.
-template <uint BITS, uint ROWS, uint COLS, typename T>
+template <uint BITS, uint ROWS, uint COLS, bool SHARED, typename T>
 static inline void step_project(device const B *x, device const float *squares,
                                 device const uint *w, device const T *scales,
                                 device const T *biases, device B *y,
@@ -61,8 +71,9 @@ static inline void step_project(device const B *x, device const float *squares,
   step_dots<BITS, ROWS, COLS>(x, c, K, p[3], rows, lane, sum);
 #pragma clang loop unroll(full)
   for (uint r = 0; r < ROWS; ++r) {
-    float inv = step_inverse(squares, min(r, rows - 1u), K,
-                             as_type<float>(p[4]), lane);
+    uint row = min(r, rows - 1u);
+    float inv = SHARED ? squares[row * (K / STEP_SPAN)]
+                             : step_inverse(squares, row, K, as_type<float>(p[4]), lane);
 #pragma clang loop unroll(full)
     for (uint n = 0; n < COLS; ++n) {
       float v = simd_sum(sum[r][n]) * inv;
@@ -177,12 +188,12 @@ static inline void step_conv(device const B *x, device const float *squares,
 
 #define STEP_WEIGHTS(T)                                                        \
   device const uint *w, device const T *scales, device const T *biases
-#define STEP_PROJECT(NAME, BITS, T, ROWS, COLS)                                \
-  kernel void q35_step_project_##NAME(                                         \
+#define STEP_PROJECT(KIND, NAME, BITS, T, ROWS, COLS, SHARED)                                \
+  kernel void q35_step_##KIND##_##NAME(                                         \
       device const B *x, device const float *squares, STEP_WEIGHTS(T),         \
       device B *y, STEP_P, uint g [[threadgroup_position_in_grid]], STEP_SG,   \
       uint sgs [[simdgroups_per_threadgroup]], STEP_LANE) {                    \
-    step_project<BITS, ROWS, COLS>(x, squares, w, scales, biases, y, p,        \
+    step_project<BITS, ROWS, COLS, SHARED>(x, squares, w, scales, biases, y, p,        \
                                    g * sgs + sg, lane);                        \
   }
 #define STEP_GLU(NAME, BITS, T, ROWS, OUT)                                     \
@@ -217,15 +228,20 @@ static inline void step_conv(device const B *x, device const float *squares,
 // T: the type of the scales and biases. No model with F16 ones has a
 // convolution.
 #define STEP_FORMAT(NAME, BITS, T)                                             \
-  STEP_PROJECT(NAME, BITS, T, 1, 2)                                            \
+  STEP_PROJECT(project, NAME, BITS, T, 1, 2, false)                                            \
   STEP_GLU(NAME, BITS, T, 1, 1)                                                \
   STEP_RESIDUAL(NAME, BITS, T, 1, 2)                                           \
-  STEP_PROJECT(NAME##_rows, BITS, T, STEP_ROWS, 4)                             \
+  STEP_PROJECT(project, NAME##_rows, BITS, T, STEP_ROWS, 4, false)                             \
   STEP_GLU(NAME##_rows, BITS, T, STEP_ROWS, 2)                                 \
   STEP_RESIDUAL(NAME##_rows, BITS, T, STEP_ROWS, 4)
 #define STEP_CONVS(NAME, BITS)                                                 \
   STEP_CONV(NAME, BITS, 1, 2)                                                  \
   STEP_CONV(NAME##_rows, BITS, STEP_ROWS, 4)
+// Dedicated entry points keep inverse handling out of the ordinary products.
+STEP_PROJECT(head, q4, 4, B, 1, 2, true)
+STEP_PROJECT(head, q4_rows, 4, B, STEP_ROWS, 4, true)
+STEP_PROJECT(head, q4_f16, 4, half, 1, 2, true)
+STEP_PROJECT(head, q4_f16_rows, 4, half, STEP_ROWS, 4, true)
 STEP_FORMAT(q4, 4, B)
 STEP_FORMAT(q5, 5, B)
 STEP_FORMAT(q6, 6, B)

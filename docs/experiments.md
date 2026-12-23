@@ -1458,3 +1458,91 @@ The binders now pin a file's buffers before they read into them (`stage_pin_buff
 | Gemma 4 26B | 12.2 GiB | 3.70, 4.01 s | **1.58, 1.74 s** | 1.80, 1.80 s | 10.1, 10.0 GiB | 0.2, 0.2 GiB | 0.4, 0.3 GiB |
 
 Metal's residency set was faster than `mlock` each time, and the engine needs it anyway. ACE-Music's loaders read one tensor at a time and don't pin first.
+
+## December 23, 2026: shared projection and cache experiments
+
+The [four-round medians](../benchmarks/shared-2026-12-23.csv) compare against
+[191f3e2](https://github.com/DeeStiz/quench/commit/191f3e2a6427c66c279f6147aad57b8e4195f4b8)
+on the 48 GiB M5 Max, macOS 27.3, Xcode 27.3. Each launch uses a fresh native
+generator, one greedy request, BF16 KV and prompt arithmetic, 1,024-row chunks,
+and 8-gram copies except the 1-gram stress test called mixed. Code asks for a
+table parser, copy repeats the input, and long extends the code input to 8,192
+IDs with repeated records. The four orders are forward, reverse, shuffled and
+reverse shuffled. Compare **within** a trial. Each trial starts from the original
+binary and library. Candidate code changes between trials.
+
+- **trials**, 128 output IDs. Sweep projection threadgroup width, terminal
+  inverse RMS reuse, copy feedback and, on Llama, the 27.3 linear layout.
+  Qwen3 writing proposed no copies and copying accepted all 105, so these
+  two tasks did not exercise the new backoff decision.
+- **fusion**, 128 IDs. Add one dispatch that rotates keys and writes both KV
+  caches, including on partial verification blocks. On Qwen3, decode went from
+  460.6 to 465.4 IDs/s with fusion alone and 468.8 with shared inverse RMS
+  too. Copy went from 1,394.6 to 1,398.0 and 1,422.6. On Llama the same three
+  code rates were 496.1, 496.7 and 501.5. Wider groups did not win consistently.
+- **confirm**, 256 IDs. Check automatic selection and add Gemma 4 E2B as a
+  control. Backing off after two blocks with fewer than two hits cut Llama's
+  mixed proposals from 342 to 289 but also cut accepted copies from 29 to 18.
+  Decode fell from 437.0 to 431.7 IDs/s. Keep it experimental.
+  The 27.3 layout computes 32 query rows per SIMD group using FP32 online
+  softmax. All four synthetic outputs matched byte for byte including tails
+  and cached prefixes. On the long Llama task it took 802 ms to first ID
+  versus 517 ms for the same pair with ordinary attention. Leave it opt-in.
+- **isolate**, 256 IDs, Gemma first. Gemma had slowed down on all four code
+  pairs during confirm even though it did not select fusion. Compile the
+  inverse-consuming 4-bit head separately so ordinary projections have no
+  runtime test. Use this final trial to assess the shipping paths. Thermal
+  state and variability limit conclusions, particularly on the control.
+
+The numeric variant digits are SIMD groups per projection threadgroup,
+shared inverse RMS, two-hit copy feedback, 27.3 attention and fused KV,
+in that order. A missing final digit means no fusion. `auto` uses the
+engine defaults and `backoff` changes just the copy feedback. Rates are
+decode IDs/s, first is seconds to first ID inside the engine, total is the
+median of first plus decode per launch. Setup, HTTP and tokenization are
+outside those clocks. Wins count smaller totals than base in the same round.
+The CSV also reports the slowest and fastest decode rates, peak thermal
+state and swapout deltas. No wired GPU measurement was available.
+
+In isolate, measure first-ID time plus decode wall time within each pair.
+The median relative reduction across 16 pairs was 2.26% on Llama (13 wins),
+0.90% on Qwen3 (9 wins) and −0.30% on the Gemma control (7 wins).
+Llama's code, mixed and long decode medians rose 3.69%, 3.37% and 2.99%.
+The Qwen3 mixed median rose 2.04%, but its other decode medians fell
+0.44–0.77%. The Qwen3 result is tentative. Do not extrapolate to other
+prompts or Macs. All final runs were warm (thermal state 1). The earlier
+nominal-temperature confirm pairs used the older projection shader.
+There were no swapouts within measured launches. Across all 584 launches
+the complete generated sequences matched their reference in each trial.
+The final synthetic tests compared every BF16 output of a 514-column Q4
+head for 1, 3 and 8 rows, with and without shared RMS at 2, 4 and 8 SIMD
+groups. This checks those shapes and greedy fixtures only.
+
+### Reproduce the shared trials
+
+Build `build/quench-generate` and `build/stages.metallib` at the reference
+revision and copy them into the trial worktree as `build/base-generate`
+and `build/base.metallib`. Build `build/chat_cli build/quench-generate
+build/stage_device.dylib build/stages.metallib build/metal273/stages.metallib`
+with the 27.3 SDK. Set `QUENCH_TRIAL=isolate` for both preparation and
+execution. Run `python3.15 tools/shared_trials.py --prepare` before
+reserving the GPU. With consumers paused and requests drained, use
+`quench-build benchmark --consumers-paused -- sh tests/qwen35_gpu_guard.sh python3.15 tools/shared_trials.py build/isolate.jsonl`.
+Verify service health on return. Use `python3.15 tools/shared_results.py
+--summary build/isolate.jsonl` or omit `--summary` for individual runs.
+The raw export includes the hashes of checkpoint metadata, input and output,
+Metal allocation and process footprint. The earlier sweeps use an unset
+`QUENCH_TRIAL`, `fusion` or `confirm` and can be repeated on the current code.
+They will include the subsequent shader fixes.
+
+`QUENCH_GRAPH_SHAPES=1` records the kernel, group grid, threadgroup width
+and count when saving a graph. It omits parameters and buffers. Counts describe
+one saved variant, not its replay frequency. Use a separate run for tracing.
+Set `QUENCH_PROJECT_SIMDS` to 2, 4 or 8 before launch to compare shared step
+projections. `QUENCH_HEAD_RMS=1` enables reuse at eligible 4-bit step heads,
+`QUENCH_FUSE_KV=1` combines non-latent decoder cache writes and key rotation,
+and 0 disables each. Only the two measured 4-bit dense shapes select the pair
+automatically on M5 Max running 27.3. `QUENCH_COPY_COST=2` changes the miss
+threshold for seven proposed copies. Use `--metallib build/metal273/stages.metallib`
+only on macOS 27.3 or later. None of these controls converts weights or changes
+the stored precision.

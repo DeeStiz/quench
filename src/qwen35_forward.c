@@ -290,7 +290,7 @@ static int step_build(q35_forward *f, q35_graph *g, uint32_t start,
     q35_op_rmsnorm(g, s.x, f->norm_f, last, H, c->eps, f->norm_flags, 1, 1, H, 0, H, 0);
     head_ranges(f, g, last);
   } else {
-    q35_step_project(g, &s, f->head, f->logits, V);
+    q35_step_head(g, &s, f->head, f->logits, V, 0);
   }
   if (verify)
     verify_argmax(f, g, rows);

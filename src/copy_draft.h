@@ -142,14 +142,23 @@ static inline uint32_t qd_copy_propose(qd_copier *c, const uint32_t *h, uint32_t
 }
 
 // After a block of proposed copies, accepted of them matched.
-static inline void qd_copy_observe(qd_copier *c, uint32_t proposed, uint32_t accepted) {
+static inline void qd_copy_observe_cost(qd_copier *c, uint32_t proposed, uint32_t accepted,
+                                        int two_hits) {
   if (!proposed)
     return;
-  c->misses = accepted ? 0 : c->misses + 1u;
+  // A full verify can cost more than two single steps. Back off after
+  // two consecutive unprofitable blocks, then sample again after the pause.
+  uint32_t floor = proposed == 7 && two_hits ? 2u : 1u;
+  c->misses = accepted >= floor ? 0 : c->misses + 1u;
   if (c->misses >= QD_COPY_MISSES) {
     c->misses = 0;
     c->pause = QD_COPY_PAUSE;
   }
+}
+
+static inline void qd_copy_observe(qd_copier *c, uint32_t proposed, uint32_t accepted) {
+  const char *mode = getenv("QUENCH_COPY_COST");
+  qd_copy_observe_cost(c, proposed, accepted, mode && !strcmp(mode, "2"));
 }
 
 #endif
