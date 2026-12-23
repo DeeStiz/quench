@@ -25,10 +25,6 @@ typedef void (*qc_output)(void *context, const char *text, size_t len);
 // Returns a request error before switching models or rendering the prompt.
 const char *qc_request_error(const json_t *body);
 
-// Returns an error for a form of reply that nothing here enforces, and the
-// field that asks for it.
-const char *qc_form_error(const json_t *body, const char **param);
-
 // Recognize OpenCode v2 title and checkpoint envelopes. A match only
 // affects the order of requests when the server opts in.
 int qc_opencode_background(const json_t *body);

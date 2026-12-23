@@ -11,6 +11,7 @@
 #include "tuning.h"
 #include "verify_width.h"
 #include "target_sampling.h"
+#include "logit_sampler.h"
 #include "vision.h"
 
 #ifdef __APPLE__
@@ -143,6 +144,7 @@ struct qd_decoder {
   uint32_t draft_dist_ids[MAX_DEPTH], draft_dist_probs[MAX_DEPTH],
       draft_dist_n[MAX_DEPTH];
   uint32_t sample_cursor;
+  const qd_constraint *constraint; // qd_decoder_constrain
   uint8_t *seen; // VOCAB bits
   qd_candidate *candidates;
   double *probs;

@@ -2,6 +2,10 @@
 
 Changes in each release, newest first. The archives and their checksums are on the [releases page](https://github.com/DeeStiz/quench/releases).
 
+## Unreleased
+
+- **Replies in the form you ask for.** `response_format` holds a reply to JSON or to a JSON Schema, and `tool_choice` can require a tool call or name the function. 0.2.0 refuses these requests, and older versions ignored the fields. Apple's Foundation Models framework can use guided generation with Quench. See [structured replies](docs/server-api.md#structured-replies).
+
 ## 0.2.0
 
 You can now install Quench without building it, and ask a model a question with one command.

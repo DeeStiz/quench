@@ -886,6 +886,33 @@ Only the edit compares the same text, and its ranges overlap. The test request's
 - **Without `--bulk-copy`,** Quench edited the file at 250 tokens/s.
 - **This checkpoint is slower than oQ4 on Quench.** Passes took 14.5 to 18 ms with oQ4 in the [test above](#december-22-2026-coding-requests-on-qwen4-and-muse-glimmer), on other replies. One known difference: the fused small-batch kernels need an 8-bit shared expert, so this file takes the [grouped path](qwen4.md#what-changes-at-load-time). How much that costs was not measured.
 
+## December 22, 2026: replies held to a JSON schema or a tool call
+
+[Structured replies](server-api.md#structured-replies) check each token the model picks and choose again only when the request's form rules it out. Measured on the 48 GiB M5 Max with macOS 27.3. `tests/constraint_gpu.py` checks the engines, and the rest went through `quench-server` with `Qwen4-35B-A3B-abliterated-oQ4-mtp` and its r12 DFlash2 draft.
+
+**Speed.** No measurable cost. Two prompts asked for a list as compact JSON, with and without the matching schema, eight alternating runs each. Both forms gave the same text.
+
+| Prompt, sampling | Tokens | Free, tokens/s | Held to the schema | Change |
+| --- | ---: | ---: | ---: | ---: |
+| Planets, greedy | 304 | 190.0 | 189.4 | −0.3% |
+| Planets, temperature 0.6 | 293 | 188.8 | 183.6 | −2.8% |
+| Cities, greedy | 380 | 154.2 | 155.3 | +0.7% |
+| Cities, temperature 0.6 | 336 | 143.7 | 144.6 | +0.6% |
+
+**Correctness.** A made-up rule that depends on the earlier tokens was never broken in 160 tokens, greedy or seeded, with or without drafts, or across a pause. A rule that refuses nothing changed no reply. This ran on Qwen4 with DFlash2 and with MTP, Inkling-2 Mini with copied drafts, Qwen3.5 0.8B with copied drafts and LFM3-VL 2B with DFlash2. For the comparison with plain decoding, Qwen4 and Qwen3.5 used the kernels that give every row a single row's bytes. LFM3 has none, and its drafted replies left the plain ones at two near ties, 0.0625 and 0.0000 apart. Inkling-2's DSpark draft was not tested, and Gemma 4, Nemotron-H, NemoChonk and Muse Glimmer were tested only without their weights.
+
+**The model has to see the schema.** The test gave a German sentence, and only the schema's descriptions said what to extract.
+
+| Schema in the message | Right in every field | What the others did |
+| --- | ---: | --- |
+| Yes | 8 of 8 | |
+| No | 0 of 8 | Valid JSON with an essay in the first field, or no end within 1,500 tokens |
+
+| Decision | Reason |
+| --- | --- |
+| Hold replies by checking the pick first | The mask is worked out only for a refused token, which keeps drafts and speed. |
+| Don't add the schema to the prompt yet | Clients that already write it in a message would send it twice. The guide tells callers to include it. |
+
 ## December 22, 2026: Inkling-2 against mlx-vlm
 
 Until now Inkling-2 had only been compared with itself. [`tests/inkling2_oracle.py`](../tests/inkling2_oracle.py) gives Quench and mlx-vlm 0.8.1 (MLX 0.32.5) the same token IDs on `Inkling-2-Mini-MLX-4bit`, without drafts, on the 48 GiB M5 Max with macOS 27.3. It compares logits and the output of all 48 layer visits at the last ID of each prompt and the 31 that follow, then 64 greedy IDs. The most accurate reference is mlx-vlm's own code with 32-bit weights and values on the CPU.

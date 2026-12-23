@@ -49,35 +49,6 @@ static void requests(void) {
   }
 }
 
-// Only a form of reply that needs no enforcing gets through.
-static void forms(void) {
-  static const struct {
-    const char *fields, *param;
-  } cases[] = {
-      {"\"model\":\"a\"", NULL},
-      {"\"response_format\":null,\"tool_choice\":null", NULL},
-      {"\"response_format\":{\"type\":\"text\"},\"tool_choice\":\"auto\",\"tools\":[]", NULL},
-      {"\"tool_choice\":\"none\"", NULL},
-      {"\"response_format\":{\"type\":\"json_object\"}", "response_format"},
-      {"\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{}}", "response_format"},
-      {"\"response_format\":\"text\"", "response_format"},
-      {"\"tool_choice\":\"required\"", "tool_choice"},
-      {"\"tool_choice\":\"auto\\u0000\"", "tool_choice"},
-      {"\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"a\"}}", "tool_choice"},
-  };
-  for (size_t i = 0; i < sizeof cases / sizeof *cases; ++i) {
-    char json[256];
-    const char *param = NULL;
-    snprintf(json, sizeof json, "{%s}", cases[i].fields);
-    json_t *body = json_loads(json, JSON_ALLOW_NUL, NULL);
-    assert(body);
-    const char *error = qc_form_error(body, &param);
-    assert(!error == !cases[i].param);
-    assert(!error || (!strcmp(param, cases[i].param) && strstr(error, param)));
-    json_decref(body);
-  }
-}
-
 // Independent reference scans for the first completed match. If several
 // end at that byte, the longest one hides the most output.
 static void splits(const char *patterns, const char *text, size_t n) {
@@ -178,7 +149,6 @@ static void background(void) {
 int main(void) {
   background();
   requests();
-  forms();
   completion_limits();
 #define SPLITS(p, t) splits((p), (t), sizeof(t) - 1)
   SPLITS("[\"o\",\"e\"]", "hello");

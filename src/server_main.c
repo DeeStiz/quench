@@ -22,6 +22,7 @@
 #include "adapter.h"
 #include "api_anthropic.h"
 #include "chat.h"
+#include "chat_form.h"
 #include "chat_request.h"
 #include "http_body.h"
 #include "lane_abi.h"
@@ -148,6 +149,8 @@ typedef struct {
   const char *step;
   uint32_t budget;
   struct preempt_ctx *preempt;
+  qc_guard *guard; // holds the reply to the form the request asked for
+  int cut;         // stopped in the middle of the answer
 } reply;
 
 static void sse(reply *x, json_t *chunk) { send_event(x->c, chunk); }
@@ -286,7 +289,7 @@ static int on_ids(void *context, uint32_t *ids, uint32_t count) {
         x->closed_budget = 1;
       }
     } else if (!in_reason && tok_hit) {
-      x->ended = 1;
+      x->ended = x->cut = 1;
       x->closed_loop = 1;
       break;
     }
@@ -296,6 +299,7 @@ static int on_ids(void *context, uint32_t *ids, uint32_t count) {
       x->parse_failed = r < 0;
     }
   }
+  qc_guard_commit(x->guard, ids, count);
   if (x->stream)
     flush_sse(x);
   return x->ended || x->stops.sequence || gone(x->c);
@@ -880,6 +884,8 @@ static int switch_model_held(server *s, uint32_t idx, int *drained, char *error,
     snprintf(error, err_size, "cannot load model %s", m->name);
     return -1;
   }
+  qg_vocab_free(s->vocab);
+  s->vocab = NULL;
   if (s->cfg->cache_tokenizers)
     s->cached[idx] = candidate;
   else
@@ -1065,6 +1071,13 @@ static void chat_locked(server *s, connection *c, json_t *body,
     qt_ids_free(&ids);
     return;
   }
+  qc_guard *guard = NULL;
+  if (qc_form_guard(body, tools, s->tokenizer, o.effort != QC_EFFORT_OFF, &s->vocab, &guard,
+                    error, sizeof error)) {
+    respond_error(c, 400, "invalid_request_error", NULL, error);
+    qt_ids_free(&ids);
+    return;
+  }
   uint32_t capacity = qd_engine_capacity(s->engine);
   qv_prompt vision = {0};
   const model_slot *active = &s->cfg->models[s->active];
@@ -1076,6 +1089,7 @@ static void chat_locked(server *s, connection *c, json_t *body,
           : qv_prepare(&active->vision, s->images, active->dir, messages, &ids,
                        capacity, &vision, error, sizeof error);
   if (media_error) {
+    qc_guard_free(guard);
     respond_error(c, 400, "invalid_request_error", NULL, error);
     qt_ids_free(&ids);
     return;
@@ -1086,6 +1100,7 @@ static void chat_locked(server *s, connection *c, json_t *body,
   uint32_t count = (uint32_t)ids.count;
   uint32_t max_tokens = qc_completion_limit(body, capacity, count);
   if (!max_tokens) {
+    qc_guard_free(guard);
     qv_free(&vision);
     snprintf(error, sizeof error,
              "the prompt has %u tokens; this server holds %u tokens of context",
@@ -1150,7 +1165,7 @@ static void chat_locked(server *s, connection *c, json_t *body,
              .report_budget = adaptive || steps || budget,
              .stream = json_is_true(json_object_get(body, "stream")),
              .anthropic = c->anthropic,
-             .created = (long)time(NULL), .calls = json_array(), .loop = loop,
+             .created = (long)time(NULL), .calls = json_array(), .loop = loop, .guard = guard,
              .think_close = qc_reasoning_close_id(s->tokenizer)};
   char id[48];
   snprintf(id, sizeof id, x.anthropic ? "msg_%08x%08x" : "chatcmpl-%08x%08x",
@@ -1162,6 +1177,7 @@ static void chat_locked(server *s, connection *c, json_t *body,
   if (!x.parser || !x.calls || (need_loop && !loop) ||
       qc_stops_init(&x.stops, json_object_get(body, "stop"))) {
     respond_error(c, 500, "server_error", NULL, "out of memory preparing reply");
+    qc_guard_free(guard);
     qc_parser_free(x.parser);
     free(loop);
     json_decref(x.calls);
@@ -1205,6 +1221,7 @@ static void chat_locked(server *s, connection *c, json_t *body,
                          .prefill_progress = pol->prefill_progress_sse ? on_prefill : NULL,
                          .vision = vision.count ? &vision : NULL,
                          .sampling = &sampling,
+                         .constraint = qc_guard_constraint(guard),
                          .preempt_check = allow_preempt ? server_preempt_check : NULL,
                          .turn_max_bytes = (uint64_t)(s->cfg->preempt_max_gib * (double)(1ull << 30))};
   qd_engine_result result = {0};
@@ -1290,16 +1307,19 @@ static void chat_locked(server *s, connection *c, json_t *body,
     if (x.stream)
       flush_sse(&x);
   }
-  const char *finish = x.call_count ? "tool_calls"
+  int broken = guard && qc_guard_broken(guard);
+  const char *finish = guard && x.cut ? "length"
+                       : x.call_count ? "tool_calls"
                        : (x.ended || x.stops.sequence) ? "stop"
                                                        : "length";
   // A tool call takes precedence over any string match in later text.
   const char *sequence = x.call_count ? NULL : x.stops.sequence;
   // The engine may have verified a suffix beyond a string stop.
   uint32_t completion = x.stops.sequence ? x.generated : result.generated;
-  if (status || x.parse_failed) {
+  if (status || x.parse_failed || broken) {
     const char *why = pause_err ? pause_err
                     : status ? qd_engine_error(s->engine)
+                    : broken ? "the reply left the form the request asked for"
                              : "cannot decode generated ID";
     say("request failed: %s", why);
     if (x.stream && x.anthropic)
@@ -1346,7 +1366,7 @@ static void chat_locked(server *s, connection *c, json_t *body,
                            "index", 0, "message", message, "finish_reason", finish,
                            "usage", usage(count, completion, result.reused, &x)));
   }
-  if (!status && !x.parse_failed) {
+  if (!status && !x.parse_failed && !broken) {
     if (s->report_setup) {
       say("engine bind %.3f s, prewarm %.3f s", result.bind_s, result.prewarm_s);
       s->report_setup = 0;
@@ -1378,6 +1398,7 @@ static void chat_locked(server *s, connection *c, json_t *body,
         result.shared, fork, overlapped ? " (concurrent with image lane)" : "", queued, preempted);
   }
 cleanup:
+  qc_guard_free(guard);
   qc_parser_free(x.parser);
   free(loop);
   qc_buf_free(&x.reasoning);
@@ -1507,8 +1528,9 @@ static void chat_with_body(server *s, connection *c, request *r, json_t *body) {
     return;
   }
   const char *param;
-  if ((invalid = qc_form_error(body, &param))) {
-    respond_refusal(c, param, invalid);
+  char error[512];
+  if (qc_form_error(body, &param, error, sizeof error)) {
+    respond_refusal(c, param, error);
     json_decref(body);
     return;
   }
@@ -2657,6 +2679,7 @@ int main(int argc, char **argv) {
   decision_close(s.classifier);
   qe_lane_close(&s.embeddings);
   qs_catalog_close(s.catalog);
+  qg_vocab_free(s.vocab);
   if (cfg.cache_tokenizers) {
     for (uint32_t i = 0; i < ENGINE_SLOTS; ++i)
       if (s.cached[i])

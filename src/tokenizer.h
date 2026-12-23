@@ -63,6 +63,8 @@ const uint8_t *qt_bytes(const qt_tokenizer *t, uint32_t id, size_t *len);
 int qt_starts_special(const qt_tokenizer *t, const char *text, size_t len);
 // The ID of a special token's name, or -1.
 int32_t qt_special(const qt_tokenizer *t, const char *name);
+// One byte per ID, 1 for the added tokens above, for the caller to free.
+uint8_t *qt_special_map(const qt_tokenizer *t);
 // Mistral tekken.json: 1 for a control ID (0 to the special count - 1).
 int qt_is_control(const qt_tokenizer *t, uint32_t id);
 // 1 when tekken.json's model_settings_builder has a reasoning_effort enum.

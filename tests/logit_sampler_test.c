@@ -241,8 +241,74 @@ static void repetition(void) {
   qs_close(s);
 }
 
+// Lets the ID after n others be one with the same remainder by 5 as n.
+typedef struct {
+  uint32_t taken, masks, bits;
+} fives;
+static int fives_accept(void *context, uint32_t id) {
+  fives *f = context;
+  if (id % 5 != f->taken % 5)
+    return 0;
+  ++f->taken;
+  return 1;
+}
+static const uint32_t *fives_mask(void *context, uint32_t vocab) {
+  fives *f = context;
+  f->bits = 0;
+  for (uint32_t id = f->taken % 5; id < vocab; id += 5)
+    f->bits |= 1u << id;
+  ++f->masks;
+  return &f->bits;
+}
+
+// Logits 0 to 2.75 for IDs 0 to 11 in a mixed order, then two unusable ones.
+static void constrained(void) {
+  enum { V = 14 };
+  uint16_t row[V];
+  float value[V];
+  for (uint32_t id = 0; id < V; ++id) {
+    value[id] = id < 12 ? (float)(id * 7 % 12) * .25f : -INFINITY;
+    uint32_t bits;
+    memcpy(&bits, &value[id], sizeof bits);
+    row[id] = (uint16_t)(bits >> 16);
+  }
+  row[13] = 0x7fc0;
+  fives f = {0};
+  const qd_constraint c = {&f, fives_accept, fives_mask};
+  assert(qs_hold(NULL, 3, row, V, NULL) == 3);
+  // Greedy: ID 5 has the largest logit. It may stand where it fits.
+  assert(qs_hold(&c, 5, row, V, NULL) == 5 && f.taken == 1 && !f.masks);
+  assert(qs_hold(&c, 5, row, V, NULL) == 1 && f.taken == 2 && f.masks == 1); // of 1, 6 and 11
+  uint32_t none = 0, dead = 3u << 12;
+  assert(qs_best(row, V, &none) == V && qs_best(row, V, &dead) == V);
+  // Without logits, or for an ID that is no pick, there is nothing to hold.
+  assert(qs_hold(&c, 5, NULL, V, NULL) == V && qs_hold(&c, V, row, V, NULL) == V);
+  // Sampled: the draws have the probabilities of the allowed IDs alone.
+  qs_sampler *s = NULL;
+  qd_engine_sampling p = {.temperature = .8f, .seed = 5};
+  assert(!qs_begin(&s, V, &p, NULL, 0));
+  enum { DRAWS = 200000 };
+  uint32_t count[V] = {0};
+  for (uint32_t i = 0; i < DRAWS; ++i) {
+    f.taken = 2;
+    int64_t id = qs_draw(s, row, NULL);
+    assert(id >= 0);
+    ++count[qs_hold(&c, (uint32_t)id, row, V, s)];
+    assert(f.taken == 3);
+  }
+  double sum = 0;
+  for (uint32_t id = 2; id < 12; id += 5)
+    sum += exp(value[id] / .8);
+  for (uint32_t id = 0; id < V; ++id) {
+    double want = id < 12 && id % 5 == 2 ? exp(value[id] / .8) / sum : 0;
+    assert(fabs((double)count[id] / DRAWS - want) <= 5 * sqrt(want * (1 - want) / DRAWS));
+  }
+  qs_close(s);
+}
+
 int main(void) {
   repetition();
+  constrained();
   exact_repeat();
   sparse_stream();
   all_keys();
@@ -287,5 +353,5 @@ int main(void) {
   p.temperature = NAN;
   assert(qs_begin(&s, 5, &p, NULL, 0) < 0);
   qs_close(s);
-  puts("Stream sampling: masks, penalties, seed replay, top-k/p, min-p and invalid rows passed");
+  puts("Stream sampling: masks, constraints, penalties, seed replay, top-k/p, min-p and invalid rows passed");
 }

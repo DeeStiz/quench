@@ -11,6 +11,9 @@
 //   "turn_mark": N for qd_engine_request.turn_mark.
 //   Add "progress": true to return the prefill boundaries reported through
 //   prefill_progress, or "cancel_at": N to also cancel at the first one >= N.
+//   Add "hold": N to hold the reply to a rule that depends on the IDs before
+//   (allowed below), or 0 to check every ID and refuse none.
+//   Add "plain": true to open for no drafts at all.
 //   Add "dump": PATH to write the BF16 logits behind each output ID (uint16,
 //   one row of the vocabulary per ID). Open the engine without drafts for it.
 //   {"close": true}
@@ -68,6 +71,39 @@ static int on_progress(void *context, uint32_t done, uint32_t total) {
   (void)total;
   json_array_append_new(s->progress, json_integer(done));
   return s->cancel_at && done >= s->cancel_at;
+}
+
+// A made-up qd_constraint: which IDs may come next depends on the last one and
+// on the length so far. tests/constraint_gpu.py repeats the rule.
+typedef struct {
+  uint32_t every, last, length, refused, masks;
+  uint32_t *bits;
+} hold;
+
+static int allowed(const hold *h, uint32_t id) {
+  return !h->every || (id + 31u * h->last + h->length) % h->every != 0;
+}
+
+static int hold_accept(void *context, uint32_t id) {
+  hold *h = context;
+  if (!allowed(h, id)) {
+    h->refused++;
+    return 0;
+  }
+  h->last = id;
+  h->length++;
+  return 1;
+}
+
+static const uint32_t *hold_mask(void *context, uint32_t vocab) {
+  hold *h = context;
+  free(h->bits);
+  h->bits = calloc((vocab + 31u) / 32u, sizeof *h->bits);
+  for (uint32_t id = 0; h->bits && id < vocab; ++id)
+    if (allowed(h, id))
+      h->bits[id / 32u] |= 1u << id % 32u;
+  h->masks++;
+  return h->bits;
 }
 
 static double seconds(void) {
@@ -138,6 +174,7 @@ static uint32_t *array(json_t *a, uint32_t *count) {
 int main(void) {
   qd_engine *e = NULL;
   qd_turn_state *saved_turn = NULL;
+  hold held = {0}; // continues when a paused turn resumes
   char *line = NULL;
   size_t cap = 0;
   ssize_t n;
@@ -212,6 +249,11 @@ int main(void) {
                                             : 0u;
         o.batch_verify = o.copy_gram != 0;
       }
+      if (json_is_true(json_object_get(open, "plain"))) {
+        o.depth = o.vocab_limit = o.copy_gram = 0;
+        o.batch_verify = 0;
+        o.no_dspark = 1;
+      }
       char error[512];
       e = qd_engine_open(json_string_value(json_object_get(open, "model")),
                          json_string_value(json_object_get(open, "metallib")), &o,
@@ -277,6 +319,14 @@ int main(void) {
           .seed = (uint64_t)json_integer_value(json_object_get(sj, "seed"))};
       if (sj)
         q.sampling = &sampling;
+      const qd_constraint constraint = {&held, hold_accept, hold_mask};
+      json_t *hj = json_object_get(c, "hold");
+      if (hj) {
+        if (!want_resume)
+          held = (hold){.bits = held.bits};
+        held.every = (uint32_t)json_integer_value(hj);
+        q.constraint = &constraint;
+      }
       int measure = json_is_true(json_object_get(c, "measure"));
       int initial_thermal = measure ? stage_thermal() : 0;
       qd_engine_result r;
@@ -360,6 +410,9 @@ int main(void) {
         if (s.preempted && !new_turn_saved)
           json_object_set_new(result, "pause_skipped", json_true());
       }
+      if (!status && hj)
+        json_object_set_new(result, "held", json_pack("[i,i,i]", (int)held.length,
+                                                      (int)held.refused, (int)held.masks));
       if (!status && measure) {
         struct rusage_info_v4 usage = {0};
         if (proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&usage))
@@ -397,6 +450,7 @@ int main(void) {
   }
   qd_turn_state_free(saved_turn);
   qd_engine_close(e);
+  free(held.bits);
   free(line);
   return 0;
 }

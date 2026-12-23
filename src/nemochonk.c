@@ -721,6 +721,7 @@ static int copy_decode(nk_engine *e, const qd_engine_request *q, uint32_t first,
               : verified ? ((const uint32_t *)stage_data(e->f.row_tokens))[row]
                          : *(const uint32_t *)stage_data(e->f.token);
     }
+    id = qs_hold(q->constraint, id, logits, V, sample ? e->sampler : NULL);
     if (id >= V) {
       pipe_discard(&pipe);
       return EFAIL(e, "no finite logit");
@@ -914,6 +915,12 @@ static int nk_stream(qd_adapter *a, const qd_engine_request *q, qd_engine_result
         }
         id = (uint32_t)choice;
       }
+      id = qs_hold(q->constraint, id, stage_data(e->f.logits), e->f.vocab,
+                   sample ? e->sampler : NULL);
+      if (id >= e->f.vocab) {
+        free(hist);
+        return EFAIL(e, "no ID may come next");
+      }
       ++n;
       uint32_t emitted = id;
       int stop = is_stop(ts->stops, ts->stop_count, id);
@@ -996,6 +1003,13 @@ static int nk_stream(qd_adapter *a, const qd_engine_request *q, qd_engine_result
         return EFAIL(e, "no finite sampling candidates");
       }
       id = (uint32_t)choice;
+    }
+    id = qs_hold(q->constraint, id, stage_data(e->f.logits), e->f.vocab,
+                 sample ? e->sampler : NULL);
+    if (id >= e->f.vocab) {
+      pipe_discard(&pipe);
+      free(hist);
+      return EFAIL(e, "no ID may come next");
     }
     if (!n) {
       first_at = now();
