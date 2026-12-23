@@ -1,5 +1,5 @@
 """Where each chat format puts a system message that isn't the first message
-(src/chat_late_system.c, for /v1/messages). Synthetic tokenizers, no model.
+(src/chat_late_system.c, for /v1/messages and /v1/responses). Synthetic tokenizers, no model.
 Gemma 4's vocabulary can't be made up: make gemma4-chat-test covers it.
 
     make late-system-test
@@ -82,6 +82,9 @@ def main(cli):
             # Mistral takes a user turn after a tool result, but no system message.
             reminds = place is None or family == "mistral5"
             check(f"{family}: after a tool result", 0 < text.find("Found") < text.find("Later.")
+                  and (REMINDER.format("Later.") in text) == reminds, text)
+            text = render(root, TOP, ASK, DONE, LATER, NEXT)
+            check(f"{family}: after an answer", 0 < text.find("Done") < text.find("Later.") < text.find("Next")
                   and (REMINDER.format("Later.") in text) == reminds, text)
             text = render(root, TOP, ASK)
             check(f"{family}: none", "Top." in text and "system-reminder" not in text, text)

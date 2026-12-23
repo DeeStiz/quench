@@ -327,6 +327,25 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:8090 ANTHROPIC_API_KEY=unused ANTHROPIC_MODE
 
 Replace `MODEL` with a name from `/v1/models`, and `unused` with your key if the server has one. The last variable is the model for small jobs such as titles. Claude Code's own instructions and tools take about 12,000 tokens, so give the server a context of at least 32,768. Its instructions arrive partly as a [system message inside the conversation](server-api.md#system-messages-inside-a-conversation).
 
+### Codex
+
+Add this to `~/.codex/config.toml`:
+
+```toml
+model = "MODEL"
+model_provider = "quench"
+model_context_window = 65536
+
+[model_providers.quench]
+name = "Quench"
+base_url = "http://127.0.0.1:8090/v1"
+stream_idle_timeout_ms = 1800000
+```
+
+Replace `MODEL` with a name from `/v1/models`, and set `model_context_window` to the context the server runs with, so that Codex shortens a long thread in time. Codex gives up on a reply after five quiet minutes unless `stream_idle_timeout_ms` is higher, and a request can wait longer than that behind another client. If the server has a key, add `env_key = "QUENCH_API_KEY"` and put the key in that variable.
+
+Codex warns that it has no metadata for the model. That is expected. Its instructions and tools take about 11,000 tokens. Web search doesn't work, and [other limits](server-api.md#responses-api) are listed with the API. To see the model's reasoning, set `show_raw_agent_reasoning = true`.
+
 ### Xcode
 
 Xcode's coding assistant can chat with a local model. Tested with Xcode 27.3 and Qwen4.

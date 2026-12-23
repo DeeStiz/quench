@@ -26,6 +26,8 @@ typedef struct {
   int sse;    // the event-stream head is out: an error follows as an event
   int probed; // a queued request already asked whether its client left
   int anthropic; // emit Anthropic error / SSE framing (/v1/messages)
+  // The /v1/responses request that this connection answers, else NULL.
+  const struct qr_request *responses;
   unsigned retry_after; // seconds, for the Retry-After of a refusal
   int profile;
   double send_s;
