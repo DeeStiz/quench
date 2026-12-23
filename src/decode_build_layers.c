@@ -544,7 +544,9 @@ hyper_out qd_db_hyper_rows(qd_model *m, const hyper *h, uint32_t x,
         [7] = "hc_window_up8_mix_fast_r7", [8] = "hc_window_up8_mix_fast_r8"};
     const affine *inj = h->has_inject ? &h->inject : down;
     uint32_t injection = h->has_inject ? (injection_to ? injection_to : qd_db_alloc(m, rows * 4 * 2)) : active;
-    int matrix = matrix_rows(m, rows);
+    // Their tiles read one scale for each 64 weights.
+    int matrix = matrix_rows(m, rows) && down->group >= 64 && up->group >= 64 &&
+                 inj->group >= 64;
     if (matrix)
       OP(m, "qt_hc_down",
          B(norm, down->w, down->s, down->b, inj->w, inj->s, inj->b, active, injection),
