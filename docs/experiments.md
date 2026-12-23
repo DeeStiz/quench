@@ -1602,3 +1602,63 @@ With baseline first it won 8/18 (median −0.39%), with tiled first 12/18
 from 2,716.5 to 2,740.5 MiB across the two comparisons, and peak Metal
 allocation reached 22.94 GB. The longer outputs ran later in the window.
 This does not establish a reliable gain or a length threshold.
+
+## December 23, 2026 — Neural Engine projections for Qwen4 and DFlash2
+
+Keep Metal for these decode shapes. [ane-native PR 26](https://github.com/paoloanzn/ane-native/pull/26)
+exposes a working accumulator setting on this M5 Max. Even with resident
+weights and fused graphs, evaluation alone exceeded the time available
+in the Metal graph.
+
+We captured BF16 inputs and Metal results at `c4fc00c3b02c` on a 48 GiB
+M5 Max running macOS 27.3 with production stopped. The oQ4-mtp target,
+DFlash2 r12, code prompt and decode settings match the preceding routed
+expert trial. We used the code and reasoning inputs from
+`tools/adapter_bench.py` (38 and 42 IDs), 128 greedy output IDs each,
+and sampled the first occurrence at each observed width. Code used the
+first draft and target layers. Reasoning used the third draft and
+twentieth target layers. Both capture and separate timestamp runs
+reproduced every baseline ID. ANE results were compared offline and
+never fed back into generation.
+
+**Eight-row median latency in microseconds.** Metal uses precise device
+intervals in the live decode graph across all layers (165 and 140 draft
+blocks at layer granularity). ANE uses the captured layer with 20
+fractional bits, including host BF16 to FP16 packing, input writes,
+synchronous evaluation, readback and conversion to BF16. The table
+excludes graph construction, compilation, loading and any additional
+Metal-to-host synchronization. ANE had three warmups then 51 timed calls
+for code and 31 for reasoning.
+
+| Work | Code Metal | Code ANE | Reasoning Metal | Reasoning ANE |
+| --- | ---: | ---: | ---: | ---: |
+| Draft Q/K/V together | 23.42 | 161.29 | 23.48 | 154.79 |
+| Draft gate/up, SiLU, multiply and down | 155.54 | 576.21 | 155.12 | 576.42 |
+| Shared expert including output gate | 23.00 | 138.83 | 22.88 | 119.25 |
+
+The shared Metal intervals also include routing and shared gate projection.
+ANE takes that gate as an input. Even allowing the ANE to start at the
+router and run through routed GLU gives just 102.35 and 105.52 µs before
+the fused routed down/combine dispatch needs the shared result. This
+is a timing estimate, not a concurrent execution test.
+
+The SDK at `01e78b467767` used constant FP16 weights. We expanded the
+shared expert's Q8 group-128 weights once. We stacked Q/K/V into one
+2,560-wide projection and split the 6,144-wide draft MLP into two
+3,072-wide branches, summing the down projections inside the graph.
+Four more code runs of 101 evaluations each gave 161.29, 582.44 and
+130.79 µs at 20 bits. Median evaluation alone took 155.52, 576.44 and
+124.44 µs respectively. No transfer optimization closes that gap by itself.
+
+**Precision.** The compiler default and each setting from 4 through 31
+ran on 59 captured cases (individual and fused projections, including
+shared widths 1–8 for code and 2–8 for reasoning). A synthetic dot of
+64 products of 2⁻²⁰ gave zero at default and 2⁻¹⁴ at 20 bits. A sum of
+one overflowed at 31. All captured outputs were finite at default and
+20 bits. At 23 bits the code sweep had 12 nonfinite elements, counting
+standalone and fused results separately. At 24 bits the two sweeps had
+276. At 20 bits the fused draft MLP's relative L2 error was 0.616% and
+0.442%. The fused shared expert reached 2.887% on eight-row reasoning.
+Errors include weight and activation conversion and different reduction
+and rounding behavior. These results do not establish ANE token parity
+or cover long prefill, other chips or different compiler backends.
