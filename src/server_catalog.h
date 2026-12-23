@@ -32,4 +32,8 @@ int qs_checkpoint_current(const char *dir, uint64_t signature);
 // OpenRouter-compatible chat discovery for OpenCode.
 json_t *qs_opencode_model(const char *id, uint32_t capacity, uint32_t flags,
                           const qc_thinking *thinking);
+// One entry of the catalog that Codex reads from model_catalog_url (server_codex.c).
+json_t *qs_codex_model(const char *id, uint32_t capacity, uint32_t flags,
+                       const qc_thinking *thinking);
+extern const char qs_codex_instructions[]; // server_codex_text.c
 #endif

@@ -1,5 +1,6 @@
 """Model-free directory discovery and OpenCode HTTP tests on the scripted engine."""
 import concurrent.futures
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -100,6 +101,7 @@ def run(base):
         assert found["quench"]["thinking"] == {"kind": "switch", "efforts": ["high", "none"],
                                                "default": "none", "can_disable": True}, found
         assert entry["pricing"]["prompt"] == "0"
+        codex_catalog(server, names)
         stub = server.get("/v1/models/stub")[1]["quench"]
         assert stub["active"] and stub["prefill"] == "bf16", stub
         assert "prefill" not in found["quench"], found
@@ -156,6 +158,7 @@ def run(base):
         }))
         wait_for(server, names | {"dust-research-v1-9b", "renamed"})
         assert ids(server, gateway) == names
+        codex_catalog(server, names)
         root.rename(base / "offline")
         assert server.get(gateway)[0] == 503
         (base / "offline").rename(root)
@@ -168,10 +171,36 @@ def run(base):
         assert ids(server, gateway) == {"stub"}
     with Server(mp.RUNNER, primary, "--api-key", "test-only") as server:
         assert server.get("/v1/opencode/models")[0] == 401
+        assert server.get("/v1/codex/models?client_version=0.179.0")[0] == 401
     with Server(mp.RUNNER, primary) as server:
         assert ids(server) == ids(server, "/v1/opencode/models") == {"stub"}
         # Compatibility fallback is unchanged without --models-dir.
         assert server.post("/v1/chat/completions", {**chat("test", 1), "model": "other"})[0] == 200
+
+
+def codex_catalog(server, names):
+    """Every model, with the fields Codex 0.179.0 requires and its own instructions."""
+    status, body = server.get("/v1/codex/models?client_version=0.179.0")[:2]
+    rows = {m["slug"]: m for m in body["models"]}
+    context = {m["id"]: m["context_length"] for m in server.get("/v1/models")[1]["data"]}
+    assert status == 200 and set(rows) == set(names) and len(rows) == len(body["models"]), rows.keys()
+    for name, row in rows.items():
+        text = row["base_instructions"].encode()
+        # The Git blob ID of prompt.md at rust-v0.179.0: unchanged to the byte.
+        assert hashlib.sha1(b"blob %d\0" % len(text) + text).hexdigest() == \
+            "907ff8b877026871b088f01f4366cea36e1f02cd"
+        assert {k: row[k] for k in CODEX_FALLBACK} == CODEX_FALLBACK, row
+        assert row["context_window"] == row["max_context_window"] == context[name], row
+        assert row["input_modalities"] == ["text"]
+    return rows
+
+
+# Required by Codex, with the values that it uses for a model it doesn't know.
+CODEX_FALLBACK = {
+    "shell_type": "unified_exec", "supported_in_api": True, "priority": 99, "support_verbosity": False,
+    "truncation_policy": {"mode": "bytes", "limit": 10000}, "experimental_supported_tools": [],
+    "visibility": "list",
+}
 
 
 # The families whose lists differ in kind: (tokenizer, template, quench.thinking,
@@ -200,8 +229,13 @@ def thinking(base):
     with Server(mp.RUNNER, primary, *flags) as server:
         listed = {m["id"]: m for m in server.get("/v1/models")[1]["data"]}
         catalog = {m["id"]: m for m in server.get("/v1/opencode/models")[1]["data"]}
+        codex = codex_catalog(server, ["primary" if "primary" in listed else "stub", *(f[0] for f in THINKING)])
         for family, _, kind, mandatory, efforts, default in THINKING:
             one, other = listed[family], catalog[family]
+            levels = codex[family]["supported_reasoning_levels"]
+            assert [e["effort"] for e in reversed(levels)] == (efforts or []), levels
+            assert all(e["description"] for e in levels), levels
+            assert codex[family]["default_reasoning_level"] == default, codex[family]
             own = {"kind": kind, "efforts": efforts or [], "default": default, "can_disable": mandatory is False}
             assert one["quench"]["thinking"] == own, one
             assert server.get(f"/v1/models/{family}")[1].get("reasoning") == one.get("reasoning")

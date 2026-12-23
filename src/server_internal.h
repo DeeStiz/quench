@@ -178,9 +178,10 @@ int find_media_slot(const media_slot *slots, uint32_t count,
                     const char *requested);
 
 // Model catalog and queue status HTTP handlers (server_catalog_http.c).
-json_t *model_json(server *s, uint32_t i, int opencode);
-json_t *discovered_json(server *s, const qs_entry *e, int opencode);
-void list_models(server *s, connection *c, int opencode);
+typedef enum { QS_LIST_OPENAI, QS_LIST_OPENCODE, QS_LIST_CODEX } qs_list_format;
+json_t *model_json(server *s, uint32_t i, qs_list_format format);
+json_t *discovered_json(server *s, const qs_entry *e, qs_list_format format);
+void list_models(server *s, connection *c, qs_list_format format);
 json_t *lookup_non_llm(server *s, const char *id);
 void queue_status(server *s, connection *c);
 

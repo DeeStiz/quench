@@ -11,6 +11,7 @@ Companion to [server.md](server.md) and [server-lanes.md](server-lanes.md).
 - `GET /health` reports service health.
 - `GET /v1/quench/queue` reports the [request queue](server.md#request-queue): the running request's age, the requests waiting, and counts since startup.
 - `GET /v1/opencode/models` serves [OpenCode discovery](server.md#pointing-a-client-at-it) with the same API key policy as `/v1/models`.
+- `GET /v1/codex/models` serves the [Codex catalog](server.md#codex), in Codex's own format and with the same API key policy.
 - `GET /v1/models` lists registered and discovered IDs. `GET /v1/models/:id` looks up a URL-encoded ID and returns HTTP 404 (`model_not_found`) for an unknown ID. Both report the configured capacity as `context_length` and `max_model_len`, and each LLM's [planned memory](server.md#memory-planning) as `quench.memory`. `reasoning` holds the model's [thinking options](#thinking-options).
 - `POST /v1/models/load` selects a registered model without generating a reply. See [selecting a model](#selecting-a-model).
 - `POST /v1/images/generations` and `POST /v1/images/edits` (multipart `image` + `prompt`) run FLUX.2 Klein 4B (`256`–`2048` multiples of 16) on `QL_LANE_IMAGE`.

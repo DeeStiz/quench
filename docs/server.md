@@ -324,7 +324,7 @@ What each tool finds out by itself:
 | Tool | Detects | You set |
 |---|---|---|
 | OpenCode | Models, context, images, tools and each model's efforts, with the `discovery` entry above | The provider entry. The default effort isn't shown |
-| [Codex](#codex) | Nothing about the model | Model, context, and the effort if you don't want the model's default |
+| [Codex](#codex) | Context, images and each model's efforts and default, with the `model_catalog_url` below | Model and provider entry |
 | [Claude Code](#claude-code) | Nothing. It has no way to learn a local model's efforts or context | Model and address |
 | Hermes, with a custom endpoint | Models and context. It has no way to learn efforts | Address, and `agent.reasoning_effort`. Without it, Hermes sends `medium` |
 | [Xcode](#xcode) | Models | Port |
@@ -347,17 +347,23 @@ Add this to `~/.codex/config.toml`:
 ```toml
 model = "MODEL"
 model_provider = "quench"
-model_context_window = 65536
 
 [model_providers.quench]
 name = "Quench"
 base_url = "http://127.0.0.1:8090/v1"
+model_catalog_url = "http://127.0.0.1:8090/v1/codex/models"
 stream_idle_timeout_ms = 1800000
 ```
 
-Replace `MODEL` with a name from `/v1/models`, and set `model_context_window` to the context the server runs with, so that Codex shortens a long thread in time. Codex gives up on a reply after five quiet minutes unless `stream_idle_timeout_ms` is higher, and a request can wait longer than that behind another client. If the server has a key, add `env_key = "QUENCH_API_KEY"` and put the key in that variable.
+Replace `MODEL` with a name from `/v1/models`. From `model_catalog_url`, Codex learns the context the server runs with, so it shortens a long thread in time, and which efforts each model has, for its model menu. The catalog must be at the same address and port as `base_url`, or Codex ignores it. This was tested with Codex 0.179.0. If yours warns that it has no metadata for the model, it didn't get the catalog: set `model_context_window` to the server's context yourself.
 
-Codex warns that it has no metadata for the model. That is expected. Its instructions and tools take about 11,000 tokens. Web search doesn't work, and [other limits](server-api.md#responses-api) are listed with the API. To see the model's reasoning, set `show_raw_agent_reasoning = true`.
+Codex gives up on a reply after five quiet minutes unless `stream_idle_timeout_ms` is higher, and a request can wait longer than that behind another client. If the server has a key, add `env_key = "QUENCH_API_KEY"` and put the key in that variable.
+
+If `model_reasoning_effort` in your configuration names an effort the model doesn't have, Codex uses the next lower one. On a model that only turns thinking on or off, `medium` therefore turns it off. Pick one of the model's own efforts, or leave the setting out for its default.
+
+A catalog has to include the instructions that Codex works by. Quench sends the default ones of Codex 0.179.0, unchanged. A later version of Codex would use these too, instead of its own.
+
+Codex's instructions and tools take about 11,000 tokens. Web search doesn't work, and [other limits](server-api.md#responses-api) are listed with the API. To see the model's reasoning, set `show_raw_agent_reasoning = true`.
 
 ### Xcode
 

@@ -13,7 +13,7 @@ SERVER_STUB_PARTS = $$(ENGINE_OBJECTS) $(CHAT) $$(DECISION) $$(VISION) \
     server_lanes.o server_media.o server_media_http.o server_progress.o server_embed.o \
     server_http.o server_access.o server_connections.o server_paths.o \
     server_catalog_http.o server_cli.o server_help.o \
-    server_plan.o server_queue.o server_catalog.o server_memory.o) $$(REPLY_FORM)
+    server_plan.o server_queue.o server_catalog.o server_codex.o server_codex_text.o server_memory.o) $$(REPLY_FORM)
 
 $(OBJ)/tests/server_main_stub.o: src/server_main.c tests/server_stub_engine.h Makefile VERSION | $(OBJ)/tests
 	$(CC) $(CPPFLAGS) $(STRICT) $(JSON_CFLAGS) $(DEPFLAGS) -include tests/server_stub_engine.h -c $< -o $@

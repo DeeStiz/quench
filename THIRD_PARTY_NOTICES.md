@@ -28,6 +28,10 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## OpenAI Codex
+
+[server_codex_text.c](src/server_codex_text.c) holds the default instructions of [Codex 0.179.0](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/models-manager/prompt.md), unchanged. Quench sends them back to Codex in its model catalog. Copyright 2025 OpenAI, licensed under the Apache License 2.0, the same terms as Quench's own [LICENSE](LICENSE).
+
 ## Fish Audio Realtime1-Mini
 
 Quench downloads no speech weights during the build. The optional converter

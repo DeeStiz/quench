@@ -463,6 +463,8 @@ tests/chat_utf8_test.py
 mk/server_queue.mk
 src/server_catalog.c
 src/server_catalog_http.c
+src/server_codex.c
+src/server_codex_text.c
 src/server_embed.c
 src/server_lanes.c
 src/server_media_http.c

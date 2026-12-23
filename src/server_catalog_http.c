@@ -12,26 +12,28 @@
 #include <string.h>
 
 static json_t *describe_model(server *s, const model_slot *m, const qs_model_plan *plan,
-                              int opencode) {
+                              qs_list_format format) {
   uint32_t flags = qd_capabilities(m->arch);
   uint32_t media_caps = m->vision.ops ? m->vision.ops->capabilities : 0;
   flags = (flags & ~(QD_CAP_IMAGE | QD_CAP_AUDIO | QD_CAP_VIDEO)) |
           (flags & media_caps);
   // Match the tokenizer even for a renamed, text-only Dust checkpoint.
-  // Its fixed single-turn protocol cannot handle OpenCode conversations.
+  // Its fixed single-turn protocol cannot handle a coding agent's conversations.
   if (m->arch == QD_ARCH_QWEN35) {
     int consolidated;
     json_t *config = qd_load_model_config(m->dir, &consolidated, NULL, 0);
     int dust = qd_is_dust(config, m->dir);
     json_decref(config);
     if (dust) {
-      if (opencode)
+      if (format != QS_LIST_OPENAI)
         return NULL;
       flags &= ~QD_CAP_TOOLS;
     }
   }
-  if (opencode)
+  if (format == QS_LIST_OPENCODE)
     return qs_opencode_model(m->name, m->cache.capacity, flags, &m->thinking);
+  if (format == QS_LIST_CODEX)
+    return qs_codex_model(m->name, m->cache.capacity, flags, &m->thinking);
   static const struct { uint32_t flag; const char *key;
   } features[] = {{QD_CAP_CHAT, "chat"},
                   {QD_CAP_SAMPLING, "sampling"},
@@ -93,20 +95,20 @@ static json_t *describe_model(server *s, const model_slot *m, const qs_model_pla
                    qc_thinking_json(&m->thinking), "quench", meta);
 }
 
-json_t *model_json(server *s, uint32_t i, int opencode) {
+json_t *model_json(server *s, uint32_t i, qs_list_format format) {
   qs_model_plan plan;
   pthread_mutex_lock(&s->plan_lock);
   int planned = s->plan_ready[i];
   if (planned)
     plan = s->plans[i];
   pthread_mutex_unlock(&s->plan_lock);
-  return describe_model(s, &s->cfg->models[i], planned ? &plan : NULL, opencode);
+  return describe_model(s, &s->cfg->models[i], planned ? &plan : NULL, format);
 }
 
-json_t *discovered_json(server *s, const qs_entry *e, int opencode) {
+json_t *discovered_json(server *s, const qs_entry *e, qs_list_format format) {
   model_slot m;
   discovered_slot(s->cfg, &m, e);
-  return describe_model(s, &m, &e->plan, opencode);
+  return describe_model(s, &m, &e->plan, format);
 }
 
 static json_t *image_model_json(server *s, uint32_t i) {
@@ -229,7 +231,7 @@ static json_t *decision_model_json(server *s) {
                    "created", 0, "owned_by", "quench", "quench", meta);
 }
 
-void list_models(server *s, connection *c, int opencode) {
+void list_models(server *s, connection *c, qs_list_format format) {
   qs_entry *entries;
   int count = qs_catalog_list(s->catalog, &entries);
   if (count < 0) {
@@ -238,17 +240,17 @@ void list_models(server *s, connection *c, int opencode) {
   }
   json_t *list = json_array();
   for (uint32_t i = 0; i < s->cfg->model_count; ++i) {
-    json_t *row = model_json(s, i, opencode);
+    json_t *row = model_json(s, i, format);
     if (row)
       json_array_append_new(list, row);
   }
   for (int i = 0; i < count; ++i) {
-    json_t *row = discovered_json(s, &entries[i], opencode);
+    json_t *row = discovered_json(s, &entries[i], format);
     if (row)
       json_array_append_new(list, row);
   }
   free(entries);
-  if (!opencode) {
+  if (format == QS_LIST_OPENAI) {
     for (uint32_t i = 0; i < s->cfg->image_model_count; ++i)
       json_array_append_new(list, image_model_json(s, i));
     for (uint32_t i = 0; i < s->cfg->tts_model_count; ++i)
@@ -262,7 +264,9 @@ void list_models(server *s, connection *c, int opencode) {
     if (s->classifier)
       json_array_append_new(list, decision_model_json(s));
   }
-  respond_json(c, 200, json_pack("{s:s,s:o}", "object", "list", "data", list));
+  respond_json(c, 200, format == QS_LIST_CODEX
+                           ? json_pack("{s:o}", "models", list)
+                           : json_pack("{s:s,s:o}", "object", "list", "data", list));
 }
 
 json_t *lookup_non_llm(server *s, const char *id) {
