@@ -53,7 +53,7 @@ Target configs verified from Hugging Face:
 
 The config parser and tensor manifest ([`src/dense_gqa_config.c`](../src/dense_gqa_config.c)) and the Metal-free graph builder ([`src/dense_gqa_graph.c`](../src/dense_gqa_graph.c)) are in place and tested. The [shared decoder](#shared-decoder-for-standard-language-models) plan covers what is left.
 
-## Larger models and other Macs
+## Larger models
 
 ### `gpt_oss` 20B (`mlx-community/gpt-oss-20b-MXFP4-Q8`)
 
@@ -82,16 +82,9 @@ Verified from Hub `encoder/config.json` and model card:
 - 763B total parameters, 40 layers, `H = 5120`, `head_dim = 512`, `max_position_embeddings = 1M`.
 - Exceeds 48 GiB unified memory even at 2–4 bits/param; requires a dedicated SSD-streaming/Mac-Studio architecture and custom MLA/attention kernels. Not planned for the 48 GiB M5 Max target.
 
-### M1–M4 and 16–32 GiB Mac portability checklist
-
-[hardware.md](hardware.md) marks Apple GPU families 7–9 (M1–M4) as "expected to work, unverified". Without physical hardware, `quench check --memory-gib G --gpu-family F` only models assumed limits (two-thirds working set below 36 GiB, three-quarters from 36 GiB). Before promoting any family to verified on M1–M4:
-1. Run `make portable-test` and `tests/stage_test.py` on each target chip (check Metal 4 / simdgroup / residency-set limits and `currentAllocatedSize`).
-2. Run `build/plan_probe` and refresh [memory-planning.md](memory-planning.md) working-set and largest-buffer ratios.
-3. Verify BF16 and NVFP4 KV parity + thermal behavior on representative 4B/8B/27B checkpoints at 16, 24 and 32 GiB budgets.
-
 ## Shared decoder for standard language models
 
-Agreed December 22, 2026. Nothing in this section is built yet.
+Agreed December 22, 2026. The [template interpreter](#prompt-templates) is built, but no model uses it yet. The rest isn't built.
 
 Adding LFM3 changed 74 files and added 4,672 lines. Its engine loop, config reader, graph and memory planner alone are 1,537 lines, and much of that repeats what other families already have. Seven adapters carry 3,537 lines of loop code between them. Their code for pausing a turn is 73–100% the same text, and their code for copied drafts 97–99%.
 
@@ -166,7 +159,7 @@ Existing adapters stay as they are. This adds one more copy of the loop now, and
 
 #### Speed
 
-This is the main risk. Quench decodes slower than mlx-lm on all three dense models that both engines [ran on December 22](experiments.md#december-22-2026-seven-models-on-one-4096-token-prompt):
+This is the main risk. Quench decoded slower than mlx-lm on all three dense models that both engines [ran on December 22](experiments.md#december-22-2026-seven-models-on-one-4096-token-prompt):
 
 | 4-bit checkpoint | Quench, tokens/s | mlx-lm, tokens/s |
 | --- | ---: | ---: |
@@ -174,7 +167,7 @@ This is the main risk. Quench decodes slower than mlx-lm on all three dense mode
 | Qwen3.8 27B | 19.9 | 27.7 |
 | Gemma 4 12B | 38.8 | 48.8 |
 
-Qwen3 and Llama are dense too, so on today's kernels they would probably start with a similar gap. The Qwen3.5 decode work, still in progress, adds kernels that run the norm, the activation and the residual add inside the projection. An early version came close to mlx-lm on both Qwen models, though those numbers aren't in the repository yet. Its projection kernels aren't limited to Qwen3.5's layer sizes, so the shared decoder builds its decode step on them and merges after that work. Its own attention kernels follow the same approach.
+Qwen3 and Llama are dense too, so on today's kernels they would probably start with a similar gap. The [Qwen3.5 decode kernels](experiments.md#december-22-2026-qwen35-decode-kernels) run the norm, the activation and the residual add inside the projection. With them the 4B decodes at 174.7 tokens/s against 157.2 for mlx-lm, and the 27B at 33.8 against 31.6. The projection kernels aren't limited to Qwen3.5's layer sizes, so the shared decoder builds its decode step on them. Its own attention kernels follow the same approach.
 
 That should bring plain decoding about level with mlx-lm, not ahead of it. Drafts can go further when a reply repeats its prompt: in the same test, copied drafts took Gemma 4 12B from 38.8 to 116.6 tokens/s.
 
@@ -211,12 +204,12 @@ Each renderer in `src/chat_<family>.c` is written by hand against one version of
 
 DeepSeek-R1-0528-Qwen3-8B, the most downloaded `qwen3` build, has DeepSeek's template instead of Qwen's.
 
-A small interpreter would run the checkpoint's `chat_template` instead. The 31 checkpoints surveyed have 22 different templates. All of them parse with `if`, `for`, `set`, macros, about 20 filters and a few string methods. None uses includes, inheritance or recursion. The estimate is about 1,500 lines of C.
+A small interpreter ([`src/jinja.h`](../src/jinja.h)) runs the checkpoint's `chat_template` instead. The 37 checkpoints surveyed have 25 different templates, and it [gives the reference's prompts for all of them](experiments.md#december-22-2026-running-a-checkpoints-own-chat-template). None uses includes, inheritance or recursion.
 
 It replaces prompt rendering only, which is about 2,300 of the 6,000 lines in `src/chat*.c`. Reading replies (reasoning, tool calls) stays in C.
 
 - It parses the template when the model opens. An unsupported construct is refused by name and line.
-- Templates come with the download, so steps, nesting and output size are limited.
+- Templates come with the download, so steps, nesting and memory are limited.
 - It records which bytes came from messages, so text in a message can't act as a control token.
 - New families use it from the start. An existing renderer is replaced only after both give the same prompts for every installed model, and as a separate decision.
 
@@ -227,7 +220,7 @@ The split rules come from the tokenizer file, and an unknown pattern is refused 
 ### Order
 
 1. Tokenizer rules. Done.
-2. The template interpreter, compared with jinja2 and with today's renderers.
+2. The template interpreter, compared with jinja2 and with today's renderers. Done.
 3. The shared decoder, with Qwen3. It merges after the Qwen3.5 decode kernels and the shared weight formats, because it uses both.
 4. Llama. This is the first test of the 12-file, 400-line target.
 5. Text-only LFM3 and Ornith-1.5-9B.

@@ -199,6 +199,44 @@ static void override(void) {
   unsetenv("QUENCH_GPU_FAMILY");
 }
 
+// QUENCH_MACOS simulates an older macOS, and only that.
+static void macos_override(void) {
+  qd_hardware h = measured("Apple M5 Max", 10);
+  h.os_major = 27, h.os_minor = 3;
+  setenv("QUENCH_MACOS", "26.2", 1);
+  assert(qd_hardware_apply_override(&h) && h.os_major == 26 && h.os_minor == 2);
+  // The GPU is still the device's own, and everything measured on it applies
+  // but the 8-bit prompt kernels.
+  qd_gpu_support s = verdict(&h);
+  assert(!h.simulated && s.status == QD_GPU_VERIFIED && s.tuned && s.integer_units &&
+         !s.int8_prefill && !strcmp(s.generation, "M5"));
+  h.os_major = 27, h.os_minor = 3;
+  setenv("QUENCH_MACOS", "26", 1);
+  assert(qd_hardware_apply_override(&h) && h.os_major == 26 && !h.os_minor);
+  assert(verdict(&h).status == QD_GPU_UNSUPPORTED); // 26.0
+  h.os_major = 27, h.os_minor = 3;
+  setenv("QUENCH_MACOS", "27.2", 1);
+  assert(qd_hardware_apply_override(&h) && h.os_major == 27 && h.os_minor == 2);
+  static const char *const ignored[] = {"27.3", "27.4", "28", "28.0", "0",  "-1",   "",
+                                        "26.",  "26.x", "x",  " 26",  ".2", "26.2.1"};
+  for (size_t i = 0; i < sizeof ignored / sizeof *ignored; ++i) {
+    h.os_major = 27, h.os_minor = 3;
+    setenv("QUENCH_MACOS", ignored[i], 1);
+    assert(!qd_hardware_apply_override(&h) && h.os_major == 27 && h.os_minor == 3);
+  }
+  setenv("QUENCH_MACOS", "26.2", 1);
+  h.os_major = h.os_minor = 0; // version not read
+  assert(!qd_hardware_apply_override(&h) && !h.os_major);
+  // Both at once.
+  h.os_major = 27, h.os_minor = 3;
+  setenv("QUENCH_GPU_FAMILY", "9", 1);
+  assert(qd_hardware_apply_override(&h) && h.os_major == 26 && h.apple_family == 9);
+  s = verdict(&h);
+  assert(!s.tuned && !s.integer_units && !s.int8_prefill);
+  unsetenv("QUENCH_GPU_FAMILY");
+  unsetenv("QUENCH_MACOS");
+}
+
 int main(void) {
   assert(QD_MIN_APPLE_FAMILY <= QD_VERIFIED_APPLE_FAMILY &&
          QD_VERIFIED_APPLE_FAMILY <= QD_NEWEST_KNOWN_APPLE_FAMILY);
@@ -209,6 +247,7 @@ int main(void) {
   assumed_macs();
   measured_macs();
   override();
+  macos_override();
   puts("hardware verdicts: ok");
   return 0;
 }

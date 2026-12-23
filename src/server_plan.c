@@ -37,7 +37,9 @@ void qs_plan_model(const qs_model *m, const qd_hardware *hw, qs_model_plan *out)
                        .kv_nvfp4 = m->kv_nvfp4 ? 1 : 0,
                        .mtp_depth = -1,
                        .dflash_dir = m->dflash_dir && *m->dflash_dir ? m->dflash_dir : NULL,
-                       .no_dspark = m->no_dspark};
+                       .no_dspark = m->no_dspark,
+                       .prefill = m->prefill,
+                       .hardware = hw};
   if (!qd_plan_eval(c, &o, &out->plan, out->note, sizeof out->note)) {
     out->max_fits = qd_plan_max_capacity(c, &o, hw, QD_FIT_YES);
     out->max_tight = qd_plan_max_capacity(c, &o, hw, QD_FIT_TIGHT);

@@ -158,6 +158,8 @@ struct qd_model {
   uint32_t pending_delta;
   // qd_model_fast_decode: fused HC down+inject, simd_sum up+mix, router-overlapped MoE.
   int fast_decode;
+  // qd_model_matrix_verify: verify seven or more rows on the matrix units.
+  int matrix_verify;
   // qd_model_quant_kv: QAT-native NVFP4 KV cache (160 B/row, 3.2x smaller).
   int quant_kv;
   uint32_t ple_slot;

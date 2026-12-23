@@ -5,9 +5,9 @@
 #include <stdio.h>
 
 int mg15_prefix_key(const char *target, const char *assistant, const char *library,
-                    uint32_t capacity, uint32_t chunk, uint8_t key[32]) {
+                    int int8_prefill, uint32_t capacity, uint32_t chunk, uint8_t key[32]) {
   // Bump for any incompatible layout or change in prefix arithmetic.
-  return qp_model_namespace_hash("muse_glimmer", "bf16", 1, target, assistant,
+  return qp_model_namespace_hash("muse_glimmer", int8_prefill ? "bf16-a8" : "bf16", 1, target, assistant,
                                  library, capacity, chunk, key);
 }
 

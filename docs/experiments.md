@@ -276,6 +276,41 @@ At the first rejected proposal, the target's ID was the draft's second choice 33
 | Exact codes with per-group scaling in the tile | 88 ms for all projections against 45 for the half tile. | Dropped. |
 | Attention split counts as powers of two, as in LFM3 | Only the first 4,096 positions can change, because the count is fixed after that. Three recordings starting at 1,636–2,550 positions, replayed twice per process in two alternating passes against `da2c9cb`, first replay: essay 40.2 → 39.4 IDs/s, rewrite 98.6 → 97.4, tool call 143.3 → 134.8. The unchanged build's second replay in a process was only about 1% faster than its first, so new saved graphs cost little next to Glimmer's longer steps. | Dropped. |
 
+## December 22, 2026: 8-bit prompt inputs for Muse Glimmer
+
+[8-bit prompts](int8-prefill.md) round the inputs of the attention and feedforward projections while a prompt is read. Kernel times are medians of seven to nine alternating rounds at 2,048 rows on the 48 GiB M5 Max, for the 6,656 → 19,968 and 19,968 → 6,656 matrices. Two sessions are quoted, and the BF16 kernels took 10.7 and 13.3 ms in the first, 9.3 and 9.8 ms in the second. Compare only times from the same session. Accuracy is against FP32 on the CPU over 512 positions of a document, where BF16 has a mean KL of 0.0002. **Shipped as an option, off by default.** In the engine it cut the time to the first token of an 8,192-token prompt from 12.96 to 8.74 s, and replies to four long prompts scored 0.45% worse ([speed and quality](int8-prefill.md#quality)).
+
+| Idea | Result | Decision |
+| --- | --- | --- |
+| One rounding step per 256 inputs instead of one per token | The [pilot](muse-glimmer-engines.md#int8-prefill-quality) and the checkpoint's own recipe use one step per token: mean KL 0.0207, 41 of 512 top choices changed. A step per block gives 0.0023 and 13. The rounding moves an input vector by 1–2% instead of 4–9%. The best kernel with block steps was also the fastest one tried. | Kept. |
+| A zero point per block, so its smallest and largest values take the end codes | Mean KL 0.0023 → 0.0011, 13 → 11 of 512 top choices changed. That study always kept zero inside a block's range. The kernel does not, so its steps are the same size or smaller. Second session: 5.83 → 5.86 ms and 6.28 → 6.26 ms. A whole feedforward block took 19.0 ms without and 19.8 ms with it, within the spread of both (17.7–21.9 and 17.8–22.2), against 30.8 ms in BF16. | Kept. |
+| Weight codes unpacked to bytes in threadgroup memory, signed 8-bit products in 64 × 64 tiles | First session: 10.7 → 5.6 ms and 13.3 → 8.4 ms. Second: 9.3 → 5.8 ms and 9.8 → 6.3 ms. Packing the inputs adds 0.05 and 0.25 ms. The products alone, without scales, take 6.0 and 6.4 ms, so the unpacking and scaling cost little. | Kept. |
+| Packed 4-bit weights read in place by the matrix units | First session: 8.3 and 9.0 ms with signed inputs, 8.3–8.8 and 9.2–9.5 ms with unsigned inputs and weights. | Dropped. |
+| One SIMD group per tile, or 64 × 128 tiles | First session: 14.2 and 15.3 ms for the first matrix. | Dropped. |
+| 8-bit inputs from 64 rows up, not only for full chunks | Second session, 64 rows: 0.39 → 0.31 ms and 0.52 → 0.43 ms. | Kept. |
+| One kernel for gate, up and SwiGLU, as the BF16 path has | First session: 17.4 ms at best, against 21.4 ms for the BF16 kernel. Second: 12.5 ms for two separate products (symmetric rounding), against 19.9 ms. | Two separate products. The second multiplies into the gate's output in place, so it needs no buffer. |
+| 8-bit inputs for the DFlash-2 assistant | Its context projection is 33,280 inputs wide, past the buffer sized for the target, which a graph test caught before any run. Its share of the prompt time was not measured. | The assistant stays in BF16. |
+
+## December 22, 2026: trials for 8-bit prompts in MLX files, and Metal 4.1 FP8
+
+Kernel timings and CPU studies on the 48 GiB M5 Max. None of these kernels has run in the engine, so nothing here is a speed claim for a model.
+
+MLX files keep one scale per 64 weights, too few for one matrix product. The trial re-rounds each 256 weights to signed bytes with one step while it unpacks them. Times are medians of nine rounds for 5,120 ↔ 17,408 matrices, the size of Qwen3.8 27B's feedforward layers. KL is against FP32 on the CPU, over 512 positions of one document for Qwen3.5 4B and 256 for Qwen3.8 27B.
+
+| Idea | Result | Decision |
+| --- | --- | --- |
+| 8-bit inputs with one step per 256, weights re-rounded | A feedforward block: 26.4 → 18.9 ms at 2,048 rows, 7.2 → 4.4 at 512, 1.76 → 1.25 at 128. Mean KL 0.0110 for the 4B and 0.0029 for the 27B, against 0.0004 for both in BF16. | Open: try it in the engine. |
+| The same with a zero point per block | Mean KL 0.0054 and 0.0019. The trial kernel took 19.3 ms and is wrong: 3–5% from the exact sum of its own codes, where the kernel without a zero point is within 0.5%. | Open: fix the kernel first. |
+| One step per token | Mean KL 0.0530 and 0.0344. | Dropped. |
+| Gemma 4 | FP32 itself scored a perplexity above 4,000 on the document, with and without `<bos>` for the 12B. The cause is not known, so its numbers are not used. | Open: compare with unmodified mlx-lm. |
+
+Metal 4.1 multiplies FP8 weights directly. Only Nemotron Decision has such weights, in 99 projections with 24% of its multiply-adds. The estimates add up kernel medians for those projections.
+
+| Idea | Result | Decision |
+| --- | --- | --- |
+| Native FP8 products | 30.9 → 14.1 ms per read at 128 rows, 75.7 → 52.7 at 512 and 269.8 → 214.8 at 2,048. Whole reads take 171 ms at 232 tokens, 672 at 670 and 5,429 at 2,183, so the saving would be about 11%, 4% and 1%. | Not enough alone for a second shader library. The whole 4.0 and 4.1 libraries have still to be compared. |
+| Metal 4.0 products that expand FP8 inside the tile | 17.9, 59.2 and 237.0 ms, with the same accuracy. Most of the gain comes from no longer writing expanded weights to memory. | Open: this one also runs on macOS 26. |
+
 ## December 22, 2026: LFM3-VL and its DFlash2 draft
 
 Tokens per second are over the same [16 prompts](lfm3.md#speed), greedy then sampled, on the 48 GiB M5 Max. Plain decoding ran at 255–267 on the 4-bit model and 127–128 on BF16. Runs in different GPU sessions vary by about 10%, so compare within a row.
@@ -321,9 +356,150 @@ Seven checkpoints on the 48 GiB M5 Max in one exclusive window, `quench-generate
 | Nemotron 3.5 Lightning 30B-A3B, 4-bit | 117.6 | 116.6 | 1.13 s | 17.09 GiB | 112.3 | 1.50 s |
 | Muse Glimmer 1.5 30B, INT4 | 23.4 | — | 7.52 s | 13.78 GiB | did not load | — |
 
-Plain decoding is slower than mlx-lm on the 4B, the 27B, Gemma 4 12B and Cascade-3, and faster on Gemma 4 26B-A4B and Lightning. On the 4B the gap grows with the context: 132.6, 124.4 and 72.7 tokens/s at 160, 4,096 and 16,384 prompt tokens, against 156.6, 148.1 and 127.4 (two runs of 192 tokens at the first and last length).
+Plain decoding is slower than mlx-lm on the 4B, the 27B, Gemma 4 12B and Cascade-3, and faster on Gemma 4 26B-A4B and Lightning. On the 4B the gap grows with the context: 132.6, 124.4 and 72.7 tokens/s at 160, 4,096 and 16,384 prompt tokens, against 156.6, 148.1 and 127.4 (two runs of 192 tokens at the first and last length). The [Qwen3.5 decode kernels](#december-22-2026-qwen35-decode-kernels) have since changed the 4B and the 27B.
 
 Every setting repeated its own IDs in all rounds. Copied drafts changed one reply, on Gemma 4 12B from output 62. They pay off where the reply repeats the prompt: Gemma 4 copied 209 of 210 and 216 of 223 proposed tokens, the other models at most 25. The Glimmer adapter has no copied drafts.
+
+## December 22, 2026: running a checkpoint's own chat template
+
+A small interpreter in C (`src/jinja_*.c`) runs the `chat_template` of a checkpoint, and [`src/chat_template.c`](../src/chat_template.c) turns a request into what the template expects. No model uses them yet. The reference is `apply_chat_template()` in transformers 5.25.1 with Jinja2 3.1.6.
+
+| Check | Result |
+| --- | --- |
+| 24 installed checkpoints, 19 requests with three settings each | Same text and token IDs, or refused by both. One difference is intended: a control token's name typed in a message stays text. DeepSeek's template has no place for tools. The reference drops them, Quench refuses the request. |
+| 25 templates from 37 checkpoints, 920 random conversations each | Same text, or refused by both. |
+| 20,000 random templates and 1,200 damaged copies of real ones | Same text, or refused by name and line. An iterator can't be used again after a loop or filter took part of it, because Python's result depends on how far it got. |
+| Upper and lower case of every Unicode character, value of every decimal digit | Same as Python 3.15. The C library on macOS got 220 of them wrong, `Ύ` among them, so the interpreter has its own table. |
+| Templates written to hang or to fill memory | Each ended within 7 s in a build with sanitizers, using at most 330 MiB. |
+| Speed on an x86 Linux worker | 82 messages take 0.3–2.7 ms. 4,002 messages (2.4 MB) take up to 70 ms, except on Gemma 4 (0.36 s) and gpt-oss (0.54 s). |
+
+The interpreter is about 4,000 lines plus a generated table, where the [design](roadmap-models.md#prompt-templates) estimated 1,500.
+
+The renderers in `src/chat_<family>.c` were then compared with the templates on 1,000 random conversations, with the same settings for thinking. Text parts were joined and `developer` messages renamed to `system` first. Counts are of conversations that both accept:
+
+| Checkpoint | Both accept | Same text | Where the rest differ |
+| --- | ---: | ---: | --- |
+| Nemotron 3.5 Lightning | 1,000 | 1,000 | |
+| Qwen4 text export | 986 | 986 | |
+| LFM3-VL 2B | 986 | 986 | |
+| Qwen3.8 27B | 977 | 977 | |
+| Muse Glimmer 1.5 | 461 | 461 | The template also adds the current date, which was removed for this count |
+| Inkling-2 Mini | 845 | 729 | Quench can drop the reasoning of earlier turns, the template can't |
+| Qwen3.5 4B | 977 | 947 | A stray `</think>` in a reply |
+| Cascade-3 | 1,000 | 873 | Blanks around the text before a tool call |
+| Gemma 4 12B | 349 | 260 | `null` arguments, `response` schemas, text next to a call that has no result yet |
+| Ornith-1.5 9B | 977 | 384 | The renderer drops the reasoning of earlier turns, the template keeps it |
+
+Dust isn't listed because its renderer has a fixed prompt of its own. The random conversations are full of blanks, stray tags and odd schemas, so these shares don't describe ordinary use. Gemma's renderer also refused 331 conversations that its template accepts. One cause matters in practice: a tool parameter with `anyOf`, `$ref`, a list of types or no type fails the whole request.
+
+**Decision.** New families use the template, and existing renderers stay. The agreed rule replaces one only when both give the same prompts for every installed model. Ornith and Gemma 4 can't meet that rule, because their renderers are the side that is wrong or refuses. Making an exception for those two is proposed, not decided. The Qwen4 oQ builds and NemoChonk come without a template, so they keep their renderers.
+
+## December 22, 2026: Qwen3.5 decode kernels
+
+The [seven-model comparison](#december-22-2026-seven-models-on-one-4096-token-prompt) found plain decoding slower than mlx-lm on the 4B and the 27B. Decode steps now have [kernels of their own](server-api.md#qwen35-decode-kernels) on every supported GPU ([`src/qwen35_step.metal`](../src/qwen35_step.metal)). `QUENCH_QWEN35_DECODE=rows` keeps the old ones.
+
+Decode tokens/s on the 48 GB M5 Max, medians with the range, over alternating fresh processes that write 256 greedy tokens for the README's rename prompt. The window was limited to ten minutes: the 4B got three rounds, and the 27B two and a third mlx-lm run. The Mac was not idle, and Quench's thermal state was 1 in every 27B run. The decode kernels were ahead of `main` and of mlx-lm in every round, by 4 to 12% over mlx-lm on the 4B and by 6 and 21% on the 27B. Quench is `main` at [`cc801e0`](https://github.com/DeeStiz/quench/commit/cc801e076bbfa3e2bc1c78474d0d9ae0d8f975e2) and the decode kernels at [`2de68b7`](https://github.com/DeeStiz/quench/commit/2de68b7a75349fd495310988c68103dc739142cd) without drafts. mlx-lm read each prompt once before the timed pass. [Data](../benchmarks/qwen35-decode-2026-12-22.csv).
+
+| Model and prompt | mlx-lm | `main` | Decode kernels | Output against `main` |
+| --- | ---: | ---: | ---: | --- |
+| Qwen3.5 4B, rename, 4,096 IDs | 157.2 (154.6–160.3) | 130.4 (122.9–130.9) | 174.7 (161.0–179.1) | differs from output 105 over 256 |
+| Qwen3.8 27B, rename, 4,096 IDs | 31.6 (28.2–31.9) | 25.5 (23.4–27.7) | 33.8 (33.6–34.1) | differs from output 47 over 256 |
+
+The first token still comes later than mlx-lm's: 1.02 s against 0.66 s on the 4B and 6.11 s against 5.21 s on the 27B, medians. Prompts keep their kernels, and `main` took 0.98 and 7.03 s.
+
+Dust, Sabi-Noema and the 0.8B passed the accuracy and copied-draft checks below but were not timed.
+
+**Where the time went.** GPU time per step at 4,096 keys, from per-dispatch timestamps:
+
+| 4,096 keys | 4B before | 4B now | 27B before | 27B now |
+| --- | ---: | ---: | ---: | ---: |
+| One row, whole step, quiet GPU | 7.62 ms | 5.57 ms | 34.2 ms | 28.4 ms |
+| One row, stamped | 9.13 | 6.53 | 49.9 | 34.4 |
+| Products, with the small operations now inside them | 6.00 | 5.86 | 40.0 | 32.1 |
+| Attention, with its norms, RoPE and append | 1.87 | 0.32 | 4.0 | 1.3 |
+| Residual adds and norms on their own | 0.63 | in the products | 3.0 | in the products |
+| Recurrence | 0.25 | 0.27 | 1.1 | 0.8 |
+| Eight-row verify block, stamped | 18.8 | 14.9 | 92.3 | 82.8 |
+
+Stamps add time to every dispatch, and the 27B's stamped rows ran on a warm GPU. The quiet 27B step was timed one product rounding earlier (see the dropped 16-channel sums below), which left the 4B's one-row time unchanged.
+
+**The prototype.** It changed two things: the shared attention from 256 keys, and the 4-bit products of shapes with a multiple of 512 channels. Decode tokens/s over two rounds of alternating fresh processes without drafts, on the 48 GB M5 Max:
+
+| Model and prompt | mlx-lm 0.32.3.dev8 | `main` | Prototype | Output against `main` |
+| --- | ---: | ---: | ---: | --- |
+| Qwen3.5 4B, 4,096 IDs | 151.0, 150.6 | 127.6, 127.7 | 156.1, 156.1 | identical over 192 |
+| Qwen3.5 4B, 16,384 IDs | 136.0, 134.1 | 80.7, 77.7 | 134.1, 130.5 | first difference at output 99 |
+| Qwen3.8 27B, 4,096 IDs | 26.0, 24.8 | 18.7, 19.4 | 23.1, 23.6 | identical over 128 |
+
+Against a 32-bit CPU reference on the 4B over 96 steps, mean KL was 0.000238 for `main`, 0.000285 for the prototype and 0.000260 for mlx-lm, with the same top pick 96 of 96 times in all three. The 27B was still about 8% behind. Its 34.4 ms step spent 28.0 ms in products and 2.9 ms in 128 norm calls, which is why the kernels now fuse the small operations.
+
+**What changed.**
+- Attention: every query head used to read the keys and values of its key/value head again. One SIMD group now walks a run of keys for all of them and keeps each head's running softmax in registers. A second kernel merges the runs. It uses 64 runs, or 128 with six query heads per key/value head.
+- Products: a packed weight is rebuilt to F16 where the old kernels round it to BF16, which cuts that rounding error to an eighth. One row reads 16 channels per lane at a time. A verify block reads 8 at a time in the same order, because its sums need the registers.
+- Small operations: norms, SiLU gates, the short convolution, residual adds and output gates run inside the projections beside them.
+
+**Accuracy.** The rounding change is intentional, so the kernels are held to an [accuracy rule](server-api.md#qwen35-decode-kernels) instead of equal bits. `make qwen35-decode-accuracy` forces the row kernels' greedy IDs through the decode kernels for 64 steps. Every pick must stay within 0.5 logits of the reference's best and in its top five, and the mean KL divergence at or below 0.005:
+
+| Checkpoint | Mean KL after 27, 600 and 3,000 IDs | Picks changed | Largest gap of a changed pick |
+| --- | --- | ---: | ---: |
+| Qwen3.5 0.8B | 0.00031, 0.00047, 0.00017 | 1 of 192 | 0 |
+| Qwen3.5 4B | 0.00048, 0.00037, 0.00052 | 3 of 192 | 0.0625 |
+| Qwen3.8 27B | 0.00029, 0.00089, 0.00070 | 2 of 192 | 0.0625 |
+| Dust 9B | 0.00018, 0.00020, 0.00024 | 0 of 192 | — |
+| Sabi-Noema | 0.00042, 0.00025, 0.00034 | 1 of 192 | 0 |
+
+Against a 32-bit CPU reference on the 4B, 256 forced steps per prompt. The decode and row kernels differ by less than the noise (95% interval of the mean's change: −0.00005 to +0.00001 and −0.00007 to +0.00002):
+
+| Mean KL (steps with the reference's top pick) | 512 IDs | 4,096 IDs |
+| --- | ---: | ---: |
+| mlx-lm | 0.000190 (256) | 0.000261 (254) |
+| Row kernels | 0.000184 (256) | 0.000189 (254) |
+| Decode kernels | 0.000166 (256) | 0.000165 (254) |
+
+**Copied drafts.** A verify block runs each row through the same operations in the same order as a one-row step. Rows, rollbacks and whole replies matched plain decoding bit for bit on all five checkpoints. When a copy ends with the history, Qwen3.5 now repeats its period to fill the block, because the new kernels take as long for a short block as for eight rows (4B: 12.9 ms for two rows, 9.8 before).
+
+| Model and prompt | `main` with copies | Decode kernels with copies | Copies accepted, blocks | Output against plain |
+| --- | ---: | ---: | ---: | --- |
+| Qwen3.5 4B, rename, 4,096 IDs | 123.0 (112.6–123.4) | 172.1 (163.9–175.6) | 1 of 7 in 1; 1 of 14 in 2 | identical over 256 |
+| Qwen3.8 27B, rename, 4,096 IDs | 28.9 (27.7–30.1) | 55.3 (53.0–57.5) | 25 of 35 in 5; 125 of 132 in 19 | identical over 256 |
+
+The 27B's two copied-draft speeds are not comparable. Its reply parts from the one on `main` at output 47 and quotes the prompt's code sooner, as mlx-lm's reply does, so there is more to copy.
+
+**Tried and dropped.**
+
+| Trial | Result |
+| --- | --- |
+| A cut-over length for the new attention | The prototype gained nothing at 512 keys. The fused step is faster at every length tried. GPU ms per step at 32, 128, 4,096 and 16,384 keys: 5.98 → 5.10, 6.01 → 5.13, 7.44 → 5.37 and 11.79 → 6.07 on the 4B, and 31.79 → 28.41, 31.60 → 27.86, 34.15 → 28.38 and 43.32 → 30.20 on the 27B. One path serves every length. |
+| Runs per query head, µs per layer | At 4,096 keys with four query heads per key/value head: 37.9 with 64 runs, 39.9 with 128. With six: 45.6 and 43.0, and 201 against 155.5 at 16,384 keys. 256 runs gave no consistent gain. |
+| Keys per softmax rescale | Two instead of one cut 43.7 to 37.9 µs (four heads) and 57.6 to 45.6 µs (six) at 4,096 keys with 64 runs. Four gave no consistent gain. |
+| Queries held in BF16 | No consistent gain. |
+| Four weight columns per SIMD group for one row | 7.13 against 6.35 ms per step on the 4B, 41.0 against 38.1 on the 27B with two columns. |
+| The gated norm apart from the recurrence | 7.28 against 7.13 ms on the 4B, 40.6 against 41.0 on the 27B. |
+| Verify blocks with a run-time row count | The sums left the registers: eight rows took 31.4 against 21.4 ms on the 4B and 164.9 against 86.1 on the 27B. A constant 8 x 4 block fixed that. |
+| Summing the codes of 16 channels before the scale and bias, as `affine_vector_rows_q4_r2` does | As fast as F16 weights for one row (5.38 and 5.39 ms on the 4B), but eight rows took 15.5 ms against 13.6 for the old kernels on the 4B and 77.0 against 61.1 on the 27B. |
+| Weights rebuilt to F32 | 5.51 ms for one row on the 4B, and eight rows no longer fit the registers: 279 against 162 µs for the 27B's gate product. |
+| Three pointers per weight column instead of one offset | Eight-row products took 278 against 162 µs with pointers. With offsets they took 199 against 192 (27B gate). `metal-tt` can show this without a GPU: its native code records how many registers a kernel takes, in an undocumented field. The slow variants took 116 to 126 on the M5 Max, the final kernels 97 to 101 and the old ones 106. |
+| 1,024-ID prompt chunks on the 4B | 5.92 and 5.90 s to the first ID against 6.33 and 6.09 s with 2,048 at 16,384 IDs, and no difference at 4,096. Not enough to change the default. |
+
+**Gemma 4 12B's stray copied token.** In the seven-model runs copied drafts changed the 12B's reply from output 62. This is 16-bit rounding at an unstable spot, not an engine bug. Quench's hidden states were slightly closer to a 32-bit reference than mlx-lm's on a typical token, and at output 69 both engines missed the 32-bit pick.
+
+## December 22, 2026: preparing for M1 to M4
+
+Nobody has run Quench on these chips yet. These results are from the 48 GiB M5 Max.
+
+| Idea | Result | Decision |
+| --- | --- | --- |
+| Name the oldest macOS when linking the shaders | Every library built so far, 0.1.1 included, was marked as needing macOS 27.3, because the link named no version. Marked for 26.2, it gave the same IDs on Qwen3.5 4B and Inkling-2 at 512 and 8,192 tokens. | Fixed. `make shader-version-test` checks the finished library. |
+| Compile the kernels for M1 to M4 on this Mac | Apple's offline compiler, `metal-tt`, translates all 511 kernels without tensor operations for M1, M2, M3, M4 and M5 Max. It refuses the other 93 for every GPU. | `make older-gpu-test`. |
+| Look for thread groups that an M1 cannot run | 29 kernels are dispatched with 512 or 1,024 threads. By the registers in the compiled code, an M1 or M2 allows at least that many for each. | They fit, so no narrower versions. |
+| Qwen3.5 prompts without matrix units | On Qwen3.5 4B the row kernels took 4.3 to 4.5 times as long to the first token at 512, 2,048 and 8,192 tokens, with the same IDs. | Still the default below family 10, until someone measures both on such a chip. |
+| Run every model with the defaults of an M3 or M4 (`QUENCH_GPU_FAMILY=9`) | Of 16 models at 512 and 2,048 tokens, 15 copied the expected text and NemoChonk went wrong at the same tokens as on family 10. The stage, fusion, shortlist and verification tests passed too. | No fix needed. |
+| Tune on families 7 to 9 | It had been refused there. Allowed, it finishes as family 7 and as family 9, and the tuning test passes. The three runs differed only in the first two thread-group choices, on one GPU, so that is noise. | `quench tune` runs on every accepted GPU. |
+| Read prompts a few rows at a time, to avoid tensor operations | At 2,048 tokens it took 6 times as long on Gemma 4 12B, 7 to 11 on Inkling-2, Nemotron-H and LFM3, 16 on Muse Glimmer and 24 on Qwen4. | Not a default. The [estimates](hardware.md#kernels-with-tensor-operations) put tensor operations ahead on every chip. |
+| Shorter prompt steps on older chips | macOS let one step of 14.6 seconds finish. With Qwen3.5's row kernels, steps of 512 took 2.5 seconds instead of 2.8 on the 4B and 14.1 to 15.3 instead of 13.8 to 14.6 on Qwen3.8 27B. | Left at 2,048. If macOS stops a step on a slower Mac, 512 costs little. |
+| Choose between the two by timing them on the user's Mac | Not built. It would delay the first start to settle a question that [one report per chip](testing-other-macs.md) answers. | Left open. |
+| Pick Gemma 4's greedy token before the logit cap | Near its limit of 30 the BF16 cap gives one value to raw logits from 87.5 to 103.5, so a tie would go to the smallest ID. Leaving the cap out did not change a wrong copy on the 26B-A4B or the 12B: the logits there were far below the limit, and mlx-lm went wrong at the same tokens. | Not changed. |
+| `xcrun metal` in place of `xcrun -sdk macosx metal` | On this Mac the second reports a missing Metal Toolchain although it is installed. The first finds it. | Changed, so a build from source works without `METALC`. |
 
 ## December 22, 2026: split rules from the tokenizer file
 
@@ -372,16 +548,240 @@ These rows all start from one reading of the story, and Supertonic speaks it a l
 | Groups of 128, as in `Uncensored-QAD-Q4-MLX` | The kernels pass the same tests at 128. No such file has been run. | Refused for now. |
 | [Shorter vocabulary](muse-glimmer.md#native-dflash-2) for the assistant | It gathers rows of a packed head. | Off for MLX files. Its cost was not measured. |
 
-**Meta's INT4 file exceeds the draft test's limit from 6 rows.** `tests/muse_glimmer_draft_gpu.py` read each BF16 score with its bytes swapped, so its limit for wide blocks (KL 0.03 from plain decoding) never applied. Read correctly, the MLX file passes and the INT4 file does not. `main` runs the same operations with the same kernels on that file, so MLX support did not cause this.
+## December 22, 2026: wide draft blocks for Glimmer's INT4 file
 
-| Turns of the test, INT4 file | Up to 5 rows | 6 rows | 16 rows |
+Draft blocks of 6 to 16 rows use [matrix kernels](muse-glimmer-performance.md#sixteen-row-verification) that round differently from plain decoding. `tests/muse_glimmer_draft_gpu.py` allowed the final scores of a turn a KL of 0.03 from plain decoding. It had read each BF16 score with its bytes swapped, so the limit never applied. Read correctly, the [oQ4e file](#december-22-2026-mlx-files-for-muse-glimmer) passes and Meta's INT4 file does not. MLX support did not cause this: the INT4 file runs the same operations as before.
+
+**On the test's old prompt, two turns decide.** That prompt repeats one line 330 times. An FP32 pass on the CPU scored seven of its 22 turns, with those over the limit among them. KL to FP32 at the end of each turn:
+
+| Prompt IDs, reply IDs | Plain | 6 rows | 16 rows |
 | --- | --- | --- | --- |
-| 500-ID prompt, 4 IDs | same as plain | KL 0.367 | KL 0.367 |
-| 2,041-ID prompt, 5 IDs | same as plain | last ID differs | last ID differs |
-| 2,041-ID prompt, 39 IDs | same as plain | KL 0.031 | KL 0.014 |
-| The other 19 | same as plain | KL 0.013 or less | KL 0.013 or less |
+| 500, 4 | 0.1865 | 0.0437 | 0.0437 |
+| 2,041, 5 | 0.0904 | 0.2472 | 0.2472 |
+| 2,041, 39 | 0.0045 | 0.0279 | 0.0094 |
+| 3,000, 4 | 0.0107 | 0.0251 | 0.0251 |
+| 4,111, 17 | 0.0037 | 0.0023 | 0.0033 |
+| 900, 3 | 0.0026 | 0.0026 | 0.0026 |
+| 1,500, 6 | 0.0022 | 0.0023 | 0.0023 |
+| Mean | 0.0430 | 0.0501 | 0.0477 |
 
-On the 500-ID prompt the top ID stays the same but gets 71% instead of 33%. Of 353 draws, 7 differ at 6 rows and 8 at 16, within the test's limit of 5%. The cause is open. An FP32 pass over these turns is under way, to show which side is right.
+The first two rows decide the mean. Without the first, wide blocks are 2.7 and 2.5 times as far from FP32 as plain decoding. Without the second, they are 0.5 and 0.4 times as far. On the first, the top ID gets 33% in plain decoding, 71% in wide blocks and 60% in FP32. On the second, wide blocks draw a last ID that neither plain decoding nor FP32 prefers.
+
+**On ordinary text, wide blocks are as close to FP32 as plain decoding.** Four prompts of 153 to 2,727 IDs, scored over the first 32 IDs of each reply, with every block at full width (`make muse-glimmer-wide-test`). The rule was set before the run: a mean KL of at most 1.25 times plain's, at most 2 more positions above 0.03, and at most 2 fewer of FP32's top IDs.
+
+| 128 positions | Plain | 6 rows | 16 rows |
+| --- | --- | --- | --- |
+| Mean KL to FP32 | 0.00028 | 0.00029 | 0.00030 |
+| Positions above 0.03 | 0 | 0 | 0 |
+| FP32's top ID chosen | 128 | 128 | 127 |
+
+Both widths pass. The largest single change was from 0.0040 to 0.0102, at 16 rows.
+
+**The draft test now checks every position.** It moved to ordinary text for wide blocks, on sampled and greedy turns of up to 4,160 IDs. The INT4 file failed two versions of its limits:
+
+| Check against plain decoding | Result at 6 and at 16 rows |
+| --- | --- |
+| Last row of each turn, KL below 0.03 | at most 0.00096 |
+| Draws that differ, at most 5% | the same 25 of 381 |
+| Row behind every ID, KL below 0.03 | 0.373 at the 29th ID after a 4,100-ID prompt |
+
+- **Draws are no measure of accuracy.** The sampler walks the candidates in order of score, so two near-tied IDs that swap places change the draw while the distribution hardly moves. In the FP32 comparison above, a random draw would differ from plain decoding's at 0.93% of positions with FP32's own scores, 0.39% with 6 rows and 0.88% with 16. On one final row with a KL of 0.0005 the chance is 34%. The test now counts these draws without a limit. `--rows` saves the scores.
+- **One sampled turn moves the mean.** The replies of eight of the test's turns were scored with FP32 too:
+
+| 247 positions of the draft test | Plain | 6 and 16 rows |
+| --- | --- | --- |
+| Mean KL to FP32 | 0.00264 | 0.00433 |
+| Median | 0.00060 | 0.00057 |
+| Positions above 0.03 | 6 | 6 |
+| FP32's top ID chosen | 238 | 237 |
+| Mean without the 4,100-ID turn | 0.00172 | 0.00147 |
+
+The mean is 1.64 times plain's, over the 1.25 of the rule above. The turn with the 4,100-ID prompt causes all of it, with three positions that go from 0.006, 0.162 and 0.039 to 0.177, 0.261 and 0.217. Resampling the positions puts the ratio anywhere from 1.0 to 2.5. The scores themselves are equally precise: over FP32's 1,000 best IDs, the error of wide blocks is 1.01 times plain's (geometric mean) on these positions and on the 128 above. So rounding differs without being larger, and a few positions turn it into a visible change. Plain decoding has such positions too, up to 0.162.
+
+**Decision: the limit stays at 16 rows, and the draft test allows a few far positions.** At most 5% of positions may be above 0.03 from plain decoding, and the median must stay below 0.001. The INT4 file has 12 of 381 (3.1%) and 0.0004 at both widths. These limits were chosen after seeing those results. They catch an error in most rows, but one wrong row in a long reply would pass. `make muse-glimmer-wide-test` compares with FP32.
+
+## December 22, 2026: NemoChonk copies a ledger wrongly
+
+`quench bench` gives a model the start of a copy, so the right reply is known. NemoChonk's was wrong at two of three lengths. The same prompts went through the CPU reference (`tools/nemochonk_reference.py`), with the converted weights and with Mistral's release. All sides read the same tokens up to the engine's first mistake.
+
+| Prompt, reply token | Engine: its choice, right token | Reference, converted weights | Reference, Mistral's release |
+| --- | --- | --- | --- |
+| 512, 33rd | 21.5, below 11.25 | same wrong token: 19.3, 8.5 | same wrong token: 18.2, 4.7 |
+| 2,048, 54th | 16.9, 11.4 | right token: 16.6, 18.2 | right token: 3.7, 28.7 |
+| 2,048, 49th, right on all sides | five leading scores | within 0.8 | not comparable |
+
+- **512 tokens:** the model does this, not the engine or the conversion. Given the right reply so far at each step, the reference picks 121 of 128 tokens correctly with the converted weights and 118 with the release. The reference is Quench's own reading of the architecture, so an error in that reading would show on both sides.
+- **2,048 tokens:** rounding decides this token. The converted weights leave it a thin margin (1.6 logits, against 25 with the release). Experts that nearly tie then turn rounding into a different answer. No kernel or key-selection error was found, so the engine and the check stay as they are.
+
+**What decides the 54th token.** One reference pass ran five variants of the converted weights over the same 2,175 IDs (411 s on the CPU). The last two add rounding to every block's inputs and updates, and nothing else.
+
+| Run | Right token | Engine's wrong token |
+| --- | ---: | ---: |
+| Reference, keys as the engine keeps them | 18.2 | 16.6 |
+| Reference, exact indexer keys (`fp8_index_keys` off) | 18.2 | 16.6 |
+| Reference, every key attended | 18.1 | 16.7 |
+| Reference, rounded to BF16 | 12.8 | 18.0 |
+| Reference, random relative noise of 2^-9 | 11.0 | 18.0 |
+| Engine | 11.4 | 16.9 |
+
+Both rounded runs still pick 126 of the 128 tokens correctly. They miss the 54th and 55th, and the unrounded reference misses the 55th and 82nd.
+
+**First block that differs.** The engine's [debug taps](nemochonk.md#bisecting-the-two-divergences) at position 2,100, which predicts this token, against the unrounded reference. The number is the RMS of the difference over the RMS of the reference's row:
+
+| Block | Engine | Reference, BF16 | Reference, noise | Experts |
+| ---: | ---: | ---: | ---: | --- |
+| 0 to 10 | 0.0034 to 0.0051 | 0.0018 to 0.0035 | 0.0022 to 0.0030 | same on all sides |
+| 11 | 0.012 | 0.012 | 0.011 | none (GDP only) |
+| 12 | 0.019 | 0.020 | 0.020 | same on all sides |
+| 13 | 0.042 | 0.044 | 0.045 | engine and BF16 take 149 for 118, noise 149 for 403; reference margin 9.3e-4 |
+| 18 | 0.29 | 0.31 | 0.27 | two swapped on each |
+| 39 | 0.22 | 0.27 | 0.27 | |
+
+- **Start.** Block 11 is the first above 1%. It chooses no experts, so its difference comes from its input or from earlier positions through its recurrent state. Three positions earlier, block 8 takes expert 425 for 35 in the engine and in both rounded runs (reference margin 1.3e-3). That is the likely source, but it was not isolated.
+- **Growth.** Block 13 is the first swap at this position, in the engine and in both rounded runs. More swaps follow in most later MoE blocks.
+- **Ruled out:** key selection and the FP8 key cache (table above), the kernels chosen for the M5 (with the defaults of an M3 or M4 it goes wrong at the same tokens), prompt steps of 8 and 64, and decode against prefill, which agree.
+- **Not tried:** more precise activations in the engine. They would cost speed and memory on every token, and the model's experts would still tie elsewhere.
+
+## December 22, 2026: coding requests on Qwen4 and Muse Glimmer
+
+The same four greedy requests at low reasoning effort on both models, through [`tools/coding_bench.py`](../tools/coding_bench.py)'s prompts: write a Python cache with tests, return a 1,800-token file with a small edit, find a planted bug in two C files, and write a test for that bug in the same conversation. `quench-server` 0.2.0 at [`73c682a`](https://github.com/DeeStiz/quench/commit/73c682adfb0ae517b880ec4fb73475c9cd7e0b54) ran on the 48 GiB M5 Max with BF16 KV and 2,048-row chunks. Qwen4 oQ4 used the r12 DFlash2 draft and `--bulk-copy`, Glimmer INT4 its DFlash-2 assistant with up to 16 rows. Each round was a fresh server, and the models swapped order in the second. A third round timed Qwen4's draft blocks and is not in the table. macOS recorded no thermal warning, and swap stayed at 7.6 GiB. The table has the means of rounds one and two ([data](../benchmarks/coding-2026-12-22.csv)).
+
+| Request | Prompt tokens, Qwen4 / Glimmer | Qwen4: first token, tokens/s, total | Glimmer: first token, tokens/s, total |
+| --- | ---: | ---: | ---: |
+| Write a module | 187 / 300 | 0.14 s, 277, 6.0 s | 0.19 s, 159, 11.0 s |
+| Edit a file | 1,996 / 1,978 | 0.83 s, 734, 3.6 s | 2.64 s, 193, 12.9 s |
+| Find a bug | 14,620 / 13,355 | 3.50 s, 185, 6.6 s | 18.57 s, 85, 23.4 s |
+| Write a test, conversation reused | 14,895 / 13,649 | 0.12 s, 179, no answer | 0.45 s, 90, 6.0 s |
+
+Both modules passed ten separate checks, both edits changed only what was asked, and both models found the bug. One of Qwen4's own 13 tests was wrong. On the last request it reasoned until the 1,200-token limit and gave no answer. Every reply was identical in all three rounds. The second round was 2 to 18% slower to decode, and the long prompts took 11 and 23% longer. The cause was not measured.
+
+**What stays slow on Muse Glimmer**
+
+- **Reading new prompt text.** It read 680 to 750 tokens/s on the long prompt, against 3,800 to 4,700 for Qwen4. That was 80% of the time for the bug request. A reused conversation starts in under half a second.
+- **The cost of each pass.** One pass over the model takes about 47 to 60 ms, against 15 to 18 for Qwen4, so its speed depends on how many drafts it accepts. A pass gave about 11 tokens on the edit, 8 on the module and 4 to 5 after the long prompt. The passes are counted from the accepted drafts.
+- **No copied drafts.** The edit repeats the file, but the assistant still drafts every token. Copying within today's 16 rows could give at most about 1.4 times the speed there. Qwen4 gets further with blocks of 64 and 128.
+
+**What stays slow on Qwen4**
+
+- **Drafts for reasoning and prose after a long prompt.** A pass gave 2.8 to 2.9 tokens on the last two requests, against 4.8 on the module. The draft model had 40 and 53% of its tokens accepted there, against 71%.
+- **Narrow passes.** On the last request, two thirds of the passes checked three or four rows. Checking three rows took 11.1 ms of GPU time and eight took 20.7, so a pass that keeps one or two tokens is expensive. Checking was 80% of the decode time on the last two requests and drafting 14%.
+- **Text arrives in bursts during bulk copies.** The longest gap was 0.14 to 0.17 s. The total is still the shortest of the four.
+- **Reasoning length.** Low effort did not keep the last request short. This costs more time than any kernel here.
+
+**On both.** Switching models took 3.2 to 4.5 s.
+
+## December 22, 2026: matrix units for Qwen4 from seven rows
+
+**Shipped** on M5 and later. The [first trial](#december-22-2026-matrix-units-for-qwen4s-six--to-eight-row-passes) used them from six rows, where kernels alone gained nothing, and compared tokens a second over replies that differed. This one starts at seven rows and times passes by their row count. The rule set beforehand was at least 5% less GPU time at eight rows in every pair on the same tokens, lower eight-row times in the coding requests, and accuracy within twice the rounding noise.
+
+**The same tokens.** Three recorded replies of 400 tokens were fed back in blocks, all kept, with both routes alternating in one process, three pairs each (`tests/qwen4_wide_verify_test.py --step time`). GPU time a block:
+
+| Reply | Eight rows, row kernels | Matrix units | Change | Seven rows, row kernels | Matrix units | Change |
+| --- | --- | --- | --- | --- | --- | --- |
+| Write a module | 15.57–15.70 ms | 14.37–14.48 ms | −7.2 to −8.5% | 14.45–14.54 ms | 13.80–14.10 ms | −2.7 to −4.5% |
+| Edit a file | 16.83–17.02 ms | 15.19–15.42 ms | −8.4 to −10.8% | 15.10–15.35 ms | 14.44–14.57 ms | −3.5 to −5.7% |
+| Write a test | 15.92–16.01 ms | 14.18–14.38 ms | −10.2 to −11.1% | 14.05–14.23 ms | 13.56–13.78 ms | −2.9 to −4.3% |
+
+**Coding requests.** Six fresh servers in the order rows, matrix, matrix, rows, rows, matrix, with the live server's checkpoint, r12 draft, BF16 KV and `--bulk-copy`. GPU time a pass over the four requests:
+
+| Pass | Row kernels | Matrix units |
+| --- | --- | --- |
+| Seven rows, drafted | 14.93, 15.67, 15.96 ms | 14.61, 14.96, 14.90 ms |
+| Eight rows, drafted | 16.82, 17.64, 17.91 ms | 15.62, 15.90, 15.86 ms |
+| Eight rows, copied | 17.02, 18.93, 19.05 ms | 15.94, 16.30, 16.93 ms |
+
+The edit gave the same reply on both routes, at 764, 653 and 662 tokens a second against 753, 744 and 690. Its first run on the row kernels was the fastest of all six, so the ranges overlap. The other three replies differ, so their speeds do not compare the kernels. Passes of three to six rows are unchanged, and most passes on reasoning and prose are that short.
+
+**Accuracy.** Replaying 1,600 tokens eight at a time, the mean KL divergence from the row kernels was 0.0085 and the top token changed at 51 positions. The rounding noise was 0.0086 and 46. The mean negative log likelihood per reply stayed within 0.007.
+
+## December 22, 2026: two-step hyper-connections for Qwen4
+
+A trial on the 48 GiB M5 Max of merging the branch, normalising the streams and projecting down in one dispatch, for 79 of the 81 hyper-connections a pass. Each SIMD group of the down projection already reads one whole stream, so it summed the squares as it went and passed four scale factors a row to the up projection. **Not shipped:** it was not faster, and its replies were wrong.
+
+| Rows | Three dispatches, GPU time a pass | Two dispatches |
+| ---: | --- | --- |
+| 3 | 10.09, 10.71, 10.84 ms | 10.01, 10.29, 10.62 ms |
+| 4 | 11.06, 11.81, 11.96 ms | 11.34, 11.79, 12.26 ms |
+| 5 | 12.05, 12.95, 13.24 ms | 12.34, 13.08, 13.49 ms |
+| 6 | 13.35, 14.81, 15.09 ms | 14.31, 15.11, 15.72 ms |
+| 7 | 14.71, 15.66, 15.70 ms | 16.88, 16.79, 15.25 ms |
+
+- **Why it is not faster.** Every SIMD group repeats the merge and the scaling for its column, and that work grows with the rows. With timestamps on, hyper-connections went from 2.90 to 2.62 ms at three rows, but from 3.81 to 4.87 ms at eight (18 passes).
+- **The replies were garbage**, although the kernel tests passed. The most likely cause, not confirmed, is that the checkpoint stores these matrices at odd byte offsets and the new kernel read their codes four at a time, which needs aligned addresses. The tests upload aligned matrices. Reading single bytes, as the current kernel does, would not be faster, so it was not fixed or timed again. The passes above therefore ran on other tokens than the baseline's.
+
+**A rounding-noise floor for verification.** The same replay as in the [matrix-unit trial](#december-22-2026-matrix-units-for-qwen4s-six--to-eight-row-passes) was run with `fast_decode` turned off after the prompt. Those older kernels do the same arithmetic in another order. Against the current kernels their mean KL divergence was 0.0086 and the top token changed at 46 of 1,600 positions. Use this as the noise when judging a new verification kernel.
+
+## December 22, 2026: Qwen4 graph replay and a full verification profile
+
+Two small ideas for Qwen4 and a profile of whole passes, on the 48 GiB M5 Max with the live server's checkpoint, r12 draft, BF16 KV and `--bulk-copy`, on the requests of `tools/coding_bench.py`. Builds alternated in fresh servers. Every greedy reply was the same on every build.
+
+**Replay from the flat list: kept, for a very small gain.** Qwen4 copied its saved graphs onto the live op list before encoding. It now encodes them directly, as most families do, and joins several saved graphs into one submission. Encoding a verification pass fell from about 0.20 to 0.17 ms of CPU time, with the pass itself taking 10 to 16 ms. Whole replies did not get measurably faster: ten servers ran the edit at 767–774 tokens/s before and 761–774 after. Most of this encoding already overlapped the draft on the GPU.
+
+**Shifts instead of divisions in the affine kernels: dropped.** Replacing `/ group` with `>> ctz(group)` in `stages.metal` and `ple.metal` left replies identical and GPU time a pass unchanged: 9.8, 9.6 and 9.8 ms before and 9.9, 9.8 and 9.8 after at three rows, and 16.2, 16.3 and 16.4 before and 16.3, 17.1 and 16.4 after at eight, on the module request. With both changes the edit ran at 710–726 tokens/s against 760–772. With the replay change alone the gap was gone. Whether the shifts or noise caused it was not tested.
+
+**Where a pass goes.** `QUENCH_TRACE_VERIFY=1` now turns on precise timestamps for a Qwen4 server and names every kernel in an interval. Before, an interval was charged to its first kernel, so `dflash_capture_tap` was blamed for projections that ran beside it. Timestamps slow a pass, from about 16 to 19.4 ms at eight rows.
+
+| Part | 3 rows, 316 passes | 8 rows, 298 passes |
+| --- | ---: | ---: |
+| Routed experts | 2.98 ms | 6.01 ms |
+| Attention and delta projections, with the draft's capture | 3.95 ms | 4.86 ms |
+| Hyper-connections | 2.90 ms | 3.81 ms |
+| Router and shared expert | 1.04 ms | 1.30 ms |
+| Vocabulary | 0.89 ms | 1.19 ms |
+| Attention, delta scan, position and index work | 1.64 ms | 2.20 ms |
+| Whole pass | 13.41 ms | 19.37 ms |
+
+The parts that the [matrix-unit trial](#december-22-2026-matrix-units-for-qwen4s-six--to-eight-row-passes) left out are spread over many small kernels, so none of them is a large target. Hyper-connections are the largest part without a recent trial of a new design. They take three dependent dispatches, 81 times a pass, and write the normalised streams to memory only to read them back twice. `hc_window_merge_norm`, which writes them, takes 1.16 ms at three rows and 0.85 ms at eight.
+
+## December 22, 2026: matrix units for Qwen4's six- to eight-row passes
+
+A trial on the 48 GiB M5 Max of verifying six or more rows with 16-row matrix-unit kernels, as [Muse Glimmer does](muse-glimmer-performance.md#sixteen-row-verification). **Not shipped from six rows; [shipped from seven](#december-22-2026-matrix-units-for-qwen4-from-seven-rows) later that day:** the gain in real replies was too small to measure clearly. Scores also moved past the limit set beforehand, which a later run showed was too strict.
+
+**Kernels alone.** Random weights in the oQ4 checkpoint's formats, both variants alternating after a warm-up. A pass here is the 40 layers' projections, hyper-connections and experts, without attention, the vocabulary, the router, PLE or the draft.
+
+| Rows | Single-row kernels | Matrix units, except the routed experts |
+| ---: | ---: | ---: |
+| 3 | 5.86 ms | 5.57 ms, within variation |
+| 6 | 7.83 ms | 8.00 ms (7.11 without the shared expert), noisy |
+| 8 | 10.64 ms | 8.20 ms |
+| 16 | none | 13.29 ms |
+
+A first run was discarded. It always timed the current kernels first, on a GPU that had been idle, and some of them looked up to five times slower than in the second run.
+
+- **Routed experts are the largest part**, 4.8 of the 8.2 ms at eight rows. Grouping rows by expert into tiles was slower: 150 against 120 µs a layer at eight rows, and equal at 16 (237 and 238). On four coding replies, blocks of 3, 8 and 16 consecutive tokens used 17–19, 33–37 and 49–57 different experts a layer, of 24, 64 and 128 picks.
+- **Shared gate and up projections** did not gain at up to eight rows.
+
+**In the engine.** From six rows, the projections, both hyper-connection projections and the shared down projection took the matrix units. Six fresh servers alternated the two routes on the requests of `tools/coding_bench.py`, with the live server's checkpoint, r12 draft, BF16 KV and `--bulk-copy`.
+
+| Request | Single-row kernels, tokens/s | Matrix units, tokens/s | Same reply |
+| --- | --- | --- | --- |
+| Write a module | 279, 274, 273 | 271, 269, 275 | no |
+| Edit a file | 732, 640, 683 | 726, 745, 693 | yes |
+| Find a bug | 177, 173, 182 | 176, 179, 171 | no |
+| Write a test | 173, 172, 170 | 212, 218, 204 | no |
+
+Only the edit compares the same text, and its ranges overlap. The test request's higher figure comes from another reply whose drafts were accepted more often. GPU time a pass, adjusted for its rows with the [measured widths](#december-21-2026-qwen4-hyper-connection-kernels-and-draft-width), fell by an estimated 1 to 5%. The three requests other than the edit averaged 4 to 7 rows a pass, so many passes stay below six.
+
+**Accuracy.** Four recorded replies, 400 tokens each, were fed back eight at a time. Against the single-row kernels the mean KL divergence was 0.0085 and the largest 0.32. The top token changed at 51 of 1,600 positions, at up to 1.1 between the top two logits. The mean negative log likelihood did not get worse (0.7390 and 0.7391). The trial failed the limit set beforehand, a mean KL of 0.001 or twice the rounding noise. The noise run, a prompt read in 512-token chunks, gave the same bytes as 2,048 and so measured nothing. A [later run](#december-22-2026-two-step-hyper-connections-for-qwen4) measured that noise at a mean KL of 0.0086 with 46 changed tokens, so this trial's 0.0085 and 51 are within twice the noise. Its accuracy would have passed.
+
+## December 22, 2026: Splash on the same Qwen4 coding requests
+
+[Splash](https://github.com/incoai/splash) 1.9.1 and `quench-server` 0.2.0 at [`73c682a`](https://github.com/DeeStiz/quench/commit/73c682adfb0ae517b880ec4fb73475c9cd7e0b54) answered the requests of `tools/coding_bench.py` on the 48 GiB M5 Max. Both ran the same weights, `Qwen4-35B-A3B-4bit-text`, and the same r12 DFlash2 draft, greedy at low reasoning effort with 131,072 positions. Splash refused our usual oQ4 checkpoint because it lacks tokenizer files. Quench had BF16 KV and `--bulk-copy`. Splash kept its default INT8 KV, with its SSD cache off. The table has the means of three fresh servers each, in the order Q S S Q S Q, with single runs of other settings in between. Times and speeds are from the client. macOS recorded no thermal warning, and swap did not grow ([data](../benchmarks/coding-splash-2026-12-22.csv)).
+
+| Request | Quench: first token, tokens/s | Splash: first token, tokens/s | Splash's speed against Quench | Time per pass, Quench / Splash |
+| --- | ---: | ---: | ---: | ---: |
+| Write a module | 0.11 s, 168 | 0.06 s, 369 | 2.2× | 20.4 / 12.5 ms |
+| Edit a file | 0.72 s, 630 | 0.40 s, 896 | 1.4× | 41.5 / 16.0 ms |
+| Find a bug | 3.39 s, 220 | 2.61 s, 388 | 1.8× | 21.4 / 12.7 ms |
+| Write a test, conversation reused | 0.19 s, 144 | 0.10 s, 260 | 1.8× | 20.0 / 11.8 ms |
+
+**Splash was faster on every request.** Every edit and every bug fix was right on both. Neither is graded on the module or the test, because most of those replies reached the token limit while reasoning. The replies differ, so the speeds are not for the same text. Quench repeated its own replies exactly, and Splash's changed between runs.
+
+- **Most of the gap is the cost of a pass.** Outside the edit, a pass over the model and the draft took 20 to 21 ms on Quench and 12 to 13 on Splash. Splash's own measurements at start give 9.2 ms for three rows, 12.3 for eight and 14.5 for sixteen.
+- **Tokens per pass matter less.** They were 3.4 against 4.6 on the module, and close on the last two requests (4.7 and 4.9, 2.9 and 3.1). Splash can check 16 rows, Quench 8 outside bulk copies.
+- **KV precision does not explain it.** One Splash run with BF16 KV gave 306, 848, 337 and 244 tokens/s. One with Splash's own draft gave 354, 840, 329 and 247.
+- **Without `--bulk-copy`,** Quench edited the file at 250 tokens/s.
+- **This checkpoint is slower than oQ4 on Quench.** Passes took 14.5 to 18 ms with oQ4 in the [test above](#december-22-2026-coding-requests-on-qwen4-and-muse-glimmer), on other replies. One known difference: the fused small-batch kernels need an 8-bit shared expert, so this file takes the [grouped path](qwen4.md#what-changes-at-load-time). How much that costs was not measured.
 
 ## December 21, 2026: ideas from Strata 0.2.37
 

@@ -10,10 +10,13 @@ a prompt whose reply is determined. GPU test: run it in an exclusive window.
 """
 import argparse
 import json
+import os
 from pathlib import Path
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
+# Blocks of any width then pick the IDs of plain decoding.
+os.environ["QUENCH_QWEN4_VERIFY"] = "rows"
 
 
 def generate(a, extra):

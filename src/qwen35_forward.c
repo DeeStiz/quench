@@ -90,23 +90,17 @@ static uint32_t mixer_linear(q35_forward *f, q35_graph *g, uint32_t hn,
   return r;
 }
 
-static uint32_t mixer_attention(q35_forward *f, q35_graph *g, uint32_t hn,
-                                const q35_layer *L, const q35_state *S,
-                                uint32_t start, uint32_t rows) {
+// Attention from the projected rows to the gated output [rows, heads * D].
+static uint32_t attend(q35_forward *f, q35_graph *g, const q35_layer *L,
+                       const q35_state *S, uint32_t qp, uint32_t k, uint32_t v,
+                       uint32_t start, uint32_t rows) {
   const q35_config *c = &f->c;
-  uint32_t H = c->hidden, D = c->head_dim, nh = c->n_heads, nkv = c->n_kv;
+  uint32_t D = c->head_dim, nh = c->n_heads, nkv = c->n_kv;
   uint32_t Q = nh * D, KV = nkv * D, cap = f->capacity;
-  uint32_t qp = scratch_alloc(f, (uint64_t)rows * 2 * Q * 2);
-  uint32_t k = scratch_alloc(f, (uint64_t)rows * KV * 2);
-  uint32_t v = scratch_alloc(f, (uint64_t)rows * KV * 2);
   uint32_t qn = scratch_alloc(f, (uint64_t)rows * Q * 2);
   uint32_t kn = scratch_alloc(f, (uint64_t)rows * KV * 2);
   uint32_t att = scratch_alloc(f, (uint64_t)rows * Q * 2);
   uint32_t ga = scratch_alloc(f, (uint64_t)rows * Q * 2);
-  uint32_t r = scratch_alloc(f, (uint64_t)rows * H * 2);
-  project(f, g, hn, L->q, qp, H, 2 * Q, rows);
-  project(f, g, hn, L->k, k, H, KV, rows);
-  project(f, g, hn, L->v, v, H, KV, rows);
   q35_op_rmsnorm(g, qp, L->q_norm, qn, D, c->eps, f->norm_flags, rows * nh, nh,
                  2 * Q, 2 * D, Q, D);
   q35_op_rmsnorm(g, k, L->k_norm, kn, D, c->eps, f->norm_flags, rows * nkv, nkv,
@@ -132,7 +126,22 @@ static uint32_t mixer_attention(q35_forward *f, q35_graph *g, uint32_t hn,
                        nkv, D, scale, 0);
   }
   q35_op_gate_mul(g, att, qp, ga, Q, D, 2 * Q, 2 * D, D, rows);
-  project(f, g, ga, L->o, r, Q, H, rows);
+  return ga;
+}
+
+static uint32_t mixer_attention(q35_forward *f, q35_graph *g, uint32_t hn,
+                                const q35_layer *L, const q35_state *S,
+                                uint32_t start, uint32_t rows) {
+  const q35_config *c = &f->c;
+  uint32_t H = c->hidden, Q = c->n_heads * c->head_dim, KV = c->n_kv * c->head_dim;
+  uint32_t qp = scratch_alloc(f, (uint64_t)rows * 2 * Q * 2);
+  uint32_t k = scratch_alloc(f, (uint64_t)rows * KV * 2);
+  uint32_t v = scratch_alloc(f, (uint64_t)rows * KV * 2);
+  uint32_t r = scratch_alloc(f, (uint64_t)rows * H * 2);
+  project(f, g, hn, L->q, qp, H, 2 * Q, rows);
+  project(f, g, hn, L->k, k, H, KV, rows);
+  project(f, g, hn, L->v, v, H, KV, rows);
+  project(f, g, attend(f, g, L, S, qp, k, v, start, rows), L->o, r, Q, H, rows);
   return r;
 }
 
@@ -141,6 +150,163 @@ static int tap_index(const q35_forward *f, uint32_t v) {
     if (f->taps[i] == v)
       return (int)i;
   return -1;
+}
+
+// The greedy ID of every row of f->logits.
+static void verify_argmax(q35_forward *f, q35_graph *g, uint32_t rows) {
+  q35_emit(g, "vocab_argmax_rows_p1", (const uint32_t[]){f->logits, f->row_vals, f->row_ids},
+           3, (const uint32_t[]){f->c.vocab, 64}, 2, 64, rows, 1, 256);
+  q35_emit(g, "vocab_argmax_rows_p2",
+           (const uint32_t[]){f->row_vals, f->row_ids, f->row_tokens}, 3,
+           (const uint32_t[]){64}, 1, 1, rows, 1, 64);
+}
+
+// The allowed ranges of one normalized row's logits.
+static void head_ranges(const q35_forward *f, q35_graph *g, uint32_t normed) {
+  for (uint32_t i = 0; i < f->allow_count; ++i) {
+    const qd_id_range *a = &f->allow_ranges[i];
+    q35_matrix_range(g, normed, f->head, f->logits, f->c.hidden, a->last - a->first + 1,
+                     1, a->first, f->c.vocab, a->first);
+  }
+}
+
+// ---- Decode steps -------------------------------------------------------------
+
+static void step_linear(q35_forward *f, q35_graph *g, const q35_step *s,
+                        const q35_layer *L, const q35_state *S) {
+  const q35_config *c = &f->c;
+  uint32_t rows = s->rows, cd = q35_conv_dim(c), vd = q35_value_dim(c);
+  uint32_t Hv = c->v_heads, conv = S->in_conv, a = S->in_a, b = S->in_b;
+  if (!s->verify) {
+    conv = scratch_alloc(f, (uint64_t)rows * cd * 2);
+    a = scratch_alloc(f, (uint64_t)rows * Hv * 2);
+    b = scratch_alloc(f, (uint64_t)rows * Hv * 2);
+  }
+  uint32_t z = scratch_alloc(f, (uint64_t)rows * vd * 2);
+  uint32_t out = scratch_alloc(f, (uint64_t)rows * vd * 2);
+  q35_step_conv(g, s, L->qkv, L->conv_w, S->conv, conv, s->verify ? S->in_qkv : 0,
+                cd, c->conv_kernel);
+  q35_step_project(g, s, L->z, z, vd);
+  q35_step_project(g, s, L->a, a, Hv);
+  q35_step_project(g, s, L->b, b, Hv);
+  q35_step_recur(g, conv, a, b, z, L->a_log, L->dt_bias, L->gnorm, S->rec, out,
+                 rows, c->k_heads, Hv, 1e-6f, c->eps);
+  q35_step_residual(g, s, out, L->out, vd, 1, L->post_norm);
+}
+
+static void step_attention(q35_forward *f, q35_graph *g, const q35_step *s,
+                           const q35_layer *L, const q35_state *S,
+                           uint32_t start) {
+  const q35_config *c = &f->c;
+  uint32_t rows = s->rows, D = c->head_dim, nh = c->n_heads, nkv = c->n_kv;
+  uint32_t Q = nh * D, KV = nkv * D, cap = f->capacity, out;
+  uint32_t qp = scratch_alloc(f, (uint64_t)rows * 2 * Q * 2);
+  uint32_t k = scratch_alloc(f, (uint64_t)rows * KV * 2);
+  uint32_t v = scratch_alloc(f, (uint64_t)rows * KV * 2);
+  q35_step_project(g, s, L->q, qp, 2 * Q);
+  q35_step_project(g, s, L->k, k, KV);
+  q35_step_project(g, s, L->v, v, KV);
+  if (f->kv_q4) {
+    out = attend(f, g, L, S, qp, k, v, start, rows);
+  } else {
+    uint32_t q = scratch_alloc(f, (uint64_t)rows * Q * 2);
+    uint32_t rec = scratch_alloc(f, q35_step_record_bytes(rows, nh, nkv));
+    out = scratch_alloc(f, (uint64_t)rows * Q * 2);
+    q35_step_heads(g, s, qp, k, v, L->q_norm, L->k_norm,
+                   f->vision ? f->image_positions : 0, q, S->k_cache, S->v_cache,
+                   nh, nkv, start, cap, c->rope_theta);
+    q35_step_attention(g, q, S->k_cache, S->v_cache, rec, qp, out, start, rows,
+                       cap, nh, nkv, (float)pow((double)D, -0.5));
+  }
+  q35_step_residual(g, s, out, L->o, Q, 1, L->post_norm);
+}
+
+static int step_build(q35_forward *f, q35_graph *g, uint32_t start,
+                      uint32_t rows, int verify) {
+  const q35_config *c = &f->c;
+  uint32_t H = c->hidden, I = c->inter, V = c->vocab;
+  qd_scratch_reset(&f->scratch);
+  q35_step s = {.H = H, .rows = rows, .offset = f->norm_flags & Q35_NORM_OFFSET,
+                .eps = c->eps, .verify = verify};
+  s.x = scratch_alloc(f, (uint64_t)rows * H * 2);
+  s.scaled = scratch_alloc(f, (uint64_t)rows * H * 2);
+  s.squares = scratch_alloc(f, (uint64_t)rows * (H / Q35_STEP_SPAN) * 4);
+  q35_route_work route = {0};
+  if (f->loop.loopres) {
+    route.bank = scratch_alloc(f, (uint64_t)rows * 17 * H * 2);
+    route.inv = scratch_alloc(f, (uint64_t)rows * 17 * 4);
+    route.low = scratch_alloc(f, (uint64_t)rows * 128 * 4);
+    route.query = scratch_alloc(f, (uint64_t)rows * H * 4);
+  }
+  qd_scratch_save(&f->scratch);
+  if (f->vision && f->overlay(f, s.x, start, rows))
+    return -1;
+  // The state before a verify block, for q35_forward_rollback.
+  for (uint32_t v = 0; verify && v < f->visit_count; ++v)
+    if (c->kind[f->visits[v]] == 'L') {
+      q35_op_copy(g, f->state[v].conv, f->state[v].conv_save, conv_elements(c), 0, 0);
+      q35_op_copy(g, f->state[v].rec, f->state[v].rec_save, rec_elements(c), 0, 0);
+    }
+  q35_matrix_embed(g, f->io_ids, f->embed, s.x, H, rows);
+  int normed = 0;
+  for (uint32_t v = 0; v < f->visit_count && !g->failed && !f->error[0]; ++v) {
+    qd_scratch_restore(&f->scratch);
+    const q35_layer *L = &f->layer[f->visits[v]];
+    const q35_state *S = &f->state[v];
+    if (f->loop.loopres && v >= 16 && v <= 80 && v % 4 == 0) {
+      q35_op_loopres(g, &f->router, route, s.x, (v - 16) / 4, rows, c->eps);
+      if (v >= 48)
+        normed = 0; // routing replaced the residual before this layer
+    }
+    if (!normed)
+      q35_step_norm(g, &s, L->in_norm);
+    if (c->kind[f->visits[v]] == 'L')
+      step_linear(f, g, &s, L, S);
+    else
+      step_attention(f, g, &s, L, S, start);
+    uint32_t act = scratch_alloc(f, (uint64_t)rows * I * 2);
+    if (L->gate.bits == L->up.bits) {
+      q35_step_glu(g, &s, L->gate, L->up, act, I);
+    } else { // one of them stored in BF16
+      uint32_t gate = scratch_alloc(f, (uint64_t)rows * I * 2);
+      uint32_t up = scratch_alloc(f, (uint64_t)rows * I * 2);
+      q35_step_project(g, &s, L->gate, gate, I);
+      q35_step_project(g, &s, L->up, up, I);
+      q35_op_swiglu(g, gate, up, act, rows * I);
+    }
+    // The next norm is the next visit's, or the head's after the last.
+    normed = !(f->loop.loopres && v + 1 >= 48 && v + 1 <= 80 && (v + 1) % 4 == 0);
+    q35_step_residual(g, &s, act, L->down, I, normed,
+                      v + 1 < f->visit_count ? f->layer[f->visits[v + 1]].in_norm : f->norm_f);
+    int t = tap_index(f, v);
+    if (t >= 0)
+      q35_op_copy(g, s.x, f->tap_buf[t], rows * H, 0, 0);
+  }
+  if (g->failed || f->error[0])
+    return -1;
+  qd_scratch_restore(&f->scratch);
+  if (f->allow_count) {
+    uint32_t last = scratch_alloc(f, (uint64_t)H * 2);
+    q35_op_rmsnorm(g, s.x, f->norm_f, last, H, c->eps, f->norm_flags, 1, 1, H, 0, H, 0);
+    head_ranges(f, g, last);
+  } else {
+    q35_step_project(g, &s, f->head, f->logits, V);
+  }
+  if (verify)
+    verify_argmax(f, g, rows);
+  else
+    q35_op_argmax(g, f->logits, f->restricted ? f->allow : 0, f->pairs, f->token,
+                  f->dummy, V, 0, 0, 0);
+  return g->failed || f->error[0] ? -1 : 0;
+}
+
+int q35_forward_steps(const q35_forward *f) {
+  const q35_config *c = &f->c;
+  uint32_t G = c->n_kv ? c->n_heads / c->n_kv : 0;
+  return !(f->loop.present && !f->loop.loopres) && c->head_dim == 256 &&
+         c->rot_dims == 64 && c->k_dim == 128 && c->v_dim == 128 &&
+         c->conv_kernel <= 8 && c->hidden % 64 == 0 && c->inter % 16 == 0 &&
+         (G == 2 || G == 4 || G == 6);
 }
 
 int q35_forward_build(q35_forward *f, uint32_t start, uint32_t rows, int logits,
@@ -157,6 +323,15 @@ int q35_forward_build(q35_forward *f, uint32_t start, uint32_t rows, int logits,
     return fail(f->error, sizeof f->error,
                 "a verify block takes at most %u rows and an unrestricted head",
                 (unsigned)Q35_VERIFY_ROWS);
+  if (f->step && (verify || logits == Q35_STEP)) {
+    if (step_build(f, &g, start, rows, verify)) {
+      if (!f->error[0])
+        fail(f->error, sizeof f->error, "cannot build the Qwen3.5 decode graph");
+      return -1;
+    }
+    *out_count = g.count;
+    return 0;
+  }
 
   qd_scratch_reset(&f->scratch);
   uint32_t xa = scratch_alloc(f, (uint64_t)rows * H * 2);
@@ -243,11 +418,7 @@ int q35_forward_build(q35_forward *f, uint32_t start, uint32_t rows, int logits,
     q35_op_rmsnorm(&g, x, f->norm_f, normed, H, eps, nf, rows, 1, H, 0, H, 0);
     uint32_t V = c->vocab;
     q35_matrix_linear(&g, normed, f->head, f->logits, H, V, rows);
-    q35_emit(&g, "vocab_argmax_rows_p1", (const uint32_t[]){f->logits, f->row_vals, f->row_ids},
-             3, (const uint32_t[]){V, 64}, 2, 64, rows, 1, 256);
-    q35_emit(&g, "vocab_argmax_rows_p2",
-             (const uint32_t[]){f->row_vals, f->row_ids, f->row_tokens}, 3,
-             (const uint32_t[]){64}, 1, 1, rows, 1, 64);
+    verify_argmax(f, &g, rows);
   } else if (logits && !g.failed && !f->error[0]) {
     qd_scratch_restore(&f->scratch);
     uint32_t last = scratch_alloc(f, (uint64_t)H * 2);
@@ -256,15 +427,10 @@ int q35_forward_build(q35_forward *f, uint32_t start, uint32_t rows, int logits,
     q35_op_rmsnorm(&g, last, f->norm_f, normed_last, H, eps, nf, 1, 1, H, 0, H,
                    0);
     uint32_t V = c->vocab;
-    if (f->allow_count) {
-      for (uint32_t i = 0; i < f->allow_count; ++i) {
-        const qd_id_range *a = &f->allow_ranges[i];
-        q35_matrix_range(&g, normed_last, f->head, f->logits, H,
-                            a->last - a->first + 1, 1, a->first, V, a->first);
-      }
-    } else {
+    if (f->allow_count)
+      head_ranges(f, &g, normed_last);
+    else
       q35_matrix_linear(&g, normed_last, f->head, f->logits, H, V, 1);
-    }
     q35_op_argmax(&g, f->logits, f->restricted ? f->allow : 0, f->pairs,
                   f->token, f->dummy, V, 0, 0, 0);
   }
@@ -301,8 +467,13 @@ int q35_forward_rollback(q35_forward *f, uint32_t keep, qd_op *ops, uint32_t max
     // The same kernels and inputs as the verify block, over its first rows:
     // the conv output matches in_conv, which the recurrence reads.
     q35_op_conv_silu(&g, S->in_qkv, L->conv_w, S->conv, conv, keep, cd, c->conv_kernel, cd);
-    q35_op_gdn_recur(&g, S->in_conv, S->in_a, S->in_b, L->a_log, L->dt_bias, S->rec, y, keep,
-                     c->k_heads, c->v_heads, c->k_dim, c->v_dim, cd, 1e-6f);
+    if (f->step)
+      // The norm's gate input does not reach the state.
+      q35_step_recur(&g, S->in_conv, S->in_a, S->in_b, S->in_conv, L->a_log, L->dt_bias,
+                     L->gnorm, S->rec, y, keep, c->k_heads, c->v_heads, 1e-6f, c->eps);
+    else
+      q35_op_gdn_recur(&g, S->in_conv, S->in_a, S->in_b, L->a_log, L->dt_bias, S->rec, y, keep,
+                       c->k_heads, c->v_heads, c->k_dim, c->v_dim, cd, 1e-6f);
   }
   if (g.failed || f->error[0]) {
     if (!f->error[0])
@@ -313,7 +484,14 @@ int q35_forward_rollback(q35_forward *f, uint32_t keep, qd_op *ops, uint32_t max
   return 0;
 }
 
-int q35_forward_prime(q35_forward *f, uint32_t chunk, qd_op *ops, uint32_t max_ops) {
+uint32_t q35_verify_rows(const q35_forward *f) {
+  return f->capacity < Q35_VERIFY_ROWS ? f->capacity : Q35_VERIFY_ROWS;
+}
+
+int q35_forward_prime(q35_forward *f, uint32_t chunk, int copies, qd_op *ops, uint32_t max_ops) {
   uint32_t count, rows = chunk < f->capacity ? chunk : f->capacity;
-  return q35_forward_build(f, 0, rows, 1, ops, max_ops, &count);
+  if (q35_forward_build(f, 0, rows, 1, ops, max_ops, &count) ||
+      (copies && q35_forward_build(f, 0, q35_verify_rows(f), Q35_VERIFY, ops, max_ops, &count)))
+    return -1;
+  return q35_forward_build(f, 0, 1, Q35_STEP, ops, max_ops, &count);
 }

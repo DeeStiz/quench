@@ -135,6 +135,15 @@ class CliTests(unittest.TestCase):
                                             "--port", "9", "--bulk-copy"])
         self.assertIn("Name the model first", self.quench("serve", "--port", "9", status=2).stderr)
 
+    def test_finds_the_server_from_path_and_through_a_link(self):
+        links = self.bin.parent / "links"
+        links.mkdir()
+        (links / "quench").symlink_to(self.bin / "quench")
+        for folder, found in ((self.bin, self.bin), (links, self.bin)):
+            env = {**self.env, "PATH": f"{folder}:{self.env['PATH']}"}
+            r = subprocess.run(["quench", "serve", "tiny", "--dry-run"], env=env, capture_output=True, text=True)
+            self.assertEqual((r.returncode, r.stdout.split()[:1]), (0, [str(found / "quench-server")]), r.stderr)
+
     def test_run_starts_and_stops_a_server(self):
         r = self.run_model("tiny", "héllo", "--system", "be brief", "--max-tokens", "9", "--temperature", "0")
         self.assertEqual(r.stdout, "you said héllo\n")
