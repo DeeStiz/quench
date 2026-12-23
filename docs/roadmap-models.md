@@ -51,7 +51,7 @@ Target configs verified from Hugging Face:
 | `vocab_size` / tied | 151,936 / false | 128,256 / false |
 | Quantization | MLX affine 4-bit g64 | MLX affine 4-bit g64 |
 
-Qwen3 runs on the [shared decoder](runtime.md#shared-decoder). [Llama is next](#shared-decoder-for-standard-language-models).
+Both run on the [shared decoder](runtime.md#shared-decoder).
 
 ## Larger models
 
@@ -106,7 +106,7 @@ A model goes to the adapter that already runs its layer types. The shared decode
 | Model | Runs on | What is missing | Downloads |
 | --- | --- | --- | ---: |
 | `qwen3` | Shared decoder | YaRN RoPE scaling, which the most popular build (DeepSeek-R1-0528-Qwen3-8B) needs | 177,000 |
-| `llama` | Shared decoder | `llama3` RoPE scaling, F16 scales, 64-wide heads in the 1B | 328,000 |
+| `llama` | Shared decoder | Nothing for 3.1 and 3.2 text models | 328,000 |
 | `gpt_oss` 20B | Shared decoder | MXFP4 experts, attention sinks, biases, YaRN RoPE scaling, a reply parser | 164,000 |
 | `qwen3_moe` | Shared decoder | Expert layers: 8 of 128 experts per token | 71,000 |
 | `qwen3_5_moe` | `qwen35` adapter | Expert layers. Its attention, GatedDeltaNet and tokenizer are ones the adapter has | 255,000 |
@@ -148,7 +148,7 @@ The builder makes no Metal calls, so the planner can run the same code to count 
 - **Attention.** The fast kernels in the tree take 128-wide heads (Glimmer, LFM3) or 256-wide ones (Qwen3.5). Llama 3.2 1B and gpt-oss need 64, so the decoder brings its own for 64 and 128, with 2, 3, 4 or 8 query heads per key/value head. `q35_attention` takes any width up to 256 in steps of 32, but runs a slower loop below 256. Tests use it as a cross-check.
 - **Experts.** One builder for expert layers serves this decoder and the Qwen3.5 adapter. It uses Gemma 4's kernels, which take up to 256 experts of any width divisible by 64. New are a SiLU kernel for short batches and routing without Gemma's per-expert scale.
 - **Activations.** SwiGLU, and gpt-oss's clamped form of it. GeGLU has a value in the layer description, but no planned family on this decoder uses it, so its kernels wait.
-- **F16 scales.** Llama's MLX exports store scales, biases and norms in F16. The shared weight formats handle that, but the Qwen3.5 decode kernels read only BF16. The Llama PR either gives those kernels an F16 form or converts while loading. In a simulation of a million weights, converting moved a 4-bit weight by at most 0.09 of a quantization step, where quantizing moves it by up to 0.5. Llama 3.2 1B against its FP32 reference is the check on a real file.
+- **F16 scales.** Llama's MLX exports store scales, biases and norms in F16. The shared weight formats handle that, but the Qwen3.5 decode kernels read only BF16 at first. The Llama PR gave those kernels an F16 form instead of converting while loading. In a simulation of a million weights, converting moved a 4-bit weight by at most 0.09 of a quantization step, where quantizing moves it by up to 0.5. Llama 3.2 1B has been [compared with its FP32 reference](experiments.md#december-23-2026-llama-on-the-shared-decoder).
 
 #### Engine loop
 
@@ -221,7 +221,7 @@ The split rules come from the tokenizer file, and an unknown pattern is refused 
 1. Tokenizer rules. Done.
 2. The template interpreter, compared with jinja2 and with today's renderers. Done.
 3. The shared decoder, with Qwen3. It merges after the Qwen3.5 decode kernels and the shared weight formats, because it uses both.
-4. Llama. This is the first test of the 12-file, 400-line target.
+4. Llama. This was the first test of the 12-file, 400-line target. Done ([results](experiments.md#december-23-2026-llama-on-the-shared-decoder)).
 5. Text-only LFM3 and Ornith-1.5-9B.
 6. Gemma 4 E2B and E4B, with a run of the 31B on real weights.
 7. Qwen3.5-MoE.

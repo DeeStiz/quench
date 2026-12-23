@@ -63,17 +63,31 @@ REPLIES = [
                    '{"name": "f", "arguments": {a}}', '{"arguments": {}}')),
 ]
 
+F = {"name": "f", "arguments": {"a": 1}}
+# The same for Llama, whose calls are bare JSON and end with the reply.
+LLAMA = [
+    (CLOSED, False, '{"name": "f", "parameters": {"a": 1}}<|im_end|>', answer(calls=[F])),
+    (CLOSED, False, '<|python_tag|>{"name": "f", "arguments": {"a": 1}}<|im_end|>', answer(calls=[F])),
+    (CLOSED, False, '{"name": "f", "parameters": {"a": 1}}; {"name": "f", "parameters": {"a": 1}}',
+     answer(calls=[F, F])),
+    # Anything else that starts like one is the reply's text.
+    *((CLOSED, False, text + "<|im_end|>", answer(text)) for text in (
+        '{"name": "Bob", "age": 3}', '{"name": "f", "parameters": {"a": 1}} is the call',
+        '{"name": "f", "parameters": {"a"', '{"name": "f", "parameters": "{}"}', "{x}", "[1]", "yes",
+        'Call {"name": "f", "parameters": {}}')),
+]
+
 
 def main(cli):
-    names = ("</think>", "<tool_call>", "</tool_call>", "<|endoftext|>")
+    names = ("</think>", "<tool_call>", "</tool_call>", "<|endoftext|>", "<|python_tag|>")
     base.CONTROL.update({name: 260 + i for i, name in enumerate(names)})
     failures = []
     with tempfile.TemporaryDirectory() as tmp:
-        def ask(number, template, line):
+        def ask(number, template, line, family=("qwen3", "Qwen3ForCausalLM")):
             root = Path(tmp) / str(number)
             base.write_checkpoint(root, {"chat_template": template}, {})
             (root / "config.json").write_text(json.dumps(
-                {"model_type": "qwen3", "architectures": ["Qwen3ForCausalLM"],
+                {"model_type": family[0], "architectures": [family[1]],
                  "eos_token_id": base.CONTROL["<|im_end|>"]}))
             run = subprocess.run([cli, str(root)], input=json.dumps(line) + "\n", text=True,
                                  capture_output=True)
@@ -84,8 +98,9 @@ def main(cli):
                   else got.get("ids") == base.ids_of(want))
             if not ok:
                 failures.append((template, more, want, got))
-        for i, (template, thinks, reply, want) in enumerate(REPLIES, len(PROMPTS)):
-            got = ask(i, template, {"parse": base.ids_of(reply), "tools": TOOL, "reasoning": thinks})
+        for i, (template, thinks, reply, want) in enumerate(REPLIES + LLAMA, len(PROMPTS)):
+            family = ("llama", "LlamaForCausalLM") if i >= len(PROMPTS + REPLIES) else ("qwen3", "Qwen3ForCausalLM")
+            got = ask(i, template, {"parse": base.ids_of(reply), "tools": TOOL, "reasoning": thinks}, family)
             got = {**got, "content": got.get("content", "").strip(),
                    "reasoning": got.get("reasoning", "").strip(),
                    "tool_calls": got.get("tool_calls") or []}

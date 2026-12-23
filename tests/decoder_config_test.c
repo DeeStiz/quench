@@ -43,7 +43,7 @@ static int load(const char *text, qd_decoder_config *c) {
 
 // Frequencies of pairs 0, 1/4, 1/2, 3/4 of the way and the last, from mlx-lm.
 static void check_rope(const qd_decoder_config *c, const float want[5]) {
-  float f[QD_DECODER_MAX_HEAD / 2];
+  float f[64];
   uint32_t n = c->head_dim / 2;
   qd_decoder_rope_frequencies(c, f);
   const uint32_t at[] = {0, n / 4, n / 2, 3 * n / 4, n - 1};
@@ -66,6 +66,7 @@ static void refuse(const char *text, const char *reason) {
 typedef struct {
   uint32_t bits, head_bits;        // 0: BF16
   const char *scales, *norms;      // types; NULL: BF16
+  const char *head_scales;         // NULL: as scales
   const char *without, *extra;     // a tensor to leave out or to add
   bool qk_norm, tied, misaligned;
   bool no_steps; // not for the decode kernels
@@ -84,7 +85,7 @@ static void add(header *h, const tensors *t, const char *name, const char *field
   if (t->without && !strcmp(full, t->without))
     return;
   unsigned long long size = (unsigned long long)rows * (columns ? columns : 1) *
-                            (strcmp(type, "U32") ? 2 : 4);
+                            (strstr(type, "32") ? 4 : 2);
   char shape[32];
   snprintf(shape, sizeof shape, columns ? "%u,%u" : "%u", rows, columns);
   h->length += (size_t)snprintf(
@@ -111,7 +112,8 @@ static void check_file(const tensors t, const char *why) {
   matrix(&h, &t, "model.embed_tokens", V, H, t.bits);
   add(&h, &t, "model.norm", "weight", norm, H, 0);
   if (!t.tied)
-    matrix(&h, &t, "lm_head", V, H, t.head_bits ? t.head_bits : t.bits);
+    matrix(&h, &(tensors){.scales = t.head_scales ? t.head_scales : t.scales, .without = t.without},
+           "lm_head", V, H, t.head_bits ? t.head_bits : t.bits);
 #define L "model.layers.0."
   add(&h, &t, L "input_layernorm", "weight", norm, H, 0);
   add(&h, &t, L "post_attention_layernorm", "weight", norm, H, 0);
@@ -154,7 +156,8 @@ static void check_file(const tensors t, const char *why) {
   if (!status) {
     qd_checkpoint *ck = qd_checkpoint_open(directory, error, sizeof error);
     status = ck ? qd_decoder_check_tensors(&c, ck, error, sizeof error) : -1;
-    assert(status || c.steps == !t.no_steps);
+    assert(status || (c.steps == !t.no_steps && c.copied == t.misaligned &&
+                      c.f16 == (c.steps && t.scales && !strcmp(t.scales, "F16"))));
     qd_checkpoint_close(ck);
   }
   unlink(path);
@@ -212,17 +215,20 @@ int main(void) {
   refuse("{" QWEN3 "," THETA ",\"rope_scaling\":{" YARN ",\"truncate\":false}}", "truncate false");
   refuse("{" QWEN3 "}", "rope_theta must be a positive number");
   refuse("{" QWEN3 "," THETA ",\"num_key_value_heads\":3}", "unsupported dimensions");
+  refuse("{" QWEN3 "," THETA ",\"head_dim\":96}", "8 x 96");
   refuse("{" QWEN3 "," THETA ",\"hidden_size\":-1}", "hidden_size must be a positive integer");
   refuse("{" QWEN3 "," THETA ",\"eos_token_id\":151936}", "outside the vocabulary");
 
   check_file((tensors){.qk_norm = true, .bits = 4}, NULL);
   check_file((tensors){.qk_norm = true, .bits = 4, .head_bits = 8}, NULL);
-  check_file((tensors){.qk_norm = true, .bits = 4, .scales = "F16", .no_steps = true}, NULL);
+  check_file((tensors){.qk_norm = true, .bits = 4, .scales = "F16"}, NULL);
   check_file((tensors){.tied = true}, NULL);
-  check_file((tensors){.bits = 4, .misaligned = true, .no_steps = true}, NULL);
+  check_file((tensors){.bits = 4, .misaligned = true}, NULL);
+  check_file((tensors){.bits = 4, .head_scales = "F16", .no_steps = true}, NULL);
+  check_file((tensors){.bits = 4, .scales = "F16", .norms = "F16", .misaligned = true}, NULL); // Llama
   check_file((tensors){.tied = true, .bits = 6, .no_steps = true}, NULL);
   check_file((tensors){.qk_norm = true, .bits = 2}, "model.embed_tokens.weight: expected [128, 512]");
-  check_file((tensors){.bits = 4, .norms = "F16"}, "model.norm.weight: expected BF16 [512]");
+  check_file((tensors){.bits = 4, .norms = "F32"}, "model.norm.weight: expected BF16 or F16 [512]");
   check_file((tensors){.bits = 4, .extra = "model.layers.1.input_layernorm"},
              "31 tensors, but this decoder uses 30");
   check_file((tensors){.qk_norm = true, .without = "model.layers.0.self_attn.k_norm.weight"},

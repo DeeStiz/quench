@@ -896,6 +896,44 @@ The limits for the reused reply follow from the plain one: twice its mean plus 0
 
 To repeat it, run `tests/decoder_oracle.py` and `tests/decoder_state_test.py` as their first lines say, and `tools/mlx_lm_compare.py` for the speed.
 
+## December 23, 2026: Llama on the shared decoder
+
+The second family on the [shared decoder](runtime.md#shared-decoder), `mlx-community/Llama-3.2-1B-Instruct-4bit` at `0823137` on the 48 GiB M5 Max. It has heads of 64 values, scales and norms in F16, and tensors at odd byte offsets, none of which Qwen3's file has.
+
+**Accuracy.** As for [Qwen3](#december-22-2026-qwen3-on-the-shared-decoder), against mlx-lm in FP32 on the CPU. mlx-lm runs this file in F16, which is finer than the BF16 between Quench's kernels, so a multiple of its error is no fair limit. Instead the mean KL had to stay below 0.002 on each text, and the greedy ID had to be FP32's wherever its best two are more than 0.5 apart. Both were committed before Quench had produced any output. All three texts pass.
+
+| Text | IDs | Mean KL, Quench | Mean KL, mlx-lm F16 | Greedy IDs as FP32 |
+| --- | ---: | ---: | ---: | ---: |
+| A short chat | 71 | 0.00036 | 0.000006 | 24 of 24 |
+| C source | 601 | 0.00021 | 0.000005 | 24 of 24 |
+| This repository's guides | 2,700 | 0.00037 | 0.000009 | 22 of 24 |
+
+Quench is much further from FP32 than mlx-lm is here. Rounding FP32's own logits to BF16, and nothing else, already gives a mean KL of 0.00012 to 0.00028 on these texts.
+
+**Speed.** The [4,096-token rename prompt](../benchmarks/llama-2026-12-23.csv), 256 greedy tokens, medians of three fresh processes per setting in alternating order. The Mac had 8.4 GB in swap, unchanged during the runs.
+
+| | Tokens/s | First token |
+| --- | ---: | ---: |
+| mlx-lm | 363.8 | 0.169 s |
+| Quench | 449.9 | 0.174 s |
+| Quench with copied drafts | 1,389.0 | 0.175 s |
+
+All nine runs wrote the same 256 IDs. Decoding is 24% faster than mlx-lm, and the first token 3% later. Copied drafts help this much because the reply repeats the prompt: all 214 proposed IDs were right.
+
+**Prompts.** Eight conversations with system messages, tools and tool results gave the same IDs as transformers' own rendering of the checkpoint's template, for this file and for Llama 3.1 8B.
+
+**Saved conversations.** Eleven of thirteen replies equal the plain run's. The other two continue a reused conversation, live and parked, and differ from the plain reply at its first token. [The same rules](../tests/decoder_state_test.py) as for Qwen3, with 0.002 as the plain limit, call that rounding: the reused replies start with FP32's best choice, and the plain one with a choice 0.078 below it. The KL there is 0.0003 reused and 0.0008 plain.
+
+**Tools.** Asked through the server to use `get_weather` for Oslo, the model called it with `{"city": "Oslo"}`. Asked for the text `{"city": "Oslo"}` with the same tool available, it wrote that as text.
+
+**Memory.** `quench check` plans 0.89 GiB for the speed runs, and Metal allocated 0.89. The weights count in full, because they are copied into aligned memory.
+
+- **F16 scales have their own decode kernels.** About 31% of this file's scales change when rounded to BF16, by up to 0.4%. The norms don't change at all, so they are converted when the model opens. Qwen3.5's 31 decode kernels share their source with the new ones, and compile to the same code as before.
+- **Dropped: decode kernels that read weights at any offset.** Copying the weights once needs no second set of kernels. It costs their size in memory.
+- **Not covered.** Llama 3.1 8B has only been checked for prompts and memory. Llama models whose query heads don't divide by four per key head, or with 5 or 6-bit weights, take kernels this file doesn't use.
+
+To repeat it, run the tools named for [Qwen3](#december-22-2026-qwen3-on-the-shared-decoder) on this checkpoint.
+
 ## December 21, 2026: ideas from Strata 0.2.37
 
 [Strata 0.2.37](https://github.com/Niko1221/Strata/releases/tag/v0.2.37) (MIT) reworked its Qwen4 engine. No code was taken from it.

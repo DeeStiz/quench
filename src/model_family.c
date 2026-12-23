@@ -147,6 +147,16 @@ static const qd_model_family k_families[] = {
         .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING | QD_CAP_REPETITION |
                         QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_COPIES,
     },
+    {
+        .arch = QD_ARCH_LLAMA,
+        .name = "llama",
+        .display_name = "Llama 3",
+        MATCHES({"llama", NULL}),
+        .architecture = "LlamaForCausalLM",
+        .engine = QD_ENGINE_DECODER,
+        .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING | QD_CAP_REPETITION |
+                        QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_COPIES,
+    },
 };
 
 // Checkpoints that reuse a family's tokenizer and chat format but run on

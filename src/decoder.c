@@ -58,6 +58,14 @@ static int fail(char *error, size_t size, const char *format, ...) {
 }
 #define EFAIL(e, ...) fail((e)->g.error, sizeof (e)->g.error, __VA_ARGS__)
 
+static uint32_t buffer(decoder *e, uint64_t bytes) {
+  int h = stage_buffer((size_t)bytes);
+  if (h > 0)
+    return (uint32_t)h;
+  EFAIL(e, "cannot allocate %llu-byte buffer", (unsigned long long)bytes);
+  return 0;
+}
+
 // ---- Weights ----------------------------------------------------------------
 
 static const qd_bound_tensor *bound(decoder *e, const char *name) {
@@ -70,13 +78,35 @@ static const qd_bound_tensor *bound(decoder *e, const char *name) {
   return NULL;
 }
 
+// Nearest BF16, ties to even.
+static uint16_t bf16_from_f16(_Float16 value) {
+  float wide = value;
+  uint32_t bits;
+  memcpy(&bits, &wide, sizeof bits);
+  return (uint16_t)((bits + 0x7fffu + (bits >> 16 & 1u)) >> 16);
+}
+
+// The kernels read norm weights as BF16. F16 ones are converted, which loses
+// nothing where the original model had BF16, as Llama's has.
 static int vector(decoder *e, uint32_t *out, const char *stem, const char *name) {
   char full[256];
   snprintf(full, sizeof full, "%s%s.weight", stem, name);
   const qd_bound_tensor *t = bound(e, full);
-  if (t)
-    *out = t->handle;
-  return t ? 0 : -1;
+  if (!t)
+    return -1;
+  *out = t->handle;
+  if (t->dtype != QD_TYPE_F16)
+    return 0;
+  const uint8_t *from = stage_mapped_data(t->handle);
+  uint16_t *to = from && (*out = buffer(e, t->bytes)) ? stage_data(*out) : NULL;
+  if (!to)
+    return EFAIL(e, "cannot convert %s", t->name);
+  for (uint64_t i = 0; i < t->rows; ++i) {
+    _Float16 value;
+    memcpy(&value, from + 2u * i, sizeof value);
+    to[i] = bf16_from_f16(value);
+  }
+  return stage_seal_buffer(*out) ? EFAIL(e, "cannot seal %s", t->name) : 0;
 }
 
 static int matrix(decoder *e, qd_decoder_matrix *out, const char *stem, const char *name,
@@ -128,14 +158,6 @@ static int bind_roles(decoder *e) {
 }
 
 // ---- State ------------------------------------------------------------------
-
-static uint32_t buffer(decoder *e, uint64_t bytes) {
-  int h = stage_buffer((size_t)bytes);
-  if (h > 0)
-    return (uint32_t)h;
-  EFAIL(e, "cannot allocate %llu-byte buffer", (unsigned long long)bytes);
-  return 0;
-}
 
 static int alloc_state(decoder *e) {
   qd_decoder_graph *g = &e->g;
@@ -678,8 +700,9 @@ static int open_engine(decoder *e, const char *directory, const char *metallib) 
     return EFAIL(e, "%s", stage_open_error());
   e->opened = 1;
   double t = now();
-  if (!(e->weights = qd_weights_bind(directory, QD_BACKBONE, g->error, sizeof g->error)) ||
-      bind_roles(e) || alloc_state(e))
+  e->weights = (g->c.copied ? qd_weights_bind_typed : qd_weights_bind)(directory, QD_BACKBONE,
+                                                                       g->error, sizeof g->error);
+  if (!e->weights || bind_roles(e) || alloc_state(e))
     return -1;
   e->bind_s = now() - t;
   return qd_decoder_graph_prime(g, e->options.chunk, e->copier.gram ? QD_DECODER_VERIFY_ROWS : 0,

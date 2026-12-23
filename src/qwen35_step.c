@@ -6,15 +6,21 @@
 #define BIT(n) (1u << (n))
 
 // As declared in src/qwen35_step.metal (tests/qwen35_signature_test.py).
+#define FORMAT(NAME, FORMAT, COUNT, WRITES)                                                        \
+  {"q35_step_" NAME "_" FORMAT, COUNT, WRITES, 0}, {"q35_step_" NAME "_" FORMAT "_rows", COUNT, WRITES, 0}
 #define FORMATS(NAME, COUNT, WRITES)                                                               \
-  {"q35_step_" NAME "_q4", COUNT, WRITES, 0}, {"q35_step_" NAME "_q4_rows", COUNT, WRITES, 0},     \
-      {"q35_step_" NAME "_q8", COUNT, WRITES, 0}, {"q35_step_" NAME "_q8_rows", COUNT, WRITES, 0}, \
-      {"q35_step_" NAME "_bf16", COUNT, WRITES, 0}, {"q35_step_" NAME "_bf16_rows", COUNT, WRITES, 0}
+  FORMAT(NAME, "q4", COUNT, WRITES), FORMAT(NAME, "q8", COUNT, WRITES),                            \
+      FORMAT(NAME, "bf16", COUNT, WRITES)
+#define F16_TABLES(NAME, COUNT, WRITES)                                                            \
+  FORMAT(NAME, "q4_f16", COUNT, WRITES), FORMAT(NAME, "q8_f16", COUNT, WRITES)
 static const qd_signature signatures[] = {
     FORMATS("project", 6, BIT(5)),
     FORMATS("glu", 9, BIT(8)),
     FORMATS("residual", 8, BIT(5) | BIT(6) | BIT(7)),
     FORMATS("conv", 9, BIT(6) | BIT(7) | BIT(8)),
+    F16_TABLES("project", 6, BIT(5)),
+    F16_TABLES("glu", 9, BIT(8)),
+    F16_TABLES("residual", 8, BIT(5) | BIT(6) | BIT(7)),
     {"q35_step_norm", 4, BIT(2) | BIT(3), 0},
     {"q35_step_recur", 9, BIT(7) | BIT(8), 0},
     {"q35_step_heads", 9, BIT(6) | BIT(7) | BIT(8), 0},
@@ -23,7 +29,9 @@ static const qd_signature signatures[] = {
     {"q35_step_spans_6", 4, BIT(3), 0},
     {"q35_step_merge", 3, BIT(2), 0},
 };
+#undef F16_TABLES
 #undef FORMATS
+#undef FORMAT
 
 int q35_step_register(void) {
   return qd_register_signatures(signatures, sizeof signatures / sizeof *signatures);
@@ -45,10 +53,15 @@ static uint32_t up(uint32_t n, uint32_t d) { return (n + d - 1u) / d; }
 static uint32_t scales(q35_matrix w) { return w.bits ? w.scales : w.weight; }
 static uint32_t biases(q35_matrix w) { return w.bits ? w.biases : w.weight; }
 
+#define ROWS(NAME, verify) ((verify) ? "q35_step_" NAME "_rows" : "q35_step_" NAME)
 #define PICK(NAME, w, verify)                                                                      \
-  ((w).bits == 4   ? ((verify) ? "q35_step_" NAME "_q4_rows" : "q35_step_" NAME "_q4")             \
-   : (w).bits == 8 ? ((verify) ? "q35_step_" NAME "_q8_rows" : "q35_step_" NAME "_q8")             \
-                   : ((verify) ? "q35_step_" NAME "_bf16_rows" : "q35_step_" NAME "_bf16"))
+  ((w).bits == 4   ? ROWS(NAME "_q4", verify)                                                      \
+   : (w).bits == 8 ? ROWS(NAME "_q8", verify)                                                      \
+                   : ROWS(NAME "_bf16", verify))
+#define PICK_TABLE(NAME, w, s)                                                                     \
+  (!(s)->f16 || !(w).bits ? PICK(NAME, w, (s)->verify)                                             \
+   : (w).bits == 4        ? ROWS(NAME "_q4_f16", (s)->verify)                                      \
+                          : ROWS(NAME "_q8_f16", (s)->verify))
 
 // Weight columns per SIMD group (STEP_FORMAT in src/qwen35_step.metal). Four
 // SIMD groups share a threadgroup, except where the 16 residual channels of
@@ -61,14 +74,14 @@ void q35_step_norm(q35_graph *g, const q35_step *s, uint32_t w) {
 }
 
 void q35_step_project(q35_graph *g, const q35_step *s, q35_matrix w, uint32_t y, uint32_t N) {
-  EMIT(g, PICK("project", w, s->verify),
+  EMIT(g, PICK_TABLE("project", w, s),
        B(s->scaled, s->squares, w.weight, scales(w), biases(w), y),
        B(s->H, N, s->rows, w.group, q35_f32_bits(s->eps)), up(N, 4u * columns(s)), 1, 1, 128);
 }
 
 void q35_step_glu(q35_graph *g, const q35_step *s, q35_matrix gate, q35_matrix upw, uint32_t y,
                   uint32_t N) {
-  EMIT(g, PICK("glu", gate, s->verify),
+  EMIT(g, PICK_TABLE("glu", gate, s),
        B(s->scaled, s->squares, gate.weight, scales(gate), biases(gate), upw.weight, scales(upw),
          biases(upw), y),
        B(s->H, N, s->rows, gate.group, q35_f32_bits(s->eps)), up(N, 2u * columns(s)), 1, 1, 128);
@@ -76,7 +89,7 @@ void q35_step_glu(q35_graph *g, const q35_step *s, q35_matrix gate, q35_matrix u
 
 void q35_step_residual(q35_graph *g, const q35_step *s, uint32_t in, q35_matrix w, uint32_t K,
                        int normed, uint32_t next) {
-  EMIT(g, PICK("residual", w, s->verify),
+  EMIT(g, PICK_TABLE("residual", w, s),
        B(in, w.weight, scales(w), biases(w), normed ? next : in, s->x, s->scaled, s->squares),
        B(K, s->H, s->rows, w.group, s->offset | (normed ? 2u : 0u)), s->H / Q35_STEP_SPAN, 1, 1,
        32u * Q35_STEP_SPAN / columns(s));
