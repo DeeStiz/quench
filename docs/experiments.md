@@ -1256,7 +1256,7 @@ Measured on the 48 GiB M5 Max against `Qwen4-35B-A3B-abliterated-oQ4-mtp` + `Qwe
 
 ## December 23, 2026: contexts past 131,200 positions
 
-Every family stopped at 131,200 positions, although many models allow 262,144 or more. Each family now has its own limit, and Nemotron-H's is 262,144.
+Every family stopped at 131,200 positions, although many models allow 262,144 or more. Each family now has its own limit. Nemotron-H and Qwen3.5 run to 262,144.
 
 [`tests/long_context_test.py`](../tests/long_context_test.py) hides codes in this repository's docs and source. One conversation answers at about 140,000 IDs and again at about 262,100, asking each time for a code near the start and one past 131,200. mlx-lm then scores Quench's reply (24 IDs) on the same prompt. The runs used greedy decoding without drafts, BF16 KV, 2,048-row chunks and a capacity of 262,144, on a 48 GiB M5 Max, one run each.
 
@@ -1268,10 +1268,13 @@ Every family stopped at 131,200 positions, although many models allow 262,144 or
 | Qwen3.5 0.8B | 8,156 | 2 of 2 | 23 of 24 | 0.0091 | 0.6 s | 0.4 s |
 | | 139,945 | 0 of 2 | 24 of 24 | 0.0005 | 26.1 s | 23.2 s |
 | | 262,106 | 0 of 2 | 24 of 24 | 0.0003 | 81.6 s | 78.5 s |
+| Qwen3.5 4B | 8,156 | 2 of 2 | 24 of 24 | 0.0002 | 3.0 s | 1.9 s |
+| | 139,945 | 2 of 2 | 24 of 24 | 0.0035 | 96.1 s | 81.8 s |
+| | 262,119 | 2 of 2 | 24 of 24 | 0.0005 | 272.3 s | 235.6 s |
 | Gemma 4 26B-A4B | 8,190 | 2 of 2 | not run | | 2.3 s | |
-| | 139,936 | 1 of 2 | not run | | 134.4 s | |
+| | 139,936 | 1 of 2 | [see below](#gemma-4s-missed-code) | | 134.4 s | |
 
-The longest prompts continue the conversation before them, so their time adds both parts. Lightning decoded 127, 54 and 40 IDs/s at the three lengths. It ran warm at the end (thermal level 1). Its scores past 140,000 IDs have no reference.
+The longest prompts continue the conversation before them, so their time adds both parts. Lightning decoded 127, 54 and 40 IDs/s at the three lengths, and the 4B 151, 70 and 46. Lightning ended at thermal level 1, and the 4B and Gemma ran at that level throughout. Lightning's scores past 140,000 IDs have no reference.
 
 Memory at a capacity of 262,144 matched the plan:
 
@@ -1279,12 +1282,26 @@ Memory at a capacity of 262,144 matched the plan:
 | --- | ---: | ---: |
 | Lightning 30B-A3B | 18.567 GiB | 18.564 GiB |
 | Qwen3.5 0.8B | 3.574 GiB | 3.571 GiB |
+| Qwen3.5 4B | 10.543 GiB | 10.540 GiB |
 | Gemma 4 26B-A4B | 19.153 GiB | 19.149 GiB |
 
-- **Qwen3.5 stays at 131,200 for now.** Its scores match at full length, but the 0.8B continues the documents instead of answering, and mlx-lm makes the same choices. The 4B, which should be able to answer, got no time.
-- **Gemma 4 stays at 131,200.** It answered `48213, own`: right for the code at position 3,088, wrong for the one at 132,899. The time ran out before mlx-lm read that prompt, so the cause is unknown. It may also affect prompts just under the limit.
+- **The 0.8B can't answer at these lengths.** It continues the documents instead, and mlx-lm makes the same choices.
+- **Other Qwen3.5 models** (Qwen3.8 27B, Ornith, Dust and Sabi-Noema) run the same engine and were only planned at the new length.
 - **Not covered:** NVFP4 KV, copied drafts and reuse from disk at these lengths.
 - **A first window** stopped Lightning and Gemma at setup. The driver passed Gemma an option it refuses, and Nemotron-H had no way to return its scores.
+
+### Gemma 4's missed code
+
+Gemma 4 26B-A4B answered `48213, own` at 139,936 IDs: right for the code at position 3,088, wrong for the one at 132,899. **The model makes this mistake, not Quench.** Both engines read the same IDs again in fresh processes, and then a shorter prompt with its second code 6,540 IDs from the end instead of 7,037:
+
+| Prompt IDs | Quench's reply | mlx-lm's reply | Same IDs from the start | Quench's first token | mlx-lm's |
+| ---: | --- | --- | ---: | ---: | ---: |
+| 139,936 | `48213, own` | `48213, own` | 23 of 24 | 144.5 s | 83.3 s |
+| 123,941 | `48213, 90576` | `48213, 90576` | 16 of 24 | 124.3 s | 99.4 s |
+
+Where the second code should start, Quench gave the wrong word 66% and mlx-lm 94% (KL 0.23). On the shorter prompt the right token there got 90% and 56% (KL 0.38). Those are large gaps at the least certain token, and no higher-precision run says which engine is closer. The replies part only after the answer has ended.
+
+Gemma 4 stays at 131,200, because nothing past 140,000 IDs has been checked. Quench read both prompts more slowly than mlx-lm. That is one run each with the Mac already warm for Quench, so it is a lead and not a measurement.
 
 ## December 23, 2026: GLM-4.7-Flash on the shared decoder
 
