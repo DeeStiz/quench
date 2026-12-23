@@ -1,0 +1,233 @@
+// The shared decoder's config reader on the settings of real checkpoints, its
+// check of the tensors on small files, and what both have to refuse (no GPU, no
+// model).
+#include "../src/decoder_config.h"
+
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static char directory[] = "/tmp/decoder-config-XXXXXX", error[512];
+
+static int load(const char *text, qd_decoder_config *c) {
+  char path[256];
+  snprintf(path, sizeof path, "%s/config.json", directory);
+  FILE *f = fopen(path, "w");
+  assert(f && fputs(text, f) >= 0 && !fclose(f));
+  *error = 0;
+  int status = qd_decoder_config_load(directory, c, error, sizeof error);
+  unlink(path);
+  return status;
+}
+
+#define QWEN3                                                                                      \
+  "\"model_type\":\"qwen3\",\"architectures\":[\"Qwen3ForCausalLM\"],\"hidden_size\":1024,"        \
+  "\"intermediate_size\":3072,\"vocab_size\":151936,\"num_hidden_layers\":28,"                     \
+  "\"num_attention_heads\":16,\"num_key_value_heads\":8,\"head_dim\":128,"                         \
+  "\"max_position_embeddings\":40960,\"rms_norm_eps\":1e-6,\"hidden_act\":\"silu\","               \
+  "\"sliding_window\":null,\"use_sliding_window\":false,\"tie_word_embeddings\":true"
+#define LLAMA                                                                                      \
+  "\"model_type\":\"llama\",\"architectures\":[\"LlamaForCausalLM\"],\"intermediate_size\":8192,"  \
+  "\"vocab_size\":128256,\"num_attention_heads\":32,\"num_key_value_heads\":8,"                    \
+  "\"max_position_embeddings\":131072,\"rms_norm_eps\":1e-5,\"rope_theta\":500000.0,"              \
+  "\"attention_bias\":false,\"mlp_bias\":false,\"eos_token_id\":[128001,128008,128009]"
+#define LLAMA3(factor)                                                                             \
+  "\"rope_scaling\":{\"rope_type\":\"llama3\",\"factor\":" factor ",\"low_freq_factor\":1.0,"      \
+  "\"high_freq_factor\":4.0,\"original_max_position_embeddings\":8192}"
+#define THETA "\"rope_theta\":1000000"
+#define YARN                                                                                       \
+  "\"rope_type\":\"yarn\",\"factor\":4.0,\"original_max_position_embeddings\":32768"
+
+// Frequencies of pairs 0, 1/4, 1/2, 3/4 of the way and the last, from mlx-lm.
+static void check_rope(const qd_decoder_config *c, const float want[5]) {
+  float f[QD_DECODER_MAX_HEAD / 2];
+  uint32_t n = c->head_dim / 2;
+  qd_decoder_rope_frequencies(c, f);
+  const uint32_t at[] = {0, n / 4, n / 2, 3 * n / 4, n - 1};
+  for (int i = 0; i < 5; ++i)
+    if (fabsf(f[at[i]] - want[i]) > 1e-5f * want[i]) {
+      fprintf(stderr, "pair %u: %.8g, expected %.8g\n", at[i], (double)f[at[i]], (double)want[i]);
+      exit(1);
+    }
+}
+
+static void refuse(const char *text, const char *reason) {
+  qd_decoder_config c;
+  if (!load(text, &c) || !strstr(error, reason)) {
+    fprintf(stderr, "expected '%s', got '%s' for %s\n", reason, error, text);
+    exit(1);
+  }
+}
+
+// A checkpoint of one layer with zeros for weights.
+typedef struct {
+  uint32_t bits, head_bits;        // 0: BF16
+  const char *scales, *norms;      // types; NULL: BF16
+  const char *without, *extra;     // a tensor to leave out or to add
+  bool qk_norm, tied, misaligned;
+  bool no_steps; // not for the decode kernels
+} tensors;
+
+typedef struct {
+  char json[8192];
+  size_t length;
+  unsigned long long bytes;
+} header;
+
+static void add(header *h, const tensors *t, const char *name, const char *field, const char *type,
+                uint32_t rows, uint32_t columns) {
+  char full[128];
+  snprintf(full, sizeof full, "%s.%s", name, field);
+  if (t->without && !strcmp(full, t->without))
+    return;
+  unsigned long long size = (unsigned long long)rows * (columns ? columns : 1) *
+                            (strcmp(type, "U32") ? 2 : 4);
+  char shape[32];
+  snprintf(shape, sizeof shape, columns ? "%u,%u" : "%u", rows, columns);
+  h->length += (size_t)snprintf(
+      h->json + h->length, sizeof h->json - h->length,
+      "%c\"%s\":{\"dtype\":\"%s\",\"shape\":[%s],\"data_offsets\":[%llu,%llu]}",
+      h->length ? ',' : '{', full, type, shape, h->bytes, h->bytes + size);
+  assert(h->length < sizeof h->json - 16);
+  h->bytes += size;
+}
+
+static void matrix(header *h, const tensors *t, const char *name, uint32_t rows, uint32_t K,
+                   uint32_t bits) {
+  add(h, t, name, "weight", bits ? "U32" : "BF16", rows, bits ? K * bits / 32u : K);
+  for (int i = 0; bits && i < 2; ++i)
+    add(h, t, name, i ? "biases" : "scales", t->scales ? t->scales : "BF16", rows, K / 64u);
+}
+
+// Writes the file and checks it. The reason must contain why (NULL: accepted).
+static void check_file(const tensors t, const char *why) {
+  enum { H = 512, F = 1024, V = 128, D = 128, HEADS = 4, KV = 2 };
+  char path[256], config[1024];
+  const char *norm = t.norms ? t.norms : "BF16";
+  header h = {0};
+  matrix(&h, &t, "model.embed_tokens", V, H, t.bits);
+  add(&h, &t, "model.norm", "weight", norm, H, 0);
+  if (!t.tied)
+    matrix(&h, &t, "lm_head", V, H, t.head_bits ? t.head_bits : t.bits);
+#define L "model.layers.0."
+  add(&h, &t, L "input_layernorm", "weight", norm, H, 0);
+  add(&h, &t, L "post_attention_layernorm", "weight", norm, H, 0);
+  matrix(&h, &t, L "self_attn.q_proj", HEADS * D, H, t.bits);
+  matrix(&h, &t, L "self_attn.k_proj", KV * D, H, t.bits);
+  matrix(&h, &t, L "self_attn.v_proj", KV * D, H, t.bits);
+  matrix(&h, &t, L "self_attn.o_proj", H, HEADS * D, t.bits);
+  if (t.qk_norm) {
+    add(&h, &t, L "self_attn.q_norm", "weight", norm, D, 0);
+    add(&h, &t, L "self_attn.k_norm", "weight", norm, D, 0);
+  }
+  matrix(&h, &t, L "mlp.gate_proj", F, H, t.bits);
+  matrix(&h, &t, L "mlp.up_proj", F, H, t.bits);
+  matrix(&h, &t, L "mlp.down_proj", H, F, t.bits);
+#undef L
+  if (t.extra)
+    add(&h, &t, t.extra, "weight", "BF16", 8, 0);
+  h.json[h.length++] = '}';
+  while (h.length % 8u) // padded, as real files are
+    h.json[h.length++] = ' ';
+  if (t.misaligned)
+    h.json[h.length++] = ' ';
+  snprintf(path, sizeof path, "%s/model.safetensors", directory);
+  FILE *f = fopen(path, "wb");
+  uint64_t length = h.length; // little-endian, like every host here
+  assert(f && fwrite(&length, sizeof length, 1, f) == 1 &&
+         fwrite(h.json, 1, h.length, f) == h.length && !fflush(f));
+  assert(!ftruncate(fileno(f), (off_t)(sizeof length + h.length + h.bytes)) && !fclose(f));
+
+  snprintf(config, sizeof config,
+           "{\"model_type\":\"%s\",\"architectures\":[\"%s\"],\"hidden_size\":%d,"
+           "\"intermediate_size\":%d,\"vocab_size\":%d,\"num_hidden_layers\":1,"
+           "\"num_attention_heads\":%d,\"num_key_value_heads\":%d,\"head_dim\":%d,"
+           "\"max_position_embeddings\":4096,\"rms_norm_eps\":1e-6,\"rope_theta\":10000,"
+           "\"tie_word_embeddings\":%s}",
+           t.qk_norm ? "qwen3" : "llama", t.qk_norm ? "Qwen3ForCausalLM" : "LlamaForCausalLM",
+           H, F, V, HEADS, KV, D, t.tied ? "true" : "false");
+  qd_decoder_config c;
+  int status = load(config, &c);
+  if (!status) {
+    qd_checkpoint *ck = qd_checkpoint_open(directory, error, sizeof error);
+    status = ck ? qd_decoder_check_tensors(&c, ck, error, sizeof error) : -1;
+    assert(status || c.steps == !t.no_steps);
+    qd_checkpoint_close(ck);
+  }
+  unlink(path);
+  if (why ? !status || !strstr(error, why) : status) {
+    fprintf(stderr, "expected '%s', got '%s'\n", why ? why : "", error);
+    exit(1);
+  }
+}
+
+int main(void) {
+  assert(mkdtemp(directory));
+  qd_decoder_config c;
+  assert(!load("{" QWEN3 "," THETA ",\"rope_scaling\":null,\"eos_token_id\":151645}", &c));
+  assert(c.hidden == 1024 && c.inter == 3072 && c.vocab == 151936 && c.layers == 28);
+  assert(c.heads == 16 && c.kv_heads == 8 && c.head_dim == 128 && c.max_positions == 40960);
+  assert(c.qk_norm && c.tied && c.eps == 1e-6f && c.eos_count == 1 && c.eos[0] == 151645);
+  check_rope(&c, (float[]){1.0f, 0.03162278f, 0.001f, 3.162278e-05f, 1.240938e-06f});
+
+  // Newer files keep the same settings in rope_parameters.
+  assert(!load("{" QWEN3 ",\"rope_parameters\":{\"rope_type\":\"default\"," THETA "}}", &c));
+  assert(c.rope.type == QD_ROPE_DEFAULT && c.rope.theta == 1e6f && !c.eos_count);
+
+  // DeepSeek-R1-0528-Qwen3-8B.
+  assert(!load("{" QWEN3 "," THETA ",\"rope_scaling\":{" YARN
+               ",\"attn_factor\":0.8782488562869419}}", &c));
+  assert(c.rope.type == QD_ROPE_YARN && fabsf(c.rope.attention_factor - 1.1386294f) < 1e-6f);
+  assert(fabsf(c.rope.attention_factor * c.rope.attn_factor - 1.0f) < 1e-6f);
+  check_rope(&c, (float[]){1.0f, 0.03162278f, 0.0006029411f, 7.905694e-06f, 3.102344e-07f});
+  assert(!load("{" QWEN3 "," THETA ",\"rope_scaling\":{" YARN ",\"attention_factor\":1.0}}", &c));
+  assert(c.rope.attention_factor == 1.0f && c.rope.attn_factor == 0.0f);
+
+  // Llama 3.2 1B, and 3.1 8B, which has no head_dim.
+  assert(!load("{" LLAMA ",\"hidden_size\":2048,\"num_hidden_layers\":16,\"head_dim\":64,"
+               "\"tie_word_embeddings\":true," LLAMA3("32.0") "}", &c));
+  assert(!c.qk_norm && c.tied && c.head_dim == 64 && c.eos_count == 3 && c.eos[2] == 128009);
+  check_rope(&c, (float[]){1.0f, 0.03760603f, 0.0004295567f, 1.661967e-06f, 9.418307e-08f});
+  assert(!load("{" LLAMA ",\"hidden_size\":4096,\"num_hidden_layers\":32," LLAMA3("8.0") "}", &c));
+  assert(!c.tied && c.head_dim == 128);
+  check_rope(&c, (float[]){1.0f, 0.03760603f, 0.0005248461f, 6.64787e-06f, 3.068926e-07f});
+
+  // A draft for another model.
+  refuse("{\"model_type\":\"qwen3\",\"architectures\":[\"DFlash2DraftModel\"]}",
+         "'DFlash2DraftModel' is not a qwen3 chat model, but a draft for one");
+  refuse("{\"model_type\":\"qwen3\",\"architectures\":[\"Qwen3DSparkModel\"]}", "not a qwen3 chat");
+  refuse("{\"model_type\":\"qwen3\"}", "architecture '' is not");
+  refuse("{\"model_type\":\"qwen3_next\",\"architectures\":[\"Qwen3NextForCausalLM\"]}",
+         "model_type 'qwen3_next' is not supported");
+  refuse("[]", "not an object");
+  // Settings that would change the output. A later duplicate key wins.
+  refuse("{" QWEN3 "," THETA ",\"attention_bias\":true}", "attention_bias is not supported");
+  refuse("{" QWEN3 "," THETA ",\"use_sliding_window\":true}", "use_sliding_window is not");
+  refuse("{" QWEN3 "," THETA ",\"hidden_act\":\"gelu\"}", "hidden_act 'gelu'");
+  refuse("{" QWEN3 "," THETA ",\"rope_scaling\":{\"type\":\"linear\",\"factor\":2}}",
+         "rope_type 'linear' is not supported");
+  refuse("{" QWEN3 "," THETA ",\"rope_scaling\":{" YARN ",\"truncate\":false}}", "truncate false");
+  refuse("{" QWEN3 "}", "rope_theta must be a positive number");
+  refuse("{" QWEN3 "," THETA ",\"num_key_value_heads\":3}", "unsupported dimensions");
+  refuse("{" QWEN3 "," THETA ",\"hidden_size\":-1}", "hidden_size must be a positive integer");
+  refuse("{" QWEN3 "," THETA ",\"eos_token_id\":151936}", "outside the vocabulary");
+
+  check_file((tensors){.qk_norm = true, .bits = 4}, NULL);
+  check_file((tensors){.qk_norm = true, .bits = 4, .head_bits = 8}, NULL);
+  check_file((tensors){.qk_norm = true, .bits = 4, .scales = "F16", .no_steps = true}, NULL);
+  check_file((tensors){.tied = true}, NULL);
+  check_file((tensors){.bits = 4, .misaligned = true, .no_steps = true}, NULL);
+  check_file((tensors){.tied = true, .bits = 6, .no_steps = true}, NULL);
+  check_file((tensors){.qk_norm = true, .bits = 2}, "model.embed_tokens.weight: expected [128, 512]");
+  check_file((tensors){.bits = 4, .norms = "F16"}, "model.norm.weight: expected BF16 [512]");
+  check_file((tensors){.bits = 4, .extra = "model.layers.1.input_layernorm"},
+             "31 tensors, but this decoder uses 30");
+  check_file((tensors){.qk_norm = true, .without = "model.layers.0.self_attn.k_norm.weight"},
+             "missing tensor model.layers.0.self_attn.k_norm.weight");
+  check_file((tensors){.bits = 4, .without = "lm_head.biases"}, "missing tensor lm_head.biases");
+  rmdir(directory);
+  puts("decoder config: ok");
+}

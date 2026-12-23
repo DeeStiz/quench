@@ -171,6 +171,15 @@ class ManifestLintTest(unittest.TestCase):
                     with self.subTest(file=mf.name, line=line.strip()):
                         self.assertIn("-mmacosx-version-min=", line)
 
+    def test_every_family_has_an_engine(self):
+        registry = re.sub(r"//.*", "", (REPO / "src/model_family.c").read_text())
+        rows = re.findall(r"\.arch = (QD_ARCH_\w+)(.*?)\.capabilities", registry, re.S)
+        self.assertGreater(len(rows), 8)
+        adapters = (REPO / "src/adapter.c").read_text()
+        for arch, row in rows:
+            with self.subTest(arch):
+                self.assertNotEqual("QD_ENGINE_DECODER" in row, f"[{arch}] = &" in adapters)
+
     def test_signature_masks_are_well_formed(self):
         synced = synced_portable_set()
         c_files = [

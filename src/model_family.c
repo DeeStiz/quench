@@ -137,6 +137,16 @@ static const qd_model_family k_families[] = {
         .dflash_min_rows = 2,
         .dflash_max_rows = 16, // LFM3_VERIFY_ROWS
     },
+    {
+        .arch = QD_ARCH_QWEN3,
+        .name = "qwen3",
+        .display_name = "Qwen3",
+        MATCHES({"qwen3", NULL}),
+        .architecture = "Qwen3ForCausalLM",
+        .engine = QD_ENGINE_DECODER,
+        .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING | QD_CAP_REPETITION |
+                        QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_COPIES,
+    },
 };
 
 // Checkpoints that reuse a family's tokenizer and chat format but run on
@@ -181,6 +191,15 @@ static int field_matches(const char *want, const char *have) {
   return have && !strcmp(want, have);
 }
 
+static int names_class(const json_t *config, const char *want) {
+  const json_t *listed = json_object_get(config, "architectures"), *one;
+  size_t i;
+  json_array_foreach((json_t *)listed, i, one)
+    if (json_is_string(one) && !strcmp(json_string_value(one), want))
+      return 1;
+  return 0;
+}
+
 static void types_of(const json_t *config, const char **mt, const char **tmt) {
   json_t *tc = json_object_get(config, "text_config");
   *mt = json_string_value(json_object_get(config, "model_type"));
@@ -201,7 +220,8 @@ const qd_model_family *qd_family_match_config(const json_t *config) {
     for (uint32_t j = 0; j < f->match_count; ++j) {
       const qd_family_match *m = &f->matches[j];
       if (field_matches(m->model_type, mt) &&
-          field_matches(m->text_model_type, tmt))
+          field_matches(m->text_model_type, tmt) &&
+          (!f->architecture || names_class(config, f->architecture)))
         return f;
     }
   }

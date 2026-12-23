@@ -47,3 +47,8 @@ readme = "Native `fractional_q4` INT4 or [MLX 4 to 8-bit](docs/muse-glimmer.md#m
 guide = "docs/lfm3.md"
 build = "mk/lfm3.mk"
 readme = "LFM3-VL 2B in BF16 or MLX 4-bit; {input}; {drafting}; {kv}"
+
+[qwen3]
+guide = "docs/runtime.md#shared-decoder"
+build = "mk/decoder.mk"
+readme = "Dense Qwen3 (tested on 0.6B) in BF16 or MLX 4, 5, 6 or 8-bit; {input}; {drafting}; {kv}"

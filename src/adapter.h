@@ -75,6 +75,7 @@ extern const qd_adapter_ops qd_gemma4_adapter_ops;
 extern const qd_adapter_ops qd_mistral5_adapter_ops;
 extern const qd_adapter_ops qd_muse_glimmer_adapter_ops;
 extern const qd_adapter_ops qd_lfm3_adapter_ops;
+extern const qd_adapter_ops qd_decoder_adapter_ops; // families marked QD_ENGINE_DECODER
 
 // The engine for a family, or NULL when this build has none.
 const qd_adapter_ops *qd_adapter_for_arch(qd_arch arch);

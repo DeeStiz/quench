@@ -51,7 +51,7 @@ Target configs verified from Hugging Face:
 | `vocab_size` / tied | 151,936 / false | 128,256 / false |
 | Quantization | MLX affine 4-bit g64 | MLX affine 4-bit g64 |
 
-The config parser and tensor manifest ([`src/dense_gqa_config.c`](../src/dense_gqa_config.c)) and the Metal-free graph builder ([`src/dense_gqa_graph.c`](../src/dense_gqa_graph.c)) are in place and tested. The [shared decoder](#shared-decoder-for-standard-language-models) plan covers what is left.
+Qwen3 runs on the [shared decoder](runtime.md#shared-decoder). [Llama is next](#shared-decoder-for-standard-language-models).
 
 ## Larger models
 
@@ -123,14 +123,13 @@ The alternative was to put every model on the shared decoder. That would have me
 
 | File | What it does | Starts from |
 | --- | --- | --- |
-| `src/decoder_families.c` | One description per family | New |
-| `src/decoder_config.c` | Reads the config, checks every tensor, lists the layers | [`src/dense_gqa_config.c`](../src/dense_gqa_config.c) |
-| `src/decoder_graph.c` | Builds the graph, without Metal | [`src/dense_gqa_graph.c`](../src/dense_gqa_graph.c), [`src/lfm3_graph.c`](../src/lfm3_graph.c) |
+| `src/decoder_config.c` | Knows each family's settings, reads the config, checks every tensor | The `dense_gqa` config reader |
+| `src/decoder_graph.c` | Builds the graph, without Metal | The `dense_gqa` graph builder, [`src/lfm3_graph.c`](../src/lfm3_graph.c) |
 | `src/decoder.c` | The engine loop | About 600 lines of [`src/lfm3.c`](../src/lfm3.c) |
 | `src/plan_decoder.c` | Memory plan for `quench check` | [`src/plan_lfm3.c`](../src/plan_lfm3.c) |
 | `src/decoder.metal` | RoPE from a table, attention for 64- and 128-wide heads | [`src/muse_glimmer.metal`](../src/muse_glimmer.metal), the new Qwen3.5 decode kernels |
 
-The `dense_gqa` files are absorbed and their tests kept. Nothing else uses them.
+The `dense_gqa` files are gone. Their checks moved into `tests/decoder_config_test.c` and `tests/decoder_graph_test.c`.
 
 #### Config
 
@@ -142,7 +141,7 @@ An unsupported setting that would change the output is refused by name.
 
 #### Graph
 
-The builder makes no Metal calls, so the planner can run the same code to count memory. It emits the `qd_op` records of [`src/graph_ir.h`](../src/graph_ir.h) instead of `dense_gqa`'s private list. Saved graphs and barrier planning then work as they do for other families.
+The builder makes no Metal calls, so the planner can run the same code to count memory. It emits the `qd_op` records of [`src/graph_ir.h`](../src/graph_ir.h). Saved graphs and barrier planning then work as they do for other families.
 
 - **RoPE.** The CPU computes a table of frequencies for the plain, `llama3` and YaRN variants, and one kernel reads it. The tables can be tested without a GPU.
 - **Sliding windows.** The cache is a ring holding the window plus one prompt chunk, as in LFM3, so rejected drafts need no undo.

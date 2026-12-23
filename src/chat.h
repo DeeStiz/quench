@@ -81,6 +81,9 @@ qc_parser *qc_parser_new(const qt_tokenizer *t, const json_t *tools,
                          int in_reasoning, qc_sink sink);
 // 1 when the tokenizer's format has a chat protocol (qc_render, parsers).
 int qc_has_chat(const qt_tokenizer *t);
+// Reads what chats with this checkpoint need, such as its own template, before
+// the first one. -1 with the reason in error when they can't work.
+int qc_prepare(const qt_tokenizer *t, char *error, size_t error_size);
 void qc_parser_free(qc_parser *p);
 // Returns 1 for an end ID (<|im_end|> or <|endoftext|>), else 0; -1 on error.
 int qc_parser_push(qc_parser *p, uint32_t id);

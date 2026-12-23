@@ -1,0 +1,328 @@
+// Configuration of the shared decoder. See decoder_config.h.
+#include "decoder_config.h"
+
+#include <jansson.h>
+#include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+
+static int fail(char *error, size_t size, const char *format, ...) {
+  if (size) {
+    va_list args;
+    va_start(args, format);
+    vsnprintf(error, size, format, args);
+    va_end(args);
+  }
+  return -1;
+}
+
+typedef struct {
+  char *error;
+  size_t size;
+  bool bad; // the first problem is in error
+} reader;
+
+// A missing or null setting takes the fallback; without one (0) it is needed.
+static uint32_t get_uint(reader *r, const json_t *o, const char *key, uint32_t fallback) {
+  const json_t *v = json_object_get(o, key);
+  if ((!v || json_is_null(v)) && fallback)
+    return fallback;
+  if (json_is_integer(v) && json_integer_value(v) > 0 && json_integer_value(v) <= INT32_MAX)
+    return (uint32_t)json_integer_value(v);
+  if (!r->bad)
+    fail(r->error, r->size, "config.json: %s must be a positive integer", key);
+  r->bad = true;
+  return 1;
+}
+
+static float get_float(reader *r, const json_t *o, const char *key, double fallback) {
+  const json_t *v = json_object_get(o, key);
+  double d = v && !json_is_null(v) ? json_is_number(v) ? json_number_value(v) : 0.0 : fallback;
+  if (d > 0.0 && (float)d > 0.0f && isfinite((float)d))
+    return (float)d;
+  if (!r->bad)
+    fail(r->error, r->size, "config.json: %s must be a positive number", key);
+  r->bad = true;
+  return 1.0f;
+}
+
+static double yarn_scale(double factor, double by) {
+  return factor <= 1.0 ? 1.0 : 0.1 * by * log(factor) + 1.0;
+}
+
+// Older files have rope_theta and rope_scaling, newer ones rope_parameters.
+static int get_rope(reader *r, const json_t *root, qd_rope *rope) {
+  const json_t *p = json_object_get(root, "rope_parameters");
+  if (!json_is_object(p))
+    p = json_object_get(root, "rope_scaling");
+  const json_t *theta = json_object_get(p, "rope_theta") ? p : root;
+  rope->theta = get_float(r, theta, "rope_theta", 0.0);
+  rope->factor = rope->attention_factor = 1.0f;
+  if (!p || json_is_null(p))
+    return r->bad ? -1 : 0;
+  const char *type = json_string_value(json_object_get(p, "rope_type"));
+  type = type ? type : json_string_value(json_object_get(p, "type"));
+  if (json_object_get(p, "partial_rotary_factor") &&
+      get_float(r, p, "partial_rotary_factor", 1.0) != 1.0f)
+    return fail(r->error, r->size, "config.json: partial_rotary_factor is not supported");
+  if (type && !strcmp(type, "default"))
+    return r->bad ? -1 : 0;
+  if (type && !strcmp(type, "llama3")) {
+    rope->type = QD_ROPE_LLAMA3;
+    rope->low_freq = get_float(r, p, "low_freq_factor", 0.0);
+    rope->high_freq = get_float(r, p, "high_freq_factor", 0.0);
+    if (!r->bad && rope->high_freq <= rope->low_freq)
+      return fail(r->error, r->size,
+                  "config.json: high_freq_factor must be larger than low_freq_factor");
+  } else if (type && !strcmp(type, "yarn")) {
+    rope->type = QD_ROPE_YARN;
+    rope->beta_fast = get_float(r, p, "beta_fast", 32.0);
+    rope->beta_slow = get_float(r, p, "beta_slow", 1.0);
+    if (json_is_false(json_object_get(p, "truncate")))
+      return fail(r->error, r->size, "config.json: truncate false is not supported");
+  } else {
+    return fail(r->error, r->size, "config.json: rope_type '%s' is not supported",
+                type ? type : "");
+  }
+  rope->factor = get_float(r, p, "factor", 0.0);
+  rope->original_positions = get_uint(r, p, "original_max_position_embeddings", 0);
+  if (rope->type == QD_ROPE_YARN) {
+    double by = json_number_value(json_object_get(p, "mscale"));
+    double all = json_number_value(json_object_get(p, "mscale_all_dim"));
+    double scale = yarn_scale(rope->factor, 1.0);
+    if (by != 0.0 && all != 0.0)
+      scale = yarn_scale(rope->factor, by) / yarn_scale(rope->factor, all);
+    rope->attention_factor = get_float(r, p, "attention_factor", scale);
+    if (json_object_get(p, "attn_factor"))
+      rope->attn_factor = get_float(r, p, "attn_factor", 0.0);
+  }
+  return r->bad ? -1 : 0;
+}
+
+// What each model_type implies. Drafts for DFlash and DSpark declare their
+// target's type, so the architecture has to match as well.
+static const struct {
+  const char *model_type, *architecture;
+  bool qk_norm;
+} k_models[] = {
+    {"qwen3", "Qwen3ForCausalLM", true},
+    {"llama", "LlamaForCausalLM", false},
+};
+
+static int parse(const json_t *root, qd_decoder_config *c, char *error, size_t size) {
+  const char *type = json_string_value(json_object_get(root, "model_type"));
+  const char *architecture =
+      json_string_value(json_array_get(json_object_get(root, "architectures"), 0));
+  size_t n = sizeof k_models / sizeof *k_models, i = 0;
+  while (i < n && (!type || strcmp(type, k_models[i].model_type)))
+    ++i;
+  if (i == n)
+    return fail(error, size, "config.json: model_type '%s' is not supported", type ? type : "");
+  if (!architecture || strcmp(architecture, k_models[i].architecture))
+    return fail(error, size, "config.json: architecture '%s' is not a %s chat model%s",
+                architecture ? architecture : "", type,
+                architecture && strstr(architecture, "Draft") ? ", but a draft for one" : "");
+  static const char *const off[] = {"attention_bias", "mlp_bias", "use_sliding_window"};
+  for (size_t k = 0; k < sizeof off / sizeof *off; ++k)
+    if (json_is_true(json_object_get(root, off[k])))
+      return fail(error, size, "config.json: %s is not supported", off[k]);
+  const char *act = json_string_value(json_object_get(root, "hidden_act"));
+  if (act && strcmp(act, "silu"))
+    return fail(error, size, "config.json: hidden_act '%s' is not supported", act);
+
+  reader r = {error, size, false};
+  c->qk_norm = k_models[i].qk_norm;
+  c->tied = json_is_true(json_object_get(root, "tie_word_embeddings"));
+  c->hidden = get_uint(&r, root, "hidden_size", 0);
+  c->inter = get_uint(&r, root, "intermediate_size", 0);
+  c->vocab = get_uint(&r, root, "vocab_size", 0);
+  c->layers = get_uint(&r, root, "num_hidden_layers", 0);
+  c->heads = get_uint(&r, root, "num_attention_heads", 0);
+  c->kv_heads = get_uint(&r, root, "num_key_value_heads", c->heads);
+  c->head_dim = get_uint(&r, root, "head_dim", c->hidden / c->heads);
+  c->max_positions = get_uint(&r, root, "max_position_embeddings", 0);
+  c->eps = get_float(&r, root, "rms_norm_eps", 0.0);
+  if (r.bad || get_rope(&r, root, &c->rope))
+    return -1;
+  // Bounds first: later products stay inside 32 bits.
+  if (c->hidden > 16384 || c->inter > 65536 || c->vocab > 1u << 20 || c->heads > 256 ||
+      c->layers > QD_DECODER_MAX_LAYERS || c->kv_heads > c->heads || c->heads % c->kv_heads ||
+      c->head_dim > QD_DECODER_MAX_HEAD || c->head_dim % 32 || c->hidden % 64 || c->inter % 64)
+    return fail(error, size,
+                "config.json: unsupported dimensions (hidden %u, intermediate %u, vocab %u, "
+                "layers %u, heads %u/%u x %u)",
+                c->hidden, c->inter, c->vocab, c->layers, c->heads, c->kv_heads, c->head_dim);
+
+  const json_t *eos = json_object_get(root, "eos_token_id");
+  size_t count = json_is_array(eos) ? json_array_size(eos) : eos && !json_is_null(eos);
+  if (count > QD_DECODER_MAX_EOS)
+    return fail(error, size, "config.json: more than %d end tokens", QD_DECODER_MAX_EOS);
+  for (size_t k = 0; k < count; ++k) {
+    const json_t *id = json_is_array(eos) ? json_array_get(eos, k) : eos;
+    if (!json_is_integer(id) || json_integer_value(id) < 0 || json_integer_value(id) >= c->vocab)
+      return fail(error, size, "config.json: eos_token_id is outside the vocabulary");
+    c->eos[c->eos_count++] = (uint32_t)json_integer_value(id);
+  }
+  return 0;
+}
+
+int qd_decoder_config_load(const char *directory, qd_decoder_config *c, char *error, size_t size) {
+  memset(c, 0, sizeof *c);
+  char path[4096];
+  int n = snprintf(path, sizeof path, "%s/config.json", directory);
+  if (n < 0 || (size_t)n >= sizeof path)
+    return fail(error, size, "the model's path is too long");
+  json_error_t why;
+  json_t *root = json_load_file(path, 0, &why);
+  int status = json_is_object(root)
+                   ? parse(root, c, error, size)
+                    : fail(error, size, "cannot read %s: %s", path,
+                           root ? "not an object" : why.text);
+  json_decref(root);
+  return status;
+}
+
+void qd_decoder_rope_frequencies(const qd_decoder_config *c, float *frequencies) {
+  const qd_rope *r = &c->rope;
+  const double pi = 3.14159265358979323846, D = c->head_dim, theta = r->theta;
+  double low = 0.0, high = 0.0;
+  if (r->type == QD_ROPE_YARN) {
+    low = D * log(r->original_positions / (r->beta_fast * 2.0 * pi)) / (2.0 * log(theta));
+    high = D * log(r->original_positions / (r->beta_slow * 2.0 * pi)) / (2.0 * log(theta));
+    low = fmax(floor(low), 0.0);
+    high = fmin(ceil(high), D - 1.0);
+    high += high == low ? 0.001 : 0.0;
+  }
+  for (uint32_t i = 0; i < c->head_dim / 2u; ++i) {
+    double f = pow(theta, -2.0 * i / D), slow = f / r->factor;
+    if (r->type == QD_ROPE_LLAMA3) {
+      double turns = r->original_positions * f / (2.0 * pi); // over the original context
+      double mix = (turns - r->low_freq) / (r->high_freq - r->low_freq);
+      mix = fmin(fmax(mix, 0.0), 1.0);
+      f = (1.0 - mix) * slow + mix * f;
+    } else if (r->type == QD_ROPE_YARN) {
+      double mix = fmin(fmax((i - low) / (high - low), 0.0), 1.0);
+      f = mix * slow + (1.0 - mix) * f;
+    }
+    frequencies[i] = (float)f;
+  }
+}
+
+int qd_decoder_matrix_format(uint32_t dtype, uint64_t columns, uint32_t scale_dtype,
+                             uint64_t scale_columns, uint32_t K, qd_affine *out) {
+  *out = (qd_affine){0};
+  if (dtype == QD_TYPE_BF16)
+    return columns == K && !scale_columns ? 0 : -1;
+  if (dtype != QD_TYPE_U32 || !scale_columns || K % scale_columns || K % 512u ||
+      columns * 32u % K || columns > K)
+    return -1;
+  *out = (qd_affine){.bits = (uint8_t)(columns * 32u / K), .table = (uint8_t)scale_dtype,
+                     .group = (uint16_t)(K / scale_columns)};
+  return qd_affine_kernels(*out) ? 0 : -1;
+}
+
+typedef struct {
+  const qd_checkpoint *ck;
+  uint32_t found;
+  bool steps;
+  qd_affine last; // of the matrix checked last
+  char *error;
+  size_t size;
+} checker;
+
+static const qd_tensor *get(checker *k, const char *stem, const char *name, const char *field) {
+  char full[160];
+  snprintf(full, sizeof full, "%s%s.%s", stem, name, field);
+  for (uint32_t i = 0; i < qd_checkpoint_count(k->ck); ++i) {
+    const qd_tensor *t = qd_checkpoint_tensor(k->ck, i);
+    if (strcmp(t->name, full))
+      continue;
+    ++k->found;
+    return t;
+  }
+  fail(k->error, k->size, "missing tensor %s", full);
+  return NULL;
+}
+
+static int check_vector(checker *k, const char *stem, const char *name, uint32_t n) {
+  const qd_tensor *t = get(k, stem, name, "weight");
+  if (!t)
+    return -1;
+  if (t->dtype != QD_TYPE_BF16 || t->rank != 1 || t->rows != n)
+    return fail(k->error, k->size, "%s: expected BF16 [%u]", t->name, n);
+  return 0;
+}
+
+// n rows of K values.
+static int check_matrix(checker *k, const char *stem, const char *name, uint32_t n, uint32_t K) {
+  const qd_tensor *t = get(k, stem, name, "weight"), *s = NULL, *b = NULL;
+  if (!t || (t->dtype == QD_TYPE_U32 &&
+             (!(s = get(k, stem, name, "scales")) || !(b = get(k, stem, name, "biases")))))
+    return -1;
+  qd_affine format;
+  if (t->rank != 2 || t->rows != n || (s && n % 64u) ||
+      qd_decoder_matrix_format(t->dtype, t->columns, s ? s->dtype : 0, s ? s->columns : 0, K,
+                               &format))
+    return fail(k->error, k->size,
+                "%s: expected [%u, %u] as BF16 or as " QD_AFFINE_SUPPORTED,
+                t->name, n, K);
+  if (s && (b->dtype != s->dtype || s->rank != 2 || b->rank != 2 || s->rows != n || b->rows != n ||
+            b->columns != s->columns))
+    return fail(k->error, k->size, "%s: scales and biases must be two [%u, %u] of one type",
+                t->name, n, K / format.group);
+  k->steps &= t->offset % 8u == 0;
+  if (s)
+    k->steps &= (format.bits == 4 || format.bits == 8) && format.table == QD_TYPE_BF16 &&
+                s->offset % 2u == 0 && b->offset % 2u == 0;
+  k->last = format;
+  return 0;
+}
+
+int qd_decoder_check_tensors(qd_decoder_config *c, const qd_checkpoint *ck, char *error,
+                             size_t size) {
+  checker *k = &(checker){.ck = ck, .steps = true, .error = error, .size = size};
+  uint32_t H = c->hidden, F = c->inter, D = c->head_dim, Q = c->heads * D, KV = c->kv_heads * D;
+  if (check_matrix(k, "model.", "embed_tokens", c->vocab, H) ||
+      check_vector(k, "model.", "norm", H) ||
+      (!c->tied && check_matrix(k, "", "lm_head", c->vocab, H)))
+    return -1;
+  for (uint32_t i = 0; i < c->layers; ++i) {
+    char s[64];
+    snprintf(s, sizeof s, "model.layers.%u.", i);
+    if (check_vector(k, s, "input_layernorm", H) ||
+        check_vector(k, s, "post_attention_layernorm", H) ||
+        check_matrix(k, s, "self_attn.q_proj", Q, H) ||
+        check_matrix(k, s, "self_attn.k_proj", KV, H) ||
+        check_matrix(k, s, "self_attn.v_proj", KV, H) ||
+        check_matrix(k, s, "self_attn.o_proj", H, Q) ||
+        check_matrix(k, s, "mlp.gate_proj", F, H))
+      return -1;
+    qd_affine gate = k->last;
+    if (check_matrix(k, s, "mlp.up_proj", F, H))
+      return -1;
+    k->steps &= qd_affine_equal(gate, k->last) != 0;
+    if (check_matrix(k, s, "mlp.down_proj", H, F) ||
+        (c->qk_norm && (check_vector(k, s, "self_attn.q_norm", D) ||
+                        check_vector(k, s, "self_attn.k_norm", D))))
+      return -1;
+  }
+  // Names are unique, so any surplus is a tensor this decoder doesn't know.
+  uint32_t count = qd_checkpoint_count(k->ck);
+  if (count != k->found)
+    return fail(k->error, k->size, "%u tensors, but this decoder uses %u", count, k->found);
+  c->steps = k->steps && H % 64u == 0 && F % 16u == 0 && Q % 16u == 0;
+  return 0;
+}
+
+int qd_decoder_validate_checkpoint(const char *directory, char *error, size_t size) {
+  qd_decoder_config c;
+  if (qd_decoder_config_load(directory, &c, error, size))
+    return -1;
+  qd_checkpoint *ck = qd_checkpoint_open(directory, error, size);
+  if (!ck)
+    return -1;
+  int status = qd_decoder_check_tensors(&c, ck, error, size);
+  qd_checkpoint_close(ck);
+  return status;
+}
