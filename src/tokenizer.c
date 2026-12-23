@@ -796,11 +796,16 @@ int qt_starts_special(const qt_tokenizer *t, const char *text, size_t len) {
 
 int qt_encode(const qt_tokenizer *t, const char *data, size_t len,
               int allow_special, qt_ids *out) {
+  if (allow_special)
+    return qt_encode_marked(t, data, NULL, len, out);
+  return encode_ordinary(t, (const uint8_t *)data, len, out);
+}
+
+int qt_encode_marked(const qt_tokenizer *t, const char *data,
+                     const uint8_t *from_data, size_t len, qt_ids *out) {
   const uint8_t *s = (const uint8_t *)data;
-  if (!allow_special)
-    return encode_ordinary(t, s, len, out);
   int brackets = t->tekken || (qt_quirks(t) & QD_TOK_NEMOTRON_H);
-  size_t start = 0;
+  size_t start = 0, end = from_data ? 0 : len; // of the template's text around i
   for (size_t i = 0; i < len; ++i) {
     if (!brackets) {
       const uint8_t *marker = memchr(s + i, '<', len - i);
@@ -809,11 +814,17 @@ int qt_encode(const qt_tokenizer *t, const char *data, size_t len,
       i = (size_t)(marker - s);
     } else if (s[i] != '<' && s[i] != '[')
       continue;
-    int32_t id = special_at(t, s, len, i);
+    if (i >= end) {
+      const uint8_t *next = memchr(from_data + i, 1, len - i);
+      end = next ? (size_t)(next - from_data) : len;
+      if (end == i)
+        continue;
+    }
+    int32_t id = special_at(t, s, end, i);
     if (id < 0)
       continue;
     size_t n;
-    if (!qt_bytes(t, (uint32_t)id, &n) || !n || n > len - i)
+    if (!qt_bytes(t, (uint32_t)id, &n) || !n || n > end - i)
       return -1;
     if (encode_ordinary(t, s + start, i - start, out) ||
         qt_ids_push(out, (uint32_t)id))

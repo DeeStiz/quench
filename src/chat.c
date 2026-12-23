@@ -145,7 +145,7 @@ int qc_dump_string(const char *s, size_t n, qc_buf *out) {
 
 // repr(float): the shortest digits that read back, fixed notation when the
 // decimal exponent is in [-4, 16), else d.ddde+XX.
-static int dump_real(double v, qc_buf *out) {
+int qc_dump_real(double v, qc_buf *out) {
   if (isnan(v))
     return qc_buf_puts(out, "NaN");
   if (isinf(v))
@@ -275,7 +275,7 @@ int qc_dump_json(const json_t *v, qc_buf *out, int compact, int sort_keys) {
     snprintf(number, sizeof number, "%lld", (long long)json_integer_value(v));
     return qc_buf_puts(out, number);
   case JSON_REAL:
-    return dump_real(json_real_value(v), out);
+    return qc_dump_real(json_real_value(v), out);
   case JSON_TRUE:
     return qc_buf_puts(out, "true");
   case JSON_FALSE:

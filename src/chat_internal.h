@@ -10,6 +10,7 @@
 // Diagnostics & JSON serialization
 int qc_fail(char *error, size_t size, const char *format, ...);
 int qc_dump_string(const char *s, size_t n, qc_buf *out);
+int qc_dump_real(double v, qc_buf *out); // as Python's repr(float), or NaN and Infinity
 typedef struct {
   const char *key;
   size_t len;

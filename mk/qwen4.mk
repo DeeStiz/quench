@@ -1,6 +1,6 @@
 # Qwen4 adapter (PLE tables, shared-page parking, graph builder, decode loop, DFlash2).
 ENGINE_SOURCES += src/qwen4_ple.c src/qwen4_park.c src/engine.c src/decode_build.c src/decode_build_layers.c src/decode_build_draft.c src/decode_submit.c src/decode_loop.c src/decode_loop_speculate.c src/dflash.c src/dflash_check.c src/qwen4_config.c
-STAGE_AIR += build/hc_short.air build/stages.air build/delta.air build/sparse.air build/ple.air build/forward_state.air build/mtp.air build/dflash.air
+STAGE_AIR += build/hc_short.air build/stages.air build/delta.air build/sparse.air build/ple.air build/forward_state.air build/mtp.air build/dflash.air build/qwen4_tile.air
 
 # The graph builder on synthetic checkpoints of several layer counts, against
 # a counting stand-in for the stage device (no GPU, no model).

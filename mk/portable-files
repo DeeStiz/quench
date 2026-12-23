@@ -92,6 +92,8 @@ src/decode_graph.c
 src/qwen35_ops.c
 src/qwen35_forward.c
 src/qwen35_forward.h
+src/qwen35_step.c
+src/qwen35_step.h
 src/inkling2_graph.c
 src/inkling2_graph.h
 src/inkling2_park.h
@@ -199,6 +201,11 @@ src/park_store.c
 src/park_store.h
 tests/park_store_test.c
 mk/park_store.mk
+# Per-matrix MLX affine formats and their kernel table.
+src/affine_format.c
+src/affine_format.h
+tests/affine_format_test.c
+mk/affine.mk
 # Muse Glimmer 1.5: config parser, graph builder, memory plan, chat and tests.
 src/muse_glimmer_config.c
 src/muse_glimmer_config.h
@@ -212,12 +219,28 @@ src/muse_glimmer_draft.c
 src/muse_glimmer_draft.h
 tests/muse_glimmer_park_test.c
 tests/muse_glimmer_prefix_test.c
+src/muse_glimmer.c
+tests/muse_glimmer_request_test.c
 src/plan_muse_glimmer.c
 src/chat_muse_glimmer.c
 tests/muse_glimmer_config_test.c
 tools/glimmer_compare.py
 tests/glimmer_compare_test.py
 mk/muse_glimmer.mk
+# Chat templates: the interpreter and its stored cases (src/chat_* is synced anyway).
+mk/jinja.mk
+src/jinja.h
+src/jinja_internal.h
+src/jinja_case.h
+src/jinja_parse.c
+src/jinja_value.c
+src/jinja_render.c
+src/jinja_builtins.c
+tests/jinja_cli.c
+tests/jinja_test.py
+tests/jinja_cases.json
+tests/chat_cli.c
+tests/chat_template_test.py
 # LFM3: config reader, graph builder, memory plan and chat.
 src/affine_quantize.c
 src/affine_quantize.h
@@ -315,6 +338,11 @@ VERSION
 src/version.h
 mk/release.mk
 tests/version_test.py
+CHANGELOG.md
+packaging/homebrew/quench.rb.in
+packaging/release-notes.md.in
+tools/release_files.py
+tests/release_files_test.py
 src/turn_state.c
 src/turn_state.h
 tests/turn_state_test.c
@@ -329,6 +357,13 @@ tests/voice_asr_test.c
 mk/speech_split.mk
 src/cli.c
 src/cli.h
+src/program_path.h
+src/bench.c
+src/bench.h
+src/bench_host.h
+src/bench_host_portable.c
+mk/bench.mk
+tests/bench_test.py
 src/server_favicon.h
 src/server_help.c
 src/server_main.c
@@ -362,6 +397,15 @@ docs/data/speed.toml
 docs/runtime.md
 README.md
 AGENTS.md
+mk/int8_prefill.mk
+tools/logit_score.py
+tests/logit_score_test.py
+tools/bench_prefill.py
+tools/memory_probe.py
+tests/bench_prefill_test.py
+src/int8_prefill.c
+src/int8_prefill.h
+tests/int8_prefill_test.c
 # Crafted tokenizer files (tests/tokenizer_safety_test.py builds them).
 mk/tokenizer_safety.mk
 tests/tokenizer_safety_test.py
@@ -383,5 +427,15 @@ tests/server_paths_test.py
 tests/planted_lane.c
 tests/chat_cli.c
 tests/chat_utf8_test.py
-# Read, not built, by the lint check.
+# Compiled, not linked, on Linux (make server-compile-test).
+mk/server_queue.mk
+src/server_catalog.c
+src/server_catalog_http.c
+src/server_embed.c
+src/server_lanes.c
 src/server_media_http.c
+src/server_progress.c
+tests/server_stub_engine.c
+tests/server_stub_engine.h
+tests/apple_headers/libproc.h
+tests/apple_headers/mach/mach.h

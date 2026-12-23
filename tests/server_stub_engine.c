@@ -226,6 +226,7 @@ double qd_engine_warm(qd_engine *e) { return e ? 0 : -1; }
 const char *qd_engine_error(const qd_engine *e) { return e ? "stub engine" : "no engine"; }
 const char *qd_engine_arch(const qd_engine *e) { return e ? "stub" : "unknown"; }
 const char *qd_engine_draft_mode(const qd_engine *e) { return e ? "none" : "none"; }
+const char *qd_engine_prefill(const qd_engine *e) { return e ? "bf16" : "bf16"; }
 // Reports whether the server ever sheds while a request runs; pretends to
 // drop two parked conversations of 1.5 MiB each.
 uint32_t qd_engine_shed_parked(qd_engine *e, int level, uint64_t *freed) {

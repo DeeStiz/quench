@@ -248,7 +248,7 @@ With `S="build/venv/bin/python -I tools/nemochonk_quant_study.py"` and `--model 
 
 Results go to `build/nemochonk-study/`, which is not committed.
 
-Quench files are read with `git show` at a pinned commit, and the stdlib and pydoc texts come from CPython 3.15.3. The script warns when a row's text hash differs from the published one.
+Quench files are read with `git show` at a pinned commit, and the stdlib and pydoc texts come from CPython 3.15.3. The script warns when a text no longer has its recorded hash. The published runs used the text from before the repository's history was rewritten for release. One word in the `mk/` row's 512 IDs now differs, so `ood` numbers can move slightly on a rerun. Every other row has the same IDs.
 
 Rounds 1 and 2 were calibrated on the first four calibration rows only, so rerunning their usage-based candidates (`mix-*`, round-2 KS and prune20) now gives different allocations. Their `src/tokenizer.c` row was read before [#239](https://github.com/DeeStiz/quench/commit/78552febd5d88c0bd43326a360924ea6f253b449) changed the file past its first 512 IDs; the identical round 2 and 3 numbers confirm that the row is unchanged.
 

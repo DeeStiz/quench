@@ -45,7 +45,7 @@ static void change_file(const char *path, const char *model, const char *library
                         const uint8_t key[32]) {
   uint8_t changed[32];
   append(path);
-  assert(!mg15_prefix_key(model, NULL, library, CAP, 256, changed));
+  assert(!mg15_prefix_key(model, NULL, library, 0, CAP, 256, changed));
   assert(memcmp(key, changed, 32));
   assert(!unlink(path));
 }
@@ -74,20 +74,22 @@ int main(void) {
   append(library);
   snprintf(file, sizeof file, "%s/config.json", model);
   append(file);
-  assert(!mg15_prefix_key(model, NULL, library, CAP, 256, d.key));
+  assert(!mg15_prefix_key(model, NULL, library, 0, CAP, 256, d.key));
   uint8_t tmp[32];
-  assert(!mg15_prefix_key(model, NULL, library, CAP, 256, tmp));
+  assert(!mg15_prefix_key(model, NULL, library, 0, CAP, 256, tmp));
   assert(!memcmp(tmp, d.key, 32));
-  assert(!mg15_prefix_key(model, model, library, CAP, 256, tmp));
+  assert(!mg15_prefix_key(model, model, library, 0, CAP, 256, tmp));
   assert(memcmp(tmp, d.key, 32));
-  assert(!mg15_prefix_key(model, NULL, library, CAP, 128, tmp));
+  assert(!mg15_prefix_key(model, NULL, library, 1, CAP, 256, tmp));
   assert(memcmp(tmp, d.key, 32));
-  assert(!mg15_prefix_key(model, NULL, library, CAP + 1, 256, tmp));
+  assert(!mg15_prefix_key(model, NULL, library, 0, CAP, 128, tmp));
+  assert(memcmp(tmp, d.key, 32));
+  assert(!mg15_prefix_key(model, NULL, library, 0, CAP + 1, 256, tmp));
   assert(memcmp(tmp, d.key, 32));
   snprintf(file, sizeof file, "%s/shard", model);
   change_file(file, model, library, d.key);
   append(library);
-  assert(!mg15_prefix_key(model, NULL, library, CAP, 256, tmp));
+  assert(!mg15_prefix_key(model, NULL, library, 0, CAP, 256, tmp));
   assert(memcmp(tmp, d.key, 32));
   snprintf(file, sizeof file, "%s/config.json", model);
   assert(!unlink(file) && !rmdir(model) && !unlink(library));

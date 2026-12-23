@@ -10,6 +10,9 @@
 // Packed tensors are guaranteed 8-byte aligned (verified by mg15_check_tensors),
 // so uint / uint2 loads are safe across all shards (including shard 3 where
 // 119 packed tensors start at offset % 16 == 8).
+//
+// MLX affine checkpoints use the shared affine projections (affine_format.h)
+// and mg15_affine_embed here. Everything after a projection is the same.
 #include "kv_tiles.h"
 #include "mpp_accumulator.h"
 using namespace metal;
@@ -71,6 +74,55 @@ kernel void mg15_q4_embed(device const uint *ids, device const uchar *codes,
     float v = float(out[out_row + c]);
     out[out_row + c] = B(v * inv);
   }
+}
+
+// ---- MLX affine embedding gather + weightless RMSNorm -----------------------
+static inline float mg_table(device const packed_uchar2 *table, uint i, bool f16) {
+  ushort raw = as_type<ushort>(uchar2(table[i]));
+  return f16 ? float(as_type<half>(raw)) : float(as_type<bfloat>(raw));
+}
+
+// Column c of a row: a little-endian bit stream of codes at any byte.
+static inline float mg_affine_weight(device const uchar *codes,
+                                     device const packed_uchar2 *scales,
+                                     device const packed_uchar2 *biases, uint c,
+                                     uint bits, uint group_shift, bool f16) {
+  uint bit = c * bits, shift = bit & 7u;
+  uint value = codes[bit >> 3];
+  if (shift + bits > 8u)
+    value |= uint(codes[(bit >> 3) + 1u]) << 8;
+  value = (value >> shift) & ((1u << bits) - 1u);
+  uint i = c >> group_shift;
+  return fma(float(value), mg_table(scales, i, f16), mg_table(biases, i, f16));
+}
+
+// p: H, rows, eps_bits (0 skips norm), code bits, group (a power of two), 1 for
+// F16 scales and biases (0: BF16). Grid (1, rows, 1), width 256. The norm sees
+// the FP32 weights, so a value is rounded once.
+kernel void mg15_affine_embed(device const uint *ids, device const uchar *codes,
+                              device const packed_uchar2 *scales,
+                              device const packed_uchar2 *biases, device B *out,
+                              MG_P, MG_GROUP, MG_TID, MG_SG, MG_LANE) {
+  uint H = p[0], bits = p[3], group_shift = ctz(p[4]);
+  bool f16 = p[5] != 0u;
+  ulong tok = ids[g.y];
+  codes += tok * (H / 8u * bits);
+  scales += tok * (H >> group_shift);
+  biases += tok * (H >> group_shift);
+  out += ulong(g.y) * H;
+  float sq = 0.0f;
+  for (uint c = tid; c < H; c += 256u) {
+    float v = mg_affine_weight(codes, scales, biases, c, bits, group_shift, f16);
+    if (!p[2])
+      out[c] = B(v);
+    sq = fma(v, v, sq);
+  }
+  if (!p[2])
+    return;
+  threadgroup float sm[8];
+  float inv = rsqrt(mg_tg_sum(sq, sm, sg, lane, 8u) / float(H) + as_type<float>(p[2]));
+  for (uint c = tid; c < H; c += 256u)
+    out[c] = B(mg_affine_weight(codes, scales, biases, c, bits, group_shift, f16) * inv);
 }
 
 // ---- Fractional-Q4 GEMV (M = 1, 8 output channels per threadgroup) ---------

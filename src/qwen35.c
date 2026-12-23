@@ -485,7 +485,7 @@ static int run_row_pipelined(q35_engine *e, uint32_t id, int has_next,
                              q35_pipe *p, uint32_t *next) {
   if (e->f.vision || stage_profiling()) {
     pipe_discard(p);
-    return run_rows(e, &id, 1, 1, next);
+    return run_rows(e, &id, 1, Q35_STEP, next);
   }
   uint32_t *dev = stage_data(e->f.io_ids);
   if (!dev) {
@@ -503,7 +503,7 @@ static int run_row_pipelined(q35_engine *e, uint32_t id, int has_next,
     pipe_discard(p);
     dev[0] = id;
     uint32_t count = 0;
-    if (q35_forward_build(&e->f, e->pos, 1, 1, e->ops, Q35_MAX_OPS, &count) ||
+    if (q35_forward_build(&e->f, e->pos, 1, Q35_STEP, e->ops, Q35_MAX_OPS, &count) ||
         qd_graph_cache_encode_slot(&e->cache, slot, e->ops, count, &var,
                                    e->f.error, sizeof e->f.error))
       return -1;
@@ -515,7 +515,7 @@ static int run_row_pipelined(q35_engine *e, uint32_t id, int has_next,
   if (has_next) {
     uint32_t next_slot = slot ^ 1u;
     uint32_t next_count = 0;
-    if (!q35_forward_build(&e->f, e->pos + 1u, 1, 1, e->ops, Q35_MAX_OPS,
+    if (!q35_forward_build(&e->f, e->pos + 1u, 1, Q35_STEP, e->ops, Q35_MAX_OPS,
                            &next_count)) {
       qd_graph_variant *nvar = NULL;
       int enc = qd_graph_cache_encode_slot(&e->cache, next_slot, e->ops,
@@ -774,7 +774,12 @@ static int copy_decode(q35_engine *e, const qd_engine_request *q, uint32_t first
   const qd_engine_sampling *samp = resume ? &resume->sampling : q->sampling;
   uint32_t n = prompt_count;
   uint32_t block[Q35_VERIFY_ROWS] = {0}, drafts = 0, row = 0, block_start = 0;
+  // IDs a block copies after the last one, which the ID buffer holds too.
   uint32_t limit = e->options.chunk - 1u;
+  if (limit > Q35_VERIFY_ROWS - 1u)
+    limit = Q35_VERIFY_ROWS - 1u;
+  if (limit > e->copier.limit)
+    limit = e->copier.limit;
   int verified = 0;
   uint32_t i = 0, id = first;
   double first_at = now(), gpu0 = e->gpu_seconds, gpu_base = 0;
@@ -880,11 +885,14 @@ static int copy_decode(q35_engine *e, const qd_engine_request *q, uint32_t first
     }
   next_block:
     block[0] = id;
-    drafts = qd_copy_propose(&e->copier, h, n, max_tokens - i - 1, block + 1);
+    uint32_t room = max_tokens - i - 1u; // IDs still to write
+    drafts = qd_copy_propose(&e->copier, h, n, room, block + 1);
     if (drafts > limit)
       drafts = limit;
-    if (drafts > Q35_VERIFY_ROWS - 1u)
-      drafts = Q35_VERIFY_ROWS - 1u;
+    // A copy that ends with the history is one period of text that repeats.
+    // Go on with it: the decode kernels take as long for a shorter block.
+    for (uint32_t period = drafts; drafts && drafts < limit && drafts + 1u < room; ++drafts)
+      block[drafts + 1u] = block[drafts + 1u - period];
     block_start = e->pos;
     row = 0;
     ++r->mtp[2];
@@ -998,7 +1006,7 @@ static int q35_stream(qd_adapter *a, const qd_engine_request *q,
       memcpy(hist, ts->ids, hlen * sizeof *hist);
     }
     for (;;) {
-      if (run_rows(e, &id, 1, 1, &id)) {
+      if (run_rows(e, &id, 1, Q35_STEP, &id)) {
         free(hist);
         return -1;
       }
@@ -1276,8 +1284,8 @@ static void q35_close(qd_adapter *a) {
 // Whether prefill takes the matrix-unit kernels: from the first GPU family
 // they were measured on (src/hardware.h), except for ACE-Music, whose
 // acceptance runs are pinned to the row kernels. QUENCH_QWEN35_PREFILL=rows
-// keeps every row on the kernels a decode step runs, so a prompt's logits do
-// not depend on its chunks; =matrix asks for the matrix units on any GPU.
+// keeps prompts on the row kernels, so their logits do not depend on where
+// the chunks end; =matrix asks for the matrix units on any GPU.
 static int matrix_prefill(int ace) {
   const char *route = getenv("QUENCH_QWEN35_PREFILL");
   if (route && !strcmp(route, "rows"))
@@ -1290,6 +1298,32 @@ static int matrix_prefill(int ace) {
     return 0;
   qd_hardware_support(&hw, &support);
   return support.tuned != 0;
+}
+
+// Whether decode steps take their own kernels (src/qwen35_step.h).
+// QUENCH_QWEN35_DECODE=rows keeps the kernels of a one-row prefill chunk, the
+// reference tests/qwen35_decode_accuracy.py measures the others against.
+static int step_kernels(const q35_forward *f) {
+  const char *route = getenv("QUENCH_QWEN35_DECODE");
+  return !(route && !strcmp(route, "rows")) && q35_forward_steps(f);
+}
+
+// Compile the kernels of decode steps and, with copied drafts, of verify
+// blocks and rollbacks: the graphs name them.
+static int compile_steps(q35_engine *e) {
+  const char *names[Q35_MAX_OPS];
+  for (int kind = 0; kind < (e->copier.gram ? 3 : 1); ++kind) {
+    uint32_t count = 0;
+    if (kind < 2 ? q35_forward_build(&e->f, 0, kind ? q35_verify_rows(&e->f) : 1,
+                                     kind ? Q35_VERIFY : Q35_STEP, e->ops, Q35_MAX_OPS, &count)
+                 : q35_forward_rollback(&e->f, 1, e->ops, Q35_MAX_OPS, &count))
+      return -1;
+    for (uint32_t i = 0; i < count; ++i)
+      names[i] = e->ops[i].kernel;
+    if (stage_compile_pipelines(names, count))
+      return -1;
+  }
+  return 0;
 }
 
 static qd_adapter *q35_open_with(qd_stage_session *session,
@@ -1376,6 +1410,7 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
               "NVFP4 KV needs head_dim 256 (this checkpoint has %u); use --kv-cache bf16",
               e->f.c.head_dim);
   e->f.matrix_prefill = matrix_prefill(ace);
+  e->f.step = step_kernels(&e->f);
   if (!st) {
     e->f.norm_flags = e->m.offset_norms ? Q35_NORM_OFFSET : 0;
     e->f.visit_count = q35_visits(&e->f.c, &e->f.loop, e->f.visits);
@@ -1398,7 +1433,7 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
                         e->f.matrix_prefill, e->options.capacity, e->options.chunk, disk_key))
     st = fail(e->f.error, sizeof e->f.error,
               "cannot identify files for Qwen3.5 disk prefix reuse");
-  if (!st && q35_ops_register())
+  if (!st && (q35_ops_register() || q35_step_register()))
     st = fail(e->f.error, sizeof e->f.error, "cannot register Qwen3.5 kernels");
   if (!st && session) {
     if (qd_stage_session_borrow(session))
@@ -1436,9 +1471,9 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
       return NULL;
     }
   }
-  // The whole chunk's graph, built and not run, takes the scratch every later
-  // graph runs in (src/scratch_pool.h).
-  if (q35_forward_prime(&e->f, e->options.chunk, e->ops, Q35_MAX_OPS)) {
+  // Built and not run, these graphs take the scratch every later graph runs in
+  // (src/scratch_pool.h).
+  if (q35_forward_prime(&e->f, e->options.chunk, e->copier.gram != 0, e->ops, Q35_MAX_OPS)) {
     fail(error, error_size, "%s", e->f.error);
     q35_close((qd_adapter *)e);
     return NULL;
@@ -1450,7 +1485,7 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
     uint32_t np;
     const char *const *prefill = q35_prefill_kernels(&np);
     if (stage_compile_pipelines(kernels, n) ||
-        (e->f.matrix_prefill && stage_compile_pipelines(prefill, np)) ||
+        (e->f.matrix_prefill && stage_compile_pipelines(prefill, np)) || compile_steps(e) ||
         stage_warm_residency() < 0) {
       fail(error, error_size, "cannot compile Qwen3.5 pipelines");
       q35_close((qd_adapter *)e);

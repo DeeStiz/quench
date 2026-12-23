@@ -80,6 +80,14 @@ double stage_run_saved(uint32_t saved_index, const uint8_t *barrier);
 int stage_encode_saved_slot(uint32_t slot, uint32_t saved_index,
                             const uint8_t *barrier);
 
+// Several saved graphs as one submission. barrier covers all their ops in
+// order. The live op list must be empty.
+double stage_run_saved_list(const uint32_t *saved, uint32_t graphs,
+                            const uint8_t *barrier, int (*ready)(void *),
+                            void *context);
+int stage_encode_saved_list(uint32_t slot, const uint32_t *saved,
+                            uint32_t graphs, const uint8_t *barrier);
+
 int stage_encode_slot(uint32_t slot, uint32_t begin, uint32_t end,
                       const uint8_t *barrier);
 void stage_discard_slot(uint32_t slot);

@@ -2,7 +2,7 @@
 
 Muse Glimmer 1.5 (`meta-models/Muse-Glimmer-1.5-30B-INT4`) is a 30B dense multimodal model from Meta Superintelligence Labs: 52 decoder layers (`hidden_size=6656`, `intermediate_size=19968`, `32` Q / `2` KV heads, `head_dim=128`, gated attention output, SwiGLU MLP, sandwich centered RMSNorms with `post_norm_eps=1e-8`, weightless QK-norm scaled by `3.87`, `[Local, Local, Local, Global]` repeating with `sliding_window=2048` and RoPE `theta=500000` on local layers / NoPE on global layers, untied `lm_head` with `output_multiplier=1/sqrt(26)` and `final_logit_softcapping=20.0`), plus a 50-layer ViT-G/14 perception encoder (`model.vision_*`, kept unmapped in text-only v1).
 
-Quench registers it as `QD_ARCH_MUSE_GLIMMER` (`muse_glimmer`) and loads Meta's official Apache-2.0 QAT INT4 checkpoint directly with zero conversion.
+Quench registers it as `QD_ARCH_MUSE_GLIMMER` (`muse_glimmer`) and loads Meta's official Apache-2.0 QAT INT4 checkpoint directly with zero conversion. It also loads [MLX conversions](#mlx-affine-checkpoints).
 
 ## Tuning an OpenCode session
 
@@ -36,8 +36,9 @@ for an on/off comparison. On the recorded 12-request xhigh path on
 See [what made xhigh faster](muse-glimmer-engines.md) for the latest
 replay, a fresh tool-driven coding task and the differences between
 Quench, MLX and Meta's Mac path. The checkpoint label INT4 describes
-the weights. Quench still uses BF16 activations and KV. The experimental
-sampler and INT8 prompt kernels are unavailable in the server.
+the weights. Quench uses BF16 activations and KV unless
+[8-bit prompts](int8-prefill.md) are turned on. The experimental sampler
+is unavailable in the server.
 
 Use [follow-up timings](muse-glimmer-performance.md) for changes on
 the recorded OpenCode conversation. The tables below document earlier
@@ -85,8 +86,11 @@ The target verifies 2–16 rows including the pending token. The row limit
 defaults to 16. Up to five rows use vector kernels that reproduce plain
 decoding exactly. From six rows the projections use the M5 matrix units,
 which cost about the same for 6 or 16 rows but round differently, so a
-sampled reply can part from a plain run at a near-tie
-([measurements](muse-glimmer-performance.md#sixteen-row-verification)).
+reply can part from a plain run. Scores stayed close over
+[640 recorded positions](muse-glimmer-performance.md#sixteen-row-verification),
+and their error against FP32 is no larger than plain decoding's. A few
+test positions with the INT4 file still
+[differ far more](experiments.md#december-22-2026-wide-draft-blocks-for-glimmers-int4-file).
 Set `--dflash-max-rows 5` when a run must match plain decoding. The
 [scheduler](muse-glimmer-performance.md#sixteen-row-verification)
 uses the estimated probability of reaching each row and the measured
@@ -113,7 +117,10 @@ use the project interpreter to run the following checks.
 - `tests/muse_glimmer_draft_gpu.py "$MODEL" "$DRAFT" --widths 2 3 4 5 6 8 12 16`
   covers greedy, sampled, interrupted, retried, evicted and restored turns.
   Up to five rows, outputs and final BF16 logits must match plain decoding.
-  Wider blocks follow the plain run's IDs within score and draw limits. Pass `--reference DIR`
+  Wider blocks need `build/stream_wide_cli` and follow the plain run's IDs on
+  ordinary text. Their scores must stay
+  [close at nearly every position](experiments.md#december-22-2026-wide-draft-blocks-for-glimmers-int4-file).
+  `--rows FILE` saves them. Pass `--reference DIR`
   to compare the candidate's plain and assisted paths with a previous
   build's plain decoder using the same prompts and that build's metallib.
 - `tests/muse_glimmer_draft_http.py "$MODEL" "$DRAFT"` switches from a plain
@@ -134,20 +141,37 @@ use the project interpreter to run the following checks.
 - Vision tensors (`model.vision_tower.*`, `model.vision_adapter.*`, `model.vision_projection.*`, 1.54 GiB in shard 4, `int4_affine` and `int8_symmetric` in groups of 32) classify as `QD_VISION` and stay unmapped.
 - BF16 KV cache: 13 global linear layers (`0.81 GiB` at 65,536 positions) + 39 sliding rings capped at `window + chunk - 1 = 4095` slots (`0.15 GiB`).
 
+## MLX affine checkpoints
+
+Quench also runs the text model of MLX conversions, with 4, 5, 6 or 8-bit codes in groups of 64. The width may change from one matrix to the next, as in oQ files, and scales and biases may be BF16 or F16.
+
+| Published file | Weights | Quench |
+| --- | --- | --- |
+| `mlx-community/Muse-Glimmer-1.5-30B-oQ4e` | 4-bit, 98 matrices at 5 bits and 5 at 6 | [Tested](experiments.md#december-22-2026-mlx-files-for-muse-glimmer), 16.73 GiB at 65,536 positions |
+| `Muse-Glimmer-1.5-30B-MLX-4bit` from mlx-community and lmstudio-community, `…-QAD-INT4-MLX-4bit` | 4-bit | Not run. `quench check` accepts their published `config.json` with stand-in tensors, 15.75 GiB |
+| `…-oQ6e`, `…-oQ8e`, `…-MLX-8bit` | 6 and 8-bit | Not run, checked the same way, 22.89 GiB for oQ6e and 28.73 GiB for the 8-bit files |
+| `…-Uncensored-QAD-Q4-MLX`, `…-QAD-INT4-Vision-MLX`, `…-oQe-9.2G-MLX` | Groups of 128, or 3-bit | Refused |
+
+For a file it cannot read, Quench names the first such tensor and the formats it supports. Tools, sampling, prefix reuse, parking, restart checkpoints and [DFlash-2](#native-dflash-2) with Meta's INT4 assistant work as they do with the INT4 file. MLX copies of the assistant do not load. The assistant always scores the full vocabulary, because the [shorter projection](#native-dflash-2) for long prompts reads packed weights only. Images are not supported.
+
+`src/affine_format.h` holds the format of each matrix and picks its kernel. It knows no model family, so other adapters can use it. `make affine-format-test` covers parsing and dispatch, and `make affine-kernels-gpu-test` compares every kernel with exact products in an exclusive GPU window. The `muse-glimmer-reference`, `muse-glimmer-truth` and `muse-glimmer-oracle-test` goals compare a real file with mlx-lm.
+
 ## Files
 
 | File | Role |
 | --- | --- |
-| `src/muse_glimmer_config.{h,c}` | Parses and validates `config.json` (`fractional_q4`, `bits=4`, `group_size=256`, `head_dim=128`, layer pattern and NoPE invariant) and checks every backbone tensor's name, dtype, shape and 8-byte alignment. |
+| `src/muse_glimmer_config.{h,c}` | Parses and validates `config.json` (`fractional_q4`, `bits=4`, `group_size=256`, or MLX `quantization`; `head_dim=128`, layer pattern and NoPE invariant) and checks every backbone tensor's name, dtype and shape, and 8-byte alignment in the INT4 file. |
 | `src/muse_glimmer_graph.{h,c}` | Metal-free forward graph builder on `qd_scratch_pool`, shared with the planner; registers `mg15_*` kernel signatures (`byte_reads` marks mapped weight slots including `mg15_norm_rope` slot 1). |
 | `src/muse_glimmer.metal` | `mg15_q4_embed`, `mg15_q4_matvec_m1`, `mg15_q4_matvec`, double-buffered `64×64` MPP `mg15_q4_staged`, fused `mg15_q4_swiglu`, `mg15_norm_rope`, `mg15_kv_append`, GQA-grouped `mg15_local_gqa_parts`/`mg15_global_gqa_parts`/`mg15_attn_merge`, barrier-free `16×32` MPP `mg15_prefill_local`/`mg15_prefill_global`, `mg15_attn_gate`, `mg15_swiglu`, `mg15_residual_add`, `mg15_copy_row`, `mg15_softcap`, `mg15_argmax`. |
+| `src/int8_prefill.{h,c,metal}` | Prompt projections with [8-bit inputs](int8-prefill.md) on an M5, off by default. The assistant and generated tokens never use them. |
 | `src/muse_glimmer.c` | Token engine adapter (`qd_muse_glimmer_adapter_ops`): greedy generation, `qs_sampler` sampling, exact retry and ring-safe live prefix reuse, optional residual taps. |
 | `src/muse_glimmer_draft.{h,c}` | Validates the packed assistant, builds the prompt-specific vocabulary shortlist and selects a verification width. The graph builder emits its taps and predictions. |
 | `src/muse_glimmer_prefix.{h,c}` | Optional restart checkpoint format, validation and disk limits. |
 | `src/muse_glimmer_park.{h,c}` | Bounded host snapshots of histories, prompt scores, global KV, local rings and their write positions. |
 | `src/chat_muse_glimmer.c` | `chat_template.jinja` renderer (system prompt, `Reasoning strength` rewrite, escaping, tool schemas with `additionalProperties: false`, namespaces/deferred tools, ATEM tool history, `<tool_output>`) and streaming parser (`to=self` reasoning, `to=commentary`/`to=user` content, `to=<tool>` ATEM XML calls). Rejects `enable_thinking=false` and image/video parts in text-only v1; omits `Current date:` (deterministic prefix reuse) and `response_format: json_schema` in v1. |
 | `src/plan_muse_glimmer.c` | Memory planner running `mg15_graph_prime` on a counting pool. |
-| `tools/muse_glimmer_reference.py` | Independent MLX reference oracle reading the INT4 shards directly (`--device cpu|gpu`). |
+| `src/affine_format.{h,c}`, `src/affine_rows.metal` | Formats and kernels of [MLX affine matrices](#mlx-affine-checkpoints), shared with `src/ple.metal` and `src/staged.metal`. |
+| `tools/muse_glimmer_reference.py` | Independent MLX reference oracle reading INT4 or MLX shards directly (`--device cpu|gpu`, `--dtype`). |
 
 `src/tokenizer_hf.c` reads the `o200k_base` split pattern and `ignore_merges: true` from the tokenizer file, and builds `added_table` for O(1) lookup of the 2,048 `<|...|>` added tokens.
 

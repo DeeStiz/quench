@@ -14,6 +14,8 @@ on the same random inputs and requires identical bytes:
   hc_window_up8_mix_fast_r* against the same chains (the up kernel within one
   BF16 step, and exactly against its one-row form), with the
   injection against hc_window_down8_grouped and hc_window_inject;
+- seven and eight rows: the matrix-unit kernels qt_hc_down and qt_hc_up, within
+  rounding of the decode kernels;
 - more rows: hc_merge_norm (residual_write, hc_norm) and hc_up_combine
   (affine_staged_q8, hc_combine).
 """
@@ -46,6 +48,15 @@ def same(d, name, a, b, count):
     if not np.array_equal(x, y):
         bad = int(np.argmax(x != y))
         raise AssertionError(f"{name}: {int((x != y).sum())} of {count} values differ, first at {bad}")
+
+
+def near(d, name, a, b, count, limit=0.004):
+    """RMS difference relative to the RMS value."""
+    x, y = ((d.read(h, (count,), np.uint16).astype(np.uint32) << 16).view(np.float32).astype(np.float64)
+            for h in (a, b))
+    error = np.sqrt(((x - y) ** 2).mean() / (x**2).mean())
+    if not error < limit:
+        raise AssertionError(f"{name}: relative error {error:.5f}")
 
 
 def window(d, rows):
@@ -95,6 +106,15 @@ def window(d, rows):
     d.run()
     same(d, f"hc_window_down8_inject_r{rows}", active[0], active_f, rows * 256)
     same(d, f"hc_window_down8_inject_r{rows} injection", injected[0], injected[1], rows * 4)
+    if rows >= 7:
+        # The matrix-unit kernels round differently from the single-row ones.
+        tiles = d.alloc(padded * 256 * 2), d.alloc(padded * 4 * 2), d.alloc(padded * 2048 * 2)
+        d.op("qt_hc_down", [norm[0], *down, *inject, *tiles[:2]], [rows, 64, 64], (9, 1, 1), 256)
+        d.op("qt_hc_up", [active[0], *up, norm[0], tiles[2]], [rows, 64], (64, 1, 1), 128)
+        d.run()
+        near(d, f"qt_hc_down, {rows} rows", active_f, tiles[0], rows * 256)
+        near(d, f"qt_hc_down injection, {rows} rows", injected[1], tiles[1], rows * 4)
+        near(d, f"qt_hc_up, {rows} rows", mixed_f, tiles[2], rows * 2048)
     # The up kernel sums in another order than the chain, so a value can land
     # one BF16 step away. Every row count must still match the one-row kernel.
     got = d.read(mixed_f, (rows, 2048), np.uint16)

@@ -46,6 +46,9 @@ void qd_model_long_attention(qd_model *m, uint32_t parts, int wide_select);
 void qd_model_deferred_delta(qd_model *m, int on);
 int qd_model_has_deferred_delta(const qd_model *m);
 void qd_model_fast_decode(qd_model *m, int on);
+// Verify seven or more rows on the matrix units. Their scores round differently
+// from a single row's, so a near tie can pick another token.
+void qd_model_matrix_verify(qd_model *m, int on);
 int qd_model_has_fast_decode(const qd_model *m);
 int qd_model_has_trellis(const qd_model *m);
 void qd_model_quant_kv(qd_model *m, int on);

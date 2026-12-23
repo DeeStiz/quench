@@ -117,6 +117,8 @@ static void bind(uint64_t bytes, const char *format, ...) {
 }
 
 // base.{weight,scales,biases}<suffix> of experts stacked [n, k] matrices.
+static uint64_t hyper_group = 64; // weights a scale in the hyper-connections
+
 static void affine(const char *base, const char *suffix, uint64_t experts, uint64_t k,
                    uint64_t n, uint64_t bits, uint64_t group) {
   bind(experts * n * k * bits / 8, "%s.weight%s", base, suffix);
@@ -146,12 +148,12 @@ static void hyper(const char *base, int inject) {
   char name[200];
   bind(STREAMS * 2, "%s.hc_norm.weight", base);
   snprintf(name, sizeof name, "%s.input_mix_weight_down", base);
-  affine(name, "", 1, STREAMS, 256, 8, 64);
+  affine(name, "", 1, STREAMS, 256, 8, hyper_group);
   snprintf(name, sizeof name, "%s.input_mix_weight_up", base);
-  affine(name, "", 1, 256, STREAMS, 8, 64);
+  affine(name, "", 1, 256, STREAMS, 8, hyper_group);
   if (inject) {
     snprintf(name, sizeof name, "%s.block_inject_weight", base);
-    affine(name, "", 1, STREAMS, 4, 8, 64);
+    affine(name, "", 1, STREAMS, 4, 8, hyper_group);
   }
 }
 
@@ -538,6 +540,39 @@ static void score_bands(int fast, int quant) {
   close_model();
 }
 
+// Seven rows are the first to take the matrix units, and only when asked to.
+static uint32_t matrix_ops(uint32_t rows, const char *kernel) {
+  uint32_t count, found = 0;
+  if (qd_build_verify_rows(model, 1028, 0, rows, ops, TEST_MAX_OPS, &count))
+    die("matrix verify");
+  for (uint32_t i = 0; i < count; ++i)
+    found += !strncmp(ops[i].kernel, kernel, strlen(kernel));
+  return found;
+}
+
+static void matrix_route(const spec *s) {
+  open_capacity(s, CAPACITY, 1, 0);
+  uint32_t off = matrix_ops(7, "qt_") + matrix_ops(7, "affine_short_nax_fast");
+  qd_model_matrix_verify(model, 1);
+  uint32_t narrow = matrix_ops(6, "qt_") + matrix_ops(6, "affine_short_nax_fast");
+  uint32_t projections = matrix_ops(7, "affine_short_nax_fast"), hyper = matrix_ops(7, "qt_hc_");
+  if (off || narrow || projections < s->layers || hyper < 4 * s->layers ||
+      matrix_ops(8, "affine_short_nax_fast") != projections || matrix_ops(8, "qt_hc_") != hyper) {
+    fprintf(stderr, "matrix verification: %u ops off, %u at six rows, %u + %u at seven\n",
+            off, narrow, projections, hyper);
+    exit(1);
+  }
+  close_model();
+  // The hyper-connection tiles read one scale for each 64 weights.
+  hyper_group = 32;
+  open_capacity(s, CAPACITY, 1, 0);
+  qd_model_matrix_verify(model, 1);
+  if (matrix_ops(8, "qt_hc_") || matrix_ops(8, "affine_short_nax_fast") != projections)
+    die("groups of 32 on the hyper-connection tiles");
+  close_model();
+  hyper_group = 64;
+}
+
 int main(int argc, char **argv) {
   score_bands(1, 0);
   score_bands(1, 1);
@@ -556,6 +591,9 @@ int main(int argc, char **argv) {
     }
   }
   architecture = architectures[0];
+
+  spec wide = make(40, "LLLA", 0, 1, 0);
+  matrix_route(&wide);
 
   // Layer counts. Each added LLLA group adds the same ops and bindings and no
   // scratch: nothing in the builder is sized for 40.

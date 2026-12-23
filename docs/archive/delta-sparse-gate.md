@@ -44,12 +44,12 @@ make stage-test PYTHON="$PYTHON"
 "$PYTHON" tools/record_run.py "$ARCHIVE/step2" sparse dispatch-profile "$MODEL" "$RUN" --offsets 32768
 ```
 
-To record a real serving benchmark, start the intended server with an empty prefix cache and the frozen workload settings. Supply the actual backend, engine revision and checkpoint. The client archives cold and warm responses after checking the tool call and prefix reuse. The CSV exports distinguish end-to-end server metrics from isolated stage latency and include the workload identity, correctness and raw report digest. Keep earlier runs under the archive root when regenerating the history.
+To record a real serving benchmark, start the intended server with an empty prefix cache and the frozen workload settings. Supply the actual backend, engine revision and checkpoint. The client archives cold and warm responses after checking the tool call and prefix reuse. The CSV exports distinguish end-to-end server metrics from isolated stage latency and include the workload identity, correctness and raw report digest. Keep earlier runs under the archive root when regenerating the history. Runs recorded before the December 21, 2026 history rewrite name commits that are no longer public, so set `COMMIT_MAP` to a file with the old and new commit on each line. The export stops if it finds a Quench commit outside the checked-out history.
 
 ```sh
 "$PYTHON" tools/measure_tool.py "$RUN/64k-request.json" --archive "$ARCHIVE/serving" \
   --backend omlx --revision "$ENGINE_COMMIT" --checkpoint "$MODEL_ID" \
   --port "$PORT" --key-file "$KEY_FILE"
-"$PYTHON" tools/benchmark_history.py "$ARCHIVE" > benchmarks/speed-history.csv
-"$PYTHON" tools/benchmark_history.py "$ARCHIVE" --samples > benchmarks/trials.csv
+"$PYTHON" tools/benchmark_history.py "$ARCHIVE" --commit-map "$COMMIT_MAP" > benchmarks/speed-history.csv
+"$PYTHON" tools/benchmark_history.py "$ARCHIVE" --commit-map "$COMMIT_MAP" --samples > benchmarks/trials.csv
 ```

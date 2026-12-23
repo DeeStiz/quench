@@ -12,6 +12,9 @@ import argparse
 import os
 from pathlib import Path
 
+# Blocks of any width then pick the IDs of plain decoding.
+os.environ["QUENCH_QWEN4_VERIFY"] = os.environ["QUENCH_QWEN35_DECODE"] = "rows"
+
 from turn_state_parity_gpu import make_prompt_ids, run_session
 
 TEXT = ("Repeat these lines exactly, then add four more in the same style.\n"
