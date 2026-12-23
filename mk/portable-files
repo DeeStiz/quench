@@ -494,3 +494,7 @@ src/weight_read.c
 src/weight_read.h
 tests/weight_read_test.c
 tests/file_cache_lint_test.py
+src/tune_report.c
+src/tune_report.h
+mk/tuning.mk
+tests/tune_report_test.c

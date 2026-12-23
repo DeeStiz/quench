@@ -18,6 +18,17 @@ build/quench tune --deep --model "$MODEL" --kv-cache nvfp4 --dflash "$DRAFT"
 
 The first command reruns kernel timing. The second replaces the model profile for the selected KV format with a quick prefill profile. Deep tuning reruns kernel timing, repeats prefill trials and tests MTP. Supply a compatible DFlash2 directory to test its verification policy too. Run the deep command last to keep its draft results. The server never searches for, downloads or enables a drafter on its own.
 
+## Reading the result
+
+```text
+Already tuned for this Mac (Dec 23, 13:11). 22 of 23 settings match the defaults.
+Run quench tune --refresh to measure again.
+```
+
+`quench tune` measures once for each build of Quench and macOS version, and after that it shows the saved result. Most settings usually match the defaults. One that differs beat the default by more than 3% in that run, which can be timing noise, so it does not promise faster replies. Four runs in a row on one M5 Max matched 21, 22, 22 and 23 settings.
+
+`--explain` lists every setting and marks the ones that differ. With `--model`, the result also covers that checkpoint's prompt and drafting trials. `--json` prints the profile itself, for scripts. It works with every other option.
+
 ## Controls
 
 Both executables accept `--explain` to print the applied configuration on stderr. Generator JSON stays on stdout. `--no-autotune` skips calibration and profile use. Explicit `--chunk`, generator `--mtp`, `--dflash-max-rows` and server `--park-gib` take precedence for their respective settings. The tuner preserves explicit context capacity, precision, model selection, sampling options and copy settings.

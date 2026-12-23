@@ -3,7 +3,8 @@
 #include "hardware.h"
 #include "int8_prefill.h"
 #include "program_path.h"
-#include "tuning.h"
+#include "stage_device.h"
+#include "tune_report.h"
 #import <CommonCrypto/CommonDigest.h>
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -144,14 +145,19 @@ static BOOL unpack(NSDictionary *obj, NSString *key, tune_plan *plan) {
   return YES;
 }
 
+static NSString *devicePath(NSString *key) {
+  return [directory()
+      stringByAppendingPathComponent:[key stringByAppendingString:@".json"]];
+}
+
 static NSDictionary *profile(NSString *library, BOOL refresh, BOOL deep,
-                             BOOL show) {
+                             BOOL show, tune_origin *origin) {
+  *origin = TUNE_READ;
   NSDictionary *hw = hardware();
   NSString *key = keyFor(hw, library);
   if (!key)
     return nil;
-  NSString *path = [directory()
-      stringByAppendingPathComponent:[key stringByAppendingString:@".json"]];
+  NSString *path = devicePath(key);
   NSDictionary *obj = readProfile(path);
   if (!refresh && unpack(obj, key, &qd_plan))
     return obj;
@@ -176,8 +182,11 @@ static NSDictionary *profile(NSString *library, BOOL refresh, BOOL deep,
   };
   if (!unpack(obj, key, &qd_plan))
     return nil;
-  if (!writeProfile(path, obj))
+  *origin = TUNE_MEASURED;
+  if (!writeProfile(path, obj)) {
+    *origin = TUNE_UNSAVED;
     fprintf(stderr, "quench: using in-memory tuning only\n");
+  }
   return obj;
 }
 
@@ -242,7 +251,8 @@ void tune_apply(tune_options options, const char *model, const char *library,
         fprintf(stderr, "quench: --no-autotune, using built-in defaults\n");
       return;
     }
-    NSDictionary *obj = profile(@(library), NO, NO, NO);
+    tune_origin origin;
+    NSDictionary *obj = profile(@(library), NO, NO, NO, &origin);
     if (!obj) {
       fprintf(stderr,
               "quench: no usable calibration, using built-in defaults\n");
@@ -499,6 +509,23 @@ static NSDictionary *modelTune(NSString *model, NSString *key, BOOL deep,
   return out;
 }
 
+// A checkpoint's trials as the report shows them. A draft choice counts only
+// when its trial kept the output, the rule tune_apply follows.
+static void describeModel(NSDictionary *m, tune_report *r) {
+  NSArray *goals = @[ @"auto", @"latency", @"throughput", @"memory" ];
+  for (int i = 0; i < 4; ++i)
+    if (integer(m[goals[i]], 512, 2048))
+      r->chunk[i] = [m[goals[i]] intValue];
+  r->mtp_tried = m[@"mtp_trials"] != nil;
+  r->draft_tried = m[@"dflash_trials"] != nil;
+  if (qualified(m, @"mtp_trials", @"mtp", 1, 3))
+    r->mtp = [m[@"mtp"] intValue];
+  if (qualified(m, @"dflash_trials", @"cap", 3, 8))
+    r->cap = [m[@"cap"] intValue];
+  if (qualified(m, @"slope_trials", @"slope_milli", 30, 200))
+    r->slope = [m[@"slope_milli"] doubleValue] / 1000;
+}
+
 int tune_command(int argc, char **argv) {
   @autoreleasepool {
     if (argc == 2 && !strcmp(argv[1], "hardware")) {
@@ -529,7 +556,7 @@ int tune_command(int argc, char **argv) {
       return 0;
     }
     BOOL nvfp4 = tune_default_nvfp4();
-    BOOL show = NO, refresh = NO, deep = NO, explain = NO;
+    BOOL show = NO, refresh = NO, deep = NO, explain = NO, json = NO;
     NSString *model = nil, *draft = nil;
     for (int i = 2; i < argc; ++i) {
       if (!strcmp(argv[i], "--model") && i + 1 < argc) {
@@ -551,6 +578,8 @@ int tune_command(int argc, char **argv) {
         show = YES;
       else if (!strcmp(argv[i], "--explain"))
         explain = show = YES;
+      else if (!strcmp(argv[i], "--json"))
+        json = YES;
       else
         return 2;
     }
@@ -565,10 +594,16 @@ int tune_command(int argc, char **argv) {
         return 2;
       }
     }
-    NSDictionary *obj =
-        profile(sibling(@"stages.metallib"), refresh || deep, deep, show);
+    tune_report text = {.explain = explain, .nvfp4 = nvfp4, .now = time(NULL)};
+    NSDictionary *obj = profile(sibling(@"stages.metallib"), refresh || deep,
+                                deep, show, &text.origin);
     if (!obj) {
-      fprintf(stderr, "No usable tuning profile\n");
+      if (show)
+        fputs("This Mac is not tuned yet for this build. Run quench tune.\n", stderr);
+      else if (stage_thermal() >= 2)
+        fputs("This Mac is too hot to measure. Let it cool down and try again.\n", stderr);
+      else
+        fputs("Could not measure this Mac.\n", stderr);
       return 1;
     }
     NSMutableDictionary *report = [obj mutableCopy];
@@ -576,18 +611,36 @@ int tune_command(int argc, char **argv) {
       NSString *key = modelKey(obj[@"key"], nvfp4);
       NSDictionary *m = show ? readProfile(modelPath(model, key))
                              : modelTune(model, key, deep, draft, nvfp4);
+      const char *name = model.lastPathComponent.UTF8String;
       if (!m) {
-        fprintf(stderr, "No usable model profile\n");
+        if (show)
+          fprintf(stderr,
+                  "%s is not tuned yet with this cache. Run "
+                  "quench tune --model %s --kv-cache %s.\n",
+                  name, name, nvfp4 ? "nvfp4" : "bf16");
+        else
+          fprintf(stderr, "Could not measure %s.\n", name);
         return 1;
       }
       report[@"prefill"] = m;
+      text.model = name;
+      text.model_measured = !show;
+      describeModel(m, &text);
     }
-    if (explain)
-      report[@"legend"] =
-          @"SIMD groups for 2048x8192, 2048x4096, 4096x2048 at 1-4 rows (8 "
-          @"means split Q8), shared GLU 1-8 rows, sparse selector "
-          @"short/medium/long (1 wide, 2 narrow).";
-    printJSON(report, stdout);
+    if (json) {
+      if (explain)
+        report[@"legend"] =
+            @"SIMD groups for 2048x8192, 2048x4096, 4096x2048 at 1-4 rows (8 "
+            @"means split Q8), shared GLU 1-8 rows, sparse selector "
+            @"short/medium/long (1 wide, 2 narrow).";
+      printJSON(report, stdout);
+      return 0;
+    }
+    NSDictionary *saved =
+        [NSFileManager.defaultManager attributesOfItemAtPath:devicePath(obj[@"key"])
+                                                       error:nil];
+    text.when = (time_t)saved.fileModificationDate.timeIntervalSince1970;
+    tune_report_print(stdout, &qd_plan, &text);
     return 0;
   }
 }

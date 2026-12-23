@@ -14,9 +14,20 @@ int main(int argc, char **argv) {
     fputs("usage: quench hardware\n"
           "       quench tune [--refresh | --deep | --show | --explain]\n"
           "                   [--model MODEL [--kv-cache bf16|nvfp4] [--dflash "
-          "DIR]]\n"
-          "Use --deep with --dflash. Only --show and --explain read profiles "
-          "without tuning.\n",
+          "DIR]] [--json]\n"
+          "\n"
+          "Times Qwen4's GPU code on this Mac, once per build of Quench, and "
+          "saves the fastest\nchoices. Stop other GPU work first.\n"
+          "\n"
+          "  --refresh       Measure again\n"
+          "  --deep          Measure again with more samples. With --model, also "
+          "test drafting\n"
+          "  --show          Show the saved result without measuring\n"
+          "  --explain       Like --show, with every setting\n"
+          "  --model MODEL   Also time prompts on this Qwen4 model\n"
+          "  --kv-cache KV   The cache format to time it with, bf16 or nvfp4\n"
+          "  --dflash DIR    Test this draft model too (needs --deep)\n"
+          "  --json          Print the profile as JSON\n",
           help ? stdout : stderr);
   return result;
 }

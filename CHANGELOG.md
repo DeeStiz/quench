@@ -2,6 +2,10 @@
 
 Changes in each release, newest first. The archives and their checksums are on the [releases page](https://github.com/DeeStiz/quench/releases).
 
+## Unreleased
+
+- `quench tune` says in plain words whether it measured this Mac or read a saved result, and how many settings differ from the defaults. Scripts that read its JSON need the new `--json` option. `quench hardware` still prints JSON.
+
 ## 0.3.0
 
 Quench runs five more models, works with Codex, and can hold a reply to a JSON Schema.
