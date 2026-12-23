@@ -1,40 +1,86 @@
 """Shared decoder: copied drafts and conversation state against plain decoding, on the GPU.
 
-  python tests/decoder_state_test.py run MODEL build/stream_cli build/stages.metallib OUT.json
-  python tests/decoder_state_test.py judge MODEL OUT.json
+  python tests/decoder_state_test.py run MODEL build/stream_cli build/stages.metallib OUT
+  python tests/decoder_state_test.py judge MODEL OUT
 
 Replies with copied drafts and after reuse, parking and a pause must equal the
-plain reply. Rows verified together go through other kernels than one row, so a
-reply may leave the plain one, but only where float32 logits after the same
-tokens (mlx-lm on the CPU) put the two choices within MARGIN of each other.
-run needs the GPU and lists such replies in OUT.json, and judge checks them on
-the CPU afterwards. Prints decode speed and accepted drafts.
+plain reply. run needs the GPU. It saves every reply in the folder OUT as it
+finishes, with the logits behind each ID where nothing is drafted.
+
+Reuse splits the prompt at another place, and rows that are computed together
+round differently, so a reply may leave the plain one. judge decides on the CPU
+whether that was rounding, with mlx-lm in float32 on the same IDs. It was if
+  - both choices are at most MARGIN (0.5) below the best float32 logit,
+  - the mean KL from float32, up to and including that ID, is at most PLAIN_KL
+    for the plain reply, and at most twice the plain reply's plus 0.0005 for
+    the other one,
+  - and the other reply's KL at that ID is at most twice the largest that the
+    plain reply has up to there.
+A drafted reply has no logits, so only the first rule applies to it.
 """
 import json
 from pathlib import Path
 import sys
 
+import numpy as np
+
 import decoder_oracle as oracle
+from lfm3_oracle import distance
 from lfm3_state_test import MARGIN, ROOT, Engine
 
+TOKENS = 256
+PLAIN_KL = 0.004  # what tests/decoder_oracle.py allows this model, 4 * 0.0007 + 0.001
 
-def judge(model, saved):
-    failed, net = False, None
-    for case in json.loads(Path(saved).read_text()):
+
+def differ(got, want):
+    """The first index where two replies differ, or None."""
+    if got == want:
+        return None
+    return next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), min(len(got), len(want)))
+
+
+def scores(path, count, vocab):
+    raw = np.fromfile(path, np.uint16, count * vocab).astype(np.uint32) << 16
+    return raw.view(np.float32).reshape(count, vocab)
+
+
+def judge(model, folder):
+    folder, failed, net = Path(folder), False, None
+    saved = json.loads((folder / "replies.json").read_text())
+    for label, got, want in saved["pairs"]:
+        got, want = saved["replies"][got], saved["replies"][want]
+        at = differ(got["out"], want["out"])
+        if at is None:
+            continue
+        if at == min(len(got["out"]), len(want["out"])):
+            failed = True
+            print(f"FAILED {label}: one reply stops at {at}")
+            continue
         if not net:
             net = oracle.load(model)
             oracle.to_f32(net)
-        last = oracle.logits(net, case["ids"])[-1]
-        gap = abs((last[case["got"]] - last[case["want"]]).item())
-        failed |= gap > MARGIN
-        print(f"{'ok' if gap <= MARGIN else 'FAILED':6} {case['label']}: {gap:.3f} apart in FP32",
-              flush=True)
+        ids = want["ids"] + want["out"][:at]
+        f32 = np.array(oracle.logits(net, ids)[-at - 1:])
+        below = [float(f32[-1].max() - f32[-1][r["out"][at]]) for r in (got, want)]
+        ok = max(below) <= MARGIN
+        note = f"{below[0]:.3f} and {below[1]:.3f} below the best FP32 logit"
+        if got["scores"] and want["scores"]:
+            kl, plain = (distance(f32, scores(folder / r["scores"], at + 1, f32.shape[1]))[0]
+                         for r in (got, want))
+            ok &= bool(plain.mean() <= PLAIN_KL and kl.mean() <= 2 * plain.mean() + 5e-4 and
+                       kl[-1] <= 2 * plain.max())
+            note += (f"; mean KL {kl.mean():.2e} (plain {plain.mean():.2e}), there {kl[-1]:.2e} "
+                     f"(plain {plain[-1]:.2e}, at most {plain.max():.2e})")
+        failed |= not ok
+        print(f"{'ok' if ok else 'FAILED':6} {label}: leaves at {at}, {note}", flush=True)
     sys.exit(failed)
 
 
-def run_all(model, cli, metallib, saved):
+def run_all(model, cli, metallib, folder):
     from transformers import AutoTokenizer
-    tokens, failed, differ = 256, 0, []
+    folder, failed = Path(folder), False
+    folder.mkdir(parents=True, exist_ok=True)
+    saved = {"replies": {}, "pairs": []}
     tok, template = oracle.tokenizer(model), AutoTokenizer.from_pretrained(model)
     config = json.loads(Path(model, "config.json").read_text())
     eos = config["eos_token_id"]
@@ -54,61 +100,73 @@ def run_all(model, cli, metallib, saved):
              "edit": chat(f"Repeat this file, renaming scratch to temp:\n\n{source[:6000]}")}
     base = {"model": model, "metallib": metallib}
 
-    def run(engine, ids, **extra):
-        return engine.send(ids=ids, max_tokens=tokens, stops=stops, **extra)
+    def save():
+        (folder / "replies.json").write_text(json.dumps(saved))
 
-    def check(label, ids, got, want):
+    def keep(name, ids, out, dumped=False):
+        saved["replies"][name] = {"ids": ids, "out": out, "scores": dumped and f"{name}.logits"}
+        save()
+
+    def run(engine, name, ids, dump=True, max_tokens=TOKENS, **extra):
+        if dump:
+            extra["dump"] = str(folder / f"{name}.logits")
+        reply = engine.send(ids=ids, max_tokens=max_tokens, stops=stops, **extra)
+        keep(name, ids, reply["out"], dump)
+        return reply
+
+    def check(label, got, want):
         nonlocal failed
-        same = next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), None)
-        if same is None:
-            ok = len(got) == len(want)
-            failed += not ok
-            print(f"{'ok' if ok else 'FAILED':6} {label}: same {len(got)} IDs", flush=True)
-        else:
-            differ.append({"label": label, "ids": ids + want[:same], "got": got[same],
-                           "want": want[same]})
-            print(f"judge  {label}: leaves at {same}/{len(want)}", flush=True)
+        saved["pairs"].append([label, got, want])
+        save()
+        got, want = saved["replies"][got]["out"], saved["replies"][want]["out"]
+        at = differ(got, want)
+        failed |= at == min(len(got), len(want))
+        print(f"ok     {label}: same {len(got)} IDs" if at is None else
+              f"judge  {label}: leaves at {at}/{len(want)}", flush=True)
 
     plain = Engine(cli, **base)
-    fresh = {name: run(plain, ids) for name, ids in cases.items()}
+    fresh = {name: run(plain, name, ids) for name, ids in cases.items()}
     engine = Engine(cli, **base, copy_gram=8)
     for name, ids in cases.items():
-        got = run(engine, ids)
-        rate = [(r["generated"] - 1) / r["decode_s"] for r in (fresh[name], got)]
-        check(f"copies {name} {rate[0]:.0f} -> {rate[1]:.0f} tok/s, accepted "
-              f"{got['accepted']}/{got['proposed']}", ids, got["out"], fresh[name]["out"])
+        got = run(engine, f"copies-{name}", ids, dump=False)
+        rate = (got["generated"] - 1) / got["decode_s"]
+        check(f"copies {name}, {rate:.0f} tok/s, accepted {got['accepted']}/{got['proposed']}",
+              f"copies-{name}", name)
     engine.close()
 
     engine = Engine(cli, **base, park=4, park_bytes=1 << 30)
     a, b = cases["edit"], cases["prose"]
-    first = run(engine, a, reuse=True)["out"]
+    first = run(engine, "first", a, reuse=True)["out"]
+    check("first turn", "first", "edit")
     ended = first[-1] in stops
     follow = a + first + ([] if ended else [stops[0]]) + chat("Now say in one paragraph what it does.")
-    want = run(plain, follow)["out"]
+    run(plain, "follow", follow)
     for step in ("live", "parked"):
-        got = run(engine, follow, reuse=True)
-        check(f"{step} reuse of {got['reused']}/{len(follow)}", follow, got["out"], want)
-        failed += got["reused"] < len(a) // 2
-        check("other conversation", b, run(engine, b, reuse=True)["out"], fresh["prose"]["out"])
-    paused = run(engine, a, preempt_at=20, turn_max_bytes=1 << 32)
+        got = run(engine, step, follow, reuse=True)
+        check(f"{step} reuse of {got['reused']}/{len(follow)}", step, "follow")
+        failed |= got["reused"] < len(a) // 2
+        run(engine, f"after-{step}", b, reuse=True)
+        check("other conversation", f"after-{step}", "prose")
+    paused = run(engine, "paused", a, dump=False, preempt_at=20, turn_max_bytes=1 << 32)
     assert paused.get("paused"), paused
-    run(engine, b)
-    rest = engine.send(ids=[], max_tokens=tokens, stops=stops, resume_turn=True, turn_max_bytes=1 << 32)
-    want = fresh["edit"]["out"]
-    out = rest["out"] if len(rest["out"]) >= len(want) else paused["out"] + rest["out"]
-    check(f"pause at {len(paused['out'])} and resume", a, out, want)
+    run(engine, "between", b, dump=False)
+    rest = engine.send(ids=[], max_tokens=TOKENS, stops=stops, resume_turn=True,
+                       turn_max_bytes=1 << 32)
+    whole = len(rest["out"]) >= len(fresh["edit"]["out"])
+    keep("resumed", a, rest["out"] if whole else paused["out"] + rest["out"])
+    check(f"pause at {len(paused['out'])} and resume", "resumed", "edit")
     engine.close()
 
     # Replies that end on the last position: no drafted row may go past it.
     engine = Engine(cli, **base, copy_gram=8, capacity=512, chunk=512)
     for n in (2, 3, 17, 40):
         ids = cases["edit"][:513 - n]
-        got, want = (e.send(ids=ids, max_tokens=n)["out"] for e in (engine, plain))
-        check(f"copies, {n} IDs to the end of the context", ids, got, want)
+        run(engine, f"end-{n}", ids, dump=False, max_tokens=n)
+        run(plain, f"plain-end-{n}", ids, max_tokens=n)
+        check(f"copies, {n} IDs to the end of the context", f"end-{n}", f"plain-end-{n}")
     engine.close()
     plain.close()
-    Path(saved).write_text(json.dumps(differ))
-    sys.exit(bool(failed))
+    sys.exit(failed)
 
 
 if __name__ == "__main__":
