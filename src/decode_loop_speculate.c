@@ -106,8 +106,7 @@ static int head_begin(qd_decoder *d, owed *o, uint32_t predicts,
   if (qd_dl_replay_segments(d, starts, segments, count, used, skip_first_barrier))
     return -1;
   d->phases[1] += qd_dl_now() - t1;
-  int encoded = stage_encode_slot(0, 0, count, d->plan);
-  stage_truncate_ops(0);
+  int encoded = qd_dl_encode(d, 0, used, segments);
   if (encoded || stage_commit_slot(0)) {
     d->broken = 1;
     return qd_dl_fail(d, "cannot submit the draft head");
@@ -160,8 +159,7 @@ static int verify_encode(qd_decoder *d, uint32_t rows) {
   if (status)
     return status;
   d->phases[1] += qd_dl_now() - t1;
-  status = stage_encode_slot(1, 0, count, d->plan);
-  stage_truncate_ops(0);
+  status = qd_dl_encode(d, 1, used, 1);
   if (status) {
     d->broken = 1;
     return qd_dl_fail(d, "cannot encode the verification");
@@ -219,8 +217,7 @@ static int step_encode(qd_decoder *d, uint32_t slot, variant **used) {
   if (status)
     return status;
   d->phases[1] += qd_dl_now() - t1;
-  status = stage_encode_slot(slot, 0, count, d->plan);
-  stage_truncate_ops(0);
+  status = qd_dl_encode(d, slot, used, 1);
   if (status)
     return qd_dl_fail(d, "cannot encode the decode step");
   return 0;
@@ -745,8 +742,7 @@ static int dflash_begin(qd_decoder *d, qd_dflash_block *b, uint32_t anchor,
   if (qd_dl_replay_segments(d, starts, segments, count, used, skip_first_barrier))
     return -1;
   d->phases[1] += qd_dl_now() - t1;
-  int encoded = stage_encode_slot(0, 0, count, d->plan);
-  stage_truncate_ops(0);
+  int encoded = qd_dl_encode(d, 0, used, segments);
   if (encoded || stage_commit_slot(0)) {
     d->broken = 1;
     return qd_dl_fail(d, "cannot submit DFlash2 draft block");
