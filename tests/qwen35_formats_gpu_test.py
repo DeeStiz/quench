@@ -6,6 +6,8 @@ An 8-bit matrix can hold the codes of a 5 or 6-bit one with the same scales and
 biases. The weights are then equal, so every kernel must return the same bytes:
 embedding rows, projections of one to many rows (also from a weight row onwards
 and into part of a wider output), the matrix-unit prefill tiles and their GLU.
+The row kernels are also held to the FP64 product of the weights rounded to
+BF16, as they round them.
 tests/qwen35_ops_test.py, qwen35_rows_test.py and qwen35_prefill_test.py hold
 the 8-bit kernels to references. Run inside the GPU guard.
 """
@@ -31,14 +33,20 @@ def pack(codes, bits):
 
 
 def pair(dev, rng, n, k, bits, group):
-    """The same weights in `bits` bits and in 8."""
+    """The same weights in `bits` bits and in 8, then as they are and rounded to BF16."""
     codes = rng.integers(0, 1 << bits, (n, k), dtype=np.uint32)
     codes[0, :2] = 0, (1 << bits) - 1
     tables = [bf16(rng, n * k // group, 0.02) for _ in range(2)]
     s, b = (dev.buffer(t) for t in tables)
     exact = codes * np.repeat(bf16_float(tables[0]).astype(np.float64).reshape(n, -1), group, 1)
     exact += np.repeat(bf16_float(tables[1]).astype(np.float64).reshape(n, -1), group, 1)
-    return [Matrix(dev.buffer(pack(codes, w)), s, b, w, group) for w in (bits, 8)], exact
+    formats = [Matrix(dev.buffer(pack(codes, w)), s, b, w, group) for w in (bits, 8)]
+    return formats, exact, bf16_float(to_bf16(exact)).astype(np.float64)
+
+
+def to_bf16(x):
+    u = np.asarray(x, np.float32).view(np.uint32)
+    return ((u + 0x7FFF + ((u >> 16) & 1)) >> 16).astype(np.uint16)
 
 
 class Check:
@@ -73,17 +81,18 @@ def main():
 
     for bits in (5, 6):
         for K, N, group in SHAPES:
-            (w, up), exact = zip(*(pair(dev, rng, N, K, bits, group) for _ in range(2)))
+            (w, up), exact, rounded = zip(*(pair(dev, rng, N, K, bits, group) for _ in range(2)))
             name = f"q{bits} {K}x{N}"
             xs = bf16(rng, (max(ROWS), K))
             want = bf16_float(xs).astype(np.float64) @ exact[0].T
+            near = bf16_float(xs).astype(np.float64) @ rounded[0].T
             for M in ROWS:
                 x = dev.buffer(xs[:M])
                 got = check.same(f"{name} M={M} range",
                                  lambda g, i, y: L.q35_matrix_range(g, x, w[i], y, K, N, M, 0, N, 0),
                                  (M + 1, N))
                 assert (got[M] == CANARY).all(), f"{name} M={M} wrote past the last row"
-                error = np.abs(bf16_float(got[:M]) - want[:M]).max() / np.abs(want[:M]).max()
+                error = np.abs(bf16_float(got[:M]) - near[:M]).max() / np.abs(near[:M]).max()
                 assert error < 2.0 ** -8, f"{name} M={M}: relative error {error}"
                 for call in ("q35_matrix_rows", "q35_matrix_project"):
                     again = check.same(f"{name} M={M} {call}",
@@ -121,8 +130,8 @@ def main():
                               (len(ids) + 1, K))
             assert (rows[2] == CANARY).all() and (rows[-1] == CANARY).all()
             keep = np.arange(len(ids)) != 2
-            near = np.abs(bf16_float(rows[:-1][keep]) - exact[0][ids[keep]])
-            assert (near <= np.abs(exact[0][ids[keep]]) * 2.0 ** -8 + 1e-30).all(), name
+            off = np.abs(bf16_float(rows[:-1][keep]) - exact[0][ids[keep]])
+            assert (off <= np.abs(exact[0][ids[keep]]) * 2.0 ** -8 + 1e-30).all(), name
     wide = {k for k in check.kernels if "_q5" in k or "_q6" in k}
     count = U32()
     L.q35_wide_table.restype = ct.POINTER(type(L.qd_lookup(b"q35_copy").contents))
