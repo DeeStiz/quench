@@ -81,6 +81,48 @@ kernel void pool_index(device const B *keys, device const int *positions,
   if (!j)
     position[block] = positions[4 * block];
 }
+
+// Fused pool_index + normalize_rope writing BF16 directly to bank (bit-exact
+// with the two-kernel sequence, eliminating pooled and block_positions).
+// p: end, first. Grid (end - first, 1, 1), width 32.
+kernel void pool_normalize_bank(device const B *keys,
+                                device const int *positions,
+                                device const B *weight, device B *bank,
+                                PARAM, GROUP, LANE) {
+  uint block = p[1] + g.x;
+  if (block >= p[0])
+    return;
+  float x[4], sq = 0.f;
+  for (uint k = 0; k < 4u; ++k) {
+    uint j = 4u * lane + k;
+    float s = 0.f;
+    for (uint r = 0; r < 4u; ++r)
+      s += float(keys[(ulong(block) * 4u + r) * 128u + j]);
+    x[k] = float(B(s * 0.25f));
+    sq = fma(x[k], x[k], sq);
+  }
+  float inv = precise::rsqrt(simd_sum(sq) / 128.f + 1e-6f);
+  float v[4];
+  for (uint k = 0; k < 4u; ++k) {
+    uint j = 4u * lane + k;
+    v[k] = float(B(x[k] * inv * (1.f + float(weight[j]))));
+  }
+  uint packed = uint(positions[4u * block]);
+  for (uint k = 0; k < 4u; ++k) {
+    // peer = j ^ 32 lives in lane ^ 8 with the same channel offset k.
+    float u = simd_shuffle_xor(v[k], 8u);
+    uint j = 4u * lane + k;
+    if (j < 64u) {
+      uint frequency = j % 32u;
+      uint offset = frequency % 3u == 1u ? ((packed >> 18) & 127u)
+                  : frequency % 3u == 2u ? (packed >> 25) : 0u;
+      float angle = float((packed & 0x3ffffu) + offset) *
+                    (1.f / precise::pow(10000000.f, float(frequency) / 32.f));
+      v[k] = fma(v[k], fast::cos(angle), (j < 32u ? -u : u) * fast::sin(angle));
+    }
+    bank[ulong(block) * 128u + j] = B(v[k]);
+  }
+}
 kernel void index_scores(device B *queries, device B *keys,
                          device float *scores, PARAM, GROUP) {
   using shape = dextents<int, 2>;
