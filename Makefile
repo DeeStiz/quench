@@ -8,9 +8,12 @@ export QUENCH_GOALS := $(requested)
 export MODEL
 .PHONY: $(requested) route-quench
 $(requested): route-quench
-# A worker's copy lacks most guides, so their links are checked here first.
+# A worker's copy lacks most guides and the Metal loaders, and Linux can't show
+# what macOS keeps in its file cache, so these are checked here first.
 route-quench:
 	$(if $(filter portable-test,$(requested)),@$(PYTHON) tests/docs_link_test.py)
+	$(if $(filter portable-test,$(requested)),@$(PYTHON) tests/file_cache_lint_test.py)
+	$(if $(filter portable-test,$(requested)),@quench-build make weight-read-test)
 	@quench-build make
 else
 
@@ -57,7 +60,7 @@ PLAN_SOURCES := src/check.c src/model_plan.c src/plan_qwen4.c src/plan_inkling2.
   src/plan_nemotron_h.c src/plan_qwen35.c src/plan_gemma4.c src/hardware_common.c \
   src/provider_policy.c src/model_family.c \
   src/nemotron_h_config.c src/qwen35_config.c src/inkling2_config.c src/gemma4_config.c src/gemma4_step.c src/gemma4_table.c \
-  src/dflash_check.c src/qwen4_config.c src/dspark_check.c src/bind_layout.c \
+  src/dflash_check.c src/qwen4_config.c src/dspark_check.c src/bind_layout.c src/weight_read.c \
   src/scratch_pool.c src/decode_graph.c src/decode_build.c src/decode_build_layers.c src/decode_build_draft.c src/nemotron_h_graph.c src/qwen35_ops.c \
   src/qwen35_forward.c src/qwen35_step.c src/inkling2_graph.c src/qwen3_tts_config.c \
   src/mistral5_config.c src/plan_mistral5.c src/nemochonk_graph.c src/nemochonk_residual.c \
@@ -116,8 +119,18 @@ build/bind_layout_test: $(OBJ)/tests/bind_layout_test.o $(OBJ)/src/bind_layout.o
 bind-layout-test: build/bind_layout_test
 	build/bind_layout_test
 
+# Copied weights must not stay in the file cache as well.
+build/weight_read_test: $(OBJ)/tests/weight_read_test.o $(OBJ)/src/weight_read.o
+	$(CC) $(LDFLAGS) $^ -lpthread -o $@
+
+.PHONY: weight-read-test file-cache-lint-test
+weight-read-test: build/weight_read_test
+	build/weight_read_test
+file-cache-lint-test:
+	$(PYTHON) tests/file_cache_lint_test.py
+
 .PHONY: portable-test accuracy-test reasoning-bench-test manifest-lint-test repo-hygiene-test docs-tables-test docs-link-test
-portable-test: test loop-test accuracy-test reasoning-bench-test verify-width-test manifest-lint-test repo-hygiene-test docs-tables-test gguf-test decoder-config-test
+portable-test: test file-cache-lint-test loop-test accuracy-test reasoning-bench-test verify-width-test manifest-lint-test repo-hygiene-test docs-tables-test gguf-test decoder-config-test
 ifneq ($(wildcard docs/README.md),)
 portable-test: docs-link-test
 endif
@@ -253,11 +266,12 @@ scratch-test: build/stream_cli build/stages.metallib
 chat-test: build/chat_cli
 	$(PYTHON) tests/chat_test.py $(MODEL) build/chat_cli
 
-test: build/quench build/stdbit_test build/hardware_test build/bind_layout_test build/scratch_pool_test build/server_plan_test build/server_plan_cli \
+test: build/quench build/stdbit_test build/hardware_test build/bind_layout_test build/weight_read_test build/scratch_pool_test build/server_plan_test build/server_plan_cli \
     build/graph_scratch_test build/qwen4_dims_test build/server_queue_test build/qwen3_tts_config_test \
     build/mistral5_config_test build/api_anthropic_test build/park_store_test
 	build/stdbit_test
 	build/bind_layout_test
+	build/weight_read_test
 	build/hardware_test
 	build/scratch_pool_test
 	build/graph_scratch_test
@@ -301,8 +315,8 @@ stage-probe: build/stage_device.dylib build/stages.metallib
 
 # The stage device takes its go/no-go from the hardware capability layer
 # (src/hardware_common.c), so every link with stage_device.o needs both.
-STAGE_HARDWARE := $(OBJ)/src/hardware_common.o $(OBJ)/src/hardware_apple.o
-ENGINE_SOURCES := src/stage_device.m src/hardware_common.c src/hardware_apple.m src/decode_graph.c src/checkpoint.c src/checkpoint_bind.c src/bind_layout.c src/model_family.c src/adapter.c src/scratch_pool.c
+STAGE_HARDWARE := $(OBJ)/src/hardware_common.o $(OBJ)/src/hardware_apple.o $(OBJ)/src/weight_read.o
+ENGINE_SOURCES := src/stage_device.m src/hardware_common.c src/hardware_apple.m src/decode_graph.c src/checkpoint.c src/checkpoint_bind.c src/weight_read.c src/bind_layout.c src/model_family.c src/adapter.c src/scratch_pool.c
 # Module fragments (mk/<module>.mk) append to ENGINE_SOURCES and STAGE_AIR
 # and add their own targets, so new models and components do not edit the
 # shared rules. Included before ENGINE_OBJECTS expands ENGINE_SOURCES. A

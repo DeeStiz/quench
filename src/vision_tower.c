@@ -2,6 +2,7 @@
 #define ACCELERATE_NEW_LAPACK
 #include "vision_tower.h"
 #include "vision_metal.h"
+#include "weight_read.h"
 #include <Accelerate/Accelerate.h>
 #include <dispatch/dispatch.h>
 #include <fcntl.h>
@@ -60,9 +61,9 @@ int qv_tower_load(qv_tower *t, const char *name, uint32_t rank,
     return -1;
   }
   unsigned char *raw = (unsigned char *)dst + q->bytes;
-  ssize_t got = pread(fd, raw, q->bytes, (off_t)q->offset);
+  int failed = qd_weight_read_one(fd, raw, q->offset, q->bytes);
   close(fd);
-  if (got != (ssize_t)q->bytes) {
+  if (failed) {
     snprintf(t->error, t->error_size, "short read for %s", name);
     return -1;
   }

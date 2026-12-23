@@ -1,6 +1,7 @@
 #include "affine_load.h"
 
 #include "affine_format.h"
+#include "weight_read.h"
 
 #include <fcntl.h>
 #include <jansson.h>
@@ -39,7 +40,7 @@ static void *contents(const qd_checkpoint *ck, const qd_tensor *t) {
   int fd = openat(qd_checkpoint_directory(ck), qd_checkpoint_shard(ck, t->shard),
                   O_RDONLY | O_CLOEXEC);
   void *raw = fd < 0 ? NULL : malloc(t->bytes);
-  if (raw && pread(fd, raw, t->bytes, (off_t)t->offset) != (ssize_t)t->bytes) {
+  if (raw && qd_weight_read_one(fd, raw, t->offset, t->bytes)) {
     free(raw);
     raw = NULL;
   }

@@ -4,6 +4,7 @@
 #include "checkpoint.h"
 #include "stage_device.h"
 #include "verify_width.h"
+#include "weight_read.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -169,7 +170,7 @@ static uint32_t alloc_zero(size_t bytes, char *error, size_t esz) {
 static int copy_aligned(int fd, uint64_t offset, uint64_t bytes) {
   int h = stage_buffer(bytes);
   uint8_t *dst = h < 0 ? NULL : stage_data((unsigned)h);
-  if (!dst || read_exact(fd, dst, bytes, offset) || stage_seal_buffer((unsigned)h))
+  if (!dst || qd_weight_read_one(fd, dst, offset, bytes) || stage_seal_buffer((unsigned)h))
     return -1;
   return h;
 }

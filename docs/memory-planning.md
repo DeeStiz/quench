@@ -60,6 +60,18 @@ These are reported separately and kept out of the total:
 - the memory-mapped Qwen4 PLE tables (12 GiB on the oQ4 export), read from disk as needed;
 - the DFlash2 candidate codebooks.
 
+### Copied weights stay out of the file cache
+
+A tensor that the GPU can't read in place is copied into a buffer of its own. A plain `read` for that also leaves the file's pages in macOS's file cache, so for a while the model takes its size twice, and macOS compresses other programs' memory to make room ([measured](experiments.md#december-23-2026-copied-weights-and-the-file-cache)). The planner can't see this, because the second copy isn't Quench's.
+
+So every loader copies weights through [`src/weight_read.c`](../src/weight_read.c). It reads whole pages past the cache with `F_NOCACHE`, four windows of 8 MiB at once, and copies the tensors out. The flag alone isn't enough: with reads that don't start and end on a page, most of the file still ends up cached. Weights read in place are mapped, and the file cache holds their only copy, so they don't go through it.
+
+Three tests keep it that way:
+
+- `make file-cache-lint-test` lists every call in `src/` that reads or maps a file, with its reason. A new one fails until it uses the reader or is listed.
+- `make weight-read-test` reads a file and asks macOS which of its pages are cached. None may be. It runs on the Mac before each `make portable-test`.
+- `tests/file_cache_gpu_test.py` loads real models and fails if more is cached than the weights they read in place.
+
 ### Spans hold only tensors read in place
 
 The binder and the planner lay out spans with one function, `qd_bind_layout` in [`src/bind_layout.c`](../src/bind_layout.c):

@@ -5,6 +5,7 @@
 #include "affine_format.h"
 #include "checkpoint.h"
 #include "model_family.h"
+#include "weight_read.h"
 
 #include <jansson.h>
 
@@ -1543,17 +1544,9 @@ static int read_tensor(const qd_checkpoint *checkpoint, const qd_tensor *t, void
                   O_RDONLY);
   if (fd < 0)
     return -1;
-  uint64_t done = 0;
-  while (done < t->bytes) {
-    ssize_t n = pread(fd, (uint8_t *)data + done, t->bytes - done, (off_t)(t->offset + done));
-    if (n < 0 && errno == EINTR)
-      continue;
-    if (n <= 0)
-      break;
-    done += (uint64_t)n;
-  }
+  int st = qd_weight_read_one(fd, data, t->offset, t->bytes);
   close(fd);
-  return done == t->bytes ? 0 : -1;
+  return st;
 }
 
 static const qd_tensor *find_tensor(const qd_checkpoint *checkpoint, const char *name) {
