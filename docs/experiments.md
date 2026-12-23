@@ -652,7 +652,7 @@ Both modules passed ten separate checks, both edits changed only what was asked,
 - **Tokens per pass matter less.** They were 3.4 against 4.6 on the module, and close on the last two requests (4.7 and 4.9, 2.9 and 3.1). Splash can check 16 rows, Quench 8 outside bulk copies.
 - **KV precision does not explain it.** One Splash run with BF16 KV gave 306, 848, 337 and 244 tokens/s. One with Splash's own draft gave 354, 840, 329 and 247.
 - **Without `--bulk-copy`,** Quench edited the file at 250 tokens/s.
-- **This checkpoint is slower than oQ4 on Quench.** Passes took 14.5 to 18 ms with oQ4 in the [test above](#december-22-2026-coding-requests-on-qwen4-and-muse-glimmer). The cause was not examined.
+- **This checkpoint is slower than oQ4 on Quench.** Passes took 14.5 to 18 ms with oQ4 in the [test above](#december-22-2026-coding-requests-on-qwen4-and-muse-glimmer), on other replies. One known difference: the fused small-batch kernels need an 8-bit shared expert, so this file takes the [grouped path](qwen4.md#what-changes-at-load-time). How much that costs was not measured.
 
 ## December 21, 2026: ideas from Strata 0.2.37
 
