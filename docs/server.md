@@ -258,7 +258,8 @@ By default a running generation finishes before the next client's request starts
 - **When it runs to its end.** Requests with images do. So does every request while the queue holds one for another model, because switching models would discard the paused state, and any request whose saved state would exceed `--preempt-max-gib` (2 GiB).
 - **What is kept.** [`qd_turn_state`](../src/turn_state.h) holds a host-memory copy of the KV, rolling and draft state, the sampler position and the IDs so far. The paused request rejoins the round behind the clients already waiting. The chat model stays loaded until it has resumed, so image and decision requests cannot evict it. If its client leaves while it is paused, the request is dropped.
 - **What you see.** `GET /v1/quench/queue` counts `paused` requests and `preemptions` since startup, and the request's log line ends with `, preempted N`.
-- **How it is checked.** `tests/turn_state_parity_gpu.py MODEL` compares paused and uninterrupted runs ID for ID in an exclusive GPU window. `make server-queue-http-test` checks the order, streaming and disconnects with a scripted engine. The time a pause costs on a real model has not been recorded.
+- **How it is checked.** `tests/turn_state_parity_gpu.py MODEL` compares paused and uninterrupted runs ID for ID in an exclusive GPU window. `make server-queue-http-test` checks the order, streaming and disconnects with a scripted engine.
+- **What it costs.** On Qwen4 the waiting client's first token came after 0.4 s instead of 3.6 s. Its next request started later, though, because the paused reply had replaced its conversation in memory. Both clients together finished later, and memory peaked about 3 GiB higher ([measurements](experiments.md#december-22-2026-two-clients-with-and-without---preempt)). Turn it on if a quick first answer for a second client matters more to you than that.
 
 ## Keep the prompt cache across restarts
 
@@ -274,6 +275,7 @@ The files hold your prompts unencrypted, including any source code in them. Use 
 - **What is saved.** Up to the first 12,288 tokens of a text prompt that is longer than one prefill chunk (`--chunk`) and matches nothing already in memory.
 - **What is reused.** The longest saved part that matches the new prompt exactly. Changing the model files, the draft, the shader library, `--capacity`, `--chunk` or `--kv-cache` starts afresh.
 - **How to see it.** The request's log line says `disk prefix`, and `usage.prompt_tokens_details.cached_tokens` counts the reused tokens.
+- **What it saves.** After a restart, Qwen4 gave the first token of a 20,199-token OpenCode prompt in 1.6 s instead of 3.8 s, with the same reply. The file took 319 MiB ([measurements](experiments.md#december-22-2026-the-prompt-cache-on-disk)).
 - **Space.** Each model family has its own subfolder, and the server deletes the least recently used entries once a store reaches `--park-disk-gib`.
 - **Clearing it.** Stop the server and delete the folder. Leaving out the options stops the cache but keeps the files.
 

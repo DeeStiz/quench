@@ -54,6 +54,7 @@ This is the only list of open work. When an item ships or is dropped, delete it 
 - **New formats and families.** Dense GQA (`qwen3`, `llama`), mixed-bit MLX affine beyond Muse Glimmer and GGUF conversion come first, then `gpt_oss` 20B and Laya. The [specifications](roadmap-models.md) list what each one needs. The language models among them will share [one decoder](roadmap-models.md#shared-decoder-for-standard-language-models). That plan covers more families and sets the order of work.
 - **Chat templates.** Quench can [run a checkpoint's own template](experiments.md#december-22-2026-running-a-checkpoints-own-chat-template), but no model uses that yet. Qwen3 will be the first. Decide whether Ornith, whose prompts are wrong today, and Gemma 4, whose renderer refuses some tool schemas, should switch although their prompts would change.
 - **Import from the Hub.** Inspect a checkpoint before downloading it, quote its disk and memory cost, and convert weights that can't be used as they are ([plan](runtime.md#import-and-planning-goals)).
+- **Second client's conversation under `--preempt`.** Park a finished conversation before a paused reply resumes. Today the next request [reads its whole prompt again](experiments.md#december-22-2026-two-clients-with-and-without---preempt). Then measure again whether `--preempt` should be the default.
 - **Server privacy.** Keep a video request's prompt out of the process list and its pictures out of `/tmp` ([what the server exposes](../SECURITY.md#what-the-server-exposes)).
 
 ### Speed

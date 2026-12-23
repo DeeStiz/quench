@@ -783,6 +783,36 @@ Only the edit compares the same text, and its ranges overlap. The test request's
 - **Without `--bulk-copy`,** Quench edited the file at 250 tokens/s.
 - **This checkpoint is slower than oQ4 on Quench.** Passes took 14.5 to 18 ms with oQ4 in the [test above](#december-22-2026-coding-requests-on-qwen4-and-muse-glimmer), on other replies. One known difference: the fused small-batch kernels need an 8-bit shared expert, so this file takes the [grouped path](qwen4.md#what-changes-at-load-time). How much that costs was not measured.
 
+## December 22, 2026: two clients with and without --preempt
+
+Does [`--preempt`](server.md#pausing-a-running-generation) help enough to be the default? One client asked for 900 tokens on a 20,199-token OpenCode prompt that was already in memory. 1.5 s later a second client sent two Xcode requests, one after the other, for 150 tokens each. The model was `Qwen4-35B-A3B-abliterated-oQ4-mtp` with its r12 DFlash2 draft on the 48 GiB M5 Max with macOS 27.3. Fresh servers ran in the order off, on, on, off, each greedy and at temperature 0.6. The table has the medians of four runs.
+
+| | Off | On |
+| --- | ---: | ---: |
+| Second client, first token | 3.63 s | 0.36 s |
+| Second client, first reply complete | 4.64 s | 2.54 s |
+| Second client, first token of its next request | 0.10 s | 1.01 s |
+| Second client, both replies | 5.6 s | 5.7 s |
+| First client, whole reply | 4.9 s | 8.2 s |
+| Highest memory use, greedy | 5.7 GiB | 8.8 GiB |
+
+- **Paused replies are the same.** The first client's text matched its uninterrupted run in all four paused replies.
+- **The second client loses its conversation.** Its next request reused 952 or 1,354 tokens without `--preempt` and none with it. The log shows that its finished conversation isn't kept when the paused reply resumes. Reading the whole prompt again also changed the text of that second reply.
+
+**Decision: off by default.** The rule was identical output and a clear gain. The second client's follow-up differs, and only its first reply comes sooner. Real use has shown no need either: in the live server's log up to December 22, all 26 requests that waited were behind the same client, which `--preempt` never interrupts.
+
+## December 22, 2026: the prompt cache on disk
+
+What does [`--park-dir`](server.md#keep-the-prompt-cache-across-restarts) save after a restart? The same OpenCode prompt, model and Mac as above, 48 tokens, greedy, with a fresh server for each request.
+
+| Server | First token | Tokens reused |
+| --- | --- | ---: |
+| No directory | 3.62 and 3.81 s | 0 |
+| Empty directory | 3.78, 4.39 and 4.55 s | 0 |
+| Restarted with the saved prompt | 1.60, 1.62 and 1.70 s | 12,288 |
+
+All eight replies were the same. The saved part took 319 MiB on disk. Its limit of 12,288 tokens leaves 7,911 to read. The operating system still held the file in memory, so a restart of the Mac would make the first read slower.
+
 ## December 21, 2026: ideas from Strata 0.2.37
 
 [Strata 0.2.37](https://github.com/Niko1221/Strata/releases/tag/v0.2.37) (MIT) reworked its Qwen4 engine. No code was taken from it.
