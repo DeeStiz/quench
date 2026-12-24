@@ -1841,6 +1841,14 @@ with zero differing bits. We did not qualify sampled generation, prefix
 reuse or arbitrary rollback and continuation. No experimental kernel
 or runtime switch ships with this report.
 
+## December 23, 2026: the next turn after a paused reply
+
+A review of [`--preempt`](server.md#pausing-a-running-generation) found two faults in what a resumed reply left behind. Both are fixed in the code and covered by CPU tests of the parking stores. The check on real models, `tests/turn_resume_reuse_gpu.py`, has not been run yet.
+
+- **Parked Qwen4 conversations.** A parked conversation keeps complete pages on the device until something is about to write over them. Resuming a reply wrote over them without copying them first, so another client's parked conversation could come back with the wrong keys and values. The other families copy everything when they park.
+- **The client's own next turn.** Qwen4, Qwen3.5, Nemotron-H, Gemma 4, LFM3 and the shared decoder stopped tracking a conversation once it had been paused, so its next turn read the whole prompt again. They now take the IDs from the saved turn. Inkling-2 and Muse Glimmer already did.
+- **Ruled out for NemoChonk.** Its next turns start from the state at the end of the prompt, never from decoded rows. The pause drops that state, and the saved turn holds only the later one, so there is nothing to rebuild it from.
+
 ## Qwen4 MTP on a wider workload set
 
 The two short prompts in the Yukon experiment missed a problem.

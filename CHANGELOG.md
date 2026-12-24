@@ -2,6 +2,13 @@
 
 Changes in each release, newest first. The archives and their checksums are on the [releases page](https://github.com/DeeStiz/quench/releases).
 
+## Unreleased
+
+- **Paused replies on Qwen4.** With `--preempt`, a reply that resumed could damage another client's conversation kept by `--park-gib`, which then continued from wrong memory. It no longer does.
+- **The turn after a paused reply starts sooner.** The next message used to read the whole conversation again. It now continues from memory, except on NemoChonk ([details](docs/server.md#pausing-a-running-generation)).
+- **The prompt cache on disk keeps what you use.** After a restart, `--park-dir` deleted prompts by the date they were saved. It now goes by when they were last used.
+- **Failed Qwen4 prompts.** Closing the model after a failed prompt step could crash while a table was still being read from disk.
+
 ## 0.3.2
 
 - Compare native tiles, 8×8 SIMD-group matrix products and portable SIMD with [quench qualify --report](docs/hardware.md). The command needs no model and uploads nothing.
