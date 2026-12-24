@@ -192,8 +192,9 @@ The [32-core M1 Max](https://github.com/DeeStiz/quench/issues/51#issuecomment-80
 | 512 | 512 | 10.04 | 1.16 |
 | 2,048 | 2,048 | 23.72 | 5.41 |
 
-- Every round matched 128 of 128 tokens, and all 14 groups chose matrix kernels. Replies stayed at 58 to 61 tokens/s.
-- The server found wide steps faster at every length it measured, so it sets no four-row limit there.
+- A [24-core M1 Max](https://github.com/DeeStiz/quench/issues/51#issuecomment-8041412159) on macOS 27.2, with its own copy of the checkpoint (fingerprint `60a97773cc59`), went from 12.94 to 1.43 s on 512 tokens and from 30.95 to 7.17 s on 2,048. Chunks 4 and 5 stayed at 11.14 and 16.48 s, and chunk 9 finished in 8.73 s. Replies stayed at 50 to 51 tokens/s.
+- Every round on both matched 128 of 128 tokens, and all 14 groups chose matrix kernels. Replies stayed at 58 to 61 tokens/s with 32 cores.
+- Both servers found wide steps faster at every length they measured, so they set no four-row limit.
 - GPU time of a 128-token prompt in one chunk fell from 7.79 to 0.35 s. `affine_staged_q8` is now 26% of it, `affine_staged_q4_glu_dual32` 16% and `affine_staged_q4` 10%. `attention_dense_staged` is 5% there, but its share grows with the length: in the qualification fixture it takes 1.75 ms, where the staged projections take 0.03 to 0.08.
 - In a four-row step `affine_short_batch` is 67% of the GPU time. It is the same in every library.
 

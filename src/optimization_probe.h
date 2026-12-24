@@ -18,6 +18,7 @@ typedef struct {
 // Runs two bounded orders against plain greedy references. The caller owns
 // hardware access, profile storage and final selection. A candidate can fail
 // its accuracy or activity checks even when the overall probe returns zero.
+// Returns 1 when time ran out and -1 when another start may do better.
 int qd_probe_candidates(qd_arch arch, const char *directory, const char *library,
                         const qd_engine_options *e,
                         const qd_candidate *candidates, size_t count,

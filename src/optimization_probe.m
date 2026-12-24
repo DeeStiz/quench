@@ -323,6 +323,13 @@ static int measure(char *helper, char *model, const qd_engine_options *e,
   return rc;
 }
 
+// After a failed measure: 1 when time ran out, which the next start would
+// probably repeat, or -1 for heat or a failed child, which may pass.
+static int out_of_time(int rc, double deadline) {
+  return rc != -2 && stage_thermal() < 2 &&
+         (rc == PROBE_TIMEOUT || probe_now() >= deadline) ? 1 : -1;
+}
+
 static int candidate_exercised(qd_candidate c, qd_candidate base,
                                const probe_sample *r, uint32_t count) {
   uint32_t shared_chunk = c.chunk < base.chunk ? c.chunk : base.chunk;
@@ -442,8 +449,9 @@ int qd_probe_candidates(qd_arch arch, const char *directory, const char *library
                          .verifier = arch == QD_ARCH_QWEN4 ? QD_VERIFY_ROWS_ONLY : QD_VERIFY_FAMILY };
   for (int round = 0; round < 2; ++round) {
     probe_sample reference;
-    if (measure(helper, model, e, plain, 0, ids, prompt, vocab, limit, deadline, &reference))
-      return -1;
+    int failed = measure(helper, model, e, plain, 0, ids, prompt, vocab, limit, deadline, &reference);
+    if (failed)
+      return out_of_time(failed, deadline);
     for (size_t i = 0; i < count; ++i) {
       size_t k = round ? count - 1 - i : i;
       if (narrow) {
@@ -465,7 +473,7 @@ int qd_probe_candidates(qd_arch arch, const char *directory, const char *library
         if (!k && rc == PROBE_TIMEOUT)
           rescue = 1;
         if (!narrow || rc == -2 || stage_thermal() >= 2)
-          return -1;
+          return out_of_time(rc, deadline);
         continue;
       }
       results[k].first_s[round] = sample.first;
@@ -487,7 +495,7 @@ int qd_probe_candidates(qd_arch arch, const char *directory, const char *library
     }
   }
   if (stage_thermal() >= 2 || (!narrow && probe_now() >= deadline))
-    return -1;
+    return out_of_time(0, deadline);
   for (size_t k = 1; k < count; ++k)
     if (!candidates[k].copy_gram && base.copy_gram && !base_copied)
       results[k].exercised = 0;
@@ -536,10 +544,7 @@ int qd_probe_candidates(qd_arch arch, const char *directory, const char *library
   return 0;
 
 unfinished:
-  // Heat or a failed child may pass. Running out of time would repeat.
-  if (stage_thermal() < 2 && (status == PROBE_TIMEOUT || probe_now() >= deadline))
-    return keep_chunk(arch, candidates, count, results);
-  return -1;
+  return out_of_time(status, deadline) < 0 ? -1 : keep_chunk(arch, candidates, count, results);
 }
 
 int qd_probe_narrow(const char *directory, const char *library, const qd_engine_options *e,
@@ -570,7 +575,5 @@ int qd_probe_narrow(const char *directory, const char *library, const qd_engine_
     narrow[n] = s[0].first;
     wide[n] = s[1].first;
   }
-  if (!rc)
-    return 0;
-  return stage_thermal() < 2 && (rc == PROBE_TIMEOUT || probe_now() >= deadline) ? 1 : -1;
+  return rc ? out_of_time(rc, deadline) : 0;
 }

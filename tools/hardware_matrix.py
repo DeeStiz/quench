@@ -108,9 +108,10 @@ def generate():
             "covers ten groups. Schema 2 times layout and adds four attention and expert groups. "
             "The 0.3.3 reports, from the same [32-core M1 Max](https://github.com/DeeStiz/quench/issues/51#issuecomment-8033104159) "
             "and from a [24-core one](https://github.com/DeeStiz/quench/issues/51#issuecomment-8034105494), "
-            "cover all 14, and select the matrix kernels in each. So does the "
-            "[0.3.4 report](https://github.com/DeeStiz/quench/issues/51#issuecomment-8040868788) from the 32-core Mac. "
-            "Its first run chose the scalar kernel for `attention_bf16_value`, "
+            "cover all 14, and select the matrix kernels in each. So do the "
+            "0.3.4 reports from the [32-core](https://github.com/DeeStiz/quench/issues/51#issuecomment-8040868788) "
+            "and the [24-core](https://github.com/DeeStiz/quench/issues/51#issuecomment-8041412159) Mac. "
+            "The 32-core Mac's first run chose the scalar kernel for `attention_bf16_value`, "
             "and the repeat listed here chose the matrix one."]
     return {"src/tile_profiles.h": "\n".join(header) + "\n",
             "docs/hardware-matrix.md": "\n".join(doc) + "\n"}
