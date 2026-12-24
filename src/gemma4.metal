@@ -360,6 +360,82 @@ kernel void gemma_local_merge(device const float *parts, device B *out, PARAMS,
   out[ulong(head) * 256u + tid + 128u] = B(acc.y / total);
 }
 
+#ifdef QD_MMA_TILES
+#include "attention_blocks.h"
+// Keys or values of one head, D channels each. Rows are token-major, so those
+// of the other heads lie between them.
+template <uint D> struct CacheTokens {
+  enum { DIM = D };
+  device const B *base;
+  vec<B, 8> load(uint offset, uint channel) const {
+    return *(device const vec<B, 8> *)(base + (offset + channel));
+  }
+};
+
+// Eight query rows of one head, from row0. Local rows (WINDOW > 0) see the last
+// WINDOW keys of a ring, and rows of an image also those after them, to ends[].
+template <uint D, uint WINDOW> struct PromptRows {
+  enum { PICKED = true }; // The offsets take a product and a wrap each.
+  device const uint *ends;
+  uint past, count, row0, heads, head;
+  uint stride, slots, lap, limit; // lap: the key in slot 0 before a wrap
+  uint query(uint r) const { return (min(row0 + r, count - 1) * heads + head) * D; }
+  uint key(uint i) const {
+    uint slot = min(i, limit - 1) - lap;
+    return (WINDOW && slot >= slots ? slot - slots : slot) * stride;
+  }
+  uint2 visible(uint r) const {
+    if (row0 + r >= count)
+      return 0;
+    uint end = past + row0 + r + 1;
+    return WINDOW ? uint2(max(end, WINDOW) - WINDOW, max(end, ends[row0 + r])) : uint2(0, end);
+  }
+  uint block_end(uint) const { return limit; }
+};
+
+// Take 8 of the 16 rows at a time. The sums of 16 would spill registers.
+template <uint D, uint WINDOW>
+inline void gemma_prefill(device const B *q, device const B *k,
+                          device const B *v, device B *out,
+                          device const uint *ends, constant uint *p, uint3 g,
+                          uint lane, uint sg, threadgroup Window<1, 4, 4> &window) {
+  uint past = p[0], count = p[1], slots = p[2];
+  uint n_heads = p[3] ? p[3] : 16u;
+  uint heads = p[4] ? p[4] : (D == 256 ? 8u : 1u);
+  uint kv = g.x / (n_heads / heads) * D;
+  uint2 at = block_coord(lane);
+  for (uint row0 = g.y * 16; row0 < min(count, g.y * 16 + 16); row0 += 8) {
+    PromptRows<D, WINDOW> rows = {ends, past, count, row0, n_heads, g.x, D * heads, slots, 0, 0};
+    uint first = rows.visible(0).x;
+    // The ring has room for all the keys of a step, so they wrap once at most.
+    if (WINDOW)
+      rows.lap = first - first % slots;
+    rows.limit = simd_max(rows.visible(at.y).y);
+    Attention<1, 4> sums;
+    attend(q, CacheTokens<D>{k + kv}, CacheTokens<D>{v + kv}, rows, first, rows.limit, 1.f, at,
+           sg, window, sums);
+    uint row = row0 + at.y;
+    if (row >= count)
+      continue;
+    float inverse = 1.f / sums.denom[0];
+    uint to = (row * n_heads + g.x) * D + sg * 128 + at.x * 4;
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 32; ++i)
+      out[to + i / 8 * 32 + i % 8] =
+          B(sums.out[0][i / 8][i % 4].thread_elements()[i % 8 / 4] * inverse);
+  }
+}
+
+#define GEMMA_PREFILL(NAME, D, WINDOW)                                         \
+  kernel void NAME(device const B *q, device const B *k, device const B *v,    \
+                   device B *out, device const uint *ends, PARAMS,             \
+                   uint3 g [[threadgroup_position_in_grid]],                   \
+                   uint lane [[thread_index_in_simdgroup]],                    \
+                   uint sg [[simdgroup_index_in_threadgroup]]) {               \
+    threadgroup Window<1, 4, 4> window;                                        \
+    gemma_prefill<D, WINDOW>(q, k, v, out, ends, p, g, lane, sg, window);      \
+  }
+#else
 // One group computes 16 queries against 32 keys per step. Each SIMD
 // group keeps 128 channels of Q and the result in registers. Exchange
 // partial QK scores so all channels use the same softmax (dense_attention).
@@ -484,6 +560,7 @@ inline void gemma_prefill(device const B *q, device const B *k,
     threadgroup F8 exchange[D / 128 * 64];                                   \
     gemma_prefill<D, WINDOW>(q, k, v, out, ends, p, g, lane, sg, exchange);   \
   }
+#endif
 GEMMA_PREFILL(gemma_local_prefill, 256, 1024)
 GEMMA_PREFILL(gemma_local_prefill_w512, 256, 512)
 GEMMA_PREFILL(gemma_global_prefill, 512, 0)

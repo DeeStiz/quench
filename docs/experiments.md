@@ -279,6 +279,58 @@ Whole prompts on the same Mac, all groups forced to matrix kernels, one run each
 - The whole prompt gains less than the kernels because the projections take most of the time on this Mac. Attention was a larger share on the M1 Max.
 - **Long replies are right.** With the assistant and 5-row drafts, 256-token replies to a question about the 16,120-token prompt gave the correct answer on both designs and on native kernels. They first differ from native at the 42nd token, "many rows" for "most rows". After the first 8,192 tokens, cut off in the middle of a sentence, A continues with a comma where B and the old kernels give a period. The 48 reply tokens of Qwen3 and LFM3 match native.
 
+### 8x8 blocks for the prompt attention of Gemma 4, Qwen3.5 and GLM
+
+**Kept: the prompt attention of Gemma 4 and Qwen3.5 multiplies 8×8 blocks directly in the matrix library**, with the routine that Qwen4 uses (`src/attention_blocks.h`), now for 256 or 512 channels a head and sliding windows. GLM-4.7-Flash runs the Qwen3.5 kernel in steps of 192 rows or more. It has not run on an M1 to M4. The native and scalar libraries are byte for byte the same, and so is the machine code of the Qwen4 and Muse Glimmer kernels in the matrix library, for M1 to M5.
+
+Two designs were compared. Neither spills when compiled for M1 to M5, where the old kernels spilled 1,056 to 2,992 bytes per thread on an M1:
+
+- **A (kept):** the SIMD groups first divide the rows and keys and leave the weights in threadgroup memory. Then they divide the output channels. It takes 96 to 104 registers on an M1.
+- **B:** every SIMD group keeps 128 channels of its rows, as the old kernels do, and the groups add up partial scores once per 64 keys (`src/head_blocks.h`). It takes 92.
+
+Microseconds per dispatch on the M5 Max (macOS 27.3, server stopped), median of 16 to 40 alternating rounds:
+
+| Kernel | Heads / KV heads | Cached + new rows | Before | A (kept) | B |
+| --- | --- | --- | --- | --- | --- |
+| `gemma_local_prefill` | 16 / 8 | 0 + 128 | 269 | 50 | 33 |
+| `gemma_local_prefill` | 16 / 8 | 6,144 + 2,048 | 32,440 | 2,681 | 2,562 |
+| `gemma_local_prefill_w512` | 8 / 2 | 6,144 + 2,048 | 8,464 | 753 | 684 |
+| `gemma_global_prefill` | 16 / 1 | 6,144 + 2,048 | 428,452 | 44,152 | 42,318 |
+| `gemma_global_prefill` | 16 / 1 | 14,336 + 2,048 | 920,301 | 96,768 | 90,624 |
+| `q35_attention_prefill` | 24 / 4 | 0 + 128 | 378 | 50 | 48 |
+| `q35_attention_prefill` | 24 / 4 | 6,144 + 2,048 | 315,008 | 33,935 | 30,618 |
+| `q35_attention_prefill` | 24 / 4 | 14,336 + 2,048 | 681,150 | 72,488 | 67,553 |
+
+- **B is dropped, though it is 4 to 10% faster here on long prompts** and a third faster on 128 rows of a sliding layer. For Qwen3.5 it reads about 1.5 times as many bytes and shuffles 2.6 times as often as A, by operation count, which should weigh more on an M1. It also changes the code of the released Muse Glimmer kernels. If an M1 report shows long Gemma prompts limited by something other than memory, try it again (local branch `perf/gq-b`).
+- 16 rows of Gemma at once spilled when compiled for an M3 in every version tried, so both designs read the keys and values once per 8 rows.
+- `tests/matrix_attention_test.py` now covers these kernels, with the head layouts of every Gemma 4 size, image spans, ring wraps and GLM's split heads. The BF16 output of all three versions has the error of rounding alone.
+
+Whole prompts on the same Mac, all groups forced to matrix kernels, one run each. Seconds to the first token:
+
+| Model | Prompt | Before | A (kept) | B | Native |
+| --- | --- | --- | --- | --- | --- |
+| `gemma-4-12B-it-4bit` | 2,048 | 4.74 | 3.89 | 3.97 | 1.23 |
+| `gemma-4-12B-it-4bit` | 8,192 | 26.7 | 17.0 | 16.8 | 5.51 |
+| `gemma-4-e2b-it-4bit` | 3,000 | 1.68 | 0.95 | 0.95 | 0.27 |
+| `GLM-4.7-Flash-4bit` | 3,000 | 6.43 | 3.07 | 2.88 | 0.67 |
+| `Qwen3.5-4B-4bit`, `QUENCH_QWEN35_PREFILL=matrix` | 2,048 | 1.60 | 1.33 | 1.33 | 0.54 |
+
+- 40-token replies differ in wording between all four, native included. The 12B names the right design with the right reason on every one. The E2B gets the question wrong on all of them.
+- Qwen3.5's accuracy test (`tests/qwen35_prefill_accuracy.py`) passes on the matrix library with A. None of the 256 forced steps changed its choice.
+
+**Not changed: Qwen3.5 still reads prompts with its row kernels below family 10.** The matrix route with the new attention against the row kernels, on the same forced M5, in seconds to the first token of `Qwen3.5-4B-4bit`:
+
+| Prompt | Rows | Matrix | Rows / matrix |
+| --- | --- | --- | --- |
+| 16 | 0.031 | 0.028 | 1.09 |
+| 32 | 0.043 | 0.041 | 1.07 |
+| 64 | 0.075 | 0.070 | 1.06 |
+| 512 | 0.482 | 0.326 | 1.48 |
+| 2,048 | 1.990 | 1.331 | 1.49 |
+
+- The mark set before the run was 1.5 times at 64, 512 and 2,048 tokens. All three miss it, the longer two narrowly. The margin is there because matrix kernels lost 1.2 to 1.35 times more than four-row steps between this M5 and an M1 Max, on Qwen4. Each length has one run per route, because a mistake in the script skipped the repeats.
+- A rule that takes the matrix route when the device has chosen the matrix library was written and worked in this run. It is on the local branch `perf/gq-route`. An M1 report of both routes ([step 4](testing-other-macs.md#run-the-test)) can decide it.
+
 ### Short prompts on matrix kernels
 
 **Kept: a measured length below which Qwen4 reads four rows at a time, and at most five rows for Muse Glimmer's drafts, the pending token included.** Both apply only on fallback kernels.
@@ -870,7 +922,7 @@ Nobody has run Quench on these chips yet. These results are from the 48 GiB M5 M
 | Name the oldest macOS when linking the shaders | Every library built so far, 0.1.1 included, was marked as needing macOS 27.3, because the link named no version. Marked for 26.2, it gave the same IDs on Qwen3.5 4B and Inkling-2 at 512 and 8,192 tokens. | Fixed. `make shader-version-test` checks the finished library. |
 | Compile the kernels for M1 to M4 on this Mac | Apple's offline compiler, `metal-tt`, translates all 511 kernels without tensor operations for M1, M2, M3, M4 and M5 Max. It refuses the other 93 for every GPU. | `make older-gpu-test`. |
 | Look for thread groups that an M1 cannot run | 29 kernels are dispatched with 512 or 1,024 threads. By the registers in the compiled code, an M1 or M2 allows at least that many for each. | They fit, so no narrower versions. |
-| Qwen3.5 prompts without matrix units | On Qwen3.5 4B the row kernels took 4.3 to 4.5 times as long to the first token at 512, 2,048 and 8,192 tokens, with the same IDs. | Still the default below family 10, until someone measures both on such a chip. |
+| Qwen3.5 prompts without matrix units | On Qwen3.5 4B the row kernels took 4.3 to 4.5 times as long to the first token at 512, 2,048 and 8,192 tokens, with the same IDs. That was against an M5's own matrix kernels. Against the 8×8 blocks for older GPUs they took [1.06 to 1.5 times as long](#8x8-blocks-for-the-prompt-attention-of-gemma-4-qwen35-and-glm). | Still the default below family 10, until someone measures both on such a chip. |
 | Run every model with the defaults of an M3 or M4 (`QUENCH_GPU_FAMILY=9`) | Of 16 models at 512 and 2,048 tokens, 15 copied the expected text and NemoChonk went wrong at the same tokens as on family 10. The stage, fusion, shortlist and verification tests passed too. | No fix needed. |
 | Tune on families 7 to 9 | It had been refused there. Allowed, it finishes as family 7 and as family 9, and the tuning test passes. The three runs differed only in the first two thread-group choices, on one GPU, so that is noise. | `quench tune` runs on every accepted GPU. |
 | Read prompts a few rows at a time, to avoid tensor operations | At 2,048 tokens it took 6 times as long on Gemma 4 12B, 7 to 11 on Inkling-2, Nemotron-H and LFM3, 16 on Muse Glimmer and 24 on Qwen4. | Not a default. The [estimates](hardware.md#kernels-with-tensor-operations) put tensor operations ahead on every chip. |

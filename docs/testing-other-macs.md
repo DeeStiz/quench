@@ -44,7 +44,7 @@ quench bench Qwen3.5-4B-4bit
 
 This takes about two minutes. A slower Mac skips the longest prompts in that time; `--minutes 10` includes them.
 
-**4. With a Qwen3.5 model, measure it once more** with the GPU code made for the M5:
+**4. With a Qwen3.5 model, measure it once more** with the GPU code that reads many tokens at once. It is faster since 0.3.6:
 
 ```sh
 QUENCH_QWEN35_PREFILL=matrix quench bench Qwen3.5-4B-4bit
