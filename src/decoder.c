@@ -447,7 +447,7 @@ static int pause_turn(decoder *e, const job *j, uint32_t n, double gpu_s) {
   }
   ts->copy_misses = e->copier.misses;
   ts->copy_pause = e->copier.pause;
-  ts->reuse = (uint32_t)q->reuse;
+  ts->reuse = (uint32_t)e->reusing;
   memcpy(ts->stats_mtp, j->r->mtp, sizeof ts->stats_mtp);
   memcpy(ts->stats_copy, j->r->copy, sizeof ts->stats_copy);
   ts->first_id_s = j->r->first_id_s;
