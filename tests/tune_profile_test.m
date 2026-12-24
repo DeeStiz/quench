@@ -186,6 +186,13 @@ int main(void) {
     assert(readWinner(planRecord(@"key", results, 2), @"key", &engine, plans, 2) == 0);
     results[1].total_s[0] = NAN;
     assert(!planRecord(@"key", results, 2));
+    NSDictionary *late = @{@"key" : @"key", @"tries" : @2};
+    assert(searchTries(late, @"key") == SEARCH_TRIES && !searchTries(late, @"stale"));
+    assert(!searchTries(nil, @"key") && !searchTries(@{@"key" : @"key", @"tries" : @"2"}, @"key"));
+    assert(readWinner(late, @"key", &engine, plans, 2) == -1);
+    double late_s = probe_now() - 1, early_s = probe_now() + 60;
+    assert(out_of_time(PROBE_TIMEOUT, early_s) == 1 && out_of_time(-1, late_s) == 1);
+    assert(out_of_time(-1, early_s) == -1 && out_of_time(-2, late_s) == -1);
     puts("Profile isolation and invalid candidate checks passed");
   }
 }

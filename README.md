@@ -160,7 +160,7 @@ The programs are in `build/`, so type `build/quench` where the steps above say `
 | Mac | Metal 4 engine status | Notes |
 | --- | --- | --- |
 | **M5** | Supported | Verified and measured on a 48 GiB M5 Max with macOS 27. |
-| **M1** | Unverified | On an M1 Max with macOS 27, 0.3.0 gave [wrong output](https://github.com/DeeStiz/quench/issues/51#issuecomment-8015445618). 0.3.4 gives the right output at every prompt chunk tested: 4, 5, 9, 512 and 2,048. With [32 GPU cores](https://github.com/DeeStiz/quench/issues/51#issuecomment-8040868788) Qwen4 35B reads 512 tokens in 1.2 s and 2,048 in 5.4 s, and replies come at 58–61 tokens/s without drafts. On 0.3.3 those prompts took 10 s and 24 s. The [24-core](https://github.com/DeeStiz/quench/issues/51#issuecomment-8034105494) M1 Max has only been timed on 0.3.3. Nobody has reported on another M1 chip. |
+| **M1** | Unverified | On an M1 Max with macOS 27, 0.3.0 gave [wrong output](https://github.com/DeeStiz/quench/issues/51#issuecomment-8015445618). 0.3.4 gives the right output at every prompt chunk tested: 4, 5, 9, 512 and 2,048. With [32 GPU cores](https://github.com/DeeStiz/quench/issues/51#issuecomment-8040868788) Qwen4 35B reads 512 tokens in 1.2 s and 2,048 in 5.4 s, and replies come at 58–61 tokens/s without drafts. On 0.3.3 those prompts took 10 s and 24 s. With [24 cores](https://github.com/DeeStiz/quench/issues/51#issuecomment-8041412159) it is 1.4 s, 7.2 s and 50–51 tokens/s. Nobody has reported on another M1 chip. |
 | **M2 – M4** | Expected to work, unverified | Apple documents all required Metal features from M1; untested here. |
 | **M6+** | Expected to work, unverified | Accepted on capability checks; untested here. |
 | **Intel** | Not supported | Requires Apple Silicon GPU with Metal 4. |

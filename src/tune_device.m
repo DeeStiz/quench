@@ -443,6 +443,14 @@ static int readWinner(NSDictionary *profile, NSString *key, const qd_engine_opti
   return qd_best_candidate(r, count);
 }
 
+// Starts at which this search has already run out of time. Loading alone can
+// take longer than its limit, but a second start may find the files cached.
+enum { SEARCH_TRIES = 2 };
+static int searchTries(NSDictionary *profile, NSString *key) {
+  NSNumber *tries = profile[@"tries"];
+  return [profile[@"key"] isEqual:key] && integer(tries, 1, SEARCH_TRIES) ? tries.intValue : 0;
+}
+
 // Whether models can be timed with this library and these engine options.
 static BOOL canCalibrate(const char *dir, const char *library, const qd_engine_options *e,
                          qd_hardware *hw) {
@@ -583,19 +591,23 @@ void tune_optimize(qd_arch arch, tune_options options, const char *dir, const ch
       return;
     NSString *path = [directory() stringByAppendingPathComponent:
                                    [key stringByAppendingString:@".plans.json"]];
-    int winner = readWinner(readProfile(path), key, &effective, plans, count);
+    NSDictionary *saved = readProfile(path);
+    int winner = readWinner(saved, key, &effective, plans, count), tries = searchTries(saved, key);
     BOOL cached = winner >= 0;
     // Only a server opening a model starts probes. Generator invocations
     // can reuse the result and never pay for an automatic model search.
     // Model switches share a single server owner. Even a timeout or
     // unwritable cache must not repeat a search on every reopen.
     static NSMutableSet<NSString *> *attempted;
-    if (!cached && options.server && ![attempted containsObject:key]) {
+    if (!cached && tries < SEARCH_TRIES && options.server && ![attempted containsObject:key]) {
       if (!attempted)
         attempted = [NSMutableSet set];
       [attempted addObject:key];
       qd_probe_result results[QD_MAX_CANDIDATES] = {0};
-      if (!qd_probe_candidates(arch, dir, library, &effective, plans, count, results) &&
+      int rc = qd_probe_candidates(arch, dir, library, &effective, plans, count, results);
+      if (rc > 0)
+        writeProfile(path, @{@"key" : key, @"tries" : @(tries + 1)});
+      if (!rc &&
           [key isEqual:planKey(arch, dir, library, &effective, plans, count)]) {
         NSDictionary *record = planRecord(key, results, count);
         winner = readWinner(record, key, &effective, plans, count);

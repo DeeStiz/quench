@@ -619,8 +619,9 @@ static int select_tiles(const char *path, int diagnostic) {
     return diagnostic ? 1 : -1;
   }
   unsigned bytes[] = {mask, ~mask};
-  if (record)
-    [[NSData dataWithBytes:bytes length:sizeof bytes] writeToFile:record atomically:YES];
+  if (![[NSData dataWithBytes:bytes length:sizeof bytes] writeToFile:record ?: @"" atomically:YES])
+    fprintf(stderr, "quench: cannot save the kernel choice in ~/.quench/tuning, so every start "
+                    "checks the kernels again and takes longer\n");
   return diagnostic == 1 && (native != QD_ALL_TILES || portable != QD_ALL_TILES || matrix != QD_ALL_TILES);
 }
 

@@ -2,6 +2,11 @@
 
 Changes in each release, newest first. The archives and their checksums are on the [releases page](https://github.com/DeeStiz/quench/releases).
 
+## 0.3.5
+
+- **Faster server starts on Macs that load a model slowly.** A comparison of settings that ran out of time was repeated at every start. The server now tries it at two starts at most, then keeps its settings until the next update.
+- **A message when tuning can't be saved.** If `~/.quench/tuning` can't be written, for example in a sandbox, a Mac on fallback kernels checks them again each time a model opens. `quench diagnose`, `quench qualify` and the server now say so. In `diagnose` that work could use up the time of several chunks.
+
 ## 0.3.4
 
 - **Faster prompts on Macs without the M5's matrix units.** The kernels that read prompts there imitated the M5's matrix unit, which took far more work than the products themselves. They now multiply 8×8 blocks directly, in Qwen4 and Muse Glimmer and in the parts other models share with Qwen4. On an M5 made to use an M1's kernels, a 512-token Qwen4 prompt went from 1.16 s to 0.23 s, a 4,096-token one from 7.2 s to 2.0 s, and a 256-token Glimmer prompt from 7.7 s to 1.1 s. No M1 to M4 has timed it yet. Nothing changes on an M5's own kernels.

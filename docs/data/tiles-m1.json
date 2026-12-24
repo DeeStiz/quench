@@ -546,5 +546,151 @@
       "mma": 67.25
     },
     "version": "0.3.4"
+  },
+  {
+   "schema": 2,
+   "chip": 1,
+   "family": 7,
+   "os": [
+    27,
+    2
+   ],
+   "measured": true,
+   "thermal": 0,
+   "qualified": true,
+   "operations": {
+    "layout": {
+     "native_pass": false,
+     "portable_pass": true,
+     "native_us": 0.0,
+     "portable_us": 383.75,
+     "mma_pass": true,
+     "mma_us": 72.125,
+     "selected": "mma"
+    },
+    "affine_short_nax_fast_q4": {
+     "native_pass": false,
+     "portable_pass": true,
+     "native_us": 0.0,
+     "portable_us": 521.375,
+     "mma_pass": true,
+     "mma_us": 152.625,
+     "selected": "mma"
+    },
+    "affine_short_nax_fast_q8": {
+     "native_pass": false,
+     "portable_pass": true,
+     "native_us": 0.0,
+     "portable_us": 519.042,
+     "mma_pass": true,
+     "mma_us": 156.583,
+     "selected": "mma"
+    },
+    "affine_staged_q4": {
+     "native_pass": false,
+     "portable_pass": true,
+     "native_us": 0.0,
+     "portable_us": 6668.625,
+     "mma_pass": true,
+     "mma_us": 61.125,
+     "selected": "mma"
+    },
+    "affine_staged_q8": {
+     "native_pass": false,
+     "portable_pass": true,
+     "native_us": 0.0,
+     "portable_us": 9040.75,
+     "mma_pass": true,
+     "mma_us": 109.708,
+     "selected": "mma"
+    },
+    "attention_bf16_value": {
+     "native_pass": false,
+     "portable_pass": true,
+     "native_us": 0.0,
+     "portable_us": 120.5,
+     "mma_pass": true,
+     "mma_us": 61.208,
+     "selected": "mma"
+    },
+    "short_q4_1_4": {
+     "native_pass": false,
+     "portable_pass": true,
+     "native_us": 0.0,
+     "portable_us": 523.5,
+     "mma_pass": true,
+     "mma_us": 152.75,
+     "selected": "mma"
+    },
+    "short_q8_1_4": {
+     "native_pass": false,
+     "portable_pass": true,
+     "native_us": 0.0,
+     "portable_us": 514.75,
+     "mma_pass": true,
+     "mma_us": 60.792,
+     "selected": "mma"
+    },
+    "staged_q4_over32": {
+     "native_pass": false,
+     "portable_pass": true,
+     "native_us": 0.0,
+     "portable_us": 7600.833,
+     "mma_pass": true,
+     "mma_us": 68.75,
+     "selected": "mma"
+    },
+    "staged_q8_over32": {
+     "native_pass": false,
+     "portable_pass": true,
+     "native_us": 0.0,
+     "portable_us": 8822.125,
+     "mma_pass": true,
+     "mma_us": 72.0,
+     "selected": "mma"
+    },
+    "attention_dense_staged": {
+     "native_pass": false,
+     "portable_pass": true,
+     "native_us": 0.0,
+     "portable_us": 15922.958,
+     "mma_pass": true,
+     "mma_us": 3393.583,
+     "selected": "mma"
+    },
+    "attention_short_split": {
+     "native_pass": false,
+     "portable_pass": true,
+     "native_us": 0.0,
+     "portable_us": 15259.833,
+     "mma_pass": true,
+     "mma_us": 4647.042,
+     "selected": "mma"
+    },
+    "affine_staged_q4_glu": {
+     "native_pass": false,
+     "portable_pass": true,
+     "native_us": 0.0,
+     "portable_us": 15763.292,
+     "mma_pass": true,
+     "mma_us": 174.208,
+     "selected": "mma"
+    },
+    "affine_staged_q4_glu_dual32": {
+     "native_pass": false,
+     "portable_pass": true,
+     "native_us": 0.0,
+     "portable_us": 8409.0,
+     "mma_pass": true,
+     "mma_us": 117.5,
+     "selected": "mma"
+    }
+   },
+   "attention_127_keys_us": {
+    "native": 0.0,
+    "portable": 486.0,
+    "mma": 235.25
+   },
+   "version": "0.3.4"
   }
 ]
