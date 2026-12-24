@@ -669,6 +669,20 @@ int qa_to_openai_request(const json_t *in, json_t **openai_out, char *err,
           json_decref(out);
           return qa_fail(err, err_size, "tools[%zu] must be an object", i);
         }
+        // Claude Code offers the provider's web search in a request of its own.
+        // There is none here, so the model isn't shown it.
+        const json_t *kind = json_object_get(t, "type");
+        const char *type = json_string_value(kind);
+        if (type && !strncmp(type, "web_search", 10))
+          continue;
+        if (kind && !json_is_null(kind) && (!type || strcmp(type, "custom"))) {
+          qa_fail(err, err_size,
+                  "tools[%zu]: tools of type \"%.64s\" are not supported, only \"custom\"", i,
+                  type ? type : "");
+          json_decref(otools);
+          json_decref(out);
+          return -1;
+        }
         const char *name = json_string_value(json_object_get(t, "name"));
         if (!name || !*name) {
           json_decref(otools);
@@ -744,6 +758,34 @@ int qa_to_openai_request(const json_t *in, json_t **openai_out, char *err,
   return 0;
 }
 
+size_t qa_ignored_fields(const json_t *in, char *out, size_t size) {
+  static const char *const read[] = {
+      "model", "messages", "max_tokens", "system", "stream", "temperature", "top_p", "top_k",
+      "stop_sequences", "metadata", "thinking", "tools", "tool_choice", "output_config"};
+  size_t len = 0, count = 0;
+  const char *name;
+  json_t *value;
+  if (size)
+    out[0] = 0;
+  json_object_foreach((json_t *)in, name, value) {
+    size_t k = 0;
+    while (k < sizeof read / sizeof *read && strcmp(name, read[k]))
+      ++k;
+    if (k < sizeof read / sizeof *read || json_is_null(value))
+      continue;
+    // The names are the client's: print them as plain text, cut short.
+    char shown[65];
+    snprintf(shown, sizeof shown, "%s", name);
+    for (char *p = shown; *p; ++p)
+      if (*p < 0x21 || *p > 0x7e)
+        *p = '?';
+    if (len < size)
+      len += (size_t)snprintf(out + len, size - len, "%s%s", count ? ", " : "", shown);
+    ++count;
+  }
+  return count;
+}
+
 const char *qa_map_stop_reason(const char *finish_reason, int saw_tool_use,
                                int stopped_by_sequence) {
   if (saw_tool_use || (finish_reason && !strcmp(finish_reason, "tool_calls")))
@@ -767,11 +809,19 @@ static json_t *parse_tool_input(const char *arguments_json) {
   return json_object();
 }
 
+// Anthropic counts cached input apart from the rest, OpenAI within it.
+static json_t *usage_json(uint32_t prompt, uint32_t output, uint32_t cached) {
+  return json_pack("{s:I,s:I,s:I}", "input_tokens",
+                   (json_int_t)(prompt > cached ? prompt - cached : 0),
+                   "cache_read_input_tokens", (json_int_t)cached, "output_tokens",
+                   (json_int_t)output);
+}
+
 json_t *qa_build_response(const char *msg_id, const char *model,
                           const char *reasoning, size_t reasoning_len,
                           const char *content, size_t content_len,
                           const json_t *tool_calls, const char *stop_reason,
-                          const char *stop_sequence, uint32_t input_tokens,
+                          const char *stop_sequence, uint32_t prompt_tokens,
                           uint32_t output_tokens, uint32_t cached_tokens) {
   json_t *blocks = json_array();
   if (!blocks)
@@ -799,12 +849,7 @@ json_t *qa_build_response(const char *msg_id, const char *model,
                                       parse_tool_input(args)));
     }
   }
-  json_t *usage = json_pack("{s:I,s:I}", "input_tokens",
-                            (json_int_t)input_tokens, "output_tokens",
-                            (json_int_t)output_tokens);
-  if (cached_tokens)
-    json_object_set_new(usage, "cache_read_input_tokens",
-                        json_integer((json_int_t)cached_tokens));
+  json_t *usage = usage_json(prompt_tokens, output_tokens, cached_tokens);
   return json_pack("{s:s,s:s,s:s,s:s,s:o,s:s,s:s?,s:o}", "id",
                    msg_id ? msg_id : "msg_quench", "type", "message", "role",
                    "assistant", "model", model ? model : "", "content", blocks,
@@ -882,16 +927,11 @@ void qa_stream_init(qa_stream *st, qa_emit_fn emit, void *ctx) {
 }
 
 int qa_stream_start(qa_stream *st, const char *msg_id, const char *model,
-                    uint32_t input_tokens, uint32_t cached_tokens) {
+                    uint32_t prompt_tokens) {
   if (st->started)
     return 0;
   st->started = 1;
-  json_t *usage = json_pack("{s:I,s:I}", "input_tokens",
-                            (json_int_t)input_tokens, "output_tokens",
-                            (json_int_t)0);
-  if (cached_tokens)
-    json_object_set_new(usage, "cache_read_input_tokens",
-                        json_integer((json_int_t)cached_tokens));
+  json_t *usage = usage_json(prompt_tokens, 0, 0);
   return emit_event(st, "message_start",
                     json_pack("{s:s,s:{s:s,s:s,s:s,s:s,s:[],s:n,s:n,s:o}}",
                               "type", "message_start", "message", "id",
@@ -970,18 +1010,19 @@ int qa_stream_push_tool_use(qa_stream *st, const char *id, const char *name,
 }
 
 int qa_stream_finish(qa_stream *st, const char *stop_reason,
-                     const char *stop_sequence, uint32_t output_tokens) {
+                     const char *stop_sequence, uint32_t prompt_tokens,
+                     uint32_t output_tokens, uint32_t cached_tokens) {
   if (st->finished || st->failed)
     return st->failed ? -1 : 0;
   st->finished = 1;
   if (close_open_block(st))
     return -1;
   if (emit_event(st, "message_delta",
-                 json_pack("{s:s,s:{s:s,s:s?},s:{s:I}}", "type",
+                 json_pack("{s:s,s:{s:s,s:s?},s:o}", "type",
                            "message_delta", "delta", "stop_reason",
                            stop_reason ? stop_reason : "end_turn",
                            "stop_sequence", stop_sequence, "usage",
-                           "output_tokens", (json_int_t)output_tokens)))
+                           usage_json(prompt_tokens, output_tokens, cached_tokens))))
     return -1;
   return emit_event(st, "message_stop",
                     json_pack("{s:s}", "type", "message_stop"));

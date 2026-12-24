@@ -127,6 +127,10 @@ typedef struct {
   pthread_mutex_t meta_lock, decision_lock;
   decision *classifier;
   qe_lane embeddings;
+  // The tokenizer of /v1/messages/count_tokens (count_lock).
+  pthread_mutex_t count_lock;
+  qt_tokenizer *counter;
+  uint64_t counter_stamp;
   uint32_t active;
   char active_draft[64];
   char active_prefill[8]; // "int8" or "bf16"; empty without an engine

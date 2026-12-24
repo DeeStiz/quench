@@ -957,21 +957,24 @@ int find_media_slot(const media_slot *slots, uint32_t count,
   return -1;
 }
 
-static void chat_locked(server *s, connection *c, json_t *body,
-                        const char *requested, uint32_t target, int overlapped,
-                        double queued_s, const sq_wait *wait_ctx,
-                        uint64_t ticket, int *still_holds_lane) {
+// A chat request as the prompt of one model, and what it asks of the reply.
+typedef struct {
+  qc_options options;
+  json_t *tools; // those the model is shown, borrowed from the request
+  const char *step;
+  uint32_t limit; // reasoning tokens, or 0
+  int report_budget;
+  qt_ids ids;
+} rendered;
+
+// Renders body for model m with its tokenizer. 0, or -1 once answered.
+static int render_request(const server *s, connection *c, const model_slot *m,
+                          const qt_tokenizer *t, json_t *body, rendered *p) {
   json_t *messages = json_object_get(body, "messages");
   char error[512];
-  int switched = switch_model(s, target, error, sizeof error);
-  if (switched) {
-    respond_error(c, switched == -2 ? 503 : 500, "server_error",
-                  switched == -2 ? "insufficient_memory" : NULL, error);
-    return;
-  }
-  if ((c->anthropic || c->responses) && qc_place_system(s->tokenizer, messages)) {
+  if ((c->anthropic || c->responses) && qc_place_system(t, messages)) {
     respond_error(c, 500, "server_error", NULL, "out of memory");
-    return;
+    return -1;
   }
   json_t *tools = json_object_get(body, "tools");
   const char *choice = json_string_value(json_object_get(body, "tool_choice"));
@@ -986,25 +989,28 @@ static void chat_locked(server *s, connection *c, json_t *body,
     effort_v = json_object_get(body, "reasoning_effort");
   json_t *preserve = json_object_get(kwargs, "preserve_thinking");
   const qd_provider_policy *pol =
-      qd_provider_policy_for_arch(s->cfg->models[s->active].arch);
+      qd_provider_policy_for_arch(m->arch);
   json_t *truncate = pol->accepts_truncate_thinking
                          ? json_object_get(kwargs, "truncate_history_thinking")
                          : NULL;
   int default_preserve = pol->preserves_thinking_by_default ||
-                         (qt_quirks(s->tokenizer) &
+                         (qt_quirks(t) &
                           (QD_TOK_QWEN38_TEMPLATE | QD_TOK_CASCADE3_TEMPLATE)) != 0;
   qc_options o = {.generation_prompt = 1,
                   .preserve_thinking = json_is_boolean(truncate)
                       ? json_is_false(truncate)
                       : (json_is_boolean(preserve) ? json_is_true(preserve)
                                                    : default_preserve)};
-  if (qc_effort_for(s->tokenizer,
+  if (qc_effort_for(t,
                     json_is_boolean(thinking) ? json_is_true(thinking) : -1,
                     json_string_value(effort_v), &o.effort, error, sizeof error)) {
     respond_error(c, 400, "invalid_request_error", NULL, error);
-    return;
+    return -1;
   }
-  json_t *budget = json_object_get(body, "reasoning_budget");
+  // Anthropic clients send a thinking budget without knowing the model.
+  json_t *budget = c->anthropic && !pol->supports_reasoning_budget
+                       ? NULL
+                       : json_object_get(body, "reasoning_budget");
   int adaptive = s->cfg->adaptive_reasoning && pol->supports_reasoning_budget;
   int steps = s->cfg->step_reasoning && pol->supports_reasoning_budget;
   const char *step = NULL;
@@ -1019,7 +1025,7 @@ static void chat_locked(server *s, connection *c, json_t *body,
           json_integer_value(budget) < 1 || json_integer_value(budget) > QD_BASE_POSITIONS))) {
       respond_error(c, 400, "invalid_request_error", NULL,
                     "reasoning_budget requires a model family that supports it (Qwen4) and steps, auto, unlimited or 1-131200");
-      return;
+      return -1;
     }
     if (json_is_integer(budget) && o.effort != QC_EFFORT_OFF)
       limit_reasoning = (uint32_t)json_integer_value(budget);
@@ -1034,12 +1040,12 @@ static void chat_locked(server *s, connection *c, json_t *body,
   json_t *compact = json_object_get(body, "quench_compact_tools");
   if (compact && !json_is_boolean(compact)) {
     respond_error(c, 400, "invalid_request_error", NULL, "quench_compact_tools must be boolean");
-    return;
+    return -1;
   }
   if (pol->supports_compact_tools && (compact ? json_is_true(compact) : s->cfg->compact_tools)
-      && qc_compact_tools(tools, qt_format(s->tokenizer))) {
+      && qc_compact_tools(tools, qt_format(t))) {
     respond_error(c, 500, "server_error", NULL, "cannot shorten tool descriptions");
-    return;
+    return -1;
   }
   // The pinned oMLX API fills absent top-level parameter descriptions
   // before invoking the Qwen4 template. Preserve the checkpoint default
@@ -1057,17 +1063,41 @@ static void chat_locked(server *s, connection *c, json_t *body,
         if (json_is_object(prop) && !json_object_get(prop, "description") &&
             json_object_set_new(prop, "description", json_string(""))) {
           respond_error(c, 500, "server_error", NULL, "cannot normalize tool parameters");
-          return;
+          return -1;
         }
       }
     }
   }
-  qt_ids ids = {0};
-  if (qc_render(s->tokenizer, messages, tools, &o, &ids, NULL, error, sizeof error)) {
+  *p = (rendered){.options = o, .tools = tools, .step = step, .limit = limit_reasoning,
+                  .report_budget = adaptive || steps || budget};
+  if (qc_render(t, messages, tools, &o, &p->ids, NULL, error, sizeof error)) {
     respond_error(c, 400, "invalid_request_error", NULL, error);
-    qt_ids_free(&ids);
+    qt_ids_free(&p->ids);
+    return -1;
+  }
+  return 0;
+}
+
+static void chat_locked(server *s, connection *c, json_t *body,
+                        const char *requested, uint32_t target, int overlapped,
+                        double queued_s, const sq_wait *wait_ctx,
+                        uint64_t ticket, int *still_holds_lane) {
+  json_t *messages = json_object_get(body, "messages");
+  char error[512];
+  int switched = switch_model(s, target, error, sizeof error);
+  if (switched) {
+    respond_error(c, switched == -2 ? 503 : 500, "server_error",
+                  switched == -2 ? "insufficient_memory" : NULL, error);
     return;
   }
+  rendered prompt;
+  if (render_request(s, c, &s->cfg->models[s->active], s->tokenizer, body, &prompt))
+    return;
+  const qd_provider_policy *pol =
+      qd_provider_policy_for_arch(s->cfg->models[s->active].arch);
+  const qc_options o = prompt.options;
+  json_t *tools = prompt.tools;
+  qt_ids ids = prompt.ids;
   qc_guard *guard = NULL;
   if (qc_form_guard(body, tools, s->tokenizer, o.effort != QC_EFFORT_OFF, &s->vocab, &guard,
                     error, sizeof error)) {
@@ -1156,10 +1186,10 @@ static void chat_locked(server *s, connection *c, json_t *body,
   }
   int need_loop = thinks || pol->loop_guard_always;
   qc_loop *loop = need_loop ? calloc(1, sizeof *loop) : NULL;
-  if (loop && (step || pol->loop_detect_cycles))
+  if (loop && (prompt.step || pol->loop_detect_cycles))
     loop->detect_cycles = 1;
-  reply x = {.c = c, .budget = limit_reasoning, .step = step,
-             .report_budget = adaptive || steps || budget,
+  reply x = {.c = c, .budget = prompt.limit, .step = prompt.step,
+             .report_budget = prompt.report_budget,
              .stream = json_is_true(json_object_get(body, "stream")),
              .anthropic = c->anthropic,
              .created = (long)time(NULL), .calls = json_array(), .loop = loop, .guard = guard,
@@ -1188,7 +1218,7 @@ static void chat_locked(server *s, connection *c, json_t *body,
     open_stream(c);
     if (x.anthropic) {
       qa_stream_init(&x.qa, qa_emit_conn, c);
-      qa_stream_start(&x.qa, x.id, x.model, count, 0);
+      qa_stream_start(&x.qa, x.id, x.model, count);
     } else if (c->responses) {
       qr_start(&x.qr, c->responses, x.id, x.model, x.created, qa_emit_conn, c);
     } else {
@@ -1326,7 +1356,7 @@ static void chat_locked(server *s, connection *c, json_t *body,
       reopen(s);
   } else if (x.stream && x.anthropic) {
     const char *sr = qa_map_stop_reason(finish, x.call_count > 0, sequence != NULL);
-    qa_stream_finish(&x.qa, sr, sequence, completion);
+    qa_stream_finish(&x.qa, sr, sequence, count, completion, result.reused);
   } else if (c->responses) {
     if (!x.stream) {
       qr_start(&x.qr, c->responses, x.id, x.model, x.created, NULL, NULL);
@@ -1505,26 +1535,37 @@ static int queue_enter(server *s, connection *c, const request *r, const char *u
   return -1;
 }
 
-static void chat_with_body(server *s, connection *c, request *r, json_t *body) {
+// Finds the registered (*index) or discovered (*entry) model that body names.
+// Both stay unset when it names none and the active one answers. 0, or -1 once
+// answered.
+static int pick_model(server *s, connection *c, const json_t *body, int *index,
+                      int *discovered, qs_entry *entry) {
   const char *requested = json_string_value(json_object_get(body, "model"));
   if (s->embeddings.engine && requested && !strcmp(requested, s->cfg->embedding_model.name)) {
     respond_error(c, 400, "invalid_request_error", "not_chat", "use /v1/embeddings for embeddings");
-    json_decref(body);
-    return;
+    return -1;
   }
   if (!s->cfg->model_count || (s->classifier && requested &&
       !strcmp(requested, s->cfg->decision_model.name))) {
     respond_error(c, 400, "invalid_request_error", "not_chat", "use /v1/systemone for Decision");
-    json_decref(body);
-    return;
+    return -1;
   }
-  int want_idx = find_model(s->cfg, requested);
-  qs_entry entry;
-  int discovered = want_idx < 0 && qs_catalog_find(s->catalog, requested, &entry);
+  *index = find_model(s->cfg, requested);
+  *discovered = *index < 0 && qs_catalog_find(s->catalog, requested, entry);
   // A stale picker entry must never silently send a prompt to the active model.
-  if ((s->catalog || s->cfg->strict_model) && want_idx < 0 && !discovered &&
+  if ((s->catalog || s->cfg->strict_model) && *index < 0 && !*discovered &&
       json_object_get(body, "model")) {
     respond_error(c, 404, "invalid_request_error", "model_not_found", "model not found");
+    return -1;
+  }
+  return 0;
+}
+
+static void chat_with_body(server *s, connection *c, request *r, json_t *body) {
+  const char *requested = json_string_value(json_object_get(body, "model"));
+  int want_idx, discovered;
+  qs_entry entry;
+  if (pick_model(s, c, body, &want_idx, &discovered, &entry)) {
     json_decref(body);
     return;
   }
@@ -1594,23 +1635,125 @@ static void chat(server *s, connection *c, request *r) {
   chat_with_body(s, c, r, body);
 }
 
-static void anthropic_messages(server *s, connection *c, request *r) {
+// Names what a request asks for and does not get, when that changes.
+static void log_ignored(const json_t *in) {
+  static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+  static char last[256];
+  char names[256];
+  if (!qa_ignored_fields(in, names, sizeof names))
+    return;
+  pthread_mutex_lock(&lock);
+  int changed = strcmp(last, names);
+  snprintf(last, sizeof last, "%s", names);
+  pthread_mutex_unlock(&lock);
+  if (changed)
+    say("/v1/messages ignores: %s", names);
+}
+
+// Reads a Messages request as a chat request. NULL once answered.
+static json_t *read_messages(connection *c, const request *r, int counting) {
   json_error_t je;
   json_t *in = json_loadb(r->body ? r->body : "", r->body_len, JSON_ALLOW_NUL, &je);
   if (!json_is_object(in)) {
     json_decref(in);
     respond_error(c, 400, "invalid_request_error", NULL, "the body is not a JSON object");
-    return;
+    return NULL;
   }
+  if (counting) // it has no reply to limit
+    json_object_set_new(in, "max_tokens", json_integer(1));
   json_t *body = NULL;
   char err[512];
   if (qa_to_openai_request(in, &body, err, sizeof err)) {
     json_decref(in);
     respond_error(c, 400, "invalid_request_error", NULL, err);
-    return;
+    return NULL;
   }
+  log_ignored(in);
   json_decref(in);
-  chat_with_body(s, c, r, body);
+  return body;
+}
+
+static void anthropic_messages(server *s, connection *c, request *r) {
+  json_t *body = read_messages(c, r, 0);
+  if (body)
+    chat_with_body(s, c, r, body);
+}
+
+// Stands in for an image encoder: the size of an image settles its tokens.
+static int encode_nothing(const qv_connector *v, const qd_checkpoint *ck, qv_image *im,
+                          const uint8_t *pixels, int metal, char *error, size_t size) {
+  (void)v, (void)ck, (void)im, (void)pixels, (void)metal, (void)error, (void)size;
+  return 0;
+}
+
+// Counts the prompt that /v1/messages would run. It never waits for the engine
+// or changes the model: the engine's tokenizer belongs to the request that
+// holds the lane, so this keeps one of its own, for the model counted last.
+static void count_tokens(server *s, connection *c, const request *r) {
+  json_t *body = read_messages(c, r, 1);
+  if (!body)
+    return;
+  int index, discovered;
+  qs_entry entry;
+  if (pick_model(s, c, body, &index, &discovered, &entry))
+    goto done;
+  const char *invalid = qc_request_error(body);
+  if (invalid) {
+    respond_error(c, 400, "invalid_request_error", NULL, invalid);
+    goto done;
+  }
+  if (index < 0 && !discovered) {
+    char active[sizeof s->published_name];
+    pthread_mutex_lock(&s->meta_lock);
+    memcpy(active, s->published_name, sizeof active);
+    pthread_mutex_unlock(&s->meta_lock);
+    index = find_model(s->cfg, active);
+    discovered = index < 0 && qs_catalog_find(s->catalog, active, &entry);
+    if (index < 0 && !discovered)
+      index = 0; // evicted: the primary
+  }
+  model_slot found;
+  if (discovered)
+    discovered_slot(s->cfg, &found, &entry);
+  const model_slot *m = discovered ? &found : &s->cfg->models[index];
+  char error[512] = "the model cannot be read";
+  pthread_mutex_lock(&s->count_lock);
+  if (!s->counter || s->counter_stamp != m->stamp || strcmp(qt_directory(s->counter), m->dir)) {
+    qt_free(s->counter);
+    s->counter = m->arch == QD_ARCH_UNKNOWN ? NULL : qt_open(m->dir, error, sizeof error);
+    s->counter_stamp = m->stamp;
+    if (s->counter && tokenizer_mismatch(m, s->counter, error, sizeof error)) {
+      qt_free(s->counter);
+      s->counter = NULL;
+    }
+  }
+  rendered prompt = {0};
+  if (!s->counter) {
+    respond_error(c, 500, "server_error", NULL, error);
+  } else if (!render_request(s, c, m, s->counter, body, &prompt)) {
+    json_t *messages = json_object_get(body, "messages");
+    int gemma = qd_provider_policy_for_arch(m->arch)->media_kind == QD_MEDIA_GEMMA_BLOCKS;
+    qv_connector vision = m->vision;
+    qd_vision_adapter_ops ops;
+    if (vision.ops && (gemma || vision.ops->encode)) {
+      ops = *vision.ops;
+      ops.encode = encode_nothing;
+      vision.ops = &ops;
+    }
+    qv_prompt media = {0};
+    if (gemma ? qv_gemma_prepare(&vision, m->dir, s->counter, messages, &prompt.ids, UINT32_MAX,
+                                 &media, error, sizeof error)
+              : qv_prepare(&vision, NULL, m->dir, messages, &prompt.ids, UINT32_MAX, &media,
+                           error, sizeof error))
+      respond_error(c, 400, "invalid_request_error", NULL, error);
+    else
+      respond_json(c, 200, json_pack("{s:I}", "input_tokens", (json_int_t)prompt.ids.count));
+    qv_free(&media);
+    qt_ids_free(&prompt.ids);
+  }
+  pthread_mutex_unlock(&s->count_lock);
+done:
+  json_decref(body);
 }
 
 static void openai_responses(server *s, connection *c, request *r) {
@@ -1761,7 +1904,7 @@ static int refuse_key(server *s, connection *c, const request *r) {
   if (!key ||
       (r->authorization && !strncmp(r->authorization, "Bearer ", 7) &&
        !strcmp(r->authorization + 7, key)) ||
-      (c->anthropic && r->x_api_key && !strcmp(r->x_api_key, key)))
+      (r->x_api_key && !strcmp(r->x_api_key, key)))
     return 0;
   respond_error(c, 401, "invalid_request_error", "invalid_api_key",
                 "missing or wrong API key");
@@ -1817,6 +1960,8 @@ static void route(server *s, connection *c, request *r, const char *path) {
     chat(s, c, r);
   } else if (!strcmp(r->method, "POST") && !strcmp(path, "/messages")) {
     anthropic_messages(s, c, r);
+  } else if (!strcmp(r->method, "POST") && !strcmp(path, "/messages/count_tokens")) {
+    count_tokens(s, c, r);
   } else if (!strcmp(r->method, "POST") && !strcmp(path, "/responses")) {
     openai_responses(s, c, r);
   } else if (!strcmp(r->method, "POST") && !strcmp(path, "/embeddings")) {
@@ -1866,7 +2011,8 @@ static void handle(void *context, int fd, sc_place *place) {
   const char *path = r.path;
   if (!strncmp(path, "/v1/", 4))
     path += 3;
-  if (!strcmp(r.method, "POST") && !strcmp(path, "/messages"))
+  if (!strcmp(r.method, "POST") &&
+      (!strcmp(path, "/messages") || !strcmp(path, "/messages/count_tokens")))
     c.anthropic = 1;
   int open_to_all = keyless(&r, path);
   if (!status && !refuse_access(s, &c, &r) && (open_to_all || !refuse_key(s, &c, &r))) {
@@ -2506,6 +2652,7 @@ int main(int argc, char **argv) {
   pthread_mutex_init(&s.meta_lock, NULL);
   pthread_mutex_init(&s.decision_lock, NULL);
   pthread_mutex_init(&s.plan_lock, NULL);
+  pthread_mutex_init(&s.count_lock, NULL);
   if (cfg.embedding_model.dir[0])
     fprintf(stderr, "embedding model %s: Core AI memory excluded from LLM plans and GPU budget\n",
             cfg.embedding_model.name);
@@ -2772,5 +2919,6 @@ int main(int argc, char **argv) {
   } else {
     qt_free(s.tokenizer);
   }
+  qt_free(s.counter);
   return 0;
 }
