@@ -194,8 +194,9 @@ static int bind_draft(lfm3_engine *e) {
 static int alloc_state(lfm3_engine *e) {
   lfm3_graph *g = &e->g;
   const lfm3_config *c = &g->c;
-  uint32_t cap = g->capacity, chunk = e->run.options.chunk;
+  uint32_t cap = g->capacity;
   uint32_t rows = e->run.copier.gram || g->draft ? LFM3_VERIFY_ROWS : 1u;
+  uint32_t chunk = qd_work_rows(e->run.options.chunk, rows, cap);
   uint32_t blocks = (c->vocab + Q35_ARGMAX_SPAN - 1u) / Q35_ARGMAX_SPAN;
   if (!(g->io_ids = buffer(e, (uint64_t)chunk * 4u)) || !(g->dummy = buffer(e, 256)) ||
       !(g->logits = buffer(e, (uint64_t)rows * c->vocab * 2u)) ||
@@ -387,8 +388,7 @@ static int decode(lfm3_engine *e, const qd_rows_job *j, const qd_turn_state *ts)
     drafts = j->copies ? qd_copy_propose(&e->run.copier, h, j->prompt + n, j->max_tokens - n,
                                          block + 1)
                        : 0;
-    uint32_t chunk = e->run.options.chunk;
-    uint32_t most = (chunk < LFM3_VERIFY_ROWS ? chunk : LFM3_VERIFY_ROWS) - 1u;
+    uint32_t most = LFM3_VERIFY_ROWS - 1u;
     if (drafts > most)
       drafts = most;
     copied = drafts != 0;

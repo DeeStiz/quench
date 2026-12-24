@@ -124,7 +124,7 @@ static mg15_engine *engine(int affine) {
   e->g.layers[0].slots = CAP;
   e->g.scratch = (qd_scratch_pool){.create = scratch_alloc_cb, .lowest_handle = 1,
                                    .limit = QD_ENGINE_SCRATCH_LIMIT};
-  e->chunk = CHUNK;
+  e->chunk = e->work_rows = CHUNK;
   e->state.history = calloc(CAP, sizeof *e->state.history);
   e->state.saved_logits = calloc(VOCAB, sizeof *e->state.saved_logits);
   e->chunk_s = calloc(CAP, sizeof *e->chunk_s);
@@ -196,6 +196,8 @@ static void check_bulk_copy(void) {
   mg15_engine *e = engine(0);
   e->g.can_verify = 1;
   e->g.bulk_x = BULK_X;
+  e->chunk = 4;
+  e->work_rows = qd_work_rows(e->chunk, MG15_BULK_MAX, CAP);
   e->copier.gram = 4;
   e->copier.limit = MG15_BULK_MAX - 1u;
   // Prompt contains a unique 260-token pattern followed by its first 4 tokens.
@@ -217,6 +219,7 @@ static void check_bulk_copy(void) {
   qd_engine_result r;
   runs = 0;
   assert(!ops->stream((qd_adapter *)e, &q, &r));
+  assert(r.chunks == 66);
   assert(r.generated == 260 && script_pos == 260);
   assert(!memcmp(emitted, script_tokens, 260u * sizeof(uint32_t)));
   // Ramp 4 -> 16 -> 64 -> 128 accepts > 230 copies across all four stages.

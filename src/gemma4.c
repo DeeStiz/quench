@@ -3,6 +3,7 @@
 // matrix format in gemma4_ops.c, decode steps in gemma4_step.c; MoE routing and
 // SwitchGLU live in gemma4_moe.c + gemma4_moe.metal.
 #include "adapter.h"
+#include "verify_width.h"
 #include "checkpoint.h"
 #include "copy_draft.h"
 #include "gemma4_config.h"
@@ -56,7 +57,7 @@ typedef struct {
   gemma4_moe_scratch moe;
   gemma4_table table; // of the per-layer inputs, with buffers for a step's rows
   gemma4_input_buffers in;
-  uint32_t cap, chunk, ends;
+  uint32_t cap, chunk, work_rows, ends;
   uint32_t gram, limit, row, valid, written, saved_count, saved_token;
   qd_copier copier;
   uint32_t *history;
@@ -101,7 +102,7 @@ static int state(gemma *e, uint64_t limit) {
     int is_full = c->layer_is_full[i];
     uint32_t d = is_full ? c->global_head_dim : c->head_dim;
     uint32_t kvh = is_full ? c->global_kv_heads : c->kv_heads;
-    uint32_t ring = WINDOW + e->chunk - 1u;
+    uint32_t ring = WINDOW + e->work_rows - 1u;
     l->slots = is_full || e->cap < ring ? e->cap : ring;
     if (!gemma4_owns_kv(c, i)) {
       const gemma4_layer *from = e->roles.layers + gemma4_kv_layer(c, i);
@@ -118,7 +119,7 @@ static int state(gemma *e, uint64_t limit) {
   }
   // One buffer per size in gemma4_scratch_sizes, in its order.
   size_t bytes[GEMMA4_SCRATCH];
-  gemma4_scratch_sizes(c, e->chunk, e->cap, e->limit, bytes);
+  gemma4_scratch_sizes(c, e->work_rows, e->cap, e->limit, bytes);
   uint32_t *const handle[GEMMA4_SCRATCH] = {
       &e->ids,    &e->ends, &e->x,      &e->hidden,  &e->update,
       &e->q,      &e->qr,   &e->context, &e->k,      &e->v,
@@ -141,10 +142,10 @@ static int state(gemma *e, uint64_t limit) {
     e->in.table.bits = c->input_table.bits;
     e->in.table.group = c->input_table.group;
     uint32_t *rows = stage_data(e->in.rows);
-    for (uint32_t i = 0; i < ((e->chunk + 15u) & ~15u); i++)
+    for (uint32_t i = 0; i < ((e->work_rows + 15u) & ~15u); i++)
       rows[i] = i;
   }
-  if (c->enable_moe && gemma4_moe_alloc(c, e->chunk, &e->moe, &e->scratch,
+  if (c->enable_moe && gemma4_moe_alloc(c, e->work_rows, &e->moe, &e->scratch,
                                         limit, e->error, sizeof e->error))
     return -1;
   return 0;
@@ -482,7 +483,7 @@ static uint32_t prefix(gemma *e, const qd_engine_request *q,
 static uint32_t propose(gemma *e, uint32_t n, uint32_t *block, uint32_t room) {
   if (!e->gram || n <= e->gram || room < 2u)
     return 0;
-  uint32_t max_room = room < e->chunk ? room : e->chunk;
+  uint32_t max_room = room < e->work_rows ? room : e->work_rows;
   uint32_t drafts =
       qd_copy_propose(&e->copier, e->history, n, max_room, block + 1);
   // A copy that ends with the history is one period of text that repeats. Go
@@ -961,7 +962,7 @@ static int prewarm(gemma *e) {
   // and more.
   for (uint32_t i = 0; i < kinds + (e->steps ? e->limit ? 2u : 1u : 0u); i++) {
     uint32_t m = i < kinds ? rows[i / 2] : i == kinds ? 1u : 2u, ops = 0;
-    if (m > e->chunk)
+    if (m > e->work_rows)
       continue;
     uint32_t head = m <= e->limit + 1u ? m : 1u;
     if (i < kinds ? build_rows(e, i % 2 ? 512u : 0u, m, head, NULL, &ops)
@@ -1021,6 +1022,8 @@ static qd_adapter *open_model(const char *dir, const char *lib,
   e->gram = o->copy_gram;
   e->limit =
       e->gram ? (o->copy_limit ? o->copy_limit : QD_ENGINE_COPY_LIMIT) : 0;
+  e->work_rows = qd_work_rows(e->chunk, e->limit + 1u, e->cap);
+  uint32_t key_rows = qd_prefix_rows_key(e->chunk, e->work_rows);
   int disk = o->prefix_dir && *o->prefix_dir;
   if (disk != !!o->prefix_bytes ||
       (disk && (!o->park_count || !o->park_bytes))) {
@@ -1028,7 +1031,7 @@ static qd_adapter *open_model(const char *dir, const char *lib,
     goto bad;
   }
   uint8_t disk_key[32] = {0};
-  if (disk && gemma4_park_disk_key(dir, lib, e->cap, e->chunk, disk_key)) {
+  if (disk && gemma4_park_disk_key(dir, lib, e->cap, key_rows, disk_key)) {
     fail(e, "cannot identify files for Gemma 4 disk prefix reuse");
     goto bad;
   }
@@ -1068,7 +1071,7 @@ static qd_adapter *open_model(const char *dir, const char *lib,
     e->park = gemma4_park_open(o->park_count, o->park_bytes);
   if (disk) {
     uint8_t check[32];
-    if (!e->park || gemma4_park_disk_key(dir, lib, e->cap, e->chunk, check) ||
+    if (!e->park || gemma4_park_disk_key(dir, lib, e->cap, key_rows, check) ||
         memcmp(check, disk_key, sizeof check)) {
       fail(e, "cannot establish a stable Gemma 4 prefix cache");
       goto bad;

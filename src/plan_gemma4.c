@@ -2,6 +2,7 @@
 // binding copies every unaligned tensor; scratch is the adapter's own list of
 // buffers (src/gemma4_scratch.h).
 #include "gemma4_config.h"
+#include "verify_width.h"
 #include "gemma4_scratch.h"
 #include "model_plan_internal.h"
 
@@ -57,7 +58,7 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   }
   if (positions && positions < p->max_capacity)
     p->max_capacity = (uint32_t)positions;
-  uint64_t c = o->capacity, k = qd_min64(o->chunk, o->capacity); // gemma4.c clamps
+  uint64_t c = o->capacity, k = qd_work_rows(o->chunk, o->copy_gram ? COPY_LIMIT + 1u : 1u, o->capacity);
   uint64_t ring = window + k - 1, sliding_slots = qd_min64(c, ring);
   uint64_t full_kv = qd_pg(c * ghd * gkvh * 2), sliding_kv = qd_pg(sliding_slots * hd * kvh * 2);
   // The last shared layers read the caches of earlier ones.

@@ -7,6 +7,7 @@
 // server sampling (qs_sampler), exact retry and ring-safe live and parked reuse.
 // With the optional DFlash-2 assistant the target still draws every output ID.
 #include "adapter.h"
+#include "verify_width.h"
 #include "checkpoint.h"
 #include "copy_draft.h"
 #include "dflash.h"
@@ -64,7 +65,7 @@ typedef struct {
   qd_copier copier;
   qs_sampler *sampler;
   mg15_graph g;
-  uint32_t chunk;
+  uint32_t chunk, work_rows;
   mg15_state state;
   mg15_park *park;
   mg15_prefix disk;
@@ -181,9 +182,9 @@ static int prepare_draft(mg15_engine *e, const char *directory) {
   if (!codebook(d->predecessor) || !codebook(d->successor))
     return EFAIL(e, "cannot read DFlash codebooks");
   d->verify_rows = e->options.dflash_max_rows ? e->options.dflash_max_rows : MGDF_MAX_VERIFY;
-  d->slots = mg15_sliding_slots(&g->cfg, g->capacity, e->chunk) + MGDF_BLOCK;
+  d->slots = mg15_sliding_slots(&g->cfg, g->capacity, e->work_rows) + MGDF_BLOCK;
   const uint32_t slots = MGDF_MAX_VERIFY - 1u;
-  int taps = stage_buffer((size_t)e->chunk * MGDF_TAPS * MGDF_H * 2u);
+  int taps = stage_buffer((size_t)e->work_rows * MGDF_TAPS * MGDF_H * 2u);
   int ids = stage_buffer(MGDF_BLOCK * 4u);
   int channels = stage_buffer(MGDF_MAP_BYTES);
   int proj = stage_buffer(slots * MGDF_RANK * 2u);
@@ -213,10 +214,10 @@ static int alloc_state(mg15_engine *e) {
   mg15_graph *g = &e->g;
   const mg15_config *c = &g->cfg;
   uint32_t kv_dim = mg15_kv_dim(c);
-  uint32_t sliding_slots = mg15_sliding_slots(c, g->capacity, e->chunk);
+  uint32_t sliding_slots = mg15_sliding_slots(c, g->capacity, e->work_rows);
 
   int dummy = stage_buffer(64);
-  int io = stage_buffer((size_t)e->chunk * 4u);
+  int io = stage_buffer((size_t)e->work_rows * 4u);
   uint32_t width = e->g.can_verify ? MGDF_MAX_VERIFY : 1u;
   int logits = stage_buffer((size_t)c->vocab * 2u * width);
   int token = stage_buffer(4u * width);
@@ -227,7 +228,7 @@ static int alloc_state(mg15_engine *e) {
   g->logits = (uint32_t)logits;
   g->token = (uint32_t)token;
   if (e->copier.gram && e->copier.limit >= MG15_BULK_MIN - 1u &&
-      e->chunk >= MG15_BULK_MIN) {
+      e->work_rows >= MG15_BULK_MIN) {
     int bx = stage_buffer((size_t)MG15_BULK_MAX * c->hidden * 2u);
     if (bx <= 0)
       return EFAIL(e, "cannot allocate Muse Glimmer bulk verification buffer");
@@ -386,8 +387,8 @@ static int run_head(mg15_engine *e, uint32_t offset, uint32_t count) {
 // End at a partition boundary so the reduction order stays identical on
 // short prompts as well as for sliding windows and long global contexts.
 static uint32_t verify_span(const mg15_engine *e, uint32_t pos, uint32_t max) {
-  if (max > e->chunk)
-    max = e->chunk;
+  if (max > e->work_rows)
+    max = e->work_rows;
   uint32_t window = e->g.cfg.sliding_window;
   for (uint32_t i = 1; i < max; ++i)
     for (int local = 0; local <= 1; ++local)
@@ -927,8 +928,8 @@ static int run_request(mg15_engine *e, const qd_engine_request *q,
         if (e->copier.gram && !e->g.tap && left > 1u) {
           e->state.history[pos] = tok;
           uint32_t room = left < MG15_BULK_MAX ? left : MG15_BULK_MAX;
-          if (room > e->chunk)
-            room = e->chunk;
+          if (room > e->work_rows)
+            room = e->work_rows;
           // With 16-row DFlash-2 loaded, only preempt the assistant for bulk
           // copied runs (>= 32 rows after a 16-token verbatim prompt match);
           // self-copying short generated boilerplate is slower than DFlash-2.
@@ -1245,6 +1246,10 @@ static qd_adapter *mg15_open(const char *directory, const char *metallib,
   e->chunk = options->chunk && options->chunk <= QD_MAX_CHUNK
                  ? options->chunk
                  : MG15_DEFAULT_CHUNK;
+  uint32_t verify = e->g.can_verify ? MGDF_MAX_VERIFY : 1u;
+  if (e->copier.gram && e->copier.limit >= MG15_BULK_MIN - 1u)
+    verify = MG15_BULK_MAX;
+  uint32_t key_rows = qd_prefix_rows_key(e->chunk, verify);
   e->g.scratch.create = scratch_alloc_cb;
   e->g.scratch.context = e;
   e->g.scratch.lowest_handle = 1;
@@ -1263,7 +1268,7 @@ static qd_adapter *mg15_open(const char *directory, const char *metallib,
   e->g.int8_prefill = !qd_hardware_probe(&hw) &&
                       qd_int8_prefill((qd_prefill)options->prefill, &hw, NULL, 0);
   if (disk && mg15_prefix_key(directory, options->dflash_dir, metallib, e->g.int8_prefill,
-                              options->capacity, options->chunk, e->disk.key)) {
+                              options->capacity, key_rows, e->disk.key)) {
     fail_msg(error, error_size, "cannot identify files for Glimmer disk prefix reuse");
     mg15_close((qd_adapter *)e);
     return NULL;
@@ -1289,6 +1294,7 @@ static qd_adapter *mg15_open(const char *directory, const char *metallib,
   }
   if (e->chunk > e->g.capacity)
     e->chunk = e->g.capacity;
+  e->work_rows = qd_work_rows(e->chunk, verify, e->g.capacity);
 
   if (mg15_ops_register()) {
     fail_msg(error, error_size, "cannot register Muse Glimmer kernels");
@@ -1321,7 +1327,7 @@ static qd_adapter *mg15_open(const char *directory, const char *metallib,
   if (disk) {
     uint8_t key[32];
     if (!e->park || mg15_prefix_key(directory, options->dflash_dir, metallib, e->g.int8_prefill,
-                                     options->capacity, options->chunk, key) ||
+                                     options->capacity, key_rows, key) ||
         memcmp(key, e->disk.key, sizeof key)) {
       fail_msg(error, error_size, "cannot establish a stable Glimmer prefix cache");
       mg15_close((qd_adapter *)e);

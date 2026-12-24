@@ -1,5 +1,6 @@
 // Nemotron-H memory plan (src/nemotron_h.c).
 #include "model_plan_internal.h"
+#include "verify_width.h"
 #include "nemotron_h.h"
 #include "nemotron_h_graph.h"
 
@@ -95,6 +96,10 @@ static int walk(nh_plan *w, uint64_t first, uint32_t rows, uint64_t end) {
   return 0;
 }
 
+static int copies(const qd_plan_settings *o) {
+  return o->copy_gram && o->batch_verify && !o->nvfp4;
+}
+
 static int scratch(const qd_plan_source *s, const qd_plan_settings *o, qd_memory_plan *p,
                    char *error, size_t size) {
   nh_plan *w = calloc(1, sizeof *w);
@@ -114,7 +119,7 @@ static int scratch(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
     g->io_ids = g->dummy = g->logits = g->winners = g->token = QD_PLAN_HANDLE;
     g->scratch = qd_plan_pool(&w->counter, 0);
     // The whole chunk's graph the engine builds when it opens.
-    st = nh_graph_prime(g, o->chunk, w->ops, NH_MAX_OPS);
+    st = nh_graph_prime(g, o->chunk, copies(o), w->ops, NH_MAX_OPS);
     if (!st && o->prompt) {
       // One request: the prompt in chunks, then one row per further output ID.
       int last = 0;
@@ -157,7 +162,7 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
     snprintf(error, size, "%s: incomplete Nemotron-H config.json", s->directory);
     return -1;
   }
-  uint64_t c = o->capacity, k = o->chunk;
+  uint64_t c = o->capacity, k = qd_work_rows(o->chunk, copies(o) ? NH_VERIFY_ROWS : 1u, o->capacity);
   uint64_t conv = heads * head_dim + 2 * groups * ssm;
   uint64_t row = o->nvfp4 ? hd / 2 + hd / 8 : 2 * hd;
   uint64_t layer_kv = qd_pg(nkv * c * row);
@@ -170,7 +175,7 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   // Copied drafts with BF16 KV (src/nemotron_h.c alloc_state): per Mamba2
   // layer the state before a verify block and the block's in_proj and conv
   // rows; eight logits rows and the per-row argmax.
-  if (o->copy_gram && o->batch_verify && !o->nvfp4) {
+  if (copies(o)) {
     uint64_t in_proj = heads * head_dim + conv + heads, rows = 8;
     p->state += mamba * (qd_pg((kernel - 1) * conv * 2) + qd_pg(heads * head_dim * ssm * 4) +
                          qd_pg(rows * in_proj * 2) + qd_pg(rows * conv * 2)) +

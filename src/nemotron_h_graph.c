@@ -369,7 +369,12 @@ int nh_graph_rollback(nh_graph *g, uint32_t keep, qd_op *ops, uint32_t max_ops,
   return 0;
 }
 
-int nh_graph_prime(nh_graph *g, uint32_t chunk, qd_op *ops, uint32_t max_ops) {
+int nh_graph_prime(nh_graph *g, uint32_t chunk, int copies, qd_op *ops, uint32_t max_ops) {
   uint32_t count, rows = chunk < g->capacity ? chunk : g->capacity;
-  return nh_graph_forward(g, 0, rows, 1, ops, max_ops, &count);
+  int st = nh_graph_forward(g, 0, rows, 1, ops, max_ops, &count);
+  if (!st && copies && rows < NH_VERIFY_ROWS) {
+    uint32_t width = g->capacity < NH_VERIFY_ROWS ? g->capacity : NH_VERIFY_ROWS;
+    st = nh_graph_forward(g, 0, width, NH_VERIFY, ops, max_ops, &count);
+  }
+  return st;
 }

@@ -61,6 +61,8 @@ Verifying k rows moves the recurrent state through all k. After j accepted rows 
 
 Attention caches need no rollback: the next block overwrites the rejected positions. At the end of a request the accepted row's logits and ID move to row 0, which is what parking and the prompt snapshot keep.
 
+**Prompt chunks.** `--chunk` controls prompt processing. A four-row chunk can still verify the pending ID and seven copies together. The [memory planner](memory-planning.md) reserves the required space. The separate Qwen4 [bulk-copy mode](#bulk-copies-with-dflash2) still uses prefill chunks.
+
 **Block caps.** A block never spans an attention-plan switch that a one-row step would make at its own position:
 
 - Nemotron-H's split-K decode attention takes its partition count from the block's last position (4, 8, 32 or 64 parts at 1,024, 4,096 and 16,384 keys), so drafts shrink until every row shares the first row's count.

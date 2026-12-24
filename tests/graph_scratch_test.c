@@ -88,7 +88,7 @@ static int inkling_step(uint32_t start, uint32_t rows, int head) {
                            INK_MAX_OPS, &count);
 }
 static int nemotron_prime(uint32_t chunk) {
-  return nh_graph_prime(nemotron, chunk, ops, NH_MAX_OPS);
+  return nh_graph_prime(nemotron, chunk, 0, ops, NH_MAX_OPS);
 }
 static int qwen35_prime(uint32_t chunk) {
   return q35_forward_prime(qwen35, chunk, qwen35_copies, ops, Q35_MAX_OPS);
@@ -277,6 +277,15 @@ static void nemotron_h(void) {
   g->io_ids = g->dummy = g->logits = g->winners = g->token = STATE;
   const family f = {.pool = &g->scratch, .decode = 1, .step = nemotron_step,
                     .parts = nemotron_parts, .prime = nemotron_prime};
+
+  // A four-row prefill must also reserve a full copied block.
+  backend narrow;
+  g->scratch = pool(&f, &narrow);
+  assert(!nh_graph_prime(g, 4, 1, ops, NH_MAX_OPS));
+  uint32_t calls = narrow.calls, verify_count;
+  assert(!nh_graph_forward(g, 0, NH_VERIFY_ROWS, NH_VERIFY, ops, NH_MAX_OPS, &verify_count));
+  assert(narrow.calls == calls);
+  qd_scratch_free(&g->scratch);
 
   // One row at position 0 takes 18 buffers, created in this order (the sizes
   // are worked out in tests/scratch_pool_test.c, whose replay of these

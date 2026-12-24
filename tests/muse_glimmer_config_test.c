@@ -687,7 +687,9 @@ static void test_assistant(qd_op *ops, uint8_t *plan) {
   g.can_verify = 1;
   g.bulk_x = 4097u;
   g.int8_prefill = 1;
-  assert(!mg15_graph_prime(&g, 2048u, ops, MG15_MAX_OPS));
+  qd_scratch_free(&g.scratch);
+  g.scratch = (qd_scratch_pool){.context = &next, .create = count_alloc, .lowest_handle = 1};
+  assert(!mg15_graph_prime(&g, 4u, ops, MG15_MAX_OPS));
   primed = g.scratch.bytes;
   assert(!mg15_graph_build(&g, 32019u, 4, MG15_VERIFY, ops, MG15_MAX_OPS, &n));
   assert(!qd_plan_ops(ops, n, plan) && g.scratch.bytes == primed);

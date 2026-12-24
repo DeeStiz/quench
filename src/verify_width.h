@@ -2,6 +2,20 @@
 #define QUENCH_VERIFY_WIDTH_H
 #include <stdint.h>
 
+// The prompt loop still uses chunk. Shared storage must also fit one
+// verification block, including the pending token, up to context capacity.
+static inline uint32_t qd_work_rows(uint32_t chunk, uint32_t verify, uint32_t capacity) {
+  uint32_t rows = chunk > verify ? chunk : verify;
+  return rows < capacity ? rows : capacity;
+}
+
+// Prefix stores key both prompt boundaries and the physical ring layout.
+// Keep existing keys when the ring was already wide enough. Quench chunks
+// and verification blocks each fit in 16 bits.
+static inline uint32_t qd_prefix_rows_key(uint32_t chunk, uint32_t work) {
+  return work > chunk ? chunk | (work << 16) : chunk;
+}
+
 // The target selects one attention plan for the whole batch from its
 // last key count. A verification row must use the same reduction as a
 // single-token call. Dense uses a separate plan at exactly 1024 keys,

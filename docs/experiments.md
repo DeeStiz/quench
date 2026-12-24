@@ -61,6 +61,25 @@ We also forced all 14 groups to MMA, then used the older mixed selection with sc
 
 The mixed 512-token comparison warmed from nominal to fair, with A+B decode down 6.9%. Four additional reversed pairs at fair, explicitly pinning the wide chunk, measured 1,797 versus 1,832 decode tokens/s and 7,845 versus 7,873 ms total (control versus A+B). The decode loss did not repeat. Across 152 generator runs every output matched its same-path, same-input control. Swap stayed at 1,861 MiB at window boundaries. The forced paths test kernels on M5 and cannot establish speed on M1–M4 or M6.
 
+### Independent verification width
+
+The [previous comparison](#decode-guard-and-confirmation-checks) rejected four-row prefill on the mixed path because it also limited copy verification to three drafts. We kept the 5% decode guard and allowed the verifier to use its own block width. The following results compare that A+B build (generator SHA-256 prefix `6bfe2197590f`) with the split widths on the same M5 Max. The inputs repeat the 19-ID sequence above to exercise copying. They are not representative of typical chat.
+
+Qwen3-0.6B-4bit, 512 input IDs, eight-ID copy gram, BF16 KV, 128 greedy IDs. Median of four alternating pairs for each native width and three for each forced path. Total is first-ID plus decode wall time in milliseconds, excluding setup.
+
+| Kernel choice and prompt rows | Decode before (IDs/s) | Decode after | Total before (ms) | Total after |
+| --- | ---: | ---: | ---: | ---: |
+| Native 512 | 2,041 | 2,043 | 75.96 | 76.49 |
+| Native 4 | 1,219 | 2,011 | 373.40 | 329.43 |
+| Forced MMA 4 | 1,228 | 2,007 | 370.52 | 332.97 |
+| Forced mixed 4 | 1,222 | 2,014 | 369.98 | 326.62 |
+
+At four rows the copier proposed 110 IDs instead of 91, matching wide prefill. Native wide prefill remained fastest. On the forced mixed path the new server selected four rows automatically after the 512-, 528- and 2,048-token probes. Inside the new build, summed first-ID time on the two shorter prompts fell from 15.810 to 0.540 s and summed decode time from 63.9 to 49.0 ms. Cold startup rose from 18.82 to 51.69 s with the longer confirmation. Cached startup took 0.78 s and reused four rows. Both native starts kept 2,048 rows (2.17 and 2.18 s). These are kernel choices on M5, not measurements on older GPUs.
+
+On 96 input IDs with four-row prefill, single paired checks of copy decode speed (before → after, IDs/s) gave Gemma 4 E2B 536 → 999, LFM3-VL-2B 806 → 1,092, Qwen3.8 27B 80 → 151, Nemotron Lightning 30B 259 → 277, Muse Glimmer 30B 124 → 279 and NemoChonk KS33mg 198 → 225. These are coverage checks, not stable speed estimates. The Glimmer numbers use the rerun after separating BF16 bulk scratch from INT8 prompt scratch.
+
+All 67 generator runs (including four Glimmer reruns) matched their same-input greedy controls across 128 output IDs each. We checked plain decoding on all seven checkpoints and eight-row DFlash2 on LFM3 and Glimmer. Copy limits of one, three and seven held with one-row prompts on Qwen3 and LFM3 and with 1,072 IDs crossing Gemma's sliding window at four rows. Metal allocations increased by 1.1 MiB on narrow Qwen3 and 14.4 MiB on narrow Glimmer, with no change on wide Qwen3. Thermal state was nominal or fair. Swap rose from 1,861 to 4,410 MiB over the multi-model run. We did not remeasure Inkling-2 or Qwen4, which already reserve eight rows for normal verification. Qwen4's optional `--bulk-copy` continues to use the prefill kernels and their size limit.
+
 ### Four rows against wide chunks
 
 M5 Max, macOS 27.3, live server stopped, `Swift-Qwen4-35B-A3B-oQ4e-mtp`, BF16 KV, no draft, `quench bench` with 128 reply tokens and an explicit `--chunk`. The kernel choice was forced in a private tuning directory. "0.3.2 on M1" puts the layout group and the four new groups on the scalar path and the other nine on matrix kernels, as 0.3.2 chose on the M1 Max. "Matrix" puts all 14 there. Two passes ran in opposite orders (4, 2,048, 512, then back), the second at thermal state fair. Seconds to the first token:

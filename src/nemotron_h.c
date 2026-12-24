@@ -9,6 +9,7 @@
 // Forward equations follow mlx_lm/models/nemotron_h.py: every block is
 // x + mixer(rmsnorm(x)), and attention has no RoPE.
 #include "nemotron_h.h"
+#include "verify_width.h"
 #include "nemotron_h_graph.h"
 #include "nemotron_h_park.h"
 
@@ -214,7 +215,8 @@ static int alloc_state(nh_engine *e) {
     if (!(e->history = malloc((size_t)e->options.capacity * sizeof *e->history)))
       return fail(e->g.error, sizeof e->g.error, "out of memory");
   }
-  if (!(e->g.io_ids = zero_buf(e, (size_t)e->options.chunk * 4u)) ||
+  uint32_t work = qd_work_rows(e->options.chunk, vrows, e->options.capacity);
+  if (!(e->g.io_ids = zero_buf(e, (size_t)work * 4u)) ||
       !(e->g.dummy = zero_buf(e, 256)) ||
       !(e->g.logits = zero_buf(e, (size_t)vrows * c->vocab * 2u)) ||
       !(e->g.winners = zero_buf(e, (size_t)blocks * 4u)) ||
@@ -567,7 +569,6 @@ static int copy_decode(nh_engine *e, const qd_engine_request *q, uint32_t first,
   const qd_engine_sampling *samp = resume ? &resume->sampling : q->sampling;
   uint32_t n = prompt_count;
   uint32_t block[NH_VERIFY_ROWS] = {0}, drafts = 0, row = 0, block_start = 0;
-  uint32_t limit = e->options.chunk - 1u;
   int verified = 0;
   uint32_t i = 0, id = first;
   double first_at = now(), gpu0 = e->gpu_seconds;
@@ -674,8 +675,6 @@ static int copy_decode(nh_engine *e, const qd_engine_request *q, uint32_t first,
   next_block:
     block[0] = id;
     drafts = qd_copy_propose(&e->copier, h, n, max_tokens - i - 1, block + 1);
-    if (drafts > limit)
-      drafts = limit;
     if (drafts > NH_VERIFY_ROWS - 1u)
       drafts = NH_VERIFY_ROWS - 1u;
     drafts = exact_drafts(e, e->pos, drafts);
@@ -1077,7 +1076,7 @@ static qd_adapter *nh_open(const char *directory, const char *metallib,
   }
   // The whole chunk's graph, built and not run, takes the scratch every later
   // graph runs in (src/scratch_pool.h).
-  if (nh_graph_prime(&e->g, e->options.chunk, e->ops, NH_MAX_OPS)) {
+  if (nh_graph_prime(&e->g, e->options.chunk, e->copier.gram != 0, e->ops, NH_MAX_OPS)) {
     fail(error, error_size, "%s", e->g.error);
     nh_close((qd_adapter *)e);
     return NULL;

@@ -85,6 +85,6 @@ int nh_graph_rollback(nh_graph *g, uint32_t keep, qd_op *ops, uint32_t max_ops,
 // engine does this once when it opens, before any other graph, and the
 // planner does the same, so every later graph takes its scratch from these
 // buffers (src/scratch_pool.h) and the pool stays at one chunk's working set.
-int nh_graph_prime(nh_graph *g, uint32_t chunk, qd_op *ops, uint32_t max_ops);
+int nh_graph_prime(nh_graph *g, uint32_t chunk, int copies, qd_op *ops, uint32_t max_ops);
 
 #endif

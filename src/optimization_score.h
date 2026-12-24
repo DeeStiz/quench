@@ -32,8 +32,8 @@ static inline int qd_valid_cost(const qd_probe_result *r) {
          r->total_s[0] > 0 && r->total_s[1] > 0;
 }
 
-// The chunk also limits speculative rows in several adapters. Only a
-// plain, unchanged decode route can disregard noise in decode time. The
+// Keep a separate decode guard for speculation even when prompt and
+// verification widths are independent. Only plain decoding can skip it. The
 // comparison shares the engine's KV format, graph options and checkpoint.
 static inline int qd_plain_prefill_change(const qd_engine_options *e,
                                           qd_candidate base, qd_candidate c) {

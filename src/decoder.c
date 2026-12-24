@@ -6,6 +6,7 @@
 // Streamed requests reuse the live conversation, its prompt snapshots and
 // host-parked conversations through the Qwen3.5 store (qwen35_park.h).
 #include "adapter.h"
+#include "verify_width.h"
 #include "decoder_graph.h"
 #include "hardware.h"
 #include "row_engine.h"
@@ -189,7 +190,8 @@ static int alloc_state(decoder *e) {
   const qd_decoder_config *c = &g->c;
   uint32_t cap = g->capacity, rows = e->run.copier.gram ? QD_DECODER_VERIFY_ROWS : 1u;
   uint32_t blocks = (c->vocab + Q35_ARGMAX_SPAN - 1u) / Q35_ARGMAX_SPAN;
-  if (!(g->io_ids = buffer(e, (uint64_t)e->run.options.chunk * 4u)) ||
+  uint32_t work = qd_work_rows(e->run.options.chunk, rows, cap);
+  if (!(g->io_ids = buffer(e, (uint64_t)work * 4u)) ||
       !(g->dummy = buffer(e, 256)) ||
       !(g->frequencies = buffer(e, qd_decoder_rotary(c) / 2u * 4u)) ||
       !(g->logits = buffer(e, (uint64_t)rows * c->vocab * 2u)) ||
@@ -329,8 +331,6 @@ static int decode(decoder *e, const qd_rows_job *j, const qd_turn_state *ts) {
                                          block + 1)
                        : 0;
     uint32_t most = QD_DECODER_VERIFY_ROWS - 1u;
-    if (most > e->run.options.chunk - 1u)
-      most = e->run.options.chunk - 1u;
     if (drafts > most)
       drafts = most;
     block_start = e->run.pos;
@@ -439,7 +439,7 @@ static int prewarm(decoder *e) {
                                q35_prefill_kernels(&n[2])};
   double t = qd_rows_now();
   int status = prewarm_matrix(&e->g.head) || prewarm_step(e, 1, QD_DECODER_LAST) ||
-               (e->run.copier.gram && e->run.options.chunk >= QD_DECODER_VERIFY_ROWS &&
+               (e->run.copier.gram && e->g.capacity >= QD_DECODER_VERIFY_ROWS &&
                 prewarm_step(e, QD_DECODER_VERIFY_ROWS, QD_DECODER_VERIFY));
   for (int i = 0; !status && i < 3; ++i)
     status = stage_compile_pipelines(sets[i], n[i]);
