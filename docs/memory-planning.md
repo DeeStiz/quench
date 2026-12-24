@@ -1,5 +1,7 @@
 # Memory planning
 
+For a model-free GPU diagnostic, use [`quench check --kernels`](hardware.md#check-metal-kernels).
+
 `build/quench check MODEL` reports whether a model runs on a Mac, and with how much context, before anything is loaded. It reads `config.json` and the safetensors headers only. The same planner ([`src/model_plan.c`](../src/model_plan.c)) [plans each model in the server](#in-the-server).
 
 ```sh

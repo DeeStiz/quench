@@ -157,3 +157,5 @@ decoder-chat-test
 chat-template-models-test
 weight-read-test
 file-cache-lint-test
+
+tile-policy-test

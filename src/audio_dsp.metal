@@ -84,7 +84,7 @@ kernel void qa_conv2d_fast(device const float *x [[buffer(0)]],
   }
   constexpr auto spec = matmul2d_descriptor(
       16, 32, 16, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
-  matmul2d<spec, execution_simdgroup> op;
+  QD_TILE(spec, 16, true) op;
   auto left = op.get_left_input_cooperative_tensor<half, half, float>();
   auto right = op.get_right_input_cooperative_tensor<half, half, float>();
   auto acc0 = mpp_accumulator(op, left, right);

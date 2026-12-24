@@ -35,7 +35,7 @@ inline void multiply_accumulate(thread F8 &c0, thread F8 &c1, B8 a, B8 b0,
   constexpr auto spec =
       matmul2d_descriptor(16, 32, 16, false, true, true,
                           matmul2d_descriptor::mode::multiply_accumulate);
-  matmul2d<spec, execution_simdgroup> op;
+  QD_TILE(spec, 16, true) op;
   auto left = op.get_left_input_cooperative_tensor<B, B, float>();
   auto right = op.get_right_input_cooperative_tensor<B, B, float>();
   auto acc = mpp_accumulator(op, left, right);

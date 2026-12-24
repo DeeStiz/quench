@@ -20,7 +20,7 @@ inline void qt_tile(device const B *x, uint2 xi, device const FileWord *codes,
   constexpr auto spec =
       matmul2d_descriptor(16, 32, 16, false, true, true,
                           matmul2d_descriptor::mode::multiply_accumulate);
-  matmul2d<spec, execution_simdgroup> op;
+  QD_TILE(spec, 16, true) op;
   auto left = op.get_left_input_cooperative_tensor<B, half, float>();
   auto right = op.get_right_input_cooperative_tensor<B, half, float>();
   auto acc = mpp_accumulator(op, left, right);

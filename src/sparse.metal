@@ -542,8 +542,8 @@ kernel void attention_selected(device const B *query, device const B *keys,
   constexpr auto mode = matmul2d_descriptor::mode::multiply_accumulate;
   constexpr auto qt = matmul2d_descriptor(16, 32, 32, false, true, true, mode);
   constexpr auto vt = matmul2d_descriptor(16, 32, 32, false, false, true, mode);
-  matmul2d<qt, execution_simdgroup> dots;
-  matmul2d<vt, execution_simdgroup> weighted;
+  QD_TILE(qt, 32, true) dots;
+  QD_TILE(vt, 32, false) weighted;
   auto q = dots.get_left_input_cooperative_tensor<B, B, float>();
   auto k = dots.get_right_input_cooperative_tensor<B, B, float>();
   auto w = weighted.get_left_input_cooperative_tensor<half, B, float>();
@@ -729,8 +729,8 @@ kernel void attention_selected_fast(device const B *query,
   constexpr auto mode = matmul2d_descriptor::mode::multiply_accumulate;
   constexpr auto qt = matmul2d_descriptor(16, 32, 32, false, true, true, mode);
   constexpr auto vt = matmul2d_descriptor(16, 32, 32, false, false, true, mode);
-  matmul2d<qt, execution_simdgroup> dots;
-  matmul2d<vt, execution_simdgroup> weighted;
+  QD_TILE(qt, 32, true) dots;
+  QD_TILE(vt, 32, false) weighted;
   auto q = dots.get_left_input_cooperative_tensor<B, B, float>();
   auto k = dots.get_right_input_cooperative_tensor<B, B, float>();
   auto w = weighted.get_left_input_cooperative_tensor<half, B, float>();
@@ -1393,8 +1393,8 @@ kernel void attention_selected_fast_q4(device const B *query,
   constexpr auto mode = matmul2d_descriptor::mode::multiply_accumulate;
   constexpr auto qt = matmul2d_descriptor(16, 32, 32, false, true, true, mode);
   constexpr auto vt = matmul2d_descriptor(16, 32, 32, false, false, true, mode);
-  matmul2d<qt, execution_simdgroup> dots;
-  matmul2d<vt, execution_simdgroup> weighted;
+  QD_TILE(qt, 32, true) dots;
+  QD_TILE(vt, 32, false) weighted;
   auto q = dots.get_left_input_cooperative_tensor<half, half, float>();
   auto k = dots.get_right_input_cooperative_tensor<half, half, float>();
   auto w = weighted.get_left_input_cooperative_tensor<half, half, float>();

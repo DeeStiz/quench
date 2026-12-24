@@ -1,11 +1,22 @@
 #include "tuning.h"
+#include "stage_device.h"
+#include "program_path.h"
 #include "version.h"
 #include <stdio.h>
+
+static int kernel_check(int argc, char **argv) {
+  return argc == 3 && !strcmp(argv[1], "check") && !strcmp(argv[2], "--kernels");
+}
 
 int main(int argc, char **argv) {
   if (argc == 2 && quench_is_version_flag(argv[1])) {
     quench_print_version("quench-tune");
     return 0;
+  }
+  if (kernel_check(argc, argv)) {
+    char path[PATH_MAX];
+    return qd_beside_program("stages.metallib", path, sizeof path) ||
+           stage_check_kernels(path);
   }
   int help = (argc == 2 || argc == 3) &&
              (!strcmp(argv[argc - 1], "--help") || !strcmp(argv[argc - 1], "-h"));

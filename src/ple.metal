@@ -25,7 +25,7 @@ kernel void affine_short_nax(device const bfloat *x, device const FileWord *code
   uint col = group.x * 32;
   constexpr auto spec = matmul2d_descriptor(16, 32, 16, false, true, true,
                          matmul2d_descriptor::mode::multiply_accumulate);
-  matmul2d<spec, execution_simdgroup> mma;
+  QD_TILE(spec, 16, true) mma;
   auto left = mma.get_left_input_cooperative_tensor<bfloat, bfloat, float>();
   auto right = mma.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
   auto acc = mpp_accumulator(mma, left, right);
@@ -191,7 +191,7 @@ kernel void affine_short_nax_fast(device const bfloat *x,
   constexpr auto spec = matmul2d_descriptor(
       16, 32, 16, false, true, true,
       matmul2d_descriptor::mode::multiply_accumulate);
-  matmul2d<spec, execution_simdgroup> mma;
+  QD_TILE(spec, 16, true) mma;
   auto left = mma.get_left_input_cooperative_tensor<bfloat, bfloat, float>();
   auto right = mma.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
   auto acc = mpp_accumulator(mma, left, right);

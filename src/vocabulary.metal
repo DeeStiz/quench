@@ -271,7 +271,7 @@ kernel void vocab_project_q6_nax(device const bfloat *hidden, device const uchar
   device const bfloat *x = hidden + p[0] * 2048;
   constexpr auto spec = matmul2d_descriptor(16, 32, 16, false, true, true,
                           matmul2d_descriptor::mode::multiply_accumulate);
-  matmul2d<spec, execution_simdgroup> mma;
+  QD_TILE(spec, 16, true) mma;
   auto left = mma.get_left_input_cooperative_tensor<bfloat, bfloat, float>();
   auto right = mma.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
   auto acc = mpp_accumulator(mma, left, right);
@@ -1054,7 +1054,7 @@ kernel void vocab_project_q6_nax_batch(device const bfloat *hidden,
   constexpr auto spec = matmul2d_descriptor(
       16, 32, 16, false, true, true,
       matmul2d_descriptor::mode::multiply_accumulate);
-  matmul2d<spec, execution_simdgroup> mma;
+  QD_TILE(spec, 16, true) mma;
   auto left = mma.get_left_input_cooperative_tensor<bfloat, bfloat, float>();
   auto right = mma.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
   auto acc = mpp_accumulator(mma, left, right);

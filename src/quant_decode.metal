@@ -303,7 +303,7 @@ kernel void quant_affine_q4_nax(device const B *x,
   constexpr auto spec = matmul2d_descriptor(
       16, 32, 16, false, true, true,
       matmul2d_descriptor::mode::multiply_accumulate);
-  matmul2d<spec, execution_simdgroup> mma;
+  QD_TILE(spec, 16, true) mma;
   auto left = mma.get_left_input_cooperative_tensor<B, B, float>();
   auto right = mma.get_right_input_cooperative_tensor<B, B, float>();
   auto grp = mpp_accumulator(mma, left, right);
@@ -1152,7 +1152,7 @@ kernel void quant_bf16_linear_nax(device const B *x, device const B *w,
   constexpr auto spec = matmul2d_descriptor(
       16, 32, 16, false, true, true,
       matmul2d_descriptor::mode::multiply_accumulate);
-  matmul2d<spec, execution_simdgroup> mma;
+  QD_TILE(spec, 16, true) mma;
   auto left = mma.get_left_input_cooperative_tensor<B, B, float>();
   auto right = mma.get_right_input_cooperative_tensor<B, B, float>();
   auto acc = mpp_accumulator(mma, left, right);
@@ -1253,7 +1253,7 @@ kernel void quant_bf16_glu_nax(device const B *x, device const B *wg,
   constexpr auto spec = matmul2d_descriptor(
       16, 32, 16, false, true, true,
       matmul2d_descriptor::mode::multiply_accumulate);
-  matmul2d<spec, execution_simdgroup> mma;
+  QD_TILE(spec, 16, true) mma;
   auto left = mma.get_left_input_cooperative_tensor<B, B, float>();
   auto right = mma.get_right_input_cooperative_tensor<B, B, float>();
   auto ga = mpp_accumulator(mma, left, right);
