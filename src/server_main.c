@@ -52,6 +52,7 @@
 #include <arpa/inet.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <float.h>
 #include <limits.h>
 #include <math.h>
@@ -1896,6 +1897,31 @@ static void handle(void *context, int fd, sc_place *place) {
   request_free(&r);
 }
 
+// A socket on the port, not listening yet, or -1 once the reason is printed.
+static int bind_port(const char *host, int port) {
+  struct sockaddr_in address = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port)};
+  if (inet_pton(AF_INET, host, &address.sin_addr) != 1) {
+    fprintf(stderr, "--host takes an IPv4 address, not %s\n", host);
+    return -1;
+  }
+  int fd = socket(AF_INET, SOCK_STREAM, 0), one = 1;
+  if (fd >= 0) {
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    if (!bind(fd, (struct sockaddr *)&address, sizeof address))
+      return fd;
+  }
+  int why = errno;
+  if (fd >= 0)
+    close(fd);
+  if (why == EADDRINUSE)
+    fprintf(stderr, "port %d on %s is already in use, perhaps by another quench-server. "
+                    "Stop that program or choose another port with --port.\n", port, host);
+  else
+    fprintf(stderr, "cannot use port %d on %s (--port, --host): %s\n", port, host, strerror(why));
+  return -1;
+}
+
 typedef struct { sc_pool *pool; int listener; } worker_args;
 static void *serve_worker(void *ctx) {
   worker_args *args = ctx;
@@ -2516,6 +2542,14 @@ int main(int argc, char **argv) {
     qs_catalog_close(s.catalog);
     return rc;
   }
+  // Before anything is opened: a second server must not load a second engine
+  // only to find the port taken. The port is let go again, because macOS leaves
+  // the clients of a bound socket that does not listen yet without an answer.
+  cfg.access.bind = host;
+  int listener = bind_port(host, port);
+  if (listener < 0)
+    return 1;
+  close(listener);
   if (sq_gate_init(&s.queue, cfg.queue_depth)) {
     fprintf(stderr, "cannot initialize the generation queue\n");
     return 1;
@@ -2648,14 +2682,10 @@ int main(int argc, char **argv) {
       return 1;
     ql_mark_loaded(&s.lanes, QL_LANE_LLM, llm_resident_bytes(&s, 0));
   }
-  int listener = socket(AF_INET, SOCK_STREAM, 0);
-  int one = 1;
-  setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-  struct sockaddr_in address = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port)};
-  cfg.access.bind = host;
-  if (inet_pton(AF_INET, host, &address.sin_addr) != 1 ||
-      bind(listener, (struct sockaddr *)&address, sizeof address) ||
-      listen(listener, 64)) {
+  listener = bind_port(host, port);
+  if (listener < 0)
+    return 1;
+  if (listen(listener, 64)) {
     fprintf(stderr, "cannot listen on %s:%d: %s\n", host, port, strerror(errno));
     return 1;
   }
