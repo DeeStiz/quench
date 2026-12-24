@@ -508,3 +508,7 @@ src/tune_report.c
 src/tune_report.h
 mk/tuning.mk
 tests/tune_report_test.c
+
+mk/tiles.mk
+src/tile_policy.h
+tests/tile_policy_test.c

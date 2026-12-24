@@ -2,16 +2,16 @@
 
 Quench decides whether it can run on a Mac from the GPU's capabilities. One function, `qd_hardware_support` in [`src/hardware_common.c`](../src/hardware_common.c), gives the verdict that the stage device enforces when it opens (`stage_open` in [`src/stage_device.m`](../src/stage_device.m)) and that [`build/quench check`](memory-planning.md) reports before anything is loaded.
 
-Only one machine has run the engine: a 48 GiB M5 Max. Every other row below comes from Apple's documentation and the SDK headers, with no measurement behind it. If you have another Mac, [you can test it](testing-other-macs.md).
+The reference machine is a 48 GiB M5 Max. A [community report on M1 Max](https://github.com/DeeStiz/quench/issues/51#issuecomment-8015445618) found wrong output at five prompt rows and nonfinite values at nine on 0.3.0. Other rows are capability estimates. If you have another Mac, [you can test it](testing-other-macs.md).
 
 This covers the Metal stage device, which every chat adapter, the decision model and ACE-Music run on. The image, video and voice lanes use MLX C and ONNX Runtime and were not examined here. Fish speech ([`src/fish_gpu.m`](../src/fish_gpu.m)) and the vision tower ([`src/vision_metal.m`](../src/vision_metal.m)) open their own Metal 3 queue and do not consult the verdict.
 
 | Mac | Apple GPU family | Status | Reason |
 | --- | --- | --- | --- |
 | Intel Macs, A-series GPUs up to family 6 | none, or 1–6 | Not supported | No Apple silicon GPU, or a family from before the Metal 4 programming model, which starts at family 7. |
-| M1 | 7 | Expected to work, unverified | Apple documents every Metal feature the engine uses from family 7. The engine has never run there. |
-| M2 | 8 | Expected to work, unverified | As M1. |
-| M3 and M4 | 9 | Expected to work, unverified | As M1. |
+| M1 | 7 | Expected to work, unverified | Apple documents every Metal feature the engine uses from family 7. The new tile paths still need testing on M1. |
+| M2 | 8 | Expected to work, unverified | Documented capabilities only. |
+| M3 and M4 | 9 | Expected to work, unverified | Documented capabilities only. |
 | M5 | 10 | Supported | Verified on an M5 Max with 48 GiB. Base, Pro and other memory sizes are the same family and have not been run. |
 | M6 | 11 | Expected to work, unverified | Newer than the verified family. Family 11 adds FP32 denormal support and compute forward-progress guarantees, which could change a result. |
 | Later chips | 12 and up | Expected to work, unverified | Accepted on their capabilities and reported as "future". This build knows nothing about them. |
@@ -40,7 +40,7 @@ Two more checks happen where the value is first known, when a compute pipeline i
 
 Both print the kernel and the two numbers. Buffer sizes are checked against `maxBufferLength` when each buffer is made. The standalone probe [`src/router_gate.m`](../src/router_gate.m) checks `MTLGPUFamilyMetal4` itself.
 
-**What you see.** On a refused GPU `stage_open` prints `quench: <summary>` and fails, so the generator and server stop before loading a model, and `quench check` exits 1 with the same sentence. On an unverified GPU the engine prints the summary once to standard error and runs. On an M5 it prints nothing. `build/quench hardware` adds the verdict as a `support` object, and `quench check --json` reports `gpu` (`supported`, `unverified`, `unsupported` or `unchecked`), `gpu_generation` and `gpu_summary`.
+**What you see.** On a refused GPU `stage_open` prints `quench: <summary>` and fails, so the generator and server stop before loading a model, and `quench check` exits 1 with the same sentence. On an unverified GPU the engine prints the summary once to standard error. All devices must also pass [kernel qualification](#check-metal-kernels) before inference. `build/quench hardware` adds the verdict as a `support` object, and `quench check --json` reports `gpu` (`supported`, `unverified`, `unsupported` or `unchecked`), `gpu_generation` and `gpu_summary`.
 
 **Chip generation.** On a measured device it comes from the device name ("Apple M4 Pro" gives M4), since family 9 covers both M3 and M4. Otherwise it comes from the family, and a family above 11 is "future".
 
@@ -79,7 +79,7 @@ All can be set explicitly on any chip (`--capacity`, `--chunk`, the other [tunin
 
 ## What is unverified on other chips
 
-- **Any run at all.** No token has been produced on families 7–9 or 11. Apple's offline compiler does turn the 543 kernels without tensor operations into machine code for M1, M2, M3 and M4 (`make older-gpu-test`). It cannot translate the other 98 for any GPU, the M5 included.
+- **Coverage.** The M1 Max report does not establish correctness on family 7. Families 8, 9 and 11 still need native runs. Apple's offline compiler does turn the 543 kernels without tensor operations into machine code for M1, M2, M3 and M4 (`make older-gpu-test`). It cannot translate the other 98 for any GPU, the M5 included.
 - **Tensor operations.** 98 of the 641 kernels, in 20 of the 35 stage shaders (`STAGE_AIR`), reach Metal Performance Primitives `matmul2d`. Apple's tables list tensors and machine-learning encoding from family 7, and the operation is resolved by the OS for the GPU at pipeline build time. Chips before the M5 run it without matrix units, more slowly ([which kernels, and the cost](#kernels-with-tensor-operations)).
 - **Thread groups.** Some Qwen4, NemoChonk, Nemotron-H and Gemma 4 kernels are dispatched with 512 or 1,024 threads in a group, and an M1 or M2 allows fewer when a kernel needs many registers. On December 22, 2026 the offline compiler's register counts put all 29 of them within the limit there. If one did not fit, the engine would stop with the kernel's name and both numbers.
 - **Token parity.** The layout of a cooperative tensor and the accumulation order inside `matmul2d` are the implementation's. Outputs on another family can differ in the last bits, and a greedy token can flip. Parity claims in the other documents are for the M5 Max.
@@ -196,3 +196,13 @@ Metal 4 needs macOS 26. The floor is 26.2 because the library is built with that
 - The Metal compiler's feature macros, by preprocessing with each `-std=`: `bfloat` needs MSL 3.1 and tensors need MSL 4.0, whatever the deployment target.
 - Mesa's Asahi driver for Apple GPUs, [`agx_performance.c`](https://github.com/chaotic-cx/mesa-mirror/blob/main/src/asahi/compiler/agx_performance.c): the most threads per group for each register count.
 - This Mac, December 16, 2026: Apple M5 Max, `applegpu_g17s`, family 10, Metal 4, macOS 27.2.1, 1,024 threads per thread group, 32,768 bytes of thread-group memory, a 30,150,672,384-byte largest buffer and a 40,200,896,512-byte working set on 51,539,607,552 bytes of memory.
+
+## Check Metal kernels
+
+Run `quench check --kernels` on an idle Mac with Quench stopped. No model or download is needed. This GPU test runs the native and portable libraries, prints their CPU-reference results and GPU samples, and returns nonzero if either fails. Include the output in a [hardware report](testing-other-macs.md). A failed candidate is excluded even when it was faster.
+
+The test covers the 16×32 register tiles that Quench fills by lane. It checks nine products across operand types, transpose settings and inner dimensions, Q4 and Q8 projections over 1–16 rows and around 32, 64 and 128 rows, and short causal BF16 attention. These small exact fixtures do not prove end-to-end accuracy. Run the model benchmark separately. Other operations that let Metal handle the layout directly keep their existing implementation.
+
+On first use, the shared stage runtime compares the two implementations before binding model buffers. The portable build exchanges values with SIMD shuffles and accumulates in FP32. Its dot products can round differently. Quench keeps the native implementation unless it fails or the portable one wins the warmed sample by more than 5%. If neither passes, opening the stage fails. The decision under `~/.quench/tuning/tiles-*` depends on both library contents, the GPU and the OS build. A new process repeats a shorter live check. Use the diagnostic to remeasure the default library.
+
+Keep `stages-portable.metallib` next to the default `stages.metallib` when installing by hand. The optional Metal 4.1 library also uses this portable library. A standalone library without the companion must pass qualification on its own.

@@ -23,6 +23,7 @@ void stage_ctx_destroy(qd_stage_ctx *ctx);
 
 const char *stage_open_error(void);
 int stage_open(const char *path);
+int stage_check_kernels(const char *path);
 void stage_close(void);
 
 int stage_buffer(size_t bytes);

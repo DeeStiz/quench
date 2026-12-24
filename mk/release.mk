@@ -42,7 +42,7 @@ release:
 	$(MAKE) QUENCH_ROUTED=1 JSON_LIBS="$$json_libs" $(RELEASE_BINS) $(RELEASE_METALLIBS)
 	@rm -rf "$(RELEASE_DIR)" "$(RELEASE_TARBALL)" "$(RELEASE_SHA256)"
 	@mkdir -p "$(RELEASE_DIR)/docs/assets"
-	@cp $(RELEASE_BINS) build/stages.metallib VERSION LICENSE THIRD_PARTY_NOTICES.md "$(RELEASE_DIR)/"
+	@cp $(RELEASE_BINS) build/stages.metallib build/stages-portable.metallib VERSION LICENSE THIRD_PARTY_NOTICES.md "$(RELEASE_DIR)/"
 	@$(PYTHON) tools/release_files.py readme "$(RELEASE_DIR)/README.md"
 	@cp docs/assets/quench-logo-dark.svg docs/assets/quench-logo-light.svg docs/assets/quench-mark.svg docs/assets/quench-icon-1024.png docs/assets/quench-run.svg "$(RELEASE_DIR)/docs/assets/"
 	@if [ '$(RELEASE_METAL41)' = '1' ]; then \

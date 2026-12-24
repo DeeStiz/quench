@@ -2,6 +2,9 @@
 #import <Metal/Metal.h>
 #include "hardware.h"
 #include "stage_device.h"
+#include "tile_qualification.h"
+#include "tile_policy.h"
+#import <CommonCrypto/CommonDigest.h>
 #include "weight_read.h"
 #include <errno.h>
 #include <libproc.h>
@@ -120,7 +123,7 @@ static uint32_t savedFlatCount, savedFlatCap;
 // pipelines, keyed by metallib identity and GPU. Never retains buffers, slabs,
 // residency sets or StageOps across stage_close.
 static struct {
-  BOOL valid;
+  BOOL valid, qualified;
   dev_t dev;
   ino_t ino;
   off_t size;
@@ -285,7 +288,7 @@ static BOOL pipeline_fits(NSString *name, id<MTLComputePipelineState> p) {
 static char open_error[1024];
 const char *stage_open_error(void) { return open_error; }
 
-int stage_open(const char *path) {
+static int stage_open_raw(const char *path) {
   @autoreleasepool {
     NSError *error = nil;
     open_error[0] = 0;
@@ -334,6 +337,7 @@ int stage_open(const char *path) {
       pipelines = [NSMutableDictionary new];
       if (compiler && allowProcCache && hasStat) {
         pipelineCache.valid = YES;
+        pipelineCache.qualified = NO;
         pipelineCache.dev = libStat.st_dev;
         pipelineCache.ino = libStat.st_ino;
         pipelineCache.size = libStat.st_size;
@@ -385,6 +389,147 @@ int stage_open(const char *path) {
     freeCount = retiringCount = slotsMade = 0;
     generation = ++next_generation;
     return 0;
+  }
+}
+
+// Keep the fast kernels byte-for-byte on the inference path. Reject an
+// incorrect library before any adapter can bind weights or capture graphs.
+static int qualified_open(const char *path, const char *label, int full, double *timing) {
+  if (stage_open_raw(path))
+    return -1;
+  if (!full && pipelineCache.qualified && library == pipelineCache.library)
+    return 0;
+  if (tile_qualify(full, label, timing)) {
+    snprintf(open_error, sizeof open_error, "%s Metal tiles failed the CPU reference", label);
+    if (library == pipelineCache.library)
+      pipelineCache.qualified = NO;
+    return -1;
+  }
+  // No user buffers exist yet. Discard the fixtures without shifting any
+  // adapter buffer indices or leaving probe dispatches on the command list.
+  stage_truncate_ops(0);
+  for (id<MTLBuffer> buffer in buffers)
+    [residency removeAllocation:buffer];
+  [buffers removeAllObjects];
+  residencyDirty = YES;
+  if (library == pipelineCache.library)
+    pipelineCache.qualified = YES;
+  return 0;
+}
+
+// Only substitute a peer of the stock library, never a caller's custom
+// metallib. The portable implementation targets the minimum deployment OS.
+static int portable_path(const char *path, char *out) {
+  char resolved[PATH_MAX];
+  struct stat a, b;
+  if (!realpath(path, resolved) || stat(resolved, &a))
+    return -1;
+  char *slash = strrchr(resolved, '/');
+  if (!slash || strcmp(slash + 1, "stages.metallib"))
+    return -1;
+  *slash = 0;
+  slash = strrchr(resolved, '/');
+  if (slash && (!strcmp(slash + 1, "metal41") || !strcmp(slash + 1, "metal273")))
+    *slash = 0;
+  int n = snprintf(out, PATH_MAX, "%s/stages-portable.metallib", resolved);
+  return n > 0 && n < PATH_MAX && !lstat(out, &b) && S_ISREG(b.st_mode) &&
+         b.st_uid == a.st_uid && !(b.st_mode & 0022) ? 0 : -1;
+}
+
+// The process cache above is for compiled pipelines. This separate cache
+// saves the result of the full fixture sweep, never a path or executable.
+// A fresh process still has to pass the short live checks before use.
+static NSString *tile_record(const char *path, const char *other) {
+  const char *home = getenv("HOME");
+  id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+  const char *disabled = getenv("QUENCH_NO_PIPELINE_CACHE");
+  if (!home || home[0] != '/' || !device || (disabled && *disabled && strcmp(disabled, "0")))
+    return nil;
+  NSMutableData *key = [NSMutableData data];
+  NSString *os = NSProcessInfo.processInfo.operatingSystemVersionString;
+  [key appendData:[[NSString stringWithFormat:@"tiles-v1/%llu/%@/%@",
+                    (unsigned long long)device.registryID, device.name, os]
+                     dataUsingEncoding:NSUTF8StringEncoding]];
+  for (NSString *name in @[@(path), @(other)]) {
+    NSData *lib = [NSData dataWithContentsOfFile:name options:NSDataReadingMappedIfSafe error:nil];
+    if (!lib || lib.length > UINT32_MAX)
+      return nil;
+    unsigned char bytes[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(lib.bytes, (CC_LONG)lib.length, bytes);
+    [key appendBytes:bytes length:sizeof bytes];
+  }
+  unsigned char bytes[CC_SHA256_DIGEST_LENGTH];
+  CC_SHA256(key.bytes, (CC_LONG)key.length, bytes);
+  NSMutableString *file = [NSMutableString stringWithString:@"tiles-"];
+  for (size_t i = 0; i < sizeof bytes; ++i)
+    [file appendFormat:@"%02x", bytes[i]];
+  NSString *dir = [@(home) stringByAppendingPathComponent:@".quench/tuning"];
+  if (![NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES
+                                               attributes:nil error:nil])
+    return nil;
+  return [dir stringByAppendingPathComponent:file];
+}
+
+static int select_tiles(const char *path, int diagnostic) {
+  char other[PATH_MAX];
+  if (portable_path(path, other)) {
+    if (diagnostic) {
+      fprintf(stderr, "missing or unsafe stages-portable.metallib\n");
+      return 1;
+    }
+    return qualified_open(path, "standalone", 1, NULL);
+  }
+  NSString *record = tile_record(path, other);
+  if (!diagnostic && record) {
+    NSData *cached = [NSData dataWithContentsOfFile:record];
+    unsigned char choice = cached.length == 1 ? *(const unsigned char *)cached.bytes : 0;
+    if (choice == QD_TILE_SIMD || choice == QD_TILE_NATIVE) {
+      int simd = choice == QD_TILE_SIMD;
+      if (!qualified_open(simd ? other : path, simd ? "portable" : "native", 0, NULL)) {
+        if (simd)
+          fprintf(stderr, "quench: using qualified portable SIMD tiles\n");
+        return 0;
+      }
+      stage_close();
+      [NSFileManager.defaultManager removeItemAtPath:record error:nil];
+    }
+  }
+  int full = diagnostic ? 2 : 1;
+  double n = 0, s = 0;
+  int native = !qualified_open(path, "native", full, &n);
+  if (!native)
+    fprintf(stderr, "quench: native: %s\n", stage_open_error());
+  stage_close();
+  int simd = !qualified_open(other, "portable", full, &s);
+  if (!simd)
+    fprintf(stderr, "quench: portable: %s\n", stage_open_error());
+  stage_close();
+  unsigned char choice = (unsigned char)qd_tile_choice(native, simd, n, s);
+  if (diagnostic)
+    printf("GPU sample (us): native %.1f portable %.1f. Selected: %s\n", n * 1e6, s * 1e6,
+           choice == QD_TILE_NATIVE ? "native" : choice == QD_TILE_SIMD ? "portable" : "none");
+  if (!choice) {
+    snprintf(open_error, sizeof open_error, "neither Metal tile implementation passed qualification");
+    return diagnostic ? 1 : -1;
+  }
+  if (record)
+    [[NSData dataWithBytes:&choice length:1] writeToFile:record atomically:YES];
+  if (diagnostic)
+    return !native || !simd;
+  if (choice == QD_TILE_SIMD)
+    fprintf(stderr, "quench: using qualified portable SIMD tiles\n");
+  return qualified_open(choice == QD_TILE_NATIVE ? path : other, "selected", 0, NULL);
+}
+
+int stage_open(const char *path) {
+  @autoreleasepool {
+    return select_tiles(path, 0);
+  }
+}
+
+int stage_check_kernels(const char *path) {
+  @autoreleasepool {
+    return select_tiles(path, 1);
   }
 }
 // Fresh storage only. Model state relies on newBufferWithLength:options:

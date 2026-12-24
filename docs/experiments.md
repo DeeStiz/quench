@@ -2,6 +2,23 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## December 23, 2026 — Metal tile qualification
+
+[Issue 51](https://github.com/DeeStiz/quench/issues/51#issuecomment-8015445618) reports a Qwen4 boundary failure on M1 Max. Run [the kernel check](hardware.md#check-metal-kernels) and repeat the ledger there before drawing a conclusion about its cause.
+
+On M5 Max (40 GPU cores, 48 GiB, macOS 27.3 26C62), both implementations passed all exact probes. An earlier portable build failed the first product (3 vs −13) and was excluded. After inlining the shuffle loop and requesting full unrolling, the warmed GPU samples were 151.5 µs native and 3,949.2 µs portable. Native stayed selected. Forced portable Gemma 4 E2B matched 128/128 IDs but took 27.01 s to first ID on a 512-ID synthetic prompt. The optional Metal 4.1 run matched too. Portable is a costly fallback.
+
+Compared with `4db9cb9774a9`, Metal 4.0 library hashes starting `4eda8a1bb5f5` and `45876ff4f0c5`, BF16 KV. On Swift-Qwen4-35B-A3B-oQ4e-mtp (`a31e4d3a4c53`), `quench bench` with 512 ledger tokens, one round and no drafts matched the expected 128/128 on both builds at each chunk of 4, 5, 9 and 512. On synthetic IDs (200 + (37i + floor(i/13)) mod 4000 for i from 0 through 511), each same-chunk comparison matched. Changing the chunk from 4 to 5 changed the continuation on both builds.
+
+Qwen4-35B-A3B-abliterated-oQ4-mtp (config SHA-256 prefix `ceec6164f00a`), embedded depth 2, draft vocabulary 32768, `--no-autotune --chunk 512 --tokens 128`. Four fresh process pairs per input alternating order, all 1,024 IDs matched. Median seconds to first ID exclude setup. Decode rates exclude the first ID.
+
+| Input | First ID, baseline → candidate | Decode IDs/s, baseline → candidate |
+| --- | --- | --- |
+| Merge intervals, 25 tokens | 0.0644 → 0.0654 | 221.13 → 221.58 |
+| Review the first 5,800 characters of bench.c, 1,813 tokens | 0.4989 → 0.4974 | 281.61 → 282.33 |
+
+Median setup was 0.4234 → 0.4350 s and 0.4455 → 0.4455 s respectively with a cached decision. Peak reported Metal allocation rose by 80 KiB to 22,121,955,328 bytes. Thermal state reached fair. Swap stayed at 2356.5 MiB. These short runs show similar throughput. They do not measure cold qualification cost or establish parity for other chips or models.
+
 ## Service and model quality
 
 | Question | Result | Decision |

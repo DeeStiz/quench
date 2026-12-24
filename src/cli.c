@@ -38,6 +38,7 @@ void quench_help(FILE *out) {
         "  run MODEL [PROMPT]         Ask one question, or chat when there is no prompt\n"
         "  serve MODEL [options]      Start the OpenAI- and Anthropic-compatible server\n"
         "  check MODEL [options]      Show a model's memory use and longest context\n"
+        "  check --kernels            Check Metal tile products without loading a model\n"
         "  bench MODEL [options]      Measure a model's speed, check its output and print a report\n"
 #ifdef __APPLE__
         "  tune [options]             Measure this Mac and save faster Qwen4 settings\n"

@@ -40,7 +40,7 @@ inline void kv_score_step(thread F8 &c0, thread F8 &c1, B8 a, B8 b0, B8 b1) {
   constexpr auto spec =
       matmul2d_descriptor(16, 32, 16, false, true, false,
                           matmul2d_descriptor::mode::multiply_accumulate);
-  matmul2d<spec, execution_simdgroup> op;
+  QD_TILE(spec, 16, true) op;
   auto left = op.get_left_input_cooperative_tensor<B, B, float>();
   auto right = op.get_right_input_cooperative_tensor<B, B, float>();
   auto acc = mpp_accumulator(op, left, right);
@@ -66,7 +66,7 @@ inline void kv_value_step(thread F8 &c0, thread F8 &c1, vec<T, 8> w, B8 v0, B8 v
   constexpr auto spec =
       matmul2d_descriptor(16, 32, 16, false, false, true,
                           matmul2d_descriptor::mode::multiply_accumulate);
-  matmul2d<spec, execution_simdgroup> op;
+  QD_TILE(spec, 16, false) op;
   auto left = op.template get_left_input_cooperative_tensor<T, B, float>();
   auto right = op.template get_right_input_cooperative_tensor<T, B, float>();
   auto acc = mpp_accumulator(op, left, right);

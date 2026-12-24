@@ -2,6 +2,10 @@
 // (and with how much context) it runs on this Mac. Reads config.json and
 // safetensors headers only.
 #include "check.h"
+#ifdef __APPLE__
+#include "program_path.h"
+#include <unistd.h>
+#endif
 #include "mistral5_config.h"
 
 #include "checkpoint.h"
@@ -29,6 +33,7 @@ static int usage(FILE *out, int status) {
         "                    [--no-dspark] [--plain] [--prompt N [--tokens N]]\n"
         "                    [--expert-bits B] [--rest-bits B] [--no-vision] [--no-mtp]\n"
         "                    [--memory-gib G [--gpu-family N]] [--json]\n"
+        "       quench check --kernels  (model-free Metal check on an idle Mac)\n"
         "  Plans MODEL's memory on this Mac, or on a Mac with G GiB of unified memory\n"
         "  and Apple GPU family N (7 = M1, 8 = M2, 9 = M3 and M4, 10 = M5, 11 = M6).\n"
         "  --prompt plans the graph scratch of one request of N prompt IDs (and --tokens\n"
@@ -444,6 +449,15 @@ static int check_speech(const char *dir, const qd_hardware *hw, int json, uint32
 int quench_check_main(int argc, char **argv) {
   if (argc < 3 || !strcmp(argv[2], "--help") || !strcmp(argv[2], "-h"))
     return usage(argc < 3 ? stderr : stdout, argc < 3 ? 2 : 0);
+  if (argc == 3 && !strcmp(argv[2], "--kernels")) {
+#ifdef __APPLE__
+    char exe[PATH_MAX];
+    if (!qd_beside_program("quench-tune", exe, sizeof exe))
+      execv(exe, argv);
+#endif
+    fputs("quench check --kernels requires a macOS build with quench-tune\n", stderr);
+    return 1;
+  }
   if (argv[2][0] == '-')
     return usage(stderr, 2);
   char folder[4096];
