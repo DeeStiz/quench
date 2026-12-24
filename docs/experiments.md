@@ -2,6 +2,10 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## December 23, 2026 — Operation selection
+
+The first 0.3.1 candidate selected portable attention on an M5 Max after a 5-key value dispatch measured 16.0 µs against native 28.5 µs. The 512-token ledger matched 128/128 at chunks 4, 5, 9 and 512, and all eight embedded-MTP coding pairs matched the previous build at 128 IDs each. Decode medians were within 0.2%. Since this kernel can see up to 127 keys, [operation selection](hardware.md#check-metal-kernels) now requires a second timing win at that boundary. Use [diagnose](commands.md#diagnose-a-model) to collect both measurements.
+
 ## December 23, 2026 — Metal tile qualification
 
 [Issue 51](https://github.com/DeeStiz/quench/issues/51#issuecomment-8015445618) reports a Qwen4 boundary failure on M1 Max. Run [the kernel check](hardware.md#check-metal-kernels) and repeat the ledger there before drawing a conclusion about its cause.

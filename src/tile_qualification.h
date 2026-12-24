@@ -146,6 +146,13 @@ static int tile_fixture(uint32_t *ids, unsigned group, int full) {
 
 // Measure only the final GPU dispatch of each short fixture, after warmup.
 // The layout probe protects unmeasured operations and never promotes on time.
+static double tile_median(double *t) {
+  if (t[0] > t[1]) { double x = t[1]; t[1] = t[0]; t[0] = x; }
+  return t[2] < t[0] ? t[0] : t[2] > t[1] ? t[1] : t[2];
+}
+
+// The extra sample times the same attention kernel with 127 keys. A single
+// 5-key tile cannot establish a win at the far end of its dispatch range.
 static unsigned tile_qualify(int full, double *seconds) {
   uint32_t ids[7];
   for (int i = 0; i < 7; ++i) {
@@ -159,17 +166,23 @@ static unsigned tile_qualify(int full, double *seconds) {
     if (tile_fixture(ids, g, full))
       continue;
     if (seconds && g != QD_LAYOUT) {
-      double t[3];
+      double t[3], longer[3];
       int i = 0;
       for (; i < 3; ++i) {
         if (tile_fixture(ids, g, 0))
           break;
         t[i] = stage_gpu_seconds();
+        if (g == QD_ATTN) {
+          if (tile_attention(ids, 8, 119))
+            break;
+          longer[i] = stage_gpu_seconds();
+        }
       }
       if (i != 3)
         continue;
-      if (t[0] > t[1]) { double x = t[1]; t[1] = t[0]; t[0] = x; }
-      seconds[g] = t[2] < t[0] ? t[0] : t[2] > t[1] ? t[1] : t[2];
+      seconds[g] = tile_median(t);
+      if (g == QD_ATTN)
+        seconds[QD_GROUPS] = tile_median(longer);
     }
     passed |= 1u << g;
   }

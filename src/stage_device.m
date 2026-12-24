@@ -456,7 +456,7 @@ static NSString *tile_record(const char *path, const char *other) {
     return nil;
   NSMutableData *key = [NSMutableData data];
   NSString *os = NSProcessInfo.processInfo.operatingSystemVersionString;
-  [key appendData:[[NSString stringWithFormat:@"tiles-v2/%llu/%@/%@",
+  [key appendData:[[NSString stringWithFormat:@"tiles-v3/%llu/%@/%@",
                     (unsigned long long)device.registryID, device.name, os]
                      dataUsingEncoding:NSUTF8StringEncoding]];
   for (NSString *name in @[@(path), @(other)]) {
@@ -531,7 +531,7 @@ static int select_tiles(const char *path, int diagnostic) {
     [NSFileManager.defaultManager removeItemAtPath:record error:nil];
   }
 
-  double n[QD_GROUPS] = {0}, s[QD_GROUPS] = {0};
+  double n[QD_GROUPS + 1] = {0}, s[QD_GROUPS + 1] = {0};
   unsigned native = qualified_open(path, NULL, 0, 1, n);
   if (native != QD_ALL_TILES)
     fprintf(stderr, "quench: native: %s\n", stage_open_error());
@@ -565,7 +565,8 @@ static int select_tiles(const char *path, int diagnostic) {
                portable & bit ? "PASS" : "FAIL", s[i]*1e6, choice);
     }
     if (diagnostic == 2)
-      puts("}}");
+      printf("},\"attention_127_keys_us\":{\"native\":%.3f,\"portable\":%.3f}}\n",
+             n[QD_GROUPS]*1e6, s[QD_GROUPS]*1e6);
   }
   if (!valid) {
     snprintf(open_error, sizeof open_error, "no qualified Metal tile combination");

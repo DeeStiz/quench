@@ -36,6 +36,8 @@ static inline unsigned qd_tile_routes(unsigned native, unsigned portable,
   for (unsigned i = 0; i < QD_GROUPS; ++i) {
     unsigned bit = 1u << i;
     int choice = qd_tile_choice(native & bit, portable & bit, n[i], s[i]);
+    if (i == QD_ATTN && choice == QD_TILE_SIMD && (native & bit))
+      choice = qd_tile_choice(1, 1, n[QD_GROUPS], s[QD_GROUPS]);
     if (!choice)
       return QD_ALL_TILES + 1;
     if (choice == QD_TILE_SIMD)
