@@ -640,9 +640,11 @@ static int decoder_stream(qd_adapter *a, const qd_engine_request *q, qd_engine_r
                                ts->ids, ts->prompt_count, ts->generated))
     return EFAIL(e, "cannot restore the sampler");
   e->failed = 1;
-  e->reusing = 0;
+  e->reusing = q->reuse && ts->reuse;
   q35_park_clear_live(&e->park);
   q35_park_turn_transfer(&e->park, stage_data, ts->device_state, ts->pos, 1);
+  if (e->reusing)
+    q35_park_adopt(&e->park, ts->ids, ts->prompt_count + ts->generated);
   e->pos = ts->pos;
   memcpy(e->history, ts->ids, ((size_t)ts->prompt_count + ts->generated) * sizeof *ts->ids);
   e->copier.misses = ts->copy_misses;

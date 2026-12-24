@@ -19,4 +19,5 @@ Run locally on the Mac alongside a live `quench-server` (never open the Metal st
 ## Exclusive GPU Suites (`quench-build gpu --consumers-paused -- make <goal>`)
 Require stopping or draining the live `quench-server` on port 8090:
 - `stage-test`, `forward-test`, `reuse-test`, `park-test`, `sampling-test`, `pool-scratch-test`, `scratch-test`, and per-adapter `*-parity-test` / `*-gpu-test` targets.
+- `turn_state_parity_gpu.py` and `turn_resume_reuse_gpu.py`: paused replies, and what they leave for the next turn and for parked conversations. The second takes several models and has a `--dry-run` that needs no GPU.
 - Logits against another implementation, on the real checkpoint: `lfm3-oracle-test`, `inkling2-oracle-test` (run `make inkling2-float32` first for its 32-bit reference, which needs only the CPU).
