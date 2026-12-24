@@ -118,7 +118,7 @@ This is an M5 with an M1's kernel choices, not an M1.
 
 ### 8x8 blocks in the matrix kernels
 
-**Kept: the staged projections and Muse Glimmer's multiply 8×8 blocks directly in the matrix library.** That library is what M1 to M4 use. It has not run on one of them yet with this change. The native and scalar libraries are byte for byte the same as before, so an M5 or M6 on native kernels sees no change.
+**Kept: the staged projections and Muse Glimmer's multiply 8×8 blocks directly in the matrix library.** That library is what M1 to M4 use, and [an M1 Max](#the-new-kernels-on-an-m1-max) now reads prompts four to nine times as fast. The native and scalar libraries are byte for byte the same as before, so an M5 or M6 on native kernels sees no change.
 
 The fixed cost [below](#short-prompts-on-matrix-kernels) came mostly from imitating the M5's 16×32 tile. Every product shuffled its operands and its running sums between SIMD lanes. In Apple's offline compiler one imitated tile is about 13,000 bytes of M1 Max code, of which the 16 matrix products are about 128. The new routine (`src/matrix_blocks.h`) unpacks FP32 weights straight into `simdgroup_float8x8`, gives each SIMD group 8 output channels, keeps the sums in registers for the whole row and uses no threadgroup memory. The fused expert kernel also skips blocks of 8 rows that hold only padding.
 
@@ -180,6 +180,23 @@ Whole prompts on the same Mac, all groups forced to matrix kernels, one run each
 - All five replies were identical. Five rows are still fastest, so the limit stays.
 - Four-row prompt steps use `mg15_q4_matvec`, which reads all the weights again at each step. It has no tile to imitate and is the same in every library, so this change does not help it.
 
+#### The new kernels on an M1 Max
+
+The [32-core M1 Max](https://github.com/DeeStiz/quench/issues/51#issuecomment-8040868788) ran the released 0.3.4 (`f00f10ecfae4`) on macOS 27.3.1 with `Qwen4-35B-A3B-oQ4e-mtp`, no draft, thermal state nominal and no swap. Seconds to the first token, medians of three rounds on 0.3.4 except one for chunk 9. On 0.3.3 the last two rows are one round:
+
+| Prompt | Chunk | 0.3.3 | 0.3.4 |
+| --- | --- | --- | --- |
+| 512 | 4 | 9.32 | 9.30 |
+| 512 | 5 | 14.38 | 14.35 |
+| 512 | 9 | timed out | 7.30 |
+| 512 | 512 | 10.04 | 1.16 |
+| 2,048 | 2,048 | 23.72 | 5.41 |
+
+- Every round matched 128 of 128 tokens, and all 14 groups chose matrix kernels. Replies stayed at 58 to 61 tokens/s.
+- The server found wide steps faster at every length it measured, so it sets no four-row limit there.
+- GPU time of a 128-token prompt in one chunk fell from 7.79 to 0.35 s. `affine_staged_q8` is now 26% of it, `affine_staged_q4_glu_dual32` 16% and `affine_staged_q4` 10%. `attention_dense_staged` is 5% there, but its share grows with the length: in the qualification fixture it takes 1.75 ms, where the staged projections take 0.03 to 0.08.
+- In a four-row step `affine_short_batch` is 67% of the GPU time. It is the same in every library.
+
 **Dropped: the new kernels on an M5.** Its own were faster at every length. The new fused expert kernel took 1.07 times as long as native at 64 rows, 1.13 at 128, 2.1 at 512 and 3.5 at 2,048. `affine_staged_q4` took 1.5 to 2.8 times as long.
 
 ### Short prompts on matrix kernels
@@ -227,7 +244,7 @@ M5 Max, macOS 27.3, live server stopped, BF16 KV, all 14 groups forced to matrix
 - Glimmer's prompt took 7.2 to 7.5 s on matrix kernels against 0.25 s on native ones, and four rows were no faster (7.28 s). The [two causes differ](#8x8-blocks-in-the-matrix-kernels).
 - Qwen4 checks at most eight rows and has short kernels up to there. With DFlash2 on matrix kernels it replied at 74 to 166 tokens/s on the three longer chats, against 185 to 250 with its MTP head. DFlash2 was not timed on native kernels in these runs, so this may not be about the kernels.
 
-Neither limit has run on an M1 yet.
+With the new kernels, [an M1 Max](#the-new-kernels-on-an-m1-max) measured no length at which four rows are faster. Glimmer's limit has not run on an M1 yet.
 
 ### Fallback and diagnostic checks
 
