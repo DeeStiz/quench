@@ -1,6 +1,6 @@
 # Test Quench on another Mac
 
-An [M1 Max report](https://github.com/DeeStiz/quench/issues/51#issuecomment-8015445618) found Qwen4 incorrect at five rows and nonfinite at nine on 0.3.0. On 0.3.3 and [0.3.4](https://github.com/DeeStiz/quench/issues/51#issuecomment-8040868788) an M1 Max with macOS 27 gives the right output at every prompt chunk tested (4, 5, 9, 512 and 2,048). The reports are from Macs with [32](https://github.com/DeeStiz/quench/issues/51#issuecomment-8033104159) and [24](https://github.com/DeeStiz/quench/issues/51#issuecomment-8034105494) GPU cores, and [both](https://github.com/DeeStiz/quench/issues/51#issuecomment-8041412159) have run 0.3.4. No M1 has run 0.3.5, which has new attention kernels. Other M1 chips are untested. Please include [`quench check --kernels`](hardware.md#check-metal-kernels) results with new reports. M1 to M4 have everything it needs [on paper](hardware.md), and M6 should work too, but support remains unverified. If you have one of these Macs, a test takes about 15 minutes. Every run so far was also on macOS 27, so a report from macOS 26 helps whatever the chip.
+An [M1 Max report](https://github.com/DeeStiz/quench/issues/51#issuecomment-8015445618) found Qwen4 incorrect at five rows and nonfinite at nine on 0.3.0. On 0.3.3 and [0.3.4](https://github.com/DeeStiz/quench/issues/51#issuecomment-8040868788) an M1 Max with macOS 27 gives the right output at every prompt chunk tested (4, 5, 9, 512 and 2,048). The reports are from Macs with [32](https://github.com/DeeStiz/quench/issues/51#issuecomment-8033104159) and [24](https://github.com/DeeStiz/quench/issues/51#issuecomment-8034105494) GPU cores, and [both](https://github.com/DeeStiz/quench/issues/51#issuecomment-8041412159) have run 0.3.4. [One](https://github.com/DeeStiz/quench/issues/51#issuecomment-8046982225) has run 0.3.5, which has new attention kernels. Other M1 chips are untested. Please include [`quench check --kernels`](hardware.md#check-metal-kernels) results with new reports. M1 to M4 have everything it needs [on paper](hardware.md), and M6 should work too, but support remains unverified. If you have one of these Macs, a test takes about 15 minutes. Every run so far was also on macOS 27, so a report from macOS 26 helps whatever the chip.
 
 You need macOS 26.2 or newer and at least 8 GB of memory.
 
@@ -16,6 +16,8 @@ quench diagnose "$MODEL" --report > quench-report.json
 For issue #51 compare the 512-token, chunk-4 result to the previous correct run. Check chunks 5, 9 and 512 separately. Avoid comparing the speed of incorrect outputs.
 
 With a Qwen4 model there is one more result to send. Run `quench-server "$MODEL" --explain` and wait until it serves. The first start measures for up to a few minutes. Then copy the line that says which prompts go four rows at a time, or that every length uses wide steps, and stop it with Control-C.
+
+To compare reply speed with and without drafts on Qwen4, run `quench-generate` once as it is and once with `--mtp 0`, with 128 tokens or more. Leave out `--mtp 2`: it checks drafts one at a time and is slower than no drafts.
 
 ## Run the test
 
