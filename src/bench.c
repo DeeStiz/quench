@@ -367,6 +367,7 @@ static const char *switch_value(int which, char out[24]) {
 typedef enum { NOT_RUN = 0, RAN, FAILED } run_status;
 
 typedef struct {
+  uint32_t requested;
   uint32_t length, step; // prompt tokens, and how many of them the GPU read at once
   run_status status;
   uint32_t rounds, matching; // rounds that finished; fewest reply tokens as expected in one
@@ -391,8 +392,8 @@ static volatile sig_atomic_t child, interrupted;
 static void on_signal(int number) {
   interrupted = 1;
   if (child > 0)
-    kill((pid_t)child, SIGTERM);
-  if (number != SIGINT)
+    kill((pid_t)child, number == SIGALRM ? SIGKILL : SIGTERM);
+  if (number != SIGINT && number != SIGALRM)
     _exit(128 + number);
 }
 
@@ -546,6 +547,7 @@ static void run_length(bench *b, const uint32_t *ids, uint32_t rounds, outcome *
   // Held until child is set, so a Ctrl-C here cannot leave the process behind.
   sigset_t held, before;
   sigemptyset(&held);
+  sigaddset(&held, SIGALRM);
   sigaddset(&held, SIGINT);
   sigaddset(&held, SIGTERM);
   sigaddset(&held, SIGHUP);
@@ -611,6 +613,7 @@ static double median(const double *values, uint32_t count) {
 // ---- The report ----
 
 typedef struct {
+  json_t *tiles;
   const bench *b;
   const outcome *runs;
   uint32_t count, rounds;
@@ -656,7 +659,7 @@ static int as_expected(const report *r) {
   int ran = 0;
   for (uint32_t i = 0; i < r->count; ++i) {
     const outcome *o = &r->runs[i];
-    if (o->status == FAILED || (o->status == RAN && o->matching < REPLY))
+    if ((r->tiles && o->status != RAN) || o->status == FAILED || (o->status == RAN && o->matching < REPLY))
       return 0;
     ran |= o->status == RAN;
   }
@@ -681,8 +684,12 @@ static int print_json(const report *r) {
     json_object_set_new(one, "status", json_string(o->status == RAN      ? "ran"
                                                    : o->status == FAILED ? "failed"
                                                                          : "not run"));
+    if (r->tiles)
+      json_object_set_new(one, "requested_chunk", number_or_null(o->requested));
     if (o->note[0])
-      json_object_set_new(one, "reason", json_string(o->note));
+      json_object_set_new(one, "reason", json_string(!r->tiles ? o->note :
+          strstr(o->note, "nonfinite") ? "nonfinite" :
+          o->status == NOT_RUN ? "skipped" : "generation failed"));
     if (o->rounds) {
       double first = median(o->first, o->rounds);
       json_object_set_new(one, "prompt_step", number_or_null(o->step));
@@ -725,6 +732,27 @@ static int print_json(const report *r) {
       (json_int_t)r->after.swap_used, "written_bytes",
       (json_int_t)(r->after.swapped_out - r->before.swapped_out),
       "server_running", r->server);
+  if (out && r->tiles) {
+    json_object_del(json_object_get(out, "model"), "name");
+    json_object_del(json_object_get(out, "model"), "format");
+    json_object_del(json_object_get(out, "settings"), "switches");
+    json_object_set(out, "kernels", r->tiles);
+    double best = 0;
+    uint32_t chunk = 0;
+    for (uint32_t i = 0; i < r->count; ++i) {
+      const outcome *o = &r->runs[i];
+      if (o->length != 512 || o->status != RAN || o->matching != REPLY ||
+          o->rounds < 2 || o->step != o->requested)
+        continue;
+      double cost = median(o->first, o->rounds) + (REPLY-1) / median(o->reply, o->rounds);
+      if (!best || cost < best) {
+        best = cost;
+        chunk = o->step;
+      }
+    }
+    json_object_set_new(out, "recommended_chunk_512", number_or_null(chunk));
+    json_object_set_new(out, "interrupted", json_boolean(interrupted));
+  }
   int bad = !out || json_dumpf(out, stdout, JSON_INDENT(2) | JSON_REAL_PRECISION(6)) || puts("") < 0;
   json_decref(out);
   if (bad)
@@ -877,7 +905,45 @@ static int too_large(qd_plan_context *plan, const qd_hardware *hw, const bench *
   return 1;
 }
 
-int quench_bench_main(int argc, char **argv) {
+// Isolate Metal from the CLI. A failed or timed-out helper cannot leave an
+// open stage behind. Only structured results go into the shareable report.
+static json_t *diagnose_tiles(void) {
+  char helper[PATH_MAX];
+  if (qd_beside_program("quench-tune", helper, sizeof helper))
+    return NULL;
+  FILE *file = tmpfile();
+  if (!file)
+    return NULL;
+  sigset_t held, before;
+  sigfillset(&held);
+  sigprocmask(SIG_BLOCK, &held, &before);
+  pid_t pid = interrupted ? -1 : fork();
+  if (!pid) {
+    sigprocmask(SIG_SETMASK, &before, NULL);
+    if (dup2(fileno(file), 1) >= 0)
+      execl(helper, helper, "tile-report", (char *)NULL);
+    _exit(127);
+  }
+  child = pid;
+  sigprocmask(SIG_SETMASK, &before, NULL);
+  int status = -1;
+  while (pid > 0 && waitpid(pid, &status, 0) < 0 && errno == EINTR)
+    ;
+  child = 0;
+  long size = fseek(file, 0, SEEK_END) ? -1 : ftell(file);
+  rewind(file);
+  json_t *result = size > 0 && size < 16384 ? json_loadf(file, JSON_REJECT_DUPLICATES, NULL) : NULL;
+  fclose(file);
+  if (!json_is_object(result) || !json_is_object(json_object_get(result, "operations"))) {
+    json_decref(result);
+    return NULL;
+  }
+  if (status != 0)
+    json_object_set_new(result, "qualified", json_false());
+  return result;
+}
+
+static int measure_model(int argc, char **argv, int diagnose) {
   uint32_t lengths[MAX_LENGTHS], count = sizeof k_lengths / sizeof *k_lengths;
   uint32_t rounds = 3, minutes = 2;
   int json = 0;
@@ -913,6 +979,18 @@ int quench_bench_main(int argc, char **argv) {
   if (!model) {
     fputs("Name the model to measure.\n\n", stderr);
     return bench_usage(stderr, 2);
+  }
+  static const uint32_t steps[] = {4, 5, 9, 512, 0};
+  if (diagnose) {
+    if (cli_port_in_use(SERVER_PORT)) {
+      fprintf(stderr, "Stop the server on port %d before running diagnostics.\n", SERVER_PORT);
+      return 1;
+    }
+    count = sizeof steps / sizeof *steps;
+    for (uint32_t i = 0; i < count; ++i)
+      lengths[i] = steps[i] ? 512 : 2048;
+    minutes = 8;
+    json = 1;
   }
   char dir[PATH_MAX], error[1024];
   if (cli_find_model(model, dir, sizeof dir))
@@ -962,6 +1040,15 @@ int quench_bench_main(int argc, char **argv) {
   sigaction(SIGINT, &stop, NULL);
   sigaction(SIGTERM, &stop, NULL);
   sigaction(SIGHUP, &stop, NULL);
+  if (diagnose) {
+    sigaction(SIGALRM, &stop, NULL);
+    alarm(minutes * 60);
+    r.tiles = diagnose_tiles();
+    if (!r.tiles)
+      r.tiles = json_pack("{s:b}", "qualified", 0);
+    if (!json_is_true(json_object_get(r.tiles, "qualified")))
+      interrupted = 1;
+  }
   fprintf(stderr, "Measuring %s. Leave the Mac idle; this takes about %u minute%s.\n", b.name,
           minutes, minutes == 1 ? "" : "s");
 
@@ -972,6 +1059,8 @@ int quench_bench_main(int argc, char **argv) {
     outcome *o = &runs[i];
     char shown[32];
     o->length = lengths[i];
+    if (diagnose)
+      b.step = o->requested = steps[i];
     if (interrupted) {
       snprintf(o->note, sizeof o->note, "stopped early");
       continue;
@@ -982,9 +1071,9 @@ int quench_bench_main(int argc, char **argv) {
     double spent = cli_now() - started, left = minutes * 60.0 - spent;
     double one = prompt_speed > 0 ? o->length / prompt_speed + REPLY / reply_speed : 0;
     uint32_t fit = rounds;
-    while (one > 0 && fit > 1 && b.overhead + fit * one > left)
+    while (!diagnose && one > 0 && fit > 1 && b.overhead + fit * one > left)
       --fit;
-    if (one > 0 && b.overhead + fit * one > left) {
+    if (!diagnose && one > 0 && b.overhead + fit * one > left) {
       snprintf(o->note, sizeof o->note, "would take too long; add --minutes %.0f",
                (spent + b.overhead + rounds * one) * 1.2 / 60 + 1);
       continue;
@@ -1004,6 +1093,8 @@ int quench_bench_main(int argc, char **argv) {
       reply_speed = median(o->reply, o->rounds);
     }
   }
+  if (diagnose)
+    alarm(0);
   qb_load_read(&r.after);
   qd_plan_close(plan);
   free_ledger(&text);
@@ -1019,5 +1110,16 @@ int quench_bench_main(int argc, char **argv) {
     fputs("\nTo share this result, copy everything from here on.\n\n", stderr);
     print_text(&r);
   }
-  return !bad && as_expected(&r) ? 0 : 1;
+  int ok = !bad && as_expected(&r);
+  json_decref(r.tiles);
+  return ok ? 0 : 1;
+}
+
+int quench_bench_main(int argc, char **argv) {
+  return measure_model(argc, argv, 0);
+}
+
+int quench_diagnose(char *model) {
+  char *args[] = {"quench", "bench", model, "--kv-cache", "bf16", NULL};
+  return measure_model(5, args, 1);
 }

@@ -13,6 +13,10 @@ int main(int argc, char **argv) {
     quench_print_version("quench-tune");
     return 0;
   }
+  if (argc == 2 && !strcmp(argv[1], "tile-report")) {
+    char path[PATH_MAX];
+    return qd_beside_program("stages.metallib", path, sizeof path) || stage_tile_report(path);
+  }
   if (kernel_check(argc, argv)) {
     char path[PATH_MAX];
     return qd_beside_program("stages.metallib", path, sizeof path) ||

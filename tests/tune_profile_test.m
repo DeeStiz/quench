@@ -18,6 +18,8 @@ static void checkChildOutput(void) {
                              "prefill", "bf16", "first_id_s", .25, "decode_wall_s", .5,
                              "mtp");
   assert(result && sample_read(result, &e, plan, 0, 600, 2048, &sample));
+  json_object_set_new(result, "metal_allocated_bytes", json_integer(888));
+  json_object_set_new(result, "peak_process_bytes", json_integer(999));
   json_object_set_new(result, "calibration_build", json_string(QUENCH_VERSION "/" QUENCH_GIT_SHA));
   assert(result && !sample_read(result, &e, plan, 0, 600, 2048, &sample));
   assert(sample.total == .75 && sample.ids[PROBE_TOKENS - 1] == 500 + PROBE_TOKENS - 1);
@@ -68,7 +70,9 @@ int main(void) {
         @{@"cap" : @8,
           @"trials" : @{@"8" : @{@"exact" : @NO}}},
         @"trials", @"cap", 3, 8));
-    qd_probe_result results[] = {{1, 1, {1, 1}}, {1, 1, {.8, .9}}};
+    qd_probe_result results[] = {
+      {1, 1, {1, 1}, {.5,.5}, {.5,.5}, {100,100}},
+      {1, 1, {.8,.9}, {.4,.4}, {.4,.5}, {100,100}}};
     NSDictionary *record = planRecord(@"key", results, 2);
     assert(readWinner(record, @"key", 2) == 1);
     assert(readWinner(record, @"stale", 2) == -1);

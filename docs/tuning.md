@@ -1,5 +1,7 @@
 # Qwen4 tuning
 
+Use the [diagnostic report](commands.md#diagnose-a-model) to compare fixed prompt chunks with plain decoding. Server tuning also checks memory and latency for [combined plans](optimization-policy.md#local-calibration).
+
 Build with `make all build/stages.metallib`. Keep the executables and shader library together. Follow the [GPU procedure](../AGENTS.md) before running calibration or inference on a shared Mac. Hardware inspection and profile display do not submit benchmarks.
 
 ```sh

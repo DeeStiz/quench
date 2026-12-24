@@ -28,6 +28,16 @@ void tune_optimize(qd_arch arch, tune_options options, const char *model,
 
 static void check_candidate_scores(void) {
   const qd_probe_result exact = {.exact = 1, .exercised = 1, .total_s = {100, 100}};
+  qd_probe_result metrics = {.first_s={1,1}, .decode_s={1,1}, .peak_bytes={100,100}};
+  qd_probe_result slower = metrics;
+  slower.first_s[0] = 1.2;
+  assert(qd_plan_regressed(&metrics, &slower));
+  slower = metrics;
+  slower.peak_bytes[1] = 106;
+  assert(qd_plan_regressed(&metrics, &slower));
+  slower = metrics;
+  slower.decode_s[1] = 1.2;
+  assert(qd_plan_regressed(&metrics, &slower));
   qd_probe_result trials[] = {exact, exact, exact, exact};
   assert(qd_best_candidate(trials, 0) == -1);
   assert(qd_best_candidate(NULL, 4) == -1);
@@ -131,6 +141,9 @@ static void check_candidate_matrix(const input *qwen4) {
   assert(has_candidate(out, count, 2048, 8, QD_VERIFY_ROWS_MTP));
   assert(has_candidate(out, count, 1024, 8, QD_VERIFY_ROWS_MTP));
   check_normalized_plans(out, count);
+  count = qd_tile_candidates(x.arch, &x.engine, &x.hw, x.tune, out, 1);
+  assert(has_candidate(out, count, 4, 8, QD_VERIFY_ROWS_ONLY));
+  assert(has_candidate(out, count, 4, 8, QD_VERIFY_ROWS_MTP));
   for (unsigned i = 0; i < count; ++i)
     assert(out[i].copy_gram == 8);
 

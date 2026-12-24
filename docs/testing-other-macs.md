@@ -4,6 +4,16 @@ An [M1 Max report](https://github.com/DeeStiz/quench/issues/51#issuecomment-8015
 
 You need macOS 26.2 or newer and at least 8 GB of memory.
 
+## Retest a known failure
+
+With version 0.3.1 or later and the same checkpoint, stop other GPU work including Quench. Run [the diagnostic](commands.md#diagnose-a-model) and attach the resulting file to the issue even if the command exits with an error.
+
+```sh
+quench diagnose "$MODEL" --report > quench-report.json
+```
+
+For issue #51 compare the 512-token, chunk-4 result to the previous correct run. Check chunks 5, 9 and 512 separately. Avoid comparing the speed of incorrect outputs.
+
 ## Run the test
 
 **1. Install Quench** 0.2.0 or newer, or build it from source. The [README](../README.md) has the commands. If you build it, write `build/quench` for `quench` below.

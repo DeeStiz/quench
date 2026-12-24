@@ -2,7 +2,11 @@
 
 Changes in each release, newest first. The archives and their checksums are on the [releases page](https://github.com/DeeStiz/quench/releases).
 
-## Unreleased
+## 0.3.1
+
+- **Hardware diagnostics.** Run [quench diagnose MODEL --report](docs/commands.md#diagnose-a-model) with the server stopped to check Metal kernels, compare prompt chunks and collect a local JSON report.
+- **Metal compatibility.** Quench checks native and portable tile implementations against CPU references and can combine them by operation. The M1 Max issue still needs confirmation on that hardware.
+- **Automatic model calibration.** Eligible chat models compare complete plans with exact token checks and limits on latency, decode time and memory. The existing KV precision and explicit settings stay in effect.
 
 - **Models you already have.** Quench now finds and runs the models that LM Studio, oMLX, Osaurus and the Hugging Face cache have on your Mac, so you don't need to download them again. `quench list` shows them. See [where models are found](docs/commands.md#where-models-are-found).
 - **Two copies of a model no longer hide it.** With `--models-dir`, a server dropped a model when two folders had the same name. It now offers one and logs the other, and `quench list` shows both folders.

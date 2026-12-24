@@ -32,6 +32,17 @@ static inline int qd_valid_cost(const qd_probe_result *r) {
          r->total_s[0] > 0 && r->total_s[1] > 0;
 }
 
+// A large prefill gain must not hide a sustained decode regression or
+// material memory increase. Never protect a baseline with incorrect IDs.
+static inline int qd_plan_regressed(const qd_probe_result *base, const qd_probe_result *r) {
+  double decode = base->decode_s[0] + base->decode_s[1];
+  double first = base->first_s[0] + base->first_s[1];
+  return (decode > 0 && r->decode_s[0] + r->decode_s[1] > decode * 1.05) ||
+         (first > 0 && r->first_s[0] + r->first_s[1] > first * 1.05) ||
+         (base->peak_bytes[0] && r->peak_bytes[0] > base->peak_bytes[0] * 1.05) ||
+         (base->peak_bytes[1] && r->peak_bytes[1] > base->peak_bytes[1] * 1.05);
+}
+
 // Round two reverses execution order. Prefer baseline on noise, except
 // when an exact candidate can restore parity with the reference.
 static inline int qd_best_candidate(const qd_probe_result *results, unsigned count) {
@@ -43,7 +54,7 @@ static inline int qd_best_candidate(const qd_probe_result *results, unsigned cou
     const qd_probe_result *r = &results[i];
     if (!r->exact || !r->exercised || !qd_valid_cost(r))
       continue;
-    if (results->exact && (r->total_s[0] > .97 * results->total_s[0] ||
+    if (results->exact && (qd_plan_regressed(results, r) || r->total_s[0] > .97 * results->total_s[0] ||
                            r->total_s[1] > .97 * results->total_s[1]))
       continue;
     double sum = r->total_s[0] + r->total_s[1];

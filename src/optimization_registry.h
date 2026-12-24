@@ -57,19 +57,22 @@ static inline int qd_rows_mtp_settings(const qd_engine_options *e) {
 
 // Enumerated routes are probe candidates. The caller checks the checkpoint
 // contract and model memory plan, then qualifies a winner before using it.
-static inline unsigned qd_candidates(qd_arch arch, const qd_engine_options *e,
+static inline unsigned qd_tile_candidates(qd_arch arch, const qd_engine_options *e,
                                       const qd_hardware *h, tune_options tune,
-                                      qd_candidate out[QD_MAX_CANDIDATES]) {
+                                      qd_candidate out[QD_MAX_CANDIDATES], int narrow) {
   out[0] = (qd_candidate){e->chunk, e->copy_gram, QD_VERIFY_FAMILY};
   unsigned operations = qd_optimization_operations(arch);
   if (!operations || tune.disabled || tune.policy != AUTO || !qd_optimization_device(h))
     return 1;
 
   unsigned count = 1;
-  uint32_t smaller = e->chunk >= 1024 && e->chunk <= 2048 && !tune.chunk_set &&
-                             (operations & QD_OPT_CHUNK)
-                         ? e->chunk / 2
-                         : 0;
+  uint32_t smaller = 0;
+  if (!tune.chunk_set && (operations & QD_OPT_CHUNK) && e->chunk <= 2048) {
+    if (narrow && e->chunk > 4)
+      smaller = 4;
+    else if (e->chunk >= 1024)
+      smaller = e->chunk / 2;
+  }
   if (smaller)
     out[count++] = (qd_candidate){smaller, e->copy_gram, QD_VERIFY_FAMILY};
 
@@ -96,6 +99,12 @@ static inline unsigned qd_candidates(qd_arch arch, const qd_engine_options *e,
     }
   }
   return count;
+}
+
+static inline unsigned qd_candidates(qd_arch arch, const qd_engine_options *e,
+                                      const qd_hardware *h, tune_options tune,
+                                      qd_candidate out[QD_MAX_CANDIDATES]) {
+  return qd_tile_candidates(arch, e, h, tune, out, 0);
 }
 
 static inline void qd_apply_candidate(qd_arch arch, qd_engine_options *e,

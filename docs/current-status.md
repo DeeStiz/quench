@@ -1,6 +1,6 @@
 # Current status
 
-December 22, 2026
+December 23, 2026
 
 This page says what is true of `main` now and what is still open. Results and dropped ideas go in [experiments](experiments.md). Older reports are in the [archive](archive/README.md), including [this page before it was shortened](archive/status-2026-12.md) and its [change log for December 17–21](archive/status-2026-12.md#december-17-changes).
 
@@ -92,5 +92,5 @@ This is the only list of open work. When an item ships or is dropped, delete it 
 ### Memory and hardware
 
 - **Planner calibration.** Measure Qwen4's scratch for every tail width on the real checkpoint, and at full 64K and 128K contexts. Add `plan_probe` rows for Qwen3-TTS and Nemotron Decision ([calibration](memory-planning.md#calibration-m5-max-48-gib-december-20-2026)).
-- **Other Macs.** Recheck the [M1 Max failure](https://github.com/DeeStiz/quench/issues/51#issuecomment-8015445618) with [kernel qualification](hardware.md#check-metal-kernels) and the ledger at chunks 4, 5 and 9. Get the [test](testing-other-macs.md) run on M1–M4 and M6. Then choose Qwen3.5's prompt kernels from the speeds it reports, not from the chip's family, and decide whether other models need [prompt kernels without tensor operations](hardware.md#kernels-with-tensor-operations).
+- **Other Macs.** Recheck the [M1 Max failure](https://github.com/DeeStiz/quench/issues/51#issuecomment-8015445618) with [the diagnostic report](commands.md#diagnose-a-model). Get the [test](testing-other-macs.md) run on M1–M4 and M6. Then choose Qwen3.5's prompt kernels from the speeds it reports, not from the chip's family, and decide whether other models need [prompt kernels without tensor operations](hardware.md#kernels-with-tensor-operations).
 - **Not measured yet.** SSD KV spill and [oQ6](qwen4.md#what-oq6-could-fit-on-48-gib) have no recorded run. Keep them out of supported configurations until they do. (Software-unpacked FP8 indexer keys for Qwen4 were [measured and dropped](experiments.md#december-23-2026-qwen4-lightning-indexer-pooling-fusion-fp8-bank-and-2-pass-block-selection) on M5 Max.)

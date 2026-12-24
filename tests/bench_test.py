@@ -281,6 +281,30 @@ class BenchTests(unittest.TestCase):
                             (self.root / "plain", "Model: plain (Qwen3.5, bfloat16,")):
             self.assertIn(line, self.bench(str(given) + "/", "--lengths", "512", "--rounds", "1").stdout)
 
+    def test_diagnose(self):
+        helper = self.bin / "quench-tune"
+        helper.write_text(f"#!{sys.executable}\n" +
+                          """print('{"qualified":true,"operations":{}}')\n""")
+        helper.chmod(0o755)
+        for mode in ("", "wrong", "fail", "crash"):
+            p = subprocess.run([self.bin / "quench", "diagnose", "publisher/tiny", "--report"],
+                               env=dict(self.env, STUB_MODE=mode), capture_output=True,
+                               text=True, timeout=20)
+            self.assertEqual(p.returncode, int(bool(mode)), p.stderr)
+            data = json.loads(p.stdout)
+            self.assertEqual([row["requested_chunk"] for row in data["lengths"]],
+                             [4, 5, 9, 512, None])
+            self.assertEqual(data["output_as_expected"], not mode)
+            self.assertEqual(data["recommended_chunk_512"], None if mode else 4)
+            self.assertNotIn("tiny", p.stdout)
+            self.assertNotIn(str(self.root), p.stdout)
+            self.assertNotIn("My Disk", p.stdout)
+        helper.unlink()
+        p = subprocess.run([self.bin / "quench", "diagnose", "publisher/tiny", "--report"],
+                           env=self.env, capture_output=True, text=True, timeout=5)
+        self.assertEqual(p.returncode, 1)
+        self.assertFalse(json.loads(p.stdout)["kernels"]["qualified"])
+
     def test_usage(self):
         self.assertIn("usage: quench bench", self.bench("--help").stdout)
         for bad in ([], ["publisher/tiny", "--lengths", "64"], ["publisher/tiny", "--lengths", "512,x"],
