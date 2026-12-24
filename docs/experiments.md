@@ -80,6 +80,19 @@ On 96 input IDs with four-row prefill, single paired checks of copy decode speed
 
 All 67 generator runs (including four Glimmer reruns) matched their same-input greedy controls across 128 output IDs each. We checked plain decoding on all seven checkpoints and eight-row DFlash2 on LFM3 and Glimmer. Copy limits of one, three and seven held with one-row prompts on Qwen3 and LFM3 and with 1,072 IDs crossing Gemma's sliding window at four rows. Metal allocations increased by 1.1 MiB on narrow Qwen3 and 14.4 MiB on narrow Glimmer, with no change on wide Qwen3. Thermal state was nominal or fair. Swap rose from 1,861 to 4,410 MiB over the multi-model run. We did not remeasure Inkling-2 or Qwen4, which already reserve eight rows for normal verification. Qwen4's optional `--bulk-copy` continues to use the prefill kernels and their size limit.
 
+### When the longer check runs
+
+The 2,048-token check took the 100-second budget past its end on slower Macs. By our estimate, that happened once a wide chunk needed about 20 s for 512 tokens. The server then kept that chunk, saved nothing and searched again at the next start. We changed two things:
+
+- Four rows that read both shorter prompts at least twice as fast skip the check. Going from 512 to 2,048 rows made wide chunks 1.33 times as fast [below](#four-rows-against-wide-chunks), too little to change that answer.
+- A check that runs out of time saves the current plan.
+
+Running the four-row trial first and stopping the wide one early would not be enough. By the same estimate it runs past the budget at about the same speed.
+
+One server start each on `Qwen3-0.6B-4bit` with an empty plan cache, M5 Max, 8,192 positions. On the forced mixed path four rows took 0.27 and 0.28 s to the first token against 7.81 and 7.96 s, were chosen without the longer check, and the server was ready after 19 s (51.69 s before, at 4,096 positions). Native kernels kept 2,048 rows and were ready after 2 s. Running out of time was not reproduced with a model. Unit tests cover what it saves.
+
+Nemotron-H now reserves its verification block for the end of the context, where attention splits into 64 parts instead of 4. With an eight-row chunk the plan for Lightning grows by 8.5 MB. A 2,048-row chunk already holds it.
+
 ### Four rows against wide chunks
 
 M5 Max, macOS 27.3, live server stopped, `Swift-Qwen4-35B-A3B-oQ4e-mtp`, BF16 KV, no draft, `quench bench` with 128 reply tokens and an explicit `--chunk`. The kernel choice was forced in a private tuning directory. "0.3.2 on M1" puts the layout group and the four new groups on the scalar path and the other nine on matrix kernels, as 0.3.2 chose on the M1 Max. "Matrix" puts all 14 there. Two passes ran in opposite orders (4, 2,048, 512, then back), the second at thermal state fair. Seconds to the first token:
@@ -96,7 +109,7 @@ M5 Max, macOS 27.3, live server stopped, `Swift-Qwen4-35B-A3B-oQ4e-mtp`, BF16 KV
 
 - With 0.3.2's choices a wide chunk took 5.5 times as long as four rows. The M1 Max reported 6.2 times (57.80 against 9.31 s), so the scalar expert and attention kernels explain its slow prompts. Matrix kernels made the wide chunk 10.8 times as fast and four rows no faster, since their main kernel, `affine_short_batch`, is the same in every library.
 - On matrix kernels four rows lose at every length here, but won one of two comparisons at 160 tokens. That comparison set the chunk for every prompt. The server now tries four rows only where a kernel for wide chunks is on the scalar path, on 512 tokens.
-- All 26 timed replies matched 128 of 128 tokens. In the first pass the reply speeds of the three chunks were within 1.2% of each other, so the 5% limit on decode time, which decided the other comparison, was judging noise. It no longer applies to a plan that only changes the prompt to four rows.
+- All 26 timed replies matched 128 of 128 tokens. In the first pass the reply speeds of the three chunks were within 1.2% of each other, so the 5% limit on decode time, which decided the other comparison, was judging noise. It no longer applies to four rows with plain decoding. With drafts it still does: four rows also capped copied drafts at three then, so part of that loss was real ([fixed since](#independent-verification-width)).
 - Calibration from `quench-generate` and `quench bench` was dropped too. A comparison without a winner is not saved, so each run could repeat a search of up to 100 seconds, and `quench bench` counted that time against the longer prompts.
 
 The changed server then opened `Qwen3-0.6B-4bit` with an empty cache for each set of kernels. On matrix and native kernels it kept a chunk of 2,048. With 0.3.2's choices it measured 0.27 s for four rows against 7.9 s on 512 tokens, and took four.

@@ -283,7 +283,10 @@ static void nemotron_h(void) {
   g->scratch = pool(&f, &narrow);
   assert(!nh_graph_prime(g, 4, 1, ops, NH_MAX_OPS));
   uint32_t calls = narrow.calls, verify_count;
-  assert(!nh_graph_forward(g, 0, NH_VERIFY_ROWS, NH_VERIFY, ops, NH_MAX_OPS, &verify_count));
+  static const uint32_t starts[] = {0, 1016, 4088, 16376, 65528}; // each number of parts
+  for (size_t i = 0; i < sizeof starts / sizeof *starts; ++i)
+    assert(!nh_graph_forward(g, starts[i], NH_VERIFY_ROWS, NH_VERIFY, ops, NH_MAX_OPS,
+                             &verify_count));
   assert(narrow.calls == calls);
   qd_scratch_free(&g->scratch);
 

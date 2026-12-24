@@ -370,6 +370,22 @@ static int global_change(qd_arch arch, uint32_t old, uint32_t next) {
   return next != old && (arch != QD_ARCH_QWEN4 || next == 4);
 }
 
+// Reading both shorter prompts in half the time settles the longer one too:
+// wide chunks gained 1.33 times from 512 to 2,048 rows (docs/experiments.md).
+static int clear_win(const qd_probe_result *base, const qd_probe_result *trial) {
+  return trial->first_s[0] <= .5 * base->first_s[0] && trial->first_s[1] <= .5 * base->first_s[1];
+}
+
+// Rule out the plans that change every prompt's chunk. The saved result then
+// spares the next start a check that would not finish either.
+static int keep_chunk(qd_arch arch, const qd_candidate *candidates, size_t count,
+                      qd_probe_result *results) {
+  for (size_t k = 1; k < count; ++k)
+    if (global_change(arch, candidates[0].chunk, candidates[k].chunk))
+      results[k].exercised = 0;
+  return 0;
+}
+
 int qd_probe_candidates(qd_arch arch, const char *directory, const char *library,
                         const qd_engine_options *e,
                         const qd_candidate *candidates, size_t count,
@@ -483,27 +499,31 @@ int qd_probe_candidates(qd_arch arch, const char *directory, const char *library
   for (size_t k = 1; k < count; ++k)
     results[k].prefill_only = qd_plain_prefill_change(e, base, candidates[k]);
   int best = qd_best_candidate(results, count);
-  if (best <= 0 || !global_change(arch, base.chunk, candidates[best].chunk))
+  if (best <= 0 || !global_change(arch, base.chunk, candidates[best].chunk) ||
+      clear_win(&results[0], &results[best]))
     return 0;
   if (e->capacity < CONFIRM_PROMPT + PROBE_TOKENS - 1)
-    return -1;
+    return keep_chunk(arch, candidates, count, results);
 
   // Only provisional global winners pay for a third length. Reuse the
   // reference and incumbent if a joint plan loses and another qualifies.
   probe_prompt(ids, CONFIRM_PROMPT);
   probe_sample ref, incumbent;
-  if (measure(helper, model, e, plain, 0, ids, CONFIRM_PROMPT, vocab, limit, deadline, &ref))
-    return -1;
-  int status = measure(helper, model, e, base, e->depth, ids, CONFIRM_PROMPT, vocab,
-                       limit, deadline, &incumbent);
+  int status = measure(helper, model, e, plain, 0, ids, CONFIRM_PROMPT, vocab, limit, deadline, &ref);
+  if (status)
+    goto unfinished;
+  status = measure(helper, model, e, base, e->depth, ids, CONFIRM_PROMPT, vocab,
+                   limit, deadline, &incumbent);
   if (status && status != PROBE_TIMEOUT)
-    return -1;
+    goto unfinished;
   while (best > 0 && global_change(arch, base.chunk, candidates[best].chunk)) {
     probe_sample trial;
     qd_candidate c = candidates[best];
-    if (measure(helper, model, e, c, e->depth, ids, CONFIRM_PROMPT, vocab, limit, deadline, &trial) ||
-        stage_thermal() >= 2 || probe_now() >= deadline)
-      return -1;
+    int rc = measure(helper, model, e, c, e->depth, ids, CONFIRM_PROMPT, vocab, limit, deadline, &trial);
+    if (rc || stage_thermal() >= 2 || probe_now() >= deadline) {
+      status = rc;
+      goto unfinished;
+    }
     int decision = longer_win(&ref, status ? NULL : &incumbent, &trial, results[best].prefill_only);
     if (decision < 0)
       return -1;
@@ -514,4 +534,10 @@ int qd_probe_candidates(qd_arch arch, const char *directory, const char *library
     best = qd_best_candidate(results, count);
   }
   return 0;
+
+unfinished:
+  // Heat or a failed child may pass. Running out of time would repeat.
+  if (stage_thermal() < 2 && (status == PROBE_TIMEOUT || probe_now() >= deadline))
+    return keep_chunk(arch, candidates, count, results);
+  return -1;
 }

@@ -56,6 +56,16 @@ int main(void) {
     trial.prefill = "int8";
     assert(longer_win(&ref, &ref, &trial, 1) < 0);
     assert(longer_win(&ref, &ref, &ref, 1) == 0);
+    qd_probe_result reads[] = {{1, 1, 0, {9, 9}, {8, 8}, {1, 1}, {1, 1}},
+                               {1, 1, 0, {5, 5}, {4, 4}, {1, 1}, {1, 1}},
+                               {1, 1, 0, {8, 8}, {7, 7}, {1, 1}, {1, 1}}};
+    assert(clear_win(&reads[0], &reads[1]) && !clear_win(&reads[0], &reads[2]));
+    reads[1].first_s[1] = 4.1; // both rounds must show it
+    assert(!clear_win(&reads[0], &reads[1]));
+    // An unfinished check keeps the chunk, and plans with the same one stay.
+    qd_candidate wide[] = {{2048, 0, QD_VERIFY_FAMILY}, {4, 0, QD_VERIFY_FAMILY}, {2048, 8, QD_VERIFY_FAMILY}};
+    assert(!keep_chunk(QD_ARCH_QWEN35, wide, 3, reads));
+    assert(reads[0].exercised && !reads[1].exercised && reads[2].exercised);
     NSMutableSet *keys = [NSMutableSet set];
     NSString *fixture = @"src/tuning.h";
     for (NSString *gpu in @[
