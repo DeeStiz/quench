@@ -5,7 +5,8 @@
 // Inc., MIT License; see THIRD_PARTY_NOTICES.md). Each simdgroup owns 16 rows
 // and runs 16x32x16 multiply-accumulates from registers. Weights for the next
 // 64 inputs are fetched before the current matrix work and dequantized into
-// the other half of a double buffer, so each K step needs one barrier.
+// the other half of a double buffer, so each K step needs one barrier. The
+// matrix library for older GPUs takes 8x8 blocks instead (QD_MMA_TILES).
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_simdgroup>
 #include <metal_stdlib>
@@ -57,7 +58,106 @@ inline void multiply_accumulate(thread F8 &c0, thread F8 &c1, B8 a, B8 b0,
 
 #include "bf16_gate.h"
 #include "file_affine.h"
+#include "matrix_blocks.h"
 
+template <uint BITS, typename TABLE>
+inline Slice<BITS> fetch_slice(device const FileWord *codes,
+                               device const TABLE *scales,
+                               device const TABLE *biases, uint index,
+                               uint group) {
+  Slice<BITS> slice;
+  affine_load16<BITS>((device const uchar *)codes + index / 16 * (2 * BITS), slice.raw);
+  slice.scale = scales[index >> ctz(group)];
+  slice.bias = biases[index >> ctz(group)];
+  return slice;
+}
+
+// How a kernel joins its gate and up projections, rounded to BF16.
+constant uint LINEAR = 0;
+constant uint GLU_BF16 = 1; // MLX's sigmoid, rounded to BF16 at each step
+constant uint GLU_FP32 = 2; // an FP32 sigmoid, as mg15_swiglu computes it
+
+#ifdef QD_MMA_TILES
+template <uint BITS, typename TABLE> struct Affine {
+  device const FileWord *codes;
+  device const TABLE *scales;
+  device const TABLE *biases;
+  Slice<BITS> slice(uint index, uint group) const {
+    return fetch_slice<BITS>(codes, scales, biases, index, group);
+  }
+};
+
+constant uint GEGLU_FP32 = 3; // Gemma's tanh GELU
+template <uint ACTIVATION> inline B activate(B a, B up) {
+  if constexpr (ACTIVATION == GEGLU_FP32)
+    return gemma_geglu_value(a, up);
+  else if constexpr (ACTIVATION == GLU_BF16)
+    return B(a * gate_probability(a)) * up;
+  else {
+    float gate = float(a);
+    float open = gate >= 0.0f ? 1.0f / (1.0f + exp(-gate)) : exp(gate) / (1.0f + exp(gate));
+    return B(float(B(gate * open)) * float(up));
+  }
+}
+
+// Where a kernel finds the activations of row r, and whether it stores that row.
+struct MappedRows {
+  device const uint *source;
+  uint input(uint r) const { return source[r]; }
+  bool stored(uint) const { return true; }
+};
+
+// Channels col to col + 15 go to y, with stride values a row, as BF16 or as
+// FP32 partial sums. bank is the expert's first channel.
+template <uint BLOCKS, uint BITS, typename TABLE>
+inline void linear_blocks(device const B *x, FirstRows source,
+                          Affine<BITS, TABLE> w, device void *y, ulong stride,
+                          bool partial, uint k, uint group, uint begin,
+                          uint end, uint row, uint bank, uint col, uint lane) {
+  uint2 at = block_coord(lane);
+  simdgroup_float8x8 sums[2][BLOCKS];
+  accumulate_blocks(x, source, row, w, bank + col + at.y, w, bank + col + 8 + at.y,
+                    k, group, begin, end, at, sums[0], sums[1]);
+#pragma clang loop unroll(full)
+  for (uint r = 0; r < BLOCKS; ++r)
+#pragma clang loop unroll(full)
+    for (uint e = 0; e < 2; ++e) {
+      uint to = row + r * 8 + at.x + e;
+      if (!source.stored(to))
+        continue;
+#pragma clang loop unroll(full)
+      for (uint c = 0; c < 2; ++c) {
+        ulong index = to * stride + col + c * 8 + at.y;
+        float value = sums[c][r].thread_elements()[e];
+        if (partial)
+          ((device float *)y)[index] = value;
+        else
+          ((device B *)y)[index] = B(value);
+      }
+    }
+}
+
+// The same for 8 channels of activation(gate, up).
+template <uint BLOCKS, uint ACTIVATION, uint GATE, uint UP, typename TABLE, typename ROWS>
+inline void glu_blocks(device const B *x, ROWS source, Affine<GATE, TABLE> gate,
+                       Affine<UP, TABLE> up, device B *y, ulong stride, uint k,
+                       uint group, uint row, uint bank, uint col, uint lane) {
+  uint2 at = block_coord(lane);
+  simdgroup_float8x8 sum_g[BLOCKS], sum_u[BLOCKS];
+  accumulate_blocks(x, source, row, gate, bank + col + at.y, up, bank + col + at.y,
+                    k, group, 0, k, at, sum_g, sum_u);
+#pragma clang loop unroll(full)
+  for (uint r = 0; r < BLOCKS; ++r)
+#pragma clang loop unroll(full)
+    for (uint e = 0; e < 2; ++e) {
+      uint to = row + r * 8 + at.x + e;
+      if (source.stored(to))
+        y[to * stride + col + at.y] = activate<ACTIVATION>(
+            B(sum_g[r].thread_elements()[e]), B(sum_u[r].thread_elements()[e]));
+    }
+}
+
+#else
 // Code i of 32 packed in BITS words, before masking.
 template <uint BITS> inline uint code(thread const uint *raw, uint i) {
   if constexpr (32 % BITS) {
@@ -195,6 +295,7 @@ inline void staged_accumulate(device const B *x, device const FileWord *codes,
 #undef FETCH
 #undef STORE
 }
+#endif
 
 // p: inputs, outputs, rows, power-of-two affine group size, expert-grouped,
 // K partitions. Shift the code offset to select its scale and bias.
@@ -226,6 +327,34 @@ inline void staged(device const B *x, device const FileWord *codes,
     limit = min(ROWS, m - row);
   }
 
+#ifdef QD_MMA_TILES
+  // Each SIMD group takes 16 channels of 64 rows. Nothing here tells a run's
+  // padding from its rows, so all of them are computed.
+  uint skip = sg / 4 * 64;
+  if (skip >= limit)
+    return;
+  row += skip;
+  col += sg % 4 * 16;
+  uint bank = expert * n;
+  Affine<BITS, FileBF16> w = {codes, scales, biases}, up = {up_codes, up_scales, up_biases};
+  if constexpr (GLU) {
+#define PASS(N)                                                                \
+  for (uint c = 0; c < 16; c += 8)                                             \
+  glu_blocks<N, GLU_BF16>(x, FirstRows{m}, w, up, (device B *)out, n, k,       \
+                          group, row + done * 8, bank, col + c, lane)
+    BLOCK_PASSES((min(limit - skip, 64u) + 7) / 8, PASS)
+#undef PASS
+  } else {
+    bool partial = parts > 1;
+    if (partial)
+      out = (device float *)out + g.z * ulong(m) * n;
+#define PASS(N)                                                                \
+  linear_blocks<N>(x, FirstRows{m}, w, out, n, partial, k, group, begin, end,  \
+                   row + done * 8, bank, col, lane)
+    BLOCK_PASSES((min(limit - skip, 64u) + 7) / 8, PASS)
+#undef PASS
+  }
+#else
   F8 acc[4];
   staged_accumulate<BITS, ROWS>(x, codes, scales, biases, k, n, group, begin, end,
                           row, col, limit, expert, weights, sg, lane, acc);
@@ -257,6 +386,7 @@ inline void staged(device const B *x, device const FileWord *codes,
         else
           ((device float *)out)[g.z * ulong(m) * n + index] = acc[j][h * 4 + c];
       }
+#endif
 }
 
 #define STAGED_KERNEL(NAME, BITS, ROWS)                                              \
@@ -285,9 +415,6 @@ STAGED_KERNEL(affine_staged_q8_rows128, 8, 128)
 // silu(gate) * up from two matrices that share x.
 // p: k (% 64), n (% 64), m, power-of-two affine group size (>= 32), y_row,
 // y_col. Grid (n / 64, (m + 63) / 64), width 128.
-constant uint LINEAR = 0;
-constant uint GLU_BF16 = 1; // MLX's sigmoid, rounded to BF16 at each step
-constant uint GLU_FP32 = 2; // an FP32 sigmoid, as mg15_swiglu computes it
 template <uint BITS, uint ACTIVATION, typename TABLE>
 inline void staged_rows(device const B *x, device const FileWord *codes,
                         device const TABLE *scales,
@@ -297,8 +424,27 @@ inline void staged_rows(device const B *x, device const FileWord *codes,
                         device const FileWord *up_codes = nullptr,
                         device const TABLE *up_scales = nullptr,
                         device const TABLE *up_biases = nullptr) {
-  uint k = p[0], n = p[1], m = p[2], group = p[3];
+  [[maybe_unused]] uint k = p[0], n = p[1], m = p[2], group = p[3];
   uint col = g.x * 64, row = g.y * 64, limit = min(64u, m - row);
+#ifdef QD_MMA_TILES
+  col += sg * 16;
+  y += p[5];
+  Affine<BITS, TABLE> w = {codes, scales, biases}, up = {up_codes, up_scales, up_biases};
+  if constexpr (ACTIVATION == LINEAR) {
+#define PASS(N)                                                                \
+  linear_blocks<N>(x, FirstRows{m}, w, y, p[4], false, k, group, 0, k,         \
+                   row + done * 8, 0, col, lane)
+    BLOCK_PASSES((limit + 7) / 8, PASS)
+#undef PASS
+  } else {
+#define PASS(N)                                                                \
+  for (uint c = 0; c < 16; c += 8)                                             \
+  glu_blocks<N, ACTIVATION>(x, FirstRows{m}, w, up, y, p[4], k, group,         \
+                            row + done * 8, 0, col + c, lane)
+    BLOCK_PASSES((limit + 7) / 8, PASS)
+#undef PASS
+  }
+#else
   F8 acc[4];
   staged_accumulate<BITS, 64>(x, codes, scales, biases, k, n, group, 0, k, row,
                               col, limit, 0, weights, sg, lane, acc, 63, 16,
@@ -337,6 +483,7 @@ inline void staged_rows(device const B *x, device const FileWord *codes,
         out[j * 16 + c] = value;
       }
   }
+#endif
 }
 
 #define STAGED_ROWS_KERNEL(NAME, BITS, TABLE)                                  \
@@ -407,6 +554,17 @@ kernel void delta_qkv_z(device const B *x, device const FileWord *qkv_codes,
   uint col = mixed ? g.x * 32 : nz + (g.x - mixed_tiles) * 64;
   bool load_z = mixed && sg >= 2;
   uint limit = min(64u, rows - row);
+#ifdef QD_MMA_TILES
+  Affine<8, FileBF16> w = {qkv_codes, qkv_scales, qkv_biases};
+  if (load_z)
+    w = {z_codes, z_scales, z_biases};
+  col += (load_z ? sg - 2 : sg) * 16;
+#define PASS(N)                                                                \
+  linear_blocks<N>(x, FirstRows{rows}, w, load_z ? z : qkv, load_z ? nz : nq,  \
+                   false, k, p[4], 0, k, row + done * 8, 0, col, lane)
+  BLOCK_PASSES((limit + 7) / 8, PASS)
+#undef PASS
+#else
   threadgroup B weights[2 * TILE];
   F8 acc[4];
   staged_accumulate<8, 64>(x, load_z ? z_codes : qkv_codes,
@@ -429,9 +587,42 @@ kernel void delta_qkv_z(device const B *x, device const FileWord *qkv_codes,
       for (uint c = 0; c < 4; ++c)
         out[first + h * 8 * stride + c] = B(acc[j][h * 4 + c]);
   }
+#endif
 }
 
 inline float logistic(float x) { return 1.f / (1.f + exp(-x)); }
+
+#ifdef QD_MMA_TILES
+// hc_combine for 8 of the output columns.
+template <uint BLOCKS>
+inline void hc_blocks(device const B *x, Affine<8, FileBF16> w,
+                      device const B *norm, device B *y, uint k, uint group,
+                      uint row, uint rows, uint col, uint lane) {
+  uint2 at = block_coord(lane);
+  uint d = col + at.y;
+  simdgroup_float8x8 sums[4][BLOCKS];
+#pragma clang loop unroll(full)
+  for (uint s = 0; s < 4; s += 2)
+    accumulate_blocks(x, FirstRows{rows}, row, w, s * 2048 + d, w,
+                      (s + 1) * 2048 + d, k, group, 0, k, at, sums[s],
+                      sums[s + 1]);
+#pragma clang loop unroll(full)
+  for (uint b = 0; b < BLOCKS; ++b)
+#pragma clang loop unroll(full)
+    for (uint e = 0; e < 2; ++e) {
+      uint r = row + b * 8 + at.x + e;
+      if (r >= rows)
+        continue;
+      B sum = B(0);
+#pragma clang loop unroll(full)
+      for (uint s = 0; s < 4; ++s) {
+        B mix = B(sums[s][b].thread_elements()[e]);
+        sum = B(sum + B(B(logistic(float(mix))) * norm[r * 8192 + s * 2048 + d]));
+      }
+      y[r * 2048 + d] = B(sum * .25f);
+    }
+}
+#endif
 
 // The hyper-connection up projection (8-bit, K inputs to four 2,048-wide
 // streams) followed by hc_combine. Fragment j of a tile holds stream j of the
@@ -448,6 +639,20 @@ kernel void hc_up_combine(device const B *x, device const FileWord *codes,
                           uint lane [[thread_index_in_simdgroup]]) {
   uint k = p[0], m = p[1], group = p[2], rows = p[3];
   uint col = g.x * 16, row = g.y * 64, limit = min(64u, m - row);
+#ifdef QD_MMA_TILES
+  // Two SIMD groups take 8 columns each of the first half of the rows, and two
+  // of the second.
+  if (row >= rows)
+    return;
+  uint total = (min(limit, rows - row) + 7) / 8, each = (total + 1) / 2;
+  uint skip = sg / 2 * each;
+  Affine<8, FileBF16> w = {codes, scales, biases};
+#define PASS(N)                                                                \
+  hc_blocks<N>(x, w, norm, y, k, group, row + (skip + done) * 8, rows,         \
+               col + sg % 2 * 8, lane)
+  BLOCK_PASSES(min(each, total - skip), PASS)
+#undef PASS
+#else
   threadgroup B weights[2 * TILE];
   F8 acc[4];
   staged_accumulate<8, 64>(x, codes, scales, biases, k, 8192, group, 0, k, row,
@@ -472,6 +677,7 @@ kernel void hc_up_combine(device const B *x, device const FileWord *codes,
       y[r * 2048 + d] = B(sum * .25f);
     }
   }
+#endif
 }
 
 kernel void affine_staged_q4_glu(
@@ -488,26 +694,10 @@ kernel void affine_staged_q4_glu(
                   weights, g, sg, lane, up, up_scales, up_biases);
 }
 
+#ifndef QD_MMA_TILES
 // Four threads each unpack 16 values of one 64-input weight row. Padding
 // separates rows in threadgroup memory. Two 32-channel tiles take 12 KiB.
 constant uint GLU_STRIDE = 96, GLU_TILE = 32 * GLU_STRIDE;
-
-template <uint BITS> struct Slice {
-  uint raw[(BITS + 1) / 2];
-  float scale, bias;
-};
-
-template <uint BITS>
-inline Slice<BITS> fetch_slice(device const FileWord *codes,
-                               device const FileBF16 *scales,
-                               device const FileBF16 *biases, uint index,
-                               uint group) {
-  Slice<BITS> slice;
-  affine_load16<BITS>((device const uchar *)codes + index / 16 * (2 * BITS), slice.raw);
-  slice.scale = scales[index >> ctz(group)];
-  slice.bias = biases[index >> ctz(group)];
-  return slice;
-}
 
 template <uint BITS>
 inline void stage_slice(threadgroup B *dst, thread const Slice<BITS> &slice) {
@@ -541,6 +731,7 @@ inline void glu_accumulate(thread const B4 (&current)[4][2],
     multiply_accumulate(acc[0], acc[1], a, b0, b1);
   }
 }
+#endif
 
 // Gather each activation from its original token row and reuse it for both
 // gate and up, which may have codes of different widths. The output stays in
@@ -570,8 +761,10 @@ kernel void affine_staged_glu_dual32(
   } else {
     limit = min(64u, m - row);
   }
+#ifndef QD_MMA_TILES
   threadgroup B weights[2 * GLU_TILE];
   uint index = sg * 32 + lane, channel = index >> 2, shift = (index & 3) * 16;
+#endif
   if constexpr (GEGLU) {
     // Gemma's configurable expert bank can span more than 2^32 codes.
     // Move to its slice once, keeping the hot loop's offsets 32-bit.
@@ -584,6 +777,22 @@ kernel void affine_staged_glu_dual32(
     up_biases += offset / group;
     expert = 0;
   }
+#ifdef QD_MMA_TILES
+  // Row 0 fills the end of a run's last tile, and a token picks an expert at
+  // most once. Two zeros in a row are therefore padding from the second on,
+  // and an 8-row block that starts there needs no output.
+  uint used = (limit + 7) / 8;
+  if (p[4])
+    while (used > 1 && !(source[row + used * 8 - 9] | source[row + used * 8 - 8]))
+      --used;
+#define PASS(N)                                                                \
+  glu_blocks<N, GEGLU ? GEGLU_FP32 : GLU_BF16>(                                \
+      x, MappedRows{source}, Affine<GATE, FileBF16>{gate, gate_scales, gate_biases}, \
+      Affine<UP, FileBF16>{up, up_scales, up_biases}, out, n, k, group,        \
+      row + done * 8, expert * n, col + sg * 8, lane)
+  BLOCK_PASSES(used, PASS)
+#undef PASS
+#else
   uint value = (expert * n + col + channel) * k + shift;
   threadgroup B *dst = weights + channel * GLU_STRIDE + shift;
   uint2 at = fragment_coord(lane);
@@ -647,6 +856,7 @@ kernel void affine_staged_glu_dual32(
         else
           out[index] = B(a * gate_probability(a)) * u;
       }
+#endif
 }
 
 #define DUAL_GLU(NAME, GATE, UP, GEGLU)                                       \

@@ -848,7 +848,9 @@ class StageTest(unittest.TestCase):
             np.testing.assert_array_equal(d.read(source, mapping.shape, "uint32"), mapping)
             reference = d.read(old, (capacity, n), "uint16")
             self.assertTrue(np.any(reference))
-            np.testing.assert_array_equal(d.read(new, (capacity, n), "uint16"), reference)
+            # Leave out the padding, which the gathering kernel may skip.
+            np.testing.assert_array_equal(d.read(new, (capacity, n), "uint16")[expected],
+                                          reference[expected])
 
     def test_gemma_expert_plan_full_bank(self):
         # One selection for every expert, then exactly 31 more full runs
@@ -945,7 +947,8 @@ class StageTest(unittest.TestCase):
             ref = d.read(old, (used, n), "uint16")
             self.assertTrue(np.any(ref))
             self.assertTrue(np.all((ref & 0x7f80) != 0x7f80))
-            np.testing.assert_array_equal(d.read(new, (used, n), "uint16"), ref)
+            # Leave out the padding, which the gathering kernel may skip.
+            np.testing.assert_array_equal(d.read(new, (used, n), "uint16")[inverse], ref[inverse])
 
     def test_gemma_dense_fused_geglu_matches_separate_geglu(self):
         # Dense prefill (src/gemma4.c): non-grouped mode with an identity row
@@ -1017,6 +1020,8 @@ class StageTest(unittest.TestCase):
                     np.testing.assert_array_equal(result[size:], 0xdddd)
 
     def test_staged_projection_matches_tile_kernel(self):
+        if METALLIB.name == "stages-mma.metallib":
+            self.skipTest("this library keeps FP32 weights; see matrix_kernels_test.py")
         d = self.d
         # Three 32-row tiles exercise a full 64-row tile and a half tile.
         k, n, m, group = 192, 128, 96, 64
@@ -1051,6 +1056,30 @@ class StageTest(unittest.TestCase):
             expected = d.read(old, (m, n), "uint16")
             self.assertGreater(np.unique(expected).size, 1000)
             np.testing.assert_array_equal(d.read(new, (m, n), "uint16"), expected)
+
+    def test_paired_delta_projections_match_staged(self):
+        # Both 32-channel halves of the mixed tiles, then QKV-only tiles.
+        d, rng = self.d, np.random.default_rng(98)
+        k, widths, rows, group = 512, (256, 128), 96, 64
+
+        def bf16(values):
+            return (values.astype(np.float32).view(np.uint32) >> 16).astype(np.uint16)
+
+        x = d.upload(bf16(rng.standard_normal((rows, k))))
+        weights = [[d.upload(rng.integers(0, 2**32, (n, k // 4), dtype=np.uint32)),
+                    d.upload(bf16(rng.uniform(0.001, 0.01, (n, k // group)))),
+                    d.upload(bf16(rng.uniform(-0.5, 0.5, (n, k // group))))] for n in widths]
+        old, new = ([d.alloc(rows * n * 2) for n in widths] for _ in range(2))
+        for n, matrix, out in zip(widths, weights, old):
+            d.op("affine_staged_q8", [x, *matrix, out, d.dummy, d.dummy], [k, n, rows, group, 0, 1],
+                 (n // 64, 2, 1), 128)
+        d.op("delta_qkv_z", [x, *weights[0], *weights[1], *new], [k, *widths, rows, group],
+             (sum(widths) // 64, 2, 1), 128)
+        d.run()
+        for n, a, b in zip(widths, old, new):
+            expected = d.read(a, (rows, n), "uint16")
+            self.assertGreater(np.unique(expected).size, 1000)
+            np.testing.assert_array_equal(d.read(b, (rows, n), "uint16"), expected)
 
     def test_staged_dense_attention_matches_tile_kernel(self):
         d = self.d
