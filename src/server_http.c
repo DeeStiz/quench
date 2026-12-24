@@ -4,6 +4,7 @@
 #include "http_body.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,13 +20,46 @@ static double now(void) {
   return (double)t.tv_sec + t.tv_nsec * 1e-9;
 }
 
+void hold_engine(connection *c) {
+  c->stall_s = STALL_S;
+  c->stall_left = STALL_TOTAL_S;
+  // Darwin's send() waits despite MSG_DONTWAIT.
+  int flags = fcntl(c->fd, F_GETFL);
+  if (flags >= 0)
+    fcntl(c->fd, F_SETFL, flags | O_NONBLOCK);
+}
+
+// Waits for room in a full socket. -1 when the client has not read in time.
+static int await_room(connection *c) {
+  double start = now(), limit = c->stall_s < c->stall_left ? c->stall_s : c->stall_left;
+  for (;;) {
+    double spent = now() - start;
+    if (spent >= limit) {
+      c->stall_left -= spent;
+      c->stalled = 1;
+      return -1;
+    }
+    struct pollfd room = {.fd = c->fd, .events = POLLOUT};
+    if (poll(&room, 1, (int)((limit - spent) * 1000) + 1) <= 0)
+      continue;
+    if (room.revents & (POLLOUT | POLLERR | POLLNVAL)) {
+      c->stall_left -= now() - start;
+      return 0;
+    }
+    // Darwin reports a write-half close at once, whether there is room or not.
+    nanosleep(&(struct timespec){.tv_nsec = 10000000}, NULL);
+  }
+}
+
 int send_all(connection *c, const char *data, size_t len) {
   while (len && !c->broken) {
     double start = c->profile ? now() : 0;
     ssize_t n = write(c->fd, data, len);
+    int full = n < 0 && c->stall_s > 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
+    int retry = full ? !await_room(c) : n < 0 && errno == EINTR;
     if (c->profile)
       c->send_s += now() - start;
-    if (n < 0 && errno == EINTR)
+    if (retry)
       continue;
     if (n <= 0) {
       c->broken = 1;
@@ -50,6 +84,23 @@ int gone(connection *c) {
   else if (errno != EINTR)
     c->broken = 1;
   return c->broken;
+}
+
+int client_left(connection *c, int wait) {
+  if (gone(c))
+    return 1;
+  char byte;
+  if (c->probed || (!c->sse && (!c->http11 || c->answered)) ||
+      recv(c->fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT) != 0)
+    return 0;
+  c->probed = 1;
+  if (c->sse)
+    send_all(c, ": queued\n\n", 10);
+  else
+    send_all(c, "HTTP/1.1 100 Continue\r\n\r\n", 25);
+  if (wait)
+    nanosleep(&(struct timespec){.tv_nsec = 5000000}, NULL); // the reset's round trip
+  return wait ? gone(c) : c->broken;
 }
 
 const char *status_text(int status) {
@@ -91,6 +142,7 @@ void respond(connection *c, int status, const char *type,
                    "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n%s%s"
                    "Connection: close\r\n\r\n",
                    status, status_text(status), type, len, retry, c->cors);
+  c->answered = 1;
   send_all(c, head, (size_t)n);
   send_all(c, body, len);
 }
@@ -147,6 +199,7 @@ void respond_preflight(connection *c) {
                    "Access-Control-Allow-Headers: Authorization, *\r\n"
                    "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
                    "Connection: close\r\n\r\n", c->cors);
+  c->answered = 1;
   send_all(c, head, (size_t)n);
 }
 
@@ -242,7 +295,7 @@ int read_head(connection *c, request *r) {
   char version[16] = "";
   if (sscanf(buf, "%15s %255s %15s", r->method, r->path, version) < 2)
     return 400;
-  r->http11 = !strcmp(version, "HTTP/1.1");
+  c->http11 = r->http11 = !strcmp(version, "HTTP/1.1");
   end[2] = 0;
   // Extract Content-Type and X-Request-ID before qh_parse() mutates the header buffer in place.
   r->content_type = extract_header_value(line + 2, "Content-Type");
@@ -333,6 +386,7 @@ void open_stream(connection *c) {
   int n = snprintf(head, sizeof head,
                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
                    "Cache-Control: no-cache\r\n%sConnection: close\r\n\r\n", c->cors);
+  c->answered = 1;
   send_all(c, head, (size_t)n);
   c->sse = 1;
 }

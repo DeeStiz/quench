@@ -132,6 +132,92 @@ def check_agent(binary, tmp):
         check(f"{kind} the tool's result", "buy milk" in second[len(before):], second)
 
 
+def check_clients(binary, tmp):
+    """What Anthropic clients send without knowing the model, usage, the token
+    count and the key on every route."""
+    model = Path(tmp) / "clients"
+    model.mkdir()
+    helper.write_model(model)
+    key = {"x-api-key": "secret-key"}
+    ask = {"model": "stub", "max_tokens": 5, "messages": [{"role": "user", "content": "hello"}]}
+    search = {"type": "web_search_20250305", "name": "web_search", "max_uses": 8}
+    os.environ["QUENCH_STUB_REUSED"] = "4"
+    try:
+        with helper.Server(binary, model, "--api-key", "secret-key", token_ms=1) as srv:
+            def post(path, body):
+                st, raw = post_json(srv.port, path, body, headers=key)
+                return st, raw if body.get("stream") else json.loads(raw)
+
+            thinking = {"type": "enabled", "budget_tokens": 4096}
+            st, reply = post("/v1/messages", {**ask, "thinking": thinking})
+            check("a thinking budget on a model without budgets", st == 200, f"{st} {reply}")
+            st, reply = post("/v1/chat/completions", {**ask, "reasoning_budget": 4096})
+            check("an explicit reasoning_budget is still refused",
+                  st == 400 and "reasoning_budget" in reply["error"]["message"], f"{st} {reply}")
+
+            st, reply = post("/v1/messages", {**ask, "tools": [search]})
+            check("the provider's web search is left out", st == 200, f"{st} {reply}")
+            st, reply = post("/v1/messages", {**ask, "tools": [{"type": "bash_20250124", "name": "bash"}]})
+            check("another provider tool is refused by type",
+                  st == 400 and "bash_20250124" in reply["error"]["message"], f"{st} {reply}")
+
+            st, count = post("/v1/messages/count_tokens", {k: v for k, v in ask.items() if k != "max_tokens"})
+            check("count_tokens", st == 200 and set(count) == {"input_tokens"}, f"{st} {count}")
+            total = count.get("input_tokens", 0)
+            st, reply = post("/v1/messages", ask)
+            check("cached input is counted apart", reply["usage"] == {
+                "input_tokens": total - 4, "cache_read_input_tokens": 4, "output_tokens": 5}, reply["usage"])
+            st, raw = post("/v1/messages", {**ask, "stream": True})
+            usage = [d for e, d in parse_sse(raw) if e == "message_delta"][0]["usage"]
+            check("a stream ends with the same usage", usage == reply["usage"], usage)
+
+            # Tools and instructions count, and no request has to finish first.
+            st, more = post("/v1/messages/count_tokens", {**AGENT, "messages": [ASK]})
+            check("count_tokens with tools", st == 200 and more["input_tokens"] > total + 100, f"{st} {more}")
+            holder = post_async(srv, {**ask, "max_tokens": 6000, "stream": True}, key)
+            with http_get(srv.port, "/v1/quench/queue", key) as queue:
+                running = json.load(queue)["running"]
+            st, again = post("/v1/messages/count_tokens", ask)
+            with http_get(srv.port, "/v1/quench/queue", key) as queue:
+                running = running and json.load(queue)["running"]
+            check("count_tokens beside a running request", running and again == count, f"{running} {again}")
+            holder.close()
+            st, bad = post("/v1/messages/count_tokens", {"messages": []})
+            check("count_tokens errors", st == 400 and bad.get("type") == "error", f"{st} {bad}")
+            image = {"role": "user", "content": [{"type": "image", "source": {
+                "type": "base64", "media_type": "image/png", "data": "QUJD"}}]}
+            st, bad = post("/v1/messages/count_tokens", {**ask, "messages": [image]})
+            check("count_tokens refuses what the model can't read",
+                  st == 400 and bad["error"]["type"] == "invalid_request_error", f"{st} {bad}")
+
+            for path in "/v1/models", "/v1/quench/queue":
+                with http_get(srv.port, path, key) as reply:
+                    check(f"x-api-key on {path}", reply.status == 200, reply.status)
+                with http_get(srv.port, path, {"x-api-key": "wrong"}) as reply:
+                    check(f"a wrong x-api-key on {path}", reply.status == 401, reply.status)
+
+            for _ in range(2):
+                post("/v1/messages", {**ask, "service_tier": "auto", "context_management": {}})
+            check("ignored fields are named once",
+                  srv.log().count("ignores: service_tier, context_management") == 1, srv.log())
+    finally:
+        del os.environ["QUENCH_STUB_REUSED"]
+
+
+def http_get(port, path, headers):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    conn.request("GET", path, headers=headers)
+    return conn.getresponse()
+
+
+def post_async(srv, body, headers):
+    """Starts a stream and returns once its first bytes are there."""
+    conn = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=10)
+    conn.request("POST", "/v1/messages", json.dumps(body), {"Content-Type": "application/json", **headers})
+    conn.getresponse().read(1)
+    return conn
+
+
 def main():
     if len(sys.argv) != 2:
         print("usage: anthropic_http_test.py build/quench-server-stub", file=sys.stderr)
@@ -227,6 +313,7 @@ def main():
                   str(md))
 
         check_agent(binary, tmp)
+        check_clients(binary, tmp)
 
     print(f"anthropic_http_test: {failures} failure(s)")
     return 1 if failures else 0

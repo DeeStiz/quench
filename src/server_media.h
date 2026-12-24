@@ -16,12 +16,17 @@ char *qm_base64_encode(const uint8_t *src, size_t len);
 int qm_base64_decode(const char *src, size_t len, uint8_t **out,
                      size_t *out_len);
 
+// One field of a form. value points into the body and has no terminator.
+typedef void (*qm_field_fn)(void *ctx, const char *name, const uint8_t *value, size_t len);
+
 // Extract the "file" binary part (and optional "model" text field) from an
 // HTTP multipart/form-data body. Returns 0 on success (file_out points into
-// body without copying), -1 if boundary or file part is missing.
+// body without copying), -1 if boundary or file part is missing. Every other
+// field goes to other, unless that is NULL.
 int qm_multipart_extract(const char *content_type, const uint8_t *body,
                          size_t body_len, const uint8_t **file_out,
-                         size_t *file_len, char *model_out, size_t model_cap);
+                         size_t *file_len, char *model_out, size_t model_cap,
+                         qm_field_fn other, void *ctx);
 
 typedef struct {
   const uint8_t *image_data;
@@ -30,8 +35,12 @@ typedef struct {
   char model[256];
   char size[64];
   char response_format[32];
+  uint64_t seed;
+  int has_seed;
+  const char *error; // why a field that would change the picture is refused
 } qm_image_edit_parts;
 
+// Returns 0, or -1 when the image or the prompt is missing or error is set.
 int qm_multipart_extract_image_edit(const char *content_type,
                                     const uint8_t *body, size_t body_len,
                                     qm_image_edit_parts *out);

@@ -5,11 +5,13 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
 #include <ImageIO/ImageIO.h>
+#include <crt_externs.h>
 #include <ctype.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -114,31 +116,32 @@ static const uint8_t *find_bytes(const uint8_t *hay, size_t hay_len,
   return NULL;
 }
 
-int qm_multipart_extract(const char *content_type, const uint8_t *body,
-                         size_t body_len, const uint8_t **file_out,
-                         size_t *file_len, char *model_out, size_t model_cap) {
-  if (!content_type || !body || !body_len || !file_out || !file_len)
-    return -1;
-  *file_out = NULL;
-  *file_len = 0;
-  if (model_out && model_cap)
-    model_out[0] = 0;
-
-  // Find boundary=... case-insensitively in Content-Type.
-  const char *p = content_type;
-  const char *bstart = NULL;
-  while (*p) {
-    if (strncasecmp(p, "boundary=", 9) == 0) {
-      bstart = p + 9;
-      break;
-    }
-    ++p;
+// The name of a part, from its headers.
+static void part_name(const char *headers, char *out, size_t size) {
+  size_t n = 0;
+  for (const char *p = headers; (p = strcasestr(p, "name=")); p += 5) {
+    if (p == headers || isalnum((unsigned char)p[-1]) || p[-1] == '*')
+      continue; // filename=
+    p += 5;
+    int quoted = *p == '"';
+    p += quoted;
+    while (*p && n + 1 < size && (quoted ? *p != '"' : *p != ';' && !isspace((unsigned char)*p)))
+      out[n++] = *p++;
+    break;
   }
-  if (!bstart || !*bstart)
+  out[n] = 0;
+}
+
+// Calls part for each part of a multipart/form-data body. -1 without a boundary.
+static int multipart_each(const char *content_type, const uint8_t *body, size_t body_len,
+                          qm_field_fn part, void *ctx) {
+  if (!content_type || !body || !body_len)
     return -1;
-  char delim[160];
-  delim[0] = '-';
-  delim[1] = '-';
+  const char *bstart = strcasestr(content_type, "boundary=");
+  if (!bstart)
+    return -1;
+  bstart += 9;
+  char delim[160] = "--";
   size_t dlen = 2;
   int quoted = (*bstart == '"');
   if (quoted)
@@ -186,130 +189,123 @@ int qm_multipart_extract(const char *content_type, const uint8_t *body,
       --part_end;
     if (part_end > part_start && part_end[-1] == '\r')
       --part_end;
-    size_t plen = (size_t)(part_end - part_start);
 
-    // Inspect Content-Disposition header for name="file" or name="model".
     size_t hlen = (size_t)(hdr_end - cur);
-    char hdr[1024];
+    char hdr[1024], name[64];
     if (hlen >= sizeof hdr)
       hlen = sizeof hdr - 1;
     memcpy(hdr, cur, hlen);
     hdr[hlen] = 0;
-    if (strstr(hdr, "name=\"file\"")) {
-      *file_out = part_start;
-      *file_len = plen;
-    } else if (model_out && model_cap && strstr(hdr, "name=\"model\"")) {
-      size_t copy = plen < model_cap - 1 ? plen : model_cap - 1;
-      memcpy(model_out, part_start, copy);
-      model_out[copy] = 0;
-    }
+    part_name(hdr, name, sizeof name);
+    part(ctx, name, part_start, (size_t)(part_end - part_start));
     cur = next;
   }
+  return 0;
+}
+
+static void copy_text(char *out, size_t size, const uint8_t *data, size_t len) {
+  size_t n = len < size - 1 ? len : size - 1;
+  memcpy(out, data, n);
+  out[n] = 0;
+}
+
+typedef struct {
+  const uint8_t **file;
+  size_t *file_len, model_cap;
+  char *model;
+  qm_field_fn other;
+  void *ctx;
+} upload;
+
+static void upload_part(void *ctx, const char *name, const uint8_t *data, size_t len) {
+  upload *u = ctx;
+  if (!strcmp(name, "file")) {
+    *u->file = data;
+    *u->file_len = len;
+  } else if (!strcmp(name, "model")) {
+    if (u->model && u->model_cap)
+      copy_text(u->model, u->model_cap, data, len);
+  } else if (u->other) {
+    u->other(u->ctx, name, data, len);
+  }
+}
+
+int qm_multipart_extract(const char *content_type, const uint8_t *body,
+                         size_t body_len, const uint8_t **file_out,
+                         size_t *file_len, char *model_out, size_t model_cap,
+                         qm_field_fn other, void *ctx) {
+  if (!file_out || !file_len)
+    return -1;
+  *file_out = NULL;
+  *file_len = 0;
+  if (model_out && model_cap)
+    model_out[0] = 0;
+  upload u = {.file = file_out, .file_len = file_len, .model = model_out,
+              .model_cap = model_cap, .other = other, .ctx = ctx};
+  if (multipart_each(content_type, body, body_len, upload_part, &u))
+    return -1;
   return (*file_out && *file_len > 0) ? 0 : -1;
+}
+
+static void edit_part(void *ctx, const char *name, const uint8_t *data, size_t len) {
+  qm_image_edit_parts *out = ctx;
+  char value[64];
+  copy_text(value, sizeof value, data, len);
+  const char *problem = NULL;
+  if (!len)
+    return;
+  if (!strcmp(name, "image") || !strcmp(name, "image[]")) {
+    if (out->image_data)
+      problem = "only one image can be edited at a time";
+    out->image_data = data;
+    out->image_len = len;
+  } else if (!strcmp(name, "prompt")) {
+    if (len > sizeof out->prompt - 1)
+      problem = "prompt must be at most 8192 bytes";
+    copy_text(out->prompt, sizeof out->prompt, data, len);
+  } else if (!strcmp(name, "model")) {
+    copy_text(out->model, sizeof out->model, data, len);
+  } else if (!strcmp(name, "size")) {
+    copy_text(out->size, sizeof out->size, data, len);
+  } else if (!strcmp(name, "response_format")) {
+    copy_text(out->response_format, sizeof out->response_format, data, len);
+  } else if (!strcmp(name, "seed")) {
+    char *end;
+    errno = 0;
+    out->seed = strtoull(value, &end, 10);
+    out->has_seed = 1;
+    if (!isdigit((unsigned char)*value) || *end || errno || out->seed > INT64_MAX)
+      problem = "seed must be a non-negative integer";
+  } else if (!strcmp(name, "mask")) {
+    problem = "mask is not supported; the edit covers the whole image";
+  } else if (!strcmp(name, "n")) {
+    if (strcmp(value, "1"))
+      problem = "only n=1 is supported";
+  } else if (!strcmp(name, "width") || !strcmp(name, "height")) {
+    problem = "width and height are not supported here; use size";
+  } else if (!strcmp(name, "stream")) {
+    if (strcasecmp(value, "false") && strcmp(value, "0"))
+      problem = "stream is not supported for image edits";
+  } else if (!strcmp(name, "background")) {
+    if (!strcmp(value, "transparent"))
+      problem = "background \"transparent\" is not supported";
+  } else if (!strcmp(name, "output_format")) {
+    if (strcmp(value, "png"))
+      problem = "output_format must be \"png\"";
+  }
+  if (problem && !out->error)
+    out->error = problem;
 }
 
 int qm_multipart_extract_image_edit(const char *content_type,
                                     const uint8_t *body, size_t body_len,
                                     qm_image_edit_parts *out) {
-  if (!content_type || !body || !body_len || !out)
+  if (!out)
     return -1;
   memset(out, 0, sizeof *out);
-
-  const char *p = content_type;
-  const char *bstart = NULL;
-  while (*p) {
-    if (strncasecmp(p, "boundary=", 9) == 0) {
-      bstart = p + 9;
-      break;
-    }
-    ++p;
-  }
-  if (!bstart || !*bstart)
+  if (multipart_each(content_type, body, body_len, edit_part, out) || out->error)
     return -1;
-  char delim[160];
-  delim[0] = '-';
-  delim[1] = '-';
-  size_t dlen = 2;
-  int quoted = (*bstart == '"');
-  if (quoted)
-    ++bstart;
-  while (*bstart && dlen + 1 < sizeof delim) {
-    if (quoted ? (*bstart == '"')
-               : (*bstart == ';' || isspace((unsigned char)*bstart)))
-      break;
-    delim[dlen++] = *bstart++;
-  }
-  delim[dlen] = 0;
-  if (dlen <= 2)
-    return -1;
-
-  const uint8_t *cur = find_bytes(body, body_len, (const uint8_t *)delim, dlen);
-  while (cur) {
-    cur += dlen;
-    size_t rem = (size_t)((body + body_len) - cur);
-    if (rem >= 2 && cur[0] == '-' && cur[1] == '-')
-      break;
-    if (rem >= 2 && cur[0] == '\r' && cur[1] == '\n') {
-      cur += 2;
-      rem -= 2;
-    } else if (rem >= 1 && cur[0] == '\n') {
-      cur += 1;
-      rem -= 1;
-    }
-    const uint8_t *hdr_end =
-        find_bytes(cur, rem, (const uint8_t *)"\r\n\r\n", 4);
-    size_t sep_len = 4;
-    if (!hdr_end) {
-      hdr_end = find_bytes(cur, rem, (const uint8_t *)"\n\n", 2);
-      sep_len = 2;
-    }
-    if (!hdr_end)
-      break;
-    const uint8_t *part_start = hdr_end + sep_len;
-    size_t part_rem = (size_t)((body + body_len) - part_start);
-    const uint8_t *next =
-        find_bytes(part_start, part_rem, (const uint8_t *)delim, dlen);
-    if (!next)
-      break;
-    const uint8_t *part_end = next;
-    if (part_end > part_start && part_end[-1] == '\n')
-      --part_end;
-    if (part_end > part_start && part_end[-1] == '\r')
-      --part_end;
-    size_t plen = (size_t)(part_end - part_start);
-
-    size_t hlen = (size_t)(hdr_end - cur);
-    char hdr[1024];
-    if (hlen >= sizeof hdr)
-      hlen = sizeof hdr - 1;
-    memcpy(hdr, cur, hlen);
-    hdr[hlen] = 0;
-
-    if (strstr(hdr, "name=\"image\"") || strstr(hdr, "name=\"image[]\"")) {
-      if (!out->image_data && plen > 0) {
-        out->image_data = part_start;
-        out->image_len = plen;
-      }
-    } else if (strstr(hdr, "name=\"prompt\"")) {
-      size_t copy = plen < sizeof(out->prompt) - 1 ? plen : sizeof(out->prompt) - 1;
-      memcpy(out->prompt, part_start, copy);
-      out->prompt[copy] = 0;
-    } else if (strstr(hdr, "name=\"model\"")) {
-      size_t copy = plen < sizeof(out->model) - 1 ? plen : sizeof(out->model) - 1;
-      memcpy(out->model, part_start, copy);
-      out->model[copy] = 0;
-    } else if (strstr(hdr, "name=\"size\"")) {
-      size_t copy = plen < sizeof(out->size) - 1 ? plen : sizeof(out->size) - 1;
-      memcpy(out->size, part_start, copy);
-      out->size[copy] = 0;
-    } else if (strstr(hdr, "name=\"response_format\"")) {
-      size_t copy = plen < sizeof(out->response_format) - 1 ? plen : sizeof(out->response_format) - 1;
-      memcpy(out->response_format, part_start, copy);
-      out->response_format[copy] = 0;
-    }
-    cur = next;
-  }
-  return (out->image_data && out->image_len > 0 && out->prompt[0]) ? 0 : -1;
+  return out->image_data && out->prompt[0] ? 0 : -1;
 }
 
 static int check_lane_abi(void *h, qd_lane_plugin_kind kind, size_t struct_bytes,
@@ -568,6 +564,53 @@ int qm_normalize_png_to_file(const uint8_t *img_bytes, size_t img_len,
   return rc;
 }
 
+// Starts quench-media with its messages on err_fd and no other descriptor of the
+// server: a child that held the listener or a client's socket would keep it
+// open after the server closed it. Returns 0 or an errno.
+static int spawn_media(pid_t *pid, const char **argv, int err_fd) {
+  // It gets the exclusive slot (the caller already evicted conflicting GPU
+  // lanes) and finds Homebrew tools (ffmpeg for MP4 muxing) under launchd.
+  char path[2048] = "";
+  const char *cur_path = getenv("PATH");
+  if (!cur_path || !strstr(cur_path, "/opt/homebrew/bin"))
+    snprintf(path, sizeof path, "PATH=/opt/homebrew/bin:/usr/local/bin:%s",
+             cur_path ? cur_path : "/usr/bin:/bin:/usr/sbin:/sbin");
+  char **environment = *_NSGetEnviron();
+  size_t count = 0, n = 0;
+  while (environment[count])
+    ++count;
+  char **env = calloc(count + 3, sizeof *env);
+  if (!env)
+    return ENOMEM;
+  for (size_t i = 0; i < count; ++i)
+    if (strncmp(environment[i], "QUENCH_SLOT=", 12) &&
+        !(path[0] && !strncmp(environment[i], "PATH=", 5)))
+      env[n++] = environment[i];
+  env[n++] = "QUENCH_SLOT=exclusive";
+  if (path[0])
+    env[n++] = path;
+
+  posix_spawn_file_actions_t actions;
+  posix_spawnattr_t attributes;
+  int rc = posix_spawn_file_actions_init(&actions);
+  if (rc) {
+    free(env);
+    return rc;
+  }
+  rc = posix_spawnattr_init(&attributes);
+  if (!rc) {
+    (void)((rc = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_CLOEXEC_DEFAULT)) ||
+           (rc = posix_spawn_file_actions_adddup2(&actions, err_fd, STDERR_FILENO)) ||
+           (rc = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)) ||
+           (rc = posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0)) ||
+           (rc = posix_spawn(pid, argv[0], &actions, &attributes, (char *const *)argv, env)));
+    posix_spawnattr_destroy(&attributes);
+  }
+  posix_spawn_file_actions_destroy(&actions);
+  free(env);
+  return rc;
+}
+
 int qm_video_generate(const qm_video_request *req, qm_video_result *out,
                       char *error, size_t err_size) {
   if (!req || !out || !req->media_bin || !req->model_dir || !req->prompt) {
@@ -626,36 +669,13 @@ int qm_video_generate(const qm_video_request *req, qm_video_result *out,
   }
 
   double start = now_s();
-  pid_t pid = fork();
-  if (pid < 0) {
+  pid_t pid;
+  int rc = spawn_media(&pid, argv, err_pipe[1]);
+  if (rc) {
     close(err_pipe[0]);
     close(err_pipe[1]);
-    snprintf(error, err_size, "fork failed: %s", strerror(errno));
+    snprintf(error, err_size, "cannot start %s: %s", req->media_bin, strerror(rc));
     return -1;
-  }
-  if (pid == 0) {
-    // Child: grant exclusive slot (parent already evicted conflicting GPU lanes)
-    // and ensure Homebrew tools (ffmpeg for MP4 muxing) are reachable under launchd.
-    setenv("QUENCH_SLOT", "exclusive", 1);
-    const char *cur_path = getenv("PATH");
-    if (!cur_path || !strstr(cur_path, "/opt/homebrew/bin")) {
-      char new_path[2048];
-      snprintf(new_path, sizeof new_path, "/opt/homebrew/bin:/usr/local/bin:%s",
-               cur_path ? cur_path : "/usr/bin:/bin:/usr/sbin:/sbin");
-      setenv("PATH", new_path, 1);
-    }
-    close(err_pipe[0]);
-    dup2(err_pipe[1], STDERR_FILENO);
-    int devnull = open("/dev/null", O_WRONLY);
-    if (devnull >= 0) {
-      dup2(devnull, STDOUT_FILENO);
-      close(devnull);
-    }
-    close(err_pipe[1]);
-    execv(req->media_bin, (char *const *)argv);
-    dprintf(STDERR_FILENO, "execv(%s) failed: %s\n", req->media_bin,
-            strerror(errno));
-    _exit(127);
   }
   close(err_pipe[1]);
 
