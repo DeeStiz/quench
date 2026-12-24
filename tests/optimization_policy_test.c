@@ -10,7 +10,7 @@
 
 // Stand in for device calibration. Every open must clear the previous plan.
 tune_plan qd_plan;
-static unsigned optimize_calls;
+static unsigned optimize_calls, narrow_calls, draft_row_calls;
 void tune_apply(tune_options options, const char *model, const char *library,
                 qd_engine_options *engine) {
   assert(!qd_plan.active && !model && !library && engine);
@@ -24,6 +24,17 @@ void tune_optimize(qd_arch arch, tune_options options, const char *model,
   if (arch == QD_ARCH_QWEN4)
     assert(engine->ext_arch == QD_ARCH_QWEN4 && engine->arch_ext == q4);
   ++optimize_calls;
+}
+
+void tune_narrow(tune_options options, const char *model, const char *library,
+                 qd_engine_options *engine) {
+  assert(!options.disabled && options.policy == AUTO && !model && !library && engine);
+  ++narrow_calls;
+}
+
+void tune_draft_rows(tune_options options, const char *library, qd_engine_options *engine) {
+  assert(!options.disabled && !library && engine);
+  ++draft_row_calls;
 }
 
 static void check_candidate_scores(void) {
@@ -264,6 +275,7 @@ int main(int argc, char **argv) {
       assert(has_candidate(choices, count, defaults.engine.chunk / 2,
                            defaults.engine.copy_gram, QD_VERIFY_FAMILY));
     unsigned calls_before = optimize_calls;
+    narrow_calls = draft_row_calls = 0;
     qd_plan.active = 1;
     qd_qwen4_options old = {.bulk_copy = 1}, applied = {0};
     qd_engine_options opened = {.chunk = 127, .capacity = 4096, .kv_cache_q4 = 1,
@@ -284,6 +296,10 @@ int main(int argc, char **argv) {
     qd_apply_optimization(candidate.arch, (tune_options){.policy = AUTO},
                           NULL, NULL, &opened, &applied);
     assert(optimize_calls == calls_before + 1);
+    // Four-row steps are measured for Qwen4 only. Glimmer's narrower draft
+    // blocks do not depend on the objective.
+    assert(narrow_calls == (i == QD_ARCH_QWEN4));
+    assert(draft_row_calls == (i == QD_ARCH_MUSE_GLIMMER ? 2 : 0));
     qd_optimization d = resolve(&candidate);
     assert(d.selected == (i == QD_ARCH_QWEN4 ? QD_VERIFY_ROWS_MTP : QD_VERIFY_FAMILY));
     assert(d.reason && d.reason[0]);

@@ -105,7 +105,9 @@ def generate():
     doc += ["", "The [M1 Max report for 0.3.1](https://github.com/DeeStiz/quench/issues/51#issuecomment-8018645960) "
             "predates the matrix backend. It provides historical evidence only."]
     doc += ["", "The [0.3.2 M1 Max report](https://github.com/DeeStiz/quench/issues/51#issuecomment-8026874864) "
-            "covers ten groups. Schema 2 times layout and adds four attention and expert groups."]
+            "covers ten groups. Schema 2 times layout and adds four attention and expert groups. "
+            "The [0.3.3 report](https://github.com/DeeStiz/quench/issues/51#issuecomment-8033104159) from the same "
+            "M1 Max covers all 14, and selects the matrix kernels in each."]
     return {"src/tile_profiles.h": "\n".join(header) + "\n",
             "docs/hardware-matrix.md": "\n".join(doc) + "\n"}
 

@@ -175,8 +175,8 @@ void qd_hardware_support(const qd_hardware *h, qd_gpu_support *out) {
   }
   out->status = QD_GPU_UNVERIFIED;
   if (family == 7)
-    say(out, "%s: unverified: on an M1 Max 0.3.0 gave wrong output. 0.3.2 matched all "
-             "completed replies but read prompts slowly and timed out at 9 and 2048. "
+    say(out, "%s: unverified: on an M1 Max 0.3.0 gave wrong output. 0.3.3 matched all "
+             "completed replies but read prompts slowly and timed out at chunk 9. "
              "Please retest (https://github.com/DeeStiz/quench/issues/51)", label);
   else if (family < QD_VERIFIED_APPLE_FAMILY)
     say(out, "%s: expected to work, unverified: Apple documents every Metal feature the engine "

@@ -62,6 +62,21 @@ int main(void) {
     assert(clear_win(&reads[0], &reads[1]) && !clear_win(&reads[0], &reads[2]));
     reads[1].first_s[1] = 4.1; // both rounds must show it
     assert(!clear_win(&reads[0], &reads[1]));
+    // Seconds as an M1 Max might need, from its report in issue 51, then an M5
+    // on matrix kernels, where the lines cross early. A tie is no reason to switch.
+    const double m1_narrow[] = {1.2, 9.32}, m1_wide[] = {6.1, 10.04};
+    assert(qd_narrow_below(qd_narrow_lengths, m1_narrow, m1_wide) == 512);
+    const double m5_narrow[] = {.3, 2.3}, m5_wide[] = {.5, 1.1};
+    assert(qd_narrow_below(qd_narrow_lengths, m5_narrow, m5_wide) == 128);
+    assert(!qd_narrow_below(qd_narrow_lengths, m5_wide, m5_narrow));
+    assert(!qd_narrow_below(qd_narrow_lengths, m5_wide, m5_wide));
+    const double bad[] = {NAN, 1};
+    assert(!qd_narrow_below(qd_narrow_lengths, bad, m5_wide));
+    NSDictionary *rows = @{@"key": @"k", @"narrow_s": @[@.3, @2.3], @"wide_s": @[@.5, @1.1]};
+    assert(readNarrow(rows, @"k") == 128 && !readNarrow(rows, @"other") && !readNarrow(nil, @"k"));
+    assert(!readNarrow(@{@"key": @"k"}, @"k")); // no answer on this setup
+    assert(!readNarrow(@{@"key": @"k", @"narrow_s": @[@.3], @"wide_s": @[@.5, @1.1]}, @"k"));
+    assert(!readNarrow(@{@"key": @"k", @"narrow_s": @[@"x", @2], @"wide_s": @[@.5, @1.1]}, @"k"));
     // An unfinished check keeps the chunk, and plans with the same one stay.
     qd_candidate wide[] = {{2048, 0, QD_VERIFY_FAMILY}, {4, 0, QD_VERIFY_FAMILY}, {2048, 8, QD_VERIFY_FAMILY}};
     assert(!keep_chunk(QD_ARCH_QWEN35, wide, 3, reads));

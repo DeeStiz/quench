@@ -7,6 +7,7 @@
 #include "hardware.h"
 #include "int8_prefill.h"
 #include "model_dirs.h"
+#include "muse_glimmer_draft.h"
 #include "program_path.h"
 #include "stage_device.h"
 #include "tile_policy.h"
@@ -442,18 +443,108 @@ static int readWinner(NSDictionary *profile, NSString *key, const qd_engine_opti
   return qd_best_candidate(r, count);
 }
 
+// Whether models can be timed with this library and these engine options.
+static BOOL canCalibrate(const char *dir, const char *library, const qd_engine_options *e,
+                         qd_hardware *hw) {
+  return !getenv("QUENCH_CALIBRATION_CHILD") && dir && library && directory() &&
+         !e->masked_attention && !e->prime_parts && !e->reserve_last && !e->scratch_limit &&
+         e->prewarm &&
+         [[@(library) stringByResolvingSymlinksInPath]
+             isEqual:sibling(@"stages.metallib").stringByResolvingSymlinksInPath] &&
+         !qd_hardware_probe(hw) && hw->measured && !hw->simulated;
+}
+
+// The kernels chosen for this Mac, or -1.
+static int kernelMask(tune_options options, const char *library) {
+  char key[96];
+  int mask = stage_tile_identity(library, key, sizeof key);
+  if (mask < 0 && options.server && !stage_ctx_current()) {
+    // No bound context at this point. Populate a cold decision before
+    // fingerprinting the model trials, never from a calibration child.
+    if (stage_prepare_tiles(library))
+      return -1;
+    mask = stage_tile_identity(library, key, sizeof key);
+  }
+  return mask;
+}
+
+static uint32_t readNarrow(NSDictionary *profile, NSString *key) {
+  NSArray *a = profile[@"narrow_s"], *b = profile[@"wide_s"];
+  double narrow[2], wide[2];
+  if (![profile[@"key"] isEqual:key] || ![a isKindOfClass:NSArray.class] ||
+      ![b isKindOfClass:NSArray.class] || a.count != 2 || b.count != 2)
+    return 0;
+  for (int i = 0; i < 2; ++i) {
+    if (![a[i] isKindOfClass:NSNumber.class] || ![b[i] isKindOfClass:NSNumber.class] ||
+        !([a[i] doubleValue] > 0) || !([b[i] doubleValue] > 0))
+      return 0;
+    narrow[i] = [a[i] doubleValue];
+    wide[i] = [b[i] doubleValue];
+  }
+  return qd_narrow_below(qd_narrow_lengths, narrow, wide);
+}
+
+void tune_draft_rows(tune_options options, const char *library, qd_engine_options *engine) {
+  @autoreleasepool {
+    // Wider blocks go through the wide kernels, whose fixed cost only the
+    // matrix units make small.
+    if (!engine->dflash_dir || engine->dflash_max_rows || !library || !directory() ||
+        getenv("QUENCH_CALIBRATION_CHILD") || kernelMask(options, library) <= 0)
+      return;
+    engine->dflash_max_rows = qd_plan.cap = MGDF_TILE - 1;
+  }
+}
+
+void tune_narrow(tune_options options, const char *dir, const char *library,
+                 qd_engine_options *engine) {
+  @autoreleasepool {
+    qd_hardware hw;
+    // A full chunk must never be split: saved prefixes are keyed by its size.
+    if (options.chunk_set || engine->chunk < qd_narrow_lengths[1] ||
+        !canCalibrate(dir, library, engine, &hw) || kernelMask(options, library) <= 0)
+      return;
+    // Drafts do not change how a prompt is read, so all settings share a result.
+    qd_engine_options plain = *engine;
+    plain.dflash_dir = NULL;
+    plain.depth = plain.copy_gram = plain.copy_limit = plain.vocab_limit = plain.short_chunk = 0;
+    plain.batch_verify = 0;
+    plain.capacity = QD_PROBE_CAPACITY;
+    const qd_candidate plans[] = {{.chunk = 4}, {.chunk = plain.chunk}};
+    NSString *key = planKey(QD_ARCH_QWEN4, dir, library, &plain, plans, 2);
+    if (!key)
+      return;
+    NSString *path = [directory() stringByAppendingPathComponent:
+                                      [key stringByAppendingString:@".rows.json"]];
+    NSDictionary *record = readProfile(path);
+    static NSMutableSet<NSString *> *attempted;
+    if (![record[@"key"] isEqual:key] && options.server && ![attempted containsObject:key]) {
+      if (!attempted)
+        attempted = [NSMutableSet set];
+      [attempted addObject:key];
+      double narrow[2], wide[2];
+      int rc = qd_probe_narrow(dir, library, &plain, narrow, wide);
+      // Save a setup that gives no answer too, or every start would ask again.
+      record = rc < 0 ? nil : rc ? @{@"key" : key} : @{
+        @"key" : key,
+        @"narrow_s" : @[ @(narrow[0]), @(narrow[1]) ],
+        @"wide_s" : @[ @(wide[0]), @(wide[1]) ]
+      };
+      if (record)
+        writeProfile(path, record);
+    }
+    engine->narrow_below = readNarrow(record, key);
+    if (options.explain)
+      fprintf(stderr, "quench: prompts under %u tokens go four rows at a time\n",
+              engine->narrow_below);
+  }
+}
+
 void tune_optimize(qd_arch arch, tune_options options, const char *dir, const char *library,
                    qd_engine_options *engine, qd_qwen4_options *q4) {
   @autoreleasepool {
-    if (getenv("QUENCH_CALIBRATION_CHILD") || !dir || !library || !directory() ||
-        engine->dflash_dir || engine->masked_attention || engine->prime_parts ||
-        engine->reserve_last || engine->scratch_limit || !engine->prewarm ||
-        (arch == QD_ARCH_QWEN4 && getenv("QUENCH_QWEN4_VERIFY")) ||
-        ![[@(library) stringByResolvingSymlinksInPath]
-           isEqual:sibling(@"stages.metallib").stringByResolvingSymlinksInPath])
-      return;
     qd_hardware hw;
-    if (qd_hardware_probe(&hw) || !hw.measured || hw.simulated)
+    if (engine->dflash_dir || (arch == QD_ARCH_QWEN4 && getenv("QUENCH_QWEN4_VERIFY")) ||
+        !canCalibrate(dir, library, engine, &hw))
       return;
     qd_engine_options effective = *engine;
     if (arch == QD_ARCH_QWEN4) {
@@ -462,15 +553,7 @@ void tune_optimize(qd_arch arch, tune_options options, const char *dir, const ch
         effective.chunk = effective.short_chunk;
     }
     qd_candidate plans[QD_MAX_CANDIDATES];
-    char tileKey[96];
-    int mask = stage_tile_identity(library, tileKey, sizeof tileKey);
-    if (mask < 0 && options.server && !stage_ctx_current()) {
-      // No bound context at this point. Populate a cold decision before
-      // fingerprinting the model trials, never from a calibration child.
-      if (stage_prepare_tiles(library))
-        return;
-      mask = stage_tile_identity(library, tileKey, sizeof tileKey);
-    }
+    int mask = kernelMask(options, library);
     if (mask < 0)
       return;
     // Matrix fallbacks keep the default chunk: it beat 4 and 512 rows from
