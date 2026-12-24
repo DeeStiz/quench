@@ -624,7 +624,10 @@ static int run(gemma *e, const qd_engine_request *q, uint32_t *out,
     e->failed = 1;
     e->valid = e->saved_count = 0;
     e->row = 0;
-    e->written = ts->extra_written;
+    // Ring rows below slide_start are not restored, so none may be reused.
+    e->written = slide_start ? slide_start + gemma_ring_slots(e) : 0;
+    if (ts->extra_written > e->written)
+      e->written = ts->extra_written;
     gemma4_park_turn_transfer(&e->cfg, &e->roles, stage_data, ts->device_state,
                               ts->pos, slide_start, 0);
     prompt_count = ts->prompt_count;
@@ -890,7 +893,7 @@ static int run(gemma *e, const qd_engine_request *q, uint32_t *out,
   }
   if (pre_ready)
     stage_discard_slot(pre_slot);
-  if (!ts && q->reuse && !q->vision)
+  if (q->reuse && !q->vision)
     e->valid = pos;
   r->decode_wall_s = now() - first;
   r->decode_gpu_s = gpu_base + (e->gpu_s - gpu);

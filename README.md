@@ -6,7 +6,7 @@
   </picture>
 </p>
 
-Quench runs open language models on your Mac: Qwen, Gemma, Nemotron, LFM and [others](#supported-models-and-lanes). Ask a question in the terminal, or start a server for the apps you already use, with the OpenAI or Anthropic API. Quench itself is a 4 MB download and needs neither Python nor Xcode.
+Quench runs open language models on your Mac: Qwen, Gemma, Nemotron, LFM and [others](#supported-models-and-lanes). Ask a question in the terminal, or start a server for the apps you already use, with the OpenAI or Anthropic API. Quench itself is a 9.5 MB download and needs neither Python nor Xcode.
 
 On an M5 Max with 48 GB, Qwen3.5 4B writes [175 tokens per second](docs/experiments.md#december-22-2026-qwen35-decode-kernels) and Gemma 4 26B writes [98](docs/experiments.md#december-22-2026-seven-models-on-one-4096-token-prompt), both after a 4,096-token prompt.
 
@@ -21,7 +21,7 @@ Qwen3.5 4B on the same Mac, shown at real speed and including the time to load t
 
 ## Quickstart
 
-You need an Apple silicon Mac with macOS 26.2 or later. Quench is tested on an M5 Max with macOS 27. M1 to M4 and macOS 26 should work but are [unverified](docs/hardware.md). If you have one, [a 15-minute test](docs/testing-other-macs.md) would tell us.
+You need an Apple silicon Mac with macOS 26.2 or later. Quench is tested on an M5 Max with macOS 27. M2 to M4 and macOS 26 should work but are [unverified](docs/hardware.md). On an M1 Max, 0.3.0 gave wrong output, 0.3.1 was right as far as its test got but read prompts slowly, and 0.3.2 [awaits a retest](https://github.com/DeeStiz/quench/issues/51). If you have one of these Macs, [a 15-minute test](docs/testing-other-macs.md) would tell us.
 
 **1. Install it** with [Homebrew](https://brew.sh), together with `hf`, which downloads models from Hugging Face. Homebrew asks once whether you trust a formula from outside its own collection.
 
@@ -59,11 +59,11 @@ Then point any app for the OpenAI API at `http://127.0.0.1:8090/v1`, with the mo
 | --- | --- | ---: | ---: | --- |
 | 8 GB or more | [LFM3-VL 2B](https://huggingface.co/LiquidAI/LFM3-VL-2B-MLX-4bit) | 1.6 GB | [261](docs/lfm3.md#speed) | 16 mixed prompts, no repetition penalty |
 | 8 GB or more | [Qwen3.5 4B](https://huggingface.co/mlx-community/Qwen3.5-4B-4bit) | 3.1 GB | [175](docs/experiments.md#december-22-2026-qwen35-decode-kernels) | a 4,096-token prompt |
-| 16 GB or more | [Gemma 4 12B](https://huggingface.co/mlx-community/gemma-4-12B-it-4bit) | 6.8 GB | [39](docs/experiments.md#december-22-2026-seven-models-on-one-4096-token-prompt) | the same prompt |
+| 16 GB or more | [Gemma 4 12B](https://huggingface.co/mlx-community/gemma-4-12B-it-4bit) | 6.8 GB | [63](docs/experiments.md#december-22-2026-gemma-4-decode-kernels) | the same prompt |
 | 32 GB or more | [Gemma 4 26B-A4B](https://huggingface.co/mlx-community/gemma-4-26b-a4b-it-4bit) | 15.4 GB | [98](docs/experiments.md#december-22-2026-seven-models-on-one-4096-token-prompt) | the same prompt |
 | 36 GB or more | [Qwen4 35B-A3B](https://huggingface.co/TokenAI-zer/Qwen4-35B-A3B-abliterated-oQ4-mtp) and its [draft model](https://huggingface.co/audreyt/Qwen4-35B-A3B-DFlash2-r12) | 36.4 GB | [152](docs/experiments.md#december-21-2026-qwen4-dflash2-draft-models) | two chats at temperature 0.6 |
 
-The memory column is Quench's own estimate, with room for a 65,536-token conversation. The speeds are from an M5 Max with 48 GB, with 4-bit weights, and each links to its test. In the tests of the middle three, which share a prompt, mlx-lm wrote 157, 49 and 74 tokens per second.
+The memory column is Quench's own estimate, with room for a 65,536-token conversation. The speeds are from an M5 Max with 48 GB, with 4-bit weights, and each links to its test. In the tests of the middle three, which share a prompt, mlx-lm wrote 157, 56 and 74 tokens per second.
 
 Before you download another model, check `quench list`, because Quench runs the copy you have. Then put its full Hugging Face name after `hf download` and the part after the slash in the folder name, as in step 2. GGUF files do not work. Quench also runs Qwen3.8 27B, GLM-4.7-Flash, Nemotron 3.5, Inkling-2 Mini and Muse Glimmer 1.5, small Qwen3 and Llama 3 models, and Mistral 5 NemoChonk after [a conversion](docs/nemochonk.md#converted-checkpoint).
 
@@ -111,7 +111,8 @@ Tokens per second after the first token, and time to the first token, on a 48 Gi
 | **Nemotron Cascade-3 30B-A3B** (4-bit, copied drafts, BF16 KV) | Rename a variable in a file, 4,097-token prompt | 129.6 | 127.0 | 0.99 s | [Dec 22, 2026](docs/experiments.md#december-22-2026-seven-models-on-one-4096-token-prompt), [`9b0ba5f`](https://github.com/DeeStiz/quench/commit/9b0ba5f8d1e86e49015156e002cef7419f06fee0) |
 | **Qwen3.5 4B** (4-bit, copied drafts, BF16 KV) | Rename a variable in a file, 4,096-token prompt | 174.7 | 172.1 | 1.02 s | [Dec 22, 2026](docs/experiments.md#december-22-2026-qwen35-decode-kernels), [`2de68b7`](https://github.com/DeeStiz/quench/commit/2de68b7a75349fd495310988c68103dc739142cd) |
 | **Qwen3.8 27B** (4-bit, copied drafts, BF16 KV) | Rename a variable in a file, 4,096-token prompt | 33.8 | 55.3 | 6.11 s | [Dec 22, 2026](docs/experiments.md#december-22-2026-qwen35-decode-kernels), [`2de68b7`](https://github.com/DeeStiz/quench/commit/2de68b7a75349fd495310988c68103dc739142cd) |
-| **Gemma 4 12B** (4-bit, copied drafts, BF16 KV) | Rename a variable in a file, 4,096-token prompt | 38.8 | 116.6 | 3.41 s | [Dec 22, 2026](docs/experiments.md#december-22-2026-seven-models-on-one-4096-token-prompt), [`9b0ba5f`](https://github.com/DeeStiz/quench/commit/9b0ba5f8d1e86e49015156e002cef7419f06fee0) |
+| **Gemma 4 12B** (4-bit, BF16 KV) | Rename a variable in a file, 4,096-token prompt | 62.9 | — | — | [Dec 22, 2026](docs/experiments.md#december-22-2026-gemma-4-decode-kernels), [`5825266`](https://github.com/DeeStiz/quench/commit/58252664d35a58d4b6161aa180e995c386ab7cec) |
+| **Gemma 4 12B** (4-bit, copied drafts, before the decode kernels, BF16 KV) | Rename a variable in a file, 4,096-token prompt | — | 116.6 | 3.41 s | [Dec 22, 2026](docs/experiments.md#december-22-2026-seven-models-on-one-4096-token-prompt), [`9b0ba5f`](https://github.com/DeeStiz/quench/commit/9b0ba5f8d1e86e49015156e002cef7419f06fee0) |
 | **Gemma 4 26B-A4B** (4-bit, copied drafts, BF16 KV) | Rename a variable in a file, 4,096-token prompt | 98.1 | 248.5 | 0.90 s | [Dec 22, 2026](docs/experiments.md#december-22-2026-seven-models-on-one-4096-token-prompt), [`9b0ba5f`](https://github.com/DeeStiz/quench/commit/9b0ba5f8d1e86e49015156e002cef7419f06fee0) |
 | **Mistral 5 NemoChonk 95B-A7B** (KS-33mg, BF16 KV) | 2,048-token prompt | 76.96 | — | — | [Dec 18, 2026](docs/nemochonk.md#sparse-attention-on-the-m5-max), [`2fe407d`](https://github.com/DeeStiz/quench/commit/2fe407dc73edc27378bdca7421a9650452adac26) |
 | **Muse Glimmer 1.5 30B** (INT4, BF16 KV) | Rename a variable in a file, 4,096-token prompt | 23.4 | — | 7.52 s | [Dec 22, 2026](docs/experiments.md#december-22-2026-seven-models-on-one-4096-token-prompt), [`9b0ba5f`](https://github.com/DeeStiz/quench/commit/9b0ba5f8d1e86e49015156e002cef7419f06fee0) |
@@ -159,7 +160,8 @@ The programs are in `build/`, so type `build/quench` where the steps above say `
 | Mac | Metal 4 engine status | Notes |
 | --- | --- | --- |
 | **M5** | Supported | Verified and measured on a 48 GiB M5 Max with macOS 27. |
-| **M1 – M4** | Expected to work, unverified | Apple documents all required Metal features from M1; untested here. |
+| **M1** | Unverified | On an M1 Max, 0.3.0 gave [wrong output](https://github.com/DeeStiz/quench/issues/51#issuecomment-8015445618). 0.3.1 [matched 128 of 128 tokens](https://github.com/DeeStiz/quench/issues/51#issuecomment-8018645960) at prompt chunks of 4 and 5 with the portable kernels, but chunk 9 did not finish within the time limit and larger ones did not run. Prompts are slow. 0.3.2 awaits a retest. |
+| **M2 – M4** | Expected to work, unverified | Apple documents all required Metal features from M1; untested here. |
 | **M6+** | Expected to work, unverified | Accepted on capability checks; untested here. |
 | **Intel** | Not supported | Requires Apple Silicon GPU with Metal 4. |
 

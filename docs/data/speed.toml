@@ -106,9 +106,20 @@ source = "docs/experiments.md#december-22-2026-qwen35-decode-kernels"
 
 [[chat]]
 model = "Gemma 4 12B"
-settings = "4-bit, copied drafts, BF16 KV"
+settings = "4-bit, BF16 KV"
 workload = "Rename a variable in a file, 4,096-token prompt"
-plain = "38.8"
+plain = "62.9"
+drafted = "—"
+first = "—"
+date = 2026-12-22
+commit = "58252664d35a58d4b6161aa180e995c386ab7cec"
+source = "docs/experiments.md#december-22-2026-gemma-4-decode-kernels"
+
+[[chat]]
+model = "Gemma 4 12B"
+settings = "4-bit, copied drafts, before the decode kernels, BF16 KV"
+workload = "Rename a variable in a file, 4,096-token prompt"
+plain = "—"
 drafted = "116.6"
 first = "3.41 s"
 date = 2026-12-22

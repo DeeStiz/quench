@@ -2,6 +2,8 @@
 // (and with how much context) it runs on this Mac. Reads config.json and
 // safetensors headers only.
 #include "check.h"
+#include "cli.h"
+#include "docs_url.h"
 #ifdef __APPLE__
 #include "program_path.h"
 #include <unistd.h>
@@ -19,6 +21,7 @@
 #include <ctype.h>
 #include <math.h>
 #include <dirent.h>
+#include <limits.h>
 #include <jansson.h>
 #include <sys/stat.h>
 #include <stdio.h>
@@ -191,7 +194,7 @@ static const struct {
 } k_known[] = {
     {"glm_loop", "GLM-5.4", QD_ARCH_GLM,
      "It runs its middle layers twice and attends to selected positions, which no engine here "
-     "does yet\n  (docs/roadmap-models.md#glm-54)."},
+     "does yet\n  (" QD_DOCS "roadmap-models.md#glm-54)."},
 };
 
 // One position's rows of latent attention in every stored layer, 0 for other
@@ -256,7 +259,7 @@ static int unsupported(const char *dir, const char *reason, const qd_hardware *h
   if (needs)
     printf("  This is %s. %s\n", name, needs);
   else if (f)
-    printf("  It is %s %s; running it needs an adapter (docs/adding-a-model.md).\n", relation,
+    printf("  It is %s %s; running it needs an adapter\n  (" QD_DOCS "adding-a-model.md).\n", relation,
            f->display_name);
   else if (speaks)
     printf("  It shares %s's chat format but needs its own engine.\n", speaks->display_name);
@@ -460,12 +463,11 @@ int quench_check_main(int argc, char **argv) {
   }
   if (argv[2][0] == '-')
     return usage(stderr, 2);
-  char folder[4096];
-  const char *dir = qd_model_dir(argv[2], folder, sizeof folder);
   qd_plan_options o = {.kv_nvfp4 = -1, .mtp_depth = -1};
   int json = 0;
   double memory_gib = 0;
   uint32_t family = 0, depth;
+  char draft[PATH_MAX];
   int most = 0; // --capacity max
   qd_prefill prefill;
   for (int i = 3; i < argc; ++i) {
@@ -499,7 +501,7 @@ int quench_check_main(int argc, char **argv) {
     else if (!strcmp(a, "--prefill") && !qd_prefill_parse(v, &prefill))
       o.prefill = prefill, ++i;
     else if (!strcmp(a, "--dflash"))
-      o.dflash_dir = v, ++i;
+      o.dflash_dir = qd_model_dir(v, draft, sizeof draft), ++i;
     else if (!strcmp(a, "--expert-bits") && parse_bits(v, &o.requant.expert_bits))
       ++i;
     else if (!strcmp(a, "--rest-bits") && parse_bits(v, &o.requant.rest_bits))
@@ -511,6 +513,14 @@ int quench_check_main(int argc, char **argv) {
     else
       return usage(stderr, 2);
   }
+  // A name that finds nothing gets the same help as from quench serve. With
+  // --json the verdict still follows on stdout.
+  char folder[PATH_MAX];
+  const char *dir = qd_model_dir(argv[2], folder, sizeof folder);
+  struct stat st;
+  if ((stat(dir, &st) || S_ISDIR(st.st_mode)) &&
+      cli_find_model(argv[2], folder, sizeof folder) && !json)
+    return 3;
   qd_hardware hw;
   if (memory_gib > 0)
     qd_hardware_assume(&hw, (uint64_t)(memory_gib * GiB));
@@ -605,11 +615,12 @@ int quench_check_main(int argc, char **argv) {
     capability_list(caps_bits, caps, sizeof caps);
     printf("%s: %s\n  Can: %s\n", dir, f->display_name, caps);
     if (m5_variants)
-      printf("  The engine runs converted checkpoints only (tools/nemochonk_convert.py,\n"
-             "  docs/nemochonk.md). This plan of the original is an uncalibrated estimate.\n");
+      printf("  The engine runs converted checkpoints only\n"
+             "  (" QD_DOCS "nemochonk.md#converted-checkpoint).\n"
+             "  This plan of the original is an uncalibrated estimate.\n");
     else if (m5)
       printf("  Planned as the engine binds this checkpoint: text only, the MTP head not\n"
-             "  counted (docs/nemochonk.md#engine).\n");
+             "  counted (" QD_DOCS "nemochonk.md#engine).\n");
     describe_hardware(&hw);
     print_plan(&p);
     if (o.prompt)
@@ -641,11 +652,15 @@ int quench_check_main(int argc, char **argv) {
              p.model_positions > p.max_capacity ? "" : ", which Quench can run");
     if (p.model_positions > p.max_capacity)
       printf("  Quench runs this model at up to %u positions.\n", p.max_capacity);
-    if (!tight)
-      printf("  No context length fits with these settings%s.\n",
-             p.kv_nvfp4 || !(qd_capabilities(p.arch) & QD_CAP_NVFP4)
-                 ? ""
-                 : "; try --kv-cache nvfp4");
+    if (!tight) {
+      // Name the smaller cache only when some context then fits.
+      qd_plan_options packed = any;
+      packed.kv_nvfp4 = 1;
+      int helps = !p.kv_nvfp4 && (qd_capabilities(p.arch) & QD_CAP_NVFP4) &&
+                  qd_plan_max_capacity(c, &packed, &hw, QD_FIT_TIGHT);
+      printf("  No context length fits with these settings; %s.\n",
+             helps ? "try --kv-cache nvfp4" : "choose a smaller model");
+    }
     if (m5_variants)
       mistral5_variants(c, &o, &hw, 0);
   }

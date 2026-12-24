@@ -7,6 +7,15 @@ Changes in each release, newest first. The archives and their checksums are on t
 - **Schemas that kept the server busy without end.** A short `pattern` that repeats nothing, such as `^(((){999999}){999999}){999999}$`, now compiles at once. One that still takes too many steps is refused, and so is a tool argument whose choices refer to themselves without end.
 - **Large pictures.** Image edits and `image_b64` for videos take at most 16,384 pixels a side and 40 megapixels, as chat does. A small file could declare a size that took gigabytes to decode.
 - **Tokens of mixed scripts.** On Inkling-2, Muse Glimmer and Nemotron-H, a letter without case before capitals, as in `漢AB`, now splits as in Hugging Face tokenizers.
+- **Paused replies on Qwen4.** With `--preempt`, a reply that resumed could damage another client's conversation kept by `--park-gib`, which then continued from wrong memory. It no longer does.
+- **The turn after a paused reply starts sooner.** The next message used to read the whole conversation again. It now continues from memory, except on NemoChonk ([details](docs/server.md#pausing-a-running-generation)).
+- **The prompt cache on disk keeps what you use.** After a restart, `--park-dir` deleted prompts by the date they were saved. It now goes by when they were last used.
+- **Failed Qwen4 prompts.** Closing the model after a failed prompt step could crash while a table was still being read from disk.
+- `quench serve` prefers the Qwen4 draft model that [measured fastest](docs/experiments.md#december-21-2026-qwen4-dflash2-draft-models) over a newer one.
+- `quench check` finds models and drafts by name as `serve` does, and says how to download a missing one. It suggests `--kv-cache nvfp4` only when that makes a context fit.
+- `quench check` reports what is known about [M1 Macs](docs/hardware.md): wrong output in 0.3.0, a partial match in 0.3.1, slow prompts and no result yet for 0.3.2.
+- Messages link to the guides on GitHub, which the release archive doesn't contain.
+- Builds with uncommitted changes print `-dirty` after the commit.
 
 ## 0.3.2
 

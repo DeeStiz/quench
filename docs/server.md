@@ -168,11 +168,44 @@ build/quench-server "$MODEL_DIR/Qwen4-35B-A3B-abliterated-oQ4-mtp" \
 
 Pass only the lanes you need and have on disk. One LLM engine is active at a time with its own capacity and KV precision; `--gpu-budget-gib` (default 32) coordinates overlapping LLM, image and video lanes, CPU/ONNX voice runs concurrently, and Qwen3-TTS loads on first request outside `--gpu-budget-gib` after a Metal headroom check.
 
-If you run the server as a persistent macOS LaunchAgent (`~/Library/LaunchAgents/<label>.plist`), killing the PID only restarts it. Use `launchctl` to manage it (and pause consumers / drain requests before restarting, since restarting discards cached conversations):
+A LaunchAgent starts the server at login and restarts it if it stops. This one serves one model from a Homebrew install. Put the name of an [installed model](commands.md#where-models-are-found) in place of `gemma-4-12B-it-4bit`, and any label you like in place of `local.quench.server`, in the file's name too. launchd doesn't expand `~`, so the shell fills in your home folder here:
 
-- Stop: `launchctl bootout gui/$(id -u)/<label>`
-- Start: `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/<label>.plist`
-- Reload a rebuilt binary: `launchctl kickstart -k gui/$(id -u)/<label>`
+```sh
+mkdir -p ~/Library/LaunchAgents
+cat > ~/Library/LaunchAgents/local.quench.server.plist <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>local.quench.server</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/homebrew/bin/quench</string>
+    <string>serve</string>
+    <string>gemma-4-12B-it-4bit</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>$HOME/Library/Logs/quench-server.log</string>
+  <key>StandardErrorPath</key>
+  <string>$HOME/Library/Logs/quench-server.log</string>
+</dict>
+</plist>
+EOF
+plutil -lint ~/Library/LaunchAgents/local.quench.server.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.quench.server.plist
+```
+
+The log is `~/Library/Logs/quench-server.log`. Killing the PID only restarts the server. Use `launchctl` to manage it (and pause consumers / drain requests before restarting, since restarting discards cached conversations):
+
+- Stop and unload: `launchctl bootout gui/$(id -u)/<label>`
+- Load and start: `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/<label>.plist`
+- Restart, for example after an update: `launchctl kickstart -k gui/$(id -u)/<label>`
+- Apply a changed plist: unload, then load
 
 With build routing configured, `quench-build restart --consumers-paused` wraps draining and restarting. Check health and the effective catalog (including per-model `context_length`, `quench.kv_cache`, `quench.capabilities` and `quench.memory`) after startup or recalibration:
 
@@ -258,9 +291,9 @@ By default a running generation finishes before the next client's request starts
 
 - **When it pauses.** Only after a completed verification block, never during prefill. An ordinary request gives way once it has run for `--preempt-slice-s` (0.5 s) and another client has an ordinary request waiting for the same model. A [deferred background request](#request-queue) gives way to an ordinary one at the next block. A client's own queued requests never interrupt it, and background requests never interrupt an ordinary one.
 - **When it runs to its end.** Requests with images do. So does every request while the queue holds one for another model, because switching models would discard the paused state, and any request whose saved state would exceed `--preempt-max-gib` (2 GiB).
-- **What is kept.** [`qd_turn_state`](../src/turn_state.h) holds a host-memory copy of the KV, rolling and draft state, the sampler position and the IDs so far. The paused request rejoins the round behind the clients already waiting. The chat model stays loaded until it has resumed, so image and decision requests cannot evict it. If its client leaves while it is paused, the request is dropped.
+- **What is kept.** [`qd_turn_state`](../src/turn_state.h) holds a host-memory copy of the KV, rolling and draft state, the sampler position and the IDs so far. The paused request rejoins the round behind the clients already waiting. The chat model stays loaded until it has resumed, so image and decision requests cannot evict it. If its client leaves while it is paused, the request is dropped. Once the reply has finished, the client's next turn continues from the state in memory, as after any other reply. The prompt's snapshot doesn't survive the pause, so a chat format that rewrites the last reply, for example to drop its reasoning, reads the prompt again. So does [NemoChonk](current-status.md#models-and-features) on every next turn.
 - **What you see.** `GET /v1/quench/queue` counts `paused` requests and `preemptions` since startup, and the request's log line ends with `, preempted N`.
-- **How it is checked.** `tests/turn_state_parity_gpu.py MODEL` compares paused and uninterrupted runs ID for ID in an exclusive GPU window. `make server-queue-http-test` checks the order, streaming and disconnects with a scripted engine.
+- **How it is checked.** `tests/turn_state_parity_gpu.py MODEL` compares paused and uninterrupted runs ID for ID in an exclusive GPU window, and `tests/turn_resume_reuse_gpu.py MODEL...` checks the next turn and the parked conversations after them. `make server-queue-http-test` checks the order, streaming and disconnects with a scripted engine.
 - **What it costs.** On Qwen4 the waiting client's first token came after 0.4 s instead of 3.6 s. Its next request started later, though, because the paused reply had replaced its conversation in memory. Both clients together finished later, and memory peaked about 3 GiB higher ([measurements](experiments.md#december-22-2026-two-clients-with-and-without---preempt)). Turn it on if a quick first answer for a second client matters more to you than that.
 
 ## Keep the prompt cache across restarts
@@ -278,7 +311,7 @@ The files hold your prompts unencrypted, including any source code in them. Use 
 - **What is reused.** The longest saved part that matches the new prompt exactly. Changing the model files, the draft, the shader library, `--capacity`, `--chunk` or `--kv-cache` starts afresh.
 - **How to see it.** The request's log line says `disk prefix`, and `usage.prompt_tokens_details.cached_tokens` counts the reused tokens.
 - **What it saves.** After a restart, Qwen4 gave the first token of a 20,199-token OpenCode prompt in 1.6 s instead of 3.8 s, with the same reply. The file took 319 MiB ([measurements](experiments.md#december-22-2026-the-prompt-cache-on-disk)).
-- **Space.** Each model family has its own subfolder, and the server deletes the least recently used entries once a store reaches `--park-disk-gib`.
+- **Space.** Each model family has its own subfolder, and the server deletes the least recently used entries once a store reaches `--park-disk-gib`. Each file's modification time is when it was last used, so the order survives a restart.
 - **Clearing it.** Stop the server and delete the folder. Leaving out the options stops the cache but keeps the files.
 
 LFM3 runs without this cache. If it is the only model, the server refuses these options.
@@ -429,6 +462,7 @@ Start with the tokenizer, chat and loop checks. Reuse, parking, sampling, scratc
 | `make mistral5-server-test PYTHON=...` | The Mistral 5 chat path through the real HTTP code with no weights and no GPU (`build/quench-server-stub`, NemoChonk's `params.json` and `tekken.json`): rendered prompts against mistral-common 2.0.0rc1 for system, two turns, every effort name and tools; refusals; parsed reasoning, content and tool calls, streamed and not; stops; switching and the prefix reuse flag. `PYTHON` needs mistral-common |
 | `quench-build gpu --consumers-paused -- build/venv/bin/python -I tests/nemochonk_server_test.py [--tts DIR]` | A private server with the primary and NemoChonk: chat, streaming, cached second turn, a tool round trip, a seeded retry, Qwen3-TTS's 503 beside it, switching back and `/health` |
 | `make server-access-test server-http-test server-paths-test chat-utf8-test` | [Who can use the server](#who-can-use-the-server) (Host and Origin rules), request deadlines, connection threads, lane library lookup and model output that is not UTF-8 (also in `make portable-test`) |
+| `make mac-cpu-test` | Every check of the HTTP server that needs macOS but no model, GPU or running server |
 | `make server-security-http-test` | The same through the real HTTP path with no model and no GPU: web pages and host names, a wrong key with a large body, 100 silent clients, invalid output and a downloaded folder with libraries of its own |
 | `make server-queue-http-test` | The queue through the real HTTP path with no model and no GPU: `build/quench-server-stub` is `src/server_main.c` over a scripted engine. Checks unchanged single-client replies, order of service, health and status during a generation, a queued model load, 429 and 503 with `Retry-After`, a queued client that leaves or only closes its write side, keep-alive comments and Glimmer-only OpenCode priority |
 | `python3.15 tools/bench_fairness.py MODE --url URL --model ID` | Against an isolated server: `replies` records a fixed set of replies to compare between builds, `fairness` times a short request behind another client's burst and `/health` meanwhile, `limits` fills the queue |

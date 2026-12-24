@@ -241,8 +241,18 @@ void q35_park_save_turn(q35_park_store *st, q35_stage_data_fn data_fn, uint32_t 
 
 void q35_park_push_live(q35_park_store *st, uint32_t id) {
   q35_history *h = &st->live;
-  if (h->ids && h->prompt && h->length < st->l.capacity)
+  if (h->ids && h->length && h->length < st->l.capacity)
     h->ids[h->length++] = id;
+}
+
+void q35_park_adopt(q35_park_store *st, const uint32_t *ids, uint32_t count) {
+  q35_history *h = &st->live;
+  q35_park_clear_live(st);
+  if (count > st->l.capacity ||
+      (!h->ids && !(h->ids = malloc((size_t)st->l.capacity * sizeof *ids))))
+    return; // not reusable, which costs the next turn a prefill
+  memcpy(h->ids, ids, (size_t)count * sizeof *ids);
+  h->length = count;
 }
 
 // parked[] is oldest first. Remove from the highest index down so the

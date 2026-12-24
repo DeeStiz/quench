@@ -16,9 +16,26 @@ Runs in seconds on Linux or macOS without a GPU, server, or model weights:
 
 ## Local CPU Checks Using Installed Headers/Tokenizers (`mk/cpu-goals`)
 Run locally on the Mac alongside a live `quench-server` (never open the Metal stage device):
-- `*-chat-test`, `*-tokenizer-test`, `server-queue-http-test`, `reply-form-http-test`, `server-security-http-test`, `server-lanes-test`, `server-embedding-test`, `anthropic-http-test`, `engine-abi-test`.
+- `make mac-cpu-test` runs every check of the HTTP server that needs no model: `server-queue-http-test`, `server-security-http-test`, `server-catalog-test`, `server-memory-http-test`, `reply-form-http-test`, `responses-http-test`, `anthropic-http-test`, `server-embedding-test` and `server-lanes-test`. Run it after changing the server.
+- `*-chat-test`, `*-tokenizer-test`, `engine-abi-test`, and `mistral5-server-test`, which needs mistral-common.
+- With Node.js: `make cloud-setup-test` (`cloud_setup_test.cjs`, the cloud review gate) and `make opencode-glimmer-test` (`opencode_glimmer_test.mjs`, the context hook for OpenCode).
+- Run directly: `sh tests/gpu_guard_test.sh` (the guard of the exclusive window, with simulated processes), `python3.15 tests/opencode_images_test.py` (model discovery in OpenCode) and `inkling2_cpu_test.py` (Inkling-2's checkpoint, tokenizer and chat).
 
 ## Exclusive GPU Suites (`quench-build gpu --consumers-paused -- make <goal>`)
 Require stopping or draining the live `quench-server` on port 8090:
 - `stage-test`, `forward-test`, `reuse-test`, `park-test`, `sampling-test`, `pool-scratch-test`, `scratch-test`, and per-adapter `*-parity-test` / `*-gpu-test` targets.
+- `turn_state_parity_gpu.py` and `turn_resume_reuse_gpu.py`: paused replies, and what they leave for the next turn and for parked conversations. The second takes several models and has a `--dry-run` that needs no GPU.
 - Logits against another implementation, on the real checkpoint: `lfm3-oracle-test`, `inkling2-oracle-test` (run `make inkling2-float32` first for its 32-bit reference, which needs only the CPU).
+
+### Scripts without a Make goal
+
+Each needs the GPU and a checkpoint, and says at its top how to run it.
+
+- **Qwen4 engine against the Python reference:** `native_decode_test.py`, `native_verify_test.py`, `native_prefill_test.py`, `native_prefill_loop_test.py`, `native_mtp_test.py`, `native_state_test.py`, `native_entry_test.py`, `native_engine_reset_test.py`, `ple_test.py`
+- **Qwen4 kernels and drafts:** `byte_weight_test.py`, `moe_one_test.py`, `trellis_test.py`, `dflash_test.py`, `head_prime_test.py`, `tuning_gpu_test.py`
+- **Copied drafts, state and long prompts, any family:** `copy_drafts_test.py`, `bulk_copy_test.py`, `prefill_cancel_test.py`, `long_context_test.py`, `file_cache_gpu_test.py`, `constraint_gpu.py` (replies held to a rule)
+- **Other families:** `decoder_state_test.py`, `gemma4_test.py`, `inkling2_park_test.py`, `nemochonk_engine_test.py`, `nemochonk_long_test.py`, `nemotron_h_stream_test.py`
+- **Nemotron-H against mlx-lm:** `nemotron_h_parity.py` (greedy IDs), `nemotron_h_teacher.py` (fixed IDs against stored logits), `nemotron_h_long_reference.py` (long prompts and their time)
+- **Finding the layer where Qwen4 and oMLX part:** `teacher_forced.py` feeds each layer oMLX's previous output, and `sampled_boundaries.py` keeps only some rows of the traces
+- **A running or private server:** `server_test.py`, `server_warm_test.py`, `adapter_switch_test.py`, `qwen4_switch_test.py`, `qwen4_long_test.py`, `qwen4_mlx_stream_test.py`, `context_http_test.py`, `early_mark_test.py`, `file_cache_server_test.py`, `reasoning_server_test.py`, `step_reasoning_test.py`, `mixed_steps_test.py`, `opencode_repair_test.py`, `dust_server_test.py`, `nemochonk_server_test.py`, `nemotron_h_server_test.py`, `vision_server_test.py`
+- **Several lanes at once:** `concurrent_lanes_test.py` (chat and images, and eviction), `multimodal_server_test.py`, `video_i2v_test.py`, `qwen3_tts_server_test.sh`, `ltx_matmul_test.sh`

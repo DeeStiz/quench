@@ -238,6 +238,40 @@ int main(void) {
   assert(r.reused == 7 && r.reuse_source == QD_REUSE_PARKED);
   q35_park_free(&st);
 
+  // A paused turn leaves nothing live. Its resumed reply is tracked again: the
+  // next turn extends it, live or parked, without the marks it had before.
+  q35_park_init(&st, &L, 1, 1u << 20);
+  resume(&st, a, 4);
+  q35_park_save_prompt(&st, mock_data, a, 4, 0);
+  q35_park_push_live(&st, 5);
+  q35_park_clear_live(&st); // paused with 6 pending
+  q35_park_push_live(&st, 99);
+  assert(!st.live.length);
+  resume(&st, b, 4);
+  q35_park_save_prompt(&st, mock_data, b, 4, 0);
+  q35_park_adopt(&st, a, 6);
+  q35_park_push_live(&st, 7);
+  fill_rolling(0x21);
+  fill_rows(0, 7, 0x22);
+  r = resume(&st, a, 8);
+  assert(r.reused == 7 && r.reuse_source == QD_REUSE_LIVE && rolling_is(0x21));
+  uint32_t leaves[6] = {1, 2, 3, 4, 5, 77}; // no mark to go back to
+  r = resume(&st, leaves, 6);
+  assert(!r.reused && r.shared == 5 && r.parked == 1 && !st.live.length);
+  fill_rolling(0x31);
+  fill_rows(0, 7, 0x32);
+  r = resume(&st, a, 8);
+  assert(r.reused == 7 && r.reuse_source == QD_REUSE_PARKED && rolling_is(0x21) &&
+         rows_are(0, 7, 0x22));
+  // Without a buffer from an earlier request, and one that cannot fit.
+  q35_park_free(&st);
+  q35_park_init(&st, &L, 1, 1u << 20);
+  q35_park_adopt(&st, a, 6);
+  assert(st.live.length == 6);
+  q35_park_adopt(&st, a, CAP + 1);
+  assert(!st.live.length);
+  q35_park_free(&st);
+
   // Budgets: a conversation larger than park_bytes is dropped, not parked;
   // park_count bounds the list, oldest first out.
   q35_park_init(&st, &L, 4, 64);

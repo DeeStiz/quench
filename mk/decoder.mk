@@ -1,6 +1,8 @@
 # The decoder that plain language models share (docs/roadmap-models.md): config,
 # graph, engine loop and its kernels.
 ENGINE_SOURCES += src/decoder_config.c src/decoder_graph.c src/decoder.c
+# Prefill, one-row steps and pausing, shared with src/lfm3.c.
+ENGINE_SOURCES += src/row_engine.c
 STAGE_AIR += build/decoder.air build/decoder_attention.air
 # Latent attention and mixture-of-experts layers, which know no model family.
 ENGINE_SOURCES += src/latent_attention.c src/expert_layer.c

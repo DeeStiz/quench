@@ -758,7 +758,7 @@ static int pause_turn(q35_engine *e, const qd_engine_request *q,
   ts->sampler_rng = sample ? qs_rng(e->sampler) : 0;
   ts->copy_misses = e->copier.misses;
   ts->copy_pause = e->copier.pause;
-  ts->reuse = (uint32_t)q->reuse;
+  ts->reuse = (uint32_t)e->reusing;
   memcpy(ts->stats_mtp, r->mtp, sizeof ts->stats_mtp);
   memcpy(ts->stats_copy, r->copy, sizeof ts->stats_copy);
   ts->first_id_s = first_id_s;
@@ -867,7 +867,7 @@ static int copy_decode(q35_engine *e, const qd_engine_request *q, uint32_t first
     }
     if (sample)
       qs_record(e->sampler, id);
-    if (e->reusing && !resume) // the state consumes id below (accepted row or next block)
+    if (e->reusing) // the state consumes id below (accepted row or next block)
       q35_park_push_live(&e->park, id);
     h[n++] = id;
     if (accepted) {
@@ -989,10 +989,12 @@ static int q35_stream(qd_adapter *a, const qd_engine_request *q,
                              ts->generated))
       return fail(e->f.error, sizeof e->f.error, "cannot restore Qwen3.5 sampler");
     e->f.vision = NULL;
-    e->reusing = 0;
+    e->reusing = q->reuse && ts->reuse && !e->f.restricted && !e->f.tap_count;
     e->failed = 1;
     q35_park_clear_live(&e->park);
     q35_park_turn_transfer(&e->park, stage_data, ts->device_state, ts->pos, 1);
+    if (e->reusing)
+      q35_park_adopt(&e->park, ts->ids, ts->prompt_count + ts->generated);
     e->pos = ts->pos;
     if (copies_on(e, q)) {
       if (copy_decode(e, q, ts->pending_id, NULL, sample, now(), ts, r))
@@ -1045,6 +1047,8 @@ static int q35_stream(qd_adapter *a, const qd_engine_request *q,
       }
       if (sample)
         qs_record(e->sampler, id);
+      if (e->reusing)
+        q35_park_push_live(&e->park, id);
       if (hist)
         hist[hlen++] = id;
       if (hist && q->preempt_check(q->context, n)) {

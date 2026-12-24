@@ -205,9 +205,9 @@ This is the main risk. Quench decoded slower than mlx-lm on all three dense mode
 | Qwen3.8 27B | 19.9 | 27.7 |
 | Gemma 4 12B | 38.8 | 48.8 |
 
-Qwen3 and Llama are dense too, so on today's kernels they would probably start with a similar gap. The [Qwen3.5 decode kernels](experiments.md#december-22-2026-qwen35-decode-kernels) run the norm, the activation and the residual add inside the projection. With them the 4B decodes at 174.7 tokens/s against 157.2 for mlx-lm, and the 27B at 33.8 against 31.6. The projection kernels aren't limited to Qwen3.5's layer sizes, so the shared decoder builds its decode step on them. Its own attention kernels follow the same approach.
+Qwen3 and Llama are dense too, so on today's kernels they would probably start with a similar gap. The [Qwen3.5 decode kernels](experiments.md#december-22-2026-qwen35-decode-kernels) run the norm, the activation and the residual add inside the projection. With them the 4B decodes at 174.7 tokens/s against 157.2 for mlx-lm, and the 27B at 33.8 against 31.6. Gemma 4 12B has since gone from 38.8 to [62.9 tokens/s](experiments.md#december-22-2026-gemma-4-decode-kernels) the same way, against 56.4. The projection kernels aren't limited to Qwen3.5's layer sizes, so the shared decoder builds its decode step on them. Its own attention kernels follow the same approach.
 
-That should bring plain decoding about level with mlx-lm, not ahead of it. Drafts can go further when a reply repeats its prompt: in the same test, copied drafts took Gemma 4 12B from 38.8 to 116.6 tokens/s.
+That should bring plain decoding about level with mlx-lm, not ahead of it. Drafts can go further when a reply repeats its prompt: in the first test, copied drafts took Gemma 4 12B from 38.8 to 116.6 tokens/s.
 
 Gemma 4 E2B and E4B run on the Gemma adapter with its decode kernels. They [decode faster than mlx-lm](experiments.md#december-23-2026-gemma-4-e2b-and-e4b) and read prompts more slowly.
 
