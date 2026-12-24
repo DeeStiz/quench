@@ -386,11 +386,14 @@ typedef struct {
   double overhead;                  // seconds a process spends outside its rounds
 } bench;
 
-static volatile sig_atomic_t child, interrupted;
+static volatile sig_atomic_t child, interrupted, timed_out;
 
 // Ctrl-C ends the run but not the report. Anything else ends both.
 static void on_signal(int number) {
-  interrupted = 1;
+  if (number == SIGALRM)
+    timed_out = 1;
+  else
+    interrupted = 1;
   if (child > 0)
     kill((pid_t)child, number == SIGALRM ? SIGKILL : SIGTERM);
   if (number != SIGINT && number != SIGALRM)
@@ -552,7 +555,7 @@ static void run_length(bench *b, const uint32_t *ids, uint32_t rounds, outcome *
   sigaddset(&held, SIGTERM);
   sigaddset(&held, SIGHUP);
   sigprocmask(SIG_BLOCK, &held, &before);
-  pid_t pid = ready && !interrupted ? fork() : -1;
+  pid_t pid = ready && !interrupted && !timed_out ? fork() : -1;
   if (!pid) {
     sigprocmask(SIG_SETMASK, &before, NULL);
     dup2(fileno(in), 0);
@@ -688,6 +691,7 @@ static int print_json(const report *r) {
       json_object_set_new(one, "requested_chunk", number_or_null(o->requested));
     if (o->note[0])
       json_object_set_new(one, "reason", json_string(!r->tiles ? o->note :
+          strstr(o->note, "timed out") ? "timed out" :
           strstr(o->note, "nonfinite") ? "nonfinite" :
           o->status == NOT_RUN ? "skipped" : "generation failed"));
     if (o->rounds) {
@@ -943,6 +947,31 @@ static json_t *diagnose_tiles(void) {
   return result;
 }
 
+int quench_qualify(void) {
+  if (cli_port_in_use(SERVER_PORT)) {
+    fprintf(stderr, "Stop the server on port %d before qualifying.\n", SERVER_PORT);
+    return 1;
+  }
+  struct sigaction stop = {.sa_handler = on_signal};
+  sigemptyset(&stop.sa_mask);
+  sigaction(SIGALRM, &stop, NULL);
+  sigaction(SIGINT, &stop, NULL);
+  sigaction(SIGTERM, &stop, NULL);
+  alarm(120);
+  json_t *report = diagnose_tiles();
+  alarm(0);
+  if (!report) {
+    fputs("Metal qualification failed. Check quench-tune and the shader libraries.\n", stderr);
+    return 1;
+  }
+  json_object_set_new(report, "version", json_string(QUENCH_VERSION));
+  int ok = json_is_true(json_object_get(report, "qualified"));
+  json_dumpf(report, stdout, JSON_INDENT(2));
+  putchar('\n');
+  json_decref(report);
+  return !ok;
+}
+
 static int measure_model(int argc, char **argv, int diagnose) {
   uint32_t lengths[MAX_LENGTHS], count = sizeof k_lengths / sizeof *k_lengths;
   uint32_t rounds = 3, minutes = 2;
@@ -1040,10 +1069,13 @@ static int measure_model(int argc, char **argv, int diagnose) {
   sigaction(SIGINT, &stop, NULL);
   sigaction(SIGTERM, &stop, NULL);
   sigaction(SIGHUP, &stop, NULL);
+  double deadline = cli_now() + minutes * 60.0;
   if (diagnose) {
+    stop.sa_flags = 0;
     sigaction(SIGALRM, &stop, NULL);
-    alarm(minutes * 60);
+    alarm(120);
     r.tiles = diagnose_tiles();
+    alarm(0);
     if (!r.tiles)
       r.tiles = json_pack("{s:b}", "qualified", 0);
     if (!json_is_true(json_object_get(r.tiles, "qualified")))
@@ -1086,7 +1118,25 @@ static int measure_model(int argc, char **argv, int diagnose) {
     }
     fprintf(stderr, "  %s-token prompt, %u round%s\n", grouped(o->length, shown), fit,
             fit == 1 ? "" : "s");
+    if (diagnose) {
+      // Reserve an equal share of the remaining budget for every later case.
+      double share = (deadline - cli_now()) / (count - i);
+      if (share < 1) {
+        snprintf(o->note, sizeof o->note, "diagnostic budget exhausted");
+        free(ids);
+        continue;
+      }
+      timed_out = 0;
+      alarm((unsigned)share);
+    }
     run_length(&b, ids, fit, o);
+    if (diagnose) {
+      alarm(0);
+      if (timed_out) {
+        o->status = FAILED;
+        snprintf(o->note, sizeof o->note, "chunk %u timed out", o->requested);
+      }
+    }
     free(ids);
     if (o->status == RAN) {
       prompt_speed = o->length / median(o->first, o->rounds);

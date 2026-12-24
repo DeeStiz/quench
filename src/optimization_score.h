@@ -46,7 +46,7 @@ static inline int qd_plan_regressed(const qd_probe_result *base, const qd_probe_
 // Round two reverses execution order. Prefer baseline on noise, except
 // when an exact candidate can restore parity with the reference.
 static inline int qd_best_candidate(const qd_probe_result *results, unsigned count) {
-  if (!results || !count || !qd_valid_cost(results))
+  if (!results || !count || (results->exact && !qd_valid_cost(results)))
     return -1;
   int best = 0;
   double cost = INFINITY;

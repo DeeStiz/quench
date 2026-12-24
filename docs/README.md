@@ -14,6 +14,7 @@ Start with [current status](current-status.md) and [supported models](runtime.md
 | [server-api.md](server-api.md) | Chat/streaming/tool APIs, explicit model switching, directory discovery and OpenCode catalog |
 | [server-lanes.md](server-lanes.md) | Local text embeddings, Qwen4/Qwen3.5 image input, idle wake-up and Qwen4 behaviour/limits |
 | [fixed-token-generation.md](fixed-token-generation.md) | `quench-generate` options, per-adapter draft defaults and validation |
+| [hardware-matrix.md](hardware-matrix.md) | Measured kernel coverage by chip and release |
 | [hardware.md](hardware.md) | Apple silicon capability checks, GPU family matrix and unverified chips |
 | [testing-other-macs.md](testing-other-macs.md) | How to test Quench on a Mac it has not run on, and when a chip counts as supported |
 | [memory-planning.md](memory-planning.md) | `quench check`, binder layout, builder-reported scratch, bounded scoring and calibration |

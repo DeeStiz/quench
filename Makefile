@@ -93,7 +93,7 @@ $(OBJ)/tests/%.o: tests/%.c Makefile | $(OBJ)/tests
 
 $(OBJ)/tests/stdbit_test.o $(OBJ)/src/inspect.o: STRICT = $(CFLAGS)
 # A new version or commit rebuilds only the objects that name it.
-VERSION_OBJECTS := $(addprefix $(OBJ)/src/,inspect.o bench.o generate_main.o server_main.o tune_main.o decision_main.o optimization_probe.o tune_device.o) $(OBJ)/tests/tune_profile_test.o
+VERSION_OBJECTS := $(addprefix $(OBJ)/src/,inspect.o bench.o stage_device.o generate_main.o server_main.o tune_main.o decision_main.o optimization_probe.o tune_device.o) $(OBJ)/tests/tune_profile_test.o
 VERSION_STAMP := $(OBJ)/version-$(QUENCH_VERSION)-$(QUENCH_GIT_SHA)
 $(VERSION_OBJECTS): $(VERSION_STAMP)
 $(VERSION_STAMP): | $(OBJ)/src

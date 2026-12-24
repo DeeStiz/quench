@@ -6,9 +6,10 @@ You need macOS 26.2 or newer and at least 8 GB of memory.
 
 ## Retest a known failure
 
-With version 0.3.1 or later and the same checkpoint, stop other GPU work including Quench. Run [the diagnostic](commands.md#diagnose-a-model) and attach the resulting file to the issue even if the command exits with an error.
+With version 0.3.2 or later, stop Quench and other GPU work. Run [model-free qualification](hardware.md#check-metal-kernels) and [the diagnostic](commands.md#diagnose-a-model) with the same checkpoint. Review both reports and attach them to the issue even if the command exits with an error.
 
 ```sh
+quench qualify --report > tiles.json
 quench diagnose "$MODEL" --report > quench-report.json
 ```
 

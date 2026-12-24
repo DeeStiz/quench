@@ -391,8 +391,12 @@ static NSString *planKey(qd_arch arch, const char *dir, const char *library,
 static NSDictionary *planRecord(NSString *key, const qd_probe_result *r, unsigned count) {
   NSMutableArray *rows = [NSMutableArray array];
   for (unsigned i = 0; i < count; ++i) {
-    if (!qd_valid_cost(r + i))
-      return nil;
+    if (!qd_valid_cost(r + i)) {
+      if (r[i].exact || !isfinite(r[i].total_s[0] + r[i].total_s[1]))
+        return nil;
+      [rows addObject:NSNull.null];
+      continue;
+    }
     [rows addObject:@[@(!!r[i].exact), @(!!r[i].exercised),
                       @(r[i].first_s[0]), @(r[i].first_s[1]),
                       @(r[i].decode_s[0]), @(r[i].decode_s[1]),
@@ -408,6 +412,8 @@ static int readWinner(NSDictionary *profile, NSString *key, unsigned count) {
     return -1;
   qd_probe_result r[QD_MAX_CANDIDATES] = {0};
   for (unsigned i = 0; i < count; ++i) {
+    if (rows[i] == NSNull.null)
+      continue;
     NSArray *row = rows[i];
     if (![row isKindOfClass:NSArray.class] || row.count != 8 ||
         !integer(row[0], 0, 1) || !integer(row[1], 0, 1))

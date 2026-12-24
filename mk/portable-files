@@ -511,4 +511,9 @@ tests/tune_report_test.c
 
 mk/tiles.mk
 src/tile_policy.h
+src/tile_profiles.h
+tools/hardware_matrix.py
+tests/hardware_matrix_test.py
+docs/data/tiles-m5.json
+docs/hardware-matrix.md
 tests/tile_policy_test.c

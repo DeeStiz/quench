@@ -2,6 +2,33 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## December 23, 2026 — Shared Metal fallback and profiles
+
+The 40-core M5 Max (48 GiB, macOS 27.3 build 26C62) kept all native operations. The Metal 4.0 native and portable libraries were byte-identical to 0.3.1 at `22edacaa82c7` (SHA-256 prefixes `45876ff4f0c5` and `cd1c875fada1`). The 4.1 build compiled separately. Production was stopped throughout. These are M5 measurements. No other GPU family has qualified for a profile.
+
+### Isolated changes
+
+- Five nominal [qualification runs](data/tiles-m5.json) during development passed all three CPU comparisons in every group. For 5-row Q4, GPU medians were 5.62 µs native, 22.83 µs matrix and 62.00 µs shuffle. For 32 padded rows they were 15.50, 287.38 and 1,867.33 µs. For 64 padded rows they were 16.79, 289.67 and 2,107.00 µs. The early selector changed three choices on one run. A passing native kernel now always wins.
+- The report command took 314–482 ms wall time across those five launches. Matrix generation runs offline and adds no inference work. A fresh tuning directory per process on Gemma (four alternating trials per build) gave median load and setup of 341 ms on 0.3.1, 473 ms with all three backends and shape checks but no profile, and 226 ms with the native profile. All 128 generated IDs agreed. OS file caches were warm.
+- Forcing whole fallback libraries changed greedy IDs versus native on Gemma and Qwen4. The two fallbacks agreed on those 32- and 25-token inputs. On the 1,813-token Qwen4 input, forced shuffle exceeded 95 seconds. Forced matrix reached first ID in 6.25 seconds versus 0.51 for native and differed in output. Do not promote either on a working native path.
+- Forced Gemma routes in an isolated tuning directory gave 3.33 s first ID for shuffle, 1.12 s for shuffle layout plus matrix projections and attention, and 0.35 s for all matrix. All three matched one another. A split 1–4 vs 5–8 Q4 route with native staged kernels passed live checks and matched the native output. These are single observations. Forcing a route exercises dispatch on M5 and does not emulate M1.
+
+- Two forward/reverse observations per forced Qwen4 route on the 25-token task gave median first IDs of 15.41 s shuffle, 1.00 s mixed and 0.77 s matrix. The six replies matched one another at all 128 positions. The mixed plan kept the layout group on shuffle and used matrix for all timed operations.
+
+### End-to-end checks
+
+Alternating fresh generator processes, 128 greedy IDs, BF16 KV, chunk 512 capped to prompt length, no model autotuning. Compare the medians of six pairs. First ID excludes load and setup. Decode throughput is the generator's reported tokens/s. The model folders stayed fixed.
+
+| Input | First ID ms, 0.3.1 → 0.3.2 | Decode, 0.3.1 → 0.3.2 | Metal bytes, both |
+| --- | --- | --- | --- |
+| Gemma 4 E2B 4-bit, 32 synthetic IDs, no MTP | 13.10 → 13.11 | 252.05 → 250.69 | 1,296,056,320 |
+| Qwen4 35B abliterated oQ4, depth 2 MTP, 25-token intervals task | 64.05 → 63.08 | 220.00 → 220.70 | 21,903,720,448 |
+| Same Qwen4, 1,813-token source review | 520.91 → 519.78 | 245.33 → 244.62 | 22,121,955,328 |
+
+All 18 pairs matched every ID. The initial four comparisons per workload also matched, with decode changes of −4.0%, −1.5% and +1.9% respectively. Both series recorded fair thermal state and unchanged swap use (1,924.88 MiB). The repeat narrowed the spread to within 0.6%. This is evidence for keeping the M5 path, with no claim of a decode speedup.
+
+The [diagnostic](commands.md#diagnose-a-model) on Swift Qwen4 35B oQ4e (fingerprint `a31e4d3a4c53`) matched 128/128 at chunks 4, 5, 9, 512 and automatic 2,048 in three rounds each, no drafting or swap writes. It recommended 512 for the 512-token ledger. A stubbed timeout at chunk 9 verified the next cases still ran. Candidate scoring and persistence tests covered an incomplete default and an exact two-round alternative. The M1 Max still needs a physical retest.
+
 ## December 23, 2026 — Operation selection
 
 The first 0.3.1 candidate selected portable attention on an M5 Max after a 5-key value dispatch measured 16.0 µs against native 28.5 µs. The 512-token ledger matched 128/128 at chunks 4, 5, 9 and 512, and all eight embedded-MTP coding pairs matched the previous build at 128 IDs each. Decode medians were within 0.2%. Since this kernel can see up to 127 keys, [operation selection](hardware.md#check-metal-kernels) now requires a second timing win at that boundary. Use [diagnose](commands.md#diagnose-a-model) to collect both measurements.

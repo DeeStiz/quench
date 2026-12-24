@@ -47,7 +47,7 @@ static unsigned tile_code(unsigned c, unsigned k, unsigned bits) {
   return ((c + 11) * (k + 5) + (k >> 3) + 7 * c) & ((1u << bits) - 1);
 }
 
-static int tile_affine(uint32_t *ids, unsigned bits, int full, int short_only) {
+static int tile_affine(uint32_t *ids, unsigned bits, int full, unsigned group) {
   enum { K = 512, N = 64 };
   uint16_t *x = stage_data(ids[0]), *s = stage_data(ids[2]);
   uint16_t *bias = stage_data(ids[3]), *out = stage_data(ids[4]);
@@ -63,14 +63,17 @@ static int tile_affine(uint32_t *ids, unsigned bits, int full, int short_only) {
       bias[c * (K / 64) + g] = tile_bf(-4);
     }
   }
-  const unsigned sizes[] = {5, 9, 1, 2, 3, 4, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16,
-                            31, 32, 33, 63, 64, 65, 127, 128, 129};
-  unsigned limit = full ? sizeof sizes / sizeof *sizes : 2;
+  const unsigned sizes[] = {5, 9, 4, 33, 1, 2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16,
+                            31, 32, 63, 64, 65, 127, 128, 129,
+                            255, 256, 257, 511, 512, 513, 1023, 1024, 1025, 2048};
+  unsigned limit = full ? sizeof sizes / sizeof *sizes : 4;
   for (unsigned i = 0; i < limit; ++i) {
     unsigned rows = sizes[i];
-    if ((rows <= 8) != short_only)
-      continue;
     unsigned padded = (rows + 31) & ~31u;
+    unsigned bucket = rows <= 4 ? QD_TINY4 : rows <= 8 ? QD_SHORT4 :
+                      rows <= 32 ? QD_STAGED4 : QD_WIDE4;
+    if (group != bucket + (bits == 8))
+      continue;
     memset(x, 0, padded * K * 2);
     for (unsigned r = 0; r < rows; ++r)
       x[r * K + (r * 79 + 37) % K] = tile_bf(1);
@@ -140,8 +143,8 @@ static int tile_fixture(uint32_t *ids, unsigned group, int full) {
   if (group == QD_ATTN)
     return tile_attention(ids, 5, 0) || (full && (tile_attention(ids, 6, 65) ||
            tile_attention(ids, 7, 33) || tile_attention(ids, 8, 119)));
-  return tile_affine(ids, group == QD_SHORT4 || group == QD_STAGED4 ? 4 : 8,
-                     full, group <= QD_SHORT8);
+  return tile_affine(ids, group == QD_SHORT4 || group == QD_STAGED4 ||
+                     group == QD_TINY4 || group == QD_WIDE4 ? 4 : 8, full, group);
 }
 
 // Measure only the final GPU dispatch of each short fixture, after warmup.
@@ -156,7 +159,7 @@ static double tile_median(double *t) {
 static unsigned tile_qualify(int full, double *seconds) {
   uint32_t ids[7];
   for (int i = 0; i < 7; ++i) {
-    int slot = stage_buffer(160 * 512 * sizeof(uint16_t));
+    int slot = stage_buffer((full && (i == 0 || i == 4) ? 2049 : 160) * 512 * sizeof(uint16_t));
     if (slot < 0)
       return 0;
     ids[i] = (uint32_t)slot;
