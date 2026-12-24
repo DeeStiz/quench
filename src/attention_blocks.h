@@ -1,8 +1,7 @@
 #ifndef QUENCH_ATTENTION_BLOCKS_H
 #define QUENCH_ATTENTION_BLOCKS_H
-// Softmax attention over 256 channels in 8x8 SIMD-group blocks, for the matrix
-// library of GPUs without matrix units (QD_MMA_TILES). Include this after
-// defining B and B4.
+// Softmax attention in 8x8 SIMD-group blocks, for the matrix library of GPUs
+// without matrix units (QD_MMA_TILES). Include this after defining B and B4.
 //
 // A threadgroup works through a window of keys in two phases. First its SIMD
 // groups divide the rows and keys, score them over all channels and leave the
@@ -16,14 +15,17 @@
 #include "matrix_blocks.h"
 #include "nvfp4.h"
 
-// Keys or values of one head. load() returns 8 channels from a multiple of 8.
+// Keys or values of one head, DIM channels each. load() returns 8 channels from
+// a multiple of 8.
 struct CacheBF16 {
+  enum { DIM = 256 };
   device const B *base;
   vec<B, 8> load(uint key, uint channel) const {
     return *(device const vec<B, 8> *)(base + (key * 256 + channel));
   }
 };
 struct CacheNVFP4 {
+  enum { DIM = 256 };
   device const uchar *base;
   vec<half, 8> load(uint key, uint channel) const {
     device const uchar *row = base + key * NVFP4_ROW_BYTES;
@@ -80,7 +82,7 @@ inline void add_values(thread simdgroup_float8x8 (&out)[ROWS][CHANNELS][4],
 // the weights in the window.
 template <uint KEYS, typename WINDOW, typename SOURCE, typename CACHE>
 inline void score_part(device const B *query, SOURCE source, CACHE keys,
-                       uint block, uint part, uint first, uint2 at,
+                       float scale, uint block, uint part, uint first, uint2 at,
                        threadgroup WINDOW &window) {
   uint row = block * 8 + at.x, end = source.block_end(block);
   // Look picked keys up once. A computed key would only take a register.
@@ -94,15 +96,19 @@ inline void score_part(device const B *query, SOURCE source, CACHE keys,
   }
   device const B *q0 = query + source.query(row) + at.y * 4;
   device const B *q1 = query + source.query(row + 1) + at.y * 4;
-  for (uint channel = 0; channel < 256; channel += 32) {
-    // Two sums of 128 channels round less than one of 256. Keep the first one
-    // in the window, where it takes no registers.
-    if (channel == 128)
+  for (uint channel = 0; channel < CACHE::DIM; channel += 32) {
+    // Sums of 128 channels round less than one of them all. Keep the earlier
+    // ones in the window, where they take no registers.
+    bool later = CACHE::DIM > 256 && channel > 128;
+    if (channel == 128 || (later && channel % 128 == 0))
 #pragma clang loop unroll(full)
       for (uint k = 0; k < KEYS; ++k) {
         uint column = (part * KEYS + k) * 8 + at.y;
-        window.weight[row][column] = sum[k].thread_elements()[0];
-        window.weight[row + 1][column] = sum[k].thread_elements()[1];
+        float2 v = float2(sum[k].thread_elements()[0], sum[k].thread_elements()[1]);
+        if (later)
+          v += float2(window.weight[row][column], window.weight[row + 1][column]);
+        window.weight[row][column] = v.x;
+        window.weight[row + 1][column] = v.y;
         sum[k] = simdgroup_float8x8(0);
       }
     B4 a = *(device const B4 *)(q0 + channel), b = *(device const B4 *)(q1 + channel);
@@ -125,15 +131,17 @@ inline void score_part(device const B *query, SOURCE source, CACHE keys,
     }
   }
 
-  uint2 seen = uint2(source.visible(row), source.visible(row + 1));
+  uint2 a = source.visible(row), b = source.visible(row + 1);
+  uint2 begin = uint2(a.x, b.x), seen = uint2(a.y, b.y);
   float2 logit[KEYS], peak = -INFINITY, mass = 0;
 #pragma clang loop unroll(full)
   for (uint k = 0; k < KEYS; ++k) {
     uint column = (part * KEYS + k) * 8 + at.y;
     float2 v = float2(sum[k].thread_elements()[0] + window.weight[row][column],
                       sum[k].thread_elements()[1] + window.weight[row + 1][column]);
-    logit[k] = select(float2(-INFINITY), v * (1.44269504089f / 16.f),
-                      first + k * 8 + at.y < seen);
+    uint key = first + k * 8 + at.y;
+    logit[k] = select(float2(-INFINITY), v * (1.44269504089f * scale),
+                      key >= begin && key < seen);
     peak = max(peak, logit[k]);
   }
   // Lanes that differ in bits 1, 2 and 4 hold the other keys of the same rows.
@@ -142,8 +150,8 @@ inline void score_part(device const B *query, SOURCE source, CACHE keys,
     peak = max(peak, simd_shuffle_xor(peak, bit));
 #pragma clang loop unroll(full)
   for (uint k = 0; k < KEYS; ++k) {
-    float2 w = select(float2(0), fast::exp2(logit[k] - peak),
-                      first + k * 8 + at.y < seen);
+    uint key = first + k * 8 + at.y;
+    float2 w = select(float2(0), fast::exp2(logit[k] - peak), key >= begin && key < seen);
     mass += w;
     uint column = (part * KEYS + k) * 8 + at.y;
     window.weight[row][column] = w.x;
@@ -160,14 +168,14 @@ inline void score_part(device const B *query, SOURCE source, CACHE keys,
   }
 }
 
-// Attend to keys first to limit. SIMD group sg of 8 / CHANNELS sums output
+// Attend to keys first to limit. SIMD group sg of DIM / 32 / CHANNELS sums output
 // channels sg * CHANNELS * 32 and up. SOURCE maps rows and keys to the buffers:
-// query(row) is the offset of a row's 256 channels, key(i) the cache row of
-// the i-th key, visible(row) how many keys a row sees, and block_end(block)
-// the most that a row of the block sees.
+// query(row) is the offset of a row's channels, key(i) the cache row of the
+// i-th key, visible(row) the first key that a row sees and the one after its
+// last, and block_end(block) the furthest that a row of the block sees.
 template <uint ROWS, uint PARTS, uint KEYS, uint CHANNELS, typename SOURCE, typename CACHE>
 inline void attend(device const B *query, CACHE keys, CACHE values, SOURCE source,
-                   uint first, uint limit, uint2 at, uint sg,
+                   uint first, uint limit, float scale, uint2 at, uint sg,
                    threadgroup Window<ROWS, PARTS, KEYS> &window,
                    thread Attention<ROWS, CHANNELS> &sums) {
 #pragma clang loop unroll(full)
@@ -179,8 +187,8 @@ inline void attend(device const B *query, CACHE keys, CACHE values, SOURCE sourc
     sums.denom[r] = 0;
   }
   for (; first < limit; first += PARTS * KEYS * 8) {
-    for (uint i = sg; i < ROWS * PARTS; i += 8 / CHANNELS)
-      score_part<KEYS>(query, source, keys, i / PARTS, i % PARTS,
+    for (uint i = sg; i < ROWS * PARTS; i += CACHE::DIM / 32 / CHANNELS)
+      score_part<KEYS>(query, source, keys, scale, i / PARTS, i % PARTS,
                        first + i % PARTS * KEYS * 8, at, window);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -217,4 +225,17 @@ inline void attend(device const B *query, CACHE keys, CACHE values, SOURCE sourc
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
+
+// Query rows of one head of 256 channels, from row0. A row sees the cached keys
+// and the new ones up to its own. Reads past the last row or key repeat it, unused.
+struct CausalRows {
+  enum { PICKED = false };
+  uint past, count, row0, heads, head;
+  uint query(uint r) const { return (min(row0 + r, count - 1) * heads + head) * 256; }
+  uint key(uint i) const { return min(i, past + count - 1); }
+  uint2 visible(uint r) const { return uint2(0, row0 + r < count ? past + row0 + r + 1 : 0); }
+  uint block_end(uint b) const {
+    return row0 + b * 8 < count ? past + min(row0 + b * 8 + 8, count) : 0;
+  }
+};
 #endif

@@ -1,5 +1,5 @@
-"""Compare builds of the matrix prompt attention of Qwen4 and Muse Glimmer for
-correctness and GPU time.
+"""Compare builds of the matrix prompt attention of Qwen4, Muse Glimmer, Gemma 4
+and Qwen3.5 for correctness and GPU time.
 
 Give it NAME=METALLIB pairs, the current library first. Each kernel runs on the
 row counts, past lengths, rings and block picks its callers give it. The result,
@@ -29,9 +29,10 @@ from matrix_kernels_test import (GUARD, NAN_BF16, from_bf16, gate_probability, o
 ROWS = (32, 33, 63, 64, 65, 128, 130)
 SHORT_ROWS = (5, 6, 7, 8)
 GLIMMER_ROWS = (1, 5, 15, 16, 17, 25, 33, 64, 65, 130)
+WIDE_ROWS = (16, 17, 25, 33, 63, 64, 65, 130)  # Gemma 4 and Qwen3.5; shorter steps have other kernels.
 BLOCK = 16  # rows of the assistant's draft, which all see each other
 CHUNK = 2048  # the longest prompt step, which sizes the rings
-# rising: every key scores more than the last, or less in Glimmer's odd heads.
+# rising: every key scores more than the last, or less in odd heads, except Qwen4's.
 STYLES = ("flat", "peaked", "rising")
 RAMP = 7  # the channel of the keys that grows with their index
 DENSE_KEYS = 2051  # The engine selects blocks from 2,052 keys.
@@ -54,8 +55,14 @@ KERNELS = {
     "mg15_prefill_local": "local",
     "mg15_prefill_global": "global",
     "mg15_draft_parts": "draft",
+    "gemma_local_prefill": "sliding",
+    "gemma_local_prefill_w512": "sliding_512",
+    "gemma_global_prefill": "full",
+    "q35_attention_prefill": "causal",
 }
 GLIMMER = ("local", "global", "draft")
+GEMMA = ("sliding", "sliding_512", "full")
+UNGATED = (*GLIMMER, *GEMMA, "causal")  # The others end in Qwen4's gate.
 TIMED = {
     "dense": {(128, 0, "flat"): 8, (512, 0, "flat"): 4, (512, 0, "rising"): 4, (2048, 0, "flat"): 1},
     "selected": {(2048, 2048, "flat"): 1, (2048, 2048, "rising"): 1, (2048, 6144, "flat"): 1},
@@ -65,10 +72,16 @@ TIMED = {
     "global": {(CHUNK, 0, "flat"): 1, (CHUNK, 6144, "flat"): 1, (CHUNK, 6144, "rising"): 1,
                (CHUNK, 14336, "flat"): 1},
     "draft": {(BLOCK, past, "flat"): 16 for past in (256, 6144)},
+    "sliding": {(128, 0, "flat"): 8, (CHUNK, 6144, "flat"): 1, (CHUNK, 6144, "rising"): 1},
+    "sliding_512": {(CHUNK, 6144, "flat"): 1},
+    "full": {(128, 0, "flat"): 8, (CHUNK, 6144, "flat"): 1, (CHUNK, 6144, "rising"): 1,
+             (CHUNK, 14336, "flat"): 1},
+    "causal": {(33, 0, "flat"): 16, (128, 0, "flat"): 8, (CHUNK, 6144, "flat"): 1,
+               (CHUNK, 6144, "rising"): 1, (CHUNK, 14336, "flat"): 1},
 }
-WRITE_MISTAKES = ("transposed 8x8 block", "dropped last row", "stale output", "stray write")
+WRITE_MISTAKES = ("transposed 8x8 block", "dropped last row", "stale output", "stray write", "wrong first head")
 MISTAKES = ("one key too many", "one key too few", "wrong KV head", "late window start",
-            "wrong ring slot", *WRITE_MISTAKES)
+            "wrong ring slot", "ends[] ignored", *WRITE_MISTAKES)
 
 
 class Layout(NamedTuple):
@@ -77,16 +90,35 @@ class Layout(NamedTuple):
     dim: int
     keys: int  # cached positions with test data
     window: int = 0  # keys that a row sees of a ring, or 0 without one
+    chunk: int = CHUNK  # the longest step the ring has room for
+    first: int = 0  # heads before these, which other dispatches compute
 
 
 QWEN4 = Layout(16, 2, 256, 8192 + max(ROWS))
 LAYOUTS = {"local": Layout(32, 2, 128, 16384, 2048), "global": Layout(32, 2, 128, 16384),
-           "draft": Layout(32, 8, 128, 9216, 2048)}
-# Rows and past of other models that run Glimmer's kernels: LFM3, Qwen3 0.6B,
-# whose heads do not fill a threadgroup, and LFM3's assistant without a window.
-OTHERS = {"local": (Layout(16, 4, 128, 4800, 256), ((40, 100), (40, 4700))),
-          "global": (Layout(16, 8, 128, 1024), ((16, 0), (40, 500))),
-          "draft": (Layout(16, 4, 128, 1024, 1 << 30), ((BLOCK, 60), (BLOCK, 600)))}
+           "draft": Layout(32, 8, 128, 9216, 2048),
+           # Gemma 4 12B, whose sliding layers 26B-A4B shares, E4B, and Qwen3.5 27B.
+           "sliding": Layout(16, 8, 256, 13312, 1024), "full": Layout(16, 1, 512, 16384),
+           "sliding_512": Layout(8, 2, 256, 13312, 512), "causal": Layout(24, 4, 256, 16384)}
+# Rows and past of other models that run these kernels, and if they are tight.
+OTHERS = {
+    # LFM3, Qwen3 0.6B, whose heads do not fill a threadgroup, and LFM3's
+    # assistant without a window.
+    "local": ((Layout(16, 4, 128, 4800, 256), ((40, 100), (40, 4700)), False),),
+    "global": ((Layout(16, 8, 128, 1024), ((16, 0), (40, 500)), False),),
+    "draft": ((Layout(16, 4, 128, 1024, 1 << 30), ((BLOCK, 60), (BLOCK, 600)), True),),
+    # Gemma 4 31B and E2B with short steps, so with rings of 1,279 and 1,023 slots.
+    "sliding": ((Layout(32, 16, 256, 4096, 1024, 256), ((40, 100), (65, 1270), (130, 3000)), False),),
+    "sliding_512": ((Layout(8, 1, 256, 4096, 512, 512), ((40, 100), (65, 1000), (130, 3000)), False),),
+    # E2B, E4B, 26B-A4B and 31B.
+    "full": tuple((Layout(*heads, 512, 2048), ((25, 100), (65, 1500)), False)
+                  for heads in ((8, 1), (8, 2), (16, 2), (32, 4))),
+    # Qwen3.5 4B and 9B, then 0.8B. GLM-4.7-Flash keeps the keys of the heads at
+    # hand, here all 20 and the last 8, and runs these kernels from 192 rows.
+    "causal": (*((Layout(*heads, 256, 2048), ((25, 100), (65, 1500)), False) for heads in ((16, 4), (8, 2))),
+               (Layout(20, 20, 256, 2048), ((192, 0), (201, 1000)), True),
+               (Layout(8, 8, 256, 2048, first=12), ((192, 0), (201, 1000)), True)),
+}
 
 
 class Plan(NamedTuple):
@@ -97,6 +129,7 @@ class Plan(NamedTuple):
     style: str
     tight: bool = False  # no room after the last key, and for Qwen4 capacity 0 in p[2]
     layout: Layout = QWEN4
+    image: bool = False  # Gemma's: some rows are of images
 
     @property
     def total(self):
@@ -104,10 +137,10 @@ class Plan(NamedTuple):
 
     @property
     def capacity(self):
-        """Cache rows of a KV head: a ring as mg15_sliding_slots sizes it, or
-        with room for a whole block after the last key."""
+        """Cache rows of a KV head: a ring as mg15_sliding_slots and
+        src/gemma4.c size it, or with room for a whole block after the last key."""
         if self.layout.window:
-            ring = self.layout.window + CHUNK - 1
+            ring = self.layout.window + self.layout.chunk - 1
             return (min(ring, self.total) if self.tight else ring) + BLOCK * (self.kind == "draft")
         return self.total + (0 if self.tight else 8 + self.rows % 5)
 
@@ -118,8 +151,10 @@ class Plan(NamedTuple):
         return np.maximum(self.past + np.arange(self.rows) + 1 - window, 0)
 
     def __str__(self):
-        heads = "" if self.layout in (QWEN4, *LAYOUTS.values()) else f", {self.layout.heads} heads"
-        return f"{self.rows} rows after {self.past}, {self.style}{heads}"
+        heads, kv_heads, *_, first = self.layout
+        heads = "" if self.layout in (QWEN4, *LAYOUTS.values()) else f", {heads}/{kv_heads} heads"
+        return (f"{self.rows} rows after {self.past}, {self.style}{heads}"
+                + f" from {first}" * (first > 0) + ", images" * self.image)
 
 
 def is_q4(kernel):
@@ -130,13 +165,13 @@ def is_fused(kernel):
     """It writes BF16 rows, for Qwen4 gated. The others write FP32 records (the
     channels, largest score and probability sum) for a gate or merge kernel."""
     return (is_q4(kernel) or kernel in ("attention_selected_fast", "attention_bf16_value")
-            or KERNELS[kernel] in ("local", "global"))
+            or KERNELS[kernel] in UNGATED and KERNELS[kernel] != "draft")
 
 
 def check_plans(kernel):
     kind, q4 = KERNELS[kernel], is_q4(kernel)
-    if kind in GLIMMER:
-        return glimmer_plans(kind)
+    if kind in UNGATED:
+        return ungated_plans(kind)
     if kind == "dense":
         sizes = [(rows, past) for rows in ROWS for past in (0, 5, min(1984, DENSE_KEYS - rows))]
     elif kind == "split":
@@ -151,19 +186,26 @@ def check_plans(kernel):
             for size in sizes for style in STYLES]
 
 
-def glimmer_plans(kind):
+def ungated_plans(kind):
+    layout, images = LAYOUTS[kind], (False,)
     if kind == "draft":  # 1, 2, 10 and 16 partitions; its ring has 4,111 slots
         sizes = [(BLOCK, past) for past in (0, 5, 17, 300, 500, 2032, 2048, 4100, 5000, 9000)]
     elif kind == "local":  # The ring of 4,095 slots wraps inside a block of keys.
         sizes = [(rows, past) for rows in GLIMMER_ROWS
                  for past in (0, 5, 2048 - rows, 2048, 4090, 5000, 13000)]
+    elif layout.window:  # Gemma's rings also wrap inside a block of keys.
+        ring, images = layout.window + layout.chunk - 1, (False, True)
+        sizes = [(rows, past) for rows in WIDE_ROWS
+                 for past in (0, 5, layout.window - rows, layout.window, ring - 11, 13000)]
     else:
-        sizes = [(rows, past) for rows in GLIMMER_ROWS for past in (0, 5, 1984, 4097, 8192)]
-    plans = [Plan(kind, False, *size, style, size[1] == 5, LAYOUTS[kind])
-             for size in sizes for style in STYLES]
-    layout, sizes = OTHERS[kind]
-    return plans + [Plan(kind, False, *size, style, layout.window > CHUNK, layout)
-                    for size in sizes for style in STYLES]
+        images = (kind == "full",)  # Full layers get the ends too, and ignore them.
+        sizes = [(rows, past) for rows in (GLIMMER_ROWS if kind == "global" else WIDE_ROWS)
+                 for past in (0, 5, 1984, 4097, 8192)]
+    plans = [Plan(kind, False, *size, style, size[1] == 5, layout, image)
+             for size in sizes for style in STYLES for image in images]
+    return plans + [Plan(kind, False, *size, style, tight, layout, image)
+                    for layout, sizes, tight in OTHERS[kind]
+                    for size in sizes for style in STYLES for image in images]
 
 
 def timed_plans(kernel):
@@ -202,7 +244,7 @@ def key_parts(plan):
     return np.searchsorted((tile[-1] + 1) * np.arange(1, parts + 1) // parts, tile, side="right")
 
 
-@lru_cache
+@lru_cache(maxsize=4)  # Gemma's take up to 550 MB.
 def cache_rows(layout, q4):
     """Keys and values as the cache stores them, by KV head, and the same in FP64."""
     rng, dim = np.random.default_rng(34 + q4), layout.dim
@@ -231,7 +273,7 @@ class Inputs:
 
     def __init__(self, plan):
         self.plan, rows, total = plan, plan.rows, plan.total
-        heads, kv_heads, dim, *_ = plan.layout
+        heads, kv_heads, dim, _, window, *_ = plan.layout
         rng = np.random.default_rng([35, rows, plan.past, plan.q4, plan.style == "flat"])
         self.checked = np.arange(rows)
         if rows > CHECKED:  # both ends, and some between
@@ -239,6 +281,13 @@ class Inputs:
             self.checked = np.unique(np.r_[:ends, rows - ends : rows, rng.integers(0, rows, ends)])
         # The last key each row sees; a draft's rows all see the whole block.
         self.last = np.full(rows, total - 1) if plan.kind == "draft" else plan.past + np.arange(rows)
+        # Rows of an image see all of it in sliding layers. src/gemma4.c gives
+        # their end, here for one image at the first row and one up to the last.
+        self.ends = np.zeros(rows, np.uint32)
+        if plan.image:
+            self.ends[: rows // 4], self.ends[rows // 3 :] = plan.past + rows // 4, total
+            if window:
+                self.last = np.maximum(self.last, self.ends.astype(int) - 1)
         self.visible = ((np.arange(total) <= self.last[:, None])
                         & (np.arange(total) >= plan.window_start[:, None]))
         self.groups = np.arange(heads) * kv_heads // heads
@@ -251,11 +300,13 @@ class Inputs:
             q += 12 / np.sqrt(dim) * keys[self.groups, self.targets(rng)]
         elif plan.style == "rising":
             q[..., RAMP] = 50 * np.sqrt(dim)
-            if plan.kind in GLIMMER:  # The first key of a window counts too.
+            if plan.kind in UNGATED:  # The first key of a window counts too.
                 q[:, 1::2, RAMP] *= -1
+        if plan.kind in GEMMA:  # It does not scale the scores.
+            q /= np.sqrt(dim)
         self.q = to_bf16(q)
-        self.gates = None  # Glimmer gates in a kernel of its own.
-        if plan.kind not in GLIMMER:
+        self.gates = None
+        if plan.kind not in UNGATED:
             self.gates = np.full((rows, heads, 2 * dim), NAN_BF16, np.uint16)
             self.gates[..., dim:] = to_bf16(2 * rng.standard_normal((rows, heads, dim)))
         self.validate()
@@ -309,7 +360,8 @@ class Inputs:
     def weights(self, visible, head, keys):
         """Largest score and probabilities relative to it, for the checked rows."""
         scores = from_bf16(self.q[self.checked, head]).astype(np.float64) @ keys.T
-        scores /= np.sqrt(self.plan.layout.dim)
+        if self.plan.kind not in GEMMA:
+            scores /= np.sqrt(self.plan.layout.dim)
         scores[~visible] = -np.inf
         peak = scores.max(axis=1)
         with np.errstate(invalid="ignore"):  # a partition without a visible key
@@ -359,19 +411,22 @@ class Inputs:
             return np.concatenate([rows, np.full((PAD, *rows.shape[1:]), fill, rows.dtype)])
 
         def cached(rows):
-            if plan.kind in GLIMMER:  # [slots, KV heads, channels], for a window a ring
+            if plan.kind in (*GLIMMER, *GEMMA):  # [slots, KV heads, channels], for a window a ring
                 slots = np.full((plan.capacity + PAD, *rows.shape[::2]), nan, rows.dtype)
                 slots[seen % plan.capacity] = rows[:, seen].swapaxes(0, 1)
                 return slots
-            slots = np.full((2 * plan.capacity + PAD, rows.shape[-1]), nan, rows.dtype)
-            for group in (0, 1):
+            slots = np.full((len(rows) * plan.capacity + PAD, rows.shape[-1]), nan, rows.dtype)
+            for group in range(len(rows)):
                 slots[group * plan.capacity + seen] = rows[group, seen]
             return slots
 
-        arrays = {"q": padded(self.q, NAN_BF16),
+        before = np.full((plan.rows, plan.layout.first, plan.layout.dim), NAN_BF16, np.uint16)
+        arrays = {"q": padded(np.concatenate([before, self.q], axis=1), NAN_BF16),
                   "keys": cached(stored[0]), "values": cached(stored[1])}
         if self.gates is not None:
             arrays["gates"] = padded(self.gates, NAN_BF16)
+        if plan.kind in GEMMA:  # An earlier step leaves its ends after the last row.
+            arrays["ends"] = padded(self.ends, plan.total + PAD)
         if self.picks is not None:
             arrays["picks"] = padded(self.picks, self.picks.max())
         if plan.kind == "value":
@@ -390,15 +445,16 @@ def inputs_of(plan):
 
 def output_words(kernel, plan):
     """Its 16-bit output words for one row."""
-    heads, _, dim, *_ = plan.layout
-    return heads * (dim if is_fused(kernel) else split_parts(plan)[0] * (dim + 2) * 2)
+    heads, _, dim, *_, first = plan.layout
+    return (first + heads) * (dim if is_fused(kernel) else split_parts(plan)[0] * (dim + 2) * 2)
 
 
 def view_output(kernel, plan, words):
-    """The output as [rows, heads, partitions, values], without the guard."""
-    values, (heads, _, dim, *_) = words[: plan.rows * output_words(kernel, plan)], plan.layout
+    """The output as [rows, heads, partitions, values], without the guard and
+    the heads of other dispatches."""
+    values, (heads, _, dim, *_, first) = words[: plan.rows * output_words(kernel, plan)], plan.layout
     if is_fused(kernel):
-        return values.reshape(plan.rows, heads, 1, dim)
+        return values.reshape(plan.rows, first + heads, 1, dim)[:, first:]
     return values.view(np.float32).reshape(plan.rows, heads, -1, dim + 2)
 
 
@@ -410,13 +466,15 @@ def summary(error):
 class Result(NamedTuple):
     output: tuple  # error after the gate, a summary
     sums: tuple | None  # error of the attention that FP32 records hold
-    spilled: int  # words changed after the output
+    spilled: int  # words changed after the output or in heads before it
 
 
 def measure(kernel, plan, words):
     inputs, dim = inputs_of(plan), plan.layout.dim
     values = view_output(kernel, plan, words)[inputs.checked]
-    spilled = int(np.count_nonzero(words[plan.rows * output_words(kernel, plan) :] != GUARD))
+    before = words[: plan.rows * output_words(kernel, plan)].reshape(plan.rows, -1)[:, : plan.layout.first * dim]
+    spilled = int(np.count_nonzero(words[plan.rows * output_words(kernel, plan) :] != GUARD)
+                  + np.count_nonzero(before != GUARD))
     if is_fused(kernel):
         return Result(summary(inputs.error(from_bf16(values[:, :, 0]).astype(np.float64))), None, spilled)
     # attention_gate, attention_short_split_gate and mg15_attn_merge, without
@@ -502,6 +560,8 @@ def wrong_reads(plan, mistake):
     elif mistake == "wrong ring slot":  # the one after, for keys past the first lap
         reads[plan.capacity :] += 1
         reads[reads == plan.total] -= plan.capacity
+    elif mistake == "ends[] ignored":
+        visible &= np.arange(plan.total) <= plan.past + row[:, None]
     changed = (np.any(visible != inputs.visible) or np.any(groups != inputs.groups)
                or np.any(reads != np.arange(plan.total)))
     return (visible, groups, reads) if changed else None
@@ -526,8 +586,9 @@ def cpu_words(kernel, plan, visible=None, groups=None, reads=None):
 
 
 def spoil(kernel, plan, words, mistake):
-    """A copy of the right output with a mistake in what was written."""
-    words = words.copy()
+    """A copy of the right output with a mistake in what was written. None if
+    the plan cannot show it."""
+    words, first = words.copy(), plan.layout.first
     output = view_output(kernel, plan, words)
     if mistake == "transposed 8x8 block":  # of rows, or of heads for fewer rows
         block = (output[:8, 0] if plan.rows >= 8 else output[0, :8])[..., :8]
@@ -537,7 +598,11 @@ def spoil(kernel, plan, words, mistake):
     elif mistake == "stale output":  # one lane's four channels
         output[min(3, plan.rows - 1), 5, :, -8:-4] = np.full(8, GUARD, np.uint16).view(output.dtype)[:4]
     elif mistake == "stray write":
-        words[plan.rows * output_words(kernel, plan)] = 0
+        words[0 if first else plan.rows * output_words(kernel, plan)] = 0
+    elif mistake == "wrong first head":  # the one before
+        rows = words[: plan.rows * output_words(kernel, plan)].reshape(plan.rows, -1)
+        rows[:] = np.roll(rows, -plan.layout.dim, axis=1)
+        return words if first else None
     return words
 
 
@@ -551,11 +616,11 @@ def dry_run(kernel):
         for mistake in MISTAKES:
             if mistake in WRITE_MISTAKES:
                 wrong = spoil(kernel, plan, words, mistake)
-            elif reads := wrong_reads(plan, mistake):
-                wrong = cpu_words(kernel, plan, *reads)
             else:
-                continue
-            results[mistake][plan] = measure(kernel, plan, wrong)
+                reads = wrong_reads(plan, mistake)
+                wrong = cpu_words(kernel, plan, *reads) if reads else None
+            if wrong is not None:
+                results[mistake][plan] = measure(kernel, plan, wrong)
     failures = report_errors({"dry run": right}, floor)
     for mistake, wrong in results.items():
         caught = wrong_plans(wrong, floor)
@@ -576,8 +641,8 @@ def put(d, pool, name, array):
 def dispatch(kernel, plan, load, out):
     """The callers' dispatch, for Qwen4 src/decode_build_layers.c. load gives a buffer by name."""
     rows, past = plan.rows, plan.past
-    params = [past, rows, 0 if plan.tight else plan.capacity]
-    heads, kv_heads, dim, _, window = plan.layout
+    params = [past, rows, 0 if plan.tight and plan.kind not in UNGATED else plan.capacity]
+    heads, kv_heads, dim, _, window, _, first = plan.layout
     names, grid, width = ["q", "keys", "values"], (heads, -(-rows // 64), 1), 256
     if plan.kind in GLIMMER:
         # src/muse_glimmer_graph.c: a SIMD group for each head that shares a KV head.
@@ -589,6 +654,13 @@ def dispatch(kernel, plan, load, out):
         if plan.kind == "draft":
             params.append(split_parts(plan)[0])
             grid = heads, 1, params[-1]
+    elif plan.kind in GEMMA:  # src/gemma4.c
+        params += [heads, kv_heads]
+        grid, width = (heads, -(-rows // 16), 1), dim // 4
+        return kernel, [*map(load, names), out, load("ends")], params, grid, width
+    elif plan.kind == "causal":  # src/qwen35_ops.c and src/latent_attention.c
+        scale = int(np.float32(dim**-0.5).view(np.uint32))
+        params += [first + heads, first + kv_heads, dim, scale, first]
     elif plan.kind == "selected":
         names.append("picks")
         grid, width = ((rows, 2, 1) if is_fused(kernel) else (2, rows, 1)), 64
@@ -599,7 +671,7 @@ def dispatch(kernel, plan, load, out):
     elif plan.kind == "value":
         names, params = ["probs", "values"], [rows, plan.total, plan.capacity]
         grid, width = (dim // 32, heads, 1), 32
-    if is_fused(kernel) and plan.kind not in GLIMMER:
+    if is_fused(kernel) and plan.kind not in UNGATED:
         names.append("gates")
     return kernel, [*map(load, names), out], params, grid, width
 

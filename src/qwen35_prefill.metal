@@ -11,9 +11,41 @@
 // q [rows, heads, 256], caches [kv_heads, cap, 256], out [rows, heads, 256].
 // p as q35_attention: pos0, rows, cap, heads, kv_heads, 256, scale, and the first
 // head to compute. The caches start with that head's. Grid (heads, (rows + 63) / 64),
-// width 256.
+// width 256. The matrix library for older GPUs multiplies 8x8 blocks instead.
 #include "kv_tiles.h"
 
+#ifdef QD_MMA_TILES
+#include "attention_blocks.h"
+// Take 32 rows at a time: all 64 at once would spill registers on an M1.
+kernel void q35_attention_prefill(device const B *q, device const B *k_cache,
+                                  device const B *v_cache, device B *out,
+                                  constant uint *p [[buffer(15)]],
+                                  uint3 g [[threadgroup_position_in_grid]],
+                                  uint sg [[simdgroup_index_in_threadgroup]],
+                                  uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup Window<4, 2, 4> window;
+  uint past = p[0], count = p[1], heads = p[3], head = p[7] + g.x;
+  ulong kv = ulong(g.x / (heads / p[4])) * p[2] * 256;
+  uint2 at = block_coord(lane);
+  for (uint row0 = g.y * 64; row0 < min(count, g.y * 64 + 64); row0 += 32) {
+    Attention<4, 1> sums;
+    attend(q, CacheBF16{k_cache + kv}, CacheBF16{v_cache + kv},
+           CausalRows{past, count, row0, heads, head}, 0, past + min(count, row0 + 32),
+           as_type<float>(p[6]), at, sg, window, sums);
+#pragma clang loop unroll(full)
+    for (uint r = 0; r < 4; ++r) {
+      uint row = row0 + r * 8 + at.y;
+      if (row >= count)
+        continue;
+      float inverse = 1.f / sums.denom[r];
+      uint to = (row * heads + head) * 256 + sg * 32 + at.x * 4;
+#pragma clang loop unroll(full)
+      for (uint i = 0; i < 8; ++i)
+        out[to + i] = B(sums.out[r][0][i % 4].thread_elements()[i / 4] * inverse);
+    }
+  }
+}
+#else
 kernel void q35_attention_prefill(device const B *q, device const B *k_cache,
                                   device const B *v_cache, device B *out,
                                   constant uint *p [[buffer(15)]],
@@ -109,3 +141,4 @@ kernel void q35_attention_prefill(device const B *q, device const B *k_cache,
         out[base[h] + i * 16 + j] = B(acc[i][4 * h + j] * inv);
   }
 }
+#endif

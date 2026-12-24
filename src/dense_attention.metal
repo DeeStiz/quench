@@ -21,19 +21,6 @@ typedef vec<float, 8> F8;
 
 #ifdef QD_MMA_TILES
 #include "attention_blocks.h"
-// Up to 32 query rows of one head, from row0. A row sees the cached keys and
-// the new ones up to its own. Reads past the last row or key repeat it, unused.
-struct CausalRows {
-  enum { PICKED = false };
-  uint past, count, row0, head;
-  uint query(uint r) const { return (min(row0 + r, count - 1) * 16 + head) * 256; }
-  uint key(uint i) const { return min(i, past + count - 1); }
-  uint visible(uint r) const { return row0 + r < count ? past + row0 + r + 1 : 0; }
-  uint block_end(uint b) const {
-    return row0 + b * 8 < count ? past + min(row0 + b * 8 + 8, count) : 0;
-  }
-};
-
 // The buffers and records are those of the kernels below. Take ROWS blocks of
 // eight rows at a time: all 64 rows at once would spill registers on an M1.
 template <uint ROWS, uint PARTS, uint KEYS, bool split>
@@ -50,7 +37,8 @@ inline void dense_attention(device const B *query, device const B *keys,
       limit = min(limit, first + p[3] * 32);
     Attention<ROWS, 1> sums;
     attend(query, CacheBF16{keys + base}, CacheBF16{values + base},
-           CausalRows{past, count, row0, head}, first, limit, at, sg, window, sums);
+           CausalRows{past, count, row0, 16, head}, first, limit, 1.f / 16.f, at, sg, window,
+           sums);
 #pragma clang loop unroll(full)
     for (uint r = 0; r < ROWS; ++r) {
       uint row = row0 + r * 8 + at.y;
@@ -379,8 +367,8 @@ kernel void attention_dense_staged_q4(device const B *query, device const uchar 
   for (uint row0 = g.y * 64; row0 < min(count, g.y * 64 + 64); row0 += 32) {
     Attention<4, 1> sums;
     attend(query, CacheNVFP4{keys + base}, CacheNVFP4{values + base},
-           CausalRows{past, count, row0, head}, 0, past + min(count, row0 + 32),
-           at, sg, window, sums);
+           CausalRows{past, count, row0, 16, head}, 0, past + min(count, row0 + 32),
+           1.f / 16.f, at, sg, window, sums);
 #pragma clang loop unroll(full)
     for (uint r = 0; r < 4; ++r) {
       uint row = row0 + r * 8 + at.y;

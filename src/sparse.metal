@@ -539,7 +539,7 @@ struct SelectedKeys {
   uint key(uint i) const {
     return i < kept * 4 ? blocks[i / 4] * 4 + i % 4 : min(end - 1, complete * 4 + i % 4);
   }
-  uint visible(uint) const { return count(); }
+  uint2 visible(uint) const { return uint2(0, count()); }
   uint block_end(uint) const { return count(); }
 };
 constant uint SELECTED_PARTS = 4, SELECTED_KEYS = 4;
@@ -569,7 +569,7 @@ inline void selected_partial(device const B *query, device const B *keys,
   SelectedKeys source = selected_keys(selected, g.y, g.x, p[0]);
   Attention<1, 4> sums;
   attend(query, CacheBF16{keys + base}, CacheBF16{values + base}, source, 0,
-         source.count(), at, sg, window, sums);
+         source.count(), 1.f / 16.f, at, sg, window, sums);
   device float *record = partial + (source.head + at.y) * 258;
 #pragma clang loop unroll(full)
   for (uint i = 0; i < 32; ++i)
@@ -594,7 +594,7 @@ inline void selected_gated(device const B *query, CACHE keys, CACHE values,
   uint2 at = block_coord(lane);
   SelectedKeys source = selected_keys(selected, g.x, g.y, p[0]);
   Attention<1, 4> sums;
-  attend(query, keys, values, source, 0, source.count(), at, sg, window, sums);
+  attend(query, keys, values, source, 0, source.count(), 1.f / 16.f, at, sg, window, sums);
   float inverse = 1.f / sums.denom[0];
   uint head = source.head + at.y, channel = sg * 128 + at.x * 4;
 #pragma clang loop unroll(full)
