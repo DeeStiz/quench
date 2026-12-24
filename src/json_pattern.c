@@ -7,7 +7,12 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { LAST_CHAR = 0x10FFFF, MAX_GROUPS = 100, FOREVER = UINT32_MAX };
+enum {
+  LAST_CHAR = 0x10FFFF,
+  MAX_GROUPS = 100,
+  FOREVER = UINT32_MAX,
+  MAX_STEPS = 8 * QG_MAX_PLACES, // of emit, for all patterns of a grammar
+};
 
 typedef struct {
   uint32_t lo, hi;
@@ -429,8 +434,8 @@ static uint32_t utf8(qg_grammar *g, uint32_t lo, uint32_t hi) {
 }
 
 static int holds(const pattern *p, const charset *s, uint32_t c) {
-  for (uint32_t i = 0; i < s->count; ++i)
-    if (c >= p->spans[s->first + i].lo && c <= p->spans[s->first + i].hi)
+  for (uint32_t i = 0; i < s->count && c >= p->spans[s->first + i].lo; ++i)
+    if (c <= p->spans[s->first + i].hi)
       return 1;
   return 0;
 }
@@ -493,6 +498,8 @@ static uint32_t one_of(pattern *p, charset *s, uint32_t next) {
 static uint32_t emit(pattern *p, uint32_t index, uint32_t next) {
   uint32_t at = QG_NONE;
   for (;;) {
+    if (p->why || ++p->b->pattern_steps > MAX_STEPS)
+      return fail(p, "takes too many steps");
     node n = p->nodes[index];
     switch (n.kind) {
     case N_EMPTY:
@@ -515,8 +522,15 @@ static uint32_t emit(pattern *p, uint32_t index, uint32_t next) {
       qg_loop_close(p->g, after, emit(p, n.a, after), next);
       k = n.min;
     }
-    for (; k && qg_places(p->g) < QG_MAX_PLACES; --k)
-      after = qg_or(p->g, emit(p, n.a, after), k - 1 >= n.min ? next : QG_NONE);
+    for (; k && qg_places(p->g) < QG_MAX_PLACES; --k) {
+      uint32_t one = emit(p, n.a, after);
+      if (one == after) // the body adds nothing, and neither do further copies
+        break;
+      uint32_t copies = qg_or(p->g, one, k > n.min ? next : QG_NONE);
+      if (copies == after) // the same until the copies that must be there
+        k = n.min + 1;
+      after = copies;
+    }
     return qg_or(p->g, at, after);
   }
 }
