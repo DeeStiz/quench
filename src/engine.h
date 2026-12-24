@@ -31,6 +31,7 @@ typedef struct {
   uint32_t vocab_limit; // draft vocabulary; 0 for the full vocabulary
   uint32_t chunk;       // prefill rows per chunk, 1 to 2,048
   uint32_t short_chunk; // optional calibrated chunk for short Qwen4 prompts
+  uint32_t narrow_below; // Qwen4 reads fewer prompt rows than this four at a time; 0 for off
   int batch_verify;     // batched verification (with depth)
   int reserve_last;     // prefill the last prompt ID alone (oMLX schedule)
   int prewarm;          // encode the replayed graphs at setup

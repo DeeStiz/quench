@@ -116,6 +116,41 @@ The changed server then opened `Qwen3-0.6B-4bit` with an empty cache for each se
 
 This is an M5 with an M1's kernel choices, not an M1.
 
+### Short prompts on matrix kernels
+
+**Kept: a measured length below which Qwen4 reads four rows at a time, and at most five drafted rows for Muse Glimmer.** Both apply only on fallback kernels.
+
+The [M1 Max on 0.3.3](https://github.com/DeeStiz/quench/issues/51#issuecomment-8033104159) read 512 tokens in 9.32 s with four rows and in 10.04 s with one wide chunk, and 2,048 tokens in 23.72 s. A wide step there costs about 5.5 s plus 9 ms a row, which would leave a greeting waiting almost six seconds. That is because the wide kernels unpack a whole 64-row weight tile for however few rows they read. The [comparison above](#four-rows-against-wide-chunks) started at 512 tokens and missed it.
+
+M5 Max, macOS 27.3, live server stopped, BF16 KV, all 14 groups forced to matrix kernels in a private tuning directory. `Swift-Qwen4-35B-A3B-oQ4e-mtp` without drafts, one run each, seconds to the first token:
+
+| Prompt | Matrix, chunk 4 | Matrix, chunk 2,048 | Native, chunk 4 | Native, chunk 2,048 |
+| --- | --- | --- | --- | --- |
+| 16 | 0.08 | 0.56 | 0.09 | 0.05 |
+| 32 | 0.15 | 0.66 | 0.15 | 0.06 |
+| 64 | 0.29 | 0.69 | 0.29 | 0.06 |
+| 128 | 0.56 | 0.89 | 0.56 | 0.06 |
+| 256 | 1.12 | 0.72 | 1.11 | 0.09 |
+| 512 | 2.22 | 1.09 | 2.22 | 0.14 |
+
+- The crossing is between 128 and 256 tokens here and near 590 on the M1 Max, so it has to be measured on each Mac. From its times at 64 and 512 tokens the server chose 186. Its first start took 36 s and the next, with a DFlash2 draft, reused the result and took 1 s.
+- Through the server, the first token of a 29-token chat came after 0.15 s instead of 0.68 s, and of a 119-token one after 0.54 s instead of 0.94 s. At 357 and 2,481 tokens the steps are the same as before. All replies named the right number where one was asked for and reached, but the wording can differ between step sizes, as it does between kernels.
+- The first version compared the replies at 64 tokens too, and found no answer: after unrelated IDs, rounding picks another reply. Native kernels differ between step sizes there as well (four of the six lengths above). Only the 512-token replies are compared now, and those matched.
+- Native kernels never measure this and keep their chunks.
+
+`Muse-Glimmer-1.5-30B-INT4` with its assistant, 256 prompt and 128 reply tokens, tokens/s:
+
+| Kernels | 4 rows | 5 rows | 6 rows | 8 rows | 16 rows |
+| --- | --- | --- | --- | --- | --- |
+| Matrix | 29.0 | 28.7 | 9.7 | 8.8 | 8.9 |
+| Native | 86.0 | | | 84.5 | 84.3, 75.4 |
+
+- From six rows Glimmer verifies on the wide kernels. All replies were identical. The automatic limit of five gave 28.8 and 29.2. On native kernels it stays at 16.
+- Glimmer's prompt took 7.2 to 7.5 s on matrix kernels against 0.25 s on native ones, and four rows were no faster (7.28 s). Not looked into yet.
+- Qwen4 checks at most eight rows and has short kernels up to there. With DFlash2 on matrix kernels it replied at 74 to 166 tokens/s on the three longer chats, against 185 to 250 with its MTP head. DFlash2 was not timed on native kernels in these runs, so this may not be about the kernels.
+
+None of this ran on an M1.
+
 ### Fallback and diagnostic checks
 
 - Forced all 14 groups to MMA in private caches on M5 using `Swift-Qwen4-35B-A3B-oQ4e-mtp` (fingerprint `a31e4d3a4c53`, BF16, plain). Two runs of the same combined binary chose different plans. First, on 160/176-token probes, wide first-ID times were 944/984 ms versus 709/774 ms at four. Decode totals agreed within 1%. Four won and was reused (10.87 s first automatic process, 0.94 s cached). In the second, 948/982 ms fell to 761/803 ms but summed decode rose from 615 to 677 ms. The 5% guard kept wide (11.71 s then 1.52 s). Both plans matched the two 40-ID references and all automatic and cached coding replies matched explicit four. Neither the test length nor the guard was sound ([above](#four-rows-against-wide-chunks)).

@@ -13,6 +13,7 @@
 #include "ple_layout.h"
 #include "stage_device.h"
 #include "turn_state.h"
+#include "verify_width.h"
 #include "vision.h"
 
 #include <dispatch/dispatch.h>
@@ -433,8 +434,8 @@ static int qwen4_generate(qd_adapter *a, const uint32_t *ids, uint32_t count,
   // tools/prompt_chunks.py.
   uint32_t *chunks = e->chunks, n = 0,
            stop = count - (o->reserve_last ? 1 : 0);
-  for (uint32_t i = 0; i < stop; i += o->chunk)
-    chunks[n++] = stop - i < o->chunk ? stop - i : o->chunk;
+  for (uint32_t i = 0; i < stop; i += chunks[n++])
+    chunks[n] = qd_prompt_rows(o->chunk, o->narrow_below, stop - i);
   if (o->reserve_last)
     chunks[n++] = 1;
   r->chunks = n;
@@ -974,7 +975,7 @@ select:
         stop = fork;
       uint32_t *chunks = e->chunks + total, n = 0;
       for (uint32_t at = from_at; at < stop;) {
-        uint32_t end = at + chunk < stop ? at + chunk : stop;
+        uint32_t end = at + qd_prompt_rows(chunk, o->narrow_below, stop - at);
         for (uint32_t i = 0; i < q->split_count; ++i)
           if (q->splits[i] > at && q->splits[i] < end)
             end = q->splits[i];

@@ -9,6 +9,14 @@ static inline uint32_t qd_work_rows(uint32_t chunk, uint32_t verify, uint32_t ca
   return rows < capacity ? rows : capacity;
 }
 
+// Rows of the next prompt step, of the rows still to read. A wide step can
+// cost almost the same for few rows as for many, so a short rest goes in fours.
+static inline uint32_t qd_prompt_rows(uint32_t chunk, uint32_t narrow_below, uint32_t left) {
+  if (left < narrow_below && chunk > 4)
+    chunk = 4;
+  return left < chunk ? left : chunk;
+}
+
 // Prefix stores key both prompt boundaries and the physical ring layout.
 // Keep existing keys when the ring was already wide enough. Quench chunks
 // and verification blocks each fit in 16 bits.

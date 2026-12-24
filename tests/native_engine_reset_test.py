@@ -36,6 +36,7 @@ u32 = ct.c_uint32
 
 class Options(ct.Structure):
     _fields_ = [("capacity", u32), ("depth", u32), ("vocab_limit", u32), ("chunk", u32), ("short_chunk", u32),
+                ("narrow_below", u32),
                 ("batch_verify", ct.c_int), ("reserve_last", ct.c_int), ("prewarm", ct.c_int),
                 ("overlap", ct.c_int), ("variant_limit", u32), ("scratch_limit", ct.c_uint64),
                 ("copy_gram", u32), ("copy_limit", u32),

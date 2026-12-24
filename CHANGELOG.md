@@ -2,6 +2,12 @@
 
 Changes in each release, newest first. The archives and their checksums are on the [releases page](https://github.com/DeeStiz/quench/releases).
 
+## 0.3.4
+
+- **Short prompts on Macs without the M5's matrix units.** Wide prompt steps have a large fixed cost there, so a short Qwen4 prompt took almost as long as a much longer one. The server now measures once, at the first start with a model, where wide steps begin to pay off, and reads anything shorter four tokens at a time. That includes new chat turns and the end of a long prompt. On an M5 made to use an M1's kernels, the first token of a 29-token chat came after 0.15 s instead of 0.68 s. It has not been timed on an M1 yet.
+- **Muse Glimmer drafts on those Macs.** The server checks at most five drafted tokens at a time there unless `--dflash-max-rows` says otherwise. In the same test, replies went from 9 to 29 tokens/s.
+- **M1 results.** An M1 Max matched every token on 0.3.3 in each test that finished. The hardware guide and `quench check` say so.
+
 ## 0.3.3
 
 - **Prompts on Macs without the M5's matrix units.** Attention, the experts and every kernel that shares their layout can now use 8×8 matrix kernels there. On an M5 made to choose kernels as an M1 Max did, a 512-token Qwen4 prompt went from 12.4 s to 1.1 s. It has not been timed on an M1 yet.

@@ -47,7 +47,8 @@ static inline int qd_valid_routes(unsigned mask) {
 }
 
 // Whether a kernel that reads many prompt rows is on the scalar path, which can
-// make wide chunks slower than four rows. On matrix kernels wide chunks win.
+// make wide chunks slower than four rows. On matrix kernels they win on long
+// prompts only, from a length that tune_narrow measures.
 static inline int qd_wide_prefill_slow(unsigned mask) {
   return !!(mask & (1u << QD_LAYOUT | 1u << QD_STAGED4 | 1u << QD_STAGED8 | 1u << QD_WIDE4 |
                     1u << QD_WIDE8 | 1u << QD_DENSE | 1u << QD_GLU | 1u << QD_DUAL));

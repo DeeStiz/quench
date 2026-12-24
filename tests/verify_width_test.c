@@ -15,6 +15,13 @@ int main(void) {
         assert((key & 65535u) == chunk);
         assert((key >> 16) == (rows > chunk ? rows : 0));
       }
+  // Steps cover the prompt. Only a rest below the limit goes in fours.
+  for (uint32_t left = 1; left <= 3000; ++left) {
+    assert(qd_prompt_rows(2048, 0, left) == (left < 2048 ? left : 2048));
+    assert(qd_prompt_rows(2048, 512, left) ==
+           (left < 4 ? left : left < 512 ? 4 : left < 2048 ? left : 2048));
+    assert(qd_prompt_rows(3, 512, left) == (left < 3 ? left : 3)); // never wider than asked
+  }
   // Position counts committed keys. The pending ID uses the first row.
   const uint32_t ends[] = {1023, 1024, 2051, 8192, 32768, 65536};
   for (uint32_t pos = 0; pos <= 65537; ++pos)

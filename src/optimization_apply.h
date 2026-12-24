@@ -9,6 +9,11 @@
 
 void tune_optimize(qd_arch arch, tune_options options, const char *dir, const char *library,
                    qd_engine_options *engine, qd_qwen4_options *q4);
+// Measures below which length Qwen4 prompts read faster four rows at a time.
+void tune_narrow(tune_options options, const char *dir, const char *library,
+                 qd_engine_options *engine);
+// Limits Glimmer's draft blocks on Macs without the matrix units.
+void tune_draft_rows(tune_options options, const char *library, qd_engine_options *engine);
 
 static inline void qd_apply_optimization(qd_arch arch, tune_options tune,
                                           const char *dir, const char *library,
@@ -28,6 +33,10 @@ static inline void qd_apply_optimization(qd_arch arch, tune_options tune,
   }
   if (!tune.disabled && tune.policy == AUTO)
     tune_optimize(arch, tune, dir, library, e, q4);
+  if (!tune.disabled && tune.policy == AUTO && arch == QD_ARCH_QWEN4)
+    tune_narrow(tune, dir, library, e);
+  if (!tune.disabled && arch == QD_ARCH_MUSE_GLIMMER)
+    tune_draft_rows(tune, library, e);
   if (arch != QD_ARCH_QWEN4 && tune.explain) {
     qd_optimization d = qd_select_optimization(arch, e, NULL, tune.policy == AUTO, 0, NULL);
     fprintf(stderr, "quench: %s, %s, chunk %u, KV %s, copy gram %u, draft %s\n",

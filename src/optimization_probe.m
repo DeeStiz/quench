@@ -541,3 +541,36 @@ unfinished:
     return keep_chunk(arch, candidates, count, results);
   return -1;
 }
+
+int qd_probe_narrow(const char *directory, const char *library, const qd_engine_options *e,
+                    double narrow[2], double wide[2]) {
+  char helper[PATH_MAX], model[PATH_MAX];
+  if (stage_thermal() >= 2 || getenv("QUENCH_CALIBRATION_CHILD") ||
+      probe_program(library, helper) || !realpath(directory, model))
+    return -1;
+  uint32_t vocab = probe_vocab(model), ids[NARROW_PROMPT];
+  if (!vocab)
+    return -1;
+  // The short prompt is the start of the long one.
+  probe_prompt(ids, NARROW_PROMPT);
+  const qd_candidate plan[2] = {{.chunk = 4, .verifier = QD_VERIFY_ROWS_ONLY},
+                                {.chunk = e->chunk, .verifier = QD_VERIFY_ROWS_ONLY}};
+  double limit = 30, deadline = probe_now() + 100;
+  probe_sample s[2];
+  // The first process may read the weights from disk. Do not time it.
+  int rc = measure(helper, model, e, plan[0], 0, ids, qd_narrow_lengths[0], vocab, limit, deadline, s);
+  for (int n = 0; !rc && n < 2; ++n) {
+    for (int i = 0; !rc && i < 2; ++i)
+      rc = measure(helper, model, e, plan[i ^ n], 0, ids, qd_narrow_lengths[n], vocab, limit,
+                   deadline, &s[i ^ n]);
+    // Only the long prompt ends in a pattern whose continuation is clear. After
+    // unrelated IDs, rounding in either step size can pick another reply.
+    if (!rc && qd_narrow_lengths[n] == NARROW_PROMPT && memcmp(s[0].ids, s[1].ids, sizeof s[0].ids))
+      return 1;
+    narrow[n] = s[0].first;
+    wide[n] = s[1].first;
+  }
+  if (!rc)
+    return 0;
+  return stage_thermal() < 2 && (rc == PROBE_TIMEOUT || probe_now() >= deadline) ? 1 : -1;
+}
