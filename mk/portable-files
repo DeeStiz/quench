@@ -498,6 +498,8 @@ src/lfm3.c
 src/nemochonk.c
 src/nemotron_h.c
 src/qwen35.c
+src/row_engine.c
+src/row_engine.h
 src/gemma4_moe.h
 src/inkling2.h
 src/weight_read.c
