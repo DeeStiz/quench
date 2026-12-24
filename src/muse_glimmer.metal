@@ -18,7 +18,7 @@
 using namespace metal;
 using namespace mpp::tensor_ops;
 #ifdef QD_MMA_TILES
-#include "matrix_blocks.h"
+#include "head_blocks.h"
 #endif
 
 #define MG_P constant uint *p [[buffer(15)]]
@@ -852,6 +852,73 @@ kernel void mg15_attn_merge(device const float *parts, device B *out, MG_P,
   out[ulong(head) * 128u + tid] = B(acc / total);
 }
 
+#ifdef QD_MMA_TILES
+// ---- Prefill attention in 8x8 blocks, for GPUs without matrix units --------
+// Eight rows of one head, over a ring of keys when LOCAL.
+template <bool LOCAL, bool BLOCK> struct HeadRows {
+  uint first, count;       // the first of the 8 rows, and the rows of the step
+  uint head, heads;
+  uint past, window;       // cached keys, and how many keys a row sees
+  uint kv, stride;         // offset of the KV head, and from key to key
+  uint wrap, slots;        // the key in slot 0 after a wrap, and the ring size
+  uint query(uint r) const { return (min(first + r, count - 1) * heads + head) * 128; }
+  uint key(uint i) const {
+    return (LOCAL ? (i < wrap ? i + slots - wrap : i - wrap) : i) * stride + kv;
+  }
+  // The assistant's whole block is visible to each of its rows.
+  bool visible(uint r, uint i) const {
+    uint end = past + first + r + 1;
+    return i < (BLOCK ? past + count : end) && (!LOCAL || i + window >= end);
+  }
+};
+
+template <bool LOCAL, bool BLOCK = false>
+inline void mg_prefill(device const B *q, device const B *k, device const B *v,
+                       device B *out, constant uint *p, uint3 g, uint lane,
+                       device float *partial = nullptr) {
+  uint past = p[0], count = p[1], slots = p[2], heads = p[3], kv_heads = p[4];
+  uint window = LOCAL ? p[5] : 0u;
+  uint2 at = block_coord(lane);
+  for (uint first = g.y * 16u; first < min(g.y * 16u + 16u, count); first += 8u) {
+    uint start = LOCAL ? max(past + first + 1u, window) - window : 0u;
+    uint limit = past + (BLOCK ? count : min(first + 8u, count));
+    // The ring has room for all the keys of a step, so they wrap once at most.
+    HeadRows<LOCAL, BLOCK> rows = {
+        first,  count,  g.x, heads, past, window, g.x / (heads / kv_heads) * 128u, 128u * kv_heads,
+        LOCAL ? start - start % slots + slots : 0u, slots};
+    if constexpr (BLOCK) {
+      // Only the assistant divides the keys of a row among groups.
+      uint share = ((limit - start + 15u) / 16u + p[6] - 1u) / p[6] * 16u;
+      start += share * g.z;
+      limit = min(limit, start + share);
+    }
+    HeadSums<128> sums;
+    attend_head(q, k, v, rows, start, limit, MG_ATTN_LOG2E, at, sums);
+    uint row = first + at.y;
+    if (row >= count)
+      continue;
+    uint head = row * heads + g.x;
+    if constexpr (BLOCK) {
+      device float *dst = partial + (head * p[6] + g.z) * 130u;
+      if (!at.x) {
+        // The shared merge uses natural exponents.
+        dst[128] = sums.peak * 0.6931471805599453f;
+        dst[129] = sums.mass;
+      }
+#pragma clang loop unroll(full)
+      for (uint i = 0; i < 8u; ++i)
+        *(device packed_float4 *)(dst + i / 2u * 32u + (at.x + i % 2u) * 4u) =
+            sums.channels(i / 2u, i % 2u);
+    } else {
+      float inv = 1.0f / sums.mass;
+#pragma clang loop unroll(full)
+      for (uint i = 0; i < 8u; ++i)
+        *(device B4 *)(out + head * 128u + i / 2u * 32u + (at.x + i % 2u) * 4u) =
+            B4(sums.channels(i / 2u, i % 2u) * inv);
+    }
+  }
+}
+#else
 // ---- MPP 16x32 causal prefill attention (D = 128, one head per SIMD group) ------
 // All lanes agree on visibility. Emit separate update paths so the
 // inner tiles skip both the bounds checks and the masked exponentials.
@@ -998,6 +1065,7 @@ inline void mg_prefill(device const B *q, device const B *k, device const B *v,
         out[base[h] + i * 16u + j] = B(acc[i][4u * h + j] * inv);
   }
 }
+#endif
 
 kernel void mg15_prefill_local(device const B *q, device const B *k,
                                device const B *v, device B *out, MG_P,

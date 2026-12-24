@@ -5,6 +5,7 @@ Changes in each release, newest first. The archives and their checksums are on t
 ## 0.3.5
 
 - **Faster long Qwen4 prompts on Macs without the M5's matrix units.** Prompt attention there now multiplies 8×8 blocks directly too, as the projections do since 0.3.4. On an M5 made to use an M1's kernels, a 2,048-token prompt went from 0.98 to 0.67 s and a 4,096-token one from 1.95 to 1.31 s. No M1 to M4 has timed it yet.
+- **Faster long Muse Glimmer prompts on those Macs.** A 24-core M1 Max needed 310 s for 16,120 tokens on 0.3.4, and by our estimate over half of that was attention. In the same test on an M5 the attention kernels now take about an eighth of the time, and an 8,192-token prompt went from 43.9 to 37.2 s. LFM3, Qwen3 and Llama 3.1 8B use the same kernels. A 3,000-token Qwen3 0.6B prompt went from 0.93 to 0.29 s.
 - **Faster server starts on Macs that load a model slowly.** A comparison of settings that ran out of time was repeated at every start. The server now tries it at two starts at most, then keeps its settings until the next update.
 - **A message when tuning can't be saved.** If `~/.quench/tuning` can't be written, for example in a sandbox, a Mac on fallback kernels checks them again each time a model opens. `quench diagnose`, `quench qualify` and the server now say so. In `diagnose` that work could use up the time of several chunks.
 

@@ -19,6 +19,13 @@ inline uint2 block_coord(uint lane) {
   return uint2((lane & 8) / 2 + (lane & 1) * 2, ((lane >> 2) & 4) | ((lane >> 1) & 3));
 }
 
+inline simdgroup_float8x8 lane_block(float a, float b) {
+  simdgroup_float8x8 m;
+  m.thread_elements()[0] = a;
+  m.thread_elements()[1] = b;
+  return m;
+}
+
 struct FirstRows { // m rows, of which the last is read again past the end
   uint m;
   uint input(uint r) const { return min(r, m - 1); }
