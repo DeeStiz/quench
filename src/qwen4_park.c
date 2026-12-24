@@ -786,3 +786,11 @@ int q4_park_turn_transfer(qwen4_park_state *e, uint32_t len, uint32_t bank,
     return -1;
   return 0;
 }
+
+int q4_park_turn_restore(qwen4_park_state *e, uint32_t len, uint32_t end,
+                         uint32_t bank, uint8_t *buf) {
+  if (q4_preserve_pages(e, end > len ? end : len, NULL))
+    return -1;
+  q4_park_forget(e);
+  return q4_park_turn_transfer(e, len, bank, buf, 0);
+}

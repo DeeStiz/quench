@@ -36,6 +36,7 @@ void qp_namespace_hash(const char *arch, const char *model_digest,
 
 // Open (creating if absent) a bounded persistent store at dir. Rebuilds its
 // in-memory header index from valid *.qpk files and removes stale *.tmp files.
+// The files' modification times say when each entry was last used.
 // max_bytes == 0 disables disk writes (returns NULL).
 qp_store *qp_store_open(const char *dir, uint64_t max_bytes, char *err,
                         size_t err_size);

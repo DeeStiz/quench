@@ -1059,11 +1059,11 @@ class Check(unittest.TestCase):
         self.assertEqual(plan["fit"], "fits")
         self.assertEqual(plan["gpu"], "unsupported")
         self.assertIn("start at family 7", plan["gpu_summary"])
-        # M1 to M4 have every capability the engine uses and have never run it.
+        # M1 to M4 have every capability the engine uses, and no output is verified there.
         for family, generation in (("7", "M1"), ("8", "M2"), ("9", "M3 or M4")):
             plan, _ = self.check(model, *mac, family, code=0)
             self.assertEqual((plan["gpu"], plan["gpu_generation"]), ("unverified", generation))
-            self.assertIn("expected to work, unverified", plan["gpu_summary"])
+            self.assertIn("issues/51" if family == "7" else "expected to work, unverified", plan["gpu_summary"])
         plan, _ = self.check(model, *mac, "10", code=0)
         self.assertEqual((plan["gpu"], plan["gpu_generation"]), ("supported", "M5"))
         self.assertFalse(plan["hardware"]["simulated"])

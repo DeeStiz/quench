@@ -9,6 +9,7 @@ taking a GPU window or opening a pull request.
 
 from pathlib import Path
 import re
+import tempfile
 import unittest
 
 REPO = Path(__file__).resolve().parent.parent
@@ -56,6 +57,33 @@ def synced_portable_set() -> set[str]:
         if p.is_file() and re.fullmatch(r"src/(?:chat|tokenizer)_[a-z0-9_]+\.[ch]", rel):
             synced.add(rel)
     return synced
+
+
+def fragments(root: Path = REPO) -> list[Path]:
+    return [root / "Makefile", *sorted((root / "mk").glob("*.mk"))]
+
+
+def unlisted_fragments(root: Path, synced: set[str]) -> list[str]:
+    """Fragments that add to portable-test, which a worker would silently leave out."""
+    return [
+        path.relative_to(root).as_posix()
+        for path in fragments(root)
+        if re.search(r"^portable-test\s*:", path.read_text(), re.MULTILINE)
+        and path.relative_to(root).as_posix() not in synced
+    ]
+
+
+def unnamed_tests(root: Path) -> list[str]:
+    """tests/*_test.* files that no Make fragment builds or runs and the index omits."""
+    index = root / "tests/README.md"
+    named = "\n".join(p.read_text() for p in [*fragments(root), index] if p.is_file())
+    words = set(re.findall(r"[\w.-]+", named))
+    return [
+        path.name
+        for path in sorted((root / "tests").glob("*_test.*"))
+        if path.name not in words
+        and not (path.suffix in {".c", ".m"} and f"{path.stem}.o" in words)
+    ]
 
 
 def local_includes(c_or_h_path: Path) -> list[str]:
@@ -140,15 +168,8 @@ class ManifestLintTest(unittest.TestCase):
         }
         # Meta-goals handled directly by quench_remote.py PORTABLE set.
         router_meta = {"test", "loop-test", "accuracy-test", "portable-test"}
-        mk_files = [REPO / "Makefile"] + sorted(
-            REPO / p
-            for p in synced_portable_set()
-            if p.startswith("mk/") and p.endswith(".mk")
-        )
         portable_prereqs = set()
-        for mf in mk_files:
-            if not mf.is_file():
-                continue
+        for mf in fragments():
             for m in re.finditer(
                 r"^portable-test\s*:\s*(.+)$", mf.read_text(), re.MULTILINE
             ):
@@ -161,6 +182,50 @@ class ManifestLintTest(unittest.TestCase):
             [],
             f"portable-test prerequisites missing from mk/cpu-goals: {unchecked}",
         )
+
+    def test_portable_fragments_are_listed(self):
+        self.assertEqual(
+            unlisted_fragments(REPO, synced_portable_set()),
+            [],
+            "these add to portable-test but are missing from mk/portable-files",
+        )
+
+    def test_every_test_is_named(self):
+        self.assertEqual(
+            unnamed_tests(REPO),
+            [],
+            "name these in a Make fragment or tests/README.md",
+        )
+
+    def test_the_two_lints_above_find_what_is_missing(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for name, text in {
+                "Makefile": "portable-test: a\n",
+                "mk/a.mk": "portable-test: b\n\tpython tests/run_test.py $(OBJ)/tests/unit_test.o\n",
+                "mk/b.mk": "b: c\n",
+                "tests/README.md": "- `indexed_test.py`\n",
+                "tests/run_test.py": "", "tests/unit_test.c": "", "tests/indexed_test.py": "",
+                "tests/unit_test.py": "", "tests/helper.py": "",
+            }.items():
+                (root / name).parent.mkdir(exist_ok=True)
+                (root / name).write_text(text)
+            self.assertEqual(unlisted_fragments(root, {"Makefile"}), ["mk/a.mk"])
+            self.assertEqual(unnamed_tests(root), ["unit_test.py"])
+
+    def test_mac_cpu_test_has_every_stub_server_test(self):
+        # Needs mistral-common, so it runs on its own.
+        outside = {"mistral5-server-test"}
+        text = "\n".join(p.read_text() for p in fragments()).replace("\\\n", " ")
+        users = {
+            m[1]
+            for m in re.finditer(r"^([\w-]+):.*\bbuild/quench-server-stub\b", text, re.MULTILINE)
+            if not m[1].endswith("-gpu-test")
+        }
+        goals = re.search(r"^mac-cpu-test:(.*)$", text, re.MULTILINE)
+        if goals:  # a worker's copy has no mk/local_checks.mk
+            self.assertGreater(len(users), 6)
+            self.assertEqual(sorted(users - outside - set(goals[1].split())), [])
 
     def test_shader_commands_name_a_macos_version(self):
         # Without one, the linker marks a library as needing the building Mac's
@@ -178,7 +243,9 @@ class ManifestLintTest(unittest.TestCase):
         self.assertGreater(len(engines), 8)
         for path in engines:
             with self.subTest(path.name):
-                self.assertRegex(path.read_text(), r"\b(qs_hold|qd_decoder_constrain)\(")
+                self.assertRegex(path.read_text(), r"\b(qs_hold|qd_decoder_constrain|qd_rows_pick)\(")
+        # src/decoder.c and src/lfm3.c choose their IDs here.
+        self.assertRegex((REPO / "src/row_engine.c").read_text(), r"\bqs_hold\(")
 
     def test_every_family_has_an_engine(self):
         registry = re.sub(r"//.*", "", (REPO / "src/model_family.c").read_text())

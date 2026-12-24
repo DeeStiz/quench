@@ -116,6 +116,32 @@ int main(void) {
 
   nh_park_free(&st);
 
+  // A resumed turn is tracked again without its prompt's mark, and the next
+  // turn extends it live or parked.
+  nh_park_init(&st, &cfg, &ph, cap, rb, 1, 1ull << 20);
+  uint32_t t[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+  nh_park_push_live(&st, 99); // nothing is live
+  nh_park_adopt(&st, t, 6);
+  nh_park_push_live(&st, 7);
+  memset(g_bufs[ph.layers[0].conv_state], 0x41, conv_sz);
+  memset(g_bufs[ph.layers[1].k_cache], 0x43, kv_sz);
+  memset(&r, 0, sizeof r);
+  assert(nh_park_resume(&st, mock_data, t, 8, &r) == 0);
+  assert(r.reuse_source == QD_REUSE_LIVE && r.reused == 7);
+  uint32_t leaves[5] = {1, 2, 3, 4, 77}; // no mark to go back to
+  memset(&r, 0, sizeof r);
+  assert(nh_park_resume(&st, mock_data, leaves, 5, &r) == 0);
+  assert(!r.reused && r.shared == 4 && r.parked == 1);
+  memset(g_bufs[ph.layers[0].conv_state], 0, conv_sz);
+  memset(&r, 0, sizeof r);
+  assert(nh_park_resume(&st, mock_data, t, 8, &r) == 0);
+  assert(r.reuse_source == QD_REUSE_PARKED && r.reused == 7);
+  assert(((uint8_t *)g_bufs[ph.layers[0].conv_state])[0] == 0x41);
+  assert(((uint8_t *)g_bufs[ph.layers[1].k_cache])[0] == 0x43);
+  nh_park_adopt(&st, t, cap + 1);
+  assert(!st.live.length);
+  nh_park_free(&st);
+
   // Disk persistence: aligned cold prompt prefix round-trip across stores,
   // excluding logits/token bytes and validating chunk alignment + namespace.
   char tmpl[] = "/tmp/quench_nh_disk_XXXXXX";

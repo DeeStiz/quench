@@ -49,14 +49,15 @@ static void assumed_macs(void) {
     s = verdict(&h);
     assert(s.status == QD_GPU_UNSUPPORTED && has(&s, "not supported: the Metal 4"));
   }
-  // M1 to M4: every capability is documented, nothing has been run.
+  // M1 to M4: every capability is documented, no output is verified.
   static const char *const older[] = {"M1", "M2", "M3 or M4"};
   for (uint32_t family = 7; family <= 9; ++family) {
     h.apple_family = family;
     s = verdict(&h);
     assert(s.status == QD_GPU_UNVERIFIED && !s.tuned);
     assert(!strcmp(s.generation, older[family - 7]));
-    assert(has(&s, "expected to work, unverified") && has(&s, older[family - 7]));
+    assert(has(&s, ": unverified: on an M1 Max") == (family == 7));
+    assert(has(&s, "expected to work, unverified") == (family != 7) && has(&s, older[family - 7]));
     assert(!has(&s, "simulated"));
   }
   // The one verified family.

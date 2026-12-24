@@ -74,7 +74,8 @@ A DFlash2 or DSpark draft model also declares `model_type: qwen3`. It has anothe
 | --- | --- |
 | `src/decoder_config.{h,c}` | Reads the config and checks every tensor |
 | `src/decoder_graph.{h,c}` | Records the operations of a step without Metal, so the memory planner runs the same code |
-| `src/decoder.c` | Prompt chunks, decoding, copied drafts, reused and parked conversations, preemption |
+| `src/decoder.c` | Weights, caches, decoding and copied drafts |
+| `src/row_engine.{h,c}` | Prompt chunks, one-row steps, reused conversations, and pausing and resuming a reply. LFM3 runs on it too |
 | `src/decoder.metal` | Head norm with rotary embedding, and the residual norm. The projections come from `src/affine_format.h` |
 | `src/decoder_attention.metal` | Attention for heads of 64 values. Heads of 128 use Muse Glimmer's kernels |
 | `src/latent_attention.{h,c,metal}` | Latent attention, for any adapter: it takes sizes and buffers and knows no family |

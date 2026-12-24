@@ -5,7 +5,7 @@ For maintainers. A release is one archive for Apple silicon, a Homebrew bottle m
 ## Build and test
 
 1. Set `VERSION` and write its section in `CHANGELOG.md`. Commit both, because the programs print the commit they were built from.
-2. Run `make release`. It writes to `build/release/`:
+2. Run `make release`. It refuses to start while a tracked file has uncommitted changes. `RELEASE_ALLOW_DIRTY=1` allows a test archive, whose programs report `-dirty` after the commit. It writes to `build/release/`:
    - `quench-vVERSION-macos-arm64.tar.gz` and its `.sha256`
    - `notes.md`, the release text with the checksum filled in
    - `quench.rb`, the Homebrew formula without a bottle

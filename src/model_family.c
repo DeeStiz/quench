@@ -1,5 +1,6 @@
 // Model family registry. See model_family.h.
 #include "model_family.h"
+#include "docs_url.h"
 #include "engine.h"
 
 #include <jansson.h>
@@ -368,7 +369,7 @@ qd_arch qd_detect_arch(const char *directory, char *error, size_t error_size) {
           m->model_type ? m->model_type : m->text_model_type);
     }
     put(error, error_size, &n,
-        ". A new family needs an adapter (docs/adding-a-model.md)");
+        ". A new family needs an adapter (" QD_DOCS "adding-a-model.md)");
   }
   json_decref(root);
   return f ? f->arch : QD_ARCH_UNKNOWN;

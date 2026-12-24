@@ -101,6 +101,42 @@ static void test_deferred_pages(qwen4_park_state *e) {
   heads[1][N - 1] = 5;
 }
 
+// A resumed turn writes over pages that a parked conversation still has only
+// on the device: up to its own length at once, and up to end while it decodes.
+static void test_turn_restore(qwen4_park_state *e) {
+  static uint8_t before[sizeof heads];
+  memcpy(before, heads, sizeof heads);
+  e->state_count = 1;
+  e->state_sizes[0] = 1;
+  e->state_handles[0][0] = 2;
+  e->state_handles[1][0] = 3;
+  uint32_t len = Q4_PAGE_IDS / 2, end = Q4_PAGE_IDS + 1;
+  uint8_t *turn = malloc(q4_park_turn_bytes(e, len));
+  assert(turn);
+  memset(heads, 0xaa, sizeof heads);
+  assert(!q4_park_turn_transfer(e, len, 0, turn, 1));
+  memcpy(heads, before, sizeof heads);
+
+  // Parked by a request that wrote no page of it.
+  q4_parked *q = save_before(e, 8, 0);
+  assert(!q->host_pages);
+  e->live_len = N;
+  e->live_ok = 1;
+  assert(!q4_park_turn_restore(e, len, end, 0, turn));
+  assert(!e->live_ok && !e->live_len);
+  assert(heads[0][0] == 0xaa && heads[1][len - 1] == 0xaa && heads[0][len] == 3);
+  assert(q->host_pages == 2);
+  memset(heads[0], 0xbb, end); // the rest of the reply
+  memset(heads[1], 0xbb, end);
+  assert(!q4_cache_transfer(e, q, N, Q4_RESTORE, NULL));
+  before[2 * N - 1] = 8;
+  assert(!memcmp(heads, before, sizeof heads));
+  q4_drop_parked(q);
+  free(turn);
+  heads[1][N - 1] = 5;
+  e->state_count = 0;
+}
+
 static void test_mark_transfer(qwen4_park_state *e) {
   q4_snapshot *m = &e->marks[0];
   uint8_t initial = 87, *state = &initial;
@@ -232,6 +268,7 @@ int main(void) {
   test_prompts(e);
   test_mark_transfer(e);
   test_deferred_pages(e);
+  test_turn_restore(e);
   q4_parked *a = save(e, 1);
   // Identical tokens, divergent pooled index in the second page.
   pooled[Q4_PAGE_IDS / 4] = 9;

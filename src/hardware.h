@@ -59,7 +59,7 @@ typedef struct {
 
 typedef enum {
   QD_GPU_VERIFIED = 0,   // runs; the engine has been validated on this family
-  QD_GPU_UNVERIFIED,     // every capability is present; never run there
+  QD_GPU_UNVERIFIED,     // every capability is present; output not verified there
   QD_GPU_UNSUPPORTED,    // a capability is missing: the engine refuses it
   QD_GPU_UNCHECKED       // assumed hardware with no GPU family given
 } qd_gpu_status;

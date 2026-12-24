@@ -648,7 +648,7 @@ static int copy_decode(nh_engine *e, const qd_engine_request *q, uint32_t first,
     }
     if (sample)
       qs_record(e->sampler, id);
-    if (q->reuse && !resume)
+    if (q->reuse)
       nh_park_push_live(&e->park, id);
     h[n++] = id;
     if (accepted) {
@@ -767,6 +767,8 @@ static int nh_stream(qd_adapter *a, const qd_engine_request *q,
     e->failed = 1;
     nh_park_clear_live(&e->park);
     nh_park_turn_transfer(&e->park, stage_data, ts->device_state, ts->pos, 1);
+    if (q->reuse)
+      nh_park_adopt(&e->park, ts->ids, ts->prompt_count + ts->generated);
     e->pos = ts->pos;
     if (e->copier.gram) {
       if (copy_decode(e, q, ts->pending_id, NULL, sample, now(), ts, r))
@@ -819,6 +821,8 @@ static int nh_stream(qd_adapter *a, const qd_engine_request *q,
       }
       if (sample)
         qs_record(e->sampler, id);
+      if (q->reuse)
+        nh_park_push_live(&e->park, id);
       if (hist)
         hist[hlen++] = id;
       if (hist && q->preempt_check(q->context, n)) {

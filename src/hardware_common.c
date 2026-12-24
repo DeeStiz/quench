@@ -174,13 +174,17 @@ void qd_hardware_support(const qd_hardware *h, qd_gpu_support *out) {
     return;
   }
   out->status = QD_GPU_UNVERIFIED;
-  if (family < QD_VERIFIED_APPLE_FAMILY)
+  if (family == 7)
+    say(out, "%s: unverified: on an M1 Max 0.3.0 gave wrong output. 0.3.1 matched there with "
+             "prompt chunks of 4 and 5, ran out of time at 9 and read prompts slowly. 0.3.2 awaits "
+             "a retest (https://github.com/DeeStiz/quench/issues/51)", label);
+  else if (family < QD_VERIFIED_APPLE_FAMILY)
     say(out, "%s: expected to work, unverified: Apple documents every Metal feature the engine "
-             "uses from family %u (M1), but the engine has only been run on family %u (an M5 Max)",
-        label, QD_MIN_APPLE_FAMILY, QD_VERIFIED_APPLE_FAMILY);
+             "uses from family %u (M1), but its output has only been verified on family %u (an M5 "
+             "Max)", label, QD_MIN_APPLE_FAMILY, QD_VERIFIED_APPLE_FAMILY);
   else
     say(out, "%s: expected to work, unverified: it is newer than family %u (an M5 Max), the "
-             "only one the engine has been run on", label, QD_VERIFIED_APPLE_FAMILY);
+             "only one whose output has been verified", label, QD_VERIFIED_APPLE_FAMILY);
 }
 
 const char *qd_gpu_status_name(qd_gpu_status status) {

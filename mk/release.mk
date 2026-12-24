@@ -17,13 +17,14 @@ RELEASE_BINS := build/quench build/quench-generate build/quench-server build/que
 RELEASE_STATIC_JANSSON ?= 1
 RELEASE_METAL41 ?= 0
 
-ifeq ($(RELEASE_METAL41),1)
-RELEASE_METALLIBS := build/stages.metallib build/metal41/stages.metallib
-else
-RELEASE_METALLIBS := build/stages.metallib
-endif
+# The main library and the ones the engine falls back to, all rebuilt and checked.
+RELEASE_LIBRARIES := build/stages.metallib build/stages-portable.metallib build/stages-mma.metallib
+RELEASE_METALLIBS := $(RELEASE_LIBRARIES) $(if $(filter 1,$(RELEASE_METAL41)),build/metal41/stages.metallib)
+# 1 builds an archive from uncommitted changes, whose programs report -dirty.
+RELEASE_ALLOW_DIRTY ?= 0
 
 release:
+	$(if $(filter 1,$(RELEASE_ALLOW_DIRTY)),,@$(PYTHON) tools/release_files.py clean)
 	@if [ "$$(uname -s)" != "Darwin" ] || [ "$$(uname -m)" != "arm64" ]; then \
 		echo "make release requires Apple Silicon macOS (Darwin arm64)" >&2; \
 		exit 1; \
@@ -42,14 +43,14 @@ release:
 	$(MAKE) QUENCH_ROUTED=1 JSON_LIBS="$$json_libs" $(RELEASE_BINS) $(RELEASE_METALLIBS)
 	@rm -rf "$(RELEASE_DIR)" "$(RELEASE_TARBALL)" "$(RELEASE_SHA256)"
 	@mkdir -p "$(RELEASE_DIR)/docs/assets"
-	@cp $(RELEASE_BINS) build/stages.metallib build/stages-portable.metallib build/stages-mma.metallib VERSION LICENSE THIRD_PARTY_NOTICES.md "$(RELEASE_DIR)/"
+	@cp $(RELEASE_BINS) $(RELEASE_LIBRARIES) VERSION LICENSE THIRD_PARTY_NOTICES.md "$(RELEASE_DIR)/"
 	@$(PYTHON) tools/release_files.py readme "$(RELEASE_DIR)/README.md"
 	@cp docs/assets/quench-logo-dark.svg docs/assets/quench-logo-light.svg docs/assets/quench-mark.svg docs/assets/quench-icon-1024.png docs/assets/quench-run.svg "$(RELEASE_DIR)/docs/assets/"
 	@if [ '$(RELEASE_METAL41)' = '1' ]; then \
 		mkdir -p "$(RELEASE_DIR)/metal41"; \
 		cp build/metal41/stages.metallib "$(RELEASE_DIR)/metal41/"; \
 	fi
-	@$(PYTHON) tests/shader_version_test.py $(MACOS_MIN) "$(RELEASE_DIR)/stages.metallib"
+	@$(PYTHON) tests/shader_version_test.py $(MACOS_MIN) $(patsubst build/%,"$(RELEASE_DIR)/%",$(RELEASE_LIBRARIES))
 	@$(PYTHON) tests/version_test.py \
 		"$(RELEASE_DIR)/quench" \
 		"$(RELEASE_DIR)/quench-generate" \

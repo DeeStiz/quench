@@ -1,4 +1,5 @@
 #include "audio_io.h"
+#include "docs_url.h"
 #include "fish.h"
 #include "fish_voice.h"
 #include "pcm_input.h"
@@ -421,7 +422,7 @@ static int run(int argc, char **argv) {
       } else {
         fprintf(stderr,
                 "Install ONNX Runtime and prepare Qwen3-ASR with "
-                "tools/fish_voice_pack.py --asr (see docs/speech.md).\n");
+                "tools/fish_voice_pack.py --asr (see " QD_DOCS "speech.md).\n");
         fish_voice_close(voice);
         return 1;
       }

@@ -62,7 +62,7 @@ The reply goes to stdout and everything else to stderr. Set `QUENCH_API_KEY` if 
 
 `quench serve MODEL` runs `quench-server` with settings chosen for the model and the Mac. It accepts every [server option](server.md#run), and an option you give replaces the automatic choice.
 
-- **Draft model.** Qwen4, Muse Glimmer and [LFM3](lfm3.md) reply faster with a DFlash2 draft model. `serve` uses one of the [installed models](#where-models-are-found), or one from the folder beside the model, when its shape matches, the [memory planner](memory-planning.md) accepts it and both fit. With several, it takes the newest file and says so. Choose with `--dflash DIR`, or turn this off with `--no-draft`.
+- **Draft model.** Qwen4, Muse Glimmer and [LFM3](lfm3.md) reply faster with a DFlash2 draft model. `serve` uses one of the [installed models](#where-models-are-found), or one from the folder beside the model, when its shape matches, the [memory planner](memory-planning.md) accepts it and both fit. With several, it takes the one we [measured](experiments.md#december-21-2026-qwen4-dflash2-draft-models) as fastest overall, `Qwen4-35B-A3B-DFlash2-r12` for Qwen4, or else the newest file, and says so. Choose with `--dflash DIR`, or turn this off with `--no-draft`.
 - **Context.** When the default context does not fit, `serve` uses the longest that does. The plan uses the draft, `--kv-cache` and `--chunk` you give. A model that cannot hold 4,096 tokens is refused. Set your own with `--capacity N`, or ask for the longest that fits with `--capacity max`.
 
 `--port N` listens on another port, and `--dry-run` prints the `quench-server` command without starting it. Use that command for a [LaunchAgent](server.md#running-as-a-macos-launchagent).

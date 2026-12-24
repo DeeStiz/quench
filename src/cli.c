@@ -136,14 +136,30 @@ static int is_draft(const char *dir) {
 typedef struct {
   char draft[PATH_MAX]; // empty for none
   uint32_t others;      // further drafts that match
+  int measured;         // the draft is in k_measured_drafts
   uint32_t capacity;    // 0 keeps the server's default
   qd_arch arch;
 } settings;
 
-// The newest DFlash2 draft (by its config.json), beside the target or among the
-// installed models, that has the target's shape and that the planner accepts. A
-// draft only proposes tokens, so a poor match costs speed and never changes what
-// the target picks.
+// The draft that measured fastest for a family (docs/experiments.md).
+static const struct {
+  qd_arch arch;
+  const char *name;
+} k_measured_drafts[] = {{QD_ARCH_QWEN4, "Qwen4-35B-A3B-DFlash2-r12"}};
+
+static int is_measured_draft(qd_arch arch, const char *dir) {
+  char name[PATH_MAX];
+  qd_model_name(dir, name, sizeof name);
+  for (size_t i = 0; i < sizeof k_measured_drafts / sizeof *k_measured_drafts; ++i)
+    if (k_measured_drafts[i].arch == arch && !strcmp(k_measured_drafts[i].name, name))
+      return 1;
+  return 0;
+}
+
+// The family's measured DFlash2 draft, else the newest (by its config.json),
+// beside the target or among the installed models, that has the target's shape
+// and that the planner accepts. A draft only proposes tokens, so a poor match
+// costs speed and never changes what the target picks.
 static void find_draft(const char *target, qd_plan_context *plan, const qd_plan_options *given,
                        settings *s) {
   const qd_hardware *hw = given->hardware;
@@ -192,8 +208,10 @@ static void find_draft(const char *target, qd_plan_context *plan, const qd_plan_
           (hw && qd_plan_fit(&p, hw) == QD_FIT_NO))
         continue;
       ++found;
-      if (st.st_mtime > newest) {
+      int measured = is_measured_draft(s->arch, dir);
+      if (measured > s->measured || (measured == s->measured && st.st_mtime > newest)) {
         newest = st.st_mtime;
+        s->measured = measured;
         snprintf(s->draft, sizeof s->draft, "%s", dir);
       }
     }
@@ -404,7 +422,8 @@ static int add_settings(const settings *s, const char **args, int n, char *capac
     qd_model_name(s->draft, name, sizeof name);
     fprintf(stderr, "Draft model: %s", name);
     if (s->others)
-      fprintf(stderr, " (newest of %u; choose with --dflash)", s->others + 1);
+      fprintf(stderr, " (%s of %u; choose with --dflash)",
+              s->measured ? "the one we measured" : "newest", s->others + 1);
     fputc('\n', stderr);
     args[n++] = "--dflash";
     args[n++] = s->draft;

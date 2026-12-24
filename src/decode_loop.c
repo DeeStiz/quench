@@ -61,6 +61,12 @@ qd_decoder *qd_decoder_new(qd_model *m) {
 void qd_decoder_free(qd_decoder *d) {
   if (!d)
     return;
+#ifdef __APPLE__
+  // A failed step may have left a row read running. It uses the arrays below
+  // and the stage buffers, which the caller unmaps after this.
+  if (d->group)
+    dispatch_group_wait(d->group, DISPATCH_TIME_FOREVER);
+#endif
   for (uint32_t i = 0; i < VARIANTS; ++i) {
     free(d->variants[i].ops);
     free(d->variants[i].plan);
@@ -920,7 +926,8 @@ int qd_decoder_prefill(qd_decoder *d, const uint32_t *ids, uint32_t count,
       }
       d->phases[1] += qd_dl_now() - t1;
       int encoded = qd_dl_encode(d, 0, used, 1);
-      if (encoded || qd_dl_ple_finish(d) || stage_commit_slot(0)) {
+      int unread = qd_dl_ple_finish(d); // joined even when encoding failed
+      if (encoded || unread || stage_commit_slot(0)) {
         d->broken = 1;
         qd_model_ple_slot(d->model, 0);
         if (!d->error[0])

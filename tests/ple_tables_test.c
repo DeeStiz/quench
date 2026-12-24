@@ -1,7 +1,9 @@
 // CPU only. Bind synthetic file metadata and placeholder handles, never a GPU.
 #include "../src/decode_graph.h"
+#include "../src/decode_loop_internal.h"
 #include <assert.h>
 #include <stdio.h>
+#include <unistd.h>
 
 static int attach(qd_decoder *d, const qd_ple_tables *t) {
   return qd_decoder_ple(d, t->eos, t->multipliers, t->sizes, t->offsets,
@@ -54,7 +56,14 @@ int main(int argc, char **argv) {
   t.sizes[15] = UINT64_MAX;
   assert(attach(d, &t));
 
+  // Freeing the decoder waits for a row read that a failed step left running.
+  __block int finished = 0;
+  dispatch_group_async(d->group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    usleep(100000);
+    finished = 1;
+  });
   qd_decoder_free(d);
+  assert(finished);
   qd_model_free(m);
   qd_ple_tables_free(&t);
   return 0;
