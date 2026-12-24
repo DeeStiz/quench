@@ -126,7 +126,7 @@ def same(expected, actual, path="$"):
                 return r
         return None
     if ke == "object":
-        if list(sorted(expected)) != list(sorted(actual)):
+        if expected.keys() != actual.keys():
             return f"{path}: expected keys {sorted(expected)}, got {sorted(actual)}"
         for k in expected:
             if r := same(expected[k], actual[k], f"{path}.{k}"):
