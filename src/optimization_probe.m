@@ -304,6 +304,10 @@ static int measure(char *helper, char *model, const qd_engine_options *e,
     return -1;
   json_t *json = run_probe(args, verify, fmin(start + (count <= 176 ? 20 : 8), deadline));
   int rc = sample_read(json, e, candidate, depth, count, vocab, out);
+  json_t *thermal = json_object_get(json, "thermal");
+  for (size_t i = 0; i < 2; ++i)
+    if (json_integer_value(json_array_get(thermal, i)) >= 2)
+      rc = -2;
   json_decref(json);
   return rc;
 }
@@ -373,6 +377,11 @@ int qd_probe_candidates(qd_arch arch, const char *directory, const char *library
   double deadline = probe_now() + (narrow ? 100 : 30);
   int base_copied = 0;
   int exact[QD_MAX_CANDIDATES] = {0};
+  // Reserve both reference and four-row trials before risking a slow
+  // staged path. Keep the normal forward/reverse order on verified GPUs.
+  size_t safe = 0;
+  while (narrow && safe < count && candidates[safe].chunk != 4)
+    ++safe;
   qd_candidate plain = { .chunk = narrow ? 4 : base.chunk,
                          .verifier = arch == QD_ARCH_QWEN4 ? QD_VERIFY_ROWS_ONLY : QD_VERIFY_FAMILY };
   for (int round = 0; round < 2; ++round) {
@@ -381,11 +390,23 @@ int qd_probe_candidates(qd_arch arch, const char *directory, const char *library
       return -1;
     for (size_t i = 0; i < count; ++i) {
       size_t k = round ? count - 1 - i : i;
+      if (narrow) {
+        // Always exercise the rescue plan first. Reverse the remaining arms.
+        k = i ? (round ? count - 1 - i : i - 1) : safe;
+        if (i && k >= safe)
+          ++k;
+        if ((round && !results[k].total_s[0]) ||
+            (!round && i && deadline - probe_now() < 61))
+          continue;
+      }
       probe_sample sample;
       qd_candidate c = candidates[k];
-      if (measure(helper, model, e, c, e->depth, ids, prompt, vocab, deadline, &sample) ||
-          strcmp(sample.prefill, reference.prefill))
-        return -1;
+      int rc = measure(helper, model, e, c, e->depth, ids, prompt, vocab, deadline, &sample);
+      if (rc || strcmp(sample.prefill, reference.prefill)) {
+        if (!narrow || rc == -2 || stage_thermal() >= 2)
+          return -1;
+        continue;
+      }
       results[k].first_s[round] = sample.first;
       results[k].decode_s[round] = sample.decode;
       results[k].peak_bytes[round] = sample.peak;
@@ -402,7 +423,7 @@ int qd_probe_candidates(qd_arch arch, const char *directory, const char *library
       prompt += PROBE_HISTORY;
     }
   }
-  if (probe_now() >= deadline)
+  if (stage_thermal() >= 2 || (!narrow && probe_now() >= deadline))
     return -1;
   for (size_t k = 1; k < count; ++k)
     if (!candidates[k].copy_gram && base.copy_gram && !base_copied)

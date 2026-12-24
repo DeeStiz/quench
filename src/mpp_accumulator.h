@@ -11,6 +11,9 @@ inline auto mpp_accumulator(thread Op &op, thread L &, thread R &) {
 // blocks. Never index an opaque cooperative tensor in the fallback. Invert
 // that logical mapping and exchange FP32 values within the SIMD group.
 #ifdef QD_PORTABLE_TILES
+#ifdef QD_MMA_TILES
+#include <metal_simdgroup_matrix>
+#endif
 template <unsigned K, bool Transposed, class Descriptor> struct qd_simd_tile {
   template <class A, class B, class C>
   metal::array<A, K / 2> get_left_input_cooperative_tensor() { return {}; }
@@ -23,6 +26,80 @@ template <unsigned K, bool Transposed, class Descriptor> struct qd_simd_tile {
     return (unsigned short)(((y & 4) << 2) | (x & 8) | ((y & 3) << 1) | ((x >> 2) & 1));
   }
 
+#ifdef QD_MMA_TILES
+  // Quench loaders supply four consecutive columns. An 8x8 SIMD matrix
+  // owns two per lane in the ordering also used by delta_gate_partials.
+  static void put(thread metal::simdgroup_float8x8 &m, metal::float2 v) {
+    m.thread_elements()[0] = v.x;
+    m.thread_elements()[1] = v.y;
+  }
+  static metal::float2 get(thread metal::simdgroup_float8x8 &m) {
+    return metal::float2(m.thread_elements()[0], m.thread_elements()[1]);
+  }
+
+  template <class V>
+  static metal::float2 pair(thread V &v, unsigned base, unsigned tile, unsigned lane) {
+    unsigned src = (lane & ~9u) | ((lane >> 3) & 1) | (8 * (tile & 1));
+    auto q = metal::simd_shuffle(metal::float4(float(v[base]), float(v[base+1]),
+                                              float(v[base+2]), float(v[base+3])), (ushort)src);
+    return (lane & 1) ? q.zw : q.xy;
+  }
+
+  template <class A, class B, class C>
+  __attribute__((always_inline)) void run(thread A &a, thread B &b, thread C &c) {
+    unsigned lane = metal::simd_prefix_exclusive_sum(1u);
+    unsigned y = ((lane >> 2) & 4) | ((lane >> 1) & 3);
+    unsigned x = (lane & 8) / 2 + (lane & 1) * 2;
+    metal::simdgroup_float8x8 acc[2][4];
+#pragma clang loop unroll(full)
+    for (unsigned r = 0; r < 2; ++r)
+#pragma clang loop unroll(full)
+      for (unsigned t = 0; t < 4; ++t)
+        put(acc[r][t], pair(c, (t / 2) * 8 + r * 4, t, lane));
+#pragma clang loop unroll(full)
+    for (unsigned k = 0; k < K / 8; ++k) {
+      metal::simdgroup_float8x8 lhs[2], rhs[4];
+#pragma clang loop unroll(full)
+      for (unsigned r = 0; r < 2; ++r)
+        put(lhs[r], pair(a, (k / 2) * 8 + r * 4, k, lane));
+#pragma clang loop unroll(full)
+      for (unsigned t = 0; t < 4; ++t) {
+        unsigned i = (k / 2) * 16 + (t / 2) * 8;
+        if (Transposed) {
+          i += (t & 1) * 4;
+          auto block = metal::float4(float(b[i]), float(b[i+1]), float(b[i+2]), float(b[i+3]));
+#pragma clang loop unroll(full)
+          for (unsigned j = 0; j < 2; ++j) {
+            auto q = metal::simd_shuffle(block, owner(x+j, y + 8 * k));
+            rhs[t].thread_elements()[j] = q[y & 3];
+          }
+        } else {
+          put(rhs[t], pair(b, i + (k & 1) * 4, t, lane));
+        }
+      }
+      metal::simdgroup_barrier(metal::mem_flags::mem_none);
+#pragma clang loop unroll(full)
+      for (unsigned r = 0; r < 2; ++r)
+#pragma clang loop unroll(full)
+        for (unsigned t = 0; t < 4; ++t)
+          metal::simdgroup_multiply_accumulate(acc[r][t], lhs[r], rhs[t], acc[r][t]);
+    }
+#pragma clang loop unroll(full)
+    for (unsigned r = 0; r < 2; ++r)
+#pragma clang loop unroll(full)
+      for (unsigned t = 0; t < 2; ++t)
+#pragma clang loop unroll(full)
+        for (unsigned j = 0; j < 2; ++j) {
+          unsigned src = (lane & ~9u) | ((lane & 1) << 3) | j;
+          auto lo = metal::simd_shuffle(get(acc[r][2*t]), (ushort)src);
+          auto hi = metal::simd_shuffle(get(acc[r][2*t+1]), (ushort)src);
+          auto result = (lane & 8) ? hi : lo;
+          unsigned i = t * 8 + r * 4 + j * 2;
+          c[i] = result.x;
+          c[i+1] = result.y;
+        }
+  }
+#else
   template <class A, class B, class C>
   __attribute__((always_inline)) void run(thread A &a, thread B &b, thread C &c) {
     unsigned lane = metal::simd_prefix_exclusive_sum(1u);
@@ -52,6 +129,7 @@ template <unsigned K, bool Transposed, class Descriptor> struct qd_simd_tile {
       }
     }
   }
+#endif
 };
 #define QD_TILE(spec, k, transposed) qd_simd_tile<k, transposed, decltype(spec)>
 #else

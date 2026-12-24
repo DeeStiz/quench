@@ -2,6 +2,12 @@
 
 Changes in each release, newest first. The archives and their checksums are on the [releases page](https://github.com/DeeStiz/quench/releases).
 
+## 0.3.2
+
+- Compare native tiles, 8×8 SIMD-group matrix products and portable SIMD with [quench qualify --report](docs/hardware.md). The command needs no model and uploads nothing.
+- Choose projection kernels by row range after local CPU checks. Use measured profiles to avoid redundant startup comparisons on qualified hardware.
+- Keep exact two-round fallback plans when a slow candidate times out. Model diagnostics budget time separately for each prompt chunk.
+
 ## 0.3.1
 
 - **Hardware diagnostics.** Run [quench diagnose MODEL --report](docs/commands.md#diagnose-a-model) with the server stopped to check Metal kernels, compare prompt chunks and collect a local JSON report.

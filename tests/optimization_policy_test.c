@@ -71,6 +71,11 @@ static void check_candidate_scores(void) {
   assert(qd_best_candidate(trials, 4) == 2);
   trials[1].exact = trials[2].exact = 0;
   assert(qd_best_candidate(trials, 4) == -1);
+  trials[0] = (qd_probe_result){0};
+  trials[2].exact = 1;
+  assert(qd_best_candidate(trials, 4) == 2);
+  trials[2].total_s[1] = 0;
+  assert(qd_best_candidate(trials, 4) == -1);
   trials[0].total_s[1] = NAN;
   assert(qd_best_candidate(trials, 4) == -1);
 }

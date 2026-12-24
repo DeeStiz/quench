@@ -67,6 +67,10 @@ The reply goes to stdout and everything else to stderr. Set `QUENCH_API_KEY` if 
 
 `--port N` listens on another port, and `--dry-run` prints the `quench-server` command without starting it. Use that command for a [LaunchAgent](server.md#running-as-a-macos-launchagent).
 
+## Qualify without a model
+
+Stop the server and run `quench qualify --report > tiles.json`. See [coverage and report fields](hardware.md#check-metal-kernels).
+
 ## Diagnose a model
 
 Stop Quench and other GPU workloads, connect power and use the same chat checkpoint for each comparison. Use Quench 0.3.1 or newer.
@@ -75,7 +79,7 @@ Stop Quench and other GPU workloads, connect power and use the same chat checkpo
 quench diagnose "$MODEL" --report > quench-report.json
 ```
 
-The command refuses to start if port 8090 is in use. It runs [Metal qualification](hardware.md#check-metal-kernels), then tests a synthetic 512-token ledger with chunks 4, 5, 9 and 512. The final 2,048-token test leaves the chunk unset. Each test requests three rounds of 128 reply tokens with BF16 context and drafting disabled. An eight-minute alarm limits GPU work. The report includes hardware, build, shader and model fingerprints, kernel choices, memory, thermal and swap data, first-token time and reply throughput. Only stdout is for sharing. Local progress and errors go to stderr. The JSON omits model folder names, prompts, replies and raw errors. Nothing is uploaded.
+The command refuses to start if port 8090 is in use. It runs [Metal qualification](hardware.md#check-metal-kernels), then tests a synthetic 512-token ledger with chunks 4, 5, 9 and 512. The final 2,048-token test leaves the chunk unset. Each test requests three rounds of 128 reply tokens with BF16 context and drafting disabled. Each chunk gets an equal share of the remaining eight-minute budget. A timeout marks that chunk as failed and the next trial proceeds. The report includes hardware, build, shader and model fingerprints, kernel choices, memory, thermal and swap data, first-token time and reply throughput. Only stdout is for sharing. Local progress and errors go to stderr. The JSON omits model folder names, prompts, replies and raw errors. Nothing is uploaded.
 
 Check `kernels.qualified`, `output_as_expected` and `matching_reply_tokens`. Exit 1 means a failure or incomplete test. Keep the JSON even then. `recommended_chunk_512` minimizes median first-token time plus the time for 127 more tokens among correct fixed-size trials. It is null without a qualifying trial. It does not change server settings. Ledger accuracy depends on the model's ability to copy text. Compare the same checkpoint across releases. Use the [server calibration](optimization-policy.md#local-calibration) to compare actual draft settings.
 

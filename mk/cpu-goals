@@ -159,3 +159,4 @@ weight-read-test
 file-cache-lint-test
 
 tile-policy-test
+hardware-matrix-test

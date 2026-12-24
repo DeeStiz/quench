@@ -33,6 +33,9 @@ with open(os.environ["STUB_LOG"], "a") as f:
 mode, only = (os.environ.get("STUB_MODE", "") + ":").split(":")[:2]
 if only and len(prompt) != int(only):
     mode = ""
+if mode == "alarm" and "--chunk" in args and args[args.index("--chunk")+1] == "9":
+    os.kill(os.getppid(), signal.SIGALRM)
+    time.sleep(5)
 if mode == "hang":
     time.sleep(60)
 if mode == "crash":
@@ -299,6 +302,19 @@ class BenchTests(unittest.TestCase):
             self.assertNotIn("tiny", p.stdout)
             self.assertNotIn(str(self.root), p.stdout)
             self.assertNotIn("My Disk", p.stdout)
+        p = subprocess.run([self.bin / "quench", "qualify", "--report"],
+                           env=self.env, capture_output=True, text=True, timeout=5)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertTrue(json.loads(p.stdout)["qualified"])
+        p = subprocess.run([self.bin / "quench", "diagnose", "publisher/tiny", "--report"],
+                           env=dict(self.env, STUB_MODE="alarm"), capture_output=True,
+                           text=True, timeout=15)
+        self.assertEqual(p.returncode, 1, p.stderr)
+        data = json.loads(p.stdout)
+        self.assertFalse(data["interrupted"])
+        self.assertEqual(data["recommended_chunk_512"], 4)
+        self.assertIn("timed out", str(data["lengths"][2]))
+        self.assertEqual(data["lengths"][-1]["matching_reply_tokens"], 128)
         helper.unlink()
         p = subprocess.run([self.bin / "quench", "diagnose", "publisher/tiny", "--report"],
                            env=self.env, capture_output=True, text=True, timeout=5)

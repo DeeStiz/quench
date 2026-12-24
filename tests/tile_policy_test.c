@@ -12,14 +12,28 @@ int main(void) {
   for (unsigned i = 0; i < QD_GROUPS; ++i) {
     unsigned bit = 1u << i;
     assert(qd_tile_group(qd_group_names[i]) == i);
-    assert(qd_tile_routes(QD_ALL_TILES ^ bit, QD_ALL_TILES, n, s) == bit);
-    assert(qd_tile_routes(QD_ALL_TILES ^ bit, QD_ALL_TILES ^ bit, n, s) > QD_ALL_TILES);
+    assert(qd_select_routes(QD_ALL_TILES ^ bit, QD_ALL_TILES, 0, n, s) == bit);
+    assert(qd_select_routes(QD_ALL_TILES ^ bit, QD_ALL_TILES ^ bit, 0, n, s) > QD_ALL_TILES);
   }
   assert(qd_tile_group("attention_bf16_probs") == QD_ATTN);
   assert(qd_tile_group("affine_staged_q4_glu") == QD_LAYOUT);
+  n[QD_GROUPS] = 6;
   s[QD_ATTN] = 1;
-  assert(qd_tile_routes(QD_ALL_TILES, QD_ALL_TILES, n, s) == 0);
+  assert(qd_select_routes(QD_ALL_TILES ^ (1u << QD_ATTN), QD_ALL_TILES, QD_ALL_TILES, n, s) == (1u << QD_ATTN));
   s[QD_GROUPS] = 3;
-  assert(qd_tile_routes(QD_ALL_TILES, QD_ALL_TILES, n, s) == (1u << QD_ATTN));
+  assert(qd_select_routes(QD_ALL_TILES ^ (1u << QD_ATTN), QD_ALL_TILES, QD_ALL_TILES, n, s) == (1u << (QD_ATTN + QD_GROUPS)));
+  unsigned params[5] = {0, 0, 32, 64, 4};
+  assert(qd_shape_group(QD_SHORT8, params) == QD_TINY8);
+  assert(qd_shape_group(QD_STAGED4, params) == QD_STAGED4);
+  params[2] = 64;
+  params[4] = 5;
+  assert(qd_shape_group(QD_SHORT8, params) == QD_SHORT8);
+  assert(qd_shape_group(QD_STAGED4, params) == QD_WIDE4);
+  double m[QD_GROUPS+1] = {0, 0.5};
+  assert(qd_select_routes(QD_ALL_TILES ^ 2u, QD_ALL_TILES, 2, n, m) == (2u << QD_GROUPS));
+  assert(qd_select_routes(QD_ALL_TILES, QD_ALL_TILES, QD_ALL_TILES, s, m) == 0);
+  assert(!qd_valid_routes(qd_select_routes(0, 0, 0, n, s)));
+  assert(!qd_valid_routes(1 | (1u << QD_GROUPS)));
+  assert(qd_valid_routes(2 | (1u << QD_GROUPS)));
   return 0;
 }

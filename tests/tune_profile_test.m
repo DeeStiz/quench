@@ -78,6 +78,10 @@ int main(void) {
     assert(readWinner(record, @"stale", 2) == -1);
     assert(readWinner(record, @"key", 1) == -1);
     assert(readWinner(@{@"key": @"key", @"trials": @[@1]}, @"key", 1) == -1);
+    qd_probe_result partial[] = {{0}, results[1]};
+    assert(readWinner(planRecord(@"key", partial, 2), @"key", 2) == 1);
+    partial[1].exact = 0;
+    assert(readWinner(planRecord(@"key", partial, 2), @"key", 2) == -1);
     results[1].exact = 0;
     assert(readWinner(planRecord(@"key", results, 2), @"key", 2) == 0);
     results[1].total_s[0] = NAN;

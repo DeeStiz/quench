@@ -39,6 +39,7 @@ void quench_help(FILE *out) {
         "  serve MODEL [options]      Start the OpenAI- and Anthropic-compatible server\n"
         "  check MODEL [options]      Show a model's memory use and longest context\n"
         "  check --kernels            Check Metal tile products without loading a model\n"
+        "  qualify --report           Compare Metal backends without a model (JSON)\n"
         "  diagnose MODEL --report    Compare kernel choices and check a synthetic ledger (JSON)\n"
         "  bench MODEL [options]      Measure a model's speed, check its output and print a report\n"
 #ifdef __APPLE__
@@ -1127,6 +1128,12 @@ int quench_cli_main(int argc, char **argv) {
     return serve_main(argc, argv);
   if (!strcmp(argv[1], "run"))
     return run_main(argc, argv);
+  if (!strcmp(argv[1], "qualify")) {
+    if (argc == 3 && !strcmp(argv[2], "--report"))
+      return quench_qualify();
+    fputs("usage: quench qualify --report\n", stderr);
+    return 2;
+  }
   if (!strcmp(argv[1], "diagnose")) {
     if (argc == 4 && !strcmp(argv[3], "--report") && argv[2][0] != '-')
       return quench_diagnose(argv[2]);
