@@ -104,5 +104,7 @@ int qt_load_tekken(qt_tokenizer *t, const char *path, char *error, size_t size);
 // tokenizer.json written from a tekken.json.
 int qt_load_tekken_hf(qt_tokenizer *t, const char *path, char *error, size_t size);
 size_t qt_piece_end_tekken(qt_text t, size_t i);
+// The end of [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+ at i, or 0.
+size_t qt_upper_then_lower(qt_text t, size_t i);
 
 #endif

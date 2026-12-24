@@ -556,23 +556,9 @@ static size_t match_contraction(qt_text t, size_t i) {
 static size_t try_hf_word(qt_text t, size_t p, int branch, int contractions) {
   const unsigned UP = QT_UPPER | QT_OTHER_L | QT_MARK;
   const unsigned LO = QT_LOWER | QT_OTHER_L | QT_MARK;
-  if (branch == 1) {
-    // UP* LO+
-    size_t e1 = qt_run(t, p, UP);
-    size_t e2 = qt_run(t, e1, LO);
-    if (e2 > e1)
-      return contractions ? match_contraction(t, e2) : e2;
-    // Check if the final char of [p, e1) belongs to LO (i.e. QT_OTHER_L | QT_MARK).
-    if (e1 > p) {
-      size_t prev = p, w;
-      for (size_t k = p; k < e1; k += w) {
-        prev = k;
-        qt_class_at(t, k, &w);
-      }
-      if (qt_class_at(t, prev, &w) & LO)
-        return contractions ? match_contraction(t, e1) : e1;
-    }
-    return 0;
+  if (branch == 1) { // UP* LO+
+    size_t e = qt_upper_then_lower(t, p);
+    return e && contractions ? match_contraction(t, e) : e;
   }
   // branch == 2: UP+ LO*
   size_t e1 = qt_run(t, p, UP);
