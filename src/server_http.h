@@ -18,13 +18,22 @@ enum {
   READ_S = 60,
   READ_BUSY_S = 5,
   READ_RATE = 16384,
+  STALL_S = 5,
+  STALL_TOTAL_S = 20,
 };
 
 typedef struct {
   int fd;
   int broken; // socket error or failed write
   int sse;    // the event-stream head is out: an error follows as an event
-  int probed; // a queued request already asked whether its client left
+  int probed; // client_left already wrote to see whether its client is there
+  int http11; // the client takes interim responses
+  int answered; // the final status line is out: no interim response may follow
+  // Set while the request holds the engine (hold_engine): the longest wait for
+  // a client that does not read, and what is left for all of them. 0: writes
+  // wait for the socket's own timeout.
+  double stall_s, stall_left;
+  int stalled; // broken because the client did not read
   int anthropic; // emit Anthropic error / SSE framing (/v1/messages)
   // The /v1/responses request that this connection answers, else NULL.
   const struct qr_request *responses;
@@ -56,6 +65,16 @@ typedef struct {
 
 int send_all(connection *c, const char *data, size_t len);
 int gone(connection *c);
+// Whether the client left, for a request that has written nothing yet. An end
+// of input is either a client that closed only its write side and still reads
+// (RFC 9112 section 9.6) or one that left; they look the same until the server
+// writes. Asks once: the first ignores an interim response (or a comment on an
+// open event stream), the second answers with a reset, which this call sees
+// after waiting for its round trip, or a later call without wait.
+int client_left(connection *c, int wait);
+// From here on a client that does not read is given up after STALL_S, or
+// STALL_TOTAL_S in all, because every other request waits for the engine.
+void hold_engine(connection *c);
 const char *status_text(int status);
 void respond(connection *c, int status, const char *type, const char *body,
              size_t len);

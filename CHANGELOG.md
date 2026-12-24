@@ -5,8 +5,13 @@ Changes in each release, newest first. The archives and their checksums are on t
 ## Unreleased
 
 - **Schemas that kept the server busy without end.** A short `pattern` that repeats nothing, such as `^(((){999999}){999999}){999999}$`, now compiles at once. One that still takes too many steps is refused, and so is a tool argument whose choices refer to themselves without end.
-- **Large pictures.** Image edits and `image_b64` for videos take at most 16,384 pixels a side and 40 megapixels, as chat does. A small file could declare a size that took gigabytes to decode.
+- **Large pictures.** Image edits and `image_b64` for videos take at most 16,384 pixels a side and 50 megapixels. Chat has the same limit, which was 40. A small file could declare a size that took gigabytes to decode.
 - **Tokens of mixed scripts.** On Inkling-2, Muse Glimmer and Nemotron-H, a letter without case before capitals, as in `漢AB`, now splits as in Hugging Face tokenizers.
+- **Abandoned requests stop.** A request that does not stream now ends soon after its client leaves. A client that stops reading its stream is dropped after 5 seconds, 20 in all, so that it no longer holds up everyone else.
+- **Anthropic clients.** `thinking.budget_tokens` works with every model that can think. `POST /v1/messages/count_tokens` counts a prompt. Usage no longer counts cached tokens twice, and streams report them. `x-api-key` works on every route. Provider tools other than web search, which is left out, get a clear error.
+- **Image edits and transcriptions** refuse the fields they can't follow, such as `mask` or `language: "de"`, where they used to ignore them. Edits take `seed`, and transcriptions `response_format: "text"`.
+- **A port in use** is reported before a model loads, with the way out.
+- **Video generation** no longer inherits the server's sockets.
 - **Paused replies on Qwen4.** With `--preempt`, a reply that resumed could damage another client's conversation kept by `--park-gib`, which then continued from wrong memory. It no longer does.
 - **The turn after a paused reply starts sooner.** The next message used to read the whole conversation again. It now continues from memory, except on NemoChonk ([details](docs/server.md#pausing-a-running-generation)).
 - **The prompt cache on disk keeps what you use.** After a restart, `--park-dir` deleted prompts by the date they were saved. It now goes by when they were last used.

@@ -12,6 +12,11 @@
 // Where the request's constraint refuses the next ID, the first later one of
 // the script that may stand there takes its place, then a stop ID or whatever
 // closes the reply.
+//
+// Three more settings stand in for a slow or warm engine: QUENCH_STUB_OPEN_MS
+// is how long opening takes, QUENCH_STUB_PREFILL_MS how long each of the 100
+// chunks of a prompt takes, and QUENCH_STUB_REUSED how many IDs of it count as
+// cached.
 #include "server_stub_engine.h"
 
 #include "../src/engine.h"
@@ -98,6 +103,15 @@ static uint32_t held(const qd_constraint *c, uint32_t wanted, const uint32_t *sc
   return id;
 }
 
+static long env_number(const char *name) {
+  const char *text = getenv(name);
+  return text ? strtol(text, NULL, 10) : 0;
+}
+
+static void rest_ms(long ms) {
+  nanosleep(&(struct timespec){.tv_sec = ms / 1000, .tv_nsec = ms % 1000 * 1000000L}, NULL);
+}
+
 static double now(void) {
   struct timespec t;
   clock_gettime(CLOCK_MONOTONIC, &t);
@@ -110,6 +124,10 @@ qd_engine *qd_engine_open(const char *directory, const char *metallib,
   fprintf(stderr, "stub: open %s park_bytes=%llu\n", directory,
           (unsigned long long)options->park_bytes);
   (void)metallib;
+  long open_ms = env_number("QUENCH_STUB_OPEN_MS");
+  if (open_ms)
+    fprintf(stderr, "stub: opening\n");
+  rest_ms(open_ms);
   qd_engine *e = calloc(1, sizeof *e);
   if (!e) {
     snprintf(error, error_size, "out of memory");
@@ -157,6 +175,16 @@ int qd_engine_stream(qd_engine *e, const qd_engine_request *q, qd_engine_result 
     ++g_requests;
   }
   uint32_t prompt_count = ts ? ts->prompt_count : q->count;
+  long chunk_ms = env_number("QUENCH_STUB_PREFILL_MS"), reused = env_number("QUENCH_STUB_REUSED");
+  r->reused = reused < (long)prompt_count ? (uint32_t)reused : prompt_count;
+  for (uint32_t i = 1; !ts && chunk_ms && i <= 100; ++i) {
+    rest_ms(chunk_ms);
+    if (q->prefill_progress && q->prefill_progress(q->context, i, 100)) {
+      fprintf(stderr, "stub: a %u-ID prompt cancelled at chunk %u\n", prompt_count, i);
+      max_tokens = 0;
+      break;
+    }
+  }
   int paused = 0;
   while (n < max_tokens && (!script || at < scripted_count || q->constraint)) {
     struct timespec pause = {.tv_sec = e->token_ms / 1000,

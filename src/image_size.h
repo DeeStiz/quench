@@ -5,7 +5,7 @@
 
 #include <stddef.h>
 
-enum { IMAGE_MAX_SIDE = 16384, IMAGE_MAX_PIXELS = 40000000 };
+enum { IMAGE_MAX_SIDE = 16384, IMAGE_MAX_PIXELS = 50000000 }; // a 48-megapixel photo fits
 
 static inline int image_size_ok(size_t width, size_t height) {
   return width && height && width <= IMAGE_MAX_SIDE && height <= IMAGE_MAX_SIDE &&

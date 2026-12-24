@@ -68,6 +68,7 @@ nemochonk-park-test
 provider-policy-test
 optimization-policy-test
 server-lanes-test
+server-media-http-test
 gemma4-chat-test
 speech-test
 voice-lane-test

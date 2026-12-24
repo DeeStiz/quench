@@ -278,6 +278,46 @@ static void test_system_messages(void) {
 #undef R
 #undef S
 
+// Which kinds of tool reach the model, and which fields are only logged.
+static void test_tool_types(void) {
+  static const struct {
+    const char *tools, *want; // names passed on; or !part of the error
+  } cases[] = {
+      {"{\"name\":\"a\"},{\"name\":\"b\",\"type\":\"custom\"},{\"name\":\"c\",\"type\":null}", " a b c"},
+      {"{\"type\":\"web_search_20250305\",\"name\":\"web_search\",\"max_uses\":8}", ""},
+      {"{\"type\":\"web_search_20250305\",\"name\":\"web_search\"},{\"name\":\"a\"}", " a"},
+      {"{\"name\":\"web_search\"}", " web_search"}, // the client's own
+      {"{\"name\":\"a\"},{\"type\":\"bash_20250124\",\"name\":\"bash\"}",
+       "!tools[1]: tools of type \"bash_20250124\" are not supported"},
+      {"{\"type\":7,\"name\":\"a\"}", "!tools[0]: tools of type"},
+  };
+  for (size_t i = 0; i < sizeof cases / sizeof *cases; ++i) {
+    char text[512], got[128] = "", err[256] = "";
+    snprintf(text, sizeof text,
+             "{\"max_tokens\":1,\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"tools\":[%s]}",
+             cases[i].tools);
+    json_t *in = json_loads(text, 0, NULL), *out = NULL, *tool;
+    assert(in);
+    int status = qa_to_openai_request(in, &out, err, sizeof err);
+    json_decref(in);
+    size_t k, len = 0;
+    json_array_foreach(json_object_get(out, "tools"), k, tool)
+      len += (size_t)snprintf(got + len, sizeof got - len, " %s",
+                              json_string_value(json_object_get(json_object_get(tool, "function"), "name")));
+    assert(*cases[i].want == '!' ? status && !out && strstr(err, cases[i].want + 1)
+                                 : !status && !strcmp(got, cases[i].want));
+    assert(json_array_size(json_object_get(out, "tools")) || !json_object_get(out, "tools"));
+    json_decref(out);
+  }
+
+  char names[64];
+  json_t *in = json_loads("{\"model\":\"m\",\"service_tier\":\"auto\",\"container\":null,"
+                          "\"a\\nb\":1,\"tools\":[]}", 0, NULL);
+  assert(qa_ignored_fields(in, names, sizeof names) == 2 && !strcmp(names, "service_tier, a?b"));
+  assert(qa_ignored_fields(in, names, 8) == 2 && !strcmp(names, "service"));
+  json_decref(in);
+}
+
 static void test_response_and_errors(void) {
   assert(!strcmp(qa_map_stop_reason("tool_calls", 0, 0), "tool_use"));
   assert(!strcmp(qa_map_stop_reason("stop", 1, 0), "tool_use"));
@@ -289,7 +329,7 @@ static void test_response_and_errors(void) {
                             "function", "function", "name", "lookup",
                             "arguments", "{\"k\":\"v\"}");
   json_t *resp = qa_build_response("msg_1", "qwen4", "think", 5, "ok", 2, calls,
-                                   "tool_use", NULL, 10, 4, 6);
+                                   "tool_use", NULL, 10, 4, 6);  // 6 of 10 were cached
   json_decref(calls);
   assert(!strcmp(json_string_value(json_object_get(resp, "type")), "message"));
   assert(!strcmp(json_string_value(json_object_get(resp, "stop_reason")), "tool_use"));
@@ -301,7 +341,7 @@ static void test_response_and_errors(void) {
   assert(!strcmp(json_string_value(json_object_get(tu, "type")), "tool_use"));
   assert(!strcmp(json_string_value(json_object_get(json_object_get(tu, "input"), "k")), "v"));
   json_t *u = json_object_get(resp, "usage");
-  assert(json_integer_value(json_object_get(u, "input_tokens")) == 10);
+  assert(json_integer_value(json_object_get(u, "input_tokens")) == 4);
   assert(json_integer_value(json_object_get(u, "output_tokens")) == 4);
   assert(json_integer_value(json_object_get(u, "cache_read_input_tokens")) == 6);
   json_decref(resp);
@@ -322,15 +362,16 @@ static void test_streaming(void) {
   sink s = {0};
   qa_stream st;
   qa_stream_init(&st, sink_emit, &s);
-  assert(qa_stream_start(&st, "msg_42", "qwen4", 12, 4) == 0);
+  assert(qa_stream_start(&st, "msg_42", "qwen4", 12) == 0);
   assert(qa_stream_push_thinking(&st, "hm", 2) == 0);
   assert(qa_stream_push_text(&st, "Hel", 3) == 0);
   assert(qa_stream_push_text(&st, "lo", 2) == 0);
   assert(qa_stream_push_tool_use(&st, "call_9", "lookup", "{\"a\":1}") == 0);
-  assert(qa_stream_finish(&st, "tool_use", NULL, 9) == 0);
+  assert(qa_stream_finish(&st, "tool_use", NULL, 12, 9, 4) == 0);
 
   assert(strstr(s.data, "event: message_start\n"));
-  assert(strstr(s.data, "\"cache_read_input_tokens\":4"));
+  assert(strstr(s.data, "\"usage\":{\"input_tokens\":12,\"cache_read_input_tokens\":0,\"output_tokens\":0}"));
+  assert(strstr(s.data, "\"usage\":{\"input_tokens\":8,\"cache_read_input_tokens\":4,\"output_tokens\":9}"));
   assert(strstr(s.data, "\"thinking_delta\""));
   assert(strstr(s.data, "\"text_delta\""));
   assert(strstr(s.data, "\"input_json_delta\""));
@@ -342,7 +383,7 @@ static void test_streaming(void) {
   // Broken sink fails cleanly without crashing.
   sink broken = {.fail_after = 1};
   qa_stream_init(&st, sink_emit, &broken);
-  assert(qa_stream_start(&st, "msg_1", "qwen4", 1, 0) == 0);
+  assert(qa_stream_start(&st, "msg_1", "qwen4", 1) == 0);
   assert(qa_stream_push_text(&st, "x", 1) == -1);
   assert(st.failed == 1);
 }
@@ -350,6 +391,7 @@ static void test_streaming(void) {
 int main(void) {
   test_request_translation();
   test_system_messages();
+  test_tool_types();
   test_response_and_errors();
   test_streaming();
   puts("api_anthropic_test: ok");

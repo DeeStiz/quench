@@ -16,7 +16,7 @@ Runs in seconds on Linux or macOS without a GPU, server, or model weights:
 
 ## Local CPU Checks Using Installed Headers/Tokenizers (`mk/cpu-goals`)
 Run locally on the Mac alongside a live `quench-server` (never open the Metal stage device):
-- `make mac-cpu-test` runs every check of the HTTP server that needs no model: `server-queue-http-test`, `server-security-http-test`, `server-catalog-test`, `server-memory-http-test`, `reply-form-http-test`, `responses-http-test`, `anthropic-http-test`, `server-embedding-test` and `server-lanes-test`. Run it after changing the server.
+- `make mac-cpu-test` runs every check of the HTTP server that needs no model: `server-queue-http-test`, `server-security-http-test`, `server-catalog-test`, `server-memory-http-test`, `reply-form-http-test`, `responses-http-test`, `anthropic-http-test`, `server-embedding-test`, `server-lanes-test` and `server-media-http-test`. Run it after changing the server.
 - `*-chat-test`, `*-tokenizer-test`, `engine-abi-test`, and `mistral5-server-test`, which needs mistral-common.
 - With Node.js: `make cloud-setup-test` (`cloud_setup_test.cjs`, the cloud review gate) and `make opencode-glimmer-test` (`opencode_glimmer_test.mjs`, the context hook for OpenCode).
 - Run directly: `sh tests/gpu_guard_test.sh` (the guard of the exclusive window, with simulated processes), `python3.15 tests/opencode_images_test.py` (model discovery in OpenCode) and `inkling2_cpu_test.py` (Inkling-2's checkpoint, tokenizer and chat).

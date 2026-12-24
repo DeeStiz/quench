@@ -426,6 +426,7 @@ src/server_catalog.h
 src/server_embed.h
 src/server_lanes.h
 src/server_media.h
+src/image_size.h
 src/decision.h
 src/embed.h
 src/image_engine.h

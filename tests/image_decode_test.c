@@ -53,8 +53,8 @@ static CFDataRef gray_png(size_t w, size_t h) {
 
 // What a file declares decides how much memory decoding takes.
 static void check_limits(void) {
-  assert(image_size_ok(16384, 1) && image_size_ok(8000, 5000));
-  assert(!image_size_ok(16385, 1) && !image_size_ok(1, 16385) && !image_size_ok(8000, 5001));
+  assert(image_size_ok(16384, 1) && image_size_ok(8064, 6048));
+  assert(!image_size_ok(16385, 1) && !image_size_ok(1, 16385) && !image_size_ok(10000, 5001));
   assert(!image_size_ok(0, 9) && !image_size_ok(9, 0));
   for (size_t side = 16384; side <= 16385; ++side) {
     CFDataRef png = gray_png(side, 16);

@@ -391,6 +391,108 @@ def client_leaves(server):
           and log.count(f"stub: a {overhead + 60}-ID prompt starts") == 1, log)
 
 
+def abandoned(server):
+    """A running request whose client left stops, whatever kind of reply it
+    asked for; one that only closed its write side gets its reply."""
+    for name, path, body in (
+            ("chat", "/v1/chat/completions", chat("q", 6000)),
+            ("messages", "/v1/messages", chat("q", 6000)),
+            ("responses", "/v1/responses", {"model": "stub", "input": "q", "max_output_tokens": 6000})):
+        before = server.queue()["served"]
+        sock = server.send(body, agent="leaver", path=path)
+        server.until("the request to run", lambda q: q["running"] and q["served"] == before + 1)
+        time.sleep(0.1)
+        sock.close()
+        server.until(f"the abandoned {name} request to stop", lambda q: not q["running"], seconds=5)
+        check(f"an abandoned {name} request stops", True)
+    check("the log says why", server.log().count("(client left)") >= 3, server.log()[-2000:])
+    raw = read_all(server.send(chat("q", 30), agent="half", half_close=True))
+    parts = raw.split(b"HTTP/1.1 ")
+    check("a half-closed client gets one interim response, then its reply",
+          len(parts) == 3 and parts[1] == b"100 Continue\r\n\r\n" and parts[2].startswith(b"200 OK")
+          and json.loads(parts[2].partition(b"\r\n\r\n")[2])["choices"][0]["message"]["content"]
+          == alphabet(30), raw)
+    data = json.dumps(chat("q", 30)).encode()
+    with socket.create_connection(("127.0.0.1", server.port), timeout=30) as old:
+        old.sendall(b"POST /v1/chat/completions HTTP/1.0\r\nContent-Length: %d\r\n\r\n" % len(data) + data)
+        old.shutdown(socket.SHUT_WR)
+        raw = read_all(old)
+    check("an HTTP/1.0 client gets no interim response", raw.startswith(b"HTTP/1.1 200 OK")
+          and raw.count(b"HTTP/1.1") == 1 and alphabet(30).encode() in raw, raw)
+
+
+def abandoned_prompt(binary, model):
+    os.environ["QUENCH_STUB_PREFILL_MS"] = "50"
+    try:
+        with Server(binary, model) as server:
+            sock = server.send(chat("q", 5), agent="leaver")
+            server.until("the prompt to run", lambda q: q["running"])
+            time.sleep(0.2)
+            sock.close()
+            server.until("the abandoned prompt to stop", lambda q: not q["running"], seconds=3)
+            check("an abandoned prompt stops between chunks", "prompt cancelled at chunk" in server.log(),
+                  server.log())
+    finally:
+        del os.environ["QUENCH_STUB_PREFILL_MS"]
+
+
+def slow_reader(binary, model):
+    """A client that stops reading its stream holds the engine for seconds only."""
+    with Server(binary, model, token_ms=0) as server:
+        data = json.dumps(chat("q", 8000, stream=True)).encode()
+        with socket.socket() as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            sock.connect(("127.0.0.1", server.port))
+            sock.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: %d\r\n\r\n"
+                         % len(data) + data)
+            server.until("the stream to run", lambda q: q["served"] == 1)
+            time.sleep(0.5)
+            check("the stream waits for its reader", server.queue()["running"], server.log())
+            status, _, _, seconds = server.post("/v1/chat/completions", chat("x", 2), "tool-b")
+            check("the next client is served within seconds", status == 200 and seconds < 12, (status, seconds))
+            check("the log says why", "(client stopped reading)" in server.log(), server.log())
+
+
+def port_in_use(binary, model):
+    """The port is settled before a model opens, and serves only afterwards."""
+    with Server(binary, model) as server:
+        run = subprocess.run([binary, str(model), "--port", str(server.port), "--keep-warm", "0"],
+                             capture_output=True, text=True, timeout=60)
+        check("a second server stops before it opens a model", run.returncode == 1
+              and f"port {server.port} " in run.stderr and "--port" in run.stderr
+              and "stub: open" not in run.stderr, (run.returncode, run.stderr))
+        check("the first one still answers", server.get("/health")[0] == 200)
+    run = subprocess.run([binary, str(model), "--host", "nowhere"], capture_output=True, text=True, timeout=60)
+    check("a host that is no address", run.returncode == 1 and "--host" in run.stderr
+          and "stub: open" not in run.stderr, run.stderr)
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    proc = subprocess.Popen([binary, str(model), "--port", str(port), "--keep-warm", "0"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                            env=dict(os.environ, QUENCH_STUB_OPEN_MS="1500"))
+    try:
+        for line in proc.stderr:
+            if "stub: opening" in line:
+                break
+        refused = False
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=5).close()
+        except ConnectionRefusedError:
+            refused = True
+        check("a client is refused while the model opens", refused)
+        for line in proc.stderr:
+            if "serving " in line:
+                break
+        with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
+            sock.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            check("and served afterwards", read_all(sock).startswith(b"HTTP/1.1 200 OK"))
+    finally:
+        proc.kill()
+        proc.wait()
+        proc.stderr.close()
+
+
 def depth_limit(binary, model):
     with Server(binary, model, "--queue-depth", "2") as server:
         holder = server.hold()
@@ -583,6 +685,10 @@ def main():
             fair_order(server)
             model_load_queues(server)
             client_leaves(server)
+            abandoned(server)
+        abandoned_prompt(binary, model)
+        slow_reader(binary, model)
+        port_in_use(binary, model)
         depth_limit(binary, model)
         wait_limit(binary, model)
         keep_alive(binary, model)

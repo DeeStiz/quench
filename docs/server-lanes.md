@@ -50,7 +50,7 @@ image bytes in a user message.
 
 Replace `BASE64_BYTES` with the file's base64 data. Inline static JPEG and
 PNG are accepted. File paths and remote URLs are rejected. Send at most four
-images, each up to 16 MiB decoded file size, 40 megapixels, 16,384 pixels per
+images, each up to 16 MiB decoded file size, 50 megapixels, 16,384 pixels per
 side and 64:1 aspect ratio. ImageIO applies orientation and converts to sRGB.
 The server resizes to a 32-pixel grid with up to 512 merged patches per image (256 for Dust).
 Crop small text when necessary. Prompt usage includes those patches.
@@ -95,7 +95,7 @@ connectors share preprocessing, the encoder and merged patch positions.
 - **Reasoning loop guard.** A reasoning that keeps restating the same lines is closed with `</think>`, and the model goes on to its answer; the log notes "reasoning loop closed".
   - **Rule:** of the last 40 sentences of two or more words, 36 repeat an earlier one.
   - **Calibration:** in 810 stored opencode reasonings it matched exactly the six that had looped (four had run to the 8,192-token limit) and none of the others.
-- **One generation at a time.** Ready requests wait for the engine in the [request queue](server.md#request-queue), which takes turns between clients and drops a waiting request whose client has left. During generation Quench checks for connection errors between verification blocks and stops on a failed write. A client can [close its write side](https://www.rfc-editor.org/rfc/rfc9112.html#section-9.6) after a complete request and still read the reply. A graceful disconnect can look the same until the server writes, so an abandoned nonstreaming request can run to completion. The write timeout is 30 seconds.
+- **One generation at a time.** Ready requests wait for the engine in the [request queue](server.md#request-queue), which takes turns between clients and drops a waiting request whose client has left. A running request also stops when its client [leaves or stops reading](server.md#request-queue). An abandoned HTTP/1.0 request that does not stream is the exception: its client cannot be asked, so it runs to completion unless the connection reports an error.
 - **Context.** The default is 65,536 positions, or 131,072 for [eligible Qwen4 NVFP4 models](tuning.md#context-capacity). Use `--capacity 65664` for a full 65,536-token prompt with 128 output positions. For a 131,072-ID prompt plus 128 output positions use `--capacity 131200`. A prompt at or above capacity gets HTTP 400 with code `context_length_exceeded`. Otherwise the [HTTP budget](archive/engine-audit.md#request-handling-and-model-lifetime) caps the reply at the remaining positions and counts the final generated ID. For example, a 131,071-ID prompt on the 131,072-position server allows one output ID. If both limits are present, `max_completion_tokens` takes precedence.
 - **Decoding.** Qwen4 checkpoints with an MTP head default to depth-2 MTP, batched verification, the 32,768-ID draft vocabulary and copied drafts. The [mlx-lm text export](qwen4.md#mlx-lm-text-exports) has no MTP head and defaults to plain decoding. With `--dflash`, it proposes up to seven tokens and varies the number verified together. An end token (`<|im_end|>` or `<|endoftext|>`) is never accepted as a draft, so it is always the last ID and never fed to the trunk.
 - **No match.** Qwen4 starts from an [empty prefix](native-engine.md#empty-prefix-resets) without clearing the full cache.

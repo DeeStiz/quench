@@ -275,6 +275,96 @@ static void events(void) {
   }
 }
 
+// Reads a socket buffer's worth now and then.
+static void *sip(void *context) {
+  int fd = *(int *)context;
+  static char data[1 << 20];
+  for (int i = 0; i < 100; ++i) {
+    rest(0.2);
+    if (recv(fd, data, sizeof data, 0) <= 0)
+      break;
+  }
+  return NULL;
+}
+
+// ---- Clients that leave or stop reading ----------------------------------------
+
+static void leaving(void) {
+  connection c;
+  char block[65536];
+  // Still there and waiting: nothing is written.
+  int client = connected(&c, 5);
+  c.http11 = 1;
+  CHECK(!client_left(&c, 1) && !c.probed && !stirs(client, 20));
+  // Closed its write side: one interim response, then the reply.
+  shutdown(client, SHUT_WR);
+  CHECK(stirs(c.fd, 5000));
+  CHECK(!client_left(&c, 1) && c.probed && !client_left(&c, 0) && !client_left(&c, 1));
+  respond(&c, 200, "text/plain", "hi", 2);
+  close(c.fd);
+  const char *text = all_of(client);
+  CHECK(!strncmp(text, "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n", 42) && strstr(text, "\r\n\r\nhi"));
+  close(client);
+  // Gone: seen at once with a wait, else by a later call.
+  for (int wait = 0; wait < 2; ++wait) {
+    client = connected(&c, 5);
+    c.http11 = 1;
+    close(client);
+    CHECK(stirs(c.fd, 5000));
+    int left = client_left(&c, wait);
+    for (int i = 0; !left && i < 100; ++i) {
+      rest(0.01);
+      left = client_left(&c, wait);
+    }
+    CHECK(left && c.broken);
+    close(c.fd);
+  }
+  // No interim response for HTTP/1.0, nor once the status line is out.
+  for (int answered = 0; answered < 2; ++answered) {
+    client = connected(&c, 5);
+    c.http11 = answered;
+    if (answered)
+      respond(&c, 200, "text/plain", "hi", 2);
+    shutdown(client, SHUT_WR);
+    CHECK(stirs(c.fd, 5000));
+    CHECK(!client_left(&c, 1) && !c.probed);
+    close(c.fd);
+    CHECK(!strstr(all_of(client), "100 Continue"));
+    close(client);
+  }
+
+  // A client that never reads, whether or not it closed its write side.
+  memset(block, 'x', sizeof block);
+  for (int half = 0; half < 2; ++half) {
+    client = connected(&c, 5);
+    if (half)
+      shutdown(client, SHUT_WR);
+    hold_engine(&c);
+    CHECK(c.stall_s > 0 && c.stall_left >= c.stall_s);
+    c.stall_s = 0.3;
+    c.stall_left = 10;
+    double start = now();
+    for (int i = 0; i < 1000 && !send_all(&c, block, sizeof block); ++i)
+      ;
+    CHECK(c.broken && c.stalled && now() - start >= 0.3 && now() - start < 3);
+    close(client), close(c.fd);
+  }
+  // One that reads a little before each limit runs out of the total.
+  client = connected(&c, 5);
+  hold_engine(&c);
+  c.stall_s = 0.5;
+  c.stall_left = 1;
+  pthread_t thread;
+  CHECK(!pthread_create(&thread, NULL, sip, &client));
+  double start = now();
+  for (int i = 0; i < 1000 && !send_all(&c, block, sizeof block); ++i)
+    ;
+  CHECK(c.broken && c.stalled && now() - start < 8);
+  shutdown(c.fd, SHUT_RDWR);
+  pthread_join(thread, NULL);
+  close(client), close(c.fd);
+}
+
 // ---- Threads ----------------------------------------------------------------
 
 typedef struct {
@@ -398,6 +488,7 @@ int main(void) {
   slow_clients();
   answers();
   events();
+  leaving();
   threads();
   puts("server http: requests, answers, events and threads passed");
   return 0;

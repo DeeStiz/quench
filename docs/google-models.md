@@ -97,7 +97,7 @@ Check for `image_input`, `audio_input` and `video_input` under `quench.capabilit
 
 | Part | Processing |
 | --- | --- |
-| `{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,..."}}` | Single JPEG or PNG (`image/png`), up to 40 megapixels. Up to 280 RGB patches of 48 × 48 pixels. |
+| `{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,..."}}` | Single JPEG or PNG (`image/png`), up to 50 megapixels. Up to 280 RGB patches of 48 × 48 pixels. |
 | `{"type":"input_audio","input_audio":{"format":"wav","data":"..."}}` | Complete PCM16 WAV, mono or stereo, 8–96 kHz, up to 30 seconds. Quench mixes to mono, resamples to 16 kHz and pads the last 40 ms frame with zeros. |
 | `{"type":"video_url","video_url":{"url":"data:video/mp4;base64,..."}}` | Self-contained MP4 readable by AVFoundation, up to 120 seconds, 4,096 pixels per side and 9 megapixels. Up to 70 patches per frame. |
 

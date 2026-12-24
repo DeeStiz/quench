@@ -4,7 +4,8 @@
 # quench-server over its scripted engine (mk/server_queue.mk), and its lanes.
 .PHONY: mac-cpu-test
 mac-cpu-test: server-queue-http-test server-security-http-test server-catalog-test server-memory-http-test \
-  reply-form-http-test responses-http-test anthropic-http-test server-embedding-test server-lanes-test
+  reply-form-http-test responses-http-test anthropic-http-test server-embedding-test server-lanes-test \
+  server-media-http-test
 
 .PHONY: cloud-setup-test opencode-glimmer-test
 cloud-setup-test:

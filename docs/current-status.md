@@ -67,6 +67,8 @@ This is the only list of open work. When an item ships or is dropped, delete it 
 - **Ignored request fields.** `/v1/chat/completions` still ignores some fields it doesn't support without saying so. List them, then follow each one or refuse it by name.
 - **Gemma 4 tool schemas.** A tool with a property that has no string `type` gets a 400, which some clients' tools run into.
 - **Two stale tests.** `make mistral5-chat-test` has 15 mismatches with its reference, and `tests/dust_server_test.py` expects a capability list without `repetition_penalty`. Find out for each whether the test or the server is wrong.
+- **Abandoned pictures and videos.** One that has started runs to the end after its client left. Stop it between steps, and clean up what `quench-media` and ffmpeg leave behind.
+- **Failed tools on `/v1/messages`.** Show the model a `tool_result`'s `is_error`, in each family's own form.
 - **Images in tool results.** `/v1/messages` refuses a `tool_result` that holds an image, which an agent sends after reading a picture.
 - **Large schemas.** Compiling one takes time that grows with the square of its size, before the request queue: 0.8 s for 80,000 schemas in one `anyOf`, and 16 s for a 640 KB `oneOf` whose 300 objects are told apart by 300 `enum` values each ([measured](experiments.md#december-23-2026-damaged-input-for-the-parsers)). Find known schemas with a hash table (`compile` in `src/json_grammar.c`), and compare sorted values.
 - **Server privacy.** Keep a video request's prompt out of the process list and its pictures out of `/tmp` ([what the server exposes](../SECURITY.md#what-the-server-exposes)).

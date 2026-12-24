@@ -3,6 +3,7 @@
 import base64
 import json
 import struct
+import socket
 import subprocess
 import sys
 import tempfile
@@ -24,8 +25,12 @@ def main(binary, library, bad_abi_library=None):
         path = "/v1/embeddings"
         body = dict(model="vectors", input="apple")
 
+        with socket.socket() as probe:  # the default port may be in use
+            probe.bind(("127.0.0.1", 0))
+            port = str(probe.getsockname()[1])
+
         def reject(flags, phrase):
-            p = subprocess.run([binary, str(model), "--model-name", "stub", *flags],
+            p = subprocess.run([binary, str(model), "--port", port, "--model-name", "stub", *flags],
                                capture_output=True, text=True, timeout=20)
             assert p.returncode > 0 and phrase in p.stderr, p.stderr
 

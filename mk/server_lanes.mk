@@ -12,3 +12,13 @@ build/server_lanes_test: $(OBJ)/tests/server_lanes_test.o $(OBJ)/src/server_lane
 .PHONY: server-lanes-test
 server-lanes-test: build/server_lanes_test
 	./build/server_lanes_test
+
+# Image edits and transcriptions through the real HTTP path, over lanes that
+# need no model (tests/stub_lane.c).
+build/stub_image_lane.dylib: STUB_LANE = -DSTUB_IMAGE
+build/stub_image_lane.dylib build/stub_voice_lane.dylib: tests/stub_lane.c src/image_engine.h src/voice_engine.h src/lane_abi.h Makefile | build
+	$(CC) $(STRICT) $(LDFLAGS) $(STUB_LANE) -shared -fPIC $< -o $@
+
+.PHONY: server-media-http-test
+server-media-http-test: build/quench-server-stub build/stub_image_lane.dylib build/stub_voice_lane.dylib
+	$(PYTHON) tests/server_media_http_test.py $^

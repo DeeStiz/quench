@@ -1,4 +1,5 @@
 // Image, speech, transcription and video HTTP handlers for quench-server.
+#include "image_size.h"
 #include "server_internal.h"
 
 #include <math.h>
@@ -134,13 +135,19 @@ void images_generations(server *s, connection *c, const request *r) {
   int overlapped = ql_acquire(&s->lanes, QL_LANE_IMAGE, req_est);
   qi_result qres = {0};
   char error[512] = {0};
-  int rc = s->image_api.generate_png(eng, &qreq, &qres, error, sizeof error);
+  // The wait for the lane can be long. A picture nobody waits for isn't started.
+  int left = client_left(c, 1);
+  int rc = left ? -1 : s->image_api.generate_png(eng, &qreq, &qres, error, sizeof error);
   progress_finish(r->request_id);
   int still_loaded = s->image_api.is_loaded(eng);
   ql_release(&s->lanes, QL_LANE_IMAGE, still_loaded ? base_est : 0, still_loaded);
   heavy_end(s);
   json_decref(body);
 
+  if (left) {
+    say("dropped an image request: the client left");
+    return;
+  }
   if (rc) {
     say("image request failed: %s", error);
     respond_error(c, 500, "server_error", NULL,
@@ -194,9 +201,18 @@ void images_edits(server *s, connection *c, const request *r) {
   if (qm_multipart_extract_image_edit(r->content_type,
                                       (const uint8_t *)r->body, r->body_len,
                                       parts) != 0) {
-    free(parts);
     respond_error(c, 400, "invalid_request_error", NULL,
-                  "multipart body must include image and prompt fields");
+                  parts->error ? parts->error
+                               : "multipart body must include image and prompt fields");
+    free(parts);
+    return;
+  }
+  if (qm_image_too_large(parts->image_data, parts->image_len)) {
+    char error[96];
+    snprintf(error, sizeof error, "image must be at most %d pixels a side and %d megapixels",
+             IMAGE_MAX_SIDE, IMAGE_MAX_PIXELS / 1000000);
+    free(parts);
+    respond_error(c, 400, "invalid_request_error", NULL, error);
     return;
   }
   uint32_t slot = 0;
@@ -231,6 +247,8 @@ void images_edits(server *s, connection *c, const request *r) {
       .prompt = parts->prompt,
       .width = w,
       .height = h,
+      .seed = parts->seed,
+      .has_seed = parts->has_seed,
       .ref_image_data = parts->image_data,
       .ref_image_len = parts->image_len,
       .progress_cb = valid_progress_id(r->request_id) ? progress_cb : NULL,
@@ -244,13 +262,19 @@ void images_edits(server *s, connection *c, const request *r) {
   int overlapped = ql_acquire(&s->lanes, QL_LANE_IMAGE, req_est);
   qi_result qres = {0};
   char error[512] = {0};
-  int rc = s->image_api.generate_png(eng, &qreq, &qres, error, sizeof error);
+  // The wait for the lane can be long. A picture nobody waits for isn't started.
+  int left = client_left(c, 1);
+  int rc = left ? -1 : s->image_api.generate_png(eng, &qreq, &qres, error, sizeof error);
   progress_finish(r->request_id);
   int still_loaded = s->image_api.is_loaded(eng);
   ql_release(&s->lanes, QL_LANE_IMAGE, still_loaded ? base_est : 0, still_loaded);
   heavy_end(s);
   free(parts);
 
+  if (left) {
+    say("dropped an image edit: the client left");
+    return;
+  }
   if (rc) {
     say("image edit failed: %s", error);
     respond_error(c, 500, "server_error", NULL,
@@ -337,6 +361,7 @@ static int speech_stream_cb(const int16_t *pcm, size_t samples, uint32_t rate,
     return 0;
   if (!st->headers_sent) {
     char head[1024];
+    st->c->answered = 1;
     int n = snprintf(
         head, sizeof head,
         "HTTP/1.1 200 OK\r\n"
@@ -554,6 +579,38 @@ void audio_speech(server *s, connection *c, const request *r) {
   s->voice_api.tts_result_free(&tres);
 }
 
+typedef struct {
+  int text; // response_format "text"
+  char error[256];
+} transcript_form;
+
+// Reads or refuses a field of a transcription request. The recognizer takes no
+// prompt and is told that the speech is English (src/qwen_asr.c).
+static void transcript_field(void *ctx, const char *name, const uint8_t *data, size_t len) {
+  transcript_form *f = ctx;
+  char value[64];
+  snprintf(value, sizeof value, "%.*s", (int)(len < sizeof value ? len : sizeof value - 1),
+           (const char *)data);
+  if (!len || f->error[0])
+    return;
+  if (!strcmp(name, "response_format")) {
+    f->text = !strcmp(value, "text");
+    if (!f->text && strcmp(value, "json"))
+      snprintf(f->error, sizeof f->error, "response_format must be \"json\" or \"text\"");
+  } else if (!strcmp(name, "language")) {
+    if (strcasecmp(value, "en") && strcasecmp(value, "eng") && strcasecmp(value, "english") &&
+        strncasecmp(value, "en-", 3) && strncasecmp(value, "en_", 3))
+      snprintf(f->error, sizeof f->error, "language must be \"en\": only English is recognized");
+  } else if (!strcmp(name, "stream")) {
+    if (strcasecmp(value, "false") && strcmp(value, "0"))
+      snprintf(f->error, sizeof f->error, "stream is not supported for transcriptions");
+  } else if (!strcmp(name, "prompt") || !strcmp(name, "include") || !strcmp(name, "include[]") ||
+             !strcmp(name, "timestamp_granularities") ||
+             !strcmp(name, "timestamp_granularities[]")) {
+    snprintf(f->error, sizeof f->error, "%s is not supported for transcriptions", name);
+  }
+}
+
 void audio_transcriptions(server *s, connection *c, const request *r) {
   if (!s->cfg->asr_model_count || !s->voice_api.asr_transcribe_wav) {
     respond_error(c, 404, "invalid_request_error", "no_asr_model",
@@ -564,11 +621,12 @@ void audio_transcriptions(server *s, connection *c, const request *r) {
   size_t wav_len = 0;
   uint8_t *owned_wav = NULL;
   char req_model[256] = {0};
+  transcript_form form = {0};
 
   const char *ct = r->content_type ? r->content_type : "";
   if (strncasecmp(ct, "multipart/form-data", 19) == 0) {
     if (qm_multipart_extract(ct, (const uint8_t *)r->body, r->body_len, &wav,
-                             &wav_len, req_model, sizeof req_model)) {
+                             &wav_len, req_model, sizeof req_model, transcript_field, &form)) {
       respond_error(c, 400, "invalid_request_error", NULL,
                     "multipart/form-data request requires a non-empty \"file\" WAV part");
       return;
@@ -589,6 +647,15 @@ void audio_transcriptions(server *s, connection *c, const request *r) {
     const char *m = json_string_value(json_object_get(body, "model"));
     if (m)
       snprintf(req_model, sizeof req_model, "%s", m);
+    const char *name;
+    json_t *v;
+    json_object_foreach(body, name, v) {
+      const char *value = json_is_string(v)     ? json_string_value(v)
+                          : json_is_boolean(v)  ? (json_is_true(v) ? "true" : "false")
+                          : json_array_size(v)  ? "[]"
+                                                : "";
+      transcript_field(&form, name, (const uint8_t *)value, strlen(value));
+    }
     const char *b64 = json_string_value(json_object_get(body, "audio_b64"));
     if (!b64 || !*b64 ||
         qm_base64_decode(b64, strlen(b64), &owned_wav, &wav_len) || !wav_len) {
@@ -602,6 +669,11 @@ void audio_transcriptions(server *s, connection *c, const request *r) {
     wav = owned_wav;
   }
 
+  if (form.error[0]) {
+    free(owned_wav);
+    respond_error(c, 400, "invalid_request_error", NULL, form.error);
+    return;
+  }
   uint32_t slot = 0;
   if (req_model[0]) {
     int idx = find_media_slot(s->cfg->asr_models, s->cfg->asr_model_count, req_model);
@@ -628,11 +700,13 @@ void audio_transcriptions(server *s, connection *c, const request *r) {
                   error[0] ? error : "transcription failed");
     return;
   }
-  json_t *resp = json_pack(
-      "{s:s,s:s,s:{s:f,s:f}}", "text", ares.text, "model",
-      s->cfg->asr_models[slot].name, "quench", "audio_s", ares.audio_s,
-      "total_s", ares.total_s);
-  respond_json(c, 200, resp);
+  if (form.text)
+    respond(c, 200, "text/plain; charset=utf-8", ares.text, strlen(ares.text));
+  else
+    respond_json(c, 200,
+                 json_pack("{s:s,s:s,s:{s:f,s:f}}", "text", ares.text, "model",
+                           s->cfg->asr_models[slot].name, "quench", "audio_s", ares.audio_s,
+                           "total_s", ares.total_s));
   say("asr %s %.2fs audio in %.2fs (cpu): \"%s\"",
       s->cfg->asr_models[slot].name, ares.audio_s, ares.total_s, ares.text);
   s->voice_api.asr_result_free(&ares);
@@ -1008,7 +1082,8 @@ void videos_generations(server *s, connection *c, const request *r) {
   heavy_begin(s);
   ql_acquire(&s->lanes, QL_LANE_VIDEO, vid_est);
   qm_video_result vres = {0};
-  int rc = qm_video_generate(&vreq, &vres, error, sizeof error);
+  int left = client_left(c, 1);
+  int rc = left ? -1 : qm_video_generate(&vreq, &vres, error, sizeof error);
   if (tmp_i2v[0])
     unlink(tmp_i2v);
   progress_finish(r->request_id);
@@ -1016,6 +1091,11 @@ void videos_generations(server *s, connection *c, const request *r) {
   heavy_end(s);
   json_decref(body);
 
+  if (left) {
+    free(first_frame_b64);
+    say("dropped a video request: the client left");
+    return;
+  }
   if (rc) {
     free(first_frame_b64);
     say("video request failed: %s", error);
