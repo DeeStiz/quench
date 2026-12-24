@@ -175,7 +175,7 @@ void qd_hardware_support(const qd_hardware *h, qd_gpu_support *out) {
   }
   out->status = QD_GPU_UNVERIFIED;
   if (family == 7)
-    say(out, "%s: unverified: on an M1 Max with macOS 27, 0.3.4 gave the right output at every "
+    say(out, "%s: unverified: on an M1 Max with macOS 27, 0.3.5 gave the right output at every "
              "prompt chunk tested. Other M1 chips are untested. Please "
              "report yours (https://github.com/DeeStiz/quench/issues/51)", label);
   else if (family < QD_VERIFIED_APPLE_FAMILY)

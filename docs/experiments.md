@@ -202,7 +202,7 @@ The [32-core M1 Max](https://github.com/DeeStiz/quench/issues/51#issuecomment-80
 
 ### 8x8 blocks for Qwen4's prompt attention
 
-**Kept: Qwen4's prompt attention multiplies 8×8 blocks directly in the matrix library** (`src/attention_blocks.h`), for dense and selected keys, the 5–8 row split and the NVFP4 cache. It has not run on an M1 to M4. The native and scalar libraries are byte for byte the same as before.
+**Kept: Qwen4's prompt attention multiplies 8×8 blocks directly in the matrix library** (`src/attention_blocks.h`), for dense and selected keys, the 5–8 row split and the NVFP4 cache. [An M1 Max](#qwen4s-new-attention-on-an-m1-max) reads 2,048 tokens 1.8 times as fast with it. The native and scalar libraries are byte for byte the same as before.
 
 Attention still imitated the M5's tile after the projections stopped. Apple's offline compiler gave `attention_dense_staged` 217,636 bytes of M1 Max code, all 128 registers and 2,928 bytes of spill per thread. Three designs, with the same compiler and target:
 
@@ -239,6 +239,31 @@ Whole prompts on the same Mac, all groups forced to matrix kernels, `Swift-Qwen4
 
 - The 24 reply tokens matched native from 512 tokens. At 128 they differ between kernels, native included, as [before](#8x8-blocks-in-the-matrix-kernels).
 - In a profiled 2,048-token prompt `attention_dense_staged` fell from 342 to 38 ms. The largest items are now `affine_staged_q4_glu_dual32` with 230 ms, `affine_staged_q4` with 100 and `projection_128x64` with 100.
+
+#### Qwen4's new attention on an M1 Max
+
+The [32-core M1 Max](https://github.com/DeeStiz/quench/issues/51#issuecomment-8046982225) ran the released 0.3.5 (`04e4a39129e6`) on macOS 27.3.1 with the same `Qwen4-35B-A3B-oQ4e-mtp` as before, no draft, thermal state nominal and no swap. Seconds to the first token, medians of three rounds except one for chunk 9:
+
+| Prompt | Chunk | 0.3.3 | 0.3.4 | 0.3.5 |
+| --- | --- | --- | --- | --- |
+| 512 | 4 | | 9.30 | 9.32 |
+| 512 | 5 | | 14.35 | 12.29 |
+| 512 | 9 | timed out | 7.30 | 7.26 |
+| 512 | 512 | 10.04 | 1.16 | 0.98 |
+| 2,048 | 2,048 | 23.72 | 5.41 | 3.03 |
+
+- Every reply matched 128 of 128 tokens. Replies stayed at 57 to 60 tokens/s without drafts.
+- At 2,048 tokens the M1 Max gained more than the forced M5 (1.79 against 1.46 times).
+- It now takes 4.5 to 4.6 times as long as the forced M5 with wide chunks and 4.1 times with four rows. So wide chunks lose about 1.1 times more than four rows on the way to an M1, not the 1.2 to 1.35 times of 0.3.4.
+
+**Drafts from Qwen4's own head are not settled there.** The same Mac wrote 56 to 62 tokens/s plain and 51 to 52 with `--mtp 2`, 65 of 124 drafts accepted. An explicit `--mtp N` checks drafts one row at a time, so it cannot save a forward pass. The default, without the flag, checks them in one batch. On the M5 Max, 34 prompt and 128 reply tokens on `Swift-Qwen4-35B-A3B-oQ4e-mtp`, median reply tokens/s of three runs forced to matrix kernels with family 9 simulated, and the two native runs:
+
+| Kernels | Plain (`--mtp 0`) | `--mtp 2` | Default |
+| --- | --- | --- | --- |
+| Matrix | 126 | 110 | 180 |
+| Native | 126, 126 | 110, 111 | 179, 190 |
+
+All runs on the same kernels gave the same 128 tokens. The default has not been timed on an M1.
 
 ### 8x8 blocks for Muse Glimmer's prompt attention
 
@@ -328,7 +353,7 @@ Whole prompts on the same Mac, all groups forced to matrix kernels, one run each
 | 512 | 0.482 | 0.326 | 1.48 |
 | 2,048 | 1.990 | 1.331 | 1.49 |
 
-- The mark set before the run was 1.5 times at 64, 512 and 2,048 tokens. All three miss it, the longer two narrowly. The margin is there because matrix kernels lost 1.2 to 1.35 times more than four-row steps between this M5 and an M1 Max, on Qwen4. Each length has one run per route, because a mistake in the script skipped the repeats.
+- The mark set before the run was 1.5 times at 64, 512 and 2,048 tokens. All three miss it, the longer two narrowly. The margin is there because matrix kernels lost 1.2 to 1.35 times more than four-row steps between this M5 and an M1 Max, on Qwen4 with 0.3.4. [With 0.3.5](#qwen4s-new-attention-on-an-m1-max), reported later, it is about 1.1 times. By that figure the matrix route would be about 1.3 times as fast on an M1 at 512 and 2,048 tokens and no faster at 64. Each length has one run per route, because a mistake in the script skipped the repeats.
 - A rule that takes the matrix route when the device has chosen the matrix library was written and worked in this run. It is on the local branch `perf/gq-route`. An M1 report of both routes ([step 4](testing-other-macs.md#run-the-test)) can decide it.
 
 ### Short prompts on matrix kernels
