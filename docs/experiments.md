@@ -1493,6 +1493,13 @@ MLX reads past the cache only when a file takes at least half of the free memory
 
 **Not run on a model:** ACE-Music and NemoChonk's MXFP4 file, which use the same reader. ONNX Runtime opens the small Supertonic and Qwen3-ASR files itself, and that is unchanged.
 
+## December 23, 2026: sockets on macOS
+
+Two plain approaches failed in the server's tests, so `src/server_http.c` and `src/server_main.c` avoid them.
+
+- **Holding the port while a model loads.** A socket that is bound but not listening leaves its clients without an answer: a connection opened then was not refused, and succeeded once the server listened. The server now checks the port, lets it go and takes it again when everything is open. Two servers started within one loading time can still both load, and the second then stops.
+- **`MSG_DONTWAIT` for writes.** `send()` still waited on a full socket. The server sets `O_NONBLOCK` once a request holds the engine.
+
 ## December 23, 2026: pin new buffers before reading into them
 
 **Kept.** Reading past the file cache left one problem. While the live server switched from Qwen4 to GLM-4.7-Flash, the memory held by macOS's compressor still rose by 12 GiB, as much as before. The cause was the model that had just closed: about 25 GiB of Qwen4's files stayed cached. GLM's new buffers weren't pinned until the GPU first used them, so macOS compressed those, kept Qwen4's pages, and unpacked the buffers again a second later.

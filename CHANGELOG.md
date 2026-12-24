@@ -2,6 +2,14 @@
 
 Changes in each release, newest first. The archives and their checksums are on the [releases page](https://github.com/DeeStiz/quench/releases).
 
+## Unreleased
+
+- **Abandoned requests stop.** A request that does not stream now ends soon after its client leaves. A client that stops reading its stream is dropped after 5 seconds, 20 in all, so that it no longer holds up everyone else.
+- **Anthropic clients.** `thinking.budget_tokens` works with every model that can think. `POST /v1/messages/count_tokens` counts a prompt. Usage no longer counts cached tokens twice, and streams report them. `x-api-key` works on every route. Provider tools other than web search, which is left out, get a clear error.
+- **Image edits and transcriptions** refuse the fields they can't follow, such as `mask` or `language: "de"`, where they used to ignore them. Edits take `seed`, and transcriptions `response_format: "text"`.
+- **A port in use** is reported before a model loads, with the way out.
+- **Video generation** no longer inherits the server's sockets.
+
 ## 0.3.2
 
 - Compare native tiles, 8×8 SIMD-group matrix products and portable SIMD with [quench qualify --report](docs/hardware.md). The command needs no model and uploads nothing.
