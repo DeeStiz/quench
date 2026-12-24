@@ -309,6 +309,23 @@ static void test_normalize_png(void) {
   assert(qm_normalize_png_to_file(bad, sizeof bad, 64, 64, tmp_path, err,
                                   sizeof err) != 0);
   assert(err[0] != 0);
+
+  // A picture wider than anything here decodes is refused by its header.
+  cs = CGColorSpaceCreateDeviceGray();
+  ctx = CGBitmapContextCreate(NULL, 16385, 16, 8, 16385, cs, kCGImageAlphaNone);
+  img = CGBitmapContextCreateImage(ctx);
+  png_buf = CFDataCreateMutable(kCFAllocatorDefault, 0);
+  dst = CGImageDestinationCreateWithData(png_buf, CFSTR("public.png"), 1, NULL);
+  CGImageDestinationAddImage(dst, img, NULL);
+  assert(CGImageDestinationFinalize(dst));
+  CFRelease(dst);
+  CGImageRelease(img);
+  CGContextRelease(ctx);
+  CGColorSpaceRelease(cs);
+  assert(qm_normalize_png_to_file(CFDataGetBytePtr(png_buf), (size_t)CFDataGetLength(png_buf), 64,
+                                  64, tmp_path, err, sizeof err) != 0);
+  assert(strstr(err, "16384 pixels a side"));
+  CFRelease(png_buf);
 }
 
 static void test_stage_owner(void) {

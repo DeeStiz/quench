@@ -1,5 +1,6 @@
 // image_decode_memory: upright pixels for an EXIF-rotated JPEG (src/image_io.c).
 #include "../src/image_io.h"
+#include "../src/image_size.h"
 
 #include <CoreGraphics/CoreGraphics.h>
 #include <ImageIO/ImageIO.h>
@@ -37,7 +38,37 @@ static CFDataRef rotated_jpeg(void) {
   return data;
 }
 
+// A plain gray PNG.
+static CFDataRef gray_png(size_t w, size_t h) {
+  CGColorSpaceRef color = CGColorSpaceCreateDeviceGray();
+  CGContextRef ctx = CGBitmapContextCreate(NULL, w, h, 8, w, color, kCGImageAlphaNone);
+  CGImageRef image = CGBitmapContextCreateImage(ctx);
+  CFMutableDataRef data = CFDataCreateMutable(NULL, 0);
+  CGImageDestinationRef dst = CGImageDestinationCreateWithData(data, CFSTR("public.png"), 1, NULL);
+  CGImageDestinationAddImage(dst, image, NULL);
+  assert(CGImageDestinationFinalize(dst));
+  CFRelease(dst), CGImageRelease(image), CGContextRelease(ctx), CGColorSpaceRelease(color);
+  return data;
+}
+
+// What a file declares decides how much memory decoding takes.
+static void check_limits(void) {
+  assert(image_size_ok(16384, 1) && image_size_ok(8000, 5000));
+  assert(!image_size_ok(16385, 1) && !image_size_ok(1, 16385) && !image_size_ok(8000, 5001));
+  assert(!image_size_ok(0, 9) && !image_size_ok(9, 0));
+  for (size_t side = 16384; side <= 16385; ++side) {
+    CFDataRef png = gray_png(side, 16);
+    int w = 256, h = 256;
+    float *rgb = NULL;
+    int rc = image_decode_memory(CFDataGetBytePtr(png), (size_t)CFDataGetLength(png), &w, &h, &rgb);
+    assert(side == 16384 ? !rc && rgb : rc && !rgb);
+    free(rgb);
+    CFRelease(png);
+  }
+}
+
 int main(void) {
+  check_limits();
   CFDataRef jpeg = rotated_jpeg();
   int w = 0, h = 0;
   float *rgb = NULL;
@@ -55,6 +86,6 @@ int main(void) {
   assert(w == 320 && h == 320);
   free(rgb);
   CFRelease(jpeg);
-  puts("image decode: EXIF orientation applied");
+  puts("image decode: EXIF orientation applied, oversized files refused");
   return 0;
 }

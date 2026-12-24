@@ -1,5 +1,6 @@
 // Keep image parsing local. Never resolve URLs or open user-supplied paths.
 #include "vision_input.h"
+#include "image_size.h"
 #include <CommonCrypto/CommonDigest.h>
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
@@ -36,8 +37,8 @@ int qv_decode_image(json_t *value, qv_image *im, uint8_t **pixels, unsigned budg
   NSUInteger h = [meta[(__bridge NSString *)kCGImagePropertyPixelHeight]
       unsignedIntegerValue];
   if (![type isEqualToString:[NSString stringWithUTF8String:mime]] ||
-      CGImageSourceGetCount(source) != 1 || !w || !h || w > 16384 ||
-      h > 16384 || w * h > 40000000 || w > h * 64 || h > w * 64) {
+      CGImageSourceGetCount(source) != 1 || !image_size_ok(w, h) || w > h * 64 ||
+      h > w * 64) {
     CFRelease(source);
     return -1;
   }

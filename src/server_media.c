@@ -1,4 +1,5 @@
 // Modular media lane helpers for quench-server.
+#include "image_size.h"
 #include "lane_abi.h"
 #include "server_media.h"
 
@@ -474,6 +475,12 @@ int qm_normalize_png_to_file(const uint8_t *img_bytes, size_t img_len,
     if (ph)
       CFNumberGetValue(ph, kCFNumberIntType, &src_h);
     CFRelease(props);
+  }
+  if (src_w <= 0 || src_h <= 0 || !image_size_ok((size_t)src_w, (size_t)src_h)) {
+    CFRelease(src);
+    snprintf(error, err_size, "image_b64 must be at most %d pixels a side and %d megapixels",
+             IMAGE_MAX_SIDE, IMAGE_MAX_PIXELS / 1000000);
+    return -1;
   }
   int thumb_max = src_w > src_h ? src_w : src_h;
   if (thumb_max < max_dim)
