@@ -274,7 +274,7 @@ static int on_prefill(void *context, uint32_t done, uint32_t total) {
   reply *x = context;
   char buf[64];
   int n = snprintf(buf, sizeof buf, ": prefill %u/%u\n\n", done, total);
-  if (gone(x->c) || (x->stream && send_all(x->c, buf, (size_t)n))) {
+  if ((x->stream ? gone(x->c) : client_left(x->c, 0)) || (x->stream && send_all(x->c, buf, (size_t)n))) {
     say("prefill cancelled at %u/%u", done, total);
     return 1;
   }
@@ -317,7 +317,7 @@ static int on_ids(void *context, uint32_t *ids, uint32_t count) {
   qc_guard_commit(x->guard, ids, count);
   if (x->stream)
     flush_sse(x);
-  return x->ended || x->stops.sequence || gone(x->c);
+  return x->ended || x->stops.sequence || (x->stream ? gone(x->c) : client_left(x->c, 0));
 }
 
 static json_t *usage(uint32_t prompt, uint32_t completion, uint32_t cached,
@@ -1411,7 +1411,7 @@ static void chat_locked(server *s, connection *c, json_t *body,
         count, result.reused, sources[result.reuse_source % (sizeof sources / sizeof *sources)],
         result.first_id_s, completion, tps, finish,
         x.closed_loop ? " (reasoning loop closed)" : x.closed_budget ? " (reasoning budget reached)" : "",
-        c->broken ? " (client left)" : "", wall, sampling.temperature,
+        c->stalled ? " (client stopped reading)" : c->broken ? " (client left)" : "", wall, sampling.temperature,
         sampling.top_p, sampling.top_k, sampling.presence,
         sampling.repetition > 1 ? sampling.repetition : 1, result.mtp[1],
         result.mtp[0], result.copy[2], result.copy[1], result.copy[0], completion ? result.decode_gpu_s * 1e3 / completion : 0,
@@ -1438,7 +1438,7 @@ typedef struct {
   server *s;
   connection *c;
   const char *client;
-  int stream, http11, announced;
+  int stream, announced;
   double beat; // the queue time at which the next keep-alive is due
 } queue_wait;
 
@@ -1455,23 +1455,8 @@ static int queue_tick(void *context, const sq_pass *p) {
     else
       say("queued %s: %u ahead, waiting for foreground work", w->client, p->ahead);
   }
-  if (gone(c))
+  if (client_left(c, 1))
     return 1;
-  // An end of input is either a client that closed only its write side and
-  // still reads (RFC 9112 section 9.6) or one that left; they look the same
-  // until the server writes. Ask once: the first ignores an interim response
-  // (or a comment on an open event stream), the second answers with a reset.
-  char byte;
-  if (!c->probed && recv(c->fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT) == 0) {
-    c->probed = 1;
-    if (c->sse)
-      send_all(c, ": queued\n\n", 10);
-    else if (w->http11)
-      send_all(c, "HTTP/1.1 100 Continue\r\n\r\n", 25);
-    nanosleep(&(struct timespec){.tv_nsec = 5000000}, NULL); // the reset's round trip
-    if (gone(c))
-      return 1;
-  }
   double every = w->s->cfg->queue_beat;
   if (w->stream && every > 0 && !p->turn && p->wait_s >= w->beat) {
     char line[48];
@@ -1496,7 +1481,7 @@ static int queue_enter(server *s, connection *c, const request *r, const char *u
   if (!getpeername(c->fd, (struct sockaddr *)&from, &size) && from.sin_family == AF_INET)
     inet_ntop(AF_INET, &from.sin_addr, peer, sizeof peer);
   queue_wait wait = {.s = s, .c = c, .client = label, .stream = stream,
-                     .http11 = r->http11, .beat = s->cfg->queue_beat};
+                     .beat = s->cfg->queue_beat};
   sq_wait w = {.client = sq_client_id(user, r->authorization, r->user_agent, peer,
                                       label, SQ_LABEL),
                .model_key = model_key,
@@ -1570,6 +1555,7 @@ static void chat_with_body(server *s, connection *c, request *r, json_t *body) {
     json_decref(body);
     return;
   }
+  hold_engine(c);
   // Read after the wait: an omitted or unknown model means the one active
   // when the request runs, not when it arrived.
   pthread_mutex_lock(&s->meta_lock);
@@ -1584,7 +1570,7 @@ static void chat_with_body(server *s, connection *c, request *r, json_t *body) {
   sq_gate_set_model(&s->queue, pass.ticket, slot_model_key(s, target));
   int overlapped = ql_acquire(&s->lanes, QL_LANE_LLM, llm_resident_bytes(s, target));
   queue_wait ywait = {.s = s, .c = c, .client = label, .stream = stream,
-                      .http11 = r->http11, .announced = 1,
+                      .announced = 1,
                       .beat = s->cfg->queue_beat};
   sq_wait yw = {.label = label, .poll_s = 0.1, .tick = queue_tick, .context = &ywait};
   int still_holds_lane = 1;
