@@ -9,6 +9,7 @@
 #include "model_dirs.h"
 #include "program_path.h"
 #include "stage_device.h"
+#include "tile_policy.h"
 #include "tune_report.h"
 #include "version.h"
 #import <CommonCrypto/CommonDigest.h>
@@ -279,8 +280,9 @@ void tune_apply(tune_options options, const char *model, const char *library,
     BOOL nvfp4 = engine->kv_cache_q4;
     NSString *key = modelKey(obj[@"key"], nvfp4);
     NSDictionary *modelPlan = readProfile(modelPath(@(model), key));
-    // The legacy wide sweep is server-only. Other devices use bounded
-    // comparisons in tune_optimize when running with automatic settings.
+    // Only the server pays for first-use prefill probes. A generator is also
+    // the probe executable and must never recursively launch calibration.
+    // Other devices use the bounded comparisons in tune_optimize.
     if (!modelPlan && options.server && !options.chunk_set &&
         (options.policy != AUTO || tunedDefaults(MTLCreateSystemDefaultDevice())) &&
         engine->capacity >= 2100 && !getenv("QUENCH_PICKED_PARTS") &&
@@ -421,6 +423,8 @@ static int readWinner(NSDictionary *profile, NSString *key, const qd_candidate *
       return -1;
     r[i].exact = [row[0] intValue];
     r[i].exercised = [row[1] intValue];
+    r[i].prefill_only = i && plans[i].chunk == 4 && plans[i].copy_gram == plans[0].copy_gram &&
+                        plans[i].verifier == plans[0].verifier;
     for (int k = 0; k < 2; ++k) {
       for (int j = 2; j <= 6; j += 2)
         if (![row[j+k] isKindOfClass:NSNumber.class] || !([row[j+k] doubleValue] > 0))
@@ -435,7 +439,7 @@ static int readWinner(NSDictionary *profile, NSString *key, const qd_candidate *
     if (!qd_valid_cost(r + i))
       return -1;
   }
-  return qd_prefill_winner(plans, r, count);
+  return qd_best_candidate(r, count);
 }
 
 void tune_optimize(qd_arch arch, tune_options options, const char *dir, const char *library,
@@ -460,12 +464,7 @@ void tune_optimize(qd_arch arch, tune_options options, const char *dir, const ch
     qd_candidate plans[QD_MAX_CANDIDATES];
     char tileKey[96];
     int mask = stage_tile_identity(library, tileKey, sizeof tileKey);
-    // A verified family with no route record has no matching cached
-    // plan to reuse. Qualify once at generator open. A recorded fallback
-    // still enters the same narrow search on the very next invocation.
-    int cold_probe = options.server ||
-                     (!options.chunk_set && hw.apple_family != QD_VERIFIED_APPLE_FAMILY);
-    if (mask < 0 && cold_probe && !stage_ctx_current()) {
+    if (mask < 0 && options.server && !stage_ctx_current()) {
       // No bound context at this point. Populate a cold decision before
       // fingerprinting the model trials, never from a calibration child.
       if (stage_prepare_tiles(library))
@@ -474,16 +473,12 @@ void tune_optimize(qd_arch arch, tune_options options, const char *dir, const ch
     }
     if (mask < 0)
       return;
-    int narrow = mask != 0 || hw.apple_family != QD_VERIFIED_APPLE_FAMILY;
-    // The child opens its own engine. Key narrow comparisons on the
-    // actual workload (160 prompt + 16 history + 40 output, last ID unconsumed)
-    // even when the parent is a tiny one-shot generation.
-    int shared = narrow && !options.chunk_set && effective.chunk > 4;
-    if (shared)
-      effective.capacity = QD_NARROW_CAPACITY;
-    else if (!options.server)
-      effective.capacity = QD_PROBE_CAPACITY;
-    unsigned count = qd_tile_candidates(arch, &effective, &hw, options, plans, narrow);
+    // Matrix fallbacks keep the default chunk: it beat 4 and 512 rows from
+    // 2,048 tokens on. Only the scalar path has a reason to try four.
+    int narrow = qd_wide_prefill_slow((unsigned)mask);
+    tune_options search = options;
+    search.chunk_set |= mask && !narrow;
+    unsigned count = qd_tile_candidates(arch, &effective, &hw, search, plans, narrow);
     if (count < 2)
       return;
     if (arch == QD_ARCH_QWEN4) {
@@ -501,12 +496,12 @@ void tune_optimize(qd_arch arch, tune_options options, const char *dir, const ch
                                    [key stringByAppendingString:@".plans.json"]];
     int winner = readWinner(readProfile(path), key, plans, count);
     BOOL cached = winner >= 0;
-    // One-shot callers can seed the same narrow decision as the server.
-    // Verified native hardware keeps its reuse-only CLI startup.
+    // Only a server opening a model starts probes. Generator invocations
+    // can reuse the result and never pay for an automatic model search.
     // Model switches share a single server owner. Even a timeout or
     // unwritable cache must not repeat a search on every reopen.
     static NSMutableSet<NSString *> *attempted;
-    if (!cached && (options.server || shared) && ![attempted containsObject:key]) {
+    if (!cached && options.server && ![attempted containsObject:key]) {
       if (!attempted)
         attempted = [NSMutableSet set];
       [attempted addObject:key];

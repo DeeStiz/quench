@@ -22,6 +22,11 @@ int main(void) {
   s[0] = 0.8;
   assert(qd_select_routes(QD_ALL_TILES ^ 1, QD_ALL_TILES, QD_ALL_TILES, n, s) == (1u << QD_GROUPS));
   assert(qd_select_routes(QD_ALL_TILES ^ 1, QD_ALL_TILES, 1, n, s) == 1);
+  // Slow scalar kernels for many rows are a reason to try four. Matrix ones,
+  // and scalar ones for a few rows, are not.
+  assert(!qd_wide_prefill_slow(0) && !qd_wide_prefill_slow(QD_ALL_TILES << QD_GROUPS));
+  assert(!qd_wide_prefill_slow(1u << QD_SHORT4 | 1u << QD_TINY8 | 1u << QD_ATTN | 1u << QD_SPLIT));
+  assert(qd_wide_prefill_slow(1) && qd_wide_prefill_slow(1u << QD_GLU | 1u << (QD_STAGED4 + QD_GROUPS)));
   n[QD_GROUPS] = 6;
   s[QD_ATTN] = 1;
   assert(qd_select_routes(QD_ALL_TILES ^ (1u << QD_ATTN), QD_ALL_TILES, QD_ALL_TILES, n, s) == (1u << QD_ATTN));

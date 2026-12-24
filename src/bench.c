@@ -394,8 +394,7 @@ static void on_signal(int number) {
     timed_out = 1;
   else
     interrupted = 1;
-  if (child > 0 &&
-      kill(-(pid_t)child, number == SIGALRM ? SIGKILL : SIGTERM) < 0)
+  if (child > 0)
     kill((pid_t)child, number == SIGALRM ? SIGKILL : SIGTERM);
   if (number != SIGINT && number != SIGALRM)
     _exit(128 + number);
@@ -587,10 +586,6 @@ static void run_length(bench *b, const uint32_t *ids, uint32_t rounds, outcome *
   sigprocmask(SIG_BLOCK, &held, &before);
   pid_t pid = ready && !interrupted && !timed_out ? fork() : -1;
   if (!pid) {
-    // A cold automatic run can spawn calibration helpers. Keep them
-    // in the same cancellation group so a timeout releases the GPU.
-    if (setpgid(0, 0))
-      _exit(127);
     sigprocmask(SIG_SETMASK, &before, NULL);
     dup2(fileno(in), 0);
     dup2(out[1], 1);
@@ -601,8 +596,6 @@ static void run_length(bench *b, const uint32_t *ids, uint32_t rounds, outcome *
     dprintf(2, "cannot start quench-generate: %s (build it with make all)\n", strerror(errno));
     _exit(127);
   }
-  if (pid > 0)
-    setpgid(pid, pid);
   child = pid;
   sigprocmask(SIG_SETMASK, &before, NULL);
   close(out[1]);
@@ -974,17 +967,11 @@ static json_t *diagnose_tiles(void) {
   sigprocmask(SIG_BLOCK, &held, &before);
   pid_t pid = interrupted ? -1 : fork();
   if (!pid) {
-    // A cold automatic run can spawn calibration helpers. Keep them
-    // in the same cancellation group so a timeout releases the GPU.
-    if (setpgid(0, 0))
-      _exit(127);
     sigprocmask(SIG_SETMASK, &before, NULL);
     if (dup2(fileno(file), 1) >= 0)
       execl(helper, helper, "tile-report", (char *)NULL);
     _exit(127);
   }
-  if (pid > 0)
-    setpgid(pid, pid);
   child = pid;
   sigprocmask(SIG_SETMASK, &before, NULL);
   int status = -1;

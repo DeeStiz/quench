@@ -40,7 +40,8 @@ static int trusted_sibling(const char *path, uid_t owner, int directory) {
   return directory ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode);
 }
 
-_Static_assert(QD_NARROW_CAPACITY == 160 + PROBE_HISTORY + PROBE_TOKENS - 1,
+enum { NARROW_PROMPT = 512, SUFFIX = 160 };
+_Static_assert(QD_NARROW_CAPACITY == NARROW_PROMPT + PROBE_HISTORY + PROBE_TOKENS - 1,
                "narrow probe capacity must include the second round");
 
 static int probe_program(const char *library, char helper[PATH_MAX]) {
@@ -243,7 +244,7 @@ static int sample_read(json_t *json, const qd_engine_options *e,
 
 static int measure(char *helper, char *model, const qd_engine_options *e,
                    qd_candidate candidate, uint32_t depth, const uint32_t *ids,
-                   uint32_t count, uint32_t vocab, double deadline,
+                   uint32_t count, uint32_t vocab, double limit, double deadline,
                    probe_sample *out) {
   char *args[PROBE_PROMPT + PROBE_HISTORY + 32];
   char values[PROBE_PROMPT + PROBE_HISTORY + 7][32];
@@ -305,7 +306,7 @@ static int measure(char *helper, char *model, const qd_engine_options *e,
   double start = probe_now();
   if (start >= deadline || stage_thermal() >= 2)
     return -1;
-  json_t *json = run_probe(args, verify, fmin(start + (count <= 176 ? 20 : 8), deadline));
+  json_t *json = run_probe(args, verify, fmin(start + limit, deadline));
   int rc = sample_read(json, e, candidate, depth, count, vocab, out);
   json_t *thermal = json_object_get(json, "thermal");
   for (size_t i = 0; i < 2; ++i)
@@ -341,7 +342,7 @@ int qd_probe_candidates(qd_arch arch, const char *directory, const char *library
     return -1;
   memset(results, 0, count * sizeof *results);
   if (e->dflash_dir || e->prime_parts || e->masked_attention || e->variant_limit ||
-      e->capacity < QD_NARROW_CAPACITY ||
+      e->capacity < SUFFIX + PROBE_HISTORY + PROBE_TOKENS - 1 ||
       stage_thermal() >= 2 || getenv("QUENCH_CALIBRATION_CHILD"))
     return -1;
   char helper[PATH_MAX], model[PATH_MAX];
@@ -355,7 +356,9 @@ int qd_probe_candidates(qd_arch arch, const char *directory, const char *library
   int narrow = 0;
   for (size_t i = 0; i < count; ++i)
     narrow |= candidates[i].chunk == 4 && base.chunk > 4;
-  uint32_t prompt = narrow ? 160 : 256;
+  if (narrow && e->capacity < QD_NARROW_CAPACITY)
+    return -1;
+  uint32_t prompt = narrow ? NARROW_PROMPT : 256;
   for (size_t i = 0; i < count; ++i) {
     qd_candidate c = candidates[i];
     if (!c.chunk || c.chunk > 2048 || c.copy_gram > 64)
@@ -370,14 +373,15 @@ int qd_probe_candidates(qd_arch arch, const char *directory, const char *library
   if (prompt > room)
     prompt = room;
   uint32_t ids[PROBE_PROMPT + PROBE_HISTORY];
-  for (uint32_t i = 0; i < prompt - 160; ++i)
+  for (uint32_t i = 0; i < prompt - SUFFIX; ++i)
     ids[i] = 1024 + ((7919 * i + i / 7) % 256);
   // A periodic suffix gives the copier both a long prior match and room for
   // a full verification block. Every synthetic ID is inside the vocabulary.
-  for (uint32_t i = 0; i < 160; ++i)
-    ids[prompt - 160 + i] = 1024 + (71 * (i % 19)) % 256;
+  for (uint32_t i = 0; i < SUFFIX; ++i)
+    ids[prompt - SUFFIX + i] = 1024 + (71 * (i % 19)) % 256;
 
-  double deadline = probe_now() + (narrow ? 100 : 30);
+  double started = probe_now(), limit = narrow ? 30 : 8;
+  double deadline = started + (narrow ? 100 : 30), pair = 0;
   int base_copied = 0;
   int exact[QD_MAX_CANDIDATES] = {0};
   // Reserve both reference and four-row trials before risking a slow
@@ -389,7 +393,7 @@ int qd_probe_candidates(qd_arch arch, const char *directory, const char *library
                          .verifier = arch == QD_ARCH_QWEN4 ? QD_VERIFY_ROWS_ONLY : QD_VERIFY_FAMILY };
   for (int round = 0; round < 2; ++round) {
     probe_sample reference;
-    if (measure(helper, model, e, plain, 0, ids, prompt, vocab, deadline, &reference))
+    if (measure(helper, model, e, plain, 0, ids, prompt, vocab, limit, deadline, &reference))
       return -1;
     for (size_t i = 0; i < count; ++i) {
       size_t k = round ? count - 1 - i : i;
@@ -398,13 +402,16 @@ int qd_probe_candidates(qd_arch arch, const char *directory, const char *library
         k = i ? (round ? count - 1 - i : i - 1) : safe;
         if (i && k >= safe)
           ++k;
+        // Leave time for the second round of the reference and the rescue plan.
+        if (!round && i == 1)
+          pair = probe_now() - started;
         if ((round && !results[k].total_s[0]) ||
-            (!round && i && deadline - probe_now() < 61))
+            (!round && i && deadline - probe_now() < limit + pair + 1))
           continue;
       }
       probe_sample sample;
       qd_candidate c = candidates[k];
-      int rc = measure(helper, model, e, c, e->depth, ids, prompt, vocab, deadline, &sample);
+      int rc = measure(helper, model, e, c, e->depth, ids, prompt, vocab, limit, deadline, &sample);
       if (rc || strcmp(sample.prefill, reference.prefill)) {
         if (!narrow || rc == -2 || stage_thermal() >= 2)
           return -1;

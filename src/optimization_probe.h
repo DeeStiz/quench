@@ -5,10 +5,12 @@
 
 // Maximum prompt plus continuation history and generated tokens, less one.
 #define QD_PROBE_CAPACITY 2111u
-#define QD_NARROW_CAPACITY 215u
+// The same for the comparison of four rows with a wide chunk.
+#define QD_NARROW_CAPACITY 567u
 
 typedef struct {
   int exact, exercised;
+  int prefill_only; // four prompt rows, otherwise the baseline
   double total_s[2], first_s[2], decode_s[2];
   uint64_t peak_bytes[2];
 } qd_probe_result;

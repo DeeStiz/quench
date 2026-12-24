@@ -300,13 +300,6 @@ int main(int argc, char **argv) {
     if (o.masked_attention)
       o.kv_cache_q4 = 0;
   }
-  uint32_t limit = qd_family_positions(arch);
-  if (!qd_request_fits(limit, count, tokens)) {
-    fprintf(stderr, "the request must stay below position %u\n", limit);
-    free(ids);
-    return 1;
-  }
-  o.capacity = count + tokens - 1;
   qd_qwen4_options policy = {0};
   qd_apply_optimization(arch, tune, model, metallib, &o, &policy);
   if (count <= 4096 && o.short_chunk && o.short_chunk < o.chunk)
@@ -315,6 +308,13 @@ int main(int argc, char **argv) {
   // engine's I/O buffers for the prompt instead.
   if (o.chunk > count)
     o.chunk = count;
+  uint32_t limit = qd_family_positions(arch);
+  if (!qd_request_fits(limit, count, tokens)) {
+    fprintf(stderr, "the request must stay below position %u\n", limit);
+    free(ids);
+    return 1;
+  }
+  o.capacity = count + tokens - 1;
   char error[512];
   if (arch == QD_ARCH_QWEN4)
     qd_engine_resolve_mtp(model, &o);

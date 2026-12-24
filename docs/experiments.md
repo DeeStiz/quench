@@ -4,6 +4,8 @@ Use this page before repeating a trial. Each link gives the setup and the compar
 
 ## December 24, 2026 — Prefill on fallback hardware
 
+**Kept: matrix kernels for attention, the experts and the shared layout. Dropped: choosing four-row chunks on them.** The numbers for both are [below](#four-rows-against-wide-chunks).
+
 The [0.3.2 report from a 32-core M1 Max](https://github.com/DeeStiz/quench/issues/51#issuecomment-8026874864) showed why we needed a model check after kernel selection. Nine timed groups used matrix operations but four rows still took 9.31 s to the first token, versus 57.80 s for one completed 512-row round. Retest with the [local report](commands.md#diagnose-a-model) on that Mac. None of the M5 results below establishes M1 speed or accuracy.
 
 ### Individual changes and combinations
@@ -24,9 +26,34 @@ Use BF16 KV, automatic chunks and 128 greedy output IDs. `Qwen4-35B-A3B-ablitera
 
 For six additional alternating Gemma pairs with fresh tuning directories, median load and setup was 231.88 ms on the control and 235.67 ms combined (+3.79 ms). OS file caches were not cleared. A trial compiling the checks concurrently gave inconsistent results in isolation and in combination, so it was dropped. The final path keeps full correctness checks and omits unused native timings outside diagnostics.
 
+A and C were dropped afterwards, so the combined row is not what shipped. Neither ran on the M5, whose native kernels passed.
+
+### Four rows against wide chunks
+
+M5 Max, macOS 27.3, live server stopped, `Swift-Qwen4-35B-A3B-oQ4e-mtp`, BF16 KV, no draft, `quench bench` with 128 reply tokens and an explicit `--chunk`. The kernel choice was forced in a private tuning directory. "0.3.2 on M1" puts the layout group and the four new groups on the scalar path and the other nine on matrix kernels, as 0.3.2 chose on the M1 Max. "Matrix" puts all 14 there. Two passes ran in opposite orders (4, 2,048, 512, then back), the second at thermal state fair. Seconds to the first token:
+
+| Kernels | Prompt | Chunk 4 | Chunk 512 | Chunk 2,048 |
+| --- | --- | --- | --- | --- |
+| 0.3.2 on M1 | 512 | 2.26 | 12.42 | |
+| Matrix | 512 | 2.26, 2.43 | 1.15, 1.14 | 1.29, 1.15 |
+| Matrix | 2,048 | 9.29, 10.23 | 4.61, 4.58 | 3.46, 3.50 |
+| Matrix | 8,192 | 37.44, 41.85 | 18.16, 18.31 | 13.91, 13.75 |
+| Native | 512 | 2.50 | | 0.13 |
+| Native | 2,048 | 10.46 | | 0.37 |
+| Native | 8,192 | | | 1.74 |
+
+- With 0.3.2's choices a wide chunk took 5.5 times as long as four rows. The M1 Max reported 6.2 times (57.80 against 9.31 s), so the scalar expert and attention kernels explain its slow prompts. Matrix kernels made the wide chunk 10.8 times as fast and four rows no faster, since their main kernel, `affine_short_batch`, is the same in every library.
+- On matrix kernels four rows lose at every length here, but won one of two comparisons at 160 tokens. That comparison set the chunk for every prompt. The server now tries four rows only where a kernel for wide chunks is on the scalar path, on 512 tokens.
+- All 26 timed replies matched 128 of 128 tokens. In the first pass the reply speeds of the three chunks were within 1.2% of each other, so the 5% limit on decode time, which decided the other comparison, was judging noise. It no longer applies to a plan that only changes the prompt to four rows.
+- Calibration from `quench-generate` and `quench bench` was dropped too. A comparison without a winner is not saved, so each run could repeat a search of up to 100 seconds, and `quench bench` counted that time against the longer prompts.
+
+The changed server then opened `Qwen3-0.6B-4bit` with an empty cache for each set of kernels. On matrix and native kernels it kept a chunk of 2,048. With 0.3.2's choices it measured 0.27 s for four rows against 7.9 s on 512 tokens, and took four.
+
+This is an M5 with an M1's kernel choices, not an M1.
+
 ### Fallback and diagnostic checks
 
-- Forced all 14 groups to MMA in private caches on M5 using `Swift-Qwen4-35B-A3B-oQ4e-mtp` (fingerprint `a31e4d3a4c53`, BF16, plain). Two runs of the same combined binary chose different plans. First, on 160/176-token probes, wide first-ID times were 944/984 ms versus 709/774 ms at four. Decode totals agreed within 1%. Four won and was reused (10.87 s first automatic process, 0.94 s cached). In the second, 948/982 ms fell to 761/803 ms but summed decode rose from 615 to 677 ms. The 5% guard kept wide (11.71 s then 1.52 s). Both plans matched the two 40-ID references and all automatic and cached coding replies matched explicit four. This variation can leave a slower prefill choice cached, so repeat the experiment on the reporter's actual checkpoint and Mac before claiming a fix there.
+- Forced all 14 groups to MMA in private caches on M5 using `Swift-Qwen4-35B-A3B-oQ4e-mtp` (fingerprint `a31e4d3a4c53`, BF16, plain). Two runs of the same combined binary chose different plans. First, on 160/176-token probes, wide first-ID times were 944/984 ms versus 709/774 ms at four. Decode totals agreed within 1%. Four won and was reused (10.87 s first automatic process, 0.94 s cached). In the second, 948/982 ms fell to 761/803 ms but summed decode rose from 615 to 677 ms. The 5% guard kept wide (11.71 s then 1.52 s). Both plans matched the two 40-ID references and all automatic and cached coding replies matched explicit four. Neither the test length nor the guard was sound ([above](#four-rows-against-wide-chunks)).
 - On native M5 the same Swift export matched all 128 expected ledger IDs in three rounds at each of 4, 5, 9, 512 and automatic (2,048-token input). The 512-token recommendation was 512. Separate 128-token serialized samples showed `affine_short_batch` leading at 4 and 5, staged Q8 and Q4 at 9, and dual32 Q4 GLU and staged Q8 at 128. Counter overhead makes these unsuitable for real throughput comparisons.
 - After one warmup, [15 measured reports](hardware-matrix.md) passed every native group. Only 8 met the timing rule across every group. The generated fast-start list therefore has no 0.3.3 M5 entry. Local checks still retain all passing native kernels.
 

@@ -12,7 +12,7 @@ build/quench tune --explain --model "$MODEL" --kv-cache nvfp4
 
 All text families participate in [local plan selection](optimization-policy.md#local-calibration). On a cache miss, an eligible server open can spend up to 30 seconds comparing plans in addition to the Qwen4-specific work below.
 
-The first Qwen4 generator or server run measures GPU kernels. With automatic settings on verified hardware the server also runs a short prefill comparison before opening an uncached model if capacity is at least 2,100, the stock shader library and generator are available, and the chunk size and picked parts are unpinned. On fallback hardware the generator and server can both start the [four-row comparison](optimization-policy.md#local-calibration) and reuse matching measurements. To prepare profiles before serving, run these commands separately on an idle GPU.
+The first Qwen4 generator or server run measures GPU kernels. With automatic settings on a Mac with [tuned defaults](hardware.md#what-depends-on-the-chip), the server also runs a short prefill comparison before opening an uncached model if capacity is at least 2,100, the stock shader library and generator are available, and the chunk size and picked parts are unpinned. The generator can use a cached model profile without launching child processes. To prepare profiles before serving, run these commands separately on an idle GPU.
 
 ```sh
 build/quench tune --refresh

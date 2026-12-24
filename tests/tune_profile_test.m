@@ -71,8 +71,8 @@ int main(void) {
           @"trials" : @{@"8" : @{@"exact" : @NO}}},
         @"trials", @"cap", 3, 8));
     qd_probe_result results[] = {
-      {1, 1, {1, 1}, {.5,.5}, {.5,.5}, {100,100}},
-      {1, 1, {.8,.9}, {.4,.4}, {.4,.5}, {100,100}}};
+      {1, 1, 0, {1, 1}, {.5,.5}, {.5,.5}, {100,100}},
+      {1, 1, 0, {.8,.9}, {.4,.4}, {.4,.5}, {100,100}}};
     qd_candidate plans[] = {{2048, 0, QD_VERIFY_FAMILY}, {1024, 0, QD_VERIFY_FAMILY}};
     NSDictionary *record = planRecord(@"key", results, 2);
     assert(readWinner(record, @"key", plans, 2) == 1);
@@ -83,21 +83,22 @@ int main(void) {
     assert(readWinner(planRecord(@"key", partial, 2), @"key", plans, 2) == 1);
     partial[1].exact = 0;
     assert(readWinner(planRecord(@"key", partial, 2), @"key", plans, 2) == -1);
+    // Four rows read the prompt faster while decoding varies by 10%, as it did
+    // between two runs of the same plan. Any other plan must not decode slower.
+    qd_probe_result four[] = {{1, 1, 0, {1.255, 1.290}, {.948, .982}, {.307, .308}, {100, 100}},
+                              {1, 1, 0, {1.099, 1.142}, {.761, .803}, {.338, .339}, {100, 100}}};
+    record = planRecord(@"key", four, 2);
+    assert(readWinner(record, @"key", plans, 2) == 0);
     plans[1].chunk = 4;
-    qd_probe_result tied[] = {results[0], results[0]};
-    assert(qd_prefill_winner(plans, tied, 2) == 1);
-    tied[1].decode_s[0] *= 2;
-    assert(qd_prefill_winner(plans, tied, 2) == 0);
-    tied[1] = tied[0];
-    tied[1].exact = 0;
-    assert(qd_prefill_winner(plans, tied, 2) == 0);
-    qd_candidate mixed[] = {plans[0], plans[1], {4, 0, QD_VERIFY_ROWS_ONLY}};
-    qd_probe_result combo[] = {results[0], results[0], results[1]};
-    combo[1].peak_bytes[0] = 104;
-    combo[2].peak_bytes[0] = 108;
-    assert(qd_prefill_winner(mixed, combo, 3) == 1);
-    combo[2].peak_bytes[0] = 100;
-    assert(qd_prefill_winner(mixed, combo, 3) == 2);
+    assert(readWinner(record, @"key", plans, 2) == 1);
+    plans[1].verifier = QD_VERIFY_ROWS_ONLY;
+    assert(readWinner(record, @"key", plans, 2) == 0);
+    plans[1].verifier = QD_VERIFY_FAMILY;
+    four[1] = four[0]; // a tie keeps the wide chunk
+    assert(readWinner(planRecord(@"key", four, 2), @"key", plans, 2) == 0);
+    four[1].first_s[0] = four[1].first_s[1] = 2; // and so do slower prompts
+    four[1].total_s[0] = four[1].total_s[1] = 2.3;
+    assert(readWinner(planRecord(@"key", four, 2), @"key", plans, 2) == 0);
     results[1].exact = 0;
     assert(readWinner(planRecord(@"key", results, 2), @"key", plans, 2) == 0);
     results[1].total_s[0] = NAN;

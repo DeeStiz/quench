@@ -4,10 +4,9 @@ Changes in each release, newest first. The archives and their checksums are on t
 
 ## 0.3.3
 
-- Compare four-row prefill with wider plans on fallback hardware from the CLI and server. Keep explicit chunk settings and require matching output IDs.
-- Check dense and split attention and two Q4 expert projections separately. Time the shared layout and retain passing native kernels.
-- Budget diagnostic rounds by observed speed and add separate GPU dispatch samples to the local JSON report.
-
+- **Prompts on Macs without the M5's matrix units.** Attention, the experts and every kernel that shares their layout can now use 8×8 matrix kernels there. On an M5 made to choose kernels as an M1 Max did, a 512-token Qwen4 prompt went from 12.4 s to 1.1 s. It has not been timed on an M1 yet.
+- **Prompt chunks on those Macs.** The server no longer tries four rows at a time on matrix kernels. A 160-token test could choose them for every prompt, and they read long ones two to three times as slowly.
+- `quench diagnose` plans its rounds by the speed it sees and adds the GPU time of each kernel to its report.
 - **Schemas that kept the server busy without end.** A short `pattern` that repeats nothing, such as `^(((){999999}){999999}){999999}$`, now compiles at once. One that still takes too many steps is refused, and so is a tool argument whose choices refer to themselves without end.
 - **Large pictures.** Image edits and `image_b64` for videos take at most 16,384 pixels a side and 50 megapixels. Chat has the same limit, which was 40. A small file could declare a size that took gigabytes to decode.
 - **Tokens of mixed scripts.** On Inkling-2, Muse Glimmer and Nemotron-H, a letter without case before capitals, as in `漢AB`, now splits as in Hugging Face tokenizers.

@@ -257,8 +257,8 @@ static void test_video_child(void) {
   char script[128], out[256] = "", error[512];
   snprintf(script, sizeof script, "/tmp/quench-video-test-%d.sh", (int)getpid());
   int kept = open("/dev/null", O_RDONLY); // no close-on-exec, as accept() leaves a client
-  int high = fcntl(kept, F_DUPFD, 9); // 9, or the next one free
-  assert(kept >= 0 && high >= 9);
+  int high = fcntl(kept, F_DUPFD, 5); // sh keeps its own from 10 up
+  assert(kept >= 0 && high >= 5 && high < 10);
   FILE *f = fopen(script, "w");
   assert(f != NULL);
   fprintf(f, "#!/bin/sh\n"
