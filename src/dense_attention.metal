@@ -19,6 +19,73 @@ typedef vec<B, 4> B4;
 typedef vec<B, 8> B8;
 typedef vec<float, 8> F8;
 
+#ifdef QD_MMA_TILES
+#include "attention_blocks.h"
+// Up to 32 query rows of one head, from row0. A row sees the cached keys and
+// the new ones up to its own. Reads past the last row or key repeat it, unused.
+struct CausalRows {
+  enum { PICKED = false };
+  uint past, count, row0, head;
+  uint query(uint r) const { return (min(row0 + r, count - 1) * 16 + head) * 256; }
+  uint key(uint i) const { return min(i, past + count - 1); }
+  uint visible(uint r) const { return row0 + r < count ? past + row0 + r + 1 : 0; }
+  uint block_end(uint b) const {
+    return row0 + b * 8 < count ? past + min(row0 + b * 8 + 8, count) : 0;
+  }
+};
+
+// The buffers and records are those of the kernels below. Take ROWS blocks of
+// eight rows at a time: all 64 rows at once would spill registers on an M1.
+template <uint ROWS, uint PARTS, uint KEYS, bool split>
+inline void dense_attention(device const B *query, device const B *keys,
+                            device const B *values, device float *partial,
+                            constant uint *p, uint3 g, uint lane, uint sg,
+                            threadgroup Window<ROWS, PARTS, KEYS> &window) {
+  uint past = p[0], count = p[1], stride = p[2] ? p[2] : past + count;
+  uint head = g.x, base = head / 8 * stride * 256;
+  uint2 at = block_coord(lane);
+  for (uint row0 = g.y * 64; row0 < min(count, g.y * 64 + 64); row0 += ROWS * 8) {
+    uint first = split ? g.z * p[3] * 32 : 0, limit = past + min(count, row0 + ROWS * 8);
+    if (split)
+      limit = min(limit, first + p[3] * 32);
+    Attention<ROWS, 1> sums;
+    attend(query, CacheBF16{keys + base}, CacheBF16{values + base},
+           CausalRows{past, count, row0, head}, first, limit, at, sg, window, sums);
+#pragma clang loop unroll(full)
+    for (uint r = 0; r < ROWS; ++r) {
+      uint row = row0 + r * 8 + at.y;
+      if (row >= count)
+        continue;
+      uint index = row * 16 + head;
+      if (split)
+        index = index * p[4] + g.z;
+      device float *record = partial + ulong(index) * 258;
+#pragma clang loop unroll(full)
+      for (uint i = 0; i < 8; ++i)
+        record[sg * 32 + at.x * 4 + i] = sums.out[r][0][i % 4].thread_elements()[i / 4];
+      if (!sg && !at.x) {
+        record[256] = split ? sums.largest[r] * 0.6931471805599453f : sums.largest[r];
+        record[257] = sums.denom[r];
+      }
+    }
+  }
+}
+
+#define DENSE_ATTENTION(NAME, ROWS, PARTS, KEYS, SPLIT)                        \
+  kernel void NAME(device const B *query, device const B *keys,                \
+                   device const B *values, device float *partial,              \
+                   constant uint *p [[buffer(15)]],                            \
+                   uint3 g [[threadgroup_position_in_grid]],                   \
+                   uint lane [[thread_index_in_simdgroup]],                    \
+                   uint sg [[simdgroup_index_in_threadgroup]]) {               \
+    threadgroup Window<ROWS, PARTS, KEYS> window;                              \
+    dense_attention<ROWS, PARTS, KEYS, SPLIT>(query, keys, values, partial, p, g, \
+                                              lane, sg, window);               \
+  }
+DENSE_ATTENTION(attention_dense_staged, 4, 2, 4, false)
+// A partition usually has at most eight rows and 32 keys.
+DENSE_ATTENTION(attention_short_split, 1, 4, 1, true)
+#else
 // One thread holds a 2x4 patch of each 16x16 fragment: rows y and y + 8,
 // columns x to x + 3.
 inline uint2 patch(uint lane) {
@@ -226,6 +293,7 @@ inline void dense_attention(device const B *query, device const B *keys,
   }
 DENSE_ATTENTION(attention_dense_staged, false)
 DENSE_ATTENTION(attention_short_split, true)
+#endif
 
 #include "bf16_gate.h"
 #include "nvfp4.h"
@@ -259,6 +327,76 @@ kernel void attention_short_split_gate(device const float *partial, device const
   }
 }
 
+#ifdef QD_MMA_TILES
+// Multiply BF16 probabilities by values, 32 channels of up to 16 rows.
+kernel void attention_bf16_value(device const B *probs, device const B *values,
+                                 device const B *query, device B *out,
+                                 constant uint *p [[buffer(15)]],
+                                 uint3 g [[threadgroup_position_in_grid]],
+                                 uint lane [[thread_index_in_simdgroup]]) {
+  uint rows = p[0], total = p[1], head = g.y;
+  uint2 at = block_coord(lane);
+  struct Rows {
+    uint count, total;
+    uint key(uint i) const { return min(i, total - 1); }
+    uint block_end(uint b) const { return b * 8 < count ? total : 0; }
+  } source{rows, total};
+  simdgroup_float8x8 sum[2][1][4];
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < 8; ++i)
+    sum[i / 4][0][i % 4] = simdgroup_float8x8(0);
+  add_values(sum, source, CacheBF16{values + head / 8 * p[2] * 256}, g.x * 32, 0,
+             total, at, [&](uint r, uint key) {
+    uint row = r * 8 + at.y;
+    uint2 column = key + at.x + uint2(0, 1);
+    device const B *w = probs + (min(row, rows - 1) * 16 + head) * 128;
+    // The last block can hold keys that were never written.
+    return select(float2(0), float2(w[column.x], w[column.y]), row < rows && column < total);
+  });
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < 16; ++i) {
+    uint row = i / 8 * 8 + at.y, col = g.x * 32 + at.x * 4 + i % 8;
+    if (row < rows) {
+      uint headrow = row * 16 + head;
+      out[headrow * 256 + col] = B(sum[i / 8][0][i % 4].thread_elements()[i % 8 / 4]) *
+                                 gate_probability(query[headrow * 512 + 256 + col]);
+    }
+  }
+}
+
+// Attention over the NVFP4 cache with the gate applied. The grid, the buffers
+// and the parameters are those of the kernel below.
+kernel void attention_dense_staged_q4(device const B *query, device const uchar *keys,
+                                      device const uchar *values, device const B *qgate,
+                                      device B *out, constant uint *p [[buffer(15)]],
+                                      uint3 g [[threadgroup_position_in_grid]],
+                                      uint lane [[thread_index_in_simdgroup]],
+                                      uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup Window<4, 2, 4> window;
+  uint past = p[0], count = p[1], stride = p[2] ? p[2] : past + count;
+  uint head = g.x, base = head / 8 * stride * NVFP4_ROW_BYTES;
+  uint2 at = block_coord(lane);
+  for (uint row0 = g.y * 64; row0 < min(count, g.y * 64 + 64); row0 += 32) {
+    Attention<4, 1> sums;
+    attend(query, CacheNVFP4{keys + base}, CacheNVFP4{values + base},
+           CausalRows{past, count, row0, head}, 0, past + min(count, row0 + 32),
+           at, sg, window, sums);
+#pragma clang loop unroll(full)
+    for (uint r = 0; r < 4; ++r) {
+      uint row = row0 + r * 8 + at.y;
+      if (row >= count)
+        continue;
+      uint index = row * 16 + head, channel = sg * 32 + at.x * 4;
+      float inverse = 1.f / sums.denom[r];
+#pragma clang loop unroll(full)
+      for (uint i = 0; i < 8; ++i)
+        out[index * 256 + channel + i] =
+            B(sums.out[r][0][i % 4].thread_elements()[i / 4] * inverse) *
+            gate_probability(qgate[index * 512 + 256 + channel + i]);
+    }
+  }
+}
+#else
 // Multiply BF16 probabilities by values using the reference's matrix arithmetic.
 kernel void attention_bf16_value(device const B *probs, device const B *values,
                                  device const B *query, device B *out,
@@ -439,3 +577,4 @@ kernel void attention_dense_staged_q4(device const B *query,
         }
   }
 }
+#endif

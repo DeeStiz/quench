@@ -109,6 +109,16 @@ def from_bf16(bits):
     return (bits.astype(np.uint32) << 16).view(np.float32)
 
 
+def rounded(values):
+    return from_bf16(to_bf16(values))
+
+
+def gate_probability(x):
+    """The BF16 sigmoid of src/bf16_gate.h."""
+    lower = rounded(1 / rounded(1 + rounded(np.exp(np.abs(x)))))
+    return rounded(np.where(x < 0, lower, 1 - lower))
+
+
 def make_bank(rng, shape):
     """Packed codes with their scales and offsets; zero is close to a code."""
     tables = shape.experts, shape.n, shape.k // shape.group
@@ -143,9 +153,6 @@ def references(shape, x, banks, keys):
     summed in FP64, and the same sums put through the kernel's BF16 rounding,
     the least error it can have. Partial sums stay FP32 in the kernel, but the
     BF16 weights of the older kernels cost them about as much."""
-    def rounded(values):
-        return from_bf16(to_bf16(values))
-
     exact, least = {}, {}
     for expert in {key[0] for key in keys}:
         weights = [unpack(shape, bank, expert) for bank in banks]
@@ -163,8 +170,7 @@ def references(shape, x, banks, keys):
             if is_glimmer(shape):
                 least[key] = rounded(rounded(g / (1 + np.exp(-g))) * u)
             else:
-                lower = rounded(1 / rounded(1 + rounded(np.exp(np.abs(g)))))  # src/bf16_gate.h
-                least[key] = rounded(rounded(g * np.where(g < 0, lower, rounded(1 - lower))) * u)
+                least[key] = rounded(rounded(g * gate_probability(g)) * u)
     return exact, least
 
 
@@ -498,15 +504,16 @@ def parse_libraries(parser, pairs, kernels):
     return libraries
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__,
+def parse_args(doc, kernels, budget):
+    """The options, the libraries by name and when the budget ends."""
+    parser = argparse.ArgumentParser(description=doc,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("libraries", nargs="+", metavar="NAME=METALLIB")
     parser.add_argument("--host", type=Path, default=ROOT / "build/stage_device.dylib")
-    parser.add_argument("--kernel", action="append", choices=KERNELS,
+    parser.add_argument("--kernel", action="append", choices=kernels,
                         help="a kernel to run, repeatable (default: all)")
-    parser.add_argument("--budget", type=float, default=170,
-                        help="seconds for the whole run; timing stops when they are used (default 170)")
+    parser.add_argument("--budget", type=float, default=budget,
+                        help="seconds for the whole run; timing stops when they are used (default %(default)s)")
     parser.add_argument("--dry-run", action="store_true",
                         help="check arguments, sizes and references without a GPU device")
     args = parser.parse_args()
@@ -518,9 +525,24 @@ def main():
     if not args.dry_run and not find_spec("mlx"):
         parser.error("the GPU run needs a Python with MLX")
     sys.stdout.reconfigure(line_buffering=True)  # Keep the results of a run cut short.
-    kernels = args.kernel or KERNELS
-    libraries = parse_libraries(parser, args.libraries, kernels)
-    cases = [Case(shape) for shape in SHAPES if shape.kernel in kernels]
+    args.kernel = args.kernel or list(kernels)
+    return args, parse_libraries(parser, args.libraries, args.kernel), deadline
+
+
+def open_libraries(host, libraries):
+    """The libraries that open, and a failure for each one that does not."""
+    devices, failures = {}, []
+    for name, path in libraries.items():
+        try:
+            devices[name] = open_library(host.resolve(), path)
+        except RuntimeError as error:  # Still compare the others.
+            failures.append(f"{name}: {error}")
+    return devices, failures
+
+
+def main():
+    args, libraries, deadline = parse_args(__doc__, KERNELS, 170)
+    cases = [Case(shape) for shape in SHAPES if shape.kernel in args.kernel]
     failures = []
 
     if args.dry_run:
@@ -538,12 +560,7 @@ def main():
         print("\n".join(["Dry run failed", *failures] if failures else ["Dry run passed, no GPU used"]))
         return bool(failures)
 
-    devices = {}
-    for name, path in libraries.items():
-        try:
-            devices[name] = open_library(args.host.resolve(), path)
-        except RuntimeError as error:  # Still compare the others.
-            failures.append(f"{name}: {error}")
+    devices, failures = open_libraries(args.host, libraries)
     thermal = [d.api.stage_thermal() for d, _ in list(devices.values())[:1]]
     for i, case in enumerate(cases):
         print(f"\n{case.title()}")

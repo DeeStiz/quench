@@ -200,6 +200,46 @@ The [32-core M1 Max](https://github.com/DeeStiz/quench/issues/51#issuecomment-80
 
 **Dropped: the new kernels on an M5.** Its own were faster at every length. The new fused expert kernel took 1.07 times as long as native at 64 rows, 1.13 at 128, 2.1 at 512 and 3.5 at 2,048. `affine_staged_q4` took 1.5 to 2.8 times as long.
 
+### 8x8 blocks for Qwen4's prompt attention
+
+**Kept: Qwen4's prompt attention multiplies 8×8 blocks directly in the matrix library** (`src/attention_blocks.h`), for dense and selected keys, the 5–8 row split and the NVFP4 cache. It has not run on an M1 to M4. The native and scalar libraries are byte for byte the same as before.
+
+Attention still imitated the M5's tile after the projections stopped. Apple's offline compiler gave `attention_dense_staged` 217,636 bytes of M1 Max code, all 128 registers and 2,928 bytes of spill per thread. Three designs, with the same compiler and target:
+
+| Design | Code bytes | Registers | Spill |
+| --- | --- | --- | --- |
+| A: a SIMD group owns 8 rows and all 256 channels | 4,468 | 112 | 0 |
+| B (kept): groups score a window of keys, then divide the output channels | 6,638 | 100 | 0 |
+| C: the old split of rows and channels, in 8×8 blocks | 5,824 | 104 | 0 |
+
+Microseconds per dispatch on the M5 Max (macOS 27.3, server stopped), median of 40 alternating rounds:
+
+| Kernel | Cached + new rows | Before | A | B (kept) | C |
+| --- | --- | --- | --- | --- | --- |
+| `attention_dense_staged` | 0 + 128 | 294 | 35 | 43 | 40 |
+| `attention_dense_staged` | 0 + 512 | 2,694 | 270 | 277 | 315 |
+| `attention_dense_staged` | 0 + 2,048 | 32,704 | 3,618 | 4,408 | 4,644 |
+| `attention_dense_staged_q4` | 0 + 2,048 | 43,081 | 4,440 | 4,967 | 4,864 |
+| `attention_selected_fast` | 2,048 + 2,048 | 39,485 | 5,902 | 6,249 | 12,482 |
+| `attention_selected_fast_q4` | 2,048 + 2,048 | 42,291 | 6,698 | 6,848 | 8,714 |
+| `attention_short_split` | 512 + 8 | 539 | 11.9 | 8.4 | 10.2 |
+| `attention_bf16_value` | 100 + 8 | 10.7 | 5.5 | 4.3 | 5.6 |
+
+- **A is dropped, though its long steps are up to 18% faster here.** It spills 16 to 288 bytes per thread when compiled for M3 and M4, where B spills nothing on any of M1 to M5. Its FP32 sums also had up to 1.4 times the RMS error of the old kernels when scores were large. Whole prompts took the same time with either. An M1 may rank them differently.
+- **C is dropped.** It is slower on selected keys and spills on M3 and M4.
+- `tests/matrix_attention_test.py` compares each kernel with FP64 attention, with NaN in every cache slot that no row may use. B's gated output has the error of rounding alone everywhere. The old `attention_dense_staged_q4` had 22 times that when one channel dominates the scores, and fails the test. B also passed with Metal's shader validation on, for the dense, split and selected BF16 kernels.
+
+Whole prompts on the same Mac, all groups forced to matrix kernels, `Swift-Qwen4-35B-A3B-oQ4e-mtp` without drafts, chunk 2,048. Seconds to the first token, mean of two runs:
+
+| Prompt | Before | A | B (kept) | C | Native |
+| --- | --- | --- | --- | --- | --- |
+| 512 | 0.241 | 0.214 | 0.211 | 0.212 | 0.130 |
+| 2,048 | 0.978 | 0.670 | 0.668 | 0.665 | 0.371 |
+| 4,096 | 1.952 | 1.296 | 1.312 | 1.388 | 0.725 |
+
+- The 24 reply tokens matched native from 512 tokens. At 128 they differ between kernels, native included, as [before](#8x8-blocks-in-the-matrix-kernels).
+- In a profiled 2,048-token prompt `attention_dense_staged` fell from 342 to 38 ms. The largest items are now `affine_staged_q4_glu_dual32` with 230 ms, `affine_staged_q4` with 100 and `projection_128x64` with 100.
+
 ### Short prompts on matrix kernels
 
 **Kept: a measured length below which Qwen4 reads four rows at a time, and at most five rows for Muse Glimmer's drafts, the pending token included.** Both apply only on fallback kernels.

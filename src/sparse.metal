@@ -525,6 +525,105 @@ inline uint fragment_column(uint lane) {
   return 4 * ((lane % 2) + 2 * ((lane / 8) % 2));
 }
 
+#ifdef QD_MMA_TILES
+typedef vec<B, 4> B4;
+#include "attention_blocks.h"
+// Eight query heads of one row that share a key/value head. They see its
+// selected blocks of four keys, then the keys after the last whole block.
+struct SelectedKeys {
+  enum { PICKED = true };
+  device const uint *blocks;
+  uint head, kept, complete, end;
+  uint count() const { return kept * 4 + end % 4; }
+  uint query(uint r) const { return (head + r) * 256; }
+  uint key(uint i) const {
+    return i < kept * 4 ? blocks[i / 4] * 4 + i % 4 : min(end - 1, complete * 4 + i % 4);
+  }
+  uint visible(uint) const { return count(); }
+  uint block_end(uint) const { return count(); }
+};
+constant uint SELECTED_PARTS = 4, SELECTED_KEYS = 4;
+typedef Window<1, SELECTED_PARTS, SELECTED_KEYS> SelectedWindow;
+
+inline SelectedKeys selected_keys(device const uint *selected, uint row, uint kv, uint start) {
+  uint end = start + row + 1, complete = end / 4;
+  return {selected + row * 512, (row * 2 + kv) * 8, min(complete, 512u), complete, end};
+}
+
+// The same buffers and results as below, from two SIMD groups. Each scores
+// half of a window's keys, then sums 128 output channels over all of them.
+#define SELECTED(NAME)                                                         \
+  kernel void NAME(device const B *query, device const B *keys,                \
+                   device const B *values, device const uint *selected,        \
+                   device float *partial, PARAM, GROUP, LANE,                  \
+                   uint sg [[simdgroup_index_in_threadgroup]]) {               \
+    threadgroup SelectedWindow window;                                         \
+    selected_partial(query, keys, values, selected, partial, p, g, lane, sg, window); \
+  }
+inline void selected_partial(device const B *query, device const B *keys,
+                             device const B *values, device const uint *selected,
+                             device float *partial, constant uint *p, uint3 g,
+                             uint lane, uint sg, threadgroup SelectedWindow &window) {
+  uint base = g.x * (p[2] ? p[2] : p[0] + p[1]) * 256;
+  uint2 at = block_coord(lane);
+  SelectedKeys source = selected_keys(selected, g.y, g.x, p[0]);
+  Attention<1, 4> sums;
+  attend(query, CacheBF16{keys + base}, CacheBF16{values + base}, source, 0,
+         source.count(), at, sg, window, sums);
+  device float *record = partial + (source.head + at.y) * 258;
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < 32; ++i)
+    record[sg * 128 + at.x * 4 + i / 8 * 32 + i % 8] =
+        sums.out[0][i / 8][i % 4].thread_elements()[i % 8 / 4];
+  if (!sg && !at.x) {
+    record[256] = 0;
+    record[257] = sums.denom[0];
+  }
+}
+SELECTED(attention_selected)
+// Prefetching is a matter of register use in the kernels below.
+SELECTED(attention_selected_prefetch)
+SELECTED(attention_selected_prefetch_values)
+
+// The same with the gate applied, over either cache format.
+template <typename CACHE>
+inline void selected_gated(device const B *query, CACHE keys, CACHE values,
+                           device const uint *selected, device const B *qgate,
+                           device B *out, constant uint *p, uint3 g, uint lane,
+                           uint sg, threadgroup SelectedWindow &window) {
+  uint2 at = block_coord(lane);
+  SelectedKeys source = selected_keys(selected, g.x, g.y, p[0]);
+  Attention<1, 4> sums;
+  attend(query, keys, values, source, 0, source.count(), at, sg, window, sums);
+  float inverse = 1.f / sums.denom[0];
+  uint head = source.head + at.y, channel = sg * 128 + at.x * 4;
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < 32; ++i) {
+    uint c = channel + i / 8 * 32 + i % 8;
+    out[head * 256 + c] =
+        B(sums.out[0][i / 8][i % 4].thread_elements()[i % 8 / 4] * inverse) *
+        gate_probability(qgate[head * 512 + 256 + c]);
+  }
+}
+kernel void attention_selected_fast(device const B *query, device const B *keys,
+                                    device const B *values, device const uint *selected,
+                                    device const B *qgate, device B *out, PARAM, GROUP, LANE,
+                                    uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup SelectedWindow window;
+  uint base = g.y * (p[2] ? p[2] : p[0] + p[1]) * 256;
+  selected_gated(query, CacheBF16{keys + base}, CacheBF16{values + base}, selected, qgate,
+                 out, p, g, lane, sg, window);
+}
+kernel void attention_selected_fast_q4(device const B *query, device const uchar *keys,
+                                       device const uchar *values, device const uint *selected,
+                                       device const B *qgate, device B *out, PARAM, GROUP, LANE,
+                                       uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup SelectedWindow window;
+  uint base = g.y * (p[2] ? p[2] : p[0] + p[1]) * NVFP4_ROW_BYTES;
+  selected_gated(query, CacheNVFP4{keys + base}, CacheNVFP4{values + base}, selected, qgate,
+                 out, p, g, lane, sg, window);
+}
+#else
 // LOAD 0 gathers keys and values where they are used. LOAD 1 also reads the
 // next tile's token indices and all of a tile's key fragments before the dot
 // products. LOAD 2 also reads the tile's value fragments before the softmax.
@@ -877,6 +976,7 @@ kernel void attention_selected_fast(device const B *query,
         B(c3[slot] * inv_denom) * gate_probability(qgate[gbase + 96 + j]);
   }
 }
+#endif
 
 // The short masked attention path uses the original token position to assign
 // partitions. Compacting the winning keys first changes BF16 rounding.
@@ -1380,6 +1480,7 @@ kernel void attention_dense_vector_q4(device const B *q, device const uchar *k,
   }
 }
 
+#ifndef QD_MMA_TILES
 // Fast prefill sparse NAX attention over NVFP4 KV cache + fused SiLU gate.
 // Grid: (rows, 2, 1), width 64 (2 simdgroups, 128 output channels each).
 kernel void attention_selected_fast_q4(device const B *query,
@@ -1546,3 +1647,4 @@ kernel void attention_selected_fast_q4(device const B *query,
           B(acc[t][j] * inv_denom) * gate_probability(qgate[gbase + ch]);
     }
 }
+#endif
