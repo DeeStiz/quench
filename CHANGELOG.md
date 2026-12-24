@@ -2,6 +2,12 @@
 
 Changes in each release, newest first. The archives and their checksums are on the [releases page](https://github.com/DeeStiz/quench/releases).
 
+## Unreleased
+
+- **Schemas that kept the server busy without end.** A short `pattern` that repeats nothing, such as `^(((){999999}){999999}){999999}$`, now compiles at once. One that still takes too many steps is refused, and so is a tool argument whose choices refer to themselves without end.
+- **Large pictures.** Image edits and `image_b64` for videos take at most 16,384 pixels a side and 40 megapixels, as chat does. A small file could declare a size that took gigabytes to decode.
+- **Tokens of mixed scripts.** On Inkling-2, Muse Glimmer and Nemotron-H, a letter without case before capitals, as in `漢AB`, now splits as in Hugging Face tokenizers.
+
 ## 0.3.2
 
 - Compare native tiles, 8×8 SIMD-group matrix products and portable SIMD with [quench qualify --report](docs/hardware.md). The command needs no model and uploads nothing.
