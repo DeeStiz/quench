@@ -52,6 +52,8 @@ Quench uses three verification tiers (see [tests/README.md](tests/README.md)):
 
    Goals listed in [`mk/cpu-goals`](mk/cpu-goals) never open the Metal stage device and can run alongside a server. Some need local checkpoint headers, tokenizers, or reference checkouts (for example `make tokenizer-test chat-test MODEL=/path/to/checkpoint`).
 
+   `make mac-cpu-test` runs the HTTP server's checks, which need macOS but no model. Run it after changing the server.
+
 3. **Exclusive GPU checks** (macOS only):
 
    Tests that run Metal kernels or launch an engine (`make stage-test`, `make metal41-test`, adapter `*-parity-test` and `*-gpu-test` targets) need an idle GPU. Stop or drain any running `quench-server` first so two large GPU processes do not compete for memory. If your environment configures `quench-build`, wrap GPU commands in `quench-build gpu --consumers-paused -- ...` or `quench-build benchmark --consumers-paused -- ...`.
