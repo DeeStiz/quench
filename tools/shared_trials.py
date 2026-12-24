@@ -113,9 +113,11 @@ def run():
     if os.getenv("QUENCH_SLOT") != "exclusive" or subprocess.call(
             ["pgrep", "-x", "quench-server"]) != 1:
         raise SystemExit("requires a stopped service and an exclusive slot")
+    label = os.getenv("QUENCH_SERVICE_LABEL")
+    if not label:
+        raise SystemExit("set QUENCH_SERVICE_LABEL to the label of the server's LaunchAgent")
     for _ in range(20):
-        label = f"gui/{os.getuid()}/com.deestiz.quench-server"
-        job = subprocess.run(["launchctl", "print", label], capture_output=True)
+        job = subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/{label}"], capture_output=True)
         port = subprocess.run(["lsof", "-nP", "-iTCP:8090", "-sTCP:LISTEN"], capture_output=True)
         if job.returncode and port.returncode == 1 and subprocess.call(["pgrep", "-x", "quench-server"]) == 1:
             break

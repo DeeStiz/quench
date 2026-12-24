@@ -3,12 +3,14 @@
 usage: release_files.py readme OUT                          the archive's README
        release_files.py formula ARCHIVE_SHA256 OUT          the Homebrew formula
        release_files.py notes ARCHIVE_SHA256 COMMIT OUT     the text of the GitHub release
+       release_files.py clean                               fail if a tracked file has uncommitted changes
 
 The version comes from VERSION and the changes from its section in CHANGELOG.md.
 """
 
 from pathlib import Path
 import re
+import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -57,7 +59,20 @@ def notes(sha256: str, commit: str) -> str:
     return with_full_links(text)
 
 
+def check_clean(root: Path = ROOT) -> None:
+    """A release must be built from the commit that its programs name."""
+    status = subprocess.run(["git", "-C", str(root), "status", "--porcelain", "--untracked-files=no"],
+                            capture_output=True, text=True)
+    if status.returncode:
+        raise SystemExit(f"cannot tell whether the tree is clean: {status.stderr.strip()}")
+    if status.stdout:
+        raise SystemExit(f"uncommitted changes:\n{status.stdout}Commit them, or pass RELEASE_ALLOW_DIRTY=1 "
+                         "for a test archive.")
+
+
 def main(arguments: list[str]) -> None:
+    if arguments == ["clean"]:
+        return check_clean()
     writers = {"readme": (readme, 0), "formula": (formula, 1), "notes": (notes, 2)}
     writer, count = writers.get(arguments[0] if arguments else "", (None, 0))
     if writer is None or len(arguments) != count + 2:

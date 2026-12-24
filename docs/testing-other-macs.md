@@ -1,6 +1,6 @@
 # Test Quench on another Mac
 
-An [M1 Max report](https://github.com/DeeStiz/quench/issues/51#issuecomment-8015445618) found Qwen4 incorrect at five rows and nonfinite at nine on 0.3.0. Please include [`quench check --kernels`](hardware.md#check-metal-kernels) results with new reports. M1 to M4 have everything it needs [on paper](hardware.md), and M6 should work too, but support remains unverified. If you have one of these Macs, a test takes about 15 minutes. Every run so far was also on macOS 27, so a report from macOS 26 helps whatever the chip.
+An [M1 Max report](https://github.com/DeeStiz/quench/issues/51#issuecomment-8015445618) found Qwen4 incorrect at five rows and nonfinite at nine on 0.3.0. On 0.3.1 the same Mac [matched](https://github.com/DeeStiz/quench/issues/51#issuecomment-8018645960) at prompt chunks of 4 and 5 and ran out of time at 9. 0.3.2 awaits a retest. Please include [`quench check --kernels`](hardware.md#check-metal-kernels) results with new reports. M1 to M4 have everything it needs [on paper](hardware.md), and M6 should work too, but support remains unverified. If you have one of these Macs, a test takes about 15 minutes. Every run so far was also on macOS 27, so a report from macOS 26 helps whatever the chip.
 
 You need macOS 26.2 or newer and at least 8 GB of memory.
 

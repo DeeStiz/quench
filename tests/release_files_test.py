@@ -2,7 +2,10 @@
 
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -56,6 +59,41 @@ class ReleaseFilesTests(unittest.TestCase):
         self.assertTrue(images)
         for image in images:
             self.assertIn(image, rules)
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_refuses_uncommitted_changes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            def git(*arguments):
+                subprocess.run(["git", "-C", folder, "-c", "user.name=t", "-c", "user.email=t@example.com",
+                                "-c", "commit.gpgsign=false", *arguments], check=True, capture_output=True)
+            source = Path(folder, "source")
+            with self.assertRaisesRegex(SystemExit, "cannot tell"):
+                release_files.check_clean(Path(folder))
+            git("init")
+            source.write_text("a")
+            git("add", "source")
+            git("commit", "-m", "a")
+            Path(folder, "untracked").write_text("b")
+            release_files.check_clean(Path(folder))
+            source.write_text("b")
+            with self.assertRaisesRegex(SystemExit, "RELEASE_ALLOW_DIRTY"):
+                release_files.check_clean(Path(folder))
+
+    def test_release_starts_with_the_clean_check(self):
+        rules = (ROOT / "mk/release.mk").read_text(encoding="utf-8")
+        recipe = rules[rules.index("\nrelease:\n"):]
+        self.assertLess(recipe.index("release_files.py clean"), recipe.index("rm -f"))
+
+    def test_every_fallback_library_is_rebuilt_and_checked(self):
+        rules = (ROOT / "mk/release.mk").read_text(encoding="utf-8")
+        built = set(re.findall(r"^(build/stages[\w-]*\.metallib)[ :]", (ROOT / "Makefile").read_text(encoding="utf-8")
+                               + (ROOT / "mk/tiles.mk").read_text(encoding="utf-8"), re.M))
+        self.assertGreaterEqual(len(built), 3)
+        listed = re.search(r"^RELEASE_LIBRARIES := (.*)$", rules, re.M)
+        self.assertEqual(set(listed[1].split()) if listed else set(), built)
+        for use in ("RELEASE_METALLIBS := $(RELEASE_LIBRARIES)", "@cp $(RELEASE_BINS) $(RELEASE_LIBRARIES)"):
+            self.assertIn(use, rules)
+        self.assertRegex(rules, r"shader_version_test\.py .*\$\(RELEASE_LIBRARIES\)")
 
     def test_minimum_macos_is_the_same_everywhere(self):
         minimum = re.search(r"^MACOS_MIN \?= (\S+)", (ROOT / "Makefile").read_text(encoding="utf-8"), re.M)[1]

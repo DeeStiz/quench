@@ -1,5 +1,6 @@
 // quench-server --help, grouped. tests/options_doc_test.py checks that every
 // option the parser accepts is here and in docs/server.md.
+#include "docs_url.h"
 #include "server_internal.h"
 
 #include <stdio.h>
@@ -95,7 +96,7 @@ int server_help(void) {
        "Serves OpenAI- and Anthropic-compatible APIs at http://127.0.0.1:8090/v1.\n"
        "MODEL is a folder, or the name of a model that quench list shows. MODEL is the\n"
        "only thing you need; quench serve MODEL also picks a draft model and a context\n"
-       "that fits. Defaults are in brackets. Details: docs/server.md");
+       "that fits. Defaults are in brackets.\nDetails: " QD_DOCS "server.md");
   for (size_t i = 0; i < sizeof k_help / sizeof *k_help; ++i)
     if (k_help[i].help)
       printf("  %-32s %s\n", k_help[i].option, k_help[i].help);

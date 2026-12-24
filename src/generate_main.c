@@ -18,6 +18,7 @@
 // Prints one JSON object whose fields follow tools/native_generate.py. With
 // --repeat, one per line: each request starts from an empty context.
 #include "adapter.h"
+#include "docs_url.h"
 #include "engine.h"
 #include "generate_options.h"
 #include "int8_prefill.h"
@@ -62,7 +63,7 @@ static int help(void) {
   puts("usage: quench-generate MODEL (--ids ID... | --ids-stdin) [options]\n\n"
        "Runs one greedy request from token IDs and prints JSON, for tests and\n"
        "measurements. To ask a question in text, use quench run MODEL \"question\".\n"
-       "Details: docs/fixed-token-generation.md\n\n"
+       "Details: " QD_DOCS "fixed-token-generation.md\n\n"
        "Request\n"
        "  --ids ID...                    Prompt token IDs\n"
        "  --ids-stdin                    Read the prompt as a JSON array\n"
