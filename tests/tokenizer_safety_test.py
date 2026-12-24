@@ -3,9 +3,9 @@
 A tokenizer comes with a downloaded checkpoint, so a wrong file must be refused
 with a message or read correctly: never write past an array, spin on a full
 hash table or hand the engine an ID that does not exist. The command line under
-test is built with AddressSanitizer where the compiler has it.
+test is built with AddressSanitizer and UBSan (mk/sanitize.mk).
 
-    $PY tests/tokenizer_safety_test.py build/tokenizer_cli_checked
+    $PY tests/tokenizer_safety_test.py build/sanitized/tokenizer_cli
 """
 import base64
 import itertools

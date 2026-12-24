@@ -458,6 +458,9 @@ tests/int8_prefill_test.c
 # Crafted tokenizer files (tests/tokenizer_safety_test.py builds them).
 mk/tokenizer_safety.mk
 tests/tokenizer_safety_test.py
+# The parsers under sanitizers, and damaged input for them (make sanitize-test).
+mk/sanitize.mk
+tests/parser_mutation_test.c
 # What strangers can do to quench-server (make server-access-test
 # server-http-test server-paths-test chat-utf8-test).
 mk/server_security.mk

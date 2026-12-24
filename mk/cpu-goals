@@ -46,6 +46,9 @@ qwen4-tokenizer-json-test
 tokenizer-rules-test
 tokenizer-reference-test
 tokenizer-safety-test
+sanitize-test
+sanitize-unit-test
+parser-mutation-test
 server-access-test
 server-http-test
 server-paths-test
