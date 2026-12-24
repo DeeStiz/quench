@@ -9,7 +9,7 @@ This covers the Metal stage device, which every chat adapter, the decision model
 | Mac | Apple GPU family | Status | Reason |
 | --- | --- | --- | --- |
 | Intel Macs, A-series GPUs up to family 6 | none, or 1–6 | Not supported | No Apple silicon GPU, or a family from before the Metal 4 programming model, which starts at family 7. |
-| M1 | 7 | Unverified | Apple documents every Metal feature the engine uses from family 7, but an M1 Max got wrong output from 0.3.0 and a partial match from 0.3.1, as described above. |
+| M1 | 7 | Unverified | Apple documents every Metal feature the engine uses from family 7, but an M1 Max got wrong output from 0.3.0. On 0.3.1 and 0.3.2 only part of the test finished, as described above. |
 | M2 | 8 | Expected to work, unverified | Documented capabilities only. |
 | M3 and M4 | 9 | Expected to work, unverified | Documented capabilities only. |
 | M5 | 10 | Supported | Verified on an M5 Max with 48 GiB. Base, Pro and other memory sizes are the same family and have not been run. |
@@ -79,7 +79,7 @@ All can be set explicitly on any chip (`--capacity`, `--chunk`, the other [tunin
 
 ## What is unverified on other chips
 
-- **Coverage.** The M1 Max reports do not establish correctness on family 7: no prompt chunk above 5 has finished there. Families 8, 9 and 11 still need native runs. Apple's offline compiler does turn the 543 kernels without tensor operations into machine code for M1, M2, M3 and M4 (`make older-gpu-test`). It cannot translate the other 98 for any GPU, the M5 included.
+- **Coverage.** The M1 Max reports do not establish correctness on family 7: above a prompt chunk of 5, only one round has finished there (512 rows on 0.3.2, all 128 tokens as expected). Families 8, 9 and 11 still need native runs. Apple's offline compiler does turn the 543 kernels without tensor operations into machine code for M1, M2, M3 and M4 (`make older-gpu-test`). It cannot translate the other 98 for any GPU, the M5 included.
 - **Tensor operations.** 98 of the 641 kernels, in 20 of the 35 stage shaders (`STAGE_AIR`), reach Metal Performance Primitives `matmul2d`. Apple's tables list tensors and machine-learning encoding from family 7, and the operation is resolved by the OS for the GPU at pipeline build time. Chips before the M5 run it without matrix units, more slowly ([which kernels, and the cost](#kernels-with-tensor-operations)).
 - **Thread groups.** Some Qwen4, NemoChonk, Nemotron-H and Gemma 4 kernels are dispatched with 512 or 1,024 threads in a group, and an M1 or M2 allows fewer when a kernel needs many registers. On December 22, 2026 the offline compiler's register counts put all 29 of them within the limit there. If one did not fit, the engine would stop with the kernel's name and both numbers.
 - **Token parity.** The layout of a cooperative tensor and the accumulation order inside `matmul2d` are the implementation's. Outputs on another family can differ in the last bits, and a greedy token can flip. Parity claims in the other documents are for the M5 Max.
