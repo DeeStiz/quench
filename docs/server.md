@@ -168,11 +168,44 @@ build/quench-server "$MODEL_DIR/Qwen4-35B-A3B-abliterated-oQ4-mtp" \
 
 Pass only the lanes you need and have on disk. One LLM engine is active at a time with its own capacity and KV precision; `--gpu-budget-gib` (default 32) coordinates overlapping LLM, image and video lanes, CPU/ONNX voice runs concurrently, and Qwen3-TTS loads on first request outside `--gpu-budget-gib` after a Metal headroom check.
 
-If you run the server as a persistent macOS LaunchAgent (`~/Library/LaunchAgents/<label>.plist`), killing the PID only restarts it. Use `launchctl` to manage it (and pause consumers / drain requests before restarting, since restarting discards cached conversations):
+A LaunchAgent starts the server at login and restarts it if it stops. This one serves one model from a Homebrew install. Put the name of an [installed model](commands.md#where-models-are-found) in place of `gemma-4-12B-it-4bit`, and any label you like in place of `local.quench.server`, in the file's name too. launchd doesn't expand `~`, so the shell fills in your home folder here:
 
-- Stop: `launchctl bootout gui/$(id -u)/<label>`
-- Start: `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/<label>.plist`
-- Reload a rebuilt binary: `launchctl kickstart -k gui/$(id -u)/<label>`
+```sh
+mkdir -p ~/Library/LaunchAgents
+cat > ~/Library/LaunchAgents/local.quench.server.plist <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>local.quench.server</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/homebrew/bin/quench</string>
+    <string>serve</string>
+    <string>gemma-4-12B-it-4bit</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>$HOME/Library/Logs/quench-server.log</string>
+  <key>StandardErrorPath</key>
+  <string>$HOME/Library/Logs/quench-server.log</string>
+</dict>
+</plist>
+EOF
+plutil -lint ~/Library/LaunchAgents/local.quench.server.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.quench.server.plist
+```
+
+The log is `~/Library/Logs/quench-server.log`. Killing the PID only restarts the server. Use `launchctl` to manage it (and pause consumers / drain requests before restarting, since restarting discards cached conversations):
+
+- Stop and unload: `launchctl bootout gui/$(id -u)/<label>`
+- Load and start: `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/<label>.plist`
+- Restart, for example after an update: `launchctl kickstart -k gui/$(id -u)/<label>`
+- Apply a changed plist: unload, then load
 
 With build routing configured, `quench-build restart --consumers-paused` wraps draining and restarting. Check health and the effective catalog (including per-model `context_length`, `quench.kv_cache`, `quench.capabilities` and `quench.memory`) after startup or recalibration:
 
@@ -429,6 +462,7 @@ Start with the tokenizer, chat and loop checks. Reuse, parking, sampling, scratc
 | `make mistral5-server-test PYTHON=...` | The Mistral 5 chat path through the real HTTP code with no weights and no GPU (`build/quench-server-stub`, NemoChonk's `params.json` and `tekken.json`): rendered prompts against mistral-common 2.0.0rc1 for system, two turns, every effort name and tools; refusals; parsed reasoning, content and tool calls, streamed and not; stops; switching and the prefix reuse flag. `PYTHON` needs mistral-common |
 | `quench-build gpu --consumers-paused -- build/venv/bin/python -I tests/nemochonk_server_test.py [--tts DIR]` | A private server with the primary and NemoChonk: chat, streaming, cached second turn, a tool round trip, a seeded retry, Qwen3-TTS's 503 beside it, switching back and `/health` |
 | `make server-access-test server-http-test server-paths-test chat-utf8-test` | [Who can use the server](#who-can-use-the-server) (Host and Origin rules), request deadlines, connection threads, lane library lookup and model output that is not UTF-8 (also in `make portable-test`) |
+| `make mac-cpu-test` | Every check of the HTTP server that needs macOS but no model, GPU or running server |
 | `make server-security-http-test` | The same through the real HTTP path with no model and no GPU: web pages and host names, a wrong key with a large body, 100 silent clients, invalid output and a downloaded folder with libraries of its own |
 | `make server-queue-http-test` | The queue through the real HTTP path with no model and no GPU: `build/quench-server-stub` is `src/server_main.c` over a scripted engine. Checks unchanged single-client replies, order of service, health and status during a generation, a queued model load, 429 and 503 with `Retry-After`, a queued client that leaves or only closes its write side, keep-alive comments and Glimmer-only OpenCode priority |
 | `python3.15 tools/bench_fairness.py MODE --url URL --model ID` | Against an isolated server: `replies` records a fixed set of replies to compare between builds, `fairness` times a short request behind another client's burst and `/health` meanwhile, `limits` fills the queue |

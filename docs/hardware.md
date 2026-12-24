@@ -2,14 +2,14 @@
 
 Quench decides whether it can run on a Mac from the GPU's capabilities. One function, `qd_hardware_support` in [`src/hardware_common.c`](../src/hardware_common.c), gives the verdict that the stage device enforces when it opens (`stage_open` in [`src/stage_device.m`](../src/stage_device.m)) and that [`build/quench check`](memory-planning.md) reports before anything is loaded.
 
-The reference machine is a 48 GiB M5 Max. A [community report on M1 Max](https://github.com/DeeStiz/quench/issues/51#issuecomment-8015445618) found wrong output at five prompt rows and nonfinite values at nine on 0.3.0. Other rows are capability estimates. If you have another Mac, [you can test it](testing-other-macs.md).
+The reference machine is a 48 GiB M5 Max. A [community report on M1 Max](https://github.com/DeeStiz/quench/issues/51#issuecomment-8015445618) found wrong output at five prompt rows and nonfinite values at nine on 0.3.0. On 0.3.1 all six native tile checks [failed there](https://github.com/DeeStiz/quench/issues/51#issuecomment-8018645960), so Quench used its portable kernels: at prompt chunks of 4 and 5 the replies matched 128 of 128 tokens in three rounds each. Chunk 9 did not finish within the eight-minute limit, and 512 and 2,048 did not run. Prompts were slow, with first tokens after 11.1 and 27.9 seconds. 0.3.2 awaits a retest on that Mac. Other rows are capability estimates. If you have another Mac, [you can test it](testing-other-macs.md).
 
 This covers the Metal stage device, which every chat adapter, the decision model and ACE-Music run on. The image, video and voice lanes use MLX C and ONNX Runtime and were not examined here. Fish speech ([`src/fish_gpu.m`](../src/fish_gpu.m)) and the vision tower ([`src/vision_metal.m`](../src/vision_metal.m)) open their own Metal 3 queue and do not consult the verdict.
 
 | Mac | Apple GPU family | Status | Reason |
 | --- | --- | --- | --- |
 | Intel Macs, A-series GPUs up to family 6 | none, or 1–6 | Not supported | No Apple silicon GPU, or a family from before the Metal 4 programming model, which starts at family 7. |
-| M1 | 7 | Expected to work, unverified | Apple documents every Metal feature the engine uses from family 7. The new tile paths still need testing on M1. |
+| M1 | 7 | Unverified | Apple documents every Metal feature the engine uses from family 7, but an M1 Max got wrong output from 0.3.0 and a partial match from 0.3.1, as described above. |
 | M2 | 8 | Expected to work, unverified | Documented capabilities only. |
 | M3 and M4 | 9 | Expected to work, unverified | Documented capabilities only. |
 | M5 | 10 | Supported | Verified on an M5 Max with 48 GiB. Base, Pro and other memory sizes are the same family and have not been run. |
@@ -79,7 +79,7 @@ All can be set explicitly on any chip (`--capacity`, `--chunk`, the other [tunin
 
 ## What is unverified on other chips
 
-- **Coverage.** The M1 Max report does not establish correctness on family 7. Families 8, 9 and 11 still need native runs. Apple's offline compiler does turn the 543 kernels without tensor operations into machine code for M1, M2, M3 and M4 (`make older-gpu-test`). It cannot translate the other 98 for any GPU, the M5 included.
+- **Coverage.** The M1 Max reports do not establish correctness on family 7: no prompt chunk above 5 has finished there. Families 8, 9 and 11 still need native runs. Apple's offline compiler does turn the 543 kernels without tensor operations into machine code for M1, M2, M3 and M4 (`make older-gpu-test`). It cannot translate the other 98 for any GPU, the M5 included.
 - **Tensor operations.** 98 of the 641 kernels, in 20 of the 35 stage shaders (`STAGE_AIR`), reach Metal Performance Primitives `matmul2d`. Apple's tables list tensors and machine-learning encoding from family 7, and the operation is resolved by the OS for the GPU at pipeline build time. Chips before the M5 run it without matrix units, more slowly ([which kernels, and the cost](#kernels-with-tensor-operations)).
 - **Thread groups.** Some Qwen4, NemoChonk, Nemotron-H and Gemma 4 kernels are dispatched with 512 or 1,024 threads in a group, and an M1 or M2 allows fewer when a kernel needs many registers. On December 22, 2026 the offline compiler's register counts put all 29 of them within the limit there. If one did not fit, the engine would stop with the kernel's name and both numbers.
 - **Token parity.** The layout of a cooperative tensor and the accumulation order inside `matmul2d` are the implementation's. Outputs on another family can differ in the last bits, and a greedy token can flip. Parity claims in the other documents are for the M5 Max.
@@ -181,7 +181,6 @@ Metal 4 needs macOS 26. The floor is 26.2 because the library is built with that
 
 ## Not built
 
-- **A SIMD-group fallback for `matmul2d`.** Rewriting the tensor call sites (34 declarations when audited on December 16, 2026) as explicit SIMD-group arithmetic is neither small nor equivalent on paper: the accumulation order would differ from the tensor operation's, and so could tokens. Apple's tables list tensors from family 7, so the fallback is not needed to load. It would matter only if `matmul2d` were slow on M1–M4 for lack of matrix units, and others found that it is not. On an M4 Max it ran 1.05 to 1.21 times as fast as SIMD-group matrices ([Rigel](https://arxiv.org/abs/2606.12765)). llama.cpp keeps its own tensor kernels off before the M5 because they gained nothing there: an M2 Ultra was about 5% slower and an M4 Max no different ([source](https://github.com/ggml-org/llama.cpp/blob/master/ggml/src/ggml-metal/ggml-metal-device.m)). M1 and M3 have no published figure.
 - **A separate library per capability.** On December 16, 2026 ten of the 26 shaders compiled without tensors at MSL 3.2 and macOS 15. Splitting them out would change the library the M5 loads, and with it every saved tuning profile, for no supported configuration.
 - **A lower deployment target**, for the reason [above](#the-macos-floor).
 
@@ -202,6 +201,8 @@ Metal 4 needs macOS 26. The floor is 26.2 because the library is built with that
 Stop the server and other GPU work first. Run `quench qualify --report > tiles.json` without a model. This returns success if a combination passes. For plain text use `quench check --kernels`, which fails if any backend fails. The JSON contains Quench version, chip generation, GPU family, macOS major and minor, thermal state (0 is nominal), measurement status, per-operation CPU checks, GPU microseconds and choices. It contains no model data, serial numbers or paths. Nothing is uploaded. Inspect the file before attaching it to a [hardware report](testing-other-macs.md).
 
 The shared stage checks nine register products, Q4 and Q8 projections from one row through boundaries up to 2,048 and causal BF16 attention. The short groups cover 5–8 rows, tiny groups 1–4, staged groups 32 padded rows and wide groups larger padded inputs. Attention timings cover 5 and 127 keys. Other users of the handwritten 16×32 layout share its product check. Operations whose layout Metal manages itself stay unchanged. Run [model diagnostics](commands.md#diagnose-a-model) separately for output accuracy.
+
+Others found native `matmul2d` no slower than SIMD-group matrices before the M5: on an M4 Max it ran 1.05 to 1.21 times as fast ([Rigel](https://arxiv.org/abs/2606.12765)), and llama.cpp keeps its own tensor kernels off there because an M2 Ultra was about 5% slower with them and an M4 Max no different ([source](https://github.com/ggml-org/llama.cpp/blob/master/ggml/src/ggml-metal/ggml-metal-device.m)). M1 and M3 have no published figure.
 
 A passing native operation stays native. Otherwise Quench compares FP32 shuffle accumulation with 8×8 SIMD-group matrix multiplication. The latter must pass and beat a working shuffle implementation by over 5% on the median of three warmed samples, at both lengths for attention. Untimed groups keep a working shuffle fallback. Quench checks the assembled route before caching it and refuses uncovered groups. Pipeline warmup and lazy compilation use the same policy. The cache in `~/.quench/tuning/tiles-*` includes the version, GPU, OS build and all three libraries. Each new process repeats short checks.
 
