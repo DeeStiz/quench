@@ -14,7 +14,7 @@ Runs in seconds on Linux or macOS without a GPU, server, or model weights:
 
 ## Local CPU Checks Using Installed Headers/Tokenizers (`mk/cpu-goals`)
 Run locally on the Mac alongside a live `quench-server` (never open the Metal stage device):
-- `*-chat-test`, `*-tokenizer-test`, `server-queue-http-test`, `reply-form-http-test`, `server-security-http-test`, `server-lanes-test`, `server-embedding-test`, `anthropic-http-test`, `engine-abi-test`.
+- `*-chat-test`, `*-tokenizer-test`, `server-queue-http-test`, `reply-form-http-test`, `server-security-http-test`, `server-lanes-test`, `server-media-http-test`, `server-embedding-test`, `anthropic-http-test`, `engine-abi-test`.
 
 ## Exclusive GPU Suites (`quench-build gpu --consumers-paused -- make <goal>`)
 Require stopping or draining the live `quench-server` on port 8090:

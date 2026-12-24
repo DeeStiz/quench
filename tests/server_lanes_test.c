@@ -6,10 +6,12 @@
 #include <CoreGraphics/CoreGraphics.h>
 #include <ImageIO/ImageIO.h>
 #include <assert.h>
+#include <fcntl.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static atomic_int g_llm_evicts;
@@ -244,9 +246,62 @@ static void test_media_helpers(void) {
   size_t file_len = 0;
   char model[64] = {0};
   assert(qm_multipart_extract(ct, (const uint8_t *)mp, sizeof mp - 1, &file_ptr,
-                              &file_len, model, sizeof model) == 0);
+                              &file_len, model, sizeof model, NULL, NULL) == 0);
   assert(strcmp(model, "qwen3-asr") == 0);
   assert(file_len == 16 && memcmp(file_ptr, "RIFF", 4) == 0);
+}
+
+// The video child gets its slot, a PATH with Homebrew and no descriptor of the
+// server's. A script stands in for quench-media: its "video" says what it saw.
+static void test_video_child(void) {
+  char script[128], out[256] = "", error[512];
+  snprintf(script, sizeof script, "/tmp/quench-video-test-%d.sh", (int)getpid());
+  int kept = open("/dev/null", O_RDONLY); // no close-on-exec, as accept() leaves a client
+  int high = fcntl(kept, F_DUPFD, 9);
+  assert(kept >= 0 && high == 9);
+  FILE *f = fopen(script, "w");
+  assert(f != NULL);
+  fputs("#!/bin/sh\n"
+        "while [ \"$1\" != --output ]; do shift; done\n"
+        "{ echo \"slot=$QUENCH_SLOT home=$HOME\"\n"
+        "  case $PATH in */opt/homebrew/bin*) echo path=ok;; esac\n"
+        "  (: <&9) 2>/dev/null && echo leaked || echo closed; } > \"$2\"\n"
+        "echo 'step 1/1' >&2\n"
+        "[ \"$QUENCH_TEST_FAIL\" ] && { echo 'no such luck' >&2; exit 3; }\n"
+        "exit 0\n", f);
+  fclose(f);
+  assert(!chmod(script, 0700));
+  const char *old_path = getenv("PATH");
+  char *path = strdup(old_path ? old_path : "/usr/bin:/bin");
+  setenv("PATH", "/usr/bin:/bin", 1);
+  setenv("QUENCH_SLOT", "shared", 1);
+  qm_video_request req = {.media_bin = script, .model_dir = "/tmp", .prompt = "x",
+                          .width = 512, .height = 512, .seconds = 1};
+  qm_video_result video;
+  int rc = qm_video_generate(&req, &video, error, sizeof error);
+  if (rc)
+    fprintf(stderr, "%s\n", error);
+  assert(!rc && video.mp4_len < sizeof out);
+  memcpy(out, video.mp4_data, video.mp4_len);
+  qm_video_result_free(&video);
+  char want[256];
+  snprintf(want, sizeof want, "slot=exclusive home=%s\npath=ok\nclosed\n", getenv("HOME"));
+  if (strcmp(out, want))
+    fprintf(stderr, "the child saw %s", out);
+  assert(!strcmp(out, want));
+  // Its last words and its exit status come back.
+  setenv("QUENCH_TEST_FAIL", "1", 1);
+  assert(qm_video_generate(&req, &video, error, sizeof error) &&
+         strstr(error, "exit 3") && strstr(error, "no such luck"));
+  unsetenv("QUENCH_TEST_FAIL");
+  assert(!strcmp(getenv("QUENCH_SLOT"), "shared") && !strcmp(getenv("PATH"), "/usr/bin:/bin"));
+  unlink(script);
+  assert(qm_video_generate(&req, &video, error, sizeof error) && strstr(error, script));
+  setenv("PATH", path, 1);
+  unsetenv("QUENCH_SLOT");
+  free(path);
+  close(kept);
+  close(high);
 }
 
 // --- Test 7: I2V image normalization (aspect-ratio center-crop + resize) ---
@@ -337,6 +392,7 @@ int main(void) {
   test_three_lane_video_eviction();
   test_media_helpers();
   test_normalize_png();
+  test_video_child();
   puts("server_lanes_test: concurrent overlap, 3-lane eviction, base64, multipart, and I2V normalize passed");
   return 0;
 }
