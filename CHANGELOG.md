@@ -4,9 +4,10 @@ Changes in each release, newest first. The archives and their checksums are on t
 
 ## 0.3.4
 
-- **Short prompts on Macs without the M5's matrix units.** Wide prompt steps have a large fixed cost there, so a short Qwen4 prompt took almost as long as a much longer one. The server now measures once, at the first start with a model, where wide steps begin to pay off, and reads anything shorter four tokens at a time. That includes new chat turns and the end of a long prompt. On an M5 made to use an M1's kernels, the first token of a 29-token chat came after 0.15 s instead of 0.68 s. It has not been timed on an M1 yet.
+- **Short prompts on Macs without the M5's matrix units.** Wide prompt steps have a large fixed cost there, so a short Qwen4 prompt took almost as long as a much longer one. The server now measures once, at the first start with a model, where wide steps begin to pay off, up to 1,024 tokens, and reads anything shorter four tokens at a time. That includes new chat turns and the end of a long prompt. Reports from two M1 Max put the point where wide steps win near 590 and 680 tokens. On an M5 made to use an M1's kernels, the first token of a 29-token chat came after 0.15 s instead of 0.68 s. It has not been timed on an M1 yet.
 - **Muse Glimmer drafts on those Macs.** The server checks at most five drafted tokens at a time there unless `--dflash-max-rows` says otherwise. In the same test, replies went from 9 to 29 tokens/s.
-- **M1 results.** An M1 Max matched every token on 0.3.3 in each test that finished. The hardware guide and `quench check` say so.
+- **Kernel times in `quench diagnose`.** Loading the model no longer counts toward the ten seconds of each sample. On a 24-core M1 Max it used up nearly all of them. A sample without times now gives the reason.
+- **M1 results.** On an M1 Max with macOS 27, 0.3.3 gives the right output at every prompt chunk tested, but prompts are slow. The hardware guide and `quench check` say so.
 
 ## 0.3.3
 

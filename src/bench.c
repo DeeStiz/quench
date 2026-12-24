@@ -44,6 +44,7 @@ enum {
   MAX_LENGTHS = 8,
   MAX_ROUNDS = 20,
   MAX_STEP = 2048, // the engine's largest prompt step
+  SAMPLE_SECONDS = 10, // for one kernel profile, once its model is loaded
   SERVER_PORT = 8090
 };
 
@@ -532,7 +533,8 @@ done:
   return result;
 }
 
-// ids holds the prompt and then the expected reply, except for a profile.
+// ids holds the prompt and then the expected reply, except for a profile. That
+// runs under the caller's alarm, which is cut to SAMPLE_SECONDS after loading.
 static void run_length(bench *b, const uint32_t *ids, uint32_t rounds, outcome *o,
                        json_t *profiles) {
   char repeat[16], reply[16], step[16];
@@ -560,7 +562,7 @@ static void run_length(bench *b, const uint32_t *ids, uint32_t rounds, outcome *
   double started = cli_now();
   FILE *in = tmpfile(), *err = tmpfile(), *lines = NULL;
   if (!in || !err || pipe(out) || !(lines = fdopen(out[0], "r"))) {
-    snprintf(o->note, sizeof o->note, "%s", strerror(errno));
+    snprintf(o->note, sizeof o->note, "%s", profiles ? "generation failed" : strerror(errno));
     if (in)
       fclose(in);
     if (err)
@@ -603,10 +605,15 @@ static void run_length(bench *b, const uint32_t *ids, uint32_t rounds, outcome *
   size_t room = 0;
   json_t *sample = NULL;
   while (pid > 0 && getline(&line, &room, lines) > 0) {
-    if (!profiles)
+    if (!profiles) {
       add_round(b, line, ids + o->length, o);
-    else if (!sample)
+    } else if (!strncmp(line, "{\"loaded\"", 9)) {
+      unsigned left = alarm(SAMPLE_SECONDS);
+      if (left && left < SAMPLE_SECONDS)
+        alarm(left);
+    } else if (!sample) {
       sample = read_samples(line, b->step);
+    }
   }
   free(line);
   fclose(lines);
@@ -616,8 +623,13 @@ static void run_length(bench *b, const uint32_t *ids, uint32_t rounds, outcome *
     ;
   child = 0;
   if (profiles) {
-    if (sample && !timed_out && WIFEXITED(status) && !WEXITSTATUS(status))
+    int finished = pid > 0 && WIFEXITED(status) && !WEXITSTATUS(status);
+    if (sample && !timed_out && finished)
       json_array_append(profiles, sample);
+    else
+      snprintf(o->note, sizeof o->note, "%s", timed_out  ? "timed out"
+                                              : finished ? "no usable counters"
+                                                         : "generation failed");
     json_decref(sample);
     fclose(err);
     return;
@@ -1208,14 +1220,23 @@ static int measure_model(int argc, char **argv, int diagnose) {
     bench probe = b;
     for (unsigned i = 0; prefix && i < 4 && !interrupted; ++i) {
       double left = deadline - cli_now();
-      if (left < 1 || runs[i].status != RAN)
-        continue;
       probe.step = i == 3 ? 128 : steps[i];
       outcome sample = {.length = 128};
-      timed_out = 0;
-      alarm(left > 10 ? 10 : (unsigned)left);
-      run_length(&probe, prefix, 1, &sample, r.profiles);
-      alarm(0);
+      if (runs[i].status != RAN) {
+        snprintf(sample.note, sizeof sample.note, "skipped");
+      } else if (left < 1) {
+        snprintf(sample.note, sizeof sample.note, "diagnostic budget exhausted");
+      } else {
+        timed_out = 0;
+        alarm((unsigned)left);
+        run_length(&probe, prefix, 1, &sample, r.profiles);
+        alarm(0);
+      }
+      if (!sample.note[0] || interrupted)
+        continue;
+      fprintf(stderr, "  no kernel times for chunk %u: %s\n", probe.step, sample.note);
+      json_array_append_new(r.profiles, json_pack("{s:i,s:i,s:s}", "chunk", (int)probe.step,
+                                                  "prompt", 128, "reason", sample.note));
     }
     free(prefix);
   }

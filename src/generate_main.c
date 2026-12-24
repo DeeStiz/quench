@@ -331,6 +331,8 @@ int main(int argc, char **argv) {
       stage_profile_dispatches(0);
       incomplete = 1;
     }
+    puts("{\"loaded\": true}"); // quench diagnose starts its time limit here
+    fflush(stdout);
   }
   double ready = now();
   uint32_t *out = calloc(tokens, sizeof *out);

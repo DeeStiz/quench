@@ -20,6 +20,7 @@ int main(void) {
     assert(qd_prompt_rows(2048, 0, left) == (left < 2048 ? left : 2048));
     assert(qd_prompt_rows(2048, 512, left) ==
            (left < 4 ? left : left < 512 ? 4 : left < 2048 ? left : 2048));
+    assert(qd_prompt_rows(1024, 1024, left) == (left < 4 ? left : left < 1024 ? 4 : 1024));
     assert(qd_prompt_rows(3, 512, left) == (left < 3 ? left : 3)); // never wider than asked
   }
   // Position counts committed keys. The pending ID uses the first row.

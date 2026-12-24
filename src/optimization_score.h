@@ -28,16 +28,19 @@ static inline unsigned qd_normalize_plans(qd_candidate *plans, unsigned count,
 }
 
 // The prompt length below which four rows beat a wide chunk, on a line through
-// the difference of their times at two lengths. Setup is in both and drops
-// out. Near the result both take equally long, so an error there costs little.
+// the difference of their times at two lengths, which may cross past the second.
+// Setup is in both and drops out. Near the result both take equally long, so an
+// error there costs little. Never above chunk, so that no full chunk is split.
 static inline uint32_t qd_narrow_below(const uint32_t length[2], const double narrow[2],
-                                       const double wide[2]) {
+                                       const double wide[2], uint32_t chunk) {
+  uint32_t most = chunk < QD_NARROW_MOST ? chunk : QD_NARROW_MOST;
   double lead = wide[0] - narrow[0], late = wide[1] - narrow[1];
   if (!isfinite(lead + late) || !(lead > .05 * wide[0]))
     return 0;
-  if (late >= 0)
-    return length[1];
-  return length[0] + (uint32_t)((length[1] - length[0]) * lead / (lead - late));
+  if (late >= lead) // the lines never cross
+    return most;
+  double at = length[0] + (length[1] - length[0]) * lead / (lead - late);
+  return at < most ? (uint32_t)at : most;
 }
 
 static inline int qd_valid_cost(const qd_probe_result *r) {

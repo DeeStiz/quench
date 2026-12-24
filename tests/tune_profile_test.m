@@ -1,6 +1,7 @@
 // Exercise native profile parsing without opening a Metal device.
 #import "../src/tune_device.m"
 #import "../src/optimization_probe.m"
+#include "../src/verify_width.h"
 #include <assert.h>
 
 // The child protocol is also checked without launching a model. Fail closed
@@ -62,21 +63,46 @@ int main(void) {
     assert(clear_win(&reads[0], &reads[1]) && !clear_win(&reads[0], &reads[2]));
     reads[1].first_s[1] = 4.1; // both rounds must show it
     assert(!clear_win(&reads[0], &reads[1]));
-    // Seconds as an M1 Max might need, from its report in issue 51, then an M5
-    // on matrix kernels, where the lines cross early. A tie is no reason to switch.
-    const double m1_narrow[] = {1.2, 9.32}, m1_wide[] = {6.1, 10.04};
-    assert(qd_narrow_below(qd_narrow_lengths, m1_narrow, m1_wide) == 512);
+    // Two M1 Max from issue 51, with 32 and 24 GPU cores. The seconds at 512
+    // tokens are reported, those at 64 follow from the lengths each one ran.
+    const double m1_32_narrow[] = {1.17, 9.32}, m1_32_wide[] = {6.05, 10.04};
+    assert(qd_narrow_below(qd_narrow_lengths, m1_32_narrow, m1_32_wide, 2048) == 589);
+    const double m1_24_narrow[] = {1.39, 11.10}, m1_24_wide[] = {8.03, 12.94};
+    uint32_t below = qd_narrow_below(qd_narrow_lengths, m1_24_narrow, m1_24_wide, 2048);
+    assert(below == 683);
+    // That Mac measured 512 and 1,024 tokens too, on either side of the limit.
+    const uint32_t longer[] = {512, 1024};
+    const double longer_narrow[] = {11.10, 22.30}, longer_wide[] = {12.94, 18.55};
+    assert(qd_narrow_below(longer, longer_narrow, longer_wide, 2048) == 680);
+    assert(qd_prompt_rows(2048, below, 512) == 4 && qd_prompt_rows(2048, below, 1024) == 1024);
+    // A lead that shrinks slowly, not at all or grows ends at the cap.
+    const double fours[] = {1, 8}, slowly[] = {3, 9.9}, level[] = {3, 10}, grows[] = {3, 11};
+    assert(qd_narrow_below(qd_narrow_lengths, fours, slowly, 2048) == QD_NARROW_MOST);
+    assert(qd_narrow_below(qd_narrow_lengths, fours, level, 2048) == QD_NARROW_MOST);
+    assert(qd_narrow_below(qd_narrow_lengths, fours, grows, 2048) == QD_NARROW_MOST);
+    // Whatever the limit, a full chunk is one step.
+    for (uint32_t chunk = 512; chunk <= 2048; chunk *= 2) {
+      uint32_t limit = qd_narrow_below(qd_narrow_lengths, fours, level, chunk);
+      assert(limit <= chunk && qd_prompt_rows(chunk, limit, chunk) == chunk);
+      assert(qd_prompt_rows(chunk, limit, limit - 1) == 4);
+    }
+    // An M5 on matrix kernels, where the lines cross early. A tie is no reason
+    // to switch.
     const double m5_narrow[] = {.3, 2.3}, m5_wide[] = {.5, 1.1};
-    assert(qd_narrow_below(qd_narrow_lengths, m5_narrow, m5_wide) == 128);
-    assert(!qd_narrow_below(qd_narrow_lengths, m5_wide, m5_narrow));
-    assert(!qd_narrow_below(qd_narrow_lengths, m5_wide, m5_wide));
+    assert(qd_narrow_below(qd_narrow_lengths, m5_narrow, m5_wide, 2048) == 128);
+    assert(!qd_narrow_below(qd_narrow_lengths, m5_wide, m5_narrow, 2048));
+    assert(!qd_narrow_below(qd_narrow_lengths, m5_wide, m5_wide, 2048));
     const double bad[] = {NAN, 1};
-    assert(!qd_narrow_below(qd_narrow_lengths, bad, m5_wide));
+    assert(!qd_narrow_below(qd_narrow_lengths, bad, m5_wide, 2048));
     NSDictionary *rows = @{@"key": @"k", @"narrow_s": @[@.3, @2.3], @"wide_s": @[@.5, @1.1]};
-    assert(readNarrow(rows, @"k") == 128 && !readNarrow(rows, @"other") && !readNarrow(nil, @"k"));
-    assert(!readNarrow(@{@"key": @"k"}, @"k")); // no answer on this setup
-    assert(!readNarrow(@{@"key": @"k", @"narrow_s": @[@.3], @"wide_s": @[@.5, @1.1]}, @"k"));
-    assert(!readNarrow(@{@"key": @"k", @"narrow_s": @[@"x", @2], @"wide_s": @[@.5, @1.1]}, @"k"));
+    assert(readNarrow(rows, @"k", 2048) == 128 && !readNarrow(rows, @"other", 2048) &&
+           !readNarrow(nil, @"k", 2048));
+    // Records hold times, not the limit.
+    NSDictionary *m1 = @{@"key": @"k", @"narrow_s": @[@1.39, @11.1], @"wide_s": @[@8.03, @12.94]};
+    assert(readNarrow(m1, @"k", 2048) == below && readNarrow(m1, @"k", 512) == 512);
+    assert(!readNarrow(@{@"key": @"k"}, @"k", 2048)); // no answer on this setup
+    assert(!readNarrow(@{@"key": @"k", @"narrow_s": @[@.3], @"wide_s": @[@.5, @1.1]}, @"k", 2048));
+    assert(!readNarrow(@{@"key": @"k", @"narrow_s": @[@"x", @2], @"wide_s": @[@.5, @1.1]}, @"k", 2048));
     // An unfinished check keeps the chunk, and plans with the same one stay.
     qd_candidate wide[] = {{2048, 0, QD_VERIFY_FAMILY}, {4, 0, QD_VERIFY_FAMILY}, {2048, 8, QD_VERIFY_FAMILY}};
     assert(!keep_chunk(QD_ARCH_QWEN35, wide, 3, reads));
