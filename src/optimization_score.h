@@ -32,9 +32,19 @@ static inline int qd_valid_cost(const qd_probe_result *r) {
          r->total_s[0] > 0 && r->total_s[1] > 0;
 }
 
+// The chunk also limits speculative rows in several adapters. Only a
+// plain, unchanged decode route can disregard noise in decode time. The
+// comparison shares the engine's KV format, graph options and checkpoint.
+static inline int qd_plain_prefill_change(const qd_engine_options *e,
+                                          qd_candidate base, qd_candidate c) {
+  return e && base.chunk > 4 && c.chunk == 4 && c.verifier == base.verifier &&
+         !c.copy_gram && !base.copy_gram && !e->copy_gram && !e->depth &&
+         !e->dflash_dir && !e->batch_verify && !e->masked_attention &&
+         !e->prime_parts && !e->copy_limit && !e->vocab_limit;
+}
+
 // A large prefill gain must not hide a sustained decode regression or
 // material memory increase. Never protect a baseline with incorrect IDs.
-// Four prompt rows leave decoding as it was, so a difference there is noise.
 static inline int qd_plan_regressed(const qd_probe_result *base, const qd_probe_result *r) {
   double decode = base->decode_s[0] + base->decode_s[1];
   double first = base->first_s[0] + base->first_s[1];

@@ -28,6 +28,39 @@ For six additional alternating Gemma pairs with fresh tuning directories, median
 
 A and C were dropped afterwards, so the combined row is not what shipped. Neither ran on the M5, whose native kernels passed.
 
+### Decode guard and confirmation checks
+
+We compared four builds from `2e005bf` on the M5 Max. A limits the four-row decode exemption to plain decoding. B checks a provisional global change on 2,048 tokens. C is the test matrix below. Neither code change touches shaders, precision or generation loops.
+
+Median milliseconds from first-ID time plus decode wall time, excluding setup. Each native workload used four fresh processes per build, alternating forward and reverse order. Each generated 128 greedy IDs with BF16 KV. Compare within rows only.
+
+| Workload (input IDs) | Control | A | B | A+B |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen4 plain, intervals (25) | 1062.28 | 1064.95 | 1052.58 | 1057.44 |
+| Qwen4 embedded MTP, code review (1813) | 1019.39 | 1010.12 | 1005.23 | 1010.69 |
+| Qwen4 DFlash2 r12, intervals (25) | 546.86 | 548.21 | 546.29 | 546.89 |
+| Gemma 4 E2B, synthetic (32) | 504.61 | 500.62 | 504.49 | 502.11 |
+| Qwen3 0.6B, copy drafts (512) | 77.55 | 77.51 | 76.69 | 77.64 |
+
+The same local checkpoints were used throughout. Config SHA-256 prefixes for Qwen4-35B-A3B-abliterated-oQ4-mtp, Qwen4-35B-A3B-DFlash2-r12, gemma-4-e2b-it-4bit and Qwen3-0.6B-4bit were `ceec6164f00a`, `62812584d0cb`, `6397cb6eca41` and `15d3ac26c043`. The code review used the first 5,800 characters of `src/bench.c`. Copy inputs repeated the probe's 19-ID sequence with an eight-token copy gram. The 512-token native case proposed 110 copies. Native Metal allocations were unchanged, up to 21,559 MiB. These small timing differences do not establish a speedup. DFlash2 skips calibration and serves as a regression check.
+
+We also forced all 14 groups to MMA, then used the older mixed selection with scalar layout, dense and split attention and both GLU groups. Each path passed kernel qualification before the override. The following Qwen3 runs used two rounds per build. The 32- and 2,048-token cases pinned four rows to exercise capped copy verification.
+
+| Path and input IDs | Control (ms) | A | B | A+B |
+| --- | ---: | ---: | ---: | ---: |
+| MMA 512 | 404.65 | 404.53 | 401.27 | 405.41 |
+| Mixed 512 | 7960.52 | 7958.98 | 8113.78 | 8046.33 |
+| Native 32 | 211.50 | 206.41 | 208.28 | 207.07 |
+| Native 2048 | 1293.81 | 1315.76 | 1307.73 | 1314.66 |
+| MMA 32 | 205.34 | 207.30 | 207.24 | 207.94 |
+| MMA 2048 | 1292.90 | 1289.34 | 1284.91 | 1302.55 |
+| Mixed 32 | 205.58 | 207.26 | 207.81 | 207.76 |
+| Mixed 2048 | 1293.42 | 1296.16 | 1292.63 | 1297.20 |
+
+**Cold calibration.** Twelve Qwen3 server starts with isolated caches and 4,096 positions kept 2,048 rows on native (2.19–2.21 s) and MMA (0.67 s). On mixed, control and B chose four rows (18.59 and 51.64 s to serving). B added a 2,048-token check after 512 and 528. A and A+B kept 2,048 rows (18.72 and 18.49 s), so no longer check was needed. In A+B, four rows cut summed first-ID time from 15.696 to 0.547 s but raised summed decode time from 62.70 to 67.94 ms, beyond the 5% limit. This protects decode at a substantial cost to prompt speed on that forced path.
+
+The mixed 512-token comparison warmed from nominal to fair, with A+B decode down 6.9%. Four additional reversed pairs at fair, explicitly pinning the wide chunk, measured 1,797 versus 1,832 decode tokens/s and 7,845 versus 7,873 ms total (control versus A+B). The decode loss did not repeat. Across 152 generator runs every output matched its same-path, same-input control. Swap stayed at 1,861 MiB at window boundaries. The forced paths test kernels on M5 and cannot establish speed on M1–M4 or M6.
+
 ### Four rows against wide chunks
 
 M5 Max, macOS 27.3, live server stopped, `Swift-Qwen4-35B-A3B-oQ4e-mtp`, BF16 KV, no draft, `quench bench` with 128 reply tokens and an explicit `--chunk`. The kernel choice was forced in a private tuning directory. "0.3.2 on M1" puts the layout group and the four new groups on the scalar path and the other nine on matrix kernels, as 0.3.2 chose on the M1 Max. "Matrix" puts all 14 there. Two passes ran in opposite orders (4, 2,048, 512, then back), the second at thermal state fair. Seconds to the first token:

@@ -381,7 +381,7 @@ static NSString *planKey(qd_arch arch, const char *dir, const char *library,
   if (stage_tile_identity(library, tileKey, sizeof tileKey) < 0)
     return nil;
   NSArray *inputs = @[
-    @2, @(tileKey), @(QUENCH_VERSION "/" QUENCH_GIT_SHA), device, digest(binary), digest([NSData dataWithBytes:ns length:sizeof ns]),
+    @3, @(tileKey), @(QUENCH_VERSION "/" QUENCH_GIT_SHA), device, digest(binary), digest([NSData dataWithBytes:ns length:sizeof ns]),
     @(arch), @(e->capacity ? MIN(e->capacity, QD_PROBE_CAPACITY) : QD_PROBE_CAPACITY),
     @(e->depth), @(e->vocab_limit), @(e->prefill), @(e->kv_cache_q4),
     @(e->batch_verify), @(e->copy_limit), @(e->no_dspark), @(e->overlap), @(e->short_chunk),
@@ -408,7 +408,8 @@ static NSDictionary *planRecord(NSString *key, const qd_probe_result *r, unsigne
   return @{@"key": key, @"trials": rows};
 }
 
-static int readWinner(NSDictionary *profile, NSString *key, const qd_candidate *plans, unsigned count) {
+static int readWinner(NSDictionary *profile, NSString *key, const qd_engine_options *engine,
+                      const qd_candidate *plans, unsigned count) {
   NSArray *rows = profile[@"trials"];
   if (![profile[@"key"] isEqual:key] || ![rows isKindOfClass:NSArray.class] ||
       count > QD_MAX_CANDIDATES || rows.count != count)
@@ -423,8 +424,7 @@ static int readWinner(NSDictionary *profile, NSString *key, const qd_candidate *
       return -1;
     r[i].exact = [row[0] intValue];
     r[i].exercised = [row[1] intValue];
-    r[i].prefill_only = i && plans[i].chunk == 4 && plans[i].copy_gram == plans[0].copy_gram &&
-                        plans[i].verifier == plans[0].verifier;
+    r[i].prefill_only = i && qd_plain_prefill_change(engine, plans[0], plans[i]);
     for (int k = 0; k < 2; ++k) {
       for (int j = 2; j <= 6; j += 2)
         if (![row[j+k] isKindOfClass:NSNumber.class] || !([row[j+k] doubleValue] > 0))
@@ -494,7 +494,7 @@ void tune_optimize(qd_arch arch, tune_options options, const char *dir, const ch
       return;
     NSString *path = [directory() stringByAppendingPathComponent:
                                    [key stringByAppendingString:@".plans.json"]];
-    int winner = readWinner(readProfile(path), key, plans, count);
+    int winner = readWinner(readProfile(path), key, &effective, plans, count);
     BOOL cached = winner >= 0;
     // Only a server opening a model starts probes. Generator invocations
     // can reuse the result and never pay for an automatic model search.
@@ -509,7 +509,7 @@ void tune_optimize(qd_arch arch, tune_options options, const char *dir, const ch
       if (!qd_probe_candidates(arch, dir, library, &effective, plans, count, results) &&
           [key isEqual:planKey(arch, dir, library, &effective, plans, count)]) {
         NSDictionary *record = planRecord(key, results, count);
-        winner = readWinner(record, key, plans, count);
+        winner = readWinner(record, key, &effective, plans, count);
         if (winner >= 0)
           writeProfile(path, record);
       }

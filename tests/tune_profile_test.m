@@ -37,6 +37,25 @@ static void checkChildOutput(void) {
 int main(void) {
   @autoreleasepool {
     checkChildOutput();
+    assert(global_change(QD_ARCH_QWEN4, 2048, 4));
+    assert(!global_change(QD_ARCH_QWEN4, 2048, 1024));
+    assert(global_change(QD_ARCH_QWEN35, 2048, 1024));
+    assert(!global_change(QD_ARCH_QWEN35, 2048, 2048));
+    probe_sample ref = {.prefill="bf16", .first=1, .decode=1, .total=2, .peak=100};
+    probe_sample trial = {.prefill="bf16", .first=.4, .decode=1.1, .total=1.5, .peak=100};
+    assert(longer_win(&ref, &ref, &trial, 1) == 1);
+    assert(longer_win(&ref, &ref, &trial, 0) == 0);
+    trial.peak = 106;
+    assert(longer_win(&ref, &ref, &trial, 1) == 0);
+    trial.peak = 100;
+    trial.ids[39] = 7;
+    assert(longer_win(&ref, NULL, &trial, 1) == 0);
+    assert(longer_win(&ref, &ref, &trial, 1) == 0);
+    trial.ids[39] = 0;
+    assert(longer_win(&ref, NULL, &trial, 1) == 1);
+    trial.prefill = "int8";
+    assert(longer_win(&ref, &ref, &trial, 1) < 0);
+    assert(longer_win(&ref, &ref, &ref, 1) == 0);
     NSMutableSet *keys = [NSMutableSet set];
     NSString *fixture = @"src/tuning.h";
     for (NSString *gpu in @[
@@ -73,34 +92,47 @@ int main(void) {
     qd_probe_result results[] = {
       {1, 1, 0, {1, 1}, {.5,.5}, {.5,.5}, {100,100}},
       {1, 1, 0, {.8,.9}, {.4,.4}, {.4,.5}, {100,100}}};
+    qd_engine_options engine = {0};
     qd_candidate plans[] = {{2048, 0, QD_VERIFY_FAMILY}, {1024, 0, QD_VERIFY_FAMILY}};
     NSDictionary *record = planRecord(@"key", results, 2);
-    assert(readWinner(record, @"key", plans, 2) == 1);
-    assert(readWinner(record, @"stale", plans, 2) == -1);
-    assert(readWinner(record, @"key", plans, 1) == -1);
-    assert(readWinner(@{@"key": @"key", @"trials": @[@1]}, @"key", plans, 1) == -1);
+    assert(readWinner(record, @"key", &engine, plans, 2) == 1);
+    assert(readWinner(record, @"stale", &engine, plans, 2) == -1);
+    assert(readWinner(record, @"key", &engine, plans, 1) == -1);
+    assert(readWinner(@{@"key": @"key", @"trials": @[@1]}, @"key", &engine, plans, 1) == -1);
     qd_probe_result partial[] = {{0}, results[1]};
-    assert(readWinner(planRecord(@"key", partial, 2), @"key", plans, 2) == 1);
+    assert(readWinner(planRecord(@"key", partial, 2), @"key", &engine, plans, 2) == 1);
     partial[1].exact = 0;
-    assert(readWinner(planRecord(@"key", partial, 2), @"key", plans, 2) == -1);
+    assert(readWinner(planRecord(@"key", partial, 2), @"key", &engine, plans, 2) == -1);
     // Four rows read the prompt faster while decoding varies by 10%, as it did
     // between two runs of the same plan. Any other plan must not decode slower.
     qd_probe_result four[] = {{1, 1, 0, {1.255, 1.290}, {.948, .982}, {.307, .308}, {100, 100}},
                               {1, 1, 0, {1.099, 1.142}, {.761, .803}, {.338, .339}, {100, 100}}};
     record = planRecord(@"key", four, 2);
-    assert(readWinner(record, @"key", plans, 2) == 0);
+    assert(readWinner(record, @"key", &engine, plans, 2) == 0);
     plans[1].chunk = 4;
-    assert(readWinner(record, @"key", plans, 2) == 1);
+    assert(readWinner(record, @"key", &engine, plans, 2) == 1);
+    engine.depth = 2;
+    assert(readWinner(record, @"key", &engine, plans, 2) == 0);
+    engine.depth = 0;
+    plans[0].copy_gram = plans[1].copy_gram = 8;
+    assert(readWinner(record, @"key", &engine, plans, 2) == 0);
+    plans[0].copy_gram = plans[1].copy_gram = 0;
+    engine.dflash_dir = "draft";
+    assert(readWinner(record, @"key", &engine, plans, 2) == 0);
+    engine.dflash_dir = NULL;
+    engine.batch_verify = 1;
+    assert(readWinner(record, @"key", &engine, plans, 2) == 0);
+    engine.batch_verify = 0;
     plans[1].verifier = QD_VERIFY_ROWS_ONLY;
-    assert(readWinner(record, @"key", plans, 2) == 0);
+    assert(readWinner(record, @"key", &engine, plans, 2) == 0);
     plans[1].verifier = QD_VERIFY_FAMILY;
     four[1] = four[0]; // a tie keeps the wide chunk
-    assert(readWinner(planRecord(@"key", four, 2), @"key", plans, 2) == 0);
+    assert(readWinner(planRecord(@"key", four, 2), @"key", &engine, plans, 2) == 0);
     four[1].first_s[0] = four[1].first_s[1] = 2; // and so do slower prompts
     four[1].total_s[0] = four[1].total_s[1] = 2.3;
-    assert(readWinner(planRecord(@"key", four, 2), @"key", plans, 2) == 0);
+    assert(readWinner(planRecord(@"key", four, 2), @"key", &engine, plans, 2) == 0);
     results[1].exact = 0;
-    assert(readWinner(planRecord(@"key", results, 2), @"key", plans, 2) == 0);
+    assert(readWinner(planRecord(@"key", results, 2), @"key", &engine, plans, 2) == 0);
     results[1].total_s[0] = NAN;
     assert(!planRecord(@"key", results, 2));
     puts("Profile isolation and invalid candidate checks passed");

@@ -10,7 +10,7 @@
 
 typedef struct {
   int exact, exercised;
-  int prefill_only; // four prompt rows, otherwise the baseline
+  int prefill_only; // four prompt rows with an unchanged plain decode route
   double total_s[2], first_s[2], decode_s[2];
   uint64_t peak_bytes[2];
 } qd_probe_result;
