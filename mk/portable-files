@@ -349,6 +349,7 @@ tests/verify_width_test.c
 tests/graph_cache_test.c
 tests/manifest_lint_test.py
 tests/repo_hygiene_test.py
+tests/README.md
 mk/engine.mk
 tests/engine_abi_test.py
 tests/native_engine_reset_test.py
@@ -405,6 +406,7 @@ src/cli.c
 src/cli.h
 src/model_dirs.c
 src/model_dirs.h
+src/docs_url.h
 src/program_path.h
 src/bench.c
 src/bench.h

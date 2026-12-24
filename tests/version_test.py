@@ -25,7 +25,7 @@ class VersionTests(unittest.TestCase):
             if name == "quench":
                 flags.append("version")
             pattern = re.compile(
-                rf"^{re.escape(name)} {re.escape(version)}(?: \([0-9a-f]{{7,40}}\))?$"
+                rf"^{re.escape(name)} {re.escape(version)}(?: \([0-9a-f]{{7,40}}(?:-dirty)?\))?$"
             )
             for flag in flags:
                 with self.subTest(binary=name, flag=flag):

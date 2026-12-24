@@ -8,10 +8,13 @@ Each non-empty, non-comment line is matched case-insensitively as a literal
 substring, or as a regex when prefixed with `regex:`.
 """
 
+import contextlib
+import io
 import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -68,6 +71,7 @@ def load_denylist(path: Path | None = None) -> list[tuple[str, re.Pattern[str]]]
         env_path = os.environ.get("QUENCH_DENYLIST")
         path = Path(env_path).expanduser() if env_path else Path.home() / ".config/quench/public-denylist.txt"
     if not path.is_file():
+        print(f"No private denylist at {path}. Checked the built-in patterns only.", file=sys.stderr)
         return []
     rules: list[tuple[str, re.Pattern[str]]] = []
     for idx, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
@@ -144,6 +148,13 @@ class RepoHygieneTest(unittest.TestCase):
             self.assertIn("doc.md:3: matched denylist:2", issues)
             self.assertIn("doc.md:4: matched github-token", issues)
             self.assertEqual(len(issues), 6, issues)
+
+
+    def test_says_when_there_is_no_denylist(self) -> None:
+        said = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stderr(said):
+            self.assertEqual(load_denylist(Path(tmp) / "none"), [])
+        self.assertIn("No private denylist", said.getvalue())
 
 
 if __name__ == "__main__":

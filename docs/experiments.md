@@ -1843,7 +1843,9 @@ or runtime switch ships with this report.
 
 ## December 23, 2026: the next turn after a paused reply
 
-A review of [`--preempt`](server.md#pausing-a-running-generation) found two faults in what a resumed reply left behind. Both are fixed in the code and covered by CPU tests of the parking stores. The check on real models, `tests/turn_resume_reuse_gpu.py`, has not been run yet.
+A review of [`--preempt`](server.md#pausing-a-running-generation) found two faults in what a resumed reply left behind. Both are fixed and covered by CPU tests of the parking stores.
+
+`tests/turn_resume_reuse_gpu.py` passed on the 48 GiB M5 Max with Qwen3 0.6B, LFM3-VL 2B, Gemma 4 E2B, Ornith 9B (Qwen3.5), Nemotron Cascade-3 30B and Qwen4 oQ3h, on `41f23cb`. Each resumed reply had the uninterrupted reply's IDs, and the next turn reused 727 to 969 positions, all but the reply's last ID. On Qwen4 a parked conversation of 4,732 positions gave the same reply after another one resumed over its pages. LFM3 with a draft or pictures was not run.
 
 - **Parked Qwen4 conversations.** A parked conversation keeps complete pages on the device until something is about to write over them. Resuming a reply wrote over them without copying them first, so another client's parked conversation could come back with the wrong keys and values. The other families copy everything when they park.
 - **The client's own next turn.** Qwen4, Qwen3.5, Nemotron-H, Gemma 4, LFM3 and the shared decoder stopped tracking a conversation once it had been paused, so its next turn read the whole prompt again. They now take the IDs from the saved turn. Inkling-2 and Muse Glimmer already did.

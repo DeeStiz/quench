@@ -8,10 +8,12 @@ export QUENCH_GOALS := $(requested)
 export MODEL
 .PHONY: $(requested) route-quench
 $(requested): route-quench
-# A worker's copy lacks most guides and the Metal loaders, and Linux can't show
-# what macOS keeps in its file cache, so these are checked here first.
+# A worker's copy lacks most of the repository and the private denylist, and
+# Linux can't show what macOS keeps in its file cache, so these are checked here first.
 route-quench:
 	$(if $(filter portable-test,$(requested)),@$(PYTHON) tests/docs_link_test.py)
+	$(if $(filter portable-test,$(requested)),@$(PYTHON) tests/repo_hygiene_test.py)
+	$(if $(filter portable-test,$(requested)),@$(PYTHON) tests/manifest_lint_test.py)
 	$(if $(filter portable-test,$(requested)),@$(PYTHON) tests/file_cache_lint_test.py)
 	$(if $(filter portable-test,$(requested)),@quench-build make weight-read-test)
 	@quench-build make
@@ -20,7 +22,10 @@ else
 .DELETE_ON_ERROR:
 CC = clang
 QUENCH_VERSION ?= $(or $(strip $(shell cat VERSION 2>/dev/null)),0.0.0-dev)
-QUENCH_GIT_SHA ?= $(strip $(shell git rev-parse --short=12 HEAD 2>/dev/null))
+# The commit, with -dirty when a tracked file has changed since. Read once per run.
+ifeq ($(origin QUENCH_GIT_SHA),undefined)
+QUENCH_GIT_SHA := $(strip $(shell git describe --always --dirty --abbrev=12 --exclude='*' 2>/dev/null))
+endif
 CPPFLAGS += -Iinclude -DQUENCH_VERSION=\"$(QUENCH_VERSION)\"
 ifneq ($(QUENCH_GIT_SHA),)
 CPPFLAGS += -DQUENCH_GIT_SHA=\"$(QUENCH_GIT_SHA)\"

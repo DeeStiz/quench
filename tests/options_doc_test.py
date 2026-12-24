@@ -77,6 +77,13 @@ class OptionDocs(unittest.TestCase):
         accepted = parsed("src/server_main.c", "src/server_cli.c") - COMMON - {"--version"}
         self.assertEqual(sorted(accepted - named(rows)), [], "not in the docs/server.md option table")
 
+    def test_messages_link_to_guides(self):
+        # A release archive has no docs folder: write QD_DOCS "NAME.md" (src/docs_url.h).
+        for path in sorted((ROOT / "src").glob("*.[cm]")):
+            for number, line in enumerate(text(path).splitlines(), 1):
+                with self.subTest(file=path.name, line=number):
+                    self.assertNotRegex(re.sub(r"(?<!:)//.*", "", line), r'"[^"]*docs/[\w-]+\.md')
+
     def test_commands(self):
         shown = re.findall(r'"  ([a-z][a-z-]*)[ \\]', function("src/cli.c", "quench_help"))
         sources = text("src/inspect.c", "src/cli.c")
