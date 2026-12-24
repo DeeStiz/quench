@@ -1,4 +1,5 @@
 // Local FLUX.3 and LTX provider. Dry runs never open Metal.
+#include "docs_url.h"
 #include "image_io.h"
 #include "ltx.h"
 #include "media_output.h"
@@ -311,7 +312,7 @@ int main(int argc, char **argv) {
     if (encoder && !strcmp(encoder, LTX_PACKED)) {
       if (!dry && !installed)
         die("Expected " LTX_PACKED " and " LTX_CONNECTORS
-            " (see docs/media.md)");
+            " (see " QD_DOCS "media.md)");
       projection = connector;
     }
   }

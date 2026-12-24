@@ -273,7 +273,7 @@ static int take_constant(uint32_t *slot, uint32_t **contents,
 }
 
 // After Metal refuses the library, a kernel or a dispatch: say when the GPU
-// is one the engine has never been run on.
+// is one the engine has not been verified on.
 static void unverified_hint(void) {
   if (support.status == QD_GPU_UNVERIFIED)
     fprintf(stderr, "quench: this GPU is unverified. %s\n", support.summary);

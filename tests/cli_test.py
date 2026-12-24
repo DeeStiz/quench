@@ -18,6 +18,8 @@ import time
 import unittest
 
 QUENCH = Path(sys.argv.pop(1)).resolve()
+sys.argv.insert(1, str(QUENCH))  # model_plan_test takes the program from there too
+import model_plan_test as plans  # noqa: E402
 
 STUB = '''#!%s
 import http.server, json, os, sys
@@ -113,6 +115,35 @@ class CliTests(unittest.TestCase):
             (folder / "refs").mkdir(exist_ok=True)
             (folder / "refs/main").write_text(commit)
         return snapshot
+
+    def add_draft(self, name, age):
+        """A Qwen4 DFlash2 draft: src/dflash_check.c's tensors, with no data on disk."""
+        shapes = {"fc.weight": [2048, 10240], "hidden_norm.weight": [2048], "norm.weight": [2048],
+                  "candidate_selector.hidden_projection.weight": [256, 2048],
+                  "candidate_selector.predecessor_codebook": [248320, 256],
+                  "candidate_selector.successor_codebook": [248320, 256]}
+        for i in range(5):
+            for part, shape in (("input_layernorm", [2048]), ("post_attention_layernorm", [2048]),
+                                ("attention_conv.kernel_projection", [512, 2048]),
+                                ("mlp_conv.kernel_projection", [512, 2048]),
+                                ("self_attn.q_proj", [2048, 2048]), ("self_attn.k_proj", [256, 2048]),
+                                ("self_attn.v_proj", [256, 2048]), ("self_attn.o_proj", [2048, 2048]),
+                                ("self_attn.q_norm", [128]), ("self_attn.k_norm", [128]),
+                                ("mlp.gate_proj", [6144, 2048]), ("mlp.up_proj", [6144, 2048]),
+                                ("mlp.down_proj", [2048, 6144])):
+                shapes[f"layers.{i}.{part}.weight"] = shape
+            for part in ("attention_conv", "mlp_conv"):
+                shapes[f"layers.{i}.{part}.base_kernel"] = [2, 2, 2048]
+        config = {"model_type": "qwen3", "hidden_size": 2048, "vocab_size": 248320, "num_hidden_layers": 5,
+                  "intermediate_size": 6144, "num_attention_heads": 16, "num_key_value_heads": 2,
+                  "head_dim": 128, "sliding_window": 2048,
+                  "dflash_config": {"block_size": 8, "mask_token_id": 1, "conv_kernel_size": 2,
+                                    "conv_group_size": 16, "selector_rank": 256, "selector_top_k": 16,
+                                    "target_layer_ids": [19, 23, 27, 31, 35]}}
+        folder = self.models / name
+        plans.write_model(folder, config, [(n, "BF16", s) for n, s in shapes.items()], index=False)
+        os.utime(folder / "config.json", (age, age))
+        return folder
 
     def found(self, name, **env):
         r = self.quench("serve", name, "--dry-run", "--no-draft", **env)
@@ -232,6 +263,58 @@ class CliTests(unittest.TestCase):
         (self.home / ".omlx/models").symlink_to(self.models)
         r = self.quench("serve", "absent", status=1)
         self.assertEqual(r.stderr.count("  tiny\n"), 1)
+
+    def test_the_measured_draft_wins_over_a_newer_one(self):
+        # A few tensors of a Qwen4, so that model and draft fit any machine.
+        plans.write_model(self.models / "Qwen4-tiny", plans.qwen4_config(), plans.TENSORS)
+        def serve(*args):
+            r = self.quench("serve", "Qwen4-tiny", "--dry-run", "--capacity", "4096", *args)
+            words = r.stdout.split()
+            return Path(words[words.index("--dflash") + 1]).name if "--dflash" in words else None, r.stderr
+        self.add_draft("draft-old", 1000)
+        self.assertEqual(serve(), ("draft-old", "Draft model: draft-old\n"))
+        self.add_draft("draft-new", 3000)
+        self.assertEqual(serve(), ("draft-new", "Draft model: draft-new (newest of 2; choose with --dflash)\n"))
+        self.add_draft("audreyt/Qwen4-35B-A3B-DFlash2-r12", 2000)
+        self.assertEqual(serve(), ("Qwen4-35B-A3B-DFlash2-r12", "Draft model: Qwen4-35B-A3B-DFlash2-r12 "
+                                   "(the one we measured of 3; choose with --dflash)\n"))
+        self.assertEqual(serve("--no-draft"), (None, ""))
+        self.assertEqual(serve("--dflash", "draft-old")[0], "draft-old")
+
+    def test_check_finds_models_as_serve_does(self):
+        r = self.quench("check", "org/absent", status=3)
+        self.assertEqual(r.stdout, "")
+        self.assertIn("  tiny\n", r.stderr)
+        self.assertIn(f"hf download org/absent --local-dir {self.models}/absent\n", r.stderr)
+        r = self.quench("check", "org/absent", "--json", status=3)
+        self.assertFalse(json.loads(r.stdout)["supported"])
+        self.assertIn("hf download org/absent", r.stderr)
+        # A model and its draft by name.
+        plans.write_model(self.models / "Qwen4-tiny", plans.qwen4_config(), plans.TENSORS)
+        self.add_draft("draft", 1000)
+        r = self.quench("check", "Qwen4-tiny", "--dflash", "draft", "--memory-gib", "64", "--gpu-family", "10", "--json")
+        self.assertEqual(json.loads(r.stdout)["drafts"], "dflash2")
+
+    def test_check_names_the_smaller_cache_only_when_it_helps(self):
+        plans.write_model(self.models / "nem", plans.NEMOTRON, plans.TENSORS)
+        r = self.quench("check", "nem", "--memory-gib", "0.0625", status=1)
+        self.assertIn("No context length fits with these settings; choose a smaller model.", r.stdout)
+        self.assertNotIn("nvfp4", r.stdout)
+
+        def says(gib, *args):
+            command = [QUENCH, "check", "nem", "--memory-gib", str(gib), *args]
+            return subprocess.run(command, capture_output=True, text=True, env=self.env).stdout
+
+        def least(*args):
+            """The least memory in which some context fits."""
+            low, high = 0.0625, 1.0
+            for _ in range(20):
+                middle = (low + high) / 2
+                low, high = (middle, high) if "No context length" in says(middle, *args) else (low, middle)
+            return high
+        packed, plain = least("--kv-cache", "nvfp4"), least("--kv-cache", "bf16")
+        self.assertLess(packed, plain)
+        self.assertIn("settings; try --kv-cache nvfp4.", says((packed + plain) / 2))
 
     def test_missing_model_says_how_to_get_it(self):
         r = self.quench("serve", "org/tiny", status=1)

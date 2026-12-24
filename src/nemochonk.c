@@ -16,6 +16,7 @@
 #include "adapter.h"
 #include "checkpoint.h"
 #include "copy_draft.h"
+#include "docs_url.h"
 #include "graph_cache.h"
 #include "logit_sampler.h"
 #include "mistral5_config.h"
@@ -1162,7 +1163,7 @@ static qd_adapter *nk_open(const char *directory, const char *metallib,
   if (!m5_is_packed(directory)) {
     fail(error, error_size,
          "%s: the NemoChonk engine does not run Mistral's consolidated files; convert them with "
-         "tools/nemochonk_convert.py (docs/nemochonk.md#converted-checkpoint) or use the oQ4e "
+         "tools/nemochonk_convert.py (" QD_DOCS "nemochonk.md#converted-checkpoint) or use the oQ4e "
          "MLX file",
          directory);
     return NULL;
