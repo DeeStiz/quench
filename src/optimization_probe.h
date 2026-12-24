@@ -8,7 +8,8 @@
 
 typedef struct {
   int exact, exercised;
-  double total_s[2];
+  double total_s[2], first_s[2], decode_s[2];
+  uint64_t peak_bytes[2];
 } qd_probe_result;
 
 // Runs two bounded orders against plain greedy references. The caller owns

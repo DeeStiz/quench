@@ -176,7 +176,8 @@ typedef struct {
   uint32_t ids[PROBE_TOKENS];
   uint32_t copy_blocks, copy_proposed, proposed;
   const char *prefill;
-  double total;
+  double total, first, decode;
+  uint64_t peak;
 } probe_sample;
 
 static int expected_string(json_t *value, const char *expected) {
@@ -226,6 +227,13 @@ static int sample_read(json_t *json, const qd_engine_options *e,
   out->copy_blocks = (uint32_t)json_integer_value(json_object_get(mtp, "copy_blocks"));
   out->copy_proposed = (uint32_t)json_integer_value(json_object_get(mtp, "copy_proposed"));
   out->proposed = (uint32_t)json_integer_value(json_object_get(mtp, "proposed"));
+  json_int_t gpu = json_integer_value(json_object_get(json, "metal_allocated_bytes"));
+  json_int_t proc = json_integer_value(json_object_get(json, "peak_process_bytes"));
+  if (gpu <= 0 || proc <= 0)
+    return -1;
+  out->peak = (uint64_t)(gpu > proc ? gpu : proc);
+  out->first = first;
+  out->decode = decode;
   out->total = first + decode;
   return 0;
 }
@@ -294,7 +302,7 @@ static int measure(char *helper, char *model, const qd_engine_options *e,
   double start = probe_now();
   if (start >= deadline || stage_thermal() >= 2)
     return -1;
-  json_t *json = run_probe(args, verify, fmin(start + 8, deadline));
+  json_t *json = run_probe(args, verify, fmin(start + (count <= 176 ? 20 : 8), deadline));
   int rc = sample_read(json, e, candidate, depth, count, vocab, out);
   json_decref(json);
   return rc;
@@ -337,12 +345,15 @@ int qd_probe_candidates(qd_arch arch, const char *directory, const char *library
     return -1;
 
   qd_candidate base = candidates[0];
-  uint32_t prompt = 256;
+  int narrow = 0;
+  for (size_t i = 0; i < count; ++i)
+    narrow |= candidates[i].chunk == 4 && base.chunk > 4;
+  uint32_t prompt = narrow ? 160 : 256;
   for (size_t i = 0; i < count; ++i) {
     qd_candidate c = candidates[i];
     if (!c.chunk || c.chunk > 2048 || c.copy_gram > 64)
       return -1;
-    if (c.chunk != base.chunk) {
+    if (!narrow && c.chunk != base.chunk) {
       uint32_t longer = c.chunk > base.chunk ? c.chunk : base.chunk;
       if (longer + 8 > prompt)
         prompt = longer + 8;
@@ -359,10 +370,10 @@ int qd_probe_candidates(qd_arch arch, const char *directory, const char *library
   for (uint32_t i = 0; i < 160; ++i)
     ids[prompt - 160 + i] = 1024 + (71 * (i % 19)) % 256;
 
-  double deadline = probe_now() + 30;
+  double deadline = probe_now() + (narrow ? 100 : 30);
   int base_copied = 0;
   int exact[QD_MAX_CANDIDATES] = {0};
-  qd_candidate plain = { .chunk = base.chunk,
+  qd_candidate plain = { .chunk = narrow ? 4 : base.chunk,
                          .verifier = arch == QD_ARCH_QWEN4 ? QD_VERIFY_ROWS_ONLY : QD_VERIFY_FAMILY };
   for (int round = 0; round < 2; ++round) {
     probe_sample reference;
@@ -375,6 +386,9 @@ int qd_probe_candidates(qd_arch arch, const char *directory, const char *library
       if (measure(helper, model, e, c, e->depth, ids, prompt, vocab, deadline, &sample) ||
           strcmp(sample.prefill, reference.prefill))
         return -1;
+      results[k].first_s[round] = sample.first;
+      results[k].decode_s[round] = sample.decode;
+      results[k].peak_bytes[round] = sample.peak;
       results[k].total_s[round] = sample.total;
       int same = !memcmp(sample.ids, reference.ids, sizeof sample.ids);
       exact[k] = same && (!round || exact[k]);

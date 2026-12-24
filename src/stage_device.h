@@ -23,6 +23,9 @@ void stage_ctx_destroy(qd_stage_ctx *ctx);
 
 const char *stage_open_error(void);
 int stage_open(const char *path);
+int stage_tile_identity(const char *path, char *key, size_t size);
+int stage_prepare_tiles(const char *path);
+int stage_tile_report(const char *path);
 int stage_check_kernels(const char *path);
 void stage_close(void);
 

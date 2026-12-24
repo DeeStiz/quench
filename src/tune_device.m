@@ -374,8 +374,11 @@ static NSString *planKey(qd_arch arch, const char *dir, const char *library,
   for (NSString *key in environment)
     if ([key hasPrefix:@"QUENCH_"])
       env[key] = environment[key];
+  char tileKey[96];
+  if (stage_tile_identity(library, tileKey, sizeof tileKey) < 0)
+    return nil;
   NSArray *inputs = @[
-    @1, @(QUENCH_VERSION "/" QUENCH_GIT_SHA), device, digest(binary), digest([NSData dataWithBytes:ns length:sizeof ns]),
+    @2, @(tileKey), @(QUENCH_VERSION "/" QUENCH_GIT_SHA), device, digest(binary), digest([NSData dataWithBytes:ns length:sizeof ns]),
     @(arch), @(e->capacity ? MIN(e->capacity, QD_PROBE_CAPACITY) : QD_PROBE_CAPACITY),
     @(e->depth), @(e->vocab_limit), @(e->prefill), @(e->kv_cache_q4),
     @(e->batch_verify), @(e->copy_limit), @(e->no_dspark), @(e->overlap), @(e->short_chunk),
@@ -391,7 +394,9 @@ static NSDictionary *planRecord(NSString *key, const qd_probe_result *r, unsigne
     if (!qd_valid_cost(r + i))
       return nil;
     [rows addObject:@[@(!!r[i].exact), @(!!r[i].exercised),
-                      @(r[i].total_s[0]), @(r[i].total_s[1])]];
+                      @(r[i].first_s[0]), @(r[i].first_s[1]),
+                      @(r[i].decode_s[0]), @(r[i].decode_s[1]),
+                      @(r[i].peak_bytes[0]), @(r[i].peak_bytes[1])]];
   }
   return @{@"key": key, @"trials": rows};
 }
@@ -404,12 +409,22 @@ static int readWinner(NSDictionary *profile, NSString *key, unsigned count) {
   qd_probe_result r[QD_MAX_CANDIDATES] = {0};
   for (unsigned i = 0; i < count; ++i) {
     NSArray *row = rows[i];
-    if (![row isKindOfClass:NSArray.class] || row.count != 4 ||
-        !integer(row[0], 0, 1) || !integer(row[1], 0, 1) ||
-        ![row[2] isKindOfClass:NSNumber.class] || ![row[3] isKindOfClass:NSNumber.class])
+    if (![row isKindOfClass:NSArray.class] || row.count != 8 ||
+        !integer(row[0], 0, 1) || !integer(row[1], 0, 1))
       return -1;
-    r[i] = (qd_probe_result){[row[0] intValue], [row[1] intValue],
-                             {[row[2] doubleValue], [row[3] doubleValue]}};
+    r[i].exact = [row[0] intValue];
+    r[i].exercised = [row[1] intValue];
+    for (int k = 0; k < 2; ++k) {
+      for (int j = 2; j <= 6; j += 2)
+        if (![row[j+k] isKindOfClass:NSNumber.class] || !([row[j+k] doubleValue] > 0))
+          return -1;
+      r[i].first_s[k] = [row[2+k] doubleValue];
+      r[i].decode_s[k] = [row[4+k] doubleValue];
+      r[i].peak_bytes[k] = [row[6+k] unsignedLongLongValue];
+      if (!r[i].peak_bytes[k])
+        return -1;
+      r[i].total_s[k] = r[i].first_s[k] + r[i].decode_s[k];
+    }
     if (!qd_valid_cost(r + i))
       return -1;
   }
@@ -432,13 +447,23 @@ void tune_optimize(qd_arch arch, tune_options options, const char *dir, const ch
     qd_engine_options effective = *engine;
     if (arch == QD_ARCH_QWEN4) {
       qd_engine_resolve_mtp(dir, &effective);
-      if (!effective.depth)
-        return;
       if (effective.short_chunk && effective.short_chunk < effective.chunk)
         effective.chunk = effective.short_chunk;
     }
     qd_candidate plans[QD_MAX_CANDIDATES];
-    unsigned count = qd_candidates(arch, &effective, &hw, options, plans);
+    char tileKey[96];
+    int mask = stage_tile_identity(library, tileKey, sizeof tileKey);
+    if (mask < 0 && options.server && !stage_ctx_current()) {
+      // No bound context at this point. Populate a cold decision before
+      // fingerprinting the model trials, never from a calibration child.
+      if (stage_prepare_tiles(library))
+        return;
+      mask = stage_tile_identity(library, tileKey, sizeof tileKey);
+    }
+    if (mask < 0)
+      return;
+    int narrow = mask != 0 || hw.apple_family != QD_VERIFIED_APPLE_FAMILY;
+    unsigned count = qd_tile_candidates(arch, &effective, &hw, options, plans, narrow);
     if (count < 2)
       return;
     if (arch == QD_ARCH_QWEN4) {
@@ -482,8 +507,11 @@ void tune_optimize(qd_arch arch, tune_options options, const char *dir, const ch
     qd_candidate chosen = plans[winner];
     qd_apply_candidate(arch, &effective, chosen);
     if (arch == QD_ARCH_QWEN4) {
-      if (chosen.chunk < plans[0].chunk)
+      if (chosen.chunk < plans[0].chunk) {
         engine->short_chunk = chosen.chunk;
+        if (chosen.chunk == 4)
+          engine->chunk = chosen.chunk;
+      }
       q4->calibrated_verifier = chosen.verifier;
     } else {
       engine->chunk = effective.chunk;

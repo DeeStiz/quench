@@ -4,6 +4,7 @@
 #ifndef QUENCH_TILE_QUALIFICATION_H
 #define QUENCH_TILE_QUALIFICATION_H
 #include "stage_device.h"
+#include "tile_policy.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -46,7 +47,7 @@ static unsigned tile_code(unsigned c, unsigned k, unsigned bits) {
   return ((c + 11) * (k + 5) + (k >> 3) + 7 * c) & ((1u << bits) - 1);
 }
 
-static int tile_affine(uint32_t *ids, unsigned bits, int full) {
+static int tile_affine(uint32_t *ids, unsigned bits, int full, int short_only) {
   enum { K = 512, N = 64 };
   uint16_t *x = stage_data(ids[0]), *s = stage_data(ids[2]);
   uint16_t *bias = stage_data(ids[3]), *out = stage_data(ids[4]);
@@ -66,7 +67,10 @@ static int tile_affine(uint32_t *ids, unsigned bits, int full) {
                             31, 32, 33, 63, 64, 65, 127, 128, 129};
   unsigned limit = full ? sizeof sizes / sizeof *sizes : 2;
   for (unsigned i = 0; i < limit; ++i) {
-    unsigned rows = sizes[i], padded = (rows + 31) & ~31u;
+    unsigned rows = sizes[i];
+    if ((rows <= 8) != short_only)
+      continue;
+    unsigned padded = (rows + 31) & ~31u;
     memset(x, 0, padded * K * 2);
     for (unsigned r = 0; r < rows; ++r)
       x[r * K + (r * 79 + 37) % K] = tile_bf(1);
@@ -130,45 +134,58 @@ static int tile_attention(uint32_t *ids, unsigned rows, unsigned past) {
   return 0;
 }
 
-// A short, warmed mix of partial rows, tiled Q4/Q8 and attention.
-// Run only after the exact checks pass. Times exclude library creation.
-static double tile_time(uint32_t *ids) {
-  double t[3];
-  for (int i = 0; i < 3; ++i) {
-    double sum = 0;
-    for (unsigned bits = 4; bits <= 8; bits += 4) {
-      if (tile_affine(ids, bits, 0))
-        return -1;
-      sum += stage_gpu_seconds();
-    }
-    if (tile_attention(ids, 5, 0))
-      return -1;
-    sum += stage_gpu_seconds();
-    t[i] = sum;
-  }
+static int tile_fixture(uint32_t *ids, unsigned group, int full) {
+  if (group == QD_LAYOUT)
+    return tile_layout(ids[0]);
+  if (group == QD_ATTN)
+    return tile_attention(ids, 5, 0) || (full && (tile_attention(ids, 6, 65) ||
+           tile_attention(ids, 7, 33) || tile_attention(ids, 8, 119)));
+  return tile_affine(ids, group == QD_SHORT4 || group == QD_STAGED4 ? 4 : 8,
+                     full, group <= QD_SHORT8);
+}
+
+// Measure only the final GPU dispatch of each short fixture, after warmup.
+// The layout probe protects unmeasured operations and never promotes on time.
+static double tile_median(double *t) {
   if (t[0] > t[1]) { double x = t[1]; t[1] = t[0]; t[0] = x; }
   return t[2] < t[0] ? t[0] : t[2] > t[1] ? t[1] : t[2];
 }
 
-static int tile_qualify(int full, const char *label, double *timing) {
+// The extra sample times the same attention kernel with 127 keys. A single
+// 5-key tile cannot establish a win at the far end of its dispatch range.
+static unsigned tile_qualify(int full, double *seconds) {
   uint32_t ids[7];
   for (int i = 0; i < 7; ++i) {
     int slot = stage_buffer(160 * 512 * sizeof(uint16_t));
     if (slot < 0)
-      return -1;
+      return 0;
     ids[i] = (uint32_t)slot;
   }
-  if (tile_layout(ids[0]) || tile_affine(ids, 4, full) || tile_affine(ids, 8, full) ||
-      tile_attention(ids, 5, 0) || (full && (tile_attention(ids, 6, 65) ||
-      tile_attention(ids, 7, 33) || tile_attention(ids, 8, 119)))) {
-    fprintf(stderr, "quench: %s tile qualification failed\n", label);
-    return -1;
+  unsigned passed = 0;
+  for (unsigned g = 0; g < QD_GROUPS; ++g) {
+    if (tile_fixture(ids, g, full))
+      continue;
+    if (seconds && g != QD_LAYOUT) {
+      double t[3], longer[3];
+      int i = 0;
+      for (; i < 3; ++i) {
+        if (tile_fixture(ids, g, 0))
+          break;
+        t[i] = stage_gpu_seconds();
+        if (g == QD_ATTN) {
+          if (tile_attention(ids, 8, 119))
+            break;
+          longer[i] = stage_gpu_seconds();
+        }
+      }
+      if (i != 3)
+        continue;
+      seconds[g] = tile_median(t);
+      if (g == QD_ATTN)
+        seconds[QD_GROUPS] = tile_median(longer);
+    }
+    passed |= 1u << g;
   }
-  if (timing && (*timing = tile_time(ids)) < 0)
-    return -1;
-  if (full == 2)
-    printf("%s: PASS (9 fragment products, Q4/Q8 rows 1-16, 31-33, 63-65, "
-           "127-129, BF16 attention)\n", label);
-  return 0;
+  return passed;
 }
 #endif
