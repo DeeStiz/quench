@@ -177,5 +177,9 @@ uint32_t q4_park_disk_resume(qwen4_park_state *e, const uint32_t *ids,
 uint64_t q4_park_turn_bytes(const qwen4_park_state *e, uint32_t len);
 int q4_park_turn_transfer(qwen4_park_state *e, uint32_t len, uint32_t bank,
                           uint8_t *buf, int save);
+// Replace the live conversation with a saved turn whose reply may write
+// positions up to end. Copies the parked pages below end first.
+int q4_park_turn_restore(qwen4_park_state *e, uint32_t len, uint32_t end,
+                         uint32_t bank, uint8_t *buf);
 
 #endif
