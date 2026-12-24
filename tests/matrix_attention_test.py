@@ -1,16 +1,17 @@
-"""Compare builds of Qwen4's matrix prompt attention for correctness and GPU time.
+"""Compare builds of the matrix prompt attention of Qwen4 and Muse Glimmer for
+correctness and GPU time.
 
 Give it NAME=METALLIB pairs, the current library first. Each kernel runs on the
-row counts, past lengths and block picks its callers give it. The result, read
-as the gate kernels read it, is compared with softmax attention computed in FP64
-from the same BF16 or NVFP4 inputs. Cache slots, picks and padding that no row
-may use hold NaN or name a block of NaN, and the outputs start full of guard
-words. Then the libraries are timed in alternating order. It exits 1 if a
-library fails to open, writes past its output, is wrong, or has a larger RMS
-error than the first one. --kernel picks kernels, all by default.
+row counts, past lengths, rings and block picks its callers give it. The result,
+read as the gate or merge kernels read it, is compared with softmax attention
+computed in FP64 from the same BF16 or NVFP4 inputs. Cache slots, picks and
+padding that no row may use hold NaN or name a block of NaN, and the outputs
+start full of guard words. Then the libraries are timed in alternating order.
+It exits 1 if a library fails to open, writes past its output, is wrong, or has
+a larger RMS error than the first one. --kernel picks kernels, all by default.
 
-It needs an exclusive GPU window and a Python with MLX (tests/reference imports
-it). --dry-run needs only NumPy: it checks the arguments, sizes and references
+It needs a Python with MLX (tests/reference imports it) and an exclusive GPU
+window, so start it with quench-build gpu --consumers-paused -- COMMAND. --dry-run needs only NumPy: it checks the arguments, sizes and references
 without a GPU device, and that common mistakes would be caught.
 
   python tests/matrix_attention_test.py current=build/stages-mma.metallib a=...
@@ -25,10 +26,13 @@ import numpy as np
 from matrix_kernels_test import (GUARD, NAN_BF16, from_bf16, gate_probability, open_libraries,
                                  parse_args, report_times, rounded, time_libraries, to_bf16)
 
-HEADS, DIM, RECORD = 16, 256, 258  # a record: channels, largest score, probability sum
 ROWS = (32, 33, 63, 64, 65, 128, 130)
 SHORT_ROWS = (5, 6, 7, 8)
-STYLES = ("flat", "peaked", "rising")  # rising: every key scores more than the last
+GLIMMER_ROWS = (1, 5, 15, 16, 17, 25, 33, 64, 65, 130)
+BLOCK = 16  # rows of the assistant's draft, which all see each other
+CHUNK = 2048  # the longest prompt step, which sizes the rings
+# rising: every key scores more than the last, or less in Glimmer's odd heads.
+STYLES = ("flat", "peaked", "rising")
 RAMP = 7  # the channel of the keys that grows with their index
 DENSE_KEYS = 2051  # The engine selects blocks from 2,052 keys.
 PAD = 64  # rows after each input and output; no kernel rounds up by more
@@ -47,15 +51,42 @@ KERNELS = {
     "attention_selected_fast_q4": "selected",
     "attention_short_split": "split",
     "attention_bf16_value": "value",
+    "mg15_prefill_local": "local",
+    "mg15_prefill_global": "global",
+    "mg15_draft_parts": "draft",
 }
+GLIMMER = ("local", "global", "draft")
 TIMED = {
     "dense": {(128, 0, "flat"): 8, (512, 0, "flat"): 4, (512, 0, "rising"): 4, (2048, 0, "flat"): 1},
     "selected": {(2048, 2048, "flat"): 1, (2048, 2048, "rising"): 1, (2048, 6144, "flat"): 1},
     "split": {(8, 512, "flat"): 32},
     "value": {(8, 100, "flat"): 64},
+    "local": {(CHUNK, 0, "flat"): 1, (CHUNK, 6144, "flat"): 1, (CHUNK, 6144, "rising"): 1},
+    "global": {(CHUNK, 0, "flat"): 1, (CHUNK, 6144, "flat"): 1, (CHUNK, 6144, "rising"): 1,
+               (CHUNK, 14336, "flat"): 1},
+    "draft": {(BLOCK, past, "flat"): 16 for past in (256, 6144)},
 }
-MISTAKES = ("transposed 8x8 block", "dropped last row", "one key too many",
-            "one key too few", "wrong KV head", "stale output", "stray write")
+WRITE_MISTAKES = ("transposed 8x8 block", "dropped last row", "stale output", "stray write")
+MISTAKES = ("one key too many", "one key too few", "wrong KV head", "late window start",
+            "wrong ring slot", *WRITE_MISTAKES)
+
+
+class Layout(NamedTuple):
+    heads: int
+    kv_heads: int
+    dim: int
+    keys: int  # cached positions with test data
+    window: int = 0  # keys that a row sees of a ring, or 0 without one
+
+
+QWEN4 = Layout(16, 2, 256, 8192 + max(ROWS))
+LAYOUTS = {"local": Layout(32, 2, 128, 16384, 2048), "global": Layout(32, 2, 128, 16384),
+           "draft": Layout(32, 8, 128, 9216, 2048)}
+# Rows and past of other models that run Glimmer's kernels: LFM3, Qwen3 0.6B,
+# whose heads do not fill a threadgroup, and LFM3's assistant without a window.
+OTHERS = {"local": (Layout(16, 4, 128, 4800, 256), ((40, 100), (40, 4700))),
+          "global": (Layout(16, 8, 128, 1024), ((16, 0), (40, 500))),
+          "draft": (Layout(16, 4, 128, 1024, 1 << 30), ((BLOCK, 60), (BLOCK, 600)))}
 
 
 class Plan(NamedTuple):
@@ -64,18 +95,31 @@ class Plan(NamedTuple):
     rows: int
     past: int
     style: str
-    tight: bool = False  # no room after the last key, and capacity 0 in p[2]
+    tight: bool = False  # no room after the last key, and for Qwen4 capacity 0 in p[2]
+    layout: Layout = QWEN4
 
     @property
     def total(self):
         return self.past + self.rows
 
     @property
-    def capacity(self):  # with room for a whole block after the last key
+    def capacity(self):
+        """Cache rows of a KV head: a ring as mg15_sliding_slots sizes it, or
+        with room for a whole block after the last key."""
+        if self.layout.window:
+            ring = self.layout.window + CHUNK - 1
+            return (min(ring, self.total) if self.tight else ring) + BLOCK * (self.kind == "draft")
         return self.total + (0 if self.tight else 8 + self.rows % 5)
 
+    @property
+    def window_start(self):
+        """The first key each row sees."""
+        window = self.layout.window or self.total
+        return np.maximum(self.past + np.arange(self.rows) + 1 - window, 0)
+
     def __str__(self):
-        return f"{self.rows} rows after {self.past}, {self.style}"
+        heads = "" if self.layout in (QWEN4, *LAYOUTS.values()) else f", {self.layout.heads} heads"
+        return f"{self.rows} rows after {self.past}, {self.style}{heads}"
 
 
 def is_q4(kernel):
@@ -83,12 +127,16 @@ def is_q4(kernel):
 
 
 def is_fused(kernel):
-    """It writes gated BF16 rows. The others write FP32 records for a gate kernel."""
-    return is_q4(kernel) or kernel in ("attention_selected_fast", "attention_bf16_value")
+    """It writes BF16 rows, for Qwen4 gated. The others write FP32 records (the
+    channels, largest score and probability sum) for a gate or merge kernel."""
+    return (is_q4(kernel) or kernel in ("attention_selected_fast", "attention_bf16_value")
+            or KERNELS[kernel] in ("local", "global"))
 
 
 def check_plans(kernel):
     kind, q4 = KERNELS[kernel], is_q4(kernel)
+    if kind in GLIMMER:
+        return glimmer_plans(kind)
     if kind == "dense":
         sizes = [(rows, past) for rows in ROWS for past in (0, 5, min(1984, DENSE_KEYS - rows))]
     elif kind == "split":
@@ -103,16 +151,38 @@ def check_plans(kernel):
             for size in sizes for style in STYLES]
 
 
+def glimmer_plans(kind):
+    if kind == "draft":  # 1, 2, 10 and 16 partitions; its ring has 4,111 slots
+        sizes = [(BLOCK, past) for past in (0, 5, 17, 300, 500, 2032, 2048, 4100, 5000, 9000)]
+    elif kind == "local":  # The ring of 4,095 slots wraps inside a block of keys.
+        sizes = [(rows, past) for rows in GLIMMER_ROWS
+                 for past in (0, 5, 2048 - rows, 2048, 4090, 5000, 13000)]
+    else:
+        sizes = [(rows, past) for rows in GLIMMER_ROWS for past in (0, 5, 1984, 4097, 8192)]
+    plans = [Plan(kind, False, *size, style, size[1] == 5, LAYOUTS[kind])
+             for size in sizes for style in STYLES]
+    layout, sizes = OTHERS[kind]
+    return plans + [Plan(kind, False, *size, style, layout.window > CHUNK, layout)
+                    for size in sizes for style in STYLES]
+
+
 def timed_plans(kernel):
     """Dispatches per submission by plan. No engine path runs the prefetch variants."""
     if "prefetch" in kernel:
         return {}
     kind = KERNELS[kernel]
-    return {Plan(kind, is_q4(kernel), *size): count for size, count in TIMED[kind].items()}
+    layout = LAYOUTS.get(kind, QWEN4)
+    return {Plan(kind, is_q4(kernel), *size, layout=layout): count
+            for size, count in TIMED[kind].items()}
 
 
 def split_parts(plan):
-    """Partitions and 32-key tiles in each, as qd_db_attention_block sets them."""
+    """Partitions and 32-key tiles in each, as qd_db_attention_block sets them.
+    A draft's number of tiles varies (key_parts)."""
+    if plan.kind == "draft":
+        if plan.layout.window > CHUNK:  # LFM3's: powers of two
+            return min(16, 2 ** int(np.ceil(np.log2(-(-plan.total // 32))))), None
+        return min(16, -(-(min(plan.past + 1, plan.layout.window) + BLOCK - 1) // 32)), None
     if plan.kind != "split":
         return 1, plan.total
     tiles, groups = (plan.total + 31) // 32, (8 * plan.rows + 15) // 16
@@ -121,18 +191,30 @@ def split_parts(plan):
     return -(-tiles // per), per
 
 
+def key_parts(plan):
+    """The partition that scores each key. A draft splits the tiles from its
+    first key as evenly as whole tiles allow."""
+    parts, tiles = split_parts(plan)
+    keys = np.arange(plan.total)
+    if plan.kind != "draft":
+        return keys // (32 * tiles)
+    tile = (keys - plan.window_start[0]) // 32
+    return np.searchsorted((tile[-1] + 1) * np.arange(1, parts + 1) // parts, tile, side="right")
+
+
 @lru_cache
-def cache_rows(q4):
-    """Keys and values as the cache stores them, and the same in FP64."""
-    rng, shape = np.random.default_rng(34 + q4), (2, 2, 8192 + max(ROWS), DIM)
-    keys = np.arange(shape[2])
+def cache_rows(layout, q4):
+    """Keys and values as the cache stores them, by KV head, and the same in FP64."""
+    rng, dim = np.random.default_rng(34 + q4), layout.dim
+    shape, keys = (2, layout.kv_heads, layout.keys, dim), np.arange(layout.keys)
     if not q4:
         values = rng.standard_normal(shape)
-        values[0, ..., RAMP] = keys / 1000
+        # Twice the keys would double the scores, and their FP32 rounding. Centre them.
+        values[0, ..., RAMP] = (keys if layout == QWEN4 else keys - 8192) / 1000
         stored = to_bf16(values)
         return stored, from_bf16(stored).astype(np.float64)
-    codes = rng.integers(0, 256, (*shape[:3], DIM // 2), dtype=np.uint8)
-    scales = rng.uniform(0.2, 0.5, (*shape[:3], DIM // 16)).astype(np.float16)
+    codes = rng.integers(0, 256, (*shape[:3], dim // 2), dtype=np.uint8)
+    scales = rng.uniform(0.2, 0.5, (*shape[:3], dim // 16)).astype(np.float16)
     codes[0, ..., RAMP // 2] |= 0x70  # 6, the largest
     codes[0, ..., RAMP // 2] &= 0x7F
     scales[0, ..., RAMP // 16] = 0.2 + keys / 28000
@@ -149,24 +231,33 @@ class Inputs:
 
     def __init__(self, plan):
         self.plan, rows, total = plan, plan.rows, plan.total
+        heads, kv_heads, dim, *_ = plan.layout
         rng = np.random.default_rng([35, rows, plan.past, plan.q4, plan.style == "flat"])
         self.checked = np.arange(rows)
         if rows > CHECKED:  # both ends, and some between
             ends = CHECKED // 3
             self.checked = np.unique(np.r_[:ends, rows - ends : rows, rng.integers(0, rows, ends)])
-        self.visible = np.arange(total) <= plan.past + np.arange(rows)[:, None]
+        # The last key each row sees; a draft's rows all see the whole block.
+        self.last = np.full(rows, total - 1) if plan.kind == "draft" else plan.past + np.arange(rows)
+        self.visible = ((np.arange(total) <= self.last[:, None])
+                        & (np.arange(total) >= plan.window_start[:, None]))
+        self.groups = np.arange(heads) * kv_heads // heads
         self.picks = None
         if plan.kind == "selected":
             self.select(rng)
-        _, (keys, _) = cache_rows(plan.q4)
-        q = rng.standard_normal((rows, HEADS, DIM)) * (0.1 if plan.style == "flat" else 0.25)
+        _, (keys, _) = cache_rows(plan.layout, plan.q4)
+        q = rng.standard_normal((rows, heads, dim)) * (0.1 if plan.style == "flat" else 0.25)
         if plan.style == "peaked":
-            q += 0.75 * keys[np.arange(HEADS) // 8, self.targets(rng)]
+            q += 12 / np.sqrt(dim) * keys[self.groups, self.targets(rng)]
         elif plan.style == "rising":
-            q[..., RAMP] = 800
+            q[..., RAMP] = 50 * np.sqrt(dim)
+            if plan.kind in GLIMMER:  # The first key of a window counts too.
+                q[:, 1::2, RAMP] *= -1
         self.q = to_bf16(q)
-        self.gates = np.full((rows, HEADS, 2 * DIM), NAN_BF16, np.uint16)
-        self.gates[..., DIM:] = to_bf16(2 * rng.standard_normal((rows, HEADS, DIM)))
+        self.gates = None  # Glimmer gates in a kernel of its own.
+        if plan.kind not in GLIMMER:
+            self.gates = np.full((rows, heads, 2 * dim), NAN_BF16, np.uint16)
+            self.gates[..., dim:] = to_bf16(2 * rng.standard_normal((rows, heads, dim)))
         self.validate()
         _, mass, sums = self.attend()
         self.exact = sums / mass[..., None]
@@ -188,31 +279,37 @@ class Inputs:
 
     def targets(self, rng):
         """The key each query points at: its last one, the next row's, one it
-        sees, and one hidden before its last or else the first."""
-        plan, targets = self.plan, np.empty((self.plan.rows, HEADS), int)
+        sees, and one hidden before its last or else the first. In a ring, some
+        heads point at a window's first key, the one before it and the one in slot 0."""
+        plan, targets = self.plan, np.empty((self.plan.rows, self.plan.layout.heads), int)
         for row, seen in enumerate(self.visible):
-            last = plan.past + row
+            last, shown = self.last[row], np.flatnonzero(seen)
             hidden = np.flatnonzero(~seen[:last])
             targets[row, 0::4] = last
             targets[row, 1::4] = min(last + 1, plan.total - 1)
-            targets[row, 2::4] = rng.choice(np.flatnonzero(seen), 4)
-            targets[row, 3::4] = rng.choice(hidden, 4) if len(hidden) else 0
+            targets[row, 2::4] = rng.choice(shown, targets.shape[1] // 4)
+            targets[row, 3::4] = rng.choice(hidden, targets.shape[1] // 4) if len(hidden) else 0
+            if plan.layout.window:
+                targets[row, 2::16] = shown[0]
+                targets[row, 3::16] = max(shown[0] - 1, 0)
+                targets[row, 6::16] = max(last // plan.capacity * plan.capacity, shown[0])
         return targets
 
     def validate(self):
         """Keep the plan inside what the callers allow and every pick in the cache."""
         plan = self.plan
         limits = {"dense": (1, DENSE_KEYS), "split": (128, DENSE_KEYS), "value": (1, 127),
-                  "selected": (DENSE_KEYS + 1, cache_rows(plan.q4)[0].shape[2])}
-        low, high = limits[plan.kind]
+                  "selected": (DENSE_KEYS + 1, plan.layout.keys)}
+        low, high = limits.get(plan.kind, (1, plan.layout.keys))
         if (not low <= plan.total <= high or not self.visible.any(axis=1).all()
+                or plan.total - plan.window_start[0] > plan.capacity
                 or self.picks is not None and self.picks.max() * 4 + 3 >= plan.capacity):
             raise ValueError(f"bad plan: {plan}")
 
-    def weights(self, visible, head, group):
+    def weights(self, visible, head, keys):
         """Largest score and probabilities relative to it, for the checked rows."""
-        keys = cache_rows(self.plan.q4)[1][0, group, : self.plan.total]
-        scores = from_bf16(self.q[self.checked, head]).astype(np.float64) @ keys.T / 16
+        scores = from_bf16(self.q[self.checked, head]).astype(np.float64) @ keys.T
+        scores /= np.sqrt(self.plan.layout.dim)
         scores[~visible] = -np.inf
         peak = scores.max(axis=1)
         with np.errstate(invalid="ignore"):  # a partition without a visible key
@@ -221,31 +318,40 @@ class Inputs:
             weights = rounded(weights / weights.sum(axis=1, keepdims=True)).astype(np.float64)
         return peak, weights
 
-    def attend(self, visible=None, groups=(0, 1)):
-        """Largest score, probability sum and weighted values, [rows, heads, ...]."""
+    def attend(self, visible=None, groups=None, reads=None):
+        """Largest score, probability sum and weighted values, [rows, heads, ...].
+        reads names the position each key is read from."""
+        plan, (heads, kv_heads, dim, *_) = self.plan, self.plan.layout
         visible = (self.visible if visible is None else visible)[self.checked]
-        shape = len(self.checked), HEADS
-        peaks, mass, sums = np.empty(shape), np.empty(shape), np.empty((*shape, DIM))
-        for head in range(HEADS):
-            group = groups[head // 8]
-            peaks[:, head], weights = self.weights(visible, head, group)
-            mass[:, head] = 1 if self.plan.kind == "value" else weights.sum(axis=1)
-            sums[:, head] = weights @ cache_rows(self.plan.q4)[1][1, group, : self.plan.total]
+        groups = self.groups if groups is None else groups
+        shape = len(self.checked), heads
+        peaks, mass, sums = np.empty(shape), np.empty(shape), np.empty((*shape, dim))
+        for group in range(kv_heads):
+            keys, values = cache_rows(plan.layout, plan.q4)[1][
+                :, group, slice(plan.total) if reads is None else reads]
+            for head in np.flatnonzero(groups == group):
+                peaks[:, head], weights = self.weights(visible, head, keys)
+                mass[:, head] = 1 if plan.kind == "value" else weights.sum(axis=1)
+                sums[:, head] = weights @ values
         return peaks, mass, sums
 
     def gated(self, attention):
-        """The gate kernels' BF16 output, which alone has the least error."""
-        gate = from_bf16(self.gates[self.checked, :, DIM:])
+        """The BF16 output of the gate or merge kernels, which alone has the least error."""
+        if self.gates is None:
+            return rounded(attention)
+        gate = from_bf16(self.gates[self.checked, :, self.plan.layout.dim :])
         return rounded(rounded(attention) * gate_probability(gate))
 
     def error(self, output):
-        gate = from_bf16(self.gates[self.checked, :, DIM:]).astype(np.float64)
+        if self.gates is None:
+            return output - self.exact
+        gate = from_bf16(self.gates[self.checked, :, self.plan.layout.dim :]).astype(np.float64)
         return output - self.exact / (1 + np.exp(-gate))
 
     def buffers(self):
         """The kernels' inputs, with NaN wherever no row may look."""
         plan = self.plan
-        stored, _ = cache_rows(plan.q4)
+        stored, exact = cache_rows(plan.layout, plan.q4)
         nan = 0xFF if plan.q4 else NAN_BF16  # An FP16 scale of 0xFFFF is NaN too.
         seen = np.flatnonzero(self.visible.any(axis=0))
 
@@ -253,19 +359,26 @@ class Inputs:
             return np.concatenate([rows, np.full((PAD, *rows.shape[1:]), fill, rows.dtype)])
 
         def cached(rows):
+            if plan.kind in GLIMMER:  # [slots, KV heads, channels], for a window a ring
+                slots = np.full((plan.capacity + PAD, *rows.shape[::2]), nan, rows.dtype)
+                slots[seen % plan.capacity] = rows[:, seen].swapaxes(0, 1)
+                return slots
             slots = np.full((2 * plan.capacity + PAD, rows.shape[-1]), nan, rows.dtype)
             for group in (0, 1):
                 slots[group * plan.capacity + seen] = rows[group, seen]
             return slots
 
-        arrays = {"q": padded(self.q, NAN_BF16), "gates": padded(self.gates, NAN_BF16),
+        arrays = {"q": padded(self.q, NAN_BF16),
                   "keys": cached(stored[0]), "values": cached(stored[1])}
+        if self.gates is not None:
+            arrays["gates"] = padded(self.gates, NAN_BF16)
         if self.picks is not None:
             arrays["picks"] = padded(self.picks, self.picks.max())
         if plan.kind == "value":
-            probs = np.full((plan.rows, HEADS, 128), NAN_BF16, np.uint16)
-            for head in range(HEADS):
-                probs[:, head, : plan.total] = to_bf16(self.weights(self.visible, head, head // 8)[1])
+            probs = np.full((plan.rows, plan.layout.heads, 128), NAN_BF16, np.uint16)
+            for head, group in enumerate(self.groups):
+                keys = exact[0, group, : plan.total]
+                probs[:, head, : plan.total] = to_bf16(self.weights(self.visible, head, keys)[1])
             arrays["probs"] = padded(probs, NAN_BF16)
         return arrays
 
@@ -277,15 +390,16 @@ def inputs_of(plan):
 
 def output_words(kernel, plan):
     """Its 16-bit output words for one row."""
-    return HEADS * (DIM if is_fused(kernel) else split_parts(plan)[0] * RECORD * 2)
+    heads, _, dim, *_ = plan.layout
+    return heads * (dim if is_fused(kernel) else split_parts(plan)[0] * (dim + 2) * 2)
 
 
 def view_output(kernel, plan, words):
     """The output as [rows, heads, partitions, values], without the guard."""
-    values = words[: plan.rows * output_words(kernel, plan)]
+    values, (heads, _, dim, *_) = words[: plan.rows * output_words(kernel, plan)], plan.layout
     if is_fused(kernel):
-        return values.reshape(plan.rows, HEADS, 1, DIM)
-    return values.view(np.float32).reshape(plan.rows, HEADS, -1, RECORD)
+        return values.reshape(plan.rows, heads, 1, dim)
+    return values.view(np.float32).reshape(plan.rows, heads, -1, dim + 2)
 
 
 def summary(error):
@@ -300,17 +414,20 @@ class Result(NamedTuple):
 
 
 def measure(kernel, plan, words):
-    inputs = inputs_of(plan)
+    inputs, dim = inputs_of(plan), plan.layout.dim
     values = view_output(kernel, plan, words)[inputs.checked]
     spilled = int(np.count_nonzero(words[plan.rows * output_words(kernel, plan) :] != GUARD))
     if is_fused(kernel):
         return Result(summary(inputs.error(from_bf16(values[:, :, 0]).astype(np.float64))), None, spilled)
-    # attention_gate and attention_short_split_gate, without their FP32 rounding.
+    # attention_gate, attention_short_split_gate and mg15_attn_merge, without
+    # their FP32 rounding.
     values = values.astype(np.float64)
     with np.errstate(all="ignore"):
-        scale = np.exp(values[..., DIM] - values[..., DIM].max(axis=2, keepdims=True))
-        attention = np.einsum("rhp,rhpd->rhd", scale, values[..., :DIM])
-        attention /= np.sum(scale * values[..., DIM + 1], axis=2)[..., None]
+        scale = np.exp(values[..., dim] - values[..., dim].max(axis=2, keepdims=True))
+        if plan.kind == "draft":  # The merge skips a partition that saw no key.
+            values[values[..., dim] == -np.inf] = 0
+        attention = np.einsum("rhp,rhpd->rhd", scale, values[..., :dim])
+        attention /= np.sum(scale * values[..., dim + 1], axis=2)[..., None]
         return Result(summary(inputs.error(inputs.gated(attention))),
                       summary(attention - inputs.exact), spilled)
 
@@ -345,13 +462,13 @@ def report_errors(results, floor):
         rows = {"output": {name: max_rms([results[name][p].output for p in plans]) for name in names}}
         rows["output"]["rounding alone"] = max_rms([floor[p] for p in plans])
         if results[names[0]][plans[0]].sums:
-            rows["before gate"] = {name: max_rms([results[name][p].sums for p in plans]) for name in names}
+            rows["FP32 sums"] = {name: max_rms([results[name][p].sums for p in plans]) for name in names}
         for label, cells in rows.items():
             print(f"{style + ', ' + label:20}", *(f"{m:10.3g} {r:8.3g}" for m, r in cells.values()))
             for name in names[1:]:
                 if not cells[name][1] <= SLACK * cells[names[0]][1]:
                     text = f"{name}: larger RMS error than {names[0]}, {style}, {label}"
-                    # The gate rounds to BF16, so FP32 noise before it is not a failure.
+                    # The output is BF16, so FP32 noise before it is not a failure.
                     if label == "output":
                         failures.append(text)
                     else:
@@ -367,51 +484,83 @@ def report_errors(results, floor):
     return failures
 
 
-def cpu_words(kernel, plan, mistake=None):
-    """The output a kernel with FP64 arithmetic would leave, or a wrong one."""
+def wrong_reads(plan, mistake):
+    """Which keys the rows see, the KV head of each head and the position each
+    key is read from, with one mistake. None if the plan cannot show it."""
     inputs, row = inputs_of(plan), np.arange(plan.rows)
-    visible, groups = inputs.visible.copy(), (0, 1)
+    visible, groups, reads = inputs.visible.copy(), inputs.groups, np.arange(plan.total)
     if mistake == "one key too many":
-        visible[row[:-1], plan.past + row[:-1] + 1] = True
+        row = row[inputs.last + 1 < plan.total]
+        visible[row, inputs.last[row] + 1] = True
     elif mistake == "one key too few":
-        visible[row, plan.past + row] = False
+        visible[row, inputs.last] = False
     elif mistake == "wrong KV head":
-        groups = (1, 0)
+        groups = (groups + 1) % plan.layout.kv_heads
+    elif mistake == "late window start":
+        row = row[plan.window_start > 0]
+        visible[row, plan.window_start[row]] = False
+    elif mistake == "wrong ring slot":  # the one after, for keys past the first lap
+        reads[plan.capacity :] += 1
+        reads[reads == plan.total] -= plan.capacity
+    changed = (np.any(visible != inputs.visible) or np.any(groups != inputs.groups)
+               or np.any(reads != np.arange(plan.total)))
+    return (visible, groups, reads) if changed else None
+
+
+def cpu_words(kernel, plan, visible=None, groups=None, reads=None):
+    """The output a kernel with FP64 arithmetic would leave."""
+    inputs, dim, parts = inputs_of(plan), plan.layout.dim, key_parts(plan)
+    visible = inputs.visible if visible is None else visible
     words = np.full((plan.rows + PAD) * output_words(kernel, plan), GUARD, np.uint16)
     output = view_output(kernel, plan, words)
-    parts, tiles = split_parts(plan)
     with np.errstate(all="ignore"):
-        for part in range(parts):
-            keys = np.arange(plan.total) // (32 * tiles) == part
-            peaks, mass, sums = inputs.attend(visible & keys, groups)
+        for part in range(output.shape[2]):
+            peaks, mass, sums = inputs.attend(visible & (parts == part), groups, reads)
             if is_fused(kernel):
                 output[inputs.checked, :, 0] = to_bf16(inputs.gated(sums / mass[..., None]))
             else:
-                output[inputs.checked, :, part] = np.concatenate(
-                    [sums, peaks[..., None], mass[..., None]], axis=-1)
+                output[inputs.checked, :, part, :dim] = sums
+                output[inputs.checked, :, part, dim] = peaks
+                output[inputs.checked, :, part, dim + 1] = mass
+    return words
+
+
+def spoil(kernel, plan, words, mistake):
+    """A copy of the right output with a mistake in what was written."""
+    words = words.copy()
+    output = view_output(kernel, plan, words)
     if mistake == "transposed 8x8 block":  # of rows, or of heads for fewer rows
         block = (output[:8, 0] if plan.rows >= 8 else output[0, :8])[..., :8]
         block[...] = block.swapaxes(0, -1).copy()
     elif mistake == "dropped last row":
-        output[-1, ..., :DIM] = 0
+        output[-1, ..., : plan.layout.dim] = 0
     elif mistake == "stale output":  # one lane's four channels
-        output[3, 5, :, -8:-4] = np.full(8, GUARD, np.uint16).view(output.dtype)[:4]
+        output[min(3, plan.rows - 1), 5, :, -8:-4] = np.full(8, GUARD, np.uint16).view(output.dtype)[:4]
     elif mistake == "stray write":
         words[plan.rows * output_words(kernel, plan)] = 0
     return words
 
 
 def dry_run(kernel):
-    """Check the references and that every mistake shows in every plan."""
-    plans = check_plans(kernel)
-    floor = {plan: rounding_alone(plan) for plan in plans}
-    results = {plan: measure(kernel, plan, cpu_words(kernel, plan)) for plan in plans}
-    failures = report_errors({"dry run": results}, floor)
-    for mistake in MISTAKES:
-        results = {plan: measure(kernel, plan, cpu_words(kernel, plan, mistake)) for plan in plans}
-        caught = wrong_plans(results, floor)
-        print(f"{mistake}: caught in {len(caught)} of {len(plans)} plans")
-        failures += [f"missed {mistake}, {plan}" for plan in plans if plan not in caught]
+    """Check the references and that every mistake shows in every plan it changes."""
+    plans, floor, right = check_plans(kernel), {}, {}
+    results = {mistake: {} for mistake in MISTAKES}
+    for plan in plans:
+        floor[plan], words = rounding_alone(plan), cpu_words(kernel, plan)
+        right[plan] = measure(kernel, plan, words)
+        for mistake in MISTAKES:
+            if mistake in WRITE_MISTAKES:
+                wrong = spoil(kernel, plan, words, mistake)
+            elif reads := wrong_reads(plan, mistake):
+                wrong = cpu_words(kernel, plan, *reads)
+            else:
+                continue
+            results[mistake][plan] = measure(kernel, plan, wrong)
+    failures = report_errors({"dry run": right}, floor)
+    for mistake, wrong in results.items():
+        caught = wrong_plans(wrong, floor)
+        print(f"{mistake}: caught in {len(caught)} of the {len(wrong)} plans it changes")
+        failures += [f"missed {mistake}, {plan}" for plan in wrong if plan not in caught]
     return failures
 
 
@@ -425,21 +574,32 @@ def put(d, pool, name, array):
 
 
 def dispatch(kernel, plan, load, out):
-    """The callers' dispatch (src/decode_build_layers.c). load gives a buffer by name."""
+    """The callers' dispatch, for Qwen4 src/decode_build_layers.c. load gives a buffer by name."""
     rows, past = plan.rows, plan.past
     params = [past, rows, 0 if plan.tight else plan.capacity]
-    names, grid, width = ["q", "keys", "values"], (HEADS, -(-rows // 64), 1), 256
-    if plan.kind == "selected":
+    heads, kv_heads, dim, _, window = plan.layout
+    names, grid, width = ["q", "keys", "values"], (heads, -(-rows // 64), 1), 256
+    if plan.kind in GLIMMER:
+        # src/muse_glimmer_graph.c: a SIMD group for each head that shares a KV head.
+        pack = {"local": 2, "global": 4, "draft": 1}[plan.kind]
+        if heads // kv_heads % pack:
+            pack = 1
+        params = [past, rows, plan.capacity, heads, kv_heads, window]
+        grid, width = (heads // pack, -(-rows // 16), 1), 32 * pack
+        if plan.kind == "draft":
+            params.append(split_parts(plan)[0])
+            grid = heads, 1, params[-1]
+    elif plan.kind == "selected":
         names.append("picks")
         grid, width = ((rows, 2, 1) if is_fused(kernel) else (2, rows, 1)), 64
     elif plan.kind == "split":
         parts, tiles = split_parts(plan)
         params += [tiles, parts]
-        grid = HEADS, 1, parts
+        grid = heads, 1, parts
     elif plan.kind == "value":
         names, params = ["probs", "values"], [rows, plan.total, plan.capacity]
-        grid, width = (DIM // 32, HEADS, 1), 32
-    if is_fused(kernel):
+        grid, width = (dim // 32, heads, 1), 32
+    if is_fused(kernel) and plan.kind not in GLIMMER:
         names.append("gates")
     return kernel, [*map(load, names), out], params, grid, width
 
@@ -480,7 +640,7 @@ def check_kernel(kernel, devices, pools):
 
 
 def main():
-    args, libraries, deadline = parse_args(__doc__, KERNELS, 200)
+    args, libraries, deadline = parse_args(__doc__, KERNELS, 300)
     start = deadline - args.budget
     kernels = [kernel for kernel in KERNELS if kernel in args.kernel]
     if args.dry_run:

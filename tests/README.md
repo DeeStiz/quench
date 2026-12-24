@@ -32,7 +32,7 @@ Require stopping or draining the live `quench-server` on port 8090:
 Each needs the GPU and a checkpoint, and says at its top how to run it.
 
 - **Qwen4 engine against the Python reference:** `native_decode_test.py`, `native_verify_test.py`, `native_prefill_test.py`, `native_prefill_loop_test.py`, `native_mtp_test.py`, `native_state_test.py`, `native_entry_test.py`, `native_engine_reset_test.py`, `ple_test.py`
-- **Builds of the matrix prompt kernels:** `matrix_kernels_test.py` compares the error, stray writes and GPU time of several libraries. It needs no checkpoint and has a `--dry-run` that needs no GPU. `matrix_attention_test.py` does the same for Qwen4's prompt attention.
+- **Builds of the matrix prompt kernels:** `matrix_kernels_test.py` compares the error, stray writes and GPU time of several libraries. It needs no checkpoint and has a `--dry-run` that needs no GPU. `matrix_attention_test.py` does the same for the prompt attention of Qwen4 and Muse Glimmer, the assistant's included.
 - **Qwen4 kernels and drafts:** `byte_weight_test.py`, `moe_one_test.py`, `trellis_test.py`, `dflash_test.py`, `head_prime_test.py`, `tuning_gpu_test.py`
 - **Copied drafts, state and long prompts, any family:** `copy_drafts_test.py`, `bulk_copy_test.py`, `prefill_cancel_test.py`, `long_context_test.py`, `file_cache_gpu_test.py`, `constraint_gpu.py` (replies held to a rule)
 - **Other families:** `decoder_state_test.py`, `gemma4_test.py`, `inkling2_park_test.py`, `nemochonk_engine_test.py`, `nemochonk_long_test.py`, `nemotron_h_stream_test.py`

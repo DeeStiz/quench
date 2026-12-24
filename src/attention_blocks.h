@@ -32,13 +32,6 @@ struct CacheNVFP4 {
   }
 };
 
-inline simdgroup_float8x8 lane_block(float a, float b) {
-  simdgroup_float8x8 m;
-  m.thread_elements()[0] = a;
-  m.thread_elements()[1] = b;
-  return m;
-}
-
 // The weights of ROWS * 8 rows and PARTS * KEYS * 8 keys. A part is what one
 // SIMD group scores. Its weights are relative to its own largest logit.
 template <uint ROWS, uint PARTS, uint KEYS> struct Window {

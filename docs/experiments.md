@@ -240,6 +240,45 @@ Whole prompts on the same Mac, all groups forced to matrix kernels, `Swift-Qwen4
 - The 24 reply tokens matched native from 512 tokens. At 128 they differ between kernels, native included, as [before](#8x8-blocks-in-the-matrix-kernels).
 - In a profiled 2,048-token prompt `attention_dense_staged` fell from 342 to 38 ms. The largest items are now `affine_staged_q4_glu_dual32` with 230 ms, `affine_staged_q4` with 100 and `projection_128x64` with 100.
 
+### 8x8 blocks for Muse Glimmer's prompt attention
+
+**Kept: Muse Glimmer's prompt attention, and its assistant's, multiply 8×8 blocks directly in the matrix library** (`src/head_blocks.h`). LFM3 and the shared decoder's 128-channel models use the same kernels. It has not run on an M1 to M4. The native and scalar libraries are byte for byte the same as before.
+
+A [24-core M1 Max](https://github.com/DeeStiz/quench/issues/51#issuecomment-8042694125) on 0.3.4 read a 16,120-token Glimmer prompt in 310 s: 85 tokens/s up to 2,048, 57 up to 8,192 and 44 after that. Glimmer has 52 layers. 13 of them attend to every earlier token and 39 to the last 2,048. One fixed cost per token (8.6 ms) and one per attended key and layer (0.059 µs) fit all three spans within 1%. By that fit attention is about 172 s of the 310, at 0.28 TFLOPS. The other 139 s runs at about 5.9, so it has much less to gain.
+
+Two designs were compared. Both take 8 rows at a time, because sums for 16 rows spill when compiled for M3 and M4. Both spill nothing on M1 to M5, where the old kernels spilled 1,920 to 2,080 bytes per thread on an M1:
+
+- **A (kept):** one SIMD group does all the work for a head, with the sums in registers, no barrier and no threadgroup memory.
+- **B:** the Qwen4 routine, extended so that the SIMD groups of neighboring heads share the values they load.
+
+Microseconds per dispatch on the M5 Max (macOS 27.3, server stopped), median of 40 alternating rounds:
+
+| Kernel | Cached + new rows | Before | A (kept) | B |
+| --- | --- | --- | --- | --- |
+| `mg15_prefill_local` | 0 + 2,048 | 21,504 | 2,559 | 3,041 |
+| `mg15_prefill_local` | 6,144 + 2,048 | 42,203 | 5,781 | 6,417 |
+| `mg15_prefill_global` | 0 + 2,048 | 22,343 | 2,684 | 3,051 |
+| `mg15_prefill_global` | 6,144 + 2,048 | 144,866 | 19,275 | 21,920 |
+| `mg15_prefill_global` | 14,336 + 2,048 | 311,039 | 41,679 | 46,793 |
+| `mg15_draft_parts` | 256 + 16 | 68 | 9.5 | 16.3 |
+| `mg15_draft_parts` | 6,144 + 16 | 520 | 55 | 83 |
+
+- **B is dropped.** It is slower here, needs barriers and up to 8.5 KiB of threadgroup memory, and does 2.4 times the work where a SIMD group has no neighbors to share with, as in Qwen3 0.6B. It loads 30 to 40% fewer bytes, so an M1 limited by memory could rank them differently.
+- `tests/matrix_attention_test.py` now covers these kernels. The BF16 output of all three versions has the error of rounding alone, with ring wraps, windows that start inside a block and the head layouts of Qwen3 and LFM3.
+
+Whole prompts on the same Mac, all groups forced to matrix kernels, one run each except two at 2,048. Seconds to the first token:
+
+| Model | Prompt | Before | A (kept) | B | Native |
+| --- | --- | --- | --- | --- | --- |
+| `Muse-Glimmer-1.5-30B-INT4` | 2,048 | 9.07 | 7.98 | 7.91 | 2.35 |
+| `Muse-Glimmer-1.5-30B-INT4` | 8,192 | 43.9 | 37.2 | 37.6 | |
+| `Muse-Glimmer-1.5-30B-INT4` | 16,120 | | 76.9 | 77.5 | 23.6 |
+| `Qwen3-0.6B-4bit` | 3,000 | 0.93 | 0.29 | 0.79 | 0.09 |
+| `LFM3-VL-2B-MLX-4bit` | 3,000 | 0.84 | 0.67 | 0.67 | 0.20 |
+
+- The whole prompt gains less than the kernels because the projections take most of the time on this Mac. Attention was a larger share on the M1 Max.
+- **Long replies are right.** With the assistant and 5-row drafts, 256-token replies to a question about the 16,120-token prompt gave the correct answer on both designs and on native kernels. They first differ from native at the 42nd token, "many rows" for "most rows". After the first 8,192 tokens, cut off in the middle of a sentence, A continues with a comma where B and the old kernels give a period. The 48 reply tokens of Qwen3 and LFM3 match native.
+
 ### Short prompts on matrix kernels
 
 **Kept: a measured length below which Qwen4 reads four rows at a time, and at most five rows for Muse Glimmer's drafts, the pending token included.** Both apply only on fallback kernels.
