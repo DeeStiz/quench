@@ -137,7 +137,72 @@ static int tile_attention(uint32_t *ids, unsigned rows, unsigned past) {
   return 0;
 }
 
+// Uniform scores give exact causal sums. Exercise both KV heads, the
+// tail of the last block, and all 258 entries in every partial record.
+static int tile_dense(uint32_t *ids, unsigned group) {
+  enum { rows = 8, total = 128 };
+  uint16_t *v = stage_data(ids[2]);
+  float *out = stage_data(ids[3]);
+  memset(stage_data(ids[0]), 0, rows * 16 * 256 * 2);
+  memset(stage_data(ids[1]), 0, total * 2 * 256 * 2);
+  for (unsigned i = 0; i < total * 2 * 256; ++i)
+    v[i] = tile_bf((float)(1 + i / (total * 256) + i % 256 % 7));
+  memset(out, 0xff, rows * 16 * 258 * sizeof(float));
+  uint32_t p[16] = {total - rows, rows, total, 4, 1};
+  if (tile_submit(qd_group_names[group], ids, 4, p, 16, 1, 256))
+    return 1;
+  for (unsigned h = 0; h < rows * 16; ++h, out += 258) {
+    unsigned count = total - rows + h / 16 + 1;
+    if (out[256] != 0 || out[257] != count)
+      return 1;
+    for (unsigned j = 0; j < 256; ++j)
+      if (out[j] != count * (1 + h % 16 / 8 + j % 7))
+        return 1;
+  }
+  return 0;
+}
+
+// One active input per row. A saturated gate and even outputs avoid
+// differences from transcendental rounding in the CPU reference.
+static int tile_glu(uint32_t *ids, unsigned group) {
+  enum { K = 512, N = 64, M = 32 };
+  uint16_t *x = stage_data(ids[0]), *s = stage_data(ids[2]);
+  uint16_t *b = stage_data(ids[3]), *out = stage_data(ids[4]);
+  uint32_t *codes = stage_data(ids[1]), *runs = stage_data(ids[6]);
+  uint32_t *source = stage_data(ids[7]);
+  memset(x, 0, M * K * 2);
+  for (unsigned r = 0; r < M; ++r) {
+    source[r] = r;
+    x[r * K + r * 15] = tile_bf(1);
+  }
+  for (unsigned i = 0; i < N * K / 8; ++i)
+    codes[i] = (i / (K/8) + i % (K/8)) % 2 ? 0x88888888u : 0;
+  for (unsigned i = 0; i < N * K / 64; ++i) {
+    s[i] = tile_bf(1);
+    b[i] = tile_bf(32);
+  }
+  *(uint32_t *)stage_data(ids[5]) = 0;
+  runs[0] = 1;
+  runs[1] = 1u << 24;
+  memset(out, 0xff, M * N * 2);
+  uint32_t p[16] = {K, N, M, 64, 1, 1};
+  uint32_t args[] = {ids[0], ids[1], ids[2], ids[3], ids[4], ids[5],
+                     ids[6], ids[1], ids[2], ids[3], ids[7]};
+  int dual = group == QD_DUAL;
+  if (tile_submit(qd_group_names[group], args, dual ? 11 : 10, p, dual ? 2 : 1, 1, 128))
+    return 1;
+  for (unsigned r = 0; r < M; ++r)
+    for (unsigned c = 0; c < N; ++c)
+      if (out[r*N+c] != tile_bf((c + r * 15 / 8) % 2 ? 1600 : 1024))
+        return 1;
+  return 0;
+}
+
 static int tile_fixture(uint32_t *ids, unsigned group, int full) {
+  if (group == QD_DENSE || group == QD_SPLIT)
+    return tile_dense(ids, group);
+  if (group == QD_GLU || group == QD_DUAL)
+    return tile_glu(ids, group);
   if (group == QD_LAYOUT)
     return tile_layout(ids[0]);
   if (group == QD_ATTN)
@@ -148,7 +213,6 @@ static int tile_fixture(uint32_t *ids, unsigned group, int full) {
 }
 
 // Measure only the final GPU dispatch of each short fixture, after warmup.
-// The layout probe protects unmeasured operations and never promotes on time.
 static double tile_median(double *t) {
   if (t[0] > t[1]) { double x = t[1]; t[1] = t[0]; t[0] = x; }
   return t[2] < t[0] ? t[0] : t[2] > t[1] ? t[1] : t[2];
@@ -156,9 +220,12 @@ static double tile_median(double *t) {
 
 // The extra sample times the same attention kernel with 127 keys. A single
 // 5-key tile cannot establish a win at the far end of its dispatch range.
+// A cold, unprofiled native route must pass the full and cached shapes.
+// Native timing never affects routing. Only diagnostics need its medians.
+enum { QD_TILE_RECHECK = 2 };
 static unsigned tile_qualify(int full, double *seconds) {
-  uint32_t ids[7];
-  for (int i = 0; i < 7; ++i) {
+  uint32_t ids[8];
+  for (int i = 0; i < 8; ++i) {
     int slot = stage_buffer((full && (i == 0 || i == 4) ? 2049 : 160) * 512 * sizeof(uint16_t));
     if (slot < 0)
       return 0;
@@ -166,9 +233,10 @@ static unsigned tile_qualify(int full, double *seconds) {
   }
   unsigned passed = 0;
   for (unsigned g = 0; g < QD_GROUPS; ++g) {
-    if (tile_fixture(ids, g, full))
+    if (tile_fixture(ids, g, full != 0) ||
+        (full == QD_TILE_RECHECK && tile_fixture(ids, g, 0)))
       continue;
-    if (seconds && g != QD_LAYOUT) {
+    if (seconds) {
       double t[3], longer[3];
       int i = 0;
       for (; i < 3; ++i) {

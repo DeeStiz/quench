@@ -4,6 +4,7 @@
 // KV and sliding rings match src/muse_glimmer.c; scratch runs mg15_graph_prime
 // on a counting pool.
 #include "model_plan_internal.h"
+#include "verify_width.h"
 #include "muse_glimmer_config.h"
 #include "muse_glimmer_graph.h"
 #include "muse_glimmer_draft.h"
@@ -59,7 +60,9 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o,
   uint32_t max_cap = (uint32_t)qd_min64(c.max_positions, p->max_capacity);
   p->max_capacity = max_cap;
   uint32_t cap = o->capacity;
-  uint32_t chunk = o->chunk < cap ? o->chunk : cap;
+  int copies = o->copy_gram && o->batch_verify;
+  uint32_t verify = (o->dflash_dir || copies) ? MGDF_MAX_VERIFY : 1u;
+  uint32_t chunk = qd_work_rows(o->chunk, copies ? MG15_BULK_MAX : verify, cap);
   uint32_t kv_dim = mg15_kv_dim(&c);
   uint32_t sliding = mg15_sliding_layers(&c);
   uint32_t global = c.layers - sliding;
@@ -74,8 +77,6 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o,
                          : 0u);
   p->largest_buffer = qd_max64(p->largest_buffer, qd_max64(global_kv, sliding_kv));
   // Fixed I/O buffers: io_ids, logits, token, dummy, plus optional bulk_x.
-  int copies = o->copy_gram && o->batch_verify;
-  uint32_t verify = (o->dflash_dir || copies) ? MGDF_MAX_VERIFY : 1u;
   uint64_t io = qd_pg((uint64_t)chunk * 4u) + qd_pg((uint64_t)c.vocab * 2u * verify) +
                 qd_pg(4u * verify) + qd_pg(64u);
   int bulk = copies && chunk >= MG15_BULK_MIN;
@@ -113,7 +114,7 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o,
     g->bulk_x = QD_PLAN_HANDLE;
   qd_plan_counter counter = {0};
   g->scratch = qd_plan_pool(&counter, 0);
-  int st = mg15_graph_prime(g, chunk, ops, MG15_MAX_OPS);
+  int st = mg15_graph_prime(g, o->chunk, ops, MG15_MAX_OPS);
   if (st)
     snprintf(error, size, "%s", g->error);
   else

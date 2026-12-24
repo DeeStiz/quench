@@ -370,7 +370,7 @@ typedef struct {
   uint32_t requested;
   uint32_t length, step; // prompt tokens, and how many of them the GPU read at once
   run_status status;
-  uint32_t rounds, matching; // rounds that finished; fewest reply tokens as expected in one
+  uint32_t planned, rounds, matching; // rounds that finished; fewest reply tokens as expected in one
   double first[MAX_ROUNDS], reply[MAX_ROUNDS]; // seconds to the first token; tokens a second
   uint64_t gpu_bytes, process_bytes;
   char note[320]; // why it did not run, or what went wrong
@@ -505,16 +505,45 @@ static int add_round(bench *b, const char *line, const uint32_t *expected, outco
   return 0;
 }
 
-// Runs a prompt of o->length tokens rounds times in one quench-generate.
-// ids holds the prompt and then the expected reply.
-static void run_length(bench *b, const uint32_t *ids, uint32_t rounds, outcome *o) {
+// Only forward kernel identifiers and bounded numeric aggregates.
+static json_t *read_samples(const char *line, uint32_t chunk) {
+  json_t *root = json_loads(line, JSON_REJECT_DUPLICATES, NULL);
+  json_t *rows = json_object_get(root, "dispatch_us"), *entry;
+  const char *key;
+  json_t *result = NULL;
+  if (!json_object_size(rows) || json_object_size(rows) > 256 ||
+      json_integer_value(json_object_get(root, "chunk")) != chunk)
+    goto done;
+  json_object_foreach(rows, key, entry) {
+    json_int_t n = json_integer_value(json_object_get(entry, "calls"));
+    double us = json_number_value(json_object_get(entry, "us"));
+    if (!*key || strlen(key) >= 47 || n <= 0 || n > 10000000 ||
+        json_object_size(entry) != 2 || !json_is_number(json_object_get(entry, "us")) ||
+        !(us >= 0 && us < 120000000))
+      goto done;
+    for (const char *c = key; *c; ++c)
+      if (!isalnum((unsigned char)*c) && *c != '_')
+        goto done;
+  }
+  result = json_pack("{s:i,s:i,s:b,s:O}", "chunk", (int)chunk, "prompt", 128,
+                     "partial", !json_is_false(json_object_get(root, "partial")), "dispatch_us", rows);
+done:
+  json_decref(root);
+  return result;
+}
+
+// ids holds the prompt and then the expected reply, except for a profile.
+static void run_length(bench *b, const uint32_t *ids, uint32_t rounds, outcome *o,
+                       json_t *profiles) {
   char repeat[16], reply[16], step[16];
   snprintf(repeat, sizeof repeat, "%u", rounds);
-  snprintf(reply, sizeof reply, "%d", REPLY);
+  snprintf(reply, sizeof reply, "%d", profiles ? 1 : REPLY);
   snprintf(step, sizeof step, "%u", b->step);
   const char *args[18] = {b->generator, b->dir, "--ids-stdin", "--tokens", reply,
                           "--mtp", "0", "--repeat", repeat};
   int n = 9, out[2] = {-1, -1};
+  if (profiles)
+    args[n++] = "--profile-prefill";
   if (b->kv) {
     args[n++] = "--kv-cache";
     args[n++] = b->kv;
@@ -572,8 +601,13 @@ static void run_length(bench *b, const uint32_t *ids, uint32_t rounds, outcome *
   close(out[1]);
   char *line = NULL;
   size_t room = 0;
-  while (pid > 0 && getline(&line, &room, lines) > 0)
-    add_round(b, line, ids + o->length, o);
+  json_t *sample = NULL;
+  while (pid > 0 && getline(&line, &room, lines) > 0) {
+    if (!profiles)
+      add_round(b, line, ids + o->length, o);
+    else if (!sample)
+      sample = read_samples(line, b->step);
+  }
   free(line);
   fclose(lines);
   fclose(in);
@@ -581,6 +615,13 @@ static void run_length(bench *b, const uint32_t *ids, uint32_t rounds, outcome *
   while (pid > 0 && waitpid(pid, &status, 0) < 0 && errno == EINTR)
     ;
   child = 0;
+  if (profiles) {
+    if (sample && !timed_out && WIFEXITED(status) && !WEXITSTATUS(status))
+      json_array_append(profiles, sample);
+    json_decref(sample);
+    fclose(err);
+    return;
+  }
   double spent = cli_now() - started;
   for (uint32_t i = 0; i < o->rounds; ++i)
     spent -= o->first[i] + REPLY / o->reply[i];
@@ -616,7 +657,7 @@ static double median(const double *values, uint32_t count) {
 // ---- The report ----
 
 typedef struct {
-  json_t *tiles;
+  json_t *tiles, *profiles;
   const bench *b;
   const outcome *runs;
   uint32_t count, rounds;
@@ -687,8 +728,10 @@ static int print_json(const report *r) {
     json_object_set_new(one, "status", json_string(o->status == RAN      ? "ran"
                                                    : o->status == FAILED ? "failed"
                                                                          : "not run"));
-    if (r->tiles)
+    if (r->tiles) {
       json_object_set_new(one, "requested_chunk", number_or_null(o->requested));
+      json_object_set_new(one, "planned_rounds", json_integer(o->planned));
+    }
     if (o->note[0])
       json_object_set_new(one, "reason", json_string(!r->tiles ? o->note :
           strstr(o->note, "timed out") ? "timed out" :
@@ -741,6 +784,7 @@ static int print_json(const report *r) {
     json_object_del(json_object_get(out, "model"), "format");
     json_object_del(json_object_get(out, "settings"), "switches");
     json_object_set(out, "kernels", r->tiles);
+    json_object_set(out, "prefill_samples", r->profiles);
     double best = 0;
     uint32_t chunk = 0;
     for (uint32_t i = 0; i < r->count; ++i) {
@@ -1116,11 +1160,20 @@ static int measure_model(int argc, char **argv, int diagnose) {
       snprintf(o->note, sizeof o->note, "%s", error);
       continue;
     }
-    fprintf(stderr, "  %s-token prompt, %u round%s\n", grouped(o->length, shown), fit,
-            fit == 1 ? "" : "s");
     if (diagnose) {
       // Reserve an equal share of the remaining budget for every later case.
       double share = (deadline - cli_now()) / (count - i);
+      json_t *ops = json_object_get(r.tiles, "operations");
+      int fallback = json_is_false(json_object_get(json_object_get(ops, "layout"), "native_pass"));
+      // A change in dispatch shape can cost far more than linear scaling.
+      // Preserve a budget for automatic selection even after a slow nine.
+      if (fallback && o->requested == 9 && share > 45)
+        share = 45;
+      if (fallback && (one >= 12 || (i && runs[i-1].status != RAN)) &&
+          (o->requested == 9 || o->requested == 512 || !o->requested))
+        fit = 1;
+      while (fit > 1 && one > 0 && b.overhead + 1.2 * fit * one > share)
+        --fit;
       if (share < 1) {
         snprintf(o->note, sizeof o->note, "diagnostic budget exhausted");
         free(ids);
@@ -1129,7 +1182,10 @@ static int measure_model(int argc, char **argv, int diagnose) {
       timed_out = 0;
       alarm((unsigned)share);
     }
-    run_length(&b, ids, fit, o);
+    o->planned = fit;
+    fprintf(stderr, "  %s-token prompt, %u round%s\n", grouped(o->length, shown), fit,
+            fit == 1 ? "" : "s");
+    run_length(&b, ids, fit, o, NULL);
     if (diagnose) {
       alarm(0);
       if (timed_out) {
@@ -1146,6 +1202,23 @@ static int measure_model(int argc, char **argv, int diagnose) {
   if (diagnose)
     alarm(0);
   qb_load_read(&r.after);
+  if (diagnose) {
+    r.profiles = json_array();
+    uint32_t *prefix = make_prompt(&text, 512, error, sizeof error);
+    bench probe = b;
+    for (unsigned i = 0; prefix && i < 4 && !interrupted; ++i) {
+      double left = deadline - cli_now();
+      if (left < 1 || runs[i].status != RAN)
+        continue;
+      probe.step = i == 3 ? 128 : steps[i];
+      outcome sample = {.length = 128};
+      timed_out = 0;
+      alarm(left > 10 ? 10 : (unsigned)left);
+      run_length(&probe, prefix, 1, &sample, r.profiles);
+      alarm(0);
+    }
+    free(prefix);
+  }
   qd_plan_close(plan);
   free_ledger(&text);
   qt_free(t);
@@ -1161,6 +1234,7 @@ static int measure_model(int argc, char **argv, int diagnose) {
     print_text(&r);
   }
   int ok = !bad && as_expected(&r);
+  json_decref(r.profiles);
   json_decref(r.tiles);
   return ok ? 0 : 1;
 }

@@ -2,6 +2,7 @@
 // binder, the engine's state buffers (src/decoder.c) and its graph builder on
 // a counting pool.
 #include "decoder_graph.h"
+#include "verify_width.h"
 #include "model_plan_internal.h"
 
 #include <stdio.h>
@@ -65,7 +66,8 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   bool verify = o->copy_gram && o->batch_verify;
   uint32_t rows = verify ? QD_DECODER_VERIFY_ROWS : 1u;
   qd_plan_add(p, &p->state, qd_pg((uint64_t)rows * c.vocab * 2u));
-  p->state += qd_pg((uint64_t)chunk * 4u) + qd_pg(256) + qd_pg(64) + qd_pg(qd_decoder_rotary(&c) * 2u) +
+  uint32_t work = qd_work_rows(chunk, rows, cap);
+  p->state += qd_pg((uint64_t)work * 4u) + qd_pg(256) + qd_pg(64) + qd_pg(qd_decoder_rotary(&c) * 2u) +
               qd_pg((c.vocab + Q35_ARGMAX_SPAN - 1u) / Q35_ARGMAX_SPAN * 8u) +
               2u * qd_pg(rows * 64u * 4u) + qd_pg(rows * 4u);
 

@@ -32,12 +32,23 @@ static inline int qd_valid_cost(const qd_probe_result *r) {
          r->total_s[0] > 0 && r->total_s[1] > 0;
 }
 
+// Keep a separate decode guard for speculation even when prompt and
+// verification widths are independent. Only plain decoding can skip it. The
+// comparison shares the engine's KV format, graph options and checkpoint.
+static inline int qd_plain_prefill_change(const qd_engine_options *e,
+                                          qd_candidate base, qd_candidate c) {
+  return e && base.chunk > 4 && c.chunk == 4 && c.verifier == base.verifier &&
+         !c.copy_gram && !base.copy_gram && !e->copy_gram && !e->depth &&
+         !e->dflash_dir && !e->batch_verify && !e->masked_attention &&
+         !e->prime_parts && !e->copy_limit && !e->vocab_limit;
+}
+
 // A large prefill gain must not hide a sustained decode regression or
 // material memory increase. Never protect a baseline with incorrect IDs.
 static inline int qd_plan_regressed(const qd_probe_result *base, const qd_probe_result *r) {
   double decode = base->decode_s[0] + base->decode_s[1];
   double first = base->first_s[0] + base->first_s[1];
-  return (decode > 0 && r->decode_s[0] + r->decode_s[1] > decode * 1.05) ||
+  return (!r->prefill_only && decode > 0 && r->decode_s[0] + r->decode_s[1] > decode * 1.05) ||
          (first > 0 && r->first_s[0] + r->first_s[1] > first * 1.05) ||
          (base->peak_bytes[0] && r->peak_bytes[0] > base->peak_bytes[0] * 1.05) ||
          (base->peak_bytes[1] && r->peak_bytes[1] > base->peak_bytes[1] * 1.05);

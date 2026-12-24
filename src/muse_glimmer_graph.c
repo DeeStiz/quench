@@ -813,10 +813,16 @@ int mg15_graph_prime(mg15_graph *g, uint32_t chunk, qd_op *ops,
                      uint32_t max_ops) {
   uint32_t rows = chunk < g->capacity ? chunk : g->capacity;
   uint32_t count = 0;
+  // Prime wider copy blocks in their real BF16 mode. Treating them as
+  // prompt rows would charge INT8 tiles even for a four-row prompt.
+  uint32_t bulk = g->capacity < MG15_BULK_MAX ? g->capacity : MG15_BULK_MAX;
+  if (g->bulk_x && bulk > rows && bulk >= MG15_BULK_MIN &&
+      mg15_graph_build(g, 0u, bulk, MG15_BULK, ops, max_ops, &count))
+    return -1;
   if (mg15_graph_build(g, 0u, rows, 1, ops, max_ops, &count))
     return -1;
   if (g->draft || g->can_verify) {
-    uint32_t width = rows < MGDF_MAX_VERIFY ? rows : MGDF_MAX_VERIFY;
+    uint32_t width = g->capacity < MGDF_MAX_VERIFY ? g->capacity : MGDF_MAX_VERIFY;
     if (width >= 2u &&
         mg15_graph_build(g, g->capacity - width, width, MG15_VERIFY, ops, max_ops, &count))
       return -1;
@@ -824,7 +830,7 @@ int mg15_graph_prime(mg15_graph *g, uint32_t chunk, qd_op *ops,
       return -1;
   }
   if (g->bulk_x) {
-    uint32_t head_w = rows < MGDF_MAX_VERIFY ? rows : MGDF_MAX_VERIFY;
+    uint32_t head_w = g->capacity < MGDF_MAX_VERIFY ? g->capacity : MGDF_MAX_VERIFY;
     if (mg15_head_graph_build(g, 0u, head_w, ops, max_ops, &count))
       return -1;
   }

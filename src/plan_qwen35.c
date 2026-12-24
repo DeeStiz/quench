@@ -1,6 +1,7 @@
 // Qwen3.5 memory plan (src/qwen35.c): its own binder maps 8-byte aligned
 // tensors in spans of at most 1 GiB that need not be contiguous.
 #include "model_plan_internal.h"
+#include "verify_width.h"
 #include "qwen35.h"
 #include "qwen35_forward.h"
 
@@ -238,7 +239,8 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
     return -1;
   }
   // Cached rows (src/qwen35.c alloc_state): BF16, or NVFP4 (D / 2 + D / 8).
-  uint64_t c = o->capacity, k = o->chunk, row = o->nvfp4 ? hd / 2 + hd / 8 : hd * 2;
+  uint32_t k = qd_work_rows(o->chunk, copies(o) ? Q35_VERIFY_ROWS : 1u, o->capacity);
+  uint64_t c = o->capacity, row = o->nvfp4 ? hd / 2 + hd / 8 : hd * 2;
   uint64_t layer_kv = qd_pg(nkv * c * row);
   p->kv = 2 * full * layer_kv;
   p->per_position = 2 * full * nkv * row;

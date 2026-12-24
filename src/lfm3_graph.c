@@ -256,8 +256,8 @@ int lfm3_graph_prime(lfm3_graph *f, uint32_t chunk, uint32_t verify_rows, qd_op 
   // Short batches also hold attention partials, which grow with the context.
   for (uint32_t m = rows < 15u ? rows : 15u; m && !st; --m)
     st = lfm3_graph_build(f, f->capacity - m, m, 1, ops, max_ops, &count);
-  if (verify_rows > rows)
-    verify_rows = rows;
+  if (verify_rows > f->capacity)
+    verify_rows = f->capacity;
   for (uint32_t m = verify_rows; m && !st; --m)
     st = lfm3_graph_build(f, f->capacity - m, m, LFM3_VERIFY, ops, max_ops, &count);
   if (f->draft && !st)

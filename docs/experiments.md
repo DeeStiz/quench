@@ -2,6 +2,126 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## December 24, 2026 — Prefill on fallback hardware
+
+**Kept: matrix kernels for attention, the experts and the shared layout. Dropped: choosing four-row chunks on them.** The numbers for both are [below](#four-rows-against-wide-chunks).
+
+The [0.3.2 report from a 32-core M1 Max](https://github.com/DeeStiz/quench/issues/51#issuecomment-8026874864) showed why we needed a model check after kernel selection. Nine timed groups used matrix operations but four rows still took 9.31 s to the first token, versus 57.80 s for one completed 512-row round. Retest with the [local report](commands.md#diagnose-a-model) on that Mac. None of the M5 results below establishes M1 speed or accuracy.
+
+### Individual changes and combinations
+
+M5 Max, 48 GiB, macOS 27.3 (26C62), production stopped. Compare the 0.3.2 source at `d2361cd5129e` with each isolated change and all five. The native Metal library SHA-256 starts with `45876ff4f0c5` throughout. Each row covers four fresh processes per input, alternating forward and reverse order. The table gives median **first ID ms / decode IDs per second / total generation ms**. Total is measured per run before taking the median and excludes loading and calibration.
+
+| Build | Qwen4 coding | Qwen4 review | Gemma 4 |
+| --- | --- | --- | --- |
+| 0.3.2 | 62.11 / 227.50 / 621.00 | 430.03 / 209.72 / 1036.74 | 16.97 / 263.26 / 500.42 |
+| A · Four-row scoring | 62.00 / 228.28 / 617.95 | 413.84 / 212.04 / 1012.63 | 12.98 / 261.35 / 498.91 |
+| B · Expanded qualification | 61.98 / 230.15 / 614.84 | 409.83 / 210.74 / 1012.97 | 13.13 / 262.79 / 496.40 |
+| C · Shared calibration | 62.54 / 229.39 / 616.19 | 409.95 / 210.65 / 1012.85 | 13.03 / 262.23 / 497.24 |
+| D · Dispatch profiling available, inactive | 62.42 / 229.82 / 615.03 | 410.71 / 211.06 / 1011.94 | 17.94 / 262.91 / 505.01 |
+| E · Adaptive budget | 62.02 / 229.01 / 616.72 | 412.12 / 211.02 / 1013.95 | 13.15 / 261.86 / 500.58 |
+| 0.3.3 combined | 62.31 / 228.69 / 617.82 | 410.56 / 207.94 / 1023.92 | 13.17 / 261.62 / 498.64 |
+
+Use BF16 KV, automatic chunks and 128 greedy output IDs. `Qwen4-35B-A3B-abliterated-oQ4-mtp` used embedded depth two on a 25-token Python interval merge request and a 1,813-token review of the first 5,800 characters of `src/bench.c`. `gemma-4-e2b-it-4bit` used plain decode on 32 synthetic IDs (201 + 7i). The same local model files were held fixed. All 84 replies matched their baseline at every position. Metal allocations matched at 21,903,720,448, 22,606,331,904 and 1,296,056,320 bytes respectively. Thermal readings were nominal. Swap used remained 1,884.88 MiB. Generation medians decreased by 0.51%, 1.24% and 0.36% respectively, but decode rates dropped by 0.85% on review and 0.62% on Gemma. These small differences do not establish a speedup. Each source variant was rebuilt with explicit timestamp separation. Build logs confirmed compilation of all five changed inference and benchmark source files. Earlier incremental runs could reuse a stale object and are excluded. The 0.3.3 generator SHA-256 starts with 3021aacba9ce. The combined build and B used the new version key. Other isolated builds kept the baseline version key.
+
+For six additional alternating Gemma pairs with fresh tuning directories, median load and setup was 231.88 ms on the control and 235.67 ms combined (+3.79 ms). OS file caches were not cleared. A trial compiling the checks concurrently gave inconsistent results in isolation and in combination, so it was dropped. The final path keeps full correctness checks and omits unused native timings outside diagnostics.
+
+A and C were dropped afterwards, so the combined row is not what shipped. Neither ran on the M5, whose native kernels passed.
+
+### Decode guard and confirmation checks
+
+We compared four builds from `2e005bf` on the M5 Max. A limits the four-row decode exemption to plain decoding. B checks a provisional global change on 2,048 tokens. C is the test matrix below. Neither code change touches shaders, precision or generation loops.
+
+Median milliseconds from first-ID time plus decode wall time, excluding setup. Each native workload used four fresh processes per build, alternating forward and reverse order. Each generated 128 greedy IDs with BF16 KV. Compare within rows only.
+
+| Workload (input IDs) | Control | A | B | A+B |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen4 plain, intervals (25) | 1062.28 | 1064.95 | 1052.58 | 1057.44 |
+| Qwen4 embedded MTP, code review (1813) | 1019.39 | 1010.12 | 1005.23 | 1010.69 |
+| Qwen4 DFlash2 r12, intervals (25) | 546.86 | 548.21 | 546.29 | 546.89 |
+| Gemma 4 E2B, synthetic (32) | 504.61 | 500.62 | 504.49 | 502.11 |
+| Qwen3 0.6B, copy drafts (512) | 77.55 | 77.51 | 76.69 | 77.64 |
+
+The same local checkpoints were used throughout. Config SHA-256 prefixes for Qwen4-35B-A3B-abliterated-oQ4-mtp, Qwen4-35B-A3B-DFlash2-r12, gemma-4-e2b-it-4bit and Qwen3-0.6B-4bit were `ceec6164f00a`, `62812584d0cb`, `6397cb6eca41` and `15d3ac26c043`. The code review used the first 5,800 characters of `src/bench.c`. Copy inputs repeated the probe's 19-ID sequence with an eight-token copy gram. The 512-token native case proposed 110 copies. Native Metal allocations were unchanged, up to 21,559 MiB. These small timing differences do not establish a speedup. DFlash2 skips calibration and serves as a regression check.
+
+We also forced all 14 groups to MMA, then used the older mixed selection with scalar layout, dense and split attention and both GLU groups. Each path passed kernel qualification before the override. The following Qwen3 runs used two rounds per build. The 32- and 2,048-token cases pinned four rows to exercise capped copy verification.
+
+| Path and input IDs | Control (ms) | A | B | A+B |
+| --- | ---: | ---: | ---: | ---: |
+| MMA 512 | 404.65 | 404.53 | 401.27 | 405.41 |
+| Mixed 512 | 7960.52 | 7958.98 | 8113.78 | 8046.33 |
+| Native 32 | 211.50 | 206.41 | 208.28 | 207.07 |
+| Native 2048 | 1293.81 | 1315.76 | 1307.73 | 1314.66 |
+| MMA 32 | 205.34 | 207.30 | 207.24 | 207.94 |
+| MMA 2048 | 1292.90 | 1289.34 | 1284.91 | 1302.55 |
+| Mixed 32 | 205.58 | 207.26 | 207.81 | 207.76 |
+| Mixed 2048 | 1293.42 | 1296.16 | 1292.63 | 1297.20 |
+
+**Cold calibration.** Twelve Qwen3 server starts with isolated caches and 4,096 positions kept 2,048 rows on native (2.19–2.21 s) and MMA (0.67 s). On mixed, control and B chose four rows (18.59 and 51.64 s to serving). B added a 2,048-token check after 512 and 528. A and A+B kept 2,048 rows (18.72 and 18.49 s), so no longer check was needed. In A+B, four rows cut summed first-ID time from 15.696 to 0.547 s but raised summed decode time from 62.70 to 67.94 ms, beyond the 5% limit. This protects decode at a substantial cost to prompt speed on that forced path.
+
+The mixed 512-token comparison warmed from nominal to fair, with A+B decode down 6.9%. Four additional reversed pairs at fair, explicitly pinning the wide chunk, measured 1,797 versus 1,832 decode tokens/s and 7,845 versus 7,873 ms total (control versus A+B). The decode loss did not repeat. Across 152 generator runs every output matched its same-path, same-input control. Swap stayed at 1,861 MiB at window boundaries. The forced paths test kernels on M5 and cannot establish speed on M1–M4 or M6.
+
+### Independent verification width
+
+The [previous comparison](#decode-guard-and-confirmation-checks) rejected four-row prefill on the mixed path because it also limited copy verification to three drafts. We kept the 5% decode guard and allowed the verifier to use its own block width. The following results compare that A+B build (generator SHA-256 prefix `6bfe2197590f`) with the split widths on the same M5 Max. The inputs repeat the 19-ID sequence above to exercise copying. They are not representative of typical chat.
+
+Qwen3-0.6B-4bit, 512 input IDs, eight-ID copy gram, BF16 KV, 128 greedy IDs. Median of four alternating pairs for each native width and three for each forced path. Total is first-ID plus decode wall time in milliseconds, excluding setup.
+
+| Kernel choice and prompt rows | Decode before (IDs/s) | Decode after | Total before (ms) | Total after |
+| --- | ---: | ---: | ---: | ---: |
+| Native 512 | 2,041 | 2,043 | 75.96 | 76.49 |
+| Native 4 | 1,219 | 2,011 | 373.40 | 329.43 |
+| Forced MMA 4 | 1,228 | 2,007 | 370.52 | 332.97 |
+| Forced mixed 4 | 1,222 | 2,014 | 369.98 | 326.62 |
+
+At four rows the copier proposed 110 IDs instead of 91, matching wide prefill. Native wide prefill remained fastest. On the forced mixed path the new server selected four rows automatically after the 512-, 528- and 2,048-token probes. Inside the new build, summed first-ID time on the two shorter prompts fell from 15.810 to 0.540 s and summed decode time from 63.9 to 49.0 ms. Cold startup rose from 18.82 to 51.69 s with the longer confirmation. Cached startup took 0.78 s and reused four rows. Both native starts kept 2,048 rows (2.17 and 2.18 s). These are kernel choices on M5, not measurements on older GPUs.
+
+On 96 input IDs with four-row prefill, single paired checks of copy decode speed (before → after, IDs/s) gave Gemma 4 E2B 536 → 999, LFM3-VL-2B 806 → 1,092, Qwen3.8 27B 80 → 151, Nemotron Lightning 30B 259 → 277, Muse Glimmer 30B 124 → 279 and NemoChonk KS33mg 198 → 225. These are coverage checks, not stable speed estimates. The Glimmer numbers use the rerun after separating BF16 bulk scratch from INT8 prompt scratch.
+
+All 67 generator runs (including four Glimmer reruns) matched their same-input greedy controls across 128 output IDs each. We checked plain decoding on all seven checkpoints and eight-row DFlash2 on LFM3 and Glimmer. Copy limits of one, three and seven held with one-row prompts on Qwen3 and LFM3 and with 1,072 IDs crossing Gemma's sliding window at four rows. Metal allocations increased by 1.1 MiB on narrow Qwen3 and 14.4 MiB on narrow Glimmer, with no change on wide Qwen3. Thermal state was nominal or fair. Swap rose from 1,861 to 4,410 MiB over the multi-model run. We did not remeasure Inkling-2 or Qwen4, which already reserve eight rows for normal verification. Qwen4's optional `--bulk-copy` continues to use the prefill kernels and their size limit.
+
+### When the longer check runs
+
+The 2,048-token check took the 100-second budget past its end on slower Macs. By our estimate, that happened once a wide chunk needed about 20 s for 512 tokens. The server then kept that chunk, saved nothing and searched again at the next start. We changed two things:
+
+- Four rows that read both shorter prompts at least twice as fast skip the check. Going from 512 to 2,048 rows made wide chunks 1.33 times as fast [below](#four-rows-against-wide-chunks), too little to change that answer.
+- A check that runs out of time saves the current plan.
+
+Running the four-row trial first and stopping the wide one early would not be enough. By the same estimate it runs past the budget at about the same speed.
+
+One server start each on `Qwen3-0.6B-4bit` with an empty plan cache, M5 Max, 8,192 positions. On the forced mixed path four rows took 0.27 and 0.28 s to the first token against 7.81 and 7.96 s, were chosen without the longer check, and the server was ready after 19 s (51.69 s before, at 4,096 positions). Native kernels kept 2,048 rows and were ready after 2 s. Running out of time was not reproduced with a model. Unit tests cover what it saves.
+
+Nemotron-H now reserves its verification block for the end of the context, where attention splits into 64 parts instead of 4. With an eight-row chunk the plan for Lightning grows by 8.5 MB. A 2,048-row chunk already holds it.
+
+### Four rows against wide chunks
+
+M5 Max, macOS 27.3, live server stopped, `Swift-Qwen4-35B-A3B-oQ4e-mtp`, BF16 KV, no draft, `quench bench` with 128 reply tokens and an explicit `--chunk`. The kernel choice was forced in a private tuning directory. "0.3.2 on M1" puts the layout group and the four new groups on the scalar path and the other nine on matrix kernels, as 0.3.2 chose on the M1 Max. "Matrix" puts all 14 there. Two passes ran in opposite orders (4, 2,048, 512, then back), the second at thermal state fair. Seconds to the first token:
+
+| Kernels | Prompt | Chunk 4 | Chunk 512 | Chunk 2,048 |
+| --- | --- | --- | --- | --- |
+| 0.3.2 on M1 | 512 | 2.26 | 12.42 | |
+| Matrix | 512 | 2.26, 2.43 | 1.15, 1.14 | 1.29, 1.15 |
+| Matrix | 2,048 | 9.29, 10.23 | 4.61, 4.58 | 3.46, 3.50 |
+| Matrix | 8,192 | 37.44, 41.85 | 18.16, 18.31 | 13.91, 13.75 |
+| Native | 512 | 2.50 | | 0.13 |
+| Native | 2,048 | 10.46 | | 0.37 |
+| Native | 8,192 | | | 1.74 |
+
+- With 0.3.2's choices a wide chunk took 5.5 times as long as four rows. The M1 Max reported 6.2 times (57.80 against 9.31 s), so the scalar expert and attention kernels explain its slow prompts. Matrix kernels made the wide chunk 10.8 times as fast and four rows no faster, since their main kernel, `affine_short_batch`, is the same in every library.
+- On matrix kernels four rows lose at every length here, but won one of two comparisons at 160 tokens. That comparison set the chunk for every prompt. The server now tries four rows only where a kernel for wide chunks is on the scalar path, on 512 tokens.
+- All 26 timed replies matched 128 of 128 tokens. In the first pass the reply speeds of the three chunks were within 1.2% of each other, so the 5% limit on decode time, which decided the other comparison, was judging noise. It no longer applies to four rows with plain decoding. With drafts it still does: four rows also capped copied drafts at three then, so part of that loss was real ([fixed since](#independent-verification-width)).
+- Calibration from `quench-generate` and `quench bench` was dropped too. A comparison without a winner is not saved, so each run could repeat a search of up to 100 seconds, and `quench bench` counted that time against the longer prompts.
+
+The changed server then opened `Qwen3-0.6B-4bit` with an empty cache for each set of kernels. On matrix and native kernels it kept a chunk of 2,048. With 0.3.2's choices it measured 0.27 s for four rows against 7.9 s on 512 tokens, and took four.
+
+This is an M5 with an M1's kernel choices, not an M1.
+
+### Fallback and diagnostic checks
+
+- Forced all 14 groups to MMA in private caches on M5 using `Swift-Qwen4-35B-A3B-oQ4e-mtp` (fingerprint `a31e4d3a4c53`, BF16, plain). Two runs of the same combined binary chose different plans. First, on 160/176-token probes, wide first-ID times were 944/984 ms versus 709/774 ms at four. Decode totals agreed within 1%. Four won and was reused (10.87 s first automatic process, 0.94 s cached). In the second, 948/982 ms fell to 761/803 ms but summed decode rose from 615 to 677 ms. The 5% guard kept wide (11.71 s then 1.52 s). Both plans matched the two 40-ID references and all automatic and cached coding replies matched explicit four. Neither the test length nor the guard was sound ([above](#four-rows-against-wide-chunks)).
+- On native M5 the same Swift export matched all 128 expected ledger IDs in three rounds at each of 4, 5, 9, 512 and automatic (2,048-token input). The 512-token recommendation was 512. Separate 128-token serialized samples showed `affine_short_batch` leading at 4 and 5, staged Q8 and Q4 at 9, and dual32 Q4 GLU and staged Q8 at 128. Counter overhead makes these unsuitable for real throughput comparisons.
+- After one warmup, [15 measured reports](hardware-matrix.md) passed every native group. Only 8 met the timing rule across every group. The generated fast-start list therefore has no 0.3.3 M5 entry. Local checks still retain all passing native kernels.
+
 ## December 23, 2026 — Shared Metal fallback and profiles
 
 The 40-core M5 Max (48 GiB, macOS 27.3 build 26C62) kept all native operations. The Metal 4.0 native and portable libraries were byte-identical to 0.3.1 at `22edacaa82c7` (SHA-256 prefixes `45876ff4f0c5` and `cd1c875fada1`). The 4.1 build compiled separately. Production was stopped throughout. These are M5 measurements. No other GPU family has qualified for a profile.

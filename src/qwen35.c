@@ -20,6 +20,7 @@
 // logical layer v runs physical layer visits[v] with its own state; the loop
 // boundary runs in front of the core's first layer on every visit.
 #include "qwen35.h"
+#include "verify_width.h"
 #include "vision.h"
 
 #include "adapter.h"
@@ -384,8 +385,9 @@ static int alloc_state(q35_engine *e) {
     if (!(e->history = malloc((size_t)cap * sizeof *e->history)))
       return fail(e->f.error, sizeof e->f.error, "out of memory");
   }
-  if (!(e->f.image_positions = zero_buf(e, (size_t)e->options.chunk * 4u)) ||
-      !(e->f.io_ids = zero_buf(e, (size_t)e->options.chunk * 4u)) ||
+  uint32_t work = qd_work_rows(e->options.chunk, vrows, e->options.capacity);
+  if (!(e->f.image_positions = zero_buf(e, (size_t)work * 4u)) ||
+      !(e->f.io_ids = zero_buf(e, (size_t)work * 4u)) ||
       !(e->f.dummy = zero_buf(e, 256)) ||
       !(e->f.logits = zero_buf(e, (size_t)vrows * c->vocab * 2u)) ||
       !(e->f.pairs = zero_buf(e, (size_t)blocks * 8u)) ||
@@ -782,9 +784,7 @@ static int copy_decode(q35_engine *e, const qd_engine_request *q, uint32_t first
   uint32_t n = prompt_count;
   uint32_t block[Q35_VERIFY_ROWS] = {0}, drafts = 0, row = 0, block_start = 0;
   // IDs a block copies after the last one, which the ID buffer holds too.
-  uint32_t limit = e->options.chunk - 1u;
-  if (limit > Q35_VERIFY_ROWS - 1u)
-    limit = Q35_VERIFY_ROWS - 1u;
+  uint32_t limit = Q35_VERIFY_ROWS - 1u;
   if (limit > e->copier.limit)
     limit = e->copier.limit;
   int verified = 0;

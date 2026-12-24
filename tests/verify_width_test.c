@@ -3,6 +3,18 @@
 #include <assert.h>
 
 int main(void) {
+  for (uint32_t cap = 1; cap <= 256; ++cap)
+    for (uint32_t chunk = 1; chunk <= 2048; chunk *= 2)
+      for (uint32_t verify = 1; verify <= 128; verify *= 2) {
+        uint32_t rows = qd_work_rows(chunk, verify, cap);
+        assert(rows <= cap);
+        assert(rows >= chunk || rows == cap);
+        assert(rows >= verify || rows == cap);
+        assert(rows <= chunk || rows <= verify);
+        uint32_t key = qd_prefix_rows_key(chunk, rows);
+        assert((key & 65535u) == chunk);
+        assert((key >> 16) == (rows > chunk ? rows : 0));
+      }
   // Position counts committed keys. The pending ID uses the first row.
   const uint32_t ends[] = {1023, 1024, 2051, 8192, 32768, 65536};
   for (uint32_t pos = 0; pos <= 65537; ++pos)

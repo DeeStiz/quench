@@ -81,10 +81,11 @@ int nh_graph_rollback(nh_graph *g, uint32_t keep, qd_op *ops, uint32_t max_ops,
                       uint32_t *out_count);
 
 // Build, without running it, the largest graph the engine takes: a whole
-// chunk (or the capacity when smaller) at position 0 with the head. The
-// engine does this once when it opens, before any other graph, and the
-// planner does the same, so every later graph takes its scratch from these
-// buffers (src/scratch_pool.h) and the pool stays at one chunk's working set.
-int nh_graph_prime(nh_graph *g, uint32_t chunk, qd_op *ops, uint32_t max_ops);
+// chunk (or the capacity when smaller) at position 0 with the head, and with
+// copies a verification block at the end of the context. The engine does this
+// once when it opens, before any other graph, and the planner does the same,
+// so every later graph takes its scratch from these buffers
+// (src/scratch_pool.h) and the pool stays at one chunk's working set.
+int nh_graph_prime(nh_graph *g, uint32_t chunk, int copies, qd_op *ops, uint32_t max_ops);
 
 #endif

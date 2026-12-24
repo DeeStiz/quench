@@ -864,7 +864,7 @@ class Check(unittest.TestCase):
         # 2,455,040 and 709,890,048 (Inkling-2 Mini --mtp 0). A Qwen3.5 decode
         # step's attention records (1,056,768 here) are larger than any buffer
         # of an 8-row chunk and fit in a long chunk's.
-        measured = (("lightning", LIGHTNING, (), 1495680, 495117056),
+        measured = (("lightning", LIGHTNING, ("--plain",), 1495680, 495117056),
                     ("qwen35-4b", qwen35(2560, 9216, True), ("--plain",), 2264064, 306456576),
                     ("dust-9b", qwen35(4096, 12288, False), ("--plain",), 2565120, 381960192),
                     # quench-generate --mtp 0
@@ -899,6 +899,12 @@ class Check(unittest.TestCase):
                          2264064 + 7 * 1056768)
         self.assertEqual(self.scratch(qwen, "--chunk", "2048", "--prompt", "8", "--tokens", "64"),
                          306456576)
+        # Lightning's block is planned at the end of the context: eight rows,
+        # 32 heads and 64 parts of 130 F32 values.
+        self.assertEqual(self.scratch(model, "--chunk", "8", "--prompt", "8", "--tokens", "64"),
+                         1495680 + 8 * 32 * 64 * 130 * 4)
+        self.assertEqual(self.scratch(model, "--chunk", "2048", "--prompt", "8", "--tokens", "64"),
+                         495117056)
         # A smaller chunk holds less.
         self.assertLess(self.scratch(model, "--chunk", "1024"), 495117056)
         # Inkling-2 prewarms every verify width, and its server verifies copied

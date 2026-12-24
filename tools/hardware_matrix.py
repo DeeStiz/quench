@@ -16,6 +16,10 @@ OPS = {"layout", "attention_bf16_value"} | {
 }
 
 
+EXTRA = {"attention_dense_staged", "attention_short_split", "affine_staged_q4_glu",
+         "affine_staged_q4_glu_dual32"}
+
+
 def require(ok):
     if not ok:
         raise ValueError("invalid or unsanitized qualification report")
@@ -30,11 +34,11 @@ def validate(r):
                           "operations attention_127_keys_us".split()))
     require(r["measured"] is True and type(r["qualified"]) is bool)
     require(all(type(r[k]) is int for k in ("chip", "family", "thermal", "schema")))
-    require(r["schema"] == 1 and r["thermal"] in range(4))
+    require(r["schema"] in (1, 2) and r["thermal"] in range(4))
     require(re.fullmatch(r"[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}", r["version"]))
     require(r["family"] == FAMILIES.get(r["chip"]))
     require(len(r["os"]) == 2 and all(type(v) is int and 0 <= v < 100 for v in r["os"]))
-    require(r["os"][0] >= 26 and set(r["operations"]) == OPS)
+    require(r["os"][0] >= 26 and set(r["operations"]) == (OPS if r["schema"] == 1 else OPS | EXTRA))
     require(set(r["attention_127_keys_us"]) == set(BACKENDS))
     for v in r["attention_127_keys_us"].values():
         timing(v)
@@ -56,7 +60,7 @@ def native_win(r):
     for op, row in r["operations"].items():
         if row["selected"] != "native" or not all(row[b + "_pass"] for b in BACKENDS):
             return False
-        if op != "layout" and not all(0 < row["native_us"] <= row[b + "_us"] * 1.05
+        if (op != "layout" or r["schema"] == 2) and not all(0 < row["native_us"] <= row[b + "_us"] * 1.05
                                       for b in BACKENDS[1:]):
             return False
     t = r["attention_127_keys_us"]
@@ -100,6 +104,8 @@ def generate():
     header += ["  return 0;", "}", "#endif"]
     doc += ["", "The [M1 Max report for 0.3.1](https://github.com/DeeStiz/quench/issues/51#issuecomment-8018645960) "
             "predates the matrix backend. It provides historical evidence only."]
+    doc += ["", "The [0.3.2 M1 Max report](https://github.com/DeeStiz/quench/issues/51#issuecomment-8026874864) "
+            "covers ten groups. Schema 2 times layout and adds four attention and expert groups."]
     return {"src/tile_profiles.h": "\n".join(header) + "\n",
             "docs/hardware-matrix.md": "\n".join(doc) + "\n"}
 

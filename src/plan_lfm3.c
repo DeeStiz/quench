@@ -1,6 +1,7 @@
 // Memory plan for LFM3: weights from the shared binder, the adapter's state
 // buffers (src/lfm3.c) and its graph builder on a counting pool.
 #include "lfm3_draft.h"
+#include "verify_width.h"
 #include "model_plan_internal.h"
 
 #include <stdio.h>
@@ -58,7 +59,9 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
     return -1;
   }
   p->max_capacity = (uint32_t)qd_min64(c.max_positions, p->max_capacity);
-  uint32_t cap = o->capacity, chunk = o->chunk < cap ? o->chunk : cap;
+  int block = o->dflash_dir || (o->copy_gram && o->batch_verify);
+  uint32_t rows = block ? LFM3_VERIFY_ROWS : 1u;
+  uint32_t cap = o->capacity, chunk = qd_work_rows(o->chunk, rows, cap);
   for (uint32_t i = 0; i < c.layers; ++i) {
     uint64_t a, b;
     lfm3_state_bytes(&c, i, cap, chunk, &a, &b);
@@ -81,8 +84,6 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
     p->state += qd_pg(LFM3_DRAFT_BLOCK * 4u) + qd_pg(LFM3_DRAFT_SLOTS * LFM3_DRAFT_RANK * 2u) +
                 2u * qd_pg(LFM3_DRAFT_SLOTS * LFM3_DRAFT_TOPK * 4u);
   }
-  int block = o->dflash_dir || (o->copy_gram && o->batch_verify);
-  uint32_t rows = block ? LFM3_VERIFY_ROWS : 1u;
   qd_plan_add(p, &p->state, qd_pg((uint64_t)rows * c.vocab * 2u));
   p->state += qd_pg((uint64_t)chunk * 4u) + qd_pg(256) + qd_pg(64) +
               qd_pg((c.vocab + Q35_ARGMAX_SPAN - 1u) / Q35_ARGMAX_SPAN * 8u) +
@@ -100,7 +101,7 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   g->draft = o->dflash_dir ? &d : NULL;
   qd_plan_counter counter = {0};
   g->scratch = qd_plan_pool(&counter, 0);
-  int st = lfm3_graph_prime(g, chunk, block ? rows : 0, ops, LFM3_MAX_OPS);
+  int st = lfm3_graph_prime(g, o->chunk, block ? rows : 0, ops, LFM3_MAX_OPS);
   if (st)
     snprintf(error, size, "%s", g->error);
   else

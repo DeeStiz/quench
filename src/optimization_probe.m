@@ -1,4 +1,5 @@
 #include "optimization_probe.h"
+#include "optimization_score.h"
 #include "optimization_policy.h"
 #include "program_path.h"
 #include "stage_device.h"
@@ -39,6 +40,10 @@ static int trusted_sibling(const char *path, uid_t owner, int directory) {
     return 0;
   return directory ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode);
 }
+
+enum { NARROW_PROMPT = 512, SUFFIX = 160, PROBE_TIMEOUT = -3 };
+_Static_assert(QD_NARROW_CAPACITY == NARROW_PROMPT + PROBE_HISTORY + PROBE_TOKENS - 1,
+               "narrow probe capacity must include the second round");
 
 static int probe_program(const char *library, char helper[PATH_MAX]) {
   char program[PATH_MAX], stock[PATH_MAX], resolved[PATH_MAX];
@@ -109,7 +114,7 @@ static int spawn_probe(pid_t *pid, char **args, char **env, int fd[2]) {
   return rc ? -1 : 0;
 }
 
-static json_t *run_probe(char **args, const char *verifier, double deadline) {
+static json_t *run_probe(char **args, const char *verifier, double deadline, int *expired) {
   char route[32];
   char **env = probe_env(route, verifier);
   if (!env)
@@ -163,6 +168,7 @@ static json_t *run_probe(char **args, const char *verifier, double deadline) {
   }
   close(fd[0]);
   if (!ended) {
+    *expired = length < sizeof output && probe_now() >= deadline;
     kill(pid, SIGKILL);
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
       ;
@@ -240,7 +246,7 @@ static int sample_read(json_t *json, const qd_engine_options *e,
 
 static int measure(char *helper, char *model, const qd_engine_options *e,
                    qd_candidate candidate, uint32_t depth, const uint32_t *ids,
-                   uint32_t count, uint32_t vocab, double deadline,
+                   uint32_t count, uint32_t vocab, double limit, double deadline,
                    probe_sample *out) {
   char *args[PROBE_PROMPT + PROBE_HISTORY + 32];
   char values[PROBE_PROMPT + PROBE_HISTORY + 7][32];
@@ -302,7 +308,12 @@ static int measure(char *helper, char *model, const qd_engine_options *e,
   double start = probe_now();
   if (start >= deadline || stage_thermal() >= 2)
     return -1;
-  json_t *json = run_probe(args, verify, fmin(start + (count <= 176 ? 20 : 8), deadline));
+  int expired = 0;
+  json_t *json = run_probe(args, verify, fmin(start + limit, deadline), &expired);
+  // Only an actual child timeout with its full allowance is evidence
+  // against the incumbent. Exhausting the shared budget is inconclusive.
+  if (expired && start + limit <= deadline)
+    return PROBE_TIMEOUT;
   int rc = sample_read(json, e, candidate, depth, count, vocab, out);
   json_t *thermal = json_object_get(json, "thermal");
   for (size_t i = 0; i < 2; ++i)
@@ -330,6 +341,51 @@ static int candidate_exercised(qd_candidate c, qd_candidate base,
   return 1;
 }
 
+enum { CONFIRM_PROMPT = 2048 };
+_Static_assert(CONFIRM_PROMPT <= PROBE_PROMPT, "confirmation must fit the input buffer");
+
+static void probe_prompt(uint32_t *ids, uint32_t prompt) {
+  for (uint32_t i = 0; i < prompt - SUFFIX; ++i)
+    ids[i] = 1024 + ((7919 * i + i / 7) % 256);
+  // Keep the same suffix for copy verification at both lengths.
+  for (uint32_t i = 0; i < SUFFIX; ++i)
+    ids[prompt - SUFFIX + i] = 1024 + (71 * (i % 19)) % 256;
+}
+
+// Return 1 for a confirmed win, 0 for a measured loss, -1 for no decision.
+static int longer_win(const probe_sample *ref, const probe_sample *base,
+                      const probe_sample *trial, int plain_decode) {
+  if ((base && strcmp(ref->prefill, base->prefill)) || strcmp(ref->prefill, trial->prefill))
+    return -1;
+  if (memcmp(ref->ids, trial->ids, sizeof ref->ids))
+    return 0;
+  if (!base || memcmp(ref->ids, base->ids, sizeof ref->ids))
+    return 1;
+  return trial->total <= .97 * base->total && trial->first <= 1.05 * base->first &&
+         trial->peak <= 1.05 * base->peak && (plain_decode || trial->decode <= 1.05 * base->decode);
+}
+
+static int global_change(qd_arch arch, uint32_t old, uint32_t next) {
+  // Other Qwen4 chunk adjustments apply only to short prompts.
+  return next != old && (arch != QD_ARCH_QWEN4 || next == 4);
+}
+
+// Reading both shorter prompts in half the time settles the longer one too:
+// wide chunks gained 1.33 times from 512 to 2,048 rows (docs/experiments.md).
+static int clear_win(const qd_probe_result *base, const qd_probe_result *trial) {
+  return trial->first_s[0] <= .5 * base->first_s[0] && trial->first_s[1] <= .5 * base->first_s[1];
+}
+
+// Rule out the plans that change every prompt's chunk. The saved result then
+// spares the next start a check that would not finish either.
+static int keep_chunk(qd_arch arch, const qd_candidate *candidates, size_t count,
+                      qd_probe_result *results) {
+  for (size_t k = 1; k < count; ++k)
+    if (global_change(arch, candidates[0].chunk, candidates[k].chunk))
+      results[k].exercised = 0;
+  return 0;
+}
+
 int qd_probe_candidates(qd_arch arch, const char *directory, const char *library,
                         const qd_engine_options *e,
                         const qd_candidate *candidates, size_t count,
@@ -338,7 +394,7 @@ int qd_probe_candidates(qd_arch arch, const char *directory, const char *library
     return -1;
   memset(results, 0, count * sizeof *results);
   if (e->dflash_dir || e->prime_parts || e->masked_attention || e->variant_limit ||
-      e->capacity < 160 + PROBE_HISTORY + PROBE_TOKENS - 1 ||
+      e->capacity < SUFFIX + PROBE_HISTORY + PROBE_TOKENS - 1 ||
       stage_thermal() >= 2 || getenv("QUENCH_CALIBRATION_CHILD"))
     return -1;
   char helper[PATH_MAX], model[PATH_MAX];
@@ -352,7 +408,9 @@ int qd_probe_candidates(qd_arch arch, const char *directory, const char *library
   int narrow = 0;
   for (size_t i = 0; i < count; ++i)
     narrow |= candidates[i].chunk == 4 && base.chunk > 4;
-  uint32_t prompt = narrow ? 160 : 256;
+  if (narrow && e->capacity < QD_NARROW_CAPACITY)
+    return -1;
+  uint32_t prompt = narrow ? NARROW_PROMPT : 256;
   for (size_t i = 0; i < count; ++i) {
     qd_candidate c = candidates[i];
     if (!c.chunk || c.chunk > 2048 || c.copy_gram > 64)
@@ -367,14 +425,12 @@ int qd_probe_candidates(qd_arch arch, const char *directory, const char *library
   if (prompt > room)
     prompt = room;
   uint32_t ids[PROBE_PROMPT + PROBE_HISTORY];
-  for (uint32_t i = 0; i < prompt - 160; ++i)
-    ids[i] = 1024 + ((7919 * i + i / 7) % 256);
-  // A periodic suffix gives the copier both a long prior match and room for
-  // a full verification block. Every synthetic ID is inside the vocabulary.
-  for (uint32_t i = 0; i < 160; ++i)
-    ids[prompt - 160 + i] = 1024 + (71 * (i % 19)) % 256;
+  probe_prompt(ids, prompt);
+  uint32_t initial = prompt;
+  int rescue = 0;
 
-  double deadline = probe_now() + (narrow ? 100 : 30);
+  double started = probe_now(), limit = narrow ? 30 : 8;
+  double deadline = started + (narrow ? 100 : 30), pair = 0;
   int base_copied = 0;
   int exact[QD_MAX_CANDIDATES] = {0};
   // Reserve both reference and four-row trials before risking a slow
@@ -386,7 +442,7 @@ int qd_probe_candidates(qd_arch arch, const char *directory, const char *library
                          .verifier = arch == QD_ARCH_QWEN4 ? QD_VERIFY_ROWS_ONLY : QD_VERIFY_FAMILY };
   for (int round = 0; round < 2; ++round) {
     probe_sample reference;
-    if (measure(helper, model, e, plain, 0, ids, prompt, vocab, deadline, &reference))
+    if (measure(helper, model, e, plain, 0, ids, prompt, vocab, limit, deadline, &reference))
       return -1;
     for (size_t i = 0; i < count; ++i) {
       size_t k = round ? count - 1 - i : i;
@@ -395,14 +451,19 @@ int qd_probe_candidates(qd_arch arch, const char *directory, const char *library
         k = i ? (round ? count - 1 - i : i - 1) : safe;
         if (i && k >= safe)
           ++k;
+        // Leave time for the second round of the reference and the rescue plan.
+        if (!round && i == 1)
+          pair = probe_now() - started;
         if ((round && !results[k].total_s[0]) ||
-            (!round && i && deadline - probe_now() < 61))
+            (!round && i && deadline - probe_now() < limit + pair + 1))
           continue;
       }
       probe_sample sample;
       qd_candidate c = candidates[k];
-      int rc = measure(helper, model, e, c, e->depth, ids, prompt, vocab, deadline, &sample);
+      int rc = measure(helper, model, e, c, e->depth, ids, prompt, vocab, limit, deadline, &sample);
       if (rc || strcmp(sample.prefill, reference.prefill)) {
+        if (!k && rc == PROBE_TIMEOUT)
+          rescue = 1;
         if (!narrow || rc == -2 || stage_thermal() >= 2)
           return -1;
         continue;
@@ -412,6 +473,8 @@ int qd_probe_candidates(qd_arch arch, const char *directory, const char *library
       results[k].peak_bytes[round] = sample.peak;
       results[k].total_s[round] = sample.total;
       int same = !memcmp(sample.ids, reference.ids, sizeof sample.ids);
+      if (!k && !same)
+        rescue = 1;
       exact[k] = same && (!round || exact[k]);
       results[k].exact = round && exact[k];
       results[k].exercised |= candidate_exercised(c, base, &sample, prompt);
@@ -428,5 +491,53 @@ int qd_probe_candidates(qd_arch arch, const char *directory, const char *library
   for (size_t k = 1; k < count; ++k)
     if (!candidates[k].copy_gram && base.copy_gram && !base_copied)
       results[k].exercised = 0;
+  if (!results[0].exact)
+    return rescue ? 0 : -1;
+  if (initial >= CONFIRM_PROMPT)
+    return 0;
+
+  for (size_t k = 1; k < count; ++k)
+    results[k].prefill_only = qd_plain_prefill_change(e, base, candidates[k]);
+  int best = qd_best_candidate(results, count);
+  if (best <= 0 || !global_change(arch, base.chunk, candidates[best].chunk) ||
+      clear_win(&results[0], &results[best]))
+    return 0;
+  if (e->capacity < CONFIRM_PROMPT + PROBE_TOKENS - 1)
+    return keep_chunk(arch, candidates, count, results);
+
+  // Only provisional global winners pay for a third length. Reuse the
+  // reference and incumbent if a joint plan loses and another qualifies.
+  probe_prompt(ids, CONFIRM_PROMPT);
+  probe_sample ref, incumbent;
+  int status = measure(helper, model, e, plain, 0, ids, CONFIRM_PROMPT, vocab, limit, deadline, &ref);
+  if (status)
+    goto unfinished;
+  status = measure(helper, model, e, base, e->depth, ids, CONFIRM_PROMPT, vocab,
+                   limit, deadline, &incumbent);
+  if (status && status != PROBE_TIMEOUT)
+    goto unfinished;
+  while (best > 0 && global_change(arch, base.chunk, candidates[best].chunk)) {
+    probe_sample trial;
+    qd_candidate c = candidates[best];
+    int rc = measure(helper, model, e, c, e->depth, ids, CONFIRM_PROMPT, vocab, limit, deadline, &trial);
+    if (rc || stage_thermal() >= 2 || probe_now() >= deadline) {
+      status = rc;
+      goto unfinished;
+    }
+    int decision = longer_win(&ref, status ? NULL : &incumbent, &trial, results[best].prefill_only);
+    if (decision < 0)
+      return -1;
+    if (decision && candidate_exercised(c, base, &trial, CONFIRM_PROMPT) &&
+        !(base.copy_gram && !c.copy_gram && (status || !incumbent.copy_proposed)))
+      break;
+    results[best].exercised = 0;
+    best = qd_best_candidate(results, count);
+  }
   return 0;
+
+unfinished:
+  // Heat or a failed child may pass. Running out of time would repeat.
+  if (stage_thermal() < 2 && (status == PROBE_TIMEOUT || probe_now() >= deadline))
+    return keep_chunk(arch, candidates, count, results);
+  return -1;
 }

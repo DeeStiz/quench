@@ -14,6 +14,7 @@
 // host memory and comes back when its IDs return (src/nemochonk_park.c).
 // Fixed-ID requests reset. No MTP drafts or vision.
 #include "adapter.h"
+#include "verify_width.h"
 #include "checkpoint.h"
 #include "copy_draft.h"
 #include "docs_url.h"
@@ -118,7 +119,8 @@ static int bind_input(nk_engine *e) {
   if (!q)
     return EFAIL(e, "missing token embedding layout");
   e->input.vocab = e->f.vocab;
-  e->input.capacity = nk_prime_rows(e->options.chunk, e->f.capacity);
+  e->input.capacity = qd_work_rows(e->options.chunk, e->copier.gram ? NCR_DECODE_ROWS : 1u,
+                                   e->f.capacity);
   uint32_t h[NK_TABLES] = {0};
   for (uint32_t i = 0; i < qd_checkpoint_count(e->ck); ++i) {
     const qd_tensor *t = qd_checkpoint_tensor(e->ck, i);
@@ -332,7 +334,7 @@ static int alloc_state(nk_engine *e) {
     if (!(e->history = malloc((size_t)cap * sizeof *e->history)))
       return EFAIL(e, "out of memory");
   }
-  if (!(f->io_ids = zero_buf(e, (size_t)e->options.chunk * 4u)) ||
+  if (!(f->io_ids = zero_buf(e, (size_t)e->input.capacity * 4u)) ||
       !(f->logits = zero_buf(e, (size_t)vrows * V * 2u)) ||
       !(f->pairs = zero_buf(e, (size_t)blocks * 8u)) || !(f->token = zero_buf(e, 256)))
     return -1;
@@ -1261,7 +1263,7 @@ static qd_adapter *nk_open(const char *directory, const char *metallib,
   }
   // The largest graph, built and not run, takes the scratch every later graph
   // runs in (src/scratch_pool.h; the planner counts the same requests).
-  if (nk_forward_prime(&e->f, e->options.chunk, e->ops, NK_MAX_OPS)) {
+  if (nk_forward_prime(&e->f, e->input.capacity, e->ops, NK_MAX_OPS)) {
     fail(error, error_size, "%s", e->f.error);
     nk_close((qd_adapter *)e);
     return NULL;

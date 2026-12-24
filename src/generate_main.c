@@ -92,6 +92,7 @@ static int help(void) {
        "  --prime-parts                  Time the parts of the first step\n"
        "  --masked-attention             Use the reference attention plan\n"
        "  --no-prewarm                   Skip warming the GPU caches\n"
+       "  --profile-prefill              Serialize GPU dispatches for a one-token profile\n"
        "  --no-overlap                   Wait for each step before the next\n"
        "  --omlx-prefill-schedule        Split the prompt as oMLX does\n"
        "  --version                      Print the version");
@@ -107,7 +108,27 @@ static int number(const char *s, uint32_t *out) {
   return 0;
 }
 
+// Only the separate one-token diagnostic request enables serialized counters.
+static json_t *samples;
+static int incomplete;
+static void collect_sample(const char *name, double seconds) {
+  if (!name || !*name || strlen(name) >= 47 || seconds < 0 || !(seconds < 120)) {
+    incomplete = 1;
+    return;
+  }
+  json_t *row = json_object_get(samples, name);
+  if (!row && json_object_size(samples) >= 256) {
+    incomplete = 1;
+    return;
+  }
+  json_int_t count = json_integer_value(json_object_get(row, "calls"));
+  double us = json_number_value(json_object_get(row, "us"));
+  json_object_set_new(samples, name, json_pack("{s:I,s:f}", "calls", count + 1,
+                                               "us", us + seconds * 1e6));
+}
+
 int main(int argc, char **argv) {
+  int profile = 0;
   double started = now();
   if (argc == 2 && quench_is_version_flag(argv[1])) {
     quench_print_version("quench-generate");
@@ -230,6 +251,8 @@ int main(int argc, char **argv) {
       o.prime_parts = 1;
     } else if (!strcmp(a, "--masked-attention")) {
       o.masked_attention = 1;
+    } else if (!strcmp(a, "--profile-prefill")) {
+      profile = 1;
     } else if (!strcmp(a, "--no-overlap")) {
       o.overlap = 0;
     } else if (!strcmp(a, "--loop-depth") && i + 1 < argc) {
@@ -265,6 +288,11 @@ int main(int argc, char **argv) {
                           getenv("QUENCH_LOOP_DEPTH") != NULL, &o, option_err,
                           sizeof option_err))
     return usage(option_err);
+  if (profile) {
+    if (tokens != 1 || repeat != 1)
+      return usage("--profile-prefill requires --tokens 1 and --repeat 1");
+    o.overlap = 0;
+  }
   tune.depth_set = depth_set;
   if (qd_provider_policy_for_arch(arch)->supports_tuning) {
     if (!kv_set)
@@ -295,6 +323,15 @@ int main(int argc, char **argv) {
     fprintf(stderr, "quench-generate: %s\n", error);
     return 1;
   }
+  if (profile) {
+    samples = json_object();
+    if (!stage_profile_dispatches(1))
+      stage_profile_observer(collect_sample);
+    else {
+      stage_profile_dispatches(0);
+      incomplete = 1;
+    }
+  }
   double ready = now();
   uint32_t *out = calloc(tokens, sizeof *out);
   json_t *path = json_string(metallib);
@@ -309,7 +346,15 @@ int main(int argc, char **argv) {
       return 1;
     }
     thermal[1] = stage_thermal();
-    printf("{\"generated_ids\": [");
+    printf("{");
+    if (profile) {
+      stage_profile_dispatches(0);
+      printf("\"dispatch_us\":");
+      json_dumpf(samples, stdout, JSON_COMPACT);
+      printf(",\"partial\":%s,", incomplete || !json_object_size(samples) ? "true" : "false");
+      json_decref(samples);
+    }
+    printf("\"generated_ids\": [");
     for (uint32_t i = 0; i < tokens; ++i)
       printf("%s%u", i ? ", " : "", out[i]);
     printf("], \"prompt_ids\": %u, \"chunk\": %u, \"prefill_chunks\": %u, "

@@ -7,6 +7,7 @@
 // src/nemochonk_graph.c) on a pool that only counts (docs/nemochonk.md,
 // "Memory plan").
 #include "model_plan_internal.h"
+#include "verify_width.h"
 
 #include "engine.h"
 #include "mistral5_config.h"
@@ -130,9 +131,9 @@ static int m5_runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_mem
   // engine sizes the IDs and primes its scratch with the whole chunk it was
   // opened with (nk_open, nk_forward_prime), whatever the prompt; a shorter
   // request's graphs then run in those buffers.
-  uint64_t rows = o->chunk;
-  uint32_t prime = nk_prime_rows(o->chunk, (uint32_t)capacity);
-  p->state += qd_pg(rows * 4) + qd_pg((uint64_t)c.vocab * 2) +
+  uint32_t verify = o->copy_gram && o->batch_verify ? NCR_DECODE_ROWS : 1u;
+  uint32_t prime = qd_work_rows(o->chunk, verify, (uint32_t)capacity);
+  p->state += qd_pg(prime * 4u) + qd_pg((uint64_t)c.vocab * 2) +
               qd_pg((c.vocab + Q35_ARGMAX_SPAN - 1) / Q35_ARGMAX_SPAN * 8) + 2 * qd_pg(256);
   // Keep the weight plan independent of capacity and chunk length.
   // Charge the three input buffers to state for the selected settings.

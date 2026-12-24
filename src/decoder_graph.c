@@ -402,7 +402,7 @@ int qd_decoder_graph_prime(qd_decoder_graph *f, uint32_t chunk, uint32_t verify_
   // Short batches also hold attention partials, which grow with the context.
   for (uint32_t m = rows < CHUNK_ROWS ? rows : CHUNK_ROWS - 1u; m && !st; --m)
     st = qd_decoder_graph_build(f, f->capacity - m, m, QD_DECODER_LAST, ops, max_ops, &count);
-  for (uint32_t m = verify_rows < rows ? verify_rows : rows; m && !st; --m)
+  for (uint32_t m = verify_rows < f->capacity ? verify_rows : f->capacity; m && !st; --m)
     st = qd_decoder_graph_build(f, f->capacity - m, m, QD_DECODER_VERIFY, ops, max_ops, &count);
   return st;
 }
