@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static int g_checks, g_failures;
 
@@ -673,6 +674,63 @@ static void check_hostile(void) {
   free(b.s);
 }
 
+// Repeats that add nothing, and unions that refer to themselves: a few dozen
+// bytes that used to run for hours. A run that takes a minute is stopped.
+static void check_endless(void) {
+  static const struct {
+    const char *pattern, *good, *bad; // good is NULL when nothing matches
+  } empty[] = {
+      {"^(((){999999}){999999}){999999}$", "\"\"", "\"a\""},
+      {"^(([]){9999}){9999}$", NULL, NULL},
+      {"^(([]){0,9999}){9999}b$", "\"b\"", "\"\""},
+      {"^x([]){5,10}$|^y$", "\"y\"", "\"x\""}, // no repeat of nothing is long enough
+      {"^x([]|a){2,3}$", "\"xaa\"", "\"xa\""},
+      {"^x(a|){2,3}$", "\"x\"", "\"xaaaa\""},
+  };
+  alarm(60);
+  for (size_t i = 0; i < sizeof empty / sizeof *empty; ++i) {
+    char schema[120];
+    snprintf(schema, sizeof schema, "{\"type\":\"string\",\"pattern\":\"%s\"}", empty[i].pattern);
+    machine m;
+    if (empty[i].good) {
+      check(accepts(JSON, schema, empty[i].good), "must accept", schema);
+      check(!accepts(JSON, schema, empty[i].bad), "must refuse", schema);
+      continue;
+    }
+    check(!open_schema(&m, schema, 0) && strstr(m.error, "matches nothing"), schema, m.error);
+    close_machine(&m);
+  }
+
+  // Every level tries its body three times, and none of them adds a place.
+  buffer b = {0};
+  put(&b, 1, "{\"type\":\"string\",\"pattern\":\"^");
+  put(&b, 60, "(");
+  put(&b, 1, "[]");
+  put(&b, 60, "){2,9}");
+  put(&b, 1, "$|a\"}");
+  hostile(&b, 0, "takes too many steps", "nested empty repeats");
+  hostile(&b, 1, NULL, "nested empty repeats, relaxed");
+  free(b.s);
+
+  // A string that the reader may take for a number, so every choice is asked
+  // whether it allows them all.
+#define AGAIN "{\"$ref\":\"#/properties/a\"},"
+  static const char *const unions[] = {
+      OBJECT("\"a\":{\"anyOf\":[" AGAIN AGAIN AGAIN AGAIN AGAIN AGAIN "{\"type\":\"integer\",\"minimum\":1},{\"type\":\"string\"}]}", ""),
+      OBJECT("\"a\":{\"anyOf\":[" AGAIN "{\"anyOf\":[" AGAIN AGAIN "{\"type\":\"null\"}]},"
+             "{\"type\":\"integer\",\"minimum\":1},{\"type\":\"string\"}]}", ""),
+  };
+#undef AGAIN
+  for (size_t i = 0; i < sizeof unions / sizeof *unions; ++i)
+    for (int relax = 0; relax < 2; ++relax) {
+      machine m; // relaxed, it only has to end
+      int ok = open_as(&m, TAGGED, unions[i], relax);
+      check(relax || (!ok && strstr(m.error, "cannot tell a string")), unions[i], m.error);
+      close_machine(&m);
+    }
+  alarm(0);
+}
+
 // A random text the schema accepts, or 0 when none ended in time.
 static int sample(machine *m, char *out, size_t size) {
   size_t n = 0;
@@ -777,6 +835,7 @@ int main(int argc, char **argv) {
   check_machine();
   check_free();
   check_hostile();
+  check_endless();
   check_examples(JSON, k_examples, sizeof k_examples / sizeof *k_examples);
   check_examples(TAGGED, k_tagged, sizeof k_tagged / sizeof *k_tagged);
   check_examples(MARKED, k_marked, sizeof k_marked / sizeof *k_marked);

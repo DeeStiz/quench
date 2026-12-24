@@ -1514,6 +1514,23 @@ The binders now pin a file's buffers before they read into them (`stage_pin_buff
 
 Metal's residency set was faster than `mlock` each time, and the engine needs it anyway. ACE-Music's loaders read one tensor at a time and don't pin first.
 
+## December 23, 2026: damaged input for the parsers
+
+**Kept.** `make sanitize-test` builds the parsers of other people's bytes with AddressSanitizer and UBSan, runs their tests, and gives them damaged safetensors headers, GGUF files, chat templates and JSON schemas ([`tests/parser_mutation_test.c`](../tests/parser_mutation_test.c)). 7,000 cases for each of the four parsers found no memory error, no undefined behaviour and no case over 20 s. `make portable-test` runs 500 of each, about 8 s on an M5 Max.
+
+Two kinds of schema kept the connection's thread busy, on an M5 Max:
+
+| Schema | Before | After |
+| --- | --- | --- |
+| `pattern` of repeats that add nothing, nested three deep | stopped after 60 s | accepted |
+| Tool argument with an `anyOf` of references to itself, a limited integer and a string | 38 s for two of them with three references each, compiled twice. Each further reference multiplies that | refused |
+
+The whole test, with these and 5,800 other checks, now takes 0.6 s.
+
+A repeat now stops once a copy of its body adds nothing. Two totals limit the rest: 8 steps for each of the 1,048,576 places a grammar may have, and 16 Mi characters of `$ref` when a string is told apart from other types.
+
+**Not fixed.** Time still grows with the square of a schema's size. One `anyOf` with 20,000, 40,000 and 80,000 empty schemas took 0.06, 0.21 and 0.79 s. A `oneOf` of 100, 200 and 300 objects, each with as many `enum` values, took 0.21, 3.2 and 16 s.
+
 ## December 23, 2026: shared projection and cache experiments
 
 The [four-round medians](../benchmarks/shared-2026-12-23.csv) compare against

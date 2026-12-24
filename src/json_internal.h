@@ -44,6 +44,9 @@ struct qjs_builder {
   size_t path_len, path_cap;
   qjs_known *seen;
   uint32_t seen_count, seen_cap;
+  // Work that adds no places, which QG_MAX_PLACES therefore does not limit.
+  uint32_t pattern_steps, ref_steps;
+  uint32_t apart; // the last text that tells_apart looked at
 };
 
 static inline int qjs_is_plain(const qjs_builder *b) { return b->stop && b->mark == QG_NONE; }

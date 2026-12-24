@@ -13,6 +13,8 @@ enum {
   SHOWN_PATH = 200,    // of the place named in an error
   LONGEST_NAME = 1024, // of a declared property when others are allowed
   NESTED = 256,        // schemas inside schemas
+  REF_STEPS = 1 << 24, // characters of "$ref", and LOOK per schema, that takes_all reads
+  LOOK = 16,
 };
 
 static uint32_t range(qg_grammar *g, uint8_t lo, uint8_t hi, uint32_t next) {
@@ -1123,11 +1125,16 @@ static const json_t *resolve(const json_t *root, const char *ref) {
   return at;
 }
 
+static void spend(qjs_builder *b, size_t steps) {
+  b->ref_steps = steps < REF_STEPS - b->ref_steps ? b->ref_steps + (uint32_t)steps : REF_STEPS;
+}
+
 static const json_t *follow_refs(qjs_builder *b, const json_t *schema) {
   for (int hops = 0; schema && hops < 64; ++hops) {
     const char *ref = json_string_value(json_object_get(schema, "$ref"));
     if (!ref)
       return schema;
+    spend(b, strlen(ref));
     schema = resolve(b->root, ref);
   }
   return NULL;
@@ -1137,7 +1144,8 @@ static int is_a(const char *type, const char *name) {
   return !strcmp(type, name) || (!strcmp(type, "integer") && !strcmp(name, "number"));
 }
 
-// Whether a schema accepts every value of a type.
+// Whether a schema accepts every value of a type. Unions that refer to
+// themselves branch at every level, so past REF_STEPS the answer is no.
 static int takes_all(qjs_builder *b, const json_t *schema, const char *type, int depth) {
   static const char *const unions[] = {"anyOf", "oneOf"};
   static const struct {
@@ -1149,7 +1157,10 @@ static int takes_all(qjs_builder *b, const json_t *schema, const char *type, int
   const json_t *types;
   size_t i;
   json_t *v;
+  spend(b, LOOK);
   schema = follow_refs(b, schema);
+  if (b->ref_steps == REF_STEPS)
+    return 0;
   if (json_is_true(schema))
     return 1;
   if (!json_is_object(schema) || depth > 16 || json_object_get(schema, "const") ||
@@ -1177,6 +1188,9 @@ static int takes_all(qjs_builder *b, const json_t *schema, const char *type, int
 // A string without quotes can look like another type to the reader, such as 12
 // where a number may stand too. Then every value of that type must be allowed.
 static int tells_apart(qjs_builder *b) {
+  if (b->apart == b->text)
+    return 1; // looked at, for another string of the same member
+  b->apart = b->text;
   for (size_t i = 0; i < BARE && b->read; ++i)
     if (writable(b, k_bare[i].type) && !takes_all(b, b->member, k_bare[i].type, 0))
       return lacking(b, "this model's tool calls cannot tell a string from this schema's other "

@@ -50,7 +50,7 @@ image bytes in a user message.
 
 Replace `BASE64_BYTES` with the file's base64 data. Inline static JPEG and
 PNG are accepted. File paths and remote URLs are rejected. Send at most four
-images, each up to 16 MiB decoded file size, 40 megapixels, 16,384 pixels per
+images, each up to 16 MiB decoded file size, 50 megapixels, 16,384 pixels per
 side and 64:1 aspect ratio. ImageIO applies orientation and converts to sRGB.
 The server resizes to a 32-pixel grid with up to 512 merged patches per image (256 for Dust).
 Crop small text when necessary. Prompt usage includes those patches.

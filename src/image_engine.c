@@ -138,7 +138,8 @@ static int generate_on_worker(qi_engine *e, const qi_request *req,
     if (image_decode_memory(req->ref_image_data, req->ref_image_len, &w, &h,
                             &decoded) != 0)
       return set_error(error, error_size,
-                       "could not decode reference PNG or JPEG image");
+                       "could not decode the reference image (PNG or JPEG, at most 16384 "
+                       "pixels a side and 50 megapixels)");
     ref_rgb = decoded;
   } else {
     if (!w)

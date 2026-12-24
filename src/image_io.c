@@ -1,6 +1,7 @@
 // Decode references (a same-size upright file, or any encoded image in memory
 // with its EXIF orientation applied) and write an opaque sRGB PNG.
 #include "image_io.h"
+#include "image_size.h"
 #include <CoreGraphics/CoreGraphics.h>
 #include <ImageIO/ImageIO.h>
 #include <math.h>
@@ -121,7 +122,7 @@ int image_decode_memory(const uint8_t *data, size_t len, int *w_io, int *h_io,
   }
   int longest = width > height ? width : height;
   CGImageRef image = NULL;
-  if (longest > 0) {
+  if (width > 0 && height > 0 && image_size_ok((size_t)width, (size_t)height)) {
     CFNumberRef size = CFNumberCreate(NULL, kCFNumberIntType, &longest);
     const void *keys[] = {kCGImageSourceCreateThumbnailFromImageAlways,
                           kCGImageSourceCreateThumbnailWithTransform,

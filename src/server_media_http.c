@@ -1,4 +1,5 @@
 // Image, speech, transcription and video HTTP handlers for quench-server.
+#include "image_size.h"
 #include "server_internal.h"
 
 #include <math.h>
@@ -204,6 +205,14 @@ void images_edits(server *s, connection *c, const request *r) {
                   parts->error ? parts->error
                                : "multipart body must include image and prompt fields");
     free(parts);
+    return;
+  }
+  if (qm_image_too_large(parts->image_data, parts->image_len)) {
+    char error[96];
+    snprintf(error, sizeof error, "image must be at most %d pixels a side and %d megapixels",
+             IMAGE_MAX_SIDE, IMAGE_MAX_PIXELS / 1000000);
+    free(parts);
+    respond_error(c, 400, "invalid_request_error", NULL, error);
     return;
   }
   uint32_t slot = 0;

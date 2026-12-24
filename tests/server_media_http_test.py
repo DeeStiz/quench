@@ -13,9 +13,11 @@ import contextlib
 import json
 import os
 import socket
+import struct
 import sys
 import tempfile
 import time
+import zlib
 from pathlib import Path
 
 import server_queue_http_test as base
@@ -48,6 +50,14 @@ def ask(server, path, body, **kind):
     return int(head.split()[1]), head.decode(), rest
 
 
+def gray_png(width, height):
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    rows = zlib.compress(bytes((width + 7) // 8 + 1) * height)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 1, 0, 0, 0, 0))
+            + chunk(b"IDAT", rows) + chunk(b"IEND", b""))
+
+
 def edits(server):
     image, prompt = ("image", b"PNG"), ("prompt", "make it blue")
 
@@ -62,6 +72,10 @@ def edits(server):
                          ("stream", "false"), ("background", "auto"), ("output_format", "png"), ("quality", "high"),
                          ("user", "me"), ("size", "512x512"))
     check("fields that ask for what it does anyway", status == 200, (status, reply))
+    status, reply = edit(("image", gray_png(8064, 6048)), prompt)
+    check("a 48-megapixel picture", status == 200, (status, reply))
+    status, reply = edit(("image", gray_png(10000, 5001)), prompt)
+    check("a larger one is refused", status == 400 and "50 megapixels" in reply["error"]["message"], (status, reply))
     status, reply = edit(image, prompt, ("seed", "42"))
     check("the seed is used", status == 200 and reply["quench"]["seed"] == 42, (status, reply))
     status, reply = edit(image, ("prompt", "x" * 8192))

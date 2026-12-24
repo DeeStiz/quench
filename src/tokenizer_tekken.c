@@ -332,7 +332,7 @@ enum {
 static int prefix_class(unsigned c) { return !(c & (QT_NEWLINE | QT_LETTER | QT_NUMBER)); }
 
 // Alternative 1 after the optional prefix: the backtracking of U* before W+.
-static size_t upper_then_lower(qt_text t, size_t j) {
+size_t qt_upper_then_lower(qt_text t, size_t j) {
   size_t k = j, w, last = 0, last_w = 0;
   int found = 0;
   unsigned c;
@@ -360,9 +360,9 @@ size_t qt_piece_end_tekken(qt_text t, size_t i) {
   unsigned c0 = qt_class_at(t, i, &w0);
   int prefix = prefix_class(c0);
   size_t end;
-  if (prefix && (end = upper_then_lower(t, i + w0)))
+  if (prefix && (end = qt_upper_then_lower(t, i + w0)))
     return end;
-  if ((end = upper_then_lower(t, i)))
+  if ((end = qt_upper_then_lower(t, i)))
     return end;
   if (prefix && (end = upper_run(t, i + w0)))
     return end;

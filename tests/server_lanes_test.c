@@ -257,18 +257,18 @@ static void test_video_child(void) {
   char script[128], out[256] = "", error[512];
   snprintf(script, sizeof script, "/tmp/quench-video-test-%d.sh", (int)getpid());
   int kept = open("/dev/null", O_RDONLY); // no close-on-exec, as accept() leaves a client
-  int high = fcntl(kept, F_DUPFD, 9);
-  assert(kept >= 0 && high == 9);
+  int high = fcntl(kept, F_DUPFD, 9); // 9, or the next one free
+  assert(kept >= 0 && high >= 9);
   FILE *f = fopen(script, "w");
   assert(f != NULL);
-  fputs("#!/bin/sh\n"
+  fprintf(f, "#!/bin/sh\n"
         "while [ \"$1\" != --output ]; do shift; done\n"
         "{ echo \"slot=$QUENCH_SLOT home=$HOME\"\n"
         "  case $PATH in */opt/homebrew/bin*) echo path=ok;; esac\n"
-        "  (: <&9) 2>/dev/null && echo leaked || echo closed; } > \"$2\"\n"
+        "  (: <&%d) 2>/dev/null && echo leaked || echo closed; } > \"$2\"\n"
         "echo 'step 1/1' >&2\n"
         "[ \"$QUENCH_TEST_FAIL\" ] && { echo 'no such luck' >&2; exit 3; }\n"
-        "exit 0\n", f);
+        "exit 0\n", high);
   fclose(f);
   assert(!chmod(script, 0700));
   const char *old_path = getenv("PATH");
@@ -364,6 +364,23 @@ static void test_normalize_png(void) {
   assert(qm_normalize_png_to_file(bad, sizeof bad, 64, 64, tmp_path, err,
                                   sizeof err) != 0);
   assert(err[0] != 0);
+
+  // A picture wider than anything here decodes is refused by its header.
+  cs = CGColorSpaceCreateDeviceGray();
+  ctx = CGBitmapContextCreate(NULL, 16385, 16, 8, 16385, cs, kCGImageAlphaNone);
+  img = CGBitmapContextCreateImage(ctx);
+  png_buf = CFDataCreateMutable(kCFAllocatorDefault, 0);
+  dst = CGImageDestinationCreateWithData(png_buf, CFSTR("public.png"), 1, NULL);
+  CGImageDestinationAddImage(dst, img, NULL);
+  assert(CGImageDestinationFinalize(dst));
+  CFRelease(dst);
+  CGImageRelease(img);
+  CGContextRelease(ctx);
+  CGColorSpaceRelease(cs);
+  assert(qm_normalize_png_to_file(CFDataGetBytePtr(png_buf), (size_t)CFDataGetLength(png_buf), 64,
+                                  64, tmp_path, err, sizeof err) != 0);
+  assert(strstr(err, "16384 pixels a side"));
+  CFRelease(png_buf);
 }
 
 static void test_stage_owner(void) {

@@ -1,4 +1,5 @@
 // Modular media lane helpers for quench-server.
+#include "image_size.h"
 #include "lane_abi.h"
 #include "server_media.h"
 
@@ -437,6 +438,34 @@ int qm_validate_ltx_dir(const char *dir, int *has_mlx_q4, int *has_mlx_q6,
   return 0;
 }
 
+// The size a picture's file declares, or zeros.
+static void declared_size(CGImageSourceRef src, int *w, int *h) {
+  *w = *h = 0;
+  CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(src, 0, NULL);
+  if (!props)
+    return;
+  CFNumberRef pw = CFDictionaryGetValue(props, kCGImagePropertyPixelWidth);
+  CFNumberRef ph = CFDictionaryGetValue(props, kCGImagePropertyPixelHeight);
+  if (pw)
+    CFNumberGetValue(pw, kCFNumberIntType, w);
+  if (ph)
+    CFNumberGetValue(ph, kCFNumberIntType, h);
+  CFRelease(props);
+}
+
+int qm_image_too_large(const uint8_t *data, size_t len) {
+  CFDataRef bytes = CFDataCreateWithBytesNoCopy(NULL, data, (CFIndex)len, kCFAllocatorNull);
+  CGImageSourceRef src = bytes ? CGImageSourceCreateWithData(bytes, NULL) : NULL;
+  int w = 0, h = 0;
+  if (src) {
+    declared_size(src, &w, &h);
+    CFRelease(src);
+  }
+  if (bytes)
+    CFRelease(bytes);
+  return w > 0 && h > 0 && !image_size_ok((size_t)w, (size_t)h);
+}
+
 int qm_normalize_png_to_file(const uint8_t *img_bytes, size_t img_len,
                              int target_w, int target_h, const char *out_path,
                              char *error, size_t err_size) {
@@ -460,16 +489,13 @@ int qm_normalize_png_to_file(const uint8_t *img_bytes, size_t img_len,
 
   // Decode with EXIF orientation applied so the resulting CGImage is upright.
   int max_dim = target_w > target_h ? target_w : target_h;
-  CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(src, 0, NULL);
-  int src_w = 0, src_h = 0;
-  if (props) {
-    CFNumberRef pw = CFDictionaryGetValue(props, kCGImagePropertyPixelWidth);
-    CFNumberRef ph = CFDictionaryGetValue(props, kCGImagePropertyPixelHeight);
-    if (pw)
-      CFNumberGetValue(pw, kCFNumberIntType, &src_w);
-    if (ph)
-      CFNumberGetValue(ph, kCFNumberIntType, &src_h);
-    CFRelease(props);
+  int src_w, src_h;
+  declared_size(src, &src_w, &src_h);
+  if (src_w <= 0 || src_h <= 0 || !image_size_ok((size_t)src_w, (size_t)src_h)) {
+    CFRelease(src);
+    snprintf(error, err_size, "image_b64 must be at most %d pixels a side and %d megapixels",
+             IMAGE_MAX_SIDE, IMAGE_MAX_PIXELS / 1000000);
+    return -1;
   }
   int thumb_max = src_w > src_h ? src_w : src_h;
   if (thumb_max < max_dim)

@@ -51,6 +51,9 @@ PIECES = {
         'e\u0301te\u0301 \u0301x': ['e\u0301te\u0301', ' \u0301x'],
         'Stra\xdfe \u01c5\u6f22\u5b57Ab': ['Stra\xdfe', ' \u01c5\u6f22\u5b57Ab'],
         '\t\xa0x_Y-z': ['\t', '\xa0x', '_Y', '-z'],
+        '\u6f22AB (\u6f22AB \u65e5\u672cGDP': ['\u6f22AB', ' (', '\u6f22AB', ' \u65e5\u672cGDP'],
+        '\u6f22A\u0301B\u02b0C \u65e5A\u6f22BC': ['\u6f22A\u0301B\u02b0C', ' \u65e5A\u6f22BC'],
+        "\u6f22AB's (\u6f22A'll \u6f22'S": ['\u6f22AB', "'s", ' (', '\u6f22A', "'ll", ' \u6f22', "'S"],
     },
     "letters": {
         "JavaScript's NaN": ['JavaScript', "'s", ' NaN'],
@@ -61,6 +64,9 @@ PIECES = {
         'e\u0301te\u0301 \u0301x': ['e', '\u0301te', '\u0301', ' \u0301', 'x'],
         'Stra\xdfe \u01c5\u6f22\u5b57Ab': ['Stra\xdfe', ' \u01c5\u6f22\u5b57Ab'],
         '\t\xa0x_Y-z': ['\t', '\xa0x', '_Y', '-z'],
+        '\u6f22AB (\u6f22AB \u65e5\u672cGDP': ['\u6f22AB', ' (', '\u6f22AB', ' \u65e5\u672cGDP'],
+        '\u6f22A\u0301B\u02b0C \u65e5A\u6f22BC': ['\u6f22A', '\u0301B\u02b0C', ' \u65e5A\u6f22BC'],
+        "\u6f22AB's (\u6f22A'll \u6f22'S": ['\u6f22AB', "'s", ' (', '\u6f22A', "'ll", ' \u6f22', "'S"],
     },
     "letters_3": {
         "JavaScript's NaN": ['JavaScript', "'s", ' NaN'],
@@ -71,6 +77,9 @@ PIECES = {
         'e\u0301te\u0301 \u0301x': ['e', '\u0301te', '\u0301', ' \u0301', 'x'],
         'Stra\xdfe \u01c5\u6f22\u5b57Ab': ['Stra\xdfe', ' \u01c5\u6f22\u5b57Ab'],
         '\t\xa0x_Y-z': ['\t', '\xa0x', '_Y', '-z'],
+        '\u6f22AB (\u6f22AB \u65e5\u672cGDP': ['\u6f22AB', ' (', '\u6f22AB', ' \u65e5\u672cGDP'],
+        '\u6f22A\u0301B\u02b0C \u65e5A\u6f22BC': ['\u6f22A', '\u0301B\u02b0C', ' \u65e5A\u6f22BC'],
+        "\u6f22AB's (\u6f22A'll \u6f22'S": ['\u6f22AB', "'s", ' (', '\u6f22A', "'ll", ' \u6f22', "'S"],
     },
     "cased_3": {
         "JavaScript's NaN": ['Java', "Script's", ' Na', 'N'],
@@ -81,6 +90,9 @@ PIECES = {
         'e\u0301te\u0301 \u0301x': ['e\u0301te\u0301', ' \u0301x'],
         'Stra\xdfe \u01c5\u6f22\u5b57Ab': ['Stra\xdfe', ' \u01c5\u6f22\u5b57Ab'],
         '\t\xa0x_Y-z': ['\t', '\xa0x', '_Y', '-z'],
+        '\u6f22AB (\u6f22AB \u65e5\u672cGDP': ['\u6f22', 'AB', ' (', '\u6f22', 'AB', ' \u65e5\u672c', 'GDP'],
+        '\u6f22A\u0301B\u02b0C \u65e5A\u6f22BC': ['\u6f22A\u0301B\u02b0', 'C', ' \u65e5A\u6f22', 'BC'],
+        "\u6f22AB's (\u6f22A'll \u6f22'S": ['\u6f22', "AB's", ' (', '\u6f22', "A'll", " \u6f22'S"],
     },
     "cased": {
         "JavaScript's NaN": ['Java', 'Script', "'s", ' Na', 'N'],
@@ -91,6 +103,9 @@ PIECES = {
         'e\u0301te\u0301 \u0301x': ['e\u0301te\u0301', ' \u0301x'],
         'Stra\xdfe \u01c5\u6f22\u5b57Ab': ['Stra\xdfe', ' \u01c5\u6f22\u5b57Ab'],
         '\t\xa0x_Y-z': ['\t', '\xa0x', '_Y', '-z'],
+        '\u6f22AB (\u6f22AB \u65e5\u672cGDP': ['\u6f22', 'AB', ' (', '\u6f22', 'AB', ' \u65e5\u672c', 'GDP'],
+        '\u6f22A\u0301B\u02b0C \u65e5A\u6f22BC': ['\u6f22A\u0301B\u02b0', 'C', ' \u65e5A\u6f22', 'BC'],
+        "\u6f22AB's (\u6f22A'll \u6f22'S": ['\u6f22', 'AB', "'s", ' (', '\u6f22', 'A', "'ll", ' \u6f22', "'S"],
     },
 }
 

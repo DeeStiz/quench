@@ -67,6 +67,9 @@ int qm_normalize_png_to_file(const uint8_t *img_bytes, size_t img_len,
                              int target_w, int target_h, const char *out_path,
                              char *error, size_t err_size);
 
+// Whether a picture's file declares a size over the limit (src/image_size.h).
+int qm_image_too_large(const uint8_t *data, size_t len);
+
 typedef void (*qm_progress_fn)(const char *stage, int step, int total_steps,
                                float fraction, void *user);
 
