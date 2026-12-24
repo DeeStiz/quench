@@ -21,7 +21,7 @@ Qwen3.5 4B on the same Mac, shown at real speed and including the time to load t
 
 ## Quickstart
 
-You need an Apple silicon Mac with macOS 26.2 or later. Quench is tested on an M5 Max with macOS 27. M2 to M4 and macOS 26 should work but are [unverified](docs/hardware.md). On an M1 Max, 0.3.0 gave wrong output. 0.3.3 [was right in every test that finished](https://github.com/DeeStiz/quench/issues/51#issuecomment-8033104159), but one ran out of time and prompts are slow. If you have one of these Macs, [a 15-minute test](docs/testing-other-macs.md) would tell us.
+You need an Apple silicon Mac with macOS 26.2 or later. Quench is tested on an M5 Max with macOS 27. M2 to M4 and macOS 26 should work but are [unverified](docs/hardware.md). On an M1 Max with macOS 27, 0.3.0 gave wrong output. 0.3.3 [gives the right output](docs/hardware.md) at every prompt chunk tested, but prompts are slow. If you have one of these Macs, [a 15-minute test](docs/testing-other-macs.md) would tell us.
 
 **1. Install it** with [Homebrew](https://brew.sh), together with `hf`, which downloads models from Hugging Face. Homebrew asks once whether you trust a formula from outside its own collection.
 
@@ -160,7 +160,7 @@ The programs are in `build/`, so type `build/quench` where the steps above say `
 | Mac | Metal 4 engine status | Notes |
 | --- | --- | --- |
 | **M5** | Supported | Verified and measured on a 48 GiB M5 Max with macOS 27. |
-| **M1** | Unverified | On an M1 Max, 0.3.0 gave [wrong output](https://github.com/DeeStiz/quench/issues/51#issuecomment-8015445618). On [0.3.3](https://github.com/DeeStiz/quench/issues/51#issuecomment-8033104159) every round that finished matched all 128 tokens, at prompt chunks of 4, 5, 512 and 2,048. Chunk 9 ran out of time. Replies come at 58–60 tokens/s, but a 512-token prompt takes 9–10 s and a 2,048-token one 24 s. |
+| **M1** | Unverified | On an M1 Max with macOS 27, 0.3.0 gave [wrong output](https://github.com/DeeStiz/quench/issues/51#issuecomment-8015445618). 0.3.3 gives the right output at every prompt chunk tested: 4, 5, 9, 512 and 2,048. Prompts are slow. With [32 GPU cores](https://github.com/DeeStiz/quench/issues/51#issuecomment-8033104159) 512 tokens take 9–10 s and 2,048 take 24 s, and replies come at 58–60 tokens/s. With [24 cores](https://github.com/DeeStiz/quench/issues/51#issuecomment-8034105494) it is 11–13 s, 31 s and 50–52 tokens/s. Nobody has reported on another M1 chip. |
 | **M2 – M4** | Expected to work, unverified | Apple documents all required Metal features from M1; untested here. |
 | **M6+** | Expected to work, unverified | Accepted on capability checks; untested here. |
 | **Intel** | Not supported | Requires Apple Silicon GPU with Metal 4. |

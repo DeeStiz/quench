@@ -468,7 +468,7 @@ static int kernelMask(tune_options options, const char *library) {
   return mask;
 }
 
-static uint32_t readNarrow(NSDictionary *profile, NSString *key) {
+static uint32_t readNarrow(NSDictionary *profile, NSString *key, uint32_t chunk) {
   NSArray *a = profile[@"narrow_s"], *b = profile[@"wide_s"];
   double narrow[2], wide[2];
   if (![profile[@"key"] isEqual:key] || ![a isKindOfClass:NSArray.class] ||
@@ -481,7 +481,7 @@ static uint32_t readNarrow(NSDictionary *profile, NSString *key) {
     narrow[i] = [a[i] doubleValue];
     wide[i] = [b[i] doubleValue];
   }
-  return qd_narrow_below(qd_narrow_lengths, narrow, wide);
+  return qd_narrow_below(qd_narrow_lengths, narrow, wide, chunk);
 }
 
 void tune_draft_rows(tune_options options, const char *library, qd_engine_options *engine) {
@@ -499,7 +499,7 @@ void tune_narrow(tune_options options, const char *dir, const char *library,
                  qd_engine_options *engine) {
   @autoreleasepool {
     qd_hardware hw;
-    // A full chunk must never be split: saved prefixes are keyed by its size.
+    // A smaller chunk was never compared as one wide step.
     if (options.chunk_set || engine->chunk < qd_narrow_lengths[1] ||
         !canCalibrate(dir, library, engine, &hw) || kernelMask(options, library) <= 0)
       return;
@@ -532,7 +532,11 @@ void tune_narrow(tune_options options, const char *dir, const char *library,
       if (record)
         writeProfile(path, record);
     }
-    engine->narrow_below = readNarrow(record, key);
+    // A full chunk must never be split: saved prefixes are keyed by its size.
+    // Prompts of up to 4,096 tokens can use the smaller one.
+    uint32_t chunk = engine->short_chunk && engine->short_chunk < engine->chunk
+                         ? engine->short_chunk : engine->chunk;
+    engine->narrow_below = readNarrow(record, key, chunk);
     if (options.explain)
       fprintf(stderr, "quench: prompts under %u tokens go four rows at a time\n",
               engine->narrow_below);

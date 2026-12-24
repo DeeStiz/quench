@@ -27,6 +27,8 @@ int qd_probe_candidates(qd_arch arch, const char *directory, const char *library
 // Returns 0 with the seconds to the first token, 1 when this setup gives no
 // answer (wrong IDs or out of time), and -1 when another start may.
 static const uint32_t qd_narrow_lengths[2] = {64, 512};
+// The longest limit taken from them. Two M1 Max crossed near 590 and 680.
+#define QD_NARROW_MOST 1024u
 int qd_probe_narrow(const char *directory, const char *library, const qd_engine_options *e,
                     double narrow[2], double wide[2]);
 

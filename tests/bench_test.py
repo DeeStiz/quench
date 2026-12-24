@@ -42,6 +42,9 @@ if mode == "crash":
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
     os.kill(os.getpid(), signal.SIGTERM)
 if "--profile-prefill" in args:
+    time.sleep(10.5 if mode == "slowload" and args[args.index("--chunk")+1] == "4" else 0)
+    print('{"loaded": true}', flush=True)
+    time.sleep(30 if mode == "stall" and args[args.index("--chunk")+1] == "5" else 0)
     key = "/private/path" if mode == "wrong" else "attention_dense_staged"
     print(json.dumps({"dispatch_us": {key: {"calls": 4, "us": 13.0}},
                       "chunk": int(args[args.index("--chunk")+1]), "partial": False}))
@@ -307,6 +310,11 @@ class BenchTests(unittest.TestCase):
             self.assertEqual(data["recommended_chunk_512"], None if mode else 4)
             if not mode:
                 self.assertEqual([x["chunk"] for x in data["prefill_samples"]], [4, 5, 9, 128])
+                self.assertTrue(all("dispatch_us" in x for x in data["prefill_samples"]))
+            else:
+                reason = "no usable counters" if mode == "wrong" else "skipped"
+                self.assertEqual(data["prefill_samples"],
+                                 [{"chunk": c, "prompt": 128, "reason": reason} for c in (4, 5, 9, 128)])
             self.assertNotIn("/private/path", p.stdout)
             self.assertNotIn("tiny", p.stdout)
             self.assertNotIn(str(self.root), p.stdout)
@@ -338,6 +346,28 @@ class BenchTests(unittest.TestCase):
                            env=self.env, capture_output=True, text=True, timeout=5)
         self.assertEqual(p.returncode, 1)
         self.assertFalse(json.loads(p.stdout)["kernels"]["qualified"])
+
+    def test_kernel_profile_limit_starts_after_loading(self):
+        helper = self.bin / "quench-tune"
+        helper.write_text(f"#!{sys.executable}\n" +
+                          """print('{"qualified":true,"operations":{}}')\n""")
+        helper.chmod(0o755)
+        # Longer than the limit to load, then longer than the limit to run.
+        slow, stalled = (subprocess.Popen(
+            [self.bin / "quench", "diagnose", "publisher/tiny", "--report"], stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, env=dict(self.env, STUB_MODE=mode))
+            for mode in ("slowload", "stall"))
+        out, err = stalled.communicate(timeout=30)
+        self.assertEqual(stalled.returncode, 0, err)
+        samples = json.loads(out)["prefill_samples"]
+        self.assertEqual([x["chunk"] for x in samples], [4, 5, 9, 128])
+        self.assertEqual(samples[1], {"chunk": 5, "prompt": 128, "reason": "timed out"})
+        self.assertIn("  no kernel times for chunk 5: timed out\n", err)
+        self.assertEqual(["dispatch_us" in x for x in samples], [True, False, True, True])
+        out, err = slow.communicate(timeout=60)
+        self.assertEqual(slow.returncode, 0, err)
+        self.assertTrue(all("dispatch_us" in x for x in json.loads(out)["prefill_samples"]), out)
+        self.assertNotIn("no kernel times", err)
 
     def test_usage(self):
         self.assertIn("usage: quench bench", self.bench("--help").stdout)

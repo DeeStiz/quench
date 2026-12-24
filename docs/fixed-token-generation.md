@@ -24,7 +24,7 @@ For long prompts, `--ids-stdin` reads a single JSON array of unsigned token IDs 
 
 `--bulk-copy` verifies [long copied runs](copy-drafts.md#bulk-copies-with-dflash2) in larger steps on Qwen4 with DFlash2.
 
-Additional tuning, path and diagnostic flags accepted by `quench-generate`: `--optimize auto|latency|throughput|memory`, `--explain`, `--metallib PATH`, `--profile-prefill` (one output token, one round, serialized GPU counters), `--no-overlap`, `--no-prewarm`, `--prime-parts`, `--scratch-limit-gib GIB`, `--experimental-batch-verify` and `--experimental-draft-vocab`.
+Additional tuning, path and diagnostic flags accepted by `quench-generate`: `--optimize auto|latency|throughput|memory`, `--explain`, `--metallib PATH`, `--profile-prefill` (one output token, one round, serialized GPU counters, after a line `{"loaded": true}` once the model is ready), `--no-overlap`, `--no-prewarm`, `--prime-parts`, `--scratch-limit-gib GIB`, `--experimental-batch-verify` and `--experimental-draft-vocab`.
 
 `--kv-cache bf16` is the default. Qwen4, Inkling and Nemotron-H also accept `--kv-cache nvfp4`; Qwen3.5 accepts `--kv-cache nvfp4` opt-in for full-attention layers with `head_dim 256` (copies off). On Qwen4, `QUENCH_KV_CACHE=nvfp4` supplies the command-line default when the option is omitted. An explicit `--kv-cache bf16` wins. C callers set `kv_cache_q4` directly. `--masked-attention` selects the reference plan and skips the NVFP4 path. Do not use that flag to benchmark compressed KV.
 

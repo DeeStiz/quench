@@ -56,7 +56,9 @@ static void assumed_macs(void) {
     s = verdict(&h);
     assert(s.status == QD_GPU_UNVERIFIED && !s.tuned);
     assert(!strcmp(s.generation, older[family - 7]));
-    assert(has(&s, ": unverified: on an M1 Max") == (family == 7));
+    assert(has(&s, ": unverified: on an M1 Max with macOS 27, 0.3.3 gave the right output") == (family == 7));
+    assert(has(&s, "Other M1 chips are untested") == (family == 7));
+    assert(has(&s, "issues/51)") == (family == 7)); // not cut short
     assert(has(&s, "expected to work, unverified") == (family != 7) && has(&s, older[family - 7]));
     assert(!has(&s, "simulated"));
   }

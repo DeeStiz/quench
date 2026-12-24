@@ -120,7 +120,18 @@ This is an M5 with an M1's kernel choices, not an M1.
 
 **Kept: a measured length below which Qwen4 reads four rows at a time, and at most five drafted rows for Muse Glimmer.** Both apply only on fallback kernels.
 
-The [M1 Max on 0.3.3](https://github.com/DeeStiz/quench/issues/51#issuecomment-8033104159) read 512 tokens in 9.32 s with four rows and in 10.04 s with one wide chunk, and 2,048 tokens in 23.72 s. A wide step there costs about 5.5 s plus 9 ms a row, which would leave a greeting waiting almost six seconds. That is because the wide kernels unpack a whole 64-row weight tile for however few rows they read. The [comparison above](#four-rows-against-wide-chunks) started at 512 tokens and missed it.
+Two M1 Max ran 0.3.3 on macOS 27, one with [32 GPU cores](https://github.com/DeeStiz/quench/issues/51#issuecomment-8033104159) and one with [24](https://github.com/DeeStiz/quench/issues/51#issuecomment-8034105494). Seconds to the first token. Four rows at 512 tokens is a median of three rounds, everything else is one round. Both ran `Qwen4-35B-A3B-oQ4e-mtp`, but their files differ (fingerprints `48030b15c0f5` and `60a97773cc59`), so compare columns within one Mac:
+
+| Prompt | 32 cores, chunk 4 | 32 cores, one wide chunk | 24 cores, chunk 4 | 24 cores, one wide chunk |
+| --- | --- | --- | --- | --- |
+| 512 | 9.32 | 10.04 | 11.10 | 12.94 |
+| 1,024 | | | 22.30 | 18.55 |
+| 2,048 | | 23.72 | 44.86 | 30.95 |
+
+- With 32 cores a wide step costs about 5.5 s plus 9 ms a row, which would leave a greeting waiting almost six seconds. With 24 it is about 7 s plus 12 ms a row. The [comparison above](#four-rows-against-wide-chunks) started at 512 tokens and missed it.
+- The cause of the fixed cost is not known. The wide kernels unpack a whole 64-row weight tile for however few rows they read, and we first gave that as the reason. Another suspect is the matrix fallback in `src/mpp_accumulator.h`, which shuffles values between SIMD lanes around every product. The two were never measured apart.
+- On the 24-core Mac, chunk 9 took 219.53 s for 512 tokens in a single `quench bench` round with a longer limit. The reply was right. `quench diagnose` stops that chunk earlier on both Macs.
+- That `diagnose` report had no kernel times. Loading took about 9.5 s of the ten seconds each sample had, and samples that ran out were left out without a note. Run by hand on 128 tokens, chunk 4 took 3.96 s of GPU time and chunk 128 took 8.23 s, 3.97 s of it in `affine_staged_q4_glu_dual32`. The ten seconds now start after loading, and a sample without times gives its reason.
 
 M5 Max, macOS 27.3, live server stopped, BF16 KV, all 14 groups forced to matrix kernels in a private tuning directory. `Swift-Qwen4-35B-A3B-oQ4e-mtp` without drafts, one run each, seconds to the first token:
 
@@ -133,7 +144,8 @@ M5 Max, macOS 27.3, live server stopped, BF16 KV, all 14 groups forced to matrix
 | 256 | 1.12 | 0.72 | 1.11 | 0.09 |
 | 512 | 2.22 | 1.09 | 2.22 | 0.14 |
 
-- The crossing is between 128 and 256 tokens here and near 590 on the M1 Max, so it has to be measured on each Mac. From its times at 64 and 512 tokens the server chose 186. Its first start took 36 s and the next, with a DFlash2 draft, reused the result and took 1 s.
+- The crossing is between 128 and 256 tokens here. The table above puts it near 590 on the 32-core M1 Max and near 680 on the 24-core one, so it has to be measured on each Mac. From this Mac's times at 64 and 512 tokens the server chose 186. Its first start took 36 s and the next, with a DFlash2 draft, reused the result and took 1 s.
+- The limit first stopped at 512, the longer of the two lengths. It now follows the same line up to 1,024 tokens without measuring more, and never above the chunk. With the M1 Max times at 64 tokens estimated from the next two lengths in the table, it gives 589 and 683.
 - Through the server, the first token of a 29-token chat came after 0.15 s instead of 0.68 s, and of a 119-token one after 0.54 s instead of 0.94 s. At 357 and 2,481 tokens the steps are the same as before. All replies named the right number where one was asked for and reached, but the wording can differ between step sizes, as it does between kernels.
 - The first version compared the replies at 64 tokens too, and found no answer: after unrelated IDs, rounding picks another reply. Native kernels differ between step sizes there as well (four of the six lengths above). Only the 512-token replies are compared now, and those matched.
 - Native kernels never measure this and keep their chunks.
@@ -149,7 +161,7 @@ M5 Max, macOS 27.3, live server stopped, BF16 KV, all 14 groups forced to matrix
 - Glimmer's prompt took 7.2 to 7.5 s on matrix kernels against 0.25 s on native ones, and four rows were no faster (7.28 s). Not looked into yet.
 - Qwen4 checks at most eight rows and has short kernels up to there. With DFlash2 on matrix kernels it replied at 74 to 166 tokens/s on the three longer chats, against 185 to 250 with its MTP head. DFlash2 was not timed on native kernels in these runs, so this may not be about the kernels.
 
-None of this ran on an M1.
+Neither limit has run on an M1 yet.
 
 ### Fallback and diagnostic checks
 
