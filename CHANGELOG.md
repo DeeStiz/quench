@@ -23,7 +23,7 @@ Changes in each release, newest first. The archives and their checksums are on t
 - **Failed Qwen4 prompts.** Closing the model after a failed prompt step could crash while a table was still being read from disk.
 - `quench serve` prefers the Qwen4 draft model that [measured fastest](docs/experiments.md#december-21-2026-qwen4-dflash2-draft-models) over a newer one.
 - `quench check` finds models and drafts by name as `serve` does, and says how to download a missing one. It suggests `--kv-cache nvfp4` only when that makes a context fit.
-- `quench check` reports what is known about [M1 Macs](docs/hardware.md): wrong output in 0.3.0, a partial match in 0.3.1, slow prompts and no result yet for 0.3.2.
+- `quench check` reports what is known about [M1 Macs](docs/hardware.md): wrong output in 0.3.0, and in 0.3.2 correct replies but slow prompts and timeouts.
 - Messages link to the guides on GitHub, which the release archive doesn't contain.
 - Builds with uncommitted changes print `-dirty` after the commit.
 
