@@ -6,7 +6,7 @@ You need macOS 26.2 or newer and at least 8 GB of memory.
 
 ## Retest a known failure
 
-With version 0.3.2 or later, stop Quench and other GPU work. Run [model-free qualification](hardware.md#check-metal-kernels) and [the diagnostic](commands.md#diagnose-a-model) with the same checkpoint. Review both reports and attach them to the issue even if the command exits with an error.
+With version 0.3.4 or later, stop Quench and other GPU work. Run [model-free qualification](hardware.md#check-metal-kernels) and [the diagnostic](commands.md#diagnose-a-model) with the same checkpoint. Review both reports and attach them to the issue even if the command exits with an error.
 
 ```sh
 quench qualify --report > tiles.json
@@ -14,6 +14,8 @@ quench diagnose "$MODEL" --report > quench-report.json
 ```
 
 For issue #51 compare the 512-token, chunk-4 result to the previous correct run. Check chunks 5, 9 and 512 separately. Avoid comparing the speed of incorrect outputs.
+
+With a Qwen4 model there is one more result to send. Run `quench-server "$MODEL" --explain` and wait until it serves. The first start measures for up to a few minutes. Then copy the line that says which prompts go four rows at a time, or that every length uses wide steps, and stop it with Control-C.
 
 ## Run the test
 

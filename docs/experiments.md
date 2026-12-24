@@ -150,7 +150,7 @@ B then went into every kernel of `src/staged.metal` and into Glimmer's wide, ver
 | `mg15_tile_short` | 16 | 1,805 | 134 |
 | `mg15_draft_q4`, 4,096 outputs | 16 | 1,777 | 152 |
 
-- **The old `mg15_direct_q4` was wrong in the matrix library.** Its RMS error was 0.417, where rounding alone gives 0.0039. Glimmer uses it for prompt steps of 1,024 rows or more. 0.3.3 has the same source, so long Glimmer prompts there may read wrongly on matrix kernels. The cause was not looked for, and no Glimmer prompt that long was run. A CPU model of the same source gave the right products. The new kernel is right.
+- **The old `mg15_direct_q4` was wrong in the matrix library.** Its RMS error was 0.417, where rounding alone gives 0.0039. Glimmer uses it for prompt steps of 1,024 rows or more. This was seen on the M5 Max only, and the cause was not looked for. A CPU model of the same source gave the right products, so an M1 may not be affected. 0.3.3 has the same source. The new kernel is right.
 - The other matrix GPU tests passed on the new library: `hc_fusion_test.py`, `affine_kernels_gpu_test.py` (1,083 cases), `gemma4_kernels_gpu_test.py` (487), `qwen35_prefill_test.py`, `qwen35_formats_gpu_test.py` and four staged tests by name. All 14 qualification groups passed on native, scalar and matrix kernels.
 
 Whole prompts on the same Mac, all groups forced to matrix kernels, one run each. `Swift-Qwen4-35B-A3B-oQ4e-mtp` without drafts, chunk 2,048, seconds to the first token:
@@ -164,7 +164,7 @@ Whole prompts on the same Mac, all groups forced to matrix kernels, one run each
 | 4,096 | 7.19 | 1.95 | 0.73 |
 
 - The 24 reply tokens matched native from 512 tokens. At 64 and 128 the three differ from each other, as step sizes and kernels [already did](#short-prompts-on-matrix-kernels) after unrelated IDs.
-- Four rows at a time now takes 0.08, 0.15 and 0.29 s for 16, 32 and 64 tokens, against 0.08, 0.10 and 0.09 in a wide step. So the measured limit should fall to very short prompts on this Mac. The server measures again after an update, because its saved result covers the shader libraries.
+- Four rows at a time now takes 0.08, 0.15 and 0.29 s for 16, 32 and 64 tokens, against 0.08, 0.10 and 0.09 in a wide step. Wide steps already win at 64, the shortest length the server times, so it now sets no limit on this Mac. It measures again after an update, because its saved result covers the shader libraries.
 - In a 512-token profile the fused expert kernel is still the largest item, 76 of 256 ms.
 
 `Muse-Glimmer-1.5-30B-INT4` with its assistant, 256 prompt and 128 reply tokens:
@@ -184,7 +184,7 @@ Whole prompts on the same Mac, all groups forced to matrix kernels, one run each
 
 ### Short prompts on matrix kernels
 
-**Kept: a measured length below which Qwen4 reads four rows at a time, and at most five drafted rows for Muse Glimmer.** Both apply only on fallback kernels.
+**Kept: a measured length below which Qwen4 reads four rows at a time, and at most five rows for Muse Glimmer's drafts, the pending token included.** Both apply only on fallback kernels.
 
 Two M1 Max ran 0.3.3 on macOS 27, one with [32 GPU cores](https://github.com/DeeStiz/quench/issues/51#issuecomment-8033104159) and one with [24](https://github.com/DeeStiz/quench/issues/51#issuecomment-8034105494). Seconds to the first token. Four rows at 512 tokens is a median of three rounds, everything else is one round. Both ran `Qwen4-35B-A3B-oQ4e-mtp`, but their files differ (fingerprints `48030b15c0f5` and `60a97773cc59`), so compare columns within one Mac:
 

@@ -537,9 +537,11 @@ void tune_narrow(tune_options options, const char *dir, const char *library,
     uint32_t chunk = engine->short_chunk && engine->short_chunk < engine->chunk
                          ? engine->short_chunk : engine->chunk;
     engine->narrow_below = readNarrow(record, key, chunk);
-    if (options.explain)
+    if (options.explain && engine->narrow_below)
       fprintf(stderr, "quench: prompts under %u tokens go four rows at a time\n",
               engine->narrow_below);
+    else if (options.explain)
+      fprintf(stderr, "quench: prompts of every length use wide steps\n");
   }
 }
 

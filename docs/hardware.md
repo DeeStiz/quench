@@ -79,7 +79,7 @@ All can be set explicitly on any chip (`--capacity`, `--chunk`, the other [tunin
 
 ## What is unverified on other chips
 
-- **Coverage.** The M1 Max reports do not establish correctness on all of family 7. They cover one chip, one model and macOS 27, and above a prompt chunk of 5 nothing ran for more than one round per Mac. Chunk 9 has finished once, on the 24-core Mac. Families 8, 9 and 11 still need native runs. Apple's offline compiler does turn the 543 kernels without tensor operations into machine code for M1, M2, M3 and M4 (`make older-gpu-test`). It cannot translate the other 98 for any GPU, the M5 included.
+- **Coverage.** The M1 Max reports do not establish correctness on all of family 7. They cover one chip, one model and macOS 27, and above a prompt chunk of 5 nothing ran for more than one round per Mac. Chunk 9 has finished once, on the 24-core Mac. Families 8, 9 and 11 still need native runs. Apple's offline compiler does turn the 685 kernels without tensor operations into machine code for M1, M2, M3 and M4 (`make older-gpu-test`). It cannot translate the other 125 for any GPU, the M5 included.
 - **Tensor operations.** 98 of the 641 kernels, in 20 of the 35 stage shaders (`STAGE_AIR`), reach Metal Performance Primitives `matmul2d`. Apple's tables list tensors and machine-learning encoding from family 7, and the operation is resolved by the OS for the GPU at pipeline build time. Chips before the M5 run it without matrix units, more slowly ([which kernels, and the cost](#kernels-with-tensor-operations)).
 - **Thread groups.** Some Qwen4, NemoChonk, Nemotron-H and Gemma 4 kernels are dispatched with 512 or 1,024 threads in a group, and an M1 or M2 allows fewer when a kernel needs many registers. On December 22, 2026 the offline compiler's register counts put all 29 of them within the limit there. If one did not fit, the engine would stop with the kernel's name and both numbers.
 - **Token parity.** The layout of a cooperative tensor and the accumulation order inside `matmul2d` are the implementation's. Outputs on another family can differ in the last bits, and a greedy token can flip. Parity claims in the other documents are for the M5 Max.
@@ -89,7 +89,7 @@ All can be set explicitly on any chip (`--capacity`, `--chunk`, the other [tunin
 
 ### Kernels with tensor operations
 
-An M5 or M6 GPU runs `matmul2d` on matrix units. An M1 to M4 has none, so its shader cores do the work. `python tools/older_gpu_kernels.py --list` names the 98 kernels that use it. The engine can run 87 of them, 20 only with MLX files for Muse Glimmer:
+An M5 or M6 GPU runs `matmul2d` on matrix units. An M1 to M4 has none, so its shader cores do the work. `python tools/older_gpu_kernels.py --list` names the 125 kernels that use it. The engine does not run all of them. Where its [checks](#check-metal-kernels) reject `matmul2d`, as on both M1 Max reports, the handwritten layouts come from the scalar or matrix library instead, which do not use it. The last column lists what else a model has:
 
 | Model | Shaders | When they run | Kernels without them |
 | --- | --- | --- | --- |
@@ -107,7 +107,7 @@ An M5 or M6 GPU runs `matmul2d` on matrix units. An M1 to M4 has none, so its sh
 
 A row is one token. The kernels for a few rows are the ones that write replies, and `--chunk` with that number makes them read a whole prompt. That is slow: on the M5 Max a 2,048-token prompt took 6 to 24 times as long as with tensor operations, except Qwen3.5 with its row kernels (4 to 5 times).
 
-**Estimated cost.** On the M5 Max, tensor kernels took 63% to 99% of the GPU time of a 2,048-token prompt on seven models, and 22% on NemoChonk. The estimates below scale that share by how much slower [llama.cpp](https://github.com/ggml-org/llama.cpp/discussions/4167) reads prompts on each chip, and the rest by how much slower it writes replies. They assume that `matmul2d` without matrix units is as fast as llama.cpp's own kernels, which nobody has checked.
+**Estimated cost.** On the M5 Max, tensor kernels took 63% to 99% of the GPU time of a 2,048-token prompt on seven models, and 22% on NemoChonk. The estimates below scale that share by how much slower [llama.cpp](https://github.com/ggml-org/llama.cpp/discussions/4167) reads prompts on each chip, and the rest by how much slower it writes replies. They assume that `matmul2d` without matrix units is as fast as llama.cpp's own kernels, which nobody has checked. On 0.3.3 it was far off: an M1 Max with 32 cores took over 60 times as long as this M5 Max, because it used [slower kernels](experiments.md#8x8-blocks-in-the-matrix-kernels) of ours. Those are replaced in 0.3.4 and not timed on these chips yet.
 
 | Chip (GPU cores) | Prompt time, M5 Max = 1 | Reply time, M5 Max = 1 |
 | --- | ---: | ---: |
@@ -145,15 +145,15 @@ Each requirement is one of: **(a)** needs Metal 4 and macOS 26 on any Apple sili
 
 ### Shaders
 
-Thirty-one files in `src/*.metal` (`STAGE_AIR` in `Makefile` and `mk/*.mk`) compile into `build/stages.metallib` with `-std=metal4.0 -mmacosx-version-min=26.2`; three more (`router.metal`, `fish.metal`, `qwen3_tts.metal`) build standalone libraries (34 `.metal` files total).
+Forty-one files in `src/*.metal` (`STAGE_AIR` in `Makefile` and `mk/*.mk`) compile into `build/stages.metallib` with `-std=metal4.0 -mmacosx-version-min=26.2`; three more (`router.metal`, `fish.metal`, `qwen3_tts.metal`) build standalone libraries (44 `.metal` files total).
 
 | Used by the shaders | Where | First family or version | Class |
 | --- | --- | --- | --- |
-| Tensors and `matmul2d` with cooperative tensors, in `execution_simdgroup` and `execution_simdgroups<N>` scope | 18 `STAGE_AIR` shaders, some through `src/kv_tiles.h` and `src/mpp_accumulator.h`, plus standalone `router.metal` | 7, MSL 4.0, macOS 26 | (a) |
+| Tensors and `matmul2d` with cooperative tensors, in `execution_simdgroup` and `execution_simdgroups<N>` scope | 23 `STAGE_AIR` shaders, some through `src/kv_tiles.h` and `src/mpp_accumulator.h`, plus standalone `router.metal` | 7, MSL 4.0, macOS 26 | (a) |
 | `bfloat` scalars and vectors | most shaders | 6, MSL 3.1 | (d) |
 | SIMD-scoped permute: `simd_shuffle`, `simd_shuffle_xor`, `simd_shuffle_down` | most shaders | 6 | (d) |
 | SIMD-scoped reduction: `simd_sum`, `simd_max`, `simd_min`, `simd_any`, prefix sums | most shaders | 7 | (b) family 7 |
-| SIMD-scoped matrix multiply: `simdgroup_float8x8` | `src/delta.metal` | 7 | (b) family 7 |
+| SIMD-scoped matrix multiply: `simdgroup_float8x8` | `src/delta.metal`, `src/audio_dsp.metal`, and the matrix library through `src/mpp_accumulator.h` and `src/matrix_blocks.h` | 7 | (b) family 7 |
 | 64-bit integers (`ulong`) | most shaders | 3 | (d) |
 | `atomic_uint` with relaxed ordering | counters and selectors | all | (d) |
 | Thread groups up to 1,024 threads, with thread-group arrays up to 16 KiB (limits 1,024 and 32 KiB) | dispatch widths 32 to 1,024 | the limits are the same for families 7 to 11 | (d), width checked |
@@ -165,7 +165,7 @@ So nothing the engine uses is first available above family 7. The earlier thresh
 
 | M5 assumption | Where | Effect elsewhere |
 | --- | --- | --- |
-| Hardware tensor path for `matmul2d` | [the 18 `STAGE_AIR` tensor shaders](#kernels-with-tensor-operations) (plus `router.metal`) | Slower prompts. Only Qwen3.5 has a second set of kernels for them. |
+| Hardware tensor path for `matmul2d` | [the 23 `STAGE_AIR` tensor shaders](#kernels-with-tensor-operations) (plus `router.metal`) | Slower prompts. Only Qwen3.5 has a second set of kernels for them. |
 | Kernel sweep candidates and the 3% threshold | `src/tuning.c` | None on correctness. The candidates were written for the M5, so there may be less to win. |
 | 131,072-position default: 48 GiB of memory, a 36 GiB working set, 12 GiB and 3 GiB of headroom | `tune_context` in `src/tuning.h` | Smaller Macs, and families below 10, default to 65,536. |
 | Parking cap of a sixth of memory | `tune_park` in `src/tuning.h` | Scales with memory. |
@@ -200,7 +200,7 @@ Metal 4 needs macOS 26. The floor is 26.2 because the library is built with that
 
 Stop the server and other GPU work first. Run `quench qualify --report > tiles.json` without a model. This returns success if a combination passes. For plain text use `quench check --kernels`, which fails if any backend fails. The JSON contains Quench version, chip generation, GPU family, macOS major and minor, thermal state (0 is nominal), measurement status, per-operation CPU checks, GPU microseconds and choices. It contains no model data, serial numbers or paths. Nothing is uploaded. Inspect the file before attaching it to a [hardware report](testing-other-macs.md).
 
-The shared stage checks nine register products, Q4 and Q8 projections from one row through boundaries up to 2,048 and causal BF16 attention. The short groups cover 5–8 rows, tiny groups 1–4, staged groups 32 padded rows and wide groups larger padded inputs. Attention timings cover 5 and 127 keys. Schema 2 adds independent dense and split attention checks and two Q4 fused expert projections. A working portable layout can switch to MMA only after all fourteen MMA groups pass and the layout saves over 10%. Passing native groups keep priority. Other users of the handwritten 16×32 layout share its product check. In the matrix library the staged and Muse Glimmer projections multiply 8×8 blocks instead (`src/matrix_blocks.h`). The Q4 and Q8 checks run those blocks, but the other kernels that use them have no check here. [GPU tests](../tests/README.md) cover them, with `matrix_kernels_test.py` first. Operations whose layout Metal manages itself stay unchanged. Run [model diagnostics](commands.md#diagnose-a-model) separately for output accuracy.
+The shared stage checks nine register products, Q4 and Q8 projections from one row through boundaries up to 2,048 and causal BF16 attention. The short groups cover 5–8 rows, tiny groups 1–4, staged groups 32 padded rows and wide groups larger padded inputs. Attention timings cover 5 and 127 keys. Schema 2 adds independent dense and split attention checks and two Q4 fused expert projections. A working portable layout can switch to MMA only after all fourteen MMA groups pass and the layout saves over 10%. Passing native groups keep priority. Other users of the handwritten 16×32 layout share its product check. In the matrix library the staged and Muse Glimmer projections multiply 8×8 blocks instead (`src/matrix_blocks.h`). The Q4, Q8 and fused expert checks run those blocks. Muse Glimmer's projections and the other staged kernels that use them have no check here. [GPU tests](../tests/README.md) cover them, with `matrix_kernels_test.py` first. Operations whose layout Metal manages itself stay unchanged. Run [model diagnostics](commands.md#diagnose-a-model) separately for output accuracy.
 
 Others found native `matmul2d` no slower than SIMD-group matrices before the M5: on an M4 Max it ran 1.05 to 1.21 times as fast ([Rigel](https://arxiv.org/abs/2606.12765)), and llama.cpp keeps its own tensor kernels off there because an M2 Ultra was about 5% slower with them and an M4 Max no different ([source](https://github.com/ggml-org/llama.cpp/blob/master/ggml/src/ggml-metal/ggml-metal-device.m)). M1 and M3 have no published figure.
 

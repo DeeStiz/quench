@@ -83,9 +83,10 @@ Single-mask predictions always use the full head. Only the assistant
 uses this shortcut. The target always scores all 202,048 IDs.
 
 The target verifies 2–16 rows including the pending token. The row limit
-defaults to 16. Up to five rows use vector kernels that reproduce plain
-decoding exactly. From six rows the projections use the M5 matrix units,
-which cost about the same for 6 or 16 rows but round differently, so a
+defaults to 16, or to 5 [on fallback kernels](optimization-policy.md#local-calibration),
+where copied drafts then stop at four tokens. Up to five rows use vector
+kernels that reproduce plain decoding exactly. From six rows the projections
+use the wide kernels, on an M5 its matrix units, which cost about the same for 6 or 16 rows but round differently, so a
 reply can part from a plain run. Scores stayed close over
 [640 recorded positions](muse-glimmer-performance.md#sixteen-row-verification),
 and their error against FP32 is no larger than plain decoding's. A few
