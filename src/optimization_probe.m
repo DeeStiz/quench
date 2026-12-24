@@ -40,6 +40,9 @@ static int trusted_sibling(const char *path, uid_t owner, int directory) {
   return directory ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode);
 }
 
+_Static_assert(QD_NARROW_CAPACITY == 160 + PROBE_HISTORY + PROBE_TOKENS - 1,
+               "narrow probe capacity must include the second round");
+
 static int probe_program(const char *library, char helper[PATH_MAX]) {
   char program[PATH_MAX], stock[PATH_MAX], resolved[PATH_MAX];
   struct stat st;
@@ -338,7 +341,7 @@ int qd_probe_candidates(qd_arch arch, const char *directory, const char *library
     return -1;
   memset(results, 0, count * sizeof *results);
   if (e->dflash_dir || e->prime_parts || e->masked_attention || e->variant_limit ||
-      e->capacity < 160 + PROBE_HISTORY + PROBE_TOKENS - 1 ||
+      e->capacity < QD_NARROW_CAPACITY ||
       stage_thermal() >= 2 || getenv("QUENCH_CALIBRATION_CHILD"))
     return -1;
   char helper[PATH_MAX], model[PATH_MAX];

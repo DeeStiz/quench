@@ -5,6 +5,7 @@
 
 // Maximum prompt plus continuation history and generated tokens, less one.
 #define QD_PROBE_CAPACITY 2111u
+#define QD_NARROW_CAPACITY 215u
 
 typedef struct {
   int exact, exercised;

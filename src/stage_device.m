@@ -459,7 +459,7 @@ static NSString *tile_record(const char *path, const char *other, const char *mm
     return nil;
   NSMutableData *key = [NSMutableData data];
   NSString *os = NSProcessInfo.processInfo.operatingSystemVersionString;
-  [key appendData:[[NSString stringWithFormat:@"tiles-v5/" QUENCH_VERSION "/%llu/%@/%@",
+  [key appendData:[[NSString stringWithFormat:@"tiles-v6/" QUENCH_VERSION "/%llu/%@/%@",
                     (unsigned long long)device.registryID, device.name, os]
                      dataUsingEncoding:NSUTF8StringEncoding]];
   NSArray *libraries = mma ? @[@(path), @(other), @(mma)] : @[@(path), @(other)];
@@ -552,7 +552,16 @@ static int select_tiles(const char *path, int diagnostic) {
     stage_close();
   }
   double n[QD_GROUPS + 1] = {0}, s[QD_GROUPS + 1] = {0};
-  unsigned native = qualified_open(path, NULL, NULL, 0, 1, n);
+  unsigned native = qualified_open(path, NULL, NULL, 0, diagnostic ? 1 : QD_TILE_RECHECK,
+                                   diagnostic ? n : NULL);
+  // When every group passed, qd_select_routes always returns zero.
+  // Only a diagnostic needs measurements for unreachable alternatives.
+  if (!diagnostic && native == QD_ALL_TILES) {
+    unsigned bytes[] = {0, ~0u};
+    if (record)
+      [[NSData dataWithBytes:bytes length:sizeof bytes] writeToFile:record atomically:YES];
+    return 0;
+  }
   if (native != QD_ALL_TILES)
     fprintf(stderr, "quench: native: %s\n", stage_open_error());
   stage_close();
@@ -581,7 +590,7 @@ static int select_tiles(const char *path, int diagnostic) {
       unsigned chip = 0;
       if (sscanf(hw.gpu, "Apple M%u", &chip) != 1)
         chip = 0;
-      printf("{\"schema\":1,\"chip\":%u,\"family\":%u,\"os\":[%u,%u],"
+      printf("{\"schema\":2,\"chip\":%u,\"family\":%u,\"os\":[%u,%u],"
              "\"measured\":%s,\"thermal\":%d,\"qualified\":%s,\"operations\":{",
              chip, hw.apple_family, hw.os_major, hw.os_minor,
              hw.measured && !hw.simulated ? "true" : "false", stage_thermal(),
@@ -1135,6 +1144,8 @@ enum { STAMP_CAPACITY = 4096 };
 static id<MTL4CounterHeap> stamps;
 static double stampFrequency;
 static MTL4TimestampGranularity stampGranularity;
+static stage_sample_fn sample;
+void stage_profile_observer(stage_sample_fn observer) { sample = observer; }
 static uint32_t stampCount;
 static uint32_t stampOps[STAMP_CAPACITY];
 static double stampSeconds[STAMP_CAPACITY];
@@ -1144,6 +1155,7 @@ static char stampKernels[STAMP_CAPACITY][48];
 // mode 0 disables stamps, 1 requests precise and 2 relaxed timestamps.
 int stage_profile_dispatches(uint32_t mode) {
   if (mode == 0 || mode > 2) {
+    sample = NULL;
     stamps = nil;
     stampCount = 0;
     return 0;
@@ -1302,7 +1314,7 @@ static double run_op_list(NSArray<StageOp *> *list, const StageFlatOp *flat,
           pending = pending || (!first && (!barrier || barrier[i - begin]));
           continue;
         }
-        BOOL fence = !first && (pending || !barrier || barrier[i - begin]);
+        BOOL fence = !first && ((stamps && sample) || pending || !barrier || barrier[i - begin]);
         pending = NO;
         if (fence)
           [enc barrierAfterEncoderStages:MTLStageDispatch
@@ -1369,6 +1381,17 @@ static double run_op_list(NSArray<StageOp *> *list, const StageFlatOp *flat,
         for (uint32_t k = 0; k < nstamps; k++)
           stampSeconds[k] = (double)(e[k].timestamp - e[0].timestamp) / stampFrequency;
         stampCount = nstamps;
+        if (sample) {
+          for (uint32_t k = 1; k < nstamps; ++k) {
+            // A full heap leaves one interval spanning the unsampled tail.
+            if (stampOps[k] != stampOps[k-1] + 1 || e[k].timestamp < e[k-1].timestamp)
+              sample(NULL, 0);
+            else
+              sample(stampKernels[k-1], (e[k].timestamp - e[k-1].timestamp) / stampFrequency);
+          }
+        }
+      } else if (sample) {
+        sample(NULL, 0);
       }
       [stamps invalidateCounterRange:NSMakeRange(0, nstamps)];
     }
@@ -1678,6 +1701,7 @@ void stage_close(void) {
     slotHandler[0] = slotHandler[1] = nil;
     slotDone[0] = slotDone[1] = nil;
     slotFailure[0] = slotFailure[1] = nil;
+    sample = NULL;
     stamps = nil;
     stampCount = 0;
     buffers = nil;
@@ -1735,6 +1759,7 @@ struct qd_stage_ctx {
   id<MTL4CounterHeap> stamps;
   double stampFrequency;
   MTL4TimestampGranularity stampGranularity;
+  stage_sample_fn observer;
   uint32_t stampCount;
   typeof(mapped) fileMaps;
   uint32_t fileMapCount;
@@ -1799,6 +1824,7 @@ static void snapshot_stage_ctx(struct qd_stage_ctx *c) {
   c->stamps = stamps;
   c->stampFrequency = stampFrequency;
   c->stampGranularity = stampGranularity;
+  c->observer = sample;
   c->stampCount = stampCount;
   c->fileMapCount = mapped_count;
   memcpy(c->fileMaps, mapped, sizeof mapped);
@@ -1860,6 +1886,7 @@ static void restore_stage_ctx(struct qd_stage_ctx *c) {
   stamps = c->stamps;
   stampFrequency = c->stampFrequency;
   stampGranularity = c->stampGranularity;
+  sample = c->observer;
   stampCount = c->stampCount;
   mapped_count = c->fileMapCount;
   memcpy(mapped, c->fileMaps, sizeof mapped);

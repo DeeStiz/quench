@@ -4,6 +4,7 @@
 
 #include "optimization_probe.h"
 #include <math.h>
+#include <string.h>
 
 // Normalize the adapter-default sentinel before measuring. Keep exactly
 // one baseline and never promote an unsupported corrected-draft route.
@@ -64,5 +65,33 @@ static inline int qd_best_candidate(const qd_probe_result *results, unsigned cou
     }
   }
   return (best || results->exact) ? best : -1;
+}
+// A fallback layout can be fast for decode yet very slow on prompt tiles.
+// Use the verified four-row plan as the reference on that hardware. Keep
+// the wide plan if the short plan fails parity or regresses a resource.
+static inline int qd_prefill_winner(const qd_candidate *plans, const qd_probe_result *r,
+                                    unsigned count) {
+  if (!plans || !count || count > QD_MAX_CANDIDATES || !r)
+    return -1;
+  for (unsigned i = 1; i < count; ++i) {
+    if (plans[0].chunk <= 4 || plans[i].chunk != 4 ||
+        plans[i].copy_gram != plans[0].copy_gram || plans[i].verifier != plans[0].verifier ||
+        !r[i].exact || !r[i].exercised || !qd_valid_cost(r + i) ||
+        (r[0].exact && (!qd_valid_cost(r) || qd_plan_regressed(r, r + i))))
+      continue;
+    qd_probe_result ordered[QD_MAX_CANDIDATES];
+    memcpy(ordered, r, count * sizeof *r);
+    // A combination must respect the original budget too. Two successive
+    // five-percent allowances must never compound.
+    if (r[0].exact)
+      for (unsigned j = 1; j < count; ++j)
+        if (qd_plan_regressed(r, r + j))
+          ordered[j].exercised = 0;
+    ordered[0] = r[i];
+    ordered[i] = r[0];
+    int best = qd_best_candidate(ordered, count);
+    return best == 0 ? (int)i : best == (int)i ? 0 : best;
+  }
+  return qd_best_candidate(r, count);
 }
 #endif

@@ -2,7 +2,11 @@
 
 Changes in each release, newest first. The archives and their checksums are on the [releases page](https://github.com/DeeStiz/quench/releases).
 
-## Unreleased
+## 0.3.3
+
+- Compare four-row prefill with wider plans on fallback hardware from the CLI and server. Keep explicit chunk settings and require matching output IDs.
+- Check dense and split attention and two Q4 expert projections separately. Time the shared layout and retain passing native kernels.
+- Budget diagnostic rounds by observed speed and add separate GPU dispatch samples to the local JSON report.
 
 - **Schemas that kept the server busy without end.** A short `pattern` that repeats nothing, such as `^(((){999999}){999999}){999999}$`, now compiles at once. One that still takes too many steps is refused, and so is a tool argument whose choices refer to themselves without end.
 - **Large pictures.** Image edits and `image_b64` for videos take at most 16,384 pixels a side and 50 megapixels. Chat has the same limit, which was 40. A small file could declare a size that took gigabytes to decode.

@@ -2,6 +2,34 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## December 24, 2026 — Prefill on fallback hardware
+
+The [0.3.2 report from a 32-core M1 Max](https://github.com/DeeStiz/quench/issues/51#issuecomment-8026874864) showed why we needed a model check after kernel selection. Nine timed groups used matrix operations but four rows still took 9.31 s to the first token, versus 57.80 s for one completed 512-row round. Retest with the [local report](commands.md#diagnose-a-model) on that Mac. None of the M5 results below establishes M1 speed or accuracy.
+
+### Individual changes and combinations
+
+M5 Max, 48 GiB, macOS 27.3 (26C62), production stopped. Compare the 0.3.2 source at `d2361cd5129e` with each isolated change and all five. The native Metal library SHA-256 starts with `45876ff4f0c5` throughout. Each row covers four fresh processes per input, alternating forward and reverse order. The table gives median **first ID ms / decode IDs per second / total generation ms**. Total is measured per run before taking the median and excludes loading and calibration.
+
+| Build | Qwen4 coding | Qwen4 review | Gemma 4 |
+| --- | --- | --- | --- |
+| 0.3.2 | 62.11 / 227.50 / 621.00 | 430.03 / 209.72 / 1036.74 | 16.97 / 263.26 / 500.42 |
+| A · Four-row scoring | 62.00 / 228.28 / 617.95 | 413.84 / 212.04 / 1012.63 | 12.98 / 261.35 / 498.91 |
+| B · Expanded qualification | 61.98 / 230.15 / 614.84 | 409.83 / 210.74 / 1012.97 | 13.13 / 262.79 / 496.40 |
+| C · Shared calibration | 62.54 / 229.39 / 616.19 | 409.95 / 210.65 / 1012.85 | 13.03 / 262.23 / 497.24 |
+| D · Dispatch profiling available, inactive | 62.42 / 229.82 / 615.03 | 410.71 / 211.06 / 1011.94 | 17.94 / 262.91 / 505.01 |
+| E · Adaptive budget | 62.02 / 229.01 / 616.72 | 412.12 / 211.02 / 1013.95 | 13.15 / 261.86 / 500.58 |
+| 0.3.3 combined | 62.31 / 228.69 / 617.82 | 410.56 / 207.94 / 1023.92 | 13.17 / 261.62 / 498.64 |
+
+Use BF16 KV, automatic chunks and 128 greedy output IDs. `Qwen4-35B-A3B-abliterated-oQ4-mtp` used embedded depth two on a 25-token Python interval merge request and a 1,813-token review of the first 5,800 characters of `src/bench.c`. `gemma-4-e2b-it-4bit` used plain decode on 32 synthetic IDs (201 + 7i). The same local model files were held fixed. All 84 replies matched their baseline at every position. Metal allocations matched at 21,903,720,448, 22,606,331,904 and 1,296,056,320 bytes respectively. Thermal readings were nominal. Swap used remained 1,884.88 MiB. Generation medians decreased by 0.51%, 1.24% and 0.36% respectively, but decode rates dropped by 0.85% on review and 0.62% on Gemma. These small differences do not establish a speedup. Each source variant was rebuilt with explicit timestamp separation. Build logs confirmed compilation of all five changed inference and benchmark source files. Earlier incremental runs could reuse a stale object and are excluded. The 0.3.3 generator SHA-256 starts with 3021aacba9ce. The combined build and B used the new version key. Other isolated builds kept the baseline version key.
+
+For six additional alternating Gemma pairs with fresh tuning directories, median load and setup was 231.88 ms on the control and 235.67 ms combined (+3.79 ms). OS file caches were not cleared. A trial compiling the checks concurrently gave inconsistent results in isolation and in combination, so it was dropped. The final path keeps full correctness checks and omits unused native timings outside diagnostics.
+
+### Fallback and diagnostic checks
+
+- Forced all 14 groups to MMA in private caches on M5 using `Swift-Qwen4-35B-A3B-oQ4e-mtp` (fingerprint `a31e4d3a4c53`, BF16, plain). Two runs of the same combined binary chose different plans. First, on 160/176-token probes, wide first-ID times were 944/984 ms versus 709/774 ms at four. Decode totals agreed within 1%. Four won and was reused (10.87 s first automatic process, 0.94 s cached). In the second, 948/982 ms fell to 761/803 ms but summed decode rose from 615 to 677 ms. The 5% guard kept wide (11.71 s then 1.52 s). Both plans matched the two 40-ID references and all automatic and cached coding replies matched explicit four. This variation can leave a slower prefill choice cached, so repeat the experiment on the reporter's actual checkpoint and Mac before claiming a fix there.
+- On native M5 the same Swift export matched all 128 expected ledger IDs in three rounds at each of 4, 5, 9, 512 and automatic (2,048-token input). The 512-token recommendation was 512. Separate 128-token serialized samples showed `affine_short_batch` leading at 4 and 5, staged Q8 and Q4 at 9, and dual32 Q4 GLU and staged Q8 at 128. Counter overhead makes these unsuitable for real throughput comparisons.
+- After one warmup, [15 measured reports](hardware-matrix.md) passed every native group. Only 8 met the timing rule across every group. The generated fast-start list therefore has no 0.3.3 M5 entry. Local checks still retain all passing native kernels.
+
 ## December 23, 2026 — Shared Metal fallback and profiles
 
 The 40-core M5 Max (48 GiB, macOS 27.3 build 26C62) kept all native operations. The Metal 4.0 native and portable libraries were byte-identical to 0.3.1 at `22edacaa82c7` (SHA-256 prefixes `45876ff4f0c5` and `cd1c875fada1`). The 4.1 build compiled separately. Production was stopped throughout. These are M5 measurements. No other GPU family has qualified for a profile.

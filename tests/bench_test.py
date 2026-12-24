@@ -41,6 +41,11 @@ if mode == "hang":
 if mode == "crash":
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
     os.kill(os.getpid(), signal.SIGTERM)
+if "--profile-prefill" in args:
+    key = "/private/path" if mode == "wrong" else "attention_dense_staged"
+    print(json.dumps({"dispatch_us": {key: {"calls": 4, "us": 13.0}},
+                      "chunk": int(args[args.index("--chunk")+1]), "partial": False}))
+    sys.exit(0)
 tail = prompt[-40:]
 at = next(i for i in range(len(prompt)) if prompt[i:i + 40] == tail) + 40
 reply = prompt[at:at + 128]
@@ -54,7 +59,7 @@ if mode == "tuned" and len(prompt) <= 4096:
 for n in range(int(args[args.index("--repeat") + 1])):
     if mode == "fail" and n == 1:
         sys.exit("a warning\\nquench-generate: cannot read %%s/x.bin or %%s: '/Volumes/My Disk/it/y.bin' and /Volumes/My Disk/z.bin: I/O error" %% (args[0], library))
-    speed = 100 if mode == "slow" else 10000
+    speed = 25 if mode == "fallback" else 100 if mode == "slow" else 10000
     print(json.dumps({"generated_ids": reply, "prompt_ids": len(prompt), "chunk": min(step, len(prompt)),
                       "kv_cache": "bf16", "first_id_s": len(prompt) / speed * (1 + n / 10),
                       "decode_tokens_s": 50.0 + n, "metal_allocated_bytes": 3 << 30,
@@ -298,7 +303,11 @@ class BenchTests(unittest.TestCase):
             self.assertEqual([row["requested_chunk"] for row in data["lengths"]],
                              [4, 5, 9, 512, None])
             self.assertEqual(data["output_as_expected"], not mode)
+            self.assertEqual(data["lengths"][0]["planned_rounds"], 3)
             self.assertEqual(data["recommended_chunk_512"], None if mode else 4)
+            if not mode:
+                self.assertEqual([x["chunk"] for x in data["prefill_samples"]], [4, 5, 9, 128])
+            self.assertNotIn("/private/path", p.stdout)
             self.assertNotIn("tiny", p.stdout)
             self.assertNotIn(str(self.root), p.stdout)
             self.assertNotIn("My Disk", p.stdout)
@@ -315,6 +324,15 @@ class BenchTests(unittest.TestCase):
         self.assertEqual(data["recommended_chunk_512"], 4)
         self.assertIn("timed out", str(data["lengths"][2]))
         self.assertEqual(data["lengths"][-1]["matching_reply_tokens"], 128)
+        helper.write_text(f"#!{sys.executable}\n" +
+                          """print('{"qualified":true,"operations":{"layout":{"native_pass":false}}}')\n""")
+        p = subprocess.run([self.bin / "quench", "diagnose", "publisher/tiny", "--report"],
+                           env=dict(self.env, STUB_MODE="fallback"), capture_output=True,
+                           text=True, timeout=20)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        data = json.loads(p.stdout)
+        self.assertEqual([x["planned_rounds"] for x in data["lengths"]], [3, 3, 1, 1, 1])
+        self.assertEqual(data["recommended_chunk_512"], 4)
         helper.unlink()
         p = subprocess.run([self.bin / "quench", "diagnose", "publisher/tiny", "--report"],
                            env=self.env, capture_output=True, text=True, timeout=5)

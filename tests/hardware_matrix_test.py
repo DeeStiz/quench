@@ -15,7 +15,7 @@ class MatrixTest(unittest.TestCase):
         matrix.validate(r)
         self.assertTrue(matrix.native_win(r))
         self.assertFalse(matrix.native_win(dict(r, thermal=1)))
-        for updates in (dict(measured=False), dict(family=7), dict(path="/private"),
+        for updates in (dict(schema=2), dict(measured=False), dict(family=7), dict(path="/private"),
                         dict(operations={}), dict(version="0.3.2-dev")):
             with self.assertRaises(ValueError):
                 matrix.validate(dict(r, **updates))

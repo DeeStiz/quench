@@ -16,7 +16,12 @@ int main(void) {
     assert(qd_select_routes(QD_ALL_TILES ^ bit, QD_ALL_TILES ^ bit, 0, n, s) > QD_ALL_TILES);
   }
   assert(qd_tile_group("attention_bf16_probs") == QD_ATTN);
-  assert(qd_tile_group("affine_staged_q4_glu") == QD_LAYOUT);
+  assert(qd_tile_group("affine_staged_q4_glu") == QD_GLU);
+  assert(qd_tile_group("other") == QD_LAYOUT);
+  n[0] = 1;
+  s[0] = 0.8;
+  assert(qd_select_routes(QD_ALL_TILES ^ 1, QD_ALL_TILES, QD_ALL_TILES, n, s) == (1u << QD_GROUPS));
+  assert(qd_select_routes(QD_ALL_TILES ^ 1, QD_ALL_TILES, 1, n, s) == 1);
   n[QD_GROUPS] = 6;
   s[QD_ATTN] = 1;
   assert(qd_select_routes(QD_ALL_TILES ^ (1u << QD_ATTN), QD_ALL_TILES, QD_ALL_TILES, n, s) == (1u << QD_ATTN));

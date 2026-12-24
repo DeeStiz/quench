@@ -67,6 +67,8 @@ double stage_warm_residency(void);
 
 double stage_gpu_seconds(void);
 double stage_phase_seconds(uint32_t i);
+typedef void (*stage_sample_fn)(const char *kernel, double seconds);
+void stage_profile_observer(stage_sample_fn observer);
 int stage_profile_dispatches(uint32_t mode);
 void stage_profile_filter(const char *csv);
 void stage_profile_skip(const char *csv);
