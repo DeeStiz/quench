@@ -161,9 +161,9 @@ static int state(gemma *e, uint64_t limit) {
 
 // From 16 rows, fuse the gate and up projections and GeGLU in one
 // 32-channel tiled pass (src/staged.metal). Each projection accumulates its
-// 16-input slices in the same order as affine_staged_q* and rounds to BF16
-// before gemma_geglu_value, so the result matches the three-step path bit
-// for bit. Verification of 16 or more rows takes it too, as
+// inputs in the same order as affine_staged_q* of the same library and rounds
+// to BF16 before gemma_geglu_value, so the result matches the three-step path
+// bit for bit. Verification of 16 or more rows takes it too, as
 // gemma4_project() does. All layers or none: the unfused path writes the up
 // buffer the fused one reads its row map from.
 static int fused_geglu(uint32_t m) { return m >= 16; }

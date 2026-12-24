@@ -116,6 +116,72 @@ The changed server then opened `Qwen3-0.6B-4bit` with an empty cache for each se
 
 This is an M5 with an M1's kernel choices, not an M1.
 
+### 8x8 blocks in the matrix kernels
+
+**Kept: the staged projections and Muse Glimmer's multiply 8×8 blocks directly in the matrix library.** That library is what M1 to M4 use. It has not run on one of them yet with this change. The native and scalar libraries are byte for byte the same as before, so an M5 or M6 on native kernels sees no change.
+
+The fixed cost [below](#short-prompts-on-matrix-kernels) came mostly from imitating the M5's 16×32 tile. Every product shuffled its operands and its running sums between SIMD lanes. In Apple's offline compiler one imitated tile is about 13,000 bytes of M1 Max code, of which the 16 matrix products are about 128. The new routine (`src/matrix_blocks.h`) unpacks FP32 weights straight into `simdgroup_float8x8`, gives each SIMD group 8 output channels, keeps the sums in registers for the whole row and uses no threadgroup memory. The fused expert kernel also skips blocks of 8 rows that hold only padding.
+
+Three designs of `affine_staged_q4_glu_dual32` were timed on the M5 Max (macOS 27.3, server stopped). Microseconds per dispatch, median:
+
+| Prompt rows | Before | A | B (kept) | C |
+| --- | --- | --- | --- | --- |
+| 16 | 5,136 | 378 | 258 | 309 |
+| 32 | 7,079 | 548 | 381 | 455 |
+| 128 | 11,178 | 962 | 697 | 804 |
+| 512 | 16,957 | 1,948 | 1,582 | 1,668 |
+| 2,048 | 43,402 | 5,585 | 4,916 | 4,950 |
+
+A and C are dropped. They were right too, only slower. The RMS error fell from 0.00465 to 0.00403, which is what rounding the output to BF16 costs alone.
+
+B then went into every kernel of `src/staged.metal` and into Glimmer's wide, verification and draft projections. `tests/matrix_kernels_test.py` ran 13 shapes of 10 kernels against FP32 products, before and after. Each took 2 to 16% of its earlier time, and none has a larger RMS error:
+
+| Kernel | Rows | Before, µs | After, µs |
+| --- | --- | --- | --- |
+| `affine_staged_q4_glu_dual32` | 128 | 12,789 | 715 |
+| `affine_staged_q4`, expert down | 128 | 8,364 | 524 |
+| `affine_staged_q8`, shared down | 128 | 270 | 29 |
+| `affine_staged_q8`, hyper-connection down | 128 | 1,022 | 74 |
+| `mg15_q4_staged` | 128 | 10,555 | 720 |
+| `mg15_q4_swiglu` | 128 | 3,491 | 334 |
+| `mg15_direct_q4` | 2,048 | 53,466 | 8,338 |
+| `mg15_direct_swiglu` | 2,048 | 27,730 | 3,790 |
+| `mg15_tile_q4` | 16 | 1,678 | 134 |
+| `mg15_tile_short` | 16 | 1,805 | 134 |
+| `mg15_draft_q4`, 4,096 outputs | 16 | 1,777 | 152 |
+
+- **The old `mg15_direct_q4` was wrong in the matrix library.** Its RMS error was 0.417, where rounding alone gives 0.0039. Glimmer uses it for prompt steps of 1,024 rows or more. 0.3.3 has the same source, so long Glimmer prompts there may read wrongly on matrix kernels. The cause was not looked for, and no Glimmer prompt that long was run. A CPU model of the same source gave the right products. The new kernel is right.
+- The other matrix GPU tests passed on the new library: `hc_fusion_test.py`, `affine_kernels_gpu_test.py` (1,083 cases), `gemma4_kernels_gpu_test.py` (487), `qwen35_prefill_test.py`, `qwen35_formats_gpu_test.py` and four staged tests by name. All 14 qualification groups passed on native, scalar and matrix kernels.
+
+Whole prompts on the same Mac, all groups forced to matrix kernels, one run each. `Swift-Qwen4-35B-A3B-oQ4e-mtp` without drafts, chunk 2,048, seconds to the first token:
+
+| Prompt | Before | After | Native |
+| --- | --- | --- | --- |
+| 64 | 0.76 | 0.09 | 0.05 |
+| 128 | 0.95 | 0.13 | 0.06 |
+| 512 | 1.16 | 0.23 | 0.13 |
+| 2,048 | 3.59 | 0.97 | 0.37 |
+| 4,096 | 7.19 | 1.95 | 0.73 |
+
+- The 24 reply tokens matched native from 512 tokens. At 64 and 128 the three differ from each other, as step sizes and kernels [already did](#short-prompts-on-matrix-kernels) after unrelated IDs.
+- Four rows at a time now takes 0.08, 0.15 and 0.29 s for 16, 32 and 64 tokens, against 0.08, 0.10 and 0.09 in a wide step. So the measured limit should fall to very short prompts on this Mac. The server measures again after an update, because its saved result covers the shader libraries.
+- In a 512-token profile the fused expert kernel is still the largest item, 76 of 256 ms.
+
+`Muse-Glimmer-1.5-30B-INT4` with its assistant, 256 prompt and 128 reply tokens:
+
+| Kernels | Rows checked | First token | Tokens/s |
+| --- | --- | --- | --- |
+| Before | 5 | 7.75 s | 35.3 |
+| After | 5 | 1.07 s | 87.4 |
+| After | 8 | 1.06 s | 75.3 |
+| After | 16 | 1.06 s | 81.5 |
+| Native | 16 | 0.30 s | 129.6 |
+
+- All five replies were identical. Five rows are still fastest, so the limit stays.
+- Four-row prompt steps use `mg15_q4_matvec`, which reads all the weights again at each step. It has no tile to imitate and is the same in every library, so this change does not help it.
+
+**Dropped: the new kernels on an M5.** Its own were faster at every length. The new fused expert kernel took 1.07 times as long as native at 64 rows, 1.13 at 128, 2.1 at 512 and 3.5 at 2,048. `affine_staged_q4` took 1.5 to 2.8 times as long.
+
 ### Short prompts on matrix kernels
 
 **Kept: a measured length below which Qwen4 reads four rows at a time, and at most five drafted rows for Muse Glimmer.** Both apply only on fallback kernels.
@@ -129,7 +195,7 @@ Two M1 Max ran 0.3.3 on macOS 27, one with [32 GPU cores](https://github.com/Dee
 | 2,048 | | 23.72 | 44.86 | 30.95 |
 
 - With 32 cores a wide step costs about 5.5 s plus 9 ms a row, which would leave a greeting waiting almost six seconds. With 24 it is about 7 s plus 12 ms a row. The [comparison above](#four-rows-against-wide-chunks) started at 512 tokens and missed it.
-- The cause of the fixed cost is not known. The wide kernels unpack a whole 64-row weight tile for however few rows they read, and we first gave that as the reason. Another suspect is the matrix fallback in `src/mpp_accumulator.h`, which shuffles values between SIMD lanes around every product. The two were never measured apart.
+- Most of the fixed cost was the matrix fallback in `src/mpp_accumulator.h`, which shuffles values between SIMD lanes around every product. [Kernels without it](#8x8-blocks-in-the-matrix-kernels) replaced these after the runs below.
 - On the 24-core Mac, chunk 9 took 219.53 s for 512 tokens in a single `quench bench` round with a longer limit. The reply was right. `quench diagnose` stops that chunk earlier on both Macs.
 - That `diagnose` report had no kernel times. Loading took about 9.5 s of the ten seconds each sample had, and samples that ran out were left out without a note. Run by hand on 128 tokens, chunk 4 took 3.96 s of GPU time and chunk 128 took 8.23 s, 3.97 s of it in `affine_staged_q4_glu_dual32`. The ten seconds now start after loading, and a sample without times gives its reason.
 
@@ -158,7 +224,7 @@ M5 Max, macOS 27.3, live server stopped, BF16 KV, all 14 groups forced to matrix
 | Native | 86.0 | | | 84.5 | 84.3, 75.4 |
 
 - From six rows Glimmer verifies on the wide kernels. All replies were identical. The automatic limit of five gave 28.8 and 29.2. On native kernels it stays at 16.
-- Glimmer's prompt took 7.2 to 7.5 s on matrix kernels against 0.25 s on native ones, and four rows were no faster (7.28 s). Not looked into yet.
+- Glimmer's prompt took 7.2 to 7.5 s on matrix kernels against 0.25 s on native ones, and four rows were no faster (7.28 s). The [two causes differ](#8x8-blocks-in-the-matrix-kernels).
 - Qwen4 checks at most eight rows and has short kernels up to there. With DFlash2 on matrix kernels it replied at 74 to 166 tokens/s on the three longer chats, against 185 to 250 with its MTP head. DFlash2 was not timed on native kernels in these runs, so this may not be about the kernels.
 
 Neither limit has run on an M1 yet.

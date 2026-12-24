@@ -14,11 +14,17 @@ static uint16_t tile_bf(float f) {
   return (uint16_t)(bits >> 16);
 }
 
-static int tile_submit(const char *name, const uint32_t *ids, uint32_t count,
-                       uint32_t *params, uint32_t x, uint32_t y, uint32_t width) {
-  int fail = stage_op(name, ids, count, params, x, y, 1, width) || stage_run() < 0;
+static int tile_submit_parts(const char *name, const uint32_t *ids, uint32_t count,
+                             uint32_t *params, uint32_t x, uint32_t y, uint32_t z,
+                             uint32_t width) {
+  int fail = stage_op(name, ids, count, params, x, y, z, width) || stage_run() < 0;
   stage_truncate_ops(0);
   return fail;
+}
+
+static int tile_submit(const char *name, const uint32_t *ids, uint32_t count,
+                       uint32_t *params, uint32_t x, uint32_t y, uint32_t width) {
+  return tile_submit_parts(name, ids, count, params, x, y, 1, width);
 }
 
 static int tile_layout(uint32_t out) {
@@ -43,26 +49,56 @@ static int tile_layout(uint32_t out) {
   return 0;
 }
 
+// At 4 bits the first terms repeat every 16 channels and 128 inputs. The last
+// two tell those strips and spans apart.
 static unsigned tile_code(unsigned c, unsigned k, unsigned bits) {
-  return ((c + 11) * (k + 5) + (k >> 3) + 7 * c) & ((1u << bits) - 1);
+  return ((c + 11) * (k + 5) + (k >> 3) + 7 * c + 4 * (c >> 4) + 5 * (k >> 7)) &
+         ((1u << bits) - 1);
+}
+
+// Expert e's channel c has the codes of tile_code(c + 5 * e). Moving by 64
+// channels would repeat them.
+enum { TILE_K = 512, TILE_N = 64, TILE_EXPERT = 5 };
+static void tile_codes(uint32_t id, unsigned experts, unsigned bits) {
+  uint32_t *codes = stage_data(id);
+  memset(codes, 0, experts * TILE_N * TILE_K * bits / 8);
+  for (unsigned c = 0; c < experts * TILE_N; ++c)
+    for (unsigned k = 0; k < TILE_K; ++k) {
+      unsigned bit = (c * TILE_K + k) * bits;
+      codes[bit / 32] |= tile_code(c % TILE_N + c / TILE_N * TILE_EXPERT, k, bits) << (bit % 32);
+    }
+}
+
+// A weight is scale * (code - zero). A hash of the table index gives other
+// groups, channels and experts another pair. Gates are 20 to 84, where the
+// BF16 sigmoid is 1, and a gate times an up value still fits BF16 exactly.
+static void tile_entry(unsigned index, int gate, int *scale, int *zero) {
+  unsigned hash = index * 2654435769u >> 28;
+  *scale = (gate ? 2 : 1) << (hash & 1);
+  *zero = gate ? -20 / *scale - (int)(hash >> 1 & 1) : 5 + (int)(hash >> 1);
+}
+
+static void tile_tables(uint32_t scales, uint32_t biases, unsigned experts, int gate) {
+  uint16_t *s = stage_data(scales), *b = stage_data(biases);
+  for (unsigned i = 0; i < experts * TILE_N * TILE_K / 64; ++i) {
+    int scale, zero;
+    tile_entry(i, gate, &scale, &zero);
+    s[i] = tile_bf((float)scale);
+    b[i] = tile_bf((float)(-scale * zero));
+  }
+}
+
+static int tile_weight(unsigned expert, unsigned c, unsigned k, unsigned bits, int gate) {
+  int scale, zero;
+  tile_entry(((expert * TILE_N + c) * TILE_K + k) / 64, gate, &scale, &zero);
+  return scale * ((int)tile_code(c + expert * TILE_EXPERT, k, bits) - zero);
 }
 
 static int tile_affine(uint32_t *ids, unsigned bits, int full, unsigned group) {
-  enum { K = 512, N = 64 };
-  uint16_t *x = stage_data(ids[0]), *s = stage_data(ids[2]);
-  uint16_t *bias = stage_data(ids[3]), *out = stage_data(ids[4]);
-  uint32_t *codes = stage_data(ids[1]);
-  memset(codes, 0, K * N * bits / 8);
-  for (unsigned c = 0; c < N; ++c) {
-    for (unsigned k = 0; k < K; ++k) {
-      unsigned bit = (c * K + k) * bits;
-      codes[bit / 32] |= tile_code(c, k, bits) << (bit % 32);
-    }
-    for (unsigned g = 0; g < K / 64; ++g) {
-      s[c * (K / 64) + g] = tile_bf(1);
-      bias[c * (K / 64) + g] = tile_bf(-4);
-    }
-  }
+  enum { K = TILE_K, N = TILE_N };
+  uint16_t *x = stage_data(ids[0]), *out = stage_data(ids[4]);
+  tile_codes(ids[1], 1, bits);
+  tile_tables(ids[2], ids[3], 1, 0);
   const unsigned sizes[] = {5, 9, 4, 33, 1, 2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16,
                             31, 32, 63, 64, 65, 127, 128, 129,
                             255, 256, 257, 511, 512, 513, 1023, 1024, 1025, 2048};
@@ -90,8 +126,8 @@ static int tile_affine(uint32_t *ids, unsigned bits, int full, unsigned group) {
       return -1;
     for (unsigned r = 0; r <= written; ++r)
       for (unsigned c = 0; c < N; ++c) {
-        int code = (int)tile_code(c, (r * 79 + 37) % K, bits);
-        uint16_t want = r == written ? 0xffff : tile_bf(r < rows ? (float)(code - 4) : 0);
+        int weight = tile_weight(0, c, (r * 79 + 37) % K, bits, 0);
+        uint16_t want = r == written ? 0xffff : tile_bf(r < rows ? (float)weight : 0);
         if (out[r * N + c] != want) {
           fprintf(stderr, "%s rows=%u [%u,%u]: expected %04x, got %04x\n",
                   name, rows, r, c, want, out[r * N + c]);
@@ -198,18 +234,117 @@ static int tile_glu(uint32_t *ids, unsigned group) {
   return 0;
 }
 
+// Matrix kernels take another path for each number of 8-row blocks in a run,
+// so give five experts 5 to 64 rows in 16-row tiles. As in expert_row_map,
+// padding names token 0, which can also be a run's last real row. Every token
+// activates another input. Compare only real rows, because a kernel may skip
+// padding.
+static int tile_runs(uint32_t *ids, unsigned group) {
+  enum { K = TILE_K, N = TILE_N, RUNS = 5, ROWS = 176 };
+  static const unsigned sizes[RUNS] = {5, 12, 20, 33, 64};
+  unsigned bits = group == QD_WIDE8 ? 8 : 4;
+  int dual = group == QD_DUAL, glu = dual || group == QD_GLU;
+  uint16_t *x = stage_data(ids[0]), *out = stage_data(ids[4]);
+  uint32_t *owner = stage_data(ids[5]), *runs = stage_data(ids[6]);
+  uint32_t *source = stage_data(ids[7]);
+  tile_codes(ids[1], RUNS, bits);
+  tile_tables(ids[2], ids[3], RUNS, glu);
+  tile_tables(ids[8], ids[9], RUNS, 0);
+  memset(x, 0, ROWS * K * 2);
+  memset(source, 0, ROWS * 4);
+  memset(out, 0xff, (ROWS + 1) * N * 2);
+  unsigned tile = 0, tokens = 1;
+  runs[0] = RUNS;
+  for (unsigned i = 0; i < RUNS; ++i) {
+    unsigned tiles = (sizes[i] + 15) / 16;
+    runs[1 + i] = tile | tiles << 24;
+    for (unsigned r = 0; r < sizes[i]; ++r) {
+      unsigned row = tile * 16 + r, token = r + 1 < sizes[i] ? tokens++ : 0;
+      source[row] = token;
+      // Only the dual kernel gathers its rows.
+      x[(dual ? token : row) * K + (token * 79 + 37) % K] = tile_bf(1);
+    }
+    for (unsigned j = 0; j < tiles; ++j)
+      owner[tile++] = RUNS - 1 - i;
+  }
+  uint32_t p[8] = {K, N, ROWS, 64, 2, 1};
+  uint32_t args[] = {ids[0], ids[1], ids[2], ids[3], ids[4], ids[5],
+                     ids[6], ids[1], ids[8], ids[9], ids[7]};
+  const char *name = glu ? qd_group_names[group] :
+                     bits == 4 ? "affine_staged_q4" : "affine_staged_q8";
+  if (tile_submit(name, args, dual ? 11 : glu ? 10 : 7, p, dual ? 2 : 1, RUNS, 128))
+    return -1;
+  for (unsigned i = 0; i < RUNS; ++i) {
+    unsigned first = (runs[1 + i] & 0xffffffu) * 16, expert = RUNS - 1 - i;
+    for (unsigned r = 0; r < sizes[i]; ++r)
+      for (unsigned c = 0; c < N; ++c) {
+        unsigned k = (source[first + r] * 79 + 37) % K;
+        int gate = glu ? tile_weight(expert, c, k, bits, 1) : 1;
+        uint16_t want = tile_bf((float)(gate * tile_weight(expert, c, k, bits, 0)));
+        uint16_t got = out[(first + r) * N + c];
+        if (got != want) {
+          fprintf(stderr, "%s run of %u [%u,%u]: expected %04x, got %04x\n",
+                  name, sizes[i], r, c, want, got);
+          return -1;
+        }
+      }
+  }
+  for (unsigned c = 0; c < N; ++c)
+    if (out[ROWS * N + c] != 0xffff)
+      return -1;
+  return 0;
+}
+
+// Two and four K partitions write FP32 partial sums. Each row's one active
+// input belongs to one partition, and the others are zero.
+static int tile_parts(uint32_t *ids, unsigned bits, unsigned rows) {
+  enum { K = TILE_K, N = TILE_N };
+  uint16_t *x = stage_data(ids[0]);
+  float *out = stage_data(ids[4]);
+  const char *name = bits == 4 ? "affine_staged_q4" : "affine_staged_q8";
+  tile_codes(ids[1], 1, bits);
+  tile_tables(ids[2], ids[3], 1, 0);
+  memset(x, 0, rows * K * 2);
+  for (unsigned r = 0; r < rows; ++r)
+    x[r * K + (r * 79 + 37) % K] = tile_bf(1);
+  for (unsigned parts = 2; parts <= 4; parts *= 2) {
+    uint32_t p[8] = {K, N, rows, 64, 0, parts};
+    memset(out, 0xff, parts * rows * N * sizeof(float));
+    if (tile_submit_parts(name, ids, 7, p, 1, (rows + 63) / 64, parts, 128))
+      return -1;
+    for (unsigned i = 0; i < parts * rows * N; ++i) {
+      unsigned part = i / (rows * N), r = i / N % rows, k = (r * 79 + 37) % K;
+      float want = k / (K / parts) == part ? (float)tile_weight(0, i % N, k, bits, 0) : 0;
+      if (out[i] != want) {
+        fprintf(stderr, "%s part %u of %u [%u,%u]: expected %g, got %g\n", name,
+                part, parts, r, i % N, (double)want, (double)out[i]);
+        return -1;
+      }
+    }
+  }
+  return 0;
+}
+
+// The full sweep adds shapes that only have to be right. The short fixture
+// always comes last, so its timing has the same meaning in every report.
 static int tile_fixture(uint32_t *ids, unsigned group, int full) {
   if (group == QD_DENSE || group == QD_SPLIT)
     return tile_dense(ids, group);
   if (group == QD_GLU || group == QD_DUAL)
-    return tile_glu(ids, group);
+    return (full && tile_runs(ids, group)) || tile_glu(ids, group);
   if (group == QD_LAYOUT)
     return tile_layout(ids[0]);
   if (group == QD_ATTN)
     return tile_attention(ids, 5, 0) || (full && (tile_attention(ids, 6, 65) ||
            tile_attention(ids, 7, 33) || tile_attention(ids, 8, 119)));
-  return tile_affine(ids, group == QD_SHORT4 || group == QD_STAGED4 ||
-                     group == QD_TINY4 || group == QD_WIDE4 ? 4 : 8, full, group);
+  unsigned bits = group == QD_SHORT4 || group == QD_STAGED4 ||
+                  group == QD_TINY4 || group == QD_WIDE4 ? 4 : 8;
+  int wide = group == QD_WIDE4 || group == QD_WIDE8;
+  if (full && ((wide && tile_runs(ids, group)) ||
+               ((wide || group == QD_STAGED4 || group == QD_STAGED8) &&
+                tile_parts(ids, bits, wide ? 96 : 32))))
+    return -1;
+  return tile_affine(ids, bits, full, group);
 }
 
 // Measure only the final GPU dispatch of each short fixture, after warmup.
@@ -224,8 +359,8 @@ static double tile_median(double *t) {
 // Native timing never affects routing. Only diagnostics need its medians.
 enum { QD_TILE_RECHECK = 2 };
 static unsigned tile_qualify(int full, double *seconds) {
-  uint32_t ids[8];
-  for (int i = 0; i < 8; ++i) {
+  uint32_t ids[10];
+  for (int i = 0; i < 10; ++i) {
     int slot = stage_buffer((full && (i == 0 || i == 4) ? 2049 : 160) * 512 * sizeof(uint16_t));
     if (slot < 0)
       return 0;

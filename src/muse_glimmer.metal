@@ -17,6 +17,9 @@
 #include "mpp_accumulator.h"
 using namespace metal;
 using namespace mpp::tensor_ops;
+#ifdef QD_MMA_TILES
+#include "matrix_blocks.h"
+#endif
 
 #define MG_P constant uint *p [[buffer(15)]]
 #define MG_GROUP uint3 g [[threadgroup_position_in_grid]]
@@ -218,6 +221,87 @@ kernel void mg15_q4_matvec(device const B *x, device const uint *codes,
   }
 }
 
+#ifdef QD_MMA_TILES
+// ---- Fractional-Q4 projections in 8x8 blocks, for GPUs without matrix units
+struct FractionalQ4 {
+  device const uint *codes;
+  device const half *scales;
+  device const half *offsets;
+  // (code + offset) * scale. FP32 holds the product of two halves exactly.
+  Slice<4> slice(uint index, uint) const {
+    device const uint *word = codes + (index >> 3);
+    float scale = float(scales[index >> 8]);
+    return {{word[0], word[1]}, scale, float(offsets[index >> 8]) * scale};
+  }
+};
+
+// Output channels col to col + 15. N may end among them. A shortlist names the
+// first weight row of every four channels.
+template <uint BLOCKS>
+inline void mg_linear_blocks(device const B *x, FractionalQ4 w, device B *out,
+                             device const uint *shortlist, constant uint *p,
+                             uint row, uint col, uint lane) {
+  uint k = p[0], n = p[1], m = p[2];
+  uint2 at = block_coord(lane), to = col + at.y + uint2(0u, 8u);
+  uint2 from = min(to, n - 1u);
+  if (shortlist)
+    from = uint2(shortlist[from.x >> 2], shortlist[from.y >> 2]) + (from & 3u);
+  simdgroup_float8x8 sums[2][BLOCKS];
+  accumulate_blocks(x, FirstRows{m}, row, w, from.x, w, from.y, k, 256u, 0u, k,
+                    at, sums[0], sums[1]);
+#pragma clang loop unroll(full)
+  for (uint r = 0; r < BLOCKS; ++r)
+#pragma clang loop unroll(full)
+    for (uint e = 0; e < 2u; ++e) {
+      uint y = row + r * 8u + at.x + e;
+#pragma clang loop unroll(full)
+      for (uint c = 0; c < 2u; ++c)
+        if (y < m && to[c] < n)
+          out[y * n + to[c]] = B(sums[c][r].thread_elements()[e]);
+    }
+}
+
+// Channels col to col + 7 of silu(gate) * up, rounded as in mg15_swiglu.
+template <uint BLOCKS>
+inline void mg_swiglu_blocks(device const B *x, FractionalQ4 w, FractionalQ4 up,
+                             device B *out, constant uint *p, uint row, uint col,
+                             uint lane) {
+  uint k = p[0], n = p[1], m = p[2];
+  uint2 at = block_coord(lane);
+  uint c = col + at.y;
+  simdgroup_float8x8 gates[BLOCKS], ups[BLOCKS];
+  accumulate_blocks(x, FirstRows{m}, row, w, c, up, c, k, 256u, 0u, k, at, gates, ups);
+#pragma clang loop unroll(full)
+  for (uint r = 0; r < BLOCKS; ++r)
+#pragma clang loop unroll(full)
+    for (uint e = 0; e < 2u; ++e) {
+      uint y = row + r * 8u + at.x + e;
+      if (y >= m)
+        continue;
+      float gate = float(B(gates[r].thread_elements()[e]));
+      float silu = float(B(gate * mg_sigmoid(gate)));
+      out[y * n + c] = B(silu * float(B(ups[r].thread_elements()[e])));
+    }
+}
+
+// One SIMD group's share of a tile: up to `rows` rows by `cols` channels.
+template <bool SWIGLU>
+inline void mg_project(device const B *x, FractionalQ4 w, FractionalQ4 up,
+                       device B *out, device const uint *shortlist,
+                       constant uint *p, uint row, uint rows, uint col, uint cols,
+                       uint lane) {
+  for (uint c = col; c < col + cols; c += SWIGLU ? 8u : 16u) {
+#define PASS(N)                                                                \
+  if constexpr (SWIGLU)                                                        \
+    mg_swiglu_blocks<N>(x, w, up, out, p, row + done * 8u, c, lane);           \
+  else                                                                         \
+    mg_linear_blocks<N>(x, w, out, shortlist, p, row + done * 8u, c, lane)
+    BLOCK_PASSES((min(rows, p[2] - row) + 7u) / 8u, PASS)
+#undef PASS
+  }
+}
+#endif
+
 // ---- Fractional-Q4 staged 64x64 MPP prefill GEMM (M >= 16) ----------------
 // Same double-buffered 64x64x64 tiling as src/staged.metal. Uses 4-byte uint
 // loads so shard-3 tensors at offset % 16 == 8 are always aligned.
@@ -258,6 +342,11 @@ inline void mg_staged(device const B *x, device const uint *codes,
                       device const half *up_scales, device const half *up_offsets,
                       constant uint *p, uint3 g, uint sg, uint lane,
                       threadgroup B *weights) {
+#ifdef QD_MMA_TILES
+  uint cols = SWIGLU ? 8u : 16u;
+  mg_project<SWIGLU>(x, {codes, scales, offsets}, {up_codes, up_scales, up_offsets},
+                     out, nullptr, p, g.y * 64u, 64u, (g.x * 4u + sg) * cols, cols, lane);
+#else
   uint K = p[0], N = p[1], M = p[2];
   uint col = g.x * (SWIGLU ? 32u : 64u), row = g.y * 64u;
   uint limit = min(64u, M - row);
@@ -398,6 +487,7 @@ inline void mg_staged(device const B *x, device const uint *codes,
         out[base + c] = value;
       }
     }
+#endif
 }
 
 // p: K, N, M. Grid (N/64, ceil(M/64), 1), width 128.
@@ -431,6 +521,12 @@ inline void mg_direct(device const B *x, device const ushort *codes,
                       device B *out, device const ushort *up_codes,
                       device const half *up_scales, device const half *up_offsets,
                       constant uint *p, uint3 g, uint sg, uint lane, uint groups) {
+#ifdef QD_MMA_TILES
+  uint rows = DRAFT ? 16u : 32u, cols = FUSED ? 16u : 32u;
+  mg_project<FUSED>(x, {(device const uint *)codes, scales, offsets},
+                    {(device const uint *)up_codes, up_scales, up_offsets}, out, nullptr,
+                    p, g.y * rows, rows, (g.x * groups + sg) * cols, cols, lane);
+#else
   constexpr uint tiles = DRAFT ? 1u : 2u, step = DRAFT ? 128u : 32u;
   uint k = p[0], n = p[1], m = p[2];
   uint col = (g.x * groups + sg) * (FUSED ? 16u : 32u);
@@ -507,6 +603,7 @@ inline void mg_direct(device const B *x, device const ushort *codes,
         }
         *(device B4 *)(out + y * n + col + at.x + 16u * v) = result;
       }
+#endif
 }
 
 kernel void mg15_draft_q4(device const B *x, device const ushort *codes,
@@ -1208,14 +1305,19 @@ kernel void mg15_draft_parts(device const B *q, device const B *k,
 
 // Wider batches use the matrix units. One SIMD group computes 16 rows by 32
 // output channels, and 6 rows cost about as much as 16. Weights expand to
-// half, which keeps three more bits than the BF16 used for prefill, so the
-// scores stay close to the single-row kernel without matching every bit.
+// half, or stay FP32 in the matrix library. Both keep at least three more bits
+// than the BF16 used for prefill, so the scores stay close to the single-row
+// kernel without matching every bit.
 // Rows past M repeat the last one and are not stored. N may end mid-tile.
 template <bool SHORT>
 inline void mgdf_tile(device const B *x, device const ushort *codes,
                       device const half *scales, device const half *offsets,
                       device B *out, device const uint *channels,
                       constant uint *p, uint g, uint lane) {
+#ifdef QD_MMA_TILES
+  FractionalQ4 w = {(device const uint *)codes, scales, offsets};
+  mg_project<false>(x, w, w, out, SHORT ? channels : nullptr, p, 0u, 16u, g * 32u, 32u, lane);
+#else
   constexpr auto spec =
       matmul2d_descriptor(16, 32, 16, false, true, true,
                           matmul2d_descriptor::mode::multiply_accumulate);
@@ -1282,6 +1384,7 @@ inline void mgdf_tile(device const B *x, device const ushort *codes,
       *(device B4 *)(out + y * n + c) = result;
     }
   }
+#endif
 }
 
 // p: K, N, M. Grid (ceil(N / 32), 1, 1), width 32.
