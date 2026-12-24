@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 static void flip_last_byte_of_smallest(const char *dir) {
@@ -182,6 +183,59 @@ static void test_store_lifecycle(void) {
   rm_tree(dir);
 }
 
+// Set the modification time of the stored entry of about `size` bytes.
+static void set_mtime(const char *dir, off_t size, time_t sec, long nsec) {
+  DIR *d = opendir(dir);
+  assert(d);
+  struct dirent *ent;
+  int found = 0;
+  while ((ent = readdir(d)) != NULL) {
+    char path[512];
+    snprintf(path, sizeof path, "%s/%s", dir, ent->d_name);
+    struct stat st;
+    if (stat(path, &st) || !S_ISREG(st.st_mode) || st.st_size / 1000 != size / 1000)
+      continue;
+    struct timespec t[2] = {{.tv_sec = sec, .tv_nsec = nsec}, {.tv_sec = sec, .tv_nsec = nsec}};
+    assert(!utimensat(AT_FDCWD, path, t, 0));
+    ++found;
+  }
+  closedir(d);
+  assert(found == 1);
+}
+
+// Eviction order survives a restart: a hit or a repeated put counts as use,
+// and entries written within one second keep their order.
+static void test_recency_after_restart(void) {
+  static char p[2000], out[2000];
+  uint8_t ns[32];
+  qp_namespace_hash("qwen4", "digest-a", "bf16", 1, ns);
+  const uint32_t a[] = {1}, b[] = {2}, c[] = {3};
+  for (int use = 0; use < 4; ++use) {
+    char dir[] = "/tmp/quench_park_store_XXXXXX", err[256] = "";
+    assert(mkdtemp(dir));
+    size_t n;
+    qp_store *s = qp_store_open(dir, 4500, err, sizeof err);
+    assert(s);
+    assert(qp_store_put(s, ns, a, 1, p, 1000, err, sizeof err) == 1);
+    assert(qp_store_put(s, ns, b, 1, p, 2000, err, sizeof err) == 1);
+    // a is the older one, except in the last round.
+    set_mtime(dir, 1000, 1000000000, use == 3 ? 900 : 100);
+    set_mtime(dir, 2000, 1000000000, 500);
+    if (use == 0)
+      assert(qp_store_get(s, ns, a, 1, out, sizeof out, &n) == 1);
+    else if (use == 1)
+      assert(qp_store_put(s, ns, a, 1, p, 1000, err, sizeof err) == 1);
+    qp_store_close(s);
+    assert((s = qp_store_open(dir, 4500, err, sizeof err)));
+    assert(qp_store_put(s, ns, c, 1, p, 2000, err, sizeof err) == 1);
+    int kept = use != 2;
+    assert(qp_store_get(s, ns, a, 1, out, sizeof out, &n) == kept);
+    assert(qp_store_get(s, ns, b, 1, out, sizeof out, &n) == !kept);
+    qp_store_close(s);
+    rm_tree(dir);
+  }
+}
+
 static void test_private_and_namespace(void) {
   char root[256], mdir[256], lib[256], err[256];
   snprintf(root, sizeof root, "/tmp/quench_ppriv_%ld", (long)getpid());
@@ -232,6 +286,7 @@ static void test_private_and_namespace(void) {
 int main(void) {
   test_sha256();
   test_store_lifecycle();
+  test_recency_after_restart();
   test_private_and_namespace();
   puts("park_store_test: ok");
   return 0;

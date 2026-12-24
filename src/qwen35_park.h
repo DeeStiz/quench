@@ -90,6 +90,9 @@ void q35_park_save_prompt(q35_park_store *st, q35_stage_data_fn data_fn,
 void q35_park_save_turn(q35_park_store *st, q35_stage_data_fn data_fn, uint32_t pos);
 // Record a decoded input after it is queued for the forward step.
 void q35_park_push_live(q35_park_store *st, uint32_t id);
+// Start tracking a resumed turn: ids[0..count) are its prompt and reply so far,
+// the last of them queued for the next step. Its marks went with the pause.
+void q35_park_adopt(q35_park_store *st, const uint32_t *ids, uint32_t count);
 // Memory pressure (park_shed.h): drop least recent parked conversations,
 // never the live one. Returns how many; *freed gets the host bytes released.
 uint32_t q35_park_shed(q35_park_store *st, int level, uint64_t *freed);

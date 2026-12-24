@@ -4,6 +4,10 @@ Changes in each release, newest first. The archives and their checksums are on t
 
 ## Unreleased
 
+- **Paused replies on Qwen4.** With `--preempt`, a reply that resumed could damage another client's conversation kept by `--park-gib`, which then continued from wrong memory. It no longer does.
+- **The turn after a paused reply starts sooner.** The next message used to read the whole conversation again. It now continues from memory, except on NemoChonk ([details](docs/server.md#pausing-a-running-generation)).
+- **The prompt cache on disk keeps what you use.** After a restart, `--park-dir` deleted prompts by the date they were saved. It now goes by when they were last used.
+- **Failed Qwen4 prompts.** Closing the model after a failed prompt step could crash while a table was still being read from disk.
 - `quench serve` prefers the Qwen4 draft model that [measured fastest](docs/experiments.md#december-21-2026-qwen4-dflash2-draft-models) over a newer one.
 - `quench check` finds models and drafts by name as `serve` does, and says how to download a missing one. It suggests `--kv-cache nvfp4` only when that makes a context fit.
 - `quench check` reports what is known about [M1 Macs](docs/hardware.md): wrong output in 0.3.0, a partial match in 0.3.1, slow prompts and no result yet for 0.3.2.

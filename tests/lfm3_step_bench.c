@@ -20,16 +20,16 @@ static int step(lfm3_engine *e, int rows, uint32_t at) {
   uint32_t ids[LFM3_VERIFY_ROWS], out[LFM3_VERIFY_ROWS];
   for (uint32_t i = 0; i < LFM3_VERIFY_ROWS; ++i)
     ids[i] = 1000 + 37 * i;
-  e->pos = at;
+  e->run.pos = at;
   if (!rows)
     return propose(e, ids[0], LFM3_DRAFT_SLOTS, out) < 0;
   if (rows < 0) {
-    pipeline p = {0};
-    int st = run_row(e, ids[0], 0, &p);
-    pipe_discard(&p);
+    qd_rows_pipeline p = {0};
+    int st = qd_rows_step(&e->run, ids[0], 0, &p);
+    qd_rows_discard(&p);
     return st;
   }
-  return run_rows(e, ids, (uint32_t)rows, LFM3_VERIFY);
+  return qd_rows_run(&e->run, ids, (uint32_t)rows, QD_ROWS_VERIFY);
 }
 
 typedef struct {
@@ -110,22 +110,22 @@ int main(int argc, char **argv) {
   int fit = calibrating || (argc > 5 && !strcmp(argv[5], "decode"));
   qd_engine_options o = {.capacity = fit ? 8192 : at + 64, .chunk = 2048, .prewarm = 1, .overlap = 1,
                          .batch_verify = 1, .dflash_max_rows = argc > 6 ? (uint32_t)atoi(argv[6]) : 0, .dflash_dir = strcmp(argv[2], "-") ? argv[2] : NULL};
-  double opened = now();
+  double opened = qd_rows_now();
   qd_adapter *engine = lfm3_open(argv[1], argv[3], &o, error, sizeof error);
   if (!engine) {
     fprintf(stderr, "%s\n", error);
     return 1;
   }
   lfm3_engine *e = (lfm3_engine *)engine;
-  fprintf(stderr, "opened in %.2f s\n", now() - opened);
+  fprintf(stderr, "opened in %.2f s\n", qd_rows_now() - opened);
   int st = fit ? calibrate(engine) : 0;
   for (int rows = fit ? LFM3_VERIFY_ROWS + 1 : -1; !st && rows <= LFM3_VERIFY_ROWS; ++rows) {
     double wall[RUNS], gpu[RUNS];
     for (int i = -3; !st && i < RUNS; ++i) {
-      double t = now(), g = e->gpu_seconds;
+      double t = qd_rows_now(), g = e->run.gpu_seconds;
       st = step(e, rows, at);
       if (i >= 0)
-        wall[i] = now() - t, gpu[i] = e->gpu_seconds - g;
+        wall[i] = qd_rows_now() - t, gpu[i] = e->run.gpu_seconds - g;
     }
     qsort(wall, RUNS, sizeof *wall, by_value);
     qsort(gpu, RUNS, sizeof *gpu, by_value);

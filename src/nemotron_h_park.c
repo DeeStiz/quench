@@ -198,8 +198,18 @@ void nh_park_save_prompt(nh_park_store *st, nh_stage_data_fn data_fn,
 }
 
 void nh_park_push_live(nh_park_store *st, uint32_t id) {
-  if (st->live.ids && st->live.length < st->capacity)
+  if (st->live.ids && st->live.length && st->live.length < st->capacity)
     st->live.ids[st->live.length++] = id;
+}
+
+void nh_park_adopt(nh_park_store *st, const uint32_t *ids, uint32_t count) {
+  nh_history *h = &st->live;
+  nh_park_clear_live(st);
+  if (count > st->capacity ||
+      (!h->ids && !(h->ids = malloc((size_t)st->capacity * sizeof *ids))))
+    return; // not reusable, which costs the next turn a prefill
+  memcpy(h->ids, ids, (size_t)count * sizeof *ids);
+  h->length = count;
 }
 
 // parked[] is oldest first. Remove from the highest index down so the

@@ -613,6 +613,32 @@ static int save_q4_turn(qd_engine *e, const qd_engine_request *q,
   return 1;
 }
 
+// Record what the device holds after a finished reply of n IDs: the prompt and
+// every ID but the last. greedy_prompt: the prompt length when a greedy retry
+// of the request can reuse its snapshot, else 0.
+static void record_live(qd_engine *e, const uint32_t *ids, uint32_t count,
+                        const uint32_t *out, uint32_t n, uint32_t greedy_prompt,
+                        uint32_t tokens) {
+  qwen4_park_state *pk = &e->park;
+  qd_decoder *d = e->decoder;
+  uint32_t position, bank, older, last, depth = e->options.depth;
+  qd_decoder_state(d, &position, &bank, &older, &last);
+  pk->live_len = 0;
+  pk->live_ok = 0;
+  if (!n || position != count + n - 1 ||
+      (depth && qd_decoder_head_offset(d) + 1 != position))
+    return;
+  memcpy(pk->live, ids, (size_t)count * sizeof *ids);
+  memcpy(pk->live + count, out, (size_t)(n - 1) * sizeof *out);
+  pk->live_len = position;
+  pk->greedy_prompt = greedy_prompt;
+  pk->greedy_budget = tokens;
+  pk->live_bank = bank;
+  if (depth)
+    memcpy(pk->live_carry, qd_decoder_last_hidden(d), sizeof pk->live_carry);
+  pk->live_ok = 1;
+}
+
 static int qwen4_stream(qd_adapter *a, const qd_engine_request *q,
                         qd_engine_result *r) {
   qd_engine *e = (qd_engine *)a;
@@ -640,10 +666,10 @@ static int qwen4_stream(qd_adapter *a, const qd_engine_request *q,
         ts->carry_bytes != need_carry)
       return fail(e->error, sizeof e->error, "Qwen4 turn state size mismatch");
     qd_decoder_vision(d, NULL);
-    forget(e);
     e->failed = 1;
     e->used = 1;
-    if (q4_park_turn_transfer(pk, ts->pos, ts->bank, ts->device_state, 0))
+    if (q4_park_turn_restore(pk, ts->pos, ts->prompt_count + ts->max_tokens - 1u,
+                             ts->bank, ts->device_state))
       return fail(e->error, sizeof e->error, "cannot restore Qwen4 turn state");
     if (qd_decoder_start(d, ts->pos, ts->bank, ts->extra_history[0],
                          ts->extra_history[1]) ||
@@ -715,8 +741,12 @@ static int qwen4_stream(qd_adapter *a, const qd_engine_request *q,
       forget(e);
       return fail(e->error, sizeof e->error, "cannot save Qwen4 turn state");
     }
-    pk->live_len = 0;
-    pk->live_ok = 0;
+    if (paused) {
+      pk->live_len = 0;
+      pk->live_ok = 0;
+    } else { // the prompt's snapshot did not survive the pause
+      record_live(e, ts->ids, ts->prompt_count, out, n, 0, ts->max_tokens);
+    }
     free(out);
     r->parked_bytes = q4_parked_total(pk, NULL, NULL, &r->parked);
     e->failed = 0;
@@ -1070,22 +1100,7 @@ select:
     pk->live_len = 0;
     pk->live_ok = 0;
   } else {
-    uint32_t position, bank, older, last;
-    qd_decoder_state(d, &position, &bank, &older, &last);
-    if (n && position == count + n - 1 &&
-        (!o->depth || qd_decoder_head_offset(d) + 1 == position)) {
-      memcpy(pk->live, ids, (size_t)count * sizeof *ids);
-      memcpy(pk->live + count, out, (size_t)(n - 1) * sizeof *out);
-      pk->live_len = position;
-      pk->greedy_prompt = sampling || q->constraint ? 0 : count;
-      pk->greedy_budget = tokens;
-      pk->live_bank = bank;
-      if (o->depth)
-        memcpy(pk->live_carry, qd_decoder_last_hidden(d), sizeof pk->live_carry);
-      pk->live_ok = 1;
-    } else {
-      pk->live_len = 0;
-    }
+    record_live(e, ids, count, out, n, sampling || q->constraint ? 0 : count, tokens);
   }
   if (q->vision) {
     forget(e);

@@ -346,6 +346,24 @@ static int ensure_dir(const char *dir, char *err, size_t err_size) {
   return 0;
 }
 
+// Recency is kept in the files' modification times, so it survives a restart.
+static uint64_t mtime_tick(const struct stat *st) {
+#ifdef __APPLE__
+  struct timespec t = st->st_mtimespec;
+#else
+  struct timespec t = st->st_mtim;
+#endif
+  return t.tv_sec < 0 ? 0 : (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
+}
+
+// Best effort: a time that cannot be set only makes the entry look older.
+static void mark_used(qp_store *s, qp_entry *e) {
+  char path[4200];
+  e->tick = ++s->tick;
+  if (!entry_path(s, e->key, path, sizeof path))
+    (void)utimensat(AT_FDCWD, path, NULL, 0);
+}
+
 static void load_existing(qp_store *s) {
   DIR *d = opendir(s->dir);
   if (!d)
@@ -422,7 +440,7 @@ static void load_existing(qp_store *s) {
     e.id_count = id_count;
     e.file_bytes = expect;
     e.payload_len = payload_len;
-    e.tick = (uint64_t)st.st_mtime;
+    e.tick = mtime_tick(&st);
     if (e.tick > s->tick)
       s->tick = e.tick;
     if (push_entry(s, &e))
@@ -502,7 +520,7 @@ int qp_store_put(qp_store *s, const uint8_t ns_hash[32], const uint32_t *ids,
 
   int existing = find_entry(s, key);
   if (existing >= 0) {
-    s->entries[existing].tick = ++s->tick;
+    mark_used(s, &s->entries[existing]);
     return 1;
   }
 
@@ -647,7 +665,7 @@ int qp_store_get(qp_store *s, const uint8_t ns_hash[32], const uint32_t *ids,
     s->misses++;
     return 0;
   }
-  e->tick = ++s->tick;
+  mark_used(s, e);
   s->hits++;
   return 1;
 }
