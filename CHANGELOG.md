@@ -4,6 +4,7 @@ Changes in each release, newest first. The archives and their checksums are on t
 
 ## 0.3.6
 
+- **Record chats and run them again.** `quench serve MODEL --record DIR` saves each chat to a private local file, off by default. `quench replay FILE` sends them again and reports the first token that differs in each reply. Recordings hold full prompts and replies, unencrypted. See [the guide](docs/commands.md#replay-recorded-chats).
 - **Faster Gemma 4 and GLM prompts on Macs without the M5's matrix units.** Their prompt attention now multiplies 8×8 blocks directly, as Qwen4 and Muse Glimmer do since 0.3.5. On an M5 made to use an M1's kernels, an 8,192-token Gemma 4 12B prompt went from 26.7 to 17.0 s, a 3,000-token one on Gemma 4 E2B from 1.68 to 0.95 s and one on GLM-4.7-Flash from 6.4 to 3.1 s. No M1 to M4 has timed it yet. Nothing changes on an M5's own kernels.
 - **Faster optional Qwen3.5 prompts on those Macs.** `QUENCH_QWEN35_PREFILL=matrix` uses the same kernels. A 2,048-token prompt on Qwen3.5 4B took 1.33 s in that test, down from 1.60 s, and 1.99 s with the default kernels. The default stays until an M1 to M4 has timed both.
 - **Clearer help for `--mtp`.** `quench-generate --mtp 2` checks drafts one at a time, which is slower than no drafts. The help and the guide now say to leave it out for the fastest setting.

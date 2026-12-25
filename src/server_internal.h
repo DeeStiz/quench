@@ -74,6 +74,7 @@ typedef struct {
   const char *metallib, *key, *image_lane_lib, *voice_lane_lib, *media_bin;
   sa_rules access; // the listening address and the web pages allowed
   const char *tts_voice; // default reference clip for Qwen3-TTS (--tts-voice)
+  const char *record_dir;
   model_slot models[ENGINE_SLOTS];
   cache_settings discovery_cache;
   media_slot image_models[MAX_IMAGE_MODELS];
@@ -140,6 +141,7 @@ typedef struct {
   qt_tokenizer *tokenizer, *cached[ENGINE_SLOTS];
   struct qg_vocab *vocab; // the tokenizer's, once a reply had to be constrained
   int report_setup;
+  struct sr_recorder *recorder; // --record, or NULL
   qv_cache *images;
   qi_lane_api image_api;
   qi_engine *image_engines[MAX_IMAGE_MODELS];

@@ -26,7 +26,7 @@ SPEECH = "a small speech model that ONNX Runtime opens itself"
 ALLOWED = {
     "ace_decoder.c": {"pread": (2, HEADER)},
     "ace_dit.c": {"pread": (2, HEADER)},
-    "bench.c": {"fread": (1, BENCH), "pread": (1, BENCH)},
+    "bench.c": {"fread": (1, BENCH)},
     "chat_template.c": {"fread": (1, SMALL)},
     "cli.c": {"fread": (1, SMALL)},
     "decision_config.c": {"mmap": (1, IN_PLACE)},
@@ -45,6 +45,7 @@ ALLOWED = {
     "ltx_audio.c": {"mlx_load_safetensors": (1, DROPPED)},
     "ltx_cache.c": {"fread": (1, SMALL)},
     "ltx_upscale.c": {"mlx_load_safetensors": (1, DROPPED)},
+    "model_mark.c": {"pread": (1, "reads 1 MB of each file, spread across it")},
     "model_plan.c": {"pread": (2, HEADER)},
     "music_main.c": {"fread": (1, SMALL)},
     "nemochonk_embedding.c": {"mmap": (1, ROWS)},
