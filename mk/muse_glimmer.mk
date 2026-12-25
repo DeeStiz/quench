@@ -77,6 +77,11 @@ muse-glimmer-wide-test: build/stream_wide_cli build/stages.metallib
 	$(AFFINE_PYTHON) tests/muse_glimmer_oracle.py wide "$(MUSE_GLIMMER_MODEL)" "$(MUSE_GLIMMER_SAVED)-mlx.npz" build/glimmer-wide.npz build "$(MUSE_GLIMMER_DRAFT)"
 	$(AFFINE_PYTHON) tests/muse_glimmer_oracle.py judge build/glimmer-wide-fp32.npz build/glimmer-wide.npz
 
+# Step costs by row count and kernel, for the block times in src/muse_glimmer_draft.c.
+build/muse_glimmer_step_bench: $$(filter-out $(OBJ)/src/muse_glimmer.o,$$(ENGINE_OBJECTS)) \
+    $(OBJ)/tests/muse_glimmer_step_bench.o
+	$(CC) $(LDFLAGS) -fobjc-arc $^ $(APPLE_LIBS) $(JSON_LIBS) -o $@
+
 .PHONY: muse-glimmer-compare-test
 muse-glimmer-compare-test:
 	$(PYTHON) tests/glimmer_compare_test.py

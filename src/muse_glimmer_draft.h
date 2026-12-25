@@ -48,9 +48,17 @@ uint32_t mgdf_channels(const uint32_t *token, uint32_t count, uint32_t *out);
 int mgdf_covered(const uint32_t *groups, uint32_t count, uint32_t token,
                  uint64_t *misses);
 
+// Milliseconds to propose and verify a block of each width in a short
+// conversation, and what 1,024 more positions add per row from MGDF_TILE rows.
+typedef struct {
+  double ms[MGDF_MAX_VERIFY + 1u], context;
+} mgdf_costs;
+extern const mgdf_costs mgdf_m5_max;
+
 // Decide how much of a deterministic proposal to verify. The target has
 // not drawn any tokens for these slots. Index zero is the first proposal.
-uint32_t mgdf_verify_rows(const float *confidence, uint32_t limit, uint32_t position);
+uint32_t mgdf_verify_rows(const mgdf_costs *costs, const float *confidence, uint32_t limit,
+                          uint32_t position);
 
 typedef uint32_t (*mgdf_resolver)(void *context, const char *key);
 int mgdf_config(const json_t *root, char *error, size_t size);

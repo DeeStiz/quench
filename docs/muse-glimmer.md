@@ -97,7 +97,11 @@ Set `--dflash-max-rows 5` when a run must match plain decoding. The
 uses the estimated probability of reaching each row and the measured
 cost of wider batches. It shortens uncertain proposals, respects the
 remaining output and chunk limits and splits before an attention
-partition changes. A single row falls back to plain decoding.
+partition changes. A single row falls back to plain decoding. On fallback
+kernels the engine [times a few widths](experiments.md#draft-widths-for-muse-glimmer-on-matrix-kernels)
+each time it opens the model and uses those costs. They vary a little from one
+start to the next, so there a greedy reply can differ after a restart.
+`--dflash-max-rows 5` avoids that too.
 
 **Copied drafts and wide bulk verification.** The server enables copied drafts
 (`copy_gram = 8`) by default, both with and without the DFlash-2 assistant.

@@ -507,8 +507,12 @@ int stage_tile_identity(const char *path, char *key, size_t size) {
   }
 }
 
+static unsigned routes;
+unsigned stage_routes(void) { return routes; }
+
 static int open_routes(const char *path, const char *other, const char *mma,
                        unsigned mask, int full) {
+  routes = mask;
   unsigned simd = mask & QD_ALL_TILES, matrix = mask >> QD_GROUPS;
   // When no group uses native, don't require a loadable native library.
   if ((simd | matrix) == QD_ALL_TILES) {

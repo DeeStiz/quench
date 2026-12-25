@@ -57,14 +57,16 @@ int mgdf_covered(const uint32_t *groups, uint32_t count, uint32_t token,
   return __builtin_popcountll(*misses) < 8;
 }
 
-// Milliseconds to propose and verify a block on an M5 Max. Narrow blocks
-// use the vector kernels. From MGDF_TILE rows the projections cost the same
-// up to 16 rows, and each row adds attention over the visible keys.
-static double block_ms(uint32_t rows, uint32_t position) {
-  static const double narrow[MGDF_TILE - 2u] = {43.0, 47.0, 54.0, 64.0};
-  if (rows < MGDF_TILE)
-    return narrow[rows - 2u];
-  return 59.0 + rows * (0.5 + 0.062 * (position / 1024.0));
+// Narrow blocks use the vector kernels. From MGDF_TILE rows the projections
+// cost the same up to 16 rows, and each row adds attention over the visible keys.
+const mgdf_costs mgdf_m5_max = {
+    {0.0, 0.0, 43.0, 47.0, 54.0, 64.0, 62.0, 62.5, 63.0, 63.5, 64.0, 64.5, 65.0, 65.5, 66.0, 66.5,
+     67.0},
+    0.062};
+
+static double block_ms(const mgdf_costs *costs, uint32_t rows, uint32_t position) {
+  double context = rows < MGDF_TILE ? 0.0 : costs->context * (position / 1024.0);
+  return costs->ms[rows] + rows * context;
 }
 
 // The share of proposals the target accepts at a given confidence, fitted to
@@ -76,7 +78,8 @@ static double accept_rate(double confidence) {
 
 // Choose the width with the most expected progress per unit of time. Only the
 // full target sampler consumes random draws.
-uint32_t mgdf_verify_rows(const float *confidence, uint32_t limit, uint32_t position) {
+uint32_t mgdf_verify_rows(const mgdf_costs *costs, const float *confidence, uint32_t limit,
+                          uint32_t position) {
   if (limit <= 2u)
     return limit;
   double reach = 1.0, expected = 1.0, best_rate = 0;
@@ -84,7 +87,7 @@ uint32_t mgdf_verify_rows(const float *confidence, uint32_t limit, uint32_t posi
   for (uint32_t i = 0; i < MGDF_MAX_VERIFY - 1u && i + 2u <= limit; ++i) {
     reach *= accept_rate(confidence[i]);
     expected += reach;
-    double rate = expected / block_ms(i + 2u, position);
+    double rate = expected / block_ms(costs, i + 2u, position);
     if (rate > best_rate) {
       best_rate = rate;
       best = i + 2u;

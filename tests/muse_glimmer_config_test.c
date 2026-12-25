@@ -415,18 +415,26 @@ static void test_assistant(qd_op *ops, uint8_t *plan) {
     likely[i] = 0.995f;
   }
   for (uint32_t n = 1; n <= MGDF_MAX_VERIFY; ++n) {
-    assert(mgdf_verify_rows(confident, n, 0) == n);
-    assert(mgdf_verify_rows(uncertain, n, 0) == (n < 2u ? n : 2u));
-    assert(mgdf_verify_rows(mixed, n, 0) == (n < 4u ? n : 4u));
+    assert(mgdf_verify_rows(&mgdf_m5_max, confident, n, 0) == n);
+    assert(mgdf_verify_rows(&mgdf_m5_max, uncertain, n, 0) == (n < 2u ? n : 2u));
+    assert(mgdf_verify_rows(&mgdf_m5_max, mixed, n, 0) == (n < 4u ? n : 4u));
   }
   // Attention makes each extra row dearer in a long conversation.
-  assert(mgdf_verify_rows(likely, MGDF_MAX_VERIFY, 100000) <
-         mgdf_verify_rows(likely, MGDF_MAX_VERIFY, 1000));
+  assert(mgdf_verify_rows(&mgdf_m5_max, likely, MGDF_MAX_VERIFY, 100000) <
+         mgdf_verify_rows(&mgdf_m5_max, likely, MGDF_MAX_VERIFY, 1000));
   float third[] = {1.0f, 0.5f, 0.3f, 0.5f};
   float fallback[] = {0.25f, 0.9f, 0.95f, 0.9f};
-  assert(mgdf_verify_rows(third, 5, 0) == 3);
-  assert(mgdf_verify_rows(fallback, 5, 0) == 2);
-  assert(mgdf_verify_rows(confident, MGDF_MAX_VERIFY + 1u, 0) == MGDF_MAX_VERIFY);
+  assert(mgdf_verify_rows(&mgdf_m5_max, third, 5, 0) == 3);
+  assert(mgdf_verify_rows(&mgdf_m5_max, fallback, 5, 0) == 2);
+  assert(mgdf_verify_rows(&mgdf_m5_max, confident, MGDF_MAX_VERIFY + 1u, 0) == MGDF_MAX_VERIFY);
+  // On matrix kernels 9 rows cost as much as 16, about twice as much as five.
+  const mgdf_costs matrix = {
+      {0, 0, 46, 48, 52, 60, 83, 83, 83, 120, 120, 120, 120, 120, 120, 120, 120}, 0.1};
+  for (uint32_t i = 0; i < MGDF_MAX_VERIFY - 1u; ++i)
+    likely[i] = i < 7u ? 1.0f : 0.8f;
+  assert(mgdf_verify_rows(&mgdf_m5_max, likely, MGDF_MAX_VERIFY, 0) > 8);
+  assert(mgdf_verify_rows(&matrix, likely, MGDF_MAX_VERIFY, 0) == 8);
+  assert(mgdf_verify_rows(&matrix, confident, MGDF_MAX_VERIFY, 0) == MGDF_MAX_VERIFY);
   mg15_draft d = {.slots = 4095 + MGDF_BLOCK};
   mg15_graph g = {.capacity = 65536, .draft = &d};
   g.cfg = (mg15_config){.layers = 52, .hidden = MGDF_H, .vocab = MGDF_VOCAB,
