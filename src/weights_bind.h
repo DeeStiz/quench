@@ -16,6 +16,7 @@ typedef struct {
   uint8_t mapped, quantized, dtype; // QD_TYPE_* in checkpoint.h
   uint32_t rank;
   uint64_t columns; // second dimension, or 0 for scalars and vectors
+  const struct qd_stored *stored; // as in qd_tensor (checkpoint.h)
 } qd_bound_tensor;
 
 typedef struct {

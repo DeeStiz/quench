@@ -6,6 +6,8 @@
 //   parser_mutation_test NAME CASE    one case
 #include "../src/checkpoint.h"
 #include "../src/gguf.h"
+#include "../src/gguf_model.h"
+#include "../src/tokenizer.h"
 #include "../src/jinja.h"
 #include "../src/json_grammar.h"
 
@@ -296,6 +298,78 @@ static void gguf(uint32_t number) {
   qg_close(g);
 }
 
+// A whole small model: its settings, tensors and tokenizer.
+static void gguf_model(uint32_t number) {
+  static const char *const words[] = {"qwen3", "qwen4exp", "qwen3.", "blk.0.", "blk.1.", "general.type",
+                                      "attn_q.weight", "output.weight", "tokenizer.ggml.", "gpt2",
+                                      "\3", "\5", "\x08", "\x09", "\x1e"};
+  static const char *const numbers[] = {"qwen3.block_count", "qwen3.embedding_length",
+                                        "qwen3.attention.head_count", "tokenizer.ggml.eos_token_id"};
+  static input in;
+  set(&in, "GGUF", 4);
+  number_le(&in, 3, 4), number_le(&in, 3, 8), number_le(&in, 10, 8);
+  text(&in, "general.architecture"), number_le(&in, QG_META_STRING, 4), text(&in, "qwen3");
+  for (int i = 0; i < 4; ++i)
+    text(&in, numbers[i]), number_le(&in, QG_META_UINT32, 4), number_le(&in, i == 1 ? 32 : 1, 4);
+  text(&in, "tokenizer.ggml.model"), number_le(&in, QG_META_STRING, 4), text(&in, "gpt2");
+  text(&in, "tokenizer.ggml.pre"), number_le(&in, QG_META_STRING, 4), text(&in, "qwen2");
+  text(&in, "tokenizer.ggml.tokens"), number_le(&in, QG_META_ARRAY, 4), number_le(&in, QG_META_STRING, 4);
+  number_le(&in, 259, 8);
+  for (int b = 0, extra = 256; b < 256; ++b) { // the bytes as GPT-2 writes them
+    int c = b < 33 || (b > 126 && b < 161) || b == 173 ? extra++ : b;
+    char utf8[3] = {(char)c};
+    if (c > 127)
+      utf8[0] = (char)(0xc0 | c >> 6), utf8[1] = (char)(0x80 | (c & 63));
+    text(&in, utf8);
+  }
+  text(&in, "ab"), text(&in, "<s>"), text(&in, "[PAD]");
+  text(&in, "tokenizer.ggml.token_type"), number_le(&in, QG_META_ARRAY, 4), number_le(&in, QG_META_INT32, 4);
+  number_le(&in, 259, 8);
+  for (int i = 0; i < 259; ++i)
+    number_le(&in, i == 257 ? 3 : i == 258 ? 5 : 1, 4);
+  text(&in, "tokenizer.ggml.merges"), number_le(&in, QG_META_ARRAY, 4), number_le(&in, QG_META_STRING, 4);
+  number_le(&in, 1, 8), text(&in, "a b");
+  static const char *const names[] = {"token_embd.weight", "output_norm.weight", "blk.0.attn_q.weight"};
+  for (int i = 0; i < 3; ++i) {
+    text(&in, names[i]), number_le(&in, i == 1 ? 1 : 2, 4), number_le(&in, 32, 8);
+    if (i != 1)
+      number_le(&in, 1, 8);
+    number_le(&in, i == 1 ? QG_TYPE_F32 : QG_TYPE_BF16, 4), number_le(&in, (uint64_t)i * 128, 8);
+  }
+  while (in.n % 32)
+    number_le(&in, 0, 1);
+  if (number)
+    damage(&in, WORDS(words));
+  // The safetensors of the first parser would come before it.
+  char error[256] = "", path[sizeof g_path + 32];
+  snprintf(path, sizeof path, "%s/model.safetensors", g_folder);
+  unlink(path);
+  save("model.gguf", "", 0, &in, 448);
+
+  static const char *const made[] = {"config.json", "tokenizer_config.json"};
+  for (int i = 0; i < 2; ++i) {
+    snprintf(path, sizeof path, "%s/%s", g_folder, made[i]);
+    json_error_t why = {0};
+    json_t *settings = qd_load_model_json(path, 0, &why);
+    insist(settings || why.text[0], "a refusal has a reason");
+    insist(settings || number, "the whole file has settings");
+    json_decref(settings);
+  }
+  qd_checkpoint *c = qd_checkpoint_open(g_folder, error, sizeof error);
+  insist(c || *error, "a refusal has a reason");
+  insist(c || number, "the whole file opens");
+  *g_taken += c != NULL;
+  for (uint32_t i = 0; c && i < qd_checkpoint_count(c); ++i) {
+    const qd_tensor *t = qd_checkpoint_tensor(c, i);
+    const uint64_t bytes = t->stored ? t->stored->bytes[0] : t->bytes;
+    insist(t->offset + bytes <= in.n + 448, "a tensor is inside its file");
+  }
+  qd_checkpoint_close(c);
+  qt_tokenizer *t = qt_open(g_folder, error, sizeof error);
+  insist(t || number, "the whole file has a tokenizer");
+  qt_free(t);
+}
+
 // ---- Jinja ---------------------------------------------------------------------
 
 static void jinja(uint32_t number) {
@@ -437,7 +511,8 @@ static void schema(uint32_t number) {
 static const struct {
   const char *name;
   void (*run)(uint32_t number);
-} k_parsers[] = {{"safetensors", safetensors}, {"gguf", gguf}, {"jinja", jinja}, {"schema", schema}};
+} k_parsers[] = {{"safetensors", safetensors}, {"gguf", gguf}, {"gguf-model", gguf_model},
+                 {"jinja", jinja}, {"schema", schema}};
 enum { PARSERS = sizeof k_parsers / sizeof *k_parsers };
 
 static void too_slow(int signal) {

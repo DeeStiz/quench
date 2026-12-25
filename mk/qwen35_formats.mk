@@ -1,7 +1,7 @@
 # MLX affine files at 4, 5, 6 and 8 bits: the config reader and manifest on
 # synthetic files, and the kernel each matrix takes (CPU only).
 build/qwen35_formats_test: $(OBJ)/tests/qwen35_formats_test.o $(call qd_objects,src/qwen35_config.c \
-  src/qwen35_ops.c src/affine_format.c src/decode_graph.c) Makefile | build
+  src/qwen35_ops.c src/affine_format.c src/decode_graph.c) $(GGUF) Makefile | build
 	$(CC) $(LDFLAGS) $(filter-out Makefile,$^) $(JSON_LIBS) -lm -o $@
 
 .PHONY: qwen35-formats-test qwen35-formats-gpu-test

@@ -13,7 +13,7 @@ GEMMA4_MODEL ?= $(HOME)/models/gemma-4-12B-it-4bit
 GEMMA4_PORTABLE := $(call qd_objects,src/gemma4_config.c src/gemma4_ops.c src/affine_format.c \
   src/qwen35_ops.c src/decode_graph.c)
 
-build/gemma4_config_test build/gemma4_ops_test: build/%: $(OBJ)/tests/%.o $(GEMMA4_PORTABLE) $(OBJ)/src/gemma4_table.o $(OBJ)/src/checkpoint.o Makefile | build
+build/gemma4_config_test build/gemma4_ops_test: build/%: $(OBJ)/tests/%.o $(GEMMA4_PORTABLE) $(OBJ)/src/gemma4_table.o $(CHECKPOINT) Makefile | build
 	$(CC) $(LDFLAGS) $(filter-out Makefile,$^) $(JSON_LIBS) -lm -o $@
 
 build/gemma4_park_test: $(OBJ)/tests/gemma4_park_test.o $(OBJ)/src/gemma4_park.o $(OBJ)/src/park_copy.o $(OBJ)/src/park_store.o Makefile | build

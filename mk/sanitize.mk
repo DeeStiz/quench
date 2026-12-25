@@ -11,7 +11,7 @@ $(SAN)/%.o: %.c Makefile mk/sanitize.mk
 	$(CC) $(CPPFLAGS) $(STRICT) $(SANITIZE) $(JSON_CFLAGS) $(DEPFLAGS) -c $< -o $@
 
 SAN_TESTS := bind_layout_test park_store_test http_body_test chat_guard_test api_anthropic_test \
-  gguf_test server_http_test json_grammar_test
+  gguf_test gguf_model_test server_http_test json_grammar_test
 SAN_TOOLS := jinja_cli tokenizer_cli parser_mutation_test
 $(SAN)/bind_layout_test: $(SAN)/src/bind_layout.o
 $(SAN)/park_store_test: $(SAN)/src/park_store.o
@@ -19,11 +19,12 @@ $(SAN)/http_body_test: $(SAN)/src/http_body.o
 $(SAN)/chat_guard_test: $(SAN)/src/chat_guard.o $(SAN)/src/grammar.o
 $(SAN)/api_anthropic_test: $(SAN)/src/api_anthropic.o
 $(SAN)/gguf_test: $(SAN)/src/gguf.o
+$(SAN)/gguf_model_test: $$(call san_objects,$$(GGUF_MODEL))
 $(SAN)/server_http_test: $(addprefix $(SAN)/src/,server_http.o server_access.o server_connections.o http_body.o api_anthropic.o)
 $(SAN)/json_grammar_test: $$(call san_objects,$$(JSON_GRAMMAR))
 $(SAN)/jinja_cli: $(call san_objects,$(CHAT))
 $(SAN)/tokenizer_cli: $(call san_objects,$(TOKENIZER))
-$(SAN)/parser_mutation_test: $(call san_objects,$(CHAT) $(CHECKPOINT)) $(SAN)/src/gguf.o $$(call san_objects,$$(JSON_GRAMMAR))
+$(SAN)/parser_mutation_test: $(call san_objects,$(CHAT) $(CHECKPOINT)) $$(call san_objects,$$(JSON_GRAMMAR))
 $(addprefix $(SAN)/,$(SAN_TESTS) $(SAN_TOOLS)): $(SAN)/%: $(SAN)/tests/%.o
 	$(san_note)
 	$(CC) $(LDFLAGS) $(SANITIZE) $(filter %.o,$^) $(JSON_LIBS) -lm -pthread -o $@

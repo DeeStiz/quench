@@ -85,9 +85,10 @@ class FileCacheLint(unittest.TestCase):
         # Else macOS compresses them while they're read (tests/file_cache_server_test.py).
         for path in sorted(SRC.glob("*.c")):
             text = path.read_text()
-            if path.name != "weight_read.c" and "qd_weight_read(" in text:
-                with self.subTest(path.name):
-                    self.assertIn("stage_pin_buffers();", text.split("qd_weight_read(")[0])
+            for read in ("qd_weight_read(", "qd_gguf_read("):  # the second is built on the first
+                if path.name not in ("weight_read.c", "gguf_read.c") and read in text:
+                    with self.subTest(path.name, read=read):
+                        self.assertIn("stage_pin_buffers();", text.split(read)[0])
 
 
 if __name__ == "__main__":

@@ -2,6 +2,23 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## December 25, 2026: reading GGUF models
+
+**Built.** A folder with a GGUF model works like any other model folder for the families that have [a table](adding-a-model.md#a-family-from-gguf), Qwen3 and Qwen4 so far. Packed weights still need kernels, so of these only Qwen3 in BF16 runs.
+
+**Renaming tensors is not enough.** For Qwen4, llama.cpp's converter also joins projections that read the same input, puts the 32 value heads in another order, adds 1 to the norms stored around zero and keeps `A_log` as `-exp(A_log)`. A loader that only renamed would open the model and answer wrongly.
+
+**Checked against the real file.** From the Q3_K build of [Qwen4 GSQ-RCO](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) only the header and 55 small tensors (17 MB) were downloaded, from layers 0 to 3, the draft layer and the output.
+
+- **Tensors.** All 1,044 get a name and a shape. The 40 unpacked ones from layers 0 to 3 and the output that were compared, covering every change above, are the original weights bit for bit, except one value of 8,192 in one norm, which is off by rounding. A Q8_0 output projection, whose heads are reordered by column, is within 0.8% of the original.
+- **The draft layer differs** by 1 to 10% in its norms and 33% in one gate. The authors ship a changed draft layer, so this can't show whether those tensors are read correctly. They use the same flags as the others.
+- **Tokenizer and chat.** 1,334 texts of source code, prose, many scripts, emoji and random characters, each with and without special tokens and 1.3 million IDs together, gave the same IDs as the installed Qwen4, apart from a text that spells out `<|reserved_token_248300|>`, a name that Quench gives to unused IDs. The rendered chats were the same too, with tools and reasoning. For Qwen3, all were the same.
+- **Speed.** `quench check` takes 0.24 s on the 12 MB header, which it reads several times.
+
+**From end to end.** Qwen3 0.6B, widened from its 4-bit file to BF16, gave the same 64 IDs from GGUF and from safetensors on prompts of 5, 13 and 3,021 tokens. llama.cpp wrote the same text for the second. For the first it chose "." where Quench chose ",", whose scores in FP32 are 18.53 and 18.47, closer than BF16 can tell apart. For the third it parted after 48 characters, which was not looked into.
+
+Not tested: a real GGUF file of Qwen3 made by llama.cpp's converter, Qwen4's packed tensors apart from that projection, the index and draft projections that are joined or split, and any run of a packed model.
+
 ## December 25, 2026: 3-bit GGUF experts
 
 **Fast enough to support, not built yet.** GSQ-RCO files are GGUF files with a different type for each tensor ([Qwen4](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF), and also Muse Glimmer, Inkling-2 and Qwen3.8 27B). Quench cannot run GGUF. The question was whether Qwen4 would decode more slowly from them, as it did from [trellis files](trellis.md).

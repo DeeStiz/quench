@@ -139,6 +139,7 @@ mac-cpu-test
 cloud-setup-test
 opencode-glimmer-test
 gguf-test
+gguf-model-test
 decoder-config-test
 decoder-graph-test
 docs-tables-test

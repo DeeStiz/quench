@@ -103,7 +103,7 @@ This is the only list of open work. When an item ships or is dropped, delete it 
 
 ### Memory and hardware
 
-- **GSQ-RCO files.** Qwen4 in 16.1 GB instead of 21.0, from GGUF. The two types that hold 94% of its expert weights [decode as fast as 4-bit or faster](experiments.md#december-25-2026-3-bit-gguf-experts). Missing are a loader for GGUF weights, settings and tokenizer, kernels for Q8_0, Q6_K, Q5_K, Q4_K and Q2_0 (type 42, which `src/gguf.c` does not know), kernels for M1 to M4, and a check against llama.cpp on the real file. The IQ builds need lookup tables and can wait.
+- **GSQ-RCO files.** Qwen4 in 16.1 GB instead of 21.0, from GGUF. The two types that hold 94% of its expert weights [decode as fast as 4-bit or faster](experiments.md#december-25-2026-3-bit-gguf-experts). The loader for settings, tokenizer and tensors [is done](experiments.md#december-25-2026-reading-gguf-models). Missing are the n-gram table from GGUF, kernels for Q3_K, Q2_K, Q8_0, Q6_K, Q5_K, Q4_K and Q2_0, also for M1 to M4, and a check against llama.cpp on the real file. The IQ builds need lookup tables and can wait.
 
 - **Conversation memory that grows, on NemoChonk.** [Muse Glimmer's and Qwen4's](experiments.md#december-25-2026-conversation-memory-that-grows) grow with the conversation, at the same speed. NemoChonk's 1.13 GiB could use `src/growing_kv.c` too, and leave the free part to experts from the SSD.
 - **Planner calibration.** Measure Qwen4's scratch for every tail width on the real checkpoint, and at full 64K and 128K contexts. Add `plan_probe` rows for Qwen3-TTS and Nemotron Decision ([calibration](memory-planning.md#calibration-m5-max-48-gib-december-20-2026)).

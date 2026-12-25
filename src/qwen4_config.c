@@ -2,6 +2,7 @@
 // (src/engine.c) and quench check (src/plan_qwen4.c).
 #include "qwen4_config.h"
 #include "decode_graph.h"
+#include "gguf_model.h"
 
 #include <jansson.h>
 #include <stdarg.h>
@@ -254,7 +255,7 @@ int qwen4_config_read(const char *directory, qwen4_config *c, char *error, size_
   char path[4096];
   snprintf(path, sizeof path, "%s/config.json", directory);
   json_error_t e;
-  json_t *root = json_load_file(path, 0, &e);
+  json_t *root = qd_load_model_json(path, 0, &e);
   if (!root) {
     memset(c, 0, sizeof *c);
     return fail(error, size, "%s: %s", path, e.text);

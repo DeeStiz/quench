@@ -13,6 +13,7 @@
 #include "bind_layout.h"
 #include "checkpoint.h"
 #include "decode_graph.h"
+#include "gguf_read.h"
 #include "stage_device.h"
 #include "weight_read.h"
 
@@ -138,18 +139,19 @@ static int sealed_copy(const void *data, uint64_t size) {
 }
 
 // Copies the tensors [i, end) of a shard that the GPU can't read in place, all in
-// one read.
+// one read. Those that a GGUF file stores in another form follow one by one.
 static int copy_tensors(qd_weights *w, int fd, const qd_bind_record *records, uint32_t i,
                         uint32_t end, char *error, size_t size) {
   qd_weight_piece *pieces = malloc((end - i) * sizeof *pieces);
   if (!pieces)
     return fail(error, size, "out of memory%s%s", "", "");
-  uint32_t n = 0;
+  uint32_t n = 0, copies = 0;
   int status = 0;
   for (uint32_t j = i; j < end && !status; ++j) {
     qd_bound_tensor *t = &w->tensors[j];
     if (records[j].zero_copy)
       continue;
+    ++copies;
     int handle = stage_buffer(t->bytes);
     void *data = handle < 0 ? NULL : stage_data((unsigned)handle);
     if (!data) {
@@ -157,13 +159,19 @@ static int copy_tensors(qd_weights *w, int fd, const qd_bind_record *records, ui
       break;
     }
     t->handle = (uint32_t)handle;
-    pieces[n++] = (qd_weight_piece){data, t->offset, t->bytes};
+    if (!t->stored)
+      pieces[n++] = (qd_weight_piece){data, t->offset, t->bytes};
   }
-  if (!status && n)
+  if (!status && copies)
     stage_pin_buffers();
   if (!status && qd_weight_read(fd, pieces, n))
     status = fail(error, size, "cannot read %s: %s", w->tensors[i].shard, strerror(errno));
   free(pieces);
+  for (uint32_t j = i; j < end && !status; ++j) {
+    const qd_bound_tensor *t = &w->tensors[j];
+    if (t->stored && qd_gguf_read(fd, t->stored, t->rows, t->bytes, stage_data(t->handle)))
+      status = fail(error, size, "cannot read %s: %s", t->name, strerror(errno));
+  }
   for (uint32_t j = i; j < end && !status; ++j)
     if (!records[j].zero_copy && stage_seal_buffer(w->tensors[j].handle))
       status = fail(error, size, "cannot copy %s%s", w->tensors[j].name, "");
@@ -300,6 +308,10 @@ static qd_weights *bind_weights(const qd_checkpoint *c, const char *directory,
     }
     c = w->checkpoint;
   }
+  if (qd_checkpoint_runnable(c, error, error_size)) {
+    qd_weights_free(w);
+    return NULL;
+  }
   uint32_t total = qd_checkpoint_count(c);
   w->spans = calloc(total ? total : 1, sizeof *w->spans);
   if (!w->spans) {
@@ -324,7 +336,8 @@ static qd_weights *bind_weights(const qd_checkpoint *c, const char *directory,
                            .rows = t->rows,
                            .columns = t->columns,
                            .rank = t->rank,
-                           .dtype = t->dtype};
+                           .dtype = t->dtype,
+                           .stored = t->stored};
   }
   if (!w->count) {
     fail(error, error_size, "%s: no %s tensors", directory,
@@ -352,7 +365,8 @@ static qd_weights *bind_weights(const qd_checkpoint *c, const char *directory,
     const qd_bound_tensor *t = &w->tensors[i];
     file += i && strcmp(t->shard, w->tensors[i - 1].shard);
     records[i] = (qd_bind_record){t->offset, t->bytes, file,
-                                  (uint8_t)(t->offset % 16 == 0 || (!typed && t->quantized))};
+                                  (uint8_t)(!t->stored &&
+                                            (t->offset % 16 == 0 || (!typed && t->quantized)))};
   }
   uint32_t spans = qd_bind_layout(records, w->count, (uint64_t)getpagesize(),
                                   QD_BIND_SPLIT_COPIES, layout);

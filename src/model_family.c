@@ -2,6 +2,7 @@
 #include "model_family.h"
 #include "docs_url.h"
 #include "engine.h"
+#include "gguf_model.h"
 
 #include <jansson.h>
 
@@ -295,7 +296,7 @@ json_t *qd_load_model_config(const char *directory, int *consolidated, char *err
     }
   }
   json_error_t je;
-  json_t *root = json_load_file(path, 0, &je);
+  json_t *root = qd_load_model_json(path, 0, &je);
   if (!root || !json_is_object(root)) {
     json_decref(root);
     if (error_size)

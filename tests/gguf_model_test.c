@@ -1,0 +1,578 @@
+// GGUF models as folders (src/gguf_model.c, src/gguf_read.c and the tokenizer),
+// on small files made here. No model, no GPU.
+#include "../src/checkpoint.h"
+#include "../src/gguf_model.h"
+#include "../src/gguf_read.h"
+#include "../src/model_dirs.h"
+#include "../src/tokenizer.h"
+
+#undef NDEBUG
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+// ---- A GGUF writer ----------------------------------------------------------
+
+typedef struct {
+  FILE *f; // a temporary file
+} part;
+
+typedef struct {
+  part settings, tensors, payload;
+  uint64_t setting_count, tensor_count;
+} writer;
+
+static part new_part(void) {
+  part p = {tmpfile()};
+  assert(p.f);
+  return p;
+}
+static void put(part *p, const void *data, size_t n) { assert(fwrite(data, 1, n, p->f) == n); }
+static void put32(part *p, uint32_t v) { put(p, &v, sizeof v); }
+static void put64(part *p, uint64_t v) { put(p, &v, sizeof v); }
+static void put_text(part *p, const char *s) { put64(p, strlen(s)), put(p, s, strlen(s)); }
+
+static void set(writer *w, const char *key, uint32_t type) {
+  put_text(&w->settings, key), put32(&w->settings, type);
+  ++w->setting_count;
+}
+static void set_text(writer *w, const char *key, const char *value) {
+  set(w, key, QG_META_STRING), put_text(&w->settings, value);
+}
+static void set_int(writer *w, const char *key, uint32_t value) {
+  set(w, key, QG_META_UINT32), put32(&w->settings, value);
+}
+static void set_float(writer *w, const char *key, float value) {
+  set(w, key, QG_META_FLOAT32), put(&w->settings, &value, sizeof value);
+}
+static void set_list(writer *w, const char *key, uint32_t type, uint64_t count) {
+  set(w, key, QG_META_ARRAY), put32(&w->settings, type), put64(&w->settings, count);
+}
+
+static writer new_writer(const char *architecture) {
+  writer w = {new_part(), new_part(), new_part(), 0, 0};
+  if (architecture)
+    set_text(&w, "general.architecture", architecture);
+  return w;
+}
+
+// columns 0 makes a vector.
+static void tensor(writer *w, const char *name, uint32_t type, uint64_t columns, uint64_t rows,
+                   const void *data, size_t bytes) {
+  put_text(&w->tensors, name);
+  put32(&w->tensors, columns ? 2 : 1);
+  if (columns)
+    put64(&w->tensors, columns);
+  put64(&w->tensors, rows);
+  put32(&w->tensors, type);
+  put64(&w->tensors, (uint64_t)ftell(w->payload.f));
+  if (data)
+    put(&w->payload, data, bytes);
+  else
+    for (size_t i = 0; i < bytes; ++i)
+      fputc((int)(i % 251), w->payload.f);
+  for (size_t i = bytes; i % 32; ++i)
+    fputc(0, w->payload.f);
+  ++w->tensor_count;
+}
+
+static void finish(writer *w, const char *path) {
+  FILE *f = fopen(path, "wb");
+  assert(f);
+  const uint32_t version = 3;
+  part *parts[] = {&w->settings, &w->tensors, &w->payload};
+  fwrite("GGUF", 1, 4, f), fwrite(&version, 4, 1, f);
+  fwrite(&w->tensor_count, 8, 1, f), fwrite(&w->setting_count, 8, 1, f);
+  for (int i = 0; i < 3; ++i) {
+    if (i == 2)
+      while (ftell(f) % 32)
+        fputc(0, f);
+    rewind(parts[i]->f);
+    for (int c; (c = fgetc(parts[i]->f)) != EOF;)
+      fputc(c, f);
+    fclose(parts[i]->f);
+  }
+  assert(!fclose(f));
+}
+
+// ---- Folders ----------------------------------------------------------------
+
+static char g_root[] = "/tmp/quench_gguf_model_XXXXXX";
+static char g_error[1024];
+
+static const char *in(const char *folder, const char *file) {
+  static char paths[32][PATH_MAX];
+  static int next;
+  char *path = paths[next++ % 32];
+  snprintf(path, PATH_MAX, "%s/%s%s%s", g_root, folder, *file ? "/" : "", file);
+  return path;
+}
+static const char *folder(const char *name) {
+  const char *path = in(name, "");
+  assert(!mkdir(path, 0755) || errno == EEXIST);
+  return path;
+}
+
+static const qd_tensor *find(const qd_checkpoint *c, const char *name) {
+  for (uint32_t i = 0; i < qd_checkpoint_count(c); ++i)
+    if (!strcmp(qd_checkpoint_tensor(c, i)->name, name))
+      return qd_checkpoint_tensor(c, i);
+  fprintf(stderr, "no tensor %s\n", name);
+  abort();
+}
+
+static uint16_t *read_tensor(const qd_checkpoint *c, const char *directory, const char *name) {
+  const qd_tensor *t = find(c, name);
+  char path[PATH_MAX];
+  snprintf(path, sizeof path, "%s/%s", directory, qd_checkpoint_shard(c, t->shard));
+  int fd = open(path, O_RDONLY);
+  uint16_t *data = malloc(t->bytes);
+  assert(fd >= 0 && data);
+  if (t->stored)
+    assert(!qd_gguf_read(fd, t->stored, t->rows, t->bytes, data));
+  else
+    assert(pread(fd, data, t->bytes, (off_t)t->offset) == (ssize_t)t->bytes);
+  close(fd);
+  return data;
+}
+
+static float widen(uint16_t v) {
+  uint32_t bits = (uint32_t)v << 16;
+  float x;
+  memcpy(&x, &bits, sizeof x);
+  return x;
+}
+
+// A token's text for one byte, as GPT-2 writes it.
+static void byte_text(int b, char out[3]) {
+  int shifted = 0;
+  for (int i = 0; i < b; ++i)
+    shifted += i < 33 || (i > 126 && i < 161) || i == 173;
+  int plain = !(b < 33 || (b > 126 && b < 161) || b == 173), c = plain ? b : 256 + shifted;
+  if (c < 128)
+    out[0] = (char)c, out[1] = 0;
+  else
+    out[0] = (char)(0xc0 | c >> 6), out[1] = (char)(0x80 | (c & 63)), out[2] = 0;
+}
+
+// Tokens 0-255 are bytes, then "ab", a control token, a whole word and an unused ID.
+enum { VOCAB = 260 };
+static void add_tokenizer(writer *w, const char *pre) {
+  static const char *const last[] = {"ab", "<|im_end|>", "<think>", "[PAD259]"};
+  static const int32_t types[] = {1, 3, 4, 5};
+  set_text(w, "tokenizer.ggml.model", "gpt2");
+  set_text(w, "tokenizer.ggml.pre", pre);
+  set_list(w, "tokenizer.ggml.tokens", QG_META_STRING, VOCAB);
+  for (int i = 0; i < VOCAB; ++i) {
+    char text[3];
+    if (i < 256)
+      byte_text(i, text);
+    put_text(&w->settings, i < 256 ? text : last[i - 256]);
+  }
+  set_list(w, "tokenizer.ggml.token_type", QG_META_INT32, VOCAB);
+  for (int i = 0; i < VOCAB; ++i)
+    put32(&w->settings, i < 256 ? 1 : (uint32_t)types[i - 256]);
+  set_list(w, "tokenizer.ggml.merges", QG_META_STRING, 1);
+  put_text(&w->settings, "a b");
+  set_int(w, "tokenizer.ggml.eos_token_id", 257);
+  set_text(w, "tokenizer.chat_template", "{{ messages }}");
+}
+
+enum { WIDTH = 32 };
+static writer qwen3(uint32_t type) {
+  writer w = new_writer("qwen3");
+  set_text(&w, "general.type", "model");
+  set_int(&w, "qwen3.block_count", 1);
+  set_int(&w, "qwen3.embedding_length", WIDTH);
+  set_int(&w, "qwen3.attention.head_count", 2);
+  set_float(&w, "qwen3.attention.layer_norm_rms_epsilon", 1e-6f);
+  set_float(&w, "qwen3.rope.freq_base", 1000000.0f);
+  add_tokenizer(&w, "qwen2");
+  float norm[WIDTH];
+  for (int i = 0; i < WIDTH; ++i)
+    norm[i] = 1.0f + (float)i / 8;
+  uint64_t values = 0, bytes = 0, shape[] = {WIDTH, VOCAB};
+  assert(!qg_tensor_bytes(type, 2, shape, &values, &bytes));
+  tensor(&w, "output_norm.weight", QG_TYPE_F32, 0, WIDTH, norm, sizeof norm);
+  tensor(&w, "token_embd.weight", type, WIDTH, VOCAB, NULL, bytes);
+  tensor(&w, "blk.0.attn_norm.weight", QG_TYPE_BF16, 0, WIDTH, NULL, 2 * WIDTH);
+  return w;
+}
+
+// ---- Tests ------------------------------------------------------------------
+
+static void test_settings(void) {
+  const char *dir = folder("plain");
+  writer w = qwen3(QG_TYPE_BF16);
+  finish(&w, in("plain", "Some-Model.gguf"));
+
+  json_error_t e;
+  json_t *c = qd_load_model_json(in("plain", "config.json"), 0, &e);
+  assert(c && !strcmp(json_string_value(json_object_get(c, "model_type")), "qwen3"));
+  assert(json_integer_value(json_object_get(c, "hidden_size")) == WIDTH);
+  assert(json_integer_value(json_object_get(c, "vocab_size")) == VOCAB);
+  assert(json_integer_value(json_object_get(c, "eos_token_id")) == 257);
+  assert(json_real_value(json_object_get(c, "rms_norm_eps")) == 1e-6); // not FP32's 9.99e-07
+  assert(json_is_true(json_object_get(c, "tie_word_embeddings")));
+  assert(!json_object_get(c, "head_dim") && !json_object_get(c, "rope_scaling"));
+  json_decref(c);
+
+  c = qd_load_model_json(in("plain", "tokenizer_config.json"), 0, &e);
+  assert(c && !strcmp(json_string_value(json_object_get(c, "eos_token")), "<|im_end|>"));
+  assert(!strcmp(json_string_value(json_object_get(c, "chat_template")), "{{ messages }}"));
+  assert(!json_object_get(c, "bos_token"));
+  json_decref(c);
+
+  // No other file is made up, and one that is there wins.
+  assert(!qd_load_model_json(in("plain", "params.json"), 0, &e));
+  FILE *f = fopen(in("plain", "config.json"), "w");
+  assert(f && fputs("{\"own\": 1}", f) >= 0 && !fclose(f));
+  c = qd_load_model_json(in("plain", "config.json"), 0, &e);
+  assert(json_object_get(c, "own") && json_object_size(c) == 1);
+  json_decref(c);
+  assert(!unlink(in("plain", "config.json")));
+
+  assert(qd_gguf_known(dir));
+}
+
+static void test_tensors(void) {
+  const char *dir = in("plain", "");
+  qd_checkpoint *c = qd_checkpoint_open(dir, g_error, sizeof g_error);
+  assert(c && qd_checkpoint_count(c) == 3 && !qd_checkpoint_runnable(c, g_error, sizeof g_error));
+  const qd_tensor *t = find(c, "model.embed_tokens.weight");
+  assert(t->rows == VOCAB && t->columns == WIDTH && t->rank == 2 && t->dtype == QD_TYPE_BF16);
+  assert(!t->stored && t->offset % 32 == 0); // can be used in place
+  assert(!find(c, "model.layers.0.input_layernorm.weight")->stored);
+  t = find(c, "model.norm.weight");
+  assert(t->stored && t->bytes == 2 * WIDTH && t->dtype == QD_TYPE_BF16);
+  uint16_t *norm = read_tensor(c, dir, "model.norm.weight");
+  for (int i = 0; i < WIDTH; ++i)
+    assert(widen(norm[i]) == 1.0f + (float)i / 8);
+  free(norm);
+  qd_checkpoint_close(c);
+
+  folder("packed");
+  writer w = qwen3(QG_TYPE_Q8_0);
+  finish(&w, in("packed", "a.gguf"));
+  c = qd_checkpoint_open(in("packed", ""), g_error, sizeof g_error);
+  assert(c && find(c, "model.embed_tokens.weight")->dtype == QD_TYPE_GGML + QG_TYPE_Q8_0);
+  assert(qd_checkpoint_runnable(c, g_error, sizeof g_error) && strstr(g_error, "packed as Q8_0,"));
+  qd_checkpoint_close(c);
+}
+
+static void expect_failure(const char *name, const char *message) {
+  qd_checkpoint *c = qd_checkpoint_open(in(name, ""), g_error, sizeof g_error);
+  if (c || !strstr(g_error, message))
+    fprintf(stderr, "%s: %s\n", name, c ? "opened" : g_error);
+  assert(!c && strstr(g_error, message));
+}
+
+static void test_folders(void) {
+  // A projector and a draft are no second model.
+  folder("beside");
+  writer w = qwen3(QG_TYPE_BF16);
+  finish(&w, in("beside", "model.gguf"));
+  w = new_writer("clip");
+  set_text(&w, "general.type", "mmproj");
+  finish(&w, in("beside", "mmproj-model.gguf"));
+  w = new_writer("dflash");
+  finish(&w, in("beside", "draft.gguf"));
+  char file[NAME_MAX + 1];
+  qd_checkpoint *c;
+  assert(qd_gguf_find(in("beside", ""), file, g_error, sizeof g_error) && !g_error[0]);
+  assert(!strcmp(file, "model.gguf"));
+
+  w = qwen3(QG_TYPE_BF16);
+  finish(&w, in("beside", "other.gguf"));
+  expect_failure("beside", "more than one GGUF model (model.gguf and other.gguf)");
+  assert(!qd_gguf_known(in("beside", "")));
+  assert(!qd_checkpoint_open(in("beside", ""), NULL, 0)); // nor without room for the reason
+  c = qd_checkpoint_open(in("plain", ""), NULL, 0);
+  assert(c);
+  qd_checkpoint_close(c);
+
+  folder("split");
+  w = qwen3(QG_TYPE_BF16);
+  finish(&w, in("split", "m-00001-of-00002.gguf"));
+  expect_failure("split", "m-00002-of-00002.gguf: No such file");
+  assert(!qd_gguf_known(in("split", "")));
+  w = new_writer(NULL);
+  tensor(&w, "blk.0.ffn_norm.weight", QG_TYPE_BF16, 0, WIDTH, NULL, 2 * WIDTH);
+  tensor(&w, "output.weight", QG_TYPE_BF16, WIDTH, VOCAB, NULL, 2 * WIDTH * VOCAB);
+  finish(&w, in("split", "m-00002-of-00002.gguf"));
+  json_t *config = qd_load_model_json(in("split", "config.json"), 0, NULL);
+  assert(json_is_false(json_object_get(config, "tie_word_embeddings"))); // the head is in part 2
+  json_decref(config);
+  c = qd_checkpoint_open(in("split", ""), g_error, sizeof g_error);
+  assert(c && qd_checkpoint_count(c) == 5 && qd_checkpoint_shards(c) == 2);
+  const qd_tensor *t = find(c, "model.layers.0.post_attention_layernorm.weight");
+  assert(!strcmp(qd_checkpoint_shard(c, t->shard), "m-00002-of-00002.gguf"));
+  qd_checkpoint_close(c);
+
+  // llama.cpp can also leave the first part without tensors.
+  folder("settings-first");
+  w = new_writer("qwen3");
+  set_int(&w, "qwen3.block_count", 1);
+  finish(&w, in("settings-first", "m-00001-of-00002.gguf"));
+  w = new_writer(NULL);
+  tensor(&w, "token_embd.weight", QG_TYPE_BF16, WIDTH, VOCAB, NULL, 2 * WIDTH * VOCAB);
+  finish(&w, in("settings-first", "m-00002-of-00002.gguf"));
+  config = qd_load_model_json(in("settings-first", "config.json"), 0, NULL);
+  assert(json_integer_value(json_object_get(config, "vocab_size")) == VOCAB);
+  assert(json_is_true(json_object_get(config, "tie_word_embeddings")));
+  json_decref(config);
+
+  // Whatever has no name here would be left out of the model.
+  folder("unknown");
+  w = qwen3(QG_TYPE_BF16);
+  tensor(&w, "blk.0.extra.weight", QG_TYPE_BF16, 0, WIDTH, NULL, 2 * WIDTH);
+  finish(&w, in("unknown", "a.gguf"));
+  expect_failure("unknown", "blk.0.extra.weight: unknown tensor");
+
+  folder("other");
+  w = new_writer("flint");
+  finish(&w, in("other", "a.gguf"));
+  expect_failure("other", "can't run the GGUF architecture 'flint'");
+  assert(!qd_gguf_known(in("other", "")));
+  json_error_t e;
+  assert(!qd_load_model_json(in("other", "config.json"), 0, &e) && strstr(e.text, "'flint'"));
+  folder("empty");
+  assert(!qd_gguf_known(in("empty", "")));
+}
+
+// quench list shows the folders that a family here can read, with all parts.
+static void test_found(void) {
+  static const char *const want[] = {"packed", "plain", "settings-first", "split", "unknown"};
+  qd_found_model *found = NULL;
+  uint32_t count = qd_find_models_in(g_root, &found);
+  assert(count == sizeof want / sizeof *want);
+  for (uint32_t i = 0; i < count; ++i)
+    assert(!strcmp(found[i].name, want[i]));
+  free(found);
+}
+
+static void test_tokenizer(void) {
+  qt_tokenizer *t = qt_open(in("plain", ""), g_error, sizeof g_error);
+  if (!t)
+    fprintf(stderr, "%s\n", g_error);
+  assert(t);
+  static const char text[] = "ab<think>[PAD259]<|im_end|>";
+  static const uint32_t want[] = {256, 258, '[', 'P', 'A', 'D', '2', '5', '9', ']', 257};
+  qt_ids ids = {0};
+  assert(!qt_encode(t, text, strlen(text), 1, &ids) && ids.count == sizeof want / sizeof *want);
+  assert(!memcmp(ids.ids, want, sizeof want));
+  assert(qt_special(t, "<|im_end|>") == 257 && qt_format(t) == QD_ARCH_QWEN3);
+  qt_ids_free(&ids);
+  qt_free(t);
+
+  // A tokenizer.json comes first. The family is still the GGUF file's.
+  json_t *vocab = json_object(), *added = json_pack("[{s:i,s:s}]", "id", 256, "content", "<|im_end|>");
+  for (int i = 0; i < 256; ++i) {
+    char key[3];
+    byte_text(i, key);
+    json_object_set_new(vocab, key, json_integer(i));
+  }
+  json_t *root = json_pack(
+      "{s:{s:s},s:{s:s,s:[{s:s,s:{s:s},s:s,s:b},{s:s,s:b,s:b,s:b}]},s:{s:s,s:o,s:[]},s:o}",
+      "normalizer", "type", "NFC", "pre_tokenizer", "type", "Sequence", "pretokenizers",
+      "type", "Split", "pattern", "Regex",
+      "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*"
+      "|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+      "behavior", "Isolated", "invert", 0, "type", "ByteLevel", "add_prefix_space", 0,
+      "trim_offsets", 1, "use_regex", 0, "model", "type", "BPE", "vocab", vocab, "merges",
+      "added_tokens", added);
+  assert(root && !json_dump_file(root, in("plain", "tokenizer.json"), 0));
+  json_decref(root);
+  t = qt_open(in("plain", ""), g_error, sizeof g_error);
+  if (!t)
+    fprintf(stderr, "%s\n", g_error);
+  assert(t && qt_format(t) == QD_ARCH_QWEN3 && qt_special(t, "<|im_end|>") == 256);
+  qt_free(t);
+  assert(!unlink(in("plain", "tokenizer.json")));
+
+  folder("rules");
+  writer w = new_writer("qwen3");
+  set_int(&w, "qwen3.block_count", 1);
+  add_tokenizer(&w, "somebody-elses");
+  finish(&w, in("rules", "a.gguf"));
+  assert(!qt_open(in("rules", ""), g_error, sizeof g_error) && strstr(g_error, "'somebody-elses'"));
+}
+
+// Two key heads with three value heads each. The file has head 0 of both, then
+// head 1 of both, then head 2 of both.
+enum { GROUPS = 2, HEADS = 6 };
+static const int k_stored_at[HEADS] = {0, 2, 4, 1, 3, 5};
+
+static void read_back(const void *file, size_t bytes, qd_stored s, uint64_t rows, void *out,
+                      size_t out_bytes) {
+  char path[PATH_MAX];
+  snprintf(path, sizeof path, "%s/values", g_root);
+  FILE *f = fopen(path, "wb");
+  assert(f && fwrite(file, 1, bytes, f) == bytes && !fclose(f));
+  int fd = open(path, O_RDONLY);
+  assert(fd >= 0 && !qd_gguf_read(fd, &s, rows, out_bytes, out));
+  // One byte more than the tensor has is refused.
+  assert(qd_gguf_read(fd, &s, rows, out_bytes + 1, out) && errno == ENOTSUP);
+  close(fd);
+}
+
+static void test_changes(void) {
+  float wide[2 * HEADS];
+  uint16_t raw[4 * HEADS], out[4 * HEADS];
+
+  for (int h = 0; h < HEADS; ++h)
+    wide[k_stored_at[h]] = -expf((float)h / 4);
+  read_back(wide, HEADS * 4, (qd_stored){{0}, {HEADS * 4}, QG_TYPE_F32, GROUPS, HEADS,
+                                         QD_GGUF_HEAD_ROWS | QD_GGUF_MINUS_EXP}, HEADS, out, HEADS * 2);
+  for (int h = 0; h < HEADS; ++h)
+    assert(widen(out[h]) == (float)h / 4);
+
+  for (int i = 0; i < 4; ++i)
+    wide[i] = 1.0f + (float)(i - 2) / 16;
+  read_back(wide, 16, (qd_stored){{0}, {16}, QG_TYPE_F32, 0, 0, QD_GGUF_PLUS_ONE}, 4, out, 8);
+  for (int i = 0; i < 4; ++i)
+    assert(widen(out[i]) == (float)(i - 2) / 16);
+
+  // Nearest, and to the even one halfway.
+  const uint32_t bits[] = {0x3f808000, 0x3f818000, 0x3f808001, 0x3f807fff};
+  static const uint16_t nearest[] = {0x3f80, 0x3f82, 0x3f81, 0x3f80};
+  read_back(bits, 16, (qd_stored){{0}, {16}, QG_TYPE_F32, 0, 0, 0}, 4, out, 8);
+  assert(!memcmp(out, nearest, sizeof nearest));
+
+  // Two rows for each head, after as many rows that keep their order.
+  for (int r = 0; r < 2 * HEADS; ++r)
+    raw[r] = (uint16_t)r;
+  for (int h = 0; h < HEADS; ++h)
+    for (int r = 0; r < 2; ++r)
+      raw[2 * HEADS + 2 * k_stored_at[h] + r] = (uint16_t)(2 * HEADS + 2 * h + r);
+  read_back(raw, sizeof raw, (qd_stored){{0}, {sizeof raw}, QG_TYPE_BF16, GROUPS, HEADS,
+                                         QD_GGUF_HEAD_LAST_ROWS}, 4 * HEADS, out, sizeof raw);
+  for (int r = 0; r < 4 * HEADS; ++r)
+    assert(out[r] == r);
+
+  // Two rows with two columns for each head.
+  for (int i = 0; i < 4 * HEADS; ++i)
+    raw[i / (2 * HEADS) * 2 * HEADS + 2 * k_stored_at[i / 2 % HEADS] + i % 2] = (uint16_t)i;
+  read_back(raw, sizeof raw, (qd_stored){{0}, {sizeof raw}, QG_TYPE_BF16, GROUPS, HEADS,
+                                         QD_GGUF_HEAD_COLUMNS}, 2, out, sizeof raw);
+  for (int i = 0; i < 4 * HEADS; ++i)
+    assert(out[i] == i);
+
+  // The right half of two rows, and a tensor in two places.
+  for (int i = 0; i < 8; ++i)
+    raw[i] = (uint16_t)i;
+  read_back(raw, 16, (qd_stored){{0}, {16}, QG_TYPE_BF16, 0, 0, QD_GGUF_RIGHT}, 2, out, 8);
+  assert(out[0] == 2 && out[1] == 3 && out[2] == 6 && out[3] == 7);
+  read_back(raw, 16, (qd_stored){{8, 2}, {4, 4}, QG_TYPE_BF16, 0, 0, 0}, 2, out, 8);
+  assert(out[0] == 4 && out[1] == 5 && out[2] == 1 && out[3] == 2);
+
+  // A Q3_K block holds two heads of 128, so its columns can't change places.
+  qd_stored packed = {{0}, {110}, QG_TYPE_Q3_K, 1, 2, QD_GGUF_HEAD_COLUMNS};
+  int fd = open("/dev/null", O_RDONLY);
+  assert(qd_gguf_read(fd, &packed, 1, 110, raw) && errno == ENOTSUP);
+  close(fd);
+}
+
+// Qwen4 joins four projections and counts its draft layer after the others.
+static void test_qwen4(void) {
+  enum { ROWS = 12288, COLUMNS = 2, VALUE_HEADS = 32, KEY_HEADS = 16 };
+  const char *dir = folder("qwen4");
+  writer w = new_writer("qwen4exp");
+  set_int(&w, "qwen4exp.block_count", 3);
+  set_int(&w, "qwen4exp.nextn_predict_layers", 1);
+  set_int(&w, "qwen4exp.ssm.group_count", KEY_HEADS);
+  set_int(&w, "qwen4exp.ssm.time_step_rank", VALUE_HEADS);
+  set_int(&w, "qwen4exp.attention.key_length", 256);
+  set_int(&w, "qwen4exp.rope.dimension_count", 64);
+  set_float(&w, "qwen4exp.rope.freq_base", 1e7f);
+  set_int(&w, "qwen4exp.ple.eos_token_id", 7);
+  set_int(&w, "tokenizer.ggml.eos_token_id", 9);
+  set_list(&w, "qwen4exp.ple.layers", QG_META_INT32, 1), put32(&w.settings, 1);
+  set_list(&w, "qwen4exp.attention.recurrent_layers", QG_META_INT32, 3);
+  put32(&w.settings, 1), put32(&w.settings, 0), put32(&w.settings, 0);
+  uint16_t *rows = malloc(ROWS * COLUMNS * 2);
+  assert(rows);
+  for (int r = 0; r < ROWS; ++r)
+    rows[2 * r] = (uint16_t)r, rows[2 * r + 1] = 1;
+  tensor(&w, "blk.0.attn_qkv_gate.weight", QG_TYPE_BF16, COLUMNS, ROWS, rows, ROWS * COLUMNS * 2);
+  tensor(&w, "blk.1.indexer.q_proj.weight", QG_TYPE_BF16, COLUMNS, 4, rows, 4 * COLUMNS * 2);
+  tensor(&w, "blk.1.indexer.k_proj.weight", QG_TYPE_BF16, COLUMNS, 2, rows + 100, 2 * COLUMNS * 2);
+  tensor(&w, "blk.0.ssm_conv1d.weight", QG_TYPE_BF16, 4, 64, NULL, 64 * 4 * 2);
+  tensor(&w, "blk.0.ffn_gate_inp_shexp.weight", QG_TYPE_BF16, 0, 8, NULL, 16);
+  tensor(&w, "blk.2.attn_q.weight", QG_TYPE_BF16, COLUMNS, 4, NULL, 16);
+  tensor(&w, "blk.2.nextn.eh_proj.weight", QG_TYPE_BF16, 4, 2, rows, 16);
+  finish(&w, in("qwen4", "a.gguf"));
+  free(rows);
+
+  json_t *c = qd_load_model_json(in("qwen4", "config.json"), 0, NULL);
+  json_t *text = json_object_get(c, "text_config"), *types = json_object_get(text, "layer_types");
+  assert(json_integer_value(json_object_get(text, "num_hidden_layers")) == 2);
+  assert(json_array_size(types) == 2);
+  assert(!strcmp(json_string_value(json_array_get(types, 0)), "linear_attention"));
+  assert(!strcmp(json_string_value(json_array_get(types, 1)), "full_attention"));
+  assert(json_integer_value(json_array_get(json_object_get(text, "ple_layer_ids"), 0)) == 2);
+  // An n-gram and a reply end at different tokens.
+  assert(json_integer_value(json_object_get(text, "eos_token_id")) == 7);
+  assert(json_integer_value(json_object_get(c, "eos_token_id")) == 9);
+  json_t *rope = json_object_get(text, "rope_parameters");
+  assert(json_real_value(json_object_get(rope, "partial_rotary_factor")) == 0.25);
+  json_decref(c);
+
+  qd_checkpoint *k = qd_checkpoint_open(dir, g_error, sizeof g_error);
+  if (!k)
+    fprintf(stderr, "%s\n", g_error);
+  assert(k && qd_checkpoint_count(k) == 8);
+#define LAYER "language_model.model.layers."
+  uint16_t *qkv = read_tensor(k, dir, LAYER "0.linear_attn.in_proj_qkv.weight");
+  uint16_t *z = read_tensor(k, dir, LAYER "0.linear_attn.in_proj_z.weight");
+  assert(find(k, LAYER "0.linear_attn.in_proj_qkv.weight")->rows == 8192);
+  assert(qkv[2 * 4095] == 4095 && qkv[2 * 4096] == 4096);
+  // Value head 1 shares key head 0 and is the 17th in the file.
+  assert(qkv[2 * (4096 + 128)] == 4096 + 16 * 128 && qkv[2 * (4096 + 2 * 128)] == 4096 + 128);
+  assert(z[0] == 8192 && z[2 * 128] == 8192 + 16 * 128 && z[2 * 4095] == 8192 + 4095);
+  free(qkv), free(z);
+  uint16_t *index = read_tensor(k, dir, LAYER "1.self_attn.indexer.index_qk_proj.weight");
+  assert(find(k, LAYER "1.self_attn.indexer.index_qk_proj.weight")->rows == 6);
+  assert(index[2 * 3] == 3 && index[2 * 4] == 50 && index[2 * 5] == 51);
+  free(index);
+  const qd_tensor *t = find(k, LAYER "0.linear_attn.conv1d.weight");
+  assert(t->rank == 3 && t->rows == 64 && t->columns == 4);
+  t = find(k, LAYER "0.mlp.shared_expert_gate.weight");
+  assert(t->rank == 2 && t->rows == 1 && t->columns == 8);
+  assert(find(k, "mtp.layers.0.self_attn.q_proj.weight")->rows == 4);
+  uint16_t *hidden = read_tensor(k, dir, "mtp.fc_hidden.weight");
+  assert(find(k, "mtp.fc_hidden.weight")->columns == 2 && hidden[0] == 1 && hidden[2] == 3);
+  free(hidden);
+  qd_checkpoint_close(k);
+}
+
+int main(void) {
+  assert(mkdtemp(g_root));
+  test_settings();
+  test_tensors();
+  test_folders();
+  test_found();
+  test_tokenizer();
+  test_changes();
+  test_qwen4();
+  static const char *const files[] = {
+      "plain/Some-Model.gguf", "packed/a.gguf", "beside/model.gguf", "beside/mmproj-model.gguf",
+      "beside/draft.gguf", "beside/other.gguf", "split/m-00001-of-00002.gguf",
+      "split/m-00002-of-00002.gguf", "settings-first/m-00001-of-00002.gguf",
+      "settings-first/m-00002-of-00002.gguf", "unknown/a.gguf", "other/a.gguf", "rules/a.gguf",
+      "qwen4/a.gguf", "values"};
+  static const char *const folders[] = {"plain", "packed", "beside", "split", "unknown", "settings-first",
+                                        "other", "empty", "rules", "qwen4"};
+  for (size_t i = 0; i < sizeof files / sizeof *files; ++i)
+    assert(!unlink(in(files[i], "")));
+  for (size_t i = 0; i < sizeof folders / sizeof *folders; ++i)
+    assert(!rmdir(in(folders[i], "")));
+  assert(!rmdir(g_root));
+  puts("gguf_model_test: ok");
+}

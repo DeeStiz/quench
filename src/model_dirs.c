@@ -1,5 +1,6 @@
 // Finding installed models. See model_dirs.h.
 #include "model_dirs.h"
+#include "gguf_model.h"
 
 #include <dirent.h>
 #include <jansson.h>
@@ -30,7 +31,7 @@ static int has_file(const char *dir, const char *name) {
 }
 
 static int is_checkpoint(const char *dir) {
-  return has_file(dir, "config.json") || has_file(dir, "params.json");
+  return has_file(dir, "config.json") || has_file(dir, "params.json") || qd_gguf_known(dir);
 }
 
 // Another app may still be downloading, or have fetched only the config.
@@ -59,7 +60,7 @@ static int has_weights(const char *dir) {
     json_decref(index);
     return complete;
   }
-  return has_file(dir, "model.safetensors");
+  return has_file(dir, "model.safetensors") || qd_gguf_known(dir);
 }
 
 static void add(found_list *l, const char *name, const char *dir, const char *app) {

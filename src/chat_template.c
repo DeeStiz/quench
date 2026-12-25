@@ -2,6 +2,7 @@
 // transformers and the servers built on it give them.
 #include "chat_template.h"
 #include "chat_internal.h"
+#include "gguf_model.h"
 #include "jinja.h"
 
 #include <errno.h>
@@ -117,7 +118,7 @@ qc_template *qc_template_open(const char *directory, char *error, size_t error_s
   if (join_path(path, directory, "tokenizer_config.json", error, error_size))
     return NULL;
   // Without a limit, model_max_length is 1e30: too large for an integer here.
-  json_t *config = json_load_file(path, JSON_DECODE_INT_AS_REAL, NULL);
+  json_t *config = qd_load_model_json(path, JSON_DECODE_INT_AS_REAL, NULL);
   if (!json_is_object(config)) {
     json_decref(config);
     qc_fail(error, error_size, "cannot parse %s", path);

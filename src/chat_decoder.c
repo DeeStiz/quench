@@ -4,6 +4,7 @@
 // whether a prompt already opens <think>.
 #include "chat_internal.h"
 #include "chat_template.h"
+#include "gguf_model.h"
 
 #include <pthread.h>
 #include <stdio.h>
@@ -32,7 +33,7 @@ static void read_stops(decoder_chat *c, const qt_tokenizer *t) {
   for (size_t f = 0; f < sizeof files / sizeof *files; ++f) {
     char path[4096];
     int n = snprintf(path, sizeof path, "%s/%s", qt_directory(t), files[f]);
-    json_t *config = n > 0 && (size_t)n < sizeof path ? json_load_file(path, 0, NULL) : NULL;
+    json_t *config = n > 0 && (size_t)n < sizeof path ? qd_load_model_json(path, 0, NULL) : NULL;
     const json_t *eos = json_object_get(config, "eos_token_id");
     if (json_is_integer(eos))
       add_stop(c, json_integer_value(eos), qt_vocab(t));

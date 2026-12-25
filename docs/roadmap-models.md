@@ -4,9 +4,9 @@ What each format or model needs before Quench can run it, from Hugging Face conf
 
 ## Formats and dense models
 
-### GGUF v2/v3 follow-on (after PR [#303](https://github.com/DeeStiz/quench/commit/f0bc5abc6bf28246f91978c452594c221b7e64ad))
+### GGUF weights
 
-[src/gguf.h](../src/gguf.h) and [src/gguf.c](../src/gguf.c) implement header/directory parsing, checked tensor byte counts across scalar, K-quant, I-quant, ternary and MXFP4 types, EOF bounds checks, overlap detection and `quench inspect <file.gguf>`.
+[src/gguf.c](../src/gguf.c) reads the format: settings, tensor sizes for every type, bounds and overlap checks. [src/gguf_model.c](../src/gguf_model.c) presents a GGUF model as a folder with a `config.json`, a tokenizer and tensors under their original names, for every family that has [a table](adding-a-model.md#a-family-from-gguf). Qwen3 and Qwen4 have one. Weights that are packed in one of ggml's formats have no kernels yet, so only Qwen3 files in BF16 run. For the others `quench check` and `quench run` name the types that are missing.
 
 Verified on real files (header byte sums match `file_bytes` exactly):
 
@@ -16,9 +16,11 @@ Verified on real files (header byte sums match `file_bytes` exactly):
 | `flux3-image-klein-Q8_0.gguf` | 3 | *(empty)* | 359 | `Q8_0`: 258, `BF16`: 101 |
 | `Qwen3VL-4B-Instruct-Q8_0.gguf` | 3 | `qwen3vl` | 398 | `Q8_0`: 253, `F32`: 145 |
 
-Follow-on boundaries:
-1. Metadata & tokenizer extraction (`tokenizer.ggml.*` arrays in `qg_kv`) without pulling external dependencies.
-2. Offline converter (`tools/gguf_convert.py`) or native loader mapping GGML tensor names and block layouts (`Q4_K`/`Q6_K`/`Q8_0`/`MXFP4`) to Quench's affine or native block kernels, gated against `llama.cpp` / CPU oracle token IDs.
+What is left:
+
+1. Kernels for the K-quants and Q8_0, on the M5's matrix units and on M1 to M4. [3-bit trials](experiments.md#december-25-2026-3-bit-gguf-experts) are fast enough.
+2. For Qwen4, reading the n-gram table and its hash constants from the file. Both are still read from safetensors only.
+3. A comparison with llama.cpp on a real packed file.
 
 ### Mixed-bit MLX affine (`oQ4e` / `oQ3e`)
 

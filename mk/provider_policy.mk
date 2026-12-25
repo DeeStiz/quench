@@ -16,7 +16,7 @@ generate-options-test: build/generate_options_test
 
 portable-test: model-family-test provider-policy-test generate-options-test
 
-build/provider_policy_test: $(OBJ)/tests/provider_policy_test.o $(OBJ)/src/provider_policy.o $(OBJ)/src/model_family.o
+build/provider_policy_test: $(OBJ)/tests/provider_policy_test.o $(OBJ)/src/provider_policy.o $(OBJ)/src/model_family.o $(GGUF)
 	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -o $@
 
 # Links every layer that keys a table by family (chat, policy, registry) so a
@@ -24,7 +24,7 @@ build/provider_policy_test: $(OBJ)/tests/provider_policy_test.o $(OBJ)/src/provi
 build/model_family_test: $(OBJ)/tests/model_family_test.o $(OBJ)/src/provider_policy.o $(CHAT)
 	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -lm -o $@
 
-build/generate_options_test: $(OBJ)/tests/generate_options_test.o $(OBJ)/src/generate_options.o $(OBJ)/src/provider_policy.o $(OBJ)/src/model_family.o
+build/generate_options_test: $(OBJ)/tests/generate_options_test.o $(OBJ)/src/generate_options.o $(OBJ)/src/provider_policy.o $(OBJ)/src/model_family.o $(GGUF)
 	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -o $@
 
 .PHONY: optimization-policy-test
@@ -33,5 +33,5 @@ optimization-policy-test: build/optimization_policy_test
 
 portable-test: optimization-policy-test
 
-build/optimization_policy_test: $(OBJ)/tests/optimization_policy_test.o $(OBJ)/src/qwen4_config.o $(CHECKPOINT) $(OBJ)/src/hardware_common.o $(OBJ)/src/provider_policy.o $(OBJ)/src/model_family.o
+build/optimization_policy_test: $(OBJ)/tests/optimization_policy_test.o $(OBJ)/src/qwen4_config.o $(CHECKPOINT) $(OBJ)/src/hardware_common.o $(OBJ)/src/provider_policy.o $(OBJ)/src/model_family.o $(GGUF)
 	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -o $@
