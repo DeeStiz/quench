@@ -2,6 +2,45 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## December 25, 2026: the published Qwen4 Q3_K file
+
+**It works, and saves 5 GiB without a loss that the task suite can see.** The 16.6 GB main file of the Q3_K build of [Qwen4 GSQ-RCO](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) has the published checksum. Its n-gram table was not downloaded: the one used holds the installed model's 4-bit rows, packed again as Q8_0 behind the published header, so both models read the same rows.
+
+**Tasks.** The [full suite](evaluation.md) at low effort and temperature 0, with the same DFlash2 draft and server settings. The installed model ran on the live server.
+
+| | Installed oQ4 | Q3_K |
+| --- | ---: | ---: |
+| Passed, of 71 | 62 | 64 |
+| Output IDs | 26,580 | 27,755 |
+| Seconds | 106 | 130 |
+
+Four tasks changed to a pass and two to a failure (McNemar p = 0.69), so this shows no difference in either direction. Fewer than about six tasks would not be seen. The installed model is also an abliterated one, so more than the packing differs. The draft was trained for the installed weights, and it is not known how much of the 24 seconds comes from that, from longer replies or from a server that had just started.
+
+**Speed and memory** on 48 GiB M5 Max, one run each of 96 greedy IDs for six prompts of 5 to 3,050 tokens:
+
+| | Decode, tokens/s | Metal memory |
+| --- | ---: | ---: |
+| Installed oQ4, MTP drafts | 125–270 | 20.3–21.4 GiB |
+| Q3_K, MTP drafts | 135–281 | 15.1–16.3 GiB |
+| Q3_K, no drafts | 110–121 | 14.6–15.8 GiB |
+| llama.cpp 13368 on the same files, no drafts | 80–86 | not measured |
+
+**How it was run.** Every sample is in [the CSV](../benchmarks/qwen4-gguf-2026-12-25.csv), in the order they ran.
+
+- **Builds.** Quench at `a573276`, llama.cpp 1.2.0 build 13368 (`7b923e60a`), macOS 27.3, in an exclusive GPU window.
+- **Q3_K weights.** Revision `5b8788d17dd22efd7ba0b78c05ac2d02ce35a121`, main file SHA-256 `9dfb9b4696d471f16497e8053fd209550858f3dd64ebee7e2572a6e76cfc54f5`. The n-gram file made here is `92813c3629364e4b98c75436cb16b4e198bb9979912cdc40f277d07f11e24c8a`.
+- **oQ4 weights.** `Qwen4-35B-A3B-abliterated-oQ4-mtp`, `model.safetensors.index.json` SHA-256 `39da622cc8b059fd947c574cedde7a3c9b825eb5378ff15cc75e1cb7c976de14`.
+- **Prompts**, without a chat template: `The capital of France is`; `def fibonacci(n):` with the docstring `"""Return the n-th Fibonacci number."""`; `The lighthouse keeper had not spoken to anyone for eleven days when`; `Die wichtigsten Unterschiede zwischen Butter und Margarine sind`; the first 6,000 characters of `src/gguf.c`; and the first 9,000 of `docs/runtime.md`, a blank line and `In summary, the document above says that`. Both files are at `a573276`.
+- **Settings.** `quench-generate --ids-stdin --tokens 96 --no-autotune`, so a chunk of 2,048, BF16 prompts and cache, and depth-2 batched MTP with copied drafts, or `--mtp 0`. `llama-completion --temp 0 -no-cnv -c 8192 -b 2048 -ub 2048`. Each run is a new process with an empty context.
+- **Timing.** Decode is 95 IDs over the time after the first one, and for llama.cpp its own `eval time`. Loading is not in either.
+- **Limits.** One sample each, in a fixed order: Q3_K without drafts, Q3_K with, oQ4, and llama.cpp after all of those. Prompt times are not compared, because the first run of a prompt reads its n-gram rows from the SSD. Thermal state, swap and the complete output IDs were not kept. The numbers show that the speeds are close, not which model is faster.
+
+llama.cpp has MTP drafts too, which were not timed. Loading takes 4.6 s with the file in the file cache.
+
+**Replies against llama.cpp.** One of the six is the same to the end. The others part after 2, 22, 32, 89 and 113 characters, and both versions read as sensible continuations except one of llama.cpp's, which turns "The capital of France is" into a quiz. The scores at those places were not recorded, so it is not known whether they are near ties.
+
+`quench run` and the server work with the file, with tools and prompts of 6,000 tokens in the suite.
+
 ## December 25, 2026: Qwen4 from packed GGUF files
 
 **Built.** Qwen4 runs from GGUF files of mixed types, such as the GSQ-RCO builds. The experts stay in the file's mapping. New kernels read them in Q2_0, Q4_0, Q8_0 and Q2_K to Q6_K, with the same arguments and in the same places of the graph as the 4-bit MLX ones, so drafting, verification and prompts work alike. The kernels for prompts are instances of the existing templates, so M1 to M4 have them too. Every other matrix becomes what the oQ4 model has: 8-bit codes, and 6-bit ones for the output.
@@ -35,7 +74,7 @@ The 3,052 tokens were read in 0.60 s, as with the installed model (0.61 s), and 
 
 The output keeps 6 bits because the draft and score kernels read that format, which the installed model has too. An 8-bit output would need its own ones and 121 MiB more.
 
-Not tested: the published weights, `quench run` and the server with such a file, and a real M1 to M4.
+Not tested here: a real M1 to M4. The published weights, `quench run` and the server [came next](#december-25-2026-the-published-qwen4-q3_k-file).
 
 ## December 25, 2026: packed GGUF weights as 8-bit codes
 
