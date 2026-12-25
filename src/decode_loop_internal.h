@@ -33,7 +33,6 @@ enum {
   MAX_COPY = QD_VERIFY_ROWS - 1, // copied drafts in one verification
   HEADS = QD_PLE_HEADS,   // n-gram heads; the first PLE_PAIRS hash token pairs
   PLE_PAIRS = 8,
-  ROW = 80,     // packed PLE row: 64 code bytes, 8 scale bytes, 8 bias bytes
   MAX_SHARDS = QD_PLE_MAX_SHARDS,
   VOCAB = Q4_VOCAB_IDS,
   STREAMS = Q4_STREAMS, // one residual row
@@ -79,6 +78,7 @@ struct qd_decoder {
   const char *shard_base[MAX_SHARDS][3];
   uint64_t shard_limit[MAX_SHARDS][3];
   int ple_ready, ple_mapped;
+  uint32_t ple_fields; // pieces of a row
   int ple_spread; // tables hold one scale and bias per 64 values (mlx-lm)
   const qv_prompt *vision;
   // This step's row reads, for up to the model's largest chunk.

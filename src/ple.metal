@@ -82,6 +82,20 @@ kernel void ple_dequantize(device const uint *packed, device const FileBF16 *wei
   output[i] = value * bfloat(float(weight_scale[0]));
 }
 
+// Rows as GGUF stores them, with the table's scale folded in: BF16 values, or
+// four blocks of an FP16 scale and 32 signed bytes.
+kernel void ple_rows_bf16(device const bfloat *packed, device bfloat *output,
+                          constant uint *p [[buffer(15)]], uint i [[thread_position_in_grid]]) {
+  if (i < p[0] * 2048) output[i] = packed[i];
+}
+
+kernel void ple_rows_q8_0(device const char *packed, device bfloat *output,
+                          constant uint *p [[buffer(15)]], uint i [[thread_position_in_grid]]) {
+  if (i >= p[0] * 2048) return;
+  device const char *block = packed + i / 32 * 34;
+  output[i] = bfloat(float(*(device const half *)block) * float(block[2 + i % 32]));
+}
+
 // Each 2048-channel residual stream is normalized independently. Keep the
 // four adjacent FP32 squares per lane and both SIMD reductions in this order.
 kernel void ple_norm(device const bfloat *x, device const FileBF16 *weight,

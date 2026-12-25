@@ -5,7 +5,7 @@ build/gguf_test: $(OBJ)/tests/gguf_test.o $(OBJ)/src/gguf.o
 gguf-test: build/gguf_test
 	build/gguf_test
 
-GGUF_MODEL := $(CHECKPOINT) $(OBJ)/src/gguf_read.o $(OBJ)/src/weight_read.o $(TOKENIZER)
+GGUF_MODEL := $(CHECKPOINT) $(OBJ)/src/gguf_read.o $(OBJ)/src/weight_read.o $(OBJ)/src/qwen4_ple.o $(TOKENIZER)
 build/gguf_model_test: $(OBJ)/tests/gguf_model_test.o $(GGUF_MODEL)
 	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -lm -o $@
 

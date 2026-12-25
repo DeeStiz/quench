@@ -646,7 +646,8 @@ int qd_checkpoint_runnable(const qd_checkpoint *c, char *error, size_t error_siz
   uint64_t seen = 0;
   for (uint32_t i = 0; i < c->count; ++i) {
     uint32_t type = c->tensors[i].dtype - (uint32_t)QD_TYPE_GGML;
-    if (c->tensors[i].dtype < QD_TYPE_GGML || seen >> type & 1)
+    if (c->tensors[i].dtype < QD_TYPE_GGML || seen >> type & 1 ||
+        (c->tensors[i].component == QD_PLE && type == QG_TYPE_Q8_0)) // src/qwen4_ple.c reads it
       continue;
     seen |= 1ull << type;
     size_t n = strlen(types);

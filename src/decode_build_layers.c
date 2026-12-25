@@ -1419,8 +1419,11 @@ static uint32_t ple_block(qd_model *m, uint32_t hidden, uint32_t start,
   uint64_t padded = rows > 8 ? tile_rows(rows) : PADDED;
   uint32_t embedding = qd_db_alloc(m, (rows > 8 ? padded : rows) * HIDDEN * 2);
   uint32_t packed = m->ple_slot ? p->packed_alt : p->packed;
-  FLAT(m, "ple_dequantize", B(packed, p->scale, embedding), rows * HIDDEN,
-       P(rows));
+  if (m->ple_row == QD_PLE_ROW_Q4)
+    FLAT(m, "ple_dequantize", B(packed, p->scale, embedding), rows * HIDDEN, P(rows));
+  else
+    FLAT(m, m->ple_row == QD_PLE_ROW_BF16 ? "ple_rows_bf16" : "ple_rows_q8_0",
+         B(packed, embedding), rows * HIDDEN, P(rows));
   uint32_t key = ple_project(m, embedding, &p->key, rows);
   uint32_t values = ple_project(m, embedding, &p->value, rows);
   uint32_t keys = qd_db_alloc(m, rows * 8192 * 2);

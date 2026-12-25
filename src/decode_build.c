@@ -40,9 +40,19 @@ qd_model *qd_model_new_hooks(uint32_t capacity, uint32_t layers,
   m->capacity = capacity;
   m->layers = layers;
   m->ple_layer = ple_layer;
+  m->ple_row = QD_PLE_ROW_Q4;
   memcpy(m->kinds, kinds, layers);
   return m;
 }
+
+int qd_model_set_ple_row(qd_model *m, uint64_t bytes) {
+  if (bytes != QD_PLE_ROW_Q4 && bytes != QD_PLE_ROW_Q8_0 && bytes != QD_PLE_ROW_BF16)
+    return qd_db_fail(m, "n-gram rows of %llu bytes", (unsigned long long)bytes);
+  m->ple_row = (uint32_t)bytes;
+  return 0;
+}
+
+uint32_t qd_model_ple_row(const qd_model *m) { return m->ple_row; }
 
 void qd_db_set_meta(qd_model *m, const char *name, uint8_t dtype, uint32_t rank,
                     uint64_t rows, uint64_t columns) {
@@ -499,19 +509,21 @@ int qd_prepare(qd_model *m) {
   char base[96];
   snprintf(base, sizeof base, "language_model.model.layers.%u.ple", m->ple_layer);
   // The largest prefill chunk's rows of 16 packed n-gram rows.
-  uint32_t chunk = m->max_rows > 8 ? m->max_rows : 8;
+  uint32_t chunk = m->max_rows > 8 ? m->max_rows : 8, row = 16 * m->ple_row;
   if (m->own_state && !slot(m, "ple.packed")->name)
-    role(m, (uint64_t)chunk * 16 * 80, "ple.packed");
-  p->packed = qd_db_need(m, 16 * 80, "ple.packed");
+    role(m, (uint64_t)chunk * row, "ple.packed");
+  p->packed = qd_db_need(m, row, "ple.packed");
   p->packed_alt = m->own_state
-                      ? role(m, (uint64_t)chunk * 16 * 80, "ple.packed.1")
+                      ? role(m, (uint64_t)chunk * row, "ple.packed.1")
                       : p->packed;
   {
     const binding *packed = find(m, "ple.packed");
-    m->ple_rows = packed ? (uint32_t)(packed->size / (16 * 80)) : 0;
+    m->ple_rows = packed ? (uint32_t)(packed->size / row) : 0;
   }
   p->conv_state = role(m, Q4_PLE_CONV_STATE * 2, "ple.conv_state");
-  p->scale = weight(m, QD_TYPE_BF16, 1, 0, 0, "%s.ple_embedding.ngram_embedding.weight_scale", base);
+  // GGUF's rows have the scale folded in.
+  if (m->ple_row == QD_PLE_ROW_Q4)
+    p->scale = weight(m, QD_TYPE_BF16, 1, 0, 0, "%s.ple_embedding.ngram_embedding.weight_scale", base);
   p->conv1d = weight(m, QD_TYPE_BF16, STREAMS, Q4_PLE_CONV_KERNEL, 1, "%s.conv1d.weight", base);
   char name[160];
   snprintf(name, sizeof name, "%s.key_proj", base);

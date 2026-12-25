@@ -243,6 +243,8 @@ static int builder_scratch(const qd_plan_source *s, const qd_plan_settings *o,
   int mlx = 0, scale = 0, rc = 0;
   for (uint32_t i = 0, n = qd_checkpoint_count(s->checkpoint); i < n && !rc; ++i) {
     const qd_tensor *t = qd_checkpoint_tensor(s->checkpoint, i);
+    if (t->component == QD_PLE && ends_with(t->name, ".ngram_embedding.weight") && t->rows)
+      rc = qd_model_set_ple_row(m, t->bytes / t->rows);
     if (t->component != QD_BACKBONE && !(o->depth && t->component == QD_MTP))
       continue;
     char renamed[320];

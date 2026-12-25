@@ -31,6 +31,10 @@ qd_model *qd_model_new_hooks(uint32_t capacity, uint32_t layers,
                              const uint8_t *kinds, uint32_t ple_layer,
                              const qd_stage_hooks *hooks);
 void qd_model_free(qd_model *m);
+// Bytes of the n-gram table's rows (ple_layout.h), 80 unless set. Set it
+// before anything is built.
+int qd_model_set_ple_row(qd_model *m, uint64_t bytes);
+uint32_t qd_model_ple_row(const qd_model *m);
 const char *qd_error(const qd_model *m);
 
 int qd_build_prefill(qd_model *m, uint32_t position, uint32_t bank,

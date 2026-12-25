@@ -256,7 +256,8 @@ static int setup(qd_engine *e, const char *directory, const char *metallib) {
     return -1;
   if (!(e->model = qd_model_new(o->capacity, c->layers, kinds, c->ple_layer)))
     return fail(error, size, "invalid capacity %u", o->capacity);
-  if (qd_model_bind_weights(e->model, e->backbone) ||
+  if (qd_model_set_ple_row(e->model, e->ple.row) ||
+      qd_model_bind_weights(e->model, e->backbone) ||
       (e->mtp && qd_model_bind_weights(e->model, e->mtp)) ||
       (e->dflash && qd_dflash_bind(e->model, e->dflash)))
     return model_error(e, "bind weights");

@@ -2,6 +2,16 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## December 25, 2026: Qwen4's n-gram table from GGUF
+
+**Built.** The engine reads the table from GGUF in Q8_0 (136 bytes a row, 21.8 GB) and BF16 (256 bytes, 41.0 GB), the two builds that exist. GGUF has one tensor of whole rows where other exports have shards with separate scales, so a row is one read instead of three. The hash constants come from the file's settings. The width of a row picks the buffer size and the kernel. The converter folds the table's scale into the values, so these rows need none.
+
+**The installed 4-bit table holds the same rows.** The hash constants, the head sizes and the 160,003,584 rows are the same as in the installed Qwen4. The first 480 rows of the real Q8_0 file, a 64 KB download, differ from the installed ones by 8% of their size (cosine 0.997), as expected from 4-bit rounding. A test of the packed weights can therefore make its table from the installed one instead of downloading 22 GB.
+
+**Checked.** The reader accepts the real file's header and places the table exactly up to the end of the file. The graphs for the installed format are the same as before, operation by operation, on synthetic models. `make ple-rows-gpu-test` compares both kernels with exact values.
+
+Not tested: a reply with a GGUF table. The rest of such a model is packed in types that still have no kernels.
+
 ## December 25, 2026: reading GGUF models
 
 **Built.** A folder with a GGUF model works like any other model folder for the families that have [a table](adding-a-model.md#a-family-from-gguf), Qwen3 and Qwen4 so far. Packed weights still need kernels, so of these only Qwen3 in BF16 runs.
