@@ -13,7 +13,7 @@ static const help_line k_help[] = {
     {"Common", NULL},
     {"--port N, --host ADDR", "Listening address (127.0.0.1:8090)"},
     {"--capacity [NAME=]N|max", "Context length; max is the most that fits (set per model)"},
-    {"--dflash DIR", "Draft model for faster replies (Qwen4, Muse Glimmer, LFM3)"},
+    {"--dflash DIR", "Draft model for faster replies (Qwen4, Qwen3.8 27B, Muse Glimmer, LFM3)"},
     {"--alt-model [NAME=]MODEL", "Another chat model to switch to; repeatable"},
     {"--models-dir DIR", "Offer every supported chat model in a folder"},
     {"--model-name NAME", "Name clients use for MODEL (its folder name)"},

@@ -88,6 +88,41 @@ def qwen35(hidden, intermediate, tied):
         "rope_parameters": {"rope_theta": 10000000, "partial_rotary_factor": 0.25}}}
 
 
+# A DFlash2 draft in the format of Qwen3.8 27B's, at QWEN35's widths.
+QWEN35_DRAFT = {
+    "architectures": ["DFlash2DraftModel"], "model_type": "qwen3", "is_causal": False,
+    "attention_bias": False, "hidden_act": "silu",
+    "hidden_size": 2048, "intermediate_size": 4096, "vocab_size": 4096, "num_hidden_layers": 5,
+    "num_attention_heads": 16, "num_key_value_heads": 8, "head_dim": 128, "rms_norm_eps": 1e-6,
+    "layer_types": ["sliding_attention"] * 5, "sliding_window": 2048, "use_sliding_window": True,
+    "rope_parameters": {"rope_theta": 10000000, "rope_type": "default"},
+    "dflash_config": {"block_size": 8, "conv_group_size": 16, "conv_kernel_size": 2,
+                      "mask_token_id": 4090, "selector_rank": 256, "selector_top_k": 16,
+                      "target_layer_ids": [1, 4, 7, 10, 13]}}
+
+
+def qwen35_draft_tensors(hidden, inter, vocab):
+    q, kv, conv = 2048, 1024, hidden // 4
+    tensors = [("fc.weight", [hidden, 5 * hidden]), ("hidden_norm.weight", [hidden]),
+               ("norm.weight", [hidden]),
+               ("candidate_selector.hidden_projection.weight", [256, hidden]),
+               ("candidate_selector.predecessor_codebook", [vocab, 256]),
+               ("candidate_selector.successor_codebook", [vocab, 256])]
+    for i in range(5):
+        tensors += [(f"layers.{i}.{name}", shape) for name, shape in (
+            ("input_layernorm.weight", [hidden]), ("post_attention_layernorm.weight", [hidden]),
+            ("self_attn.q_norm.weight", [128]), ("self_attn.k_norm.weight", [128]),
+            ("self_attn.q_proj.weight", [q, hidden]), ("self_attn.k_proj.weight", [kv, hidden]),
+            ("self_attn.v_proj.weight", [kv, hidden]), ("self_attn.o_proj.weight", [hidden, q]),
+            ("mlp.gate_proj.weight", [inter, hidden]), ("mlp.up_proj.weight", [inter, hidden]),
+            ("mlp.down_proj.weight", [hidden, inter]),
+            ("attention_conv.kernel_projection.weight", [conv, hidden]),
+            ("mlp_conv.kernel_projection.weight", [conv, hidden]),
+            ("attention_conv.base_kernel", [2, 2, hidden]),
+            ("mlp_conv.base_kernel", [2, 2, hidden]))]
+    return [(name, "BF16", shape) for name, shape in tensors]
+
+
 # Inkling-2 Mini's text_config.
 INKLING = {"model_type": "inkling2_loop", "eos_token_id": 200006, "text_config": {
     "model_type": "inkling2_loop_text", "hidden_size": 2304, "num_hidden_layers": 24,
@@ -599,6 +634,42 @@ class Check(unittest.TestCase):
         write_model(self.root / "q35-mtp", QWEN35, [text, draft], index=False)
         same, _ = self.check(str(self.root / "q35-mtp"), "--memory-gib", "64", code=0)
         self.assertEqual(same["weights"], plan["weights"])
+
+    def test_qwen35_dflash2(self):
+        write_model(self.root / "q35d", QWEN35, [("language_model.w", "BF16", [64])], index=False)
+        model = str(self.root / "q35d")
+
+        def check(config={}, drop=None, options=(), layers=16, code=0):
+            draft = self.root / "draft35"
+            tensors = [t for t in qwen35_draft_tensors(2048, 4096, 4096) if t[0] != drop]
+            write_model(draft, {**QWEN35_DRAFT, **config}, tensors, index=False)
+            return self.check(model, "--dflash", str(draft), "--memory-gib", "64", *options,
+                              code=code)
+
+        size = ("--capacity", "8192", "--chunk", "2048")
+        plain, _ = self.check(model, "--memory-gib", "64", "--plain", *size, code=0)
+        plan, _ = check(options=size)
+        self.assertEqual(plan["drafts"], "dflash2")
+        # The projections are packed to 4 bits: 4.5 bits a weight with scales.
+        packed = 5 * (2 * 2048 * 2048 + 2 * 1024 * 2048 + 3 * 4096 * 2048)
+        self.assertGreater(plan["draft_weights"], packed * 9 // 16)
+        self.assertLess(plan["draft_weights"], packed * 2)
+        # Its K and V keep a window, so the context's own cache is all that grows.
+        self.assertEqual(plan["kv_bytes"], plain["kv_bytes"])
+        rings = 10 * pg((2048 + 8) * 8 * 128 * 2)
+        self.assertGreater(plan["state"], plain["state"] + rings)
+        larger, _ = check(options=("--capacity", "16384", "--chunk", "2048"))
+        self.assertEqual(larger["state"], plan["state"])
+        for config, drop, options, message in (
+                ({}, "norm.weight", (), "missing tensor norm.weight"),
+                ({"hidden_size": 1024}, None, (), "hidden_size"),
+                ({"is_causal": True}, None, (), "not a DFlash2 model for Qwen3.5"),
+                ({"dflash_config": {**QWEN35_DRAFT["dflash_config"],
+                                    "target_layer_ids": [1, 4, 7, 10, 16]}}, None, (),
+                 "target_layer_ids"),
+                ({}, None, ("--kv-cache", "nvfp4"), "--kv-cache bf16")):
+            _, r = check(config, drop, options, code=2)
+            self.assertIn(message, r.stderr)
 
     def test_layer_lists_follow_the_engine(self):
         # Nemotron-H: the engine reads hybrid_override_pattern, layers_block_type

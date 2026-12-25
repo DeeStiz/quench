@@ -2,6 +2,30 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## December 24, 2026: a DFlash2 draft for Qwen3.8 27B
+
+**Kept.** With [its draft model](server-api.md#qwen38-27b-with-a-dflash2-draft), the 27B wrote 59.9 tokens/s instead of 32.4 on six short requests, and every reply had the same IDs as plain decoding.
+
+`tests/qwen35_draft_bench.c` ran each prompt plainly and then with the draft in one process on the 48 GiB M5 Max, with the live server stopped, BF16 KV and copied drafts off. The files were `Qwen3.8-27B-4bit` and `z-lab/Qwen3.8-27B-DFlash2` at revision `50307d4c4cde`. Each prompt was run once, 200 new tokens each way. Swap did not change and macOS gave no thermal warning. Sampled replies used temperature 0.7, top-p 0.95, top-k 20 and one seed.
+
+| Request | Prompt IDs | Greedy, tokens/s | Accepted | Sampled, tokens/s | Accepted |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Write a Python class with tests | 37 | 32.0 → 96.1 | 166 of 225 | 33.1 → 86.4 | 162 of 252 |
+| Word problem, thinking | 53 | 32.5 → 91.2 | 168 of 216 | 32.6 → 77.8 | 162 of 255 |
+| List as JSON | 30 | 32.7 → 93.1 | 165 of 230 | 32.4 → 88.5 | 164 of 234 |
+| Review a C file | 1,347 | 32.9 → 50.3 | 139 of 385 | 32.6 → 48.5 | 136 of 375 |
+| Write a shell script, thinking | 31 | 32.6 → 49.5 | 136 of 390 | 32.7 → 51.0 | 138 of 375 |
+| Short story | 26 | 31.7 → 35.8 | 113 of 474 | 32.4 → 34.7 | 110 of 506 |
+| All | | 32.4 → 59.9 | | 32.6 → 57.3 | |
+
+Median step times at position 2,048, 15 runs each: 31.0 ms for one plain row, 7.2 ms for a pass of the draft, and 51.3, 51.9, 52.3, 53.1, 53.8, 54.6 and 55.4 ms to verify two to eight rows. A row more costs next to nothing, so most passes check all eight. A plain step runs when the draft's confidence promises less than it would give. These times set the two constants in `propose` (`src/qwen35.c`). The bench used the unrounded values.
+
+A second run compared 64-token replies with plain decoding when a conversation was continued, parked and paused, and when a reply ended on the last of 4,096 positions, which is past the draft's window of 2,048. All had the same IDs, with copied drafts on as well (`tests/qwen35_draft_test.py`).
+
+LFM3's draft code became the shared `src/block_draft.c`. `make lfm3-state-test` still passes.
+
+Not measured: long conversations, longer replies, Macs other than the M5 Max, and the published speeds of other engines on the same prompts.
+
 ## December 24, 2026 — Prefill on fallback hardware
 
 **Kept: matrix kernels for attention, the experts and the shared layout. Dropped: choosing four-row chunks on them.** The numbers for both are [below](#four-rows-against-wide-chunks).

@@ -2,7 +2,7 @@
 // synthetic checkpoints in both published layouts. No GPU, no model.
 #include "../src/affine_quantize.h"
 #include "../src/lfm3_config.h"
-#include "../src/lfm3_draft.h"
+#include "../src/lfm3_graph.h"
 #include "../src/model_plan.h"
 
 #include <assert.h>
@@ -215,7 +215,7 @@ static uint32_t count_ops(const qd_op *ops, uint32_t n, const char *kernel) {
 static int number_packed(void *context, q35_matrix *w, const char *name, uint32_t rows,
                          uint32_t columns) {
   int *next = context;
-  assert(w->bits == LFM3_DRAFT_BITS && !lfm3_draft_stored(name) && rows && columns);
+  assert(w->bits == BLOCK_DRAFT_BITS && !block_draft_stored(name) && rows && columns);
   w->weight = (uint32_t)++*next, w->scales = (uint32_t)++*next, w->biases = (uint32_t)++*next;
   return 0;
 }
@@ -227,20 +227,24 @@ static void check_graph(const char *dir, const char *draft_dir) {
   assert(g && ops && plan && !lfm3_ops_register() && !lfm3_ops_register());
   assert(!lfm3_config_load(dir, &g->c, g->error, sizeof g->error));
   int next = 0;
-  lfm3_draft d;
+  block_draft d;
   if (draft_dir) {
-    assert(lfm3_draft_detect(draft_dir) && !lfm3_draft_detect(dir));
-    qd_checkpoint *ck = lfm3_draft_open(draft_dir, &g->c, &d, g->error, sizeof g->error);
+    const block_draft_target target = lfm3_draft_target(&g->c);
+    assert(!block_draft_open(dir, &target, &d, g->error, sizeof g->error));
+    qd_checkpoint *ck = block_draft_open(draft_dir, &target, &d, g->error, sizeof g->error);
     if (!ck)
       fprintf(stderr, "%s\n", g->error);
     assert(ck);
     qd_checkpoint_close(ck);
-    assert(!lfm3_draft_bind(&d, number, &next, g->error, sizeof g->error));
-    assert(!lfm3_draft_packed(&d, number_packed, &next));
-    for (int i = 0; i < LFM3_DRAFT_LAYERS; ++i)
+    assert(!block_draft_bind(&d, number, &next, g->error, sizeof g->error));
+    assert(!block_draft_packed(&d, number_packed, &next));
+    for (int i = 0; i < BLOCK_DRAFT_LAYERS; ++i)
       d.layer[i].kc = (uint32_t)++next, d.layer[i].vc = (uint32_t)++next;
     d.ids = (uint32_t)++next, d.proj = (uint32_t)++next;
     d.top_ids = (uint32_t)++next, d.top_logits = (uint32_t)++next;
+    d.dummy = (uint32_t)++next;
+    block_draft_size(&d, 1024, 128);
+    assert(d.slots == 1024 + 16);
     g->draft = &d;
   }
   g->scratch.create = counter;
@@ -268,17 +272,19 @@ static void check_graph(const char *dir, const char *draft_dir) {
       // Every layer keeps its state; without logits the last one stops there.
       assert(count_ops(ops, n, "lfm3_conv_keep") == 6);
       assert(count_ops(ops, n, "lfm3_conv") == (mode ? 6u : 5u));
-      assert(count_ops(ops, n, "mg15_kv_append") == (draft_dir ? 2u + LFM3_DRAFT_LAYERS : 2u));
-      assert(count_ops(ops, n, "mg15_draft_tap") == (draft_dir ? LFM3_DRAFT_TAPS : 0u));
+      assert(count_ops(ops, n, "mg15_kv_append") == (draft_dir ? 2u + BLOCK_DRAFT_LAYERS : 2u));
+      assert(count_ops(ops, n, "mg15_draft_tap") == (draft_dir ? BLOCK_DRAFT_TAPS : 0u));
       assert(!count_ops(ops, n, "q35_argmax") == (mode != 1));
     }
-  for (uint32_t slots = 1; draft_dir && slots <= LFM3_DRAFT_SLOTS; ++slots)
-    for (uint32_t at = 0; at < 1024; at += 341) {
-      assert(!lfm3_draft_graph(g, at, slots, ops, LFM3_MAX_OPS, &n));
-      assert(!qd_plan_ops(ops, n, plan));
-      assert(count_ops(ops, n, "mg15_draft_conv") == 4u * LFM3_DRAFT_LAYERS);
-    }
-  assert(!draft_dir || lfm3_draft_graph(g, 0, LFM3_DRAFT_SLOTS + 1, ops, LFM3_MAX_OPS, &n));
+  for (uint32_t at = 0; draft_dir && at < 1024; at += 341) {
+    assert(!block_draft_graph(&d, &g->scratch, at, ops, LFM3_MAX_OPS, &n, g->error,
+                              sizeof g->error));
+    assert(!qd_plan_ops(ops, n, plan));
+    assert(count_ops(ops, n, "mg15_draft_conv") == 4u * BLOCK_DRAFT_LAYERS);
+    assert(count_ops(ops, n, "q35_rope") == 2u * BLOCK_DRAFT_LAYERS);
+  }
+  assert(!draft_dir || block_draft_graph(&d, &g->scratch, 1024, ops, LFM3_MAX_OPS, &n, g->error,
+                                         sizeof g->error));
   // Layers may differ in format: a packed MLP first, then BF16, then one whose
   // gate and up projection differ. Those two take the separate projections.
   g->layer[0].gate = g->layer[0].up = (q35_matrix){.bits = 4, .group = 32};
@@ -377,9 +383,10 @@ int main(void) {
                {3, NULL, "target_layer_ids[4]"},
                {4, "layers.3.mlp.w2.weight", "missing tensor layers.3.mlp.w2.weight"}};
     for (size_t i = 0; i < sizeof bad / sizeof *bad; ++i) {
-      lfm3_draft d;
+      block_draft d;
+      const block_draft_target target = lfm3_draft_target(&c);
       write_draft(draft, bad[i].tap, bad[i].skip);
-      assert(!lfm3_draft_open(draft, &c, &d, error, sizeof error));
+      assert(!block_draft_open(draft, &target, &d, error, sizeof error));
       assert(strstr(error, bad[i].message));
     }
     qd_plan_close(p);

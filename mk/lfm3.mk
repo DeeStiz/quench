@@ -1,7 +1,7 @@
 # Liquid LFM3-VL text decoder (QD_ARCH_LFM3, docs/lfm3.md): config and tensor
 # check, forward graph and adapter. Attention, norms and projections are the
 # shared q35_* and mg15_* kernels; only the gated short convolution is its own.
-ENGINE_SOURCES += src/lfm3_config.c src/lfm3_graph.c src/lfm3_draft.c src/affine_quantize.c src/lfm3.c
+ENGINE_SOURCES += src/lfm3_config.c src/lfm3_graph.c src/lfm3.c
 STAGE_AIR += build/lfm3.air
 
 LFM3_MODEL ?= $(HOME)/models/LFM3-VL-2B-MLX-4bit

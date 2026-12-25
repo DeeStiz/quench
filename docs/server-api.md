@@ -62,6 +62,22 @@ Decode steps and copied-draft verification use [`src/qwen35_step.metal`](../src/
 
 These kernels round to BF16 less often than the row kernels, so a decoded ID's logits differ slightly from a prefill of the same IDs, which is a second way a resumed conversation can differ from a fresh one. A block of copied drafts gives each row the bits of a one-row step, so copies never change the output. Set `QUENCH_QWEN35_DECODE=rows` to decode on the row kernels. `make qwen35-decode-accuracy QWEN35_MODEL=DIR` holds the decode kernels to them on a real checkpoint and compares runs with and without copies.
 
+#### Qwen3.8 27B with a DFlash2 draft
+
+Qwen3.8 27B writes [1.8 times as fast](experiments.md#december-24-2026-a-dflash2-draft-for-qwen38-27b) with its draft model, and its replies stay the same:
+
+```sh
+hf download z-lab/Qwen3.8-27B-DFlash2 --local-dir ~/.quench/models/Qwen3.8-27B-DFlash2
+quench serve Qwen3.8-27B-4bit
+```
+
+`quench serve` finds the draft by its shape. With `quench-server`, pass `--dflash DIR`, or `--alt-dflash NAME=DIR` for an alternate. The draft proposes up to seven tokens at once and the 27B checks them in one pass. When the draft is unsure of its first tokens, a plain step is cheaper and runs instead. [Copied drafts](copy-drafts.md) still go first when the reply repeats earlier text.
+
+- The draft takes 1.7 GiB more memory: its projections are packed to 4 bits while loading, and it remembers the last 2,048 positions. Those are saved with a conversation when it is reused, parked or paused.
+- `--dflash-max-rows` (2–8, default 8) limits the tokens checked in one pass, the pending one included.
+- It needs BF16 KV, and only fits a model of the 27B's size. Models with a loop, such as Sabi-Noema, refuse it.
+- Requests with images, restricted heads or hidden taps decode plainly.
+
 #### Qwen3.5 weight formats
 
 The dense Qwen3.5 and Qwen3.8 models load from BF16 files and from MLX files:

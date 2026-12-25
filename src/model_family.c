@@ -86,7 +86,9 @@ static const qd_model_family k_families[] = {
                 {NULL, "qwen3_5_text"}),
         .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING | QD_CAP_REPETITION | QD_CAP_REUSE |
                         QD_CAP_PARK | QD_CAP_IMAGE | QD_CAP_LOOP_DEPTH | QD_CAP_COPIES |
-                        QD_CAP_NVFP4,
+                        QD_CAP_NVFP4 | QD_CAP_DFLASH,
+        .dflash_min_rows = 2,
+        .dflash_max_rows = 8, // Q35_VERIFY_ROWS
     },
     {
         .arch = QD_ARCH_GEMMA4,

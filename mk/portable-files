@@ -274,8 +274,12 @@ src/lfm3_config.c
 src/lfm3_config.h
 src/lfm3_graph.c
 src/lfm3_graph.h
-src/lfm3_draft.c
-src/lfm3_draft.h
+src/block_draft.c
+src/block_draft.h
+src/block_draft_run.h
+src/plan_block_draft.c
+src/plan_block_draft.h
+mk/block_draft.mk
 src/plan_lfm3.c
 src/chat_decoder.c
 src/chat_late_system.c

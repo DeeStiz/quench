@@ -1,19 +1,12 @@
 // Memory plan for LFM3: weights from the shared binder, the adapter's state
 // buffers (src/lfm3.c) and its graph builder on a counting pool.
-#include "lfm3_draft.h"
+#include "lfm3_graph.h"
+#include "plan_block_draft.h"
 #include "verify_width.h"
 #include "model_plan_internal.h"
 
 #include <stdio.h>
 #include <stdlib.h>
-
-static int packed_bytes(void *context, q35_matrix *w, const char *name, uint32_t rows,
-                        uint32_t columns) {
-  uint64_t n = (uint64_t)rows * columns;
-  (void)name;
-  *(uint64_t *)context += qd_pg(n * w->bits / 8u) + 2u * qd_pg(n / w->group * 2u);
-  return 0;
-}
 
 static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory_plan *p,
                    char *error, size_t size) {
@@ -30,22 +23,10 @@ static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   if (!o->dflash_dir)
     return 0;
   lfm3_config c;
-  lfm3_draft d;
   if (lfm3_config_load(s->directory, &c, error, size))
     return -1;
-  qd_checkpoint *ck = lfm3_draft_open(o->dflash_dir, &c, &d, error, size);
-  if (!ck)
-    return -1;
-  int st = qd_plan_bind_selected(ck, QD_BACKBONE, lfm3_draft_stored, &b);
-  lfm3_draft_packed(&d, packed_bytes, &b.total);
-  qd_checkpoint_close(ck);
-  if (st) {
-    snprintf(error, size, "out of memory");
-    return -1;
-  }
-  p->draft_weights = b.total;
-  p->largest_buffer = qd_max64(p->largest_buffer, b.largest);
-  return 0;
+  const block_draft_target target = lfm3_draft_target(&c);
+  return qd_plan_draft_weights(o->dflash_dir, &target, p, error, size);
 }
 
 static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory_plan *p,
@@ -72,18 +53,10 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
     if (full)
       p->per_position += 4ull * lfm3_kv_dim(&c);
   }
-  lfm3_draft d;
-  if (o->dflash_dir) {
-    qd_checkpoint *ck = lfm3_draft_open(o->dflash_dir, &c, &d, error, size);
-    if (!ck)
-      return -1;
-    qd_checkpoint_close(ck);
-    for (uint32_t i = 0; i < 2u * LFM3_DRAFT_LAYERS; ++i)
-      qd_plan_add(p, &p->kv, qd_pg(lfm3_draft_kv_bytes(&d, cap)));
-    p->per_position += 4ull * LFM3_DRAFT_LAYERS * d.kv_heads * LFM3_HEAD_DIM;
-    p->state += qd_pg(LFM3_DRAFT_BLOCK * 4u) + qd_pg(LFM3_DRAFT_SLOTS * LFM3_DRAFT_RANK * 2u) +
-                2u * qd_pg(LFM3_DRAFT_SLOTS * LFM3_DRAFT_TOPK * 4u);
-  }
+  block_draft d;
+  const block_draft_target target = lfm3_draft_target(&c);
+  if (o->dflash_dir && qd_plan_draft_state(o->dflash_dir, &target, cap, o->chunk, &d, p, error, size))
+    return -1;
   qd_plan_add(p, &p->state, qd_pg((uint64_t)rows * c.vocab * 2u));
   p->state += qd_pg((uint64_t)chunk * 4u) + qd_pg(256) + qd_pg(64) +
               qd_pg((c.vocab + Q35_ARGMAX_SPAN - 1u) / Q35_ARGMAX_SPAN * 8u) +

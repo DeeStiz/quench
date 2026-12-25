@@ -1,6 +1,7 @@
 // Qwen3.5 memory plan (src/qwen35.c): its own binder maps 8-byte aligned
 // tensors in spans of at most 1 GiB that need not be contiguous.
 #include "model_plan_internal.h"
+#include "plan_block_draft.h"
 #include "verify_width.h"
 #include "qwen35.h"
 #include "qwen35_forward.h"
@@ -65,9 +66,24 @@ static int by_place(const void *a, const void *b) {
   return s ? s : (x->offset > y->offset) - (x->offset < y->offset);
 }
 
+// What a draft must fit, after q35_open's checks of the options it needs.
+static int draft_target(const qd_plan_source *s, const qd_plan_settings *o,
+                        block_draft_target *target, char *error, size_t size) {
+  q35_config c;
+  loop_info loop;
+  if (q35_config_load(s->directory, &c, error, size) || read_loop(s->directory, &loop, error, size))
+    return -1;
+  if (o->nvfp4 || loop.schedule.present) {
+    snprintf(error, size, o->nvfp4 ? "Qwen3.5 drafts with --dflash require --kv-cache bf16"
+                                   : "Qwen3.5 models with a loop take no DFlash2 draft");
+    return -1;
+  }
+  *target = q35_draft_target(&c);
+  return 0;
+}
+
 static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory_plan *p,
                    char *error, size_t size) {
-  (void)o;
   loop_info loop;
   if (read_loop(s->directory, &loop, error, size))
     return -1;
@@ -114,7 +130,13 @@ static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
     }
   }
   free(t);
-  return 0;
+  block_draft_target target;
+  if (!o->dflash_dir)
+    return 0;
+  return draft_target(s, o, &target, error, size) ||
+                 qd_plan_draft_weights(o->dflash_dir, &target, p, error, size)
+             ? -1
+             : 0;
 }
 
 // QUENCH_LOOP_DEPTH as the engine reads it (src/qwen35.c): 0 for the
@@ -128,6 +150,9 @@ static uint32_t loop_depth(void) {
 static int copies(const qd_plan_settings *o) {
   return o->copy_gram && o->batch_verify && !o->nvfp4;
 }
+
+// Whether the engine keeps what verify blocks need, for drafts of either kind.
+static int verifies(const qd_plan_settings *o) { return copies(o) || o->dflash_dir; }
 
 // Graph scratch: the adapter's own graph builder (src/qwen35_forward.c) on a
 // pool that only counts, over the steps an engine takes. A step's requests
@@ -144,8 +169,8 @@ static int step(q35_plan *w, uint32_t start, uint32_t rows, int logits) {
   return q35_forward_build(&w->f, start, rows, logits, w->ops, Q35_MAX_OPS, &count);
 }
 
-static int scratch(const qd_plan_source *s, const qd_plan_settings *o, qd_memory_plan *p,
-                   char *error, size_t size) {
+static int scratch(const qd_plan_source *s, const qd_plan_settings *o, const block_draft *draft,
+                   qd_memory_plan *p, char *error, size_t size) {
   q35_plan *w = calloc(1, sizeof *w);
   if (!w) {
     snprintf(error, size, "out of memory");
@@ -167,8 +192,9 @@ static int scratch(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
     f->io_ids = f->dummy = f->logits = f->pairs = f->token = f->allow = QD_PLAN_HANDLE;
     f->scratch = qd_plan_pool(&w->counter, 0);
     f->step = q35_forward_steps(f);
+    f->draft = draft;
     // The graphs the engine builds when it opens.
-    st = q35_forward_prime(f, o->chunk, copies(o), w->ops, Q35_MAX_OPS);
+    st = q35_forward_prime(f, o->chunk, verifies(o), w->ops, Q35_MAX_OPS);
     if (!st && o->prompt) {
       // One request: the prompt in chunks, then one row per further output ID.
       int last = 0;
@@ -239,7 +265,7 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
     return -1;
   }
   // Cached rows (src/qwen35.c alloc_state): BF16, or NVFP4 (D / 2 + D / 8).
-  uint32_t k = qd_work_rows(o->chunk, copies(o) ? Q35_VERIFY_ROWS : 1u, o->capacity);
+  uint32_t k = qd_work_rows(o->chunk, verifies(o) ? Q35_VERIFY_ROWS : 1u, o->capacity);
   uint64_t c = o->capacity, row = o->nvfp4 ? hd / 2 + hd / 8 : hd * 2;
   uint64_t layer_kv = qd_pg(nkv * c * row);
   p->kv = 2 * full * layer_kv;
@@ -250,17 +276,23 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
              2 * qd_pg(4 * k) + qd_pg(256) + qd_pg(2 * vocab) +
              qd_pg((vocab + 4095) / 4096 * 8) + qd_pg(64) + qd_pg((vocab + 31) / 32 * 4) +
              (1u << 20);
-  // Copied drafts (src/qwen35.c alloc_state): per GatedDeltaNet visit the
+  // Drafts (src/qwen35.c alloc_state): per GatedDeltaNet visit the
   // state before a verify block and the block's qkv, conv, a and b rows;
   // eight logits rows and the per-row argmax. NVFP4 KV decodes plainly.
-  if (copies(o)) {
+  if (verifies(o)) {
     uint64_t cd = 2 * kh * kd + vh * vd, rows = 8;
     p->state += linear * (qd_pg((kernel - 1) * cd * 2) + qd_pg(vh * vd * kd * 4) +
                           2 * qd_pg(rows * cd * 2) + 2 * qd_pg(rows * vh * 2)) +
                 qd_pg(rows * 2 * vocab) - qd_pg(2 * vocab) + 2 * qd_pg(rows * 64 * 4) +
                 qd_pg(rows * 4);
   }
-  return scratch(s, o, p, error, size);
+  block_draft draft;
+  block_draft_target target;
+  if (o->dflash_dir &&
+      (draft_target(s, o, &target, error, size) ||
+       qd_plan_draft_state(o->dflash_dir, &target, o->capacity, o->chunk, &draft, p, error, size)))
+    return -1;
+  return scratch(s, o, o->dflash_dir ? &draft : NULL, p, error, size);
 }
 
 // q35_open's checks before Metal: config, loop sidecar and tensor manifest.

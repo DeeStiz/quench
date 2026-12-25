@@ -72,7 +72,7 @@ PLAN_SOURCES := src/park_store.c src/check.c src/model_plan.c src/plan_qwen4.c s
   src/nemochonk_gdp.c src/nemochonk_attn.c src/nemochonk_moe.c \
   src/affine_format.c \
   src/muse_glimmer_config.c src/muse_glimmer_graph.c src/muse_glimmer_draft.c src/plan_muse_glimmer.c \
-  src/lfm3_config.c src/lfm3_graph.c src/lfm3_draft.c src/plan_lfm3.c src/int8_prefill.c \
+  src/lfm3_config.c src/lfm3_graph.c src/block_draft.c src/plan_block_draft.c src/plan_lfm3.c src/int8_prefill.c \
   src/decoder_config.c src/decoder_graph.c src/latent_attention.c src/expert_layer.c src/plan_decoder.c
 PLAN := $(addprefix $(OBJ)/,$(addsuffix .o,$(basename $(PLAN_SOURCES))))
 ifeq ($(shell uname -s),Darwin)
@@ -206,7 +206,7 @@ scratch-pool-test: build/scratch_pool_test
 # the bytes their engines reported.
 GRAPH_SCRATCH := $(addprefix $(OBJ)/src/,scratch_pool.o decode_graph.o checkpoint.o \
   nemotron_h_graph.o nemotron_h_config.o qwen35_forward.o qwen35_ops.o qwen35_step.o qwen35_config.o \
-  affine_format.o inkling2_graph.o inkling2_config.o)
+  block_draft.o muse_glimmer_graph.o int8_prefill.o hardware_common.o affine_format.o inkling2_graph.o inkling2_config.o)
 build/graph_scratch_test: $(OBJ)/tests/graph_scratch_test.o $(GRAPH_SCRATCH)
 	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -lm -o $@
 

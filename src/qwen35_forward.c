@@ -152,6 +152,26 @@ static int tap_index(const q35_forward *f, uint32_t v) {
   return -1;
 }
 
+// After logical layer v left the residual in x: keep it for a debug tap and
+// for the draft.
+static void tap(const q35_forward *f, q35_graph *g, uint32_t v, uint32_t x, uint32_t drafts,
+                uint32_t rows) {
+  int t = tap_index(f, v);
+  if (t >= 0)
+    q35_op_copy(g, x, f->tap_buf[t], rows * f->c.hidden, 0, 0);
+  if (f->draft)
+    block_draft_tap(f->draft, g, v, x, drafts, rows);
+}
+
+// Extend the draft's K and V by the rows of this forward.
+static void extend_draft(q35_forward *f, q35_graph *g, uint32_t drafts, uint32_t start,
+                         uint32_t rows) {
+  if (!f->draft || g->failed || f->error[0])
+    return;
+  qd_scratch_restore(&f->scratch);
+  block_draft_append(f->draft, g, &f->scratch, drafts, start, rows);
+}
+
 // The greedy ID of every row of f->logits.
 static void verify_argmax(q35_forward *f, q35_graph *g, uint32_t rows) {
   q35_emit(g, "vocab_argmax_rows_p1", (const uint32_t[]){f->logits, f->row_vals, f->row_ids},
@@ -238,6 +258,7 @@ static int step_build(q35_forward *f, q35_graph *g, uint32_t start,
     route.low = scratch_alloc(f, (uint64_t)rows * 128 * 4);
     route.query = scratch_alloc(f, (uint64_t)rows * H * 4);
   }
+  uint32_t drafts = f->draft ? block_draft_taps(f->draft, g, &f->scratch, rows) : 0;
   qd_scratch_save(&f->scratch);
   if (f->vision && f->overlay(f, s.x, start, rows))
     return -1;
@@ -278,10 +299,9 @@ static int step_build(q35_forward *f, q35_graph *g, uint32_t start,
     normed = !(f->loop.loopres && v + 1 >= 48 && v + 1 <= 80 && (v + 1) % 4 == 0);
     q35_step_residual(g, &s, act, L->down, I, normed,
                       v + 1 < f->visit_count ? f->layer[f->visits[v + 1]].in_norm : f->norm_f);
-    int t = tap_index(f, v);
-    if (t >= 0)
-      q35_op_copy(g, s.x, f->tap_buf[t], rows * H, 0, 0);
+    tap(f, g, v, s.x, drafts, rows);
   }
+  extend_draft(f, g, drafts, start, rows);
   if (g->failed || f->error[0])
     return -1;
   qd_scratch_restore(&f->scratch);
@@ -347,6 +367,7 @@ int q35_forward_build(q35_forward *f, uint32_t start, uint32_t rows, int logits,
   } else if (f->loop.present) {
     write = scratch_alloc(f, (uint64_t)rows * H * 2);
   }
+  uint32_t drafts = f->draft ? block_draft_taps(f->draft, &g, &f->scratch, rows) : 0;
   qd_scratch_save(&f->scratch);
   if (f->vision && f->overlay(f, xa, start, rows))
     return -1;
@@ -406,10 +427,9 @@ int q35_forward_build(q35_forward *f, uint32_t start, uint32_t rows, int logits,
                        fuse ? hn : 0, f->dummy, H, eps, nf, rows);
     x = nx;
     normed = fuse;
-    int t = tap_index(f, v);
-    if (t >= 0)
-      q35_op_copy(&g, x, f->tap_buf[t], rows * H, 0, 0);
+    tap(f, &g, v, x, drafts, rows);
   }
+  extend_draft(f, &g, drafts, start, rows);
   if (verify && !g.failed && !f->error[0]) {
     // Every row through the same norm, head and argmax as a one-row step:
     // the kernels compute each row independently of the others.
@@ -488,10 +508,13 @@ uint32_t q35_verify_rows(const q35_forward *f) {
   return f->capacity < Q35_VERIFY_ROWS ? f->capacity : Q35_VERIFY_ROWS;
 }
 
-int q35_forward_prime(q35_forward *f, uint32_t chunk, int copies, qd_op *ops, uint32_t max_ops) {
+int q35_forward_prime(q35_forward *f, uint32_t chunk, int verify, qd_op *ops, uint32_t max_ops) {
   uint32_t count, rows = chunk < f->capacity ? chunk : f->capacity;
   if (q35_forward_build(f, 0, rows, 1, ops, max_ops, &count) ||
-      (copies && q35_forward_build(f, 0, q35_verify_rows(f), Q35_VERIFY, ops, max_ops, &count)))
+      (verify && q35_forward_build(f, 0, q35_verify_rows(f), Q35_VERIFY, ops, max_ops, &count)) ||
+      q35_forward_build(f, 0, 1, Q35_STEP, ops, max_ops, &count))
     return -1;
-  return q35_forward_build(f, 0, 1, Q35_STEP, ops, max_ops, &count);
+  return f->draft ? block_draft_graph(f->draft, &f->scratch, f->capacity - 1u, ops, max_ops, &count,
+                                      f->error, sizeof f->error)
+                  : 0;
 }
