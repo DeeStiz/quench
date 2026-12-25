@@ -543,9 +543,9 @@ static void reset_state(mg15_engine *e) {
   e->state.saved_token = 0;
 }
 
-// The saved costs are those of an M5 Max's own kernels. On fallback kernels the
-// cost of wide blocks depends on the chip, so time them when a model opens.
-// The caches are still empty then, and the state is reset after.
+// mgdf_m5_max holds the costs of an M5 Max's own kernels. On fallback kernels the
+// cost of wide blocks depends on the chip, so time them there. Call this while
+// opening: the caches are still empty, and the state is reset after.
 static int time_blocks(mg15_engine *e) {
   static const uint32_t widths[] = {0, 2, 3, 4, 5, 8, 16}; // 0: the proposal
   static const uint32_t block[MGDF_MAX_VERIFY];
@@ -577,6 +577,36 @@ static int time_blocks(mg15_engine *e) {
   }
   e->costs.context *= e->costs.ms[MGDF_MAX_VERIFY] / mgdf_m5_max.ms[MGDF_MAX_VERIFY];
   reset_state(e);
+  return 0;
+}
+
+// Where the times of this Mac, build, model, assistant and row limit are kept.
+static int costs_path(const mg15_engine *e, const char *directory, const char *metallib,
+                      char *path, size_t size) {
+  const char *home = getenv("HOME");
+  char kernels[96], model[65];
+  uint8_t key[32];
+  if (!home || home[0] != '/' || stage_tile_identity(metallib, kernels, sizeof kernels) < 0 ||
+      mg15_prefix_key(directory, e->options.dflash_dir, metallib, 0, 0, e->draft.verify_rows, key))
+    return -1;
+  for (int i = 0; i < 32; ++i)
+    snprintf(model + 2 * i, 3, "%02x", key[i]);
+  int n = snprintf(path, size, "%s/.quench/tuning/glimmer-v1-%s-%s", home, model, kernels);
+  return n > 0 && (size_t)n < size ? 0 : -1;
+}
+
+// New times could change a width, and with it the rounding of a greedy reply.
+// So keep the first ones, unless the Mac was too hot for them to be typical.
+static int find_costs(mg15_engine *e, const char *directory, const char *metallib) {
+  char path[1000];
+  int keep = !costs_path(e, directory, metallib, path, sizeof path);
+  if (keep && !mgdf_read_costs(path, &e->costs))
+    return 0;
+  if (time_blocks(e))
+    return -1;
+  if (keep && stage_thermal() < 2 && mgdf_save_costs(path, &e->costs))
+    fprintf(stderr, "quench: cannot save Glimmer's draft times in ~/.quench/tuning, so every "
+                    "start measures them again\n");
   return 0;
 }
 
@@ -1397,7 +1427,7 @@ static qd_adapter *mg15_open(const char *directory, const char *metallib,
     }
     e->prewarm_s = now() - tp;
   }
-  if (draft && stage_routes() && time_blocks(e)) {
+  if (draft && stage_routes() && find_costs(e, directory, metallib)) {
     fail_msg(error, error_size, "%s", e->g.error);
     mg15_close((qd_adapter *)e);
     return NULL;

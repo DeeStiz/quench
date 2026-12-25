@@ -99,9 +99,10 @@ cost of wider batches. It shortens uncertain proposals, respects the
 remaining output and chunk limits and splits before an attention
 partition changes. A single row falls back to plain decoding. On fallback
 kernels the engine [times a few widths](experiments.md#draft-widths-for-muse-glimmer-on-matrix-kernels)
-each time it opens the model and uses those costs. They vary a little from one
-start to the next, so there a greedy reply can differ after a restart.
-`--dflash-max-rows 5` avoids that too.
+the first time it opens a model and saves them in `~/.quench/tuning`, so later
+starts choose the same widths. New shaders, model files or macOS versions are
+timed again, which can change a greedy reply. So can every start if that folder
+can't be written. The server then says so. `--dflash-max-rows 5` avoids both.
 
 **Copied drafts and wide bulk verification.** The server enables copied drafts
 (`copy_gram = 8`) by default, both with and without the DFlash-2 assistant.

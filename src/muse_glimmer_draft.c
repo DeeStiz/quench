@@ -5,6 +5,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 enum { MGDF_FIRST = 65536, MGDF_TAIL = 199936 };
 
@@ -63,6 +64,34 @@ const mgdf_costs mgdf_m5_max = {
     {0.0, 0.0, 43.0, 47.0, 54.0, 64.0, 62.0, 62.5, 63.0, 63.5, 64.0, 64.5, 65.0, 65.5, 66.0, 66.5,
      67.0},
     0.062};
+
+int mgdf_read_costs(const char *path, mgdf_costs *costs) {
+  mgdf_costs c;
+  FILE *f = fopen(path, "rb");
+  if (!f)
+    return -1;
+  int ok = fread(&c, sizeof c, 1, f) == 1 && fgetc(f) == EOF && c.context >= 0.0 && c.context < 1e3;
+  fclose(f);
+  for (uint32_t i = 2; ok && i <= MGDF_MAX_VERIFY; ++i)
+    ok = c.ms[i] > 0.0 && c.ms[i] < 1e6; // false for a NaN too
+  if (ok)
+    *costs = c;
+  return ok ? 0 : -1;
+}
+
+int mgdf_save_costs(const char *path, const mgdf_costs *costs) {
+  char part[1024];
+  int n = snprintf(part, sizeof part, "%s.XXXXXX", path);
+  int fd = n > 0 && (size_t)n < sizeof part ? mkstemp(part) : -1;
+  if (fd < 0)
+    return -1;
+  int ok = write(fd, costs, sizeof *costs) == (ssize_t)sizeof *costs;
+  if (close(fd) || !ok || rename(part, path)) {
+    unlink(part);
+    return -1;
+  }
+  return 0;
+}
 
 static double block_ms(const mgdf_costs *costs, uint32_t rows, uint32_t position) {
   double context = rows < MGDF_TILE ? 0.0 : costs->context * (position / 1024.0);

@@ -366,7 +366,7 @@ The same [24-core M1 Max](https://github.com/DeeStiz/quench/issues/51#issuecomme
 
 ### Draft widths for Muse Glimmer on matrix kernels
 
-**Changed: on fallback kernels, Muse Glimmer times its draft blocks when it opens a model.** The scheduler weighed widths with the block times of an M5 Max's own kernels. Native kernels, and so the M5's replies, are unchanged.
+**Changed: on fallback kernels, Muse Glimmer times its draft blocks the first time it opens a model, and saves the times.** The scheduler weighed widths with the block times of an M5 Max's own kernels. Native kernels, and so the M5's replies, are unchanged.
 
 December 24, 2026, 48 GiB M5 Max, macOS 27.3, `Muse-Glimmer-1.5-30B-INT4` with its assistant, server stopped. `build/muse_glimmer_step_bench` gives the median milliseconds of a target step after 1,000 positions, and by kernel. Add the assistant's proposal, 12.7 ms on matrix kernels and 7.9 on native ones:
 
@@ -391,8 +391,9 @@ Five replies of 240 tokens, all kernels forced to matrix, two runs each in mirro
 
 - Decoding all five took 7% less time than before and 2% less than with five rows. The Mac was warm in the second half of the runs, and every setting slowed down there.
 - **A fixed table was not used.** This Mac on matrix kernels and an M1 Max [rank 5 and 16 rows differently](#glimmers-new-attention-on-an-m1-max), so its times would be wrong there again. No M1 to M4 has run this.
-- **The cost is a repeatable reply after a restart.** The times vary, so a different width can be chosen, and wide blocks round differently. One of the five greedy replies differed between the two starts. Before, all five were the same. Saving the times would fix it.
-- Opening the model took about 0.9 s longer.
+- **Saving the times keeps greedy replies the same after a restart.** In the runs above each start measured again. The times vary, so another width can be chosen, and wide blocks round differently: one of the five replies differed between two starts. With saved times, all five replies and their draft counts were the same over three starts.
+- Measuring took about 0.9 s here. Starts that read the saved times opened in 0.33 s, as before.
+- A damaged file was measured again and replaced. A limit of 10 rows got times of its own. On native kernels two replies matched the version before, token for token.
 
 ### 8x8 blocks for the prompt attention of Gemma 4, Qwen3.5 and GLM
 

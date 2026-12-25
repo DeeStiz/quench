@@ -5,6 +5,7 @@
 #include "../src/muse_glimmer_graph.h"
 
 #include <assert.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -343,6 +344,23 @@ static void test_affine_files(const char *dir) {
 
 static void check_kernels(const mg15_graph *g, const qd_op *ops, uint32_t n);
 
+// A damaged file must be measured again, not used.
+static void check_saved_costs(const mgdf_costs *costs) {
+  char dir[] = "/tmp/quench-costs-XXXXXX", path[64];
+  assert(mkdtemp(dir));
+  snprintf(path, sizeof path, "%s/costs", dir);
+  mgdf_costs back = mgdf_m5_max, bad = *costs;
+  assert(mgdf_read_costs(path, &back));
+  assert(!mgdf_save_costs(path, costs) && !mgdf_read_costs(path, &back));
+  assert(!memcmp(&back, costs, sizeof back));
+  bad.ms[7] = NAN;
+  assert(!mgdf_save_costs(path, &bad) && mgdf_read_costs(path, &back));
+  assert(!mgdf_save_costs(path, costs) && !truncate(path, sizeof back - 1));
+  assert(mgdf_read_costs(path, &back));
+  assert(!memcmp(&back, costs, sizeof back));
+  assert(!unlink(path) && !rmdir(dir) && mgdf_save_costs(path, costs));
+}
+
 // Exercise the assistant and target graphs with production dimensions and
 // counting handles. These tests require neither the weights nor Metal.
 static void test_assistant(qd_op *ops, uint8_t *plan) {
@@ -435,6 +453,7 @@ static void test_assistant(qd_op *ops, uint8_t *plan) {
   assert(mgdf_verify_rows(&mgdf_m5_max, likely, MGDF_MAX_VERIFY, 0) > 8);
   assert(mgdf_verify_rows(&matrix, likely, MGDF_MAX_VERIFY, 0) == 8);
   assert(mgdf_verify_rows(&matrix, confident, MGDF_MAX_VERIFY, 0) == MGDF_MAX_VERIFY);
+  check_saved_costs(&matrix);
   mg15_draft d = {.slots = 4095 + MGDF_BLOCK};
   mg15_graph g = {.capacity = 65536, .draft = &d};
   g.cfg = (mg15_config){.layers = 52, .hidden = MGDF_H, .vocab = MGDF_VOCAB,

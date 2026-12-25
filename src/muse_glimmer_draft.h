@@ -55,6 +55,11 @@ typedef struct {
 } mgdf_costs;
 extern const mgdf_costs mgdf_m5_max;
 
+// Costs measured on this Mac. Reading fails, and leaves costs alone, unless the
+// file holds one plausible set. Both return 0 on success.
+int mgdf_read_costs(const char *path, mgdf_costs *costs);
+int mgdf_save_costs(const char *path, const mgdf_costs *costs);
+
 // Decide how much of a deterministic proposal to verify. The target has
 // not drawn any tokens for these slots. Index zero is the first proposal.
 uint32_t mgdf_verify_rows(const mgdf_costs *costs, const float *confidence, uint32_t limit,

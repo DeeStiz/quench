@@ -47,6 +47,7 @@ ALLOWED = {
     "ltx_upscale.c": {"mlx_load_safetensors": (1, DROPPED)},
     "model_mark.c": {"pread": (1, "reads 1 MB of each file, spread across it")},
     "model_plan.c": {"pread": (2, HEADER)},
+    "muse_glimmer_draft.c": {"fread": (1, SMALL)},
     "music_main.c": {"fread": (1, SMALL)},
     "nemochonk_embedding.c": {"mmap": (1, ROWS)},
     "qwen3_tts_config.c": {"mmap": (1, IN_PLACE)},
