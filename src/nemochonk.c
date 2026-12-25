@@ -357,6 +357,8 @@ static int run_split(nk_engine *e, const qd_op *ops, uint32_t count, uint32_t ro
     if (busy[slot] && qd_graph_cache_wait_slot(&e->cache, slot, &e->gpu_seconds, e->f.error,
                                                sizeof e->f.error))
       st = -1;
+  if (st) // no read may still be under way when the next request reuses its slot
+    (void)qd_expert_store_wait(e->store);
   stage_order_slots(0);
   return st;
 }
@@ -1282,9 +1284,9 @@ static void nk_close(qd_adapter *a) {
   qs_close(e->sampler);
   qd_copy_free(&e->copier);
   free(e->history);
+  qd_expert_store_close(e->store); // its threads write into Metal buffers
   if (e->opened)
     stage_close();
-  qd_expert_store_close(e->store);
   nk_expert_map_free(&e->experts);
   nk_input_close(&e->input);
   qd_weights_free(e->weights);

@@ -188,6 +188,7 @@ int main(void) {
     if (k == 2)
       CHECK(t.use[1].read + t.use[0].read == LAYERS * EXPERTS);
     CHECK(t.use[1].used > 0);
+    CHECK(!qd_expert_store_ahead(a, 0)); // closing with reads under way
     close_store(a, &g);
   }
 

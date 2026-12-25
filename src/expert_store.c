@@ -462,6 +462,8 @@ qd_expert_store *qd_expert_store_open(const qd_expert_files *f, uint64_t budget,
   s->pool_count = s->pool_count > f->layers ? f->layers : s->pool_count ? s->pool_count : 1;
   size_t files = (size_t)f->layers * f->parts;
   s->fd = malloc(files * sizeof *s->fd);
+  for (size_t i = 0; s->fd && i < files; ++i)
+    s->fd[i] = -1; // before anything can fail: close closes the others
   s->offset = malloc(cells * f->parts * sizeof *s->offset);
   s->size = malloc(cells);
   s->where = malloc(cells * sizeof *s->where);
@@ -474,8 +476,6 @@ qd_expert_store *qd_expert_store_open(const qd_expert_files *f, uint64_t budget,
     qd_expert_store_close(s);
     return NULL;
   }
-  for (size_t i = 0; i < files; ++i)
-    s->fd[i] = -1;
   memcpy(s->offset, f->offset, cells * f->parts * sizeof *s->offset);
   memcpy(s->size, f->size, cells);
   s->most = 32;
