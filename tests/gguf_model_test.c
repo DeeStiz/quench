@@ -2,6 +2,7 @@
 // on small files made here. No model, no GPU.
 #include "../src/checkpoint.h"
 #include "../src/engine.h"
+#include "../src/ggml_unpack.h"
 #include "../src/gguf_model.h"
 #include "../src/gguf_read.h"
 #include "../src/model_dirs.h"
@@ -64,14 +65,19 @@ static writer new_writer(const char *architecture) {
   return w;
 }
 
+static int g_four_dims; // as llama-quantize writes them
+
 // columns 0 makes a vector.
 static void tensor(writer *w, const char *name, uint32_t type, uint64_t columns, uint64_t rows,
                    const void *data, size_t bytes) {
   put_text(&w->tensors, name);
-  put32(&w->tensors, columns ? 2 : 1);
+  const uint32_t dims = columns ? 2 : 1;
+  put32(&w->tensors, g_four_dims ? 4 : dims);
   if (columns)
     put64(&w->tensors, columns);
   put64(&w->tensors, rows);
+  for (uint32_t i = dims; g_four_dims && i < 4; ++i)
+    put64(&w->tensors, 1);
   put32(&w->tensors, type);
   put64(&w->tensors, (uint64_t)ftell(w->payload.f));
   if (data)
@@ -186,7 +192,33 @@ static void add_tokenizer(writer *w, const char *pre) {
   set_text(w, "tokenizer.chat_template", "{{ messages }}");
 }
 
-enum { WIDTH = 32 };
+// ggml's packed types: where a block has FP16 numbers, and a hash of the BF16 values
+// that ggml's own decoder gives for the 4,096 values of fill().
+static const struct {
+  uint32_t type, half[2];
+  uint64_t hash;
+} k_packed[] = {
+    {QG_TYPE_Q8_0, {0, 0}, 0x5a2cc799691d66b7},   {QG_TYPE_Q4_0, {0, 0}, 0x5ae7848530661326},
+    {QG_TYPE_Q2_0, {0, 0}, 0x3b766fdcd067a472},   {QG_TYPE_Q2_K, {80, 82}, 0xef7ab718cc8d75de},
+    {QG_TYPE_Q3_K, {108, 108}, 0xa0811357a097afb2}, {QG_TYPE_Q4_K, {0, 2}, 0x91d085144196dcc},
+    {QG_TYPE_Q5_K, {0, 2}, 0x1184720341c3a2d9},   {QG_TYPE_Q6_K, {208, 208}, 0x1203cbe372a7ff35}};
+
+// Blocks of any codes, with FP16 numbers from 0 to 2.
+static uint8_t *fill(uint32_t type, uint64_t values, uint64_t *bytes) {
+  uint64_t unit = 0, size = 0;
+  assert(!qg_type_geometry(type, &unit, &size) && values % unit == 0);
+  uint8_t *data = malloc(*bytes = values / unit * size);
+  assert(data);
+  uint32_t seed = 1;
+  for (uint64_t i = 0; i < *bytes; ++i)
+    data[i] = (uint8_t)((seed = seed * 1103515245u + 12345u) >> 16);
+  for (size_t k = 0; k < sizeof k_packed / sizeof *k_packed; ++k)
+    for (uint64_t at = 0; k_packed[k].type == type && at < *bytes; at += size)
+      data[at + k_packed[k].half[0] + 1] &= 63, data[at + k_packed[k].half[1] + 1] &= 63;
+  return data;
+}
+
+enum { WIDTH = 256 };
 static writer qwen3(uint32_t type) {
   writer w = new_writer("qwen3");
   set_text(&w, "general.type", "model");
@@ -198,12 +230,13 @@ static writer qwen3(uint32_t type) {
   add_tokenizer(&w, "qwen2");
   float norm[WIDTH];
   for (int i = 0; i < WIDTH; ++i)
-    norm[i] = 1.0f + (float)i / 8;
-  uint64_t values = 0, bytes = 0, shape[] = {WIDTH, VOCAB};
-  assert(!qg_tensor_bytes(type, 2, shape, &values, &bytes));
+    norm[i] = 1.0f + (float)(i % 32) / 8;
+  uint64_t bytes = 0;
+  uint8_t *table = fill(type, WIDTH * VOCAB, &bytes);
   tensor(&w, "output_norm.weight", QG_TYPE_F32, 0, WIDTH, norm, sizeof norm);
-  tensor(&w, "token_embd.weight", type, WIDTH, VOCAB, NULL, bytes);
+  tensor(&w, "token_embd.weight", type, WIDTH, VOCAB, table, bytes);
   tensor(&w, "blk.0.attn_norm.weight", QG_TYPE_BF16, 0, WIDTH, NULL, 2 * WIDTH);
+  free(table);
   return w;
 }
 
@@ -255,16 +288,75 @@ static void test_tensors(void) {
   assert(t->stored && t->bytes == 2 * WIDTH && t->dtype == QD_TYPE_BF16);
   uint16_t *norm = read_tensor(c, dir, "model.norm.weight");
   for (int i = 0; i < WIDTH; ++i)
-    assert(widen(norm[i]) == 1.0f + (float)i / 8);
+    assert(widen(norm[i]) == 1.0f + (float)(i % 32) / 8);
   free(norm);
   qd_checkpoint_close(c);
 
   folder("packed");
-  writer w = qwen3(QG_TYPE_Q8_0);
+  writer w = qwen3(QG_TYPE_Q5_0);
   finish(&w, in("packed", "a.gguf"));
   c = qd_checkpoint_open(in("packed", ""), g_error, sizeof g_error);
-  assert(c && find(c, "model.embed_tokens.weight")->dtype == QD_TYPE_GGML + QG_TYPE_Q8_0);
-  assert(qd_checkpoint_runnable(c, g_error, sizeof g_error) && strstr(g_error, "packed as Q8_0,"));
+  assert(c && find(c, "model.embed_tokens.weight")->dtype == QD_TYPE_GGML + QG_TYPE_Q5_0);
+  assert(qd_checkpoint_runnable(c, g_error, sizeof g_error) && strstr(g_error, "packed as Q5_0,"));
+  qd_checkpoint_close(c);
+}
+
+static void test_unpack(void) {
+  enum { VALUES = 4096 };
+  uint16_t out[VALUES];
+  for (size_t k = 0; k < sizeof k_packed / sizeof *k_packed; ++k) {
+    uint64_t bytes = 0, hash = 0xcbf29ce484222325;
+    uint8_t *data = fill(k_packed[k].type, VALUES, &bytes);
+    assert(qd_ggml_unpacks(k_packed[k].type) && !qd_ggml_unpack(k_packed[k].type, data, VALUES, out));
+    for (int i = 0; i < VALUES; ++i)
+      hash = (hash ^ (out[i] == 0x8000 ? 0 : out[i])) * 0x100000001b3; // no sign on 0
+    if (hash != k_packed[k].hash)
+      fprintf(stderr, "%s: 0x%llx\n", qg_type_name(k_packed[k].type), (unsigned long long)hash);
+    assert(hash == k_packed[k].hash);
+    free(data);
+  }
+  const float wide[] = {1.5f, -2};
+  const uint16_t halves[] = {0x3e00, 0xc000, 0x0001}; // the last one is 2^-24
+  assert(!qd_ggml_unpack(QG_TYPE_F32, wide, 2, out) && widen(out[0]) == 1.5f && widen(out[1]) == -2);
+  assert(!qd_ggml_unpack(QG_TYPE_F16, halves, 3, out) && widen(out[0]) == 1.5f);
+  assert(widen(out[1]) == -2 && widen(out[2]) == 0x1p-24f);
+  assert(!qd_ggml_unpacks(QG_TYPE_Q5_0) && qd_ggml_unpack(QG_TYPE_Q5_0, wide, 32, out));
+  assert(qd_ggml_unpack(QG_TYPE_Q8_0, wide, 31, out)); // not a whole block
+}
+
+// A packed matrix is listed and read as MLX's three tensors of 8-bit codes.
+static void test_affine(void) {
+  const char *dir = folder("affine");
+  g_four_dims = 1;
+  writer w = qwen3(QG_TYPE_Q4_K);
+  g_four_dims = 0;
+  finish(&w, in("affine", "a.gguf"));
+  qd_checkpoint *c = qd_checkpoint_open(dir, g_error, sizeof g_error);
+  assert(c && qd_checkpoint_count(c) == 5 && !qd_checkpoint_runnable(c, g_error, sizeof g_error));
+  assert(find(c, "model.norm.weight")->rank == 1);
+  const qd_tensor *t = find(c, "model.embed_tokens.weight");
+  const qd_tensor *scale = find(c, "model.embed_tokens.scales");
+  const qd_tensor *bias = find(c, "model.embed_tokens.biases");
+  assert(t->rows == VOCAB && t->columns == WIDTH / 4 && t->rank == 2 && t->dtype == QD_TYPE_U32);
+  assert(scale->rows == VOCAB && scale->columns == WIDTH / 64 && scale->dtype == QD_TYPE_BF16);
+  assert(bias->bytes == 2 * VOCAB * WIDTH / 64 && bias->offset == t->offset);
+
+  static uint8_t codes[VOCAB * WIDTH];
+  static uint16_t scales[VOCAB * WIDTH / 64], biases[VOCAB * WIDTH / 64], want[VOCAB * WIDTH];
+  int fd = open(in("affine", "a.gguf"), O_RDONLY);
+  assert(fd >= 0 && !qd_gguf_read_affine(fd, t->stored, VOCAB, WIDTH, codes, scales, biases));
+  uint64_t bytes = 0;
+  uint8_t *data = fill(QG_TYPE_Q4_K, WIDTH * VOCAB, &bytes);
+  assert(!qd_ggml_unpack(QG_TYPE_Q4_K, data, WIDTH * VOCAB, want));
+  for (int i = 0; i < VOCAB * WIDTH; ++i) {
+    const float step = widen(scales[i / 64]);
+    assert(fabsf(step * codes[i] + widen(biases[i / 64]) - widen(want[i])) <= fabsf(step));
+  }
+  free(data);
+  qd_stored other = *t->stored;
+  other.type = QG_TYPE_Q5_0;
+  assert(qd_gguf_read_affine(fd, &other, VOCAB, WIDTH, codes, scales, biases) && errno == ENOTSUP);
+  close(fd);
   qd_checkpoint_close(c);
 }
 
@@ -350,7 +442,7 @@ static void test_folders(void) {
 
 // quench list shows the folders that a family here can read, with all parts.
 static void test_found(void) {
-  static const char *const want[] = {"packed", "plain", "settings-first", "split", "unknown"};
+  static const char *const want[] = {"affine", "packed", "plain", "settings-first", "split", "unknown"};
   qd_found_model *found = NULL;
   uint32_t count = qd_find_models_in(g_root, &found);
   assert(count == sizeof want / sizeof *want);
@@ -431,20 +523,20 @@ static void test_changes(void) {
   for (int h = 0; h < HEADS; ++h)
     wide[k_stored_at[h]] = -expf((float)h / 4);
   read_back(wide, HEADS * 4, (qd_stored){{0}, {HEADS * 4}, QG_TYPE_F32, GROUPS, HEADS,
-                                         QD_GGUF_HEAD_ROWS | QD_GGUF_MINUS_EXP}, HEADS, out, HEADS * 2);
+                                         QD_GGUF_HEAD_ROWS | QD_GGUF_MINUS_EXP, 0}, HEADS, out, HEADS * 2);
   for (int h = 0; h < HEADS; ++h)
     assert(widen(out[h]) == (float)h / 4);
 
   for (int i = 0; i < 4; ++i)
     wide[i] = 1.0f + (float)(i - 2) / 16;
-  read_back(wide, 16, (qd_stored){{0}, {16}, QG_TYPE_F32, 0, 0, QD_GGUF_PLUS_ONE}, 4, out, 8);
+  read_back(wide, 16, (qd_stored){{0}, {16}, QG_TYPE_F32, 0, 0, QD_GGUF_PLUS_ONE, 0}, 4, out, 8);
   for (int i = 0; i < 4; ++i)
     assert(widen(out[i]) == (float)(i - 2) / 16);
 
   // Nearest, and to the even one halfway.
   const uint32_t bits[] = {0x3f808000, 0x3f818000, 0x3f808001, 0x3f807fff};
   static const uint16_t nearest[] = {0x3f80, 0x3f82, 0x3f81, 0x3f80};
-  read_back(bits, 16, (qd_stored){{0}, {16}, QG_TYPE_F32, 0, 0, 0}, 4, out, 8);
+  read_back(bits, 16, (qd_stored){{0}, {16}, QG_TYPE_F32, 0, 0, 0, 0}, 4, out, 8);
   assert(!memcmp(out, nearest, sizeof nearest));
 
   // Two rows for each head, after as many rows that keep their order.
@@ -454,7 +546,7 @@ static void test_changes(void) {
     for (int r = 0; r < 2; ++r)
       raw[2 * HEADS + 2 * k_stored_at[h] + r] = (uint16_t)(2 * HEADS + 2 * h + r);
   read_back(raw, sizeof raw, (qd_stored){{0}, {sizeof raw}, QG_TYPE_BF16, GROUPS, HEADS,
-                                         QD_GGUF_HEAD_LAST_ROWS}, 4 * HEADS, out, sizeof raw);
+                                         QD_GGUF_HEAD_LAST_ROWS, 0}, 4 * HEADS, out, sizeof raw);
   for (int r = 0; r < 4 * HEADS; ++r)
     assert(out[r] == r);
 
@@ -462,20 +554,20 @@ static void test_changes(void) {
   for (int i = 0; i < 4 * HEADS; ++i)
     raw[i / (2 * HEADS) * 2 * HEADS + 2 * k_stored_at[i / 2 % HEADS] + i % 2] = (uint16_t)i;
   read_back(raw, sizeof raw, (qd_stored){{0}, {sizeof raw}, QG_TYPE_BF16, GROUPS, HEADS,
-                                         QD_GGUF_HEAD_COLUMNS}, 2, out, sizeof raw);
+                                         QD_GGUF_HEAD_COLUMNS, 0}, 2, out, sizeof raw);
   for (int i = 0; i < 4 * HEADS; ++i)
     assert(out[i] == i);
 
   // The right half of two rows, and a tensor in two places.
   for (int i = 0; i < 8; ++i)
     raw[i] = (uint16_t)i;
-  read_back(raw, 16, (qd_stored){{0}, {16}, QG_TYPE_BF16, 0, 0, QD_GGUF_RIGHT}, 2, out, 8);
+  read_back(raw, 16, (qd_stored){{0}, {16}, QG_TYPE_BF16, 0, 0, QD_GGUF_RIGHT, 0}, 2, out, 8);
   assert(out[0] == 2 && out[1] == 3 && out[2] == 6 && out[3] == 7);
-  read_back(raw, 16, (qd_stored){{8, 2}, {4, 4}, QG_TYPE_BF16, 0, 0, 0}, 2, out, 8);
+  read_back(raw, 16, (qd_stored){{8, 2}, {4, 4}, QG_TYPE_BF16, 0, 0, 0, 0}, 2, out, 8);
   assert(out[0] == 4 && out[1] == 5 && out[2] == 1 && out[3] == 2);
 
   // A Q3_K block holds two heads of 128, so its columns can't change places.
-  qd_stored packed = {{0}, {110}, QG_TYPE_Q3_K, 1, 2, QD_GGUF_HEAD_COLUMNS};
+  qd_stored packed = {{0}, {110}, QG_TYPE_Q3_K, 1, 2, QD_GGUF_HEAD_COLUMNS, 0};
   int fd = open("/dev/null", O_RDONLY);
   assert(qd_gguf_read(fd, &packed, 1, 110, raw) && errno == ENOTSUP);
   close(fd);
@@ -620,6 +712,8 @@ int main(void) {
   assert(mkdtemp(g_root));
   test_settings();
   test_tensors();
+  test_unpack();
+  test_affine();
   test_folders();
   test_found();
   test_tokenizer();
@@ -627,12 +721,12 @@ int main(void) {
   test_qwen4();
   test_ngrams();
   static const char *const files[] = {
-      "plain/Some-Model.gguf", "packed/a.gguf", "beside/model.gguf", "beside/mmproj-model.gguf",
+      "plain/Some-Model.gguf", "packed/a.gguf", "affine/a.gguf", "beside/model.gguf", "beside/mmproj-model.gguf",
       "beside/draft.gguf", "beside/other.gguf", "split/m-00001-of-00002.gguf",
       "split/m-00002-of-00002.gguf", "settings-first/m-00001-of-00002.gguf",
       "settings-first/m-00002-of-00002.gguf", "unknown/a.gguf", "other/a.gguf", "rules/a.gguf",
       "qwen4/a.gguf", "ngrams/a.gguf", "values"};
-  static const char *const folders[] = {"plain", "packed", "beside", "split", "unknown", "settings-first",
+  static const char *const folders[] = {"plain", "packed", "affine", "beside", "split", "unknown", "settings-first",
                                         "other", "empty", "rules", "qwen4", "ngrams"};
   for (size_t i = 0; i < sizeof files / sizeof *files; ++i)
     assert(!unlink(in(files[i], "")));

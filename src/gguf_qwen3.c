@@ -4,24 +4,24 @@
 #include <string.h>
 
 static const qd_gguf_name k_names[] = {
-    {.from = "token_embd.weight", .to = "model.embed_tokens.weight"},
+    {.from = "token_embd.weight", .to = "model.embed_tokens.weight", .group = 64},
     {.from = "output_norm.weight", .to = "model.norm.weight"},
-    {.from = "output.weight", .to = "lm_head.weight"},
+    {.from = "output.weight", .to = "lm_head.weight", .group = 64},
     {0},
 };
 
 static const qd_gguf_name k_layer_names[] = {
     {.from = "attn_norm.weight", .to = "input_layernorm.weight"},
-    {.from = "attn_q.weight", .to = "self_attn.q_proj.weight"},
-    {.from = "attn_k.weight", .to = "self_attn.k_proj.weight"},
-    {.from = "attn_v.weight", .to = "self_attn.v_proj.weight"},
-    {.from = "attn_output.weight", .to = "self_attn.o_proj.weight"},
+    {.from = "attn_q.weight", .to = "self_attn.q_proj.weight", .group = 64},
+    {.from = "attn_k.weight", .to = "self_attn.k_proj.weight", .group = 64},
+    {.from = "attn_v.weight", .to = "self_attn.v_proj.weight", .group = 64},
+    {.from = "attn_output.weight", .to = "self_attn.o_proj.weight", .group = 64},
     {.from = "attn_q_norm.weight", .to = "self_attn.q_norm.weight"},
     {.from = "attn_k_norm.weight", .to = "self_attn.k_norm.weight"},
     {.from = "ffn_norm.weight", .to = "post_attention_layernorm.weight"},
-    {.from = "ffn_gate.weight", .to = "mlp.gate_proj.weight"},
-    {.from = "ffn_up.weight", .to = "mlp.up_proj.weight"},
-    {.from = "ffn_down.weight", .to = "mlp.down_proj.weight"},
+    {.from = "ffn_gate.weight", .to = "mlp.gate_proj.weight", .group = 64},
+    {.from = "ffn_up.weight", .to = "mlp.up_proj.weight", .group = 64},
+    {.from = "ffn_down.weight", .to = "mlp.down_proj.weight", .group = 64},
     {0},
 };
 

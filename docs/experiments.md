@@ -2,6 +2,27 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## December 25, 2026: packed GGUF weights as 8-bit codes
+
+**Built.** While a GGUF model loads, matrices packed as Q8_0, Q4_0, Q2_0 or Q2_K to Q6_K become MLX affine matrices of 8 bits with a scale and a bias for 64 inputs. The planner, the binder and the kernels then see an ordinary 8-bit MLX model, on M1 to M5 alike. A family turns it on in its table, and Qwen3 has it.
+
+**Why not kernels for each type.** ggml has a different layout for each type, and every kernel would exist for the M5's matrix units and for older chips. Those are worth it for Qwen4's experts, which would not fit in memory at 8 bits, and for little else. The price is memory: a Q4_K_M file of 397 MB takes 633 MB.
+
+**What it costs in accuracy.** For Qwen3 0.6B, against the BF16 weights that the files were packed from:
+
+| File | Error from packing | Added by the 8-bit step |
+| --- | ---: | ---: |
+| Q8_0 | 0.54% | 0.53% |
+| Q4_K_M | 3.81% | 0.52% |
+
+Both are root mean squares over all matrices, relative to the weights. The BF16 file had been widened from a 4-bit one, which makes the packing error of Q4_K_M smaller than usual.
+
+**Checked.** The decoder of the packed types gives the same values as ggml's own on 8 million weights each, and `make gguf-model-test` keeps a hash of ggml's values for every type. Greedy replies of 64 IDs from both files, made with `llama-quantize`, to prompts of 5, 13 and 3,021 tokens agree with llama.cpp on the same file for 85 to 320 characters. Two of the six are the same to the end. The others part in the middle, as the BF16 file also does from llama.cpp on two of the three.
+
+**A bug this found.** `llama-quantize` writes every shape with four dimensions, the unused ones as 1. The loader took the last one for the rows, so it misread every file made with that tool. Files straight from the converter, and the published Qwen4 ones, have no such dimensions.
+
+Not measured: speed, and a Qwen3 larger than 0.6B.
+
 ## December 25, 2026: Qwen4's n-gram table from GGUF
 
 **Built.** The engine reads the table from GGUF in Q8_0 (136 bytes a row, 21.8 GB) and BF16 (256 bytes, 41.0 GB), the two builds that exist. GGUF has one tensor of whole rows where other exports have shards with separate scales, so a row is one read instead of three. The hash constants come from the file's settings. The width of a row picks the buffer size and the kernel. The converter folds the table's scale into the values, so these rows need none.
@@ -14,7 +35,7 @@ Not tested: a reply with a GGUF table. The rest of such a model is packed in typ
 
 ## December 25, 2026: reading GGUF models
 
-**Built.** A folder with a GGUF model works like any other model folder for the families that have [a table](adding-a-model.md#a-family-from-gguf), Qwen3 and Qwen4 so far. Packed weights still need kernels, so of these only Qwen3 in BF16 runs.
+**Built.** A folder with a GGUF model works like any other model folder for the families that have [a table](adding-a-model.md#a-family-from-gguf), Qwen3 and Qwen4 so far. At this point only Qwen3 in BF16 ran.
 
 **Renaming tensors is not enough.** For Qwen4, llama.cpp's converter also joins projections that read the same input, puts the 32 value heads in another order, adds 1 to the norms stored around zero and keeps `A_log` as `-exp(A_log)`. A loader that only renamed would open the model and answer wrongly.
 

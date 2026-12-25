@@ -33,6 +33,7 @@ typedef struct {
   const char *from, *to;
   uint16_t change;
   uint32_t first, rows; // rows 0 takes all of them
+  uint16_t group;       // a packed matrix becomes MLX affine (qd_stored.group), or 0
 } qd_gguf_name;
 
 // A metadata key without the architecture in front, and its name in config.json.

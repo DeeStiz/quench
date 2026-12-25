@@ -578,6 +578,9 @@ qg_file *qg_open(const char *path, char *error, size_t error_size) {
       }
       left -= 8;
     }
+    // llama-quantize writes four dimensions, the unused ones as 1.
+    while (t->dims > 1 && t->shape[t->dims - 1] == 1)
+      --t->dims;
     if (left < 12 || !read_u32(f, &t->type) || !read_u64(f, &t->offset)) {
       set_err(error, error_size, "%s: truncated descriptor for tensor %s", path,
               t->name);

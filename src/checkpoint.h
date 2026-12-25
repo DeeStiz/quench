@@ -36,6 +36,9 @@ typedef struct qd_stored {
   uint32_t type;                // GGML type
   uint16_t groups, heads;       // key heads, and the value heads they share
   uint8_t change;               // QD_GGUF_* (src/gguf_model.h)
+  // The matrix is packed and becomes MLX affine, 8 bits with a scale and a bias for
+  // this many inputs. Its .weight, .scales and .biases have the same offset. Or 0.
+  uint16_t group;
 } qd_stored;
 
 typedef struct {

@@ -1,5 +1,7 @@
 // See gguf_read.h.
 #include "gguf_read.h"
+#include "affine_quantize.h"
+#include "ggml_unpack.h"
 #include "gguf.h"
 #include "gguf_model.h"
 #include "weight_read.h"
@@ -77,5 +79,30 @@ int qd_gguf_read(int fd, const qd_stored *s, uint64_t rows, uint64_t bytes, void
     }
   }
   free(raw), free(row);
+  return status;
+}
+
+int qd_gguf_read_affine(int fd, const qd_stored *s, uint64_t rows, uint64_t columns,
+                        uint8_t *codes, uint16_t *scales, uint16_t *biases) {
+  uint64_t block = 0, block_bytes = 0;
+  if (qg_type_geometry(s->type, &block, &block_bytes) || columns % block || columns % s->group ||
+      !qd_ggml_unpacks(s->type)) {
+    errno = ENOTSUP;
+    return -1;
+  }
+  const uint64_t stride = columns / block * block_bytes;
+  // A megabyte of values at a time, so that a large table needs no BF16 copy.
+  const uint64_t step = columns < 1u << 20 ? (1u << 20) / columns : 1;
+  uint8_t *packed = malloc(rows * stride);
+  uint16_t *values = malloc((rows < step ? rows : step) * columns * sizeof *values);
+  int status = packed && values ? qd_gguf_read(fd, s, rows, rows * stride, packed) : -1;
+  for (uint64_t r = 0; r < rows && !status; r += step) {
+    const uint64_t n = rows - r < step ? rows - r : step, groups = columns / s->group;
+    status = qd_ggml_unpack(s->type, packed + r * stride, n * columns, values);
+    if (!status)
+      qd_affine_quantize(values, (uint32_t)n, (uint32_t)columns, s->group, 8, codes + r * columns,
+                         scales + r * groups, biases + r * groups);
+  }
+  free(packed), free(values);
   return status;
 }

@@ -35,7 +35,7 @@ Quench runs models where they are, so you don't need a second copy of one that a
 - **Unfinished downloads.** A model in another app's folder counts only when all its weight files are there.
 - **Removing models.** If you delete a model in the other app, Quench loses it too.
 - **Ollama** keeps models as numbered blobs rather than as model folders, so Quench cannot use them.
-- **GGUF files** are read from a folder of their own, like any model, but almost none run yet. Quench has no kernels for their packed weights. Qwen3 files in BF16 work, and for packed Qwen3 and Qwen4 files `quench check` names the types that are missing.
+- **GGUF files** are read from a folder of their own, like any model, but so far only Qwen3 runs from them, in BF16, Q8_0, Q4_0 or a K type such as Q4_K_M. Packed weights are held in memory at 8 bits, so a 4-bit file needs as much memory as an 8-bit model. For files that don't run, `quench check` names the types that are missing.
 
 When a model is nowhere on the Mac, Quench prints the `hf download` command that puts it in its own folder. It never downloads anything itself.
 
