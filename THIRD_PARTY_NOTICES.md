@@ -47,6 +47,9 @@ The optional [M5 build](tools/build_media_backend.sh) applies
 [Quench's Metal changes](tools/ggml-m5.patch) to
 [ggml at 5db9ef67](https://github.com/leejet/ggml/tree/5db9ef67837ac4595b7d1470ef8070bf6c69b0f3).
 
+[src/ggml_grids.h](src/ggml_grids.h) has the numbers of ggml's codebooks for its IQ
+types, repacked for Quench.
+
 ~~~
 MIT License
 

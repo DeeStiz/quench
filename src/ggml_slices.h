@@ -3,6 +3,7 @@
 // widths from GGML up. src/ggml_unpack.c reads the same blocks on the CPU.
 #ifndef QUENCH_GGML_SLICES_H
 #define QUENCH_GGML_SLICES_H
+#include "ggml_grids.h"
 #include "ggml_types.h"
 #include "matrix_blocks.h"
 
@@ -12,14 +13,17 @@ struct Packed16 {
   uint4 codes; // one in each byte
   float scale, bias;
   float4 four(uint i) const thread { return float4(as_type<uchar4>(codes[i])); }
-  float weight(uint i) const thread {
-    return fma(float(as_type<uchar4>(codes[i / 4])[i % 4]), scale, bias);
-  }
+  float code(uint i) const thread { return float(as_type<uchar4>(codes[i / 4])[i % 4]); }
+  float weight(uint i) const thread { return fma(code(i), scale, bias); }
 };
 #define X(TYPE, NAME)                                                          \
   template <> struct Slice<GGML + TYPE> {                                      \
     Packed16 packed;                                                           \
+    float code(uint i) const thread { return packed.code(i); }                 \
     float weight(uint i) const thread { return packed.weight(i); }             \
+    float product(float codes, float inputs) const thread {                    \
+      return fma(packed.scale, codes, packed.bias * inputs);                   \
+    }                                                                          \
   };
 QD_GGML_TYPES(X)
 #undef X
@@ -43,10 +47,115 @@ inline void ggml_scales_6bit(thread Packed16 &s, device const uchar *b, uint g) 
   s.scale = ggml_half(b) * float(scale), s.bias = -ggml_half(b + 2) * float(low);
 }
 
+// The IQ types: vectors from a codebook with signs, as codes around 128.
+inline uint4 ggml_signed(uint4 v, uint signs) {
+  uint4 minus = (uint4(signs, signs >> 4, signs >> 8, signs >> 12) & 15) * 0x00204081u & 0x01010101u;
+  return ((v ^ minus * 255) + minus) ^ 0x80808080u;
+}
+// 16 codes of 2 bits, one in each byte.
+inline uint4 ggml_two_bits(uint a, uint b) {
+  uint4 v = uint4(a, a >> 8, b, b >> 8) & 255;
+  return (v | v << 6 | v << 12 | v << 18) & 0x03030303u;
+}
+inline uint4 ggml_iq2(uint a, uint b, uint signs) { // 8, 25 or 43
+  uint4 c = ggml_two_bits(a, b);
+  return ggml_signed(c * 17 + 0x08080808u + (c >> 1 & 0x01010101u), signs);
+}
+inline uint4 ggml_three_bits(uint4 v) {
+  return (v & 7) | (v & 0x38) << 5 | (v & 0x1c0) << 10 | (v & 0xe00) << 15;
+}
+// Seven signs, and one that makes the number of minuses even.
+inline uint ggml_eighth(uint signs) { return signs | (popcount(signs) & 1) << 7; }
+inline uint ggml_load16_1(device const uchar *at) { return *(device const ushort *)at; }
+inline uint ggml_load32(device const uchar *at) {
+  return ggml_load16_1(at) | ggml_load16_1(at + 2) << 16;
+}
+// Ternary vectors that are moved by an eighth, in codes of an eighth.
+inline uint4 ggml_iq1(uint a, uint b, bool down_a, bool down_b) {
+  uint4 move = select(uint4(0x79797979u), uint4(0x77777777u), bool4(down_a, down_a, down_b, down_b));
+  return ggml_two_bits(a, b) * 8 + move;
+}
+
+// 128 plus ggml's sixteen values for IQ4 codes.
+constant uchar ggml_iq4[16] = {1,   24,  45,  63,  79,  93,  106, 118,
+                               129, 141, 153, 166, 181, 197, 217, 241};
+
+// Block: 256 weights in 32 vectors of eight, or 64 of four. j: of 16 weights, with
+// vectors v and v + 1, which are k and k + 1 of the 32 weights that share bits.
+template <uint TYPE> inline Packed16 ggml_iq_slice(device const uchar *b, uint j) {
+  Packed16 s;
+  const uint q = j / 2, k = j % 2 * 2, v = j * 2;
+  uint bits;
+  float scale;
+  if (TYPE == 23) {
+    uint4 c = ggml_load16(b + 8 + 16 * q) >> (2 * k) & 0x0f0f0f0fu;
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 4; ++i) {
+      uchar4 at = as_type<uchar4>(c[i]);
+      s.codes[i] = as_type<uint>(uchar4(ggml_iq4[at.x], ggml_iq4[at.y], ggml_iq4[at.z], ggml_iq4[at.w]));
+    }
+    bits = (b[4 + q / 2] >> (q % 2 * 4) & 15) | (ggml_load16_1(b + 2) >> (2 * q) & 3) << 4;
+    scale = float(bits) - 32;
+  } else if (TYPE == 18) {
+    bits = ggml_load32(b + 66 + 4 * q);
+    uint4 c = ggml_three_bits(uint4(qd_grid_iq3_xxs[b[2 + 2 * v]], qd_grid_iq3_xxs[b[3 + 2 * v]],
+                                    qd_grid_iq3_xxs[b[4 + 2 * v]], qd_grid_iq3_xxs[b[5 + 2 * v]]));
+    s.codes = ggml_signed(c * 8 + 0x04040404u + (c & c >> 1 & c >> 2 & 0x01010101u) * 2,
+                          ggml_eighth(bits >> (7 * k) & 127) |
+                              ggml_eighth(bits >> (7 * k + 7) & 127) << 8);
+    scale = 0.25f + 0.5f * float(bits >> 28);
+  } else if (TYPE == 21) {
+    bits = uint(b[66 + q]) >> (2 * k);
+    uint4 c = ggml_three_bits(uint4(qd_grid_iq3_s[b[2 + 2 * v] | (bits & 1) << 8],
+                                    qd_grid_iq3_s[b[3 + 2 * v] | (bits & 2) << 7],
+                                    qd_grid_iq3_s[b[4 + 2 * v] | (bits & 4) << 6],
+                                    qd_grid_iq3_s[b[5 + 2 * v] | (bits & 8) << 5]));
+    s.codes = ggml_signed(c * 2 + 0x01010101u, ggml_load16_1(b + 74 + v));
+    scale = 1 + 2 * float(b[106 + q / 2] >> (q % 2 * 4) & 15);
+  } else if (TYPE == 16) {
+    bits = ggml_load32(b + 6 + 8 * q);
+    s.codes = ggml_iq2(qd_grid_iq2_xxs[b[2 + 8 * q + k]], qd_grid_iq2_xxs[b[3 + 8 * q + k]],
+                       ggml_eighth(bits >> (7 * k) & 127) |
+                           ggml_eighth(bits >> (7 * k + 7) & 127) << 8);
+    scale = 0.125f + 0.25f * float(bits >> 28);
+  } else if (TYPE == 17) {
+    uint first = ggml_load16_1(b + 2 + 2 * v), second = ggml_load16_1(b + 4 + 2 * v);
+    s.codes = ggml_iq2(qd_grid_iq2_xs[first & 511], qd_grid_iq2_xs[second & 511],
+                       ggml_eighth(first >> 9) | ggml_eighth(second >> 9) << 8);
+    scale = 0.125f + 0.25f * float(b[66 + q] >> (j % 2 * 4) & 15);
+  } else if (TYPE == 22) {
+    bits = uint(b[66 + q]) >> (2 * k);
+    s.codes = ggml_iq2(qd_grid_iq2_s[b[2 + v] | (bits & 3) << 8],
+                       qd_grid_iq2_s[b[3 + v] | (bits & 12) << 6], ggml_load16_1(b + 34 + v));
+    scale = 0.125f + 0.25f * float(b[74 + q] >> (j % 2 * 4) & 15);
+  } else if (TYPE == 19) {
+    bits = ggml_load16_1(b + 34 + 2 * q);
+    s.codes = ggml_iq1(qd_grid_iq1[b[2 + v] | (bits >> (3 * k) & 7) << 8],
+                       qd_grid_iq1[b[3 + v] | (bits >> (3 * k + 3) & 7) << 8], bits >> 15, bits >> 15);
+    scale = 0.125f * float(2 * (bits >> 12 & 7) + 1);
+  } else { // IQ1_M: the block's scale is in four parts, above the small ones
+    static_assert(TYPE == 29 || TYPE == 23 || TYPE == 22 || TYPE == 21 || TYPE == 19 ||
+                  (TYPE >= 16 && TYPE <= 18), "no such type");
+    bits = b[32 + j];
+    s.codes = ggml_iq1(qd_grid_iq1[b[v] | (bits & 7) << 8], qd_grid_iq1[b[v + 1] | (bits & 112) << 4],
+                       bits & 8, bits & 128);
+    uint block = (b[49] >> 4) | (b[51] & 240) | (b[53] >> 4 | (b[55] & 240u)) << 8;
+    bits = ggml_load16_1(b + 48 + j / 4 * 2) >> (3 * (j % 4)) & 7;
+    ggml_symmetric(s, float(as_type<half>(ushort(block))) * 0.125f * float(2 * bits + 1), 128);
+    return s;
+  }
+  ggml_symmetric(s, ggml_half(b) * scale, 128);
+  return s;
+}
+
 // The 16 weights from index on. The K types keep 256 in a block. Their low bits
 // interleave weights that are 32 apart (Q6_K: 64), so 16 neighbours are the same
 // bits of 16 bytes in a row.
 template <uint TYPE> inline Packed16 ggml_slice(device const uchar *b, uint index) {
+  constexpr uint iq_bytes = TYPE == 16 ? 66 : TYPE == 17 ? 74 : TYPE == 18 ? 98 : TYPE == 19 ? 50
+                          : TYPE == 21 ? 110 : TYPE == 22 ? 82 : TYPE == 23 ? 136 : TYPE == 29 ? 56 : 0;
+  if constexpr (iq_bytes > 0)
+    return ggml_iq_slice<TYPE>(b + index / 256 * iq_bytes, index / 16 % 16);
   Packed16 s;
   const uint j = index / 16 % 16, side = (j & 1) * 16;
   if (TYPE == 8) {
@@ -83,7 +192,7 @@ template <uint TYPE> inline Packed16 ggml_slice(device const uchar *b, uint inde
               (ggml_load16(b + 16 + side) >> (j / 2) & 0x01010101u) << 4;
     ggml_scales_6bit(s, b, j / 2);
   } else {
-    static_assert(TYPE == 14 || TYPE == 13 || TYPE == 12 || TYPE == 11 || TYPE == 10 ||
+    static_assert(iq_bytes || TYPE == 14 || TYPE == 13 || TYPE == 12 || TYPE == 11 || TYPE == 10 ||
                   TYPE == 42 || TYPE == 2 || TYPE == 8, "no such type");
     b += index / 256 * 210;
     s.codes = (ggml_load16(b + j / 8 * 64 + j % 4 * 16) >> (j / 4 % 2 * 4) & 0x0f0f0f0fu) |
@@ -91,6 +200,23 @@ template <uint TYPE> inline Packed16 ggml_slice(device const uchar *b, uint inde
     ggml_symmetric(s, ggml_half(b + 208) * float(as_type<char>(uchar(b[192 + j]))), 32);
   }
   return s;
+}
+
+// 16 weights of either kind.
+template <uint BITS, typename TABLE>
+inline Slice<BITS> fetch_slice(device const FileWord *codes,
+                               device const TABLE *scales,
+                               device const TABLE *biases, uint index,
+                               uint group) {
+  Slice<BITS> slice;
+  if constexpr (BITS >= GGML) {
+    slice.packed = ggml_slice<BITS - GGML>((device const uchar *)codes, index);
+  } else {
+    affine_load16<BITS>((device const uchar *)codes + index / 16 * (2 * BITS), slice.raw);
+    slice.scale = scales[index >> ctz(group)];
+    slice.bias = biases[index >> ctz(group)];
+  }
+  return slice;
 }
 
 #endif

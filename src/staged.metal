@@ -61,22 +61,6 @@ inline void multiply_accumulate(thread F8 &c0, thread F8 &c1, B8 a, B8 b0,
 #include "matrix_blocks.h"
 #include "ggml_slices.h"
 
-template <uint BITS, typename TABLE>
-inline Slice<BITS> fetch_slice(device const FileWord *codes,
-                               device const TABLE *scales,
-                               device const TABLE *biases, uint index,
-                               uint group) {
-  Slice<BITS> slice;
-  if constexpr (BITS >= GGML) {
-    slice.packed = ggml_slice<BITS - GGML>((device const uchar *)codes, index);
-  } else {
-    affine_load16<BITS>((device const uchar *)codes + index / 16 * (2 * BITS), slice.raw);
-    slice.scale = scales[index >> ctz(group)];
-    slice.bias = biases[index >> ctz(group)];
-  }
-  return slice;
-}
-
 // How a kernel joins its gate and up projections, rounded to BF16.
 constant uint LINEAR = 0;
 constant uint GLU_BF16 = 1; // MLX's sigmoid, rounded to BF16 at each step
@@ -525,6 +509,9 @@ STAGED_ROWS_KERNEL(affine_staged_rows_q4_f16, 4, FileF16)
 STAGED_ROWS_KERNEL(affine_staged_rows_q5_f16, 5, FileF16)
 STAGED_ROWS_KERNEL(affine_staged_rows_q6_f16, 6, FileF16)
 STAGED_ROWS_KERNEL(affine_staged_rows_q8_f16, 8, FileF16)
+#define X(TYPE, NAME) STAGED_ROWS_KERNEL(affine_staged_rows_##NAME, GGML + TYPE, FileBF16)
+QD_GGML_TYPES(X)
+#undef X
 
 #define STAGED_ROWS_GLU(NAME, BITS, TABLE, ACTIVATION)                         \
   kernel void NAME(device const B *x, device const FileWord *codes,            \
@@ -553,6 +540,9 @@ STAGED_ROWS_GLU(affine_staged_rows_q4_swiglu_f16, 4, FileF16, GLU_FP32)
 STAGED_ROWS_GLU(affine_staged_rows_q5_swiglu_f16, 5, FileF16, GLU_FP32)
 STAGED_ROWS_GLU(affine_staged_rows_q6_swiglu_f16, 6, FileF16, GLU_FP32)
 STAGED_ROWS_GLU(affine_staged_rows_q8_swiglu_f16, 8, FileF16, GLU_FP32)
+#define X(TYPE, NAME) STAGED_ROWS_GLU(affine_staged_rows_##NAME##_swiglu, GGML + TYPE, FileBF16, GLU_FP32)
+QD_GGML_TYPES(X)
+#undef X
 
 // A mixed 64-channel tile uses the same left fragment for 32 QKV and 32 Z
 // channels. The wider QKV projection finishes in ordinary 64-channel tiles.

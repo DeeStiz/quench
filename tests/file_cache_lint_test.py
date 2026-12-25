@@ -43,6 +43,7 @@ ALLOWED = {
     "flow.c": {"fread": (1, SMALL)},
     "gemma4_table.c": {"mmap": (1, IN_PLACE)},
     "gguf.c": {"fread": (2, HEADER)},
+    "gguf_model.c": {"pread": (1, HEADER)},
     "klein_tensor.c": {"mlx_load_safetensors": (1, DROPPED)},
     "ltx_audio.c": {"mlx_load_safetensors": (1, DROPPED)},
     "ltx_cache.c": {"fread": (1, SMALL)},

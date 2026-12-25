@@ -4,6 +4,7 @@
 
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdarg.h>
 #include <stdckdint.h>
 #include <stdio.h>
@@ -12,7 +13,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-static const qd_gguf_family *const k_families[] = {&qd_gguf_qwen3, &qd_gguf_qwen4};
+static const qd_gguf_family *const k_families[] = {&qd_gguf_qwen3, &qd_gguf_qwen4,
+                                                   &qd_gguf_muse_glimmer};
 
 static int fail(char *error, size_t size, const char *format, ...) {
   if (size) {
@@ -133,6 +135,18 @@ static int add_element(void *list, uint64_t index, const qg_kv *value) {
   return json_array_append_new(list, qd_gguf_json(NULL, value));
 }
 
+// The shortest decimal of an FP32 value is the one that was meant: 1e-06, not
+// 9.999999974752427e-07.
+json_t *qd_gguf_real(float v) {
+  char text[32];
+  for (int digits = 6; digits <= 9; ++digits) {
+    snprintf(text, sizeof text, "%.*g", digits, (double)v);
+    if (strtof(text, NULL) == v)
+      break;
+  }
+  return json_real(strtod(text, NULL));
+}
+
 json_t *qd_gguf_json(const qg_file *g, const qg_kv *kv) {
   if (!kv)
     return NULL;
@@ -149,17 +163,8 @@ json_t *qd_gguf_json(const qg_file *g, const qg_kv *kv) {
   case QG_META_INT32:
   case QG_META_INT64:
     return json_integer(kv->val.i64);
-  case QG_META_FLOAT32: {
-    // The shortest decimal of an FP32 value is the one that was meant: 1e-06,
-    // not 9.999999974752427e-07.
-    char text[32];
-    for (int digits = 6; digits <= 9; ++digits) {
-      snprintf(text, sizeof text, "%.*g", digits, kv->val.f64);
-      if (strtof(text, NULL) == (float)kv->val.f64)
-        break;
-    }
-    return json_real(strtod(text, NULL));
-  }
+  case QG_META_FLOAT32:
+    return qd_gguf_real((float)kv->val.f64);
   case QG_META_FLOAT64:
     return json_real(kv->val.f64);
   case QG_META_STRING:
@@ -182,27 +187,56 @@ const qg_kv *qd_gguf_value(const qg_file *g, const char *key) {
   return qg_find_kv(g, full);
 }
 
-int qd_gguf_tensor(const qg_file *g, const char *name, uint64_t *rows) {
-  for (uint64_t i = 0; i < qg_tensor_count(g); ++i) {
-    const qg_tensor *t = qg_tensor_at(g, i);
-    if (strcmp(t->name, name))
-      continue;
-    if (rows)
-      *rows = t->shape[t->dims - 1];
-    return 1;
-  }
+// Calls use for the tensor of that name, in any part, and returns what it does.
+static int with_tensor(const qg_file *g, const char *name, int missing,
+                       int (*use)(void *context, const qg_file *g, const qg_tensor *t), void *context) {
+  for (uint64_t i = 0; i < qg_tensor_count(g); ++i)
+    if (!strcmp(qg_tensor_at(g, i)->name, name))
+      return use(context, g, qg_tensor_at(g, i));
   // g is the first part, and the later ones follow in turn.
   char path[PATH_MAX], next[NAME_MAX + 1], ignored[1];
   const char *slash = strrchr(qg_path(g), '/'), *file = slash ? slash + 1 : qg_path(g);
   unsigned parts, part = part_of(file, &parts);
   if (!part || part == parts)
-    return 0;
+    return missing;
   part_name(next, file, part + 1, parts);
   snprintf(path, sizeof path, "%.*s%s", (int)(file - qg_path(g)), qg_path(g), next);
   qg_file *other = qg_open(path, ignored, 0);
-  int found = other && qd_gguf_tensor(other, name, rows);
+  int result = other ? with_tensor(other, name, missing, use, context) : missing;
   qg_close(other);
-  return found;
+  return result;
+}
+
+static int take_rows(void *rows, const qg_file *g, const qg_tensor *t) {
+  (void)g;
+  if (rows)
+    *(uint64_t *)rows = t->shape[t->dims - 1];
+  return 1;
+}
+
+int qd_gguf_tensor(const qg_file *g, const char *name, uint64_t *rows) {
+  return with_tensor(g, name, 0, take_rows, rows);
+}
+
+static int take_constant(void *value, const qg_file *g, const qg_tensor *t) {
+  float all[4096];
+  if (t->type != QG_TYPE_F32 || !t->elements || t->elements > sizeof all / sizeof *all)
+    return -1;
+  int fd = open(qg_path(g), O_RDONLY | O_CLOEXEC);
+  ssize_t got = fd < 0 ? -1 : pread(fd, all, t->bytes, (off_t)(qg_data_offset(g) + t->offset));
+  if (fd >= 0)
+    close(fd);
+  if (got < 0 || (uint64_t)got != t->bytes)
+    return -1;
+  for (uint64_t i = 1; i < t->elements; ++i)
+    if (all[i] != all[0])
+      return -1;
+  *(float *)value = all[0];
+  return 0;
+}
+
+int qd_gguf_constant(const qg_file *g, const char *name, float *value) {
+  return with_tensor(g, name, -1, take_constant, value);
 }
 
 int qd_gguf_settings(json_t *config, const qg_file *g, const qd_gguf_setting *list) {
@@ -381,6 +415,8 @@ static int add(lister *l, const char *prefix, const char *layer, const qd_gguf_n
   if (half)
     row_values /= 2;
   s->taken += rows * row_values;
+  if (n->change & QD_GGUF_IN_CONFIG)
+    return 0;
 
   uint8_t dtype = dtype_of(t->type);
   uint64_t bytes = dtype == QD_TYPE_BF16 ? 2 * rows * row_values : rows * row_bytes / (half ? 2 : 1);

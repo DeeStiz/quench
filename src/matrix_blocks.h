@@ -9,7 +9,10 @@
 template <uint BITS> struct Slice {
   uint raw[(BITS + 1) / 2];
   float scale, bias;
-  float weight(uint i) const thread { return fma(affine_code16<BITS>(raw, i), scale, bias); }
+  float code(uint i) const thread { return affine_code16<BITS>(raw, i); }
+  float weight(uint i) const thread { return fma(code(i), scale, bias); }
+  // The sum of input * weight, from those of input * code and of the inputs.
+  float product(float codes, float inputs) const thread { return fma(scale, codes, bias * inputs); }
 };
 
 // A lane holds entries x and x + 1 of row y. Compute channels x rows with the

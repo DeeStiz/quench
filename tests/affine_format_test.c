@@ -139,6 +139,29 @@ static void test_dispatch(void) {
       // k need not fill the eight groups of a SIMD-group round.
       assert(!qd_affine_project(f, 704, n, 1, &op) && !qd_affine_project(f, 3840, n, 40, &op));
     }
+  // A packed type of GGUF: the same row kernels, then tiles for any more rows.
+  qd_affine f = qd_affine_packed(QD_TYPE_GGML + 21);
+  const char *const *names = qd_affine_kernels(f);
+  assert(f.bits == QD_TYPE_GGML + 21 && names && !strcmp(names[2], "affine_vector_three_iq3_s_r2"));
+  for (uint32_t m = 1; m <= 80; ++m) {
+    qd_op op = {0}, gated = {0};
+    assert(!qd_affine_project(f, 1536, 192, m, &op) && !qd_affine_swiglu(f, 1536, 192, m, &gated));
+    const qd_signature *s = qd_lookup(op.kernel);
+    assert(s && s->count == 5 && s->writes == 1u << 4 && s->byte_reads == 0x0e);
+    if (m <= QD_AFFINE_ROWS)
+      assert(op.kernel == names[m - 1] && op.groups[0] * (m == 1 ? 16 : 4) == 192);
+    else
+      assert(!strcmp(op.kernel, "affine_staged_rows_iq3_s") && op.params[2] == m &&
+             op.groups[0] == 3 && op.groups[1] == (m + 63) / 64);
+    assert(!strcmp(gated.kernel, "affine_staged_rows_iq3_s_swiglu") && qd_lookup(gated.kernel)->count == 8);
+  }
+  qd_op eight = {0};
+  assert(!qd_affine_rows(f, 512, 64, 8, &eight) && !strcmp(eight.kernel, "affine_vector_n_8_iq3_s_r2"));
+  assert(qd_affine_embed(f, 512, 1, 0, &eight));
+  // Q5_0 has no kernels, and an ordinary type is not packed.
+  assert(!qd_affine_packed(QD_TYPE_GGML + 6).bits && !qd_affine_packed(QD_TYPE_BF16).bits);
+  assert(!qd_affine_packed(QD_TYPE_GGML + 21 + 256).bits);
+
   // No kernels before the tables' type is known, or for other formats.
   const qd_affine none[] = {{0},
                             {.bits = 4, .group = 64},

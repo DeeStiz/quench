@@ -634,7 +634,8 @@ kernel void mg15_direct_swiglu(device const B *x, device const ushort *codes,
 // ---- RMSNorm (scaled / centered / weightless) + optional qk_scale & RoPE ---
 // p: D, heads, eps_bits, flags, qk_scale_bits, rope_theta_bits, pos0.
 // flags: bit0=centered(1+w), bit1=weightless, bit2=half-split RoPE (D=128),
-//        bit3=multiply BF16-rounded norm output by qk_scale.
+//        bit3=multiply BF16-rounded norm output by qk_scale, bit4=the input has
+//        the halves of a rotary pair next to each other.
 // Grid (heads, rows, 1), width 256 (for H) or 128 (for D=128).
 kernel void mg15_norm_rope(device const B *x, device const B *w, device B *out,
                            MG_P, MG_GROUP, MG_TID, MG_SG, MG_LANE,
@@ -669,8 +670,9 @@ kernel void mg15_norm_rope(device const B *x, device const B *w, device B *out,
   if (tid >= D / 2u)
     return;
   uint half_d = D / 2u;
-  float va = float(x[base + tid]) * inv;
-  float vb = float(x[base + tid + half_d]) * inv;
+  bool pairs = (flags & 16u) != 0u; // the input has them next to each other
+  float va = float(x[base + (pairs ? 2u * tid : tid)]) * inv;
+  float vb = float(x[base + (pairs ? 2u * tid + 1u : tid + half_d)]) * inv;
   if (!no_w) {
     va *= offset ? (1.0f + float(w[tid])) : float(w[tid]);
     vb *= offset ? (1.0f + float(w[tid + half_d])) : float(w[tid + half_d]);

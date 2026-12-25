@@ -1,5 +1,7 @@
 // GGUF models as folders (src/gguf_model.c, src/gguf_read.c and the tokenizer),
 // on small files made here. No model, no GPU.
+#include "gguf_writer.h"
+
 #include "../src/checkpoint.h"
 #include "../src/engine.h"
 #include "../src/ggml_unpack.h"
@@ -19,95 +21,6 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
-
-// ---- A GGUF writer ----------------------------------------------------------
-
-typedef struct {
-  FILE *f; // a temporary file
-} part;
-
-typedef struct {
-  part settings, tensors, payload;
-  uint64_t setting_count, tensor_count;
-} writer;
-
-static part new_part(void) {
-  part p = {tmpfile()};
-  assert(p.f);
-  return p;
-}
-static void put(part *p, const void *data, size_t n) { assert(fwrite(data, 1, n, p->f) == n); }
-static void put32(part *p, uint32_t v) { put(p, &v, sizeof v); }
-static void put64(part *p, uint64_t v) { put(p, &v, sizeof v); }
-static void put_text(part *p, const char *s) { put64(p, strlen(s)), put(p, s, strlen(s)); }
-
-static void set(writer *w, const char *key, uint32_t type) {
-  put_text(&w->settings, key), put32(&w->settings, type);
-  ++w->setting_count;
-}
-static void set_text(writer *w, const char *key, const char *value) {
-  set(w, key, QG_META_STRING), put_text(&w->settings, value);
-}
-static void set_int(writer *w, const char *key, uint32_t value) {
-  set(w, key, QG_META_UINT32), put32(&w->settings, value);
-}
-static void set_float(writer *w, const char *key, float value) {
-  set(w, key, QG_META_FLOAT32), put(&w->settings, &value, sizeof value);
-}
-static void set_list(writer *w, const char *key, uint32_t type, uint64_t count) {
-  set(w, key, QG_META_ARRAY), put32(&w->settings, type), put64(&w->settings, count);
-}
-
-static writer new_writer(const char *architecture) {
-  writer w = {new_part(), new_part(), new_part(), 0, 0};
-  if (architecture)
-    set_text(&w, "general.architecture", architecture);
-  return w;
-}
-
-static int g_four_dims; // as llama-quantize writes them
-
-// columns 0 makes a vector.
-static void tensor(writer *w, const char *name, uint32_t type, uint64_t columns, uint64_t rows,
-                   const void *data, size_t bytes) {
-  put_text(&w->tensors, name);
-  const uint32_t dims = columns ? 2 : 1;
-  put32(&w->tensors, g_four_dims ? 4 : dims);
-  if (columns)
-    put64(&w->tensors, columns);
-  put64(&w->tensors, rows);
-  for (uint32_t i = dims; g_four_dims && i < 4; ++i)
-    put64(&w->tensors, 1);
-  put32(&w->tensors, type);
-  put64(&w->tensors, (uint64_t)ftell(w->payload.f));
-  if (data)
-    put(&w->payload, data, bytes);
-  else
-    for (size_t i = 0; i < bytes; ++i)
-      fputc((int)(i % 251), w->payload.f);
-  for (size_t i = bytes; i % 32; ++i)
-    fputc(0, w->payload.f);
-  ++w->tensor_count;
-}
-
-static void finish(writer *w, const char *path) {
-  FILE *f = fopen(path, "wb");
-  assert(f);
-  const uint32_t version = 3;
-  part *parts[] = {&w->settings, &w->tensors, &w->payload};
-  fwrite("GGUF", 1, 4, f), fwrite(&version, 4, 1, f);
-  fwrite(&w->tensor_count, 8, 1, f), fwrite(&w->setting_count, 8, 1, f);
-  for (int i = 0; i < 3; ++i) {
-    if (i == 2)
-      while (ftell(f) % 32)
-        fputc(0, f);
-    rewind(parts[i]->f);
-    for (int c; (c = fgetc(parts[i]->f)) != EOF;)
-      fputc(c, f);
-    fclose(parts[i]->f);
-  }
-  assert(!fclose(f));
-}
 
 // ---- Folders ----------------------------------------------------------------
 
@@ -201,7 +114,11 @@ static const struct {
     {QG_TYPE_Q8_0, {0, 0}, 0x5a2cc799691d66b7},   {QG_TYPE_Q4_0, {0, 0}, 0x5ae7848530661326},
     {QG_TYPE_Q2_0, {0, 0}, 0x3b766fdcd067a472},   {QG_TYPE_Q2_K, {80, 82}, 0xef7ab718cc8d75de},
     {QG_TYPE_Q3_K, {108, 108}, 0xa0811357a097afb2}, {QG_TYPE_Q4_K, {0, 2}, 0x91d085144196dcc},
-    {QG_TYPE_Q5_K, {0, 2}, 0x1184720341c3a2d9},   {QG_TYPE_Q6_K, {208, 208}, 0x1203cbe372a7ff35}};
+    {QG_TYPE_Q5_K, {0, 2}, 0x1184720341c3a2d9},   {QG_TYPE_Q6_K, {208, 208}, 0x1203cbe372a7ff35},
+    {QG_TYPE_IQ1_S, {0, 0}, 0x134f58c21467c7ab},  {QG_TYPE_IQ1_M, {54, 54}, 0xb417b97f68894ada},
+    {QG_TYPE_IQ2_XXS, {0, 0}, 0xbe3fe78eb21e7fe6}, {QG_TYPE_IQ2_XS, {0, 0}, 0xcedb747d7e104415},
+    {QG_TYPE_IQ2_S, {0, 0}, 0xdf9fa905e2dcda90},  {QG_TYPE_IQ3_XXS, {0, 0}, 0x3cefd196eec54b9c},
+    {QG_TYPE_IQ3_S, {0, 0}, 0xab68ddb0772ff7d6},  {QG_TYPE_IQ4_XS, {0, 0}, 0x47e49f26f802e893}};
 
 // Blocks of any codes, with FP16 numbers from 0 to 2.
 static uint8_t *fill(uint32_t type, uint64_t values, uint64_t *bytes) {
@@ -491,10 +408,15 @@ static void test_tokenizer(void) {
   assert(!unlink(in("plain", "tokenizer.json")));
 
   folder("rules");
-  writer w = new_writer("qwen3");
-  set_int(&w, "qwen3.block_count", 1);
-  add_tokenizer(&w, "somebody-elses");
-  finish(&w, in("rules", "a.gguf"));
+  static const char *const rules[] = {"llama4", "somebody-elses"};
+  for (int i = 0; i < 2; ++i) {
+    writer w = new_writer("qwen3");
+    set_int(&w, "qwen3.block_count", 1);
+    add_tokenizer(&w, rules[i]);
+    finish(&w, in("rules", "a.gguf"));
+    if (!i)
+      assert((t = qt_open(in("rules", ""), g_error, sizeof g_error))), qt_free(t);
+  }
   assert(!qt_open(in("rules", ""), g_error, sizeof g_error) && strstr(g_error, "'somebody-elses'"));
 }
 

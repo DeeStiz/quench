@@ -3,7 +3,8 @@
 //   - Meta's official packed INT4 (fractional_q4, group_size 256,
 //     packed_quant_config.json / qat_quantization_spec.json);
 //   - MLX affine weights (mlx-community, lmstudio-community, oQ), 4, 5, 6 or
-//     8 bits per module in groups of 64 (affine_format.h).
+//     8 bits per module in groups of 64 (affine_format.h);
+//   - GGUF (gguf_muse_glimmer.c), where most matrices have a packed type of ggml.
 #ifndef QUENCH_MUSE_GLIMMER_CONFIG_H
 #define QUENCH_MUSE_GLIMMER_CONFIG_H
 
@@ -49,6 +50,9 @@ typedef struct {
   // MLX affine checkpoints: the format of every matrix. All zero for packed
   // INT4. mg15_check_tensors fills in how the scales and biases are stored.
   uint8_t affine;
+  // Query and key rows have the two halves of a rotary pair next to each other,
+  // not half a head apart ("rotary_pairs": "adjacent", from GGUF).
+  uint8_t adjacent_pairs;
   qd_affine embed, head, projection[MG15_MAX_LAYERS][MG15_PROJECTIONS];
   // Tensor names, set by mg15_check_tensors: the text tower's prefix, as in
   // "<text>layers.0.mlp.up_proj.weight", and the head's module.

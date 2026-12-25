@@ -1,5 +1,7 @@
 // Unit tests for Muse Glimmer 1.5 config parser, tensor checker, and graph
 // scratch/barrier builder (CPU only, no GPU or model weights needed).
+#include "gguf_writer.h"
+
 #include "../src/muse_glimmer_config.h"
 #include "../src/muse_glimmer_draft.h"
 #include "../src/muse_glimmer_graph.h"
@@ -340,6 +342,81 @@ static void test_affine_files(const char *dir) {
 #undef REFUSES
 #undef LAYER
 #undef ENTRIES
+}
+
+// The model of write_conversion as llama.cpp's converter writes it, with a
+// type for each kind of matrix. scale is the query norm of the second layer.
+static const uint8_t k_gguf_types[MG15_PROJECTIONS] = {
+    QG_TYPE_IQ3_S, QG_TYPE_IQ2_XS, QG_TYPE_Q8_0,   QG_TYPE_Q4_K,
+    QG_TYPE_IQ4_XS, QG_TYPE_IQ1_M, QG_TYPE_Q2_0, QG_TYPE_IQ3_XXS};
+static void write_gguf(const char *path, float scale) {
+  enum { H = 512, FF = 1024, V = 128, HEAD = 128 };
+  const mg15_config sizes = {.hidden = H, .intermediate = FF, .heads = 4, .kv_heads = 2, .head_dim = HEAD};
+  static const char *const matrices[MG15_PROJECTIONS] = {
+      [MG15_Q] = "attn_q", [MG15_K] = "attn_k", [MG15_V] = "attn_v", [MG15_GATE] = "attn_gate",
+      [MG15_O] = "attn_output", [MG15_MLP_GATE] = "ffn_gate", [MG15_MLP_UP] = "ffn_up",
+      [MG15_MLP_DOWN] = "ffn_down"};
+  static const char *const norms[] = {"attn_norm", "post_attention_norm", "ffn_norm", "post_ffw_norm"};
+#define KEY(name) "muse-glimmer." name
+  writer w = new_writer("muse-glimmer");
+  set_int(&w, KEY("block_count"), 2), set_int(&w, KEY("embedding_length"), H);
+  set_int(&w, KEY("feed_forward_length"), FF), set_int(&w, KEY("context_length"), 4096);
+  set_int(&w, KEY("attention.head_count"), 4), set_int(&w, KEY("attention.head_count_kv"), 2);
+  set_int(&w, KEY("attention.key_length"), HEAD);
+  set_int(&w, KEY("attention.sliding_window"), 2048);
+  set_float(&w, KEY("attention.layer_norm_rms_epsilon"), 1e-5f);
+  set_float(&w, KEY("rope.freq_base"), 500000.0f);
+  set_float(&w, KEY("logit_scale"), 0.196116135f);
+  set_float(&w, KEY("final_logit_softcapping"), 20.0f);
+  set_list(&w, KEY("attention.sliding_window_pattern"), QG_META_BOOL, 2);
+  put(&w.settings, (const uint8_t[]){1, 0}, 2);
+#undef KEY
+  float ones[H], queries[HEAD];
+  for (int i = 0; i < H; ++i)
+    ones[i] = 1;
+  char name[64];
+  for (int l = 0; l < 2; ++l) {
+#define NAME(stem) (snprintf(name, sizeof name, "blk.%d.%s.weight", l, stem), name)
+    for (int i = 0; i < HEAD; ++i)
+      queries[i] = l ? scale : 3.87f;
+    tensor(&w, NAME("attn_q_norm"), QG_TYPE_F32, 0, HEAD, queries, sizeof queries);
+    tensor(&w, NAME("attn_k_norm"), QG_TYPE_F32, 0, HEAD, ones, sizeof queries);
+    for (int i = 0; i < 4; ++i)
+      tensor(&w, NAME(norms[i]), QG_TYPE_F32, 0, H, ones, sizeof ones);
+    for (int i = 0; i < MG15_PROJECTIONS; ++i) {
+      uint64_t values = 0, bytes = 0;
+      assert(!qg_type_geometry(k_gguf_types[i], &values, &bytes));
+      const mg15_projection m = mg15_layer_projection(&sizes, (uint32_t)i);
+      tensor(&w, NAME(matrices[i]), k_gguf_types[i], m.columns, m.rows, NULL,
+             (uint64_t)m.columns * m.rows / values * bytes);
+    }
+#undef NAME
+  }
+  tensor(&w, "token_embd.weight", QG_TYPE_BF16, H, V, NULL, H * V * 2);
+  tensor(&w, "output_norm.weight", QG_TYPE_F32, 0, H, ones, sizeof ones);
+  tensor(&w, "output.weight", QG_TYPE_Q8_0, H, V, NULL, H * V / 32 * 34);
+  finish(&w, path);
+}
+
+static void test_gguf(const char *parent) {
+  char dir[1024], path[1100], err[512];
+  snprintf(dir, sizeof dir, "%s/gguf", parent), snprintf(path, sizeof path, "%s/a.gguf", dir);
+  assert(!mkdir(dir, 0755));
+  write_gguf(path, 3.87f);
+  static mg15_config c;
+  if (mg15_read_checkpoint(dir, &c, err, sizeof err))
+    fprintf(stderr, "%s\n", err), abort();
+  assert(c.affine && c.adjacent_pairs && c.qk_scale_factor == 3.87f && c.post_norm_eps == 1e-8f);
+  assert(c.is_sliding[0] && !c.is_sliding[1] && c.rope_theta[0] == 500000.0f && !c.rope_theta[1]);
+  // The embedding becomes MLX affine, and the others keep the file's types.
+  assert(c.embed.bits == 8 && c.embed.group == 64 && c.head.bits == QD_TYPE_GGML + QG_TYPE_Q8_0);
+  for (int l = 0; l < 2; ++l)
+    for (int i = 0; i < MG15_PROJECTIONS; ++i)
+      assert(c.projection[l][i].bits == QD_TYPE_GGML + k_gguf_types[i]);
+  // Queries scaled by another factor in one layer, or by none that is constant.
+  write_gguf(path, 3.5f);
+  assert(mg15_read_checkpoint(dir, &c, err, sizeof err) && strstr(err, "qk_scale_factor"));
+  assert(!unlink(path) && !rmdir(dir));
 }
 
 static void check_kernels(const mg15_graph *g, const qd_op *ops, uint32_t n);
@@ -986,6 +1063,8 @@ int main(void) {
       "}}";
   write_text(dir, "config.json", good_cfg);
   write_synthetic_shard(dir, 0);
+
+  test_gguf(dir);
 
   char err[512];
   mg15_config c;

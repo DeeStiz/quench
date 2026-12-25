@@ -1,4 +1,4 @@
-"""Check the shared MLX affine kernels at 4, 5, 6 and 8 bits on the GPU.
+"""Check the shared kernels for MLX affine and GGUF matrices on the GPU.
 
 Usage: python tests/affine_kernels_gpu_test.py [--host build/stage_device.dylib]
        [--metallib build/stages.metallib] [--verbose]
@@ -16,6 +16,9 @@ scales and biases in BF16 and in F16 the test compares
 - the one-pass SwiGLU with two projections and mg15_swiglu, byte for byte;
 - the embedding with the exact weights and with their RMSNorm.
 
+For every packed type of GGUF it makes the first two comparisons and that of the
+SwiGLU, with weights that src/ggml_unpack.c decodes.
+
 A pattern after every output catches writes past the last row.
 """
 import argparse
@@ -27,9 +30,11 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests" / "reference"))
+sys.path.insert(0, str(ROOT / "tests"))
+from ggml_experts_gpu_test import blocks_of, types  # noqa: E402
 from native_stages import Device  # noqa: E402
 
-BF16, F16 = 1, 7  # QD_TYPE_BF16 and QD_TYPE_F16
+BF16, F16, GGML = 1, 7, 64  # QD_TYPE_BF16, QD_TYPE_F16 and QD_TYPE_GGML
 ROWS_EXACT = 5  # QD_AFFINE_ROWS
 GUARD = 0x5A5A
 rng = np.random.default_rng(1222)
@@ -99,6 +104,18 @@ class Matrix:
         return other
 
 
+class Packed:
+    """Random blocks of a packed type: n rows of k weights."""
+
+    def __init__(self, host, n, k, number):
+        self.n, self.k, self.format = n, k, Affine(GGML + number, BF16, 64)
+        self.blocks, weights = blocks_of(rng, host, number, n * k)
+        self.weights = weights.reshape(n, k).astype(np.float64)
+
+    def dense(self):
+        return self.weights
+
+
 class Bench:
     def __init__(self, host, metallib):
         self.d = Device(host, metallib)
@@ -122,6 +139,8 @@ class Bench:
         return self.d.mapped_slice(handle, offset, data.nbytes)
 
     def matrix(self, w, offset=0):
+        if isinstance(w, Packed):  # at any even byte
+            return [self.tensor(w.blocks, 2 * offset)] * 3
         step = (0, 0, 0) if not offset else (offset, offset + 2, offset + 5)
         return [self.tensor(t, o) for t, o in zip((pack(w.codes, w.format.bits), *w.tables), step)]
 
@@ -184,6 +203,8 @@ def activations(m, k):
 
 
 def label(w):
+    if isinstance(w, Packed):
+        return dict(types())[w.format.bits - GGML]
     return f"q{w.format.bits}{'_f16' if w.format.table == F16 else ''}"
 
 
@@ -205,11 +226,13 @@ def check_projection(bench, w, report, offset=0, group=None):
         got = bench.result(handle, m, w.n, name)
         error = relative(from_bf16(got).astype(np.float64), exact[:m])
         ideal = relative(from_bf16(to_bf16(exact[:m])).astype(np.float64), exact[:m])
-        family = "rows" if m <= ROWS_EXACT else "tile" if m <= 16 else "staged"
+        tile = "staged" if isinstance(w, Packed) else "tile"
+        family = "rows" if m <= ROWS_EXACT else tile if m <= 16 else "staged"
         key = (label(w), family)
         report[key] = max(report.get(key, 0), error / ideal)
-        # Staged kernels round every weight to BF16 before the product.
-        limit = 1.05 if family != "staged" else 2.2
+        # Staged kernels round every weight to BF16 before the product. For packed types
+        # the reference has rounded weights, and the row kernels don't round them.
+        limit = 1.05 if family != "staged" and not isinstance(w, Packed) else 2.2
         assert error < limit * ideal, f"{name}, {m} rows: {error:.3e}, rounding {ideal:.3e}"
         if m <= ROWS_EXACT:
             np.testing.assert_array_equal(got, single[:m], err_msg=f"{name} and single rows")
@@ -239,9 +262,7 @@ def check_same_bytes(bench, bits, table):
     return len(pairs)
 
 
-def check_swiglu(bench, bits, table):
-    gate, up = (Matrix(192, 1536, bits, table) for _ in range(2))
-    gate.set(*(40 * v for v in gate.values()))  # drive the sigmoid through its range
+def check_swiglu(bench, gate, up):
     x = activations(130, gate.k)
     handles = [bench.matrix(gate, 1), bench.matrix(up, 7)]
     cases = []
@@ -315,13 +336,24 @@ def main():
                 # accepts 64 only.
                 check_projection(bench, Matrix(128, 1024, bits, table, group=128), report, group=128)
                 cases += 1 + check_same_bytes(bench, bits, table)
-                cases += check_swiglu(bench, bits, table) + check_embedding(bench, bits, table)
+                gate, up = (Matrix(192, 1536, bits, table) for _ in range(2))
+                gate.set(*(40 * v for v in gate.values()))  # drive the sigmoid through its range
+                cases += check_swiglu(bench, gate, up) + check_embedding(bench, bits, table)
             finally:
                 bench.close()
+    for number, name in types():
+        bench = Bench(a.host, a.metallib)
+        try:
+            for n, k, offset in ((128, 512, 0), (256, 6656, 1), (192, 5120, 0), (64, 19968, 3)):
+                cases += len(check_projection(bench, Packed(bench.api, n, k, number), report, offset)[1])
+            cases += check_swiglu(bench, *(Packed(bench.api, 192, 1536, number) for _ in range(2)))
+        finally:
+            bench.close()
     if a.verbose:
         for (name, family), ratio in sorted(report.items()):
             print(f"{name:7} {family:6} at most {ratio:.3f} x the BF16 rounding error")
-    print(f"affine kernels: {cases} cases at 4, 5, 6 and 8 bits with BF16 and F16 tables")
+    print(f"affine kernels: {cases} cases at 4, 5, 6 and 8 bits with BF16 and F16 tables, "
+          f"and {len(types())} packed types")
 
 
 if __name__ == "__main__":

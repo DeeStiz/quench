@@ -28,6 +28,8 @@ enum {
   // What the engine reads: MLX affine only (qd_gguf_name.group), so that a matrix
   // which isn't packed gets it too, or ggml's packed types as they are.
   QD_GGUF_AFFINE = 512, QD_GGUF_IN_PLACE = 1024,
+  // Not a tensor of the original: config() reads and checks it.
+  QD_GGUF_IN_CONFIG = 2048,
 };
 
 // A stored tensor, or rows of one, and the tensor it is. Two entries in a row
@@ -57,7 +59,7 @@ typedef struct {
   json_t *(*config)(const qg_file *g); // as in config.json; NULL when out of memory
 } qd_gguf_family;
 
-extern const qd_gguf_family qd_gguf_qwen3, qd_gguf_qwen4;
+extern const qd_gguf_family qd_gguf_qwen3, qd_gguf_qwen4, qd_gguf_muse_glimmer;
 
 // The model's GGUF file in a folder, by name; of a split model, the first.
 // 0 when there is none. 1 with error set when Quench can't tell which it is.
@@ -89,7 +91,11 @@ int qd_gguf_settings(json_t *config, const qg_file *g, const qd_gguf_setting *li
 // The value of a key with the architecture in front, or NULL.
 const qg_kv *qd_gguf_value(const qg_file *g, const char *key);
 json_t *qd_gguf_json(const qg_file *g, const qg_kv *kv); // new reference; NULL without kv
+json_t *qd_gguf_real(float v); // the shortest decimal of v
 // Whether the model has a tensor, in any part of a split one, and its rows.
 int qd_gguf_tensor(const qg_file *g, const char *name, uint64_t *rows);
+// The value that all elements of an F32 tensor have. -1 when they differ, and for
+// other tensors and one with more than 4,096 elements.
+int qd_gguf_constant(const qg_file *g, const char *name, float *value);
 
 #endif

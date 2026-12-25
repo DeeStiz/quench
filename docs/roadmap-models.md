@@ -6,7 +6,7 @@ What each format or model needs before Quench can run it, from Hugging Face conf
 
 ### GGUF weights
 
-[src/gguf.c](../src/gguf.c) reads the format: settings, tensor sizes for every type, bounds and overlap checks. [src/gguf_model.c](../src/gguf_model.c) presents a GGUF model as a folder with a `config.json`, a tokenizer and tensors under their original names, for every family that has [a table](adding-a-model.md#a-family-from-gguf). Qwen3 and Qwen4 have one. Weights packed as Q8_0, Q4_0, Q2_0 or Q2_K to Q6_K [become MLX's 8-bit codes](experiments.md#december-25-2026-packed-gguf-weights-as-8-bit-codes) while the model loads, except Qwen4's experts, which [kernels read as they are](experiments.md#december-25-2026-qwen4-from-packed-gguf-files). `quench check` and `quench run` name the types that are missing for a file that doesn't run.
+[src/gguf.c](../src/gguf.c) reads the format: settings, tensor sizes for every type, bounds and overlap checks. [src/gguf_model.c](../src/gguf_model.c) presents a GGUF model as a folder with a `config.json`, a tokenizer and tensors under their original names, for every family that has [a table](adding-a-model.md#a-family-from-gguf). Qwen3, Qwen4 and Muse Glimmer have one. Weights packed as Q8_0, Q4_0, Q2_0, Q2_K to Q6_K or an IQ type [become MLX's 8-bit codes](experiments.md#december-25-2026-packed-gguf-weights-as-8-bit-codes) while the model loads, except Qwen4's experts and Muse Glimmer's matrices, which kernels read as they are ([Qwen4](experiments.md#december-25-2026-qwen4-from-packed-gguf-files), [Glimmer](experiments.md#december-25-2026-iq-types-and-muse-glimmer-from-gguf)). `quench check` and `quench run` name the types that are missing for a file that doesn't run.
 
 Verified on real files (header byte sums match `file_bytes` exactly):
 
@@ -19,7 +19,8 @@ Verified on real files (header byte sums match `file_bytes` exactly):
 What is left:
 
 1. The scores at the places where Quench and llama.cpp part on [the published Qwen4 file](experiments.md#december-25-2026-the-published-qwen4-q3_k-file).
-2. Tables for more families, and the IQ types, which need lookup tables.
+2. A published Muse Glimmer file. So far only [two of its layers](experiments.md#december-25-2026-iq-types-and-muse-glimmer-from-gguf) have run from GGUF.
+3. Tables for more families. Qwen3.8 27B is next.
 
 ### Mixed-bit MLX affine (`oQ4e` / `oQ3e`)
 
