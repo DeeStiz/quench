@@ -93,13 +93,13 @@ int qd_gguf_find(const char *directory, char file[NAME_MAX + 1], char *error, si
 }
 
 qg_file *qd_gguf_open(const char *directory, char *error, size_t size) {
-  char file[NAME_MAX + 1], path[PATH_MAX];
-  if (!qd_gguf_find(directory, file, error, size)) {
-    fail(error, size, "%s: no GGUF model", directory);
+  char file[NAME_MAX + 1], path[PATH_MAX], why[PATH_MAX + 2 * NAME_MAX];
+  if (!qd_gguf_find(directory, file, why, sizeof why))
+    snprintf(why, sizeof why, "%s: no GGUF model", directory);
+  if (why[0]) { // the caller may have no room for it
+    fail(error, size, "%s", why);
     return NULL;
   }
-  if (size && error[0])
-    return NULL;
   unsigned parts;
   if (part_of(file, &parts))
     for (unsigned i = 2; i <= parts; ++i) {

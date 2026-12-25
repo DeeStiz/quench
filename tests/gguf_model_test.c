@@ -284,6 +284,7 @@ static void test_folders(void) {
   w = new_writer("dflash");
   finish(&w, in("beside", "draft.gguf"));
   char file[NAME_MAX + 1];
+  qd_checkpoint *c;
   assert(qd_gguf_find(in("beside", ""), file, g_error, sizeof g_error) && !g_error[0]);
   assert(!strcmp(file, "model.gguf"));
 
@@ -291,6 +292,10 @@ static void test_folders(void) {
   finish(&w, in("beside", "other.gguf"));
   expect_failure("beside", "more than one GGUF model (model.gguf and other.gguf)");
   assert(!qd_gguf_known(in("beside", "")));
+  assert(!qd_checkpoint_open(in("beside", ""), NULL, 0)); // nor without room for the reason
+  c = qd_checkpoint_open(in("plain", ""), NULL, 0);
+  assert(c);
+  qd_checkpoint_close(c);
 
   folder("split");
   w = qwen3(QG_TYPE_BF16);
@@ -300,7 +305,7 @@ static void test_folders(void) {
   w = new_writer(NULL);
   tensor(&w, "blk.0.ffn_norm.weight", QG_TYPE_BF16, 0, WIDTH, NULL, 2 * WIDTH);
   finish(&w, in("split", "m-00002-of-00002.gguf"));
-  qd_checkpoint *c = qd_checkpoint_open(in("split", ""), g_error, sizeof g_error);
+  c = qd_checkpoint_open(in("split", ""), g_error, sizeof g_error);
   assert(c && qd_checkpoint_count(c) == 4 && qd_checkpoint_shards(c) == 2);
   const qd_tensor *t = find(c, "model.layers.0.post_attention_layernorm.weight");
   assert(!strcmp(qd_checkpoint_shard(c, t->shard), "m-00002-of-00002.gguf"));
@@ -345,9 +350,34 @@ static void test_tokenizer(void) {
   qt_ids ids = {0};
   assert(!qt_encode(t, text, strlen(text), 1, &ids) && ids.count == sizeof want / sizeof *want);
   assert(!memcmp(ids.ids, want, sizeof want));
-  assert(qt_special(t, "<|im_end|>") == 257);
+  assert(qt_special(t, "<|im_end|>") == 257 && qt_format(t) == QD_ARCH_QWEN3);
   qt_ids_free(&ids);
   qt_free(t);
+
+  // A tokenizer.json comes first. The family is still the GGUF file's.
+  json_t *vocab = json_object(), *added = json_pack("[{s:i,s:s}]", "id", 256, "content", "<|im_end|>");
+  for (int i = 0; i < 256; ++i) {
+    char key[3];
+    byte_text(i, key);
+    json_object_set_new(vocab, key, json_integer(i));
+  }
+  json_t *root = json_pack(
+      "{s:{s:s},s:{s:s,s:[{s:s,s:{s:s},s:s,s:b},{s:s,s:b,s:b,s:b}]},s:{s:s,s:o,s:[]},s:o}",
+      "normalizer", "type", "NFC", "pre_tokenizer", "type", "Sequence", "pretokenizers",
+      "type", "Split", "pattern", "Regex",
+      "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*"
+      "|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+      "behavior", "Isolated", "invert", 0, "type", "ByteLevel", "add_prefix_space", 0,
+      "trim_offsets", 1, "use_regex", 0, "model", "type", "BPE", "vocab", vocab, "merges",
+      "added_tokens", added);
+  assert(root && !json_dump_file(root, in("plain", "tokenizer.json"), 0));
+  json_decref(root);
+  t = qt_open(in("plain", ""), g_error, sizeof g_error);
+  if (!t)
+    fprintf(stderr, "%s\n", g_error);
+  assert(t && qt_format(t) == QD_ARCH_QWEN3 && qt_special(t, "<|im_end|>") == 256);
+  qt_free(t);
+  assert(!unlink(in("plain", "tokenizer.json")));
 
   folder("rules");
   writer w = new_writer("qwen3");

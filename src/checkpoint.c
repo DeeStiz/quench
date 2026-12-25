@@ -526,7 +526,7 @@ static qd_checkpoint *open_index(const char *directory, char *error,
     char file[NAME_MAX + 1];
     if (!draft && fstatat(c->directory, "model.safetensors", &st, 0) < 0 && errno == ENOENT &&
         qd_gguf_find(directory, file, x.error, x.size)) {
-      if (x.error[0] || read_gguf(&x, c, directory)) {
+      if (read_gguf(&x, c, directory)) {
         qd_checkpoint_close(c);
         return NULL;
       }

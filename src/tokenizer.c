@@ -213,7 +213,7 @@ static int load(qt_tokenizer *t, const char *directory, char *error,
     if (stat(path, &st) == 0) {
       char config_path[4096];
       snprintf(config_path, sizeof config_path, "%s/config.json", directory);
-      json_t *cfg = json_load_file(config_path, 0, NULL);
+      json_t *cfg = qd_load_model_json(config_path, 0, NULL);
       set_format(t, qd_chat_family_of_config(cfg));
       t->quirks |= template_quirks(directory, t->format, cfg);
       // Decision uses the same BPE rules as Lightning, but has no chat protocol.
@@ -319,7 +319,7 @@ static int load(qt_tokenizer *t, const char *directory, char *error,
   // Special tokens: names from added_tokens_decoder, the rest reserved.
   snprintf(path, sizeof path, "%s/tokenizer_config.json", directory);
   json_error_t jerror;
-  json_t *config = json_load_file(path, 0, &jerror);
+  json_t *config = qd_load_model_json(path, 0, &jerror);
   json_t *added = config ? json_object_get(config, "added_tokens_decoder") : NULL;
   t->vocab = t->base + QT_SPECIALS;
   for (uint32_t id = t->base; id < t->vocab; ++id) {
