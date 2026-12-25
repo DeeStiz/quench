@@ -25,6 +25,16 @@ Four tasks changed to a pass and two to a failure (McNemar p = 0.69), so this sh
 | Q3_K, no drafts | 110–121 | 14.6–15.8 GiB |
 | llama.cpp 13368 on the same files, no drafts | 80–86 | not measured |
 
+**How it was run.** Every sample is in [the CSV](../benchmarks/qwen4-gguf-2026-12-25.csv), in the order they ran.
+
+- **Builds.** Quench at `a573276`, llama.cpp 1.2.0 build 13368 (`7b923e60a`), macOS 27.3, in an exclusive GPU window.
+- **Q3_K weights.** Revision `5b8788d17dd22efd7ba0b78c05ac2d02ce35a121`, main file SHA-256 `9dfb9b4696d471f16497e8053fd209550858f3dd64ebee7e2572a6e76cfc54f5`. The n-gram file made here is `92813c3629364e4b98c75436cb16b4e198bb9979912cdc40f277d07f11e24c8a`.
+- **oQ4 weights.** `Qwen4-35B-A3B-abliterated-oQ4-mtp`, `model.safetensors.index.json` SHA-256 `39da622cc8b059fd947c574cedde7a3c9b825eb5378ff15cc75e1cb7c976de14`.
+- **Prompts**, without a chat template: `The capital of France is`; `def fibonacci(n):` with the docstring `"""Return the n-th Fibonacci number."""`; `The lighthouse keeper had not spoken to anyone for eleven days when`; `Die wichtigsten Unterschiede zwischen Butter und Margarine sind`; the first 6,000 characters of `src/gguf.c`; and the first 9,000 of `docs/runtime.md`, a blank line and `In summary, the document above says that`. Both files are at `a573276`.
+- **Settings.** `quench-generate --ids-stdin --tokens 96 --no-autotune`, so a chunk of 2,048, BF16 prompts and cache, and depth-2 batched MTP with copied drafts, or `--mtp 0`. `llama-completion --temp 0 -no-cnv -c 8192 -b 2048 -ub 2048`. Each run is a new process with an empty context.
+- **Timing.** Decode is 95 IDs over the time after the first one, and for llama.cpp its own `eval time`. Loading is not in either.
+- **Limits.** One sample each, in a fixed order: Q3_K without drafts, Q3_K with, oQ4, and llama.cpp after all of those. Prompt times are not compared, because the first run of a prompt reads its n-gram rows from the SSD. Thermal state, swap and the complete output IDs were not kept. The numbers show that the speeds are close, not which model is faster.
+
 llama.cpp has MTP drafts too, which were not timed. Loading takes 4.6 s with the file in the file cache.
 
 **Replies against llama.cpp.** One of the six is the same to the end. The others part after 2, 22, 32, 89 and 113 characters, and both versions read as sensible continuations except one of llama.cpp's, which turns "The capital of France is" into a quiz. The scores at those places were not recorded, so it is not known whether they are near ties.

@@ -1,0 +1,25 @@
+prompt,prompt_ids,engine,weights,mtp_depth,load_s,prompt_s,decode_ids_s,drafts_accepted,drafts_proposed,metal_gib
+short,5,quench,Q3_K,0,7.5,0.026,117.6,,,14.60
+short,5,quench,Q3_K,2,4.6,0.024,218.1,57,75,15.11
+short,5,quench,oQ4,2,2.5,0.040,204.0,55,79,20.26
+code,15,quench,Q3_K,0,6.8,0.163,110.1,,,14.69
+code,15,quench,Q3_K,2,4.6,0.046,215.5,56,77,15.20
+code,15,quench,oQ4,2,2.8,0.056,183.1,56,76,20.36
+story,13,quench,Q3_K,0,6.9,0.060,115.5,,,14.69
+story,13,quench,Q3_K,2,4.5,0.056,170.5,47,95,15.20
+story,13,quench,oQ4,2,2.3,0.062,128.0,37,113,20.36
+german,9,quench,Q3_K,0,6.6,0.041,120.5,,,14.69
+german,9,quench,Q3_K,2,4.6,0.048,134.9,33,122,15.20
+german,9,quench,oQ4,2,2.0,0.053,125.0,36,117,20.36
+c file,2477,quench,Q3_K,0,6.8,1.668,119.7,,,15.63
+c file,2477,quench,Q3_K,2,4.7,0.533,281.1,70,89,16.15
+c file,2477,quench,oQ4,2,2.5,0.808,270.2,70,89,21.30
+long,3050,quench,Q3_K,0,7.3,2.080,115.8,,,15.77
+long,3050,quench,Q3_K,2,4.7,0.653,182.5,53,92,16.29
+long,3050,quench,oQ4,2,2.6,1.107,203.9,62,84,21.44
+short,5,llama.cpp,Q3_K,0,,0.023,84.11,,,
+code,15,llama.cpp,Q3_K,0,,0.036,85.99,,,
+story,13,llama.cpp,Q3_K,0,,0.033,79.54,,,
+german,9,llama.cpp,Q3_K,0,,0.030,79.61,,,
+c file,2477,llama.cpp,Q3_K,0,,1.220,82.13,,,
+long,3050,llama.cpp,Q3_K,0,,1.579,79.52,,,
