@@ -95,4 +95,4 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   return st;
 }
 
-const qd_family_planner qd_plan_decoder = {weights, runtime, qd_decoder_validate_checkpoint};
+const qd_family_planner qd_plan_decoder = {.weights = weights, .runtime = runtime, .validate = qd_decoder_validate_checkpoint};

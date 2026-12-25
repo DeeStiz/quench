@@ -39,10 +39,18 @@ typedef struct {
   // then tokens output IDs (0 for 1). With prompt 0, scratch is for whole
   // chunks and every decode step up to capacity (docs/memory-planning.md).
   uint32_t prompt, tokens;
+  // Memory for the experts of a model that can read them from the SSD: 0 to keep
+  // all in memory if that fits hardware, and otherwise give them what is left of
+  // its comfortable share; QD_EXPERTS_ALL to keep all; or this many bytes.
+  uint64_t expert_bytes;
   int nonauto; // retain hardware verification when optimizing a specific objective
   const char *metallib; // NULL selects the library beside the executable
   qd_plan_requant requant;
 } qd_plan_options;
+
+#define QD_EXPERTS_ALL UINT64_MAX
+// "auto", "all" or a number of GiB for expert_bytes. 0, or -1.
+int qd_expert_memory_parse(const char *s, uint64_t *out);
 
 // Bytes as Metal counts them (MTLDevice.currentAllocatedSize): file-mapped
 // weights count in full, and a copied tensor counts again.
@@ -59,7 +67,9 @@ typedef struct {
   uint64_t state;           // fixed caches, recurrent state, I/O buffers
   uint64_t kv;              // caches that grow with capacity
   uint64_t scratch;         // graph scratch at full chunk and capacity
-  uint64_t total;           // sum of the above
+  uint64_t experts;         // memory for experts when others stay on the SSD, else 0
+  uint64_t expert_all;      // what all experts take, when experts is set
+  uint64_t total;           // sum of the above, without expert_all
   uint64_t per_position;    // marginal bytes per position at this capacity
   uint64_t largest_buffer;  // largest single Metal allocation
   uint64_t disk_bytes;      // checkpoint shards on disk
@@ -104,7 +114,8 @@ uint32_t qd_plan_default_capacity(qd_arch arch, const char *directory,
 // third of memory to macOS: YES within seven eighths of it, TIGHT in the
 // last eighth (little room for other GPU work such as the image lane), NO
 // past it or past the largest buffer Metal allows. The memory verdict does
-// not cover the GPU's capabilities (qd_hardware_support).
+// not cover the GPU's capabilities (qd_hardware_support). With experts on the
+// SSD, YES also needs memory for half of them, so that most replies find theirs.
 // QD_FIT_NO also when graph scratch passes the engines' limit (6 GiB).
 qd_fit qd_plan_fit(const qd_memory_plan *plan, const qd_hardware *hw);
 uint64_t qd_plan_scratch_limit(void);
@@ -121,7 +132,8 @@ uint32_t qd_plan_position_limit(const qd_plan_context *c, uint32_t *model);
 int qd_plan_past_limit(const qd_plan_context *c, uint32_t capacity, char *error, size_t size);
 
 // The largest capacity (a multiple of 1,024, at most the engine's limit)
-// whose plan fits at least as well as want, or 0 when none does.
+// whose plan fits at least as well as want, or 0 when none does. Experts go to
+// the SSD only for a model that no context fits with all of them in memory.
 uint32_t qd_plan_max_capacity(qd_plan_context *c, const qd_plan_options *options,
                               const qd_hardware *hw, qd_fit want);
 

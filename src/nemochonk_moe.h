@@ -107,11 +107,20 @@ typedef struct {
 
 enum { NCM_PREFILL = 0, NCM_DECODE = 1 };
 
+// The two halves of a block. NCM_ROUTE needs only streams_in: it picks the
+// experts (ids, and runs for a prefill) and leaves lat. NCM_EXPERTS does the
+// rest, so an engine can read missing experts in between.
+enum { NCM_ROUTE = 1, NCM_EXPERTS = 2, NCM_WHOLE = NCM_ROUTE | NCM_EXPERTS };
+
 // Records the block's ops into g. NCM_DECODE takes 1 to 8 rows, NCM_PREFILL
 // any. Returns 0, or -1 (g->failed set) for unsupported input.
 int ncm_emit_block(q35_graph *g, const ncm_dims *d, const ncm_weights *w,
                    const ncm_scratch *s, uint32_t streams_in,
                    uint32_t streams_mid, uint32_t out, uint32_t rows,
                    uint32_t mode);
+int ncm_emit_halves(q35_graph *g, const ncm_dims *d, const ncm_weights *w,
+                    const ncm_scratch *s, uint32_t streams_in,
+                    uint32_t streams_mid, uint32_t out, uint32_t rows,
+                    uint32_t mode, uint32_t halves);
 
 #endif

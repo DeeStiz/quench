@@ -4,6 +4,7 @@
 
 #include "bind_layout.h"
 #include "engine.h"
+#include "expert_store.h"
 #include "int8_prefill.h"
 #include "provider_policy.h"
 #include "tuning.h"
@@ -315,7 +316,10 @@ struct qd_plan_context {
   int cached_dspark;
   char cached_dflash[1024];
   qd_plan_requant cached_requant;
+  int cached_split; // without the experts
   qd_memory_plan weights;
+  int experts_read; // the next two are known
+  uint64_t expert_least, expert_all;
 };
 
 qd_plan_context *qd_plan_open(const char *directory, char *error, size_t size) {
@@ -477,6 +481,8 @@ static int resolve(const qd_plan_context *c, const qd_plan_options *o, qd_plan_s
       c->arch != QD_ARCH_MISTRAL5)
     return fail(error, size, "requantised variants (--expert-bits, --rest-bits, --no-vision, "
                              "--no-mtp) are planned for Mistral 5 NemoChonk only");
+  if (o->expert_bytes && o->expert_bytes != QD_EXPERTS_ALL && !(caps & QD_CAP_SSD_EXPERTS))
+    return fail(error, size, "%s keeps all its weights in memory", name);
   if (q->expert_bits < 0 || q->expert_bits > 16 || q->rest_bits < 0 || q->rest_bits > 16)
     return fail(error, size, "bits per weight must be 0 (as stored) to 16");
   *s = (qd_plan_settings){
@@ -528,18 +534,23 @@ static int resolve(const qd_plan_context *c, const qd_plan_options *o, qd_plan_s
   return 0;
 }
 
-int qd_plan_eval(qd_plan_context *c, const qd_plan_options *options, qd_memory_plan *p,
-                 char *error, size_t size) {
+static qd_plan_source source_of(const qd_plan_context *c) {
+  const json_t *text = json_object_get(c->config, "text_config");
+  return (qd_plan_source){c->directory, c->config, json_is_object(text) ? text : c->config,
+                          c->checkpoint};
+}
+
+// The plan with this much memory for experts, or with all of them (0).
+static int plan_with(qd_plan_context *c, const qd_plan_options *options, uint64_t experts,
+                     qd_memory_plan *p, char *error, size_t size) {
   qd_plan_settings s;
   if (resolve(c, options, &s, error, size))
     return -1;
-  qd_plan_source src = {c->directory, c->config, json_object_get(c->config, "text_config"),
-                        c->checkpoint};
-  if (!json_is_object(src.text))
-    src.text = c->config;
+  s.expert_bytes = experts;
+  qd_plan_source src = source_of(c);
   const char *dflash = s.dflash_dir ? s.dflash_dir : "";
   if (!c->cached || c->cached_depth != (s.depth > 0) || c->cached_dspark != s.dspark ||
-      strcmp(c->cached_dflash, dflash) ||
+      strcmp(c->cached_dflash, dflash) || c->cached_split != (experts != 0) ||
       memcmp(&c->cached_requant, &s.requant, sizeof s.requant)) {
     c->weights = (qd_memory_plan){.arch = c->arch,
                                   .disk_bytes = qd_checkpoint_disk_bytes(c->checkpoint)};
@@ -553,8 +564,12 @@ int qd_plan_eval(qd_plan_context *c, const qd_plan_options *options, qd_memory_p
     c->cached_dspark = s.dspark;
     snprintf(c->cached_dflash, sizeof c->cached_dflash, "%s", dflash);
     c->cached_requant = s.requant;
+    c->cached_split = experts != 0;
   }
   *p = c->weights;
+  p->experts = experts;
+  p->expert_all = experts ? c->expert_all : 0;
+  p->largest_buffer = qd_max64(p->largest_buffer, qd_min64(experts, QD_STORE_BUFFER));
   p->capacity = s.capacity;
   p->chunk = s.chunk;
   p->mtp_depth = s.depth;
@@ -583,7 +598,70 @@ int qd_plan_eval(qd_plan_context *c, const qd_plan_options *options, qd_memory_p
     if (c->planner->runtime(&src, &s, p, error, size))
       return -1;
   }
-  p->total = p->weights + p->draft_weights + p->state + p->kv + p->scratch;
+  p->total = p->weights + p->draft_weights + p->state + p->kv + p->scratch + p->experts;
+  return 0;
+}
+
+static int read_experts(qd_plan_context *c, char *error, size_t size) {
+  if (c->experts_read || !c->planner->experts)
+    return 0;
+  qd_plan_source src = source_of(c);
+  if (c->planner->experts(&src, &c->expert_least, &c->expert_all, error, size))
+    return -1;
+  c->experts_read = 1;
+  return 0;
+}
+
+// The plan whose experts get what the rest leaves of the comfortable share of
+// memory. When that is less than the model needs, the plan has the least it can.
+static int plan_streamed(qd_plan_context *c, const qd_plan_options *options, qd_memory_plan *p,
+                         char *error, size_t size) {
+  if (plan_with(c, options, c->expert_least, p, error, size))
+    return -1;
+  uint64_t limit = qd_hardware_gpu_limit(options->hardware), rest = p->total - p->experts;
+  limit -= limit / 8;
+  uint64_t room = qd_min64(limit > rest ? limit - rest : 0, c->expert_all);
+  return room > c->expert_least ? plan_with(c, options, room, p, error, size) : 0;
+}
+
+int qd_plan_eval(qd_plan_context *c, const qd_plan_options *options, qd_memory_plan *p,
+                 char *error, size_t size) {
+  uint64_t asked = options ? options->expert_bytes : 0;
+  if (asked && asked != QD_EXPERTS_ALL) {
+    if (read_experts(c, error, size))
+      return -1;
+    if (asked < c->expert_least)
+      return fail(error, size, "%.1f GiB for experts is too little; this model needs %.1f GiB",
+                  (double)asked / (1 << 30), (double)c->expert_least / (1 << 30));
+    return plan_with(c, options, asked < c->expert_all ? asked : 0, p, error, size);
+  }
+  if (plan_with(c, options, 0, p, error, size))
+    return -1;
+  if (asked || !options || !options->hardware || qd_plan_fit(p, options->hardware) != QD_FIT_NO)
+    return 0;
+  if (read_experts(c, error, size))
+    return -1;
+  qd_memory_plan streamed;
+  if (!c->expert_least)
+    return 0;
+  if (plan_streamed(c, options, &streamed, error, size))
+    return -1;
+  if (qd_plan_fit(&streamed, options->hardware) != QD_FIT_NO)
+    *p = streamed;
+  return 0;
+}
+
+int qd_expert_memory_parse(const char *s, uint64_t *out) {
+  char *end;
+  double gib = strtod(s, &end);
+  if (!strcmp(s, "auto"))
+    *out = 0;
+  else if (!strcmp(s, "all"))
+    *out = QD_EXPERTS_ALL;
+  else if (*s && !*end && gib > 0 && gib < 16384)
+    *out = (uint64_t)(gib * (1 << 30));
+  else
+    return -1;
   return 0;
 }
 
@@ -596,6 +674,8 @@ qd_fit qd_plan_fit(const qd_memory_plan *p, const qd_hardware *hw) {
   uint64_t limit = qd_hardware_gpu_limit(hw);
   if (p->total > limit || (hw->max_buffer && p->largest_buffer > hw->max_buffer))
     return QD_FIT_NO;
+  if (p->experts && p->experts < p->expert_all / 2)
+    return QD_FIT_TIGHT;
   return p->total > limit - limit / 8 ? QD_FIT_TIGHT : QD_FIT_YES;
 }
 
@@ -603,10 +683,8 @@ const char *qd_fit_name(qd_fit fit) {
   return fit == QD_FIT_YES ? "fits" : fit == QD_FIT_TIGHT ? "tight" : "does not fit";
 }
 
-uint32_t qd_plan_max_capacity(qd_plan_context *c, const qd_plan_options *options,
-                              const qd_hardware *hw, qd_fit want) {
-  static const qd_plan_options none = {.kv_nvfp4 = -1, .mtp_depth = -1};
-  qd_plan_options o = options ? *options : none;
+static uint32_t max_capacity(qd_plan_context *c, qd_plan_options o, const qd_hardware *hw,
+                             qd_fit want) {
   qd_memory_plan p;
   char error[256];
   uint32_t lo = 0, hi = QD_ENGINE_MAX_CAPACITY / 1024; // capacities in KiB
@@ -631,4 +709,19 @@ uint32_t qd_plan_max_capacity(qd_plan_context *c, const qd_plan_options *options
       hi = mid - 1;
   }
   return lo * 1024;
+}
+
+uint32_t qd_plan_max_capacity(qd_plan_context *c, const qd_plan_options *options,
+                              const qd_hardware *hw, qd_fit want) {
+  static const qd_plan_options none = {.kv_nvfp4 = -1, .mtp_depth = -1};
+  qd_plan_options o = options ? *options : none;
+  if (o.expert_bytes || !c->planner->experts)
+    return max_capacity(c, o, hw, want);
+  qd_plan_options all = o;
+  all.expert_bytes = QD_EXPERTS_ALL;
+  uint32_t most = max_capacity(c, all, hw, QD_FIT_TIGHT);
+  if (most)
+    return want == QD_FIT_TIGHT ? most : max_capacity(c, all, hw, want);
+  o.hardware = hw;
+  return max_capacity(c, o, hw, want);
 }

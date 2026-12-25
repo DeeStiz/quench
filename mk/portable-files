@@ -374,6 +374,11 @@ src/latent_attention.metal
 src/expert_layer.h
 src/expert_layer.c
 src/expert_layer.metal
+src/expert_store.c
+src/expert_store.h
+tests/expert_store_test.c
+src/nemochonk_experts.c
+src/nemochonk_experts.h
 src/expert_runs.h
 src/plan_decoder.c
 src/decoder.metal

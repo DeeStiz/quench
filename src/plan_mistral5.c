@@ -12,6 +12,7 @@
 #include "engine.h"
 #include "mistral5_config.h"
 #include "nemochonk_embedding.h"
+#include "nemochonk_experts.h"
 #include "nemochonk_graph.h"
 
 #include <stdlib.h>
@@ -58,7 +59,8 @@ static int m5_weights(const qd_plan_source *s, const qd_plan_settings *o, qd_mem
                             "--rest-bits plan the consolidated preview");
       return -1;
     }
-    return bind(s, QD_BACKBONE, p, &p->weights, nk_resident, error, size);
+    return bind(s, QD_BACKBONE, p, &p->weights, o->expert_bytes ? nk_resident_split : nk_resident,
+                error, size);
   }
   if (stored(o)) {
     // As the shared binder maps the stored tensors (MXFP4 experts, BF16 rest
@@ -163,6 +165,9 @@ static int m5_runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_mem
   f->capacity = (uint32_t)capacity;
   qd_plan_counter counter = {0};
   f->scratch = qd_plan_pool(&counter, 0);
+  f->split = o->expert_bytes != 0;
+  if (f->split) // where each layer's experts are (src/nemochonk.c open_store)
+    p->state += c.moe_blocks * qd_pg((uint64_t)c.experts * M5_EXPERT_RECORD * 4);
   nk_work w;
   int st_take = nk_take_scratch(f, (uint32_t)capacity - prime, prime, NCR_PREFILL, &w);
   if (st_take)
@@ -172,6 +177,27 @@ static int m5_runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_mem
   qd_scratch_free(&f->scratch);
   free(f);
   return st_take;
+}
+
+static int m5_experts(const qd_plan_source *s, uint64_t *least, uint64_t *all, char *error,
+                      size_t size) {
+  m5_config c;
+  m5_converted v;
+  nk_expert_map map;
+  *least = *all = 0;
+  if (!m5_is_packed(s->directory))
+    return 0;
+  if (config(s, &c, error, size) ||
+      m5_converted_load(s->directory, &c, s->checkpoint, &v, error, size))
+    return -1;
+  int st = nk_expert_map_open(&c, &v, s->checkpoint, &map, error, size);
+  if (!st) {
+    *least = qd_expert_store_least(&map.files);
+    *all = qd_expert_store_all(&map.files);
+    nk_expert_map_free(&map);
+  }
+  m5_converted_free(&v);
+  return st;
 }
 
 // The checks an engine would make before opening the checkpoint: every
@@ -208,4 +234,5 @@ static int m5_validate(const char *directory, char *error, size_t size) {
 }
 
 const qd_family_planner qd_plan_mistral5 = {
-    .weights = m5_weights, .runtime = m5_runtime, .validate = m5_validate};
+    .weights = m5_weights, .runtime = m5_runtime, .validate = m5_validate,
+    .experts = m5_experts};

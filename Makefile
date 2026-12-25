@@ -69,6 +69,7 @@ PLAN_SOURCES := src/park_store.c src/check.c src/model_plan.c src/plan_qwen4.c s
   src/scratch_pool.c src/decode_graph.c src/decode_build.c src/decode_build_layers.c src/decode_build_draft.c src/nemotron_h_graph.c src/qwen35_ops.c \
   src/qwen35_forward.c src/qwen35_step.c src/inkling2_graph.c src/qwen3_tts_config.c \
   src/mistral5_config.c src/plan_mistral5.c src/nemochonk_graph.c src/nemochonk_residual.c \
+  src/nemochonk_experts.c src/expert_store.c \
   src/nemochonk_gdp.c src/nemochonk_attn.c src/nemochonk_moe.c \
   src/affine_format.c \
   src/muse_glimmer_config.c src/muse_glimmer_graph.c src/muse_glimmer_draft.c src/plan_muse_glimmer.c \

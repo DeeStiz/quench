@@ -140,4 +140,4 @@ static int validate(const char *directory, char *error, size_t size) {
   return st ? -1 : 0;
 }
 
-const qd_family_planner qd_plan_gemma4 = {weights, runtime, validate};
+const qd_family_planner qd_plan_gemma4 = {.weights = weights, .runtime = runtime, .validate = validate};

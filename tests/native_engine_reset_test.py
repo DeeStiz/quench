@@ -46,7 +46,12 @@ class Options(ct.Structure):
                 ("no_dspark", ct.c_int), ("dflash_max_rows", u32),
                 ("mtp_optional", ct.c_int),
                 ("prefix_dir", ct.c_char_p), ("prefix_bytes", ct.c_uint64),  # glimmer_prefix_* aliases
+                ("expert_bytes", ct.c_uint64),
                 ("ext_arch", u32), ("arch_ext", ct.c_void_p)]  # qd_engine_options, in order
+
+
+class ExpertUse(ct.Structure):
+    _fields_ = [("used", ct.c_uint64), ("read", ct.c_uint64), ("wait_s", ct.c_double)]
 
 
 class Result(ct.Structure):
@@ -57,7 +62,8 @@ class Result(ct.Structure):
                 ("chunk_seconds", ct.POINTER(ct.c_double)),
                 ("reused", u32), ("reuse_source", u32), ("generated", u32),
                 ("parked", u32), ("parked_bytes", ct.c_uint64), ("park_s", ct.c_double),
-                ("shared", u32), ("fork", u32)]  # qd_engine_result, in order
+                ("shared", u32), ("fork", u32),
+                ("prompt_experts", ExpertUse), ("reply_experts", ExpertUse)]  # qd_engine_result, in order
 
 
 def options(flags, capacity, variant_limit=0):

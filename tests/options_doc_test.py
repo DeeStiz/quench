@@ -46,7 +46,8 @@ TOOLS = {
     # serve also reads some quench-server options, only to plan with them.
     "quench serve": (
         lambda: set(re.findall(rf'"({OPTION})"', function("src/cli.c", "serve_main")))
-        - {"--model-name", "--no-dspark", "--chunk", "--kv-cache", "--prefill"} | {"--port"},
+        - {"--model-name", "--no-dspark", "--chunk", "--kv-cache", "--prefill",
+           "--expert-memory"} | {"--port"},
         lambda: function("src/cli.c", "serve_usage"), "docs/commands.md"),
     "quench bench": (
         lambda: parsed("src/bench.c"),

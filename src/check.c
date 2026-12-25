@@ -33,6 +33,7 @@
 static int usage(FILE *out, int status) {
   fputs("usage: quench check MODEL [--capacity N|max] [--chunk N] [--kv-cache bf16|nvfp4]\n"
         "                    [--prefill auto|bf16|int8] [--mtp N] [--dflash DIR]\n"
+        "                    [--expert-memory auto|all|GIB]\n"
         "                    [--no-dspark] [--plain] [--prompt N [--tokens N]]\n"
         "                    [--expert-bits B] [--rest-bits B] [--no-vision] [--no-mtp]\n"
         "                    [--memory-gib G [--gpu-family N]] [--json]\n"
@@ -42,6 +43,8 @@ static int usage(FILE *out, int status) {
         "  --prompt plans the graph scratch of one request of N prompt IDs (and --tokens\n"
         "  output IDs, 1 by default) on a fresh engine, as quench-generate reports it.\n"
         "  --plain plans decoding without drafts, as quench-generate --mtp 0 runs it.\n"
+        "  --expert-memory keeps this much of a NemoChonk's experts in memory and reads the\n"
+        "  others from the SSD. auto does that only for a model that does not fit.\n"
         "  --expert-bits and --rest-bits plan a requantised Mistral 5 NemoChonk: routed\n"
         "  experts and the other large matrices at B effective bits per weight, scales\n"
         "  included; --no-vision and --no-mtp drop its vision encoder and MTP head.\n"
@@ -284,6 +287,10 @@ static void print_plan(const qd_memory_plan *p) {
          (double)p->total / GiB, (double)p->weights / GiB, (double)p->weight_copies / GiB,
          (double)p->draft_weights / GiB, (double)p->state / GiB, (double)p->kv / GiB,
          (double)p->scratch / GiB);
+  if (p->experts)
+    printf("  Experts: %.2f of %.2f GiB in memory, included above; the others are read from the\n"
+           "  SSD when they are needed (" QD_DOCS "ssd-experts.md)\n",
+           (double)p->experts / GiB, (double)p->expert_all / GiB);
   if (p->host_bytes)
     printf("  Read from disk as needed: %.2f GiB of memory-mapped tables\n",
            (double)p->host_bytes / GiB);
@@ -319,6 +326,10 @@ static void print_json(const char *dir, const qd_memory_plan *p, qd_fit fit,
       (json_int_t)hw->memory, "working_set", (json_int_t)qd_hardware_gpu_limit(hw), "max_buffer",
       (json_int_t)hw->max_buffer, "apple_family", (json_int_t)hw->apple_family, "measured",
       hw->measured, "simulated", hw->simulated, "gpu", hw->gpu);
+  if (out && p->experts) {
+    json_object_set_new(out, "experts", json_integer((json_int_t)p->experts));
+    json_object_set_new(out, "expert_total", json_integer((json_int_t)p->expert_all));
+  }
   if (out && variants)
     json_object_set(out, "variants", variants);
   if (out)
@@ -500,6 +511,8 @@ int quench_check_main(int argc, char **argv) {
       o.kv_nvfp4 = !strcmp(v, "nvfp4"), ++i;
     else if (!strcmp(a, "--prefill") && !qd_prefill_parse(v, &prefill))
       o.prefill = prefill, ++i;
+    else if (!strcmp(a, "--expert-memory") && !qd_expert_memory_parse(v, &o.expert_bytes))
+      ++i;
     else if (!strcmp(a, "--dflash"))
       o.dflash_dir = qd_model_dir(v, draft, sizeof draft), ++i;
     else if (!strcmp(a, "--expert-bits") && parse_bits(v, &o.requant.expert_bits))
@@ -642,7 +655,10 @@ int quench_check_main(int argc, char **argv) {
     else
       printf("  %s: %.1f GiB of the GPU working set left%s.\n",
              fit == QD_FIT_YES ? "Fits" : "Fits tightly", (double)(limit - p.total) / GiB,
-             fit == QD_FIT_TIGHT ? ", less than an eighth: little room for other GPU work" : "");
+             fit != QD_FIT_TIGHT ? ""
+             : p.experts && p.experts < p.expert_all / 2
+                 ? ". Less than half of the experts are in memory, so replies are slower"
+                 : ", less than an eighth: little room for other GPU work");
     if (fits)
       printf("  Longest context with room to spare: %u positions\n", fits);
     if (tight > fits)

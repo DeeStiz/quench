@@ -45,6 +45,7 @@ static const help_line k_help[] = {
 
     {"Memory and saved conversations", NULL},
     {"--kv-cache [NAME=]bf16|nvfp4", "Context precision; nvfp4 uses less memory (bf16)"},
+    {"--expert-memory [NAME=]auto|all|GIB", "Memory for experts, the rest on the SSD (auto)"},
     {"--gpu-budget-gib GIB", "GPU memory shared by all models (32)"},
     {"--allow-overcommit", "Load a model whose plan does not fit"},
     {"--plan-memory-gib GIB", "With --plan: plan for a Mac with this memory"},

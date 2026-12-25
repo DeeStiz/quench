@@ -24,6 +24,7 @@
 #include "nemochonk_embedding.h"
 #include "nemochonk_graph.h"
 #include "nemochonk_park.h"
+#include "nemochonk_experts.h"
 #include "nemochonk_prefix.h"
 #include "stage_device.h"
 #include "turn_state.h"
@@ -40,6 +41,8 @@
 
 enum {
   NK_VARIANTS = 64,
+  NK_AHEAD = 8, // uses per expert from which a prompt chunk needs most of them
+  NK_SPLIT_VARIANTS = 512, // every step is some 60 graphs
   NK_DEFAULT_CAPACITY = 32768,
   NK_DEFAULT_CHUNK = 512,
 };
@@ -61,6 +64,12 @@ typedef struct {
   uint32_t pos;
   nk_prefix prefix;
   nk_park_store park;
+
+  // Some experts stay on the SSD (options.expert_bytes, docs/ssd-experts.md).
+  nk_expert_map experts;
+  qd_expert_store *store;
+  qd_expert_stats seen; // at the end of the last request
+  uint32_t *table[M5_MAX_BLOCKS]; // each expert layer's records, of a converted checkpoint
 
   // Copied drafts (options.copy_gram): the proposer and the prompt and
   // consumed IDs it searches.
@@ -100,7 +109,8 @@ static int by_tensor_name(const void *a, const void *b) {
 }
 
 static int bind_weights(nk_engine *e) {
-  e->weights = qd_weights_bind_selected(e->ck, QD_BACKBONE, nk_resident,
+  e->weights = qd_weights_bind_selected(e->ck, QD_BACKBONE,
+                                        e->options.expert_bytes ? nk_resident_split : nk_resident,
                                         e->f.error, sizeof e->f.error);
   if (!e->weights)
     return -1;
@@ -184,6 +194,13 @@ static int need_matrix(nk_engine *e, q35_matrix *m, const char *fmt, ...) {
           (need(e, &m->scales, "%s.scales", stem) || need(e, &m->biases, "%s.biases", stem)));
 }
 
+// ---- Saved graph variants (src/graph_cache.c) -------------------------------
+
+static int submit_ops(nk_engine *e, const qd_op *ops, uint32_t count) {
+  return qd_graph_cache_run(&e->cache, ops, count, &e->gpu_seconds, e->f.error,
+                            sizeof e->f.error);
+}
+
 // The first row of STEM in the matrix that holds it.
 static uint32_t first_row(const nk_engine *e, uint32_t layer, const char *stem) {
   char name[256];
@@ -201,6 +218,147 @@ static int bind_connection(nk_engine *e, ncr_connection *c, uint32_t layer,
          need(e, &c->write, "layers.%u.%s_connection.writer.write_logit", layer, branch) ||
          need(e, &c->keep, "layers.%u.%s_connection.writer.discount.retention_logit", layer,
               branch);
+}
+
+// ---- Experts on the SSD ------------------------------------------------------
+
+static int expert_buffer(void *context, uint64_t bytes, uint32_t *handle, void **data) {
+  (void)context;
+  int h = stage_buffer(bytes);
+  *data = h > 0 ? stage_data((unsigned)h) : NULL;
+  *handle = h > 0 ? (uint32_t)h : 0;
+  return *data ? 0 : -1;
+}
+
+// The kernels find a packed expert through its record.
+static void expert_placed(void *context, uint32_t layer, uint32_t expert, const uint64_t *at) {
+  nk_engine *e = context;
+  if (!e->table[layer])
+    return;
+  const qd_expert_files *f = &e->experts.files;
+  uint32_t *r = e->table[layer] + (size_t)expert * NCM_RECORD;
+  uint32_t size = f->size[(size_t)layer * f->experts + expert];
+  memset(r, 0, NCM_RECORD * sizeof *r);
+  if (!at)
+    return;
+  r[NCM_REC_BITS] = size + 2u;
+  r[NCM_REC_UP] = (uint32_t)(at[0] / 4);
+  r[NCM_REC_UP_SB] = (uint32_t)(at[1] / 2);
+  r[NCM_REC_DOWN] = (uint32_t)((at[0] + f->bytes[size][0] / 2) / 4);
+  r[NCM_REC_DOWN_SB] = (uint32_t)((at[1] + f->bytes[size][1] / 2) / 2);
+}
+
+static int open_store(nk_engine *e) {
+  if (nk_expert_map_open(&e->c, &e->conv, e->ck, &e->experts, e->f.error, sizeof e->f.error))
+    return -1;
+  uint32_t E = e->experts.files.experts;
+  for (uint32_t l = 0; l < e->experts.files.layers && !e->conv.mlx; ++l) {
+    int h = stage_buffer((size_t)E * NCM_RECORD * 4u);
+    if (h <= 0)
+      return EFAIL(e, "cannot allocate an expert table");
+    e->f.block[e->experts.block[l]].moe.table = (uint32_t)h;
+    e->table[l] = stage_data((unsigned)h);
+    memset(e->table[l], 0, (size_t)E * NCM_RECORD * 4u);
+  }
+  qd_expert_host host = {e, expert_buffer, expert_placed};
+  e->store = qd_expert_store_open(&e->experts.files, e->options.expert_bytes, &host, e->f.error,
+                                  sizeof e->f.error);
+  return e->store ? 0 : -1;
+}
+
+static void bind_split_experts(nk_engine *e, ncm_weights *w, uint32_t layer) {
+  uint32_t *codes[] = {&w->codes, &w->scales};
+  uint32_t *mxfp4[] = {&w->up_codes, &w->up_scales, &w->down_codes, &w->down_scales};
+  for (uint32_t p = 0; p < e->experts.files.parts; ++p)
+    *(e->conv.mlx ? mxfp4 : codes)[p] = qd_expert_store_buffer(e->store, layer, p);
+}
+
+// Bring in the experts that a layer's routing picked. MXFP4 kernels multiply an
+// expert's number by its size, so there the numbers become places.
+static int load_experts(nk_engine *e, uint32_t layer, uint32_t rows, uint32_t mode) {
+  uint32_t *picked = stage_data(e->f.picked), *ids = picked, step = 1;
+  uint32_t count = rows * e->f.d.moe.topk;
+  if (!(mode & NCR_DECODE)) { // runs: their count, then pairs that end in the expert
+    count = picked[0];
+    ids = picked + 2;
+    step = 2;
+    if (count > ncm_grouped_runs(&e->f.d.moe, rows))
+      return EFAIL(e, "invalid expert plan");
+  }
+  uint32_t few[NCM_DECODE_ROWS * NCM_MAX_TOPK], *list = few;
+  if (count > sizeof few / sizeof *few && !(list = malloc(count * sizeof *list)))
+    return EFAIL(e, "out of memory");
+  for (uint32_t i = 0; i < count; ++i)
+    list[i] = ids[i * step];
+  int st = qd_expert_store_load(e->store, layer, list, count, !(mode & NCR_DECODE));
+  for (uint32_t i = 0; !st && e->conv.mlx && i < count; ++i)
+    ids[i * step] = (uint32_t)(qd_expert_store_at(e->store, layer, list[i], 0) /
+                               e->experts.files.bytes[0][0]);
+  if (list != few)
+    free(list);
+  if (st || qd_expert_store_wait(e->store))
+    return EFAIL(e, "cannot read experts of block %u: %s", e->experts.block[layer],
+                 strerror(errno));
+  return 0;
+}
+
+// A graph with cuts: [routing of layer 0][its mixer][its experts .. routing of
+// layer 1][its mixer] .. The GPU runs a layer's mixer while the CPU looks at the
+// routing and reads what is missing. Nothing on the GPU ever waits for the SSD.
+static int run_split(nk_engine *e, const qd_op *ops, uint32_t count, uint32_t rows,
+                     uint32_t mode) {
+  const nk_forward *f = &e->f;
+  uint32_t parts = f->cut_count + 1u;
+  int busy[2] = {0, 0}, st = 0, sync = stage_profiling();
+#define PART(i) ((i) ? f->cuts[(i)-1u] : 0u)
+#define SIZE(i) (((i) < f->cut_count ? f->cuts[i] : count) - PART(i))
+  // New graphs can only be recorded while the GPU is idle.
+  for (uint32_t i = 0; i < parts && !sync && !st; ++i)
+    st = qd_graph_cache_prepare(&e->cache, ops + PART(i), SIZE(i), e->f.error, sizeof e->f.error);
+  stage_order_slots(1);
+  for (uint32_t i = 0; i < parts && !st; ++i) {
+    uint32_t slot = i & 1u; // mixers in slot 1
+    if (sync) {
+      st = submit_ops(e, ops + PART(i), SIZE(i));
+    } else {
+      if (busy[slot]) {
+        busy[slot] = 0;
+        st = qd_graph_cache_wait_slot(&e->cache, slot, &e->gpu_seconds, e->f.error,
+                                      sizeof e->f.error);
+      }
+      qd_graph_variant *v = NULL;
+      if (!st && (qd_graph_cache_encode_slot(&e->cache, slot, ops + PART(i), SIZE(i), &v,
+                                             e->f.error, sizeof e->f.error) ||
+                  stage_commit_slot(slot)))
+        st = e->f.error[0] ? -1 : EFAIL(e, "cannot submit part %u of a step", i);
+      if (!st) {
+        qd_graph_cache_set_slot_in_flight(&e->cache, slot, v);
+        busy[slot] = 1;
+      }
+    }
+    // A long chunk needs most of the next layer's experts. Read them while the GPU
+    // is busy with this layer's.
+    if (!st && !slot && i < f->cut_count && !(mode & NCR_DECODE) &&
+        rows * f->d.moe.topk >= NK_AHEAD * f->d.moe.experts &&
+        qd_expert_store_ahead(e->store, i / 2u))
+      st = EFAIL(e, "cannot read experts ahead: %s", strerror(errno));
+    if (!st && slot) { // the mixer runs; its layer's routing came before it
+      if (busy[0]) {
+        busy[0] = 0;
+        st = qd_graph_cache_wait_slot(&e->cache, 0, &e->gpu_seconds, e->f.error,
+                                      sizeof e->f.error);
+      }
+      st = st || load_experts(e, i / 2u, rows, mode) ? -1 : 0;
+    }
+  }
+#undef PART
+#undef SIZE
+  for (uint32_t slot = 0; slot < 2; ++slot)
+    if (busy[slot] && qd_graph_cache_wait_slot(&e->cache, slot, &e->gpu_seconds, e->f.error,
+                                               sizeof e->f.error))
+      st = -1;
+  stage_order_slots(0);
+  return st;
 }
 
 static int bind_roles(nk_engine *e) {
@@ -269,7 +427,9 @@ static int bind_roles(nk_engine *e) {
         V(w->sc_read, "shortcut_moe_reader.read_logit") ||
         V(w->sc_norm, "shortcut_moe_pre_norm.weight"))
       return -1;
-    if (e->conv.mlx ? V(w->up_codes, "experts.w1.weight") || V(w->up_scales, "experts.w1.scales") ||
+    if (e->options.expert_bytes) {
+      bind_split_experts(e, w, (uint32_t)e->experts.layer[b]);
+    } else if (e->conv.mlx ? V(w->up_codes, "experts.w1.weight") || V(w->up_scales, "experts.w1.scales") ||
                           V(w->down_codes, "experts.w2.weight") ||
                           V(w->down_scales, "experts.w2.scales")
                     : V(w->table, "experts.table") || V(w->codes, "experts.codes") ||
@@ -366,13 +526,6 @@ static int scratch_buffer(void *context, uint64_t bytes) {
   return stage_buffer(bytes);
 }
 
-// ---- Saved graph variants (src/graph_cache.c) -------------------------------
-
-static int submit_ops(nk_engine *e, const qd_op *ops, uint32_t count) {
-  return qd_graph_cache_run(&e->cache, ops, count, &e->gpu_seconds, e->f.error,
-                            sizeof e->f.error);
-}
-
 // ---- Running ---------------------------------------------------------------
 
 static int run_rows(nk_engine *e, const uint32_t *ids, uint32_t rows, uint32_t mode, int want,
@@ -381,7 +534,7 @@ static int run_rows(nk_engine *e, const uint32_t *ids, uint32_t rows, uint32_t m
     return EFAIL(e, "invalid input embedding rows");
   uint32_t count = 0;
   if (nk_forward_build(&e->f, e->pos, rows, mode, want, e->ops, NK_MAX_OPS, &count) ||
-      submit_ops(e, e->ops, count))
+      (e->store ? run_split(e, e->ops, count, rows, mode) : submit_ops(e, e->ops, count)))
     return -1;
   e->pos += rows;
   if (want) {
@@ -408,7 +561,7 @@ static void pipe_discard(nk_pipe *p) {
 
 static int run_row_pipelined(nk_engine *e, uint32_t id, int has_next,
                              nk_pipe *p, uint32_t *next) {
-  if (stage_profiling()) {
+  if (stage_profiling() || e->store) {
     pipe_discard(p);
     return run_rows(e, &id, 1, NCR_DECODE, 1, next);
   }
@@ -564,7 +717,19 @@ static int prefill(nk_engine *e, const uint32_t *ids, uint32_t count,
   return 0;
 }
 
-static void finish_result(const nk_engine *e, qd_engine_result *r) {
+static void finish_result(nk_engine *e, qd_engine_result *r) {
+  if (e->store) { // since the last request
+    qd_expert_stats now;
+    qd_expert_store_stats(e->store, &now);
+#define SINCE(field, i)                                                                            \
+  r->field.used = now.use[i].used - e->seen.use[i].used;                                           \
+  r->field.read = now.use[i].read - e->seen.use[i].read;                                           \
+  r->field.wait_s = now.use[i].wait_s - e->seen.use[i].wait_s
+    SINCE(reply_experts, 0);
+    SINCE(prompt_experts, 1);
+#undef SINCE
+    e->seen = now;
+  }
   r->variants = qd_graph_cache_count(&e->cache);
   r->evictions = (uint32_t)e->cache.evictions;
   r->scratch_bytes = e->f.scratch.bytes;
@@ -586,7 +751,7 @@ static int run_verify(nk_engine *e, const uint32_t *ids, uint32_t rows) {
   uint32_t count = 0;
   if (nk_forward_build(&e->f, e->pos, rows, NCR_DECODE | NCR_CAPTURE, NK_VERIFY, e->ops,
                        NK_MAX_OPS, &count) ||
-      submit_ops(e, e->ops, count))
+      (e->store ? run_split(e, e->ops, count, rows, NCR_DECODE) : submit_ops(e, e->ops, count)))
     return -1;
   e->pos += rows;
   return 0;
@@ -1084,6 +1249,8 @@ static int nk_set_taps(qd_adapter *a, const uint32_t *layers, uint32_t count) {
     e->f.tap = 0;
     return 0;
   }
+  if (e->store)
+    return EFAIL(e, "taps need every expert in memory");
   if (!e->tap_buffer &&
       !(e->tap_buffer = zero_buf(e, (size_t)e->f.blocks * nk_tap_width(&e->f.d) * 4u)))
     return -1;
@@ -1117,6 +1284,8 @@ static void nk_close(qd_adapter *a) {
   free(e->history);
   if (e->opened)
     stage_close();
+  qd_expert_store_close(e->store);
+  nk_expert_map_free(&e->experts);
   nk_input_close(&e->input);
   qd_weights_free(e->weights);
   qd_checkpoint_close(e->ck);
@@ -1192,7 +1361,9 @@ static qd_adapter *nk_open(const char *directory, const char *metallib,
   e->f.scratch.lowest_handle = 1;
   e->f.scratch.limit =
       e->options.scratch_limit ? e->options.scratch_limit : QD_ENGINE_SCRATCH_LIMIT;
-  if (qd_graph_cache_init(&e->cache, options->variant_limit ? options->variant_limit : NK_VARIANTS)) {
+  if (qd_graph_cache_init(&e->cache, options->expert_bytes    ? NK_SPLIT_VARIANTS
+                                     : options->variant_limit ? options->variant_limit
+                                                              : NK_VARIANTS)) {
     fail(error, error_size, "out of memory");
     nk_close((qd_adapter *)e);
     return NULL;
@@ -1222,6 +1393,7 @@ static qd_adapter *nk_open(const char *directory, const char *metallib,
   e->f.capacity = e->options.capacity;
   e->f.vocab = e->c.vocab;
   e->f.blocks = e->c.blocks;
+  e->f.split = e->options.expert_bytes != 0;
   uint8_t disk_key[32] = {0};
   if (!st && disk &&
       nk_park_disk_key(directory, metallib, e->options.capacity,
@@ -1239,7 +1411,8 @@ static qd_adapter *nk_open(const char *directory, const char *metallib,
   if (!st && stage_buffer(16) < 0)
     st = EFAIL(e, "cannot allocate");
   if (!st)
-    st = bind_weights(e) || bind_roles(e) || alloc_state(e);
+    st = (e->options.expert_bytes && open_store(e)) || bind_weights(e) || bind_roles(e) ||
+         alloc_state(e);
   if (st) {
     fail(error, error_size, "%s", e->f.error);
     nk_close((qd_adapter *)e);

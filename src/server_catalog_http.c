@@ -39,6 +39,7 @@ static json_t *describe_model(server *s, const model_slot *m, const qs_model_pla
                   {QD_CAP_SAMPLING, "sampling"},
                   {QD_CAP_REPETITION, "repetition_penalty"},
                   {QD_CAP_INT8_PREFILL, "int8_prefill"},
+                  {QD_CAP_SSD_EXPERTS, "ssd_experts"},
                   {QD_CAP_REUSE, "prefix_reuse"},
                   {QD_CAP_PARK, "parking"},
                   {QD_CAP_NVFP4, "nvfp4"},

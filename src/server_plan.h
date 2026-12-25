@@ -24,6 +24,7 @@ typedef struct {
   uint32_t chunk;         // --chunk, or 0; only tuned families take it
   int kv_nvfp4;           // the resolved KV format
   int prefill;            // qd_prefill (--prefill)
+  uint64_t expert_bytes;  // --expert-memory, as in qd_plan_options
   int no_dspark;
   int nonauto;
   const char *metallib;

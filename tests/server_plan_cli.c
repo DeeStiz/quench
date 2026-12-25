@@ -63,6 +63,10 @@ int main(int argc, char **argv) {
       if (qd_prefill_parse(v, &prefill))
         return 2;
       m.prefill = prefill, ++i;
+    } else if (!strcmp(a, "--expert-memory")) {
+      if (qd_expert_memory_parse(v, &m.expert_bytes))
+        return 2;
+      ++i;
     } else if (!strcmp(a, "--dflash"))
       m.dflash_dir = v, ++i;
     else if (!strcmp(a, "--memory-gib"))

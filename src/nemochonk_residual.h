@@ -144,5 +144,12 @@ uint32_t ncr_block_ops(const ncr_model_dims *d, const ncr_block *b,
 int ncr_emit_block(q35_graph *g, const ncr_model_dims *d, const ncr_block *b,
                    const ncr_scratch *s, uint32_t streams, uint32_t pos0,
                    uint32_t rows, uint32_t mode);
+// A MoE block that routes before its mixer runs, with the same result. cut gets
+// g->count after the routing and after the mixer: the experts must be in memory
+// from the second on. The MoE scratch ids, wts, lat, normed, pos and runs and s->upd
+// must not share memory with the mixer's scratch.
+int ncr_emit_split_block(q35_graph *g, const ncr_model_dims *d, const ncr_block *b,
+                         const ncr_scratch *s, uint32_t streams, uint32_t pos0,
+                         uint32_t rows, uint32_t mode, uint32_t cut[2]);
 
 #endif

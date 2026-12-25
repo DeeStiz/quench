@@ -129,4 +129,4 @@ static int validate(const char *directory, char *error, size_t size) {
   return mg15_validate_checkpoint(directory, error, size);
 }
 
-const qd_family_planner qd_plan_muse_glimmer = {weights, runtime, validate};
+const qd_family_planner qd_plan_muse_glimmer = {.weights = weights, .runtime = runtime, .validate = validate};

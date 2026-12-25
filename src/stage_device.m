@@ -1441,6 +1441,9 @@ double stage_run_range(uint32_t begin, uint32_t end) {
 
 int stage_profiling(void) { return stamps != nil; }
 
+static BOOL orderSlots;
+void stage_order_slots(int on) { orderSlots = on != 0; }
+
 static int encode_op_list_slot(uint32_t slot, NSArray<StageOp *> *list,
                                const StageFlatOp *flat, uint32_t begin,
                                uint32_t end, const uint8_t *barrier) {
@@ -1459,6 +1462,10 @@ static int encode_op_list_slot(uint32_t slot, NSArray<StageOp *> *list,
       [cb endCommandBuffer];
       return -1;
     }
+    if (orderSlots)
+      [enc barrierAfterQueueStages:MTLStageDispatch
+                      beforeStages:MTLStageDispatch
+                 visibilityOptions:MTL4VisibilityOptionDevice];
     double created = uptime();
     if (flat && !skipPrefixes && begin == 0) {
       encode_flat_ops(enc, flat, end, barrier);

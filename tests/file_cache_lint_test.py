@@ -20,6 +20,7 @@ ROWS = "picks single rows of a table that is never loaded whole"
 SMALL = "reads a small input file, not weights"
 BENCH = "a benchmark or test tool"
 DROPPED = "MLX reads through the cache, and qd_file_cache_drop follows"
+STREAMED = "reads single experts past the cache (F_NOCACHE), again and again"
 SPEECH = "a small speech model that ONNX Runtime opens itself"
 
 # File: {call: (how many, why)}
@@ -36,6 +37,7 @@ ALLOWED = {
     "dit_main.c": {"fread": (4, SMALL)},
     "dspark.c": {"pread": (1, HEADER)},
     "dspark_check.c": {"pread": (2, HEADER)},
+    "expert_store.c": {"pread": (1, STREAMED)},
     "fish_model.c": {"mmap": (1, IN_PLACE)},
     "fish_voice.c": {"CreateSession": (1, SPEECH)},
     "flow.c": {"fread": (1, SMALL)},

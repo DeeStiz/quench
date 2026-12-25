@@ -466,6 +466,21 @@ class NemoChonkPlan(unittest.TestCase):
         self.assertLess(abs(plan["total"] - 36538466304) / 36538466304, 0.001, plan["total"])
         self.assertEqual((plan["action"], plan["verdict"]), ("load", "tight"))
 
+    def test_experts_go_to_the_ssd_only_when_needed(self):
+        whole = cli(NEMOCHONK, *self.MAC, code=0)
+        self.assertNotIn("experts", whole)
+        small = cli(NEMOCHONK, "--memory-gib", 24, "--gpu-family", 9, code=0)
+        self.assertEqual((small["action"], small["verdict"]), ("load", "tight"))
+        self.assertLessEqual(small["total"], small["working_set"] * 7 // 8)
+        self.assertLess(small["experts"], small["expert_total"])
+        self.assertGreater(small["experts"], 9 * GIB)
+        # The user can keep all experts, or fewer than would fit.
+        refused = cli(NEMOCHONK, "--memory-gib", 24, "--gpu-family", 9, "--expert-memory", "all", code=0)
+        self.assertEqual((refused["action"], refused["verdict"]), ("warn", "does not fit"))
+        fewer = cli(NEMOCHONK, *self.MAC, "--expert-memory", 20, code=0)
+        self.assertEqual((fewer["experts"], fewer["verdict"]), (20 * GIB, "fits"))
+        self.assertLess(fewer["total"], whole["total"] - 9 * GIB)
+
     def test_embedding_pages_stop_at_capacity(self):
         # This conversion has 1,536 code bytes and two 96-byte scale/bias
         # rows per ID. Only the IDs of one chunk need space on the device.

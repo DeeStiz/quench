@@ -2,6 +2,58 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## December 25, 2026: experts on the SSD
+
+**Kept.** [NemoChonk can run with some of its experts on the SSD](ssd-experts.md). A 49.6 GiB oQ4e file, which the planner had refused, runs on the 48 GiB M5 Max in 32 GiB of GPU memory.
+
+`tests/nemochonk_ssd_test.py` gave the same requests to an engine with all experts in memory and to others with less, with the live server stopped and the files dropped from macOS's cache before each run. The requests were a prompt of 5,089 tokens, a follow-up, a question of 27 tokens, that question again, and the long prompt with copied drafts, each with 120 output tokens. Each was run once. IDs, final BF16 scores, reused tokens and accepted drafts were equal at every size.
+
+| Model, experts in memory | Long prompt | Its reply, tokens/s | Follow-up | Question | Again |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Converted, all 30.2 GiB | 4.39 s | 84.9 | 84.9 | 94.9 | 95.3 |
+| Converted, 22 GiB | 7.22 s | 51.4 | 65.7 | 83.1 | 92.1 |
+| Converted, 8 GiB | 8.73 s | 25.6 | 30.9 | 36.3 | 36.9 |
+| oQ4e, 27.2 of 44.6 GiB | 11.24 s | 38.3 | 47.9 | 64.8 | 73.2 |
+| oQ4e, 12 GiB | 12.74 s | 26.3 | 28.2 | 31.4 | 33.1 |
+
+The oQ4e file has no run with all experts in memory, so its layout was checked on a cut with its first 8 blocks: the same output with all, 4 and 1.7 GiB of experts. The file was written from Mistral's release with `tools/nemochonk_mlx_cut.py --blocks 40`, not downloaded.
+
+Submitting each layer in parts costs about 4% when nothing has to be read.
+
+### Reading ahead for prompts
+
+A chunk of 2,048 tokens uses about 280 of a layer's 512 experts. The runs above read every expert of the next layer ahead, or every one that its previous chunk had used. That was too much. At 22 GiB the long prompt read 23,604 experts and took 7.22 s. An earlier run without reading ahead, whose files may have been partly in macOS's cache, read 16,201 and took 6.32 s. The first chunk had filled free memory with experts that nothing used.
+
+Now only experts that the layer's previous chunk used are read ahead, and only as many as the SSD finishes before the layer's routing is known. That number adjusts itself. To compare, recorded picks from a real coding session (15,022 prompt tokens in long and short chunks) ran through the real store and SSD, with timed pauses in place of the GPU:
+
+| Experts in memory | No reading ahead | Everything | As many as fit |
+| --- | ---: | ---: | ---: |
+| 22 GiB | 15.75 s, 28,897 read | 15.82 s, 43,742 read | 15.94 s, 31,612 read |
+| 8 GiB | 27.82 s, 81,824 read | 25.03 s, 95,393 read | 24.17 s, 85,029 read |
+
+One run each. So it helps when memory is short, and makes no difference when most experts are in memory.
+
+### Ways to read the SSD
+
+`build/ssd_read_bench` read random experts of 3,264 KiB, 16 at a time or one alone, into a Metal buffer.
+
+| Way | One, median | 16, median | 16, slowest 1% | 16, GB/s | Left in macOS's cache |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `pread` of whole pages, `F_NOCACHE` | 0.51 ms | 6.0 ms | 8.6 ms | 8.8 | nothing |
+| Metal I/O | 0.55 ms | 5.9 ms | 27.9 ms | 7.8 | everything |
+| Metal I/O, 512 KiB pieces | 0.57 ms | 7.9 ms | 25.8 ms | 5.2 | everything |
+| Dispatch I/O | 0.67 ms | 8.0 ms | 12.1 ms | 6.5 | everything |
+| Mapped file, `F_RDADVISE` | 0.57 ms | 9.8 ms | 19.8 ms | 5.2 | everything |
+
+`pread` was chosen. What the others leave in the cache competes with the model for the same memory. `F_GLOBAL_NOCACHE` stops Metal I/O from filling it, at 7.1 GB/s for 16, but that flag changes the file for every program that uses it, and stays on if Quench stops early.
+
+### Dropped
+
+- **Reading the next layer's experts for replies.** Guessing them from this layer's was not worth the reads.
+- **An equal share of memory for each layer.** Replies missed 5.3% of their experts, against 3.1% when the layers share memory.
+
+Not measured: Macs other than the M5 Max, conversations over many turns, sampling, and the effect on other apps that use the SSD.
+
 ## December 24, 2026: a DFlash2 draft for Qwen3.8 27B
 
 **Kept.** With [its draft model](server-api.md#qwen38-27b-with-a-dflash2-draft), the 27B wrote 59.9 tokens/s instead of 32.4 on six short requests, and every reply had the same IDs as plain decoding.

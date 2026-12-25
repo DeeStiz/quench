@@ -360,6 +360,7 @@ static qs_model plan_request(const config *cfg, uint32_t i) {
                     .chunk = cfg->chunk,
                     .kv_nvfp4 = m->cache.kv_cache_q4,
                     .prefill = m->cache.prefill,
+                    .expert_bytes = m->cache.expert_bytes,
                     .no_dspark = cfg->no_dspark,
                     .nonauto = cfg->tune.policy != AUTO, .metallib = cfg->metallib,
                     .no_tune = cfg->tune.disabled || cfg->tune.policy == MEMORY};
@@ -668,6 +669,14 @@ static int reopen(server *s) {
   }
   if (s->cfg->chunk)
     o.chunk = s->cfg->chunk;
+  if (qd_policy_has(pol, QD_CAP_SSD_EXPERTS)) {
+    qs_model_plan plan;
+    slot_plan(s, s->active, &plan);
+    // Without a plan, a number still limits the experts.
+    o.expert_bytes = plan.planned                              ? plan.plan.experts
+                     : m->cache.expert_bytes == QD_EXPERTS_ALL ? 0
+                                                               : m->cache.expert_bytes;
+  }
   tune_options tune = s->cfg->tune;
   tune.park_set = m->cache.park_set;
   qd_qwen4_options policy = {0};
@@ -1501,6 +1510,13 @@ static void chat_locked(server *s, connection *c, json_t *body,
         result.mtp[0], result.copy[2], result.copy[1], result.copy[0], completion ? result.decode_gpu_s * 1e3 / completion : 0,
         result.parked, (double)result.parked_bytes / (1ull << 30), result.park_s,
         result.shared, fork, overlapped ? " (concurrent with image lane)" : "", queued, preempted);
+    if (result.prompt_experts.read || result.reply_experts.read)
+      say("experts read from the SSD: %llu of %llu for the prompt (waited %.2f s), %llu of %llu "
+          "for the reply (%.2f s)",
+          (unsigned long long)result.prompt_experts.read,
+          (unsigned long long)result.prompt_experts.used, result.prompt_experts.wait_s,
+          (unsigned long long)result.reply_experts.read,
+          (unsigned long long)result.reply_experts.used, result.reply_experts.wait_s);
   }
 cleanup:
   if (x.output)
@@ -2590,6 +2606,15 @@ int main(int argc, char **argv) {
         }
         // An alternate without the kernels ignores the server-wide choice.
         slot->cache.prefill = QD_PREFILL_BF16;
+      }
+      if (!qd_policy_has(pol, QD_CAP_SSD_EXPERTS)) {
+        if (specified[CACHE_EXPERTS][i]) {
+          char msg[128];
+          snprintf(msg, sizeof msg, "%s keeps all its weights in memory (no --expert-memory)",
+                   pol->display_name);
+          return usage_exit(msg);
+        }
+        slot->cache.expert_bytes = 0;
       }
     }
     if (pol->supports_tuning && !global_kv && !specified[CACHE_KV][i])

@@ -358,6 +358,38 @@ int main(int argc, char **argv) {
   // quench check refuses sizes the engine's kernels do not take.
   assert(!qd_plan_mistral5.validate(dir, error, sizeof error));
   assert(!p.draft_weights && !strcmp(p.drafts, "copy") && p.scratch && p.kv && p.state);
+  // On a Mac that is too small, some experts stay on the SSD. One that is large
+  // enough, or a request for all of them, changes nothing.
+  qd_hardware mac;
+  qd_hardware_assume(&mac, 48ull << 30);
+  o.hardware = &mac;
+  o.chunk = 8; // the split graph's extra scratch must stay below a layer of these tiny experts
+  qd_memory_plan q;
+  assert(!qd_plan_eval(pc, &o, &p, error, sizeof error));
+  assert(!qd_plan_eval(pc, &o, &q, error, sizeof error) && !q.experts && q.total == p.total);
+  mac.working_set = p.total - 1;
+  assert(!qd_plan_eval(pc, &o, &q, error, sizeof error));
+  assert(q.experts && q.experts < q.expert_all && q.weights < p.weights);
+  assert(q.total <= mac.working_set && qd_plan_fit(&q, &mac) != QD_FIT_NO);
+  assert(qd_plan_max_capacity(pc, &o, &mac, QD_FIT_TIGHT) > 0);
+  uint64_t all = q.expert_all;
+  o.expert_bytes = QD_EXPERTS_ALL;
+  assert(!qd_plan_eval(pc, &o, &q, error, sizeof error) && !q.experts && q.total == p.total);
+  o.expert_bytes = all;
+  assert(!qd_plan_eval(pc, &o, &q, error, sizeof error) && !q.experts);
+  o.expert_bytes = all - 1;
+  assert(!qd_plan_eval(pc, &o, &q, error, sizeof error) && q.experts == all - 1);
+  o.expert_bytes = 1;
+  assert(qd_plan_eval(pc, &o, &q, error, sizeof error) && strstr(error, "too little"));
+  uint64_t bytes;
+  assert(!qd_expert_memory_parse("auto", &bytes) && !bytes);
+  assert(!qd_expert_memory_parse("all", &bytes) && bytes == QD_EXPERTS_ALL);
+  assert(!qd_expert_memory_parse("1.5", &bytes) && bytes == 3ull << 29);
+  static const char *const refusals[] = {"", "0", "-1", "nan", "inf", "8GiB"};
+  for (size_t i = 0; i < sizeof refusals / sizeof *refusals; ++i)
+    assert(qd_expert_memory_parse(refusals[i], &bytes));
+  o.expert_bytes = 0;
+  o.hardware = NULL;
   o.requant = (qd_plan_requant){2.5, 4, 0, 0};
   assert(qd_plan_eval(pc, &o, &p, error, sizeof error) && strstr(error, "as stored"));
   qd_plan_close(pc);

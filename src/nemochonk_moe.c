@@ -196,6 +196,13 @@ int ncm_emit_block(q35_graph *g, const ncm_dims *d, const ncm_weights *w,
                    const ncm_scratch *s, uint32_t streams_in,
                    uint32_t streams_mid, uint32_t out, uint32_t rows,
                    uint32_t mode) {
+  return ncm_emit_halves(g, d, w, s, streams_in, streams_mid, out, rows, mode, NCM_WHOLE);
+}
+
+int ncm_emit_halves(q35_graph *g, const ncm_dims *d, const ncm_weights *w,
+                    const ncm_scratch *s, uint32_t streams_in,
+                    uint32_t streams_mid, uint32_t out, uint32_t rows,
+                    uint32_t mode, uint32_t halves) {
   char why[96];
   if (g->failed)
     return -1;
@@ -213,20 +220,28 @@ int ncm_emit_block(q35_graph *g, const ncm_dims *d, const ncm_weights *w,
   uint32_t D = d->dim, L = d->latent, H = d->hidden, SH = d->shared_hidden;
   uint32_t E = d->experts, K = d->topk, slots = rows * K;
   uint32_t eps = q35_f32_bits(d->eps), clamp = q35_f32_bits(d->clamp);
-  EMIT(g, "ncm_read_norm", B(streams_in, w->sc_read, w->sc_norm, s->sc),
-       B(D, d->streams, eps), 1, rows, 1, 256);
-  EMIT(g, "ncm_read_norm", B(streams_mid, w->ffn_read, w->ffn_norm, s->xf),
-       B(D, d->streams, eps), 1, rows, 1, 256);
-  if (w->gate.bits)
-    EMIT(g, "ncm_router_logits",
-         B(s->sc, w->gate.weight, w->gate.scales, w->gate.biases, s->logits),
-         B(D, E, rows, w->gate.bits), E / 8u, up(rows, 8), 1, 128);
-  else
-    EMIT(g, "ncm_router_logits_bf16", B(s->sc, w->gate.weight, s->logits), B(D, E, rows),
-         E / 8u, up(rows, 8), 1, 128);
-  EMIT(g, "ncm_route", B(s->logits, w->router_bias, s->ids, s->wts),
-       B(E, K, q35_f32_bits(d->routed_scale)), 1, rows, 1, 512);
-  linear(g, s->sc, w->down, s->lat, D, L, rows, mode);
+  if (halves & NCM_ROUTE)
+    EMIT(g, "ncm_read_norm", B(streams_in, w->sc_read, w->sc_norm, s->sc),
+         B(D, d->streams, eps), 1, rows, 1, 256);
+  if (halves & NCM_EXPERTS)
+    EMIT(g, "ncm_read_norm", B(streams_mid, w->ffn_read, w->ffn_norm, s->xf),
+         B(D, d->streams, eps), 1, rows, 1, 256);
+  if (halves & NCM_ROUTE) {
+    if (w->gate.bits)
+      EMIT(g, "ncm_router_logits",
+           B(s->sc, w->gate.weight, w->gate.scales, w->gate.biases, s->logits),
+           B(D, E, rows, w->gate.bits), E / 8u, up(rows, 8), 1, 128);
+    else
+      EMIT(g, "ncm_router_logits_bf16", B(s->sc, w->gate.weight, s->logits), B(D, E, rows),
+           E / 8u, up(rows, 8), 1, 128);
+    EMIT(g, "ncm_route", B(s->logits, w->router_bias, s->ids, s->wts),
+         B(E, K, q35_f32_bits(d->routed_scale)), 1, rows, 1, 512);
+    linear(g, s->sc, w->down, s->lat, D, L, rows, mode);
+    if (mode == NCM_PREFILL)
+      EMIT(g, "ncm_plan", B(s->ids, s->pos, s->runs), B(slots, E), 1, 1, 1, 512);
+  }
+  if (!(halves & NCM_EXPERTS))
+    return g->failed ? -1 : 0;
   int mxfp4 = !w->table;
   if (mode == NCM_DECODE) {
     if (mxfp4) {
@@ -244,7 +259,6 @@ int ncm_emit_block(q35_graph *g, const ncm_dims *d, const ncm_weights *w,
          B(L, K, eps, 0), 1, rows, 1, 256);
   } else {
     uint32_t bound = ncm_grouped_runs(d, rows);
-    EMIT(g, "ncm_plan", B(s->ids, s->pos, s->runs), B(slots, E), 1, 1, 1, 512);
     EMIT(g, "ncm_pack", B(s->lat, s->pos, s->packed), B(L, K), slots, 1, 1, 256);
     if (mxfp4) {
       EMIT(g, "ncm_expert_mm_mxfp4", B(s->packed, s->runs, w->up_codes, w->up_scales, s->mid),

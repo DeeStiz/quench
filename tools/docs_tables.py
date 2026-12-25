@@ -22,7 +22,8 @@ INPUTS = {"IMAGE": "images", "AUDIO": "audio", "VIDEO": "video"}
 DRAFTS = {"MTP": "MTP", "DFLASH": "DFlash2", "DSPARK": "DSpark", "COPIES": "copied drafts"}
 KV = {"NVFP4": "NVFP4"}
 OTHER = {"REPETITION": "repetition penalty", "LOOP_DEPTH": "`--loop-depth`",
-         "INT8_PREFILL": "[8-bit prompts](int8-prefill.md)"}
+         "INT8_PREFILL": "[8-bit prompts](int8-prefill.md)",
+         "SSD_EXPERTS": "[experts on the SSD](ssd-experts.md)"}
 USUAL = {"CHAT": "chat", "TOOLS": "tools", "SAMPLING": "sampling", "REUSE": "prefix reuse", "PARK": "parking"}
 
 # Speed table columns by list in speed.toml: field and heading.

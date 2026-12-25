@@ -89,6 +89,8 @@ The registry has no reasoning-effort capability (`QD_CAP_*`): its levels are a r
 
 At 65,536 positions and a 2,048-row chunk, `quench check` plans 34.03 GiB for the converted checkpoint with the default copied drafts (32.77 weights, 0.25 state, 0.56 KV, 0.45 scratch). This leaves 3.4 GiB of the M5 Max's 37.44 GiB working set. On December 20, 2026 `build/plan_probe` measured 36,538,466,304 bytes at open and 36,538,728,448 after a 4,100-ID prefill and 64 output IDs, 592 KiB and 848 KiB above the plan. The copy save buffers account for the 0.22 GiB of state over the [earlier plain-decoding measurement](#token-embedding-memory).
 
+On a Mac where that does not fit, the server keeps some experts in memory and [reads the others from the SSD](ssd-experts.md). So does the larger [MLX file](#mlx-files) on 48 GiB.
+
 The original's variants stay estimates. On the 48 GiB M5 Max (37.44 GiB working set), at capacity 65,536 and BF16 KV, with the scratch and state above (the head priced at q8g64 when requantised, as the converter writes it):
 
 | Weights with MTP head (GiB) | Total (GiB) | Verdict | Longest context with room | Variant |

@@ -23,6 +23,7 @@ static qd_plan_options options_for(const qs_model *m, const qd_hardware *hw, uin
                            .dflash_dir = m->dflash_dir && *m->dflash_dir ? m->dflash_dir : NULL,
                            .no_dspark = m->no_dspark,
                            .prefill = m->prefill,
+                           .expert_bytes = m->expert_bytes,
                            .nonauto = m->nonauto, .metallib = m->metallib,
                            .hardware = hw};
 }
@@ -123,7 +124,7 @@ void qs_decide(const qs_model_plan *p, const qd_hardware *hw, uint64_t resident,
   if (!scratch && !buffer && !memory) {
     // Tight in the working set's last eighth, counting what else is resident.
     uint64_t roomy = limit - limit / 8;
-    d->fit = resident >= roomy || m->total > roomy - resident ? QD_FIT_TIGHT : QD_FIT_YES;
+    d->fit = resident >= roomy || m->total > roomy - resident ? QD_FIT_TIGHT : qd_plan_fit(m, hw);
     return;
   }
   d->fit = QD_FIT_NO;
@@ -192,16 +193,24 @@ void qs_plan_line(const qs_model_plan *p, const qd_hardware *hw, char *out, size
       n += snprintf(out + n, size - (size_t)n, "; no context length fits");
   }
   if (n > 0 && (size_t)n < size && m->model_positions)
-    snprintf(out + n, size - (size_t)n, "; the model's own maximum is %u", m->model_positions);
+    n += snprintf(out + n, size - (size_t)n, "; the model's own maximum is %u", m->model_positions);
+  if (n > 0 && (size_t)n < size && m->experts)
+    snprintf(out + n, size - (size_t)n, "; %.2f of %.2f GiB of experts in memory, the rest read "
+             "from the SSD", (double)m->experts / GiB, (double)m->expert_all / GiB);
 }
 
 json_t *qs_memory_json(const qs_model_plan *p, const qd_hardware *hw) {
   if (!p->planned)
     return NULL;
-  return json_pack("{s:I,s:I,s:s,s:I,s:I}", "planned_bytes", (json_int_t)p->plan.total,
+  json_t *out = json_pack("{s:I,s:I,s:s,s:I,s:I}", "planned_bytes", (json_int_t)p->plan.total,
                    "working_set_bytes", (json_int_t)qd_hardware_gpu_limit(hw), "verdict",
                    qd_fit_name(qd_plan_fit(&p->plan, hw)), "max_capacity_fits",
                    (json_int_t)p->max_fits, "max_capacity_tight", (json_int_t)p->max_tight);
+  if (out && p->plan.experts) {
+    json_object_set_new(out, "expert_bytes", json_integer((json_int_t)p->plan.experts));
+    json_object_set_new(out, "expert_total_bytes", json_integer((json_int_t)p->plan.expert_all));
+  }
+  return out;
 }
 
 json_t *qs_plan_json(const qs_model_plan *p, const qd_hardware *hw, const qs_decision *d) {
@@ -232,6 +241,10 @@ json_t *qs_plan_json(const qs_model_plan *p, const qd_hardware *hw, const qs_dec
       (json_int_t)p->max_fits, "max_capacity_tight", (json_int_t)p->max_tight,
       "engine_max_capacity", (json_int_t)m->max_capacity, "model_max_context",
       (json_int_t)m->model_positions);
+  if (plan && m->experts) {
+    json_object_set_new(plan, "experts", json_integer((json_int_t)m->experts));
+    json_object_set_new(plan, "expert_total", json_integer((json_int_t)m->expert_all));
+  }
   if (plan)
     json_object_update(out, plan);
   json_decref(plan);
