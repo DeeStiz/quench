@@ -2,6 +2,59 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## December 25, 2026: conversation memory that grows
+
+**Measured, not built.** Quench reserves the key-value cache for the longest conversation a model may have, and all of it is in memory from the first request. Metal 4 can give a buffer its memory in pieces instead, without a copy.
+
+**What is in use now.** `vmmap` on the live server, 48 GiB M5 Max, macOS 27.3, BF16 KV, 131,072 positions. After one request of 28 prompt and 60 output tokens, Qwen4's twenty 128 MiB buffers were 2.50 GiB resident out of 2.50. Glimmer's twenty-six 64 MiB ones were 1.62 GiB out of 1.62, after 147 and 60 tokens. The table has the cache as `quench check` plans it:
+
+| Model | 131,072 positions | 65,536 | 32,768 | 8,192 |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen4 oQ4 | 3.19 GiB | 1.59 | 0.80 | 0.20 |
+| Muse Glimmer INT4 | 1.62 GiB | 0.81 | 0.41 | 0.10 |
+| NemoChonk, converted | 1.13 GiB | 0.56 | 0.28 | 0.07 |
+
+So starting at 32,768 positions would leave 2.4 GiB free on Qwen4 and 1.2 on Glimmer until a conversation grows past that. In this Mac's server log, 75% of 2,415 Qwen4 requests and 83% of 98 Glimmer requests stayed below it. The log includes tests.
+
+**Growing in place.** A placement sparse buffer (`newBufferWithLength:options:placementSparsePageSize:`) keeps its address and length, and `updateBufferMappings` adds memory from a heap. A synthetic probe used 24 buffers of 128 MiB with two heads each, as Qwen4 stores its keys. It filled a quarter, then doubled that. Medians of 25, each arm run twice per process. The first 16 KiB run followed a plain one whose memory was still being freed, so its memory is from the second run:
+
+| Buffers | Memory for a quarter, then half | Read all | Random rows | Adding 0.75 GiB |
+| --- | ---: | ---: | ---: | ---: |
+| Plain, as now | 3.00 GiB, always | 1.82–1.83 ms | 4.84–4.85 ms | 73 ms, new buffers and a CPU copy |
+| Sparse, 16 KiB pages | 0.75, 1.50 GiB | 1.82 ms | 4.84 ms | 32–33 ms |
+| Sparse, 256 KiB pages | 0.75, 1.50 GiB | 1.83–1.84 ms | 4.84 ms | 25–27 ms |
+
+- **The buffer has to be private.** Metal stops the process when a sparse buffer is shared. A shared heap can still back a private sparse buffer, and a plain buffer on that heap gives the CPU the same memory. Data stayed right after growing, and CPU and GPU saw each other's writes. Metal's API validation accepted it. Saving and restoring conversations would need this second view, whose addresses follow the heap and not the cache.
+- **It needs macOS 26.4 and `supportsPlacementSparse`.** Other Macs would keep today's buffers.
+- **It does not allow longer conversations.** The memory plan still has to hold the longest one. What it frees is for other apps, or for [experts from the SSD](ssd-experts.md) while a conversation is short.
+
+Not measured: a real model on such buffers, the pause inside a conversation, giving memory back, and any Mac but the M5 Max. The idea came from [an article on Glimmer on an M3 Max](#december-25-2026-an-article-on-muse-glimmer-on-an-m3-max), whose engine copies to a larger buffer.
+
+## December 25, 2026: an article on Muse Glimmer on an M3 Max
+
+[Alex Pospekhov's engine](https://huggingface.co/blog/alexpospekhov/muse-glimmer-30b-apple-silicon) runs a 2-bit Glimmer with its draft model on a 40-core M3 Max, at 78 tokens/s over 14 short prompts. The numbers here are the author's and were not repeated. Its code has a license of its own (MITNC-1.0), so its repository was not read and nothing from it is used.
+
+- **Wide draft checks.** A block of 16 rows took 112 ms and one of 8 took 71, 1.6 times as long. Our matrix kernels on an M5 Max need [1.5 times](#draft-widths-for-muse-glimmer-on-matrix-kernels). That supports timing the widths on each Mac.
+- **Do not repeat: products on both the FP16 and the FP32 units.** The kernels were 11% faster alone and made the whole decoder 17% slower, in four runs. GPU clocks were lower in those runs, and the cause was not isolated.
+- **Order of the weights in memory.** Layouts differed by less than 1% there.
+- **Builds in the background.** They lowered the GPU clock from 1,398 to 800 MHz and decoding by 43%. Close them before timing anything.
+
+A 2-bit file is not supported here, and the article does not compare its replies with the original model's.
+
+## December 25, 2026: five Qwen4 files
+
+Which Qwen4 is fastest on the 48 GiB M5 Max? The four requests of [`tools/coding_bench.py`](../tools/coding_bench.py) on 0.3.6 (`7b3bbde`), all with the r12 DFlash2 draft, `--bulk-copy`, BF16 KV and 131,072 positions. The live server was stopped, macOS recorded no thermal warning and swap did not change. Seconds for all four, then tokens/s:
+
+| File | Total | Write a module | Edit a file | Find a bug | Write a test |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| abliterated oQ4 | 20.2 s | 291 | 806 | 174 | 244 |
+| Swift oQ4e | 20.4 s | 277 | 842 | 268 | 220 |
+| 4bit-text | 26.2 s | 210 | 802 | 273 | 220 |
+| oQ3h | 51.6 s | 187 | 385 | 180 | 157 |
+| oQ4h | 69.5 s | 117 | 314 | 125 | 101 |
+
+The first three are means of two runs in mirrored order, and the trellis files ran once. The replies differ between files and were not graded. 4bit-text reached the token limit on two requests, oQ4h on two and oQ3h on one, which makes their totals longer. The trellis files also need 19 to 21 s to read a 14,620-token prompt, against 3 for the others. The two leaders are level.
+
 ## December 25, 2026: experts on the SSD
 
 **Kept.** [NemoChonk can run with some of its experts on the SSD](ssd-experts.md). A 49.6 GiB oQ4e file, which the planner had refused, runs on the 48 GiB M5 Max in 32 GiB of GPU memory.
