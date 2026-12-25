@@ -72,10 +72,10 @@ int stage_patch_saved_u32(uint32_t saved, uint32_t op, uint32_t slot, uint32_t v
   return 0;
 }
 int stage_buffer(size_t bytes) { (void)bytes; return (int)handles++; }
-static size_t backed;    // bytes that each growing buffer has memory for
-static int grows, no_memory; // calls that grew, and whether they fail
-int stage_growing_buffers(size_t bytes, uint32_t count) {
-  (void)bytes;
+static size_t backed;  // bytes that the growing caches have memory for
+static int no_memory;
+int stage_growing_buffers(size_t bytes, uint32_t parts, uint32_t count) {
+  (void)bytes, (void)parts;
   handles += count;
   return (int)(handles - count);
 }
@@ -83,16 +83,12 @@ int stage_grow(unsigned first, size_t bytes) {
   (void)first;
   if (no_memory)
     return -1;
-  assert(bytes > backed);
   backed = bytes;
-  ++grows;
   return 1;
 }
 int stage_trim(unsigned first, size_t bytes) {
-  (void)first;
-  assert(bytes < backed);
-  backed = bytes;
-  return 0;
+  (void)first, (void)bytes;
+  return -1;
 }
 int stage_transfer(unsigned h, void *host, size_t bytes, int to_buffer) {
   (void)h, (void)host, (void)bytes, (void)to_buffer;
@@ -261,37 +257,24 @@ static void check_bulk_copy(void) {
   ops->close((qd_adapter *)e);
 }
 
-// Memory is there before a row is written, follows the conversation in both
-// directions, and a request that finds none fails before any GPU work.
+// Memory is there before a row is written, and a request that finds none fails
+// before any GPU work.
 static void check_growing(void) {
   mg15_engine *e = engine(0);
-  e->global_kv = 900;
-  e->g.reserve = reserve_kv;
-  e->g.reserve_ctx = e;
+  e->kv = (qd_growing_kv){.name = "Glimmer", .capacity = CAP, .ready = 4, .groups = 1,
+                          .group = {{900, 512}}};
+  e->g.reserve = qd_kv_reserve;
+  e->g.reserve_ctx = &e->kv;
   uint32_t ids[6] = {0, 1, 2, 3, 4, 5};
   qd_engine_result r;
-  e->ready = 4;
   no_memory = 1;
-  assert(stream(e, ids, 6, 1, NULL, &r) && !runs && e->ready == 4);
+  assert(stream(e, ids, 6, 1, NULL, &r) && !runs && e->kv.ready == 4);
   assert(strstr(ops->error((qd_adapter *)e), "no memory for position 6"));
   no_memory = 0;
   assert(e->failed); // the server opens it again
   e->failed = 0;
   assert(!stream(e, ids, 6, 1, NULL, &r) && runs == 1);
-  assert(e->ready == 8 && backed == global_bytes(e, 8));
-
-  e->g.capacity = 100000; // the policy alone, at real sizes
-  e->ready = 0, backed = 0, grows = 0;
-  assert(!reserve_kv(e, 1) && e->ready == MG_KV_START && grows == 1);
-  assert(!reserve_kv(e, MG_KV_START) && grows == 1);
-  assert(!reserve_kv(e, 70000) && e->ready == 100000 && grows == 4);
-  assert(!reserve_kv(e, 100000) && grows == 4 && backed == global_bytes(e, 100000));
-  assert(!trim_kv(e, 20000) && e->ready == 100000); // could need 65,536
-  assert(!trim_kv(e, 16384) && e->ready == 32768 && backed == global_bytes(e, 32768));
-  assert(!trim_kv(e, 10000) && e->ready == 32768);
-  assert(!trim_kv(e, 10) && e->ready == MG_KV_START);
-  assert(!trim_kv(e, 10) && e->ready == MG_KV_START);
-  e->g.capacity = CAP;
+  assert(e->kv.ready == 8 && backed == 8 * 512);
   ops->close((qd_adapter *)e);
 }
 

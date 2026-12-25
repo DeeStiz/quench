@@ -9,6 +9,7 @@
 #include "checkpoint.h"
 #include "decode_graph.h"
 #include "dflash.h"
+#include "growing_kv.h"
 #include "hardware.h"
 #include "ple_layout.h"
 #include "stage_device.h"
@@ -52,6 +53,7 @@ struct qwen4_engine {
   uint32_t *chunks; // MAX_CHUNKS prefill chunk sizes
   double *seconds;  // and their times
   qwen4_park_state park;
+  qd_growing_kv kv; // keys, values and index keys of every attention layer
   char error[512];
 };
 
@@ -84,18 +86,63 @@ static int decoder_error(qd_engine *e, const char *what) {
 
 size_t stage_length(unsigned index);
 
+// Bytes of a position in one head of the keys or values.
+static uint32_t kv_row(const qd_engine *e) {
+  return qd_model_has_quant_kv(e->model) ? 160u : 512u;
+}
+
+// The state name of layer i, or of the draft head after the last layer.
+// Returns 0 when it has no attention caches.
+static int attention_state(const qd_engine *e, uint32_t i, char *name, size_t size) {
+  uint32_t layers = e->config.layers;
+  if (i < layers ? !e->config.kinds[i] : !e->options.depth)
+    return 0;
+  if (i < layers)
+    snprintf(name, size, "state.layers.%u", i);
+  else
+    snprintf(name, size, "state.mtp");
+  return 1;
+}
+
+// Bind keys, values and index keys that grow with the conversation. The builder
+// creates every other cache itself, and these too at a small capacity.
+static int grow_caches(qd_engine *e) {
+  uint32_t capacity = e->options.capacity, count = 0;
+  char state[32], name[64];
+  if (capacity <= QD_KV_START)
+    return 0;
+  for (uint32_t i = 0; i <= e->config.layers; ++i)
+    count += (uint32_t)attention_state(e, i, state, sizeof state);
+  e->kv.name = "Qwen4";
+  e->kv.capacity = capacity;
+  int kv = qd_kv_add(&e->kv, kv_row(e), 2, 2 * count);
+  int index = kv < 0 ? -1 : qd_kv_add(&e->kv, 256, 1, count);
+  if (index < 0 || qd_kv_reserve(&e->kv, QD_KV_START))
+    return -1;
+  static const char *const parts[] = {"keys", "values", "index"};
+  for (uint32_t i = 0; i <= e->config.layers; ++i)
+    for (uint32_t j = 0; j < 3 && attention_state(e, i, state, sizeof state); ++j) {
+      uint32_t handle = (uint32_t)(j < 2 ? kv++ : index++);
+      snprintf(name, sizeof name, "%s.%s", state, parts[j]);
+      if (qd_bind(e->model, name, handle, stage_length(handle)))
+        return -1;
+    }
+  qd_model_reserve(e->model, qd_kv_reserve, &e->kv);
+  e->park.reserve = qd_kv_reserve;
+  e->park.reserve_ctx = &e->kv;
+  return 0;
+}
+
 // The position-indexed caches of each attention layer and the draft head:
 // keys and values (two heads of 256 bf16 per position), index keys (128 bf16)
 // and positions, and above 2,048 keys the block bank (one row per four
 // positions). See attention_append and pool_index.
 static int find_parts(qd_engine *e) {
-  const uint8_t *kinds = e->config.kinds;
-  const uint32_t layers = e->config.layers;
   // pooled and block_positions are pure per-step scratch (written by pool_index
   // and consumed immediately by normalize_rope). index and positions are only
   // read for the trailing incomplete 4-token block [len & ~3u .. len - 1], so
   // we park only those <= 3 rows per saved point instead of all len positions.
-  uint32_t kv_unit = qd_model_has_quant_kv(e->model) ? 160u : 512u;
+  uint32_t kv_unit = kv_row(e);
   const struct {
     const char *name;
     uint32_t heads, per, unit;
@@ -109,16 +156,10 @@ static int find_parts(qd_engine *e) {
   e->park.part_count = 0;
   e->park.tail_part_count = 0;
   e->park.tail_bytes = 0;
-  for (uint32_t i = 0; i <= layers; ++i) {
+  for (uint32_t i = 0; i <= e->config.layers; ++i) {
     char state[32], name[64];
-    if (i < layers && !kinds[i])
+    if (!attention_state(e, i, state, sizeof state))
       continue;
-    if (i == layers && !e->options.depth)
-      break;
-    if (i < layers)
-      snprintf(state, sizeof state, "state.layers.%u", i);
-    else
-      snprintf(state, sizeof state, "state.mtp");
     for (size_t j = 0; j < sizeof shapes / sizeof *shapes; ++j) {
       uint32_t handle;
       snprintf(name, sizeof name, "%s.%s", state, shapes[j].name);
@@ -236,6 +277,8 @@ static int setup(qd_engine *e, const char *directory, const char *metallib) {
       qd_model_deferred_delta(e->model, 1);
   }
   qd_model_own_state(e->model, batch);
+  if (grow_caches(e))
+    return fail(error, size, "cannot allocate the attention caches");
   if (qd_prepare(e->model))
     return model_error(e, "prepare");
   {
@@ -877,6 +920,8 @@ select:
         pk->marks[i].valid = 0;
   }
   pk->live_ok = 0;
+  if (qd_kv_trim(&e->kv, count, q4_park_needs(pk)))
+    return fail(e->error, sizeof e->error, "cannot release conversation memory");
   uint32_t req_chunk = o->short_chunk && o->short_chunk < o->chunk && count <= 4096
                            ? o->short_chunk : o->chunk;
   uint32_t disk_mark = 0;

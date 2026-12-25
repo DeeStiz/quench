@@ -134,6 +134,10 @@ int q4_reusable_prompt(const q4_snapshot *s, const uint32_t *ids, uint32_t count
          q4_prefix_of(s->ids, s->len, ids, count);
 }
 
+static int reserve(const qwen4_park_state *e, uint32_t end) {
+  return e->reserve ? e->reserve(e->reserve_ctx, end) : 0;
+}
+
 uint64_t q4_cache_bytes(const qwen4_park_state *e, uint32_t len) {
   uint64_t bytes = 0;
   for (uint32_t i = 0; i < e->part_count; ++i) {
@@ -145,6 +149,8 @@ uint64_t q4_cache_bytes(const qwen4_park_state *e, uint32_t len) {
 
 // Compare the actual bytes as well as the IDs. Different prefill chunk
 // boundaries can change a cache even when the token prefix is identical.
+// The memory of a growing cache comes in steps of whole pages, so each page of
+// a head is in one piece.
 int q4_cache_transfer(qwen4_park_state *e, q4_parked *q, uint32_t len,
                           enum q4_cache_action action, uint32_t *matched) {
   uint32_t full = q->len / Q4_PAGE_IDS, tail = q->len % Q4_PAGE_IDS;
@@ -153,14 +159,13 @@ int q4_cache_transfer(qwen4_park_state *e, q4_parked *q, uint32_t len,
                    action == Q4_SAVE_PAGES ? q->host_pages : 0;
   if (action == Q4_SAVE_TAIL && !tail)
     return 0;
+  if (action == Q4_RESTORE && reserve(e, len))
+    return -1;
   uint64_t offsets[2][Q4_CACHE_PARTS], sizes[2] = {0};
-  uint8_t *buffers[Q4_CACHE_PARTS];
   uint32_t equal[Q4_CACHE_PARTS];
+  uint8_t missing[Q4_CACHE_PARTS] = {0};
   for (uint32_t i = 0; i < e->part_count; ++i) {
     const q4_cache_part *c = &e->parts[i];
-    buffers[i] = stage_data(c->handle);
-    if (!buffers[i])
-      return -1;
     equal[i] = pages;
     for (int last = 0; last < 2; ++last) {
       uint32_t n = last ? tail : Q4_PAGE_IDS;
@@ -169,8 +174,8 @@ int q4_cache_transfer(qwen4_park_state *e, q4_parked *q, uint32_t len,
     }
   }
   const uint64_t (*off)[Q4_CACHE_PARTS] = offsets;
-  uint8_t *const *ptrs = buffers;
   uint32_t *same = equal;
+  uint8_t *lost = missing;
 #ifdef __APPLE__
   dispatch_apply(e->part_count, DISPATCH_APPLY_AUTO, ^(size_t i) {
 #else
@@ -189,7 +194,12 @@ int q4_cache_transfer(qwen4_park_state *e, q4_parked *q, uint32_t len,
       uint64_t bytes = count < Q4_PAGE_IDS ? (count + c->per - 1) / c->per * c->unit : span;
       for (uint32_t h = 0; h < c->heads; ++h) {
         uint8_t *a = host + off[last][i] + h * step;
-        uint8_t *b = ptrs[i] + h * c->stride + j * span;
+        size_t there = 0;
+        uint8_t *b = stage_span(c->handle, h * c->stride + j * span, &there);
+        if (!b || there < bytes) {
+          lost[i] = 1;
+          goto next_part;
+        }
         if (action == Q4_SAVE_TAIL || action == Q4_SAVE_PAGES)
           memcpy(a, b, bytes);
         else if (action == Q4_RESTORE)
@@ -206,6 +216,9 @@ int q4_cache_transfer(qwen4_park_state *e, q4_parked *q, uint32_t len,
 #else
   }
 #endif
+  for (uint32_t i = 0; i < e->part_count; ++i)
+    if (missing[i])
+      return -1;
   if (matched) {
     *matched = pages;
     for (uint32_t i = 0; i < e->part_count; ++i)
@@ -236,6 +249,17 @@ int q4_preserve_pages(qwen4_park_state *e, uint32_t end, const q4_parked *consum
   return 0;
 }
 
+uint32_t q4_park_needs(const qwen4_park_state *e) {
+  uint32_t end = 0;
+  for (uint32_t i = 0; i < Q4_PARK_SLOTS; ++i) {
+    const q4_parked *q = &e->parks[i];
+    uint32_t pages = q->len / Q4_PAGE_IDS;
+    if (q->valid && pages > q->host_pages && pages * Q4_PAGE_IDS > end)
+      end = pages * Q4_PAGE_IDS;
+  }
+  return end;
+}
+
 // Save or restore the <= 3 trailing rows [len & ~3u .. len - 1] of index and
 // positions needed when pool_index next completes block len / 4.
 int q4_tail_copy(qwen4_park_state *e, uint32_t len, uint8_t *tail, int save) {
@@ -244,14 +268,12 @@ int q4_tail_copy(qwen4_park_state *e, uint32_t len, uint8_t *tail, int save) {
     return 0;
   for (uint32_t i = 0; i < e->tail_part_count; ++i) {
     const q4_cache_part *c = &e->tail_parts[i];
-    uint8_t *buffer = stage_data(c->handle);
-    if (!buffer)
-      return -1;
     uint64_t bytes = (uint64_t)rem * c->unit;
-    if (save)
-      memcpy(tail, buffer + (uint64_t)base * c->unit, bytes);
-    else
-      memcpy(buffer + (uint64_t)base * c->unit, tail, bytes);
+    size_t there = 0;
+    uint8_t *rows = stage_span(c->handle, (uint64_t)base * c->unit, &there);
+    if (!rows || there < bytes)
+      return -1;
+    memcpy(save ? tail : rows, save ? rows : tail, bytes);
     tail += 4 * c->unit;
   }
   return 0;
@@ -624,24 +646,24 @@ uint32_t q4_park_shed(qwen4_park_state *e, int level, uint64_t *freed) {
 
 static int cache_flat_copy(const qwen4_park_state *e, uint32_t len,
                            uint8_t *buf, int save) {
+  if (!save && reserve(e, len))
+    return -1;
   pc_batch b = {0};
   uint8_t *p = buf;
   for (uint32_t i = 0; i < e->part_count; ++i) {
     const q4_cache_part *c = &e->parts[i];
-    uint8_t *dev = stage_data(c->handle);
-    if (!dev) {
-      pc_free(&b);
-      return -1;
-    }
     uint64_t bytes = ((uint64_t)len + c->per - 1u) / c->per * c->unit;
-    for (uint32_t h = 0; h < c->heads; ++h) {
-      uint8_t *slice = dev + h * c->stride;
-      if (save)
-        pc_add(&b, p, slice, (size_t)bytes);
-      else
-        pc_add(&b, slice, p, (size_t)bytes);
-      p += bytes;
-    }
+    for (uint32_t h = 0; h < c->heads; ++h)
+      for (size_t at = 0, n; at < bytes; at += n, p += n) {
+        uint8_t *dev = stage_span(c->handle, h * c->stride + at, &n);
+        if (!dev) {
+          pc_free(&b);
+          return -1;
+        }
+        if (n > bytes - at)
+          n = bytes - at;
+        pc_add(&b, save ? p : dev, save ? dev : p, n);
+      }
   }
   pc_run(&b);
   pc_free(&b);

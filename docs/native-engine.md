@@ -367,6 +367,27 @@ after the private state is saved. A complete restore moves their rolling
 buffers back. A branch that keeps using the save points on both sides makes
 private copies. Both paths charge the same parking budget.
 
+### Memory for long Qwen4 conversations
+
+At 131,072 positions the attention caches take 3.19 GiB in BF16, which few
+conversations fill. Keys, values and index keys start with memory for 16,384
+positions and double when the conversation needs more, up to the capacity. Every
+graph that appends to the caches goes through `qd_db_append_rows`, which asks for the
+memory first, and so does a restore. The buffers are Metal placement sparse buffers
+that keep their address, so nothing is copied. The server log has a line for each step.
+
+A request whose prompt fits in a quarter of the memory gives back the steps it
+does not need. A parked conversation may still have complete pages only on the
+device, and those keep their memory (`q4_park_needs`).
+
+`quench check` and the server plan for the full capacity, so a conversation can
+always grow to it. It needs macOS 26.4 and a GPU with placement sparse buffers.
+Elsewhere, and with `QUENCH_GROWING_KV=off` in the environment, all of the memory is
+allocated when the model opens. The replies [are the same](experiments.md#growing-memory-on-qwen4).
+Muse Glimmer [works the same way](muse-glimmer.md#memory-for-long-conversations). Both use
+`src/growing_kv.c`. Compare the two settings in the exclusive GPU window with
+`tests/growing_kv_gpu.py "$MODEL" --dflash "$DRAFT" --kv bf16`.
+
 When switching conversations, Quench can move one prompt snapshot into
 the parked slot. It chooses the longest matching prompt of at least 1,024
 IDs that is about to be overwritten and has prefill logits. The state,

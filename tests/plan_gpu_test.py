@@ -18,6 +18,7 @@ list below is tested at two capacities.
 """
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -36,6 +37,10 @@ DEFAULTS = [
 ]
 # Families whose scratch the planner computes, and the bytes a plan may be over.
 POOLED = {"qwen4": 0, "nemotron_h": 0, "qwen3_5": 0, "inkling2_loop": 16 << 20, "mistral_large5": 0}
+
+
+# The plan has the longest conversation, so allocate its memory when a model opens.
+os.environ["QUENCH_GROWING_KV"] = "off"
 
 
 def check(model, *args):

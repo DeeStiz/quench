@@ -220,6 +220,10 @@ src/park_copy.h
 tests/park_copy_test.c
 tests/park_copy_bench.c
 mk/park_copy.mk
+src/growing_kv.c
+src/growing_kv.h
+tests/growing_kv_test.c
+mk/growing_kv.mk
 src/park_store.c
 src/park_store.h
 tests/park_store_test.c

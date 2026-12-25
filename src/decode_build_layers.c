@@ -728,6 +728,10 @@ uint32_t qd_db_normalized_rows(qd_model *m, uint32_t x, uint32_t weight,
 void qd_db_append_rows(qd_model *m, const attention *a, uint32_t k,
                         uint32_t value, uint32_t raw, uint32_t pos,
                         uint32_t start, uint32_t rows, uint32_t stride) {
+  if (m->reserve && m->reserve(m->reserve_ctx, start + rows)) {
+    qd_db_fail(m, "no memory for position %u of the conversation", start + rows);
+    return;
+  }
   if (m->quant_kv)
     OP(m, "attention_append_q4",
        B(k, value, raw, pos, a->keys, a->values, a->index_cache, a->positions),
@@ -1740,6 +1744,10 @@ int qd_model_max_rows(qd_model *m, uint32_t rows) {
 }
 
 uint32_t qd_model_capacity(const qd_model *m) { return m->capacity; }
+void qd_model_reserve(qd_model *m, int (*fn)(void *ctx, uint32_t end), void *ctx) {
+  m->reserve = fn;
+  m->reserve_ctx = ctx;
+}
 
 uint32_t qd_model_rows(const qd_model *m) {
   return m->max_rows > 8 ? m->max_rows : 8;
