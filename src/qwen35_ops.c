@@ -1,5 +1,7 @@
 // Qwen3.5 hybrid-block op helpers; see qwen35_ops.h.
 #include "qwen35_ops.h"
+#include "affine_format.h"
+#include "checkpoint.h"
 
 #include <math.h>
 #include <stdarg.h>
@@ -97,6 +99,8 @@ static const char *const q35_kernels[] = {
 };
 
 int q35_ops_register(void) {
+  if (qd_affine_register())
+    return -1;
   if (qd_register_signatures(q35_signatures,
                              sizeof q35_signatures / sizeof *q35_signatures))
     return -1;
@@ -212,9 +216,23 @@ static const char *by_width(q35_matrix w, const char *q4, const char *q5,
   return w.bits == 5 ? q5 : w.bits == 6 ? q6 : w.bits == 8 ? q8 : q4;
 }
 
+// ggml's packed types run on the kernels of affine_format.h.
+static int in_blocks(q35_matrix w) { return w.bits >= QD_TYPE_GGML; }
+
+static void emit_op(q35_graph *g, const qd_op *op, const uint32_t *buffers) {
+  q35_emit(g, op->kernel, buffers, op->count, op->params, 6, op->groups[0], op->groups[1],
+           op->groups[2], op->width);
+}
+
 void q35_matrix_embed(q35_graph *g, uint32_t ids, q35_matrix w, uint32_t out,
                       uint32_t H, uint32_t rows) {
-  if (!w.bits)
+  qd_op op = {0};
+  if (in_blocks(w)) {
+    if (qd_affine_embed(qd_affine_packed(w.bits), H, rows, 0, &op))
+      g->failed = 1;
+    else
+      emit_op(g, &op, B(ids, w.weight, w.scales, w.biases, out));
+  } else if (!w.bits)
     q35_op_embed(g, ids, w.weight, out, H, rows);
   else
     EMIT(g,
@@ -227,7 +245,16 @@ void q35_matrix_embed(q35_graph *g, uint32_t ids, q35_matrix w, uint32_t out,
 void q35_matrix_range(q35_graph *g, uint32_t x, q35_matrix w, uint32_t y,
                       uint32_t K, uint32_t N, uint32_t M, uint32_t w_row,
                       uint32_t y_row, uint32_t y_col) {
-  if (!w.bits)
+  if (in_blocks(w)) {
+    // Whole matrices only. Up to eight rows get the bits of a row on its own.
+    qd_op op = {0};
+    const qd_affine f = qd_affine_packed(w.bits);
+    if (w_row || y_col || y_row != N ||
+        (M <= 8 ? qd_affine_rows(f, K, N, M, &op) : qd_affine_project(f, K, N, M, &op)))
+      g->failed = 1;
+    else
+      emit_op(g, &op, B(x, w.weight, w.scales, w.biases, y));
+  } else if (!w.bits)
     q35_op_linear_range(g, x, w.weight, y, K, N, M, w_row, y_row, y_col);
   else
     EMIT(g,
@@ -303,6 +330,13 @@ int q35_matrix_tile(q35_graph *g, uint32_t x, q35_matrix w, uint32_t y,
 
 int q35_glu_tile(q35_graph *g, uint32_t x, q35_matrix gate, q35_matrix upw,
                    uint32_t y, uint32_t K, uint32_t N, uint32_t M) {
+  qd_op op = {0};
+  if (in_blocks(gate) && upw.bits == gate.bits &&
+      !qd_affine_swiglu(qd_affine_packed(gate.bits), K, N, M, &op)) {
+    emit_op(g, &op, B(x, gate.weight, gate.scales, gate.biases, y, upw.weight, upw.scales,
+                      upw.biases));
+    return 0;
+  }
   if (!staged_fits(gate, K, N) || upw.bits != gate.bits ||
       upw.group != gate.group)
     return -1;

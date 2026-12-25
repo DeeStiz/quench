@@ -14,6 +14,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+struct qd_checkpoint;
+
 enum {
   Q35_MAX_LAYERS = 128,
   Q35_MAX_VISITS = 512,
@@ -30,6 +32,9 @@ typedef struct {
   float rope_theta;
   // GatedDeltaNet ('L' layers).
   uint32_t k_heads, v_heads, k_dim, v_dim, conv_kernel;
+  // Value heads that share a key head are apart, all first ones before all second
+  // ones, as llama.cpp's converter stores them. Else they are next to each other.
+  int tiled_heads;
   float eps;
   int tied; // lm head = embed_tokens
   uint32_t eos[Q35_MAX_EOS], eos_count;
@@ -100,7 +105,9 @@ typedef struct {
   uint64_t bytes;
   uint32_t dims, shape[Q35_MAX_DIMS];
   char dtype[8];
-  uint32_t bits, scale_index, bias_index; // MLX affine matrices only
+  // Matrices only: the width of MLX affine codes, or the packed type of a GGUF file
+  // (QD_TYPE_GGML and up), whose scales are in the matrix itself.
+  uint32_t bits, scale_index, bias_index;
   int role; // nonzero once the manifest bound it
 } q35_tensor;
 
@@ -116,11 +123,12 @@ typedef struct {
   int offset_norms; // HF layout (conv1d [C, 1, K]): the input, post-attention,
                     // final, q and k norms scale by bf16(1 + w), as mlx_lm's
                     // sanitize makes them
+  struct qd_checkpoint *checkpoint; // of a GGUF model, whose tensors need its binder
 } q35_manifest;
 
 // Read every safetensors header (model.safetensors.index.json and its shards,
-// or a single model.safetensors) and, with a loop, loop/weights.safetensors
-// and loop/initial_state.safetensors. Check every tensor the adapter binds by
+// or a single model.safetensors, or else the folder's GGUF model) and, with a
+// loop, loop/weights.safetensors and loop/initial_state.safetensors. Check every tensor the adapter binds by
 // name, dtype and shape, and fail on any unknown tensor (vision tower and MTP
 // tensors are counted in skipped). Returns 0, or -1 with the first mismatch.
 int q35_manifest_check(const char *directory, const q35_config *c,

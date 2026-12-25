@@ -3,7 +3,7 @@
     python tests/qwen35_step_test.py build/stage_device.dylib build/stages.metallib
 
 Every kernel, for 4, 5, 6 and 8-bit and BF16 weights at Qwen3.5 0.8B, 4B and 27B
-shapes:
+shapes, and the projections for every packed type of GGUF:
   - against float64, with the error of the kernels it replaces (the ones a
     one-row prefill chunk runs) as the yardstick;
   - verify blocks of 1 to 8 rows against one-row steps, bit for bit, including
@@ -15,11 +15,14 @@ import sys
 
 import numpy as np
 
+from ggml_experts_gpu_test import blocks_of, types
 from qwen35_rows_test import Device, Matrix, Weights, bf16, bf16_float
 
 U32, F32 = ct.c_uint32, ct.c_float
 EPS = 1e-6
 ROWS = 8
+GGML = 64  # QD_TYPE_GGML
+TILED = 0x80000000  # Q35_TILED_HEADS
 
 
 class Step(ct.Structure):
@@ -61,8 +64,30 @@ def declare(lib):
     assert lib.q35_step_register() == 0
 
 
+class Packed:
+    """N rows of K weights in random blocks of a packed type."""
+
+    def __init__(self, dev, rng, N, K, bits):
+        self.bits = bits
+        blocks, self.values = blocks_of(rng, dev.lib, bits - GGML, N * K)
+        self.w = dev.buffer(blocks)
+
+    def matrix(self):
+        return Matrix(self.w, self.w, self.w, self.bits, 0)
+
+
+def weights(dev, rng, N, K, bits, group):
+    return Packed(dev, rng, N, K, bits) if bits >= GGML else Weights(dev, rng, N, K, bits, group)
+
+
+def name(bits):
+    return dict(types())[bits - GGML] if bits >= GGML else f"q{bits}" if bits else "bf16"
+
+
 def dense(dev, w, N, K):
     """A weight matrix as float64."""
+    if w.bits >= GGML:
+        return w.values.reshape(N, K).astype(np.float64)
     if not w.bits:
         return bf16_float(dev.read(w.w, np.uint16)).reshape(-1, K)[:N].astype(np.float64)
     stream = np.unpackbits(dev.read(w.w, np.uint8), bitorder="little").reshape(-1, w.bits)
@@ -170,9 +195,9 @@ class Test:
     # ---- Projections -----------------------------------------------------------
     def projections(self, H, I, bits, group, offset=0):
         d, L = self.dev, self.lib
-        tag = f"{H}x{I} " + (f"q{bits} g{group}" if bits else "bf16")
+        tag = f"{H}x{I} {name(bits)}" + (f" g{group}" if group else "")
         whole, ones, N, old_in, w = self.normed(H, offset)
-        up, gate, down = (Weights(d, self.rng, n, k, bits, group) for n, k in
+        up, gate, down = (weights(d, self.rng, n, k, bits, group) for n, k in
                           ((I, H), (I, H), (H, I)))
         fused, separate = self.half(ROWS, I), self.half(ROWS, I)
 
@@ -260,12 +285,12 @@ class Test:
                   d.read(t.squares, np.float32))
 
     # ---- GatedDeltaNet ------------------------------------------------------------
-    def linear_attention(self, H, Hk, Hv, bits, group):
+    def linear_attention(self, H, Hk, Hv, bits, group, tiled=False):
         d, L, D, T = self.dev, self.lib, 128, 4
         C = (2 * Hk + Hv) * D
-        tag = f"{H}, {Hk}/{Hv} heads " + (f"q{bits}" if bits else "bf16")
+        tag = f"{H}, {Hk}/{Hv} heads {name(bits)}" + (" tiled" if tiled else "")
         whole, ones, N, old_in, _ = self.normed(H)
-        qkv = Weights(d, self.rng, C, H, bits, group)
+        qkv = weights(d, self.rng, C, H, bits, group)
         taps = d.buffer(bf16(self.rng, (C, T), 0.5))
         start = bf16(self.rng, (T - 1, C))
         state, save = d.buffer(start), self.half(ROWS, C)
@@ -313,6 +338,7 @@ class Test:
         a_log = d.buffer(self.rng.uniform(-3, 1, Hv).astype(np.float32))
         dt = d.buffer(bf16(self.rng, Hv))
         gn = d.buffer(to_bf16(np.abs(self.rng.standard_normal(D)).astype(np.float32) + 0.2))
+        heads = Hk | (TILED if tiled else 0)
         s0 = (self.rng.standard_normal((Hv, D, D)) * 0.3).astype(np.float32)
         rec = d.buffer(s0)
         parts = [[d.buffer(row) for row in d.read(h, np.uint16).reshape(ROWS, -1)]
@@ -324,7 +350,7 @@ class Test:
 
         def emit(g, s, o, r):
             c, ai, bi, zi = (conv, a, b, z) if r is None else (p[r] for p in parts)
-            L.q35_step_recur(g, c, ai, bi, zi, a_log, dt, gn, rec, o[0], s.rows, Hk, Hv, EPS, EPS)
+            L.q35_step_recur(g, c, ai, bi, zi, a_log, dt, gn, rec, o[0], s.rows, heads, Hv, EPS, EPS)
         y, = self.blocks(f"recurrence {tag}", whole, ones, [(Hv * D, np.uint16)], emit, fresh)
         after = d.read(rec, np.float32)
         fresh(None)
@@ -332,9 +358,8 @@ class Test:
             d.run(lambda g, r=r, one=one: emit(g, one, [self.half(Hv * D)], r))
         self.same(f"recurrence {tag}: state", d.read(rec, np.float32), after)
         q, k, v = np.split(self.f(conv, ROWS, 2 * Hk + Hv, D), [Hk, 2 * Hk], 1)
-        rep = Hv // Hk
-        q, k = (np.repeat(m / np.sqrt(np.sum(m ** 2, 2, keepdims=True) + EPS), rep, 1)
-                for m in (q, k))
+        of = np.arange(Hv) % Hk if tiled else np.arange(Hv) // (Hv // Hk)
+        q, k = ((m / np.sqrt(np.sum(m ** 2, 2, keepdims=True) + EPS))[:, of] for m in (q, k))
         S = s0.astype(np.float64)
         rate = np.exp(d.read(a_log, np.float32).astype(np.float64))
         keep = np.exp(-rate * np.logaddexp(0, self.f(a, ROWS, Hv) + self.f(dt, Hv)))
@@ -350,7 +375,7 @@ class Test:
         plain, out = self.half(ROWS, Hv, D), self.half(ROWS, Hv, D)
 
         def old(g):
-            L.q35_op_gdn_recur(g, conv, a, b, a_log, dt, rec, plain, ROWS, Hk, Hv, D, D, C, EPS)
+            L.q35_op_gdn_recur(g, conv, a, b, a_log, dt, rec, plain, ROWS, heads, Hv, D, D, C, EPS)
             L.q35_op_gated_rmsnorm(g, plain, z, gn, out, D, EPS, Hv, Hv * D, ROWS)
         fresh(None)
         d.run(old)
@@ -469,6 +494,9 @@ def main():
     for H, Hk, Hv, bits in ((1024, 16, 16, 4), (2560, 16, 32, 4), (1024, 16, 48, 8), (1088, 16, 32, 0),
                             (2560, 16, 32, 5), (1024, 16, 16, 6)):
         t.linear_attention(H, Hk, Hv, bits, 64)
+    for number, _ in types():
+        t.projections(1024, 1536, GGML + number, 0)
+        t.linear_attention(1024, 16, 48, GGML + number, 0, tiled=True)
     for heads, kvh, offset, image, pos0 in ((8, 2, 0, 0, 0), (16, 4, 0, 0, 57), (24, 4, 1, 0, 700),
                                             (8, 4, 0, 0, 1088), (16, 4, 0, 1, 300)):
         t.attention(heads, kvh, offset, image, pos0)

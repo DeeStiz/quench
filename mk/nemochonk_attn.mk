@@ -7,8 +7,8 @@ STAGE_AIR += build/nemochonk_attn.air
 # Model-free: dimensions, sizes, the signature table against the .metal
 # source and the op lists (portable-test; this file is in mk/portable-files).
 build/nemochonk_attn_unit_test: $(OBJ)/tests/nemochonk_attn_unit_test.o $(OBJ)/src/nemochonk_attn.o \
-    $(OBJ)/src/qwen35_ops.o $(OBJ)/src/decode_graph.o
-	$(CC) $(LDFLAGS) $^ -lm -o $@
+    $(QWEN35_OPS)
+	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -lm -o $@
 
 .PHONY: nemochonk-attn-unit-test nemochonk-attn-fixture nemochonk-attn-gpu-test
 nemochonk-attn-unit-test: build/nemochonk_attn_unit_test

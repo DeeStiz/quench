@@ -102,7 +102,8 @@ static void add_tokenizer(writer *w, const char *pre) {
   set_list(w, "tokenizer.ggml.merges", QG_META_STRING, 1);
   put_text(&w->settings, "a b");
   set_int(w, "tokenizer.ggml.eos_token_id", 257);
-  set_text(w, "tokenizer.chat_template", "{{ messages }}");
+  set_text(w, "tokenizer.chat_template",
+           strcmp(pre, "qwen35") ? "{{ messages }}" : "Reasoning effort is set to xhigh.");
 }
 
 // ggml's packed types: where a block has FP16 numbers, and a hash of the BF16 values
@@ -408,6 +409,13 @@ static void test_tokenizer(void) {
   assert(!unlink(in("plain", "tokenizer.json")));
 
   folder("rules");
+  // Only the template tells Qwen3.8 from Qwen3.5.
+  writer v = new_writer("qwen35");
+  add_tokenizer(&v, "qwen35");
+  finish(&v, in("rules", "a.gguf"));
+  t = qt_open(in("rules", ""), g_error, sizeof g_error);
+  assert(t && qt_format(t) == QD_ARCH_QWEN35 && (qt_quirks(t) & QD_TOK_QWEN38_TEMPLATE));
+  qt_free(t);
   static const char *const rules[] = {"llama4", "somebody-elses"};
   for (int i = 0; i < 2; ++i) {
     writer w = new_writer("qwen3");

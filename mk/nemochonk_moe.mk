@@ -8,8 +8,8 @@ STAGE_AIR += build/nemochonk_moe.air
 # against the .metal source and the op lists (portable-test; this file is in
 # mk/portable-files).
 build/nemochonk_moe_unit_test: $(OBJ)/tests/nemochonk_moe_unit_test.o $(OBJ)/src/nemochonk_moe.o \
-    $(OBJ)/src/qwen35_ops.o $(OBJ)/src/decode_graph.o
-	$(CC) $(LDFLAGS) $^ -lm -o $@
+    $(QWEN35_OPS)
+	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -lm -o $@
 
 .PHONY: nemochonk-moe-unit-test nemochonk-moe-fixture nemochonk-moe-gpu-test
 nemochonk-moe-unit-test: build/nemochonk_moe_unit_test

@@ -469,8 +469,9 @@ kernel void q35_conv_silu(device const B *x, device const B *w,
 
 // ---- GatedDeltaNet recurrence -----------------------------------------------------
 // mlx_lm normalize_qk + gated_delta_update for one value head hv (key head
-// hv / (Hv / Hk)) and four value channels per threadgroup (one per
-// simdgroup; Dk spread over the lanes, Dk / 32 <= 8 each):
+// hv / (Hv / Hk), or hv % Hk with the top bit of Hk set) and four value
+// channels per threadgroup (one per simdgroup; Dk spread over the lanes,
+// Dk / 32 <= 8 each):
 //   q = bf16(q_scale * bf16(q * rsqrt(mean(q^2) + eps / Dk)))
 //   k = bf16(k_scale * bf16(k * rsqrt(mean(k^2) + eps / Dk)))
 //   g = exp(-exp(A_log) * bf16(softplus(bf16(a + dt_bias)))), beta = bf16(sigmoid(b))
@@ -484,11 +485,11 @@ kernel void q35_gdn_recur(device const B *conv, device const B *a,
                           device const B *b, device const float *A_log,
                           device const B *dt_bias, device float *state,
                           device B *y, Q35_P, Q35_GROUP, Q35_SG, Q35_LANE) {
-  uint rows = p[0], Hk = p[1], Hv = p[2], Dk = p[3], Dv = p[4], xs = p[5];
+  uint rows = p[0], Hk = p[1] & 0x7fffffffu, Hv = p[2], Dk = p[3], Dv = p[4], xs = p[5];
   float eps = as_type<float>(p[6]) / float(Dk);
   float q_scale = float(as_type<B>(ushort(p[7] & 0xffffu)));
   float k_scale = float(as_type<B>(ushort(p[7] >> 16)));
-  uint hv = g.x, hk = hv / (Hv / Hk), dv = g.y * 4u + sg;
+  uint hv = g.x, hk = p[1] >> 31 ? hv % Hk : hv / (Hv / Hk), dv = g.y * 4u + sg;
   uint per = Dk / 32u;
   device float *st = state + (ulong(hv) * Dv + dv) * Dk + lane * per;
   float decay_rate = exp(A_log[hv]);

@@ -13,7 +13,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-static const qd_gguf_family *const k_families[] = {&qd_gguf_qwen3, &qd_gguf_qwen4,
+static const qd_gguf_family *const k_families[] = {&qd_gguf_qwen3, &qd_gguf_qwen35, &qd_gguf_qwen4,
                                                    &qd_gguf_muse_glimmer};
 
 static int fail(char *error, size_t size, const char *format, ...) {

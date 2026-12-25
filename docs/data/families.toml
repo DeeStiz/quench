@@ -26,7 +26,7 @@ readme = "Lightning and Cascade-3 30B-A3B; {input}; {drafting}; {kv}"
 [qwen3_5]
 guide = "docs/server-api.md#qwen35-text-chat"
 build = "mk/qwen35*.mk"
-readme = "Plain 0.8B and 4B, Qwen3.8 27B, [4 to 8-bit](docs/server-api.md#qwen35-weight-formats), [Sandflow Dust 9B](docs/server-api.md#sandflow-dust-9b) and [Sabi-Noema 1.5 LoopRes](docs/sabi.md); {input}; {drafting}; {kv}"
+readme = "Plain 0.8B and 4B, Qwen3.8 27B, [4 to 8-bit and GGUF](docs/server-api.md#qwen35-weight-formats) (GGUF tested on four layers), [Sandflow Dust 9B](docs/server-api.md#sandflow-dust-9b) and [Sabi-Noema 1.5 LoopRes](docs/sabi.md); {input}; {drafting}; {kv}"
 
 [gemma4]
 guide = "docs/google-models.md"

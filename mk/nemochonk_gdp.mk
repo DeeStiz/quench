@@ -7,8 +7,8 @@ STAGE_AIR += build/nemochonk_gdp.air
 # Model-free: dimensions, sizes, the signature table against the .metal
 # source and the op lists (portable-test; this file is in mk/portable-files).
 build/nemochonk_gdp_unit_test: $(OBJ)/tests/nemochonk_gdp_unit_test.o $(OBJ)/src/nemochonk_gdp.o \
-    $(OBJ)/src/qwen35_ops.o $(OBJ)/src/decode_graph.o
-	$(CC) $(LDFLAGS) $^ -lm -o $@
+    $(QWEN35_OPS)
+	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -lm -o $@
 
 .PHONY: nemochonk-gdp-unit-test nemochonk-gdp-fixture nemochonk-gdp-gpu-test
 nemochonk-gdp-unit-test: build/nemochonk_gdp_unit_test

@@ -168,3 +168,28 @@ kernel void affine_embed(device const uint *ids, device const uchar *codes,
   for (uint c = tid; c < k; c += 256u)
     out[c] = bfloat(affine_weight(codes, scales, biases, c, bits, group_shift, f16) * inverse);
 }
+
+// The same for the types of GGUF files, 16 weights at a time and without the norm.
+template <uint BITS>
+kernel void affine_embed_packed(device const uint *ids, device const uchar *codes,
+                                device const FileBF16 *scales, device const FileBF16 *biases,
+                                device bfloat *out, constant uint *p [[buffer(15)]],
+                                uint3 g [[threadgroup_position_in_grid]],
+                                uint tid [[thread_index_in_threadgroup]]) {
+  uint k = p[0], token = ids[g.y];
+  if (token == 0xffffffffu)
+    return;
+  for (uint c = tid * 16; c < k; c += 256 * 16) {
+    Slice<BITS> w = fetch_slice<BITS>((device const FileWord *)codes, scales, biases, token * k + c, p[4]);
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 16; ++i)
+      out[ulong(g.y) * k + c + i] = bfloat(w.weight(i));
+  }
+}
+#define X(TYPE, NAME)                                                            \
+  template [[host_name("affine_embed_" #NAME)]] kernel void                      \
+  affine_embed_packed<GGML + TYPE>(device const uint *, device const uchar *,    \
+      device const FileBF16 *, device const FileBF16 *, device bfloat *,         \
+      constant uint *, uint3, uint);
+QD_GGML_TYPES(X)
+#undef X

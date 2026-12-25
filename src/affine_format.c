@@ -89,6 +89,12 @@ static const char *const k_kernels[][QD_AFFINE_KERNELS] = {
     QD_GGML_TYPES(X)
 #undef X
 };
+// Only the packed types have one each.
+static const char *const k_embeds[] = {
+#define X(TYPE, NAME) "affine_embed_" #NAME,
+    QD_GGML_TYPES(X)
+#undef X
+};
 static const char *const k_more_rows[][8 - QD_AFFINE_ROWS] = {
 #define FORMAT(I, BITS, TABLE) [I] = MORE_ROWS("q" BITS, TABLE),
     FORMATS
@@ -121,7 +127,8 @@ static const qd_signature k_signatures[] = {
 #undef FORMAT
 #define X(TYPE, NAME)                                                           \
   ROWS(#NAME, "") LINEAR("affine_staged_rows_" #NAME)                           \
-  SWIGLU("affine_staged_rows_" #NAME "_swiglu")
+  SWIGLU("affine_staged_rows_" #NAME "_swiglu")                                 \
+  LINEAR("affine_embed_" #NAME)
     QD_GGML_TYPES(X)
 #undef X
     LINEAR("affine_embed")
@@ -208,11 +215,12 @@ int qd_affine_swiglu(qd_affine f, uint32_t k, uint32_t n, uint32_t m, qd_op *op)
 }
 
 int qd_affine_embed(qd_affine f, uint32_t k, uint32_t m, float eps, qd_op *op) {
-  if (slot(f) < 0 || f.bits >= QD_TYPE_GGML || !fits(k, 64u, m))
+  const int at = slot(f), packed = at >= MLX_FORMATS;
+  if (at < 0 || (packed && eps != 0) || !fits(k, 64u, m))
     return -1;
   uint32_t eps_bits;
   memcpy(&eps_bits, &eps, sizeof eps_bits);
-  set(op, "affine_embed", 5,
+  set(op, packed ? k_embeds[at - MLX_FORMATS] : "affine_embed", 5,
       (uint32_t[6]){k, m, eps_bits, f.bits, f.group, f.table == QD_TYPE_F16}, 1u, m, 256u);
   return 0;
 }

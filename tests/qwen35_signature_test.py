@@ -50,6 +50,7 @@ def check_decode_steps():
         return names
 
     source = (ROOT / "src" / "qwen35_step.metal").read_text()
+    source = (ROOT / "src" / "ggml_types.h").read_text() + source
     source = subprocess.run(["cc", "-E", "-P", "-x", "c", "-"], text=True, check=True,
                             input=re.sub(r"^#include.*$", "", source, flags=re.M),
                             stdout=subprocess.PIPE).stdout

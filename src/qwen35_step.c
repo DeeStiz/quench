@@ -1,5 +1,7 @@
 // Qwen3.5 decode ops; see qwen35_step.h.
 #include "qwen35_step.h"
+#include "checkpoint.h"
+#include "ggml_types.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -18,6 +20,12 @@
   FORMAT(NAME, "q4_f16", COUNT, WRITES), FORMAT(NAME, "q8_f16", COUNT, WRITES)
 static const qd_signature signatures[] = {
     {"q35_step_inverse", 1, BIT(0), 0},
+#define X(TYPE, TYPE_NAME)                                                                         \
+  FORMAT("project", #TYPE_NAME, 6, BIT(5)), FORMAT("glu", #TYPE_NAME, 9, BIT(8)),                  \
+      FORMAT("residual", #TYPE_NAME, 8, BIT(5) | BIT(6) | BIT(7)),                                 \
+      FORMAT("conv", #TYPE_NAME, 9, BIT(6) | BIT(7) | BIT(8)),
+    QD_GGML_TYPES(X)
+#undef X
     FORMAT("head", "q4", 6, BIT(5)),
     FORMAT("head", "q4_f16", 6, BIT(5)),
     FORMATS("project", 6, BIT(5)),
@@ -60,16 +68,33 @@ static uint32_t scales(q35_matrix w) { return w.bits ? w.scales : w.weight; }
 static uint32_t biases(q35_matrix w) { return w.bits ? w.biases : w.weight; }
 
 #define ROWS(NAME, verify) ((verify) ? "q35_step_" NAME "_rows" : "q35_step_" NAME)
-#define PICK(NAME, w, verify)                                                                      \
-  ((w).bits == 4   ? ROWS(NAME "_q4", verify)                                                      \
-   : (w).bits == 5 ? ROWS(NAME "_q5", verify)                                                      \
-   : (w).bits == 6 ? ROWS(NAME "_q6", verify)                                                      \
-   : (w).bits == 8 ? ROWS(NAME "_q8", verify)                                                      \
-                   : ROWS(NAME "_bf16", verify))
-#define PICK_TABLE(NAME, w, s)                                                                     \
-  (!(s)->f16 || !(w).bits ? PICK(NAME, w, (s)->verify)                                             \
-   : (w).bits == 4        ? ROWS(NAME "_q4_f16", (s)->verify)                                      \
-                          : ROWS(NAME "_q8_f16", (s)->verify))
+
+// The kernels of the packed types, for one row and for a verify block.
+typedef struct {
+  const char *project[2], *glu[2], *residual[2], *conv[2];
+} packed_kernels;
+static const packed_kernels *packed(uint32_t bits) {
+#define PAIR(NAME) {"q35_step_" NAME, "q35_step_" NAME "_rows"}
+#define X(TYPE, TYPE_NAME)                                                                         \
+  [TYPE] = {PAIR("project_" #TYPE_NAME), PAIR("glu_" #TYPE_NAME), PAIR("residual_" #TYPE_NAME),    \
+            PAIR("conv_" #TYPE_NAME)},
+  static const packed_kernels kernels[] = {QD_GGML_TYPES(X)};
+#undef X
+#undef PAIR
+  return &kernels[bits - QD_TYPE_GGML];
+}
+
+#define PICK(KIND, w, verify)                                                                      \
+  ((w).bits >= QD_TYPE_GGML ? packed((w).bits)->KIND[(verify) != 0]                                \
+   : (w).bits == 4          ? ROWS(#KIND "_q4", verify)                                            \
+   : (w).bits == 5          ? ROWS(#KIND "_q5", verify)                                            \
+   : (w).bits == 6          ? ROWS(#KIND "_q6", verify)                                            \
+   : (w).bits == 8          ? ROWS(#KIND "_q8", verify)                                            \
+                            : ROWS(#KIND "_bf16", verify))
+#define PICK_TABLE(KIND, w, s)                                                                     \
+  (!(s)->f16 || !(w).bits ? PICK(KIND, w, (s)->verify)                                             \
+   : (w).bits == 4        ? ROWS(#KIND "_q4_f16", (s)->verify)                                     \
+                          : ROWS(#KIND "_q8_f16", (s)->verify))
 
 // Weight columns per SIMD group (STEP_FORMAT in src/qwen35_step.metal). Four
 // SIMD groups share a threadgroup, except where the 16 residual channels of
@@ -93,7 +118,10 @@ static void project(q35_graph *g, const q35_step *s, q35_matrix w, uint32_t y, u
   int shared = w.bits == 4 && (mode ? !strcmp(mode, "1") : tuned);
   if (shared)
     EMIT(g, "q35_step_inverse", B(s->squares), B(s->H, q35_f32_bits(s->eps)), 1, s->rows, 1, 32);
-  EMIT(g, shared ? PICK_TABLE("head", w, s) : PICK_TABLE("project", w, s),
+  EMIT(g,
+       !shared  ? PICK_TABLE(project, w, s)
+       : s->f16 ? ROWS("head_q4_f16", s->verify)
+                : ROWS("head_q4", s->verify),
        B(s->scaled, s->squares, w.weight, scales(w), biases(w), y),
        B(s->H, N, s->rows, w.group, q35_f32_bits(s->eps)),
        up(N, simds * columns(s)), 1, 1, simds * 32u);
@@ -109,7 +137,7 @@ void q35_step_head(q35_graph *g, const q35_step *s, q35_matrix w, uint32_t y, ui
 
 void q35_step_glu(q35_graph *g, const q35_step *s, q35_matrix gate, q35_matrix upw, uint32_t y,
                   uint32_t N) {
-  EMIT(g, PICK_TABLE("glu", gate, s),
+  EMIT(g, PICK_TABLE(glu, gate, s),
        B(s->scaled, s->squares, gate.weight, scales(gate), biases(gate), upw.weight, scales(upw),
          biases(upw), y),
        B(s->H, N, s->rows, gate.group, q35_f32_bits(s->eps)), up(N, 2u * columns(s)), 1, 1, 128);
@@ -117,7 +145,7 @@ void q35_step_glu(q35_graph *g, const q35_step *s, q35_matrix gate, q35_matrix u
 
 void q35_step_residual(q35_graph *g, const q35_step *s, uint32_t in, q35_matrix w, uint32_t K,
                        int normed, uint32_t next) {
-  EMIT(g, PICK_TABLE("residual", w, s),
+  EMIT(g, PICK_TABLE(residual, w, s),
        B(in, w.weight, scales(w), biases(w), normed ? next : in, s->x, s->scaled, s->squares),
        B(K, s->H, s->rows, w.group, s->offset | (normed ? 2u : 0u)), s->H / Q35_STEP_SPAN, 1, 1,
        32u * Q35_STEP_SPAN / columns(s));
@@ -125,7 +153,7 @@ void q35_step_residual(q35_graph *g, const q35_step *s, uint32_t in, q35_matrix 
 
 void q35_step_conv(q35_graph *g, const q35_step *s, q35_matrix w, uint32_t taps, uint32_t state,
                    uint32_t y, uint32_t save, uint32_t C, uint32_t T) {
-  EMIT(g, PICK("conv", w, s->verify),
+  EMIT(g, PICK(conv, w, s->verify),
        B(s->scaled, s->squares, w.weight, scales(w), biases(w), taps, state, y, save ? save : y),
        B(s->H, C, s->rows, w.group, q35_f32_bits(s->eps), T), up(C, 4u * columns(s)), 1, 1, 128);
 }

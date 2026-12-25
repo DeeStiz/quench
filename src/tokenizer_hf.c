@@ -194,6 +194,7 @@ static const struct {
   int nfc, ignore_merges;
 } k_pre[] = {
     {"qwen2", k_letters, 1, 0},
+    {"qwen35", k_marks, 1, 0},
     {"qwen4", k_marks, 0, 1},
     {"llama4", k_cased, 0, 1}, // as in Muse Glimmer's tokenizer.json
 };

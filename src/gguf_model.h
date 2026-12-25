@@ -59,7 +59,7 @@ typedef struct {
   json_t *(*config)(const qg_file *g); // as in config.json; NULL when out of memory
 } qd_gguf_family;
 
-extern const qd_gguf_family qd_gguf_qwen3, qd_gguf_qwen4, qd_gguf_muse_glimmer;
+extern const qd_gguf_family qd_gguf_qwen3, qd_gguf_qwen35, qd_gguf_qwen4, qd_gguf_muse_glimmer;
 
 // The model's GGUF file in a folder, by name; of a split model, the first.
 // 0 when there is none. 1 with error set when Quench can't tell which it is.

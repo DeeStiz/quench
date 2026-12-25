@@ -88,8 +88,7 @@ int qd_affine_rows(qd_affine f, uint32_t k, uint32_t n, uint32_t m, qd_op *op);
 
 // y[m, k] = the rows ids[m] of a matrix of k inputs, as BF16. With eps, each
 // row is divided by sqrt(mean(row^2) + eps) first. The buffers are ids,
-// .weight, .scales, .biases, y.
-// Not for packed types.
+// .weight, .scales, .biases, y. Packed types take no eps.
 int qd_affine_embed(qd_affine f, uint32_t k, uint32_t m, float eps, qd_op *op);
 
 // The first count weights of a matrix on the CPU, each rounded once to BF16.

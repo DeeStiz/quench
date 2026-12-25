@@ -16,8 +16,9 @@ scales and biases in BF16 and in F16 the test compares
 - the one-pass SwiGLU with two projections and mg15_swiglu, byte for byte;
 - the embedding with the exact weights and with their RMSNorm.
 
-For every packed type of GGUF it makes the first two comparisons and that of the
-SwiGLU, with weights that src/ggml_unpack.c decodes.
+For every packed type of GGUF it makes the first two comparisons, that of the
+SwiGLU and that of the plain embedding, with weights that src/ggml_unpack.c
+decodes.
 
 A pattern after every output catches writes past the last row.
 """
@@ -307,6 +308,17 @@ def check_embedding(bench, bits, table):
     return len(cases)
 
 
+def check_packed_embedding(bench, w):
+    ids = np.array([0, w.n - 1, 7, 7, 128], np.uint32)
+    outs = [bench.embed(ids, w, bench.matrix(w, offset), 0) for offset in (0, 1)]
+    bench.run()
+    for out in outs:
+        np.testing.assert_array_equal(bench.result(out, ids.size, w.k, "affine_embed"),
+                                      to_bf16(w.weights[ids].astype(np.float32)),
+                                      err_msg=f"affine_embed {label(w)}")
+    return len(outs)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--host", type=Path, default=ROOT / "build/stage_device.dylib")
@@ -347,6 +359,7 @@ def main():
             for n, k, offset in ((128, 512, 0), (256, 6656, 1), (192, 5120, 0), (64, 19968, 3)):
                 cases += len(check_projection(bench, Packed(bench.api, n, k, number), report, offset)[1])
             cases += check_swiglu(bench, *(Packed(bench.api, 192, 1536, number) for _ in range(2)))
+            cases += check_packed_embedding(bench, Packed(bench.api, 256, 5120, number))
         finally:
             bench.close()
     if a.verbose:
