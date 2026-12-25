@@ -2,6 +2,29 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## December 25, 2026: 3-bit GGUF experts
+
+**Fast enough to support, not built yet.** GSQ-RCO files are GGUF files with a different type for each tensor ([Qwen4](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF), and also Muse Glimmer, Inkling-2 and Qwen3.8 27B). Quench cannot run GGUF. The question was whether Qwen4 would decode more slowly from them, as it did from [trellis files](trellis.md).
+
+**What a file holds.** The header of the Q3_K build, which its authors recommend, has 59% of the expert weights in Q3_K, 35% in Q2_K and the rest in Q2_0 and Q5_K. Its draft layer uses Q4_K. Both of the large types keep 256 weights in a block of 16 groups, each with its own scale. Q3_K takes 3.44 bits a weight and Q2_K 2.63, against 4.5 for our 4-bit format with its scales. The other large matrices are Q8_0.
+
+**The trial.** `tools/gguf_experts.metal` reads both types as the file stores them, without repacking. `tools/gguf_experts.m` runs them and the engine's own 4-bit kernels on synthetic weights of the real size: gate, up and down products for eight random experts a token over 40 layers, and the gate and up products of a prompt on the matrix units. On 48 GiB M5 Max with macOS 27.3, medians of 61 samples in alternating order, with 10th to 90th percentiles and no thermal warning:
+
+| GPU time | 4-bit MLX | Q3_K | Q2_K |
+| --- | ---: | ---: | ---: |
+| Decode step, 1 row | 1.20 ms (1.18–1.33) | 1.16 (1.15–1.28) | 0.93 (0.93–0.95) |
+| Decode step, 4 rows | 4.01 ms (3.91–4.18) | 3.81 (3.79–3.96) | 2.91 (2.90–3.04) |
+| Decode step, 6 rows | 5.91 ms (5.73–6.32) | 6.19 (5.69–6.53) | 4.76 (4.36–4.98) |
+| Prompt layer, 512 tokens | 0.89 ms (0.84–0.96) | 0.88 (0.83–0.94) | 0.70 (0.66–0.75) |
+| Prompt layer, 2,048 tokens | 1.56 ms (1.47–1.67) | 1.67 (1.54–1.82) | 1.58 (1.48–1.73) |
+
+- **Q3_K is as fast as 4-bit, not faster.** It reads 24% fewer bytes, and unpacking takes up what that saves. Q2_K is 20 to 27% faster in decode.
+- **For the whole build the gain is small.** Weighted by the mix above, with the other types counted as 4-bit, the experts would take 4 to 12% less time. They are [27 to 28% of a decode step](speedup-candidates.md#qwen4), so a step would be 1 to 3% shorter. That is an estimate.
+- **The reason to support it is memory.** The build's weights take 16.1 GB by its authors' count, 1.0 of them a BF16 embedding, against 21.0 GB for the language model in our oQ4 file.
+- **The products are right.** ggml quantized and decoded the weights of a separate check. All three products of each format differed from FP64 ones by at most 0.9% of the largest value, which is BF16 rounding, and the engine's 4-bit kernels by 0.7%.
+
+Not measured: the down product of a prompt, Q2_0, Q4_K, Q5_K and Q8_0, the IQ types, fallback kernels for M1 to M4, and any real file. Build with `make build/gguf_experts` and run it with `quench-build gpu --consumers-paused -- build/gguf_experts LIBGGML_BASE`.
+
 ## December 25, 2026: conversation memory that grows
 
 **In use for Muse Glimmer and Qwen4.** The key-value cache used to be in memory for the longest conversation a model may have, from the first request. Metal 4 can give a buffer its memory in pieces instead, without a copy. The synthetic measurements came first, then the real models, [Muse Glimmer](#growing-memory-on-muse-glimmer) and [Qwen4](#growing-memory-on-qwen4).
