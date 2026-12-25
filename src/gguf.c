@@ -636,6 +636,7 @@ uint32_t qg_version(const qg_file *g) { return g->version; }
 uint64_t qg_alignment(const qg_file *g) { return g->alignment; }
 uint64_t qg_data_offset(const qg_file *g) { return g->data_offset; }
 uint64_t qg_file_bytes(const qg_file *g) { return g->file_bytes; }
+const char *qg_path(const qg_file *g) { return g->path; }
 const char *qg_architecture(const qg_file *g) { return g->arch; }
 const char *qg_name(const qg_file *g) { return g->name; }
 uint64_t qg_kv_count(const qg_file *g) { return g->kv_count; }

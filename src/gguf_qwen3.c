@@ -51,7 +51,7 @@ static json_t *config(const qg_file *g) {
   };
   json_t *c = json_pack("{s:s,s:[s],s:b}", "model_type", "qwen3", "architectures",
                         "Qwen3ForCausalLM", "tie_word_embeddings",
-                        !qd_gguf_tensor(g, "output.weight"));
+                        !qd_gguf_tensor(g, "output.weight", NULL));
   if (!c || qd_gguf_settings(c, g, settings))
     goto fail;
   const qg_kv *type = qd_gguf_value(g, "rope.scaling.type");

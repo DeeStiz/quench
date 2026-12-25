@@ -181,11 +181,27 @@ const qg_kv *qd_gguf_value(const qg_file *g, const char *key) {
   return qg_find_kv(g, full);
 }
 
-const qg_tensor *qd_gguf_tensor(const qg_file *g, const char *name) {
-  for (uint64_t i = 0; i < qg_tensor_count(g); ++i)
-    if (!strcmp(qg_tensor_at(g, i)->name, name))
-      return qg_tensor_at(g, i);
-  return NULL;
+int qd_gguf_tensor(const qg_file *g, const char *name, uint64_t *rows) {
+  for (uint64_t i = 0; i < qg_tensor_count(g); ++i) {
+    const qg_tensor *t = qg_tensor_at(g, i);
+    if (strcmp(t->name, name))
+      continue;
+    if (rows)
+      *rows = t->shape[t->dims - 1];
+    return 1;
+  }
+  // g is the first part, and the later ones follow in turn.
+  char path[PATH_MAX], next[NAME_MAX + 1], ignored[1];
+  const char *slash = strrchr(qg_path(g), '/'), *file = slash ? slash + 1 : qg_path(g);
+  unsigned parts, part = part_of(file, &parts);
+  if (!part || part == parts)
+    return 0;
+  part_name(next, file, part + 1, parts);
+  snprintf(path, sizeof path, "%.*s%s", (int)(file - qg_path(g)), qg_path(g), next);
+  qg_file *other = qg_open(path, ignored, 0);
+  int found = other && qd_gguf_tensor(other, name, rows);
+  qg_close(other);
+  return found;
 }
 
 int qd_gguf_settings(json_t *config, const qg_file *g, const qd_gguf_setting *list) {
@@ -199,11 +215,11 @@ int qd_gguf_settings(json_t *config, const qg_file *g, const qd_gguf_setting *li
 
 static json_t *config_json(const qg_file *g) {
   json_t *config = family_of(g)->config(g), *text = json_object_get(config, "text_config");
-  const qg_tensor *embedding = qd_gguf_tensor(g, "token_embd.weight");
+  uint64_t vocab = 0;
   const qg_kv *eos = qg_find_kv(g, "tokenizer.ggml.eos_token_id");
   if (!config ||
-      (embedding && json_object_set_new(text ? text : config, "vocab_size",
-                                        json_integer((json_int_t)embedding->shape[1]))) ||
+      (qd_gguf_tensor(g, "token_embd.weight", &vocab) &&
+       json_object_set_new(text ? text : config, "vocab_size", json_integer((json_int_t)vocab))) ||
       (eos && json_object_set_new(config, "eos_token_id", qd_gguf_json(g, eos)))) {
     json_decref(config);
     return NULL;

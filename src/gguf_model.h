@@ -84,6 +84,7 @@ int qd_gguf_settings(json_t *config, const qg_file *g, const qd_gguf_setting *li
 // The value of a key with the architecture in front, or NULL.
 const qg_kv *qd_gguf_value(const qg_file *g, const char *key);
 json_t *qd_gguf_json(const qg_file *g, const qg_kv *kv); // new reference; NULL without kv
-const qg_tensor *qd_gguf_tensor(const qg_file *g, const char *name);
+// Whether the model has a tensor, in any part of a split one, and its rows.
+int qd_gguf_tensor(const qg_file *g, const char *name, uint64_t *rows);
 
 #endif

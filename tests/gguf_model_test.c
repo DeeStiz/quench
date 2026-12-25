@@ -304,12 +304,29 @@ static void test_folders(void) {
   assert(!qd_gguf_known(in("split", "")));
   w = new_writer(NULL);
   tensor(&w, "blk.0.ffn_norm.weight", QG_TYPE_BF16, 0, WIDTH, NULL, 2 * WIDTH);
+  tensor(&w, "output.weight", QG_TYPE_BF16, WIDTH, VOCAB, NULL, 2 * WIDTH * VOCAB);
   finish(&w, in("split", "m-00002-of-00002.gguf"));
+  json_t *config = qd_load_model_json(in("split", "config.json"), 0, NULL);
+  assert(json_is_false(json_object_get(config, "tie_word_embeddings"))); // the head is in part 2
+  json_decref(config);
   c = qd_checkpoint_open(in("split", ""), g_error, sizeof g_error);
-  assert(c && qd_checkpoint_count(c) == 4 && qd_checkpoint_shards(c) == 2);
+  assert(c && qd_checkpoint_count(c) == 5 && qd_checkpoint_shards(c) == 2);
   const qd_tensor *t = find(c, "model.layers.0.post_attention_layernorm.weight");
   assert(!strcmp(qd_checkpoint_shard(c, t->shard), "m-00002-of-00002.gguf"));
   qd_checkpoint_close(c);
+
+  // llama.cpp can also leave the first part without tensors.
+  folder("settings-first");
+  w = new_writer("qwen3");
+  set_int(&w, "qwen3.block_count", 1);
+  finish(&w, in("settings-first", "m-00001-of-00002.gguf"));
+  w = new_writer(NULL);
+  tensor(&w, "token_embd.weight", QG_TYPE_BF16, WIDTH, VOCAB, NULL, 2 * WIDTH * VOCAB);
+  finish(&w, in("settings-first", "m-00002-of-00002.gguf"));
+  config = qd_load_model_json(in("settings-first", "config.json"), 0, NULL);
+  assert(json_integer_value(json_object_get(config, "vocab_size")) == VOCAB);
+  assert(json_is_true(json_object_get(config, "tie_word_embeddings")));
+  json_decref(config);
 
   // Whatever has no name here would be left out of the model.
   folder("unknown");
@@ -331,7 +348,7 @@ static void test_folders(void) {
 
 // quench list shows the folders that a family here can read, with all parts.
 static void test_found(void) {
-  static const char *const want[] = {"packed", "plain", "split", "unknown"};
+  static const char *const want[] = {"packed", "plain", "settings-first", "split", "unknown"};
   qd_found_model *found = NULL;
   uint32_t count = qd_find_models_in(g_root, &found);
   assert(count == sizeof want / sizeof *want);
@@ -547,9 +564,10 @@ int main(void) {
   static const char *const files[] = {
       "plain/Some-Model.gguf", "packed/a.gguf", "beside/model.gguf", "beside/mmproj-model.gguf",
       "beside/draft.gguf", "beside/other.gguf", "split/m-00001-of-00002.gguf",
-      "split/m-00002-of-00002.gguf", "unknown/a.gguf", "other/a.gguf", "rules/a.gguf",
+      "split/m-00002-of-00002.gguf", "settings-first/m-00001-of-00002.gguf",
+      "settings-first/m-00002-of-00002.gguf", "unknown/a.gguf", "other/a.gguf", "rules/a.gguf",
       "qwen4/a.gguf", "values"};
-  static const char *const folders[] = {"plain", "packed", "beside", "split", "unknown",
+  static const char *const folders[] = {"plain", "packed", "beside", "split", "unknown", "settings-first",
                                         "other", "empty", "rules", "qwen4"};
   for (size_t i = 0; i < sizeof files / sizeof *files; ++i)
     assert(!unlink(in(files[i], "")));

@@ -153,7 +153,7 @@ static json_t *config(const qg_file *g) {
       {0},
   };
   json_t *text = json_pack("{s:s,s:b}", "model_type", "qwen4_moe_text", "tie_word_embeddings",
-                           !qd_gguf_tensor(g, "output.weight"));
+                           !qd_gguf_tensor(g, "output.weight", NULL));
   json_t *root = json_pack("{s:s,s:[s],s:o}", "model_type", "qwen4_moe", "architectures",
                            "Qwen4MoeForConditionalGeneration", "text_config", text);
   if (!root || qd_gguf_settings(text, g, settings) || add_ple_layers(text, g))

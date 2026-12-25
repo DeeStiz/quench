@@ -96,6 +96,7 @@ uint32_t qg_version(const qg_file *g);
 uint64_t qg_alignment(const qg_file *g);
 uint64_t qg_data_offset(const qg_file *g);
 uint64_t qg_file_bytes(const qg_file *g);
+const char *qg_path(const qg_file *g); // as given to qg_open
 const char *qg_architecture(const qg_file *g);
 const char *qg_name(const qg_file *g);
 
