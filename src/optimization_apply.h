@@ -12,7 +12,7 @@ void tune_optimize(qd_arch arch, tune_options options, const char *dir, const ch
 // Measures below which length Qwen4 prompts read faster four rows at a time.
 void tune_narrow(tune_options options, const char *dir, const char *library,
                  qd_engine_options *engine);
-// Limits Glimmer's draft blocks on Macs without the matrix units.
+// Limits Glimmer's draft blocks where the wide kernels are on the scalar path.
 void tune_draft_rows(tune_options options, const char *library, qd_engine_options *engine);
 
 static inline void qd_apply_optimization(qd_arch arch, tune_options tune,

@@ -201,7 +201,7 @@ Whole prompts on the same Mac, all groups forced to matrix kernels, one run each
 | After | 16 | 1.06 s | 81.5 |
 | Native | 16 | 0.30 s | 129.6 |
 
-- All five replies were identical. Five rows are still fastest, so the limit stays.
+- All five replies were identical. Five rows are still fastest here, so the limit stayed, until [an M1 Max](#glimmers-new-attention-on-an-m1-max) replied faster with 16.
 - Four-row prompt steps use `mg15_q4_matvec`, which reads all the weights again at each step. It has no tile to imitate and is the same in every library, so this change does not help it.
 
 #### The new kernels on an M1 Max
@@ -348,18 +348,20 @@ The same [24-core M1 Max](https://github.com/DeeStiz/quench/issues/51#issuecomme
 | 2,048 to 8,192 | 107 s (57) | 57 s (108) |
 | 8,192 to 16,120 | about 180 s (44) | about 75 s (105) |
 
-**Open: the reply after it got slower**, 18.6 against 24.1 tokens/s for the same 77 tokens, in all three runs. The table works out passes as reply tokens minus accepted drafts:
+**Changed: matrix kernels no longer limit Glimmer's drafts to five rows.** The reply after that prompt got slower on 0.3.5, and [with `--dflash-max-rows 16`](https://github.com/DeeStiz/quench/issues/51#issuecomment-8054195038) it is faster than on 0.3.4. All replies had the same 77 tokens. The table works out passes as reply tokens minus accepted drafts:
 
-| | 0.3.4 | 0.3.5 |
-| --- | --- | --- |
-| Drafts accepted | 62 of 82 | 52 of 72 |
-| Of those, copied | 0 of 0 | 12 of 21 |
-| Passes | about 15 | about 25 |
-| Drafts per pass | 5.5 | 2.9 |
-| Time per pass | about 213 ms | about 166 ms |
+| | 0.3.4 | 0.3.5 | 0.3.5, 16 rows |
+| --- | --- | --- | --- |
+| Tokens/s | 24.1 | 18.6 | 25.8 |
+| GPU ms per token | 41.3 | 53.3 | 38.5 |
+| Drafts accepted | 62 of 82 | 52 of 72 | 62 of 84 |
+| Of those, copied | 0 of 0 | 12 of 21 | 0 of 0 |
+| Passes | about 15 | about 25 | about 15 |
+| Drafts per pass | 5.5 | 2.9 | 5.6 |
+| Time per pass | about 213 ms | about 166 ms | about 199 ms |
 
 - The [automatic limit of five rows](#short-prompts-on-matrix-kernels) allows four drafts per pass. So it was not in force in the 0.3.4 run, and the 0.3.5 numbers fit it. It also lets copies start after 8 matching tokens instead of 16, which fits the copied drafts.
-- The limit was chosen on an M5 Max forced to matrix kernels, where five rows still [beat 16](#8x8-blocks-in-the-matrix-kernels) with the new kernels (87.4 against 81.5 tokens/s). On this M1 the wider passes look faster. This is one short reply, so the limit stays until the same prompt has run on 0.3.5 with `--dflash-max-rows 16`.
+- The limit was chosen on an M5 Max forced to matrix kernels, where five rows still [beat 16](#8x8-blocks-in-the-matrix-kernels) with the new kernels (87.4 against 81.5 tokens/s). The M1 Max disagrees: a pass with 16 rows takes about 20% longer there, and 40% fewer passes are needed. The kernels that Mac uses decide, so the limit now applies only when a wide kernel is on the scalar path. This rests on one prompt and one short reply, sent twice. Short prompts, long replies and M2 to M4 are not timed.
 - Why it was off on 0.3.4 is not known. The code that sets it is the same in both versions. It skips the limit without a message when the kernel choice could not be saved in `~/.quench/tuning`, and this Mac had a sandbox that blocked saving in an earlier 0.3.4 run.
 
 ### 8x8 blocks for the prompt attention of Gemma 4, Qwen3.5 and GLM
@@ -416,7 +418,7 @@ Whole prompts on the same Mac, all groups forced to matrix kernels, one run each
 
 ### Short prompts on matrix kernels
 
-**Kept: a measured length below which Qwen4 reads four rows at a time, and at most five rows for Muse Glimmer's drafts, the pending token included.** Both apply only on fallback kernels.
+**Kept: a measured length below which Qwen4 reads four rows at a time, and at most five rows for Muse Glimmer's drafts, the pending token included.** Both applied only on fallback kernels. The draft limit has since been [dropped on matrix kernels](#glimmers-new-attention-on-an-m1-max) and stays on scalar ones.
 
 Two M1 Max ran 0.3.3 on macOS 27, one with [32 GPU cores](https://github.com/DeeStiz/quench/issues/51#issuecomment-8033104159) and one with [24](https://github.com/DeeStiz/quench/issues/51#issuecomment-8034105494). Seconds to the first token. Four rows at 512 tokens is a median of three rounds, everything else is one round. Both ran `Qwen4-35B-A3B-oQ4e-mtp`, but their files differ (fingerprints `48030b15c0f5` and `60a97773cc59`), so compare columns within one Mac:
 
@@ -459,7 +461,7 @@ M5 Max, macOS 27.3, live server stopped, BF16 KV, all 14 groups forced to matrix
 - Glimmer's prompt took 7.2 to 7.5 s on matrix kernels against 0.25 s on native ones, and four rows were no faster (7.28 s). The [two causes differ](#8x8-blocks-in-the-matrix-kernels).
 - Qwen4 checks at most eight rows and has short kernels up to there. With DFlash2 on matrix kernels it replied at 74 to 166 tokens/s on the three longer chats, against 185 to 250 with its MTP head. DFlash2 was not timed on native kernels in these runs, so this may not be about the kernels.
 
-With the new kernels, [an M1 Max](#the-new-kernels-on-an-m1-max) measured no length at which four rows are faster. Glimmer's limit [may be wrong there](#glimmers-new-attention-on-an-m1-max).
+With the new kernels, [an M1 Max](#the-new-kernels-on-an-m1-max) measured no length at which four rows are faster. Glimmer's limit [was wrong there](#glimmers-new-attention-on-an-m1-max).
 
 ### Fallback and diagnostic checks
 

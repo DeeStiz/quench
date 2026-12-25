@@ -494,10 +494,13 @@ static uint32_t readNarrow(NSDictionary *profile, NSString *key, uint32_t chunk)
 
 void tune_draft_rows(tune_options options, const char *library, qd_engine_options *engine) {
   @autoreleasepool {
-    // Wider blocks go through the wide kernels, whose fixed cost only the
-    // matrix units make small.
+    // Wider blocks go through the wide kernels, whose fixed cost is large on
+    // the scalar path. On matrix kernels an M1 Max replies faster with them.
     if (!engine->dflash_dir || engine->dflash_max_rows || !library || !directory() ||
-        getenv("QUENCH_CALIBRATION_CHILD") || kernelMask(options, library) <= 0)
+        getenv("QUENCH_CALIBRATION_CHILD"))
+      return;
+    int mask = kernelMask(options, library);
+    if (mask <= 0 || !qd_wide_prefill_slow((unsigned)mask))
       return;
     engine->dflash_max_rows = qd_plan.cap = MGDF_TILE - 1;
   }
