@@ -244,6 +244,9 @@ int mg15_parse_config(const char *directory, mg15_config *c, char *error,
       parse_formats(json_object_get(root, "quantization"), c, error, error_size))
     goto done;
 
+  const char *pairs = json_string_value(json_object_get(text, "rotary_pairs"));
+  c->adjacent_pairs = pairs && !strcmp(pairs, "adjacent");
+
   const json_t *types = json_object_get(text, "layer_types");
   const json_t *thetas = json_object_get(text, "layer_rope_theta");
   if (!json_is_array(types) || json_array_size(types) != c->layers) {
@@ -340,7 +343,8 @@ static char *fmt_name(const char *fmt, ...) {
   return strdup(buf);
 }
 
-// The three tensors of a [n, k] matrix, packed INT4 or in *format.
+// The three tensors of a [n, k] matrix, packed INT4 or in *format, or the one of a
+// matrix in a packed type.
 static int push_matrix(expect_list *list, const mg15_config *c, const char *module,
                        uint32_t n, uint32_t k, qd_affine *format) {
 #define TENSOR(LEAF, COLUMNS, DTYPE, ALIGN8, FORMAT)                            \
@@ -350,6 +354,8 @@ static int push_matrix(expect_list *list, const mg15_config *c, const char *modu
     return TENSOR("weight_packed", k / 2u, QD_TYPE_U8, 1, NULL) ||
            TENSOR("weight_scale", k / MG15_GROUP_SIZE, QD_TYPE_F16, 0, NULL) ||
            TENSOR("weight_offset", k / MG15_GROUP_SIZE, QD_TYPE_F16, 0, NULL);
+  if (format->bits >= QD_TYPE_GGML)
+    return TENSOR("weight", k, format->bits, 0, format);
   format->table = 0;
   return TENSOR("weight", qd_affine_words(*format, k), QD_TYPE_U32, 0, format) ||
          TENSOR("scales", qd_affine_groups(*format, k), QD_TYPE_OTHER, 0, format) ||
@@ -422,6 +428,32 @@ static void find_names(mg15_config *c, const qd_checkpoint *ckpt) {
   }
 }
 
+// A matrix that a GGUF file packs in a type of ggml has that format, whatever
+// config.json says about the others.
+static void find_packed(const qd_checkpoint *ckpt, const char *module, qd_affine *format) {
+  char name[192];
+  snprintf(name, sizeof name, "%s.weight", module);
+  for (uint32_t i = 0; i < qd_checkpoint_count(ckpt); ++i) {
+    const qd_tensor *t = qd_checkpoint_tensor(ckpt, i);
+    if (t->dtype < QD_TYPE_GGML || strcmp(t->name, name))
+      continue;
+    qd_affine packed = qd_affine_packed(t->dtype);
+    if (packed.bits)
+      *format = packed;
+    return;
+  }
+}
+
+static void find_formats(mg15_config *c, const qd_checkpoint *ckpt) {
+  char module[160];
+  find_packed(ckpt, c->head_name, &c->head);
+  for (uint32_t i = 0; i < c->layers; ++i)
+    for (uint32_t w = 0; w < MG15_PROJECTIONS; ++w) {
+      snprintf(module, sizeof module, "%slayers.%u.%s", c->text, i, mg15_layer_projection(c, w).name);
+      find_packed(ckpt, module, &c->projection[i][w]);
+    }
+}
+
 static const char *type_name(uint8_t dtype) {
   switch (dtype) {
   case QD_TYPE_BF16: return "BF16";
@@ -475,6 +507,8 @@ int mg15_check_tensors(mg15_config *c, const qd_checkpoint *ckpt, char *error,
   uint8_t *seen = NULL;
   int status = -1;
   find_names(c, ckpt);
+  if (c->affine)
+    find_formats(c, ckpt);
   if (push_text(&ex, c) || !(seen = calloc(ex.count, 1))) {
     fail(error, error_size, "out of memory");
     goto done;

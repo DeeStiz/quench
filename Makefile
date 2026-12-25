@@ -54,7 +54,7 @@ all: build/quench build/quench-generate build/quench-server
 DEPFLAGS = -MMD -MP -MF $@.d -MT $@
 OBJ := build/obj
 # GGUF models: the format, the families that have a table and nothing of Metal.
-GGUF_SOURCES := src/gguf.c src/ggml_unpack.c src/gguf_model.c src/gguf_qwen3.c src/gguf_qwen4.c
+GGUF_SOURCES := src/gguf.c src/ggml_unpack.c src/gguf_model.c src/gguf_muse_glimmer.c src/gguf_qwen3.c src/gguf_qwen4.c
 GGUF := $(addprefix $(OBJ)/,$(addsuffix .o,$(basename $(GGUF_SOURCES))))
 TOKENIZER_SOURCES := src/model_family.c src/model_dirs.c src/tokenizer.c src/tokenizer_hf.c src/tokenizer_tekken.c $(GGUF_SOURCES)
 TOKENIZER := $(addprefix $(OBJ)/,$(addsuffix .o,$(basename $(TOKENIZER_SOURCES))))

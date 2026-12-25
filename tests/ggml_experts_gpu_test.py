@@ -23,7 +23,9 @@ from matrix_kernels_test import (  # noqa: E402
 EXPERTS, HIDDEN, INNER, ROWS, PROMPT = 8, 2048, 512, 3, 80
 # A block's weights and bytes, and where it has FP16 numbers.
 BLOCKS = {2: (32, 18, (0,)), 8: (32, 34, (0,)), 10: (256, 84, (80, 82)), 11: (256, 110, (108,)),
-          12: (256, 144, (0, 2)), 13: (256, 176, (0, 2)), 14: (256, 210, (208,)), 42: (64, 18, (0,))}
+          12: (256, 144, (0, 2)), 13: (256, 176, (0, 2)), 14: (256, 210, (208,)), 42: (64, 18, (0,)),
+          16: (256, 66, (0,)), 17: (256, 74, (0,)), 18: (256, 98, (0,)), 19: (256, 50, (0,)),
+          21: (256, 110, (0,)), 22: (256, 82, (0,)), 23: (256, 136, (0,)), 29: (256, 56, ())}
 
 
 def types():
@@ -31,21 +33,30 @@ def types():
     return [(int(number), name) for number, name in re.findall(r"X\((\d+), (\w+)\)", text)]
 
 
-def bank(rng, host, number, inputs, outputs):
-    """Blocks of any codes for every expert, and their weights, about 0.03 in size."""
+def blocks_of(rng, host, number, count):
+    """Blocks of any codes for count weights, and those weights, about 0.03 in size."""
     weights, size, halves = BLOCKS[number]
-    count = EXPERTS * outputs * inputs
     blocks = rng.integers(0, 256, (count // weights, size), np.uint8)
     values, factor = np.empty(count, np.uint16), 1e-2
     for _ in range(2):  # the first round finds the size
         for at in halves:
             scales = (factor * rng.uniform(0.5, 2, len(blocks))).astype(np.float16)
             blocks[:, at : at + 2] = scales.view(np.uint8).reshape(-1, 2)
+        if number == 29:  # IQ1_M has four bits of it in each of four places
+            scales = (factor * rng.uniform(0.5, 2, len(blocks))).astype(np.float16).view(np.uint16)
+            for part in range(4):
+                blocks[:, 49 + 2 * part] = blocks[:, 49 + 2 * part] & 15 | (scales >> 4 * part & 15) << 4
         pointer = ct.c_void_p
         assert not host.qd_ggml_unpack(number, blocks.ctypes.data_as(pointer), ct.c_uint64(count),
                                        values.ctypes.data_as(pointer))
         factor *= 0.03 / from_bf16(values).std()
-    return blocks, from_bf16(values).reshape(EXPERTS, outputs, inputs)
+    return blocks, from_bf16(values)
+
+
+def bank(rng, host, number, inputs, outputs):
+    """Blocks for every expert, and their weights."""
+    blocks, weights = blocks_of(rng, host, number, EXPERTS * outputs * inputs)
+    return blocks, weights.reshape(EXPERTS, outputs, inputs)
 
 
 def sigmoid_linear(gate, up):

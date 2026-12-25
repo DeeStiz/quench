@@ -6,6 +6,10 @@
 // default bits and group size under "quantization". An entry named after a
 // module overrides them for that module, which is how oQ files mix widths.
 //
+// A GGUF file has other formats, which keep the scales between the codes. Such a
+// matrix has its stored type (QD_TYPE_GGML and up) for bits, and the kernels take
+// .weight in place of .scales and .biases, which they don't read.
+//
 // Nothing here knows a model family. An adapter parses each module's format,
 // compares the stored shapes with qd_affine_words and qd_affine_groups, takes
 // table from the stored .scales, and asks for the dispatch of a projection.
@@ -20,7 +24,7 @@
 struct json_t;
 
 typedef struct {
-  uint8_t bits;   // 0: the matrix is not MLX affine
+  uint8_t bits;   // 0: neither MLX affine nor packed; QD_TYPE_GGML + type: packed
   uint8_t table;  // type of .scales and .biases: QD_TYPE_BF16 or QD_TYPE_F16
   uint16_t group; // inputs that share a scale and a bias
 } qd_affine;
@@ -39,6 +43,9 @@ static inline int qd_affine_equal(qd_affine a, qd_affine b) {
   return a.bits == b.bits && a.table == b.table && a.group == b.group;
 }
 
+// The format of a matrix with a stored type of GGUF, all 0 for one without kernels.
+qd_affine qd_affine_packed(uint32_t dtype);
+
 // Read module's format from a "quantization" object: its own entry, else the
 // defaults. module names it in messages, key is its entry (NULL: module).
 // Fails for formats without kernels and for a module the file leaves
@@ -49,7 +56,7 @@ int qd_affine_parse(const struct json_t *quantization, const char *module,
 // Kernels of one format, for compiling pipelines ahead of a request.
 enum {
   QD_AFFINE_ROWS = 5,              // [m - 1] for 1 to 5 rows
-  QD_AFFINE_TILE = QD_AFFINE_ROWS, // up to 16 rows
+  QD_AFFINE_TILE = QD_AFFINE_ROWS, // up to 16 rows (packed: the next one)
   QD_AFFINE_STAGED,                // any number of rows
   QD_AFFINE_SWIGLU,                // the same for silu(x G^T) * (x U^T)
   QD_AFFINE_KERNELS
@@ -82,6 +89,7 @@ int qd_affine_rows(qd_affine f, uint32_t k, uint32_t n, uint32_t m, qd_op *op);
 // y[m, k] = the rows ids[m] of a matrix of k inputs, as BF16. With eps, each
 // row is divided by sqrt(mean(row^2) + eps) first. The buffers are ids,
 // .weight, .scales, .biases, y.
+// Not for packed types.
 int qd_affine_embed(qd_affine f, uint32_t k, uint32_t m, float eps, qd_op *op);
 
 // The first count weights of a matrix on the CPU, each rounded once to BF16.

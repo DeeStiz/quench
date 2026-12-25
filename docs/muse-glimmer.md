@@ -173,6 +173,17 @@ For a file it cannot read, Quench names the first such tensor and the formats it
 
 `src/affine_format.h` holds the format of each matrix and picks its kernel. It knows no model family, so other adapters can use it. `make affine-format-test` covers parsing and dispatch, and `make affine-kernels-gpu-test` compares every kernel with exact products in an exclusive GPU window. The `muse-glimmer-reference`, `muse-glimmer-truth` and `muse-glimmer-oracle-test` goals compare a real file with mlx-lm.
 
+## GGUF files
+
+A folder with a GGUF file of Muse Glimmer 1.5 works like any other model folder. Its matrices may have any of ggml's types from IQ1_S to Q8_0, and each may have its own. Metal reads them where they are in the file. Only the embedding is copied, as 8-bit codes.
+
+| Published file | Size | Quench |
+| --- | ---: | --- |
+| [`ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF`](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF), IQ3_S | 12.5 GiB | Not run. About 11.3 GiB of weights in memory, by its header |
+| The same, IQ2_XS | 10.2 GiB | Not run. About 9.1 GiB |
+
+[Two layers of the model](experiments.md#december-25-2026-iq-types-and-muse-glimmer-from-gguf) in these types match an FP32 reference and llama.cpp. The IQ types take less memory than the INT4 file and are not faster. llama.cpp's converter puts the two halves of each rotary pair next to each other, and `mg15_norm_rope` reads them that way instead of moving the packed rows (`"rotary_pairs": "adjacent"` in the settings that `src/gguf_muse_glimmer.c` makes).
+
 ## Files
 
 | File | Role |

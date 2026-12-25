@@ -123,6 +123,11 @@ static int find_handle(mg15_engine *e, uint32_t *out, const char *fmt, ...) {
 
 static int bind_matrix(mg15_engine *e, mg15_matrix *out, const char *module) {
   int affine = out->format.bits != 0;
+  if (out->format.bits >= QD_TYPE_GGML) { // its blocks hold the scales
+    int status = find_handle(e, &out->packed, "%s.weight", module);
+    out->scale = out->offset = out->packed;
+    return status;
+  }
   return find_handle(e, &out->packed, affine ? "%s.weight" : "%s.weight_packed", module) ||
          find_handle(e, &out->scale, affine ? "%s.scales" : "%s.weight_scale", module) ||
          find_handle(e, &out->offset, affine ? "%s.biases" : "%s.weight_offset", module);

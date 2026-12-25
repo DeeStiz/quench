@@ -595,9 +595,12 @@ int mg15_graph_build(mg15_graph *g, uint32_t pos0, uint32_t rows,
     const mg15_layer_handles *l = &g->layers[i];
     int sliding = c->is_sliding[i] != 0;
     uint32_t theta_bits = sliding ? f32_bits(c->rope_theta[i]) : 0u;
-    uint32_t q_flags = MG15_NORM_NO_WEIGHT | MG15_NORM_QK_SCALE |
-                       (sliding ? MG15_NORM_ROPE : 0u);
-    uint32_t k_flags = MG15_NORM_NO_WEIGHT | (sliding ? MG15_NORM_ROPE : 0u);
+    // Without rotary positions the order within a head makes no difference.
+    uint32_t rope = !sliding           ? 0u
+                    : c->adjacent_pairs ? MG15_NORM_ROPE | MG15_NORM_PAIRS
+                                        : MG15_NORM_ROPE;
+    uint32_t q_flags = MG15_NORM_NO_WEIGHT | MG15_NORM_QK_SCALE | rope;
+    uint32_t k_flags = MG15_NORM_NO_WEIGHT | rope;
 
     // The released Glimmer assistant taps inputs to layers 1, 13, 25, 37, 49.
     if (g->draft && i % 12u == 1u && i / 12u < MGDF_TAPS)

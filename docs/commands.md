@@ -35,7 +35,7 @@ Quench runs models where they are, so you don't need a second copy of one that a
 - **Unfinished downloads.** A model in another app's folder counts only when all its weight files are there.
 - **Removing models.** If you delete a model in the other app, Quench loses it too.
 - **Ollama** keeps models as numbered blobs rather than as model folders, so Quench cannot use them.
-- **GGUF files** are read from a folder of their own, like any model, but so far only Qwen3 and Qwen4 run from them, with weights in Q8_0, Q4_0 or a K type such as Q4_K_M (Qwen3 also in BF16). Qwen4 needs its n-gram table too, which is a file of its own in the same folder. The experts of Qwen4 stay packed in memory. All other packed weights are held at 8 bits, so a 4-bit Qwen3 file needs as much memory as an 8-bit model. For files that don't run, `quench check` names the types that are missing.
+- **GGUF files** are read from a folder of their own, like any model, but so far only Qwen3, Qwen4 and Muse Glimmer run from them, with weights in Q8_0, Q4_0, a K type such as Q4_K_M or an IQ type such as IQ3_S (Qwen3 also in BF16). Glimmer has only been tested with [two of its layers](muse-glimmer.md#gguf-files). Qwen4 needs its n-gram table too, which is a file of its own in the same folder. The experts of Qwen4 and all of Glimmer's matrices but the embedding stay packed in memory. All other packed weights are held at 8 bits, so a 4-bit Qwen3 file needs as much memory as an 8-bit model. For files that don't run, `quench check` names the types that are missing.
 
 When a model is nowhere on the Mac, Quench prints the `hf download` command that puts it in its own folder. It never downloads anything itself.
 

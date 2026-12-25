@@ -24,11 +24,12 @@ enum {
   MG15_NORM_NO_WEIGHT = 2u, // weightless RMSNorm (qk_norm, embed_norm)
   MG15_NORM_ROPE = 4u,      // half-split RoPE (sliding layers only)
   MG15_NORM_QK_SCALE = 8u,  // multiply BF16-rounded norm output by qk_scale
+  MG15_NORM_PAIRS = 16u,    // RoPE from adjacent halves of a pair to split ones
 };
 
 // A weight matrix: the handles of weight_packed, weight_scale and
 // weight_offset in packed INT4, or of .weight, .scales and .biases in the MLX
-// affine format that format names.
+// affine format that format names. A packed type of ggml has .weight in all three.
 typedef struct {
   uint32_t packed, scale, offset;
   qd_affine format; // zero for packed INT4
@@ -89,7 +90,7 @@ int mg15_graph_int8(const mg15_graph *g);
 
 // The kernels this checkpoint's graphs use, without duplicates: fills names
 // (MG15_MAX_KERNELS) and returns their number.
-enum { MG15_MAX_KERNELS = 128 };
+enum { MG15_MAX_KERNELS = 256 };
 uint32_t mg15_graph_kernels(const mg15_graph *g, const char **names);
 
 // Number of key partitions for GQA-grouped decode attention (rows < 16).

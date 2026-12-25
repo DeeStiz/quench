@@ -1,10 +1,12 @@
 // Row kernels for the MLX affine formats that stages.metal does not cover:
-// 5 and 6-bit codes, and F16 scales and biases at every width. Then the token
-// embedding for every format.
+// 5 and 6-bit codes, F16 scales and biases at every width, and the types of GGUF
+// files, which are widths from GGML up. Then the token embedding for every format.
 #include <metal_simdgroup>
 #include <metal_stdlib>
 using namespace metal;
-#include "affine_codes.h"
+typedef bfloat B;
+typedef bfloat4 B4;
+#include "ggml_slices.h"
 
 // One SIMD group computes R output channels of N input rows, and each lane
 // owns 16 consecutive inputs of every 512. For each row the order of the
@@ -21,7 +23,7 @@ kernel void affine_rows(device const bfloat *x, device const uchar *codes,
                         uint sg [[simdgroup_index_in_threadgroup]],
                         uint sgs [[simdgroups_per_threadgroup]],
                         uint lane [[thread_index_in_simdgroup]]) {
-  uint k = p[0], n = p[1], group_shift = ctz(p[3]);
+  uint k = p[0], n = p[1];
   uint first = (g * sgs + sg) * R;
   if (first >= n)
     return;
@@ -47,16 +49,14 @@ kernel void affine_rows(device const bfloat *x, device const uchar *codes,
 #pragma clang loop unroll(full)
     for (uint r = 0; r < R; ++r) {
       uint at = (first + r) * k + start;
-      uint raw[(BITS + 1) / 2];
-      affine_load16<BITS>(codes + at / 16 * (2 * BITS), raw);
+      Slice<BITS> w = fetch_slice<BITS>((device const FileWord *)codes, scales, biases, at, p[3]);
       float dot[N];
 #pragma clang loop unroll(full)
       for (uint t = 0; t < N; ++t)
         dot[t] = 0;
 #pragma clang loop unroll(full)
       for (uint i = 0; i < 16; i += 4) {
-        float c0 = affine_code16<BITS>(raw, i), c1 = affine_code16<BITS>(raw, i + 1);
-        float c2 = affine_code16<BITS>(raw, i + 2), c3 = affine_code16<BITS>(raw, i + 3);
+        float c0 = w.code(i), c1 = w.code(i + 1), c2 = w.code(i + 2), c3 = w.code(i + 3);
 #pragma clang loop unroll(full)
         for (uint t = 0; t < N; ++t) {
           float part = v[i][t] * c0;
@@ -66,11 +66,9 @@ kernel void affine_rows(device const bfloat *x, device const uchar *codes,
           dot[t] += part;
         }
       }
-      uint at_group = at >> group_shift;
-      float scale = scales[at_group], bias = biases[at_group];
 #pragma clang loop unroll(full)
       for (uint t = 0; t < N; ++t)
-        sum[r][t] += fma(scale, dot[t], bias * total[t]);
+        sum[r][t] += w.product(dot[t], total[t]);
     }
   }
   for (uint r = 0; r < R; ++r)
@@ -88,21 +86,25 @@ kernel void affine_rows(device const bfloat *x, device const uchar *codes,
       uint);
 // One row fills four SIMD groups of four channels, more rows two of two
 // (qd_affine_rows in affine_format.c).
-#define AFFINE_FORMAT(BITS, TABLE, SUFFIX)                                       \
-  AFFINE_ROWS("affine_vector_rows_q" #BITS "_r4" SUFFIX, BITS, TABLE, 4, 1)      \
-  AFFINE_ROWS("affine_vector_n_2_q" #BITS "_r2" SUFFIX, BITS, TABLE, 2, 2)       \
-  AFFINE_ROWS("affine_vector_three_q" #BITS "_r2" SUFFIX, BITS, TABLE, 2, 3)     \
-  AFFINE_ROWS("affine_vector_four_q" #BITS "_r2" SUFFIX, BITS, TABLE, 2, 4)      \
-  AFFINE_ROWS("affine_vector_n_5_q" #BITS "_r2" SUFFIX, BITS, TABLE, 2, 5)       \
-  AFFINE_ROWS("affine_vector_n_6_q" #BITS "_r2" SUFFIX, BITS, TABLE, 2, 6)       \
-  AFFINE_ROWS("affine_vector_n_7_q" #BITS "_r2" SUFFIX, BITS, TABLE, 2, 7)       \
-  AFFINE_ROWS("affine_vector_n_8_q" #BITS "_r2" SUFFIX, BITS, TABLE, 2, 8)
+#define AFFINE_FORMAT(BITS, TABLE, SUFFIX) AFFINE_KERNELS("q" #BITS, BITS, TABLE, SUFFIX)
+#define AFFINE_KERNELS(NAME, BITS, TABLE, SUFFIX)                                \
+  AFFINE_ROWS("affine_vector_rows_" NAME "_r4" SUFFIX, BITS, TABLE, 4, 1)        \
+  AFFINE_ROWS("affine_vector_n_2_" NAME "_r2" SUFFIX, BITS, TABLE, 2, 2)         \
+  AFFINE_ROWS("affine_vector_three_" NAME "_r2" SUFFIX, BITS, TABLE, 2, 3)       \
+  AFFINE_ROWS("affine_vector_four_" NAME "_r2" SUFFIX, BITS, TABLE, 2, 4)        \
+  AFFINE_ROWS("affine_vector_n_5_" NAME "_r2" SUFFIX, BITS, TABLE, 2, 5)         \
+  AFFINE_ROWS("affine_vector_n_6_" NAME "_r2" SUFFIX, BITS, TABLE, 2, 6)         \
+  AFFINE_ROWS("affine_vector_n_7_" NAME "_r2" SUFFIX, BITS, TABLE, 2, 7)         \
+  AFFINE_ROWS("affine_vector_n_8_" NAME "_r2" SUFFIX, BITS, TABLE, 2, 8)
 AFFINE_FORMAT(5, FileBF16, "")
 AFFINE_FORMAT(6, FileBF16, "")
 AFFINE_FORMAT(4, FileF16, "_f16")
 AFFINE_FORMAT(5, FileF16, "_f16")
 AFFINE_FORMAT(6, FileF16, "_f16")
 AFFINE_FORMAT(8, FileF16, "_f16")
+#define X(TYPE, NAME) AFFINE_KERNELS(#NAME, GGML + TYPE, FileBF16, "")
+QD_GGML_TYPES(X)
+#undef X
 
 static inline float affine_table(device const packed_uchar2 *table, uint i, bool f16) {
   ushort raw = as_type<ushort>(uchar2(table[i]));

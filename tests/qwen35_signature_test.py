@@ -104,6 +104,7 @@ def main():
     lib.q35_prefill_table.argtypes = [ct.POINTER(ct.c_uint32)]
     lib.q35_prefill_table.restype = ct.POINTER(Signature)
     staged = (ROOT / "src" / "staged.metal").read_text().replace("\\\n", "\n")
+    ggml = re.findall(r"X\(\d+, (\w+)\)", (ROOT / "src" / "ggml_types.h").read_text())
     expected = {}
     for macro, extra_args in (("STAGED_ROWS_KERNEL", ""), ("STAGED_ROWS_GLU", ", ACTIVATION")):
         body = re.search(rf"#define {macro}\(NAME, BITS, TABLE{extra_args}\)(.*?)\{{", staged,
@@ -114,6 +115,9 @@ def main():
                  {i for i, a in enumerate(slots) if re.search(r"\b(File\w+|TABLE)\b", a)})
         for name in re.findall(rf"^{macro}\((\w+), \d, File\w+(?:, \w+)?\)", staged, re.M):
             expected[name] = shape
+        # One for each type of ggml, from #define X(TYPE, NAME).
+        for before, after in re.findall(rf"{macro}\((\w+)##NAME(?:##(\w+))?, GGML", staged):
+            expected.update({before + name + after: shape for name in ggml})
     prefill = parse((ROOT / "src" / "qwen35_prefill.metal").read_text())
     expected.update({k: (n, w, set()) for k, (n, w) in prefill.items()})
     # src/affine_format.c lists the staged kernels of every affine format. Some

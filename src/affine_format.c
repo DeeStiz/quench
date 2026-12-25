@@ -1,6 +1,7 @@
 // Formats and kernels of MLX affine matrices. See affine_format.h.
 #include "affine_format.h"
 #include "checkpoint.h"
+#include "ggml_types.h"
 
 #include <jansson.h>
 #include <math.h>
@@ -60,24 +61,41 @@ int qd_affine_parse(const json_t *quantization, const char *module,
    "affine_vector_three_q" BITS "_r2" TABLE, "affine_vector_four_q" BITS "_r2" TABLE, \
    "affine_vector_n_5_q" BITS "_r2" TABLE, "affine_short_nax_fast_q" BITS TABLE, \
    "affine_staged_rows_q" BITS TABLE, "affine_staged_rows_q" BITS "_swiglu" TABLE}
+// The types of GGUF, in the order of QD_GGML_TYPES after the formats above.
+#define PACKED(NAME)                                                            \
+  {"affine_vector_rows_" NAME "_r4", "affine_vector_n_2_" NAME "_r2",            \
+   "affine_vector_three_" NAME "_r2", "affine_vector_four_" NAME "_r2",          \
+   "affine_vector_n_5_" NAME "_r2", "affine_staged_rows_" NAME,                  \
+   "affine_staged_rows_" NAME, "affine_staged_rows_" NAME "_swiglu"}
 // Six to eight rows, for qd_affine_rows.
-#define MORE_ROWS(BITS, TABLE)                                                  \
-  {"affine_vector_n_6_q" BITS "_r2" TABLE, "affine_vector_n_7_q" BITS "_r2" TABLE, \
-   "affine_vector_n_8_q" BITS "_r2" TABLE}
+#define MORE_ROWS(NAME, TABLE)                                                  \
+  {"affine_vector_n_6_" NAME "_r2" TABLE, "affine_vector_n_7_" NAME "_r2" TABLE, \
+   "affine_vector_n_8_" NAME "_r2" TABLE}
 #define FORMATS                                                                 \
   FORMAT(0, "4", "") FORMAT(1, "5", "") FORMAT(2, "6", "") FORMAT(3, "8", "")    \
   FORMAT(4, "4", "_f16") FORMAT(5, "5", "_f16") FORMAT(6, "6", "_f16")          \
   FORMAT(7, "8", "_f16")
 
+enum { MLX_FORMATS = 8 };
+#define X(TYPE, NAME) QD_TYPE_GGML + TYPE,
+static const uint8_t k_packed[] = {QD_GGML_TYPES(X)};
+#undef X
+
 static const char *const k_kernels[][QD_AFFINE_KERNELS] = {
 #define FORMAT(I, BITS, TABLE) [I] = KERNELS(BITS, TABLE),
     FORMATS
 #undef FORMAT
+#define X(TYPE, NAME) PACKED(#NAME),
+    QD_GGML_TYPES(X)
+#undef X
 };
 static const char *const k_more_rows[][8 - QD_AFFINE_ROWS] = {
-#define FORMAT(I, BITS, TABLE) [I] = MORE_ROWS(BITS, TABLE),
+#define FORMAT(I, BITS, TABLE) [I] = MORE_ROWS("q" BITS, TABLE),
     FORMATS
 #undef FORMAT
+#define X(TYPE, NAME) MORE_ROWS(#NAME, ""),
+    QD_GGML_TYPES(X)
+#undef X
 };
 
 #define BIT(n) ((uint16_t)(1u << (n)))
@@ -85,20 +103,27 @@ static const char *const k_more_rows[][8 - QD_AFFINE_ROWS] = {
 #define SWIGLU(NAME)                                                            \
   {NAME, 8, BIT(4), BIT(1) | BIT(2) | BIT(3) | BIT(5) | BIT(6) | BIT(7)},
 static const qd_signature k_signatures[] = {
+#define ROWS(NAME, TABLE)                                                       \
+  LINEAR("affine_vector_rows_" NAME "_r4" TABLE)                                \
+  LINEAR("affine_vector_n_2_" NAME "_r2" TABLE)                                 \
+  LINEAR("affine_vector_three_" NAME "_r2" TABLE)                               \
+  LINEAR("affine_vector_four_" NAME "_r2" TABLE)                                \
+  LINEAR("affine_vector_n_5_" NAME "_r2" TABLE)                                 \
+  LINEAR("affine_vector_n_6_" NAME "_r2" TABLE)                                 \
+  LINEAR("affine_vector_n_7_" NAME "_r2" TABLE)                                 \
+  LINEAR("affine_vector_n_8_" NAME "_r2" TABLE)
 #define FORMAT(I, BITS, TABLE)                                                  \
-  LINEAR("affine_vector_rows_q" BITS "_r4" TABLE)                               \
-  LINEAR("affine_vector_n_2_q" BITS "_r2" TABLE)                                \
-  LINEAR("affine_vector_three_q" BITS "_r2" TABLE)                              \
-  LINEAR("affine_vector_four_q" BITS "_r2" TABLE)                               \
-  LINEAR("affine_vector_n_5_q" BITS "_r2" TABLE)                                \
-  LINEAR("affine_vector_n_6_q" BITS "_r2" TABLE)                                \
-  LINEAR("affine_vector_n_7_q" BITS "_r2" TABLE)                                \
-  LINEAR("affine_vector_n_8_q" BITS "_r2" TABLE)                                \
+  ROWS("q" BITS, TABLE)                                                         \
   LINEAR("affine_short_nax_fast_q" BITS TABLE)                                  \
   LINEAR("affine_staged_rows_q" BITS TABLE)                                     \
   SWIGLU("affine_staged_rows_q" BITS "_swiglu" TABLE)
     FORMATS
 #undef FORMAT
+#define X(TYPE, NAME)                                                           \
+  ROWS(#NAME, "") LINEAR("affine_staged_rows_" #NAME)                           \
+  SWIGLU("affine_staged_rows_" #NAME "_swiglu")
+    QD_GGML_TYPES(X)
+#undef X
     LINEAR("affine_embed")
 };
 
@@ -109,11 +134,19 @@ int qd_affine_register(void) {
 
 // Row of the tables above, or -1.
 static int slot(qd_affine f) {
+  for (int i = 0; i < (int)sizeof k_packed; ++i)
+    if (f.bits == k_packed[i])
+      return MLX_FORMATS + i;
   static const int8_t widths[9] = {[4] = 1, [5] = 2, [6] = 3, [8] = 4};
   if (f.group != 64u || f.bits > 8u || !widths[f.bits] ||
       (f.table != QD_TYPE_BF16 && f.table != QD_TYPE_F16))
     return -1;
   return widths[f.bits] - 1 + (f.table == QD_TYPE_F16 ? 4 : 0);
+}
+
+qd_affine qd_affine_packed(uint32_t dtype) {
+  qd_affine f = {.bits = dtype < 256u ? (uint8_t)dtype : 0, .table = QD_TYPE_BF16, .group = 64};
+  return f.bits >= QD_TYPE_GGML && slot(f) >= 0 ? f : (qd_affine){0};
 }
 
 const char *const *qd_affine_kernels(qd_affine f) {
@@ -157,7 +190,7 @@ int qd_affine_project(qd_affine f, uint32_t k, uint32_t n, uint32_t m, qd_op *op
     return -1;
   if (m <= QD_AFFINE_ROWS)
     return qd_affine_rows(f, k, n, m, op);
-  if (m <= 16u)
+  if (m <= 16u && f.bits < QD_TYPE_GGML)
     set(op, names[QD_AFFINE_TILE], 5, (uint32_t[6]){k, n, f.bits, f.group, m}, n / 32u, 1u, 256u);
   else
     set(op, names[QD_AFFINE_STAGED], 5, (uint32_t[6]){k, n, m, f.group, n, 0u}, n / 64u,
@@ -175,7 +208,7 @@ int qd_affine_swiglu(qd_affine f, uint32_t k, uint32_t n, uint32_t m, qd_op *op)
 }
 
 int qd_affine_embed(qd_affine f, uint32_t k, uint32_t m, float eps, qd_op *op) {
-  if (slot(f) < 0 || !fits(k, 64u, m))
+  if (slot(f) < 0 || f.bits >= QD_TYPE_GGML || !fits(k, 64u, m))
     return -1;
   uint32_t eps_bits;
   memcpy(&eps_bits, &eps, sizeof eps_bits);

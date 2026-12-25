@@ -2,6 +2,51 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## December 25, 2026: IQ types, and Muse Glimmer from GGUF
+
+**Built, for memory and not for speed.** Quench reads all eight IQ types of ggml, from IQ1_S to IQ4_XS, and has kernels for whole matrices in every packed type, not only for experts. Muse Glimmer 1.5 is the first dense model on them. That covers the types in the GSQ-RCO files of [Muse Glimmer](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF), which mix 11 and 13 of the 16.
+
+**No published Glimmer file has been run.** They are 10.2 GiB (IQ2_XS) and 12.5 GiB (IQ3_S), of which 2.5 GiB is a BF16 embedding that Quench holds at 8 bits. From their headers that leaves about 9.1 and 11.3 GiB of weights, against 13.4 for the INT4 file. The tests below use the first and fourth layer of the INT4 model as a model of two layers, one with a sliding window and one without.
+
+**Speed.** Products of one matrix on 48 GiB M5 Max with macOS 27.3, against the 4-bit MLX kernels. Medians of eight samples (four at 512 rows) in alternating order, after one that is left out, with random weights and no thermal warning. [All samples](../benchmarks/ggml-dense-2026-12-25.csv):
+
+| Type | Bits | 5,120 × 17,408, 1 row | 3 rows | 512 rows | 6,656 × 19,968, 1 row | 3 rows | 512 rows |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Q8_0 | 8.5 | 0.50× | 0.57× | 0.92× | 0.53× | 0.59× | 0.92× |
+| Q6_K | 6.56 | 0.64× | 0.72× | 0.86× | 0.68× | 0.76× | 0.86× |
+| Q4_K | 4.5 | 0.94× | 0.91× | 0.96× | 0.98× | 0.97× | 0.97× |
+| IQ4_XS | 4.25 | 0.94× | 0.84× | 0.92× | 1.00× | 0.89× | 0.92× |
+| Q3_K | 3.44 | 1.06× | 0.86× | 0.92× | 1.12× | 0.91× | 0.82× |
+| IQ3_S | 3.44 | 0.91× | 0.75× | 0.92× | 0.97× | 0.80× | 0.76× |
+| IQ3_XXS | 3.06 | 0.82× | 0.71× | 0.92× | 0.87× | 0.75× | 0.77× |
+| Q2_K | 2.63 | 1.33× | 0.97× | 1.02× | 1.45× | 1.03× | 0.91× |
+| IQ2_S | 2.56 | 0.94× | 0.77× | 0.94× | 0.99× | 0.81× | 0.94× |
+| IQ2_XS | 2.31 | 0.93× | 0.78× | 0.96× | 0.99× | 0.83× | 0.96× |
+| IQ2_XXS | 2.06 | 0.90× | 0.77× | 0.96× | 0.95× | 0.81× | 0.95× |
+
+- **The IQ types are never faster than 4-bit MLX weights**, though they read up to 54% fewer bytes. Looking up each group of weights in a grid takes the time that saves. Q2_K and, for one row, Q3_K are faster, but these files use them for less than a fifth of their matrices.
+- **What that means for a whole model** is not known. With 2 to 5 rows, as in a drafted step, a product in an IQ type takes 3 to 40% longer.
+
+**Checked on the GPU.** `make ggml-experts-gpu-test` compares the five expert kernels of all 16 types with exact products, on both shader libraries: at most 0.50% of the largest value. `make affine-kernels-gpu-test` does it for whole matrices of 1 to 130 rows and for SwiGLU.
+
+**Checked on the CPU.** The decoder gives ggml's values on a million weights of each type, except for the sign of some zeros. The tokenizer from the GGUF settings gave the same 1.2 million IDs as `tokenizer.json` on 2,672 texts, and the rendered chats were the same.
+
+**The two-layer model** in INT4 as published, with all matrices in Q8_0, and with every IQ type somewhere. The reference is an FP32 pass on the CPU over the same weights. The texts have 23, 845 and 3,545 IDs, of which the last 17, 33 and 33 positions are scored:
+
+| Weights | Mean KL, Quench | FP32's top ID |
+| --- | ---: | ---: |
+| INT4 | 0.00039–0.00043 | 76 of 83 |
+| GGUF, Q8_0 | 0.00064–0.00081 | 75 of 83 |
+| GGUF, IQ types | 0.00066–0.00084 | 75 of 83 |
+
+- **The file is read as llama.cpp reads it.** On the first two texts, with a start token in front, its scores differ from the FP32 pass by a KL of 0.0003 to 0.0017, on both GGUF files. The FP32 scores of the Q8_0 file and of the INT4 weights it was made from differ by 0.0002, so heads, norms and scales are where they belong.
+- **Chunks of 256 and 2,048** gave the same bytes. Copied drafts gave the same 96 IDs as plain decoding.
+- **Not explained:** why GGUF is a little further from FP32 than INT4 is. The 8-bit embedding, made from BF16 values, is one difference between the files.
+
+**Nothing changes for other files.** Qwen4 in oQ4 and Q3_K and Glimmer in INT4 gave the same 96 IDs as `main` after prompts of 2,477 and 2,146 IDs, at the same speed in one run each.
+
+Not measured: a real file, its memory and speed, drafting with Meta's assistant, and any M1 to M4.
+
 ## December 25, 2026: the published Qwen4 Q3_K file
 
 **It works, and saves 5 GiB without a loss that the task suite can see.** The 16.6 GB main file of the Q3_K build of [Qwen4 GSQ-RCO](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) has the published checksum. Its n-gram table was not downloaded: the one used holds the installed model's 4-bit rows, packed again as Q8_0 behind the published header, so both models read the same rows.

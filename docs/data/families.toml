@@ -41,7 +41,7 @@ readme = "Converted KS-33mg or oQ4e MLX checkpoints; {input}; {drafting}; {kv}"
 [muse_glimmer]
 guide = "docs/muse-glimmer.md"
 build = "mk/muse_glimmer.mk"
-readme = "Native `fractional_q4` INT4 or [MLX 4 to 8-bit](docs/muse-glimmer.md#mlx-affine-checkpoints), `o200k_base` tokenizer, ATEM tools, optional [DFlash-2](docs/muse-glimmer.md#native-dflash-2) and restart checkpoints"
+readme = "Native `fractional_q4` INT4 or [MLX 4 to 8-bit](docs/muse-glimmer.md#mlx-affine-checkpoints), [GGUF](docs/muse-glimmer.md#gguf-files) (two layers tested), `o200k_base` tokenizer, ATEM tools, optional [DFlash-2](docs/muse-glimmer.md#native-dflash-2) and restart checkpoints"
 
 [lfm3]
 guide = "docs/lfm3.md"
