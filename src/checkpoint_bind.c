@@ -44,7 +44,9 @@ static int by_file(const void *a, const void *b) {
   int shard = strcmp(p->shard, q->shard);
   if (shard)
     return shard;
-  return (p->offset > q->offset) - (p->offset < q->offset);
+  if (p->offset != q->offset)
+    return p->offset > q->offset ? 1 : -1;
+  return strcmp(p->name, q->name); // the tensors that one GGUF matrix becomes
 }
 
 typedef struct {
@@ -169,6 +171,15 @@ static int copy_tensors(qd_weights *w, int fd, const qd_bind_record *records, ui
   free(pieces);
   for (uint32_t j = i; j < end && !status; ++j) {
     const qd_bound_tensor *t = &w->tensors[j];
+    if (t->stored && t->stored->group) { // .biases, .scales, .weight
+      if (end - j < 3 || t[1].offset != t->offset || t[2].offset != t->offset)
+        return fail(error, size, "%s: its other tensors are missing%s", t->name, "");
+      if (qd_gguf_read_affine(fd, t->stored, t->rows, 4 * t[2].columns, stage_data(t[2].handle),
+                              stage_data(t[1].handle), stage_data(t->handle)))
+        status = fail(error, size, "cannot read %s: %s", t[2].name, strerror(errno));
+      j += 2;
+      continue;
+    }
     if (t->stored && qd_gguf_read(fd, t->stored, t->rows, t->bytes, stage_data(t->handle)))
       status = fail(error, size, "cannot read %s: %s", t->name, strerror(errno));
   }

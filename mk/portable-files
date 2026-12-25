@@ -364,6 +364,8 @@ tests/native_engine_reset_test.py
 # Clean-room GGUF v2/v3 header reader and tensor inspector.
 src/gguf.c
 src/gguf.h
+src/ggml_unpack.c
+src/ggml_unpack.h
 src/gguf_model.c
 src/gguf_model.h
 src/gguf_qwen3.c

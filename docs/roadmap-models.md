@@ -6,7 +6,7 @@ What each format or model needs before Quench can run it, from Hugging Face conf
 
 ### GGUF weights
 
-[src/gguf.c](../src/gguf.c) reads the format: settings, tensor sizes for every type, bounds and overlap checks. [src/gguf_model.c](../src/gguf_model.c) presents a GGUF model as a folder with a `config.json`, a tokenizer and tensors under their original names, for every family that has [a table](adding-a-model.md#a-family-from-gguf). Qwen3 and Qwen4 have one. Weights that are packed in one of ggml's formats have no kernels yet, so only Qwen3 files in BF16 run. For the others `quench check` and `quench run` name the types that are missing.
+[src/gguf.c](../src/gguf.c) reads the format: settings, tensor sizes for every type, bounds and overlap checks. [src/gguf_model.c](../src/gguf_model.c) presents a GGUF model as a folder with a `config.json`, a tokenizer and tensors under their original names, for every family that has [a table](adding-a-model.md#a-family-from-gguf). Qwen3 and Qwen4 have one. Qwen3 files run: weights packed as Q8_0, Q4_0, Q2_0 or Q2_K to Q6_K [become MLX's 8-bit codes](experiments.md#december-25-2026-packed-gguf-weights-as-8-bit-codes) while the model loads. Qwen4's files don't run yet, and `quench check` and `quench run` name the types that are missing.
 
 Verified on real files (header byte sums match `file_bytes` exactly):
 
@@ -18,8 +18,8 @@ Verified on real files (header byte sums match `file_bytes` exactly):
 
 What is left:
 
-1. Kernels for the K-quants and Q8_0, on the M5's matrix units and on M1 to M4. [3-bit trials](experiments.md#december-25-2026-3-bit-gguf-experts) are fast enough.
-2. For Qwen4, the matrices that GGUF keeps in BF16 and the engine expects quantized: the embedding, the n-gram projections, the index and two small attention projections. The n-gram table [is read](experiments.md#december-25-2026-qwen4s-n-gram-table-from-gguf).
+1. For Qwen4's experts, kernels that read Q3_K, Q2_K, Q2_0, Q5_K and Q4_K in place, on the M5's matrix units and on M1 to M4, and one for the Q6_K output. At 8 bits the experts would not fit in memory. [3-bit trials](experiments.md#december-25-2026-3-bit-gguf-experts) are fast enough.
+2. For Qwen4's other matrices, the same 8-bit codes, also for those that GGUF keeps in BF16 and the engine expects quantized: the embedding, the n-gram projections, the index and two small attention projections. The n-gram table [is read](experiments.md#december-25-2026-qwen4s-n-gram-table-from-gguf).
 3. A comparison with llama.cpp on a real packed file.
 
 ### Mixed-bit MLX affine (`oQ4e` / `oQ3e`)

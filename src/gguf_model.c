@@ -1,5 +1,6 @@
 // See gguf_model.h.
 #include "gguf_model.h"
+#include "ggml_unpack.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -318,6 +319,47 @@ static uint8_t dtype_of(uint32_t type) {
                                                                : QD_TYPE_GGML + type);
 }
 
+// Adds one tensor. s, if any, says how it is stored.
+static int append(lister *l, const char *name, qd_tensor made, const qd_stored *s) {
+  qd_gguf_listing *out = l->out;
+  if (out->count == l->capacity) {
+    uint32_t capacity = l->capacity ? 2 * l->capacity : 1024;
+    qd_tensor *grown = realloc(out->tensors, capacity * sizeof *grown);
+    if (!grown)
+      return fail(l->error, l->size, "out of memory");
+    out->tensors = grown;
+    l->capacity = capacity;
+  }
+  made.name = strdup(name);
+  if (made.name && s) {
+    if ((made.stored = malloc(sizeof *made.stored)))
+      *made.stored = *s;
+    else
+      free(made.name), made.name = NULL;
+  }
+  if (!made.name)
+    return fail(l->error, l->size, "out of memory");
+  out->tensors[out->count++] = made;
+  return 0;
+}
+
+// The three tensors that an MLX file has for a matrix of 8-bit codes.
+static int append_affine(lister *l, const char *name, qd_tensor made, const qd_stored *s) {
+  static const char *const fields[] = {"weight", "scales", "biases"};
+  const size_t stem = strlen(name) - strlen(fields[0]);
+  const uint64_t inputs = made.columns;
+  for (int i = 0; i < 3; ++i) {
+    char field[256];
+    snprintf(field, sizeof field, "%.*s%s", (int)stem, name, fields[i]);
+    made.dtype = i ? QD_TYPE_BF16 : QD_TYPE_U32;
+    made.columns = i ? inputs / s->group : inputs / 4;
+    made.bytes = made.rows * made.columns * (i ? 2 : 4);
+    if (append(l, field, made, s))
+      return -1;
+  }
+  return 0;
+}
+
 static int add(lister *l, const char *prefix, const char *layer, const qd_gguf_name *n,
                const char *to_prefix, const char *to_layer) {
   char name[256];
@@ -354,33 +396,21 @@ static int add(lister *l, const char *prefix, const char *layer, const qd_gguf_n
       return fail(l->error, l->size, "%s: its parts differ", name);
     if (!(last->stored = malloc(sizeof *last->stored)))
       return fail(l->error, l->size, "out of memory");
-    *last->stored = (qd_stored){{last->offset, offset}, {last->bytes, stored}, t->type, 0, 0, 0};
+    *last->stored = (qd_stored){{last->offset, offset}, {last->bytes, stored}, t->type, 0, 0, 0, 0};
     last->rows += rows;
     last->bytes += bytes;
     return 0;
   }
-  if (out->count == l->capacity) {
-    uint32_t capacity = l->capacity ? 2 * l->capacity : 1024;
-    qd_tensor *grown = realloc(out->tensors, capacity * sizeof *grown);
-    if (!grown)
-      return fail(l->error, l->size, "out of memory");
-    out->tensors = grown;
-    l->capacity = capacity;
-  }
-  qd_tensor made = {.name = strdup(name), .shard = s->file, .offset = offset, .bytes = bytes,
+  qd_tensor made = {.shard = s->file, .offset = offset, .bytes = bytes,
                     .rows = rows, .rank = rank, .dtype = dtype,
                     .columns = t->dims > 2 ? t->shape[t->dims - 2] : rank > 1 ? row_values : 0};
   uint8_t change = (uint8_t)(n->change & ~(QD_GGUF_ONE_ROW | QD_GGUF_LAST_AXIS));
-  if (made.name && (change || t->type == QG_TYPE_F32)) {
-    if ((made.stored = malloc(sizeof *made.stored)))
-      *made.stored = (qd_stored){{offset, 0}, {stored, 0}, t->type, l->groups, l->heads, change};
-    else
-      free(made.name), made.name = NULL;
-  }
-  if (!made.name)
-    return fail(l->error, l->size, "out of memory");
-  out->tensors[out->count++] = made;
-  return 0;
+  qd_stored how = {{offset, 0}, {stored, 0}, t->type, l->groups, l->heads, change, n->group};
+  if (n->group && dtype >= QD_TYPE_GGML && rank == 2 && row_values % n->group == 0 &&
+      qd_ggml_unpacks(t->type))
+    return append_affine(l, name, made, &how);
+  how.group = 0;
+  return append(l, name, made, change || t->type == QG_TYPE_F32 ? &how : NULL);
 }
 
 static int list_names(lister *l, const qd_gguf_family *f, uint32_t layers, uint32_t drafts) {
