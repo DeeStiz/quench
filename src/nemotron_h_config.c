@@ -3,6 +3,7 @@
 #include "nemotron_h.h"
 
 #include "checkpoint.h"
+#include "gguf_model.h"
 
 #include <jansson.h>
 #include <math.h>
@@ -110,7 +111,7 @@ int nh_config_load(const char *directory, nh_config *c, char *error,
   char path[4096];
   snprintf(path, sizeof path, "%s/config.json", directory);
   json_error_t je;
-  json_t *root = json_load_file(path, 0, &je);
+  json_t *root = qd_load_model_json(path, 0, &je);
   if (!json_is_object(root)) {
     json_decref(root);
     return fail(error, error_size, "cannot read %s: %s", path, je.text);

@@ -93,6 +93,8 @@ int qt_load_hf_bpe(qt_tokenizer *t, const char *path, char *error, size_t size);
 // vocab.json + merges.txt (Qwen2 tokenizer without tokenizer.json).
 int qt_load_vocab_merges(qt_tokenizer *t, const char *directory, char *error,
                          size_t size);
+// The tokenizer inside a GGUF model.
+int qt_load_gguf(qt_tokenizer *t, const char *directory, char *error, size_t size);
 size_t qt_digits(qt_text t, size_t i, int most);
 size_t qt_piece_end_cased(qt_text t, size_t i, int contractions, int digits);
 int qt_merge_hf(const qt_tokenizer *t, const uint8_t *p, size_t n, qt_ids *out);

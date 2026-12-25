@@ -34,7 +34,8 @@ Quench runs models where they are, so you don't need a second copy of one that a
 - **Names.** `Qwen3.5-4B-4bit` finds the model in any publisher's folder. `mlx-community/Qwen3.5-4B-4bit` finds only that publisher's. When there are several, the first in the order above is used, and a folder without a publisher comes before one with. `quench list` says when two folders have the same name, and `run` and `serve` say when they use another app's copy.
 - **Unfinished downloads.** A model in another app's folder counts only when all its weight files are there.
 - **Removing models.** If you delete a model in the other app, Quench loses it too.
-- **Ollama** keeps models as numbered blobs rather than as model folders, so Quench cannot use them. GGUF files do not work either.
+- **Ollama** keeps models as numbered blobs rather than as model folders, so Quench cannot use them.
+- **GGUF files** are read from a folder of their own, like any model, but almost none run yet. Quench has no kernels for their packed weights. Qwen3 files in BF16 work, and for packed Qwen3 and Qwen4 files `quench check` names the types that are missing.
 
 When a model is nowhere on the Mac, Quench prints the `hf download` command that puts it in its own folder. It never downloads anything itself.
 

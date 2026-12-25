@@ -4,6 +4,7 @@
 #include "cli.h"
 
 #include "bench.h"
+#include "gguf_model.h"
 #include "hardware.h"
 #include "int8_prefill.h"
 #include "model_dirs.h"
@@ -109,7 +110,7 @@ static json_t *load_config(const char *dir) {
   char path[PATH_MAX];
   if (snprintf(path, sizeof path, "%s/config.json", dir) >= (int)sizeof path)
     return NULL;
-  return json_load_file(path, 0, NULL);
+  return qd_load_model_json(path, 0, NULL);
 }
 
 static json_int_t config_int(const json_t *config, const char *key) {

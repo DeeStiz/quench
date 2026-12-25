@@ -1,5 +1,6 @@
 // Inkling-2-Loop configuration and visit-schedule loader. See inkling2_config.h.
 #include "inkling2_config.h"
+#include "gguf_model.h"
 
 #include <jansson.h>
 #include <stdarg.h>
@@ -22,7 +23,7 @@ int ink_config_load(ink_config *c, const char *directory, uint32_t chunk,
   char path[4096];
   snprintf(path, sizeof path, "%s/config.json", directory);
   json_error_t je;
-  json_t *root = json_load_file(path, 0, &je);
+  json_t *root = qd_load_model_json(path, 0, &je);
   json_t *tc = root ? json_object_get(root, "text_config") : NULL;
   if (!json_is_object(tc)) {
     json_decref(root);

@@ -19,6 +19,7 @@ enum {
 };
 
 struct qg_file {
+  char *path;
   uint32_t version;
   uint64_t alignment;
   uint64_t data_offset;
@@ -271,6 +272,7 @@ static int read_kv_value(FILE *f, qg_kv *kv, uint64_t *file_left, char *err,
     *file_left -= 12;
     if (!read_u32(f, &kv->array_type) || !read_u64(f, &kv->array_len))
       goto eof;
+    kv->array_offset = (uint64_t)ftello(f);
     uint64_t esz = 0;
     if (scalar_bytes(kv->array_type, &esz)) {
       uint64_t total = 0;
@@ -329,6 +331,7 @@ const char *qg_type_name(uint32_t type) {
   case QG_TYPE_TQ1_0: return "TQ1_0";
   case QG_TYPE_TQ2_0: return "TQ2_0";
   case QG_TYPE_MXFP4: return "MXFP4";
+  case QG_TYPE_Q2_0: return "Q2_0";
   default: return "UNKNOWN";
   }
 }
@@ -352,6 +355,7 @@ int qg_type_geometry(uint32_t type, uint64_t *block_elems, uint64_t *type_bytes)
   case QG_TYPE_Q8_0: b = 32; s = 34; break;
   case QG_TYPE_Q8_1: b = 32; s = 36; break;
   case QG_TYPE_MXFP4: b = 32; s = 17; break;
+  case QG_TYPE_Q2_0: b = 64; s = 18; break;
   case QG_TYPE_Q2_K: b = 256; s = 84; break;
   case QG_TYPE_Q3_K: b = 256; s = 110; break;
   case QG_TYPE_Q4_K: b = 256; s = 144; break;
@@ -441,6 +445,7 @@ void qg_close(qg_file *g) {
       free(g->tensors[i].name);
     free(g->tensors);
   }
+  free(g->path);
   free(g);
 }
 
@@ -466,6 +471,10 @@ qg_file *qg_open(const char *path, char *error, size_t error_size) {
     set_err(error, error_size, "out of memory");
     fclose(f);
     return NULL;
+  }
+  if (!(g->path = strdup(path))) {
+    set_err(error, error_size, "out of memory");
+    goto fail;
   }
   g->file_bytes = (uint64_t)st.st_size;
   g->alignment = QG_DEFAULT_ALIGN;
@@ -640,6 +649,27 @@ const qg_kv *qg_find_kv(const qg_file *g, const char *key) {
     if (!strcmp(g->kvs[i].key, key))
       return &g->kvs[i];
   return NULL;
+}
+int qg_each(const qg_file *g, const qg_kv *kv,
+            int (*item)(void *context, uint64_t index, const qg_kv *value), void *context) {
+  if (!kv || kv->type != QG_META_ARRAY)
+    return -1;
+  FILE *f = fopen(g->path, "rb");
+  if (!f)
+    return -1;
+  uint64_t left = g->file_bytes - kv->array_offset;
+  int status = fseeko(f, (off_t)kv->array_offset, SEEK_SET) ? -1 : 0;
+  for (uint64_t i = 0; !status && i < kv->array_len; ++i) {
+    qg_kv value = {.type = kv->array_type};
+    if (!read_kv_value(f, &value, &left, NULL, 0))
+      status = -1;
+    else
+      status = item(context, i, &value);
+    if (value.type == QG_META_STRING)
+      free(value.val.str);
+  }
+  fclose(f);
+  return status;
 }
 uint64_t qg_tensor_count(const qg_file *g) { return g->tensor_count; }
 const qg_tensor *qg_tensor_at(const qg_file *g, uint64_t i) {

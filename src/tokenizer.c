@@ -1,6 +1,7 @@
 // BPE tokenizer core (public API, tiktoken loader, Unicode classes & NFC).
 // HuggingFace tokenizer.json and Gemma 4 BPE live in tokenizer_hf.c.
 #include "tokenizer_internal.h"
+#include "gguf_model.h"
 #include "unicode_case.h"
 #include "unicode_tables.h"
 
@@ -176,7 +177,8 @@ uint32_t qt_quirks_in(const char *directory, qd_arch family) {
   const qd_model_family *f = qd_family(family);
   char path[4096];
   int n = snprintf(path, sizeof path, "%s/config.json", directory);
-  json_t *cfg = n > 0 && (size_t)n < sizeof path ? json_load_file(path, 0, NULL) : NULL;
+  json_t *cfg =
+      n > 0 && (size_t)n < sizeof path ? qd_load_model_json(path, 0, NULL) : NULL;
   uint32_t quirks = (f ? f->tokenizer_quirks : 0) | template_quirks(directory, (int)family, cfg);
   json_decref(cfg);
   return quirks;
@@ -231,6 +233,15 @@ static int load(qt_tokenizer *t, const char *directory, char *error,
     if (stat(path, &st) == 0 && stat(merges, &st) == 0) {
       set_format(t, QD_ARCH_UNKNOWN);
       return qt_load_vocab_merges(t, directory, error, size);
+    }
+    char file[NAME_MAX + 1];
+    if (qd_gguf_find(directory, file, error, size)) {
+      snprintf(path, sizeof path, "%s/config.json", directory);
+      json_t *cfg = qd_load_model_json(path, 0, NULL);
+      set_format(t, qd_chat_family_of_config(cfg));
+      t->quirks |= template_quirks(directory, t->format, cfg);
+      json_decref(cfg);
+      return qt_load_gguf(t, directory, error, size);
     }
     snprintf(path, sizeof path, "%s/tiktoken.model", directory);
   }

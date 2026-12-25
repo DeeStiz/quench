@@ -65,7 +65,7 @@ Then point any app for the OpenAI API at `http://127.0.0.1:8090/v1`, with the mo
 
 The memory column is Quench's own estimate, with room for a 65,536-token conversation. The speeds are from an M5 Max with 48 GB, with 4-bit weights, and each links to its test. In the tests of the middle three, which share a prompt, mlx-lm wrote 157, 56 and 74 tokens per second.
 
-Before you download another model, check `quench list`, because Quench runs the copy you have. Then put its full Hugging Face name after `hf download` and the part after the slash in the folder name, as in step 2. GGUF files do not work. Quench also runs Qwen3.8 27B, GLM-4.7-Flash, Nemotron 3.5, Inkling-2 Mini and Muse Glimmer 1.5, small Qwen3 and Llama 3 models, and Mistral 5 NemoChonk after [a conversion](docs/nemochonk.md#converted-checkpoint).
+Before you download another model, check `quench list`, because Quench runs the copy you have. Then put its full Hugging Face name after `hf download` and the part after the slash in the folder name, as in step 2. GGUF files do not work yet, [apart from a few](docs/commands.md#where-models-are-found). Quench also runs Qwen3.8 27B, GLM-4.7-Flash, Nemotron 3.5, Inkling-2 Mini and Muse Glimmer 1.5, small Qwen3 and Llama 3 models, and Mistral 5 NemoChonk after [a conversion](docs/nemochonk.md#converted-checkpoint).
 
 **Qwen4** reaches that speed with a draft model, a small one that proposes tokens for the large one to check. `run` and `serve` find it on their own. About 13 GB of the download stays on disk and is read as needed. The publisher asks you to accept terms on the model's page and to sign in with `hf auth login`. The model is an "abliterated" variant, meaning its refusals were removed.
 

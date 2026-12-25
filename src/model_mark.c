@@ -14,8 +14,8 @@
 
 static int model_file(const struct dirent *entry) {
   const char *name = entry->d_name, *end = strrchr(name, '.');
-  return name[0] != '.' && ((end && !strcmp(end, ".safetensors")) || !strcmp(name, "config.json") ||
-                            !strcmp(name, "tokenizer.json"));
+  return name[0] != '.' && ((end && (!strcmp(end, ".safetensors") || !strcmp(end, ".gguf"))) ||
+                            !strcmp(name, "config.json") || !strcmp(name, "tokenizer.json"));
 }
 
 // A digest of

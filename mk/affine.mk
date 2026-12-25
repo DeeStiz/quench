@@ -6,7 +6,7 @@ STAGE_AIR += build/affine_rows.air
 # One matrix on the CPU, for programs that do not link the engine.
 AFFINE_LOAD := $(OBJ)/src/affine_load.o $(OBJ)/src/weight_read.o $(OBJ)/src/affine_format.o $(OBJ)/src/decode_graph.o
 
-build/affine_format_test: $(OBJ)/tests/affine_format_test.o $(AFFINE_LOAD) $(OBJ)/src/checkpoint.o Makefile | build
+build/affine_format_test: $(OBJ)/tests/affine_format_test.o $(AFFINE_LOAD) $(CHECKPOINT) Makefile | build
 	$(CC) $(LDFLAGS) $(filter-out Makefile,$^) $(JSON_LIBS) -lm -o $@
 
 .PHONY: affine-format-test

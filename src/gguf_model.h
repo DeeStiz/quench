@@ -1,0 +1,89 @@
+// A GGUF model as the rest of Quench knows models: a folder with a config.json,
+// a tokenizer_config.json and tensors named as in the original safetensors.
+// This file knows the format but no model. Each family that can be read from
+// GGUF has a qd_gguf_family with its names and settings (src/gguf_<family>.c)
+// and a row in k_families (src/gguf_model.c). Needs jansson, no Metal.
+#ifndef QUENCH_GGUF_MODEL_H
+#define QUENCH_GGUF_MODEL_H
+
+#include "checkpoint.h"
+#include "gguf.h"
+
+#include <jansson.h>
+#include <limits.h>
+
+// How llama.cpp's converter changed a tensor.
+enum {
+  QD_GGUF_PLUS_ONE = 1,      // 1 was added to every value
+  QD_GGUF_MINUS_EXP = 2,     // x is stored as -exp(x)
+  // Value heads that share a key head are apart: all first ones, then all
+  // second ones. In every row's columns, or in all rows, or in the last half.
+  QD_GGUF_HEAD_ROWS = 4,
+  QD_GGUF_HEAD_LAST_ROWS = 8,
+  QD_GGUF_HEAD_COLUMNS = 16,
+  QD_GGUF_LEFT = 32, QD_GGUF_RIGHT = 64, // half of each row
+  // The shape only: a matrix of one row is stored as a vector, and a last axis
+  // of 1 (a convolution's) is left out.
+  QD_GGUF_ONE_ROW = 128, QD_GGUF_LAST_AXIS = 256,
+};
+
+// A stored tensor, or rows of one, and the tensor it is. Two entries in a row
+// with the same `to` are the first and the last rows of one tensor.
+typedef struct {
+  const char *from, *to;
+  uint16_t change;
+  uint32_t first, rows; // rows 0 takes all of them
+} qd_gguf_name;
+
+// A metadata key without the architecture in front, and its name in config.json.
+typedef struct {
+  const char *from, *to;
+} qd_gguf_setting;
+
+typedef struct {
+  const char *architecture; // general.architecture
+  const qd_gguf_name *names; // each list ends with an empty entry
+  const qd_gguf_name *layer_names; // blk.N.from is <layers>N.to
+  const char *layers;
+  // The layers after the model's own draft tokens. blk.N.from is <draft_layers>0.to
+  // for layer_names, and plain `to` for draft_names. NULL without any.
+  const char *draft_layers;
+  const qd_gguf_name *draft_names;
+  json_t *(*config)(const qg_file *g); // as in config.json; NULL when out of memory
+} qd_gguf_family;
+
+extern const qd_gguf_family qd_gguf_qwen3, qd_gguf_qwen4;
+
+// The model's GGUF file in a folder, by name; of a split model, the first.
+// 0 when there is none. 1 with error set when Quench can't tell which it is.
+int qd_gguf_find(const char *directory, char file[NAME_MAX + 1], char *error, size_t size);
+// Opens it. NULL with the reason, also when a part of a split model is missing.
+qg_file *qd_gguf_open(const char *directory, char *error, size_t size);
+// Whether the folder holds a whole GGUF model of a family above.
+int qd_gguf_known(const char *directory);
+
+typedef struct {
+  char **files;
+  uint32_t file_count, count;
+  qd_tensor *tensors; // without components
+  uint64_t file_bytes;
+} qd_gguf_listing;
+
+// Every tensor under its safetensors name. The caller frees what it finds in l,
+// also after a failure.
+int qd_gguf_list(const char *directory, qd_gguf_listing *l, char *error, size_t size);
+
+// json_load_file for a file in a model's folder. Without that file, config.json
+// and tokenizer_config.json come from the folder's GGUF model, if it has one.
+json_t *qd_load_model_json(const char *path, size_t flags, json_error_t *error);
+
+// ---- For the families ----
+
+// Copies the settings that the file has. 0, or -1 when out of memory.
+int qd_gguf_settings(json_t *config, const qg_file *g, const qd_gguf_setting *list);
+// The value of a key with the architecture in front, or NULL.
+const qg_kv *qd_gguf_value(const qg_file *g, const char *key);
+json_t *qd_gguf_json(const qg_file *g, const qg_kv *kv); // new reference; NULL without kv
+const qg_tensor *qd_gguf_tensor(const qg_file *g, const char *name);
+
+#endif

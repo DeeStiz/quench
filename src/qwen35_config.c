@@ -1,6 +1,7 @@
 // Qwen3.5 config.json, ACE and Sabi loop sidecars, and checkpoint manifest
 // check. CPU only: no Metal, no tensor payloads (see qwen35.h).
 #include "affine_format.h"
+#include "gguf_model.h"
 #include "qwen35.h"
 
 #include <errno.h>
@@ -82,7 +83,7 @@ int q35_config_load(const char *directory, q35_config *c, char *error,
   char path[4096];
   snprintf(path, sizeof path, "%s/config.json", directory);
   json_error_t je;
-  json_t *root = json_load_file(path, 0, &je);
+  json_t *root = qd_load_model_json(path, 0, &je);
   if (!json_is_object(root)) {
     json_decref(root);
     return fail(error, error_size, "cannot read %s: %s", path, je.text);
@@ -292,7 +293,7 @@ int q35_loop_load(const char *directory, uint32_t depth, q35_loop *l,
   char path[4096];
   struct stat info;
   snprintf(path, sizeof path, "%s/config.json", directory);
-  json_t *config = json_load_file(path, 0, NULL);
+  json_t *config = qd_load_model_json(path, 0, NULL);
   int required = json_object_get(config, "quench_loopres") != NULL;
   json_decref(config);
   snprintf(path, sizeof path, "%s/loopres_adapter", directory);
@@ -694,7 +695,7 @@ int q35_manifest_check(const char *directory, const q35_config *c,
   const char *P = m->prefix;
   // q35_config_load has checked the file; this is for its per-module widths.
   snprintf(path, sizeof path, "%s/config.json", directory);
-  json_t *root = json_load_file(path, 0, NULL);
+  json_t *root = qd_load_model_json(path, 0, NULL);
   checker k = {m, quantization_of(root), error, error_size};
   uint32_t H = c->hidden, V = c->vocab, I = c->inter, cd = q35_conv_dim(c);
   uint32_t vd = q35_value_dim(c), q = c->n_heads * c->head_dim;

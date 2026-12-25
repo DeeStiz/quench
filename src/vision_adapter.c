@@ -1,6 +1,7 @@
 // Resolve a connector once per catalog entry, without loading its weights.
 // A text-only export may retain a full vision_config.
 #include "vision_input.h"
+#include "gguf_model.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -181,7 +182,7 @@ qv_connector qv_probe(qd_arch arch, const char *directory) {
     if (snprintf(path, sizeof path, "%s/config.json", directory) >=
         (int)sizeof path)
       break;
-    json_t *j = json_load_file(path, 0, NULL);
+    json_t *j = qd_load_model_json(path, 0, NULL);
     int match = j && ops->config(j, &c);
     c.dust = arch == QD_ARCH_QWEN35 && qd_is_dust(j, directory);
     json_decref(j);

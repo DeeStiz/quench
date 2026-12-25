@@ -30,6 +30,17 @@ Another architecture needs its own engine. Registration is one row per layer, an
 A checkpoint that reuses a family's tokenizer and chat format but runs on its own engine (Fish Audio's `fish_omni` uses Qwen3.5's) goes in `k_chat_aliases` instead of the family table.
 9. **Docs tables.** Add a `[<name>]` entry to [`docs/data/families.toml`](data/families.toml), then run `python3.15 tools/docs_tables.py` to put the family in the tables of the README, AGENTS.md and [the runtime guide](runtime.md#chat--llm-adapters). By hand, add its checkpoints and its provider row to the runtime guide. `make docs-tables-test` fails until this is done.
 
+## A family from GGUF
+
+A folder with a GGUF model and no safetensors works like any other model folder once its architecture has a `qd_gguf_family`. The engine, planner, chat format, server and commands don't know the difference.
+
+1. **Table.** Write `src/gguf_<family>.c` with the GGUF name of each tensor and the name it has in the original safetensors, and a function that makes the `config.json` from the settings. [`src/gguf_qwen3.c`](../src/gguf_qwen3.c) is a plain one. Add it to `k_families` in [`src/gguf_model.c`](../src/gguf_model.c), to `GGUF_SOURCES` in the Makefile and to `mk/portable-files`.
+2. **Changes.** llama.cpp's converter doesn't only rename. Read its class for the model, and give each tensor that it alters a `QD_GGUF_*` flag: a norm stored with 1 added, reordered heads, projections joined into one. A tensor without a name in the table is an error, so nothing is left out in silence, but a missing flag gives a model that loads and answers wrongly. Llama is not in the table for that reason: the converter reorders its query and key rows, and no flag undoes that yet. Compare some tensors with the original safetensors, bit for bit where the types allow it.
+3. **Tokenizer.** `tokenizer.ggml.pre` names the split rules. Add it to `k_pre` in `src/tokenizer_hf.c` when it isn't there. The tokens and merges come from the file, and so does the chat template. `template_quirks` in `src/tokenizer.c` reads only `chat_template.jinja`, so teach it the template in the file for a family that needs it.
+4. **Weights.** F32 tensors become BF16 when they are read. BF16 ones are used in place. A packed type needs kernels, and until then `qd_checkpoint_runnable` refuses the model and names the type.
+
+Add the family to `tests/gguf_model_test.c` when it uses a new flag.
+
 ## What fails, and how
 
 - An unrecognised `config.json` fails at open with the `model_type`, the declared `architectures` and the supported families. `build/quench check` also names the closest supported family and whether the weights would fit.

@@ -39,7 +39,8 @@ typedef enum {
   QG_TYPE_BF16 = 30,
   QG_TYPE_TQ1_0 = 34,
   QG_TYPE_TQ2_0 = 35,
-  QG_TYPE_MXFP4 = 39
+  QG_TYPE_MXFP4 = 39,
+  QG_TYPE_Q2_0 = 42
 } qg_type;
 
 typedef enum {
@@ -63,6 +64,7 @@ typedef struct {
   uint32_t type;
   uint32_t array_type;
   uint64_t array_len;
+  uint64_t array_offset; // of an array's first element in the file (qg_each)
   union {
     uint64_t u64;
     int64_t i64;
@@ -100,6 +102,11 @@ const char *qg_name(const qg_file *g);
 uint64_t qg_kv_count(const qg_file *g);
 const qg_kv *qg_kv_at(const qg_file *g, uint64_t index);
 const qg_kv *qg_find_kv(const qg_file *g, const char *key);
+// Reads an array's elements from the file, in order, each as a value without a
+// key that lasts for the call. Stops at the first item() that isn't 0 and
+// returns it; -1 when kv is no array or can't be read.
+int qg_each(const qg_file *g, const qg_kv *kv,
+            int (*item)(void *context, uint64_t index, const qg_kv *value), void *context);
 
 uint64_t qg_tensor_count(const qg_file *g);
 const qg_tensor *qg_tensor_at(const qg_file *g, uint64_t index);

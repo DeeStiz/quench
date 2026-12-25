@@ -14,6 +14,7 @@
 #include "chat.h"
 #include "cli.h"
 #include "engine.h"
+#include "gguf_model.h"
 #include "hardware.h"
 #include "model_family.h"
 #include "model_plan.h"
@@ -280,7 +281,7 @@ static void model_format(const char *dir, char *out, size_t size) {
   out[0] = 0;
   if (snprintf(path, sizeof path, "%s/config.json", dir) >= (int)sizeof path)
     return;
-  json_t *config = json_load_file(path, 0, NULL), *text = json_object_get(config, "text_config");
+  json_t *config = qd_load_model_json(path, 0, NULL), *text = json_object_get(config, "text_config");
   json_t *quant = json_object_get(config, "quantization");
   if (!json_is_object(quant))
     quant = json_object_get(config, "quantization_config");

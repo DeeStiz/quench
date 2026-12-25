@@ -12,7 +12,7 @@ STAGE_AIR += build/qwen35_ops.air build/qwen35_step.air build/qwen35_prefill.air
 # (CPU only: no Metal, no tensor payloads). QWEN35_MODEL defaults to the
 # pinned ACE-Music LM.
 QWEN35_MODEL ?= $(HOME)/models/ACE-Music-V1-Flash/lm
-build/qwen35_manifest_cli: $(OBJ)/tests/qwen35_manifest_cli.o $(OBJ)/src/qwen35_config.o $(OBJ)/src/affine_format.o
+build/qwen35_manifest_cli: $(OBJ)/tests/qwen35_manifest_cli.o $(OBJ)/src/qwen35_config.o $(OBJ)/src/affine_format.o $(OBJ)/src/decode_graph.o $(GGUF)
 	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -o $@
 
 .PHONY: qwen35-manifest

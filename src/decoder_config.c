@@ -1,5 +1,6 @@
 // Configuration of the shared decoder. See decoder_config.h.
 #include "decoder_config.h"
+#include "gguf_model.h"
 
 #include <jansson.h>
 #include <math.h>
@@ -235,7 +236,7 @@ int qd_decoder_config_load(const char *directory, qd_decoder_config *c, char *er
   if (n < 0 || (size_t)n >= sizeof path)
     return fail(error, size, "the model's path is too long");
   json_error_t why;
-  json_t *root = json_load_file(path, 0, &why);
+  json_t *root = qd_load_model_json(path, 0, &why);
   int status = json_is_object(root)
                    ? parse(root, c, error, size)
                     : fail(error, size, "cannot read %s: %s", path,

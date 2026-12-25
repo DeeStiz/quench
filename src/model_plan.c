@@ -73,6 +73,7 @@ typedef struct {
   const char *name, *shard;
   uint64_t offset, bytes;
   uint8_t quantized;
+  uint8_t copied; // whatever the rule says
 } bind_item;
 
 static int by_file(const void *a, const void *b) {
@@ -156,7 +157,8 @@ static int bind_spans(const bind_item *t, uint32_t n, qd_map_rule rule, void *co
   for (uint32_t i = 0, file = 0; i < n; ++i) {
     file += i && strcmp(t[i].shard, t[i - 1].shard);
     r[i] = (qd_bind_record){t[i].offset, t[i].bytes, file,
-                            (uint8_t)!!rule(t[i].name, t[i].offset, t[i].quantized, context)};
+                            (uint8_t)(!t[i].copied && rule(t[i].name, t[i].offset,
+                                                           t[i].quantized, context))};
     if (!r[i].zero_copy) {
       uint64_t copy = qd_pg(t[i].bytes);
       out->copies += copy;
@@ -201,7 +203,8 @@ static int plan_checkpoint(const qd_checkpoint *c, uint32_t component, int typed
   for (uint32_t i = 0; i < total; ++i) {
     const qd_tensor *x = qd_checkpoint_tensor(c, i);
     if (x->component == component && x->bytes && (!keep || keep(x->name)))
-      t[n++] = (bind_item){x->name, qd_checkpoint_shard(c, x->shard), x->offset, x->bytes, 0};
+      t[n++] = (bind_item){x->name, qd_checkpoint_shard(c, x->shard), x->offset, x->bytes, 0,
+                             x->stored != NULL};
   }
   qsort(t, n, sizeof *t, by_file);
   int status = mark_quantized(t, n);
@@ -228,7 +231,7 @@ int qd_plan_bind_file(qd_plan_tensor *tensors, uint32_t count, qd_map_rule rule,
   if (!t)
     return -1;
   for (uint32_t i = 0; i < count; ++i)
-    t[i] = (bind_item){tensors[i].name, "", tensors[i].offset, tensors[i].bytes, 0};
+    t[i] = (bind_item){tensors[i].name, "", tensors[i].offset, tensors[i].bytes, 0, 0};
   qsort(t, count, sizeof *t, by_file);
   int status = bind_spans(t, count, rule, context, QD_BIND_WHOLE_GROUP, out);
   free(t);
@@ -357,6 +360,11 @@ qd_plan_context *qd_plan_open(const char *directory, char *error, size_t size) {
     qd_plan_close(c);
     return NULL;
   }
+  if (qd_checkpoint_runnable(c->checkpoint, first, sizeof first)) {
+    fail(error, size, "%s: %s", directory, first);
+    qd_plan_close(c);
+    return NULL;
+  }
   // The adapter's own checks. Only the planner's synthetic tests, whose tiny
   // checkpoints no engine would load, turn them off.
   const char *skip = getenv("QUENCH_PLAN_SKIP_ADAPTER_CHECK");
@@ -386,7 +394,7 @@ qd_arch qd_plan_arch(const qd_plan_context *c) { return c->arch; }
 // The checkpoint size the server's capacity rule uses: every *.safetensors
 // in DIR, symlinks followed; 0 when one is empty or unreadable (the server
 // then keeps 65,536).
-static uint64_t safetensors_bytes(const char *dir) {
+static uint64_t weight_bytes(const char *dir, const char *suffix) {
   DIR *d = opendir(dir);
   if (!d)
     return 0;
@@ -394,8 +402,7 @@ static uint64_t safetensors_bytes(const char *dir) {
   struct dirent *e;
   char path[4096];
   while ((e = readdir(d))) {
-    size_t n = strlen(e->d_name);
-    if (n < 12 || strcmp(e->d_name + n - 12, ".safetensors"))
+    if (!ends_with(e->d_name, suffix))
       continue;
     struct stat st;
     snprintf(path, sizeof path, "%s/%s", dir, e->d_name);
@@ -421,9 +428,11 @@ uint32_t qd_plan_default_capacity(qd_arch arch, const char *directory,
   if (!gpu.tuned)
     return pol->default_capacity;
   int dflash = dflash_dir && *dflash_dir;
-  uint64_t weights = safetensors_bytes(directory), draft = 0;
+  uint64_t weights = weight_bytes(directory, ".safetensors"), draft = 0;
+  if (!weights)
+    weights = weight_bytes(directory, ".gguf");
   if (dflash)
-    draft = safetensors_bytes(dflash_dir);
+    draft = weight_bytes(dflash_dir, ".safetensors");
   if (!weights || (dflash && (!draft || draft > UINT64_MAX - weights)))
     return pol->default_capacity;
   return tune_context(hw->memory, hw->working_set, weights + draft, (tune_options){0});

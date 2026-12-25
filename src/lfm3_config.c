@@ -1,5 +1,6 @@
 // LFM3 configuration and tensor check. See lfm3_config.h.
 #include "lfm3_config.h"
+#include "gguf_model.h"
 
 #include <jansson.h>
 #include <math.h>
@@ -121,7 +122,7 @@ int lfm3_config_load(const char *directory, lfm3_config *c, char *error, size_t 
   char path[4096];
   snprintf(path, sizeof path, "%s/config.json", directory);
   json_error_t je;
-  json_t *root = json_load_file(path, 0, &je);
+  json_t *root = qd_load_model_json(path, 0, &je);
   if (!json_is_object(root)) {
     json_decref(root);
     return fail(error, size, "cannot read %s: %s", path, root ? "not an object" : je.text);

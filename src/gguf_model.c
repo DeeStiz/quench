@@ -1,0 +1,458 @@
+// See gguf_model.h.
+#include "gguf_model.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <stdarg.h>
+#include <stdckdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static const qd_gguf_family *const k_families[] = {&qd_gguf_qwen3, &qd_gguf_qwen4};
+
+static int fail(char *error, size_t size, const char *format, ...) {
+  if (size) {
+    va_list args;
+    va_start(args, format);
+    vsnprintf(error, size, format, args);
+    va_end(args);
+  }
+  return -1;
+}
+
+static const qd_gguf_family *family_of(const qg_file *g) {
+  const char *name = qg_architecture(g);
+  for (size_t i = 0; name && i < sizeof k_families / sizeof *k_families; ++i)
+    if (!strcmp(name, k_families[i]->architecture))
+      return k_families[i];
+  return NULL;
+}
+
+// ---- Files ------------------------------------------------------------------
+
+// The part number of NAME-00001-of-00002.gguf and how many there are, or 0.
+static unsigned part_of(const char *file, unsigned *parts) {
+  size_t n = strlen(file), tail = sizeof "-00001-of-00002.gguf" - 1;
+  unsigned part = 0;
+  int end = 0;
+  if (n < tail || sscanf(file + n - tail, "-%5u-of-%5u.gguf%n", &part, parts, &end) != 2 ||
+      end != (int)tail || !part || part > *parts)
+    return 0;
+  return part;
+}
+
+static void part_name(char out[NAME_MAX + 1], const char *first, unsigned part, unsigned parts) {
+  size_t stem = strlen(first) - (sizeof "-00001-of-00002.gguf" - 1);
+  memcpy(out, first, stem);
+  snprintf(out + stem, NAME_MAX + 1 - stem, "-%05u-of-%05u.gguf", part, parts);
+}
+
+// Image projectors, imatrix files and drafts are often in the same folder.
+static int is_model(const char *directory, const char *file) {
+  char path[PATH_MAX], ignored[1];
+  snprintf(path, sizeof path, "%s/%s", directory, file);
+  qg_file *g = qg_open(path, ignored, 0);
+  if (!g)
+    return 1; // worth an error message
+  const qg_kv *type = qg_find_kv(g, "general.type");
+  const char *architecture = qg_architecture(g);
+  int model = (!type || type->type != QG_META_STRING || !strcmp(type->val.str, "model")) &&
+              !(architecture && !strcmp(architecture, "dflash"));
+  qg_close(g);
+  return model;
+}
+
+int qd_gguf_find(const char *directory, char file[NAME_MAX + 1], char *error, size_t size) {
+  DIR *d = opendir(directory);
+  char other[NAME_MAX + 1] = "";
+  int found = 0;
+  if (size)
+    error[0] = 0;
+  for (struct dirent *e; d && (e = readdir(d));) {
+    size_t n = strlen(e->d_name);
+    unsigned parts, part = part_of(e->d_name, &parts);
+    if (e->d_name[0] == '.' || n < 6 || strcmp(e->d_name + n - 5, ".gguf") || part > 1)
+      continue;
+    // Headers are long, so look into them only when there is a choice.
+    if (found == 1 && !is_model(directory, file))
+      found = 0;
+    else if (found && !is_model(directory, e->d_name))
+      continue;
+    snprintf(found ? other : file, NAME_MAX + 1, "%s", e->d_name);
+    ++found;
+  }
+  if (d)
+    closedir(d);
+  if (found > 1)
+    fail(error, size, "%s has more than one GGUF model (%s and %s); keep each in its own folder",
+         directory, strcmp(file, other) < 0 ? file : other, strcmp(file, other) < 0 ? other : file);
+  return found > 0;
+}
+
+qg_file *qd_gguf_open(const char *directory, char *error, size_t size) {
+  char file[NAME_MAX + 1], path[PATH_MAX];
+  if (!qd_gguf_find(directory, file, error, size)) {
+    fail(error, size, "%s: no GGUF model", directory);
+    return NULL;
+  }
+  if (size && error[0])
+    return NULL;
+  unsigned parts;
+  if (part_of(file, &parts))
+    for (unsigned i = 2; i <= parts; ++i) {
+      char name[NAME_MAX + 1];
+      part_name(name, file, i, parts);
+      snprintf(path, sizeof path, "%s/%s", directory, name);
+      if (access(path, R_OK)) {
+        fail(error, size, "%s: %s", path, strerror(errno));
+        return NULL;
+      }
+    }
+  snprintf(path, sizeof path, "%s/%s", directory, file);
+  return qg_open(path, error, size);
+}
+
+int qd_gguf_known(const char *directory) {
+  char error[256], file[NAME_MAX + 1];
+  if (!qd_gguf_find(directory, file, error, sizeof error))
+    return 0;
+  qg_file *g = qd_gguf_open(directory, error, sizeof error);
+  int known = g && family_of(g);
+  qg_close(g);
+  return known;
+}
+
+// ---- Settings ---------------------------------------------------------------
+
+static int add_element(void *list, uint64_t index, const qg_kv *value) {
+  (void)index;
+  return json_array_append_new(list, qd_gguf_json(NULL, value));
+}
+
+json_t *qd_gguf_json(const qg_file *g, const qg_kv *kv) {
+  if (!kv)
+    return NULL;
+  switch (kv->type) {
+  case QG_META_BOOL:
+    return json_boolean(kv->val.u64);
+  case QG_META_UINT8:
+  case QG_META_UINT16:
+  case QG_META_UINT32:
+  case QG_META_UINT64:
+    return kv->val.u64 <= INT64_MAX ? json_integer((json_int_t)kv->val.u64) : NULL;
+  case QG_META_INT8:
+  case QG_META_INT16:
+  case QG_META_INT32:
+  case QG_META_INT64:
+    return json_integer(kv->val.i64);
+  case QG_META_FLOAT32: {
+    // The shortest decimal of an FP32 value is the one that was meant: 1e-06,
+    // not 9.999999974752427e-07.
+    char text[32];
+    for (int digits = 6; digits <= 9; ++digits) {
+      snprintf(text, sizeof text, "%.*g", digits, kv->val.f64);
+      if (strtof(text, NULL) == (float)kv->val.f64)
+        break;
+    }
+    return json_real(strtod(text, NULL));
+  }
+  case QG_META_FLOAT64:
+    return json_real(kv->val.f64);
+  case QG_META_STRING:
+    return json_string(kv->val.str);
+  case QG_META_ARRAY: {
+    json_t *list = json_array();
+    if (g && list && !qg_each(g, kv, add_element, list))
+      return list;
+    json_decref(list);
+    return NULL;
+  }
+  default:
+    return NULL;
+  }
+}
+
+const qg_kv *qd_gguf_value(const qg_file *g, const char *key) {
+  char full[256];
+  snprintf(full, sizeof full, "%s.%s", qg_architecture(g), key);
+  return qg_find_kv(g, full);
+}
+
+const qg_tensor *qd_gguf_tensor(const qg_file *g, const char *name) {
+  for (uint64_t i = 0; i < qg_tensor_count(g); ++i)
+    if (!strcmp(qg_tensor_at(g, i)->name, name))
+      return qg_tensor_at(g, i);
+  return NULL;
+}
+
+int qd_gguf_settings(json_t *config, const qg_file *g, const qd_gguf_setting *list) {
+  for (; list->from; ++list) {
+    const qg_kv *kv = qd_gguf_value(g, list->from);
+    if (kv && json_object_set_new(config, list->to, qd_gguf_json(g, kv)))
+      return -1;
+  }
+  return 0;
+}
+
+static json_t *config_json(const qg_file *g) {
+  json_t *config = family_of(g)->config(g), *text = json_object_get(config, "text_config");
+  const qg_tensor *embedding = qd_gguf_tensor(g, "token_embd.weight");
+  const qg_kv *eos = qg_find_kv(g, "tokenizer.ggml.eos_token_id");
+  if (!config ||
+      (embedding && json_object_set_new(text ? text : config, "vocab_size",
+                                        json_integer((json_int_t)embedding->shape[1]))) ||
+      (eos && json_object_set_new(config, "eos_token_id", qd_gguf_json(g, eos)))) {
+    json_decref(config);
+    return NULL;
+  }
+  return config;
+}
+
+typedef struct {
+  uint64_t id;
+  json_t *text;
+} token_text;
+
+static int take_token(void *context, uint64_t i, const qg_kv *value) {
+  token_text *t = context;
+  if (i != t->id)
+    return 0;
+  t->text = qd_gguf_json(NULL, value);
+  return 1;
+}
+
+static json_t *tokenizer_config_json(const qg_file *g) {
+  static const char *const names[][2] = {{"tokenizer.ggml.bos_token_id", "bos_token"},
+                                         {"tokenizer.ggml.eos_token_id", "eos_token"},
+                                         {"tokenizer.ggml.padding_token_id", "pad_token"}};
+  json_t *config = json_object();
+  const qg_kv *tokens = qg_find_kv(g, "tokenizer.ggml.tokens");
+  const qg_kv *template = qg_find_kv(g, "tokenizer.chat_template");
+  int bad = !config;
+  for (size_t i = 0; i < sizeof names / sizeof *names; ++i) {
+    json_t *id = qd_gguf_json(g, qg_find_kv(g, names[i][0]));
+    token_text t = {(uint64_t)json_integer_value(id), NULL};
+    if (json_is_integer(id) && qg_each(g, tokens, take_token, &t) > 0)
+      bad |= json_object_set_new(config, names[i][1], t.text);
+    json_decref(id);
+  }
+  if (template)
+    bad |= json_object_set_new(config, "chat_template", qd_gguf_json(g, template));
+  if (!bad)
+    return config;
+  json_decref(config);
+  return NULL;
+}
+
+json_t *qd_load_model_json(const char *path, size_t flags, json_error_t *error) {
+  const char *slash = strrchr(path, '/'), *name = slash ? slash + 1 : path;
+  json_t *(*make)(const qg_file *) = !strcmp(name, "config.json")             ? config_json
+                                     : !strcmp(name, "tokenizer_config.json") ? tokenizer_config_json
+                                                                              : NULL;
+  struct stat st;
+  char directory[PATH_MAX], file[NAME_MAX + 1], why[JSON_ERROR_TEXT_LENGTH];
+  snprintf(directory, sizeof directory, "%.*s", slash ? (int)(slash - path) : 1, slash ? path : ".");
+  if (!make || !stat(path, &st) || errno != ENOENT ||
+      !qd_gguf_find(directory, file, why, sizeof why))
+    return json_load_file(path, flags, error);
+  json_t *made = NULL;
+  qg_file *g = qd_gguf_open(directory, why, sizeof why);
+  if (g && !family_of(g))
+    fail(why, sizeof why, "Quench can't run the GGUF architecture '%s'",
+         qg_architecture(g) ? qg_architecture(g) : "");
+  else if (g && !(made = make(g)))
+    fail(why, sizeof why, "cannot read the settings of %s", file);
+  qg_close(g);
+  if (!made && error) {
+    *error = (json_error_t){.line = -1, .column = -1};
+    snprintf(error->text, sizeof error->text, "%s", why);
+  }
+  return made;
+}
+
+// ---- Tensors ----------------------------------------------------------------
+
+typedef struct {
+  const qg_tensor *tensor;
+  uint64_t data;  // where the file's payload starts
+  uint64_t taken; // values that some name has used
+  uint32_t file;
+} source;
+
+typedef struct {
+  qd_gguf_listing *out;
+  source *sources;
+  uint32_t source_count, capacity;
+  uint16_t groups, heads;
+  char *error;
+  size_t size;
+} lister;
+
+static int by_name(const void *a, const void *b) {
+  return strcmp(((const source *)a)->tensor->name, ((const source *)b)->tensor->name);
+}
+
+static uint8_t dtype_of(uint32_t type) {
+  // The kernels read BF16. The converter only widened these.
+  return (uint8_t)(type == QG_TYPE_BF16 || type == QG_TYPE_F32 ? QD_TYPE_BF16
+                   : type == QG_TYPE_F16                       ? QD_TYPE_F16
+                                                               : QD_TYPE_GGML + type);
+}
+
+static int add(lister *l, const char *prefix, const char *layer, const qd_gguf_name *n,
+               const char *to_prefix, const char *to_layer) {
+  char name[256];
+  snprintf(name, sizeof name, "%s%s%s", prefix, layer, n->from);
+  const qg_tensor key = {.name = name};
+  const source wanted = {.tensor = &key};
+  source *s = bsearch(&wanted, l->sources, l->source_count, sizeof *s, by_name);
+  if (!s)
+    return 0;
+  const qg_tensor *t = s->tensor;
+  int one_row = (n->change & QD_GGUF_ONE_ROW) != 0, last_axis = (n->change & QD_GGUF_LAST_AXIS) != 0;
+  int half = (n->change & (QD_GGUF_LEFT | QD_GGUF_RIGHT)) != 0;
+  uint64_t all = one_row ? 1 : t->shape[t->dims - 1], rows = n->rows ? n->rows : all;
+  uint64_t row_values = t->elements / all, row_bytes = t->bytes / all, unit = 0;
+  uint32_t rank = t->dims + (uint32_t)(one_row || last_axis);
+  if (n->first + rows > all || (half && (rank != 2 || row_values % 2)) ||
+      qg_type_geometry(t->type, &unit, NULL) || row_values / (half ? 2 : 1) % unit)
+    return fail(l->error, l->size, "%s: unexpected shape", name);
+  if (half)
+    row_values /= 2;
+  s->taken += rows * row_values;
+
+  uint8_t dtype = dtype_of(t->type);
+  uint64_t bytes = dtype == QD_TYPE_BF16 ? 2 * rows * row_values : rows * row_bytes / (half ? 2 : 1);
+  snprintf(name, sizeof name, "%s%s%s", to_prefix, to_layer, n->to);
+  qd_gguf_listing *out = l->out;
+  const uint64_t offset = s->data + t->offset + n->first * row_bytes, stored = rows * row_bytes;
+
+  qd_tensor *last = out->count ? &out->tensors[out->count - 1] : NULL;
+  if (last && !strcmp(last->name, name)) {
+    // The rows that follow. Both parts are whole tensors of one type and file.
+    if (last->dtype != dtype || last->columns != (rank > 1 ? row_values : 0) ||
+        last->shard != s->file || last->stored || n->change || t->type == QG_TYPE_F32)
+      return fail(l->error, l->size, "%s: its parts differ", name);
+    if (!(last->stored = malloc(sizeof *last->stored)))
+      return fail(l->error, l->size, "out of memory");
+    *last->stored = (qd_stored){{last->offset, offset}, {last->bytes, stored}, t->type, 0, 0, 0};
+    last->rows += rows;
+    last->bytes += bytes;
+    return 0;
+  }
+  if (out->count == l->capacity) {
+    uint32_t capacity = l->capacity ? 2 * l->capacity : 1024;
+    qd_tensor *grown = realloc(out->tensors, capacity * sizeof *grown);
+    if (!grown)
+      return fail(l->error, l->size, "out of memory");
+    out->tensors = grown;
+    l->capacity = capacity;
+  }
+  qd_tensor made = {.name = strdup(name), .shard = s->file, .offset = offset, .bytes = bytes,
+                    .rows = rows, .rank = rank, .dtype = dtype,
+                    .columns = t->dims > 2 ? t->shape[t->dims - 2] : rank > 1 ? row_values : 0};
+  uint8_t change = (uint8_t)(n->change & ~(QD_GGUF_ONE_ROW | QD_GGUF_LAST_AXIS));
+  if (made.name && (change || t->type == QG_TYPE_F32)) {
+    if ((made.stored = malloc(sizeof *made.stored)))
+      *made.stored = (qd_stored){{offset, 0}, {stored, 0}, t->type, l->groups, l->heads, change};
+    else
+      free(made.name), made.name = NULL;
+  }
+  if (!made.name)
+    return fail(l->error, l->size, "out of memory");
+  out->tensors[out->count++] = made;
+  return 0;
+}
+
+static int list_names(lister *l, const qd_gguf_family *f, uint32_t layers, uint32_t drafts) {
+  for (const qd_gguf_name *n = f->names; n->from; ++n)
+    if (add(l, "", "", n, "", ""))
+      return -1;
+  for (uint32_t i = 0; i < layers; ++i) {
+    char from[16], to[16];
+    int draft = i >= layers - drafts;
+    snprintf(from, sizeof from, "%u.", i);
+    snprintf(to, sizeof to, "%u.", draft ? i - (layers - drafts) : i);
+    for (const qd_gguf_name *n = f->layer_names; n->from; ++n)
+      if (add(l, "blk.", from, n, draft ? f->draft_layers : f->layers, to))
+        return -1;
+    for (const qd_gguf_name *n = f->draft_names; draft && n->from; ++n)
+      if (add(l, "blk.", from, n, "", ""))
+        return -1;
+  }
+  // A tensor without a name here would be a part of the model that is left out.
+  for (uint32_t i = 0; i < l->source_count; ++i)
+    if (l->sources[i].taken != l->sources[i].tensor->elements)
+      return fail(l->error, l->size, "%s: %s", l->sources[i].tensor->name,
+                  l->sources[i].taken ? "unexpected shape" : "unknown tensor");
+  return 0;
+}
+
+static uint32_t count_of(const qg_file *g, const char *key) {
+  const qg_kv *kv = qd_gguf_value(g, key);
+  return kv && kv->type == QG_META_UINT32 ? (uint32_t)kv->val.u64 : 0;
+}
+
+int qd_gguf_list(const char *directory, qd_gguf_listing *out, char *error, size_t size) {
+  *out = (qd_gguf_listing){0};
+  char file[NAME_MAX + 1], path[PATH_MAX];
+  qg_file *first = qd_gguf_open(directory, error, size);
+  if (!first)
+    return -1;
+  qd_gguf_find(directory, file, error, size);
+  unsigned parts;
+  if (!part_of(file, &parts))
+    parts = 1;
+  const qd_gguf_family *f = family_of(first);
+  qg_file **opened = calloc(parts, sizeof *opened);
+  lister l = {.out = out, .error = error, .size = size,
+              .groups = (uint16_t)count_of(first, "ssm.group_count"),
+              .heads = (uint16_t)count_of(first, "ssm.time_step_rank")};
+  uint32_t layers = count_of(first, "block_count"), drafts = count_of(first, "nextn_predict_layers");
+  int status = 0;
+  uint64_t total = 0;
+  if (!opened || !(out->files = calloc(parts, sizeof *out->files)))
+    status = fail(error, size, "out of memory");
+  else if (!f)
+    status = fail(error, size, "%s: Quench can't run the GGUF architecture '%s'", file,
+                  qg_architecture(first) ? qg_architecture(first) : "");
+  else if (!layers || layers > 1024 || drafts >= layers || (drafts && !f->draft_layers))
+    status = fail(error, size, "%s: unexpected number of layers", file);
+  if (opened)
+    opened[0] = first;
+  else
+    qg_close(first);
+  for (unsigned i = 0; i < parts && !status; ++i) {
+    char name[NAME_MAX + 1];
+    if (parts > 1)
+      part_name(name, file, i + 1, parts);
+    else
+      snprintf(name, sizeof name, "%s", file);
+    snprintf(path, sizeof path, "%s/%s", directory, name);
+    if ((i && !(opened[i] = qg_open(path, error, size))) || !(out->files[i] = strdup(name)))
+      status = -1;
+    else {
+      ++out->file_count;
+      out->file_bytes += qg_file_bytes(opened[i]);
+      total += qg_tensor_count(opened[i]);
+    }
+  }
+  if (!status && !(l.sources = malloc((total ? total : 1) * sizeof *l.sources)))
+    status = fail(error, size, "out of memory");
+  for (unsigned i = 0; i < parts && !status; ++i)
+    for (uint64_t j = 0; j < qg_tensor_count(opened[i]); ++j)
+      l.sources[l.source_count++] =
+          (source){qg_tensor_at(opened[i], j), qg_data_offset(opened[i]), 0, i};
+  if (!status) {
+    qsort(l.sources, l.source_count, sizeof *l.sources, by_name);
+    status = list_names(&l, f, layers, drafts);
+  }
+  free(l.sources);
+  for (unsigned i = 0; opened && i < parts; ++i)
+    qg_close(opened[i]);
+  free(opened);
+  return status;
+}

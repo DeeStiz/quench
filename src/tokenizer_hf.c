@@ -1,5 +1,6 @@
 // HuggingFace tokenizer.json loader, ByteLevel BPE and Gemma 4 Unicode BPE.
 #include "tokenizer_internal.h"
+#include "gguf_model.h"
 
 #include <jansson.h>
 #include <stdio.h>
@@ -19,12 +20,13 @@
   BEFORE UPPER "*" LOWER "+" suffix "|" BEFORE UPPER "+" LOWER "*" suffix "|\\p{N}" digits         \
                "| ?[^\\s\\p{L}\\p{N}]+" REST("/")
 static const char k_letters[] = LETTERS("");
+static const char k_marks[] =
+    CONTRACTION "|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+" REST("");
 static const struct {
   const char *regex;
   qt_split split;
 } k_splits[] = {
-    {CONTRACTION "|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+" REST(""),
-     QT_SPLIT_MARKS},
+    {k_marks, QT_SPLIT_MARKS},
     {k_letters, QT_SPLIT_LETTERS},
     {LETTERS("{1,3}"), QT_SPLIT_LETTERS_3},
     {CASED(CONTRACTION "?", "{1,3}"), QT_SPLIT_CASED_3},
@@ -105,6 +107,23 @@ int qt_load_hf_bpe(qt_tokenizer *t, const char *path, char *error,
   return load_root(t, root, path, error, size);
 }
 
+// The tokenizer.json object of a ByteLevel BPE, for load_root. Takes the
+// references to vocab, merges and added.
+static json_t *byte_level_bpe(json_t *vocab, json_t *merges, json_t *added, const char *split,
+                              int nfc, int ignore_merges) {
+  json_t *root = json_pack(
+      "{s:{s:s},s:{s:s,s:[{s:s,s:{s:s},s:s,s:b},{s:s,s:b,s:b,s:b}]},s:{s:s,s:b,s:o,s:o},s:o}",
+      "normalizer", "type", "NFC",
+      "pre_tokenizer", "type", "Sequence", "pretokenizers",
+      "type", "Split", "pattern", "Regex", split, "behavior", "Isolated", "invert", 0,
+      "type", "ByteLevel", "add_prefix_space", 0, "trim_offsets", 1, "use_regex", 0,
+      "model", "type", "BPE", "ignore_merges", ignore_merges, "vocab", vocab, "merges", merges,
+      "added_tokens", added);
+  if (!nfc)
+    json_object_del(root, "normalizer");
+  return root;
+}
+
 // A Qwen2 tokenizer shipped as vocab.json + merges.txt (+ the added tokens of
 // tokenizer_config.json) with no tokenizer.json: the same NFC normalizer,
 // split pattern and ByteLevel BPE that Qwen2TokenizerFast builds from
@@ -156,14 +175,7 @@ int qt_load_vocab_merges(qt_tokenizer *t, const char *directory, char *error,
            json_array_append_new(added, a);
   }
   json_decref(config);
-  json_t *root = bad ? NULL : json_pack(
-      "{s:{s:s},s:{s:s,s:[{s:s,s:{s:s},s:s,s:b},{s:s,s:b,s:b,s:b}]},s:{s:s,s:o,s:o},s:o}",
-      "normalizer", "type", "NFC",
-      "pre_tokenizer", "type", "Sequence", "pretokenizers",
-      "type", "Split", "pattern", "Regex", k_letters, "behavior", "Isolated", "invert", 0,
-      "type", "ByteLevel", "add_prefix_space", 0, "trim_offsets", 1, "use_regex", 0,
-      "model", "type", "BPE", "vocab", vocab, "merges", merges,
-      "added_tokens", added);
+  json_t *root = bad ? NULL : byte_level_bpe(vocab, merges, added, k_letters, 1, 0);
   if (!root) {
     if (bad) {
       json_decref(vocab);
@@ -172,6 +184,92 @@ int qt_load_vocab_merges(qt_tokenizer *t, const char *directory, char *error,
     }
     return qt_fail(error, size, "%s: cannot assemble the tokenizer", directory);
   }
+  return load_root(t, root, directory, error, size);
+}
+
+// What tokenizer.ggml.pre says about a ByteLevel BPE: the rest is in the file.
+static const struct {
+  const char *pre, *split;
+  int nfc, ignore_merges;
+} k_pre[] = {
+    {"qwen2", k_letters, 1, 0},
+    {"qwen4", k_marks, 0, 1},
+};
+
+typedef struct {
+  json_t *vocab, *added;
+  const char **text; // by ID, owned by vocab or added
+  uint64_t count;
+} gguf_tokens;
+
+static int add_text(void *context, uint64_t id, const qg_kv *value) {
+  gguf_tokens *v = context;
+  json_t *number = json_integer((json_int_t)id);
+  // The first of two equal texts would lose its ID.
+  if (value->type != QG_META_STRING || json_object_get(v->vocab, value->val.str) ||
+      json_object_set(v->vocab, value->val.str, number)) {
+    json_decref(number);
+    return -1;
+  }
+  json_decref(number);
+  v->text[id] = json_object_iter_key(json_object_iter_at(v->vocab, value->val.str));
+  return 0;
+}
+
+// Control and user-defined tokens are matched whole; unused ones aren't tokens.
+static int sort_out(void *context, uint64_t id, const qg_kv *type) {
+  enum { CONTROL = 3, USER_DEFINED = 4, UNUSED = 5 };
+  gguf_tokens *v = context;
+  if (id >= v->count)
+    return -1;
+  int whole = type->val.i64 == CONTROL || type->val.i64 == USER_DEFINED;
+  if (whole && json_array_append_new(v->added, json_pack("{s:I,s:s}", "id", (json_int_t)id,
+                                                         "content", v->text[id])))
+    return -1;
+  return whole || type->val.i64 == UNUSED ? json_object_del(v->vocab, v->text[id]) : 0;
+}
+
+static int add_merge(void *merges, uint64_t index, const qg_kv *value) {
+  (void)index;
+  return value->type == QG_META_STRING ? json_array_append_new(merges, json_string(value->val.str))
+                                       : -1;
+}
+
+int qt_load_gguf(qt_tokenizer *t, const char *directory, char *error, size_t size) {
+  qg_file *g = qd_gguf_open(directory, error, size);
+  if (!g)
+    return -1;
+  const qg_kv *model = qg_find_kv(g, "tokenizer.ggml.model"), *pre = qg_find_kv(g, "tokenizer.ggml.pre");
+  const qg_kv *tokens = qg_find_kv(g, "tokenizer.ggml.tokens");
+  const char *kind = model && model->type == QG_META_STRING ? model->val.str : "";
+  const char *rules = pre && pre->type == QG_META_STRING ? pre->val.str : "";
+  size_t i = 0, n = sizeof k_pre / sizeof *k_pre;
+  while (i < n && strcmp(rules, k_pre[i].pre))
+    ++i;
+  if (strcmp(kind, "gpt2") || i == n || !tokens || tokens->array_len > QT_MAX_VOCAB) {
+    int status = qt_fail(error, size, "%s: unsupported GGUF tokenizer '%s' with rules '%s'",
+                         directory, kind, rules);
+    qg_close(g);
+    return status;
+  }
+  gguf_tokens v = {json_object(), json_array(), calloc(tokens->array_len + 1, sizeof *v.text),
+                   tokens->array_len};
+  json_t *merges = json_array();
+  int bad = !v.vocab || !v.added || !v.text || !merges || qg_each(g, tokens, add_text, &v) ||
+            qg_each(g, qg_find_kv(g, "tokenizer.ggml.token_type"), sort_out, &v) ||
+            qg_each(g, qg_find_kv(g, "tokenizer.ggml.merges"), add_merge, merges);
+  free(v.text);
+  qg_close(g);
+  json_t *root = bad ? NULL
+                     : byte_level_bpe(v.vocab, merges, v.added, k_pre[i].split, k_pre[i].nfc,
+                                      k_pre[i].ignore_merges);
+  if (bad) {
+    json_decref(v.vocab);
+    json_decref(merges);
+    json_decref(v.added);
+  }
+  if (!root)
+    return qt_fail(error, size, "%s: cannot read the GGUF tokenizer", directory);
   return load_root(t, root, directory, error, size);
 }
 

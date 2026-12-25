@@ -1,5 +1,6 @@
 // Gemma 4 config parser and checkpoint role binder. See gemma4_config.h.
 #include "gemma4_config.h"
+#include "gguf_model.h"
 
 #include <jansson.h>
 #include <math.h>
@@ -157,7 +158,7 @@ int gemma4_parse_config(const char *directory, gemma4_config *out, char *error,
   if (snprintf(path, sizeof path, "%s/config.json", directory) >=
       (int)sizeof path)
     return fail(error, error_size, "Gemma 4 directory path too long");
-  json_t *root = json_load_file(path, JSON_REJECT_DUPLICATES, NULL);
+  json_t *root = qd_load_model_json(path, JSON_REJECT_DUPLICATES, NULL);
   if (!root || !json_is_object(root)) {
     json_decref(root);
     return fail(error, error_size, "cannot read %s", path);

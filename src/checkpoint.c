@@ -1,8 +1,11 @@
 // Safetensors checkpoint index; see checkpoint.h. All payloads stay on disk.
 #include "checkpoint.h"
+#include "gguf.h"
+#include "gguf_model.h"
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdckdint.h>
 #include <stdio.h>
@@ -141,14 +144,14 @@ static int classify_consolidated(context *x, const char *name) {
   return bad(x, "%s: unknown tensor namespace", name);
 }
 
-// Qwen4 n-gram tables: the oQ export's equal row shards (shards.N) or the
-// mlx-lm export's one table per head (ngram_embedding.N).
+// Qwen4 n-gram tables: the oQ export's equal row shards (shards.N), the
+// mlx-lm export's one table per head (ngram_embedding.N) or GGUF's single one.
 static int ngram_table(const char *name) {
   const char *at = strstr(name, ".ple_embedding.ngram_embedding.");
   if (!at)
     return 0;
   at += sizeof ".ple_embedding.ngram_embedding." - 1;
-  return !strncmp(at, "shards.", 7) || (*at >= '0' && *at <= '9');
+  return !strncmp(at, "shards.", 7) || (*at >= '0' && *at <= '9') || !strcmp(at, "weight");
 }
 
 static int classify(context *x, const char *name) {
@@ -325,7 +328,7 @@ static int add_tensor(context *x, qd_checkpoint *c, const char *name,
     return bad(x, "%s: expected [out,3,2,16,16]", name);
   }
   c->tensors[c->count++] = (qd_tensor){copy, shard, offset, bytes, rows, columns,
-                                       rank, (uint8_t)component, type};
+                                       rank, (uint8_t)component, type, NULL};
   return 0;
 }
 
@@ -469,6 +472,23 @@ static int index_shards(context *x, qd_checkpoint *c, json_t *map) {
   return status;
 }
 
+static int read_gguf(context *x, qd_checkpoint *c, const char *directory) {
+  qd_gguf_listing l;
+  int status = qd_gguf_list(directory, &l, x->error, x->size);
+  c->shards = l.files, c->shard_count = l.file_count;
+  c->tensors = l.tensors, c->count = c->capacity = l.count;
+  c->disk_bytes = l.file_bytes;
+  for (uint32_t i = 0; i < c->count && !status; ++i) {
+    qd_tensor *t = &c->tensors[i];
+    int part = classify(x, t->name);
+    if (part < 0)
+      return -1;
+    t->component = (uint8_t)part;
+    c->payload[part] += t->bytes;
+  }
+  return status;
+}
+
 static qd_checkpoint *open_index(const char *directory, char *error,
                                  size_t error_size, int draft) {
   context x = {.error = error, .size = error_size, .draft = draft};
@@ -503,6 +523,15 @@ static qd_checkpoint *open_index(const char *directory, char *error,
     x.consolidated = 1;
   } else if (fstatat(c->directory, index_name, &st, AT_SYMLINK_NOFOLLOW) < 0 &&
              errno == ENOENT) {
+    char file[NAME_MAX + 1];
+    if (!draft && fstatat(c->directory, "model.safetensors", &st, 0) < 0 && errno == ENOENT &&
+        qd_gguf_find(directory, file, x.error, x.size)) {
+      if (x.error[0] || read_gguf(&x, c, directory)) {
+        qd_checkpoint_close(c);
+        return NULL;
+      }
+      return c;
+    }
     c->shards = calloc(1, sizeof *c->shards);
     if (!c->shards || !(c->shards[0] = strdup("model.safetensors"))) {
       bad(&x, "out of memory indexing single shard");
@@ -599,8 +628,10 @@ qd_checkpoint *qd_checkpoint_open_single(const char *directory, char *error,
 void qd_checkpoint_close(qd_checkpoint *c) {
   if (!c)
     return;
-  for (uint32_t i = 0; i < c->count; ++i)
+  for (uint32_t i = 0; i < c->count; ++i) {
     free(c->tensors[i].name);
+    free(c->tensors[i].stored);
+  }
   free(c->tensors);
   for (uint32_t i = 0; i < c->shard_count; ++i)
     free(c->shards[i]);
@@ -608,6 +639,25 @@ void qd_checkpoint_close(qd_checkpoint *c) {
   if (c->directory >= 0)
     close(c->directory);
   free(c);
+}
+
+int qd_checkpoint_runnable(const qd_checkpoint *c, char *error, size_t error_size) {
+  char types[128] = "";
+  uint64_t seen = 0;
+  for (uint32_t i = 0; i < c->count; ++i) {
+    uint32_t type = c->tensors[i].dtype - (uint32_t)QD_TYPE_GGML;
+    if (c->tensors[i].dtype < QD_TYPE_GGML || seen >> type & 1)
+      continue;
+    seen |= 1ull << type;
+    size_t n = strlen(types);
+    snprintf(types + n, sizeof types - n, "%s%s", n ? ", " : "", qg_type_name(type));
+  }
+  if (!seen)
+    return 0;
+  context x = {.error = error, .size = error_size};
+  if (error_size)
+    error[0] = 0;
+  return bad(&x, "the weights are packed as %s, which Quench can read but not run yet", types);
 }
 
 uint32_t qd_checkpoint_count(const qd_checkpoint *c) { return c->count; }

@@ -1,6 +1,7 @@
 // On-demand discovery for the chat server. No directory names come from HTTP.
 #include "server_catalog.h"
 #include "chat.h"
+#include "gguf_model.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -47,7 +48,7 @@ static uint64_t stamp(const char *dir, int sidecar) {
   if (!d)
     return 0;
   uint64_t h = st.st_ino;
-  int config = 0, tokenizer = 0, weights = 0;
+  int config = 0, tokenizer = 0, weights = 0, gguf = 0;
   for (struct dirent *e; (errno = 0, e = readdir(d));) {
     const char *n = e->d_name;
     if (!strcmp(n, ".") || !strcmp(n, ".."))
@@ -74,6 +75,7 @@ static uint64_t stamp(const char *dir, int sidecar) {
     tokenizer |= !strcmp(n, "tokenizer.json") || !strcmp(n, "tiktoken.model") ||
                  !strcmp(n, "tekken.json");
     weights |= len > 12 && !strcmp(n + len - 12, ".safetensors");
+    gguf |= len > 5 && !strcmp(n + len - 5, ".gguf"); // has all three
     uint64_t f = mix(st.st_ino, st.st_size);
     for (const unsigned char *p = (const unsigned char *)n; *p; ++p)
       f = mix(f, *p);
@@ -88,7 +90,7 @@ static uint64_t stamp(const char *dir, int sidecar) {
   closedir(d);
   if (failed)
     return 0;
-  return sidecar || (config && tokenizer && weights) ? h : 0;
+  return sidecar || (config && tokenizer && weights) || gguf ? h : 0;
 }
 
 int qs_checkpoint_current(const char *dir, uint64_t signature) {
@@ -124,9 +126,11 @@ static int collect(qs_catalog *c, const char *dir, int nested, candidate **items
     if (name[0] == '.' || !join(path, dir, name) || lstat(path, &st) ||
         !S_ISDIR(st.st_mode))
       continue;
-    char file[PATH_MAX];
+    // By name only: inspect() reads the header, once for each version of the file.
+    char file[PATH_MAX], gguf[NAME_MAX + 1];
     if (join(file, path, "config.json") && lstat(file, &st) &&
-        join(file, path, "params.json") && lstat(file, &st)) {
+        join(file, path, "params.json") && lstat(file, &st) &&
+        !qd_gguf_find(path, gguf, NULL, 0)) {
       if (!nested && collect(c, path, 1, items, count)) {
         closedir(d);
         return -1;

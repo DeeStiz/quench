@@ -1,6 +1,7 @@
 // Qwen4 per-layer embedding (PLE) table reader. See engine.h / ple_layout.h.
 #include "engine.h"
 #include "checkpoint.h"
+#include "gguf_model.h"
 #include "ple_layout.h"
 
 #include <errno.h>
@@ -94,7 +95,7 @@ static json_t *text_config(const char *directory, json_t **root, char *error,
   char path[4096];
   snprintf(path, sizeof path, "%s/config.json", directory);
   json_error_t e;
-  *root = json_load_file(path, 0, &e);
+  *root = qd_load_model_json(path, 0, &e);
   if (!*root) {
     fail(error, size, "%s: %s", path, e.text);
     return NULL;
