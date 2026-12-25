@@ -25,6 +25,9 @@ enum {
   // The shape only: a matrix of one row is stored as a vector, and a last axis
   // of 1 (a convolution's) is left out.
   QD_GGUF_ONE_ROW = 128, QD_GGUF_LAST_AXIS = 256,
+  // What the engine reads: MLX affine only (qd_gguf_name.group), so that a matrix
+  // which isn't packed gets it too, or ggml's packed types as they are.
+  QD_GGUF_AFFINE = 512, QD_GGUF_IN_PLACE = 1024,
 };
 
 // A stored tensor, or rows of one, and the tensor it is. Two entries in a row
@@ -34,6 +37,7 @@ typedef struct {
   uint16_t change;
   uint32_t first, rows; // rows 0 takes all of them
   uint16_t group;       // a packed matrix becomes MLX affine (qd_stored.group), or 0
+  uint8_t bits;         // of its codes: 0 for 8, or 6
 } qd_gguf_name;
 
 // A metadata key without the architecture in front, and its name in config.json.

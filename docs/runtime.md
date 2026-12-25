@@ -47,7 +47,7 @@ Checkpoints we have run, and what differs from the family above:
 | [Muse Glimmer 1.5](muse-glimmer.md) | `meta-models/Muse-Glimmer-1.5-30B-INT4`, `mlx-community/Muse-Glimmer-1.5-30B-oQ4e` | Greedy | Sampled or greedy, thinking (always on), ATEM tools; text only (vision unmapped) | Native `fractional_q4` gs=256 or [MLX affine](muse-glimmer.md#mlx-affine-checkpoints) 4, 5, 6 and 8-bit zero-copy weights, BF16 activations and BF16 KV with 2,048-position sliding windows, exact retries and [bounded parking](muse-glimmer.md#conversation-reuse). Optional [DFlash-2](muse-glimmer.md#native-dflash-2). [Sampled OpenCode comparisons](muse-glimmer-engines.md) |
 | [LFM3-VL](lfm3.md) | `LFM3-VL-2B-MLX-4bit`, `LFM3-VL-2B` | Greedy | Sampled or greedy, thinking, [inline images](server-lanes.md#image-input) | BF16 or MLX affine weights, 256-position windows and convolution rings, optional [DFlash2](lfm3.md#how-quench-runs-it) |
 
-*Not yet runnable:* [GGUF files with packed weights](roadmap-models.md#gguf-weights). See [roadmap-models.md](roadmap-models.md) for specs including mixed-bit `oQ4e`/`oQ3e`, `gpt_oss` 20B, Laya and DeepSeek-V4.1.
+*Not yet runnable:* [GGUF files](roadmap-models.md#gguf-weights) of families other than Qwen3 and Qwen4. See [roadmap-models.md](roadmap-models.md) for specs including mixed-bit `oQ4e`/`oQ3e`, `gpt_oss` 20B, Laya and DeepSeek-V4.1.
 
 ### Shared decoder
 

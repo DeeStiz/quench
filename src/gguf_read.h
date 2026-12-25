@@ -8,7 +8,7 @@
 // ENOTSUP when heads don't fall on whole blocks of a packed type.
 int qd_gguf_read(int fd, const qd_stored *s, uint64_t rows, uint64_t bytes, void *out);
 
-// The same for a matrix with s->group: codes gets a byte for each of rows * columns
+// The same for a matrix with s->group: codes gets s->bits for each of rows * columns
 // values, scales and biases one BF16 for each group.
 int qd_gguf_read_affine(int fd, const qd_stored *s, uint64_t rows, uint64_t columns,
                         uint8_t *codes, uint16_t *scales, uint16_t *biases);

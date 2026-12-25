@@ -59,6 +59,7 @@ inline void multiply_accumulate(thread F8 &c0, thread F8 &c1, B8 a, B8 b0,
 #include "bf16_gate.h"
 #include "file_affine.h"
 #include "matrix_blocks.h"
+#include "ggml_slices.h"
 
 template <uint BITS, typename TABLE>
 inline Slice<BITS> fetch_slice(device const FileWord *codes,
@@ -66,9 +67,13 @@ inline Slice<BITS> fetch_slice(device const FileWord *codes,
                                device const TABLE *biases, uint index,
                                uint group) {
   Slice<BITS> slice;
-  affine_load16<BITS>((device const uchar *)codes + index / 16 * (2 * BITS), slice.raw);
-  slice.scale = scales[index >> ctz(group)];
-  slice.bias = biases[index >> ctz(group)];
+  if constexpr (BITS >= GGML) {
+    slice.packed = ggml_slice<BITS - GGML>((device const uchar *)codes, index);
+  } else {
+    affine_load16<BITS>((device const uchar *)codes + index / 16 * (2 * BITS), slice.raw);
+    slice.scale = scales[index >> ctz(group)];
+    slice.bias = biases[index >> ctz(group)];
+  }
   return slice;
 }
 
@@ -184,7 +189,9 @@ inline void staged_accumulate(device const B *x, device const FileWord *codes,
   // Each thread dequantizes 32 values of one output channel: BITS words,
   // which start on a word at every width. Five and six-bit codes form a
   // little-endian bit stream (MLX packs eight in five or six bytes).
-  constexpr uint WORDS = BITS, MASK = (1u << BITS) - 1;
+  // ggml's blocks are read as two slices of 16.
+  constexpr bool PACKED = BITS >= GGML;
+  constexpr uint WORDS = PACKED ? 1 : BITS, MASK = (1u << WORDS) - 1;
   // Tile channel c reads output channel col + c % 16 + c / 16 * block_stride
   // (contiguous for the default stride of 16).
   uint index = sg * 32 + lane, channel = index >> 1, shift = (index & 1) * 32;
@@ -193,8 +200,13 @@ inline void staged_accumulate(device const B *x, device const FileWord *codes,
       (expert * n + col + source % 16 + source / 16 * block_stride) * k + shift;
   uint raw[WORDS];
   float scale, bias;
+  Packed16 packed[2];
 #define FETCH(first)                                                           \
-  {                                                                            \
+  if constexpr (PACKED) {                                                      \
+    for (uint i = 0; i < 2; ++i)                                               \
+      packed[i] = ggml_slice<PACKED ? BITS - GGML : 8>(                        \
+          (device const uchar *)codes, value + (first) + i * 16);              \
+  } else {                                                                     \
     device const FileWord *word = codes + (value + (first)) / 32 * BITS;       \
     _Pragma("clang loop unroll(full)")                                         \
     for (uint i = 0; i < WORDS; i++)                                           \
@@ -207,7 +219,10 @@ inline void staged_accumulate(device const B *x, device const FileWord *codes,
     B v[32];                                                                   \
     _Pragma("clang loop unroll(full)")                                         \
     for (uint i = 0; i < 32; i++)                                              \
-      v[i] = B(fma(float(code<BITS>(raw, i) & MASK), scale, bias));            \
+      if constexpr (PACKED)                                                    \
+        v[i] = B(packed[i / 16].weight(i % 16));                               \
+      else                                                                     \
+        v[i] = B(fma(float(code<BITS>(raw, i) & MASK), scale, bias));          \
     threadgroup B *dst = weights + (tile) * TILE + channel * STRIDE + shift;    \
     _Pragma("clang loop unroll(full)")                                         \
     for (uint i = 0; i < 32; i += 8)                                           \
@@ -245,8 +260,9 @@ inline void staged_accumulate(device const B *x, device const FileWord *codes,
 
   for (uint first = begin, step = 0; first < end; first += 64, step++) {
     bool more = first + 64 < end;
-    if (more && load_weights)
+    if (more && load_weights) {
       FETCH(first + 64)
+    }
     if (active) {
       uint ahead = more ? first + 64 : first;
 #pragma clang loop unroll(full)
@@ -408,6 +424,9 @@ STAGED_KERNEL(affine_staged_q6, 6, 64)
 STAGED_KERNEL(affine_staged_q5, 5, 64)
 STAGED_KERNEL(affine_staged_q4_rows128, 4, 128)
 STAGED_KERNEL(affine_staged_q8_rows128, 8, 128)
+#define X(TYPE, NAME) STAGED_KERNEL(affine_staged_##NAME, GGML + TYPE, 64)
+QD_GGML_TYPES(X)
+#undef X
 
 // The same tiles over exactly m rows: loads of a tail fragment repeat the
 // last real row and only real rows are stored, so x and y need no 16-row
@@ -706,7 +725,7 @@ inline void stage_slice(threadgroup B *dst, thread const Slice<BITS> &slice) {
     B8 values;
 #pragma clang loop unroll(full)
     for (uint c = 0; c < 8; ++c)
-      values[c] = B(fma(affine_code16<BITS>(slice.raw, i + c), slice.scale, slice.bias));
+      values[c] = B(slice.weight(i + c));
     *(threadgroup B8 *)(dst + i) = values;
   }
 }
@@ -879,4 +898,7 @@ DUAL_GEGLU(5, 4) DUAL_GEGLU(5, 5) DUAL_GEGLU(5, 6) DUAL_GEGLU(5, 8)
 DUAL_GEGLU(6, 4) DUAL_GEGLU(6, 5) DUAL_GEGLU(6, 6) DUAL_GEGLU(6, 8)
 DUAL_GEGLU(8, 4) DUAL_GEGLU(8, 5) DUAL_GEGLU(8, 6) DUAL_GEGLU(8, 8)
 #undef DUAL_GEGLU
+#define X(TYPE, NAME) DUAL_GLU("affine_staged_" #NAME "_glu_dual32", GGML + TYPE, GGML + TYPE, false)
+QD_GGML_TYPES(X)
+#undef X
 #undef DUAL_GLU

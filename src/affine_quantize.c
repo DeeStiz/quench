@@ -37,7 +37,12 @@ static void quantize_group(const uint16_t *w, uint32_t n, uint32_t bits, uint8_t
     uint8_t q = (uint8_t)(code < 0.0f ? 0.0f : code > top ? top : code);
     if (bits == 8u)
       codes[i] = q;
-    else
+    else if (bits == 6u) { // four codes in three bytes
+      uint8_t *at = codes + i / 4u * 3u;
+      uint32_t held = i % 4u ? at[0] | (uint32_t)at[1] << 8 | (uint32_t)at[2] << 16 : 0;
+      held |= (uint32_t)q << i % 4u * 6u;
+      at[0] = (uint8_t)held, at[1] = (uint8_t)(held >> 8), at[2] = (uint8_t)(held >> 16);
+    } else
       codes[i / 2u] = (uint8_t)(i % 2u ? codes[i / 2u] | q << 4 : q);
   }
 }

@@ -2,6 +2,41 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## December 25, 2026: Qwen4 from packed GGUF files
+
+**Built.** Qwen4 runs from GGUF files of mixed types, such as the GSQ-RCO builds. The experts stay in the file's mapping. New kernels read them in Q2_0, Q4_0, Q8_0 and Q2_K to Q6_K, with the same arguments and in the same places of the graph as the 4-bit MLX ones, so drafting, verification and prompts work alike. The kernels for prompts are instances of the existing templates, so M1 to M4 have them too. Every other matrix becomes what the oQ4 model has: 8-bit codes, and 6-bit ones for the output.
+
+**The file it was tested with** is not the published one, which is a 16.6 GB download. It has that file's header, so the same type for each of 1,044 tensors, and weights from the installed oQ4 model that ggml packed again. llama.cpp opens it too. Packing 4-bit weights again to 3 and 2 bits loses more than packing the original ones, so its replies say nothing about the quality of GSQ-RCO.
+
+**Speed and memory** on 48 GiB M5 Max with macOS 27.3, one run each of 96 greedy IDs. The prompts have 5, 15 and 3,052 tokens:
+
+| | Decode, tokens/s | Metal memory |
+| --- | ---: | ---: |
+| Installed oQ4, drafts | 210, 218, 227 | 20.3–21.4 GiB |
+| GGUF, drafts | 217, 206, 226 | 15.1–16.3 GiB |
+| GGUF, no drafts | 128, 127, 120 | 14.6–15.8 GiB |
+| llama.cpp 13368 on the same file, no drafts | 87, 88, 81 | not measured |
+
+The 3,052 tokens were read in 0.60 s, as with the installed model (0.61 s), and in 1.75 s by llama.cpp. The first run with that prompt took 1.96 s, because it read its n-gram rows from the SSD. On the kernels for M1 to M4, which the M5 can run too, it decoded 182 tokens/s with the same 32 IDs.
+
+**Loading takes 4 s** with the file in the file cache, against 0.4 for the installed model, because 2.7 GiB of codes are made each time. The first loads took 6 to 8 s, against 2 to 6.
+
+**Checked.** `make ggml-experts-gpu-test` compares the five kernels of each type with exact products, on both shader libraries: the largest error is 0.50% of the largest value, which is BF16 rounding. The installed model gives the same IDs as before on all three prompts. Drafts change nothing on the short prompts. On the long one the reply parts from plain decoding after 64 IDs, [as it can at near ties](qwen4.md#checking-seven-or-eight-tokens). Against llama.cpp on the same file, the reply to the second prompt is the same to the end (253 characters). The first parts after 122 characters, at the choice of the next country in a list. The third parts after 19, "supports" against "covers", where the installed model also says "supports".
+
+**What the change of format costs**, measured on 1,024 rows of the published file, relative to the weights as ggml unpacks them:
+
+| Matrix | Codes | Added error |
+| --- | --- | ---: |
+| Output (Q6_K) | 6 bits, 64 inputs a scale | 2.28% |
+| The same | 8 bits, 64 | 0.59% |
+| Embedding (BF16) | 8 bits, 64 | 0.57% |
+| Linear attention output (Q8_0) | 8 bits, 64 | 0.67% |
+| Shared expert, down (Q8_0) | 8 bits, 128 | 0.86% |
+
+The output keeps 6 bits because the draft and score kernels read that format, which the installed model has too. An 8-bit output would need its own ones and 121 MiB more.
+
+Not tested: the published weights, `quench run` and the server with such a file, and a real M1 to M4.
+
 ## December 25, 2026: packed GGUF weights as 8-bit codes
 
 **Built.** While a GGUF model loads, matrices packed as Q8_0, Q4_0, Q2_0 or Q2_K to Q6_K become MLX affine matrices of 8 bits with a scale and a bias for 64 inputs. The planner, the binder and the kernels then see an ordinary 8-bit MLX model, on M1 to M5 alike. A family turns it on in its table, and Qwen3 has it.
@@ -31,7 +66,7 @@ Not measured: speed, and a Qwen3 larger than 0.6B.
 
 **Checked.** The reader accepts the real file's header and places the table exactly up to the end of the file. The graphs for the installed format are the same as before, operation by operation, on synthetic models. `make ple-rows-gpu-test` compares both kernels with exact values.
 
-Not tested: a reply with a GGUF table. The rest of such a model is packed in types that still have no kernels.
+Not tested: a reply with a GGUF table. The rest of such a model was packed in types that had no kernels [until later that day](#december-25-2026-qwen4-from-packed-gguf-files).
 
 ## December 25, 2026: reading GGUF models
 
@@ -52,7 +87,7 @@ Not tested: a real GGUF file of Qwen3 made by llama.cpp's converter, Qwen4's pac
 
 ## December 25, 2026: 3-bit GGUF experts
 
-**Fast enough to support, not built yet.** GSQ-RCO files are GGUF files with a different type for each tensor ([Qwen4](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF), and also Muse Glimmer, Inkling-2 and Qwen3.8 27B). Quench cannot run GGUF. The question was whether Qwen4 would decode more slowly from them, as it did from [trellis files](trellis.md).
+**Fast enough to support**, and [built since](#december-25-2026-qwen4-from-packed-gguf-files). GSQ-RCO files are GGUF files with a different type for each tensor ([Qwen4](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF), and also Muse Glimmer, Inkling-2 and Qwen3.8 27B). Quench could not run GGUF then. The question was whether Qwen4 would decode more slowly from them, as it did from [trellis files](trellis.md).
 
 **What a file holds.** The header of the Q3_K build, which its authors recommend, has 59% of the expert weights in Q3_K, 35% in Q2_K and the rest in Q2_0 and Q5_K. Its draft layer uses Q4_K. Both of the large types keep 256 weights in a block of 16 groups, each with its own scale. Q3_K takes 3.44 bits a weight and Q2_K 2.63, against 4.5 for our 4-bit format with its scales. The other large matrices are Q8_0.
 

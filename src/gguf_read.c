@@ -84,24 +84,34 @@ int qd_gguf_read(int fd, const qd_stored *s, uint64_t rows, uint64_t bytes, void
 
 int qd_gguf_read_affine(int fd, const qd_stored *s, uint64_t rows, uint64_t columns,
                         uint8_t *codes, uint16_t *scales, uint16_t *biases) {
+  const uint32_t type = s->type == QG_TYPE_F32 ? QG_TYPE_BF16 : s->type; // qd_gguf_read's
   uint64_t block = 0, block_bytes = 0;
-  if (qg_type_geometry(s->type, &block, &block_bytes) || columns % block || columns % s->group ||
-      !qd_ggml_unpacks(s->type)) {
+  if (qg_type_geometry(type, &block, &block_bytes) || columns % block || columns % s->group ||
+      !qd_ggml_unpacks(type)) {
     errno = ENOTSUP;
     return -1;
   }
-  const uint64_t stride = columns / block * block_bytes;
-  // A megabyte of values at a time, so that a large table needs no BF16 copy.
+  const uint64_t stride = columns / block * block_bytes, stored = (s->bytes[0] + s->bytes[1]) / rows;
+  // A megabyte of values at a time, so that a large table needs no copy in memory.
+  // Rows that were moved or come in two parts are read all at once.
   const uint64_t step = columns < 1u << 20 ? (1u << 20) / columns : 1;
-  uint8_t *packed = malloc(rows * stride);
+  const uint64_t read = s->change || s->bytes[1] || rows < step ? rows : step;
+  uint8_t *packed = malloc(read * stride);
   uint16_t *values = malloc((rows < step ? rows : step) * columns * sizeof *values);
-  int status = packed && values ? qd_gguf_read(fd, s, rows, rows * stride, packed) : -1;
+  int status = packed && values ? 0 : -1;
   for (uint64_t r = 0; r < rows && !status; r += step) {
     const uint64_t n = rows - r < step ? rows - r : step, groups = columns / s->group;
-    status = qd_ggml_unpack(s->type, packed + r * stride, n * columns, values);
+    if (r % read == 0) {
+      qd_stored part = *s;
+      if (read < rows)
+        part.offset[0] += r * stored, part.bytes[0] = n * stored;
+      status = qd_gguf_read(fd, &part, read < rows ? n : rows, (read < rows ? n : rows) * stride, packed);
+    }
     if (!status)
-      qd_affine_quantize(values, (uint32_t)n, (uint32_t)columns, s->group, 8, codes + r * columns,
-                         scales + r * groups, biases + r * groups);
+      status = qd_ggml_unpack(type, packed + r % read * stride, n * columns, values);
+    if (!status)
+      qd_affine_quantize(values, (uint32_t)n, (uint32_t)columns, s->group, s->bits,
+                         codes + r * columns * s->bits / 8, scales + r * groups, biases + r * groups);
   }
   free(packed), free(values);
   return status;

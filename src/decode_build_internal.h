@@ -45,7 +45,17 @@ typedef struct {
   uint32_t w, s, b;
   uint32_t k, n, bits, group;
   uint32_t code, isign, osign, skip; // trellis words per tile, signs and output offset
+  // Of experts in ggml's packed blocks; NULL for MLX's codes. s and b are then w,
+  // and bits and group those of the Q4 kernels that these stand in for.
+  const struct qd_expert_kernels *packed;
 } affine;
+
+// The kernels of routed experts, which differ only in how they unpack weights.
+typedef struct qd_expert_kernels {
+  uint32_t type;                             // GGML type
+  const char *glu, *down[2];                 // few rows; down with m->rows_mtp or without
+  const char *prompt_glu, *prompt_linear;
+} qd_expert_kernels;
 
 typedef struct {
   uint32_t norm;
@@ -241,8 +251,6 @@ static inline uint32_t f32_bits(float v) {
 // decode_build.c
 int qd_db_fail(qd_model *m, const char *format, ...);
 uint32_t qd_db_need(qd_model *m, uint64_t size, const char *format, ...);
-void qd_db_set_meta(qd_model *m, const char *name, uint8_t dtype, uint32_t rank,
-                    uint64_t rows, uint64_t columns);
 int qd_db_has_binding(qd_model *m, const char *name);
 
 // decode_build_layers.c

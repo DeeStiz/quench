@@ -11,7 +11,10 @@
 //                             hash of every op) for an A/B of two builds
 #include "../src/ple_layout.h"
 #include "../src/decode_graph.h"
+#include "../src/checkpoint.h"
 #include "../src/dflash.h"
+#include "../src/ggml_types.h"
+#include "../src/gguf.h"
 #include "../src/qwen4_config.h"
 #include "../src/tuning.h"
 
@@ -120,12 +123,25 @@ static void bind(uint64_t bytes, const char *format, ...) {
 // base.{weight,scales,biases}<suffix> of experts stacked [n, k] matrices.
 static uint64_t hyper_group = 64; // weights a scale in the hyper-connections
 static uint32_t shared_bits = 8, shared_group = 128;
+static uint32_t expert_type[3]; // GGML types of gate, up and down, or 0 for MLX's 4 bits
 
 static void affine(const char *base, const char *suffix, uint64_t experts, uint64_t k,
                    uint64_t n, uint64_t bits, uint64_t group) {
   bind(experts * n * k * bits / 8, "%s.weight%s", base, suffix);
   bind(experts * n * (k / group) * 2, "%s.scales%s", base, suffix);
   bind(experts * n * (k / group) * 2, "%s.biases%s", base, suffix);
+}
+
+// 256 stacked [n, k] matrices in ggml's blocks, as the binder describes them.
+static void packed(const char *base, uint32_t type, uint64_t k, uint64_t n) {
+  const uint64_t shape[] = {k, n, 256};
+  uint64_t values, bytes;
+  char name[256];
+  if (qg_tensor_bytes(type, 3, shape, &values, &bytes))
+    die(base);
+  snprintf(name, sizeof name, "%s.weight", base);
+  bind(bytes, "%s", name);
+  qd_db_set_meta(model, name, (uint8_t)(QD_TYPE_GGML + type), 3, 256, n);
 }
 
 // base.tq_{words,rscale,isign,osign}: 24-bit codes per 256-value tile.
@@ -221,6 +237,10 @@ static void layer(const spec *s, const char *base, uint32_t kind) {
     for (int j = 0; j < 3; ++j) {
       snprintf(name, sizeof name, "%s.mlp.%s.%s", base,
                shared ? "shared_expert" : "switch_mlp", parts[j]);
+      if (!shared && expert_type[j]) {
+        packed(name, expert_type[j], j == 2 ? 512 : HIDDEN, j == 2 ? HIDDEN : 512);
+        continue;
+      }
       affine(name, "", shared ? 1 : 256, j == 2 ? 512 : HIDDEN, j == 2 ? HIDDEN : 512,
              shared ? shared_bits : 4, shared ? shared_group : 64);
     }
@@ -698,6 +718,66 @@ static void ngram_rows(const spec *s) {
   ple_row = QD_PLE_ROW_Q4;
 }
 
+static uint32_t prompt_ops(uint32_t rows, const char *kernel) {
+  uint32_t count, found = 0;
+  if (qd_build_prefill_chunk(model, 0, 0, rows, 0, ops, TEST_MAX_OPS, &count))
+    die("prompt");
+  for (uint32_t i = 0; i < count; ++i)
+    found += !strcmp(ops[i].kernel, kernel);
+  return found;
+}
+
+// Experts in ggml's blocks change only the kernels that read them.
+static void packed_experts(const spec *s) {
+  static const struct {
+    uint32_t type;
+    const char *name;
+  } types[] = {
+#define X(TYPE, NAME) {TYPE, #NAME},
+      QD_GGML_TYPES(X)
+#undef X
+  };
+  enum { TYPES = sizeof types / sizeof *types };
+  uint32_t count, plain[2];
+  open_capacity(s, CAPACITY, 1, 0);
+  for (int large = 0; large < 2; ++large) {
+    if (large ? qd_build_prefill_chunk(model, 0, 0, 512, 0, ops, TEST_MAX_OPS, &count)
+              : qd_build_verify_rows(model, 1028, 0, 3, ops, TEST_MAX_OPS, &count))
+      die("MLX experts");
+    plain[large] = count;
+  }
+  close_model();
+  for (int i = 0; i < TYPES; ++i) {
+    const int j = (i + 1) % TYPES; // the down projection's
+    char glu[64], down[64], parallel[64], prompt[64], linear[64];
+    snprintf(glu, sizeof glu, "moe_routed_glu_%s", types[i].name);
+    snprintf(down, sizeof down, "moe_routed_down_combine_%s", types[j].name);
+    snprintf(parallel, sizeof parallel, "moe_routed_down_parallel_%s", types[j].name);
+    snprintf(prompt, sizeof prompt, "affine_staged_%s_glu_dual32", types[i].name);
+    snprintf(linear, sizeof linear, "affine_staged_%s", types[j].name);
+    expert_type[0] = expert_type[1] = types[i].type, expert_type[2] = types[j].type;
+    open_capacity(s, CAPACITY, 1, 0);
+    for (uint32_t rows = 1; rows <= QD_VERIFY_ROWS; ++rows)
+      CHECK(matrix_ops(rows, glu) == s->layers && matrix_ops(rows, down) == s->layers,
+            "%s: %u rows of packed experts", types[i].name, rows);
+    CHECK(prompt_ops(5, glu) == s->layers && prompt_ops(5, down) == s->layers, "%s: a short prompt",
+          types[i].name);
+    CHECK(prompt_ops(512, prompt) == s->layers && prompt_ops(512, linear) == s->layers,
+          "%s: a prompt", types[i].name);
+    for (int large = 0; large < 2; ++large) {
+      if (large ? qd_build_prefill_chunk(model, 0, 0, 512, 0, ops, TEST_MAX_OPS, &count)
+                : qd_build_verify_rows(model, 1028, 0, 3, ops, TEST_MAX_OPS, &count))
+        die("packed experts");
+      CHECK(count == plain[large], "%s: %u ops, not %u", types[i].name, count, plain[large]);
+    }
+    qd_model_matrix_verify(model, 1);
+    CHECK(qd_model_rows_mtp(model, "rows-mtp", 2, 1, 0) && matrix_ops(3, parallel) == s->layers,
+          "%s: rows-mtp", types[i].name);
+    close_model();
+  }
+  memset(expert_type, 0, sizeof expert_type);
+}
+
 int main(int argc, char **argv) {
   score_bands(1, 0);
   score_bands(1, 1);
@@ -722,6 +802,7 @@ int main(int argc, char **argv) {
   rows_mtp_route(&wide);
   reserves(&wide);
   ngram_rows(&wide);
+  packed_experts(&wide);
 
   // Layer counts. Each added LLLA group adds the same ops and bindings and no
   // scratch: nothing in the builder is sized for 40.

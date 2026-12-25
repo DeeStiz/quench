@@ -331,7 +331,9 @@ static void check_quantize(uint32_t bits) {
   }
   qd_affine_quantize(w, ROWS, COLUMNS, GROUP, bits, codes, scales, biases);
   for (uint32_t i = 0; i < N; ++i) {
-    uint32_t g = i / GROUP, code = bits == 8 ? codes[i] : codes[i / 2] >> (i % 2 * 4) & 15u;
+    uint32_t g = i / GROUP, bit = i * bits;
+    uint32_t code = (codes[bit / 8] | (bit % 8 + bits > 8 ? codes[bit / 8 + 1] << 8 : 0)) >> bit % 8 &
+                    ((1u << bits) - 1u);
     float error = bf16(scales[g]) * (float)code + bf16(biases[g]) - bf16(w[i]);
     assert(error * error <= bf16(scales[g]) * bf16(scales[g]));
     assert(g != 1 || error == 0.0f);
@@ -339,7 +341,7 @@ static void check_quantize(uint32_t bits) {
 }
 
 int main(void) {
-  check_quantize(4), check_quantize(8);
+  check_quantize(4), check_quantize(6), check_quantize(8);
   char dir[] = "/tmp/lfm3-config-XXXXXX", error[512] = "", path[1024];
   char draft[] = "/tmp/lfm3-draft-XXXXXX";
   assert(mkdtemp(dir) && mkdtemp(draft));
