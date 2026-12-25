@@ -6,15 +6,15 @@ Use this page before repeating a trial. Each link gives the setup and the compar
 
 **Kept.** [NemoChonk can run with some of its experts on the SSD](ssd-experts.md). A 49.6 GiB oQ4e file, which the planner had refused, runs on the 48 GiB M5 Max in 32 GiB of GPU memory.
 
-`tests/nemochonk_ssd_test.py` gave the same requests to an engine with all experts in memory and to others with less, with the live server stopped and the files dropped from macOS's cache before each run. The requests were a prompt of 5,089 tokens, a follow-up, a question of 27 tokens, that question again, and the long prompt with copied drafts, each with 120 output tokens. Each was run once. IDs, final BF16 scores, reused tokens and accepted drafts were equal at every size.
+`tests/nemochonk_ssd_test.py` gave the same requests to an engine with all experts in memory and to others with less, with the live server stopped and the files dropped from macOS's cache before each run. The requests were a prompt of 5,075 tokens, a follow-up, a question of 27 tokens, that question again, and the long prompt with copied drafts, each with 120 output tokens. Each was run once. IDs, final BF16 scores, reused tokens and accepted drafts were equal at every size.
 
 | Model, experts in memory | Long prompt | Its reply, tokens/s | Follow-up | Question | Again |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Converted, all 30.2 GiB | 4.39 s | 84.9 | 84.9 | 94.9 | 95.3 |
-| Converted, 22 GiB | 7.22 s | 51.4 | 65.7 | 83.1 | 92.1 |
-| Converted, 8 GiB | 8.73 s | 25.6 | 30.9 | 36.3 | 36.9 |
-| oQ4e, 27.2 of 44.6 GiB | 11.24 s | 38.3 | 47.9 | 64.8 | 73.2 |
-| oQ4e, 12 GiB | 12.74 s | 26.3 | 28.2 | 31.4 | 33.1 |
+| Converted, all 30.2 GiB | 4.39 s | 82.9 | 84.5 | 93.1 | 95.3 |
+| Converted, 22 GiB | 7.15 s | 56.5 | 64.5 | 82.7 | 92.0 |
+| Converted, 8 GiB | 9.10 s | 26.7 | 31.2 | 35.5 | 36.8 |
+| oQ4e, 27.2 of 44.6 GiB | 10.50 s | 41.9 | 48.0 | 64.6 | 73.8 |
+| oQ4e, 12 GiB | 12.61 s | 27.5 | 29.8 | 31.3 | 32.9 |
 
 The oQ4e file has no run with all experts in memory, so its layout was checked on a cut with its first 8 blocks: the same output with all, 4 and 1.7 GiB of experts. The file was written from Mistral's release with `tools/nemochonk_mlx_cut.py --blocks 40`, not downloaded.
 
@@ -22,7 +22,7 @@ Submitting each layer in parts costs about 4% when nothing has to be read.
 
 ### Reading ahead for prompts
 
-A chunk of 2,048 tokens uses about 280 of a layer's 512 experts. The runs above read every expert of the next layer ahead, or every one that its previous chunk had used. That was too much. At 22 GiB the long prompt read 23,604 experts and took 7.22 s. An earlier run without reading ahead, whose files may have been partly in macOS's cache, read 16,201 and took 6.32 s. The first chunk had filled free memory with experts that nothing used.
+A chunk of 2,048 tokens uses about 280 of a layer's 512 experts. The first version read every expert of the next layer ahead, or every one that its previous chunk had used. That was too much. At 22 GiB the long prompt read 23,604 experts and took 7.22 s. An earlier run without reading ahead, whose files may have been partly in macOS's cache, read 16,201 and took 6.32 s. The first chunk had filled free memory with experts that nothing used.
 
 Now only experts that the layer's previous chunk used are read ahead, and only as many as the SSD finishes before the layer's routing is known. That number adjusts itself. To compare, recorded picks from a real coding session (15,022 prompt tokens in long and short chunks) ran through the real store and SSD, with timed pauses in place of the GPU:
 
@@ -31,7 +31,7 @@ Now only experts that the layer's previous chunk used are read ahead, and only a
 | 22 GiB | 15.75 s, 28,897 read | 15.82 s, 43,742 read | 15.94 s, 31,612 read |
 | 8 GiB | 27.82 s, 81,824 read | 25.03 s, 95,393 read | 24.17 s, 85,029 read |
 
-One run each. So it helps when memory is short, and makes no difference when most experts are in memory.
+One run each. The table at the top has the kept version on the GPU. Against the first version, the long prompt took 7.15 instead of 7.22 s at 22 GiB with 16,894 experts read, and 9.10 instead of 8.73 s at 8 GiB. The oQ4e file took 10.50 instead of 11.24 s at 27.2 GiB, and 12.61 instead of 12.74 s at 12 GiB. So reading ahead helped a long session when memory was short, and otherwise the gain is fewer reads, not a clearly faster prompt.
 
 ### Ways to read the SSD
 
