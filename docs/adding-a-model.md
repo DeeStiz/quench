@@ -39,6 +39,8 @@ A folder with a GGUF model and no safetensors works like any other model folder 
 3. **Tokenizer.** `tokenizer.ggml.pre` names the split rules. Add it to `k_pre` in `src/tokenizer_hf.c` when it isn't there. The tokens and merges come from the file, and so does the chat template.
 4. **Weights.** F32 tensors become BF16 when they are read. BF16 ones are used in place. With `.group = 64` a packed matrix becomes MLX affine at 8 bits, so a family whose engine reads that needs no kernels for GGUF. Its planner sees the `.weight`, `.scales` and `.biases` too. Add `.change = QD_GGUF_AFFINE` when the engine reads only quantized matrices, so that BF16 and F32 ones are quantized too, and `.bits = 6` for codes of 6 bits. That can take more memory than the file, so large matrices need kernels that read the packed type, and the flag `QD_GGUF_IN_PLACE` to be left in the file. `qd_affine_packed` in [`src/affine_format.h`](../src/affine_format.h) gives such a matrix its format, and the shared projection and SwiGLU kernels take it, as in [`src/gguf_muse_glimmer.c`](../src/gguf_muse_glimmer.c). [`src/ggml_slices.h`](../src/ggml_slices.h) unpacks 16 weights of any type for a Metal kernel, and [`src/gguf_qwen4.c`](../src/gguf_qwen4.c) uses all of these. `qd_checkpoint_runnable` refuses a model with packed tensors that have neither and names their types.
 
+A `config.json` beside the GGUF file is ignored, because it can't say how the converter stored the weights. A `tokenizer_config.json` there is used.
+
 Add the family to `tests/gguf_model_test.c` when it uses a new flag, or to the test of its config. `tests/gguf_writer.h` writes small files for both.
 
 ## What fails, and how

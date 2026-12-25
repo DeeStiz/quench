@@ -298,6 +298,21 @@ static json_t *tokenizer_config_json(const qg_file *g) {
   return NULL;
 }
 
+// Whether the folder has weights that Quench reads before a GGUF file's.
+static int has_safetensors(const char *directory) {
+  static const char *const names[] = {"model.safetensors", "model.safetensors.index.json",
+                                      "consolidated.safetensors.index.json",
+                                      "quench_nemochonk.json"};
+  for (size_t i = 0; i < sizeof names / sizeof *names; ++i) {
+    char path[PATH_MAX];
+    struct stat st;
+    snprintf(path, sizeof path, "%s/%s", directory, names[i]);
+    if (!lstat(path, &st))
+      return 1;
+  }
+  return 0;
+}
+
 json_t *qd_load_model_json(const char *path, size_t flags, json_error_t *error) {
   const char *slash = strrchr(path, '/'), *name = slash ? slash + 1 : path;
   json_t *(*make)(const qg_file *) = !strcmp(name, "config.json")             ? config_json
@@ -306,7 +321,11 @@ json_t *qd_load_model_json(const char *path, size_t flags, json_error_t *error) 
   struct stat st;
   char directory[PATH_MAX], file[NAME_MAX + 1], why[JSON_ERROR_TEXT_LENGTH];
   snprintf(directory, sizeof directory, "%.*s", slash ? (int)(slash - path) : 1, slash ? path : ".");
-  if (!make || !stat(path, &st) || errno != ENOENT ||
+  const int own = !stat(path, &st) || errno != ENOENT;
+  // The original's config.json may be there too. It can't say how the converter
+  // stored the weights, so it only counts when Quench can't make one.
+  if (!make || (own && (make != config_json || has_safetensors(directory) ||
+                        !qd_gguf_known(directory))) ||
       !qd_gguf_find(directory, file, why, sizeof why))
     return json_load_file(path, flags, error);
   json_t *made = NULL;

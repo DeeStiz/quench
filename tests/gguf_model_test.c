@@ -160,6 +160,11 @@ static writer qwen3(uint32_t type) {
 
 // ---- Tests ------------------------------------------------------------------
 
+static void write_text(const char *path, const char *text) {
+  FILE *f = fopen(path, "w");
+  assert(f && fputs(text, f) >= 0 && !fclose(f));
+}
+
 static void test_settings(void) {
   const char *dir = folder("plain");
   writer w = qwen3(QG_TYPE_BF16);
@@ -182,13 +187,25 @@ static void test_settings(void) {
   assert(!json_object_get(c, "bos_token"));
   json_decref(c);
 
-  // No other file is made up, and one that is there wins.
+  // No other file is made up.
   assert(!qd_load_model_json(in("plain", "params.json"), 0, &e));
-  FILE *f = fopen(in("plain", "config.json"), "w");
-  assert(f && fputs("{\"own\": 1}", f) >= 0 && !fclose(f));
+  // The original's config.json knows nothing of the converter's changes. It counts
+  // only for weights that are not the GGUF file's.
+  write_text(in("plain", "config.json"), "{\"own\": 1}");
+  c = qd_load_model_json(in("plain", "config.json"), 0, &e);
+  assert(!json_object_get(c, "own") && json_integer_value(json_object_get(c, "hidden_size")) == WIDTH);
+  json_decref(c);
+  write_text(in("plain", "model.safetensors"), "");
   c = qd_load_model_json(in("plain", "config.json"), 0, &e);
   assert(json_object_get(c, "own") && json_object_size(c) == 1);
   json_decref(c);
+  assert(!unlink(in("plain", "model.safetensors")));
+  // Other files that are there win.
+  write_text(in("plain", "tokenizer_config.json"), "{\"own\": 1}");
+  c = qd_load_model_json(in("plain", "tokenizer_config.json"), 0, &e);
+  assert(json_object_get(c, "own") && json_object_size(c) == 1);
+  json_decref(c);
+  assert(!unlink(in("plain", "tokenizer_config.json")));
   assert(!unlink(in("plain", "config.json")));
 
   assert(qd_gguf_known(dir));
@@ -354,6 +371,11 @@ static void test_folders(void) {
   assert(!qd_gguf_known(in("other", "")));
   json_error_t e;
   assert(!qd_load_model_json(in("other", "config.json"), 0, &e) && strstr(e.text, "'flint'"));
+  write_text(in("other", "config.json"), "{\"own\": 1}");
+  config = qd_load_model_json(in("other", "config.json"), 0, &e);
+  assert(json_object_get(config, "own"));
+  json_decref(config);
+  assert(!unlink(in("other", "config.json")));
   folder("empty");
   assert(!qd_gguf_known(in("empty", "")));
 }

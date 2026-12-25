@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import eval_tasks  # noqa: E402
 
 # The top-k each family's server uses by default (src/provider_policy.c).
-TOP_K = {"qwen4": 20, "qwen35": 20, "gemma4": 64, "muse_glimmer": 64}
+TOP_K = {"qwen4": 20, "qwen3_5": 20, "gemma4": 64, "muse_glimmer": 64}
 
 CASES = {
     "patch": (
