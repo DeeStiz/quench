@@ -217,5 +217,8 @@ void qd_model_own_state(qd_model *m, int batch);
 int qd_model_reset_state(qd_model *m);
 int qd_bind_weight(qd_model *m, const char *name, uint32_t handle,
                    uint64_t size, uint32_t remainder);
+// The type and shape of a bound weight, which preparing then checks.
+void qd_db_set_meta(qd_model *m, const char *name, uint8_t dtype, uint32_t rank,
+                    uint64_t rows, uint64_t columns);
 
 #endif

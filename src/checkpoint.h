@@ -36,9 +36,10 @@ typedef struct qd_stored {
   uint32_t type;                // GGML type
   uint16_t groups, heads;       // key heads, and the value heads they share
   uint8_t change;               // QD_GGUF_* (src/gguf_model.h)
-  // The matrix is packed and becomes MLX affine, 8 bits with a scale and a bias for
-  // this many inputs. Its .weight, .scales and .biases have the same offset. Or 0.
+  // The matrix becomes MLX affine with codes of `bits` and a scale and a bias for
+  // `group` inputs. Its .weight, .scales and .biases have the same offset. Or 0.
   uint16_t group;
+  uint8_t bits;
 } qd_stored;
 
 typedef struct {
@@ -50,6 +51,7 @@ typedef struct {
   uint64_t columns; // second dimension, or 0 for scalars and vectors
   uint32_t rank;
   uint8_t component, dtype;
+  uint8_t in_place; // packed in GGML blocks, which the family's kernels read
   // Set when the bytes in the file aren't the tensor. offset is then only its
   // place among the others.
   qd_stored *stored;

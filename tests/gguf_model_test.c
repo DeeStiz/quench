@@ -523,20 +523,20 @@ static void test_changes(void) {
   for (int h = 0; h < HEADS; ++h)
     wide[k_stored_at[h]] = -expf((float)h / 4);
   read_back(wide, HEADS * 4, (qd_stored){{0}, {HEADS * 4}, QG_TYPE_F32, GROUPS, HEADS,
-                                         QD_GGUF_HEAD_ROWS | QD_GGUF_MINUS_EXP, 0}, HEADS, out, HEADS * 2);
+                                         QD_GGUF_HEAD_ROWS | QD_GGUF_MINUS_EXP, 0, 0}, HEADS, out, HEADS * 2);
   for (int h = 0; h < HEADS; ++h)
     assert(widen(out[h]) == (float)h / 4);
 
   for (int i = 0; i < 4; ++i)
     wide[i] = 1.0f + (float)(i - 2) / 16;
-  read_back(wide, 16, (qd_stored){{0}, {16}, QG_TYPE_F32, 0, 0, QD_GGUF_PLUS_ONE, 0}, 4, out, 8);
+  read_back(wide, 16, (qd_stored){{0}, {16}, QG_TYPE_F32, 0, 0, QD_GGUF_PLUS_ONE, 0, 0}, 4, out, 8);
   for (int i = 0; i < 4; ++i)
     assert(widen(out[i]) == (float)(i - 2) / 16);
 
   // Nearest, and to the even one halfway.
   const uint32_t bits[] = {0x3f808000, 0x3f818000, 0x3f808001, 0x3f807fff};
   static const uint16_t nearest[] = {0x3f80, 0x3f82, 0x3f81, 0x3f80};
-  read_back(bits, 16, (qd_stored){{0}, {16}, QG_TYPE_F32, 0, 0, 0, 0}, 4, out, 8);
+  read_back(bits, 16, (qd_stored){{0}, {16}, QG_TYPE_F32, 0, 0, 0, 0, 0}, 4, out, 8);
   assert(!memcmp(out, nearest, sizeof nearest));
 
   // Two rows for each head, after as many rows that keep their order.
@@ -546,7 +546,7 @@ static void test_changes(void) {
     for (int r = 0; r < 2; ++r)
       raw[2 * HEADS + 2 * k_stored_at[h] + r] = (uint16_t)(2 * HEADS + 2 * h + r);
   read_back(raw, sizeof raw, (qd_stored){{0}, {sizeof raw}, QG_TYPE_BF16, GROUPS, HEADS,
-                                         QD_GGUF_HEAD_LAST_ROWS, 0}, 4 * HEADS, out, sizeof raw);
+                                         QD_GGUF_HEAD_LAST_ROWS, 0, 0}, 4 * HEADS, out, sizeof raw);
   for (int r = 0; r < 4 * HEADS; ++r)
     assert(out[r] == r);
 
@@ -554,34 +554,32 @@ static void test_changes(void) {
   for (int i = 0; i < 4 * HEADS; ++i)
     raw[i / (2 * HEADS) * 2 * HEADS + 2 * k_stored_at[i / 2 % HEADS] + i % 2] = (uint16_t)i;
   read_back(raw, sizeof raw, (qd_stored){{0}, {sizeof raw}, QG_TYPE_BF16, GROUPS, HEADS,
-                                         QD_GGUF_HEAD_COLUMNS, 0}, 2, out, sizeof raw);
+                                         QD_GGUF_HEAD_COLUMNS, 0, 0}, 2, out, sizeof raw);
   for (int i = 0; i < 4 * HEADS; ++i)
     assert(out[i] == i);
 
   // The right half of two rows, and a tensor in two places.
   for (int i = 0; i < 8; ++i)
     raw[i] = (uint16_t)i;
-  read_back(raw, 16, (qd_stored){{0}, {16}, QG_TYPE_BF16, 0, 0, QD_GGUF_RIGHT, 0}, 2, out, 8);
+  read_back(raw, 16, (qd_stored){{0}, {16}, QG_TYPE_BF16, 0, 0, QD_GGUF_RIGHT, 0, 0}, 2, out, 8);
   assert(out[0] == 2 && out[1] == 3 && out[2] == 6 && out[3] == 7);
-  read_back(raw, 16, (qd_stored){{8, 2}, {4, 4}, QG_TYPE_BF16, 0, 0, 0, 0}, 2, out, 8);
+  read_back(raw, 16, (qd_stored){{8, 2}, {4, 4}, QG_TYPE_BF16, 0, 0, 0, 0, 0}, 2, out, 8);
   assert(out[0] == 4 && out[1] == 5 && out[2] == 1 && out[3] == 2);
 
   // A Q3_K block holds two heads of 128, so its columns can't change places.
-  qd_stored packed = {{0}, {110}, QG_TYPE_Q3_K, 1, 2, QD_GGUF_HEAD_COLUMNS, 0};
+  qd_stored packed = {{0}, {110}, QG_TYPE_Q3_K, 1, 2, QD_GGUF_HEAD_COLUMNS, 0, 0};
   int fd = open("/dev/null", O_RDONLY);
   assert(qd_gguf_read(fd, &packed, 1, 110, raw) && errno == ENOTSUP);
   close(fd);
 }
 
-// Qwen4 joins four projections and counts its draft layer after the others.
-static void test_qwen4(void) {
-  enum { ROWS = 12288, COLUMNS = 2, VALUE_HEADS = 32, KEY_HEADS = 16 };
-  const char *dir = folder("qwen4");
+// Two layers, linear and full attention, and a draft layer.
+static writer qwen4(void) {
   writer w = new_writer("qwen4exp");
   set_int(&w, "qwen4exp.block_count", 3);
   set_int(&w, "qwen4exp.nextn_predict_layers", 1);
-  set_int(&w, "qwen4exp.ssm.group_count", KEY_HEADS);
-  set_int(&w, "qwen4exp.ssm.time_step_rank", VALUE_HEADS);
+  set_int(&w, "qwen4exp.ssm.group_count", 16);
+  set_int(&w, "qwen4exp.ssm.time_step_rank", 32);
   set_int(&w, "qwen4exp.attention.key_length", 256);
   set_int(&w, "qwen4exp.rope.dimension_count", 64);
   set_float(&w, "qwen4exp.rope.freq_base", 1e7f);
@@ -590,6 +588,14 @@ static void test_qwen4(void) {
   set_list(&w, "qwen4exp.ple.layers", QG_META_INT32, 1), put32(&w.settings, 1);
   set_list(&w, "qwen4exp.attention.recurrent_layers", QG_META_INT32, 3);
   put32(&w.settings, 1), put32(&w.settings, 0), put32(&w.settings, 0);
+  return w;
+}
+
+// Qwen4 joins four projections and counts its draft layer after the others.
+static void test_qwen4(void) {
+  enum { ROWS = 12288, COLUMNS = 2 };
+  const char *dir = folder("qwen4");
+  writer w = qwen4();
   uint16_t *rows = malloc(ROWS * COLUMNS * 2);
   assert(rows);
   for (int r = 0; r < ROWS; ++r)
@@ -644,6 +650,96 @@ static void test_qwen4(void) {
   assert(find(k, "mtp.fc_hidden.weight")->columns == 2 && hidden[0] == 1 && hidden[2] == 3);
   free(hidden);
   qd_checkpoint_close(k);
+}
+
+// The largest error of the MLX matrix that a stored one becomes, in steps of its codes,
+// against ggml's values of the same bytes.
+static float affine_error(const qd_checkpoint *c, const char *stem, int fd, uint32_t bits,
+                          uint32_t group, const uint8_t *data, uint64_t values) {
+  char names[3][160];
+  static const char *const fields[] = {"weight", "scales", "biases"};
+  for (int i = 0; i < 3; ++i)
+    snprintf(names[i], sizeof names[i], "%s.%s", stem, fields[i]);
+  const qd_tensor *t = find(c, names[0]), *scale = find(c, names[1]), *bias = find(c, names[2]);
+  assert(t->rank == 2 && t->dtype == QD_TYPE_U32 && t->stored->bits == bits);
+  assert(t->stored->group == group && t->rows * scale->columns * group == values);
+  assert(t->bytes == values * bits / 8 && scale->bytes == values / group * 2);
+  uint8_t *codes = malloc(t->bytes);
+  uint16_t *scales = malloc(scale->bytes), *biases = malloc(bias->bytes);
+  uint16_t *want = malloc(values * 2);
+  assert(codes && scales && biases && want);
+  assert(!qd_gguf_read_affine(fd, t->stored, t->rows, values / t->rows, codes, scales, biases));
+  assert(!qd_ggml_unpack(t->stored->type, data, values, want));
+  float worst = 0;
+  for (uint64_t i = 0; i < values; ++i) {
+    const uint64_t bit = i * bits;
+    const uint32_t code = (codes[bit / 8] | (bit % 8 + bits > 8 ? codes[bit / 8 + 1] << 8 : 0)) >>
+                          bit % 8 & ((1u << bits) - 1);
+    const float step = widen(scales[i / group]);
+    const float off = fabsf(step * (float)code + widen(biases[i / group]) - widen(want[i]));
+    worst = fmaxf(worst, step ? off / step : off);
+  }
+  free(codes), free(scales), free(biases), free(want);
+  return worst;
+}
+
+// All of Qwen4's matrices become the MLX ones that its graph reads, whatever their
+// type, except the experts, which stay in the file.
+static void test_qwen4_affine(void) {
+  enum { ROWS = 12288, COLUMNS = 64, INPUTS = 256 };
+  const char *dir = folder("qwen4-affine");
+  writer w = qwen4();
+  uint64_t bytes = 0, head_bytes = 0;
+  uint8_t *index = fill(QG_TYPE_Q4_K, 4 * INPUTS, &bytes);
+  uint8_t *head = fill(QG_TYPE_Q6_K, 5 * INPUTS, &head_bytes);
+  uint16_t *rows = malloc(ROWS * COLUMNS * 2);
+  float gate[INPUTS];
+  assert(rows);
+  for (int i = 0; i < ROWS * COLUMNS; ++i)
+    rows[i] = (uint16_t)(i / COLUMNS);
+  for (int i = 0; i < INPUTS; ++i)
+    gate[i] = (float)(i % 128); // BF16 holds these
+  tensor(&w, "output.weight", QG_TYPE_Q6_K, INPUTS, 5, head, head_bytes);
+  tensor(&w, "blk.0.attn_qkv_gate.weight", QG_TYPE_BF16, COLUMNS, ROWS, rows, ROWS * COLUMNS * 2);
+  tensor(&w, "blk.0.ffn_gate_inp_shexp.weight", QG_TYPE_F32, 0, INPUTS, gate, sizeof gate);
+  tensor(&w, "blk.0.ffn_gate_exps.weight", QG_TYPE_Q3_K, INPUTS, 4, NULL, 4 * 110);
+  tensor(&w, "blk.0.ffn_down_shexp.weight", QG_TYPE_Q4_K, INPUTS, 4, index, bytes);
+  tensor(&w, "blk.1.indexer.q_proj.weight", QG_TYPE_Q4_K, INPUTS, 2, index, bytes / 2);
+  tensor(&w, "blk.1.indexer.k_proj.weight", QG_TYPE_Q4_K, INPUTS, 2, index + bytes / 2,
+         bytes / 2);
+  finish(&w, in("qwen4-affine", "a.gguf"));
+
+  qd_checkpoint *c = qd_checkpoint_open(dir, g_error, sizeof g_error);
+  if (!c || qd_checkpoint_runnable(c, g_error, sizeof g_error))
+    fprintf(stderr, "%s\n", g_error);
+  assert(c && qd_checkpoint_count(c) == 6 * 3 + 1);
+  assert(!qd_checkpoint_runnable(c, g_error, sizeof g_error));
+  const qd_tensor *t = find(c, LAYER "0.mlp.switch_mlp.gate_proj.weight");
+  assert(t->in_place && !t->stored && t->dtype == QD_TYPE_GGML + QG_TYPE_Q3_K && t->bytes == 440);
+  int fd = open(in("qwen4-affine", "a.gguf"), O_RDONLY);
+  assert(fd >= 0);
+  assert(affine_error(c, "language_model.lm_head", fd, 6, 64, head, 5 * INPUTS) <= 1.0f);
+  assert(affine_error(c, LAYER "0.mlp.shared_expert.down_proj", fd, 8, 128, index, 4 * INPUTS) <= 1.0f);
+  // The two parts of the index follow each other.
+  assert(affine_error(c, LAYER "1.self_attn.indexer.index_qk_proj", fd, 8, 64, index, 4 * INPUTS) <=
+         1.0f);
+
+  // Rows of one value have it as their bias, and still go to their heads' places.
+  uint8_t *codes = malloc(8192 * COLUMNS);
+  uint16_t scales[8192], biases[8192];
+  assert(codes);
+  t = find(c, LAYER "0.linear_attn.in_proj_qkv.weight");
+  assert(t->rows == 8192 && !qd_gguf_read_affine(fd, t->stored, 8192, COLUMNS, codes, scales, biases));
+  assert(!scales[5000] && biases[4095] == 4095 && biases[4096] == 4096);
+  assert(biases[4096 + 128] == 4096 + 16 * 128 && biases[4096 + 2 * 128] == 4096 + 128);
+  t = find(c, LAYER "0.mlp.shared_expert_gate.weight");
+  assert(t->rows == 1 && t->columns == INPUTS / 4);
+  assert(!qd_gguf_read_affine(fd, t->stored, 1, INPUTS, codes, scales, biases));
+  for (int i = 0; i < INPUTS; ++i)
+    assert(fabsf(widen(scales[i / 64]) * codes[i] + widen(biases[i / 64]) - gate[i]) < 0.5f);
+  close(fd);
+  free(codes), free(rows), free(index), free(head);
+  qd_checkpoint_close(c);
 }
 
 static void set_sizes(writer *w, const char *key, uint32_t count, uint32_t first, uint32_t step) {
@@ -719,15 +815,16 @@ int main(void) {
   test_tokenizer();
   test_changes();
   test_qwen4();
+  test_qwen4_affine();
   test_ngrams();
   static const char *const files[] = {
       "plain/Some-Model.gguf", "packed/a.gguf", "affine/a.gguf", "beside/model.gguf", "beside/mmproj-model.gguf",
       "beside/draft.gguf", "beside/other.gguf", "split/m-00001-of-00002.gguf",
       "split/m-00002-of-00002.gguf", "settings-first/m-00001-of-00002.gguf",
       "settings-first/m-00002-of-00002.gguf", "unknown/a.gguf", "other/a.gguf", "rules/a.gguf",
-      "qwen4/a.gguf", "ngrams/a.gguf", "values"};
+      "qwen4/a.gguf", "qwen4-affine/a.gguf", "ngrams/a.gguf", "values"};
   static const char *const folders[] = {"plain", "packed", "affine", "beside", "split", "unknown", "settings-first",
-                                        "other", "empty", "rules", "qwen4", "ngrams"};
+                                        "other", "empty", "rules", "qwen4", "qwen4-affine", "ngrams"};
   for (size_t i = 0; i < sizeof files / sizeof *files; ++i)
     assert(!unlink(in(files[i], "")));
   for (size_t i = 0; i < sizeof folders / sizeof *folders; ++i)

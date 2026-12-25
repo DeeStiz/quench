@@ -1068,6 +1068,7 @@ static void moe_grouped(qd_model *m, const moe *e, uint32_t x, uint32_t out,
     uint32_t sh_hidden = qd_db_alloc(m, rows * 512 * 2);
     uint32_t sh_out = qd_db_alloc(m, rows * HIDDEN * 2);
     const uint32_t *g = e->glu, *d = e->down;
+    const qd_expert_kernels *glu = e->expert[0].packed, *down = e->expert[2].packed;
     // Interval 1: router + shared expert GLU + shared gate (all read x only, zero barriers between them).
     OP(m, routers[rows], B(x, e->gate, logits), P(HIDDEN, 256), 256 / 2, 1, 1, 64);
     unsigned groups = qd_plan.active ? qd_plan.expert[rows] : 2;
@@ -1082,11 +1083,12 @@ static void moe_grouped(qd_model *m, const moe *e, uint32_t x, uint32_t out,
        NONE, HIDDEN / 4, 1, 1, 64);
     // Interval 3: pure Q4 routed GLU (fused gate+up sharing x loads).
     uint32_t hidden = qd_db_alloc(m, rows * 8 * 512 * 2);
-    OP(m, "moe_routed_glu",
+    OP(m, glu ? glu->glu : "moe_routed_glu",
        B(x, g[0], g[1], g[2], g[3], g[4], g[5], ids, hidden),
        NONE, 512 / 4, 8, rows, 128);
     // Interval 4: pure Q4 routed down fused with weighted combine + shared sum.
-    OP(m, m->rows_mtp ? "moe_routed_down_parallel" : "moe_routed_down_combine",
+    OP(m, down ? down->down[m->rows_mtp]
+       : m->rows_mtp ? "moe_routed_down_parallel" : "moe_routed_down_combine",
        B(hidden, d[0], d[1], d[2], ids, probs, sh_out, out),
        NONE, HIDDEN / (m->rows_mtp ? 2 : 4), rows, 1, m->rows_mtp ? 256 : 128);
     return;
@@ -1162,7 +1164,8 @@ static uint32_t linear_grouped(qd_model *m, uint32_t x, const affine *a,
     static const char *const staged[9] = {[4] = "affine_staged_q4",
                                           [6] = "affine_staged_q6",
                                           [8] = "affine_staged_q8"};
-    OP(m, staged[a->bits], B(x, a->w, a->s, a->b, y, owner, runs),
+    OP(m, a->packed ? a->packed->prompt_linear : staged[a->bits],
+       B(x, a->w, a->s, a->b, y, owner, runs),
        P(k, n, capacity, a->group, 32 / tile, 1), n / 64, bound, 1, 128);
   } else {
     OP(m, "affine_projection", B(x, a->w, a->s, a->b, y, owner, total),
@@ -1221,7 +1224,7 @@ static void moe_large(qd_model *m, const moe *e, uint32_t x, uint32_t out,
       return (void)qd_db_fail(m, "the routed gate/up projections are not Q4");
     act = qd_db_alloc(m, (uint64_t)capacity * g->n * 2);
     if (m->fast_decode)
-      OP(m, "affine_staged_q4_glu_dual32",
+      OP(m, g->packed ? g->packed->prompt_glu : "affine_staged_q4_glu_dual32",
          B(x, g->w, g->s, g->b, act, owner, runs, u->w, u->s, u->b, source),
          P(g->k, g->n, capacity, g->group, 32 / tile, 1), g->n / 32, bound, 1, 128);
     else
@@ -1298,13 +1301,15 @@ void qd_db_moe_block(qd_model *m, const moe *e, uint32_t x, uint32_t out,
     trellis_moe(m, e, x, out, rows);
     return;
   }
+  // The fused fast-decode kernels read Q8 g128 or Q4 g64; the non-fast
+  // moe_one_* fallback reads Q8 g128 only.
+  int q8 = shared_q8(e), q4 = !q8 && shared_q4(e);
+  if (e->expert[0].packed && !(m->fast_decode && (q8 || q4)))
+    return (void)qd_db_fail(m, "packed experts need the fused kernels");
   if (rows > 8) {
     moe_large(m, e, x, out, rows);
     return;
   }
-  // The fused fast-decode kernels read Q8 g128 or Q4 g64; the non-fast
-  // moe_one_* fallback reads Q8 g128 only.
-  int q8 = shared_q8(e), q4 = !q8 && shared_q4(e);
   if ((rows > 1 && !m->verify_rows) ||
       !(q8 || (q4 && m->fast_decode && rows <= QD_VERIFY_ROWS))) {
     moe_grouped(m, e, x, out, rows);
@@ -1320,6 +1325,7 @@ void qd_db_moe_block(qd_model *m, const moe *e, uint32_t x, uint32_t out,
     uint32_t sh_hidden = qd_db_alloc(m, rows * 512 * 2);
     uint32_t sh_out = qd_db_alloc(m, rows * HIDDEN * 2);
     const uint32_t *g = e->glu, *d = e->down;
+    const qd_expert_kernels *glu = e->expert[0].packed, *down = e->expert[2].packed;
     // Interval 1: router + shared expert GLU + shared gate (all read x only, zero barriers between them).
     OP(m, routers[rows], B(x, e->gate, logits), P(HIDDEN, 256), 256 / 2, 1, 1, 64);
     unsigned groups = qd_plan.active ? qd_plan.expert[rows] : 2;
@@ -1338,11 +1344,12 @@ void qd_db_moe_block(qd_model *m, const moe *e, uint32_t x, uint32_t out,
          NONE, HIDDEN / 4, 1, 1, 64);
     // Interval 3: pure Q4 routed GLU (fused gate+up sharing x loads).
     uint32_t hidden = qd_db_alloc(m, rows * 8 * 512 * 2);
-    OP(m, "moe_routed_glu",
+    OP(m, glu ? glu->glu : "moe_routed_glu",
        B(x, g[0], g[1], g[2], g[3], g[4], g[5], ids, hidden),
        NONE, 512 / 4, 8, rows, 128);
     // Interval 4: pure Q4 routed down fused with weighted combine + shared sum.
-    OP(m, m->rows_mtp ? "moe_routed_down_parallel" : "moe_routed_down_combine",
+    OP(m, down ? down->down[m->rows_mtp]
+       : m->rows_mtp ? "moe_routed_down_parallel" : "moe_routed_down_combine",
        B(hidden, d[0], d[1], d[2], ids, probs, sh_out, out),
        NONE, HIDDEN / (m->rows_mtp ? 2 : 4), rows, 1, m->rows_mtp ? 256 : 128);
     return;

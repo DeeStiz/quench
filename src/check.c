@@ -4,6 +4,7 @@
 #include "check.h"
 #include "cli.h"
 #include "docs_url.h"
+#include "gguf_model.h"
 #ifdef __APPLE__
 #include "program_path.h"
 #include <unistd.h>
@@ -624,6 +625,8 @@ int quench_check_main(int argc, char **argv) {
         caps_bits &= ~(uint32_t)(QD_CAP_IMAGE | QD_CAP_AUDIO | QD_CAP_VIDEO);
       json_decref(cfg);
     }
+    if (qd_gguf_known(dir)) // no table has a family's encoders
+      caps_bits &= ~(uint32_t)(QD_CAP_IMAGE | QD_CAP_AUDIO | QD_CAP_VIDEO);
     char caps[256];
     capability_list(caps_bits, caps, sizeof caps);
     printf("%s: %s\n  Can: %s\n", dir, f->display_name, caps);

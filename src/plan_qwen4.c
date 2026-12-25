@@ -286,6 +286,8 @@ static int builder_scratch(const qd_plan_source *s, const qd_plan_settings *o,
     if (remainder && !quantized_group(s->checkpoint, t->name))
       remainder = 0; // binder copies unaligned non-quantized tensors
     rc = plan_bind_tensor(m, &st, name, bytes, remainder);
+    if (!rc && t->in_place) // the type picks the kernels
+      qd_db_set_meta(m, name, t->dtype, t->rank, t->rows, t->columns);
     if (!rc && contains(name, ".self_attn.indexer.index_qk_proj.") &&
         (ends_with(name, ".weight") || ends_with(name, ".scales") ||
          ends_with(name, ".biases")) &&

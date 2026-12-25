@@ -174,7 +174,8 @@ static int copy_tensors(qd_weights *w, int fd, const qd_bind_record *records, ui
     if (t->stored && t->stored->group) { // .biases, .scales, .weight
       if (end - j < 3 || t[1].offset != t->offset || t[2].offset != t->offset)
         return fail(error, size, "%s: its other tensors are missing%s", t->name, "");
-      if (qd_gguf_read_affine(fd, t->stored, t->rows, 4 * t[2].columns, stage_data(t[2].handle),
+      if (qd_gguf_read_affine(fd, t->stored, t->rows, t[1].columns * t->stored->group,
+                              stage_data(t[2].handle),
                               stage_data(t[1].handle), stage_data(t->handle)))
         status = fail(error, size, "cannot read %s: %s", t[2].name, strerror(errno));
       j += 2;

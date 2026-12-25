@@ -2,6 +2,8 @@
 // barrier plan as the Python runner's rows == 1 path (tools/native_forward.py,
 // tools/native_stages.py, tools/native_ple.py, tools/native_vocabulary.py).
 #include "decode_build_internal.h"
+#include "ggml_types.h"
+#include "gguf.h"
 
 tune_plan qd_plan;
 
@@ -342,8 +344,35 @@ static void resolve_affine(qd_model *m, affine *a, const char *base,
                experts == 1 ? 0 : groups);
   check_weight(m, b, QD_TYPE_BF16, rows, experts == 1 ? groups : n,
                experts == 1 ? 0 : groups);
-  *a = (affine){w->handle, s->handle, b->handle, k, n, (uint32_t)found_bits,
-                (uint32_t)found_group, 0, 0, 0, 0};
+  *a = (affine){.w = w->handle, .s = s->handle, .b = b->handle, .k = k, .n = n,
+                .bits = (uint32_t)found_bits, .group = (uint32_t)found_group};
+}
+
+#define X(TYPE, NAME)                                                          \
+  {TYPE, "moe_routed_glu_" #NAME,                                              \
+   {"moe_routed_down_combine_" #NAME, "moe_routed_down_parallel_" #NAME},      \
+   "affine_staged_" #NAME "_glu_dual32", "affine_staged_" #NAME},
+static const qd_expert_kernels k_packed[] = {QD_GGML_TYPES(X)};
+#undef X
+
+// Routed experts [experts, n, k] in ggml's blocks, or 0 when these are MLX's.
+static int resolve_packed(qd_model *m, affine *a, const char *base, uint32_t experts,
+                          uint32_t k, uint32_t n) {
+  const binding *w = find(m, "%s.weight", base);
+  if (!w || w->dtype < QD_TYPE_GGML)
+    return 0;
+  uint64_t values = 0, bytes = 0, shape[] = {k, n, experts};
+  for (size_t i = 0; i < sizeof k_packed / sizeof *k_packed; ++i)
+    if (w->dtype == QD_TYPE_GGML + k_packed[i].type &&
+        !qg_tensor_bytes(k_packed[i].type, 3, shape, &values, &bytes) && w->size == bytes &&
+        w->rows == experts && w->columns == n && w->rank == 3) {
+      *a = (affine){.w = w->handle, .s = w->handle, .b = w->handle, .k = k, .n = n,
+                    .bits = 4, .group = 64, .packed = &k_packed[i]};
+      return 1;
+    }
+  if (!m->error[0])
+    qd_db_fail(m, "unexpected packed layout %s", base);
+  return 1;
 }
 
 static void resolve_hyper(qd_model *m, hyper *h, const char *base, int inject) {
@@ -465,13 +494,17 @@ static void resolve_layer(qd_model *m, layer *l, uint32_t kind,
                family ? "shared_expert" : "switch_mlp", parts[j]);
       // The shared expert is Q8 g128 in oQ exports and Q4 g64 in mlx-lm's;
       // moe_block sends any other format through the generic grouped path.
-      resolve_affine(m, &a, name, "", family ? 1 : 256, down ? 512 : HIDDEN,
-                     down ? HIDDEN : 512, family ? 0 : 4, family ? 0 : 64);
+      uint32_t k = down ? 512 : HIDDEN, n = down ? HIDDEN : 512;
+      if (family || !resolve_packed(m, &a, name, 256, k, n))
+        resolve_affine(m, &a, name, "", family ? 1 : 256, k, n, family ? 0 : 4,
+                       family ? 0 : 64);
       uint32_t *out = down ? e->down + 3 * family : e->glu + 6 * family + 3 * j;
       out[0] = a.w, out[1] = a.s, out[2] = a.b;
       (family ? e->shared : e->expert)[j] = a;
     }
   }
+  if (e->expert[0].packed != e->expert[1].packed && !m->error[0])
+    qd_db_fail(m, "%s: gate_proj and up_proj have different types", base);
   // ForwardDevice.aligned_weight copies of the shared down projection, bound
   // as "<name>@aligned" when the file-backed tensor is byte aligned.
   static const char *const suffixes[] = {"weight", "scales", "biases"};

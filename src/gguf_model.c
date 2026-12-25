@@ -343,7 +343,7 @@ static int append(lister *l, const char *name, qd_tensor made, const qd_stored *
   return 0;
 }
 
-// The three tensors that an MLX file has for a matrix of 8-bit codes.
+// The three tensors that an MLX file has for a quantized matrix.
 static int append_affine(lister *l, const char *name, qd_tensor made, const qd_stored *s) {
   static const char *const fields[] = {"weight", "scales", "biases"};
   const size_t stem = strlen(name) - strlen(fields[0]);
@@ -352,7 +352,7 @@ static int append_affine(lister *l, const char *name, qd_tensor made, const qd_s
     char field[256];
     snprintf(field, sizeof field, "%.*s%s", (int)stem, name, fields[i]);
     made.dtype = i ? QD_TYPE_BF16 : QD_TYPE_U32;
-    made.columns = i ? inputs / s->group : inputs / 4;
+    made.columns = i ? inputs / s->group : inputs * s->bits / 32;
     made.bytes = made.rows * made.columns * (i ? 2 : 4);
     if (append(l, field, made, s))
       return -1;
@@ -388,28 +388,46 @@ static int add(lister *l, const char *prefix, const char *layer, const qd_gguf_n
   qd_gguf_listing *out = l->out;
   const uint64_t offset = s->data + t->offset + n->first * row_bytes, stored = rows * row_bytes;
 
-  qd_tensor *last = out->count ? &out->tensors[out->count - 1] : NULL;
+  const int affine = n->group && (n->change & QD_GGUF_AFFINE || dtype >= QD_TYPE_GGML) &&
+                     rank == 2 && row_values % n->group == 0 && qd_ggml_unpacks(t->type);
+  const uint8_t change = (uint8_t)(n->change & 127); // the rest is no change of the values
+  const uint32_t made_before = affine ? 3 : 1;
+  qd_tensor *last = out->count >= made_before ? &out->tensors[out->count - made_before] : NULL;
+  if (last && affine && !strcmp(last->name, name)) {
+    // The rows that follow, in each of the three.
+    if (!last->stored || last->stored->bytes[1] || last->stored->type != t->type ||
+        last->shard != s->file || last->stored->bytes[0] / last->rows != row_bytes ||
+        change || last->stored->change)
+      return fail(l->error, l->size, "%s: its parts differ", name);
+    for (int i = 0; i < 3; ++i) {
+      last[i].bytes += last[i].bytes / last[i].rows * rows;
+      last[i].rows += rows;
+      last[i].stored->offset[1] = offset, last[i].stored->bytes[1] = stored;
+    }
+    return 0;
+  }
   if (last && !strcmp(last->name, name)) {
     // The rows that follow. Both parts are whole tensors of one type and file.
     if (last->dtype != dtype || last->columns != (rank > 1 ? row_values : 0) ||
-        last->shard != s->file || last->stored || n->change || t->type == QG_TYPE_F32)
+        last->shard != s->file || last->stored || change || t->type == QG_TYPE_F32)
       return fail(l->error, l->size, "%s: its parts differ", name);
     if (!(last->stored = malloc(sizeof *last->stored)))
       return fail(l->error, l->size, "out of memory");
-    *last->stored = (qd_stored){{last->offset, offset}, {last->bytes, stored}, t->type, 0, 0, 0, 0};
+    *last->stored = (qd_stored){{last->offset, offset}, {last->bytes, stored}, t->type, 0, 0, 0, 0, 0};
     last->rows += rows;
     last->bytes += bytes;
     return 0;
   }
   qd_tensor made = {.shard = s->file, .offset = offset, .bytes = bytes,
                     .rows = rows, .rank = rank, .dtype = dtype,
+                    .in_place = dtype >= QD_TYPE_GGML && n->change & QD_GGUF_IN_PLACE &&
+                                qd_ggml_unpacks(t->type),
                     .columns = t->dims > 2 ? t->shape[t->dims - 2] : rank > 1 ? row_values : 0};
-  uint8_t change = (uint8_t)(n->change & ~(QD_GGUF_ONE_ROW | QD_GGUF_LAST_AXIS));
-  qd_stored how = {{offset, 0}, {stored, 0}, t->type, l->groups, l->heads, change, n->group};
-  if (n->group && dtype >= QD_TYPE_GGML && rank == 2 && row_values % n->group == 0 &&
-      qd_ggml_unpacks(t->type))
+  qd_stored how = {{offset, 0}, {stored, 0}, t->type, l->groups, l->heads, change, 0, 0};
+  if (affine) {
+    how.group = n->group, how.bits = n->bits ? n->bits : 8;
     return append_affine(l, name, made, &how);
-  how.group = 0;
+  }
   return append(l, name, made, change || t->type == QG_TYPE_F32 ? &how : NULL);
 }
 

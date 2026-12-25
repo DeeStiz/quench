@@ -1,4 +1,5 @@
 #include "decode_graph.h"
+#include "ggml_types.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -11,6 +12,14 @@
 // kernel in src/*.metal. tests/native_graph_test.py checks this table against
 // the Python MSL parser.
 static const qd_signature signatures[] = {
+#define X(TYPE, NAME)                                                          \
+  {"moe_routed_glu_" #NAME, 9, BIT(8), SPAN(1, 6)},                             \
+  {"moe_routed_down_combine_" #NAME, 8, BIT(7), SPAN(1, 3)},                    \
+  {"moe_routed_down_parallel_" #NAME, 8, BIT(7), SPAN(1, 3)},                   \
+  {"affine_staged_" #NAME, 7, BIT(4), SPAN(1, 3)},                              \
+  {"affine_staged_" #NAME "_glu_dual32", 11, BIT(4), SPAN(1, 3) | SPAN(7, 9)},
+    QD_GGML_TYPES(X)
+#undef X
     {"tq_slots", 5, BIT(4), 0},
     {"tq_batch_16", 7, BIT(6), BIT(1)},
     {"tq_batch_20", 7, BIT(6), BIT(1)},
