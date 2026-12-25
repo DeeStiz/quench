@@ -551,8 +551,6 @@ static int time_blocks(mg15_engine *e) {
   static const uint32_t block[MGDF_MAX_VERIFY];
   double proposal = 0.0;
   uint32_t filled = 2;
-  if (e->work_rows < MGDF_MAX_VERIFY || e->g.capacity <= MGDF_BLOCK)
-    return 0;
   for (size_t i = 0; i < sizeof widths / sizeof *widths && filled <= e->draft.verify_rows; ++i) {
     double best = INFINITY;
     for (int run = 0; run < 3; ++run) {
@@ -599,6 +597,9 @@ static int costs_path(const mg15_engine *e, const char *directory, const char *m
 // So keep the first ones, unless the Mac was too hot for them to be typical.
 static int find_costs(mg15_engine *e, const char *directory, const char *metallib) {
   char path[1000];
+  // Too small to time a full block. Save nothing: larger contexts share the file.
+  if (e->work_rows < MGDF_MAX_VERIFY || e->g.capacity <= MGDF_BLOCK)
+    return 0;
   int keep = !costs_path(e, directory, metallib, path, sizeof path);
   if (keep && !mgdf_read_costs(path, &e->costs))
     return 0;
