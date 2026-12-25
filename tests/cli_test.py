@@ -386,6 +386,7 @@ class CliTests(unittest.TestCase):
         self.assertIn("2 of 2 replies are the same", r.stdout)
         self.assertIn("setting chunk: 2048, now 512", r.stdout)
         self.assertIn("skipped", r.stdout)
+        self.assertIn("Line 6 of", r.stderr)  # cut short
         self.assertEqual([b.get("max_tokens") for b in self.records("body")], [None, 3])
         self.assert_stopped()
         self.assertFalse(list(Path(self.env["TMPDIR"]).glob("quench-re*")))
@@ -411,6 +412,13 @@ class CliTests(unittest.TestCase):
                                    ((self.log.parent / "log",), 1, "not a recording")):
             self.log.write_text("{}\n")
             self.assertIn(says, self.quench("replay", *args, status=status).stderr)
+        path = self.recording(("one", "one", "stop"), ("two", "two", "stop"))
+        whole = path.read_text()
+        for broken, says in ((whole.replace('"request": {', '"request": ', 1), "Line 3 of .* is not valid JSON"),
+                             (whole.replace('"output"', '"outputs"', 1), "Line 3 of .* is not a chat")):
+            path.write_text(broken)
+            self.assertRegex(self.quench("replay", path, "--force", status=1).stderr, says)
+        self.assertEqual(self.records("args"), [])
         path = self.recording(("one", "one", "stop"))
         self.assertIn("stub: cannot open the model",
                       self.quench("replay", path, "--force", status=1, STUB_FAIL="1").stderr)

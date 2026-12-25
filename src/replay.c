@@ -31,8 +31,8 @@ static int usage(FILE *out, int status) {
   return status;
 }
 
-// The next turn, which the caller releases, or NULL at the end. It passes over a
-// last line that was cut short. "model" lines on the way replace *model and set
+// The next turn, which the caller releases, or NULL at the end (check_lines
+// has read the recording before). "model" lines on the way replace *model and set
 // *changed.
 static json_t *next_turn(FILE *f, json_t **model, int *changed) {
   char *line = NULL;
@@ -71,6 +71,38 @@ static json_t *read_head(FILE *f) {
     return NULL;
   }
   return head;
+}
+
+// Reads the lines after the head and goes back to them. A line that is not a
+// turn or a model would leave a chat out unnoticed, so it is an error, except a
+// last line that the server did not finish.
+static int check_lines(FILE *f, const char *file) {
+  long start = ftell(f);
+  char *line = NULL;
+  size_t room = 0;
+  int bad = 0;
+  long at = 1;
+  for (ssize_t n; !bad && (n = getline(&line, &room, f)) > 0;) {
+    ++at;
+    json_error_t e;
+    json_t *v = json_loadb(line, (size_t)n, JSON_ALLOW_NUL, &e);
+    const json_t *turn = json_object_get(v, "turn");
+    if (!v && line[n - 1] != '\n') {
+      fprintf(stderr, "Line %ld of %s was cut short and is left out.\n", at, file);
+    } else if (!v) {
+      fprintf(stderr, "Line %ld of %s is not valid JSON: %s (column %d).\n", at, file, e.text,
+              e.column);
+      bad = 1;
+    } else if (!json_is_object(json_object_get(v, "model")) &&
+               (!json_is_object(json_object_get(turn, "request")) ||
+                !json_is_array(json_object_get(turn, "output")))) {
+      fprintf(stderr, "Line %ld of %s is not a chat with a request and an output.\n", at, file);
+      bad = 1;
+    }
+    json_decref(v);
+  }
+  free(line);
+  return bad || ferror(f) || start < 0 || fseek(f, start, SEEK_SET) ? -1 : 0;
 }
 
 static const char *text(const json_t *object, const char *key) {
@@ -324,6 +356,8 @@ int quench_replay_main(int argc, char **argv) {
     fprintf(stderr, "%s is not a recording of quench-server --record.\n", file);
     goto done;
   }
+  if (check_lines(recording, file))
+    goto done;
   if (!force && cli_port_in_use(SERVER_PORT)) {
     fprintf(stderr, "Stop the server on port %d first: two models rarely fit in memory together.\n"
                     "--force starts anyway.\n", SERVER_PORT);
