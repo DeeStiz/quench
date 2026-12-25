@@ -630,6 +630,41 @@ static void matrix_route(const spec *s) {
   shared_group = 128;
 }
 
+// Every graph that appends to the caches asks for their memory first, and is
+// not built without it.
+static uint32_t asked, granted;
+static int reserve(void *ctx, uint32_t end) {
+  (void)ctx;
+  asked = end > asked ? end : asked;
+  return end > granted;
+}
+
+static void reserves(const spec *s) {
+  uint32_t count, starts[8], segments;
+  open_capacity(s, CAPACITY, 1, 0);
+  qd_model_reserve(model, reserve, NULL);
+  for (int memory = 1; memory >= 0; --memory) {
+    granted = memory ? UINT32_MAX : 100;
+    asked = 0;
+    int status = qd_build_prefill_chunk(model, 64, 0, 43, 5, ops, TEST_MAX_OPS, &count);
+    CHECK((status == 0) == memory && asked == 107, "prefill asked for %u positions", asked);
+    asked = 0;
+    status = qd_build_verify_rows(model, 200, 0, 3, ops, TEST_MAX_OPS, &count);
+    CHECK((status == 0) == memory && asked == 203, "verification asked for %u positions", asked);
+    asked = 0;
+    status = qd_build(model, 300, 0, ops, TEST_MAX_OPS, &count);
+    CHECK((status == 0) == memory && asked == 301, "a step asked for %u positions", asked);
+    asked = 0;
+    status = qd_build_prime(model, 400, 20, 0, ops, TEST_MAX_OPS, &count);
+    CHECK((status == 0) == memory && asked == 420, "the draft head asked for %u positions", asked);
+    qd_block b = {.predicts = 2, .predict_offset = 500, .vocab_limit = 32768};
+    asked = 0;
+    status = qd_build_block(model, &b, ops, TEST_MAX_OPS, &count, starts, &segments);
+    CHECK((status == 0) == memory && asked >= 501, "drafts asked for %u positions", asked);
+  }
+  close_model();
+}
+
 int main(int argc, char **argv) {
   score_bands(1, 0);
   score_bands(1, 1);
@@ -652,6 +687,7 @@ int main(int argc, char **argv) {
   spec wide = make(40, "LLLA", 0, 1, 0);
   matrix_route(&wide);
   rows_mtp_route(&wide);
+  reserves(&wide);
 
   // Layer counts. Each added LLLA group adds the same ops and bindings and no
   // scratch: nothing in the builder is sized for 40.

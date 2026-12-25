@@ -184,6 +184,9 @@ struct qd_model {
   int capture;     // keep each verified row's recurrent and PLE state
   qd_op *ops;
   uint32_t op_count, op_max;
+  // qd_model_reserve: asked for memory before rows are appended to the caches.
+  int (*reserve)(void *ctx, uint32_t end);
+  void *reserve_ctx;
   // Handles of byte-aligned weight views, one bit each.
   uint8_t *byte_aligned;
   uint32_t byte_aligned_size;

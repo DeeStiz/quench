@@ -116,6 +116,7 @@ api-responses-test
 responses-http-test
 park-store-test
 park-copy-test
+growing-kv-test
 park-copy-benchmark
 affine-format-test
 muse-glimmer-compare-test

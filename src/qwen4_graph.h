@@ -61,6 +61,9 @@ void qd_model_dflash(qd_model *m, uint32_t mask_token_id,
 int qd_model_has_dflash(const qd_model *m);
 void qd_model_pending_delta(qd_model *m, uint32_t count);
 void qd_model_ple_slot(qd_model *m, uint32_t slot);
+// fn has to give the attention caches memory for positions below end. A graph
+// that writes there fails to build if it returns nonzero.
+void qd_model_reserve(qd_model *m, int (*fn)(void *ctx, uint32_t end), void *ctx);
 uint32_t qd_model_rows(const qd_model *m);
 uint32_t qd_model_capacity(const qd_model *m);
 

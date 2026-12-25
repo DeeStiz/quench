@@ -291,7 +291,7 @@ can always grow to it. It needs macOS 26.4 and a GPU with placement sparse buffe
 Elsewhere, and with `QUENCH_GROWING_KV=off` in the environment, all of the memory
 is allocated when the model opens. The replies [are the same](experiments.md#growing-memory-on-muse-glimmer).
 Compare the two in the exclusive GPU window with
-`tests/muse_glimmer_growing_gpu.py "$MODEL" "$DRAFT"`.
+`tests/growing_kv_gpu.py "$MODEL" --dflash "$DRAFT" --prefill int8`.
 
 ## Restart checkpoints
 

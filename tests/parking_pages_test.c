@@ -43,6 +43,27 @@ void *stage_data(uint32_t handle) {
   return handle ? (void *)pooled : (void *)heads;
 }
 
+// The heads come in pieces of one page, and only up to `ready` positions.
+static uint32_t ready = N;
+void *stage_span(uint32_t handle, size_t offset, size_t *bytes) {
+  if (handle) {
+    *bytes = sizeof pooled - offset;
+    return pooled + offset;
+  }
+  uint32_t at = offset % N, end = (at / Q4_PAGE_IDS + 1) * Q4_PAGE_IDS;
+  if (at >= ready)
+    return NULL;
+  *bytes = (end < ready ? end : ready) - at;
+  return (uint8_t *)heads + offset;
+}
+
+static int reserve(void *ctx, uint32_t end) {
+  if (*(const int *)ctx)
+    return -1;
+  ready = end > ready ? end : ready;
+  return 0;
+}
+
 static q4_parked *save_before(qwen4_park_state *e, uint32_t branch, uint32_t end) {
   ids[N - 1] = branch;
   heads[1][N - 1] = (uint8_t)branch;
@@ -66,6 +87,8 @@ static void test_deferred_pages(qwen4_park_state *e) {
   uint32_t count;
   uint64_t bytes = q4_parked_total(e, NULL, NULL, &count);
   assert(count == 1 && a->host_pages == 1);
+  // Its second page is only on the device, so that memory has to stay.
+  assert(q4_park_needs(e) == 2 * Q4_PAGE_IDS);
   assert(bytes == q4_cache_bytes(e, N) + e->state_bytes);
   uint64_t page = q4_cache_bytes(e, Q4_PAGE_IDS);
   memset(a->pages[1]->data, 0, page);
@@ -90,7 +113,7 @@ static void test_deferred_pages(qwen4_park_state *e) {
   // for both branches, without saving the overwritten first page again.
   heads[0][0] = 33;
   assert(!q4_preserve_pages(e, Q4_PAGE_IDS + 1, NULL));
-  assert(a->host_pages == 2 && b->host_pages == 2);
+  assert(a->host_pages == 2 && b->host_pages == 2 && !q4_park_needs(e));
   heads[1][Q4_PAGE_IDS] = 44;
   pooled[Q4_PAGE_IDS / 4] = 37;
   q4_drop_parked(a);
@@ -252,6 +275,37 @@ static void test_prompts(qwen4_park_state *e) {
   memset(heads[0], 3, sizeof heads[0]);
 }
 
+// A cache that gave memory back gets it again before a longer conversation is
+// restored, from a parked slot and from a saved turn. Without it both fail.
+static void test_growing(qwen4_park_state *e) {
+  static uint8_t before[sizeof heads];
+  int no_memory = 0;
+  q4_parked *q = save(e, 9);
+  uint8_t *turn = malloc(q4_park_turn_bytes(e, N));
+  assert(turn && !q4_park_turn_transfer(e, N, 0, turn, 1));
+  memcpy(before, heads, sizeof heads);
+  ready = Q4_PAGE_IDS;
+  assert(q4_cache_transfer(e, q, N, Q4_RESTORE, NULL)); // nothing to grow it
+  assert(q4_park_turn_transfer(e, N, 0, turn, 1));      // nothing to read
+  e->reserve = reserve;
+  e->reserve_ctx = &no_memory;
+  for (int turns = 0; turns <= 1; ++turns) {
+    memset(heads, 0, sizeof heads);
+    ready = Q4_PAGE_IDS;
+    no_memory = 1;
+    assert(turns ? q4_park_turn_transfer(e, N, 0, turn, 0)
+                 : q4_cache_transfer(e, q, N, Q4_RESTORE, NULL));
+    no_memory = 0;
+    assert(!(turns ? q4_park_turn_transfer(e, N, 0, turn, 0)
+                   : q4_cache_transfer(e, q, N, Q4_RESTORE, NULL)));
+    assert(ready == N && !memcmp(heads, before, sizeof heads));
+  }
+  e->reserve = NULL;
+  free(turn);
+  q4_drop_parked(q);
+  heads[1][N - 1] = 5;
+}
+
 int main(void) {
   qwen4_park_state *e = calloc(1, sizeof *e);
   assert(e);
@@ -269,6 +323,7 @@ int main(void) {
   test_mark_transfer(e);
   test_deferred_pages(e);
   test_turn_restore(e);
+  test_growing(e);
   q4_parked *a = save(e, 1);
   // Identical tokens, divergent pooled index in the second page.
   pooled[Q4_PAGE_IDS / 4] = 9;

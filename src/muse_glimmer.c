@@ -18,6 +18,7 @@
 #include "muse_glimmer_config.h"
 #include "muse_glimmer_draft.h"
 #include "muse_glimmer_graph.h"
+#include "growing_kv.h"
 #include "muse_glimmer_park.h"
 #include "stage_device.h"
 #include "turn_state.h"
@@ -77,8 +78,7 @@ typedef struct {
   double *chunk_s;
   qd_op *ops;
   mg15_saved saved[MG_GRAPH_COUNT], *active;
-  uint32_t global_kv; // first of the growing global caches, 0 if they are plain
-  uint32_t ready;     // positions they have memory for
+  qd_growing_kv kv; // the global caches
 } mg15_engine;
 
 static double now(void) {
@@ -214,50 +214,6 @@ static int prepare_draft(mg15_engine *e, const char *directory) {
   return 0;
 }
 
-// A long conversation is rare, so the global caches start with memory for
-// MG_KV_START positions and double as it grows. The plan reserves them in full.
-enum { MG_KV_START = 16384 };
-
-static size_t global_bytes(const mg15_engine *e, uint32_t positions) {
-  return (size_t)positions * mg15_kv_dim(&e->g.cfg) * 2u;
-}
-
-static int reserve_kv(void *ctx, uint32_t end) {
-  mg15_engine *e = ctx;
-  if (!e->global_kv || end <= e->ready)
-    return 0;
-  double start = now();
-  uint32_t from = e->ready;
-  int grown = 0;
-  // One step for each doubling, so that trim_kv can stop at any of them.
-  while (e->ready < end) {
-    uint32_t want = e->ready ? e->ready * 2u : MG_KV_START;
-    if (want > e->g.capacity)
-      want = e->g.capacity;
-    grown = stage_grow(e->global_kv, global_bytes(e, want));
-    if (grown < 0)
-      return -1;
-    e->ready = want;
-  }
-  if (grown && from)
-    fprintf(stderr, "Glimmer conversation memory: %u to %u positions in %.0f ms\n",
-            from, e->ready, (now() - start) * 1e3);
-  return 0;
-}
-
-// Give memory back when the prompt would fit in a quarter of it.
-static int trim_kv(mg15_engine *e, uint32_t count) {
-  uint32_t want = MG_KV_START;
-  while (want < 2u * count)
-    want *= 2u;
-  if (!e->global_kv || e->ready / 2u < want)
-    return 0;
-  if (stage_trim(e->global_kv, global_bytes(e, want)))
-    return EFAIL(e, "cannot release conversation memory");
-  e->ready = want;
-  return 0;
-}
-
 static int alloc_state(mg15_engine *e) {
   mg15_graph *g = &e->g;
   const mg15_config *c = &g->cfg;
@@ -286,22 +242,21 @@ static int alloc_state(mg15_engine *e) {
   uint32_t globals = 0;
   for (uint32_t i = 0; i < c->layers; ++i)
     globals += !c->is_sliding[i];
-  if (globals && g->capacity > MG_KV_START) {
-    int first = stage_growing_buffers(global_bytes(e, g->capacity), 2u * globals);
-    if (first <= 0)
-      return EFAIL(e, "Muse Glimmer KV allocation failed");
-    e->global_kv = (uint32_t)first;
-    if (reserve_kv(e, MG_KV_START))
+  int next = 0;
+  if (globals && g->capacity > QD_KV_START) {
+    e->kv.name = "Glimmer";
+    e->kv.capacity = g->capacity;
+    next = qd_kv_add(&e->kv, kv_dim * 2u, 1, 2u * globals);
+    if (next <= 0 || qd_kv_reserve(&e->kv, QD_KV_START))
       return EFAIL(e, "Muse Glimmer KV allocation failed");
   }
-  uint32_t next = e->global_kv;
   for (uint32_t i = 0; i < c->layers; ++i) {
     mg15_layer_handles *l = &g->layers[i];
     l->slots = c->is_sliding[i] ? sliding_slots : g->capacity;
     size_t bytes = (size_t)l->slots * kv_dim * 2u;
     int grows = next && !c->is_sliding[i];
-    int kc = grows ? (int)next++ : stage_buffer(bytes);
-    int vc = grows ? (int)next++ : stage_buffer(bytes);
+    int kc = grows ? next++ : stage_buffer(bytes);
+    int vc = grows ? next++ : stage_buffer(bytes);
     if (kc <= 0 || vc <= 0)
       return EFAIL(e, "Muse Glimmer KV allocation failed at layer %u", i);
     l->kc = (uint32_t)kc;
@@ -844,8 +799,8 @@ static int run_request(mg15_engine *e, const qd_engine_request *q,
     e->state.valid = reused;
   if (reused < q->count)
     e->state.saved_count = 0;
-  if (trim_kv(e, q->count))
-    return -1;
+  if (qd_kv_trim(&e->kv, q->count, 0))
+    return EFAIL(e, "cannot release conversation memory");
   r->reset_s = now() - t0;
 
   if (reused < q->count) {
@@ -1483,8 +1438,8 @@ static qd_adapter *mg15_open(const char *directory, const char *metallib,
     return NULL;
   }
   // Only now: priming builds graphs at the end of the capacity without running them.
-  e->g.reserve = reserve_kv;
-  e->g.reserve_ctx = e;
+  e->g.reserve = qd_kv_reserve;
+  e->g.reserve_ctx = &e->kv;
   if (options->prewarm) {
     double tp = now();
     const char *kernels[MG15_MAX_KERNELS];

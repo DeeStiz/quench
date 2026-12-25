@@ -4,7 +4,7 @@ Use this page before repeating a trial. Each link gives the setup and the compar
 
 ## December 25, 2026: conversation memory that grows
 
-**In use for Muse Glimmer, not for other models.** The key-value cache used to be in memory for the longest conversation a model may have, from the first request. Metal 4 can give a buffer its memory in pieces instead, without a copy. The synthetic measurements came first, then [the real model](#growing-memory-on-muse-glimmer).
+**In use for Muse Glimmer and Qwen4.** The key-value cache used to be in memory for the longest conversation a model may have, from the first request. Metal 4 can give a buffer its memory in pieces instead, without a copy. The synthetic measurements came first, then the real models, [Muse Glimmer](#growing-memory-on-muse-glimmer) and [Qwen4](#growing-memory-on-qwen4).
 
 **What was in use.** `vmmap` on the live server, 48 GiB M5 Max, macOS 27.3, BF16 KV, 131,072 positions. After one request of 28 prompt and 60 output tokens, Qwen4's twenty 128 MiB buffers were 2.50 GiB resident out of 2.50. Glimmer's twenty-six 64 MiB ones were 1.62 GiB out of 1.62, after 147 and 60 tokens. The table has the cache as `quench check` plans it:
 
@@ -24,15 +24,15 @@ So starting at 32,768 positions would leave 2.4 GiB free on Qwen4 and 1.2 on Gli
 | Sparse, 16 KiB pages | 0.75, 1.50 GiB | 1.82 ms | 4.84 ms | 32–33 ms |
 | Sparse, 256 KiB pages | 0.75, 1.50 GiB | 1.83–1.84 ms | 4.84 ms | 25–27 ms |
 
-- **The buffer has to be private.** Metal stops the process when a sparse buffer is shared. A shared heap can still back a private sparse buffer, and a plain buffer on that heap gives the CPU the same memory. Data stayed right after growing, and CPU and GPU saw each other's writes. Metal's API validation accepted it. Saving and restoring conversations would need this second view, whose addresses follow the heap and not the cache.
-- **It needs macOS 26.4 and `supportsPlacementSparse`.** Other Macs would keep today's buffers.
+- **The buffer has to be private.** Metal stops the process when a sparse buffer is shared. A shared heap can still back a private sparse buffer, and a plain buffer on that heap gives the CPU the same memory. Data stayed right after growing, and CPU and GPU saw each other's writes. Metal's API validation accepted it. Saving and restoring conversations needs this second view, whose addresses follow the heap and not the cache.
+- **It needs macOS 26.4 and `supportsPlacementSparse`.** Other Macs keep plain buffers.
 - **It does not allow longer conversations.** The memory plan still has to hold the longest one. What it frees is for other apps, or for [experts from the SSD](ssd-experts.md) while a conversation is short.
 
-Not measured: any other model on such buffers, and any Mac but the M5 Max. The idea came from [an article on Glimmer on an M3 Max](#december-25-2026-an-article-on-muse-glimmer-on-an-m3-max), whose engine copies to a larger buffer.
+Not measured: other models, and any Mac but the M5 Max. The idea came from [an article on Glimmer on an M3 Max](#december-25-2026-an-article-on-muse-glimmer-on-an-m3-max), whose engine copies to a larger buffer.
 
 ### Growing memory on Muse Glimmer
 
-Its 13 global layers start with memory for 16,384 positions and double up to the capacity ([how it works](muse-glimmer.md#memory-for-long-conversations)). [`tests/muse_glimmer_growing_gpu.py`](../tests/muse_glimmer_growing_gpu.py) runs seven requests on the INT4 checkpoint with its draft model, INT8 prompts, 131,072 positions and three saved conversations, once with growing memory and once with `QUENCH_GROWING_KV=off`. They grow during a reply and during a prompt, pause and continue a reply, shrink twice and restore saved conversations longer than the one before. Every output ID, reused length and draft count was the same, greedy and sampled.
+Its 13 global layers start with memory for 16,384 positions and double up to the capacity ([how it works](muse-glimmer.md#memory-for-long-conversations)). [`tests/growing_kv_gpu.py`](../tests/growing_kv_gpu.py) runs seven requests on the INT4 checkpoint with its draft model, INT8 prompts, 131,072 positions and three saved conversations, once with growing memory and once with `QUENCH_GROWING_KV=off`. They grow during a reply and during a prompt, pause and continue a reply, shrink twice and restore saved conversations longer than the one before. Every output ID, reused length and draft count was the same, greedy and sampled.
 
 | After | All at the start | Growing |
 | --- | ---: | ---: |
@@ -43,6 +43,22 @@ Its 13 global layers start with memory for 16,384 positions and double up to the
 The table has Metal's allocated bytes, model included. Growing to 32,768 positions took 10 to 11 ms, from there to 65,536 20 ms, and both at once 25 ms.
 
 **Speed did not change.** In that test the growing run came second and read its prompts 5 to 8% more slowly. Alternating fresh processes showed that this was the order: over six runs each of a 14,000-token prompt and 300 tokens, prompts took 10.77 s against 10.79 and replies 3.79 against 3.80. Single prompts ranged from 9.7 to 11.8 s as the Mac warmed up. Pages of 256 KiB were no clear gain (10.96 and 3.66 s over four runs), so the pages are 16 KiB, which fit any capacity.
+
+### Growing memory on Qwen4
+
+The keys, values and index keys of its 10 attention layers grow, and those of the draft head when it is used ([how it works](native-engine.md#memory-for-long-qwen4-conversations)). They are all but about 0.09 GiB of the BF16 cache. `tests/growing_kv_gpu.py` now runs ten requests and one saved conversation, on the abliterated oQ4 at 131,072 positions, in fresh processes. With BF16 and the r12 DFlash2 draft it ran twice each way in mirrored order, and with NVFP4 and the MTP head once. Every output ID, reused length and draft count was the same. Metal's allocated bytes, model included:
+
+| After | BF16, all at the start | BF16, growing | NVFP4, all at the start | NVFP4, growing |
+| --- | ---: | ---: | ---: | ---: |
+| 16,600 positions | 24.16 GiB | 22.05 | 22.42 | 21.52 |
+| 33,800 positions | 24.35 GiB | 22.94 | 22.68 | 22.07 |
+| a 300-token prompt, long chat still saved | 24.35 GiB | 22.24 | 22.68 | 21.77 |
+| a 300-token prompt, long chat dropped | 24.38 GiB | 21.92 | 22.71 | 21.65 |
+
+- **Speed did not change.** Three long prompts took 9.54 s growing against 10.22 with BF16, and 10.33 against 10.37 with NVFP4. Single prompts differed by more than that between runs. Replies took 4.58 against 4.62 s and 4.36 against 4.47. A step took 14 to 88 ms with BF16 and 6 to 17 with NVFP4.
+- **A saved chat can hold memory back.** Its pages stay on the GPU until something overwrites them, so Qwen4 gives back only the steps that no saved chat needs.
+- **A bug the first run found.** Metal kept all memory that was given back. The function that returns the CPU's address let ARC autorelease the buffer, and a C program has no pool to empty, so its heap was never freed. The output was right all along. The test now checks how much the growing run saves after each kind of request.
+- **Muse Glimmer again.** It now shares `src/growing_kv.c` with Qwen4. The same test gave the same IDs, and 15.85 GiB after a short chat against 17.27.
 
 ## December 25, 2026: an article on Muse Glimmer on an M3 Max
 

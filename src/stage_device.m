@@ -672,14 +672,14 @@ int stage_buffer(size_t bytes) {
   }
 }
 // The memory of a group of growing buffers: a heap for each step, which holds
-// that step of every buffer in turn. A sparse buffer has to be private, so a
+// that step of every part of every buffer in turn. A sparse buffer has to be private, so a
 // shared buffer over the whole heap gives the CPU the same bytes. The group is
 // attached to its buffers and goes with them.
 enum { GROW_PAGE = 16384 };
 @interface StageGroup : NSObject {
 @public
-  unsigned first, count;
-  size_t ready; // backed bytes of each buffer
+  unsigned first, count, parts; // parts in each buffer
+  size_t part, ready;           // bytes of a part, and those with memory
   NSMutableArray<id<MTLHeap>> *heaps;
   NSMutableArray<id<MTLBuffer>> *views;
 }
@@ -702,16 +702,21 @@ static int drain_queue(void) {
 }
 
 static void map_step(StageGroup *g, id<MTLHeap> heap, size_t from, size_t bytes) {
-  for (unsigned i = 0; i < g->count; ++i) {
+  size_t pages = bytes / GROW_PAGE;
+  for (unsigned i = 0; i < g->count * g->parts; ++i) {
+    size_t at = i % g->parts * g->part + from;
     MTL4UpdateSparseBufferMappingOperation op = {
         .mode = heap ? MTLSparseTextureMappingModeMap : MTLSparseTextureMappingModeUnmap,
-        .bufferRange = NSMakeRange(from / GROW_PAGE, bytes / GROW_PAGE),
-        .heapOffset = heap ? i * (bytes / GROW_PAGE) : 0};
-    [queue updateBufferMappings:buffers[g->first + i] heap:heap operations:&op count:1];
+        .bufferRange = NSMakeRange(at / GROW_PAGE, pages),
+        .heapOffset = heap ? i * pages : 0};
+    [queue updateBufferMappings:buffers[g->first + i / g->parts]
+                           heap:heap
+                     operations:&op
+                          count:1];
   }
 }
 
-int stage_growing_buffers(size_t bytes, uint32_t count) {
+int stage_growing_buffers(size_t bytes, uint32_t parts, uint32_t count) {
   @autoreleasepool {
     unsigned first = (unsigned)buffers.count;
     BOOL sparse = NO;
@@ -720,8 +725,10 @@ int stage_growing_buffers(size_t bytes, uint32_t count) {
     const char *off = getenv("QUENCH_GROWING_KV");
     if (off && !strcmp(off, "off"))
       sparse = NO;
-    if (!bytes || !count || bytes > gpu.maxBufferLength - GROW_PAGE)
+    if (!bytes || !parts || !count || bytes > gpu.maxBufferLength - GROW_PAGE)
       return -1;
+    if (parts > 1 && bytes % ((size_t)parts * GROW_PAGE))
+      sparse = NO;
     if (!sparse) {
       for (uint32_t i = 0; i < count; ++i)
         if (stage_buffer(bytes) < 0)
@@ -731,9 +738,11 @@ int stage_growing_buffers(size_t bytes, uint32_t count) {
     StageGroup *g = [StageGroup new];
     g->first = first;
     g->count = count;
+    g->parts = parts;
     g->heaps = [NSMutableArray new];
     g->views = [NSMutableArray new];
     size_t length = (bytes + GROW_PAGE - 1) / GROW_PAGE * GROW_PAGE;
+    g->part = length / parts;
     for (uint32_t i = 0; i < count; ++i) {
       id<MTLBuffer> b = [gpu newBufferWithLength:length
                                          options:MTLResourceStorageModePrivate
@@ -752,7 +761,7 @@ int stage_growing_buffers(size_t bytes, uint32_t count) {
 int stage_grow(unsigned first, size_t bytes) {
   @autoreleasepool {
     StageGroup *g = group_of(first);
-    if (first >= buffers.count || bytes > buffers[first].length)
+    if (first >= buffers.count || bytes > (g ? g->part : buffers[first].length))
       return -1;
     if (!g || bytes <= g->ready)
       return 0;
@@ -760,10 +769,10 @@ int stage_grow(unsigned first, size_t bytes) {
     MTLHeapDescriptor *d = [MTLHeapDescriptor new];
     d.type = MTLHeapTypePlacement;
     d.storageMode = MTLStorageModeShared;
-    d.size = step * g->count;
+    d.size = step * g->count * g->parts;
     d.maxCompatiblePlacementSparsePageSize = MTLSparsePageSize16;
     id<MTLHeap> heap = [gpu newHeapWithDescriptor:d];
-    id<MTLBuffer> view = [heap newBufferWithLength:step * g->count
+    id<MTLBuffer> view = [heap newBufferWithLength:d.size
                                            options:MTLResourceStorageModeShared
                                             offset:0];
     if (!view)
@@ -786,7 +795,7 @@ int stage_trim(unsigned first, size_t bytes) {
       return first < buffers.count ? 0 : -1;
     while (g->heaps.count) {
       id<MTLHeap> heap = g->heaps.lastObject;
-      size_t step = heap.size / g->count;
+      size_t step = g->views.lastObject.length / (g->count * g->parts);
       if (g->ready - step < bytes)
         break;
       map_step(g, nil, g->ready - step, step);
@@ -816,23 +825,36 @@ void *stage_data(unsigned index) {
     return NULL;
   return index < buffers.count ? buffer_contents(index) : NULL;
 }
-int stage_transfer(unsigned index, void *host, size_t bytes, int to_buffer) {
+void *stage_span(unsigned index, size_t offset, size_t *bytes) {
+  size_t length = stage_length(index);
+  if (mapped_span(index) || offset >= length)
+    return NULL;
   StageGroup *g = group_of(index);
-  if (mapped_span(index) || bytes > (g ? g->ready : stage_length(index)))
-    return -1;
   if (!g) {
-    void *data = buffer_contents(index);
-    memcpy(to_buffer ? data : host, to_buffer ? host : data, bytes);
-    return 0;
+    *bytes = length - offset;
+    return (char *)buffer_contents(index) + offset;
   }
-  char *at = host;
-  for (NSUInteger i = 0; bytes; ++i) {
+  size_t slot = (index - g->first) * g->parts + offset / g->part, at = offset % g->part;
+  for (NSUInteger i = 0; i < g->views.count; ++i) {
+    // As in buffer_contents: a view that outlives stage_trim keeps its heap.
     NS_VALID_UNTIL_END_OF_SCOPE id<MTLBuffer> view = g->views[i];
-    size_t step = view.length / g->count, n = bytes < step ? bytes : step;
-    char *data = (char *)view.contents + (index - g->first) * step;
-    memcpy(to_buffer ? data : at, to_buffer ? at : data, n);
-    at += n;
-    bytes -= n;
+    size_t step = view.length / (g->count * g->parts);
+    if (at < step) {
+      *bytes = step - at;
+      return (char *)view.contents + slot * step + at;
+    }
+    at -= step;
+  }
+  return NULL;
+}
+int stage_transfer(unsigned index, void *host, size_t bytes, int to_buffer) {
+  for (size_t at = 0, n; at < bytes; at += n) {
+    char *data = stage_span(index, at, &n), *with = (char *)host + at;
+    if (!data)
+      return -1;
+    if (n > bytes - at)
+      n = bytes - at;
+    memcpy(to_buffer ? data : with, to_buffer ? with : data, n);
   }
   return 0;
 }

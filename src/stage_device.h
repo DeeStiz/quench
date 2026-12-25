@@ -33,18 +33,23 @@ int stage_check_kernels(const char *path);
 void stage_close(void);
 
 int stage_buffer(size_t bytes);
-// Equal buffers for state that fills from the front. They keep their address and
+// Equal buffers for state that fills from the front, or each of its `parts` (such
+// as attention heads) from its own front. They keep their address and
 // length, and get their memory as stage_grow asks for it. Returns the first
 // of `count` consecutive handles. stage_data is NULL for them, so the CPU
-// uses stage_transfer. Before macOS 26.4, on GPUs without placement sparse buffers
-// and with QUENCH_GROWING_KV=off, they are ordinary buffers with all their memory.
-int stage_growing_buffers(size_t bytes, uint32_t count);
-// Back the first `bytes` of each buffer in the group. The GPU ignores writes past
+// uses stage_span. Before macOS 26.4, on GPUs without placement sparse buffers,
+// with QUENCH_GROWING_KV=off and when parts do not end at a 16 KiB page, they are
+// ordinary buffers with all their memory.
+int stage_growing_buffers(size_t bytes, uint32_t parts, uint32_t count);
+// Back the first `bytes` of each part of each buffer in the group. The GPU ignores writes past
 // that and reads zeros, without an error, so call it before encoding them.
 // Returns 1 if it added memory, 0 if there was enough and -1 on failure.
 int stage_grow(unsigned first, size_t bytes);
 // Give back the steps of stage_grow that lie wholly past `bytes`.
 int stage_trim(unsigned first, size_t bytes);
+// The CPU's pointer to `offset` in any buffer but a mapped file, and how many
+// bytes follow it there. NULL without memory. Valid until the next stage_trim.
+void *stage_span(unsigned index, size_t offset, size_t *bytes);
 // Copy the first `bytes` of a buffer to the host or back.
 int stage_transfer(unsigned index, void *host, size_t bytes, int to_buffer);
 void *stage_data(unsigned index);

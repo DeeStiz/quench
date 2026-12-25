@@ -1,6 +1,7 @@
 // Qwen4 host-RAM snapshots, save points and shared-page conversation parking.
 // Pure C23 + Grand Central Dispatch; zero Metal or checkpoint dependencies.
-// Device buffers are accessed through stage_data(handle).
+// Device buffers are accessed through stage_data and, for the caches that grow
+// with the conversation (growing_kv.h), stage_span.
 #ifndef QUENCH_QWEN4_PARK_H
 #define QUENCH_QWEN4_PARK_H
 
@@ -103,6 +104,10 @@ typedef struct {
   q4_cache_part tail_parts[2 * (Q4_MAX_LAYERS + 1)];
   uint32_t tail_part_count;
   uint64_t tail_bytes;
+  // Called before positions below end are restored, so that the caches have
+  // memory there. NULL when they always do.
+  int (*reserve)(void *ctx, uint32_t end);
+  void *reserve_ctx;
   // One temporary slot while exchanging a parked and live conversation.
   q4_parked parks[Q4_PARK_SLOTS];
   qp_private_store disk;
@@ -114,6 +119,7 @@ enum q4_cache_action { Q4_COMPARE, Q4_SAVE_TAIL, Q4_SAVE_PAGES, Q4_RESTORE };
 
 // External device buffer lookup (stage_device.m or host test double).
 void *stage_data(uint32_t handle);
+void *stage_span(uint32_t handle, size_t offset, size_t *bytes);
 
 void q4_park_forget(qwen4_park_state *e);
 void q4_park_free(qwen4_park_state *e);
@@ -133,6 +139,8 @@ int q4_cache_transfer(qwen4_park_state *e, q4_parked *q, uint32_t len,
                       enum q4_cache_action action, uint32_t *matched);
 int q4_preserve_pages(qwen4_park_state *e, uint32_t end,
                       const q4_parked *consuming);
+// The positions whose device copy a parked conversation still needs.
+uint32_t q4_park_needs(const qwen4_park_state *e);
 int q4_tail_copy(qwen4_park_state *e, uint32_t len, uint8_t *tail, int save);
 void q4_release_snapshot(q4_snapshot *s);
 void q4_drop_parked(q4_parked *p);
