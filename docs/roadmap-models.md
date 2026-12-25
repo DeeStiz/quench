@@ -18,7 +18,7 @@ Verified on real files (header byte sums match `file_bytes` exactly):
 
 What is left:
 
-1. A comparison with llama.cpp on the published Qwen4 file. The one so far used a file of the same types made from the installed model.
+1. The scores at the places where Quench and llama.cpp part on [the published Qwen4 file](experiments.md#december-25-2026-the-published-qwen4-q3_k-file).
 2. Tables for more families, and the IQ types, which need lookup tables.
 
 ### Mixed-bit MLX affine (`oQ4e` / `oQ3e`)
