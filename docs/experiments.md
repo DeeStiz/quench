@@ -287,11 +287,21 @@ The [32-core M1 Max](https://github.com/DeeStiz/quench/issues/51#issuecomment-80
 | Matrix | 126 | 110 | 180 |
 | Native | 126, 126 | 110, 111 | 179, 190 |
 
-All runs on the same kernels gave the same 128 tokens. The default has not been timed on an M1.
+All runs on the same kernels gave the same 128 tokens.
+
+**The default pays off on an M1 too.** The [24-core M1 Max](https://github.com/DeeStiz/quench/issues/51#issuecomment-8052262874) (macOS 27.2, no swap) timed all three on 0.3.5 with its own oQ4e checkpoint, 128 reply tokens, median tokens/s of three rounds. Each prompt gave the same 128 tokens in all settings:
+
+| Prompt | Plain (`--mtp 0`) | `--mtp 2` | Default |
+| --- | --- | --- | --- |
+| Explain something | 53.4 | 47.4 | 62.7 |
+| Write a class | 53.6 | 46.6 | 70.7 |
+| Rename a variable in a file | 52.8 | 46.6 | 96.1 |
+
+That Mac now takes 1.20 s to the first token on 512 tokens and 4.18 s on 2,048, down from 1.43 and 7.17 s on 0.3.4. Every chunk matched 128 of 128 tokens. Its first three server starts took 78, 36 and 7 s, so a search that runs out of time stops coming back.
 
 ### 8x8 blocks for Muse Glimmer's prompt attention
 
-**Kept: Muse Glimmer's prompt attention, and its assistant's, multiply 8×8 blocks directly in the matrix library** (`src/head_blocks.h`). LFM3 and the shared decoder's 128-channel models use the same kernels. It has not run on an M1 to M4. The native and scalar libraries are byte for byte the same as before.
+**Kept: Muse Glimmer's prompt attention, and its assistant's, multiply 8×8 blocks directly in the matrix library** (`src/head_blocks.h`). LFM3 and the shared decoder's 128-channel models use the same kernels. [An M1 Max](#glimmers-new-attention-on-an-m1-max) reads a 16,120-token prompt twice as fast with it. The native and scalar libraries are byte for byte the same as before.
 
 A [24-core M1 Max](https://github.com/DeeStiz/quench/issues/51#issuecomment-8042694125) on 0.3.4 read a 16,120-token Glimmer prompt in 310 s: 85 tokens/s up to 2,048, 57 up to 8,192 and 44 after that. Glimmer has 52 layers. 13 of them attend to every earlier token and 39 to the last 2,048. One fixed cost per token (8.6 ms) and one per attended key and layer (0.059 µs) fit all three spans within 1%. By that fit attention is about 172 s of the 310, at 0.28 TFLOPS. The other 139 s runs at about 5.9, so it has much less to gain.
 
@@ -327,6 +337,30 @@ Whole prompts on the same Mac, all groups forced to matrix kernels, one run each
 
 - The whole prompt gains less than the kernels because the projections take most of the time on this Mac. Attention was a larger share on the M1 Max.
 - **Long replies are right.** With the assistant and 5-row drafts, 256-token replies to a question about the 16,120-token prompt gave the correct answer on both designs and on native kernels. They first differ from native at the 42nd token, "many rows" for "most rows". After the first 8,192 tokens, cut off in the middle of a sentence, A continues with a comma where B and the old kernels give a period. The 48 reply tokens of Qwen3 and LFM3 match native.
+
+#### Glimmer's new attention on an M1 Max
+
+The same [24-core M1 Max](https://github.com/DeeStiz/quench/issues/51#issuecomment-8052262874) sent the same 16,120-token prompt to 0.3.5 (`04e4a39129e6`), with the assistant and no swap. The first token took 151.6 s instead of 310.6:
+
+| Prompt tokens | 0.3.4 | 0.3.5 |
+| --- | --- | --- |
+| 0 to 2,048 | 24 s (85 tokens/s) | 19 s (108) |
+| 2,048 to 8,192 | 107 s (57) | 57 s (108) |
+| 8,192 to 16,120 | about 180 s (44) | about 75 s (105) |
+
+**Open: the reply after it got slower**, 18.6 against 24.1 tokens/s for the same 77 tokens, in all three runs. The table works out passes as reply tokens minus accepted drafts:
+
+| | 0.3.4 | 0.3.5 |
+| --- | --- | --- |
+| Drafts accepted | 62 of 82 | 52 of 72 |
+| Of those, copied | 0 of 0 | 12 of 21 |
+| Passes | about 15 | about 25 |
+| Drafts per pass | 5.5 | 2.9 |
+| Time per pass | about 213 ms | about 166 ms |
+
+- The [automatic limit of five rows](#short-prompts-on-matrix-kernels) allows four drafts per pass. So it was not in force in the 0.3.4 run, and the 0.3.5 numbers fit it. It also lets copies start after 8 matching tokens instead of 16, which fits the copied drafts.
+- The limit was chosen on an M5 Max forced to matrix kernels, where five rows still [beat 16](#8x8-blocks-in-the-matrix-kernels) with the new kernels (87.4 against 81.5 tokens/s). On this M1 the wider passes look faster. This is one short reply, so the limit stays until the same prompt has run on 0.3.5 with `--dflash-max-rows 16`.
+- Why it was off on 0.3.4 is not known. The code that sets it is the same in both versions. It skips the limit without a message when the kernel choice could not be saved in `~/.quench/tuning`, and this Mac had a sandbox that blocked saving in an earlier 0.3.4 run.
 
 ### 8x8 blocks for the prompt attention of Gemma 4, Qwen3.5 and GLM
 
@@ -425,7 +459,7 @@ M5 Max, macOS 27.3, live server stopped, BF16 KV, all 14 groups forced to matrix
 - Glimmer's prompt took 7.2 to 7.5 s on matrix kernels against 0.25 s on native ones, and four rows were no faster (7.28 s). The [two causes differ](#8x8-blocks-in-the-matrix-kernels).
 - Qwen4 checks at most eight rows and has short kernels up to there. With DFlash2 on matrix kernels it replied at 74 to 166 tokens/s on the three longer chats, against 185 to 250 with its MTP head. DFlash2 was not timed on native kernels in these runs, so this may not be about the kernels.
 
-With the new kernels, [an M1 Max](#the-new-kernels-on-an-m1-max) measured no length at which four rows are faster. Glimmer's limit has not run on an M1 yet.
+With the new kernels, [an M1 Max](#the-new-kernels-on-an-m1-max) measured no length at which four rows are faster. Glimmer's limit [may be wrong there](#glimmers-new-attention-on-an-m1-max).
 
 ### Fallback and diagnostic checks
 
