@@ -6,8 +6,8 @@
 //                 "presence": R, "seed": S},
 //    "stops": [...], "stop_after": N}
 //   {"fixed": true, "ids": [...], "max_tokens": N} uses qd_engine_generate
-//   Add "measure": true for thermal endpoints, process peak, Metal bytes and GPU
-//   decode time.
+//   Add "measure": true for thermal endpoints, process memory now and at its peak,
+//   Metal bytes and GPU decode time.
 //   Add "logits": true to return the last BF16 row as hex words, and
 //   "turn_mark": N for qd_engine_request.turn_mark.
 //   Add "progress": true to return the prefill boundaries reported through
@@ -422,6 +422,8 @@ int main(void) {
           return 1;
         json_object_set_new(result, "peak_bytes",
                             json_integer((json_int_t)usage.ri_lifetime_max_phys_footprint));
+        json_object_set_new(result, "footprint_bytes",
+                            json_integer((json_int_t)usage.ri_phys_footprint));
         json_object_set_new(result, "thermal", json_pack("[i,i]", initial_thermal, stage_thermal()));
         json_object_set_new(result, "metal_bytes", json_integer((json_int_t)stage_bytes()));
         json_object_set_new(result, "chunks", json_integer(r.chunks));

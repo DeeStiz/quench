@@ -23,6 +23,11 @@ static void *data(unsigned h) {
   return kv[h];
 }
 
+static int copy(unsigned h, void *host, size_t bytes, int to_buffer) {
+  memcpy(to_buffer ? data(h) : host, to_buffer ? host : data(h), bytes);
+  return 0;
+}
+
 static void contents(int write) {
   for (unsigned h = 0; h < COUNT; h++) {
     unsigned len = h < 2 ? N : h < 4 ? RING : D * MGDF_KV;
@@ -112,7 +117,7 @@ int main(void) {
   const unsigned budget = 1u << 24;
   assert(!mg15_prefix_open(&d, root, budget, error, sizeof error));
   assert(mg15_prefix_open(&other, root, budget, error, sizeof error));
-  mg15_park *p = mg15_park_open(&g, data, 3, budget);
+  mg15_park *p = mg15_park_open(&g, copy, 3, budget);
   assert(p);
   mg15_park_mark(p, &s, 0, &d);
   qp_stats stats;
@@ -125,10 +130,10 @@ int main(void) {
   s = (mg15_state){.history = history};
   assert(!mg15_prefix_open(&d, root, budget, error, sizeof error));
 
-  p = mg15_park_open(&g, data, 3, 1024);
+  p = mg15_park_open(&g, copy, 3, 1024);
   assert(p && !mg15_park_resume(p, &d, &s, ids, N, 256));
   mg15_park_close(p);
-  p = mg15_park_open(&g, data, 3, budget);
+  p = mg15_park_open(&g, copy, 3, budget);
   assert(p && !mg15_park_resume(p, &d, &s, ids, N, 384));
   assert(!mg15_park_resume(p, &d, &s, ids, N - 1, 256));
   d.key[0] ^= 1;
