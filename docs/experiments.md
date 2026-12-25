@@ -364,6 +364,37 @@ The same [24-core M1 Max](https://github.com/DeeStiz/quench/issues/51#issuecomme
 - The limit was chosen on an M5 Max forced to matrix kernels, where five rows still [beat 16](#8x8-blocks-in-the-matrix-kernels) with the new kernels (87.4 against 81.5 tokens/s). The M1 Max disagrees: a pass with 16 rows takes about 20% longer there, and 40% fewer passes are needed. The kernels that Mac uses decide, so the limit now applies only when a wide kernel is on the scalar path. This rests on one prompt and one short reply, sent twice. Short prompts, long replies and M2 to M4 are not timed.
 - Why it was off on 0.3.4 is not known. The code that sets it is the same in both versions. It skips the limit without a message when the kernel choice could not be saved in `~/.quench/tuning`, and this Mac had a sandbox that blocked saving in an earlier 0.3.4 run.
 
+### Draft widths for Muse Glimmer on matrix kernels
+
+**Changed: on fallback kernels, Muse Glimmer times its draft blocks the first time it opens a model, and saves the times.** The scheduler weighed widths with the block times of an M5 Max's own kernels. Native kernels, and so the M5's replies, are unchanged.
+
+December 24, 2026, 48 GiB M5 Max, macOS 27.3, `Muse-Glimmer-1.5-30B-INT4` with its assistant, server stopped. `build/muse_glimmer_step_bench` gives the median milliseconds of a target step after 1,000 positions, and by kernel. Add the assistant's proposal, 12.7 ms on matrix kernels and 7.9 on native ones:
+
+| Rows | 1 | 2 | 3 | 4 | 5 | 6 | 8 | 12 | 16 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Native | 31.8 | 32.5 | 35.1 | 41.2 | 56.4 | 50.6 | 50.2 | 51.7 | 53.3 |
+| Matrix | 30.1 | 30.9 | 32.4 | 33.2 | 38.9 | 61.7 | 62.6 | 93.9 | 95.7 |
+
+- **Matrix kernels multiply eight rows at a time**, so 9 rows cost as much as 16. The native times rise by a few milliseconds from 6 to 16.
+- **Projections take nearly all of a wide step.** At 16,120 positions, 16 rows took 107 ms, of which attention was about 15. Reading the cache once for several rows can save little here.
+- **No kernel is broken for an M1.** Apple's offline compiler makes about as much code for an M1 Max as for an M5 Max (3,398 and 3,304 bytes for four rows), and it grows evenly with the rows. The products of 16 rows are about 850 billion operations, roughly 110 ms at the theoretical peak of a 24-core M1 Max (estimate).
+
+Five replies of 240 tokens, all kernels forced to matrix, two runs each in mirrored order. Tokens/s:
+
+| Reply | Before | Limit of 5 rows | Timed widths |
+| --- | ---: | ---: | ---: |
+| Write a Python class | 53.8 | 62.8 | 62.0 |
+| Edit a file | 47.8 | 51.0 | 50.6 |
+| Essay | 47.5 | 47.9 | 46.6 |
+| Explain two proofs | 65.0 | 68.9 | 72.4 |
+| Translate to French | 62.6 | 61.9 | 69.9 |
+
+- Decoding all five took 7% less time than before and 2% less than with five rows. The Mac was warm in the second half of the runs, and every setting slowed down there.
+- **A fixed table was not used.** This Mac on matrix kernels and an M1 Max [rank 5 and 16 rows differently](#glimmers-new-attention-on-an-m1-max), so its times would be wrong there again. No M1 to M4 has run this.
+- **Saving the times keeps greedy replies the same after a restart.** In the runs above each start measured again. The times vary, so another width can be chosen, and wide blocks round differently: one of the five replies differed between two starts. With saved times, all five replies and their draft counts were the same over three starts.
+- Measuring took about 0.9 s here. Starts that read the saved times opened in 0.33 s, as before.
+- A damaged file was measured again and replaced. A limit of 10 rows got times of its own. On native kernels two replies matched the version before, token for token.
+
 ### 8x8 blocks for the prompt attention of Gemma 4, Qwen3.5 and GLM
 
 **Kept: the prompt attention of Gemma 4 and Qwen3.5 multiplies 8×8 blocks directly in the matrix library**, with the routine that Qwen4 uses (`src/attention_blocks.h`), now for 256 or 512 channels a head and sliding windows. GLM-4.7-Flash runs the Qwen3.5 kernel in steps of 192 rows or more. It has not run on an M1 to M4. The native and scalar libraries are byte for byte the same, and so is the machine code of the Qwen4 and Muse Glimmer kernels in the matrix library, for M1 to M5.

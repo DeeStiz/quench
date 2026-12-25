@@ -76,6 +76,12 @@ const void *stage_mapped_data(unsigned h) { return stage_data(h); }
 double stage_gpu_seconds(void) { return 0.0; }
 int stage_profiling(void) { return 0; }
 int stage_open(const char *path) { (void)path; return -1; }
+unsigned stage_routes(void) { return 0; }
+int stage_thermal(void) { return 0; }
+int stage_tile_identity(const char *path, char *key, size_t size) {
+  (void)path; (void)key; (void)size;
+  return -1;
+}
 const char *stage_open_error(void) { return "no GPU in this test"; }
 void stage_close(void) {}
 int stage_compile_pipelines(const char *const *kernels, uint32_t count) {

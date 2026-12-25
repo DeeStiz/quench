@@ -23,6 +23,7 @@
 #include "turn_state.h"
 #include "weights_bind.h"
 
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -62,6 +63,7 @@ typedef struct {
   qd_checkpoint *draft_ck;
   qd_weights *draft_weights;
   mg15_draft draft;
+  mgdf_costs costs; // of draft blocks here
   qd_copier copier;
   qs_sampler *sampler;
   mg15_graph g;
@@ -484,7 +486,7 @@ static int propose(mg15_engine *e, uint32_t pos, uint32_t anchor,
   qd_dflash_walk(MGDF_VOCAB, codebook(d->predecessor), codebook(d->successor),
                  slots, anchor, stage_data(d->top_ids), stage_data(d->top_logits),
                  MGDF_TOP, stage_data(d->proj), 1, 1.0f, NULL, out, NULL, confidence);
-  *width = mgdf_verify_rows(confidence, *width, pos);
+  *width = mgdf_verify_rows(&e->costs, confidence, *width, pos);
   *pre_width_io = *width;
   if (*slot1_ready && *width != guess_w) {
     stage_discard_slot(1);
@@ -539,6 +541,74 @@ static void reset_state(mg15_engine *e) {
   e->state.written = 0;
   e->state.saved_count = 0;
   e->state.saved_token = 0;
+}
+
+// mgdf_m5_max holds the costs of an M5 Max's own kernels. On fallback kernels the
+// cost of wide blocks depends on the chip, so time them there. Call this while
+// opening: the caches are still empty, and the state is reset after.
+static int time_blocks(mg15_engine *e) {
+  static const uint32_t widths[] = {0, 2, 3, 4, 5, 8, 16}; // 0: the proposal
+  static const uint32_t block[MGDF_MAX_VERIFY];
+  double proposal = 0.0;
+  uint32_t filled = 2;
+  for (size_t i = 0; i < sizeof widths / sizeof *widths && filled <= e->draft.verify_rows; ++i) {
+    double best = INFINITY;
+    for (int run = 0; run < 3; ++run) {
+      double start = now();
+      if (widths[i]) {
+        if (run_step(e, block, 0, widths[i], MG15_VERIFY))
+          return -1;
+      } else {
+        uint32_t out[MGDF_MAX_VERIFY], width = MGDF_MAX_VERIFY, guess = width;
+        int ready = 0;
+        if (propose(e, 0, 0, &width, out, &guess, &ready))
+          return -1;
+        if (ready)
+          stage_discard_slot(1);
+      }
+      best = fmin(best, (now() - start) * 1e3);
+    }
+    if (!widths[i])
+      proposal = best;
+    while (widths[i] && filled <= widths[i])
+      e->costs.ms[filled++] = proposal + best;
+  }
+  e->costs.context *= e->costs.ms[MGDF_MAX_VERIFY] / mgdf_m5_max.ms[MGDF_MAX_VERIFY];
+  reset_state(e);
+  return 0;
+}
+
+// Where the times of this Mac, build, model, assistant and row limit are kept.
+static int costs_path(const mg15_engine *e, const char *directory, const char *metallib,
+                      char *path, size_t size) {
+  const char *home = getenv("HOME");
+  char kernels[96], model[65];
+  uint8_t key[32];
+  if (!home || home[0] != '/' || stage_tile_identity(metallib, kernels, sizeof kernels) < 0 ||
+      mg15_prefix_key(directory, e->options.dflash_dir, metallib, 0, 0, e->draft.verify_rows, key))
+    return -1;
+  for (int i = 0; i < 32; ++i)
+    snprintf(model + 2 * i, 3, "%02x", key[i]);
+  int n = snprintf(path, size, "%s/.quench/tuning/glimmer-v1-%s-%s", home, model, kernels);
+  return n > 0 && (size_t)n < size ? 0 : -1;
+}
+
+// New times could change a width, and with it the rounding of a greedy reply.
+// So keep the first ones, unless the Mac was too hot for them to be typical.
+static int find_costs(mg15_engine *e, const char *directory, const char *metallib) {
+  char path[1000];
+  // Too small to time a full block. Save nothing: larger contexts share the file.
+  if (e->work_rows < MGDF_MAX_VERIFY || e->g.capacity <= MGDF_BLOCK)
+    return 0;
+  int keep = !costs_path(e, directory, metallib, path, sizeof path);
+  if (keep && !mgdf_read_costs(path, &e->costs))
+    return 0;
+  if (time_blocks(e))
+    return -1;
+  if (keep && stage_thermal() < 2 && mgdf_save_costs(path, &e->costs))
+    fprintf(stderr, "quench: cannot save Glimmer's draft times in ~/.quench/tuning, so every "
+                    "start measures them again\n");
+  return 0;
 }
 
 static int pause_mg15_turn(mg15_engine *e, const qd_engine_request *q,
@@ -1230,6 +1300,7 @@ static qd_adapter *mg15_open(const char *directory, const char *metallib,
     return NULL;
   }
   e->options = *options;
+  e->costs = mgdf_m5_max;
   e->g.can_verify = draft || (copies && options->batch_verify);
   e->copier.gram = options->copy_gram;
   if (options->copy_limit)
@@ -1356,6 +1427,11 @@ static qd_adapter *mg15_open(const char *directory, const char *metallib,
       return NULL;
     }
     e->prewarm_s = now() - tp;
+  }
+  if (draft && stage_routes() && find_costs(e, directory, metallib)) {
+    fail_msg(error, error_size, "%s", e->g.error);
+    mg15_close((qd_adapter *)e);
+    return NULL;
   }
   return (qd_adapter *)e;
 }
