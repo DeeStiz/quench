@@ -13,6 +13,7 @@ using namespace metal;
 
 typedef bfloat B;
 typedef vec<B, 4> B4;
+#include "ggml_slices.h"
 
 #define STEP_P constant uint *p [[buffer(15)]]
 #define STEP_SG uint sg [[simdgroup_index_in_threadgroup]]
@@ -44,8 +45,10 @@ static inline float step_inverse(device const float *squares, uint row, uint n,
 // scale and bias of type T (BF16 or F16) per group; BITS 0, BF16. `first` is
 // where the column starts, in words of `code` (BF16: in runs of 4 channels), so
 // 32 bits reach 16 GiB. At 5 and 6 bits it counts runs of 8 channels, which are
-// BITS bytes long, and 32 bits reach 4 GiB. One offset takes a register where
-// three pointers take six, and the sums of a verify block need them.
+// BITS bytes long, and 32 bits reach 4 GiB. BITS from GGML up are the packed
+// types of ggml, where it counts weights and there are no tables. One offset
+// takes a register where three pointers take six, and the sums of a verify block
+// need them.
 template <typename T> struct step_column_of {
   device const uint *code;
   device const T *scale, *bias;
@@ -59,9 +62,11 @@ static inline step_column_of<T> step_column_at(device const uint *w,
                                                device const T *scales,
                                                device const T *biases, uint n,
                                                uint K) {
-  constexpr bool STREAM = BITS == 5u || BITS == 6u;
-  return {w, scales, biases,
-          n * (K / (STREAM ? 8u : BITS ? 32u / BITS : 4u))};
+  constexpr uint UNIT = BITS >= GGML               ? 1u
+                        : BITS == 5u || BITS == 6u ? 8u
+                        : BITS                     ? 32u / BITS
+                                                   : 4u;
+  return {w, scales, biases, n * (K / UNIT)};
 }
 
 template <uint BITS> struct step_vector { typedef half4 type; };
@@ -76,6 +81,12 @@ static inline void step_weights(step_column_of<T> c, uint at, uint shift,
 #pragma clang loop unroll(full)
     for (uint i = 0; i < V; ++i)
       v[i] = w[i];
+  } else if constexpr (BITS >= GGML) {
+    static_assert(V == 4u, "the packed types come 16 at a time");
+    Packed16 s = ggml_slice<BITS - GGML>((device const uchar *)c.code, c.first + at);
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < V; ++i)
+      v[i] = W(fma(s.four(i), s.scale, s.bias));
   } else if constexpr (BITS == 4u) {
     uint word = c.first + at / 8u, group = word >> (shift - 3u);
     float4 s = float(c.scale[group]), b = float(c.bias[group]);
@@ -115,14 +126,14 @@ static inline void step_weights(step_column_of<T> c, uint at, uint shift,
 // This lane's share of x[r, :] . column for every row and column: the products
 // of channels 16l .. 16l + 15 of every 512, added in order. One row reads the
 // 16 at once; a verify block reads 8 at a time, because its sums need the
-// registers. ROWS is a constant for the same reason: a shorter block repeats
-// its last row, and the caller drops the copies.
+// registers, except from the packed types. ROWS is a constant for the same
+// reason: a shorter block repeats its last row, and the caller drops the copies.
 template <uint BITS, uint ROWS, uint COLS, typename T>
 static inline void step_dots(device const B *x,
                              thread const step_column_of<T> (&w)[COLS], uint K,
                              uint group, uint rows, uint lane,
                              thread float (&sum)[ROWS][COLS]) {
-  constexpr uint V = ROWS == 1u ? 4u : 2u;
+  constexpr uint V = ROWS == 1u || BITS >= GGML ? 4u : 2u;
   uint shift = ctz(group);
 #pragma clang loop unroll(full)
   for (uint r = 0; r < ROWS; ++r)
@@ -130,7 +141,7 @@ static inline void step_dots(device const B *x,
     for (uint n = 0; n < COLS; ++n)
       sum[r][n] = 0.0f;
   for (uint at = lane * 16u; at < K;
-       at += ROWS > 1u && !(at & 8u) ? 8u : 512u - (at & 8u)) {
+       at += V == 2u && !(at & 8u) ? 8u : 512u - (at & 8u)) {
     typename step_vector<BITS>::type c[COLS][V];
 #pragma clang loop unroll(full)
     for (uint n = 0; n < COLS; ++n)

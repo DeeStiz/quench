@@ -24,6 +24,7 @@
 #include "vision.h"
 
 #include "adapter.h"
+#include "affine_format.h"
 #include "block_draft_run.h"
 #include "copy_draft.h"
 #include "graph_cache.h"
@@ -59,6 +60,7 @@ typedef struct {
   q35_forward f;
   q35_manifest m;
   uint32_t *handles; // per manifest tensor
+  qd_weights *weights; // a GGUF model's
   int opened, failed;          // opened: owns the stage device
   qd_stage_session *session;   // borrowed stage device, or NULL
   double bind_s, prewarm_s;
@@ -143,6 +145,21 @@ static int copy_tensors(q35_engine *e, int fd, const span_entry *list, uint32_t 
   return st;
 }
 
+// The shared binder's buffers, which knows how a GGUF file stores its tensors.
+static int bind_gguf(q35_engine *e) {
+  const q35_manifest *m = &e->m;
+  if (!(e->weights = qd_weights_bind_packed(m->checkpoint, QD_BACKBONE, e->f.error,
+                                            sizeof e->f.error)))
+    return -1;
+  for (uint32_t i = 0; i < qd_weights_count(e->weights); ++i) {
+    const qd_bound_tensor *b = qd_weights_tensor(e->weights, i);
+    const q35_tensor *t = q35_manifest_find(m, b->name);
+    if (t)
+      e->handles[t - m->tensors] = b->handle;
+  }
+  return 0;
+}
+
 // Map every bound tensor: spans of adjacent payloads (at most 1 GiB from the
 // span start unless one tensor is larger) as read-only file mappings, each
 // tensor a slice; unaligned tensors are copied.
@@ -153,6 +170,10 @@ static int bind_weights(q35_engine *e, const char *directory) {
   if (!e->handles || !list) {
     free(list);
     return fail(e->f.error, sizeof e->f.error, "out of memory");
+  }
+  if (m->checkpoint) {
+    free(list);
+    return bind_gguf(e);
   }
   int st = 0;
   for (uint32_t f = 0; f < m->file_count && !st; ++f) {
@@ -1347,6 +1368,7 @@ static void q35_close(qd_adapter *a) {
     qd_stage_session_return(e->session);
   else if (e->opened)
     stage_close();
+  qd_weights_free(e->weights);
   q35_manifest_free(&e->m);
   free(e->handles);
   qd_weights_free(e->draft_weights);
@@ -1385,6 +1407,19 @@ static int matrix_prefill(int ace) {
 static int step_kernels(const q35_forward *f) {
   const char *route = getenv("QUENCH_QWEN35_DECODE");
   return !(route && !strcmp(route, "rows")) && q35_forward_steps(f);
+}
+
+// Compile the prompt kernels of the types that a GGUF model's matrices have.
+static int compile_packed(const q35_engine *e) {
+  uint8_t seen[256] = {0};
+  for (uint32_t i = 0; i < e->m.count; ++i) {
+    const q35_tensor *t = &e->m.tensors[i];
+    if (!t->role || t->bits < QD_TYPE_GGML || seen[t->bits]++)
+      continue;
+    if (stage_compile_pipelines(qd_affine_kernels(qd_affine_packed(t->bits)), QD_AFFINE_KERNELS))
+      return -1;
+  }
+  return 0;
 }
 
 // Compile the kernels of decode steps and, with drafts, of verify blocks,
@@ -1582,8 +1617,8 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
     uint32_t np;
     const char *const *prefill = q35_prefill_kernels(&np);
     if (stage_compile_pipelines(kernels, n) ||
-        (e->f.matrix_prefill && stage_compile_pipelines(prefill, np)) || compile_steps(e) ||
-        stage_warm_residency() < 0) {
+        (e->f.matrix_prefill && stage_compile_pipelines(prefill, np)) || compile_packed(e) ||
+        compile_steps(e) || stage_warm_residency() < 0) {
       fail(error, error_size, "cannot compile Qwen3.5 pipelines");
       q35_close((qd_adapter *)e);
       return NULL;

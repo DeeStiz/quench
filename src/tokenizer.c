@@ -130,6 +130,17 @@ static void set_format(qt_tokenizer *t, qd_arch family) {
   t->quirks = f ? f->tokenizer_quirks : 0;
 }
 
+// The chat template of a GGUF model, or NULL.
+static char *gguf_template(const char *directory, size_t *size) {
+  char why[256];
+  qg_file *g = qd_gguf_open(directory, why, sizeof why);
+  const qg_kv *kv = g ? qg_find_kv(g, "tokenizer.chat_template") : NULL;
+  char *text = kv && kv->type == QG_META_STRING ? strdup(kv->val.str) : NULL;
+  *size = text ? strlen(text) : 0;
+  qg_close(g);
+  return text;
+}
+
 // The quirks that a family's checkpoints differ by, from what they ship.
 static uint32_t template_quirks(const char *directory, int format, const json_t *cfg) {
   uint32_t quirks = 0;
@@ -142,6 +153,8 @@ static uint32_t template_quirks(const char *directory, int format, const json_t 
     size_t tpl_bytes = 0;
     snprintf(tpl_path, sizeof tpl_path, "%s/chat_template.jinja", directory);
     char *tpl = read_file(tpl_path, &tpl_bytes);
+    if (!tpl)
+      tpl = gguf_template(directory, &tpl_bytes);
     // Without a template, only E2B and E4B have per-layer inputs.
     if (!tpl && format == QT_FORMAT_GEMMA4) {
       const json_t *text = json_object_get(cfg, "text_config");

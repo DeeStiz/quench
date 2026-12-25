@@ -2,6 +2,32 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## December 25, 2026: Qwen3.8 27B from GGUF
+
+**Built, for memory.** The engine for Qwen3.5 and Qwen3.8 reads GGUF files with a type of its own for each matrix, such as the GSQ-RCO files of [Qwen3.8 27B](https://huggingface.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF). All large matrices stay packed as they are in the file, the embedding and the output head too. Only two small matrices of each linear-attention layer (48 rows) become 8-bit codes, if they are packed at all. One-row decode steps and verify blocks have kernels for all 16 types, with the norms and gates inside the products as for MLX files.
+
+**No published file has been run.** From their headers, the weights take 11.0 GiB (IQ3_S) and 7.8 GiB (IQ2_XS) without the model's own draft layer, which Quench doesn't load. The 4-bit MLX file takes 14.1.
+
+**Tested on four layers.** The first four layers of `mlx-community/Qwen3.8-27B-4bit`, three with linear attention and one with full attention, in three files: MLX as published, all large matrices in Q8_0, and a mix of 15 types, among them all eight IQ types. The reference is an FP32 pass of mlx-lm's code on the CPU over the weights of the same file. The texts have 35, 814 and 2,341 IDs, of which the last 9, 65 and 65 positions are scored. On 48 GiB M5 Max with macOS 27.3:
+
+| Weights | Mean KL, decode kernels | Mean KL, `QUENCH_QWEN35_DECODE=rows` | FP32's top ID |
+| --- | ---: | ---: | ---: |
+| MLX, 4-bit | 0.000019–0.000025 | 0.000028–0.000035 | 139 of 139 |
+| GGUF, Q8_0 | 0.000018–0.000021 | 0.000025–0.000038 | 139 of 139 |
+| GGUF, 15 types | 0.000018–0.000019 | 0.000028–0.000031 | 139 of 139 |
+
+- **The file is read as llama.cpp reads it.** On the same texts its scores after the last ID differ from the FP32 pass by a KL of 0.00004 to 0.00007 (Q8_0) and 0.0003 to 0.0004 (15 types).
+- **The order of the value heads** is what a converter changes in this model: it puts heads that share a key head 16 apart instead of side by side. Rows of packed types can't all be moved, so the recurrence reads the other order. The test would show a mistake there: with the heads in the wrong order the FP32 pass moves by a KL of 0.04 to 0.07.
+- **Four layers are not a language model.** They answer every prompt with spaces, so equal top IDs say little, and neither do the 96 equal IDs with and without copied drafts. That a verify block gives each row the bits of a one-row step is held by `make qwen35-step-test`, for every type.
+- **Chunks of 256 and 2,048** gave the same KL to six digits. With the kernels for M1 to M4, run on the M5, it was 0.000017 to 0.000027.
+- **Speed of the four layers**, 256 IDs, one run each: 306 IDs/s in 4-bit MLX, 293 with the 15 types and 151 in Q8_0. On the row kernels 285, 279 and 139. How fast a whole file replies is not known.
+
+**The tokenizer and chat format match.** The settings in the published IQ3_S file gave the same 1.3 million IDs as `tokenizer.json` on 2,677 texts, and the same prompts and thinking levels. Only the chat template tells Qwen3.8 from Qwen3.5, so Quench now looks for it in the GGUF file too.
+
+**Nothing changes for other files.** Ornith-1.5 9B and Qwen3.8 27B in 4-bit gave the same 96 IDs as `main` after 2,477 prompt IDs, at 104 and 33.4 IDs/s against 102–104 and 32.6–33.4 (two runs each), and Qwen3.8 27B with its DFlash2 draft did in one run.
+
+Not tested: a real file with its memory and speed, the DFlash2 draft with a GGUF main model, a real M1 to M4, and files from converters that join `attn_qkv` with `attn_gate` or `ssm_beta` with `ssm_alpha`. Quench refuses those and names the tensor.
+
 ## December 25, 2026: IQ types, and Muse Glimmer from GGUF
 
 **Built, for memory and not for speed.** Quench reads all eight IQ types of ggml, from IQ1_S to IQ4_XS, and has kernels for whole matrices in every packed type, not only for experts. Muse Glimmer 1.5 is the first dense model on them. That covers the types in the GSQ-RCO files of [Muse Glimmer](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF), which mix 11 and 13 of the 16.

@@ -1,9 +1,12 @@
-// Qwen3.5 in the MLX affine formats: the config reader and manifest check on
-// small synthetic files, and the kernel each matrix op takes at each width.
+// Qwen3.5 in the MLX affine formats and from GGUF: the config reader and manifest
+// check on small synthetic files, and the kernel each matrix op takes.
 // CPU only, no weights.
 //
 // qwen35_formats_test [MODEL_DIR ...] also checks real files.
+#include "gguf_writer.h"
+
 #include "../src/affine_format.h"
+#include "../src/checkpoint.h"
 #include "../src/qwen35.h"
 #include "../src/qwen35_ops.h"
 
@@ -80,7 +83,7 @@ static char header[1 << 18];
 static size_t used;
 static uint64_t end;
 
-static void tensor(const char *name, const char *dtype, uint32_t dims, uint32_t a, uint32_t b,
+static void add_header(const char *name, const char *dtype, uint32_t dims, uint32_t a, uint32_t b,
                    uint32_t c) {
   uint64_t size = !strcmp(dtype, "U32") || !strcmp(dtype, "F32") ? 4 : 2;
   size *= (uint64_t)a * (dims > 1 ? b : 1) * (dims > 2 ? c : 1);
@@ -101,7 +104,7 @@ static void tensor(const char *name, const char *dtype, uint32_t dims, uint32_t 
 static void layer_vector(uint32_t i, const char *name, uint32_t n) {
   char full[160];
   snprintf(full, sizeof full, "language_model.model.layers.%u.%s", i, name);
-  tensor(full, "BF16", 1, n, 0, 0);
+  add_header(full, "BF16", 1, n, 0, 0);
 }
 
 static void write_file(const file *f, const char *quantization) {
@@ -126,16 +129,16 @@ static void write_file(const file *f, const char *quantization) {
     const matrix *m = &f->m[i];
     snprintf(name, sizeof name, "%s.weight", m->module);
     if (!m->bits) {
-      tensor(name, "BF16", 2, m->n, m->k, 0);
+      add_header(name, "BF16", 2, m->n, m->k, 0);
       continue;
     }
-    tensor(name, "U32", 2, m->n, m->k * m->bits / 32, 0);
+    add_header(name, "U32", 2, m->n, m->k * m->bits / 32, 0);
     snprintf(name, sizeof name, "%s.scales", m->module);
-    tensor(name, f->table, 2, m->n, m->k / m->group, 0);
+    add_header(name, f->table, 2, m->n, m->k / m->group, 0);
     snprintf(name, sizeof name, "%s.biases", m->module);
-    tensor(name, f->table, 2, m->n, m->k / m->group, 0);
+    add_header(name, f->table, 2, m->n, m->k / m->group, 0);
   }
-  tensor("language_model.model.norm.weight", "BF16", 1, H, 0, 0);
+  add_header("language_model.model.norm.weight", "BF16", 1, H, 0, 0);
   for (uint32_t i = 0; i < LAYERS; i++) {
     layer_vector(i, "input_layernorm.weight", H);
     layer_vector(i, "post_attention_layernorm.weight", H);
@@ -148,11 +151,11 @@ static void write_file(const file *f, const char *quantization) {
     layer_vector(i, "linear_attn.dt_bias", KH);
     layer_vector(i, "linear_attn.norm.weight", DK);
     snprintf(name, sizeof name, "language_model.model.layers.%u.linear_attn.conv1d.weight", i);
-    tensor(name, "BF16", 3, 3 * KH * DK, 4, 1);
+    add_header(name, "BF16", 3, 3 * KH * DK, 4, 1);
   }
   if (f->mtp) {
-    tensor("language_model.mtp.layers.0.mlp.gate_proj.weight", "U32", 2, I, H * 3 / 32, 0);
-    tensor("language_model.mtp.layers.0.mlp.gate_proj.scales", "F16", 2, I, 2, 0);
+    add_header("language_model.mtp.layers.0.mlp.gate_proj.weight", "U32", 2, I, H * 3 / 32, 0);
+    add_header("language_model.mtp.layers.0.mlp.gate_proj.scales", "F16", 2, I, 2, 0);
   }
   header[used++] = '}';
   uint64_t size = used;
@@ -283,6 +286,126 @@ static void test_refusals(void) {
   refuses(&f, SETTING(4, 64), "embed_tokens.scales: BF16 [512, 1", "expected BF16 [512, 2");
 }
 
+// ---- GGUF -------------------------------------------------------------------------
+
+static uint32_t matrix_type(uint32_t i) { return i % 2 ? QG_TYPE_Q4_0 : QG_TYPE_Q8_0; }
+
+static void put_matrix(writer *w, uint32_t layer, const char *name, uint32_t type, uint32_t k,
+                       uint32_t n) {
+  char full[64];
+  snprintf(full, sizeof full, "blk.%u.%s.weight", layer, name);
+  const size_t row = type == QG_TYPE_Q8_0 ? k / 32 * 34 : type == QG_TYPE_Q4_0 ? k / 32 * 18 : 2 * k;
+  tensor(w, full, type, k, n, NULL, row * n);
+}
+static void put_vector(writer *w, uint32_t layer, const char *name, uint32_t n) {
+  char full[64];
+  snprintf(full, sizeof full, "blk.%u.%s", layer, name);
+  tensor(w, full, QG_TYPE_F32, 0, n, NULL, 4 * n);
+}
+
+// Four layers and the model's own draft layer, as llama.cpp's converter names them.
+static void write_gguf(const char *path, uint32_t alpha_type) {
+  writer w = new_writer("qwen35");
+  const struct { const char *key; uint32_t value; } sizes[] = {
+      {"block_count", LAYERS + 1}, {"nextn_predict_layers", 1}, {"embedding_length", H},
+      {"feed_forward_length", I}, {"context_length", 4096}, {"attention.head_count", HEADS},
+      {"attention.head_count_kv", KV}, {"attention.key_length", D}, {"rope.dimension_count", D / 4},
+      {"full_attention_interval", 4}, {"ssm.conv_kernel", 4}, {"ssm.state_size", DK},
+      {"ssm.group_count", KH / 2}, {"ssm.time_step_rank", KH}};
+  for (size_t i = 0; i < sizeof sizes / sizeof *sizes; i++) {
+    char key[64];
+    snprintf(key, sizeof key, "qwen35.%s", sizes[i].key);
+    set_int(&w, key, sizes[i].value);
+  }
+  set_float(&w, "qwen35.rope.freq_base", 1e7f);
+  set_float(&w, "qwen35.attention.layer_norm_rms_epsilon", 1e-6f);
+  set_int(&w, "tokenizer.ggml.eos_token_id", 2);
+  tensor(&w, "token_embd.weight", QG_TYPE_Q4_0, H, V, NULL, H / 32 * 18 * V);
+  tensor(&w, "output.weight", QG_TYPE_Q8_0, H, V, NULL, H / 32 * 34 * V);
+  tensor(&w, "output_norm.weight", QG_TYPE_F32, 0, H, NULL, 4 * H);
+  const uint32_t values = KH * DK, qkv = KH * DK + values; // half as many key heads
+  for (uint32_t i = 0; i <= LAYERS; i++) {
+    put_vector(&w, i, "attn_norm.weight", H);
+    put_vector(&w, i, "post_attention_norm.weight", H);
+    put_matrix(&w, i, "ffn_gate", matrix_type(i), H, I);
+    put_matrix(&w, i, "ffn_up", matrix_type(i / 2), H, I);
+    put_matrix(&w, i, "ffn_down", QG_TYPE_Q4_0, I, H);
+    if (i >= 3) {
+      put_matrix(&w, i, "attn_q", QG_TYPE_Q4_0, H, 2 * HEADS * D);
+      put_matrix(&w, i, "attn_k", QG_TYPE_Q8_0, H, KV * D);
+      put_matrix(&w, i, "attn_v", QG_TYPE_Q8_0, H, KV * D);
+      put_matrix(&w, i, "attn_output", QG_TYPE_Q4_0, HEADS * D, H);
+      put_vector(&w, i, "attn_q_norm.weight", D);
+      put_vector(&w, i, "attn_k_norm.weight", D);
+      continue;
+    }
+    put_matrix(&w, i, "attn_qkv", QG_TYPE_Q4_0, H, qkv);
+    put_matrix(&w, i, "attn_gate", QG_TYPE_Q8_0, H, values);
+    put_matrix(&w, i, "ssm_alpha", alpha_type, H, KH);
+    put_matrix(&w, i, "ssm_beta", alpha_type, H, KH);
+    put_matrix(&w, i, "ssm_out", QG_TYPE_Q4_0, values, H);
+    put_vector(&w, i, "ssm_a", KH);
+    put_vector(&w, i, "ssm_dt.bias", KH);
+    put_vector(&w, i, "ssm_norm.weight", DK);
+    char name[64];
+    snprintf(name, sizeof name, "blk.%u.ssm_conv1d.weight", i);
+    tensor(&w, name, QG_TYPE_F32, 4, qkv, NULL, 16 * qkv);
+  }
+  put_matrix(&w, LAYERS, "nextn.eh_proj", QG_TYPE_Q8_0, 2 * H, H);
+  put_vector(&w, LAYERS, "nextn.enorm.weight", H);
+  put_vector(&w, LAYERS, "nextn.hnorm.weight", H);
+  put_vector(&w, LAYERS, "nextn.shared_head_norm.weight", H);
+  finish(&w, path);
+}
+
+static const q35_tensor *bound(const q35_manifest *m, const char *name, uint32_t bits) {
+  char full[160];
+  snprintf(full, sizeof full, "language_model.%s", name);
+  const q35_tensor *t = q35_manifest_find(m, full);
+  if (!t || !t->role || t->bits != bits) {
+    fprintf(stderr, "%s: %u bits\n", full, t ? t->bits : 0);
+    abort();
+  }
+  return t;
+}
+
+static void test_gguf(void) {
+  enum { Q4 = QD_TYPE_GGML + QG_TYPE_Q4_0, Q8 = QD_TYPE_GGML + QG_TYPE_Q8_0 };
+  char path[128];
+  snprintf(path, sizeof path, "%s/config.json", dir), unlink(path);
+  snprintf(path, sizeof path, "%s/model.safetensors", dir), unlink(path);
+  snprintf(path, sizeof path, "%s/small.gguf", dir);
+  for (int packed = 0; packed < 2; packed++) {
+    q35_config c;
+    q35_manifest m;
+    write_gguf(path, packed ? QG_TYPE_Q8_0 : QG_TYPE_BF16);
+    if (load(&c, &m)) {
+      fprintf(stderr, "%s\n", error);
+      abort();
+    }
+    assert(c.layers == LAYERS && c.vocab == V && c.hidden == H && c.inter == I && !c.tied);
+    assert(c.k_heads == KH / 2 && c.v_heads == KH && c.k_dim == DK && c.v_dim == DK);
+    assert(c.head_dim == D && c.rot_dims == D / 4 && c.rope_theta == 1e7f && c.eps == 1e-6f);
+    assert(c.tiled_heads && c.eos_count == 1 && c.eos[0] == 2 && c.kind[3] == 'A');
+    // The converter has already added 1 to the norms.
+    assert(!m.offset_norms && m.checkpoint && !strcmp(m.files[0], "small.gguf"));
+    const q35_tensor *t = bound(&m, "model.embed_tokens.weight", Q4);
+    assert(&m.tensors[t->scale_index] == t && &m.tensors[t->bias_index] == t);
+    bound(&m, "lm_head.weight", Q8);
+    bound(&m, "model.layers.1.mlp.gate_proj.weight", Q4);
+    bound(&m, "model.layers.1.mlp.up_proj.weight", Q8);
+    bound(&m, "model.layers.3.self_attn.o_proj.weight", Q4);
+    bound(&m, "model.layers.2.linear_attn.conv1d.weight", 0);
+    // Too few rows for the packed kernels, so these become MLX affine.
+    t = bound(&m, "model.layers.0.linear_attn.in_proj_a.weight", packed ? 8 : 0);
+    assert(!strcmp(t->dtype, packed ? "U32" : "BF16"));
+    assert(m.skipped == 15 && m.bound + m.skipped == m.count); // the draft layer
+    q35_manifest_free(&m);
+    q35_manifest_free(&m);
+  }
+  unlink(path);
+}
+
 // ---- Kernels --------------------------------------------------------------------
 
 static qd_op ops[8];
@@ -337,7 +460,26 @@ static void test_kernels(void) {
     // A narrow output is not a whole tile.
     assert(q35_matrix_staged(&g, 1, w, 8, H, KH, 40, KH, 0) == -1 && g.count == 5);
   }
+  // Packed types take the kernels of every family, and the scales are the matrix.
+  q35_matrix packed = {2, 2, 2, QD_TYPE_GGML + QG_TYPE_Q4_0, 64}, other = packed;
   q35_graph g = graph();
+  q35_matrix_embed(&g, 1, packed, 8, H, 3);
+  q35_matrix_linear(&g, 1, packed, 8, H, V, 1);
+  q35_matrix_project(&g, 1, packed, 8, H, I, 8, 0, I, 0);
+  q35_matrix_project(&g, 1, packed, 8, H, I, 40, 0, I, 0);
+  assert(!q35_glu_staged(&g, 1, packed, packed, 8, H, I, 40));
+  assert(!g.failed && g.count == 5);
+  IS(&ops[0], "affine_embed_q4_0", H, 3, 0);
+  IS(&ops[1], "affine_vector_rows_q4_0_r4", H, V);
+  IS(&ops[2], "affine_vector_n_8_q4_0_r2", H, I); // a row has the bits of one alone
+  IS(&ops[3], "affine_staged_rows_q4_0", H, I, 40, 64, I, 0);
+  IS(&ops[4], "affine_staged_rows_q4_0_swiglu", H, I, 40, 64, I, 0);
+  other.bits = QD_TYPE_GGML + QG_TYPE_Q8_0;
+  assert(q35_glu_staged(&g, 1, packed, other, 8, H, I, 40) == -1 && g.count == 5);
+  q35_matrix_range(&g, 1, packed, 8, H, 64, 1, 64, I, 64); // a part of the rows
+  assert(g.failed && g.count == 5);
+
+  g = graph();
   q35_matrix three = {2, 3, 4, 3, 64};
   assert(q35_matrix_rows(&g, 1, three, 8, H, I, 20, 0, I, 0) == -1);
   assert(q35_matrix_staged(&g, 1, three, 8, H, I, 40, I, 0) == -1 && !g.count);
@@ -353,6 +495,7 @@ int main(int argc, char **argv) {
   assert(mkdtemp(dir));
   test_files();
   test_refusals();
+  test_gguf();
   test_kernels();
   char path[128];
   snprintf(path, sizeof path, "%s/config.json", dir);
@@ -372,12 +515,12 @@ int main(int argc, char **argv) {
       failed = 1;
       continue;
     }
-    uint32_t widths[9] = {0};
+    uint32_t widths[256] = {0}, packed_count = 0;
     for (uint32_t t = 0; t < m.count; t++)
       if (m.tensors[t].role && m.tensors[t].bits)
-        widths[m.tensors[t].bits]++;
-    printf("%s: %u layers, hidden %u; %u matrices at 4 bits, %u at 5, %u at 6, %u at 8\n", argv[i],
-           c.layers, c.hidden, widths[4], widths[5], widths[6], widths[8]);
+        widths[m.tensors[t].bits]++, packed_count += m.tensors[t].bits >= QD_TYPE_GGML;
+    printf("%s: %u layers, hidden %u; %u matrices at 4 bits, %u at 5, %u at 6, %u at 8, %u packed\n",
+           argv[i], c.layers, c.hidden, widths[4], widths[5], widths[6], widths[8], packed_count);
     q35_manifest_free(&m);
   }
   printf("qwen35_formats_test: ok\n");

@@ -42,12 +42,16 @@ uint32_t q35_f32_bits(float v);
 uint16_t q35_bf16_bits(float v); // round to nearest even
 float q35_bf16_round(float v);
 
+// Set in the key heads (Hk) of the recurrences when value heads that share a key
+// head are apart (q35_config.tiled_heads).
+#define Q35_TILED_HEADS 0x80000000u
+
 // RMSNorm flags.
 enum { Q35_NORM_OFFSET = 1u, Q35_NORM_NO_WEIGHT = 2u };
 
 // out[r] = table[ids[r]] (BF16 rows of width H).
 typedef struct {
-  uint32_t weight, scales, biases, bits, group; // bits 0: BF16
+  uint32_t weight, scales, biases, bits, group; // bits 0: BF16, from QD_TYPE_GGML: packed
 } q35_matrix;
 
 void q35_matrix_embed(q35_graph *g, uint32_t ids, q35_matrix w, uint32_t out,

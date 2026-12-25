@@ -1,5 +1,6 @@
 // Qwen3.5 forward graph (src/qwen35_forward.h).
 #include "qwen35_forward.h"
+#include "checkpoint.h"
 
 #include <math.h>
 #include <stdarg.h>
@@ -38,6 +39,11 @@ static uint32_t conv_elements(const q35_config *c) {
 }
 static uint32_t rec_elements(const q35_config *c) {
   return c->v_heads * c->v_dim * c->k_dim * 2u;
+}
+
+// As the recurrences take them.
+static uint32_t key_heads(const q35_config *c) {
+  return c->k_heads | (c->tiled_heads ? Q35_TILED_HEADS : 0);
 }
 
 // y[rows, N] = x[rows, K] . W^T, through the matrix units for a wide enough
@@ -84,7 +90,7 @@ static uint32_t mixer_linear(q35_forward *f, q35_graph *g, uint32_t hn,
                    cd);
   // mlx_lm normalize_qk uses eps 1e-6 regardless of rms_norm_eps.
   q35_op_gdn_recur(g, conv, a, b, L->a_log, L->dt_bias, S->rec, y, rows,
-                   c->k_heads, Hv, c->k_dim, c->v_dim, cd, 1e-6f);
+                   key_heads(c), Hv, c->k_dim, c->v_dim, cd, 1e-6f);
   q35_op_gated_rmsnorm(g, y, z, L->gnorm, gn, c->v_dim, c->eps, Hv, vd, rows);
   project(f, g, gn, L->out, r, vd, H, rows);
   return r;
@@ -183,6 +189,11 @@ static void verify_argmax(q35_forward *f, q35_graph *g, uint32_t rows) {
 
 // The allowed ranges of one normalized row's logits.
 static void head_ranges(const q35_forward *f, q35_graph *g, uint32_t normed) {
+  // The packed kernels compute all of them. The bitmap still leaves out the others.
+  if (f->head.bits >= QD_TYPE_GGML) {
+    q35_matrix_linear(g, normed, f->head, f->logits, f->c.hidden, f->c.vocab, 1);
+    return;
+  }
   for (uint32_t i = 0; i < f->allow_count; ++i) {
     const qd_id_range *a = &f->allow_ranges[i];
     q35_matrix_range(g, normed, f->head, f->logits, f->c.hidden, a->last - a->first + 1,
@@ -210,7 +221,7 @@ static void step_linear(q35_forward *f, q35_graph *g, const q35_step *s,
   q35_step_project(g, s, L->a, a, Hv);
   q35_step_project(g, s, L->b, b, Hv);
   q35_step_recur(g, conv, a, b, z, L->a_log, L->dt_bias, L->gnorm, S->rec, out,
-                 rows, c->k_heads, Hv, 1e-6f, c->eps);
+                 rows, key_heads(c), Hv, 1e-6f, c->eps);
   q35_step_residual(g, s, out, L->out, vd, 1, L->post_norm);
 }
 
@@ -490,10 +501,10 @@ int q35_forward_rollback(q35_forward *f, uint32_t keep, qd_op *ops, uint32_t max
     if (f->step)
       // The norm's gate input does not reach the state.
       q35_step_recur(&g, S->in_conv, S->in_a, S->in_b, S->in_conv, L->a_log, L->dt_bias,
-                     L->gnorm, S->rec, y, keep, c->k_heads, c->v_heads, 1e-6f, c->eps);
+                     L->gnorm, S->rec, y, keep, key_heads(c), c->v_heads, 1e-6f, c->eps);
     else
       q35_op_gdn_recur(&g, S->in_conv, S->in_a, S->in_b, L->a_log, L->dt_bias, S->rec, y, keep,
-                       c->k_heads, c->v_heads, c->k_dim, c->v_dim, cd, 1e-6f);
+                       key_heads(c), c->v_heads, c->k_dim, c->v_dim, cd, 1e-6f);
   }
   if (g.failed || f->error[0]) {
     if (!f->error[0])

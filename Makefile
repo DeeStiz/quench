@@ -54,7 +54,7 @@ all: build/quench build/quench-generate build/quench-server
 DEPFLAGS = -MMD -MP -MF $@.d -MT $@
 OBJ := build/obj
 # GGUF models: the format, the families that have a table and nothing of Metal.
-GGUF_SOURCES := src/gguf.c src/ggml_unpack.c src/gguf_model.c src/gguf_muse_glimmer.c src/gguf_qwen3.c src/gguf_qwen4.c
+GGUF_SOURCES := src/gguf.c src/ggml_unpack.c src/gguf_model.c src/gguf_muse_glimmer.c src/gguf_qwen3.c src/gguf_qwen35.c src/gguf_qwen4.c
 GGUF := $(addprefix $(OBJ)/,$(addsuffix .o,$(basename $(GGUF_SOURCES))))
 TOKENIZER_SOURCES := src/model_family.c src/model_dirs.c src/tokenizer.c src/tokenizer_hf.c src/tokenizer_tekken.c $(GGUF_SOURCES)
 TOKENIZER := $(addprefix $(OBJ)/,$(addsuffix .o,$(basename $(TOKENIZER_SOURCES))))
@@ -62,6 +62,8 @@ CHAT_SOURCES := src/chat.c src/chat_qwen4.c src/chat_inkling2.c src/chat_nemotro
   src/chat_template.c src/jinja_parse.c src/jinja_value.c src/jinja_render.c src/jinja_builtins.c
 CHAT := $(addprefix $(OBJ)/,$(addsuffix .o,$(basename $(CHAT_SOURCES)))) $(TOKENIZER)
 CHECKPOINT := $(OBJ)/src/checkpoint.o $(GGUF)
+# The op helpers of src/qwen35_ops.h, which other families use too.
+QWEN35_OPS := $(addprefix $(OBJ)/src/,qwen35_ops.o affine_format.o decode_graph.o)
 # build/quench check: the memory planner (pure C) and a hardware probe that
 # uses Metal on macOS and the OS elsewhere (docs/memory-planning.md).
 PLAN_SOURCES := src/park_store.c src/check.c src/model_plan.c src/plan_qwen4.c src/plan_inkling2.c \

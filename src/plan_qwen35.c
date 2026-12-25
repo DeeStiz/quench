@@ -1,5 +1,5 @@
-// Qwen3.5 memory plan (src/qwen35.c): its own binder maps 8-byte aligned
-// tensors in spans of at most 1 GiB that need not be contiguous.
+// Qwen3.5 memory plan (src/qwen35.c): its own binder for safetensors maps
+// 8-byte aligned tensors in spans of at most 1 GiB that need not be contiguous.
 #include "model_plan_internal.h"
 #include "plan_block_draft.h"
 #include "verify_width.h"
@@ -82,6 +82,32 @@ static int draft_target(const qd_plan_source *s, const qd_plan_settings *o,
   return 0;
 }
 
+static int draft_weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory_plan *p,
+                         char *error, size_t size) {
+  block_draft_target target;
+  if (!o->dflash_dir)
+    return 0;
+  return draft_target(s, o, &target, error, size) ||
+                 qd_plan_draft_weights(o->dflash_dir, &target, p, error, size)
+             ? -1
+             : 0;
+}
+
+// The engine leaves a GGUF model to the shared binder.
+static int gguf_weights(const qd_plan_source *s, qd_memory_plan *p, char *error, size_t size) {
+  qd_bind_bytes b;
+  if (qd_plan_bind_checkpoint(s->checkpoint, QD_BACKBONE, 0, &b)) {
+    snprintf(error, size, "out of memory");
+    return -1;
+  }
+  p->weights += b.total;
+  p->weight_copies += b.copies;
+  p->weight_duplicates += b.duplicates;
+  p->largest_buffer = qd_max64(p->largest_buffer, b.largest);
+  p->weight_buffers += b.buffers;
+  return 0;
+}
+
 static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory_plan *p,
                    char *error, size_t size) {
   loop_info loop;
@@ -89,6 +115,9 @@ static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
     return -1;
   p->weights += loop.bytes;
   p->largest_buffer = qd_max64(p->largest_buffer, loop.largest);
+  const char *file = qd_checkpoint_shard(s->checkpoint, 0);
+  if (file && strlen(file) > 5 && !strcmp(file + strlen(file) - 5, ".gguf"))
+    return gguf_weights(s, p, error, size) || draft_weights(s, o, p, error, size) ? -1 : 0;
   uint32_t total = qd_checkpoint_count(s->checkpoint), n = 0;
   item *t = malloc((total ? total : 1) * sizeof *t);
   if (!t) {
@@ -130,13 +159,7 @@ static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
     }
   }
   free(t);
-  block_draft_target target;
-  if (!o->dflash_dir)
-    return 0;
-  return draft_target(s, o, &target, error, size) ||
-                 qd_plan_draft_weights(o->dflash_dir, &target, p, error, size)
-             ? -1
-             : 0;
+  return draft_weights(s, o, p, error, size);
 }
 
 // QUENCH_LOOP_DEPTH as the engine reads it (src/qwen35.c): 0 for the

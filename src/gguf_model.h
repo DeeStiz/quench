@@ -59,7 +59,7 @@ typedef struct {
   json_t *(*config)(const qg_file *g); // as in config.json; NULL when out of memory
 } qd_gguf_family;
 
-extern const qd_gguf_family qd_gguf_qwen3, qd_gguf_qwen4, qd_gguf_muse_glimmer;
+extern const qd_gguf_family qd_gguf_qwen3, qd_gguf_qwen35, qd_gguf_qwen4, qd_gguf_muse_glimmer;
 
 // The model's GGUF file in a folder, by name; of a split model, the first.
 // 0 when there is none. 1 with error set when Quench can't tell which it is.
@@ -80,8 +80,9 @@ typedef struct {
 // also after a failure.
 int qd_gguf_list(const char *directory, qd_gguf_listing *l, char *error, size_t size);
 
-// json_load_file for a file in a model's folder. Without that file, config.json
-// and tokenizer_config.json come from the folder's GGUF model, if it has one.
+// json_load_file for a file in a model's folder. When the weights are a GGUF
+// model's, config.json comes from that model, even if the folder has another one.
+// So does tokenizer_config.json, if it isn't there.
 json_t *qd_load_model_json(const char *path, size_t flags, json_error_t *error);
 
 // ---- For the families ----

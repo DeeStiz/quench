@@ -88,6 +88,15 @@ The dense Qwen3.5 and Qwen3.8 models load from BF16 files and from MLX files:
 | 5 or 6 bits, one setting for the file | 64 | `lmstudio-community/Qwen3.8-27B-MLX-5bit`, `…-6bit` |
 | 4, 5, 6 and 8 bits, chosen per matrix | 64 | `Jundot/Qwen3.8-27B-oQ4e-mtp`, `mlx-community/Qwen3.5-4B-OptiQ-4bit` |
 
+GGUF files load too, from [a folder of their own](commands.md#where-models-are-found), with a type from IQ1_S to Q8_0 for each matrix:
+
+| Published file | Weights in memory, by its header | Quench |
+| --- | ---: | --- |
+| [`ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF`](https://huggingface.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF), IQ3_S | 11.0 GiB | Not run |
+| The same, IQ2_XS | 7.8 GiB | Not run |
+
+[Four layers of the model](experiments.md#december-25-2026-qwen38-27b-from-gguf) in these types match FP32 as closely as the 4-bit MLX file does, which takes 14.1 GiB. A GGUF model takes no images.
+
 - **Checks.** Each matrix's width comes from the `quantization` block of `config.json` and must match the shapes of its codes, scales and biases. Quench refuses anything else and names the matrix: MXFP4 and MXFP8, 3-bit codes, F16 scales, and groups of 32 in a file with per-matrix settings.
 - **Public files.** Of 69 checked by their settings and tensor headers on December 22, 2026, 63 pass. Six are refused: three MXFP4 or MXFP8 files, two with groups of 32 in some matrices and one with F16 scales.
 - **Kernels.** 5 and 6-bit matrices have their own row, step and prefill kernels in the same files as the 4 and 8-bit ones. Gate and up projections of different widths run as two projections instead of one.

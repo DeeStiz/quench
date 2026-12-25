@@ -254,6 +254,9 @@ STEP_CONVS(q5, 5)
 STEP_CONVS(q6, 6)
 STEP_CONVS(q8, 8)
 STEP_CONVS(bf16, 0)
+#define X(TYPE, NAME) STEP_FORMAT(NAME, GGML + TYPE, B) STEP_CONVS(NAME, GGML + TYPE)
+QD_GGML_TYPES(X)
+#undef X
 
 // ---- GatedDeltaNet: recurrence and gated norm -----------------------------------------
 // One value head per threadgroup (128 value rows of 128 key channels, eight
@@ -264,7 +267,7 @@ STEP_CONVS(bf16, 0)
 //   S = S * g; S += k * ((v - S k) * beta); y = S q
 //   out = bf16(silu(z) * w * y / rms(y))
 // conv [rows, (2 Hk + Hv) * 128] holds q, k and v; z and out [rows, Hv * 128].
-// p: rows, Hk, Hv, eps_qk_bits, eps_bits. Grid (Hv, 1, 1), width 256.
+// p: rows, Hk (as q35_gdn_recur), Hv, eps_qk_bits, eps_bits. Grid (Hv, 1, 1), width 256.
 kernel void q35_step_recur(device const B *conv, device const B *a,
                            device const B *b, device const B *z,
                            device const float *A_log, device const B *dt_bias,
@@ -273,7 +276,8 @@ kernel void q35_step_recur(device const B *conv, device const B *a,
                            uint hv [[threadgroup_position_in_grid]], STEP_SG,
                            STEP_LANE) {
   threadgroup float4 y[STEP_ROWS][32];
-  uint rows = p[0], Hk = p[1], Hv = p[2], hk = hv / (Hv / Hk);
+  uint rows = p[0], Hk = p[1] & 0x7fffffffu, Hv = p[2];
+  uint hk = p[1] >> 31 ? hv % Hk : hv / (Hv / Hk);
   uint stride = (2u * Hk + Hv) * 128u;
   float eps = as_type<float>(p[3]) / 128.0f;
   float rate = exp(A_log[hv]), bias = float(dt_bias[hv]);

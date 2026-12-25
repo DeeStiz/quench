@@ -14,8 +14,8 @@ nemochonk-embedding-test: build/nemochonk_embedding_test
 portable-test: nemochonk-embedding-test
 
 build/nemochonk_prefix_test: $(OBJ)/tests/nemochonk_prefix_test.o $(OBJ)/src/nemochonk_prefix.o \
-    $(OBJ)/src/nemochonk_gdp.o $(OBJ)/src/qwen35_ops.o $(OBJ)/src/decode_graph.o
-	$(CC) $(LDFLAGS) $^ -lm -o $@
+    $(OBJ)/src/nemochonk_gdp.o $(QWEN35_OPS)
+	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -lm -o $@
 
 .PHONY: nemochonk-prefix-test
 nemochonk-prefix-test: build/nemochonk_prefix_test

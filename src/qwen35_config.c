@@ -1,6 +1,7 @@
 // Qwen3.5 config.json, ACE and Sabi loop sidecars, and checkpoint manifest
 // check. CPU only: no Metal, no tensor payloads (see qwen35.h).
 #include "affine_format.h"
+#include "checkpoint.h"
 #include "gguf_model.h"
 #include "qwen35.h"
 
@@ -160,6 +161,12 @@ int q35_config_load(const char *directory, q35_config *c, char *error,
   }
   c->rope_theta = (float)theta;
   c->rot_dims = (uint32_t)(c->head_dim * factor);
+
+  // Not a setting of the original: src/gguf_qwen35.c writes it.
+  const char *order = json_string_value(json_object_get(tc, "linear_value_head_order"));
+  c->tiled_heads = order && !strcmp(order, "tiled");
+  if (!st && order && !c->tiled_heads)
+    st = fail(error, error_size, "config.json: linear_value_head_order %s is not supported", order);
 
   json_t *gate = json_object_get(tc, "attn_output_gate");
   if (!st && gate && json_is_false(gate))
@@ -531,8 +538,36 @@ static int read_file(q35_manifest *m, const char *directory, const char *name,
   return q35_read_header(path, add_tensor, &x, error, size);
 }
 
+// The tensors of a GGUF model under their safetensors names.
+static int read_gguf(q35_manifest *m, const char *directory, char *error, size_t size) {
+  if (!(m->checkpoint = qd_checkpoint_open(directory, error, size)) ||
+      qd_checkpoint_runnable(m->checkpoint, error, size))
+    return -1;
+  m->file_count = qd_checkpoint_shards(m->checkpoint);
+  if (m->file_count > Q35_MAX_FILES)
+    return fail(error, size, "too many GGUF files");
+  for (uint32_t i = 0; i < m->file_count; ++i)
+    snprintf(m->files[i], sizeof m->files[0], "%s", qd_checkpoint_shard(m->checkpoint, i));
+  for (uint32_t i = 0; i < qd_checkpoint_count(m->checkpoint); ++i) {
+    const qd_tensor *t = qd_checkpoint_tensor(m->checkpoint, i);
+    const int packed = t->dtype >= QD_TYPE_GGML;
+    const char *dtype = packed                       ? qg_type_name(t->dtype - (uint32_t)QD_TYPE_GGML)
+                        : t->dtype == QD_TYPE_BF16 ? "BF16"
+                        : t->dtype == QD_TYPE_U32  ? "U32"
+                                                   : "F16";
+    const uint64_t shape[3] = {t->rows, t->columns, 1}; // a convolution's last axis
+    collect x = {m, t->shard, error, size};
+    if (t->rank > 3 || add_tensor(&x, t->name, dtype, t->rank, shape, t->offset, t->bytes))
+      return t->rank > 3 ? fail(error, size, "%s: unexpected shape", t->name) : -1;
+    m->tensors[m->count - 1].bits = packed ? t->dtype : 0;
+  }
+  return 0;
+}
+
 void q35_manifest_free(q35_manifest *m) {
   if (m) {
+    qd_checkpoint_close(m->checkpoint);
+    m->checkpoint = NULL;
     free(m->tensors);
     m->tensors = NULL;
     m->count = 0;
@@ -604,6 +639,13 @@ static int expect(checker *k, uint32_t dims, uint32_t d0, uint32_t d1,
     want[1] = t->shape[1];
     ok = 1;
   }
+  if (t->bits >= QD_TYPE_GGML) {
+    // What the kernels of affine_format.h take.
+    if (dims == 2 && (d0 % 64 || d1 % 64 || (uint64_t)d0 * d1 > UINT32_MAX))
+      return fail(k->error, k->size, "%s: no kernels for %s [%u, %u]", name, t->dtype, d0, d1);
+    ok = t->dims == 2 && dims == 2;
+    t->scale_index = t->bias_index = (uint32_t)(t - k->m->tensors);
+  }
   for (uint32_t i = 0; ok && i < dims; ++i)
     ok = t->shape[i] == want[i];
   if (!ok)
@@ -659,7 +701,11 @@ int q35_manifest_check(const char *directory, const q35_config *c,
       st = fail(error, error_size, "index lists %u tensors, shards hold %u",
                 indexed, m->count);
   } else {
-    st = read_file(m, directory, "model.safetensors", error, error_size);
+    snprintf(path, sizeof path, "%s/model.safetensors", directory);
+    char file[NAME_MAX + 1], why[256];
+    st = stat(path, &info) && qd_gguf_find(directory, file, why, sizeof why)
+             ? read_gguf(m, directory, error, error_size)
+             : read_file(m, directory, "model.safetensors", error, error_size);
   }
   uint32_t model_tensors = m->count;
   if (!st && l && l->loopres) {

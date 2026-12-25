@@ -10,8 +10,8 @@ STAGE_AIR += build/nemochonk_residual.air
 # this file is in mk/portable-files).
 build/nemochonk_residual_unit_test: $(OBJ)/tests/nemochonk_residual_unit_test.o \
     $(OBJ)/src/nemochonk_residual.o $(OBJ)/src/nemochonk_gdp.o $(OBJ)/src/nemochonk_attn.o \
-    $(OBJ)/src/nemochonk_moe.o $(OBJ)/src/qwen35_ops.o $(OBJ)/src/decode_graph.o
-	$(CC) $(LDFLAGS) $^ -lm -o $@
+    $(OBJ)/src/nemochonk_moe.o $(QWEN35_OPS)
+	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -lm -o $@
 
 .PHONY: nemochonk-residual-unit-test nemochonk-residual-fixture nemochonk-residual-gpu-test
 nemochonk-residual-unit-test: build/nemochonk_residual_unit_test
