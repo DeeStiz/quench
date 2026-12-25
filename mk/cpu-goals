@@ -165,6 +165,7 @@ decoder-chat-test
 chat-template-models-test
 weight-read-test
 file-cache-lint-test
+expert-store-test
 
 tile-policy-test
 hardware-matrix-test

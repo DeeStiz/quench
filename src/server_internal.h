@@ -46,6 +46,7 @@ typedef struct {
   double park_gib;
   int park_set;
   qd_prefill prefill; // --prefill
+  uint64_t expert_bytes; // --expert-memory (qd_plan_options)
 } cache_settings;
 
 typedef struct {
@@ -192,7 +193,7 @@ json_t *lookup_non_llm(server *s, const char *id);
 void queue_status(server *s, connection *c);
 
 // CLI parsing and --plan output helpers (server_cli.c).
-enum cache_key { CACHE_KV, CACHE_CAPACITY, CACHE_PARK, CACHE_PREFILL, CACHE_KEYS };
+enum cache_key { CACHE_KV, CACHE_CAPACITY, CACHE_PARK, CACHE_PREFILL, CACHE_EXPERTS, CACHE_KEYS };
 char *read_key(const char *path);
 int usage_exit(const char *message);
 int server_help(void); // src/server_help.c

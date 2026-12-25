@@ -911,7 +911,7 @@ static uint32_t read_lengths(const char *text, uint32_t out[MAX_LENGTHS]) {
 // Whether the memory plan says this length does not fit, with the reason.
 static int too_large(qd_plan_context *plan, const qd_hardware *hw, const bench *b, outcome *o) {
   qd_plan_options want = {.kv_nvfp4 = b->kv ? !strcmp(b->kv, "nvfp4") : -1, .mtp_depth = 0,
-                          .plain = 1, .hardware = hw, .prompt = o->length, .tokens = REPLY,
+                          .plain = 1, .hardware = hw, .expert_bytes = QD_EXPERTS_ALL, .prompt = o->length, .tokens = REPLY,
                           .capacity = o->length + REPLY - 1, .chunk = b->step};
   qd_memory_plan p;
   char error[512];

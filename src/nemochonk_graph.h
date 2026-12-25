@@ -49,6 +49,13 @@ typedef struct {
   // last row after each block: its S streams, then for an MoE block the
   // router logits [experts], the chosen IDs [topk] (u32) and weights [topk].
   uint32_t tap;
+  // Set when some experts stay on the SSD (docs/ssd-experts.md). MoE blocks
+  // then route before their mixer, and nk_forward_build says where to stop:
+  // cuts holds the op counts after each block's routing and after its mixer,
+  // and picked the buffer the routing leaves the experts in (ids of a decode
+  // step, runs of a prompt chunk).
+  int split;
+  uint32_t cuts[2 * M5_MAX_BLOCKS], cut_count, picked;
   qd_scratch_pool scratch;
   char error[512];
 } nk_forward;

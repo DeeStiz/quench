@@ -247,12 +247,22 @@ static int choose(const char *dir, qd_plan_options given, int want_draft, settin
     qd_plan_options o = given;
     if (s->draft[0])
       o.dflash_dir = s->draft;
+    // Before the SSD, a shorter context.
+    if (!o.expert_bytes)
+      o.expert_bytes = QD_EXPERTS_ALL;
     qd_memory_plan p;
     if (!qd_plan_eval(plan, &o, &p, error, sizeof error) && qd_plan_fit(&p, known) == QD_FIT_NO) {
       s->capacity = qd_plan_max_capacity(plan, &o, known, QD_FIT_YES);
       if (s->capacity < MIN_CONTEXT)
         s->capacity = qd_plan_max_capacity(plan, &o, known, QD_FIT_TIGHT);
-      if (s->capacity < MIN_CONTEXT) {
+      o.expert_bytes = given.expert_bytes;
+      if (s->capacity < MIN_CONTEXT && !qd_plan_eval(plan, &o, &p, error, sizeof error) &&
+          qd_plan_fit(&p, known) != QD_FIT_NO) {
+        fprintf(stderr, "This model is larger than memory. %.1f of %.1f GiB of its experts stay in "
+                        "memory, and the others are read from the SSD.\n",
+                (double)p.experts / (1 << 30), (double)p.expert_all / (1 << 30));
+        s->capacity = 0; // the server plans the same
+      } else if (s->capacity < MIN_CONTEXT) {
         fprintf(stderr,
                 "This model needs more memory than this Mac can give its GPU.\n"
                 "Run `quench check %s` for the figures, or choose a smaller model.\n", dir);
@@ -375,7 +385,9 @@ static int list_main(int argc, char **argv) {
       qd_fit fit = qd_plan_fit(&p, &hw);
       uint32_t most = fit == QD_FIT_NO ? qd_plan_max_capacity(plan, &o, &hw, QD_FIT_TIGHT) : 0;
       if (fit != QD_FIT_NO)
-        snprintf(fits, sizeof fits, "%s", fit == QD_FIT_YES ? "yes" : "tightly");
+        snprintf(fits, sizeof fits, "%s", p.experts            ? "with the SSD"
+                                           : fit == QD_FIT_YES ? "yes"
+                                                               : "tightly");
       else if (most >= MIN_CONTEXT)
         snprintf(fits, sizeof fits, "up to %u tokens", most);
       else
@@ -499,7 +511,8 @@ static int serve_main(int argc, char **argv) {
         qd_prefill prefill;
         if (!qd_prefill_parse(v, &prefill)) // the server reports a bad value
           given.prefill = prefill;
-      }
+      } else if (!strcmp(argv[i], "--expert-memory"))
+        (void)qd_expert_memory_parse(v, &given.expert_bytes);
     }
   int status = choose(dir, given, want_draft, &s);
   if (status)

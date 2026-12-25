@@ -78,6 +78,8 @@ enum cache_key cache_key_for(const char *option) {
     return CACHE_PARK;
   if (!strcmp(option, "--prefill"))
     return CACHE_PREFILL;
+  if (!strcmp(option, "--expert-memory"))
+    return CACHE_EXPERTS;
   return CACHE_KEYS;
 }
 
@@ -98,6 +100,9 @@ int cache_value(cache_settings *cache, enum cache_key key, const char *value) {
   } else if (key == CACHE_PREFILL) {
     if (qd_prefill_parse(value, &cache->prefill))
       return usage_exit("invalid --prefill (use auto, bf16 or int8)");
+  } else if (key == CACHE_EXPERTS) {
+    if (qd_expert_memory_parse(value, &cache->expert_bytes))
+      return usage_exit("--expert-memory takes auto, all or a number of GiB");
   } else {
     if (parse_real(value, 0, 0x1p34, &cache->park_gib) || cache->park_gib >= 0x1p34)
       return usage_exit("invalid --park-gib");

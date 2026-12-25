@@ -36,6 +36,7 @@ typedef struct {
   int int8_prefill; // prompt batches multiply 8-bit inputs (src/int8_prefill.h)
   const char *dflash_dir;
   uint32_t prompt, tokens; // one request (tokens at least 1), or prompt 0
+  uint64_t expert_bytes; // memory for experts, the others on the SSD; 0 for all
   qd_plan_requant requant; // Mistral 5 only
 } qd_plan_settings;
 
@@ -153,6 +154,9 @@ typedef struct {
   // The adapter's own CPU-only configuration check (optional): a checkpoint
   // the engine would refuse is unsupported however much memory there is.
   int (*validate)(const char *directory, char *error, size_t size);
+  // The least and the most memory for experts (QD_CAP_SSD_EXPERTS); both 0 when
+  // this checkpoint's cannot be read one at a time.
+  int (*experts)(const qd_plan_source *s, uint64_t *least, uint64_t *all, char *error, size_t size);
 } qd_family_planner;
 
 extern const qd_family_planner qd_plan_qwen4, qd_plan_inkling2,

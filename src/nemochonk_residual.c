@@ -241,15 +241,20 @@ uint32_t ncr_block_ops(const ncr_model_dims *d, const ncr_block *b,
   return n;
 }
 
-int ncr_emit_block(q35_graph *g, const ncr_model_dims *d, const ncr_block *b,
-                   const ncr_scratch *s, uint32_t streams, uint32_t pos0,
-                   uint32_t rows, uint32_t mode) {
+static int emit_block(q35_graph *g, const ncr_model_dims *d, const ncr_block *b,
+                      const ncr_scratch *s, uint32_t streams, uint32_t pos0,
+                      uint32_t rows, uint32_t mode, uint32_t *cut) {
   if (block_ok(g, d, b, rows, mode))
     return -1;
   const ncr_dims *r = &d->res;
   // The mixer: read the block input, run, write. A MoE block keeps the block
   // input for its shortcut reader, so the mixer writes into s->alt.
   uint32_t mid = b->ffn == NCR_FFN_MOE ? s->alt : streams;
+  uint32_t moe_mode = (mode & NCR_DECODE) ? NCM_DECODE : NCM_PREFILL;
+  if (cut) {
+    ncm_emit_halves(g, &d->moe, b->moe, s->moe, streams, mid, s->upd, rows, moe_mode, NCM_ROUTE);
+    cut[0] = g->count;
+  }
   ncr_emit_read_norm(g, r, streams, b->mix.read, b->mix.norm, s->x, rows);
   if (b->mixer == NCR_MIX_GDP)
     ncg_emit_block(g, &d->gdp, b->gdp, s->gdp, b->gdp_cache, s->x, s->mix,
@@ -259,6 +264,8 @@ int ncr_emit_block(q35_graph *g, const ncr_model_dims *d, const ncr_block *b,
                    pos0, rows);
   ncr_emit_write(g, r, streams, s->mix, 0, b->mix.write, b->mix.keep, mid,
                  rows);
+  if (cut)
+    cut[1] = g->count;
   if (b->ffn == NCR_FFN_DENSE) {
     ncr_emit_read_norm(g, r, mid, b->ffn_conn.read, b->ffn_conn.norm, s->x,
                        rows);
@@ -270,10 +277,26 @@ int ncr_emit_block(q35_graph *g, const ncr_model_dims *d, const ncr_block *b,
     ncm_weights w = *b->moe;
     w.ffn_read = b->ffn_conn.read;
     w.ffn_norm = b->ffn_conn.norm;
-    ncm_emit_block(g, &d->moe, &w, s->moe, streams, mid, s->upd, rows,
-                   (mode & NCR_DECODE) ? NCM_DECODE : NCM_PREFILL);
+    ncm_emit_halves(g, &d->moe, &w, s->moe, streams, mid, s->upd, rows, moe_mode,
+                    cut ? NCM_EXPERTS : NCM_WHOLE);
     ncr_emit_write(g, r, mid, s->upd, 1, b->ffn_conn.write, b->ffn_conn.keep,
                    streams, rows);
   }
   return g->failed ? -1 : 0;
+}
+
+int ncr_emit_block(q35_graph *g, const ncr_model_dims *d, const ncr_block *b,
+                   const ncr_scratch *s, uint32_t streams, uint32_t pos0,
+                   uint32_t rows, uint32_t mode) {
+  return emit_block(g, d, b, s, streams, pos0, rows, mode, NULL);
+}
+
+int ncr_emit_split_block(q35_graph *g, const ncr_model_dims *d, const ncr_block *b,
+                         const ncr_scratch *s, uint32_t streams, uint32_t pos0,
+                         uint32_t rows, uint32_t mode, uint32_t cut[2]) {
+  if (b->ffn != NCR_FFN_MOE) {
+    g->failed = 1;
+    return -1;
+  }
+  return emit_block(g, d, b, s, streams, pos0, rows, mode, cut);
 }

@@ -193,4 +193,4 @@ static int validate(const char *directory, char *error, size_t size) {
   return st;
 }
 
-const qd_family_planner qd_plan_nemotron_h = {weights, runtime, validate};
+const qd_family_planner qd_plan_nemotron_h = {.weights = weights, .runtime = runtime, .validate = validate};

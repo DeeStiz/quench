@@ -103,6 +103,9 @@ int stage_encode_saved_list(uint32_t slot, const uint32_t *saved,
 
 int stage_encode_slot(uint32_t slot, uint32_t begin, uint32_t end,
                       const uint8_t *barrier);
+// While on, a slot encoded from now starts after everything committed before it, so
+// one may be committed while the other, which it depends on, still runs.
+void stage_order_slots(int on);
 void stage_discard_slot(uint32_t slot);
 int stage_commit_slot(uint32_t slot);
 double stage_wait_slot(uint32_t slot);

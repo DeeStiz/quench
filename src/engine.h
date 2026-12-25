@@ -70,6 +70,9 @@ typedef struct {
     uint64_t prefix_bytes;
     uint64_t glimmer_prefix_bytes;
   };
+  // NemoChonk: Metal memory for the experts, in bytes, when they do not all fit.
+  // The others are read from the SSD (src/expert_store.h). 0 loads them all.
+  uint64_t expert_bytes;
   // Optional architecture-specific extension struct (matched against ext_arch).
   uint32_t ext_arch;
   const void *arch_ext;
@@ -126,6 +129,12 @@ typedef struct {
                    // conversation (with parking), reusable or not
   uint32_t fork;   // a save point taken where the prompt leaves a held
                    // conversation (0 for none)
+  // With expert_bytes: the experts that the prompt and the reply used, those read
+  // from the SSD, and the seconds spent waiting for them.
+  struct {
+    uint64_t used, read;
+    double wait_s;
+  } prompt_experts, reply_experts;
 } qd_engine_result;
 
 enum { QD_REUSE_NONE, QD_REUSE_SNAPSHOT, QD_REUSE_LIVE, QD_REUSE_EXACT,

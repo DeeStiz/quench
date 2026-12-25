@@ -1,6 +1,6 @@
 // Test driver for qd_engine_stream. Each stdin line is a JSON command:
 //   {"open": {"model": DIR, "metallib": PATH, "capacity": N, "chunk": N,
-//             "loop_depth": N, "copy_gram": N}}
+//             "loop_depth": N, "copy_gram": N, "expert_gib": N}}
 //   {"ids": [...], "max_tokens": N, "reuse": bool, "splits": [...],
 //    "sampling": {"temperature": T, "top_p": P, "top_k": K, "min_p": M,
 //                 "presence": R, "seed": S},
@@ -244,6 +244,7 @@ int main(void) {
         // STREAM_CLI_COPY_GRAM supplies a default, so wrapper tests that
         // open their own engines can run with copies on.
         const char *dflt = getenv("STREAM_CLI_COPY_GRAM");
+        o.expert_bytes = (uint64_t)(json_number_value(json_object_get(open, "expert_gib")) * (1 << 30));
         json_t *cg = json_object_get(open, "copy_gram");
         o.copy_gram = json_is_integer(cg) ? (uint32_t)json_integer_value(cg)
                       : dflt                ? (uint32_t)strtoul(dflt, NULL, 10)
@@ -425,6 +426,12 @@ int main(void) {
         json_object_set_new(result, "metal_bytes", json_integer((json_int_t)stage_bytes()));
         json_object_set_new(result, "chunks", json_integer(r.chunks));
         json_object_set_new(result, "decode_gpu_s", json_real(r.decode_gpu_s));
+        json_object_set_new(
+            result, "experts",
+            json_pack("{s:[I,I,f],s:[I,I,f]}", "prompt", (json_int_t)r.prompt_experts.used,
+                      (json_int_t)r.prompt_experts.read, r.prompt_experts.wait_s, "reply",
+                      (json_int_t)r.reply_experts.used, (json_int_t)r.reply_experts.read,
+                      r.reply_experts.wait_s));
       }
       if (!status && json_is_true(json_object_get(c, "logits"))) {
         uint32_t nlogits = 0;

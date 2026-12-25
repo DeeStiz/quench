@@ -85,4 +85,4 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   return st;
 }
 
-const qd_family_planner qd_plan_lfm3 = {weights, runtime, lfm3_validate_checkpoint};
+const qd_family_planner qd_plan_lfm3 = {.weights = weights, .runtime = runtime, .validate = lfm3_validate_checkpoint};

@@ -571,4 +571,4 @@ static int validate(const char *directory, char *error, size_t size) {
   return qwen4_config_read(directory, &config, error, size);
 }
 
-const qd_family_planner qd_plan_qwen4 = {weights, runtime, validate};
+const qd_family_planner qd_plan_qwen4 = {.weights = weights, .runtime = runtime, .validate = validate};

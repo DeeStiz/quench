@@ -91,6 +91,8 @@ static int help(void) {
        "  --explain                      Print the settings tuning chose\n"
        "  --metallib PATH                Metal shader library\n"
        "  --scratch-limit-gib GIB        Limit graph scratch memory\n"
+       "  --expert-memory GIB            Keep this much of the experts in memory and read the\n"
+       "                                 others from the SSD (NemoChonk; default all)\n"
        "  --prime-parts                  Time the parts of the first step\n"
        "  --masked-attention             Use the reference attention plan\n"
        "  --no-prewarm                   Skip warming the GPU caches\n"
@@ -212,6 +214,12 @@ int main(int argc, char **argv) {
       if (*end || !(gib > 0) || gib > 1024)
         return usage("invalid --scratch-limit-gib");
       o.scratch_limit = (uint64_t)(gib * (1ull << 30));
+    } else if (!strcmp(a, "--expert-memory") && i + 1 < argc) {
+      char *end;
+      double gib = strtod(argv[++i], &end);
+      if (*end || !(gib > 0) || gib > 1024)
+        return usage("invalid --expert-memory");
+      o.expert_bytes = (uint64_t)(gib * (1ull << 30));
     } else if (!strcmp(a, "--metallib") && i + 1 < argc) {
       snprintf(metallib, sizeof metallib, "%s", argv[++i]);
     } else if (!strcmp(a, "--kv-cache") && i + 1 < argc) {

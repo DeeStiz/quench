@@ -128,6 +128,15 @@ int nk_take_scratch(nk_forward *f, uint32_t pos0, uint32_t rows, uint32_t mode, 
   // Routed expert activations are consumed before the shared expert,
   // and the shortcut latent, normalized sum and final update are disjoint.
   w->m.sh_mid = w->m.mid;
+  if (f->split) { // these outlive the mixer
+    w->r.upd = take(f, rb.upd);
+    w->m.ids = take(f, mb.ids);
+    w->m.wts = take(f, mb.wts);
+    if (mb.runs) {
+      w->m.pos = take(f, mb.pos);
+      w->m.runs = take(f, mb.runs);
+    }
+  }
   w->m.lat = w->m.normed = w->r.upd;
   w->r.gdp = &w->g;
   w->r.attn = &w->a;
@@ -141,7 +150,7 @@ uint32_t nk_tap_width(const ncr_model_dims *d) {
 
 int nk_forward_build(nk_forward *f, uint32_t pos0, uint32_t rows, uint32_t mode, int logits,
                      qd_op *ops, uint32_t max_ops, uint32_t *out_count) {
-  *out_count = 0;
+  *out_count = f->cut_count = 0;
   f->error[0] = 0;
   if (!rows || (uint64_t)pos0 + rows > f->capacity)
     return fail(f->error, sizeof f->error, "%u rows at position %u are past capacity %u", rows,
@@ -168,7 +177,13 @@ int nk_forward_build(nk_forward *f, uint32_t pos0, uint32_t rows, uint32_t mode,
       blk.moe = &k->moe;
     else if (k->ffn == NCR_FFN_DENSE)
       blk.dense = &k->dense;
-    ncr_emit_block(&g, d, &blk, &w.r, w.streams, pos0, rows, mode);
+    if (f->split && k->ffn == NCR_FFN_MOE) {
+      ncr_emit_split_block(&g, d, &blk, &w.r, w.streams, pos0, rows, mode, f->cuts + f->cut_count);
+      f->cut_count += 2;
+      f->picked = (mode & NCR_DECODE) ? w.m.ids : w.m.runs;
+    } else {
+      ncr_emit_block(&g, d, &blk, &w.r, w.streams, pos0, rows, mode);
+    }
     if (f->tap && !g.failed) {
       // Counts and offsets in BF16 elements: two a F32 value.
       uint32_t S = d->res.streams * d->res.dim, E = d->moe.experts, K = d->moe.topk;
@@ -210,7 +225,7 @@ int nk_forward_build(nk_forward *f, uint32_t pos0, uint32_t rows, uint32_t mode,
 
 int nk_forward_rollback(nk_forward *f, uint32_t keep, qd_op *ops, uint32_t max_ops,
                         uint32_t *out_count) {
-  *out_count = 0;
+  *out_count = f->cut_count = 0;
   f->error[0] = 0;
   q35_graph g = {.ops = ops, .max = max_ops, .error = f->error,
                  .error_size = sizeof f->error};
