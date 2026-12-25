@@ -370,6 +370,7 @@ src/gguf_qwen3.c
 src/gguf_qwen4.c
 src/gguf_read.c
 src/gguf_read.h
+src/qwen4_ple.c
 tests/gguf_test.c
 tests/gguf_model_test.c
 mk/gguf.mk

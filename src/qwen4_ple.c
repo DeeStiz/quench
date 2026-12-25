@@ -1,6 +1,7 @@
 // Qwen4 per-layer embedding (PLE) table reader. See engine.h / ple_layout.h.
 #include "engine.h"
 #include "checkpoint.h"
+#include "gguf.h"
 #include "gguf_model.h"
 #include "ple_layout.h"
 
@@ -28,8 +29,9 @@ static int fail(char *error, size_t size, const char *format, ...) {
 // ---- PLE tables -----------------------------------------------------------
 
 // The oQ export (language_model. prefix, equal row shards and stored hash
-// constants) or the mlx-lm text export (model. prefix, one table per head,
-// constants rebuilt from the config).
+// constants), GGUF (the same prefix, one table, constants in the settings) or
+// the mlx-lm text export (model. prefix, one table per head, constants rebuilt
+// from the config).
 static const char *const ple_prefixes[] = {
     "language_model.model.layers.1.ple.ple_embedding.",
     "model.layers.1.ple.ple_embedding.",
@@ -114,6 +116,42 @@ static int integer(json_t *config, const char *key, uint64_t *out) {
   return 0;
 }
 
+// The same constants where a GGUF file has them, among the settings.
+static int listed(json_t *config, const char *name, uint64_t *out, uint32_t count) {
+  json_t *list = json_object_get(config, name);
+  if (json_array_size(list) != count)
+    return 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    json_int_t v = json_integer_value(json_array_get(list, i));
+    if (v < 0)
+      return 0;
+    out[i] = (uint64_t)v;
+  }
+  return 1;
+}
+
+// GGUF's single table of whole rows.
+static int whole_rows(qd_ple_tables *t, const qd_checkpoint *c, int32_t *by_shard,
+                      const qd_tensor *x, char *error, size_t size) {
+  uint64_t width = x->rows ? x->bytes / x->rows : 0;
+  if (x->rank != 2 || x->bytes != width * x->rows ||
+      (!(x->dtype == QD_TYPE_GGML + QG_TYPE_Q8_0 && width == QD_PLE_ROW_Q8_0) &&
+       !(x->dtype == QD_TYPE_BF16 && width == QD_PLE_ROW_BF16)))
+    return fail(error, size, "%s: n-gram rows must be 128 values of Q8_0 or BF16", x->name);
+  int fd = shard_fd(t, c, x->shard, by_shard);
+  if (fd < 0)
+    return fail(error, size, "%s: %s", x->name, strerror(errno));
+  for (uint32_t j = 0; j < 3; ++j) {
+    t->fds[j] = fd;
+    t->starts[j] = j ? 0 : x->offset;
+    t->strides[j] = j ? 0 : (uint32_t)width;
+  }
+  t->shards = 1;
+  t->row = (uint32_t)width;
+  t->rows[0] = x->rows;
+  return 0;
+}
+
 int qd_ple_tables_read(const char *directory, qd_ple_tables *t, char *error,
                        size_t size) {
   memset(t, 0, sizeof *t);
@@ -139,6 +177,9 @@ int qd_ple_tables_read(const char *directory, qd_ple_tables *t, char *error,
     json_decref(root);
     return fail(error, size, "unsupported Qwen4 PLE configuration");
   }
+  int in_config[3] = {listed(config, "layer_multipliers", t->multipliers, 3),
+                      listed(config, "ngram_heads_vocab_sizes", t->sizes, 16),
+                      listed(config, "ngram_heads_offsets", t->offsets, 16)};
   json_decref(root);
   qd_checkpoint *c = qd_checkpoint_open(directory, error, size);
   if (!c)
@@ -148,6 +189,7 @@ int qd_ple_tables_read(const char *directory, qd_ple_tables *t, char *error,
   // Room for the shards or, in an mlx-lm export, the 16 head tables.
   uint64_t slots = parts > QD_PLE_HEADS ? parts : QD_PLE_HEADS;
   t->shards = (uint32_t)parts;
+  t->row = QD_PLE_ROW_Q4;
   t->fds = malloc(3 * slots * sizeof *t->fds);
   t->starts = malloc(3 * slots * sizeof *t->starts);
   t->strides = malloc(3 * slots * sizeof *t->strides);
@@ -161,6 +203,7 @@ int qd_ple_tables_read(const char *directory, qd_ple_tables *t, char *error,
   for (uint32_t i = 0; i < shards; ++i)
     by_shard[i] = -1;
   const char *prefix = NULL;
+  const qd_tensor *whole = NULL;
   int per_head = 0;
   for (size_t i = 0; i < sizeof ple_prefixes / sizeof *ple_prefixes && !prefix; ++i) {
     char key[192];
@@ -170,6 +213,9 @@ int qd_ple_tables_read(const char *directory, qd_ple_tables *t, char *error,
     snprintf(key, sizeof key, "%sngram_embedding.0.weight", ple_prefixes[i]);
     if (!prefix && tensor(c, key))
       prefix = ple_prefixes[i], per_head = 1;
+    snprintf(key, sizeof key, "%sngram_embedding.weight", ple_prefixes[i]);
+    if (!prefix && (whole = tensor(c, key)))
+      prefix = ple_prefixes[i];
   }
   if (!prefix) {
     status = fail(error, size, "no Qwen4 PLE tables in %s", directory);
@@ -184,9 +230,11 @@ int qd_ple_tables_read(const char *directory, qd_ple_tables *t, char *error,
     status = -1;
     goto done;
   }
+  for (uint32_t i = 0; i < 3; ++i)
+    have[i] = have[i] && !in_config[i];
   if (have[0] || have[1] || have[2]) {
     if (!per_head) {
-      status = fail(error, size, "missing PLE hash table for sharded embeddings");
+      status = fail(error, size, "missing PLE hash table");
       goto done;
     }
     if (qd_ple_derive(base, t->vocab, seed, 0, derived[1], derived[2], derived[0])) {
@@ -208,6 +256,12 @@ int qd_ple_tables_read(const char *directory, qd_ple_tables *t, char *error,
   }
   if (!qd_ple_multipliers_valid(t->multipliers, t->vocab)) {
     status = fail(error, size, "invalid PLE hash multipliers");
+    goto done;
+  }
+  if (whole) {
+    status = whole_rows(t, c, by_shard, whole, error, size);
+    if (!status && t->rows[0] < end)
+      status = fail(error, size, "PLE tables do not cover the head ranges");
     goto done;
   }
   // Each logical row: 64 code bytes (128 4-bit values), then 8 scale and 8

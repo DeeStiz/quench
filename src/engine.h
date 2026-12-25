@@ -9,11 +9,13 @@
 
 // The PLE n-gram reader's description, read from config.json and the
 // checkpoint as NGramRows does: hash constants and, per table partition, the
-// code, scales and biases pieces (open file, payload offset, row stride).
+// code, scales and biases pieces (open file, payload offset, row stride). A
+// table from GGUF has whole rows as its first piece, and strides of 0 after it.
 typedef struct {
   uint64_t eos, vocab;
   uint64_t multipliers[3], sizes[16], offsets[16];
   uint32_t shards;
+  uint32_t row;      // bytes of a packed row (QD_PLE_ROW_*)
   int32_t *fds;      // 3 per shard; owned
   uint64_t *starts;  // 3 per shard
   uint32_t *strides; // 3 per shard

@@ -80,6 +80,8 @@ static const qd_signature signatures[] = {
     {"ple_dequantize", 3, BIT(2), 0},
     {"ple_gate", 4, BIT(3), 0},
     {"ple_norm", 3, BIT(2), 0},
+    {"ple_rows_bf16", 2, BIT(1), 0},
+    {"ple_rows_q8_0", 2, BIT(1), 0},
     {"ple_save_conv", 2, BIT(1), 0},
     {"pool_index", 4, BIT(2) | BIT(3), 0},
     {"pool_normalize_bank", 4, BIT(3), 0},

@@ -115,12 +115,13 @@ static json_int_t largest(const json_t *list) {
   return most;
 }
 
-// config.json counts the n-gram layers from 1.
+// config.json counts the n-gram layers from 1. GGUF joins the parts of their table.
 static int add_ple_layers(json_t *text, const qg_file *g) {
   json_t *layers = qd_gguf_json(g, qd_gguf_value(g, "ple.layers")), *v;
   size_t i;
   json_array_foreach(layers, i, v) json_integer_set(v, json_integer_value(v) + 1);
-  return layers ? json_object_set_new(text, "ple_layer_ids", layers) : 0;
+  return layers && (json_object_set_new(text, "ple_layer_ids", layers) ||
+                    json_object_set_new(text, "split_ngram_parts", json_integer(1)));
 }
 
 static json_t *config(const qg_file *g) {
@@ -148,6 +149,9 @@ static json_t *config(const qg_file *g) {
       {"ple.ngram_size", "ngram_size"},
       {"ple.heads_per_ngram", "heads_per_ngram"},
       {"ple.conv_kernel", "ple_conv_kernel_size"},
+      {"ple.layer_multipliers", "layer_multipliers"},
+      {"ple.head_vocab_sizes", "ngram_heads_vocab_sizes"},
+      {"ple.head_offsets", "ngram_heads_offsets"},
       {"ple.eos_token_id", "eos_token_id"}, // ends an n-gram; replies end at the tokenizer's
       {"nextn_predict_layers", "mtp_num_hidden_layers"},
       {0},

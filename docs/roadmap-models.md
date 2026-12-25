@@ -19,7 +19,7 @@ Verified on real files (header byte sums match `file_bytes` exactly):
 What is left:
 
 1. Kernels for the K-quants and Q8_0, on the M5's matrix units and on M1 to M4. [3-bit trials](experiments.md#december-25-2026-3-bit-gguf-experts) are fast enough.
-2. For Qwen4, reading the n-gram table and its hash constants from the file. Both are still read from safetensors only.
+2. For Qwen4, the matrices that GGUF keeps in BF16 and the engine expects quantized: the embedding, the n-gram projections, the index and two small attention projections. The n-gram table [is read](experiments.md#december-25-2026-qwen4s-n-gram-table-from-gguf).
 3. A comparison with llama.cpp on a real packed file.
 
 ### Mixed-bit MLX affine (`oQ4e` / `oQ3e`)

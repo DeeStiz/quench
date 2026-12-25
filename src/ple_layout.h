@@ -7,6 +7,10 @@
 
 enum { QD_PLE_MAX_SHARDS = 256, QD_PLE_HEADS = 16 };
 
+// Bytes of a table row of 128 values, which tell its format: 64 bytes of 4-bit
+// codes with 8 of scales and 8 of biases, or a row as GGUF stores it.
+enum { QD_PLE_ROW_Q4 = 80, QD_PLE_ROW_Q8_0 = 136, QD_PLE_ROW_BF16 = 256 };
+
 static inline int qd_ple_multipliers_valid(const uint64_t *multipliers,
                                             uint64_t vocab) {
   for (uint32_t i = 0; i < 3; ++i)

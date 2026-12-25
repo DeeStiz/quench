@@ -104,18 +104,19 @@ int qd_decoder_ple(qd_decoder *d, uint64_t eos, const uint64_t *multipliers,
     return qd_dl_fail(d, "invalid PLE head ranges");
   // Validate the complete replacement before changing a working reader.
   uint64_t stop = 0;
-  // Scale and bias widths: 8 bytes (per 32 values) or 4 (per 64), the same
-  // in every table.
-  uint32_t side = strides[1];
-  if (side != 8 && side != 4)
+  // Whole rows (GGUF), or codes with scales and biases of 8 bytes (per 32
+  // values) or 4 (per 64), the same in every table.
+  uint32_t side = strides[1], row = qd_model_ple_row(d->model);
+  uint32_t codes = row == QD_PLE_ROW_Q4 ? 64 : row, fields = row == QD_PLE_ROW_Q4 ? 3 : 1;
+  if (fields == 3 && side != 8 && side != 4)
     return qd_dl_fail(d, "invalid PLE piece extent");
   for (uint32_t s = 0; s < shards; ++s) {
     if (!rows[s] || ckd_add(&stop, stop, rows[s]))
       return qd_dl_fail(d, "invalid PLE row count");
-    for (uint32_t j = 0; j < 3; ++j) {
+    for (uint32_t j = 0; j < fields; ++j) {
       uint32_t i = 3 * s + j;
       uint64_t extent;
-      if (strides[i] != (j ? side : 64u) ||
+      if (strides[i] != (j ? side : codes) ||
           ckd_mul(&extent, rows[s], strides[i]) ||
           ckd_add(&extent, extent, starts[i]))
         return qd_dl_fail(d, "invalid PLE piece extent");
@@ -129,10 +130,11 @@ int qd_decoder_ple(qd_decoder *d, uint64_t eos, const uint64_t *multipliers,
   memcpy(d->offsets, offsets, sizeof d->offsets);
   stop = 0;
   d->shards = shards;
-  d->ple_spread = side == 4;
+  d->ple_fields = fields;
+  d->ple_spread = fields == 3 && side == 4;
   d->ple_mapped = 1;
   for (uint32_t s = 0; s < shards; ++s) {
-    for (uint32_t j = 0; j < 3; ++j) {
+    for (uint32_t j = 0; j < fields; ++j) {
       d->fds[s][j] = fds[3 * s + j];
       d->starts[s][j] = starts[3 * s + j];
       d->strides[s][j] = strides[3 * s + j];
@@ -228,9 +230,9 @@ static int ple_plan_from(qd_decoder *d, const uint32_t history[2],
       if (shard == d->shards)
         return qd_dl_fail(d, "invalid global PLE row");
       uint64_t row = index - (shard ? d->stops[shard - 1] : 0);
-      uint64_t at = (uint64_t)(r * HEADS + h) * ROW;
-      static const uint32_t field[3] = {0, 64, 72}; // codes, scales, biases
-      for (uint32_t j = 0; j < 3; ++j) {
+      uint64_t at = (uint64_t)(r * HEADS + h) * qd_model_ple_row(d->model);
+      static const uint32_t field[3] = {0, 64, 72}; // codes or the whole row, scales, biases
+      for (uint32_t j = 0; j < d->ple_fields; ++j) {
         uint32_t k = d->pieces++;
         uint64_t off = d->starts[shard][j] + row * d->strides[shard][j];
         d->piece_fds[k] = d->fds[shard][j];

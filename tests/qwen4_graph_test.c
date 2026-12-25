@@ -9,6 +9,7 @@
 //   qwen4_graph_test          run the checks
 //   qwen4_graph_test --dump   print one line per built graph (op count and a
 //                             hash of every op) for an A/B of two builds
+#include "../src/ple_layout.h"
 #include "../src/decode_graph.h"
 #include "../src/dflash.h"
 #include "../src/qwen4_config.h"
@@ -259,6 +260,8 @@ static void draft_model(void) {
   }
 }
 
+static uint32_t ple_row = QD_PLE_ROW_Q4;
+
 // The engine's settings (src/engine.c setup) on a synthetic checkpoint.
 static void open_capacity(const spec *s, uint32_t capacity, int fast, int quant) {
   reset_device();
@@ -266,6 +269,8 @@ static void open_capacity(const spec *s, uint32_t capacity, int fast, int quant)
   model = qd_model_new_hooks(capacity, s->layers, s->kinds, 1, &mock_hooks);
   if (!model)
     die("qd_model_new");
+  if (qd_model_set_ple_row(model, ple_row))
+    die("qd_model_set_ple_row");
   char name[200];
   for (uint32_t i = 0; i < s->layers; ++i) {
     snprintf(name, sizeof name, "language_model.model.layers.%u", i);
@@ -273,7 +278,8 @@ static void open_capacity(const spec *s, uint32_t capacity, int fast, int quant)
   }
   hyper("language_model.model.hyper_connection_mixer", 0);
   const char *ple = "language_model.model.layers.1.ple";
-  bind(2, "%s.ple_embedding.ngram_embedding.weight_scale", ple);
+  if (ple_row == QD_PLE_ROW_Q4)
+    bind(2, "%s.ple_embedding.ngram_embedding.weight_scale", ple);
   bind(STREAMS * 4 * 2, "%s.conv1d.weight", ple);
   snprintf(name, sizeof name, "%s.key_proj", ple);
   projection(s, name, HIDDEN, 8192, 8, 64);
@@ -665,6 +671,33 @@ static void reserves(const spec *s) {
   close_model();
 }
 
+// GGUF's n-gram rows change one operation and the size of its input.
+static void ngram_rows(const spec *s) {
+  static const struct {
+    uint32_t bytes;
+    const char *kernel;
+  } kinds[] = {{QD_PLE_ROW_Q4, "ple_dequantize"},
+               {QD_PLE_ROW_Q8_0, "ple_rows_q8_0"},
+               {QD_PLE_ROW_BF16, "ple_rows_bf16"}};
+  uint32_t first = 0;
+  for (size_t i = 0; i < sizeof kinds / sizeof *kinds; ++i) {
+    ple_row = kinds[i].bytes;
+    open_capacity(s, 4096, 1, 0);
+    uint32_t packed, count = 0, seen = 0;
+    if (qd_binding(model, "ple.packed", &packed) ||
+        qd_build_prefill(model, 0, 0, CHUNK, 1, ops, TEST_MAX_OPS, &count))
+      die("n-gram rows");
+    CHECK(buffers[packed].size == (uint64_t)CHUNK * 16 * ple_row, "%u-byte rows get %llu bytes",
+          ple_row, (unsigned long long)buffers[packed].size);
+    for (uint32_t k = 0; k < count; ++k)
+      seen += !strcmp(ops[k].kernel, kinds[i].kernel);
+    first = i ? first : count;
+    CHECK(seen == 1 && count == first, "%s runs %u times in %u ops", kinds[i].kernel, seen, count);
+    close_model();
+  }
+  ple_row = QD_PLE_ROW_Q4;
+}
+
 int main(int argc, char **argv) {
   score_bands(1, 0);
   score_bands(1, 1);
@@ -688,6 +721,7 @@ int main(int argc, char **argv) {
   matrix_route(&wide);
   rows_mtp_route(&wide);
   reserves(&wide);
+  ngram_rows(&wide);
 
   // Layer counts. Each added LLLA group adds the same ops and bindings and no
   // scratch: nothing in the builder is sized for 40.

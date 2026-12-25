@@ -34,13 +34,20 @@ def check(path, case, error=None):
         data.extend(payload)
         header[PREFIX + name] = dict(dtype=dtype, shape=shape, data_offsets=[start, len(data)])
 
-    if case != "missing hash":
+    if case != "missing hash" and not case.startswith("whole"):
         add("layer_multipliers", "U64" if case == "unsigned" else "I64", [3], struct.pack("<3q", 1, 3, 5))
     sizes = [1] * 16
     if case == "wrap":
         sizes[0] += 1 << 32
     if case == "short":
         sizes[-1] += 1
+    if case.startswith("whole"):
+        config.update(layer_multipliers=[1, 3, 5], ngram_heads_vocab_sizes=[1] * 16,
+                      ngram_heads_offsets=list(range(16)))
+        (path / "config.json").write_text(json.dumps(config))
+        width = 64 if case == "whole narrow" else 128
+        add("ngram_embedding.weight", "BF16", [16, width], bytes(16 * width * 2))
+        return run(path, case, error, data, header)
     add("ngram_heads_vocab_sizes", "I64", [16, 1] if case == "rank" else [16], struct.pack("<16q", *sizes))
     add("ngram_heads_offsets", "I64", [16], struct.pack("<16q", *range(16)))
     parts = "ngram_embedding.shards.0."
@@ -48,6 +55,10 @@ def check(path, case, error=None):
         [16, 4, 4] if case == "axes" else [16, 16], bytes(16 * 64))
     add(parts + "scales", "F16" if case == "scales" else "BF16", [16, 4], bytes(16 * 8))
     add(parts + "biases", "BF16", [16, 4], bytes(16 * 8))
+    run(path, case, error, data, header)
+
+
+def run(path, case, error, data, header):
     index = {"weight_map": dict.fromkeys(header, SHARD)}
     (path / "model.safetensors.index.json").write_text(json.dumps(index))
     raw = json.dumps(header).encode()
@@ -76,14 +87,7 @@ def check_per_head(path, case, error):
             data.extend(bytes(rows * width * (4 if dtype == "U32" else 2)))
             header[f"{PER_HEAD}ngram_embedding.{h}.{name}"] = dict(
                 dtype=dtype, shape=[rows, width], data_offsets=[start, len(data)])
-    index = {"weight_map": dict.fromkeys(header, SHARD)}
-    (path / "model.safetensors.index.json").write_text(json.dumps(index))
-    raw = json.dumps(header).encode()
-    (path / SHARD).write_bytes(struct.pack("<Q", len(raw)) + raw + data)
-    result = subprocess.run(["build/ple_tables_test", path], capture_output=True, text=True)
-    assert result.returncode == int(error is not None), (case, result.stderr)
-    if error:
-        assert error in result.stderr, (case, result.stderr)
+    run(path, case, error, data, header)
 
 
 if __name__ == "__main__":
@@ -100,6 +104,8 @@ if __name__ == "__main__":
         check(root, "wrap", "invalid PLE head ranges")
         check(root, "short", "do not cover the head ranges")
         check(root, "missing hash", "missing PLE hash table")
+        check(root, "whole rows")
+        check(root, "whole narrow", "128 values of Q8_0 or BF16")
         check(root, "per head")
         check(root, "per head short", "invalid packed PLE table")
         check(root, "per head no base", "PLE hash constants are missing")

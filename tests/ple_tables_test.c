@@ -26,7 +26,17 @@ int main(int argc, char **argv) {
   for (unsigned i = 0; i < sizeof names / sizeof *names; ++i)
     assert(!qd_bind(m, names[i], i, 1));
   qd_decoder *d = qd_decoder_new(m);
-  assert(d && !attach(d, &t));
+  assert(d && !qd_model_set_ple_row(m, t.row) && !attach(d, &t));
+
+  // A token reads 16 rows, each in one piece from GGUF and in three otherwise.
+  uint32_t token = 5, parts = t.row == QD_PLE_ROW_Q4 ? 3 : 1, bytes = 0;
+  assert(!qd_dl_ple_plan(d, &token, 1) && d->pieces == 16 * parts);
+  for (uint32_t i = 0; i < d->pieces; ++i) {
+    assert(d->piece_targets[i] == bytes);
+    bytes += t.strides[1] == 4 && i % 3 ? 8 : d->piece_sizes[i];
+  }
+  assert(bytes == 16 * t.row);
+  assert(qd_model_set_ple_row(m, t.row + 1));
 
   assert(!qd_decoder_start(d, 1, 0, 248044, 7));
   assert(qd_decoder_start(d, 2, 1, 248320, 8));

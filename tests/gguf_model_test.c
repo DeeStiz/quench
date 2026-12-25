@@ -1,9 +1,11 @@
 // GGUF models as folders (src/gguf_model.c, src/gguf_read.c and the tokenizer),
 // on small files made here. No model, no GPU.
 #include "../src/checkpoint.h"
+#include "../src/engine.h"
 #include "../src/gguf_model.h"
 #include "../src/gguf_read.h"
 #include "../src/model_dirs.h"
+#include "../src/ple_layout.h"
 #include "../src/tokenizer.h"
 
 #undef NDEBUG
@@ -552,6 +554,68 @@ static void test_qwen4(void) {
   qd_checkpoint_close(k);
 }
 
+static void set_sizes(writer *w, const char *key, uint32_t count, uint32_t first, uint32_t step) {
+  set_list(w, key, QG_META_UINT32, count);
+  for (uint32_t i = 0; i < count; ++i)
+    put32(&w->settings, first + i * step);
+}
+
+// Qwen4's n-gram table is one tensor in GGUF, and its hash constants are settings.
+static int read_ngrams(uint32_t type, uint32_t columns, uint32_t rows, int constants,
+                       qd_ple_tables *t) {
+  enum { VOCAB = 248320 };
+  const char *dir = folder("ngrams");
+  writer w = new_writer("qwen4exp");
+  set_int(&w, "qwen4exp.block_count", 2);
+  set_int(&w, "qwen4exp.ple.eos_token_id", 7);
+  set_int(&w, "qwen4exp.ple.ngram_size", 3);
+  set_int(&w, "qwen4exp.ple.heads_per_ngram", 8);
+  set_int(&w, "qwen4exp.embedding_length_per_layer_input", 128);
+  set_sizes(&w, "qwen4exp.ple.layers", 1, 1, 0);
+  set_sizes(&w, "qwen4exp.attention.recurrent_layers", 2, 1, 0);
+  set_sizes(&w, "qwen4exp.ple.head_vocab_sizes", 16, 2, 0);
+  set_sizes(&w, "qwen4exp.ple.head_offsets", 16, 0, 2);
+  if (constants)
+    set_sizes(&w, "qwen4exp.ple.layer_multipliers", 3, 11, 2);
+  uint64_t block, bytes;
+  assert(!qg_type_geometry(type, &block, &bytes));
+  tensor(&w, "token_embd.weight", QG_TYPE_BF16, 1, VOCAB, NULL, VOCAB * 2);
+  tensor(&w, "per_layer_token_embd.weight", type, columns, rows, NULL,
+         columns / block * bytes * rows);
+  finish(&w, in("ngrams", "a.gguf"));
+  return qd_ple_tables_read(dir, t, g_error, sizeof g_error);
+}
+
+static void test_ngrams(void) {
+  static const struct {
+    uint32_t type, row;
+  } kinds[] = {{QG_TYPE_Q8_0, QD_PLE_ROW_Q8_0}, {QG_TYPE_BF16, QD_PLE_ROW_BF16}};
+  qd_ple_tables t;
+  for (size_t i = 0; i < sizeof kinds / sizeof *kinds; ++i) {
+    if (read_ngrams(kinds[i].type, 128, 32, 1, &t)) {
+      fprintf(stderr, "%s\n", g_error);
+      assert(0);
+    }
+    assert(t.eos == 7 && t.shards == 1 && t.rows[0] == 32 && t.row == kinds[i].row);
+    assert(t.strides[0] == t.row && !t.strides[1] && !t.strides[2]);
+    assert(t.multipliers[0] == 11 && t.multipliers[2] == 15);
+    assert(t.sizes[15] == 2 && t.offsets[15] == 30);
+    struct stat s;
+    assert(!fstat(t.fds[0], &s) && t.starts[0] + 32 * (uint64_t)t.row <= (uint64_t)s.st_size);
+    qd_ple_tables_free(&t);
+  }
+  assert(read_ngrams(QG_TYPE_Q8_0, 128, 31, 1, &t) && strstr(g_error, "do not cover"));
+  assert(read_ngrams(QG_TYPE_Q8_0, 128, 32, 0, &t) && strstr(g_error, "missing PLE hash table"));
+  assert(read_ngrams(QG_TYPE_Q8_0, 64, 32, 1, &t) && strstr(g_error, "128 values"));
+  assert(read_ngrams(QG_TYPE_F16, 128, 32, 1, &t) && strstr(g_error, "128 values"));
+  // The engine reads this table packed, but no other tensor.
+  assert(read_ngrams(QG_TYPE_Q8_0, 128, 32, 1, &t) == 0);
+  qd_ple_tables_free(&t);
+  qd_checkpoint *c = qd_checkpoint_open(in("ngrams", ""), g_error, sizeof g_error);
+  assert(c && !qd_checkpoint_runnable(c, g_error, sizeof g_error));
+  qd_checkpoint_close(c);
+}
+
 int main(void) {
   assert(mkdtemp(g_root));
   test_settings();
@@ -561,14 +625,15 @@ int main(void) {
   test_tokenizer();
   test_changes();
   test_qwen4();
+  test_ngrams();
   static const char *const files[] = {
       "plain/Some-Model.gguf", "packed/a.gguf", "beside/model.gguf", "beside/mmproj-model.gguf",
       "beside/draft.gguf", "beside/other.gguf", "split/m-00001-of-00002.gguf",
       "split/m-00002-of-00002.gguf", "settings-first/m-00001-of-00002.gguf",
       "settings-first/m-00002-of-00002.gguf", "unknown/a.gguf", "other/a.gguf", "rules/a.gguf",
-      "qwen4/a.gguf", "values"};
+      "qwen4/a.gguf", "ngrams/a.gguf", "values"};
   static const char *const folders[] = {"plain", "packed", "beside", "split", "unknown", "settings-first",
-                                        "other", "empty", "rules", "qwen4"};
+                                        "other", "empty", "rules", "qwen4", "ngrams"};
   for (size_t i = 0; i < sizeof files / sizeof *files; ++i)
     assert(!unlink(in(files[i], "")));
   for (size_t i = 0; i < sizeof folders / sizeof *folders; ++i)

@@ -19,6 +19,11 @@ build/qwen4_layout_test: $(OBJ)/tests/qwen4_layout_test.o
 qwen4-layout-test: build/qwen4_layout_test
 	build/qwen4_layout_test
 
+# GPU (exclusive window): the kernels for GGUF's n-gram rows.
+.PHONY: ple-rows-gpu-test
+ple-rows-gpu-test: build/stage_device.dylib build/stages.metallib
+	sh tests/qwen35_gpu_guard.sh $(AFFINE_PYTHON) -I tests/ple_rows_gpu_test.py
+
 # A Qwen4 tokenizer.json splits and merges as tiktoken.model (synthetic files).
 .PHONY: qwen4-tokenizer-json-test
 qwen4-tokenizer-json-test: build/tokenizer_cli

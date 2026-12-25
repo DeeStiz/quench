@@ -7,6 +7,7 @@
 #include "affine_widen.h"
 #include "qwen4_mlx.h"
 #include "checkpoint.h"
+#include "ple_layout.h"
 #include "target_sampling.h"
 #include "tuning.h"
 #include "dflash.h"
@@ -146,6 +147,7 @@ struct qd_model {
   // Per build.
   int max_class; // the GPU architecture name ends in "s" (Max class)
   int verify_rows; // NativeTarget.verify: per-row projections for 2-8 rows
+  uint32_t ple_row;  // bytes of a packed n-gram row (QD_PLE_ROW_*)
   uint32_t ple_rows; // rows of packed PLE n-grams the bound buffer holds
   uint32_t max_rows; // largest prefill chunk (qd_model_max_rows), 8 by default
   // qd_model_long_attention: partitions over the selected keys for up to
