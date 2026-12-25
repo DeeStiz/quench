@@ -8,20 +8,16 @@
 // attention is position indexed; the sliding and convolution rings are its
 // rolling state. See docs/lfm3.md.
 #include "adapter.h"
-#include "affine_quantize.h"
-#include "dflash.h"
-#include "lfm3_draft.h"
+#include "block_draft_run.h"
+#include "lfm3_graph.h"
 #include "row_engine.h"
 #include "stage_device.h"
 #include "verify_width.h"
 #include "weights_bind.h"
-#include "weight_read.h"
 
-#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 enum { LFM3_VARIANTS = 128 };
 
@@ -30,7 +26,7 @@ typedef struct {
   lfm3_graph g;
   qd_weights *weights, *draft_weights;
   qd_checkpoint *draft_ck;
-  lfm3_draft draft; // in use when g.draft is set
+  block_draft draft; // in use when g.draft is set
   int opened;
   uint32_t max_drafts; // most draft rows to verify at once
   uint64_t state_bytes[LFM3_MAX_LAYERS][2];
@@ -124,70 +120,12 @@ static uint32_t buffer(lfm3_engine *e, uint64_t bytes) {
   return 0;
 }
 
-static uint32_t draft_handle(void *context, const char *name) {
-  const qd_weights *w = context;
-  for (uint32_t i = 0; i < qd_weights_count(w); ++i)
-    if (!strcmp(qd_weights_tensor(w, i)->name, name))
-      return qd_weights_tensor(w, i)->handle;
-  return 0;
-}
-
-// The selector's codebooks are read on the CPU.
-static const uint16_t *codebook(uint32_t handle) {
-  const void *mapped = stage_mapped_data(handle);
-  return mapped ? mapped : stage_data(handle);
-}
-
-// Pack one BF16 projection of the draft from its file.
-static int pack_draft(void *context, q35_matrix *w, const char *name, uint32_t rows,
-                      uint32_t columns) {
-  lfm3_engine *e = context;
-  const qd_tensor *t = NULL;
-  for (uint32_t i = 0; !t && i < qd_checkpoint_count(e->draft_ck); ++i)
-    if (!strcmp(qd_checkpoint_tensor(e->draft_ck, i)->name, name))
-      t = qd_checkpoint_tensor(e->draft_ck, i);
-  uint64_t n = (uint64_t)rows * columns;
-  if (!t || !(w->weight = buffer(e, n * w->bits / 8u)) ||
-      !(w->scales = buffer(e, n / w->group * 2u)) || !(w->biases = buffer(e, n / w->group * 2u)))
-    return -1;
-  int fd = openat(qd_checkpoint_directory(e->draft_ck), qd_checkpoint_shard(e->draft_ck, t->shard),
-                  O_RDONLY);
-  uint16_t *source = fd < 0 ? NULL : malloc(t->bytes);
-  int failed = !source || qd_weight_read_one(fd, source, t->offset, t->bytes);
-  if (fd >= 0)
-    close(fd);
-  if (failed) {
-    free(source);
-    return EFAIL(e, "cannot read %s of the LFM3 draft", name);
-  }
-  qd_affine_quantize(source, rows, columns, w->group, w->bits,
-                     stage_data(w->weight), stage_data(w->scales), stage_data(w->biases));
-  free(source);
-  return 0;
-}
-
 static int bind_draft(lfm3_engine *e) {
-  lfm3_draft *d = &e->draft;
-  char *error = e->g.error;
-  size_t size = sizeof e->g.error;
-  if (!(e->draft_weights = qd_weights_bind_selected(e->draft_ck, QD_BACKBONE, lfm3_draft_stored,
-                                                     error, size)) ||
-      lfm3_draft_bind(d, draft_handle, e->draft_weights, error, size))
+  block_draft_size(&e->draft, e->g.capacity, e->run.options.chunk);
+  if (block_draft_load(&e->draft, e->draft_ck, &e->draft_weights, e->g.error, sizeof e->g.error))
     return -1;
-  if (!codebook(d->predecessor) || !codebook(d->successor))
-    return EFAIL(e, "cannot read the LFM3 draft's codebooks");
-  if (lfm3_draft_packed(d, pack_draft, e))
-    return -1;
-  uint32_t top = LFM3_DRAFT_SLOTS * LFM3_DRAFT_TOPK * 4u;
-  if (!(d->ids = buffer(e, LFM3_DRAFT_BLOCK * 4u)) ||
-      !(d->proj = buffer(e, LFM3_DRAFT_SLOTS * LFM3_DRAFT_RANK * 2u)) ||
-      !(d->top_ids = buffer(e, top)) || !(d->top_logits = buffer(e, top)))
-    return -1;
-  uint64_t bytes = lfm3_draft_kv_bytes(d, e->g.capacity);
-  for (uint32_t i = 0; i < LFM3_DRAFT_LAYERS; ++i)
-    if (!(d->layer[i].kc = buffer(e, bytes)) || !(d->layer[i].vc = buffer(e, bytes)))
-      return -1;
-  e->g.draft = d;
+  e->draft.embed = e->draft.head = e->g.embed;
+  e->g.draft = &e->draft;
   return 0;
 }
 
@@ -204,6 +142,7 @@ static int alloc_state(lfm3_engine *e) {
       !(g->row_vals = buffer(e, rows * 64u * 4u)) || !(g->row_ids = buffer(e, rows * 64u * 4u)) ||
       !(g->row_tokens = buffer(e, rows * 4u)))
     return -1;
+  e->draft.dummy = g->dummy;
   q35_park_layout layout = {.visits = c->layers, .logits = g->logits, .token = g->token,
                             .vocab = c->vocab, .kv_heads = 1,
                             .kv_row_bytes = lfm3_kv_dim(c) * 2u, .capacity = cap};
@@ -222,7 +161,7 @@ static int alloc_state(lfm3_engine *e) {
   }
   // The draft's K and V are position indexed too, so they are reused, parked
   // and suspended with the conversation as further full-attention layers.
-  for (uint32_t i = 0; g->draft && i < LFM3_DRAFT_LAYERS; ++i)
+  for (uint32_t i = 0; g->draft && i < BLOCK_DRAFT_LAYERS; ++i)
     layout.state[layout.visits++] = (q35_park_state){.kind = 'A', .a = g->draft->layer[i].kc,
                                                      .b = g->draft->layer[i].vc};
   q35_park_init(&e->run.park, &layout, e->run.options.park_count, e->run.options.park_bytes);
@@ -268,30 +207,20 @@ static int build(void *graph, uint32_t start, uint32_t rows, int output, qd_op *
 // takes 6.8 ms at two rows, 8.4 at eight and 10.8 at sixteen (docs/lfm3.md).
 static const double k_row_slope = 0.05;
 
-// Draft after the unconsumed ID `anchor` at e->run.pos. The proposals are the
-// selector's greedy choices, so accepting one only when the target draws the
-// same ID keeps the target's distribution, and the width may depend on their
-// confidence. Returns how many are worth verifying, or -1.
+// Draft after the unconsumed ID `anchor` at e->run.pos. Returns how many of
+// the proposals are worth verifying, or -1.
 #ifdef LFM3_CALIBRATE
-static float calibration[LFM3_DRAFT_SLOTS];
+static float calibration[BLOCK_DRAFT_ROWS];
 static int calibrating; // check every proposal and print the outcome
 #endif
 static int propose(lfm3_engine *e, uint32_t anchor, uint32_t most, uint32_t *out) {
-  const lfm3_draft *d = e->g.draft;
-  uint32_t *ids = stage_data(d->ids), count, proposal[LFM3_DRAFT_SLOTS];
-  float confidence[LFM3_DRAFT_SLOTS];
-  uint32_t slots = most < LFM3_DRAFT_SLOTS ? most : LFM3_DRAFT_SLOTS;
-  ids[0] = anchor;
-  for (uint32_t i = 1; i < LFM3_DRAFT_BLOCK; ++i)
-    ids[i] = d->mask;
-  // Always the whole block, so its graph is saved once.
-  if (lfm3_draft_graph(&e->g, e->run.pos, LFM3_DRAFT_SLOTS, e->run.ops, LFM3_MAX_OPS, &count) ||
-      qd_graph_cache_run(&e->run.cache, e->run.ops, count, &e->run.gpu_seconds, e->g.error,
-                         sizeof e->g.error))
+  uint32_t proposal[BLOCK_DRAFT_ROWS];
+  float confidence[BLOCK_DRAFT_ROWS];
+  uint32_t slots = most < e->draft.block - 1u ? most : e->draft.block - 1u;
+  const block_draft_runner run = {&e->g.scratch, &e->run.cache, e->run.ops, LFM3_MAX_OPS,
+                                  &e->run.gpu_seconds, e->g.error, sizeof e->g.error};
+  if (block_draft_propose(e->g.draft, &run, e->run.pos, anchor, slots, proposal, confidence))
     return -1;
-  qd_dflash_walk(d->vocab, codebook(d->predecessor), codebook(d->successor), slots, anchor,
-                 stage_data(d->top_ids), stage_data(d->top_logits), LFM3_DRAFT_TOPK,
-                 stage_data(d->proj), 1, 1.0f, NULL, proposal, NULL, confidence);
   uint32_t rows = qd_verify_width(confidence, 2, slots + 1u, 0, 0, 0.0, k_row_slope, 0.0);
 #ifdef LFM3_CALIBRATE // tests/lfm3_step_bench.c
   memcpy(calibration, confidence, sizeof calibration);
@@ -495,7 +424,7 @@ static void lfm3_close(qd_adapter *a) {
 static int prewarm(lfm3_engine *e) {
   uint32_t n[4];
   const char *const *sets[4] = {lfm3_ops_kernels(&n[0]), q35_ops_kernels(&n[1]),
-                                q35_prefill_kernels(&n[2]), lfm3_draft_kernels(&n[3])};
+                                q35_prefill_kernels(&n[2]), block_draft_kernels(&n[3])};
   double t = qd_rows_now();
   for (int i = 0; i < (e->g.draft ? 4 : 3); ++i)
     if (stage_compile_pipelines(sets[i], n[i]))
@@ -525,8 +454,9 @@ static int open_engine(lfm3_engine *e, const char *directory, const char *metall
   if (!st)
     snprintf(prefix, sizeof prefix, "%s", lfm3_prefix(ck));
   qd_checkpoint_close(ck);
-  if (st || (drafting && !(e->draft_ck = lfm3_draft_open(o->dflash_dir, &g->c, &e->draft, g->error,
-                                                         sizeof g->error))))
+  const block_draft_target target = lfm3_draft_target(&g->c);
+  if (st || (drafting && !(e->draft_ck = block_draft_open(o->dflash_dir, &target, &e->draft,
+                                                          g->error, sizeof g->error))))
     return -1;
   e->max_drafts = (o->dflash_max_rows ? o->dflash_max_rows : LFM3_VERIFY_ROWS) - 1u;
   uint32_t limit = g->c.max_positions < QD_POSITION_LIMIT ? g->c.max_positions : QD_POSITION_LIMIT;

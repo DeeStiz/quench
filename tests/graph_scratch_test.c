@@ -8,6 +8,7 @@
 // builds one graph for.
 #include "../src/inkling2_graph.h"
 #include "../src/nemotron_h_graph.h"
+#include "../src/muse_glimmer_graph.h"
 #include "../src/qwen35_forward.h"
 
 #include <assert.h>
@@ -358,6 +359,13 @@ static void nemotron_h(void) {
 
 // ---- Qwen3.5 --------------------------------------------------------------------
 
+static uint32_t kernels(uint32_t count, const char *name) {
+  uint32_t n = 0;
+  for (uint32_t i = 0; i < count; ++i)
+    n += !strcmp(ops[i].kernel, name);
+  return n;
+}
+
 static void qwen35_family(const char *name, uint32_t hidden, uint32_t inter, int tied,
                           uint64_t short_bytes, uint64_t long_bytes) {
   char body[1024];
@@ -479,6 +487,46 @@ static void qwen35_family(const char *name, uint32_t hidden, uint32_t inter, int
     assert(long_lived(name, &f, 2048, qwen35_copies ? 8 : 1) == long_bytes);
     long_lived(name, &f, 512, qwen35_copies ? 8 : 1);
   }
+  // With a DFlash2 draft every forward taps the five layers it reads and
+  // extends its K and V, and its own pass takes no more than was primed.
+  block_draft d = {.format = BLOCK_DRAFT_QWEN3, .hidden = hidden, .inter = 2 * hidden,
+                   .vocab = 248320, .heads = hidden / 128, .kv_heads = 4, .block = 8,
+                   .window = 2048, .tap = {5, 12, 19, 26, 30}, .eps = 1e-6f, .theta = 1e7f};
+  const q35_matrix packed = {.weight = STATE, .scales = STATE, .biases = STATE,
+                             .bits = BLOCK_DRAFT_BITS, .group = BLOCK_DRAFT_GROUP};
+  d.embed = d.head = packed;
+  for (uint32_t i = 0; i < BLOCK_DRAFT_LAYERS; ++i)
+    d.layer[i].gate = d.layer[i].up = d.layer[i].down = packed;
+  assert(!mg15_ops_register());
+  g->draft = &d;
+  qwen35_copies = 1;
+  for (uint32_t chunk = 512; chunk <= 4096; chunk *= 8) {
+    block_draft_size(&d, g->capacity, chunk);
+    assert(d.slots == (chunk > 2048 ? chunk : 2048) + 8);
+    backend b;
+    g->scratch = pool(&f, &b);
+    assert(!qwen35_prime(chunk));
+    uint64_t opened = g->scratch.bytes;
+    for (uint32_t rows = 1; rows <= chunk; rows = rows < 9 ? rows + 1 : 2 * rows - 1)
+      for (int logits = 0; logits <= (rows > 8 ? 1 : 2); ++logits) {
+        uint32_t count;
+        assert(!q35_forward_build(g, 0, rows, logits == 2 && rows > 1 ? Q35_VERIFY :
+                                  logits == 2 ? Q35_STEP : logits, ops, Q35_MAX_OPS, &count));
+        assert(kernels(count, "mg15_draft_tap") == 5 && kernels(count, "mg15_kv_append") == 5);
+      }
+    for (uint32_t at = 1; at < g->capacity; at *= 3) {
+      uint32_t count;
+      assert(!block_draft_graph(&d, &g->scratch, at, ops, Q35_MAX_OPS, &count, error,
+                                sizeof error));
+      assert(kernels(count, "mg15_draft_parts") == 5 && kernels(count, "mg15_draft_conv") == 20 &&
+             !kernels(count, "q35_rope"));
+    }
+    assert(g->scratch.bytes == opened);
+    qd_scratch_free(&g->scratch);
+  }
+  block_draft_size(&d, 1000, 512); // a context shorter than the window
+  assert(d.slots == 1008);
+  g->draft = NULL;
   qwen35_copies = 0;
   position(&f, 65536, 1);
   free(g);
@@ -487,13 +535,6 @@ static void qwen35_family(const char *name, uint32_t hidden, uint32_t inter, int
 // Sabi-Noema 1.5: the same graph with the LoopRes router (loopres_adapter/),
 // 96 visits of 64 layers. The router's four buffers come first and stay for
 // the step, and nine routed layers take their input norm as an op of its own.
-static uint32_t kernels(uint32_t count, const char *name) {
-  uint32_t n = 0;
-  for (uint32_t i = 0; i < count; ++i)
-    n += !strcmp(ops[i].kernel, name);
-  return n;
-}
-
 static void sabi_loopres(void) {
   static const char body[] =
       "{\"model_type\":\"qwen3_5\",\"tie_word_embeddings\":false,\"text_config\":{"

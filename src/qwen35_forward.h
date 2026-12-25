@@ -7,6 +7,7 @@
 #define QUENCH_QWEN35_FORWARD_H
 
 #include "adapter.h"
+#include "block_draft.h"
 #include "qwen35.h"
 #include "qwen35_ops.h"
 #include "qwen35_step.h"
@@ -73,6 +74,9 @@ struct q35_forward {
   // Verify blocks (Q35_VERIFY): per-row argmax partials and IDs. logits
   // then holds one row per verified ID.
   uint32_t row_vals, row_ids, row_tokens;
+  // DFlash2 draft (NULL: none): every forward taps the layers it reads and
+  // extends its K and V.
+  const block_draft *draft;
   // Image input for the step (NULL for text): attention takes its positions
   // from image_positions, and overlay writes the image rows of xa (rows of
   // the hidden width from start) before anything is recorded. overlay returns
@@ -110,11 +114,17 @@ int q35_forward_steps(const q35_forward *f);
 
 // Build, without running them, the graphs an engine takes its scratch from:
 // a whole chunk (or the capacity when smaller) at position 0 with the head,
-// then with copies a whole verify block, then a decode step. The engine does
+// then with drafts of either kind a whole verify block, then a decode step,
+// then a pass of the draft model. The engine does
 // this once when it opens, before any other graph, and the memory planner
 // does the same, so scratch_bytes and the plan cover every later graph
 // (src/scratch_pool.h).
-int q35_forward_prime(q35_forward *f, uint32_t chunk, int copies, qd_op *ops, uint32_t max_ops);
+int q35_forward_prime(q35_forward *f, uint32_t chunk, int verify, qd_op *ops, uint32_t max_ops);
+
+// What a DFlash2 draft for this model must fit.
+static inline block_draft_target q35_draft_target(const q35_config *c) {
+  return (block_draft_target){BLOCK_DRAFT_QWEN3, c->hidden, c->vocab, c->layers};
+}
 
 // After a Q35_VERIFY block, return every GatedDeltaNet visit to its state
 // after the block's first keep rows: restore the saved state and rerun the

@@ -4,6 +4,7 @@
 #ifndef QUENCH_LFM3_GRAPH_H
 #define QUENCH_LFM3_GRAPH_H
 
+#include "block_draft.h"
 #include "lfm3_config.h"
 #include "qwen35_ops.h"
 #include "scratch_pool.h"
@@ -35,7 +36,6 @@ typedef struct {
 } lfm3_state;
 
 typedef struct lfm3_graph lfm3_graph;
-typedef struct lfm3_draft lfm3_draft; // lfm3_draft.h
 struct lfm3_graph {
   lfm3_config c;
   uint32_t capacity;
@@ -45,7 +45,7 @@ struct lfm3_graph {
   lfm3_state state[LFM3_MAX_LAYERS];
   uint32_t io_ids, dummy, logits, pairs, token;
   uint32_t row_vals, row_ids, row_tokens; // LFM3_VERIFY
-  const lfm3_draft *draft; // NULL: no taps are read
+  const block_draft *draft; // NULL: no taps are read
   // Image input for the step (NULL for text): overlay writes the image rows
   // of x before anything is recorded.
   const qv_prompt *vision;
@@ -53,6 +53,11 @@ struct lfm3_graph {
   qd_scratch_pool scratch;
   char error[512];
 };
+
+// What a DFlash2 draft for this model must fit.
+static inline block_draft_target lfm3_draft_target(const lfm3_config *c) {
+  return (block_draft_target){BLOCK_DRAFT_LFM3, c->hidden, c->vocab, c->layers};
+}
 
 int lfm3_ops_register(void);
 const char *const *lfm3_ops_kernels(uint32_t *count);

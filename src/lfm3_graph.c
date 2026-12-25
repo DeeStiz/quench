@@ -1,5 +1,5 @@
 // LFM3 forward graph builder. See lfm3_graph.h.
-#include "lfm3_draft.h"
+#include "lfm3_graph.h"
 #include "muse_glimmer_graph.h"
 
 #include <stdio.h>
@@ -170,7 +170,7 @@ int lfm3_graph_build(lfm3_graph *f, uint32_t start, uint32_t rows, int logits, q
     uint32_t local = split_keys(c, start + rows, split, 1);
     partial = take(f, m * c->heads * (parts > local ? parts : local) * (D + 2u) * 4u);
   }
-  uint32_t taps = f->draft ? take(f, m * LFM3_DRAFT_TAPS * H * 2u) : 0, tapped = 0;
+  uint32_t taps = f->draft ? block_draft_taps(f->draft, &g, &f->scratch, rows) : 0;
   if (f->error[0] || (f->vision && f->overlay(f, x, start, rows)))
     return -1;
   q35_matrix_embed(&g, f->io_ids, f->embed, x, H, rows);
@@ -219,12 +219,11 @@ int lfm3_graph_build(lfm3_graph *f, uint32_t start, uint32_t rows, int logits, q
     project(&g, ff, l->down, r, F, H, rows);
     residual(&g, x, r, l->post_ffn_norm, i + 1u < c->layers ? f->layer[i + 1u].op_norm : f->norm, n,
              H, c->eps, rows);
-    if (taps && tapped < LFM3_DRAFT_TAPS && f->draft->tap[tapped] == i)
-      EMIT(&g, "mg15_draft_tap", B(x, taps), B(H, LFM3_DRAFT_TAPS, tapped++), up(H, 256u), rows, 1,
-           256);
+    if (taps)
+      block_draft_tap(f->draft, &g, i, x, taps, rows);
   }
   if (taps)
-    lfm3_draft_append(f, &g, taps, start, rows);
+    block_draft_append(f->draft, &g, &f->scratch, taps, start, rows);
   if (verify) {
     q35_matrix_project(&g, n, f->embed, f->logits, H, V, rows, 0, V, 0);
     EMIT(&g, "vocab_argmax_rows_p1", B(f->logits, f->row_vals, f->row_ids), B(V, 64), 64, rows, 1,
@@ -261,7 +260,8 @@ int lfm3_graph_prime(lfm3_graph *f, uint32_t chunk, uint32_t verify_rows, qd_op 
   for (uint32_t m = verify_rows; m && !st; --m)
     st = lfm3_graph_build(f, f->capacity - m, m, LFM3_VERIFY, ops, max_ops, &count);
   if (f->draft && !st)
-    st = lfm3_draft_graph(f, f->capacity - 1u, LFM3_DRAFT_SLOTS, ops, max_ops, &count);
+    st = block_draft_graph(f->draft, &f->scratch, f->capacity - 1u, ops, max_ops, &count, f->error,
+                           sizeof f->error);
   f->vision = vision;
   return st;
 }

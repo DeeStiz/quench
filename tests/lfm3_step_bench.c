@@ -22,7 +22,7 @@ static int step(lfm3_engine *e, int rows, uint32_t at) {
     ids[i] = 1000 + 37 * i;
   e->run.pos = at;
   if (!rows)
-    return propose(e, ids[0], LFM3_DRAFT_SLOTS, out) < 0;
+    return propose(e, ids[0], BLOCK_DRAFT_ROWS - 1u, out) < 0;
   if (rows < 0) {
     qd_rows_pipeline p = {0};
     int st = qd_rows_step(&e->run, ids[0], 0, &p);

@@ -24,10 +24,12 @@
 #include "vision.h"
 
 #include "adapter.h"
+#include "block_draft_run.h"
 #include "copy_draft.h"
 #include "graph_cache.h"
 #include "hardware.h"
 #include "logit_sampler.h"
+#include "muse_glimmer_graph.h"
 #include "qwen35_forward.h"
 #include "qwen35_park.h"
 #include "stage_device.h"
@@ -65,6 +67,12 @@ typedef struct {
   uint32_t tap_rows; // rows the taps hold
   q35_park_store park;
   int reusing; // the current request tracks the live conversation
+
+  // The draft model (options.dflash_dir), in use while f.draft is set.
+  qd_checkpoint *draft_ck;
+  qd_weights *draft_weights;
+  block_draft draft;
+  uint32_t max_drafts; // most of its proposals to verify at once
 
   // Copied drafts (options.copy_gram): the proposer, the prompt and
   // consumed IDs it searches, and the logits row the last step left current.
@@ -342,6 +350,19 @@ static int loop_constants(q35_engine *e) {
 
 #undef need
 
+static int bind_draft(q35_engine *e) {
+  block_draft_size(&e->draft, e->options.capacity, e->options.chunk);
+  if (block_draft_load(&e->draft, e->draft_ck, &e->draft_weights, e->f.error, sizeof e->f.error))
+    return -1;
+  e->draft.embed = e->f.embed;
+  e->draft.head = e->f.head;
+  e->f.draft = &e->draft;
+  return 0;
+}
+
+// Whether verify blocks run, for copied drafts or a draft model.
+static int verifies(const q35_engine *e) { return e->copier.gram || e->draft_ck; }
+
 static int alloc_state(q35_engine *e) {
   const q35_config *c = &e->f.c;
   uint32_t cap = e->options.capacity, H = c->hidden;
@@ -361,10 +382,10 @@ static int alloc_state(q35_engine *e) {
     }
   }
   uint32_t blocks = (c->vocab + Q35_ARGMAX_SPAN - 1) / Q35_ARGMAX_SPAN;
-  // Copies keep each GatedDeltaNet visit's state and inputs across a verify
+  // Drafts keep each GatedDeltaNet visit's state and inputs across a verify
   // block, and one logits row per verified ID.
-  uint32_t vrows = e->copier.gram ? Q35_VERIFY_ROWS : 1u;
-  if (e->copier.gram) {
+  uint32_t vrows = verifies(e) ? Q35_VERIFY_ROWS : 1u;
+  if (verifies(e)) {
     uint32_t cd = q35_conv_dim(c);
     for (uint32_t v = 0; v < e->f.visit_count; ++v) {
       q35_state *S = &e->f.state[v];
@@ -395,6 +416,7 @@ static int alloc_state(q35_engine *e) {
       !(e->f.allow = zero_buf(e, (size_t)(c->vocab + 31) / 32 * 4u)))
     return -1;
   (void)H;
+  e->draft.dummy = e->f.dummy;
   q35_park_layout layout = {.visits = e->f.visit_count, .logits = e->f.logits,
                              .token = e->f.token, .vocab = c->vocab,
                              .kv_heads = c->n_kv, .kv_row_bytes = row,
@@ -406,6 +428,12 @@ static int alloc_state(q35_engine *e) {
                           ? (q35_park_state){.kind = 'L', .a = S->conv, .b = S->rec}
                           : (q35_park_state){.kind = 'A', .a = S->k_cache, .b = S->v_cache};
   }
+  // The draft's rings hold its last positions only, so they are rolling state.
+  uint64_t ring = block_draft_kv_bytes(&e->draft);
+  for (uint32_t i = 0; e->f.draft && i < BLOCK_DRAFT_LAYERS; ++i)
+    layout.state[layout.visits++] = (q35_park_state){
+        .kind = 'R', .a = e->draft.layer[i].kc, .b = e->draft.layer[i].vc,
+        .a_bytes = ring, .b_bytes = ring};
   q35_park_init(&e->park, &layout, e->options.park_count, e->options.park_bytes);
   e->ops = calloc(Q35_MAX_OPS, sizeof *e->ops);
   e->chunks = malloc((e->options.capacity + 1u) * sizeof *e->chunks);
@@ -676,13 +704,15 @@ static int is_stop(const uint32_t *stops, uint32_t count, uint32_t id) {
   return 0;
 }
 
-// ---- Copied drafts -----------------------------------------------------------
+// ---- Drafts ------------------------------------------------------------------
 
-// Copies run only where a verify block is an exact stand-in for one-row
-// steps: an unrestricted head, no taps and no image rows.
-static int copies_on(const q35_engine *e, const qd_engine_request *q) {
-  return e->copier.gram && !e->f.restricted && !e->f.allow_count &&
-         !e->f.tap_count && !q->vision;
+// Drafts run only where a verify block is an exact stand-in for one-row
+// steps: an unrestricted head, no taps and no image rows. Other requests
+// leave the draft model's K and V behind, and none of them can be resumed.
+static int drafts_on(q35_engine *e, const qv_prompt *vision) {
+  int on = verifies(e) && !e->f.restricted && !e->f.allow_count && !e->f.tap_count && !vision;
+  e->f.draft = on && e->draft_ck ? &e->draft : NULL;
+  return on;
 }
 
 // rows IDs from e->pos in one forward with every row's logits and ID.
@@ -710,14 +740,6 @@ static int run_rollback(q35_engine *e, uint32_t start, uint32_t keep) {
   return 0;
 }
 
-// Decode after the prefill (first: its greedy ID) with copied drafts. Each
-// step forwards the last ID plus the IDs that followed the latest earlier
-// match of the last copy_gram IDs; row r's logits are those a one-row step
-// would see after the block's first r + 1 IDs, so greedy picks and seeded
-// draws (one per emitted ID, in order) equal plain decoding's. A rejected
-// row restores the recurrent state to the accepted rows (run_rollback).
-// out, when set, receives the emitted IDs; q->emit may replace an ID, which
-// then ends the block like a rejection.
 static int pause_turn(q35_engine *e, const qd_engine_request *q,
                       const uint32_t *prompt_ids, uint32_t prompt_count,
                       const uint32_t *gen_ids, uint32_t gen_count,
@@ -772,9 +794,42 @@ static int pause_turn(q35_engine *e, const qd_engine_request *q,
   return 1;
 }
 
-static int copy_decode(q35_engine *e, const qd_engine_request *q, uint32_t first,
-                       uint32_t *out, int sample, double start,
-                       const qd_turn_state *resume, qd_engine_result *r) {
+// A pass that verifies r rows costs 1 + k_row_slope (r - 3) passes of three,
+// and a one-row step k_plain_cost of them. On the 27B a one-row step takes
+// 31.0 ms and a block 51.3 at two rows, 55.4 at eight (docs/experiments.md).
+#ifndef Q35_DRAFT_BENCH // tests/qwen35_draft_bench.c measures them
+const
+#endif
+static double k_row_slope = 0.014, k_plain_cost = 0.6;
+
+// Draft after the unconsumed ID anchor at e->pos. Returns how many of the
+// proposals are worth verifying (0: a one-row step writes IDs faster), or -1.
+static int propose(q35_engine *e, uint32_t anchor, uint32_t most, uint32_t *out) {
+  float confidence[BLOCK_DRAFT_ROWS];
+  if (most > e->max_drafts)
+    most = e->max_drafts;
+  const block_draft_runner run = {&e->f.scratch, &e->cache, e->ops, Q35_MAX_OPS,
+                                  &e->gpu_seconds, e->f.error, sizeof e->f.error};
+  if (block_draft_propose(e->f.draft, &run, e->pos, anchor, most, out, confidence))
+    return -1;
+  uint32_t rows = qd_verify_width(confidence, 2, most + 1u, 0, 0, 0.0, k_row_slope, 0.0);
+  double reach = 1, expected = 1; // as qd_verify_width counts them
+  for (uint32_t i = 0; i + 1u < rows; ++i)
+    expected += reach *= 0.95 * (double)confidence[i];
+  return expected * k_plain_cost > 1 + k_row_slope * ((double)rows - 3) ? (int)rows - 1 : 0;
+}
+
+// Decode after the prefill (first: its greedy ID) with drafts. Each step
+// forwards the last ID plus the IDs that followed the latest earlier match of
+// the last copy_gram IDs, or else the draft model's proposals; row r's logits
+// are those a one-row step would see after the block's first r + 1 IDs, so
+// greedy picks and seeded draws (one per emitted ID, in order) equal plain
+// decoding's. A rejected row restores the recurrent state to the accepted rows
+// (run_rollback). out, when set, receives the emitted IDs; q->emit may replace
+// an ID, which then ends the block like a rejection.
+static int draft_decode(q35_engine *e, const qd_engine_request *q, uint32_t first,
+                        uint32_t *out, int sample, double start,
+                        const qd_turn_state *resume, qd_engine_result *r) {
   uint32_t V = e->f.c.vocab, *h = e->history;
   uint32_t prompt_count = resume ? resume->prompt_count : q->count;
   uint32_t max_tokens = resume ? resume->max_tokens : q->max_tokens;
@@ -787,7 +842,7 @@ static int copy_decode(q35_engine *e, const qd_engine_request *q, uint32_t first
   uint32_t limit = Q35_VERIFY_ROWS - 1u;
   if (limit > e->copier.limit)
     limit = e->copier.limit;
-  int verified = 0;
+  int verified = 0, copied = 0;
   uint32_t i = 0, id = first;
   double first_at = now(), gpu0 = e->gpu_seconds, gpu_base = 0;
   q35_pipe pipe = {0};
@@ -845,7 +900,7 @@ static int copy_decode(q35_engine *e, const qd_engine_request *q, uint32_t first
     int accepted = verified && row < drafts && id == block[row + 1];
     if (accepted) {
       ++r->mtp[1];
-      ++r->copy[2];
+      r->copy[2] += copied;
     }
     if (stop || i + 1 == max_tokens) {
       pipe_discard(&pipe);
@@ -876,7 +931,8 @@ static int copy_decode(q35_engine *e, const qd_engine_request *q, uint32_t first
     }
     if (verified) {
       pipe_discard(&pipe);
-      qd_copy_observe(&e->copier, drafts, row);
+      if (copied)
+        qd_copy_observe(&e->copier, drafts, row);
       if (drafts > row && run_rollback(e, block_start, row + 1))
         return -1;
     }
@@ -900,13 +956,21 @@ static int copy_decode(q35_engine *e, const qd_engine_request *q, uint32_t first
     // Go on with it: the decode kernels take as long for a shorter block.
     for (uint32_t period = drafts; drafts && drafts < limit && drafts + 1u < room; ++drafts)
       block[drafts + 1u] = block[drafts + 1u - period];
+    copied = drafts != 0;
+    // The last ID of a reply is never consumed, so it needs no row.
+    if (!drafts && e->f.draft && room > 1u) {
+      int proposed = propose(e, id, room - 1u, block + 1);
+      if (proposed < 0)
+        return -1;
+      drafts = (uint32_t)proposed;
+    }
     block_start = e->pos;
     row = 0;
     ++r->mtp[2];
     if (drafts) {
       pipe_discard(&pipe);
-      ++r->copy[0];
-      r->copy[1] += drafts;
+      r->copy[0] += copied;
+      r->copy[1] += copied ? drafts : 0u;
       r->mtp[0] += drafts;
       ++r->mtp[3];
       if (run_verify(e, block, drafts + 1))
@@ -914,7 +978,7 @@ static int copy_decode(q35_engine *e, const qd_engine_request *q, uint32_t first
       verified = 1;
     } else {
       uint32_t next;
-      if (run_row_pipelined(e, block[0], i + 2u < max_tokens, &pipe, &next))
+      if (run_row_pipelined(e, block[0], !e->f.draft && i + 2u < max_tokens, &pipe, &next))
         return -1;
       verified = 0;
     }
@@ -935,12 +999,13 @@ static int q35_generate(qd_adapter *a, const uint32_t *ids, uint32_t count,
   if (check_request(e, ids, count, tokens))
     return -1;
   e->failed = 1;
+  int drafting = drafts_on(e, NULL);
   double start = now();
   if (prefill(e, ids, count, NULL, 0, &out[0], NULL, r))
     return -1;
-  if (e->copier.gram && !e->f.restricted && !e->f.allow_count && !e->f.tap_count) {
+  if (drafting) {
     qd_engine_request req = {.ids = ids, .count = count, .max_tokens = tokens};
-    if (copy_decode(e, &req, out[0], out, 0, start, NULL, r))
+    if (draft_decode(e, &req, out[0], out, 0, start, NULL, r))
       return -1;
     finish_result(e, r);
     e->failed = 0;
@@ -996,8 +1061,8 @@ static int q35_stream(qd_adapter *a, const qd_engine_request *q,
     if (e->reusing)
       q35_park_adopt(&e->park, ts->ids, ts->prompt_count + ts->generated);
     e->pos = ts->pos;
-    if (copies_on(e, q)) {
-      if (copy_decode(e, q, ts->pending_id, NULL, sample, now(), ts, r))
+    if (drafts_on(e, q->vision)) {
+      if (draft_decode(e, q, ts->pending_id, NULL, sample, now(), ts, r))
         return -1;
       finish_result(e, r);
       e->failed = 0;
@@ -1082,6 +1147,7 @@ static int q35_stream(qd_adapter *a, const qd_engine_request *q,
   if (check_request(e, q->ids, q->count, q->max_tokens))
     return -1;
   e->failed = 1;
+  int drafting = drafts_on(e, q->vision);
   double start = now();
   uint32_t id = 0, n = 0;
   int status = prefill(e, q->ids, q->count, q->splits, q->split_count, &id, q, r);
@@ -1093,8 +1159,8 @@ static int q35_stream(qd_adapter *a, const qd_engine_request *q,
     e->failed = 0;
     return 0;
   }
-  if (copies_on(e, q)) {
-    if (copy_decode(e, q, id, NULL, sample, start, NULL, r))
+  if (drafting) {
+    if (draft_decode(e, q, id, NULL, sample, start, NULL, r))
       return -1;
     finish_result(e, r);
     e->f.vision = NULL;
@@ -1283,6 +1349,8 @@ static void q35_close(qd_adapter *a) {
     stage_close();
   q35_manifest_free(&e->m);
   free(e->handles);
+  qd_weights_free(e->draft_weights);
+  qd_checkpoint_close(e->draft_ck);
   qd_scratch_free(&e->f.scratch);
   qd_graph_cache_free(&e->cache);
   free(e->ops);
@@ -1319,11 +1387,11 @@ static int step_kernels(const q35_forward *f) {
   return !(route && !strcmp(route, "rows")) && q35_forward_steps(f);
 }
 
-// Compile the kernels of decode steps and, with copied drafts, of verify
-// blocks and rollbacks: the graphs name them.
+// Compile the kernels of decode steps and, with drafts, of verify blocks,
+// rollbacks and the draft model: the graphs name them.
 static int compile_steps(q35_engine *e) {
   const char *names[Q35_MAX_OPS];
-  for (int kind = 0; kind < (e->copier.gram ? 3 : 1); ++kind) {
+  for (int kind = 0; kind < (verifies(e) ? 3 : 1); ++kind) {
     uint32_t count = 0;
     if (kind < 2 ? q35_forward_build(&e->f, 0, kind ? q35_verify_rows(&e->f) : 1,
                                      kind ? Q35_VERIFY : Q35_STEP, e->ops, Q35_MAX_OPS, &count)
@@ -1334,20 +1402,29 @@ static int compile_steps(q35_engine *e) {
     if (stage_compile_pipelines(names, count))
       return -1;
   }
-  return 0;
+  uint32_t n;
+  const char *const *draft = block_draft_kernels(&n);
+  return e->draft_ck && stage_compile_pipelines(draft, n) ? -1 : 0;
 }
 
 static qd_adapter *q35_open_with(qd_stage_session *session,
                                  const char *directory, const char *metallib,
                                  const qd_engine_options *options, char *error,
                                  size_t error_size) {
-  // Copied drafts are the only drafts: they need batched verification.
-  if (options->depth || options->dflash_dir || options->vocab_limit ||
-      !!options->batch_verify != !!options->copy_gram || options->copy_gram > 64 ||
-      options->copy_limit > QD_ENGINE_COPY_LIMIT || (!options->copy_gram && options->copy_limit)) {
+  // Copied drafts and a DFlash2 model need batched verification.
+  int drafting = options->dflash_dir && *options->dflash_dir;
+  if (options->depth || options->vocab_limit ||
+      !!options->batch_verify != (options->copy_gram || drafting) || options->copy_gram > 64 ||
+      options->copy_limit > QD_ENGINE_COPY_LIMIT || (!options->copy_gram && options->copy_limit) ||
+      (options->dflash_max_rows && (!drafting || options->dflash_max_rows < 2u ||
+                                    options->dflash_max_rows > Q35_VERIFY_ROWS))) {
     fail(error, error_size,
-         "Qwen3.5: MTP and DFlash are not implemented; copied drafts need "
-         "batched verification (use --mtp 0 or --copy-drafts)");
+         "Qwen3.5 drafts with --dflash or --copy-drafts only, which need "
+         "batched verification (use --mtp 0)");
+    return NULL;
+  }
+  if (drafting && options->kv_cache_q4) {
+    fail(error, error_size, "Qwen3.5 drafts with --dflash require --kv-cache bf16");
     return NULL;
   }
   int disk = options->prefix_dir && *options->prefix_dir;
@@ -1405,6 +1482,14 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
               "%s/loop/initial_state.safetensors is missing (write it with "
               "tools/ace_loop_initial_state.py)",
               directory);
+  if (!st && drafting && e->f.loop.present)
+    st = fail(e->f.error, sizeof e->f.error, "Qwen3.5 models with a loop take no DFlash2 draft");
+  const block_draft_target target = q35_draft_target(&e->f.c);
+  if (!st && drafting &&
+      !(e->draft_ck = block_draft_open(options->dflash_dir, &target, &e->draft, e->f.error,
+                                       sizeof e->f.error)))
+    st = -1;
+  e->max_drafts = (options->dflash_max_rows ? options->dflash_max_rows : Q35_VERIFY_ROWS) - 1u;
   uint32_t limit = ace ? e->f.loop.initial_rows : QD_ENGINE_MAX_CAPACITY;
   if (limit > QD_ENGINE_MAX_CAPACITY)
     limit = QD_ENGINE_MAX_CAPACITY;
@@ -1430,7 +1515,7 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
   }
   uint8_t disk_key[32] = {0};
   char aux_buf[4096];
-  const char *aux_dir = NULL;
+  const char *aux_dir = drafting ? options->dflash_dir : NULL; // its K and V are saved too
   if (e->f.loop.present) {
     if (snprintf(aux_buf, sizeof aux_buf, "%s/%s", directory,
                  ace ? "loop" : "loopres_adapter") >= (int)sizeof aux_buf)
@@ -1444,7 +1529,8 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
                         e->f.matrix_prefill, e->options.capacity, e->options.chunk, disk_key))
     st = fail(e->f.error, sizeof e->f.error,
               "cannot identify files for Qwen3.5 disk prefix reuse");
-  if (!st && (q35_ops_register() || q35_step_register()))
+  if (!st && (q35_ops_register() || q35_step_register() ||
+              (drafting && mg15_ops_register())))
     st = fail(e->f.error, sizeof e->f.error, "cannot register Qwen3.5 kernels");
   if (!st && session) {
     if (qd_stage_session_borrow(session))
@@ -1459,7 +1545,7 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
   double t0 = now();
   if (!st)
     st = bind_weights(e, directory) || bind_roles(e) ||
-         (ace && loop_constants(e)) || alloc_state(e);
+         (ace && loop_constants(e)) || (drafting && bind_draft(e)) || alloc_state(e);
   if (st) {
     fail(error, error_size, "%s", e->f.error);
     q35_close((qd_adapter *)e);
@@ -1484,7 +1570,7 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
   }
   // Built and not run, these graphs take the scratch every later graph runs in
   // (src/scratch_pool.h).
-  if (q35_forward_prime(&e->f, e->options.chunk, e->copier.gram != 0, e->ops, Q35_MAX_OPS)) {
+  if (q35_forward_prime(&e->f, e->options.chunk, verifies(e), e->ops, Q35_MAX_OPS)) {
     fail(error, error_size, "%s", e->f.error);
     q35_close((qd_adapter *)e);
     return NULL;
@@ -1532,7 +1618,8 @@ static const char *q35_error(const qd_adapter *a) {
   return ((const q35_engine *)a)->f.error;
 }
 static const char *q35_draft_mode(const qd_adapter *a) {
-  return ((const q35_engine *)a)->copier.gram ? "copy" : "plain";
+  const q35_engine *e = (const q35_engine *)a;
+  return e->draft_ck ? "dflash2" : e->copier.gram ? "copy" : "plain";
 }
 
 static uint32_t q35_shed(qd_adapter *a, int level, uint64_t *freed) {

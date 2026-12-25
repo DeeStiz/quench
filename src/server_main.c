@@ -2502,7 +2502,7 @@ int main(int argc, char **argv) {
                       "detected: %s\n", slot->name, error);
     const qd_provider_policy *pol = qd_provider_policy_for_arch(slot->arch);
     if (i && slot->dflash[0] && !qd_policy_has(pol, QD_CAP_DFLASH))
-      return usage_exit("--alt-dflash requires an alternate whose family supports DFlash2 (Qwen4, Muse Glimmer or LFM3)");
+      return usage_exit("--alt-dflash requires an alternate whose family supports DFlash2 (Qwen4, Qwen3.5, Muse Glimmer or LFM3)");
     if (slot->arch != QD_ARCH_UNKNOWN) {
       if (pol->reject_loop_sidecar) {
         char loop[4096];
