@@ -156,7 +156,7 @@ use the project interpreter to run the following checks.
   - Dequantization: `(float(q) + float(offset)) * float(scale)`
 - Shard 3 places 119 packed tensors at `offset % 16 == 8` (all 8-byte aligned). `src/checkpoint_bind.c` and `src/model_plan.c` classify `.weight_scale` groups as quantized so untyped binding maps all 13.38 GiB zero-copy (**0.00 GiB copies**). The Metal kernels use 4-byte `uint` / 2-byte `half` loads (`mg15_check_tensors` enforces 8-byte alignment on every `weight_packed` tensor).
 - Vision tensors (`model.vision_tower.*`, `model.vision_adapter.*`, `model.vision_projection.*`, 1.54 GiB in shard 4, `int4_affine` and `int8_symmetric` in groups of 32) classify as `QD_VISION` and stay unmapped.
-- BF16 KV cache: 13 global linear layers (`0.81 GiB` at 65,536 positions) + 39 sliding rings capped at `window + chunk - 1 = 4095` slots (`0.15 GiB`).
+- BF16 KV cache: 13 global linear layers (`0.81 GiB` at 65,536 positions) + 39 sliding rings capped at `window + chunk - 1 = 4095` slots (`0.15 GiB`). The global layers [get their memory as the conversation grows](#memory-for-long-conversations).
 
 ## MLX affine checkpoints
 
@@ -276,6 +276,22 @@ Run `make muse-glimmer-park-test` for synthetic ring, branch and budget tests.
 After building the two CLIs and metallib below, use the exclusive GPU window
 for `tests/muse_glimmer_park_gpu.py "$MODEL"` with the project interpreter.
 Add `--early-mark` to the replay driver to exercise the checkpoint.
+
+## Memory for long conversations
+
+The 13 global layers need 1.62 GiB for 131,072 positions, which few conversations
+reach. They start with memory for 16,384 positions (0.20 GiB) and double when the
+conversation needs more, up to the capacity. A step takes 10 to 25 ms on an M5 Max
+and copies nothing, because the buffers are Metal placement sparse buffers that
+keep their address. The server log has a line for each step. When the next prompt
+would fit in a quarter of the memory, the steps it does not need are given back.
+
+`quench check` and the server still plan for the full capacity, so a conversation
+can always grow to it. It needs macOS 26.4 and a GPU with placement sparse buffers.
+Elsewhere, and with `QUENCH_GROWING_KV=off` in the environment, all of the memory
+is allocated when the model opens. The replies [are the same](experiments.md#growing-memory-on-muse-glimmer).
+Compare the two in the exclusive GPU window with
+`tests/muse_glimmer_growing_gpu.py "$MODEL" "$DRAFT"`.
 
 ## Restart checkpoints
 

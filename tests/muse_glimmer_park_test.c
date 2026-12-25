@@ -16,6 +16,23 @@ static void *data(unsigned h) {
   return buffers[h];
 }
 
+static uint32_t ready = CAP; // positions the global caches have memory for
+static int no_memory;
+
+static int reserve(void *ctx, uint32_t end) {
+  (void)ctx;
+  if (no_memory)
+    return -1;
+  ready = end > ready ? end : ready;
+  return 0;
+}
+
+static int copy(unsigned h, void *host, size_t bytes, int to_buffer) {
+  assert(h >= 2 || bytes <= ready * sizeof **buffers);
+  memcpy(to_buffer ? data(h) : host, to_buffer ? host : data(h), bytes);
+  return 0;
+}
+
 static mg15_state install(uint32_t base, uint32_t count, uint32_t written) {
   for (uint32_t i = 0; i < count; ++i)
     history[i] = base + i;
@@ -58,15 +75,15 @@ int main(void) {
     b[i] = 200 + i;
     c[i] = 300 + i;
   }
-  assert(!mg15_park_open(&g, data, 0, 4096));
-  assert(!mg15_park_open(&g, data, 1, 0));
+  assert(!mg15_park_open(&g, copy, 0, 4096));
+  assert(!mg15_park_open(&g, copy, 1, 0));
   mg15_state s = install(100, 300, 311);
   mg15_match m = mg15_park_select(NULL, &g, &s, a, 300);
   assert(m.exact && m.reused == 300 && !m.parked);
   // Oldest retained ring index is 248. Replay 279 rows at most when count=280.
   assert(mg15_park_select(NULL, &g, &s, a, 280).reused == 279);
   assert(!mg15_park_select(NULL, &g, &s, a, 279).reused);
-  mg15_park *p = mg15_park_open(&g, data, 1, 8192);
+  mg15_park *p = mg15_park_open(&g, copy, 1, 8192);
   assert(p && !mg15_park_select(p, &g, &s, b, 320).reused);
   uint64_t bytes = 300 * 4 + (300 + RING) * 4 + VOCAB * 2;
   assert(mg15_park_count(p) == 1 && mg15_park_bytes(p) == bytes);
@@ -83,13 +100,13 @@ int main(void) {
   assert(mg15_park_count(p) == 1 && mg15_park_bytes(p) <= 4096);
   mg15_park_close(p);
 
-  p = mg15_park_open(&g, data, 4, bytes - 1);
+  p = mg15_park_open(&g, copy, 4, bytes - 1);
   assert(!mg15_park_select(p, &g, &s, c, 300).reused);
   assert(!mg15_park_count(p));
   mg15_park_close(p);
 
   // A detached payload still counts while we restore it.
-  p = mg15_park_open(&g, data, 2, bytes);
+  p = mg15_park_open(&g, copy, 2, bytes);
   assert(!mg15_park_select(p, &g, &s, c, 300).reused);
   s = install(300, 300, 300);
   m = mg15_park_select(p, &g, &s, a, 300);
@@ -97,7 +114,7 @@ int main(void) {
   verify(&s, 100);
   mg15_park_close(p);
 
-  p = mg15_park_open(&g, data, 3, 12288);
+  p = mg15_park_open(&g, copy, 3, 12288);
   mg15_park_mark(p, &s, 0, NULL);
   assert(mg15_park_bytes(p) == bytes - VOCAB * 2);
   s = install(200, 400, 400);
@@ -110,7 +127,7 @@ int main(void) {
   verify(&s, 100);
   mg15_park_close(p);
   // The shallow mark must yield its only slot to a deeper checkpoint.
-  p = mg15_park_open(&g, data, 1, 8192);
+  p = mg15_park_open(&g, copy, 1, 8192);
   s = install(100, 300, 300);
   mg15_park_mark(p, &s, 1, NULL);
   uint64_t small = mg15_park_bytes(p);
@@ -126,7 +143,7 @@ int main(void) {
 
   // A chat older than the short mark survives eviction by bytes. The
   // second chat fits only after dropping the short checkpoint.
-  p = mg15_park_open(&g, data, 4, bytes * 2u);
+  p = mg15_park_open(&g, copy, 4, bytes * 2u);
   s = install(100, 300, 300);
   assert(!mg15_park_select(p, &g, &s, b, 300).reused);
   s = install(200, 300, 300);
@@ -145,7 +162,7 @@ int main(void) {
   // The incoming prefix would pin enough bytes during the swap to lose
   // the outgoing chat, or a second chat that would otherwise survive.
   for (unsigned prior = 0; prior <= 1; ++prior) {
-    p = mg15_park_open(&g, data, 3, (prior + 1) * bytes);
+    p = mg15_park_open(&g, copy, 3, (prior + 1) * bytes);
     if (prior) {
       s = install(300, 300, 300);
       assert(!mg15_park_select(p, &g, &s, a, 301).reused);
@@ -170,9 +187,30 @@ int main(void) {
     mg15_park_close(p);
   }
 
+  // A saved chat may be longer than the live one: its memory comes before the
+  // copy. Without it the request starts over and the live state is empty.
+  g.reserve = reserve;
+  for (no_memory = 0; no_memory <= 1; ++no_memory) {
+    p = mg15_park_open(&g, copy, 3, 12288);
+    s = install(100, 300, 300);
+    assert(!mg15_park_select(p, &g, &s, b, 300).reused);
+    s = install(200, 10, 10);
+    ready = 10;
+    m = mg15_park_select(p, &g, &s, a, 300);
+    if (no_memory) {
+      assert(!m.reused && !m.parked && !m.exact && !s.valid && !s.saved_count);
+    } else {
+      assert(m.parked && m.exact && ready == 300);
+      verify(&s, 100);
+    }
+    mg15_park_close(p);
+  }
+  g.reserve = NULL;
+  ready = CAP;
+
   // Pressure drops previous snapshots and blocks parking on a miss, but
   // live retries still work. Admission resumes as soon as pressure clears.
-  p = mg15_park_open(&g, data, 3, 12288);
+  p = mg15_park_open(&g, copy, 3, 12288);
   s = install(100, 300, 311);
   mg15_park_mark(p, &s, 0, NULL);
   s = install(200, 320, 320);

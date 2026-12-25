@@ -19,8 +19,11 @@ typedef struct {
   int exact, parked;
 } mg15_match;
 
-mg15_park *mg15_park_open(const mg15_graph *g, void *(*data)(unsigned),
-                          uint32_t count, uint64_t bytes);
+// Copies the first bytes of a device buffer to the host or back (stage_transfer).
+typedef int (*mg15_copy)(unsigned buffer, void *host, size_t bytes, int to_buffer);
+
+mg15_park *mg15_park_open(const mg15_graph *g, mg15_copy copy, uint32_t count,
+                          uint64_t bytes);
 void mg15_park_close(mg15_park *p);
 // Under memory pressure discard inactive sessions and suspend new snapshots.
 // This never touches the current session's KV, history or retry logits.
@@ -46,7 +49,7 @@ mg15_match mg15_park_select(mg15_park *p, const mg15_graph *g, mg15_state *state
 
 // Deterministic turn-state device snapshot helpers (src/turn_state.h).
 uint64_t mg15_park_turn_bytes(const mg15_graph *g, uint32_t valid);
-void mg15_park_turn_transfer(const mg15_graph *g, void *(*data)(unsigned),
-                             uint8_t *buf, uint32_t valid, int save);
+int mg15_park_turn_transfer(const mg15_graph *g, mg15_copy copy, uint8_t *buf,
+                            uint32_t valid, int save);
 
 #endif

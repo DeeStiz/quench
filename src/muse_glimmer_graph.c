@@ -533,6 +533,8 @@ int mg15_graph_build(mg15_graph *g, uint32_t pos0, uint32_t rows,
     return fail(&b, "invalid bulk verification width");
   if (pos0 + rows > g->capacity)
     return fail(&b, "position %u+%u exceeds capacity %u", pos0, rows, g->capacity);
+  if (mg15_reserve(g, pos0 + rows))
+    return fail(&b, "no memory for position %u of the conversation", pos0 + rows);
 
   const mg15_config *c = &g->cfg;
   uint32_t H = c->hidden, FF = c->intermediate, V = c->vocab;

@@ -4,9 +4,9 @@ Use this page before repeating a trial. Each link gives the setup and the compar
 
 ## December 25, 2026: conversation memory that grows
 
-**Measured, not built.** Quench reserves the key-value cache for the longest conversation a model may have, and all of it is in memory from the first request. Metal 4 can give a buffer its memory in pieces instead, without a copy.
+**In use for Muse Glimmer, not for other models.** The key-value cache used to be in memory for the longest conversation a model may have, from the first request. Metal 4 can give a buffer its memory in pieces instead, without a copy. The synthetic measurements came first, then [the real model](#growing-memory-on-muse-glimmer).
 
-**What is in use now.** `vmmap` on the live server, 48 GiB M5 Max, macOS 27.3, BF16 KV, 131,072 positions. After one request of 28 prompt and 60 output tokens, Qwen4's twenty 128 MiB buffers were 2.50 GiB resident out of 2.50. Glimmer's twenty-six 64 MiB ones were 1.62 GiB out of 1.62, after 147 and 60 tokens. The table has the cache as `quench check` plans it:
+**What was in use.** `vmmap` on the live server, 48 GiB M5 Max, macOS 27.3, BF16 KV, 131,072 positions. After one request of 28 prompt and 60 output tokens, Qwen4's twenty 128 MiB buffers were 2.50 GiB resident out of 2.50. Glimmer's twenty-six 64 MiB ones were 1.62 GiB out of 1.62, after 147 and 60 tokens. The table has the cache as `quench check` plans it:
 
 | Model | 131,072 positions | 65,536 | 32,768 | 8,192 |
 | --- | ---: | ---: | ---: | ---: |
@@ -28,7 +28,21 @@ So starting at 32,768 positions would leave 2.4 GiB free on Qwen4 and 1.2 on Gli
 - **It needs macOS 26.4 and `supportsPlacementSparse`.** Other Macs would keep today's buffers.
 - **It does not allow longer conversations.** The memory plan still has to hold the longest one. What it frees is for other apps, or for [experts from the SSD](ssd-experts.md) while a conversation is short.
 
-Not measured: a real model on such buffers, the pause inside a conversation, giving memory back, and any Mac but the M5 Max. The idea came from [an article on Glimmer on an M3 Max](#december-25-2026-an-article-on-muse-glimmer-on-an-m3-max), whose engine copies to a larger buffer.
+Not measured: any other model on such buffers, and any Mac but the M5 Max. The idea came from [an article on Glimmer on an M3 Max](#december-25-2026-an-article-on-muse-glimmer-on-an-m3-max), whose engine copies to a larger buffer.
+
+### Growing memory on Muse Glimmer
+
+Its 13 global layers start with memory for 16,384 positions and double up to the capacity ([how it works](muse-glimmer.md#memory-for-long-conversations)). [`tests/muse_glimmer_growing_gpu.py`](../tests/muse_glimmer_growing_gpu.py) runs seven requests on the INT4 checkpoint with its draft model, INT8 prompts, 131,072 positions and three saved conversations, once with growing memory and once with `QUENCH_GROWING_KV=off`. They grow during a reply and during a prompt, pause and continue a reply, shrink twice and restore saved conversations longer than the one before. Every output ID, reused length and draft count was the same, greedy and sampled.
+
+| After | All at the start | Growing |
+| --- | ---: | ---: |
+| 16,600 positions | 17.27 GiB | 16.05 |
+| a 300-token prompt | 17.27 GiB | 15.85 |
+| 33,800 positions | 17.27 GiB | 16.46 |
+
+The table has Metal's allocated bytes, model included. Growing to 32,768 positions took 10 to 11 ms, from there to 65,536 20 ms, and both at once 25 ms.
+
+**Speed did not change.** In that test the growing run came second and read its prompts 5 to 8% more slowly. Alternating fresh processes showed that this was the order: over six runs each of a 14,000-token prompt and 300 tokens, prompts took 10.77 s against 10.79 and replies 3.79 against 3.80. Single prompts ranged from 9.7 to 11.8 s as the Mac warmed up. Pages of 256 KiB were no clear gain (10.96 and 3.66 s over four runs), so the pages are 16 KiB, which fit any capacity.
 
 ## December 25, 2026: an article on Muse Glimmer on an M3 Max
 

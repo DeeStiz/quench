@@ -62,8 +62,16 @@ typedef struct {
   int int8_prefill;
   mg15_layer_handles layers[MG15_MAX_LAYERS];
   qd_scratch_pool scratch;
+  // Called before positions up to `end` are written, so that the global caches
+  // have memory there. NULL when they always do, as in the planner.
+  int (*reserve)(void *ctx, uint32_t end);
+  void *reserve_ctx;
   char error[512];
 } mg15_graph;
+
+static inline int mg15_reserve(const mg15_graph *g, uint32_t end) {
+  return g->reserve ? g->reserve(g->reserve_ctx, end) : 0;
+}
 
 // Register mg15_* and affine kernel signatures with qd_register_signatures
 // (idempotent).

@@ -18,21 +18,21 @@ typedef struct {
 
 struct mg15_park {
   const mg15_graph *g;
-  void *(*data)(unsigned);
+  mg15_copy copy;
   uint64_t limit, bytes;
   uint32_t capacity, count;
   int suspended;
   snapshot slots[MAX_SLOTS]; // oldest first
 };
 
-mg15_park *mg15_park_open(const mg15_graph *g, void *(*data)(unsigned),
-                          uint32_t count, uint64_t bytes) {
+mg15_park *mg15_park_open(const mg15_graph *g, mg15_copy copy, uint32_t count,
+                          uint64_t bytes) {
   if (!count || !bytes)
     return NULL;
   mg15_park *p = calloc(1, sizeof *p);
   if (p) {
     p->g = g;
-    p->data = data;
+    p->copy = copy;
     p->capacity = count < MAX_SLOTS ? count : MAX_SLOTS;
     p->limit = bytes;
   }
@@ -119,7 +119,24 @@ static size_t draft_bytes(const mg15_graph *g, const mg15_state *s) {
   return (size_t)n * MGDF_KV * sizeof(uint16_t);
 }
 
-static void transfer(const mg15_park *p, snapshot *slot, mg15_state *live, int restore) {
+// Copy the caches of s->valid positions between the device and `cursor`.
+static int copy_caches(const mg15_graph *g, mg15_copy copy, const mg15_state *s,
+                       uint8_t *cursor, int restore) {
+  if (restore && mg15_reserve(g, s->valid))
+    return -1;
+  for (uint32_t i = 0; i < g->cfg.layers + (g->draft ? MGDF_LAYERS : 0u); ++i) {
+    int target = i < g->cfg.layers;
+    const mgdf_layer *d = target ? NULL : &g->draft->layer[i - g->cfg.layers];
+    size_t bytes = target ? layer_bytes(g, i, s) : draft_bytes(g, s);
+    uint32_t pair[] = {target ? g->layers[i].kc : d->kc, target ? g->layers[i].vc : d->vc};
+    for (int v = 0; v < 2; ++v, cursor += bytes)
+      if (copy(pair[v], cursor, bytes, restore))
+        return -1;
+  }
+  return 0;
+}
+
+static int transfer(const mg15_park *p, snapshot *slot, mg15_state *live, int restore) {
   const mg15_graph *g = p->g;
   mg15_state *s = &slot->state;
   size_t scores = s->saved_count ? (size_t)g->cfg.vocab * sizeof(uint16_t) : 0;
@@ -141,32 +158,11 @@ static void transfer(const mg15_park *p, snapshot *slot, mg15_state *live, int r
     if (scores)
       memcpy(s->saved_logits, live->saved_logits, scores);
   }
-  for (uint32_t i = 0; i < g->cfg.layers; ++i) {
-    const mg15_layer_handles *l = &g->layers[i];
-    size_t bytes = layer_bytes(g, i, s);
-    for (int v = 0; v < 2; ++v) {
-      void *buf = p->data(v ? l->vc : l->kc);
-      if (restore)
-        memcpy(buf, cursor, bytes);
-      else
-        memcpy(cursor, buf, bytes);
-      cursor += bytes;
-    }
-  }
-  if (g->draft) {
-    size_t bytes = draft_bytes(g, s);
-    for (uint32_t i = 0; i < MGDF_LAYERS; ++i) {
-      const mgdf_layer *l = &g->draft->layer[i];
-      for (int v = 0; v < 2; ++v) {
-        void *buf = p->data(v ? l->vc : l->kc);
-        if (restore)
-          memcpy(buf, cursor, bytes);
-        else
-          memcpy(cursor, buf, bytes);
-        cursor += bytes;
-      }
-    }
-  }
+  if (!copy_caches(g, p->copy, s, cursor, restore))
+    return 0;
+  if (restore) // the caches are part old, part new
+    live->valid = live->written = live->saved_count = 0;
+  return -1;
 }
 
 static uint64_t state_bytes(const mg15_park *p, const mg15_state *live) {
@@ -238,7 +234,10 @@ static snapshot *save(mg15_park *p, mg15_state *live, snapshot_kind type) {
   slot.state.saved_logits = NULL;
   if (!slot.state.history)
     return NULL; // cache admission is optional
-  transfer(p, &slot, live, 0);
+  if (transfer(p, &slot, live, 0)) {
+    free(slot.state.history);
+    return NULL;
+  }
   p->slots[p->count++] = slot;
   p->bytes += bytes;
   return &p->slots[p->count - 1u];
@@ -284,7 +283,10 @@ uint32_t mg15_park_resume(mg15_park *p, const mg15_prefix *disk, mg15_state *liv
     free(s.state.history);
     return 0;
   }
-  transfer(p, &s, live, 1);
+  if (transfer(p, &s, live, 1)) {
+    free(s.state.history);
+    return 0;
+  }
   // Retain the verified copy in an unused host slot. A later branch
   // can rewind within its rings without a second read from disk.
   if (p->count < p->capacity) {
@@ -326,7 +328,8 @@ mg15_match mg15_park_select(mg15_park *p, const mg15_graph *g, mg15_state *live,
     // Account for it even while the outgoing KV is being copied.
     p->limit -= s.bytes;
     save(p, live, MG_CHAT);
-    transfer(p, &s, live, 1);
+    if (transfer(p, &s, live, 1))
+      best = (mg15_match){0};
     p->limit += s.bytes;
     if (s.type != MG_CHAT && p->count < p->capacity && s.bytes <= p->limit - p->bytes) {
       p->slots[p->count++] = s;
@@ -349,34 +352,8 @@ uint64_t mg15_park_turn_bytes(const mg15_graph *g, uint32_t valid) {
   return bytes;
 }
 
-void mg15_park_turn_transfer(const mg15_graph *g, void *(*data)(unsigned),
-                             uint8_t *buf, uint32_t valid, int save) {
+int mg15_park_turn_transfer(const mg15_graph *g, mg15_copy copy, uint8_t *buf,
+                            uint32_t valid, int save) {
   mg15_state s = {.valid = valid};
-  uint8_t *cursor = buf;
-  for (uint32_t i = 0; i < g->cfg.layers; ++i) {
-    const mg15_layer_handles *l = &g->layers[i];
-    size_t bytes = layer_bytes(g, i, &s);
-    for (int v = 0; v < 2; ++v) {
-      void *dev = data(v ? l->vc : l->kc);
-      if (save)
-        memcpy(cursor, dev, bytes);
-      else
-        memcpy(dev, cursor, bytes);
-      cursor += bytes;
-    }
-  }
-  if (g->draft) {
-    size_t bytes = draft_bytes(g, &s);
-    for (uint32_t i = 0; i < MGDF_LAYERS; ++i) {
-      const mgdf_layer *l = &g->draft->layer[i];
-      for (int v = 0; v < 2; ++v) {
-        void *dev = data(v ? l->vc : l->kc);
-        if (save)
-          memcpy(cursor, dev, bytes);
-        else
-          memcpy(dev, cursor, bytes);
-        cursor += bytes;
-      }
-    }
-  }
+  return copy_caches(g, copy, &s, buf, !save);
 }
