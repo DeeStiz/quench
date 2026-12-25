@@ -15,7 +15,7 @@ On an M5 Max with 48 GB, Qwen3.5 4B writes [175 tokens per second](docs/experime
 </p>
 
 Qwen3.5 4B on the same Mac, shown at real speed and including the time to load the model.
-[Quickstart](#quickstart) · [Models to try](#models-to-try) · [Speed](#measured-performance) · [Supported models](#supported-models-and-lanes) · [Connect an app](docs/server.md#pointing-a-client-at-it) · [Docs](docs/README.md) · [Contributing](CONTRIBUTING.md)
+[Quickstart](#quickstart) · [Models to try](#models-to-try) · [Speed](#measured-performance) · [Supported models](#supported-models-and-lanes) · [Connect an app](docs/server.md#pointing-a-client-at-it) · [Docs](docs/README.md) · [Contributing](CONTRIBUTING.md) · [@deestiz26 on X](https://x.com/deestiz26)
 
 ---
 
