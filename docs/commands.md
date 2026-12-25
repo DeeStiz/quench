@@ -10,6 +10,7 @@
 | `quench check MODEL` | Shows a model's [memory use](memory-planning.md) and longest context |
 | `quench diagnose MODEL --report` | [Check kernels and compare chunks](#diagnose-a-model) in a local JSON report |
 | `quench bench MODEL` | [Measures](#measure-a-model) a model's speed, checks its output and prints a report to paste |
+| `quench replay FILE` | [Runs recorded chats again](#replay-recorded-chats) and reports the first token that differs |
 | `quench tune` | Measures this Mac, saves the fastest [Qwen4 settings](tuning.md) and says how many differ from the defaults |
 | `quench hardware` | Prints this Mac's GPU details as JSON |
 | `quench inspect CHECKPOINT` | Validates a checkpoint's files and prints its sizes, or a GGUF file's contents |
@@ -84,6 +85,25 @@ The command refuses to start if port 8090 is in use. It runs [Metal qualificatio
 After timing, `prefill_samples` lists one-token runs on a 128-token ledger prefix with chunks 4, 5, 9 and 128. Each has ten seconds once its model has loaded, and none runs past the eight minutes. `dispatch_us` sums serialized GPU microseconds per kernel with call counts. Serialization adds overhead. Compare relative costs within a sample only. A partial sample can omit operations beyond the timestamp heap. An entry without times has a `reason` instead, which stderr shows too: `timed out`, `skipped` (its ledger trial did not finish, chunk 512 for 128), `diagnostic budget exhausted`, `no usable counters` or `generation failed`. Up to 0.3.3 loading counted toward the ten seconds, and such entries were left out.
 
 Check `kernels.qualified`, `output_as_expected` and `matching_reply_tokens`. Exit 1 means a failure or incomplete test. Keep the JSON even then. `recommended_chunk_512` minimizes median first-token time plus the time for 127 more tokens among correct fixed-size trials. It is null without a qualifying trial. It does not change server settings. Ledger accuracy depends on the model's ability to copy text. Compare the same checkpoint across releases. Use the [server calibration](optimization-policy.md#local-calibration) to compare actual draft settings.
+
+## Replay recorded chats
+
+A recording holds every chat that one server run answered. `quench replay` sends them again to a new server with the same options and compares the replies token by token. Use it to find where an agent's session went another way, or to check a new Quench version, a setting or a changed prompt on the same requests.
+
+```sh
+quench serve Qwen4-35B-A3B-oQ4e-mtp --record "$HOME/quench-recordings"
+quench replay "$HOME/quench-recordings/quench-20261224-101500-4242.jsonl"
+```
+
+The server names the file in its log with the first chat. `replay` prints one line per chat, for example `differs at token 41 of 300: ID 1234, now 99`, and exits with 0 when every reply is the same and 1 when one is not. Stop Quench first: `replay` loads the model itself and refuses to start while port 8090 is in use, unless you add `--force`.
+
+- **Recordings are private.** They hold full prompts, tool results, images and replies, unencrypted, and any secret in them. Only your account can read the file. Quench doesn't upload it or remove anything from it. API keys and addresses among the server's options are left out. Delete recordings you no longer need: each chat repeats the conversation before it, so a long agent session can take hundreds of megabytes.
+- **What is compared.** The IDs of the reply, a hash of the prompt's IDs, how many prompt tokens were reused, and the settings the engine ran with after tuning. Each recorded request has its sampling seed, so sampled replies can repeat too. Requests to `/v1/messages` and `/v1/responses` are saved as the chat request Quench made of them.
+- **Change a setting** after `--`: `quench replay FILE -- --dflash-max-rows 16`. It replaces the recorded option of the same name. A different draft setting or chunk can change a reply without being wrong.
+- **Change a prompt** by editing a copy of the file. Each `turn` line has one request.
+- **`--out DIR`** keeps the recording of the replay. Otherwise it is deleted.
+
+Chats run one after another in the order they finished. When a client left in the middle of a reply, the replay stops at the same token. It can't repeat what memory pressure, `--park-dir` or a client that left during the prompt did to the reused tokens, and it leaves out image, speech, video, embedding and Decision models. A chat whose reuse changed says so.
 
 ## Measure a model
 

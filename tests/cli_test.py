@@ -28,6 +28,7 @@ with open(os.environ["STUB_LOG"], "a") as f:
 if os.environ.get("STUB_FAIL"):
     sys.exit("stub: cannot open the model")
 port = int(sys.argv[sys.argv.index("--port") + 1])
+recording = []
 name = os.environ.get("STUB_NAME") or os.path.basename(sys.argv[1])
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -43,6 +44,16 @@ class H(http.server.BaseHTTPRequestHandler):
         with open(os.environ["STUB_LOG"], "a") as f:
             f.write(json.dumps({"body": body}) + "\\n")
         last = body["messages"][-1]["content"]
+        if "--record" in sys.argv:
+            folder = sys.argv[sys.argv.index("--record") + 1]
+            turn = {"output": [ord(c) for c in last][:body.get("max_tokens")], "prompt_hash": last,
+                    "prompt_tokens": 1, "reused": 0, "finish": "stop"}
+            lines = [{"turn": turn}]
+            if not recording:
+                recording.append(open(os.path.join(folder, "quench-x-%%d.jsonl" %% os.getpid()), "w"))
+                lines[:0] = [{"quench_recording": 1, "args": sys.argv[1:]}, {"model": {"chunk": 512}}]
+            for line in lines:
+                print(json.dumps(line), file=recording[0], flush=True)
         if last == "fail":
             return self.reply(400, "application/json", b'{"error": {"message": "stub says no"}}')
         out = [{"choices": [{"delta": {"reasoning_content": "hmm"}}]},
@@ -356,6 +367,55 @@ class CliTests(unittest.TestCase):
         self.assertIn("hmm", r.stderr)
         self.assertTrue(self.records("body")[0]["enable_thinking"])
         self.assertIn("prompt is empty", self.run_model("tiny", status=2).stderr)
+
+    def recording(self, *turns, args=()):
+        path = Path(self.temp.name) / "chats.jsonl"
+        lines = [{"quench_recording": 1, "folder": self.temp.name, "args": ["tiny", *args]},
+                 {"model": {"chunk": 2048}}]
+        lines += [{"turn": {"request": {"messages": [{"role": "user", "content": asked}]},
+                            "output": [ord(c) for c in said], "prompt_hash": asked,
+                            "prompt_tokens": 1, "reused": 0, "finish": finish}}
+                  for asked, said, finish in turns]
+        path.write_text("".join(json.dumps(v) + "\n" for v in lines) + '{"turn": {"cut')
+        return path
+
+    def test_replay_compares_replies(self):
+        path = self.recording(("one", "one", "stop"), ("gone", "", "client left"),
+                              ("longer", "lon", "client left"))
+        r = self.quench("replay", path, "--force")
+        self.assertIn("2 of 2 replies are the same", r.stdout)
+        self.assertIn("setting chunk: 2048, now 512", r.stdout)
+        self.assertIn("skipped", r.stdout)
+        self.assertEqual([b.get("max_tokens") for b in self.records("body")], [None, 3])
+        self.assert_stopped()
+        self.assertFalse(list(Path(self.env["TMPDIR"]).glob("quench-re*")))
+        r = self.quench("replay", self.recording(("one", "own", "stop"), ("two", "tw", "stop")),
+                        "--force", status=1)
+        self.assertIn(f"differs at token 2 of 3: ID {ord('w')}, now {ord('n')}", r.stdout)
+        self.assertIn("the same for 2 tokens, then one ends: 2 tokens, now 3", r.stdout)
+
+    def test_replay_options(self):
+        path = self.recording(("one", "one", "stop"), args=[
+            "--chunk", "512", "--park-dir", "/cache", "--image-model", "x", "--no-reuse",
+            "--dflash-max-rows", "8", "--dflash-max-rows", "other=5", "--port", "1"])
+        out = Path(self.temp.name) / "kept"
+        self.quench("replay", path, "--force", "--out", out, "--", "--dflash-max-rows", "16")
+        args = self.records("args")[0]
+        self.assertEqual(args[:-4], ["tiny", "--chunk", "512", "--no-reuse", "--dflash-max-rows",
+                                     "other=5", "--dflash-max-rows", "16"])
+        self.assertEqual(args[-2:], ["--record", str(out.resolve())])
+        self.assertEqual(len(list(out.glob("*.jsonl"))), 1)
+
+    def test_replay_errors(self):
+        for args, status, says in (((), 2, "usage"), (("missing",), 1, "cannot open"),
+                                   ((self.log.parent / "log",), 1, "not a recording")):
+            self.log.write_text("{}\n")
+            self.assertIn(says, self.quench("replay", *args, status=status).stderr)
+        path = self.recording(("one", "one", "stop"))
+        self.assertIn("stub: cannot open the model",
+                      self.quench("replay", path, "--force", status=1, STUB_FAIL="1").stderr)
+        self.assertIn("nothing", self.quench("replay", self.recording(), "--force",
+                                             status=1).stderr.replace("no replies", "nothing"))
 
     def test_run_reports_errors(self):
         self.assertIn("stub says no", self.run_model("tiny", "fail", status=1).stderr)

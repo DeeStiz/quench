@@ -417,6 +417,13 @@ src/bench.h
 src/bench_host.h
 src/bench_host_portable.c
 mk/bench.mk
+mk/replay.mk
+src/replay.c
+src/replay.h
+src/server_record.c
+src/server_record.h
+src/model_mark.c
+src/model_mark.h
 tests/bench_test.py
 src/server_favicon.h
 src/server_help.c

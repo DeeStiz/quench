@@ -1,8 +1,9 @@
-// quench list, serve and run (src/cli.c), and what quench bench shares with
-// them (src/bench.c).
+// quench list, serve and run (src/cli.c), and what quench bench (src/bench.c)
+// and quench replay (src/replay.c) share with them.
 #ifndef QUENCH_CLI_H
 #define QUENCH_CLI_H
 
+#include <jansson.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -22,5 +23,15 @@ int cli_find_model(const char *arg, char *dir, size_t size);
 uint64_t cli_folder_bytes(const char *dir);
 // 1 when something listens on this port of 127.0.0.1.
 int cli_port_in_use(int port);
+// A port of 127.0.0.1 that nothing uses, or -1.
+int cli_free_port(void);
+// Runs args (the program, the model, options, NULL) from folder unless it is
+// NULL, and waits until the server answers on port. 0, or -1 after a message.
+// started gets its process ID. It is stopped when this process ends.
+int cli_start_server(const char *const *args, int port, const char *folder, long *started);
+void cli_stop_server(void);
+// Posts JSON and waits for the whole response. The HTTP status, or -1. why gets
+// the message of an error response.
+int cli_post(int port, const char *path, const json_t *body, char *why, size_t size);
 
 #endif

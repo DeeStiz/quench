@@ -87,6 +87,7 @@ nemochonk-convert-test
 server-queue-test
 server-compile-test
 server-queue-http-test
+replay-http-test
 reply-form-http-test
 server-catalog-test
 server-embedding-test

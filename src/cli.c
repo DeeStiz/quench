@@ -11,6 +11,7 @@
 #include "model_plan.h"
 #include "program_path.h"
 #include "provider_policy.h"
+#include "replay.h"
 
 #include <arpa/inet.h>
 #include <dirent.h>
@@ -42,6 +43,7 @@ void quench_help(FILE *out) {
         "  qualify --report           Compare Metal backends without a model (JSON)\n"
         "  diagnose MODEL --report    Compare kernel choices and check a synthetic ledger (JSON)\n"
         "  bench MODEL [options]      Measure a model's speed, check its output and print a report\n"
+        "  replay FILE [options]      Run recorded chats again and compare the replies\n"
 #ifdef __APPLE__
         "  tune [options]             Measure this Mac and save faster Qwen4 settings\n"
         "  hardware                   Print this Mac's GPU details as JSON\n"
@@ -660,7 +662,7 @@ static json_t *read_json(reader *r) {
 
 static volatile sig_atomic_t child;
 
-static void stop_child(void) {
+void cli_stop_server(void) {
   pid_t pid = (pid_t)child;
   if (pid <= 0)
     return;
@@ -688,24 +690,19 @@ static void print_tail(const char *path) {
   fclose(f);
 }
 
-// Starts a private server on a free port and waits until it answers. The
-// port, or -1 after a message.
-static int start_server(const char *dir, const settings *s) {
-  char server[PATH_MAX], capacity[16], number[16], log[PATH_MAX];
+int cli_free_port(void) {
   struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr = {.s_addr = htonl(INADDR_LOOPBACK)}};
   socklen_t size = sizeof a;
   int probe = socket(AF_INET, SOCK_STREAM, 0);
-  if (probe < 0 || bind(probe, (struct sockaddr *)&a, sizeof a) ||
-      getsockname(probe, (struct sockaddr *)&a, &size) ||
-      qd_beside_program("quench-server", server, sizeof server)) {
-    fputs("cannot start quench-server\n", stderr);
-    if (probe >= 0)
-      close(probe);
-    return -1;
-  }
-  close(probe);
-  int port = ntohs(a.sin_port);
-  snprintf(number, sizeof number, "%d", port);
+  int bound = probe >= 0 && !bind(probe, (struct sockaddr *)&a, sizeof a) &&
+              !getsockname(probe, (struct sockaddr *)&a, &size);
+  if (probe >= 0)
+    close(probe);
+  return bound ? ntohs(a.sin_port) : -1;
+}
+
+int cli_start_server(const char *const *args, int port, const char *folder, long *started) {
+  char log[PATH_MAX];
   const char *temp = getenv("TMPDIR");
   snprintf(log, sizeof log, "%s/quench-run-XXXXXX", temp && temp[0] ? temp : "/tmp");
   int out = mkstemp(log);
@@ -713,16 +710,8 @@ static int start_server(const char *dir, const settings *s) {
     fprintf(stderr, "cannot create %s: %s\n", log, strerror(errno));
     return -1;
   }
-  const char *args[16];
-  int n = 0;
-  args[n++] = server;
-  args[n++] = dir;
-  args[n++] = "--port";
-  args[n++] = number;
-  n = add_settings(s, args, n, capacity, sizeof capacity);
-  args[n] = NULL;
   char name[PATH_MAX];
-  qd_model_name(dir, name, sizeof name);
+  qd_model_name(args[1], name, sizeof name);
   fprintf(stderr, "Loading %s...\n", name);
   struct sigaction stop = {.sa_handler = on_signal};
   sigemptyset(&stop.sa_mask);
@@ -740,13 +729,17 @@ static int start_server(const char *dir, const settings *s) {
     dup2(in, 0);
     dup2(out, 1);
     dup2(out, 2);
-    execv(server, (char *const *)(uintptr_t)args);
-    dprintf(2, "cannot start %s: %s (build it with make all)\n", server, strerror(errno));
+    if (folder && chdir(folder))
+      dprintf(2, "cannot use the folder %s: %s\n", folder, strerror(errno));
+    execv(args[0], (char *const *)(uintptr_t)args);
+    dprintf(2, "cannot start %s: %s (build it with make all)\n", args[0], strerror(errno));
     _exit(127);
   }
   if (pid > 0) {
     child = pid;
-    atexit(stop_child);
+    if (started)
+      *started = (long)pid;
+    atexit(cli_stop_server);
     for (int i = 0; i < 3; ++i)
       sigaction(k_signals[i], &stop, NULL);
   }
@@ -771,7 +764,38 @@ static int start_server(const char *dir, const settings *s) {
     print_tail(log);
   }
   unlink(log);
-  return ready ? port : -1;
+  return ready ? 0 : -1;
+}
+
+// Starts a private server for a model. The port, or -1 after a message.
+static int start_server(const char *dir, const settings *s) {
+  char server[PATH_MAX], capacity[16], number[16];
+  int port = cli_free_port();
+  if (port < 0 || qd_beside_program("quench-server", server, sizeof server)) {
+    fputs("cannot start quench-server\n", stderr);
+    return -1;
+  }
+  snprintf(number, sizeof number, "%d", port);
+  const char *args[16] = {server, dir, "--port", number};
+  args[add_settings(s, args, 4, capacity, sizeof capacity)] = NULL;
+  return cli_start_server(args, port, NULL, NULL) ? -1 : port;
+}
+
+int cli_post(int port, const char *path, const json_t *body, char *why, size_t size) {
+  char *data = json_dumps(body, JSON_COMPACT);
+  reader r;
+  int status = data ? request(&r, port, path, data, 0) : -1;
+  free(data);
+  if (status < 0)
+    return -1;
+  json_t *answer = read_json(&r); // to the end, when the server is done with it
+  const char *message =
+      json_string_value(json_object_get(json_object_get(answer, "error"), "message"));
+  if (message)
+    snprintf(why, size, "%s", message);
+  json_decref(answer);
+  close(r.fd);
+  return status;
 }
 
 typedef struct {
@@ -1134,7 +1158,7 @@ static int run_main(int argc, char **argv) {
     status = converse(&c);
   }
   free(piped);
-  stop_child();
+  cli_stop_server();
   return status;
 }
 
@@ -1164,5 +1188,7 @@ int quench_cli_main(int argc, char **argv) {
   }
   if (!strcmp(argv[1], "bench"))
     return quench_bench_main(argc, argv);
+  if (!strcmp(argv[1], "replay"))
+    return quench_replay_main(argc, argv);
   return -1;
 }

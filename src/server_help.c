@@ -83,6 +83,9 @@ static const help_line k_help[] = {
     {"--defer-opencode-background", "Run OpenCode's titles and checkpoints last"},
     {"--omlx-tool-descriptions", "Fill in missing tool descriptions as oMLX does"},
 
+    {"Debugging", NULL},
+    {"--record DIR", "Save full prompts and reply tokens for quench replay"},
+
     {"Files (found beside quench-server by default)", NULL},
     {"--metallib PATH", "Metal shader library"},
     {"--image-lane-lib PATH", "Image library"},

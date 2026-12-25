@@ -43,6 +43,9 @@
 #include "server_catalog.h"
 #include "server_queue.h"
 #include "server_memory.h"
+#include "server_record.h"
+#include "model_mark.h"
+#include "park_store.h"
 #include "park_shed.h"
 #include "turn_state.h"
 #include "tuning.h"
@@ -156,6 +159,7 @@ typedef struct {
   struct preempt_ctx *preempt;
   qc_guard *guard; // holds the reply to the form the request asked for
   int cut;         // stopped in the middle of the answer
+  json_t *output;  // with --record, the reply's IDs
 } reply;
 
 static void sse(reply *x, json_t *chunk) { send_event(x->c, chunk); }
@@ -285,6 +289,7 @@ static int on_prefill(void *context, uint32_t done, uint32_t total) {
 
 static int on_ids(void *context, uint32_t *ids, uint32_t count) {
   reply *x = context;
+  uint32_t before = x->generated;
   for (uint32_t i = 0; i < count && !x->ended && !x->stops.sequence; ++i) {
     ++x->generated;
     int in_reason = qc_parser_in_reasoning(x->parser);
@@ -315,6 +320,8 @@ static int on_ids(void *context, uint32_t *ids, uint32_t count) {
     }
   }
   qc_guard_commit(x->guard, ids, count);
+  for (uint32_t i = 0; x->output && i < x->generated - before; ++i)
+    json_array_append_new(x->output, json_integer(ids[i]));
   if (x->stream)
     flush_sse(x);
   return x->ended || x->stops.sequence || (x->stream ? gone(x->c) : client_left(x->c, 0));
@@ -602,6 +609,22 @@ static void explain_prefill(const server *s, const model_slot *m) {
   say("%s: prompts run in BF16: %s", m->name, why);
 }
 
+// What the engine runs with, after tuning, for --record.
+static void record_model(const server *s, const model_slot *m, const qd_engine_options *o) {
+  if (!s->recorder)
+    return;
+  char mark[13];
+  qd_model_mark(m->dir, mark);
+  sr_model(s->recorder,
+           json_pack("{s:s,s:s,s:i,s:i,s:i,s:i,s:s,s:s,s:s,s:i,s:i,s:i,s:i}", "name", m->name,
+                     "fingerprint", mark, "capacity", (int)o->capacity, "chunk", (int)o->chunk,
+                     "short_chunk", (int)o->short_chunk, "narrow_below", (int)o->narrow_below,
+                     "kv_cache", o->kv_cache_q4 ? "nvfp4" : "bf16", "prefill",
+                     qd_engine_prefill(s->engine), "draft", qd_engine_draft_mode(s->engine),
+                     "draft_depth", (int)o->depth, "draft_vocab", (int)o->vocab_limit,
+                     "draft_rows", (int)o->dflash_max_rows, "copy_gram", (int)o->copy_gram));
+}
+
 static int reopen(server *s) {
   char error[512];
   const model_slot *m = &s->cfg->models[s->active];
@@ -656,8 +679,10 @@ static int reopen(server *s) {
     say("engine close %.3f s, open %.3f s", closed - start, now() - closed);
   if (!s->engine)
     say("cannot open the engine: %s", error);
-  else
+  else {
     explain_prefill(s, m);
+    record_model(s, m, &o);
+  }
   return s->engine ? 0 : -1;
 }
 
@@ -1078,6 +1103,30 @@ static int render_request(const server *s, connection *c, const model_slot *m,
   return 0;
 }
 
+// Writes the request as it was rendered, which /v1/chat/completions accepts
+// whichever API it came from, with the seed that was used.
+static void record_turn(server *s, const model_slot *m, json_t *body, const reply *x,
+                        const qt_ids *prompt, const qd_engine_result *result, uint64_t seed,
+                        const char *finish, uint32_t preempted) {
+  json_t *request = json_copy(body);
+  json_object_set_new(request, "model", json_string(m->name));
+  json_object_set_new(request, "seed", json_integer((json_int_t)seed));
+  json_object_del(request, "stream");
+  json_object_del(request, "stream_options");
+  // /v1/messages ignores a budget that this model has no use for.
+  if (!qd_provider_policy_for_arch(m->arch)->supports_reasoning_budget)
+    json_object_del(request, "reasoning_budget");
+  uint8_t digest[32];
+  char hash[17];
+  qp_sha256(prompt->ids, prompt->count * sizeof *prompt->ids, digest);
+  for (int i = 0; i < 8; ++i)
+    snprintf(hash + 2 * i, 3, "%02x", digest[i]);
+  sr_turn(s->recorder,
+          json_pack("{s:o,s:i,s:s,s:i,s:i,s:s,s:O}", "request", request, "prompt_tokens",
+                    (int)prompt->count, "prompt_hash", hash, "reused", (int)result->reused,
+                    "preempted", (int)preempted, "finish", finish, "output", x->output));
+}
+
 static void chat_locked(server *s, connection *c, json_t *body,
                         const char *requested, uint32_t target, int overlapped,
                         double queued_s, const sq_wait *wait_ctx,
@@ -1154,7 +1203,8 @@ static void chat_locked(server *s, connection *c, json_t *body,
                       ? (float)cfg->presence
                       : (thinks ? pol->think_presence : pol->plain_presence),
       .repetition = isfinite(cfg->repetition) ? (float)cfg->repetition : pol->repetition,
-      .seed = ((uint64_t)arc4random() << 32) | arc4random()};
+      // 63 bits, which a request's seed can repeat (--record).
+      .seed = ((uint64_t)(arc4random() >> 1) << 32) | arc4random()};
   json_t *setting;
   if (json_is_number(setting = json_object_get(body, "temperature")))
     sampling.temperature = (float)json_number_value(setting);
@@ -1225,6 +1275,9 @@ static void chat_locked(server *s, connection *c, json_t *body,
       sse(&x, chunk(&x, json_pack("{s:s,s:s}", "role", "assistant", "content", ""), NULL));
     }
   }
+  if (s->recorder)
+    x.output = json_array();
+  const char *outcome = "client left";
   uint32_t stops[3];
   uint32_t stop_count = qc_stop_ids(s->tokenizer, stops);
   uint64_t start_gen = s->engine_gen;
@@ -1334,6 +1387,7 @@ static void chat_locked(server *s, connection *c, json_t *body,
                        : x.call_count ? "tool_calls"
                        : (x.ended || x.stops.sequence) ? "stop"
                                                        : "length";
+  outcome = status || x.parse_failed || broken ? "failed" : c->broken ? "client left" : finish;
   // A tool call takes precedence over any string match in later text.
   const char *sequence = x.call_count ? NULL : x.stops.sequence;
   // The engine may have verified a suffix beyond a string stop.
@@ -1449,6 +1503,9 @@ static void chat_locked(server *s, connection *c, json_t *body,
         result.shared, fork, overlapped ? " (concurrent with image lane)" : "", queued, preempted);
   }
 cleanup:
+  if (x.output)
+    record_turn(s, active, body, &x, &ids, &result, sampling.seed, outcome, preempt_count);
+  json_decref(x.output);
   qc_guard_free(guard);
   qc_parser_free(x.parser);
   free(loop);
@@ -2333,6 +2390,10 @@ int main(int argc, char **argv) {
     else if (!strcmp(a, "--api-key-file")) {
       if (!(cfg.key = read_key(value)))
         return usage_exit("cannot read the API key file");
+    } else if (!strcmp(a, "--record")) {
+      if (value[0] != '/' || !value[1])
+        return usage_exit("--record takes an absolute directory");
+      cfg.record_dir = value;
     } else if (!strcmp(a, "--park-dir")) {
       if (park_dir || value[0] != '/' || !value[1])
         return usage_exit("--park-dir takes one absolute directory");
@@ -2683,6 +2744,13 @@ int main(int argc, char **argv) {
   if (listener < 0)
     return 1;
   close(listener);
+  if (cfg.record_dir) {
+    if (!(s.recorder = sr_open(cfg.record_dir, argc - 1, argv + 1, error, sizeof error))) {
+      fprintf(stderr, "%s\n", error);
+      return 1;
+    }
+    say("recording chats to %s: full prompts and replies, unencrypted", cfg.record_dir);
+  }
   if (sq_gate_init(&s.queue, cfg.queue_depth)) {
     fprintf(stderr, "cannot initialize the generation queue\n");
     return 1;
@@ -2920,5 +2988,6 @@ int main(int argc, char **argv) {
     qt_free(s.tokenizer);
   }
   qt_free(s.counter);
+  sr_close(s.recorder);
   return 0;
 }
