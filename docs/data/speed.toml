@@ -105,6 +105,17 @@ commit = "2de68b7a75349fd495310988c68103dc739142cd"
 source = "docs/experiments.md#december-22-2026-qwen35-decode-kernels"
 
 [[chat]]
+model = "Qwen3.8 27B"
+settings = "4-bit, DFlash2 draft, BF16 KV"
+workload = "Six short requests: code, review, math, story, JSON, shell"
+plain = "32.4"
+drafted = "59.9"
+first = "—"
+date = 2026-12-24
+commit = "35ac702a21245a7d9707cd2bfba4e6672f0a85f6"
+source = "docs/experiments.md#december-24-2026-a-dflash2-draft-for-qwen38-27b"
+
+[[chat]]
 model = "Gemma 4 12B"
 settings = "4-bit, BF16 KV"
 workload = "Rename a variable in a file, 4,096-token prompt"
