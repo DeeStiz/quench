@@ -2,6 +2,29 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Native LastKV 8B
+
+**Experimental.** The [fixed-token runner](lastkv.md) uses the checkpoint and MPS reference pinned below. On macOS 27.3 BF16 matched all ten greedy IDs in each of eight cases. The same was true for a second pass over the 4,096-token prompt in pieces of up to 511 rows. The maximum absolute first-step logit difference over the full vocabulary was 0.375. Q4 matched the first ID on all eight and all ten IDs on two, with a maximum logit difference of 7.25. The first ID was often just a space.
+
+Both formats returned 583172 after 1,023, 1,024, 1,025, 2,049 and 4,096 tokens. Both completed a clamp expression, multiplied 17 by 23 and chose the updated tank number 718. These short completions and a single repeated lookup are too narrow to qualify general assistance.
+
+Q4 used fresh processes, 1,024-row prefill, BF16 KV and greedy decoding. Prefill starts after model open and ends with the first ID available. Decode times the next nine IDs after dumping the first logits. No repeated trials.
+
+| Prompt IDs | Prefill, seconds | Decode, IDs/s | Retrieved |
+| ---: | ---: | ---: | --- |
+| 65,536 | 54.51 | 16.90 | 583172 |
+| 131,072 | 188.41 | 9.41 | 583172 |
+
+The first 262,134-token prompt, reserving ten generation positions, reached the combined run's deadline before producing an answer. No thermal warning or additional swapouts during that run.
+
+A separate measurement holds the input at 1,024 tokens and changes reserved capacity. Metal allocation after prefill includes weights, the two-chunk rings, shared history, the temporary attention view and scratch. The BF16 checkpoint has 16,060,539,904 tensor bytes and its affine copy has 4,517,422,080. Process RSS misses much of the mapped data.
+
+| Capacity | BF16, GiB | Q4, GiB |
+| ---: | ---: | ---: |
+| 65,536 | 15.81 | 5.06 |
+| 131,072 | 16.31 | 5.56 |
+| 262,144 | 17.31 | 6.56 |
+
 ## December 26, 2026: growing conversation memory on NemoChonk
 
 **In use.** [NemoChonk](nemochonk.md#memory) backs the target's keys, values and index keys in steps. On the 48 GiB M5 Max (macOS 27.3), [436a29b](https://github.com/DeeStiz/quench/commit/436a29b822691063e36b1d811413697aa2ff2270) ran the [Nano IQ2_S GGUF](nemochonk.md#gguf-files) with BF16 KV, 131,072 positions, 2,048-row chunks, copied drafts and one parked chat. `tests/growing_kv_gpu.py "$MODEL" --nemo` used two fresh processes, first with `QUENCH_GROWING_KV=off`, then the default. Metal allocation includes the model.

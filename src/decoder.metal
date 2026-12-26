@@ -49,6 +49,21 @@ kernel void decoder_heads(device const B *x, device const B *w, device const flo
                           uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup float sums[8];
   ulong offset = (ulong(g.y) * p[1] + g.x) * p[0];
+  if (p[3] == 2u) {
+    // LastKV applies the learned head weights after rotary embedding.
+    uint i = tid % 64;
+    float angle = float(p[4] + g.y) * frequencies[i];
+    B a = x[offset + tid], b = x[offset + (tid ^ 64u)];
+    B v = B(B(float(a) * float(B(cos(angle)))) +
+            B(float(b) * float(B(sin(angle))) * (tid < 64 ? -1.0f : 1.0f)));
+    float sum = simd_sum(float(v) * float(v));
+    if (tid % 32 == 0)
+      sums[sg] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float sq = sums[0] + sums[1] + sums[2] + sums[3];
+    y[offset + tid] = B(float(B(float(v) * rsqrt(sq / 128 + as_type<float>(p[2])))) * float(w[tid]));
+    return;
+  }
   rotate_head(x + offset, w, frequencies, y + offset, p, g, tid, simds, sg, sums);
 }
 
@@ -114,4 +129,28 @@ kernel void decoder_residual_norm(device B *x, device const B *update, device co
   float inv = rsqrt(square / float(H) + as_type<float>(p[1]));
   for (uint c = tid; c < H; c += 256u)
     normed[row + c] = B(float(x[row + c]) * inv * float(next[c]));
+}
+
+// Absolute rows [0, base-1024) use deep history. Blend just the preceding
+// chunk. Current rows always use their own layer, even during decode.
+kernel void decoder_lastkv(device const B *dk, device const B *dv, device const B *rk,
+                           device const B *rv, device const B *alpha, device const B *scale,
+                           device B *k, device B *v, DECODER_P, DECODER_GROUP, DECODER_TID) {
+  uint col = g.x * 256 + tid, head = col / 128;
+  uint dst = g.y * 1024 + col, slot = dst % (2048 * 1024);
+  if (g.y >= p[0]) {
+    k[dst] = rk[slot];
+    v[dst] = rv[slot];
+    return;
+  }
+  B scaled = B(float(dv[dst]) * float(scale[head]));
+  if (g.y + 1024 < p[0]) {
+    k[dst] = dk[dst];
+    v[dst] = scaled;
+    return;
+  }
+  float a = float(B(1.0f / (1.0f + exp(-float(alpha[head])))));
+  float b = float(B(1.0f - a));
+  k[dst] = B(B(a * float(dk[dst])) + B(b * float(rk[slot])));
+  v[dst] = B(B(a * float(scaled)) + B(b * float(rv[slot])));
 }

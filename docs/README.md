@@ -34,6 +34,7 @@ Start with [current status](current-status.md) and [supported models](runtime.md
 | [trellis.md](trellis.md) | Jundot Qwen4 oQ3h/oQ4h v2 trellis layout, tiled prefill and comparisons |
 | [exl3.md](exl3.md) | EXL3 checkpoints for dense Qwen3 and Llama 3, supported layouts and verification |
 | [google-models.md](google-models.md) | Gemma 4 12B Unified, 26B-A4B MoE and 31B Dense, ViT/audio/video and fused prefill |
+| [lastkv.md](lastkv.md) | LastKV 8B fixed-token experiment, cache layout and BF16 and Q4 checks |
 | [nemochonk.md](nemochonk.md) | Mistral 5 NemoChonk reader, tokenizer, memory plan, converted checkpoint, engine and chat server |
 | [nemochonk-kernels.md](nemochonk-kernels.md) | NemoChonk expert layout, GDP mixer, sparse attention, latent MoE, wide residual and engine assembly |
 | [nemochonk-studies.md](nemochonk-studies.md) | NemoChonk Python oracle, requantisation study and converter core |

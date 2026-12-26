@@ -225,6 +225,9 @@ static int bind_roles(decoder *e) {
     qd_decoder_layer *l = &g->layer[i];
     char s[64];
     snprintf(s, sizeof s, "model.layers.%u.", i);
+    if (c->lastkv && (handle(e, s, "self_attn.prev_chunk_alphas", &l->alpha) ||
+                      handle(e, s, "self_attn.deep_v_scale", &l->scale)))
+      return -1;
     if (vector(e, &l->attention_norm, s, "input_layernorm") ||
         vector(e, &l->mlp_norm, s, "post_attention_layernorm") ||
         bind_attention(e, l, s) || bind_mlp(e, i, l, s))
@@ -257,8 +260,21 @@ static int alloc_state(decoder *e) {
                            .vocab = c->vocab, .kv_heads = 1,
                            .kv_row_bytes = qd_decoder_cache_row(c), .capacity = cap};
   uint64_t bytes = qd_decoder_cache_bytes(c, cap);
+  // Only the fixed-token runner can own this state. There is no park layout.
+  uint32_t view_k = 0, view_v = 0;
+  if (c->lastkv && (!(g->deep_k = buffer(e, bytes)) || !(g->deep_v = buffer(e, bytes)) ||
+                    !(view_k = buffer(e, bytes)) || !(view_v = buffer(e, bytes))))
+    return -1;
   for (uint32_t i = 0; i < c->layers; ++i) {
     qd_decoder_layer *l = &g->layer[i];
+    if (c->lastkv) {
+      l->k_cache = view_k;
+      l->v_cache = view_v;
+      uint64_t ring = qd_decoder_cache_bytes(c, 2048);
+      if (!(l->ring_k = buffer(e, ring)) || !(l->ring_v = buffer(e, ring)))
+        return -1;
+      continue;
+    }
     if (c->latent) {
       if (!(l->latent.cache = buffer(e, bytes)))
         return -1;
@@ -270,7 +286,8 @@ static int alloc_state(decoder *e) {
     layout.state[i] = (qd_park_state){.kind = 'A', .a = l->k_cache, .b = l->v_cache,
                                       .a_bytes = bytes, .b_bytes = bytes};
   }
-  qd_park_init(&e->run.park, &layout, e->run.options.park_count, e->run.options.park_bytes);
+  if (!c->lastkv)
+    qd_park_init(&e->run.park, &layout, e->run.options.park_count, e->run.options.park_bytes);
   e->run.history = malloc((size_t)cap * sizeof *e->run.history);
   e->run.ops = calloc(QD_DECODER_MAX_OPS, sizeof *e->run.ops);
   e->run.chunk_s = malloc(((size_t)cap + 1u) * sizeof *e->run.chunk_s);
@@ -531,18 +548,22 @@ static int check_options(decoder *e) {
   return 0;
 }
 
-static int open_engine(decoder *e, const char *directory, const char *metallib) {
+static int open_engine(decoder *e, const char *directory, const char *metallib, bool lastkv) {
   qd_decoder_graph *g = &e->g;
   const qd_engine_options *o = &e->run.options;
-  e->family = qd_family(qd_detect_arch(directory, g->error, sizeof g->error));
+  e->family = qd_family(lastkv ? QD_ARCH_LLAMA : qd_detect_arch(directory, g->error, sizeof g->error));
   if (!e->family || check_options(e) ||
       qd_decoder_config_load(directory, &g->c, g->error, sizeof g->error))
     return -1;
+  if (lastkv != g->c.lastkv)
+    return EFAIL(e, "LastKV requires the dedicated fixed-token runner");
   // Bind the same index we check, including all optional EXL3 fields.
   e->checkpoint = qd_checkpoint_open(directory, g->error, sizeof g->error);
   if (!e->checkpoint || qd_decoder_check_tensors(&g->c, e->checkpoint, g->error, sizeof g->error))
     return -1;
   uint32_t limit = g->c.max_positions < QD_POSITION_LIMIT ? g->c.max_positions : QD_POSITION_LIMIT;
+  if (lastkv)
+    limit = g->c.max_positions;
   if (!e->run.options.capacity)
     e->run.options.capacity = limit < 32768u ? limit : 32768u;
   if (e->run.options.capacity > limit)
@@ -602,7 +623,7 @@ static qd_adapter *decoder_open(const char *directory, const char *metallib,
   e->run.build = build;
   e->run.error = e->g.error;
   e->run.error_size = sizeof e->g.error;
-  if (open_engine(e, directory, metallib)) {
+  if (open_engine(e, directory, metallib, false)) {
     qd_rows_fail(error, size, "%s", e->g.error);
     decoder_close((qd_adapter *)e);
     return NULL;
@@ -644,3 +665,55 @@ const qd_adapter_ops qd_decoder_adapter_ops = {
     .logical_layers = decoder_layers,
     .shed_parked = decoder_shed,
 };
+
+// Research entry point. Own the decoder for exactly one forward-only stream.
+// No chat, prefix reuse, draft verification or snapshots of the circular state.
+int qd_lastkv_run(const char *directory, const char *metallib, const uint32_t *ids,
+                  uint32_t n, uint32_t steps, uint32_t chunk, uint32_t capacity) {
+  if (!ids || !n || !steps || !chunk || chunk > 1024 || capacity % 1024 ||
+      capacity > 262144 || n >= capacity || steps > capacity - n)
+    return -1;
+  for (uint32_t i = 0; i < n; ++i)
+    if (ids[i] >= 128256)
+      return -1;
+  decoder *e = calloc(1, sizeof *e);
+  if (!e)
+    return -1;
+  qd_rows *r = &e->run;
+  r->graph = &e->g;
+  r->build = build;
+  r->error = e->g.error;
+  r->error_size = sizeof e->g.error;
+  r->options.capacity = capacity;
+  r->options.chunk = 1024;
+  double start = qd_rows_now();
+  int status = open_engine(e, directory, metallib, true);
+  double loaded = qd_rows_now();
+  while (!status && r->pos < n) {
+    uint32_t take = 1024 - r->pos % 1024;
+    if (take > chunk)
+      take = chunk;
+    if (take > n - r->pos)
+      take = n - r->pos;
+    status = qd_rows_run(r, ids + r->pos, take, r->pos + take == n ? QD_ROWS_LAST : QD_ROWS_STATE);
+  }
+  double first = qd_rows_now();
+  if (!status)
+    fprintf(stderr, "metal_bytes %llu\n", (unsigned long long)stage_bytes());
+  if (!status && fwrite(stage_data(r->logits), 2, r->vocab, stdout) != r->vocab)
+    status = -1;
+  double decode = qd_rows_now();
+  for (uint32_t i = 0; !status && i < steps; ++i) {
+    uint32_t id = *(uint32_t *)stage_data(r->token);
+    if (id >= r->vocab || fwrite(&id, sizeof id, 1, stdout) != 1)
+      status = -1;
+    else if (i + 1 < steps)
+      status = qd_rows_run(r, &id, 1, QD_ROWS_LAST);
+  }
+  if (status)
+    fprintf(stderr, "%s\n", r->error);
+  else
+    fprintf(stderr, "seconds %.6f %.6f %.6f\n", loaded - start, first - loaded, qd_rows_now() - decode);
+  decoder_close((qd_adapter *)e);
+  return status;
+}

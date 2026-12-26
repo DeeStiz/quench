@@ -78,3 +78,7 @@ build/exl3_banks_test: $(OBJ)/tests/exl3_banks_test.o $(OBJ)/src/qwen4_ple.o $(C
 exl3-banks-test: build/exl3_banks_test
 	build/exl3_banks_test
 portable-test: exl3-banks-test
+
+# Experimental base checkpoint only. No server registration.
+build/lastkv_cli: $$(ENGINE_OBJECTS) $(OBJ)/tests/lastkv_cli.o
+	$(CC) $(LDFLAGS) $^ $(APPLE_LIBS) $(JSON_LIBS) -o $@

@@ -33,6 +33,7 @@ typedef struct {
   uint32_t heads, kv_heads, head_dim, max_positions;
   float eps;
   qd_rope rope;
+  bool lastkv; // Experimental fixed-token runner only.
   bool qk_norm; // RMS norm of each query and key head
   bool latent;  // latent attention: head_dim is the query's, and kv_heads is 1
   uint32_t sliding_window; // GPT-OSS: even layers use this many keys, odd layers use all

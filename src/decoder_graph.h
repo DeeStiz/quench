@@ -45,6 +45,7 @@ typedef struct {
   qd_decoder_matrix gate, up, down; // the MLP, or the one beside the experts
   uint32_t q_norm, k_norm;          // 0 without qk_norm
   uint32_t q_bias, k_bias, v_bias, o_bias, sinks; // BF16, with sliding/full attention
+  uint32_t alpha, scale, ring_k, ring_v; // LastKV only
   uint32_t k_cache, v_cache;        // BF16 [capacity, kv_heads, head_dim]
   qd_latent_layer latent;           // latent attention: instead of q, k, v and theirs
   qd_expert_layer experts;          // of qd_decoder_has_experts() layers
@@ -60,11 +61,16 @@ typedef struct {
   uint32_t norm;
   uint32_t frequencies; // qd_decoder_rope_frequencies(), FP32
   qd_decoder_layer layer[QD_DECODER_MAX_LAYERS];
+  uint32_t deep_k, deep_v;
   uint32_t io_ids, dummy, logits, pairs, token;
   uint32_t row_values, row_ids, row_tokens; // QD_DECODER_VERIFY
   qd_scratch_pool scratch;
   char error[512];
 } qd_decoder_graph;
+
+// Single-stream experiment. The caller supplies a chunk-aligned capacity.
+int qd_lastkv_run(const char *directory, const char *metallib, const uint32_t *ids,
+                  uint32_t n, uint32_t steps, uint32_t chunk, uint32_t capacity);
 
 int qd_decoder_register(void); // kernel signatures (idempotent)
 const char *const *qd_decoder_kernels(uint32_t *count);

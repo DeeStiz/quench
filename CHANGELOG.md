@@ -4,6 +4,10 @@ Changes in each release, newest first. The archives and their checksums are on t
 
 ## Unreleased
 
+## 0.4.0-dev
+
+- **LastKV 8B experiment.** The fixed-token test runner reads the 256K base checkpoint in BF16 or group-64 affine Q4. It shares history between layers. Server support remains disabled.
+
 - **GPT-OSS 20B.** `mlx-community/gpt-oss-20b-MXFP4-Q8` runs as a text chat with low, medium or high reasoning effort. Function calls are refused. On a 48 GiB M5 Max it wrote 147 tokens/s after a 2,048-token prompt, against 126 in mlx-lm. See [the guide](docs/runtime.md#gpt-oss).
 - **EXL3 checkpoints run as they are.** Quench reads the published files of Qwen3, Llama 3, Qwen3.5, Qwen3.8 and Qwen4 without converting them, text only. It is much slower than the other formats so far: on a 48 GiB M5 Max, Qwen3.8 27B wrote 6 tokens/s and the models with experts 27 to 50. See [the guide](docs/exl3.md).
 - **Qwen3 30B-A3B and Qwen3.5 35B-A3B.** These models with experts run from MLX 4-bit, EXL3 and GGUF files, text only and without a DFlash2 draft. On a 48 GiB M5 Max the MLX files wrote 172 and 185 tokens/s, against 132 and 142 in mlx-lm. See [the guide](docs/runtime.md#qwen-experts).
