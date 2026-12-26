@@ -2,7 +2,7 @@
 
   python tests/exl3_compare.py measure OUT [MODEL ...] [--short] [--dry-run]
   python tests/exl3_reference.py MODEL OUT/NAME/request.json REF
-  python tests/exl3_compare.py compare OUT/NAME REF [--exact]
+  python tests/exl3_compare.py compare OUT/NAME REF [--conditional-only] [--exact]
 
 Use a new OUT inside an exclusive benchmark window. The dry run reads inputs
 without starting Metal. Each model gets a separate untimed cold capture, then
@@ -11,7 +11,8 @@ Prefill measures through the first greedy ID. Decode counts subsequent IDs.
 --short uses 544 input IDs, 16 outputs and two timed runs instead of 1024, 64
 and three. --rounds 0 captures logits only. --exact additionally requires every
 logit to equal the upstream value. Normal comparison requires the same greedy
-IDs both independently and on matched histories. It reports all logit errors.
+IDs both independently and on matched histories. --conditional-only requires a
+streamed reference and checks each ID on the matched history only.
 """
 import argparse
 import json
@@ -103,6 +104,9 @@ def vectors(path, request, dtype):
 
 
 def check_choices(scores, choices):
+    if (not isinstance(choices, list) or len(choices) != len(scores) or
+            any(type(i) is not int or not 0 <= i < scores.shape[1] for i in choices)):
+        raise ValueError("expected one in-vocabulary token ID per row")
     if not np.array_equal(scores[np.arange(len(scores)), choices], scores.max(axis=1)):
         raise ValueError("generated IDs disagree with saved logits")
 
@@ -163,6 +167,9 @@ def compare(args):
     if (ref["exllamav3"] != VERSION or ref["request_sha256"] != digest(path) or
             digest(ours) != request["logits_sha256"] or digest(theirs) != ref["logits_sha256"]):
         raise ValueError("mismatched reference version, request or logits")
+    streamed = ref.get("streamed", False)
+    if streamed is not args.conditional_only or streamed != (ref["greedy"] is None):
+        raise ValueError("use --conditional-only for a streamed reference only")
     x, y = vectors(ours, request, "<u2"), vectors(theirs, request, "<f4")
     out = request["out"]
     check_choices(x, out)
@@ -175,10 +182,11 @@ def compare(args):
                   equal=int(np.count_nonzero(x == y)), mean_abs=float(np.abs(diff).mean()),
                   max_abs=float(worst.max()), rms=float(np.sqrt((diff * diff).mean())),
                   mean_kl=float(kl.mean()), kl=kl.tolist(), max_abs_by_row=worst.tolist(),
-                  quench=out, greedy=ref["greedy"], conditional=ref["conditional"],
+                  streamed=streamed, quench=out, greedy=ref["greedy"], conditional=ref["conditional"],
                   mismatches=misses.tolist(), clear_mismatches=misses[gap[misses] > .5].tolist())
     print(json.dumps(report, allow_nan=False))
-    if len(misses) or out != ref["greedy"] or (args.exact and report["equal"] != x.size):
+    if (len(misses) or (not streamed and out != ref["greedy"]) or
+            (args.exact and report["equal"] != x.size)):
         raise SystemExit("EXL3 parity check failed")
 
 
@@ -195,6 +203,7 @@ def main():
     check = modes.add_parser("compare")
     check.add_argument("run", type=Path)
     check.add_argument("reference", type=Path)
+    check.add_argument("--conditional-only", action="store_true")
     check.add_argument("--exact", action="store_true")
     check.set_defaults(action=compare)
     args = parser.parse_args()

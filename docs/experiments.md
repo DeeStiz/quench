@@ -21,6 +21,46 @@ Each engine exactly repeated its own plain continuations in both rounds. The eng
 
 **Image smoke test.** On the [Quench icon](assets/quench-icon-1024.png), both projectors returned “Orange, blue” for the colors at upper left and lower right. BF16 ran with resident experts and copied drafts. Q8_0 ran with MTP depth 3 and a 20 GiB pool, reading 7,426 experts during prefill and 721 during generation. Both processed 573 prompt IDs and emitted 34 IDs. This checks a single image through the HTTP API. Pixel-level parity with an independent encoder remains unmeasured.
 
+## December 26, 2026 · EXL3 scores against ExLlamaV3
+
+The [seven pinned EXL3 checkpoints](exl3.md) agreed on the top token for
+111 of 112 positions on matched histories. The [per-token results](../benchmarks/exl3-scores-2026-12-26.csv)
+cover 22,806,528 vocabulary scores, of which 243,713 were exactly equal.
+This is a single code completion per model. Every row includes the entire
+vocabulary, with no sampling, drafting or EOS cutoff.
+
+| Checkpoint | Same pick | Independent generation | Mean absolute error | Max absolute error | Mean KL |
+| --- | ---: | --- | ---: | ---: | ---: |
+| Qwen3 0.6B | 15/16 | Diverged at 5 | 0.03421 | 0.24219 | 0.000437 |
+| Llama 3.2 1B | 16/16 | Matched | 0.02607 | 0.22046 | 0.000331 |
+| Qwen3.5 0.8B | 16/16 | Matched | 0.03003 | 0.28613 | 0.000251 |
+| Qwen3 30B-A3B | 16/16 | Replay only | 0.10432 | 2.26953 | 0.000136 |
+| Qwen3.5 35B-A3B | 16/16 | Replay only | 0.08674 | 1.60938 | 0.001247 |
+| Qwen3.8 27B | 16/16 | Replay only | 0.07582 | 1.55078 | 0.001789 |
+| Qwen4 35B-A3B | 16/16 | Replay only | 0.18525 | 2.29297 | 0.006104 |
+
+Qwen3 0.6B failed the strict token check. At step five Quench tied tokens
+82 and 9651 at 21.75 in BF16 and chose 82. ExLlamaV3 scored them 21.734375
+and 21.828125. Replaying Quench's choices restored matching histories for
+the later comparisons. Qwen4 had the largest single-row KL divergence,
+0.040719 at step six, where both chose 1331. KL is measured in nats from
+the reference distribution to Quench. Steps start at one. Each top gap
+is the highest logit minus the second highest, and ties count all maxima.
+
+**Method.** The [dense and Qwen4 captures](#december-25-2026--exl3-on-qwen35-qwen38-and-qwen4)
+and [MoE captures](#exl3-on-qwen3-and-qwen35-moe) used the same 544-token
+prompt recipe and 16 new tokens. The [reference script](../tests/exl3_reference.py)
+verified each file digest and passed exactly those prompt IDs to
+[ExLlamaV3 1.7.6](https://github.com/turboderp-org/exllamav3/tree/ae654789ee8e6d836c6f9ff9f9fec0200454c850)
+on an RTX 4080 with PyTorch 2.15.0+cu132, Triton 3.9.0 and FP16 KV.
+The first 543 IDs filled the cache. Each subsequent input produced one
+row, stored as FP32 for comparison with the Metal BF16 scores.
+
+The three small models fit in GPU memory for independent generation
+and a separate replay. The four larger ones ran [module by module](exl3.md#measurements-and-the-cuda-reference)
+on the supplied histories. The two CUDA modes produced byte-identical
+rows on Qwen3.5 0.8B. Cross-module fusion may affect rounding on other models.
+
 ## EXL3 on Qwen3 and Qwen3.5 MoE
 
 On the 48 GiB M5 Max, both [published MoE exports](exl3.md) produced

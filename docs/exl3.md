@@ -96,21 +96,31 @@ before reserving the GPU window.
 
 ### Measurements and the CUDA reference
 
+The [full-vocabulary comparison](experiments.md#december-26-2026--exl3-scores-against-exllamav3) covers all seven checkpoints, including the tied pick on Qwen3 0.6B.
+
 1. Build `build/stream_cli` and `build/stages.metallib`. Run
    `tests/exl3_compare.py measure OUT MODEL ... --short --dry-run` to check
    local files. Omit `--dry-run` in a benchmark window. Each model gets its
    own input IDs, complete BF16 logit rows and timed fresh-process runs.
 2. On a CUDA machine with ExLlamaV3 1.7.6 and the same weights, run
-   `tests/exl3_reference.py MODEL OUT/NAME/request.json REF`. This takes
-   greedy steps and then replays Quench's generated IDs, so a different
-   token pick never changes the history used to compare the next row.
+   `tests/exl3_reference.py MODEL OUT/NAME/request.json REF`. For weights up to
+   12 GiB this runs both greedy generation and a second pass replaying
+   Quench's IDs. A different pick cannot change the history of the next
+   compared row. Larger files, or an explicit `--stream`, replay only the
+   supplied IDs. This loads one ExLlamaV3 module at a time, processing
+   the prompt and every subsequent single-token step through that module
+   before unloading it. This can change floating-point rounding where
+   neighboring modules would otherwise fuse residual additions. Use
+   `--resident` to run both passes if the larger model fits on the GPU.
    On hosts with the Quench build router, run
    `quench-build exl3-reference prepare` once, then
    `quench-build exl3-reference MODEL OUT/NAME/request.json REF`
    from a trusted worktree with a public model under `~/models`. Put both
    output folders under `build/`. The queue reserves the CUDA worker for each job.
 3. Run `tests/exl3_compare.py compare OUT/NAME REF` in Quench's test
-   environment. The report separates greedy ID agreement from exact logit
+   environment. Add `--conditional-only` for a streamed run. This checks
+   the full vocabulary after each supplied history and makes no independent
+   generation claim. The report separates ID agreement from exact logit
    equality, absolute differences and KL divergence. A different greedy
    sequence or conditional pick fails the check. Add `--exact` to also
    require equal scores across the entire vocabulary.
