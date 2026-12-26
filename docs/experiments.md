@@ -1182,7 +1182,9 @@ All runs on the same kernels gave the same 128 tokens.
 | Write a class | 53.6 | 46.6 | 70.7 |
 | Rename a variable in a file | 52.8 | 46.6 | 96.1 |
 
-That Mac now takes 1.20 s to the first token on 512 tokens and 4.18 s on 2,048, down from 1.43 and 7.17 s on 0.3.4. Every chunk matched 128 of 128 tokens. Its first three server starts took 78, 36 and 7 s, so a search that runs out of time stops coming back.
+The [32-core M1 Max](https://github.com/DeeStiz/quench/issues/51#issuecomment-8058643135) agrees on a 24-token prompt with 128 reply tokens. The medians of five runs were 66.6 tokens/s by default (66.5 to 67.0), 61.1 plain (60.8 to 61.2) and 51.7 with `--mtp 2` (51.3 to 51.9), with the same tokens in every run. The report names no version. 0.3.5 was the latest.
+
+The 24-core Mac now takes 1.20 s to the first token on 512 tokens and 4.18 s on 2,048, down from 1.43 and 7.17 s on 0.3.4. Every chunk matched 128 of 128 tokens. Its first three server starts took 78, 36 and 7 s, so a search that runs out of time stops coming back.
 
 ### 8x8 blocks for Muse Glimmer's prompt attention
 
@@ -1246,7 +1248,7 @@ The same [24-core M1 Max](https://github.com/DeeStiz/quench/issues/51#issuecomme
 | Time per pass | about 213 ms | about 166 ms | about 199 ms |
 
 - The [automatic limit of five rows](#short-prompts-on-matrix-kernels) allows four drafts per pass. So it was not in force in the 0.3.4 run, and the 0.3.5 numbers fit it. It also lets copies start after 8 matching tokens instead of 16, which fits the copied drafts.
-- The limit was chosen on an M5 Max forced to matrix kernels, where five rows still [beat 16](#8x8-blocks-in-the-matrix-kernels) with the new kernels (87.4 against 81.5 tokens/s). The M1 Max disagrees: a pass with 16 rows takes about 20% longer there, and 40% fewer passes are needed. The kernels that Mac uses decide, so the limit now applies only when a wide kernel is on the scalar path. This rests on one prompt and one short reply, sent twice. Short prompts, long replies and M2 to M4 are not timed.
+- The limit was chosen on an M5 Max forced to matrix kernels, where five rows still [beat 16](#8x8-blocks-in-the-matrix-kernels) with the new kernels (87.4 against 81.5 tokens/s). The M1 Max disagrees: a pass with 16 rows takes about 20% longer there, and 40% fewer passes are needed. The kernels that Mac uses decide, so the limit now applies only when a wide kernel is on the scalar path. This rested on one prompt and one short reply, sent twice. Two [short prompts with long replies](#timed-draft-widths-on-an-m1-max) agree. M2 to M4 are not timed.
 - Why it was off on 0.3.4 is not known. The code that sets it is the same in both versions. It skips the limit without a message when the kernel choice could not be saved in `~/.quench/tuning`, and this Mac had a sandbox that blocked saving in an earlier 0.3.4 run.
 
 ### Draft widths for Muse Glimmer on matrix kernels
@@ -1275,10 +1277,23 @@ Five replies of 240 tokens, all kernels forced to matrix, two runs each in mirro
 | Translate to French | 62.6 | 61.9 | 69.9 |
 
 - Decoding all five took 7% less time than before and 2% less than with five rows. The Mac was warm in the second half of the runs, and every setting slowed down there.
-- **A fixed table was not used.** This Mac on matrix kernels and an M1 Max [rank 5 and 16 rows differently](#glimmers-new-attention-on-an-m1-max), so its times would be wrong there again. No M1 to M4 has run this.
+- **A fixed table was not used.** This Mac on matrix kernels and an M1 Max [rank 5 and 16 rows differently](#glimmers-new-attention-on-an-m1-max), so its times would be wrong there again. An M1 Max [has run this since](#timed-draft-widths-on-an-m1-max).
 - **Saving the times keeps greedy replies the same after a restart.** In the runs above each start measured again. The times vary, so another width can be chosen, and wide blocks round differently: one of the five replies differed between two starts. With saved times, all five replies and their draft counts were the same over three starts.
 - Measuring took about 0.9 s here. Starts that read the saved times opened in 0.33 s, as before.
 - A damaged file was measured again and replaced. A limit of 10 rows got times of its own. On native kernels two replies matched the version before, token for token.
+
+#### Timed draft widths on an M1 Max
+
+**The new default pays off there.** The [24-core M1 Max](https://github.com/DeeStiz/quench/issues/51#issuecomment-8093061630) compared 0.3.6's default, up to 16 rows with the widths it timed itself, with `--dflash-max-rows 5`. It ran `Muse-Glimmer-1.5-30B-INT4` (`a40eef9`) with its assistant (`1966a87`), BF16 prefill and KV, 131,072 positions, low reasoning effort, greedy, without prefix reuse. Fresh servers ran in the order default, 5, 5, default, with the prompts reversed halfway. There were no memory or thermal warnings and no new swap. Reply speeds are from the server log. Passes are reply tokens minus accepted drafts, and the time per pass is worked out from both:
+
+| Reply (prompt → reply tokens) | 5 rows, tokens/s | Default, tokens/s | Passes | Time per pass |
+| --- | ---: | ---: | ---: | ---: |
+| Number 128 labels (177 → 558) | 26.9, 26.9 | 58.8, 58.7 | 118 → 41 | 176 → 232 ms |
+| 24 string examples as JSON (293 → 847) | 24.0, 24.2 | 41.9, 42.1 | 222, 220 → 110, 109 | 159 → 184 ms |
+
+- Each prompt gave the same token IDs in all four runs.
+- Both replies are easy to predict, which suits long drafts. The forced M5 above gained nothing on an essay, and no free text was compared on the M1.
+- A SQL guide was left out of the speeds because the replies differed: 1,021 tokens by default, and with five rows the limit of 2,048. Both repeated exactly. Blocks of six or more rows [round differently](muse-glimmer.md#native-dflash-2), which can send a greedy reply another way. The texts were not compared.
 
 ### 8x8 blocks for the prompt attention of Gemma 4, Qwen3.5 and GLM
 
