@@ -46,6 +46,8 @@ describes the bit order and codebooks.
 
 ## Verification
 
+[Results for Qwen3 0.6B and Llama 3.2 1B](experiments.md#december-25-2026--exl3-on-the-shared-decoder) cover the two published 4-bit files.
+
 `make portable-test` covers the scalar projection reference, checkpoint
 validation, graph dispatches and scratch planning. In an
 [exclusive GPU window](../CONTRIBUTING.md), `make exl3-gpu-test` compares
