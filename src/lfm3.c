@@ -12,7 +12,7 @@
 #include "lfm3_graph.h"
 #include "row_engine.h"
 #include "stage_device.h"
-#include "verify_width.h"
+#include "draft_costs.h"
 #include "weights_bind.h"
 
 #include <stdio.h>
@@ -29,6 +29,7 @@ typedef struct {
   block_draft draft; // in use when g.draft is set
   int opened;
   uint32_t max_drafts; // most draft rows to verify at once
+  qd_draft_costs costs;
   uint64_t state_bytes[LFM3_MAX_LAYERS][2];
 } lfm3_engine;
 
@@ -213,7 +214,7 @@ static const double k_row_slope = 0.05;
 static float calibration[BLOCK_DRAFT_ROWS];
 static int calibrating; // check every proposal and print the outcome
 #endif
-static int propose(lfm3_engine *e, uint32_t anchor, uint32_t most, uint32_t *out) {
+static int propose(lfm3_engine *e, uint32_t anchor, uint32_t most, uint32_t *out, int sample) {
   uint32_t proposal[BLOCK_DRAFT_ROWS];
   float confidence[BLOCK_DRAFT_ROWS];
   uint32_t slots = most < e->draft.block - 1u ? most : e->draft.block - 1u;
@@ -221,7 +222,9 @@ static int propose(lfm3_engine *e, uint32_t anchor, uint32_t most, uint32_t *out
                                   &e->run.gpu_seconds, e->g.error, sizeof e->g.error};
   if (block_draft_propose(e->g.draft, &run, e->run.pos, anchor, slots, proposal, confidence))
     return -1;
-  uint32_t rows = qd_verify_width(confidence, 2, slots + 1u, 0, 0, 0.0, k_row_slope, 0.0);
+  uint32_t rows = !sample && e->costs.cap
+                      ? qd_measured_rows(&e->costs, confidence, slots + 1u)
+                      : qd_verify_width(confidence, 2, slots + 1u, 0, 0, 0.0, k_row_slope, 0.0);
 #ifdef LFM3_CALIBRATE // tests/lfm3_step_bench.c
   memcpy(calibration, confidence, sizeof calibration);
   if (calibrating)
@@ -327,7 +330,7 @@ static int decode(lfm3_engine *e, const qd_rows_job *j, const qd_turn_state *ts)
     if (most > j->max_tokens - n - 1u)
       most = j->max_tokens - n - 1u;
     if (!drafts && e->g.draft && most) {
-      int proposed = propose(e, id, most, block + 1);
+      int proposed = propose(e, id, most, block + 1, j->sampling != NULL);
       if (proposed < 0)
         goto done;
       drafts = (uint32_t)proposed;
@@ -435,6 +438,10 @@ static int prewarm(lfm3_engine *e) {
   return 0;
 }
 
+static qd_cost_model lfm3_cost_model(const lfm3_engine *e, const char *model, const char *library) {
+  return (qd_cost_model){"lfm3", model, e->run.options.dflash_dir, library, e->max_drafts + 1u, 0};
+}
+
 static int open_engine(lfm3_engine *e, const char *directory, const char *metallib) {
   lfm3_graph *g = &e->g;
   const qd_engine_options *o = &e->run.options;
@@ -482,6 +489,8 @@ static int open_engine(lfm3_engine *e, const char *directory, const char *metall
   if (stage_open(metallib))
     return EFAIL(e, "%s", stage_open_error());
   e->opened = 1;
+  if (drafting && qd_load_draft_costs(lfm3_cost_model(e, directory, metallib), &e->costs))
+    return EFAIL(e, "invalid or mismatched QUENCH_DRAFT_COSTS for LFM3");
   double t = qd_rows_now();
   if (!(e->weights = qd_weights_bind(directory, QD_BACKBONE, g->error, sizeof g->error)) ||
       bind_roles(e, prefix) || (drafting && bind_draft(e)) || alloc_state(e))

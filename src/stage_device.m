@@ -523,7 +523,7 @@ unsigned stage_routes(void) { return routes; }
 int stage_live_tile_identity(const char *path, char *key, size_t size) {
   @autoreleasepool {
     char other[PATH_MAX], mma[PATH_MAX];
-    if (!routes || tile_path(path, "portable", other))
+    if (tile_path(path, "portable", other))
       return -1;
     int have_mma = !tile_path(path, "mma", mma);
     if (!have_mma && (routes >> QD_GROUPS))

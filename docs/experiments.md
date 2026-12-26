@@ -2,6 +2,48 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## December 25, 2026 · Short verification blocks
+
+[Individual trials](../benchmarks/verification-2026-12-25.csv) on the 48 GiB M5 Max,
+macOS 27.3, against the selector in `8adf755`. Two rounds, fresh processes
+in reverse order on the second pass, greedy BF16 KV, no prompt reuse.
+Medians in IDs/s after the first ID. All IDs matched within each comparison,
+including both independent engines. These short trials screen for regressions.
+
+| Model and prompt | Baseline | Candidate | Independent engine |
+| --- | ---: | ---: | ---: |
+| Glimmer IQ3_S, 512 IDs, plain | 36.08 | 35.70 | llama.cpp 1.2.0 35.56 |
+| Glimmer IQ3_S, 512 IDs, DFlash2 with dynamic shuffle | 93.74 | 31.09 | |
+| Same with fixed shuffle | 97.00 | 95.66 | |
+| LFM3 2B 4-bit, 36 IDs, DFlash2 | 403.41 | 401.60 | |
+| Qwen3.8 27B 4-bit, 37 IDs, DFlash2 | 91.24 | 95.78 | plain mlx-lm 31.51 |
+
+Glimmer used the first 512 rename IDs from [projection replay](#december-25-2026-short-projection-replay)
+and GGUF revision `910b6e20c9764098ef08b708df2e2be98a3c8394`. The
+plain comparison used 64 output IDs and BF16 KV on both engines. The
+llama.cpp prompt timer differs from time to first ID. All drafted runs
+used 96 output IDs. LFM3 and Qwen3.8 used the code prompts in their
+state tests. The Qwen3.8 run stayed at thermal state 1, so all six readings
+are excluded from speed claims. mlx-lm used the same setup as projection
+replay and no draft. Host pressure stayed normal with zero new swapouts.
+
+**Keep the packed 64-row default.** Both 16-row implementations reproduced
+the staged outputs in all 448 comparisons (16 GGUF types, four shapes,
+seven widths) and both Glimmer IQ2_S query fixtures. Replacing dynamic
+fragment indexing with fixed exchanges removed most of the slowdown.
+In the second window the 16-row tile still took 532 and 541 µs of GPU time
+at 8 and 16 rows, against 425 and 426 µs for the staged tile (31 paired
+replays per width). The fixed tile remains available through explicit
+`tile16` replay. Shipping graphs and prewarming keep their previous choices.
+
+**Keep [measured widths](benchmarks.md#measure-greedy-verification-widths)
+opt-in.** At position 600 the LFM3 proposal cost 2.66 ms, one plain step
+3.86 ms and 16 rows 8.05 ms. At 2,048 the corresponding Qwen3.8 costs were
+7.08, 30.39 and 72.58 ms for its maximum of eight rows. On the code prompt
+LFM3 accepted 64 of 137 proposals against 64 of 131 originally. Qwen3.8
+accepted 79 of 112 in both. Both passed state tests with the profile loaded.
+There is no evidence here for changing the default policy.
+
 ## December 25, 2026 · EXL3 on the shared decoder
 
 [Qwen3 0.6B](https://huggingface.co/turboderp/Qwen3-0.6B-exl3/tree/c24eb896c739f9dea5801dea865866d940d139e6)

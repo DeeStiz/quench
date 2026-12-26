@@ -3,6 +3,7 @@
 // Then decode prompts of token IDs from stdin, one per line, plainly and with
 // the draft, and check that both write the same IDs.
 //   qwen35_draft_bench MODEL DRAFT METALLIB POSITION [TOKENS] < IDS
+//   qwen35_draft_bench MODEL DRAFT METALLIB POSITION --save-costs FILE [CAP]
 #define Q35_DRAFT_BENCH // the costs that choose a width can be set
 #include "../src/qwen35.c"
 
@@ -20,15 +21,15 @@ static double step_ms(q35_engine *e, uint32_t rows, uint32_t at) {
   for (uint32_t i = 0; i < Q35_VERIFY_ROWS; ++i)
     ids[i] = 1000 + 37 * i;
   for (int i = -2; i < RUNS; ++i) {
-    q35_pipe pipe = {0};
+    qd_step_pipeline pipe = {0};
     e->pos = at;
     double t = now();
-    int st = !rows       ? propose(e, ids[0], Q35_VERIFY_ROWS - 1u, out) < 0
+    int st = !rows       ? propose(e, ids[0], Q35_VERIFY_ROWS - 1u, out, 0) < 0
              : rows == 1 ? run_row_pipelined(e, ids[0], 0, &pipe, out)
                          : run_verify(e, ids, rows);
     if (i >= 0)
       wall[i] = now() - t;
-    pipe_discard(&pipe);
+    qd_step_discard(&pipe);
     if (st)
       return -1;
   }
@@ -84,12 +85,20 @@ int main(int argc, char **argv) {
   if (argc < 5)
     return 2;
   char error[512] = "";
-  uint32_t at = (uint32_t)atoi(argv[4]), tokens = argc > 5 ? (uint32_t)atoi(argv[5]) : 200;
-  if (at + Q35_VERIFY_ROWS > MAX_PROMPT || !tokens || tokens > MAX_REPLY)
+  int save = argc > 5 && !strcmp(argv[5], "--save-costs");
+  uint32_t at = 0, cap = Q35_VERIFY_ROWS;
+  if (save && qd_cost_args(argc, argv, &at, &cap))
+    return 2;
+  if (!save)
+    at = (uint32_t)atoi(argv[4]);
+  uint32_t tokens = !save && argc > 5 ? (uint32_t)atoi(argv[5]) : 200;
+  if (at > MAX_PROMPT - Q35_VERIFY_ROWS || !tokens || tokens > MAX_REPLY)
     return 2;
   qd_engine_options o = {.capacity = MAX_PROMPT + MAX_REPLY, .chunk = 2048, .prewarm = 1,
-                         .overlap = 1, .batch_verify = 1, .dflash_dir = argv[2]};
-  double opened = now(), ms[Q35_VERIFY_ROWS + 1];
+                         .overlap = 1, .batch_verify = 1, .dflash_dir = argv[2],
+                         .dflash_max_rows = cap};
+  qd_draft_costs costs = {.cap = cap};
+  double opened = now(), *ms = costs.ms;
   q35_engine *e = (q35_engine *)q35_open(argv[1], argv[3], &o, error, sizeof error);
   if (!e) {
     fprintf(stderr, "%s\n", error);
@@ -98,9 +107,16 @@ int main(int argc, char **argv) {
   printf("opened in %.1f s\n", now() - opened);
   int st = 0;
   drafts_on(e, NULL);
-  for (uint32_t rows = 0; !st && rows <= Q35_VERIFY_ROWS; ++rows) {
+  for (uint32_t rows = 0; !st && rows <= cap; ++rows) {
     st = (ms[rows] = step_ms(e, rows, at)) < 0;
     printf("%s %u: %.2f ms\n", rows ? "rows" : "draft", rows, ms[rows]);
+  }
+  if (save && !st) {
+    st = qd_save_draft_costs(argv[6], q35_cost_model(e, argv[1], argv[3]), at, &costs);
+    if (st)
+      fprintf(stderr, "cannot save Qwen3.5 draft costs (use a fresh path)\n");
+    q35_close((qd_adapter *)e);
+    return st != 0;
   }
   if (!st) {
     k_plain_cost = ms[1] / ms[3];
