@@ -8,14 +8,15 @@ Use this page before repeating a trial. Each link gives the setup and the compar
 
 Both formats returned 583172 after 1,023, 1,024, 1,025, 2,049 and 4,096 tokens. Both completed a clamp expression, multiplied 17 by 23 and chose the updated tank number 718. These short completions and a single repeated lookup are too narrow to qualify general assistance.
 
-Q4 used fresh processes, 1,024-row prefill, BF16 KV and greedy decoding. Prefill starts after model open and ends with the first ID available. Decode times the next nine IDs after dumping the first logits. No repeated trials.
+Q4 used fresh processes, 1,024-row prefill, BF16 KV and greedy decoding. Prefill starts after model open and ends with the first ID available. Decode times the next nine IDs after dumping the first logits. One completed trial per length.
 
 | Prompt IDs | Prefill, seconds | Decode, IDs/s | Retrieved |
 | ---: | ---: | ---: | --- |
 | 65,536 | 54.51 | 16.90 | 583172 |
 | 131,072 | 188.41 | 9.41 | 583172 |
+| 262,134 | 651.61 | 4.94 | 179157 (wrong) |
 
-The first 262,134-token prompt, reserving ten generation positions, reached the combined run's deadline before producing an answer. No thermal warning or additional swapouts during that run.
+**The 256K lookup failed.** After two timeouts, a dedicated 15-minute window allowed the same prompt to finish with ten positions reserved for generation. Q4 returned Tank 8451’s number at token offset 262,022. The requested Kestrel Reef number 583172 was at offset 26. Each appeared once. The completed run used 6.56 GiB of Metal allocations after prefill with no thermal warning or new swapouts. No BF16 or reference run at this length establishes whether the miss came from quantization, the native implementation or the checkpoint.
 
 A separate measurement holds the input at 1,024 tokens and changes reserved capacity. Metal allocation after prefill includes weights, the two-chunk rings, shared history, the temporary attention view and scratch. The BF16 checkpoint has 16,060,539,904 tensor bytes and its affine copy has 4,517,422,080. Process RSS misses much of the mapped data.
 
