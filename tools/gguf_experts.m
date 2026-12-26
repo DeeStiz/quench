@@ -1,11 +1,12 @@
-// Time Qwen4's routed experts in GGUF's Q3_K and Q2_K against the engine's own
-// 4-bit kernels, on synthetic weights of the real size, and check each against
-// the CPU (docs/experiments.md, "3-bit GGUF experts"). Not part of the engine.
+// Time Qwen4's routed experts in GGUF's Q3_K and Q2_K and in the proposed PRQ types
+// against the engine's own 4-bit and IQ2_XXS kernels, on synthetic weights of the
+// real size, and check each against the CPU (docs/experiments.md, "3-bit GGUF
+// experts" and "PRQ weights"). Not part of the engine.
 //
 //   gguf_experts LIBGGML_BASE    (GPU, exclusive window, from the repository root)
 //
-// ggml quantizes and decodes the weights of the check, so that the reading of
-// its formats is not judged by itself.
+// ggml decodes the weights of the check, so that the reading of its formats is not
+// judged by itself. It has no PRQ, which prq_row below decodes one weight at a time.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <dlfcn.h>
@@ -18,13 +19,20 @@ enum { PROMPT_ROWS = 2048, MOST_ROWS = 6, TRIALS = 61 };
 enum { REPEAT = 8 }; // steps in a sample, long enough for the GPU to reach its clock
 enum { WEIGHTS = EXPERTS * MID * HIDDEN }; // of one of the three matrices of a layer
 
-typedef enum { Q4, Q3K, Q2K, FORMATS } format;
-static const char *const names[FORMATS] = {"4-bit MLX", "Q3_K", "Q2_K"};
-static const size_t block_bytes[FORMATS] = {0, 110, 84};
+typedef enum { Q4, IQ2, Q3K, Q2K, PRQ1, PRQ2, PRQ2_G32, PRQ2_G16, PRQ3, PRQ3_G16, FORMATS } format;
+static const char *const names[FORMATS] = {"4-bit MLX", "IQ2_XXS", "Q3_K", "Q2_K", "PRQ1", "PRQ2",
+                                           "PRQ2_G32", "PRQ2_G16", "PRQ3", "PRQ3_G16"};
+static const size_t block_bytes[FORMATS] = {0, 66, 110, 84, 34, 66, 72, 80, 98, 112}; // 256 weights
+static const struct { int bits, group; } prq[FORMATS] = { // group: weights that share a scale
+    [PRQ1] = {1, 128},    [PRQ2] = {2, 128}, [PRQ2_G32] = {2, 32},
+    [PRQ2_G16] = {2, 16}, [PRQ3] = {3, 128}, [PRQ3_G16] = {3, 16}};
+#define TRIAL(NAME) {"glu_" NAME, "down_" NAME, "prompt_glu_" NAME}
 static const char *const kernels[FORMATS][3] = {
     {"moe_routed_glu", "moe_routed_down_combine", "affine_staged_q4_glu_dual32"},
-    {"glu_q3k", "down_q3k", "prompt_glu_q3k"},
-    {"glu_q2k", "down_q2k", "prompt_glu_q2k"}};
+    {"moe_routed_glu_iq2_xxs", "moe_routed_down_combine_iq2_xxs", "affine_staged_iq2_xxs_glu_dual32"},
+    TRIAL("q3k"), TRIAL("q2k"), TRIAL("prq1"), TRIAL("prq2"), TRIAL("prq2_g32"), TRIAL("prq2_g16"),
+    TRIAL("prq3"), TRIAL("prq3_g16")};
+static bool in_engine(format f) { return f <= IQ2; } // and takes the engine's arguments
 
 static id<MTLDevice> gpu;
 static id<MTLCommandQueue> queue;
@@ -103,13 +111,19 @@ static void make_bank(format f, int bank) {
     size_t size = block_bytes[f], blocks = WEIGHTS / 256;
     id<MTLBuffer> b = weights[f][bank][m][0] = buffer(blocks * size);
     random_bytes(b, seed);
-    const __fp16 factors[2] = {0.001f, 0.001f};
+    const __fp16 factors[2] = {0.001f, 0.001f}, small = 0.0005f;
     for (size_t i = 0; i < blocks; ++i) {
-      uint8_t *end = (uint8_t *)b.contents + (i + 1) * size;
-      if (f == Q3K)
+      uint8_t *start = (uint8_t *)b.contents + i * size, *end = start + size;
+      if (f == IQ2)
+        memcpy(start, &small, 2);
+      else if (f == Q3K)
         memcpy(end - 2, factors, 2);
-      else
+      else if (f == Q2K)
         memcpy(end - 4, factors, 4);
+      else // scales of either sign, below 0.032
+        for (uint8_t *half = start; half < end; half += size / 2)
+          for (int g = 0; g < 128 / prq[f].group; ++g)
+            half[g] &= 0x8f;
     }
   }
 }
@@ -119,11 +133,34 @@ typedef void (*decode_fn)(const void *, float *, int64_t);
 static quantize_fn quantize[FORMATS];
 static decode_fn decode[FORMATS];
 
+// `count` weights of a PRQ type, from the start of a block.
+static void prq_row(format f, const uint8_t *b, float *w, int count) {
+  static const float size[8] = {0, 0.5f, 1, 1.5f, 2, 3, 4, 6};
+  const int bits = prq[f].bits, scales = 128 / prq[f].group;
+  const int seed_bits = bits == 3 ? 12 : 16, per_seed = seed_bits / bits;
+  for (int i = 0; i < count; ++i) {
+    const uint8_t *block = b + i / 128 * (scales + 16 * bits), scale = block[i % 128 / prq[f].group];
+    const int at = i % 128 / per_seed * seed_bits, k = i % per_seed;
+    const uint8_t *s = block + scales + at / 8;
+    const uint32_t seed = ((uint32_t)(s[0] | s[1] << 8) >> at % 8) & ((1u << seed_bits) - 1);
+    const uint32_t x = k < 8 ? 1664525u * seed + 1013904223u : 1103515245u * seed + 12345u;
+    const uint32_t code = x >> (k % 8 * 4) & 15;
+    const int exponent = scale >> 3 & 15, fraction = scale & 7;
+    const float v = size[code & 7] * (exponent ? ldexpf((float)(8 + fraction), exponent - 10)
+                                              : ldexpf((float)fraction, -9));
+    w[i] = (code >> 3 ^ scale >> 7) & 1 ? -v : v;
+  }
+}
+
 // Weights k .. k + count of the output `row` of a matrix, count a multiple of 256.
 static void cpu_row(format f, int m, size_t row, int count, float *w) {
   size_t first = row * (size_t)count;
   if (f != Q4) {
-    decode[f]((const char *)weights[f][0][m][0].contents + first / 256 * block_bytes[f], w, count);
+    const uint8_t *blocks = (const uint8_t *)weights[f][0][m][0].contents + first / 256 * block_bytes[f];
+    if (prq[f].bits)
+      prq_row(f, blocks, w, count);
+    else
+      decode[f](blocks, w, count);
     return;
   }
   const uint8_t *codes = weights[f][0][m][0].contents;
@@ -134,9 +171,9 @@ static void cpu_row(format f, int m, size_t row, int count, float *w) {
   }
 }
 
-// Replace the experts that the check uses by quantized noise.
+// Replace the experts that the check uses by quantized noise, if ggml can make it.
 static void fill_expert(format f, uint32_t expert) {
-  if (f == Q4)
+  if (!quantize[f])
     return;
   enum { N = MID * HIDDEN };
   float *w = malloc(N * sizeof *w);
@@ -170,7 +207,7 @@ static void dispatch(id<MTLComputeCommandEncoder> e, id<MTLComputePipelineState>
 static void step_layer(id<MTLComputeCommandEncoder> e, format f, int layer, uint32_t rows) {
   id<MTLBuffer> __strong(*w)[3] = weights[f][layer % BANKS];
   size_t route = (size_t)(layer % LAYERS) * MOST_ROWS * TOP * 4;
-  if (f == Q4) {
+  if (in_engine(f)) {
     id<MTLBuffer> __unsafe_unretained glu[] = {x, w[0][0], w[0][1], w[0][2], w[1][0], w[1][1], w[1][2], ids, mid};
     dispatch(e, pipes[f][0], glu, (size_t[9]){[7] = route}, 9, NULL, MTLSizeMake(MID / 4, TOP, rows), 128);
     id<MTLBuffer> __unsafe_unretained down[] = {mid, w[2][0], w[2][1], w[2][2], ids, probs, shared, out};
@@ -327,10 +364,11 @@ static void load_ggml(const char *path) {
     die(dlerror());
   quantize[Q3K] = (quantize_fn)dlsym(lib, "quantize_row_q3_K_ref");
   quantize[Q2K] = (quantize_fn)dlsym(lib, "quantize_row_q2_K_ref");
+  decode[IQ2] = (decode_fn)dlsym(lib, "dequantize_row_iq2_xxs");
   decode[Q3K] = (decode_fn)dlsym(lib, "dequantize_row_q3_K");
   decode[Q2K] = (decode_fn)dlsym(lib, "dequantize_row_q2_K");
-  if (!quantize[Q3K] || !quantize[Q2K] || !decode[Q3K] || !decode[Q2K])
-    die("this ggml has no Q3_K and Q2_K functions");
+  if (!quantize[Q3K] || !quantize[Q2K] || !decode[IQ2] || !decode[Q3K] || !decode[Q2K])
+    die("this ggml has no Q3_K, Q2_K and IQ2_XXS functions");
 }
 
 int main(int argc, char **argv) {
@@ -345,7 +383,7 @@ int main(int argc, char **argv) {
     queue = [gpu newCommandQueue];
     for (int f = 0; f < FORMATS; ++f) {
       NSError *error = nil;
-      NSURL *url = [NSURL fileURLWithPath:f == Q4 ? @"build/stages.metallib" : @"build/gguf_experts.metallib"];
+      NSURL *url = [NSURL fileURLWithPath:in_engine((format)f) ? @"build/stages.metallib" : @"build/gguf_experts.metallib"];
       id<MTLLibrary> lib = [gpu newLibraryWithURL:url error:&error];
       for (int k = 0; k < 3; ++k) {
         id<MTLFunction> fn = [lib newFunctionWithName:@(kernels[f][k])];

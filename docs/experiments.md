@@ -2,6 +2,34 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## December 26, 2026: PRQ weights
+
+**Practical on Metal, but not a way to decode faster.** NVIDIA has [proposed six PRQ types for llama.cpp](https://github.com/ggml-org/llama.cpp/pull/34992) ([paper](https://arxiv.org/abs/2612.11878)), for a Nemotron model that isn't out yet. A block of 128 weights holds 8-bit scales and the seeds of a random number generator. One step of it turns a seed into 4 to 16 weights of 4 bits, which are then scaled. The proposal has code for the CPU, and Metal falls back to that. The question was whether the GPU can make the weights while it multiplies.
+
+`tools/gguf_experts.metal` now reads all six types next to [Q3_K and Q2_K](#december-25-2026-3-bit-gguf-experts), written from the published formulas. `tools/gguf_experts.m` runs them on random seeds at the size of Qwen4's experts: gate, up and down products for eight experts a token over 40 layers, and the gate and up products of a prompt on the matrix units. On the 48 GiB M5 Max (macOS 27.3), medians of 61 samples in alternating order, all from one process:
+
+| Type | Bits a weight | Decode, 1 row | 4 rows | 6 rows | Prompt layer, 512 tokens | 2,048 tokens |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4-bit MLX | 4.5 | 1.17 ms | 4.38 | 6.16 | 0.97 | 1.73 |
+| IQ2_XXS | 2.06 | 1.06 ms | 4.77 | 7.21 | 0.98 | 1.87 |
+| Q2_K | 2.63 | 0.92 ms | 3.93 | 5.88 | 0.86 | 1.90 |
+| Q3_K | 3.44 | 1.14 ms | 4.80 | 7.30 | 1.07 | 2.03 |
+| PRQ1 | 1.06 | 0.99 ms | 4.46 | 6.69 | 0.98 | 2.00 |
+| PRQ2 | 2.06 | 1.08 ms | 4.86 | 7.25 | 1.03 | 2.04 |
+| PRQ2_G32 | 2.25 | 1.06 ms | 4.66 | 6.95 | 0.95 | 1.98 |
+| PRQ2_G16 | 2.5 | 1.14 ms | 5.15 | 7.74 | 0.96 | 1.95 |
+| PRQ3 | 3.06 | 1.20 ms | 5.36 | 7.98 | 1.08 | 2.03 |
+| PRQ3_G16 | 3.5 | 1.23 ms | 5.43 | 8.12 | 1.11 | 1.93 |
+
+- **One row takes about as long as with 4-bit weights,** from 16% less for PRQ1 to 4% more for PRQ3_G16. PRQ2 reads less than half the bytes of the 4-bit format, but making the weights takes up nearly all that saves. It is level with IQ2_XXS, which has the same size.
+- **Several rows take longer.** With four and six rows PRQ1 took 2 and 9% longer than 4-bit weights, and the others 6 to 32%. The Mac was warm by then (thermal state "fair"), which slows the packed types more than the 4-bit one: IQ2_XXS took 8% less time than 4-bit at four rows in the cooler first process and 9% more in this one. So compare the types within a column, and don't take these as cool speeds.
+- **A table of 256 nibble pairs beats arithmetic.** Working out the 4-bit values with integer operations took 2 to 18% longer at one row. At four and six rows PRQ2 then took 16 to 24% longer than IQ2_XXS, and with the table 1 to 2%. Processes before and after the one with the table agreed. The arithmetic is gone from the tool.
+- **The products are right.** All three products of each type differed from FP64 ones by at most 0.8% of the largest value, as for the older types (0.9%). A second decoder in Python gave the same weights as the one in the tool.
+
+The reason to support PRQ would be memory, as with the other 2 and 3-bit types. What that needs is under [Next](current-status.md#memory-and-hardware).
+
+Not measured: any real file, how good replies are at these sizes, the shapes of a Nemotron model, the down product of a prompt, cool speeds of the table version past one row, and M1 to M4. The proposal's text doesn't say how two 12-bit seeds of PRQ3 share three bytes. Lowest bits first is an assumption, which doesn't affect the speed.
+
 ## December 26, 2026: NemoChonk drafts past 2,048 positions
 
 Past 2,048 positions NemoChonk attends only to the keys its indexer picks. `make nemochonk-drafts-test` has the model write a file again, so that nearly every draft is right, from a 3,200-ID prompt and from a 2,000-ID one whose reply crosses that boundary. On the 48 GiB M5 Max (macOS 27.3) all 240 greedy IDs and the final BF16 logits equalled those without drafts, in every row.
