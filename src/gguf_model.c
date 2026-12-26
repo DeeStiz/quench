@@ -14,7 +14,7 @@
 #include <unistd.h>
 
 static const qd_gguf_family *const k_families[] = {&qd_gguf_qwen3, &qd_gguf_qwen35, &qd_gguf_qwen4,
-                                                   &qd_gguf_muse_glimmer};
+                                                   &qd_gguf_muse_glimmer, &qd_gguf_nemochonk};
 
 static int fail(char *error, size_t size, const char *format, ...) {
   if (size) {
@@ -437,7 +437,10 @@ static int add(lister *l, const char *prefix, const char *layer, const qd_gguf_n
   if (n->change & QD_GGUF_IN_CONFIG)
     return 0;
 
-  uint8_t dtype = dtype_of(t->type);
+  int keep_f32 = (n->change & QD_GGUF_F32) != 0;
+  if (keep_f32 && t->type != QG_TYPE_F32)
+    return fail(l->error, l->size, "%s: expected F32", name);
+  uint8_t dtype = keep_f32 ? QD_TYPE_F32 : dtype_of(t->type);
   uint64_t bytes = dtype == QD_TYPE_BF16 ? 2 * rows * row_values : rows * row_bytes / (half ? 2 : 1);
   snprintf(name, sizeof name, "%s%s%s", to_prefix, to_layer, n->to);
   qd_gguf_listing *out = l->out;
@@ -445,7 +448,11 @@ static int add(lister *l, const char *prefix, const char *layer, const qd_gguf_n
 
   const int affine = n->group && (n->change & QD_GGUF_AFFINE || dtype >= QD_TYPE_GGML) &&
                      rank == 2 && row_values % n->group == 0 && qd_ggml_unpacks(t->type);
-  const uint8_t change = (uint8_t)(n->change & 127); // the rest is no change of the values
+  uint32_t change = n->change & ~(uint32_t)(QD_GGUF_ONE_ROW | QD_GGUF_LAST_AXIS |
+                                             QD_GGUF_AFFINE | QD_GGUF_IN_PLACE);
+  // In a full attention block the key and value have one 256-wide head.
+  if ((change & QD_GGUF_GDP_ROWS) && rows == 256)
+    change &= ~(uint32_t)QD_GGUF_GDP_ROWS;
   const uint32_t made_before = affine ? 3 : 1;
   qd_tensor *last = out->count >= made_before ? &out->tensors[out->count - made_before] : NULL;
   if (last && affine && !strcmp(last->name, name)) {
@@ -479,11 +486,22 @@ static int add(lister *l, const char *prefix, const char *layer, const qd_gguf_n
                                 qd_ggml_unpacks(t->type),
                     .columns = t->dims > 2 ? t->shape[t->dims - 2] : rank > 1 ? row_values : 0};
   qd_stored how = {{offset, 0}, {stored, 0}, t->type, l->groups, l->heads, change, 0, 0};
+  if (change & QD_GGUF_MIX) {
+    if (rank != 2 || rows != 3 || row_values != 3)
+      return fail(l->error, l->size, "%s: expected a 3 x 3 retention matrix", name);
+    made.rank = 1, made.columns = 0, made.bytes = rows * sizeof(float);
+  }
+  if (change & QD_GGUF_GDP_ROWS) {
+    how.groups = 24, how.heads = 72; // three updates of each of 24 heads
+    how.change = QD_GGUF_HEAD_ROWS;
+  }
   if (affine) {
     how.group = n->group, how.bits = n->bits ? n->bits : 8;
     return append_affine(l, name, made, &how);
   }
-  return append(l, name, made, change || t->type == QG_TYPE_F32 ? &how : NULL);
+  // Plain F32 vectors such as router biases already match their Metal layout.
+  int transform = change != QD_GGUF_F32 && (change || t->type == QG_TYPE_F32);
+  return append(l, name, made, transform ? &how : NULL);
 }
 
 static int list_names(lister *l, const qd_gguf_family *f, uint32_t layers, uint32_t drafts) {
@@ -526,6 +544,7 @@ int qd_gguf_list(const char *directory, qd_gguf_listing *out, char *error, size_
   if (!part_of(file, &parts))
     parts = 1;
   const qd_gguf_family *f = family_of(first);
+  out->consolidated = f == &qd_gguf_nemochonk;
   qg_file **opened = calloc(parts, sizeof *opened);
   lister l = {.out = out, .error = error, .size = size,
               .groups = (uint16_t)count_of(first, "ssm.group_count"),

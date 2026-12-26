@@ -393,10 +393,15 @@ static void test_selection(void) {
       assert((qd_affine_select(f, 1024, 512, m, QD_PROJECT_EXACT, &op) == 0) == (m <= 8));
       if (m <= 8)
         assert(op.width == (m == 1 ? 128 : 64) && op.params[2] == f.bits);
-      int tiled = m <= 16 && f.bits < QD_TYPE_GGML;
+      int tiled = m <= 16;
       assert((qd_affine_select(f, 1024, 512, m, QD_PROJECT_TILE16, &op) == 0) == tiled);
-      if (tiled)
-        assert(op.kernel == names[QD_AFFINE_TILE] && op.params[4] == m);
+      if (tiled) {
+        assert(op.params[4] == m && op.groups[0] == 16 && op.groups[1] == 1);
+        if (f.bits >= QD_TYPE_GGML)
+          assert(!strcmp(op.kernel, "affine_short_rows_iq3_s") && op.width == 32);
+        else
+          assert(op.kernel == names[QD_AFFINE_TILE] && op.width == 256);
+      }
     }
     qd_op op = {0};
     assert(qd_affine_select(f, 1024, 512, 4, (qd_affine_request)99, &op) < 0);

@@ -2,6 +2,48 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## December 25, 2026 · Short verification blocks
+
+[Individual trials](../benchmarks/verification-2026-12-25.csv) on the 48 GiB M5 Max,
+macOS 27.3, against the selector in `8adf755`. Two rounds, fresh processes
+in reverse order on the second pass, greedy BF16 KV, no prompt reuse.
+Medians in IDs/s after the first ID. All IDs matched within each comparison,
+including both independent engines. These short trials screen for regressions.
+
+| Model and prompt | Baseline | Candidate | Independent engine |
+| --- | ---: | ---: | ---: |
+| Glimmer IQ3_S, 512 IDs, plain | 36.08 | 35.70 | llama.cpp 1.2.0 35.56 |
+| Glimmer IQ3_S, 512 IDs, DFlash2 with dynamic shuffle | 93.74 | 31.09 | |
+| Same with fixed shuffle | 97.00 | 95.66 | |
+| LFM3 2B 4-bit, 36 IDs, DFlash2 | 403.41 | 401.60 | |
+| Qwen3.8 27B 4-bit, 37 IDs, DFlash2 | 91.24 | 95.78 | plain mlx-lm 31.51 |
+
+Glimmer used the first 512 rename IDs from [projection replay](#december-25-2026-short-projection-replay)
+and GGUF revision `910b6e20c9764098ef08b708df2e2be98a3c8394`. The
+plain comparison used 64 output IDs and BF16 KV on both engines. The
+llama.cpp prompt timer differs from time to first ID. All drafted runs
+used 96 output IDs. LFM3 and Qwen3.8 used the code prompts in their
+state tests. The Qwen3.8 run stayed at thermal state 1, so all six readings
+are excluded from speed claims. mlx-lm used the same setup as projection
+replay and no draft. Host pressure stayed normal with zero new swapouts.
+
+**Keep the packed 64-row default.** Both 16-row implementations reproduced
+the staged outputs in all 448 comparisons (16 GGUF types, four shapes,
+seven widths) and both Glimmer IQ2_S query fixtures. Replacing dynamic
+fragment indexing with fixed exchanges removed most of the slowdown.
+In the second window the 16-row tile still took 532 and 541 µs of GPU time
+at 8 and 16 rows, against 425 and 426 µs for the staged tile (31 paired
+replays per width). The fixed tile remains available through explicit
+`tile16` replay. Shipping graphs and prewarming keep their previous choices.
+
+**Keep [measured widths](benchmarks.md#measure-greedy-verification-widths)
+opt-in.** At position 600 the LFM3 proposal cost 2.66 ms, one plain step
+3.86 ms and 16 rows 8.05 ms. At 2,048 the corresponding Qwen3.8 costs were
+7.08, 30.39 and 72.58 ms for its maximum of eight rows. On the code prompt
+LFM3 accepted 64 of 137 proposals against 64 of 131 originally. Qwen3.8
+accepted 79 of 112 in both. Both passed state tests with the profile loaded.
+There is no evidence here for changing the default policy.
+
 ## December 25, 2026 · EXL3 on the shared decoder
 
 [Qwen3 0.6B](https://huggingface.co/turboderp/Qwen3-0.6B-exl3/tree/c24eb896c739f9dea5801dea865866d940d139e6)
@@ -148,6 +190,31 @@ Every output was the same. With a top-k, token picking takes 4 to 12 times as lo
 **ftlc can't rebuild itself on arm64.** Built from its source with GCC it compiles itself once, and that result then rejects the same source with 8 errors. Starting from GCC at `-O0` and at `-O1` gave the same bytes, so the fault is in ftlc. The compiler tested here is that result. For the unpacking and tokenizer program it made the same file as the one built with GCC.
 
 Worth another look when it has Objective-C or links foreign objects, and has `arm_neon.h`. Not tested: its stable x86-64 version, macOS, and its profile-guided mode.
+
+## December 25, 2026: NemoChonk Nano GGUF and llama.cpp
+
+[Quench at 25cf6da](https://github.com/DeeStiz/quench/commit/25cf6dae8226ff95c664ae51bc8bbc741e0d6ec6) and llama.cpp b13718 (`5595b906d`) ran the [same GSQ-RCO IQ2_S](nemochonk.md#gguf-files) on a 48 GiB M5 Max, macOS 27.3 (26C62), on AC power. File SHA-256 `b069ce9b8cccaf8d7fd03c632e9558d175b5d6b530da5990813cab950755816d`. Quench used the embedded Tekken vocabulary and packed Metal projections and experts. No conversion step.
+
+| Input | Eligible pairs | Quench prompt | llama.cpp prompt | Quench decode | llama.cpp decode |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Fish arithmetic, 83 IDs | 1 | 142 ms | 164 ms | 92.13 IDs/s | 76.04 IDs/s |
+| Inventory lookup, 540 IDs | 2 | 311 ms | 486 ms | 91.97 IDs/s | 75.63 IDs/s |
+
+Medians within each input from the [eight trials](../benchmarks/nemochonk-gguf-2026-12-25.csv). Exclude both sides of the first arithmetic pair because the Mac swapped out pages during the Quench process. Every other run had zero swapouts. Thermal readings were nominal and memory pressure was normal at the boundaries. File cache state was uncontrolled. Setup includes prewarming and ends at engine readiness or server health. Quench reported 30.25–30.33 GiB of Metal allocations. Peak process footprint excludes reclaimable file pages and cannot be used to compare total GPU memory.
+
+Each engine started fresh for each request, Quench first for both inputs in round one and llama.cpp first in round two. Both tokenizers reproduced the original Tekken prompt IDs. Both engines took those IDs directly in one chunk with BF16 KV, greedy decoding, no drafts or prefix reuse. Use the CSV's space-separated `prompt_ids` as JSON arrays. The hashes use SHA-256 over Python's default `json.dumps` of each integer list.
+
+```sh
+build/quench-generate "$dir" --ids-stdin --tokens 256 --chunk 1024 --no-autotune \
+  --mtp 0 --kv-cache bf16 --prefill bf16 --metallib build/stages.metallib
+llama-server --model "$dir/$model.gguf" --offline --no-ui --parallel 1 --ctx-size 2048 \
+  --batch-size 1024 --ubatch-size 1024 --n-gpu-layers 99 --cache-type-k bf16 \
+  --cache-type-v bf16 --cache-ram 0 --ctx-checkpoints 0
+```
+
+Run separately in an [exclusive window](benchmarks.md). Use the model and directory from [the download](nemochonk.md#gguf-files). Send the array as `prompt` to loopback `/completion` with `n_predict=256`, `temperature=0`, `seed=42`, `ignore_eos=false`, `cache_prompt=false`, `return_tokens=true` and `stream=false`. Quench allocates input length plus 255 positions. Prompt timing is Quench's `first_id_s` or llama.cpp's `prompt_ms`. Decode counts 255 IDs after the first, divided by `decode_wall_s` or `predicted_ms` in seconds. All runs reached 256 IDs without EOS.
+
+Each engine repeated both of its own outputs exactly. The engines agreed for the first 32 and 92 output IDs respectively, then diverged. The difference in decode rate applies to these continuations. Quench returned 48 fish initially and 42 remaining both times. At the cutoff llama.cpp was still reasoning on that task, as were both engines on lookup (`pending` in the CSV). This test does not establish answer quality or token parity across engines. An additional Quench streaming pass with eight-token copy matching accepted 6 of 21 proposals on arithmetic and 2 of 7 on lookup. All 512 output IDs matched plain Quench.
 
 ## December 25, 2026: the published IQ3_S files of Qwen3.8 27B and Muse Glimmer
 

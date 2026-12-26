@@ -73,6 +73,7 @@ Start with [reproduction and exclusions](archive/engine-audit.md#reproducing-the
 | [Coding requests](../benchmarks/coding-2026-12-22.csv) | Compare within one model and task. Times and speeds come from the server log, `answer_s` and `total_s` from the client. | Leave out `profiled=1`. A `finish` of `length` gave no answer. |
 | [Splash on the coding requests](../benchmarks/coding-splash-2026-12-22.csv) | Compare `setup` values within one task. | The engines wrote different text. Speeds here are timed by the client, and in the coding requests by the server. |
 | [Qwen4 from GGUF](../benchmarks/qwen4-gguf-2026-12-25.csv) | See how the published Q3_K file compares with the oQ4 model and llama.cpp on six prompts. | One sample each in a fixed order, without thermal and swap records. Not evidence for a small difference. |
+| [NemoChonk Nano and llama.cpp](../benchmarks/nemochonk-gguf-2026-12-25.csv) | Use pairs with `pair_eligible=1` and compare within each prompt. Includes all input and output IDs. | [Timings and checks](experiments.md#december-25-2026-nemochonk-nano-gguf-and-llamacpp). The engines diverge. Pending means no final answer yet at 256 IDs. |
 | [Qwen3.8 27B and Muse Glimmer from GGUF](../benchmarks/gguf-iq3-2026-12-25.csv) | Compare the IQ3_S file with the 4-bit model within one prompt and draft setting. Complete output IDs, thermal state and swap are included. | One sample each, and two for Qwen3.8 on `code`. Drafted speed also depends on the text, which differs between the files. |
 | [Fast math functions in the shaders](../benchmarks/shader-math-2026-12-25.csv) | Compare `strict` and `fast` GPU decode time within one model without drafts. Complete output IDs, order and thermal state are included. | The two libraries write different text on every model but Nemotron-H, so the drafted Qwen4 rows compare drafts and copies, not kernels. |
 | [IQ codebooks](../benchmarks/iq-codebooks-2026-12-25.csv) | Compare `codebooks` within one window, model and draft setting. | Two or three samples each. In window 1 the second round of a process is the one used. llama.cpp reports its own times and no IDs. |
@@ -283,7 +284,7 @@ build/kernel-replay replay "$MODEL" build/stages.metallib build/activation.bin 1
 The layer index starts at zero. Projections are `q`, `k`, `v`, `o` and `down`.
 The last two replay arguments are optional, a run count from 1 to 101
 (default 15) and a route. `default` requires the recorded BF16 output bit
-for bit. `rows` (up to eight rows), `tile16` (up to sixteen MLX rows)
+for bit. `rows` (up to eight rows), `tile16` (up to sixteen rows)
 and `tile64` compare an alternate to the default in alternating order.
 The JSON gives median synchronized wall and GPU microseconds after one
 warm-up, changed values, maximum absolute error and relative RMS error.
@@ -295,6 +296,30 @@ activations and reference outputs, which can reveal prompt information.
 It pins local model metadata, the projection weights and input digest.
 Replay requires the original model files and reports both builds.
 See [the selector](../src/affine_format.h) for the supported dispatches.
+
+### Measure greedy verification widths
+
+For LFM3 or Qwen3.8 27B with DFlash2, measure one context position on the
+same Mac, model, assistant and Metal build you plan to use. Build the
+corresponding benchmark first. Run only the matching command, in an
+[exclusive window](../AGENTS.md#quench-working-guide), with
+`QUENCH_DRAFT_COSTS` unset and a fresh output path outside the model folders.
+
+```sh
+build/lfm3_step_bench "$MODEL" "$DRAFT" build/stages.metallib 600 --save-costs build/lfm.json
+build/qwen35_draft_bench "$MODEL" "$DRAFT" build/stages.metallib 2048 --save-costs build/qwen.json
+```
+
+Set `QUENCH_DRAFT_COSTS` to that file for an opt-in run. To lower the
+maximum width, append the cap after the file and use the same
+`--dflash-max-rows` for inference. A mismatched profile fails at open.
+Each greedy proposal uses its confidence estimates to maximize expected
+committed IDs per millisecond, including proposal time even if the target
+takes just one step. Sampling and copied proposals keep their existing
+width rules. Without the variable, there is no calibration or file access.
+Compare complete replies and times at the intended context lengths before
+using a profile. The file records one position and changing width can
+change rounding.
 
 ## How to claim a result
 

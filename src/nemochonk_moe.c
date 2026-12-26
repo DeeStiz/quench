@@ -1,5 +1,7 @@
 // NemoChonk latent MoE emit helpers; see nemochonk_moe.h.
 #include "nemochonk_moe.h"
+#include "affine_format.h"
+#include "checkpoint.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -17,11 +19,14 @@ static const qd_signature ncm_signatures[] = {
     {"ncm_expert_down", 6, BIT(5), 0},
     {"ncm_expert_up_mxfp4", 5, BIT(4), 0},
     {"ncm_expert_down_mxfp4", 5, BIT(4), 0},
+    {"ncm_expert_up_ggml", 4, BIT(3), 0},
+    {"ncm_expert_down_ggml", 4, BIT(3), 0},
     {"ncm_combine_norm", 5, BIT(4), 0},
     {"ncm_plan", 3, BIT(1) | BIT(2), 0},
     {"ncm_pack", 3, BIT(2), 0},
     {"ncm_expert_mm", 6, BIT(5), 0},
     {"ncm_expert_mm_mxfp4", 5, BIT(4), 0},
+    {"ncm_expert_mm_ggml", 4, BIT(3), 0},
     {"ncm_act", 1, BIT(0), 0},
     {"ncm_add", 3, BIT(2), 0},
 };
@@ -34,6 +39,7 @@ static const char *const ncm_kernels[] = {
     "affine_staged_q4", "affine_staged_q8",
     "ncm_router_logits_bf16", "ncm_expert_up_mxfp4",
     "ncm_expert_down_mxfp4",  "ncm_expert_mm_mxfp4",
+    "ncm_expert_up_ggml", "ncm_expert_down_ggml", "ncm_expert_mm_ggml",
 };
 
 int ncm_ops_register(void) {
@@ -174,15 +180,19 @@ static int fail(qd_graph *g, const char *why) {
   return -1;
 }
 
-static int matrix_ok(qd_matrix m) {
+static int affine_ok(qd_matrix m) {
   return (m.bits == 4u || m.bits == 8u) && m.group == 64u;
+}
+
+static int matrix_ok(qd_matrix m) {
+  return affine_ok(m) || qd_affine_packed(m.bits).bits;
 }
 
 // y[rows, N] = x[rows, K] . W^T, BF16 in and out. Above eight rows the staged
 // kernel reads and writes rows up to the next multiple of 16.
 static void linear(qd_graph *g, uint32_t x, qd_matrix w, uint32_t y,
                    uint32_t K, uint32_t N, uint32_t rows, uint32_t mode) {
-  if (mode == NCM_DECODE) {
+  if (mode == NCM_DECODE || w.bits >= QD_TYPE_GGML) {
     qd_matrix_range(g, x, w, y, K, N, rows, 0, N, 0);
     return;
   }
@@ -214,11 +224,16 @@ int ncm_emit_halves(qd_graph *g, const ncm_dims *d, const ncm_weights *w,
     return fail(g, "MoE: unknown mode");
   if (mode == NCM_DECODE && rows > NCM_DECODE_ROWS)
     return fail(g, "MoE: decode takes at most 8 rows");
-  if ((w->gate.bits && !matrix_ok(w->gate)) || !matrix_ok(w->down) || !matrix_ok(w->up) ||
+  if ((w->gate.bits && !affine_ok(w->gate)) || !matrix_ok(w->down) || !matrix_ok(w->up) ||
       !matrix_ok(w->shared_w1) || !matrix_ok(w->shared_w2))
-    return fail(g, "MoE: matrices must be 4- or 8-bit with groups of 64");
+    return fail(g, "MoE: expected 4- or 8-bit groups of 64 or packed projections");
   uint32_t D = d->dim, L = d->latent, H = d->hidden, SH = d->shared_hidden;
   uint32_t E = d->experts, K = d->topk, slots = rows * K;
+  int ggml = w->up_ggml || w->down_ggml;
+  if (ggml && (w->table || !qd_affine_packed(QD_TYPE_GGML + w->up_ggml).bits ||
+               !qd_affine_packed(QD_TYPE_GGML + w->down_ggml).bits ||
+               H % 256u || (uint64_t)E * H * L > UINT32_MAX))
+    return fail(g, "MoE: invalid packed GGUF expert formats or dimensions");
   uint32_t eps = qd_f32_bits(d->eps), clamp = qd_f32_bits(d->clamp);
   if (halves & NCM_ROUTE)
     EMIT(g, "ncm_read_norm", B(streams_in, w->sc_read, w->sc_norm, s->sc),
@@ -244,7 +259,12 @@ int ncm_emit_halves(qd_graph *g, const ncm_dims *d, const ncm_weights *w,
     return g->failed ? -1 : 0;
   int mxfp4 = !w->table;
   if (mode == NCM_DECODE) {
-    if (mxfp4) {
+    if (ggml) {
+      EMIT(g, "ncm_expert_up_ggml", B(s->lat, s->ids, w->up_codes, s->mid),
+           B(K, clamp, L, H, w->up_ggml), H / 16u, slots, 1, 128);
+      EMIT(g, "ncm_expert_down_ggml", B(s->mid, s->ids, w->down_codes, s->y),
+           B(L, H, w->down_ggml), L / 4u, slots, 1, 128);
+    } else if (mxfp4) {
       EMIT(g, "ncm_expert_up_mxfp4", B(s->lat, s->ids, w->up_codes, w->up_scales, s->mid),
            B(K, clamp, L, H), H / 16u, slots, 1, 128);
       EMIT(g, "ncm_expert_down_mxfp4", B(s->mid, s->ids, w->down_codes, w->down_scales, s->y),
@@ -260,7 +280,12 @@ int ncm_emit_halves(qd_graph *g, const ncm_dims *d, const ncm_weights *w,
   } else {
     uint32_t bound = ncm_grouped_runs(d, rows);
     EMIT(g, "ncm_pack", B(s->lat, s->pos, s->packed), B(L, K), slots, 1, 1, 256);
-    if (mxfp4) {
+    if (ggml) {
+      EMIT(g, "ncm_expert_mm_ggml", B(s->packed, s->runs, w->up_codes, s->mid),
+           B(L, H, 0, clamp, w->up_ggml), H / 64u, bound, 1, 128);
+      EMIT(g, "ncm_expert_mm_ggml", B(s->mid, s->runs, w->down_codes, s->y),
+           B(H, L, 1, clamp, w->down_ggml), L / 64u, bound, 1, 128);
+    } else if (mxfp4) {
       EMIT(g, "ncm_expert_mm_mxfp4", B(s->packed, s->runs, w->up_codes, w->up_scales, s->mid),
            B(L, H, 0, clamp), H / 64u, bound, 1, 128);
       EMIT(g, "ncm_expert_mm_mxfp4", B(s->mid, s->runs, w->down_codes, w->down_scales, s->y),

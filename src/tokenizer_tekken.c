@@ -1,8 +1,8 @@
 // Mistral tekken tokenizer (tekken.json): tiktoken byte-pair ranks with the
 // special tokens at IDs 0..num_special-1 and every rank shifted past them, as
 // mistral-common's Tekkenizer encodes. Special-token text in content is
-// ordinary text: only the chat renderer emits control IDs. The tokenizer.json
-// of an MLX export of the same model loads into the same tables.
+// ordinary text: only the chat renderer emits control IDs. MLX tokenizer.json
+// and GGUF exports of the same model load into the same tables.
 #include "tokenizer_internal.h"
 
 #include <jansson.h>
@@ -238,7 +238,6 @@ int qt_load_tekken_hf(qt_tokenizer *t, const char *path, char *error, size_t siz
       json_string_value(json_object_get(json_object_get(split, "pattern"), "Regex"));
   const char *behavior = json_string_value(json_object_get(split, "behavior"));
   const char *kind = json_string_value(json_object_get(bytelevel, "type"));
-  size_t total = json_object_size(vocab), ns = json_array_size(added);
   const json_t *normalizer = json_object_get(root, "normalizer");
   int st = 0;
   if (!json_is_object(vocab) || !json_is_true(json_object_get(model, "ignore_merges")) ||
@@ -251,17 +250,26 @@ int qt_load_tekken_hf(qt_tokenizer *t, const char *path, char *error, size_t siz
                  "%s: not a tokenizer.json made from a v13/v15 tekken.json (its pattern, "
                  "ByteLevel text and ignore_merges)",
                  path);
-  else if (!ns || ns > 65536 || total <= ns || total > (1 << 22))
-    st = qt_fail(error, size, "%s: inconsistent vocabulary sizes", path);
+  else
+    st = qt_load_tekken_vocab(t, path, vocab, added, error, size);
+  json_decref(root);
+  return st;
+}
+
+int qt_load_tekken_vocab(qt_tokenizer *t, const char *path, const json_t *vocab,
+                         const json_t *added, char *error, size_t size) {
+  size_t total = json_object_size(vocab), ns = json_array_size(added);
+  if (!ns || ns > 65536 || total <= ns || total > QT_MAX_VOCAB)
+    return qt_fail(error, size, "%s: inconsistent vocabulary sizes", path);
   size_t pool = 0;
   const char *key;
   json_t *v;
-  if (!st)
-    json_object_foreach((json_t *)vocab, key, v)
-      pool += strlen(key);
-  uint8_t *bytes = st ? NULL : malloc(pool + 1);
-  span *spans = st ? NULL : calloc(total, sizeof *spans);
-  if (!st && (!bytes || !spans))
+  json_object_foreach((json_t *)vocab, key, v)
+    pool += strlen(key);
+  uint8_t *bytes = malloc(pool + 1);
+  span *spans = calloc(total, sizeof *spans);
+  int st = 0;
+  if (!bytes || !spans)
     st = qt_fail(error, size, "out of memory");
   int settings = 0;
   for (size_t i = 0; i < ns && !st; ++i) {
@@ -288,8 +296,9 @@ int qt_load_tekken_hf(qt_tokenizer *t, const char *path, char *error, size_t siz
       json_int_t id = json_is_integer(v) ? json_integer_value(v) : -1;
       if (id >= 0 && id < (json_int_t)ns)
         continue; // named by added_tokens
-      long n = id < 0 || id >= (json_int_t)total || spans[id].s ? -1
-                                                                           : byte_level(byte_of, key, bytes + used);
+      long n = id < 0 || id >= (json_int_t)total || spans[id].s
+                   ? -1
+                   : byte_level(byte_of, key, bytes + used);
       if (n <= 0) {
         st = qt_fail(error, size, "%s: vocab entry %lld is repeated or unreadable", path,
                      (long long)id);
@@ -310,7 +319,6 @@ int qt_load_tekken_hf(qt_tokenizer *t, const char *path, char *error, size_t siz
   }
   free(spans);
   free(bytes);
-  json_decref(root);
   return st;
 }
 

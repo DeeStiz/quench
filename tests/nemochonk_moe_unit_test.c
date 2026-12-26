@@ -6,6 +6,7 @@
 //
 // Usage: build/nemochonk_moe_unit_test src/nemochonk_moe.metal
 #include "../src/nemochonk_moe.h"
+#include "../src/checkpoint.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -139,7 +140,7 @@ static void signatures(const char *path) {
   CHECK(n < sizeof src - 1);
   uint32_t count = 0;
   const qd_signature *sig = ncm_ops_signatures(&count);
-  CHECK(count == 15);
+  CHECK(count == 18);
   unsigned kernels = 0;
   for (const char *p = src; (p = strstr(p, "kernel void ")); p += 12)
     ++kernels;
@@ -359,6 +360,55 @@ static void mxfp4(void) {
   }
 }
 
+// The IQ2_S build mixes formats even within one block. The expert kernels
+// read one buffer per projection and must carry the correct GGUF type.
+static void gguf(void) {
+  ncm_weights w = weights;
+  w.gate = (qd_matrix){10, 0, 0, 0, 0};
+  w.down = (qd_matrix){14, 14, 14, QD_TYPE_GGML + 8, 64};
+  w.up = (qd_matrix){17, 17, 17, QD_TYPE_GGML + 8, 64};
+  w.shared_w1 = (qd_matrix){20, 20, 20, QD_TYPE_GGML + 21, 64};
+  w.shared_w2 = (qd_matrix){23, 23, 23, QD_TYPE_GGML + 23, 64};
+  w.table = w.codes = w.scales = 0;
+  w.up_codes = 60;
+  w.down_codes = 62;
+  w.up_ggml = 29;
+  w.down_ggml = 22;
+  for (uint32_t mode = NCM_PREFILL; mode <= NCM_DECODE; ++mode) {
+    int step = mode == NCM_DECODE;
+    uint32_t rows = step ? 1 : 100, up = step ? 5 : 7;
+    qd_graph g = graph();
+    CHECK(ncm_emit_block(&g, &nemochonk, &w, &scratch, 1, 2, 3, rows, mode) == 0);
+    CHECK(g.count == (step ? NCM_OPS_DECODE : NCM_OPS_PREFILL));
+    if (g.failed || g.count != (step ? NCM_OPS_DECODE : NCM_OPS_PREFILL))
+      continue;
+    CHECK(!strcmp(ops[2].kernel, "ncm_router_logits_bf16"));
+    CHECK(strstr(ops[4].kernel, "q8_0"));
+    CHECK(strstr(ops[up + 4].kernel, "iq3_s"));
+    CHECK(strstr(ops[up + 6].kernel, "iq4_xs"));
+    CHECK(!strcmp(ops[up].kernel, step ? "ncm_expert_up_ggml" : "ncm_expert_mm_ggml"));
+    CHECK(!strcmp(ops[up + 1].kernel, step ? "ncm_expert_down_ggml" : "ncm_expert_mm_ggml"));
+    CHECK(ops[up].params[4] == 29 && ops[up + 1].params[step ? 2 : 4] == 22);
+    CHECK(ops[up].buffers[0] == (step ? scratch.lat : scratch.packed));
+    CHECK(ops[up].buffers[2] == 60 && ops[up].buffers[3] == scratch.mid);
+    CHECK(ops[up + 1].buffers[2] == 62 && ops[up + 1].buffers[3] == scratch.y);
+    CHECK(ops[up].groups[0] == (step ? 256u : 64u));
+    CHECK(ops[up + 1].groups[0] == (step ? 192u : 12u));
+    uint8_t plan[MAX_OPS];
+    CHECK(qd_plan_ops(ops, g.count, plan) == 0 && plan[up + 1] && plan[up + 2]);
+  }
+  w.down_ggml = 0;
+  qd_graph g = graph();
+  CHECK(ncm_emit_block(&g, &nemochonk, &w, &scratch, 1, 2, 3, 1, NCM_DECODE) == -1);
+  CHECK(g.failed && strstr(error, "GGUF expert"));
+  w.down_ggml = 22;
+  ncm_dims large = nemochonk;
+  large.hidden = 16384; // 512 * 16384 * 768 exceeds the packed kernel's 32-bit index.
+  g = graph();
+  CHECK(ncm_emit_block(&g, &large, &w, &scratch, 1, 2, 3, 100, NCM_PREFILL) == -1);
+  CHECK(g.failed && strstr(error, "GGUF expert"));
+}
+
 int main(int argc, char **argv) {
   if (argc != 2) {
     fprintf(stderr, "usage: %s src/nemochonk_moe.metal\n", argv[0]);
@@ -371,6 +421,7 @@ int main(int argc, char **argv) {
   decode();
   prefill();
   mxfp4();
+  gguf();
   if (failures) {
     fprintf(stderr, "nemochonk MoE unit test: %d failures\n", failures);
     return 1;

@@ -48,12 +48,12 @@ static const qd_tensor *find(const qd_checkpoint *c, const char *name) {
   abort();
 }
 
-static uint16_t *read_tensor(const qd_checkpoint *c, const char *directory, const char *name) {
+static void *read_tensor(const qd_checkpoint *c, const char *directory, const char *name) {
   const qd_tensor *t = find(c, name);
   char path[PATH_MAX];
   snprintf(path, sizeof path, "%s/%s", directory, qd_checkpoint_shard(c, t->shard));
   int fd = open(path, O_RDONLY);
-  uint16_t *data = malloc(t->bytes);
+  void *data = malloc(t->bytes);
   assert(fd >= 0 && data);
   if (t->stored)
     assert(!qd_gguf_read(fd, t->stored, t->rows, t->bytes, data));
@@ -525,6 +525,121 @@ static void test_changes(void) {
   close(fd);
 }
 
+// Recover the logits, then apply the operations from the residual and GDP kernels.
+static void test_nemochonk(void) {
+  const char *dir = folder("nemochonk");
+  writer w = new_writer("nemochonk");
+  set_int(&w, "nemochonk.block_count", 2);
+  float read[] = {0.125f, 0.5f, 0.875f}, write[] = {0, 0.625f, 2};
+  float mix[] = {0.9f, 0, 0, 0, 0.975f, 0, 0, 0, 1};
+  tensor(&w, "blk.0.hc_attn_read.weight", QG_TYPE_F32, 0, 3, read, sizeof read);
+  tensor(&w, "blk.0.hc_attn_write.weight", QG_TYPE_F32, 0, 3, write, sizeof write);
+  tensor(&w, "blk.0.hc_attn_mix.weight", QG_TYPE_F32, 3, 3, mix, sizeof mix);
+  float decay[24], bias[512];
+  for (int h = 0; h < 24; ++h)
+    decay[h] = -expf((float)(h - 12) / 8);
+  for (int i = 0; i < 512; ++i)
+    bias[i] = (float)(i - 300) * 0.01f;
+  tensor(&w, "blk.0.ssm_a.weight", QG_TYPE_F32, 0, 24, decay, sizeof decay);
+  tensor(&w, "blk.0.exp_probs_b.bias", QG_TYPE_F32, 0, 512, bias, sizeof bias);
+
+  // Each convolution row records its projection, head, update and channel in
+  // its four taps. The file has one Q and three K and V updates per head.
+  enum { ROWS = 16896 };
+  float (*conv)[4] = malloc(ROWS * sizeof *conv);
+  assert(conv);
+  int row = 0;
+  for (int p = 0; p < 3; ++p)
+    for (int u = 0; u < (p ? 3 : 1); ++u)
+      for (int h = 0; h < 24; ++h)
+        for (int j = 0; j < (p == 2 ? 64 : 128); ++j, ++row) {
+          conv[row][0] = (float)p;
+          conv[row][1] = (float)h;
+          conv[row][2] = (float)u;
+          conv[row][3] = (float)j;
+        }
+  assert(row == ROWS);
+  tensor(&w, "blk.0.ssm_conv1d.weight", QG_TYPE_F32, 4, ROWS, conv, ROWS * sizeof *conv);
+  free(conv);
+  uint16_t beta[72];
+  for (int i = 0; i < 72; ++i)
+    beta[i] = (uint16_t)i;
+  tensor(&w, "blk.0.ssm_beta.weight", QG_TYPE_BF16, 1, 72, beta, sizeof beta);
+  // Two packed IQ2_S rows per update, one block per row.
+  uint8_t keys[144][82];
+  for (int i = 0; i < 144; ++i)
+    memset(keys[i], i, sizeof keys[i]);
+  tensor(&w, "blk.0.attn_k.weight", QG_TYPE_IQ2_S, 256, 144, keys, sizeof keys);
+  tensor(&w, "blk.1.attn_k.weight", QG_TYPE_BF16, 1, 256, NULL, 512);
+
+  // Off-diagonal mixing, write coefficients over two and nonnegative
+  // decays cannot be represented by the original kernels.
+  mix[1] = 0.01f;
+  float bad_write[] = {0, 1, 2.25f};
+  decay[23] = 0;
+  tensor(&w, "blk.0.hc_ffn_mix.weight", QG_TYPE_F32, 3, 3, mix, sizeof mix);
+  tensor(&w, "blk.0.hc_ffn_write.weight", QG_TYPE_F32, 0, 3, bad_write, sizeof bad_write);
+  tensor(&w, "blk.1.ssm_a.weight", QG_TYPE_F32, 0, 24, decay, sizeof decay);
+  finish(&w, in("nemochonk", "a.gguf"));
+
+  qd_checkpoint *c = qd_checkpoint_open(dir, g_error, sizeof g_error);
+  assert(c);
+  const char *keep = "layers.0.attention_connection.writer.discount.retention_logit";
+  const qd_tensor *t = find(c, keep);
+  assert(t->dtype == QD_TYPE_F32 && t->rank == 1 && t->rows == 3 && t->bytes == 12);
+  float *r = read_tensor(c, dir, "layers.0.attention_connection.reader.read_logit");
+  float *wrt = read_tensor(c, dir, "layers.0.attention_connection.writer.write_logit");
+  float *k = read_tensor(c, dir, keep);
+  for (int i = 0; i < 3; ++i) {
+    assert(isfinite(r[i]) && isfinite(wrt[i]) && isfinite(k[i]));
+    assert(fabsf(1 / (1 + expf(-r[i])) - read[i]) < 1e-6f);
+    assert(fabsf(2 / (1 + expf(-wrt[i])) - write[i]) < 1e-6f);
+    assert(fabsf(1 - 0.1f / (1 + expf(k[i])) - mix[4 * i]) < 1e-6f);
+  }
+  free(r), free(wrt), free(k);
+  float *a = read_tensor(c, dir, "layers.0.attention.decay.A_log");
+  for (int i = 0; i < 24; ++i)
+    assert(fabsf(a[i] - (float)(i - 12) / 8) < 1e-6f);
+  free(a);
+  t = find(c, "layers.0.router_biases");
+  assert(t->dtype == QD_TYPE_F32 && !t->stored && t->bytes == sizeof bias);
+  float *b = read_tensor(c, dir, t->name);
+  assert(!memcmp(b, bias, sizeof bias));
+  free(b);
+
+  // The engine has all of one head's updates together.
+  uint16_t (*taps)[4] = read_tensor(c, dir, "layers.0.attention.conv_w");
+  row = 0;
+  for (int p = 0; p < 3; ++p)
+    for (int h = 0; h < 24; ++h)
+      for (int u = 0; u < (p ? 3 : 1); ++u)
+        for (int j = 0; j < (p == 2 ? 64 : 128); ++j, ++row) {
+          assert(widen(taps[row][0]) == p && widen(taps[row][1]) == h);
+          assert(widen(taps[row][2]) == u && widen(taps[row][3]) == j);
+        }
+  free(taps);
+  uint16_t *updates = read_tensor(c, dir, "layers.0.attention.w_beta.weight");
+  uint8_t (*packed)[82] = read_tensor(c, dir, "layers.0.attention.wk.weight");
+  for (int h = 0; h < 24; ++h)
+    for (int u = 0; u < 3; ++u) {
+      assert(updates[3 * h + u] == 24 * u + h);
+      assert(!memcmp(packed[2 * (3 * h + u)], keys[2 * (24 * u + h)], 2 * sizeof *keys));
+    }
+  free(updates), free(packed);
+  assert(!find(c, "layers.1.attention.wk.weight")->stored); // full attention
+
+  const char *bad[] = {"layers.0.ffn_connection.writer.discount.retention_logit",
+                       "layers.0.ffn_connection.writer.write_logit", "layers.1.attention.decay.A_log"};
+  int fd = open(in("nemochonk", "a.gguf"), O_RDONLY);
+  assert(fd >= 0);
+  for (size_t i = 0; i < sizeof bad / sizeof *bad; ++i) {
+    t = find(c, bad[i]);
+    assert(t->stored && qd_gguf_read(fd, t->stored, t->rows, t->bytes, decay) && errno == EINVAL);
+  }
+  close(fd);
+  qd_checkpoint_close(c);
+}
+
 // Two layers, linear and full attention, and a draft layer.
 static writer qwen4(void) {
   writer w = new_writer("qwen4exp");
@@ -766,6 +881,7 @@ int main(void) {
   test_found();
   test_tokenizer();
   test_changes();
+  test_nemochonk();
   test_qwen4();
   test_qwen4_affine();
   test_ngrams();
@@ -774,9 +890,10 @@ int main(void) {
       "beside/draft.gguf", "beside/other.gguf", "split/m-00001-of-00002.gguf",
       "split/m-00002-of-00002.gguf", "settings-first/m-00001-of-00002.gguf",
       "settings-first/m-00002-of-00002.gguf", "unknown/a.gguf", "other/a.gguf", "rules/a.gguf",
-      "qwen4/a.gguf", "qwen4-affine/a.gguf", "ngrams/a.gguf", "values"};
+      "qwen4/a.gguf", "qwen4-affine/a.gguf", "ngrams/a.gguf", "nemochonk/a.gguf", "values"};
   static const char *const folders[] = {"plain", "packed", "affine", "beside", "split", "unknown", "settings-first",
-                                        "other", "empty", "rules", "qwen4", "qwen4-affine", "ngrams"};
+                                        "other", "empty", "rules", "qwen4", "qwen4-affine", "ngrams",
+                                        "nemochonk"};
   for (size_t i = 0; i < sizeof files / sizeof *files; ++i)
     assert(!unlink(in(files[i], "")));
   for (size_t i = 0; i < sizeof folders / sizeof *folders; ++i)
