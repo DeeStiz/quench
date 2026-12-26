@@ -236,6 +236,37 @@ order and the switching cost, separated by whitespace. The native binary
 reads it with `QUENCH_WIDTH_MODE=frozen` and `QUENCH_WIDTH_WEIGHTS=FILE`.
 Only this experimental binary accepts these settings.
 
+### Sixteen-row Qwen4 verification
+
+Use the [draft router setup](#running-the-qwen4-draft-router) and run
+
+```sh
+make build/quench-verify16 build/quench-generate build/chat_cli build/stages.metallib
+python3.15 tools/verify16_bench.py "$MODEL" "$DRAFT" build/verify16.jsonl --dry-run
+```
+
+Repeat without `--dry-run` in one exclusive window. Keep the JSONL private.
+The separate generator requires greedy 257-ID requests with bulk copies.
+When 15 copied proposals are available and fit the attention span, verify
+the pending ID and all 15 proposals in one target chunk. Score logits
+in two groups of eight, stopping at the first rejection. Restore and
+recompute the accepted prefix on rejection as for ordinary bulk copies.
+Other passes retain the eight-row draft or short copy path.
+
+The driver compares stock, `grouped` (ordinary 32-row expert tiles)
+and `tiles` (16-row expert tiles, mapped inputs and fused Q4 gate/up).
+Both group routes by expert, sharing weight reads across rows and
+scattering results back to their original positions. Count a pass only
+when the target actually verified 16 rows. Rotate process order and
+reverse it for the second round. Check all 257 IDs before comparing
+256 decode IDs over wall time.
+
+On the seven original non-copy prompts, two more rounds supply stock
+IDs as proposals until the first divergent prefix. Only the target
+can emit tokens. These probes omit the cost of obtaining the drafts
+and measure the verifier with unusually good proposals. Exclude every
+replay from speed comparisons, even when all IDs match.
+
 ## Reading the trial data
 
 Start with [reproduction and exclusions](archive/engine-audit.md#reproducing-the-service-trials). The file dates mark the series. Use the recorded build, prompt and timing boundary to identify a comparison. Keep excluded attempts for correctness and exclude the whole affected pair or round from speed comparisons.

@@ -1047,6 +1047,14 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
   if (router.policy == ROUTE_LEARNED && router_load(&router, getenv(weight_key)))
     return qd_dl_fail(d, "invalid or missing draft router weights");
 #endif
+#ifdef QD_VERIFY16_TRIAL
+  wide_trial wide = {0};
+  if (!d->dflash || d->mtp || !d->batch || d->depth != 7 || resume_n ||
+      d->sampling || d->constraint || d->preempt_check || !d->bulk_copy ||
+      !qd_model_has_fast_decode(d->model) || !d->has_topk_meta || profile ||
+      max_tokens != 257 || d->max_rows < 16 || wide_open(&wide))
+    return qd_dl_fail(d, "expected greedy 257-ID DFlash2 verification trial");
+#endif
   while (!stopped && n < max_tokens) {
 #ifdef QD_BLOCK_PROBE
     double probe_start = qd_dl_now();
@@ -1099,6 +1107,22 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
     if (route == 'c')
       bulk = 0;
 #endif
+#ifdef QD_VERIFY16_TRIAL
+    // Preserve the attention boundaries. Replay stops at the first
+    // divergent prefix and never substitutes a reference for a target ID.
+    bulk = 0;
+    if (remaining >= 16) {
+      if (wide.replay) {
+        if (!memcmp(tokens, wide.reference, n * sizeof *tokens)) {
+          memcpy(bulk_inputs + 1, wide.reference + n, 15 * sizeof *tokens);
+          bulk = 16;
+        }
+      } else if (copied == MAX_COPY && copy_propose(c, bulk_inputs + 1, 15) == 15) {
+        bulk = 16;
+      }
+    }
+    double wide_start = bulk ? qd_dl_now() : 0;
+#endif
     if (bulk) {
       uint32_t picked[BULK_ROWS], start = d->position;
       // Submit what the last block still owes, as after the last block.
@@ -1115,6 +1139,12 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
       if (kept < 0)
         return -1;
       uint32_t rows = (uint32_t)kept + 1;
+#ifdef QD_VERIFY16_TRIAL
+      ++wide.passes;
+      wide.emitted += rows;
+      wide.full += rows == 16;
+      wide.seconds += qd_dl_now() - wide_start;
+#endif
       dfb.commit_position = start;
       dfb.commit_rows = rows;
       ++blocks, ++calls, ++c->blocks;
@@ -1515,6 +1545,10 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
           router.d, router.m, router.c, router.s, router.switches, router.accepted, router.proposed);
 #endif
   d->generated = n;
+#ifdef QD_VERIFY16_TRIAL
+  fprintf(stderr, "verify16 %u %u %u %u %.9f\n", wide.passes, wide.emitted,
+          wide.full, verify16_layers, wide.seconds);
+#endif
 #ifdef QD_WIDTH_ROUTER
   width_print(&trial);
 #endif
