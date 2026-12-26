@@ -1,6 +1,8 @@
 // NemoChonk wide residual emit helpers and the block assembly; see
 // nemochonk_residual.h.
 #include "nemochonk_residual.h"
+#include "affine_format.h"
+#include "checkpoint.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -110,8 +112,8 @@ int ncr_emit_embed(qd_graph *g, const ncr_dims *d, uint32_t ids,
                    qd_matrix table, uint32_t streams, uint32_t rows) {
   if (check(g, d, rows))
     return -1;
-  if (!matrix_ok(table))
-    return fail(g, "residual: the embedding must be 4- or 8-bit with groups of 64");
+  if (table.bits && !matrix_ok(table))
+    return fail(g, "residual: the embedding must be BF16 or 4- or 8-bit with groups of 64");
   EMIT(g, "ncr_embed", B(ids, table.weight, table.scales, table.biases, streams),
        B(d->dim, d->streams, table.bits, table.group), up(d->dim, 256), rows, 1,
        256);
@@ -154,7 +156,7 @@ int ncr_emit_readout(qd_graph *g, const ncr_dims *d, uint32_t streams,
 // writing rows up to the next multiple of 16).
 static void linear(qd_graph *g, uint32_t x, qd_matrix w, uint32_t y,
                    uint32_t K, uint32_t N, uint32_t rows, uint32_t mode) {
-  if (mode & NCR_DECODE) {
+  if ((mode & NCR_DECODE) || w.bits >= QD_TYPE_GGML) {
     qd_matrix_range(g, x, w, y, K, N, rows, 0, N, 0);
     return;
   }
@@ -181,8 +183,9 @@ int ncr_emit_dense(qd_graph *g, const ncr_dims *d, const ncr_dense_weights *w,
     return -1;
   if (!d->dense_hidden)
     return fail(g, "residual: no dense FFN width");
-  if (!matrix_ok(w->w1) || !matrix_ok(w->w2))
-    return fail(g, "residual: dense matrices must be 4- or 8-bit with groups of 64");
+  if ((!matrix_ok(w->w1) && !qd_affine_packed(w->w1.bits).bits) ||
+      (!matrix_ok(w->w2) && !qd_affine_packed(w->w2.bits).bits))
+    return fail(g, "residual: unsupported dense matrix format");
   uint32_t D = d->dim, Hd = d->dense_hidden;
   linear(g, x, w->w1, mid, D, Hd, rows, mode);
   uint32_t act = ((mode & NCR_DECODE) ? rows : ncr_pad_rows(rows)) * Hd;

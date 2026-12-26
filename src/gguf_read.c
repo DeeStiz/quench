@@ -8,6 +8,7 @@
 
 #include <errno.h>
 #include <math.h>
+#include <float.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -25,7 +26,69 @@ static uint64_t stored_head(const qd_stored *s, uint64_t h) {
   return h % each * s->groups + h / each;
 }
 
+// The Nano converter applies the residual gates once and stores their
+// coefficients. Undo them for the same F32 kernels as the original checkpoint.
+// A coefficient rounded to an endpoint must stay there under the sigmoid.
+static int read_gates(int fd, const qd_stored *s, uint64_t rows, uint64_t bytes, float *out) {
+  int mix = (s->change & QD_GGUF_MIX) != 0;
+  float values[24];
+  if (!rows || rows > 24 || (mix && rows != 3) || s->type != QG_TYPE_F32 ||
+      bytes != rows * sizeof(float) || s->bytes[0] != bytes * (mix ? rows : 1) || s->bytes[1]) {
+    errno = ENOTSUP;
+    return -1;
+  }
+  qd_weight_piece p = {values, s->offset[0], s->bytes[0]};
+  if (qd_weight_read(fd, &p, 1))
+    return -1;
+  for (uint64_t i = 0; i < rows; ++i) {
+    float v = values[mix ? i * (rows + 1) : i];
+    if (!isfinite(v))
+      goto invalid;
+    if (mix) {
+      for (uint64_t j = 0; j < rows; ++j)
+        if (i != j && values[i * rows + j] != 0)
+          goto invalid;
+      if (v < 0.9f || v > 1.0f)
+        goto invalid;
+      v = fmaxf(0, 1.0f - (1.0f - v) / 0.1f);
+    } else if (s->change & QD_GGUF_WRITE)
+      v *= 0.5f;
+    if (s->change & (QD_GGUF_READ | QD_GGUF_WRITE | QD_GGUF_MIX)) {
+      if (v < 0 || v > 1)
+        goto invalid;
+      v = logf(fmaxf(v, FLT_MIN)) - logf(fmaxf(1 - v, FLT_MIN));
+    } else if (s->change & QD_GGUF_MINUS_EXP) {
+      if (v >= 0)
+        goto invalid;
+      v = logf(-v);
+    }
+    out[i] = v;
+  }
+  return 0;
+invalid:
+  errno = EINVAL;
+  return -1;
+}
+
+// The convolution concatenates Q, K and V. Only K and V were transposed
+// from (head, update, channel) to (update, head, channel).
+static uint64_t conv_row(uint64_t row) {
+  if (row < 3072)
+    return row;
+  uint64_t start = row < 12288 ? 3072 : 12288;
+  uint64_t width = row < 12288 ? 128 : 64;
+  uint64_t h = (row - start) / width;
+  return start + (h % 3 * 24 + h / 3) * width + (row - start) % width;
+}
+
 int qd_gguf_read(int fd, const qd_stored *s, uint64_t rows, uint64_t bytes, void *out) {
+  if (s->change & QD_GGUF_F32)
+    return read_gates(fd, s, rows, bytes, out);
+  int conv = (s->change & QD_GGUF_GDP_CONV) != 0;
+  if (!rows || (conv && rows != 16896)) {
+    errno = ENOTSUP;
+    return -1;
+  }
   const uint64_t all = s->bytes[0] + s->bytes[1], stride = all / rows;
   const int half = s->change & (QD_GGUF_LEFT | QD_GGUF_RIGHT);
   const int columns = s->change & QD_GGUF_HEAD_COLUMNS;
@@ -51,7 +114,7 @@ int qd_gguf_read(int fd, const qd_stored *s, uint64_t rows, uint64_t bytes, void
                                {raw ? raw + s->bytes[0] : NULL, s->offset[1], s->bytes[1]}};
   int status = raw && row ? qd_weight_read(fd, pieces, s->bytes[1] ? 2 : 1) : -1;
   for (uint64_t r = 0; r < rows && !status; ++r) {
-    uint64_t from = r;
+    uint64_t from = conv ? conv_row(r) : r;
     if (in_rows && r >= fixed) {
       uint64_t each = (rows - fixed) / s->heads, h = (r - fixed) / each;
       from = fixed + stored_head(s, h) * each + (r - fixed) % each;
