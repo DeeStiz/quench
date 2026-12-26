@@ -184,12 +184,65 @@ and `QUENCH_ROW_WEIGHTS=FILE` with the nine numbers from the chosen row
 policy. Keep the raw logs and fitted files local. MTP coefficients use
 the same layout but predict a different decision.
 
+### Training the Qwen4 verification width
+
+Use the same target, DFlash2 r12, greedy settings and exclusive window
+as the [router trials](#running-the-qwen4-draft-router). First run
+
+```sh
+make build/quench-width-router build/quench-generate build/chat_cli build/stages.metallib
+python3.15 tools/width_bench.py "$MODEL" "$DRAFT" build/width.jsonl --dry-run
+```
+
+Repeat without `--dry-run` in the window. Use a new output path.
+The [driver](../tools/width_bench.py) uses the four disjoint groups of
+synthetic prompts from the [draft training trial](#training-a-draft-policy).
+Keep the raw JSONL and fitted models local. Run `make draft-router-test`
+for the native and Python policy tests.
+
+1. Verify eight rows on every eligible DFlash2 pass. Fit conditional
+   acceptance on ten training prompts. Each pass contributes its accepted
+   prefix and first miss. Later slots have no label. The [fitter](../tools/fit_width.py)
+   learns a logistic correction to the stock estimate of 0.95 times
+   draft confidence. It uses the slot index, current and first confidences,
+   prefix and block means, and transformations of the current confidence.
+   Choose the correction scale by held-out log loss on four calibration
+   prompts. A zero scale retains the stock estimate and the driver then
+   measures the unscaled fit as a diagnostic.
+2. Time separate passes on the ten training prompts. Cycle through widths
+   three to eight, repeating each twice. Use the median time per width
+   when the previous width was retained. Estimate the cost of changing
+   width by the median across widths of the changed-minus-retained
+   median times, floored at zero. Times include drafting and verification.
+3. Freeze the policies. On four new prompts, estimate how many IDs
+   each width would have emitted by truncating verified eight-row spans.
+   This assumes identical prefix arithmetic and keeps the eight-row
+   trajectory. Only free generation tests actual output and throughput.
+4. On each of the eight evaluation prompts, rotate and reverse two rounds
+   of fresh processes. Compare stock, measured costs alone (`price`),
+   fitted acceptance alone (`fit`) and their combination (`both`). Choose
+   the width maximizing expected emitted IDs per unit time. A change from
+   the pre-encoded width pays the switching cost. Leave copies, tails and
+   attention boundaries with less than eight rows of room on stock.
+   `changed` counts disagreements with stock given the same draft and
+   pre-encoded width in that run. `reencoded` counts discarded encodings.
+   Keep all ID mismatches in the report. Compare speed only for matching
+   pairs with clean conditions and pool 256 decode IDs per run over wall
+   time. Report the copy test separately.
+
+Use `--weights FILE` to rerun one frozen policy against stock. The file is
+`width-v1`, eight correction coefficients, six costs in ascending width
+order and the switching cost, separated by whitespace. The native binary
+reads it with `QUENCH_WIDTH_MODE=frozen` and `QUENCH_WIDTH_WEIGHTS=FILE`.
+Only this experimental binary accepts these settings.
+
 ## Reading the trial data
 
 Start with [reproduction and exclusions](archive/engine-audit.md#reproducing-the-service-trials). The file dates mark the series. Use the recorded build, prompt and timing boundary to identify a comparison. Keep excluded attempts for correctness and exclude the whole affected pair or round from speed comparisons.
 
 | Data | Compare within | Common mistake |
 | --- | --- | --- |
+| [Qwen4 verification widths](../benchmarks/qwen4-width-2026-12-26.csv) | Pair each policy with stock on case and round. | [Exclude divergent outputs](experiments.md#trained-qwen4-verification-widths) and separate repeated text. |
 | [Qwen4 single rows](../benchmarks/qwen4-rows-2026-12-26.csv) | Match case and pair, including all IDs. | Check [single-row counts](experiments.md#trained-qwen4-single-row-routing) before crediting the policy for throughput. |
 | [Trained Qwen4 router](../benchmarks/qwen4-trained-2026-12-26.csv) | Match case and pair. Read `learned` as calibrated. | Check [actual MTP use](experiments.md#trained-qwen4-dflash2-and-mtp-router) before attributing speed to the trained score. |
 | [Qwen4 router](../benchmarks/qwen4-router-2026-12-26.csv) | Match policy, case and pair. Check every ID and compare only eligible pairs. | The [online router](experiments.md#online-qwen4-dflash2-and-mtp-routing) can keep DFlash2 throughout a request. Read the MTP counts. |

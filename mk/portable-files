@@ -523,6 +523,10 @@ tools/bench_prefill.py
 tools/block_path.py
 tests/block_path_test.py
 src/draft_router.h
+src/width_router.h
+tests/width_router_test.c
+tests/fit_width_test.py
+tools/fit_width.py
 tests/draft_router_test.c
 tests/fit_draft_test.py
 tools/fit_draft.py

@@ -1023,6 +1023,12 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
     return qd_dl_fail(d, "invalid greedy block probe");
   int dense = probe.mode != 't' && probe.mode != 'r';
 #endif
+#ifdef QD_WIDTH_ROUTER
+  width_trial trial = {0};
+  if (!d->dflash || d->mtp || !d->batch || d->depth != 7 || resume_n || d->sampling ||
+      d->preempt_check || d->constraint || profile || width_open(&trial))
+    return qd_dl_fail(d, "expected fresh greedy eight-row DFlash2 and a valid width policy");
+#endif
 #if defined(QD_DRAFT_ROUTER) || defined(QD_ROW_ROUTER)
   draft_router router;
   if (!d->dflash || !d->batch || resume_n || d->preempt_check || d->constraint || d->sampling ||
@@ -1154,6 +1160,11 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
     double t_db0 = block_start_s, t_db1 = block_start_s;
     double t_ve0 = 0, t_ve1 = 0, t_dw = 0, t_re = 0, t_vh = 0, t_vw = 0;
     int df_draft = d->dflash && !copied && count > 0;
+#ifdef QD_WIDTH_ROUTER
+    int width_candidate = df_draft && count == 7;
+    int width_trace = width_candidate && trial.mode != WIDTH_FROZEN;
+    double width_start = width_trace ? qd_dl_now() : 0;
+#endif
 #if defined(QD_DRAFT_ROUTER) || defined(QD_ROW_ROUTER)
     int collect = router.policy == ROUTE_COLLECT && router_candidate(&router, remaining, copied != 0);
     double example_start = collect ? qd_dl_now() : 0;
@@ -1269,6 +1280,10 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
         if (probe.mode == 'r' && route == 'd' && probe.widths[n] >= 3 &&
             probe.widths[n] <= count + 1)
           opt_rows = probe.widths[n];
+#endif
+#ifdef QD_WIDTH_ROUTER
+        if (width_candidate)
+          opt_rows = width_pick(&trial, df_conf, pre_rows, opt_rows, encoded);
 #endif
         last_df_rows = opt_rows;
         count = opt_rows - 1;
@@ -1395,6 +1410,15 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
       }
       dfb.commit_position = block_start;
       dfb.commit_rows = keep + 1;
+#ifdef QD_WIDTH_ROUTER
+      if (width_trace) {
+        fprintf(stderr, "width_pass %u %u %u %u %.9f", n, pre_rows, count + 1, keep,
+                qd_dl_now() - width_start);
+        for (unsigned i = 0; i < 7; ++i)
+          fprintf(stderr, " %.17g", df_conf[i]);
+        fputc('\n', stderr);
+      }
+#endif
 #if defined(QD_DRAFT_ROUTER) || defined(QD_ROW_ROUTER)
       // Pair features from the previous pass with this observed outcome.
       if (collect) {
@@ -1491,6 +1515,9 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
           router.d, router.m, router.c, router.s, router.switches, router.accepted, router.proposed);
 #endif
   d->generated = n;
+#ifdef QD_WIDTH_ROUTER
+  width_print(&trial);
+#endif
   d->saved_last_df_rows = last_df_rows;
   // Leave the trunk and head/DFlash2 caches synced through all fed rows.
   if (d->dflash) {

@@ -27,7 +27,7 @@ CASES = {
 }
 
 
-def prepare(args, cases=CASES):
+def prepare(args, cases=CASES, *, router=ROUTER):
     def pin(folder):
         return dict(weights=weights(folder, "mlx"), config=digest(folder / "config.json"))
 
@@ -42,7 +42,7 @@ def prepare(args, cases=CASES):
     prompts = {k: json.loads(line)["ids"] for k, line in zip(args.cases, lines, strict=True)}
     if not all(prompts.values()):
         raise ValueError("empty prompt")
-    files = (STOCK, ROUTER, LIB, Path("build/chat_cli"), Path(__file__))
+    files = (STOCK, router, LIB, Path("build/chat_cli"), Path(__file__))
     return dict(tokens=TOKENS, policy=args.policy, model=pin(args.model), draft=pin(args.draft),
                 prompts=prompts, files={p.name: digest(p) for p in files})
 
@@ -96,17 +96,10 @@ def launch(arm, cmd, prompt, deadline, extra_env):
                 pressure=[pressure, level], swapouts=after - swaps, clean=clean), proc.stderr
 
 
-def run(args, arm, prompt, deadline, *, policy=None, weights_path=None, single=False):
-    exe = STOCK if arm == "stock" else ROW_ROUTER if single else ROUTER
+def generate(args, arm, prompt, deadline, exe, env):
     cmd = [exe, args.model, "--ids-stdin", "--tokens", str(TOKENS),
            "--no-autotune", "--chunk", "2048", "--kv-cache", "bf16", "--dflash", args.draft,
            "--copy-drafts", "8", "--copy-limit", "7", "--bulk-copy"]
-    policy = policy or args.policy
-    env = {}
-    if arm == "router":
-        env["QUENCH_ROUTER_POLICY"] = policy
-        if weights_path:
-            env["QUENCH_ROW_WEIGHTS" if single else "QUENCH_ROUTER_WEIGHTS"] = str(weights_path)
     record, stderr = launch(arm, cmd, prompt, deadline, env)
     data, wall = record["result"], record["process_s"]
     ids, mtp = data["generated_ids"], data["mtp"]
@@ -120,6 +113,19 @@ def run(args, arm, prompt, deadline, *, policy=None, weights_path=None, single=F
             or not math.isclose((TOKENS - 1) / data["decode_wall_s"], data["decode_tokens_s"],
                                 rel_tol=2e-5)):
         raise ValueError(f"{arm} returned unexpected configuration, IDs or timing")
+    return record, stderr
+
+
+def run(args, arm, prompt, deadline, *, policy=None, weights_path=None, single=False):
+    exe = STOCK if arm == "stock" else ROW_ROUTER if single else ROUTER
+    policy = policy or args.policy
+    env = {}
+    if arm == "router":
+        env["QUENCH_ROUTER_POLICY"] = policy
+        if weights_path:
+            env["QUENCH_ROW_WEIGHTS" if single else "QUENCH_ROUTER_WEIGHTS"] = str(weights_path)
+    record, stderr = generate(args, arm, prompt, deadline, exe, env)
+    mtp = record["result"]["mtp"]
     counts = counters(stderr) if arm == "router" else {}
     if counts and (sum(counts[k] for k in "dmc") + counts.get("s", 0) != mtp["verification_blocks"]
                    or (single and ("s" not in counts or counts["m"]))
