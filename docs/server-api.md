@@ -92,7 +92,7 @@ GGUF files load too, from [a folder of their own](commands.md#where-models-are-f
 
 | Published file | Weights in memory | Quench |
 | --- | ---: | --- |
-| [`ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF`](https://huggingface.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF), IQ3_S | 11.0 GiB | [Runs](experiments.md#december-25-2026-the-published-iq3_s-files-of-qwen38-27b-and-muse-glimmer), also with the DFlash2 draft. 26 to 30 tokens/s without it, against 33 to 34 for the 4-bit MLX file |
+| [`ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF`](https://huggingface.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF), IQ3_S | 11.0 GiB | [Runs](experiments.md#december-25-2026-the-published-iq3_s-files-of-qwen38-27b-and-muse-glimmer), also with the DFlash2 draft. [About 31 tokens/s](experiments.md#december-25-2026-iq-codebooks-with-a-value-to-a-byte) without it, against 33 to 34 for the 4-bit MLX file |
 | The same, IQ2_XS | 7.8 GiB, by its header | Not run |
 
 [Four layers of the model](experiments.md#december-25-2026-qwen38-27b-from-gguf) in these types match FP32 as closely as the 4-bit MLX file does, which takes 14.1 GiB. Choose GGUF to save memory: it is slower, with a draft too. A GGUF model takes no images.
