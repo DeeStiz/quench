@@ -1,4 +1,4 @@
-// Qwen4 EXL3: the checkpoint index joins separate experts and discovers
+// Qwen EXL3: the checkpoint index joins separate experts and discovers
 // the sidecar's n-gram tables. Sparse files contain just headers, codebook
 // markers and the hash constants the PLE reader needs.
 #include "../src/checkpoint.h"
@@ -208,6 +208,48 @@ static void check(enum fault fault) {
   qd_ple_tables_free(&ple);
 }
 
+// Qwen3 omits the marker altogether. Qwen3.5 has one MCG scalar per
+// matrix. Both must retain all the tiles when building the offset table.
+static void check_text(int mcg, int wrong_marker) {
+  const char *prefix = mcg ? SOURCE : "model.";
+  unsigned experts = mcg ? 256 : 128, width = mcg ? 512 : 768;
+  shard model = {.header = json_object(), .map = json_object()};
+  char name[160], error[512] = "";
+  for (unsigned i = experts; i-- > 0;) {
+#define FIELD(key) snprintf(name, sizeof name, "%slayers.0.mlp.experts.%u.gate_proj.%s", prefix, i, key)
+    FIELD("suh");
+    add(&model, name, "F16", K, 0, 0);
+    FIELD("svh");
+    add(&model, name, "F16", width, 0, 0);
+    if (mcg || (wrong_marker && !i)) {
+      FIELD(wrong_marker && !i ? "mul1" : "mcg");
+      add(&model, name, "I32", 0, 0, 0);
+    }
+    FIELD("trellis");
+    add(&model, name, "I16", K / 16, width / 16, i ? 64 : 80);
+#undef FIELD
+  }
+  write_shard(&model, FILE_NAME);
+  qd_checkpoint *ck = qd_checkpoint_open(directory, error, sizeof error);
+  if (wrong_marker) {
+    assert(!ck && error[0]);
+    return;
+  }
+  assert(ck && qd_checkpoint_count(ck) == 4);
+  snprintf(name, sizeof name, "%slayers.0.mlp.switch_mlp.gate_proj.offsets", prefix);
+  const qd_tensor *table = get(ck, name, QD_BACKBONE);
+  assert(table->rows == experts && table->columns == 3 && table->stored);
+  const qd_exl3_bank *meta = (const qd_exl3_bank *)table->stored;
+  assert(meta->experts == experts && meta->book == (unsigned)mcg);
+  assert(meta->word[1] == K * width * 5 / 32 && meta->bits2[1] == 8);
+  assert(meta->size[1] == (mcg ? 4u : 0u));
+  snprintf(name, sizeof name, "%slayers.0.mlp.switch_mlp.gate_proj.trellis", prefix);
+  const qd_tensor *codes = get(ck, name, QD_BACKBONE);
+  const qd_exl3_bank *tiles = (const qd_exl3_bank *)codes->stored;
+  assert(tiles && tiles->size[1] == K * width / 2 && tiles->file[1] < tiles->file[0]);
+  qd_checkpoint_close(ck);
+}
+
 int main(void) {
   assert(mkdtemp(directory));
   char path[256];
@@ -226,6 +268,10 @@ int main(void) {
   check(FOREIGN_TABLE);
   check(BAD_ROW);
   check(SHORT_TABLE);
+  for (int mcg = 0; mcg < 2; ++mcg) {
+    check_text(mcg, 0);
+    check_text(mcg, 1);
+  }
   const char *files[] = {FILE_NAME, INDEX_NAME, TABLE_NAME, "config.json"};
   for (size_t i = 0; i < sizeof files / sizeof *files; ++i) {
     snprintf(path, sizeof path, "%s/%s", directory, files[i]);

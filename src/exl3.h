@@ -24,6 +24,8 @@ int qd_exl3_check_matrix(const qd_checkpoint *ck, const char *base, uint32_t K, 
 uint64_t qd_exl3_sign_bytes(const qd_tensor *t);
 int qd_exl3_bind_matrix(const qd_weights *weights, const char *base, qd_matrix *out,
                         char *error, size_t size);
+int qd_exl3_check_bank(const qd_checkpoint *ck, const char *base, uint32_t experts,
+                       uint32_t K, uint32_t N, uint32_t *consumed, char *error, size_t size);
 int qd_exl3_bf16(const qd_bound_tensor *t, uint32_t *out, char *error, size_t size);
 // Scratch in floats: rows * K and rows * round_up(N, 128).
 void qd_exl3_project(qd_graph *g, qd_matrix w, uint32_t x, uint32_t y, uint32_t K,
