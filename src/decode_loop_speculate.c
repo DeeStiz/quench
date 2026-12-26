@@ -27,25 +27,6 @@ int qd_dl_finish_slot(qd_decoder *d, uint32_t slot) {
   return 0;
 }
 
-static int stage_draft_inputs(qd_decoder *d, uint32_t predicts,
-                              uint32_t pending, const uint16_t *hidden) {
-  if (predicts) {
-    uint32_t *ids = stage_data(d->draft_ids);
-    uint16_t *x = stage_data(d->draft_hidden);
-    if (!ids || !x)
-      return qd_dl_fail(d, "unmapped draft input buffer");
-    ids[0] = pending;
-    memcpy(x, hidden, STREAMS * 2);
-    for (uint32_t i = 0; i < predicts; ++i) {
-      int32_t *position = stage_data(d->draft_positions[i]);
-      if (!position)
-        return qd_dl_fail(d, "unmapped draft input buffer");
-      position[0] = (int32_t)(d->head_offset + i);
-    }
-  }
-  return 0;
-}
-
 // Submit the owed rollback and fold with `predicts` chained drafts after
 // pending (hidden row `hidden`), and read the drafts. With async, commit the
 // head work in slot 0 and return with *pending_head set; head_end waits for
@@ -95,12 +76,35 @@ static int head_begin(qd_decoder *d, owed *o, uint32_t predicts,
   *pending_head = 1;
   double t0 = qd_dl_now();
   uint32_t count, starts[SEGMENTS], segments;
-  if (qd_build_block(d->model, b, d->ops, MAX_OPS, &count, starts, &segments)) {
+  if (
+#ifdef QD_DRAFT_ROUTER
+      !d->dflash &&
+#endif
+      qd_build_block(d->model, b, d->ops, MAX_OPS, &count, starts, &segments)) {
     d->broken = 1;
     return qd_dl_fail(d, qd_error(d->model));
   }
-  if (stage_draft_inputs(d, predicts, pending, hidden))
-    return -1;
+  if (predicts) {
+    uint32_t *ids = stage_data(d->draft_ids);
+    uint16_t *x = stage_data(d->draft_hidden);
+    if (!ids || !x)
+      return qd_dl_fail(d, "unmapped draft input buffer");
+    ids[0] = pending;
+    memcpy(x, hidden, STREAMS * 2);
+    for (uint32_t i = 0; i < predicts; ++i) {
+      int32_t *position = stage_data(d->draft_positions[i]);
+      if (!position)
+        return qd_dl_fail(d, "unmapped draft input buffer");
+      position[0] = (int32_t)(d->head_offset + i);
+    }
+  }
+#ifdef QD_DRAFT_ROUTER
+  // dflash_begin submits both heads together after staging the inputs.
+  if (d->dflash) {
+    *pending_head = 0;
+    return 0;
+  }
+#endif
   double t1 = qd_dl_now();
   d->phases[0] += t1 - t0;
   int skip_first_barrier = b->restore_count && !b->flush_delta;
@@ -1148,10 +1152,7 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
         return qd_dl_fail(d, "missing DFlash2 commit before MTP");
       df_draft = 0;
       count = d->depth;
-      o.block.predicts = count;
-      o.block.predict_offset = d->head_offset;
-      o.block.vocab_limit = d->vocab_limit;
-      if (stage_draft_inputs(d, count, pending, hidden))
+      if (head_begin(d, &o, count, pending, hidden, 0, &head_pending))
         return -1;
     }
 #endif
