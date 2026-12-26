@@ -35,7 +35,7 @@ COMMON = {"--help"}
 # tool: (parser options, help text, guide)
 TOOLS = {
     "quench-server": (
-        lambda: parsed("src/server_main.c", "src/server_cli.c"),
+        lambda: parsed("src/server_options.c", "src/server_cli.c"),
         lambda: text("src/server_help.c").split("k_help[]")[1].split("};")[0], "docs/server.md"),
     "quench-generate": (
         lambda: parsed("src/generate_main.c", "src/generate_options.c"),
@@ -75,7 +75,7 @@ class OptionDocs(unittest.TestCase):
     def test_server_table(self):
         rows = "\n".join(l.split("|")[1] for l in text("docs/server.md").replace("\\|", "/").splitlines()
                          if l.startswith("| `--"))
-        accepted = parsed("src/server_main.c", "src/server_cli.c") - COMMON - {"--version"}
+        accepted = parsed("src/server_options.c", "src/server_cli.c") - COMMON - {"--version"}
         self.assertEqual(sorted(accepted - named(rows)), [], "not in the docs/server.md option table")
 
     def test_messages_link_to_guides(self):

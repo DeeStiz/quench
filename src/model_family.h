@@ -48,7 +48,8 @@ enum {
   QD_CAP_REPETITION = 16384u, // applies qd_engine_sampling.repetition
   QD_CAP_LOOP_DEPTH = 8192u, // accepts --loop-depth (an ACE loop sidecar)
   QD_CAP_INT8_PREFILL = 32768u, // accepts --prefill int8 (src/int8_prefill.h)
-  QD_CAP_SSD_EXPERTS = 65536u // can read experts from the SSD (src/expert_store.h)
+  QD_CAP_SSD_EXPERTS = 65536u, // can read experts from the SSD (src/expert_store.h)
+  QD_CAP_PARK_DISK = 131072u // keeps parked prefixes on disk (--park-dir)
 };
 
 // Tokenizer behaviours that differ by family (tokenizer.json path only).

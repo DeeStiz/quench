@@ -53,7 +53,7 @@ static const qd_model_family k_families[] = {
         MATCHES({"qwen4_moe", NULL}, {NULL, "qwen4_moe_text"},
                 {"qwen4_moe_text", NULL}),
         .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING |
-                        QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_NVFP4 |
+                        QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_PARK_DISK | QD_CAP_NVFP4 |
                         QD_CAP_COPIES | QD_CAP_MTP | QD_CAP_DFLASH |
                         QD_CAP_IMAGE,
         .dflash_min_rows = 3,
@@ -65,7 +65,7 @@ static const qd_model_family k_families[] = {
         .display_name = "Inkling-2",
         MATCHES({"inkling2_loop", NULL}, {NULL, "inkling2_loop_text"}),
         .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING |
-                        QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_NVFP4 |
+                        QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_PARK_DISK | QD_CAP_NVFP4 |
                         QD_CAP_COPIES | QD_CAP_DSPARK,
     },
     {
@@ -75,7 +75,7 @@ static const qd_model_family k_families[] = {
         .display_name = "Nemotron-H",
         MATCHES({"nemotron_h", NULL}),
         .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING | QD_CAP_REPETITION |
-                        QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_NVFP4 | QD_CAP_COPIES,
+                        QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_PARK_DISK | QD_CAP_NVFP4 | QD_CAP_COPIES,
         .tokenizer_quirks = QD_TOK_NEMOTRON_H,
     },
     {
@@ -86,7 +86,7 @@ static const qd_model_family k_families[] = {
         MATCHES({"qwen3_5", NULL}, {"qwen3_5_text", NULL},
                 {NULL, "qwen3_5_text"}),
         .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING | QD_CAP_REPETITION | QD_CAP_REUSE |
-                        QD_CAP_PARK | QD_CAP_IMAGE | QD_CAP_LOOP_DEPTH | QD_CAP_COPIES |
+                        QD_CAP_PARK | QD_CAP_PARK_DISK | QD_CAP_IMAGE | QD_CAP_LOOP_DEPTH | QD_CAP_COPIES |
                         QD_CAP_NVFP4 | QD_CAP_DFLASH,
         .dflash_min_rows = 2,
         .dflash_max_rows = 8, // Q35_VERIFY_ROWS
@@ -98,7 +98,7 @@ static const qd_model_family k_families[] = {
         MATCHES({"gemma4_unified", "gemma4_unified_text"},
                 {"gemma4", "gemma4_text"}, {"gemma4_text", QD_ABSENT}),
         .capabilities = QD_CAP_CHAT | QD_CAP_SAMPLING | QD_CAP_REPETITION | QD_CAP_COPIES |
-                        QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_IMAGE |
+                        QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_PARK_DISK | QD_CAP_IMAGE |
                         QD_CAP_AUDIO | QD_CAP_VIDEO | QD_CAP_TOOLS,
         .tokenizer_quirks = QD_TOK_GEMMA_BPE,
     },
@@ -113,7 +113,7 @@ static const qd_model_family k_families[] = {
         .display_name = "Mistral 5 NemoChonk",
         MATCHES({"mistral_large5", NULL}),
         .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING | QD_CAP_REUSE |
-                        QD_CAP_PARK | QD_CAP_COPIES | QD_CAP_SSD_EXPERTS,
+                        QD_CAP_PARK | QD_CAP_PARK_DISK | QD_CAP_COPIES | QD_CAP_SSD_EXPERTS,
         .tokenizer_quirks = QD_TOK_TEKKEN,
         .consolidated = 1,
     },
@@ -126,7 +126,7 @@ static const qd_model_family k_families[] = {
         MATCHES({"muse_glimmer", "muse_glimmer_text"},
                 {"muse_glimmer_text", QD_ABSENT}),
         .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING | QD_CAP_REPETITION |
-                        QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_COPIES | QD_CAP_DFLASH |
+                        QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_PARK_DISK | QD_CAP_COPIES | QD_CAP_DFLASH |
                         QD_CAP_INT8_PREFILL,
         .dflash_min_rows = 2,
         .dflash_max_rows = 16,

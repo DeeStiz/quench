@@ -452,6 +452,7 @@ src/server_favicon.h
 src/server_help.c
 src/server_main.c
 src/server_cli.c
+src/server_options.c
 src/generate_main.c
 src/tune_main.c
 src/tune_device.m
