@@ -1427,7 +1427,7 @@ Microseconds per dispatch on the M5 Max (macOS 27.3, server stopped), median of 
 | `q35_attention_prefill` | 24 / 4 | 6,144 + 2,048 | 315,008 | 33,935 | 30,618 |
 | `q35_attention_prefill` | 24 / 4 | 14,336 + 2,048 | 681,150 | 72,488 | 67,553 |
 
-- **B is dropped, though it is 4 to 10% faster here on long prompts** and a third faster on 128 rows of a sliding layer. For Qwen3.5 it reads about 1.5 times as many bytes and shuffles 2.6 times as often as A, by operation count, which should weigh more on an M1. It also changes the code of the released Muse Glimmer kernels. If an M1 report shows long Gemma prompts limited by something other than memory, try it again (local branch `perf/gq-b`).
+- **B is dropped, though it is 4 to 10% faster here on long prompts** and a third faster on 128 rows of a sliding layer. For Qwen3.5 it reads about 1.5 times as many bytes and shuffles 2.6 times as often as A, by operation count, which should weigh more on an M1. It also changes the code of the released Muse Glimmer kernels. If an M1 report shows long Gemma prompts limited by something other than memory, retest design B against A.
 - 16 rows of Gemma at once spilled when compiled for an M3 in every version tried, so both designs read the keys and values once per 8 rows.
 - `tests/matrix_attention_test.py` now covers these kernels, with the head layouts of every Gemma 4 size, image spans, ring wraps and GLM's split heads. The BF16 output of all three versions has the error of rounding alone.
 
@@ -1455,7 +1455,7 @@ Whole prompts on the same Mac, all groups forced to matrix kernels, one run each
 | 2,048 | 1.990 | 1.331 | 1.49 |
 
 - The mark set before the run was 1.5 times at 64, 512 and 2,048 tokens. All three miss it, the longer two narrowly. The margin is there because matrix kernels lost 1.2 to 1.35 times more than four-row steps between this M5 and an M1 Max, on Qwen4 with 0.3.4. [With 0.3.5](#qwen4s-new-attention-on-an-m1-max), reported later, it is about 1.1 times. By that figure the matrix route would be about 1.3 times as fast on an M1 at 512 and 2,048 tokens and no faster at 64. Each length has one run per route, because a mistake in the script skipped the repeats.
-- A rule that takes the matrix route when the device has chosen the matrix library was written and worked in this run. It is on the local branch `perf/gq-route`. An M1 report of both routes ([step 4](testing-other-macs.md#run-the-test)) can decide it.
+- The prototype used matrix prompt kernels whenever the device chose the matrix library. It worked in this run. Before changing the default, compare both routes on an M1 ([step 4](testing-other-macs.md#run-the-test)).
 
 ### Short prompts on matrix kernels
 
