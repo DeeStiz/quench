@@ -14,7 +14,7 @@ What each family supports, as registered in [`src/model_family.c`](../src/model_
 
 <!-- begin families: written by tools/docs_tables.py from src/model_family.c and docs/data/families.toml -->
 
-Every family has chat, tools, sampling, prefix reuse and parking.
+Every family has chat, sampling, prefix reuse and parking.
 
 | Family | `model_type` | Input | Drafting | KV cache | Also |
 | --- | --- | --- | --- | --- | --- |
@@ -29,6 +29,7 @@ Every family has chat, tools, sampling, prefix reuse and parking.
 | [Qwen3](runtime.md#shared-decoder) | `qwen3`, `qwen3_moe` | text | copied drafts | BF16 | repetition penalty |
 | [Llama 3](runtime.md#shared-decoder) | `llama` | text | copied drafts | BF16 | repetition penalty |
 | [GLM-4.7-Flash](runtime.md#shared-decoder) | `glm4_moe_lite` | text | copied drafts | BF16 | repetition penalty |
+| [GPT-OSS](runtime.md#gpt-oss) | `gpt_oss` | text | copied drafts | BF16 | repetition penalty, no tools |
 
 <!-- end families -->
 
@@ -49,7 +50,7 @@ Checkpoints we have run, and what differs from the family above:
 | [Muse Glimmer 1.5](muse-glimmer.md) | `meta-models/Muse-Glimmer-1.5-30B-INT4`, `mlx-community/Muse-Glimmer-1.5-30B-oQ4e`, `ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF` [IQ3_S](experiments.md#december-25-2026-the-published-iq3_s-files-of-qwen38-27b-and-muse-glimmer) | Greedy | Sampled or greedy, thinking (always on), ATEM tools; text only (vision unmapped) | Native `fractional_q4` gs=256 or [MLX affine](muse-glimmer.md#mlx-affine-checkpoints) 4, 5, 6 and 8-bit zero-copy weights, or [GGUF](muse-glimmer.md#gguf-files), BF16 activations and BF16 KV with 2,048-position sliding windows, exact retries and [bounded parking](muse-glimmer.md#conversation-reuse). Optional [DFlash-2](muse-glimmer.md#native-dflash-2). [Sampled OpenCode comparisons](muse-glimmer-engines.md) |
 | [LFM3-VL](lfm3.md) | `LFM3-VL-2B-MLX-4bit`, `LFM3-VL-2B` | Greedy | Sampled or greedy, thinking, [inline images](server-lanes.md#image-input) | BF16 or MLX affine weights, 256-position windows and convolution rings, optional [DFlash2](lfm3.md#how-quench-runs-it) |
 
-*Not yet runnable:* [GGUF files](roadmap-models.md#gguf-weights) of families other than Qwen3, Qwen3.5 (including Qwen3.8), Qwen4, NemoChonk Nano and Muse Glimmer. See [roadmap-models.md](roadmap-models.md) for specs including mixed-bit `oQ4e`/`oQ3e`, `gpt_oss` 20B, Laya and DeepSeek-V4.1.
+*Not yet runnable:* [GGUF files](roadmap-models.md#gguf-weights) of families other than Qwen3, Qwen3.5 (including Qwen3.8), Qwen4, NemoChonk Nano and Muse Glimmer. See [roadmap-models.md](roadmap-models.md) for specs including mixed-bit `oQ4e`/`oQ3e`, Laya and DeepSeek-V4.1.
 
 ### Qwen experts
 
@@ -90,13 +91,14 @@ Plain language models run on one engine. It reads the model's sizes and settings
 | Qwen3 MoE | `qwen3_moe`, `Qwen3MoeForCausalLM` | [30B-A3B](#qwen-experts) |
 | Llama 3 | `llama`, `LlamaForCausalLM` | [`mlx-community/Llama-3.2-1B-Instruct-4bit`](https://huggingface.co/mlx-community/Llama-3.2-1B-Instruct-4bit), [compared with FP32](experiments.md#december-23-2026-llama-on-the-shared-decoder). Llama 3.1 8B uses the same code but has only been checked for prompts and memory |
 | GLM-4.7-Flash | `glm4_moe_lite`, `Glm4MoeLiteForCausalLM` | [`mlx-community/GLM-4.7-Flash-4bit`](https://huggingface.co/mlx-community/GLM-4.7-Flash-4bit), 16.9 GB, [compared with FP32](experiments.md#december-23-2026-glm-47-flash-on-the-shared-decoder). Other GLMs are refused; `quench check` [recognises GLM-5.4](roadmap-models.md#glm-54) |
+| [GPT-OSS](#gpt-oss) | `gpt_oss`, `GptOssForCausalLM` | `mlx-community/gpt-oss-20b-MXFP4-Q8` |
 
 A DFlash2 or DSpark draft model also declares `model_type: qwen3`. It has another class, and Quench refuses it as a chat model.
 
 - **Attention.** Shared key and value heads of 64 or 128 values each, with or without an RMS norm on each query and key head. The cache is BF16 and covers the whole context.
 - **Latent attention.** GLM-4.7-Flash caches one row of 576 values per position and layer, which all 20 heads share: 512 that keys and values are both made from, and 64 rotated ones. That is 1,152 bytes, so 65,536 positions take 3.5 GB over 47 layers. In a step, each head turns its query into the latent space instead of unpacking every cached row into keys, and its values come out of the averaged latent. Several SIMD groups split the cached rows, and four heads read each row together. A prompt chunk of 192 rows or more [unpacks keys and values](experiments.md#december-23-2026-faster-glm-prompts) for it, which halves the work per row. They take 192 MiB of scratch, or room for four heads if that is more (512 MiB at 131,072 positions). Where not every head fits, the chunk takes the heads in turns.
 - **Expert layers.** GLM uses a sigmoid router and [Qwen](#qwen-experts) uses softmax. Both pick up to 16 of at most 256 experts for each token, and a dense MLP that every token takes can sit beside them. A prompt chunk groups its tokens by expert first, so that each expert's matrices multiply whole tiles.
-- **Positions.** Rotary embeddings in their plain form, with Llama 3's scaling, or with YaRN. YaRN has only been tested on configs. The CPU works out a table of frequencies once.
+- **Positions.** Rotary embeddings in their plain form, with Llama 3's scaling, or with YaRN. GPT-OSS uses YaRN with fractional correction boundaries. The CPU works out a table of frequencies once.
 - **Weights.** Qwen3 and Llama 3 also accept [EXL3 checkpoints](exl3.md) with packed trellis projections. The other layouts are BF16 and MLX affine with 4, 5, 6 or 8-bit codes in groups of 64. Each matrix may have its own width. Scales, biases and norms are BF16 or F16. Norms in F16 are converted to BF16 when the model opens, which loses nothing if the original model had them in BF16, as Llama's did.
 - **Decoding.** Where every matrix is BF16, or 4 or 8-bit with scales of one type, a step runs on [Qwen3.5's decode kernels](server-api.md#qwen35-decode-kernels), which do the norms and the residual inside the projections. They need aligned weights. In a file whose tensors start at offsets not divisible by 8, as both Llama files below do, the weights are copied into aligned memory when the model opens. Other files take one kernel per operation and are read where they are, at any byte offset. Copied drafts are checked in blocks of at most eight rows.
 - **Everything else is refused.** A setting that would change the output, a missing tensor or one that isn't used stops the model from opening, with its name in the message.
@@ -115,6 +117,22 @@ A DFlash2 or DSpark draft model also declares `model_type: qwen3`. It has anothe
 | `src/expert_layer.{h,c,metal}` | Router and expert layers, likewise. Gemma 4 26B groups its tokens with the same kernels |
 | `src/plan_decoder.c` | Memory plan |
 | `src/chat_decoder.c` | Chat: prompt, stop IDs, thinking, and tool calls in JSON or GLM's tags |
+
+### GPT-OSS
+
+The source build reads `mlx-community/gpt-oss-20b-MXFP4-Q8`. Use the
+whole folder including its tokenizer and chat template. The shared
+decoder reads 32-weight MXFP4 groups for the experts and 8-bit affine
+groups of 64 for the attention projections, router, embedding and output.
+It selects four of 32 experts, applies each projection bias and uses the
+clamped SwiGLU activation.
+
+The even layers attend to the latest 128 positions including the current
+one. The odd layers attend to the whole prefix. Both include a learned
+sink per head and keep full BF16 key and value caches for rewind and reuse.
+Use `quench check` to size the context. Harmony text chat separates
+analysis from the final answer. Function calls are unsupported.
+See the [reference checks and timings](experiments.md#gpt-oss-20b).
 
 ### Non-LLM models and lanes
 

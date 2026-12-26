@@ -28,11 +28,9 @@
 using namespace metal;
 using namespace mpp::tensor_ops;
 
-typedef bfloat B;
-typedef vec<B, 4> B4;
+#include "step_products.h"
 typedef vec<B, 8> B8;
 typedef vec<float, 8> F8;
-#include "ggml_slices.h"
 
 #define NCM_P constant uint *p [[buffer(15)]]
 #define NCM_GROUP uint3 g [[threadgroup_position_in_grid]]
@@ -419,6 +417,69 @@ kernel void ncm_expert_down_mxfp4(device const float *mid, device const uint *id
     y[ulong(slot) * L + o] = acc;
 }
 
+// ---- Biased MXFP4 SwiGLU experts (src/expert_layer.c) -----------------------
+// Keep projection and bias rounding separate, as in a quantized linear layer.
+static inline B expert_bias(float dot, B bias) {
+  return B(float(B(dot)) + float(bias));
+}
+
+static inline B expert_clamped_glu(B gate, B up) {
+  float g = min(float(gate), 7.0f), u = clamp(float(up), -7.0f, 7.0f);
+  return B((u + 1.0f) * (g * ncm_sigmoid(1.702f * g)));
+}
+
+// One SIMD group shares the input of two projections, one lane per group
+// of 32 channels. Width 2880 has 90 groups, so the last pass uses 26 lanes.
+static inline float2 expert_mxfp4_pair(device const B *x, uint k, uint lane,
+                                       device const uint *w0, device const uchar *s0, ulong row0,
+                                       device const uint *w1, device const uchar *s1, ulong row1) {
+  uint groups = k / 32u;
+  float2 acc = 0.0f;
+  for (uint c = lane; c < groups; c += 32u) {
+    device const B4 *v = (device const B4 *)(x + c * 32u);
+    ulong a = row0 * groups + c, b = row1 * groups + c;
+    acc.x += ncm_mxfp4_run(w0 + a * 4u, ncm_exponent(s0[a]), float4(v[0]), float4(v[1]),
+                            float4(v[2]), float4(v[3]), float4(v[4]), float4(v[5]),
+                            float4(v[6]), float4(v[7]));
+    acc.y += ncm_mxfp4_run(w1 + b * 4u, ncm_exponent(s1[b]), float4(v[0]), float4(v[1]),
+                            float4(v[2]), float4(v[3]), float4(v[4]), float4(v[5]),
+                            float4(v[6]), float4(v[7]));
+  }
+  return simd_sum(acc);
+}
+
+// One row or a verify block. Same grids and parameters as expert_layer.metal.
+kernel void expert_glu_mxfp4(device const B *x, device const float *squares, device const uint *ids,
+                             device const uint *gw, device const uchar *gs, device const B *gb,
+                             device const uint *uw, device const uchar *us, device const B *ub,
+                             device B *mid, NCM_P, NCM_GROUP, NCM_SG, NCM_LANE) {
+  uint H = p[0], F = p[1], row = g.y / p[2], n = g.x * 4u + sg;
+  ulong at = ulong(ids[g.y]) * F + n;
+  float inv = step_inverse(squares, row, H, as_type<float>(p[4]), lane);
+  float2 v = expert_mxfp4_pair(x + ulong(row) * H, H, lane, gw, gs, at, uw, us, at) * inv;
+  if (!lane)
+    mid[ulong(g.y) * F + n] = expert_clamped_glu(expert_bias(v.x, gb[at]), expert_bias(v.y, ub[at]));
+}
+
+kernel void expert_down_mxfp4(device const B *mid, device const uint *ids, device const float *weights,
+                              device const uint *w, device const uchar *scales, device const B *bias,
+                              device B *x, NCM_P, NCM_GROUP, NCM_SG, NCM_LANE) {
+  uint F = p[0], H = p[1], K = p[2], n = (g.x * 4u + sg) * 2u;
+  float sum = 0.0f;
+  for (uint k = 0; k < K; ++k) {
+    uint slot = g.y * K + k;
+    ulong at = ulong(ids[slot]) * H + n;
+    float2 v = expert_mxfp4_pair(mid + ulong(slot) * F, F, lane, w, scales, at, w, scales, at + 1);
+    // Apply the bias once per selected expert, before its routing weight.
+    if (lane < 2u)
+      sum += float(B(float(expert_bias(v[lane], bias[at + lane])) * weights[slot]));
+  }
+  if (lane < 2u) {
+    ulong at = ulong(g.y) * H + n + lane;
+    x[at] = B(float(x[at]) + float(B(sum)));
+  }
+}
+
 // GGUF stores a whole [experts, outputs, inputs] tensor in one format.
 // The type is uniform across the dispatch but can differ between up and down.
 static inline Packed16 ncm_slice(device const uchar *codes, uint index, uint type) {
@@ -687,11 +748,12 @@ struct ncm_mxfp4_row {
 
 // x [rows, k] BF16 (rows of the run from row on, limit of them valid in
 // 16-row tiles) times 64 rows of W, each thread decoding half of the channel
-// source points at.
+// source points at. A map gathers token rows for a shared expert plan.
 template <typename Row>
 static inline void ncm_mm_accumulate(device const B *x, thread Row &source, uint k,
                                      uint row, uint limit, threadgroup B *weights,
-                                     uint sg, uint lane, thread F8 (&acc)[4]) {
+                                     uint sg, uint lane, thread F8 (&acc)[4],
+                                     device const uint *map = nullptr) {
   uint index = sg * 32 + lane, channel = index >> 1, shift = (index & 1) * 32;
 #define FETCH(first) source.fetch((first) + shift);
 #define STORE(tile)                                                            \
@@ -709,8 +771,10 @@ static inline void ncm_mm_accumulate(device const B *x, thread Row &source, uint
   uint2 at = ncm_fragment(lane);
   bool active = sg * 16 < limit;
   uint input_row = active ? row + sg * 16 + at.y : row;
-  device const B *x0 = x + ulong(input_row) * k + at.x;
-  device const B *x1 = x0 + 8 * ulong(k);
+  uint r0 = map ? map[input_row] : input_row;
+  uint r1 = map ? map[input_row + 8u] : input_row + 8u;
+  device const B *x0 = x + ulong(r0) * k + at.x;
+  device const B *x1 = x + ulong(r1) * k + at.x;
   B4 current[4][2], next[4][2];
 #pragma clang loop unroll(full)
   for (uint j = 0; j < 4; j++)
@@ -852,6 +916,69 @@ kernel void ncm_expert_mm_mxfp4(device const B *x, device const uint *runs,
   ncm_mm_accumulate(x, source, k, row, limit, weights, sg, lane, acc);
   if (sg * 16 < limit)
     ncm_mm_store(out, acc, n, row, col, down, as_type<float>(p[3]), sg, lane);
+}
+
+// Shared expert plans use one word per run and a tile-to-expert table.
+// Gate and up gather the same token rows. Keep the first result in registers
+// and reuse the threadgroup tile for the second. Down reads packed rows.
+// p: input width, output width. Grid (output width / 64, run bound), width 128.
+template <bool GLU>
+static inline void expert_mxfp4_mm(device const B *x, device const uint *w, device const uchar *s,
+                                    device const B *bias, device B *out, device const uint *owner,
+                                    device const uint *runs, device const uint *uw,
+                                    device const uchar *us, device const B *ub, device const uint *map,
+                                    constant uint *p, uint3 g, uint sg, uint lane,
+                                    threadgroup B *weights) {
+  if (g.y >= runs[0])
+    return;
+  uint run = runs[1u + g.y], tile = run & 0xffffffu, expert = owner[tile];
+  uint row = tile * NCM_TILE_ROWS, limit = (run >> 24) * NCM_TILE_ROWS;
+  uint k = p[0], n = p[1], col = g.x * 64u, channel = col + sg * 16 + lane / 2;
+  uint2 at = ncm_fragment(lane);
+  ulong first = ulong(expert) * n + col + at.x;
+  F8 acc[4];
+  B8 gates[4];
+  ncm_mxfp4_row source(w, s, expert, k, n, channel);
+  ncm_mm_accumulate(x, source, k, row, limit, weights, sg, lane, acc, map);
+  if constexpr (GLU) {
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < 4; ++j)
+#pragma clang loop unroll(full)
+      for (uint i = 0; i < 8; ++i)
+        gates[j][i] = expert_bias(acc[j][i], bias[first + j * 16 + i % 4]);
+    ncm_mxfp4_row up(uw, us, expert, k, n, channel);
+    ncm_mm_accumulate(x, up, k, row, limit, weights, sg, lane, acc, map);
+  }
+  if (sg * 16 >= limit)
+    return;
+  ulong base = ulong(row + sg * 16 + at.y) * n + col + at.x;
+#pragma clang loop unroll(full)
+  for (uint j = 0; j < 4; ++j)
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 8; ++i) {
+      uint offset = j * 16 + i % 4;
+      B v = expert_bias(acc[j][i], (GLU ? ub : bias)[first + offset]);
+      if constexpr (GLU)
+        v = expert_clamped_glu(gates[j][i], v);
+      out[base + (i / 4) * 8 * n + offset] = v;
+    }
+}
+
+kernel void expert_glu_mxfp4_mm(device const B *x, device const uint *gw, device const uchar *gs,
+                                device const B *gb, device B *mid, device const uint *owner,
+                                device const uint *runs, device const uint *uw, device const uchar *us,
+                                device const B *ub, device const uint *map,
+                                NCM_P, NCM_GROUP, NCM_SG, NCM_LANE) {
+  threadgroup B weights[2 * NCM_TILE];
+  expert_mxfp4_mm<true>(x, gw, gs, gb, mid, owner, runs, uw, us, ub, map, p, g, sg, lane, weights);
+}
+
+kernel void expert_down_mxfp4_mm(device const B *mid, device const uint *w, device const uchar *s,
+                                 device const B *bias, device B *out, device const uint *owner,
+                                 device const uint *runs, NCM_P, NCM_GROUP, NCM_SG, NCM_LANE) {
+  threadgroup B weights[2 * NCM_TILE];
+  expert_mxfp4_mm<false>(mid, w, s, bias, out, owner, runs, nullptr, nullptr, nullptr, nullptr,
+                         p, g, sg, lane, weights);
 }
 
 // The same grouped product on GGUF blocks. Fetch two consecutive slices for

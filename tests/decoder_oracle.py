@@ -19,6 +19,7 @@ them in an exclusive window. yarn prints the loss on this repository's text with
 that mlx-lm gives YaRN's sine and cosine and with none, for checkpoints that
 name one the references don't read (docs/runtime.md#shared-decoder).
 """
+import json
 from pathlib import Path
 import sys
 
@@ -37,8 +38,13 @@ def tokenizer(model):
 
 def sequences(model):
     """(IDs, prompt length): a chat, one odd chunk, and more than two chunks."""
-    from transformers import AutoTokenizer
     tok = tokenizer(model)
+    if json.loads((Path(model) / "config.json").read_text())["model_type"] == "gpt_oss":
+        # Unpack only selected experts. Cover a single step and a prompt
+        # longer than the 128-key local window, without an enormous FP32 head.
+        code = tok.encode((ROOT / "src/scratch_pool.c").read_text()).ids
+        return [(code[:n + STEPS], n) for n in (1, 129)]
+    from transformers import AutoTokenizer
     prose = tok.encode("".join((ROOT / f"docs/{name}.md").read_text()
                                for name in ("adding-a-model", "commands"))).ids
     code = tok.encode((ROOT / "src/scratch_pool.c").read_text()).ids
@@ -73,11 +79,17 @@ def to_f32(net):
 
         def weight(self, rows=...):
             m = self._m
+            if getattr(m, "mode", None) == "mxfp4":
+                return mx.dequantize(m.weight[rows], m.scales[rows], group_size=m.group_size,
+                                     bits=m.bits, mode=m.mode, dtype=mx.float32)
             return mx.dequantize(m.weight[rows], m.scales[rows].astype(mx.float32),
                                  m.biases[rows].astype(mx.float32), m.group_size, m.bits)
 
         def __call__(self, x):
-            return self.weight(x) if self.embedding else x @ self.weight().T
+            if self.embedding:
+                return self.weight(x)
+            y = x @ self.weight().T
+            return y + self._m.bias if "bias" in self._m else y
 
         def as_linear(self, x):
             return x @ self.weight().T
@@ -97,7 +109,10 @@ def to_f32(net):
                 parts.append(rows[mx.array(np.flatnonzero(ids == e))] @ self.weight(int(e)).T)
                 mx.eval(parts[-1])
             y = mx.concatenate(parts)[mx.array(np.argsort(order))]
-            return y.reshape(*indices.shape, 1, -1)
+            y = y.reshape(*indices.shape, 1, -1)
+            if "bias" in self._m:
+                y = y + mx.expand_dims(self._m.bias[indices], -2)
+            return y
 
     kinds = {nn.QuantizedLinear: Dense, nn.QuantizedEmbedding: Dense, QuantizedMultiLinear: Heads,
              QuantizedSwitchLinear: Experts}
@@ -122,8 +137,13 @@ def f32_logits(model, sequences, *, gpu=False):
     body = net.model
     rows = [body.embed_tokens(mx.array(ids)[None]) for ids in sequences]
     masks = [create_attention_mask(h, None, return_array=True) for h in rows]
+    local = None
+    if net.args.model_type == "gpt_oss":
+        local = [create_attention_mask(h, None, window_size=net.args.sliding_window,
+                                       return_array=True) for h in rows]
     for i in range(len(body.layers)):
-        rows = [body.layers[i](h, mask, None) for h, mask in zip(rows, masks)]
+        use = local if local and body.layer_types[i] == "sliding_attention" else masks
+        rows = [body.layers[i](h, mask, None) for h, mask in zip(rows, use)]
         mx.eval(rows)
         body.layers[i] = None
         mx.clear_cache()

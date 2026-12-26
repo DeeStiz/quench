@@ -118,10 +118,46 @@ static int shared(decoder *e, qd_matrix *out, const char *stem, const char *name
   return 0;
 }
 
+static int handle(decoder *e, const char *stem, const char *field, uint32_t *out) {
+  char full[160];
+  snprintf(full, sizeof full, "%s%s", stem, field);
+  const qd_bound_tensor *t = bound(e, full);
+  if (!t)
+    return -1;
+  *out = t->handle;
+  return 0;
+}
+
+static int bind_mxfp4(decoder *e, const char *s, qd_expert_layer *x) {
+  if (shared(e, &x->router, s, "mlp.router", e->g.c.hidden) ||
+      handle(e, s, "mlp.router.bias", &x->bias))
+    return -1;
+  qd_matrix *banks[] = {&x->gate, &x->up, &x->down};
+  const char *const names[] = {"gate_proj", "up_proj", "down_proj"};
+  for (int i = 0; i < 3; ++i) {
+    char stem[128];
+    snprintf(stem, sizeof stem, "%smlp.experts.%s.", s, names[i]);
+    qd_matrix *m = banks[i];
+    m->bits = 4;
+    m->group = 32;
+    if (handle(e, stem, "weight", &m->weight) || handle(e, stem, "scales", &m->scales) ||
+        handle(e, stem, "bias", &m->biases))
+      return -1;
+  }
+  return 0;
+}
+
 static int bind_attention(decoder *e, qd_decoder_layer *l, const char *s) {
   const qd_decoder_config *c = &e->g.c;
   uint32_t H = c->hidden;
   if (matrix(e, &l->o, s, "self_attn.o_proj", c->heads * c->head_dim))
+    return -1;
+  if (c->sliding_window &&
+      (handle(e, s, "self_attn.sinks", &l->sinks) ||
+       handle(e, s, "self_attn.q_proj.bias", &l->q_bias) ||
+       handle(e, s, "self_attn.k_proj.bias", &l->k_bias) ||
+       handle(e, s, "self_attn.v_proj.bias", &l->v_bias) ||
+       handle(e, s, "self_attn.o_proj.bias", &l->o_bias)))
     return -1;
   if (!c->latent)
     return matrix(e, &l->q, s, "self_attn.q_proj", H) ||
@@ -148,6 +184,8 @@ static int bind_mlp(decoder *e, uint32_t layer, qd_decoder_layer *l, const char 
     qd_expert_layer *x = &l->experts;
     if (c->exl3)
       return qd_expert_bind_exl3(e->weights, s, x, e->g.error, sizeof e->g.error);
+    if (c->mxfp4)
+      return bind_mxfp4(e, s, x);
     if (!c->softmax) {
       snprintf(full, sizeof full, "%smlp.gate.e_score_correction_bias", s);
       const qd_bound_tensor *bias = bound(e, full);
@@ -346,7 +384,7 @@ static int decode(decoder *e, const qd_rows_job *j, const qd_turn_state *ts) {
     if (drafts > most)
       drafts = most;
     block_start = e->run.pos;
-    if (drafts && e->g.c.exl3)
+    if (drafts && (e->g.c.exl3 || e->g.c.sliding_window))
       drafts = qd_decoder_exl3_drafts(block_start, drafts);
     row = 0;
     verified = drafts != 0;
@@ -458,6 +496,13 @@ static int prewarm(decoder *e) {
                 prewarm_step(e, QD_DECODER_VERIFY_ROWS, QD_DECODER_VERIFY));
   for (int i = 0; !status && i < 3; ++i)
     status = stage_compile_pipelines(sets[i], n[i]);
+  // The one-row graph already compiled the sink and expert step kernels.
+  // Keep extra prompt pipelines out of other families' startup paths.
+  if (!status && e->g.c.mxfp4) {
+    static const char *const prompt[] = {
+        "decoder_prefill_64_sinks", "expert_glu_mxfp4_mm", "expert_down_mxfp4_mm"};
+    status = stage_compile_pipelines(prompt, sizeof prompt / sizeof *prompt);
+  }
   for (uint32_t i = 0; !status && i < e->g.c.layers; ++i) {
     const qd_decoder_layer *l = &e->g.layer[i];
     const qd_decoder_matrix *all[] = {&l->q, &l->k, &l->v, &l->o, &l->gate, &l->up, &l->down};

@@ -65,6 +65,33 @@ kernel void decoder_kv_heads(device const B *k, device const B *w, device const 
   rotate_head(k + src, w, frequencies, kc + dst, p, g, tid, simds, sg, sums);
 }
 
+// One lane per rotary pair of a 64-wide head. The projection bias and
+// YaRN input scaling each round to BF16 before RoPE. V takes only its bias.
+// p: first position, query heads (0 for cache only), KV heads, YaRN scale.
+kernel void decoder_biased_heads(device const B *q, device const B *k, device const B *v,
+                                 device const B *qb, device const B *kb, device const B *vb,
+                                 device const float *frequencies, device B *qr, device B *kc,
+                                 device B *vc, DECODER_P, DECODER_GROUP, DECODER_TID) {
+  bool key = g.x >= p[1];
+  uint head = key ? g.x - p[1] : g.x, heads = key ? p[2] : p[1];
+  uint col = head * 64u + tid;
+  ulong src = ulong(g.y) * heads * 64u + col;
+  ulong dst = key ? src + ulong(p[0]) * heads * 64u : src;
+  if (key) {
+    vc[dst] = B(float(v[src]) + float(vb[col]));
+    vc[dst + 32] = B(float(v[src + 32]) + float(vb[col + 32]));
+  }
+  device const B *x = key ? k : q, *bias = key ? kb : qb;
+  device B *out = key ? kc : qr;
+  float scale = as_type<float>(p[3]);
+  float a = float(B(float(B(float(x[src]) + float(bias[col]))) * scale));
+  float b = float(B(float(B(float(x[src + 32]) + float(bias[col + 32]))) * scale));
+  float angle = float(p[0] + g.y) * frequencies[tid];
+  float s = sin(angle), c = cos(angle);
+  out[dst] = B(a * c - b * s);
+  out[dst + 32] = B(a * s + b * c);
+}
+
 // x += update, then normed = RMSNorm(x) with weight next.
 // p: H, eps. Grid (1, rows, 1), width 256.
 kernel void decoder_residual_norm(device B *x, device const B *update, device const B *next,

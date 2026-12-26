@@ -13,20 +13,27 @@ constant float SCALE = 0.125f; // 1 / sqrt(64)
 // Below every score, and finite: fast::exp promises nothing for infinities.
 constant float LOWEST = -1e30f;
 
+// The current key counts toward the window. A zero window keeps all keys.
+inline uint first_visible(uint position, uint window) {
+  return window && position >= window ? position + 1u - window : 0u;
+}
+
 // One SIMD group scores HEADS query heads of one key/value head against its
 // part of the row's keys, four keys at a time; a lane holds two channels. A
 // row's result does not depend on the other rows of its dispatch.
 // Records: 64 sums, the highest score and the total, per head and part.
 // p: position, parts, heads, KV heads.
 // Grid (heads / (HEADS * SIMD groups), parts, rows).
-template <uint HEADS>
+template <uint HEADS, bool SINKS>
 inline void decoder_spans(device const B *q, device const B *k, device const B *v,
-                          device float *records, constant uint *p, uint3 g, uint sg, uint lane,
-                          uint simds) {
+                          device const B *sinks, device float *records, constant uint *p,
+                          uint3 g, uint sg, uint lane, uint simds) {
   typedef vec<B, 2> B2;
   uint keys = p[0] + g.z + 1u, parts = p[1], heads = p[2], kv_heads = p[3];
   uint head = (g.x * simds + sg) * HEADS, stride = kv_heads * 64u;
-  uint first = uint(ulong(keys) * g.y / parts), stop = uint(ulong(keys) * (g.y + 1u) / parts);
+  uint base = SINKS ? first_visible(keys - 1u, p[4]) : 0u;
+  uint first = base + uint(ulong(keys - base) * g.y / parts);
+  uint stop = base + uint(ulong(keys - base) * (g.y + 1u) / parts);
   uint col = lane * 2u, at = head / (heads / kv_heads) * 64u + col;
   float2 query[HEADS], sum[HEADS];
   float peak[HEADS], total[HEADS];
@@ -34,8 +41,9 @@ inline void decoder_spans(device const B *q, device const B *k, device const B *
   for (uint h = 0; h < HEADS; ++h) {
     query[h] = float2(*(device const B2 *)(q + (ulong(g.z) * heads + head + h) * 64u + col)) * SCALE;
     sum[h] = 0.0f;
-    peak[h] = LOWEST;
-    total[h] = 0.0f;
+    // The sink contributes one score with no value, once across all parts.
+    peak[h] = SINKS && !g.y ? float(sinks[head + h]) : LOWEST;
+    total[h] = SINKS && !g.y ? 1.0f : 0.0f;
   }
   for (uint t = first; t < stop; t += 4u) {
     // Past the end the last key repeats, with a weight of zero.
@@ -81,10 +89,17 @@ inline void decoder_spans(device const B *q, device const B *k, device const B *
   kernel void NAME(device const B *q, device const B *k, device const B *v,                        \
                    device float *records, DECODER_P, DECODER_GROUP, DECODER_SG, DECODER_LANE,      \
                    uint simds [[simdgroups_per_threadgroup]]) {                                    \
-    decoder_spans<HEADS>(q, k, v, records, p, g, sg, lane, simds);                                 \
+    decoder_spans<HEADS, false>(q, k, v, q, records, p, g, sg, lane, simds);                       \
   }
 DECODER_SPANS(decoder_spans_64, 1)
 DECODER_SPANS(decoder_spans_64_quad, 4)
+
+kernel void decoder_spans_64_sinks(device const B *q, device const B *k, device const B *v,
+                                   device const B *sinks, device float *records, DECODER_P,
+                                   DECODER_GROUP, DECODER_SG, DECODER_LANE,
+                                   uint simds [[simdgroups_per_threadgroup]]) {
+  decoder_spans<4, true>(q, k, v, sinks, records, p, g, sg, lane, simds);
+}
 
 // Merge the parts of each head. p: parts, heads. Grid (heads, rows, 1), width 64.
 kernel void decoder_merge_64(device const float *records, device B *out, DECODER_P, DECODER_GROUP,
@@ -115,9 +130,10 @@ inline auto linear_result(thread Op &op, thread L &, thread R &) {
   return op.template get_destination_cooperative_tensor<L, R, float, int, Layout::linear>();
 }
 
-kernel void decoder_prefill_64(device const B *q, device const B *k, device const B *v,
-                               device B *out, DECODER_P, DECODER_GROUP, DECODER_SG, DECODER_LANE,
-                               uint simds [[simdgroups_per_threadgroup]]) {
+template <bool SINKS>
+inline void prefill_64(device const B *q, device const B *k, device const B *v,
+                       device const B *sinks, device B *out, constant uint *p, uint3 g,
+                       uint sg, uint lane, uint simds) {
   uint past = p[0], count = p[1], heads = p[2], kv_heads = p[3];
   uint head = g.x * simds + sg, first = g.y * 32u;
   if (first >= count)
@@ -141,15 +157,18 @@ kernel void decoder_prefill_64(device const B *q, device const B *k, device cons
   auto val = values.slice(kv, 0);
   auto acc = linear_result(value_op, prob, val);
   uint row = first + scores.get_multidimensional_index(ushort(0))[1];
-  float peak = LOWEST, total = 0;
+  uint window = SINKS ? p[4] : 0u;
+  uint begin = first_visible(past + first, window) & ~31u;
+  uint low = first_visible(past + row, window);
+  float peak = SINKS ? float(sinks[head]) * KV_LOG2E : LOWEST, total = SINKS ? 1.0f : 0.0f;
   for (ushort i = 0; i < 64; ++i)
     acc[i] = 0;
-  for (uint t = 0; t < limit; t += 32) {
+  for (uint t = begin; t < limit; t += 32) {
     auto key = keys.slice(kv, t);
     score_op.run(a, key, scores);
     float next = peak;
     for (ushort i = 0; i < 32; ++i) {
-      scores[i] = t + i <= past + row ? scores[i] * (SCALE * KV_LOG2E) : LOWEST;
+      scores[i] = t + i >= low && t + i <= past + row ? scores[i] * (SCALE * KV_LOG2E) : LOWEST;
       next = max(next, scores[i]);
     }
     float keep = fast::exp2(peak - next);
@@ -157,7 +176,7 @@ kernel void decoder_prefill_64(device const B *q, device const B *k, device cons
     // Match the baseline's four partial sums and XOR reduction order.
     float4 mass = 0;
     for (ushort i = 0; i < 32; ++i) {
-      float w = t + i <= past + row ? fast::exp2(scores[i] - peak) : 0.0f;
+      float w = t + i >= low && t + i <= past + row ? fast::exp2(scores[i] - peak) : 0.0f;
       prob[i] = w;
       mass[(i / 4) % 4] += w;
     }
@@ -177,9 +196,10 @@ kernel void decoder_prefill_64(device const B *q, device const B *k, device cons
 // Causal attention of a prompt chunk on the 16x32x16 matrix steps of
 // src/kv_tiles.h, one head and 16 rows per SIMD group.
 // p: past, rows, heads, KV heads. Grid (heads / SIMD groups, (rows + 15) / 16, 1).
-kernel void decoder_prefill_64(device const B *q, device const B *k, device const B *v,
-                               device B *out, DECODER_P, DECODER_GROUP, DECODER_SG, DECODER_LANE,
-                               uint simds [[simdgroups_per_threadgroup]]) {
+template <bool SINKS>
+inline void prefill_64(device const B *q, device const B *k, device const B *v,
+                       device const B *sinks, device B *out, constant uint *p, uint3 g,
+                       uint sg, uint lane, uint simds) {
   uint past = p[0], count = p[1], heads = p[2], kv_heads = p[3];
   uint head = g.x * simds + sg, first = g.y * 16u;
   uint2 at = kv_patch(lane);
@@ -194,8 +214,11 @@ kernel void decoder_prefill_64(device const B *q, device const B *k, device cons
     query[i] = kv_load_dev(q + base.x + i * 16u, q + base.y + i * 16u);
     sum[i] = F8(0.0f);
   }
-  float2 peak = LOWEST, total = 0.0f;
-  for (uint t = 0; t < limit; t += 32u) {
+  uint window = SINKS ? p[4] : 0u;
+  uint begin = first_visible(past + first, window) & ~31u;
+  uint2 low = uint2(first_visible(past + safe.x, window), first_visible(past + safe.y, window));
+  float2 peak = SINKS ? float(sinks[head]) * KV_LOG2E : LOWEST, total = SINKS ? 1.0f : 0.0f;
+  for (uint t = begin; t < limit; t += 32u) {
     // Past the end the last key repeats, and the mask drops it.
     ulong4 off = ulong4(min(t + at.y + uint4(0u, 8u, 16u, 24u), uint4(limit - 1u))) * stride + kv;
     F8 s[2] = {F8(0.0f), F8(0.0f)};
@@ -209,7 +232,8 @@ kernel void decoder_prefill_64(device const B *q, device const B *k, device cons
     for (uint f = 0; f < 2u; ++f)
 #pragma clang loop unroll(full)
       for (uint i = 0; i < 8u; ++i) {
-        seen[f][i] = t + f * 16u + at.x + (i & 3u) <= past + safe[i >> 2];
+        uint pos = t + f * 16u + at.x + (i & 3u);
+        seen[f][i] = pos >= low[i >> 2] && pos <= past + safe[i >> 2];
         s[f][i] = seen[f][i] ? s[f][i] * (SCALE * KV_LOG2E) : LOWEST;
         next[i >> 2] = max(next[i >> 2], s[f][i]);
       }
@@ -254,3 +278,15 @@ kernel void decoder_prefill_64(device const B *q, device const B *k, device cons
   }
 }
 #endif
+
+kernel void decoder_prefill_64(device const B *q, device const B *k, device const B *v,
+                               device B *out, DECODER_P, DECODER_GROUP, DECODER_SG, DECODER_LANE,
+                               uint simds [[simdgroups_per_threadgroup]]) {
+  prefill_64<false>(q, k, v, q, out, p, g, sg, lane, simds);
+}
+
+kernel void decoder_prefill_64_sinks(device const B *q, device const B *k, device const B *v,
+                                     device const B *sinks, device B *out, DECODER_P, DECODER_GROUP,
+                                     DECODER_SG, DECODER_LANE, uint simds [[simdgroups_per_threadgroup]]) {
+  prefill_64<true>(q, k, v, sinks, out, p, g, sg, lane, simds);
+}

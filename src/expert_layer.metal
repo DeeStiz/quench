@@ -1,6 +1,7 @@
 // Kernels of mixture-of-experts layers (src/expert_layer.h). The routers
 // and the products of a few rows are here; a prompt chunk plans its slots here
-// and multiplies them with src/staged.metal.
+// and multiplies them with src/staged.metal. MXFP4 steps and chunks share
+// the E2M1 decoder and the matrix tile in src/nemochonk_moe.metal.
 #include "step_products.h"
 
 #include "expert_runs.h"

@@ -47,9 +47,15 @@ static void read_stops(decoder_chat *c, const qt_tokenizer *t) {
 }
 
 static int render_with(const decoder_chat *c, const qt_tokenizer *t, const json_t *messages,
-                       const json_t *tools, bool thinking, bool generation_prompt, qt_ids *ids,
+                       const json_t *tools, int effort, bool generation_prompt, qt_ids *ids,
                        qc_buf *text, char *error, size_t size) {
-  json_t *variables = json_pack("{s:b}", "enable_thinking", thinking);
+  json_t *variables;
+  if (qt_format(t) == QD_ARCH_GPT_OSS) {
+    const char *level = effort == QC_EFFORT_LOW ? "low" : effort == QC_EFFORT_HIGH ? "high" : "medium";
+    variables = json_pack("{s:s}", "reasoning_effort", level);
+  } else {
+    variables = json_pack("{s:b}", "enable_thinking", effort != QC_EFFORT_OFF);
+  }
   if (!variables)
     return qc_fail(error, size, "out of memory");
   qc_template_input in = {.messages = messages, .tools = tools, .variables = variables,
@@ -66,11 +72,23 @@ static int render_with(const decoder_chat *c, const qt_tokenizer *t, const json_
 static int probe(decoder_chat *c, const qt_tokenizer *t, char *error, size_t size) {
   json_t *messages = json_pack("[{s:s,s:s}]", "role", "user", "content", "Hi");
   qt_ids ids = {0}, off = {0};
-  int status = messages ? render_with(c, t, messages, NULL, true, true, &ids, NULL, error, size)
+  int status = messages ? render_with(c, t, messages, NULL, QC_EFFORT_MEDIUM, true, &ids, NULL,
+                                      error, size)
                         : qc_fail(error, size, "out of memory");
+  if (qt_format(t) == QD_ARCH_GPT_OSS) {
+    static const char *const required[] = {"<|start|>", "<|end|>", "<|channel|>", "<|message|>",
+                                            "<|return|>", "<|endoftext|>", "<|call|>"};
+    for (size_t i = 0; !status && i < sizeof required / sizeof *required; ++i)
+      if (qt_special(t, required[i]) < 0)
+        status = qc_fail(error, size, "GPT-OSS tokenizer lacks %s", required[i]);
+    c->thinks = true;
+    qt_ids_free(&ids);
+    json_decref(messages);
+    return status;
+  }
   char refusal[256]; // a template may refuse to turn thinking off
-  bool plain = !status && !render_with(c, t, messages, NULL, false, true, &off, NULL, refusal,
-                                       sizeof refusal);
+  bool plain = !status && !render_with(c, t, messages, NULL, QC_EFFORT_OFF, true, &off, NULL,
+                                       refusal, sizeof refusal);
   uint32_t open = qc_special_id(t, "<think>"), close = qc_special_id(t, "</think>");
   for (size_t i = 0; !status && i < ids.count; ++i)
     if (ids.ids[i] == open || ids.ids[i] == close)
@@ -103,7 +121,8 @@ static const decoder_chat *chat_of(const qt_tokenizer *t, char *error, size_t si
       qc_fail(error, size, "out of memory");
     else if ((c->template = qc_template_open(qt_directory(t), error, size)) &&
              !probe(c, t, error, size)) {
-      read_stops(c, t);
+      if (qt_format(t) != QD_ARCH_GPT_OSS)
+        read_stops(c, t);
       *kept = (qt_extra){c, close_chat};
       c = NULL;
     }
@@ -131,7 +150,7 @@ static uint32_t reasoning_close_id(const qt_tokenizer *t) { return qc_special_id
 static int render(const qt_tokenizer *t, qc_segments *s, const json_t *messages,
                   const json_t *tools, const qc_options *o, qt_ids *ids, qc_buf *text) {
   const decoder_chat *c = chat_of(t, s->error, s->error_size);
-  s->failed = !c || render_with(c, t, messages, tools, o->effort != QC_EFFORT_OFF,
+  s->failed = !c || render_with(c, t, messages, tools, o->effort,
                                 o->generation_prompt, ids, text, s->error, s->error_size);
   return s->failed ? -1 : 0;
 }
@@ -368,4 +387,110 @@ const qc_chat_ops qc_qwen3_chat_ops = {
     .parser_init = parser_init,
     .parser_push = parser_push,
     .read_call = read_call,
+};
+
+// ---- GPT-OSS (Harmony) ------------------------------------------------------
+// The prompt supplies the first <|start|>assistant. The model writes a channel
+// header before each message. <|end|> separates messages within one reply.
+static uint32_t harmony_stops(const qt_tokenizer *t, uint32_t stops[3]) {
+  stops[0] = qc_special_id(t, "<|return|>");
+  stops[1] = qc_special_id(t, "<|endoftext|>");
+  stops[2] = qc_special_id(t, "<|call|>");
+  return 3;
+}
+
+static uint32_t harmony_close(const qt_tokenizer *t) {
+  return qc_special_id(t, "<|end|>");
+}
+
+static int harmony_render(const qt_tokenizer *t, qc_segments *s, const json_t *messages,
+                          const json_t *tools, const qc_options *o, qt_ids *ids, qc_buf *text) {
+  if (tools && !json_is_null(tools) && (!json_is_array(tools) || json_array_size(tools)))
+    return qc_seg_bad(s, "GPT-OSS does not support tools");
+  size_t i;
+  json_t *message;
+  json_array_foreach((json_t *)messages, i, message) {
+    const char *role = qc_role_of(message);
+    const json_t *calls = json_object_get(message, "tool_calls");
+    if ((role && !strcmp(role, "tool")) ||
+        (calls && !json_is_null(calls) && (!json_is_array(calls) || json_array_size(calls))))
+      return qc_seg_bad(s, "GPT-OSS does not support tool messages");
+    if (!role || (strcmp(role, "user") && strcmp(role, "assistant") &&
+                  (i || (strcmp(role, "system") && strcmp(role, "developer")))))
+      return qc_seg_bad(s, "GPT-OSS takes user and assistant turns with an optional initial "
+                           "system or developer message");
+  }
+  return render(t, s, messages, NULL, o, ids, text);
+}
+
+static void harmony_init(qc_parser *p, const qt_tokenizer *t, int in_reasoning) {
+  (void)in_reasoning;
+  uint32_t stops[3];
+  harmony_stops(t, stops);
+  p->im_end = stops[0];
+  p->eos = stops[1];
+  p->call_close = stops[2];
+  p->call_open = UINT32_MAX;
+  p->think_close = harmony_close(t);
+  p->msg_model = qc_special_id(t, "<|start|>");
+  p->channel = qc_special_id(t, "<|channel|>");
+  p->text_open = qc_special_id(t, "<|message|>");
+  p->constrain = qc_special_id(t, "<|constrain|>");
+  p->state = QC_HARMONY_FIRST;
+}
+
+static bool header_is(const qc_parser *p, const char *name) {
+  return p->held.len == strlen(name) && !memcmp(p->held.data, name, p->held.len);
+}
+
+static int harmony_push(qc_parser *p, uint32_t id) {
+  if (id == p->im_end || id == p->eos || id == p->call_close)
+    return 1;
+  bool body = p->state == QC_REASONING || p->state == QC_CONTENT;
+  if (id == p->think_close) {
+    if (body)
+      qc_parser_flush(p, 1);
+    p->held.len = 0;
+    p->state = QC_HARMONY_START;
+    return 0;
+  }
+  if (body && id != p->msg_model && id != p->channel && id != p->text_open && id != p->constrain)
+    return qc_parser_push_default(p, id);
+
+  // A role or channel may span several ordinary tokens. Skip an unknown
+  // channel, recipient or malformed header through the end of its message.
+  int next = QC_HARMONY_SKIP;
+  if (body) {
+    qc_parser_flush(p, 1);
+  } else if (id == p->msg_model && p->state == QC_HARMONY_START) {
+    next = QC_HARMONY_ROLE;
+  } else if (id == p->channel) {
+    if (p->state == QC_HARMONY_FIRST || (p->state == QC_HARMONY_ROLE && header_is(p, "assistant")))
+      next = QC_HARMONY_CHANNEL;
+  } else if (id == p->text_open && p->state == QC_HARMONY_CHANNEL) {
+    if (header_is(p, "analysis"))
+      next = QC_REASONING;
+    else if (header_is(p, "final"))
+      next = QC_CONTENT;
+  } else if (p->state == QC_HARMONY_ROLE || p->state == QC_HARMONY_CHANNEL) {
+    size_t len;
+    const uint8_t *bytes = qt_bytes(p->t, id, &len);
+    if (!bytes)
+      return -1;
+    if (p->held.len + len <= strlen("assistant"))
+      return qc_buf_put(&p->held, bytes, len);
+  }
+  p->held.len = 0;
+  p->state = next;
+  return 0;
+}
+
+const qc_chat_ops qc_gpt_oss_chat_ops = {
+    .format = QD_ARCH_GPT_OSS,
+    .prepare = prepare,
+    .stop_ids = harmony_stops,
+    .reasoning_close_id = harmony_close,
+    .render = harmony_render,
+    .parser_init = harmony_init,
+    .parser_push = harmony_push,
 };

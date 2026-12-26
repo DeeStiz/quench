@@ -33,6 +33,7 @@ static inline unsigned qd_optimization_operations(qd_arch arch) {
       [QD_ARCH_QWEN3] = QD_OPT_CHUNK,
       [QD_ARCH_LLAMA] = QD_OPT_CHUNK,
       [QD_ARCH_GLM] = QD_OPT_CHUNK,
+      [QD_ARCH_GPT_OSS] = QD_OPT_CHUNK,
   };
   return arch > QD_ARCH_UNKNOWN && arch < QD_ARCH_COUNT ? operations[arch] : 0;
 }

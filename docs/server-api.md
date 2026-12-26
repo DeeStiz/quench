@@ -232,6 +232,7 @@ A tool with `defer_loading: true` stays out of the prompt until a `tool_addition
 | LFM3 | On or off | `high`, `none` | `high` |
 | Qwen3 | On or off | `high`, `none` | `high` |
 | GLM-4.7-Flash | On or off | `high`, `none` | `high` |
+| GPT-OSS | Levels | `high`, `medium`, `low` | `medium` |
 | Qwen3.5 4B, Ornith-1.5 | On or off | `high`, `none` | `high` |
 | Qwen3.5 0.8B | On or off | `high`, `none` | `none` |
 | Gemma 4 | On or off | `high`, `none` | `none` |

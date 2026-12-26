@@ -401,6 +401,31 @@ static uint32_t glimmer_reply(reply *r) {
   return start;
 }
 
+// ---- GPT-OSS (Harmony) ------------------------------------------------------------
+
+static uint32_t harmony_message(reply *r, const char *channel, uint32_t body) {
+  return marker(r, "<|channel|>", text(r, channel, marker(r, "<|message|>", body)));
+}
+
+static uint32_t harmony_reply(reply *r) {
+  if (r->count) {
+    qc_fail(r->error, r->error_size, "GPT-OSS does not support tools");
+    return QG_NONE;
+  }
+  bar(r, "<|start|>");
+  bar(r, "<|channel|>");
+  bar(r, "<|message|>");
+  bar(r, "<|constrain|>");
+  uint32_t end = marker(r, "<|return|>", QG_END);
+  uint32_t body = r->content == QG_NONE ? free_text(r, "<|end|>", end)
+                                         : qg_call(r->g, r->content, end);
+  uint32_t final = harmony_message(r, "final", body);
+  if (!r->f->in_reasoning)
+    return final;
+  uint32_t next = marker(r, "<|start|>", text(r, "assistant", final));
+  return qg_or(r->g, final, harmony_message(r, "analysis", through(r, "<|end|>", next)));
+}
+
 // ---- Any family ---------------------------------------------------------------------
 
 static uint32_t (*const k_replies[QD_ARCH_COUNT])(reply *) = {
@@ -415,6 +440,7 @@ static uint32_t (*const k_replies[QD_ARCH_COUNT])(reply *) = {
     [QD_ARCH_QWEN3] = decoder_reply,
     [QD_ARCH_LLAMA] = llama_reply,
     [QD_ARCH_GLM] = glm_reply,
+    [QD_ARCH_GPT_OSS] = harmony_reply,
 };
 
 int qc_has_reply_grammar(int format) {

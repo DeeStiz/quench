@@ -64,7 +64,12 @@ enum {
   QC_CALL,
   QC_AFTER_CALL,
   QC_INK_IDLE,
-  QC_INK_HEADER
+  QC_INK_HEADER,
+  QC_HARMONY_FIRST,
+  QC_HARMONY_START,
+  QC_HARMONY_ROLE,
+  QC_HARMONY_CHANNEL,
+  QC_HARMONY_SKIP
 };
 
 typedef struct qc_chat_ops qc_chat_ops;
@@ -78,7 +83,8 @@ struct qc_parser {
   int content_started; // Llama: the reply has more than spaces
   uint32_t think_open, think_close, call_open, call_close, im_end, eos;
   uint32_t msg_model, text_open, tool_err_open, tool_text_open, end_msg;
-  qc_buf held; // undelivered bytes of the current channel
+  uint32_t channel, constrain; // Harmony
+  qc_buf held; // undelivered bytes of the current channel or its header
   qc_buf call; // the current tool call's text
   uint32_t calls, reasoning_tokens;
   size_t call_split; // Mistral 5: offset of [ARGS] in call, or SIZE_MAX
@@ -137,6 +143,7 @@ extern const qc_chat_ops qc_lfm3_chat_ops;
 extern const qc_chat_ops qc_qwen3_chat_ops;
 extern const qc_chat_ops qc_llama_chat_ops;
 extern const qc_chat_ops qc_glm_chat_ops;
+extern const qc_chat_ops qc_gpt_oss_chat_ops;
 // The protocol registered for a tokenizer format (qd_arch), or NULL.
 const qc_chat_ops *qc_chat_ops_for_format(int format);
 

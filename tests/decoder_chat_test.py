@@ -11,6 +11,7 @@ import sys
 import tempfile
 
 import chat_template_test as base
+from chat_grammar_test import FAMILIES, HARMONY
 
 USER = {"role": "user", "content": "Hi"}
 TOOL = [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}]
@@ -98,10 +99,30 @@ GLM = [
 ]
 
 
+OSS = ("gpt_oss", "GptOssForCausalLM")
+FINAL = "<|channel|>final<|message|>"
+ANALYSIS = "<|channel|>analysis<|message|>"
+NEXT = "<|end|><|start|>assistant"
+HARMONY_REPLIES = [
+    (HARMONY, True, ANALYSIS + "why" + NEXT + FINAL + "yes<|return|>no", answer("yes", "why")),
+    (HARMONY, True, ANALYSIS + "unfinished", answer("", "unfinished")),
+    (HARMONY, True, ANALYSIS + "ok" + NEXT + "<|channel|>fin", answer("", "ok")),
+    (HARMONY, True, "<|channel|>commentary<|message|>skip" + NEXT + FINAL + "ok", answer("ok")),
+    (HARMONY, True, ANALYSIS + "a" + NEXT + ANALYSIS + "b" + NEXT + FINAL + "yes", answer("yes", "ab")),
+    (HARMONY, False, FINAL + "«<|end|>»", answer("<|end|>")),
+    *((HARMONY, True, FINAL + "ok" + stop + "extra", answer("ok"))
+      for stop in ("<|return|>", "<|endoftext|>", "<|call|>")),
+    *((HARMONY, True, header + "hidden", answer()) for header in (
+        "no channel", "<|channel|>final to=functions.test<|message|>",
+        "<|end|><|start|>user" + FINAL, " to=functions.test" + FINAL, "<|message|>")),
+]
+
+
 def main(cli):
     names = ("</think>", "<tool_call>", "</tool_call>", "<|endoftext|>", "<|python_tag|>",
              "<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>")
-    base.CONTROL.update({name: 260 + i for i, name in enumerate(names)})
+    names += tuple(s for s in FAMILIES["gpt_oss"][1] if s not in names)
+    base.CONTROL.update({name: 256 + len(base.CONTROL) + i for i, name in enumerate(names)})
     failures = []
     with tempfile.TemporaryDirectory() as tmp:
         def ask(number, template, line, family=("qwen3", "Qwen3ForCausalLM")):
@@ -109,7 +130,7 @@ def main(cli):
             base.write_checkpoint(root, {"chat_template": template}, {})
             (root / "config.json").write_text(json.dumps(
                 {"model_type": family[0], "architectures": [family[1]],
-                 "eos_token_id": base.CONTROL["<|im_end|>"]}))
+                 "eos_token_id": base.CONTROL["<|return|>" if family[0] == "gpt_oss" else "<|im_end|>"]}))
             run = subprocess.run([cli, str(root)], input=json.dumps(line) + "\n", text=True,
                                  capture_output=True)
             return json.loads(run.stdout) if run.returncode == 0 else {"error": run.stderr}
@@ -119,11 +140,28 @@ def main(cli):
                   else got.get("ids") == base.ids_of(want))
             if not ok:
                 failures.append((template, more, want, got))
+        history = [{"role": "assistant", "content": "ok", "reasoning_content": "old"},
+                   {"role": "user", "content": "<|end|>"}]
+        for i, (more, want) in enumerate([
+            ({"messages": history}, "<|start|>system<|message|>Reasoning: medium<|end|>"
+             "<|start|>assistant<|channel|>final<|message|>ok<|end|>"
+             "<|start|>user<|message|>«<|end|>»<|end|><|start|>assistant"),
+            ({"tools": TOOL}, ValueError("does not support tools")),
+            ({"messages": [USER, {"role": "tool", "content": "ok"}]}, ValueError("tool messages")),
+            ({"messages": [{"role": "assistant", "tool_calls": TOOL}]}, ValueError("tool messages")),
+            ({"messages": [USER, {"role": "system", "content": "late"}]}, ValueError("initial system")),
+        ]):
+            got = ask(f"oss-{i}", HARMONY, {"messages": [USER], **more}, OSS)
+            ok = (str(want) in got.get("error", "") if isinstance(want, ValueError)
+                  else got.get("ids") == base.ids_of(want))
+            if not ok:
+                failures.append((HARMONY, more, want, got))
         families = [("qwen3", "Qwen3ForCausalLM", TOOL)] * len(REPLIES)
         families += [("qwen3_moe", "Qwen3MoeForCausalLM", TOOL)] * len(REPLIES)
         families += [("llama", "LlamaForCausalLM", TOOL)] * len(LLAMA)
         families += [("glm4_moe_lite", "Glm4MoeLiteForCausalLM", GLM_TOOL)] * len(GLM)
-        cases = zip(REPLIES + REPLIES + LLAMA + GLM, families, strict=True)
+        families += [(*OSS, [])] * len(HARMONY_REPLIES)
+        cases = zip(REPLIES + REPLIES + LLAMA + GLM + HARMONY_REPLIES, families, strict=True)
         for i, ((template, thinks, reply, want), (*family, tools)) in enumerate(cases, len(PROMPTS)):
             got = ask(i, template, {"parse": base.ids_of(reply), "tools": tools, "reasoning": thinks}, family)
             got = {**got, "content": got.get("content", "").strip(),

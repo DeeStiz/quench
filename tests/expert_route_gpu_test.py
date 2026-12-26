@@ -5,7 +5,8 @@ from pathlib import Path
 import numpy as np
 
 from ggml_experts_gpu_test import EXPERTS, bank, sigmoid_linear, types
-from matrix_kernels_test import from_bf16, open_library, to_bf16
+from matrix_kernels_test import from_bf16, open_library, rounded, to_bf16
+from nemochonk_mlx_gpu_test import mxfp4, weight
 from qwen35_rows_test import Graph, Matrix, Op, Signature, U32
 from qwen35_step_test import GGML, Step
 
@@ -53,7 +54,8 @@ def check(d, experts, k, softmax):
 # so a wrong choice of a packed kernel cannot hide behind a direct dispatch.
 class Shape(ct.Structure):
     _fields_ = [("hidden", U32), ("inter", U32), ("experts", U32), ("top_k", U32),
-                ("scale", ct.c_float), ("softmax", ct.c_int), ("exl3", ct.c_int)]
+                ("scale", ct.c_float), ("softmax", ct.c_int), ("exl3", ct.c_int),
+                ("mxfp4", ct.c_int)]
 
 
 class Layer(ct.Structure):
@@ -94,21 +96,78 @@ def packed(d, gate_type, down_type, H, F, k):
         mid = sigmoid_linear(x[r] @ gate.T, x[r] @ up.T)
         want[r] += weights[r, slot, None] * (mid.astype(np.float32) @ down.T)
 
+    check_graph(d, rng, shape, layer, x, ids, weights, want, f"{gate_type}/{down_type}")
+
+
+def biased_mxfp4(d):
+    # The 20B model's router and hidden width. A smaller expert width also
+    # checks that the gate/up and down projections use their own strides.
+    rng = np.random.default_rng(65)
+    H, F, E, k, rows = 2880, 192, 32, 4, 81
+    shape = Shape(H, F, E, k, 1, 1, 0, 1)
+    # Q8 g64 picks one of the last 32 channels, outside the last whole
+    # 512-channel run. Expert zero wins every row only with its logit bias.
+    codes = np.full((E, H), 128, np.uint8)
+    codes[np.arange(E), np.arange(H - E, H)] = 130
+    scales = np.full((E, H // 64), 0.5)
+    router = Matrix(d.upload(codes.view(np.uint32)), d.upload(to_bf16(scales)),
+                    d.upload(to_bf16(-128 * scales)), 8, 64)
+    bias = np.zeros(E, np.float32)
+    bias[0], bias[-5:] = 3.5, np.arange(5) / 32
+    layer = Layer(router=router, bias=d.upload(to_bf16(bias)))
+    x = rounded(rng.normal(size=(rows, H)))
+    x[:, -E:] = -4
+    x[:, -E] = -2
+    x[:, -5:] = [rng.permutation(5) / 4 for _ in range(rows)]
+    scores = x[:, -E:] + bias
+    ids = np.argsort(-scores, axis=1)[:, :k]
+    weights = np.exp(np.take_along_axis(scores, ids, axis=1))
+    weights /= weights.sum(axis=1, keepdims=True)
+
+    banks = {}
+    for name, inputs, outputs in (("gate", H, F), ("up", H, F), ("down", F, H)):
+        codes, scales = mxfp4(rng, E, outputs, inputs)
+        b = rounded(rng.normal(0, 0.5, (E, outputs)))
+        if name != "down":
+            # Include both clamp boundaries and exact cancellation of up + 1.
+            scales[:, :3] = 0
+            b[:, :3] = [10, -10, 3] if name == "gate" else [10, -10, -1]
+        setattr(layer, name, Matrix(d.upload(codes), d.upload(scales), d.upload(to_bf16(b)), 4, 32))
+        banks[name] = codes, scales, b
+
+    def project(name, expert, values):
+        codes, scales, b = banks[name]
+        product = values @ weight(codes[expert], scales[expert]).T
+        return rounded(rounded(product) + b[expert])
+
+    want = np.zeros_like(x)
+    for e in np.unique(ids):
+        r, slot = np.where(ids == e)
+        gate = np.minimum(project("gate", e, x[r]), 7)
+        up = np.clip(project("up", e, x[r]), -7, 7)
+        mid = rounded((up + 1) * gate / (1 + np.exp(-1.702 * gate)))
+        want[r] += rounded(weights[r, slot, None] * project("down", e, mid))
+    check_graph(d, rng, shape, layer, x, ids, weights, rounded(want), "MXFP4")
+
+
+def check_graph(d, rng, shape, layer, x, ids, weights, want, tag):
     # The short paths add into the residual. The prompt returns just the sum.
+    H, F, E, k = shape.hidden, shape.inter, shape.experts, shape.top_k
+    rows = len(x)
     residual = to_bf16(rng.normal(0, 0.05, (rows, H)))
-    tag = f"{gate_type}/{down_type} H={H} F={F}"
-    for n in (1, 3, rows):
+    tag = f"{tag} H={H} F={F}"
+    for n in (1, 8 if shape.mxfp4 else 3, rows):
         slots = n * k
         out = np.full((n + 1, H), 0x7fc0, np.uint16)
         if n != rows:
             out[:n] = residual[:n]
-        work = Work(scores=d.alloc(n * EXPERTS * 2), ids=d.alloc(slots * 4),
+        work = Work(scores=d.alloc(n * E * 2), ids=d.alloc(slots * 4),
                     weights=d.alloc(slots * 4), out=d.upload(out))
         ops = (Op * 8)()
         graph = Graph(ops, 0, len(ops))
         if n == rows:
-            tiles = EXPERTS + (slots - EXPERTS) // 16
-            runs = EXPERTS + (slots - EXPERTS) // 64
+            tiles = E + (slots - E) // 16
+            runs = E + (slots - E) // 64
             work.pos, work.owner, work.runs = (d.alloc(i * 4) for i in (slots, tiles, runs + 1))
             work.source = d.alloc(tiles * 16 * 4)
             work.mid, work.packed = (d.alloc(tiles * 16 * i * 2) for i in (F, H))
@@ -121,7 +180,15 @@ def packed(d, gate_type, down_type, H, F, k):
                         d.upload(np.full((n, H // 16), 64, np.float32)), H, n, 0, 0, n > 1, 0)
             d.api.qd_expert_step(graph, shape, layer, work, step)
             expected = want[:n] + from_bf16(residual[:n])
-        assert not graph.failed and graph.count == (6 if n == rows else 4), (tag, n)
+        assert not graph.failed and graph.count == (6 if n == rows else 4) + shape.mxfp4, (tag, n)
+        if shape.mxfp4:
+            names = [op.kernel.decode() for op in ops[:graph.count]]
+            assert names[1:3] == ["q35_bias_add", "expert_route_softmax"], names
+            if n == rows:
+                assert names[3:] == ["expert_plan", "expert_glu_mxfp4_mm",
+                                     "expert_down_mxfp4_mm", "expert_combine"], names
+            else:
+                assert names[3:] == ["expert_glu_mxfp4", "expert_down_mxfp4"], names
         for op in ops[:graph.count]:
             sig = d.api.qd_lookup(op.kernel)
             assert sig and sig.contents.count == op.count, op.kernel
@@ -129,13 +196,22 @@ def packed(d, gate_type, down_type, H, F, k):
                      for op in ops[:graph.count])
         np.testing.assert_array_equal(d.read(work.ids, (n, k), np.uint32), ids[:n])
         np.testing.assert_allclose(d.read(work.weights, (n, k), np.float32), weights[:n], rtol=2e-6)
+        if shape.mxfp4:
+            # Check the bias-only channels directly. Clamping the negative
+            # gate to -7 would be hard to detect in the norm of the final sum.
+            mid = d.read(work.mid, (tiles * 16 if n == rows else slots, F), np.uint16)
+            if n == rows:
+                mid = mid[d.read(work.pos, (slots,), np.uint32)]
+            channels = [56, 60 / (1 + np.exp(17.02)), 0]
+            np.testing.assert_allclose(from_bf16(mid[:, :3]), np.tile(channels, (slots, 1)),
+                                       rtol=0.005)
         got = d.read(work.out, out.shape, np.uint16)
         np.testing.assert_array_equal(got[-1], out[-1])
         if n == 1:
             first = got[0]
-        elif n == 3:
+        elif n != rows:
             np.testing.assert_array_equal(got[0], first)
-        # The step rebuilds FP16 weights, while the CPU and prompt round to BF16.
+        # GGML steps rebuild FP16 weights, while the CPU and prompt round to BF16.
         error = np.linalg.norm(from_bf16(got[:n]) - expected) / np.linalg.norm(expected)
         assert error < 0.015, (tag, n, error)
     print("packed experts", tag, "ok")
@@ -148,6 +224,7 @@ def check_banks(d):
     d.api.qd_expert_step.restype = d.api.qd_expert_chunk.restype = None
     d.api.qd_lookup.argtypes, d.api.qd_lookup.restype = [ct.c_char_p], ct.POINTER(Signature)
     assert d.api.qd_expert_register() == 0
+    biased_mxfp4(d)
     for number, name in types():
         if name == "q2_k":  # Qwen3-30B-A3B
             packed(d, number, 11, 2048, 768, 8)

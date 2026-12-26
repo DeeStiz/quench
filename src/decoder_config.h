@@ -25,6 +25,7 @@ typedef struct {
   float beta_fast, beta_slow;  // yarn
   float attention_factor;      // yarn: scales sine and cosine
   float attn_factor;           // yarn: DeepSeek's key, 0 if absent. The references ignore it.
+  bool fractional; // YaRN truncate=false keeps the fractional correction bounds
 } qd_rope;
 
 typedef struct {
@@ -34,6 +35,7 @@ typedef struct {
   qd_rope rope;
   bool qk_norm; // RMS norm of each query and key head
   bool latent;  // latent attention: head_dim is the query's, and kv_heads is 1
+  uint32_t sliding_window; // GPT-OSS: even layers use this many keys, odd layers use all
   uint32_t q_rank;       // latent: the queries' bottleneck
   uint32_t experts;      // routed experts of a layer, 0: none
   uint32_t top_k;        // experts a token takes
@@ -41,6 +43,7 @@ typedef struct {
   uint32_t shared_inter; // width of the MLP that every token takes besides
   uint32_t dense_layers; // leading layers with a plain MLP instead
   float expert_scale;    // of the routed experts' sum
+  bool mxfp4;   // biased routed experts with clamped SwiGLU and E8M0 scales
   bool softmax;          // normalize the selected logits, without a correction bias
   bool tied;    // the output head is the embedding unless EXL3 supplies its own
   bool exl3;    // packed trellis projections and optional routed banks

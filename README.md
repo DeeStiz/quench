@@ -278,6 +278,7 @@ See [supported models](docs/runtime.md#running-a-model) for the canonical compat
 | **Qwen3** | [Qwen3 30B-A3B MoE](docs/runtime.md#qwen-experts) in MLX, EXL3 or GGUF and dense Qwen3 (tested on 0.6B) in BF16, MLX 4, 5, 6 or 8-bit, [EXL3](docs/exl3.md) or [GGUF](docs/experiments.md#december-25-2026-packed-gguf-weights-as-8-bit-codes); text; copied drafts; BF16 KV | [runtime.md](docs/runtime.md#shared-decoder) |
 | **Llama 3** | Llama 3.1 and 3.2 text models (tested on 3.2 1B) in BF16, MLX 4, 5, 6 or 8-bit or [EXL3](docs/exl3.md); text; copied drafts; BF16 KV | [runtime.md](docs/runtime.md#shared-decoder) |
 | **GLM-4.7-Flash** | GLM-4.7-Flash, 30B with experts, in MLX 4, 5, 6 or 8-bit; text; copied drafts; BF16 KV | [runtime.md](docs/runtime.md#shared-decoder) |
+| **GPT-OSS** | GPT-OSS 20B with MXFP4 experts and 8-bit affine projections, Harmony chat with low, medium or high reasoning effort, no tools. text, copied drafts, BF16 KV | [runtime.md](docs/runtime.md#gpt-oss) |
 
 <!-- end families -->
 

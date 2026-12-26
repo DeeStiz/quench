@@ -1,9 +1,10 @@
-"""Real Qwen MoE text checkpoints against mlx-lm, one model per process.
+"""Real MoE text checkpoints against mlx-lm, one model per process.
 
 Run inside qwen35_gpu_guard.sh with the model folder as the only argument.
 Use the same continuation after every forced step, even at near ties. This
 compares BF16 engines and resolves Qwen3 outliers against float32.
 """
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -50,7 +51,10 @@ def compare(model):
     tok = Tokenizer.from_file(str(model / "tokenizer.json"))
     text = (ROOT / "src/tokenizer.c").read_text()
     data = tok.encode(text, add_special_tokens=False).ids
-    cases = [data[:n + STEPS] for n in (1, 17, 529)]
+    # Cross both sides of GPT-OSS's local window and a 256-row prompt chunk.
+    gpt = json.loads((model / "config.json").read_text()).get("model_type") == "gpt_oss"
+    sizes = (1, 17, 124, 129, 255, 529) if gpt else (1, 17, 529)
+    cases = [data[:n + STEPS] for n in sizes]
     options = dict(model=str(model), metallib=str(BUILD / "stages.metallib"),
                    capacity=1024, chunk=256)
     state(options, data)

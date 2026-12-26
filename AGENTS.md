@@ -49,5 +49,6 @@ Read [README.md](README.md) and [current status](docs/current-status.md) first. 
 | Qwen3 | `mk/decoder.mk` | `src/chat_decoder.c` | `src/plan_decoder.c` | [runtime.md](docs/runtime.md#shared-decoder) |
 | Llama 3 | `mk/decoder.mk` | `src/chat_decoder.c` | `src/plan_decoder.c` | [runtime.md](docs/runtime.md#shared-decoder) |
 | GLM-4.7-Flash | `mk/decoder.mk` | `src/chat_decoder.c` | `src/plan_decoder.c` | [runtime.md](docs/runtime.md#shared-decoder) |
+| GPT-OSS | `mk/decoder.mk` | `src/chat_decoder.c` | `src/plan_decoder.c` | [runtime.md](docs/runtime.md#gpt-oss) |
 
 <!-- end families -->

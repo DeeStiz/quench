@@ -44,12 +44,16 @@ latent-experts-models:
 latent-experts-gpu-test: build/qwen35_cli build/stream_cli build/stages.metallib
 	$(DECODER_PYTHON) tests/latent_experts_gpu_test.py run $(LATENT_EXPERTS_DIR) build/qwen35_cli build/stream_cli build/stages.metallib
 
+.PHONY: decoder-attention-gpu-test
+decoder-attention-gpu-test: build/stage_device.dylib build/stages.metallib
+	sh tests/qwen35_gpu_guard.sh $(DECODER_PYTHON) tests/decoder_attention_gpu_test.py
+
 .PHONY: expert-route-gpu-test
 expert-route-gpu-test: build/stage_device.dylib build/stages.metallib
 	sh tests/qwen35_gpu_guard.sh $(DECODER_PYTHON) tests/expert_route_gpu_test.py
 
-.PHONY: qwen-experts-gpu-test
-qwen-experts-gpu-test: build/qwen35_cli build/stream_cli build/stages.metallib
+.PHONY: qwen-experts-gpu-test gpt-oss-gpu-test
+qwen-experts-gpu-test gpt-oss-gpu-test: build/qwen35_cli build/stream_cli build/stages.metallib
 	sh tests/qwen35_gpu_guard.sh $(DECODER_PYTHON) tests/qwen_experts_gpu_test.py "$(MODEL)"
 
 # Scalar EXL3 reference, also writes inputs for the packed Metal kernel test.

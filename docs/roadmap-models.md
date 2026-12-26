@@ -67,10 +67,10 @@ Verified `config.json` parameters:
 - Attention sinks: every layer has `self_attn.sinks`, one learned score per head that joins the softmax with no value behind it. It is in the tensor headers, not in `config.json`.
 - Quantization: base `mxfp4` (`bits = 4, group_size = 32`) for experts with **122 per-module overrides** at affine 8-bit `group_size = 64` for attention projections, routers, and `lm_head`.
 
-Engineering prerequisites:
-- Mixed quant binder (MXFP4 g32 MoE experts + affine Q8 g64 dense projections) — overlaps with mixed-bit work above.
-- Attention bias and sinks, alternating sliding-window=128 ring + full attention, clamped SwiGLU (`limit = 7.0`), and YaRN RoPE scaling.
-- Estimated footprint fits comfortably in 24–48 GiB unified memory (exact budget requires `src/plan_gpt_oss.c` and real checkpoint headers).
+The [shared decoder](runtime.md#gpt-oss) reads this export. Its MXFP4
+kernels share the E2M1 unpacking and prompt tiles with NemoChonk. The
+sliding mask preserves full caches for prefix reuse and verification.
+At 4,096 positions the memory planner counts 11.62 GiB on the M5 Max.
 
 ### `convaiinnovations/laya` (System 1 non-autoregressive)
 
@@ -265,9 +265,9 @@ The split rules come from the tokenizer file, and an unknown pattern is refused 
 4. Llama. This was the first test of the 12-file, 400-line target. Done ([results](experiments.md#december-23-2026-llama-on-the-shared-decoder)).
 5. Text-only LFM3 and Ornith-1.5-9B.
 6. Gemma 4 E2B and E4B. Done for text ([results](experiments.md#december-23-2026-gemma-4-e2b-and-e4b)). The 31B still needs a run on real weights.
-7. Qwen3.5-MoE. Done for [4-bit MLX text](runtime.md#qwen-experts).
-8. gpt-oss 20B.
-9. Qwen3-MoE. Done for [4-bit MLX text](runtime.md#qwen-experts).
+7. Qwen3.5-MoE. Done for [MLX, EXL3 and GGUF text](runtime.md#qwen-experts).
+8. [GPT-OSS 20B](runtime.md#gpt-oss). Text with Harmony, without tools.
+9. Qwen3-MoE. Done for [MLX, EXL3 and GGUF text](runtime.md#qwen-experts).
 
 The first three touch different files and can run side by side. gpt-oss gets a larger budget, about 1,500 lines, for three things no other family here has:
 

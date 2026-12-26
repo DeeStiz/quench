@@ -922,6 +922,7 @@ static const qc_chat_ops *const k_chat_ops[QD_ARCH_COUNT] = {
     [QD_ARCH_QWEN3] = &qc_qwen3_chat_ops,
     [QD_ARCH_LLAMA] = &qc_llama_chat_ops,
     [QD_ARCH_GLM] = &qc_glm_chat_ops,
+    [QD_ARCH_GPT_OSS] = &qc_gpt_oss_chat_ops,
 };
 
 const qc_chat_ops *qc_chat_ops_for_format(int format) {
@@ -952,9 +953,10 @@ uint32_t qc_stop_ids(const qt_tokenizer *t, uint32_t stops[3]) {
 }
 
 uint32_t qc_reply_start(const qt_tokenizer *t, const uint32_t *ids, uint32_t count) {
-  // ChatML (Qwen, LFM) and GLM. Text that spells one isn't that token. Models whose
+  // ChatML (Qwen, LFM), GLM and Harmony. Text that spells one isn't that token. Models whose
   // prompt ends right at the marker (DeepSeek-R1) or without a thought need none.
-  static const char *const openers[] = {"<|im_start|>", "<|assistant|>"};
+  const char *const openers[] = {qt_format(t) == QD_ARCH_GPT_OSS ? "<|start|>" : "<|im_start|>",
+                                 "<|assistant|>"};
   uint32_t start = 0;
   for (size_t k = 0; k < sizeof openers / sizeof *openers; ++k) {
     int32_t opener = qt_special(t, openers[k]);

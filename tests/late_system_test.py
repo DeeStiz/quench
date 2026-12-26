@@ -66,7 +66,7 @@ def main(cli):
         return got.get("text", "error: " + got.get("error", ""))
 
     with tempfile.TemporaryDirectory() as tmp:
-        assert set(IN_PLACE) | {"qwen3_5"} == set(FAMILIES), "a new family needs its line in IN_PLACE"
+        assert set(IN_PLACE) | {"qwen3_5", "gpt_oss"} == set(FAMILIES), "a new family needs its line in IN_PLACE"
         for i, family in enumerate(FAMILIES):
             root = Path(tmp) / str(i)
             root.mkdir()
@@ -84,8 +84,11 @@ def main(cli):
             text = render(root, TOP, ASK, CALL, RESULT, LATER, tools=TOOLS)
             # Mistral takes a user turn after a tool result, but no system message.
             reminds = place is None or family == "mistral5"
-            check(f"{family}: after a tool result", 0 < text.find("Found") < text.find("Later.")
-                  and (REMINDER.format("Later.") in text) == reminds, text)
+            if family == "gpt_oss":
+                check(f"{family}: tools refused", text.startswith("error: GPT-OSS does not support tools"), text)
+            else:
+                check(f"{family}: after a tool result", 0 < text.find("Found") < text.find("Later.")
+                      and (REMINDER.format("Later.") in text) == reminds, text)
             text = render(root, TOP, ASK, DONE, LATER, NEXT)
             check(f"{family}: after an answer", 0 < text.find("Done") < text.find("Later.") < text.find("Next")
                   and (REMINDER.format("Later.") in text) == reminds, text)

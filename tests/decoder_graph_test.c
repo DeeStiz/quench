@@ -1,4 +1,4 @@
-// The shared decoder's graph for Qwen3 dense and MoE, Llama 3.2 and GLM-4.7-Flash:
+// The shared decoder's graph for Qwen3 dense and MoE, Llama 3.2, GLM-4.7-Flash and GPT-OSS:
 // what a step records and whether a primed pool holds every later step (no GPU).
 #include "../src/decoder_graph.h"
 #include "../src/gguf.h"
@@ -183,6 +183,103 @@ static qd_matrix shared(uint32_t *next, uint8_t bits) {
   qd_decoder_matrix w = matrix(next);
   w.format.bits = bits;
   return qd_decoder_shared_matrix(w);
+}
+
+static qd_decoder_matrix q8(uint32_t *next) {
+  qd_decoder_matrix w = matrix(next);
+  w.format.bits = 8;
+  return w;
+}
+
+// One sliding/full pair at GPT-OSS 20B widths. A cache-only final layer
+// must still write both biased KV projections, without reading a query.
+static void check_gpt_oss(void) {
+  static qd_op ops[QD_DECODER_MAX_OPS];
+  static uint8_t plan[QD_DECODER_MAX_OPS];
+  qd_decoder_graph *f = calloc(1, sizeof *f);
+  assert(f);
+  f->c = (qd_decoder_config){.hidden = 2880, .inter = 2880, .vocab = 201088, .layers = 2,
+                             .heads = 64, .kv_heads = 8, .head_dim = 64, .eps = 1e-5f,
+                             .rope = {.type = QD_ROPE_YARN, .attention_factor = 1.3465736f},
+                             .experts = 32, .top_k = 4, .expert_inter = 2880, .expert_scale = 1,
+                             .sliding_window = 128, .mxfp4 = true, .steps = true, .softmax = true};
+  f->capacity = CAPACITY;
+  uint32_t next = 1;
+  f->embed = q8(&next);
+  f->head = q8(&next);
+  uint32_t *single[] = {&f->norm, &f->frequencies, &f->io_ids, &f->dummy, &f->logits, &f->pairs,
+                        &f->token, &f->row_values, &f->row_ids, &f->row_tokens};
+  for (size_t i = 0; i < sizeof single / sizeof *single; ++i)
+    *single[i] = take(&next);
+  for (uint32_t i = 0; i < f->c.layers; ++i) {
+    qd_decoder_layer *l = &f->layer[i];
+    *l = (qd_decoder_layer){.attention_norm = take(&next), .mlp_norm = take(&next),
+                            .q = q8(&next), .k = q8(&next), .v = q8(&next), .o = q8(&next),
+                            .q_bias = take(&next), .k_bias = take(&next), .v_bias = take(&next),
+                            .o_bias = take(&next), .sinks = take(&next),
+                            .k_cache = take(&next), .v_cache = take(&next)};
+    l->experts = (qd_expert_layer){.router = shared(&next, 8), .bias = take(&next),
+                                   .gate = shared(&next, 4), .up = shared(&next, 4),
+                                   .down = shared(&next, 4)};
+    l->experts.gate.group = l->experts.up.group = l->experts.down.group = 32;
+  }
+  f->scratch.create = counter;
+  f->scratch.context = &next;
+  f->scratch.lowest_handle = 1;
+  assert(!qd_decoder_graph_prime(f, CHUNK, VERIFY, ops, QD_DECODER_MAX_OPS));
+  uint64_t bytes = f->scratch.bytes;
+  const uint32_t sizes[] = {1, VERIFY, 15, 16, 33, CHUNK};
+  for (size_t i = 0; i < sizeof sizes / sizeof *sizes; ++i) {
+    uint32_t rows = sizes[i], n;
+    bool state = rows == 33, step = rows == 1 || rows == VERIFY;
+    qd_decoder_output output = state ? QD_DECODER_STATE
+                               : rows == VERIFY ? QD_DECODER_VERIFY : QD_DECODER_LAST;
+    assert(!qd_decoder_graph_build(f, 300, rows, output, ops, QD_DECODER_MAX_OPS, &n));
+    assert(!qd_plan_ops(ops, n, plan));
+    const char *attn = rows >= 16 ? "decoder_prefill_64_sinks" : "decoder_spans_64_sinks";
+    assert(!count_ops(ops, n, "decoder_heads") && !count_ops(ops, n, "mg15_kv_append"));
+    assert(count_ops(ops, n, "decoder_biased_heads") == 2);
+    assert(count_ops(ops, n, attn) == 2u - state);
+    assert(count_ops(ops, n, step ? "expert_glu_mxfp4" : "expert_glu_mxfp4_mm") == 2u - state);
+    uint32_t layer = 0, updates = 0;
+    for (uint32_t j = 0; j < n; ++j) {
+      const qd_op *op = &ops[j];
+      known(op->kernel);
+      if (!strcmp(op->kernel, "decoder_biased_heads")) {
+        const qd_decoder_layer *l = &f->layer[layer];
+        assert(op->params[0] == 300 && op->params[1] == (state && layer ? 0u : 64u));
+        assert(op->buffers[3] == l->q_bias && op->buffers[4] == l->k_bias &&
+               op->buffers[5] == l->v_bias && op->buffers[6] == f->frequencies);
+        assert(op->buffers[8] == l->k_cache && op->buffers[9] == l->v_cache);
+      } else if (!strcmp(op->kernel, attn)) {
+        assert(op->buffers[3] == f->layer[layer].sinks);
+        assert(op->params[4] == (layer ? 0 : 128));
+        if (rows < 16)
+          assert(layer ? op->groups[1] > 1 : op->groups[1] == 1);
+        ++layer;
+      } else if (!strcmp(op->kernel, "q35_bias_add") && op->buffers[1] == f->layer[layer - 1].o_bias) {
+        assert(op->params[4] == (step ? 3u : 1u));
+        ++updates;
+      }
+    }
+    assert(updates == 2u - state && f->scratch.bytes == bytes);
+  }
+  qd_scratch_free(&f->scratch);
+  // A single prompt row can be a nonfinal chunk or the prefix before a
+  // split. Its four expert slots may need four 16-row tiles, even at chunk=1.
+  for (uint32_t chunk = 1; chunk <= 2; ++chunk) {
+    f->scratch = (qd_scratch_pool){.create = counter, .context = &next, .lowest_handle = 1};
+    assert(!qd_decoder_graph_prime(f, chunk, 0, ops, QD_DECODER_MAX_OPS));
+    bytes = f->scratch.bytes;
+    uint32_t n;
+    assert(!qd_decoder_graph_build(f, CAPACITY - 2, 1, QD_DECODER_STATE, ops, QD_DECODER_MAX_OPS, &n));
+    assert(count_ops(ops, n, "expert_glu_mxfp4_mm") == 1);
+    assert(!qd_decoder_graph_build(f, CAPACITY - 1, 1, QD_DECODER_LAST, ops, QD_DECODER_MAX_OPS, &n));
+    assert(count_ops(ops, n, "expert_glu_mxfp4") == 2);
+    assert(f->scratch.bytes == bytes);
+    qd_scratch_free(&f->scratch);
+  }
+  free(f);
 }
 
 // A long chunk computes every head's keys and values once, some heads at a time,
@@ -412,6 +509,7 @@ int main(void) {
     check(2048, 8192, 32, 8, 64, 16, false, true, steps, false); // Llama 3.2 1B
   }
   table = QD_TYPE_BF16;
+  check_gpt_oss();
   check(2048, 6144, 32, 4, 128, 48, true, false, true, true); // Qwen3-30B-A3B
   for (uint8_t bits = 4; bits <= 8; bits += bits == 6 ? 2 : 1)
     check_glm(47, 1, true, bits);

@@ -142,7 +142,8 @@ static void signatures(const char *path) {
   const qd_signature *sig = ncm_ops_signatures(&count);
   CHECK(count == 18);
   unsigned kernels = 0;
-  for (const char *p = src; (p = strstr(p, "kernel void ")); p += 12)
+  // The MXFP4 helpers also serve kernels registered by expert_layer.c.
+  for (const char *p = src; (p = strstr(p, "kernel void ncm_")); p += 12)
     ++kernels;
   CHECK(kernels == count);
   for (uint32_t i = 0; i < count; ++i) {

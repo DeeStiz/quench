@@ -82,7 +82,8 @@ static int get_rope(reader *r, const json_t *root, qd_rope *rope) {
     rope->type = QD_ROPE_YARN;
     rope->beta_fast = get_float(r, p, "beta_fast", 32.0);
     rope->beta_slow = get_float(r, p, "beta_slow", 1.0);
-    if (json_is_false(json_object_get(p, "truncate")))
+    rope->fractional = json_is_false(json_object_get(p, "truncate"));
+    if (rope->fractional && strcmp(json_string_value(json_object_get(root, "model_type")), "gpt_oss"))
       return fail(r->error, r->size, "config.json: truncate false is not supported");
   } else {
     return fail(r->error, r->size, "config.json: rope_type '%s' is not supported",
@@ -112,6 +113,7 @@ static const struct {
     {"qwen3", "Qwen3ForCausalLM", true, false, false},
     {"qwen3_moe", "Qwen3MoeForCausalLM", true, false, true},
     {"llama", "LlamaForCausalLM", false, false, false},
+    {"gpt_oss", "GptOssForCausalLM", false, false, false},
     {"glm4_moe_lite", "Glm4MoeLiteForCausalLM", false, true, false},
 };
 
@@ -209,6 +211,45 @@ static int get_latent(reader *r, const json_t *root, qd_decoder_config *c) {
   return 0;
 }
 
+// The MLX export uses MXFP4 for experts and affine overrides for the
+// remaining matrices. A four-bit affine tensor has a different scale format.
+static int get_gpt_oss(reader *r, const json_t *root, qd_decoder_config *c) {
+  const json_t *q = json_object_get(root, "quantization");
+  if (!q)
+    q = json_object_get(root, "quantization_config");
+  const char *mode = json_string_value(json_object_get(q, "mode"));
+  if (!mode || strcmp(mode, "mxfp4") || json_integer_value(json_object_get(q, "bits")) != 4 ||
+      json_integer_value(json_object_get(q, "group_size")) != 32 || c->exl3)
+    return fail(r->error, r->size, "GPT-OSS requires MLX MXFP4 experts in groups of 32");
+  c->experts = get_uint(r, root, "num_local_experts", 0);
+  c->top_k = get_uint(r, root, "num_experts_per_tok", 0);
+  c->sliding_window = get_uint(r, root, "sliding_window", 0);
+  if (r->bad)
+    return -1;
+  c->mxfp4 = true;
+  c->expert_inter = c->inter;
+  c->expert_scale = 1.0f;
+  c->softmax = true;
+  if (c->hidden != 2880 || c->inter != 2880 || c->heads != 64 || c->kv_heads != 8 ||
+      c->head_dim != 64 || c->experts != 32 || c->top_k != 4 || c->sliding_window != 128 ||
+      !is_number(root, "experts_per_token", 4) || !is_number(root, "swiglu_limit", 7) ||
+      !json_is_true(json_object_get(root, "attention_bias")) || c->tied ||
+      c->rope.type != QD_ROPE_YARN || !c->rope.fractional)
+    return fail(r->error, r->size, "expected GPT-OSS 20B dimensions, attention biases, "
+                "128-token sliding attention, fractional YaRN and SwiGLU limit 7");
+  const json_t *types = json_object_get(root, "layer_types");
+  if (types) {
+    if (!json_is_array(types) || json_array_size(types) != c->layers)
+      return fail(r->error, r->size, "GPT-OSS needs one layer type per layer");
+    for (uint32_t i = 0; i < c->layers; ++i) {
+      const char *t = json_string_value(json_array_get(types, i));
+      if (!t || strcmp(t, i % 2 ? "full_attention" : "sliding_attention"))
+        return fail(r->error, r->size, "GPT-OSS expects alternating sliding and full attention");
+    }
+  }
+  return 0;
+}
+
 static int parse(const json_t *root, qd_decoder_config *c, char *error, size_t size) {
   const char *type = json_string_value(json_object_get(root, "model_type"));
   const char *architecture =
@@ -222,8 +263,9 @@ static int parse(const json_t *root, qd_decoder_config *c, char *error, size_t s
     return fail(error, size, "config.json: architecture '%s' is not a %s chat model%s",
                 architecture ? architecture : "", type,
                 architecture && strstr(architecture, "Draft") ? ", but a draft for one" : "");
+  bool gpt_oss = !strcmp(type, "gpt_oss");
   static const char *const off[] = {"attention_bias", "mlp_bias", "use_sliding_window"};
-  for (size_t k = 0; k < sizeof off / sizeof *off; ++k)
+  for (size_t k = gpt_oss ? 1 : 0; k < sizeof off / sizeof *off; ++k)
     if (json_is_true(json_object_get(root, off[k])))
       return fail(error, size, "config.json: %s is not supported", off[k]);
   const char *act = json_string_value(json_object_get(root, "hidden_act"));
@@ -248,6 +290,7 @@ static int parse(const json_t *root, qd_decoder_config *c, char *error, size_t s
   c->max_positions = get_uint(&r, root, "max_position_embeddings", 0);
   c->eps = get_float(&r, root, "rms_norm_eps", 0.0);
   if (r.bad || get_rope(&r, root, &c->rope) ||
+      (gpt_oss && get_gpt_oss(&r, root, c)) ||
       (k_models[i].latent && get_latent(&r, root, c)) ||
       (k_models[i].softmax && get_softmax(&r, root, c)))
     return -1;
@@ -299,8 +342,8 @@ void qd_decoder_rope_frequencies(const qd_decoder_config *c, float *frequencies)
   if (r->type == QD_ROPE_YARN) {
     low = D * log(r->original_positions / (r->beta_fast * 2.0 * pi)) / (2.0 * log(theta));
     high = D * log(r->original_positions / (r->beta_slow * 2.0 * pi)) / (2.0 * log(theta));
-    low = fmax(floor(low), 0.0);
-    high = fmin(ceil(high), D - 1.0);
+    low = fmax(r->fractional ? low : floor(low), 0.0);
+    high = fmin(r->fractional ? high : ceil(high), D - 1.0);
     high += high == low ? 0.001 : 0.0;
   }
   for (uint32_t i = 0; i < qd_decoder_rotary(c) / 2u; ++i) {
@@ -334,7 +377,7 @@ int qd_decoder_matrix_format(uint32_t dtype, uint64_t columns, uint32_t scale_dt
 typedef struct {
   const qd_checkpoint *ck;
   uint32_t found;
-  bool latent, steps, copied;
+  bool latent, steps, copied, mxfp4;
   bool exl3, trellis;
   uint8_t table; // type of the first scales
   qd_affine last; // of the matrix checked last
@@ -389,13 +432,16 @@ static int check_matrix(checker *k, const char *stem, const char *name, uint32_t
              (!(s = get(k, stem, name, "scales")) || !(b = get(k, stem, name, "biases")))))
     return -1;
   qd_affine format;
-  // The row kernels of 4 and 8-bit codes take whole runs of 512 inputs.
-  if (t->rank != 2 || t->rows != n || (s && (n % 64u || (!k->latent && K % 512u))) ||
+  // GPT-OSS uses the tile and step paths for 2880 inputs and its 32-row router.
+  bool rows_ok = n % 64u == 0 || (k->mxfp4 && !strcmp(name, "mlp.router") && n == 32);
+  if (t->rank != 2 || t->rows != n || (s && (!rows_ok || (!k->latent && !k->mxfp4 && K % 512u))) ||
       qd_decoder_matrix_format(t->dtype, t->columns, s ? s->dtype : 0, s ? s->columns : 0, K,
                                &format))
     return fail(k->error, k->size,
                 "%s: expected [%u, %u] as BF16 or as " QD_AFFINE_SUPPORTED,
                 t->name, n, K);
+  if (k->mxfp4 && (format.bits != 8 || format.group != 64 || format.table != QD_TYPE_BF16))
+    return fail(k->error, k->size, "%s: expected 8-bit affine with BF16 tables in groups of 64", t->name);
   if (s && (b->dtype != s->dtype || s->rank != 2 || b->rank != 2 || s->rows != n || b->rows != n ||
             b->columns != s->columns))
     return fail(k->error, k->size, "%s: scales and biases must be two [%u, %u] of one type",
@@ -507,8 +553,50 @@ static int check_router(checker *k, const qd_decoder_config *c, const char *s) {
   return 0;
 }
 
+static int check_bias(checker *k, const char *s, const char *name, const char *field, uint32_t n) {
+  const qd_tensor *t = get(k, s, name, field);
+  if (!t)
+    return -1;
+  if (t->dtype != QD_TYPE_BF16 || t->rank != 1 || t->rows != n)
+    return fail(k->error, k->size, "%s: expected BF16 [%u]", t->name, n);
+  k->copied |= t->offset % 2u != 0;
+  return 0;
+}
+
+static int check_mxfp4(checker *k, const char *s, const char *name, uint32_t E, uint32_t n,
+                       uint32_t K) {
+  const qd_tensor *w = get(k, s, name, "weight"), *scales = get(k, s, name, "scales");
+  const qd_tensor *bias = get(k, s, name, "bias");
+  if (!w || !scales || !bias)
+    return -1;
+  uint64_t rows = (uint64_t)E * n;
+  if (w->dtype != QD_TYPE_U32 || w->rank != 3 || w->rows != E || w->columns != n ||
+      w->bytes != rows * (K / 2u) || scales->dtype != QD_TYPE_U8 || scales->rank != 3 ||
+      scales->rows != E || scales->columns != n || scales->bytes != rows * (K / 32u) ||
+      bias->dtype != QD_TYPE_BF16 || bias->rank != 2 || bias->rows != E || bias->columns != n)
+    return fail(k->error, k->size, "%s: expected MXFP4 [%u, %u, %u], U8 scales and BF16 bias",
+                w->name, E, n, K);
+  k->copied |= w->offset % 8u || bias->offset % 2u;
+  return 0;
+}
+
+static int check_gpt_oss(checker *k, const qd_decoder_config *c, const char *s) {
+  uint32_t H = c->hidden, F = c->expert_inter, E = c->experts, kv = c->kv_heads * c->head_dim;
+  return check_bias(k, s, "self_attn", "sinks", c->heads) ||
+         check_bias(k, s, "self_attn.q_proj", "bias", c->heads * c->head_dim) ||
+         check_bias(k, s, "self_attn.k_proj", "bias", kv) ||
+         check_bias(k, s, "self_attn.v_proj", "bias", kv) ||
+         check_bias(k, s, "self_attn.o_proj", "bias", H) ||
+         check_matrix(k, s, "mlp.router", E, H) || check_bias(k, s, "mlp.router", "bias", E) ||
+         check_mxfp4(k, s, "mlp.experts.gate_proj", E, F, H) ||
+         check_mxfp4(k, s, "mlp.experts.up_proj", E, F, H) ||
+         check_mxfp4(k, s, "mlp.experts.down_proj", E, H, F);
+}
+
 static int check_experts(checker *k, const qd_decoder_config *c, const char *s) {
   uint32_t H = c->hidden;
+  if (k->mxfp4)
+    return check_gpt_oss(k, c, s);
   return check_router(k, c, s) ||
          check_mlp(k, s, "mlp.switch_mlp", c->experts, H, c->expert_inter) ||
          (c->shared_inter && check_mlp(k, s, "mlp.shared_experts", 0, H, c->shared_inter));
@@ -518,6 +606,7 @@ int qd_decoder_check_tensors(qd_decoder_config *c, const qd_checkpoint *ck, char
                              size_t size) {
   checker *k = &(checker){.ck = ck, .latent = c->latent, .exl3 = c->exl3, .steps = !c->exl3,
                           .error = error, .size = size};
+  k->mxfp4 = c->mxfp4;
   // The converter may keep tie_word_embeddings while exporting a separate
   // quantized output head. It takes precedence over the full-precision table.
   if (c->exl3 && c->tied) {
