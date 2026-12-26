@@ -27,7 +27,10 @@ static const qd_signature q35_signatures[] = {
     {"q35_gate_mul", 3, BIT(2), 0},
     {"q35_swiglu", 3, BIT(2), 0},
     {"q35_conv_silu", 4, BIT(2) | BIT(3), 0},
+    {"q35_conv_silu_prefill4", 4, BIT(2) | BIT(3), 0},
     {"q35_gdn_recur", 7, BIT(5) | BIT(6), 0},
+    {"q35_gdn_prepare", 6, BIT(0) | BIT(5), 0},
+    {"q35_gdn_prefill", 4, BIT(2) | BIT(3), 0},
     {"q35_gated_rmsnorm", 4, BIT(3), 0},
     {"q35_lr_save", 3, BIT(1) | BIT(2), 0},
     {"q35_lr_down", 5, BIT(4), 0},
@@ -495,17 +498,41 @@ void qd_op_conv_silu(qd_graph *g, uint32_t x, uint32_t w, uint32_t state,
        1, 1, 256);
 }
 
+static uint32_t gdn_scales(uint32_t Dk) {
+  // mlx_lm normalize_qk: q * (Dk^-0.5)^2 and k * Dk^-0.5, each scalar
+  // rounded to BF16 as MLX does for a Python float times a BF16 array.
+  double inv = pow((double)Dk, -0.5);
+  return (uint32_t)qd_bf16_nearest((float)(inv * inv)) |
+         (uint32_t)qd_bf16_nearest((float)inv) << 16;
+}
+
+int qd_op_gdn_prefill(qd_graph *g, uint32_t qkv, uint32_t weights, uint32_t window,
+                      uint32_t conv, uint32_t a, uint32_t b, uint32_t a_log,
+                      uint32_t dt_bias, uint32_t state, uint32_t y, uint32_t rows,
+                      uint32_t Hk, uint32_t Hv, uint32_t Dk, uint32_t Dv,
+                      uint32_t K, float eps) {
+  uint32_t heads = Hk & ~QD_TILED_HEADS;
+  if (rows < 64 || rows > UINT32_MAX - 31u || K != 4 || Dk != 128 || Dv != 128 ||
+      !heads || !Hv || Hv % heads || 2ull * heads + Hv > UINT32_MAX / (3u * 128u))
+    return -1;
+  uint32_t C = (2u * heads + Hv) * 128u;
+  EMIT(g, "q35_conv_silu_prefill4", B(qkv, weights, window, conv), B(rows, C),
+       up(C, 256), up(rows, 32), 1, 256);
+  // The convolution has consumed qkv. Its storage easily fits [rows, Hv]
+  // pairs of floats. Neither this buffer nor conv is saved for rollback.
+  EMIT(g, "q35_gdn_prepare", B(conv, a, b, a_log, dt_bias, qkv),
+       B(heads, Hv, qd_f32_bits(eps), gdn_scales(Dk)), up(2u * heads, 4), rows, 1, 128);
+  EMIT(g, "q35_gdn_prefill", B(conv, qkv, state, y), B(rows, Hk, Hv),
+       Hv, Dv / 8u, 1, 128);
+  return 0;
+}
+
 void qd_op_gdn_recur(qd_graph *g, uint32_t conv, uint32_t a, uint32_t b,
                      uint32_t a_log, uint32_t dt_bias, uint32_t state,
                      uint32_t y, uint32_t rows, uint32_t Hk, uint32_t Hv,
                      uint32_t Dk, uint32_t Dv, uint32_t x_row, float eps) {
-  // mlx_lm normalize_qk: q * (Dk^-0.5)^2 and k * Dk^-0.5, each scalar
-  // rounded to BF16 as MLX does for a Python float times a BF16 array.
-  double inv = pow((double)Dk, -0.5);
-  uint32_t scales = (uint32_t)qd_bf16_nearest((float)(inv * inv)) |
-                    (uint32_t)qd_bf16_nearest((float)inv) << 16;
   EMIT(g, "q35_gdn_recur", B(conv, a, b, a_log, dt_bias, state, y),
-       B(rows, Hk, Hv, Dk, Dv, x_row, qd_f32_bits(eps), scales), Hv, Dv / 4u,
+       B(rows, Hk, Hv, Dk, Dv, x_row, qd_f32_bits(eps), gdn_scales(Dk)), Hv, Dv / 4u,
        1, 128);
 }
 

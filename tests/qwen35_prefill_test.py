@@ -1,4 +1,4 @@
-"""Matrix-unit prefill kernels of Qwen3.5 against float64 (GPU, synthetic).
+"""Qwen3.5 prefill kernels against float64 and the row kernels (GPU, synthetic).
 
     python tests/qwen35_prefill_test.py build/stage_device.dylib build/stages.metallib
 
@@ -7,6 +7,8 @@ differently from the row kernels, so each is held to the float64 result with
 the row kernel's own error as the yardstick: at most RATIO times it plus one
 BF16 step. Rows past the chunk and columns outside the output range must stay
 untouched, and unwritten cache rows (filled with NaN) must never be used.
+GatedDeltaNet must match the original convolution and recurrence bit for bit,
+including the state that the next chunk reads.
 Shapes that do not fit must emit nothing. Run inside the GPU guard.
 """
 import ctypes as ct
@@ -33,6 +35,65 @@ def dense(dev, W, N, K):
 def errors(got, want):
     got, want = bf16_float(got).astype(np.float64).reshape(want.shape), want
     return float(np.abs(got - want).max() / np.abs(want).max())
+
+
+def gdn_prefill(dev):
+    L, rng = dev.lib, np.random.default_rng(35)
+    L.qd_op_conv_silu.argtypes = [ct.c_void_p] + [U32] * 8
+    L.qd_op_gdn_recur.argtypes = [ct.c_void_p] + [U32] * 13 + [ct.c_float]
+    L.qd_op_conv_silu.restype = L.qd_op_gdn_recur.restype = None
+    L.qd_op_gdn_prefill.argtypes = [ct.c_void_p] + [U32] * 16 + [ct.c_float]
+    L.qd_op_gdn_prefill.restype = ct.c_int
+    D, eps, failed = 128, 1e-6, 0
+    # With 33 value heads one SIMD lane must prepare a second pair of gates.
+    for rows, Hk, Hv, tiled in ((64, 3, 9, False), (65, 3, 9, True), (95, 1, 1, False),
+                                (257, 2, 6, True), (2048, 16, 32, False), (97, 3, 33, False)):
+        case = f"GatedDeltaNet heads={Hk}/{Hv} rows={rows} tiled={tiled}"
+        heads = Hk | (1 << 31 if tiled else 0)
+        C = (2 * Hk + Hv) * D
+        qkv = bf16(rng, rows * C)
+        taps = dev.buffer(bf16(rng, C * 4, 0.5))
+        a, b = (dev.buffer(bf16(rng, rows * Hv)) for _ in range(2))
+        a_log = dev.buffer(rng.uniform(-3, 1, Hv).astype(np.float32))
+        bias = dev.buffer(bf16(rng, Hv))
+        window = bf16(rng, 3 * C)
+        state = rng.normal(0, 0.3, Hv * D * D).astype(np.float32)
+
+        # Guard the entire unused part of a 32-row convolution tile, including
+        # on the QKV input that becomes scratch for the two FP32 gates.
+        guard = C * max(1, -rows % 32)
+
+        def guarded(data):
+            return dev.buffer(np.pad(data.view(np.uint16), (0, guard), constant_values=CANARY))
+
+        def run(fast):
+            x, w, s = guarded(qkv), guarded(window), guarded(state)
+            conv = guarded(np.zeros(rows * C, np.uint16))
+            y = guarded(np.full(rows * Hv * D, 0x7FC0 if fast else 0, np.uint16))
+
+            def emit(g):
+                if fast:
+                    assert L.qd_op_gdn_prefill(g, x, taps, w, conv, a, b, a_log, bias, s, y,
+                                               rows, heads, Hv, D, D, 4, eps) == 0
+                else:
+                    L.qd_op_conv_silu(g, x, taps, w, conv, rows, C, 4, C)
+                    L.qd_op_gdn_recur(g, conv, a, b, a_log, bias, s, y, rows, heads, Hv, D, D, C, eps)
+
+            dev.run(emit)
+            out = {}
+            for name, handle in (("qkv", x), ("conv", conv), ("window", w), ("state", s), ("y", y)):
+                bits = dev.read(handle, np.uint16)
+                assert (bits[-guard:] == CANARY).all(), (case, fast, name, "overrun")
+                if name in ("window", "state", "y"):
+                    out[name] = bits[:-guard].view(np.uint32 if name == "state" else np.uint16)
+            return out
+
+        ref, got = run(False), run(True)
+        mismatches = {name: int(np.count_nonzero(got[name] != ref[name])) for name in ref}
+        ok = not any(mismatches.values())
+        failed += not ok
+        print(json.dumps({"case": case, "mismatches": mismatches, "pass": ok}))
+    return failed
 
 
 def main():
@@ -123,6 +184,7 @@ def main():
     assert L.qd_op_attention_prefill(g, 1, 1, 1, 1, 0, 15, 64, 8, 2, 256, 1.0) == -1
     assert L.qd_op_attention_prefill(g, 1, 1, 1, 1, 0, 64, 64, 8, 2, 128, 1.0) == -1
     assert dev.graph.count == 0
+    failed += gdn_prefill(dev)
     print("failed", failed)
     return failed != 0
 

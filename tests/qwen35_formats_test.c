@@ -629,8 +629,42 @@ static void is(const qd_op *op, const char *kernel, const uint32_t *params, uint
 #define IS(OP, KERNEL, ...)                                                                        \
   is(OP, KERNEL, (const uint32_t[]){__VA_ARGS__}, sizeof((uint32_t[]){__VA_ARGS__}) / 4)
 
+static void test_gdn_prefill(void) {
+  qd_graph g = graph();
+  static const uint32_t unsupported[][6] = {
+      // rows, key heads, value heads, key width, value width, convolution taps
+      {63, 3, 9, 128, 128, 4}, {64, 3, 9, 64, 128, 4}, {64, 3, 9, 128, 64, 4},
+      {64, 3, 9, 128, 128, 3}, {64, 0, 9, 128, 128, 4}, {64, 3, 0, 128, 128, 4},
+      {64, QD_TILED_HEADS, 9, 128, 128, 4}, {64, QD_TILED_HEADS | 3u, 8, 128, 128, 4},
+      {64, 1, UINT32_MAX, 128, 128, 4}, {UINT32_MAX, 3, 9, 128, 128, 4}};
+  for (size_t i = 0; i < sizeof unsupported / sizeof *unsupported; ++i) {
+    const uint32_t *p = unsupported[i];
+    assert(qd_op_gdn_prefill(&g, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+                             p[0], p[1], p[2], p[3], p[4], p[5], 1e-6f) == -1);
+    assert(!g.failed && !g.count);
+  }
+
+  // Preparation overwrites the convolution and reuses the QKV input for gates.
+  // Only the recurrence needs to know the mapping of value heads to key heads.
+  uint32_t heads = QD_TILED_HEADS | 3u;
+  assert(!qd_op_gdn_prefill(&g, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+                            65, heads, 9, 128, 128, 4, 1e-6f));
+  assert(!g.failed && g.count == 3);
+  IS(&ops[0], "q35_conv_silu_prefill4", 65, 15 * 128);
+  IS(&ops[1], "q35_gdn_prepare", 3, 9, qd_f32_bits(1e-6f));
+  IS(&ops[2], "q35_gdn_prefill", 65, heads, 9);
+  static const uint32_t buffers[][6] = {{1, 2, 3, 4}, {4, 5, 6, 7, 8, 1}, {4, 1, 9, 10}};
+  for (uint32_t i = 0; i < g.count; ++i) {
+    const qd_signature *s = qd_lookup(ops[i].kernel);
+    assert(s && s->count == (i == 1 ? 6 : 4) && !s->byte_reads);
+    assert(s->writes == (i == 1 ? (1u << 0) | (1u << 5) : (1u << 2) | (1u << 3)));
+    assert(!memcmp(ops[i].buffers, buffers[i], s->count * sizeof(uint32_t)));
+  }
+}
+
 static void test_kernels(void) {
   assert(!qd_ops_register() && !qd_ops_register());
+  test_gdn_prefill();
   static const uint32_t widths[] = {4, 5, 6, 8};
   // 4 and 8 bits keep the kernels they have always had.
   static const char *const embed[] = {"q35_affine_embed", "q35_affine_embed_q5",

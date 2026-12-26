@@ -52,7 +52,9 @@ When the checkpoint uses the Qwen3.8 template, thinking defaults to `xhigh` and 
 
 #### Qwen3.5 prefill route
 
-On M5 and later, prefill chunks of 16 rows or more run the affine projections, the fused gate and up products and BF16 attention (`head_dim` 256) on the GPU's matrix units (`affine_staged_rows_*` in [`src/staged.metal`](../src/staged.metal), [`src/layer_prefill.metal`](../src/layer_prefill.metal)). Shorter chunks keep the row kernels, and so do ACE-Music, older GPUs and shapes the tiles do not take. Decode steps have [kernels of their own](#qwen35-decode-kernels). BF16 checkpoints such as Dust gain only the attention kernel.
+On M5 and later, prefill chunks of 16 rows or more run the affine projections, the fused gate and up products and BF16 attention (`head_dim` 256) on the GPU's matrix units (`affine_staged_rows_*` in [`src/staged.metal`](../src/staged.metal), [`src/layer_prefill.metal`](../src/layer_prefill.metal)). Shorter chunks keep the row kernels, and so do ACE-Music, older GPUs and shapes the tiles do not take. Decode steps have [kernels of their own](#qwen35-decode-kernels). BF16 checkpoints such as Dust use the matrix units for attention only.
+
+With the matrix route, chunks of at least 64 rows also use a [faster GatedDeltaNet path](experiments.md#qwen35-gateddeltanet-prefill) for four-tap convolution and 128-wide key and value heads. It processes convolution in blocks of 32 rows, normalizes each query and key once and reuses the input buffer for gates. The recurrence keeps the row kernels' rounding order. Verification and rollback retain their saved inputs.
 
 The two routes round differently, so the logits after a prompt depend slightly on where its chunks end. A reply that resumes a conversation can therefore differ from a fresh one at a near tie. Set `QUENCH_QWEN35_PREFILL=rows` to keep every prompt row on the row kernels, which give the same bits for any chunking, or `=matrix` to use the matrix units on any GPU. Restart checkpoints from one route are not read by the other. `make qwen35-prefill-accuracy QWEN35_MODEL=DIR` holds the matrix route to the row kernels on a real checkpoint.
 

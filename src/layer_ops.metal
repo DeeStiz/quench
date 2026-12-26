@@ -467,6 +467,101 @@ kernel void q35_conv_silu(device const B *x, device const B *w,
     state[ulong(k) * C + c] = B(win[k]);
 }
 
+// Four taps, contiguous rows. Tile zero alone reads and replaces the state.
+// Every other tile gets its three preceding rows from the immutable input.
+// p: rows, C. Grid ((C + 255) / 256, (rows + 31) / 32, 1), width 256.
+kernel void q35_conv_silu_prefill4(device const B *x, device const B *w,
+                                   device B *state, device B *y, Q35_P,
+                                   Q35_GROUP, Q35_TID) {
+  uint rows = p[0], C = p[1], c = g.x * 256u + tid, first = g.y * 32u;
+  if (c >= C)
+    return;
+  device const B *before = first ? x + ulong(first - 3u) * C : state;
+  float a = float(before[c]), b = float(before[C + c]), d = float(before[2u * C + c]);
+  device const B *wc = w + ulong(c) * 4u;
+  float4 wt = float4(wc[0], wc[1], wc[2], wc[3]);
+  uint end = min(first + 32u, rows);
+  for (uint t = first; t < end; ++t) {
+    ulong at = ulong(t) * C + c;
+    float v = float(x[at]);
+    float s = fma(wt.x, a, 0.0f);
+    s = fma(wt.y, b, s);
+    s = fma(wt.z, d, s);
+    s = q35_bf(fma(wt.w, v, s));
+    y[at] = B(s * q35_bf(q35_sigmoid(s)));
+    a = b;
+    b = d;
+    d = v;
+  }
+  // The prompt has at least 64 rows. The next chunk needs its last
+  // three input rows, regardless of which tile finishes first.
+  if (!first)
+    for (uint k = 0; k < 3u; ++k)
+      state[k * C + c] = x[ulong(rows - 3u + k) * C + c];
+}
+
+// Prompt-only path for 128-wide heads. Keep the four FMAs and reduction
+// order of q35_gdn_recur, including the BF16 rounding before scaling.
+static inline float q35_dot128(float4 x, float4 y) {
+  float s = fma(x.x, y.x, 0.0f);
+  s = fma(x.y, y.y, s);
+  s = fma(x.z, y.z, s);
+  return simd_sum(fma(x.w, y.w, s));
+}
+
+// Normalize each Q or K just once in the convolution result. SIMD group
+// zero of each row also writes one decay and update factor per value head.
+kernel void q35_gdn_prepare(device B4 *conv, device const B *a,
+                            device const B *b, device const float *A_log,
+                            device const B *dt_bias, device float2 *gates,
+                            Q35_P, Q35_GROUP, Q35_SG, Q35_LANE) {
+  uint Hk = p[0], Hv = p[1], h = g.x * 4u + sg;
+  if (h >= 2u * Hk)
+    return;
+  ulong at = (ulong(g.y) * (2u * Hk + Hv) + h) * 32u + lane;
+  float4 x = float4(conv[at]);
+  float inv = rsqrt(q35_dot128(x, x) * (1.0f / 128.0f) + as_type<float>(p[2]) / 128.0f);
+  float scale = float(as_type<B>(ushort(h < Hk ? p[3] & 0xffffu : p[3] >> 16)));
+  conv[at] = B4(float4(B4(x * inv)) * scale);
+  if (h == 0) {
+    for (uint hv = lane; hv < Hv; hv += 32u) {
+      ulong i = ulong(g.y) * Hv + hv;
+      float sp = q35_bf(q35_softplus(q35_bf(float(a[i]) + float(dt_bias[hv]))));
+      gates[i] = float2(exp(-exp(A_log[hv]) * sp), q35_bf(q35_sigmoid(float(b[i]))));
+    }
+  }
+}
+
+// Two independent value channels per SIMD group reuse each Q, K and gate
+// load. The state of each channel still advances in token order.
+kernel void q35_gdn_prefill(device const B4 *conv, device const float2 *gates,
+                            device float4 *state, device vec<B, 2> *y,
+                            Q35_P, Q35_GROUP, Q35_SG, Q35_LANE) {
+  uint rows = p[0], Hk = p[1] & 0x7fffffffu, Hv = p[2], hv = g.x;
+  uint hk = p[1] >> 31 ? hv % Hk : hv / (Hv / Hk);
+  uint pair = g.y * 4u + sg;
+  device float4 *st = state + (ulong(hv) * 64u + pair) * 64u + lane;
+  float4 s0 = st[0], s1 = st[32];
+  for (uint t = 0; t < rows; ++t) {
+    device const B4 *row = conv + ulong(t) * (2u * Hk + Hv) * 32u;
+    float4 q = float4(row[hk * 32u + lane]);
+    float4 k = float4(row[(Hk + hk) * 32u + lane]);
+    float2 v = float2(((device const vec<B, 2> *)row)[(2u * Hk + hv) * 64u + pair]);
+    ulong i = ulong(t) * Hv + hv;
+    float2 factors = gates[i];
+    s0 *= factors.x;
+    s1 *= factors.x;
+    float2 delta = (v - float2(q35_dot128(s0, k), q35_dot128(s1, k))) * factors.y;
+    s0 = fma(k, float4(delta.x), s0);
+    s1 = fma(k, float4(delta.y), s1);
+    float2 out = float2(q35_dot128(s0, q), q35_dot128(s1, q));
+    if (!lane)
+      y[i * 64u + pair] = vec<B, 2>(out);
+  }
+  st[0] = s0;
+  st[32] = s1;
+}
+
 // ---- GatedDeltaNet recurrence -----------------------------------------------------
 // mlx_lm normalize_qk + gated_delta_update for one value head hv (key head
 // hv / (Hv / Hk), or hv % Hk with the top bit of Hk set) and four value
