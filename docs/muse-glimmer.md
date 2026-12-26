@@ -177,6 +177,8 @@ For a file it cannot read, Quench names the first such tensor and the formats it
 
 A folder with a GGUF file of Muse Glimmer 1.5 works like any other model folder. Its matrices may have any of ggml's types from IQ1_S to Q8_0, and each may have its own. Metal reads them where they are in the file. Only the embedding is copied, as 8-bit codes.
 
+For Glimmer GGUFs without a separate `tokenizer.json`, Quench reads the vocabulary and merges from the file. Both `llama4` and `inkling2` in `tokenizer.ggml.pre` select Glimmer's split rules.
+
 | Published file | Size | Quench |
 | --- | ---: | --- |
 | [`ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF`](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF), IQ3_S | 12.5 GiB | [Runs](experiments.md#december-25-2026-the-published-iq3_s-files-of-qwen38-27b-and-muse-glimmer), also with the DFlash-2 assistant. 11.3 GiB of weights in memory. [32 to 34 tokens/s](experiments.md#december-25-2026-iq-codebooks-with-a-value-to-a-byte) without the assistant, as fast as the INT4 file |

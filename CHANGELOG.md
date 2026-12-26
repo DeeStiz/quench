@@ -2,6 +2,14 @@
 
 Changes in each release, newest first. The archives and their checksums are on the [releases page](https://github.com/DeeStiz/quench/releases).
 
+## Unreleased
+
+- **GPT-OSS 20B.** `mlx-community/gpt-oss-20b-MXFP4-Q8` runs as a text chat with low, medium or high reasoning effort. Function calls are refused. On a 48 GiB M5 Max it wrote 147 tokens/s after a 2,048-token prompt, against 126 in mlx-lm. See [the guide](docs/runtime.md#gpt-oss).
+- **EXL3 checkpoints run as they are.** Quench reads the published files of Qwen3, Llama 3, Qwen3.5, Qwen3.8 and Qwen4 without converting them, text only. It is much slower than the other formats so far: on a 48 GiB M5 Max, Qwen3.8 27B wrote 6 tokens/s and the models with experts 27 to 50. See [the guide](docs/exl3.md).
+- **Qwen3 30B-A3B and Qwen3.5 35B-A3B.** These models with experts run from MLX 4-bit, EXL3 and GGUF files, text only and without a DFlash2 draft. On a 48 GiB M5 Max the MLX files wrote 172 and 185 tokens/s, against 132 and 142 in mlx-lm. See [the guide](docs/runtime.md#qwen-experts).
+- **NemoChonk Nano from GGUF.** The 34 GB IQ2_S file runs directly. With the companion files beside it, `--nemo-mtp` drafts with the model's own head and the server takes pictures. Its experts can be [read from the SSD](docs/ssd-experts.md) too. See [the guide](docs/nemochonk.md#gguf-files).
+- **Qwen3.5 answers long prompts sooner.** Its linear attention repeats less work. On a 48 GiB M5 Max the first token after 2,048 came in 307 ms instead of 469 on 35B-A3B, in 395 instead of 544 on 4B and in 68 instead of 125 on 0.8B, with the same replies. See [the measurements](docs/experiments.md#qwen35-gateddeltanet-prefill).
+
 ## 0.3.6
 
 - **Less memory for short Qwen4 and Muse Glimmer conversations.** The memory for a conversation now grows with it, instead of being taken in full when the model opens. With 131,072 positions that leaves 2.5 GiB free on Qwen4 and 1.4 on Glimmer until a conversation passes 16,384 tokens, at the same speed and with the same replies. After a long chat the memory is given back once no saved chat needs it. It needs macOS 26.4. See the guides for [Qwen4](docs/native-engine.md#memory-for-long-qwen4-conversations) and [Glimmer](docs/muse-glimmer.md#memory-for-long-conversations).
