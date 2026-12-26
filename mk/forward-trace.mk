@@ -24,6 +24,10 @@ build/block-probe: $(OBJ)/tests/block_probe.o $(OBJ)/src/generate_main.o \
                    $$(filter-out $$(OBJ)/src/decode_loop_speculate.o,$$(ENGINE_OBJECTS))
 	$(CC) $(LDFLAGS) -fobjc-arc $^ $(APPLE_LIBS) $(JSON_LIBS) -o $@
 
+build/quench-width-router: $(OBJ)/tests/width_router.o $(OBJ)/src/generate_main.o \
+                           $$(filter-out $$(OBJ)/src/decode_loop_speculate.o,$$(ENGINE_OBJECTS))
+	$(CC) $(LDFLAGS) -fobjc-arc $^ $(APPLE_LIBS) $(JSON_LIBS) -o $@
+
 build/quench-row-router: $(OBJ)/tests/row_router.o $(OBJ)/src/generate_main.o \
                          $$(filter-out $$(OBJ)/src/decode_loop_speculate.o,$$(ENGINE_OBJECTS))
 	$(CC) $(LDFLAGS) -fobjc-arc $^ $(APPLE_LIBS) $(JSON_LIBS) -o $@
@@ -35,9 +39,14 @@ build/quench-router: $(OBJ)/tests/router_engine.o $(OBJ)/tests/router_decode.o $
 
 .PHONY: draft-router-test
 portable-test: draft-router-test
-draft-router-test: build/draft_router_test
+draft-router-test: build/draft_router_test build/width_router_test
+	./build/width_router_test
+	$(PYTHON) tests/fit_width_test.py
 	./build/draft_router_test
 	$(PYTHON) tests/fit_draft_test.py
+
+build/width_router_test: $(OBJ)/tests/width_router_test.o
+	$(CC) $(LDFLAGS) $^ -lm -o $@
 
 build/draft_router_test: $(OBJ)/tests/draft_router_test.o
 	$(CC) $(LDFLAGS) $^ -lm -o $@
