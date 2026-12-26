@@ -32,6 +32,7 @@ typedef struct {
   char *error;
   size_t error_size;
   int failed;
+  qc_segment_cache *cache;
 } qc_segments;
 
 void qc_seg_add(qc_segments *s, const char *text, size_t len, int special);

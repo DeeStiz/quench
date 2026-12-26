@@ -2,8 +2,7 @@
 // HuggingFace tokenizer.json and Gemma 4 BPE live in tokenizer_hf.c.
 #include "tokenizer_internal.h"
 #include "gguf_model.h"
-#include "unicode_case.h"
-#include "unicode_tables.h"
+#include "token_classes.h"
 
 #ifdef __APPLE__
 #include <CoreFoundation/CoreFoundation.h>
@@ -465,54 +464,6 @@ uint8_t *qt_special_map(const qt_tokenizer *t) {
 
 // ---- Unicode classes ----------------------------------------------------
 
-static int in(const qt_range *r, size_t n, uint32_t c) {
-  size_t lo = 0, hi = n;
-  while (lo < hi) {
-    size_t mid = (lo + hi) / 2;
-    if (c < r[mid].first)
-      hi = mid;
-    else if (c > r[mid].last)
-      lo = mid + 1;
-    else
-      return 1;
-  }
-  return 0;
-}
-#define IN(table, c) in(table, sizeof table / sizeof *table, c)
-
-
-static unsigned classify(uint32_t c) {
-  if (c < 128) {
-    if (c >= 'a' && c <= 'z')
-      return QT_LETTER | QT_LOWER;
-    if (c >= 'A' && c <= 'Z')
-      return QT_LETTER | QT_UPPER;
-    if (c >= '0' && c <= '9')
-      return QT_NUMBER;
-    if (c == '\r' || c == '\n')
-      return QT_SPACE | QT_NEWLINE;
-    if (c == ' ' || (c >= 9 && c <= 13))
-      return QT_SPACE;
-    return 0;
-  }
-  unsigned k = 0;
-  if (IN(qt_letters, c)) {
-    k |= QT_LETTER;
-    if (IN(qt_upper, c))
-      k |= QT_UPPER;
-    else if (IN(qt_lower, c))
-      k |= QT_LOWER;
-    else
-      k |= QT_OTHER_L;
-  } else if (IN(qt_marks, c))
-    k |= QT_MARK;
-  else if (IN(qt_numbers, c))
-    k |= QT_NUMBER;
-  if (IN(qt_white_space, c))
-    k |= QT_SPACE;
-  return k;
-}
-
 // One UTF-8 code point at s[i] (len bytes in total). Invalid bytes read as
 // one-byte U+FFFD.
 uint32_t qt_next_utf8(const uint8_t *s, size_t len, size_t i, size_t *width) {
@@ -555,7 +506,11 @@ unsigned qt_class_at(qt_text t, size_t i, size_t *width) {
     *width = 0;
     return 0;
   }
-  return classify(qt_next_utf8(t.s, t.len, i, width));
+  uint32_t c = qt_next_utf8(t.s, t.len, i, width);
+  // The byte decoder can also return out-of-range four-byte sequences.
+  if (c >= 0x110000)
+    return 0;
+  return qt_classes[c < 256 ? 0 : qt_page[c >> 8]][c & 255];
 }
 
 size_t qt_run(qt_text t, size_t i, unsigned want) {

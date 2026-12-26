@@ -6,6 +6,8 @@ src/engine.h
 src/affine_widen.h
 src/qwen4_mlx.h
 src/ple_layout.h
+mk/tokenizer.mk
+tools/token_classes.c
 tests/tokenizer_cli.c
 tests/qwen4_layout_test.c
 tests/qwen4_tokenizer_json_test.py
@@ -538,6 +540,7 @@ tests/int8_prefill_test.c
 # Crafted tokenizer files (tests/tokenizer_safety_test.py builds them).
 mk/tokenizer_safety.mk
 tests/tokenizer_safety_test.py
+tests/segment_cache_test.c
 # The parsers under sanitizers, and damaged input for them (make sanitize-test).
 mk/sanitize.mk
 tests/parser_mutation_test.c
