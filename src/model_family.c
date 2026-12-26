@@ -318,6 +318,14 @@ json_t *qd_load_model_config(const char *directory, int *consolidated, char *err
   return root;
 }
 
+int qd_nemochonk_gguf(const char *directory) {
+  int consolidated;
+  json_t *config = qd_load_model_config(directory, &consolidated, NULL, 0);
+  int gguf = json_is_object(json_object_get(config, "nemochonk_gguf"));
+  json_decref(config);
+  return gguf;
+}
+
 qd_arch qd_chat_family_of_config(const json_t *config) {
   const qd_model_family *f = qd_family_match_config(config);
   if (f)

@@ -631,7 +631,7 @@ int quench_check_main(int argc, char **argv) {
       json_decref(cfg);
     }
     if (m5) {
-      int gguf = qd_gguf_known(dir);
+      int gguf = qd_nemochonk_gguf(dir);
       uint64_t weights, state, kv;
       char why[256];
       if (!gguf || !nk_vision_available(dir))

@@ -874,6 +874,12 @@ static int switch_model_held(server *s, uint32_t idx, int *drained, char *error,
     int head = qs_nemo_head(arch, m->dir, error, err_size);
     if (head < 0 && m->cache.nemo_mtp)
       return -1;
+    // Publish the connector and companion flag before the atomic family.
+    if (arch == QD_ARCH_MISTRAL5) {
+      qv_connector vision = qv_probe(arch, m->dir);
+      vision.metal = m->vision.metal;
+      ((model_slot *)m)->vision = vision;
+    }
     ((model_slot *)m)->nemo_head = head > 0;
     ((model_slot *)m)->arch = arch;
   }

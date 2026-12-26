@@ -169,13 +169,7 @@ static int by_path(const void *a, const void *b) {
 }
 
 int qs_nemo_head(qd_arch arch, const char *directory, char *error, size_t size) {
-  if (arch != QD_ARCH_MISTRAL5)
-    return 0;
-  int consolidated;
-  json_t *config = qd_load_model_config(directory, &consolidated, error, size);
-  int gguf = json_is_object(json_object_get(config, "nemochonk_gguf"));
-  json_decref(config);
-  if (!gguf)
+  if (arch != QD_ARCH_MISTRAL5 || !qd_nemochonk_gguf(directory))
     return 0;
   uint64_t weights, state, per_position;
   return nk_mtp_plan(directory, &weights, &state, &per_position, error, size) ? -1 : 1;

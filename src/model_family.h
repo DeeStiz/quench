@@ -121,6 +121,10 @@ const qd_model_family *qd_family_match_params(const json_t *params);
 // NULL with the reason when neither is readable.
 json_t *qd_load_model_config(const char *directory, int *consolidated, char *error,
                              size_t error_size);
+
+// Companions belong to the active Nano GGUF. A directory can also contain
+// unrelated GGUFs beside a converted or MLX checkpoint.
+int qd_nemochonk_gguf(const char *directory);
 // Inspect <directory>/config.json (or params.json, as above). On no match the
 // error names the model_type, the declared architectures and the supported
 // model types.

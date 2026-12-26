@@ -186,7 +186,7 @@ qv_connector qv_probe(qd_arch arch, const char *directory) {
   if (arch == QD_ARCH_MISTRAL5) {
     static const qd_vision_adapter_ops nano = {
         .arch = QD_ARCH_MISTRAL5, .capabilities = QD_CAP_IMAGE, .encode = nemo_encode};
-    if (qd_gguf_known(directory) && nk_vision_available(directory))
+    if (qd_nemochonk_gguf(directory) && nk_vision_available(directory))
       return (qv_connector){.ops = &nano, .out = NKV_OUT, .pad = NK_IMG, .end = NK_END};
     return (qv_connector){0};
   }
