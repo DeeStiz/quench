@@ -2141,427 +2141,38 @@ static void *serve_worker(void *ctx) {
   return NULL;
 }
 
-int main(int argc, char **argv) {
-  if (argc == 2 && quench_is_version_flag(argv[1])) {
-    quench_print_version("quench-server");
-    return 0;
-  }
-  for (int i = 1; i < argc; ++i)
-    if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h"))
-      return server_help();
-  if (argc < 2 || argv[1][0] == '-')
-    return usage_exit("name the model first (a folder, or a name in ~/.quench/models)");
-  const char *alt_drafts[MAX_MODELS - 1];
-  const char *row_limits[MAX_MODELS];
-  uint32_t draft_count = 0, limit_count = 0;
-  config cfg = {.model_count = 1,
-                .image_resident = 1, .gpu_budget_gib = 32.0,
-                .queue_depth = 64,
-                .preempt_slice_s = 0.5, .preempt_max_gib = 2.0,
-                .reuse = 1, .park = 8, .warm = 300, .temperature = -1, .top_p = -1,
-                .presence = NAN, .repetition = NAN, .top_k = -1};
-  cfg.tune.server = 1;
-  cache_settings defaults = {.park_gib = 8};
-  const char *overrides[CACHE_KEYS][MAX_MODELS];
-  uint32_t counts[CACHE_KEYS] = {0};
-  int specified[CACHE_KEYS][MAX_MODELS] = {{0}};
-  int global_kv = 0;
-  qd_model_dir(argv[1], cfg.models[0].dir, sizeof cfg.models[0].dir);
-  default_model_name(cfg.models[0].dir, cfg.models[0].name,
-                     sizeof cfg.models[0].name);
-  const char *host = "127.0.0.1";
-  int port = 8090;
-  const char *models_dir = NULL;
-  // The files that come with the server lie beside it (program_path.h).
-  char program[PATH_MAX], metallib[PATH_MAX];
-  if (qd_program_path(program, sizeof program) ||
-      qd_beside(program, "stages.metallib", metallib, sizeof metallib)) {
-    fprintf(stderr, "cannot find the folder quench-server is in\n");
-    return 1;
-  }
-  cfg.metallib = metallib;
-  const char *prefix_dir = NULL, *park_dir = NULL;
-  uint64_t prefix_bytes = 0, park_disk_bytes = 0;
-  for (int i = 2; i < argc; ++i) {
-    const char *a = argv[i];
-    const char *value = i + 1 < argc ? argv[i + 1] : NULL;
-    if (!strcmp(a, "--early-prefix-mark")) { cfg.early_mark = 1; continue; }
-    if (!strcmp(a, "--bulk-copy")) { cfg.bulk_copy = 1; continue; }
-    if (!strcmp(a, "--preempt")) { cfg.preempt = 1; continue; }
-    if (!strcmp(a, "--no-preempt")) { cfg.preempt = 0; continue; }
-    if (!strcmp(a, "--preempt-slice-s")) {
-      if (!value || parse_real(value, 0.05, 60.0, &cfg.preempt_slice_s))
-        return usage_exit("--preempt-slice-s requires 0.05-60 seconds");
-      ++i;
-      continue;
-    }
-    if (!strcmp(a, "--preempt-max-gib")) {
-      if (!value || parse_real(value, 0.0, 64.0, &cfg.preempt_max_gib))
-        return usage_exit("--preempt-max-gib requires 0 (no cap) or <= 64 GiB");
-      ++i;
-      continue;
-    }
-    if (!strcmp(a, "--defer-opencode-background")) { cfg.defer_opencode = 1; continue; }
-    if (!strcmp(a, "--compact-opencode-tools")) { cfg.compact_tools = 1; continue; }
-    if (!strcmp(a, "--step-reasoning")) { cfg.step_reasoning = 1; continue; }
-    if (!strcmp(a, "--adaptive-reasoning")) { cfg.adaptive_reasoning = 1; continue; }
-    if (!strcmp(a, "--no-autotune")) { cfg.tune.disabled = 1; continue; }
-    if (!strcmp(a, "--explain")) { cfg.tune.explain = 1; continue; }
-    if (!strcmp(a, "--optimize")) {
-      if (!value || tune_mode(&cfg.tune, value)) return usage_exit("invalid --optimize");
-      ++i;
-      continue;
-    }
-    if (!strcmp(a, "--parallel")) {
-      if (!value || value[0] < '1' || value[0] > '8' || value[1])
-        return usage_exit("--parallel requires 1-8");
-      cfg.parallel = value[0] - '0';
-      ++i;
-      continue;
-    }
-    if (!strcmp(a, "--queue-depth")) {
-      long depth;
-      if (!value || parse_int(value, 0, SQ_MAX_WAITING, &depth))
-        return usage_exit("--queue-depth requires 0-256");
-      cfg.queue_depth = (uint32_t)depth;
-      ++i;
-      continue;
-    }
-    if (!strcmp(a, "--queue-wait") || !strcmp(a, "--queue-keepalive")) {
-      double *seconds = !strcmp(a, "--queue-wait") ? &cfg.queue_wait : &cfg.queue_beat;
-      if (!value || parse_real(value, 0, 86400, seconds) || (*seconds > 0 && *seconds < 0.1))
-        return usage_exit("--queue-wait and --queue-keepalive take 0 (off) or 0.1-86400 seconds");
-      ++i;
-      continue;
-    }
-    if (!strcmp(a, "--chunk")) {
-      char *end;
-      unsigned long n = value ? strtoul(value, &end, 10) : 0;
-      if (!n || n > 2048 || *end) return usage_exit("invalid --chunk");
-      cfg.chunk = (uint32_t)n;
-      cfg.tune.chunk_set = 1;
-      ++i;
-      continue;
-    }
-    if (!strcmp(a, "--omlx-tool-descriptions")) {
-      cfg.omlx_tool_descriptions = 1;
-      continue;
-    }
-    if (!strcmp(a, "--no-dspark")) {
-      cfg.no_dspark = 1;
-      continue;
-    }
-    if (!strcmp(a, "--strict-model")) {
-      cfg.strict_model = 1;
-      continue;
-    }
-    if (!strcmp(a, "--cache-tokenizers")) {
-      cfg.cache_tokenizers = 1;
-      continue;
-    }
-    if (!strcmp(a, "--no-reuse")) {
-      cfg.reuse = 0;
-      continue;
-    }
-    if (!strcmp(a, "--allow-overcommit")) {
-      cfg.allow_overcommit = 1;
-      continue;
-    }
-    if (!strcmp(a, "--plan")) {
-      cfg.plan_only = 1;
-      continue;
-    }
-    if (!strcmp(a, "--image-staged")) {
-      cfg.image_resident = 0;
-      continue;
-    }
-    if (!value) {
-      char message[256];
-      snprintf(message, sizeof message, "unknown option or missing value: %s", a);
-      return usage_exit(message);
-    }
-    ++i;
-    if (!strcmp(a, "--models-dir")) {
-      if (models_dir || !*value)
-        return usage_exit("expected one nonempty --models-dir");
-      models_dir = value;
-      continue;
-    }
-    enum cache_key key = cache_key_for(a);
-    if (key != CACHE_KEYS) {
-      if (strchr(value, '=')) {
-        if (counts[key] == MAX_MODELS)
-          return usage_exit("too many named cache options");
-        overrides[key][counts[key]++] = value;
-      } else {
-        if (cache_value(&defaults, key, value))
-          return 2;
-        if (key == CACHE_KV)
-          global_kv = 1;
-      }
-    } else if (!strcmp(a, "--host"))
-      host = value;
-    else if (!strcmp(a, "--allow-origin")) {
-      if (sa_allow(&cfg.access, value))
-        return usage_exit("--allow-origin takes SCHEME://HOST[:PORT], such as "
-                          "http://localhost:3000, up to 16 times");
-    } else if (!strcmp(a, "--port")) {
-      long n;
-      if (parse_int(value, 0, UINT16_MAX, &n))
-        return usage_exit("invalid --port");
-      port = (int)n;
-    } else if (!strcmp(a, "--model-name"))
-      snprintf(cfg.models[0].name, sizeof cfg.models[0].name, "%s", value);
-    else if (!strcmp(a, "--alt-model")) {
-      if (cfg.model_count >= MAX_MODELS)
-        return usage_exit("too many --alt-model entries");
-      model_slot *slot = &cfg.models[cfg.model_count++];
-      const char *eq = strchr(value, '=');
-      if (eq && eq > value) {
-        size_t nlen = (size_t)(eq - value);
-        if (nlen >= sizeof slot->name)
-          nlen = sizeof slot->name - 1;
-        memcpy(slot->name, value, nlen);
-        slot->name[nlen] = 0;
-        qd_model_dir(eq + 1, slot->dir, sizeof slot->dir);
-      } else {
-        qd_model_dir(value, slot->dir, sizeof slot->dir);
-        default_model_name(slot->dir, slot->name, sizeof slot->name);
-      }
-    } else if (!strcmp(a, "--embedding-model")) {
-      media_slot *slot = &cfg.embedding_model;
-      if (slot->dir[0])
-        return usage_exit("only one --embedding-model is supported");
-      // An explicit checkpoint filename, including relative paths. Other
-      // media lanes accept names of directories under QUENCH_MODELS.
-      const char *sep = strchr(value, '=');
-      const char *file = sep ? sep + 1 : value;
-      const char *slash = strrchr(file, '/');
-      const char *name = sep ? value : slash ? slash + 1 : file;
-      size_t len = sep ? (size_t)(sep - value) : strlen(name);
-      if (!len || len >= sizeof slot->name || !*file || strlen(file) >= sizeof slot->dir)
-        return usage_exit("expected --embedding-model [NAME=]FILE");
-      memcpy(slot->name, name, len);
-      slot->name[len] = 0;
-      memcpy(slot->dir, file, strlen(file) + 1);
-    } else if (!strcmp(a, "--image-model") || !strcmp(a, "--tts-model") ||
-               !strcmp(a, "--asr-model") || !strcmp(a, "--video-model") ||
-               !strcmp(a, "--decision-model")) {
-      media_slot *slot = NULL;
-      if (!strcmp(a, "--decision-model")) {
-        if (cfg.decision_model.dir[0])
-          return usage_exit("only one --decision-model is supported");
-        slot = &cfg.decision_model;
-      } else if (!strcmp(a, "--image-model")) {
-        if (cfg.image_model_count >= MAX_IMAGE_MODELS)
-          return usage_exit("too many --image-model entries");
-        slot = &cfg.image_models[cfg.image_model_count++];
-      } else if (!strcmp(a, "--tts-model")) {
-        if (cfg.tts_model_count >= MAX_VOICE_MODELS)
-          return usage_exit("too many --tts-model entries");
-        slot = &cfg.tts_models[cfg.tts_model_count++];
-      } else if (!strcmp(a, "--asr-model")) {
-        if (cfg.asr_model_count >= MAX_VOICE_MODELS)
-          return usage_exit("too many --asr-model entries");
-        slot = &cfg.asr_models[cfg.asr_model_count++];
-      } else {
-        if (cfg.video_model_count >= MAX_VIDEO_MODELS)
-          return usage_exit("too many --video-model entries");
-        slot = &cfg.video_models[cfg.video_model_count++];
-      }
-      const char *eq = strchr(value, '=');
-      if (eq && eq > value) {
-        size_t nlen = (size_t)(eq - value);
-        if (nlen >= sizeof slot->name)
-          nlen = sizeof slot->name - 1;
-        memcpy(slot->name, value, nlen);
-        slot->name[nlen] = 0;
-        qd_model_dir(eq + 1, slot->dir, sizeof slot->dir);
-      } else {
-        qd_model_dir(value, slot->dir, sizeof slot->dir);
-        default_model_name(slot->dir, slot->name, sizeof slot->name);
-      }
-    } else if (!strcmp(a, "--plan-memory-gib")) {
-      if (parse_real(value, 0.0625, 16384, &cfg.plan_memory_gib))
-        return usage_exit("invalid --plan-memory-gib");
-    } else if (!strcmp(a, "--plan-gpu-family")) {
-      if (parse_int(value, 1, 64, &cfg.plan_gpu_family))
-        return usage_exit("invalid --plan-gpu-family");
-    } else if (!strcmp(a, "--gpu-budget-gib")) {
-      if (parse_real(value, 0, 1024, &cfg.gpu_budget_gib))
-        return usage_exit("invalid --gpu-budget-gib");
-      cfg.gpu_budget_set = 1;
-    } else if (!strcmp(a, "--embedding-lane-lib")) {
-      cfg.embedding_lane_lib = value;
-    } else if (!strcmp(a, "--image-lane-lib")) {
-      cfg.image_lane_lib = value;
-    } else if (!strcmp(a, "--voice-lane-lib")) {
-      cfg.voice_lane_lib = value;
-    } else if (!strcmp(a, "--tts-voice")) {
-      cfg.tts_voice = value;
-    } else if (!strcmp(a, "--media-bin")) {
-      cfg.media_bin = value;
-    } else if (!strcmp(a, "--api-key"))
-      cfg.key = value;
-    else if (!strcmp(a, "--api-key-file")) {
-      if (!(cfg.key = read_key(value)))
-        return usage_exit("cannot read the API key file");
-    } else if (!strcmp(a, "--record")) {
-      if (value[0] != '/' || !value[1])
-        return usage_exit("--record takes an absolute directory");
-      cfg.record_dir = value;
-    } else if (!strcmp(a, "--park-dir")) {
-      if (park_dir || value[0] != '/' || !value[1])
-        return usage_exit("--park-dir takes one absolute directory");
-      park_dir = value;
-    } else if (!strcmp(a, "--park-disk-gib")) {
-      double gib;
-      if (park_disk_bytes || parse_real(value, 0, 0x1p34, &gib) ||
-          gib < 0x1p-30 || gib >= 0x1p34)
-        return usage_exit("invalid --park-disk-gib");
-      park_disk_bytes = (uint64_t)(gib * (1ull << 30));
-    } else if (!strcmp(a, "--glimmer-prefix-dir")) {
-      if (prefix_dir || value[0] != '/' || !value[1])
-        return usage_exit("--glimmer-prefix-dir takes one absolute directory");
-      prefix_dir = value;
-    } else if (!strcmp(a, "--glimmer-prefix-gib")) {
-      double gib;
-      if (prefix_bytes || parse_real(value, 0, 0x1p34, &gib) ||
-          gib < 0x1p-30 || gib >= 0x1p34)
-        return usage_exit("invalid --glimmer-prefix-gib");
-      prefix_bytes = (uint64_t)(gib * (1ull << 30));
-    } else if (!strcmp(a, "--park")) {
-      long n;
-      if (parse_int(value, 0, UINT32_MAX, &n))
-        return usage_exit("invalid --park");
-      cfg.park = (uint32_t)n;
-    } else if (!strcmp(a, "--keep-warm")) {
-      if (parse_real(value, 0, FLT_MAX, &cfg.warm))
-        return usage_exit("invalid --keep-warm");
-    } else if (!strcmp(a, "--temperature")) {
-      if (parse_real(value, 0, FLT_MAX, &cfg.temperature))
-        return usage_exit("invalid --temperature");
-    } else if (!strcmp(a, "--top-p")) {
-      if (parse_real(value, 0, 1, &cfg.top_p))
-        return usage_exit("invalid --top-p");
-    } else if (!strcmp(a, "--top-k")) {
-      if (parse_int(value, -1, UINT32_MAX, &cfg.top_k))
-        return usage_exit("invalid --top-k");
-      if (cfg.top_k == -1)
-        cfg.top_k = 0;
-    } else if (!strcmp(a, "--presence-penalty")) {
-      if (parse_real(value, -FLT_MAX, FLT_MAX, &cfg.presence))
-        return usage_exit("invalid --presence-penalty");
-    } else if (!strcmp(a, "--repetition-penalty")) {
-      if (parse_real(value, 1, FLT_MAX, &cfg.repetition))
-        return usage_exit("invalid --repetition-penalty");
-    } else if (!strcmp(a, "--decision-device")) {
-      if (strcmp(value, "metal") && strcmp(value, "cpu"))
-        return usage_exit("expected --decision-device metal|cpu");
-      cfg.decision_cpu = !strcmp(value, "cpu");
-    } else if (!strcmp(a, "--metallib"))
-      cfg.metallib = value;
-    else if (!strcmp(a, "--dflash"))
-      qd_model_dir(value, cfg.models[0].dflash, sizeof cfg.models[0].dflash);
-    else if (!strcmp(a, "--dflash-max-rows")) {
-      if (limit_count >= MAX_MODELS)
-        return usage_exit("too many --dflash-max-rows entries");
-      row_limits[limit_count++] = value;
-    } else if (!strcmp(a, "--alt-dflash")) {
-      if (draft_count >= MAX_MODELS - 1)
-        return usage_exit("too many --alt-dflash entries");
-      alt_drafts[draft_count++] = value;
-    } else
-{
-      char message[256];
-      snprintf(message, sizeof message, "unknown option %s", a);
-      return usage_exit(message);
-    }
-  }
-  // A positional Decision checkpoint can also serve alone without opening Metal.
-  if (decision_is_checkpoint(cfg.models[0].dir)) {
-    if (cfg.model_count != 1 || cfg.decision_model.dir[0] || cfg.models[0].dflash[0])
-      return usage_exit("for mixed serving use a chat primary and --decision-model");
-    snprintf(cfg.decision_model.dir, sizeof cfg.decision_model.dir, "%s", cfg.models[0].dir);
-    snprintf(cfg.decision_model.name, sizeof cfg.decision_model.name, "%s", cfg.models[0].name);
-    cfg.model_count = 0;
-    cfg.warm = 0;
-  }
-  for (uint32_t i = 0; i < cfg.model_count; ++i)
-    cfg.models[i].cache = defaults;
-  // Drop-ins use BF16 and the planned capacity, but inherit the global
-  // parking budget (including whether tuning may choose it).
-  cfg.discovery_cache.park_gib = defaults.park_gib;
-  cfg.discovery_cache.park_set = defaults.park_set;
-  for (enum cache_key key = 0; key < CACHE_KEYS; ++key) {
-    for (uint32_t i = 0; i < counts[key]; ++i) {
-      const char *arg = overrides[key][i], *eq = strchr(arg, '=');
-      model_slot *m = named_slot(&cfg, arg, (size_t)(eq - arg));
-      if (!m || specified[key][m - cfg.models])
-        return usage_exit("each named cache option requires a unique registered model");
-      specified[key][m - cfg.models] = 1;
-      if (cache_value(&m->cache, key, eq + 1))
-        return 2;
-    }
-  }
-  // Resolve after parsing so option order cannot change the target model.
-  for (uint32_t i = 0; i < draft_count; ++i) {
-    const char *arg = alt_drafts[i], *eq = strchr(arg, '=');
-    if (!eq || eq == arg || !eq[1])
-      return usage_exit("--alt-dflash requires NAME=DIR");
-    model_slot *m = named_slot(&cfg, arg, (size_t)(eq - arg));
-    if (!m || m == cfg.models || m->dflash[0])
-      return usage_exit("--alt-dflash requires a unique alternate model");
-    qd_model_dir(eq + 1, m->dflash, sizeof m->dflash);
-  }
-  for (uint32_t i = 0; i < limit_count; ++i) {
-    const char *arg = row_limits[i], *eq = strchr(arg, '=');
-    const char *n = eq ? eq + 1 : arg;
-    char *end;
-    unsigned long rows = strtoul(n, &end, 10);
-    if (*n < '0' || *n > '9' || *end || !rows || rows > UINT8_MAX)
-      return usage_exit("invalid --dflash-max-rows");
-    model_slot *m = eq ? named_slot(&cfg, arg, (size_t)(eq - arg)) : cfg.models;
-    if (!m || !m->dflash[0] || m->dflash_max_rows)
-      return usage_exit("invalid --dflash-max-rows (requires a unique DFlash2 model)");
-    m->dflash_max_rows = (uint32_t)rows;
-  }
-  if (!cfg.plan_only && (cfg.plan_memory_gib > 0 || cfg.plan_gpu_family))
-    return usage_exit("--plan-memory-gib and --plan-gpu-family require --plan");
-  // This Mac's memory and Metal limits (no stage device, nothing allocated),
-  // or the Mac --plan was asked to assume. A Decision-only server has no LLM
-  // to plan and still starts without touching Metal.
-  qd_hardware hardware = {0};
+// This Mac's memory and Metal limits (no stage device, nothing allocated),
+// or the Mac --plan was asked to assume. A Decision-only server has no LLM
+// to plan and still starts without touching Metal. Returns whether they are known.
+static int find_hardware(const config *cfg, qd_hardware *hardware) {
   int hardware_known = 0;
-  if (cfg.plan_memory_gib > 0) {
-    qd_hardware_assume(&hardware, (uint64_t)(cfg.plan_memory_gib * (double)(1ull << 30)));
+  if (cfg->plan_memory_gib > 0) {
+    qd_hardware_assume(hardware, (uint64_t)(cfg->plan_memory_gib * (double)(1ull << 30)));
     hardware_known = 1;
-  } else if (cfg.model_count) {
-    hardware_known = !qd_hardware_probe(&hardware);
+  } else if (cfg->model_count) {
+    hardware_known = !qd_hardware_probe(hardware);
   }
-  if (cfg.plan_gpu_family && (uint32_t)cfg.plan_gpu_family != hardware.apple_family) {
+  if (cfg->plan_gpu_family && (uint32_t)cfg->plan_gpu_family != hardware->apple_family) {
     // Another Mac's GPU, as quench check --gpu-family: on this machine's
     // measurements it is a simulation, and this machine's own Metal and
     // macOS capabilities go back to unknown.
-    hardware.apple_family = (uint32_t)cfg.plan_gpu_family;
-    hardware.simulated = hardware.measured;
-    hardware.unified = 1;
-    hardware.metal4 = QD_HW_UNKNOWN;
-    hardware.os_major = hardware.os_minor = 0;
+    hardware->apple_family = (uint32_t)cfg->plan_gpu_family;
+    hardware->simulated = hardware->measured;
+    hardware->unified = 1;
+    hardware->metal4 = QD_HW_UNKNOWN;
+    hardware->os_major = hardware->os_minor = 0;
   }
-  signal(SIGPIPE, SIG_IGN);
-  // Each connection holds a descriptor while it waits or runs, beside the
-  // checkpoint's own files; launchd's soft limit is 256.
-  struct rlimit files;
-  if (!getrlimit(RLIMIT_NOFILE, &files) && files.rlim_cur < 4096) {
-    files.rlim_cur = files.rlim_max < 4096 ? files.rlim_max : 4096;
-    setrlimit(RLIMIT_NOFILE, &files);
-  }
+  return hardware_known;
+}
+
+// Finds each model's family and settles its options against what the family
+// supports. hardware is NULL when unknown. Returns 0 or the exit status.
+static int detect_models(config *cfg, const start_options *o, const qd_hardware *hardware) {
   char error[512];
   // Config detection reads no weight payloads. A missing alternate is
   // still allowed to fail lazily, without taking down the primary.
-  for (uint32_t i = 0; i < cfg.model_count; ++i) {
-    model_slot *slot = &cfg.models[i];
+  for (uint32_t i = 0; i < cfg->model_count; ++i) {
+    model_slot *slot = &cfg->models[i];
     slot->arch = qd_detect_arch(slot->dir, error, sizeof error);
     const qd_model_family *family = qd_family(slot->arch);
     if (slot->dflash_max_rows && family &&
@@ -2588,17 +2199,17 @@ int main(int argc, char **argv) {
           return usage_exit("ACE loop models require quench-music or quench-generate");
       }
       if (!qd_policy_has(pol, QD_CAP_NVFP4)) {
-        if ((!i || specified[CACHE_KV][i]) && slot->cache.kv_cache_q4) {
+        if ((!i || o->specified[CACHE_KV][i]) && slot->cache.kv_cache_q4) {
           char msg[128];
           snprintf(msg, sizeof msg, "%s requires --kv-cache bf16", pol->display_name);
           return usage_exit(msg);
         }
         slot->cache.kv_cache_q4 = 0;
-      } else if (pol->nvfp4_named_only && i && !specified[CACHE_KV][i]) {
+      } else if (pol->nvfp4_named_only && i && !o->specified[CACHE_KV][i]) {
         slot->cache.kv_cache_q4 = 0;
       }
       if (!qd_policy_has(pol, QD_CAP_INT8_PREFILL)) {
-        if ((!i || specified[CACHE_PREFILL][i]) && slot->cache.prefill == QD_PREFILL_INT8) {
+        if ((!i || o->specified[CACHE_PREFILL][i]) && slot->cache.prefill == QD_PREFILL_INT8) {
           char msg[128];
           snprintf(msg, sizeof msg, "%s has no 8-bit prompt processing (use --prefill bf16)",
                    pol->display_name);
@@ -2608,7 +2219,7 @@ int main(int argc, char **argv) {
         slot->cache.prefill = QD_PREFILL_BF16;
       }
       if (!qd_policy_has(pol, QD_CAP_SSD_EXPERTS)) {
-        if (specified[CACHE_EXPERTS][i]) {
+        if (o->specified[CACHE_EXPERTS][i]) {
           char msg[128];
           snprintf(msg, sizeof msg, "%s keeps all its weights in memory (no --expert-memory)",
                    pol->display_name);
@@ -2617,30 +2228,30 @@ int main(int argc, char **argv) {
         slot->cache.expert_bytes = 0;
       }
     }
-    if (pol->supports_tuning && !global_kv && !specified[CACHE_KV][i])
+    if (pol->supports_tuning && !o->global_kv && !o->specified[CACHE_KV][i])
       slot->cache.kv_cache_q4 = tune_default_nvfp4();
     // The default is the planner's one copy of the rule (65,536, or 131,072
     // for an eligible Qwen4 with NVFP4 KV). A plan never lowers it.
     slot->capacity_set = slot->cache.capacity != 0;
     if (!slot->capacity_set) {
-      qs_model request = plan_request(&cfg, i);
-      slot->cache.capacity = qs_default_capacity(&request, hardware_known ? &hardware : NULL);
+      qs_model request = plan_request(cfg, i);
+      slot->cache.capacity = qs_default_capacity(&request, hardware);
     } else {
-      qs_model request = plan_request(&cfg, i);
+      qs_model request = plan_request(cfg, i);
       int most = slot->cache.capacity == QS_CAPACITY_MAX;
       char why[1280];
-      if (qs_resolve_capacity(&request, hardware_known ? &hardware : NULL, &slot->cache.capacity,
+      if (qs_resolve_capacity(&request, hardware, &slot->cache.capacity,
                               why, sizeof why)) {
         // A value for every model must not stop the start over an alternate:
         // that one opens with the most it allows, or its default.
-        if (!i || specified[CACHE_CAPACITY][i]) {
+        if (!i || o->specified[CACHE_CAPACITY][i]) {
           fprintf(stderr, "%s\n", why);
           return 2;
         }
         if (!slot->cache.capacity) {
           slot->capacity_set = 0;
           request.capacity = 0;
-          slot->cache.capacity = qs_default_capacity(&request, hardware_known ? &hardware : NULL);
+          slot->cache.capacity = qs_default_capacity(&request, hardware);
         }
         fprintf(stderr, "warning: %s; %s opens with %u\n", why, slot->name, slot->cache.capacity);
       } else if (most)
@@ -2656,80 +2267,318 @@ int main(int argc, char **argv) {
     uint64_t wbytes = ql_estimate_safetensors_bytes(slot->dir);
     slot->est_bytes = wbytes + wbytes / 4 + (512ull << 20);
     for (uint32_t j = 0; j < i; ++j)
-      if (!strcmp(slot->name, cfg.models[j].name))
+      if (!strcmp(slot->name, cfg->models[j].name))
         return usage_exit("duplicate model name");
   }
+  return 0;
+}
+
+// The prefix caches on disk (--park-dir, --glimmer-prefix-dir). Returns 0 or
+// the exit status.
+static int set_disk_caches(config *cfg, const start_options *o) {
   // An operator must explicitly opt in. Never apply the disk setting
   // to a model that appears later via directory discovery.
-  if ((prefix_dir || prefix_bytes) && (park_dir || park_disk_bytes))
+  if ((o->prefix_dir || o->prefix_bytes) && (o->park_dir || o->park_disk_bytes))
     return usage_exit("use either --park-dir/--park-disk-gib or "
                       "--glimmer-prefix-dir/--glimmer-prefix-gib, not both");
-  if (park_dir || park_disk_bytes) {
-    if (!park_dir || !park_disk_bytes || !cfg.park || !cfg.early_mark || !cfg.reuse)
+  if (o->park_dir || o->park_disk_bytes) {
+    if (!o->park_dir || !o->park_disk_bytes || !cfg->park || !cfg->early_mark || !cfg->reuse)
       return usage_exit("disk prefix cache requires --park-dir, --park-disk-gib, "
                         "--early-prefix-mark, reuse and parking");
     int found = 0;
-    for (uint32_t i = 0; i < cfg.model_count; ++i) {
-      model_slot *m = &cfg.models[i];
-      if (m->arch != QD_ARCH_NEMOTRON_H && m->arch != QD_ARCH_QWEN35 &&
-          m->arch != QD_ARCH_MISTRAL5 && m->arch != QD_ARCH_MUSE_GLIMMER &&
-          m->arch != QD_ARCH_GEMMA4 && m->arch != QD_ARCH_INKLING2 &&
-          m->arch != QD_ARCH_QWEN4)
+    for (uint32_t i = 0; i < cfg->model_count; ++i) {
+      model_slot *m = &cfg->models[i];
+      if (!(qd_capabilities(m->arch) & QD_CAP_PARK_DISK))
         continue;
       if (m->cache.park_gib < 0x1p-30)
         return usage_exit("disk prefix cache requires nonzero --park-gib");
-      m->park_dir = park_dir;
-      m->park_disk_bytes = park_disk_bytes;
+      m->park_dir = o->park_dir;
+      m->park_disk_bytes = o->park_disk_bytes;
       found = 1;
     }
     if (!found)
       return usage_exit("disk prefix cache requires a supported registered model");
-    if (!cfg.plan_only)
+    if (!cfg->plan_only)
       say("disk prefix cache enabled for supported registered models. "
           "Prompt IDs and K/V are stored unencrypted.");
   }
-  if (prefix_dir || prefix_bytes) {
-    if (!prefix_dir || !prefix_bytes || !cfg.park || !cfg.early_mark || !cfg.reuse)
+  if (o->prefix_dir || o->prefix_bytes) {
+    if (!o->prefix_dir || !o->prefix_bytes || !cfg->park || !cfg->early_mark || !cfg->reuse)
       return usage_exit("Glimmer disk cache requires --glimmer-prefix-dir, "
                         "--glimmer-prefix-gib, --early-prefix-mark, reuse and parking");
     int found = 0;
-    for (uint32_t i = 0; i < cfg.model_count; ++i) {
-      model_slot *m = &cfg.models[i];
+    for (uint32_t i = 0; i < cfg->model_count; ++i) {
+      model_slot *m = &cfg->models[i];
       if (m->arch != QD_ARCH_MUSE_GLIMMER)
         continue;
       if (m->cache.park_gib < 0x1p-30)
         return usage_exit("Glimmer disk cache requires nonzero --park-gib");
-      m->glimmer_prefix_dir = prefix_dir;
-      m->glimmer_prefix_bytes = prefix_bytes;
+      m->glimmer_prefix_dir = o->prefix_dir;
+      m->glimmer_prefix_bytes = o->prefix_bytes;
       found = 1;
     }
     if (!found)
       return usage_exit("Glimmer disk cache requires a registered Muse Glimmer model");
-    if (!cfg.plan_only)
+    if (!cfg->plan_only)
       say("Glimmer disk prefix cache enabled for registered Glimmer models. "
           "Prompt IDs and K/V are stored unencrypted.");
   }
-  const char *all_names[MAX_MODELS + MAX_IMAGE_MODELS + 2 * MAX_VOICE_MODELS + MAX_VIDEO_MODELS + 2];
+  return 0;
+}
+
+enum { MAX_NAMES = MAX_MODELS + MAX_IMAGE_MODELS + 2 * MAX_VOICE_MODELS + MAX_VIDEO_MODELS + 2 };
+
+// The names of every lane's models, each of which must be unique. Returns 0 or
+// the exit status.
+static int lane_names(const config *cfg, const char **all_names, size_t *total) {
   size_t name_count = 0;
-  if (cfg.embedding_model.dir[0])
-    all_names[name_count++] = cfg.embedding_model.name;
-  if (cfg.decision_model.dir[0])
-    all_names[name_count++] = cfg.decision_model.name;
-  for (uint32_t i = 0; i < cfg.model_count; ++i)
-    all_names[name_count++] = cfg.models[i].name;
-  for (uint32_t i = 0; i < cfg.image_model_count; ++i)
-    all_names[name_count++] = cfg.image_models[i].name;
-  for (uint32_t i = 0; i < cfg.tts_model_count; ++i)
-    all_names[name_count++] = cfg.tts_models[i].name;
-  for (uint32_t i = 0; i < cfg.asr_model_count; ++i)
-    all_names[name_count++] = cfg.asr_models[i].name;
-  for (uint32_t i = 0; i < cfg.video_model_count; ++i)
-    all_names[name_count++] = cfg.video_models[i].name;
+  if (cfg->embedding_model.dir[0])
+    all_names[name_count++] = cfg->embedding_model.name;
+  if (cfg->decision_model.dir[0])
+    all_names[name_count++] = cfg->decision_model.name;
+  for (uint32_t i = 0; i < cfg->model_count; ++i)
+    all_names[name_count++] = cfg->models[i].name;
+  for (uint32_t i = 0; i < cfg->image_model_count; ++i)
+    all_names[name_count++] = cfg->image_models[i].name;
+  for (uint32_t i = 0; i < cfg->tts_model_count; ++i)
+    all_names[name_count++] = cfg->tts_models[i].name;
+  for (uint32_t i = 0; i < cfg->asr_model_count; ++i)
+    all_names[name_count++] = cfg->asr_models[i].name;
+  for (uint32_t i = 0; i < cfg->video_model_count; ++i)
+    all_names[name_count++] = cfg->video_models[i].name;
   for (size_t i = 0; i < name_count; ++i)
     for (size_t j = 0; j < i; ++j)
       if (!strcmp(all_names[i], all_names[j]))
         return usage_exit("duplicate model name across lanes");
+  *total = name_count;
+  return 0;
+}
 
+// Opens the embedding and Decision models that were asked for, which the lane
+// coordinator does not plan. program is the server's own path. Returns 0 or the
+// exit status.
+static int open_side_models(server *s, const char *program) {
+  config *cfg = s->cfg;
+  char error[512];
+  if (cfg->embedding_model.dir[0]) {
+    int rc = qe_lane_open(&s->embeddings, cfg->embedding_lane_lib, program,
+                          cfg->embedding_model.dir, error, sizeof error);
+    if (rc == QD_LANE_ABI_MISMATCH) {
+      say("warning: %s; embedding lane disabled", error);
+    } else if (rc) {
+      fprintf(stderr, "embedding model %s: %s\n", cfg->embedding_model.name, error);
+      return 1;
+    }
+  }
+  if (cfg->decision_model.dir[0]) {
+    s->classifier = decision_open(cfg->decision_model.dir, error, sizeof error);
+    if (!s->classifier) {
+      fprintf(stderr, "decision model %s: %s\n", cfg->decision_model.name, error);
+      return 1;
+    }
+  }
+  return 0;
+}
+
+// Sets up the lane coordinator and opens the image, voice and video lanes that
+// were asked for. Returns 0 or the exit status.
+static int open_lanes(server *s, const char *program) {
+  config *cfg = s->cfg;
+  char error[512];
+  uint64_t budget_bytes =
+      cfg->gpu_budget_gib > 0 ? (uint64_t)(cfg->gpu_budget_gib * (double)(1ull << 30)) : 0;
+  if (ql_init(&s->lanes, budget_bytes)) {
+    fprintf(stderr, "cannot initialize lane coordinator\n");
+    return 1;
+  }
+  pthread_mutex_init(&s->speech_mu, NULL);
+  pthread_cond_init(&s->speech_cv, NULL);
+  ql_set_evict(&s->lanes, QL_LANE_LLM, evict_llm_lane, s);
+  ql_set_evict(&s->lanes, QL_LANE_DECISION, evict_decision, s);
+  ql_set_evict(&s->lanes, QL_LANE_IMAGE, evict_image_lane, s);
+  if (cfg->image_model_count) {
+    int rc = qm_load_image_lane_api(cfg->image_lane_lib, program, &s->image_api,
+                                    error, sizeof error);
+    if (rc == QD_LANE_ABI_MISMATCH) {
+      say("warning: %s; image lane disabled", error);
+      cfg->image_model_count = 0;
+    } else if (rc) {
+      fprintf(stderr, "%s\n", error);
+      return 1;
+    }
+    for (uint32_t i = 0; i < cfg->image_model_count; ++i) {
+      s->image_engines[i] =
+          s->image_api.open(cfg->image_models[i].dir, cfg->image_resident, error,
+                           sizeof error);
+      if (!s->image_engines[i]) {
+        fprintf(stderr, "image model %s: %s\n", cfg->image_models[i].name, error);
+        return 1;
+      }
+    }
+  }
+  if (cfg->tts_model_count || cfg->asr_model_count) {
+    int rc = qm_load_voice_lane_api(cfg->voice_lane_lib, program, &s->voice_api,
+                                    error, sizeof error);
+    if (rc == QD_LANE_ABI_MISMATCH) {
+      say("warning: %s; voice lane disabled", error);
+      cfg->tts_model_count = cfg->asr_model_count = 0;
+    } else if (rc) {
+      fprintf(stderr, "%s\n", error);
+      return 1;
+    }
+    for (uint32_t i = 0; i < cfg->tts_model_count; ++i) {
+      s->tts_engines[i] =
+          s->voice_api.tts_open_voice
+              ? s->voice_api.tts_open_voice(cfg->tts_models[i].dir, cfg->tts_voice, error, sizeof error)
+              : s->voice_api.tts_open(cfg->tts_models[i].dir, error, sizeof error);
+      if (!s->tts_engines[i]) {
+        fprintf(stderr, "tts model %s: %s\n", cfg->tts_models[i].name, error);
+        return 1;
+      }
+    }
+    for (uint32_t i = 0; i < cfg->asr_model_count; ++i) {
+      s->asr_engines[i] = s->voice_api.asr_open(cfg->asr_models[i].dir, error, sizeof error);
+      if (!s->asr_engines[i]) {
+        fprintf(stderr, "asr model %s: %s\n", cfg->asr_models[i].name, error);
+        return 1;
+      }
+    }
+  }
+  if (cfg->video_model_count) {
+    if (qm_find_media_bin(cfg->media_bin, program, s->media_bin,
+                          sizeof s->media_bin, error, sizeof error)) {
+      fprintf(stderr, "%s\n", error);
+      return 1;
+    }
+    for (uint32_t i = 0; i < cfg->video_model_count; ++i) {
+      if (qm_validate_ltx_dir(cfg->video_models[i].dir, &s->video_has_mlx_q4[i],
+                              &s->video_has_mlx_q6[i], &s->video_has_upscaler[i],
+                              error, sizeof error)) {
+        fprintf(stderr, "video model %s: %s\n", cfg->video_models[i].name, error);
+        return 1;
+      }
+    }
+  }
+  return 0;
+}
+
+// Logs what the server serves. seconds is how long opening it took.
+static void announce(server *s, const char *host, int port, double seconds) {
+  const config *cfg = s->cfg;
+  if (cfg->model_count) {
+    const qd_provider_policy *primary_pol =
+        qd_provider_policy_for_arch(cfg->models[0].arch);
+    say("serving %s (%s, ~%.1f GiB) on http://%s:%d/v1 (quench %s, context %u, prefix reuse %s, kv-cache %s, prefill %s, draft %s, %u chat + %u image + %u tts + %u asr + %u video, gpu budget %.1f GiB) after %.1f s",
+        cfg->models[0].name, qd_engine_arch(s->engine),
+        (double)llm_resident_bytes(s, 0) / (double)(1ull << 30), host, port,
+        QUENCH_VERSION, cfg->models[0].cache.capacity,
+        cfg->reuse && qd_policy_has(primary_pol, QD_CAP_REUSE) ? "on" : "off",
+        cfg->models[0].cache.kv_cache_q4 ? "nvfp4" : "bf16",
+        qd_engine_prefill(s->engine), qd_engine_draft_mode(s->engine), cfg->model_count, cfg->image_model_count,
+        cfg->tts_model_count, cfg->asr_model_count, cfg->video_model_count,
+        cfg->gpu_budget_gib, seconds);
+  }
+  for (uint32_t i = 0; i < cfg->image_model_count; ++i) {
+    say("image lane ready: %s (%s, up to 2048x2048, est %.1f GiB)",
+        cfg->image_models[i].name, cfg->image_resident ? "resident" : "staged",
+        (double)s->image_api.estimated_bytes(s->image_engines[i]) /
+            (double)(1ull << 30));
+  }
+  for (uint32_t i = 0; i < cfg->tts_model_count; ++i)
+    say("tts lane ready: %s (%s)", cfg->tts_models[i].name,
+        strcmp(tts_device(s, s->tts_engines[i]), "metal") ? "cpu/onnx" : "metal, loads on first request");
+  for (uint32_t i = 0; i < cfg->asr_model_count; ++i)
+    say("asr lane ready: %s (cpu/onnx)", cfg->asr_models[i].name);
+  for (uint32_t i = 0; i < cfg->video_model_count; ++i)
+    say("video lane ready: %s (default %s, 768x512, two-stage=%s, i2v=on)",
+        cfg->video_models[i].name,
+        s->video_has_mlx_q6[i]
+            ? "mlx-q6"
+            : (s->video_has_mlx_q4[i] ? "mlx-q4" : "auto"),
+        s->video_has_upscaler[i] ? "on" : "off");
+  if (s->classifier)
+    say("serving Decision %s (%s, %d tokens) on http://%s:%d/v1/systemone",
+        cfg->decision_model.name, cfg->decision_cpu ? "CPU" : "Metal", DECISION_CONTEXT, host, port);
+}
+
+static void close_all(server *s) {
+  const config *cfg = s->cfg;
+  for (uint32_t i = 0; i < cfg->image_model_count; ++i)
+    if (s->image_engines[i])
+      s->image_api.close(s->image_engines[i]);
+  if (s->image_api.dl_handle)
+    dlclose(s->image_api.dl_handle);
+  for (uint32_t i = 0; i < cfg->tts_model_count; ++i)
+    if (s->tts_engines[i])
+      s->voice_api.tts_close(s->tts_engines[i]);
+  for (uint32_t i = 0; i < cfg->asr_model_count; ++i)
+    if (s->asr_engines[i])
+      s->voice_api.asr_close(s->asr_engines[i]);
+  if (s->voice_api.dl_handle)
+    dlclose(s->voice_api.dl_handle);
+  qsm_stop(&s->memory);
+  qv_cache_close(s->images);
+  qd_engine_close(s->engine);
+  ql_destroy(&s->lanes);
+  sq_gate_destroy(&s->queue);
+  pthread_mutex_destroy(&s->meta_lock);
+  pthread_mutex_destroy(&s->decision_lock);
+  pthread_mutex_destroy(&s->plan_lock);
+  decision_close(s->classifier);
+  qe_lane_close(&s->embeddings);
+  qs_catalog_close(s->catalog);
+  qg_vocab_free(s->vocab);
+  if (cfg->cache_tokenizers) {
+    for (uint32_t i = 0; i < ENGINE_SLOTS; ++i)
+      if (s->cached[i])
+        qt_free(s->cached[i]);
+  } else {
+    qt_free(s->tokenizer);
+  }
+  qt_free(s->counter);
+  sr_close(s->recorder);
+}
+
+int main(int argc, char **argv) {
+  if (argc == 2 && quench_is_version_flag(argv[1])) {
+    quench_print_version("quench-server");
+    return 0;
+  }
+  for (int i = 1; i < argc; ++i)
+    if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h"))
+      return server_help();
+  if (argc < 2 || argv[1][0] == '-')
+    return usage_exit("name the model first (a folder, or a name in ~/.quench/models)");
+  config cfg;
+  start_options o;
+  // The files that come with the server lie beside it (program_path.h).
+  char program[PATH_MAX], metallib[PATH_MAX];
+  if (qd_program_path(program, sizeof program) ||
+      qd_beside(program, "stages.metallib", metallib, sizeof metallib)) {
+    fprintf(stderr, "cannot find the folder quench-server is in\n");
+    return 1;
+  }
+  int rc = parse_options(argc, argv, metallib, &cfg, &o);
+  if (rc)
+    return rc;
+  qd_hardware hardware = {0};
+  int hardware_known = find_hardware(&cfg, &hardware);
+  signal(SIGPIPE, SIG_IGN);
+  // Each connection holds a descriptor while it waits or runs, beside the
+  // checkpoint's own files; launchd's soft limit is 256.
+  struct rlimit files;
+  if (!getrlimit(RLIMIT_NOFILE, &files) && files.rlim_cur < 4096) {
+    files.rlim_cur = files.rlim_max < 4096 ? files.rlim_max : 4096;
+    setrlimit(RLIMIT_NOFILE, &files);
+  }
+  char error[512];
+  if ((rc = detect_models(&cfg, &o, hardware_known ? &hardware : NULL)) ||
+      (rc = set_disk_caches(&cfg, &o)))
+    return rc;
+  const char *names[MAX_NAMES];
+  size_t name_count;
+  if ((rc = lane_names(&cfg, names, &name_count)))
+    return rc;
   if ((cfg.image_model_count || cfg.tts_model_count || cfg.asr_model_count ||
        cfg.video_model_count || cfg.decision_model.dir[0]) &&
       !cfg.parallel)
@@ -2742,7 +2591,7 @@ int main(int argc, char **argv) {
   if (cfg.embedding_model.dir[0])
     fprintf(stderr, "embedding model %s: Core AI memory excluded from LLM plans and GPU budget\n",
             cfg.embedding_model.name);
-  if (models_dir) {
+  if (o.models_dir) {
     if (!cfg.model_count)
       return usage_exit("--models-dir requires a primary chat model");
     const char *dirs[MAX_MODELS];
@@ -2751,21 +2600,21 @@ int main(int argc, char **argv) {
     qs_model defaults = {.chunk = cfg.chunk, .no_dspark = cfg.no_dspark,
                          .nonauto = cfg.tune.policy != AUTO, .metallib = cfg.metallib,
                          .no_tune = cfg.tune.disabled || cfg.tune.policy == MEMORY};
-    s.catalog = qs_catalog_open(models_dir, all_names, name_count, dirs,
+    s.catalog = qs_catalog_open(o.models_dir, names, name_count, dirs,
                                 cfg.model_count, defaults, hardware_known ? &s.hardware : NULL);
     if (!s.catalog)
       return usage_exit("cannot open --models-dir");
   }
   if (cfg.plan_only) {
-    int rc = print_plan(&s);
+    rc = print_plan(&s);
     qs_catalog_close(s.catalog);
     return rc;
   }
   // Before anything is opened: a second server must not load a second engine
   // only to find the port taken. The port is let go again, because macOS leaves
   // the clients of a bound socket that does not listen yet without an answer.
-  cfg.access.bind = host;
-  int listener = bind_port(host, port);
+  cfg.access.bind = o.host;
+  int listener = bind_port(o.host, o.port);
   if (listener < 0)
     return 1;
   close(listener);
@@ -2798,98 +2647,11 @@ int main(int argc, char **argv) {
     if (fit.action == QS_WARN)
       say("warning: %s", fit.message);
   }
-  if (cfg.embedding_model.dir[0]) {
-    int rc = qe_lane_open(&s.embeddings, cfg.embedding_lane_lib, program,
-                          cfg.embedding_model.dir, error, sizeof error);
-    if (rc == QD_LANE_ABI_MISMATCH) {
-      say("warning: %s; embedding lane disabled", error);
-    } else if (rc) {
-      fprintf(stderr, "embedding model %s: %s\n", cfg.embedding_model.name, error);
-      return 1;
-    }
-  }
-  if (cfg.decision_model.dir[0]) {
-    s.classifier = decision_open(cfg.decision_model.dir, error, sizeof error);
-    if (!s.classifier) {
-      fprintf(stderr, "decision model %s: %s\n", cfg.decision_model.name, error);
-      return 1;
-    }
-  }
-  uint64_t budget_bytes =
-      cfg.gpu_budget_gib > 0 ? (uint64_t)(cfg.gpu_budget_gib * (double)(1ull << 30)) : 0;
-  if (ql_init(&s.lanes, budget_bytes)) {
-    fprintf(stderr, "cannot initialize lane coordinator\n");
-    return 1;
-  }
-  pthread_mutex_init(&s.speech_mu, NULL);
-  pthread_cond_init(&s.speech_cv, NULL);
-  ql_set_evict(&s.lanes, QL_LANE_LLM, evict_llm_lane, &s);
-  ql_set_evict(&s.lanes, QL_LANE_DECISION, evict_decision, &s);
-  ql_set_evict(&s.lanes, QL_LANE_IMAGE, evict_image_lane, &s);
+  if ((rc = open_side_models(&s, program)))
+    return rc;
   double t0 = now();
-  if (cfg.image_model_count) {
-    int rc = qm_load_image_lane_api(cfg.image_lane_lib, program, &s.image_api,
-                                    error, sizeof error);
-    if (rc == QD_LANE_ABI_MISMATCH) {
-      say("warning: %s; image lane disabled", error);
-      cfg.image_model_count = 0;
-    } else if (rc) {
-      fprintf(stderr, "%s\n", error);
-      return 1;
-    }
-    for (uint32_t i = 0; i < cfg.image_model_count; ++i) {
-      s.image_engines[i] =
-          s.image_api.open(cfg.image_models[i].dir, cfg.image_resident, error,
-                           sizeof error);
-      if (!s.image_engines[i]) {
-        fprintf(stderr, "image model %s: %s\n", cfg.image_models[i].name, error);
-        return 1;
-      }
-    }
-  }
-  if (cfg.tts_model_count || cfg.asr_model_count) {
-    int rc = qm_load_voice_lane_api(cfg.voice_lane_lib, program, &s.voice_api,
-                                    error, sizeof error);
-    if (rc == QD_LANE_ABI_MISMATCH) {
-      say("warning: %s; voice lane disabled", error);
-      cfg.tts_model_count = cfg.asr_model_count = 0;
-    } else if (rc) {
-      fprintf(stderr, "%s\n", error);
-      return 1;
-    }
-    for (uint32_t i = 0; i < cfg.tts_model_count; ++i) {
-      s.tts_engines[i] =
-          s.voice_api.tts_open_voice
-              ? s.voice_api.tts_open_voice(cfg.tts_models[i].dir, cfg.tts_voice, error, sizeof error)
-              : s.voice_api.tts_open(cfg.tts_models[i].dir, error, sizeof error);
-      if (!s.tts_engines[i]) {
-        fprintf(stderr, "tts model %s: %s\n", cfg.tts_models[i].name, error);
-        return 1;
-      }
-    }
-    for (uint32_t i = 0; i < cfg.asr_model_count; ++i) {
-      s.asr_engines[i] = s.voice_api.asr_open(cfg.asr_models[i].dir, error, sizeof error);
-      if (!s.asr_engines[i]) {
-        fprintf(stderr, "asr model %s: %s\n", cfg.asr_models[i].name, error);
-        return 1;
-      }
-    }
-  }
-  if (cfg.video_model_count) {
-    if (qm_find_media_bin(cfg.media_bin, program, s.media_bin,
-                          sizeof s.media_bin, error, sizeof error)) {
-      fprintf(stderr, "%s\n", error);
-      return 1;
-    }
-    for (uint32_t i = 0; i < cfg.video_model_count; ++i) {
-      if (qm_validate_ltx_dir(cfg.video_models[i].dir, &s.video_has_mlx_q4[i],
-                              &s.video_has_mlx_q6[i], &s.video_has_upscaler[i],
-                              error, sizeof error)) {
-        fprintf(stderr, "video model %s: %s\n", cfg.video_models[i].name, error);
-        return 1;
-      }
-    }
-  }
+  if ((rc = open_lanes(&s, program)))
+    return rc;
   if (cfg.model_count) {
     if (cfg.models[0].arch == QD_ARCH_UNKNOWN) {
       char why[1024];
@@ -2908,47 +2670,14 @@ int main(int argc, char **argv) {
       return 1;
     ql_mark_loaded(&s.lanes, QL_LANE_LLM, llm_resident_bytes(&s, 0));
   }
-  listener = bind_port(host, port);
+  listener = bind_port(o.host, o.port);
   if (listener < 0)
     return 1;
   if (listen(listener, 64)) {
-    fprintf(stderr, "cannot listen on %s:%d: %s\n", host, port, strerror(errno));
+    fprintf(stderr, "cannot listen on %s:%d: %s\n", o.host, o.port, strerror(errno));
     return 1;
   }
-  if (cfg.model_count) {
-    const qd_provider_policy *primary_pol =
-        qd_provider_policy_for_arch(cfg.models[0].arch);
-    say("serving %s (%s, ~%.1f GiB) on http://%s:%d/v1 (quench %s, context %u, prefix reuse %s, kv-cache %s, prefill %s, draft %s, %u chat + %u image + %u tts + %u asr + %u video, gpu budget %.1f GiB) after %.1f s",
-        cfg.models[0].name, qd_engine_arch(s.engine),
-        (double)llm_resident_bytes(&s, 0) / (double)(1ull << 30), host, port,
-        QUENCH_VERSION, cfg.models[0].cache.capacity,
-        cfg.reuse && qd_policy_has(primary_pol, QD_CAP_REUSE) ? "on" : "off",
-        cfg.models[0].cache.kv_cache_q4 ? "nvfp4" : "bf16",
-        qd_engine_prefill(s.engine), qd_engine_draft_mode(s.engine), cfg.model_count, cfg.image_model_count,
-        cfg.tts_model_count, cfg.asr_model_count, cfg.video_model_count,
-        cfg.gpu_budget_gib, now() - t0);
-  }
-  for (uint32_t i = 0; i < cfg.image_model_count; ++i) {
-    say("image lane ready: %s (%s, up to 2048x2048, est %.1f GiB)",
-        cfg.image_models[i].name, cfg.image_resident ? "resident" : "staged",
-        (double)s.image_api.estimated_bytes(s.image_engines[i]) /
-            (double)(1ull << 30));
-  }
-  for (uint32_t i = 0; i < cfg.tts_model_count; ++i)
-    say("tts lane ready: %s (%s)", cfg.tts_models[i].name,
-        strcmp(tts_device(&s, s.tts_engines[i]), "metal") ? "cpu/onnx" : "metal, loads on first request");
-  for (uint32_t i = 0; i < cfg.asr_model_count; ++i)
-    say("asr lane ready: %s (cpu/onnx)", cfg.asr_models[i].name);
-  for (uint32_t i = 0; i < cfg.video_model_count; ++i)
-    say("video lane ready: %s (default %s, 768x512, two-stage=%s, i2v=on)",
-        cfg.video_models[i].name,
-        s.video_has_mlx_q6[i]
-            ? "mlx-q6"
-            : (s.video_has_mlx_q4[i] ? "mlx-q4" : "auto"),
-        s.video_has_upscaler[i] ? "on" : "off");
-  if (s.classifier)
-    say("serving Decision %s (%s, %d tokens) on http://%s:%d/v1/systemone",
-        cfg.decision_model.name, cfg.decision_cpu ? "CPU" : "Metal", DECISION_CONTEXT, host, port);
+  announce(&s, o.host, o.port, now() - t0);
   sc_pool connections = {.serve = handle, .context = &s,
                          .limit = cfg.queue_depth + SPARE_CONNECTIONS};
   if (sc_init(&connections)) {
@@ -2980,39 +2709,6 @@ int main(int argc, char **argv) {
   }
   if (planning)
     pthread_join(planner, NULL);
-  for (uint32_t i = 0; i < cfg.image_model_count; ++i)
-    if (s.image_engines[i])
-      s.image_api.close(s.image_engines[i]);
-  if (s.image_api.dl_handle)
-    dlclose(s.image_api.dl_handle);
-  for (uint32_t i = 0; i < cfg.tts_model_count; ++i)
-    if (s.tts_engines[i])
-      s.voice_api.tts_close(s.tts_engines[i]);
-  for (uint32_t i = 0; i < cfg.asr_model_count; ++i)
-    if (s.asr_engines[i])
-      s.voice_api.asr_close(s.asr_engines[i]);
-  if (s.voice_api.dl_handle)
-    dlclose(s.voice_api.dl_handle);
-  qsm_stop(&s.memory);
-  qv_cache_close(s.images);
-  qd_engine_close(s.engine);
-  ql_destroy(&s.lanes);
-  sq_gate_destroy(&s.queue);
-  pthread_mutex_destroy(&s.meta_lock);
-  pthread_mutex_destroy(&s.decision_lock);
-  pthread_mutex_destroy(&s.plan_lock);
-  decision_close(s.classifier);
-  qe_lane_close(&s.embeddings);
-  qs_catalog_close(s.catalog);
-  qg_vocab_free(s.vocab);
-  if (cfg.cache_tokenizers) {
-    for (uint32_t i = 0; i < ENGINE_SLOTS; ++i)
-      if (s.cached[i])
-        qt_free(s.cached[i]);
-  } else {
-    qt_free(s.tokenizer);
-  }
-  qt_free(s.counter);
-  sr_close(s.recorder);
+  close_all(&s);
   return 0;
 }

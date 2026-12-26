@@ -205,6 +205,17 @@ enum cache_key cache_key_for(const char *option);
 int cache_value(cache_settings *cache, enum cache_key key, const char *value);
 int print_plan(server *s);
 
+// What the command line says besides the configuration (server_options.c).
+typedef struct {
+  int specified[CACHE_KEYS][MAX_MODELS]; // a cache option named this model
+  int global_kv;                         // --kv-cache without a name
+  const char *host;
+  int port;
+  const char *models_dir, *prefix_dir, *park_dir;
+  uint64_t prefix_bytes, park_disk_bytes;
+} start_options;
+int parse_options(int argc, char **argv, const char *metallib, config *cfg, start_options *o);
+
 // Live media progress registry (server_progress.c).
 int valid_progress_id(const char *id);
 void progress_start(const char *id, const char *stage);

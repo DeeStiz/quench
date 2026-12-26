@@ -61,6 +61,7 @@ int main(void) {
     assert(!qd_provider_policy_missing(f->arch) && p->arch == f->arch);
     assert(!strcmp(p->display_name, f->display_name));
     assert(!(f->capabilities & QD_CAP_REPETITION) || (f->capabilities & QD_CAP_SAMPLING));
+    assert(!(f->capabilities & QD_CAP_PARK_DISK) || (f->capabilities & QD_CAP_PARK));
     assert(!p->repetition || (p->repetition >= 1 && (f->capabilities & QD_CAP_REPETITION)));
     const qc_chat_ops *c = qc_chat_ops_for_format((int)f->arch);
     assert(c && c->format == (int)f->arch && c->render && c->parser_init);
