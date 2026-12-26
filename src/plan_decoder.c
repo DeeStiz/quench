@@ -7,6 +7,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory_plan *p,
                    char *error, size_t size) {
@@ -19,13 +20,23 @@ static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
     snprintf(error, size, o->dflash_dir ? "this model takes no draft model" : "out of memory");
     return -1;
   }
-  // F16 norms are bound as they are and converted into BF16 buffers.
+  // F16 norms get BF16 copies. EXL3 uses F16 factors directly, but expands
+  // legacy I16 sign vectors into sixteen F16 values per word.
   for (uint32_t i = 0; i < qd_checkpoint_count(s->checkpoint); ++i) {
     const qd_tensor *t = qd_checkpoint_tensor(s->checkpoint, i);
-    if (t->dtype != QD_TYPE_F16 || t->rank != 1)
+    if (t->rank != 1)
       continue;
-    b.copies += qd_pg(t->rows * 2u);
-    b.total += qd_pg(t->rows * 2u);
+    uint64_t bytes;
+    const char *suffix = strrchr(t->name, '.');
+    if (t->dtype == QD_TYPE_F16 && suffix && !strcmp(suffix, ".weight"))
+      bytes = qd_pg(t->bytes);
+    else if (t->dtype == QD_TYPE_I16)
+      bytes = qd_pg(t->bytes * 16u);
+    else
+      continue;
+    b.copies += bytes;
+    b.total += bytes;
+    b.largest = qd_max64(b.largest, bytes);
     ++b.buffers;
   }
   p->weights = b.total;

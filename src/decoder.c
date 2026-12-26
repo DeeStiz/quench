@@ -1,5 +1,5 @@
 // Engine of the shared decoder (decoder_config.h): the loop that the families
-// marked QD_ENGINE_DECODER run on. MLX affine or BF16 weights and BF16 keys and
+// marked QD_ENGINE_DECODER run on. MLX affine, EXL3 or BF16 weights and BF16 keys and
 // values. A rejected draft row needs no undo: the next block starts at an
 // earlier position.
 //
@@ -23,6 +23,7 @@ typedef struct {
   qd_rows run;
   const qd_model_family *family;
   qd_decoder_graph g;
+  qd_checkpoint *checkpoint;
   qd_weights *weights;
   int opened;
 } decoder;
@@ -39,14 +40,20 @@ static uint32_t buffer(decoder *e, uint64_t bytes) {
 
 // ---- Weights ----------------------------------------------------------------
 
-static const qd_bound_tensor *bound(decoder *e, const char *name) {
+static const qd_bound_tensor *optional(decoder *e, const char *name) {
   for (uint32_t i = 0; i < qd_weights_count(e->weights); ++i) {
     const qd_bound_tensor *t = qd_weights_tensor(e->weights, i);
     if (!strcmp(t->name, name))
       return t;
   }
-  EFAIL(e, "missing tensor %s", name);
   return NULL;
+}
+
+static const qd_bound_tensor *bound(decoder *e, const char *name) {
+  const qd_bound_tensor *t = optional(e, name);
+  if (!t)
+    EFAIL(e, "missing tensor %s", name);
+  return t;
 }
 
 // Nearest BF16, ties to even.
@@ -80,13 +87,74 @@ static int vector(decoder *e, uint32_t *out, const char *stem, const char *name)
   return stage_seal_buffer(*out) ? EFAIL(e, "cannot seal %s", t->name) : 0;
 }
 
+static int exl3_factor(decoder *e, uint32_t *out, const char *stem, const char *name, bool input) {
+  char full[256];
+  snprintf(full, sizeof full, "%s%s.%s", stem, name, input ? "suh" : "svh");
+  const qd_bound_tensor *t = optional(e, full);
+  if (t) {
+    *out = t->handle;
+    return 0;
+  }
+  // Legacy signs are packed least significant bit first. Expand only the
+  // per-channel factors, leaving all trellis tiles in their file layout.
+  snprintf(full, sizeof full, "%s%s.%s", stem, name, input ? "su" : "sv");
+  t = bound(e, full);
+  if (!t)
+    return -1;
+  const uint8_t *from = stage_mapped_data(t->handle);
+  _Float16 *to = from && (*out = buffer(e, t->bytes * 16u)) ? stage_data(*out) : NULL;
+  if (!to)
+    return EFAIL(e, "cannot expand %s", t->name);
+  for (uint64_t i = 0; i < t->rows * 16u; ++i)
+    to[i] = (from[i / 8u] >> (i % 8u)) & 1u ? -1 : 1;
+  return stage_seal_buffer(*out) ? EFAIL(e, "cannot seal %s", t->name) : 0;
+}
+
+static int exl3_matrix(decoder *e, qd_decoder_matrix *out, const char *stem, const char *name,
+                       const qd_bound_tensor *t) {
+  char full[256];
+  snprintf(full, sizeof full, "%s%s.mul1", stem, name);
+  const qd_bound_tensor *marker = optional(e, full);
+  bool mul1 = marker != NULL;
+  if (!marker) {
+    snprintf(full, sizeof full, "%s%s.mcg", stem, name);
+    marker = optional(e, full);
+  }
+  // The marker stores the multiplier used by the packed codebook. Check
+  // the actual payload before selecting a kernel that hardcodes that value.
+  if (marker) {
+    const void *data = stage_mapped_data(marker->handle);
+    uint32_t multiplier;
+    if (!data || marker->bytes != sizeof multiplier)
+      return EFAIL(e, "cannot read %s", marker->name);
+    memcpy(&multiplier, data, sizeof multiplier);
+    if (multiplier != (mul1 ? 0x83dcd12du : 0xcbac1fedu))
+      return EFAIL(e, "%s: unsupported EXL3 codebook multiplier", marker->name);
+  }
+  uint64_t words = qd_decoder_width(t->rank, t->rows, t->columns, t->bytes, 2);
+  *out = (qd_decoder_matrix){.weight = t->handle, .exl3_bits2 = (uint8_t)(words / 8u),
+                             .exl3_book = mul1 ? 2 : marker ? 1 : 0};
+  return exl3_factor(e, &out->scales, stem, name, true) ||
+         exl3_factor(e, &out->biases, stem, name, false);
+}
+
 static int matrix(decoder *e, qd_decoder_matrix *out, const char *stem, const char *name,
                   uint32_t K) {
   char full[256];
+  if (e->g.c.exl3) {
+    snprintf(full, sizeof full, "%s%s.trellis", stem, name);
+    const qd_bound_tensor *packed = optional(e, full);
+    if (packed)
+      return exl3_matrix(e, out, stem, name, packed);
+  }
   snprintf(full, sizeof full, "%s%s.weight", stem, name);
   const qd_bound_tensor *t = bound(e, full), *s = NULL, *b = NULL;
   if (!t)
     return -1;
+  if (t->dtype == QD_TYPE_F16) {
+    *out = (qd_decoder_matrix){.weight = t->handle, .half_weight = true};
+    return 0;
+  }
   if (t->dtype == QD_TYPE_U32) {
     snprintf(full, sizeof full, "%s%s.scales", stem, name);
     s = bound(e, full);
@@ -95,7 +163,8 @@ static int matrix(decoder *e, qd_decoder_matrix *out, const char *stem, const ch
     if (!b)
       return -1;
   }
-  *out = (qd_decoder_matrix){t->handle, s ? s->handle : 0, b ? b->handle : 0, {0}};
+  *out = (qd_decoder_matrix){.weight = t->handle, .scales = s ? s->handle : 0,
+                             .biases = b ? b->handle : 0};
   if (qd_decoder_matrix_format(
           t->dtype, qd_decoder_width(t->rank, t->rows, t->columns, t->bytes, 4), s ? s->dtype : 0,
           s ? qd_decoder_width(s->rank, s->rows, s->columns, s->bytes, 2) : 0, K, &out->format))
@@ -409,6 +478,7 @@ static void decoder_close(qd_adapter *a) {
   if (e->opened)
     stage_close();
   qd_weights_free(e->weights);
+  qd_checkpoint_close(e->checkpoint);
   qd_scratch_free(&e->g.scratch);
   qd_graph_cache_free(&e->run.cache);
   free(e->run.history);
@@ -478,12 +548,9 @@ static int open_engine(decoder *e, const char *directory, const char *metallib) 
   if (!e->family || check_options(e) ||
       qd_decoder_config_load(directory, &g->c, g->error, sizeof g->error))
     return -1;
-  qd_checkpoint *ck = qd_checkpoint_open(directory, g->error, sizeof g->error);
-  if (!ck)
-    return -1;
-  int status = qd_decoder_check_tensors(&g->c, ck, g->error, sizeof g->error);
-  qd_checkpoint_close(ck);
-  if (status)
+  // Bind the same index we check, including all optional EXL3 fields.
+  e->checkpoint = qd_checkpoint_open(directory, g->error, sizeof g->error);
+  if (!e->checkpoint || qd_decoder_check_tensors(&g->c, e->checkpoint, g->error, sizeof g->error))
     return -1;
   uint32_t limit = g->c.max_positions < QD_POSITION_LIMIT ? g->c.max_positions : QD_POSITION_LIMIT;
   if (!e->run.options.capacity)
@@ -508,8 +575,10 @@ static int open_engine(decoder *e, const char *directory, const char *metallib) 
     return EFAIL(e, "%s", stage_open_error());
   e->opened = 1;
   double t = qd_rows_now();
-  e->weights = (g->c.copied ? qd_weights_bind_typed : qd_weights_bind)(directory, QD_BACKBONE,
-                                                                       g->error, sizeof g->error);
+  e->weights = g->c.copied ? qd_weights_bind_selected(e->checkpoint, QD_BACKBONE, NULL,
+                                                      g->error, sizeof g->error)
+                           : qd_weights_bind_packed(e->checkpoint, QD_BACKBONE,
+                                                    g->error, sizeof g->error);
   if (!e->weights || bind_roles(e) || alloc_state(e))
     return -1;
   // Limit the automatic pair to the two measured dense shapes. No timing
