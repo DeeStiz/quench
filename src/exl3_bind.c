@@ -1,5 +1,7 @@
 // Bind EXL3 to native buffers. Keep the packed matrices in their file layout.
 #include "exl3.h"
+#include "exl3_banks.h"
+#include "expert_layer.h"
 #include "stage_device.h"
 
 #include <stdarg.h>
@@ -122,4 +124,37 @@ int qd_exl3_bind_matrix(const qd_weights *weights, const char *base, qd_matrix *
                      .group = mul1 ? 2 : marker ? 1 : 0};
   return exl3_factor(weights, base, &out->scales, true, error, size) ||
          exl3_factor(weights, base, &out->biases, false, error, size);
+}
+
+static int bind_bank(const qd_weights *weights, const char *base, qd_matrix *out,
+                      uint32_t *offsets, char *error, size_t size) {
+  static const char *const fields[] = {"trellis", "suh", "svh", "offsets"};
+  uint32_t handles[4];
+  for (unsigned i = 0; i < 4; ++i) {
+    char name[512];
+    snprintf(name, sizeof name, "%s.%s", base, fields[i]);
+    const qd_bound_tensor *t = find(weights, name);
+    if (!t || !t->stored || t->stored->change != QD_EXL3_BANK)
+      return fail(error, size, "%s: missing EXL3 bank", name);
+    handles[i] = t->handle;
+  }
+  *out = (qd_matrix){handles[0], handles[1], handles[2], QD_EXL3_PACKED, 0};
+  *offsets = handles[3];
+  return 0;
+}
+
+int qd_expert_bind_exl3(const qd_weights *weights, const char *stem,
+                         qd_expert_layer *l, char *error, size_t size) {
+  char base[256];
+  snprintf(base, sizeof base, "%smlp.gate", stem);
+  if (qd_exl3_bind_matrix(weights, base, &l->router, error, size))
+    return -1;
+  static const char *const parts[] = {"gate_proj", "up_proj", "down_proj"};
+  qd_matrix *const banks[] = {&l->gate, &l->up, &l->down};
+  for (uint32_t i = 0; i < 3; ++i) {
+    snprintf(base, sizeof base, "%smlp.switch_mlp.%s", stem, parts[i]);
+    if (bind_bank(weights, base, banks[i], &l->offsets[i], error, size))
+      return -1;
+  }
+  return 0;
 }

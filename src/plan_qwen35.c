@@ -228,14 +228,15 @@ static int scratch(const qd_plan_source *s, const qd_plan_settings *o, const blo
   int st = q35_config_load(s->directory, &f->c, error, size) ||
            q35_loop_load(s->directory, loop_depth(), &f->loop, error, size);
   if (!st && f->c.experts) {
-    if (f->loop.present || (copies(o) && !q35_forward_steps(f))) {
+    if (f->loop.present || (copies(o) && !f->c.exl3 && !q35_forward_steps(f))) {
       snprintf(error, size, "%s", f->loop.present ? "Qwen3.5 MoE takes no loop sidecar"
                                                 : "Qwen3.5 MoE copied drafts require decode kernels");
       st = -1;
     }
-    // Match the packed router, shared expert and expert bank of the real graph.
+    // The affine path needs the weight format to select a kernel. EXL3
+    // reserves its rotations and products from the config alone.
     const qd_matrix packed = {.bits = 4, .group = 64};
-    for (uint32_t i = 0; i < f->c.layers; ++i) {
+    for (uint32_t i = 0; !f->c.exl3 && i < f->c.layers; ++i) {
       q35_layer *l = &f->layer[i];
       l->gate = l->up = l->down = l->shared_gate = packed;
       l->experts.router = l->experts.gate = l->experts.up = l->experts.down = packed;

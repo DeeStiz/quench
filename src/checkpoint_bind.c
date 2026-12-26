@@ -149,7 +149,7 @@ static int copy_tensors(qd_weights *w, int fd, const qd_bind_record *records, ui
   for (uint32_t j = i; j < end; ++j) {
     const qd_stored *s = w->tensors[j].stored;
     if (s && s->change == QD_EXL3_BANK)
-      capacity += Q4_EXPERTS - 1;
+      capacity += ((const qd_exl3_bank *)s)->experts - 1;
   }
   if (capacity > UINT32_MAX)
     return fail(error, size, "too many pieces in %s%s", w->tensors[i].shard, "");
@@ -175,13 +175,18 @@ static int copy_tensors(qd_weights *w, int fd, const qd_bind_record *records, ui
     else if (t->stored->change == QD_EXL3_BANK) {
       const qd_exl3_bank *bank = (const qd_exl3_bank *)t->stored;
       uint8_t *dst = data;
-      for (uint32_t e = 0; e < Q4_EXPERTS; ++e) {
+      for (uint32_t e = 0; e < bank->experts; ++e) {
         if (t->dtype == QD_TYPE_U32) {
           // Read the actual multiplier into the third word before selecting
           // the book. The other two words come from the validated shapes.
           uint32_t *entry = (uint32_t *)dst;
           entry[0] = bank->word[e];
           entry[1] = bank->bits2[e];
+          if (!bank->book) {
+            entry[2] = 0;
+            dst += 12;
+            continue;
+          }
           dst += 8;
         }
         pieces[n++] = (qd_weight_piece){dst, bank->file[e], bank->size[e]};
@@ -198,11 +203,14 @@ static int copy_tensors(qd_weights *w, int fd, const qd_bind_record *records, ui
     const qd_bound_tensor *t = &w->tensors[j];
     if (t->stored && t->stored->change == QD_EXL3_BANK) {
       if (t->dtype == QD_TYPE_U32) {
+        const qd_exl3_bank *bank = (const qd_exl3_bank *)t->stored;
+        if (!bank->book)
+          continue;
         uint32_t *entry = stage_data(t->handle);
-        for (uint32_t e = 0; e < Q4_EXPERTS; ++e, entry += 3) {
-          if (entry[2] != 0x83dcd12du)
-            return fail(error, size, "%s: invalid EXL3 mul1 multiplier%s", t->name, "");
-          entry[2] = 2;
+        for (uint32_t e = 0; e < bank->experts; ++e, entry += 3) {
+          if (entry[2] != (bank->book == 2 ? 0x83dcd12du : 0xcbac1fedu))
+            return fail(error, size, "%s: invalid EXL3 multiplier%s", t->name, "");
+          entry[2] = bank->book;
         }
       }
       continue;

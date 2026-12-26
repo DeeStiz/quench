@@ -205,7 +205,7 @@ static void check_glm(uint32_t layers, uint32_t dense, bool with_shared, uint8_t
                                   shared(&next, bits), shared(&next, bits), take(&next),
                                   take(&next),         take(&next)};
     l->experts = (qd_expert_layer){{.weight = take(&next)}, take(&next), shared(&next, bits),
-                                   shared(&next, bits), shared(&next, bits)};
+                                   shared(&next, bits), shared(&next, bits), {0}};
   }
   f->scratch.create = counter;
   f->scratch.context = &next;
@@ -275,7 +275,7 @@ static void check_glm(uint32_t layers, uint32_t dense, bool with_shared, uint8_t
 
 // Run a mixed EXL3 graph at the layer limit, including the separate head.
 // The memory planner primes the same buffers without binding any matrices.
-static void check_exl3(void) {
+static void check_exl3(bool moe) {
   static qd_op ops[QD_DECODER_MAX_OPS];
   static uint8_t plan[QD_DECODER_MAX_OPS];
   qd_decoder_graph *f = calloc(1, sizeof *f);
@@ -283,6 +283,17 @@ static void check_exl3(void) {
   f->c = (qd_decoder_config){.hidden = 1024, .inter = 3072, .vocab = 151936,
                              .layers = QD_DECODER_MAX_LAYERS, .heads = 16, .kv_heads = 8,
                              .head_dim = 128, .eps = 1e-6f, .exl3 = true};
+  if (moe) {
+    f->c.hidden = 2048;
+    f->c.inter = 6144;
+    f->c.heads = 32;
+    f->c.kv_heads = 4;
+    f->c.qk_norm = f->c.softmax = true;
+    f->c.experts = 128;
+    f->c.top_k = 8;
+    f->c.expert_inter = 768;
+    f->c.expert_scale = 1.0f;
+  }
   f->capacity = CAPACITY;
   uint32_t next = 32;
   f->scratch.create = counter;
@@ -293,9 +304,20 @@ static void check_exl3(void) {
   f->embed = (qd_decoder_matrix){.weight = 1, .half_weight = true};
   f->head = (qd_decoder_matrix){.weight = 2, .scales = 3, .biases = 4, .exl3_bits2 = 12};
   qd_decoder_matrix w = {.weight = 5, .scales = 6, .biases = 7, .exl3_bits2 = 5, .exl3_book = 2};
-  for (uint32_t i = 0; i < f->c.layers; ++i)
-    f->layer[i] = (qd_decoder_layer){.q = w, .k = w, .v = w, .o = w, .gate = w, .up = w, .down = w};
-  f->layer[0].up = f->embed;
+  for (uint32_t i = 0; i < f->c.layers; ++i) {
+    qd_decoder_layer *l = &f->layer[i];
+    *l = (qd_decoder_layer){.q = w, .k = w, .v = w, .o = w};
+    if (moe)
+      l->experts = (qd_expert_layer){.router = {.weight = 8, .bits = QD_EXL3_F16},
+                                     .gate = {9, 10, 11, QD_EXL3_PACKED, 0},
+                                     .up = {12, 13, 14, QD_EXL3_PACKED, 0},
+                                     .down = {15, 16, 17, QD_EXL3_PACKED, 0},
+                                     .offsets = {18, 19, 20}};
+    else
+      l->gate = l->up = l->down = w;
+  }
+  if (!moe)
+    f->layer[0].up = f->embed;
   uint32_t sizes[] = {1, VERIFY, 15, 16, CHUNK};
   for (size_t i = 0; i < sizeof sizes / sizeof *sizes; ++i) {
     uint32_t count, rows = sizes[i];
@@ -304,11 +326,26 @@ static void check_exl3(void) {
                                    ops, QD_DECODER_MAX_OPS, &count));
     assert(f->scratch.bytes == bytes && f->exl3_input != f->exl3_product);
     assert(count_ops(ops, count, "decoder_f16_embed") == 1);
-    assert(count_ops(ops, count, "decoder_f16_linear") == 1);
-    assert(count_ops(ops, count, "exl3_product") == 7 * f->c.layers);
+    uint32_t routed = moe ? f->c.layers : 0;
+    assert(count_ops(ops, count, "decoder_f16_linear") == (moe ? routed : 1));
+    assert(count_ops(ops, count, "exl3_product") == (moe ? 4 * routed + 1 : 7 * f->c.layers));
+    assert(count_ops(ops, count, "expert_route_softmax") == routed);
+    assert(count_ops(ops, count, "exl3_expert_product") == 3 * routed);
+    assert(count_ops(ops, count, "ink_moe_combine_slots") == routed);
+    assert(!count_ops(ops, count, "expert_plan"));
     assert(!qd_plan_ops(ops, count, plan));
     for (uint32_t a = 0; a < count; ++a) {
       known(ops[a].kernel);
+      if (!strcmp(ops[a].kernel, "exl3_expert_product")) {
+        uint32_t bank = ops[a].buffers[3] - 18;
+        assert(bank < 3 && ops[a].buffers[1] == 9 + bank * 3);
+        assert(a && a + 1 < count && !strcmp(ops[a - 1].kernel, "exl3_expert_input") &&
+               !strcmp(ops[a + 1].kernel, "exl3_expert_output"));
+        assert(ops[a].params[0] == (bank == 2 ? 768u : 2048u));
+        assert(ops[a].params[1] == (bank == 2 ? 2048u : 768u));
+        assert(ops[a - 1].params[1] == (bank != 2));
+        assert(ops[a].groups[1] == rows * 8 && plan[a] && plan[a + 1]);
+      }
       if (strcmp(ops[a].kernel, "exl3_product"))
         continue;
       bool head = ops[a].buffers[1] == f->head.weight;
@@ -325,7 +362,8 @@ static void check_exl3(void) {
 
 int main(void) {
   assert(!qd_decoder_register() && !qd_decoder_register());
-  check_exl3();
+  check_exl3(false);
+  check_exl3(true);
   uint32_t kernels;
   const char *const *names = qd_decoder_kernels(&kernels);
   for (uint32_t i = 0; i < kernels; ++i)

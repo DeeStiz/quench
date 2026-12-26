@@ -116,6 +116,13 @@ static int check_moe(const q35_config *c, json_t *tc, const json_t *quant,
       c->inter > UINT32_MAX / QD_MAX_CHUNK) // SwiGLU takes rows * shared width as uint32_t.
     return fail(error, size, "unsupported Qwen3.5 MoE shape (hidden %u, experts %u, top %u, "
                 "routed %u, shared %u)", c->hidden, c->experts, c->top_k, c->moe_inter, c->inter);
+  if (c->exl3) {
+    if (c->hidden != 2048 || c->experts != 256 || c->top_k != 8 ||
+        c->moe_inter != 512 || c->inter != 512)
+      return fail(error, size, "Qwen3.5 MoE EXL3 requires 8 of 256 experts, routed and shared "
+                               "widths 512, hidden 2048");
+    return 0;
+  }
   if (!quant || c->quant_group != 64 || is_mixed(quant) ||
       json_integer_value(json_object_get(quant, "bits")) != 4)
     return fail(error, size, "Qwen3.5 MoE requires 4-bit MLX affine weights in groups of 64");
@@ -662,12 +669,15 @@ typedef struct {
 
 // EXL3 replaces a logical .weight with several tensors. Claim exactly
 // those validated by the shared reader so unknown siblings still fail.
-static int exl3_matrix(checker *k, char *name, uint32_t n, uint32_t K) {
+static int exl3_matrix(checker *k, char *name, uint32_t experts, uint32_t n, uint32_t K) {
   size_t base = strlen(name) - strlen(".weight");
   name[base] = 0;
   uint32_t expected = 0, used = 0;
-  if (qd_exl3_check_matrix(k->m->checkpoint, name, K, n, strstr(name, "embed_tokens") != NULL,
-                           &expected, k->error, k->size))
+  if (experts ? qd_exl3_check_bank(k->m->checkpoint, name, experts, K, n, &expected,
+                                   k->error, k->size)
+              : qd_exl3_check_matrix(k->m->checkpoint, name, K, n,
+                                     strstr(name, "embed_tokens") != NULL,
+                                     &expected, k->error, k->size))
     return -1;
   for (uint32_t i = 0; i < k->m->count; ++i) {
     q35_tensor *t = &k->m->tensors[i];
@@ -694,7 +704,9 @@ static int expect(checker *k, uint32_t dims, uint32_t d0, uint32_t d1,
   vsnprintf(name, sizeof name, fmt, ap);
   va_end(ap);
   if (k->exl3 && dims == 2)
-    return exl3_matrix(k, name, d0, d1);
+    return exl3_matrix(k, name, 0, d0, d1);
+  if (k->exl3 && dims == 3 && strstr(name, ".mlp.switch_mlp."))
+    return exl3_matrix(k, name, d0, d1, d2);
   q35_tensor *t = find(k->m, name);
   if (!t)
     return fail(k->error, k->size, "missing tensor %s", name);

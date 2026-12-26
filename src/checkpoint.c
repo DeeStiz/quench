@@ -502,7 +502,13 @@ static int index_shards(context *x, qd_checkpoint *c, json_t *map) {
         c->payload[QD_PLE] += t->bytes;
       }
     }
-    status = qd_exl3_banks(c->tensors, &c->count, x->error, x->size);
+    status = qd_exl3_banks(c->tensors, &c->count, QD_EXL3_Q4, x->error, x->size);
+  } else if (!status && !x->draft) {
+    // Unlike Qwen4 these models keep a plain token table and have no PLE.
+    if (json_object_get(map, "model.layers.0.mlp.experts.0.gate_proj.trellis"))
+      status = qd_exl3_banks(c->tensors, &c->count, QD_EXL3_Q3, x->error, x->size);
+    else if (json_object_get(map, "model.language_model.layers.0.mlp.experts.0.gate_proj.trellis"))
+      status = qd_exl3_banks(c->tensors, &c->count, QD_EXL3_Q35, x->error, x->size);
   }
   return status;
 }

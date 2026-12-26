@@ -7,6 +7,8 @@ No conversion, model-supplied code or ExLlama installation is needed.
 | --- | --- | --- |
 | [Shared decoder](runtime.md#shared-decoder) | [Qwen3 0.6B](https://huggingface.co/turboderp/Qwen3-0.6B-exl3/tree/c24eb896c739f9dea5801dea865866d940d139e6), [Llama 3.2 1B](https://huggingface.co/turboderp/Llama-3.2-1B-Instruct-exl3/tree/0d6cbb561e8a7b4786eeb56cd51a530389d77678) | Dense |
 | [Qwen3.5](server-api.md#qwen35-weight-formats) | [Qwen3.5 0.8B](https://huggingface.co/UnstableLlama/Qwen3.5-0.8B-exl3-4.00bpw/tree/806331cb3d2d428865ceffb7c1dc989c88c788fb), [Qwen3.8 27B](https://huggingface.co/turboderp/Qwen3.8-27B-exl3/tree/387b844556856493893ed14f72bca8b2aee5b8b4) | Dense with recurrent layers |
+| [Qwen3 MoE](runtime.md#qwen-experts) | [30B-A3B](https://huggingface.co/turboderp/Qwen3-30B-A3B-exl3/tree/0b83e92c6d3b5a868ecd5a5fbb3bcc1920e388ef) | 128 routed experts, eight selected per token |
+| [Qwen3.5 MoE](runtime.md#qwen-experts) | [35B-A3B](https://huggingface.co/turboderp/Qwen3.5-35B-A3B-exl3/tree/8a68a1aca688b768853bad4d926c0136ff62286c) | 256 routed experts, eight selected per token plus one shared expert |
 | [Qwen4](qwen4.md) | [35B-A3B 4.17 bpw](https://huggingface.co/turboderp/Qwen4-35B-A3B-exl3/tree/daa9b5fc34816312ed38e4e3602c59fc47a597d7) | 256 routed experts, eight selected per token, packed embeddings |
 
 Check the folder before loading it.
@@ -44,8 +46,9 @@ EXL3 support does not cover image inputs, LoopRes or other MoE architectures.
   the I32 multiplier in each marker when it binds the weights.
 - The input and output factors are F16 `.suh` and `.svh` vectors. Legacy
   `.su` and `.sv` store sixteen signs in each I16 word. The loader expands
-  only these vectors. The Qwen4 routed projections require mul1 with F16
-  factors and all 256 tensors for each field in one shard.
+  only these vectors. Routed projections require F16 factors and all experts
+  for each field in one shard. The reader expects 3inst on Qwen3, MCG on
+  Qwen3.5 and mul1 on Qwen4.
 
 [The Metal kernels](../src/exl3.metal) scale and rotate each input in groups
 of 128, read 16-bit windows from the circular stream of each 16 × 16 tile,
@@ -55,13 +58,14 @@ keeps weights packed and uses BF16 activations and KV. The
 [upstream reference](https://github.com/turboderp-org/exllamav3/blob/a7c9ade2940f58281d77a556699ccb3c1bfe8454/tests/testlib/trellis.py)
 describes the bit order and codebooks.
 
-## Qwen4 experts and embeddings
+## Routed experts and Qwen4 embeddings
 
 The [checkpoint reader](../src/exl3_banks.c) checks every expert and builds
 a table of word offsets, bit rates and codebooks. It assembles each packed
 projection in expert order using the shared weight reader. The Metal kernels
 use the router's IDs to select factors and tiles for the gate, up and down
-projections. The shared expert runs alongside the routed experts.
+projections. Qwen3 and Qwen3.5 combine eight BF16 outputs per token
+with FP32 router weights. Qwen3.5 and Qwen4 also run a shared expert.
 
 [Embedding rings](https://github.com/turboderp-org/exllamav3/blob/a7c9ade2940f58281d77a556699ccb3c1bfe8454/exllamav3/modules/quant/exl3_lib/ngram_codec.py)
 store an F16 scale and little-endian symbols. Token embeddings apply a
@@ -81,10 +85,11 @@ validation, graph dispatches and scratch planning. In an
 Metal with the scalar reference and checks the F16 embedding and head.
 `make exl3-model-test MODEL="$model"` checks the pinned example's complete
 greedy continuation after single-row and batched prefill.
-For a published Qwen3.5, Qwen3.8 or Qwen4 folder, run
+For a published Qwen3 MoE, Qwen3.5, Qwen3.8 or Qwen4 folder, run
 `tests/exl3_text_test.py MODEL` with the test environment from
 `mk/decoder.mk`. It checks all generated IDs across one and three prefill
-chunks. Add `--drafts` on Qwen4 to require MTP proposals. Use `--dry-run`
+chunks. Add `--drafts` to require MTP proposals on Qwen4 or accepted
+prompt copies on Qwen3 and Qwen3.5 MoE. Use `--dry-run`
 before reserving the GPU window.
 
 ### Measurements and the CUDA reference
@@ -97,6 +102,10 @@ before reserving the GPU window.
    `tests/exl3_reference.py MODEL OUT/NAME/request.json REF`. This takes
    greedy steps and then replays Quench's generated IDs, so a different
    token pick never changes the history used to compare the next row.
+   On hosts with the Quench build router, run `quench-build exl3-reference
+   prepare` once, then `quench-build exl3-reference MODEL OUT/NAME/request.json REF`
+   from a trusted worktree with a public model under `~/models`. Put both
+   output folders under `build/`. The queue reserves the CUDA worker for each job.
 3. Run `tests/exl3_compare.py compare OUT/NAME REF` in Quench's test
    environment. The report separates greedy ID agreement from exact logit
    equality, absolute differences and KL divergence. A different greedy

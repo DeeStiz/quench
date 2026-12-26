@@ -8,6 +8,7 @@
 #ifndef QUENCH_EXPERT_LAYER_H
 #define QUENCH_EXPERT_LAYER_H
 
+#include "exl3.h"
 #include "step_ops.h"
 #include "scratch_pool.h"
 
@@ -21,20 +22,28 @@ typedef struct {
   uint32_t experts, top_k;
   float scale; // of the weighted sum
   int softmax; // renormalize over selected experts, no correction bias
+  int exl3;    // top eight, widths divisible by 128, projections stay in slot order
 } qd_expert_shape;
 
-// gate, up and down hold one packed matrix per expert, with BF16 scales and
-// biases; gate and up share a format.
+// gate, up and down hold one packed matrix per expert. Affine gate and up
+// share a format. EXL3 stores the offset, bit rate and codebook per expert.
 typedef struct {
   qd_matrix router; // [experts, hidden]
   uint32_t bias;     // FP32 [experts], sigmoid only
   qd_matrix gate, up, down;
+  uint32_t offsets[3]; // EXL3 gate, up and down tables
 } qd_expert_layer;
+
+// Bind the router and the three virtual banks produced by the EXL3 reader.
+// The engine owns the weights. The graph only sees their buffer handles.
+int qd_expert_bind_exl3(const qd_weights *weights, const char *stem,
+                         qd_expert_layer *l, char *error, size_t size);
 
 // Scratch that every layer of a graph can share.
 typedef struct {
   uint32_t scores, ids, weights, mid;
   uint32_t pos, owner, runs, source, packed; // chunks
+  uint32_t rot, dots;                        // EXL3 FP32 input and product
   uint32_t out;                              // chunks: the sum, BF16 [rows, hidden]
 } qd_expert_work;
 

@@ -11,6 +11,7 @@
 #include "../src/layer_ops.h"
 
 #include <assert.h>
+#include <jansson.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -96,7 +97,7 @@ static file matrices(uint32_t bits, uint32_t group, uint32_t top_k) {
 
 static file uniform(uint32_t bits, uint32_t group) { return matrices(bits, group, 0); }
 
-static char header[1 << 18];
+static char header[1 << 20];
 static size_t used;
 static uint64_t end;
 
@@ -129,6 +130,28 @@ static void matrix_header(const matrix *m, const char *name, const char *type, u
     add_header(name, type, 3, m->experts, m->n, columns);
   else
     add_header(name, type, 2, m->n, columns, 0);
+}
+
+static void write_shard(void) {
+  char path[128];
+  header[used++] = '}';
+  uint64_t size = used;
+  snprintf(path, sizeof path, "%s/model.safetensors", dir);
+  FILE *out = fopen(path, "wb");
+  assert(out && fwrite(&size, 8, 1, out) == 1 && fwrite(header, 1, used, out) == used);
+  assert(!fflush(out) && !ftruncate(fileno(out), (off_t)(8 + used + end)) && !fclose(out));
+}
+
+static void exl3_header(const char *base, uint32_t n, uint32_t k, uint32_t bits) {
+  char name[160];
+  snprintf(name, sizeof name, "%s.trellis", base);
+  add_header(name, "I16", 3, k / 16, n / 16, bits * 16);
+  snprintf(name, sizeof name, "%s.suh", base);
+  add_header(name, "F16", 1, k, 0, 0);
+  snprintf(name, sizeof name, "%s.svh", base);
+  add_header(name, "F16", 1, n, 0, 0);
+  snprintf(name, sizeof name, "%s.mcg", base);
+  add_header(name, "I32", 1, 1, 0, 0);
 }
 
 static void write_file(const file *f, const char *quantization) {
@@ -169,14 +192,7 @@ static void write_file(const file *f, const char *quantization) {
         add_header(name, "F16", 2, m->n, m->k, 0);
         continue;
       }
-      snprintf(name, sizeof name, "%s.trellis", m->module);
-      add_header(name, "I16", 3, m->k / 16, m->n / 16, m->bits * 16);
-      snprintf(name, sizeof name, "%s.suh", m->module);
-      add_header(name, "F16", 1, m->k, 0, 0);
-      snprintf(name, sizeof name, "%s.svh", m->module);
-      add_header(name, "F16", 1, m->n, 0, 0);
-      snprintf(name, sizeof name, "%s.mcg", m->module);
-      add_header(name, "I32", 1, 1, 0, 0);
+      exl3_header(m->module, m->n, m->k, m->bits);
       continue;
     }
     if (!m->bits) {
@@ -211,12 +227,7 @@ static void write_file(const file *f, const char *quantization) {
     add_header("language_model.mtp.layers.0.mlp.gate_proj.weight", "U32", 2, I, H * 3 / 32, 0);
     add_header("language_model.mtp.layers.0.mlp.gate_proj.scales", "F16", 2, I, 2, 0);
   }
-  header[used++] = '}';
-  uint64_t size = used;
-  snprintf(path, sizeof path, "%s/model.safetensors", dir);
-  out = fopen(path, "wb");
-  assert(out && fwrite(&size, 8, 1, out) == 1 && fwrite(header, 1, used, out) == used);
-  assert(!fflush(out) && !ftruncate(fileno(out), (off_t)(8 + used + end)) && !fclose(out));
+  write_shard();
 }
 
 static int load(q35_config *c, q35_manifest *m) {
@@ -270,6 +281,85 @@ static void refuses(const file *f, const char *quantization, const char *first,
 
 #define L0 "language_model.model.layers.0."
 #define SETTING(BITS, GROUP) "{\"group_size\":" #GROUP ",\"bits\":" #BITS ",\"mode\":\"affine\"}"
+
+// One indexed attention layer. The checkpoint reader folds separate MCG
+// expert matrices into four tensors per bank before the manifest sees them.
+static void test_exl3_moe(void) {
+  enum { hidden = 2048, width = 512, experts = 256 };
+  char path[128];
+  snprintf(path, sizeof path, "%s/config.json", dir);
+  FILE *out = fopen(path, "wb");
+  assert(out);
+  fputs("{\"model_type\":\"qwen3_5_moe\",\"quantization_config\":{\"quant_method\":\"exl3\"},"
+        "\"text_config\":{\"model_type\":\"qwen3_5_moe_text\",\"num_hidden_layers\":1,"
+        "\"full_attention_interval\":1,\"linear_conv_kernel_dim\":4,\"linear_num_key_heads\":16,"
+        "\"linear_key_head_dim\":128,\"linear_num_value_heads\":32,\"linear_value_head_dim\":128,"
+        "\"num_key_value_heads\":2,\"num_attention_heads\":16,\"head_dim\":256,"
+        "\"vocab_size\":512,\"hidden_size\":2048,\"num_experts\":256,\"num_experts_per_tok\":8,"
+        "\"moe_intermediate_size\":512,\"shared_expert_intermediate_size\":512}}", out);
+  assert(!fclose(out));
+
+#define P "model.language_model."
+#define L P "layers.0."
+  used = 1, end = 0, header[0] = '{';
+  add_header(P "embed_tokens.weight", "F16", 2, V, hidden, 0);
+  add_header(P "norm.weight", "F16", 1, hidden, 0, 0);
+  exl3_header("lm_head", V, hidden, 6);
+  add_header(L "input_layernorm.weight", "F16", 1, hidden, 0, 0);
+  add_header(L "post_attention_layernorm.weight", "F16", 1, hidden, 0, 0);
+  add_header(L "self_attn.q_norm.weight", "F16", 1, 256, 0, 0);
+  add_header(L "self_attn.k_norm.weight", "F16", 1, 256, 0, 0);
+  exl3_header(L "self_attn.q_proj", 8192, hidden, 4);
+  exl3_header(L "self_attn.k_proj", 512, hidden, 4);
+  exl3_header(L "self_attn.v_proj", 512, hidden, 4);
+  exl3_header(L "self_attn.o_proj", hidden, 4096, 4);
+  add_header(L "mlp.gate.weight", "F16", 2, experts, hidden, 0);
+  add_header(L "mlp.shared_expert_gate.weight", "F16", 2, 1, hidden, 0);
+  for (uint32_t i = 0; i <= experts; ++i) {
+    char stem[96], base[128];
+    if (i == experts)
+      strcpy(stem, L "mlp.shared_expert");
+    else
+      snprintf(stem, sizeof stem, L "mlp.experts.%u", i);
+    snprintf(base, sizeof base, "%s.gate_proj", stem);
+    exl3_header(base, width, hidden, 4);
+    snprintf(base, sizeof base, "%s.up_proj", stem);
+    exl3_header(base, width, hidden, 5);
+    snprintf(base, sizeof base, "%s.down_proj", stem);
+    exl3_header(base, hidden, width, 4);
+  }
+  write_shard();
+  json_t *fields = json_loadb(header, used, 0, NULL), *map = json_object();
+  assert(fields && map);
+  const char *key;
+  json_t *value;
+  json_object_foreach(fields, key, value)
+    assert(value && !json_object_set_new(map, key, json_string("model.safetensors")));
+  json_decref(fields);
+  json_t *index = json_pack("{s:o}", "weight_map", map);
+  snprintf(path, sizeof path, "%s/model.safetensors.index.json", dir);
+  assert(index && !json_dump_file(index, path, JSON_COMPACT));
+  json_decref(index);
+
+  q35_config c;
+  q35_manifest m;
+  if (load(&c, &m)) {
+    fprintf(stderr, "%s\n", error);
+    abort();
+  }
+  assert(c.exl3 && c.top_k == 8 && c.experts == experts && c.moe_inter == width);
+  assert(m.bound == m.count && !m.skipped && m.checkpoint);
+  assert(q35_manifest_find(&m, L "mlp.switch_mlp.down_proj.offsets")->role);
+  assert(q35_manifest_find(&m, L "mlp.shared_expert_gate.weight")->role);
+  q35_manifest_free(&m);
+  assert(!unlink(path));
+#undef L
+#undef P
+
+  file f = matrices(4, 0, 8);
+  f.exl3 = 1;
+  refuses(&f, NULL, "Qwen3.5 MoE EXL3", "8 of 256");
+}
 
 static void test_exl3(void) {
   file f = uniform(4, 0);
@@ -609,6 +699,7 @@ int main(int argc, char **argv) {
   test_files();
   test_experts();
   test_exl3();
+  test_exl3_moe();
   test_refusals();
   test_gguf();
   test_kernels();

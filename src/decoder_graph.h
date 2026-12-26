@@ -14,7 +14,7 @@
 #include <stdint.h>
 
 enum {
-  QD_DECODER_MAX_OPS = 32 * QD_DECODER_MAX_LAYERS + 16, // three ops per EXL3 matrix
+  QD_DECODER_MAX_OPS = 34 * QD_DECODER_MAX_LAYERS + 16, // packed EXL3 router and experts
   QD_DECODER_VERIFY_ROWS = QD_STEP_ROWS, // most rows of a verify block
 };
 

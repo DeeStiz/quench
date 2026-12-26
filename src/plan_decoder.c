@@ -26,14 +26,13 @@ static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
     const qd_tensor *t = qd_checkpoint_tensor(s->checkpoint, i);
     if (t->rank != 1)
       continue;
-    uint64_t bytes;
+    uint64_t bytes = t->dtype == QD_TYPE_I16 ? qd_exl3_sign_bytes(t) : 0;
     const char *suffix = strrchr(t->name, '.');
     if (t->dtype == QD_TYPE_F16 && suffix && !strcmp(suffix, ".weight"))
-      bytes = qd_pg(t->bytes);
-    else if (t->dtype == QD_TYPE_I16)
-      bytes = qd_pg(t->bytes * 16u);
-    else
+      bytes = t->bytes;
+    if (!bytes)
       continue;
+    bytes = qd_pg(bytes);
     b.copies += bytes;
     b.total += bytes;
     b.largest = qd_max64(b.largest, bytes);
@@ -90,7 +89,7 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
     g->capacity = cap;
     qd_plan_counter counter = {0};
     g->scratch = qd_plan_pool(&counter, 0);
-    if (c.latent || c.experts)
+    if (c.latent || (c.experts && !c.exl3))
       pack_placeholders(g);
     st = qd_decoder_graph_prime(g, chunk, verify ? rows : 0, ops, QD_DECODER_MAX_OPS);
     if (st)

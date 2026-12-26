@@ -19,7 +19,7 @@ def dispatch(device, commands):
             op.buffers[:op.count] = buffers
             op.params[:len(params)] = params
             op.groups[:] = (*groups, 1)
-            op.width = 256 if name == "exl3_embed_tokens" else 128
+            op.width = 256 if name in ("exl3_embed_tokens", "ink_moe_combine_slots") else 128
             device.graph.count += 1
     device.run(emit)
 
@@ -147,6 +147,18 @@ def experts(device, cases):
         np.testing.assert_array_equal(raw[slots * n:], 0x5A5A)
         want = np.stack(expected)[ids, src].ravel()
         np.testing.assert_allclose(bf16_float(raw[:slots * n]), want, rtol=.004, atol=1e-5)
+        rows = slots // 8
+        weights = np.roll(np.arange(1, 9, dtype=np.float32), 3) / 64
+        mixed = buf(nbytes=rows * n * 2)
+        dispatch(device, [
+            ("ink_moe_combine_slots", [out, buf(np.tile(weights, rows)), mixed],
+             [n, rows, 8], ((rows * n + 1023) // 1024, 1)),
+        ])
+        values = bf16_float(raw[:slots * n]).reshape(rows, 8, n)
+        total = np.zeros((rows, n), np.float32)
+        for i in range(8):
+            total += values[:, i] * weights[i]
+        np.testing.assert_array_equal(device.read(mixed, np.uint16), to_bf16_bits(total).ravel())
         print(f"EXL3 mixed experts matched {slots} slots, expand={expand}")
 
 

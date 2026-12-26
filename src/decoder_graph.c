@@ -185,7 +185,8 @@ static qd_latent_shape latent_shape(const qd_decoder_graph *f) {
 
 static qd_expert_shape expert_shape(const qd_decoder_config *c) {
   return (qd_expert_shape){.hidden = c->hidden, .inter = c->expert_inter, .experts = c->experts,
-                           .top_k = c->top_k, .scale = c->expert_scale, .softmax = c->softmax};
+                           .top_k = c->top_k, .scale = c->expert_scale,
+                           .softmax = c->softmax, .exl3 = c->exl3};
 }
 
 // Channels of a layer's MLP, 0 for experts alone, and the most of any layer's.
