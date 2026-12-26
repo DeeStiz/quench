@@ -3,6 +3,7 @@
 #include "nemochonk_park.h"
 #include "park_copy.h"
 #include "park_shed.h"
+#include "stage_device.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,7 +25,7 @@ static unsigned char *queue(pc_batch *b, unsigned char *p, void *device, size_t 
   return p + n;
 }
 
-// Caches are position major (nemochonk_attn.h): the first rows are one span.
+// Caches are position major (nemochonk_attn.h).
 static size_t attn_row_bytes(const nk_forward *f) {
   return 2u * (size_t)f->d.attn.kv_heads * f->d.attn.head_dim;
 }
@@ -41,21 +42,34 @@ size_t nk_park_state_bytes(const nk_forward *f, uint32_t length) {
 // Only the attention rows below the prompt: the GDP state, logits and ID a
 // resume needs are the prompt snapshot (nemochonk_prefix.h), and rows past
 // the prompt were written by decode steps, which a resume never keeps.
-static void transfer(const nk_forward *f, nk_data_fn data, unsigned char *p, uint32_t rows,
-                     int restore) {
+static int transfer(const nk_forward *f, unsigned char *p, uint32_t rows, int restore) {
   size_t kv = (size_t)rows * attn_row_bytes(f);
+  const size_t bytes[] = {kv, kv, (size_t)rows * f->d.attn.index_dim, (size_t)rows * 4u};
   pc_batch b = {0};
   for (uint32_t i = 0; rows && i < f->blocks; ++i) {
     const nk_block *k = &f->block[i];
     if (k->mixer == NCR_MIX_GDP)
       continue;
-    p = queue(&b, p, data(k->attn_cache.k), kv, restore);
-    p = queue(&b, p, data(k->attn_cache.v), kv, restore);
-    p = queue(&b, p, data(k->attn_cache.ik), (size_t)rows * f->d.attn.index_dim, restore);
-    p = queue(&b, p, data(k->attn_cache.iks), (size_t)rows * 4u, restore);
+    // A growing cache has a separate CPU address for each step. Keep the
+    // same packed order across steps, including for old on-disk prefixes.
+    const nca_cache *c = &k->attn_cache;
+    const uint32_t handles[] = {c->k, c->v, c->ik, c->iks};
+    for (size_t j = 0; j < sizeof handles / sizeof *handles; ++j) {
+      for (size_t at = 0, n; at < bytes[j]; at += n) {
+        void *span = stage_span(handles[j], at, &n);
+        if (!span || !n) {
+          pc_free(&b);
+          return -1;
+        }
+        if (n > bytes[j] - at)
+          n = bytes[j] - at;
+        p = queue(&b, p, span, n, restore);
+      }
+    }
   }
   pc_run(&b);
   pc_free(&b);
+  return 0;
 }
 
 static void drop(nk_parked *e) {
@@ -76,14 +90,14 @@ static nk_parked take(nk_park_store *s, uint32_t i) {
 // Copies live to host memory and empties live: its IDs, prompt snapshot and
 // the attention rows below the prompt. A conversation that cannot be parked
 // stays live and is overwritten by the request.
-static void park_live(nk_park_store *s, nk_prefix *live, const nk_forward *f, nk_data_fn data) {
+static int park_live(nk_park_store *s, nk_prefix *live, const nk_forward *f) {
   if (!live->length || !live->ids || !live->prompt || !live->snapshot || !s->park_count)
-    return;
+    return 0;
   size_t rolling = nk_park_state_bytes(f, 0);
   size_t packed = nk_park_state_bytes(f, live->prompt) - rolling;
   size_t bytes = packed + rolling + (size_t)live->length * sizeof(uint32_t);
   if (bytes > s->park_bytes)
-    return;
+    return 0;
   while (s->count && (s->count >= NK_PARK_MAX || s->count >= s->park_count ||
                       s->bytes > s->park_bytes - bytes)) {
     nk_parked old = take(s, 0);
@@ -91,8 +105,11 @@ static void park_live(nk_park_store *s, nk_prefix *live, const nk_forward *f, nk
   }
   nk_parked e = {.packed = malloc(packed ? packed : 1), .bytes = bytes};
   if (!e.packed)
-    return;
-  transfer(f, data, e.packed, live->prompt, 0);
+    return 0;
+  if (transfer(f, e.packed, live->prompt, 0)) {
+    free(e.packed);
+    return -1;
+  }
   e.p = *live;
   *live = (nk_prefix){0};
   uint32_t *ids = realloc(e.p.ids, (size_t)e.p.length * sizeof *ids);
@@ -100,6 +117,7 @@ static void park_live(nk_park_store *s, nk_prefix *live, const nk_forward *f, nk
     e.p.ids = ids;
   s->list[s->count++] = e;
   s->bytes += bytes;
+  return 0;
 }
 
 void nk_park_init(nk_park_store *s, uint32_t park_count, uint64_t park_bytes) {
@@ -130,10 +148,13 @@ int nk_park_select(nk_park_store *s, nk_prefix *live, const nk_forward *f, nk_da
     nk_parked saved = {0};
     if (pick < NK_PARK_MAX)
       saved = take(s, pick);
-    park_live(s, live, f, data);
+    if (park_live(s, live, f) || (saved.packed && transfer(f, saved.packed, saved.p.prompt, 1))) {
+      nk_prefix_clear(live);
+      drop(&saved);
+      return -1;
+    }
     if (saved.packed) {
       nk_prefix_clear(live);
-      transfer(f, data, saved.packed, saved.p.prompt, 1);
       free(saved.packed);
       *live = saved.p;
       live->capacity = f->capacity;
@@ -234,7 +255,6 @@ void nk_park_disk_save(nk_park_store *s, const nk_forward *f, nk_data_fn data,
       len > f->capacity)
     return;
   size_t id_bytes = (size_t)len * sizeof(uint32_t);
-  size_t gdp_bytes = disk_gdp_bytes(f);
   size_t total = disk_payload_bytes(f, len);
   if (total > s->park_bytes)
     return;
@@ -242,11 +262,9 @@ void nk_park_disk_save(nk_park_store *s, const nk_forward *f, nk_data_fn data,
   if (!buf)
     return;
   memcpy(buf, ids, id_bytes);
-  transfer_gdp(f, data, buf + id_bytes, 0);
-  transfer(f, data, buf + id_bytes + gdp_bytes, len, 0);
   char err[160] = "";
-  if (qp_store_put(s->disk.store, s->disk_key, ids, len, buf, total, err,
-                   sizeof err) < 0)
+  if (!nk_park_turn_transfer(f, data, buf + id_bytes, len, 0) &&
+      qp_store_put(s->disk.store, s->disk_key, ids, len, buf, total, err, sizeof err) < 0)
     fprintf(stderr, "NemoChonk prefix write failed: %s\n", err);
   free(buf);
 }
@@ -260,7 +278,6 @@ uint32_t nk_park_disk_resume(nk_park_store *s, const nk_forward *f,
       !n || n > limit || n > f->capacity || (n % chunk))
     return 0;
   size_t id_bytes = (size_t)n * sizeof(uint32_t);
-  size_t gdp_bytes = disk_gdp_bytes(f);
   size_t total = disk_payload_bytes(f, n);
   if (total > s->park_bytes)
     return 0;
@@ -270,10 +287,8 @@ uint32_t nk_park_disk_resume(nk_park_store *s, const nk_forward *f,
   size_t got = 0;
   int ok = qp_store_get(s->disk.store, s->disk_key, ids, n, buf, total, &got) == 1 &&
            got == total && !memcmp(buf, ids, id_bytes);
-  if (ok) {
-    transfer_gdp(f, data, buf + id_bytes, 1);
-    transfer(f, data, buf + id_bytes + gdp_bytes, n, 1);
-  }
+  if (ok)
+    ok = !nk_park_turn_transfer(f, data, buf + id_bytes, n, 1);
   free(buf);
   return ok ? n : 0;
 }
@@ -283,9 +298,10 @@ size_t nk_park_turn_bytes(const nk_forward *f, uint32_t rows) {
   return nk_park_state_bytes(f, rows) - head;
 }
 
-void nk_park_turn_transfer(const nk_forward *f, nk_data_fn data,
-                           unsigned char *buf, uint32_t rows, int restore) {
-  size_t gdp_bytes = disk_gdp_bytes(f);
+int nk_park_turn_transfer(const nk_forward *f, nk_data_fn data,
+                          unsigned char *buf, uint32_t rows, int restore) {
+  if (transfer(f, buf + disk_gdp_bytes(f), rows, restore))
+    return -1;
   transfer_gdp(f, data, buf, restore);
-  transfer(f, data, buf + gdp_bytes, rows, restore);
+  return 0;
 }
