@@ -42,3 +42,11 @@ latent-experts-models:
 	$(DECODER_PYTHON) tests/latent_experts_gpu_test.py make $(LATENT_EXPERTS_DIR)
 latent-experts-gpu-test: build/qwen35_cli build/stream_cli build/stages.metallib
 	$(DECODER_PYTHON) tests/latent_experts_gpu_test.py run $(LATENT_EXPERTS_DIR) build/qwen35_cli build/stream_cli build/stages.metallib
+
+.PHONY: expert-route-gpu-test
+expert-route-gpu-test: build/stage_device.dylib build/stages.metallib
+	sh tests/qwen35_gpu_guard.sh $(DECODER_PYTHON) tests/expert_route_gpu_test.py
+
+.PHONY: qwen-experts-gpu-test
+qwen-experts-gpu-test: build/qwen35_cli build/stream_cli build/stages.metallib
+	sh tests/qwen35_gpu_guard.sh $(DECODER_PYTHON) tests/qwen_experts_gpu_test.py "$(MODEL)"

@@ -180,7 +180,7 @@ static qd_latent_shape latent_shape(const qd_decoder_graph *f) {
 
 static qd_expert_shape expert_shape(const qd_decoder_config *c) {
   return (qd_expert_shape){.hidden = c->hidden, .inter = c->expert_inter, .experts = c->experts,
-                           .top_k = c->top_k, .scale = c->expert_scale};
+                           .top_k = c->top_k, .scale = c->expert_scale, .softmax = c->softmax};
 }
 
 // Channels of a layer's MLP, 0 for experts alone, and the most of any layer's.
@@ -308,7 +308,7 @@ int qd_decoder_graph_build(qd_decoder_graph *f, uint32_t start, uint32_t rows,
     return finish(f, &g, count);
   }
   uint32_t x = take(f, m * H * 2u), n = take(f, m * H * 2u), r = take(f, m * H * 2u);
-  uint32_t sum = c->experts ? take(f, m * H * 2u) : 0;
+  uint32_t sum = c->shared_inter ? take(f, m * H * 2u) : 0;
   uint32_t q = 0, qr = 0, k = 0, kr = 0, v = 0, partial = 0, parts = 0;
   qd_latent_shape latent = latent_shape(f);
   qd_expert_shape experts = expert_shape(c);

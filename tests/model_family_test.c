@@ -83,6 +83,13 @@ int main(void) {
   assert(detect("{\"model_type\":\"nemotron_h\"}") == QD_ARCH_NEMOTRON_H);
   assert(detect("{\"model_type\":\"qwen3_5\",\"text_config\":{\"model_type\":\"qwen3_5_text\"}}") == QD_ARCH_QWEN35);
   assert(detect("{\"model_type\":\"qwen3_5_text\"}") == QD_ARCH_QWEN35);
+  assert(detect("{\"model_type\":\"qwen3_5\"}") == QD_ARCH_QWEN35);
+  assert(detect("{\"model_type\":\"wrapper\",\"text_config\":{\"model_type\":\"qwen3_5_text\"}}") ==
+         QD_ARCH_QWEN35);
+  assert(detect("{\"model_type\":\"qwen3_5_moe\",\"text_config\":{\"model_type\":\"qwen3_5_moe_text\"},"
+                "\"architectures\":[\"Qwen3_5MoeForConditionalGeneration\"]}") == QD_ARCH_QWEN35);
+  assert(detect("{\"model_type\":\"qwen3_5_moe_text\",\"architectures\":[\"Qwen3_5MoeForCausalLM\"]}") ==
+         QD_ARCH_QWEN35);
   assert(detect("{\"model_type\":\"gemma4_unified\",\"text_config\":{\"model_type\":\"gemma4_unified_text\"}}") == QD_ARCH_GEMMA4);
   assert(detect("{\"model_type\":\"gemma4\",\"text_config\":{\"model_type\":\"gemma4_text\"}}") == QD_ARCH_GEMMA4);
   assert(detect("{\"model_type\":\"gemma4_text\"}") == QD_ARCH_GEMMA4);
@@ -92,6 +99,10 @@ int main(void) {
   assert(detect("{\"model_type\":\"lfm3\"}") == QD_ARCH_UNKNOWN);
   // Draft models declare their target's model_type, so the class decides.
   assert(detect("{\"model_type\":\"qwen3\",\"architectures\":[\"Qwen3ForCausalLM\"]}") == QD_ARCH_QWEN3);
+  assert(detect("{\"model_type\":\"qwen3\",\"architectures\":[\"Other\",\"Qwen3ForCausalLM\"]}") ==
+         QD_ARCH_QWEN3);
+  assert(detect("{\"model_type\":\"qwen3_moe\",\"architectures\":[\"Qwen3MoeForCausalLM\"]}") ==
+         QD_ARCH_QWEN3);
   assert(detect("{\"model_type\":\"qwen3\",\"architectures\":[\"DFlash2DraftModel\"]}") == QD_ARCH_UNKNOWN);
   assert(detect("{\"model_type\":\"qwen3\",\"architectures\":[\"Qwen3DSparkModel\"]}") == QD_ARCH_UNKNOWN);
   assert(detect("{\"model_type\":\"qwen3\",\"architectures\":[]}") == QD_ARCH_UNKNOWN);
@@ -122,6 +133,18 @@ int main(void) {
       "{\"model_type\":\"gemma4_unified\"}",
       "{\"model_type\":\"gemma4_text\",\"text_config\":{\"model_type\":\"other\"}}",
       "{\"model_type\":\"qwen3\"}",
+      "{\"model_type\":\"qwen3_moe\"}",
+      "{\"model_type\":\"qwen3_moe\",\"architectures\":[\"Qwen3ForCausalLM\"]}",
+      "{\"model_type\":\"qwen3\",\"architectures\":[\"Qwen3MoeForCausalLM\"]}",
+      "{\"model_type\":\"qwen3_moe\",\"architectures\":[\"DFlash2DraftModel\",\"Qwen3MoeForCausalLM\"]}",
+      "{\"model_type\":\"qwen3_5_moe\",\"text_config\":{\"model_type\":\"qwen3_5_text\"},"
+      "\"architectures\":[\"Qwen3_5MoeForConditionalGeneration\"]}",
+      "{\"model_type\":\"qwen3_5\",\"text_config\":{\"model_type\":\"qwen3_5_moe_text\"}}",
+      "{\"model_type\":\"qwen3_5_text\",\"architectures\":[\"Qwen3_5MoeForCausalLM\"]}",
+      "{\"model_type\":\"qwen3_5_moe\",\"text_config\":{\"model_type\":\"qwen3_5_moe_text\"},"
+      "\"architectures\":[\"Qwen3_5ForConditionalGeneration\"]}",
+      "{\"model_type\":\"qwen3_5_moe_text\",\"architectures\":[\"DFlash2DraftModel\"]}",
+      "{\"model_type\":\"qwen3_5_moe_text\"}",
       "{\"model_type\":\"qwen3_asr\"}",
       "{\"model_type\":\"fish_omni\"}",
       "{\"text_config\":{\"ple_layer_ids\":[1,2]}}",
@@ -151,6 +174,8 @@ int main(void) {
   assert(chat_family("{\"model_type\":\"fish_omni\"}") == QD_ARCH_QWEN35);
   assert(chat_family("{\"model_type\":\"qwen3\"}") == QD_ARCH_UNKNOWN);
   assert(chat_family("{\"model_type\":\"qwen3\",\"architectures\":[\"Qwen3ForCausalLM\"]}") ==
+         QD_ARCH_QWEN3);
+  assert(chat_family("{\"model_type\":\"qwen3_moe\",\"architectures\":[\"Qwen3MoeForCausalLM\"]}") ==
          QD_ARCH_QWEN3);
   assert(chat_family("{\"model_type\":\"qwen3_asr\"}") == QD_ARCH_UNKNOWN);
 

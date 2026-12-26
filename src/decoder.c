@@ -140,14 +140,18 @@ static int bind_mlp(decoder *e, uint32_t layer, qd_decoder_layer *l, const char 
   char full[96];
   if (qd_decoder_has_experts(c, layer)) {
     qd_expert_layer *x = &l->experts;
-    snprintf(full, sizeof full, "%smlp.gate.e_score_correction_bias", s);
-    const qd_bound_tensor *bias = bound(e, full);
-    if (!bias || shared(e, &x->router, s, "mlp.gate", H) ||
+    if (!c->softmax) {
+      snprintf(full, sizeof full, "%smlp.gate.e_score_correction_bias", s);
+      const qd_bound_tensor *bias = bound(e, full);
+      if (!bias)
+        return -1;
+      x->bias = bias->handle;
+    }
+    if (shared(e, &x->router, s, "mlp.gate", H) ||
         shared(e, &x->gate, s, "mlp.switch_mlp.gate_proj", H) ||
         shared(e, &x->up, s, "mlp.switch_mlp.up_proj", H) ||
         shared(e, &x->down, s, "mlp.switch_mlp.down_proj", c->expert_inter))
       return -1;
-    x->bias = bias->handle;
     if (!(F = c->shared_inter))
       return 0;
     name = "mlp.shared_experts";

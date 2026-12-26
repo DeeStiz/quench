@@ -8,6 +8,7 @@
 
 #include "adapter.h"
 #include "block_draft.h"
+#include "expert_layer.h"
 #include "qwen35.h"
 #include "layer_ops.h"
 #include "step_ops.h"
@@ -25,7 +26,9 @@ enum {
 
 typedef struct {
   uint32_t in_norm, post_norm;
-  qd_matrix gate, up, down;
+  qd_matrix gate, up, down; // dense or shared expert
+  qd_matrix shared_gate;    // one sigmoid gate per token
+  qd_expert_layer experts;
   // GatedDeltaNet
   qd_matrix qkv, z, a, b, out;
   uint32_t a_log, dt_bias, conv_w, gnorm;

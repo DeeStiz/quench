@@ -8,6 +8,7 @@
           sizeof(params) / sizeof(uint32_t), gx, gy, gz, width)
 
 static const qd_signature k_signatures[] = {
+    {"expert_route_softmax", 3, BIT(1) | BIT(2), 0},
     {"expert_route", 4, BIT(2) | BIT(3), 0},
     {"expert_glu_q4", 10, BIT(9), 0},
     {"expert_glu_q5", 10, BIT(9), 0},
@@ -81,6 +82,11 @@ void qd_expert_combine(qd_graph *g, uint32_t packed, uint32_t pos, uint32_t weig
 
 static void route(qd_graph *g, const qd_expert_shape *e, const qd_expert_layer *l,
                   const qd_expert_work *w, uint32_t rows) {
+  if (e->softmax) {
+    EMIT(g, "expert_route_softmax", B(w->scores, w->ids, w->weights),
+         B(e->experts, e->top_k, qd_f32_bits(e->scale)), 1, rows, 1, 32);
+    return;
+  }
   EMIT(g, "expert_route", B(w->scores, l->bias, w->ids, w->weights),
        B(e->experts, e->top_k, qd_f32_bits(e->scale)), 1, rows, 1, QD_EXPERTS_MAX);
 }

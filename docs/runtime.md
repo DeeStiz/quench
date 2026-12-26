@@ -21,12 +21,12 @@ Every family has chat, tools, sampling, prefix reuse and parking.
 | [Qwen4](qwen4.md) | `qwen4_moe`, `qwen4_moe_text` | text, images | MTP, DFlash2 (3–8 rows), copied drafts | BF16, NVFP4 | [prompt cache on disk](server.md#keep-the-prompt-cache-across-restarts) |
 | [Inkling-2](runtime.md#running-a-model) | `inkling2_loop`, `inkling2_loop_text` | text | DSpark, copied drafts | BF16, NVFP4 | [prompt cache on disk](server.md#keep-the-prompt-cache-across-restarts) |
 | [Nemotron-H](runtime.md#running-a-model) | `nemotron_h` | text | copied drafts | BF16, NVFP4 | repetition penalty, [prompt cache on disk](server.md#keep-the-prompt-cache-across-restarts) |
-| [Qwen3.5](server-api.md#qwen35-text-chat) | `qwen3_5`, `qwen3_5_text` | text, images | DFlash2 (2–8 rows), copied drafts | BF16, NVFP4 | repetition penalty, `--loop-depth`, [prompt cache on disk](server.md#keep-the-prompt-cache-across-restarts) |
+| [Qwen3.5](server-api.md#qwen35-text-chat) | `qwen3_5`, `qwen3_5_text`, `qwen3_5_moe`, `qwen3_5_moe_text` | text, images | DFlash2 (2–8 rows), copied drafts | BF16, NVFP4 | repetition penalty, `--loop-depth`, [prompt cache on disk](server.md#keep-the-prompt-cache-across-restarts) |
 | [Gemma 4](google-models.md) | `gemma4_unified`, `gemma4`, `gemma4_text` | text, images, audio, video | copied drafts | BF16 | repetition penalty, [prompt cache on disk](server.md#keep-the-prompt-cache-across-restarts) |
 | [Mistral 5 NemoChonk](nemochonk.md) | `mistral_large5` | text | copied drafts | BF16 | [experts on the SSD](ssd-experts.md), [prompt cache on disk](server.md#keep-the-prompt-cache-across-restarts) |
 | [Muse Glimmer 1.5](muse-glimmer.md) | `muse_glimmer`, `muse_glimmer_text` | text | DFlash2 (2–16 rows), copied drafts | BF16 | repetition penalty, [8-bit prompts](int8-prefill.md), [prompt cache on disk](server.md#keep-the-prompt-cache-across-restarts) |
 | [LFM3](lfm3.md) | `lfm3_vl` | text, images | DFlash2 (2–16 rows), copied drafts | BF16 | repetition penalty |
-| [Qwen3](runtime.md#shared-decoder) | `qwen3` | text | copied drafts | BF16 | repetition penalty |
+| [Qwen3](runtime.md#shared-decoder) | `qwen3`, `qwen3_moe` | text | copied drafts | BF16 | repetition penalty |
 | [Llama 3](runtime.md#shared-decoder) | `llama` | text | copied drafts | BF16 | repetition penalty |
 | [GLM-4.7-Flash](runtime.md#shared-decoder) | `glm4_moe_lite` | text | copied drafts | BF16 | repetition penalty |
 
@@ -50,6 +50,24 @@ Checkpoints we have run, and what differs from the family above:
 
 *Not yet runnable:* [GGUF files](roadmap-models.md#gguf-weights) of families other than Qwen3, Qwen3.5, Qwen4 and Muse Glimmer. See [roadmap-models.md](roadmap-models.md) for specs including mixed-bit `oQ4e`/`oQ3e`, `gpt_oss` 20B, Laya and DeepSeek-V4.1.
 
+### Qwen experts
+
+Both adapters use the same Metal kernels to select experts, group prompt
+rows, multiply packed expert weights and combine outputs. They rank the
+router logits, break ties by lower expert ID and normalize the selected
+logits with softmax. Every layer must use experts. The initial checkpoints
+are MLX affine, 4 bits in groups of 64 with BF16 scales and biases.
+
+| Checkpoint | Adapter | Per token |
+| --- | --- | --- |
+| `mlx-community/Qwen3-30B-A3B-4bit` | [Shared decoder](#shared-decoder) | 8 of 128 experts |
+| `mlx-community/Qwen3.5-35B-A3B-4bit` | [Qwen3.5](server-api.md#qwen35-text-chat) | 8 of 256 plus one shared expert with a sigmoid gate |
+
+Use the text path with BF16 KV. The Qwen3.5 MoE adapter rejects DFlash2.
+The dense models' GGUF support does not cover these expert banks.
+`make expert-route-gpu-test` in an exclusive GPU window checks top-k
+selection and weights for both softmax and GLM's bias-corrected sigmoid.
+
 ### Shared decoder
 
 Plain language models run on one engine. It reads the model's sizes and settings from `config.json`, so a new family of this kind needs a row in the registry and no engine, graph, planner or chat template of its own. [The plan](roadmap-models.md#shared-decoder-for-standard-language-models) lists the families it is meant for.
@@ -57,6 +75,7 @@ Plain language models run on one engine. It reads the model's sizes and settings
 | Family | `model_type` and class | Checkpoints |
 | --- | --- | --- |
 | Qwen3 | `qwen3`, `Qwen3ForCausalLM` | [`mlx-community/Qwen3-0.6B-4bit`](https://huggingface.co/mlx-community/Qwen3-0.6B-4bit), [compared with FP32](experiments.md#december-22-2026-qwen3-on-the-shared-decoder). Other dense Qwen3 sizes use the same code but have not been run |
+| Qwen3 MoE | `qwen3_moe`, `Qwen3MoeForCausalLM` | [30B-A3B](#qwen-experts) |
 | Llama 3 | `llama`, `LlamaForCausalLM` | [`mlx-community/Llama-3.2-1B-Instruct-4bit`](https://huggingface.co/mlx-community/Llama-3.2-1B-Instruct-4bit), [compared with FP32](experiments.md#december-23-2026-llama-on-the-shared-decoder). Llama 3.1 8B uses the same code but has only been checked for prompts and memory |
 | GLM-4.7-Flash | `glm4_moe_lite`, `Glm4MoeLiteForCausalLM` | [`mlx-community/GLM-4.7-Flash-4bit`](https://huggingface.co/mlx-community/GLM-4.7-Flash-4bit), 16.9 GB, [compared with FP32](experiments.md#december-23-2026-glm-47-flash-on-the-shared-decoder). Other GLMs are refused; `quench check` [recognises GLM-5.4](roadmap-models.md#glm-54) |
 
@@ -64,7 +83,7 @@ A DFlash2 or DSpark draft model also declares `model_type: qwen3`. It has anothe
 
 - **Attention.** Shared key and value heads of 64 or 128 values each, with or without an RMS norm on each query and key head. The cache is BF16 and covers the whole context.
 - **Latent attention.** GLM-4.7-Flash caches one row of 576 values per position and layer, which all 20 heads share: 512 that keys and values are both made from, and 64 rotated ones. That is 1,152 bytes, so 65,536 positions take 3.5 GB over 47 layers. In a step, each head turns its query into the latent space instead of unpacking every cached row into keys, and its values come out of the averaged latent. Several SIMD groups split the cached rows, and four heads read each row together. A prompt chunk of 192 rows or more [unpacks keys and values](experiments.md#december-23-2026-faster-glm-prompts) for it, which halves the work per row. They take 192 MiB of scratch, or room for four heads if that is more (512 MiB at 131,072 positions). Where not every head fits, the chunk takes the heads in turns.
-- **Expert layers.** A sigmoid router picks up to 16 of at most 256 experts for each token, and a dense MLP that every token takes can sit beside them. A prompt chunk groups its tokens by expert first, so that each expert's matrices multiply whole tiles.
+- **Expert layers.** GLM uses a sigmoid router and [Qwen](#qwen-experts) uses softmax. Both pick up to 16 of at most 256 experts for each token, and a dense MLP that every token takes can sit beside them. A prompt chunk groups its tokens by expert first, so that each expert's matrices multiply whole tiles.
 - **Positions.** Rotary embeddings in their plain form, with Llama 3's scaling, or with YaRN. YaRN has only been tested on configs. The CPU works out a table of frequencies once.
 - **Weights.** BF16, or MLX affine with 4, 5, 6 or 8-bit codes in groups of 64. Each matrix may have its own width. Scales, biases and norms are BF16 or F16. Norms in F16 are converted to BF16 when the model opens, which loses nothing if the original model had them in BF16, as Llama's did.
 - **Decoding.** Where every matrix is BF16, or 4 or 8-bit with scales of one type, a step runs on [Qwen3.5's decode kernels](server-api.md#qwen35-decode-kernels), which do the norms and the residual inside the projections. They need aligned weights. In a file whose tensors start at offsets not divisible by 8, as both Llama files below do, the weights are copied into aligned memory when the model opens. Other files take one kernel per operation and are read where they are, at any byte offset. Copied drafts are checked in blocks of at most eight rows.

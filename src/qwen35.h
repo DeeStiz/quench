@@ -1,6 +1,6 @@
 // Qwen3.5 hybrid language model (Qwen3_5ForConditionalGeneration /
 // Qwen3_5ForCausalLM, model_type qwen3_5 / qwen3_5_text): GatedDeltaNet and
-// gated GQA attention blocks, dense SiLU-GLU MLP, BF16 or affine weights, with the
+// gated GQA attention blocks, dense or routed SiLU-GLU layers, with the
 // optional ACE-Music loop sidecar (loop/config.json, loop/weights.safetensors,
 // loop/initial_state.safetensors).
 //
@@ -40,6 +40,8 @@ typedef struct {
   uint32_t eos[Q35_MAX_EOS], eos_count;
   char kind[Q35_MAX_LAYERS]; // 'L' (linear_attention) or 'A' (full_attention)
   uint32_t n_linear, n_attn;
+  // With routed experts, inter is the shared expert's width.
+  uint32_t experts, top_k, moe_inter;
 } q35_config;
 
 static inline uint32_t q35_key_dim(const q35_config *c) {

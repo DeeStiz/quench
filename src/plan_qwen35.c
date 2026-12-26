@@ -73,6 +73,10 @@ static int draft_target(const qd_plan_source *s, const qd_plan_settings *o,
   loop_info loop;
   if (q35_config_load(s->directory, &c, error, size) || read_loop(s->directory, &loop, error, size))
     return -1;
+  if (c.experts) {
+    snprintf(error, size, "Qwen3.5 MoE takes no DFlash2 draft");
+    return -1;
+  }
   if (o->nvfp4 || loop.schedule.present) {
     snprintf(error, size, o->nvfp4 ? "Qwen3.5 drafts with --dflash require --kv-cache bf16"
                                    : "Qwen3.5 models with a loop take no DFlash2 draft");
@@ -202,6 +206,20 @@ static int scratch(const qd_plan_source *s, const qd_plan_settings *o, const blo
   q35_forward *f = &w->f;
   int st = q35_config_load(s->directory, &f->c, error, size) ||
            q35_loop_load(s->directory, loop_depth(), &f->loop, error, size);
+  if (!st && f->c.experts) {
+    if (f->loop.present || (copies(o) && !q35_forward_steps(f))) {
+      snprintf(error, size, "%s", f->loop.present ? "Qwen3.5 MoE takes no loop sidecar"
+                                                : "Qwen3.5 MoE copied drafts require decode kernels");
+      st = -1;
+    }
+    // Match the packed router, shared expert and expert bank of the real graph.
+    const qd_matrix packed = {.bits = 4, .group = 64};
+    for (uint32_t i = 0; i < f->c.layers; ++i) {
+      q35_layer *l = &f->layer[i];
+      l->gate = l->up = l->down = l->shared_gate = packed;
+      l->experts.router = l->experts.gate = l->experts.up = l->experts.down = packed;
+    }
+  }
   if (!st) {
     f->visit_count = q35_visits(&f->c, &f->loop, f->visits);
     if (f->visit_count > QD_MAX_VISITS) {
@@ -274,7 +292,8 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
            nkv = qd_plan_uint(t, "num_key_value_heads", 0),
            heads = qd_plan_uint(t, "num_attention_heads", 0),
            hidden = qd_plan_uint(t, "hidden_size", 0),
-           inter = qd_plan_uint(t, "intermediate_size", 0),
+           inter = qd_plan_uint(t, qd_plan_uint(t, "num_experts", 0)
+                                       ? "shared_expert_intermediate_size" : "intermediate_size", 0),
            hd = qd_plan_uint(t, "head_dim", heads ? hidden / heads : 0),
            vocab = qd_plan_uint(t, "vocab_size", 0);
   if (!full || !kernel || !kh || !kd || !vh || !vd || !nkv || !hd || !vocab || !hidden ||

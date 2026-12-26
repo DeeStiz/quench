@@ -289,10 +289,20 @@ static int bind_roles(q35_engine *e) {
     q35_layer *L = &e->f.layer[l];
 #define M(field, suffix) need_matrix(e, &L->field, "%slayers.%u." suffix, P, l)
 #define W(field, suffix) need(e, &L->field, "%slayers.%u." suffix, P, l)
-    err = W(in_norm, "input_layernorm.weight") ||
-          W(post_norm, "post_attention_layernorm.weight") ||
-          M(gate, "mlp.gate_proj.weight") || M(up, "mlp.up_proj.weight") ||
-          M(down, "mlp.down_proj.weight");
+    if (W(in_norm, "input_layernorm.weight") || W(post_norm, "post_attention_layernorm.weight"))
+      return -1;
+    if (c->experts)
+      err = M(experts.router, "mlp.gate.weight") ||
+            M(experts.gate, "mlp.switch_mlp.gate_proj.weight") ||
+            M(experts.up, "mlp.switch_mlp.up_proj.weight") ||
+            M(experts.down, "mlp.switch_mlp.down_proj.weight") ||
+            M(shared_gate, "mlp.shared_expert_gate.weight") ||
+            M(gate, "mlp.shared_expert.gate_proj.weight") ||
+            M(up, "mlp.shared_expert.up_proj.weight") ||
+            M(down, "mlp.shared_expert.down_proj.weight");
+    else
+      err = M(gate, "mlp.gate_proj.weight") || M(up, "mlp.up_proj.weight") ||
+            M(down, "mlp.down_proj.weight");
     if (err)
       break;
     if (c->kind[l] == 'L')
@@ -1349,14 +1359,6 @@ static int matrix_prefill(int ace) {
   return support.tuned != 0;
 }
 
-// Whether decode steps take their own kernels (src/step_ops.h).
-// QUENCH_QWEN35_DECODE=rows keeps the kernels of a one-row prefill chunk, the
-// reference tests/qwen35_decode_accuracy.py measures the others against.
-static int step_kernels(const q35_forward *f) {
-  const char *route = getenv("QUENCH_QWEN35_DECODE");
-  return !(route && !strcmp(route, "rows")) && q35_forward_steps(f);
-}
-
 // Compile the prompt kernels of the types that a GGUF model's matrices have.
 static int compile_packed(const q35_engine *e) {
   uint8_t seen[256] = {0};
@@ -1379,6 +1381,17 @@ static int compile_steps(q35_engine *e) {
     if (kind < 2 ? q35_forward_build(&e->f, 0, kind ? q35_verify_rows(&e->f) : 1,
                                      kind ? Q35_VERIFY : Q35_STEP, e->ops, Q35_MAX_OPS, &count)
                  : q35_forward_rollback(&e->f, 1, e->ops, Q35_MAX_OPS, &count))
+      return -1;
+    for (uint32_t i = 0; i < count; ++i)
+      names[i] = e->ops[i].kernel;
+    if (stage_compile_pipelines(names, count))
+      return -1;
+  }
+  // A step never visits the expert grouping and tiled prompt kernels.
+  if (e->f.c.experts) {
+    uint32_t count = 0;
+    uint32_t rows = qd_work_rows(e->options.chunk, 1, e->f.capacity);
+    if (q35_forward_build(&e->f, 0, rows, 1, e->ops, Q35_MAX_OPS, &count))
       return -1;
     for (uint32_t i = 0; i < count; ++i)
       names[i] = e->ops[i].kernel;
@@ -1467,6 +1480,8 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
               directory);
   if (!st && drafting && e->f.loop.present)
     st = fail(e->f.error, sizeof e->f.error, "Qwen3.5 models with a loop take no DFlash2 draft");
+  if (!st && drafting && e->f.c.experts)
+    st = fail(e->f.error, sizeof e->f.error, "Qwen3.5 MoE takes no DFlash2 draft");
   const block_draft_target target = q35_draft_target(&e->f.c);
   if (!st && drafting &&
       !(e->draft_ck = block_draft_open(options->dflash_dir, &target, &e->draft, e->f.error,
@@ -1489,7 +1504,9 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
               "NVFP4 KV needs head_dim 256 (this checkpoint has %u); use --kv-cache bf16",
               e->f.c.head_dim);
   e->f.matrix_prefill = matrix_prefill(ace);
-  e->f.step = step_kernels(&e->f);
+  e->f.step = q35_forward_steps(&e->f);
+  if (!st && e->f.c.experts && e->copier.gram && !e->f.step)
+    st = fail(e->f.error, sizeof e->f.error, "Qwen3.5 MoE copied drafts require decode kernels");
   if (!st) {
     e->f.norm_flags = e->m.offset_norms ? QD_NORM_OFFSET : 0;
     e->f.visit_count = q35_visits(&e->f.c, &e->f.loop, e->f.visits);
@@ -1513,7 +1530,7 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
     st = fail(e->f.error, sizeof e->f.error,
               "cannot identify files for Qwen3.5 disk prefix reuse");
   if (!st && (qd_ops_register() || qd_step_register() ||
-              (drafting && mg15_ops_register())))
+              (e->f.c.experts && qd_expert_register()) || (drafting && mg15_ops_register())))
     st = fail(e->f.error, sizeof e->f.error, "cannot register Qwen3.5 kernels");
   if (!st && session) {
     if (qd_stage_session_borrow(session))

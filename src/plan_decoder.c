@@ -79,7 +79,7 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
     g->capacity = cap;
     qd_plan_counter counter = {0};
     g->scratch = qd_plan_pool(&counter, 0);
-    if (c.latent)
+    if (c.latent || c.experts)
       pack_placeholders(g);
     st = qd_decoder_graph_prime(g, chunk, verify ? rows : 0, ops, QD_DECODER_MAX_OPS);
     if (st)

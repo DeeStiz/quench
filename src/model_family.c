@@ -50,8 +50,8 @@ static const qd_model_family k_families[] = {
         .arch = QD_ARCH_QWEN4,
         .name = "qwen4",
         .display_name = "Qwen4",
-        MATCHES({"qwen4_moe", NULL}, {NULL, "qwen4_moe_text"},
-                {"qwen4_moe_text", NULL}),
+        MATCHES({"qwen4_moe", NULL, NULL}, {NULL, "qwen4_moe_text", NULL},
+                {"qwen4_moe_text", NULL, NULL}),
         .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING |
                         QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_PARK_DISK | QD_CAP_NVFP4 |
                         QD_CAP_COPIES | QD_CAP_MTP | QD_CAP_DFLASH |
@@ -63,7 +63,7 @@ static const qd_model_family k_families[] = {
         .arch = QD_ARCH_INKLING2,
         .name = "inkling2_loop",
         .display_name = "Inkling-2",
-        MATCHES({"inkling2_loop", NULL}, {NULL, "inkling2_loop_text"}),
+        MATCHES({"inkling2_loop", NULL, NULL}, {NULL, "inkling2_loop_text", NULL}),
         .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING |
                         QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_PARK_DISK | QD_CAP_NVFP4 |
                         QD_CAP_COPIES | QD_CAP_DSPARK,
@@ -73,7 +73,7 @@ static const qd_model_family k_families[] = {
         .max_positions = 262144,
         .name = "nemotron_h",
         .display_name = "Nemotron-H",
-        MATCHES({"nemotron_h", NULL}),
+        MATCHES({"nemotron_h", NULL, NULL}),
         .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING | QD_CAP_REPETITION |
                         QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_PARK_DISK | QD_CAP_NVFP4 | QD_CAP_COPIES,
         .tokenizer_quirks = QD_TOK_NEMOTRON_H,
@@ -83,8 +83,10 @@ static const qd_model_family k_families[] = {
         .max_positions = 262144,
         .name = "qwen3_5",
         .display_name = "Qwen3.5",
-        MATCHES({"qwen3_5", NULL}, {"qwen3_5_text", NULL},
-                {NULL, "qwen3_5_text"}),
+        MATCHES({"qwen3_5", NULL, NULL}, {"qwen3_5_text", NULL, NULL},
+                {NULL, "qwen3_5_text", NULL},
+                {"qwen3_5_moe", "qwen3_5_moe_text", "Qwen3_5MoeForConditionalGeneration"},
+                {"qwen3_5_moe_text", QD_ABSENT, "Qwen3_5MoeForCausalLM"}),
         .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING | QD_CAP_REPETITION | QD_CAP_REUSE |
                         QD_CAP_PARK | QD_CAP_PARK_DISK | QD_CAP_IMAGE | QD_CAP_LOOP_DEPTH | QD_CAP_COPIES |
                         QD_CAP_NVFP4 | QD_CAP_DFLASH,
@@ -95,8 +97,8 @@ static const qd_model_family k_families[] = {
         .arch = QD_ARCH_GEMMA4,
         .name = "gemma4",
         .display_name = "Gemma 4",
-        MATCHES({"gemma4_unified", "gemma4_unified_text"},
-                {"gemma4", "gemma4_text"}, {"gemma4_text", QD_ABSENT}),
+        MATCHES({"gemma4_unified", "gemma4_unified_text", NULL},
+                {"gemma4", "gemma4_text", NULL}, {"gemma4_text", QD_ABSENT, NULL}),
         .capabilities = QD_CAP_CHAT | QD_CAP_SAMPLING | QD_CAP_REPETITION | QD_CAP_COPIES |
                         QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_PARK_DISK | QD_CAP_IMAGE |
                         QD_CAP_AUDIO | QD_CAP_VIDEO | QD_CAP_TOOLS,
@@ -111,7 +113,7 @@ static const qd_model_family k_families[] = {
         .arch = QD_ARCH_MISTRAL5,
         .name = "mistral_large5",
         .display_name = "Mistral 5 NemoChonk",
-        MATCHES({"mistral_large5", NULL}),
+        MATCHES({"mistral_large5", NULL, NULL}),
         .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING | QD_CAP_REUSE |
                         QD_CAP_PARK | QD_CAP_PARK_DISK | QD_CAP_COPIES | QD_CAP_SSD_EXPERTS,
         .tokenizer_quirks = QD_TOK_TEKKEN,
@@ -123,8 +125,8 @@ static const qd_model_family k_families[] = {
         .arch = QD_ARCH_MUSE_GLIMMER,
         .name = "muse_glimmer",
         .display_name = "Muse Glimmer 1.5",
-        MATCHES({"muse_glimmer", "muse_glimmer_text"},
-                {"muse_glimmer_text", QD_ABSENT}),
+        MATCHES({"muse_glimmer", "muse_glimmer_text", NULL},
+                {"muse_glimmer_text", QD_ABSENT, NULL}),
         .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING | QD_CAP_REPETITION |
                         QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_PARK_DISK | QD_CAP_COPIES | QD_CAP_DFLASH |
                         QD_CAP_INT8_PREFILL,
@@ -137,7 +139,7 @@ static const qd_model_family k_families[] = {
         .arch = QD_ARCH_LFM3,
         .name = "lfm3",
         .display_name = "LFM3",
-        MATCHES({"lfm3_vl", "lfm3"}),
+        MATCHES({"lfm3_vl", "lfm3", NULL}),
         .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING | QD_CAP_REPETITION |
                         QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_COPIES |
                         QD_CAP_DFLASH | QD_CAP_IMAGE,
@@ -148,7 +150,8 @@ static const qd_model_family k_families[] = {
         .arch = QD_ARCH_QWEN3,
         .name = "qwen3",
         .display_name = "Qwen3",
-        MATCHES({"qwen3", NULL}),
+        MATCHES({"qwen3", NULL, NULL},
+                {"qwen3_moe", QD_ABSENT, "Qwen3MoeForCausalLM"}),
         .architecture = "Qwen3ForCausalLM",
         .engine = QD_ENGINE_DECODER,
         .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING | QD_CAP_REPETITION |
@@ -158,7 +161,7 @@ static const qd_model_family k_families[] = {
         .arch = QD_ARCH_LLAMA,
         .name = "llama",
         .display_name = "Llama 3",
-        MATCHES({"llama", NULL}),
+        MATCHES({"llama", NULL, NULL}),
         .architecture = "LlamaForCausalLM",
         .engine = QD_ENGINE_DECODER,
         .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING | QD_CAP_REPETITION |
@@ -168,7 +171,7 @@ static const qd_model_family k_families[] = {
         .arch = QD_ARCH_GLM,
         .name = "glm",
         .display_name = "GLM-4.7-Flash",
-        MATCHES({"glm4_moe_lite", NULL}),
+        MATCHES({"glm4_moe_lite", NULL, NULL}),
         .architecture = "Glm4MoeLiteForCausalLM",
         .engine = QD_ENGINE_DECODER,
         .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING | QD_CAP_REPETITION |
@@ -247,17 +250,25 @@ const qd_model_family *qd_family_match_config(const json_t *config) {
   types_of(config, &mt, &tmt);
   if (!mt && !tmt)
     return NULL;
+  const char *architecture =
+      json_string_value(json_array_get(json_object_get(config, "architectures"), 0));
+  const qd_model_family *found = NULL;
   for (uint32_t i = 0; i < qd_family_count(); ++i) {
     const qd_model_family *f = &k_families[i];
     for (uint32_t j = 0; j < f->match_count; ++j) {
       const qd_family_match *m = &f->matches[j];
-      if (field_matches(m->model_type, mt) &&
-          field_matches(m->text_model_type, tmt) &&
-          (!f->architecture || names_class(config, f->architecture)))
-        return f;
+      int root = field_matches(m->model_type, mt), text = field_matches(m->text_model_type, tmt);
+      if (m->first_class) {
+        // A sparse alias belongs to its exact class. A crossed alias must
+        // never fall through to a dense model's wildcard match.
+        int named = field_matches(m->first_class, architecture);
+        if (root || named || (text && m->text_model_type != QD_ABSENT))
+          return root && text && named ? f : NULL;
+      } else if (!found && root && text && (!f->architecture || names_class(config, f->architecture)))
+        found = f;
     }
   }
-  return NULL;
+  return found;
 }
 
 const char *qd_consolidated_model_type(const json_t *params) {

@@ -26,7 +26,7 @@ readme = "Lightning and Cascade-3 30B-A3B; {input}; {drafting}; {kv}"
 [qwen3_5]
 guide = "docs/server-api.md#qwen35-text-chat"
 build = "mk/qwen35*.mk"
-readme = "Plain 0.8B and 4B, Qwen3.8 27B, [4 to 8-bit and GGUF](docs/server-api.md#qwen35-weight-formats), [Sandflow Dust 9B](docs/server-api.md#sandflow-dust-9b) and [Sabi-Noema 1.5 LoopRes](docs/sabi.md); {input}; {drafting}; {kv}"
+readme = "Plain 0.8B and 4B, [35B-A3B MoE](docs/runtime.md#qwen-experts) (text, no DFlash2), Qwen3.8 27B, [4 to 8-bit and GGUF](docs/server-api.md#qwen35-weight-formats), [Sandflow Dust 9B](docs/server-api.md#sandflow-dust-9b) and [Sabi-Noema 1.5 LoopRes](docs/sabi.md); {input}; {drafting}; {kv}"
 
 [gemma4]
 guide = "docs/google-models.md"
@@ -51,7 +51,7 @@ readme = "LFM3-VL 2B in BF16 or MLX 4-bit; {input}; {drafting}; {kv}"
 [qwen3]
 guide = "docs/runtime.md#shared-decoder"
 build = "mk/decoder.mk"
-readme = "Dense Qwen3 (tested on 0.6B) in BF16, MLX 4, 5, 6 or 8-bit or [GGUF](docs/experiments.md#december-25-2026-packed-gguf-weights-as-8-bit-codes); {input}; {drafting}; {kv}"
+readme = "[Qwen3 30B-A3B MoE](docs/runtime.md#qwen-experts) and dense Qwen3 (tested on 0.6B) in BF16, MLX 4, 5, 6 or 8-bit or [GGUF](docs/experiments.md#december-25-2026-packed-gguf-weights-as-8-bit-codes); {input}; {drafting}; {kv}"
 
 [llama]
 guide = "docs/runtime.md#shared-decoder"
