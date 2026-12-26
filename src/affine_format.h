@@ -67,6 +67,15 @@ const char *const *qd_affine_kernels(qd_affine f);
 // Register the kernels' signatures (idempotent).
 int qd_affine_register(void);
 
+// Graph builders and replay use the same eligibility and dispatch geometry.
+// EXACT preserves one-row arithmetic. Tiles may round differently. SWIGLU
+// takes two weight matrices. A refused request leaves op unchanged.
+typedef enum {
+  QD_PROJECT_DEFAULT, QD_PROJECT_EXACT, QD_PROJECT_TILE16, QD_PROJECT_TILE64, QD_PROJECT_SWIGLU
+} qd_affine_request;
+int qd_affine_select(qd_affine f, uint32_t k, uint32_t n, uint32_t m,
+                     qd_affine_request request, qd_op *op);
+
 // y[m, n] = x[m, k] W^T for BF16 x and y. Sets op's kernel, params, grid,
 // width and count. The buffers are x, .weight, .scales, .biases, y.
 //

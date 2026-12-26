@@ -26,6 +26,8 @@ int stage_open(const char *path);
 // The fallback kernels that the last stage_open chose, as in tile_policy.h.
 // 0 means native ones only.
 unsigned stage_routes(void);
+// With fallback routes active, fingerprint the open plan without reading a saved record.
+int stage_live_tile_identity(const char *path, char *key, size_t size);
 int stage_tile_identity(const char *path, char *key, size_t size);
 int stage_prepare_tiles(const char *path);
 int stage_tile_report(const char *path);

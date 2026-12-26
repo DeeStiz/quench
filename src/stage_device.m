@@ -452,11 +452,9 @@ static int tile_path(const char *path, const char *variant, char *out) {
 // The process cache above is for compiled pipelines. This separate cache
 // saves the result of the full fixture sweep, never a path or executable.
 // A fresh process still has to pass the short live checks before use.
-static NSString *tile_record(const char *path, const char *other, const char *mma) {
-  const char *home = getenv("HOME");
+static NSString *tile_key(const char *path, const char *other, const char *mma) {
   id<MTLDevice> device = MTLCreateSystemDefaultDevice();
-  const char *disabled = getenv("QUENCH_NO_PIPELINE_CACHE");
-  if (!home || home[0] != '/' || !device || (disabled && *disabled && strcmp(disabled, "0")))
+  if (!device)
     return nil;
   NSMutableData *key = [NSMutableData data];
   NSString *os = NSProcessInfo.processInfo.operatingSystemVersionString;
@@ -477,6 +475,17 @@ static NSString *tile_record(const char *path, const char *other, const char *mm
   NSMutableString *file = [NSMutableString stringWithString:@"tiles-"];
   for (size_t i = 0; i < sizeof bytes; ++i)
     [file appendFormat:@"%02x", bytes[i]];
+  return file;
+}
+
+static NSString *tile_record(const char *path, const char *other, const char *mma) {
+  const char *home = getenv("HOME");
+  const char *disabled = getenv("QUENCH_NO_PIPELINE_CACHE");
+  if (!home || home[0] != '/' || (disabled && *disabled && strcmp(disabled, "0")))
+    return nil;
+  NSString *file = tile_key(path, other, mma);
+  if (!file)
+    return nil;
   NSString *dir = [@(home) stringByAppendingPathComponent:@".quench/tuning"];
   if (![NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES
                                                attributes:nil error:nil])
@@ -510,6 +519,22 @@ int stage_tile_identity(const char *path, char *key, size_t size) {
 
 static unsigned routes;
 unsigned stage_routes(void) { return routes; }
+
+int stage_live_tile_identity(const char *path, char *key, size_t size) {
+  @autoreleasepool {
+    char other[PATH_MAX], mma[PATH_MAX];
+    if (!routes || tile_path(path, "portable", other))
+      return -1;
+    int have_mma = !tile_path(path, "mma", mma);
+    if (!have_mma && (routes >> QD_GROUPS))
+      return -1;
+    NSString *name = tile_key(path, other, have_mma ? mma : NULL);
+    if (!name)
+      return -1;
+    int n = snprintf(key, size, "%s-%u", name.UTF8String, routes);
+    return n > 0 && (size_t)n < size ? 0 : -1;
+  }
+}
 
 static int open_routes(const char *path, const char *other, const char *mma,
                        unsigned mask, int full) {

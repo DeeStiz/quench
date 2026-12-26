@@ -380,7 +380,34 @@ static void test_load(void) {
   rmdir(dir);
 }
 
+static void test_selection(void) {
+  qd_affine formats[] = {{4, QD_TYPE_BF16, 64}, {6, QD_TYPE_F16, 64},
+                         qd_affine_packed(QD_TYPE_GGML + 21)};
+  for (size_t i = 0; i < sizeof formats / sizeof *formats; ++i) {
+    qd_affine f = formats[i];
+    const char *const *names = qd_affine_kernels(f);
+    for (uint32_t m = 1; m <= 65; ++m) {
+      qd_op op = {0};
+      assert(!qd_affine_select(f, 1024, 512, m, QD_PROJECT_TILE64, &op));
+      assert(op.kernel == names[QD_AFFINE_STAGED] && op.groups[1] == (m + 63) / 64);
+      assert((qd_affine_select(f, 1024, 512, m, QD_PROJECT_EXACT, &op) == 0) == (m <= 8));
+      if (m <= 8)
+        assert(op.width == (m == 1 ? 128 : 64) && op.params[2] == f.bits);
+      int tiled = m <= 16 && f.bits < QD_TYPE_GGML;
+      assert((qd_affine_select(f, 1024, 512, m, QD_PROJECT_TILE16, &op) == 0) == tiled);
+      if (tiled)
+        assert(op.kernel == names[QD_AFFINE_TILE] && op.params[4] == m);
+    }
+    qd_op op = {0};
+    assert(qd_affine_select(f, 1024, 512, 4, (qd_affine_request)99, &op) < 0);
+    assert(qd_affine_project(f, 1024, 512, UINT32_MAX, &op) < 0);
+    assert(qd_affine_project(f, 512, 1024, 1u << 22, &op) < 0);
+    assert(!op.kernel);
+  }
+}
+
 int main(void) {
+  test_selection();
   test_parse();
   test_dispatch();
   test_rows();

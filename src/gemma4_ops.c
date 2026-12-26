@@ -102,8 +102,8 @@ void gemma4_project(qd_graph *g, uint32_t x, qd_matrix w, uint32_t y,
   qd_op op = {0};
   if (w.bits == 4u)
     original(g, x, w, y, k, n, m);
-  else if (m <= 8u ? qd_affine_rows(format(w), k, n, m, &op)
-                   : qd_affine_project(format(w), k, n, m, &op))
+  else if (qd_affine_select(format(w), k, n, m,
+                            m <= 8u ? QD_PROJECT_EXACT : QD_PROJECT_DEFAULT, &op))
     no_kernel(g, w.bits);
   else
     emit(g, &op, x, w, y);
