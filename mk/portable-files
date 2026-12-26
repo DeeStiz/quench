@@ -591,3 +591,12 @@ docs/data/tiles-m5.json
 docs/data/tiles-m5-033.json
 docs/hardware-matrix.md
 tests/tile_policy_test.c
+mk/competitive.mk
+tools/competitive_bench.py
+tools/competitive_report.py
+tools/llama_cpp_compare.py
+tools/mlx_lm_compare.py
+tools/adapter_bench.py
+tests/competitive_report_test.py
+tests/llama_cpp_compare_test.py
+tests/competitive_bench_test.py

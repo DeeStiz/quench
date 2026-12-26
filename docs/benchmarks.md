@@ -322,6 +322,63 @@ Compare complete replies and times at the intended context lengths before
 using a profile. The file records one position and changing width can
 change rounding.
 
+## Competitive regression checks
+
+[competitive_bench.py](../tools/competitive_bench.py) tests one checkpoint
+against a previous build and mlx-lm, or against that build and llama.cpp
+for a folder with one GGUF. Use trusted local builds from the same Mac.
+Build both with `make all build/stages.metallib build/chat_cli`. Run the
+following in the candidate checkout. Set `BASE` to the earlier build
+directory and `MODEL` to the checkpoint folder. The Python environment
+needs MLX and mlx-lm for the MLX case.
+
+```sh
+tool=tools/competitive_bench.py
+pin=$(python3.15 "$tool" prepare build/dense.json "$MODEL" --baseline "$BASE" \
+  --prompt 2048 --tokens 128 --rounds 4 --max-slowdown 0.05)
+```
+
+For a GGUF, add `--llama-server /path/to/llama-server` to prepare.
+The CPU step renders the exact prompt length with the candidate chat
+template and the code rename task. It records file hashes, host, package
+versions, weight file metadata and available Hugging Face revisions and
+ETags. Local weights without revision metadata get a one-time content
+hash. Keep the printed plan digest. Regenerate the plan after changes.
+
+Pause consumers and drain the server before the exclusive window.
+Run once per plan, with fresh output paths. Replay needs no GPU or model.
+
+```sh
+quench-build benchmark --consumers-paused -- \
+  python3.15 "$tool" run build/dense.json build/dense.jsonl --sha256 "$pin"
+python3.15 "$tool" report build/dense.jsonl
+```
+
+The driver checks isolation, rotates the order of three fresh processes
+and checks inputs again at the end. Native runs use greedy BF16 KV and
+prefill, 2,048-row chunks, no tuning and no drafts. The first request
+checks cold output. The second starts from an empty context for timing.
+mlx-lm warms with one prompt, then clears its allocator cache. llama.cpp
+runs one slot with BF16 KV and no prompt reuse. Its prompt timer has
+different boundaries from a first ID. Only compare decode across that
+pair. Decode spans the last N−1 IDs. Process wall time includes startup.
+
+A pass requires every native ID to match the baseline, even in cold and
+excluded trials. The report gives the shortest common output prefix per
+engine and withholds competitor ratios on any disagreement. Use
+`--require-match` to fail on competitor differences too. Raw JSONL
+contains local paths and full token sequences. Keep it private.
+
+Exclude the entire round on heat, elevated pressure or swap-outs.
+For each remaining round divide the candidate's warm first-ID, decode
+and total times by the corresponding baseline times. A median ratio above
+1.05 on any metric fails by default. Exit 0 means passed, 1 means a
+failure and 2 means insufficient evidence when fewer than three rounds
+qualify. A required ID mismatch still fails with too few rounds.
+`make competitive-bench-test` exercises the driver and verdict without a
+model. This check measures greedy generation only. Qualify server latency,
+sampling and drafts separately.
+
 ## How to claim a result
 
 1. Pin the checkpoint, tokenizer and chat/reasoning/tool serialization, engine revision, OS, hardware, model settings, activation precision (16-bit vs. opt-in `QxA8`), prefill chunk size, `reasoning_effort`, sampling parameters, and prompt token IDs. Record KV and indexer cache precision, speculative mode (off, MTP with `index_share_for_mtp_iteration`, or DFlash2 with pinned draft checkpoint), QoS/residency-refresh settings, context, prompt-cache state, output budget, and active request count.

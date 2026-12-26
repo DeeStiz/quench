@@ -47,7 +47,8 @@ def mlx_child(model):
         out.append(int(token))
         times.append(time.perf_counter())
     print(json.dumps({"generated_ids": out, "first_id_s": times[1] - times[0],
-                      "decode_wall_s": times[-1] - times[1]}))
+                      "decode_wall_s": times[-1] - times[1],
+                      "mlx_peak_bytes": mx.get_peak_memory()}))
 
 
 def prompt(model, chat_cli, tokens, source):
