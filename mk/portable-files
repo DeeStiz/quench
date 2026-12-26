@@ -522,6 +522,8 @@ tests/logit_score_test.py
 tools/bench_prefill.py
 tools/block_path.py
 tests/block_path_test.py
+src/draft_router.h
+tests/draft_router_test.c
 tools/memory_probe.py
 tests/bench_prefill_test.py
 src/int8_prefill.c

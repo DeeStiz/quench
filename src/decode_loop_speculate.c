@@ -27,6 +27,25 @@ int qd_dl_finish_slot(qd_decoder *d, uint32_t slot) {
   return 0;
 }
 
+static int stage_draft_inputs(qd_decoder *d, uint32_t predicts,
+                              uint32_t pending, const uint16_t *hidden) {
+  if (predicts) {
+    uint32_t *ids = stage_data(d->draft_ids);
+    uint16_t *x = stage_data(d->draft_hidden);
+    if (!ids || !x)
+      return qd_dl_fail(d, "unmapped draft input buffer");
+    ids[0] = pending;
+    memcpy(x, hidden, STREAMS * 2);
+    for (uint32_t i = 0; i < predicts; ++i) {
+      int32_t *position = stage_data(d->draft_positions[i]);
+      if (!position)
+        return qd_dl_fail(d, "unmapped draft input buffer");
+      position[0] = (int32_t)(d->head_offset + i);
+    }
+  }
+  return 0;
+}
+
 // Submit the owed rollback and fold with `predicts` chained drafts after
 // pending (hidden row `hidden`), and read the drafts. With async, commit the
 // head work in slot 0 and return with *pending_head set; head_end waits for
@@ -80,20 +99,8 @@ static int head_begin(qd_decoder *d, owed *o, uint32_t predicts,
     d->broken = 1;
     return qd_dl_fail(d, qd_error(d->model));
   }
-  if (predicts) {
-    uint32_t *ids = stage_data(d->draft_ids);
-    uint16_t *x = stage_data(d->draft_hidden);
-    if (!ids || !x)
-      return qd_dl_fail(d, "unmapped draft input buffer");
-    ids[0] = pending;
-    memcpy(x, hidden, STREAMS * 2);
-    for (uint32_t i = 0; i < predicts; ++i) {
-      int32_t *position = stage_data(d->draft_positions[i]);
-      if (!position)
-        return qd_dl_fail(d, "unmapped draft input buffer");
-      position[0] = (int32_t)(d->head_offset + i);
-    }
-  }
+  if (stage_draft_inputs(d, predicts, pending, hidden))
+    return -1;
   double t1 = qd_dl_now();
   d->phases[0] += t1 - t0;
   int skip_first_barrier = b->restore_count && !b->flush_delta;
@@ -768,7 +775,8 @@ void qd_decoder_carry(qd_decoder *d, const uint16_t *hidden) {
 }
 
 static int dflash_begin(qd_decoder *d, qd_dflash_block *b, uint32_t anchor,
-                        int do_draft, int async, int *pending) {
+                        int do_draft, int async, int *pending,
+                        [[maybe_unused]] const qd_block *mtp) {
   *pending = 0;
   if (d->broken)
     return qd_dl_fail(d, "an earlier decode step failed");
@@ -785,6 +793,10 @@ static int dflash_begin(qd_decoder *d, qd_dflash_block *b, uint32_t anchor,
     d->broken = 1;
     return qd_dl_fail(d, qd_error(d->model));
   }
+#ifdef QD_DRAFT_ROUTER
+  if (mtp && append_mtp(d, mtp, starts, &segments, &count))
+    return -1;
+#endif
   if (do_draft) {
     uint32_t *ids = stage_data(d->dflash_ids);
     if (!ids)
@@ -1007,6 +1019,13 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
     return qd_dl_fail(d, "invalid greedy block probe");
   int dense = probe.mode != 't' && probe.mode != 'r';
 #endif
+#ifdef QD_DRAFT_ROUTER
+  draft_router router;
+  if (!d->dflash || !d->mtp || !d->batch || d->depth != 2 || resume_n ||
+      d->preempt_check || d->constraint || d->sampling ||
+      router_init(&router, getenv("QUENCH_ROUTER_POLICY")))
+    return qd_dl_fail(d, "router requires a fresh greedy request and a valid policy");
+#endif
   while (!stopped && n < max_tokens) {
 #ifdef QD_BLOCK_PROBE
     double probe_start = qd_dl_now();
@@ -1019,7 +1038,12 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
       remaining = qd_verify_span(d->position, remaining);
     uint32_t head_start = d->head_offset;
     uint32_t guesses[MAX_COPY], count;
+#ifdef QD_DRAFT_ROUTER
+    // qd_decoder_mtp sets depth to two. DFlash2 still proposes seven.
+    count = remaining - 1 < QD_DFLASH_SLOTS ? remaining - 1 : QD_DFLASH_SLOTS;
+#else
     count = remaining - 1 < d->depth ? remaining - 1 : d->depth;
+#endif
     // Keep one sampling schedule across fast and masked plans. The masked
     // two-row plan overwrites its first logits, so skip a lone proposal.
     const int reads_logits = d->batch && (d->sampling || d->constraint);
@@ -1063,7 +1087,7 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
         d->pending_delta = 0;
       }
       int owed_pending = 0;
-      if (dflash_begin(d, &dfb, 0, 0, 0, &owed_pending) ||
+      if (dflash_begin(d, &dfb, 0, 0, 0, &owed_pending, NULL) ||
           dflash_end(d, &dfb, 0, 0, owed_pending, NULL, NULL, NULL))
         return -1;
       int kept = bulk_block(d, bulk_inputs, bulk, n, picked);
@@ -1073,6 +1097,10 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
       dfb.commit_position = start;
       dfb.commit_rows = rows;
       ++blocks, ++calls, ++c->blocks;
+#ifdef QD_DRAFT_ROUTER
+      router_observe(&router, 'b', bulk - 1, rows - 1);
+      o.block.fold_rows = 0; // The MTP head is retired for this request.
+#endif
       proposed += bulk - 1, c->proposed += bulk - 1;
       accepted += rows - 1, c->accepted += rows - 1;
       if (rows < bulk)
@@ -1109,6 +1137,24 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
     double t_db0 = block_start_s, t_db1 = block_start_s;
     double t_ve0 = 0, t_ve1 = 0, t_dw = 0, t_re = 0, t_vh = 0, t_vw = 0;
     int df_draft = d->dflash && !copied && count > 0;
+#ifdef QD_DRAFT_ROUTER
+    int use_mtp = router_mtp(&router, remaining, copied != 0);
+    if (!router.retired && d->head_offset + 1 != d->position)
+      return qd_dl_fail(d, "router draft history out of sync");
+    if (use_mtp) {
+      // The router always starts with DFlash2. A pending DFlash2 commit
+      // owns the submission even on passes proposed by the MTP head.
+      if (!dfb.commit_rows)
+        return qd_dl_fail(d, "missing DFlash2 commit before MTP");
+      df_draft = 0;
+      count = d->depth;
+      o.block.predicts = count;
+      o.block.predict_offset = d->head_offset;
+      o.block.vocab_limit = d->vocab_limit;
+      if (stage_draft_inputs(d, count, pending, hidden))
+        return -1;
+    }
+#endif
     uint32_t pre_rows = count + 1;
     if (df_draft && count >= 2 && last_df_rows < pre_rows)
       pre_rows = last_df_rows;
@@ -1122,7 +1168,7 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
       d->dflash_shortlist = qd_model_has_fast_decode(d->model) && !qd_model_has_exl3(d->model) &&
           (c->gram ? qd_dflash_use_shortlist(c->ids, c->count)
                    : qd_dflash_use_shortlist(tokens, n));
-      if (dflash_begin(d, &dfb, pending, df_draft, overlap, &head_pending))
+      if (dflash_begin(d, &dfb, pending, df_draft, overlap, &head_pending, &o.block))
         return -1;
       if (profile) {
         t_db1 = qd_dl_now();
@@ -1171,6 +1217,15 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
         qd_dl_ple_finish(d);
         return -1;
       }
+#ifdef QD_DRAFT_ROUTER
+      // dflash_end has already waited for the combined submission.
+      if (head_end(d, &o, use_mtp ? count : 0, 0, guesses)) {
+        if (encoded)
+          stage_discard_slot(1);
+        qd_dl_ple_finish(d);
+        return -1;
+      }
+#endif
       if (profile && head_pending)
         t_dw += d->last_wait_s;
       if (df_draft && count >= 2) {
@@ -1312,6 +1367,25 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
       }
       dfb.commit_position = block_start;
       dfb.commit_rows = keep + 1;
+#ifdef QD_DRAFT_ROUTER
+      router_observe(&router, copied ? 'c' : use_mtp ? 'm' : 'd', count, keep);
+      if (!router.retired && n + rows < max_tokens) {
+        // The first MTP prediction already appended (hidden, pending).
+        // Replace every speculative suffix with actual target residuals.
+        if (use_mtp) {
+          d->head_offset = head_start + 1;
+          if (keep && owe_fold(d, &o, keep, verified_hidden[0], guesses))
+            return -1;
+        } else {
+          uint32_t ids[MAX_COPY + 1] = {pending};
+          memcpy(ids + 1, guesses, keep * sizeof *guesses);
+          memcpy(d->copy_fold[0], hidden, STREAMS * 2);
+          memcpy(d->copy_fold[1], verified_hidden[0], (size_t)keep * STREAMS * 2);
+          if (owe_fold(d, &o, rows, d->copy_fold[0], ids))
+            return -1;
+        }
+      }
+#endif
     } else if (copied) {
       // The head drafted nothing, so fold the pending pair and the kept rows.
       ++c->blocks;
@@ -1373,6 +1447,10 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
       break;
     }
   }
+#ifdef QD_DRAFT_ROUTER
+  fprintf(stderr, "router d=%u m=%u c=%u switches=%u accepted=%u proposed=%u\n",
+          router.d, router.m, router.c, router.switches, router.accepted, router.proposed);
+#endif
   d->generated = n;
   d->saved_last_df_rows = last_df_rows;
   // Leave the trunk and head/DFlash2 caches synced through all fed rows.
@@ -1384,7 +1462,7 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
     }
     int sub = 0;
     double tf0 = profile ? qd_dl_now() : 0, tfg0 = d->gpu_seconds;
-    if (dflash_begin(d, &dfb, 0, 0, 0, &sub) ||
+    if (dflash_begin(d, &dfb, 0, 0, 0, &sub, NULL) ||
         dflash_end(d, &dfb, 0, 0, sub, NULL, NULL, NULL))
       return -1;
     if (profile) {

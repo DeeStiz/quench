@@ -275,6 +275,15 @@ static int setup(qd_engine *e, const char *directory, const char *metallib) {
   qwen4_config *c = &e->config;
   if (qwen4_config_read(directory, c, error, size))
     return -1;
+#ifdef QD_DRAFT_ROUTER
+  // The fixed-token experiment uses ordinary DFlash2 verifier settings.
+  // Also bind the MTP weights and allocate and prime their KV history.
+  if (!use_dflash || !o->batch_verify || o->kv_cache_q4 || o->park_count ||
+      (o->dflash_max_rows && o->dflash_max_rows != QD_DFLASH_BLOCK))
+    return fail(error, size, "router needs eight-row DFlash2 and BF16 KV");
+  e->options.depth = 2;
+  e->options.vocab_limit = 32768;
+#endif
   const uint8_t *kinds = c->kinds;
   if (stage_open(metallib))
     return fail(error, size, "%s", stage_open_error());
