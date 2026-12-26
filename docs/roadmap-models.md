@@ -19,7 +19,7 @@ Verified on real files (header byte sums match `file_bytes` exactly):
 What is left:
 
 1. The scores at the places where Quench and llama.cpp part on the published [Qwen4](experiments.md#december-25-2026-the-published-qwen4-q3_k-file) and [Muse Glimmer](experiments.md#december-25-2026-the-published-iq3_s-files-of-qwen38-27b-and-muse-glimmer) files.
-2. Faster IQ types, and the 2-bit files ([Next](current-status.md#memory-and-hardware)).
+2. Faster drafts on the IQ types, and the 2-bit files ([Next](current-status.md#memory-and-hardware)).
 3. Tables for more families.
 
 ### Mixed-bit MLX affine (`oQ4e` / `oQ3e`)
