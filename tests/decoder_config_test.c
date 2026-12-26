@@ -29,6 +29,13 @@ static int load(const char *text, qd_decoder_config *c) {
   "\"num_attention_heads\":16,\"num_key_value_heads\":8,\"head_dim\":128,"                         \
   "\"max_position_embeddings\":40960,\"rms_norm_eps\":1e-6,\"hidden_act\":\"silu\","               \
   "\"sliding_window\":null,\"use_sliding_window\":false,\"tie_word_embeddings\":true"
+#define QWEN3_MOE                                                                                  \
+  "\"model_type\":\"qwen3_moe\",\"architectures\":[\"Qwen3MoeForCausalLM\"],\"hidden_size\":2048," \
+  "\"intermediate_size\":6144,\"vocab_size\":151936,\"num_hidden_layers\":48,"                     \
+  "\"num_attention_heads\":32,\"num_key_value_heads\":4,\"head_dim\":128,"                         \
+  "\"max_position_embeddings\":40960,\"rms_norm_eps\":1e-6,\"rope_theta\":1000000,"               \
+  "\"decoder_sparse_step\":1,\"mlp_only_layers\":[],\"norm_topk_prob\":true,"                      \
+  "\"num_experts\":128,\"num_experts_per_tok\":8,\"moe_intermediate_size\":768"
 #define LLAMA                                                                                      \
   "\"model_type\":\"llama\",\"architectures\":[\"LlamaForCausalLM\"],\"intermediate_size\":8192,"  \
   "\"vocab_size\":128256,\"num_attention_heads\":32,\"num_key_value_heads\":8,"                    \
@@ -81,6 +88,8 @@ typedef struct {
   const char *head_scales;         // NULL: as scales
   const char *without, *extra;     // a tensor to leave out or to add
   bool qk_norm, tied, misaligned;
+  bool moe; // Qwen3-MoE
+  uint32_t router_bits, router_rows;
   bool no_steps; // not for the decode kernels
   bool loose;    // GLM: q_b_proj in BF16, the rest packed
   uint32_t words; // EXL3 words per tile, 0 for other formats
@@ -205,13 +214,21 @@ static void check_file(const tensors t, const char *why) {
   matrix(&h, &t, L "self_attn.k_proj", KV * D, H, t.bits);
   matrix(&h, &t, L "self_attn.v_proj", KV * D, H, t.bits);
   matrix(&h, &t, L "self_attn.o_proj", H, HEADS * D, t.bits);
-  if (t.qk_norm) {
+  if (t.qk_norm || t.moe) {
     add(&h, &t, L "self_attn.q_norm", "weight", norm, D, 0);
     add(&h, &t, L "self_attn.k_norm", "weight", norm, D, 0);
   }
-  matrix(&h, &t, L "mlp.gate_proj", F, H, t.bits);
-  matrix(&h, &t, L "mlp.up_proj", F, H, t.bits);
-  matrix(&h, &t, L "mlp.down_proj", H, F, t.bits);
+  if (t.moe) {
+    enum { E = 64, EF = 64 };
+    matrix(&h, &t, L "mlp.gate", t.router_rows ? t.router_rows : E, H, t.router_bits);
+    bank(&h, &t, L "mlp.switch_mlp.gate_proj", E, EF, H, t.bits);
+    bank(&h, &t, L "mlp.switch_mlp.up_proj", E, EF, H, t.head_bits ? t.head_bits : t.bits);
+    bank(&h, &t, L "mlp.switch_mlp.down_proj", E, H, EF, t.bits);
+  } else {
+    matrix(&h, &t, L "mlp.gate_proj", F, H, t.bits);
+    matrix(&h, &t, L "mlp.up_proj", F, H, t.bits);
+    matrix(&h, &t, L "mlp.down_proj", H, F, t.bits);
+  }
 #undef L
   if (t.extra)
     add(&h, &t, t.extra, "weight", "BF16", 8, 0);
@@ -221,9 +238,12 @@ static void check_file(const tensors t, const char *why) {
            "\"num_attention_heads\":%d,\"num_key_value_heads\":%d,\"head_dim\":%d,"
            "\"max_position_embeddings\":4096,\"rms_norm_eps\":1e-6,\"rope_theta\":10000,"
            "\"tie_word_embeddings\":%s%s}",
-           t.qk_norm ? "qwen3" : "llama", t.qk_norm ? "Qwen3ForCausalLM" : "LlamaForCausalLM",
+           t.moe ? "qwen3_moe" : t.qk_norm ? "qwen3" : "llama",
+           t.moe ? "Qwen3MoeForCausalLM" : t.qk_norm ? "Qwen3ForCausalLM" : "LlamaForCausalLM",
            H, F, V, HEADS, KV, D, t.tied ? "true" : "false",
-           t.words ? ",\"quantization_config\":{\"quant_method\":\"exl3\"}" : "");
+           t.moe ? ",\"num_experts\":64,\"num_experts_per_tok\":8,\"moe_intermediate_size\":64,"
+                   "\"norm_topk_prob\":true"
+                 : t.words ? ",\"quantization_config\":{\"quant_method\":\"exl3\"}" : "");
   check_tensors(&h, &t, config, why);
 }
 
@@ -280,6 +300,21 @@ int main(void) {
   assert(c.qk_norm && c.tied && c.eps == 1e-6f && c.eos_count == 1 && c.eos[0] == 151645);
   check_rope(&c, (float[]){1.0f, 0.03162278f, 0.001f, 3.162278e-05f, 1.240938e-06f});
 
+  // Qwen3-30B-A3B uses grouped attention and only routed experts.
+  assert(!load("{" QWEN3_MOE "}", &c));
+  assert(c.qk_norm && !c.latent && c.softmax && !c.shared_inter && !c.dense_layers);
+  assert(c.experts == 128 && c.top_k == 8 && c.expert_inter == 768 && c.expert_scale == 1.0f);
+  assert(qd_decoder_has_experts(&c, 0) && qd_decoder_has_experts(&c, 47));
+  refuse("{" QWEN3_MOE ",\"architectures\":[\"Qwen3ForCausalLM\"]}", "not a qwen3_moe");
+  refuse("{" QWEN3_MOE ",\"decoder_sparse_step\":2}", "decoder_sparse_step");
+  refuse("{" QWEN3_MOE ",\"mlp_only_layers\":[0]}", "mlp_only_layers");
+  refuse("{" QWEN3_MOE ",\"norm_topk_prob\":false}", "norm_topk_prob");
+  refuse("{" QWEN3_MOE ",\"scoring_func\":\"sigmoid\"}", "scoring_func");
+  refuse("{" QWEN3_MOE ",\"routed_scaling_factor\":1.8}", "routed_scaling_factor");
+  refuse("{" QWEN3_MOE ",\"num_experts_per_tok\":17}", "17 of 128 experts");
+  refuse("{" QWEN3_MOE ",\"num_experts\":512}", "8 of 512 experts");
+  refuse("{" QWEN3_MOE ",\"moe_intermediate_size\":65}", "128 experts x 65");
+
   // Newer files keep the same settings in rope_parameters.
   assert(!load("{" QWEN3 ",\"rope_parameters\":{\"rope_type\":\"default\"," THETA "}}", &c));
   assert(c.rope.type == QD_ROPE_DEFAULT && c.rope.theta == 1e6f && !c.eos_count);
@@ -304,7 +339,7 @@ int main(void) {
 
   // GLM-4.7-Flash: 192 plain and 64 rotated channels of a query.
   assert(!load("{" GLM_FLASH ",\"eos_token_id\":[154820,154827,154829]}", &c));
-  assert(c.latent && c.kv_heads == 1 && c.head_dim == 256 && c.q_rank == 768 && !c.tied);
+  assert(c.latent && !c.softmax && c.kv_heads == 1 && c.head_dim == 256 && c.q_rank == 768 && !c.tied);
   assert(c.experts == 64 && c.top_k == 4 && c.expert_inter == 1536 && c.shared_inter == 1536);
   assert(c.dense_layers == 1 && c.expert_scale == 1.8f && c.eps == 1e-5f && c.eos_count == 3);
   assert(!qd_decoder_has_experts(&c, 0) && qd_decoder_has_experts(&c, 1));
@@ -353,6 +388,20 @@ int main(void) {
   check_file((tensors){.qk_norm = true, .without = "model.layers.0.self_attn.k_norm.weight"},
              "missing tensor model.layers.0.self_attn.k_norm.weight");
   check_file((tensors){.bits = 4, .without = "lm_head.biases"}, "missing tensor lm_head.biases");
+  check_file((tensors){.moe = true, .bits = 4, .router_bits = 4}, NULL);
+  check_file((tensors){.moe = true, .bits = 4, .router_bits = 8, .misaligned = true}, NULL);
+  check_file((tensors){.moe = true, .bits = 4}, NULL); // BF16 router
+  check_file((tensors){.moe = true, .bits = 4, .router_bits = 4, .router_rows = 128},
+             "mlp.gate.weight: expected [64, 512]");
+  check_file((tensors){.moe = true, .bits = 4, .router_bits = 4,
+                       .without = "model.layers.0.mlp.gate.scales"}, "mlp.gate.scales");
+  check_file((tensors){.moe = true, .bits = 4, .without = "model.layers.0.mlp.switch_mlp.down_proj.weight"},
+             "mlp.switch_mlp.down_proj.weight");
+  check_file((tensors){.moe = true, .bits = 4, .head_bits = 8}, "matching gate and up formats");
+  check_file((tensors){.moe = true, .bits = 4, .scales = "F16"}, "BF16 scales and biases");
+  check_file((tensors){.moe = true, .bits = 4, .extra = "model.layers.0.mlp.shared_experts.up_proj"},
+             "tensors, but this decoder uses");
+
   // Qwen3-0.6B has tied embeddings in config but a separate 6-bit head.
   check_file((tensors){.qk_norm = true, .words = 64, .tied = true, .head_bits = 6,
                        .norms = "F16"}, NULL);
@@ -364,6 +413,8 @@ int main(void) {
   check_file((tensors){.words = 64, .without = "lm_head.svh"}, "missing tensor lm_head.sv");
   check_file((tensors){.words = 64, .packed_embed = true}, "EXL3 embeddings must be F16 or BF16");
   refuse("{" GLM_FLASH ",\"quantization_config\":{\"quant_method\":\"exl3\"}}",
+         "EXL3 requires a dense Qwen3 or Llama");
+  refuse("{" QWEN3_MOE ",\"quantization_config\":{\"quant_method\":\"exl3\"}}",
          "EXL3 requires a dense Qwen3 or Llama");
   for (uint32_t bits = 4; bits <= 8; bits += bits == 6 ? 2 : 1)
     check_glm((tensors){.bits = bits}, NULL);

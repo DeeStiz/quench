@@ -18,6 +18,7 @@
 #include <unistd.h>
 
 enum { LAYERS = 4, H = 128, I = 256, V = 512, HEADS = 2, KV = 1, D = 64, KH = 4, DK = 32 };
+enum { EXPERTS = 64, ROUTED = 64 };
 static char dir[64], error[512];
 
 // ---- A synthetic file -----------------------------------------------------------
@@ -25,6 +26,7 @@ static char dir[64], error[512];
 typedef struct {
   char module[96];
   uint32_t n, k, bits, group; // bits 0: BF16
+  uint32_t experts; // a stack of matrices, if nonzero
 } matrix;
 
 typedef struct {
@@ -32,6 +34,8 @@ typedef struct {
   uint32_t count;
   const char *table; // dtype of the scales and biases
   int mtp;           // add the tensors of a draft head
+  uint32_t top_k;    // zero for dense layers
+  const char *extra;
 } file;
 
 static matrix *find(file *f, const char *module) {
@@ -54,15 +58,25 @@ static void add(file *f, uint32_t bits, uint32_t group, uint32_t n, uint32_t k, 
 }
 
 // Every matrix of the model in one format.
-static file uniform(uint32_t bits, uint32_t group) {
-  file f = {.table = "BF16"};
+static file matrices(uint32_t bits, uint32_t group, uint32_t top_k) {
+  file f = {.table = "BF16", .top_k = top_k};
   const char *P = "language_model.model.";
+  const char *shared = top_k ? "shared_expert." : "";
   add(&f, bits, group, V, H, "%sembed_tokens", P);
   add(&f, bits, group, V, H, "language_model.lm_head");
   for (uint32_t i = 0; i < LAYERS; i++) {
-    add(&f, bits, group, I, H, "%slayers.%u.mlp.gate_proj", P, i);
-    add(&f, bits, group, I, H, "%slayers.%u.mlp.up_proj", P, i);
-    add(&f, bits, group, H, I, "%slayers.%u.mlp.down_proj", P, i);
+    add(&f, bits, group, I, H, "%slayers.%u.mlp.%sgate_proj", P, i, shared);
+    add(&f, bits, group, I, H, "%slayers.%u.mlp.%sup_proj", P, i, shared);
+    add(&f, bits, group, H, I, "%slayers.%u.mlp.%sdown_proj", P, i, shared);
+    if (top_k) {
+      add(&f, bits, group, EXPERTS, H, "%slayers.%u.mlp.gate", P, i);
+      add(&f, bits, group, 1, H, "%slayers.%u.mlp.shared_expert_gate", P, i);
+      add(&f, bits, group, ROUTED, H, "%slayers.%u.mlp.switch_mlp.gate_proj", P, i);
+      add(&f, bits, group, ROUTED, H, "%slayers.%u.mlp.switch_mlp.up_proj", P, i);
+      add(&f, bits, group, H, ROUTED, "%slayers.%u.mlp.switch_mlp.down_proj", P, i);
+      for (uint32_t j = f.count - 3; j < f.count; ++j)
+        f.m[j].experts = EXPERTS;
+    }
     if (i == 3) {
       add(&f, bits, group, 2 * HEADS * D, H, "%slayers.%u.self_attn.q_proj", P, i);
       add(&f, bits, group, KV * D, H, "%slayers.%u.self_attn.k_proj", P, i);
@@ -78,6 +92,8 @@ static file uniform(uint32_t bits, uint32_t group) {
   }
   return f;
 }
+
+static file uniform(uint32_t bits, uint32_t group) { return matrices(bits, group, 0); }
 
 static char header[1 << 18];
 static size_t used;
@@ -107,21 +123,36 @@ static void layer_vector(uint32_t i, const char *name, uint32_t n) {
   add_header(full, "BF16", 1, n, 0, 0);
 }
 
+static void matrix_header(const matrix *m, const char *name, const char *type, uint32_t columns) {
+  if (m->experts)
+    add_header(name, type, 3, m->experts, m->n, columns);
+  else
+    add_header(name, type, 2, m->n, columns, 0);
+}
+
 static void write_file(const file *f, const char *quantization) {
   char path[128], name[160];
   snprintf(path, sizeof path, "%s/config.json", dir);
   FILE *out = fopen(path, "wb");
   assert(out);
+  const char *type = f->top_k ? "_moe" : "";
   fprintf(out,
-          "{\"model_type\":\"qwen3_5\",%s%s%s\"text_config\":{\"model_type\":\"qwen3_5_text\","
+          "{\"model_type\":\"qwen3_5%s\",%s%s%s\"text_config\":{\"model_type\":\"qwen3_5%s_text\","
           "\"num_hidden_layers\":%d,\"full_attention_interval\":4,\"linear_conv_kernel_dim\":4,"
           "\"linear_num_key_heads\":%d,\"linear_key_head_dim\":%d,\"linear_num_value_heads\":%d,"
           "\"linear_value_head_dim\":%d,\"num_key_value_heads\":%d,\"num_attention_heads\":%d,"
-          "\"head_dim\":%d,\"vocab_size\":%d,\"hidden_size\":%d,\"intermediate_size\":%d,"
+          "\"head_dim\":%d,\"vocab_size\":%d,\"hidden_size\":%d,%s",
+          type, quantization ? "\"quantization\":" : "", quantization ? quantization : "",
+          quantization ? "," : "", type, LAYERS, KH, DK, KH, DK, KV, HEADS, D, V, H,
+          f->extra ? f->extra : "");
+  if (f->top_k)
+    fprintf(out, "\"num_experts\":%d,\"num_experts_per_tok\":%u,\"moe_intermediate_size\":%d,"
+                 "\"shared_expert_intermediate_size\":%d,", EXPERTS, f->top_k, ROUTED, I);
+  else
+    fprintf(out, "\"intermediate_size\":%d,", I);
+  fprintf(out,
           "\"eos_token_id\":2,\"rms_norm_eps\":1e-6,\"tie_word_embeddings\":false,"
-          "\"rope_parameters\":{\"rope_theta\":10000000,\"partial_rotary_factor\":0.25}}}",
-          quantization ? "\"quantization\":" : "", quantization ? quantization : "",
-          quantization ? "," : "", LAYERS, KH, DK, KH, DK, KV, HEADS, D, V, H, I);
+          "\"rope_parameters\":{\"rope_theta\":10000000,\"partial_rotary_factor\":0.25}}}");
   assert(!fclose(out));
 
   used = 1, end = 0, header[0] = '{';
@@ -129,14 +160,14 @@ static void write_file(const file *f, const char *quantization) {
     const matrix *m = &f->m[i];
     snprintf(name, sizeof name, "%s.weight", m->module);
     if (!m->bits) {
-      add_header(name, "BF16", 2, m->n, m->k, 0);
+      matrix_header(m, name, "BF16", m->k);
       continue;
     }
-    add_header(name, "U32", 2, m->n, m->k * m->bits / 32, 0);
+    matrix_header(m, name, "U32", m->k * m->bits / 32);
     snprintf(name, sizeof name, "%s.scales", m->module);
-    add_header(name, f->table, 2, m->n, m->k / m->group, 0);
+    matrix_header(m, name, f->table, m->k / m->group);
     snprintf(name, sizeof name, "%s.biases", m->module);
-    add_header(name, f->table, 2, m->n, m->k / m->group, 0);
+    matrix_header(m, name, f->table, m->k / m->group);
   }
   add_header("language_model.model.norm.weight", "BF16", 1, H, 0, 0);
   for (uint32_t i = 0; i < LAYERS; i++) {
@@ -184,6 +215,8 @@ static void loads(const file *f, const char *quantization, uint32_t group) {
     abort();
   }
   assert(c.quant_group == group);
+  assert(c.top_k == f->top_k && c.inter == I);
+  assert(c.experts == (f->top_k ? EXPERTS : 0) && c.moe_inter == (f->top_k ? ROUTED : 0));
   for (uint32_t i = 0; i < f->count; i++) {
     char name[160];
     snprintf(name, sizeof name, "%s.weight", f->m[i].module);
@@ -257,6 +290,32 @@ static void test_files(void) {
   assert(n + 2 < sizeof every);
   strcpy(every + n, "}");
   loads(&f, every, 64);
+}
+
+static void test_experts(void) {
+  file f = matrices(4, 64, 8);
+  f.mtp = 1;
+  loads(&f, SETTING(4, 64), 64);
+  f.extra = "\"mlp_only_layers\":[1],";
+  refuses(&f, SETTING(4, 64), "Qwen3.5 MoE", "every layer");
+  f.extra = "\"norm_topk_prob\":false,";
+  refuses(&f, SETTING(4, 64), "Qwen3.5 MoE", "normalized");
+  f.extra = NULL;
+  f.top_k = 17;
+  refuses(&f, SETTING(4, 64), "MoE shape", "top 17");
+  f.top_k = 8;
+  refuses(&f, SETTING(8, 64), "Qwen3.5 MoE", "4-bit");
+  find(&f, L0 "mlp.switch_mlp.up_proj")->experts--;
+  refuses(&f, SETTING(4, 64), "switch_mlp.up_proj.weight", "64 experts");
+  f = matrices(4, 64, 8);
+  find(&f, L0 "mlp.switch_mlp.down_proj")->group = 32;
+  refuses(&f, SETTING(4, 64), "switch_mlp.down_proj.scales", "expected BF16 [64, 128, 1]");
+  f = matrices(4, 64, 8);
+  find(&f, L0 "mlp.gate")->bits = 0;
+  refuses(&f, SETTING(4, 64), "mlp.gate.weight", "packed U32");
+  f = matrices(4, 64, 8);
+  find(&f, L0 "mlp.shared_expert_gate")->n = 2;
+  refuses(&f, SETTING(4, 64), "mlp.shared_expert_gate.weight", "for [1, 128] weights");
 }
 
 static void test_refusals(void) {
@@ -503,6 +562,7 @@ int main(int argc, char **argv) {
   snprintf(dir, sizeof dir, "/tmp/qwen35_formats_XXXXXX");
   assert(mkdtemp(dir));
   test_files();
+  test_experts();
   test_refusals();
   test_gguf();
   test_kernels();

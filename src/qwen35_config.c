@@ -2,6 +2,7 @@
 // check. CPU only: no Metal, no tensor payloads (see qwen35.h).
 #include "affine_format.h"
 #include "checkpoint.h"
+#include "expert_layer.h"
 #include "gguf_model.h"
 #include "qwen35.h"
 
@@ -78,6 +79,34 @@ static int format_of(const json_t *quantization, const char *module,
   return qd_affine_parse(quantization, module, NULL, out, error, size);
 }
 
+// A normalized top-k softmax router and one gated shared expert in every layer.
+static int check_moe(const q35_config *c, json_t *tc, const json_t *quant,
+                     char *error, size_t size) {
+  uint32_t step = 1;
+  if (get_u32(tc, "decoder_sparse_step", &step, 0, error, size) < 0)
+    return -1;
+  json_t *dense = json_object_get(tc, "mlp_only_layers");
+  json_t *norm = json_object_get(tc, "norm_topk_prob");
+  json_t *act = json_object_get(tc, "hidden_act");
+  if (step != 1 || (dense && (!json_is_array(dense) || json_array_size(dense))) ||
+      (norm && !json_is_true(norm)) ||
+      (act && (!json_is_string(act) || strcmp(json_string_value(act), "silu"))))
+    return fail(error, size, "Qwen3.5 MoE requires normalized top-k and SiLU experts in every layer");
+  if (!c->experts || c->experts > QD_EXPERTS_MAX || c->experts % 64 ||
+      !c->top_k || c->top_k > c->experts || c->top_k > QD_EXPERTS_TOP_MAX ||
+      !c->hidden || c->hidden % 64 || !c->inter || c->inter % 64 ||
+      !c->moe_inter || c->moe_inter % 64 ||
+      (uint64_t)c->moe_inter * c->hidden > UINT32_MAX / c->experts ||
+      (uint64_t)c->inter * c->hidden > UINT32_MAX ||
+      c->inter > UINT32_MAX / QD_MAX_CHUNK) // SwiGLU takes rows * shared width as uint32_t.
+    return fail(error, size, "unsupported Qwen3.5 MoE shape (hidden %u, experts %u, top %u, "
+                "routed %u, shared %u)", c->hidden, c->experts, c->top_k, c->moe_inter, c->inter);
+  if (!quant || c->quant_group != 64 || is_mixed(quant) ||
+      json_integer_value(json_object_get(quant, "bits")) != 4)
+    return fail(error, size, "Qwen3.5 MoE requires 4-bit MLX affine weights in groups of 64");
+  return 0;
+}
+
 int q35_config_load(const char *directory, q35_config *c, char *error,
                     size_t error_size) {
   memset(c, 0, sizeof *c);
@@ -95,8 +124,12 @@ int q35_config_load(const char *directory, q35_config *c, char *error,
   int st = 0;
   const char *mt = json_string_value(json_object_get(root, "model_type"));
   const char *tmt = json_string_value(json_object_get(tc, "model_type"));
-  if (!((mt && (!strcmp(mt, "qwen3_5") || !strcmp(mt, "qwen3_5_text"))) ||
-        (tmt && !strcmp(tmt, "qwen3_5_text"))))
+  int moe = mt && (!strcmp(mt, "qwen3_5_moe") || !strcmp(mt, "qwen3_5_moe_text"));
+  if (moe || (tmt && !strcmp(tmt, "qwen3_5_moe_text"))) {
+    if (!moe || !tmt || strcmp(tmt, "qwen3_5_moe_text"))
+      st = fail(error, error_size, "%s: inconsistent Qwen3.5 MoE model_type", path);
+  } else if (!((mt && (!strcmp(mt, "qwen3_5") || !strcmp(mt, "qwen3_5_text"))) ||
+               (tmt && !strcmp(tmt, "qwen3_5_text"))))
     st = fail(error, error_size, "%s: model_type is not qwen3_5", path);
 
   const json_t *quant = quantization_of(root);
@@ -115,7 +148,20 @@ int q35_config_load(const char *directory, q35_config *c, char *error,
   U32("hidden_size", hidden);
   U32("num_hidden_layers", layers);
   U32("vocab_size", vocab);
-  U32("intermediate_size", inter);
+  if (moe) {
+    U32("shared_expert_intermediate_size", inter);
+    U32("moe_intermediate_size", moe_inter);
+    U32("num_experts", experts);
+    U32("num_experts_per_tok", top_k);
+    if (!st)
+      st = check_moe(c, tc, quant, error, error_size);
+  } else {
+    U32("intermediate_size", inter);
+    if (!st && get_u32(tc, "num_experts", &c->experts, 0, error, error_size) < 0)
+      st = -1;
+    if (!st && c->experts)
+      st = fail(error, error_size, "config.json: num_experts requires a Qwen3.5 MoE model_type");
+  }
   U32("num_attention_heads", n_heads);
   U32("num_key_value_heads", n_kv);
   U32("linear_num_key_heads", k_heads);
@@ -173,11 +219,6 @@ int q35_config_load(const char *directory, q35_config *c, char *error,
     st = fail(error, error_size, "config.json: attention without output gate");
   if (!st && json_is_true(json_object_get(tc, "attention_bias")))
     st = fail(error, error_size, "config.json: attention_bias is not supported");
-  uint32_t experts = 0;
-  if (!st && get_u32(tc, "num_experts", &experts, 0, error, error_size) < 0)
-    st = -1;
-  if (!st && experts)
-    st = fail(error, error_size, "config.json: MoE layers are not supported");
   json_t *tied = json_object_get(tc, "tie_word_embeddings");
   if (!tied)
     tied = json_object_get(root, "tie_word_embeddings");
@@ -590,6 +631,7 @@ typedef struct {
   const json_t *quantization; // NULL in an unquantized file
   char *error;
   size_t size;
+  int moe;
 } checker;
 
 // Bind the logical BF16 shape, including packed affine matrices.
@@ -610,15 +652,24 @@ static int expect(checker *k, uint32_t dims, uint32_t d0, uint32_t d1,
   if (dims == 1 && t->dims == 1 && len >= 6 &&
       !strcmp(name + len - 6, ".A_log") && !strcmp(t->dtype, "F32"))
     ok = 1;
-  if (k->quantization && dims == 2 && !strcmp(t->dtype, "U32") &&
-      len > 7 && !strcmp(name + len - 7, ".weight")) {
+  int weight = len > 7 && !strcmp(name + len - 7, ".weight");
+  int expert = k->moe && weight && strstr(name, ".mlp.");
+  if (expert && strcmp(t->dtype, "U32"))
+    return fail(k->error, k->size, "%s: expected packed U32 expert weights", name);
+  if (k->quantization && (dims == 2 || expert) && !strcmp(t->dtype, "U32") && weight) {
     char module[256];
     snprintf(module, sizeof module, "%.*s", (int)len - 7, name);
     qd_affine f;
     if (format_of(k->quantization, module, &f, k->error, k->size))
       return -1;
-    if (t->dims != 2 || d1 % f.group || t->shape[0] != d0 ||
-        t->shape[1] != qd_affine_words(f, d1))
+    // The switch MLP stacks [N,K] matrices as [experts,N,K]. Only K is packed.
+    uint32_t columns = want[dims - 1];
+    if (dims == 3 && (t->dims != 3 || columns % f.group || t->shape[0] != d0 ||
+                      t->shape[1] != d1 || t->shape[2] != qd_affine_words(f, columns)))
+      return fail(k->error, k->size, "%s: expected U32 [%u, %u, %u] for %u experts", name,
+                  d0, d1, (uint32_t)qd_affine_words(f, columns), d0);
+    if (dims == 2 && (t->dims != 2 || d1 % f.group || t->shape[0] != d0 ||
+                      t->shape[1] != qd_affine_words(f, d1)))
       return fail(k->error, k->size,
                   "%s is U32 [%u, %u], but config.json gives %u-bit codes in "
                   "groups of %u for [%u, %u] weights",
@@ -627,7 +678,8 @@ static int expect(checker *k, uint32_t dims, uint32_t d0, uint32_t d1,
     for (int i = 0; i < 2; ++i) {
       snprintf(sibling, sizeof sibling, "%.240s.%s", module,
                i ? "biases" : "scales");
-      if (expect(k, 2, d0, qd_affine_groups(f, d1), 0, "%s", sibling))
+      uint32_t groups = (uint32_t)qd_affine_groups(f, columns);
+      if (expect(k, dims, d0, dims == 3 ? d1 : groups, dims == 3 ? groups : 0, "%s", sibling))
         return -1;
       uint32_t index = (uint32_t)(find(k->m, sibling) - k->m->tensors);
       if (i)
@@ -636,7 +688,7 @@ static int expect(checker *k, uint32_t dims, uint32_t d0, uint32_t d1,
         t->scale_index = index;
     }
     t->bits = f.bits;
-    want[1] = t->shape[1];
+    want[dims - 1] = t->shape[dims - 1];
     ok = 1;
   }
   if (t->bits >= QD_TYPE_GGML) {
@@ -668,6 +720,8 @@ int q35_manifest_check(const char *directory, const q35_config *c,
                        const q35_loop *l, q35_manifest *m, char *error,
                        size_t error_size) {
   memset(m, 0, sizeof *m);
+  if (c->experts && l && l->present)
+    return fail(error, error_size, "Qwen3.5 MoE takes no loop sidecar");
   char path[4096];
   struct stat info;
   snprintf(path, sizeof path, "%s/model.safetensors.index.json", directory);
@@ -742,7 +796,7 @@ int q35_manifest_check(const char *directory, const q35_config *c,
   // q35_config_load has checked the file; this is for its per-module widths.
   snprintf(path, sizeof path, "%s/config.json", directory);
   json_t *root = qd_load_model_json(path, 0, NULL);
-  checker k = {m, quantization_of(root), error, error_size};
+  checker k = {m, quantization_of(root), error, error_size, c->experts != 0};
   uint32_t H = c->hidden, V = c->vocab, I = c->inter, cd = q35_conv_dim(c);
   uint32_t vd = q35_value_dim(c), q = c->n_heads * c->head_dim;
   uint32_t kv = c->n_kv * c->head_dim;
@@ -760,12 +814,21 @@ int q35_manifest_check(const char *directory, const q35_config *c,
               : fail(error, error_size, "missing lm_head.weight");
   int offset = -1;
   for (uint32_t i = 0; !st && i < c->layers; ++i) {
+    const char *shared = c->experts ? "shared_expert." : "";
     st = expect(&k, 1, H, 0, 0, "%slayers.%u.input_layernorm.weight", P, i) ||
          expect(&k, 1, H, 0, 0, "%slayers.%u.post_attention_layernorm.weight",
                 P, i) ||
-         expect(&k, 2, I, H, 0, "%slayers.%u.mlp.gate_proj.weight", P, i) ||
-         expect(&k, 2, I, H, 0, "%slayers.%u.mlp.up_proj.weight", P, i) ||
-         expect(&k, 2, H, I, 0, "%slayers.%u.mlp.down_proj.weight", P, i);
+         expect(&k, 2, I, H, 0, "%slayers.%u.mlp.%sgate_proj.weight", P, i, shared) ||
+         expect(&k, 2, I, H, 0, "%slayers.%u.mlp.%sup_proj.weight", P, i, shared) ||
+         expect(&k, 2, H, I, 0, "%slayers.%u.mlp.%sdown_proj.weight", P, i, shared);
+    if (!st && c->experts) {
+      uint32_t E = c->experts, F = c->moe_inter;
+      st = expect(&k, 2, E, H, 0, "%slayers.%u.mlp.gate.weight", P, i) ||
+           expect(&k, 2, 1, H, 0, "%slayers.%u.mlp.shared_expert_gate.weight", P, i) ||
+           expect(&k, 3, E, F, H, "%slayers.%u.mlp.switch_mlp.gate_proj.weight", P, i) ||
+           expect(&k, 3, E, F, H, "%slayers.%u.mlp.switch_mlp.up_proj.weight", P, i) ||
+           expect(&k, 3, E, H, F, "%slayers.%u.mlp.switch_mlp.down_proj.weight", P, i);
+    }
     if (st)
       break;
     if (c->kind[i] == 'L') {

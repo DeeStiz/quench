@@ -120,9 +120,10 @@ def main(cli):
             if not ok:
                 failures.append((template, more, want, got))
         families = [("qwen3", "Qwen3ForCausalLM", TOOL)] * len(REPLIES)
+        families += [("qwen3_moe", "Qwen3MoeForCausalLM", TOOL)] * len(REPLIES)
         families += [("llama", "LlamaForCausalLM", TOOL)] * len(LLAMA)
         families += [("glm4_moe_lite", "Glm4MoeLiteForCausalLM", GLM_TOOL)] * len(GLM)
-        cases = zip(REPLIES + LLAMA + GLM, families)
+        cases = zip(REPLIES + REPLIES + LLAMA + GLM, families, strict=True)
         for i, ((template, thinks, reply, want), (*family, tools)) in enumerate(cases, len(PROMPTS)):
             got = ask(i, template, {"parse": base.ids_of(reply), "tools": tools, "reasoning": thinks}, family)
             got = {**got, "content": got.get("content", "").strip(),

@@ -71,10 +71,11 @@ enum {
 // identity, never by the dimensions shared with ordinary 9B models.
 int qd_is_dust(const json_t *config, const char *directory);
 
-// One config.json match: model_type and text_config.model_type. NULL matches
-// anything; QD_ABSENT requires the key to be missing.
+// One config.json match. NULL matches anything and QD_ABSENT requires a
+// missing type. Drafts can declare a target's type with a different class.
 typedef struct {
   const char *model_type, *text_model_type;
+  const char *first_class; // if present, an exclusive type pair and architectures[0]
 } qd_family_match;
 extern const char QD_ABSENT[];
 
@@ -84,8 +85,7 @@ typedef struct {
   const char *display_name; // human-readable
   const qd_family_match *matches;
   uint32_t match_count;
-  // When set, config.json has to name this class in architectures. Draft models
-  // declare the model_type of their target, but a class of their own.
+  // Ordinary matches require this class anywhere in architectures, if set.
   const char *architecture;
   qd_engine_kind engine;
   uint32_t capabilities;     // QD_CAP_*

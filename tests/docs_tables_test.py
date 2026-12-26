@@ -45,7 +45,7 @@ class DocsTables(unittest.TestCase):
     def test_a_changed_source_fails_until_regenerated(self):
         changes = {
             "capability": (REGISTRY, " | QD_CAP_LOOP_DEPTH", ""),
-            "model_type": (REGISTRY, '{"nemotron_h", NULL}', '{"nemotron_h2", NULL}'),
+            "model_type": (REGISTRY, '{"nemotron_h",', '{"nemotron_h2",'),
             "display name": (REGISTRY, '.display_name = "LFM3"', '.display_name = "LFM"'),
             "draft rows": (REGISTRY, ".dflash_max_rows = 8", ".dflash_max_rows = 12"),
             "headline speed": ("docs/data/speed.toml", 'plain = "174.7"', 'plain = "125.4"'),
