@@ -31,6 +31,82 @@ One greedy completion at each length retrieved the six-digit inventory number fo
 
 LastKV counts distinct tensor storage in the cache at chunk boundaries. The comparison counts 32 layers × 8 KV heads × 128 channels × two BF16 tensors per position. Both exclude weights and temporary memory. Loading took 6.35 s. Prefill covers the synchronized forward pass with input IDs on the GPU. Decode times just nine more IDs after the first. No swapouts during this reference run. These are single observations in PyTorch. The memory warrants a native experiment, but this one lookup leaves broader retrieval quality, chat, tool use and contexts beyond 32K untested.
 
+## Sixteen-row Qwen4 verification
+
+**Keep stock DFlash2 and bulk copies.** On December 26, 2026, each
+16-row variant matched stock on 16 of 20 free runs. Both changed the
+output on sorting at ID index 242 and box counts at 145 in each round
+(zero-based). The variants matched **each other** on all 20 free runs
+and 14 replay runs, including both rounds.
+The experiment does not isolate which operation first diverged from stock.
+
+The [timed records](../benchmarks/qwen4-verify16-2026-12-26.csv) compare
+two fresh processes per policy per prompt in reversed order. Stock
+reached 309.15 tokens/s on the three coding prompts. A matched speed
+for all three is unavailable because sorting diverged. Module and
+intervals never found 15 copied proposals. The seven original non-copy
+prompts triggered only eight wide passes in 14 runs per variant. None
+of those passes accepted all 15 drafts.
+
+The table covers every prompt where a 16-row pass ran and every output
+matched. Rates pool 256 decode IDs per run over wall time. Pass counts
+sum the two runs for one experimental variant. A full pass emitted 16 IDs.
+
+| Prompt | Stock tokens/s | Grouped tokens/s | Fused tiles tokens/s | Full / attempted |
+| --- | ---: | ---: | ---: | ---: |
+| Proof | 353.86 | 313.35 | 324.87 | 0 / 4 |
+| Long copy | 1,046.44 | 363.17 | 401.00 | 30 / 30 |
+| Short copy | 542.62 | 368.03 | 410.34 | 30 / 30 |
+| Rename in code | 428.39 | 278.14 | 302.72 | 24 / 34 |
+| Pooled | 502.59 | 326.34 | 353.60 | 84 / 98 |
+
+Stock can use [64 or 128 rows](copy-drafts.md#bulk-copies-with-dflash2)
+on long repeats. The experiment replaced those blocks and eligible
+short copies with 16-row chunks. Both variants bucket routes by expert.
+Using mapped inputs, a fused Q4 gate/up projection and 16-row matrix
+tiles cut mean pass time from 45.57 to 41.08 ms on the 98 matched passes.
+This includes prior pending work, target execution, scoring and rejection
+recovery. It excludes the final draft cache commit. The kernel changes
+were measured together.
+
+Mean times in ms and peak decimal MB across these eight processes per
+policy follow. Metal and process memory overlap.
+
+| Policy | Setup | First ID | Decode | Full process | CPU | Peak MB | Metal MB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Stock | 478.7 | 267.9 | 509.4 | 1,369.5 | 643.7 | 2,204.1 | 22,932.3 |
+| Grouped | 476.8 | 270.4 | 784.5 | 1,640.8 | 669.3 | 2,193.4 | 22,922.6 |
+| Fused tiles | 482.5 | 266.8 | 724.0 | 1,588.9 | 654.7 | 2,193.3 | 22,922.6 |
+
+Across the nine clean, matching non-copy runs per policy (original
+seven prompts only), stock reached 253.16 tokens/s, grouped 251.39 and
+fused tiles 247.72. Only the proof used wide passes in this subset.
+All 88 processes had nominal thermal endpoints and normal pressure.
+The first stock letter run recorded 6,089 swap-outs. Exclude that
+round for all policies. No other run recorded swap-outs.
+
+### Reference proposals
+
+The r12 draft supplies seven proposals. A separate diagnostic supplied
+15 **known stock IDs** per attempt until the first divergent prefix.
+Only the module matched throughout, in both rounds. The target consumed
+the reference proposals at 370.45 tokens/s with ordinary grouping and
+414.88 with fused tiles. These figures omit proposal generation.
+Each variant matched just 2 of 14 replays. Changing how the trunk runs
+can change the continuation even with reference proposals.
+
+Use revision `ea3132566851`, the [driver](benchmarks.md#sixteen-row-qwen4-verification)
+and the [routing trial inputs](#routing-trial-inputs). In the CSV,
+`calls` counts wide passes, `emitted` counts IDs from those passes and
+`layers` counts uses of the fused graph path (40 per wide pass).
+`wide_s` sums pass time. Use only paired free runs with `eligible=1`.
+Stock matched the preceding width trial on all eight shared prompts.
+
+| Binary | SHA-256 |
+| --- | --- |
+| Stock | `a74e3a33dcb9f8ec6bea730029989b8b76c89274b94530209519e320d62a98dd` |
+| Verification probe | `e89157c2e113a1af32c38bc174b938f30e0b427476e9d472b85540131d730088` |
+
 ## Trained Qwen4 verification widths
 
 **Keep the stock width rule.** On December 26, 2026, stock DFlash2
