@@ -96,6 +96,8 @@ before reserving the GPU window.
 
 ### Measurements and the CUDA reference
 
+The [full-vocabulary comparison](experiments.md#december-26-2026--exl3-scores-against-exllamav3) covers all seven checkpoints, including the tied pick on Qwen3 0.6B.
+
 1. Build `build/stream_cli` and `build/stages.metallib`. Run
    `tests/exl3_compare.py measure OUT MODEL ... --short --dry-run` to check
    local files. Omit `--dry-run` in a benchmark window. Each model gets its
