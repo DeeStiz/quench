@@ -2,6 +2,80 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Trained Qwen4 DFlash2 and MTP router
+
+**Keep stock DFlash2.** On December 26, 2026 the trained ranking reached
+312.2 tokens/s on code, where stock reached 312.9. The ranking never
+chose MTP on code. Across seven non-copy prompts it reached 250.4
+tokens/s, 1.6% behind stock and within 0.1 tokens/s of the
+[adaptive router](#online-qwen4-dflash2-and-mtp-routing).
+
+The [training and measurement procedure](benchmarks.md#training-a-draft-policy)
+uses four disjoint sets of synthetic prompts. The fitter saw 535 paired
+decisions from ten prompts and used 260 more from four prompts for
+calibration. Temperature 2 minimized calibration log loss (0.715).
+No tested cutoff gave a positive estimated saving without a mismatched
+span. The **calibrated** policy therefore made zero MTP passes while
+still maintaining both histories. **Ranked** is the separate diagnostic
+that switches above the 90th percentile of calibration scores.
+
+On four additional control prompts the ranking selected 59 of 291
+opportunities. It won 43 and selected four spans that differed from the
+DFlash2 trajectory. Estimated savings totaled 64.1 ms. Random selections
+with the same count per prompt averaged 111.4 ms over 1,000 draws
+(one-sided Monte Carlo p = 0.789). These are offline estimates that
+include a 0.4 ms charge per MTP pass and a penalty for mismatches.
+
+### Fresh generation
+
+Each policy matched **all 4,112 stock IDs** across 16 runs, including
+the first ID from prefill. The [trial records](../benchmarks/qwen4-trained-2026-12-26.csv)
+cover two runs per prompt and arm in reversed order. Rates pool the
+other 256 IDs per run over decode wall time. The final column counts
+ranked MTP passes across both runs. The non-copy row excludes the
+repetition test.
+
+| Workload | Stock | Adaptive | Calibrated | Ranked | Ranked MTP |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Three coding prompts | 312.9 | 305.6 | 311.9 | 312.2 | 0 |
+| Two prose prompts | 172.2 | 169.7 | 167.1 | 169.8 | 46 |
+| Two reasoning prompts | 316.8 | 314.9 | 313.0 | 304.3 | 4 |
+| All non-copy prompts | 254.4 | 250.4 | 250.2 | 250.4 | 50 |
+| Repeated text | 1,025.1 | 1,044.7 | 1,028.3 | 1,044.7 | 0 |
+
+The ranked policy accepted 48 of 100 MTP proposals. Adaptive accepted
+90 of 208. On the three prompts where ranked switched (bicycle,
+compost and box counts), it needed 628 target passes against 620 for
+stock. Throughput fell from 198.7 to 194.2 tokens/s.
+The matching outputs apply to this configuration and these prompts.
+A different verification width can still change a greedy decision.
+
+Mean times in milliseconds and peak decimal MB across the 14 non-copy
+runs per arm are below. Setup includes loading. First ID measures prefill.
+Process time includes startup and teardown. Process and Metal memory
+overlap. All 36 probe processes and 64 timed processes had nominal
+thermal endpoints, normal pressure and no swap-outs.
+
+| Arm | Setup | First ID | Decode | Full process | CPU | Peak MB | Metal MB | Target passes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Stock | 528.1 | 74.0 | 1,006.2 | 1,730.5 | 723.7 | 1,276.3 | 22,035.9 | 1,064 |
+| Adaptive | 544.3 | 74.3 | 1,022.3 | 1,768.0 | 746.8 | 1,281.3 | 22,549.5 | 1,074 |
+| Calibrated | 546.3 | 75.9 | 1,023.2 | 1,774.3 | 763.3 | 1,281.4 | 22,549.5 | 1,064 |
+| Ranked | 539.4 | 74.4 | 1,022.5 | 1,766.9 | 740.2 | 1,281.1 | 22,549.5 | 1,072 |
+
+Use source `1fe22115b864` and the [same hardware, checkpoints, settings
+and hash conventions](#routing-trial-inputs) as the adaptive trial.
+The calibrated and ranked policy files are local outputs of training.
+A fresh fit can differ because its labels include measured times.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Stock | `26ebe1dcc032566c955e0565b87a8e668710c702b3892a556db9bfc4a3cde810` |
+| Router | `d4ab7274bd144dc63203612e94999953fd25a05809fdcf14f194bb76070c04ab` |
+| Block probe | `5eab701a0fb8374a2459c7f2e728d3fa30ffbb640cf5170d32dcc0ad1bc193da` |
+| Calibrated policy | `6e37b701f5811aaf25f15154e67e98a9947a7703bac270a144e3be467423367c` |
+| Ranked policy | `c0af91330564cdef00c3142808228617e86007a2dc600f5fb1674cce26a1515e` |
+
 ## Online Qwen4 DFlash2 and MTP routing
 
 **Keep stock DFlash2.** On December 26, 2026 the adaptive router matched

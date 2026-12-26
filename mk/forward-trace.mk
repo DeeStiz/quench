@@ -33,6 +33,7 @@ build/quench-router: $(OBJ)/tests/router_engine.o $(OBJ)/tests/router_decode.o $
 portable-test: draft-router-test
 draft-router-test: build/draft_router_test
 	./build/draft_router_test
+	$(PYTHON) tests/fit_draft_test.py
 
 build/draft_router_test: $(OBJ)/tests/draft_router_test.o
-	$(CC) $(LDFLAGS) $^ -o $@
+	$(CC) $(LDFLAGS) $^ -lm -o $@
