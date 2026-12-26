@@ -50,13 +50,6 @@ typedef struct {
   double *chunk_s;
 } qd_rows;
 
-// The next single-row step, encoded while the current one runs.
-typedef struct {
-  int ready;
-  uint32_t slot, pos, next_slot;
-  qd_graph_variant *variant;
-} qd_rows_pipeline;
-
 typedef struct {
   const qd_engine_request *q;
   qd_engine_result *r;
@@ -75,8 +68,7 @@ int qd_rows_fail(char *error, size_t size, const char *format, ...);
 
 int qd_rows_run(qd_rows *e, const uint32_t *ids, uint32_t rows, qd_rows_output output);
 // Run one row. With more, the row after it is encoded meanwhile.
-int qd_rows_step(qd_rows *e, uint32_t id, int more, qd_rows_pipeline *p);
-void qd_rows_discard(qd_rows_pipeline *p);
+int qd_rows_step(qd_rows *e, uint32_t id, int more, qd_step_pipeline *p);
 
 void qd_rows_begin(qd_rows *e, qd_engine_result *r);
 int qd_rows_check(qd_rows *e, const qd_engine_request *q);

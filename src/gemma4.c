@@ -369,6 +369,11 @@ static int build_step(gemma *e, uint32_t pos, uint32_t m, uint32_t *count) {
                   : build_rows(e, pos, m, m, NULL, count);
 }
 
+static int build_one(void *engine, uint32_t pos, qd_op *ops, uint32_t *count) {
+  (void)ops; // always e->ops
+  return build_step(engine, pos, 1u, count);
+}
+
 // decode: a decode step, which scores every row. Otherwise a prompt chunk,
 // which scores its last row if head is set.
 static int forward(gemma *e, const uint32_t *ids, uint32_t pos, uint32_t m,
@@ -598,9 +603,7 @@ static int run(gemma *e, const qd_engine_request *q, uint32_t *out,
   e->copier.limit = e->limit;
   e->copier.misses = e->copier.pause = 0;
   int overlap = !stage_profiling();
-  int pre_ready = 0;
-  uint32_t pre_slot = 0, pre_pos = 0, cur_slot = 0;
-  qd_graph_variant *pre_var = NULL;
+  qd_step_pipeline pipe = {0};
   if (ts) {
     if (qd_turn_state_validate(ts, QD_ARCH_GEMMA4, e->cap, V))
       return fail(e, "invalid Gemma turn state");
@@ -747,16 +750,14 @@ static int run(gemma *e, const qd_engine_request *q, uint32_t *out,
     if (sample) {
       int64_t pick = qs_draw(e->sampler, logits, NULL);
       if (pick < 0) {
-        if (pre_ready)
-          stage_discard_slot(pre_slot);
+        qd_step_discard(&pipe);
         return fail(e, "no finite sampling candidates");
       }
       id = (uint32_t)pick;
     }
     id = qs_hold(q->constraint, id, logits, V, sample ? e->sampler : NULL);
     if (id >= V) {
-      if (pre_ready)
-        stage_discard_slot(pre_slot);
+      qd_step_discard(&pipe);
       return fail(e, "invalid Gemma prediction");
     }
     if (!i) {
@@ -773,8 +774,7 @@ static int run(gemma *e, const qd_engine_request *q, uint32_t *out,
     if (q->emit && q->emit(q->context, &id, 1))
       stop = 1;
     if (id >= V) {
-      if (pre_ready)
-        stage_discard_slot(pre_slot);
+      qd_step_discard(&pipe);
       return fail(e, "replacement ID outside vocabulary");
     }
     int accepted = e->row < drafts && id == block[e->row + 1];
@@ -783,10 +783,7 @@ static int run(gemma *e, const qd_engine_request *q, uint32_t *out,
       r->copy[2]++;
     }
     if (stop || i + 1 == max_tokens) {
-      if (pre_ready) {
-        stage_discard_slot(pre_slot);
-        pre_ready = 0;
-      }
+      qd_step_discard(&pipe);
       break;
     }
     if (sample)
@@ -800,10 +797,7 @@ static int run(gemma *e, const qd_engine_request *q, uint32_t *out,
       qd_copy_observe(&e->copier, drafts, e->row);
     if (!q->vision && q->preempt_check && q->turn_out &&
         q->preempt_check(q->context, i + 1)) {
-      if (pre_ready) {
-        stage_discard_slot(pre_slot);
-        pre_ready = 0;
-      }
+      qd_step_discard(&pipe);
       int ps = pause_gemma_turn(e, q, prompt_count, i + 1, pos - 1u, max_tokens,
                                 stops, stop_count, sample, samp, r->first_id_s,
                                 gpu_base + (e->gpu_s - gpu), r);
@@ -830,70 +824,17 @@ static int run(gemma *e, const qd_engine_request *q, uint32_t *out,
     e->row = 0;
     ++r->mtp[2];
     if (!drafts && overlap) {
-      uint32_t step_pos = pos - 1u;
-      uint32_t slot = cur_slot;
-      qd_graph_variant *var = NULL;
-      if (pre_ready && pre_pos == step_pos) {
-        slot = pre_slot;
-        var = pre_var;
-        pre_ready = 0;
-        stage_inputs(e, block, step_pos, 1u, NULL);
-      } else {
-        if (pre_ready) {
-          stage_discard_slot(pre_slot);
-          pre_ready = 0;
-        }
-        stage_inputs(e, block, step_pos, 1u, NULL);
-        uint32_t op_count = 0;
-        if (build_step(e, step_pos, 1u, &op_count) ||
-            qd_graph_cache_encode_slot(&e->cache, slot, e->ops, op_count, &var,
-                                       e->error, sizeof e->error))
-          return -1;
-      }
-      if (stage_commit_slot(slot))
-        return fail(e, "cannot commit Gemma slot %u", slot);
-      qd_graph_cache_set_slot_in_flight(&e->cache, slot, var);
-      // Overlap: pre-encode the next 1-row step into the alternate command
-      // buffer while the GPU runs the current step.
-      if (i + 2u < max_tokens) {
-        uint32_t next_slot = slot ^ 1u;
-        uint32_t next_count = 0;
-        if (!build_step(e, step_pos + 1u, 1u, &next_count)) {
-          qd_graph_variant *nvar = NULL;
-          int enc = qd_graph_cache_encode_slot(&e->cache, next_slot, e->ops,
-                                               next_count, &nvar, e->error,
-                                               sizeof e->error);
-          if (enc < 0) {
-            qd_graph_cache_wait_slot(&e->cache, slot, &e->gpu_s, e->error,
-                                     sizeof e->error);
-            return -1;
-          }
-          if (enc == 0) {
-            pre_ready = 1;
-            pre_slot = next_slot;
-            pre_pos = step_pos + 1u;
-            pre_var = nvar;
-          }
-        }
-      }
-      if (qd_graph_cache_wait_slot(&e->cache, slot, &e->gpu_s, e->error,
-                                   sizeof e->error)) {
-        if (pre_ready)
-          stage_discard_slot(pre_slot);
+      stage_inputs(e, block, pos - 1u, 1u, NULL);
+      if (qd_step_run(&e->cache, &pipe, pos - 1u, i + 2u < max_tokens, build_one, e, e->ops,
+                      &e->gpu_s, e->error, sizeof e->error))
         return -1;
-      }
-      cur_slot = slot ^ 1u;
     } else {
-      if (pre_ready) {
-        stage_discard_slot(pre_slot);
-        pre_ready = 0;
-      }
+      qd_step_discard(&pipe);
       if (forward(e, block, pos - 1, drafts + 1, 1, drafts + 1, NULL))
         return -1;
     }
   }
-  if (pre_ready)
-    stage_discard_slot(pre_slot);
+  qd_step_discard(&pipe);
   if (q->reuse && !q->vision)
     e->valid = pos;
   r->decode_wall_s = now() - first;

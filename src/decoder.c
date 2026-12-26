@@ -262,7 +262,7 @@ static int decode(decoder *e, const qd_rows_job *j, const qd_turn_state *ts) {
   int verified = 0, pending = ts != NULL, status = -1;
   double first_at = qd_rows_now(), gpu0 = e->run.gpu_seconds;
   uint32_t id = 0;
-  qd_rows_pipeline p = {0};
+  qd_step_pipeline p = {0};
   if (ts)
     n = ts->generated, id = ts->pending_id;
   for (;;) {
@@ -317,7 +317,7 @@ static int decode(decoder *e, const qd_rows_job *j, const qd_turn_state *ts) {
         qd_copy_observe(&e->run.copier, drafts, row);
       }
       if (q->preempt_check && q->turn_out && q->preempt_check(q->context, n)) {
-        qd_rows_discard(&p);
+        qd_step_discard(&p);
         int st = qd_rows_pause(&e->run, j, n, j->gpu_base + e->run.gpu_seconds - gpu0);
         if (st < 0)
           goto done;
@@ -338,7 +338,7 @@ static int decode(decoder *e, const qd_rows_job *j, const qd_turn_state *ts) {
     verified = drafts != 0;
     ++r->mtp[2];
     if (drafts) {
-      qd_rows_discard(&p);
+      qd_step_discard(&p);
       ++r->copy[0], r->copy[1] += drafts;
       r->mtp[0] += drafts, ++r->mtp[3];
       if (qd_rows_run(&e->run, block, drafts + 1u, QD_ROWS_VERIFY))
@@ -349,7 +349,7 @@ static int decode(decoder *e, const qd_rows_job *j, const qd_turn_state *ts) {
   }
   status = 0;
 done:
-  qd_rows_discard(&p);
+  qd_step_discard(&p);
   r->generated = n;
   r->decode_wall_s = qd_rows_now() - first_at;
   r->decode_gpu_s = j->gpu_base + e->run.gpu_seconds - gpu0;
