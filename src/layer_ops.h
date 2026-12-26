@@ -178,6 +178,14 @@ void qd_op_swiglu(qd_graph *g, uint32_t gate, uint32_t up, uint32_t y,
 void qd_op_conv_silu(qd_graph *g, uint32_t x, uint32_t w, uint32_t state,
                      uint32_t y, uint32_t rows, uint32_t C, uint32_t K,
                      uint32_t x_row);
+// Convolution and recurrence for contiguous prompt rows. Returns -1 without
+// emitting anything for unsupported shapes. Both qkv and conv must be
+// distinct scratch buffers and are overwritten. Never use saved verify inputs.
+int qd_op_gdn_prefill(qd_graph *g, uint32_t qkv, uint32_t weights, uint32_t window,
+                      uint32_t conv, uint32_t a, uint32_t b, uint32_t a_log,
+                      uint32_t dt_bias, uint32_t state, uint32_t y, uint32_t rows,
+                      uint32_t Hk, uint32_t Hv, uint32_t Dk, uint32_t Dv,
+                      uint32_t K, float eps);
 // a_log contains one F32 log decay rate per value head.
 void qd_op_gdn_recur(qd_graph *g, uint32_t conv, uint32_t a, uint32_t b,
                      uint32_t a_log, uint32_t dt_bias, uint32_t state,

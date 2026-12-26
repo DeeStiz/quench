@@ -7,7 +7,7 @@ For every kernel in the .metal source: the table entry exists, its slot count is
 the number of `device` buffer arguments and its writable mask is exactly the
 non-const ones; the table has no extra or duplicate entries; registration makes
 qd_lookup find them (idempotently) and the kernel list the adapter precompiles
-covers the table. No GPU work.
+covers the table apart from kernels compiled from the prompt graph. No GPU work.
 """
 import ctypes as ct
 from pathlib import Path
@@ -168,7 +168,10 @@ def main():
     pnames = lib.qd_prefill_kernels(ct.byref(pcount))
     assert sorted(pnames[i].decode() for i in range(pcount.value)) == sorted(extra)
     listed = {kernels[i].decode() for i in range(kcount.value)}
-    assert set(names) <= listed, set(names) - listed
+    # qwen35.c compiles these from the actual prompt graph. The other
+    # adapters using qd_ops_kernels need none of them.
+    prompt = {"q35_conv_silu_prefill4", "q35_gdn_prepare", "q35_gdn_prefill"}
+    assert set(names) - listed == prompt, set(names) - listed
     assert not set(wide) & listed, set(wide) & listed
     # Projections reuse the built-in quant_bf16_linear_small entry.
     reused = lib.qd_lookup(b"quant_bf16_linear_small")

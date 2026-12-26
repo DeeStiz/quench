@@ -91,11 +91,15 @@ static uint32_t mixer_linear(q35_forward *f, qd_graph *g, uint32_t hn,
   project(f, g, hn, L->z, z, H, vd, rows);
   project(f, g, hn, L->a, a, H, Hv, rows);
   project(f, g, hn, L->b, b, H, Hv, rows);
-  qd_op_conv_silu(g, qkv, L->conv_w, S->conv, conv, rows, cd, c->conv_kernel,
-                  cd);
   // mlx_lm normalize_qk uses eps 1e-6 regardless of rms_norm_eps.
-  qd_op_gdn_recur(g, conv, a, b, L->a_log, L->dt_bias, S->rec, y, rows,
-                  key_heads(c), Hv, c->k_dim, c->v_dim, cd, 1e-6f);
+  if (verify || !f->matrix_prefill ||
+      qd_op_gdn_prefill(g, qkv, L->conv_w, S->conv, conv, a, b, L->a_log,
+                        L->dt_bias, S->rec, y, rows, key_heads(c), Hv,
+                        c->k_dim, c->v_dim, c->conv_kernel, 1e-6f)) {
+    qd_op_conv_silu(g, qkv, L->conv_w, S->conv, conv, rows, cd, c->conv_kernel, cd);
+    qd_op_gdn_recur(g, conv, a, b, L->a_log, L->dt_bias, S->rec, y, rows,
+                    key_heads(c), Hv, c->k_dim, c->v_dim, cd, 1e-6f);
+  }
   qd_op_gated_rmsnorm(g, y, z, L->gnorm, gn, c->v_dim, c->eps, Hv, vd, rows);
   project(f, g, gn, L->out, r, vd, H, rows);
   return r;

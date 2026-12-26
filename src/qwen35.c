@@ -1413,8 +1413,9 @@ static int compile_steps(q35_engine *e) {
     if (stage_compile_pipelines(names, count))
       return -1;
   }
-  // A step never visits the expert grouping and tiled prompt kernels.
-  if (e->f.c.experts) {
+  // A step never visits the expert grouping or tiled GatedDeltaNet kernels.
+  // Compile these from the prompt graph so other adapters skip them.
+  if (e->f.c.experts || e->f.matrix_prefill) {
     uint32_t count = 0;
     uint32_t rows = qd_work_rows(e->options.chunk, 1, e->f.capacity);
     if (q35_forward_build(&e->f, 0, rows, 1, e->ops, Q35_MAX_OPS, &count))
