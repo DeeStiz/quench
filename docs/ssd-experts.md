@@ -2,7 +2,7 @@
 
 Quench can run a NemoChonk that is larger than the Mac's memory. It keeps some of the model's experts in memory and reads the others from the SSD when a token needs them. The replies are the same as with everything in memory.
 
-It works for both kinds of [NemoChonk file](nemochonk.md) that Quench reads. The other models keep all their weights in memory.
+It works for every kind of [NemoChonk file](nemochonk.md) that Quench reads: converted, MLX and GGUF. The other models keep all their weights in memory.
 
 ## Use it
 
