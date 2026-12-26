@@ -1,10 +1,10 @@
-// Mixture-of-experts layers with a sigmoid router (DeepSeek's design): graph ops
+// Mixture-of-experts layers with sigmoid or softmax routing: graph ops
 // for one-row steps, verify blocks and prompt chunks (src/expert_layer.metal).
 // Any model family can compose them. Sizes and buffers are parameters, and
 // nothing here knows a model.
 //
-// A token takes the top_k experts with the highest sigmoid(score) + bias and
-// sums their outputs, weighted by the sigmoids' shares of their sum.
+// Rank by sigmoid(score) + bias and normalize the selected sigmoids, or rank
+// by score and softmax the top_k scores. Both sum the experts with those weights.
 #ifndef QUENCH_EXPERT_LAYER_H
 #define QUENCH_EXPERT_LAYER_H
 
@@ -20,13 +20,14 @@ typedef struct {
   uint32_t hidden, inter; // channels of the model and of an expert, both % 64
   uint32_t experts, top_k;
   float scale; // of the weighted sum
+  int softmax; // renormalize over selected experts, no correction bias
 } qd_expert_shape;
 
 // gate, up and down hold one packed matrix per expert, with BF16 scales and
 // biases; gate and up share a format.
 typedef struct {
   qd_matrix router; // [experts, hidden]
-  uint32_t bias;     // FP32 [experts]
+  uint32_t bias;     // FP32 [experts], sigmoid only
   qd_matrix gate, up, down;
 } qd_expert_layer;
 

@@ -149,8 +149,8 @@ A model goes to the adapter that already runs its layer types. The shared decode
 | `qwen3` | Shared decoder | YaRN RoPE scaling, which the most popular build (DeepSeek-R1-0528-Qwen3-8B) needs | 177,000 |
 | `llama` | Shared decoder | Nothing for 3.1 and 3.2 text models | 328,000 |
 | `gpt_oss` 20B | Shared decoder | MXFP4 experts, attention sinks, biases, YaRN RoPE scaling, a reply parser | 164,000 |
-| `qwen3_moe` | Shared decoder | A softmax router. GLM-4.7-Flash brought the [expert layers](runtime.md#shared-decoder), 8 of 128 experts per token fit them | 71,000 |
-| `qwen3_5_moe` | `qwen35` adapter | Expert layers. Its attention, GatedDeltaNet and tokenizer are ones the adapter has | 255,000 |
+| `qwen3_moe` | Shared decoder | [30B-A3B](runtime.md#qwen-experts) uses the shared softmax router. More quantizations and mixed dense layers remain | 71,000 |
+| `qwen3_5_moe` | `qwen35` adapter | [35B-A3B](runtime.md#qwen-experts) combines routed and shared experts. Other formats and drafts remain | 255,000 |
 | Gemma 4 E2B, E4B | `gemma4` adapter | Nothing for [text](google-models.md#e2b-and-e4b). Images and audio need their own encoders | 1,220,000 |
 | Text-only LFM3 | `lfm3` adapter | Accepting a config without `text_config` | 8,000 |
 | Ornith-1.5-9B | `qwen35` adapter | Its own prompt template | 303,000 |
@@ -265,9 +265,9 @@ The split rules come from the tokenizer file, and an unknown pattern is refused 
 4. Llama. This was the first test of the 12-file, 400-line target. Done ([results](experiments.md#december-23-2026-llama-on-the-shared-decoder)).
 5. Text-only LFM3 and Ornith-1.5-9B.
 6. Gemma 4 E2B and E4B. Done for text ([results](experiments.md#december-23-2026-gemma-4-e2b-and-e4b)). The 31B still needs a run on real weights.
-7. Qwen3.5-MoE.
+7. Qwen3.5-MoE. Done for [4-bit MLX text](runtime.md#qwen-experts).
 8. gpt-oss 20B.
-9. Qwen3-MoE.
+9. Qwen3-MoE. Done for [4-bit MLX text](runtime.md#qwen-experts).
 
 The first three touch different files and can run side by side. gpt-oss gets a larger budget, about 1,500 lines, for three things no other family here has:
 

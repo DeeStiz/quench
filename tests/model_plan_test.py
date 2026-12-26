@@ -635,6 +635,32 @@ class Check(unittest.TestCase):
         same, _ = self.check(str(self.root / "q35-mtp"), "--memory-gib", "64", code=0)
         self.assertEqual(same["weights"], plan["weights"])
 
+    def test_qwen35_moe(self):
+        # Qwen3.5-35B-A3B has eight query heads per KV head and no dense MLP.
+        text = qwen35(2048, 512, False)["text_config"]
+        del text["intermediate_size"]
+        text.update(model_type="qwen3_5_moe_text", num_hidden_layers=40,
+                    layer_types=(["linear_attention"] * 3 + ["full_attention"]) * 10,
+                    num_key_value_heads=2, num_experts=256, num_experts_per_tok=8,
+                    moe_intermediate_size=512, shared_expert_intermediate_size=512)
+        config = dict(model_type="qwen3_5_moe", architectures=["Qwen3_5MoeForConditionalGeneration"],
+                      text_config=text, quantization={"bits": 4, "group_size": 64})
+        model = self.root / "q35_moe"
+        write_model(model, config, TENSORS)
+        args = ("--capacity", "65536", "--chunk", "2048", "--memory-gib", "64")
+        plan, _ = self.check(str(model), *args, code=0)
+        self.assertEqual(plan["family"], "qwen3_5")
+        self.assertEqual(plan["kv_bytes"], 2 * 10 * 2 * 65536 * 256 * 2)
+        # One shared scratch bank, padded to 16 rows per active expert.
+        wide = self.root / "q35_wide"
+        write_model(wide, dict(config, text_config=dict(text, moe_intermediate_size=1024)), TENSORS)
+        larger, _ = self.check(str(wide), *args, code=0)
+        slots = 2048 * 8
+        packed = (256 + (slots - 256) // 16) * 16
+        self.assertEqual(larger["scratch"] - plan["scratch"], packed * (1024 - 512) * 2)
+        _, refused = self.check(str(model), *args, "--dflash", str(wide), code=2)
+        self.assertIn("Qwen3.5 MoE takes no DFlash2 draft", refused.stderr)
+
     def test_qwen35_dflash2(self):
         write_model(self.root / "q35d", QWEN35, [("language_model.w", "BF16", [64])], index=False)
         model = str(self.root / "q35d")

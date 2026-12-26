@@ -211,7 +211,7 @@ scratch-pool-test: build/scratch_pool_test
 # The adapters' graph builders, which quench check runs for scratch, against
 # the bytes their engines reported.
 GRAPH_SCRATCH := $(addprefix $(OBJ)/src/,scratch_pool.o decode_graph.o \
-  nemotron_h_graph.o nemotron_h_config.o qwen35_forward.o exl3_graph.o layer_ops.o step_ops.o qwen35_config.o \
+  nemotron_h_graph.o nemotron_h_config.o qwen35_forward.o expert_layer.o exl3_graph.o layer_ops.o step_ops.o qwen35_config.o \
   block_draft.o muse_glimmer_graph.o int8_prefill.o hardware_common.o affine_format.o inkling2_graph.o inkling2_config.o) $(CHECKPOINT)
 build/graph_scratch_test: $(OBJ)/tests/graph_scratch_test.o $(GRAPH_SCRATCH)
 	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -lm -o $@

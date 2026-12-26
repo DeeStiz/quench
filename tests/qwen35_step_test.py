@@ -498,7 +498,7 @@ def main():
         t.projections(1024, 1536, GGML + number, 0)
         t.linear_attention(1024, 16, 48, GGML + number, 0, tiled=True)
     for heads, kvh, offset, image, pos0 in ((8, 2, 0, 0, 0), (16, 4, 0, 0, 57), (24, 4, 1, 0, 700),
-                                            (8, 4, 0, 0, 1088), (16, 4, 0, 1, 300)):
+                                            (8, 4, 0, 0, 1088), (16, 4, 0, 1, 300), (16, 2, 1, 0, 1024)):
         t.attention(heads, kvh, offset, image, pos0)
     print("relative error against float64, and of the kernels replaced")
     for what, new, old in t.lines:

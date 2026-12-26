@@ -1,4 +1,4 @@
-// Kernels of mixture-of-experts layers (src/expert_layer.h). The sigmoid router
+// Kernels of mixture-of-experts layers (src/expert_layer.h). The routers
 // and the products of a few rows are here; a prompt chunk plans its slots here
 // and multiplies them with src/staged.metal.
 #include "step_products.h"
@@ -53,6 +53,48 @@ kernel void expert_route(device const B *scores, device const float *bias, devic
   for (uint k = 0; k < K; ++k) {
     ids[g.y * K + k] = chosen[k];
     weights[g.y * K + k] = share[k] / sum * as_type<float>(p[2]);
+  }
+}
+
+// One SIMD group per row, at most eight candidates per lane. Rank logits
+// directly. Normalizing over just the winners cancels the full denominator.
+// Lower expert IDs win ties, including ties between lanes. Same p as above.
+kernel void expert_route_softmax(device const B *scores, device uint *ids, device float *weights,
+                                 EXPERT_P, EXPERT_GROUP, EXPERT_LANE) {
+  uint E = p[0], K = p[1];
+  float values[8];
+  for (uint i = 0; i < 8; ++i) {
+    uint id = i * 32 + lane;
+    values[i] = id < E ? float(scores[ulong(g.y) * E + id]) : -INFINITY;
+  }
+  uint chosen = 0;
+  float peak = 0, logit = 0;
+  for (uint k = 0; k < K; ++k) {
+    float best = -INFINITY;
+    uint id = 0xffffffffu;
+    for (uint i = 0; i < 8; ++i) {
+      if (values[i] > best) {
+        best = values[i];
+        id = i * 32 + lane;
+      }
+    }
+    float top = simd_max(best);
+    uint winner = min(simd_min(best == top ? id : 0xffffffffu), E - 1u);
+    for (uint i = 0; i < 8; ++i)
+      if (i * 32 + lane == winner)
+        values[i] = -INFINITY;
+    if (!k)
+      peak = top;
+    if (lane == k) {
+      chosen = winner;
+      logit = top;
+    }
+  }
+  float share = lane < K ? precise::exp(logit - peak) : 0.0f;
+  float sum = simd_sum(share);
+  if (lane < K) {
+    ids[g.y * K + lane] = chosen;
+    weights[g.y * K + lane] = share / sum * as_type<float>(p[2]);
   }
 }
 

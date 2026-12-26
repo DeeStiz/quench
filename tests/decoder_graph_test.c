@@ -1,5 +1,5 @@
-// The shared decoder's graph for the shapes of Qwen3 0.6B and 8B and Llama 3.2
-// 1B and 3B, and of GLM-4.7-Flash: what a step records, and that a primed pool holds every later step (no GPU, no model).
+// The shared decoder's graph for Qwen3 dense and MoE, Llama 3.2 and GLM-4.7-Flash:
+// what a step records and whether a primed pool holds every later step (no GPU).
 #include "../src/decoder_graph.h"
 
 #include <assert.h>
@@ -42,7 +42,7 @@ static void known(const char *kernel) {
 }
 
 static void check(uint32_t hidden, uint32_t inter, uint32_t heads, uint32_t kv_heads,
-                  uint32_t head_dim, uint32_t layers, bool qk_norm, bool tied, bool steps) {
+                  uint32_t head_dim, uint32_t layers, bool qk_norm, bool tied, bool steps, bool moe) {
   static qd_op ops[QD_DECODER_MAX_OPS];
   static uint8_t plan[QD_DECODER_MAX_OPS];
   qd_decoder_graph *f = calloc(1, sizeof *f);
@@ -52,7 +52,14 @@ static void check(uint32_t hidden, uint32_t inter, uint32_t heads, uint32_t kv_h
                              .max_positions = 40960, .eps = 1e-6f, .rope = {.theta = 1e6f},
                              .qk_norm = qk_norm, .tied = tied, .steps = steps,
                              .f16 = table == QD_TYPE_F16};
-  f->paired_step = hidden <= 2048;
+  if (moe) {
+    f->c.experts = 128;
+    f->c.top_k = 8;
+    f->c.expert_inter = 768;
+    f->c.expert_scale = 1.0f;
+    f->c.softmax = true;
+  }
+  f->paired_step = hidden <= 2048 && !moe;
   f->capacity = CAPACITY;
   uint32_t next = 1;
   f->embed = f->head = matrix(&next);
@@ -62,12 +69,21 @@ static void check(uint32_t hidden, uint32_t inter, uint32_t heads, uint32_t kv_h
                         &f->token, &f->row_values, &f->row_ids, &f->row_tokens};
   for (size_t i = 0; i < sizeof single / sizeof *single; ++i)
     *single[i] = take(&next);
-  for (uint32_t i = 0; i < layers; ++i)
+  for (uint32_t i = 0; i < layers; ++i) {
     f->layer[i] = (qd_decoder_layer){
         .attention_norm = take(&next), .mlp_norm = take(&next), .q = matrix(&next), .k = matrix(&next), .v = matrix(&next),
         .o = matrix(&next), .gate = matrix(&next), .up = matrix(&next), .down = matrix(&next),
         .q_norm = qk_norm ? take(&next) : 0, .k_norm = qk_norm ? take(&next) : 0, .k_cache = take(&next),
         .v_cache = take(&next)};
+    if (moe) {
+      qd_decoder_layer *l = &f->layer[i];
+      l->experts = (qd_expert_layer){.router = qd_decoder_shared_matrix(matrix(&next)),
+                                     .gate = qd_decoder_shared_matrix(l->gate),
+                                     .up = qd_decoder_shared_matrix(l->up),
+                                     .down = qd_decoder_shared_matrix(l->down)};
+      l->gate = l->up = l->down = (qd_decoder_matrix){0};
+    }
+  }
   f->scratch.create = counter;
   f->scratch.context = &next;
   f->scratch.lowest_handle = 1;
@@ -89,10 +105,16 @@ static void check(uint32_t hidden, uint32_t inter, uint32_t heads, uint32_t kv_h
         char head[64];
         snprintf(head, sizeof head, "q35_step_head_q4%s%s", table == QD_TYPE_F16 ? "_f16" : "",
                  output == QD_DECODER_VERIFY ? "_rows" : "");
-        assert(count_ops(ops, n, project) == (step ? 3 * layers + !f->paired_step : 0));
+        uint32_t routed = moe ? layers - state : 0;
+        assert(count_ops(ops, n, "expert_route_softmax") == routed);
+        assert(!count_ops(ops, n, "expert_route"));
+        assert(count_ops(ops, n, "expert_plan") == (step ? 0 : routed));
+        assert(count_ops(ops, n, "expert_combine") == (step ? 0 : routed));
+        assert(count_ops(ops, n, "expert_glu_q4") == (step ? routed : 0));
+        assert(count_ops(ops, n, project) == (step ? 3 * layers + routed + !f->paired_step : 0));
         assert(count_ops(ops, n, head) == (step && f->paired_step ? 1 : 0));
-        assert(count_ops(ops, n, glu) == (step ? layers : 0));
-        assert(count_ops(ops, n, residual) == (step ? 2 * layers : 0));
+        assert(count_ops(ops, n, glu) == (step ? layers - routed : 0));
+        assert(count_ops(ops, n, residual) == (step ? 2 * layers - routed : 0));
         bool fused = step && f->paired_step;
         assert(count_ops(ops, n, "q35_step_inverse") == (fused ? 1 : 0));
         assert(count_ops(ops, n, "mg15_kv_append") == (fused ? 0 : layers));
@@ -106,7 +128,7 @@ static void check(uint32_t hidden, uint32_t inter, uint32_t heads, uint32_t kv_h
                (rows < 16 ? layers - state : 0));
         assert(count_ops(ops, n, table == QD_TYPE_F16 ? "affine_staged_rows_q4_swiglu_f16"
                                                     : "affine_staged_rows_q4_swiglu") ==
-               (rows > 16 ? layers - state : 0));
+               (rows > 16 ? layers - state - routed : 0));
         assert(!count_ops(ops, n, "q35_argmax") == (output != QD_DECODER_LAST));
         assert(count_ops(ops, n, "vocab_argmax_rows_p2") == (output == QD_DECODER_VERIFY));
         assert(!qd_plan_ops(ops, n, plan));
@@ -218,6 +240,7 @@ static void check_glm(uint32_t layers, uint32_t dense, bool with_shared, uint8_t
         assert(count_ops(ops, n, "latent_merge") == (step ? layers : 0));
         assert(count_ops(ops, n, "expert_plan") == (step ? 0 : moe - (state && moe)));
         assert(count_ops(ops, n, "expert_route") == moe - (state && moe));
+        assert(!count_ops(ops, n, "expert_route_softmax"));
         assert(count_ops(ops, n, glu) == (step ? moe : 0));
         assert(count_ops(ops, n, heads) >= (step ? layers : 0));
         assert(!qd_plan_ops(ops, n, plan));
@@ -310,11 +333,13 @@ int main(void) {
   for (int i = 0; i < 4; ++i) {
     bool steps = i % 2;
     table = i < 2 ? QD_TYPE_BF16 : QD_TYPE_F16;
-    check(1024, 3072, 16, 8, 128, 28, true, true, steps);
-    check(4096, 12288, 32, 8, 128, 36, true, false, steps);
-    check(3072, 8192, 24, 8, 128, 28, false, true, steps);
-    check(2048, 8192, 32, 8, 64, 16, false, true, steps); // Llama 3.2 1B
+    check(1024, 3072, 16, 8, 128, 28, true, true, steps, false);
+    check(4096, 12288, 32, 8, 128, 36, true, false, steps, false);
+    check(3072, 8192, 24, 8, 128, 28, false, true, steps, false);
+    check(2048, 8192, 32, 8, 64, 16, false, true, steps, false); // Llama 3.2 1B
   }
+  table = QD_TYPE_BF16;
+  check(2048, 6144, 32, 4, 128, 48, true, false, true, true); // Qwen3-30B-A3B
   for (uint8_t bits = 4; bits <= 8; bits += bits == 6 ? 2 : 1)
     check_glm(47, 1, true, bits);
   check_glm(3, 3, true, 4);  // no expert layers at all

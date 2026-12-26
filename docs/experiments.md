@@ -2,6 +2,56 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Qwen expert comparisons
+
+[All 66 trials](../benchmarks/qwen-experts-2026-12-25.csv) on December 25,
+2026, M5 Max 48 GiB, macOS 27.3. The [two text adapters](runtime.md#qwen-experts)
+use the same softmax router. We compared Quench `2121955` with `b7866e1`
+where supported and mlx-lm `0.32.3.dev8+g0d4d3d04f` (MLX 0.32.5).
+The mlx-community 4-bit revisions were
+`d388dead1515f5e085ef7a0431dd8fadf0886c57` for Qwen3-30B-A3B and
+`1e20fd8d42056f870933bf98ca6211024744f7ec` for Qwen3.5-35B-A3B.
+
+Each process saw the same 2,048 input IDs for its model, a code rename
+prompt from `src/tokenizer.c`, then generated 128 greedy IDs. BF16 KV,
+2,048-row prompt chunks, no drafting. Fresh processes in alternating
+order, with the mlx-lm warmup outside the timer. First ID includes
+prefill and excludes loading. Decode measures the following 127 IDs.
+Totals are measured separately from the process time.
+
+Medians of three rounds in window 2, with nominal temperature, normal
+memory pressure and no swapouts. Each cell lists Quench then mlx-lm.
+
+| Model | First ID (ms) | Decode (IDs/s) | Total (s) | Matching output prefix |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen3-30B-A3B | 307 / 371 | 171.75 / 131.76 | 1.046 / 1.339 | 45 of 128 |
+| Qwen3.5-35B-A3B | 494 / 372 | 185.44 / 141.86 | 1.178 / 1.267 | 128 of 128 |
+
+Each engine repeated its own output. Qwen3 diverged at ID 46, so its
+decode timings include different continuations. Qwen3.5 took 122 ms
+longer to return the first ID. Shorter replies could favor mlx-lm.
+
+For existing models, Quench reproduced **all 128 baseline IDs** on
+dense Qwen3 0.6B, dense Qwen3.5 4B, GLM-4.7-Flash and Llama 3.2 1B.
+Window 1 was warm. Its two control rounds suggested slowdowns of 6.7%
+on dense Qwen3.5 and 3.6% on Llama. Repeating those comparisons in
+window 2 gave 176.70 → 175.79 and 477.38 → 481.36 IDs/s respectively
+(mlx-lm 156.80 and 417.96). Qwen3 0.6B and GLM have warm runs only.
+These are short regression checks. They do not establish performance on
+other prompts or hardware.
+
+Both new models passed copied draft, 512-ID prefix reuse and pause/resume
+checks. Separately, feeding the same history for eight steps each after
+1, 17 and 529 input IDs gave 21/24 top choices in common with mlx-lm for
+Qwen3 and 20/24 for Qwen3.5. One Qwen3 row after 529 IDs exceeded the
+0.1 KL divergence threshold between BF16 engines. We repeated the
+comparison against a layer-by-layer float32 computation over the same
+quantized weights. At step 5 the reference and Quench picked ID 12,
+mlx-lm picked 17. KL from float32 was 0.0241 for Quench and 0.0661 for
+mlx-lm on that row. All four clear choices (logit margin above 0.5)
+in that block agreed with float32. This check covers a different prompt
+from the timing run and does not establish identical generation.
+
 ## December 25, 2026 · Short verification blocks
 
 [Individual trials](../benchmarks/verification-2026-12-25.csv) on the 48 GiB M5 Max,

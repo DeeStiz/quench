@@ -6,6 +6,8 @@
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 static int fail(char *error, size_t size, const char *format, ...) {
   if (size) {
@@ -255,6 +257,34 @@ static void step_attention(q35_forward *f, qd_graph *g, const qd_step *s,
   qd_step_residual(g, s, out, L->o, Q, 1, L->post_norm);
 }
 
+static qd_expert_shape expert_shape(const q35_config *c) {
+  return (qd_expert_shape){.hidden = c->hidden, .inter = c->moe_inter, .experts = c->experts,
+                           .top_k = c->top_k, .scale = 1.0f, .softmax = 1};
+}
+
+// The shared expert's sigmoid multiplies its entire down projection. Add
+// routed outputs to that gated row, then add the attention residual once.
+// qd_expert_step reads the normalized input from scaled and squares, so it
+// can accumulate into a different buffer without changing the router input.
+static void step_experts(q35_forward *f, qd_graph *g, const q35_layer *l,
+                         const qd_expert_shape *shape, const qd_expert_work *work,
+                         qd_step *s, uint32_t act, uint32_t *other, uint32_t next) {
+  uint32_t rows = s->rows, H = s->H;
+  uint32_t score = scratch_alloc(f, (uint64_t)rows * 2u);
+  uint32_t down = scratch_alloc(f, (uint64_t)rows * H * 2u);
+  qd_step sum = *s;
+  sum.x = scratch_alloc(f, (uint64_t)rows * H * 2u);
+  qd_step_project(g, s, l->shared_gate, score, 1);
+  qd_matrix_linear(g, act, l->down, down, f->c.inter, H, rows);
+  qd_op_head_gate(g, down, score, sum.x, 1, H, rows);
+  qd_expert_step(g, shape, &l->experts, work, &sum);
+  qd_op_add_rmsnorm(g, s->x, sum.x, 0, 0, *other, 0, f->dummy, H, s->eps, 0, rows);
+  uint32_t prev = s->x;
+  s->x = *other;
+  *other = prev;
+  qd_step_norm(g, s, next);
+}
+
 static int step_build(q35_forward *f, qd_graph *g, uint32_t start,
                       uint32_t rows, int verify) {
   const q35_config *c = &f->c;
@@ -265,6 +295,14 @@ static int step_build(q35_forward *f, qd_graph *g, uint32_t start,
   s.x = scratch_alloc(f, (uint64_t)rows * H * 2);
   s.scaled = scratch_alloc(f, (uint64_t)rows * H * 2);
   s.squares = scratch_alloc(f, (uint64_t)rows * (H / QD_STEP_SPAN) * 4);
+  qd_expert_shape experts = expert_shape(c);
+  qd_expert_work ew = {0};
+  uint32_t other = 0;
+  if (c->experts) {
+    other = scratch_alloc(f, (uint64_t)rows * H * 2u);
+    if (qd_expert_take_step(&ew, &experts, &f->scratch, rows, f->error, sizeof f->error))
+      return -1;
+  }
   qd_route_work route = {0};
   if (f->loop.loopres) {
     route.bank = scratch_alloc(f, (uint64_t)rows * 17 * H * 2);
@@ -311,8 +349,11 @@ static int step_build(q35_forward *f, qd_graph *g, uint32_t start,
     }
     // The next norm is the next visit's, or the head's after the last.
     normed = !(f->loop.loopres && v + 1 >= 48 && v + 1 <= 80 && (v + 1) % 4 == 0);
-    qd_step_residual(g, &s, act, L->down, I, normed,
-                     v + 1 < f->visit_count ? f->layer[f->visits[v + 1]].in_norm : f->norm_f);
+    uint32_t next = v + 1 < f->visit_count ? f->layer[f->visits[v + 1]].in_norm : f->norm_f;
+    if (c->experts)
+      step_experts(f, g, L, &experts, &ew, &s, act, &other, next);
+    else
+      qd_step_residual(g, &s, act, L->down, I, normed, next);
     tap(f, g, v, s.x, drafts, rows);
   }
   extend_draft(f, g, drafts, start, rows);
@@ -335,12 +376,17 @@ static int step_build(q35_forward *f, qd_graph *g, uint32_t start,
 }
 
 int q35_forward_steps(const q35_forward *f) {
+  // The one-row prefill reference in tests/qwen35_decode_accuracy.py
+  // needs the same scratch and draft checks in the engine and its planner.
+  const char *route = getenv("QUENCH_QWEN35_DECODE");
+  if (route && !strcmp(route, "rows"))
+    return 0;
   const q35_config *c = &f->c;
   uint32_t G = c->n_kv ? c->n_heads / c->n_kv : 0;
   return !c->exl3 && !(f->loop.present && !f->loop.loopres) && c->head_dim == 256 &&
          c->rot_dims == 64 && c->k_dim == 128 && c->v_dim == 128 &&
          c->conv_kernel <= 8 && c->hidden % 64 == 0 && c->inter % 16 == 0 &&
-         (G == 2 || G == 4 || G == 6);
+         (G == 2 || G == 4 || G == 6 || (G == 8 && c->experts));
 }
 
 int q35_forward_build(q35_forward *f, uint32_t start, uint32_t rows, int logits,
@@ -371,6 +417,11 @@ int q35_forward_build(q35_forward *f, uint32_t start, uint32_t rows, int logits,
   uint32_t xa = scratch_alloc(f, (uint64_t)rows * H * 2);
   uint32_t xb = scratch_alloc(f, (uint64_t)rows * H * 2);
   uint32_t hn = scratch_alloc(f, (uint64_t)rows * H * 2);
+  qd_expert_shape experts = expert_shape(c);
+  qd_expert_work ew = {0};
+  if (c->experts &&
+      qd_expert_take_chunk(&ew, &experts, &f->scratch, rows, f->error, sizeof f->error))
+    return -1;
   if (c->exl3) {
     // Include the combined GDN QKV and gated query widths. The head
     // projects only the last row except when verifying draft tokens.
@@ -453,7 +504,19 @@ int q35_forward_build(q35_forward *f, uint32_t start, uint32_t rows, int logits,
     int routed = f->loop.loopres && v + 1 >= 48 && v + 1 <= 80 && (v + 1) % 4 == 0;
     int fuse = v + 1 < f->visit_count && core_entry(f, v + 1) < 0 && !routed;
     uint32_t nx = h == xa ? xb : xa;
-    qd_op_add_rmsnorm(&g, h, down, 0,
+    uint32_t first = h, second = down, residual = 0;
+    if (c->experts) {
+      uint32_t score = scratch_alloc(f, (uint64_t)rows * 2u);
+      qd_matrix_linear(&g, hn2, L->shared_gate, score, H, 1, rows);
+      qd_expert_chunk(&g, &experts, &L->experts, &ew, hn2, rows);
+      // hn2 is dead after both routers read it. Combine shared + routed
+      // before the residual, matching the order of the one-row step.
+      qd_op_head_gate(&g, down, score, hn2, 1, H, rows);
+      first = hn2;
+      second = ew.out;
+      residual = h;
+    }
+    qd_op_add_rmsnorm(&g, first, second, residual,
                       fuse ? f->layer[f->visits[v + 1]].in_norm : 0, nx,
                       fuse ? hn : 0, f->dummy, H, eps, nf, rows);
     x = nx;

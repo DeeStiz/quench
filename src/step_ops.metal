@@ -482,6 +482,7 @@ static inline void step_spans(device const B *q, device const B *k_cache,
 STEP_SPANS(2)
 STEP_SPANS(4)
 STEP_SPANS(6)
+STEP_SPANS(8)
 
 // Merge a query head's spans and apply its output gate:
 // out = bf16(sigmoid(gate) * sum(e^(peak - highest) * sums) / total).

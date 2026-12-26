@@ -1,5 +1,6 @@
 // Configuration of the shared decoder. See decoder_config.h.
 #include "decoder_config.h"
+#include "expert_layer.h"
 #include "exl3.h"
 #include "gguf_model.h"
 
@@ -106,16 +107,50 @@ static int get_rope(reader *r, const json_t *root, qd_rope *rope) {
 // target's type, so the architecture has to match as well.
 static const struct {
   const char *model_type, *architecture;
-  bool qk_norm, latent;
+  bool qk_norm, latent, softmax;
 } k_models[] = {
-    {"qwen3", "Qwen3ForCausalLM", true, false},
-    {"llama", "LlamaForCausalLM", false, false},
-    {"glm4_moe_lite", "Glm4MoeLiteForCausalLM", false, true},
+    {"qwen3", "Qwen3ForCausalLM", true, false, false},
+    {"qwen3_moe", "Qwen3MoeForCausalLM", true, false, true},
+    {"llama", "LlamaForCausalLM", false, false, false},
+    {"glm4_moe_lite", "Glm4MoeLiteForCausalLM", false, true, false},
 };
 
 static bool is_number(const json_t *root, const char *key, double want) {
   const json_t *v = json_object_get(root, key);
   return !v || json_is_null(v) || json_number_value(v) == want;
+}
+
+static int get_experts(reader *r, const json_t *root, qd_decoder_config *c, const char *count) {
+  c->experts = get_uint(r, root, count, 0);
+  c->top_k = get_uint(r, root, "num_experts_per_tok", 0);
+  c->expert_inter = get_uint(r, root, "moe_intermediate_size", 0);
+  if (r->bad)
+    return -1;
+  if (c->experts > QD_EXPERTS_MAX || c->experts % 16 || c->top_k > QD_EXPERTS_TOP_MAX ||
+      c->top_k > c->experts || c->expert_inter > 16384 || c->expert_inter % 64 ||
+      (uint64_t)c->experts * c->expert_inter * c->hidden > UINT32_MAX)
+    return fail(r->error, r->size, "config.json: unsupported dimensions (%u of %u experts x %u)",
+                c->top_k, c->experts, c->expert_inter);
+  return 0;
+}
+
+// Qwen3-MoE has no shared expert. Every layer uses normalized top-k routing.
+static int get_softmax(reader *r, const json_t *root, qd_decoder_config *c) {
+  const json_t *dense = json_object_get(root, "mlp_only_layers");
+  if (dense && !json_is_null(dense) && (!json_is_array(dense) || json_array_size(dense)))
+    return fail(r->error, r->size, "config.json: mlp_only_layers must be empty");
+  if (!is_number(root, "decoder_sparse_step", 1))
+    return fail(r->error, r->size, "config.json: decoder_sparse_step must be 1");
+  if (!json_is_true(json_object_get(root, "norm_topk_prob")))
+    return fail(r->error, r->size, "config.json: norm_topk_prob must be true");
+  const json_t *score = json_object_get(root, "scoring_func");
+  if (score && (!json_is_string(score) || strcmp(json_string_value(score), "softmax")))
+    return fail(r->error, r->size, "config.json: scoring_func must be softmax");
+  if (!is_number(root, "routed_scaling_factor", 1))
+    return fail(r->error, r->size, "config.json: routed_scaling_factor must be 1");
+  c->softmax = true;
+  c->expert_scale = 1.0f;
+  return get_experts(r, root, c, "num_experts");
 }
 
 // Latent attention and the expert layers of DeepSeek's design, as GLM has them.
@@ -145,9 +180,8 @@ static int get_latent(reader *r, const json_t *root, qd_decoder_config *c) {
   c->kv_heads = 1;
   c->head_dim = QD_LATENT_PLAIN + QD_LATENT_ROTARY;
   c->q_rank = get_uint(r, root, "q_lora_rank", 0);
-  c->experts = get_uint(r, root, "n_routed_experts", 0);
-  c->top_k = get_uint(r, root, "num_experts_per_tok", 0);
-  c->expert_inter = get_uint(r, root, "moe_intermediate_size", 0);
+  if (get_experts(r, root, c, "n_routed_experts"))
+    return -1;
   uint32_t shared = get_uint(r, root, "n_shared_experts", 0);
   // Any count of leading dense layers, 0 included.
   const json_t *dense = json_object_get(root, "first_k_dense_replace");
@@ -159,9 +193,7 @@ static int get_latent(reader *r, const json_t *root, qd_decoder_config *c) {
   if (r->bad)
     return -1;
   c->dense_layers = (uint32_t)first;
-  if (c->q_rank > 8192 || c->q_rank % 64 || c->experts > 256 || c->experts % 16 ||
-      c->top_k > 16 || c->top_k > c->experts || c->expert_inter > 16384 ||
-      c->expert_inter % 64 || shared > 8 || c->heads % QD_LATENT_HEADS)
+  if (c->q_rank > 8192 || c->q_rank % 64 || shared > 8 || c->heads % QD_LATENT_HEADS)
     return fail(r->error, r->size,
                 "config.json: unsupported dimensions (%u heads, query rank %u, %u of %u experts x "
                 "%u, %u shared)",
@@ -197,7 +229,7 @@ static int parse(const json_t *root, qd_decoder_config *c, char *error, size_t s
   const json_t *quant = json_object_get(root, "quantization_config");
   const char *method = json_string_value(json_object_get(quant, "quant_method"));
   c->exl3 = method && !strcmp(method, "exl3");
-  if (c->exl3 && k_models[i].latent)
+  if (c->exl3 && (k_models[i].latent || k_models[i].softmax))
     return fail(error, size, "EXL3 requires a dense Qwen3 or Llama model");
   c->qk_norm = k_models[i].qk_norm;
   c->tied = json_is_true(json_object_get(root, "tie_word_embeddings"));
@@ -211,7 +243,8 @@ static int parse(const json_t *root, qd_decoder_config *c, char *error, size_t s
   c->max_positions = get_uint(&r, root, "max_position_embeddings", 0);
   c->eps = get_float(&r, root, "rms_norm_eps", 0.0);
   if (r.bad || get_rope(&r, root, &c->rope) ||
-      (k_models[i].latent && get_latent(&r, root, c)))
+      (k_models[i].latent && get_latent(&r, root, c)) ||
+      (k_models[i].softmax && get_softmax(&r, root, c)))
     return -1;
   // Bounds first: later products stay inside 32 bits.
   if (c->hidden > 16384 || c->inter > 65536 || c->vocab > 1u << 20 || c->heads > 256 ||
@@ -427,8 +460,10 @@ static int check_latent(checker *k, const qd_decoder_config *c, const char *s) {
          check_matrix(k, s, "self_attn.o_proj", H, c->heads * QD_LATENT_VALUE);
 }
 
-static int check_experts(checker *k, const qd_decoder_config *c, const char *s) {
+static int check_router(checker *k, const qd_decoder_config *c, const char *s) {
   uint32_t H = c->hidden;
+  if (c->softmax)
+    return check_matrix(k, s, "mlp.gate", c->experts, H);
   const qd_tensor *t = get(k, s, "mlp.gate", "weight");
   if (!t)
     return -1;
@@ -440,7 +475,13 @@ static int check_experts(checker *k, const qd_decoder_config *c, const char *s) 
   if (t->dtype != QD_TYPE_F32 || t->rank != 1 || t->rows != c->experts)
     return fail(k->error, k->size, "%s: expected F32 [%u]", t->name, c->experts);
   k->copied |= t->offset % 4u != 0;
-  return check_mlp(k, s, "mlp.switch_mlp", c->experts, H, c->expert_inter) ||
+  return 0;
+}
+
+static int check_experts(checker *k, const qd_decoder_config *c, const char *s) {
+  uint32_t H = c->hidden;
+  return check_router(k, c, s) ||
+         check_mlp(k, s, "mlp.switch_mlp", c->experts, H, c->expert_inter) ||
          (c->shared_inter && check_mlp(k, s, "mlp.shared_experts", 0, H, c->shared_inter));
 }
 
@@ -493,6 +534,10 @@ int qd_decoder_check_tensors(qd_decoder_config *c, const qd_checkpoint *ck, char
     return fail(k->error, k->size,
                 "latent attention needs packed matrices with BF16 scales and biases, and gate and "
                 "up projections of one format");
+  if (c->softmax && (!c->steps || k->table != QD_TYPE_BF16))
+    return fail(k->error, k->size,
+                "softmax experts need BF16 scales and biases, matching gate and up formats, "
+                "and a BF16 or 4/8-bit router and backbone");
   return 0;
 }
 
