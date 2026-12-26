@@ -25,8 +25,10 @@ typedef struct {
   int exl3;    // top eight, widths divisible by 128, projections stay in slot order
 } qd_expert_shape;
 
-// gate, up and down hold one packed matrix per expert. Affine gate and up
-// share a format. EXL3 stores the offset, bit rate and codebook per expert.
+// gate, up and down hold one matrix per expert. For MLX affine and ggml,
+// gate and up share a format and down may differ. A ggml bank repeats its
+// weight handle for scales and biases and must fit 32-bit weight indices.
+// EXL3 stores the offset, bit rate and codebook per expert.
 typedef struct {
   qd_matrix router; // [experts, hidden]
   uint32_t bias;     // FP32 [experts], sigmoid only

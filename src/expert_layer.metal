@@ -146,18 +146,21 @@ kernel void expert_down(device const B *mid, device const uint *ids, device cons
   }
 }
 
-#define EXPERT_WIDTH(BITS)                                                                         \
-  template [[host_name("expert_glu_q" #BITS)]] kernel void expert_glu<BITS>(                       \
+#define EXPERT_WIDTH(NAME, BITS)                                                                   \
+  template [[host_name("expert_glu_" #NAME)]] kernel void expert_glu<BITS>(                       \
       device const B *, device const float *, device const uint *, device const uint *,            \
       device const B *, device const B *, device const uint *, device const B *, device const B *, \
       device B *, constant uint *, uint3, uint, uint);                                             \
-  template [[host_name("expert_down_q" #BITS)]] kernel void expert_down<BITS>(                     \
+  template [[host_name("expert_down_" #NAME)]] kernel void expert_down<BITS>(                     \
       device const B *, device const uint *, device const float *, device const uint *,            \
       device const B *, device const B *, device B *, constant uint *, uint3, uint, uint);
-EXPERT_WIDTH(4)
-EXPERT_WIDTH(5)
-EXPERT_WIDTH(6)
-EXPERT_WIDTH(8)
+EXPERT_WIDTH(q4, 4)
+EXPERT_WIDTH(q5, 5)
+EXPERT_WIDTH(q6, 6)
+EXPERT_WIDTH(q8, 8)
+#define X(TYPE, NAME) EXPERT_WIDTH(NAME, GGML + TYPE)
+QD_GGML_TYPES(X)
+#undef X
 
 // ---- Prompt chunks: slots grouped by expert ----------------------------------
 // One threadgroup builds 16-row expert tiles and runs of up to 64 rows.

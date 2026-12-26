@@ -2,6 +2,42 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Qwen experts from GGUF
+
+On December 26, 2026 the M5 Max (48 GiB, macOS 27.3) ran two Unsloth files
+with [separate packed banks](runtime.md#qwen-experts). All 64 greedy IDs
+matched llama.cpp 1.2.0 in each of four alternating rounds. Quench's first
+and second runs matched. Each pair used fresh processes, the same 512
+chat IDs from the code rename task, BF16 KV, no drafts and no prompt reuse.
+Both chat tokenizers gave the same input as the corresponding MLX folder.
+
+| GGUF | Gate and up / down | Quench Metal GiB | First ID ms / llama.cpp prompt ms | Decode IDs/s, Quench / llama.cpp |
+| --- | --- | ---: | ---: | ---: |
+| Qwen3-30B-A3B-Q2_K | Q2_K / Q3_K | 11.41 | 89 / 157 | 162.65 / 160.37 |
+| Qwen3.5-35B-A3B-UD-IQ2_M | IQ2_XXS / IQ3_XXS | 10.72 | 102 / 174 | 176.50 / 136.64 |
+
+Medians exclude loading. Quench used the second run with BF16 prefill
+and autotuning off. llama.cpp used one GPU slot and a 4,096-token context.
+Its server prompt timer and Quench's first-ID timer have different endpoints.
+Decode uses 63 intervals for both. The small Qwen3 difference needs more
+samples. Process footprints exclude some mapped weights, so they cannot
+stand in for the Metal allocation.
+
+On the [existing 4-bit checkpoints](#qwen-expert-comparisons), three rounds
+of 2,048 input and 128 output IDs used the same revisions and mlx-lm version
+as that comparison. Each cell gives `cf921f9`, this change and mlx-lm.
+Both native builds agreed on every first and second run.
+
+| Model | First ID ms | Decode IDs/s | Total s | MLX prefix |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen3 30B-A3B | 287 / 293 / 358 | 172.42 / 172.83 / 135.28 | 1.024 / 1.023 / 1.296 | 45 of 128 |
+| Qwen3.5 35B-A3B | 318 / 311 / 370 | 186.54 / 187.84 / 142.72 | 0.998 / 0.992 / 1.260 | 128 of 128 |
+
+Qwen3's first ID took 6 ms longer than on the baseline. Its continuation
+differs from mlx-lm after 45 IDs on both builds. [All 34 trials](../benchmarks/gguf-qwen-experts-2026-12-26.csv)
+include the revisions, input and output hashes, memory and timing details.
+Each had nominal temperature, normal pressure and zero swapouts.
+
 ## Qwen3.5 GatedDeltaNet prefill
 
 On December 26 the [2,048-ID prompt](#qwen-expert-comparisons) reached its

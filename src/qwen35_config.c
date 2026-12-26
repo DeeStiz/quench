@@ -94,6 +94,18 @@ static int format_of(const json_t *quantization, const char *module,
   return qd_affine_parse(quantization, module, NULL, out, error, size);
 }
 
+// Match the checkpoint reader's file precedence even when a folder holds
+// both exports. A config.json setting alone cannot opt an MLX file into GGML.
+static int gguf_source(const char *directory) {
+  char path[4096], file[NAME_MAX + 1], why[1];
+  struct stat info;
+  snprintf(path, sizeof path, "%s/model.safetensors.index.json", directory);
+  if (!stat(path, &info))
+    return 0;
+  snprintf(path, sizeof path, "%s/model.safetensors", directory);
+  return stat(path, &info) && qd_gguf_find(directory, file, why, sizeof why);
+}
+
 // A normalized top-k softmax router and one gated shared expert in every layer.
 static int check_moe(const q35_config *c, json_t *tc, const json_t *quant,
                      char *error, size_t size) {
@@ -121,6 +133,17 @@ static int check_moe(const q35_config *c, json_t *tc, const json_t *quant,
         c->moe_inter != 512 || c->inter != 512)
       return fail(error, size, "Qwen3.5 MoE EXL3 requires 8 of 256 experts, routed and shared "
                                "widths 512, hidden 2048");
+    return 0;
+  }
+  // GGUF uses 8-bit affine only for converted narrow matrices. Its
+  // expert banks are checked per tensor against their GGML block sizes.
+  if (c->gguf) {
+    json_t *gate = json_object_get(tc, "expert_gating_func");
+    json_t *scale = json_object_get(tc, "routed_scaling_factor");
+    json_t *shared = json_object_get(tc, "n_shared_experts");
+    if ((gate && json_integer_value(gate) != 1) || (scale && json_number_value(scale) != 1.0) ||
+        (shared && json_integer_value(shared) != 1))
+      return fail(error, size, "Qwen3.5 MoE requires a unit-scale softmax router and one shared expert");
     return 0;
   }
   if (!quant || c->quant_group != 64 || is_mixed(quant) ||
@@ -156,6 +179,7 @@ int q35_config_load(const char *directory, q35_config *c, char *error,
 
   const json_t *quant = quantization_of(root);
   c->exl3 = qd_exl3_config(root);
+  c->gguf = !c->exl3 && gguf_source(directory);
   if (!st && quant && !c->exl3) {
     // All packed matrices of a file have the same group size. With per-module
     // settings that is 64, and q35_manifest_check reads each matrix's own.
@@ -602,8 +626,8 @@ static int read_file(q35_manifest *m, const char *directory, const char *name,
   return q35_read_header(path, add_tensor, &x, error, size);
 }
 
-// The shared checkpoint index retains the first two dimensions. The byte
-// count recovers the third for the convolution and EXL3 code tiles.
+// The shared checkpoint index retains the first two dimensions. Recover
+// the last dimension of each bank from whole GGML blocks per output row.
 static int read_checkpoint(q35_manifest *m, const char *directory, char *error, size_t size) {
   if (!(m->checkpoint = qd_checkpoint_open(directory, error, size)) ||
       qd_checkpoint_runnable(m->checkpoint, error, size))
@@ -625,8 +649,18 @@ static int read_checkpoint(q35_manifest *m, const char *directory, char *error, 
                         : t->dtype == QD_TYPE_I32  ? "I32"
                                                    : "other";
     uint64_t shape[Q35_MAX_DIMS] = {t->rows, t->columns};
-    if (t->rank == 3 && t->rows && t->columns)
-      shape[2] = t->bytes / t->rows / t->columns / (t->dtype == QD_TYPE_F32 ? 4u : 2u);
+    if (t->rank == 3 && t->rows && t->columns) {
+      uint64_t row = t->bytes / t->rows / t->columns;
+      if (packed) {
+        uint64_t block, bytes;
+        if (!t->in_place || t->stored || t->bytes > UINT32_MAX ||
+            qg_type_geometry(t->dtype - (uint32_t)QD_TYPE_GGML, &block, &bytes) ||
+            t->bytes % t->rows || (t->bytes / t->rows) % t->columns || row % bytes ||
+            ckd_mul(&shape[2], row / bytes, block))
+          return fail(error, size, "%s: invalid packed GGUF expert bank", t->name);
+      } else
+        shape[2] = row / (t->dtype == QD_TYPE_F32 ? 4u : 2u);
+    }
     collect x = {m, t->shard, error, size};
     if (t->rank > Q35_MAX_DIMS)
       return fail(error, size, "%s: unexpected shape", t->name);
@@ -665,6 +699,7 @@ typedef struct {
   size_t size;
   int moe;
   int exl3, trellis;
+  uint32_t gate_type;
 } checker;
 
 // EXL3 replaces a logical .weight with several tensors. Claim exactly
@@ -722,8 +757,11 @@ static int expect(checker *k, uint32_t dims, uint32_t d0, uint32_t d1,
     ok = 1;
   int weight = len > 7 && !strcmp(name + len - 7, ".weight");
   int expert = k->moe && weight && strstr(name, ".mlp.");
-  if (expert && strcmp(t->dtype, "U32"))
+  int bank = expert && dims == 3;
+  if (expert && !k->m->checkpoint && strcmp(t->dtype, "U32"))
     return fail(k->error, k->size, "%s: expected packed U32 expert weights", name);
+  if (bank && k->m->checkpoint && t->bits < QD_TYPE_GGML)
+    return fail(k->error, k->size, "%s: expected packed GGUF expert weights", name);
   if (k->quantization && (dims == 2 || expert) && !strcmp(t->dtype, "U32") && weight) {
     char module[256];
     snprintf(module, sizeof module, "%.*s", (int)len - 7, name);
@@ -763,7 +801,14 @@ static int expect(checker *k, uint32_t dims, uint32_t d0, uint32_t d1,
     // What the kernels of affine_format.h take.
     if (dims == 2 && (d0 % 64 || d1 % 64 || (uint64_t)d0 * d1 > UINT32_MAX))
       return fail(k->error, k->size, "%s: no kernels for %s [%u, %u]", name, t->dtype, d0, d1);
-    ok = t->dims == 2 && dims == 2;
+    // The fused gate/up product has one unpacker. Down is independent.
+    if (bank && (t->dims != 3 || t->shape[0] != d0 || t->shape[1] != d1 || t->shape[2] != d2))
+      return fail(k->error, k->size, "%s: expected packed GGUF [%u, %u, %u]", name, d0, d1, d2);
+    if (bank && strstr(name, ".gate_proj."))
+      k->gate_type = t->bits;
+    if (bank && strstr(name, ".up_proj.") && t->bits != k->gate_type)
+      return fail(k->error, k->size, "%s: GGUF expert gate and up types must match", name);
+    ok = t->dims == dims && (dims == 2 || bank);
     t->scale_index = t->bias_index = (uint32_t)(t - k->m->tensors);
   }
   for (uint32_t i = 0; ok && i < dims; ++i)
@@ -794,8 +839,8 @@ int q35_manifest_check(const char *directory, const q35_config *c,
   struct stat info;
   snprintf(path, sizeof path, "%s/model.safetensors.index.json", directory);
   int st = 0;
-  if (c->exl3) {
-    if (l && l->present)
+  if (c->exl3 || c->gguf) {
+    if (c->exl3 && l && l->present)
       return fail(error, error_size, "Qwen3.5 EXL3 does not support loop sidecars");
     st = read_checkpoint(m, directory, error, error_size);
   } else if (!stat(path, &info)) {
@@ -828,10 +873,7 @@ int q35_manifest_check(const char *directory, const q35_config *c,
                 indexed, m->count);
   } else {
     snprintf(path, sizeof path, "%s/model.safetensors", directory);
-    char file[NAME_MAX + 1], why[256];
-    st = stat(path, &info) && qd_gguf_find(directory, file, why, sizeof why)
-             ? read_checkpoint(m, directory, error, error_size)
-             : read_file(m, directory, "model.safetensors", error, error_size);
+    st = read_file(m, directory, "model.safetensors", error, error_size);
   }
   uint32_t model_tensors = m->count;
   if (!st && l && l->loopres) {
@@ -868,7 +910,8 @@ int q35_manifest_check(const char *directory, const q35_config *c,
   // q35_config_load has checked the file; this is for its per-module widths.
   snprintf(path, sizeof path, "%s/config.json", directory);
   json_t *root = qd_load_model_json(path, 0, NULL);
-  checker k = {m, quantization_of(root), error, error_size, c->experts != 0, c->exl3, 0};
+  checker k = {.m = m, .quantization = quantization_of(root), .error = error,
+               .size = error_size, .moe = c->experts != 0, .exl3 = c->exl3};
   uint32_t H = c->hidden, V = c->vocab, I = c->inter, cd = q35_conv_dim(c);
   uint32_t vd = q35_value_dim(c), q = c->n_heads * c->head_dim;
   uint32_t kv = c->n_kv * c->head_dim;

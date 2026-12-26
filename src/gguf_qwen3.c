@@ -22,6 +22,14 @@ static const qd_gguf_name k_layer_names[] = {
     {.from = "ffn_gate.weight", .to = "mlp.gate_proj.weight", .group = 64},
     {.from = "ffn_up.weight", .to = "mlp.up_proj.weight", .group = 64},
     {.from = "ffn_down.weight", .to = "mlp.down_proj.weight", .group = 64},
+    // Qwen3-MoE replaces the three dense projections with a router and packed banks.
+    {.from = "ffn_gate_inp.weight", .to = "mlp.gate.weight", .group = 64},
+    {.from = "ffn_gate_exps.weight", .to = "mlp.switch_mlp.gate_proj.weight",
+     .change = QD_GGUF_IN_PLACE},
+    {.from = "ffn_up_exps.weight", .to = "mlp.switch_mlp.up_proj.weight",
+     .change = QD_GGUF_IN_PLACE},
+    {.from = "ffn_down_exps.weight", .to = "mlp.switch_mlp.down_proj.weight",
+     .change = QD_GGUF_IN_PLACE},
     {0},
 };
 
@@ -38,6 +46,16 @@ static json_t *config(const qg_file *g) {
       {"rope.freq_base", "rope_theta"},
       {0},
   };
+  static const qd_gguf_setting experts[] = {
+      {"expert_count", "num_experts"},
+      {"expert_used_count", "num_experts_per_tok"},
+      {"expert_feed_forward_length", "moe_intermediate_size"},
+      {"expert_shared_count", "n_shared_experts"},
+      {"expert_gating_func", "expert_gating_func"},
+      {"expert_weights_norm", "norm_topk_prob"},
+      {"expert_weights_scale", "routed_scaling_factor"},
+      {0},
+  };
   static const qd_gguf_setting scaling[] = {
       {"rope.scaling.type", "rope_type"},
       {"rope.scaling.factor", "factor"},
@@ -49,10 +67,16 @@ static json_t *config(const qg_file *g) {
       {"rope.scaling.truncate", "truncate"},
       {0},
   };
-  json_t *c = json_pack("{s:s,s:[s],s:b}", "model_type", "qwen3", "architectures",
-                        "Qwen3ForCausalLM", "tie_word_embeddings",
+  int moe = !strcmp(qg_architecture(g), "qwen3moe");
+  json_t *c = json_pack("{s:s,s:[s],s:b}", "model_type", moe ? "qwen3_moe" : "qwen3",
+                        "architectures", moe ? "Qwen3MoeForCausalLM" : "Qwen3ForCausalLM",
+                        "tie_word_embeddings",
                         !qd_gguf_tensor(g, "output.weight", NULL));
   if (!c || qd_gguf_settings(c, g, settings))
+    goto fail;
+  // Normalized top-k is implicit in qwen3moe unless the file says otherwise.
+  if (moe && (json_object_set_new(c, "norm_topk_prob", json_true()) ||
+              qd_gguf_settings(c, g, experts)))
     goto fail;
   const qg_kv *type = qd_gguf_value(g, "rope.scaling.type");
   if (type && type->type == QG_META_STRING && strcmp(type->val.str, "none")) {
@@ -68,6 +92,14 @@ fail:
 
 const qd_gguf_family qd_gguf_qwen3 = {
     .architecture = "qwen3",
+    .names = k_names,
+    .layers = "model.layers.",
+    .layer_names = k_layer_names,
+    .config = config,
+};
+
+const qd_gguf_family qd_gguf_qwen3moe = {
+    .architecture = "qwen3moe",
     .names = k_names,
     .layers = "model.layers.",
     .layer_names = k_layer_names,

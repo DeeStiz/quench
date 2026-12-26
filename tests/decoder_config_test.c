@@ -2,6 +2,7 @@
 // check of the tensors on small files, and what both have to refuse (no GPU, no
 // model).
 #include "../src/decoder_config.h"
+#include "gguf_writer.h"
 
 #include <assert.h>
 #include <math.h>
@@ -247,6 +248,64 @@ static void check_file(const tensors t, const char *why) {
   check_tensors(&h, &t, config, why);
 }
 
+// The packed banks are the only quantized tensors here, so there are no MLX
+// scale tables. Each bad shape is still a valid GGUF tensor in its own right.
+enum gguf_case {
+  VALID, MISMATCH, UNSUPPORTED, WRONG_WIDTH, WRONG_AXES, SIGMOID, SHARED, UNNORMALIZED, SCALED
+};
+
+static void check_gguf(enum gguf_case which, const char *why) {
+  enum { H = 64, F = 128, E = 16 };
+  writer w = new_writer("qwen3moe");
+  set_int(&w, "qwen3moe.block_count", 1);
+  set_int(&w, "qwen3moe.embedding_length", H);
+  set_int(&w, "qwen3moe.feed_forward_length", F);
+  set_int(&w, "qwen3moe.attention.head_count", 1);
+  set_int(&w, "qwen3moe.context_length", 1024);
+  set_float(&w, "qwen3moe.rope.freq_base", 1e6f);
+  set_float(&w, "qwen3moe.attention.layer_norm_rms_epsilon", 1e-6f);
+  set_int(&w, "qwen3moe.expert_count", E);
+  set_int(&w, "qwen3moe.expert_used_count", 2);
+  set_int(&w, "qwen3moe.expert_feed_forward_length", F);
+  if (which == SIGMOID)
+    set_int(&w, "qwen3moe.expert_gating_func", 2);
+  if (which == SHARED)
+    set_int(&w, "qwen3moe.expert_shared_count", 1);
+  if (which == UNNORMALIZED) {
+    set(&w, "qwen3moe.expert_weights_norm", QG_META_BOOL);
+    put(&w.settings, &(uint8_t){0}, 1);
+  }
+  if (which == SCALED)
+    set_float(&w, "qwen3moe.expert_weights_scale", 2.0f);
+  const char *norms[] = {"output_norm.weight", "blk.0.attn_norm.weight", "blk.0.ffn_norm.weight",
+                         "blk.0.attn_q_norm.weight", "blk.0.attn_k_norm.weight"};
+  const char *matrices[] = {"token_embd.weight", "blk.0.attn_q.weight", "blk.0.attn_k.weight",
+                            "blk.0.attn_v.weight", "blk.0.attn_output.weight"};
+  for (size_t i = 0; i < sizeof norms / sizeof *norms; ++i)
+    tensor(&w, norms[i], QG_TYPE_BF16, 0, H, NULL, H * 2);
+  for (size_t i = 0; i < sizeof matrices / sizeof *matrices; ++i)
+    tensor(&w, matrices[i], QG_TYPE_BF16, H, H, NULL, H * H * 2);
+  tensor(&w, "blk.0.ffn_gate_inp.weight", QG_TYPE_F32, H, E, NULL, H * E * 4);
+  bank_tensor(&w, "blk.0.ffn_gate_exps.weight", QG_TYPE_Q4_0, H, F, E, NULL, E * F * H / 32 * 18);
+  bank_tensor(&w, "blk.0.ffn_down_exps.weight", QG_TYPE_Q8_0, F, H, E, NULL, E * H * F / 32 * 34);
+  uint32_t up = which == MISMATCH ? QG_TYPE_Q8_0 : which == UNSUPPORTED ? QG_TYPE_Q4_1 : QG_TYPE_Q4_0;
+  uint64_t shape[] = {which == WRONG_WIDTH ? H / 2 : H, which == WRONG_AXES ? E : F,
+                      which == WRONG_AXES ? F : E};
+  uint64_t bytes;
+  assert(!qg_tensor_bytes(up, 3, shape, NULL, &bytes));
+  bank_tensor(&w, "blk.0.ffn_up_exps.weight", up, shape[0], shape[1], shape[2], NULL, bytes);
+  char path[256];
+  snprintf(path, sizeof path, "%s/model.gguf", directory);
+  finish(&w, path);
+  *error = 0;
+  int status = qd_decoder_validate_checkpoint(directory, error, sizeof error);
+  unlink(path);
+  if (why ? !status || !strstr(error, why) : status) {
+    fprintf(stderr, "GGUF: expected '%s', got '%s'\n", why ? why : "", error);
+    exit(1);
+  }
+}
+
 // Two layers of GLM, the second with experts. bits 0 leaves the banks unpacked.
 static void check_glm(const tensors t, const char *why) {
   enum { H = 512, F = 512, V = 128, HEADS = 4, RANK = 64, E = 16, EF = 64 };
@@ -401,6 +460,15 @@ int main(void) {
   check_file((tensors){.moe = true, .bits = 4, .scales = "F16"}, "BF16 scales and biases");
   check_file((tensors){.moe = true, .bits = 4, .extra = "model.layers.0.mlp.shared_experts.up_proj"},
              "tensors, but this decoder uses");
+  check_gguf(VALID, NULL);
+  check_gguf(MISMATCH, "matching gate and up formats");
+  check_gguf(UNSUPPORTED, "up_proj.weight: expected packed GGML");
+  check_gguf(WRONG_WIDTH, "up_proj.weight: expected packed GGML");
+  check_gguf(WRONG_AXES, "up_proj.weight: expected packed GGML");
+  check_gguf(SIGMOID, "expert_gating_func");
+  check_gguf(SHARED, "n_shared_experts");
+  check_gguf(UNNORMALIZED, "norm_topk_prob");
+  check_gguf(SCALED, "routed_scaling_factor");
 
   // Qwen3-0.6B has tied embeddings in config but a separate 6-bit head.
   check_file((tensors){.qk_norm = true, .words = 64, .tied = true, .head_bits = 6,

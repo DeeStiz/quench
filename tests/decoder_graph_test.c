@@ -1,6 +1,7 @@
 // The shared decoder's graph for Qwen3 dense and MoE, Llama 3.2 and GLM-4.7-Flash:
 // what a step records and whether a primed pool holds every later step (no GPU).
 #include "../src/decoder_graph.h"
+#include "../src/gguf.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -39,6 +40,33 @@ static void known(const char *kernel) {
     return;
   fprintf(stderr, "no kernel is called %s\n", kernel);
   exit(1);
+}
+
+// Qwen3-30B-A3B Q2_K has a BF16 router after loading and Q3_K down projections.
+static void check_packed_experts(qd_decoder_graph *f, qd_op *ops, uint8_t *plan) {
+  for (uint32_t i = 0; i < f->c.layers; ++i) {
+    qd_expert_layer *l = &f->layer[i].experts;
+    l->router = (qd_matrix){.weight = l->router.weight};
+    qd_matrix *bank[] = {&l->gate, &l->up, &l->down};
+    for (int j = 0; j < 3; ++j) {
+      bank[j]->bits = QD_TYPE_GGML + (j == 2 ? QG_TYPE_Q3_K : QG_TYPE_Q2_K);
+      bank[j]->scales = bank[j]->biases = bank[j]->weight;
+    }
+  }
+  const uint32_t sizes[] = {1, VERIFY, CHUNK};
+  for (size_t i = 0; i < sizeof sizes / sizeof *sizes; ++i) {
+    uint32_t rows = sizes[i], n;
+    qd_decoder_output output = rows == VERIFY ? QD_DECODER_VERIFY : QD_DECODER_LAST;
+    assert(!qd_decoder_graph_build(f, 0, rows, output, ops, QD_DECODER_MAX_OPS, &n));
+    const char *glu = rows == CHUNK ? "affine_staged_q2_k_glu_dual32" : "expert_glu_q2_k";
+    const char *down = rows == CHUNK ? "affine_staged_q3_k" : "expert_down_q3_k";
+    assert(count_ops(ops, n, glu) == f->c.layers);
+    assert(count_ops(ops, n, down) == f->c.layers);
+    assert(count_ops(ops, n, "expert_route_softmax") == f->c.layers);
+    assert(!qd_plan_ops(ops, n, plan));
+    for (uint32_t j = 0; j < n; ++j)
+      known(ops[j].kernel);
+  }
 }
 
 static void check(uint32_t hidden, uint32_t inter, uint32_t heads, uint32_t kv_heads,
@@ -139,6 +167,8 @@ static void check(uint32_t hidden, uint32_t inter, uint32_t heads, uint32_t kv_h
           if (!strcmp(ops[i].kernel, "decoder_heads") || !strcmp(ops[i].kernel, "decoder_kv_heads"))
             assert(ops[i].params[3] == qk_norm && ops[i].buffers[2] == f->frequencies);
       }
+  if (moe)
+    check_packed_experts(f, ops, plan);
   assert(f->scratch.bytes == bytes); // the primed pool holds every shape
   assert(qd_decoder_graph_build(f, CAPACITY, 1, QD_DECODER_LAST, ops, QD_DECODER_MAX_OPS, &n));
   assert(strstr(f->error, "position 4096 of 4096"));

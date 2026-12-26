@@ -83,6 +83,11 @@ static int matrix(decoder *e, qd_decoder_matrix *out, const char *stem, const ch
   const qd_bound_tensor *t = bound(e, full), *s = NULL, *b = NULL;
   if (!t)
     return -1;
+  if (t->rank == 3 && t->dtype >= QD_TYPE_GGML) {
+    *out = (qd_decoder_matrix){.weight = t->handle, .scales = t->handle, .biases = t->handle,
+                               .format = qd_affine_packed(t->dtype)};
+    return 0;
+  }
   if (t->dtype == QD_TYPE_F16) {
     *out = (qd_decoder_matrix){.weight = t->handle, .half_weight = true};
     return 0;

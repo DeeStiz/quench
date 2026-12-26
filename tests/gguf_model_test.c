@@ -236,6 +236,43 @@ static void test_tensors(void) {
   qd_checkpoint_close(c);
 }
 
+static void test_expert_banks(void) {
+  const char *dir = folder("banks");
+  // A non-square bank catches accidental reversal of input and output dimensions.
+  for (int hybrid = 0; hybrid <= 1; ++hybrid) {
+    writer w = new_writer(hybrid ? "qwen35moe" : "qwen3moe");
+    add_tokenizer(&w, hybrid ? "qwen35" : "qwen2");
+    set_int(&w, hybrid ? "qwen35moe.block_count" : "qwen3moe.block_count", 1);
+    set_int(&w, hybrid ? "qwen35moe.expert_count" : "qwen3moe.expert_count", 16);
+    uint64_t bytes;
+    uint32_t type = hybrid ? QG_TYPE_IQ2_S : QG_TYPE_Q2_K;
+    uint8_t *packed = fill(type, 16 * 512 * WIDTH, &bytes);
+    bank_tensor(&w, "blk.0.ffn_gate_exps.weight", type, WIDTH, 512, 16, packed, bytes);
+    finish(&w, in("banks", "a.gguf"));
+
+    json_error_t e;
+    json_t *root = qd_load_model_json(in("banks", "config.json"), 0, &e);
+    assert(root && !strcmp(json_string_value(json_object_get(root, "model_type")),
+                           hybrid ? "qwen3_5_moe" : "qwen3_moe"));
+    json_t *text = hybrid ? json_object_get(root, "text_config") : root;
+    assert(json_integer_value(json_object_get(text, "num_experts")) == 16);
+    json_decref(root);
+
+    qd_checkpoint *c = qd_checkpoint_open(dir, g_error, sizeof g_error);
+    assert(c && !qd_checkpoint_runnable(c, g_error, sizeof g_error));
+    const char *name = hybrid ? "language_model.model.layers.0.mlp.switch_mlp.gate_proj.weight"
+                              : "model.layers.0.mlp.switch_mlp.gate_proj.weight";
+    const qd_tensor *t = find(c, name);
+    assert(t->rank == 3 && t->rows == 16 && t->columns == 512 && t->bytes == bytes);
+    assert(t->in_place && !t->stored && t->dtype == QD_TYPE_GGML + type);
+    void *read = read_tensor(c, dir, name);
+    assert(!memcmp(read, packed, bytes));
+    free(read);
+    free(packed);
+    qd_checkpoint_close(c);
+  }
+}
+
 static void test_unpack(void) {
   enum { VALUES = 4096 };
   uint16_t out[VALUES];
@@ -382,7 +419,8 @@ static void test_folders(void) {
 
 // quench list shows the folders that a family here can read, with all parts.
 static void test_found(void) {
-  static const char *const want[] = {"affine", "packed", "plain", "settings-first", "split", "unknown"};
+  static const char *const want[] = {"affine", "banks", "packed", "plain", "settings-first",
+                                     "split", "unknown"};
   qd_found_model *found = NULL;
   uint32_t count = qd_find_models_in(g_root, &found);
   assert(count == sizeof want / sizeof *want);
@@ -875,6 +913,7 @@ int main(void) {
   assert(mkdtemp(g_root));
   test_settings();
   test_tensors();
+  test_expert_banks();
   test_unpack();
   test_affine();
   test_folders();
@@ -890,10 +929,10 @@ int main(void) {
       "beside/draft.gguf", "beside/other.gguf", "split/m-00001-of-00002.gguf",
       "split/m-00002-of-00002.gguf", "settings-first/m-00001-of-00002.gguf",
       "settings-first/m-00002-of-00002.gguf", "unknown/a.gguf", "other/a.gguf", "rules/a.gguf",
-      "qwen4/a.gguf", "qwen4-affine/a.gguf", "ngrams/a.gguf", "nemochonk/a.gguf", "values"};
+      "qwen4/a.gguf", "qwen4-affine/a.gguf", "ngrams/a.gguf", "nemochonk/a.gguf", "banks/a.gguf", "values"};
   static const char *const folders[] = {"plain", "packed", "affine", "beside", "split", "unknown", "settings-first",
                                         "other", "empty", "rules", "qwen4", "qwen4-affine", "ngrams",
-                                        "nemochonk"};
+                                        "nemochonk", "banks"};
   for (size_t i = 0; i < sizeof files / sizeof *files; ++i)
     assert(!unlink(in(files[i], "")));
   for (size_t i = 0; i < sizeof folders / sizeof *folders; ++i)

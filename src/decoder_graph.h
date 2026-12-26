@@ -24,8 +24,8 @@ typedef enum {
   QD_DECODER_VERIFY, // every row's
 } qd_decoder_output;
 
-// MLX affine, BF16, F16, or EXL3. For EXL3 the handles refer to
-// trellis words and the input and output Hadamard diagonals, respectively.
+// MLX affine, BF16, F16, packed GGML or EXL3. Packed banks repeat their
+// single handle. EXL3 uses trellis words and the two Hadamard diagonals.
 typedef struct {
   uint32_t weight, scales, biases;
   qd_affine format;
