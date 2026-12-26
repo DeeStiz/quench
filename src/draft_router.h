@@ -15,7 +15,7 @@ typedef enum {
 
 typedef struct {
   router_policy policy;
-  uint32_t d, m, c, switches, proposed, accepted;
+  uint32_t d, m, c, s, switches, proposed, accepted;
   uint32_t recent, passes, burst;
   char last;
   int retired, ready;
@@ -113,6 +113,15 @@ static inline int router_candidate(const draft_router *r, uint32_t room, int cop
   return r->last == 'd' && r->ready && room >= 3 && !copying && !r->retired;
 }
 
+static inline int router_selected(const draft_router *r, uint32_t room, int copying) {
+  if (r->policy != ROUTE_LEARNED || !router_candidate(r, room, copying))
+    return 0;
+  double score = r->weights[0];
+  for (unsigned i = 0; i < ROUTER_FEATURES; ++i)
+    score += r->weights[i + 1] * r->features[i];
+  return isfinite(score) && score > 0;
+}
+
 // Track the last eight DFlash2 spans, four bits per span. A failed MTP
 // burst must see fresh DFlash2 evidence before another trial.
 static inline int router_mtp(const draft_router *r, uint32_t room, int copying) {
@@ -120,14 +129,8 @@ static inline int router_mtp(const draft_router *r, uint32_t room, int copying) 
     return 0;
   if (r->policy == ROUTE_COLLECT)
     return 0;
-  if (r->policy == ROUTE_LEARNED) {
-    if (!router_candidate(r, room, copying))
-      return 0;
-    double score = r->weights[0];
-    for (unsigned i = 0; i < ROUTER_FEATURES; ++i)
-      score += r->weights[i + 1] * r->features[i];
-    return isfinite(score) && score > 0;
-  }
+  if (r->policy == ROUTE_LEARNED)
+    return router_selected(r, room, copying);
   if (r->policy == ROUTE_STRESS)
     return (r->d + r->m) % 2;
   if (r->burst)
@@ -155,7 +158,10 @@ static inline void router_observe(draft_router *r, char kind, uint32_t proposed,
     // Stay on MTP for at most four passes, returning on a miss.
     r->burst = accepted && r->burst < 3 ? r->burst + 1 : 0;
   } else {
-    ++r->c;
+    if (kind == 's')
+      ++r->s;
+    else
+      ++r->c;
     r->burst = r->passes = r->recent = 0;
     // Wide copies bypass the eight-row MTP fold buffer. Never read a
     // stale head after that point in this fixed-length generation.

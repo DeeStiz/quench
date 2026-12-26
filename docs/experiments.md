@@ -2,6 +2,81 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Trained Qwen4 single-row routing
+
+**Keep stock DFlash2.** On December 26, 2026 the calibrated selector
+reached 252.12 tokens/s across seven non-copy prompts, 0.6% behind
+stock. It chose single rows only on prose. There it needed 498 target
+passes against 490 for stock, and throughput fell 1.8%. The more
+aggressive ranking needed 516 passes. Both cleared 300 tokens/s on code,
+where neither skipped any drafts. Small differences on code give no
+evidence for a routing speedup.
+
+[Timed trials](../benchmarks/qwen4-rows-2026-12-26.csv) cover 64 fresh
+processes with two runs per arm and prompt in reverse order. Each
+alternative matched all **4,112 stock IDs**. Each rate pools 256 decode
+IDs per run over decode wall time, excluding the first ID from prefill.
+The last column gives deliberate single rows for calibrated and ranked
+policies respectively, summed over both runs.
+
+| Workload | Stock | Adaptive MTP | Calibrated | Ranked | Single rows |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Three coding prompts | 312.68 | 305.10 | 313.30 | 314.42 | 0 / 0 |
+| Two prose prompts | 171.49 | 169.69 | 168.35 | 168.19 | 22 / 48 |
+| Two reasoning prompts | 315.44 | 313.40 | 317.02 | 307.55 | 0 / 2 |
+| All non-copy prompts | 253.65 | 249.99 | 252.12 | 250.57 | 22 / 50 |
+| Repeated text | 1,017.90 | 1,028.40 | 1,028.84 | 1,044.41 | 0 / 0 |
+
+The bicycle explanation gained 16.7% with [hindsight](#qwen4-draft-selection-with-hindsight).
+That schedule knew the reference output and used 50 single rows.
+Here the calibrated policy chose seven per run and the ranking chose
+11. Stock reached 177.37 tokens/s, calibrated 173.75 and ranked 174.41.
+
+### Single-row training and controls
+
+The [single-row driver](benchmarks.md#training-dflash2-versus-one-target-row)
+fit 535 decisions on ten prompts. On four separate calibration prompts
+the temperature was 2 and the cutoff 0.70. Ten of 260 opportunities
+qualified, four saved time and none differed from the reference.
+Estimated aggregate savings were 3.54 ms. The ranked diagnostic used
+the 90th percentile of calibration scores as its cutoff.
+
+On four more prompts the calibrated policy selected 22 of 291
+opportunities and the ranking selected 45. Each selected one prediction
+that differed from the reference. Estimated savings were 14.8 and 50.3 ms,
+against 1.4 and 4.5 ms on average for 1,000 random selections matching
+each count per prompt (one-sided Monte Carlo p = 0.241 and 0.057).
+These estimates price individual decisions on forced trajectories.
+They did not predict the timing of free generation. The full ID matches
+apply only to the measured prompts and settings.
+
+The following means cover 14 non-copy processes per arm. Times are in
+milliseconds and peaks in decimal MB. Metal and process memory overlap.
+All 36 probes and 64 timed processes had nominal thermal endpoints,
+normal memory pressure and no swap-outs.
+
+| Arm | Setup | First ID | Decode | Full process | CPU | Peak MB | Metal MB | Target passes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Stock | 534.4 | 74.6 | 1,009.3 | 1,744.1 | 733.8 | 1,276.7 | 22,035.9 | 1,064 |
+| Adaptive MTP | 552.2 | 75.9 | 1,024.0 | 1,779.3 | 758.5 | 1,281.3 | 22,549.5 | 1,074 |
+| Calibrated | 535.9 | 74.4 | 1,015.4 | 1,751.1 | 752.2 | 1,276.9 | 22,035.9 | 1,072 |
+| Ranked | 535.2 | 73.6 | 1,021.7 | 1,760.4 | 739.6 | 1,276.8 | 22,035.9 | 1,092 |
+
+Use revision `04e5dbe10dd7` and the [same hardware, checkpoints,
+settings and hash conventions](#routing-trial-inputs) as the adaptive
+trial. In the CSV, `learned` is calibrated and `singles` counts deliberate
+skips. Retraining can change the coefficients because the labels use
+measured time.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Stock | `a92f575ce47cdd8c48cd397f125b06a28e64dd08ca050702d0ce43cbc69ffa21` |
+| Adaptive MTP | `ff2501726cfd08ae2022ee37c3646fe4148a1d04e35f85f39c7744c86418a9ad` |
+| Row router | `ef6d620db27e7282793d540ede620ec15570160d78663483138289b52be807e5` |
+| Block probe | `3c958e1cdf4d79903b5e168c514718bbaeb73f32dabd7b1f2db0e8df64fb1610` |
+| Calibrated policy | `e0b73ec6f935e3bd47d7ef572b9024c3113499b9a68296a11e0381889f3b6a3e` |
+| Ranked policy | `d54a74a15470b4cf85c9bab5531b1c0e72357da07afea963de35394f4abfabc1` |
+
 ## Trained Qwen4 DFlash2 and MTP router
 
 **Keep stock DFlash2.** On December 26, 2026 the trained ranking reached

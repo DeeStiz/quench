@@ -11,17 +11,18 @@ RIDGE = 20.0
 STEPS = 80
 
 
-def examples(lines, trace):
+def examples(lines, trace, *, single=False):
     # Each label prices the two proposals at the same generated offset.
     # Pool times by width within the prompt to damp submission jitter.
     tokens = len(trace) + 1
+    min_room = 2 if single else 3
     rows, prices = [], {}
     end = 2
     for line in lines:
         _, offset, width, span, seconds, *values = line.split()
         at, width, span, seconds = int(offset), int(width), int(span), float(seconds)
         x = list(map(float, values))
-        if (not end <= at <= tokens - 3 or not 1 <= span <= width <= min(8, tokens - at)
+        if (not end <= at <= tokens - min_room or not 1 <= span <= width <= min(8, tokens - at)
                 or len(x) != FEATURES or not all(map(math.isfinite, x))
                 or not 0 < seconds < math.inf):
             raise ValueError("invalid DFlash2 training example")
@@ -29,13 +30,18 @@ def examples(lines, trace):
         rows.append((at, width, span, x))
         prices.setdefault(width, []).append(seconds)
     price = {w: median(times) for w, times in prices.items()}
-    mtp = median(sec for _, kind, width, _, _, sec in trace if kind == "m" and width == 3)
+    if single:
+        for i, (at, kind, width, span, _, sec) in enumerate(trace, 1):
+            if (at, kind, width, span) != (i, "s", 1, 1) or not 0 < sec < math.inf:
+                raise ValueError("expected a dense single-row trace")
+    route, size = ("s", 1) if single else ("m", 3)
+    alternate = median(sec for _, kind, width, _, _, sec in trace if kind == route and width == size)
     result = []
     for at, width, span, x in rows:
-        offset, kind, w, m_span, exact, _ = trace[at - 1]
-        if offset != at or kind != "m" or w != 3:
-            raise ValueError("missing depth-two MTP label")
-        result.append((x, span, price[width], m_span, mtp, exact))
+        offset, kind, w, alt_span, exact, _ = trace[at - 1]
+        if offset != at or kind != route or w != size:
+            raise ValueError("missing alternate draft label")
+        result.append((x, span, price[width], alt_span, alternate, exact))
     return result
 
 
@@ -46,20 +52,27 @@ class _Probe(NamedTuple):
     exact: bool
 
 
-def _probe(row):
-    x, d_span, d_seconds, m_span, m_seconds, exact = row
+def _switch_cost(single):
+    # Single rows keep DFlash2 resident and do not switch draft heads.
+    return 0.0 if single else SWITCH_SECONDS
+
+
+def _probe(row, single=False):
+    x, d_span, d_seconds, alt_span, alt_seconds, exact = row
     if (len(x) != FEATURES or type(exact) is not bool
-            or any(type(n) is not int or n <= 0 for n in (d_span, m_span))
+            or any(type(n) is not int or n <= 0 for n in (d_span, alt_span))
+            or (single and alt_span != 1)
             or any(type(v) not in (float, int) or not math.isfinite(v)
-                   for v in (*x, d_seconds, m_seconds))
-            or d_seconds <= 0 or m_seconds <= 0):
+                   for v in (*x, d_seconds, alt_seconds))
+            or d_seconds <= 0 or alt_seconds <= 0):
         raise ValueError("invalid paired draft probe")
     d = d_seconds / d_span
-    m = (m_seconds + SWITCH_SECONDS) / m_span
+    cost = alt_seconds + _switch_cost(single)
+    alt = cost / alt_span
     # Symmetric relative advantage limits the influence of timing outliers.
     # A divergent proposal gets the worst target and vetoes a calibration switch.
-    advantage = (d - m) / max(d, m) if exact else -1.0
-    saving = (d - m) * m_span if exact else -(m_seconds + SWITCH_SECONDS)
+    advantage = (d - alt) / max(d, alt) if exact else -1.0
+    saving = (d - alt) * alt_span if exact else -cost
     if not math.isfinite(saving):
         raise ValueError("nonfinite draft saving")
     return _Probe(x, advantage, saving, exact)
@@ -115,16 +128,17 @@ def _train(probes):
     return [weights[0] - _dot(centers, slopes), *slopes]
 
 
-def fit(train, calibration):
-    """Return raw [bias, *slopes] for a strict positive MTP decision and metrics.
+def fit(train, calibration, *, single=False):
+    """Return raw [bias, *slopes] for a strict positive switch decision and metrics.
 
     Supply prompt-disjoint groups of (features, DFlash2 span, DFlash2 seconds,
-    MTP span, MTP seconds, exact). Reserve evaluation prompts for live runs.
+    alternate span, alternate seconds, exact). The alternate is a single
+    target row when single=True and depth-two MTP otherwise.
     """
     if not train or not calibration:
         raise ValueError("need both training and calibration probes")
-    weights = _train([_probe(row) for row in train])
-    probes = [_probe(row) for row in calibration]
+    weights = _train([_probe(row, single) for row in train])
+    probes = [_probe(row, single) for row in calibration]
     scores = [weights[0] + _dot(weights[1:], row.features) for row in probes]
     if not all(map(math.isfinite, [*weights, *scores])):
         raise ValueError("nonfinite draft fit")
@@ -138,7 +152,7 @@ def fit(train, calibration):
 
     temperature = min((0.025, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0), key=loss)
     # Prefer fewer switches on ties. Savings extrapolate DFlash2 cost per
-    # ID over each MTP span and are only an offline calibration estimate.
+    # ID over each alternate span and are only an offline calibration estimate.
     best = 0.0
     threshold = None
     selected = wins = 0
@@ -154,14 +168,14 @@ def fit(train, calibration):
             wins = sum(row.saving > 0 for row in chosen)
             policy = [weights[0] - cutoff, *weights[1:]]
     return policy, dict(train=len(train), calibration=len(probes),
-                        switch_seconds=SWITCH_SECONDS, ridge=RIDGE,
+                        switch_seconds=_switch_cost(single), ridge=RIDGE,
                         raw_weights=weights, optimizer_steps=STEPS,
                         temperature=temperature, log_loss=loss(temperature),
                         threshold=threshold, fallback=threshold is None,
                         selected=selected, wins=wins, estimated_seconds_saved=best)
 
 
-def control(weights, groups):
+def control(weights, groups, *, single=False):
     """Compare an exported gate with matched random choices on fresh prompts."""
     if len(weights) != FEATURES + 1 or not all(map(math.isfinite, weights)):
         raise ValueError("invalid control weights")
@@ -169,7 +183,7 @@ def control(weights, groups):
     rng = random.Random(seed)
     selected, strata = [], []
     for group in groups:
-        probes = [_probe(row) for row in group]
+        probes = [_probe(row, single) for row in group]
         chosen = [row for row in probes if weights[0] + _dot(weights[1:], row.features) > 0]
         selected.extend(chosen)
         strata.append(([row.saving for row in probes], len(chosen)))
