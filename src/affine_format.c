@@ -196,11 +196,11 @@ int qd_affine_select(qd_affine f, uint32_t k, uint32_t n, uint32_t m,
       (uint64_t)m * n > UINT32_MAX)
     return -1;
   const char *const *names = k_kernels[at];
-  int short_tile = m <= 16u;
+  int short_tile = m <= 16u && at < MLX_FORMATS;
   if (request == QD_PROJECT_DEFAULT)
     request = m <= QD_AFFINE_ROWS ? QD_PROJECT_EXACT
-              : short_tile && at < MLX_FORMATS ? QD_PROJECT_TILE16
-                                                : QD_PROJECT_TILE64;
+              : short_tile        ? QD_PROJECT_TILE16
+                                  : QD_PROJECT_TILE64;
   switch (request) {
   case QD_PROJECT_EXACT: {
     if (m > 8u)
@@ -214,7 +214,7 @@ int qd_affine_select(qd_affine f, uint32_t k, uint32_t n, uint32_t m,
     return 0;
   }
   case QD_PROJECT_TILE16:
-    if (!short_tile)
+    if (m > 16u)
       return -1;
     set(op, at < MLX_FORMATS ? names[QD_AFFINE_TILE] : k_packed_short[at - MLX_FORMATS], 5,
         (uint32_t[6]){k, n, f.bits, f.group, m}, n / 32u, 1u, at < MLX_FORMATS ? 256u : 32u);
