@@ -2,6 +2,46 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## December 25, 2026: ftlc instead of clang
+
+**Not usable for Quench today.** [ftlc](https://github.com/rysana-os/ftlc) 0.4.22 is a new C23 and C++23 compiler. It builds the portable C faster than clang and the results are right, but the programs are mostly slower, and it can't build the engine:
+
+- **Objective-C** is not in its documentation, and 14 source files need it, among them the Metal ones.
+- **It links only what it compiled itself**, so its objects can't be joined with clang's.
+- **No `arm_neon.h`.** `src/dflash.c` and `src/fish_text.c` need it.
+- **macOS** is experimental, without a binary, and its source [doesn't build there](https://github.com/rysana-os/ftlc/issues/4) unpatched.
+
+Token speed would hardly change in any case, because most of that time is spent in Metal shaders.
+
+**Portable C on Linux.** The 74 test and tool programs of `make portable-test`, on an M1 Pro with Linux 7.3, against clang 23.1.5 and GCC 16.1.1. ftlc built 71 of them once it had a `scandir`, which its library lacks. The other three need `arm_neon.h`. All 73 test commands that could run ended with the same exit code as with clang, and `quench check` printed the same plans.
+
+| Seconds, lowest and highest of three | clang `-O2` | GCC `-O2` | ftlc |
+| --- | ---: | ---: | ---: |
+| 71 programs from scratch | 4.0–4.2 | 6.8 | 2.8–3.0 |
+| The same after a change to `src/gguf.c` | 0.40–0.50 | 0.46–0.55 | 1.7–1.8 |
+| `build/quench` from scratch | 1.9 | 3.0–3.1 | 0.9–1.1 |
+| `build/quench` after that change | 0.27–0.30 | 0.34–0.41 | 0.45–0.48 |
+
+ftlc does its work when it links, so a small change costs a whole program each time. It makes the same code at `-O2` and `-O3`.
+
+| Best time on one core | clang `-O2` | GCC `-O2` | ftlc |
+| --- | ---: | ---: | ---: |
+| Unpack 4.2 million Q4_K weights | 4.3 ms | 7.5 ms | 7.2 ms |
+| Q3_K | 7.4 ms | 8.8 ms | 9.0 ms |
+| IQ3_S | 5.5 ms | 20.1 ms | 12.3 ms |
+| Load a tokenizer with 30,026 IDs | 19.6 ms | 16.9 ms | 13.4 ms |
+| Encode 6.6 MB of text | 125 ms | 134 ms | 124 ms |
+| Pick a token, top-k 20, 151,936 IDs | 18 µs | 12 µs | 138 µs |
+| Pick a token, no top-k, top-p 0.95 | 218 µs | 268 µs | 313 µs |
+
+Every output was the same. With a top-k, token picking takes 4 to 12 times as long as with clang, which is still as fast without the hand-written NEON code that ftlc skips.
+
+**How it was run.** Quench at `c95d6d3` and jansson 2.15.1 built from source with each compiler, in a sandbox without network, `make -j6`, without `-Werror` because ftlc's `-Wextra` warns about struct padding. The order of compilers was reversed in the second of three rounds, except for picking tokens, which ran twice in one order. Speeds are from `build/logit_sampler_bench` and a small program around `src/ggml_unpack.c` and `src/tokenizer.c`, with a vocabulary trained on this repository. Other jobs on that machine were not stopped, but none was using much of it.
+
+**ftlc can't rebuild itself on arm64.** Built from its source with GCC it compiles itself once, and that result then rejects the same source with 8 errors. Starting from GCC at `-O0` and at `-O1` gave the same bytes, so the fault is in ftlc. The compiler tested here is that result. For the unpacking and tokenizer program it made the same file as the one built with GCC.
+
+Worth another look when it has Objective-C or links foreign objects, and has `arm_neon.h`. Not tested: its stable x86-64 version, macOS, and its profile-guided mode.
+
 ## December 25, 2026: the published IQ3_S files of Qwen3.8 27B and Muse Glimmer
 
 **Both work, and save memory at the cost of speed.** The 3-bit files of [Qwen3.8 27B](https://huggingface.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF) and [Muse Glimmer 1.5](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) have the published checksums. They take 3.1 and 2.0 GiB less than the installed 4-bit models and reply more slowly, most of all with a draft.
