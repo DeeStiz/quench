@@ -102,6 +102,56 @@ policy checks.
   `eligible` for the whole pair and `counters.m` for actual MTP use.
   Report copy trials separately.
 
+### Training a draft policy
+
+The [training driver](../tools/learned_bench.py) uses only synthetic prompts.
+Use the same checkpoints and exclusive window as above. First run
+
+```sh
+make build/block-probe build/quench-router build/quench-generate build/chat_cli build/stages.metallib
+python3.15 tools/learned_bench.py "$MODEL" "$DRAFT" build/learned.jsonl --dry-run
+```
+
+Repeat without `--dry-run` in the window. Use a new output file. Keep the
+raw probes local. Add `--weights FILE` to both commands to skip training
+and rerun a frozen policy. For a single fixed-token generation set
+`QUENCH_ROUTER_POLICY=learned` and `QUENCH_ROUTER_WEIGHTS=FILE` when
+running `build/quench-router`. The file contains nine whitespace-separated
+numbers, the calibrated bias followed by the eight feature coefficients.
+The driver records those numbers in `policies.learned`.
+
+1. Run DFlash2 with both histories active and record candidate offsets.
+   After a verified DFlash2 block, consider one MTP pass if the block
+   emitted at most three IDs and the last up to eight consecutive DFlash2
+   passes averaged at most 3.5 IDs. Keep the copy and remaining-space
+   checks. A switch needs another DFlash2 observation before the next one.
+2. The features in order are the last and recent mean spans, number of
+   verified proposals, first and mean slot confidence, mean binary entropy,
+   mean surprise of the accepted slots and first miss, and log of one
+   plus mean squared residual sampled every 128 BF16 entries. The last
+   three use natural logs. Slot probabilities are draft confidence proxies.
+   No information from the next block enters the decision.
+3. On ten training prompts, probe MTP at each offset by advancing one
+   reference ID at a time. Compare the verified spans including the
+   correction or bonus. Charge median measured block times per prompt
+   and width, plus 0.4 ms per MTP trial. The [fitter](../tools/fit_draft.py)
+   initializes with ridge regression on relative advantage, then optimizes
+   expected seconds saved with sigmoid selection. Penalize divergent spans.
+   Calibrate temperature and a cutoff on four other prompts. Require
+   positive estimated savings and no selected divergence on calibration.
+   If no cutoff qualifies, keep DFlash2 and separately test the top decile
+   of the learned ranking using the calibration score distribution.
+4. Freeze the policy. On four further prompts compare estimated savings
+   with 1,000 random selections matching its count within each prompt.
+   The probe prices isolated opportunities. It cannot model later block
+   boundaries, rounding differences or the full cost of maintaining two
+   heads. The MTP probe runs without the DFlash2 draft resident.
+5. Measure actual throughput on the eight router prompts. Rotate the
+   starting arm and reverse each round for the second run. Every arm
+   generates freely in a fresh process. Compare a policy with its stock
+   run only when that policy's `eligible` flag is true. For multi-policy
+   comparisons take the intersection. Check full IDs even on excluded runs.
+
 ## Reading the trial data
 
 Start with [reproduction and exclusions](archive/engine-audit.md#reproducing-the-service-trials). The file dates mark the series. Use the recorded build, prompt and timing boundary to identify a comparison. Keep excluded attempts for correctness and exclude the whole affected pair or round from speed comparisons.

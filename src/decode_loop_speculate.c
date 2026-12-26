@@ -1029,6 +1029,8 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
       d->preempt_check || d->constraint || d->sampling ||
       router_init(&router, getenv("QUENCH_ROUTER_POLICY")))
     return qd_dl_fail(d, "router requires a fresh greedy request and a valid policy");
+  if (router.policy == ROUTE_LEARNED && router_load(&router, getenv("QUENCH_ROUTER_WEIGHTS")))
+    return qd_dl_fail(d, "invalid or missing draft router weights");
 #endif
   while (!stopped && n < max_tokens) {
 #ifdef QD_BLOCK_PROBE
@@ -1142,6 +1144,8 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
     double t_ve0 = 0, t_ve1 = 0, t_dw = 0, t_re = 0, t_vh = 0, t_vw = 0;
     int df_draft = d->dflash && !copied && count > 0;
 #ifdef QD_DRAFT_ROUTER
+    int collect = router.policy == ROUTE_COLLECT && router_candidate(&router, remaining, copied != 0);
+    double example_start = collect ? qd_dl_now() : 0;
     int use_mtp = router_mtp(&router, remaining, copied != 0);
     if (!router.retired && d->head_offset + 1 != d->position)
       return qd_dl_fail(d, "router draft history out of sync");
@@ -1369,7 +1373,16 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
       dfb.commit_position = block_start;
       dfb.commit_rows = keep + 1;
 #ifdef QD_DRAFT_ROUTER
+      // Pair features from the previous pass with this observed outcome.
+      if (collect) {
+        fprintf(stderr, "example %u %u %u %.9f", n, count + 1, rows, qd_dl_now() - example_start);
+        for (unsigned i = 0; i < ROUTER_FEATURES; ++i)
+          fprintf(stderr, " %.17g", router.features[i]);
+        fputc('\n', stderr);
+      }
       router_observe(&router, copied ? 'c' : use_mtp ? 'm' : 'd', count, keep);
+      if (df_draft && (router.policy == ROUTE_LEARNED || router.policy == ROUTE_COLLECT))
+        router_features(&router, df_conf, count, keep, verified_hidden[rows - 1], STREAMS);
       if (!router.retired && n + rows < max_tokens) {
         // The first MTP prediction already appended (hidden, pending).
         // Replace every speculative suffix with actual target residuals.

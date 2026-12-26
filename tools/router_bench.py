@@ -26,7 +26,7 @@ CASES = {
 }
 
 
-def prepare(args):
+def prepare(args, cases=CASES):
     def pin(folder):
         return dict(weights=weights(folder, "mlx"), config=digest(folder / "config.json"))
 
@@ -35,7 +35,7 @@ def prepare(args):
     if (target.get("model_type") != "qwen4_moe" or not target["text_config"].get("mtp_num_hidden_layers")
             or "DFlash2DraftModel" not in draft.get("architectures", [])):
         raise ValueError("expected Qwen4 with an MTP head and a DFlash2 draft")
-    payload = "".join(json.dumps(dict(messages=[dict(role="user", content=CASES[name])],
+    payload = "".join(json.dumps(dict(messages=[dict(role="user", content=cases[name])],
                                       enable_thinking=False)) + "\n" for name in args.cases)
     lines = subprocess.check_output(["build/chat_cli", args.model], text=True, input=payload).splitlines()
     prompts = {k: json.loads(line)["ids"] for k, line in zip(args.cases, lines, strict=True)}
@@ -66,13 +66,9 @@ def child_cpu():
     return usage.ru_utime + usage.ru_stime
 
 
-def run(args, arm, prompt, deadline):
-    cmd = [STOCK if arm == "stock" else ROUTER, args.model, "--ids-stdin", "--tokens", str(TOKENS),
-           "--no-autotune", "--chunk", "2048", "--kv-cache", "bf16", "--dflash", args.draft,
-           "--copy-drafts", "8", "--copy-limit", "7", "--bulk-copy"]
+def launch(arm, cmd, prompt, deadline, extra_env):
     env = {k: v for k, v in os.environ.items() if not k.startswith("QUENCH_") or k == "QUENCH_SLOT"}
-    if arm == "router":
-        env["QUENCH_ROUTER_POLICY"] = args.policy
+    env.update(extra_env)
     time.sleep(2)
     while thermal() and deadline - time.monotonic() > 35:
         time.sleep(2)
@@ -90,6 +86,27 @@ def run(args, arm, prompt, deadline):
     if proc.returncode:
         raise RuntimeError(f"{arm} failed: {proc.stderr[-1000:]}")
     data = json.loads(proc.stdout)
+    if Path(data["shader_library"]).resolve() != LIB.resolve():
+        raise ValueError("unexpected shader library")
+    data["shader_library"] = str(LIB)
+    clean = (pressure == level == 1 and swaps == after and data["thermal"] == [0, 0]
+             and 0 < data["peak_process_bytes"] <= 28 << 30)
+    return dict(arm=arm, result=data, process_s=wall, cpu_s=cpu,
+                pressure=[pressure, level], swapouts=after - swaps, clean=clean), proc.stderr
+
+
+def run(args, arm, prompt, deadline, *, policy=None, weights_path=None):
+    cmd = [STOCK if arm == "stock" else ROUTER, args.model, "--ids-stdin", "--tokens", str(TOKENS),
+           "--no-autotune", "--chunk", "2048", "--kv-cache", "bf16", "--dflash", args.draft,
+           "--copy-drafts", "8", "--copy-limit", "7", "--bulk-copy"]
+    policy = policy or args.policy
+    env = {}
+    if arm == "router":
+        env["QUENCH_ROUTER_POLICY"] = policy
+        if weights_path:
+            env["QUENCH_ROUTER_WEIGHTS"] = str(weights_path)
+    record, stderr = launch(arm, cmd, prompt, deadline, env)
+    data, wall = record["result"], record["process_s"]
     ids, mtp = data["generated_ids"], data["mtp"]
     if (len(ids) != TOKENS or not all(type(i) is int and 0 <= i < 248320 for i in ids)
             or data["prompt_ids"] != len(prompt) or data["chunk"] != min(len(prompt), 2048)
@@ -101,17 +118,17 @@ def run(args, arm, prompt, deadline):
             or not math.isclose((TOKENS - 1) / data["decode_wall_s"], data["decode_tokens_s"],
                                 rel_tol=2e-5)):
         raise ValueError(f"{arm} returned unexpected configuration, IDs or timing")
-    counts = counters(proc.stderr) if arm == "router" else {}
+    counts = counters(stderr) if arm == "router" else {}
     if counts and (sum(counts[k] for k in "dmc") != mtp["verification_blocks"]
                    or counts["c"] != mtp["copy_blocks"]
                    or counts["proposed"] != 2 * counts["m"]
                    or counts["accepted"] > counts["proposed"]
-                   or (args.policy == "stress" and not counts["m"] and not counts["c"])):
+                   or (policy == "stress" and not counts["m"] and not counts["c"])):
         raise ValueError("inconsistent routing decisions")
-    clean = (pressure == level == 1 and swaps == after and data["thermal"] == [0, 0]
-             and 0 < data["peak_process_bytes"] <= 28 << 30)
-    return dict(arm=arm, result=data, counters=counts,
-                process_s=wall, cpu_s=cpu, pressure=[pressure, level], swapouts=after - swaps, clean=clean)
+    record["counters"] = counts
+    if policy == "collect":
+        record["examples"] = [line for line in stderr.splitlines() if line.startswith("example ")]
+    return record
 
 
 def capture(args, prompts, log, deadline):
