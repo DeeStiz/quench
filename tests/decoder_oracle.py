@@ -113,11 +113,11 @@ def logits(net, ids):
     return y
 
 
-def f32_logits(model, sequences):
+def f32_logits(model, sequences, *, gpu=False):
     """The float32 logits of each sequence of IDs. A layer's weights are read when it runs, then dropped."""
     import mlx.core as mx
     from mlx_lm.models.base import create_attention_mask
-    net = load(model, lazy=True)
+    net = load(model, gpu=gpu, lazy=True)
     to_f32(net)
     body = net.model
     rows = [body.embed_tokens(mx.array(ids)[None]) for ids in sequences]

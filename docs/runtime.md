@@ -67,6 +67,9 @@ Use the text path with BF16 KV. The Qwen3.5 MoE adapter rejects DFlash2.
 The dense models' GGUF support does not cover these expert banks.
 `make expert-route-gpu-test` in an exclusive GPU window checks top-k
 selection and weights for both softmax and GLM's bias-corrected sigmoid.
+Use `make qwen-experts-gpu-test MODEL=...` for the real checkpoint's
+conversation state and logits against mlx-lm in the same kind of window.
+See the [paired timings and output comparisons](experiments.md#qwen-expert-comparisons).
 
 ### Shared decoder
 
