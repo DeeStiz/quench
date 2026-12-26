@@ -90,9 +90,9 @@ template <uint ACTIVATION> inline B activate(B a, B up) {
 }
 
 // Where a kernel finds the activations of row r, and whether it stores that row.
-struct MappedRows {
+template <bool DENSE> struct MappedRows {
   device const uint *source;
-  uint input(uint r) const { return source[r]; }
+  uint input(uint r) const { return DENSE ? r : source[r]; }
   bool stored(uint) const { return true; }
 };
 
@@ -832,7 +832,8 @@ inline void glu_accumulate(thread const B4 (&current)[4][2],
 // Gather each activation from its original token row and reuse it for both
 // gate and up, which may have codes of different widths. The output stays in
 // expert order for the down projection. Grid: (n / 32, bound, 1), width 128.
-template <uint GATE, uint UP, bool GEGLU>
+// Dense dispatches use m / 64 full tiles of contiguous rows without a map.
+template <uint GATE, uint UP, bool GEGLU, bool DENSE = false>
 kernel void affine_staged_glu_dual32(
     device const B *x, device const FileWord *gate,
     device const FileBF16 *gate_scales, device const FileBF16 *gate_biases,
@@ -845,7 +846,9 @@ kernel void affine_staged_glu_dual32(
     uint lane [[thread_index_in_simdgroup]]) {
   uint k = p[0], n = p[1], m = p[2], group = p[3];
   uint col = g.x * 32, row = g.y * 64, limit, expert = 0;
-  if (p[4]) {
+  if constexpr (DENSE) {
+    limit = 64;
+  } else if (p[4]) {
     if (g.y >= runs[0])
       return;
     uint run = runs[1 + g.y];
@@ -878,12 +881,12 @@ kernel void affine_staged_glu_dual32(
   // most once. Two zeros in a row are therefore padding from the second on,
   // and an 8-row block that starts there needs no output.
   uint used = (limit + 7) / 8;
-  if (p[4])
+  if (!DENSE && p[4])
     while (used > 1 && !(source[row + used * 8 - 9] | source[row + used * 8 - 8]))
       --used;
 #define PASS(N)                                                                \
   glu_blocks<N, GEGLU ? GEGLU_FP32 : GLU_BF16>(                                \
-      x, MappedRows{source}, Affine<GATE, FileBF16>{gate, gate_scales, gate_biases}, \
+      x, MappedRows<DENSE>{source}, Affine<GATE, FileBF16>{gate, gate_scales, gate_biases}, \
       Affine<UP, FileBF16>{up, up_scales, up_biases}, out, n, k, group,        \
       row + done * 8, expert * n, col + sg * 8, lane)
   BLOCK_PASSES(used, PASS)
@@ -895,8 +898,8 @@ kernel void affine_staged_glu_dual32(
   threadgroup const B *tile = weights + at.y * GLU_STRIDE + at.x;
   bool active = sg * 16 < limit;
   uint input_row = active ? row + sg * 16 + at.y : 0;
-  device const B *x0 = x + ulong(source[input_row]) * k + at.x;
-  device const B *x1 = x + ulong(source[input_row + 8]) * k + at.x;
+  device const B *x0 = x + ulong(DENSE ? input_row : source[input_row]) * k + at.x;
+  device const B *x1 = x + ulong(DENSE ? input_row + 8 : source[input_row + 8]) * k + at.x;
   B4 current[4][2];
   F8 acc_g[2] = {F8(0), F8(0)}, acc_u[2] = {F8(0), F8(0)};
 
@@ -955,15 +958,16 @@ kernel void affine_staged_glu_dual32(
 #endif
 }
 
-#define DUAL_GLU(NAME, GATE, UP, GEGLU)                                       \
+#define DUAL_GLU(NAME, ...)                                                   \
   template [[host_name(NAME)]] kernel void                                    \
-  affine_staged_glu_dual32<GATE, UP, GEGLU>(                                  \
+  affine_staged_glu_dual32<__VA_ARGS__>(                                      \
       device const B *, device const FileWord *, device const FileBF16 *,     \
       device const FileBF16 *, device B *, device const uint *,               \
       device const uint *, device const FileWord *, device const FileBF16 *,  \
       device const FileBF16 *, device const uint *, constant uint *, uint3,   \
       uint, uint);
 DUAL_GLU("affine_staged_q4_glu_dual32", 4, 4, false)
+DUAL_GLU("affine_staged_q4_glu_dense32", 4, 4, false, true)
 DUAL_GLU("affine_staged_q5_glu_dual32", 5, 5, false)
 DUAL_GLU("affine_staged_q6_glu_dual32", 6, 6, false)
 DUAL_GLU("affine_staged_q8_glu_dual32", 8, 8, false)

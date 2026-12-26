@@ -59,6 +59,20 @@ class Runner(unittest.TestCase):
             bench.weights(folder, "llama")
 
     @patch.object(bench, "isolated")
+    @patch.object(bench, "host_state", return_value=(1, 0))
+    @patch.object(bench.time, "sleep")
+    @patch.object(bench, "launch", return_value=[{}])
+    def test_cooldown(self, launch, sleep, host, isolated):
+        with patch.object(bench, "thermal", side_effect=[1, 0, 0]):
+            result = bench.measure(self.plan, "mlx", bench.time.monotonic() + 60)
+        self.assertEqual(result["thermal"], [0, 0])
+        sleep.assert_called_once_with(2)
+        self.assertEqual(isolated.call_count, 2)
+        with patch.object(bench, "thermal", return_value=1), self.assertRaises(RuntimeError):
+            bench.measure(self.plan, "mlx", 0)
+        launch.assert_called_once()
+
+    @patch.object(bench, "isolated")
     def test_plan_changed(self, _):
         self.args.plan.write_text("{}")
         with self.assertRaisesRegex(ValueError, "plan changed"):

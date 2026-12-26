@@ -369,7 +369,9 @@ engine and withholds competitor ratios on any disagreement. Use
 `--require-match` to fail on competitor differences too. Raw JSONL
 contains local paths and full token sequences. Keep it private.
 
-Exclude the entire round on heat, elevated pressure or swap-outs.
+At a fair thermal state the runner waits for nominal temperature within
+the window budget. A serious or critical reading before launch stops
+the run. Exclude the entire round on heat, elevated pressure or swap-outs.
 For each remaining round divide the candidate's warm first-ID, decode
 and total times by the corresponding baseline times. A median ratio above
 1.05 on any metric fails by default. Exit 0 means passed, 1 means a

@@ -181,7 +181,14 @@ def measure(plan, engine, deadline):
     isolated()
     before, swaps = host_state()
     t0 = thermal()
-    if before != 1 or t0 >= 2 or time.monotonic() >= deadline:
+    # A warm start disqualifies all three measurements. Give the host
+    # time to cool inside the original budget, outside the timed region.
+    while before == 1 and t0 == 1 and time.monotonic() < deadline:
+        time.sleep(min(2, max(0, deadline - time.monotonic())))
+        isolated()
+        before, swaps = host_state()
+        t0 = thermal()
+    if before != 1 or t0 != 0 or time.monotonic() >= deadline:
         raise RuntimeError(f"cannot start {engine}, pressure {before}, thermal {t0}, check deadline")
     start = time.monotonic()
     results = launch(plan, engine, deadline)
