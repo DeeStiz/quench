@@ -1383,7 +1383,7 @@ Dust isn't listed because its renderer has a fixed prompt of its own. The random
 
 ## December 22, 2026: Qwen3.5 decode kernels
 
-The [seven-model comparison](#december-22-2026-seven-models-on-one-4096-token-prompt) found plain decoding slower than mlx-lm on the 4B and the 27B. Decode steps now have [kernels of their own](server-api.md#qwen35-decode-kernels) on every supported GPU ([`src/qwen35_step.metal`](../src/qwen35_step.metal)). `QUENCH_QWEN35_DECODE=rows` keeps the old ones.
+The [seven-model comparison](#december-22-2026-seven-models-on-one-4096-token-prompt) found plain decoding slower than mlx-lm on the 4B and the 27B. Decode steps now have [kernels of their own](server-api.md#qwen35-decode-kernels) on every supported GPU ([`src/step_ops.metal`](../src/step_ops.metal)). `QUENCH_QWEN35_DECODE=rows` keeps the old ones.
 
 Decode tokens/s on the 48 GB M5 Max, medians with the range, over alternating fresh processes that write 256 greedy tokens for the README's rename prompt. The window was limited to ten minutes: the 4B got three rounds, and the 27B two and a third mlx-lm run. The Mac was not idle, and Quench's thermal state was 1 in every 27B run. The decode kernels were ahead of `main` and of mlx-lm in every round, by 4 to 12% over mlx-lm on the 4B and by 6 and 21% on the 27B. Quench is `main` at [`cc801e0`](https://github.com/DeeStiz/quench/commit/cc801e076bbfa3e2bc1c78474d0d9ae0d8f975e2) and the decode kernels at [`2de68b7`](https://github.com/DeeStiz/quench/commit/2de68b7a75349fd495310988c68103dc739142cd) without drafts. mlx-lm read each prompt once before the timed pass. [Data](../benchmarks/qwen35-decode-2026-12-22.csv).
 

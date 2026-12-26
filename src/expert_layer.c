@@ -4,8 +4,8 @@
 #define BIT(n) ((uint16_t)(1u << (n)))
 #define B(...) ((const uint32_t[]){__VA_ARGS__})
 #define EMIT(g, name, bufs, params, gx, gy, gz, width)                                             \
-  q35_emit(g, name, bufs, sizeof(bufs) / sizeof(uint32_t), params,                                 \
-           sizeof(params) / sizeof(uint32_t), gx, gy, gz, width)
+  qd_emit(g, name, bufs, sizeof(bufs) / sizeof(uint32_t), params,                                 \
+          sizeof(params) / sizeof(uint32_t), gx, gy, gz, width)
 
 static const qd_signature k_signatures[] = {
     {"expert_route", 4, BIT(2) | BIT(3), 0},
@@ -22,7 +22,7 @@ static const qd_signature k_signatures[] = {
 };
 
 int qd_expert_register(void) {
-  return q35_ops_register() || q35_step_register() ||
+  return qd_ops_register() || qd_step_register() ||
          qd_register_signatures(k_signatures, sizeof k_signatures / sizeof *k_signatures);
 }
 
@@ -67,22 +67,22 @@ int qd_expert_take_chunk(qd_expert_work *w, const qd_expert_shape *e, qd_scratch
   return failed ? -1 : 0;
 }
 
-void qd_expert_plan(q35_graph *g, uint32_t ids, uint32_t pos, uint32_t owner, uint32_t runs,
+void qd_expert_plan(qd_graph *g, uint32_t ids, uint32_t pos, uint32_t owner, uint32_t runs,
                     uint32_t source, uint32_t slots, uint32_t experts, uint32_t top_k) {
   EMIT(g, "expert_plan", B(ids, pos, owner, runs, source), B(slots, experts, top_k), 1, 1, 1,
        QD_EXPERTS_MAX);
 }
 
-void qd_expert_combine(q35_graph *g, uint32_t packed, uint32_t pos, uint32_t weights, uint32_t out,
+void qd_expert_combine(qd_graph *g, uint32_t packed, uint32_t pos, uint32_t weights, uint32_t out,
                        uint32_t hidden, uint32_t top_k, uint32_t rows) {
   EMIT(g, "expert_combine", B(packed, pos, weights, out), B(hidden, top_k, rows),
        up(rows * hidden, 256), 1, 1, 256);
 }
 
-static void route(q35_graph *g, const qd_expert_shape *e, const qd_expert_layer *l,
+static void route(qd_graph *g, const qd_expert_shape *e, const qd_expert_layer *l,
                   const qd_expert_work *w, uint32_t rows) {
   EMIT(g, "expert_route", B(w->scores, l->bias, w->ids, w->weights),
-       B(e->experts, e->top_k, q35_f32_bits(e->scale)), 1, rows, 1, QD_EXPERTS_MAX);
+       B(e->experts, e->top_k, qd_f32_bits(e->scale)), 1, rows, 1, QD_EXPERTS_MAX);
 }
 
 #define PICK(w, NAME, SUFFIX)                                                                      \
@@ -91,25 +91,25 @@ static void route(q35_graph *g, const qd_expert_shape *e, const qd_expert_layer 
    : (w).bits == 6 ? NAME "6" SUFFIX                                                               \
                    : NAME "8" SUFFIX)
 
-void qd_expert_step(q35_graph *g, const qd_expert_shape *e, const qd_expert_layer *l,
-                    const qd_expert_work *w, const q35_step *s) {
+void qd_expert_step(qd_graph *g, const qd_expert_shape *e, const qd_expert_layer *l,
+                    const qd_expert_work *w, const qd_step *s) {
   uint32_t H = e->hidden, F = e->inter, K = e->top_k;
-  q35_step_project(g, s, l->router, w->scores, e->experts);
+  qd_step_project(g, s, l->router, w->scores, e->experts);
   route(g, e, l, w, s->rows);
   EMIT(g, PICK(l->gate, "expert_glu_q", ""),
        B(s->scaled, s->squares, w->ids, l->gate.weight, l->gate.scales, l->gate.biases,
          l->up.weight, l->up.scales, l->up.biases, w->mid),
-       B(H, F, K, l->gate.group, q35_f32_bits(s->eps)), up(F, 4), s->rows * K, 1, 128);
+       B(H, F, K, l->gate.group, qd_f32_bits(s->eps)), up(F, 4), s->rows * K, 1, 128);
   EMIT(g, PICK(l->down, "expert_down_q", ""),
        B(w->mid, w->ids, w->weights, l->down.weight, l->down.scales, l->down.biases, s->x),
        B(F, H, K, l->down.group), up(H, 8), s->rows, 1, 128);
 }
 
-void qd_expert_chunk(q35_graph *g, const qd_expert_shape *e, const qd_expert_layer *l,
+void qd_expert_chunk(qd_graph *g, const qd_expert_shape *e, const qd_expert_layer *l,
                      const qd_expert_work *w, uint32_t x, uint32_t rows) {
   uint32_t H = e->hidden, F = e->inter, slots = rows * e->top_k;
   uint32_t packed = qd_expert_rows(slots, e->experts), runs = qd_expert_runs(slots, e->experts);
-  q35_matrix_project(g, x, l->router, w->scores, H, e->experts, rows, 0, e->experts, 0);
+  qd_matrix_project(g, x, l->router, w->scores, H, e->experts, rows, 0, e->experts, 0);
   route(g, e, l, w, rows);
   qd_expert_plan(g, w->ids, w->pos, w->owner, w->runs, w->source, slots, e->experts, e->top_k);
   EMIT(g, PICK(l->gate, "affine_staged_q", "_glu_dual32"),

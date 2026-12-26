@@ -8,8 +8,8 @@
 #define BIT(n) ((uint16_t)(1u << (n)))
 #define B(...) ((const uint32_t[]){__VA_ARGS__})
 #define EMIT(g, name, bufs, params, gx, gy, gz, width)                                             \
-  q35_emit(g, name, bufs, sizeof(bufs) / sizeof(uint32_t), params,                                 \
-           sizeof(params) / sizeof(uint32_t), gx, gy, gz, width)
+  qd_emit(g, name, bufs, sizeof(bufs) / sizeof(uint32_t), params,                                 \
+          sizeof(params) / sizeof(uint32_t), gx, gy, gz, width)
 
 static const qd_signature k_signatures[] = {
     {"lfm3_conv", 4, BIT(3), 0},
@@ -27,7 +27,7 @@ static const char *const k_kernels[] = {
 };
 
 int lfm3_ops_register(void) {
-  return q35_ops_register() || mg15_ops_register() ||
+  return qd_ops_register() || mg15_ops_register() ||
          qd_register_signatures(k_signatures, sizeof k_signatures / sizeof *k_signatures);
 }
 
@@ -62,43 +62,43 @@ static uint32_t take(lfm3_graph *f, uint64_t bytes) {
   return qd_scratch_alloc(&f->scratch, bytes, f->error, sizeof f->error);
 }
 
-static void project(q35_graph *g, uint32_t x, q35_matrix w, uint32_t y, uint32_t K, uint32_t N,
+static void project(qd_graph *g, uint32_t x, qd_matrix w, uint32_t y, uint32_t K, uint32_t N,
                     uint32_t M) {
-  if (M >= LFM3_TILE_ROWS && !q35_matrix_tile(g, x, w, y, K, N, M, N, 0))
+  if (M >= LFM3_TILE_ROWS && !qd_matrix_tile(g, x, w, y, K, N, M, N, 0))
     return;
   // The narrow BF16 kernel is slower than eight rows of the wide one from five.
-  if (!w.bits && M >= 5u && M <= 16u && !q35_matrix_rows(g, x, w, y, K, N, M, 0, N, 0))
+  if (!w.bits && M >= 5u && M <= 16u && !qd_matrix_rows(g, x, w, y, K, N, M, 0, N, 0))
     return;
   if (!w.bits && M > 16u && N % 64u == 0)
     EMIT(g, "dflash_bf16_linear_large", B(x, w.weight, y), B(K, N, M), N / 64u, up(M, 64u), 1,
          128);
   else
-    q35_matrix_project(g, x, w, y, K, N, M, 0, N, 0);
+    qd_matrix_project(g, x, w, y, K, N, M, 0, N, 0);
 }
 
-static void norm(q35_graph *g, uint32_t x, uint32_t w, uint32_t y, uint32_t H, float eps,
+static void norm(qd_graph *g, uint32_t x, uint32_t w, uint32_t y, uint32_t H, float eps,
                  uint32_t rows) {
-  q35_op_rmsnorm(g, x, w, y, H, eps, 0, rows, 1, H, 0, H, 0);
+  qd_op_rmsnorm(g, x, w, y, H, eps, 0, rows, 1, H, 0, H, 0);
 }
 
 // x += norm(update, post); n = norm(x, next).
-static void residual(q35_graph *g, uint32_t x, uint32_t update, uint32_t post, uint32_t next,
+static void residual(qd_graph *g, uint32_t x, uint32_t update, uint32_t post, uint32_t next,
                      uint32_t n, uint32_t H, float eps, uint32_t rows) {
-  EMIT(g, "lfm3_residual_norm", B(x, update, post, next, n), B(H, q35_f32_bits(eps)), 1, rows, 1,
+  EMIT(g, "lfm3_residual_norm", B(x, update, post, next, n), B(H, qd_f32_bits(eps)), 1, rows, 1,
        256);
 }
 
 // Per-head norm and rotary embedding of q or k. Both attention kinds step
 // their frequencies over the whole head; a full layer rotates only a prefix.
-static void head_norm(q35_graph *g, const lfm3_config *c, int sliding, uint32_t x, uint32_t w,
+static void head_norm(qd_graph *g, const lfm3_config *c, int sliding, uint32_t x, uint32_t w,
                       uint32_t y, uint32_t heads, uint32_t pos, uint32_t rows) {
   uint32_t D = c->head_dim, rot = sliding ? c->sliding_rot : c->full_rot;
   float theta = sliding ? c->sliding_theta : c->full_theta;
   uint32_t flags = rot == D ? MG15_NORM_ROPE : 0u;
   EMIT(g, "mg15_norm_rope", B(x, w, y),
-       B(D, heads, q35_f32_bits(c->eps), flags, 0, q35_f32_bits(theta), pos), heads, rows, 1, 128);
+       B(D, heads, qd_f32_bits(c->eps), flags, 0, qd_f32_bits(theta), pos), heads, rows, 1, 128);
   if (!flags)
-    q35_op_rope_prefix(g, y, heads, D, heads * D, rot, D, pos, theta, rows);
+    qd_op_rope_prefix(g, y, heads, D, heads * D, rot, D, pos, theta, rows);
 }
 
 // Threadgroups that split one row's keys, a power of two: every other count
@@ -110,7 +110,7 @@ static uint32_t split_keys(const lfm3_config *c, uint32_t span, uint32_t rows, i
   return n;
 }
 
-static void attention(lfm3_graph *f, q35_graph *g, const lfm3_state *s, int sliding, uint32_t q,
+static void attention(lfm3_graph *f, qd_graph *g, const lfm3_state *s, int sliding, uint32_t q,
                       uint32_t out, uint32_t partial, uint32_t pos, uint32_t rows, int verify) {
   const lfm3_config *c = &f->c;
   uint32_t heads = c->heads, kv = c->kv_heads, group = heads / kv;
@@ -152,7 +152,7 @@ int lfm3_graph_build(lfm3_graph *f, uint32_t start, uint32_t rows, int logits, q
              f->capacity);
     return -1;
   }
-  q35_graph g = {.ops = ops, .max = max_ops, .error = f->error, .error_size = sizeof f->error};
+  qd_graph g = {.ops = ops, .max = max_ops, .error = f->error, .error_size = sizeof f->error};
   uint32_t H = c->hidden, F = c->inter, V = c->vocab, D = c->head_dim;
   uint32_t Q = lfm3_q_dim(c), KV = lfm3_kv_dim(c);
   uint64_t m = rows;
@@ -173,7 +173,7 @@ int lfm3_graph_build(lfm3_graph *f, uint32_t start, uint32_t rows, int logits, q
   uint32_t taps = f->draft ? block_draft_taps(f->draft, &g, &f->scratch, rows) : 0;
   if (f->error[0] || (f->vision && f->overlay(f, x, start, rows)))
     return -1;
-  q35_matrix_embed(&g, f->io_ids, f->embed, x, H, rows);
+  qd_matrix_embed(&g, f->io_ids, f->embed, x, H, rows);
   norm(&g, x, f->layer[0].op_norm, n, H, c->eps, rows);
   for (uint32_t i = 0; i < c->layers && !g.failed; ++i) {
     const lfm3_layer *l = &f->layer[i];
@@ -204,17 +204,17 @@ int lfm3_graph_build(lfm3_graph *f, uint32_t start, uint32_t rows, int logits, q
            up(rows * KV, 256u), 1, 1, 256);
       if (!state_only) {
         attention(f, &g, s, sliding, qr, ctx, partial, start, rows, verify);
-        q35_op_head_gate(&g, ctx, hg, qr, c->heads, D, rows);
+        qd_op_head_gate(&g, ctx, hg, qr, c->heads, D, rows);
         project(&g, qr, l->o, r, Q, H, rows);
       }
     }
     if (state_only)
       break;
     residual(&g, x, r, l->post_op_norm, l->ffn_norm, n, H, c->eps, rows);
-    if (rows < LFM3_TILE_ROWS || q35_glu_tile(&g, n, l->gate, l->up, ff, H, F, rows)) {
+    if (rows < LFM3_TILE_ROWS || qd_glu_tile(&g, n, l->gate, l->up, ff, H, F, rows)) {
       project(&g, n, l->gate, ff, H, F, rows);
       project(&g, n, l->up, fu, H, F, rows);
-      q35_op_swiglu(&g, ff, fu, ff, rows * F);
+      qd_op_swiglu(&g, ff, fu, ff, rows * F);
     }
     project(&g, ff, l->down, r, F, H, rows);
     residual(&g, x, r, l->post_ffn_norm, i + 1u < c->layers ? f->layer[i + 1u].op_norm : f->norm, n,
@@ -225,7 +225,7 @@ int lfm3_graph_build(lfm3_graph *f, uint32_t start, uint32_t rows, int logits, q
   if (taps)
     block_draft_append(f->draft, &g, &f->scratch, taps, start, rows);
   if (verify) {
-    q35_matrix_project(&g, n, f->embed, f->logits, H, V, rows, 0, V, 0);
+    qd_matrix_project(&g, n, f->embed, f->logits, H, V, rows, 0, V, 0);
     EMIT(&g, "vocab_argmax_rows_p1", B(f->logits, f->row_vals, f->row_ids), B(V, 64), 64, rows, 1,
          256);
     EMIT(&g, "vocab_argmax_rows_p2", B(f->row_vals, f->row_ids, f->row_tokens), B(64), 1, rows, 1,
@@ -233,9 +233,9 @@ int lfm3_graph_build(lfm3_graph *f, uint32_t start, uint32_t rows, int logits, q
   } else if (logits) {
     uint32_t last = n;
     if (rows > 1u)
-      q35_op_copy(&g, n, last = mixed, H, (rows - 1u) * H, 0);
-    q35_matrix_project(&g, last, f->embed, f->logits, H, V, 1, 0, V, 0);
-    q35_op_argmax(&g, f->logits, 0, f->pairs, f->token, f->dummy, V, 0, 0, 0);
+      qd_op_copy(&g, n, last = mixed, H, (rows - 1u) * H, 0);
+    qd_matrix_project(&g, last, f->embed, f->logits, H, V, 1, 0, V, 0);
+    qd_op_argmax(&g, f->logits, 0, f->pairs, f->token, f->dummy, V, 0, 0, 0);
   }
   if (g.failed || f->error[0]) {
     if (!f->error[0])

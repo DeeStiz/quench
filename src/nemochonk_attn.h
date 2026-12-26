@@ -1,6 +1,6 @@
 // NemoChonk sparse attention on Metal: the nca_* kernel signatures
 // (src/nemochonk_attn.metal) and emit helpers that record one attention
-// block into a q35_graph (docs/nemochonk.md#sparse-attention-on-metal-srcnemochonk_attn).
+// block into a qd_graph (docs/nemochonk.md#sparse-attention-on-metal-srcnemochonk_attn).
 // Metal-free: the planner and the CPU tests build the same op lists.
 //
 // One block, rows query tokens at positions pos0 .. pos0 + rows - 1, BF16 x
@@ -26,7 +26,7 @@
 #ifndef QUENCH_NEMOCHONK_ATTN_H
 #define QUENCH_NEMOCHONK_ATTN_H
 
-#include "qwen35_ops.h"
+#include "layer_ops.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -66,10 +66,10 @@ const qd_signature *nca_ops_signatures(uint32_t *count);
 const char *const *nca_ops_kernels(uint32_t *count);
 
 typedef struct {
-  q35_matrix wq, wk, wv, wo;
-  q35_matrix iq; // indexer wq_b, applied to LayerNorm(x)
-  q35_matrix ik; // indexer wk
-  q35_matrix iw; // indexer weights_proj, applied to x
+  qd_matrix wq, wk, wv, wo;
+  qd_matrix iq; // indexer wq_b, applied to LayerNorm(x)
+  qd_matrix ik; // indexer wk
+  qd_matrix iw; // indexer weights_proj, applied to x
   uint32_t q_norm_w, q_norm_b; // BF16 [dim]: indexer q_input_norm
   uint32_t k_norm_w, k_norm_b; // BF16 [128]: indexer k_norm
   uint32_t wk_row, wv_row; // first rows, when wq, wk and wv are one matrix
@@ -86,13 +86,13 @@ typedef struct {
 
 // Records the block's ops into g. Returns 0, or -1 (g->failed set) for
 // unsupported input or pos0 + rows > cap.
-int nca_emit_block(q35_graph *g, const nca_dims *d, const nca_weights *w,
+int nca_emit_block(qd_graph *g, const nca_dims *d, const nca_weights *w,
                    const nca_scratch *s, const nca_cache *c, uint32_t x,
                    uint32_t out, uint32_t pos0, uint32_t rows);
 
 // nca_attend over s->sel (as nca_select leaves it), then wo: for tests that
 // feed their own selection.
-int nca_emit_attend(q35_graph *g, const nca_dims *d, const nca_weights *w,
+int nca_emit_attend(qd_graph *g, const nca_dims *d, const nca_weights *w,
                     const nca_scratch *s, const nca_cache *c, uint32_t out,
                     uint32_t pos0, uint32_t rows);
 

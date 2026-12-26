@@ -180,9 +180,9 @@ def check_ops(model, metal):
                (U32 * 9)(*(handles[f"B_q.{i}"] for i in range(9))),
                *(handles[k] for k in ("norm_query.weight", "norm_key.weight", "k_loop",
                                        "w_pseudo", "rel_bias")))
-    lib.q35_op_loopres.argtypes = [ct.POINTER(Graph), ct.POINTER(Router), Work,
-                                   U32, U32, U32, ct.c_float]
-    lib.q35_op_loopres.restype = None
+    lib.qd_op_loopres.argtypes = [ct.POINTER(Graph), ct.POINTER(Router), Work,
+                                  U32, U32, U32, ct.c_float]
+    lib.qd_op_loopres.restype = None
     rng = np.random.default_rng(15)
     for rows in (1, 3):
         work = (Work(*(device.buffer(nbytes=n * rows) for n in
@@ -195,7 +195,7 @@ def check_ops(model, metal):
             buf = device.buffer(bank[-1]) if metal else 28
 
             def emit(graph):
-                lib.q35_op_loopres(graph, ct.byref(r), work, buf, slot, rows, f32(1e-6))
+                lib.qd_op_loopres(graph, ct.byref(r), work, buf, slot, rows, f32(1e-6))
 
             ops = (Op * 4)()
             graph = Graph(ops, 0, 4, 0, None, 0)

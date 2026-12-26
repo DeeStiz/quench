@@ -204,7 +204,7 @@ static int scratch(const qd_plan_source *s, const qd_plan_settings *o, const blo
            q35_loop_load(s->directory, loop_depth(), &f->loop, error, size);
   if (!st) {
     f->visit_count = q35_visits(&f->c, &f->loop, f->visits);
-    if (f->visit_count > Q35_MAX_VISITS) {
+    if (f->visit_count > QD_MAX_VISITS) {
       snprintf(error, size, "%s: too many logical layers", s->directory);
       st = -1;
     }

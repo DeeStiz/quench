@@ -2,10 +2,10 @@
 
     python tests/qwen35_rows_test.py build/stage_device.dylib build/stages.metallib [--bench OUT]
 
-q35_matrix_rows (q35_affine_rows_q4/q8, q35_linear_rows) and
-q35_matrix_project against the row kernels they replace in prefill
-(q35_affine_linear through q35_matrix_range; quant_bf16_linear_small through
-q35_op_linear; q35_linear_range for weight-row offsets and strided outputs):
+qd_matrix_rows (q35_affine_rows_q4/q8, q35_linear_rows) and
+qd_matrix_project against the row kernels they replace in prefill
+(q35_affine_linear through qd_matrix_range; quant_bf16_linear_small through
+qd_op_linear; q35_linear_range for weight-row offsets and strided outputs):
 every output bit-equal at M in {1, 2, 7, 8, 9, 15, 16, 17, 64, 1024} on
 Qwen3.5 0.8B/4B, Sabi-Noema, Dust and NemoChonk shapes, for several group
 sizes and ragged K, N and M, and a 1,024-row product equal to the same rows
@@ -54,13 +54,13 @@ class Device:
         lib.stage_truncate_ops.argtypes = [U32]
         lib.qd_lookup.argtypes = [ct.c_char_p]
         lib.qd_lookup.restype = ct.POINTER(Signature)
-        lib.q35_matrix_range.argtypes = [ct.c_void_p, U32, Matrix, U32, U32, U32, U32, U32, U32, U32]
-        lib.q35_matrix_project.argtypes = [ct.c_void_p, U32, Matrix, U32, U32, U32, U32, U32, U32,
-                                           U32]
-        lib.q35_op_linear.argtypes = [ct.c_void_p, U32, U32, U32, U32, U32, U32]
-        lib.q35_matrix_rows.argtypes = [ct.c_void_p, U32, Matrix, U32, U32, U32, U32, U32, U32, U32]
-        lib.q35_matrix_rows.restype = ct.c_int
-        assert lib.q35_ops_register() == 0
+        lib.qd_matrix_range.argtypes = [ct.c_void_p, U32, Matrix, U32, U32, U32, U32, U32, U32, U32]
+        lib.qd_matrix_project.argtypes = [ct.c_void_p, U32, Matrix, U32, U32, U32, U32, U32, U32,
+                                          U32]
+        lib.qd_op_linear.argtypes = [ct.c_void_p, U32, U32, U32, U32, U32, U32]
+        lib.qd_matrix_rows.argtypes = [ct.c_void_p, U32, Matrix, U32, U32, U32, U32, U32, U32, U32]
+        lib.qd_matrix_rows.restype = ct.c_int
+        assert lib.qd_ops_register() == 0
         assert lib.stage_open(metallib.encode()) == 0, "cannot open Metal"
         self.ops = (Op * 64)()
         self.error = ct.create_string_buffer(256)
@@ -154,8 +154,8 @@ def reference(dev, x, W, y, K, N, M, w_row=0, y_row=0, y_col=0):
     L = dev.lib
     y_row = y_row or N
     if not W.bits and not w_row and y_row == N and not y_col:
-        return dev.run(lambda g: L.q35_op_linear(g, x, W.w, y, K, N, M))
-    return dev.run(lambda g: L.q35_matrix_range(g, x, W.matrix(), y, K, N, M, w_row, y_row, y_col))
+        return dev.run(lambda g: L.qd_op_linear(g, x, W.w, y, K, N, M))
+    return dev.run(lambda g: L.qd_matrix_range(g, x, W.matrix(), y, K, N, M, w_row, y_row, y_col))
 
 
 def rows(dev, x, W, y, K, N, M, w_row=0, y_row=0, y_col=0):
@@ -163,7 +163,7 @@ def rows(dev, x, W, y, K, N, M, w_row=0, y_row=0, y_col=0):
     y_row = y_row or N
 
     def emit(g):
-        assert L.q35_matrix_rows(g, x, W.matrix(), y, K, N, M, w_row, y_row, y_col) == 0
+        assert L.qd_matrix_rows(g, x, W.matrix(), y, K, N, M, w_row, y_row, y_col) == 0
     return dev.run(emit)
 
 
@@ -184,7 +184,7 @@ def projections(dev, rng, results, failures):
             ya, yb, yc = (dev.buffer(nbytes=M * N * 2) for _ in range(3))
             ka, _ = reference(dev, x, W, ya, K, N, M)
             kb, _ = rows(dev, x, W, yb, K, N, M)
-            kc, _ = dev.run(lambda g: L.q35_matrix_project(g, x, W.matrix(), yc, K, N, M, 0, N, 0))
+            kc, _ = dev.run(lambda g: L.qd_matrix_project(g, x, W.matrix(), yc, K, N, M, 0, N, 0))
             a = dev.read(ya, np.uint16)
             check(results, failures, f"{name} M={M} rows", a, dev.read(yb, np.uint16), ka + kb)
             check(results, failures, f"{name} M={M} project", a, dev.read(yc, np.uint16), kc)
@@ -209,12 +209,12 @@ def projections(dev, rng, results, failures):
         W = Weights(dev, rng, N, K, bits, group)
         xs = bf16(rng, 1024 * K)
         x, y = dev.buffer(xs), dev.buffer(nbytes=1024 * N * 2)
-        dev.run(lambda g: L.q35_matrix_project(g, x, W.matrix(), y, K, N, 1024, 0, N, 0))
+        dev.run(lambda g: L.qd_matrix_project(g, x, W.matrix(), y, K, N, 1024, 0, N, 0))
         whole = dev.read(y, np.uint16)
         parts, at = [], 0
         for n in (1, 7, 8, 9, 15, 16, 17, 64, 887):
             xc, yc = dev.buffer(xs[at * K:(at + n) * K]), dev.buffer(nbytes=n * N * 2)
-            dev.run(lambda g: L.q35_matrix_project(g, xc, W.matrix(), yc, K, N, n, 0, N, 0))
+            dev.run(lambda g: L.qd_matrix_project(g, xc, W.matrix(), yc, K, N, n, 0, N, 0))
             parts.append(dev.read(yc, np.uint16))
             at += n
         check(results, failures, f"{name} whole vs split", whole, np.concatenate(parts), [])
@@ -228,13 +228,13 @@ def bench(dev, rng, out):
         for M in (8, 16, 1024):
             x, y = dev.buffer(bf16(rng, M * K)), dev.buffer(nbytes=M * N * 2)
             if not bits:
-                _, base = dev.run(lambda g: L.q35_op_linear(g, x, W.w, y, K, N, M), repeat=5)
+                _, base = dev.run(lambda g: L.qd_op_linear(g, x, W.w, y, K, N, M), repeat=5)
             else:
-                _, base = dev.run(lambda g: L.q35_matrix_range(g, x, W.matrix(), y, K, N, M, 0, N,
-                                                               0), repeat=5)
+                _, base = dev.run(lambda g: L.qd_matrix_range(g, x, W.matrix(), y, K, N, M, 0, N,
+                                                              0), repeat=5)
 
             def emit(g):
-                L.q35_matrix_rows(g, x, W.matrix(), y, K, N, M, 0, N, 0)
+                L.qd_matrix_rows(g, x, W.matrix(), y, K, N, M, 0, N, 0)
             _, t = dev.run(emit, repeat=5)
             row = {"bench": "project", "shape": name, "bits": bits, "K": K, "N": N, "M": M,
                    "row_kernel_ms": round(base * 1e3, 4), "rows_kernel_ms": round(t * 1e3, 4)}

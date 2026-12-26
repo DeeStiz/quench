@@ -362,7 +362,7 @@ static int bind_vector(binder *b, const char *prefix, const char *name,
 
 // The three tensors of an n x k matrix, or of one per expert.
 static int bind_matrix(binder *b, const char *module, uint32_t experts,
-                       uint32_t k, uint32_t n, qd_affine f, q35_matrix *m) {
+                       uint32_t k, uint32_t n, qd_affine f, qd_matrix *m) {
   uint64_t words = qd_affine_words(f, k), groups = qd_affine_groups(f, k);
 #define LAYOUT(TYPE, COLUMNS)                                                  \
   (experts ? (layout){3, TYPE, {experts, n, COLUMNS}}                          \
@@ -397,7 +397,7 @@ static int bind_moe(binder *b, const gemma4_config *c, const char *prefix,
   char module[160], scales[192];
   const struct {
     int which;
-    q35_matrix *m;
+    qd_matrix *m;
     uint32_t k, n;
   } experts[] = {{GEMMA4_EXPERT_GATE, &l->gate, H, MF},
                  {GEMMA4_EXPERT_UP, &l->up, H, MF},
@@ -417,7 +417,7 @@ static int bind_moe(binder *b, const gemma4_config *c, const char *prefix,
       return -1;
   } else {
     // As MLX does, take a router without scales as unquantized.
-    l->router_proj = (q35_matrix){0};
+    l->router_proj = (qd_matrix){0};
     if (bind(b, module, ".weight", (layout){2, QD_TYPE_BF16, {E, H}}, NULL,
              &l->router_proj.weight))
       return -1;
@@ -443,7 +443,7 @@ static int bind_layer(binder *b, const gemma4_config *c, uint32_t i,
   char prefix[96], module[160];
   snprintf(prefix, sizeof prefix, "language_model.model.layers.%u.", i);
   const struct {
-    q35_matrix *m;
+    qd_matrix *m;
     uint32_t k, n;
   } dense[] = {
       [GEMMA4_Q] = {&l->q, H, q},       [GEMMA4_K] = {&l->k, H, kv},
@@ -479,7 +479,7 @@ static int bind_layer(binder *b, const gemma4_config *c, uint32_t i,
   if (P) {
     const struct {
       int which;
-      q35_matrix *m;
+      qd_matrix *m;
       uint32_t k, n;
     } inputs[] = {{GEMMA4_INPUT_GATE, &l->input_gate, H, P},
                   {GEMMA4_INPUT_PROJ, &l->input_proj, P, H}};
@@ -523,7 +523,7 @@ int gemma4_bind_refs(const gemma4_config *c, const gemma4_tensor_ref *in_refs,
                      "per_layer_projection_norm.weight", c->layer_inputs,
                      &roles->input_norm);
   // The table is checked in the index and never bound.
-  q35_matrix unbound;
+  qd_matrix unbound;
   if (!rc && c->layer_inputs && !bound)
     rc = bind_matrix(&b, GEMMA4_TABLE_NAME, 0, c->layers * c->layer_inputs,
                      c->vocab, c->input_table, &unbound);

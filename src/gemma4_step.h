@@ -2,7 +2,7 @@
 // block (pure C, so tests can build it without Metal) and one emit helper per
 // kernel of src/gemma4_step.metal.
 //
-// A residual row travels as three buffers, as in qwen35_step.h: x (BF16
+// A residual row travels as three buffers, as in step_ops.h: x (BF16
 // [rows, H]), and for the norm that reads it next, scaled (x times that norm's
 // weight) and squares (F32 [rows, H / 16] sums of squares of x). The output of
 // a block does too, until gemma4_step_join has normalized and added it.
@@ -13,12 +13,12 @@
 #define QUENCH_GEMMA4_STEP_H
 
 #include "gemma4_config.h"
-#include "qwen35_step.h"
+#include "step_ops.h"
 
 #include <stdint.h>
 
 enum {
-  GEMMA4_STEP_ROWS = Q35_STEP_ROWS,
+  GEMMA4_STEP_ROWS = QD_STEP_ROWS,
   // Runs the keys of a row split into, whatever its position: a full layer's
   // and a sliding layer's.
   GEMMA4_STEP_GLOBAL_PARTS = 64,
@@ -30,7 +30,7 @@ enum {
 // tokens, their indexes 0, 1, ..., and the inputs of every layer.
 typedef struct {
   uint32_t rows;
-  q35_matrix table;
+  qd_matrix table;
   uint32_t inputs;
 } gemma4_input_buffers;
 
@@ -43,7 +43,7 @@ typedef struct {
 } gemma4_step_buffers;
 
 // Register the signatures (idempotent). gemma4_step_build also names kernels
-// that src/gemma4.c and src/qwen35_ops.c register.
+// that src/gemma4.c and src/layer_ops.c register.
 int gemma4_step_register(void);
 const qd_signature *gemma4_step_signatures(uint32_t *count);
 
@@ -57,15 +57,15 @@ uint64_t gemma4_step_part_bytes(const gemma4_config *c, uint32_t rows);
 
 // One row at pos, or with verify a block of 1 to GEMMA4_STEP_ROWS rows from
 // pos. Both leave capped logits and the greedy ID of every row.
-void gemma4_step_build(q35_graph *g, const gemma4_config *c, const gemma4_roles *r,
+void gemma4_step_build(qd_graph *g, const gemma4_config *c, const gemma4_roles *r,
                        const gemma4_step_buffers *b, uint32_t pos, uint32_t rows, int verify);
 
 // inputs[rows, layers * 256]: the unpacked table rows, in spare until then, plus
 // the normalized projection of the scaled embedding already in inputs.
-void gemma4_layer_inputs(q35_graph *g, const gemma4_config *c, const gemma4_roles *r,
+void gemma4_layer_inputs(qd_graph *g, const gemma4_config *c, const gemma4_roles *r,
                          const gemma4_input_buffers *in, uint32_t spare, uint32_t rows);
 // act[rows, 256] = gelu(act) * the inputs of a layer.
-void gemma4_input_glu(q35_graph *g, const gemma4_config *c, uint32_t act, uint32_t inputs,
+void gemma4_input_glu(qd_graph *g, const gemma4_config *c, uint32_t act, uint32_t inputs,
                       uint32_t layer, uint32_t rows);
 // A sliding-window kernel for the model's window.
 const char *gemma4_local_kernel(const gemma4_config *c, const char *name);
@@ -73,23 +73,23 @@ const char *gemma4_local_kernel(const gemma4_config *c, const char *name);
 // ---- Kernels, for tests ----------------------------------------------------------
 
 // y[rows, H] = in[rows, K] . W^T and its sums of squares.
-void gemma4_step_out(q35_graph *g, uint32_t in, q35_matrix w, uint32_t y, uint32_t squares,
+void gemma4_step_out(qd_graph *g, uint32_t in, qd_matrix w, uint32_t y, uint32_t squares,
                      uint32_t K, uint32_t H, uint32_t rows, int verify);
 // s->x = (s->x + norm(update) * post) * scale, then scaled and squares for the
 // norm with weight next. scale 0: none.
-void gemma4_step_join(q35_graph *g, const q35_step *s, uint32_t update, uint32_t squares,
+void gemma4_step_join(qd_graph *g, const qd_step *s, uint32_t update, uint32_t squares,
                       uint32_t post, uint32_t scale, uint32_t next);
 // y[rows, N] = gelu(norm(x) . gate^T) * (norm(x) . up^T).
-void gemma4_step_geglu(q35_graph *g, const q35_step *s, q35_matrix gate, q35_matrix up, uint32_t y,
+void gemma4_step_geglu(qd_graph *g, const qd_step *s, qd_matrix gate, qd_matrix up, uint32_t y,
                        uint32_t N);
 // Query and key norms, rotary embedding and cache append. full: a full layer
 // (512-wide heads). k 0: a layer that reads an earlier one's cache, which turns
 // its queries only.
-void gemma4_step_heads(q35_graph *g, uint32_t q, uint32_t k, uint32_t v, uint32_t q_norm,
+void gemma4_step_heads(qd_graph *g, uint32_t q, uint32_t k, uint32_t v, uint32_t q_norm,
                        uint32_t k_norm, uint32_t query, uint32_t k_cache, uint32_t v_cache,
                        uint32_t heads, uint32_t kv_heads, int full, uint32_t pos, uint32_t slots,
                        uint32_t rows, float eps);
-void gemma4_step_attention(q35_graph *g, uint32_t query, uint32_t k_cache, uint32_t v_cache,
+void gemma4_step_attention(qd_graph *g, uint32_t query, uint32_t k_cache, uint32_t v_cache,
                            uint32_t parts, uint32_t out, uint32_t heads, uint32_t kv_heads,
                            int full, uint32_t window, uint32_t pos, uint32_t slots,
                            uint32_t rows);

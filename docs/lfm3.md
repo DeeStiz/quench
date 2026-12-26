@@ -48,7 +48,7 @@ Queries and keys are RMS-normalized per head. Each head's output is scaled by on
 | Chat | `src/chat_lfm3.c` | JSON, tool and reasoning helpers in `chat.c`; `tokenizer_hf.c` |
 | Memory plan | `src/plan_lfm3.c` | the shared binder and the graph builder |
 
-Some shared parts grew a parameter: `q35_rope` can take the frequencies of a wider head or turn adjacent channels, `q35_gate_mul` can use one gate per head, and the conversation store can copy whole rings. `q35_matrix_tile` runs the matrix-unit projection for any number of rows, where prefill starts at 16. `qv_prepare` takes its image tokens from the connector.
+Some shared parts grew a parameter: `q35_rope` can take the frequencies of a wider head or turn adjacent channels, `q35_gate_mul` can use one gate per head, and the conversation store can copy whole rings. `qd_matrix_tile` runs the matrix-unit projection for any number of rows, where prefill starts at 16. `qv_prepare` takes its image tokens from the connector.
 
 **State.** Full attention keeps keys and values for every position. Windowed attention keeps the window plus the larger of a prefill chunk and the enabled verification block, and a convolution keeps its last 64 gated inputs, both in rings. Nothing is updated in place, so rejecting draft tokens only moves the position back. The draft's keys and values are stored like another five full-attention layers, so they are reused, parked and suspended with the conversation.
 

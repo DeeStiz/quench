@@ -9,8 +9,8 @@
 
 #define B(...) ((const uint32_t[]){__VA_ARGS__})
 #define EMIT(g, name, bufs, params, gx, gy, gz, width)                                             \
-  q35_emit(g, name, bufs, sizeof(bufs) / sizeof(uint32_t), params,                                 \
-           sizeof(params) / sizeof(uint32_t), gx, gy, gz, width)
+  qd_emit(g, name, bufs, sizeof(bufs) / sizeof(uint32_t), params,                                 \
+          sizeof(params) / sizeof(uint32_t), gx, gy, gz, width)
 
 enum { D = BLOCK_DRAFT_HEAD_DIM, LAYERS = BLOCK_DRAFT_LAYERS, TAPS = BLOCK_DRAFT_TAPS,
        RANK = BLOCK_DRAFT_RANK, CONV_GROUP = 16, TOPK_BLOCKS = 64 };
@@ -202,7 +202,7 @@ int block_draft_packed(block_draft *d, block_draft_visitor f, void *context) {
     for (size_t j = 0; j < PACKED; ++j) {
       char name[128];
       snprintf(name, sizeof name, "layers.%u.%s", i, k_formats[d->format].packed[j]);
-      q35_matrix *w = (q35_matrix *)((char *)&d->layer[i] + k_packed[j]);
+      qd_matrix *w = (qd_matrix *)((char *)&d->layer[i] + k_packed[j]);
       if (f(context, w, name, shape[j][0], shape[j][1]))
         return -1;
     }
@@ -249,9 +249,9 @@ static int check(void *context, uint32_t *handle, const char *name, uint32_t ran
   return fail(p->error, p->size, "%s draft: missing tensor %s", p->name, name);
 }
 
-static int check_packed(void *context, q35_matrix *w, const char *name, uint32_t rows,
+static int check_packed(void *context, qd_matrix *w, const char *name, uint32_t rows,
                         uint32_t columns) {
-  *w = (q35_matrix){.bits = BLOCK_DRAFT_BITS, .group = BLOCK_DRAFT_GROUP};
+  *w = (qd_matrix){.bits = BLOCK_DRAFT_BITS, .group = BLOCK_DRAFT_GROUP};
   return check(context, NULL, name, 2, rows, columns, (uint64_t)rows * columns * 2u);
 }
 
@@ -326,53 +326,53 @@ const char *const *block_draft_kernels(uint32_t *count) {
 
 static uint32_t up(uint32_t n, uint32_t d) { return (n + d - 1u) / d; }
 
-static uint32_t take(q35_graph *g, qd_scratch_pool *s, uint64_t bytes) {
+static uint32_t take(qd_graph *g, qd_scratch_pool *s, uint64_t bytes) {
   uint32_t h = qd_scratch_alloc(s, bytes, g->error, g->error_size);
   g->failed |= !h;
   return h;
 }
 
-static void linear(q35_graph *g, uint32_t x, uint32_t w, uint32_t y, uint32_t K, uint32_t N,
+static void linear(qd_graph *g, uint32_t x, uint32_t w, uint32_t y, uint32_t K, uint32_t N,
                    uint32_t M) {
   if (M >= 8u && N % 64u == 0)
     EMIT(g, "dflash_bf16_linear_large", B(x, w, y), B(K, N, M), N / 64u, up(M, 64u), 1, 128);
   else
-    q35_op_linear(g, x, w, y, K, N, M);
+    qd_op_linear(g, x, w, y, K, N, M);
 }
 
-static void project(q35_graph *g, uint32_t x, q35_matrix w, uint32_t y, uint32_t K, uint32_t N,
+static void project(qd_graph *g, uint32_t x, qd_matrix w, uint32_t y, uint32_t K, uint32_t N,
                     uint32_t M) {
-  q35_matrix_project(g, x, w, y, K, N, M, 0, N, 0);
+  qd_matrix_project(g, x, w, y, K, N, M, 0, N, 0);
 }
 
-static void norm(q35_graph *g, const block_draft *d, uint32_t x, uint32_t w, uint32_t y,
+static void norm(qd_graph *g, const block_draft *d, uint32_t x, uint32_t w, uint32_t y,
                  uint32_t rows) {
-  q35_op_rmsnorm(g, x, w, y, d->hidden, d->eps, 0, rows, 1, d->hidden, 0, d->hidden, 0);
+  qd_op_rmsnorm(g, x, w, y, d->hidden, d->eps, 0, rows, 1, d->hidden, 0, d->hidden, 0);
 }
 
-static void head_norm(q35_graph *g, const block_draft *d, uint32_t x, uint32_t w, uint32_t y,
+static void head_norm(qd_graph *g, const block_draft *d, uint32_t x, uint32_t w, uint32_t y,
                       uint32_t heads, uint32_t pos, uint32_t rows) {
   int pairs = d->format == BLOCK_DRAFT_LFM3; // else the two halves of a head
   EMIT(g, "mg15_norm_rope", B(x, w, y),
-       B(D, heads, q35_f32_bits(d->eps), pairs ? 0 : 4u, 0, pairs ? 0 : q35_f32_bits(d->theta),
+       B(D, heads, qd_f32_bits(d->eps), pairs ? 0 : 4u, 0, pairs ? 0 : qd_f32_bits(d->theta),
          pos),
        heads, rows, 1, 128);
   if (pairs)
-    q35_op_rope_pairs(g, y, heads, D, heads * D, D, pos, d->theta, rows);
+    qd_op_rope_pairs(g, y, heads, D, heads * D, D, pos, d->theta, rows);
 }
 
-static void store(q35_graph *g, const block_draft *d, const block_draft_layer *l, uint32_t k,
+static void store(qd_graph *g, const block_draft *d, const block_draft_layer *l, uint32_t k,
                   uint32_t v, uint32_t start, uint32_t rows) {
   uint32_t KV = d->kv_heads * D;
   EMIT(g, "mg15_kv_append", B(k, v, l->kc, l->vc), B(KV, rows, start, d->slots),
        up(rows * KV, 256u), 1, 1, 256);
 }
 
-uint32_t block_draft_taps(const block_draft *d, q35_graph *g, qd_scratch_pool *s, uint32_t rows) {
+uint32_t block_draft_taps(const block_draft *d, qd_graph *g, qd_scratch_pool *s, uint32_t rows) {
   return take(g, s, (uint64_t)rows * TAPS * d->hidden * 2u);
 }
 
-void block_draft_tap(const block_draft *d, q35_graph *g, uint32_t layer, uint32_t x, uint32_t taps,
+void block_draft_tap(const block_draft *d, qd_graph *g, uint32_t layer, uint32_t x, uint32_t taps,
                      uint32_t rows) {
   for (uint32_t i = 0; i < TAPS; ++i)
     if (d->tap[i] == layer)
@@ -380,7 +380,7 @@ void block_draft_tap(const block_draft *d, q35_graph *g, uint32_t layer, uint32_
            256);
 }
 
-void block_draft_append(const block_draft *d, q35_graph *g, qd_scratch_pool *s, uint32_t taps,
+void block_draft_append(const block_draft *d, qd_graph *g, qd_scratch_pool *s, uint32_t taps,
                         uint32_t start, uint32_t rows) {
   uint32_t H = d->hidden, KV = d->kv_heads * D;
   uint64_t m = rows;
@@ -401,7 +401,7 @@ void block_draft_append(const block_draft *d, q35_graph *g, qd_scratch_pool *s, 
 
 // The dynamic two-tap convolution on the input (side 0, which also predicts
 // both sides' corrections from the normed input) or the output of a sublayer.
-static void conv(q35_graph *g, const block_draft *d, block_draft_conv c, uint32_t x, uint32_t delta,
+static void conv(qd_graph *g, const block_draft *d, block_draft_conv c, uint32_t x, uint32_t delta,
                  uint32_t y, uint32_t side) {
   uint32_t H = d->hidden, M = d->block;
   if (!side)
@@ -416,7 +416,7 @@ int block_draft_graph(const block_draft *d, qd_scratch_pool *s, uint32_t start, 
     error[0] = 0;
   if (start >= d->capacity)
     return fail(error, size, "cannot draft at position %u", start);
-  q35_graph graph = {.ops = ops, .max = max_ops, .error = error, .error_size = size}, *g = &graph;
+  qd_graph graph = {.ops = ops, .max = max_ops, .error = error, .error_size = size}, *g = &graph;
   uint32_t H = d->hidden, F = d->inter, V = d->vocab, M = d->block, slots = M - 1u;
   uint32_t Q = d->heads * D, KV = d->kv_heads * D;
   qd_scratch_reset(s);
@@ -439,7 +439,7 @@ int block_draft_graph(const block_draft *d, qd_scratch_pool *s, uint32_t start, 
   uint32_t partial = take(g, s, (uint64_t)M * d->heads * parts * (D + 2u) * 4u);
   if (g->failed)
     return -1;
-  q35_matrix_embed(g, d->ids, d->embed, x, H, M);
+  qd_matrix_embed(g, d->ids, d->embed, x, H, M);
   norm(g, d, x, d->layer[0].in_norm, n, M);
   for (uint32_t i = 0; i < LAYERS; ++i) {
     const block_draft_layer *l = &d->layer[i];
@@ -455,21 +455,21 @@ int block_draft_graph(const block_draft *d, qd_scratch_pool *s, uint32_t start, 
     EMIT(g, "mg15_attn_merge", B(partial, q), B(parts, d->heads), d->heads, M, 1, D);
     project(g, q, l->o, r, Q, H, M);
     conv(g, d, l->attn, r, delta, c, 1);
-    q35_op_add_rmsnorm(g, x, c, 0, l->mid_norm, r, n, d->dummy, H, d->eps, 0, M);
+    qd_op_add_rmsnorm(g, x, c, 0, l->mid_norm, r, n, d->dummy, H, d->eps, 0, M);
     uint32_t t = x;
     x = r, r = t;
     conv(g, d, l->mlp, n, delta, c, 0);
-    g->failed |= q35_glu_tile(g, c, l->gate, l->up, gate, H, F, M) != 0;
+    g->failed |= qd_glu_tile(g, c, l->gate, l->up, gate, H, F, M) != 0;
     project(g, gate, l->down, r, F, H, M);
     conv(g, d, l->mlp, r, delta, c, 1);
-    q35_op_add_rmsnorm(g, x, c, 0, i + 1u < LAYERS ? d->layer[i + 1u].in_norm : d->norm, r, n,
-                       d->dummy, H, d->eps, 0, M);
+    qd_op_add_rmsnorm(g, x, c, 0, i + 1u < LAYERS ? d->layer[i + 1u].in_norm : d->norm, r, n,
+                      d->dummy, H, d->eps, 0, M);
     t = x;
     x = r, r = t;
   }
   // Row 0 is the anchor; the masks after it are the proposals.
-  q35_op_copy(g, n, c, slots * H, H, 0);
-  q35_matrix_project(g, c, d->head, scores, H, V, slots, 0, V, 0);
+  qd_op_copy(g, n, c, slots * H, H, 0);
+  qd_matrix_project(g, c, d->head, scores, H, V, slots, 0, V, 0);
   linear(g, c, d->hidden_projection, d->proj, H, RANK, slots);
   EMIT(g, "vocab_topk_pass1_16", B(scores, d->dummy, vals, ids, bad), B(V, TOPK_BLOCKS, 0, 0),
        TOPK_BLOCKS, slots, 1, 256);

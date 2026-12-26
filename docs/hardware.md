@@ -93,7 +93,7 @@ An M5 or M6 GPU runs `matmul2d` on matrix units. An M1 to M4 has none, so its sh
 
 | Model | Shaders | When they run | Kernels without them |
 | --- | --- | --- | --- |
-| Qwen3.5, Qwen3.8 | `staged`, `qwen35_prefill` | Prompts, with the matrix-unit kernels | [Row kernels](server-api.md#qwen35-prefill-route), the default below family 10 |
+| Qwen3.5, Qwen3.8 | `staged`, `layer_prefill` | Prompts, with the matrix-unit kernels | [Row kernels](server-api.md#qwen35-prefill-route), the default below family 10 |
 | ACE-Music | `stages`, `audio_dsp` | Optional fast projections and convolutions | The default ones |
 | Nemotron Decision | `decision` | Every question on the GPU | [The CPU engine](decision.md) |
 | Qwen4 | `staged`, `stages`, `packed`, `ple`, `dense_attention`, `sparse`, `vocabulary`, `qwen4_tile` | Prompts, and on M5 and later checking 7 or 8 tokens at once | Up to 4 rows at a time |

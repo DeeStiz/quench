@@ -1,5 +1,5 @@
-"""Check the q35_* signature tables against the shaders: src/qwen35_ops.c
-against src/qwen35_ops.metal and src/qwen35_step.c against src/qwen35_step.metal.
+"""Check the q35_* signature tables against the shaders: src/layer_ops.c
+against src/layer_ops.metal and src/step_ops.c against src/step_ops.metal.
 
 Usage: python tests/qwen35_signature_test.py build/stage_device.dylib
 
@@ -37,9 +37,9 @@ def check_decode_steps():
     """The decode kernels, which src/qwen35.c registers after the others. Most
     are macro instances, so the C preprocessor expands the shader first."""
     lib = ct.CDLL(sys.argv[1])
-    lib.q35_step_signatures.argtypes = [ct.POINTER(ct.c_uint32)]
-    lib.q35_step_signatures.restype = ct.POINTER(Signature)
-    lib.q35_step_register.restype = ct.c_int
+    lib.qd_step_signatures.argtypes = [ct.POINTER(ct.c_uint32)]
+    lib.qd_step_signatures.restype = ct.POINTER(Signature)
+    lib.qd_step_register.restype = ct.c_int
     lib.qd_registered_signature_at.argtypes = [ct.c_uint32]
     lib.qd_registered_signature_at.restype = ct.POINTER(Signature)
 
@@ -49,14 +49,14 @@ def check_decode_steps():
             names.append(lib.qd_registered_signature_at(len(names)).contents.name.decode())
         return names
 
-    source = (ROOT / "src" / "qwen35_step.metal").read_text()
+    source = (ROOT / "src" / "step_ops.metal").read_text()
     source = (ROOT / "src" / "ggml_types.h").read_text() + source
     source = subprocess.run(["cc", "-E", "-P", "-x", "c", "-"], text=True, check=True,
                             input=re.sub(r"^#include.*$", "", source, flags=re.M),
                             stdout=subprocess.PIPE).stdout
     expected = parse(source)
     count = ct.c_uint32()
-    table = lib.q35_step_signatures(ct.byref(count))
+    table = lib.qd_step_signatures(ct.byref(count))
     names = []
     for i in range(count.value):
         entry = table[i]
@@ -68,32 +68,32 @@ def check_decode_steps():
     assert sorted(names) == sorted(expected)
     before = registered()
     assert not set(names) & set(before)
-    assert lib.q35_step_register() == 0 and lib.q35_step_register() == 0
+    assert lib.qd_step_register() == 0 and lib.qd_step_register() == 0
     assert registered() == before + names, "registered twice or out of order"
-    print(f"qwen35 signatures: {len(names)} decode kernels match qwen35_step.metal")
+    print(f"qwen35 signatures: {len(names)} decode kernels match step_ops.metal")
 
 
 def main():
     lib = ct.CDLL(sys.argv[1])
-    lib.q35_ops_signatures.argtypes = [ct.POINTER(ct.c_uint32)]
-    lib.q35_ops_signatures.restype = ct.POINTER(Signature)
-    lib.q35_ops_kernels.argtypes = [ct.POINTER(ct.c_uint32)]
-    lib.q35_ops_kernels.restype = ct.POINTER(ct.c_char_p)
-    lib.q35_ops_register.restype = ct.c_int
+    lib.qd_ops_signatures.argtypes = [ct.POINTER(ct.c_uint32)]
+    lib.qd_ops_signatures.restype = ct.POINTER(Signature)
+    lib.qd_ops_kernels.argtypes = [ct.POINTER(ct.c_uint32)]
+    lib.qd_ops_kernels.restype = ct.POINTER(ct.c_char_p)
+    lib.qd_ops_register.restype = ct.c_int
     lib.qd_lookup.argtypes = [ct.c_char_p]
     lib.qd_lookup.restype = ct.POINTER(Signature)
     lib.qd_registered_signature_at.argtypes = [ct.c_uint32]
     lib.qd_registered_signature_at.restype = ct.POINTER(Signature)
 
-    parsed = parse((ROOT / "src" / "qwen35_ops.metal").read_text())
+    parsed = parse((ROOT / "src" / "layer_ops.metal").read_text())
     count = ct.c_uint32()
-    table = lib.q35_ops_signatures(ct.byref(count))
+    table = lib.qd_ops_signatures(ct.byref(count))
     names = []
     for i in range(count.value):
         entry = table[i]
         name = entry.name.decode()
         names.append(name)
-        assert name in parsed, f"{name}: not in qwen35_ops.metal"
+        assert name in parsed, f"{name}: not in layer_ops.metal"
         writes = {s for s in range(16) if entry.writes >> s & 1}
         assert (entry.count, writes) == parsed[name], (name, entry.count, writes, parsed[name])
         assert entry.byte_reads == 0, name
@@ -102,8 +102,8 @@ def main():
     # Matrix-unit prefill kernels: the staged ones are macro instances whose
     # slots are the macro's `device` arguments (checkpoint tensors: FileWord
     # and TABLE, which is FileBF16 or FileF16, read at any byte offset).
-    lib.q35_prefill_table.argtypes = [ct.POINTER(ct.c_uint32)]
-    lib.q35_prefill_table.restype = ct.POINTER(Signature)
+    lib.qd_prefill_table.argtypes = [ct.POINTER(ct.c_uint32)]
+    lib.qd_prefill_table.restype = ct.POINTER(Signature)
     staged = (ROOT / "src" / "staged.metal").read_text().replace("\\\n", "\n")
     ggml = re.findall(r"X\(\d+, (\w+)\)", (ROOT / "src" / "ggml_types.h").read_text())
     expected = {}
@@ -119,7 +119,7 @@ def main():
         # One for each type of ggml, from #define X(TYPE, NAME).
         for before, after in re.findall(rf"{macro}\((\w+)##NAME(?:##(\w+))?, GGML", staged):
             expected.update({before + name + after: shape for name in ggml})
-    prefill = parse((ROOT / "src" / "qwen35_prefill.metal").read_text())
+    prefill = parse((ROOT / "src" / "layer_prefill.metal").read_text())
     expected.update({k: (n, w, set()) for k, (n, w) in prefill.items()})
     # src/affine_format.c lists the staged kernels of every affine format. Some
     # are the ones Qwen3.5 registers under the same names.
@@ -136,10 +136,10 @@ def main():
     # 5 and 6-bit matrices have kernels of their own, here and in staged.metal.
     # Most files have none, so neither precompiled list names them.
     expected.update({k: (*parsed[k], set()) for k in set(parsed) - set(names)})
-    lib.q35_wide_table.argtypes = [ct.POINTER(ct.c_uint32)]
-    lib.q35_wide_table.restype = ct.POINTER(Signature)
+    lib.qd_wide_table.argtypes = [ct.POINTER(ct.c_uint32)]
+    lib.qd_wide_table.restype = ct.POINTER(Signature)
     tables = []
-    for get in (lib.q35_prefill_table, lib.q35_wide_table):
+    for get in (lib.qd_prefill_table, lib.qd_wide_table):
         table = get(ct.byref(count))
         tables.append([table[i] for i in range(count.value)])
     extra, wide = ([entry.name.decode() for entry in entries] for entries in tables)
@@ -151,7 +151,7 @@ def main():
     assert not set(extra + wide) & set(names)
 
     assert not lib.qd_lookup(b"q35_attention")  # not registered yet
-    assert lib.q35_ops_register() == 0 and lib.q35_ops_register() == 0
+    assert lib.qd_ops_register() == 0 and lib.qd_ops_register() == 0
     for name in names + extra + wide:
         found = lib.qd_lookup(name.encode())
         assert found and found.contents.name.decode() == name, name
@@ -161,11 +161,11 @@ def main():
     assert registered == [*affine, *names, *extra, *wide], "registered twice or out of order"
 
     kcount = ct.c_uint32()
-    kernels = lib.q35_ops_kernels(ct.byref(kcount))
-    lib.q35_prefill_kernels.argtypes = [ct.POINTER(ct.c_uint32)]
-    lib.q35_prefill_kernels.restype = ct.POINTER(ct.c_char_p)
+    kernels = lib.qd_ops_kernels(ct.byref(kcount))
+    lib.qd_prefill_kernels.argtypes = [ct.POINTER(ct.c_uint32)]
+    lib.qd_prefill_kernels.restype = ct.POINTER(ct.c_char_p)
     pcount = ct.c_uint32()
-    pnames = lib.q35_prefill_kernels(ct.byref(pcount))
+    pnames = lib.qd_prefill_kernels(ct.byref(pcount))
     assert sorted(pnames[i].decode() for i in range(pcount.value)) == sorted(extra)
     listed = {kernels[i].decode() for i in range(kcount.value)}
     assert set(names) <= listed, set(names) - listed
@@ -173,7 +173,7 @@ def main():
     # Projections reuse the built-in quant_bf16_linear_small entry.
     reused = lib.qd_lookup(b"quant_bf16_linear_small")
     assert reused and reused.contents.count == 3 and reused.contents.writes == 4
-    print(f"qwen35 signatures: {len(names)} kernels match qwen35_ops.metal, "
+    print(f"qwen35 signatures: {len(names)} kernels match layer_ops.metal, "
           f"{len(extra)} matrix-unit prefill kernels, {len(wide)} for 5 and 6 bits and "
           f"{len(shared)} shared staged kernels match theirs")
 

@@ -62,25 +62,25 @@ int gemma4_moe_alloc(const gemma4_config *c, uint32_t chunk,
 #define B(...) ((const uint32_t[]){__VA_ARGS__})
 #define UP(n, d) (((n) + (d) - 1u) / (d))
 
-void gemma4_moe_emit(q35_graph *g, const gemma4_config *c,
+void gemma4_moe_emit(qd_graph *g, const gemma4_config *c,
                      const gemma4_moe_layer *ml, const gemma4_moe_scratch *s,
                      uint32_t x_in, uint32_t h1_in, uint32_t work_buf,
                      uint32_t m, uint32_t pos) {
   uint32_t H = c->hidden, E = c->num_experts, K = c->top_k, MF = c->moe_ff;
-  float inv_sqrt_h = q35_bf16_round(1.0f / sqrtf((float)H));
+  float inv_sqrt_h = qd_bf16_round(1.0f / sqrtf((float)H));
 
   // 1. Router: rms_norm(x, router.scale * H^-0.5) -> router.proj -> top-k softmax * per_expert_scale
-  q35_emit(g, "gemma4_moe_router_norm", B(x_in, ml->router_scale, s->r_in), 3,
-           B(H, q35_f32_bits(inv_sqrt_h), q35_f32_bits(c->rms_eps)), 3, 1, m,
-           1, 256);
+  qd_emit(g, "gemma4_moe_router_norm", B(x_in, ml->router_scale, s->r_in), 3,
+          B(H, qd_f32_bits(inv_sqrt_h), qd_f32_bits(c->rms_eps)), 3, 1, m,
+          1, 256);
   gemma4_route(g, s->r_in, ml->router_proj, s->r_logits, H, E, m);
-  q35_emit(g, "gemma4_moe_route",
-           B(s->r_logits, ml->per_expert_scale, s->ids, s->wts), 4, B(E, K), 2,
-           1, m, 1, 256);
+  qd_emit(g, "gemma4_moe_route",
+          B(s->r_logits, ml->per_expert_scale, s->ids, s->wts), 4, B(E, K), 2,
+          1, m, 1, 256);
 
   // 2. Expert input norm: h2_in = pre_feedforward_layernorm_2(x)
-  q35_emit(g, "gemma_norm", B(x_in, ml->pre_ff2, s->h2_in), 3,
-           B(H, 1, 0, 0, pos), 5, 1, m, 1, 256);
+  qd_emit(g, "gemma_norm", B(x_in, ml->pre_ff2, s->h2_in), 3,
+          B(H, 1, 0, 0, pos), 5, 1, m, 1, 256);
 
   // 3. Sparse SwitchGLU experts -> work_buf
   uint32_t slots = m * K;
@@ -97,10 +97,10 @@ void gemma4_moe_emit(q35_graph *g, const gemma4_config *c,
   }
 
   // 4. h2 = post_feedforward_layernorm_2(experts_out); work_buf = h1 + h2
-  q35_emit(g, "gemma_norm", B(work_buf, ml->post_ff2, s->h2_out), 3,
-           B(H, 1, 0, 0, pos), 5, 1, m, 1, 256);
-  q35_emit(g, "gemma4_moe_add", B(h1_in, s->h2_out, work_buf), 3, B(m * H), 1,
-           UP(m * H, 256u), 1, 1, 256);
+  qd_emit(g, "gemma_norm", B(work_buf, ml->post_ff2, s->h2_out), 3,
+          B(H, 1, 0, 0, pos), 5, 1, m, 1, 256);
+  qd_emit(g, "gemma4_moe_add", B(h1_in, s->h2_out, work_buf), 3, B(m * H), 1,
+          UP(m * H, 256u), 1, 1, 256);
 }
 #undef UP
 #undef B

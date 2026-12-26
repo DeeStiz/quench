@@ -36,7 +36,7 @@ prefill on the row kernels, whose bits do not depend on the chunk, and must pass
 everything here. `matrix` sends chunks of 16 rows or more through the matrix
 units, whose rounding depends on the chunk, so its Quench-against-Quench bit
 comparisons are reported and not gated; the float32 gates apply to it unchanged.
-Decode steps have their own kernels (src/qwen35_step.metal) on both routes, except
+Decode steps have their own kernels (src/step_ops.metal) on both routes, except
 in ACE loops, which keep the row kernels.
 
 Exact (Quench against Quench, no tolerance; gated on the rows route):

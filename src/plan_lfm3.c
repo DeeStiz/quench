@@ -59,7 +59,7 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
     return -1;
   qd_plan_add(p, &p->state, qd_pg((uint64_t)rows * c.vocab * 2u));
   p->state += qd_pg((uint64_t)chunk * 4u) + qd_pg(256) + qd_pg(64) +
-              qd_pg((c.vocab + Q35_ARGMAX_SPAN - 1u) / Q35_ARGMAX_SPAN * 8u) +
+              qd_pg((c.vocab + QD_ARGMAX_SPAN - 1u) / QD_ARGMAX_SPAN * 8u) +
               2u * qd_pg(rows * 64u * 4u) + qd_pg(rows * 4u);
 
   lfm3_graph *g = calloc(1, sizeof *g);

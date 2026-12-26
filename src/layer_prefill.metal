@@ -1,4 +1,4 @@
-// Causal prefill attention for Qwen3.5 over BF16 caches with head_dim 256, on
+// Causal prefill attention over BF16 caches with head_dim 256, on
 // the 16x32x16 matrix-unit steps of src/kv_tiles.h.
 //
 // A threadgroup takes 64 query rows of one head. Each pair of simdgroups owns

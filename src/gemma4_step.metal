@@ -7,7 +7,7 @@
 // does all three (gemma_step_join). The projection before it leaves the sums of
 // squares of its output (gemma_step_out), and the projections after it apply the
 // reciprocal RMS of the new residual themselves (q35_step_project in
-// src/qwen35_step.metal, gemma_step_geglu).
+// src/step_ops.metal, gemma_step_geglu).
 //
 // The products and their rounding are in step_products.h. The _rows variants
 // perform the one-row kernels' operations in the same order, so a verified row

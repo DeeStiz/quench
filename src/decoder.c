@@ -4,7 +4,7 @@
 // earlier position.
 //
 // Streamed requests reuse the live conversation, its prompt snapshots and
-// host-parked conversations through the Qwen3.5 store (qwen35_park.h).
+// host-parked conversations through the shared store (conversation_park.h).
 #include "adapter.h"
 #include "verify_width.h"
 #include "decoder_graph.h"
@@ -104,7 +104,7 @@ static int matrix(decoder *e, qd_decoder_matrix *out, const char *stem, const ch
 }
 
 // The same for a module that src/latent_attention.h or src/expert_layer.h reads.
-static int shared(decoder *e, q35_matrix *out, const char *stem, const char *name, uint32_t K) {
+static int shared(decoder *e, qd_matrix *out, const char *stem, const char *name, uint32_t K) {
   qd_decoder_matrix m;
   if (matrix(e, &m, stem, name, K))
     return -1;
@@ -189,7 +189,7 @@ static int alloc_state(decoder *e) {
   qd_decoder_graph *g = &e->g;
   const qd_decoder_config *c = &g->c;
   uint32_t cap = g->capacity, rows = e->run.copier.gram ? QD_DECODER_VERIFY_ROWS : 1u;
-  uint32_t blocks = (c->vocab + Q35_ARGMAX_SPAN - 1u) / Q35_ARGMAX_SPAN;
+  uint32_t blocks = (c->vocab + QD_ARGMAX_SPAN - 1u) / QD_ARGMAX_SPAN;
   uint32_t work = qd_work_rows(e->run.options.chunk, rows, cap);
   if (!(g->io_ids = buffer(e, (uint64_t)work * 4u)) ||
       !(g->dummy = buffer(e, 256)) ||
@@ -203,24 +203,24 @@ static int alloc_state(decoder *e) {
   if (!frequencies)
     return EFAIL(e, "unmapped frequency buffer");
   qd_decoder_rope_frequencies(c, frequencies);
-  q35_park_layout layout = {.visits = c->layers, .logits = g->logits, .token = g->token,
-                            .vocab = c->vocab, .kv_heads = 1,
-                            .kv_row_bytes = qd_decoder_cache_row(c), .capacity = cap};
+  qd_park_layout layout = {.visits = c->layers, .logits = g->logits, .token = g->token,
+                           .vocab = c->vocab, .kv_heads = 1,
+                           .kv_row_bytes = qd_decoder_cache_row(c), .capacity = cap};
   uint64_t bytes = qd_decoder_cache_bytes(c, cap);
   for (uint32_t i = 0; i < c->layers; ++i) {
     qd_decoder_layer *l = &g->layer[i];
     if (c->latent) {
       if (!(l->latent.cache = buffer(e, bytes)))
         return -1;
-      layout.state[i] = (q35_park_state){.kind = 'C', .a = l->latent.cache, .a_bytes = bytes};
+      layout.state[i] = (qd_park_state){.kind = 'C', .a = l->latent.cache, .a_bytes = bytes};
       continue;
     }
     if (!(l->k_cache = buffer(e, bytes)) || !(l->v_cache = buffer(e, bytes)))
       return -1;
-    layout.state[i] = (q35_park_state){.kind = 'A', .a = l->k_cache, .b = l->v_cache,
-                                       .a_bytes = bytes, .b_bytes = bytes};
+    layout.state[i] = (qd_park_state){.kind = 'A', .a = l->k_cache, .b = l->v_cache,
+                                      .a_bytes = bytes, .b_bytes = bytes};
   }
-  q35_park_init(&e->run.park, &layout, e->run.options.park_count, e->run.options.park_bytes);
+  qd_park_init(&e->run.park, &layout, e->run.options.park_count, e->run.options.park_bytes);
   e->run.history = malloc((size_t)cap * sizeof *e->run.history);
   e->run.ops = calloc(QD_DECODER_MAX_OPS, sizeof *e->run.ops);
   e->run.chunk_s = malloc(((size_t)cap + 1u) * sizeof *e->run.chunk_s);
@@ -306,7 +306,7 @@ static int decode(decoder *e, const qd_rows_job *j, const qd_turn_state *ts) {
       if (j->sampling)
         qs_record(e->run.sampler, id);
       if (e->run.reusing) // consumed by the accepted row or the next step
-        q35_park_push_live(&e->run.park, id);
+        qd_park_push_live(&e->run.park, id);
       h[j->prompt + n - 1u] = id;
       if (accepted) {
         ++row;
@@ -405,7 +405,7 @@ static void decoder_close(qd_adapter *a) {
     return;
   qs_close(e->run.sampler);
   qd_copy_free(&e->run.copier);
-  q35_park_free(&e->run.park);
+  qd_park_free(&e->run.park);
   if (e->opened)
     stage_close();
   qd_weights_free(e->weights);
@@ -435,8 +435,8 @@ static int prewarm_step(decoder *e, uint32_t rows, qd_decoder_output output) {
 
 static int prewarm(decoder *e) {
   uint32_t n[3];
-  const char *const *sets[] = {qd_decoder_kernels(&n[0]), q35_ops_kernels(&n[1]),
-                               q35_prefill_kernels(&n[2])};
+  const char *const *sets[] = {qd_decoder_kernels(&n[0]), qd_ops_kernels(&n[1]),
+                               qd_prefill_kernels(&n[2])};
   double t = qd_rows_now();
   int status = prewarm_matrix(&e->g.head) || prewarm_step(e, 1, QD_DECODER_LAST) ||
                (e->run.copier.gram && e->g.capacity >= QD_DECODER_VERIFY_ROWS &&
@@ -568,7 +568,7 @@ static const uint16_t *decoder_logits(const qd_adapter *a, uint32_t *count) {
 }
 static uint32_t decoder_layers(const qd_adapter *a) { return ((const decoder *)a)->g.c.layers; }
 static uint32_t decoder_shed(qd_adapter *a, int level, uint64_t *freed) {
-  return q35_park_shed(&((decoder *)a)->run.park, level, freed);
+  return qd_park_shed(&((decoder *)a)->run.park, level, freed);
 }
 
 const qd_adapter_ops qd_decoder_adapter_ops = {

@@ -4,7 +4,7 @@
 // therefore needs no undo: the next block starts at an earlier position.
 //
 // Streamed requests reuse the live conversation, its prompt snapshots and
-// host-parked conversations through the Qwen3.5 store (qwen35_park.h). Full
+// host-parked conversations through the shared store (conversation_park.h). Full
 // attention is position indexed; the sliding and convolution rings are its
 // rolling state. See docs/lfm3.md.
 #include "adapter.h"
@@ -55,7 +55,7 @@ static int vector(lfm3_engine *e, uint32_t *out, const char *stem, const char *n
   return t ? 0 : -1;
 }
 
-static int matrix(lfm3_engine *e, q35_matrix *out, const char *stem, const char *name,
+static int matrix(lfm3_engine *e, qd_matrix *out, const char *stem, const char *name,
                   uint32_t K) {
   char full[256];
   snprintf(full, sizeof full, "%s%s.weight", stem, name);
@@ -70,7 +70,7 @@ static int matrix(lfm3_engine *e, q35_matrix *out, const char *stem, const char 
     if (!b)
       return -1;
   }
-  *out = (q35_matrix){.weight = t->handle, .scales = s ? s->handle : 0, .biases = b ? b->handle : 0};
+  *out = (qd_matrix){.weight = t->handle, .scales = s ? s->handle : 0, .biases = b ? b->handle : 0};
   if (lfm3_matrix_format(t->dtype, t->columns, s ? s->columns : 0, K, &out->bits, &out->group))
     return EFAIL(e, "unsupported matrix %s", t->name);
   return 0;
@@ -135,7 +135,7 @@ static int alloc_state(lfm3_engine *e) {
   uint32_t cap = g->capacity;
   uint32_t rows = e->run.copier.gram || g->draft ? LFM3_VERIFY_ROWS : 1u;
   uint32_t chunk = qd_work_rows(e->run.options.chunk, rows, cap);
-  uint32_t blocks = (c->vocab + Q35_ARGMAX_SPAN - 1u) / Q35_ARGMAX_SPAN;
+  uint32_t blocks = (c->vocab + QD_ARGMAX_SPAN - 1u) / QD_ARGMAX_SPAN;
   if (!(g->io_ids = buffer(e, (uint64_t)chunk * 4u)) || !(g->dummy = buffer(e, 256)) ||
       !(g->logits = buffer(e, (uint64_t)rows * c->vocab * 2u)) ||
       !(g->pairs = buffer(e, (uint64_t)blocks * 8u)) || !(g->token = buffer(e, 64)) ||
@@ -143,9 +143,9 @@ static int alloc_state(lfm3_engine *e) {
       !(g->row_tokens = buffer(e, rows * 4u)))
     return -1;
   e->draft.dummy = g->dummy;
-  q35_park_layout layout = {.visits = c->layers, .logits = g->logits, .token = g->token,
-                            .vocab = c->vocab, .kv_heads = 1,
-                            .kv_row_bytes = lfm3_kv_dim(c) * 2u, .capacity = cap};
+  qd_park_layout layout = {.visits = c->layers, .logits = g->logits, .token = g->token,
+                           .vocab = c->vocab, .kv_heads = 1,
+                           .kv_row_bytes = lfm3_kv_dim(c) * 2u, .capacity = cap};
   for (uint32_t i = 0; i < c->layers; ++i) {
     lfm3_state *s = &g->state[i];
     uint64_t *bytes = e->state_bytes[i];
@@ -155,16 +155,16 @@ static int alloc_state(lfm3_engine *e) {
     s->slots = c->kind[i] == LFM3_CONV      ? LFM3_CONV_SLOTS
                : c->kind[i] == LFM3_SLIDING ? lfm3_sliding_slots(c, cap, chunk)
                                             : cap;
-    layout.state[i] = (q35_park_state){.kind = c->kind[i] == LFM3_FULL ? 'A' : 'R',
-                                       .a = s->a, .b = s->b,
-                                       .a_bytes = bytes[0], .b_bytes = bytes[1]};
+    layout.state[i] = (qd_park_state){.kind = c->kind[i] == LFM3_FULL ? 'A' : 'R',
+                                      .a = s->a, .b = s->b,
+                                      .a_bytes = bytes[0], .b_bytes = bytes[1]};
   }
   // The draft's K and V are position indexed too, so they are reused, parked
   // and suspended with the conversation as further full-attention layers.
   for (uint32_t i = 0; g->draft && i < BLOCK_DRAFT_LAYERS; ++i)
-    layout.state[layout.visits++] = (q35_park_state){.kind = 'A', .a = g->draft->layer[i].kc,
-                                                     .b = g->draft->layer[i].vc};
-  q35_park_init(&e->run.park, &layout, e->run.options.park_count, e->run.options.park_bytes);
+    layout.state[layout.visits++] = (qd_park_state){.kind = 'A', .a = g->draft->layer[i].kc,
+                                                    .b = g->draft->layer[i].vc};
+  qd_park_init(&e->run.park, &layout, e->run.options.park_count, e->run.options.park_bytes);
   e->run.history = malloc((size_t)cap * sizeof *e->run.history);
   e->run.ops = calloc(LFM3_MAX_OPS, sizeof *e->run.ops);
   e->run.chunk_s = malloc(((size_t)cap + 1u) * sizeof *e->run.chunk_s);
@@ -286,7 +286,7 @@ static int decode(lfm3_engine *e, const qd_rows_job *j, const qd_turn_state *ts)
       if (j->sampling)
         qs_record(e->run.sampler, id);
       if (e->run.reusing) // consumed by the accepted row or the next step
-        q35_park_push_live(&e->run.park, id);
+        qd_park_push_live(&e->run.park, id);
       h[j->prompt + n - 1u] = id;
       if (accepted) {
         ++row;
@@ -407,7 +407,7 @@ static void lfm3_close(qd_adapter *a) {
     return;
   qs_close(e->run.sampler);
   qd_copy_free(&e->run.copier);
-  q35_park_free(&e->run.park);
+  qd_park_free(&e->run.park);
   if (e->opened)
     stage_close();
   qd_weights_free(e->weights);
@@ -423,8 +423,8 @@ static void lfm3_close(qd_adapter *a) {
 
 static int prewarm(lfm3_engine *e) {
   uint32_t n[4];
-  const char *const *sets[4] = {lfm3_ops_kernels(&n[0]), q35_ops_kernels(&n[1]),
-                                q35_prefill_kernels(&n[2]), block_draft_kernels(&n[3])};
+  const char *const *sets[4] = {lfm3_ops_kernels(&n[0]), qd_ops_kernels(&n[1]),
+                                qd_prefill_kernels(&n[2]), block_draft_kernels(&n[3])};
   double t = qd_rows_now();
   for (int i = 0; i < (e->g.draft ? 4 : 3); ++i)
     if (stage_compile_pipelines(sets[i], n[i]))
@@ -530,7 +530,7 @@ static const uint16_t *lfm3_logits(const qd_adapter *a, uint32_t *count) {
 }
 static uint32_t lfm3_layers(const qd_adapter *a) { return ((const lfm3_engine *)a)->g.c.layers; }
 static uint32_t lfm3_shed(qd_adapter *a, int level, uint64_t *freed) {
-  return q35_park_shed(&((lfm3_engine *)a)->run.park, level, freed);
+  return qd_park_shed(&((lfm3_engine *)a)->run.park, level, freed);
 }
 
 const qd_adapter_ops qd_lfm3_adapter_ops = {

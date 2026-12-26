@@ -136,7 +136,7 @@ static int m5_runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_mem
   uint32_t verify = o->copy_gram && o->batch_verify ? NCR_DECODE_ROWS : 1u;
   uint32_t prime = qd_work_rows(o->chunk, verify, (uint32_t)capacity);
   p->state += qd_pg(prime * 4u) + qd_pg((uint64_t)c.vocab * 2) +
-              qd_pg((c.vocab + Q35_ARGMAX_SPAN - 1) / Q35_ARGMAX_SPAN * 8) + 2 * qd_pg(256);
+              qd_pg((c.vocab + QD_ARGMAX_SPAN - 1) / QD_ARGMAX_SPAN * 8) + 2 * qd_pg(256);
   // Keep the weight plan independent of capacity and chunk length.
   // Charge the three input buffers to state for the selected settings.
   if (m5_is_packed(s->directory)) {

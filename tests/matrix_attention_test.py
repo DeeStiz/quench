@@ -658,7 +658,7 @@ def dispatch(kernel, plan, load, out):
         params += [heads, kv_heads]
         grid, width = (heads, -(-rows // 16), 1), dim // 4
         return kernel, [*map(load, names), out, load("ends")], params, grid, width
-    elif plan.kind == "causal":  # src/qwen35_ops.c and src/latent_attention.c
+    elif plan.kind == "causal":  # src/layer_ops.c and src/latent_attention.c
         scale = int(np.float32(dim**-0.5).view(np.uint32))
         params += [first + heads, first + kv_heads, dim, scale, first]
     elif plan.kind == "selected":

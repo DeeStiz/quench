@@ -8,7 +8,7 @@
 #include "../src/affine_format.h"
 #include "../src/checkpoint.h"
 #include "../src/qwen35.h"
-#include "../src/qwen35_ops.h"
+#include "../src/layer_ops.h"
 
 #include <assert.h>
 #include <stdarg.h>
@@ -409,8 +409,8 @@ static void test_gguf(void) {
 // ---- Kernels --------------------------------------------------------------------
 
 static qd_op ops[8];
-static q35_graph graph(void) {
-  return (q35_graph){.ops = ops, .max = 8, .error = error, .error_size = sizeof error};
+static qd_graph graph(void) {
+  return (qd_graph){.ops = ops, .max = 8, .error = error, .error_size = sizeof error};
 }
 
 static void is(const qd_op *op, const char *kernel, const uint32_t *params, uint32_t n) {
@@ -426,7 +426,7 @@ static void is(const qd_op *op, const char *kernel, const uint32_t *params, uint
   is(OP, KERNEL, (const uint32_t[]){__VA_ARGS__}, sizeof((uint32_t[]){__VA_ARGS__}) / 4)
 
 static void test_kernels(void) {
-  assert(!q35_ops_register() && !q35_ops_register());
+  assert(!qd_ops_register() && !qd_ops_register());
   static const uint32_t widths[] = {4, 5, 6, 8};
   // 4 and 8 bits keep the kernels they have always had.
   static const char *const embed[] = {"q35_affine_embed", "q35_affine_embed_q5",
@@ -441,33 +441,33 @@ static void test_kernels(void) {
                                     "affine_staged_rows_q6_glu", "affine_staged_rows_q8_glu"};
   for (int i = 0; i < 4; i++) {
     uint32_t bits = widths[i];
-    q35_matrix w = {2, 3, 4, bits, 64}, up = {5, 6, 7, bits, 64};
-    q35_graph g = graph();
-    q35_matrix_embed(&g, 1, w, 8, H, 3);
-    q35_matrix_linear(&g, 1, w, 8, H, I, 1);
-    q35_matrix_project(&g, 1, w, 8, H, I, Q35_ROWS_MIN, 0, I, 0);
-    assert(!q35_matrix_staged(&g, 1, w, 8, H, I, 40, I, 0));
-    assert(!q35_glu_staged(&g, 1, w, up, 8, H, I, 40));
+    qd_matrix w = {2, 3, 4, bits, 64}, up = {5, 6, 7, bits, 64};
+    qd_graph g = graph();
+    qd_matrix_embed(&g, 1, w, 8, H, 3);
+    qd_matrix_linear(&g, 1, w, 8, H, I, 1);
+    qd_matrix_project(&g, 1, w, 8, H, I, QD_ROWS_MIN, 0, I, 0);
+    assert(!qd_matrix_staged(&g, 1, w, 8, H, I, 40, I, 0));
+    assert(!qd_glu_staged(&g, 1, w, up, 8, H, I, 40));
     assert(!g.failed && g.count == 5);
     IS(&ops[0], embed[i], H, bits, 64);
     IS(&ops[1], linear[i], H, I, 1, 0, I, 0, bits, 64);
-    IS(&ops[2], rows[i], H, I, Q35_ROWS_MIN, 0, I, 0, bits, 64);
+    IS(&ops[2], rows[i], H, I, QD_ROWS_MIN, 0, I, 0, bits, 64);
     IS(&ops[3], staged[i], H, I, 40, 64, I, 0);
     IS(&ops[4], glu[i], H, I, 40, 64, I, 0);
     // A gate and an up projection of different widths take two steps.
     up.bits = widths[(i + 1) % 4];
-    assert(q35_glu_staged(&g, 1, w, up, 8, H, I, 40) == -1 && g.count == 5);
+    assert(qd_glu_staged(&g, 1, w, up, 8, H, I, 40) == -1 && g.count == 5);
     // A narrow output is not a whole tile.
-    assert(q35_matrix_staged(&g, 1, w, 8, H, KH, 40, KH, 0) == -1 && g.count == 5);
+    assert(qd_matrix_staged(&g, 1, w, 8, H, KH, 40, KH, 0) == -1 && g.count == 5);
   }
   // Packed types take the kernels of every family, and the scales are the matrix.
-  q35_matrix packed = {2, 2, 2, QD_TYPE_GGML + QG_TYPE_Q4_0, 64}, other = packed;
-  q35_graph g = graph();
-  q35_matrix_embed(&g, 1, packed, 8, H, 3);
-  q35_matrix_linear(&g, 1, packed, 8, H, V, 1);
-  q35_matrix_project(&g, 1, packed, 8, H, I, 8, 0, I, 0);
-  q35_matrix_project(&g, 1, packed, 8, H, I, 40, 0, I, 0);
-  assert(!q35_glu_staged(&g, 1, packed, packed, 8, H, I, 40));
+  qd_matrix packed = {2, 2, 2, QD_TYPE_GGML + QG_TYPE_Q4_0, 64}, other = packed;
+  qd_graph g = graph();
+  qd_matrix_embed(&g, 1, packed, 8, H, 3);
+  qd_matrix_linear(&g, 1, packed, 8, H, V, 1);
+  qd_matrix_project(&g, 1, packed, 8, H, I, 8, 0, I, 0);
+  qd_matrix_project(&g, 1, packed, 8, H, I, 40, 0, I, 0);
+  assert(!qd_glu_staged(&g, 1, packed, packed, 8, H, I, 40));
   assert(!g.failed && g.count == 5);
   IS(&ops[0], "affine_embed_q4_0", H, 3, 0);
   IS(&ops[1], "affine_vector_rows_q4_0_r4", H, V);
@@ -475,16 +475,16 @@ static void test_kernels(void) {
   IS(&ops[3], "affine_staged_rows_q4_0", H, I, 40, 64, I, 0);
   IS(&ops[4], "affine_staged_rows_q4_0_swiglu", H, I, 40, 64, I, 0);
   other.bits = QD_TYPE_GGML + QG_TYPE_Q8_0;
-  assert(q35_glu_staged(&g, 1, packed, other, 8, H, I, 40) == -1 && g.count == 5);
-  q35_matrix_range(&g, 1, packed, 8, H, 64, 1, 64, I, 64); // a part of the rows
+  assert(qd_glu_staged(&g, 1, packed, other, 8, H, I, 40) == -1 && g.count == 5);
+  qd_matrix_range(&g, 1, packed, 8, H, 64, 1, 64, I, 64); // a part of the rows
   assert(g.failed && g.count == 5);
 
   g = graph();
-  q35_matrix three = {2, 3, 4, 3, 64};
-  assert(q35_matrix_rows(&g, 1, three, 8, H, I, 20, 0, I, 0) == -1);
-  assert(q35_matrix_staged(&g, 1, three, 8, H, I, 40, I, 0) == -1 && !g.count);
+  qd_matrix three = {2, 3, 4, 3, 64};
+  assert(qd_matrix_rows(&g, 1, three, 8, H, I, 20, 0, I, 0) == -1);
+  assert(qd_matrix_staged(&g, 1, three, 8, H, I, 40, I, 0) == -1 && !g.count);
   uint32_t n;
-  const qd_signature *wide = q35_wide_table(&n);
+  const qd_signature *wide = qd_wide_table(&n);
   assert(n == 10);
   for (uint32_t i = 0; i < n; i++)
     assert(qd_lookup(wide[i].name));

@@ -39,7 +39,7 @@ typedef struct {
   ncr_model_dims d;
   uint32_t vocab, blocks, capacity;
   nk_block block[M5_MAX_BLOCKS];
-  q35_matrix embed, head;
+  qd_matrix embed, head;
   uint32_t readout, norm_f; // F32 [streams] read logits, BF16 [dim]
   uint32_t io_ids, dummy, logits, pairs, token; // io_ids indexes the staged embedding rows
   // Verify blocks (logits NK_VERIFY): per-row argmax partials and IDs;

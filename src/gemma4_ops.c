@@ -54,50 +54,50 @@ static const qd_signature signatures[] = {
 };
 
 int gemma4_ops_register(void) {
-  return q35_ops_register() || qd_affine_register() ||
+  return qd_ops_register() || qd_affine_register() ||
          qd_register_signatures(signatures, sizeof signatures / sizeof *signatures);
 }
 
-static void no_kernel(q35_graph *g, uint32_t bits) {
+static void no_kernel(qd_graph *g, uint32_t bits) {
   if (!g->failed && g->error_size)
     snprintf(g->error, g->error_size, "no Gemma kernel for %u-bit codes", bits);
   g->failed = 1;
 }
 
-static qd_affine format(q35_matrix w) {
+static qd_affine format(qd_matrix w) {
   return (qd_affine){.bits = (uint8_t)w.bits, .table = QD_TYPE_BF16, .group = (uint16_t)w.group};
 }
 
-static void emit(q35_graph *g, const qd_op *op, uint32_t x, q35_matrix w, uint32_t y) {
-  q35_emit(g, op->kernel, B(x, w.weight, w.scales, w.biases, y), op->count,
-           op->params, 6, op->groups[0], op->groups[1], op->groups[2], op->width);
+static void emit(qd_graph *g, const qd_op *op, uint32_t x, qd_matrix w, uint32_t y) {
+  qd_emit(g, op->kernel, B(x, w.weight, w.scales, w.biases, y), op->count,
+          op->params, 6, op->groups[0], op->groups[1], op->groups[2], op->width);
 }
 
 // Sixteen or more rows on the matrix units. mode 2 reads the matrix of the
 // expert each run belongs to.
-static void tiles(q35_graph *g, uint32_t x, q35_matrix w, uint32_t y,
+static void tiles(qd_graph *g, uint32_t x, qd_matrix w, uint32_t y,
                   uint32_t owner, uint32_t runs, uint32_t k, uint32_t n,
                   uint32_t rows, uint32_t mode, uint32_t bound) {
   int at = width(w.bits);
   if (at < 0)
     no_kernel(g, w.bits);
   else
-    q35_emit(g, staged[at], B(x, w.weight, w.scales, w.biases, y, owner, runs),
-             7, B(k, n, rows, w.group, mode, 1), 6, n / 64u, bound, 1, 128);
+    qd_emit(g, staged[at], B(x, w.weight, w.scales, w.biases, y, owner, runs),
+            7, B(k, n, rows, w.group, mode, 1), 6, n / 64u, bound, 1, 128);
 }
 
 // The kernels of files with one width: q35_affine_linear, and tiles from 16
 // rows on.
-static void original(q35_graph *g, uint32_t x, q35_matrix w, uint32_t y,
+static void original(qd_graph *g, uint32_t x, qd_matrix w, uint32_t y,
                      uint32_t k, uint32_t n, uint32_t m) {
   uint32_t rows = (m + 15u) & ~15u;
   if (m < 16u)
-    q35_matrix_linear(g, x, w, y, k, n, m);
+    qd_matrix_linear(g, x, w, y, k, n, m);
   else
     tiles(g, x, w, y, x, x, k, n, rows, 0, (rows + 63u) / 64u);
 }
 
-void gemma4_project(q35_graph *g, uint32_t x, q35_matrix w, uint32_t y,
+void gemma4_project(qd_graph *g, uint32_t x, qd_matrix w, uint32_t y,
                     uint32_t k, uint32_t n, uint32_t m) {
   qd_op op = {0};
   if (w.bits == 4u)
@@ -109,48 +109,48 @@ void gemma4_project(q35_graph *g, uint32_t x, q35_matrix w, uint32_t y,
     emit(g, &op, x, w, y);
 }
 
-void gemma4_route(q35_graph *g, uint32_t x, q35_matrix w, uint32_t y,
+void gemma4_route(qd_graph *g, uint32_t x, qd_matrix w, uint32_t y,
                   uint32_t k, uint32_t n, uint32_t m) {
   if (!w.bits)
-    q35_matrix_project(g, x, w, y, k, n, m, 0, n, 0);
+    qd_matrix_project(g, x, w, y, k, n, m, 0, n, 0);
   else if (w.bits == 8u)
     original(g, x, w, y, k, n, m);
   else
     gemma4_project(g, x, w, y, k, n, m);
 }
 
-void gemma4_embed(q35_graph *g, uint32_t ids, q35_matrix table, uint32_t y,
+void gemma4_embed(qd_graph *g, uint32_t ids, qd_matrix table, uint32_t y,
                   uint32_t H, uint32_t m) {
   qd_op op = {0};
   if (table.bits == 4u)
-    q35_matrix_embed(g, ids, table, y, H, m);
+    qd_matrix_embed(g, ids, table, y, H, m);
   else if (qd_affine_embed(format(table), H, m, 0.0f, &op))
     no_kernel(g, table.bits);
   else
     emit(g, &op, ids, table, y);
 }
 
-static void dual(q35_graph *g, uint32_t x, q35_matrix gate, q35_matrix up,
+static void dual(qd_graph *g, uint32_t x, qd_matrix gate, qd_matrix up,
                  uint32_t y, uint32_t owner, uint32_t runs, uint32_t rows,
                  uint32_t k, uint32_t n, uint32_t m, uint32_t mode, uint32_t bound) {
   int a = width(gate.bits), b = width(up.bits);
   if (a < 0 || b < 0)
     no_kernel(g, a < 0 ? gate.bits : up.bits);
   else
-    q35_emit(g, glu[a][b],
-             B(x, gate.weight, gate.scales, gate.biases, y, owner, runs,
-               up.weight, up.scales, up.biases, rows),
-             11, B(k, n, m, gate.group, mode, 1), 6, n / 32u, bound, 1, 128);
+    qd_emit(g, glu[a][b],
+            B(x, gate.weight, gate.scales, gate.biases, y, owner, runs,
+              up.weight, up.scales, up.biases, rows),
+            11, B(k, n, m, gate.group, mode, 1), 6, n / 32u, bound, 1, 128);
 }
 
-void gemma4_geglu(q35_graph *g, uint32_t x, q35_matrix gate, q35_matrix up,
+void gemma4_geglu(qd_graph *g, uint32_t x, qd_matrix gate, qd_matrix up,
                   uint32_t y, uint32_t rows, uint32_t k, uint32_t n, uint32_t m) {
   m = (m + 15u) & ~15u;
   // Without groups the kernel reads neither owner nor runs.
   dual(g, x, gate, up, y, x, x, rows, k, n, m, 0, (m + 63u) / 64u);
 }
 
-void gemma4_expert_rows(q35_graph *g, const gemma4_moe_layer *l, uint32_t x,
+void gemma4_expert_rows(qd_graph *g, const gemma4_moe_layer *l, uint32_t x,
                         uint32_t ids, uint32_t weights, uint32_t mid, uint32_t y,
                         uint32_t H, uint32_t MF, uint32_t K, uint32_t m) {
   int gate = width(l->gate.bits), up = width(l->up.bits), down = width(l->down.bits);
@@ -158,16 +158,16 @@ void gemma4_expert_rows(q35_graph *g, const gemma4_moe_layer *l, uint32_t x,
     no_kernel(g, gate < 0 ? l->gate.bits : up < 0 ? l->up.bits : l->down.bits);
     return;
   }
-  q35_emit(g, expert_glu[gate][up],
-           B(x, ids, l->gate.weight, l->gate.scales, l->gate.biases,
-             l->up.weight, l->up.scales, l->up.biases, mid),
-           9, B(H, MF, K), 3, (MF + 3u) / 4u, m * K, 1, 128);
-  q35_emit(g, expert_down[down],
-           B(mid, ids, weights, l->down.weight, l->down.scales, l->down.biases, y),
-           7, B(H, MF, K), 3, (H + 3u) / 4u, m, 1, 128);
+  qd_emit(g, expert_glu[gate][up],
+          B(x, ids, l->gate.weight, l->gate.scales, l->gate.biases,
+            l->up.weight, l->up.scales, l->up.biases, mid),
+          9, B(H, MF, K), 3, (MF + 3u) / 4u, m * K, 1, 128);
+  qd_emit(g, expert_down[down],
+          B(mid, ids, weights, l->down.weight, l->down.scales, l->down.biases, y),
+          7, B(H, MF, K), 3, (H + 3u) / 4u, m, 1, 128);
 }
 
-void gemma4_expert_groups(q35_graph *g, const gemma4_moe_layer *l, uint32_t x,
+void gemma4_expert_groups(qd_graph *g, const gemma4_moe_layer *l, uint32_t x,
                           uint32_t owner, uint32_t runs, uint32_t source,
                           uint32_t mid, uint32_t y, uint32_t H, uint32_t MF,
                           uint32_t cap, uint32_t bound) {

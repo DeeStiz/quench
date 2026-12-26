@@ -14,7 +14,7 @@
 #include "affine_format.h"
 #include "checkpoint.h"
 #include "decode_graph.h"
-#include "qwen35_ops.h"
+#include "layer_ops.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -99,8 +99,8 @@ static inline uint32_t gemma4_max_ff(const gemma4_config *c) {
 }
 
 typedef struct {
-  q35_matrix router_proj;
-  q35_matrix gate, up, down; // 3D [E, N, K_packed]
+  qd_matrix router_proj;
+  qd_matrix gate, up, down; // 3D [E, N, K_packed]
   uint32_t router_scale;
   uint32_t per_expert_scale;
   uint32_t pre_ff2;
@@ -109,16 +109,16 @@ typedef struct {
 } gemma4_moe_layer;
 
 typedef struct {
-  q35_matrix q, k, v, o, gate, up, down;
-  q35_matrix input_gate, input_proj; // of the per-layer input
+  qd_matrix q, k, v, o, gate, up, down;
+  qd_matrix input_gate, input_proj; // of the per-layer input
   uint32_t input, post, pre_ff, post_ff, qn, kn, scalar, kc, vc, slots;
   uint32_t post_input;
   gemma4_moe_layer moe;
 } gemma4_layer;
 
 typedef struct {
-  q35_matrix table;
-  q35_matrix input_proj; // embedding to the inputs of every layer
+  qd_matrix table;
+  qd_matrix input_proj; // embedding to the inputs of every layer
   uint32_t norm, input_norm;
   gemma4_layer layers[GEMMA4_MAX_LAYERS];
 } gemma4_roles;

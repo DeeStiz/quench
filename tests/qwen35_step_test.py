@@ -1,4 +1,4 @@
-"""The Qwen3.5 decode kernels (src/qwen35_step.metal) on synthetic buffers (GPU).
+"""The Qwen3.5 decode kernels (src/step_ops.metal) on synthetic buffers (GPU).
 
     python tests/qwen35_step_test.py build/stage_device.dylib build/stages.metallib
 
@@ -22,7 +22,7 @@ U32, F32 = ct.c_uint32, ct.c_float
 EPS = 1e-6
 ROWS = 8
 GGML = 64  # QD_TYPE_GGML
-TILED = 0x80000000  # Q35_TILED_HEADS
+TILED = 0x80000000  # QD_TILED_HEADS
 
 
 class Step(ct.Structure):
@@ -39,29 +39,29 @@ def to_bf16(x):
 def declare(lib):
     P, S = ct.c_void_p, ct.POINTER(Step)
     for name, args in {
-            "q35_step_norm": [P, S, U32],
-            "q35_step_project": [P, S, Matrix, U32, U32],
-            "q35_step_glu": [P, S, Matrix, Matrix, U32, U32],
-            "q35_step_residual": [P, S, U32, Matrix, U32, ct.c_int, U32],
-            "q35_step_conv": [P, S, Matrix, U32, U32, U32, U32, U32, U32],
-            "q35_step_recur": [P] + [U32] * 12 + [F32, F32],
-            "q35_step_heads": [P, S] + [U32] * 13 + [F32],
-            "q35_step_attention": [P] + [U32] * 11 + [F32],
-            "q35_op_rmsnorm": [P, U32, U32, U32, U32, F32] + [U32] * 7,
-            "q35_op_rope": [P, U32, U32, U32, U32, U32, U32, F32, U32],
-            "q35_op_mrope": [P, U32, U32, U32, U32, U32, F32, U32],
-            "q35_op_attention": [P] + [U32] * 10 + [F32, U32],
-            "q35_op_gate_mul": [P] + [U32] * 9,
-            "q35_op_swiglu": [P, U32, U32, U32, U32],
-            "q35_op_conv_silu": [P] + [U32] * 8,
-            "q35_op_gdn_recur": [P] + [U32] * 13 + [F32],
-            "q35_op_gated_rmsnorm": [P, U32, U32, U32, U32, U32, F32, U32, U32, U32],
-            "q35_op_add_rmsnorm": [P] + [U32] * 8 + [F32, U32, U32]}.items():
+            "qd_step_norm": [P, S, U32],
+            "qd_step_project": [P, S, Matrix, U32, U32],
+            "qd_step_glu": [P, S, Matrix, Matrix, U32, U32],
+            "qd_step_residual": [P, S, U32, Matrix, U32, ct.c_int, U32],
+            "qd_step_conv": [P, S, Matrix, U32, U32, U32, U32, U32, U32],
+            "qd_step_recur": [P] + [U32] * 12 + [F32, F32],
+            "qd_step_heads": [P, S] + [U32] * 13 + [F32],
+            "qd_step_attention": [P] + [U32] * 11 + [F32],
+            "qd_op_rmsnorm": [P, U32, U32, U32, U32, F32] + [U32] * 7,
+            "qd_op_rope": [P, U32, U32, U32, U32, U32, U32, F32, U32],
+            "qd_op_mrope": [P, U32, U32, U32, U32, U32, F32, U32],
+            "qd_op_attention": [P] + [U32] * 10 + [F32, U32],
+            "qd_op_gate_mul": [P] + [U32] * 9,
+            "qd_op_swiglu": [P, U32, U32, U32, U32],
+            "qd_op_conv_silu": [P] + [U32] * 8,
+            "qd_op_gdn_recur": [P] + [U32] * 13 + [F32],
+            "qd_op_gated_rmsnorm": [P, U32, U32, U32, U32, U32, F32, U32, U32, U32],
+            "qd_op_add_rmsnorm": [P] + [U32] * 8 + [F32, U32, U32]}.items():
         fn = getattr(lib, name)
         fn.argtypes, fn.restype = args, None
-    lib.q35_step_record_bytes.argtypes = [U32, U32, U32]
-    lib.q35_step_record_bytes.restype = ct.c_uint64
-    assert lib.q35_step_register() == 0
+    lib.qd_step_record_bytes.argtypes = [U32, U32, U32]
+    lib.qd_step_record_bytes.restype = ct.c_uint64
+    assert lib.qd_step_register() == 0
 
 
 class Packed:
@@ -145,7 +145,7 @@ class Test:
         w = d.buffer(to_bf16(w))
         whole = Step(x, self.half(ROWS, H), d.buffer(nbytes=ROWS * H // 16 * 4), H, ROWS, offset,
                      EPS, 1)
-        d.run(lambda g: L.q35_step_norm(g, ct.byref(whole), w))
+        d.run(lambda g: L.qd_step_norm(g, ct.byref(whole), w))
         X = self.f(x, ROWS, H)
         weight = bf16_float(d.read(w, np.uint16))
         if offset:
@@ -159,13 +159,13 @@ class Test:
         for r in range(ROWS):
             one = Step(d.buffer(d.read(x, np.uint16).reshape(ROWS, H)[r]), self.half(H),
                        d.buffer(nbytes=H // 16 * 4), H, 1, offset, EPS, 0)
-            d.run(lambda g, s=one: L.q35_step_norm(g, ct.byref(s), w))
+            d.run(lambda g, s=one: L.qd_step_norm(g, ct.byref(s), w))
             self.same("norm: one row", d.read(one.squares, np.float32), squares[r])
             ones.append(one)
         N = X * weight / np.sqrt(np.mean(X ** 2, 1, keepdims=True) + EPS)
         # The replaced kernel's normalized rows, rounded to BF16.
         old = self.half(ROWS, H)
-        d.run(lambda g: L.q35_op_rmsnorm(g, x, w, old, H, EPS, offset, ROWS, 1, H, 0, H, 0))
+        d.run(lambda g: L.qd_op_rmsnorm(g, x, w, old, H, EPS, offset, ROWS, 1, H, 0, H, 0))
         return whole, ones, N, old, w
 
     def blocks(self, what, whole, ones, outputs, emit, prepare=None):
@@ -202,9 +202,9 @@ class Test:
         fused, separate = self.half(ROWS, I), self.half(ROWS, I)
 
         y, = self.blocks(f"project {tag}", whole, ones, [(I, np.uint16)],
-                         lambda g, s, o, r: L.q35_step_project(g, ct.byref(s), up.matrix(), o[0], I))
+                         lambda g, s, o, r: L.qd_step_project(g, ct.byref(s), up.matrix(), o[0], I))
         U = dense(d, up, I, H)
-        old = lambda g: L.q35_matrix_range(g, old_in, up.matrix(), separate, H, I, ROWS, 0, I, 0)
+        old = lambda g: L.qd_matrix_range(g, old_in, up.matrix(), separate, H, I, ROWS, 0, I, 0)
         d.run(old)
         self.judge(f"project {tag}", error(bf16_float(y), N @ U.T),
                    error(self.f(separate, ROWS, I), N @ U.T), 0.0025)
@@ -212,23 +212,23 @@ class Test:
         for n in (I - 1, I - 14, 3):
             for s, rows in ((ones[0], 1), (whole, ROWS)):
                 part = d.buffer(np.full(rows * n + 32, 0x7E7E, np.uint16))
-                d.run(lambda g, s=s, n=n: L.q35_step_project(g, ct.byref(s), up.matrix(), part, n))
+                d.run(lambda g, s=s, n=n: L.qd_step_project(g, ct.byref(s), up.matrix(), part, n))
                 got = d.read(part, np.uint16)
                 self.same(f"project {tag}: {n} outputs", got[:rows * n].reshape(rows, n),
                           y[:rows, :n])
                 assert (got[rows * n:] == 0x7E7E).all(), f"project {tag}: wrote past {n} outputs"
 
         y, = self.blocks(f"glu {tag}", whole, ones, [(I, np.uint16)],
-                         lambda g, s, o, r: L.q35_step_glu(g, ct.byref(s), gate.matrix(),
-                                                           up.matrix(), o[0], I))
+                         lambda g, s, o, r: L.qd_step_glu(g, ct.byref(s), gate.matrix(),
+                                                          up.matrix(), o[0], I))
         G = dense(d, gate, I, H)
         want = silu(N @ G.T) * (N @ U.T)
         ga, ua = self.half(ROWS, I), self.half(ROWS, I)
 
         def old(g):
-            L.q35_matrix_range(g, old_in, gate.matrix(), ga, H, I, ROWS, 0, I, 0)
-            L.q35_matrix_range(g, old_in, up.matrix(), ua, H, I, ROWS, 0, I, 0)
-            L.q35_op_swiglu(g, ga, ua, separate, ROWS * I)
+            L.qd_matrix_range(g, old_in, gate.matrix(), ga, H, I, ROWS, 0, I, 0)
+            L.qd_matrix_range(g, old_in, up.matrix(), ua, H, I, ROWS, 0, I, 0)
+            L.qd_op_swiglu(g, ga, ua, separate, ROWS * I)
         d.run(old)
         self.judge(f"glu {tag}", error(bf16_float(y), want), error(self.f(separate, ROWS, I), want),
                    0.004)
@@ -242,8 +242,8 @@ class Test:
         for follows in (w, 0):
             def emit(g, s, o, r, follows=follows):
                 t = Step(o[0], o[1], o[2], H, s.rows, offset, EPS, s.verify)
-                L.q35_step_residual(g, ct.byref(t), act if r is None else act_rows[r],
-                                    down.matrix(), I, follows != 0, follows)
+                L.qd_step_residual(g, ct.byref(t), act if r is None else act_rows[r],
+                                   down.matrix(), I, follows != 0, follows)
 
             # The residual is updated in place, so each run starts from X.
             single = []
@@ -268,8 +268,8 @@ class Test:
         x0 = d.buffer(X)
 
         def old(g):
-            L.q35_matrix_range(g, act, down.matrix(), r_old, I, H, ROWS, 0, H, 0)
-            L.q35_op_add_rmsnorm(g, x0, r_old, 0, w, h_old, n_old, r_old, H, EPS, offset, ROWS)
+            L.qd_matrix_range(g, act, down.matrix(), r_old, I, H, ROWS, 0, H, 0)
+            L.qd_op_add_rmsnorm(g, x0, r_old, 0, w, h_old, n_old, r_old, H, EPS, offset, ROWS)
         d.run(old)
         self.judge(f"residual {tag}", error(h, want), error(self.f(h_old, ROWS, H), want), 0.0025)
         # What the residual leaves is what the norm on its own computes.
@@ -277,8 +277,8 @@ class Test:
                  d.buffer(nbytes=ROWS * H // 16 * 4), H, ROWS, offset, EPS, 1)
         s = Step(d.buffer(X), self.half(ROWS, H), d.buffer(nbytes=ROWS * H // 16 * 4), H, ROWS,
                  offset, EPS, 1)
-        d.run(lambda g: L.q35_step_residual(g, ct.byref(s), act, down.matrix(), I, 1, w))
-        d.run(lambda g: L.q35_step_norm(g, ct.byref(t), w))
+        d.run(lambda g: L.qd_step_residual(g, ct.byref(s), act, down.matrix(), I, 1, w))
+        d.run(lambda g: L.qd_step_norm(g, ct.byref(t), w))
         self.same(f"residual {tag}: weighted rows", d.read(s.scaled, np.uint16),
                   d.read(t.scaled, np.uint16))
         self.same(f"residual {tag}: squares", d.read(s.squares, np.float32),
@@ -302,8 +302,8 @@ class Test:
                 ct.memmove(self.lib.stage_data(state), start.ctypes.data, start.nbytes)
 
         def emit(g, s, o, r):
-            L.q35_step_conv(g, ct.byref(s), qkv.matrix(), taps, state, o[0],
-                            save if s.verify else 0, C, T)
+            L.qd_step_conv(g, ct.byref(s), qkv.matrix(), taps, state, o[0],
+                           save if s.verify else 0, C, T)
         y, = self.blocks(f"conv {tag}", whole, ones, [(C, np.uint16)], emit, fresh)
         after = d.read(state, np.uint16)
         saved = d.read(save, np.uint16).reshape(ROWS, C)
@@ -315,7 +315,7 @@ class Test:
         # A rollback rebuilds the state and the output from the saved rows.
         fresh(None)
         again = self.half(ROWS, C)
-        d.run(lambda g: L.q35_op_conv_silu(g, save, taps, state, again, ROWS, C, T, C))
+        d.run(lambda g: L.qd_op_conv_silu(g, save, taps, state, again, ROWS, C, T, C))
         self.same(f"conv {tag}: rebuilt state", d.read(state, np.uint16), after)
         V = N @ dense(d, qkv, C, H).T
         window = np.concatenate([bf16_float(start).astype(np.float64).reshape(T - 1, C), V])
@@ -324,8 +324,8 @@ class Test:
         proj = self.half(ROWS, C)
 
         def old(g):
-            L.q35_matrix_range(g, old_in, qkv.matrix(), proj, H, C, ROWS, 0, C, 0)
-            L.q35_op_conv_silu(g, proj, taps, state, again, ROWS, C, T, C)
+            L.qd_matrix_range(g, old_in, qkv.matrix(), proj, H, C, ROWS, 0, C, 0)
+            L.qd_op_conv_silu(g, proj, taps, state, again, ROWS, C, T, C)
         fresh(None)
         d.run(old)
         self.judge(f"conv {tag}", error(bf16_float(y), want), error(self.f(again, ROWS, C), want),
@@ -350,7 +350,7 @@ class Test:
 
         def emit(g, s, o, r):
             c, ai, bi, zi = (conv, a, b, z) if r is None else (p[r] for p in parts)
-            L.q35_step_recur(g, c, ai, bi, zi, a_log, dt, gn, rec, o[0], s.rows, heads, Hv, EPS, EPS)
+            L.qd_step_recur(g, c, ai, bi, zi, a_log, dt, gn, rec, o[0], s.rows, heads, Hv, EPS, EPS)
         y, = self.blocks(f"recurrence {tag}", whole, ones, [(Hv * D, np.uint16)], emit, fresh)
         after = d.read(rec, np.float32)
         fresh(None)
@@ -375,8 +375,8 @@ class Test:
         plain, out = self.half(ROWS, Hv, D), self.half(ROWS, Hv, D)
 
         def old(g):
-            L.q35_op_gdn_recur(g, conv, a, b, a_log, dt, rec, plain, ROWS, heads, Hv, D, D, C, EPS)
-            L.q35_op_gated_rmsnorm(g, plain, z, gn, out, D, EPS, Hv, Hv * D, ROWS)
+            L.qd_op_gdn_recur(g, conv, a, b, a_log, dt, rec, plain, ROWS, heads, Hv, D, D, C, EPS)
+            L.qd_op_gated_rmsnorm(g, plain, z, gn, out, D, EPS, Hv, Hv * D, ROWS)
         fresh(None)
         d.run(old)
         self.judge(f"recurrence {tag}: state", error(after.reshape(1, -1), S.reshape(1, -1)),
@@ -413,11 +413,11 @@ class Test:
 
         def emit(g, s, o, r):
             a, b, c = (qp, k, v) if r is None else (p[r] for p in parts)
-            L.q35_step_heads(g, ct.byref(s), a, b, c, qn, kn, positions if r is None else at[r],
-                             o[0], *caches, heads, kvh, pos0 + (r or 0), cap, theta)
-            rec = d.buffer(nbytes=L.q35_step_record_bytes(s.rows, heads, kvh))
-            L.q35_step_attention(g, o[0], *caches, rec, a, o[1], pos0 + (r or 0), s.rows, cap,
-                                 heads, kvh, D ** -0.5)
+            L.qd_step_heads(g, ct.byref(s), a, b, c, qn, kn, positions if r is None else at[r],
+                            o[0], *caches, heads, kvh, pos0 + (r or 0), cap, theta)
+            rec = d.buffer(nbytes=L.qd_step_record_bytes(s.rows, heads, kvh))
+            L.qd_step_attention(g, o[0], *caches, rec, a, o[1], pos0 + (r or 0), s.rows, cap,
+                                heads, kvh, D ** -0.5)
         q, y = self.blocks(f"attention {tag}", whole, [one] * ROWS,
                            [(heads * D, np.uint16), (heads * D, np.uint16)], emit, fresh)
         after = [d.read(h, np.uint16).reshape(kvh, cap, D) for h in caches]
@@ -471,8 +471,8 @@ class Test:
         att, out, qb = self.half(ROWS, heads, D), self.half(ROWS, heads, D), d.buffer(q)
 
         def old(g):
-            L.q35_op_attention(g, qb, *caches, att, pos0, ROWS, cap, heads, kvh, D, D ** -0.5, 0)
-            L.q35_op_gate_mul(g, att, qp, out, heads * D, D, 2 * heads * D, 2 * D, D, ROWS)
+            L.qd_op_attention(g, qb, *caches, att, pos0, ROWS, cap, heads, kvh, D, D ** -0.5, 0)
+            L.qd_op_gate_mul(g, att, qp, out, heads * D, D, 2 * heads * D, 2 * D, D, ROWS)
         d.run(old)
         self.judge(f"attention {tag}", error(bf16_float(y), want.reshape(ROWS, -1)),
                    error(self.f(out, ROWS, heads * D), want.reshape(ROWS, -1)), 0.0025)

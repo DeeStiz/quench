@@ -3,7 +3,7 @@
 
 #include "decode_graph.h"
 #include "flow.h"
-#include "qwen35_ops.h"
+#include "layer_ops.h"
 #include "stage_session.h"
 
 #include <errno.h>
@@ -78,7 +78,7 @@ struct ace_dit {
   // Window and condition state.
   uint32_t P, L, F;
   int have_condition, have_window;
-  q35_graph g;
+  qd_graph g;
   uint64_t device_bytes;
   double gpu_seconds;
   char error[512];
@@ -156,7 +156,7 @@ static int tower_config(json_t *o, const char *name, ace_tower_config *t, char *
       t->lin_v_heads > 64 || t->lin_k_dim > 256 || t->lin_v_dim > 256)
     return fail(error, size, "config.json: %s shape outside the supported range", name);
   t->rot = (uint32_t)((float)t->head_dim * partial);
-  // Kernel limits (src/qwen35_ops.metal) and the shapes the upstream code assumes.
+  // Kernel limits (src/layer_ops.metal) and the shapes the upstream code assumes.
   if (t->head_dim % 32 || t->rot % 2 || !t->rot || t->rot > t->head_dim ||
       t->lin_k_dim % 32 || t->lin_v_dim % 8 || t->conv_kernel > 8 ||
       t->lin_v_heads % t->lin_k_heads || t->heads % t->kv_heads || t->hidden % 8 ||
@@ -629,7 +629,7 @@ static ace_dit *open_with(qd_stage_session *session, const char *dir,
     FAIL(d, "DiT scratch limits out of range");
     goto failed;
   }
-  if (q35_ops_register()) {
+  if (qd_ops_register()) {
     FAIL(d, "cannot register the Qwen3.5 op kernels");
     goto failed;
   }
@@ -708,7 +708,7 @@ static ace_dit *open_with(qd_stage_session *session, const char *dir,
 #undef BOTH
   }
   uint32_t kcount = 0;
-  const char *const *kernels = q35_ops_kernels(&kcount);
+  const char *const *kernels = qd_ops_kernels(&kcount);
   if (stage_compile_pipelines(kernels, kcount)) {
     FAIL(d, "cannot compile the Qwen3.5 op kernels");
     goto failed;
@@ -759,7 +759,7 @@ uint64_t ace_dit_device_bytes(const ace_dit *d) { return d->device_bytes; }
 // ---- Graphs ----------------------------------------------------------------------
 
 static int submit(ace_dit *d) {
-  q35_graph *g = &d->g;
+  qd_graph *g = &d->g;
   if (g->failed) {
     g->failed = 0;
     g->count = 0;
@@ -809,56 +809,56 @@ static void dit_linear(ace_dit *d, uint32_t x, uint32_t w, uint32_t y,
                        uint32_t k, uint32_t n, uint32_t rows) {
   if (d->fast_projections && rows >= 32 && n % 64 == 0 && k % 64 == 0) {
     uint32_t buffers[] = {x, w, y}, params[] = {k, n, rows};
-    q35_emit(&d->g, "projection_wide", buffers, 3, params, 3,
-             n / 64, (rows + 63) / 64, 1, 128);
+    qd_emit(&d->g, "projection_wide", buffers, 3, params, 3,
+            n / 64, (rows + 63) / 64, 1, 128);
   } else {
-    q35_op_linear(&d->g, x, w, y, k, n, rows);
+    qd_op_linear(&d->g, x, w, y, k, n, rows);
   }
 }
 
 // Attention mixer of layer l over rows rows of xn into u.
 static void attention(ace_dit *d, const ace_tower_config *c, const dit_layer *l, uint32_t rows,
                       int bidirectional, uint32_t audio_start, uint32_t audio_rows) {
-  q35_graph *g = &d->g;
+  qd_graph *g = &d->g;
   const uint32_t H = c->hidden, D = c->head_dim, nh = c->heads, nkv = c->kv_heads;
   dit_linear(d, d->xn, l->q, d->big1, H, 2 * nh * D, rows);
   dit_linear(d, d->xn, l->k, d->kb, H, nkv * D, rows);
   dit_linear(d, d->xn, l->v, d->vb, H, nkv * D, rows);
-  q35_op_rmsnorm_f32(g, d->big1, l->q_norm, d->qb, D, c->eps, rows * nh, nh, 2 * nh * D,
-                     2 * D, nh * D, D);
-  q35_op_rmsnorm_f32(g, d->kb, l->k_norm, d->kn, D, c->eps, rows * nkv, nkv, nkv * D, D,
-                     nkv * D, D);
-  q35_op_rope(g, d->qb, nh, D, nh * D, c->rot, 0, c->theta, rows);
-  q35_op_rope(g, d->kn, nkv, D, nkv * D, c->rot, 0, c->theta, rows);
-  q35_op_kv_append(g, d->kn, d->vb, d->kc, d->vc, 0, rows, nkv, D, rows);
-  q35_op_attention(g, d->qb, d->kc, d->vc, d->att, 0, rows, rows, nh, nkv, D,
-                   (float)pow((double)D, -0.5), bidirectional ? rows : 0);
-  q35_op_gate_mul(g, d->att, d->big1, d->big3, nh * D, D, 2 * nh * D, 2 * D, D, rows);
+  qd_op_rmsnorm_f32(g, d->big1, l->q_norm, d->qb, D, c->eps, rows * nh, nh, 2 * nh * D,
+                    2 * D, nh * D, D);
+  qd_op_rmsnorm_f32(g, d->kb, l->k_norm, d->kn, D, c->eps, rows * nkv, nkv, nkv * D, D,
+                    nkv * D, D);
+  qd_op_rope(g, d->qb, nh, D, nh * D, c->rot, 0, c->theta, rows);
+  qd_op_rope(g, d->kn, nkv, D, nkv * D, c->rot, 0, c->theta, rows);
+  qd_op_kv_append(g, d->kn, d->vb, d->kc, d->vc, 0, rows, nkv, D, rows);
+  qd_op_attention(g, d->qb, d->kc, d->vc, d->att, 0, rows, rows, nh, nkv, D,
+                  (float)pow((double)D, -0.5), bidirectional ? rows : 0);
+  qd_op_gate_mul(g, d->att, d->big1, d->big3, nh * D, D, 2 * nh * D, 2 * D, D, rows);
   dit_linear(d, d->big3, l->o, d->u, nh * D, H, rows);
   if (l->refiner)
-    q35_op_refiner(g, d->qb, l->rkey, l->rvalue, d->u, audio_rows, nh, ACE_DIT_REFINER_SLOTS,
-                   D, nh * D, audio_start * nh * D, H, audio_start * H, l->rscale);
+    qd_op_refiner(g, d->qb, l->rkey, l->rvalue, d->u, audio_rows, nh, ACE_DIT_REFINER_SLOTS,
+                  D, nh * D, audio_start * nh * D, H, audio_start * H, l->rscale);
 }
 
 // GatedDeltaNet mixer (upstream _gdn) of layer l, forward or reversed scan.
 static void gdn(ace_dit *d, const ace_tower_config *c, const dit_layer *l, uint32_t rows,
                 int reverse, uint32_t audio_start, uint32_t audio_rows) {
-  q35_graph *g = &d->g;
+  qd_graph *g = &d->g;
   const uint32_t H = c->hidden, Hk = c->lin_k_heads, Hv = c->lin_v_heads;
   const uint32_t Dk = c->lin_k_dim, Dv = c->lin_v_dim, C = 2 * Hk * Dk + Hv * Dv;
   dit_linear(d, d->xn, l->qkv, d->big1, H, C, rows);
   dit_linear(d, d->xn, l->z, d->zb, H, Hv * Dv, rows);
   dit_linear(d, d->xn, l->b, d->bb, H, Hv, rows);
   dit_linear(d, d->xn, l->a, d->ab, H, Hv, rows);
-  q35_op_conv_silu_dir(g, d->big1, l->conv, d->big2, rows, C, c->conv_kernel, C, reverse);
-  q35_op_gdn_scan(g, d->big2, d->ab, d->bb, l->a_log, l->dt_bias, d->yb, rows, Hk, Hv, Dk, Dv,
-                  C, 1e-6f, reverse);
-  q35_op_gated_rmsnorm(g, d->yb, d->zb, l->gdn_norm, d->gn, Dv, c->eps, Hv, Hv * Dv, rows);
+  qd_op_conv_silu_dir(g, d->big1, l->conv, d->big2, rows, C, c->conv_kernel, C, reverse);
+  qd_op_gdn_scan(g, d->big2, d->ab, d->bb, l->a_log, l->dt_bias, d->yb, rows, Hk, Hv, Dk, Dv,
+                 C, 1e-6f, reverse);
+  qd_op_gated_rmsnorm(g, d->yb, d->zb, l->gdn_norm, d->gn, Dv, c->eps, Hv, Hv * Dv, rows);
   dit_linear(d, d->gn, l->out, d->u, Hv * Dv, H, rows);
   // The refiner reads the post-convolution query before its L2 normalization.
   if (l->refiner)
-    q35_op_refiner(g, d->big2, l->rkey, l->rvalue, d->u, audio_rows, Hk, ACE_DIT_REFINER_SLOTS,
-                   Dk, C, audio_start * C, H, audio_start * H, l->rscale);
+    qd_op_refiner(g, d->big2, l->rkey, l->rvalue, d->u, audio_rows, Hk, ACE_DIT_REFINER_SLOTS,
+                  Dk, C, audio_start * C, H, audio_start * H, l->rscale);
 }
 
 // Layers [first, last) of a tower over rows rows of x0 (BF16 [rows, hidden]);
@@ -869,32 +869,32 @@ static void gdn(ace_dit *d, const ace_tower_config *c, const dit_layer *l, uint3
 static void tower_range(ace_dit *d, const dit_tower *t, uint32_t rows, int bidirectional,
                         uint32_t audio_start, uint32_t audio_rows, uint32_t first,
                         uint32_t last, uint32_t taps) {
-  q35_graph *g = &d->g;
+  qd_graph *g = &d->g;
   const ace_tower_config *c = &t->c;
   const uint32_t H = c->hidden, I = c->intermediate;
   uint32_t cur = d->x0, next = d->x1;
-  q35_op_rmsnorm_f32(g, cur, t->layers[first].in_norm, d->xn, H, c->eps, rows, 1, H, 0, H, 0);
+  qd_op_rmsnorm_f32(g, cur, t->layers[first].in_norm, d->xn, H, c->eps, rows, 1, H, 0, H, 0);
   if (taps)
-    q35_op_copy(g, cur, taps, rows * H, 0, 0);
+    qd_op_copy(g, cur, taps, rows * H, 0, 0);
   for (uint32_t i = first; i < last; ++i) {
     const dit_layer *l = &t->layers[i];
     if (l->attention)
       attention(d, c, l, rows, bidirectional, audio_start, audio_rows);
     else
       gdn(d, c, l, rows, bidirectional && i % 2 == 1, audio_start, audio_rows);
-    q35_op_add_rmsnorm_f32(g, cur, d->u, l->post_norm, next, d->xn, H, c->eps, rows);
+    qd_op_add_rmsnorm_f32(g, cur, d->u, l->post_norm, next, d->xn, H, c->eps, rows);
     uint32_t swap = cur;
     cur = next, next = swap;
     dit_linear(d, d->xn, l->gate, d->big1, H, I, rows);
     dit_linear(d, d->xn, l->up, d->big2, H, I, rows);
-    q35_op_swiglu(g, d->big1, d->big2, d->big3, rows * I);
+    qd_op_swiglu(g, d->big1, d->big2, d->big3, rows * I);
     dit_linear(d, d->big3, l->down, d->u, I, H, rows);
     uint32_t w = i + 1 < c->layers ? t->layers[i + 1].in_norm : t->norm;
-    q35_op_add_rmsnorm_f32(g, cur, d->u, w, next, d->xn, H, c->eps, rows);
+    qd_op_add_rmsnorm_f32(g, cur, d->u, w, next, d->xn, H, c->eps, rows);
     swap = cur;
     cur = next, next = swap;
     if (taps)
-      q35_op_copy(g, cur, taps, rows * H, 0, (i - first + 1) * rows * H);
+      qd_op_copy(g, cur, taps, rows * H, 0, (i - first + 1) * rows * H);
   }
 }
 
@@ -911,18 +911,18 @@ static int encode(ace_dit *d, const dit_tower *t, const uint32_t *ids, uint32_t 
     if (ids[i] >= d->c.vocab)
       return FAIL(d, "text ID %u outside the vocabulary (%u)", ids[i], d->c.vocab);
   memcpy(stage_data(d->ids), ids, (size_t)n * sizeof *ids);
-  q35_op_embed(&d->g, d->ids, t->embed, d->x0, t->c.hidden, n);
+  qd_op_embed(&d->g, d->ids, t->embed, d->x0, t->c.hidden, n);
   tower(d, t, n, 0, 0, 0);
-  q35_op_copy(&d->g, d->xn, out, n * t->c.hidden, 0, 0);
+  qd_op_copy(&d->g, d->xn, out, n * t->c.hidden, 0, 0);
   return submit(d);
 }
 
 // text rows [P + L + 1, H]: prompt_proj(prompt), lyric_proj(lyric), null vocal token.
 static void text_rows(ace_dit *d, uint32_t prompt, uint32_t lyric, uint32_t out) {
-  q35_graph *g = &d->g;
+  qd_graph *g = &d->g;
   const uint32_t H = d->c.tower.hidden, T = d->c.text.hidden, P = d->P, L = d->L;
-  q35_op_linear_bias_range(g, prompt, d->prompt_proj.w, d->prompt_proj.b, out, T, H, P, H, 0);
-  q35_op_linear_bias_range(g, lyric, d->lyric_proj.w, d->lyric_proj.b, out, T, H, L, H, P * H);
+  qd_op_linear_bias_range(g, prompt, d->prompt_proj.w, d->prompt_proj.b, out, T, H, P, H, 0);
+  qd_op_linear_bias_range(g, lyric, d->lyric_proj.w, d->lyric_proj.b, out, T, H, L, H, P * H);
   memcpy((uint16_t *)stage_data(out) + (size_t)(P + L) * H, host(d->null_token), 2ull * H);
 }
 
@@ -991,16 +991,16 @@ int ace_dit_prepare(ace_dit *d, const uint32_t *codes, uint32_t frames, uint32_t
   for (uint32_t r = 0; r < frames; ++r) {
     const float *s = silence + (size_t)(r % c->silence_rows) * LATENT;
     for (uint32_t k = 0; k < LATENT; ++k)
-      src[(size_t)r * LATENT + k] = q35_bf16_bits(s[k]);
+      src[(size_t)r * LATENT + k] = qd_bf16_nearest(s[k]);
     uint32_t m = r % 5 ? 0 : r / 5 + 1;
     if (m >= c->time_rows)
       m = c->time_rows - 1;
     memcpy(patch + (size_t)r * W + 2 * H, mask + (size_t)(r < valid) * H, 2ull * H);
     memcpy(patch + (size_t)r * W + 3 * H, marks + (size_t)m * H, 2ull * H);
   }
-  q35_graph *g = &d->g;
-  q35_op_linear_bias_range(g, d->src_in, d->src.w, d->src.b, d->patches, LATENT, H, frames, W, H);
-  q35_op_embed(g, d->ids, d->music_embed, d->music_e, c->music_width, frames);
+  qd_graph *g = &d->g;
+  qd_op_linear_bias_range(g, d->src_in, d->src.w, d->src.b, d->patches, LATENT, H, frames, W, H);
+  qd_op_embed(g, d->ids, d->music_embed, d->music_e, c->music_width, frames);
   dit_linear(d, d->music_e, d->music_proj, d->music_h, c->music_width, H, frames);
   if (submit(d))
     return -1;
@@ -1016,23 +1016,23 @@ static void assemble(ace_dit *d, const float *x, float t, int uncond) {
   const uint32_t text = d->P + d->L + 1, start = text + 1;
   uint16_t *target = stage_data(d->target_in), *temb = stage_data(d->temb_in);
   for (size_t i = 0; i < (size_t)F * LATENT; ++i)
-    target[i] = q35_bf16_bits(x[i]);
+    target[i] = qd_bf16_nearest(x[i]);
   // e = [cos(t f), sin(t f)], f_i = exp(-ln(10000) * i / 128), F32 like MLX.
   const float ln = (float)-log(10000.0);
   for (uint32_t i = 0; i < FREQ / 2; ++i) {
     float f = expf(ln * (float)i / (float)(FREQ / 2));
     float theta = t * f;
-    temb[i] = q35_bf16_bits(cosf(theta));
-    temb[FREQ / 2 + i] = q35_bf16_bits(sinf(theta));
+    temb[i] = qd_bf16_nearest(cosf(theta));
+    temb[FREQ / 2 + i] = qd_bf16_nearest(sinf(theta));
   }
-  q35_graph *g = &d->g;
-  q35_op_linear_bias_range(g, d->target_in, d->target.w, d->target.b, d->patches, LATENT, H, F, W, 0);
-  q35_op_copy(g, uncond ? d->text_null : d->text_cond, d->x0, text * H, 0, 0);
-  q35_op_linear_bias_range(g, d->temb_in, d->t0.w, d->t0.b, d->th1, FREQ, H, 1, H, 0);
-  q35_op_silu(g, d->th1, d->th2, H);
-  q35_op_linear_bias_range(g, d->th2, d->t2.w, d->t2.b, d->x0, H, H, 1, H, text * H);
-  q35_op_linear_bias_range(g, d->patches, d->proj_in.w, d->proj_in.b, d->x0, W, H, F, H, start * H);
-  q35_op_bias_add(g, d->x0, 0, d->music_h, d->dummy, H, H, start * H, H, F);
+  qd_graph *g = &d->g;
+  qd_op_linear_bias_range(g, d->target_in, d->target.w, d->target.b, d->patches, LATENT, H, F, W, 0);
+  qd_op_copy(g, uncond ? d->text_null : d->text_cond, d->x0, text * H, 0, 0);
+  qd_op_linear_bias_range(g, d->temb_in, d->t0.w, d->t0.b, d->th1, FREQ, H, 1, H, 0);
+  qd_op_silu(g, d->th1, d->th2, H);
+  qd_op_linear_bias_range(g, d->th2, d->t2.w, d->t2.b, d->x0, H, H, 1, H, text * H);
+  qd_op_linear_bias_range(g, d->patches, d->proj_in.w, d->proj_in.b, d->x0, W, H, F, H, start * H);
+  qd_op_bias_add(g, d->x0, 0, d->music_h, d->dummy, H, H, start * H, H, F);
 }
 
 int ace_dit_forward(ace_dit *d, const float *x, float t, int uncond, float *velocity) {
@@ -1041,12 +1041,12 @@ int ace_dit_forward(ace_dit *d, const float *x, float t, int uncond, float *velo
   const ace_dit_config *c = &d->c;
   const uint32_t H = c->tower.hidden, F = d->F;
   const uint32_t start = d->P + d->L + 2, S = start + F;
-  q35_graph *g = &d->g;
+  qd_graph *g = &d->g;
   assemble(d, x, t, uncond);
   tower(d, &d->dit, S, 1, start, F);
-  q35_op_copy(g, d->xn, d->audio, F * H, start * H, 0);
-  q35_op_linear_bias_range(g, d->audio, d->proj_out_t, d->proj_out.b, d->po, H, H, F, H, 0);
-  q35_op_linear_bias_range(g, d->po, d->flow.w, d->flow.b, d->vel, H, LATENT, F, LATENT, 0);
+  qd_op_copy(g, d->xn, d->audio, F * H, start * H, 0);
+  qd_op_linear_bias_range(g, d->audio, d->proj_out_t, d->proj_out.b, d->po, H, H, F, H, 0);
+  qd_op_linear_bias_range(g, d->po, d->flow.w, d->flow.b, d->vel, H, LATENT, F, LATENT, 0);
   if (submit(d))
     return -1;
   const uint16_t *v = stage_data(d->vel);
@@ -1074,7 +1074,7 @@ int ace_dit_debug_tower(ace_dit *d, const float *x, float t, int uncond, const f
   if (h) {
     uint16_t *dst = stage_data(d->x0);
     for (size_t i = 0; i < (size_t)S * H; ++i)
-      dst[i] = q35_bf16_bits(h[i]);
+      dst[i] = qd_bf16_nearest(h[i]);
   } else {
     assemble(d, x, t, uncond);
   }

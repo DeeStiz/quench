@@ -43,8 +43,8 @@ class Test(Base):
                 "gemma4_step_geglu": [P, S, Matrix, Matrix, U32, U32],
                 "gemma4_step_heads": [P] + [U32] * 10 + [ct.c_int, U32, U32, U32, F32],
                 "gemma4_step_attention": [P] + [U32] * 7 + [ct.c_int, U32, U32, U32, U32],
-                "q35_emit": [P, ct.c_char_p, ct.POINTER(U32), U32, ct.POINTER(U32), U32, U32, U32,
-                             U32, U32]}.items():
+                "qd_emit": [P, ct.c_char_p, ct.POINTER(U32), U32, ct.POINTER(U32), U32, U32, U32,
+                            U32, U32]}.items():
             fn = getattr(L, name)
             fn.argtypes, fn.restype = args, None
         # src/gemma4.c registers these when it opens a model.
@@ -81,7 +81,7 @@ class Test(Base):
         # The graph keeps the pointer, so the name must outlive this call.
         kernel = self.names.setdefault(kernel, kernel.encode())
         b, p = (U32 * len(buffers))(*buffers), (U32 * len(params))(*params)
-        self.lib.q35_emit(g, kernel, b, len(b), p, len(p), x, y, 1, width)
+        self.lib.qd_emit(g, kernel, b, len(b), p, len(p), x, y, 1, width)
 
     def vector(self, H):
         w = to_bf16(np.abs(self.rng.standard_normal(H)).astype(np.float32) + 0.2)
@@ -101,7 +101,7 @@ class Test(Base):
             g, x if r is None else single[r], w.matrix(), o[0], o[1], K, H, s.rows, s.verify))
         want = self.f(x, ROWS, K) @ dense(d, w, H, K).T
         old = self.half(ROWS, H)
-        d.run(lambda g: L.q35_matrix_range(g, x, w.matrix(), old, K, H, ROWS, 0, H, 0))
+        d.run(lambda g: L.qd_matrix_range(g, x, w.matrix(), old, K, H, ROWS, 0, H, 0))
         self.judge(tag, error(bf16_float(y), want), error(self.f(old, ROWS, H), want), 0.0025)
         exact = np.sum(bf16_float(y).astype(np.float64).reshape(ROWS, -1, 16) ** 2, 2)
         self.check(np.max(np.abs(squares / exact - 1)) < 1e-6, f"{tag}: squares")
@@ -118,8 +118,8 @@ class Test(Base):
         a, b = self.half(ROWS, FF), self.half(ROWS, FF)
 
         def old(g):
-            L.q35_matrix_range(g, old_in, gate.matrix(), a, H, FF, ROWS, 0, FF, 0)
-            L.q35_matrix_range(g, old_in, up.matrix(), b, H, FF, ROWS, 0, FF, 0)
+            L.qd_matrix_range(g, old_in, gate.matrix(), a, H, FF, ROWS, 0, FF, 0)
+            L.qd_matrix_range(g, old_in, up.matrix(), b, H, FF, ROWS, 0, FF, 0)
             self.emit(g, "gemma_geglu", [a, b], [ROWS * FF], ROWS * FF // 256, 1)
         d.run(old)
         self.judge(tag, error(bf16_float(y), want), error(self.f(a, ROWS, FF), want), 0.004)

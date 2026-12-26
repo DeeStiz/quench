@@ -1,4 +1,4 @@
-// Row times column products of the decode kernels (src/qwen35_step.metal,
+// Row times column products of the decode kernels (src/step_ops.metal,
 // src/gemma4_step.metal), for one row or a copied-draft verify block of up to
 // eight. A row's arithmetic does not depend on the other rows of its dispatch.
 //

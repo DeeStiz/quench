@@ -1,4 +1,4 @@
-"""The opt-in NVFP4 KV kernels of src/qwen35_ops.metal on synthetic buffers (GPU).
+"""The opt-in NVFP4 KV kernels of src/layer_ops.metal on synthetic buffers (GPU).
 
     python tests/qwen35_nvfp4_test.py build/stage_device.dylib build/stages.metallib
 
@@ -76,7 +76,7 @@ def main():
         kc, vc = dev.buffer(nbytes=kvh * cap * RB), dev.buffer(nbytes=kvh * cap * RB)
         kb, vb = dev.buffer(k16), dev.buffer(v16)
         # History in one append, then the chunk.
-        dev.run(lambda g: L.q35_op_kv_append_q4(g, kb, vb, kc, vc, 0, cap, kvh, D, n))
+        dev.run(lambda g: L.qd_op_kv_append_q4(g, kb, vb, kc, vc, 0, cap, kvh, D, n))
         got_k = dev.read(kc, np.uint8).reshape(kvh, cap, RB)[:, :n]
         got_v = dev.read(vc, np.uint8).reshape(kvh, cap, RB)[:, :n]
         for which, got, src in (("k", got_k, k16), ("v", got_v, v16)):
@@ -96,8 +96,8 @@ def main():
         qb = dev.buffer(q16)
         out = dev.buffer(nbytes=rows * heads * D * 2)
         scale = D ** -0.5
-        dev.run(lambda g: L.q35_op_attention_q4(g, qb, kc, vc, out, start, rows, cap, heads, kvh,
-                                                f32(scale)))
+        dev.run(lambda g: L.qd_op_attention_q4(g, qb, kc, vc, out, start, rows, cap, heads, kvh,
+                                               f32(scale)))
         got = dev.read(out, np.uint16)
         kf = decode(got_k.reshape(-1, RB)).reshape(kvh, n, D)
         vf = decode(got_v.reshape(-1, RB)).reshape(kvh, n, D)
@@ -115,16 +115,16 @@ def main():
         check(f"attention {tag}", err <= 2 ** -7 * top, f"max abs {err:.3g} of {top:.3g}")
         # One row at a time: append (rewriting the same positions) and attend.
         k1, v1 = dev.buffer(nbytes=kvh * cap * RB), dev.buffer(nbytes=kvh * cap * RB)
-        dev.run(lambda g: L.q35_op_kv_append_q4(g, kb, vb, k1, v1, 0, cap, kvh, D, start))
+        dev.run(lambda g: L.qd_op_kv_append_q4(g, kb, vb, k1, v1, 0, cap, kvh, D, start))
         rows_out = []
         for r in range(rows):
             kr = dev.buffer(k16[start + r:start + r + 1])
             vr = dev.buffer(v16[start + r:start + r + 1])
             qr = dev.buffer(q16[r:r + 1])
             o1 = dev.buffer(nbytes=heads * D * 2)
-            dev.run(lambda g: L.q35_op_kv_append_q4(g, kr, vr, k1, v1, start + r, cap, kvh, D, 1))
-            dev.run(lambda g: L.q35_op_attention_q4(g, qr, k1, v1, o1, start + r, 1, cap, heads,
-                                                    kvh, f32(scale)))
+            dev.run(lambda g: L.qd_op_kv_append_q4(g, kr, vr, k1, v1, start + r, cap, kvh, D, 1))
+            dev.run(lambda g: L.qd_op_attention_q4(g, qr, k1, v1, o1, start + r, 1, cap, heads,
+                                                   kvh, f32(scale)))
             rows_out.append(dev.read(o1, np.uint16))
         same_cache = (np.array_equal(dev.read(k1, np.uint8), dev.read(kc, np.uint8)) and
                       np.array_equal(dev.read(v1, np.uint8), dev.read(vc, np.uint8)))

@@ -8,7 +8,7 @@
 #define QUENCH_BLOCK_DRAFT_H
 
 #include "checkpoint.h"
-#include "qwen35_ops.h"
+#include "layer_ops.h"
 #include "scratch_pool.h"
 
 #include <stddef.h>
@@ -43,7 +43,7 @@ typedef struct {
 
 typedef struct {
   uint32_t in_norm, mid_norm, q_norm, k_norm;
-  q35_matrix q, k, v, o, gate, up, down;
+  qd_matrix q, k, v, o, gate, up, down;
   block_draft_conv attn, mlp;
   uint32_t kc, vc; // rings [slots, kv_heads, 128]: the context's K and V, then the block's
 } block_draft_layer;
@@ -60,7 +60,7 @@ typedef struct {
   block_draft_layer layer[BLOCK_DRAFT_LAYERS];
   uint32_t ids, proj, top_ids, top_logits;
   // The target's.
-  q35_matrix embed, head;
+  qd_matrix embed, head;
   uint32_t dummy;
 } block_draft;
 
@@ -70,7 +70,7 @@ qd_checkpoint *block_draft_open(const char *directory, const block_draft_target 
                                 block_draft *d, char *error, size_t size);
 // Every projection stored as BF16 and packed while loading. A nonzero return
 // stops the walk.
-typedef int (*block_draft_visitor)(void *context, q35_matrix *w, const char *name, uint32_t rows,
+typedef int (*block_draft_visitor)(void *context, qd_matrix *w, const char *name, uint32_t rows,
                                    uint32_t columns);
 int block_draft_packed(block_draft *d, block_draft_visitor f, void *context);
 // Is this tensor bound as stored, rather than packed?
@@ -90,10 +90,10 @@ void block_draft_io_bytes(const block_draft *d, uint32_t bytes[4]);
 // In the target's own graph: room for the taps of rows, a tap of x after a
 // target layer that is read (nothing after the others), then the K and V the
 // draft reads for target rows [start, start + rows).
-uint32_t block_draft_taps(const block_draft *d, q35_graph *g, qd_scratch_pool *s, uint32_t rows);
-void block_draft_tap(const block_draft *d, q35_graph *g, uint32_t layer, uint32_t x, uint32_t taps,
+uint32_t block_draft_taps(const block_draft *d, qd_graph *g, qd_scratch_pool *s, uint32_t rows);
+void block_draft_tap(const block_draft *d, qd_graph *g, uint32_t layer, uint32_t x, uint32_t taps,
                      uint32_t rows);
-void block_draft_append(const block_draft *d, q35_graph *g, qd_scratch_pool *s, uint32_t taps,
+void block_draft_append(const block_draft *d, qd_graph *g, qd_scratch_pool *s, uint32_t taps,
                         uint32_t start, uint32_t rows);
 
 // Propose the block's tokens after the anchor at position start: top-16 IDs

@@ -492,8 +492,8 @@ static void qwen35_family(const char *name, uint32_t hidden, uint32_t inter, int
   block_draft d = {.format = BLOCK_DRAFT_QWEN3, .hidden = hidden, .inter = 2 * hidden,
                    .vocab = 248320, .heads = hidden / 128, .kv_heads = 4, .block = 8,
                    .window = 2048, .tap = {5, 12, 19, 26, 30}, .eps = 1e-6f, .theta = 1e7f};
-  const q35_matrix packed = {.weight = STATE, .scales = STATE, .biases = STATE,
-                             .bits = BLOCK_DRAFT_BITS, .group = BLOCK_DRAFT_GROUP};
+  const qd_matrix packed = {.weight = STATE, .scales = STATE, .biases = STATE,
+                            .bits = BLOCK_DRAFT_BITS, .group = BLOCK_DRAFT_GROUP};
   d.embed = d.head = packed;
   for (uint32_t i = 0; i < BLOCK_DRAFT_LAYERS; ++i)
     d.layer[i].gate = d.layer[i].up = d.layer[i].down = packed;

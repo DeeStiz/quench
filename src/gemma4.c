@@ -15,7 +15,7 @@
 #include "gemma4_table.h"
 #include "graph_cache.h"
 #include "logit_sampler.h"
-#include "qwen35_ops.h"
+#include "layer_ops.h"
 #include "stage_device.h"
 #include "turn_state.h"
 #include "vision.h"
@@ -155,7 +155,7 @@ static int state(gemma *e, uint64_t limit) {
 // after outstanding reads as well as reads after a producer.
 #define B(...) ((uint32_t[]){__VA_ARGS__})
 #define EMIT(kernel, b, p, x, y)                                               \
-  q35_emit(&g, kernel, b, sizeof(b) / 4, p, sizeof(p) / 4, x, y, 1, 256)
+  qd_emit(&g, kernel, b, sizeof(b) / 4, p, sizeof(p) / 4, x, y, 1, 256)
 #define NORM(in, w, out, d, h, rot, bare)                                      \
   EMIT("gemma_norm", B(in, w, out), B(d, h, rot, bare, pos), h, m)
 
@@ -224,10 +224,10 @@ static int build_decode(gemma *e, uint32_t pos, uint32_t m,
                                  .pairs = e->pairs,
                                  .token = e->token,
                                  .in = e->in};
-  q35_graph g = {.ops = e->ops,
-                 .max = MAX_OPS,
-                 .error = e->error,
-                 .error_size = sizeof e->error};
+  qd_graph g = {.ops = e->ops,
+                .max = MAX_OPS,
+                .error = e->error,
+                .error_size = sizeof e->error};
   gemma4_step_build(&g, &e->cfg, &e->roles, &b, pos, m, m > 1);
   *out_count = g.count;
   return g.failed ? -1 : 0;
@@ -240,13 +240,13 @@ static int build_rows(gemma *e, uint32_t pos, uint32_t m, uint32_t head,
   uint32_t H = c->hidden, V = c->vocab, L = c->layers, HEADS = c->heads,
            P = c->layer_inputs;
   int fuse = fused_geglu(m);
-  q35_graph g = {.ops = e->ops,
-                 .max = MAX_OPS,
-                 .error = e->error,
-                 .error_size = sizeof e->error};
+  qd_graph g = {.ops = e->ops,
+                .max = MAX_OPS,
+                .error = e->error,
+                .error_size = sizeof e->error};
   gemma4_embed(&g, e->ids, e->roles.table, e->x, H, m);
   EMIT("gemma_embed_scale", B(e->x, e->ids),
-       B(m * H, H, q35_f32_bits(c->embed_scale)), up_div(m * H, 256u), 1);
+       B(m * H, H, qd_f32_bits(c->embed_scale)), up_div(m * H, 256u), 1);
   if (P) {
     gemma4_project(&g, e->x, e->roles.input_proj, e->in.inputs, H, L * P, m);
     gemma4_layer_inputs(&g, c, &e->roles, &e->in, e->gate, m);
@@ -283,8 +283,8 @@ static int build_rows(gemma *e, uint32_t pos, uint32_t m, uint32_t head,
       if (!parts)
         parts = 1u;
       uint32_t group = HEADS / heads;
-      q35_emit(&g, "gemma_global_gqa_parts", B(e->qr, l->kc, l->vc, e->partial),
-               4, B(pos, parts, HEADS, heads), 4, heads, parts, m, group * 32u);
+      qd_emit(&g, "gemma_global_gqa_parts", B(e->qr, l->kc, l->vc, e->partial),
+              4, B(pos, parts, HEADS, heads), 4, heads, parts, m, group * 32u);
       EMIT("gemma_global_merge", B(e->partial, e->context), B(parts, HEADS),
            HEADS, m);
     } else if (!is_full && !vision && m < 16 && pos >= 128) {
@@ -297,21 +297,21 @@ static int build_rows(gemma *e, uint32_t pos, uint32_t m, uint32_t head,
       if (!parts)
         parts = 1u;
       uint32_t group = HEADS / heads;
-      q35_emit(&g, gemma4_local_kernel(c, "gemma_local_gqa_parts"), B(e->qr, l->kc, l->vc, e->partial),
-               4, B(pos, parts, l->slots, HEADS, heads), 5, heads, parts, m,
-               group * 32u);
-      q35_emit(&g, "gemma_local_merge", B(e->partial, e->context), 2,
-               B(parts, HEADS), 2, HEADS, m, 1, 128);
+      qd_emit(&g, gemma4_local_kernel(c, "gemma_local_gqa_parts"), B(e->qr, l->kc, l->vc, e->partial),
+              4, B(pos, parts, l->slots, HEADS, heads), 5, heads, parts, m,
+              group * 32u);
+      qd_emit(&g, "gemma_local_merge", B(e->partial, e->context), 2,
+              B(parts, HEADS), 2, HEADS, m, 1, 128);
     } else if (m < 16) {
       EMIT(gemma4_local_kernel(c, "gemma_attention"), B(e->qr, l->kc, l->vc, e->context, e->ends),
            B(d, heads, pos, l->slots, HEADS), HEADS, m);
     } else {
-      q35_emit(&g,
-               is_full ? "gemma_global_prefill"
+      qd_emit(&g,
+              is_full ? "gemma_global_prefill"
                        : gemma4_local_kernel(c, "gemma_local_prefill"),
-               B(e->qr, l->kc, l->vc, e->context, e->ends), 5,
-               B(pos, m, l->slots, HEADS, heads), 5, HEADS, (m + 15) / 16, 1,
-               d / 4);
+              B(e->qr, l->kc, l->vc, e->context, e->ends), 5,
+              B(pos, m, l->slots, HEADS, heads), 5, HEADS, (m + 15) / 16, 1,
+              d / 4);
     }
     gemma4_project(&g, e->context, l->o, e->update, HEADS * d, H, m);
     NORM(e->update, l->post, e->hidden, H, 1, 0, 0);
@@ -350,13 +350,13 @@ static int build_rows(gemma *e, uint32_t pos, uint32_t m, uint32_t head,
     EMIT("gemma_softcap", B(e->logits), B(m * V), up_div(m * V, 256u), 1);
     EMIT("gemma_pick", B(e->logits, e->token), B(V), m, 1);
   } else if (head) {
-    q35_op_copy(&g, e->x, e->last, H, (m - 1) * H, 0);
+    qd_op_copy(&g, e->x, e->last, H, (m - 1) * H, 0);
     EMIT("gemma_norm", B(e->last, e->roles.norm, e->hidden),
          B(H, 1, 0, 0, pos), 1, 1);
     gemma4_project(&g, e->hidden, e->roles.table, e->logits, H, V, 1);
     EMIT("gemma_softcap", B(e->logits), B(V), up_div(V, 256u), 1);
-    q35_op_argmax(&g, e->logits, 0, e->pairs, e->token, e->ids, V, 1, 258882,
-                  258883);
+    qd_op_argmax(&g, e->logits, 0, e->pairs, e->token, e->ids, V, 1, 258882,
+                 258883);
   }
   if (g.failed)
     return -1;

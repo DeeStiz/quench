@@ -8,14 +8,14 @@
 #include "decoder_config.h"
 #include "expert_layer.h"
 #include "latent_attention.h"
-#include "qwen35_step.h"
+#include "step_ops.h"
 #include "scratch_pool.h"
 
 #include <stdint.h>
 
 enum {
   QD_DECODER_MAX_OPS = 4096,
-  QD_DECODER_VERIFY_ROWS = Q35_STEP_ROWS, // most rows of a verify block
+  QD_DECODER_VERIFY_ROWS = QD_STEP_ROWS, // most rows of a verify block
 };
 
 typedef enum {
@@ -30,10 +30,10 @@ typedef struct {
   qd_affine format;
 } qd_decoder_matrix;
 
-// The same matrix for the emitters of src/qwen35_ops.h.
-static inline q35_matrix qd_decoder_shared_matrix(qd_decoder_matrix w) {
-  return (q35_matrix){.weight = w.weight, .scales = w.scales, .biases = w.biases,
-                      .bits = w.format.bits, .group = w.format.group};
+// The same matrix for the emitters of src/layer_ops.h.
+static inline qd_matrix qd_decoder_shared_matrix(qd_decoder_matrix w) {
+  return (qd_matrix){.weight = w.weight, .scales = w.scales, .biases = w.biases,
+                     .bits = w.format.bits, .group = w.format.group};
 }
 
 typedef struct {

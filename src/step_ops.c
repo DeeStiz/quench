@@ -1,5 +1,5 @@
-// Qwen3.5 decode ops; see qwen35_step.h.
-#include "qwen35_step.h"
+// Decode ops; see step_ops.h.
+#include "step_ops.h"
 #include "checkpoint.h"
 #include "ggml_types.h"
 
@@ -9,7 +9,7 @@
 
 #define BIT(n) (1u << (n))
 
-// As declared in src/qwen35_step.metal (tests/qwen35_signature_test.py).
+// As declared in src/step_ops.metal (tests/qwen35_signature_test.py).
 #define FORMAT(NAME, FORMAT, COUNT, WRITES)                                                        \
   {"q35_step_" NAME "_" FORMAT, COUNT, WRITES, 0}, {"q35_step_" NAME "_" FORMAT "_rows", COUNT, WRITES, 0}
 #define FORMATS(NAME, COUNT, WRITES)                                                               \
@@ -47,25 +47,25 @@ static const qd_signature signatures[] = {
 #undef FORMATS
 #undef FORMAT
 
-int q35_step_register(void) {
+int qd_step_register(void) {
   return qd_register_signatures(signatures, sizeof signatures / sizeof *signatures);
 }
 
-const qd_signature *q35_step_signatures(uint32_t *count) {
+const qd_signature *qd_step_signatures(uint32_t *count) {
   *count = sizeof signatures / sizeof *signatures;
   return signatures;
 }
 
 #define B(...) ((const uint32_t[]){__VA_ARGS__})
 #define EMIT(g, k, bufs, params, gx, gy, gz, w)                                                    \
-  q35_emit((g), (k), bufs, (uint32_t)(sizeof(bufs) / sizeof(uint32_t)), params,                    \
-           (uint32_t)(sizeof(params) / sizeof(uint32_t)), (gx), (gy), (gz), (w))
+  qd_emit((g), (k), bufs, (uint32_t)(sizeof(bufs) / sizeof(uint32_t)), params,                    \
+          (uint32_t)(sizeof(params) / sizeof(uint32_t)), (gx), (gy), (gz), (w))
 
 static uint32_t up(uint32_t n, uint32_t d) { return (n + d - 1u) / d; }
 
 // BF16 matrices have no scales or biases; their slots repeat the weight.
-static uint32_t scales(q35_matrix w) { return w.bits ? w.scales : w.weight; }
-static uint32_t biases(q35_matrix w) { return w.bits ? w.biases : w.weight; }
+static uint32_t scales(qd_matrix w) { return w.bits ? w.scales : w.weight; }
+static uint32_t biases(qd_matrix w) { return w.bits ? w.biases : w.weight; }
 
 #define ROWS(NAME, verify) ((verify) ? "q35_step_" NAME "_rows" : "q35_step_" NAME)
 
@@ -96,17 +96,17 @@ static const packed_kernels *packed(uint32_t bits) {
    : (w).bits == 4        ? ROWS(#KIND "_q4_f16", (s)->verify)                                     \
                           : ROWS(#KIND "_q8_f16", (s)->verify))
 
-// Weight columns per SIMD group (STEP_FORMAT in src/qwen35_step.metal). Four
+// Weight columns per SIMD group (STEP_FORMAT in src/step_ops.metal). Four
 // SIMD groups share a threadgroup, except where the 16 residual channels of
 // one threadgroup need more.
-static uint32_t columns(const q35_step *s) { return s->verify ? 4u : 2u; }
+static uint32_t columns(const qd_step *s) { return s->verify ? 4u : 2u; }
 
-void q35_step_norm(q35_graph *g, const q35_step *s, uint32_t w) {
+void qd_step_norm(qd_graph *g, const qd_step *s, uint32_t w) {
   EMIT(g, "q35_step_norm", B(s->x, w, s->scaled, s->squares), B(s->H, s->offset),
-       s->H / Q35_STEP_SPAN, s->rows, 1, 32);
+       s->H / QD_STEP_SPAN, s->rows, 1, 32);
 }
 
-static void project(q35_graph *g, const q35_step *s, q35_matrix w, uint32_t y, uint32_t N,
+static void project(qd_graph *g, const qd_step *s, qd_matrix w, uint32_t y, uint32_t N,
                     int head, int tuned) {
   // Process configuration is fixed before constructing any saved graph.
   static thread_local uint32_t simds;
@@ -117,62 +117,62 @@ static void project(q35_graph *g, const q35_step *s, q35_matrix w, uint32_t y, u
   const char *mode = head ? getenv("QUENCH_HEAD_RMS") : NULL;
   int shared = w.bits == 4 && (mode ? !strcmp(mode, "1") : tuned);
   if (shared)
-    EMIT(g, "q35_step_inverse", B(s->squares), B(s->H, q35_f32_bits(s->eps)), 1, s->rows, 1, 32);
+    EMIT(g, "q35_step_inverse", B(s->squares), B(s->H, qd_f32_bits(s->eps)), 1, s->rows, 1, 32);
   EMIT(g,
        !shared  ? PICK_TABLE(project, w, s)
        : s->f16 ? ROWS("head_q4_f16", s->verify)
                 : ROWS("head_q4", s->verify),
        B(s->scaled, s->squares, w.weight, scales(w), biases(w), y),
-       B(s->H, N, s->rows, w.group, q35_f32_bits(s->eps)),
+       B(s->H, N, s->rows, w.group, qd_f32_bits(s->eps)),
        up(N, simds * columns(s)), 1, 1, simds * 32u);
 }
 
-void q35_step_project(q35_graph *g, const q35_step *s, q35_matrix w, uint32_t y, uint32_t N) {
+void qd_step_project(qd_graph *g, const qd_step *s, qd_matrix w, uint32_t y, uint32_t N) {
   project(g, s, w, y, N, 0, 0);
 }
 
-void q35_step_head(q35_graph *g, const q35_step *s, q35_matrix w, uint32_t y, uint32_t N, int tuned) {
+void qd_step_head(qd_graph *g, const qd_step *s, qd_matrix w, uint32_t y, uint32_t N, int tuned) {
   project(g, s, w, y, N, 1, tuned);
 }
 
-void q35_step_glu(q35_graph *g, const q35_step *s, q35_matrix gate, q35_matrix upw, uint32_t y,
-                  uint32_t N) {
+void qd_step_glu(qd_graph *g, const qd_step *s, qd_matrix gate, qd_matrix upw, uint32_t y,
+                 uint32_t N) {
   EMIT(g, PICK_TABLE(glu, gate, s),
        B(s->scaled, s->squares, gate.weight, scales(gate), biases(gate), upw.weight, scales(upw),
          biases(upw), y),
-       B(s->H, N, s->rows, gate.group, q35_f32_bits(s->eps)), up(N, 2u * columns(s)), 1, 1, 128);
+       B(s->H, N, s->rows, gate.group, qd_f32_bits(s->eps)), up(N, 2u * columns(s)), 1, 1, 128);
 }
 
-void q35_step_residual(q35_graph *g, const q35_step *s, uint32_t in, q35_matrix w, uint32_t K,
-                       int normed, uint32_t next) {
+void qd_step_residual(qd_graph *g, const qd_step *s, uint32_t in, qd_matrix w, uint32_t K,
+                      int normed, uint32_t next) {
   EMIT(g, PICK_TABLE(residual, w, s),
        B(in, w.weight, scales(w), biases(w), normed ? next : in, s->x, s->scaled, s->squares),
-       B(K, s->H, s->rows, w.group, s->offset | (normed ? 2u : 0u)), s->H / Q35_STEP_SPAN, 1, 1,
-       32u * Q35_STEP_SPAN / columns(s));
+       B(K, s->H, s->rows, w.group, s->offset | (normed ? 2u : 0u)), s->H / QD_STEP_SPAN, 1, 1,
+       32u * QD_STEP_SPAN / columns(s));
 }
 
-void q35_step_conv(q35_graph *g, const q35_step *s, q35_matrix w, uint32_t taps, uint32_t state,
-                   uint32_t y, uint32_t save, uint32_t C, uint32_t T) {
+void qd_step_conv(qd_graph *g, const qd_step *s, qd_matrix w, uint32_t taps, uint32_t state,
+                  uint32_t y, uint32_t save, uint32_t C, uint32_t T) {
   EMIT(g, PICK(conv, w, s->verify),
        B(s->scaled, s->squares, w.weight, scales(w), biases(w), taps, state, y, save ? save : y),
-       B(s->H, C, s->rows, w.group, q35_f32_bits(s->eps), T), up(C, 4u * columns(s)), 1, 1, 128);
+       B(s->H, C, s->rows, w.group, qd_f32_bits(s->eps), T), up(C, 4u * columns(s)), 1, 1, 128);
 }
 
-void q35_step_recur(q35_graph *g, uint32_t conv, uint32_t a, uint32_t b, uint32_t z,
-                    uint32_t a_log, uint32_t dt_bias, uint32_t w, uint32_t state, uint32_t out,
-                    uint32_t rows, uint32_t Hk, uint32_t Hv, float qk_eps, float eps) {
+void qd_step_recur(qd_graph *g, uint32_t conv, uint32_t a, uint32_t b, uint32_t z,
+                   uint32_t a_log, uint32_t dt_bias, uint32_t w, uint32_t state, uint32_t out,
+                   uint32_t rows, uint32_t Hk, uint32_t Hv, float qk_eps, float eps) {
   EMIT(g, "q35_step_recur", B(conv, a, b, z, a_log, dt_bias, w, state, out),
-       B(rows, Hk, Hv, q35_f32_bits(qk_eps), q35_f32_bits(eps)), Hv, 1, 1, 256);
+       B(rows, Hk, Hv, qd_f32_bits(qk_eps), qd_f32_bits(eps)), Hv, 1, 1, 256);
 }
 
-void q35_step_heads(q35_graph *g, const q35_step *s, uint32_t qp, uint32_t k, uint32_t v,
-                    uint32_t q_norm, uint32_t k_norm, uint32_t positions, uint32_t q,
-                    uint32_t k_cache, uint32_t v_cache, uint32_t heads, uint32_t kv_heads,
-                    uint32_t pos0, uint32_t cap, float theta) {
+void qd_step_heads(qd_graph *g, const qd_step *s, uint32_t qp, uint32_t k, uint32_t v,
+                   uint32_t q_norm, uint32_t k_norm, uint32_t positions, uint32_t q,
+                   uint32_t k_cache, uint32_t v_cache, uint32_t heads, uint32_t kv_heads,
+                   uint32_t pos0, uint32_t cap, float theta) {
   EMIT(g, "q35_step_heads",
        B(qp, k, v, q_norm, k_norm, positions ? positions : qp, q, k_cache, v_cache),
-       B(heads, kv_heads, pos0, cap, q35_f32_bits((float)log2((double)theta)),
-         q35_f32_bits(s->eps), s->offset | (positions ? 2u : 0u)),
+       B(heads, kv_heads, pos0, cap, qd_f32_bits((float)log2((double)theta)),
+         qd_f32_bits(s->eps), s->offset | (positions ? 2u : 0u)),
        heads + 2u * kv_heads, s->rows, 1, 256);
 }
 
@@ -182,16 +182,16 @@ static uint32_t spans(uint32_t heads, uint32_t kv_heads) {
   return heads / kv_heads > 4u ? 128u : 64u;
 }
 
-uint64_t q35_step_record_bytes(uint32_t rows, uint32_t heads, uint32_t kv_heads) {
+uint64_t qd_step_record_bytes(uint32_t rows, uint32_t heads, uint32_t kv_heads) {
   return (uint64_t)rows * heads * spans(heads, kv_heads) * 258u * 4u;
 }
 
-void q35_step_attention(q35_graph *g, uint32_t q, uint32_t k_cache, uint32_t v_cache, uint32_t rec,
-                        uint32_t qp, uint32_t out, uint32_t pos0, uint32_t rows, uint32_t cap,
-                        uint32_t heads, uint32_t kv_heads, float scale) {
+void qd_step_attention(qd_graph *g, uint32_t q, uint32_t k_cache, uint32_t v_cache, uint32_t rec,
+                       uint32_t qp, uint32_t out, uint32_t pos0, uint32_t rows, uint32_t cap,
+                       uint32_t heads, uint32_t kv_heads, float scale) {
   uint32_t G = heads / kv_heads, n = spans(heads, kv_heads);
   EMIT(g, G == 2 ? "q35_step_spans_2" : G == 4 ? "q35_step_spans_4" : "q35_step_spans_6",
-       B(q, k_cache, v_cache, rec), B(pos0, n, cap, heads, q35_f32_bits(scale)), kv_heads, n / 8u,
+       B(q, k_cache, v_cache, rec), B(pos0, n, cap, heads, qd_f32_bits(scale)), kv_heads, n / 8u,
        rows, 256);
   EMIT(g, "q35_step_merge", B(rec, qp, out), B(n, heads), heads, rows, 1, 256);
 }

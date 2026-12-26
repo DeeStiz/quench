@@ -153,7 +153,7 @@ static int bind_input(nk_engine *e) {
   }
   if (!h[NK_CODES] || !h[NK_SCALES] || !h[NK_BIASES])
     return EFAIL(e, "incomplete token embedding table");
-  e->f.embed = (q35_matrix){.weight = h[NK_CODES], .scales = h[NK_SCALES],
+  e->f.embed = (qd_matrix){.weight = h[NK_CODES], .scales = h[NK_SCALES],
                              .biases = h[NK_BIASES], .bits = q->bits, .group = q->group};
   return 0;
 }
@@ -179,7 +179,7 @@ static int need(nk_engine *e, uint32_t *out, const char *fmt, ...) {
 
 // A matrix STEM: STEM.weight, .scales and .biases at the quant map's bits and
 // group, or STEM.weight alone in BF16 (bits 0).
-static int need_matrix(nk_engine *e, q35_matrix *m, const char *fmt, ...) {
+static int need_matrix(nk_engine *e, qd_matrix *m, const char *fmt, ...) {
   char stem[256];
   va_list ap;
   va_start(ap, fmt);
@@ -188,7 +188,7 @@ static int need_matrix(nk_engine *e, q35_matrix *m, const char *fmt, ...) {
   const m5_quant *q = m5_converted_matrix(&e->conv, stem);
   if (!q)
     return EFAIL(e, "no format for the matrix %s", stem);
-  *m = (q35_matrix){.bits = q->bits, .group = q->group};
+  *m = (qd_matrix){.bits = q->bits, .group = q->group};
   return need(e, &m->weight, "%s.weight", stem) ||
          (q->bits &&
           (need(e, &m->scales, "%s.scales", stem) || need(e, &m->biases, "%s.biases", stem)));
@@ -486,7 +486,7 @@ static int alloc_state(nk_engine *e) {
         return -1;
     }
   }
-  uint32_t V = f->vocab, blocks = (V + Q35_ARGMAX_SPAN - 1) / Q35_ARGMAX_SPAN;
+  uint32_t V = f->vocab, blocks = (V + QD_ARGMAX_SPAN - 1) / QD_ARGMAX_SPAN;
   uint32_t vrows = e->copier.gram ? NCR_DECODE_ROWS : 1u;
   if (e->copier.gram) {
     if (!(f->row_vals = zero_buf(e, (size_t)vrows * 64u * 4u)) ||
@@ -1401,7 +1401,7 @@ static qd_adapter *nk_open(const char *directory, const char *metallib,
       nk_park_disk_key(directory, metallib, e->options.capacity,
                        e->options.chunk, disk_key))
     st = EFAIL(e, "cannot identify files for NemoChonk disk prefix reuse");
-  if (!st && (q35_ops_register() || ncr_ops_register()))
+  if (!st && (qd_ops_register() || ncr_ops_register()))
     st = EFAIL(e, "cannot register the NemoChonk kernels");
   if (!st && stage_open(metallib))
     st = EFAIL(e, "%s", stage_open_error());

@@ -43,7 +43,7 @@ static const uint16_t *codebook(uint32_t h) {
 }
 
 // Pack one BF16 projection from its file.
-static int pack(void *context, q35_matrix *w, const char *name, uint32_t rows, uint32_t columns) {
+static int pack(void *context, qd_matrix *w, const char *name, uint32_t rows, uint32_t columns) {
   loader *l = context;
   const qd_tensor *t = NULL;
   for (uint32_t i = 0; !t && i < qd_checkpoint_count(l->ck); ++i)

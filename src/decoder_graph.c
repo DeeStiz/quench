@@ -9,8 +9,8 @@
 #define BIT(n) ((uint16_t)(1u << (n)))
 #define B(...) ((const uint32_t[]){__VA_ARGS__})
 #define EMIT(g, name, bufs, params, gx, gy, gz, width)                                             \
-  q35_emit(g, name, bufs, sizeof(bufs) / sizeof(uint32_t), params,                                 \
-           sizeof(params) / sizeof(uint32_t), gx, gy, gz, width)
+  qd_emit(g, name, bufs, sizeof(bufs) / sizeof(uint32_t), params,                                 \
+          sizeof(params) / sizeof(uint32_t), gx, gy, gz, width)
 
 static const qd_signature k_signatures[] = {
     {"decoder_kv_heads", 6, BIT(4) | BIT(5), 0},
@@ -36,7 +36,7 @@ static const char *const k_kernels[] = {
 enum { CHUNK_ROWS = 16 };
 
 int qd_decoder_register(void) {
-  return q35_ops_register() || q35_step_register() || mg15_ops_register() || qd_affine_register() ||
+  return qd_ops_register() || qd_step_register() || mg15_ops_register() || qd_affine_register() ||
          qd_latent_register() || qd_expert_register() ||
          qd_register_signatures(k_signatures, sizeof k_signatures / sizeof *k_signatures);
 }
@@ -61,30 +61,30 @@ static uint32_t take(qd_decoder_graph *f, uint64_t bytes) {
 }
 
 // op, which src/affine_format.c filled, with x, w and y for its buffers.
-static void emit_affine(q35_graph *g, const qd_op *op, uint32_t x, const qd_decoder_matrix *w,
+static void emit_affine(qd_graph *g, const qd_op *op, uint32_t x, const qd_decoder_matrix *w,
                         uint32_t y) {
-  q35_emit(g, op->kernel, B(x, w->weight, w->scales, w->biases, y), op->count, op->params, 6,
-           op->groups[0], op->groups[1], op->groups[2], op->width);
+  qd_emit(g, op->kernel, B(x, w->weight, w->scales, w->biases, y), op->count, op->params, 6,
+          op->groups[0], op->groups[1], op->groups[2], op->width);
 }
 
-static void project(q35_graph *g, uint32_t x, qd_decoder_matrix w, uint32_t y, uint32_t K,
+static void project(qd_graph *g, uint32_t x, qd_decoder_matrix w, uint32_t y, uint32_t K,
                     uint32_t N, uint32_t rows) {
   qd_op op = {0};
   if (!w.format.bits)
-    q35_op_linear(g, x, w.weight, y, K, N, rows);
+    qd_op_linear(g, x, w.weight, y, K, N, rows);
   else if (K % 512u) // the kernels for a few rows take whole runs of 512 inputs
-    g->failed |= q35_matrix_tile(g, x, qd_decoder_shared_matrix(w), y, K, N, rows, N, 0) != 0;
+    g->failed |= qd_matrix_tile(g, x, qd_decoder_shared_matrix(w), y, K, N, rows, N, 0) != 0;
   else if (qd_affine_project(w.format, K, N, rows, &op))
     g->failed = 1;
   else
     emit_affine(g, &op, x, &w, y);
 }
 
-static void embed(const qd_decoder_graph *f, q35_graph *g, uint32_t x, uint32_t rows) {
+static void embed(const qd_decoder_graph *f, qd_graph *g, uint32_t x, uint32_t rows) {
   const qd_decoder_matrix *w = &f->embed;
   qd_op op = {0};
   if (!w->format.bits)
-    q35_op_embed(g, f->io_ids, w->weight, x, f->c.hidden, rows);
+    qd_op_embed(g, f->io_ids, w->weight, x, f->c.hidden, rows);
   else if (qd_affine_embed(w->format, f->c.hidden, rows, 0.0f, &op))
     g->failed = 1;
   else
@@ -93,31 +93,31 @@ static void embed(const qd_decoder_graph *f, q35_graph *g, uint32_t x, uint32_t 
 
 // silu(gate) * up of the normed rows n, F channels. A prompt chunk computes
 // both in one pass if they share a format.
-static void swiglu(const qd_decoder_graph *f, q35_graph *g, const qd_decoder_layer *l, uint32_t n,
+static void swiglu(const qd_decoder_graph *f, qd_graph *g, const qd_decoder_layer *l, uint32_t n,
                    uint32_t gate, uint32_t wide, uint32_t F, uint32_t rows) {
   uint32_t H = f->c.hidden;
   qd_op op = {0};
   if (rows > CHUNK_ROWS && l->gate.format.bits &&
       qd_affine_equal(l->gate.format, l->up.format) &&
       !qd_affine_swiglu(l->gate.format, H, F, rows, &op)) {
-    q35_emit(g, op.kernel,
-             B(n, l->gate.weight, l->gate.scales, l->gate.biases, gate, l->up.weight, l->up.scales,
-               l->up.biases),
-             op.count, op.params, 6, op.groups[0], op.groups[1], op.groups[2], op.width);
+    qd_emit(g, op.kernel,
+            B(n, l->gate.weight, l->gate.scales, l->gate.biases, gate, l->up.weight, l->up.scales,
+              l->up.biases),
+            op.count, op.params, 6, op.groups[0], op.groups[1], op.groups[2], op.width);
     return;
   }
   project(g, n, l->gate, gate, H, F, rows);
   project(g, n, l->up, wide, H, F, rows);
-  q35_op_swiglu(g, gate, wide, gate, rows * F);
+  qd_op_swiglu(g, gate, wide, gate, rows * F);
 }
 
 // Norm, if the model has one, and rotary embedding of the query or key heads.
-static void rotate(const qd_decoder_graph *f, q35_graph *g, uint32_t x, uint32_t w, uint32_t y,
+static void rotate(const qd_decoder_graph *f, qd_graph *g, uint32_t x, uint32_t w, uint32_t y,
                    uint32_t heads, uint32_t start, uint32_t rows) {
   const qd_decoder_config *c = &f->c;
   float scale = c->rope.type == QD_ROPE_YARN ? c->rope.attention_factor : 1.0f;
   EMIT(g, "decoder_heads", B(x, w ? w : f->dummy, f->frequencies, y),
-       B(c->head_dim, heads, q35_f32_bits(c->eps), w != 0, start, q35_f32_bits(scale)), heads, rows,
+       B(c->head_dim, heads, qd_f32_bits(c->eps), w != 0, start, qd_f32_bits(scale)), heads, rows,
        1, c->head_dim);
 }
 
@@ -130,14 +130,14 @@ static uint32_t split_keys(uint32_t span, uint32_t rows) {
   return n;
 }
 
-static void append(const qd_decoder_graph *f, q35_graph *g, const qd_decoder_layer *l, uint32_t k,
+static void append(const qd_decoder_graph *f, qd_graph *g, const qd_decoder_layer *l, uint32_t k,
                    uint32_t v, uint32_t start, uint32_t rows) {
   uint32_t KV = f->c.kv_heads * f->c.head_dim;
   EMIT(g, "mg15_kv_append", B(k, v, l->k_cache, l->v_cache), B(KV, rows, start, f->capacity),
        up(rows * KV, 256u), 1, 1, 256);
 }
 
-static void attention(const qd_decoder_graph *f, q35_graph *g, const qd_decoder_layer *l,
+static void attention(const qd_decoder_graph *f, qd_graph *g, const qd_decoder_layer *l,
                       uint32_t q, uint32_t out, uint32_t partial, uint32_t start, uint32_t rows,
                       uint32_t parts) {
   uint32_t heads = f->c.heads, kv = f->c.kv_heads, group = heads / kv;
@@ -193,9 +193,9 @@ static uint32_t widest_mlp(const qd_decoder_config *c) {
 }
 
 // The layers and logits of one row, or of a verify block. The norms, the
-// residual and the gate run inside the projections (src/qwen35_step.metal),
+// residual and the gate run inside the projections (src/step_ops.metal),
 // which give each row of a block the bits it would get alone.
-static void build_step(qd_decoder_graph *f, q35_graph *g, uint32_t start, uint32_t rows,
+static void build_step(qd_decoder_graph *f, qd_graph *g, uint32_t start, uint32_t rows,
                        bool verify) {
   const qd_decoder_config *c = &f->c;
   uint32_t H = c->hidden, Q = c->heads * c->head_dim, KV = c->kv_heads * c->head_dim;
@@ -203,10 +203,10 @@ static void build_step(qd_decoder_graph *f, q35_graph *g, uint32_t start, uint32
   uint64_t m = rows;
   const char *mode = getenv("QUENCH_FUSE_KV");
   bool fused = mode ? !strcmp(mode, "1") : f->paired_step;
-  q35_step s = {.H = H, .rows = rows, .eps = c->eps, .verify = verify, .f16 = c->f16};
+  qd_step s = {.H = H, .rows = rows, .eps = c->eps, .verify = verify, .f16 = c->f16};
   s.x = take(f, m * H * 2u);
   s.scaled = take(f, m * H * 2u);
-  s.squares = take(f, m * (H / Q35_STEP_SPAN) * 4u);
+  s.squares = take(f, m * (H / QD_STEP_SPAN) * 4u);
   uint32_t q = 0, qr = 0, k = 0, kr = 0, v = 0, partial = 0;
   uint32_t widest = widest_mlp(c), act = widest ? take(f, m * widest * 2u) : 0;
   qd_latent_shape latent = latent_shape(f);
@@ -227,7 +227,7 @@ static void build_step(qd_decoder_graph *f, q35_graph *g, uint32_t start, uint32
   if (f->error[0])
     return;
   embed(f, g, s.x, rows);
-  q35_step_norm(g, &s, f->layer[0].attention_norm);
+  qd_step_norm(g, &s, f->layer[0].attention_norm);
   for (uint32_t i = 0; i < c->layers && !g->failed; ++i) {
     const qd_decoder_layer *l = &f->layer[i];
     uint32_t next = i + 1u < c->layers ? f->layer[i + 1u].attention_norm : f->norm;
@@ -235,43 +235,43 @@ static void build_step(qd_decoder_graph *f, q35_graph *g, uint32_t start, uint32
     if (c->latent) {
       qd_latent_step(g, &latent, &l->latent, &lw, &s, start);
     } else {
-      q35_step_project(g, &s, qd_decoder_shared_matrix(l->q), q, Q);
-      q35_step_project(g, &s, qd_decoder_shared_matrix(l->k), k, KV);
-      q35_step_project(g, &s, qd_decoder_shared_matrix(l->v), v, KV);
+      qd_step_project(g, &s, qd_decoder_shared_matrix(l->q), q, Q);
+      qd_step_project(g, &s, qd_decoder_shared_matrix(l->k), k, KV);
+      qd_step_project(g, &s, qd_decoder_shared_matrix(l->v), v, KV);
       rotate(f, g, q, l->q_norm, qr, c->heads, start, rows);
       if (fused) {
         float scale = c->rope.type == QD_ROPE_YARN ? c->rope.attention_factor : 1.0f;
         EMIT(g, "decoder_kv_heads",
              B(k, l->k_norm ? l->k_norm : f->dummy, f->frequencies, v, l->k_cache, l->v_cache),
-             B(c->head_dim, c->kv_heads, q35_f32_bits(c->eps), l->k_norm != 0, start,
-               q35_f32_bits(scale)), c->kv_heads, rows, 1, c->head_dim);
+             B(c->head_dim, c->kv_heads, qd_f32_bits(c->eps), l->k_norm != 0, start,
+               qd_f32_bits(scale)), c->kv_heads, rows, 1, c->head_dim);
       } else {
         rotate(f, g, k, l->k_norm, kr, c->kv_heads, start, rows);
         append(f, g, l, kr, v, start, rows);
       }
       attention(f, g, l, qr, q, partial, start, rows, parts);
     }
-    q35_step_residual(g, &s, q, qd_decoder_shared_matrix(l->o), Q, 1, l->mlp_norm);
+    qd_step_residual(g, &s, q, qd_decoder_shared_matrix(l->o), Q, 1, l->mlp_norm);
     if (qd_decoder_has_experts(c, i))
       qd_expert_step(g, &experts, &l->experts, &ew, &s);
     if (F) {
-      q35_step_glu(g, &s, qd_decoder_shared_matrix(l->gate), qd_decoder_shared_matrix(l->up), act, F);
-      q35_step_residual(g, &s, act, qd_decoder_shared_matrix(l->down), F, 1, next);
+      qd_step_glu(g, &s, qd_decoder_shared_matrix(l->gate), qd_decoder_shared_matrix(l->up), act, F);
+      qd_step_residual(g, &s, act, qd_decoder_shared_matrix(l->down), F, 1, next);
     } else {
-      q35_step_norm(g, &s, next);
+      qd_step_norm(g, &s, next);
     }
   }
-  q35_step_head(g, &s, qd_decoder_shared_matrix(f->head), f->logits, c->vocab, f->paired_step);
+  qd_step_head(g, &s, qd_decoder_shared_matrix(f->head), f->logits, c->vocab, f->paired_step);
 }
 
-static void verify_argmax(const qd_decoder_graph *f, q35_graph *g, uint32_t rows) {
+static void verify_argmax(const qd_decoder_graph *f, qd_graph *g, uint32_t rows) {
   EMIT(g, "vocab_argmax_rows_p1", B(f->logits, f->row_values, f->row_ids), B(f->c.vocab, 64), 64,
        rows, 1, 256);
   EMIT(g, "vocab_argmax_rows_p2", B(f->row_values, f->row_ids, f->row_tokens), B(64), 1, rows, 1,
        64);
 }
 
-static int finish(qd_decoder_graph *f, const q35_graph *g, uint32_t *count) {
+static int finish(qd_decoder_graph *f, const qd_graph *g, uint32_t *count) {
   if (g->failed || f->error[0]) {
     if (!f->error[0])
       snprintf(f->error, sizeof f->error, "cannot build the decoder graph");
@@ -294,7 +294,7 @@ int qd_decoder_graph_build(qd_decoder_graph *f, uint32_t start, uint32_t rows,
              f->capacity);
     return -1;
   }
-  q35_graph g = {.ops = ops, .max = max_ops, .error = f->error, .error_size = sizeof f->error};
+  qd_graph g = {.ops = ops, .max = max_ops, .error = f->error, .error_size = sizeof f->error};
   uint32_t H = c->hidden, V = c->vocab;
   uint32_t Q = c->heads * c->head_dim, KV = c->kv_heads * c->head_dim;
   uint64_t m = rows;
@@ -304,7 +304,7 @@ int qd_decoder_graph_build(qd_decoder_graph *f, uint32_t start, uint32_t rows,
     if (verify)
       verify_argmax(f, &g, rows);
     else
-      q35_op_argmax(&g, f->logits, 0, f->pairs, f->token, f->dummy, V, 0, 0, 0);
+      qd_op_argmax(&g, f->logits, 0, f->pairs, f->token, f->dummy, V, 0, 0, 0);
     return finish(f, &g, count);
   }
   uint32_t x = take(f, m * H * 2u), n = take(f, m * H * 2u), r = take(f, m * H * 2u);
@@ -337,7 +337,7 @@ int qd_decoder_graph_build(qd_decoder_graph *f, uint32_t start, uint32_t rows,
   if (c->latent)
     qd_latent_begin(&g, &latent, &lw, rows);
   embed(f, &g, x, rows);
-  q35_op_rmsnorm(&g, x, f->layer[0].attention_norm, n, H, c->eps, 0, rows, 1, H, 0, H, 0);
+  qd_op_rmsnorm(&g, x, f->layer[0].attention_norm, n, H, c->eps, 0, rows, 1, H, 0, H, 0);
   for (uint32_t i = 0; i < c->layers && !g.failed; ++i) {
     const qd_decoder_layer *l = &f->layer[i];
     uint32_t next = i + 1u < c->layers ? f->layer[i + 1u].attention_norm : f->norm;
@@ -361,7 +361,7 @@ int qd_decoder_graph_build(qd_decoder_graph *f, uint32_t start, uint32_t rows,
       attention(f, &g, l, qr, q, partial, start, rows, parts);
     }
     project(&g, q, l->o, r, Q, H, rows);
-    EMIT(&g, "decoder_residual_norm", B(x, r, l->mlp_norm, n), B(H, q35_f32_bits(c->eps)), 1, rows,
+    EMIT(&g, "decoder_residual_norm", B(x, r, l->mlp_norm, n), B(H, qd_f32_bits(c->eps)), 1, rows,
          1, 256);
     if (qd_decoder_has_experts(c, i))
       qd_expert_chunk(&g, &experts, &l->experts, &ew, n, rows);
@@ -370,11 +370,11 @@ int qd_decoder_graph_build(qd_decoder_graph *f, uint32_t start, uint32_t rows,
       project(&g, gate, l->down, r, F, H, rows);
     }
     if (F && qd_decoder_has_experts(c, i)) {
-      q35_op_add_rmsnorm(&g, x, r, ew.out, next, sum, n, f->dummy, H, c->eps, 0, rows);
+      qd_op_add_rmsnorm(&g, x, r, ew.out, next, sum, n, f->dummy, H, c->eps, 0, rows);
       uint32_t old = x;
       x = sum, sum = old;
     } else {
-      EMIT(&g, "decoder_residual_norm", B(x, F ? r : ew.out, next, n), B(H, q35_f32_bits(c->eps)),
+      EMIT(&g, "decoder_residual_norm", B(x, F ? r : ew.out, next, n), B(H, qd_f32_bits(c->eps)),
            1, rows, 1, 256);
     }
   }
@@ -384,9 +384,9 @@ int qd_decoder_graph_build(qd_decoder_graph *f, uint32_t start, uint32_t rows,
   } else if (output == QD_DECODER_LAST) {
     uint32_t last = n;
     if (rows > 1u)
-      q35_op_copy(&g, n, last = r, H, (rows - 1u) * H, 0);
+      qd_op_copy(&g, n, last = r, H, (rows - 1u) * H, 0);
     project(&g, last, f->head, f->logits, H, V, 1);
-    q35_op_argmax(&g, f->logits, 0, f->pairs, f->token, f->dummy, V, 0, 0, 0);
+    qd_op_argmax(&g, f->logits, 0, f->pairs, f->token, f->dummy, V, 0, 0, 0);
   }
   return finish(f, &g, count);
 }

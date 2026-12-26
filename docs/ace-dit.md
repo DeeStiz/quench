@@ -14,7 +14,7 @@ below is the MLX path; where the PyTorch path differs it is noted.
 | File | Role |
 | --- | --- |
 | `src/ace_dit.{h,c}` | config + header manifest, weight binding, text encoders, DiT forward graph, window sampler, residual taps (tests) |
-| `src/qwen35_ops.{metal,c,h}` (additive entries) | `q35_bias_add`, `q35_silu`, `q35_conv_silu_dir`, `q35_gdn_scan`, `q35_refiner` |
+| `src/layer_ops.{metal,c,h}` (additive entries) | `q35_bias_add`, `q35_silu`, `q35_conv_silu_dir`, `q35_gdn_scan`, `q35_refiner` |
 | `src/dit_main.c` | `build/quench-dit` |
 | `mk/ace_dit.mk` | binaries and test targets |
 | `tests/ace_dit_reference.py` | synthetic checkpoint + upstream MLX oracle (CPU, bf16 and float32) |

@@ -16,18 +16,18 @@ static const uint32_t widths[] = {4, 5, 6, 8};
 
 static qd_op ops[4];
 static char error[256];
-static q35_graph graph;
+static qd_graph graph;
 
-static q35_graph *fresh(void) {
+static qd_graph *fresh(void) {
   memset(ops, 0, sizeof ops);
   error[0] = 0;
-  graph = (q35_graph){.ops = ops, .max = 4, .error = error, .error_size = sizeof error};
+  graph = (qd_graph){.ops = ops, .max = 4, .error = error, .error_size = sizeof error};
   return &graph;
 }
 
 // Handles 10 to 12 for the first matrix, 20 to 22 for the second.
-static q35_matrix matrix(uint32_t first, uint32_t bits) {
-  return (q35_matrix){first, first + 1, first + 2, bits, bits ? 64 : 0};
+static qd_matrix matrix(uint32_t first, uint32_t bits) {
+  return (qd_matrix){first, first + 1, first + 2, bits, bits ? 64 : 0};
 }
 
 #define LIST(...) ((const uint32_t[]){__VA_ARGS__}), sizeof((const uint32_t[]){__VA_ARGS__}) / 4
@@ -62,12 +62,12 @@ static void outputs(uint32_t at, uint32_t y) {
 }
 
 static void test_saved_outputs(void) {
-  q35_matrix w = matrix(10, 4), up = matrix(20, 4), router = matrix(10, 8);
+  qd_matrix w = matrix(10, 4), up = matrix(20, 4), router = matrix(10, 8);
   static const uint32_t rows[] = {1, 2, 5, 8, 9, 15, 16, 17, 64, 65, 511, 512, 2048};
   for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
     uint32_t m = rows[i], padded = (m + 15) / 16 * 16, tiles = (padded + 63) / 64;
     for (int r = 0; r < 2; r++) {
-      const q35_matrix *a = r ? &router : &w;
+      const qd_matrix *a = r ? &router : &w;
       uint32_t n = r ? E : FF;
       if (r)
         gemma4_route(fresh(), X, router, Y, H, n, m);
@@ -118,7 +118,7 @@ static void test_other_widths(void) {
   for (size_t b = 1; b < 4; b++) {
     uint32_t bits = widths[b];
     qd_affine f = {.bits = (uint8_t)bits, .table = QD_TYPE_BF16, .group = 64};
-    q35_matrix w = matrix(10, bits);
+    qd_matrix w = matrix(10, bits);
     for (uint32_t m = 1; m <= 200; m++) {
       qd_op want = {0};
       assert(!(m <= 8 ? qd_affine_rows(f, H, FF, m, &want)
@@ -191,7 +191,7 @@ static void test_experts(void) {
 }
 
 static void test_failures(void) {
-  q35_matrix odd = matrix(10, 3), four = matrix(20, 4);
+  qd_matrix odd = matrix(10, 3), four = matrix(20, 4);
   gemma4_project(fresh(), X, odd, Y, H, FF, 1);
   assert(graph.failed && strstr(error, "3-bit"));
   gemma4_project(fresh(), X, odd, Y, H, FF, 100);
