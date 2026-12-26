@@ -71,6 +71,8 @@ eight bits per symbol.
 
 ## Verification
 
+[Adapter checks and timing samples](experiments.md#december-25-2026--exl3-on-qwen35-qwen38-and-qwen4) cover the published text models.
+
 [Results for Qwen3 0.6B and Llama 3.2 1B](experiments.md#december-25-2026--exl3-on-the-shared-decoder) cover the two published 4-bit files.
 
 `make portable-test` covers the scalar projection reference, checkpoint
