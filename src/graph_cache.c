@@ -339,3 +339,45 @@ int qd_graph_cache_wait_slot(qd_graph_cache *c, uint32_t slot,
     *gpu_seconds += stage_gpu_seconds();
   return 0;
 }
+
+void qd_step_discard(qd_step_pipeline *p) {
+  if (p->ready)
+    stage_discard_slot(p->slot);
+  p->ready = 0;
+}
+
+int qd_step_run(qd_graph_cache *c, qd_step_pipeline *p, uint32_t pos, int more,
+                qd_step_build build, void *engine, qd_op *ops, double *gpu_seconds,
+                char *error, size_t error_size) {
+  uint32_t slot = p->next_slot, count = 0;
+  qd_graph_variant *v = NULL;
+  if (p->ready && p->pos == pos) {
+    slot = p->slot;
+    v = p->variant;
+    p->ready = 0;
+  } else {
+    qd_step_discard(p);
+    if (build(engine, pos, ops, &count) ||
+        qd_graph_cache_encode_slot(c, slot, ops, count, &v, error, error_size))
+      return -1;
+  }
+  if (stage_commit_slot(slot))
+    return gc_fail(error, error_size, "cannot commit Metal slot %u", slot);
+  qd_graph_cache_set_slot_in_flight(c, slot, v);
+  if (more && !build(engine, pos + 1u, ops, &count)) {
+    qd_graph_variant *next = NULL;
+    int st = qd_graph_cache_encode_slot(c, slot ^ 1u, ops, count, &next, error, error_size);
+    if (st < 0) {
+      qd_graph_cache_wait_slot(c, slot, gpu_seconds, NULL, 0); // keep the first message
+      return -1;
+    }
+    if (!st)
+      *p = (qd_step_pipeline){.ready = 1, .slot = slot ^ 1u, .pos = pos + 1u, .variant = next};
+  }
+  if (qd_graph_cache_wait_slot(c, slot, gpu_seconds, error, error_size)) {
+    qd_step_discard(p);
+    return -1;
+  }
+  p->next_slot = slot ^ 1u;
+  return 0;
+}

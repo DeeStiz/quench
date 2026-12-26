@@ -524,85 +524,33 @@ static int run_rows(q35_engine *e, const uint32_t *ids, uint32_t rows, int want,
   return 0;
 }
 
-typedef struct {
-  int pre_ready;
-  uint32_t pre_slot, pre_pos, cur_slot;
-  qd_graph_variant *pre_var;
-} q35_pipe;
-
-static void pipe_discard(q35_pipe *p) {
-  if (p->pre_ready) {
-    stage_discard_slot(p->pre_slot);
-    p->pre_ready = 0;
-  }
+static int build_step(void *engine, uint32_t pos, qd_op *ops, uint32_t *count) {
+  q35_engine *e = engine;
+  return q35_forward_build(&e->f, pos, 1, Q35_STEP, ops, Q35_MAX_OPS, count);
 }
 
 // Execute a 1-row decode step while overlapping host encoding of pos + 1 into
 // the alternate command-buffer slot.
 static int run_row_pipelined(q35_engine *e, uint32_t id, int has_next,
-                             q35_pipe *p, uint32_t *next) {
+                             qd_step_pipeline *p, uint32_t *next) {
   if (e->f.vision || stage_profiling()) {
-    pipe_discard(p);
+    qd_step_discard(p);
     return run_rows(e, &id, 1, Q35_STEP, next);
   }
   uint32_t *dev = stage_data(e->f.io_ids);
   if (!dev) {
-    pipe_discard(p);
+    qd_step_discard(p);
     return fail(e->f.error, sizeof e->f.error, "unmapped io.ids");
   }
-  uint32_t slot = p->cur_slot;
-  qd_graph_variant *var = NULL;
-  if (p->pre_ready && p->pre_pos == e->pos) {
-    slot = p->pre_slot;
-    var = p->pre_var;
-    p->pre_ready = 0;
-    dev[0] = id;
-  } else {
-    pipe_discard(p);
-    dev[0] = id;
-    uint32_t count = 0;
-    if (q35_forward_build(&e->f, e->pos, 1, Q35_STEP, e->ops, Q35_MAX_OPS, &count) ||
-        qd_graph_cache_encode_slot(&e->cache, slot, e->ops, count, &var,
-                                   e->f.error, sizeof e->f.error))
-      return -1;
-  }
-  if (stage_commit_slot(slot))
-    return fail(e->f.error, sizeof e->f.error, "cannot commit Metal slot %u",
-                slot);
-  qd_graph_cache_set_slot_in_flight(&e->cache, slot, var);
-  if (has_next) {
-    uint32_t next_slot = slot ^ 1u;
-    uint32_t next_count = 0;
-    if (!q35_forward_build(&e->f, e->pos + 1u, 1, Q35_STEP, e->ops, Q35_MAX_OPS,
-                           &next_count)) {
-      qd_graph_variant *nvar = NULL;
-      int enc = qd_graph_cache_encode_slot(&e->cache, next_slot, e->ops,
-                                           next_count, &nvar, e->f.error,
-                                           sizeof e->f.error);
-      if (enc < 0) {
-        qd_graph_cache_wait_slot(&e->cache, slot, &e->gpu_seconds, e->f.error,
-                                 sizeof e->f.error);
-        return -1;
-      }
-      if (enc == 0) {
-        p->pre_ready = 1;
-        p->pre_slot = next_slot;
-        p->pre_pos = e->pos + 1u;
-        p->pre_var = nvar;
-      }
-    }
-  }
-  if (qd_graph_cache_wait_slot(&e->cache, slot, &e->gpu_seconds, e->f.error,
-                               sizeof e->f.error)) {
-    pipe_discard(p);
+  dev[0] = id;
+  if (qd_step_run(&e->cache, p, e->pos, has_next, build_step, e, e->ops, &e->gpu_seconds,
+                  e->f.error, sizeof e->f.error))
     return -1;
-  }
-  p->cur_slot = slot ^ 1u;
   e->pos += 1u;
   e->tap_rows = 1u;
   uint32_t tok = *(const uint32_t *)stage_data(e->f.token);
   if (tok >= e->f.c.vocab) {
-    pipe_discard(p);
+    qd_step_discard(p);
     return fail(e->f.error, sizeof e->f.error,
                 "no allowed finite logit (head restriction or nonfinite)");
   }
@@ -866,7 +814,7 @@ static int draft_decode(q35_engine *e, const qd_engine_request *q, uint32_t firs
   int verified = 0, copied = 0;
   uint32_t i = 0, id = first;
   double first_at = now(), gpu0 = e->gpu_seconds, gpu_base = 0;
-  q35_pipe pipe = {0};
+  qd_step_pipeline pipe = {0};
   if (resume) {
     memcpy(h, resume->ids,
            ((size_t)prompt_count + resume->generated) * sizeof *h);
@@ -891,7 +839,7 @@ static int draft_decode(q35_engine *e, const qd_engine_request *q, uint32_t firs
     if (sample) {
       int64_t choice = qs_draw(e->sampler, logits, NULL);
       if (choice < 0) {
-        pipe_discard(&pipe);
+        qd_step_discard(&pipe);
         return fail(e->f.error, sizeof e->f.error, "no finite sampling candidates");
       }
       id = (uint32_t)choice;
@@ -902,7 +850,7 @@ static int draft_decode(q35_engine *e, const qd_engine_request *q, uint32_t firs
     }
     id = qs_hold(q->constraint, id, logits, V, sample ? e->sampler : NULL);
     if (id >= V) {
-      pipe_discard(&pipe);
+      qd_step_discard(&pipe);
       return fail(e->f.error, sizeof e->f.error,
                   "no allowed finite logit (head restriction or nonfinite)");
     }
@@ -924,7 +872,7 @@ static int draft_decode(q35_engine *e, const qd_engine_request *q, uint32_t firs
       r->copy[2] += copied;
     }
     if (stop || i + 1 == max_tokens) {
-      pipe_discard(&pipe);
+      qd_step_discard(&pipe);
       // Leave the state after the consumed IDs and the last ID's logits and
       // greedy ID in row 0, as plain decoding does.
       if (verified && drafts > row && run_rollback(e, block_start, row + 1))
@@ -938,7 +886,7 @@ static int draft_decode(q35_engine *e, const qd_engine_request *q, uint32_t firs
       break;
     }
     if (id >= V) {
-      pipe_discard(&pipe);
+      qd_step_discard(&pipe);
       return fail(e->f.error, sizeof e->f.error, "replacement token outside vocabulary");
     }
     if (sample)
@@ -951,14 +899,14 @@ static int draft_decode(q35_engine *e, const qd_engine_request *q, uint32_t firs
       continue;
     }
     if (verified) {
-      pipe_discard(&pipe);
+      qd_step_discard(&pipe);
       if (copied)
         qd_copy_observe(&e->copier, drafts, row);
       if (drafts > row && run_rollback(e, block_start, row + 1))
         return -1;
     }
     if (q->preempt_check && q->turn_out && q->preempt_check(q->context, i + 1)) {
-      pipe_discard(&pipe);
+      qd_step_discard(&pipe);
       int ps = pause_turn(e, q, h, prompt_count, h + prompt_count, i + 1,
                           max_tokens, stops, stop_count, sample, samp,
                           r->first_id_s, gpu_base + (e->gpu_seconds - gpu0), r);
@@ -989,7 +937,7 @@ static int draft_decode(q35_engine *e, const qd_engine_request *q, uint32_t firs
     row = 0;
     ++r->mtp[2];
     if (drafts) {
-      pipe_discard(&pipe);
+      qd_step_discard(&pipe);
       r->copy[0] += copied;
       r->copy[1] += copied ? drafts : 0u;
       r->mtp[0] += drafts;
@@ -1004,7 +952,7 @@ static int draft_decode(q35_engine *e, const qd_engine_request *q, uint32_t firs
       verified = 0;
     }
   }
-  pipe_discard(&pipe);
+  qd_step_discard(&pipe);
   r->decode_wall_s = now() - first_at;
   r->decode_gpu_s = gpu_base + (e->gpu_seconds - gpu0);
   return 0;
@@ -1035,11 +983,11 @@ static int q35_generate(qd_adapter *a, const uint32_t *ids, uint32_t count,
   double first_at = now();
   r->first_id_s = first_at - start;
   double gpu0 = e->gpu_seconds;
-  q35_pipe pipe = {0};
+  qd_step_pipeline pipe = {0};
   for (uint32_t n = 1; n < tokens; ++n)
     if (run_row_pipelined(e, out[n - 1], n + 1u < tokens, &pipe, &out[n]))
       return -1;
-  pipe_discard(&pipe);
+  qd_step_discard(&pipe);
   r->generated = tokens;
   r->decode_wall_s = now() - first_at;
   r->decode_gpu_s = e->gpu_seconds - gpu0;
@@ -1198,12 +1146,12 @@ static int q35_stream(qd_adapter *a, const qd_engine_request *q,
   }
   double first_at = 0;
   double gpu0 = e->gpu_seconds;
-  q35_pipe pipe = {0};
+  qd_step_pipeline pipe = {0};
   for (;;) {
     if (sample) {
       int64_t choice = qs_draw(e->sampler, stage_data(e->f.logits), e->f.restricted ? stage_data(e->f.allow) : NULL);
       if (choice < 0) {
-        pipe_discard(&pipe);
+        qd_step_discard(&pipe);
         free(hist);
         return fail(e->f.error, sizeof e->f.error, "no finite sampling candidates");
       }
@@ -1212,7 +1160,7 @@ static int q35_stream(qd_adapter *a, const qd_engine_request *q,
     id = qs_hold(q->constraint, id, stage_data(e->f.logits), e->f.c.vocab,
                  sample ? e->sampler : NULL);
     if (id >= e->f.c.vocab) {
-      pipe_discard(&pipe);
+      qd_step_discard(&pipe);
       free(hist);
       return fail(e->f.error, sizeof e->f.error, "no ID may come next");
     }
@@ -1228,11 +1176,11 @@ static int q35_stream(qd_adapter *a, const qd_engine_request *q,
     if (emitted != id) // emit may replace the last ID
       id = emitted;
     if (stop || n >= q->max_tokens) {
-      pipe_discard(&pipe);
+      qd_step_discard(&pipe);
       break;
     }
     if (id >= e->f.c.vocab) {
-      pipe_discard(&pipe);
+      qd_step_discard(&pipe);
       free(hist);
       return fail(e->f.error, sizeof e->f.error, "replacement token outside vocabulary");
     }
@@ -1241,7 +1189,7 @@ static int q35_stream(qd_adapter *a, const qd_engine_request *q,
     if (hist)
       hist[q->count + n - 1u] = id;
     if (hist && q->preempt_check(q->context, n)) {
-      pipe_discard(&pipe);
+      qd_step_discard(&pipe);
       int ps = pause_turn(e, q, hist, q->count, hist + q->count, n,
                           q->max_tokens, q->stops, q->stop_count, sample,
                           q->sampling, r->first_id_s, e->gpu_seconds - gpu0, r);
@@ -1255,12 +1203,12 @@ static int q35_stream(qd_adapter *a, const qd_engine_request *q,
     if (e->reusing)
       qd_park_push_live(&e->park, id);
     if (run_row_pipelined(e, id, n + 1u < q->max_tokens, &pipe, &id)) {
-      pipe_discard(&pipe);
+      qd_step_discard(&pipe);
       free(hist);
       return -1;
     }
   }
-  pipe_discard(&pipe);
+  qd_step_discard(&pipe);
   free(hist);
   r->generated = n;
   r->decode_wall_s = now() - first_at;

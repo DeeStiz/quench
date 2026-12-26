@@ -45,59 +45,23 @@ int qd_rows_run(qd_rows *e, const uint32_t *ids, uint32_t rows, qd_rows_output o
   return 0;
 }
 
-void qd_rows_discard(qd_rows_pipeline *p) {
-  if (p->ready)
-    stage_discard_slot(p->slot);
-  p->ready = 0;
+static int build_step(void *engine, uint32_t pos, qd_op *ops, uint32_t *count) {
+  const qd_rows *e = engine;
+  return e->build(e->graph, pos, 1, QD_ROWS_LAST, ops, count);
 }
 
-static int encode_row(qd_rows *e, uint32_t slot, uint32_t pos, qd_graph_variant **v) {
-  uint32_t count;
-  return e->build(e->graph, pos, 1, QD_ROWS_LAST, e->ops, &count)
-             ? -1
-             : qd_graph_cache_encode_slot(&e->cache, slot, e->ops, count, v, e->error,
-                                          e->error_size);
-}
-
-int qd_rows_step(qd_rows *e, uint32_t id, int more, qd_rows_pipeline *p) {
+int qd_rows_step(qd_rows *e, uint32_t id, int more, qd_step_pipeline *p) {
   if (stage_profiling()) {
-    qd_rows_discard(p);
+    qd_step_discard(p);
     return qd_rows_run(e, &id, 1, QD_ROWS_LAST);
   }
-  uint32_t slot = p->next_slot;
-  qd_graph_variant *v = NULL;
   if (load_ids(e, &id, 1)) {
-    qd_rows_discard(p);
+    qd_step_discard(p);
     return -1;
   }
-  if (p->ready && p->pos == e->pos) {
-    slot = p->slot;
-    v = p->variant;
-    p->ready = 0;
-  } else {
-    qd_rows_discard(p);
-    if (encode_row(e, slot, e->pos, &v))
-      return -1;
-  }
-  if (stage_commit_slot(slot))
-    return EFAIL(e, "cannot commit Metal slot %u", slot);
-  qd_graph_cache_set_slot_in_flight(&e->cache, slot, v);
-  if (more) {
-    qd_graph_variant *next = NULL;
-    int st = encode_row(e, slot ^ 1u, e->pos + 1u, &next);
-    if (st < 0) {
-      char ignored[8];
-      qd_graph_cache_wait_slot(&e->cache, slot, &e->gpu_seconds, ignored, sizeof ignored);
-      return -1;
-    }
-    if (!st)
-      *p = (qd_rows_pipeline){.ready = 1, .slot = slot ^ 1u, .pos = e->pos + 1u, .variant = next};
-  }
-  if (qd_graph_cache_wait_slot(&e->cache, slot, &e->gpu_seconds, e->error, e->error_size)) {
-    qd_rows_discard(p);
+  if (qd_step_run(&e->cache, p, e->pos, more, build_step, e, e->ops, &e->gpu_seconds, e->error,
+                  e->error_size))
     return -1;
-  }
-  p->next_slot = slot ^ 1u;
   e->pos += 1u;
   return 0;
 }

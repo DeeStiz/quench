@@ -15,6 +15,8 @@ static uint32_t g_patches;
 static uint32_t g_patch_vals[16][8][8];
 static uint32_t g_encoded_slots[2];
 static int g_slots_busy;
+static uint32_t g_slot_saved[2], g_discards, g_ran[8], g_ran_count;
+static int g_commit_fails, g_build_fails_at;
 
 uint32_t stage_op_count(void) { return g_live_ops; }
 void stage_truncate_ops(uint32_t count) {
@@ -63,7 +65,21 @@ int stage_encode_saved_slot(uint32_t slot, uint32_t saved_index,
                             const uint8_t *barrier) {
   assert(slot <= 1 && saved_index < g_saved_count && barrier != NULL);
   ++g_encoded_slots[slot];
+  g_slot_saved[slot] = saved_index;
   return 0;
+}
+int stage_commit_slot(uint32_t slot) {
+  assert(slot <= 1);
+  if (g_commit_fails)
+    return -1;
+  if (g_ran_count < 8)
+    g_ran[g_ran_count] = g_patch_vals[g_slot_saved[slot]][0][0];
+  ++g_ran_count;
+  return 0;
+}
+void stage_discard_slot(uint32_t slot) {
+  assert(slot <= 1);
+  ++g_discards;
 }
 double stage_wait_slot(uint32_t slot) {
   assert(slot <= 1);
@@ -75,6 +91,46 @@ int stage_slots_busy(void) { return g_slots_busy; }
 static const qd_signature k_test_sigs[] = {
     {"gc_mock_op", 2, 2, 0},
 };
+
+static int build_row(void *engine, uint32_t pos, qd_op *ops, uint32_t *count) {
+  if ((int)pos == g_build_fails_at)
+    return -1;
+  ops[0] = *(const qd_op *)engine;
+  ops[0].params[0] = pos;
+  *count = 1;
+  return 0;
+}
+
+// Steps run in order whether or not they were encoded early, and one that was is
+// dropped when the position moves.
+static void test_steps(qd_op op) {
+  qd_graph_cache c;
+  qd_step_pipeline p = {0};
+  qd_op ops[1];
+  double gpu = 0;
+  char err[256] = "";
+  g_build_fails_at = -1;
+  assert(!qd_graph_cache_init(&c, 2));
+#define STEP(POS, MORE) qd_step_run(&c, &p, POS, MORE, build_row, &op, ops, &gpu, err, sizeof err)
+  assert(!STEP(10, 1) && !p.ready); // the second bank is made while nothing runs
+  assert(!STEP(11, 1) && p.ready && p.pos == 12);
+  const uint32_t encoded = g_encoded_slots[0] + g_encoded_slots[1];
+  assert(!STEP(12, 1) && p.ready && p.pos == 13);
+  assert(g_encoded_slots[0] + g_encoded_slots[1] == encoded + 1); // only the one after it
+  assert(!STEP(7, 0) && !p.ready && g_discards == 1);
+  assert(g_ran_count == 4 && g_ran[0] == 10 && g_ran[1] == 11 && g_ran[2] == 12 && g_ran[3] == 7);
+  g_build_fails_at = 9; // a row that can't be built early is left for its own step
+  assert(!STEP(8, 1) && !p.ready && STEP(9, 0));
+  g_build_fails_at = -1;
+  g_commit_fails = 1;
+  assert(STEP(9, 0) && strstr(err, "commit"));
+  g_commit_fails = 0;
+  assert(gpu > 0);
+  qd_step_discard(&p);
+  assert(g_discards == 1);
+#undef STEP
+  qd_graph_cache_free(&c);
+}
 
 int main(void) {
   assert(qd_register_signatures(k_test_sigs, 1) == 0);
@@ -156,6 +212,7 @@ int main(void) {
   assert(qd_graph_cache_wait_slot(&c, 0, &gpu_s, err, sizeof err) == 0);
 
   qd_graph_cache_free(&c);
+  test_steps(op_a);
   puts("graph_cache_test: ok");
   return 0;
 }

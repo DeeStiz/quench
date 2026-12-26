@@ -65,4 +65,23 @@ int qd_graph_cache_wait_slot(qd_graph_cache *c, uint32_t slot,
                              double *gpu_seconds, char *error,
                              size_t error_size);
 
+// One-row decode steps, the next one encoded into the other command buffer while
+// the current one runs. A zeroed pipeline is empty.
+typedef struct {
+  int ready;
+  uint32_t slot, pos, next_slot;
+  qd_graph_variant *variant;
+} qd_step_pipeline;
+
+// Record the ops of the row at pos.
+typedef int (*qd_step_build)(void *engine, uint32_t pos, qd_op *ops, uint32_t *count);
+
+// Drop the step that was encoded early, if there is one.
+void qd_step_discard(qd_step_pipeline *p);
+// Run the row at pos, whose input is in place. With more, the row after it is
+// encoded meanwhile. On failure nothing stays encoded.
+int qd_step_run(qd_graph_cache *c, qd_step_pipeline *p, uint32_t pos, int more,
+                qd_step_build build, void *engine, qd_op *ops, double *gpu_seconds,
+                char *error, size_t error_size);
+
 #endif
