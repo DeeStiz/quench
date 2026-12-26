@@ -15,8 +15,12 @@ import random
 import subprocess
 import sys
 
+import mistral_common
 from mistral_common.protocol.instruct.request import ChatCompletionRequest
 from mistral_common.tokens.tokenizers.mistral import MistralTokenizer
+
+if mistral_common.__version__ != "2.0.0rc1":  # older ones render some requests differently
+    sys.exit(f"needs mistral-common 2.0.0rc1, found {mistral_common.__version__}")
 
 ADD = {"type": "function", "function": {"name": "add", "description": "Add two numbers",
        "parameters": {"type": "object", "properties": {"a": {"type": "integer"},

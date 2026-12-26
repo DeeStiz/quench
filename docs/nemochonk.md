@@ -84,7 +84,7 @@ The hybrid pattern `M-M-M*EMEMEM*EMEM...EMEM-M-` has 72 sublayers: a mixer (`M` 
 
 Special-token names in text stay text, as in mistral-common: `[INST]` typed by a user encodes as ordinary pieces.
 
-`make mistral5-tokenizer-test` compares token IDs with mistral-common's `Tekkenizer`. All 574 corpus strings matched (including numbers of 100,000 digits; a million digits encode in 0.69 s with the vocabulary load) (Unicode scripts, emoji sequences, combining marks, code, special-token text, digit runs of 1–31). So did every one of the 1,112,064 Unicode scalar values in four contexts (69,504 blocks of 64), and all 262,144 IDs decoded to the same bytes.
+`make mistral5-tokenizer-test` compares token IDs with mistral-common's `Tekkenizer`. All 614 corpus strings matched (including numbers of 100,000 digits; a million digits encode in 0.69 s with the vocabulary load) (Unicode scripts, emoji sequences, combining marks, code, special-token text, digit runs of 1–31). So did every one of the 1,112,064 Unicode scalar values in four contexts (69,504 blocks of 64), and all 262,144 IDs decoded to the same bytes.
 
 ### Chat format (`src/chat_mistral5.c`)
 
@@ -107,9 +107,9 @@ Reasoning effort comes from `tekken.json`'s `model_settings_builder`: `low`, `hi
 
 The response parser reads `[THINK]...[/THINK]` as reasoning, then content, and each `[TOOL_CALLS]name[ARGS]{json}` as one call, ending at the next `[TOOL_CALLS]` or `</s>`.
 
-`make mistral5-chat-test` checks 839 requests against mistral-common 2.0.0rc1, the version the vLLM fork requires. 39 are written by hand; 800 are seeded random message sequences and tool conversations with missing, extra and reordered results. All 839 agree: 324 render to the same IDs and 515 are refused by both (in the original text-only test, image input, a conversation ending on the assistant, an empty conversation, tool messages after a user turn, unmatched result IDs and so on). All four parsed responses also agree. The random cases found one difference, now fixed: Quench refused a conversation ending on a system message, which mistral-common renders.
+`make mistral5-chat-test` checks 838 requests against mistral-common 2.0.0rc1, the version the vLLM fork requires. 38 are written by hand; 800 are seeded random message sequences and tool conversations with missing, extra and reordered results. All 838 agree: 324 render to the same IDs and 514 are refused by both (in the original text-only test, image input, a conversation ending on the assistant, an empty conversation, tool messages after a user turn, unmatched result IDs and so on). All four parsed responses also agree. The random cases found one difference, now fixed: Quench refused a conversation ending on a system message, which mistral-common renders.
 
-Tried and dropped: the oracle was first mistral-common 1.13.1. It renders an empty `reasoning` field as `[THINK][/THINK]` and validates the request before merging messages, so two of 39 cases differed. 2.0.0rc1 treats empty reasoning as absent, as the generated chat templates do, and validates after merging. Quench follows 2.0.0rc1.
+Tried and dropped: the oracle was first mistral-common 1.13.1. It renders an empty `reasoning` field as `[THINK][/THINK]` and validates the request before merging messages, so two of 39 cases differed. 2.0.0rc1 treats empty reasoning as absent, as the generated chat templates do, and validates after merging. Quench follows 2.0.0rc1. With 1.13.1 the current test reports 15 mismatches, which stood in Next as an open problem until December 26, 2026. The chat and server tests now stop when they find another version.
 
 The registry has no reasoning-effort capability (`QD_CAP_*`): its levels are a row in [`src/chat_thinking.c`](../src/chat_thinking.c), and the provider policy row has thinking preserved across turns.
 
@@ -162,8 +162,9 @@ The stored checkpoint still exceeds the working set by more than 22 GiB. Under t
 | `make nemochonk-converted-check` | Mac | the converted folder: `quench_nemochonk.json`, all 1,990 tensors and every expert table, then `quench check` |
 | `make mistral5-tokenizer-test` | Mac | tekken against mistral-common |
 | `make mistral5-chat-test` | Mac | chat rendering and parsing against mistral-common 2.0.0rc1 |
+| `make nemochonk-drafts-test` | Mac, exclusive GPU window | copied drafts, and the GGUF file's own head, against no drafts around and past 2,048 positions |
 
-The last two need `PYTHON` to have mistral-common 2.0.0rc1, numpy and tiktoken (test oracles only).
+The `mistral5` tokenizer and chat tests need `PYTHON` to have mistral-common 2.0.0rc1, numpy and tiktoken (test oracles only).
 
 
 > Related NemoChonk documents: [oracle, requantisation study and converter core](nemochonk-studies.md) · [Metal kernel modules and engine assembly](nemochonk-kernels.md).
@@ -728,6 +729,6 @@ No `--capacity`, `--kv-cache` or `--park-gib` is needed: the default 65,536 posi
 2. **Positions past 2,048:** gated ([long-context gates](#long-context-gates-past-2048-positions)): mean KL 0.0023 and 97.7% top-1 over 128 positions from 3,584. To check the selection itself, use a prompt where dense and sparse attention differ by more than the engine's noise (a retrieval prompt longer than 2,048 whose answer sits in keys the indexer should drop), or compare the selected key sets directly. Then decide whether to tile the attention scores for long contexts.
 3. **Prefill speed:** the GDP and attention projections now route through the bit-preserving [many-row kernels](experiments.md#december-19-2026-projections-with-the-row-kernels-bits) (`qd_matrix_project`) from 8 rows, raising 3,000-ID prefill from 429 to 796 IDs/s (up from 470–618 IDs/s untuned on GEMV). Matrix-unit staged tiles reached 1,836 IDs/s but changed output ID 15; check near ties against the oracle before adopting them.
 4. The [chat server](#chat-server) now supports [exact prompt-checkpoint reuse](#prefix-reuse), [host-RAM parking](#parking), [copied drafts](copy-drafts.md#hybrid-recurrent-adapters) and [grouped sampling](#host-sampling).
-5. **GGUF companions.** Check drafting past 2,048 tokens and compare image patch outputs with a reference encoder.
+5. **GGUF companions.** Compare image patch outputs with a reference encoder. Drafts [past 2,048 positions](experiments.md#december-26-2026-nemochonk-drafts-past-2048-positions) match plain decoding.
 
 Check each kernel against the [Python oracle](nemochonk-studies.md#python-oracle-toolsnemochonk_referencepy) (`--dump`) before any speed work.

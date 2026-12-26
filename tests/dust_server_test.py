@@ -37,8 +37,8 @@ try:
     for entry in catalog:
         info = entry["quench"]
         assert info["architecture"] == "qwen3_5" and info["kv_cache"] == "bf16", info
-        assert set(info["capabilities"]) == {"chat", "sampling", "prefix_reuse", "parking",
-                                             "image_input", "copies", "structured_outputs"}, info
+        # server_catalog_test.py has the whole list.
+        assert "image_input" in info["capabilities"] and "tools" not in info["capabilities"], info
     for content in ["A simple cylindrical drinking glass.", [image]]:
         body = dict(messages=[dict(role="user", content=content)], max_tokens=64, temperature=0)
         status, raw = post(url + "/v1", body, timeout=90)

@@ -181,6 +181,12 @@ def run(base):
         assert f"/two park_bytes={2 << 30}\n" in server.log()
     with Server(mp.RUNNER, primary, "--alt-model", f"special={renamed}") as server:
         assert ids(server) == {"stub", "special"}
+        listed = {m["id"]: set(m["quench"]["capabilities"])
+                  for m in server.get("/v1/models")[1]["data"]}
+        assert listed["stub"] - listed["special"] == {"tools"}, listed  # Dust takes none
+        assert listed["special"] == {"chat", "sampling", "repetition_penalty", "prefix_reuse",
+                                     "parking", "nvfp4", "copies", "dflash2",
+                                     "structured_outputs"}, listed
         assert ids(server, gateway) == {"stub"}
     with Server(mp.RUNNER, primary, "--api-key", "test-only") as server:
         assert server.get("/v1/opencode/models")[0] == 401

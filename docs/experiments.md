@@ -2,6 +2,23 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## December 26, 2026: NemoChonk drafts past 2,048 positions
+
+Past 2,048 positions NemoChonk attends only to the keys its indexer picks. `make nemochonk-drafts-test` has the model write a file again, so that nearly every draft is right, from a 3,200-ID prompt and from a 2,000-ID one whose reply crosses that boundary. On the 48 GiB M5 Max (macOS 27.3) all 240 greedy IDs and the final BF16 logits equalled those without drafts, in every row.
+
+| Model | Drafts | IDs/s, past / across 2,048 | Accepted, past / across |
+| --- | --- | ---: | ---: |
+| Converted KS-33mg | none | 85.3 / 85.8 | |
+| | copied | 288.4 / 289.4 | 203 of 203 / 202 of 202 |
+| [Nano IQ2_S GGUF](nemochonk.md#gguf-files) | none | 85.8 / 85.9 | |
+| | copied | 177.9 / 176.0 | 203 of 203 / 202 of 202 |
+| | own head, 1 | 117.4 / 121.1 | 117 of 121 / 117 of 121 |
+| | own head, 3 | 134.8 / 133.1 | 173 of 194 / 172 of 196 |
+
+One run each. This task suits drafts, so the speeds are an upper end and not what a normal reply gets.
+
+**Decode speed from one launch to the next (`O2`).** Five fresh processes in the same window decoded 128 IDs after the 3,200-ID prompt at 84.4 to 85.4 IDs/s, with the same IDs. The first read the model from the SSD in 8.7 s and paged in 2.3 million pages, the others opened within a second. Thermal state was nominal and memory pressure normal throughout. macOS swapped out 13,636 and 28,912 pages during the first two launches and none later, without a visible effect. Neither the 34–37 IDs/s of December 18 nor the 63–66 after it came back. Their cause stays unknown.
+
 ## Qwen4 restart checkpoints and active KV on disk
 
 The December 26, 2026 trials tested two different costs suggested by

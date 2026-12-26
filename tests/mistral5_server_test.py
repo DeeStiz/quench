@@ -34,10 +34,14 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import mistral_common  # noqa: E402
 from mistral_common.protocol.instruct.request import ChatCompletionRequest  # noqa: E402
 from mistral_common.tokens.tokenizers.mistral import MistralTokenizer  # noqa: E402
 
 import server_queue_http_test as Q  # noqa: E402
+
+if mistral_common.__version__ != "2.0.0rc1":  # older ones render some requests differently
+    sys.exit(f"needs mistral-common 2.0.0rc1, found {mistral_common.__version__}")
 
 REPO = Path(__file__).resolve().parent.parent
 NAME = "nemochonk"
