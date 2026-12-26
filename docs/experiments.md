@@ -2,6 +2,24 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## December 25, 2026 · EXL3 on the shared decoder
+
+[Qwen3 0.6B](https://huggingface.co/turboderp/Qwen3-0.6B-exl3/tree/c24eb896c739f9dea5801dea865866d940d139e6)
+and [Llama 3.2 1B Instruct](https://huggingface.co/turboderp/Llama-3.2-1B-Instruct-exl3/tree/0d6cbb561e8a7b4786eeb56cd51a530389d77678)
+ran directly from their [EXL3 files](exl3.md) on the M5 Max. Both have F16
+embeddings, 4-bit 3inst projections and a 6-bit head despite the tied
+embedding setting. Asked for the capital of France by city name alone,
+both answered “Paris” through `quench run` at temperature zero with thinking
+off. So did the Qwen3 0.6B MLX 4-bit control.
+
+The [model check](../tests/exl3_model_test.py) fed Qwen3 the numbers 1 through
+19 in one 67-ID chunk and again one ID at a time. Both cold runs produced
+all 14 expected IDs for “20, 21, 22, 23”. The [kernel check](../tests/exl3_gpu_test.py)
+matched the scalar reference within BF16 tolerance on 5,760 outputs. It
+covered 3inst at 4 and 6 bits, MCG at 3 and mul1 at 2.5 and 8. Only 3inst
+was exercised on published models. No speed or cross-engine logit comparison
+was made.
+
 ## December 25, 2026: short projection replay
 
 The [selector and replay tool](benchmarks.md#replay-a-short-projection) preserve

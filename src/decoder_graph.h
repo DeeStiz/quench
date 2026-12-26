@@ -14,7 +14,7 @@
 #include <stdint.h>
 
 enum {
-  QD_DECODER_MAX_OPS = 4096,
+  QD_DECODER_MAX_OPS = 32 * QD_DECODER_MAX_LAYERS + 16, // three ops per EXL3 matrix
   QD_DECODER_VERIFY_ROWS = QD_STEP_ROWS, // most rows of a verify block
 };
 
@@ -24,10 +24,13 @@ typedef enum {
   QD_DECODER_VERIFY, // every row's
 } qd_decoder_output;
 
-// MLX affine, or BF16 when format.bits is 0.
+// MLX affine, BF16, F16, or EXL3. For EXL3 the handles refer to
+// trellis words and the input and output Hadamard diagonals, respectively.
 typedef struct {
   uint32_t weight, scales, biases;
   qd_affine format;
+  uint8_t exl3_bits2, exl3_book; // twice the bits per weight, and 3inst/MCG/mul1
+  bool half_weight;
 } qd_decoder_matrix;
 
 // The same matrix for the emitters of src/layer_ops.h.
@@ -52,6 +55,7 @@ typedef struct {
   bool paired_step; // measured fused KV + terminal inverse RMS combination
   uint32_t capacity;
   qd_decoder_matrix embed, head; // the same matrix when tied
+  uint32_t exl3_input, exl3_product; // FP32 scratch shared across all projections
   uint32_t norm;
   uint32_t frequencies; // qd_decoder_rope_frequencies(), FP32
   qd_decoder_layer layer[QD_DECODER_MAX_LAYERS];

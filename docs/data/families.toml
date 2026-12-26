@@ -51,12 +51,12 @@ readme = "LFM3-VL 2B in BF16 or MLX 4-bit; {input}; {drafting}; {kv}"
 [qwen3]
 guide = "docs/runtime.md#shared-decoder"
 build = "mk/decoder.mk"
-readme = "Dense Qwen3 (tested on 0.6B) in BF16, MLX 4, 5, 6 or 8-bit or [GGUF](docs/experiments.md#december-25-2026-packed-gguf-weights-as-8-bit-codes); {input}; {drafting}; {kv}"
+readme = "Dense Qwen3 (tested on 0.6B) in BF16, MLX 4, 5, 6 or 8-bit, [EXL3](docs/exl3.md) or [GGUF](docs/experiments.md#december-25-2026-packed-gguf-weights-as-8-bit-codes); {input}; {drafting}; {kv}"
 
 [llama]
 guide = "docs/runtime.md#shared-decoder"
 build = "mk/decoder.mk"
-readme = "Llama 3.1 and 3.2 text models (tested on 3.2 1B) in BF16 or MLX 4, 5, 6 or 8-bit; {input}; {drafting}; {kv}"
+readme = "Llama 3.1 and 3.2 text models (tested on 3.2 1B) in BF16, MLX 4, 5, 6 or 8-bit or [EXL3](docs/exl3.md); {input}; {drafting}; {kv}"
 
 [glm]
 guide = "docs/runtime.md#shared-decoder"

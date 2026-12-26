@@ -177,6 +177,8 @@ static int classify(context *x, const char *name) {
   if (!strncmp(name, "embed_audio.", 12) || !strncmp(name, "audio_encoder.", 14) ||
       !strncmp(name, "audio_tower.", 12))
     return QD_AUDIO;
+  if (!strcmp(name, "model.embed_tokens.trellis"))
+    return bad(x, "EXL3 embeddings must be F16 or BF16");
   // Qwen4 mlx-lm exports put per-head PLE tables under model.layers.
   if (!strncmp(name, "model.layers.", 13) && ngram_table(name))
     return QD_PLE;
@@ -210,7 +212,7 @@ static int tensor_span(context *x, const char *name, const json_t *tensor,
   uint64_t bytes;
   if (!strcmp(dtype, "U8") || !strcmp(dtype, "I8") || !strcmp(dtype, "F8_E4M3"))
     bytes = 1;
-  else if (!strcmp(dtype, "BF16") || !strcmp(dtype, "F16"))
+  else if (!strcmp(dtype, "BF16") || !strcmp(dtype, "F16") || !strcmp(dtype, "I16"))
     bytes = 2;
   else if (!strcmp(dtype, "U32") || !strcmp(dtype, "F32") || !strcmp(dtype, "I32"))
     bytes = 4;
@@ -310,6 +312,8 @@ static int add_tensor(context *x, qd_checkpoint *c, const char *name,
   const char *dtype = json_string_value(json_object_get(tensor, "dtype"));
   uint8_t type = !strcmp(dtype, "BF16") ? QD_TYPE_BF16
                  : !strcmp(dtype, "F16") ? QD_TYPE_F16
+                 : !strcmp(dtype, "I16") ? QD_TYPE_I16
+                 : !strcmp(dtype, "I32") ? QD_TYPE_I32
                  : !strcmp(dtype, "I64") ? QD_TYPE_I64
                  : !strcmp(dtype, "U32") ? QD_TYPE_U32
                  : !strcmp(dtype, "F32") ? QD_TYPE_F32
