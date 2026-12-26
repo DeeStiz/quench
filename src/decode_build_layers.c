@@ -1255,6 +1255,17 @@ static void moe_large(qd_model *m, const moe *e, uint32_t x, uint32_t out,
   uint32_t counts = qd_db_alloc(m, 256 * 4), base = qd_db_alloc(m, 256 * 4);
   const affine *down = &e->expert[2];
   int tune = rows >= 64;
+#ifdef QD_VERIFY16_TRIAL
+  // Reuse the large-prompt expert buckets, mapped inputs, fused Q4 GLU
+  // and half-tile matrix projections for one small verification chunk.
+  if (rows == 16 && verify16_tiles) {
+    if (!m->fast_decode || down->k != 512 || down->n != HIDDEN ||
+        (down->bits != 4 && down->bits != 8) || e->expert[0].packed)
+      return (void)qd_db_fail(m, "unsupported 16-row expert format");
+    tune = 1;
+    ++verify16_layers;
+  }
+#endif
   uint32_t tile = tune && down->k == 512 && down->n == HIDDEN &&
                           (down->bits == 4 || down->bits == 8)
                       ? 16
