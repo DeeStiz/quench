@@ -742,10 +742,7 @@ static int qwen4_stream(qd_adapter *a, const qd_engine_request *q,
     uint32_t copy_state[5] = {ts->copy_misses, ts->copy_pause,
                               ts->stats_copy[0], ts->stats_copy[1],
                               ts->stats_copy[2]};
-    // Plain streaming emits before advancing. An exact prefix hit can emit
-  // from saved host logits without writing the vocabulary buffer.
-  e->plain_scores = plain && source != QD_REUSE_EXACT && qd_model_has_exl3(e->model);
-  q4_preempt_ctx pctx = {q, pk, ts->prompt_count, plain};
+    q4_preempt_ctx pctx = {q, pk, ts->prompt_count, plain};
     qd_decoder_resume_state(d, ts->generated, ts->draft_last_rows, copy_state,
                             ts->stats_mtp);
     qd_decoder_preempt(d, (q->preempt_check && q->turn_out) ? q4_check_preempt : NULL,
@@ -1109,6 +1106,9 @@ select:
   uint32_t stats[5] = {0};
   if (sampling && !plain)
     qd_decoder_seen(d, first);
+  // Plain streaming emits before advancing. An exact prefix hit can emit
+  // from saved host logits without writing the vocabulary buffer.
+  e->plain_scores = plain && source != QD_REUSE_EXACT && qd_model_has_exl3(e->model);
   q4_preempt_ctx pctx = {q, pk, count, plain};
   qd_decoder_preempt(d, (!q->vision && q->preempt_check && q->turn_out)
                             ? q4_check_preempt

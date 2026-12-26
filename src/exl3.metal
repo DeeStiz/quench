@@ -148,6 +148,8 @@ kernel void exl3_ple(device const ushort *packed, device const half *bias, devic
 
 kernel void exl3_embed_tokens(device const uint *ids, device const ushort *packed,
                               device const half *signs, device bfloat *y, PARAM, GRID, TID) {
+  if (ids[g.y] == 0xffffffffu)
+    return;
   threadgroup float blocks[2][128];
   threadgroup float joined[256];
   uint H = p[0], bits = p[1], copies = p[2], col = g.x * 256 + t;
