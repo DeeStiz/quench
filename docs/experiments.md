@@ -2,6 +2,25 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## December 26, 2026: NemoChonk Nano GGUF companions
+
+[Quench b1fdada](https://github.com/DeeStiz/quench/commit/b1fdada6d1ad122480162171ffa2f9fdc15c41a2) and llama.cpp b13718 (`5595b906d`) used the same [IQ2_S target and MXFP4 draft head](nemochonk.md#gguf-companions) at revision `e91443894077fb5c48c426c242fe05e277bf9137`. Both ran on a 48 GiB M5 Max with macOS 27.3. The [eight trials](../benchmarks/nemochonk-mtp-2026-12-26.csv) include every input and output ID.
+
+| Prompt | Quench prompt | llama.cpp prompt | Quench decode | llama.cpp decode | Quench accepted | llama.cpp accepted |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Fish arithmetic, 83 IDs | 137 ms | 223 ms | 96.01 IDs/s | 69.18 IDs/s | 151/306 | 138/348 |
+| Inventory lookup, 540 IDs | 296 ms | 566 ms | 107.12 IDs/s | 85.87 IDs/s | 164/273 | 161/280 |
+
+One eligible pair per input. Quench ran first in round one, llama.cpp first in round two. Both first-round pairs were excluded because the Mac swapped pages out during the Quench run. All thermal readings were nominal. With the target resident, Quench allocated 33.74 and 33.82 GiB in Metal respectively. The process footprints in the CSV exclude reclaimable mapped weights. The two engines use different memory accounting.
+
+Use the [plain comparison commands and timing boundaries](#december-25-2026-nemochonk-nano-gguf-and-llamacpp) with `--mtp 3` on Quench. Add `--model-draft "$dir/companions/mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf" --spec-type draft-mtp --spec-draft-n-max 3 -ngld 99 --cache-type-k-draft bf16 --cache-type-v-draft bf16` on llama.cpp. Fresh processes, one greedy request apiece, no prompt reuse, BF16 KV, batch limit 1,024, 256 output IDs. Prompt time ends at the first ID and excludes setup. Decode rate uses the remaining 255 IDs over the engine's decode time.
+
+Each engine exactly repeated its own plain continuations in both rounds. The engines diverged at zero-based output indices 32 and 92. Only Quench finished the requested arithmetic JSON before the cutoff (48 initially, 42 remaining). Both were still reasoning about the inventory. The measurements compare the cost of these continuations. They cannot establish relative answer quality or isolate the effect of drafting across sessions.
+
+**Streaming and SSD.** An initial sampled comparison reused a split prompt on the plain path and rebuilt it in two chunks on the MTP path. The IDs agreed but the final logits differed. [The regression test](../tests/nemochonk_gguf_stream_test.py) reproduced both sets of scores by varying only the prompt splits. With the same splits, all output IDs and final BF16 logits matched for greedy and seeded sampled generation, including after a pause and a separate intervening request. It ran plain and MTP depths 1 and 2 with resident experts, then plain and depth 3 with an 8 GiB pool. The 8 GiB plain path allocated 10.40 GiB in Metal and the 8 GiB depth-3 path allocated 13.89 GiB at 2,048 positions with 64-row chunks.
+
+**Image smoke test.** On the [Quench icon](assets/quench-icon-1024.png), both projectors returned “Orange, blue” for the colors at upper left and lower right. BF16 ran with resident experts and copied drafts. Q8_0 ran with MTP depth 3 and a 20 GiB pool, reading 7,426 experts during prefill and 721 during generation. Both processed 573 prompt IDs and emitted 34 IDs. This checks a single image through the HTTP API. Pixel-level parity with an independent encoder remains unmeasured.
+
 ## Qwen expert comparisons
 
 [All 66 trials](../benchmarks/qwen-experts-2026-12-25.csv) on December 25,
