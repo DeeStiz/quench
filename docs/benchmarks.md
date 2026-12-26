@@ -190,6 +190,7 @@ Start with [reproduction and exclusions](archive/engine-audit.md#reproducing-the
 
 | Data | Compare within | Common mistake |
 | --- | --- | --- |
+| [Qwen4 single rows](../benchmarks/qwen4-rows-2026-12-26.csv) | Match case and pair, including all IDs. | Check [single-row counts](experiments.md#trained-qwen4-single-row-routing) before crediting the policy for throughput. |
 | [Trained Qwen4 router](../benchmarks/qwen4-trained-2026-12-26.csv) | Match case and pair. Read `learned` as calibrated. | Check [actual MTP use](experiments.md#trained-qwen4-dflash2-and-mtp-router) before attributing speed to the trained score. |
 | [Qwen4 router](../benchmarks/qwen4-router-2026-12-26.csv) | Match policy, case and pair. Check every ID and compare only eligible pairs. | The [online router](experiments.md#online-qwen4-dflash2-and-mtp-routing) can keep DFlash2 throughout a request. Read the MTP counts. |
 | [Qwen4 blocks](../benchmarks/qwen4-blocks-2026-12-26.csv) | Compare paired stock and replay times on matching IDs. Check the [schedule and timing limits](experiments.md#qwen4-draft-selection-with-hindsight). | Forced probes measure candidate costs. Their decode times do not measure generation speed. |
