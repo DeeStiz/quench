@@ -1,3 +1,8 @@
+.PHONY: block-path-test
+portable-test: block-path-test
+block-path-test:
+	$(PYTHON) tests/block_path_test.py
+
 .PHONY: forward-trace-test
 forward-trace-test:
 	$(PYTHON) tests/check_forward_test.py
@@ -13,3 +18,8 @@ qwen4-wide-verify-test: build/qwen4_trace.dylib build/stages.metallib
 build/qwen4_trace.dylib: $(OBJ)/tests/trace_graph.o $(OBJ)/tests/trace_qwen4.o \
                          $$(filter-out $$(OBJ)/src/decode_build_layers.o $$(OBJ)/src/engine.o,$$(ENGINE_OBJECTS))
 	$(CC) $(LDFLAGS) -dynamiclib -fobjc-arc $^ $(APPLE_LIBS) $(JSON_LIBS) -o $@
+
+# Per-offset greedy probes. No hooks in the installed generator or server.
+build/block-probe: $(OBJ)/tests/block_probe.o $(OBJ)/src/generate_main.o \
+                   $$(filter-out $$(OBJ)/src/decode_loop_speculate.o,$$(ENGINE_OBJECTS))
+	$(CC) $(LDFLAGS) -fobjc-arc $^ $(APPLE_LIBS) $(JSON_LIBS) -o $@
