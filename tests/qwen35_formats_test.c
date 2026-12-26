@@ -1,4 +1,4 @@
-// Qwen3.5 in the MLX affine formats and from GGUF: the config reader and manifest
+// Qwen3.5 in the MLX affine, EXL3 and GGUF formats: the config reader and manifest
 // check on small synthetic files, and the kernel each matrix op takes.
 // CPU only, no weights.
 //
@@ -32,6 +32,7 @@ typedef struct {
   uint32_t count;
   const char *table; // dtype of the scales and biases
   int mtp;           // add the tensors of a draft head
+  int exl3, extra;
 } file;
 
 static matrix *find(file *f, const char *module) {
@@ -85,7 +86,7 @@ static uint64_t end;
 
 static void add_header(const char *name, const char *dtype, uint32_t dims, uint32_t a, uint32_t b,
                    uint32_t c) {
-  uint64_t size = !strcmp(dtype, "U32") || !strcmp(dtype, "F32") ? 4 : 2;
+  uint64_t size = strstr(dtype, "32") ? 4 : 2;
   size *= (uint64_t)a * (dims > 1 ? b : 1) * (dims > 2 ? c : 1);
   used += (size_t)snprintf(header + used, sizeof header - used,
                            "%s\"%s\":{\"dtype\":\"%s\",\"shape\":[%u", used > 1 ? "," : "", name,
@@ -118,16 +119,34 @@ static void write_file(const file *f, const char *quantization) {
           "\"linear_num_key_heads\":%d,\"linear_key_head_dim\":%d,\"linear_num_value_heads\":%d,"
           "\"linear_value_head_dim\":%d,\"num_key_value_heads\":%d,\"num_attention_heads\":%d,"
           "\"head_dim\":%d,\"vocab_size\":%d,\"hidden_size\":%d,\"intermediate_size\":%d,"
-          "\"eos_token_id\":2,\"rms_norm_eps\":1e-6,\"tie_word_embeddings\":false,"
+          "\"eos_token_id\":2,\"rms_norm_eps\":1e-6,\"tie_word_embeddings\":%s,"
           "\"rope_parameters\":{\"rope_theta\":10000000,\"partial_rotary_factor\":0.25}}}",
-          quantization ? "\"quantization\":" : "", quantization ? quantization : "",
-          quantization ? "," : "", LAYERS, KH, DK, KH, DK, KV, HEADS, D, V, H, I);
+          f->exl3 ? "\"quantization_config\":{\"quant_method\":\"exl3\"},"
+                  : quantization ? "\"quantization\":" : "",
+          quantization ? quantization : "", quantization ? "," : "",
+          LAYERS, KH, DK, KH, DK, KV, HEADS, D, V, H, I, f->exl3 ? "true" : "false");
   assert(!fclose(out));
 
   used = 1, end = 0, header[0] = '{';
   for (uint32_t i = 0; i < f->count; i++) {
     const matrix *m = &f->m[i];
     snprintf(name, sizeof name, "%s.weight", m->module);
+    if (f->exl3) {
+      // The 0.8B export keeps the table and small A/B projections in F16.
+      if (!i || m->n < 128) {
+        add_header(name, "F16", 2, m->n, m->k, 0);
+        continue;
+      }
+      snprintf(name, sizeof name, "%s.trellis", m->module);
+      add_header(name, "I16", 3, m->k / 16, m->n / 16, m->bits * 16);
+      snprintf(name, sizeof name, "%s.suh", m->module);
+      add_header(name, "F16", 1, m->k, 0, 0);
+      snprintf(name, sizeof name, "%s.svh", m->module);
+      add_header(name, "F16", 1, m->n, 0, 0);
+      snprintf(name, sizeof name, "%s.mcg", m->module);
+      add_header(name, "I32", 1, 1, 0, 0);
+      continue;
+    }
     if (!m->bits) {
       add_header(name, "BF16", 2, m->n, m->k, 0);
       continue;
@@ -149,10 +168,13 @@ static void write_file(const file *f, const char *quantization) {
     }
     layer_vector(i, "linear_attn.A_log", KH);
     layer_vector(i, "linear_attn.dt_bias", KH);
-    layer_vector(i, "linear_attn.norm.weight", DK);
+    snprintf(name, sizeof name, "language_model.model.layers.%u.linear_attn.norm.weight", i);
+    add_header(name, f->exl3 ? "F32" : "BF16", 1, DK, 0, 0);
     snprintf(name, sizeof name, "language_model.model.layers.%u.linear_attn.conv1d.weight", i);
-    add_header(name, "BF16", 3, 3 * KH * DK, 4, 1);
+    add_header(name, "BF16", 3, 3 * KH * DK, f->exl3 ? 1 : 4, f->exl3 ? 4 : 1);
   }
+  if (f->extra)
+    add_header("language_model.lm_head.unknown", "F16", 1, V, 0, 0);
   if (f->mtp) {
     add_header("language_model.mtp.layers.0.mlp.gate_proj.weight", "U32", 2, I, H * 3 / 32, 0);
     add_header("language_model.mtp.layers.0.mlp.gate_proj.scales", "F16", 2, I, 2, 0);
@@ -214,6 +236,28 @@ static void refuses(const file *f, const char *quantization, const char *first,
 
 #define L0 "language_model.model.layers.0."
 #define SETTING(BITS, GROUP) "{\"group_size\":" #GROUP ",\"bits\":" #BITS ",\"mode\":\"affine\"}"
+
+static void test_exl3(void) {
+  file f = uniform(4, 0);
+  f.exl3 = f.mtp = 1;
+  find(&f, "language_model.lm_head")->bits = 6;
+  q35_config c;
+  q35_manifest m;
+  write_file(&f, NULL);
+  assert(!load(&c, &m));
+  assert(c.exl3 && !c.quant_group && c.tied && m.offset_norms && m.checkpoint);
+  assert(!strcmp(m.head, "language_model.lm_head.weight"));
+  assert(q35_manifest_find(&m, "language_model.lm_head.trellis")->shape[2] == 96);
+  assert(q35_manifest_find(&m, L0 "linear_attn.in_proj_qkv.trellis")->role);
+  assert(q35_manifest_find(&m, L0 "linear_attn.in_proj_a.weight")->role);
+  assert(m.skipped == 2 && m.bound + m.skipped == m.count);
+  q35_manifest_free(&m);
+  f.extra = 1;
+  refuses(&f, NULL, "language_model.lm_head", "unexpected EXL3 tensor");
+  f.extra = 0;
+  find(&f, L0 "mlp.gate_proj")->n *= 2;
+  refuses(&f, NULL, L0 "mlp.gate_proj", "EXL3");
+}
 
 static void test_files(void) {
   file f = uniform(0, 0);
@@ -494,6 +538,7 @@ int main(int argc, char **argv) {
   snprintf(dir, sizeof dir, "/tmp/qwen35_formats_XXXXXX");
   assert(mkdtemp(dir));
   test_files();
+  test_exl3();
   test_refusals();
   test_gguf();
   test_kernels();

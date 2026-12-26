@@ -1,6 +1,7 @@
 // Qwen3.5 forward graph (src/qwen35_forward.h).
 #include "qwen35_forward.h"
 #include "checkpoint.h"
+#include "exl3.h"
 
 #include <math.h>
 #include <stdarg.h>
@@ -51,7 +52,9 @@ static uint32_t key_heads(const q35_config *c) {
 static void project(const q35_forward *f, qd_graph *g, uint32_t x,
                     qd_matrix w, uint32_t y, uint32_t K, uint32_t N,
                     uint32_t rows) {
-  if (!f->matrix_prefill || qd_matrix_staged(g, x, w, y, K, N, rows, N, 0))
+  if (f->c.exl3)
+    qd_exl3_project(g, w, x, y, K, N, rows, f->exl3_input, f->exl3_product);
+  else if (!f->matrix_prefill || qd_matrix_staged(g, x, w, y, K, N, rows, N, 0))
     qd_matrix_project(g, x, w, y, K, N, rows, 0, N, 0);
 }
 
@@ -334,7 +337,7 @@ static int step_build(q35_forward *f, qd_graph *g, uint32_t start,
 int q35_forward_steps(const q35_forward *f) {
   const q35_config *c = &f->c;
   uint32_t G = c->n_kv ? c->n_heads / c->n_kv : 0;
-  return !(f->loop.present && !f->loop.loopres) && c->head_dim == 256 &&
+  return !c->exl3 && !(f->loop.present && !f->loop.loopres) && c->head_dim == 256 &&
          c->rot_dims == 64 && c->k_dim == 128 && c->v_dim == 128 &&
          c->conv_kernel <= 8 && c->hidden % 64 == 0 && c->inter % 16 == 0 &&
          (G == 2 || G == 4 || G == 6);
@@ -368,6 +371,20 @@ int q35_forward_build(q35_forward *f, uint32_t start, uint32_t rows, int logits,
   uint32_t xa = scratch_alloc(f, (uint64_t)rows * H * 2);
   uint32_t xb = scratch_alloc(f, (uint64_t)rows * H * 2);
   uint32_t hn = scratch_alloc(f, (uint64_t)rows * H * 2);
+  if (c->exl3) {
+    // Include the combined GDN QKV and gated query widths. The head
+    // projects only the last row except when verifying draft tokens.
+    uint64_t width = H > I ? H : I;
+    uint64_t q = 2ull * c->n_heads * c->head_dim, cd = q35_conv_dim(c);
+    if (q > width)
+      width = q;
+    if (cd > width)
+      width = cd;
+    uint64_t work = rows * ((width + 127u) / 128u * 128u);
+    uint64_t head = (verify ? rows : 1u) * (((uint64_t)c->vocab + 127u) / 128u * 128u);
+    f->exl3_input = scratch_alloc(f, work * sizeof(float));
+    f->exl3_product = scratch_alloc(f, (work > head ? work : head) * sizeof(float));
+  }
   uint32_t write = 0;
   qd_route_work route = {0};
   if (f->loop.loopres) {
@@ -382,7 +399,10 @@ int q35_forward_build(q35_forward *f, uint32_t start, uint32_t rows, int logits,
   qd_scratch_save(&f->scratch);
   if (f->vision && f->overlay(f, xa, start, rows))
     return -1;
-  qd_matrix_embed(&g, f->io_ids, f->embed, xa, H, rows);
+  if (c->exl3)
+    qd_exl3_embed(&g, f->embed, f->io_ids, xa, H, rows);
+  else
+    qd_matrix_embed(&g, f->io_ids, f->embed, xa, H, rows);
   uint32_t x = xa;
   int normed = 0;
   for (uint32_t v = 0; v < f->visit_count && !g.failed && !f->error[0]; ++v) {
@@ -421,7 +441,7 @@ int q35_forward_build(q35_forward *f, uint32_t start, uint32_t rows, int logits,
     uint32_t upb = scratch_alloc(f, (uint64_t)rows * I * 2);
     uint32_t act = scratch_alloc(f, (uint64_t)rows * I * 2);
     uint32_t down = scratch_alloc(f, (uint64_t)rows * H * 2);
-    if (!f->matrix_prefill ||
+    if (c->exl3 || !f->matrix_prefill ||
         qd_glu_staged(&g, hn2, L->gate, L->up, act, H, I, rows)) {
       project(f, &g, hn2, L->gate, gate, H, I, rows);
       project(f, &g, hn2, L->up, upb, H, I, rows);
@@ -448,7 +468,10 @@ int q35_forward_build(q35_forward *f, uint32_t start, uint32_t rows, int logits,
     uint32_t normed = scratch_alloc(f, (uint64_t)rows * H * 2);
     qd_op_rmsnorm(&g, x, f->norm_f, normed, H, eps, nf, rows, 1, H, 0, H, 0);
     uint32_t V = c->vocab;
-    qd_matrix_linear(&g, normed, f->head, f->logits, H, V, rows);
+    if (c->exl3)
+      project(f, &g, normed, f->head, f->logits, H, V, rows);
+    else
+      qd_matrix_linear(&g, normed, f->head, f->logits, H, V, rows);
     verify_argmax(f, &g, rows);
   } else if (logits && !g.failed && !f->error[0]) {
     qd_scratch_restore(&f->scratch);
@@ -458,7 +481,11 @@ int q35_forward_build(q35_forward *f, uint32_t start, uint32_t rows, int logits,
     qd_op_rmsnorm(&g, last, f->norm_f, normed_last, H, eps, nf, 1, 1, H, 0, H,
                   0);
     uint32_t V = c->vocab;
-    if (f->allow_count)
+    // A trellis head computes whole tiles. The bitmap filters the full
+    // result for both restricted greedy decoding and sampling.
+    if (c->exl3)
+      project(f, &g, normed_last, f->head, f->logits, H, V, 1);
+    else if (f->allow_count)
       head_ranges(f, &g, normed_last);
     else
       qd_matrix_linear(&g, normed_last, f->head, f->logits, H, V, 1);

@@ -61,6 +61,7 @@ typedef struct {
   uint32_t ids, proj, top_ids, top_logits;
   // The target's.
   qd_matrix embed, head;
+  int exl3; // shared token table and output head of a Qwen3.5 EXL3 target
   uint32_t dummy;
 } block_draft;
 

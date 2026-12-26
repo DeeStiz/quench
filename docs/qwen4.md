@@ -4,6 +4,8 @@ The first target is the installed seven-shard **`TokenAI-zer/Qwen4-35B-A3B-ablit
 
 The [native engine](native-engine.md) runs oQ4 text with BF16 activations, up to 2,048 prefill rows per chunk and 131,200 positions. [Accuracy comparisons](fixed-token-generation.md#accuracy-against-omlxs-own-noise) use pinned oMLX and specific configurations. The [December 11 tool test](archive/dflash-performance.md) used DFlash2 and NVFP4. The [December 14 matched server build](archive/engine-audit.md#final-build) uses DFlash2 and BF16 KV after the [12,000-ID precision comparison](archive/engine-audit.md#precision-choice). oQ6 fit and throughput are unmeasured.
 
+For [EXL3 checkpoints](exl3.md), keep the n-gram file alongside the indexed shards and MTP weights.
+
 For Jundot’s mixed-precision trellis exports, see the [oQh v2 layout, validation and comparison](trellis.md). The shard counts, sizes and precision assumptions below describe the TokenAI-zer checkpoints.
 
 ## mlx-lm text exports

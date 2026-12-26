@@ -44,6 +44,7 @@ typedef struct {
 typedef struct {
   uint32_t w, s, b;
   uint32_t k, n, bits, group;
+  uint32_t exl3_bits2, book, offsets, plain; // packed rate or expert offsets, or plain dtype
   uint32_t code, isign, osign, skip; // trellis words per tile, signs and output offset
   // Of experts in ggml's packed blocks; NULL for MLX's codes. s and b are then w,
   // and bits and group those of the Q4 kernels that these stand in for.
@@ -130,6 +131,8 @@ struct qd_model {
   hyper mixer;
   ple ple;
   uint32_t embed[3], head[3];
+  int exl3;
+  affine exl3_head;
   uint32_t dummy, ids, embedded, positions, boundary, output, gate, mixed;
   uint32_t residual[2], scores, winners, token;
   // Checkpoint draft head (optional): one attention layer, its own cache.
@@ -255,6 +258,7 @@ int qd_db_has_binding(qd_model *m, const char *name);
 
 // decode_build_layers.c
 void qd_db_scope(qd_model *m);
+void qd_db_embed(qd_model *m, uint32_t ids, uint32_t out, uint32_t rows, uint32_t copies);
 uint32_t qd_db_alloc(qd_model *m, uint64_t size);
 void qd_db_emit(qd_model *m, const char *kernel, const uint32_t *buffers,
                 uint32_t count, const uint32_t *params, uint32_t param_count,

@@ -267,10 +267,10 @@ See [supported models](docs/runtime.md#running-a-model) for the canonical compat
 
 | Family | Highlights | Guide |
 | --- | --- | --- |
-| **Qwen4** | oQ4, [Swift oQ4e](docs/swift-qwen4.md), [oQ3h/oQ4h trellis](docs/trellis.md), [4-bit text exports](docs/qwen4.md#mlx-lm-text-exports) and [GGUF](docs/experiments.md#december-25-2026-the-published-qwen4-q3_k-file); text and images; MTP, DFlash2 or copied drafts; BF16 or NVFP4 KV | [qwen4.md](docs/qwen4.md) |
+| **Qwen4** | oQ4, [Swift oQ4e](docs/swift-qwen4.md), [oQ3h/oQ4h trellis](docs/trellis.md), [EXL3](docs/exl3.md), [4-bit text exports](docs/qwen4.md#mlx-lm-text-exports) and [GGUF](docs/experiments.md#december-25-2026-the-published-qwen4-q3_k-file); text and images; MTP, DFlash2 or copied drafts; BF16 or NVFP4 KV | [qwen4.md](docs/qwen4.md) |
 | **Inkling-2** | Inkling-2 Mini; text; DSpark or copied drafts; BF16 or NVFP4 KV | [runtime.md](docs/runtime.md#running-a-model) |
 | **Nemotron-H** | Lightning and Cascade-3 30B-A3B; text; copied drafts; BF16 or NVFP4 KV | [runtime.md](docs/runtime.md#running-a-model) |
-| **Qwen3.5** | Plain 0.8B and 4B, Qwen3.8 27B, [4 to 8-bit and GGUF](docs/server-api.md#qwen35-weight-formats), [Sandflow Dust 9B](docs/server-api.md#sandflow-dust-9b) and [Sabi-Noema 1.5 LoopRes](docs/sabi.md); text and images; DFlash2 or copied drafts; BF16 or NVFP4 KV | [server-api.md](docs/server-api.md#qwen35-text-chat) |
+| **Qwen3.5** | Plain 0.8B and 4B, Qwen3.8 27B, [EXL3 text](docs/exl3.md), [4 to 8-bit and GGUF](docs/server-api.md#qwen35-weight-formats), [Sandflow Dust 9B](docs/server-api.md#sandflow-dust-9b) and [Sabi-Noema 1.5 LoopRes](docs/sabi.md); text and images; DFlash2 or copied drafts; BF16 or NVFP4 KV | [server-api.md](docs/server-api.md#qwen35-text-chat) |
 | **Gemma 4** | 12B Unified, 26B-A4B MoE and 31B Dense (31B kernels tested only), [E2B and E4B](docs/google-models.md#e2b-and-e4b) (text only), [4 to 8-bit](docs/google-models.md#weight-formats); text, images, audio and video (audio and video on 12B only); copied drafts; BF16 KV | [google-models.md](docs/google-models.md) |
 | **Mistral 5 NemoChonk** | Converted KS-33mg or oQ4e MLX checkpoints; text; copied drafts; BF16 KV | [nemochonk.md](docs/nemochonk.md) |
 | **Muse Glimmer 1.5** | Native `fractional_q4` INT4 or [MLX 4 to 8-bit](docs/muse-glimmer.md#mlx-affine-checkpoints), [GGUF](docs/muse-glimmer.md#gguf-files), `o200k_base` tokenizer, ATEM tools, optional [DFlash-2](docs/muse-glimmer.md#native-dflash-2) and restart checkpoints | [muse-glimmer.md](docs/muse-glimmer.md) |

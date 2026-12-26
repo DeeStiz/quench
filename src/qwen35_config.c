@@ -2,6 +2,7 @@
 // check. CPU only: no Metal, no tensor payloads (see qwen35.h).
 #include "affine_format.h"
 #include "checkpoint.h"
+#include "exl3.h"
 #include "gguf_model.h"
 #include "qwen35.h"
 
@@ -47,6 +48,20 @@ static const json_t *quantization_of(const json_t *root) {
   if (!q)
     q = json_object_get(root, "quantization_config");
   return json_is_null(q) ? NULL : q;
+}
+
+int q35_exl3_keep(const char *name) {
+  return !strstr(name, ".mtp.");
+}
+
+// The recurrence reads A_log in F32. Other vectors and the convolution
+// use BF16. The two per-channel EXL3 factors stay F16.
+int q35_exl3_convert(const char *name, uint32_t rank, uint32_t dtype) {
+  if (dtype != QD_TYPE_F16 && dtype != QD_TYPE_F32)
+    return 0;
+  const char *field = strrchr(name, '.');
+  return field && ((rank == 1 && !strcmp(field, ".dt_bias")) ||
+                   ((rank == 1 || rank == 3) && !strcmp(field, ".weight")));
 }
 
 // One setting for the whole file, or per-module settings.
@@ -100,7 +115,8 @@ int q35_config_load(const char *directory, q35_config *c, char *error,
     st = fail(error, error_size, "%s: model_type is not qwen3_5", path);
 
   const json_t *quant = quantization_of(root);
-  if (!st && quant) {
+  c->exl3 = qd_exl3_config(root);
+  if (!st && quant && !c->exl3) {
     // All packed matrices of a file have the same group size. With per-module
     // settings that is 64, and q35_manifest_check reads each matrix's own.
     qd_affine f = {.group = 64};
@@ -538,14 +554,15 @@ static int read_file(q35_manifest *m, const char *directory, const char *name,
   return q35_read_header(path, add_tensor, &x, error, size);
 }
 
-// The tensors of a GGUF model under their safetensors names.
-static int read_gguf(q35_manifest *m, const char *directory, char *error, size_t size) {
+// The shared checkpoint index retains the first two dimensions. The byte
+// count recovers the third for the convolution and EXL3 code tiles.
+static int read_checkpoint(q35_manifest *m, const char *directory, char *error, size_t size) {
   if (!(m->checkpoint = qd_checkpoint_open(directory, error, size)) ||
       qd_checkpoint_runnable(m->checkpoint, error, size))
     return -1;
   m->file_count = qd_checkpoint_shards(m->checkpoint);
   if (m->file_count > Q35_MAX_FILES)
-    return fail(error, size, "too many GGUF files");
+    return fail(error, size, "too many checkpoint files");
   for (uint32_t i = 0; i < m->file_count; ++i)
     snprintf(m->files[i], sizeof m->files[0], "%s", qd_checkpoint_shard(m->checkpoint, i));
   for (uint32_t i = 0; i < qd_checkpoint_count(m->checkpoint); ++i) {
@@ -554,11 +571,19 @@ static int read_gguf(q35_manifest *m, const char *directory, char *error, size_t
     const char *dtype = packed                       ? qg_type_name(t->dtype - (uint32_t)QD_TYPE_GGML)
                         : t->dtype == QD_TYPE_BF16 ? "BF16"
                         : t->dtype == QD_TYPE_U32  ? "U32"
-                                                   : "F16";
-    const uint64_t shape[3] = {t->rows, t->columns, 1}; // a convolution's last axis
+                        : t->dtype == QD_TYPE_F16  ? "F16"
+                        : t->dtype == QD_TYPE_F32  ? "F32"
+                        : t->dtype == QD_TYPE_I16  ? "I16"
+                        : t->dtype == QD_TYPE_I32  ? "I32"
+                                                   : "other";
+    uint64_t shape[Q35_MAX_DIMS] = {t->rows, t->columns};
+    if (t->rank == 3 && t->rows && t->columns)
+      shape[2] = t->bytes / t->rows / t->columns / (t->dtype == QD_TYPE_F32 ? 4u : 2u);
     collect x = {m, t->shard, error, size};
-    if (t->rank > 3 || add_tensor(&x, t->name, dtype, t->rank, shape, t->offset, t->bytes))
-      return t->rank > 3 ? fail(error, size, "%s: unexpected shape", t->name) : -1;
+    if (t->rank > Q35_MAX_DIMS)
+      return fail(error, size, "%s: unexpected shape", t->name);
+    if (add_tensor(&x, t->name, dtype, t->rank, shape, t->offset, t->bytes))
+      return -1;
     m->tensors[m->count - 1].bits = packed ? t->dtype : 0;
   }
   return 0;
@@ -590,7 +615,33 @@ typedef struct {
   const json_t *quantization; // NULL in an unquantized file
   char *error;
   size_t size;
+  int exl3, trellis;
 } checker;
+
+// EXL3 replaces a logical .weight with several tensors. Claim exactly
+// those validated by the shared reader so unknown siblings still fail.
+static int exl3_matrix(checker *k, char *name, uint32_t n, uint32_t K) {
+  size_t base = strlen(name) - strlen(".weight");
+  name[base] = 0;
+  uint32_t expected = 0, used = 0;
+  if (qd_exl3_check_matrix(k->m->checkpoint, name, K, n, strstr(name, "embed_tokens") != NULL,
+                           &expected, k->error, k->size))
+    return -1;
+  for (uint32_t i = 0; i < k->m->count; ++i) {
+    q35_tensor *t = &k->m->tensors[i];
+    if (strncmp(t->name, name, base) || t->name[base] != '.')
+      continue;
+    if (t->role++)
+      return fail(k->error, k->size, "%s bound twice", t->name);
+    k->trellis |= !strcmp(t->name + base, ".trellis");
+    ++used;
+    ++k->m->bound;
+    k->m->bound_bytes += t->bytes;
+  }
+  if (used != expected)
+    return fail(k->error, k->size, "%s: unexpected EXL3 tensor", name);
+  return 0;
+}
 
 // Bind the logical BF16 shape, including packed affine matrices.
 static int expect(checker *k, uint32_t dims, uint32_t d0, uint32_t d1,
@@ -600,12 +651,17 @@ static int expect(checker *k, uint32_t dims, uint32_t d0, uint32_t d1,
   va_start(ap, fmt);
   vsnprintf(name, sizeof name, fmt, ap);
   va_end(ap);
+  if (k->exl3 && dims == 2)
+    return exl3_matrix(k, name, d0, d1);
   q35_tensor *t = find(k->m, name);
   if (!t)
     return fail(k->error, k->size, "missing tensor %s", name);
   uint32_t want[3] = {d0, d1, d2};
   int ok = t->dims == dims && !strcmp(t->dtype, "BF16");
   size_t len = strlen(name);
+  if (k->exl3 && t->dims == dims && q35_exl3_convert(name, dims,
+        qd_checkpoint_tensor(k->m->checkpoint, (uint32_t)(t - k->m->tensors))->dtype))
+    ok = 1;
   // MLX exports the per-head decay vector in either BF16 or F32.
   if (dims == 1 && t->dims == 1 && len >= 6 &&
       !strcmp(name + len - 6, ".A_log") && !strcmp(t->dtype, "F32"))
@@ -672,7 +728,11 @@ int q35_manifest_check(const char *directory, const q35_config *c,
   struct stat info;
   snprintf(path, sizeof path, "%s/model.safetensors.index.json", directory);
   int st = 0;
-  if (!stat(path, &info)) {
+  if (c->exl3) {
+    if (l && l->present)
+      return fail(error, error_size, "Qwen3.5 EXL3 does not support loop sidecars");
+    st = read_checkpoint(m, directory, error, error_size);
+  } else if (!stat(path, &info)) {
     json_error_t je;
     json_t *index = json_load_file(path, 0, &je);
     json_t *map = json_object_get(index, "weight_map");
@@ -704,7 +764,7 @@ int q35_manifest_check(const char *directory, const q35_config *c,
     snprintf(path, sizeof path, "%s/model.safetensors", directory);
     char file[NAME_MAX + 1], why[256];
     st = stat(path, &info) && qd_gguf_find(directory, file, why, sizeof why)
-             ? read_gguf(m, directory, error, error_size)
+             ? read_checkpoint(m, directory, error, error_size)
              : read_file(m, directory, "model.safetensors", error, error_size);
   }
   uint32_t model_tensors = m->count;
@@ -742,7 +802,7 @@ int q35_manifest_check(const char *directory, const q35_config *c,
   // q35_config_load has checked the file; this is for its per-module widths.
   snprintf(path, sizeof path, "%s/config.json", directory);
   json_t *root = qd_load_model_json(path, 0, NULL);
-  checker k = {m, quantization_of(root), error, error_size};
+  checker k = {m, quantization_of(root), error, error_size, c->exl3, 0};
   uint32_t H = c->hidden, V = c->vocab, I = c->inter, cd = q35_conv_dim(c);
   uint32_t vd = q35_value_dim(c), q = c->n_heads * c->head_dim;
   uint32_t kv = c->n_kv * c->head_dim;
@@ -752,12 +812,17 @@ int q35_manifest_check(const char *directory, const q35_config *c,
   static const char *const heads[] = {"lm_head.weight",
                                       "language_model.lm_head.weight"};
   const char *head = NULL;
+  static const char *const trellises[] = {"lm_head.trellis", "language_model.lm_head.trellis"};
   for (size_t i = 0; i < 2 && !head; ++i)
-    if (find(m, heads[i]))
+    if (find(m, heads[i]) || (c->exl3 && find(m, trellises[i])))
       head = heads[i];
-  if (!st && !c->tied)
+  // EXL3 can export a separate quantized head despite tie_word_embeddings.
+  if (!st && (!c->tied || (c->exl3 && head))) {
     st = head ? expect(&k, 2, V, H, 0, "%s", head)
               : fail(error, error_size, "missing lm_head.weight");
+    if (!st)
+      snprintf(m->head, sizeof m->head, "%s", head);
+  }
   int offset = -1;
   for (uint32_t i = 0; !st && i < c->layers; ++i) {
     st = expect(&k, 1, H, 0, 0, "%slayers.%u.input_layernorm.weight", P, i) ||
@@ -854,6 +919,8 @@ int q35_manifest_check(const char *directory, const q35_config *c,
   }
   json_decref(root);
   // Every other tensor must be one we know to skip.
+  if (!st && c->exl3 && !k.trellis)
+    st = fail(error, error_size, "Qwen3.5 EXL3 checkpoint contains no trellis matrices");
   for (uint32_t i = 0; !st && i < m->count; ++i) {
     const q35_tensor *t = &m->tensors[i];
     if (t->role)

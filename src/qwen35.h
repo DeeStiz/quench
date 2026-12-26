@@ -1,6 +1,6 @@
 // Qwen3.5 hybrid language model (Qwen3_5ForConditionalGeneration /
 // Qwen3_5ForCausalLM, model_type qwen3_5 / qwen3_5_text): GatedDeltaNet and
-// gated GQA attention blocks, dense SiLU-GLU MLP, BF16 or affine weights, with the
+// gated GQA attention blocks, dense SiLU-GLU MLP, BF16, affine or EXL3 weights, with the
 // optional ACE-Music loop sidecar (loop/config.json, loop/weights.safetensors,
 // loop/initial_state.safetensors).
 //
@@ -16,6 +16,10 @@
 
 struct qd_checkpoint;
 
+// EXL3 weight selection and conversions shared with the memory planner.
+int q35_exl3_keep(const char *name);
+int q35_exl3_convert(const char *name, uint32_t rank, uint32_t dtype);
+
 enum {
   Q35_MAX_LAYERS = 128,
   QD_MAX_VISITS = 512,
@@ -25,7 +29,8 @@ enum {
 };
 
 typedef struct {
-  uint32_t quant_group; // of every packed matrix, zero for BF16
+  uint32_t quant_group; // group of MLX affine matrices
+  int exl3; // EXL3 projections, with plain F16 or BF16 matrices
   uint32_t hidden, layers, vocab, inter;
   // Gated GQA attention ('A' layers): q_proj holds query and gate per head.
   uint32_t n_heads, n_kv, head_dim, rot_dims;
@@ -120,10 +125,11 @@ typedef struct {
   uint32_t skipped;      // vision tower / MTP tensors present, not bound
   uint64_t bound_bytes;
   char prefix[64];  // model tensor prefix, e.g. "model.language_model."
+  char head[64]; // logical head name when separate, empty for tied embeddings
   int offset_norms; // HF layout (conv1d [C, 1, K]): the input, post-attention,
                     // final, q and k norms scale by bf16(1 + w), as mlx_lm's
                     // sanitize makes them
-  struct qd_checkpoint *checkpoint; // of a GGUF model, whose tensors need its binder
+  struct qd_checkpoint *checkpoint; // GGUF and EXL3 use the shared binder
 } q35_manifest;
 
 // Read every safetensors header (model.safetensors.index.json and its shards,

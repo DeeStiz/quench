@@ -34,6 +34,10 @@ void qd_model_free(qd_model *m);
 // Bytes of the n-gram table's rows (ple_layout.h), 80 unless set. Set it
 // before anything is built.
 int qd_model_set_ple_row(qd_model *m, uint64_t bytes);
+// A plain EXL3 weight read by an existing BF16 kernel. The planner accounts
+// for the same converted buffers as the binder.
+int qd_q4_exl3_bf16(const char *name, uint8_t dtype);
+int qd_q4_valid_offsets(const char *name, const struct qd_stored *stored);
 uint32_t qd_model_ple_row(const qd_model *m);
 const char *qd_error(const qd_model *m);
 
@@ -58,6 +62,7 @@ void qd_model_matrix_verify(qd_model *m, int on);
 int qd_model_rows_mtp(qd_model *m, const char *route, uint32_t depth, int batch, int quant_kv);
 int qd_model_has_fast_decode(const qd_model *m);
 int qd_model_has_trellis(const qd_model *m);
+int qd_model_has_exl3(const qd_model *m);
 void qd_model_quant_kv(qd_model *m, int on);
 int qd_model_has_quant_kv(const qd_model *m);
 void qd_model_dflash(qd_model *m, uint32_t mask_token_id,

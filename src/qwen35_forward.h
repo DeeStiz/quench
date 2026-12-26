@@ -18,7 +18,7 @@
 #include <stdint.h>
 
 enum {
-  Q35_MAX_OPS = 4096, // the ops one graph may hold
+  Q35_MAX_OPS = 40 * Q35_MAX_LAYERS + 128, // three ops per EXL3 projection
   Q35_MAX_TAPS = 8,
   Q35_MAX_RANGES = 16,
 };
@@ -63,6 +63,7 @@ struct q35_forward {
   int step;
 
   qd_matrix embed, head, loop_proj;
+  uint32_t exl3_input, exl3_product; // FP32, shared by the row projections
   uint32_t norm_f, loop_scale, loop_decay, loop_initial;
   qd_router router; // Sabi LoopRes (loop.loopres)
   q35_layer layer[Q35_MAX_LAYERS];

@@ -80,7 +80,7 @@ quench serve Qwen3.8-27B-4bit
 
 #### Qwen3.5 weight formats
 
-The dense Qwen3.5 and Qwen3.8 models load from BF16 files and from MLX files:
+The dense Qwen3.5 and Qwen3.8 models load from [EXL3 text checkpoints](exl3.md), BF16 files and the following MLX formats.
 
 | Codes | Groups | Examples |
 | --- | --- | --- |

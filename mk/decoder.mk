@@ -1,6 +1,7 @@
 # The decoder that plain language models share (docs/roadmap-models.md): config,
 # graph, engine loop and its kernels.
 ENGINE_SOURCES += src/decoder_config.c src/decoder_graph.c src/decoder.c
+ENGINE_SOURCES += src/exl3_graph.c src/exl3_banks.c src/exl3_format.c src/exl3_bind.c
 # Prefill, one-row steps and pausing, shared with src/lfm3.c.
 ENGINE_SOURCES += src/row_engine.c
 STAGE_AIR += build/decoder.air build/decoder_attention.air build/exl3.air
@@ -57,3 +58,11 @@ exl3-gpu-test: build/exl3_decode_test build/stage_device.dylib build/stages.meta
 
 exl3-model-test: build/qwen35_cli build/stages.metallib
 	sh tests/qwen35_gpu_guard.sh $(PYTHON) tests/exl3_model_test.py "$(MODEL)" build/qwen35_cli build/stages.metallib
+
+build/exl3_banks_test: $(OBJ)/tests/exl3_banks_test.o $(OBJ)/src/qwen4_ple.o $(CHECKPOINT)
+	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -lm -o $@
+
+.PHONY: exl3-banks-test
+exl3-banks-test: build/exl3_banks_test
+	build/exl3_banks_test
+portable-test: exl3-banks-test

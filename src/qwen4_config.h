@@ -72,6 +72,11 @@ _Static_assert(Q4_STREAMS == 8192 && Q4_DELTA_QKV == 8192 && Q4_DELTA_VALUES == 
                    Q4_PLE_CONV_STATE == 9 * 8192,
                "the Qwen4 kernels are written for these widths");
 
+// EXL3 PLE rows store one FP16 scale, then 128 symbols of 1 to 8 bits.
+static inline uint32_t q4_exl3_ple_bits(uint64_t bytes) {
+  return bytes >= 18 && bytes <= 130 && bytes % 16 == 2 ? (uint32_t)(bytes / 16) : 0;
+}
+
 // What config.json leaves open, after every other setting matched the build.
 typedef struct {
   uint32_t layers;                    // 2 to Q4_MAX_LAYERS

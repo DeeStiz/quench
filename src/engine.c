@@ -47,7 +47,7 @@ struct qwen4_engine {
   qd_ple_tables ple;
   qd_model *model;
   qd_decoder *decoder;
-  int opened, used, failed;
+  int opened, used, failed, plain_scores;
   double bind_s, prewarm_s;
   uint32_t prewarm_variants;
   uint32_t *chunks; // MAX_CHUNKS prefill chunk sizes
@@ -460,6 +460,7 @@ static int qwen4_generate(qd_adapter *a, const uint32_t *ids, uint32_t count,
                           uint32_t tokens, uint32_t *out,
                           qd_engine_result *r) {
   qd_engine *e = (qd_engine *)a;
+  e->plain_scores = 0;
   const qd_engine_options *o = &e->options;
   memset(r, 0, sizeof *r);
   r->bind_s = e->bind_s;
@@ -687,6 +688,7 @@ static void record_live(qd_engine *e, const uint32_t *ids, uint32_t count,
 static int qwen4_stream(qd_adapter *a, const qd_engine_request *q,
                         qd_engine_result *r) {
   qd_engine *e = (qd_engine *)a;
+  e->plain_scores = 0;
   qwen4_park_state *pk = &e->park;
   const qd_engine_options *o = &e->options;
   memset(r, 0, sizeof *r);
@@ -740,7 +742,10 @@ static int qwen4_stream(qd_adapter *a, const qd_engine_request *q,
     uint32_t copy_state[5] = {ts->copy_misses, ts->copy_pause,
                               ts->stats_copy[0], ts->stats_copy[1],
                               ts->stats_copy[2]};
-    q4_preempt_ctx pctx = {q, pk, ts->prompt_count, plain};
+    // Plain streaming emits before advancing. An exact prefix hit can emit
+  // from saved host logits without writing the vocabulary buffer.
+  e->plain_scores = plain && source != QD_REUSE_EXACT && qd_model_has_exl3(e->model);
+  q4_preempt_ctx pctx = {q, pk, ts->prompt_count, plain};
     qd_decoder_resume_state(d, ts->generated, ts->draft_last_rows, copy_state,
                             ts->stats_mtp);
     qd_decoder_preempt(d, (q->preempt_check && q->turn_out) ? q4_check_preempt : NULL,
@@ -1159,6 +1164,14 @@ select:
   return 0;
 }
 
+static const uint16_t *qwen4_logits(const qd_adapter *a, uint32_t *count) {
+  const qd_engine *e = (const qd_engine *)a;
+  if (!e->plain_scores)
+    return NULL;
+  *count = VOCAB_IDS;
+  return qd_decoder_prefill_logits(e->decoder);
+}
+
 static const char *qwen4_error(const qd_adapter *a) {
   return ((const qd_engine *)a)->error;
 }
@@ -1204,6 +1217,7 @@ const qd_adapter_ops qd_qwen4_adapter_ops = {
     .close = qwen4_close,
     .generate = qwen4_generate,
     .stream = qwen4_stream,
+    .logits = qwen4_logits,
     .capacity = qwen4_capacity,
     .warm = qwen4_warm,
     .error = qwen4_error,
