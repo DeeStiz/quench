@@ -16,6 +16,9 @@ from pathlib import Path
 import platform
 
 VERSION = "1.7.6"
+# Upstream's rectangular cached mode. The ExLlamaV3 attention dispatcher
+# selects its own Triton kernels or a fallback without the flash-attn package.
+ATTN_MODE = "flash_attn"
 
 
 def digest(path):
@@ -44,7 +47,7 @@ def generate(model, cache, request, output=None):
     import torch
 
     ids = torch.tensor([request["prompt"]], dtype=torch.long)
-    common = dict(attn_mode="flash_attn", cache=cache, batch_shape=(1, request["capacity"]))
+    common = dict(attn_mode=ATTN_MODE, cache=cache, batch_shape=(1, request["capacity"]))
     params = dict(common, past_len=0)
     model.prefill(input_ids=ids[:, :-1], params=params)
     states = params.get("recurrent_states")
@@ -92,6 +95,7 @@ def main():
     from exllamav3 import Cache, Config, Model
     from exllamav3.version import __version__
     import torch
+    import triton
 
     if __version__ != VERSION or torch.cuda.device_count() != 1:
         parser.error(f"need ExLlamaV3 {VERSION} and one visible GPU")
@@ -107,6 +111,7 @@ def main():
     finally:
         model.unload()
     report = dict(exllamav3=__version__, torch=torch.__version__, cuda=torch.version.cuda,
+                  attn_mode=ATTN_MODE, triton=triton.__version__,
                   hip=torch.version.hip, device=torch.cuda.get_device_name(0),
                   python=platform.python_version(), cache=cache.layer_type.__name__,
                   request_sha256=hashlib.sha256(data).hexdigest(), logits_sha256=digest(path),
