@@ -53,11 +53,12 @@ Checkpoints we have run, and what differs from the family above:
 
 ### Qwen experts
 
-Both adapters use the same Metal kernels to select experts, group prompt
-rows, multiply packed expert weights and combine outputs. They rank the
+Both adapters share Metal kernels for routing and expert projections. They rank the
 router logits, break ties by lower expert ID and normalize the selected
-logits with softmax. Every layer must use experts. The initial checkpoints
-are MLX affine, 4 bits in groups of 64 with BF16 scales and biases.
+logits with softmax. Every layer must use experts. The MLX checkpoints
+use 4-bit affine weights in groups of 64 with BF16 scales and biases.
+[EXL3 exports](exl3.md) keep the packed trellis for each expert and run
+only the eight selected projections per token at each stage.
 
 | Checkpoint | Adapter | Per token |
 | --- | --- | --- |
@@ -68,7 +69,7 @@ Use the text path with BF16 KV. The Qwen3.5 MoE adapter rejects DFlash2.
 The dense models' GGUF support does not cover these expert banks.
 `make expert-route-gpu-test` in an exclusive GPU window checks top-k
 selection and weights for both softmax and GLM's bias-corrected sigmoid.
-Use `make qwen-experts-gpu-test MODEL=...` for the real checkpoint's
+Use `make qwen-experts-gpu-test MODEL=...` for the MLX checkpoint's
 conversation state and logits against mlx-lm in the same kind of window.
 See the [paired timings and output comparisons](experiments.md#qwen-expert-comparisons).
 
@@ -89,7 +90,7 @@ A DFlash2 or DSpark draft model also declares `model_type: qwen3`. It has anothe
 - **Latent attention.** GLM-4.7-Flash caches one row of 576 values per position and layer, which all 20 heads share: 512 that keys and values are both made from, and 64 rotated ones. That is 1,152 bytes, so 65,536 positions take 3.5 GB over 47 layers. In a step, each head turns its query into the latent space instead of unpacking every cached row into keys, and its values come out of the averaged latent. Several SIMD groups split the cached rows, and four heads read each row together. A prompt chunk of 192 rows or more [unpacks keys and values](experiments.md#december-23-2026-faster-glm-prompts) for it, which halves the work per row. They take 192 MiB of scratch, or room for four heads if that is more (512 MiB at 131,072 positions). Where not every head fits, the chunk takes the heads in turns.
 - **Expert layers.** GLM uses a sigmoid router and [Qwen](#qwen-experts) uses softmax. Both pick up to 16 of at most 256 experts for each token, and a dense MLP that every token takes can sit beside them. A prompt chunk groups its tokens by expert first, so that each expert's matrices multiply whole tiles.
 - **Positions.** Rotary embeddings in their plain form, with Llama 3's scaling, or with YaRN. YaRN has only been tested on configs. The CPU works out a table of frequencies once.
-- **Weights.** Dense Qwen3 and Llama 3 also accept [EXL3 checkpoints](exl3.md) with packed trellis projections. The other layouts are BF16 and MLX affine with 4, 5, 6 or 8-bit codes in groups of 64. Each matrix may have its own width. Scales, biases and norms are BF16 or F16. Norms in F16 are converted to BF16 when the model opens, which loses nothing if the original model had them in BF16, as Llama's did.
+- **Weights.** Qwen3 and Llama 3 also accept [EXL3 checkpoints](exl3.md) with packed trellis projections. The other layouts are BF16 and MLX affine with 4, 5, 6 or 8-bit codes in groups of 64. Each matrix may have its own width. Scales, biases and norms are BF16 or F16. Norms in F16 are converted to BF16 when the model opens, which loses nothing if the original model had them in BF16, as Llama's did.
 - **Decoding.** Where every matrix is BF16, or 4 or 8-bit with scales of one type, a step runs on [Qwen3.5's decode kernels](server-api.md#qwen35-decode-kernels), which do the norms and the residual inside the projections. They need aligned weights. In a file whose tensors start at offsets not divisible by 8, as both Llama files below do, the weights are copied into aligned memory when the model opens. Other files take one kernel per operation and are read where they are, at any byte offset. Copied drafts are checked in blocks of at most eight rows.
 - **Everything else is refused.** A setting that would change the output, a missing tensor or one that isn't used stops the model from opening, with its name in the message.
 - **Chat.** The prompt comes from the checkpoint's own chat template. A template that uses something Quench can't run is refused when the model opens. Tools need a template that takes them. For a model that thinks, every `reasoning_effort` other than `none` and `off` turns it on. Llama writes a tool call as bare JSON, so with tools given, a reply that starts with `{` is held back until it ends, and is sent as text unless all of it is calls. Replies can be [held to a schema or a tool call](server-api.md#structured-replies).

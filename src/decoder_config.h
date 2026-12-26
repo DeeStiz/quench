@@ -43,7 +43,7 @@ typedef struct {
   float expert_scale;    // of the routed experts' sum
   bool softmax;          // normalize the selected logits, without a correction bias
   bool tied;    // the output head is the embedding unless EXL3 supplies its own
-  bool exl3;    // dense decoder with packed trellis projections
+  bool exl3;    // packed trellis projections and optional routed banks
   uint32_t eos[QD_DECODER_MAX_EOS], eos_count;
   // Set by qd_decoder_check_tensors:
   bool steps;  // the decode kernels have the weights' formats

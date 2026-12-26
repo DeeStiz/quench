@@ -413,9 +413,11 @@ int main(void) {
   check_file((tensors){.words = 64, .without = "lm_head.svh"}, "missing tensor lm_head.sv");
   check_file((tensors){.words = 64, .packed_embed = true}, "EXL3 embeddings must be F16 or BF16");
   refuse("{" GLM_FLASH ",\"quantization_config\":{\"quant_method\":\"exl3\"}}",
-         "EXL3 requires a dense Qwen3 or Llama");
-  refuse("{" QWEN3_MOE ",\"quantization_config\":{\"quant_method\":\"exl3\"}}",
-         "EXL3 requires a dense Qwen3 or Llama");
+         "EXL3 does not support latent attention");
+  assert(!load("{" QWEN3_MOE ",\"quantization_config\":{\"quant_method\":\"exl3\"}}", &c));
+  assert(c.exl3 && c.softmax && c.experts == 128 && c.top_k == 8 && c.expert_inter == 768);
+  refuse("{" QWEN3_MOE ",\"quantization_config\":{\"quant_method\":\"exl3\"},"
+         "\"num_experts_per_tok\":4}", "Qwen3 MoE EXL3 requires");
   for (uint32_t bits = 4; bits <= 8; bits += bits == 6 ? 2 : 1)
     check_glm((tensors){.bits = bits}, NULL);
   check_glm((tensors){.bits = 4, .misaligned = true}, NULL);

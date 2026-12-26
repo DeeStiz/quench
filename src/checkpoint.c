@@ -337,6 +337,16 @@ static int add_tensor(context *x, qd_checkpoint *c, const char *name,
   return 0;
 }
 
+// Qwen3 and Qwen3.5 use plain embeddings and no PLE. Check for their
+// routed trellises in either a complete single shard or the full file map.
+static int text_banks(context *x, qd_checkpoint *c, const json_t *fields) {
+  if (json_object_get(fields, "model.layers.0.mlp.experts.0.gate_proj.trellis"))
+    return qd_exl3_banks(c->tensors, &c->count, QD_EXL3_Q3, x->error, x->size);
+  if (json_object_get(fields, "model.language_model.layers.0.mlp.experts.0.gate_proj.trellis"))
+    return qd_exl3_banks(c->tensors, &c->count, QD_EXL3_Q35, x->error, x->size);
+  return 0;
+}
+
 static int read_shard(context *x, qd_checkpoint *c, uint32_t shard,
                       json_t *map) {
   const char *name = c->shards[shard];
@@ -427,6 +437,8 @@ static int read_shard(context *x, qd_checkpoint *c, uint32_t shard,
       status = bad(x, "disk size overflow");
   }
   free(spans);
+  if (!status && !map && !x->draft && c->shard_count == 1)
+    status = text_banks(x, c, header);
   json_decref(header);
   return status;
 }
@@ -502,7 +514,9 @@ static int index_shards(context *x, qd_checkpoint *c, json_t *map) {
         c->payload[QD_PLE] += t->bytes;
       }
     }
-    status = qd_exl3_banks(c->tensors, &c->count, x->error, x->size);
+    status = qd_exl3_banks(c->tensors, &c->count, QD_EXL3_Q4, x->error, x->size);
+  } else if (!status && !x->draft) {
+    status = text_banks(x, c, map);
   }
   return status;
 }

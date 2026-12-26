@@ -307,16 +307,21 @@ static int bind_roles(q35_engine *e) {
 #define W(field, suffix) need(e, &L->field, "%slayers.%u." suffix, P, l)
     if (W(in_norm, "input_layernorm.weight") || W(post_norm, "post_attention_layernorm.weight"))
       return -1;
-    if (c->experts)
-      err = M(experts.router, "mlp.gate.weight") ||
-            M(experts.gate, "mlp.switch_mlp.gate_proj.weight") ||
-            M(experts.up, "mlp.switch_mlp.up_proj.weight") ||
-            M(experts.down, "mlp.switch_mlp.down_proj.weight") ||
-            M(shared_gate, "mlp.shared_expert_gate.weight") ||
+    if (c->experts) {
+      if (c->exl3) {
+        char stem[160];
+        snprintf(stem, sizeof stem, "%slayers.%u.", P, l);
+        err = qd_expert_bind_exl3(e->weights, stem, &L->experts, e->f.error, sizeof e->f.error);
+      } else
+        err = M(experts.router, "mlp.gate.weight") ||
+              M(experts.gate, "mlp.switch_mlp.gate_proj.weight") ||
+              M(experts.up, "mlp.switch_mlp.up_proj.weight") ||
+              M(experts.down, "mlp.switch_mlp.down_proj.weight");
+      err = err || M(shared_gate, "mlp.shared_expert_gate.weight") ||
             M(gate, "mlp.shared_expert.gate_proj.weight") ||
             M(up, "mlp.shared_expert.up_proj.weight") ||
             M(down, "mlp.shared_expert.down_proj.weight");
-    else
+    } else
       err = M(gate, "mlp.gate_proj.weight") || M(up, "mlp.up_proj.weight") ||
             M(down, "mlp.down_proj.weight");
     if (err)
@@ -1531,7 +1536,8 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
               e->f.c.head_dim);
   e->f.matrix_prefill = matrix_prefill(ace);
   e->f.step = q35_forward_steps(&e->f);
-  if (!st && e->f.c.experts && e->copier.gram && !e->f.step)
+  // EXL3 uses the same slot-order projections for a single token and a verify block.
+  if (!st && e->f.c.experts && !e->f.c.exl3 && e->copier.gram && !e->f.step)
     st = fail(e->f.error, sizeof e->f.error, "Qwen3.5 MoE copied drafts require decode kernels");
   if (!st) {
     e->f.norm_flags = e->m.offset_norms ? QD_NORM_OFFSET : 0;

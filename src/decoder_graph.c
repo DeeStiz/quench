@@ -135,6 +135,15 @@ static uint32_t split_keys(uint32_t span, uint32_t rows) {
   return n;
 }
 
+// A verify block shares its key partition count. Stop before the first
+// row that would use a different reduction order when decoded alone.
+uint32_t qd_decoder_exl3_drafts(uint32_t start, uint32_t drafts) {
+  uint32_t parts = split_keys(start + 1, 1);
+  while (drafts && split_keys(start + 1 + drafts, 1) != parts)
+    --drafts;
+  return drafts;
+}
+
 static void append(const qd_decoder_graph *f, qd_graph *g, const qd_decoder_layer *l, uint32_t k,
                    uint32_t v, uint32_t start, uint32_t rows) {
   uint32_t KV = f->c.kv_heads * f->c.head_dim;
@@ -185,7 +194,8 @@ static qd_latent_shape latent_shape(const qd_decoder_graph *f) {
 
 static qd_expert_shape expert_shape(const qd_decoder_config *c) {
   return (qd_expert_shape){.hidden = c->hidden, .inter = c->expert_inter, .experts = c->experts,
-                           .top_k = c->top_k, .scale = c->expert_scale, .softmax = c->softmax};
+                           .top_k = c->top_k, .scale = c->expert_scale,
+                           .softmax = c->softmax, .exl3 = c->exl3};
 }
 
 // Channels of a layer's MLP, 0 for experts alone, and the most of any layer's.

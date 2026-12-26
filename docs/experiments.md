@@ -2,6 +2,29 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## EXL3 on Qwen3 and Qwen3.5 MoE
+
+On the 48 GiB M5 Max, both [published MoE exports](exl3.md) produced
+all 14 expected counting IDs from a 67-ID prompt, with one prefill and
+again with splits at 32 and 33. A 149-ID prompt repeated the sequence
+to exercise prompt copies. Both models accepted 11 of 11 proposed IDs
+in the single-chunk test and matched all outputs with both prefill schedules.
+The mixed-rate Metal fixture also checked the weighted sum of eight experts
+against a scalar reduction on three token rows.
+
+The [four trials](../benchmarks/exl3-2026-12-25.csv) across December 25–26,
+2026 used Quench `2f06617f0011ff37bf2eb71cbf2071072d0fd762`, macOS 27.3
+and the [same 544-ID settings](#december-25-2026--exl3-on-qwen35-qwen38-and-qwen4)
+as the dense and Qwen4 measurements. Each trial ran a fresh process with
+drafts off. The second pass reversed the model order. All 16 output IDs
+matched each model's separate cold capture. The four trials started and
+ended in nominal thermal state with no swapouts.
+
+| EXL3 checkpoint | Median prefill IDs/s | Median decode IDs/s | Metal allocation |
+| --- | ---: | ---: | ---: |
+| Qwen3 30B-A3B | 104.34 | 50.08 | 15.27 GiB |
+| Qwen3.5 35B-A3B | 114.60 | 47.93 | 17.59 GiB |
+
 ## Qwen expert comparisons
 
 [All 66 trials](../benchmarks/qwen-experts-2026-12-25.csv) on December 25,
