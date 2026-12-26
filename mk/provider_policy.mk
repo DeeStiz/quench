@@ -2,7 +2,7 @@
 # ENGINE_SOURCES), table-driven server policy per family and quench-generate's
 # option resolution. Pure C23, CPU-testable.
 build/quench-server: $(OBJ)/src/provider_policy.o
-build/quench-generate build/block-probe build/quench-router build/quench-row-router build/quench-verify16 build/quench-width-router: $(OBJ)/src/provider_policy.o $(OBJ)/src/generate_options.o
+build/quench-generate build/block-probe build/quench-router build/quench-row-router build/quench-narrow build/quench-verify16 build/quench-width-router: $(OBJ)/src/provider_policy.o $(OBJ)/src/generate_options.o
 
 .PHONY: provider-policy-test model-family-test generate-options-test
 provider-policy-test: build/provider_policy_test

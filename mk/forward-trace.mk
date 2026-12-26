@@ -24,6 +24,10 @@ build/block-probe: $(OBJ)/tests/block_probe.o $(OBJ)/src/generate_main.o \
                    $$(filter-out $$(OBJ)/src/decode_loop_speculate.o,$$(ENGINE_OBJECTS))
 	$(CC) $(LDFLAGS) -fobjc-arc $^ $(APPLE_LIBS) $(JSON_LIBS) -o $@
 
+build/quench-narrow: $(OBJ)/tests/narrow_graph.o $(OBJ)/src/generate_main.o \
+                     $$(filter-out $$(OBJ)/src/decode_build_layers.o,$$(ENGINE_OBJECTS))
+	$(CC) $(LDFLAGS) -fobjc-arc $^ $(APPLE_LIBS) $(JSON_LIBS) -o $@
+
 build/quench-verify16: $(OBJ)/tests/verify16.o $(OBJ)/tests/verify16_graph.o $(OBJ)/src/generate_main.o \
                        $$(filter-out $$(OBJ)/src/decode_loop_speculate.o $$(OBJ)/src/decode_build_layers.o,$$(ENGINE_OBJECTS))
 	$(CC) $(LDFLAGS) -fobjc-arc $^ $(APPLE_LIBS) $(JSON_LIBS) -o $@

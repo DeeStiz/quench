@@ -312,6 +312,12 @@ uint32_t qd_db_linear_rows_nax(qd_model *m, uint32_t x, const affine *a,
     const char *three = three_rows_kernel(rows, n, a->bits);
     if (k % 512 == 0 && n % 8 == 0 && three) {
       unsigned groups = choice ? choice : 2;
+#ifdef QD_NARROW_TRIAL
+      if (m->fast_decode && narrow(rows) && narrow_groups != 2) {
+        groups = narrow_groups;
+        ++projections[rows - 3];
+      }
+#endif
       OP(m, three, B(x, a->w, a->s, a->b, y), P(k, n, a->bits, a->group),
          n / (2 * groups), 1, 1, 32 * groups);
     } else if (rows >= 3 && k % 512 == 0 && n % 8 == 0)
@@ -1412,6 +1418,19 @@ void qd_db_moe_block(qd_model *m, const moe *e, uint32_t x, uint32_t out,
     // Interval 1: router + shared expert GLU + shared gate (all read x only, zero barriers between them).
     OP(m, routers[rows], B(x, e->gate, logits), P(HIDDEN, 256), 256 / 2, 1, 1, 64);
     unsigned groups = qd_plan.active ? qd_plan.expert[rows] : 2;
+    int parallel_down = m->rows_mtp;
+#ifdef QD_NARROW_TRIAL
+    if (m->verify_rows && narrow(rows)) {
+      if (narrow_groups != 2) {
+        groups = narrow_groups;
+        ++shared[rows - 3];
+      }
+      if (!down && narrow_parallel) {
+        parallel_down = 1;
+        ++parallel[rows - 3];
+      }
+    }
+#endif
     OP(m, sh_glu[rows],
        B(x, g[6], g[7], g[8], g[9], g[10], g[11], sh_hidden),
        NONE, 512 / groups, 1, 1, groups * 32);
@@ -1431,10 +1450,10 @@ void qd_db_moe_block(qd_model *m, const moe *e, uint32_t x, uint32_t out,
        B(x, g[0], g[1], g[2], g[3], g[4], g[5], ids, hidden),
        NONE, 512 / 4, 8, rows, 128);
     // Interval 4: pure Q4 routed down fused with weighted combine + shared sum.
-    OP(m, down ? down->down[m->rows_mtp]
-       : m->rows_mtp ? "moe_routed_down_parallel" : "moe_routed_down_combine",
+    OP(m, down ? down->down[parallel_down]
+       : parallel_down ? "moe_routed_down_parallel" : "moe_routed_down_combine",
        B(hidden, d[0], d[1], d[2], ids, probs, sh_out, out),
-       NONE, HIDDEN / (m->rows_mtp ? 2 : 4), rows, 1, m->rows_mtp ? 256 : 128);
+       NONE, HIDDEN / (parallel_down ? 2 : 4), rows, 1, parallel_down ? 256 : 128);
     return;
   }
   uint32_t logits = qd_db_alloc(m, PADDED * 256 * 2);
