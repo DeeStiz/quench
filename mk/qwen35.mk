@@ -45,6 +45,7 @@ qwen35-rows-test: build/stage_device.dylib build/stages.metallib
 .PHONY: qwen35-prefill-test qwen35-prefill-accuracy
 qwen35-prefill-test: build/stage_device.dylib build/stages.metallib
 	sh tests/qwen35_gpu_guard.sh $(QWEN35_PYTHON) tests/qwen35_prefill_test.py build/stage_device.dylib build/stages.metallib
+	sh tests/qwen35_gpu_guard.sh $(QWEN35_PYTHON) tests/qwen35_dense_tiles_test.py build/stage_device.dylib build/stages.metallib
 
 # Real checkpoint: matrix-unit prefill, whole and split, against the row
 # kernels (near ties and prompt-end KL).

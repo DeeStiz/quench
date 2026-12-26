@@ -2,6 +2,69 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Dense Qwen3.5 4B prompts
+
+The 4-bit 4B model projects each input row twice to open the feed-forward
+gate. The new tile reads the input once and works on 32 channels of each
+projection together. It uses the same BF16 rounding as the old tile.
+Only contiguous 2,560 by 9,216 projections in 64-weight groups with
+at least 512 rows in multiples of 128 use this path. Short prompts,
+tails, verification and single-token decoding keep their old kernels.
+
+On December 26, 2026 the 48 GiB M5 Max with macOS 27.3 ran the
+[competitive regression checks](benchmarks.md#competitive-regression-checks)
+with the same mlx-community 4-bit files in Quench and mlx-lm
+0.32.3.dev8+g0d4d3d04f (MLX 0.32.5). [Trial records](../benchmarks/qwen35-dense-2026-12-26.csv)
+give weight identities, prompt and output hashes, memory, pressure,
+thermal state and swap-outs. Warm medians below exclude loading.
+Each cell lists main (`5058e4f`), the dense tile and mlx-lm in order.
+The prefix counts matching greedy output IDs between Quench and mlx-lm.
+Different continuations can change decode work.
+
+| Model | Prompt + reply | Eligible | First ID ms | Decode IDs/s | Reply ms | Prefix |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 4B | 512 + 64 | 4/4 | 95 / 89 / 95 | 176.21 / 179.55 / 158.30 | 451 / 440 / 492 | 64/64 |
+| 4B | 2,048 + 128 | 6/6 | 367 / 360 / 336 | 176.34 / 176.17 / 156.52 | 1086 / 1081 / 1153 | 96/128 |
+| 4B | 4,096 + 64 | 3/4 | 812 / 799 / 740 | 174.81 / 172.04 / 152.20 | 1174 / 1165 / 1154 | 64/64 |
+| 0.8B | 512 + 64 | 6/6 | 18 / 18 / 28 | 647.25 / 649.78 / 528.41 | 115 / 115 / 148 | 64/64 |
+| 35B-A3B | 2,048 + 128 | 4/4 | 309 / 316 / 371 | 186.44 / 185.02 / 146.18 | 990 / 1002 / 1240 | 128/128 |
+
+On 4B the first ID came sooner than on main in 10 of 13 eligible
+pairs. Median paired reductions were 4.4%, 2.5% and 0.6% in order of
+prompt length. The third long round ended warm and was excluded. The
+512-ID case beat mlx-lm on both first ID and completion. At 2,048 and
+4,096 IDs mlx-lm still started 24 and 59 ms sooner. At 4,096 it also
+finished 11 ms sooner. In a separate serialized 2,048-ID profile, the
+32 gate/up calls fell from 121.1 to 109.3 ms. Other Q4 projections
+still took 172.8 ms. Quench allocated 2.61 GiB on Metal at this length.
+
+All five checks passed the 5% paired limit. Every native output matched
+main, including the cold requests and the excluded round. The 35B
+control started 3 to 8 ms later in all four warm pairs. It uses 2,048
+by 512 experts and never selects the new tile. Of 1,272 existing Metal
+functions, 1,236 retained their hashes. All 36 others had identical
+Apple intermediate representation after accounting for the extra
+template argument in the internal weights symbol. The cause of the
+35B timing difference is still open.
+
+Six guarded synthetic comparisons matched every BF16 bit in each of
+the native, MMA and portable libraries. Whole and split prompts of
+511, 512, 513, 2,048 and 2,081 IDs passed the 4B accuracy check against
+row kernels. Four of 160 forced choices differed, all at gaps of 0.125
+or less. The 35B state check matched 8/8 choices. Qwen4 35B oQ4 and
+Gemma 4 E2B matched main for 24 IDs each across a chunk boundary. The
+4B copy run matched all 64 IDs but proposed no drafts.
+
+**Other trials.** In the preliminary screen we varied the linear and
+gate tiles and the number of value channels in the recurrence. The
+128-row tiles did not consistently help. The fastest combination in
+that screen included a four-channel recurrence. In a separate serialized
+profile it took 42.6 ms against 39.8 ms for the existing two-channel
+recurrence. We dropped that change, which also reached other models.
+The initial driver kept launching trials at a thermal state that excluded
+them. The corrected driver waits within its deadline for a nominal start.
+The table uses only the final build.
+
 ## GPT-OSS 20B
 
 On December 26, 2026 the [shared decoder](runtime.md#gpt-oss) ran

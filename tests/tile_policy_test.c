@@ -146,6 +146,7 @@ int main(void) {
   }
   assert(qd_tile_group("attention_bf16_probs") == QD_ATTN);
   assert(qd_tile_group("affine_staged_q4_glu") == QD_GLU);
+  assert(qd_tile_group("affine_staged_q4_glu_dense32") == QD_DUAL);
   assert(qd_tile_group("other") == QD_LAYOUT);
   n[0] = 1;
   s[0] = 0.8;

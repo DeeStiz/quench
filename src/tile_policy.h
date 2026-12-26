@@ -16,6 +16,9 @@ static const char *const qd_group_names[QD_GROUPS] = {
   "affine_staged_q4_glu_dual32"
 };
 static inline unsigned qd_tile_group(const char *name) {
+  // The dense form reads contiguous rows with the qualified dual tile.
+  if (!strcmp(name, "affine_staged_q4_glu_dense32"))
+    return QD_DUAL;
   if (!strcmp(name, "attention_bf16_probs"))
     return QD_ATTN;
   for (unsigned i = 1; i < QD_GROUPS; ++i)

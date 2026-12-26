@@ -153,6 +153,7 @@ static const qd_signature signatures[] = {
     {"hc_injection", 2, BIT(1), 0},
     {"hc_prefill_inject_q8", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"affine_staged_q4", 7, BIT(4), BIT(1) | BIT(2) | BIT(3)},
+    {"affine_staged_q4_glu_dense32", 11, BIT(4), BIT(1) | BIT(2) | BIT(3) | BIT(7) | BIT(8) | BIT(9)},
     {"affine_staged_q5", 7, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"affine_staged_q6", 7, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"affine_projection", 7, BIT(0) | BIT(4), BIT(1) | BIT(2) | BIT(3)},

@@ -746,9 +746,35 @@ static void test_gdn_prefill(void) {
   }
 }
 
+static void test_dense_prefill(void) {
+  static const uint32_t rows[] = {384, 511, 512, 513, 640, 2048};
+  const qd_matrix w = {2, 3, 4, 4, 64}, up = {6, 7, 8, 4, 64};
+  for (size_t i = 0; i < sizeof rows / sizeof *rows; ++i) {
+    qd_graph g = graph();
+    uint32_t m = rows[i];
+    assert(!qd_glu_staged(&g, 1, w, up, 5, 2560, 9216, m));
+    assert(!g.failed && g.count == 1);
+    if (m >= 512 && m % 128 == 0) {
+      IS(&ops[0], "affine_staged_q4_glu_dense32", 2560, 9216, m, 64, 0, 1);
+      assert(ops[0].groups[0] == 288 && ops[0].groups[1] == m / 64 && ops[0].width == 128);
+      assert(ops[0].buffers[7] == 6 && ops[0].buffers[8] == 7 && ops[0].buffers[9] == 8);
+    } else {
+      IS(&ops[0], "affine_staged_rows_q4_glu", 2560, 9216, m, 64, 9216, 0);
+    }
+  }
+  qd_graph g = graph();
+  assert(!qd_glu_staged(&g, 1, w, up, 5, 1024, 3584, 512));
+  IS(&ops[0], "affine_staged_rows_q4_glu", 1024, 3584, 512, 64, 3584, 0);
+  qd_matrix a = w, b = up;
+  a.group = b.group = 32;
+  assert(!qd_glu_staged(&g, 1, a, b, 5, 2560, 9216, 512));
+  IS(&ops[1], "affine_staged_rows_q4_glu", 2560, 9216, 512, 32, 9216, 0);
+}
+
 static void test_kernels(void) {
   assert(!qd_ops_register() && !qd_ops_register());
   test_gdn_prefill();
+  test_dense_prefill();
   static const uint32_t widths[] = {4, 5, 6, 8};
   // 4 and 8 bits keep the kernels they have always had.
   static const char *const embed[] = {"q35_affine_embed", "q35_affine_embed_q5",

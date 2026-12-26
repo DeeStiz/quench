@@ -366,6 +366,16 @@ int qd_matrix_staged(qd_graph *g, uint32_t x, qd_matrix w, uint32_t y,
 
 int qd_glu_staged(qd_graph *g, uint32_t x, qd_matrix gate, qd_matrix upw,
                   uint32_t y, uint32_t K, uint32_t N, uint32_t M) {
+  // A full dense tile shares each activation across gate and up. It has
+  // no expert map, so the owner, run and source slots all use x as a dummy.
+  if (gate.bits == 4 && upw.bits == 4 && gate.group == 64 && upw.group == 64 &&
+      K == 2560 && N == 9216 && M >= 512 && M % 128 == 0) {
+    EMIT(g, "affine_staged_q4_glu_dense32",
+         B(x, gate.weight, gate.scales, gate.biases, y, x, x,
+           upw.weight, upw.scales, upw.biases, x),
+         B(K, N, M, gate.group, 0, 1), N / 32, M / 64, 1, 128);
+    return 0;
+  }
   return M < QD_STAGED_ROWS ? -1 : qd_glu_tile(g, x, gate, upw, y, K, N, M);
 }
 
