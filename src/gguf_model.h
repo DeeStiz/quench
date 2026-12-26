@@ -30,13 +30,17 @@ enum {
   QD_GGUF_AFFINE = 512, QD_GGUF_IN_PLACE = 1024,
   // Not a tensor of the original: config() reads and checks it.
   QD_GGUF_IN_CONFIG = 2048,
+  // NemoChonk keeps the small residual and decay vectors in F32. Its converter
+  // folds the read, write and retention gates and transposes the GDP updates.
+  QD_GGUF_F32 = 4096, QD_GGUF_READ = 8192, QD_GGUF_WRITE = 16384,
+  QD_GGUF_MIX = 32768, QD_GGUF_GDP_ROWS = 65536, QD_GGUF_GDP_CONV = 131072,
 };
 
 // A stored tensor, or rows of one, and the tensor it is. Two entries in a row
 // with the same `to` are the first and the last rows of one tensor.
 typedef struct {
   const char *from, *to;
-  uint16_t change;
+  uint32_t change;
   uint32_t first, rows; // rows 0 takes all of them
   uint16_t group;       // a packed matrix becomes MLX affine (qd_stored.group), or 0
   uint8_t bits;         // of its codes: 0 for 8, or 6
@@ -59,7 +63,8 @@ typedef struct {
   json_t *(*config)(const qg_file *g); // as in config.json; NULL when out of memory
 } qd_gguf_family;
 
-extern const qd_gguf_family qd_gguf_qwen3, qd_gguf_qwen35, qd_gguf_qwen4, qd_gguf_muse_glimmer;
+extern const qd_gguf_family qd_gguf_qwen3, qd_gguf_qwen35, qd_gguf_qwen4, qd_gguf_muse_glimmer,
+    qd_gguf_nemochonk;
 
 // The model's GGUF file in a folder, by name; of a split model, the first.
 // 0 when there is none. 1 with error set when Quench can't tell which it is.
@@ -74,6 +79,7 @@ typedef struct {
   uint32_t file_count, count;
   qd_tensor *tensors; // without components
   uint64_t file_bytes;
+  int consolidated; // Mistral tensor names
 } qd_gguf_listing;
 
 // Every tensor under its safetensors name. The caller frees what it finds in l,

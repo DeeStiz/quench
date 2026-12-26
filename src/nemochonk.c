@@ -1,7 +1,7 @@
-// Mistral 5 NemoChonk adapter (QD_ARCH_MISTRAL5) over a converted checkpoint
-// (tools/nemochonk_convert.py, docs/nemochonk.md#converted-checkpoint): the
+// Mistral 5 NemoChonk adapter (QD_ARCH_MISTRAL5) over a converted checkpoint,
+// an MLX export or Nano GGUF (docs/nemochonk.md): the
 // embedding, 40 blocks of GDP or sparse attention with a dense or latent-MoE
-// FFN on three residual streams, the readout and the q8g64 head, on the
+// FFN on three residual streams, the readout and the output head, on the
 // shared Metal 4 runtime (stage_device.m), the barrier planner
 // (decode_graph.c) and the merged kernel emitters (src/nemochonk_*.c), wired
 // by the Metal-free graph builder (src/nemochonk_graph.c) the planner shares.
@@ -14,6 +14,7 @@
 // host memory and comes back when its IDs return (src/nemochonk_park.c).
 // Fixed-ID requests reset. No MTP drafts or vision.
 #include "adapter.h"
+#include "affine_format.h"
 #include "verify_width.h"
 #include "checkpoint.h"
 #include "copy_draft.h"
@@ -125,7 +126,8 @@ static int bind_weights(nk_engine *e) {
 }
 
 static int bind_input(nk_engine *e) {
-  const m5_quant *q = m5_converted_matrix(&e->conv, "tok_embeddings");
+  const m5_quant bf16 = {0};
+  const m5_quant *q = e->c.gguf ? &bf16 : m5_converted_matrix(&e->conv, "tok_embeddings");
   if (!q)
     return EFAIL(e, "missing token embedding layout");
   e->input.vocab = e->f.vocab;
@@ -151,11 +153,21 @@ static int bind_input(nk_engine *e) {
       return EFAIL(e, "cannot allocate input rows for %s", t->name);
     h[part] = (uint32_t)buffer;
   }
+  if (e->c.gguf)
+    h[NK_SCALES] = h[NK_BIASES] = h[NK_CODES]; // one BF16 table
   if (!h[NK_CODES] || !h[NK_SCALES] || !h[NK_BIASES])
     return EFAIL(e, "incomplete token embedding table");
   e->f.embed = (qd_matrix){.weight = h[NK_CODES], .scales = h[NK_SCALES],
                              .biases = h[NK_BIASES], .bits = q->bits, .group = q->group};
   return 0;
+}
+
+static const qd_bound_tensor *lookup(nk_engine *e, const char *name) {
+  qd_bound_tensor key = {.name = name};
+  const qd_bound_tensor *needle = &key;
+  const qd_bound_tensor *const *t = bsearch(&needle, e->by_name, qd_weights_count(e->weights),
+                                            sizeof *e->by_name, by_tensor_name);
+  return t ? *t : NULL;
 }
 
 static int need(nk_engine *e, uint32_t *out, const char *fmt, ...) {
@@ -167,13 +179,10 @@ static int need(nk_engine *e, uint32_t *out, const char *fmt, ...) {
   m5_place at;
   if (e->conv.mlx && m5_mlx_name(&e->c, name, &at))
     return EFAIL(e, "no MLX name for %s", name);
-  qd_bound_tensor key = {.name = e->conv.mlx ? at.name : name};
-  const qd_bound_tensor *needle = &key;
-  const qd_bound_tensor *const *t = bsearch(&needle, e->by_name, qd_weights_count(e->weights),
-                                            sizeof *e->by_name, by_tensor_name);
+  const qd_bound_tensor *t = lookup(e, e->conv.mlx ? at.name : name);
   if (!t)
-    return EFAIL(e, "missing NemoChonk tensor %s", key.name);
-  *out = (*t)->handle;
+    return EFAIL(e, "missing NemoChonk tensor %s", name);
+  *out = t->handle;
   return 0;
 }
 
@@ -185,6 +194,16 @@ static int need_matrix(nk_engine *e, qd_matrix *m, const char *fmt, ...) {
   va_start(ap, fmt);
   vsnprintf(stem, sizeof stem, fmt, ap);
   va_end(ap);
+  if (e->c.gguf) {
+    char name[272];
+    snprintf(name, sizeof name, "%s.weight", stem);
+    const qd_bound_tensor *t = lookup(e, name);
+    if (!t)
+      return EFAIL(e, "missing NemoChonk tensor %s", name);
+    *m = (qd_matrix){.weight = t->handle, .scales = t->handle, .biases = t->handle,
+                     .bits = t->dtype == QD_TYPE_BF16 ? 0 : t->dtype, .group = 64};
+    return 0;
+  }
   const m5_quant *q = m5_converted_matrix(&e->conv, stem);
   if (!q)
     return EFAIL(e, "no format for the matrix %s", stem);
@@ -372,10 +391,10 @@ static int bind_roles(nk_engine *e) {
   for (uint32_t b = 0; b < e->c.blocks; ++b) {
     const m5_block *k = &e->c.block[b];
     nk_block *B = &f->block[b];
-    uint32_t N = k->mixer_sublayer;
+    uint32_t N = e->c.gguf ? b : k->mixer_sublayer;
     // An MoE block's weights sit under its mixer's sublayer, a dense FFN's
     // under its own.
-    uint32_t F = k->ffn == M5_FFN_MOE ? N : k->ffn_sublayer;
+    uint32_t F = e->c.gguf || k->ffn == M5_FFN_MOE ? N : k->ffn_sublayer;
     B->mixer = k->mixer == M5_MIXER_GDP ? NCR_MIX_GDP : NCR_MIX_ATTN;
     B->ffn = k->ffn == M5_FFN_MOE ? NCR_FFN_MOE : k->ffn == M5_FFN_DENSE ? NCR_FFN_DENSE
                                                                           : NCR_FFN_NONE;
@@ -429,7 +448,15 @@ static int bind_roles(nk_engine *e) {
         V(w->sc_read, "shortcut_moe_reader.read_logit") ||
         V(w->sc_norm, "shortcut_moe_pre_norm.weight"))
       return -1;
-    if (e->options.expert_bytes) {
+    if (e->c.gguf) {
+      qd_matrix up, down;
+      if (M(up, "experts.w1") || M(down, "experts.w2"))
+        return -1;
+      w->up_codes = up.weight;
+      w->down_codes = down.weight;
+      w->up_ggml = up.bits - QD_TYPE_GGML;
+      w->down_ggml = down.bits - QD_TYPE_GGML;
+    } else if (e->options.expert_bytes) {
       bind_split_experts(e, w, (uint32_t)e->experts.layer[b]);
     } else if (e->conv.mlx ? V(w->up_codes, "experts.w1.weight") || V(w->up_scales, "experts.w1.scales") ||
                           V(w->down_codes, "experts.w2.weight") ||
@@ -1250,7 +1277,19 @@ static void nk_close(qd_adapter *a) {
 }
 
 // Every kernel the graphs can record, for pipeline precompilation.
-static int compile_pipelines(void) {
+static int compile_pipelines(const nk_engine *e) {
+  if (e->c.gguf) {
+    uint8_t seen[256] = {0};
+    for (uint32_t i = 0; i < qd_weights_count(e->weights); ++i) {
+      const qd_bound_tensor *t = e->by_name[i];
+      if (t->rank != 2 || t->dtype < QD_TYPE_GGML || seen[t->dtype])
+        continue;
+      seen[t->dtype] = 1;
+      const char *const *names = qd_affine_kernels(qd_affine_packed(t->dtype));
+      if (!names || stage_compile_pipelines(names, QD_AFFINE_KERNELS))
+        return -1;
+    }
+  }
   uint32_t n;
   const char *const *k = ncr_ops_kernels(&n);
   if (stage_compile_pipelines(k, n))
@@ -1321,6 +1360,8 @@ static qd_adapter *nk_open(const char *directory, const char *metallib,
   // Configuration, metadata and every tensor from the headers, before Metal.
   m5_manifest manifest;
   int st = m5_config_load(directory, &e->c, e->f.error, sizeof e->f.error);
+  if (!st && e->c.gguf && options->expert_bytes)
+    st = EFAIL(e, "NemoChonk GGUF requires resident experts");
   if (!st && !(e->ck = qd_checkpoint_open(directory, e->f.error, sizeof e->f.error)))
     st = -1;
   if (!st)
@@ -1392,7 +1433,7 @@ static qd_adapter *nk_open(const char *directory, const char *metallib,
   }
   if (e->options.prewarm) {
     double tp = now();
-    if (compile_pipelines() || stage_warm_residency() < 0) {
+    if (compile_pipelines(e) || stage_warm_residency() < 0) {
       fail(error, error_size, "cannot compile the NemoChonk pipelines");
       nk_close((qd_adapter *)e);
       return NULL;

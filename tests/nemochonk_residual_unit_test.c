@@ -7,6 +7,8 @@
 //
 // Usage: build/nemochonk_residual_unit_test src/nemochonk_residual.metal
 #include "../src/nemochonk_residual.h"
+#include "../src/checkpoint.h"
+#include "../src/gguf.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -202,6 +204,18 @@ static void residual_ops(void) {
   CHECK(ops[1].params[0] == 112 * 12288);
   CHECK(ops[2].params[0] == 12288 && ops[2].params[1] == 3072 &&
         ops[2].buffers[0] == 31 && ops[2].buffers[4] == 32);
+
+  // Nano GGUF stages BF16 embedding rows and reads both packed projections.
+  g = graph();
+  qd_matrix bf16 = {10, 10, 10, 0, 0};
+  CHECK(ncr_emit_embed(&g, &res, 1, bf16, 2, 7) == 0);
+  CHECK(g.count == 1 && !ops[0].params[2] && !ops[0].params[3]);
+  g = graph();
+  ncr_dense_weights packed = dw;
+  packed.w1.bits = packed.w2.bits = QD_TYPE_GGML + QG_TYPE_Q8_0;
+  CHECK(ncr_emit_dense(&g, &res, &packed, 30, 31, 32, 100, NCR_PREFILL) == 0);
+  CHECK(g.count == 3 && !strcmp(ops[0].kernel, "affine_staged_rows_q8_0") &&
+        !strcmp(ops[2].kernel, "affine_staged_rows_q8_0"));
 
   // Refusals.
   g = graph();

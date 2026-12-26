@@ -22,11 +22,14 @@ mistral5-config-test: build/mistral5_config_test build/quench
 	build/mistral5_config_test build/mistral5_fixture
 	build/quench check build/mistral5_fixture --memory-gib 48 > /dev/null
 
-# The same model as an oQ MLX export: its config.json, formats, tensors and
-# plan over a tiny synthetic file, and its tokenizer.json against the
-# tekken.json it is made from. NEMOCHONK_MLX_MODEL also checks a real export.
-.PHONY: nemochonk-mlx-test nemochonk-tokenizer-json-test
-portable-test: nemochonk-mlx-test nemochonk-tokenizer-json-test
+# Synthetic exported checkpoints: the full IQ2_S GGUF directory over a
+# sparse file, a tiny oQ MLX file and both tokenizers against tekken.json.
+# NEMOCHONK_MLX_MODEL also checks a real export.
+.PHONY: nemochonk-mlx-test nemochonk-tokenizer-json-test nemochonk-gguf-test
+portable-test: nemochonk-mlx-test nemochonk-tokenizer-json-test nemochonk-gguf-test
+nemochonk-gguf-test: build/quench
+	$(PYTHON) tests/nemochonk_gguf_test.py build/quench
+
 nemochonk-mlx-test: build/nemochonk_mlx_test build/quench
 	build/nemochonk_mlx_test build/nemochonk_mlx_fixture $(NEMOCHONK_MLX_MODEL)
 	build/quench check build/nemochonk_mlx_fixture --memory-gib 48 > /dev/null

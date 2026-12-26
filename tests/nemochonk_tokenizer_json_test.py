@@ -1,11 +1,12 @@
-"""An oQ export's NemoChonk tokenizer.json encodes as the tekken.json it was
-made from (src/tokenizer_tekken.c). Synthetic files, no model.
+"""NemoChonk tokenizer.json and GGUF exports encode as their original
+tekken.json (src/tokenizer_tekken.c). Synthetic files, no model.
 
     $PY tests/nemochonk_tokenizer_json_test.py build/tokenizer_cli
 """
 import base64
 import json
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -73,6 +74,29 @@ def write_config(root):
         {"model_type": "mistral_large5", "text_config": {"model_type": "mistral_large5"}}))
 
 
+def write_gguf(root, types, pre="tekken-num3"):
+    # Tokenizer only, with no other files in the folder. Tekken ranks come
+    # from the IDs even in a file with no list of pair merges.
+    def text(s):
+        raw = s.encode()
+        return struct.pack("<Q", len(raw)) + raw
+
+    def string(key, value):
+        return text(key) + struct.pack("<I", 8) + text(value)
+
+    tokens = list(export()["model"]["vocab"])
+    data = (struct.pack("<4sIQQ", b"GGUF", 3, 0, 5)
+            + string("general.architecture", "nemochonk")
+            + string("tokenizer.ggml.model", "gpt2")
+            + string("tokenizer.ggml.pre", pre)
+            + text("tokenizer.ggml.tokens") + struct.pack("<IIQ", 9, 8, len(tokens))
+            + b"".join(map(text, tokens))
+            + text("tokenizer.ggml.token_type") + struct.pack("<IIQ", 9, 5, len(types))
+            + struct.pack(f"<{len(types)}i", *types))
+    root.mkdir()
+    (root / "model.gguf").write_bytes(data + bytes(-len(data) % 32))
+
+
 def run(cli, root):
     lines = [{"text": t, "special": s} for t in TEXTS for s in (False, True)]
     lines.append({"decode": list(range(len(SPECIALS) + len(TOKENS)))})
@@ -97,6 +121,21 @@ def main():
         assert len(want.stdout.splitlines()) == 2 * len(TEXTS) + 2
         assert want.stdout == have.stdout
 
+        types = [3] * len(SPECIALS) + [1] * len(TOKENS)
+        write_gguf(root / "gguf", types)
+        gguf = run(cli, root / "gguf")
+        assert gguf.returncode == 0, gguf.stderr
+        assert gguf.stdout == want.stdout
+        for name, kinds, pre, message in (
+            ("short", types[:-1], "tekken-num3", "cannot read the GGUF tokenizer"),
+            ("gap", [1] + types[1:], "tekken-num3", "added token 0"),
+            ("unused", types[:-1] + [5], "tekken-num3", "cannot read the GGUF tokenizer"),
+            ("rules", types, "qwen2", "unsupported GGUF tokenizer"),
+        ):
+            write_gguf(root / name, kinds, pre)
+            out = run(cli, root / name)
+            assert out.returncode == 1 and message in out.stderr, (name, out.stderr)
+
         def broken(name, change, message):
             tokenizer = export()
             change(tokenizer)
@@ -111,7 +150,7 @@ def main():
         broken("text", lambda t: t["model"]["vocab"].update({"\u65e5": 266}), "vocab entry 266")
         broken("repeated", lambda t: t["model"]["vocab"].update(th=12), "vocab entry 12")
         broken("missing", lambda t: t["model"]["vocab"].pop("th"), "vocab entry 277")
-    print("NemoChonk tokenizer.json: ok")
+    print("NemoChonk tokenizer.json and GGUF: ok")
 
 
 if __name__ == "__main__":

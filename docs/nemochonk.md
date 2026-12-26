@@ -1,6 +1,23 @@
 # Mistral 5 NemoChonk
 
-NemoChonk Nano 95B-A7B Preview is a Mistral 5 hybrid: 40 blocks of Gated DeltaProduct (GDP) linear attention or sparse one-KV-head attention, each with a dense or latent-MoE feed-forward, three residual streams, a one-layer MTP head and a Pixtral-style vision encoder. vLLM calls the layout `mistral_large5`. Quench reads it in C, and a C/Metal [engine](#engine) runs the [converted checkpoint](#converted-checkpoint) or an [oQ4e MLX file](#mlx-files) (text only, no MTP yet). A Python CPU oracle and a requantisation study (below) picked the converted format and gate the engine.
+NemoChonk Nano 95B-A7B Preview is a Mistral 5 hybrid: 40 blocks of Gated DeltaProduct (GDP) linear attention or sparse one-KV-head attention, each with a dense or latent-MoE feed-forward, three residual streams, a one-layer MTP head and a Pixtral-style vision encoder. vLLM calls the layout `mistral_large5`. Quench reads it in C, and a C/Metal [engine](#engine) runs an [IQ2_S GGUF file](#gguf-files), the [converted checkpoint](#converted-checkpoint) or an [oQ4e MLX file](#mlx-files) (text only, no MTP yet). A Python CPU oracle and a requantisation study (below) picked the converted format and gate the engine.
+
+## GGUF files
+
+Download just the 34.05 GB [GSQ-RCO IQ2_S file](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF/blob/e91443894077fb5c48c426c242fe05e277bf9137/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_S.gguf) into its own folder. Pass that folder to Quench. The file includes the configuration and `tekken-num3` tokenizer.
+
+```sh
+model=NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_S
+dir="$HOME/.quench/models/$model"
+hf download ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF "$model.gguf" \
+  --revision e91443894077fb5c48c426c242fe05e277bf9137 --local-dir "$dir"
+quench check "$dir"
+quench run "$dir" "How many fish are in six tanks of eight fish each?" --temperature 0
+```
+
+This path supports the 40-block Nano text model with BF16 KV. Leave out the separate vision projector and MTP head. All experts must fit in memory, so `--expert-memory` cannot move any to the SSD. Check [context limits](memory-planning.md#longest-context) and the plan for your Mac before running.
+
+[The GGUF reader](../src/gguf_nemochonk.c) maps `nemochonk` blocks to the same engine as the converted checkpoint. Metal reads the quantized projections, output head and experts in their packed formats. The up and down projections of the routed experts can use different formats in the same block. Quench stages only the BF16 embedding rows needed for each chunk.
 
 ## C reader, tokenizer and memory plan
 
@@ -15,7 +32,7 @@ A directory with `config.json` is an [MLX file](#mlx-files), whose `model_type` 
 - `qd_load_model_config` (`src/model_family.c`) returns `config.json`, or `params.json` for a consolidated checkpoint. `qd_detect_arch`, `qd_plan_open`, `quench check` and the tokenizer use it.
 - The family row (`QD_ARCH_MISTRAL5`, tokenizer quirk `QD_TOK_TEKKEN`, [capabilities](runtime.md#chat--llm-adapters)) is marked `consolidated`: it also matches the type derived from `params.json`. A consolidated checkpoint without the hybrid pattern (Mistral Large 3 or 4, for example) is reported unsupported.
 - `src/checkpoint.c` reads `consolidated.safetensors.index.json` when there is no `model.safetensors.index.json`, and sorts tensors into backbone, MTP (`mtp_*`) and vision (`vision_encoder.`, `patch_merger.`, `pre_mm_projector_norm.`, `vision_language_adapter.`). An unknown namespace is refused.
-- A folder with `quench_nemochonk.json` is the [converted checkpoint](#converted-checkpoint): `src/checkpoint.c` reads its `model.safetensors.index.json` with the consolidated names (`tok_embeddings.` and `output.` prefixes for the packed embedding and head), and its `__pad__.<n>` alignment tensors fill the payload without becoming tensors. The [engine](#engine) (`src/adapter.c` row) opens this format and [oQ4e MLX files](#mlx-files), and refuses the original with a "convert it first" message.
+- A folder with `quench_nemochonk.json` is the [converted checkpoint](#converted-checkpoint): `src/checkpoint.c` reads its `model.safetensors.index.json` with the consolidated names (`tok_embeddings.` and `output.` prefixes for the packed embedding and head), and its `__pad__.<n>` alignment tensors fill the payload without becoming tensors. The [engine](#engine) refuses the original Mistral checkpoint with a "convert it first" message.
 
 ### Reader (`src/mistral5_config.c`)
 
@@ -107,7 +124,7 @@ The stored checkpoint still exceeds the working set by more than 22 GiB. Under t
 
 ### What is refused or left out
 
-- Generation from the original checkpoint: the engine runs the [converted checkpoint](#converted-checkpoint) only (served via [`quench-server --alt-model`](#chat-server)).
+- Generation from the original Mistral checkpoint requires [conversion](#converted-checkpoint).
 - Image input: the vision encoder is checked and planned, but chat refuses image parts.
 - Structured output: `tekken.json` also has a `json_schema` setting (`response_format`). The renderer writes only `reasoning_effort`.
 - Continuing a final assistant message (mistral-common's `prefix`) is refused, as a conversation must end on a user or tool turn.
@@ -293,12 +310,12 @@ The expert steps of one MoE block on the 48 GiB M5 Max, with 512 experts:
 
 ## Engine
 
-`src/nemochonk.c` (`mk/nemochonk.mk`) is the `QD_ARCH_MISTRAL5` adapter. It runs the converted checkpoint or an [oQ4e MLX file](#mlx-files) through the merged kernels, wired by the Metal-free graph builder `src/nemochonk_graph.c`, whose scratch requests the planner also counts.
+`src/nemochonk.c` (`mk/nemochonk.mk`) is the `QD_ARCH_MISTRAL5` adapter. It runs the [GGUF](#gguf-files), converted and [MLX](#mlx-files) checkpoints through the merged kernels, wired by the Metal-free graph builder `src/nemochonk_graph.c`, whose scratch requests the planner also counts.
 
-- **Open.** Opening reads `params.json` and `quench_nemochonk.json` and checks every tensor and expert table (`m5_check_converted`). It maps the trunk's shards in place (the MTP head stays on disk) and binds each block's mixer and FFN by the names in [files and tensor names](#files-and-tensor-names). Buffer 0 is reserved, so a handle of 0 always means "unbound".
+- **Open.** For the converted checkpoint, Quench reads `params.json` and `quench_nemochonk.json` and checks every tensor and expert table (`m5_check_converted`). It maps the trunk's shards in place (the MTP head stays on disk) and binds each block's mixer and FFN by the names in [files and tensor names](#files-and-tensor-names). Buffer 0 is reserved, so a handle of 0 always means "unbound".
 - **Refused.** The original checkpoint ("convert it with tools/nemochonk_convert.py"), `--mtp N`, DFlash, quantized KV and image input.
 - **[Copied drafts](copy-drafts.md#hybrid-recurrent-adapters).** With `copy_gram` (the server's default, 8) a decode step forwards up to eight rows in one `NCR_DECODE | NCR_CAPTURE` graph (`NK_VERIFY`). Every row goes through the readout, head and argmax. The GDP blocks write their state and conv window after each row into the checkpoint buffers. A rejected row restores the accepted row's checkpoint (`nk_forward_rollback`, which calls `ncg_emit_restore` per GDP block). A block never spans the indexer's top-k, where a one-row step switches between dense and sparse attention.
-- **Prefill.** Chunks of up to the chunk size (2,048 by default, from the provider policy), split further at the request's `splits`. Only the last row goes through the readout and the q8g64 head.
+- **Prefill.** Chunks of up to the chunk size (2,048 by default, from the provider policy), split further at the request's `splits`. Only the last row goes through the readout and the output head (q8g64 for the converted checkpoint).
 - **Decode.** One token per graph in `NCR_DECODE` mode. Greedy argmax runs on the GPU, and host sampling uses the shared sampler. The stream callback may replace an ID, which is how the tests teacher-force.
 - **Graph variants.** Graphs are saved and replayed with patched parameters (the Qwen3.5 adapter's scheme, up to 64 variants).
 - **Between requests.** Streamed requests can [reuse a prefix](#prefix-reuse). A cold prefill zeroes the GDP state and conv windows, then writes each attention row before reading it. Fixed-ID generation always starts cold. Other conversations can be [parked](#parking) in host memory. There is no MTP or vision.

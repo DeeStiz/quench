@@ -4,6 +4,7 @@
 
 #include "affine_format.h"
 #include "checkpoint.h"
+#include "gguf_model.h"
 #include "model_family.h"
 #include "weight_read.h"
 
@@ -593,8 +594,95 @@ static int parse_mlx(const json_t *config, m5_config *c, char *error, size_t siz
   return 0;
 }
 
+// GGUF indexes whole blocks. Its three per-block arrays distinguish a GDP
+// layer from attention and a skipped FFN from a dense or routed one. The Nano
+// converter fixes the update count and activation clamp outside the header.
+static int parse_gguf(const json_t *t, m5_config *c, char *error, size_t size) {
+#define FIX(key, n) U(key, n, n, "NemoChonk Nano")
+  static const spec nano[] = {
+      FIX("block_count", 40), U("context_length", 1, 1048576, NULL),
+      FIX("embedding_length", 3072), FIX("vocab_size", 262144),
+      FIX("attention.head_count", 16), FIX("attention.key_length", 256),
+      FIX("attention.value_length", 256), NUM("attention.layer_norm_rms_epsilon"),
+      NUM("attention.layer_norm_epsilon"), FIX("attention.indexer.head_count", 4),
+      FIX("attention.indexer.key_length", 128), FIX("attention.indexer.top_k", 2048),
+      FIX("ssm.conv_kernel", 4), FIX("ssm.group_count", 24), FIX("ssm.state_size", 128),
+      FIX("ssm.time_step_rank", 24), FIX("ssm.inner_size", 1536),
+      NUL("ssm.decay_min", "bounded decay is unsupported"),
+      FIX("hyper_connection.count", 3), FIX("expert_count", 512),
+      FIX("expert_used_count", 10), FIX("expert_shared_count", 1),
+      NUM("expert_weights_scale"), B("expert_weights_norm", 1, NULL),
+      FIX("expert_gating_func", 2), FIX("moe_latent_size", 768),
+      STR("router_bias_space", "score", NULL), LIST("attention.head_count_kv"),
+      LIST("feed_forward_length"), LIST("expert_feed_forward_length"), END};
+#undef FIX
+  if (!json_is_object(t) || check_object(t, nano, "GGUF", "nemochonk.", error, size))
+    return -1;
+  c->gguf = 1;
+  c->dim = u32(t, "embedding_length");
+  c->vocab = u32(t, "vocab_size");
+  c->max_positions = u32(t, "context_length");
+  c->heads = u32(t, "attention.head_count");
+  c->kv_heads = 1;
+  c->head_dim = u32(t, "attention.key_length");
+  c->norm_eps = num(t, "attention.layer_norm_rms_epsilon");
+  c->index_norm_eps = num(t, "attention.layer_norm_epsilon");
+  c->index_heads = u32(t, "attention.indexer.head_count");
+  c->index_head_dim = u32(t, "attention.indexer.key_length");
+  c->index_topk = u32(t, "attention.indexer.top_k");
+  c->fp8_indexer = 1;
+  c->gdp_heads = u32(t, "ssm.group_count");
+  c->gdp_qk_dim = u32(t, "ssm.state_size");
+  c->gdp_v_dim = u32(t, "ssm.inner_size") / c->gdp_heads;
+  c->gdp_householder = 3;
+  c->gdp_conv = u32(t, "ssm.conv_kernel");
+  c->residual_streams = u32(t, "hyper_connection.count");
+  c->max_forget = 0.1;
+  c->tanh_clamp = 16;
+  c->experts = u32(t, "expert_count");
+  c->experts_per_token = u32(t, "expert_used_count");
+  c->shared_experts = u32(t, "expert_shared_count");
+  c->expert_latent = u32(t, "moe_latent_size");
+  c->routed_scale = num(t, "expert_weights_scale");
+  c->expert_hidden = 4096;
+  c->hidden_dim = 12288;
+  if (c->routed_scale != 3.16 || c->norm_eps != 1e-5 || c->index_norm_eps != 1e-6)
+    return fail(error, size, "GGUF: unsupported NemoChonk routing scale or norm epsilon");
+
+  const json_t *kv = json_object_get(t, "attention.head_count_kv");
+  const json_t *dense = json_object_get(t, "feed_forward_length");
+  const json_t *moe = json_object_get(t, "expert_feed_forward_length");
+  uint32_t blocks = u32(t, "block_count");
+  if (json_array_size(kv) != blocks || json_array_size(dense) != blocks ||
+      json_array_size(moe) != blocks)
+    return fail(error, size, "GGUF: need one KV, dense and expert width per block");
+  char pattern[M5_MAX_SUBLAYERS + 1] = {0};
+  for (uint32_t i = 0; i < blocks; ++i) {
+    const json_t *k = json_array_get(kv, i), *d = json_array_get(dense, i);
+    const json_t *m = json_array_get(moe, i);
+    json_int_t heads = json_integer_value(k), width = json_integer_value(d);
+    json_int_t expert = json_integer_value(m);
+    if (!json_is_integer(k) || !json_is_integer(d) || !json_is_integer(m) ||
+        (heads && heads != 1) || (width && width != c->hidden_dim) ||
+        (expert && expert != c->expert_hidden) || (expert && width))
+      return fail(error, size, "GGUF: unsupported KV or FFN layout in block %u", i);
+    pattern[c->sublayers++] = heads ? '*' : 'M';
+    if (width || expert)
+      pattern[c->sublayers++] = width ? '-' : 'E';
+  }
+  if (parse_pattern(c, "GGUF", pattern, error, size))
+    return -1;
+  for (uint32_t i = 0; i < blocks; ++i)
+    if (c->block[i].mixer == M5_MIXER_ATTENTION)
+      c->block[i].indexer = 1;
+  c->indexer_blocks = c->attention_blocks;
+  return 0;
+}
+
 int m5_config_parse(const json_t *params, m5_config *c, char *error, size_t size) {
   memset(c, 0, sizeof *c);
+  if (json_object_get(params, "nemochonk_gguf"))
+    return parse_gguf(json_object_get(params, "nemochonk_gguf"), c, error, size);
   if (json_is_object(json_object_get(params, "text_config")))
     return parse_mlx(params, c, error, size);
   if (!json_is_object(params))
@@ -744,10 +832,10 @@ int m5_config_load(const char *directory, m5_config *c, char *error, size_t size
   char path[4096];
   struct stat st_config;
   snprintf(path, sizeof path, "%s/config.json", directory);
-  if (stat(path, &st_config) && errno == ENOENT)
+  if (stat(path, &st_config) && errno == ENOENT && m5_is_consolidated(directory))
     snprintf(path, sizeof path, "%s/params.json", directory);
   json_error_t je;
-  json_t *params = json_load_file(path, JSON_REJECT_DUPLICATES, &je);
+  json_t *params = qd_load_model_json(path, JSON_REJECT_DUPLICATES, &je);
   if (!params)
     return fail(error, size, "cannot read %s: %s", path, je.text);
   int st = m5_config_parse(params, c, error, size);
@@ -891,7 +979,8 @@ static void want(entries *e, uint8_t dtype, uint64_t rows, uint64_t columns, con
 // A BF16 matrix with its fp8 fake-quantisation scales ([out, in/block] F32).
 static void fp8_linear(entries *e, const m5_config *c, uint64_t out, uint64_t in, const char *stem) {
   want(e, QD_TYPE_BF16, out, in, "%s.weight", stem);
-  want(e, QD_TYPE_F32, out, in / c->qscale_block, "%s.qscale_weight", stem);
+  if (!c->gguf)
+    want(e, QD_TYPE_F32, out, in / c->qscale_block, "%s.qscale_weight", stem);
 }
 
 static void connection(entries *e, const m5_config *c, const char *p, const char *branch) {
@@ -929,9 +1018,13 @@ static void gdp(entries *e, const m5_config *c, const char *p) {
   want(e, QD_TYPE_BF16, qk, d, "%s.attention.wq.weight", p);
   want(e, QD_TYPE_BF16, hh * qk, d, "%s.attention.wk.weight", p);
   want(e, QD_TYPE_BF16, hh * v, d, "%s.attention.wv.weight", p);
-  want(e, QD_TYPE_BF16, qk, c->gdp_conv, "%s.attention.q_conv1d.weight", p);
-  want(e, QD_TYPE_BF16, hh * qk, c->gdp_conv, "%s.attention.k_conv1d.weight", p);
-  want(e, QD_TYPE_BF16, hh * v, c->gdp_conv, "%s.attention.v_conv1d.weight", p);
+  if (c->gguf) {
+    want(e, QD_TYPE_BF16, qk + hh * (qk + v), c->gdp_conv, "%s.attention.conv_w", p);
+  } else {
+    want(e, QD_TYPE_BF16, qk, c->gdp_conv, "%s.attention.q_conv1d.weight", p);
+    want(e, QD_TYPE_BF16, hh * qk, c->gdp_conv, "%s.attention.k_conv1d.weight", p);
+    want(e, QD_TYPE_BF16, hh * v, c->gdp_conv, "%s.attention.v_conv1d.weight", p);
+  }
   want(e, QD_TYPE_BF16, hh * h, d, "%s.attention.w_beta.weight", p);
   want(e, QD_TYPE_BF16, h, d, "%s.attention.w_decay.weight", p);
   want(e, QD_TYPE_BF16, h, 0, "%s.attention.decay.A_log", p);
@@ -957,6 +1050,13 @@ static void moe(entries *e, const m5_config *c, const char *p, int reader) {
   fp8_linear(e, c, hid * c->shared_experts, d, stem);
   snprintf(stem, sizeof stem, "%s.shared_experts.w2", p);
   fp8_linear(e, c, d, hid * c->shared_experts, stem);
+  if (c->gguf) {
+    // GGUF [expert, output, input]. Count elements until the type is known.
+    uint64_t elements = c->experts * hid * lat;
+    push(e, format("%s.experts.w1.weight", p), QD_TYPE_GGML, 3, c->experts, hid, elements, -1);
+    push(e, format("%s.experts.w2.weight", p), QD_TYPE_GGML, 3, c->experts, lat, elements, -1);
+    return;
+  }
   // MXFP4: two values per byte, one UE8M0 scale byte per 32 inputs.
   for (uint32_t x = 0; x < c->experts; ++x) {
     want(e, QD_TYPE_U8, hid, lat / 2, "%s.experts.%u.w1.weight", p, x);
@@ -1033,6 +1133,30 @@ static void expected(const m5_config *c, entries *e) {
   }
 }
 
+// A packed matrix has no separate scale tensor. The leading two dimensions
+// and the byte count together check the third dimension of an expert stack.
+static int gguf_matches(const entry *w, const entry *h, const qd_tensor *tensor) {
+  if (h->rank != w->rank || h->rows != w->rows || h->columns != w->columns)
+    return 0;
+  if (w->rank == 1) {
+    int wide = ends(w->key, "_logit") || strstr(w->key, ".attention.decay.") ||
+               w->dtype == QD_TYPE_F32;
+    return h->dtype == (wide ? QD_TYPE_F32 : QD_TYPE_BF16) &&
+           h->bytes == w->rows * (wide ? 4 : 2);
+  }
+  if (w->rank == 2 && (!strcmp(w->key, "tok_embeddings.weight") ||
+      ends(w->key, ".gate.weight") || ends(w->key, ".attention.conv_w") ||
+      ends(w->key, ".attention.w_beta.weight") || ends(w->key, ".attention.w_decay.weight") ||
+      strstr(w->key, ".attention.indexer.") || w->rows == 256))
+    return h->dtype == QD_TYPE_BF16 && h->bytes == w->bytes &&
+           (strcmp(w->key, "tok_embeddings.weight") || !tensor->stored);
+  uint64_t block, bytes;
+  uint64_t values = w->rank == 3 ? w->bytes : w->rows * w->columns;
+  return tensor->in_place && qd_affine_packed(h->dtype).bits &&
+         !qg_type_geometry(h->dtype - QD_TYPE_GGML, &block, &bytes) &&
+         values % block == 0 && h->bytes == values / block * bytes;
+}
+
 // The canonical key of a checkpoint name: layers.<sublayer>.<rest> becomes
 // B<block>.<rest>, since a block's FFN may sit under either of its sublayers.
 static char *canonical(const m5_config *c, const char *name, char *error, size_t size) {
@@ -1044,7 +1168,7 @@ static char *canonical(const m5_config *c, const char *name, char *error, size_t
     fail(error, size, "%s: sublayer index outside the %u-sublayer pattern", name, c->sublayers);
     return NULL;
   }
-  return format("B%d%s", c->block_of[sub], end);
+  return format("B%u%s", c->gguf ? (unsigned)sub : (unsigned)c->block_of[sub], end);
 }
 
 static int by_key(const void *a, const void *b) {
@@ -1113,7 +1237,11 @@ static int compare(const m5_config *c, entries *want_list_in, const qd_checkpoin
       if (j + 1 < have.count && !strcmp(have.items[j + 1].key, h->key))
         PROBLEM("%s and %s are the same tensor of one block", name,
                 qd_checkpoint_tensor(checkpoint, (uint32_t)have.items[j + 1].index)->name);
-      else if (w->dtype != h->dtype)
+      else if (c->gguf) {
+        if (!gguf_matches(w, h, qd_checkpoint_tensor(checkpoint, (uint32_t)h->index)))
+          PROBLEM("%s: unexpected GGUF type or shape (rank %u, %llu x %llu)", name,
+                  h->rank, (unsigned long long)h->rows, (unsigned long long)h->columns);
+      } else if (w->dtype != h->dtype)
         PROBLEM("%s is %s; expected %s", name, dtype_name(h->dtype), dtype_name(w->dtype));
       else if (w->rank == 1 && !w->rows && h->rank == 1)
         ; // any length (checked elsewhere)
@@ -1267,7 +1395,8 @@ int m5_is_packed(const char *directory) {
   char path[4096];
   struct stat st;
   snprintf(path, sizeof path, "%s/config.json", directory);
-  return m5_is_converted(directory) || (!stat(path, &st) && S_ISREG(st.st_mode));
+  return m5_is_converted(directory) || (!stat(path, &st) && S_ISREG(st.st_mode)) ||
+         (!m5_is_consolidated(directory) && qd_gguf_known(directory));
 }
 
 static int by_quant(const void *a, const void *b) {
@@ -1316,6 +1445,8 @@ static int check_mlx(const m5_config *c, const m5_converted *v, const qd_checkpo
 int m5_converted_load(const char *directory, const m5_config *c, const qd_checkpoint *checkpoint,
                       m5_converted *out, char *error, size_t size) {
   memset(out, 0, sizeof *out);
+  if (c->gguf)
+    return 0; // each GGUF tensor carries its own format
   if (!m5_is_converted(directory))
     return mlx_load(directory, c, checkpoint, out, error, size);
   char path[4096];
@@ -1613,6 +1744,11 @@ static int check_tables(const m5_config *c, const qd_checkpoint *checkpoint, cha
 int m5_check_converted(const m5_config *c, const m5_converted *v,
                        const qd_checkpoint *checkpoint, m5_manifest *out, char *error,
                        size_t size) {
+  if (c->gguf) {
+    entries tensors = {0};
+    expected(c, &tensors);
+    return compare(c, &tensors, checkpoint, NULL, out, error, size);
+  }
   if (v->mlx)
     return check_mlx(c, v, checkpoint, out, error, size);
   entries want_list = {0};

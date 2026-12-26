@@ -30,9 +30,14 @@ kernel void ncr_embed(device const uint *ids, device const uint *w,
   if (c >= n)
     return;
   ulong at = ulong(ids[g.y]) * n + c;
-  uint per = 32u / bits;
-  uint code = (w[at / per] >> (bits * uint(at % per))) & ((1u << bits) - 1u);
-  float v = fma(float(code), float(scales[at / group]), float(biases[at / group]));
+  float v;
+  if (bits == 0) {
+    v = float(((device const B *)w)[at]);
+  } else {
+    uint per = 32u / bits;
+    uint code = (w[at / per] >> (bits * uint(at % per))) & ((1u << bits) - 1u);
+    v = fma(float(code), float(scales[at / group]), float(biases[at / group]));
+  }
   device float *o = out + ulong(g.y) * S * n + c;
   for (uint s = 0; s < S; ++s)
     o[s * n] = v;

@@ -75,7 +75,9 @@ kernel void affine_rows(device const bfloat *x, device const uchar *codes,
     for (uint t = 0; t < N; ++t) {
       float value = simd_sum(sum[r][t]);
       if (!lane)
-        out[t * n + first + r] = bfloat(value);
+        // Packed projections may share a row (NemoChonk GDP Q/K/V).
+        out[BITS >= GGML && p[4] ? t * p[4] + p[5] + first + r
+                                  : t * n + first + r] = bfloat(value);
     }
 }
 

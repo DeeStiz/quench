@@ -41,6 +41,8 @@ int nk_input_stage(const nk_input *input, const uint32_t *ids, uint32_t count) {
       return -1;
     for (unsigned i = 0; i < NK_TABLES; ++i) {
       const nk_input_view *v = &input->view[i];
+      if (!v->stride) // GGUF has no scale and bias tables
+        continue;
       memcpy(v->chunk + r * v->stride, v->rows + ids[r] * v->stride, v->stride);
     }
   }

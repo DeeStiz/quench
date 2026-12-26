@@ -54,6 +54,10 @@ static int m5_weights(const qd_plan_source *s, const qd_plan_settings *o, qd_mem
   if (m5_is_packed(s->directory)) {
     // The checkpoint as the engine binds it: the text trunk only.
     // The engine does not bind the MTP head yet, so it is not counted.
+    if (c.gguf && o->expert_bytes) {
+      snprintf(error, size, "NemoChonk GGUF requires resident experts");
+      return -1;
+    }
     if (!stored(o)) {
       snprintf(error, size, "this checkpoint is planned as stored; --expert-bits and "
                             "--rest-bits plan the consolidated preview");
@@ -187,8 +191,11 @@ static int m5_experts(const qd_plan_source *s, uint64_t *least, uint64_t *all, c
   *least = *all = 0;
   if (!m5_is_packed(s->directory))
     return 0;
-  if (config(s, &c, error, size) ||
-      m5_converted_load(s->directory, &c, s->checkpoint, &v, error, size))
+  if (config(s, &c, error, size))
+    return -1;
+  if (c.gguf)
+    return 0;
+  if (m5_converted_load(s->directory, &c, s->checkpoint, &v, error, size))
     return -1;
   int st = nk_expert_map_open(&c, &v, s->checkpoint, &map, error, size);
   if (!st) {
@@ -221,7 +228,7 @@ static int m5_validate(const char *directory, char *error, size_t size) {
     }
     // The sizes the kernels take, as nk_open checks them. The converter writes
     // no others.
-    if (!st && mlx) {
+    if (!st && (mlx || c.gguf)) {
       ncr_model_dims d;
       nk_dims(&c, &d);
       st = nk_dims_check(&d, error, size);

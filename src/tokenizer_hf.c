@@ -203,6 +203,7 @@ typedef struct {
   json_t *vocab, *added;
   const char **text; // by ID, owned by vocab or added
   uint64_t count;
+  int tekken;
 } gguf_tokens;
 
 static int add_text(void *context, uint64_t id, const qg_kv *value) {
@@ -221,14 +222,18 @@ static int add_text(void *context, uint64_t id, const qg_kv *value) {
 
 // Control and user-defined tokens are matched whole; unused ones aren't tokens.
 static int sort_out(void *context, uint64_t id, const qg_kv *type) {
-  enum { CONTROL = 3, USER_DEFINED = 4, UNUSED = 5 };
+  enum { NORMAL = 1, CONTROL = 3, USER_DEFINED = 4, UNUSED = 5 };
   gguf_tokens *v = context;
   if (id >= v->count)
+    return -1;
+  if (v->tekken && type->val.i64 != NORMAL && type->val.i64 != CONTROL)
     return -1;
   int whole = type->val.i64 == CONTROL || type->val.i64 == USER_DEFINED;
   if (whole && json_array_append_new(v->added, json_pack("{s:I,s:s}", "id", (json_int_t)id,
                                                          "content", v->text[id])))
     return -1;
+  if (v->tekken)
+    return 0; // Tekken counts the leading control IDs in the vocabulary.
   return whole || type->val.i64 == UNUSED ? json_object_del(v->vocab, v->text[id]) : 0;
 }
 
@@ -244,33 +249,42 @@ int qt_load_gguf(qt_tokenizer *t, const char *directory, char *error, size_t siz
     return -1;
   const qg_kv *model = qg_find_kv(g, "tokenizer.ggml.model"), *pre = qg_find_kv(g, "tokenizer.ggml.pre");
   const qg_kv *tokens = qg_find_kv(g, "tokenizer.ggml.tokens");
+  const qg_kv *types = qg_find_kv(g, "tokenizer.ggml.token_type");
   const char *kind = model && model->type == QG_META_STRING ? model->val.str : "";
   const char *rules = pre && pre->type == QG_META_STRING ? pre->val.str : "";
   size_t i = 0, n = sizeof k_pre / sizeof *k_pre;
   while (i < n && strcmp(rules, k_pre[i].pre))
     ++i;
-  if (strcmp(kind, "gpt2") || i == n || !tokens || tokens->array_len > QT_MAX_VOCAB) {
+  int tekken = t->quirks & QD_TOK_TEKKEN;
+  if (strcmp(kind, "gpt2") || (tekken ? strcmp(rules, "tekken-num3") : i == n) ||
+      !tokens || tokens->array_len > QT_MAX_VOCAB) {
     int status = qt_fail(error, size, "%s: unsupported GGUF tokenizer '%s' with rules '%s'",
                          directory, kind, rules);
     qg_close(g);
     return status;
   }
   gguf_tokens v = {json_object(), json_array(), calloc(tokens->array_len + 1, sizeof *v.text),
-                   tokens->array_len};
-  json_t *merges = json_array();
-  int bad = !v.vocab || !v.added || !v.text || !merges || qg_each(g, tokens, add_text, &v) ||
-            qg_each(g, qg_find_kv(g, "tokenizer.ggml.token_type"), sort_out, &v) ||
-            qg_each(g, qg_find_kv(g, "tokenizer.ggml.merges"), add_merge, merges);
+                   tokens->array_len, tekken};
+  // In tekken-num3 a token's ID already gives its rank. GGUF's pair list
+  // isn't used by the Tekken pre-tokenizer or the rank-based merge.
+  json_t *merges = tekken ? NULL : json_array();
+  int bad = !v.vocab || !v.added || !v.text || !types ||
+            (tekken && (types->array_type != QG_META_INT32 || types->array_len != v.count)) ||
+            qg_each(g, tokens, add_text, &v) || qg_each(g, types, sort_out, &v);
+  if (!bad && !tekken)
+    bad = !merges || qg_each(g, qg_find_kv(g, "tokenizer.ggml.merges"), add_merge, merges);
   free(v.text);
   qg_close(g);
-  json_t *root = bad ? NULL
-                     : byte_level_bpe(v.vocab, merges, v.added, k_pre[i].split, k_pre[i].nfc,
-                                      k_pre[i].ignore_merges);
-  if (bad) {
+  if (bad || tekken) {
+    int status = bad ? qt_fail(error, size, "%s: cannot read the GGUF tokenizer", directory)
+                     : qt_load_tekken_vocab(t, directory, v.vocab, v.added, error, size);
     json_decref(v.vocab);
     json_decref(merges);
     json_decref(v.added);
+    return status;
   }
+  json_t *root = byte_level_bpe(v.vocab, merges, v.added, k_pre[i].split, k_pre[i].nfc,
+                                k_pre[i].ignore_merges);
   if (!root)
     return qt_fail(error, size, "%s: cannot read the GGUF tokenizer", directory);
   return load_root(t, root, directory, error, size);
