@@ -1418,8 +1418,8 @@ void qd_db_moe_block(qd_model *m, const moe *e, uint32_t x, uint32_t out,
     // Interval 1: router + shared expert GLU + shared gate (all read x only, zero barriers between them).
     OP(m, routers[rows], B(x, e->gate, logits), P(HIDDEN, 256), 256 / 2, 1, 1, 64);
     unsigned groups = qd_plan.active ? qd_plan.expert[rows] : 2;
-    int parallel_down = m->rows_mtp;
 #ifdef QD_NARROW_TRIAL
+    int parallel_down = 0;
     if (m->verify_rows && narrow(rows)) {
       if (narrow_groups != 2) {
         groups = narrow_groups;
@@ -1450,10 +1450,18 @@ void qd_db_moe_block(qd_model *m, const moe *e, uint32_t x, uint32_t out,
        B(x, g[0], g[1], g[2], g[3], g[4], g[5], ids, hidden),
        NONE, 512 / 4, 8, rows, 128);
     // Interval 4: pure Q4 routed down fused with weighted combine + shared sum.
-    OP(m, down ? down->down[parallel_down]
-       : parallel_down ? "moe_routed_down_parallel" : "moe_routed_down_combine",
+#ifdef QD_NARROW_TRIAL
+    if (parallel_down) {
+      OP(m, "moe_routed_down_parallel",
+         B(hidden, d[0], d[1], d[2], ids, probs, sh_out, out),
+         NONE, HIDDEN / 2, rows, 1, 256);
+      return;
+    }
+#endif
+    OP(m, down ? down->down[m->rows_mtp]
+       : m->rows_mtp ? "moe_routed_down_parallel" : "moe_routed_down_combine",
        B(hidden, d[0], d[1], d[2], ids, probs, sh_out, out),
-       NONE, HIDDEN / (parallel_down ? 2 : 4), rows, 1, parallel_down ? 256 : 128);
+       NONE, HIDDEN / (m->rows_mtp ? 2 : 4), rows, 1, m->rows_mtp ? 256 : 128);
     return;
   }
   uint32_t logits = qd_db_alloc(m, PADDED * 256 * 2);
