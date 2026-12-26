@@ -18,7 +18,8 @@ scales and biases in BF16 and in F16 the test compares
 
 For every packed type of GGUF it makes the first two comparisons, that of the
 SwiGLU and that of the plain embedding, with weights that src/ggml_unpack.c
-decodes.
+decodes. It also compares the 16-row and 64-row tiles byte for byte and
+against the double-precision product on short verification blocks.
 
 A pattern after every output catches writes past the last row.
 """
@@ -37,6 +38,8 @@ from native_stages import Device  # noqa: E402
 
 BF16, F16, GGML = 1, 7, 64  # QD_TYPE_BF16, QD_TYPE_F16 and QD_TYPE_GGML
 ROWS_EXACT = 5  # QD_AFFINE_ROWS
+TILE16, TILE64 = 2, 3  # QD_PROJECT_TILE16 and QD_PROJECT_TILE64
+PACKED_WIDTHS = (6, 7, 8, 9, 12, 15, 16)
 GUARD = 0x5A5A
 rng = np.random.default_rng(1222)
 
@@ -123,6 +126,8 @@ class Bench:
         api = self.api = self.d.api
         for call in (api.qd_affine_project, api.qd_affine_rows, api.qd_affine_swiglu):
             call.argtypes = [Affine, ct.c_uint32, ct.c_uint32, ct.c_uint32, ct.POINTER(Op)]
+        api.qd_affine_select.argtypes = [Affine, ct.c_uint32, ct.c_uint32, ct.c_uint32,
+                                         ct.c_int, ct.POINTER(Op)]
         api.qd_affine_embed.argtypes = [Affine, ct.c_uint32, ct.c_uint32, ct.c_float, ct.POINTER(Op)]
         self.d._mapping_api()
         api.stage_op_with_read_mask.argtypes = [*api.stage_op.argtypes, ct.c_uint32]
@@ -172,6 +177,15 @@ class Bench:
         call = self.api.qd_affine_rows if rows else self.api.qd_affine_project
         return out, self.affine(call, w, m, [x, *handles, out], group)
 
+    def packed_tile(self, x, w, handles, m, route):
+        op = Op()
+        if self.api.qd_affine_select(w.format, w.k, w.n, m, route, ct.byref(op)):
+            raise AssertionError(f"{label(w)}: no route {route} for {m} rows")
+        assert op.count == 5, f"{op.kernel} expected {op.count} buffers"
+        out = self.output(64 * w.n)  # guard the whole unused tail of either tile
+        self.dispatch(op.kernel, [x, *handles, out], op.params, op.groups, op.width, {4})
+        return out, op.kernel.decode()
+
     def embed(self, ids, w, handles, eps):
         op, out = Op(), self.output(ids.size * w.k)
         assert not self.api.qd_affine_embed(w.format, w.k, ids.size, eps, ct.byref(op))
@@ -209,6 +223,17 @@ def label(w):
     return f"q{w.format.bits}{'_f16' if w.format.table == F16 else ''}"
 
 
+def check_product(got, exact, w, name, family, report):
+    error = relative(from_bf16(got).astype(np.float64), exact)
+    ideal = relative(from_bf16(to_bf16(exact)).astype(np.float64), exact)
+    key = (label(w), family)
+    report[key] = max(report.get(key, 0), error / ideal)
+    # Staged kernels round every weight to BF16 before the product. For packed types
+    # the reference has rounded weights, and the row kernels don't round them.
+    limit = 1.05 if family != "staged" and not isinstance(w, Packed) else 2.2
+    assert error < limit * ideal, f"{name}, {len(got)} rows: {error:.3e}, rounding {ideal:.3e}"
+
+
 def check_projection(bench, w, report, offset=0, group=None):
     """Accuracy of each row count, and single-row bytes on the row kernels."""
     x = activations(130, w.k)
@@ -218,23 +243,33 @@ def check_projection(bench, w, report, offset=0, group=None):
     batches = [(m, *bench.project(bench.d.upload(x[:m]), w, handles, m, group)) for m in counts]
     more = [(m, *bench.project(bench.d.upload(x[:m]), w, handles, m, group, rows=True)) for m in (6, 7, 8)]
     alone = [bench.project(bench.d.upload(x[i:i + 1]), w, handles, 1, group)[0] for i in range(8)]
+    pairs = []
+    if isinstance(w, Packed):
+        # Exercise both routes explicitly, independently of the shipping default.
+        for m in PACKED_WIDTHS:
+            h = bench.d.upload(x[:m])
+            pairs.append((m, bench.packed_tile(h, w, handles, m, TILE16),
+                          bench.packed_tile(h, w, handles, m, TILE64)))
     bench.run()
+    for m, short, wide in pairs:
+        assert short[1] != wide[1], f"{short[1]} selected for both tiles"
+        outputs = []
+        for (handle, name), family in ((short, "tile16"), (wide, "tile64")):
+            raw = bench.result(handle, 64, w.n, name)
+            assert (raw[m:] == GUARD).all(), f"{name} wrote past row {m}"
+            check_product(raw[:m], exact[:m], w, name, family, report)
+            outputs.append(raw[:m])
+        np.testing.assert_array_equal(*outputs, err_msg=f"{short[1]} and {wide[1]}, {m} rows")
     single = np.concatenate([bench.result(h, 1, w.n, "one row") for h in alone])
     for m, handle, name in more:
         np.testing.assert_array_equal(bench.result(handle, m, w.n, name), single[:m],
                                       err_msg=f"{name} and single rows")
     for m, handle, name in batches:
         got = bench.result(handle, m, w.n, name)
-        error = relative(from_bf16(got).astype(np.float64), exact[:m])
-        ideal = relative(from_bf16(to_bf16(exact[:m])).astype(np.float64), exact[:m])
-        tile = "staged" if isinstance(w, Packed) else "tile"
-        family = "rows" if m <= ROWS_EXACT else tile if m <= 16 else "staged"
-        key = (label(w), family)
-        report[key] = max(report.get(key, 0), error / ideal)
-        # Staged kernels round every weight to BF16 before the product. For packed types
-        # the reference has rounded weights, and the row kernels don't round them.
-        limit = 1.05 if family != "staged" and not isinstance(w, Packed) else 2.2
-        assert error < limit * ideal, f"{name}, {m} rows: {error:.3e}, rounding {ideal:.3e}"
+        family = "rows" if m <= ROWS_EXACT else "tile" if m <= 16 else "staged"
+        if isinstance(w, Packed) and m > ROWS_EXACT:
+            family = "tile16" if name.startswith("affine_short_rows_") else "tile64"
+        check_product(got, exact[:m], w, name, family, report)
         if m <= ROWS_EXACT:
             np.testing.assert_array_equal(got, single[:m], err_msg=f"{name} and single rows")
     return x, {m: bench.result(h, m, w.n, n) for m, h, n in batches}
@@ -357,7 +392,10 @@ def main():
         bench = Bench(a.host, a.metallib)
         try:
             for n, k, offset in ((128, 512, 0), (256, 6656, 1), (192, 5120, 0), (64, 19968, 3)):
-                cases += len(check_projection(bench, Packed(bench.api, n, k, number), report, offset)[1])
+                _, batches = check_projection(bench, Packed(bench.api, n, k, number), report, offset)
+                cases += len(batches) + len(PACKED_WIDTHS)
+                bench.d.graph.clear()
+                bench.api.stage_truncate_ops(0)
             cases += check_swiglu(bench, *(Packed(bench.api, 192, 1536, number) for _ in range(2)))
             cases += check_packed_embedding(bench, Packed(bench.api, 256, 5120, number))
         finally:

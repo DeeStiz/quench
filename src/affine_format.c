@@ -89,6 +89,13 @@ static const char *const k_kernels[][QD_AFFINE_KERNELS] = {
     QD_GGML_TYPES(X)
 #undef X
 };
+// The short GGUF kernel is for explicit comparisons. It did not improve
+// full replies, so leave both engine dispatch and pipeline prewarming alone.
+static const char *const k_packed_short[] = {
+#define X(TYPE, NAME) "affine_short_rows_" #NAME,
+    QD_GGML_TYPES(X)
+#undef X
+};
 // Only the packed types have one each.
 static const char *const k_embeds[] = {
 #define X(TYPE, NAME) "affine_embed_" #NAME,
@@ -126,7 +133,8 @@ static const qd_signature k_signatures[] = {
     FORMATS
 #undef FORMAT
 #define X(TYPE, NAME)                                                           \
-  ROWS(#NAME, "") LINEAR("affine_staged_rows_" #NAME)                           \
+  ROWS(#NAME, "") LINEAR("affine_short_rows_" #NAME)                            \
+  LINEAR("affine_staged_rows_" #NAME)                                           \
   SWIGLU("affine_staged_rows_" #NAME "_swiglu")                                 \
   LINEAR("affine_embed_" #NAME)
     QD_GGML_TYPES(X)
@@ -188,11 +196,11 @@ int qd_affine_select(qd_affine f, uint32_t k, uint32_t n, uint32_t m,
       (uint64_t)m * n > UINT32_MAX)
     return -1;
   const char *const *names = k_kernels[at];
-  int short_tile = m <= 16u && at < MLX_FORMATS;
+  int short_tile = m <= 16u;
   if (request == QD_PROJECT_DEFAULT)
     request = m <= QD_AFFINE_ROWS ? QD_PROJECT_EXACT
-              : short_tile        ? QD_PROJECT_TILE16
-                                  : QD_PROJECT_TILE64;
+              : short_tile && at < MLX_FORMATS ? QD_PROJECT_TILE16
+                                                : QD_PROJECT_TILE64;
   switch (request) {
   case QD_PROJECT_EXACT: {
     if (m > 8u)
@@ -208,7 +216,8 @@ int qd_affine_select(qd_affine f, uint32_t k, uint32_t n, uint32_t m,
   case QD_PROJECT_TILE16:
     if (!short_tile)
       return -1;
-    set(op, names[QD_AFFINE_TILE], 5, (uint32_t[6]){k, n, f.bits, f.group, m}, n / 32u, 1u, 256u);
+    set(op, at < MLX_FORMATS ? names[QD_AFFINE_TILE] : k_packed_short[at - MLX_FORMATS], 5,
+        (uint32_t[6]){k, n, f.bits, f.group, m}, n / 32u, 1u, at < MLX_FORMATS ? 256u : 32u);
     return 0;
   case QD_PROJECT_TILE64:
   case QD_PROJECT_SWIGLU: {
