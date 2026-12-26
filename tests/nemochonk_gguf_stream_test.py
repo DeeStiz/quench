@@ -14,14 +14,14 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def trial(model, ids, depth, gib):
+def trial(model, ids, depth, gib, capacity):
     # Always replay the same prompt rows. Reusing a previous split prefill on
     # only one side can change the final BF16 scores even with matching IDs.
     sampling = dict(temperature=0.65, top_k=16, top_p=0.94, seed=413)
     greedy = dict(ids=ids, max_tokens=24, splits=[9, 40, 82])
     sampled = dict(ids=ids, max_tokens=12, sampling=sampling)
     requests = [
-        dict(open=dict(model=str(model), capacity=2048, chunk=64, mtp=depth,
+        dict(open=dict(model=str(model), capacity=capacity, chunk=64, mtp=depth,
                        expert_gib=gib, metallib=str(ROOT / "build/stages.metallib"))),
         dict(**greedy, logits=True, measure=True),
         dict(**sampled, logits=True, measure=True),
@@ -54,6 +54,8 @@ def trial(model, ids, depth, gib):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path)
+    parser.add_argument("--capacity", type=int, default=2048,
+                        help="use 65536 to exercise growing target caches with MTP and SSD")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     with (ROOT / "benchmarks/nemochonk-gguf-2026-12-25.csv").open() as f:
@@ -62,16 +64,16 @@ def main():
     assert len(ids) == 83
     assert (ROOT / "build/stream_cli").is_file() and (ROOT / "build/stages.metallib").is_file()
     for opts in ([], ["--mtp", "3", "--expert-memory", "8"]):
-        subprocess.run([ROOT / "build/quench", "check", args.model, "--capacity", "2048",
+        subprocess.run([ROOT / "build/quench", "check", args.model, "--capacity", str(args.capacity),
                         "--chunk", "64", *opts], check=True, stdout=subprocess.DEVNULL)
     if args.dry_run:
         print("Nano GGUF stream inputs and plans ready")
         return
     if os.environ.get("QUENCH_SLOT") != "exclusive" or not os.environ.get("BUILD_ROUTER_PID"):
         raise SystemExit("use quench-build gpu with an exclusive slot")
-    plain = trial(args.model, ids, 0, 0)
+    plain = trial(args.model, ids, 0, 0, args.capacity)
     for depth, gib in ((1, 0), (2, 0), (0, 8), (3, 8)):
-        assert trial(args.model, ids, depth, gib) == plain, (depth, gib)
+        assert trial(args.model, ids, depth, gib, args.capacity) == plain, (depth, gib)
     print("Nano GGUF plain, MTP, SSD and pause paths match")
 
 

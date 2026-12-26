@@ -20,6 +20,7 @@
 #include "copy_draft.h"
 #include "docs_url.h"
 #include "graph_cache.h"
+#include "growing_kv.h"
 #include "logit_sampler.h"
 #include "mistral5_config.h"
 #include "nemochonk_embedding.h"
@@ -67,6 +68,7 @@ typedef struct {
   uint32_t pos;
   nk_prefix prefix;
   nk_park_store park;
+  qd_growing_kv kv; // target keys, values and FP8 index keys
 
   // Some experts stay on the SSD (options.expert_bytes, docs/ssd-experts.md).
   nk_expert_map experts;
@@ -505,7 +507,18 @@ static int alloc_state(nk_engine *e) {
   uint32_t cap = e->options.capacity;
   e->state_bytes = ncg_state_bytes(&d->gdp);
   e->conv_bytes = ncg_conv_bytes(&d->gdp);
-  uint64_t kv = (uint64_t)cap * d->attn.head_dim * d->attn.kv_heads * 2;
+  size_t row = (size_t)d->attn.head_dim * d->attn.kv_heads * 2;
+  uint32_t layers = 0;
+  for (uint32_t b = 0; b < f->blocks; ++b)
+    layers += f->block[b].mixer != NCR_MIX_GDP;
+  int kv = 0, index = 0;
+  if (layers && cap > QD_KV_START) {
+    e->kv = (qd_growing_kv){.name = "NemoChonk", .capacity = cap};
+    kv = qd_kv_add(&e->kv, row, 1, 2u * layers);
+    index = qd_kv_add(&e->kv, d->attn.index_dim, 1, layers);
+    if (kv <= 0 || index <= 0 || qd_kv_reserve(&e->kv, QD_KV_START))
+      return EFAIL(e, "cannot allocate NemoChonk conversation memory");
+  }
   if (!(f->dummy = zero_buf(e, 256)))
     return -1;
   for (uint32_t b = 0; b < f->blocks; ++b) {
@@ -523,9 +536,16 @@ static int alloc_state(nk_engine *e) {
           !B->gdp_cache.conv_ckpt)
         return -1;
     } else {
-      B->attn_cache = (nca_cache){.k = zero_buf(e, kv), .v = zero_buf(e, kv),
-                                  .ik = zero_buf(e, (uint64_t)cap * d->attn.index_dim),
-                                  .iks = zero_buf(e, (uint64_t)cap * 4), .cap = cap};
+      // Position-major buffers. Only the four-byte scales stay fully backed.
+      B->attn_cache = (nca_cache){
+          .k = kv ? (uint32_t)kv : zero_buf(e, cap * row),
+          .v = kv ? (uint32_t)kv + 1u : zero_buf(e, cap * row),
+          .ik = index ? (uint32_t)index : zero_buf(e, (size_t)cap * d->attn.index_dim),
+          .iks = zero_buf(e, (size_t)cap * 4), .cap = cap};
+      if (kv) {
+        kv += 2;
+        ++index;
+      }
       if (!B->attn_cache.k || !B->attn_cache.v || !B->attn_cache.ik || !B->attn_cache.iks)
         return -1;
     }
@@ -574,8 +594,16 @@ static int scratch_buffer(void *context, uint64_t bytes) {
 
 // ---- Running ---------------------------------------------------------------
 
+static int reserve_kv(nk_engine *e, uint32_t end) {
+  return qd_kv_reserve(&e->kv, end)
+             ? EFAIL(e, "cannot back NemoChonk conversation memory for %u positions", end)
+             : 0;
+}
+
 static int run_rows(nk_engine *e, const uint32_t *ids, uint32_t rows, uint32_t mode, int want,
                     uint32_t *next, const qv_prompt *vision) {
+  if (reserve_kv(e, e->pos + rows))
+    return -1;
   if (nk_input_stage(&e->input, ids, rows))
     return EFAIL(e, "invalid input embedding rows");
   if (vision)
@@ -604,6 +632,11 @@ static int run_row_pipelined(nk_engine *e, uint32_t id, int has_next,
   if (stage_profiling() || e->store || e->mtp) {
     qd_step_discard(p);
     return run_rows(e, &id, 1, NCR_DECODE, 1, next, NULL);
+  }
+  // qd_step_run may encode the following row while this row runs.
+  if (reserve_kv(e, e->pos + 1u + (has_next ? 1u : 0u))) {
+    qd_step_discard(p);
+    return -1;
   }
   if (nk_input_stage(&e->input, &id, 1)) {
     qd_step_discard(p);
@@ -645,6 +678,9 @@ static int prefill(nk_engine *e, const uint32_t *ids, uint32_t count,
   int use_disk = 0;
   double t = now();
   if (reuse) {
+    // A restored host or disk prefix can span several previously trimmed steps.
+    if ((e->park.count || e->park.disk.store) && reserve_kv(e, count))
+      return -1;
     int parked = nk_park_select(&e->park, &e->prefix, &e->f, stage_data, ids, count, r);
     if (parked < 0)
       return EFAIL(e, "cannot restore a parked NemoChonk conversation");
@@ -675,6 +711,9 @@ static int prefill(nk_engine *e, const uint32_t *ids, uint32_t count,
   } else {
     nk_prefix_clear(&e->prefix);
   }
+  // Only now has the outgoing prompt been copied to the host, if needed.
+  if (qd_kv_trim(&e->kv, count, 0))
+    return EFAIL(e, "cannot release NemoChonk conversation memory");
   if (r->reused)
     e->pos = r->reused;
   else
@@ -755,6 +794,8 @@ static int is_stop(const uint32_t *stops, uint32_t count, uint32_t id) {
 
 // rows IDs from e->pos in one captured decode with every row's logits and ID.
 static int run_verify(nk_engine *e, const uint32_t *ids, uint32_t rows) {
+  if (reserve_kv(e, e->pos + rows))
+    return -1;
   if (nk_input_stage(&e->input, ids, rows))
     return EFAIL(e, "invalid input embedding rows");
   uint32_t count = 0;
@@ -815,13 +856,12 @@ static int pause_turn(nk_engine *e, const qd_engine_request *q,
     return -1;
   uint8_t *dev = dev_bytes ? malloc(dev_bytes) : NULL;
   if ((dev_bytes && !dev) ||
-      qd_turn_state_set_ids(ts, prompt_ids, prompt_count, gen_ids, gen_count)) {
+      qd_turn_state_set_ids(ts, prompt_ids, prompt_count, gen_ids, gen_count) ||
+      (dev_bytes && nk_park_turn_transfer(&e->f, stage_data, dev, e->pos, 0))) {
     free(dev);
     qd_turn_state_free(ts);
-    return -1;
+    return EFAIL(e, "cannot save NemoChonk turn state");
   }
-  if (dev_bytes)
-    nk_park_turn_transfer(&e->f, stage_data, dev, e->pos, 0);
   ts->arch = QD_ARCH_MISTRAL5;
   ts->capacity = e->options.capacity;
   ts->pos = e->pos;
@@ -1083,7 +1123,10 @@ static int nk_stream(qd_adapter *a, const qd_engine_request *q, qd_engine_result
       return EFAIL(e, "cannot restore NemoChonk sampler");
     e->failed = 1;
     nk_prefix_clear(&e->prefix);
-    nk_park_turn_transfer(&e->f, stage_data, ts->device_state, ts->pos, 1);
+    if (reserve_kv(e, ts->pos))
+      return -1;
+    if (nk_park_turn_transfer(&e->f, stage_data, ts->device_state, ts->pos, 1))
+      return EFAIL(e, "cannot restore NemoChonk turn state");
     e->pos = ts->pos;
     if (drafting(e) && !e->f.tap) {
       if (draft_decode(e, q, ts->pending_id, NULL, sample, now(), ts, r))

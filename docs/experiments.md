@@ -2,6 +2,35 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## December 26, 2026: growing conversation memory on NemoChonk
+
+**In use.** [NemoChonk](nemochonk.md#memory) backs the target's keys, values and index keys in steps. On the 48 GiB M5 Max (macOS 27.3), [436a29b](https://github.com/DeeStiz/quench/commit/436a29b822691063e36b1d811413697aa2ff2270) ran the [Nano IQ2_S GGUF](nemochonk.md#gguf-files) with BF16 KV, 131,072 positions, 2,048-row chunks, copied drafts and one parked chat. `tests/growing_kv_gpu.py "$MODEL" --nemo` used two fresh processes, first with `QUENCH_GROWING_KV=off`, then the default. Metal allocation includes the model.
+
+| Request | Positions backed by default | All at open | Growing | Saved |
+| --- | ---: | ---: | ---: | ---: |
+| 300 IDs while a turn was paused | 16,384 | 31.95 GiB | 30.96 GiB | 1,008 MiB |
+| Restore a 16,400-ID prompt | 32,768 | 31.95 GiB | 31.10 GiB | 864 MiB |
+| Restore a 32,800-ID prompt | 65,536 | 31.95 GiB | 31.38 GiB | 576 MiB |
+
+All ten requests matched on output IDs, final BF16 logits, reused lengths and draft counts. The first crossed 16,384 while decoding. Pausing it, serving a short request and resuming gave the uninterrupted reply. Switching away from the 32,800-ID prompt returned the allocation to 30.96 GiB. Restoring that prompt grew the buffers again in 77 ms. This was one pair with swap activity, so it establishes no speed change.
+
+At 65,536 positions, `tests/nemochonk_gguf_stream_test.py "$MODEL" --capacity 65536` matched plain decoding on greedy and seeded outputs and final logits. It covered MTP depths 1 and 2 with resident experts, plain and depth 3 with an 8 GiB expert pool, and pause and resume. Both tests ran in one exclusive window.
+
+### LastKV 8B reference on the same Mac
+
+The [256K base checkpoint](https://huggingface.co/ZefanCai/LastKV-LLM-8B-Base/tree/735c923431bfc6da880ea4fddc0049675d020e85) ran separately in the [authors' implementation](https://github.com/Zefan-Cai/LastKV/tree/cbc0bf67448540050bbf48fada0d87b25bc0ad9c/llm) with PyTorch 2.16.0, MPS, BF16, SDPA and Transformers 4.57.6. It needs its own adapter. Every 1,024 tokens, it feeds the last layer's history into earlier layers and blends the previous chunk with learned parameters. Existing NemoChonk weights expect each layer's own history.
+
+One greedy completion at each length retrieved the six-digit inventory number for Kestrel Reef near the beginning of a list of tank records. At 4,096 tokens, splitting the input after positions 1,023, 1,025, 2,047 and 2,049 produced the same ten output IDs. The largest absolute difference between next-token logits after prefill was 0.5.
+
+| Prompt tokens | LastKV after prefill | Same shape with per-layer KV, calculated | Prefill | Decode, IDs/s |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,024 | 128 MiB | 128 MiB | 0.48 s | 22.6 |
+| 4,096 | 144 MiB | 512 MiB | 2.37 s | 22.4 |
+| 16,384 | 192 MiB | 2,048 MiB | 10.26 s | 15.8 |
+| 32,768 | 256 MiB | 4,096 MiB | 26.39 s | 11.4 |
+
+LastKV counts distinct tensor storage in the cache at chunk boundaries. The comparison counts 32 layers × 8 KV heads × 128 channels × two BF16 tensors per position. Both exclude weights and temporary memory. Loading took 6.35 s. Prefill covers the synchronized forward pass with input IDs on the GPU. Decode times just nine more IDs after the first. No swapouts during this reference run. These are single observations in PyTorch. The memory warrants a native experiment, but this one lookup leaves broader retrieval quality, chat, tool use and contexts beyond 32K untested.
+
 ## Trained Qwen4 single-row routing
 
 **Keep stock DFlash2.** On December 26, 2026 the calibrated selector

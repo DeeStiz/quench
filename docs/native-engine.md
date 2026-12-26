@@ -384,7 +384,8 @@ device, and those keep their memory (`q4_park_needs`).
 always grow to it. It needs macOS 26.4 and a GPU with placement sparse buffers.
 Elsewhere, and with `QUENCH_GROWING_KV=off` in the environment, all of the memory is
 allocated when the model opens. The replies [are the same](experiments.md#growing-memory-on-qwen4).
-Muse Glimmer [works the same way](muse-glimmer.md#memory-for-long-conversations). Both use
+Muse Glimmer [uses the same policy](muse-glimmer.md#memory-for-long-conversations).
+All three adapters, including [NemoChonk](nemochonk.md#memory), use
 `src/growing_kv.c`. Compare the two settings in the exclusive GPU window with
 `tests/growing_kv_gpu.py "$MODEL" --dflash "$DRAFT" --kv bf16`.
 
