@@ -2,6 +2,17 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## December 26, 2026: converted NemoChonk since 0.3.6
+
+The GGUF, MTP and expert changes after 0.3.6 also touch the code that runs the [converted KS-33mg checkpoint](nemochonk.md#converted-checkpoint). `f0dc57c` still gives exactly the output of 0.3.6 (`cc984db`) on the 48 GiB M5 Max with macOS 27.3. Five requests of 120 greedy IDs matched in every output ID and in the final BF16 logits: a 5,077-ID prompt, a follow-up that reuses it, a 27-ID prompt twice, and the long prompt with copied drafts. That held with all experts in memory and with [22 GiB of them](ssd-experts.md).
+
+| Experts in memory | Runs of each | First ID after 5,077 (s), 0.3.6 / `f0dc57c` | Reply (IDs/s) |
+| --- | ---: | ---: | ---: |
+| All | 2 | 5.02–5.20 / 5.07–5.21 | 81.8–83.9 / 82.8–82.9 |
+| 22 GiB | 1 | 7.11 / 7.07 | 55.1 / 55.3 |
+
+Fresh processes in the order old, new, new, old, then old, new with 22 GiB. The model file was dropped from macOS's cache before each. Temperature and swap were not recorded, so the times only rule out a large change. Only one copied ID was accepted, so this hardly tests drafts. The driver was `tests/stream_cli.c` built from each commit, with the requests of [`nemochonk_ssd_test.py`](../tests/nemochonk_ssd_test.py).
+
 ## GPT-OSS 20B
 
 On December 26, 2026 the [shared decoder](runtime.md#gpt-oss) ran
