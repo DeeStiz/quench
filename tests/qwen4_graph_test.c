@@ -590,6 +590,9 @@ static void score_bands(int fast, int quant) {
   // Exercise the largest op count and the four query heads on padded tails.
   spec s = make(TEST_MAX_LAYERS, "A", 0, !quant, quant);
   open_capacity(&s, QD_POSITION_LIMIT, fast, quant);
+  qd_kv_split cuts[TEST_MAX_LAYERS];
+  qd_kv_schedule schedule = {.capacity = TEST_MAX_LAYERS, .splits = cuts};
+  qd_model_kv_schedule(model, &schedule);
   static const uint32_t lengths[][2] = {
       {16384, 2048}, {16388, 2048}, {32768, 2048}, {32772, 2048},
       {32769, 2047}, {65536, 2043},
@@ -631,11 +634,26 @@ static void score_bands(int fast, int quant) {
         die("score band output");
       first += take;
       if (first == rows) {
+        CHECK(layers < schedule.count && cuts[layers].end == i + 2 &&
+              cuts[layers].picks == picks, "KV split before last selection band");
         ++layers;
         first = 0;
       }
     }
     CHECK(!first && layers == s.layers, "covered %u layers at %u rows", layers, rows);
+    CHECK(schedule.start == end - rows && schedule.rows == rows && schedule.count == layers,
+          "KV backing schedule changed");
+  }
+  for (uint32_t pos = 2050; pos <= 2052; ++pos) {
+    uint32_t count;
+    if (qd_build(model, pos, 0, ops, TEST_MAX_OPS, &count))
+      die("backed decode");
+    CHECK(schedule.count == s.layers && schedule.start == pos && schedule.rows == 1,
+          "decode schedule");
+    for (uint32_t i = 0; i < schedule.count; ++i) {
+      CHECK(cuts[i].end < count && (cuts[i].picks == UINT32_MAX) == (pos < 2051),
+            "dense to sparse KV split");
+    }
   }
   close_model();
 }

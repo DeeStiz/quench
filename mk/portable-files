@@ -329,6 +329,10 @@ src/conversation_park.h
 mk/qwen35_formats.mk
 mk/conversation_park.mk
 src/target_sampling.c
+src/q4_kv_store.c
+src/q4_kv_store.h
+tests/q4_kv_scale_test.c
+tests/q4_kv_store_test.c
 src/decode_loop.c
 src/decode_loop_internal.h
 src/decode_loop_speculate.c

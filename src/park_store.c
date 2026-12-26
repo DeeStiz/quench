@@ -196,7 +196,6 @@ void qp_namespace_hash(const char *arch, const char *model_digest,
 
 enum {
   QPK_VERSION = 1,
-  QPK_HEADER_BYTES = 88,
   QPK_MAX_IDS = 1048576u, // past every family's positions
 };
 

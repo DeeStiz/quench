@@ -32,6 +32,30 @@ Additional tuning, path and diagnostic flags accepted by `quench-generate`: `--o
 
 `--prefill auto|bf16|int8` sets the [prompt precision](int8-prefill.md) for Muse Glimmer; `bf16` is the default. The result's `prefill` field names the one that ran.
 
+## Experimental Qwen4 KV backing
+
+`quench-generate` accepts `--kv-backing int8` for signed 8-bit K/V in RAM or
+`--kv-backing ssd-bf16` and `--kv-backing ssd-int8` for a temporary file.
+Use `--mtp 0`, one request and BF16 attention. The generator refuses draft
+models, masked attention, profiling and repeated requests in this mode.
+For disk runs `--kv-hot-blocks N` retains up to N four-token blocks per layer
+(0 to 2,048, default 0). Every step uses the model's current selection. Only
+blocks selected again are reused. Unselected blocks leave the cache.
+INT8 uses a separate FP32 scale per head and can change the generated IDs.
+
+All attention layers share one pair of full-length BF16 buffers. Before each
+layer attends, the CPU saves new rows, then gathers the selected history
+into the original positions. This adds a synchronization point per layer.
+The linear layers and the index stay in memory. The current context limit
+still applies. Use a private local temporary directory with space for the
+uncompressed or packed context. The file contains unencrypted model state.
+
+JSON reports the arithmetic in `kv_cache` and storage in `kv_backing`.
+`kv_read_bytes` and `kv_write_bytes` count logical payload transfers.
+`kv_hits` and `kv_misses` count requests for old blocks after merging picks
+across a chunk. `kv_host_bytes` counts the store's allocations separately
+from Metal and the peak process footprint.
+
 ## Run
 
 Build from the repository root. Run the short Qwen4 prompt “ the capital of Japan” only in an [approved GPU window](../AGENTS.md).

@@ -238,6 +238,12 @@ int main(void) {
           .no_dspark = json_is_true(json_object_get(open, "no_dspark")),
           .dflash_max_rows = (uint32_t)json_integer_value(json_object_get(open, "dflash_max_rows")),
           .dflash_dir = df, .mtp_optional = arch == QD_ARCH_QWEN4};
+      qd_qwen4_options q4 = {
+          .park_tokens = (uint32_t)json_integer_value(json_object_get(open, "qwen4_park_tokens"))};
+      if (arch == QD_ARCH_QWEN4 && q4.park_tokens) {
+        o.ext_arch = arch;
+        o.arch_ext = &q4;
+      }
       // Copy drafts on the copy-only adapters ("copy_gram": N in open).
       if (arch == QD_ARCH_GEMMA4 || arch == QD_ARCH_NEMOTRON_H || arch == QD_ARCH_QWEN35 ||
           arch == QD_ARCH_MISTRAL5 || arch == QD_ARCH_MUSE_GLIMMER || arch == QD_ARCH_LFM3 ||

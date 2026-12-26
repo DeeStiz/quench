@@ -39,6 +39,8 @@ http-body-test
 draft-config-test
 forward-trace-test
 ple-tables-test
+q4-kv-scale-test
+q4-kv-store-test
 qwen4-graph-test
 qwen4-dims-test
 qwen4-layout-test

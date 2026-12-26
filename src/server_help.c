@@ -54,6 +54,7 @@ static const help_line k_help[] = {
     {"--park N, --park-gib [NAME=]GIB", "Idle conversations kept in memory (8, 8 GiB)"},
     {"--park-dir DIR", "Save prompt prefixes to disk, unencrypted"},
     {"--park-disk-gib GIB", "Disk space for --park-dir"},
+    {"--qwen4-park-tokens N", "Save Qwen4 to disk in 8192-token steps up to N"},
     {"--glimmer-prefix-dir DIR", "The same for Muse Glimmer only"},
     {"--glimmer-prefix-gib GIB", "Disk space for --glimmer-prefix-dir"},
     {"--early-prefix-mark", "Save a reusable point early in each prompt"},

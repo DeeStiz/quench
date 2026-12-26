@@ -65,6 +65,7 @@ typedef struct {
   uint64_t glimmer_prefix_bytes;
   const char *park_dir;
   uint64_t park_disk_bytes;
+  uint32_t qwen4_park_tokens;
   qc_thinking thinking; // set before arch when that is only known later
 } model_slot;
 
@@ -223,6 +224,7 @@ typedef struct {
   int port;
   const char *models_dir, *prefix_dir, *park_dir;
   uint64_t prefix_bytes, park_disk_bytes;
+  uint32_t qwen4_park_tokens;
 } start_options;
 int parse_options(int argc, char **argv, const char *metallib, config *cfg, start_options *o);
 

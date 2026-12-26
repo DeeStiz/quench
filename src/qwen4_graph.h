@@ -14,6 +14,18 @@ static inline uint32_t qd_index_band_bytes(uint32_t rows, int nvfp4) {
 
 typedef struct qd_model qd_model;
 
+// Optional synchronization points between the GPU selector and attention.
+// One per full-attention layer. Dense chunks have no selection buffer.
+typedef struct {
+  uint32_t end, keys, values, picks; // end is the first op after the split
+} qd_kv_split;
+typedef struct {
+  uint32_t start, rows, count, capacity;
+  qd_kv_split *splits;
+} qd_kv_schedule;
+
+void qd_model_kv_schedule(qd_model *m, qd_kv_schedule *schedule);
+
 typedef struct {
   void *ctx;
   int (*buffer)(void *ctx, size_t bytes);
@@ -134,6 +146,8 @@ struct qv_prompt;
 void qd_decoder_vision(qd_decoder *d, const struct qv_prompt *vision);
 qd_decoder *qd_decoder_new(qd_model *m);
 void qd_decoder_free(qd_decoder *d);
+struct q4_kv_store;
+void qd_decoder_kv_store(qd_decoder *d, struct q4_kv_store *store, uint32_t layers);
 const char *qd_decoder_error(const qd_decoder *d);
 int qd_decoder_ple(qd_decoder *d, uint64_t eos, const uint64_t *multipliers,
                    const uint64_t *sizes, const uint64_t *offsets,

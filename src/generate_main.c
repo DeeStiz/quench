@@ -21,6 +21,7 @@
 #include "docs_url.h"
 #include "engine.h"
 #include "generate_options.h"
+#include "q4_kv_store.h"
 #include "int8_prefill.h"
 #include "model_dirs.h"
 #include "program_path.h"
@@ -70,6 +71,9 @@ static int help(void) {
        "  --tokens N                     Tokens to generate (8)\n"
        "  --repeat N                     Run it N times, one line of JSON each (1)\n"
        "  --kv-cache bf16|nvfp4          Context precision (bf16)\n"
+       "  --kv-backing MODE              Qwen4 experiment with --mtp 0, one request\n"
+       "                                 int8 (RAM), ssd-bf16 or ssd-int8\n"
+       "  --kv-hot-blocks N              Retain N selected blocks/layer for SSD (0)\n"
        "  --prefill auto|bf16|int8       Prompt precision (bf16)\n"
        "  --loop-depth N                 LoopRes depth for Sabi-Noema\n\n"
        "Drafting\n"
@@ -147,6 +151,8 @@ int main(int argc, char **argv) {
   qd_engine_options o = {.chunk = 2048, .prewarm = 1, .overlap = 1};
   uint32_t tokens = 8, count = 0, repeat = 1;
   int depth_set = 0, kv_set = 0;
+  const char *backing = NULL;
+  q4_kv_options kv = {0};
   tune_options tune = {0};
   uint32_t *ids = calloc(QD_ENGINE_MAX_CAPACITY, sizeof *ids);
   int from_stdin = 0;
@@ -222,6 +228,15 @@ int main(int argc, char **argv) {
       o.expert_bytes = (uint64_t)(gib * (1ull << 30));
     } else if (!strcmp(a, "--metallib") && i + 1 < argc) {
       snprintf(metallib, sizeof metallib, "%s", argv[++i]);
+    } else if (!strcmp(a, "--kv-backing") && i + 1 < argc) {
+      backing = argv[++i];
+      kv.int8 = !strcmp(backing, "int8") || !strcmp(backing, "ssd-int8");
+      kv.disk = !strcmp(backing, "ssd-bf16") || !strcmp(backing, "ssd-int8");
+      if (!kv.int8 && !kv.disk)
+        return usage("--kv-backing requires int8, ssd-bf16 or ssd-int8");
+    } else if (!strcmp(a, "--kv-hot-blocks") && i + 1 < argc) {
+      if (number(argv[++i], &kv.cache_blocks) || kv.cache_blocks > 2048)
+        return usage("--kv-hot-blocks must be between 0 and 2048");
     } else if (!strcmp(a, "--kv-cache") && i + 1 < argc) {
       kv_set = 1;
       const char *v = argv[++i];
@@ -292,6 +307,14 @@ int main(int argc, char **argv) {
     free(ids);
     return usage(message);
   }
+  if (kv.cache_blocks && !kv.disk)
+    return usage("--kv-hot-blocks requires SSD backing");
+  if (backing) {
+    if (arch != QD_ARCH_QWEN4 || !depth_set || o.depth || o.dflash_dir ||
+        o.masked_attention || o.kv_cache_q4 || repeat != 1 || profile)
+      return usage("--kv-backing requires Qwen4, --mtp 0 and a single unprofiled BF16 run");
+    kv_set = 1; // Explicit backing overrides the environment default.
+  }
   int standalone_copy = qd_generate_standalone_copy(arch);
   char option_err[256];
   if (qd_generate_resolve(arch, tokens, depth_set,
@@ -312,6 +335,8 @@ int main(int argc, char **argv) {
   }
   qd_qwen4_options policy = {0};
   qd_apply_optimization(arch, tune, model, metallib, &o, &policy);
+  if (backing)
+    policy.kv_backing = &kv;
   if (count <= 4096 && o.short_chunk && o.short_chunk < o.chunk)
     o.chunk = o.short_chunk;
   // A chunk longer than the prompt prefills the same single chunk; size the
@@ -399,6 +424,13 @@ int main(int argc, char **argv) {
       printf("}, \"draft_vocab_limit\": null, ");
     else
       printf("\"mtp\": null, \"draft_vocab_limit\": null, ");
+    if (backing)
+      printf("\"kv_backing\":\"%s\", \"kv_hot_blocks\":%u, "
+             "\"kv_read_bytes\":%llu, \"kv_write_bytes\":%llu, "
+             "\"kv_host_bytes\":%llu, \"kv_hits\":%llu, \"kv_misses\":%llu, ",
+             backing, kv.cache_blocks, (unsigned long long)kv.stats.read_bytes,
+             (unsigned long long)kv.stats.write_bytes, (unsigned long long)kv.stats.resident_bytes,
+             (unsigned long long)kv.stats.hits, (unsigned long long)kv.stats.misses);
     printf("\"load_and_setup_s\": %.6f, \"bind_s\": %.6f, ", ready - started, r.bind_s);
     if (o.prewarm)
       printf("\"native_prewarm\": {\"seconds\": %.4f, \"variants\": %u}, ",

@@ -15,6 +15,9 @@ extern "C" {
 
 typedef struct qp_store qp_store;
 
+// File size is header + token IDs (four bytes each) + payload.
+enum { QPK_HEADER_BYTES = 88 };
+
 typedef struct {
   uint32_t entries;
   uint64_t bytes;

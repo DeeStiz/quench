@@ -33,6 +33,8 @@ static void rm_store(const char *root, const char *sub) {
 enum { N = 2 * Q4_PAGE_IDS + 3 };
 static uint8_t heads[2][N], pooled[(N + 3) / 4], rolling_buf[2];
 static uint32_t ids[N];
+enum { DEEP = 2 * Q4_MARK_EVERY };
+static uint8_t deep[2][DEEP], index_bank[DEEP / 4];
 static uint16_t carry[8192];
 
 void *stage_data(uint32_t handle) {
@@ -46,6 +48,13 @@ void *stage_data(uint32_t handle) {
 // The heads come in pieces of one page, and only up to `ready` positions.
 static uint32_t ready = N;
 void *stage_span(uint32_t handle, size_t offset, size_t *bytes) {
+  if (handle == 4 || handle == 5) {
+    size_t size = handle == 4 ? sizeof deep : sizeof index_bank;
+    if (offset >= size)
+      return NULL;
+    *bytes = Q4_PAGE_IDS - offset % Q4_PAGE_IDS;
+    return (handle == 4 ? (uint8_t *)deep : index_bank) + offset;
+  }
   if (handle) {
     *bytes = sizeof pooled - offset;
     return pooled + offset;
@@ -306,6 +315,106 @@ static void test_growing(qwen4_park_state *e) {
   heads[1][N - 1] = 5;
 }
 
+// The two increments have different sizes. Corrupt the requested one
+// without relying on the directory order or filesystem timestamp resolution.
+static void damage_increment(const char *root, uint64_t size) {
+  char dir[512];
+  snprintf(dir, sizeof dir, "%s/qwen4-v1", root);
+  DIR *d = opendir(dir);
+  assert(d);
+  int count = 0;
+  struct dirent *entry;
+  while ((entry = readdir(d))) {
+    if (!strstr(entry->d_name, ".qpk"))
+      continue;
+    char path[768];
+    snprintf(path, sizeof path, "%s/%s", dir, entry->d_name);
+    struct stat st;
+    assert(!stat(path, &st));
+    if ((uint64_t)st.st_size != size)
+      continue;
+    FILE *f = fopen(path, "r+b");
+    assert(f && !fseek(f, -1, SEEK_END));
+    int last = fgetc(f);
+    assert(last != EOF && !fseek(f, -1, SEEK_END));
+    assert(fputc(last ^ 1, f) != EOF && !fclose(f));
+    ++count;
+  }
+  closedir(d);
+  assert(count == 1);
+}
+
+static void test_increments(qwen4_park_state *e, const char *root, const uint8_t key[32]) {
+  static uint32_t prompt[DEEP];
+  for (uint32_t i = 0; i < DEEP; ++i)
+    prompt[i] = 2000 + i;
+  e->disk_tokens = DEEP;
+  e->parts[0] = (q4_cache_part){.handle = 4, .heads = 2, .per = 1, .stride = DEEP, .unit = 1};
+  e->parts[1] = (q4_cache_part){.handle = 5, .heads = 1, .per = 4, .unit = 1};
+  e->tail_parts[0] = (q4_cache_part){.handle = 4, .unit = 1};
+  e->park_bytes = 108000; // Each increment fits. A flat 16K snapshot would not.
+  char err[160];
+  uint32_t bank = 99;
+  memset(deep[0], 3, DEEP);
+  memset(deep[1], 5, DEEP);
+  memset(index_bank, 7, sizeof index_bank);
+  rolling_buf[0] = 0x51;
+  carry[0] = 41;
+  assert(!q4_park_disk_open(e, root, 1 << 20, key, err, sizeof err));
+  assert(!q4_park_disk_save(e, prompt, Q4_MARK_EVERY - 1, 0, carry, 1));
+  assert(q4_park_disk_save(e, prompt, Q4_MARK_EVERY, 0, carry, 1536));
+  qp_stats first, both;
+  qp_store_stats(e->disk.store, &first);
+  // The first row in the next chunk completes the preceding MTP block.
+  deep[1][Q4_MARK_EVERY - 1] = 55;
+  index_bank[Q4_MARK_EVERY / 4 - 1] = 77;
+  rolling_buf[1] = 0x62;
+  carry[0] = 42;
+  assert(q4_park_disk_save(e, prompt, DEEP, 1, carry, 1536));
+  qp_store_stats(e->disk.store, &both);
+  assert(first.entries == 1 && both.entries == 2);
+  q4_park_disk_close(e);
+  assert(!q4_park_disk_open(e, root, 1 << 20, key, err, sizeof err));
+  memset(deep, 0, sizeof deep);
+  memset(index_bank, 0, sizeof index_bank);
+  memset(rolling_buf, 0, sizeof rolling_buf);
+  prompt[Q4_MARK_EVERY]++;
+  assert(q4_park_disk_resume(e, prompt, DEEP, 1536, &bank, carry) == Q4_MARK_EVERY);
+  assert(!bank && rolling_buf[0] == 0x51 && carry[0] == 41);
+  assert(deep[1][Q4_MARK_EVERY - 1] == 5 && !deep[1][Q4_MARK_EVERY]);
+  prompt[Q4_MARK_EVERY]--;
+  assert(q4_park_disk_resume(e, prompt, DEEP, 1536, &bank, carry) == DEEP);
+  assert(bank == 1 && rolling_buf[1] == 0x62 && carry[0] == 42);
+  assert(deep[0][0] == 3 && deep[0][DEEP - 1] == 3 && deep[1][DEEP - 1] == 5);
+  assert(deep[1][Q4_MARK_EVERY - 1] == 55 && index_bank[Q4_MARK_EVERY / 4 - 1] == 77);
+  assert(index_bank[0] == 7 && index_bank[DEEP / 4 - 1] == 7);
+
+  // A bad second record must leave the first one's state and pending row intact.
+  damage_increment(root, both.bytes - first.bytes);
+  assert(q4_park_disk_resume(e, prompt, DEEP, 1536, &bank, carry) == Q4_MARK_EVERY);
+  assert(!bank && carry[0] == 41 && deep[1][Q4_MARK_EVERY - 1] == 5);
+  assert(index_bank[Q4_MARK_EVERY / 4 - 1] == 7);
+  assert(q4_park_disk_save(e, prompt, DEEP, 1, carry, 1536));
+  damage_increment(root, first.bytes);
+  deep[0][0] = 123;
+  assert(!q4_park_disk_resume(e, prompt, DEEP, 1536, &bank, carry));
+  assert(deep[0][0] == 123);
+  qp_stats st;
+  qp_store_stats(e->disk.store, &st);
+  assert(st.corruptions == 2 && st.entries == 1);
+  q4_park_disk_close(e);
+
+  // An orphaned later segment must never be restored. With a small
+  // budget we can repair the first but must not evict it for the second.
+  assert(!q4_park_disk_open(e, root, 180000, key, err, sizeof err));
+  assert(!q4_park_disk_resume(e, prompt, DEEP, 1536, &bank, carry));
+  assert(q4_park_disk_save(e, prompt, Q4_MARK_EVERY, 0, carry, 1536));
+  qp_store_stats(e->disk.store, &st);
+  assert(st.entries == 1 && st.evictions == 1);
+  assert(!q4_park_disk_save(e, prompt, DEEP, 1, carry, 1536));
+  assert(q4_park_disk_resume(e, prompt, DEEP, 1536, &bank, carry) == Q4_MARK_EVERY);
+}
+
 int main(void) {
   qwen4_park_state *e = calloc(1, sizeof *e);
   assert(e);
@@ -462,6 +571,9 @@ int main(void) {
   qp_namespace_hash("qwen4", "test", "nvfp4-df-d0-b1-v0-m0-p0-sc0", 1, bad_key);
   memcpy(e->disk_key, bad_key, sizeof bad_key);
   assert(q4_park_disk_resume(e, ids, len + 4, len, &out_bank, carry) == 0);
+  q4_park_disk_close(e);
+  rm_store(tmpl, "qwen4-v1");
+  test_increments(e, tmpl, key);
   q4_park_free(e);
   rm_store(tmpl, "qwen4-v1");
 
