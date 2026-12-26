@@ -31,6 +31,84 @@ One greedy completion at each length retrieved the six-digit inventory number fo
 
 LastKV counts distinct tensor storage in the cache at chunk boundaries. The comparison counts 32 layers × 8 KV heads × 128 channels × two BF16 tensors per position. Both exclude weights and temporary memory. Loading took 6.35 s. Prefill covers the synchronized forward pass with input IDs on the GPU. Decode times just nine more IDs after the first. No swapouts during this reference run. These are single observations in PyTorch. The memory warrants a native experiment, but this one lookup leaves broader retrieval quality, chat, tool use and contexts beyond 32K untested.
 
+## Trained Qwen4 verification widths
+
+**Keep the stock width rule.** On December 26, 2026, stock DFlash2
+reached 310.22 tokens/s on three coding prompts and 252.29 on all seven
+non-copy prompts. Choosing three to eight rows using learned acceptance
+and measured costs changed the output on six of those seven prompts.
+Every coding and reasoning prompt diverged in both rounds. The same
+model and verifier can still make a different greedy decision at another
+batch width. These runs do not isolate the first arithmetic difference.
+
+The [64 timed runs](../benchmarks/qwen4-width-2026-12-26.csv) used fresh
+processes and reversed the order on the second round. Each policy
+repeated its own full 257-ID output on every prompt. The table gives
+**tokens/s** when all IDs matched stock and the **first differing ID
+index** (zero-based) otherwise. Rates pool 256 decode IDs per run over
+decode wall time, excluding prefill. Stock also matched the
+[previous trial](#trained-qwen4-single-row-routing) on every ID.
+
+| Prompt | Stock | Measured costs | Fitted acceptance | Both |
+| --- | ---: | ---: | ---: | ---: |
+| Module | 312.67 | diff 189 | diff 189 | diff 189 |
+| Sort | 297.06 | diff 65 | diff 53 | diff 53 |
+| Intervals | 321.96 | diff 140 | diff 16 | diff 140 |
+| Bicycle | 177.53 | 176.41 | 173.73 | 177.85 |
+| Letter | 164.62 | 164.65 | diff 161 | diff 161 |
+| Box counts | 284.19 | diff 145 | diff 67 | diff 67 |
+| Proof | 350.97 | diff 93 | diff 93 | diff 93 |
+| Repeated text | 1,041.77 | 1,036.49 | 1,042.26 | 1,035.65 |
+| Exact runs out of 16 | 16 | 6 | 4 | 4 |
+
+On the bicycle explanation, the combined policy disagreed with stock
+on 34 width decisions per run. It gained 1.6% in one round and lost
+1.2% in the other. The pooled 0.18% difference gives no clear win.
+The repeated text used nine copy blocks and one unchanged width
+decision per run. Including it would put both stock and the combined
+policy above 300 tokens/s on the two matching prompts.
+
+Mean times in milliseconds and peak decimal MB for the bicycle prompt,
+the only non-copy case with identical output across all policies, follow.
+Setup includes loading. Process and Metal memory overlap. All 28 probes
+and 64 timed runs had nominal thermal endpoints, normal memory pressure
+and zero swap-outs.
+
+| Policy | Setup | First ID | Decode | Full process | CPU | Peak MB | Metal MB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Stock | 381.0 | 71.6 | 1,442.0 | 1,972.8 | 578.7 | 1,275.7 | 22,035.5 |
+| Measured costs | 373.4 | 71.2 | 1,451.2 | 1,974.9 | 587.4 | 1,276.1 | 22,035.5 |
+| Fitted acceptance | 374.5 | 72.3 | 1,473.5 | 2,000.9 | 694.3 | 1,275.7 | 22,035.5 |
+| Both | 386.2 | 71.4 | 1,439.4 | 1,976.5 | 594.1 | 1,276.4 | 22,035.5 |
+
+### Width training and controls
+
+Use revision `0e1af3d89a91`, the [width driver](benchmarks.md#training-the-qwen4-verification-width)
+and the [same hardware, checkpoints, settings and hash conventions](#routing-trial-inputs).
+The ten training prompts yielded 853 full passes with 2,431 observed
+draft slots. On 993 slots from 389 calibration passes the full correction
+reduced mean log loss from 0.50025 to 0.47934. Separate timing probes
+measured 935 passes, including 470 width changes that discarded an
+encoding. Median retained-width costs for three through eight rows
+were 11.877, 12.917, 13.872, 15.215, 16.107 and 16.956 ms. The estimated
+width change cost was 0.010 ms.
+
+On 349 full passes from four more prompts the combined rule changed
+118 choices and projected a 1.6% gain. That estimate assumes the same
+token prefix and pass positions. Free generation broke that assumption.
+The CSV keeps every timing. Filter on `eligible` and pair each policy
+with stock on the same prompt and round. `selection` counts full-width
+opportunities and `w3` through `w8` count chosen widths. The stock
+binary has no such counters. Timing noise can change the cost fit.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Stock | `7f5c10227f3a9b955e2a2047f0a1d45290e02e68f1ca6da1b2903809f2c546e5` |
+| Width experiment | `9e6f989582fffdc8ebb855fff9a7c0c0a4d65ae12a8e9715b6b5b8a6c2bea899` |
+| Measured costs (`price`) | `76998138796e8d322f5e9136b8bc4c5da03af151e977e168bacc5bbb27c21d32` |
+| Fitted acceptance (`fit`) | `21659a6790bfe475ad476146d5cb906aead8d3378d5ae54512f45453d2775820` |
+| Combined (`both`) | `25ee8986058acc9f2ff0b4c0a632f1552b8fc50c9a3edaad3a7a2c06c3cb26a5` |
+
 ## Trained Qwen4 single-row routing
 
 **Keep stock DFlash2.** On December 26, 2026 the calibrated selector
