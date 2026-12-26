@@ -75,6 +75,8 @@ eight bits per symbol.
 
 ## Verification
 
+[Qwen3 and Qwen3.5 MoE results](experiments.md#exl3-on-qwen3-and-qwen35-moe) include copied drafts and plain decoding.
+
 [Adapter checks and timing samples](experiments.md#december-25-2026--exl3-on-qwen35-qwen38-and-qwen4) cover the published text models.
 
 [Results for Qwen3 0.6B and Llama 3.2 1B](experiments.md#december-25-2026--exl3-on-the-shared-decoder) cover the two published 4-bit files.
@@ -102,8 +104,9 @@ before reserving the GPU window.
    `tests/exl3_reference.py MODEL OUT/NAME/request.json REF`. This takes
    greedy steps and then replays Quench's generated IDs, so a different
    token pick never changes the history used to compare the next row.
-   On hosts with the Quench build router, run `quench-build exl3-reference
-   prepare` once, then `quench-build exl3-reference MODEL OUT/NAME/request.json REF`
+   On hosts with the Quench build router, run
+   `quench-build exl3-reference prepare` once, then
+   `quench-build exl3-reference MODEL OUT/NAME/request.json REF`
    from a trusted worktree with a public model under `~/models`. Put both
    output folders under `build/`. The queue reserves the CUDA worker for each job.
 3. Run `tests/exl3_compare.py compare OUT/NAME REF` in Quench's test
