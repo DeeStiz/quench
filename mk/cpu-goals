@@ -38,6 +38,7 @@ engine-abi-test
 http-body-test
 draft-config-test
 forward-trace-test
+block-path-test
 ple-tables-test
 q4-kv-scale-test
 q4-kv-store-test

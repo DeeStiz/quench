@@ -257,6 +257,10 @@ int qd_decoder_run(qd_decoder *d, uint32_t token, uint32_t count,
     return qd_dl_fail(d, "PLE tables are not set");
   if (d->kv_store || stage_profiling() || d->in_flight_count || stage_slots_busy())
     return qd_dl_run_serial(d, token, count, out, seconds);
+#ifdef QD_BLOCK_PROBE
+  if (probe_init(count + 1) || probe.mode != 'p' || probe.ids[0] != token)
+    return qd_dl_fail(d, "invalid plain probe");
+#endif
   uint32_t slot = 0;
   int encoded = 0; // the step for out[i] is encoded in slot
   variant *used = NULL;
@@ -293,6 +297,10 @@ int qd_decoder_run(qd_decoder *d, uint32_t token, uint32_t count,
       return -1;
     }
     token = out[i];
+#ifdef QD_BLOCK_PROBE
+    probe_record(i + 1, 'p', 1, 1, &token, qd_dl_now() - start);
+    token = probe.ids[i + 1];
+#endif
     slot = 1 - slot;
     if (seconds)
       seconds[i] = qd_dl_now() - start;
@@ -993,7 +1001,19 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
     if (c->gram)
       copy_add(c, tokens[0]);
   }
+#ifdef QD_BLOCK_PROBE
+  if (probe_init(max_tokens) || probe.ids[0] != first || !d->batch ||
+      d->constraint || d->sampling || resume_n || probe.mode == 'p')
+    return qd_dl_fail(d, "invalid greedy block probe");
+  int dense = probe.mode != 't' && probe.mode != 'r';
+#endif
   while (!stopped && n < max_tokens) {
+#ifdef QD_BLOCK_PROBE
+    double probe_start = qd_dl_now();
+    char route = dense ? probe.mode : probe.plan[n];
+    if (route != 'a')
+      c->pause = 0;
+#endif
     uint32_t remaining = max_tokens - n, pending = tokens[n - 1];
     if (d->batch)
       remaining = qd_verify_span(d->position, remaining);
@@ -1019,9 +1039,21 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
           copied = 0;
       }
     }
+#ifdef QD_BLOCK_PROBE
+    if (route == 'd' || route == 'm' || route == 's')
+      copied = 0;
+    if (route == 's' || (dense && route == 'c' && !copied))
+      count = 0;
+    if (dense)
+      full_copies = 0;
+#endif
     uint32_t bulk_inputs[BULK_ROWS] = {pending}, bulk = 0;
     if (copied == MAX_COPY && full_copies >= BULK_AFTER)
       bulk = bulk_rows(d, max_tokens - n, bulk_inputs + 1);
+#ifdef QD_BLOCK_PROBE
+    if (route == 'c')
+      bulk = 0;
+#endif
     if (bulk) {
       uint32_t picked[BULK_ROWS], start = d->position;
       // Submit what the last block still owes, as after the last block.
@@ -1049,6 +1081,9 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
       if (!residual)
         return qd_dl_fail(d, "unmapped residual buffer");
       memcpy(hidden, residual + (size_t)(rows - 1) * STREAMS, STREAMS * 2);
+#ifdef QD_BLOCK_PROBE
+      probe_record(n, 'b', bulk, rows, picked, qd_dl_now() - probe_start);
+#endif
       memcpy(tokens + n, picked, rows * sizeof *tokens);
       n += rows;
       stopped = emit_new(d, tokens + n - rows, rows);
@@ -1145,6 +1180,13 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
             ? qd_verify_width(df_conf, 3, count + 1, pre_rows, 0, 0.82,
                               qd_plan.slope, 0.020)
             : qd_dflash_choose_rows(df_conf, count + 1, pre_rows, d->sampling);
+#ifdef QD_BLOCK_PROBE
+        // The width depends on the last pass as well as confidence. A
+        // scheduled pass needs the width of the edge the optimizer priced.
+        if (probe.mode == 'r' && route == 'd' && probe.widths[n] >= 3 &&
+            probe.widths[n] <= count + 1)
+          opt_rows = probe.widths[n];
+#endif
         last_df_rows = opt_rows;
         count = opt_rows - 1;
         if (encoded && opt_rows != pre_rows) {
@@ -1222,6 +1264,14 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
       while (keep < count && verified[keep] == guesses[keep] &&
              !is_stop(d, guesses[keep]))
         ++keep;
+#ifdef QD_BLOCK_PROBE
+      char source = copied ? 'c' : !d->dflash ? 'm' : count ? 'd' : 's';
+      probe_record(n, source, count + 1, keep + 1, verified, qd_dl_now() - probe_start);
+      if (dense) {
+        keep = 0;
+        verified[0] = probe.ids[n];
+      }
+#endif
       if (keep < count && owe_restore(d, &o, start, history, inputs, keep + 1))
         return -1;
       if (d->dflash && o.block.restore_count) {

@@ -2,6 +2,93 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Qwen4 draft selection with hindsight
+
+On December 26, 2026, stock Quench decoded **311.1 tokens/s** across two
+coding prompts. Across those prompts plus prose and arithmetic, it decoded
+**258.4 tokens/s**. Giving an offline selector the stock answer and free
+access to both draft states projected **310.0 tokens/s** on the four.
+Charging 1 ms each time it changed strategy reduced that estimate to
+**296.7 tokens/s**. Keep the current defaults. The mixed schedule has
+no live implementation, and changing the block boundaries changed two
+of the five answers in the narrower replay.
+
+[Method](benchmarks.md#qwen4-block-selection-with-hindsight) ·
+[50 process records](../benchmarks/qwen4-blocks-2026-12-26.csv).
+All rates below count 256 IDs after the first ID. Stock and replay use
+the sum of decoded IDs divided by the sum of decode times from two
+fresh-process pairs in opposite order. Each projection uses the corresponding prompt's stock time,
+even when the unforced replay failed the ID check. The copy stress test is separate from both aggregates.
+
+| Prompt | Stock tokens/s | Measured replay tokens/s | DFlash2 resident estimate | Mixed estimate | Mixed with 1 ms switches |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Python TTL cache | 320.9 | 325.3 with fallback | 341.6 | 368.4 | 358.3 |
+| C merge sort | 301.8 | Excluded | 329.2 | 350.8 | 337.6 |
+| Bicycle explanation | 179.2 | 209.1 | 209.8 | 230.8 | 217.3 |
+| Box-count proof | 288.2 | Excluded | 318.3 | 332.7 | 320.0 |
+| Repeated text | 1,022.7 | 1,044.5 | 1,022.7 | 1,022.7 | 1,010.3 |
+
+- **Prose.** Both replays followed all 119 scheduled blocks, using 69
+  DFlash2 passes and 50 single rows. Both matched all 257 IDs. Decode
+  improved 16.7%, with mean time to first ID going from 72.7 to 73.2 ms.
+- **Code and arithmetic.** The cache matched every ID, but four of 59
+  blocks in each replay began at unplanned offsets and used the normal
+  policy. Both sort replays first differed at output ID 42, both proofs
+  at ID 130 (one-based). Stock and instrumented controls agreed on every ID. At zero-based offset 39 in sort, both paths verified eight
+  rows but emitted four and three IDs respectively. Local span matches
+  do not guarantee that the selected blocks compose into the same answer.
+- **Copy.** All ten scheduled blocks were already in the stock path,
+  including two bulk copies. Treat the small timing difference as noise.
+
+The resident schedule could use DFlash2, copies and single rows. It
+projected 288.3 tokens/s across the four non-copy prompts. To isolate
+the contribution of each extra strategy, repeat the mixed optimization in
+`tools/block_path.py` with allowed sets `dcsbm` and `dcsbp`. Adding MTP alone
+projected 308.6 tokens/s across the four prompts, adding plain pipelined
+decoding alone 290.2. The full mixed schedule had 163 switches and only
+110 ms to spare over 1,024 IDs at 300 tokens/s. Reoptimizing as the switch
+price rises puts the crossover near 0.73 ms per switch. State updates,
+prediction errors and selector latency would all spend that budget.
+
+### Reproducing the Qwen4 block trials
+
+Quench base `422fcb9` with the probe and driver in this change. The
+local binaries were built from the same native sources and carry build
+label `c818368`. Their hashes are below.
+M5 Max (40 GPU cores, 48 GiB), macOS 27.3.
+`Qwen4-35B-A3B-abliterated-oQ4-mtp` with `Qwen4-35B-A3B-DFlash2-r12`,
+eight DFlash2 verification rows at most, copy length seven with bulk copies,
+BF16 KV and prefill, chunks up to 2,048, no thinking or autotuning.
+Greedy fixed-length generation excludes loading, prompt processing and
+network service from decode. No general quality or sustained speed test
+was performed. An earlier trial discarded the planned verification widths
+on replay. The table uses only the corrected run.
+
+All 50 processes began and ended at nominal thermal state with normal
+memory pressure and no swap-outs. The largest process peak was 2,203,955,608
+bytes and the largest Metal allocation was 22,932,340,736 bytes. These
+measure different things. Forced probes covered 5,120 candidates in
+addition to the stock traces. Their elapsed times include rolling back
+to advance one reference ID at a time.
+
+In the CSV, `first_diff` is zero-based. `followed` compares starts, kinds
+and widths. Route counts use `d` for DFlash2, `s` for single, `c` for copy,
+`b` for bulk, `m` for MTP and `p` for plain. Each trace row gives projected
+time divided by stock time for all three policies. ID hashes use Python
+`json.dumps(ids).encode()`. The target digest hashes the seven binary
+SHA-256 digests in shard order.
+
+| Input or executable | SHA-256 |
+| --- | --- |
+| Target weights | `915fea802ef898a68a51f15f7042f8454fa5cc00d9377dae4b07d4cbb03d2364` |
+| Draft weights | `3c67d5be6236ff2dbd6c5f051849b708425d5c6965fe52a94f35353940136b76` |
+| Target config | `ceec6164f00a5817c3aa120c408bfbb42af26552eaeef853206939fb97d79766` |
+| Draft config | `62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f` |
+| Generator | `30c40a477c91ab6ca310cf078e90351cf31e36f7c77f446a37334852165468f2` |
+| Block probe | `e656377a7acc4dcf9db647aa6823b93960167f28a937b7cc3f2b835e056fb62d` |
+| Metal library | `857a080a409cad05acadfffe6044420e2c24388b2e4aac402125b208aefb4b15` |
+| Chat CLI | `579e518075033a676d1d1dce3ae4a2d6f91756881c46b0c49a462267940f0c15` |
+
 ## December 26, 2026: NemoChonk drafts past 2,048 positions
 
 Past 2,048 positions NemoChonk attends only to the keys its indexer picks. `make nemochonk-drafts-test` has the model write a file again, so that nearly every draft is right, from a 3,200-ID prompt and from a 2,000-ID one whose reply crosses that boundary. On the 48 GiB M5 Max (macOS 27.3) all 240 greedy IDs and the final BF16 logits equalled those without drafts, in every row.
