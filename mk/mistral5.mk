@@ -49,14 +49,14 @@ nemochonk-converted-check: build/mistral5_config_test build/quench
 	build/quench check "$(NEMOCHONK_MODEL)" || test $$? -eq 1
 
 mistral5-tokenizer-test: build/tokenizer_cli
-	$(PYTHON) -I tests/mistral5_tokenizer_test.py "$(MISTRAL5_MODEL)" build/tokenizer_cli
+	$(PYTHON) -I tests/mistral5_tokenizer_test.py "$(NEMOCHONK_MODEL)" build/tokenizer_cli
 
 mistral5-chat-test: build/chat_cli
-	$(PYTHON) -I tests/mistral5_chat_test.py "$(MISTRAL5_MODEL)" build/chat_cli
+	$(PYTHON) -I tests/mistral5_chat_test.py "$(NEMOCHONK_MODEL)" build/chat_cli
 
 # quench-server's Mistral 5 chat path over HTTP with no weights or GPU: the
 # stub engine (tests/server_stub_engine.c) records each prompt and replays
 # scripted output IDs; mistral-common 2.0.0rc1 is the oracle (tests only).
 .PHONY: mistral5-server-test
 mistral5-server-test: build/quench-server-stub
-	$(PYTHON) -I tests/mistral5_server_test.py build/quench-server-stub "$(MISTRAL5_MODEL)"
+	$(PYTHON) -I tests/mistral5_server_test.py build/quench-server-stub "$(NEMOCHONK_MODEL)"

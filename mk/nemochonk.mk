@@ -32,13 +32,16 @@ nemochonk-prefix-gpu-test: build/stream_cli build/stages.metallib
 build/expert_store_test: $(OBJ)/tests/expert_store_test.o $(OBJ)/src/expert_store.o
 	$(CC) $(LDFLAGS) $^ -lpthread -o $@
 
-.PHONY: expert-store-test nemochonk-ssd-test ssd-read-tool
+.PHONY: expert-store-test nemochonk-ssd-test nemochonk-drafts-test ssd-read-tool
 expert-store-test: build/expert_store_test
 	build/expert_store_test
 portable-test: expert-store-test
 
 nemochonk-ssd-test: build/stream_cli build/chat_cli build/stages.metallib
 	sh tests/qwen35_gpu_guard.sh $(PYTHON) -I tests/nemochonk_ssd_test.py "$(NEMOCHONK_MODEL)"
+
+nemochonk-drafts-test: build/stream_cli build/chat_cli build/tokenizer_cli build/stages.metallib
+	sh tests/qwen35_gpu_guard.sh $(PYTHON) -I tests/nemochonk_drafts_test.py "$(NEMOCHONK_MODEL)"
 
 # Apple's ways to read a file, timed (docs/experiments.md).
 ssd-read-tool: build/ssd_read_bench
