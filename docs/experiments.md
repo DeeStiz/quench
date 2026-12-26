@@ -2,6 +2,31 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## December 25, 2026: fast math functions in the main shaders
+
+**Dropped: no speed gain.** All shaders but `hc_short.metal` build with `-fno-fast-math -ffp-contract=off` (`STAGE_MATH` in the `Makefile`), which makes `exp`, `rsqrt` and similar functions take their slower, precise forms. This trial built them with `-fmetal-math-mode=safe -fmetal-math-fp32-functions=fast`. Across 42 shader files, calls to precise `exp` fell from 468 to 128 and to precise `rsqrt` from 237 to 21. The explicit multiply-adds stayed the same, 5,408 of each.
+
+GPU time to decode without drafts, median:
+
+| Model | IDs | Runs of each | Strict | Fast | Change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen4 35B-A3B oQ4 | 192 | 4 | 1,487 ms | 1,481 ms | 0.4% faster |
+| Qwen3.8 27B 4-bit | 160 | 3 | 4,769 ms | 4,786 ms | 0.4% slower |
+| Gemma 4 12B 4-bit | 160 | 3 | 2,517 ms | 2,572 ms | 2.2% slower |
+| LFM3-VL 2B 4-bit | 256 | 4 | 988 ms | 987 ms | same |
+| Nemotron Lightning 4-bit | 192 | 3 | 1,392 ms | 1,393 ms | same |
+| Muse Glimmer INT4 | 128 | 2 | 3,837 ms | 3,918 ms | 2.1% slower |
+
+The rule set before the run asked for at least 1% on Qwen4 or Qwen3.8 and no loss above 1% anywhere. Gemma 4's times rose steadily through its six runs in both libraries, and macOS reported a raised thermal state from there on, so its loss and Glimmer's are probably heat. A gain of 1% would still have shown on the first two. These functions run once per value in norms, activations and softmax, a small part of the work next to the matrix products.
+
+**Drafted Qwen4 is not a gain.** With its default MTP and copies, the fast library took 875 ms against 1,318 ms, because it wrote a different text: 146 IDs copied from the prompt instead of 47, and 67 model steps instead of 118.
+
+The texts parted on every model but Nemotron-H, on Qwen4 at the third ID. Accuracy was not measured, as there was no speed to trade it for.
+
+**How it was run.** Quench at `0c3938a` with two shader libraries, one GPU window on the 48 GiB M5 Max with macOS 27.3 on AC power, 1,500 prompt IDs from `docs/`, greedy, a fresh process per run in the order strict, fast, fast, strict after one discarded run. Swap stayed at 5.0 GiB. [Every sample](../benchmarks/shader-math-2026-12-25.csv) has its output IDs.
+
+**What else could come from the compiler.** Little: on Qwen3.8 and Glimmer the GPU was busy for 98 to 99% of the time spent decoding. That leaves 1 to 2% as the most that `-O3` or link-time optimization of the C code could save, so neither was tried.
+
 ## December 25, 2026: ftlc instead of clang
 
 **Not usable for Quench today.** [ftlc](https://github.com/rysana-os/ftlc) 0.4.22 is a new C23 and C++23 compiler. It builds the portable C faster than clang and the results are right, but the programs are mostly slower, and it can't build the engine:
