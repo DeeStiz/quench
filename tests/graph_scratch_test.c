@@ -59,8 +59,8 @@ static void remove_config(const char *name) {
 }
 
 static char error[512];
-static qd_op ops[4096];
-static_assert(NH_MAX_OPS <= 4096 && Q35_MAX_OPS <= 4096 && INK_MAX_OPS <= 4096);
+static qd_op ops[Q35_MAX_OPS];
+static_assert(NH_MAX_OPS <= Q35_MAX_OPS && INK_MAX_OPS <= Q35_MAX_OPS);
 
 // ---- The three builders behind one interface -----------------------------------
 

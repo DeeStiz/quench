@@ -169,6 +169,38 @@ static uint32_t trellis_linear(qd_model *m, uint32_t x, const affine *a,
   return y;
 }
 
+// EXL3 keeps one rotation and one FP32 product per selected expert. The
+// routed gate and up read a token row eight times, each with a different
+// expert's factors. The down projection already has one row per slot.
+static uint32_t exl3_linear(qd_model *m, const affine *a, uint32_t x, uint32_t rows,
+                            uint32_t ids, uint32_t expand, uint32_t out) {
+  uint32_t k = a->k, n = a->n;
+  if (a->offsets)
+    rows *= Q4_TOP_EXPERTS;
+  if (!out)
+    out = qd_db_alloc(m, (uint64_t)tile_rows(rows) * n * 2);
+  if (a->plain == QD_TYPE_F16) {
+    OP(m, "decoder_f16_linear", B(x, a->w, out), P(k, n), (n + 3) / 4, rows, 1, 128);
+  } else if (a->plain == QD_TYPE_BF16) {
+    OP(m, "skinny", B(x, a->w, out), P(k, n), n, rows, 1, 32);
+  } else {
+    uint32_t rot = qd_db_alloc(m, (uint64_t)rows * k * 4);
+    uint32_t dots = qd_db_alloc(m, (uint64_t)rows * n * 4);
+    if (a->offsets) {
+      OP(m, "exl3_expert_input", B(x, a->s, ids, rot), P(k, expand), k / 128, rows, 1, 128);
+      OP(m, "exl3_expert_product", B(rot, a->w, ids, a->offsets, dots), P(k, n),
+         n / 16, rows, 1, 128);
+      OP(m, "exl3_expert_output", B(dots, a->b, ids, out), P(n), n / 128, rows, 1, 128);
+    } else {
+      OP(m, "exl3_input", B(x, a->s, rot), P(k), k / 128, rows, 1, 128);
+      OP(m, "exl3_product", B(rot, a->w, dots), P(k, n, a->exl3_bits2, a->book),
+         n / 16, rows, 1, 128);
+      OP(m, "exl3_output", B(dots, a->b, out), P(n), n / 128, rows, 1, 128);
+    }
+  }
+  return out;
+}
+
 // Stage.linear for up to eight rows outside verification: window
 // projections in hyper blocks; for one row, row kernels or affine_vector;
 // for more, the short batched kernels (attention projections only here).
@@ -243,6 +275,8 @@ uint32_t qd_db_linear_rows(qd_model *m, uint32_t x, const affine *a,
 // attention; callers pass 0 for the delta a and b projections.
 uint32_t qd_db_linear_rows_nax(qd_model *m, uint32_t x, const affine *a,
                                 int window, uint32_t rows, int nax) {
+  if (m->exl3)
+    return exl3_linear(m, a, x, rows, 0, 0, 0);
   if (a->code)
     return trellis_linear(m, x, a, rows, 0, NULL);
   uint32_t y = qd_db_alloc(m, (uint64_t)PADDED * a->n * (window ? 4 : 2));
@@ -353,6 +387,8 @@ static void narrow_projection(qd_model *m, uint32_t x, uint32_t w, uint32_t y,
 // verification, padded to 32-row tiles.
 uint32_t qd_db_linear_large(qd_model *m, uint32_t x, const affine *a,
                              uint32_t rows, int where) {
+  if (m->exl3)
+    return exl3_linear(m, a, x, rows, 0, 0, 0);
   if (a->code)
     return trellis_linear(m, x, a, rows, 0, NULL);
   uint32_t padded = tile_rows(rows), k = a->k, n = a->n;
@@ -486,7 +522,11 @@ static hyper_out hyper_large(qd_model *m, const hyper *h, uint32_t x,
   if (h->has_inject) {
     const affine *a = &h->inject;
     uint32_t injection;
-    if (a->bits == 8 && a->n == 4 && a->k == STREAMS && a->group == 64) {
+    if (m->exl3) {
+      uint32_t inject = exl3_linear(m, a, norm, rows, 0, 0, 0);
+      injection = injection_to ? injection_to : inject;
+      FLAT(m, "hc_injection", B(inject, injection), rows * 4, P(rows * 4));
+    } else if (a->bits == 8 && a->n == 4 && a->k == STREAMS && a->group == 64) {
       injection = injection_to ? injection_to : qd_db_alloc(m, rows * 4 * 2);
       OP(m, "hc_prefill_inject_q8", B(norm, a->w, a->s, a->b, injection), NONE,
          4, rows, 1, 256);
@@ -509,7 +549,9 @@ hyper_out qd_db_hyper_rows(qd_model *m, const hyper *h, uint32_t x,
                             const uint32_t *write, uint32_t residual_to,
                             uint32_t mixed_to, uint32_t injection_to,
                             uint32_t rows) {
-  if (rows > 8)
+  // The short fused kernels assume MLX Q8. The generic path also works
+  // for a single row of EXL3's unquantized hyper-connection projections.
+  if (rows > 8 || m->exl3)
     return hyper_large(m, h, x, write, residual_to, mixed_to, injection_to,
                        rows);
   hyper_out out = {0};
@@ -728,6 +770,8 @@ uint32_t qd_db_normalized_rows(qd_model *m, uint32_t x, uint32_t weight,
 void qd_db_append_rows(qd_model *m, const attention *a, uint32_t k,
                         uint32_t value, uint32_t raw, uint32_t pos,
                         uint32_t start, uint32_t rows, uint32_t stride) {
+  if (m->exl3)
+    stride = 640;
   if (m->reserve && m->reserve(m->reserve_ctx, start + rows)) {
     qd_db_fail(m, "no memory for position %u of the conversation", start + rows);
     return;
@@ -1262,7 +1306,7 @@ static void trellis_moe(qd_model *m, const moe *e, uint32_t x, uint32_t out,
   trellis_routes routes = {.ids = ids};
   // Amortize the sort and partial expert tiles on longer prompts. Reuse
   // the same slot permutation for both projections, with no activation copy.
-  if (rows >= 128) {
+  if (!m->exl3 && rows >= 128) {
     uint32_t ordinal = qd_db_alloc(m, rows * 8 * 4), counts = qd_db_alloc(m, 256 * 4);
     uint32_t base = qd_db_alloc(m, 256 * 4);
     // Each of 256 experts needs at most seven padding slots.
@@ -1285,11 +1329,19 @@ static void trellis_moe(qd_model *m, const moe *e, uint32_t x, uint32_t out,
   uint32_t result[2];
   for (unsigned shared = 0; shared < 2; ++shared) {
     const affine *a = shared ? e->shared : e->expert;
-    uint32_t both = trellis_linear(m, x, &a[0], rows, shared ? 0 : 1, &routes);
     uint32_t count = rows * (shared ? 1 : 8) * 512;
-    uint32_t hidden = qd_db_alloc(m, count * 2);
-    FLAT(m, "tq_glu", B(both, hidden), count, P(count));
-    result[shared] = trellis_linear(m, hidden, &a[2], rows, shared ? 0 : 2, &routes);
+    if (m->exl3) {
+      uint32_t g = exl3_linear(m, &a[0], x, rows, ids, 1, 0);
+      uint32_t u = exl3_linear(m, &a[1], x, rows, ids, 1, 0);
+      uint32_t hidden = qd_db_alloc(m, count * 2);
+      FLAT(m, "swiglu", B(g, u, hidden), count, P(count));
+      result[shared] = exl3_linear(m, &a[2], hidden, rows, ids, 0, 0);
+    } else {
+      uint32_t both = trellis_linear(m, x, &a[0], rows, shared ? 0 : 1, &routes);
+      uint32_t hidden = qd_db_alloc(m, count * 2);
+      FLAT(m, "tq_glu", B(both, hidden), count, P(count));
+      result[shared] = trellis_linear(m, hidden, &a[2], rows, shared ? 0 : 2, &routes);
+    }
   }
   FLAT(m, "tq_combine", B(result[0], probs, result[1], gate, out),
        rows * HIDDEN, P(rows));
@@ -1297,7 +1349,7 @@ static void trellis_moe(qd_model *m, const moe *e, uint32_t x, uint32_t out,
 
 void qd_db_moe_block(qd_model *m, const moe *e, uint32_t x, uint32_t out,
                       uint32_t rows) {
-  if (e->expert[0].code) {
+  if (m->exl3 || e->expert[0].code) {
     trellis_moe(m, e, x, out, rows);
     return;
   }
@@ -1378,6 +1430,8 @@ void qd_db_moe_block(qd_model *m, const moe *e, uint32_t x, uint32_t out,
 // NativePLE._project.
 static uint32_t ple_project(qd_model *m, uint32_t x, const affine *a,
                             uint32_t rows) {
+  if (m->exl3)
+    return exl3_linear(m, a, x, rows, 0, 0, 0);
   if (a->code)
     return trellis_linear(m, x, a, rows, 0, NULL);
   if (rows > 8) {
@@ -1426,7 +1480,10 @@ static uint32_t ple_block(qd_model *m, uint32_t hidden, uint32_t start,
   uint64_t padded = rows > 8 ? tile_rows(rows) : PADDED;
   uint32_t embedding = qd_db_alloc(m, (rows > 8 ? padded : rows) * HIDDEN * 2);
   uint32_t packed = m->ple_slot ? p->packed_alt : p->packed;
-  if (m->ple_row == QD_PLE_ROW_Q4)
+  uint32_t bits = q4_exl3_ple_bits(m->ple_row);
+  if (bits)
+    OP(m, "exl3_ple", B(packed, p->scale, embedding), P(bits, rows), rows * 16, 1, 1, 128);
+  else if (m->ple_row == QD_PLE_ROW_Q4)
     FLAT(m, "ple_dequantize", B(packed, p->scale, embedding), rows * HIDDEN, P(rows));
   else
     FLAT(m, m->ple_row == QD_PLE_ROW_BF16 ? "ple_rows_bf16" : "ple_rows_q8_0",
@@ -1453,10 +1510,30 @@ static uint32_t ple_block(qd_model *m, uint32_t hidden, uint32_t start,
   return output;
 }
 
+void qd_db_embed(qd_model *m, uint32_t ids, uint32_t out, uint32_t rows, uint32_t copies) {
+  if (m->exl3)
+    OP(m, "exl3_embed_tokens", B(ids, m->embed[0], m->embed[1], out),
+       P(HIDDEN, m->embed[2], copies), HIDDEN / 256, rows, 1, 256);
+  else
+    FLAT(m, "vocab_embed_q8", B(ids, m->embed[0], m->embed[1], m->embed[2], out),
+         rows * HIDDEN, P(rows, copies));
+}
+
 // Precompute each row's 32 activation sums once for all vocabulary IDs.
 // The one-token and batched targets then share the same Q6 arithmetic.
 void qd_db_fast_head(qd_model *m, uint32_t x, uint32_t out, uint32_t limit,
                       uint32_t start, uint32_t rows) {
+  if (m->exl3) {
+    // A single prompt tail or a block of eight aligned verifier rows.
+    if (start) {
+      uint32_t count = rows * HIDDEN, selected = qd_db_alloc(m, count * 2);
+      FLAT(m, "checkpoint_select_u16", B(x, selected), count, P(count, start / rows));
+      x = selected;
+    }
+    // The head always emits full rows. The sampler applies the draft limit.
+    exl3_linear(m, &m->exl3_head, x, rows, 0, 0, out);
+    return;
+  }
   static const char *const heads[QD_VERIFY_ROWS + 1] = {
       [1] = "vocab_project_q6_fast_r1", [2] = "vocab_project_q6_fast_r2",
       [3] = "vocab_project_q6_fast_r3", [4] = "vocab_project_q6_fast_r4",
@@ -1471,7 +1548,7 @@ void qd_db_fast_head(qd_model *m, uint32_t x, uint32_t out, uint32_t limit,
 // Prefill projects only the final row. Single-row verification and the
 // masked two-row plan use this same one-row interface.
 void qd_db_head_project(qd_model *m, uint32_t rows, uint32_t row) {
-  if (m->fast_decode && rows < 6)
+  if (m->exl3 || (m->fast_decode && rows < 6))
     qd_db_fast_head(m, m->mixed, m->scores, VOCAB, row, 1);
   else if (rows >= 6)
     OP(m, "vocab_project_q6_nax",
@@ -1567,9 +1644,7 @@ static int build_trunk(qd_model *m, uint32_t position, uint32_t bank,
   m->op_count = 0;
   m->verify_rows = verify;
   m->capture = verify && rows > 1;
-  FLAT(m, "vocab_embed_q8", B(m->ids, m->embed[0], m->embed[1], m->embed[2],
-                              m->embedded),
-       rows * HIDDEN, P(rows, 4));
+  qd_db_embed(m, m->ids, m->embedded, rows, 4);
   uint32_t streams = m->embedded;
   const uint32_t write[2] = {m->output, m->gate};
   const uint32_t *incoming = NULL;
@@ -1641,7 +1716,7 @@ static int build_trunk(qd_model *m, uint32_t position, uint32_t bank,
         [3] = "vocab_project_q6_three", [4] = "vocab_project_q6_four",
         [5] = "vocab_project_q6_n_5", [6] = "vocab_project_q6_n_6",
         [7] = "vocab_project_q6_n_7", [8] = "vocab_project_q6_n_8"};
-    if (batch && m->fast_decode)
+    if (batch && (m->fast_decode || m->exl3))
       qd_db_fast_head(m, m->mixed, batch, VOCAB, 0, rows);
     else if (batch)
       OP(m, heads[rows], B(m->mixed, m->head[0], m->head[1], m->head[2], batch),
@@ -1699,7 +1774,9 @@ void qd_model_fast_decode(qd_model *m, int on) {
   m->fast_decode = on;
 }
 
-int qd_model_has_trellis(const qd_model *m) { return m->trellis; }
+int qd_model_has_trellis(const qd_model *m) { return m->trellis || m->exl3; }
+
+int qd_model_has_exl3(const qd_model *m) { return m->exl3; }
 
 void qd_model_matrix_verify(qd_model *m, int on) {
   m->matrix_verify = on;

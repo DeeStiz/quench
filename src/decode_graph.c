@@ -20,6 +20,16 @@ static const qd_signature signatures[] = {
   {"affine_staged_" #NAME "_glu_dual32", 11, BIT(4), SPAN(1, 3) | SPAN(7, 9)},
     QD_GGML_TYPES(X)
 #undef X
+    {"exl3_input", 3, BIT(2), 0},
+    {"exl3_product", 3, BIT(2), 0},
+    {"exl3_output", 3, BIT(2), 0},
+    {"decoder_f16_embed", 3, BIT(2), 0},
+    {"decoder_f16_linear", 3, BIT(2), 0},
+    {"exl3_expert_input", 4, BIT(3), 0},
+    {"exl3_expert_product", 5, BIT(4), 0},
+    {"exl3_expert_output", 4, BIT(3), 0},
+    {"exl3_embed_tokens", 4, BIT(3), 0},
+    {"exl3_ple", 3, BIT(2), 0},
     {"tq_slots", 5, BIT(4), 0},
     {"tq_batch_16", 7, BIT(6), BIT(1)},
     {"tq_batch_20", 7, BIT(6), BIT(1)},

@@ -1,5 +1,6 @@
 // Forward graph of the shared decoder. See decoder_graph.h.
 #include "decoder_graph.h"
+#include "exl3.h"
 #include "muse_glimmer_graph.h"
 
 #include <stdio.h>
@@ -13,11 +14,6 @@
           sizeof(params) / sizeof(uint32_t), gx, gy, gz, width)
 
 static const qd_signature k_signatures[] = {
-    {"exl3_input", 3, BIT(2), 0},
-    {"exl3_product", 3, BIT(2), 0},
-    {"exl3_output", 3, BIT(2), 0},
-    {"decoder_f16_embed", 3, BIT(2), 0},
-    {"decoder_f16_linear", 3, BIT(2), 0},
     {"decoder_kv_heads", 6, BIT(4) | BIT(5), 0},
     {"decoder_heads", 4, BIT(3), 0},
     {"decoder_residual_norm", 4, BIT(0) | BIT(3), 0},
@@ -75,16 +71,12 @@ static void emit_affine(qd_graph *g, const qd_op *op, uint32_t x, const qd_decod
 static void project(const qd_decoder_graph *f, qd_graph *g, uint32_t x, qd_decoder_matrix w,
                     uint32_t y, uint32_t K, uint32_t N, uint32_t rows) {
   qd_op op = {0};
-  if (w.exl3_bits2) {
-    EMIT(g, "exl3_input", B(x, w.scales, f->exl3_input), B(K), K / 128, rows, 1, 128);
-    EMIT(g, "exl3_product", B(f->exl3_input, w.weight, f->exl3_product),
-         B(K, N, w.exl3_bits2, w.exl3_book), N / 16, rows, 1, 128);
-    EMIT(g, "exl3_output", B(f->exl3_product, w.biases, y), B(N), N / 128, rows, 1, 128);
-  } else if (w.half_weight)
-    EMIT(g, "decoder_f16_linear", B(x, w.weight, y), B(K, N), up(N, 4), rows, 1, 128);
-  else if (!w.format.bits)
-    qd_op_linear(g, x, w.weight, y, K, N, rows);
-  else if (K % 512u) // the kernels for a few rows take whole runs of 512 inputs
+  if (!w.format.bits) {
+    qd_matrix m = {w.weight, w.scales, w.biases,
+                   w.exl3_bits2 ? QD_EXL3_PACKED + w.exl3_bits2 : w.half_weight ? QD_EXL3_F16 : 0,
+                   w.exl3_book};
+    qd_exl3_project(g, m, x, y, K, N, rows, f->exl3_input, f->exl3_product);
+  } else if (K % 512u) // the kernels for a few rows take whole runs of 512 inputs
     g->failed |= qd_matrix_tile(g, x, qd_decoder_shared_matrix(w), y, K, N, rows, N, 0) != 0;
   else if (qd_affine_project(w.format, K, N, rows, &op))
     g->failed = 1;
@@ -95,11 +87,9 @@ static void project(const qd_decoder_graph *f, qd_graph *g, uint32_t x, qd_decod
 static void embed(const qd_decoder_graph *f, qd_graph *g, uint32_t x, uint32_t rows) {
   const qd_decoder_matrix *w = &f->embed;
   qd_op op = {0};
-  if (w->half_weight)
-    EMIT(g, "decoder_f16_embed", B(f->io_ids, w->weight, x), B(f->c.hidden),
-         up(f->c.hidden, 128), rows, 1, 128);
-  else if (!w->format.bits)
-    qd_op_embed(g, f->io_ids, w->weight, x, f->c.hidden, rows);
+  if (!w->format.bits)
+    qd_exl3_embed(g, (qd_matrix){.weight = w->weight, .bits = w->half_weight ? QD_EXL3_F16 : 0},
+                  f->io_ids, x, f->c.hidden, rows);
   else if (qd_affine_embed(w->format, f->c.hidden, rows, 0.0f, &op))
     g->failed = 1;
   else
@@ -351,7 +341,8 @@ int qd_decoder_graph_build(qd_decoder_graph *f, uint32_t start, uint32_t rows,
     uint64_t width = H > Q ? H : Q;
     if (widest > width)
       width = widest;
-    uint64_t logits = (verify ? m : 1) * V;
+    width = (width + 127u) & ~127ull;
+    uint64_t logits = (verify ? m : 1) * ((V + 127ull) & ~127ull);
     f->exl3_input = take(f, m * width * sizeof(float));
     f->exl3_product = take(f, (m * width > logits ? m * width : logits) * sizeof(float));
   }

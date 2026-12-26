@@ -1,5 +1,5 @@
 // Qwen3.5 architecture adapter (QD_ARCH_QWEN35): GatedDeltaNet + gated GQA
-// attention hybrid with a dense SiLU-GLU MLP and BF16 or affine weights, plus the
+// attention hybrid with a dense SiLU-GLU MLP and BF16, affine or EXL3 weights, plus the
 // optional ACE-Music or Sabi LoopRes sidecar (src/qwen35.h). Implements
 // qd_qwen35_adapter_ops over the shared Metal 4 runtime (stage_device.m),
 // the barrier planner (decode_graph.c) and the op helpers in layer_ops.c.
@@ -27,6 +27,7 @@
 #include "affine_format.h"
 #include "block_draft_run.h"
 #include "copy_draft.h"
+#include "exl3.h"
 #include "graph_cache.h"
 #include "hardware.h"
 #include "logit_sampler.h"
@@ -60,7 +61,7 @@ typedef struct {
   q35_forward f;
   q35_manifest m;
   uint32_t *handles; // per manifest tensor
-  qd_weights *weights; // a GGUF model's
+  qd_weights *weights; // GGUF or EXL3
   int opened, failed;          // opened: owns the stage device
   qd_stage_session *session;   // borrowed stage device, or NULL
   double bind_s, prewarm_s;
@@ -146,17 +147,25 @@ static int copy_tensors(q35_engine *e, int fd, const span_entry *list, uint32_t 
   return st;
 }
 
-// The shared binder's buffers, which knows how a GGUF file stores its tensors.
-static int bind_gguf(q35_engine *e) {
+// The shared binder reads packed GGUF and EXL3 arrays in their file layout.
+static int bind_checkpoint(q35_engine *e) {
   const q35_manifest *m = &e->m;
-  if (!(e->weights = qd_weights_bind_packed(m->checkpoint, QD_BACKBONE, e->f.error,
-                                            sizeof e->f.error)))
+  e->weights = e->f.c.exl3 ? qd_weights_bind_selected(m->checkpoint, QD_BACKBONE, q35_exl3_keep,
+                                                      e->f.error, sizeof e->f.error)
+                           : qd_weights_bind_packed(m->checkpoint, QD_BACKBONE,
+                                                    e->f.error, sizeof e->f.error);
+  if (!e->weights)
     return -1;
   for (uint32_t i = 0; i < qd_weights_count(e->weights); ++i) {
     const qd_bound_tensor *b = qd_weights_tensor(e->weights, i);
     const q35_tensor *t = q35_manifest_find(m, b->name);
-    if (t)
-      e->handles[t - m->tensors] = b->handle;
+    if (!t)
+      continue;
+    uint32_t *handle = &e->handles[t - m->tensors];
+    *handle = b->handle;
+    if (e->f.c.exl3 && q35_exl3_convert(b->name, b->rank, b->dtype) &&
+        qd_exl3_bf16(b, handle, e->f.error, sizeof e->f.error))
+      return -1;
   }
   return 0;
 }
@@ -174,7 +183,7 @@ static int bind_weights(q35_engine *e, const char *directory) {
   }
   if (m->checkpoint) {
     free(list);
-    return bind_gguf(e);
+    return bind_checkpoint(e);
   }
   int st = 0;
   for (uint32_t f = 0; f < m->file_count && !st; ++f) {
@@ -230,6 +239,13 @@ static int bind_tensor(q35_engine *e, uint32_t *out, qd_matrix *matrix,
   va_start(ap, fmt);
   vsnprintf(name, sizeof name, fmt, ap);
   va_end(ap);
+  if (matrix && e->f.c.exl3) {
+    char *suffix = strrchr(name, '.');
+    if (!suffix || strcmp(suffix, ".weight"))
+      return fail(e->f.error, sizeof e->f.error, "invalid EXL3 module %s", name);
+    *suffix = 0;
+    return qd_exl3_bind_matrix(e->weights, name, matrix, e->f.error, sizeof e->f.error);
+  }
   const q35_tensor *t = q35_manifest_find(&e->m, name);
   if (!t || !t->role)
     return fail(e->f.error, sizeof e->f.error, "missing Qwen3.5 tensor %s", name);
@@ -283,9 +299,8 @@ static int bind_roles(q35_engine *e) {
   int err = need_matrix(e, &e->f.embed, "%sembed_tokens.weight", P) ||
             need(e, &e->f.norm_f, "%snorm.weight", P);
   e->f.head = e->f.embed;
-  if (!err && !c->tied)
-    err = need_matrix(e, &e->f.head, "lm_head.weight") &&
-          need_matrix(e, &e->f.head, "language_model.lm_head.weight");
+  if (!err && e->m.head[0])
+    err = need_matrix(e, &e->f.head, "%s", e->m.head);
   for (uint32_t l = 0; l < c->layers && !err; ++l) {
     q35_layer *L = &e->f.layer[l];
 #define M(field, suffix) need_matrix(e, &L->field, "%slayers.%u." suffix, P, l)
@@ -388,6 +403,7 @@ static int bind_draft(q35_engine *e) {
     return -1;
   e->draft.embed = e->f.embed;
   e->draft.head = e->f.head;
+  e->draft.exl3 = e->f.c.exl3;
   e->f.draft = &e->draft;
   return 0;
 }
@@ -1021,6 +1037,8 @@ static int q35_stream(qd_adapter *a, const qd_engine_request *q,
   r->reuse_source = QD_REUSE_NONE;
   if (q->turn_out)
     *q->turn_out = NULL;
+  if (e->f.c.exl3 && q->vision)
+    return fail(e->f.error, sizeof e->f.error, "Qwen3.5 EXL3 accepts text only");
   const qd_turn_state *ts = q->resume_turn;
   if (ts) {
     if (e->failed ||

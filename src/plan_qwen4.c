@@ -8,6 +8,8 @@
 #include "decode_graph.h"
 #include "dflash.h"
 #include "qwen4_config.h"
+#include "exl3.h"
+#include "ple_layout.h"
 #include "qwen4_mlx.h"
 #include "qwen4_park.h"
 #include "model_plan_internal.h"
@@ -70,8 +72,15 @@ static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   p->largest_buffer = b.largest;
   p->weight_buffers = b.buffers;
   int mlx = 0, scale = 0;
+  int exl3 = qd_exl3_config(s->config);
   for (uint32_t i = 0, n = qd_checkpoint_count(s->checkpoint); i < n; ++i) {
     const qd_tensor *t = qd_checkpoint_tensor(s->checkpoint, i);
+    if (exl3 && qd_q4_exl3_bf16(t->name, t->dtype)) {
+      if (t->component == QD_BACKBONE)
+        converted(p, t->bytes);
+      if (t->component == QD_MTP && o->depth)
+        p->draft_weights += qd_pg(t->bytes);
+    }
     if (t->component != QD_BACKBONE)
       continue;
     if (qd_mlx_name(t->name)) {
@@ -241,14 +250,22 @@ static int builder_scratch(const qd_plan_source *s, const qd_plan_settings *o,
     return -1;
   }
   int mlx = 0, scale = 0, rc = 0;
+  int exl3 = qd_exl3_config(s->config);
   for (uint32_t i = 0, n = qd_checkpoint_count(s->checkpoint); i < n && !rc; ++i) {
     const qd_tensor *t = qd_checkpoint_tensor(s->checkpoint, i);
-    if (t->component == QD_PLE && ends_with(t->name, ".ngram_embedding.weight") && t->rows)
+    if (t->component == QD_PLE && t->rows &&
+        (ends_with(t->name, ".ngram_embedding.weight") ||
+         (exl3 && ends_with(t->name, ".ngram_embedding.shard_0.trellis"))))
       rc = qd_model_set_ple_row(m, t->bytes / t->rows);
     if (t->component != QD_BACKBONE && !(o->depth && t->component == QD_MTP))
       continue;
     char renamed[320];
     const char *name = t->name;
+    if (!qd_q4_valid_offsets(name, t->stored)) {
+      snprintf(error, size, "unexpected expert offsets %s", name);
+      qd_model_free(m);
+      return 1;
+    }
     if (t->component == QD_BACKBONE && qd_mlx_name(name)) {
       mlx = 1;
       scale |= contains(name, ".ple_embedding.ngram_embedding.weight_scale");
@@ -286,8 +303,10 @@ static int builder_scratch(const qd_plan_source *s, const qd_plan_settings *o,
     if (remainder && !quantized_group(s->checkpoint, t->name))
       remainder = 0; // binder copies unaligned non-quantized tensors
     rc = plan_bind_tensor(m, &st, name, bytes, remainder);
-    if (!rc && t->in_place) // the type picks the kernels
-      qd_db_set_meta(m, name, t->dtype, t->rank, t->rows, t->columns);
+    if (!rc && (t->in_place || exl3)) {
+      uint8_t dtype = exl3 && qd_q4_exl3_bf16(name, t->dtype) ? QD_TYPE_BF16 : t->dtype;
+      qd_db_set_meta(m, name, dtype, t->rank, t->rows, t->columns);
+    }
     if (!rc && contains(name, ".self_attn.indexer.index_qk_proj.") &&
         (ends_with(name, ".weight") || ends_with(name, ".scales") ||
          ends_with(name, ".biases")) &&
@@ -535,7 +554,15 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
                        2 * qd_pg(QD_VERIFY_ROWS * Q4_DELTA_QKV * 2) +
                        2 * qd_pg(QD_VERIFY_ROWS * Q4_LINEAR_VALUE_HEADS * 8));
   uint64_t rows = qd_max64(k, 8), tile = qd_round_up(rows, 32);
-  state += 2 * qd_pg(1280 * rows); // PLE packed rows
+  uint64_t ple_row = QD_PLE_ROW_Q4;
+  if (qd_exl3_config(s->config)) {
+    qd_ple_tables tables;
+    if (qd_ple_tables_read(s->directory, &tables, error, size))
+      return -1;
+    ple_row = tables.row;
+    qd_ple_tables_free(&tables);
+  }
+  state += 2 * qd_pg(QD_PLE_HEADS * ple_row * rows);
   static const uint64_t widths[] = {4, 16384, 4, 16384, 4096, 8, 4096, 16384, 16384};
   for (size_t i = 0; i < sizeof widths / sizeof *widths; ++i)
     state += qd_pg(tile * widths[i]);

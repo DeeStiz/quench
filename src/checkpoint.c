@@ -1,5 +1,6 @@
 // Safetensors checkpoint index; see checkpoint.h. All payloads stay on disk.
 #include "checkpoint.h"
+#include "exl3_banks.h"
 #include "gguf.h"
 #include "gguf_model.h"
 
@@ -454,7 +455,7 @@ static int index_shards(context *x, qd_checkpoint *c, json_t *map) {
   }
   size_t n = json_object_size(files);
   if (!status) {
-    c->shards = calloc(n ? n : 1, sizeof *c->shards);
+    c->shards = calloc(n + 1, sizeof *c->shards);
     if (!c->shards)
       status = bad(x, "out of memory indexing shards");
   }
@@ -473,6 +474,36 @@ static int index_shards(context *x, qd_checkpoint *c, json_t *map) {
     status = read_shard(x, c, i, map);
   if (!status && c->count != json_object_size(map))
     status = bad(x, "missing indexed tensors");
+  // The Qwen4 EXL3 index omits the separately published PLE tables. Only
+  // accept the n-gram namespace from that file, after checking the full map.
+  if (!status && !x->draft && json_object_get(map, "model.language_model.embed_tokens.signs") &&
+      json_object_get(map, "model.language_model.embed_tokens.trellis")) {
+    const char *file = "ngram_embedding.safetensors";
+    const char *prefix = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.";
+    uint32_t first = c->count;
+    if (!json_object_get(map, "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.trellis")) {
+      uint32_t shard = c->shard_count;
+      if (!(c->shards[shard] = strdup(file)))
+        return bad(x, "out of memory indexing %s", file);
+      ++c->shard_count;
+      if (read_shard(x, c, shard, NULL))
+        return -1;
+    }
+    for (uint32_t i = 0; i < c->count; ++i) {
+      qd_tensor *t = &c->tensors[i];
+      if (strncmp(t->name, prefix, strlen(prefix))) {
+        if (i >= first)
+          return bad(x, "%s: unexpected sidecar tensor %s", file, t->name);
+        continue;
+      }
+      if (!strncmp(t->name + strlen(prefix), "shard_", 6)) {
+        c->payload[t->component] -= t->bytes;
+        t->component = QD_PLE;
+        c->payload[QD_PLE] += t->bytes;
+      }
+    }
+    status = qd_exl3_banks(c->tensors, &c->count, x->error, x->size);
+  }
   return status;
 }
 

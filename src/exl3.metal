@@ -34,8 +34,10 @@ kernel void exl3_output(device const float *product, device const half *sv, devi
                         PARAM, GRID, TID) {
   threadgroup float block[128];
   uint col = g.x * 128 + t;
-  ulong i = ulong(g.y) * p[0] + col;
-  y[i] = bfloat(hadamard128(product[i], t, block) * (1.0f / 128.0f) * float(sv[col]));
+  ulong i = ulong(g.y) * ((p[0] + 127u) & ~127u) + col;
+  float dot = hadamard128(product[i], t, block);
+  if (col < p[0])
+    y[ulong(g.y) * p[0] + col] = bfloat(dot * (1.0f / 128.0f) * float(sv[col]));
 }
 
 // The last 16 bits ending at 'end' in a circular, MSB-first stream of
@@ -63,11 +65,10 @@ inline float value16(uint i, uint book) {
 // fourth input tile. Its lanes follow the checkpoint's fragment order:
 // four adjacent lanes share two output channels, eight weights per lane.
 // p: input width, output width, twice the bit rate, codebook.
-kernel void exl3_product(device const float *rot, device const uint *packed, device float *out,
-                         PARAM, GRID, TID, uint lane [[thread_index_in_simdgroup]],
-                         uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup float2 parts[4][8];
-  uint K = p[0], N = p[1], bits2 = p[2], words = 4 * bits2;
+inline void product16(device const float *rot, device const uint *packed, device float *out,
+                      uint K, uint N, uint bits2, uint book, uint3 g, uint t,
+                      threadgroup float2 (*parts)[8]) {
+  uint lane = t & 31, sg = t / 32, words = 4 * bits2;
   float2 sum = 0.0f;
   for (uint k = sg; k < K / 16; k += 4) {
     device const uint *tile = packed + (ulong(k) * (N / 16) + g.x) * words;
@@ -77,7 +78,7 @@ kernel void exl3_product(device const float *rot, device const uint *packed, dev
       uint a = window16(tile, words, pos * bits2 / 2);
       uint b = window16(tile, words, (pos + 4) * bits2 / 2);
       float x = row[(j & 1) + (j & 2) * 4];
-      sum += x * float2(value16(a, p[3]), value16(b, p[3]));
+      sum += x * float2(value16(a, book), value16(b, book));
     }
   }
   sum += simd_shuffle_xor(sum, 1);
@@ -93,12 +94,81 @@ kernel void exl3_product(device const float *rot, device const uint *packed, dev
   }
 }
 
+kernel void exl3_product(device const float *rot, device const uint *packed, device float *out,
+                         PARAM, GRID, TID) {
+  threadgroup float2 parts[4][8];
+  product16(rot, packed, out, p[0], p[1], p[2], p[3], g, t, parts);
+}
+
+// Qwen4 routes eight experts per token. The gate and up projections share
+// the token input, while down projects one distinct activation per selection.
+kernel void exl3_expert_input(device const bfloat *x, device const half *su, device const uint *ids,
+                              device float *rot, PARAM, GRID, TID) {
+  threadgroup float block[128];
+  uint K = p[0], col = g.x * 128 + t, row = p[1] ? g.y / 8 : g.y;
+  float a = float(x[ulong(row) * K + col]) * float(su[ids[g.y] * K + col]);
+  rot[ulong(g.y) * K + col] = hadamard128(a, t, block);
+}
+
+kernel void exl3_expert_product(device const float *rot, device const uint *packed,
+                                device const uint *ids, device const uint *offsets,
+                                device float *out, PARAM, GRID, TID) {
+  threadgroup float2 parts[4][8];
+  device const uint *entry = offsets + ids[g.y] * 3;
+  product16(rot, packed + entry[0], out, p[0], p[1], entry[1], entry[2], g, t, parts);
+}
+
+kernel void exl3_expert_output(device const float *product, device const half *sv,
+                               device const uint *ids, device bfloat *y, PARAM, GRID, TID) {
+  threadgroup float block[128];
+  uint N = p[0], col = g.x * 128 + t;
+  ulong i = ulong(g.y) * N + col;
+  float dot = hadamard128(product[i], t, block);
+  y[i] = bfloat(dot * (1.0f / 128.0f) * float(sv[ids[g.y] * N + col]));
+}
+
+// Embedding rings use LSB-first symbols, unlike the matrix tiles. The
+// current symbol occupies the low bits. Older symbols wrap around the row.
+inline float ring_value(device const ushort *ring, uint bits, uint dim, uint t) {
+  uint words = dim * bits / 16, state = 0;
+  for (uint shift = 0, j = t; shift < 16; shift += bits, j = (j - 1) & (dim - 1)) {
+    uint pos = j * bits, i = pos >> 4;
+    uint window = uint(ring[1 + i]) | (uint(ring[i + 1 == words ? 1 : i + 2]) << 16);
+    state |= ((window >> (pos & 15)) & ((1u << bits) - 1)) << shift;
+  }
+  return value16(state & 65535, 2) * float(as_type<half>(ring[0]));
+}
+
+kernel void exl3_ple(device const ushort *packed, device const half *bias, device bfloat *y,
+                     PARAM, GRID, TID) {
+  uint bits = p[0];
+  float a = ring_value(packed + g.x * (1 + 8 * bits), bits, 128, t);
+  y[g.x * 128 + t] = bfloat(a + float(bias[(g.x % 16) * 128 + t]));
+}
+
+kernel void exl3_embed_tokens(device const uint *ids, device const ushort *packed,
+                              device const half *signs, device bfloat *y, PARAM, GRID, TID) {
+  if (ids[g.y] == 0xffffffffu)
+    return;
+  threadgroup float blocks[2][128];
+  threadgroup float joined[256];
+  uint H = p[0], bits = p[1], copies = p[2], col = g.x * 256 + t;
+  ulong group = ulong(ids[g.y]) * (H / 256) + g.x;
+  float a = ring_value(packed + group * (1 + 16 * bits), bits, 256, t);
+  joined[t] = hadamard128(a, t & 127, blocks[t / 128]);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float b = joined[t & 127], c = joined[128 + (t & 127)];
+  bfloat v = bfloat((t < 128 ? b + c : b - c) * (1.0f / 16.0f) * float(signs[col]));
+  for (uint i = 0; i < copies; ++i)
+    y[(ulong(g.y) * copies + i) * H + col] = v;
+}
+
 // EXL3 exports can keep the embedding, tied head and some projections
 // in FP16. Read them in place, keeping the shared decoder's BF16 activations.
 kernel void decoder_f16_embed(device const uint *ids, device const half *w, device bfloat *y,
                               PARAM, GRID, TID) {
   uint col = g.x * 128 + t;
-  if (col < p[0])
+  if (col < p[0] && ids[g.y] != 0xffffffffu)
     y[ulong(g.y) * p[0] + col] = bfloat(float(w[ulong(ids[g.y]) * p[0] + col]));
 }
 

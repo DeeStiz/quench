@@ -6,6 +6,7 @@
 // Streamed requests reuse the live conversation, its prompt snapshots and
 // host-parked conversations through the shared store (conversation_park.h).
 #include "adapter.h"
+#include "exl3.h"
 #include "verify_width.h"
 #include "decoder_graph.h"
 #include "hardware.h"
@@ -56,96 +57,27 @@ static const qd_bound_tensor *bound(decoder *e, const char *name) {
   return t;
 }
 
-// Nearest BF16, ties to even.
-static uint16_t bf16_from_f16(_Float16 value) {
-  float wide = value;
-  uint32_t bits;
-  memcpy(&bits, &wide, sizeof bits);
-  return (uint16_t)((bits + 0x7fffu + (bits >> 16 & 1u)) >> 16);
-}
-
-// The kernels read norm weights as BF16. F16 ones are converted, which loses
-// nothing where the original model had BF16, as Llama's has.
 static int vector(decoder *e, uint32_t *out, const char *stem, const char *name) {
   char full[256];
   snprintf(full, sizeof full, "%s%s.weight", stem, name);
   const qd_bound_tensor *t = bound(e, full);
   if (!t)
     return -1;
-  *out = t->handle;
-  if (t->dtype != QD_TYPE_F16)
-    return 0;
-  const uint8_t *from = stage_mapped_data(t->handle);
-  uint16_t *to = from && (*out = buffer(e, t->bytes)) ? stage_data(*out) : NULL;
-  if (!to)
-    return EFAIL(e, "cannot convert %s", t->name);
-  for (uint64_t i = 0; i < t->rows; ++i) {
-    _Float16 value;
-    memcpy(&value, from + 2u * i, sizeof value);
-    to[i] = bf16_from_f16(value);
-  }
-  return stage_seal_buffer(*out) ? EFAIL(e, "cannot seal %s", t->name) : 0;
-}
-
-static int exl3_factor(decoder *e, uint32_t *out, const char *stem, const char *name, bool input) {
-  char full[256];
-  snprintf(full, sizeof full, "%s%s.%s", stem, name, input ? "suh" : "svh");
-  const qd_bound_tensor *t = optional(e, full);
-  if (t) {
-    *out = t->handle;
-    return 0;
-  }
-  // Legacy signs are packed least significant bit first. Expand only the
-  // per-channel factors, leaving all trellis tiles in their file layout.
-  snprintf(full, sizeof full, "%s%s.%s", stem, name, input ? "su" : "sv");
-  t = bound(e, full);
-  if (!t)
-    return -1;
-  const uint8_t *from = stage_mapped_data(t->handle);
-  _Float16 *to = from && (*out = buffer(e, t->bytes * 16u)) ? stage_data(*out) : NULL;
-  if (!to)
-    return EFAIL(e, "cannot expand %s", t->name);
-  for (uint64_t i = 0; i < t->rows * 16u; ++i)
-    to[i] = (from[i / 8u] >> (i % 8u)) & 1u ? -1 : 1;
-  return stage_seal_buffer(*out) ? EFAIL(e, "cannot seal %s", t->name) : 0;
-}
-
-static int exl3_matrix(decoder *e, qd_decoder_matrix *out, const char *stem, const char *name,
-                       const qd_bound_tensor *t) {
-  char full[256];
-  snprintf(full, sizeof full, "%s%s.mul1", stem, name);
-  const qd_bound_tensor *marker = optional(e, full);
-  bool mul1 = marker != NULL;
-  if (!marker) {
-    snprintf(full, sizeof full, "%s%s.mcg", stem, name);
-    marker = optional(e, full);
-  }
-  // The marker stores the multiplier used by the packed codebook. Check
-  // the actual payload before selecting a kernel that hardcodes that value.
-  if (marker) {
-    const void *data = stage_mapped_data(marker->handle);
-    uint32_t multiplier;
-    if (!data || marker->bytes != sizeof multiplier)
-      return EFAIL(e, "cannot read %s", marker->name);
-    memcpy(&multiplier, data, sizeof multiplier);
-    if (multiplier != (mul1 ? 0x83dcd12du : 0xcbac1fedu))
-      return EFAIL(e, "%s: unsupported EXL3 codebook multiplier", marker->name);
-  }
-  uint64_t words = qd_decoder_width(t->rank, t->rows, t->columns, t->bytes, 2);
-  *out = (qd_decoder_matrix){.weight = t->handle, .exl3_bits2 = (uint8_t)(words / 8u),
-                             .exl3_book = mul1 ? 2 : marker ? 1 : 0};
-  return exl3_factor(e, &out->scales, stem, name, true) ||
-         exl3_factor(e, &out->biases, stem, name, false);
+  return qd_exl3_bf16(t, out, e->g.error, sizeof e->g.error);
 }
 
 static int matrix(decoder *e, qd_decoder_matrix *out, const char *stem, const char *name,
                   uint32_t K) {
   char full[256];
   if (e->g.c.exl3) {
-    snprintf(full, sizeof full, "%s%s.trellis", stem, name);
-    const qd_bound_tensor *packed = optional(e, full);
-    if (packed)
-      return exl3_matrix(e, out, stem, name, packed);
+    snprintf(full, sizeof full, "%s%s", stem, name);
+    qd_matrix w;
+    if (qd_exl3_bind_matrix(e->weights, full, &w, e->g.error, sizeof e->g.error))
+      return -1;
+    *out = (qd_decoder_matrix){.weight = w.weight, .scales = w.scales, .biases = w.biases,
+                               .half_weight = w.bits == QD_EXL3_F16, .exl3_book = w.group,
+                               .exl3_bits2 = w.bits >= QD_EXL3_PACKED ? w.bits - QD_EXL3_PACKED : 0};
+    return 0;
   }
   snprintf(full, sizeof full, "%s%s.weight", stem, name);
   const qd_bound_tensor *t = bound(e, full), *s = NULL, *b = NULL;

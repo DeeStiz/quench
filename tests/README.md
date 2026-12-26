@@ -32,6 +32,8 @@ Require stopping or draining the live `quench-server` on port 8090:
 
 ### Scripts without a Make goal
 
+- [EXL3](../docs/exl3.md) uses `exl3_text_test.py` to check a fixed greedy continuation across prefill boundaries and `exl3_compare.py` to record timings and compare full logit rows with `exl3_reference.py` on CUDA.
+
 Each needs the GPU and a checkpoint, and says at its top how to run it.
 
 - **Qwen4 engine against the Python reference:** `native_decode_test.py`, `native_verify_test.py`, `native_prefill_test.py`, `native_prefill_loop_test.py`, `native_mtp_test.py`, `native_state_test.py`, `native_entry_test.py`, `native_engine_reset_test.py`, `ple_test.py`

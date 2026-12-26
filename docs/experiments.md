@@ -52,6 +52,39 @@ mlx-lm on that row. All four clear choices (logit margin above 0.5)
 in that block agreed with float32. This check covers a different prompt
 from the timing run and does not establish identical generation.
 
+## December 25, 2026 · EXL3 on Qwen3.5, Qwen3.8 and Qwen4
+
+The [published text checkpoints](exl3.md) continued a 67-ID counting
+prompt with all 14 expected IDs in one prefill and with boundaries at
+32 and 33. Qwen4 did so with and without MTP. It accepted eight of eight
+proposed IDs in the single-chunk case. Qwen3.5 also passed with copied
+drafts enabled, though this prompt elicited no proposals. Synthetic Metal
+checks matched the reference across all eight token and n-gram bit rates
+and both input layouts for 24 mixed-width expert selections.
+
+[Timing samples](../benchmarks/exl3-2026-12-25.csv) used Quench
+`f87593d1f9f55b4014e24c011ecaed42dc291b35` on the 48 GiB M5 Max with
+macOS 27.3, greedy decoding, BF16 prefill and KV, capacity 2,048, chunk
+1,024, no drafts or reuse. Each fresh process read the first 544 IDs of
+`src/scratch_pool.c` followed as needed by `src/row_engine.c`. Prefill
+includes the first output ID and excludes load and warmup. Decode covers
+the next 15. All 16 output IDs matched a separate full-logit capture in
+every trial. The CSV hashes compact JSON ID arrays and separates Metal
+allocations from peak process footprint.
+
+| EXL3 checkpoint | Prefill IDs/s | Decode IDs/s | Trials |
+| --- | ---: | ---: | --- |
+| Qwen3 0.6B | 667.15 | 172.48 | Median of two |
+| Llama 3.2 1B | 302.59 | 133.24 | Median of two |
+| Qwen3.5 0.8B | 565.55 | 170.00 | Median of two |
+| Qwen3.8 27B | 8.48 | 6.48 | One warm observation |
+| Qwen4 35B-A3B | 81.50 | 26.84 | One warm observation |
+
+The three small models ran in reverse order on the second pass and
+stayed at nominal thermal state. Both large models started and ended
+at thermal state 1, outside the comparison criteria. No timed trial
+incurred swapouts. These short runs do not measure sustained speed.
+
 ## December 25, 2026 · Short verification blocks
 
 [Individual trials](../benchmarks/verification-2026-12-25.csv) on the 48 GiB M5 Max,

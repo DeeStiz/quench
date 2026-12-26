@@ -1,6 +1,7 @@
 // Configuration of the shared decoder. See decoder_config.h.
 #include "decoder_config.h"
 #include "expert_layer.h"
+#include "exl3.h"
 #include "gguf_model.h"
 
 #include <jansson.h>
@@ -362,56 +363,16 @@ static int check_vector(checker *k, const char *stem, const char *name, uint32_t
   return 0;
 }
 
-// Older exports store one sign bit per channel in place of F16 factors.
-static int check_factor(checker *k, const char *stem, const char *name, bool input, uint32_t n) {
-  const qd_tensor *t = lookup(k, stem, name, input ? "suh" : "svh", false);
-  if (t) {
-    if (t->dtype != QD_TYPE_F16 || t->rank != 1 || t->rows != n)
-      return fail(k->error, k->size, "%s: expected F16 [%u]", t->name, n);
-  } else {
-    t = get(k, stem, name, input ? "su" : "sv");
-    if (!t)
-      return -1;
-    if (t->dtype != QD_TYPE_I16 || t->rank != 1 || t->rows != n / 16u)
-      return fail(k->error, k->size, "%s: expected I16 [%u]", t->name, n / 16u);
-  }
-  return 0;
-}
-
-static int check_trellis(checker *k, const char *stem, const char *name, const qd_tensor *t,
-                         uint32_t n, uint32_t K) {
-  const qd_tensor *mcg = lookup(k, stem, name, "mcg", false);
-  const qd_tensor *mul1 = lookup(k, stem, name, "mul1", false);
-  const qd_tensor *marker = mcg ? mcg : mul1;
-  if (mcg && mul1)
-    return fail(k->error, k->size, "%s: conflicting EXL3 codebooks", t->name);
-  if (marker && (marker->dtype != QD_TYPE_I32 || marker->rank > 1 || marker->rows != 1))
-    return fail(k->error, k->size, "%s: expected an I32 codebook marker", marker->name);
-  // Each 16 x 16 tile has 16 words per bit per weight. Only mul1 allows half steps.
-  if (K % 128u || n % 128u || t->dtype != QD_TYPE_I16 || t->rank != 3 ||
-      t->rows != K / 16u || t->columns != n / 16u)
-    return fail(k->error, k->size, "%s: expected unpadded EXL3 I16 tiles for [%u, %u]",
-                t->name, n, K);
-  uint64_t words = qd_decoder_width(t->rank, t->rows, t->columns, t->bytes, 2);
-  if (words < 16 || words > 128 || words % (mul1 ? 8u : 16u))
-    return fail(k->error, k->size, "%s: unsupported EXL3 tile width", t->name);
-  k->trellis = true;
-  k->last = (qd_affine){0};
-  return check_factor(k, stem, name, true, K) || check_factor(k, stem, name, false, n);
-}
-
 // n rows of K values.
 static int check_matrix(checker *k, const char *stem, const char *name, uint32_t n, uint32_t K) {
   if (k->exl3) {
-    const qd_tensor *packed = lookup(k, stem, name, "trellis", false);
-    if (packed)
-      return check_trellis(k, stem, name, packed, n, K);
-    const qd_tensor *plain = get(k, stem, name, "weight");
-    if (!plain)
+    char base[160];
+    snprintf(base, sizeof base, "%s%s", stem, name);
+    uint32_t before = k->found;
+    if (qd_exl3_check_matrix(k->ck, base, K, n, !strcmp(name, "embed_tokens"),
+                             &k->found, k->error, k->size))
       return -1;
-    if ((plain->dtype != QD_TYPE_F16 && plain->dtype != QD_TYPE_BF16) || plain->rank != 2 ||
-        plain->rows != n || plain->columns != K)
-      return fail(k->error, k->size, "%s: expected F16 or BF16 [%u, %u]", plain->name, n, K);
+    k->trellis |= k->found - before > 1;
     k->last = (qd_affine){0};
     return 0;
   }

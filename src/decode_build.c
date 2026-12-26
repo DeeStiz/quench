@@ -2,6 +2,7 @@
 // barrier plan as the Python runner's rows == 1 path (tools/native_forward.py,
 // tools/native_stages.py, tools/native_ple.py, tools/native_vocabulary.py).
 #include "decode_build_internal.h"
+#include "exl3_banks.h"
 #include "ggml_types.h"
 #include "gguf.h"
 
@@ -48,7 +49,8 @@ qd_model *qd_model_new_hooks(uint32_t capacity, uint32_t layers,
 }
 
 int qd_model_set_ple_row(qd_model *m, uint64_t bytes) {
-  if (bytes != QD_PLE_ROW_Q4 && bytes != QD_PLE_ROW_Q8_0 && bytes != QD_PLE_ROW_BF16)
+  if (bytes != QD_PLE_ROW_Q4 && bytes != QD_PLE_ROW_Q8_0 && bytes != QD_PLE_ROW_BF16 &&
+      !q4_exl3_ple_bits(bytes))
     return qd_db_fail(m, "n-gram rows of %llu bytes", (unsigned long long)bytes);
   m->ple_row = (uint32_t)bytes;
   return 0;
@@ -307,12 +309,94 @@ static void resolve_trellis(qd_model *m, affine *a, const char *base,
                 .isign = is, .osign = os, .skip = skip};
 }
 
+// Even a checkpoint using the internal names directly must never supply
+// arbitrary offsets into the expert bank.
+int qd_q4_valid_offsets(const char *name, const qd_stored *stored) {
+  return !strstr(name, ".mlp.switch_mlp.") || !qd_mlx_suffix(name, strlen(name), ".offsets") ||
+         (stored && stored->change == QD_EXL3_BANK);
+}
+
+int qd_q4_exl3_bf16(const char *name, uint8_t dtype) {
+  if (dtype != QD_TYPE_F16)
+    return 0;
+  return strstr(name, "norm.weight") || strstr(name, "norm_key.weight") ||
+         strstr(name, "norm_query.weight") || strstr(name, "norm_conv.weight") ||
+         strstr(name, "pre_fc_norm_") || strstr(name, ".conv1d.weight") ||
+         strstr(name, ".mlp.gate.weight") || strstr(name, ".linear_attn.A_log") ||
+         strstr(name, ".linear_attn.dt_bias");
+}
+
+// EXL3's projections use packed tiles or a plain matrix. The checkpoint
+// reader concatenates the routed experts without changing their bit rates.
+// Their offsets table gives each expert's word offset, rate and codebook.
+static void resolve_exl3(qd_model *m, affine *a, const char *base, uint32_t experts,
+                         uint32_t k, uint32_t n) {
+  char name[256];
+  snprintf(name, sizeof name, "%s.trellis", base);
+  const binding *t = slot(m, name);
+  *a = (affine){.k = k, .n = n};
+  if (!t->name && experts == 1) {
+    const binding *w = find(m, "%s.weight", base);
+    if (!w)
+      return;
+    if (w->dtype != QD_TYPE_BF16 && w->dtype != QD_TYPE_F16) {
+      qd_db_fail(m, "unsupported EXL3 projection %s", base);
+      return;
+    }
+    check_weight(m, w, w->dtype, n, k, 0);
+    a->plain = w->dtype;
+    a->w = w->handle;
+    return;
+  }
+  if (!t->name || t->dtype != QD_TYPE_I16 || k % 128 || n % 128) {
+    qd_db_fail(m, "expected EXL3 tiles for %s", base);
+    return;
+  }
+  a->w = t->handle;
+  if (experts > 1) {
+    if (t->rank != 1 || t->size < (uint64_t)experts * k * n / 8) {
+      qd_db_fail(m, "invalid EXL3 expert bank %s", base);
+      return;
+    }
+    a->offsets = weight(m, QD_TYPE_U32, experts, 3, 0, "%s.offsets", base);
+    a->s = weight(m, QD_TYPE_F16, experts, k, 0, "%s.suh", base);
+    a->b = weight(m, QD_TYPE_F16, experts, n, 0, "%s.svh", base);
+    return;
+  }
+  snprintf(name, sizeof name, "%s.mcg", base);
+  const binding *mcg = slot(m, name);
+  snprintf(name, sizeof name, "%s.mul1", base);
+  const binding *mul1 = slot(m, name);
+  const binding *marker = mul1->name ? mul1 : mcg;
+  if (marker->name && (marker->dtype != QD_TYPE_I32 || marker->rank > 1 || marker->size != 4)) {
+    qd_db_fail(m, "invalid EXL3 codebook marker %s", marker->name);
+    return;
+  }
+  uint64_t unit = (uint64_t)k * n / 16, bits2 = t->size / unit;
+  if (bits2 < 2 || bits2 > 16 || t->size % unit || (!mul1->name && bits2 % 2) ||
+      (mcg->name && mul1->name)) {
+    qd_db_fail(m, "unsupported EXL3 rate or codebook %s", base);
+    return;
+  }
+  check_weight(m, t, QD_TYPE_I16, k / 16, n / 16, (uint32_t)bits2 * 8);
+  a->exl3_bits2 = (uint32_t)bits2;
+  a->book = mul1->name ? 2 : mcg->name ? 1 : 0;
+  a->s = weight(m, QD_TYPE_F16, k, 0, 0, "%s.suh", base);
+  a->b = weight(m, QD_TYPE_F16, n, 0, 0, "%s.svh", base);
+}
+
 // An affine family `base`.{weight,scales,biases} of `experts` stacked [n, k]
 // matrices. Bits and group size come from the tensor sizes; when `bits` or
 // `group` is nonzero the checkpoint must match it.
 static void resolve_affine(qd_model *m, affine *a, const char *base,
                            const char *suffix, uint32_t experts, uint32_t k,
                            uint32_t n, uint32_t bits, uint32_t group) {
+  if (m->exl3) {
+    // The EXL3 indexer always projects the full 640 columns. Its 128 keys
+    // share tiles with the queries, so the append op selects them by stride.
+    resolve_exl3(m, a, base, experts, k, *suffix ? 640 : n);
+    return;
+  }
   if (experts == 1 && (strstr(base, ".ple.") || strstr(base, ".linear_attn.") ||
                        strstr(base, ".self_attn.")) && trellis_present(m, base)) {
     resolve_trellis(m, a, base, 1, k, n, *suffix ? 512 : 0);
@@ -413,7 +497,8 @@ static void resolve_layer(qd_model *m, layer *l, uint32_t kind,
       resolve_affine(m, projections[j].a, name, "", 1, projections[j].k,
                      projections[j].n, 0, 0);
     }
-    d->conv1d = weight(m, QD_TYPE_BF16, Q4_DELTA_QKV, Q4_LINEAR_CONV_KERNEL, 1,
+    d->conv1d = weight(m, QD_TYPE_BF16, Q4_DELTA_QKV, m->exl3 ? 1 : Q4_LINEAR_CONV_KERNEL,
+                       m->exl3 ? Q4_LINEAR_CONV_KERNEL : 1,
                        "%s.%s.conv1d.weight", base, p);
     d->a_log = weight(m, QD_TYPE_BF16, Q4_LINEAR_VALUE_HEADS, 0, 0, "%s.%s.A_log", base, p);
     d->dt_bias =
@@ -472,7 +557,7 @@ static void resolve_layer(qd_model *m, layer *l, uint32_t kind,
   moe *e = &l->moe;
   e->gate = weight(m, QD_TYPE_BF16, Q4_EXPERTS, HIDDEN, 0, "%s.mlp.gate.weight", base);
   snprintf(name, sizeof name, "%s.mlp.switch_mlp.gate_up_proj", base);
-  if (trellis_present(m, name)) {
+  if (!m->exl3 && trellis_present(m, name)) {
     for (unsigned shared = 0; shared < 2; ++shared) {
       const char *family = shared ? "shared_expert" : "switch_mlp";
       affine *a = shared ? e->shared : e->expert;
@@ -495,7 +580,7 @@ static void resolve_layer(qd_model *m, layer *l, uint32_t kind,
       // The shared expert is Q8 g128 in oQ exports and Q4 g64 in mlx-lm's;
       // moe_block sends any other format through the generic grouped path.
       uint32_t k = down ? 512 : HIDDEN, n = down ? HIDDEN : 512;
-      if (family || !resolve_packed(m, &a, name, 256, k, n))
+      if (m->exl3 || family || !resolve_packed(m, &a, name, 256, k, n))
         resolve_affine(m, &a, name, "", family ? 1 : 256, k, n, family ? 0 : 4,
                        family ? 0 : 64);
       uint32_t *out = down ? e->down + 3 * family : e->glu + 6 * family + 3 * j;
@@ -528,6 +613,7 @@ int qd_prepare(qd_model *m) {
   m->prepared = 0;
   const char *architecture = m->hooks.architecture(m->hooks.ctx);
   size_t length = architecture ? strlen(architecture) : 0;
+  m->exl3 = qd_db_has_binding(m, "language_model.lm_head.trellis");
   m->max_class = length && architecture[length - 1] == 's';
   for (uint32_t i = 0; i < m->layers; ++i) {
     if (m->kinds[i] != QD_LINEAR && m->kinds[i] != QD_ATTENTION)
@@ -557,7 +643,10 @@ int qd_prepare(qd_model *m) {
   // GGUF's rows have the scale folded in.
   if (m->ple_row == QD_PLE_ROW_Q4)
     p->scale = weight(m, QD_TYPE_BF16, 1, 0, 0, "%s.ple_embedding.ngram_embedding.weight_scale", base);
-  p->conv1d = weight(m, QD_TYPE_BF16, STREAMS, Q4_PLE_CONV_KERNEL, 1, "%s.conv1d.weight", base);
+  if (q4_exl3_ple_bits(m->ple_row))
+    p->scale = weight(m, QD_TYPE_F16, 16, 128, 0, "%s.ple_embedding.ngram_embedding.head_bias", base);
+  p->conv1d = weight(m, QD_TYPE_BF16, STREAMS, m->exl3 ? 1 : Q4_PLE_CONV_KERNEL,
+                     m->exl3 ? Q4_PLE_CONV_KERNEL : 1, "%s.conv1d.weight", base);
   char name[160];
   snprintf(name, sizeof name, "%s.key_proj", base);
   resolve_affine(m, &p->key, name, "", 1, HIDDEN, 8192, 8, 64);
@@ -567,13 +656,29 @@ int qd_prepare(qd_model *m) {
   p->norm_query = weight(m, QD_TYPE_BF16, STREAMS, 0, 0, "%s.norm_query.weight", base);
   p->norm_conv = weight(m, QD_TYPE_BF16, STREAMS, 0, 0, "%s.norm_conv.weight", base);
   static const char *const suffixes[] = {"weight", "scales", "biases"};
-  // Q8 embedding and Q6 head rows, BF16 scales and biases per 64 columns.
-  for (uint32_t j = 0; j < 3; ++j) {
-    uint8_t dtype = j ? QD_TYPE_BF16 : QD_TYPE_U32;
-    m->embed[j] = weight(m, dtype, VOCAB, j ? 32 : 512, 0,
-                       "language_model.model.embed_tokens.%s", suffixes[j]);
-    m->head[j] = weight(m, dtype, VOCAB, j ? 32 : 384, 0,
-                      "language_model.lm_head.%s", suffixes[j]);
+  if (m->exl3) {
+    const binding *t = find(m, "language_model.model.embed_tokens.trellis");
+    if (!t)
+      return -1;
+    // Each 256-element group has a scale followed by 16 words per bit.
+    uint64_t groups = HIDDEN / 256, bits = t->columns / groups / 16;
+    if (bits < 1 || bits > 8 || t->columns != groups * (1 + bits * 16))
+      return qd_db_fail(m, "unsupported EXL3 embedding width");
+    check_weight(m, t, QD_TYPE_I16, VOCAB, (uint32_t)t->columns, 0);
+    m->embed[0] = t->handle;
+    m->embed[1] = weight(m, QD_TYPE_F16, (uint32_t)groups, 256, 0,
+                         "language_model.model.embed_tokens.signs");
+    m->embed[2] = (uint32_t)bits;
+    resolve_exl3(m, &m->exl3_head, "language_model.lm_head", 1, HIDDEN, VOCAB);
+  } else {
+    // Q8 embedding and Q6 head rows, BF16 scales and biases per 64 columns.
+    for (uint32_t j = 0; j < 3; ++j) {
+      uint8_t dtype = j ? QD_TYPE_BF16 : QD_TYPE_U32;
+      m->embed[j] = weight(m, dtype, VOCAB, j ? 32 : 512, 0,
+                           "language_model.model.embed_tokens.%s", suffixes[j]);
+      m->head[j] = weight(m, dtype, VOCAB, j ? 32 : 384, 0,
+                          "language_model.lm_head.%s", suffixes[j]);
+    }
   }
   m->dummy = role(m, 4, "dummy");
   // Owned I/O roles hold the largest chunk in 32-row tiles; bound ones are
@@ -594,7 +699,8 @@ int qd_prepare(qd_model *m) {
   if (m->error[0])
     return -1;
   // Optional lookups must never clear a required binding error.
-  m->has_head = slot(m, "mtp.fc_hidden.weight")->name != NULL;
+  m->has_head = qd_db_has_binding(m, "mtp.fc_hidden.weight") ||
+                (m->exl3 && qd_db_has_binding(m, "mtp.fc_hidden.trellis"));
   if (m->has_head) {
     resolve_layer(m, &m->draft, QD_ATTENTION, "mtp.layers.0", "state.mtp");
     resolve_hyper(m, &m->head_mixer, "mtp.hyper_connection_mixer", 0);

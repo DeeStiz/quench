@@ -12,6 +12,7 @@
 #include "../src/ple_layout.h"
 #include "../src/decode_graph.h"
 #include "../src/checkpoint.h"
+#include "../src/exl3_banks.h"
 #include "../src/dflash.h"
 #include "../src/ggml_types.h"
 #include "../src/gguf.h"
@@ -94,6 +95,7 @@ static void reset_device(void) {
 typedef struct {
   uint32_t layers;
   uint8_t kinds[Q4_MAX_LAYERS];
+  int exl3;    // EXL3 after packing each expert bank
   int trellis; // every projection the builder accepts as oQh trellis words
   int head;    // the MTP draft head
   int dflash;  // the DFlash2 draft model
@@ -153,18 +155,47 @@ static void trellis(const char *base, uint64_t experts, uint64_t k, uint64_t ful
   bind(experts * (full / 128) * 4 * 4, "%s.tq_osign", base);
 }
 
+static void exl3_tensor(const char *base, const char *field, uint8_t type, uint64_t rows,
+                        uint64_t columns, uint64_t depth) {
+  char name[256];
+  snprintf(name, sizeof name, "%s.%s", base, field);
+  uint64_t count = rows * (columns ? columns : 1) * (depth ? depth : 1);
+  bind(count * (type == QD_TYPE_U32 || type == QD_TYPE_I32 ? 4 : 2), "%s", name);
+  qd_db_set_meta(model, name, type, depth ? 3 : columns ? 2 : 1, rows, columns);
+}
+
+static void exl3_matrix(const char *base, uint64_t k, uint64_t n, uint32_t bits) {
+  if (!bits) {
+    exl3_tensor(base, "weight", QD_TYPE_F16, n, k, 0);
+    return;
+  }
+  exl3_tensor(base, "trellis", QD_TYPE_I16, k / 16, n / 16, bits * 16);
+  exl3_tensor(base, "suh", QD_TYPE_F16, k, 0, 0);
+  exl3_tensor(base, "svh", QD_TYPE_F16, n, 0, 0);
+  exl3_tensor(base, "mul1", QD_TYPE_I32, 1, 0, 0);
+}
+
 // A projection the builder takes as trellis words when they exist.
 static void projection(const spec *s, const char *base, uint64_t k, uint64_t n,
                        uint64_t bits, uint64_t group) {
-  if (s->trellis && n % 128 == 0)
+  if (s->exl3)
+    exl3_matrix(base, k, n, n % 128 || strstr(base, ".ple.") ? 0 : 8);
+  else if (s->trellis && n % 128 == 0)
     trellis(base, 1, k, n);
   else
     affine(base, "", 1, k, n, bits, group);
 }
 
-static void hyper(const char *base, int inject) {
+static void hyper(const spec *s, const char *base, int inject) {
   char name[200];
   bind(STREAMS * 2, "%s.hc_norm.weight", base);
+  if (s->exl3) {
+    exl3_tensor(base, "input_mix_weight_down.weight", QD_TYPE_F16, 256, STREAMS, 0);
+    exl3_tensor(base, "input_mix_weight_up.weight", QD_TYPE_F16, STREAMS, 256, 0);
+    if (inject)
+      exl3_tensor(base, "block_inject_weight.weight", QD_TYPE_F16, 4, STREAMS, 0);
+    return;
+  }
   snprintf(name, sizeof name, "%s.input_mix_weight_down", base);
   affine(name, "", 1, STREAMS, 256, 8, hyper_group);
   snprintf(name, sizeof name, "%s.input_mix_weight_up", base);
@@ -178,9 +209,9 @@ static void hyper(const char *base, int inject) {
 static void layer(const spec *s, const char *base, uint32_t kind) {
   char name[200];
   snprintf(name, sizeof name, "%s.attn_hyper_connection", base);
-  hyper(name, 1);
+  hyper(s, name, 1);
   snprintf(name, sizeof name, "%s.mlp_hyper_connection", base);
-  hyper(name, 1);
+  hyper(s, name, 1);
   if (kind == QD_LINEAR) {
     static const struct {
       const char *name;
@@ -207,7 +238,9 @@ static void layer(const spec *s, const char *base, uint32_t kind) {
       projection(s, name, p[j].k, p[j].n, 4, 64);
     }
     snprintf(name, sizeof name, "%s.self_attn.indexer.index_qk_proj", base);
-    if (s->trellis) {
+    if (s->exl3) {
+      exl3_matrix(name, HIDDEN, 640, 8);
+    } else if (s->trellis) {
       trellis(name, 1, HIDDEN, 640);
     } else {
       affine(name, "", 1, HIDDEN, 640, 4, 64);
@@ -220,7 +253,10 @@ static void layer(const spec *s, const char *base, uint32_t kind) {
   }
   bind(256 * HIDDEN * 2, "%s.mlp.gate.weight", base);
   snprintf(name, sizeof name, "%s.mlp.shared_expert_gate", base);
-  affine(name, "", 1, HIDDEN, 1, 8, 64);
+  if (s->exl3)
+    exl3_matrix(name, HIDDEN, 1, 0);
+  else
+    affine(name, "", 1, HIDDEN, 1, 8, 64);
   if (s->trellis) {
     snprintf(name, sizeof name, "%s.mlp.switch_mlp.gate_up_proj", base);
     trellis(name, 256, HIDDEN, 1024);
@@ -237,6 +273,18 @@ static void layer(const spec *s, const char *base, uint32_t kind) {
     for (int j = 0; j < 3; ++j) {
       snprintf(name, sizeof name, "%s.mlp.%s.%s", base,
                shared ? "shared_expert" : "switch_mlp", parts[j]);
+      if (s->exl3) {
+        uint64_t k = j == 2 ? 512 : HIDDEN, n = j == 2 ? HIDDEN : 512;
+        if (shared)
+          exl3_matrix(name, k, n, 8);
+        else {
+          exl3_tensor(name, "trellis", QD_TYPE_I16, 256 * k * n / 4, 0, 0);
+          exl3_tensor(name, "offsets", QD_TYPE_U32, 256, 3, 0);
+          exl3_tensor(name, "suh", QD_TYPE_F16, 256, k, 0);
+          exl3_tensor(name, "svh", QD_TYPE_F16, 256, n, 0);
+        }
+        continue;
+      }
       if (!shared && expert_type[j]) {
         packed(name, expert_type[j], j == 2 ? 512 : HIDDEN, j == 2 ? HIDDEN : 512);
         continue;
@@ -296,8 +344,10 @@ static void open_capacity(const spec *s, uint32_t capacity, int fast, int quant)
     snprintf(name, sizeof name, "language_model.model.layers.%u", i);
     layer(s, name, s->kinds[i]);
   }
-  hyper("language_model.model.hyper_connection_mixer", 0);
+  hyper(s, "language_model.model.hyper_connection_mixer", 0);
   const char *ple = "language_model.model.layers.1.ple";
+  if (s->exl3)
+    exl3_tensor(ple, "ple_embedding.ngram_embedding.head_bias", QD_TYPE_F16, 16, 128, 0);
   if (ple_row == QD_PLE_ROW_Q4)
     bind(2, "%s.ple_embedding.ngram_embedding.weight_scale", ple);
   bind(STREAMS * 4 * 2, "%s.conv1d.weight", ple);
@@ -310,18 +360,29 @@ static void open_capacity(const spec *s, uint32_t capacity, int fast, int quant)
   bind(STREAMS * 2, "%s.norm_conv.weight", ple);
   static const char *const tables[] = {"language_model.model.embed_tokens",
                                        "language_model.lm_head"};
-  for (int j = 0; j < 2; ++j) {
-    bind((uint64_t)VOCAB * (j ? 384 : 512) * 4, "%s.weight", tables[j]);
-    bind((uint64_t)VOCAB * 32 * 2, "%s.scales", tables[j]);
-    bind((uint64_t)VOCAB * 32 * 2, "%s.biases", tables[j]);
+  if (s->exl3) {
+    exl3_tensor(tables[0], "trellis", QD_TYPE_I16, VOCAB, 776, 0);
+    exl3_tensor(tables[0], "signs", QD_TYPE_F16, 8, 256, 0);
+    exl3_matrix(tables[1], HIDDEN, VOCAB, 5);
+  } else {
+    for (int j = 0; j < 2; ++j) {
+      bind((uint64_t)VOCAB * (j ? 384 : 512) * 4, "%s.weight", tables[j]);
+      bind((uint64_t)VOCAB * 32 * 2, "%s.scales", tables[j]);
+      bind((uint64_t)VOCAB * 32 * 2, "%s.biases", tables[j]);
+    }
   }
   if (s->head) {
     layer(s, "mtp.layers.0", QD_ATTENTION);
-    hyper("mtp.hyper_connection_mixer", 0);
+    hyper(s, "mtp.hyper_connection_mixer", 0);
     bind(HIDDEN * 2, "mtp.pre_fc_norm_embedding.weight");
     bind(STREAMS * 2, "mtp.pre_fc_norm_hidden.weight");
-    affine("mtp.fc_embedding", "", 1, HIDDEN, HIDDEN, 8, 64);
-    affine("mtp.fc_hidden", "", 1, HIDDEN, HIDDEN, 8, 64);
+    if (s->exl3) {
+      exl3_matrix("mtp.fc_embedding", HIDDEN, HIDDEN, 6);
+      exl3_matrix("mtp.fc_hidden", HIDDEN, HIDDEN, 6);
+    } else {
+      affine("mtp.fc_embedding", "", 1, HIDDEN, HIDDEN, 8, 64);
+      affine("mtp.fc_hidden", "", 1, HIDDEN, HIDDEN, 8, 64);
+    }
   }
   if (s->dflash) {
     // The taps of the released draft on 40 layers; the first layers otherwise.
@@ -479,7 +540,7 @@ typedef struct {
 static totals run(const spec *s, const char *prefix) {
   char label[96];
   snprintf(label, sizeof label, "%s layers=%u %s%s%s", prefix, s->layers,
-           s->trellis ? "trellis" : "affine", s->head ? "+mtp" : "",
+           s->exl3 ? "EXL3" : s->trellis ? "trellis" : "affine", s->head ? "+mtp" : "",
            s->dflash ? "+dflash" : "");
   label_prefix = label;
   most_ops = 0;
@@ -778,6 +839,39 @@ static void packed_experts(const spec *s) {
   memset(expert_type, 0, sizeof expert_type);
 }
 
+// Published 4.17bpw layout. Exercise the prompt, the draft and both sides
+// of the dense-to-sparse indexer transition, including unaligned tail rows.
+static void exl3_graphs(void) {
+  const char *offsets = "language_model.model.layers.0.mlp.switch_mlp.up_proj.offsets";
+  qd_stored generated = {.change = QD_EXL3_BANK};
+  CHECK(!qd_q4_valid_offsets(offsets, NULL) && qd_q4_valid_offsets(offsets, &generated),
+        "only generated expert offsets may address an EXL3 bank");
+  spec s = make(40, "LLLA", 0, 1, 0);
+  s.exl3 = 1;
+  s.aligned = 0;
+  ple_row = 130;
+  run(&s, "published");
+  open_capacity(&s, CAPACITY, 1, 0);
+  CHECK(prompt_ops(43, "exl3_ple") == 1 && prompt_ops(43, "exl3_embed_tokens") == 1,
+        "expected packed EXL3 tables");
+  CHECK(prompt_ops(43, "exl3_expert_product") == 3 * s.layers &&
+            matrix_ops(1, "exl3_expert_product") == 3 * s.layers,
+        "each layer uses three routed EXL3 banks");
+  uint32_t count;
+  if (qd_build_head(model, 1028, 1, 1, 32768, ops, TEST_MAX_OPS, &count, NULL))
+    die("EXL3 MTP head");
+  unsigned head = 0, picks = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    const qd_op *op = &ops[i];
+    head += !strcmp(op->kernel, "exl3_product") && op->params[1] == VOCAB &&
+            op->params[2] == 10 && op->params[3] == 2;
+    picks += !strcmp(op->kernel, "vocab_argmax") && op->params[0] == 32768;
+  }
+  CHECK(head == 1 && picks == 1, "EXL3 head or MTP vocabulary limit");
+  close_model();
+  ple_row = QD_PLE_ROW_Q4;
+}
+
 int main(int argc, char **argv) {
   score_bands(1, 0);
   score_bands(1, 1);
@@ -803,6 +897,7 @@ int main(int argc, char **argv) {
   reserves(&wide);
   ngram_rows(&wide);
   packed_experts(&wide);
+  exl3_graphs();
 
   // Layer counts. Each added LLLA group adds the same ops and bindings and no
   // scratch: nothing in the builder is sized for 40.
