@@ -586,7 +586,7 @@ The target's BF16 keys and values and FP8 index keys start with backing for up t
 
 NemoChonk copies parked prompts and paused turns to the host. A short request can therefore release unused steps after the copy. Restoring a prompt or turn backs its rows again before copying them back. The saved format is unchanged.
 
-Compare fixed and growing allocations with `tests/growing_kv_gpu.py "$MODEL" --nemo` in an exclusive window. Add `--dry-run` to check the inputs first without the GPU.
+Compare [fixed and growing allocations](experiments.md#december-26-2026-growing-conversation-memory-on-nemochonk) with `tests/growing_kv_gpu.py "$MODEL" --nemo` in an exclusive window. Add `--dry-run` to check the inputs first without the GPU.
 
 These measurements predate [scratch reuse](#scratch-reuse). They document the original allocation and the full-chunk planning correction in [#249](https://github.com/DeeStiz/quench/commit/25fcaf109c21ff8202b4e0bd64bdd6f0614d9bd4).
 
