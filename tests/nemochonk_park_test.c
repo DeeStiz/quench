@@ -3,6 +3,7 @@
 // conversation can resume, budgets and memory-pressure shedding.
 #include "../src/nemochonk_park.h"
 #include "../src/park_shed.h"
+#include "../src/stage_device.h"
 
 #include <assert.h>
 #include <dirent.h>
@@ -40,7 +41,26 @@ static size_t sizes[BUFS];
 
 static void *data(unsigned index) {
   assert(index > 0 && index < BUFS);
+  assert(index < 3 || index > 6);
   return buffers[index];
+}
+
+// K, V and index keys have two spans separated by a gap after row 2.
+// Index scales remain contiguous. Simulate a missing second index span.
+static int unmapped;
+static unsigned char *row_at(unsigned index, uint32_t row) {
+  return buffers[index] + (row + (index != 6 && row >= 2)) * (sizes[index] / CAP);
+}
+
+void *stage_span(unsigned index, size_t offset, size_t *bytes) {
+  assert(index >= 3 && index <= 6);
+  size_t stride = sizes[index] / CAP;
+  assert(offset % stride == 0);
+  if (offset >= sizes[index] || (unmapped && index == 5 && offset >= 2 * stride))
+    return NULL;
+  size_t end = index != 6 && offset < 2 * stride ? 2 * stride : sizes[index];
+  *bytes = end - offset;
+  return row_at(index, (uint32_t)(offset / stride));
 }
 
 // Rolling state (GDP, logits, token) takes tag + handle.
@@ -61,19 +81,17 @@ static int rolling_is(unsigned tag) {
 
 // Attention rows [from, to) take v in all four caches.
 static void paint_rows(uint32_t from, uint32_t to, unsigned char v) {
-  for (unsigned i = 3; i <= 6; ++i) {
-    size_t row = sizes[i] / CAP;
-    memset(buffers[i] + from * row, v + i, (to - from) * row);
-  }
+  for (unsigned i = 3; i <= 6; ++i)
+    for (uint32_t row = from; row < to; ++row)
+      memset(row_at(i, row), v + i, sizes[i] / CAP);
 }
 
 static int rows_are(uint32_t from, uint32_t to, unsigned char v) {
-  for (unsigned i = 3; i <= 6; ++i) {
-    size_t row = sizes[i] / CAP;
-    for (size_t j = from * row; j < to * row; ++j)
-      if (buffers[i][j] != (unsigned char)(v + i))
-        return 0;
-  }
+  for (unsigned i = 3; i <= 6; ++i)
+    for (uint32_t row = from; row < to; ++row)
+      for (size_t j = 0; j < sizes[i] / CAP; ++j)
+        if (row_at(i, row)[j] != (unsigned char)(v + i))
+          return 0;
   return 1;
 }
 
@@ -92,6 +110,40 @@ static qd_engine_result resume(const uint32_t *ids, uint32_t n) {
   if (parked)
     r.reuse_source = QD_REUSE_PARKED;
   return r;
+}
+
+static void check_turn(void) {
+  paint_rolling(10);
+  paint_rows(0, 2, 20);
+  paint_rows(2, 5, 30);
+  size_t bytes = nk_park_turn_bytes(&f, 5);
+  unsigned char *buf = malloc(bytes);
+  assert(buf && !nk_park_turn_transfer(&f, data, buf, 5, 0));
+  // Original packed format: both GDP layers, then K, V, index keys and scales.
+  size_t at = 0;
+  const unsigned order[] = {1, 2, 7, 8, 3, 4, 5, 6};
+  for (size_t j = 0; j < sizeof order / sizeof *order; ++j) {
+    unsigned h = order[j];
+    if (j < 4) {
+      assert(!memcmp(buf + at, buffers[h], sizes[h]));
+      at += sizes[h];
+    } else {
+      size_t stride = sizes[h] / CAP;
+      for (size_t k = 0; k < 5 * stride; ++k)
+        assert(buf[at++] == (k < 2 * stride ? 20 : 30) + h);
+    }
+  }
+  assert(at == bytes);
+  paint_rolling(0);
+  paint_rows(0, CAP, 0);
+  unmapped = 1;
+  assert(nk_park_turn_transfer(&f, data, buf, 5, 1) < 0);
+  assert(rolling_is(0) && rows_are(0, CAP, 0));
+  unmapped = 0;
+  assert(!nk_park_turn_transfer(&f, data, buf, 5, 1));
+  assert(rows_are(0, 2, 20) && rows_are(2, 5, 30) && rows_are(5, CAP, 0));
+  assert(buffers[1][0] == 11 && buffers[8][0] == 18 && buffers[9][0] == 9);
+  free(buf);
 }
 
 int main(void) {
@@ -115,12 +167,15 @@ int main(void) {
   sizes[6] = (size_t)CAP * 4;
   sizes[9] = f.vocab * 2;
   sizes[10] = 4;
-  for (unsigned i = 1; i < BUFS; ++i)
-    assert((buffers[i] = calloc(1, sizes[i])));
+  for (unsigned i = 1; i < BUFS; ++i) {
+    size_t gap = i >= 3 && i <= 5 ? sizes[i] / CAP : 0;
+    assert((buffers[i] = calloc(1, sizes[i] + gap)));
+  }
   assert(nk_park_state_bytes(&f, 0) == sizes[1] + sizes[2] + sizes[7] + sizes[8] + sizes[9] + 4);
   assert(nk_park_state_bytes(&f, 2) ==
          nk_park_state_bytes(&f, 0) + 2 * (sizes[3] + sizes[4] + sizes[5] + sizes[6]) / CAP);
 
+  check_turn();
   nk_park_init(&park, 1, 1u << 20); // one slot: restores swap atomically
   const uint32_t a[] = {1, 2, 3, 4, 5, 6, 7, 8};
   qd_engine_result r = resume(a, 3);
@@ -170,6 +225,23 @@ int main(void) {
   assert(!r.reused && r.reuse_source == QD_REUSE_NONE && r.shared == 2 && r.parked == 1);
   nk_park_free(&park);
   nk_prefix_clear(&live);
+
+  // Failed copies cannot publish a partial snapshot or leave a prefix live.
+  nk_park_init(&park, 1, 1u << 20);
+  nk_prefix_save(&live, &f, data, a, 4, 0);
+  unmapped = 1;
+  r = (qd_engine_result){0};
+  assert(nk_park_select(&park, &live, &f, data, b, 4, &r) < 0);
+  assert(!live.length && !park.count && !park.bytes);
+  unmapped = 0;
+  nk_prefix_save(&live, &f, data, a, 4, 0);
+  resume(b, 4);
+  assert(park.count == 1);
+  unmapped = 1;
+  assert(nk_park_select(&park, &live, &f, data, a, 4, &r) < 0);
+  assert(!live.length && !park.count && !park.bytes);
+  unmapped = 0;
+  nk_park_free(&park);
 
   // Selection compares what each conversation can resume, at most its
   // prompt: a parked 4-ID prompt beats a live 2-ID prompt whose reply
@@ -265,6 +337,10 @@ int main(void) {
   *(uint32_t *)buffers[10] = 99;
   paint_rows(0, 4, 0x60);
   nk_park_disk_save(&park, &f, data, a, 3, 4);
+  unmapped = 1;
+  nk_park_disk_save(&park, &f, data, a, 4, 4);
+  unmapped = 0;
+  assert(!nk_park_disk_resume(&park, &f, data, a, 4, 4));
   nk_park_disk_save(&park, &f, data, a, 4, 4);
   nk_park_free(&park);
 
@@ -275,6 +351,10 @@ int main(void) {
   nk_park_init(&park, 1, 1u << 20);
   assert(nk_park_disk_open(&park, tmpl, 1u << 20, key, derr, sizeof derr) == 0);
   assert(nk_park_disk_resume(&park, &f, data, a, 3, 4) == 0);
+  unmapped = 1;
+  assert(!nk_park_disk_resume(&park, &f, data, a, 7, 4));
+  assert(rows_are(0, 4, 0) && buffers[1][0] == 1);
+  unmapped = 0;
   assert(nk_park_disk_resume(&park, &f, data, a, 7, 4) == 4);
   for (unsigned i = 1; i <= 8; ++i)
     if (i < 3 || i > 6)

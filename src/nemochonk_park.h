@@ -43,7 +43,7 @@ size_t nk_park_state_bytes(const nk_forward *f, uint32_t length);
 // into live, rewound to its prompt; when nothing reuses any of ids, parks
 // live. Sets r->parked, parked_bytes and park_s. Returns 1 when it
 // restored a parked conversation (the caller then reports QD_REUSE_PARKED),
-// 0 when not, -1 when host memory ran out (live is then empty).
+// 0 when not, -1 on a missing cache span or a failed restore (live is then empty).
 int nk_park_select(nk_park_store *s, nk_prefix *live, const nk_forward *f, nk_data_fn data,
                    const uint32_t *ids, uint32_t count, qd_engine_result *r);
 // Memory pressure (park_shed.h): drop least recent parked conversations,
@@ -68,7 +68,8 @@ uint32_t nk_park_disk_resume(nk_park_store *s, const nk_forward *f,
 
 // Exact GDP + attention snapshot for deterministic turn preemption (no logits/token).
 size_t nk_park_turn_bytes(const nk_forward *f, uint32_t rows);
-void nk_park_turn_transfer(const nk_forward *f, nk_data_fn data,
-                           unsigned char *buf, uint32_t rows, int restore);
+// The caller must back all rows first. Returns 0, or -1 on a missing span.
+int nk_park_turn_transfer(const nk_forward *f, nk_data_fn data,
+                          unsigned char *buf, uint32_t rows, int restore);
 
 #endif

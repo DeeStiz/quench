@@ -582,6 +582,12 @@ The M5 Max comparison used fresh `qwen35_cli` processes, BF16 KV and 24 greedy I
 
 ### Memory
 
+The target's BF16 keys and values and FP8 index keys start with backing for up to 16,384 positions and double as needed, like [Qwen4](native-engine.md#memory-for-long-qwen4-conversations). The four-byte scales, GDP state and optional MTP head keep their normal allocations. The plan still counts full capacity and the expert pool keeps its configured size.
+
+NemoChonk copies parked prompts and paused turns to the host. A short request can therefore release unused steps after the copy. Restoring a prompt or turn backs its rows again before copying them back. The saved format is unchanged.
+
+Compare fixed and growing allocations with `tests/growing_kv_gpu.py "$MODEL" --nemo` in an exclusive window. Add `--dry-run` to check the inputs first without the GPU.
+
 These measurements predate [scratch reuse](#scratch-reuse). They document the original allocation and the full-chunk planning correction in [#249](https://github.com/DeeStiz/quench/commit/25fcaf109c21ff8202b4e0bd64bdd6f0614d9bd4).
 
 | Prompt IDs | Metal allocated | Engine scratch | Plan's scratch (`--prompt N --tokens 64`, capacity 65,536) | Process footprint |
