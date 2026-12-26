@@ -2,6 +2,74 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Qwen3.5 GatedDeltaNet prefill
+
+On December 26 the [2,048-ID prompt](#qwen-expert-comparisons) reached its
+first output ID on Qwen3.5-35B-A3B in **307 ms**, down from **469 ms** in
+the matched baseline. mlx-lm took **368 ms**. The full 128-ID reply took
+0.988 s in Quench, down from 1.147 s. mlx-lm took 1.230 s. All 128 IDs
+matched between engines in all six rounds.
+
+[Individual trials](../benchmarks/gdn-prefill-2026-12-26.csv) on the 48 GiB
+M5 Max with macOS 27.3. Quench `3bc98cf` and `bfbfa60` used the same
+mlx-community 4-bit files as mlx-lm `0.32.3.dev8+g0d4d3d04f` (MLX 0.32.5).
+The 35B revision was `1e20fd8d42056f870933bf98ca6211024744f7ec`.
+The CSV identifies each checkpoint index, prompt and output by SHA-256.
+
+Each round started fresh processes, alternating the two Quench builds
+and rotating mlx-lm through the order. Each engine received the same
+code rename request for its model and length. Greedy decoding, BF16 KV,
+prompt chunks up to 2,048 IDs, no drafts or tuning. Timings exclude
+loading and start with an empty context. The table uses the second
+request in each Quench process and the timed request after the mlx-lm
+warmup. The CSV also records Quench's first request. Its 35B median at
+2,048 input IDs fell from 482 to 320 ms.
+
+All 18 rounds ran at nominal temperature with normal memory pressure
+and no swapouts. The cells give medians in the order baseline Quench,
+new Quench, mlx-lm. Decode excludes the first ID. The 35B measurements
+at 2,048 input IDs used six rounds. The other cases used three each.
+
+| Qwen3.5 | Input / output IDs | First ID (ms) | Decode (IDs/s) | Common prefix with mlx-lm |
+| --- | ---: | ---: | ---: | ---: |
+| 35B-A3B | 512 / 64 | 139 / 100 / 136 | 190.52 / 188.77 / 148.71 | 61 |
+| 35B-A3B | 2,048 / 128 | 469 / 307 / 368 | 187.28 / 186.68 / 147.47 | 128 |
+| 35B-A3B | 4,096 / 64 | 967 / 647 / 720 | 185.02 / 182.94 / 145.52 | 23 |
+| 0.8B | 2,048 / 128 | 125 / 68 / 74 | 628.55 / 628.42 / 521.47 | 128 |
+| 4B | 2,048 / 128 | 544 / 395 / 351 | 177.48 / 178.12 / 158.09 | 96 |
+
+Every Quench output matched its baseline in both requests. The partial
+prefixes indicate different continuations in mlx-lm. The dense 4B still
+returned its first ID sooner in mlx-lm. Quench's decode kernels stayed
+the same. Measured decode rates moved by −1.12% to +0.36%. Every case
+finished sooner overall than the prior build. These short decode samples
+cannot rule out small regressions.
+
+**What changed.** A serialized profile of one 35B prompt per build
+verified the same first ID. Across 30 linear attention layers, the
+recurrence took 204.6 ms before and 54.6 ms after, including 1.3 ms for
+normalization and gates. The four-tap convolution took 35.4 ms before and
+5.0 ms after. The new kernels reuse QKV storage and the driver's Metal
+allocation stayed at 19,903,758,336 bytes. Profiling inserts barriers.
+These times are separate from the request measurements above.
+
+The unchanged routed expert gate/up and down projections took 62.2 and
+36.5 ms in the new profile. Dense and shared matrix tiles together took
+114.4 ms. The shared expert uses the same kernels as other projections,
+so their counters cannot isolate its cost.
+
+**Correctness.** Six synthetic comparisons in
+[`qwen35_prefill_test.py`](../tests/qwen35_prefill_test.py) matched the
+old convolution history, FP32 recurrent state and output bits, including
+uneven tiles and both mappings of value heads to key heads. The 0.8B
+passed whole and unevenly split prompt checks at 63, 64, 65, 529 and
+2,081 input IDs. One tied choice changed between the matrix and row
+references on the longest whole prompt. The 35B passed prefix reuse,
+copied drafts, pause/resume and the [same forced logits checks](#qwen-expert-comparisons).
+The 24 greedy IDs after a 97-ID prompt split at 96 also matched the
+baseline on Ornith 1.5 9B, Qwen3.5 0.8B EXL3, Qwen3.8 27B 4-bit and
+Sabi-Noema 1.5.
+
 ## December 26, 2026: NemoChonk Nano GGUF companions
 
 [Quench b1fdada](https://github.com/DeeStiz/quench/commit/b1fdada6d1ad122480162171ffa2f9fdc15c41a2) and llama.cpp b13718 (`5595b906d`) used the same [IQ2_S target and MXFP4 draft head](nemochonk.md#gguf-companions) at revision `e91443894077fb5c48c426c242fe05e277bf9137`. Both ran on a 48 GiB M5 Max with macOS 27.3. The [eight trials](../benchmarks/nemochonk-mtp-2026-12-26.csv) include every input and output ID.
