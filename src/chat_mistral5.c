@@ -43,8 +43,10 @@ static uint32_t m5_reasoning_close_id(const qt_tokenizer *t) {
 
 // ---- Messages as mistral-common sees them -----------------------------------------
 
+enum { M5_TEXT, M5_THINK, M5_IMAGE };
+
 typedef struct {
-  int think;
+  int kind;
   const char *text;
   size_t len;
 } m5_part;
@@ -59,7 +61,7 @@ typedef struct {
 } m5_raw;
 
 typedef struct {
-  int think;
+  int kind;
   qc_buf text;
 } m5_chunk;
 
@@ -86,12 +88,12 @@ static int name_ok(const char *name) {
   return 1;
 }
 
-static int add_part(qc_segments *s, m5_raw *r, int think, const char *text, size_t len) {
+static int add_part(qc_segments *s, m5_raw *r, int kind, const char *text, size_t len) {
   m5_part *p = realloc(r->parts, (r->count + 1) * sizeof *p);
   if (!p)
     return qc_seg_bad(s, "out of memory");
   r->parts = p;
-  p[r->count++] = (m5_part){think, text, len};
+  p[r->count++] = (m5_part){kind, text, len};
   return 0;
 }
 
@@ -112,10 +114,9 @@ static int read_content(qc_segments *s, m5_raw *r, const json_t *content, int in
     if (type && !strcmp(type, "text") && json_is_string(text)) {
       if (add_part(s, r, 0, json_string_value(text), json_string_length(text)))
         return -1;
-    } else if (type && (strstr(type, "image") || strstr(type, "audio"))) {
-      return qc_seg_bad(s, "messages[%d] has %s input; Mistral 5 NemoChonk in Quench reads text "
-                           "only (its vision encoder has no engine yet)",
-                        index, type);
+    } else if (type && r->role == M5_USER && (!strcmp(type, "image_url") || !strcmp(type, "image"))) {
+      if (add_part(s, r, M5_IMAGE, "", 0))
+        return -1;
     } else {
       return qc_seg_bad(s, "messages[%d].content[%zu] has unsupported type '%s'", index, i,
                         type ? type : "");
@@ -147,7 +148,7 @@ static int read_message(qc_segments *s, const json_t *m, int index, m5_raw *r) {
     const char *think = rs ? rs : rc;
     if (think && *think) {
       r->is_list = 1;
-      if (add_part(s, r, 1, think, strlen(think)))
+      if (add_part(s, r, M5_THINK, think, strlen(think)))
         return -1;
     }
     const json_t *calls = json_object_get(m, "tool_calls");
@@ -187,7 +188,7 @@ static int aggregate(qc_segments *s, const m5_raw *r, size_t n, m5_msg *out) {
     }
     for (size_t k = 0; k < r[i].count; ++k) {
       const m5_part *p = &r[i].parts[k];
-      if (!p->think) {
+      if (p->kind == M5_TEXT) {
         if (!p->len)
           continue;
         if (have && needs_sep && qc_buf_puts(&cur, "\n\n"))
@@ -207,7 +208,7 @@ static int aggregate(qc_segments *s, const m5_raw *r, size_t n, m5_msg *out) {
         cur = (qc_buf){0};
         have = 0;
       }
-      c[out->count] = (m5_chunk){1, {0}};
+      c[out->count] = (m5_chunk){p->kind, {0}};
       if (qc_buf_put(&c[out->count].text, p->text, p->len))
         goto oom;
       ++out->count;
@@ -535,8 +536,12 @@ static int encode(const qt_tokenizer *t, qc_segments *s, const m5_msg *m, size_t
         }
       }
       qc_seg_sp(s, "[INST]");
-      for (size_t k = 0; k < g->count; ++k)
-        qc_seg_dt(s, g->chunks[k].text.data, g->chunks[k].text.len);
+      for (size_t k = 0; k < g->count; ++k) {
+        if (g->chunks[k].kind == M5_IMAGE)
+          qc_seg_sp(s, "[IMG]");
+        else
+          qc_seg_dt(s, g->chunks[k].text.data, g->chunks[k].text.len);
+      }
       qc_seg_sp(s, "[/INST]");
       break;
     case M5_ASSISTANT:
@@ -544,10 +549,10 @@ static int encode(const qt_tokenizer *t, qc_segments *s, const m5_msg *m, size_t
         return qc_seg_bad(s, "Invalid assistant message: must have non-empty content or "
                              "tool_calls.");
       for (size_t k = 0; k < g->count; ++k) {
-        if (g->chunks[k].think)
+        if (g->chunks[k].kind == M5_THINK)
           qc_seg_sp(s, "[THINK]");
         qc_seg_dt(s, g->chunks[k].text.data, g->chunks[k].text.len);
-        if (g->chunks[k].think)
+        if (g->chunks[k].kind == M5_THINK)
           qc_seg_sp(s, "[/THINK]");
       }
       for (size_t k = 0; k < g->call_count; ++k) {

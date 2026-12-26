@@ -47,7 +47,7 @@ TOOLS = {
     "quench serve": (
         lambda: set(re.findall(rf'"({OPTION})"', function("src/cli.c", "serve_main")))
         - {"--model-name", "--no-dspark", "--chunk", "--kv-cache", "--prefill",
-           "--expert-memory"} | {"--port"},
+           "--expert-memory", "--nemo-mtp"} | {"--port"},
         lambda: function("src/cli.c", "serve_usage"), "docs/commands.md"),
     "quench bench": (
         lambda: parsed("src/bench.c"),

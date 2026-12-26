@@ -290,6 +290,8 @@ class CliTests(unittest.TestCase):
         self.assertEqual(serve(), ("Qwen4-35B-A3B-DFlash2-r12", "Draft model: Qwen4-35B-A3B-DFlash2-r12 "
                                    "(the one we measured of 3; choose with --dflash)\n"))
         self.assertEqual(serve("--no-draft"), (None, ""))
+        # A server-wide NemoChonk setting leaves Qwen4 draft selection intact.
+        self.assertEqual(serve("--nemo-mtp", "3"), serve())
         self.assertEqual(serve("--dflash", "draft-old")[0], "draft-old")
 
     def test_check_finds_models_as_serve_does(self):

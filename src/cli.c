@@ -236,6 +236,10 @@ static int choose(const char *dir, qd_plan_options given, int want_draft, settin
     fprintf(stderr, "%s\n", error);
     return 1;
   }
+  // The server's --nemo-mtp choice only overrides the draft policy for a
+  // registered NemoChonk GGUF. Other families retain their usual defaults.
+  if (given.mtp_depth > 0 && (s->arch != QD_ARCH_MISTRAL5 || !qd_gguf_known(dir)))
+    given.mtp_depth = -1;
   qd_plan_context *plan = qd_plan_open(dir, error, sizeof error);
   if (!plan)
     return 0; // no planner for this checkpoint: the server decides
@@ -514,6 +518,11 @@ static int serve_main(int argc, char **argv) {
           given.prefill = prefill;
       } else if (!strcmp(argv[i], "--expert-memory"))
         (void)qd_expert_memory_parse(v, &given.expert_bytes);
+      else if (!strcmp(argv[i], "--nemo-mtp")) {
+        long depth = strtol(v, NULL, 10);
+        if (depth >= 1 && depth <= 3) // the server reports a bad value
+          given.mtp_depth = (int)depth;
+      }
     }
   int status = choose(dir, given, want_draft, &s);
   if (status)

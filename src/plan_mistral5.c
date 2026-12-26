@@ -14,6 +14,7 @@
 #include "nemochonk_embedding.h"
 #include "nemochonk_experts.h"
 #include "nemochonk_graph.h"
+#include "nemochonk_mtp.h"
 
 #include <stdlib.h>
 
@@ -53,11 +54,7 @@ static int m5_weights(const qd_plan_source *s, const qd_plan_settings *o, qd_mem
   const qd_plan_requant *q = &o->requant;
   if (m5_is_packed(s->directory)) {
     // The checkpoint as the engine binds it: the text trunk only.
-    // The engine does not bind the MTP head yet, so it is not counted.
-    if (c.gguf && o->expert_bytes) {
-      snprintf(error, size, "NemoChonk GGUF requires resident experts");
-      return -1;
-    }
+    // The optional GGUF companion is priced at runtime for the chosen depth.
     if (!stored(o)) {
       snprintf(error, size, "this checkpoint is planned as stored; --expert-bits and "
                             "--rest-bits plan the consolidated preview");
@@ -116,6 +113,23 @@ static int m5_runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_mem
            iks_bytes = qd_pg(capacity * 4);
   p->kv = attention * (2 * k_bytes + ik_bytes + iks_bytes);
   p->per_position = per_position;
+  if (o->depth) {
+    uint64_t state, kv;
+    if (!c.gguf || o->requant.no_mtp) {
+      snprintf(error, size, "NemoChonk MTP requires the Nano GGUF and MXFP4 companion");
+      return -1;
+    }
+    if (nk_mtp_plan(s->directory, &p->draft_weights, &state, &kv, error, size))
+      return -1;
+    // The two Q8_0 vocabulary matrices are mapped separately. Each can
+    // start midway through a page.
+    uint64_t head = (uint64_t)c.vocab * c.dim / 32 * 34;
+    p->largest_buffer = qd_max64(p->largest_buffer, qd_pg(head + 1));
+    p->state += state;
+    p->per_position += kv;
+    // K and V, index keys, and index scales are four separate allocations.
+    p->kv += 2 * k_bytes + ik_bytes + iks_bytes;
+  }
   p->largest_buffer = qd_max64(p->largest_buffer, k_bytes);
   uint64_t h = c.gdp_heads, hh = c.gdp_householder;
   uint64_t channels = h * c.gdp_qk_dim * (1 + hh) + hh * h * c.gdp_v_dim;
@@ -127,9 +141,9 @@ static int m5_runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_mem
   if (mtp)
     p->state += c.gdp_blocks * (qd_pg((1 + c.mtp_depth) * gdp_state) +
                                 qd_pg((1 + c.mtp_depth) * gdp_conv));
-  // Copied drafts: the same captures over eight verify rows, eight logits
+  // Both draft modes share captures over eight verify rows, eight logits
   // rows and the per-row argmax (src/nemochonk.c alloc_state).
-  if (o->copy_gram && o->batch_verify)
+  if (o->depth || (o->copy_gram && o->batch_verify))
     p->state += c.gdp_blocks * (qd_pg(8 * gdp_state) + qd_pg(8 * gdp_conv)) +
                 qd_pg(8ull * c.vocab * 2) - qd_pg((uint64_t)c.vocab * 2) +
                 2 * qd_pg(8 * 64 * 4) + qd_pg(8 * 4);
@@ -137,7 +151,7 @@ static int m5_runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_mem
   // engine sizes the IDs and primes its scratch with the whole chunk it was
   // opened with (nk_open, nk_forward_prime), whatever the prompt; a shorter
   // request's graphs then run in those buffers.
-  uint32_t verify = o->copy_gram && o->batch_verify ? NCR_DECODE_ROWS : 1u;
+  uint32_t verify = o->depth || (o->copy_gram && o->batch_verify) ? NCR_DECODE_ROWS : 1u;
   uint32_t prime = qd_work_rows(o->chunk, verify, (uint32_t)capacity);
   p->state += qd_pg(prime * 4u) + qd_pg((uint64_t)c.vocab * 2) +
               qd_pg((c.vocab + QD_ARGMAX_SPAN - 1) / QD_ARGMAX_SPAN * 8) + 2 * qd_pg(256);
@@ -170,7 +184,7 @@ static int m5_runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_mem
   qd_plan_counter counter = {0};
   f->scratch = qd_plan_pool(&counter, 0);
   f->split = o->expert_bytes != 0;
-  if (f->split) // where each layer's experts are (src/nemochonk.c open_store)
+  if (f->split && !c.gguf) // where each layer's experts are (src/nemochonk.c open_store)
     p->state += c.moe_blocks * qd_pg((uint64_t)c.experts * M5_EXPERT_RECORD * 4);
   nk_work w;
   int st_take = nk_take_scratch(f, (uint32_t)capacity - prime, prime, NCR_PREFILL, &w);
@@ -193,8 +207,6 @@ static int m5_experts(const qd_plan_source *s, uint64_t *least, uint64_t *all, c
     return 0;
   if (config(s, &c, error, size))
     return -1;
-  if (c.gguf)
-    return 0;
   if (m5_converted_load(s->directory, &c, s->checkpoint, &v, error, size))
     return -1;
   int st = nk_expert_map_open(&c, &v, s->checkpoint, &map, error, size);

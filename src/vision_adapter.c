@@ -2,6 +2,8 @@
 // A text-only export may retain a full vision_config.
 #include "vision_input.h"
 #include "gguf_model.h"
+#include "nemochonk_vision.h"
+#include "nemochonk_embedding.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -161,6 +163,12 @@ static int lfm3(json_t *j, qv_connector *c) {
   return c->ff && c->out && c->pad && c->start && c->end;
 }
 
+static int nemo_encode(const qv_connector *c, const qd_checkpoint *ck, qv_image *im,
+                       const uint8_t *pixels, int metal, char *error, size_t size) {
+  (void)ck;
+  return nk_vision_encode(c->directory, im, pixels, metal, error, size);
+}
+
 // Each connector owns compatibility, weight verification and encoding.
 static const qd_vision_adapter_ops adapters[] = {
     {QD_ARCH_GEMMA4, QD_CAP_IMAGE | QD_CAP_AUDIO | QD_CAP_VIDEO, gemma,
@@ -173,6 +181,13 @@ static const qd_vision_adapter_ops adapters[] = {
 };
 
 qv_connector qv_probe(qd_arch arch, const char *directory) {
+  if (arch == QD_ARCH_MISTRAL5) {
+    static const qd_vision_adapter_ops nano = {
+        .arch = QD_ARCH_MISTRAL5, .capabilities = QD_CAP_IMAGE, .encode = nemo_encode};
+    if (qd_gguf_known(directory) && nk_vision_available(directory))
+      return (qv_connector){.ops = &nano, .out = NKV_OUT, .pad = NK_IMG, .end = NK_END};
+    return (qv_connector){0};
+  }
   for (size_t i = 0; i < sizeof adapters / sizeof *adapters; ++i) {
     const qd_vision_adapter_ops *ops = adapters + i;
     if (ops->arch != arch)

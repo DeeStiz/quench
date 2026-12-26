@@ -5,6 +5,7 @@
 #define QUENCH_NEMOCHONK_EMBEDDING_H
 
 #include "checkpoint.h"
+#include "vision.h"
 #include <stddef.h>
 #include <string.h>
 
@@ -48,6 +49,10 @@ typedef struct {
   nk_input_view view[NK_TABLES];
   uint32_t vocab, capacity;
 } nk_input;
+
+enum { NK_IMG = 10, NK_BREAK = 12, NK_END = 13 };
+int nk_images_valid(const qv_prompt *v, const uint32_t *ids, uint32_t count, uint32_t dim);
+void nk_images_stage(const nk_input *input, const qv_prompt *v, uint32_t pos, uint32_t rows);
 
 int nk_input_map(nk_input_view *v, int fd, const qd_tensor *t, uint32_t vocab);
 void nk_input_close(nk_input *input);

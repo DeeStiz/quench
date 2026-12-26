@@ -6,13 +6,13 @@
 // (decode_graph.c) and the merged kernel emitters (src/nemochonk_*.c), wired
 // by the Metal-free graph builder (src/nemochonk_graph.c) the planner shares.
 //
-// Text only. Streamed requests resume at the last prompt's checkpoint, never
+// Text streams without MTP can resume at the prompt checkpoint, never
 // at state a decode step wrote, and replay the rest as prefill, so a reused
 // reply equals a cold one. The attention KV and FP8 indexer rows below the
 // prompt remain in place.
 // With park_count, a conversation another request would overwrite moves to
 // host memory and comes back when its IDs return (src/nemochonk_park.c).
-// Fixed-ID requests reset. No MTP drafts or vision.
+// Fixed-ID requests reset. GGUF companions add MTP and image input.
 #include "adapter.h"
 #include "affine_format.h"
 #include "verify_width.h"
@@ -24,6 +24,8 @@
 #include "mistral5_config.h"
 #include "nemochonk_embedding.h"
 #include "nemochonk_graph.h"
+#include "nemochonk_mtp.h"
+#include "vision.h"
 #include "nemochonk_park.h"
 #include "nemochonk_experts.h"
 #include "nemochonk_prefix.h"
@@ -74,6 +76,8 @@ typedef struct {
 
   // Copied drafts (options.copy_gram): the proposer and the prompt and
   // consumed IDs it searches.
+  nk_mtp *mtp;
+  uint32_t hidden_row;
   qd_copier copier;
   uint32_t *history;
 
@@ -83,6 +87,10 @@ typedef struct {
 
   double *chunk_s;
 } nk_engine;
+
+static int drafting(const nk_engine *e) {
+  return e->options.depth || e->copier.gram;
+}
 
 static double now(void) {
   struct timespec t;
@@ -131,7 +139,7 @@ static int bind_input(nk_engine *e) {
   if (!q)
     return EFAIL(e, "missing token embedding layout");
   e->input.vocab = e->f.vocab;
-  e->input.capacity = qd_work_rows(e->options.chunk, e->copier.gram ? NCR_DECODE_ROWS : 1u,
+  e->input.capacity = qd_work_rows(e->options.chunk, drafting(e) ? NCR_DECODE_ROWS : 1u,
                                    e->f.capacity);
   uint32_t h[NK_TABLES] = {0};
   for (uint32_t i = 0; i < qd_checkpoint_count(e->ck); ++i) {
@@ -271,7 +279,7 @@ static int open_store(nk_engine *e) {
   if (nk_expert_map_open(&e->c, &e->conv, e->ck, &e->experts, e->f.error, sizeof e->f.error))
     return -1;
   uint32_t E = e->experts.files.experts;
-  for (uint32_t l = 0; l < e->experts.files.layers && !e->conv.mlx; ++l) {
+  for (uint32_t l = 0; l < e->experts.files.layers && !e->conv.mlx && !e->c.gguf; ++l) {
     int h = stage_buffer((size_t)E * NCM_RECORD * 4u);
     if (h <= 0)
       return EFAIL(e, "cannot allocate an expert table");
@@ -286,14 +294,23 @@ static int open_store(nk_engine *e) {
 }
 
 static void bind_split_experts(nk_engine *e, ncm_weights *w, uint32_t layer) {
+  if (e->c.gguf) {
+    w->up_codes = qd_expert_store_buffer(e->store, layer, 0);
+    w->down_codes = qd_expert_store_buffer(e->store, layer, 1);
+    w->up_ggml = e->experts.ggml[layer][0];
+    w->down_ggml = e->experts.ggml[layer][1];
+    w->up_stride = (uint32_t)e->experts.files.bytes[0][0];
+    w->down_stride = (uint32_t)e->experts.files.bytes[0][1];
+    return;
+  }
   uint32_t *codes[] = {&w->codes, &w->scales};
   uint32_t *mxfp4[] = {&w->up_codes, &w->up_scales, &w->down_codes, &w->down_scales};
   for (uint32_t p = 0; p < e->experts.files.parts; ++p)
     *(e->conv.mlx ? mxfp4 : codes)[p] = qd_expert_store_buffer(e->store, layer, p);
 }
 
-// Bring in the experts that a layer's routing picked. MXFP4 kernels multiply an
-// expert's number by its size, so there the numbers become places.
+// MXFP4 and GGUF kernels index slots directly. Replace each expert ID in
+// the decode list or grouped prompt runs with its slot in the pool.
 static int load_experts(nk_engine *e, uint32_t layer, uint32_t rows, uint32_t mode) {
   uint32_t *picked = stage_data(e->f.picked), *ids = picked, step = 1;
   uint32_t count = rows * e->f.d.moe.topk;
@@ -310,7 +327,7 @@ static int load_experts(nk_engine *e, uint32_t layer, uint32_t rows, uint32_t mo
   for (uint32_t i = 0; i < count; ++i)
     list[i] = ids[i * step];
   int st = qd_expert_store_load(e->store, layer, list, count, !(mode & NCR_DECODE));
-  for (uint32_t i = 0; !st && e->conv.mlx && i < count; ++i)
+  for (uint32_t i = 0; !st && (e->conv.mlx || e->c.gguf) && i < count; ++i)
     ids[i * step] = (uint32_t)(qd_expert_store_at(e->store, layer, list[i], 0) /
                                e->experts.files.bytes[0][0]);
   if (list != few)
@@ -448,7 +465,9 @@ static int bind_roles(nk_engine *e) {
         V(w->sc_read, "shortcut_moe_reader.read_logit") ||
         V(w->sc_norm, "shortcut_moe_pre_norm.weight"))
       return -1;
-    if (e->c.gguf) {
+    if (e->options.expert_bytes) {
+      bind_split_experts(e, w, (uint32_t)e->experts.layer[b]);
+    } else if (e->c.gguf) {
       qd_matrix up, down;
       if (M(up, "experts.w1") || M(down, "experts.w2"))
         return -1;
@@ -456,8 +475,6 @@ static int bind_roles(nk_engine *e) {
       w->down_codes = down.weight;
       w->up_ggml = up.bits - QD_TYPE_GGML;
       w->down_ggml = down.bits - QD_TYPE_GGML;
-    } else if (e->options.expert_bytes) {
-      bind_split_experts(e, w, (uint32_t)e->experts.layer[b]);
     } else if (e->conv.mlx ? V(w->up_codes, "experts.w1.weight") || V(w->up_scales, "experts.w1.scales") ||
                           V(w->down_codes, "experts.w2.weight") ||
                           V(w->down_scales, "experts.w2.scales")
@@ -496,7 +513,7 @@ static int alloc_state(nk_engine *e) {
     if (B->mixer == NCR_MIX_GDP) {
       // Copy-draft verify blocks capture the state and conv window after
       // every row (NCR_CAPTURE); without copies the checkpoints are the dummy.
-      uint32_t rows = e->copier.gram ? NCR_DECODE_ROWS : 0u;
+      uint32_t rows = drafting(e) ? NCR_DECODE_ROWS : 0u;
       B->gdp_cache = (ncg_cache){.state = zero_buf(e, e->state_bytes),
                                  .conv = zero_buf(e, e->conv_bytes),
                                  .state_ckpt = rows ? zero_buf(e, rows * e->state_bytes) : f->dummy,
@@ -514,8 +531,8 @@ static int alloc_state(nk_engine *e) {
     }
   }
   uint32_t V = f->vocab, blocks = (V + QD_ARGMAX_SPAN - 1) / QD_ARGMAX_SPAN;
-  uint32_t vrows = e->copier.gram ? NCR_DECODE_ROWS : 1u;
-  if (e->copier.gram) {
+  uint32_t vrows = drafting(e) ? NCR_DECODE_ROWS : 1u;
+  if (drafting(e)) {
     if (!(f->row_vals = zero_buf(e, (size_t)vrows * 64u * 4u)) ||
         !(f->row_ids = zero_buf(e, (size_t)vrows * 64u * 4u)) ||
         !(f->row_tokens = zero_buf(e, (size_t)vrows * 4u)))
@@ -558,9 +575,11 @@ static int scratch_buffer(void *context, uint64_t bytes) {
 // ---- Running ---------------------------------------------------------------
 
 static int run_rows(nk_engine *e, const uint32_t *ids, uint32_t rows, uint32_t mode, int want,
-                    uint32_t *next) {
+                    uint32_t *next, const qv_prompt *vision) {
   if (nk_input_stage(&e->input, ids, rows))
     return EFAIL(e, "invalid input embedding rows");
+  if (vision)
+    nk_images_stage(&e->input, vision, e->pos, rows);
   uint32_t count = 0;
   if (nk_forward_build(&e->f, e->pos, rows, mode, want, e->ops, NK_MAX_OPS, &count) ||
       (e->store ? run_split(e, e->ops, count, rows, mode) : submit_ops(e, e->ops, count)))
@@ -582,9 +601,9 @@ static int build_step(void *engine, uint32_t pos, qd_op *ops, uint32_t *count) {
 
 static int run_row_pipelined(nk_engine *e, uint32_t id, int has_next,
                              qd_step_pipeline *p, uint32_t *next) {
-  if (stage_profiling() || e->store) {
+  if (stage_profiling() || e->store || e->mtp) {
     qd_step_discard(p);
-    return run_rows(e, &id, 1, NCR_DECODE, 1, next);
+    return run_rows(e, &id, 1, NCR_DECODE, 1, next, NULL);
   }
   if (nk_input_stage(&e->input, &id, 1)) {
     qd_step_discard(p);
@@ -620,7 +639,8 @@ static int prefill(nk_engine *e, const uint32_t *ids, uint32_t count,
                    const qd_engine_request *q, uint32_t *first, qd_engine_result *r) {
   // A debug tap describes the most recent forward. A checkpoint cannot
   // reproduce it without replaying the prompt.
-  int reuse = q && q->reuse && !e->f.tap;
+  // Neither image features nor the sidecar KV are stored in a prefix.
+  int reuse = q && q->reuse && !q->vision && !e->mtp && !e->f.tap;
   uint32_t disk_mark = 0;
   int use_disk = 0;
   double t = now();
@@ -662,6 +682,9 @@ static int prefill(nk_engine *e, const uint32_t *ids, uint32_t count,
   r->reset_s = now() - t;
   if (e->pos == count)
     *first = *(const uint32_t *)stage_data(e->f.token);
+  if (e->mtp && nk_mtp_begin(e->mtp, ids[0], q ? q->vision : NULL, &e->gpu_seconds,
+                             e->f.error, sizeof e->f.error))
+    return -1;
   while (e->pos < count) {
     uint32_t end = e->pos + e->options.chunk;
     if (end > count)
@@ -670,8 +693,18 @@ static int prefill(nk_engine *e, const uint32_t *ids, uint32_t count,
       if (q->splits[i] > e->pos && q->splits[i] < end)
         end = q->splits[i];
     double tc = now();
-    if (run_rows(e, ids + e->pos, end - e->pos, NCR_PREFILL, end == count, first))
+    uint32_t start = e->pos, rows = end - start;
+    if (run_rows(e, ids + start, rows, NCR_PREFILL, end == count, first, q ? q->vision : NULL))
       return -1;
+    if (e->mtp) {
+      // Each normalized target row pairs with the following token. The last
+      // prompt row waits for the first sampled ID, including across chunks.
+      e->hidden_row = rows - 1;
+      uint32_t pairs = rows - (end == count);
+      if (pairs && nk_mtp_feed(e->mtp, start, e->f.hidden, 0, ids + start + 1, pairs,
+                               q ? q->vision : NULL, &e->gpu_seconds, e->f.error, sizeof e->f.error))
+        return -1;
+    }
     e->chunk_s[r->chunks++] = now() - tc;
     int cancelled = e->pos < count && q && q->prefill_progress &&
                     q->prefill_progress(q->context, e->pos, count);
@@ -753,9 +786,8 @@ static uint32_t exact_drafts(const nk_engine *e, uint32_t start, uint32_t drafts
   return drafts;
 }
 
-// Decode after the prefill (first: its greedy ID) with copied drafts. Each
-// step forwards the last ID plus the IDs that followed the latest earlier
-// match of the last copy_gram IDs. Row r's logits are those a one-row step
+// Verify the last emitted token and its proposed successors together.
+// Row r's logits are those a one-row step
 // would see after the block's first r + 1 IDs, so greedy picks and seeded
 // draws (one per emitted ID, in order) equal plain decoding's. A rejected
 // row restores the GDP checkpoints of the accepted rows (run_rollback). out,
@@ -816,7 +848,7 @@ static int pause_turn(nk_engine *e, const qd_engine_request *q,
   return 1;
 }
 
-static int copy_decode(nk_engine *e, const qd_engine_request *q, uint32_t first,
+static int draft_decode(nk_engine *e, const qd_engine_request *q, uint32_t first,
                        uint32_t *out, int sample, double start,
                        const qd_turn_state *resume, qd_engine_result *r) {
   uint32_t V = e->f.vocab, *h = e->history;
@@ -828,6 +860,8 @@ static int copy_decode(nk_engine *e, const qd_engine_request *q, uint32_t first,
   uint32_t n = prompt_count;
   uint32_t block[NCR_DECODE_ROWS] = {0}, drafts = 0, row = 0, block_start = 0;
   uint32_t limit = e->input.capacity - 1u;
+  // A paused turn stores target state only. Finish it with target steps.
+  int mtp = e->mtp && !resume;
   int verified = 0;
   uint32_t i = 0, id = first;
   double first_at = now(), gpu0 = e->gpu_seconds, gpu_base = 0;
@@ -885,7 +919,8 @@ static int copy_decode(nk_engine *e, const qd_engine_request *q, uint32_t first,
     int accepted = verified && row < drafts && id == block[row + 1];
     if (accepted) {
       ++r->mtp[1];
-      ++r->copy[2];
+      if (e->copier.gram)
+        ++r->copy[2];
     }
     if (stop || i + 1 == max_tokens) {
       qd_step_discard(&pipe);
@@ -916,7 +951,8 @@ static int copy_decode(nk_engine *e, const qd_engine_request *q, uint32_t first,
     }
     if (verified) {
       qd_step_discard(&pipe);
-      qd_copy_observe(&e->copier, drafts, row);
+      if (e->copier.gram)
+        qd_copy_observe(&e->copier, drafts, row);
       if (drafts > row && run_rollback(e, block_start, row + 1))
         return -1;
     }
@@ -931,20 +967,42 @@ static int copy_decode(nk_engine *e, const qd_engine_request *q, uint32_t first,
         break;
     }
   next_block:
-    block[0] = id;
-    drafts = qd_copy_propose(&e->copier, h, n, max_tokens - i - 1, block + 1);
+    drafts = mtp ? e->options.depth
+                 : qd_copy_propose(&e->copier, h, n, max_tokens - i - 1, block + 1);
+    if (drafts > max_tokens - i - 2)
+      drafts = max_tokens - i - 2;
     if (drafts > limit)
       drafts = limit;
     if (drafts > NCR_DECODE_ROWS - 1u)
       drafts = NCR_DECODE_ROWS - 1u;
     drafts = exact_drafts(e, e->pos, drafts);
+    if (mtp) {
+      // Overwrite speculative KV with the verified target rows. Rejected
+      // suffixes are outside the next attention range.
+      if (verified && row &&
+          nk_mtp_feed(e->mtp, block_start, e->f.hidden, 0, block + 1, row, NULL,
+                      &e->gpu_seconds, e->f.error, sizeof e->f.error))
+        return -1;
+      uint32_t last = verified ? row : e->hidden_row;
+      if (drafts) {
+        if (nk_mtp_propose(e->mtp, e->pos - 1, e->f.hidden, last, id, drafts, block + 1,
+                           &e->gpu_seconds, e->f.error, sizeof e->f.error))
+          return -1;
+      } else if (nk_mtp_feed(e->mtp, e->pos - 1, e->f.hidden, last, &id, 1, NULL,
+                            &e->gpu_seconds, e->f.error, sizeof e->f.error))
+        return -1;
+      e->hidden_row = 0;
+    }
+    block[0] = id;
     block_start = e->pos;
     row = 0;
     ++r->mtp[2];
     if (drafts) {
       qd_step_discard(&pipe);
-      ++r->copy[0];
-      r->copy[1] += drafts;
+      if (e->copier.gram) {
+        ++r->copy[0];
+        r->copy[1] += drafts;
+      }
       r->mtp[0] += drafts;
       ++r->mtp[3];
       if (run_verify(e, block, drafts + 1))
@@ -975,9 +1033,9 @@ static int nk_generate(qd_adapter *a, const uint32_t *ids, uint32_t count, uint3
   double start = now();
   if (prefill(e, ids, count, NULL, &out[0], r))
     return -1;
-  if (e->copier.gram && !e->f.tap) {
+  if (drafting(e) && !e->f.tap) {
     qd_engine_request req = {.ids = ids, .count = count, .max_tokens = tokens};
-    if (copy_decode(e, &req, out[0], out, 0, start, NULL, r))
+    if (draft_decode(e, &req, out[0], out, 0, start, NULL, r))
       return -1;
     finish_result(e, r);
     e->failed = 0;
@@ -1027,8 +1085,8 @@ static int nk_stream(qd_adapter *a, const qd_engine_request *q, qd_engine_result
     nk_prefix_clear(&e->prefix);
     nk_park_turn_transfer(&e->f, stage_data, ts->device_state, ts->pos, 1);
     e->pos = ts->pos;
-    if (e->copier.gram && !e->f.tap) {
-      if (copy_decode(e, q, ts->pending_id, NULL, sample, now(), ts, r))
+    if (drafting(e) && !e->f.tap) {
+      if (draft_decode(e, q, ts->pending_id, NULL, sample, now(), ts, r))
         return -1;
       finish_result(e, r);
       e->failed = 0;
@@ -1047,7 +1105,7 @@ static int nk_stream(qd_adapter *a, const qd_engine_request *q, qd_engine_result
     }
     for (;;) {
       uint32_t consumed = id;
-      if (run_rows(e, &consumed, 1, NCR_DECODE, 1, &id)) {
+      if (run_rows(e, &consumed, 1, NCR_DECODE, 1, &id, NULL)) {
         free(hist);
         return -1;
       }
@@ -1102,8 +1160,9 @@ static int nk_stream(qd_adapter *a, const qd_engine_request *q, qd_engine_result
     e->failed = 0;
     return 0;
   }
-  if (q->vision)
-    return EFAIL(e, "NemoChonk: image input is not supported");
+  if (q->vision && (!e->c.gguf || !nk_images_valid(q->vision, q->ids, q->count, e->c.dim) ||
+                    e->input.view[NK_CODES].stride != e->c.dim * sizeof(uint16_t)))
+    return EFAIL(e, "invalid NemoChonk GGUF image features or prompt");
   int sample = q->sampling && q->sampling->temperature > 0.f;
   if (sample && qs_begin(&e->sampler, e->f.vocab, q->sampling, q->ids, q->count))
     return EFAIL(e, "invalid sampling parameters or allocation failure");
@@ -1121,8 +1180,8 @@ static int nk_stream(qd_adapter *a, const qd_engine_request *q, qd_engine_result
     return 0;
   }
   // Taps describe the last forward's last row, which a verify block moves.
-  if (e->copier.gram && !e->f.tap) {
-    if (copy_decode(e, q, id, NULL, sample, start, NULL, r))
+  if (drafting(e) && !e->f.tap) {
+    if (draft_decode(e, q, id, NULL, sample, start, NULL, r))
       return -1;
     finish_result(e, r);
     e->failed = 0;
@@ -1256,6 +1315,7 @@ static void nk_close(qd_adapter *a) {
   if (!e)
     return;
   qs_close(e->sampler);
+  nk_mtp_close(e->mtp);
   qd_copy_free(&e->copier);
   free(e->history);
   qd_expert_store_close(e->store); // its threads write into Metal buffers
@@ -1278,6 +1338,13 @@ static void nk_close(qd_adapter *a) {
 
 // Every kernel the graphs can record, for pipeline precompilation.
 static int compile_pipelines(const nk_engine *e) {
+  if (e->mtp) {
+    static const char *const draft[] = {"nkt_join", "nkt_residual", "nkt_finish",
+                                        "affine_embed_q8_0", "q35_rmsnorm",
+                                        "q35_linear_rows", "q35_linear_range"};
+    if (stage_compile_pipelines(draft, sizeof draft / sizeof *draft))
+      return -1;
+  }
   if (e->c.gguf) {
     uint8_t seen[256] = {0};
     for (uint32_t i = 0; i < qd_weights_count(e->weights); ++i) {
@@ -1310,13 +1377,12 @@ static int compile_pipelines(const nk_engine *e) {
 
 static qd_adapter *nk_open(const char *directory, const char *metallib,
                            const qd_engine_options *options, char *error, size_t error_size) {
-  // Copied drafts are the only drafts: they need batched verification.
-  if (options->depth || options->dflash_dir || options->vocab_limit || options->kv_cache_q4 ||
-      !!options->batch_verify != !!options->copy_gram || options->copy_gram > 64 ||
+  if (options->depth > 3 || (options->depth && options->copy_gram) ||
+      options->dflash_dir || options->vocab_limit || options->kv_cache_q4 ||
+      (!options->depth && !!options->batch_verify != !!options->copy_gram) || options->copy_gram > 64 ||
       options->copy_limit > QD_ENGINE_COPY_LIMIT || (!options->copy_gram && options->copy_limit)) {
     fail(error, error_size,
-         "NemoChonk: MTP drafts, DFlash and quantized KV caches are not implemented; copied "
-         "drafts need batched verification (use --mtp 0 or --copy-drafts)");
+         "NemoChonk requires BF16 KV and either --mtp 0..3 or batched copied drafts");
     return NULL;
   }
   if (!m5_is_packed(directory)) {
@@ -1360,8 +1426,6 @@ static qd_adapter *nk_open(const char *directory, const char *metallib,
   // Configuration, metadata and every tensor from the headers, before Metal.
   m5_manifest manifest;
   int st = m5_config_load(directory, &e->c, e->f.error, sizeof e->f.error);
-  if (!st && e->c.gguf && options->expert_bytes)
-    st = EFAIL(e, "NemoChonk GGUF requires resident experts");
   if (!st && !(e->ck = qd_checkpoint_open(directory, e->f.error, sizeof e->f.error)))
     st = -1;
   if (!st)
@@ -1383,6 +1447,9 @@ static qd_adapter *nk_open(const char *directory, const char *metallib,
   e->f.capacity = e->options.capacity;
   e->f.vocab = e->c.vocab;
   e->f.blocks = e->c.blocks;
+  e->f.mtp = options->depth != 0;
+  if (!st && e->f.mtp && !e->c.gguf)
+    st = EFAIL(e, "NemoChonk MTP requires the Nano GGUF and MXFP4 companion");
   e->f.split = e->options.expert_bytes != 0;
   uint8_t disk_key[32] = {0};
   if (!st && disk &&
@@ -1403,6 +1470,9 @@ static qd_adapter *nk_open(const char *directory, const char *metallib,
   if (!st)
     st = (e->options.expert_bytes && open_store(e)) || bind_weights(e) || bind_roles(e) ||
          alloc_state(e);
+  if (!st && e->f.mtp &&
+      !(e->mtp = nk_mtp_open(directory, e->f.capacity, e->f.error, sizeof e->f.error)))
+    st = -1;
   if (st) {
     fail(error, error_size, "%s", e->f.error);
     nk_close((qd_adapter *)e);
@@ -1449,7 +1519,8 @@ static uint32_t nk_capacity(const qd_adapter *a) {
 static double nk_warm(qd_adapter *a) { return a ? stage_warm_residency() : -1.0; }
 static const char *nk_error(const qd_adapter *a) { return ((const nk_engine *)a)->f.error; }
 static const char *nk_draft_mode(const qd_adapter *a) {
-  return ((const nk_engine *)a)->copier.gram ? "copy" : "plain";
+  const nk_engine *e = (const nk_engine *)a;
+  return e->mtp ? "mtp" : e->copier.gram ? "copy" : "plain";
 }
 
 static uint32_t nk_shed(qd_adapter *a, int level, uint64_t *freed) {

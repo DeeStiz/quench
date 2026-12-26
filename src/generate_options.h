@@ -13,9 +13,9 @@
 // Requests of this many IDs or more get the family's drafts by default.
 enum { QD_FAST_MIN_TOKENS = 32 };
 
-// 1 when the family drafts by copying (and its own drafter) rather than with
-// an MTP head: its verifier name comes from the engine's draft mode.
-int qd_generate_copy_only(qd_arch arch);
+// 1 if the family supports standalone copy verification. Its verifier
+// name comes from the engine's draft mode, including Nano's MTP mode.
+int qd_generate_standalone_copy(qd_arch arch);
 
 // Fill draft defaults into o for a request of tokens output IDs and check the
 // combination. depth_set: --mtp was given. loop_depth: a loop depth was

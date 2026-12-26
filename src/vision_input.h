@@ -8,6 +8,7 @@
 
 typedef struct qv_connector {
   const struct qd_vision_adapter_ops *ops;
+  const char *directory; // borrowed only for an encode call
   int width, head, ff, depth, out, metal;
   int hf_visual, dust;
   int kv_heads;         // LFM3: 0 for a tower without grouped K and V
@@ -42,7 +43,8 @@ int qv_prepare(const qv_connector *connector, qv_cache *cache, const char *dir,
                json_t *messages, qt_ids *ids, uint32_t capacity,
                qv_prompt *prompt, char *error, size_t size);
 void qv_free(qv_prompt *prompt);
-int qv_decode_image(json_t *, qv_image *, uint8_t **, unsigned, int dust);
+enum { QV_DEFAULT, QV_DUST, QV_PIXTRAL };
+int qv_decode_image(json_t *, qv_image *, uint8_t **, unsigned, int layout);
 int qv_gemma_weights(const qv_connector *, const qd_checkpoint *);
 int qv_gemma_project(const char *, qv_prompt *, const uint32_t *, void **,
                      char *, size_t);
@@ -50,6 +52,6 @@ int qv_gemma_prepare(const qv_connector *, const char *, const qt_tokenizer *,
                      json_t *, qt_ids *, uint32_t, qv_prompt *, char *, size_t);
 #ifdef __OBJC__
 #import <CoreGraphics/CoreGraphics.h>
-int qv_raster(CGImageRef, qv_image *, uint8_t **, unsigned, int dust);
+int qv_raster(CGImageRef, qv_image *, uint8_t **, unsigned, int layout);
 #endif
 #endif

@@ -1,6 +1,6 @@
 # Mistral 5 NemoChonk
 
-NemoChonk Nano 95B-A7B Preview is a Mistral 5 hybrid: 40 blocks of Gated DeltaProduct (GDP) linear attention or sparse one-KV-head attention, each with a dense or latent-MoE feed-forward, three residual streams, a one-layer MTP head and a Pixtral-style vision encoder. vLLM calls the layout `mistral_large5`. Quench reads it in C, and a C/Metal [engine](#engine) runs an [IQ2_S GGUF file](#gguf-files), the [converted checkpoint](#converted-checkpoint) or an [oQ4e MLX file](#mlx-files) (text only, no MTP yet). A Python CPU oracle and a requantisation study (below) picked the converted format and gate the engine.
+NemoChonk Nano 95B-A7B Preview is a Mistral 5 hybrid: 40 blocks of Gated DeltaProduct (GDP) linear attention or sparse one-KV-head attention, each with a dense or latent-MoE feed-forward, three residual streams, a one-layer MTP head and a Pixtral-style vision encoder. vLLM calls the layout `mistral_large5`. Quench reads it in C, and a C/Metal [engine](#engine) runs an [IQ2_S GGUF file](#gguf-files), the [converted checkpoint](#converted-checkpoint) or an [oQ4e MLX file](#mlx-files) (text only for converted and MLX). A Python CPU oracle and a requantisation study (below) picked the converted format and gate the engine.
 
 ## GGUF files
 
@@ -15,9 +15,26 @@ quench check "$dir"
 quench run "$dir" "How many fish are in six tanks of eight fish each?" --temperature 0
 ```
 
-This path supports the 40-block Nano text model with BF16 KV. Leave out the separate vision projector and MTP head. All experts must fit in memory, so `--expert-memory` cannot move any to the SSD. Check [context limits](memory-planning.md#longest-context) and the plan for your Mac before running.
+The 40-block Nano uses BF16 KV. Add `--expert-memory 8` to keep an 8 GiB pool of routed experts and [read the rest from the SSD](ssd-experts.md). Check [context limits](memory-planning.md#longest-context) and the plan for your Mac before running.
 
-[The GGUF reader](../src/gguf_nemochonk.c) maps `nemochonk` blocks to the same engine as the converted checkpoint. Metal reads the quantized projections, output head and experts in their packed formats. The up and down projections of the routed experts can use different formats in the same block. Quench stages only the BF16 embedding rows needed for each chunk. See the [paired runs against llama.cpp](experiments.md#december-25-2026-nemochonk-nano-gguf-and-llamacpp) for speed and output checks.
+[The GGUF reader](../src/gguf_nemochonk.c) maps `nemochonk` blocks to the same engine as the converted checkpoint. Metal reads the quantized projections, output head and experts in their packed formats. The up and down projections of the routed experts can use different formats in the same block. Quench stages only the BF16 embedding rows needed for each chunk. See the [plain decoding comparison with llama.cpp](experiments.md#december-25-2026-nemochonk-nano-gguf-and-llamacpp) for speed and output checks.
+
+### GGUF companions
+
+Keep the text GGUF at the top of the model folder. Put optional files from the same revision in `companions/`. Download only the files you need. The example uses the smaller Q8_0 projector.
+
+```sh
+hf download ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF \
+  mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+  mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf \
+  --revision e91443894077fb5c48c426c242fe05e277bf9137 --local-dir "$dir/companions"
+build/quench check "$dir" --capacity 2048 --mtp 3
+build/quench serve "$dir" --capacity 2048 --nemo-mtp 3
+```
+
+- **MTP.** `quench-generate --mtp 1` through `--mtp 3` or the server's `--nemo-mtp [NAME=]N` selects the MXFP4 head. It adds about 3.27 GiB of weights. Quench pairs target readouts with the following token, verifies proposals in a batch, and rolls back rejected rows. The target still decides each emitted token. MTP replaces copied drafts for this model. Omit the option to keep the usual defaults.
+- **Images.** Send inline PNG or JPEG data URLs as user `image_url` parts in `/v1/chat/completions`. Quench checks the projector before advertising image input. It prefers Q8_0, falling back to `mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf`. Set `QUENCH_NEMO_PROJECTOR=bf16` or `q8_0` to require one format. The encoder uses CoreGraphics high-quality resizing and at most 512 merged patches per image, with a longest edge of 1,540 pixels. Each 28 × 28 region contributes one embedding. Each row ends in a text separator. Resizing and the patch limit can change results compared with llama.cpp. Allow extra memory during image processing, outside the decoder plan.
+- **State.** Image requests and MTP requests process the full prompt. Ordinary text prefix snapshots omit image features and the draft cache. If an MTP turn pauses, it resumes with target-only steps. SSD expert settings apply to the target. The MTP head stays resident.
 
 ## C reader, tokenizer and memory plan
 
@@ -96,7 +113,7 @@ The registry has no reasoning-effort capability (`QD_CAP_*`): its levels are a r
 
 ### Memory plan (`src/plan_mistral5.c`)
 
-`build/quench check MODEL` plans the original checkpoint as stored, and the variants beside it. A converted folder is planned as the engine binds it: its trunk mapped in place except for the [token embedding rows](#token-embedding-memory), no requantisation options, and no MTP head, KV or verify checkpoints because the engine does not load the head yet ("drafts none"). `--expert-bits B --rest-bits B --no-vision --no-mtp` plans one variant directly; other families refuse those options. The bit counts are effective bits per weight, scales included.
+`build/quench check MODEL` plans the original checkpoint as stored, and the variants beside it. A converted folder is planned as the engine binds it: its trunk mapped in place except for the [token embedding rows](#token-embedding-memory), no requantisation options, and no MTP head, KV or verify checkpoints because the converted checkpoint has no runnable MTP companion. `--expert-bits B --rest-bits B --no-vision --no-mtp` plans one variant directly; other families refuse those options. The bit counts are effective bits per weight, scales included.
 
 - **Weights as stored:** the shared binder over the backbone and vision components; the MTP head counts as draft weights. In the preview's shards 60,616 of the 60,861 tensors (58.26 GiB) start at offsets that are not 16-byte aligned, so the binder plans copies of 56.52 of the 57.20 GiB of trunk and vision weights instead of mapping them in place. A converted checkpoint should align them.
 - **Weights requantised:** tensor by tensor from the index. Routed experts are planned at the expert bits (their old scales dropped). BF16 matrices of at least 256 × 256, except the router gate, are planned at the rest bits, and the fp8 qscale tensors are dropped (the converter requantises the BF16 source). Everything else stays as stored. The largest buffer is one layer's experts or the unembedding.
@@ -125,13 +142,13 @@ The stored checkpoint still exceeds the working set by more than 22 GiB. Under t
 ### What is refused or left out
 
 - Generation from the original Mistral checkpoint requires [conversion](#converted-checkpoint).
-- Image input: the vision encoder is checked and planned, but chat refuses image parts.
+- Image input requires a [GGUF projector](#gguf-companions).
 - Structured output: `tekken.json` also has a `json_schema` setting (`response_format`). The renderer writes only `reasoning_effort`.
 - Continuing a final assistant message (mistral-common's `prefix`) is refused, as a conversation must end on a user or tool turn.
 - Tool schemas are not validated as Draft 7 JSON Schema. A tool without `parameters`, which mistral-common refuses, is written with `{}`.
 - Tool arguments with `NaN`, `Infinity` or integers past 64 bits are not JSON to jansson, so they are written as a string where Python would keep the number.
 - Sampling defaults (temperature 0.7, top-p 0.95) are provisional.
-- MTP drafting: the family has no MTP capability, so `--mtp N` is refused; the converted plan leaves the head out.
+- The converted and MLX engines do not use the embedded MTP head.
 
 ### Checks
 
@@ -313,12 +330,12 @@ The expert steps of one MoE block on the 48 GiB M5 Max, with 512 experts:
 `src/nemochonk.c` (`mk/nemochonk.mk`) is the `QD_ARCH_MISTRAL5` adapter. It runs the [GGUF](#gguf-files), converted and [MLX](#mlx-files) checkpoints through the merged kernels, wired by the Metal-free graph builder `src/nemochonk_graph.c`, whose scratch requests the planner also counts.
 
 - **Open.** For the converted checkpoint, Quench reads `params.json` and `quench_nemochonk.json` and checks every tensor and expert table (`m5_check_converted`). It maps the trunk's shards in place (the MTP head stays on disk) and binds each block's mixer and FFN by the names in [files and tensor names](#files-and-tensor-names). Buffer 0 is reserved, so a handle of 0 always means "unbound".
-- **Refused.** The original checkpoint ("convert it with tools/nemochonk_convert.py"), `--mtp N`, DFlash, quantized KV and image input.
+- **Refused.** The original checkpoint ("convert it with tools/nemochonk_convert.py"), DFlash and quantized KV. Only the GGUF supports [MTP and images](#gguf-companions).
 - **[Copied drafts](copy-drafts.md#hybrid-recurrent-adapters).** With `copy_gram` (the server's default, 8) a decode step forwards up to eight rows in one `NCR_DECODE | NCR_CAPTURE` graph (`NK_VERIFY`). Every row goes through the readout, head and argmax. The GDP blocks write their state and conv window after each row into the checkpoint buffers. A rejected row restores the accepted row's checkpoint (`nk_forward_rollback`, which calls `ncg_emit_restore` per GDP block). A block never spans the indexer's top-k, where a one-row step switches between dense and sparse attention.
 - **Prefill.** Chunks of up to the chunk size (2,048 by default, from the provider policy), split further at the request's `splits`. Only the last row goes through the readout and the output head (q8g64 for the converted checkpoint).
 - **Decode.** One token per graph in `NCR_DECODE` mode. Greedy argmax runs on the GPU, and host sampling uses the shared sampler. The stream callback may replace an ID, which is how the tests teacher-force.
 - **Graph variants.** Graphs are saved and replayed with patched parameters (the Qwen3.5 adapter's scheme, up to 64 variants).
-- **Between requests.** Streamed requests can [reuse a prefix](#prefix-reuse). A cold prefill zeroes the GDP state and conv windows, then writes each attention row before reading it. Fixed-ID generation always starts cold. Other conversations can be [parked](#parking) in host memory. There is no MTP or vision.
+- **Between requests.** Streamed requests can [reuse a prefix](#prefix-reuse). A cold prefill zeroes the GDP state and conv windows, then writes each attention row before reading it. Fixed-ID generation always starts cold. Other conversations can be [parked](#parking) in host memory. Image and MTP requests start cold.
 - **Scratch.** When the engine opens, it builds the largest graph (one chunk ending at the capacity) without running it. Every later graph runs in those buffers.
 - **Debug taps.** `set_taps` with any layer list records each block's last-row streams and MoE routing into a tap buffer (`tap` returns it); with none, no ops are added. `tools/nemochonk_tap_bisect.py` uses them.
 - **Rollback hooks.** `NCR_CAPTURE` and `ncg_emit_restore` stay in the emitters. The adapter allocates no checkpoints (they point at a dummy buffer) and never runs the hooks. They are untested at the engine level.
@@ -615,7 +632,7 @@ The model ID is the folder name, `NemoChonk-95B-A7B-KS33mg-quench`, unless it is
 - **Replies.** `[THINK]…[/THINK]` becomes `reasoning_content`, and `[TOOL_CALLS]name[ARGS]{json}` becomes `tool_calls` with finish reason `tool_calls`. Streaming, stop strings, `max_tokens` (finish `length`) and the `</s>` stop ID behave as for other families.
 - **[Prefix reuse](#prefix-reuse).** The engine resumes at the last prompt and replays the rest, so a reused reply equals a fresh one. `usage.prompt_tokens_details.cached_tokens` counts the input IDs actually skipped. [Parking](#parking) keeps other conversations in host memory.
 - **Sampling.** The policy defaults are temperature 0.7, top-p 0.95, no top-k. They are provisional: the preview's card gives none. With `temperature` 0 the engine picks the argmax on the GPU. Sampling reads the logits back to the host and draws there. The [grouped BF16 sampler](#host-sampling) resets the seed and penalty history for each request.
-- **Refused.** Image input and MTP. Copied drafts are on by default.
+- **Drafting and images.** The server defaults to copied drafts. For MTP or images, use the [GGUF companions](#gguf-companions).
 - **Qwen3-TTS.** With NemoChonk active, `POST /v1/audio/speech` for `qwen3-tts` returns 503 because the voice lane needs 4.26 GiB and the remaining GPU working set is smaller. The error's `type` is `invalid_request_error`. Supertonic and Qwen3-ASR run on the CPU and are unaffected. In the other direction, a switch to NemoChonk while Qwen3-TTS is loaded does not fit at first, so `chat_fit` drains speech, unloads Qwen3-TTS and decides again. `tests/server_plan_test.py` checks the first decision without a GPU, and the GPU test saw the unload. Qwen3-TTS answers again after a switch back to the primary.
 
 ### Checks
@@ -627,7 +644,7 @@ The model ID is the folder name, `NemoChonk-95B-A7B-KS33mg-quench`, unless it is
   - **Server.** The catalog entry (chat, tools, sampling, prefix reuse and parking, no MTP), `temperature` in the OpenCode list, switching to the primary and back, `/health`, and forwarding the reuse flag with and without `--no-reuse`.
   - **A foreign tool call ID.** A history whose call ID is in OpenAI's `call_…` format renders as mistral-common renders it.
   The stub checks HTTP behavior. It cannot demonstrate a cache hit.
-- **`make provider-policy-test`** also asserts that the row supports sampling, reuse, host-RAM parking and copied drafts, its thinking and tool flags, and that it has no MTP or reasoning budget.
+- **`make provider-policy-test`** also asserts that the row supports sampling, reuse, host-RAM parking and copied drafts, its thinking and tool flags, and that it has optional MTP with no reasoning budget.
 - **`tests/server_plan_test.py`'s `NemoChonkPlan`** runs only where the converted folder exists. It checks the plan against the engine's allocation (within 0.1%), "load, tight" on the 48 GiB M5 Max, and that Qwen3-TTS's 4.26 GiB does not fit beside it. With Qwen3-TTS resident, a switch is refused before speech is unloaded.
 - **`tests/nemochonk_server_test.py`** (GPU, `quench-build gpu --consumers-paused`) starts a private `build/quench-server` on a spare port. It runs the primary Qwen4 and NemoChonk, plus Qwen3-TTS with `--tts`, with `--kv-cache nvfp4 --chunk 2048 --cache-tokenizers --early-prefix-mark --compact-opencode-tools`. The table records the two December 18, 2026 runs before prefix reuse. The second run added the TTS and flag rows.
 
@@ -709,6 +726,6 @@ No `--capacity`, `--kv-cache` or `--park-gib` is needed: the default 65,536 posi
 2. **Positions past 2,048:** gated ([long-context gates](#long-context-gates-past-2048-positions)): mean KL 0.0023 and 97.7% top-1 over 128 positions from 3,584. To check the selection itself, use a prompt where dense and sparse attention differ by more than the engine's noise (a retrieval prompt longer than 2,048 whose answer sits in keys the indexer should drop), or compare the selected key sets directly. Then decide whether to tile the attention scores for long contexts.
 3. **Prefill speed:** the GDP and attention projections now route through the bit-preserving [many-row kernels](experiments.md#december-19-2026-projections-with-the-row-kernels-bits) (`qd_matrix_project`) from 8 rows, raising 3,000-ID prefill from 429 to 796 IDs/s (up from 470–618 IDs/s untuned on GEMV). Matrix-unit staged tiles reached 1,836 IDs/s but changed output ID 15; check near ties against the oracle before adopting them.
 4. The [chat server](#chat-server) now supports [exact prompt-checkpoint reuse](#prefix-reuse), [host-RAM parking](#parking), [copied drafts](copy-drafts.md#hybrid-recurrent-adapters) and [grouped sampling](#host-sampling).
-5. **MTP head** (depth 3 in `params.json`): bind it, allocate the verify checkpoints the plan already prices, run the rollback hooks, then the vision encoder.
+5. **GGUF companions.** Check drafting past 2,048 tokens and compare image patch outputs with a reference encoder.
 
 Check each kernel against the [Python oracle](nemochonk-studies.md#python-oracle-toolsnemochonk_referencepy) (`--dump`) before any speed work.

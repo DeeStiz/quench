@@ -430,6 +430,17 @@ static inline Packed16 ncm_slice(device const uchar *codes, uint index, uint typ
   }
 }
 
+// The SSD pool can exceed the 32-bit index range of a resident tensor.
+// Shift the byte base to the slot before indexing the rows within it.
+static inline device const uchar *ncm_ggml_base(device const uchar *codes, uint stride,
+                                                thread uint &expert) {
+  if (stride) {
+    codes += ulong(expert) * stride;
+    expert = 0;
+  }
+  return codes;
+}
+
 // As for MXFP4, eight lanes share an up row and a full SIMD group a down
 // row. The caller bounds the whole tensor's index in 32 bits.
 template <uint LANES, typename V>
@@ -456,7 +467,9 @@ kernel void ncm_expert_up_ggml(device const B *x, device const uint *ids,
   uint K = p[0], L = p[2], H = p[3];
   uint slot = g.y, o = g.x * 16u + sg * 4u + lane / 8u, part = lane % 8u;
   device const B4 *v = (device const B4 *)(x + ulong(slot / K) * L);
-  float acc = ncm_ggml_dot<8>(v, codes, ids[slot] * H + o, L, p[4], part);
+  uint expert = ids[slot];
+  codes = ncm_ggml_base(codes, p[5], expert);
+  float acc = ncm_ggml_dot<8>(v, codes, expert * H + o, L, p[4], part);
   if (!part)
     mid[ulong(slot) * H + o] = ncm_clamped_relu2(acc, as_type<float>(p[1]));
 }
@@ -466,7 +479,9 @@ kernel void ncm_expert_down_ggml(device const float *mid, device const uint *ids
                                  NCM_P, NCM_GROUP, NCM_SG, NCM_LANE) {
   uint L = p[0], H = p[1], slot = g.y, o = g.x * 4u + sg;
   device const float4 *v = (device const float4 *)(mid + ulong(slot) * H);
-  float acc = ncm_ggml_dot<32>(v, codes, ids[slot] * L + o, H, p[2], lane);
+  uint expert = ids[slot];
+  codes = ncm_ggml_base(codes, p[3], expert);
+  float acc = ncm_ggml_dot<32>(v, codes, expert * L + o, H, p[2], lane);
   if (!lane)
     y[ulong(slot) * L + o] = acc;
 }
@@ -865,6 +880,7 @@ kernel void ncm_expert_mm_ggml(device const B *x, device const uint *runs,
   uint col = g.x * 64u;
   threadgroup B weights[2 * NCM_TILE];
   F8 acc[4];
+  codes = ncm_ggml_base(codes, p[5], expert);
   ncm_ggml_row source = {codes, (expert * n + col + sg * 16 + lane / 2) * k, p[4], {}, {}};
   ncm_mm_accumulate(x, source, k, row, limit, weights, sg, lane, acc);
   if (sg * 16 < limit)

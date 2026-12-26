@@ -53,7 +53,22 @@ static void run(size_t code_bytes, size_t scale_bytes) {
   nk_input_close(&table);
 }
 
+static void images(void) {
+  uint32_t ids[] = {21, NK_IMG, NK_IMG, NK_BREAK, NK_IMG, NK_IMG, NK_END, 35};
+  uint16_t features[] = {1, 2, 3, 4, 5, 6, 7, 8}, chunk[8] = {0};
+  qv_prompt v = {.count = 1, .pad = NK_IMG, .dim = 2,
+                 .images = {{.start = 1, .width = 2, .height = 2, .features = features}}};
+  nk_input input = {.view = {{.chunk = (unsigned char *)chunk, .stride = 4}}};
+  assert(nk_images_valid(&v, ids, 8, 2));
+  assert(!nk_images_valid(&v, ids, 6, 2));
+  nk_images_stage(&input, &v, 2, 4);
+  assert(!memcmp(chunk, (uint16_t[]){3, 4, 0, 0, 5, 6, 7, 8}, sizeof chunk));
+  ids[3] = NK_END;
+  assert(!nk_images_valid(&v, ids, 8, 2));
+}
+
 int main(void) {
+  images();
   assert(!nk_resident("tok_embeddings.weight"));
   assert(!nk_resident("tok_embeddings.scales"));
   assert(!nk_resident("tok_embeddings.biases"));

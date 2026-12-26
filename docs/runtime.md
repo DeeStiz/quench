@@ -23,7 +23,7 @@ Every family has chat, tools, sampling, prefix reuse and parking.
 | [Nemotron-H](runtime.md#running-a-model) | `nemotron_h` | text | copied drafts | BF16, NVFP4 | repetition penalty, [prompt cache on disk](server.md#keep-the-prompt-cache-across-restarts) |
 | [Qwen3.5](server-api.md#qwen35-text-chat) | `qwen3_5`, `qwen3_5_text`, `qwen3_5_moe`, `qwen3_5_moe_text` | text, images | DFlash2 (2–8 rows), copied drafts | BF16, NVFP4 | repetition penalty, `--loop-depth`, [prompt cache on disk](server.md#keep-the-prompt-cache-across-restarts) |
 | [Gemma 4](google-models.md) | `gemma4_unified`, `gemma4`, `gemma4_text` | text, images, audio, video | copied drafts | BF16 | repetition penalty, [prompt cache on disk](server.md#keep-the-prompt-cache-across-restarts) |
-| [Mistral 5 NemoChonk](nemochonk.md) | `mistral_large5` | text | copied drafts | BF16 | [experts on the SSD](ssd-experts.md), [prompt cache on disk](server.md#keep-the-prompt-cache-across-restarts) |
+| [Mistral 5 NemoChonk](nemochonk.md) | `mistral_large5` | text, images | MTP, copied drafts | BF16 | [experts on the SSD](ssd-experts.md), [prompt cache on disk](server.md#keep-the-prompt-cache-across-restarts) |
 | [Muse Glimmer 1.5](muse-glimmer.md) | `muse_glimmer`, `muse_glimmer_text` | text | DFlash2 (2–16 rows), copied drafts | BF16 | repetition penalty, [8-bit prompts](int8-prefill.md), [prompt cache on disk](server.md#keep-the-prompt-cache-across-restarts) |
 | [LFM3](lfm3.md) | `lfm3_vl` | text, images | DFlash2 (2–16 rows), copied drafts | BF16 | repetition penalty |
 | [Qwen3](runtime.md#shared-decoder) | `qwen3`, `qwen3_moe` | text | copied drafts | BF16 | repetition penalty |

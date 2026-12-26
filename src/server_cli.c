@@ -80,6 +80,8 @@ enum cache_key cache_key_for(const char *option) {
     return CACHE_PREFILL;
   if (!strcmp(option, "--expert-memory"))
     return CACHE_EXPERTS;
+  if (!strcmp(option, "--nemo-mtp"))
+    return CACHE_NEMO_MTP;
   return CACHE_KEYS;
 }
 
@@ -100,6 +102,11 @@ int cache_value(cache_settings *cache, enum cache_key key, const char *value) {
   } else if (key == CACHE_PREFILL) {
     if (qd_prefill_parse(value, &cache->prefill))
       return usage_exit("invalid --prefill (use auto, bf16 or int8)");
+  } else if (key == CACHE_NEMO_MTP) {
+    long depth;
+    if (parse_int(value, 1, 3, &depth))
+      return usage_exit("--nemo-mtp requires a draft depth of 1, 2 or 3");
+    cache->nemo_mtp = (uint32_t)depth;
   } else if (key == CACHE_EXPERTS) {
     if (qd_expert_memory_parse(value, &cache->expert_bytes))
       return usage_exit("--expert-memory takes auto, all or a number of GiB");

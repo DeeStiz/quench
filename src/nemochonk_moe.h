@@ -102,6 +102,7 @@ typedef struct {
   // fields are the GGUF type numbers (zero for other formats).
   uint32_t up_codes, up_scales, down_codes, down_scales;
   uint32_t up_ggml, down_ggml;
+  uint32_t up_stride, down_stride; // GGUF slot bytes, zero for contiguous tensors
 } ncm_weights;
 
 typedef struct {

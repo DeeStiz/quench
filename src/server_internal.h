@@ -47,6 +47,7 @@ typedef struct {
   int park_set;
   qd_prefill prefill; // --prefill
   uint64_t expert_bytes; // --expert-memory (qd_plan_options)
+  uint32_t nemo_mtp;     // requested GGUF draft depth, zero keeps copy drafts
 } cache_settings;
 
 typedef struct {
@@ -54,6 +55,7 @@ typedef struct {
   cache_settings cache;
   int capacity_set; // --capacity named it; otherwise cache.capacity is the default
   qv_connector vision;
+  int nemo_head; // validated MTP companion
   uint64_t est_bytes, stamp;
   char dir[PATH_MAX];
   char name[256];
@@ -65,6 +67,12 @@ typedef struct {
   uint64_t park_disk_bytes;
   qc_thinking thinking; // set before arch when that is only known later
 } model_slot;
+
+// The prompt cache holds target state only. A draft companion needs the
+// readouts of every prompt token to reconstruct its own attention cache.
+static inline uint32_t qs_nemo_depth(const model_slot *m) {
+  return m->arch == QD_ARCH_MISTRAL5 && m->nemo_head ? m->cache.nemo_mtp : 0;
+}
 
 typedef struct {
   char dir[PATH_MAX];
@@ -193,7 +201,9 @@ json_t *lookup_non_llm(server *s, const char *id);
 void queue_status(server *s, connection *c);
 
 // CLI parsing and --plan output helpers (server_cli.c).
-enum cache_key { CACHE_KV, CACHE_CAPACITY, CACHE_PARK, CACHE_PREFILL, CACHE_EXPERTS, CACHE_KEYS };
+enum cache_key {
+  CACHE_KV, CACHE_CAPACITY, CACHE_PARK, CACHE_PREFILL, CACHE_EXPERTS, CACHE_NEMO_MTP, CACHE_KEYS
+};
 char *read_key(const char *path);
 int usage_exit(const char *message);
 int server_help(void); // src/server_help.c

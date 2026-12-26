@@ -2,6 +2,7 @@
 #include "server_catalog.h"
 #include "chat.h"
 #include "gguf_model.h"
+#include "nemochonk_mtp.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -59,7 +60,7 @@ static uint64_t stamp(const char *dir, int sidecar) {
       return 0;
     }
     if (S_ISDIR(st.st_mode)) {
-      if (!sidecar && !strcmp(n, "loopres_adapter")) {
+      if (!sidecar && (!strcmp(n, "loopres_adapter") || !strcmp(n, "companions"))) {
         char path[PATH_MAX];
         uint64_t extra = join(path, dir, n) ? stamp(path, 1) : 0;
         if (!extra) {
@@ -167,6 +168,19 @@ static int by_path(const void *a, const void *b) {
   return strcmp(x->path, y->path);
 }
 
+int qs_nemo_head(qd_arch arch, const char *directory, char *error, size_t size) {
+  if (arch != QD_ARCH_MISTRAL5)
+    return 0;
+  int consolidated;
+  json_t *config = qd_load_model_config(directory, &consolidated, error, size);
+  int gguf = json_is_object(json_object_get(config, "nemochonk_gguf"));
+  json_decref(config);
+  if (!gguf)
+    return 0;
+  uint64_t weights, state, per_position;
+  return nk_mtp_plan(directory, &weights, &state, &per_position, error, size) ? -1 : 1;
+}
+
 static int inspect(qs_catalog *c, const candidate *item, qs_entry *row) {
   qs_model m = c->defaults;
   m.directory = item->path;
@@ -193,6 +207,7 @@ static int inspect(qs_catalog *c, const candidate *item, qs_entry *row) {
     return 0;
   row->arch = m.arch;
   row->vision = qv_probe(m.arch, m.directory);
+  row->nemo_head = qs_nemo_head(m.arch, m.directory, error, sizeof error) > 0;
   const char *backend = getenv("QUENCH_VISION_BACKEND");
   row->vision.metal = !backend || strcmp(backend, "cpu");
   strcpy(row->dir, m.directory);

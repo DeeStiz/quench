@@ -36,7 +36,7 @@ readme = "12B Unified, 26B-A4B MoE and 31B Dense (31B kernels tested only), [E2B
 [mistral_large5]
 guide = "docs/nemochonk.md"
 build = "mk/nemochonk*.mk, mk/mistral5.mk"
-readme = "Converted KS-33mg, oQ4e MLX or [IQ2_S GGUF](docs/nemochonk.md#gguf-files); {input}; {drafting}; {kv}"
+readme = "Converted KS-33mg, oQ4e MLX or [IQ2_S GGUF](docs/nemochonk.md#gguf-files); {input}; {drafting} (images and MTP require GGUF companions); {kv}"
 
 [muse_glimmer]
 guide = "docs/muse-glimmer.md"

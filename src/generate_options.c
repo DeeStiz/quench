@@ -5,9 +5,9 @@
 
 #include <stdio.h>
 
-int qd_generate_copy_only(qd_arch arch) {
+int qd_generate_standalone_copy(qd_arch arch) {
   uint32_t caps = qd_capabilities(arch);
-  return (caps & QD_CAP_COPIES) && !(caps & QD_CAP_MTP);
+  return arch == QD_ARCH_MISTRAL5 || ((caps & QD_CAP_COPIES) && !(caps & QD_CAP_MTP));
 }
 
 static int bad(char *error, size_t size, const char *message) {
@@ -21,7 +21,7 @@ int qd_generate_resolve(qd_arch arch, uint32_t tokens, int depth_set,
                         size_t error_size) {
   const qd_provider_policy *pol = qd_provider_policy_for_arch(arch);
   uint32_t caps = qd_capabilities(arch);
-  int copy_only = qd_generate_copy_only(arch);
+  int standalone_copy = qd_generate_standalone_copy(arch);
   if (loop_depth && qd_family(arch) && !(caps & QD_CAP_LOOP_DEPTH)) {
     char message[128];
     snprintf(message, sizeof message, "%s does not support loop depth",
@@ -46,7 +46,12 @@ int qd_generate_resolve(qd_arch arch, uint32_t tokens, int depth_set,
         o->copy_gram = pol->default_copy_gram;
     }
   }
-  if (copy_only && o->copy_gram)
+  if (arch == QD_ARCH_MISTRAL5 && o->depth) {
+    if (o->depth > 3 || o->copy_gram || o->vocab_limit)
+      return bad(error, error_size, "NemoChonk supports --mtp 1..3 without copies or a vocabulary limit");
+    o->batch_verify = 1;
+  }
+  if (standalone_copy && o->copy_gram)
     o->batch_verify = 1;
   if (o->prefill == QD_PREFILL_INT8 && qd_family(arch) && !(caps & QD_CAP_INT8_PREFILL)) {
     char message[128];
@@ -68,7 +73,7 @@ int qd_generate_resolve(qd_arch arch, uint32_t tokens, int depth_set,
     o->batch_verify = 1;
   }
   if (o->batch_verify && !o->depth && !o->dflash_dir &&
-      !(copy_only && o->copy_gram))
+      !(standalone_copy && o->copy_gram))
     return bad(error, error_size,
                "experimental batch verification requires --mtp or --dflash");
   if (o->vocab_limit && !o->depth)
