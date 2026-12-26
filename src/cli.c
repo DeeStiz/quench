@@ -4,6 +4,7 @@
 #include "cli.h"
 
 #include "bench.h"
+#include "gguf_model.h"
 #include "hardware.h"
 #include "int8_prefill.h"
 #include "model_dirs.h"
