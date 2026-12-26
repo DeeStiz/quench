@@ -482,6 +482,7 @@ static int read_gguf(context *x, qd_checkpoint *c, const char *directory) {
   c->shards = l.files, c->shard_count = l.file_count;
   c->tensors = l.tensors, c->count = c->capacity = l.count;
   c->disk_bytes = l.file_bytes;
+  x->consolidated = l.consolidated;
   for (uint32_t i = 0; i < c->count && !status; ++i) {
     qd_tensor *t = &c->tensors[i];
     int part = classify(x, t->name);

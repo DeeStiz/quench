@@ -480,6 +480,15 @@ static void test_kernels(void) {
   assert(g.failed && g.count == 5);
 
   g = graph();
+  qd_matrix_project(&g, 1, packed, 8, H, I, 8, 0, 3 * I, I);
+  qd_matrix_project(&g, 1, packed, 8, H, I, 40, 0, 3 * I, 2 * I);
+  assert(!g.failed && g.count == 2);
+  IS(&ops[0], "affine_vector_n_8_q4_0_r2", H, I, packed.bits, 64, 3 * I, I);
+  IS(&ops[1], "affine_staged_rows_q4_0", H, I, 40, 64, 3 * I, 2 * I);
+  qd_matrix_range(&g, 1, packed, 8, H, I, 1, 0, I, 1); // spills into the next row
+  assert(g.failed && g.count == 2);
+
+  g = graph();
   qd_matrix three = {2, 3, 4, 3, 64};
   assert(qd_matrix_rows(&g, 1, three, 8, H, I, 20, 0, I, 0) == -1);
   assert(qd_matrix_staged(&g, 1, three, 8, H, I, 40, I, 0) == -1 && !g.count);

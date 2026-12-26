@@ -18,11 +18,12 @@
 //                   ncm_plan, ncm_pack and ncm_expert_mm over expert-grouped
 //                   16-row tiles in runs of up to four;
 //                   MXFP4 experts take the *_mxfp4 kernels and a BF16 router
-//                   ncm_router_logits_bf16, over the same grids;
+//                   ncm_router_logits_bf16, over the same grids. GGUF keeps
+//                   the up and down matrices in independent ggml formats;
 //   ncm_combine_norm   weighted sum of the K expert outputs, latent RMSNorm;
 //   latent up, shared expert (w1, ncm_act, w2), ncm_add.
-// Matrices other than the routed experts go through q35_affine_linear for
-// rows <= NCM_DECODE_ROWS and affine_staged_q4/q8 above.
+// Other projections use q35_affine_linear for rows <= NCM_DECODE_ROWS and
+// affine_staged_q4/q8 above, or the packed kernels of qd_matrix_range.
 #ifndef QUENCH_NEMOCHONK_MOE_H
 #define QUENCH_NEMOCHONK_MOE_H
 
@@ -95,9 +96,12 @@ typedef struct {
   uint32_t sc_read, ffn_read; // F32 [streams] read logits
   uint32_t sc_norm, ffn_norm; // BF16 [dim]
   uint32_t table, codes, scales; // routed experts (see NCM_REC_*)
-  // MXFP4 experts, used when table is 0: codes U32 [experts, rows, cols / 8]
-  // and exponents U8 [experts, rows, cols / 32].
+  // Separate expert matrices when table is 0. MXFP4: codes U32
+  // [experts, rows, cols / 8] and exponents U8 [experts, rows, cols / 32].
+  // GGUF: codes point to packed blocks including scales. Both *_ggml
+  // fields are the GGUF type numbers (zero for other formats).
   uint32_t up_codes, up_scales, down_codes, down_scales;
+  uint32_t up_ggml, down_ggml;
 } ncm_weights;
 
 typedef struct {

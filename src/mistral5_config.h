@@ -31,6 +31,7 @@ typedef struct {
 } m5_block;
 
 typedef struct {
+  int gguf; // Nano GGUF, indexed by block instead of sublayer
   // Trunk.
   uint32_t dim, sublayers, blocks, vocab, hidden_dim;
   uint32_t heads, kv_heads, head_dim;

@@ -246,14 +246,20 @@ void qd_matrix_range(qd_graph *g, uint32_t x, qd_matrix w, uint32_t y,
                      uint32_t K, uint32_t N, uint32_t M, uint32_t w_row,
                      uint32_t y_row, uint32_t y_col) {
   if (in_blocks(w)) {
-    // Whole matrices only. Up to eight rows get the bits of a row on its own.
+    // Packed GDP projections share a strided output. The weight is always whole.
     qd_op op = {0};
     const qd_affine f = qd_affine_packed(w.bits);
-    if (w_row || y_col || y_row != N ||
+    if (w_row || y_row < N || y_col > y_row - N ||
+        (uint64_t)(M - 1u) * y_row + y_col + N > UINT32_MAX ||
         qd_affine_select(f, K, N, M, M <= 8 ? QD_PROJECT_EXACT : QD_PROJECT_DEFAULT, &op))
       g->failed = 1;
-    else
+    else {
+      if (y_row != N) {
+        op.params[4] = y_row;
+        op.params[5] = y_col;
+      }
       emit_op(g, &op, B(x, w.weight, w.scales, w.biases, y));
+    }
   } else if (!w.bits)
     qd_op_linear_range(g, x, w.weight, y, K, N, M, w_row, y_row, y_col);
   else

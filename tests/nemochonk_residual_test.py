@@ -116,7 +116,7 @@ MWeights = struct("MWeights", [("gate", Matrix), ("router_bias", U32), ("down", 
                                ("up", Matrix), ("shared_w1", Matrix), ("shared_w2", Matrix)] +
                   [(n, U32) for n in ("latent_norm", "sc_read", "ffn_read", "sc_norm", "ffn_norm",
                                       "table", "codes", "scales", "up_codes", "up_scales",
-                                      "down_codes", "down_scales")])
+                                      "down_codes", "down_scales", "up_ggml", "down_ggml")])
 M_SCRATCH = ("sc", "xf", "logits", "ids", "wts", "lat", "mid", "y", "normed", "routed", "sh_mid",
              "shared", "pos", "runs", "packed")
 MScratch = struct("MScratch", [(n, U32) for n in M_SCRATCH])
