@@ -6,6 +6,8 @@ Runs in seconds on Linux or macOS without a GPU, server, or model weights:
 - **Docs:** `docs_tables_test.py` (generated tables), `docs_link_test.py` (links, history, cited figures), `options_doc_test.py`
 - **Memory Planner & Binder Layout:** `bind_layout_test.c`, `hardware_test.c`, `model_plan_test.py`, `server_plan_test.c`, `server_plan_test.py`, `scratch_pool_test.c`, `graph_scratch_test.c`
 - **Adapter Configs, Graphs & Parking (CPU):** `qwen4_dims_test.c`, `qwen4_graph_test.c`, `qwen4_layout_test.c`, `nemochonk_mlx_test.c`, `nemochonk_tokenizer_json_test.py`, `parking_pages_test.c`, `inkling2_config_test.c`, `inkling2_park_test.c`, `affine_format_test.c`, `gemma4_config_test.c`, `gemma4_ops_test.c`, `gemma4_step_graph_test.c`, `gemma4_park_test.c`, `nemotron_h_park_test.c`, `mistral5_config_test.c`, `nemochonk_*_unit_test.c`, `nemochonk_prefix_test.c`, `lfm3_config_test.c`, `muse_glimmer_config_test.c`, `muse_glimmer_park_test.c`, `muse_glimmer_prefix_test.c`, `dflash_config_test.c`, `dspark_config_test.c`, `qwen3_tts_config_test.c`
+- **GGUF:** `gguf_test.c` (the format), `gguf_model_test.c` (settings, names, tokenizer and unpacked values of each family), `affine_format_test.c` and `qwen35_formats_test.c` (which kernel each packed type gets)
+- **Conversation Memory:** `growing_kv_test.c`
 - **Sampling & Speculative Width:** `logit_sampler_test.c`, `qwen4_sampler_test.c`, `verify_width_test.c`
 - **Untrusted Files, Clients & Output:** `make sanitize-unit-test` (eight of these tests with ASan and UBSan), `parser_mutation_test.c`, `tokenizer_safety_test.py`, `tokenizer_rules_test.py`, `server_access_test.c`, `server_http_test.c`, `server_paths_test.py`, `chat_utf8_test.py`
 - **Server Protocol, Queue & Persistence:** `server_queue_test.c`, `http_body_test.c`, `chat_request_test.c`, `api_anthropic_test.c`, `park_store_test.c`, `loop_test.c`
@@ -24,6 +26,7 @@ Run locally on the Mac alongside a live `quench-server` (never open the Metal st
 ## Exclusive GPU Suites (`quench-build gpu --consumers-paused -- make <goal>`)
 Require stopping or draining the live `quench-server` on port 8090:
 - `stage-test`, `forward-test`, `reuse-test`, `park-test`, `sampling-test`, `pool-scratch-test`, `scratch-test`, and per-adapter `*-parity-test` / `*-gpu-test` targets.
+- Packed weights against exact products, without a model: `affine-kernels-gpu-test` (MLX and ggml types), `ggml-experts-gpu-test`, `qwen35-step-test`, `qwen35-formats-gpu-test`.
 - `turn_state_parity_gpu.py` and `turn_resume_reuse_gpu.py`: paused replies, and what they leave for the next turn and for parked conversations. The second takes several models and has a `--dry-run` that needs no GPU.
 - Logits against another implementation, on the real checkpoint: `lfm3-oracle-test`, `inkling2-oracle-test` (run `make inkling2-float32` first for its 32-bit reference, which needs only the CPU).
 

@@ -20,6 +20,6 @@ These are the defaults of `quench-server` and `quench serve`. The [server guide]
 - **Other computers** cannot connect until you set `--host`. Set a key as well. Requests travel unencrypted, and there is no rate limit.
 - **Web pages** are refused, and so are requests addressed to an unknown host name. `--allow-origin` allows a page. An allowed page can do everything a program on this Mac can.
 - **Models.** Clients can use the models you registered and switch between them. They cannot name a file, a folder or a URL for the server to open.
-- **Disk.** Chat prompts stay in memory. `--park-dir` and `--glimmer-prefix-dir`, both off by default, save them to disk unencrypted. Until a video request ends, other users of the Mac can read its pictures in `/tmp` and its prompt in the process list.
+- **Disk.** Chat prompts stay in memory. `--park-dir` and `--glimmer-prefix-dir`, both off by default, save them to disk unencrypted. So does `--record`, also off by default, with full replies, tool results and images. Only your account can read [a recording](docs/commands.md#replay-recorded-chats). Until a video request ends, other users of the Mac can read its pictures in `/tmp` and its prompt in the process list.
 - **The log** goes to standard error. It names clients and models, and it holds the text of speech transcripts. It does not hold prompts, replies or keys.
 - **Libraries.** Image, speech and embedding libraries and `quench-media` are loaded from the folder of `quench-server` or from the path you give, never from the current folder.

@@ -1,6 +1,6 @@
 # Roadmap Model and Format Specifications
 
-What each format or model needs before Quench can run it, from Hugging Face configs read on December 20, 2026. [Next](current-status.md#next) has the order of work. Nothing here is registered in `src/model_family.c` or supported until a Metal adapter passes parity checks on a real Mac.
+What each format or model needs before Quench can run it, from Hugging Face configs read on December 20, 2026. [Next](current-status.md#next) has the order of work. Where a format or family runs by now, its section says so. Nothing else here is registered in `src/model_family.c` or supported until a Metal adapter passes parity checks on a real Mac.
 
 ## Formats and dense models
 
@@ -18,8 +18,8 @@ Verified on real files (header byte sums match `file_bytes` exactly):
 
 What is left:
 
-1. The scores at the places where Quench and llama.cpp part on [the published Qwen4 file](experiments.md#december-25-2026-the-published-qwen4-q3_k-file).
-2. A published file of Muse Glimmer and of Qwen3.8 27B. So far only [two](experiments.md#december-25-2026-iq-types-and-muse-glimmer-from-gguf) and [four](experiments.md#december-25-2026-qwen38-27b-from-gguf) of their layers have run from GGUF.
+1. The scores at the places where Quench and llama.cpp part on the published [Qwen4](experiments.md#december-25-2026-the-published-qwen4-q3_k-file) and [Muse Glimmer](experiments.md#december-25-2026-the-published-iq3_s-files-of-qwen38-27b-and-muse-glimmer) files.
+2. Faster IQ types, and the 2-bit files ([Next](current-status.md#memory-and-hardware)).
 3. Tables for more families.
 
 ### Mixed-bit MLX affine (`oQ4e` / `oQ3e`)

@@ -1,6 +1,6 @@
 # Current status
 
-December 24, 2026
+December 25, 2026
 
 This page says what is true of `main` now and what is still open. Results and dropped ideas go in [experiments](experiments.md). Older reports are in the [archive](archive/README.md), including [this page before it was shortened](archive/status-2026-12.md) and its [change log for December 17–21](archive/status-2026-12.md#december-17-changes).
 
@@ -9,7 +9,7 @@ This page says what is true of `main` now and what is still open. Results and dr
 - **Chat models.** [Supported models](runtime.md#running-a-model) lists each family's inputs, drafting and KV formats, and the checkpoints we have run. `build/quench check MODEL` says whether one fits your Mac.
 - **Other models.** [Models and lanes](runtime.md#non-llm-models-and-lanes) covers speech, images, video, embeddings, decisions and music. ACE-Music runs from the command line only.
 - **Server.** [`quench-server`](server.md) keeps one chat model loaded and [switches on request](server-api.md#selecting-a-model). The [other lanes](server-lanes.md) load beside it when memory allows and replace idle ones when it doesn't.
-- **Hardware.** Everything here was measured on a 48 GiB M5 Max. Other Apple chips are [unverified](hardware.md#what-is-unverified-on-other-chips), and an M1 Max, which got wrong output from 0.3.0, gives the [right output](hardware.md) on 0.3.4 at every prompt chunk tested on macOS 27.
+- **Hardware.** Everything here was measured on a 48 GiB M5 Max. Other Apple chips are [unverified](hardware.md#what-is-unverified-on-other-chips), and an M1 Max, which got wrong output from 0.3.0, gives the [right output](hardware.md) since 0.3.3 at every prompt chunk tested on macOS 27.
 
 Qwen4 has had the most testing. Start with its [guide](qwen4.md), then the [engine](native-engine.md), the [generator's defaults](fixed-token-generation.md#choosing-a-decoding-path) and [tuning](tuning.md).
 
@@ -103,8 +103,11 @@ This is the only list of open work. When an item ships or is dropped, delete it 
 
 ### Memory and hardware
 
-- **GSQ-RCO files.** Qwen4 in 16.1 GB instead of 21.0, from GGUF. The two types that hold 94% of its expert weights [decode as fast as 4-bit or faster](experiments.md#december-25-2026-3-bit-gguf-experts). The loader for settings, tokenizer and tensors [is done](experiments.md#december-25-2026-reading-gguf-models). So is [the n-gram table](experiments.md#december-25-2026-qwen4s-n-gram-table-from-gguf). Small matrices [become 8-bit codes](experiments.md#december-25-2026-packed-gguf-weights-as-8-bit-codes). Packed experts [run on M1 to M5 kernels](experiments.md#december-25-2026-qwen4-from-packed-gguf-files). [The published file](experiments.md#december-25-2026-the-published-qwen4-q3_k-file) passes as many tasks as the oQ4 model in 5 GiB less. Missing are the scores where its replies part from llama.cpp's, a real M1 to M4, and a shorter load: 4.6 s with the file cached, against 0.4 for the MLX model, for making the 8-bit codes. The IQ types [run too](experiments.md#december-25-2026-iq-types-and-muse-glimmer-from-gguf), and Muse Glimmer and [Qwen3.8 27B](experiments.md#december-25-2026-qwen38-27b-from-gguf) read GGUF with them. Next is a published file of each, for its replies, memory and speed, and for Qwen3.8 with its DFlash2 draft. Newer converters can join two pairs of Qwen3.8's matrices (`attn_qkv_gate`, `ssm_beta_alpha`), which Quench refuses until such a file turns up.
-
+- **GSQ-RCO files.** 3-bit GGUF files of [Qwen4](experiments.md#december-25-2026-the-published-qwen4-q3_k-file), [Qwen3.8 27B and Muse Glimmer](experiments.md#december-25-2026-the-published-iq3_s-files-of-qwen38-27b-and-muse-glimmer) run, in 2 to 5 GiB less memory than the 4-bit models. What is left:
+  - **Speed of the IQ types.** Glimmer decodes at 24.5 tokens/s and llama.cpp at 32.5 on the same file (one run). Profile a whole one-row step first. It takes 30 to 41% longer than with the INT4 file, and [single products](experiments.md#december-25-2026-iq-types-and-muse-glimmer-from-gguf) in the IQ types only 0 to 22%.
+  - **Replies against llama.cpp.** Record the scores where Qwen4's and Glimmer's replies part from its own.
+  - **Loading Qwen4.** 4.6 s with the file cached, against 0.4 for the MLX model, for making the 8-bit codes.
+  - **Not run:** the IQ2_XS files, and any of them on an M1 to M4. Newer converters can join two pairs of Qwen3.8's matrices (`attn_qkv_gate`, `ssm_beta_alpha`), which Quench refuses until such a file turns up.
 - **Conversation memory that grows, on NemoChonk.** [Muse Glimmer's and Qwen4's](experiments.md#december-25-2026-conversation-memory-that-grows) grow with the conversation, at the same speed. NemoChonk's 1.13 GiB could use `src/growing_kv.c` too, and leave the free part to experts from the SSD.
 - **Planner calibration.** Measure Qwen4's scratch for every tail width on the real checkpoint, and at full 64K and 128K contexts. Add `plan_probe` rows for Qwen3-TTS and Nemotron Decision ([calibration](memory-planning.md#calibration-m5-max-48-gib-december-20-2026)).
 - **Prompts on matrix kernels.** With 0.3.4 a 32-core M1 Max reads 512 tokens in [1.2 s](https://github.com/DeeStiz/quench/issues/51#issuecomment-8040868788) and 2,048 in 5.4 s, down from 10 and 24 s, and a [24-core one](https://github.com/DeeStiz/quench/issues/51#issuecomment-8041412159) takes 1.4 and 7.2 s, down from 13 and 31 s, since the projections use [8×8 blocks](experiments.md#8x8-blocks-in-the-matrix-kernels). 0.3.5 also uses them for [prompt attention](experiments.md#8x8-blocks-for-qwen4s-prompt-attention), and the 32-core Mac now takes [0.98 and 3.03 s](https://github.com/DeeStiz/quench/issues/51#issuecomment-8046982225) and the 24-core one [1.20 and 4.18 s](https://github.com/DeeStiz/quench/issues/51#issuecomment-8052262874). Time all of it on M2 to M4. Next in line are the expert down projection, which computes padding rows because its run table has no real row count, and the smaller kernels that still imitate the M5's tiles (`vocab_project_q6_nax`, `affine_short_nax_fast*`).
