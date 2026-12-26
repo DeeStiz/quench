@@ -101,7 +101,8 @@ before reserving the GPU window.
    supplied IDs. This loads one ExLlamaV3 module at a time, processing
    the prompt and every subsequent single-token step through that module
    before unloading it. This can change floating-point rounding where
-   neighboring modules would otherwise fuse residual additions.
+   neighboring modules would otherwise fuse residual additions. Use
+   `--resident` to run both passes if the larger model fits on the GPU.
 3. Run `tests/exl3_compare.py compare OUT/NAME REF` in Quench's test
    environment. Add `--conditional-only` for a streamed run. This checks
    the full vocabulary after each supplied history and makes no independent

@@ -1,6 +1,6 @@
 """Real ExLlamaV3 oracle, run separately on a CUDA or ROCm machine.
 
-  python tests/exl3_reference.py MODEL request.json NEW_DIR [--dry-run] [--stream]
+  python tests/exl3_reference.py MODEL request.json NEW_DIR [--dry-run] [--stream | --resident]
 
 Only this script, the request from exl3_compare.py and the identical checkpoint
 are needed. Use ExLlamaV3 v1.7.6 (ae654789ee8e6d836c6f9ff9f9fec0200454c850),
@@ -8,7 +8,8 @@ a matching PyTorch build and one visible GPU. The dry run only reads inputs.
 The cached loop follows upstream examples/generation_loop.py. One pass runs
 freely, the other consumes Quench's IDs so even divergent logits have the
 same history. Neither pass stops at EOS or samples. Above 12 GiB of weights
-or with --stream, only the second pass runs, one module at a time.
+or with --stream, only the second pass runs, one module at a time. Use
+--resident on a larger GPU to request both passes even for large weights.
 """
 import argparse
 import hashlib
@@ -137,7 +138,9 @@ def main():
     parser.add_argument("request", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--stream", action="store_true", help="force module-by-module replay")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--stream", action="store_true", help="force module-by-module replay")
+    mode.add_argument("--resident", action="store_true", help="force both passes on one GPU")
     args = parser.parse_args()
     data = args.request.read_bytes()
     request = json.loads(data)
@@ -152,7 +155,7 @@ def main():
     if args.output.exists():
         parser.error("choose a new output directory")
     size = sum((args.model / name).stat().st_size for name in files if name.endswith(".safetensors"))
-    streamed = args.stream or size > 12 * 1024**3
+    streamed = args.stream or (not args.resident and size > 12 * 1024**3)
     if args.dry_run:
         print(f"Verified inputs for ExLlamaV3 {VERSION}, {len(out)} rows of {vocab} logits, "
               f"streamed={streamed}")
