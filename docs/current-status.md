@@ -103,7 +103,7 @@ This is the only list of open work. When an item ships or is dropped, delete it 
 ### Memory and hardware
 
 - **GSQ-RCO files.** 3-bit GGUF files of [Qwen4](experiments.md#december-25-2026-the-published-qwen4-q3_k-file), [Qwen3.8 27B and Muse Glimmer](experiments.md#december-25-2026-the-published-iq3_s-files-of-qwen38-27b-and-muse-glimmer) run, in 2 to 5 GiB less memory than the 4-bit models. What is left:
-  - **Speed of the IQ types.** Glimmer decodes at 24.5 tokens/s and llama.cpp at 32.5 on the same file (one run). Profile a whole one-row step first. It takes 30 to 41% longer than with the INT4 file, and [single products](experiments.md#december-25-2026-iq-types-and-muse-glimmer-from-gguf) in the IQ types only 0 to 22%.
+  - **Drafts on 3-bit files.** Without drafts Glimmer decodes [as fast as its INT4 file](experiments.md#december-25-2026-iq-codebooks-with-a-value-to-a-byte) and as llama.cpp. With them INT4 was well ahead. Find out how much comes from fewer accepted IDs and how much from checking 2 to 16 rows on packed weights, which have no 16-row tile.
   - **Replies against llama.cpp.** Record the scores where Qwen4's and Glimmer's replies part from its own.
   - **Loading Qwen4.** 4.6 s with the file cached, against 0.4 for the MLX model, for making the 8-bit codes.
   - **Not run:** the IQ2_XS files, and any of them on an M1 to M4. Newer converters can join two pairs of Qwen3.8's matrices (`attn_qkv_gate`, `ssm_beta_alpha`), which Quench refuses until such a file turns up.

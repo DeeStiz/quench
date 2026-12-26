@@ -8,7 +8,7 @@
 #define QUENCH_GGML_GRIDS_H
 
 #ifdef __METAL_VERSION__
-#define QD_GRID constant ushort
+#define QD_GRID constexpr constant ushort
 #else
 #include <stdint.h>
 #define QD_GRID static const uint16_t

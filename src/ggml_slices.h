@@ -52,17 +52,48 @@ inline uint4 ggml_signed(uint4 v, uint signs) {
   uint4 minus = (uint4(signs, signs >> 4, signs >> 8, signs >> 12) & 15) * 0x00204081u & 0x01010101u;
   return ((v ^ minus * 255) + minus) ^ 0x80808080u;
 }
+// The codebooks with a value to a byte, made when the shaders are built: spreading
+// the bits out for every 16 weights was a sixth of a decode step.
+template <typename V, uint N> struct Codebook {
+  V at[N];
+  constant V &operator[](uint i) const constant { return at[i]; }
+};
+// Four values of 3 bits to an entry. Code c is step * (c + 1/2), and IQ3_XXS adds 2 to
+// its last one.
+template <uint N>
+constexpr Codebook<uint, N> ggml_book3(constant const ushort (&grid)[N], uint step) {
+  Codebook<uint, N> book = {};
+  for (uint i = 0; i < N; ++i)
+    for (uint v = 0; v < 4; ++v) {
+      const uint c = grid[i] >> (3 * v) & 7;
+      book.at[i] |= (step * c + step / 2 + (step == 8 && c == 7 ? 2 : 0)) << (8 * v);
+    }
+  return book;
+}
+// Eight values of 2 bits: 8, 25 or 43.
+template <uint N> constexpr Codebook<uint2, N> ggml_book2(constant const ushort (&grid)[N]) {
+  Codebook<uint2, N> book = {};
+  for (uint i = 0; i < N; ++i) {
+    uint low = 0, high = 0;
+    for (uint v = 0; v < 4; ++v) {
+      const uint a = grid[i] >> (2 * v) & 3, b = grid[i] >> (2 * v + 8) & 3;
+      low |= (17 * a + 8 + (a >> 1)) << (8 * v);
+      high |= (17 * b + 8 + (b >> 1)) << (8 * v);
+    }
+    book.at[i] = uint2(low, high);
+  }
+  return book;
+}
+constexpr constant auto ggml_iq3_s = ggml_book3(qd_grid_iq3_s, 2);
+constexpr constant auto ggml_iq3_xxs = ggml_book3(qd_grid_iq3_xxs, 8);
+constexpr constant auto ggml_iq2_xxs = ggml_book2(qd_grid_iq2_xxs);
+constexpr constant auto ggml_iq2_xs = ggml_book2(qd_grid_iq2_xs);
+constexpr constant auto ggml_iq2_s = ggml_book2(qd_grid_iq2_s);
+
 // 16 codes of 2 bits, one in each byte.
 inline uint4 ggml_two_bits(uint a, uint b) {
   uint4 v = uint4(a, a >> 8, b, b >> 8) & 255;
   return (v | v << 6 | v << 12 | v << 18) & 0x03030303u;
-}
-inline uint4 ggml_iq2(uint a, uint b, uint signs) { // 8, 25 or 43
-  uint4 c = ggml_two_bits(a, b);
-  return ggml_signed(c * 17 + 0x08080808u + (c >> 1 & 0x01010101u), signs);
-}
-inline uint4 ggml_three_bits(uint4 v) {
-  return (v & 7) | (v & 0x38) << 5 | (v & 0x1c0) << 10 | (v & 0xe00) << 15;
 }
 // Seven signs, and one that makes the number of minuses even.
 inline uint ggml_eighth(uint signs) { return signs | (popcount(signs) & 1) << 7; }
@@ -98,35 +129,34 @@ template <uint TYPE> inline Packed16 ggml_iq_slice(device const uchar *b, uint j
     scale = float(bits) - 32;
   } else if (TYPE == 18) {
     bits = ggml_load32(b + 66 + 4 * q);
-    uint4 c = ggml_three_bits(uint4(qd_grid_iq3_xxs[b[2 + 2 * v]], qd_grid_iq3_xxs[b[3 + 2 * v]],
-                                    qd_grid_iq3_xxs[b[4 + 2 * v]], qd_grid_iq3_xxs[b[5 + 2 * v]]));
-    s.codes = ggml_signed(c * 8 + 0x04040404u + (c & c >> 1 & c >> 2 & 0x01010101u) * 2,
+    s.codes = ggml_signed(uint4(ggml_iq3_xxs[b[2 + 2 * v]], ggml_iq3_xxs[b[3 + 2 * v]],
+                                ggml_iq3_xxs[b[4 + 2 * v]], ggml_iq3_xxs[b[5 + 2 * v]]),
                           ggml_eighth(bits >> (7 * k) & 127) |
                               ggml_eighth(bits >> (7 * k + 7) & 127) << 8);
     scale = 0.25f + 0.5f * float(bits >> 28);
   } else if (TYPE == 21) {
     bits = uint(b[66 + q]) >> (2 * k);
-    uint4 c = ggml_three_bits(uint4(qd_grid_iq3_s[b[2 + 2 * v] | (bits & 1) << 8],
-                                    qd_grid_iq3_s[b[3 + 2 * v] | (bits & 2) << 7],
-                                    qd_grid_iq3_s[b[4 + 2 * v] | (bits & 4) << 6],
-                                    qd_grid_iq3_s[b[5 + 2 * v] | (bits & 8) << 5]));
-    s.codes = ggml_signed(c * 2 + 0x01010101u, ggml_load16_1(b + 74 + v));
+    s.codes = ggml_signed(uint4(ggml_iq3_s[b[2 + 2 * v] | (bits & 1) << 8],
+                                ggml_iq3_s[b[3 + 2 * v] | (bits & 2) << 7],
+                                ggml_iq3_s[b[4 + 2 * v] | (bits & 4) << 6],
+                                ggml_iq3_s[b[5 + 2 * v] | (bits & 8) << 5]),
+                          ggml_load16_1(b + 74 + v));
     scale = 1 + 2 * float(b[106 + q / 2] >> (q % 2 * 4) & 15);
   } else if (TYPE == 16) {
     bits = ggml_load32(b + 6 + 8 * q);
-    s.codes = ggml_iq2(qd_grid_iq2_xxs[b[2 + 8 * q + k]], qd_grid_iq2_xxs[b[3 + 8 * q + k]],
-                       ggml_eighth(bits >> (7 * k) & 127) |
-                           ggml_eighth(bits >> (7 * k + 7) & 127) << 8);
+    s.codes = ggml_signed(uint4(ggml_iq2_xxs[b[2 + 8 * q + k]], ggml_iq2_xxs[b[3 + 8 * q + k]]),
+                          ggml_eighth(bits >> (7 * k) & 127) |
+                              ggml_eighth(bits >> (7 * k + 7) & 127) << 8);
     scale = 0.125f + 0.25f * float(bits >> 28);
   } else if (TYPE == 17) {
     uint first = ggml_load16_1(b + 2 + 2 * v), second = ggml_load16_1(b + 4 + 2 * v);
-    s.codes = ggml_iq2(qd_grid_iq2_xs[first & 511], qd_grid_iq2_xs[second & 511],
-                       ggml_eighth(first >> 9) | ggml_eighth(second >> 9) << 8);
+    s.codes = ggml_signed(uint4(ggml_iq2_xs[first & 511], ggml_iq2_xs[second & 511]),
+                          ggml_eighth(first >> 9) | ggml_eighth(second >> 9) << 8);
     scale = 0.125f + 0.25f * float(b[66 + q] >> (j % 2 * 4) & 15);
   } else if (TYPE == 22) {
     bits = uint(b[66 + q]) >> (2 * k);
-    s.codes = ggml_iq2(qd_grid_iq2_s[b[2 + v] | (bits & 3) << 8],
-                       qd_grid_iq2_s[b[3 + v] | (bits & 12) << 6], ggml_load16_1(b + 34 + v));
+    s.codes = ggml_signed(uint4(ggml_iq2_s[b[2 + v] | (bits & 3) << 8],
+                                ggml_iq2_s[b[3 + v] | (bits & 12) << 6]), ggml_load16_1(b + 34 + v));
     scale = 0.125f + 0.25f * float(b[74 + q] >> (j % 2 * 4) & 15);
   } else if (TYPE == 19) {
     bits = ggml_load16_1(b + 34 + 2 * q);

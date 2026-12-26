@@ -2,6 +2,41 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## December 25, 2026: IQ codebooks with a value to a byte
+
+**Live in the kernels: 3-bit Glimmer needs 16% less time per ID, and is now as fast as llama.cpp and as its own INT4 file.** The IQ types store weights as entries of a codebook, and Quench kept the codebooks packed at 2 or 3 bits a value. For every 16 weights a kernel looked up two or four entries and spread their bits into bytes. The shader compiler now makes the codebooks with a byte for each value (`ggml_book2` and `ggml_book3` in `src/ggml_slices.h`), so an entry is ready to use. The weights are the same, so the output is too.
+
+Muse Glimmer IQ3_S, 1,988 prompt IDs and 128 output IDs, milliseconds per ID. Three processes of each kind in alternating order, and two with the draft:
+
+| | Before | Now | llama.cpp 13368 |
+| --- | ---: | ---: | ---: |
+| No draft | 32.9, 35.7, 35.7 | 29.2, 29.9, 30.9 | 29.4, 29.6, 30.2 |
+| DFlash2 | 16.9, 17.0 | 15.4, 15.5 | not run |
+| Prompt | 2.2–3.0 s | 2.2–3.0 s | 2.8–3.1 s |
+
+In an earlier window with a prompt of 404 IDs, INT4 Glimmer took 29.7 ms of GPU time per ID and IQ3_S 28.0, against 34.6 before (medians of two). Qwen3.8 27B IQ3_S went from 25.0 to 23.1 ms with its draft. Without one the two old runs were too far apart (33.8 and 38.5, now 32.1 and 32.7) to give a number.
+
+**By type**, a one-row step of Glimmer with every dispatch timed alone, one sample. The product kernels that didn't change took 7 to 15% longer in the second run, so the gains are not overstated:
+
+| Type | Matrices | Before | Now |
+| --- | ---: | ---: | ---: |
+| IQ3_XXS | 80 | 11.2 ms | 8.7 ms |
+| IQ3_S | 81 | 10.3 ms | 8.7 ms |
+| IQ2_S | 32 | 5.0 ms | 2.4 ms |
+| IQ2_XS | 17 | 1.6 ms | 1.7 ms |
+| IQ2_XXS | 8 | 1.4 ms | 1.3 ms |
+
+**Tried and dropped**, all with the same output:
+
+- **Copying the codebook to threadgroup memory** at the start of each threadgroup: 28.8 to 29.1 ms, against 27.3 to 29.4 from constant memory.
+- **Eight SIMD groups to a threadgroup** instead of four: 28.4 and 28.5 ms. With the packed codebooks it was slower, 33.7 and 34.4 against 32.1 and 32.5.
+- **IQ4_XS values looked up in pairs**: 2.8 ms for its 16 matrices against 2.4. Within the drift above, so it was left out.
+- **Not run: one, two or eight channels to a SIMD group.** The trial kernels were not registered, so those runs failed. The step is no slower than INT4's now, so they were not repeated.
+
+**The gap to llama.cpp was smaller than reported.** The [first comparison](#december-25-2026-the-published-iq3_s-files-of-qwen38-27b-and-muse-glimmer) had 24.5 against 32.5 tokens/s from one run each, not in alternating order and with Glimmer at the end of a hot nine-minute window. In these two windows the same code reached 28 to 31 tokens/s and llama.cpp 32 to 36.
+
+**How it was run.** Quench at `edf3e7f` with and without the change (the earlier window at `0c3938a`), greedy, on the 48 GiB M5 Max with macOS 27.3, in two exclusive windows of 5 and 2 minutes for this part. No thermal warning from `pmset`, swap at 4.9 GiB. [All samples](../benchmarks/iq-codebooks-2026-12-25.csv). `make affine-kernels-gpu-test` passes its 1,995 cases. Not measured: M1 to M4, and the other models with IQ types.
+
 ## December 25, 2026: fast math functions in the main shaders
 
 **Dropped: no speed gain.** All shaders but `hc_short.metal` build with `-fno-fast-math -ffp-contract=off` (`STAGE_MATH` in the `Makefile`), which makes `exp`, `rsqrt` and similar functions take their slower, precise forms. This trial built them with `-fmetal-math-mode=safe -fmetal-math-fp32-functions=fast`. Across 42 shader files, calls to precise `exp` fell from 468 to 128 and to precise `rsqrt` from 237 to 21. The explicit multiply-adds stayed the same, 5,408 of each.
@@ -85,7 +120,7 @@ Worth another look when it has Objective-C or links foreign objects, and has `ar
 - **At 65,536 positions**, `quench check` plans 15.8 GiB for Qwen3.8 against 18.9, and 12.6 for Glimmer against 14.6.
 - **The tokenizer and chat format** made from the GGUF settings gave the same IDs as the installed models on 2,677 texts and seven chats each.
 
-**Against llama.cpp**, on the coding question without drafts, one run each:
+**Against llama.cpp**, on the coding question without drafts, one run each. [Glimmer has caught up since](#december-25-2026-iq-codebooks-with-a-value-to-a-byte):
 
 | | Quench, tokens/s | llama.cpp, tokens/s | Replies |
 | --- | ---: | ---: | --- |
@@ -165,6 +200,7 @@ Not tested: a real M1 to M4, and files from converters that join `attn_qkv` with
 | IQ2_XS | 2.31 | 0.93× | 0.78× | 0.96× | 0.99× | 0.83× | 0.96× |
 | IQ2_XXS | 2.06 | 0.90× | 0.77× | 0.96× | 0.95× | 0.81× | 0.95× |
 
+- **Faster since**, with [another form of the codebooks](#december-25-2026-iq-codebooks-with-a-value-to-a-byte). These numbers are from before.
 - **The IQ types are never faster than 4-bit MLX weights**, though they read up to 54% fewer bytes. Looking up each group of weights in a grid takes the time that saves. Q2_K and, for one row, Q3_K are faster, but these files use them for less than a fifth of their matrices.
 - **For a whole model**, [the IQ3_S file](#december-25-2026-the-published-iq3_s-files-of-qwen38-27b-and-muse-glimmer) decodes at 71 to 77% of the INT4 file's speed. With 2 to 5 rows, as in a drafted step, a product in an IQ type takes 3 to 40% longer.
 
