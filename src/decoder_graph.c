@@ -13,6 +13,11 @@
           sizeof(params) / sizeof(uint32_t), gx, gy, gz, width)
 
 static const qd_signature k_signatures[] = {
+    {"exl3_input", 3, BIT(2), 0},
+    {"exl3_product", 3, BIT(2), 0},
+    {"exl3_output", 3, BIT(2), 0},
+    {"decoder_f16_embed", 3, BIT(2), 0},
+    {"decoder_f16_linear", 3, BIT(2), 0},
     {"decoder_kv_heads", 6, BIT(4) | BIT(5), 0},
     {"decoder_heads", 4, BIT(3), 0},
     {"decoder_residual_norm", 4, BIT(0) | BIT(3), 0},
@@ -67,10 +72,17 @@ static void emit_affine(qd_graph *g, const qd_op *op, uint32_t x, const qd_decod
           op->groups[0], op->groups[1], op->groups[2], op->width);
 }
 
-static void project(qd_graph *g, uint32_t x, qd_decoder_matrix w, uint32_t y, uint32_t K,
-                    uint32_t N, uint32_t rows) {
+static void project(const qd_decoder_graph *f, qd_graph *g, uint32_t x, qd_decoder_matrix w,
+                    uint32_t y, uint32_t K, uint32_t N, uint32_t rows) {
   qd_op op = {0};
-  if (!w.format.bits)
+  if (w.exl3_bits2) {
+    EMIT(g, "exl3_input", B(x, w.scales, f->exl3_input), B(K), K / 128, rows, 1, 128);
+    EMIT(g, "exl3_product", B(f->exl3_input, w.weight, f->exl3_product),
+         B(K, N, w.exl3_bits2, w.exl3_book), N / 16, rows, 1, 128);
+    EMIT(g, "exl3_output", B(f->exl3_product, w.biases, y), B(N), N / 128, rows, 1, 128);
+  } else if (w.half_weight)
+    EMIT(g, "decoder_f16_linear", B(x, w.weight, y), B(K, N), up(N, 4), rows, 1, 128);
+  else if (!w.format.bits)
     qd_op_linear(g, x, w.weight, y, K, N, rows);
   else if (K % 512u) // the kernels for a few rows take whole runs of 512 inputs
     g->failed |= qd_matrix_tile(g, x, qd_decoder_shared_matrix(w), y, K, N, rows, N, 0) != 0;
@@ -83,7 +95,10 @@ static void project(qd_graph *g, uint32_t x, qd_decoder_matrix w, uint32_t y, ui
 static void embed(const qd_decoder_graph *f, qd_graph *g, uint32_t x, uint32_t rows) {
   const qd_decoder_matrix *w = &f->embed;
   qd_op op = {0};
-  if (!w->format.bits)
+  if (w->half_weight)
+    EMIT(g, "decoder_f16_embed", B(f->io_ids, w->weight, x), B(f->c.hidden),
+         up(f->c.hidden, 128), rows, 1, 128);
+  else if (!w->format.bits)
     qd_op_embed(g, f->io_ids, w->weight, x, f->c.hidden, rows);
   else if (qd_affine_embed(w->format, f->c.hidden, rows, 0.0f, &op))
     g->failed = 1;
@@ -106,8 +121,8 @@ static void swiglu(const qd_decoder_graph *f, qd_graph *g, const qd_decoder_laye
             op.count, op.params, 6, op.groups[0], op.groups[1], op.groups[2], op.width);
     return;
   }
-  project(g, n, l->gate, gate, H, F, rows);
-  project(g, n, l->up, wide, H, F, rows);
+  project(f, g, n, l->gate, gate, H, F, rows);
+  project(f, g, n, l->up, wide, H, F, rows);
   qd_op_swiglu(g, gate, wide, gate, rows * F);
 }
 
@@ -330,6 +345,16 @@ int qd_decoder_graph_build(qd_decoder_graph *f, uint32_t start, uint32_t rows,
   // Short batches, and layers that mix two formats, need both. Latent
   // attention comes with one format (qd_decoder_check_tensors).
   uint64_t widest = widest_mlp(c);
+  // The counting pool has only the config, not the individual matrix handles.
+  // Reserve the same two buffers there and here. Only verify needs all logits.
+  if (c->exl3) {
+    uint64_t width = H > Q ? H : Q;
+    if (widest > width)
+      width = widest;
+    uint64_t logits = (verify ? m : 1) * V;
+    f->exl3_input = take(f, m * width * sizeof(float));
+    f->exl3_product = take(f, (m * width > logits ? m * width : logits) * sizeof(float));
+  }
   uint32_t gate = widest ? take(f, m * widest * 2u) : 0;
   uint32_t wide = widest && (!c->latent || rows <= CHUNK_ROWS) ? take(f, m * widest * 2u) : 0;
   if (f->error[0])
@@ -345,8 +370,8 @@ int qd_decoder_graph_build(qd_decoder_graph *f, uint32_t start, uint32_t rows,
     if (c->latent) {
       qd_latent_append(&g, &latent, &l->latent, &lw, n, start, rows);
     } else {
-      project(&g, n, l->k, k, H, KV, rows);
-      project(&g, n, l->v, v, H, KV, rows);
+      project(f, &g, n, l->k, k, H, KV, rows);
+      project(f, &g, n, l->v, v, H, KV, rows);
       rotate(f, &g, k, l->k_norm, kr, c->kv_heads, start, rows);
       append(f, &g, l, kr, v, start, rows);
     }
@@ -356,18 +381,18 @@ int qd_decoder_graph_build(qd_decoder_graph *f, uint32_t start, uint32_t rows,
     if (c->latent) {
       qd_latent_attend(&g, &latent, &l->latent, &lw, n, start, rows);
     } else {
-      project(&g, n, l->q, q, H, Q, rows);
+      project(f, &g, n, l->q, q, H, Q, rows);
       rotate(f, &g, q, l->q_norm, qr, c->heads, start, rows);
       attention(f, &g, l, qr, q, partial, start, rows, parts);
     }
-    project(&g, q, l->o, r, Q, H, rows);
+    project(f, &g, q, l->o, r, Q, H, rows);
     EMIT(&g, "decoder_residual_norm", B(x, r, l->mlp_norm, n), B(H, qd_f32_bits(c->eps)), 1, rows,
          1, 256);
     if (qd_decoder_has_experts(c, i))
       qd_expert_chunk(&g, &experts, &l->experts, &ew, n, rows);
     if (F) {
       swiglu(f, &g, l, n, gate, wide, F, rows);
-      project(&g, gate, l->down, r, F, H, rows);
+      project(f, &g, gate, l->down, r, F, H, rows);
     }
     if (F && qd_decoder_has_experts(c, i)) {
       qd_op_add_rmsnorm(&g, x, r, ew.out, next, sum, n, f->dummy, H, c->eps, 0, rows);
@@ -379,13 +404,13 @@ int qd_decoder_graph_build(qd_decoder_graph *f, uint32_t start, uint32_t rows,
     }
   }
   if (verify) {
-    project(&g, n, f->head, f->logits, H, V, rows);
+    project(f, &g, n, f->head, f->logits, H, V, rows);
     verify_argmax(f, &g, rows);
   } else if (output == QD_DECODER_LAST) {
     uint32_t last = n;
     if (rows > 1u)
       qd_op_copy(&g, n, last = r, H, (rows - 1u) * H, 0);
-    project(&g, last, f->head, f->logits, H, V, 1);
+    project(f, &g, last, f->head, f->logits, H, V, 1);
     qd_op_argmax(&g, f->logits, 0, f->pairs, f->token, f->dummy, V, 0, 0, 0);
   }
   return finish(f, &g, count);

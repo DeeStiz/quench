@@ -142,6 +142,7 @@ gguf-test
 gguf-model-test
 decoder-config-test
 decoder-graph-test
+exl3-decode-test
 docs-tables-test
 docs-link-test
 version-test

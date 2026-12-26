@@ -3,7 +3,7 @@
 ENGINE_SOURCES += src/decoder_config.c src/decoder_graph.c src/decoder.c
 # Prefill, one-row steps and pausing, shared with src/lfm3.c.
 ENGINE_SOURCES += src/row_engine.c
-STAGE_AIR += build/decoder.air build/decoder_attention.air
+STAGE_AIR += build/decoder.air build/decoder_attention.air build/exl3.air
 # Latent attention and mixture-of-experts layers, which know no model family.
 ENGINE_SOURCES += src/latent_attention.c src/expert_layer.c
 STAGE_AIR += build/latent_attention.air build/expert_layer.air
@@ -50,3 +50,18 @@ expert-route-gpu-test: build/stage_device.dylib build/stages.metallib
 .PHONY: qwen-experts-gpu-test
 qwen-experts-gpu-test: build/qwen35_cli build/stream_cli build/stages.metallib
 	sh tests/qwen35_gpu_guard.sh $(DECODER_PYTHON) tests/qwen_experts_gpu_test.py "$(MODEL)"
+
+# Scalar EXL3 reference, also writes inputs for the packed Metal kernel test.
+build/exl3_decode_test: $(OBJ)/tests/exl3_decode_test.o $(OBJ)/tests/exl3_decode.o
+	$(CC) $(LDFLAGS) $^ -lm -o $@
+
+.PHONY: exl3-decode-test exl3-gpu-test exl3-model-test
+exl3-decode-test: build/exl3_decode_test
+	build/exl3_decode_test
+portable-test: exl3-decode-test
+
+exl3-gpu-test: build/exl3_decode_test build/stage_device.dylib build/stages.metallib
+	sh tests/qwen35_gpu_guard.sh $(DECODER_PYTHON) tests/exl3_gpu_test.py
+
+exl3-model-test: build/qwen35_cli build/stages.metallib
+	sh tests/qwen35_gpu_guard.sh $(PYTHON) tests/exl3_model_test.py "$(MODEL)" build/qwen35_cli build/stages.metallib

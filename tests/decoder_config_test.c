@@ -92,6 +92,8 @@ typedef struct {
   uint32_t router_bits, router_rows;
   bool no_steps; // not for the decode kernels
   bool loose;    // GLM: q_b_proj in BF16, the rest packed
+  uint32_t words; // EXL3 words per tile, 0 for other formats
+  bool mcg, mul1, signs, packed_embed;
 } tensors;
 
 typedef struct {
@@ -137,6 +139,25 @@ static void bank(header *h, const tensors *t, const char *name, uint32_t count, 
 
 static void matrix(header *h, const tensors *t, const char *name, uint32_t rows, uint32_t K,
                    uint32_t bits) {
+  if (t->words) {
+    if (!strcmp(name, "model.embed_tokens") && !t->packed_embed) {
+      add(h, t, name, "weight", "F16", rows, K);
+      return;
+    }
+    add_bank(h, t, name, "trellis", "I16", K / 16u, rows / 16u, bits ? bits * 16u : t->words);
+    if (t->signs) {
+      add(h, t, name, "su", "I16", K / 16u, 0);
+      add(h, t, name, "sv", "I16", rows / 16u, 0);
+    } else {
+      add(h, t, name, "suh", "F16", K, 0);
+      add(h, t, name, "svh", "F16", rows, 0);
+    }
+    if (t->mcg)
+      add(h, t, name, "mcg", "I32", 1, 0);
+    if (t->mul1)
+      add(h, t, name, "mul1", "I32", 1, 0);
+    return;
+  }
   bank(h, t, name, 0, rows, K, bits);
 }
 
@@ -160,8 +181,10 @@ static void check_tensors(header *h, const tensors *t, const char *config, const
   if (!status) {
     qd_checkpoint *ck = qd_checkpoint_open(directory, error, sizeof error);
     status = ck ? qd_decoder_check_tensors(&c, ck, error, sizeof error) : -1;
-    assert(status || (c.steps == !t->no_steps && c.copied == t->misaligned &&
+    assert(status || (c.exl3 == !!t->words && c.steps == !(t->no_steps || t->words) &&
+                      c.copied == (c.steps && t->misaligned) &&
                       c.f16 == (c.steps && t->scales && !strcmp(t->scales, "F16"))));
+    assert(status || !t->words || c.tied == (t->tied && !t->head_bits));
     qd_checkpoint_close(ck);
   }
   unlink(path);
@@ -179,7 +202,9 @@ static void check_file(const tensors t, const char *why) {
   header h = {0};
   matrix(&h, &t, "model.embed_tokens", V, H, t.bits);
   add(&h, &t, "model.norm", "weight", norm, H, 0);
-  if (!t.tied)
+  if (t.words && (!t.tied || t.head_bits))
+    matrix(&h, &t, "lm_head", V, H, t.head_bits);
+  else if (!t.tied)
     matrix(&h, &(tensors){.scales = t.head_scales ? t.head_scales : t.scales, .without = t.without},
            "lm_head", V, H, t.head_bits ? t.head_bits : t.bits);
 #define L "model.layers.0."
@@ -217,7 +242,8 @@ static void check_file(const tensors t, const char *why) {
            t.moe ? "Qwen3MoeForCausalLM" : t.qk_norm ? "Qwen3ForCausalLM" : "LlamaForCausalLM",
            H, F, V, HEADS, KV, D, t.tied ? "true" : "false",
            t.moe ? ",\"num_experts\":64,\"num_experts_per_tok\":8,\"moe_intermediate_size\":64,"
-                   "\"norm_topk_prob\":true" : "");
+                   "\"norm_topk_prob\":true"
+                 : t.words ? ",\"quantization_config\":{\"quant_method\":\"exl3\"}" : "");
   check_tensors(&h, &t, config, why);
 }
 
@@ -375,6 +401,21 @@ int main(void) {
   check_file((tensors){.moe = true, .bits = 4, .scales = "F16"}, "BF16 scales and biases");
   check_file((tensors){.moe = true, .bits = 4, .extra = "model.layers.0.mlp.shared_experts.up_proj"},
              "tensors, but this decoder uses");
+
+  // Qwen3-0.6B has tied embeddings in config but a separate 6-bit head.
+  check_file((tensors){.qk_norm = true, .words = 64, .tied = true, .head_bits = 6,
+                       .norms = "F16"}, NULL);
+  check_file((tensors){.words = 48, .mcg = true, .tied = true}, NULL);
+  check_file((tensors){.words = 56, .mul1 = true, .signs = true, .misaligned = true}, NULL);
+  check_file((tensors){.words = 56, .mcg = true}, "unsupported EXL3 tile width");
+  check_file((tensors){.words = 144}, "unsupported EXL3 tile width");
+  check_file((tensors){.words = 64, .mul1 = true, .mcg = true}, "conflicting EXL3 codebooks");
+  check_file((tensors){.words = 64, .without = "lm_head.svh"}, "missing tensor lm_head.sv");
+  check_file((tensors){.words = 64, .packed_embed = true}, "EXL3 embeddings must be F16 or BF16");
+  refuse("{" GLM_FLASH ",\"quantization_config\":{\"quant_method\":\"exl3\"}}",
+         "EXL3 requires a dense Qwen3 or Llama");
+  refuse("{" QWEN3_MOE ",\"quantization_config\":{\"quant_method\":\"exl3\"}}",
+         "EXL3 requires a dense Qwen3 or Llama");
   for (uint32_t bits = 4; bits <= 8; bits += bits == 6 ? 2 : 1)
     check_glm((tensors){.bits = bits}, NULL);
   check_glm((tensors){.bits = 4, .misaligned = true}, NULL);

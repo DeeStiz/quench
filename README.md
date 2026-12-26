@@ -275,8 +275,8 @@ See [supported models](docs/runtime.md#running-a-model) for the canonical compat
 | **Mistral 5 NemoChonk** | Converted KS-33mg or oQ4e MLX checkpoints; text; copied drafts; BF16 KV | [nemochonk.md](docs/nemochonk.md) |
 | **Muse Glimmer 1.5** | Native `fractional_q4` INT4 or [MLX 4 to 8-bit](docs/muse-glimmer.md#mlx-affine-checkpoints), [GGUF](docs/muse-glimmer.md#gguf-files), `o200k_base` tokenizer, ATEM tools, optional [DFlash-2](docs/muse-glimmer.md#native-dflash-2) and restart checkpoints | [muse-glimmer.md](docs/muse-glimmer.md) |
 | **LFM3** | LFM3-VL 2B in BF16 or MLX 4-bit; text and images; DFlash2 or copied drafts; BF16 KV | [lfm3.md](docs/lfm3.md) |
-| **Qwen3** | [Qwen3 30B-A3B MoE](docs/runtime.md#qwen-experts) and dense Qwen3 (tested on 0.6B) in BF16, MLX 4, 5, 6 or 8-bit or [GGUF](docs/experiments.md#december-25-2026-packed-gguf-weights-as-8-bit-codes); text; copied drafts; BF16 KV | [runtime.md](docs/runtime.md#shared-decoder) |
-| **Llama 3** | Llama 3.1 and 3.2 text models (tested on 3.2 1B) in BF16 or MLX 4, 5, 6 or 8-bit; text; copied drafts; BF16 KV | [runtime.md](docs/runtime.md#shared-decoder) |
+| **Qwen3** | [Qwen3 30B-A3B MoE](docs/runtime.md#qwen-experts) and dense Qwen3 (tested on 0.6B) in BF16, MLX 4, 5, 6 or 8-bit, [EXL3](docs/exl3.md) or [GGUF](docs/experiments.md#december-25-2026-packed-gguf-weights-as-8-bit-codes); text; copied drafts; BF16 KV | [runtime.md](docs/runtime.md#shared-decoder) |
+| **Llama 3** | Llama 3.1 and 3.2 text models (tested on 3.2 1B) in BF16, MLX 4, 5, 6 or 8-bit or [EXL3](docs/exl3.md); text; copied drafts; BF16 KV | [runtime.md](docs/runtime.md#shared-decoder) |
 | **GLM-4.7-Flash** | GLM-4.7-Flash, 30B with experts, in MLX 4, 5, 6 or 8-bit; text; copied drafts; BF16 KV | [runtime.md](docs/runtime.md#shared-decoder) |
 
 <!-- end families -->

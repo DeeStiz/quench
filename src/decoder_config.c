@@ -225,6 +225,11 @@ static int parse(const json_t *root, qd_decoder_config *c, char *error, size_t s
     return fail(error, size, "config.json: hidden_act '%s' is not supported", act);
 
   reader r = {error, size, false};
+  const json_t *quant = json_object_get(root, "quantization_config");
+  const char *method = json_string_value(json_object_get(quant, "quant_method"));
+  c->exl3 = method && !strcmp(method, "exl3");
+  if (c->exl3 && (k_models[i].latent || k_models[i].softmax))
+    return fail(error, size, "EXL3 requires a dense Qwen3 or Llama model");
   c->qk_norm = k_models[i].qk_norm;
   c->tied = json_is_true(json_object_get(root, "tie_word_embeddings"));
   c->hidden = get_uint(&r, root, "hidden_size", 0);
@@ -321,13 +326,15 @@ typedef struct {
   const qd_checkpoint *ck;
   uint32_t found;
   bool latent, steps, copied;
+  bool exl3, trellis;
   uint8_t table; // type of the first scales
   qd_affine last; // of the matrix checked last
   char *error;
   size_t size;
 } checker;
 
-static const qd_tensor *get(checker *k, const char *stem, const char *name, const char *field) {
+static const qd_tensor *lookup(checker *k, const char *stem, const char *name, const char *field,
+                               bool required) {
   char full[160];
   snprintf(full, sizeof full, "%s%s.%s", stem, name, field);
   for (uint32_t i = 0; i < qd_checkpoint_count(k->ck); ++i) {
@@ -337,8 +344,13 @@ static const qd_tensor *get(checker *k, const char *stem, const char *name, cons
     ++k->found;
     return t;
   }
-  fail(k->error, k->size, "missing tensor %s", full);
+  if (required)
+    fail(k->error, k->size, "missing tensor %s", full);
   return NULL;
+}
+
+static const qd_tensor *get(checker *k, const char *stem, const char *name, const char *field) {
+  return lookup(k, stem, name, field, true);
 }
 
 static int check_vector(checker *k, const char *stem, const char *name, uint32_t n) {
@@ -350,8 +362,59 @@ static int check_vector(checker *k, const char *stem, const char *name, uint32_t
   return 0;
 }
 
+// Older exports store one sign bit per channel in place of F16 factors.
+static int check_factor(checker *k, const char *stem, const char *name, bool input, uint32_t n) {
+  const qd_tensor *t = lookup(k, stem, name, input ? "suh" : "svh", false);
+  if (t) {
+    if (t->dtype != QD_TYPE_F16 || t->rank != 1 || t->rows != n)
+      return fail(k->error, k->size, "%s: expected F16 [%u]", t->name, n);
+  } else {
+    t = get(k, stem, name, input ? "su" : "sv");
+    if (!t)
+      return -1;
+    if (t->dtype != QD_TYPE_I16 || t->rank != 1 || t->rows != n / 16u)
+      return fail(k->error, k->size, "%s: expected I16 [%u]", t->name, n / 16u);
+  }
+  return 0;
+}
+
+static int check_trellis(checker *k, const char *stem, const char *name, const qd_tensor *t,
+                         uint32_t n, uint32_t K) {
+  const qd_tensor *mcg = lookup(k, stem, name, "mcg", false);
+  const qd_tensor *mul1 = lookup(k, stem, name, "mul1", false);
+  const qd_tensor *marker = mcg ? mcg : mul1;
+  if (mcg && mul1)
+    return fail(k->error, k->size, "%s: conflicting EXL3 codebooks", t->name);
+  if (marker && (marker->dtype != QD_TYPE_I32 || marker->rank > 1 || marker->rows != 1))
+    return fail(k->error, k->size, "%s: expected an I32 codebook marker", marker->name);
+  // Each 16 x 16 tile has 16 words per bit per weight. Only mul1 allows half steps.
+  if (K % 128u || n % 128u || t->dtype != QD_TYPE_I16 || t->rank != 3 ||
+      t->rows != K / 16u || t->columns != n / 16u)
+    return fail(k->error, k->size, "%s: expected unpadded EXL3 I16 tiles for [%u, %u]",
+                t->name, n, K);
+  uint64_t words = qd_decoder_width(t->rank, t->rows, t->columns, t->bytes, 2);
+  if (words < 16 || words > 128 || words % (mul1 ? 8u : 16u))
+    return fail(k->error, k->size, "%s: unsupported EXL3 tile width", t->name);
+  k->trellis = true;
+  k->last = (qd_affine){0};
+  return check_factor(k, stem, name, true, K) || check_factor(k, stem, name, false, n);
+}
+
 // n rows of K values.
 static int check_matrix(checker *k, const char *stem, const char *name, uint32_t n, uint32_t K) {
+  if (k->exl3) {
+    const qd_tensor *packed = lookup(k, stem, name, "trellis", false);
+    if (packed)
+      return check_trellis(k, stem, name, packed, n, K);
+    const qd_tensor *plain = get(k, stem, name, "weight");
+    if (!plain)
+      return -1;
+    if ((plain->dtype != QD_TYPE_F16 && plain->dtype != QD_TYPE_BF16) || plain->rank != 2 ||
+        plain->rows != n || plain->columns != K)
+      return fail(k->error, k->size, "%s: expected F16 or BF16 [%u, %u]", plain->name, n, K);
+    k->last = (qd_affine){0};
+    return 0;
+  }
   const qd_tensor *t = get(k, stem, name, "weight"), *s = NULL, *b = NULL;
   if (!t || (t->dtype == QD_TYPE_U32 &&
              (!(s = get(k, stem, name, "scales")) || !(b = get(k, stem, name, "biases")))))
@@ -463,8 +526,19 @@ static int check_experts(checker *k, const qd_decoder_config *c, const char *s) 
 
 int qd_decoder_check_tensors(qd_decoder_config *c, const qd_checkpoint *ck, char *error,
                              size_t size) {
-  checker *k = &(checker){.ck = ck, .latent = c->latent, .steps = true, .error = error,
-                          .size = size};
+  checker *k = &(checker){.ck = ck, .latent = c->latent, .exl3 = c->exl3, .steps = !c->exl3,
+                          .error = error, .size = size};
+  // The converter may keep tie_word_embeddings while exporting a separate
+  // quantized output head. It takes precedence over the full-precision table.
+  if (c->exl3 && c->tied) {
+    for (uint32_t i = 0; i < qd_checkpoint_count(ck); ++i) {
+      const char *name = qd_checkpoint_tensor(ck, i)->name;
+      if (!strcmp(name, "lm_head.trellis") || !strcmp(name, "lm_head.weight")) {
+        c->tied = false;
+        break;
+      }
+    }
+  }
   uint32_t H = c->hidden, F = c->inter, D = c->head_dim, Q = c->heads * D, KV = c->kv_heads * D;
   if (check_matrix(k, "model.", "embed_tokens", c->vocab, H) ||
       check_vector(k, "model.", "norm", H) ||
@@ -486,6 +560,8 @@ int qd_decoder_check_tensors(qd_decoder_config *c, const qd_checkpoint *ck, char
                         check_vector(k, s, "self_attn.k_norm", D))))
       return -1;
   }
+  if (c->exl3 && !k->trellis)
+    return fail(k->error, k->size, "EXL3 checkpoint contains no trellis matrices");
   // Names are unique, so any surplus is a tensor this decoder doesn't know.
   uint32_t count = qd_checkpoint_count(k->ck);
   if (count != k->found)

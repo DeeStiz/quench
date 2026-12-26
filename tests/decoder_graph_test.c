@@ -21,7 +21,8 @@ static uint8_t table; // type of the scales and biases
 static qd_decoder_matrix matrix(uint32_t *next) {
   uint32_t first = *next;
   *next += 3;
-  return (qd_decoder_matrix){first, first + 1, first + 2, {4, table, 64}};
+  return (qd_decoder_matrix){.weight = first, .scales = first + 1, .biases = first + 2,
+                             .format = {4, table, 64}};
 }
 
 static uint32_t count_ops(const qd_op *ops, uint32_t n, const char *kernel) {
@@ -272,8 +273,59 @@ static void check_glm(uint32_t layers, uint32_t dense, bool with_shared, uint8_t
   free(f);
 }
 
+// Run a mixed EXL3 graph at the layer limit, including the separate head.
+// The memory planner primes the same buffers without binding any matrices.
+static void check_exl3(void) {
+  static qd_op ops[QD_DECODER_MAX_OPS];
+  static uint8_t plan[QD_DECODER_MAX_OPS];
+  qd_decoder_graph *f = calloc(1, sizeof *f);
+  assert(f);
+  f->c = (qd_decoder_config){.hidden = 1024, .inter = 3072, .vocab = 151936,
+                             .layers = QD_DECODER_MAX_LAYERS, .heads = 16, .kv_heads = 8,
+                             .head_dim = 128, .eps = 1e-6f, .exl3 = true};
+  f->capacity = CAPACITY;
+  uint32_t next = 32;
+  f->scratch.create = counter;
+  f->scratch.context = &next;
+  f->scratch.lowest_handle = 1;
+  assert(!qd_decoder_graph_prime(f, CHUNK, VERIFY, ops, QD_DECODER_MAX_OPS));
+  uint64_t bytes = f->scratch.bytes;
+  f->embed = (qd_decoder_matrix){.weight = 1, .half_weight = true};
+  f->head = (qd_decoder_matrix){.weight = 2, .scales = 3, .biases = 4, .exl3_bits2 = 12};
+  qd_decoder_matrix w = {.weight = 5, .scales = 6, .biases = 7, .exl3_bits2 = 5, .exl3_book = 2};
+  for (uint32_t i = 0; i < f->c.layers; ++i)
+    f->layer[i] = (qd_decoder_layer){.q = w, .k = w, .v = w, .o = w, .gate = w, .up = w, .down = w};
+  f->layer[0].up = f->embed;
+  uint32_t sizes[] = {1, VERIFY, 15, 16, CHUNK};
+  for (size_t i = 0; i < sizeof sizes / sizeof *sizes; ++i) {
+    uint32_t count, rows = sizes[i];
+    bool verify = rows == VERIFY;
+    assert(!qd_decoder_graph_build(f, 0, rows, verify ? QD_DECODER_VERIFY : QD_DECODER_LAST,
+                                   ops, QD_DECODER_MAX_OPS, &count));
+    assert(f->scratch.bytes == bytes && f->exl3_input != f->exl3_product);
+    assert(count_ops(ops, count, "decoder_f16_embed") == 1);
+    assert(count_ops(ops, count, "decoder_f16_linear") == 1);
+    assert(count_ops(ops, count, "exl3_product") == 7 * f->c.layers);
+    assert(!qd_plan_ops(ops, count, plan));
+    for (uint32_t a = 0; a < count; ++a) {
+      known(ops[a].kernel);
+      if (strcmp(ops[a].kernel, "exl3_product"))
+        continue;
+      bool head = ops[a].buffers[1] == f->head.weight;
+      assert(a && a + 1 < count && !strcmp(ops[a - 1].kernel, "exl3_input") &&
+             !strcmp(ops[a + 1].kernel, "exl3_output"));
+      assert(plan[a] && plan[a + 1]);
+      assert(ops[a].params[2] == (head ? 12u : 5u) && ops[a].params[3] == (head ? 0u : 2u));
+      assert(ops[a].groups[1] == (head && !verify ? 1u : rows));
+    }
+  }
+  qd_scratch_free(&f->scratch);
+  free(f);
+}
+
 int main(void) {
   assert(!qd_decoder_register() && !qd_decoder_register());
+  check_exl3();
   uint32_t kernels;
   const char *const *names = qd_decoder_kernels(&kernels);
   for (uint32_t i = 0; i < kernels; ++i)
