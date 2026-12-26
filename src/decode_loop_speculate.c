@@ -255,7 +255,7 @@ int qd_decoder_run(qd_decoder *d, uint32_t token, uint32_t count,
     return qd_dl_fail(d, "an earlier decode step failed");
   if (!d->ple_ready)
     return qd_dl_fail(d, "PLE tables are not set");
-  if (stage_profiling() || d->in_flight_count || stage_slots_busy())
+  if (d->kv_store || stage_profiling() || d->in_flight_count || stage_slots_busy())
     return qd_dl_run_serial(d, token, count, out, seconds);
   uint32_t slot = 0;
   int encoded = 0; // the step for out[i] is encoded in slot

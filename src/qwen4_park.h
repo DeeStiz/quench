@@ -20,7 +20,7 @@ enum {
   Q4_MAX_PARKED = 16,
   Q4_PARK_SLOTS = Q4_MAX_PARKED + 1,
   Q4_STATE_PARTS = 2 * Q4_MAX_LAYERS + 1 + 2 * QD_DFLASH_LAYERS,
-  Q4_MARK_EVERY = 8192,
+  Q4_MARK_EVERY = QD_QWEN4_MARK,
   Q4_FORK_MARKS = 4,
   Q4_FORK_MIN = 1024,
   Q4_MARKS = QD_BASE_POSITIONS / Q4_MARK_EVERY + Q4_FORK_MARKS,
@@ -111,6 +111,7 @@ typedef struct {
   // One temporary slot while exchanging a parked and live conversation.
   q4_parked parks[Q4_PARK_SLOTS];
   qp_private_store disk;
+  uint32_t disk_tokens; // Nonzero selects incremental checkpoints.
   uint8_t disk_key[32];
   char error[512];
 } qwen4_park_state;
@@ -174,9 +175,10 @@ int q4_park_disk_key(const char *model_dir, const char *dflash_dir,
 int q4_park_disk_open(qwen4_park_state *e, const char *root, uint64_t budget,
                       const uint8_t key[32], char *err, size_t err_size);
 void q4_park_disk_close(qwen4_park_state *e);
-void q4_park_disk_save(qwen4_park_state *e, const uint32_t *ids, uint32_t len,
-                       uint32_t bank, const uint16_t hidden[Q4_STREAMS],
-                       uint32_t chunk);
+// Stop saving this request after the first skipped increment (returns 0).
+int q4_park_disk_save(qwen4_park_state *e, const uint32_t *ids, uint32_t len,
+                      uint32_t bank, const uint16_t hidden[Q4_STREAMS],
+                      uint32_t chunk);
 uint32_t q4_park_disk_resume(qwen4_park_state *e, const uint32_t *ids,
                              uint32_t limit, uint32_t chunk, uint32_t *out_bank,
                              uint16_t out_hidden[Q4_STREAMS]);

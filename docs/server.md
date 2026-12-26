@@ -59,6 +59,7 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 | `--early-prefix-mark` | off | Save a [reusable point](server-api.md#experimental-early-prefix-checkpoint) early in a long prompt, so a request that changes only the end starts sooner |
 | `--record DIR` | off | Save each chat for [`quench replay`](commands.md#replay-recorded-chats). Full prompts and replies are stored unencrypted in this absolute folder |
 | `--park-dir DIR`, `--park-disk-gib GIB` | off | [Keep the prompt cache across restarts](#keep-the-prompt-cache-across-restarts), up to this much disk space. Works with every chat family except LFM3. Prompt IDs and KV data are stored unencrypted. Needs `--early-prefix-mark`, reuse and parking, and excludes the Glimmer pair below |
+| `--qwen4-park-tokens N` | off | Save Qwen4 prompt checkpoints in steps of 8,192 tokens up to N. Use a multiple of 8,192 up to 131,072 with `--park-dir` and `--park-disk-gib` |
 | `--glimmer-prefix-dir DIR`, `--glimmer-prefix-gib GIB` | off | Save [Glimmer restart checkpoints](muse-glimmer.md#restart-checkpoints) with unencrypted prompt IDs and KV data in a private directory |
 | `--keep-warm S` | 300 | During the first S idle seconds, submit a small GPU dispatch every 750 ms to reduce [wake-up delays](server-lanes.md#idle-wake-up). Use 0 to turn it off |
 | `--adaptive-reasoning`, `--step-reasoning` | off | Default to the `auto` or `steps` [reasoning budget](server-api.md#experimental-qwen4-reasoning-budgets) on Qwen4, which shortens reasoning on routine requests |
@@ -312,7 +313,8 @@ build/quench-server "$MODEL" --early-prefix-mark --park-gib 2 \
 
 The files hold your prompts unencrypted, including any source code in them. Use a folder of its own that isn't synced to a cloud service. The server creates it so that only your user can open it.
 
-- **What is saved.** Up to the first 12,288 tokens of a text prompt that is longer than one prefill chunk (`--chunk`) and matches nothing already in memory.
+- **What is saved.** By default, up to the first 12,288 tokens of a text prompt that is longer than one prefill chunk (`--chunk`) and matches nothing already in memory.
+- **Long Qwen4 prompts.** Add `--qwen4-park-tokens 32768` to save at 8,192, 16,384, 24,576 and 32,768 tokens. Each file holds the new keys and values, one overlapping block, the prompt IDs through that point and the state to continue. Each write adds time to the first request. On restart the server loads one file at a time, stopping before the first missing, damaged or mismatched part. The final token of the prompt must still be read, so a 32,768-token prompt resumes at 24,576 and a prompt of 32,769 or more can resume at 32,768. Prompts of at most 8,192 tokens and off-schedule branches do not create a new chain. A single part has to fit `--park-gib` and the whole chain has to fit `--park-disk-gib`. This setting keeps the model's context limit and the active cache format unchanged.
 - **What is reused.** The longest saved part that matches the new prompt exactly. Changing the model files, the draft, the shader library, `--capacity`, `--chunk` or `--kv-cache` starts afresh.
 - **How to see it.** The request's log line says `disk prefix`, and `usage.prompt_tokens_details.cached_tokens` counts the reused tokens.
 - **What it saves.** After a restart, Qwen4 gave the first token of a 20,199-token OpenCode prompt in 1.6 s instead of 3.8 s, with the same reply. The file took 319 MiB ([measurements](experiments.md#december-22-2026-the-prompt-cache-on-disk)).

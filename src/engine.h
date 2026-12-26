@@ -83,8 +83,10 @@ typedef struct {
 // arch_ext with ext_arch QD_ARCH_QWEN4, read while the engine opens.
 typedef struct {
   int bulk_copy; // with DFlash2 and copied drafts: long copied runs in prefill chunks
+  uint32_t park_tokens; // Save disk prefixes in QD_QWEN4_MARK increments, 0 for one up to 12,288
   int calibrated_verifier; // Selected from measured, compatible plans at open.
   int nonauto, explain; // Optimization objective and diagnostics at open.
+  struct q4_kv_options *kv_backing; // caller keeps this alive through generation for stats
 } qd_qwen4_options;
 
 #define QD_ENGINE_SCRATCH_LIMIT (6ull << 30)
@@ -93,6 +95,7 @@ typedef struct {
 // contexts have been checked.
 #define QD_ENGINE_MAX_CAPACITY 262144u
 #define QD_BASE_POSITIONS 131200u
+#define QD_QWEN4_MARK 8192u
 #define QD_ENGINE_COPY_LIMIT 7
 
 // Use a wider sum before comparing positions. A zero-length range is

@@ -491,15 +491,8 @@ int qd_dl_encode(qd_decoder *d, uint32_t slot, variant *const *used,
   return stage_encode_saved_list(slot, handles, segments, d->plan);
 }
 
-// Run d->ops as one submission. ready(d) runs between encoding and commit. A
-// failed run ends the session.
-int qd_dl_submit_segments(qd_decoder *d, const uint32_t *starts,
-                           uint32_t segments, uint32_t count,
-                           int (*ready)(void *), double built,
-                           int skip_first_barrier) {
-  variant *used[SEGMENTS];
-  if (qd_dl_replay_segments(d, starts, segments, count, used, skip_first_barrier))
-    return -1;
+static int run_saved(qd_decoder *d, variant **used, uint32_t segments,
+                     int (*ready)(void *), double built) {
   double patched = qd_dl_now();
   uint32_t handles[SEGMENTS];
   saved_handles(used, segments, handles);
@@ -528,8 +521,77 @@ int qd_dl_submit_segments(qd_decoder *d, const uint32_t *starts,
   return 0;
 }
 
+// Run d->ops as one submission. ready(d) runs between encoding and commit. A
+// failed run ends the session.
+int qd_dl_submit_segments(qd_decoder *d, const uint32_t *starts,
+                           uint32_t segments, uint32_t count,
+                           int (*ready)(void *), double built,
+                           int skip_first_barrier) {
+  variant *used[SEGMENTS];
+  if (qd_dl_replay_segments(d, starts, segments, count, used, skip_first_barrier))
+    return -1;
+  return run_saved(d, used, segments, ready, built);
+}
+
+void qd_decoder_kv_store(qd_decoder *d, q4_kv_store *store, uint32_t layers) {
+  d->kv_store = store;
+  d->kv_schedule.capacity = layers;
+  d->kv_schedule.splits = d->kv_splits;
+  qd_model_kv_schedule(d->model, &d->kv_schedule);
+}
+
+// With one shared layer buffer, finish the append and all selector bands
+// before the CPU swaps the selected history in. The next range consumes
+// these rows before its final append can overwrite them.
+static int submit_backed(qd_decoder *d, uint32_t count, int (*ready)(void *),
+                         double built) {
+  const qd_kv_schedule *s = &d->kv_schedule;
+  uint32_t begin = 0;
+  if (!s->count || s->count != s->capacity)
+    goto failed;
+  for (uint32_t i = 0; i <= s->count; ++i) {
+    const qd_kv_split *p = i < s->count ? &s->splits[i] : NULL;
+    uint32_t end = p ? p->end : count;
+    if (!p && begin == end)
+      break; // the final layer only appended on this prefill chunk
+    if (end <= begin || end > count)
+      goto failed;
+    int wait = 0;
+    variant *v = qd_dl_find_variant(d, d->ops + begin, end - begin, NULL, 0, &wait);
+    if (!v || prepare_variant(d, v, d->ops + begin, end - begin))
+      goto failed;
+    memcpy(d->plan, v->plan, v->count);
+    if (run_saved(d, &v, 1, ready, built))
+      return -2;
+    ready = NULL;
+    if (!p)
+      break;
+    uint16_t *k = stage_data(p->keys), *vdata = stage_data(p->values);
+    if (end == count) {
+      if (i + 1 != s->count || q4_kv_append(d->kv_store, i, s->start, s->rows, k, vdata))
+        goto failed;
+    } else {
+      const uint32_t *picks = p->picks == UINT32_MAX ? NULL : stage_data(p->picks);
+      if ((!picks && p->picks != UINT32_MAX) ||
+          q4_kv_step(d->kv_store, i, s->start, s->rows, picks, k, vdata))
+        goto failed;
+    }
+    begin = end;
+    built = qd_dl_now();
+  }
+  return 0;
+
+failed:
+  if (ready)
+    ready(d);
+  d->broken = 1;
+  return d->error[0] ? -1 : qd_dl_fail(d, "Qwen4 KV backing transfer failed");
+}
+
 static int submit(qd_decoder *d, uint32_t count, int (*ready)(void *),
                   double built) {
+  if (d->kv_store)
+    return submit_backed(d, count, ready, built);
   const uint32_t start = 0;
   return qd_dl_submit_segments(d, &start, 1, count, ready, built, 0);
 }
@@ -879,7 +941,7 @@ int qd_decoder_prefill(qd_decoder *d, const uint32_t *ids, uint32_t count,
   if (d->carry && d->mtp && prime_head(d, d->carry_hidden, ids, 1))
     return -1;
   d->carry = 0;
-  int overlap_ple = d->has_packed_alt && chunk_count > 1 && !stage_profiling() &&
+  int overlap_ple = !d->kv_store && d->has_packed_alt && chunk_count > 1 && !stage_profiling() &&
                     !d->in_flight_count && !stage_slots_busy();
   uint32_t done = 0, rows = 0;
   if (overlap_ple && (qd_dl_ple_plan(d, ids, chunks[0]) || ple_start_into(d, d->packed)))

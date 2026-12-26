@@ -690,6 +690,7 @@ static int reopen(server *s) {
   tune.park_set = m->cache.park_set;
   qd_qwen4_options policy = {0};
   qd_apply_optimization(m->arch, tune, m->dir, s->cfg->metallib, &o, &policy);
+  policy.park_tokens = m->qwen4_park_tokens;
   s->engine = qd_engine_open(m->dir, s->cfg->metallib, &o, error, sizeof error);
   s->report_setup = s->engine != NULL;
   update_llm_meta(s);
@@ -2311,11 +2312,11 @@ static int set_disk_caches(config *cfg, const start_options *o) {
   if ((o->prefix_dir || o->prefix_bytes) && (o->park_dir || o->park_disk_bytes))
     return usage_exit("use either --park-dir/--park-disk-gib or "
                       "--glimmer-prefix-dir/--glimmer-prefix-gib, not both");
-  if (o->park_dir || o->park_disk_bytes) {
+  if (o->park_dir || o->park_disk_bytes || o->qwen4_park_tokens) {
     if (!o->park_dir || !o->park_disk_bytes || !cfg->park || !cfg->early_mark || !cfg->reuse)
       return usage_exit("disk prefix cache requires --park-dir, --park-disk-gib, "
                         "--early-prefix-mark, reuse and parking");
-    int found = 0;
+    int found = 0, qwen4 = 0;
     for (uint32_t i = 0; i < cfg->model_count; ++i) {
       model_slot *m = &cfg->models[i];
       if (qs_nemo_depth(m) || !(qd_capabilities(m->arch) & QD_CAP_PARK_DISK))
@@ -2324,8 +2325,14 @@ static int set_disk_caches(config *cfg, const start_options *o) {
         return usage_exit("disk prefix cache requires nonzero --park-gib");
       m->park_dir = o->park_dir;
       m->park_disk_bytes = o->park_disk_bytes;
+      if (m->arch == QD_ARCH_QWEN4) {
+        m->qwen4_park_tokens = o->qwen4_park_tokens;
+        qwen4 = 1;
+      }
       found = 1;
     }
+    if (o->qwen4_park_tokens && !qwen4)
+      return usage_exit("--qwen4-park-tokens requires a registered Qwen4 model");
     if (!found)
       return usage_exit("disk prefix cache requires a supported registered model");
     if (!cfg->plan_only)

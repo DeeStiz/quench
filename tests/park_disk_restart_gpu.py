@@ -9,14 +9,23 @@ window:
 
 Usage:
   quench-build gpu --consumers-paused -- python3.15 tests/park_disk_restart_gpu.py \
-      MODEL --chunk 512 --capacity 8192 [--copy-gram 8] [--dflash DIR]
+      MODEL --subdir qwen4-v1 --chunk 512 --capacity 8192 [--copy-gram 8] [--dflash DIR]
+
+Qwen4 comparison, in four fresh processes per round:
+  python3.15 tests/park_disk_restart_gpu.py MODEL --subdir qwen4-v1 --chunk 2048 \
+      --capacity 65536 --prompt-tokens 33024 --qwen4-park-tokens 32768 --dry-run
+  Remove --dry-run inside the exclusive benchmark window.
 """
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
+import sys
 import tempfile
+import time
 
 SOURCE_DISK = 5  # QD_REUSE_PREFIX_DISK
 
@@ -46,6 +55,52 @@ def make_prompt_ids(build_dir, model, count):
     raise RuntimeError(f"chat_cli failed for {model}: {parsed}")
 
 
+def digest(ids):
+    return hashlib.sha256(struct.pack(f"<{len(ids)}I", *ids)).hexdigest()
+
+
+def compare_qwen4(args, exe, base_open, req, default_mark):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+    from memory_probe import host_state
+
+    cap = args.qwen4_park_tokens
+    arms = [("default", 0, default_mark), ("incremental", cap, cap)]
+    reference = None
+    print(json.dumps(dict(model=args.model.name, draft=args.dflash.name if args.dflash else None,
+                          prompt_sha256=digest(req["ids"]), prompt_tokens=len(req["ids"]),
+                          chunk=args.chunk, capacity=args.capacity, kv=args.kv_cache,
+                          max_tokens=args.max_tokens)), flush=True)
+    for r in range(args.rounds):
+        with tempfile.TemporaryDirectory(dir=args.build) as tmp:
+            for restart in (False, True):
+                for name, tokens, mark in arms:
+                    root = Path(tmp).resolve() / name
+                    config = dict(base_open, prefix_dir=str(root), prefix_bytes=8 << 30,
+                                  qwen4_park_tokens=tokens)
+                    pressure, swaps = host_state()
+                    begin = time.monotonic()
+                    row = run_once(exe, config, dict(req, measure=True))
+                    wall = time.monotonic() - begin
+                    final, after = host_state()
+                    files = list((root / args.subdir).glob("*.qpk"))
+                    assert len(files) == (mark // 8192 if tokens else 1), files
+                    assert all((f.stat().st_mode & 0o077) == 0 for f in files)
+                    assert row["source"] == (SOURCE_DISK if restart else 0), row
+                    assert row["reused"] == (mark if restart else 0), row
+                    if reference is None:
+                        reference = row["out"]
+                    assert reference and row["out"] == reference, (row["out"], reference)
+                    # Qwen4 starts the first_id_s clock after reset, which
+                    # includes disk reads. Writes are already in first_id_s.
+                    row.update(arm=name, round=r, restart=restart, process_s=wall,
+                               reset_to_id_s=row["reset_s"] + row["first_id_s"],
+                               pressure=[pressure, final], swapout_delta=after - swaps,
+                               disk_bytes=sum(f.stat().st_size for f in files),
+                               output_sha256=digest(row.pop("out")))
+                    print(json.dumps(row), flush=True)
+        arms.reverse()
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("model", type=Path)
@@ -58,13 +113,28 @@ def main():
     p.add_argument("--copy-gram", type=int, default=0)
     p.add_argument("--dflash", type=Path)
     p.add_argument("--kv-cache", choices=["bf16", "nvfp4"], default="bf16")
+    p.add_argument("--qwen4-park-tokens", type=int, default=0)
+    p.add_argument("--rounds", type=int, default=1)
+    p.add_argument("--dry-run", action="store_true")
     args = p.parse_args()
-    if os.environ.get("QUENCH_SLOT") != "exclusive":
+    if not args.dry_run and os.environ.get("QUENCH_SLOT") != "exclusive":
         p.error("requires an exclusive GPU window")
 
     exe = args.build / "stream_cli"
     metallib = args.build / "stages.metallib"
+    if not (exe.is_file() and metallib.is_file() and args.model.is_dir() and
+            (not args.dflash or args.dflash.is_dir())):
+        p.error("check stream_cli, stages.metallib and model directories")
+    if args.qwen4_park_tokens and (
+        args.subdir != "qwen4-v1" or not 16384 <= args.qwen4_park_tokens <= 131072 or
+        args.qwen4_park_tokens % 8192 or args.prompt_tokens <= args.qwen4_park_tokens or
+        args.prompt_tokens + args.max_tokens - 1 > args.capacity or args.rounds < 1 or
+        args.chunk <= 0 or args.chunk > 2048 or 4096 % args.chunk
+    ):
+        p.error("use a Qwen4 mark in 8192-token steps, a longer prompt and a chunk dividing 4096")
     ids = make_prompt_ids(args.build, args.model, args.prompt_tokens)
+    if args.qwen4_park_tokens and len(ids) != args.prompt_tokens:
+        p.error("chat_cli returned too few IDs for the comparison")
     expected_mark = (min(len(ids) - 1, 12288) // args.chunk) * args.chunk
     assert expected_mark > 0 and expected_mark < len(ids), (len(ids), args.chunk)
 
@@ -89,6 +159,13 @@ def main():
         "early_mark": True,
     }
 
+    if args.dry_run:
+        print(f"dry run: {len(ids)} prompt IDs ({digest(ids)}), default mark {expected_mark}, "
+              f"incremental cap {args.qwen4_park_tokens}")
+        return
+    if args.qwen4_park_tokens:
+        compare_qwen4(args, exe, base_open, req, expected_mark)
+        return
     with tempfile.TemporaryDirectory(dir=args.build) as tmp:
         root = Path(tmp).resolve() / "private"
         disk_open = dict(base_open, prefix_dir=str(root), prefix_bytes=1 << 30)

@@ -2,6 +2,77 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Qwen4 restart checkpoints and active KV on disk
+
+The December 26, 2026 trials tested two different costs suggested by
+[HKV](https://github.com/ashhart/HKV/tree/29b30469a6405ccbc18466fe9efe968bd89a033c).
+Reading a saved prompt once paid off here. Moving keys and values between
+the SSD and attention layers on every generated token cost much more time
+than keeping them in memory. Both experiments remain opt-in.
+
+We used the Qwen4-35B-A3B-abliterated-oQ4-mtp checkpoint and the same build
+based on `54048c9` for the existing and experimental paths on macOS 27.3.
+Each row averages two fresh processes, with the order reversed on the second
+pass. Each process served one greedy request with 2,048-token chunks.
+Both CSVs record the trials in order, including input and output ID hashes,
+executables and shader library. The weight ID is SHA-256 of the concatenated
+binary SHA-256 digests of the seven shards in filename order. Thermal readings
+stayed nominal and swap-outs were zero. Metal allocations and observed process
+footprints are separate. Wired GPU bytes were unavailable.
+
+### Restart with the same prompt
+
+[Restart trials](../benchmarks/qwen4-restart-2026-12-26.csv) used BF16,
+DFlash2 r12, capacity 65,536 and a 33,024-token numbered prompt. The clock
+starts at engine reset and includes reading or writing the checkpoints and
+processing the remaining prompt. It excludes process and model loading.
+We restarted the process with the same private directory for each pair.
+The OS file cache could still be warm. All eight replies matched for all
+32 IDs, with the same draft proposals and acceptances.
+
+| Disk policy | First request | Restart | Reused tokens | Files | MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Existing single checkpoint | 6.543 s | 4.243 s | 12,288 | 1 | 319.2 |
+| Incremental through 32,768 | 6.927 s | 0.626 s | 32,768 | 4 | 947.2 |
+
+The extra 0.385 s on the first request buys a 3.617 s saving on a matching
+restart here. A prompt with a different beginning cannot use those files.
+The [server option](server.md#keep-the-prompt-cache-across-restarts) saves
+unencrypted state. To repeat in an exclusive GPU window, use
+`tests/park_disk_restart_gpu.py MODEL --subdir qwen4-v1 --chunk 2048 --capacity 65536 --prompt-tokens 33024 --max-tokens 32 --qwen4-park-tokens 32768 --dflash DRAFT --rounds 2`.
+
+### Active KV during generation
+
+[Active trials](../benchmarks/qwen4-kv-2026-12-26.csv) used
+`tools/kv_backing_bench.py MODEL --prompt 8192 --tokens 96 --rounds 2`,
+with a source-code prompt, MTP off and no draft or tuning. First ID starts
+at prefill. Decode counts the next 95 IDs. Prefix is the number of consecutive
+output IDs equal to BF16 from the start. Reads count logical payload for
+the request, including prefill. A dash means the engine used its original
+Metal cache. Run either script with `--dry-run` first.
+
+| KV storage | First ID (s) | IDs/s | Prefix of 96 | Read MiB | Host store MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| BF16 | 1.565 | 116.63 | 96 | — | — |
+| NVFP4 | 1.542 | 118.06 | 4 | — | — |
+| INT8 in RAM | 1.544 | 74.86 | 25 | 2,052 | 82.2 |
+| BF16 on SSD | 1.750 | 4.75 | 96 | 4,041 | 0.3 |
+| BF16 on SSD, 512 blocks per layer | 1.705 | 9.10 | 96 | 1,192 | 40.3 |
+| INT8 on SSD, 512 blocks per layer | 1.685 | 9.32 | 25 | 591 | 20.5 |
+
+Reusing blocks still selected on the next step cut BF16 reads by 70.5%.
+All SSD runs matched the in-memory IDs at the same precision. The changed
+INT8 and NVFP4 prefixes do not measure general answer quality. INT8 cut
+the written payload from 161.9 to 82.2 MiB. The [shared staging buffers](fixed-token-generation.md#experimental-qwen4-kv-backing)
+reduced Metal allocation by 145.7 MiB from BF16. NVFP4 already used 29.6 MiB
+less Metal memory than the experimental paths and needed no host store.
+
+`make q4-kv-scale-test` separately wrote and verified one synthetic BF16
+layer at 262,144, 524,288 and 1,048,576 positions, both without caching and
+with 512 blocks. All six runs passed, including offsets above 4 GiB and a
+nine-position rewrite. This checks host storage only. The [model position
+limits](memory-planning.md) are unchanged.
+
 ## Dense Qwen3.5 4B prompts
 
 The 4-bit 4B model projects each input row twice to open the feed-forward

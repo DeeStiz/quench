@@ -4,6 +4,7 @@
 #include "engine.h"
 #include "qwen4_park.h"
 #include "qwen4_config.h"
+#include "q4_kv_store.h"
 
 #include "adapter.h"
 #include "checkpoint.h"
@@ -54,6 +55,9 @@ struct qwen4_engine {
   double *seconds;  // and their times
   qwen4_park_state park;
   qd_growing_kv kv; // keys, values and index keys of every attention layer
+  q4_kv_store *kv_store;
+  q4_kv_options *backing;
+  uint32_t kv_layers;
   char error[512];
 };
 
@@ -102,6 +106,31 @@ static int attention_state(const qd_engine *e, uint32_t i, char *name, size_t si
   else
     snprintf(name, size, "state.mtp");
   return 1;
+}
+
+// Keep the index on the GPU, sharing just one pair of BF16 attention
+// buffers across layers. Each append uses the original absolute positions.
+static int backed_caches(qd_engine *e) {
+  const q4_kv_options *b = e->backing;
+  uint32_t capacity = e->options.capacity;
+  size_t bytes = (size_t)capacity * Q4_KV_HEADS * Q4_HEAD_DIM * 2;
+  int keys = stage_buffer(bytes), values = stage_buffer(bytes);
+  if (keys < 0 || values < 0)
+    return -1;
+  for (uint32_t i = 0; i < e->config.layers; ++i) {
+    if (!e->config.kinds[i])
+      continue;
+    char name[64];
+    snprintf(name, sizeof name, "state.layers.%u.keys", i);
+    if (qd_bind(e->model, name, (uint32_t)keys, bytes))
+      return -1;
+    snprintf(name, sizeof name, "state.layers.%u.values", i);
+    if (qd_bind(e->model, name, (uint32_t)values, bytes))
+      return -1;
+    ++e->kv_layers;
+  }
+  e->kv_store = q4_kv_open(e->kv_layers, capacity, b->int8, b->disk, b->cache_blocks);
+  return e->kv_store ? 0 : -1;
 }
 
 // Bind keys, values and index keys that grow with the conversation. The builder
@@ -208,6 +237,15 @@ static int setup(qd_engine *e, const char *directory, const char *metallib) {
     return fail(error, size,
                 "Qwen4 disk prefix reuse requires a directory, a disk budget and host parking");
   const qd_qwen4_options *policy = o->ext_arch == QD_ARCH_QWEN4 ? o->arch_ext : NULL;
+  if (policy && policy->park_tokens) {
+    if (!disk || policy->park_tokens > LIMIT || policy->park_tokens % Q4_MARK_EVERY)
+      return fail(error, size, "Qwen4 incremental prefixes need disk parking and 8192-token steps");
+    e->park.disk_tokens = policy->park_tokens;
+  }
+  e->backing = policy ? policy->kv_backing : NULL;
+  if (e->backing && (o->depth || use_dflash || o->kv_cache_q4 || o->masked_attention ||
+                     o->park_count || disk))
+    return fail(error, size, "KV backing requires plain fixed-token Qwen4 with BF16 attention");
   qd_hardware hw;
   const qd_hardware *device = qd_hardware_probe(&hw) ? NULL : &hw;
   qd_optimization choice = qd_resolve_optimization(
@@ -278,7 +316,7 @@ static int setup(qd_engine *e, const char *directory, const char *metallib) {
       qd_model_deferred_delta(e->model, 1);
   }
   qd_model_own_state(e->model, batch);
-  if (grow_caches(e))
+  if (e->backing ? backed_caches(e) : grow_caches(e))
     return fail(error, size, "cannot allocate the attention caches");
   if (qd_prepare(e->model))
     return model_error(e, "prepare");
@@ -335,12 +373,21 @@ static int setup(qd_engine *e, const char *directory, const char *metallib) {
                          o->capacity, o->chunk, route, check) ||
         memcmp(check, disk_key, sizeof check))
       return fail(error, size, "cannot establish a stable Qwen4 prefix cache");
+    if (e->park.disk_tokens) {
+      // Separate from full snapshots. All caps use the same sequence of
+      // boundaries and may share segments, but narrow rows change the state.
+      uint32_t layout[10] = {[8] = Q4_MARK_EVERY, [9] = o->narrow_below};
+      memcpy(layout, disk_key, sizeof disk_key);
+      qp_sha256(layout, sizeof layout, disk_key);
+    }
     if (q4_park_disk_open(&e->park, o->prefix_dir, o->prefix_bytes, disk_key,
                           error, size))
       return -1;
   }
   if (!(e->decoder = qd_decoder_new(e->model)))
     return fail(error, size, "cannot create the decoder");
+  if (e->kv_store)
+    qd_decoder_kv_store(e->decoder, e->kv_store, e->kv_layers);
   const qd_ple_tables *t = &e->ple;
   if (qd_decoder_ple(e->decoder, t->eos, t->multipliers, t->sizes, t->offsets,
                      t->shards, t->fds, t->starts, t->strides, t->rows))
@@ -468,6 +515,8 @@ static int qwen4_generate(qd_adapter *a, const uint32_t *ids, uint32_t count,
   r->prewarm_variants = e->prewarm_variants;
   if (e->failed)
     return fail(e->error, sizeof e->error, "an earlier request failed");
+  if (e->kv_store && e->used)
+    return fail(e->error, sizeof e->error, "KV backing requires one request per engine");
   if (!qd_request_fits(o->capacity, count, tokens))
     return fail(e->error, sizeof e->error,
                 "the request must stay below position %u and within the "
@@ -535,6 +584,8 @@ static int qwen4_generate(qd_adapter *a, const uint32_t *ids, uint32_t count,
       return decoder_error(e, "decode");
   }
   r->decode_wall_s = now() - first;
+  if (e->kv_store)
+    e->backing->stats = q4_kv_get_stats(e->kv_store);
   r->decode_gpu_s = qd_decoder_gpu_seconds(d) - gpu;
   r->overlapped = qd_decoder_overlapped(d) - overlapped;
   r->variants = qd_decoder_variants(d);
@@ -694,6 +745,8 @@ static int qwen4_stream(qd_adapter *a, const qd_engine_request *q,
   memset(r, 0, sizeof *r);
   if (q->turn_out)
     *q->turn_out = NULL;
+  if (e->kv_store)
+    return fail(e->error, sizeof e->error, "KV backing only supports fixed-token generation");
   r->bind_s = e->bind_s;
   r->prewarm_s = e->prewarm_s;
   r->prewarm_variants = e->prewarm_variants;
@@ -932,8 +985,10 @@ select:
   if (source == QD_REUSE_NONE && q->reuse && !q->vision && q->early_mark &&
       !q->split_count && pk->disk.store && count > req_chunk &&
       req_chunk == o->chunk) {
-    uint32_t d_limit = count - 1u < 12288u ? count - 1u : 12288u;
-    disk_mark = (d_limit / req_chunk) * req_chunk;
+    uint32_t cap = pk->disk_tokens ? pk->disk_tokens : 12288u;
+    uint32_t step = pk->disk_tokens ? Q4_MARK_EVERY : req_chunk;
+    uint32_t d_limit = count - 1u < cap ? count - 1u : cap;
+    disk_mark = (d_limit / step) * step;
     use_disk = disk_mark > 0;
   }
   uint32_t disk_bank = 0;
@@ -951,7 +1006,9 @@ select:
     r->park_s += now() - tp;
   }
   if (source == QD_REUSE_NONE) {
-    if (e->used && reset_request(e))
+    // A failed device copy can have touched earlier increments even
+    // on the very first request. Start the rolling state from zero.
+    if ((e->used || (use_disk && pk->disk_tokens)) && reset_request(e))
       return -1;
     if (qd_decoder_start(d, 0, 0, (uint32_t)e->ple.eos, (uint32_t)e->ple.eos) ||
         (o->depth && qd_decoder_mtp(d, o->depth, limit, 0, o->batch_verify)))
@@ -1052,9 +1109,14 @@ select:
         q4_take_into(pk, pk->marks, Q4_MARKS, ids, stop, bank, 0, hidden, NULL, 0);
         qd_decoder_carry(d, hidden);
         cancelled = q->prefill_progress && q->prefill_progress(q->context, stop, count);
-        if (!cancelled && use_disk && stop == disk_mark) {
+        // A fork can change chunk boundaries. Do not mix such a prefix
+        // into a chain that assumes the regular prompt schedule.
+        if (pk->disk_tokens && stop == fork)
+          use_disk = 0;
+        if (!cancelled && use_disk &&
+            (pk->disk_tokens ? stop <= disk_mark : stop == disk_mark)) {
           double tp = now();
-          q4_park_disk_save(pk, ids, stop, bank, hidden, req_chunk);
+          use_disk = q4_park_disk_save(pk, ids, stop, bank, hidden, req_chunk);
           r->park_s += now() - tp;
         }
       }
@@ -1190,6 +1252,7 @@ static void qwen4_close(qd_adapter *a) {
   if (!e)
     return;
   qd_decoder_free(e->decoder);
+  q4_kv_close(e->kv_store);
   qd_model_free(e->model);
   qd_dflash_free(e->dflash);
   qd_weights_free(e->mtp);

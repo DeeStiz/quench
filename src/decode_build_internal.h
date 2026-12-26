@@ -124,6 +124,7 @@ struct qd_model {
   uint32_t capacity, layers, ple_layer;
   uint8_t kinds[MAX_LAYERS];
   uint32_t layer_start[MAX_LAYERS + 1];
+  qd_kv_schedule *kv_schedule;
   binding table[TABLE];
   uint32_t bound;
   int prepared, trellis;

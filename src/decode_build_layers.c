@@ -764,6 +764,21 @@ uint32_t qd_db_normalized_rows(qd_model *m, uint32_t x, uint32_t weight,
   return out;
 }
 
+void qd_model_kv_schedule(qd_model *m, qd_kv_schedule *schedule) {
+  m->kv_schedule = schedule;
+}
+
+static void kv_split(qd_model *m, const attention *a, uint32_t picks) {
+  qd_kv_schedule *s = m->kv_schedule;
+  if (!s)
+    return;
+  if (s->count >= s->capacity) {
+    qd_db_fail(m, "too many attention layers for KV backing");
+    return;
+  }
+  s->splits[s->count++] = (qd_kv_split){m->op_count, a->keys, a->values, picks};
+}
+
 // AttentionCache.append for `rows` new keys, then its block-index update.
 // raw holds the index keys alone (stride 128) or after the index queries in
 // the full projection (stride 640).
@@ -882,6 +897,7 @@ static uint32_t sparse_attention(qd_model *m, const attention *a, uint32_t q,
   uint32_t iq = normalized_capacity(m, raw, a->index_q_norm, pos, 128, 4, 640,
                                     128, rows, (count + 3) / 4);
   select_attention_blocks(m, iq, a, picks, start, rows, 1);
+  kv_split(m, a, picks);
   if (m->quant_kv && rows <= QD_VERIFY_ROWS) {
     uint32_t parts = m->picked_parts ? m->picked_parts : 32u;
     uint32_t partial = qd_db_alloc(m, (uint64_t)rows * 16 * parts * 258 * 4);
@@ -944,8 +960,10 @@ static uint32_t attention_large(qd_model *m, const attention *a, uint32_t x,
                                                  256, 16, 8192, 512, rows);
   uint32_t k = qd_db_normalized_rows(m, key, a->k_norm, pos, 256, 2, 512, 256, rows);
   qd_db_append_rows(m, a, k, value, raw, pos, start, rows, sparse ? 640 : 128);
-  if (cache_only)
+  if (cache_only) {
+    kv_split(m, a, UINT32_MAX);
     return 0;
+  }
   uint32_t picks = m->dummy;
   if (sparse) {
     uint32_t count = (rows * 4 + 31) / 32 * 32;
@@ -954,6 +972,7 @@ static uint32_t attention_large(qd_model *m, const attention *a, uint32_t x,
                                       128, rows, (count + 3) / 4);
     select_attention_blocks(m, iq, a, picks, start, rows, m->fast_decode);
   }
+  kv_split(m, a, sparse ? picks : UINT32_MAX);
   uint32_t gated = qd_db_alloc(m, (uint64_t)tile_rows(rows) * 4096 * 2);
   if (m->quant_kv) {
     if (sparse && rows >= 32) {
@@ -1011,6 +1030,7 @@ uint32_t qd_db_attention_block(qd_model *m, const attention *a, uint32_t x,
   if (sparse)
     return qd_db_linear_rows(m, sparse_attention(m, a, q, query, raw, pos, start, rows),
                        &a->o, 0, rows);
+  kv_split(m, a, UINT32_MAX);
   // Stage.short_dense_attention.
   uint32_t gated = qd_db_alloc(m, PADDED * 4096 * 2);
   if (m->quant_kv) {
@@ -1642,6 +1662,11 @@ static int build_trunk(qd_model *m, uint32_t position, uint32_t bank,
   m->ops = ops;
   m->op_max = max;
   m->op_count = 0;
+  if (m->kv_schedule) {
+    m->kv_schedule->start = position;
+    m->kv_schedule->rows = rows;
+    m->kv_schedule->count = 0;
+  }
   m->verify_rows = verify;
   m->capture = verify && rows > 1;
   qd_db_embed(m, m->ids, m->embedded, rows, 4);

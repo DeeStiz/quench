@@ -53,6 +53,7 @@ ALLOWED = {
     "muse_glimmer_draft.c": {"fread": (1, SMALL)},
     "music_main.c": {"fread": (1, SMALL)},
     "nemochonk_embedding.c": {"mmap": (1, ROWS)},
+    "q4_kv_store.c": {"pread": (1, "selected KV rows from an anonymous F_NOCACHE file")},
     "qwen3_tts_config.c": {"mmap": (1, IN_PLACE)},
     "qwen3_tts_speaker.c": {"fread": (4, SMALL)},
     "qwen4_ple.c": {"pread": (1, ROWS)},

@@ -4,6 +4,7 @@
 #define QUENCH_DECODE_LOOP_INTERNAL_H
 
 #include "decode_graph.h"
+#include "q4_kv_store.h"
 #include "ple_layout.h"
 #include "qwen4_config.h"
 #include "dflash.h"
@@ -66,6 +67,9 @@ typedef struct {
 
 struct qd_decoder {
   qd_model *model;
+  q4_kv_store *kv_store;
+  qd_kv_schedule kv_schedule;
+  qd_kv_split kv_splits[Q4_MAX_LAYERS];
   uint32_t ids, positions, token, packed, packed_alt;
   int has_packed_alt;
   uint32_t position, bank, history[2];

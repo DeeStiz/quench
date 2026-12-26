@@ -644,7 +644,8 @@ uint32_t q4_park_shed(qwen4_park_state *e, int level, uint64_t *freed) {
   return k;
 }
 
-static int cache_flat_copy(const qwen4_park_state *e, uint32_t len,
+// The start is always aligned to a complete four-position index block.
+static int cache_flat_copy(const qwen4_park_state *e, uint32_t start, uint32_t len,
                            uint8_t *buf, int save) {
   if (!save && reserve(e, len))
     return -1;
@@ -654,9 +655,9 @@ static int cache_flat_copy(const qwen4_park_state *e, uint32_t len,
     const q4_cache_part *c = &e->parts[i];
     uint64_t bytes = ((uint64_t)len + c->per - 1u) / c->per * c->unit;
     for (uint32_t h = 0; h < c->heads; ++h)
-      for (size_t at = 0, n; at < bytes; at += n, p += n) {
+      for (size_t at = start / c->per * c->unit, n; at < bytes; at += n, p += n) {
         uint8_t *dev = stage_span(c->handle, h * c->stride + at, &n);
-        if (!dev) {
+        if (!dev || !n) {
           pc_free(&b);
           return -1;
         }
@@ -670,10 +671,27 @@ static int cache_flat_copy(const qwen4_park_state *e, uint32_t len,
   return 0;
 }
 
+// The MTP head trails the trunk by one position. Re-copy the last
+// four-token block so that its final key and pooled index travel together.
+static uint32_t disk_start(const qwen4_park_state *e, uint32_t len) {
+  return e->disk_tokens && len > Q4_MARK_EVERY ? len - Q4_MARK_EVERY - 4u : 0;
+}
+
 static uint64_t disk_payload_bytes(const qwen4_park_state *e, uint32_t len) {
   return (uint64_t)len * sizeof(uint32_t) + 8u +
          (uint64_t)Q4_STREAMS * sizeof(uint16_t) + e->state_bytes +
-         q4_cache_bytes(e, len) + e->tail_bytes;
+         q4_cache_bytes(e, len - disk_start(e, len)) + e->tail_bytes;
+}
+
+// Never write an increment that would evict its own dependencies. Earlier
+// segments were read or written on this request and thus are most recent.
+static int chain_fits(const qwen4_park_state *e, uint32_t len) {
+  qp_stats stats;
+  qp_store_stats(e->disk.store, &stats);
+  uint64_t bytes = 0;
+  for (uint32_t n = Q4_MARK_EVERY; n <= len; n += Q4_MARK_EVERY)
+    bytes += QPK_HEADER_BYTES + n * sizeof(uint32_t) + disk_payload_bytes(e, n);
+  return bytes <= stats.max_bytes;
 }
 
 int q4_park_disk_key(const char *model_dir, const char *dflash_dir,
@@ -710,21 +728,30 @@ void q4_park_disk_close(qwen4_park_state *e) {
   qp_private_close(&e->disk);
 }
 
-void q4_park_disk_save(qwen4_park_state *e, const uint32_t *ids, uint32_t len,
-                       uint32_t bank, const uint16_t hidden[Q4_STREAMS],
-                       uint32_t chunk) {
-  if (!e || !e->disk.store || !ids || !hidden || !len || !chunk ||
-      (len % chunk) || bank > 1)
-    return;
+// Incremental cuts land on a complete trunk block, but MTP still has
+// three raw index rows waiting for the token just across the boundary.
+static uint32_t disk_tail_end(const qwen4_park_state *e, uint32_t len) {
+  return e->disk_tokens ? len - 1 : len;
+}
+
+int q4_park_disk_save(qwen4_park_state *e, const uint32_t *ids, uint32_t len,
+                      uint32_t bank, const uint16_t hidden[Q4_STREAMS],
+                      uint32_t chunk) {
+  if (!e || !e->disk.store || !ids || !hidden || !len || !chunk || bank > 1)
+    return 0;
+  if (e->disk_tokens ? (len > e->disk_tokens || len % Q4_MARK_EVERY || !chain_fits(e, len))
+                     : len % chunk)
+    return 0;
+  uint32_t start = disk_start(e, len);
   uint64_t id_bytes = (uint64_t)len * sizeof(uint32_t);
   uint64_t hid_bytes = (uint64_t)Q4_STREAMS * sizeof(uint16_t);
-  uint64_t cache_bytes = q4_cache_bytes(e, len);
+  uint64_t cache_bytes = q4_cache_bytes(e, len - start);
   uint64_t total = disk_payload_bytes(e, len);
   if (total > e->park_bytes || total > SIZE_MAX)
-    return;
+    return 0;
   uint8_t *buf = malloc((size_t)total);
   if (!buf)
-    return;
+    return 0;
   uint8_t *p = buf;
   memcpy(p, ids, (size_t)id_bytes);
   p += id_bytes;
@@ -736,30 +763,28 @@ void q4_park_disk_save(qwen4_park_state *e, const uint32_t *ids, uint32_t len,
   if (e->tail_bytes)
     memset(p + e->state_bytes + cache_bytes, 0, (size_t)e->tail_bytes);
   if (q4_state_copy(e, bank, p, 1) ||
-      cache_flat_copy(e, len, p + e->state_bytes, 1) ||
-      q4_tail_copy(e, len, p + e->state_bytes + cache_bytes, 1)) {
+      cache_flat_copy(e, start, len, p + e->state_bytes, 1) ||
+      q4_tail_copy(e, disk_tail_end(e, len), p + e->state_bytes + cache_bytes, 1)) {
     free(buf);
-    return;
+    return 0;
   }
   char err[160] = "";
-  if (qp_store_put(e->disk.store, e->disk_key, ids, len, buf, (size_t)total,
-                   err, sizeof err) < 0)
+  int saved = qp_store_put(e->disk.store, e->disk_key, ids, len, buf, (size_t)total,
+                           err, sizeof err);
+  if (saved < 0)
     fprintf(stderr, "Qwen4 prefix write failed: %s\n", err);
   free(buf);
+  return saved == 1;
 }
 
-uint32_t q4_park_disk_resume(qwen4_park_state *e, const uint32_t *ids,
-                             uint32_t limit, uint32_t chunk, uint32_t *out_bank,
-                             uint16_t out_hidden[Q4_STREAMS]) {
-  uint32_t n = 0;
-  if (!e || !e->disk.store || !ids || !limit || !chunk || !out_bank ||
-      !out_hidden ||
-      qp_store_find_prefix(e->disk.store, e->disk_key, ids, limit, &n) != 1 ||
-      !n || n > limit || (n % chunk))
-    return 0;
+// A miss (0) leaves the previous prefix intact. A device copy failure (-1)
+// may have written part of this increment, so discard the entire restore.
+static int disk_restore(qwen4_park_state *e, const uint32_t *ids, uint32_t n,
+                        uint32_t *out_bank, uint16_t out_hidden[Q4_STREAMS]) {
+  uint32_t start = disk_start(e, n);
   uint64_t id_bytes = (uint64_t)n * sizeof(uint32_t);
   uint64_t hid_bytes = (uint64_t)Q4_STREAMS * sizeof(uint16_t);
-  uint64_t cache_bytes = q4_cache_bytes(e, n);
+  uint64_t cache_bytes = q4_cache_bytes(e, n - start);
   uint64_t total = disk_payload_bytes(e, n);
   if (total > e->park_bytes || total > SIZE_MAX)
     return 0;
@@ -778,17 +803,39 @@ uint32_t q4_park_disk_resume(qwen4_park_state *e, const uint32_t *ids,
   if (ok) {
     const uint8_t *p = buf + id_bytes + 8u;
     uint8_t *state_p = buf + id_bytes + 8u + hid_bytes;
-    if (q4_state_copy(e, bank, state_p, 0) ||
-        cache_flat_copy(e, n, state_p + e->state_bytes, 0) ||
-        q4_tail_copy(e, n, state_p + e->state_bytes + cache_bytes, 0)) {
-      ok = 0;
+    if (cache_flat_copy(e, start, n, state_p + e->state_bytes, 0) ||
+        q4_tail_copy(e, disk_tail_end(e, n), state_p + e->state_bytes + cache_bytes, 0) ||
+        q4_state_copy(e, bank, state_p, 0)) {
+      ok = -1;
     } else {
       *out_bank = bank;
       memcpy(out_hidden, p, (size_t)hid_bytes);
     }
   }
   free(buf);
-  return ok ? n : 0;
+  return ok;
+}
+
+uint32_t q4_park_disk_resume(qwen4_park_state *e, const uint32_t *ids,
+                             uint32_t limit, uint32_t chunk, uint32_t *out_bank,
+                             uint16_t out_hidden[Q4_STREAMS]) {
+  uint32_t n = 0;
+  if (!e || !e->disk.store || !ids || !limit || !chunk || !out_bank || !out_hidden)
+    return 0;
+  if (e->disk_tokens && limit > e->disk_tokens)
+    limit = e->disk_tokens;
+  if (qp_store_find_prefix(e->disk.store, e->disk_key, ids, limit, &n) != 1 ||
+      !n || n > limit)
+    return 0;
+  uint32_t step = e->disk_tokens ? Q4_MARK_EVERY : n;
+  if (n % (e->disk_tokens ? step : chunk))
+    return 0;
+  for (uint32_t end = step; end <= n; end += step) {
+    int rc = disk_restore(e, ids, end, out_bank, out_hidden);
+    if (rc <= 0)
+      return rc < 0 ? 0 : end - step;
+  }
+  return n;
 }
 
 uint64_t q4_park_turn_bytes(const qwen4_park_state *e, uint32_t len) {
@@ -803,7 +850,7 @@ int q4_park_turn_transfer(qwen4_park_state *e, uint32_t len, uint32_t bank,
   if (save && e->tail_bytes)
     memset(buf + e->state_bytes + cache_bytes, 0, (size_t)e->tail_bytes);
   if (q4_state_copy(e, bank, buf, save) ||
-      cache_flat_copy(e, len, buf + e->state_bytes, save) ||
+      cache_flat_copy(e, 0, len, buf + e->state_bytes, save) ||
       q4_tail_copy(e, len, buf + e->state_bytes + cache_bytes, save))
     return -1;
   return 0;
