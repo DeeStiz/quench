@@ -111,7 +111,7 @@ static void add_bank(header *h, const tensors *t, const char *name, const char *
   if (t->without && !strcmp(full, t->without))
     return;
   unsigned long long size = (unsigned long long)rows * (columns ? columns : 1) *
-                            (count ? count : 1) * (strstr(type, "32") ? 4 : 2);
+                            (count ? count : 1) * (strstr(type, "32") ? 4 : !strcmp(type, "U8") ? 1 : 2);
   char shape[40];
   if (count)
     snprintf(shape, sizeof shape, "%u,%u,%u", count, rows, columns);
@@ -350,8 +350,64 @@ static void check_glm(const tensors t, const char *why) {
                 why);
 }
 
+// One GPT-OSS layer at its actual projection widths, with a small vocabulary.
+static void check_gpt(const char *extra, const char *scale_type, const char *without,
+                      const char *why) {
+  const char base[] =
+      "\"model_type\":\"gpt_oss\",\"architectures\":[\"GptOssForCausalLM\"],\"hidden_size\":2880,"
+      "\"intermediate_size\":2880,\"vocab_size\":128,\"num_hidden_layers\":1,"
+      "\"num_attention_heads\":64,\"num_key_value_heads\":8,\"head_dim\":64,"
+      "\"max_position_embeddings\":131072,\"rms_norm_eps\":0.00001,\"rope_theta\":150000,"
+      "\"rope_scaling\":{\"rope_type\":\"yarn\",\"truncate\":false,\"factor\":32,"
+      "\"original_max_position_embeddings\":4096},\"num_local_experts\":32,"
+      "\"num_experts_per_tok\":4,\"sliding_window\":128,\"attention_bias\":true,"
+      "\"quantization\":{\"mode\":\"mxfp4\",\"bits\":4,\"group_size\":32}";
+  char config[1024];
+  snprintf(config, sizeof config, "{%s,%s}", base, extra);
+  enum { H = 2880, E = 32 };
+  header h = {0};
+  tensors t = {.without = without};
+  matrix(&h, &t, "model.embed_tokens", 128, H, 8);
+  matrix(&h, &t, "lm_head", 128, H, 8);
+  add(&h, &t, "model.norm", "weight", "BF16", H, 0);
+  add(&h, &t, "model.layers.0.input_layernorm", "weight", "BF16", H, 0);
+  add(&h, &t, "model.layers.0.post_attention_layernorm", "weight", "BF16", H, 0);
+  add(&h, &t, "model.layers.0.self_attn", "sinks", "BF16", 64, 0);
+  const char *const dense[] = {"self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj",
+                               "self_attn.o_proj", "mlp.router"};
+  const uint32_t rows[] = {4096, 512, 512, H, E};
+  char name[96];
+  for (int i = 0; i < 5; ++i) {
+    snprintf(name, sizeof name, "model.layers.0.%s", dense[i]);
+    matrix(&h, &t, name, rows[i], i == 3 ? 4096 : H, 8);
+    add(&h, &t, name, "bias", "BF16", rows[i], 0);
+  }
+  const char *const parts[] = {"gate", "up", "down"};
+  for (int i = 0; i < 3; ++i) {
+    snprintf(name, sizeof name, "model.layers.0.mlp.experts.%s_proj", parts[i]);
+    add_bank(&h, &t, name, "weight", "U32", E, H, H / 8);
+    add_bank(&h, &t, name, "scales", scale_type, E, H, H / 32);
+    add(&h, &t, name, "bias", "BF16", E, H);
+  }
+  check_tensors(&h, &t, config, why);
+  if (!why) {
+    qd_decoder_config c;
+    assert(!load(config, &c) && c.rope.fractional && c.sliding_window == 128);
+    float freq[32];
+    qd_decoder_rope_frequencies(&c, freq);
+    assert(fabsf(freq[10] - 0.0193350011f) < 1e-7f);
+  }
+}
+
 int main(void) {
   assert(mkdtemp(directory));
+  const char *sliding = "\"layer_types\":[\"sliding_attention\"]";
+  check_gpt(sliding, "U8", NULL, NULL);
+  check_gpt(sliding, "BF16", NULL, "expected MXFP4");
+  check_gpt(sliding, "U8", "model.layers.0.self_attn.sinks", "missing tensor");
+  check_gpt(sliding, "U8", "model.layers.0.mlp.experts.gate_proj.bias", "missing tensor");
+  check_gpt("\"layer_types\":[\"full_attention\"]", "U8", NULL, "alternating");
+  check_gpt("\"swiglu_limit\":9", "U8", NULL, "SwiGLU limit");
   qd_decoder_config c;
   assert(!load("{" QWEN3 "," THETA ",\"rope_scaling\":null,\"eos_token_id\":151645}", &c));
   assert(c.hidden == 1024 && c.inter == 3072 && c.vocab == 151936 && c.layers == 28);

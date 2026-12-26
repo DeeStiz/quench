@@ -20,6 +20,10 @@ static const qd_signature k_signatures[] = {
     {"expert_down_q5", 7, BIT(6), 0},
     {"expert_down_q6", 7, BIT(6), 0},
     {"expert_down_q8", 7, BIT(6), 0},
+    {"expert_glu_mxfp4", 10, BIT(9), 0},
+    {"expert_down_mxfp4", 7, BIT(6), 0},
+    {"expert_glu_mxfp4_mm", 11, BIT(4), 0},
+    {"expert_down_mxfp4_mm", 7, BIT(4), 0},
 #define X(TYPE, NAME) {"expert_glu_" #NAME, 10, BIT(9), 0}, {"expert_down_" #NAME, 7, BIT(6), 0},
     QD_GGML_TYPES(X)
 #undef X
@@ -99,6 +103,8 @@ void qd_expert_combine(qd_graph *g, uint32_t packed, uint32_t pos, uint32_t weig
 static void route(qd_graph *g, const qd_expert_shape *e, const qd_expert_layer *l,
                   const qd_expert_work *w, uint32_t rows) {
   if (e->softmax) {
+    if (e->mxfp4)
+      qd_op_bias_add(g, w->scores, l->bias, 0, l->bias, e->experts, e->experts, 0, 0, rows);
     EMIT(g, "expert_route_softmax", B(w->scores, w->ids, w->weights),
          B(e->experts, e->top_k, qd_f32_bits(e->scale)), 1, rows, 1, 32);
     return;
@@ -107,11 +113,15 @@ static void route(qd_graph *g, const qd_expert_shape *e, const qd_expert_layer *
        B(e->experts, e->top_k, qd_f32_bits(e->scale)), 1, rows, 1, QD_EXPERTS_MAX);
 }
 
-// One row or a verify block uses step_products.h. Chunks use the same
-// gathered projections as Qwen4 in staged.metal.
+// Affine and ggml banks use step_products.h and the gathered projections
+// in staged.metal. MXFP4 shares the dot and tile kernels of nemochonk_moe.metal.
 typedef struct { const char *glu, *down; } expert_products;
 
-static expert_products products(qd_graph *g, const qd_expert_layer *l, int chunk) {
+static expert_products products(qd_graph *g, const qd_expert_shape *e,
+                                const qd_expert_layer *l, int chunk) {
+  if (e->mxfp4)
+    return chunk ? (expert_products){"expert_glu_mxfp4_mm", "expert_down_mxfp4_mm"}
+                 : (expert_products){"expert_glu_mxfp4", "expert_down_mxfp4"};
 #define PAIR(NAME) {{ "expert_glu_" #NAME, "expert_down_" #NAME },                                \
                     { "affine_staged_" #NAME "_glu_dual32", "affine_staged_" #NAME }}
 #define X(TYPE, NAME) [QD_TYPE_GGML + TYPE] = PAIR(NAME),
@@ -132,7 +142,7 @@ static expert_products products(qd_graph *g, const qd_expert_layer *l, int chunk
 void qd_expert_step(qd_graph *g, const qd_expert_shape *e, const qd_expert_layer *l,
                     const qd_expert_work *w, const qd_step *s) {
   uint32_t H = e->hidden, F = e->inter, K = e->top_k;
-  expert_products ops = products(g, l, 0);
+  expert_products ops = products(g, e, l, 0);
   if (g->failed)
     return;
   qd_step_project(g, s, l->router, w->scores, e->experts);
@@ -170,7 +180,7 @@ void qd_expert_chunk(qd_graph *g, const qd_expert_shape *e, const qd_expert_laye
          up(rows * (H / 4), 256), 1, 1, 256);
     return;
   }
-  expert_products ops = products(g, l, 1);
+  expert_products ops = products(g, e, l, 1);
   if (g->failed)
     return;
   uint32_t packed = qd_expert_rows(slots, e->experts), runs = qd_expert_runs(slots, e->experts);
@@ -180,7 +190,7 @@ void qd_expert_chunk(qd_graph *g, const qd_expert_shape *e, const qd_expert_laye
   EMIT(g, ops.glu,
        B(x, l->gate.weight, l->gate.scales, l->gate.biases, w->mid, w->owner, w->runs,
          l->up.weight, l->up.scales, l->up.biases, w->source),
-       B(H, F, packed, l->gate.group, 2, 1), F / 32u, runs, 1, 128);
+       B(H, F, packed, l->gate.group, 2, 1), F / (e->mxfp4 ? 64u : 32u), runs, 1, 128);
   EMIT(g, ops.down,
        B(w->mid, l->down.weight, l->down.scales, l->down.biases, w->packed, w->owner, w->runs),
        B(F, H, packed, l->down.group, 2, 1), H / 64u, runs, 1, 128);

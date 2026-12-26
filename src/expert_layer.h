@@ -23,15 +23,18 @@ typedef struct {
   float scale; // of the weighted sum
   int softmax; // renormalize over selected experts, no correction bias
   int exl3;    // top eight, widths divisible by 128, projections stay in slot order
+  int mxfp4;   // biased softmax logits, MXFP4 banks and clamped SwiGLU
 } qd_expert_shape;
 
 // gate, up and down hold one matrix per expert. For MLX affine and ggml,
 // gate and up share a format and down may differ. A ggml bank repeats its
 // weight handle for scales and biases and must fit 32-bit weight indices.
 // EXL3 stores the offset, bit rate and codebook per expert.
+// MXFP4 stores 32 E2M1 codes per exponent byte, with a BF16 projection
+// bias per expert and output channel in each matrix's biases buffer.
 typedef struct {
   qd_matrix router; // [experts, hidden]
-  uint32_t bias;     // FP32 [experts], sigmoid only
+  uint32_t bias;     // [experts], FP32 sigmoid correction or BF16 MXFP4 logit bias
   qd_matrix gate, up, down;
   uint32_t offsets[3]; // EXL3 gate, up and down tables
 } qd_expert_layer;

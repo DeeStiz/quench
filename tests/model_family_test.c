@@ -109,6 +109,7 @@ int main(void) {
   assert(detect("{\"model_type\":\"llama\",\"architectures\":[\"LlamaForCausalLM\"]}") == QD_ARCH_LLAMA);
   assert(detect("{\"model_type\":\"llama\",\"architectures\":[\"LlamaForCausalLMEagle3\"]}") == QD_ARCH_UNKNOWN);
   assert(detect("{\"model_type\":\"glm4_moe_lite\",\"architectures\":[\"Glm4MoeLiteForCausalLM\"]}") == QD_ARCH_GLM);
+  assert(detect("{\"model_type\":\"gpt_oss\",\"architectures\":[\"GptOssForCausalLM\"]}") == QD_ARCH_GPT_OSS);
   assert(detect("{\"model_type\":\"glm4_moe\",\"architectures\":[\"Glm4MoeForCausalLM\"]}") == QD_ARCH_UNKNOWN);
   assert(detect("{\"model_type\":\"lfm3_dflash2_draft\"}") == QD_ARCH_UNKNOWN);
   // Mistral consolidated checkpoints are matched from params.json, by the

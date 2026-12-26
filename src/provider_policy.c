@@ -248,6 +248,20 @@ static const qd_provider_policy k_policies[] = {
         .plain_temp = 1.0f,
         .plain_top_p = 0.95f,
     },
+    {
+        .arch = QD_ARCH_GPT_OSS,
+        .display_name = "GPT-OSS",
+        .prefill_progress_sse = 1,
+        .media_label = "images",
+        .default_chunk = 2048,
+        .default_capacity = 32768,
+        .default_copy_gram = 8,
+        .batch_verify = 1,
+        .think_temp = 1.0f,
+        .think_top_p = 1.0f,
+        .plain_temp = 1.0f,
+        .plain_top_p = 1.0f,
+    },
 };
 
 const qd_provider_policy *qd_provider_policy_for_arch(qd_arch arch) {

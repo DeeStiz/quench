@@ -40,6 +40,8 @@ FAMILIES = {
     "glm": ("glm4_moe_lite", ["<|endoftext|>", "[gMASK]", "<sop>", "<|system|>", "<|user|>", "<|assistant|>",
                               "<|observation|>", "<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>",
                               "</tool_response>", "<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>"]),
+    "gpt_oss": ("gpt_oss", ["<|start|>", "<|end|>", "<|channel|>", "<|message|>", "<|constrain|>",
+                            "<|return|>", "<|endoftext|>", "<|call|>"]),
     "muse_glimmer": ("muse_glimmer_text", ["<|begin_of_text|>", "<|end_of_text|>", "<|start|>", "<|message|>",
                                           "<|eot|>", "<|eom|>"]),
     "inkling2": ("inkling2_loop", ["<|endoftext|>", "<|message_system|>", "<|message_user|>", "<|message_model|>",
@@ -88,6 +90,11 @@ GLM = (
     "<tool_call>{{ c.function.name }}{% for k, v in c.function.arguments.items() %}<arg_key>{{ k }}</arg_key>"
     "<arg_value>{{ v if v is string else v|tojson }}</arg_value>{% endfor %}</tool_call>{% endfor %}{% endif %}"
     "{% endfor %}<|assistant|>{{ '</think>' if enable_thinking is false else '<think>' }}"
+)
+HARMONY = (
+    "<|start|>system<|message|>Reasoning: {{ reasoning_effort }}<|end|>"
+    "{% for m in messages %}<|start|>{{ m.role }}{% if m.role == 'assistant' %}<|channel|>final{% endif %}"
+    "<|message|>{{ m.content }}<|end|>{% endfor %}{% if add_generation_prompt %}<|start|>assistant{% endif %}"
 )
 STOPS = ["<|observation|>", "<|eot_id|>", "<|im_end|>", "</s>", "<|eot|>", "<|content_model_end_sampling|>", "<|tool_response>", "<turn|>"]
 # Tokens that cross the seams of a reply's structure.
@@ -171,8 +178,11 @@ def write_tokenizer(root, family):
             config |= {"architectures": ["Glm4MoeLiteForCausalLM"], "eos_token_id": [
                 len(pieces) + specials.index(s) for s in ("<|endoftext|>", "<|user|>", "<|observation|>")]}
             (root / "tokenizer_config.json").write_text(json.dumps({"chat_template": GLM}))
+        if family == "gpt_oss":
+            config |= {"architectures": ["GptOssForCausalLM"], "eos_token_id": len(pieces) + specials.index("<|return|>")}
+            (root / "tokenizer_config.json").write_text(json.dumps({"chat_template": HARMONY}))
         (root / "tokenizer.json").write_text(json.dumps({
-            "normalizer": None if family in ("lfm3", "glm") else {"type": "NFC"},
+            "normalizer": None if family in ("lfm3", "glm", "gpt_oss") else {"type": "NFC"},
             "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
                 {"type": "Split", "pattern": {"Regex": SPLIT}, "behavior": "Isolated", "invert": False},
                 {"type": "ByteLevel", "add_prefix_space": False, "use_regex": False}]},
@@ -364,7 +374,48 @@ def template_calls(chat, tools, count=2):
     return said[:min(ends)] if ends else None
 
 
+def check_harmony(name, directory, cli, samples):
+    # Harmony currently handles text and JSON content only.
+    grammar = Tool(cli, str(directory))
+    failures, replies = [], 0
+    thought = "<|channel|>analysis<|message|>check<|end|><|start|>assistant"
+    final = '<|channel|>final<|message|>{"ok":true}<|return|>'
+    schema = {"type": "object", "properties": {"ok": {"type": "boolean"}},
+              "required": ["ok"], "additionalProperties": False}
+    for reasoning in (False, True):
+        for form in ({}, {"schema": schema}):
+            request = {"calls": "none", "reasoning": reasoning, **form}
+            out = grammar({**request, "samples": samples})
+            if not out.get("replies"):
+                failures.append(out)
+            for reply in out.get("replies", []):
+                replies += 1
+                problem = wrong_with(request, reply)
+                if problem:
+                    failures.append(problem)
+            for text, valid_reply in ((final, True), (thought + final, reasoning),
+                                      (final.replace("final", "commentary"), False),
+                                      (final.replace("<|return|>", "<|call|>"), False),
+                                      (final.replace("true", "1"), not form),
+                                      (thought + "<|return|>", False)):
+                out = grammar({**request, "text": text})
+                if "error" in out or (out["accepted"] == out["count"] and out["complete"]) != valid_reply:
+                    failures.append((text, request, out))
+    for calls in ("some", "auto"):
+        if "error" not in grammar({"calls": calls, "tools": TOOLS, "samples": 1}):
+            failures.append("accepted tools")
+    if grammar.close():
+        failures.append("bad exit status")
+    print(f"{name}: {replies} replies, {len(failures)} failures")
+    for failure in failures[:6]:
+        print(f"FAIL {name}: {failure}"[:1500])
+    return len(failures)
+
+
 def check(name, directory, cli, chat_cli, samples, untidy, may_think):
+    config = directory / "config.json"
+    if config.exists() and json.loads(config.read_text()).get("model_type") == "gpt_oss":
+        return check_harmony(name, directory, cli, samples)
     grammar, chat = Tool(cli, str(directory)), Tool(chat_cli, str(directory))
     failures = replies = 0
 
@@ -467,7 +518,6 @@ def check(name, directory, cli, chat_cli, samples, untidy, may_think):
             fail("wrong error", f"{out} for {request}")
     both = {"type": "object", "properties": {"name": {"type": "string"}, "parameters": {"type": "object"}},
             "required": ["name", "parameters"]}
-    config = directory / "config.json"
     llama = config.exists() and json.loads(config.read_text())["model_type"] == "llama"
     out = grammar({"calls": "auto", "tools": TOOLS, "schema": both, "samples": 1})
     if out.get("error", "") != ('response_format: with "tools", this model cannot tell an object with "name" and '

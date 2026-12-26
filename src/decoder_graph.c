@@ -14,13 +14,16 @@
           sizeof(params) / sizeof(uint32_t), gx, gy, gz, width)
 
 static const qd_signature k_signatures[] = {
+    {"decoder_biased_heads", 10, BIT(7) | BIT(8) | BIT(9), 0},
     {"decoder_kv_heads", 6, BIT(4) | BIT(5), 0},
     {"decoder_heads", 4, BIT(3), 0},
     {"decoder_residual_norm", 4, BIT(0) | BIT(3), 0},
     {"decoder_spans_64", 4, BIT(3), 0},
     {"decoder_spans_64_quad", 4, BIT(3), 0},
+    {"decoder_spans_64_sinks", 5, BIT(4), 0},
     {"decoder_merge_64", 2, BIT(1), 0},
     {"decoder_prefill_64", 4, BIT(3), 0},
+    {"decoder_prefill_64_sinks", 5, BIT(4), 0},
 };
 
 // Its own kernels, with the attention for 64-wide heads, and the attention for
@@ -76,7 +79,14 @@ static void project(const qd_decoder_graph *f, qd_graph *g, uint32_t x, qd_decod
                    w.exl3_bits2 ? QD_EXL3_PACKED + w.exl3_bits2 : w.half_weight ? QD_EXL3_F16 : 0,
                    w.exl3_book};
     qd_exl3_project(g, m, x, y, K, N, rows, f->exl3_input, f->exl3_product);
-  } else if (K % 512u) // the kernels for a few rows take whole runs of 512 inputs
+  } else if (f->c.sliding_window && rows <= QD_DECODER_VERIFY_ROWS) {
+    // The Q8 row kernels take 8 inputs per lane, including a partial final
+    // SIMD group at K=2880. Keep the one-row arithmetic through verification.
+    if (qd_affine_rows(w.format, K, N, rows, &op))
+      g->failed = 1;
+    else
+      emit_affine(g, &op, x, &w, y);
+  } else if (K % 512u)
     g->failed |= qd_matrix_tile(g, x, qd_decoder_shared_matrix(w), y, K, N, rows, N, 0) != 0;
   else if (qd_affine_project(w.format, K, N, rows, &op))
     g->failed = 1;
@@ -151,11 +161,37 @@ static void append(const qd_decoder_graph *f, qd_graph *g, const qd_decoder_laye
        up(rows * KV, 256u), 1, 1, 256);
 }
 
-static void attention(const qd_decoder_graph *f, qd_graph *g, const qd_decoder_layer *l,
+// The last cache-only layer skips the queries. Both kinds of layer keep a
+// full cache, so rejected drafts and parked prefixes use the ordinary layout.
+static void biased_heads(const qd_decoder_graph *f, qd_graph *g, const qd_decoder_layer *l,
+                         uint32_t q, uint32_t k, uint32_t v, uint32_t qr, uint32_t start,
+                         uint32_t rows, bool cache_only) {
+  uint32_t heads = cache_only ? 0 : f->c.heads, kv = f->c.kv_heads;
+  EMIT(g, "decoder_biased_heads",
+       B(q, k, v, l->q_bias, l->k_bias, l->v_bias, f->frequencies, qr, l->k_cache, l->v_cache),
+       B(start, heads, kv, qd_f32_bits(f->c.rope.attention_factor)), heads + kv, rows, 1, 32);
+}
+
+static void attention(const qd_decoder_graph *f, qd_graph *g, uint32_t layer,
                       uint32_t q, uint32_t out, uint32_t partial, uint32_t start, uint32_t rows,
                       uint32_t parts) {
+  const qd_decoder_layer *l = &f->layer[layer];
   uint32_t heads = f->c.heads, kv = f->c.kv_heads, group = heads / kv;
   bool narrow = f->c.head_dim == 64u;
+  if (f->c.sliding_window) {
+    uint32_t window = layer % 2 ? 0 : f->c.sliding_window;
+    if (rows >= CHUNK_ROWS) {
+      EMIT(g, "decoder_prefill_64_sinks", B(q, l->k_cache, l->v_cache, l->sinks, out),
+           B(start, rows, heads, kv, window), heads / 4, up(rows, 16u), 1, 128);
+    } else {
+      if (window)
+        parts = 1; // always at most 128 visible keys
+      EMIT(g, "decoder_spans_64_sinks", B(q, l->k_cache, l->v_cache, l->sinks, partial),
+           B(start, parts, heads, kv, window), heads / 8, parts, rows, 64);
+      EMIT(g, "decoder_merge_64", B(partial, out), B(parts, heads), heads, rows, 1, 64);
+    }
+    return;
+  }
   if (rows >= CHUNK_ROWS) {
     uint32_t pack = heads % 4u ? 1u : 4u;
     if (narrow) {
@@ -195,7 +231,8 @@ static qd_latent_shape latent_shape(const qd_decoder_graph *f) {
 static qd_expert_shape expert_shape(const qd_decoder_config *c) {
   return (qd_expert_shape){.hidden = c->hidden, .inter = c->expert_inter, .experts = c->experts,
                            .top_k = c->top_k, .scale = c->expert_scale,
-                           .softmax = c->softmax, .exl3 = c->exl3};
+                           .softmax = c->softmax, .exl3 = c->exl3,
+                           .mxfp4 = c->mxfp4};
 }
 
 // Channels of a layer's MLP, 0 for experts alone, and the most of any layer's.
@@ -253,20 +290,32 @@ static void build_step(qd_decoder_graph *f, qd_graph *g, uint32_t start, uint32_
       qd_step_project(g, &s, qd_decoder_shared_matrix(l->q), q, Q);
       qd_step_project(g, &s, qd_decoder_shared_matrix(l->k), k, KV);
       qd_step_project(g, &s, qd_decoder_shared_matrix(l->v), v, KV);
-      rotate(f, g, q, l->q_norm, qr, c->heads, start, rows);
-      if (fused) {
+      if (c->sliding_window)
+        biased_heads(f, g, l, q, k, v, qr, start, rows, false);
+      else
+        rotate(f, g, q, l->q_norm, qr, c->heads, start, rows);
+      if (fused && !c->sliding_window) {
         float scale = c->rope.type == QD_ROPE_YARN ? c->rope.attention_factor : 1.0f;
         EMIT(g, "decoder_kv_heads",
              B(k, l->k_norm ? l->k_norm : f->dummy, f->frequencies, v, l->k_cache, l->v_cache),
              B(c->head_dim, c->kv_heads, qd_f32_bits(c->eps), l->k_norm != 0, start,
                qd_f32_bits(scale)), c->kv_heads, rows, 1, c->head_dim);
-      } else {
+      } else if (!c->sliding_window) {
         rotate(f, g, k, l->k_norm, kr, c->kv_heads, start, rows);
         append(f, g, l, kr, v, start, rows);
       }
-      attention(f, g, l, qr, q, partial, start, rows, parts);
+      attention(f, g, i, qr, q, partial, start, rows, parts);
     }
-    qd_step_residual(g, &s, q, qd_decoder_shared_matrix(l->o), Q, 1, l->mlp_norm);
+    if (c->sliding_window) {
+      // Bias rounds before the residual. The old scaled input can hold both.
+      project(f, g, q, l->o, s.scaled, Q, H, rows);
+      qd_op_bias_add(g, s.scaled, l->o_bias, s.x, f->dummy, H, H, 0, H, rows);
+      uint32_t old = s.x;
+      s.x = s.scaled, s.scaled = old;
+      qd_step_norm(g, &s, l->mlp_norm);
+    } else {
+      qd_step_residual(g, &s, q, qd_decoder_shared_matrix(l->o), Q, 1, l->mlp_norm);
+    }
     if (qd_decoder_has_experts(c, i))
       qd_expert_step(g, &experts, &l->experts, &ew, &s);
     if (F) {
@@ -366,6 +415,7 @@ int qd_decoder_graph_build(qd_decoder_graph *f, uint32_t start, uint32_t rows,
   qd_op_rmsnorm(&g, x, f->layer[0].attention_norm, n, H, c->eps, 0, rows, 1, H, 0, H, 0);
   for (uint32_t i = 0; i < c->layers && !g.failed; ++i) {
     const qd_decoder_layer *l = &f->layer[i];
+    bool cache_only = output == QD_DECODER_STATE && i + 1u == c->layers;
     uint32_t next = i + 1u < c->layers ? f->layer[i + 1u].attention_norm : f->norm;
     uint32_t F = mlp_width(c, i);
     if (c->latent) {
@@ -373,20 +423,30 @@ int qd_decoder_graph_build(qd_decoder_graph *f, uint32_t start, uint32_t rows,
     } else {
       project(f, &g, n, l->k, k, H, KV, rows);
       project(f, &g, n, l->v, v, H, KV, rows);
-      rotate(f, &g, k, l->k_norm, kr, c->kv_heads, start, rows);
-      append(f, &g, l, kr, v, start, rows);
+      if (c->sliding_window) {
+        if (!cache_only)
+          project(f, &g, n, l->q, q, H, Q, rows);
+        biased_heads(f, &g, l, q, k, v, qr, start, rows, cache_only);
+      } else {
+        rotate(f, &g, k, l->k_norm, kr, c->kv_heads, start, rows);
+        append(f, &g, l, kr, v, start, rows);
+      }
     }
     // Without logits nothing reads the last layer's output.
-    if (output == QD_DECODER_STATE && i + 1u == c->layers)
+    if (cache_only)
       break;
     if (c->latent) {
       qd_latent_attend(&g, &latent, &l->latent, &lw, n, start, rows);
     } else {
-      project(f, &g, n, l->q, q, H, Q, rows);
-      rotate(f, &g, q, l->q_norm, qr, c->heads, start, rows);
-      attention(f, &g, l, qr, q, partial, start, rows, parts);
+      if (!c->sliding_window) {
+        project(f, &g, n, l->q, q, H, Q, rows);
+        rotate(f, &g, q, l->q_norm, qr, c->heads, start, rows);
+      }
+      attention(f, &g, i, qr, q, partial, start, rows, parts);
     }
     project(f, &g, q, l->o, r, Q, H, rows);
+    if (c->sliding_window)
+      qd_op_bias_add(&g, r, l->o_bias, 0, f->dummy, H, H, 0, H, rows);
     EMIT(&g, "decoder_residual_norm", B(x, r, l->mlp_norm, n), B(H, qd_f32_bits(c->eps)), 1, rows,
          1, 256);
     if (qd_decoder_has_experts(c, i))
@@ -421,6 +481,10 @@ int qd_decoder_graph_prime(qd_decoder_graph *f, uint32_t chunk, uint32_t verify_
                            uint32_t max_ops) {
   uint32_t rows = chunk < f->capacity ? chunk : f->capacity, count;
   int st = qd_decoder_graph_build(f, 0, rows, QD_DECODER_LAST, ops, max_ops, &count);
+  // A nonfinal single row uses chunk scratch, including padded expert tiles.
+  // With larger chunks the two-row LAST graph below already covers it.
+  if (!st && f->c.steps && rows == 1u && f->capacity > 1u)
+    st = qd_decoder_graph_build(f, f->capacity - 1u, 1, QD_DECODER_STATE, ops, max_ops, &count);
   // Shorter chunks have scratch of their own under latent attention.
   if (f->c.latent && rows >= QD_LATENT_EXPAND_ROWS && !st)
     st = qd_decoder_graph_build(f, 0, QD_LATENT_EXPAND_ROWS - 1u, QD_DECODER_LAST, ops, max_ops,

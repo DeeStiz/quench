@@ -2,6 +2,42 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## GPT-OSS 20B
+
+On December 26, 2026 the [shared decoder](runtime.md#gpt-oss) ran
+`mlx-community/gpt-oss-20b-MXFP4-Q8` at
+`773a7da77e569019bb0fd17a554b263738d669a3` on the 48 GiB M5 Max,
+macOS 27.3. Four rounds alternated fresh Quench and mlx-lm processes
+(MLX 0.32.5, mlx-lm 0.32.3.dev8+g0d4d3d04f). Both got the same code
+rename prompt IDs and ran greedy without drafts. Medians exclude loading
+and the first run. Quench used BF16 prefill and KV, chunks up to 2,048
+and no autotuning. Decode counts the remaining IDs after the first.
+
+| Prompt + reply | First ID ms, Quench / mlx-lm | Decode IDs/s | Total ms | Common prefix |
+| --- | ---: | ---: | ---: | ---: |
+| 512 + 64 | 85 / 118 | 151.53 / 128.99 | 501 / 608 | 8/64 |
+| 2,048 + 128 | 328 / 374 | 146.63 / 125.80 | 1,194 / 1,383 | 89/128 |
+
+[Trials](../benchmarks/gpt-oss-2026-12-26.csv) include prompt and output
+digests, memory, pressure and thermal samples. No swap-outs. Quench
+allocated 11.51 and 11.71 GiB on Metal. Outputs repeated within each
+engine but diverged between engines, so decode covers different routes.
+
+With the same continuations, Quench matched the CPU FP32 reference on
+23/24 choices after one ID and 24/24 after 129 IDs, including every
+clear-margin choice. KL was 0.000470 and 0.0000963, compared with
+0.000650 and 0.000262 for mlx-lm against the same reference. A separate
+comparison with mlx-lm at lengths 1, 17, 124, 129, 255 and 529 matched
+48/48 top choices. The 128-key boundary, prefix reuse, pause and resume
+and a loopback Harmony reply with separate analysis passed.
+
+At 2,048 + 128 the four rounds matched all output IDs on Qwen3 0.6B
+and Llama 3.2 1B 4-bit across main (`98551b9`), this change and mlx-lm.
+In that order the decode medians were 488.33 / 485.82 / 460.34 and
+481.17 / 478.35 / 420.75 IDs/s. Total times moved from 313 to 316 ms
+and 355 to 356 ms. GLM-4.7-Flash, Llama 3.2 1B EXL3 and both Qwen MoE
+MLX controls also matched main on 24 IDs over a prompt chunk boundary.
+
 ## Qwen experts from GGUF
 
 On December 26, 2026 the M5 Max (48 GiB, macOS 27.3) ran two Unsloth files

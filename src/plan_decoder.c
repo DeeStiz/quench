@@ -55,6 +55,10 @@ static void pack_placeholders(qd_decoder_graph *g) {
     qd_expert_layer *e = &g->layer[i].experts;
     a->q_down = a->q_up = a->kv_down = a->embed = a->unembed = w;
     e->gate = e->up = e->down = w;
+    if (g->c.mxfp4) {
+      e->router = (qd_matrix){.bits = 8, .group = 64};
+      e->gate.group = e->up.group = e->down.group = 32;
+    }
   }
 }
 

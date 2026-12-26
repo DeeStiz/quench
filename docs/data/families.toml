@@ -62,3 +62,8 @@ readme = "Llama 3.1 and 3.2 text models (tested on 3.2 1B) in BF16, MLX 4, 5, 6 
 guide = "docs/runtime.md#shared-decoder"
 build = "mk/decoder.mk"
 readme = "GLM-4.7-Flash, 30B with experts, in MLX 4, 5, 6 or 8-bit; {input}; {drafting}; {kv}"
+
+[gpt_oss]
+guide = "docs/runtime.md#gpt-oss"
+build = "mk/decoder.mk"
+readme = "GPT-OSS 20B with MXFP4 experts and 8-bit affine projections, Harmony chat with low, medium or high reasoning effort, no tools. {input}, {drafting}, {kv}"

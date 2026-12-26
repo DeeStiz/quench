@@ -44,6 +44,7 @@ typedef struct {
   qd_decoder_matrix q, k, v, o;
   qd_decoder_matrix gate, up, down; // the MLP, or the one beside the experts
   uint32_t q_norm, k_norm;          // 0 without qk_norm
+  uint32_t q_bias, k_bias, v_bias, o_bias, sinks; // BF16, with sliding/full attention
   uint32_t k_cache, v_cache;        // BF16 [capacity, kv_heads, head_dim]
   qd_latent_layer latent;           // latent attention: instead of q, k, v and theirs
   qd_expert_layer experts;          // of qd_decoder_has_experts() layers

@@ -41,6 +41,7 @@ static const struct {
     {QD_ARCH_QWEN3, 0, 1, {0}},
     {QD_ARCH_LLAMA, 0, 1, {0}},
     {QD_ARCH_GLM, 0, 1, {0}},
+    {QD_ARCH_GPT_OSS, 0, 0, {LOW | MEDIUM | HIGH, QC_EFFORT_MEDIUM, NULL}},
 };
 enum { ROWS = sizeof k_rows / sizeof *k_rows };
 
