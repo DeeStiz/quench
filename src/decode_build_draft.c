@@ -12,7 +12,7 @@ static uint32_t head_inputs(qd_model *m, uint32_t rows, uint32_t embedded,
     OP(m, "mtp_input_norm", B(sources[j], m->head_norm[j], normalized),
        P(width), rows, 1, 1, 256);
     const affine *a = &m->head_fc[j];
-    if (rows > 8) {
+    if (m->exl3 || rows > 8) {
       // A large prime: staged tiles over the 2,048-wide rows.
       fused[j] = qd_db_linear_large(m, normalized, a, fc_rows, IN_MLP);
       continue;
@@ -59,9 +59,7 @@ static uint32_t emit_head(qd_model *m, uint32_t offset, uint32_t rows,
   qd_db_scope(m);
   uint32_t embedded = rows > 8 ? qd_db_alloc(m, (uint64_t)tile_rows(rows) * HIDDEN * 2)
                                : m->head_embedded;
-  FLAT(m, "vocab_embed_q8", B(ids, m->embed[0], m->embed[1], m->embed[2],
-                              embedded),
-       rows * HIDDEN, P(rows, 1));
+  qd_db_embed(m, ids, embedded, rows, 1);
   uint32_t fused = head_inputs(m, rows, embedded, hidden);
   const layer *l = &m->draft;
   hyper_out h = qd_db_hyper_rows(m, &l->attn_hyper, fused, NULL, 0, 0, 0, rows);
@@ -89,7 +87,7 @@ static uint32_t emit_head(qd_model *m, uint32_t offset, uint32_t rows,
   qd_db_moe_block(m, &l->moe, mlp.mixed, out, 1);
   const uint32_t mix_write[2] = {out, mlp.injection};
   hyper_out mixer = qd_db_hyper_block(m, &m->head_mixer, mlp.residual, mix_write, 0, 0, 0);
-  if (m->fast_decode)
+  if (m->fast_decode || m->exl3)
     qd_db_fast_head(m, mixer.mixed, m->scores, vocab_limit, 0, 1);
   else
     OP(m, "vocab_project_q6",
@@ -368,9 +366,7 @@ static void emit_dflash_draft(qd_model *m, uint32_t prefix_len, int shortlist) {
   uint32_t attn_out = qd_db_alloc(m, 16 * HIDDEN * 2);
   uint32_t mlp_mid = qd_db_alloc(m, 16 * 6144 * 2);
 
-  FLAT(m, "vocab_embed_q8",
-       B(m->dflash_ids, m->embed[0], m->embed[1], m->embed[2], res_a),
-       8 * HIDDEN, P(8, 1));
+  qd_db_embed(m, m->dflash_ids, res_a, 8, 1);
 
   uint32_t cur_res = res_a;
   uint32_t cur_x = 0;
@@ -426,9 +422,11 @@ static void emit_dflash_draft(qd_model *m, uint32_t prefix_len, int shortlist) {
 
   uint32_t scores7 = m->batch_scores[7 - 3];
   uint32_t head = VOCAB, scored = VOCAB;
-  if (shortlist && m->fast_decode)
+  if (shortlist && m->fast_decode && !m->exl3)
     head = QD_DFLASH_SHORT, scored = QD_DFLASH_SHORT + QD_DFLASH_TAIL;
-  if (m->fast_decode)
+  if (m->exl3)
+    qd_db_fast_head(m, h_a, scores7, VOCAB, 0, 7);
+  else if (m->fast_decode)
     OP(m, "vocab_project_q6_nax_batch_r7",
        B(h_a, m->head[0], m->head[1], m->head[2], scores7),
        P(scored, head, VOCAB - scored), (scored + 31) / 32, 1, 1, 256);

@@ -1083,7 +1083,8 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
     d->last_wait_s = 0;
     if (d->dflash) {
       // The copy history also holds the prompt.
-      d->dflash_shortlist = qd_model_has_fast_decode(d->model) &&
+      // The compact two-range projection is specific to the Q6 head.
+      d->dflash_shortlist = qd_model_has_fast_decode(d->model) && !qd_model_has_exl3(d->model) &&
           (c->gram ? qd_dflash_use_shortlist(c->ids, c->count)
                    : qd_dflash_use_shortlist(tokens, n));
       if (dflash_begin(d, &dfb, pending, df_draft, overlap, &head_pending))

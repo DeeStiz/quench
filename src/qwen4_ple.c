@@ -4,6 +4,7 @@
 #include "gguf.h"
 #include "gguf_model.h"
 #include "ple_layout.h"
+#include "qwen4_config.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -204,7 +205,7 @@ int qd_ple_tables_read(const char *directory, qd_ple_tables *t, char *error,
     by_shard[i] = -1;
   const char *prefix = NULL;
   const qd_tensor *whole = NULL;
-  int per_head = 0;
+  int per_head = 0, exl3 = 0;
   for (size_t i = 0; i < sizeof ple_prefixes / sizeof *ple_prefixes && !prefix; ++i) {
     char key[192];
     snprintf(key, sizeof key, "%sngram_embedding.shards.0.weight", ple_prefixes[i]);
@@ -216,6 +217,9 @@ int qd_ple_tables_read(const char *directory, qd_ple_tables *t, char *error,
     snprintf(key, sizeof key, "%sngram_embedding.weight", ple_prefixes[i]);
     if (!prefix && (whole = tensor(c, key)))
       prefix = ple_prefixes[i];
+    snprintf(key, sizeof key, "%sngram_embedding.shard_0.trellis", ple_prefixes[i]);
+    if (!prefix && tensor(c, key))
+      prefix = ple_prefixes[i], exl3 = 1;
   }
   if (!prefix) {
     status = fail(error, size, "no Qwen4 PLE tables in %s", directory);
@@ -223,9 +227,15 @@ int qd_ple_tables_read(const char *directory, qd_ple_tables *t, char *error,
   }
   uint64_t derived[3][16];
   int have[3];
-  have[0] = constants(t, c, by_shard, prefix, "layer_multipliers", t->multipliers, 3, error, size);
-  have[1] = constants(t, c, by_shard, prefix, "ngram_heads_vocab_sizes", t->sizes, 16, error, size);
-  have[2] = constants(t, c, by_shard, prefix, "ngram_heads_offsets", t->offsets, 16, error, size);
+  have[0] = constants(t, c, by_shard, prefix, exl3 ? "ngram_embedding.layer_multipliers"
+                                                   : "layer_multipliers",
+                      t->multipliers, 3, error, size);
+  have[1] = constants(t, c, by_shard, prefix, exl3 ? "ngram_embedding.head_vocab_sizes"
+                                                   : "ngram_heads_vocab_sizes",
+                      t->sizes, 16, error, size);
+  have[2] = constants(t, c, by_shard, prefix, exl3 ? "ngram_embedding.head_offsets"
+                                                   : "ngram_heads_offsets",
+                      t->offsets, 16, error, size);
   if (have[0] < 0 || have[1] < 0 || have[2] < 0) {
     status = -1;
     goto done;
@@ -262,6 +272,43 @@ int qd_ple_tables_read(const char *directory, qd_ple_tables *t, char *error,
     status = whole_rows(t, c, by_shard, whole, error, size);
     if (!status && t->rows[0] < end)
       status = fail(error, size, "PLE tables do not cover the head ranges");
+    goto done;
+  }
+  // EXL3 stores each ring in one contiguous piece. The reader uses the
+  // same per-token history and head offsets as the other PLE formats.
+  if (exl3) {
+    char key[192];
+    snprintf(key, sizeof key, "%sngram_embedding.head_bias", prefix);
+    const qd_tensor *bias = tensor(c, key);
+    if (!bias || bias->rank != 2 || bias->rows != 16 || bias->columns != 128 ||
+        bias->dtype != QD_TYPE_F16) {
+      status = fail(error, size, "invalid EXL3 PLE bias %s", key);
+      goto done;
+    }
+    uint64_t stop = 0;
+    for (uint32_t s = 0; s < parts; ++s) {
+      snprintf(key, sizeof key, "%sngram_embedding.shard_%u.trellis", prefix, s);
+      const qd_tensor *x = tensor(c, key);
+      if (!x || !x->rows || x->rank != 2 || x->dtype != QD_TYPE_I16 ||
+          !q4_exl3_ple_bits(x->bytes / x->rows) ||
+          (s && x->bytes / x->rows != t->row) || ckd_add(&stop, stop, x->rows)) {
+        status = fail(error, size, "invalid EXL3 PLE table %s", key);
+        goto done;
+      }
+      int fd = shard_fd(t, c, x->shard, by_shard);
+      if (fd < 0) {
+        status = fail(error, size, "%s: %s", key, strerror(errno));
+        goto done;
+      }
+      t->row = (uint32_t)(x->bytes / x->rows);
+      t->fds[3 * s] = fd;
+      t->starts[3 * s] = x->offset;
+      t->strides[3 * s] = t->row;
+      t->strides[3 * s + 1] = t->strides[3 * s + 2] = 0;
+      t->rows[s] = x->rows;
+    }
+    if (stop < end)
+      status = fail(error, size, "EXL3 PLE tables do not cover the head ranges");
     goto done;
   }
   // Each logical row: 64 code bytes (128 4-bit values), then 8 scale and 8

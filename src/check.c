@@ -14,6 +14,7 @@
 #include "mistral5_config.h"
 
 #include "checkpoint.h"
+#include "exl3.h"
 #include "hardware.h"
 #include "int8_prefill.h"
 #include "model_dirs.h"
@@ -611,10 +612,12 @@ int quench_check_main(int argc, char **argv) {
   } else {
     const qd_model_family *f = qd_family(p.arch);
     uint32_t caps_bits = qd_capabilities(p.arch);
-    if (p.arch == QD_ARCH_QWEN35) {
+    if (p.arch == QD_ARCH_QWEN35 || p.arch == QD_ARCH_QWEN4) {
       int consolidated;
       json_t *cfg = qd_load_model_config(dir, &consolidated, NULL, 0);
-      if (qd_is_dust(cfg, dir))
+      if (qd_exl3_config(cfg))
+        caps_bits &= ~QD_CAP_IMAGE;
+      if (p.arch == QD_ARCH_QWEN35 && qd_is_dust(cfg, dir))
         caps_bits &= ~QD_CAP_TOOLS;
       json_decref(cfg);
     }

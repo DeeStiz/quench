@@ -1,6 +1,7 @@
 // Resolve a connector once per catalog entry, without loading its weights.
 // A text-only export may retain a full vision_config.
 #include "vision_input.h"
+#include "exl3.h"
 #include "gguf_model.h"
 #include "nemochonk_vision.h"
 #include "nemochonk_embedding.h"
@@ -49,12 +50,13 @@ static int qwen_config(json_t *config, qv_connector *c) {
 }
 
 static int qwen4(json_t *j, qv_connector *c) {
-  return qwen_config(j, c) && c->width == 1152 && c->depth == 27 &&
+  return !qd_exl3_config(j) && qwen_config(j, c) && c->width == 1152 && c->depth == 27 &&
          c->head == 72 && c->out == 2048 && c->ff == 4304;
 }
 
 static int qwen35(json_t *j, qv_connector *c) {
-  if (!qwen_config(j, c))
+  // EXL3 exports can retain vision_config and a separately packed tower.
+  if (qd_exl3_config(j) || !qwen_config(j, c))
     return 0;
   if (c->width == 1152 && c->depth == 27 && c->head == 72 &&
       (c->out == 4096 || c->out == 5120) && c->ff == 4304)

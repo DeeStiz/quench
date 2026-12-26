@@ -3,6 +3,7 @@
 // (build/quench) can link and run the exact builders without Metal.
 #include "decode_build_internal.h"
 #include "stage_device.h"
+#include "exl3.h"
 
 static int default_buffer(void *ctx, size_t bytes) {
   (void)ctx;
@@ -148,11 +149,37 @@ static int bind_mlx(qd_model *m, const qd_bound_tensor *t, const char *name) {
 int qd_model_bind_weights(qd_model *m, const qd_weights *w) {
   int mlx = 0;
   for (uint32_t i = 0, n = qd_weights_count(w); i < n; ++i) {
+    const char *name = qd_weights_tensor(w, i)->name;
+    if (!strcmp(name, "language_model.lm_head.trellis"))
+      m->exl3 = 1;
+  }
+  for (uint32_t i = 0, n = qd_weights_count(w); i < n; ++i) {
     const qd_bound_tensor *t = qd_weights_tensor(w, i);
     uint32_t handle = t->handle, columns = t->columns, remainder = t->remainder;
     uint64_t bytes = t->bytes;
     char renamed[256];
     const char *name = t->name;
+    if (!qd_q4_valid_offsets(name, t->stored))
+      return qd_db_fail(m, "unexpected expert offsets %s", name);
+    if (m->exl3) {
+      const char *field = strrchr(name, '.');
+      if (field && (!strcmp(field, ".mul1") || !strcmp(field, ".mcg"))) {
+        const uint8_t *data = host_bytes(m, handle);
+        uint32_t marker;
+        if (!data || t->dtype != QD_TYPE_I32 || t->rank > 1 || bytes != sizeof marker)
+          return qd_db_fail(m, "invalid EXL3 codebook marker %s", name);
+        memcpy(&marker, data, sizeof marker);
+        if (marker != (!strcmp(field, ".mul1") ? 0x83dcd12du : 0xcbac1fedu))
+          return qd_db_fail(m, "unsupported EXL3 codebook multiplier %s", name);
+      }
+      if (qd_q4_exl3_bf16(name, t->dtype)) {
+        if (qd_exl3_bf16(t, &handle, m->error, sizeof m->error) ||
+            qd_bind_weight(m, name, handle, bytes, 0))
+          return -1;
+        qd_db_set_meta(m, name, QD_TYPE_BF16, t->rank, t->rows, columns);
+        continue;
+      }
+    }
     if (qd_mlx_name(name)) {
       if (snprintf(renamed, sizeof renamed, "language_model.%s", name) >= (int)sizeof renamed)
         return qd_db_fail(m, "mlx-lm tensor name too long");

@@ -61,16 +61,16 @@ TOKENIZER := $(addprefix $(OBJ)/,$(addsuffix .o,$(basename $(TOKENIZER_SOURCES))
 CHAT_SOURCES := src/chat.c src/chat_qwen4.c src/chat_inkling2.c src/chat_nemotron_h.c src/chat_qwen35.c src/chat_gemma4.c src/chat_mistral5.c src/chat_muse_glimmer.c src/chat_lfm3.c src/chat_decoder.c src/chat_late_system.c src/chat_thinking.c \
   src/chat_template.c src/jinja_parse.c src/jinja_value.c src/jinja_render.c src/jinja_builtins.c
 CHAT := $(addprefix $(OBJ)/,$(addsuffix .o,$(basename $(CHAT_SOURCES)))) $(TOKENIZER)
-CHECKPOINT := $(OBJ)/src/checkpoint.o $(GGUF)
+CHECKPOINT := $(OBJ)/src/checkpoint.o $(OBJ)/src/exl3_format.o $(OBJ)/src/exl3_banks.o $(GGUF)
 # The op helpers of src/layer_ops.h, which other families use too.
-QWEN35_OPS := $(addprefix $(OBJ)/src/,layer_ops.o affine_format.o decode_graph.o)
+QWEN35_OPS := $(addprefix $(OBJ)/src/,layer_ops.o exl3_graph.o affine_format.o decode_graph.o)
 # build/quench check: the memory planner (pure C) and a hardware probe that
 # uses Metal on macOS and the OS elsewhere (docs/memory-planning.md).
 PLAN_SOURCES := src/park_store.c src/check.c src/model_plan.c src/plan_qwen4.c src/plan_inkling2.c \
   src/plan_nemotron_h.c src/plan_qwen35.c src/plan_gemma4.c src/hardware_common.c \
   src/provider_policy.c src/model_family.c src/model_dirs.c $(GGUF_SOURCES) \
   src/nemotron_h_config.c src/qwen35_config.c src/inkling2_config.c src/gemma4_config.c src/gemma4_step.c src/gemma4_table.c \
-  src/dflash_check.c src/qwen4_config.c src/dspark_check.c src/bind_layout.c src/weight_read.c \
+  src/dflash_check.c src/qwen4_ple.c src/qwen4_config.c src/dspark_check.c src/bind_layout.c src/weight_read.c \
   src/scratch_pool.c src/decode_graph.c src/decode_build.c src/decode_build_layers.c src/decode_build_draft.c src/nemotron_h_graph.c src/layer_ops.c \
   src/qwen35_forward.c src/step_ops.c src/inkling2_graph.c src/qwen3_tts_config.c \
   src/mistral5_config.c src/plan_mistral5.c src/nemochonk_mtp_plan.c src/nemochonk_vision_file.c src/nemochonk_graph.c src/nemochonk_residual.c \
@@ -79,7 +79,7 @@ PLAN_SOURCES := src/park_store.c src/check.c src/model_plan.c src/plan_qwen4.c s
   src/affine_format.c \
   src/muse_glimmer_config.c src/muse_glimmer_graph.c src/muse_glimmer_draft.c src/plan_muse_glimmer.c \
   src/lfm3_config.c src/lfm3_graph.c src/block_draft.c src/plan_block_draft.c src/plan_lfm3.c src/int8_prefill.c \
-  src/decoder_config.c src/decoder_graph.c src/latent_attention.c src/expert_layer.c src/plan_decoder.c
+  src/exl3_graph.c src/decoder_config.c src/decoder_graph.c src/latent_attention.c src/expert_layer.c src/plan_decoder.c
 PLAN := $(addprefix $(OBJ)/,$(addsuffix .o,$(basename $(PLAN_SOURCES))))
 ifeq ($(shell uname -s),Darwin)
 PLAN += $(OBJ)/src/hardware_apple.o
@@ -211,7 +211,7 @@ scratch-pool-test: build/scratch_pool_test
 # The adapters' graph builders, which quench check runs for scratch, against
 # the bytes their engines reported.
 GRAPH_SCRATCH := $(addprefix $(OBJ)/src/,scratch_pool.o decode_graph.o \
-  nemotron_h_graph.o nemotron_h_config.o qwen35_forward.o expert_layer.o layer_ops.o step_ops.o qwen35_config.o \
+  nemotron_h_graph.o nemotron_h_config.o qwen35_forward.o expert_layer.o exl3_graph.o layer_ops.o step_ops.o qwen35_config.o \
   block_draft.o muse_glimmer_graph.o int8_prefill.o hardware_common.o affine_format.o inkling2_graph.o inkling2_config.o) $(CHECKPOINT)
 build/graph_scratch_test: $(OBJ)/tests/graph_scratch_test.o $(GRAPH_SCRATCH)
 	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -lm -o $@

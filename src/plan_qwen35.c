@@ -1,6 +1,7 @@
 // Qwen3.5 memory plan (src/qwen35.c): its own binder for safetensors maps
 // 8-byte aligned tensors in spans of at most 1 GiB that need not be contiguous.
 #include "model_plan_internal.h"
+#include "exl3.h"
 #include "plan_block_draft.h"
 #include "verify_width.h"
 #include "qwen35.h"
@@ -97,12 +98,31 @@ static int draft_weights(const qd_plan_source *s, const qd_plan_settings *o, qd_
              : 0;
 }
 
-// The engine leaves a GGUF model to the shared binder.
-static int gguf_weights(const qd_plan_source *s, qd_memory_plan *p, char *error, size_t size) {
+// GGUF and EXL3 both use the shared binder. Count additional EXL3 sign,
+// norm and per-head decay buffers exactly as the engine allocates them.
+static int shared_weights(const qd_plan_source *s, int exl3, qd_memory_plan *p,
+                          char *error, size_t size) {
   qd_bind_bytes b;
-  if (qd_plan_bind_checkpoint(s->checkpoint, QD_BACKBONE, 0, &b)) {
+  if (exl3 ? qd_plan_bind_selected(s->checkpoint, QD_BACKBONE, q35_exl3_keep, &b)
+           : qd_plan_bind_checkpoint(s->checkpoint, QD_BACKBONE, 0, &b)) {
     snprintf(error, size, "out of memory");
     return -1;
+  }
+  for (uint32_t i = 0; exl3 && i < qd_checkpoint_count(s->checkpoint); ++i) {
+    const qd_tensor *t = qd_checkpoint_tensor(s->checkpoint, i);
+    if (t->component != QD_BACKBONE || !q35_exl3_keep(t->name))
+      continue;
+    uint64_t bytes = qd_exl3_sign_bytes(t);
+    if (q35_exl3_convert(t->name, t->rank, t->dtype))
+      bytes = t->dtype == QD_TYPE_F32 ? t->bytes / 2 : t->bytes;
+    if (t->dtype == QD_TYPE_BF16 && t->rank == 1 && strstr(t->name, ".A_log"))
+      bytes = t->rows * sizeof(float);
+    if (bytes) {
+      b.total += qd_pg(bytes);
+      b.copies += qd_pg(bytes);
+      b.largest = qd_max64(b.largest, qd_pg(bytes));
+      ++b.buffers;
+    }
   }
   p->weights += b.total;
   p->weight_copies += b.copies;
@@ -120,8 +140,9 @@ static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   p->weights += loop.bytes;
   p->largest_buffer = qd_max64(p->largest_buffer, loop.largest);
   const char *file = qd_checkpoint_shard(s->checkpoint, 0);
-  if (file && strlen(file) > 5 && !strcmp(file + strlen(file) - 5, ".gguf"))
-    return gguf_weights(s, p, error, size) || draft_weights(s, o, p, error, size) ? -1 : 0;
+  int exl3 = qd_exl3_config(s->config);
+  if (exl3 || (file && strlen(file) > 5 && !strcmp(file + strlen(file) - 5, ".gguf")))
+    return shared_weights(s, exl3, p, error, size) || draft_weights(s, o, p, error, size) ? -1 : 0;
   uint32_t total = qd_checkpoint_count(s->checkpoint), n = 0;
   item *t = malloc((total ? total : 1) * sizeof *t);
   if (!t) {
@@ -334,6 +355,8 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
       (draft_target(s, o, &target, error, size) ||
        qd_plan_draft_state(o->dflash_dir, &target, o->capacity, o->chunk, &draft, p, error, size)))
     return -1;
+  if (o->dflash_dir)
+    draft.exl3 = qd_exl3_config(s->config);
   return scratch(s, o, o->dflash_dir ? &draft : NULL, p, error, size);
 }
 

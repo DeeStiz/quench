@@ -1084,6 +1084,9 @@ int qd_decoder_prewarm(qd_decoder *d, uint32_t depth, uint32_t vocab_limit,
     const qd_signature *s = qd_signature_at(i);
     if (!s)
       break;
+    if ((!strncmp(s->name, "exl3_", 5) || !strncmp(s->name, "decoder_f16_", 12)) &&
+        !qd_model_has_exl3(m))
+      continue;
     if (strncmp(s->name, "tq_", 3) || qd_model_has_trellis(m))
       kernels[kinds++] = s->name;
   }

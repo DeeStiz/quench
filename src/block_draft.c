@@ -1,5 +1,6 @@
 // Block DFlash2 drafts: checks and graph. See block_draft.h.
 #include "block_draft.h"
+#include "exl3.h"
 
 #include <jansson.h>
 #include <stdarg.h>
@@ -439,7 +440,10 @@ int block_draft_graph(const block_draft *d, qd_scratch_pool *s, uint32_t start, 
   uint32_t partial = take(g, s, (uint64_t)M * d->heads * parts * (D + 2u) * 4u);
   if (g->failed)
     return -1;
-  qd_matrix_embed(g, d->ids, d->embed, x, H, M);
+  if (d->exl3)
+    qd_exl3_embed(g, d->embed, d->ids, x, H, M);
+  else
+    qd_matrix_embed(g, d->ids, d->embed, x, H, M);
   norm(g, d, x, d->layer[0].in_norm, n, M);
   for (uint32_t i = 0; i < LAYERS; ++i) {
     const block_draft_layer *l = &d->layer[i];
@@ -469,7 +473,15 @@ int block_draft_graph(const block_draft *d, qd_scratch_pool *s, uint32_t start, 
   }
   // Row 0 is the anchor; the masks after it are the proposals.
   qd_op_copy(g, n, c, slots * H, H, 0);
-  qd_matrix_project(g, c, d->head, scores, H, V, slots, 0, V, 0);
+  if (d->exl3) {
+    uint32_t input = take(g, s, (uint64_t)slots * H * sizeof(float));
+    uint32_t product = take(g, s, (uint64_t)slots * ((V + 127u) / 128u * 128u) * sizeof(float));
+    if (g->failed)
+      return -1;
+    qd_exl3_project(g, d->head, c, scores, H, V, slots, input, product);
+  } else {
+    qd_matrix_project(g, c, d->head, scores, H, V, slots, 0, V, 0);
+  }
   linear(g, c, d->hidden_projection, d->proj, H, RANK, slots);
   EMIT(g, "vocab_topk_pass1_16", B(scores, d->dummy, vals, ids, bad), B(V, TOPK_BLOCKS, 0, 0),
        TOPK_BLOCKS, slots, 1, 256);
