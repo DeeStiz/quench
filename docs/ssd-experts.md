@@ -36,6 +36,7 @@ Reading does not wear out an SSD. Quench writes nothing.
 
 ## How it works
 
+- **Packed GGUF experts.** The [NemoChonk Nano](nemochonk.md) IQ2_S file uses different formats across layers. Quench reserves a slot large enough for the largest up and down matrices and reads each matrix at its packed size. The slot padding counts toward `--expert-memory`. For this file 8 GiB holds 3,177 of 14,336 experts.
 - **Choosing what stays** ([`src/expert_store.c`](../src/expert_store.c)). Several layers share one pool of memory, and the expert that has gone unused the longest makes room. A long prompt would push out everything that replies use, so what a prompt brings in is replaced first.
 - **Working while it reads.** NemoChonk picks a layer's experts before that layer's attention. The GPU runs the attention while the CPU reads what is missing. During a long prompt, Quench also starts on the experts that the next layer needed for the previous chunk, but only as many as the SSD can read before the real choice is known.
 - **Reading.** Eight threads read whole pages of the model file past macOS's file cache (`F_NOCACHE`), straight from the SSD. Otherwise macOS would keep a second copy of the experts and take the memory away again. Metal's own file reading (`MTLIOCommandQueue`) is as fast, but [fills that cache](experiments.md#ways-to-read-the-ssd).

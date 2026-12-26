@@ -196,11 +196,13 @@ int nk_forward_build(nk_forward *f, uint32_t pos0, uint32_t rows, uint32_t mode,
       }
     }
   }
+  f->hidden = w.out;
+  if ((logits || f->mtp) && !g.failed)
+    ncr_emit_readout(&g, &d->res, w.streams, f->readout, f->norm_f, w.pre, w.out, rows);
   if (logits == NK_VERIFY && !g.failed) {
     // Every row through the head and argmax of a one-row step; each kernel
     // computes a row independently of the others.
     uint32_t dim = d->res.dim, V = f->vocab;
-    ncr_emit_readout(&g, &d->res, w.streams, f->readout, f->norm_f, w.pre, w.out, rows);
     qd_matrix_linear(&g, w.out, f->head, f->logits, dim, V, rows);
     qd_emit(&g, "vocab_argmax_rows_p1", (const uint32_t[]){f->logits, f->row_vals, f->row_ids},
             3, (const uint32_t[]){V, 64}, 2, 64, rows, 1, 256);
@@ -209,7 +211,6 @@ int nk_forward_build(nk_forward *f, uint32_t pos0, uint32_t rows, uint32_t mode,
             (const uint32_t[]){64}, 1, 1, rows, 1, 64);
   } else if (logits && !g.failed) {
     uint32_t dim = d->res.dim;
-    ncr_emit_readout(&g, &d->res, w.streams, f->readout, f->norm_f, w.pre, w.out, rows);
     qd_op_copy(&g, w.out, w.last, dim, (rows - 1) * dim, 0);
     qd_matrix_linear(&g, w.last, f->head, f->logits, dim, f->vocab, 1);
     qd_op_argmax(&g, f->logits, 0, f->pairs, f->token, f->dummy, f->vocab, 0, 0, 0);

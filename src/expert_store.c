@@ -43,6 +43,7 @@ struct qd_expert_store {
   qd_expert_host host;
   int *fd;          // [layers][parts]
   uint64_t *offset; // [layers][experts][parts]
+  uint64_t *layer_bytes; // optional [layers][parts] read lengths
   uint8_t *size;    // [layers][experts]
   int32_t *where;   // [layers][experts] slot in the layer's pool, or NONE
   pool *pools;
@@ -106,11 +107,20 @@ static uint64_t least(const qd_expert_files *f, uint32_t pools) {
   return n;
 }
 uint64_t qd_expert_store_least(const qd_expert_files *f) { return least(f, 1); }
-uint64_t qd_expert_store_all(const qd_expert_files *f) {
+static uint64_t all_slots(const qd_expert_files *f) {
   uint64_t n = 0;
   for (size_t i = 0; i < (size_t)f->layers * f->experts; ++i)
     n += expert_bytes(f, f->size[i]);
   return n;
+}
+
+uint64_t qd_expert_store_all(const qd_expert_files *f) {
+  if (!f->layer_bytes)
+    return all_slots(f);
+  uint64_t bytes = 0;
+  for (size_t i = 0; i < (size_t)f->layers * f->parts; ++i)
+    bytes += f->layer_bytes[i];
+  return bytes * f->experts;
 }
 
 // Slots of each size: the most one layer has, and an equal share of the rest.
@@ -282,9 +292,11 @@ static int fetch(qd_expert_store *s, uint32_t layer, uint32_t expert, int prompt
   uint32_t shown = s->count;
   for (uint32_t part = 0; part < s->f.parts && !failed; ++part) {
     at[part] = qd_expert_store_at(s, layer, expert, part);
-    failed = add_pieces(s, s->fd[layer * s->f.parts + part], s->offset[cell * s->f.parts + part],
-                        s->f.bytes[size][part], p->data[part] + at[part]);
-    s->use->read_bytes += s->f.bytes[size][part];
+    size_t i = (size_t)layer * s->f.parts + part;
+    uint64_t bytes = s->layer_bytes ? s->layer_bytes[i] : s->f.bytes[size][part];
+    failed = add_pieces(s, s->fd[i], s->offset[cell * s->f.parts + part], bytes,
+                        p->data[part] + at[part]);
+    s->use->read_bytes += bytes;
   }
   s->left += s->count - shown;
   if (failed)
@@ -445,6 +457,12 @@ qd_expert_store *qd_expert_store_open(const qd_expert_files *f, uint64_t budget,
       snprintf(error, size, "unsupported expert layout");
       return NULL;
     }
+  size_t files = (size_t)f->layers * f->parts;
+  for (size_t i = 0; f->layer_bytes && i < files; ++i)
+    if (f->sizes != 1 || !f->layer_bytes[i] || f->layer_bytes[i] > f->bytes[0][i % f->parts]) {
+      snprintf(error, size, "invalid expert read length");
+      return NULL;
+    }
   qd_expert_store *s = calloc(1, sizeof *s);
   if (!s) {
     snprintf(error, size, "out of memory");
@@ -456,11 +474,20 @@ qd_expert_store *qd_expert_store_open(const qd_expert_files *f, uint64_t budget,
   pthread_mutex_init(&s->lock, NULL);
   pthread_cond_init(&s->work, NULL);
   pthread_cond_init(&s->done, NULL);
-  uint64_t all = qd_expert_store_all(f);
+  uint64_t all = all_slots(f);
   budget = budget < all ? budget : all;
   s->pool_count = (uint32_t)((budget + QD_STORE_BUFFER - 1) / QD_STORE_BUFFER);
   s->pool_count = s->pool_count > f->layers ? f->layers : s->pool_count ? s->pool_count : 1;
-  size_t files = (size_t)f->layers * f->parts;
+  if (f->layer_bytes) {
+    s->layer_bytes = malloc(files * sizeof *s->layer_bytes);
+    if (!s->layer_bytes) {
+      snprintf(error, size, "out of memory");
+      qd_expert_store_close(s);
+      return NULL;
+    }
+    memcpy(s->layer_bytes, f->layer_bytes, files * sizeof *s->layer_bytes);
+    s->f.layer_bytes = s->layer_bytes;
+  }
   s->fd = malloc(files * sizeof *s->fd);
   for (size_t i = 0; s->fd && i < files; ++i)
     s->fd[i] = -1; // before anything can fail: close closes the others
@@ -543,6 +570,7 @@ void qd_expert_store_close(qd_expert_store *s) {
   free(s->pools);
   free(s->fd);
   free(s->offset);
+  free(s->layer_bytes);
   free(s->size);
   free(s->where);
   free(s->reading);

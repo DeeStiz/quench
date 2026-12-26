@@ -36,6 +36,7 @@ static const help_line k_help[] = {
     {"--alt-dflash NAME=DIR", "Draft model for an --alt-model"},
     {"--bulk-copy", "Copy long passages faster (Qwen4 with a draft)"},
     {"--no-dspark", "Ignore Inkling's draft sidecar"},
+    {"--nemo-mtp [NAME=]N", "Draft 1-3 tokens with a NemoChonk GGUF head (off)"},
     {"--chunk N", "Prompt tokens per step, up to 2,048"},
     {"--prefill [NAME=]auto|bf16|int8", "Prompt precision; int8 is faster on an M5 (bf16)"},
     {"--optimize MODE", "auto, latency, throughput or memory"},

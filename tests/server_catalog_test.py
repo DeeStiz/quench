@@ -68,6 +68,9 @@ def run(base):
     shard.symlink_to(base / "external/model.safetensors")
     checkpoint(root / "bad-adapter")
     (root / "bad-adapter/loopres_adapter").symlink_to(base / "external")
+    checkpoint(root / "bad-companion")
+    (root / "bad-companion/companions").mkdir()
+    (root / "bad-companion/companions/linked.gguf").symlink_to(base / "external/model.safetensors")
     checkpoint(root / "private")
     checkpoint(root / "vendor" / "private")
     flags = ["--models-dir", str(root), "--cache-tokenizers"]
@@ -224,6 +227,26 @@ THINKING = [
 ]
 
 
+def nemo_heads(base):
+    """Only the named GGUF uses its MTP head. A sibling without a head keeps copies."""
+    from nemochonk_gguf_test import SETTINGS, manifest, write_sparse
+    from nemochonk_mtp_test import write_companion
+
+    primary = base / "primary"
+    checkpoint(primary)
+    for name in ("nano", "nano-fast"):
+        (base / name).mkdir()
+        write_sparse(base / name / "nano.gguf", SETTINGS, manifest())
+    write_companion(base / "nano-fast")
+    with Server(mp.RUNNER, primary, "--nemo-mtp", "nano-fast=2",
+                "--alt-model", f"nano={base / 'nano'}", "--alt-model", f"nano-fast={base / 'nano-fast'}",
+                "--alt-model", f"nano-fast-copy={base / 'nano-fast'}") as server:
+        caps = {m["id"]: set(m["quench"]["capabilities"]) for m in server.get("/v1/models")[1]["data"]}
+        assert "mtp" not in caps["nano"] and "prefix_reuse" in caps["nano"], caps
+        assert "mtp" in caps["nano-fast"] and not {"prefix_reuse", "parking"} & caps["nano-fast"], caps
+        assert {"mtp", "prefix_reuse", "parking"} <= caps["nano-fast-copy"], caps
+
+
 def thinking(base):
     """The options of models that aren't open, and what a chat does with an effort."""
     primary = base / "primary"
@@ -273,4 +296,6 @@ if __name__ == "__main__":
         run(Path(tmp).resolve())
     with tempfile.TemporaryDirectory() as tmp:
         thinking(Path(tmp))
+    with tempfile.TemporaryDirectory() as tmp:
+        nemo_heads(Path(tmp))
     print("Directory discovery, OpenCode catalog, queue and model switches passed")

@@ -50,13 +50,19 @@ int main(void) {
   o = resolve(QD_ARCH_GEMMA4, 64, 0, (qd_engine_options){.no_dspark = 1, .copy_gram = 8}, &st);
   assert(st);
   // Nemotron-H, Qwen3.5 and NemoChonk: plain unless asked, copies on request.
+  o = resolve(QD_ARCH_MISTRAL5, 64, 1, (qd_engine_options){.depth = 3}, &st);
+  assert(!st && o.batch_verify && o.depth == 3 && !o.copy_gram && !o.vocab_limit);
+  o = resolve(QD_ARCH_MISTRAL5, 64, 1, (qd_engine_options){.depth = 4}, &st);
+  assert(st);
+  o = resolve(QD_ARCH_MISTRAL5, 64, 1, (qd_engine_options){.depth = 1, .copy_gram = 8}, &st);
+  assert(st);
   const qd_arch hybrid[] = {QD_ARCH_NEMOTRON_H, QD_ARCH_QWEN35, QD_ARCH_MISTRAL5};
   for (size_t i = 0; i < sizeof hybrid / sizeof *hybrid; ++i) {
     o = resolve(hybrid[i], 64, 0, (qd_engine_options){0}, &st);
     assert(!st && !o.depth && !o.batch_verify && !o.copy_gram);
     o = resolve(hybrid[i], 64, 0, (qd_engine_options){.copy_gram = 8}, &st);
     assert(!st && o.batch_verify && o.copy_gram == 8 && !o.depth);
-    assert(qd_generate_copy_only(hybrid[i]));
+    assert(qd_generate_standalone_copy(hybrid[i]));
   }
   // 8-bit prompt inputs: only families with the kernels. "auto" leaves the
   // others as they are.
@@ -73,8 +79,8 @@ int main(void) {
          !strcmp(error, "Gemma 4 does not support loop depth"));
   assert(!qd_generate_resolve(QD_ARCH_QWEN35, 8, 0, 1, &p, error, sizeof error));
   // Verifier naming: copy-only families report the engine's draft mode.
-  assert(qd_generate_copy_only(QD_ARCH_INKLING2) && qd_generate_copy_only(QD_ARCH_GEMMA4));
-  assert(!qd_generate_copy_only(QD_ARCH_QWEN4));
+  assert(qd_generate_standalone_copy(QD_ARCH_INKLING2) && qd_generate_standalone_copy(QD_ARCH_GEMMA4));
+  assert(!qd_generate_standalone_copy(QD_ARCH_QWEN4));
   puts("generate options: ok");
   return 0;
 }

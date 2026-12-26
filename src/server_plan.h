@@ -25,6 +25,7 @@ typedef struct {
   int kv_nvfp4;           // the resolved KV format
   int prefill;            // qd_prefill (--prefill)
   uint64_t expert_bytes;  // --expert-memory, as in qd_plan_options
+  uint32_t nemo_mtp;      // --nemo-mtp on a validated GGUF registration
   int no_dspark;
   int nonauto;
   const char *metallib;

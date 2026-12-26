@@ -34,7 +34,7 @@ Options mirror the server's: `--capacity`, `--chunk`, `--kv-cache bf16|nvfp4`, `
 - Qwen4 with NVFP4 KV defaults to the server's rule (`qd_plan_default_capacity`, which the server calls too): 131,072 positions where `tune_context` allows (this Mac), else 65,536. It needs GPU family 10 or newer, where that default was measured, so `--memory-gib` without `--gpu-family 10` plans 65,536, as does family 9 or older. `check` has no `--no-autotune` or `--optimize memory`, which keep 65,536 in the server.
 - A default capacity above the model's position limit is lowered to the limit. An explicit one past it is an error that names the model's own maximum and what fits. `--capacity max` plans the longest context that fits with room to spare. JSON output has `engine_max_capacity` and `model_max_context`.
 - NVFP4 on a family without it is refused, as the server refuses it.
-- `--expert-memory auto|all|GIB` plans a NemoChonk with [some experts on the SSD](ssd-experts.md). `auto`, the default, does so only for a model that does not fit otherwise. [Nano GGUF](nemochonk.md#gguf-files) keeps all experts in memory.
+- `--expert-memory auto|all|GIB` plans a NemoChonk with [some experts on the SSD](ssd-experts.md). `auto`, the default, does so only for a model that does not fit otherwise. On [Nano GGUF](nemochonk.md#gguf-companions), this budget applies to the target experts. With `--mtp 1` through `--mtp 3`, the plan includes the full resident draft head. Temporary image buffers are extra.
 - `--prefill auto|bf16|int8` plans the scratch of [8-bit prompt projections](int8-prefill.md) when that GPU would run them.
 
 `--memory-gib G` plans for a Mac with that much unified memory. These limits are assumptions, not measurements:

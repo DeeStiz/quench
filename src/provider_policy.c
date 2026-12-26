@@ -137,7 +137,7 @@ static const qd_provider_policy k_policies[] = {
     {
         // The converted checkpoint's text engine (src/nemochonk.c) keeps
         // one live prefix and its prompt snapshot, and parks the others in
-        // host memory (src/nemochonk_park.c). Copied drafts only; no MTP.
+        // host memory (src/nemochonk_park.c). GGUF MTP is opt-in.
         // Sampling is provisional until the model card says
         // more (docs/nemochonk.md#chat-server).
         .arch = QD_ARCH_MISTRAL5,

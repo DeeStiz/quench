@@ -5,6 +5,8 @@
 #include "cli.h"
 #include "docs_url.h"
 #include "gguf_model.h"
+#include "nemochonk_mtp.h"
+#include "nemochonk_vision_file.h"
 #ifdef __APPLE__
 #include "program_path.h"
 #include <unistd.h>
@@ -628,7 +630,17 @@ int quench_check_main(int argc, char **argv) {
         caps_bits &= ~(uint32_t)(QD_CAP_IMAGE | QD_CAP_AUDIO | QD_CAP_VIDEO);
       json_decref(cfg);
     }
-    if (qd_gguf_known(dir)) // no table has a family's encoders
+    if (m5) {
+      int gguf = qd_nemochonk_gguf(dir);
+      uint64_t weights, state, kv;
+      char why[256];
+      if (!gguf || !nk_vision_available(dir))
+        caps_bits &= ~(uint32_t)QD_CAP_IMAGE;
+      if (!gguf || nk_mtp_plan(dir, &weights, &state, &kv, why, sizeof why))
+        caps_bits &= ~(uint32_t)QD_CAP_MTP;
+      if (p.mtp_depth)
+        caps_bits &= ~(uint32_t)(QD_CAP_REUSE | QD_CAP_PARK);
+    } else if (qd_gguf_known(dir))
       caps_bits &= ~(uint32_t)(QD_CAP_IMAGE | QD_CAP_AUDIO | QD_CAP_VIDEO);
     char caps[256];
     capability_list(caps_bits, caps, sizeof caps);
@@ -638,8 +650,7 @@ int quench_check_main(int argc, char **argv) {
              "  (" QD_DOCS "nemochonk.md#converted-checkpoint).\n"
              "  This plan of the original is an uncalibrated estimate.\n");
     else if (m5)
-      printf("  Planned as the engine binds this checkpoint: text only, the MTP head not\n"
-             "  counted (" QD_DOCS "nemochonk.md#engine).\n");
+      printf("  The plan includes the selected drafts and excludes temporary image buffers.\n");
     describe_hardware(&hw);
     print_plan(&p);
     if (o.prompt)

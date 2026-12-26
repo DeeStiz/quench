@@ -1,5 +1,7 @@
 // Keep image parsing local. Never resolve URLs or open user-supplied paths.
 #include "vision_input.h"
+#include "nemochonk_embedding.h"
+#include "nemochonk_vision_file.h"
 #include "image_size.h"
 #include <CommonCrypto/CommonDigest.h>
 #import <Foundation/Foundation.h>
@@ -9,7 +11,7 @@
 enum { MAX_IMAGE_BYTES = 16 << 20 };
 
 int qv_decode_image(json_t *value, qv_image *im, uint8_t **pixels, unsigned budget,
-                    int dust) {
+                    int layout) {
   if (json_is_object(value))
     value = json_object_get(value, "url");
   const char *url = json_string_value(value);
@@ -52,13 +54,13 @@ int qv_decode_image(json_t *value, qv_image *im, uint8_t **pixels, unsigned budg
   CFRelease(source);
   if (!image)
     return -1;
-  int rc = qv_raster(image, im, pixels, budget, dust);
+  int rc = qv_raster(image, im, pixels, budget, layout);
   CGImageRelease(image);
   return rc;
 }
 
 int qv_raster(CGImageRef image, qv_image *im, uint8_t **pixels,
-              unsigned budget, int dust) {
+              unsigned budget, int layout) {
   size_t w = CGImageGetWidth(image), h = CGImageGetHeight(image);
   if (!w || !h || w > 64 * h || h > 64 * w)
     return -1;
@@ -76,7 +78,22 @@ int qv_raster(CGImageRef image, qv_image *im, uint8_t **pixels,
     }
     w = im->width * 48;
     h = im->height * 48;
-  } else if (dust) {
+  } else if (layout == QV_PIXTRAL) {
+    // Round each edge up to a merged patch. Downscale large images to
+    // Quench's per-image patch budget and the projector's longest edge.
+    double scale = fmin(1., (double)NKV_MAX_SIDE / MAX(w, h));
+    scale = fmin(scale, NKV_PIXELS * sqrt((double)QV_GROUPS / (w * h)));
+    im->width = MAX(1, (lrint(w * scale) + NKV_PIXELS - 1) / NKV_PIXELS);
+    im->height = MAX(1, (lrint(h * scale) + NKV_PIXELS - 1) / NKV_PIXELS);
+    while (im->width * im->height > QV_GROUPS) {
+      if (im->width * h > im->height * w)
+        --im->width;
+      else
+        --im->height;
+    }
+    w = im->width * NKV_PIXELS;
+    h = im->height * NKV_PIXELS;
+  } else if (layout == QV_DUST) {
     // Sandflow fit(): nearest 32 pixels, then floor both scaled sides
     // when the rounded area would exceed 512 squared.
     im->width = MAX(1, lrint(w / 32.0));
@@ -166,7 +183,8 @@ static int encode(const qv_connector *c, qv_cache *cache, const char *dir,
   size_t bytes = (size_t)im->height * im->width * c->out * sizeof(uint16_t);
   cached_image *old = NULL;
   if (cache && cache->owner == c) {
-    CC_SHA256(pixels, im->width * im->height * 32 * 32 * 4, digest);
+    uint32_t side = c->ops->arch == QD_ARCH_MISTRAL5 ? NKV_PIXELS : 32;
+    CC_SHA256(pixels, im->width * im->height * side * side * 4, digest);
     for (int i = 0; i < QV_IMAGES; i++) {
       cached_image *e = cache->entries + i;
       if (e->data && e->width == im->width && e->height == im->height &&
@@ -185,9 +203,14 @@ static int encode(const qv_connector *c, qv_cache *cache, const char *dir,
         old = e;
     }
   }
-  if (!*ck)
+  if (!*ck && c->ops->arch != QD_ARCH_MISTRAL5) {
     *ck = qd_checkpoint_open(dir, error, size);
-  if (!*ck || c->ops->encode(c, *ck, im, pixels, c->metal, error, size))
+    if (!*ck)
+      return -1;
+  }
+  qv_connector local = *c;
+  local.directory = dir;
+  if (c->ops->encode(&local, *ck, im, pixels, c->metal, error, size))
     return -1;
   if (old) {
     free(old->data);
@@ -212,6 +235,7 @@ void qv_free(qv_prompt *v) {
 int qv_prepare(const qv_connector *c, qv_cache *cache, const char *dir,
                json_t *messages, qt_ids *ids, uint32_t capacity, qv_prompt *v,
                char *error, size_t size) {
+  int pixtral = c->ops && c->ops->arch == QD_ARCH_MISTRAL5;
   uint8_t *pixels[QV_IMAGES] = {0};
   qd_checkpoint *ck = NULL;
   qt_ids expanded = {0};
@@ -248,7 +272,7 @@ int qv_prepare(const qv_connector *c, qv_cache *cache, const char *dir,
       uint32_t k = v->count++;
       @autoreleasepool {
         if (qv_decode_image(json_object_get(part, type), &v->images[k],
-                            &pixels[k], 0, c->dust)) {
+                            &pixels[k], 0, pixtral ? QV_PIXTRAL : c->dust)) {
           snprintf(error, size,
                    "image %u requires a valid inline PNG or JPEG data URL "
                    "within size limits",
@@ -273,18 +297,22 @@ int qv_prepare(const qv_connector *c, qv_cache *cache, const char *dir,
   }
   uint32_t k = 0;
   for (i = 0; i < ids->count; ++i) {
-    uint32_t repeat = 1;
+    uint32_t repeat = 1, stride = 0;
     if (ids->ids[i] == c->pad) {
-      if (k == v->count || !i || i + 1 == ids->count ||
-          ids->ids[i - 1] != c->start || ids->ids[i + 1] != c->end)
+      if (k == v->count || (!pixtral && (!i || i + 1 == ids->count ||
+          ids->ids[i - 1] != c->start || ids->ids[i + 1] != c->end)))
         goto mismatch;
       qv_image *im = &v->images[k++];
       im->start = (uint32_t)expanded.count;
-      repeat = im->width * im->height;
+      stride = pixtral ? im->width + 1 : 0;
+      repeat = (im->width + pixtral) * im->height;
     }
     for (uint32_t r = 0; r < repeat; ++r) {
+      uint32_t id = ids->ids[i];
+      if (stride && (r + 1) % stride == 0)
+        id = r + 1 == repeat ? NK_END : NK_BREAK;
       if (capacity < 2 || expanded.count >= capacity - 1 ||
-          qt_ids_push(&expanded, ids->ids[i])) {
+          qt_ids_push(&expanded, id)) {
         snprintf(error, size,
                  "image prompt exceeds available context or memory");
         goto done;

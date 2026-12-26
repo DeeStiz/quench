@@ -294,6 +294,39 @@ class ServerPlanFlag(unittest.TestCase):
         self.assertIn("at 8192 positions, chunk 512, KV bf16, drafts copy: fits", r.stderr)
         self.assertIn("memory plan for side: ", r.stderr)
 
+    def test_nemo_mtp(self):
+        from nemochonk_gguf_test import SETTINGS, manifest, write_sparse
+        from nemochonk_mtp_test import write_companion
+
+        nano = self.root / "nano"
+        nano.mkdir()
+        write_sparse(nano / "nano.gguf", SETTINGS, manifest())
+        mac = ("--plan", "--plan-memory-gib", 64, "--plan-gpu-family", 10, "--capacity", 2048)
+        for depth in (0, 4, "x", 2):  # 2 is a valid depth but the head is missing
+            _, r = self.server(nano, *mac, "--nemo-mtp", depth)
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertIn("--nemo-mtp", r.stderr)
+        write_companion(nano)
+        _, r = self.server(nano, *mac, "--nemo-mtp", 2, "--dflash", self.q35)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("DFlash2", r.stderr)
+        both = (self.q35, "--model-name", "main", "--alt-model", f"nano={nano}", *mac)
+        plain, r = self.server(*both)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(plain["models"][1]["drafts"], "copy")
+        for depth in (1, 2, 3):
+            out, r = self.server(*both, "--nemo-mtp", f"nano={depth}", "--nemo-mtp", 1,
+                                 "--expert-memory", "nano=8")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            main, side = out["models"]
+            self.assertEqual(main, plain["models"][0])
+            self.assertEqual((side["drafts"], side["mtp_depth"]), ("mtp", depth))
+            self.assertGreater(side["draft_weights"], 0)
+            self.assertEqual(side["experts"], 8 * GIB)
+        _, r = self.server(*both, "--nemo-mtp", "main=2")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("NemoChonk GGUF", r.stderr)
+
     def test_qwen35_nvfp4_is_named_only(self):
         # A server-wide --kv-cache nvfp4 (as on the LaunchAgent) leaves a
         # Qwen3.5 alternate on BF16; naming it, or making it the primary,

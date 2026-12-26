@@ -40,6 +40,7 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 | `--image-lane-lib`, `--voice-lane-lib`, `--media-bin` | beside the executable | Override paths to `quench_image_lane.dylib`, `quench_voice_lane.dylib`, and `quench-media` |
 | `--plan-memory-gib GIB`, `--plan-gpu-family N` | this Mac | With `--plan`, plan for a Mac with this much memory or this [Apple GPU family](hardware.md) |
 | `--no-dspark` | off | Skip the Inkling sidecar and keep copy drafts enabled |
+| `--nemo-mtp [NAME=]N` | off | Use a registered [NemoChonk GGUF](nemochonk.md) model’s MTP head in `companions/` to draft 1, 2 or 3 tokens per step. The target verifies each draft. This setting disables prefix reuse and parking for that model. Omit the option to keep copied drafts. A name selects a single registration. |
 | `--strict-model` | off | Reject unregistered chat model names before switching or rendering |
 | `--cache-tokenizers` | off | Retain a tokenizer per successfully loaded model until shutdown |
 | `--api-key KEY`, `--api-key-file PATH` | none | Require `Authorization: Bearer KEY` or `x-api-key: KEY` |

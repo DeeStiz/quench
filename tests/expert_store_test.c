@@ -108,8 +108,58 @@ static void close_store(qd_expert_store *s, host *h) {
     free(h->data[i]);
 }
 
+// GGUF layers can pack a different number of bytes into each part. The two
+// matrices still share the same slot number, even after replacing a full pool.
+static void layer_lengths(void) {
+  qd_expert_files mixed = files;
+  uint8_t one[LAYERS * EXPERTS] = {0};
+  uint64_t lengths[LAYERS * PARTS], total = 0;
+  mixed.size = one;
+  mixed.sizes = 1;
+  mixed.bytes[0][0] = 40000;
+  mixed.layer_bytes = lengths;
+  for (uint32_t l = 0; l < LAYERS; ++l) {
+    lengths[l * PARTS] = 40000 - l * 123;
+    lengths[l * PARTS + 1] = 2000 + l * 200;
+    total += (lengths[l * PARTS] + lengths[l * PARTS + 1]) * EXPERTS;
+  }
+  uint64_t least = qd_expert_store_least(&mixed);
+  CHECK(least == 43000 * EXPERTS && qd_expert_store_all(&mixed) == total);
+  char error[256];
+  host h = {0};
+  qd_expert_host callbacks = {&h, make_buffer, placed};
+  ++lengths[0];
+  CHECK(!qd_expert_store_open(&mixed, least, &callbacks, error, sizeof error) &&
+        strstr(error, "invalid expert read length"));
+  --lengths[0];
+  qd_expert_store *s = qd_expert_store_open(&mixed, least, &callbacks, error, sizeof error);
+  CHECK(s);
+  uint32_t ids[EXPERTS];
+  for (uint32_t e = 0; e < EXPERTS; ++e)
+    ids[e] = EXPERTS - 1 - e;
+  for (uint32_t l = 0; l < LAYERS; ++l) {
+    CHECK(!qd_expert_store_load(s, l, ids, EXPERTS, 1) && !qd_expert_store_wait(s));
+    for (uint32_t e = 0; e < EXPERTS; ++e) {
+      uint64_t slot = qd_expert_store_at(s, l, e, 0) / mixed.bytes[0][0];
+      CHECK(slot < EXPERTS && h.in[l][e]);
+      for (uint32_t p = 0; p < PARTS; ++p) {
+        uint64_t at = qd_expert_store_at(s, l, e, p), last = lengths[l * PARTS + p] - 1;
+        CHECK(at == slot * mixed.bytes[0][p]);
+        const uint8_t *data = h.data[qd_expert_store_buffer(s, l, p)];
+        CHECK(data[at] == byte_of(l, e, p, 0));
+        CHECK(data[at + last] == byte_of(l, e, p, last));
+      }
+    }
+  }
+  qd_expert_stats t;
+  qd_expert_store_stats(s, &t);
+  CHECK(t.bytes == least && t.use[1].read_bytes == total);
+  close_store(s, &h);
+}
+
 int main(void) {
   write_files();
+  layer_lengths();
   uint64_t least = qd_expert_store_least(&files), all = qd_expert_store_all(&files);
   uint32_t every[EXPERTS];
   for (uint32_t e = 0; e < EXPERTS; ++e)

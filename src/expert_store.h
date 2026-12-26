@@ -26,6 +26,9 @@ typedef struct {
   const char *const *path; // [layers][parts] files
   const uint64_t *offset;  // [layers][experts][parts] in them
   const uint8_t *size;     // [layers][experts] size class
+  // Optional [layers][parts] bytes to read per expert when a layer uses
+  // less than a full slot. The slot stride remains bytes[0][part] (one class).
+  const uint64_t *layer_bytes;
 } qd_expert_files;
 
 typedef struct {
@@ -52,7 +55,7 @@ typedef struct {
 typedef struct qd_expert_store qd_expert_store;
 
 // The least memory that can hold what one chunk of any length needs, and what
-// all experts take. The planner uses the same numbers.
+// all experts take without slot padding. The planner uses the same numbers.
 uint64_t qd_expert_store_least(const qd_expert_files *f);
 uint64_t qd_expert_store_all(const qd_expert_files *f);
 
