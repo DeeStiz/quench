@@ -1,5 +1,7 @@
 // Mixture-of-experts ops; see expert_layer.h.
 #include "expert_layer.h"
+#include "checkpoint.h"
+#include "ggml_types.h"
 
 #define BIT(n) ((uint16_t)(1u << (n)))
 #define B(...) ((const uint32_t[]){__VA_ARGS__})
@@ -18,6 +20,9 @@ static const qd_signature k_signatures[] = {
     {"expert_down_q5", 7, BIT(6), 0},
     {"expert_down_q6", 7, BIT(6), 0},
     {"expert_down_q8", 7, BIT(6), 0},
+#define X(TYPE, NAME) {"expert_glu_" #NAME, 10, BIT(9), 0}, {"expert_down_" #NAME, 7, BIT(6), 0},
+    QD_GGML_TYPES(X)
+#undef X
     {"expert_plan", 5, BIT(1) | BIT(2) | BIT(3) | BIT(4), 0},
     {"expert_combine", 4, BIT(3), 0},
 };
@@ -102,22 +107,41 @@ static void route(qd_graph *g, const qd_expert_shape *e, const qd_expert_layer *
        B(e->experts, e->top_k, qd_f32_bits(e->scale)), 1, rows, 1, QD_EXPERTS_MAX);
 }
 
-#define PICK(w, NAME, SUFFIX)                                                                      \
-  ((w).bits == 4   ? NAME "4" SUFFIX                                                               \
-   : (w).bits == 5 ? NAME "5" SUFFIX                                                               \
-   : (w).bits == 6 ? NAME "6" SUFFIX                                                               \
-                   : NAME "8" SUFFIX)
+// One row or a verify block uses step_products.h. Chunks use the same
+// gathered projections as Qwen4 in staged.metal.
+typedef struct { const char *glu, *down; } expert_products;
+
+static expert_products products(qd_graph *g, const qd_expert_layer *l, int chunk) {
+#define PAIR(NAME) {{ "expert_glu_" #NAME, "expert_down_" #NAME },                                \
+                    { "affine_staged_" #NAME "_glu_dual32", "affine_staged_" #NAME }}
+#define X(TYPE, NAME) [QD_TYPE_GGML + TYPE] = PAIR(NAME),
+  static const expert_products kernels[][2] = {
+      [4] = PAIR(q4), [5] = PAIR(q5), [6] = PAIR(q6), [8] = PAIR(q8), QD_GGML_TYPES(X)};
+#undef X
+#undef PAIR
+  uint32_t gate = l->gate.bits, down = l->down.bits;
+  size_t count = sizeof kernels / sizeof *kernels;
+  if (gate != l->up.bits || gate >= count || down >= count ||
+      !kernels[gate][chunk].glu || !kernels[down][chunk].down) {
+    g->failed = 1;
+    return (expert_products){0};
+  }
+  return (expert_products){kernels[gate][chunk].glu, kernels[down][chunk].down};
+}
 
 void qd_expert_step(qd_graph *g, const qd_expert_shape *e, const qd_expert_layer *l,
                     const qd_expert_work *w, const qd_step *s) {
   uint32_t H = e->hidden, F = e->inter, K = e->top_k;
+  expert_products ops = products(g, l, 0);
+  if (g->failed)
+    return;
   qd_step_project(g, s, l->router, w->scores, e->experts);
   route(g, e, l, w, s->rows);
-  EMIT(g, PICK(l->gate, "expert_glu_q", ""),
+  EMIT(g, ops.glu,
        B(s->scaled, s->squares, w->ids, l->gate.weight, l->gate.scales, l->gate.biases,
          l->up.weight, l->up.scales, l->up.biases, w->mid),
        B(H, F, K, l->gate.group, qd_f32_bits(s->eps)), up(F, 4), s->rows * K, 1, 128);
-  EMIT(g, PICK(l->down, "expert_down_q", ""),
+  EMIT(g, ops.down,
        B(w->mid, w->ids, w->weights, l->down.weight, l->down.scales, l->down.biases, s->x),
        B(F, H, K, l->down.group), up(H, 8), s->rows, 1, 128);
 }
@@ -146,15 +170,18 @@ void qd_expert_chunk(qd_graph *g, const qd_expert_shape *e, const qd_expert_laye
          up(rows * (H / 4), 256), 1, 1, 256);
     return;
   }
+  expert_products ops = products(g, l, 1);
+  if (g->failed)
+    return;
   uint32_t packed = qd_expert_rows(slots, e->experts), runs = qd_expert_runs(slots, e->experts);
   qd_matrix_project(g, x, l->router, w->scores, H, e->experts, rows, 0, e->experts, 0);
   route(g, e, l, w, rows);
   qd_expert_plan(g, w->ids, w->pos, w->owner, w->runs, w->source, slots, e->experts, e->top_k);
-  EMIT(g, PICK(l->gate, "affine_staged_q", "_glu_dual32"),
+  EMIT(g, ops.glu,
        B(x, l->gate.weight, l->gate.scales, l->gate.biases, w->mid, w->owner, w->runs,
          l->up.weight, l->up.scales, l->up.biases, w->source),
        B(H, F, packed, l->gate.group, 2, 1), F / 32u, runs, 1, 128);
-  EMIT(g, PICK(l->down, "affine_staged_q", ""),
+  EMIT(g, ops.down,
        B(w->mid, l->down.weight, l->down.scales, l->down.biases, w->packed, w->owner, w->runs),
        B(F, H, packed, l->down.group, 2, 1), H / 64u, runs, 1, 128);
   qd_expert_combine(g, w->packed, w->pos, w->weights, w->out, H, e->top_k, rows);

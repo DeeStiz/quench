@@ -498,8 +498,9 @@ static void put_matrix(writer *w, uint32_t layer, const char *name, uint32_t typ
                        uint32_t n) {
   char full[64];
   snprintf(full, sizeof full, "blk.%u.%s.weight", layer, name);
-  const size_t row = type == QG_TYPE_Q8_0 ? k / 32 * 34 : type == QG_TYPE_Q4_0 ? k / 32 * 18 : 2 * k;
-  tensor(w, full, type, k, n, NULL, row * n);
+  uint64_t bytes;
+  assert(!qg_tensor_bytes(type, 2, (uint64_t[]){k, n}, NULL, &bytes));
+  tensor(w, full, type, k, n, NULL, bytes);
 }
 static void put_vector(writer *w, uint32_t layer, const char *name, uint32_t n) {
   char full[64];
@@ -507,47 +508,98 @@ static void put_vector(writer *w, uint32_t layer, const char *name, uint32_t n) 
   tensor(w, full, QG_TYPE_F32, 0, n, NULL, 4 * n);
 }
 
-// Four layers and the model's own draft layer, as llama.cpp's converter names them.
-static void write_gguf(const char *path, uint32_t alpha_type) {
-  writer w = new_writer("qwen35");
+enum gguf_case { DENSE, MOE, BAD_UP, BAD_BANK, BAD_ROUTER, BAD_NORM, BAD_SCALE };
+enum { MOE_HIDDEN = 256 };
+
+static void put_experts(writer *w, uint32_t i, enum gguf_case variant) {
+  put_matrix(w, i, "ffn_gate_inp", QG_TYPE_F32, MOE_HIDDEN, EXPERTS);
+  put_vector(w, i, "ffn_gate_inp_shexp.weight", MOE_HIDDEN);
+  put_matrix(w, i, "ffn_gate_shexp", QG_TYPE_Q5_K, MOE_HIDDEN, I);
+  put_matrix(w, i, "ffn_up_shexp", QG_TYPE_Q5_K, MOE_HIDDEN, I);
+  put_matrix(w, i, "ffn_down_shexp", QG_TYPE_Q6_K, I, MOE_HIDDEN);
+  const char *const projection[] = {"gate", "up", "down"};
+  for (int p = 0; p < 3; ++p) {
+    char name[64];
+    snprintf(name, sizeof name, "blk.%u.ffn_%s_exps.weight", i, projection[p]);
+    uint32_t type = p == 2 ? QG_TYPE_Q8_0 : p == 1 && variant == BAD_UP ? QG_TYPE_IQ3_XXS
+                                                                         : QG_TYPE_IQ2_XXS;
+    uint64_t shape[] = {p == 2 ? ROUTED : MOE_HIDDEN, p == 2 ? MOE_HIDDEN : ROUTED, EXPERTS};
+    if (p == 2 && variant == BAD_BANK)
+      shape[0] *= 2;
+    uint64_t bytes;
+    assert(!qg_tensor_bytes(type, 3, shape, NULL, &bytes));
+    bank_tensor(w, name, type, shape[0], shape[1], shape[2], NULL, bytes);
+  }
+}
+
+// Dense includes the model's own draft layer. MoE pairs a linear and
+// full-attention layer, with packed gate/up and a different down format.
+static void write_gguf(const char *path, uint32_t alpha_type, enum gguf_case variant) {
+  int moe = variant != DENSE;
+  uint32_t h = moe ? MOE_HIDDEN : H, layers = moe ? 2 : LAYERS + 1;
+  const char *arch = moe ? "qwen35moe" : "qwen35";
+  writer w = new_writer(arch);
+  if (moe) {
+    set_int(&w, "qwen35moe.expert_count", EXPERTS);
+    set_int(&w, "qwen35moe.expert_used_count", 8);
+    set_int(&w, "qwen35moe.expert_feed_forward_length", ROUTED);
+    set_int(&w, "qwen35moe.expert_shared_feed_forward_length", I);
+    if (variant == BAD_ROUTER)
+      set_int(&w, "qwen35moe.expert_gating_func", 2);
+    if (variant == BAD_SCALE)
+      set_float(&w, "qwen35moe.expert_weights_scale", 1.5f);
+    if (variant == BAD_NORM) {
+      set(&w, "qwen35moe.expert_weights_norm", QG_META_BOOL);
+      fputc(0, w.settings.f);
+    }
+    set_float(&w, "qwen35moe.rope.freq_base", 1e7f);
+    set_float(&w, "qwen35moe.attention.layer_norm_rms_epsilon", 1e-6f);
+  } else {
+    set_int(&w, "qwen35.nextn_predict_layers", 1);
+    set_int(&w, "qwen35.feed_forward_length", I);
+    set_float(&w, "qwen35.rope.freq_base", 1e7f);
+    set_float(&w, "qwen35.attention.layer_norm_rms_epsilon", 1e-6f);
+  }
   const struct { const char *key; uint32_t value; } sizes[] = {
-      {"block_count", LAYERS + 1}, {"nextn_predict_layers", 1}, {"embedding_length", H},
-      {"feed_forward_length", I}, {"context_length", 4096}, {"attention.head_count", HEADS},
+      {"block_count", layers}, {"embedding_length", h}, {"context_length", 4096},
+      {"attention.head_count", HEADS},
       {"attention.head_count_kv", KV}, {"attention.key_length", D}, {"rope.dimension_count", D / 4},
-      {"full_attention_interval", 4}, {"ssm.conv_kernel", 4}, {"ssm.state_size", DK},
+      {"full_attention_interval", moe ? 2u : 4u}, {"ssm.conv_kernel", 4}, {"ssm.state_size", DK},
       {"ssm.group_count", KH / 2}, {"ssm.time_step_rank", KH}};
   for (size_t i = 0; i < sizeof sizes / sizeof *sizes; i++) {
     char key[64];
-    snprintf(key, sizeof key, "qwen35.%s", sizes[i].key);
+    snprintf(key, sizeof key, "%s.%s", arch, sizes[i].key);
     set_int(&w, key, sizes[i].value);
   }
-  set_float(&w, "qwen35.rope.freq_base", 1e7f);
-  set_float(&w, "qwen35.attention.layer_norm_rms_epsilon", 1e-6f);
   set_int(&w, "tokenizer.ggml.eos_token_id", 2);
-  tensor(&w, "token_embd.weight", QG_TYPE_Q4_0, H, V, NULL, H / 32 * 18 * V);
-  tensor(&w, "output.weight", QG_TYPE_Q8_0, H, V, NULL, H / 32 * 34 * V);
-  tensor(&w, "output_norm.weight", QG_TYPE_F32, 0, H, NULL, 4 * H);
+  tensor(&w, "token_embd.weight", QG_TYPE_Q4_0, h, V, NULL, h / 32 * 18 * V);
+  tensor(&w, "output.weight", QG_TYPE_Q8_0, h, V, NULL, h / 32 * 34 * V);
+  tensor(&w, "output_norm.weight", QG_TYPE_F32, 0, h, NULL, 4 * h);
   const uint32_t values = KH * DK, qkv = KH * DK + values; // half as many key heads
-  for (uint32_t i = 0; i <= LAYERS; i++) {
-    put_vector(&w, i, "attn_norm.weight", H);
-    put_vector(&w, i, "post_attention_norm.weight", H);
-    put_matrix(&w, i, "ffn_gate", matrix_type(i), H, I);
-    put_matrix(&w, i, "ffn_up", matrix_type(i / 2), H, I);
-    put_matrix(&w, i, "ffn_down", QG_TYPE_Q4_0, I, H);
-    if (i >= 3) {
-      put_matrix(&w, i, "attn_q", QG_TYPE_Q4_0, H, 2 * HEADS * D);
-      put_matrix(&w, i, "attn_k", QG_TYPE_Q8_0, H, KV * D);
-      put_matrix(&w, i, "attn_v", QG_TYPE_Q8_0, H, KV * D);
-      put_matrix(&w, i, "attn_output", QG_TYPE_Q4_0, HEADS * D, H);
+  for (uint32_t i = 0; i < layers; i++) {
+    put_vector(&w, i, "attn_norm.weight", h);
+    put_vector(&w, i, "post_attention_norm.weight", h);
+    if (moe)
+      put_experts(&w, i, variant);
+    else {
+      put_matrix(&w, i, "ffn_gate", matrix_type(i), h, I);
+      put_matrix(&w, i, "ffn_up", matrix_type(i / 2), h, I);
+      put_matrix(&w, i, "ffn_down", QG_TYPE_Q4_0, I, h);
+    }
+    if (i >= (moe ? 1u : 3u)) {
+      put_matrix(&w, i, "attn_q", QG_TYPE_Q4_0, h, 2 * HEADS * D);
+      put_matrix(&w, i, "attn_k", QG_TYPE_Q8_0, h, KV * D);
+      put_matrix(&w, i, "attn_v", QG_TYPE_Q8_0, h, KV * D);
+      put_matrix(&w, i, "attn_output", QG_TYPE_Q4_0, HEADS * D, h);
       put_vector(&w, i, "attn_q_norm.weight", D);
       put_vector(&w, i, "attn_k_norm.weight", D);
       continue;
     }
-    put_matrix(&w, i, "attn_qkv", QG_TYPE_Q4_0, H, qkv);
-    put_matrix(&w, i, "attn_gate", QG_TYPE_Q8_0, H, values);
-    put_matrix(&w, i, "ssm_alpha", alpha_type, H, KH);
-    put_matrix(&w, i, "ssm_beta", alpha_type, H, KH);
-    put_matrix(&w, i, "ssm_out", QG_TYPE_Q4_0, values, H);
+    put_matrix(&w, i, "attn_qkv", QG_TYPE_Q4_0, h, qkv);
+    put_matrix(&w, i, "attn_gate", QG_TYPE_Q8_0, h, values);
+    put_matrix(&w, i, "ssm_alpha", alpha_type, h, KH);
+    put_matrix(&w, i, "ssm_beta", alpha_type, h, KH);
+    put_matrix(&w, i, "ssm_out", QG_TYPE_Q4_0, values, h);
     put_vector(&w, i, "ssm_a", KH);
     put_vector(&w, i, "ssm_dt.bias", KH);
     put_vector(&w, i, "ssm_norm.weight", DK);
@@ -555,10 +607,12 @@ static void write_gguf(const char *path, uint32_t alpha_type) {
     snprintf(name, sizeof name, "blk.%u.ssm_conv1d.weight", i);
     tensor(&w, name, QG_TYPE_F32, 4, qkv, NULL, 16 * qkv);
   }
-  put_matrix(&w, LAYERS, "nextn.eh_proj", QG_TYPE_Q8_0, 2 * H, H);
-  put_vector(&w, LAYERS, "nextn.enorm.weight", H);
-  put_vector(&w, LAYERS, "nextn.hnorm.weight", H);
-  put_vector(&w, LAYERS, "nextn.shared_head_norm.weight", H);
+  if (!moe) {
+    put_matrix(&w, LAYERS, "nextn.eh_proj", QG_TYPE_Q8_0, 2 * H, H);
+    put_vector(&w, LAYERS, "nextn.enorm.weight", H);
+    put_vector(&w, LAYERS, "nextn.hnorm.weight", H);
+    put_vector(&w, LAYERS, "nextn.shared_head_norm.weight", H);
+  }
   finish(&w, path);
 }
 
@@ -582,7 +636,7 @@ static void test_gguf(void) {
   for (int packed = 0; packed < 2; packed++) {
     q35_config c;
     q35_manifest m;
-    write_gguf(path, packed ? QG_TYPE_Q8_0 : QG_TYPE_BF16);
+    write_gguf(path, packed ? QG_TYPE_Q8_0 : QG_TYPE_BF16, DENSE);
     if (load(&c, &m)) {
       fprintf(stderr, "%s\n", error);
       abort();
@@ -606,6 +660,36 @@ static void test_gguf(void) {
     assert(m.skipped == 15 && m.bound + m.skipped == m.count); // the draft layer
     q35_manifest_free(&m);
     q35_manifest_free(&m);
+  }
+  q35_config c;
+  q35_manifest m;
+  write_gguf(path, QG_TYPE_Q8_0, MOE);
+  if (load(&c, &m)) {
+    fprintf(stderr, "%s\n", error);
+    abort();
+  }
+  assert(c.gguf && c.tiled_heads && c.quant_group == 64 && c.experts == EXPERTS);
+  assert(c.inter == I && c.moe_inter == ROUTED && c.top_k == 8 && c.hidden == MOE_HIDDEN);
+  assert(c.n_linear == 1 && c.n_attn == 1 && !m.offset_norms && m.bound == m.count);
+  const q35_tensor *t = bound(&m, "model.layers.0.mlp.gate.weight", 0);
+  assert(!strcmp(t->dtype, "BF16") && t->shape[0] == EXPERTS && t->shape[1] == MOE_HIDDEN);
+  t = bound(&m, "model.layers.0.mlp.shared_expert_gate.weight", 0);
+  assert(t->dims == 2 && t->shape[0] == 1 && t->shape[1] == MOE_HIDDEN);
+  bound(&m, "model.layers.1.mlp.shared_expert.down_proj.weight", QD_TYPE_GGML + QG_TYPE_Q6_K);
+  t = bound(&m, "model.layers.0.mlp.switch_mlp.gate_proj.weight", QD_TYPE_GGML + QG_TYPE_IQ2_XXS);
+  assert(t->dims == 3 && t->shape[0] == EXPERTS && t->shape[1] == ROUTED && t->shape[2] == MOE_HIDDEN);
+  assert(&m.tensors[t->scale_index] == t && &m.tensors[t->bias_index] == t);
+  const qd_tensor *bank = qd_checkpoint_tensor(m.checkpoint, t->scale_index);
+  assert(bank->in_place && !bank->stored && bank->bytes == t->bytes && bank->offset == t->offset);
+  t = bound(&m, "model.layers.1.mlp.switch_mlp.down_proj.weight", Q8);
+  assert(t->shape[1] == MOE_HIDDEN && t->shape[2] == ROUTED);
+  q35_manifest_free(&m);
+  const struct { enum gguf_case variant; const char *why; } rejected[] = {
+      {BAD_UP, "gate and up types must match"}, {BAD_BANK, "expected packed GGUF"},
+      {BAD_ROUTER, "softmax router"}, {BAD_NORM, "normalized top-k"}, {BAD_SCALE, "unit-scale"}};
+  for (size_t i = 0; i < sizeof rejected / sizeof *rejected; ++i) {
+    write_gguf(path, QG_TYPE_Q8_0, rejected[i].variant);
+    assert(load(&c, &m) == -1 && strstr(error, rejected[i].why));
   }
   unlink(path);
 }

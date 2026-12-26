@@ -146,6 +146,11 @@ static int get_softmax(reader *r, const json_t *root, qd_decoder_config *c) {
   const json_t *score = json_object_get(root, "scoring_func");
   if (score && (!json_is_string(score) || strcmp(json_string_value(score), "softmax")))
     return fail(r->error, r->size, "config.json: scoring_func must be softmax");
+  if (!is_number(root, "expert_gating_func", 1))
+    return fail(r->error, r->size, "config.json: expert_gating_func must be 1 (softmax)");
+  const json_t *shared = json_object_get(root, "n_shared_experts");
+  if (shared && !json_is_null(shared) && (!json_is_integer(shared) || json_integer_value(shared)))
+    return fail(r->error, r->size, "config.json: n_shared_experts must be 0");
   if (!is_number(root, "routed_scaling_factor", 1))
     return fail(r->error, r->size, "config.json: routed_scaling_factor must be 1");
   c->softmax = true;
@@ -421,6 +426,18 @@ static int check_bank(checker *k, const char *stem, const char *name, uint32_t c
   if (!t)
     return -1;
   qd_affine format = {0};
+  if (!k->latent && t->dtype >= QD_TYPE_GGML) {
+    // The block readers use 32-bit byte offsets, even for Q8_0 with its scales.
+    const uint64_t shape[] = {K, n, count};
+    uint64_t bytes;
+    format = qd_affine_packed(t->dtype);
+    if (!t->in_place || t->stored || !format.bits || t->rank != 3 || t->rows != count ||
+        t->columns != n || qg_tensor_bytes(t->dtype - QD_TYPE_GGML, 3, shape, NULL, &bytes) ||
+        bytes > UINT32_MAX || t->bytes != bytes)
+      return fail(k->error, k->size, "%s: expected packed GGML [%u, %u, %u]", t->name, count, n, K);
+    k->last = format;
+    return 0;
+  }
   if (t->dtype != QD_TYPE_U32 || t->rank != 3 || t->rows != count || t->columns != n)
     return fail(k->error, k->size, "%s: expected [%u, %u, %u] as " QD_AFFINE_SUPPORTED, t->name,
                 count, n, K);
@@ -546,10 +563,10 @@ int qd_decoder_check_tensors(qd_decoder_config *c, const qd_checkpoint *ck, char
     return fail(k->error, k->size,
                 "latent attention needs packed matrices with BF16 scales and biases, and gate and "
                 "up projections of one format");
-  if (c->softmax && !c->exl3 && (!c->steps || k->table != QD_TYPE_BF16))
+  if (c->softmax && !c->exl3 && (!c->steps || (k->table && k->table != QD_TYPE_BF16)))
     return fail(k->error, k->size,
-                "softmax experts need BF16 scales and biases, matching gate and up formats, "
-                "and a BF16 or 4/8-bit router and backbone");
+                "softmax experts need packed GGML or BF16 scales and biases, matching gate and up "
+                "formats, and a BF16 or 4/8-bit router and backbone");
   return 0;
 }
 

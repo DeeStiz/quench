@@ -108,12 +108,12 @@ static int shared_weights(const qd_plan_source *s, int exl3, qd_memory_plan *p,
     snprintf(error, size, "out of memory");
     return -1;
   }
-  for (uint32_t i = 0; exl3 && i < qd_checkpoint_count(s->checkpoint); ++i) {
+  for (uint32_t i = 0; i < qd_checkpoint_count(s->checkpoint); ++i) {
     const qd_tensor *t = qd_checkpoint_tensor(s->checkpoint, i);
-    if (t->component != QD_BACKBONE || !q35_exl3_keep(t->name))
+    if (t->component != QD_BACKBONE || (exl3 && !q35_exl3_keep(t->name)))
       continue;
-    uint64_t bytes = qd_exl3_sign_bytes(t);
-    if (q35_exl3_convert(t->name, t->rank, t->dtype))
+    uint64_t bytes = exl3 ? qd_exl3_sign_bytes(t) : 0;
+    if (exl3 && q35_exl3_convert(t->name, t->rank, t->dtype))
       bytes = t->dtype == QD_TYPE_F32 ? t->bytes / 2 : t->bytes;
     if (t->dtype == QD_TYPE_BF16 && t->rank == 1 && strstr(t->name, ".A_log"))
       bytes = t->rows * sizeof(float);
@@ -217,6 +217,39 @@ static int step(q35_plan *w, uint32_t start, uint32_t rows, int logits) {
   return q35_forward_build(&w->f, start, rows, logits, w->ops, Q35_MAX_OPS, &count);
 }
 
+// Use the same packed types as bind_roles. In particular, different
+// shared gate/up types require two temporary projections during a step.
+static void gguf_mlp(const qd_checkpoint *checkpoint, q35_forward *f) {
+  for (uint32_t i = 0; i < qd_checkpoint_count(checkpoint); ++i) {
+    const qd_tensor *t = qd_checkpoint_tensor(checkpoint, i);
+    unsigned layer;
+    int start = 0;
+    if (sscanf(t->name, "language_model.model.layers.%u.mlp.%n", &layer, &start) != 1 ||
+        !start || layer >= f->c.layers)
+      continue;
+    q35_layer *l = &f->layer[layer];
+    const char *name = t->name + start;
+    qd_matrix m = {.weight = QD_PLAN_HANDLE, .scales = QD_PLAN_HANDLE, .biases = QD_PLAN_HANDLE,
+                   .bits = t->in_place ? t->dtype : t->dtype == QD_TYPE_U32 ? 8u : 0u, .group = 64};
+    if (!strcmp(name, "gate.weight"))
+      l->experts.router = m;
+    else if (!strcmp(name, "switch_mlp.gate_proj.weight"))
+      l->experts.gate = m;
+    else if (!strcmp(name, "switch_mlp.up_proj.weight"))
+      l->experts.up = m;
+    else if (!strcmp(name, "switch_mlp.down_proj.weight"))
+      l->experts.down = m;
+    else if (!strcmp(name, "shared_expert_gate.weight"))
+      l->shared_gate = m;
+    else if (!strcmp(name, "shared_expert.gate_proj.weight"))
+      l->gate = m;
+    else if (!strcmp(name, "shared_expert.up_proj.weight"))
+      l->up = m;
+    else if (!strcmp(name, "shared_expert.down_proj.weight"))
+      l->down = m;
+  }
+}
+
 static int scratch(const qd_plan_source *s, const qd_plan_settings *o, const block_draft *draft,
                    qd_memory_plan *p, char *error, size_t size) {
   q35_plan *w = calloc(1, sizeof *w);
@@ -235,11 +268,15 @@ static int scratch(const qd_plan_source *s, const qd_plan_settings *o, const blo
     }
     // The affine path needs the weight format to select a kernel. EXL3
     // reserves its rotations and products from the config alone.
-    const qd_matrix packed = {.bits = 4, .group = 64};
-    for (uint32_t i = 0; !f->c.exl3 && i < f->c.layers; ++i) {
-      q35_layer *l = &f->layer[i];
-      l->gate = l->up = l->down = l->shared_gate = packed;
-      l->experts.router = l->experts.gate = l->experts.up = l->experts.down = packed;
+    if (!st && f->c.gguf)
+      gguf_mlp(s->checkpoint, f);
+    else if (!st && !f->c.exl3) {
+      const qd_matrix packed = {.bits = 4, .group = 64};
+      for (uint32_t i = 0; i < f->c.layers; ++i) {
+        q35_layer *l = &f->layer[i];
+        l->gate = l->up = l->down = l->shared_gate = packed;
+        l->experts.router = l->experts.gate = l->experts.up = l->experts.down = packed;
+      }
     }
   }
   if (!st) {

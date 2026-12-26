@@ -66,7 +66,14 @@ only the eight selected projections per token at each stage.
 | `mlx-community/Qwen3.5-35B-A3B-4bit` | [Qwen3.5](server-api.md#qwen35-text-chat) | 8 of 256 plus one shared expert with a sigmoid gate |
 
 Use the text path with BF16 KV. The Qwen3.5 MoE adapter rejects DFlash2.
-The dense models' GGUF support does not cover these expert banks.
+The source build also reads `qwen3moe` and `qwen35moe` GGUF files with
+separate gate, up and down banks. Gate and up must use the same packed
+format in each layer. Down can use another. The GPU reads the selected
+experts directly from their GGML blocks for both prompts and single steps.
+Qwen3 converts its other packed matrices to 8-bit affine at load time.
+Qwen3.5 keeps most of them packed, including the shared expert.
+See the [GGUF comparisons](experiments.md#qwen-experts-from-gguf).
+
 `make expert-route-gpu-test` in an exclusive GPU window checks top-k
 selection and weights for both softmax and GLM's bias-corrected sigmoid.
 Use `make qwen-experts-gpu-test MODEL=...` for the MLX checkpoint's

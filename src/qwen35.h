@@ -31,6 +31,7 @@ enum {
 typedef struct {
   uint32_t quant_group; // group of MLX affine matrices
   int exl3; // EXL3 projections, with plain F16 or BF16 matrices
+  int gguf; // packed GGML matrices, with small projections in BF16 or MLX affine
   uint32_t hidden, layers, vocab, inter;
   // Gated GQA attention ('A' layers): q_proj holds query and gate per head.
   uint32_t n_heads, n_kv, head_dim, rot_dims;

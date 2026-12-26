@@ -54,15 +54,16 @@ static inline writer new_writer(const char *architecture) {
 
 static int g_four_dims; // as llama-quantize writes them
 
-// columns 0 makes a vector.
-static inline void tensor(writer *w, const char *name, uint32_t type, uint64_t columns, uint64_t rows,
-                   const void *data, size_t bytes) {
+static inline void bank_tensor(writer *w, const char *name, uint32_t type, uint64_t columns,
+                               uint64_t rows, uint64_t banks, const void *data, size_t bytes) {
   put_text(&w->tensors, name);
-  const uint32_t dims = columns ? 2 : 1;
+  const uint32_t dims = banks ? 3 : columns ? 2 : 1;
   put32(&w->tensors, g_four_dims ? 4 : dims);
   if (columns)
     put64(&w->tensors, columns);
   put64(&w->tensors, rows);
+  if (banks)
+    put64(&w->tensors, banks);
   for (uint32_t i = dims; g_four_dims && i < 4; ++i)
     put64(&w->tensors, 1);
   put32(&w->tensors, type);
@@ -75,6 +76,12 @@ static inline void tensor(writer *w, const char *name, uint32_t type, uint64_t c
   for (size_t i = bytes; i % 32; ++i)
     fputc(0, w->payload.f);
   ++w->tensor_count;
+}
+
+// columns 0 makes a vector.
+static inline void tensor(writer *w, const char *name, uint32_t type, uint64_t columns, uint64_t rows,
+                   const void *data, size_t bytes) {
+  bank_tensor(w, name, type, columns, rows, 0, data, bytes);
 }
 
 static inline void finish(writer *w, const char *path) {
