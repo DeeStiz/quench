@@ -41,12 +41,31 @@ matched prompts, report lengths and grade the completed tasks. A forced
 path can measure divergence, even when it cannot predict how much work
 a live answer will do.
 
+## Qwen4 block selection with hindsight
+
+The [driver](../tools/block_oracle.py) compares the current DFlash2 and copy policy with an offline schedule. Use the same Qwen4 35B-A3B oQ4 target and r12 draft throughout. From the repository root with `MODEL` and `DRAFT` set to the checkpoint directories, build and check the inputs without the GPU.
+
+```sh
+make build/block-probe build/quench-generate build/chat_cli build/stages.metallib
+python3.15 tools/block_oracle.py "$MODEL" "$DRAFT" build/blocks.jsonl --dry-run
+```
+
+Run the same Python command without `--dry-run` once inside the [exclusive benchmark window](../AGENTS.md). Use a new output path. The driver requires the configured benchmark wrapper. Keep the raw JSONL local. It contains checkpoint metadata, prompt and completion IDs and the block records. Run `make block-path-test` for the CPU checks.
+
+1. The regular generator supplies 257 greedy IDs. Only the 256 after prefill count toward decode speed. The instrumented generator must reproduce every ID with the same settings before collecting alternatives.
+2. Separate processes probe DFlash2, depth-two batched MTP with a 32,768-ID draft vocabulary, plain decoding, and a copy attempt with a single-row fallback. At each offset the probe records the verified span including its correction or bonus token, then advances by one reference ID using the regular rollback path. Only spans that match every reference ID qualify. The reference trace also contributes its actual bulk copies.
+3. The [optimizer](../tools/block_path.py) finds the least total time from the first decode position to the end. It charges the median observed cost for each strategy and verification width on that prompt. It divides this cost by the cost of the original schedule priced the same way. Divide measured stock throughput by that ratio to estimate throughput. The sensitivity run adds 1 ms for each change of strategy.
+4. A second schedule uses only DFlash2, copies and single rows with the same draft resident. Two fresh process pairs reverse the order of stock and scheduled decoding. The scheduled generator receives the proposal source and verification width at each selected offset and the first ID check, with no continuation IDs. Check both the route sequence and the complete output before counting a successful replay. Keep only pairs with nominal thermal endpoints, normal pressure, no swap-outs and valid peak footprints.
+
+The mixed estimate assumes free access to different draft states. A deployed selector would need to predict the choices and pay to keep those states current. Dense probes exercise different rollback patterns, and matching IDs do not imply identical hidden states. The schedule may encounter different block boundaries or copy eligibility in an unforced run. The optimizer sees only the candidates measured here, including the existing DFlash2 width rule. Its result is an estimate for these traces.
+
 ## Reading the trial data
 
 Start with [reproduction and exclusions](archive/engine-audit.md#reproducing-the-service-trials). The file dates mark the series. Use the recorded build, prompt and timing boundary to identify a comparison. Keep excluded attempts for correctness and exclude the whole affected pair or round from speed comparisons.
 
 | Data | Compare within | Common mistake |
 | --- | --- | --- |
+| [Qwen4 blocks](../benchmarks/qwen4-blocks-2026-12-26.csv) | Compare paired stock and replay times on matching IDs. Check the [schedule and timing limits](experiments.md#qwen4-draft-selection-with-hindsight). | Forced probes measure candidate costs. Their decode times do not measure generation speed. |
 | [Qwen4 scoring](../benchmarks/qwen4-score-bands-2026-12-18.csv) | Compare the same input, cache and pair. Use `kept=1` for timing. The [protocol](memory-planning.md#bounded-index-scoring) gives build hashes and flags. | Scratch is part of the Metal allocation. Adding the two counts it twice. |
 | [Service](../benchmarks/service-2026-12-13.csv) | `final-local-long` compares [#135](https://github.com/DeeStiz/quench/commit/5eee8e78d0a68c1e07a4c825940954d5b1f0f537) and [#179](https://github.com/DeeStiz/quench/commit/6378426b520c122c7a40f901d7d61e66930db522) at 65,532 IDs. `final-comparison` compares [#179](https://github.com/DeeStiz/quench/commit/6378426b520c122c7a40f901d7d61e66930db522) and oMLX at 65,536. Filter `eligible=1` and separate cold and warm phases. | `ttft_ms` begins at request submission. `process_first_ms` starts at launch and may refer to the greeting. |
 | [Replay](../benchmarks/replay-2026-12-13.csv) | Match the step in each sequence and check cached IDs, image hits and reply hashes. | An immediate retry and a return after other conversations exercise different state. |
