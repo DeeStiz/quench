@@ -132,6 +132,27 @@ def generate_streamed(model, cache, request, output):
     return choices
 
 
+def text_config(folder):
+    from exllamav3 import Config
+    from exllamav3.architecture import qwen3_5 as q
+
+    # The published Qwen3.5/3.8 text weights use the VL class and nested
+    # text_config. Select its original language model and tensor prefix,
+    # without opening the image preprocessor or loading an MTP component.
+    architectures = json.loads((folder / "config.json").read_text())["architectures"]
+    if architectures == [q.Qwen3_5VLConfig.arch_string]:
+        base, model = q.Qwen3_5VLBaseConfig, q.Qwen3_5VLModel
+    elif architectures == [q.Qwen3_5VLMoeConfig.arch_string]:
+        base, model = q.Qwen3_5VLMoeBaseConfig, q.Qwen3_5VLMoeModel
+    else:
+        return Config.from_directory(str(folder))
+
+    class TextOnly(base):
+        arch_string = architectures[0]
+
+    return TextOnly(str(folder), text_model=model)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path)
@@ -161,14 +182,14 @@ def main():
               f"streamed={streamed}")
         return
 
-    from exllamav3 import Cache, Config, Model
+    from exllamav3 import Cache, Model
     from exllamav3.version import __version__
     import torch
     import triton
 
     if __version__ != VERSION or torch.cuda.device_count() != 1:
         parser.error(f"need ExLlamaV3 {VERSION} and one visible GPU")
-    config = Config.from_directory(str(args.model))
+    config = text_config(args.model)
     if streamed:
         config.infer_params.embed_stream_from_disk = True
         config.infer_params.ngram_stream_from_disk = True
