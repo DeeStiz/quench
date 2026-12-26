@@ -20,7 +20,7 @@
 // logical layer v runs physical layer visits[v] with its own state; the loop
 // boundary runs in front of the core's first layer on every visit.
 #include "qwen35.h"
-#include "verify_width.h"
+#include "draft_costs.h"
 #include "vision.h"
 
 #include "adapter.h"
@@ -75,6 +75,7 @@ typedef struct {
   qd_weights *draft_weights;
   block_draft draft;
   uint32_t max_drafts; // most of its proposals to verify at once
+  qd_draft_costs costs;
 
   // Copied drafts (options.copy_gram): the proposer, the prompt and
   // consumed IDs it searches, and the logits row the last step left current.
@@ -783,7 +784,7 @@ static double k_row_slope = 0.014, k_plain_cost = 0.6;
 
 // Draft after the unconsumed ID anchor at e->pos. Returns how many of the
 // proposals are worth verifying (0: a one-row step writes IDs faster), or -1.
-static int propose(q35_engine *e, uint32_t anchor, uint32_t most, uint32_t *out) {
+static int propose(q35_engine *e, uint32_t anchor, uint32_t most, uint32_t *out, int sample) {
   float confidence[BLOCK_DRAFT_ROWS];
   if (most > e->max_drafts)
     most = e->max_drafts;
@@ -791,6 +792,8 @@ static int propose(q35_engine *e, uint32_t anchor, uint32_t most, uint32_t *out)
                                   &e->gpu_seconds, e->f.error, sizeof e->f.error};
   if (block_draft_propose(e->f.draft, &run, e->pos, anchor, most, out, confidence))
     return -1;
+  if (!sample && e->costs.cap)
+    return (int)qd_measured_rows(&e->costs, confidence, most + 1u) - 1;
   uint32_t rows = qd_verify_width(confidence, 2, most + 1u, 0, 0, 0.0, k_row_slope, 0.0);
   double reach = 1, expected = 1; // as qd_verify_width counts them
   for (uint32_t i = 0; i + 1u < rows; ++i)
@@ -938,7 +941,7 @@ static int draft_decode(q35_engine *e, const qd_engine_request *q, uint32_t firs
     copied = drafts != 0;
     // The last ID of a reply is never consumed, so it needs no row.
     if (!drafts && e->f.draft && room > 1u) {
-      int proposed = propose(e, id, room - 1u, block + 1);
+      int proposed = propose(e, id, room - 1u, block + 1, sample);
       if (proposed < 0)
         return -1;
       drafts = (uint32_t)proposed;
@@ -1403,6 +1406,11 @@ static int compile_steps(q35_engine *e) {
   return e->draft_ck && stage_compile_pipelines(draft, n) ? -1 : 0;
 }
 
+static qd_cost_model q35_cost_model(const q35_engine *e, const char *model, const char *library) {
+  return (qd_cost_model){"qwen35", model, e->options.dflash_dir, library, e->max_drafts + 1u,
+                         (uint32_t)e->f.step | ((uint32_t)e->f.matrix_prefill << 1)};
+}
+
 static qd_adapter *q35_open_with(qd_stage_session *session,
                                  const char *directory, const char *metallib,
                                  const qd_engine_options *options, char *error,
@@ -1542,6 +1550,9 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
   } else if (!st) {
     e->opened = 1;
   }
+  if (!st && drafting &&
+      qd_load_draft_costs(q35_cost_model(e, directory, metallib), &e->costs))
+    st = fail(e->f.error, sizeof e->f.error, "invalid or mismatched QUENCH_DRAFT_COSTS for Qwen3.5");
   double t0 = now();
   if (!st)
     st = bind_weights(e, directory) || bind_roles(e) ||

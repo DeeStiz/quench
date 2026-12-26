@@ -283,7 +283,7 @@ build/kernel-replay replay "$MODEL" build/stages.metallib build/activation.bin 1
 The layer index starts at zero. Projections are `q`, `k`, `v`, `o` and `down`.
 The last two replay arguments are optional, a run count from 1 to 101
 (default 15) and a route. `default` requires the recorded BF16 output bit
-for bit. `rows` (up to eight rows), `tile16` (up to sixteen MLX rows)
+for bit. `rows` (up to eight rows), `tile16` (up to sixteen rows)
 and `tile64` compare an alternate to the default in alternating order.
 The JSON gives median synchronized wall and GPU microseconds after one
 warm-up, changed values, maximum absolute error and relative RMS error.
@@ -295,6 +295,30 @@ activations and reference outputs, which can reveal prompt information.
 It pins local model metadata, the projection weights and input digest.
 Replay requires the original model files and reports both builds.
 See [the selector](../src/affine_format.h) for the supported dispatches.
+
+### Measure greedy verification widths
+
+For LFM3 or Qwen3.8 27B with DFlash2, measure one context position on the
+same Mac, model, assistant and Metal build you plan to use. Build the
+corresponding benchmark first. Run only the matching command, in an
+[exclusive window](../AGENTS.md#quench-working-guide), with
+`QUENCH_DRAFT_COSTS` unset and a fresh output path outside the model folders.
+
+```sh
+build/lfm3_step_bench "$MODEL" "$DRAFT" build/stages.metallib 600 --save-costs build/lfm.json
+build/qwen35_draft_bench "$MODEL" "$DRAFT" build/stages.metallib 2048 --save-costs build/qwen.json
+```
+
+Set `QUENCH_DRAFT_COSTS` to that file for an opt-in run. To lower the
+maximum width, append the cap after the file and use the same
+`--dflash-max-rows` for inference. A mismatched profile fails at open.
+Each greedy proposal uses its confidence estimates to maximize expected
+committed IDs per millisecond, including proposal time even if the target
+takes just one step. Sampling and copied proposals keep their existing
+width rules. Without the variable, there is no calibration or file access.
+Compare complete replies and times at the intended context lengths before
+using a profile. The file records one position and changing width can
+change rounding.
 
 ## How to claim a result
 

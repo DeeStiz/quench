@@ -1,8 +1,44 @@
 // Exercise the production selector with tiny synthetic codebooks.
 #include "../src/dflash.c"
+#include "../src/draft_costs.h"
 #include <assert.h>
 
+static void measured_width(void) {
+  const char json[] = "{\"version\":1,\"key\":\"mac\",\"cap\":4,\"position\":512,"
+                      "\"ms\":[1,2,3,20,6]}";
+  qd_draft_costs c = {0};
+  assert(!qd_cost_parse(json, strlen(json), "mac", 4, &c));
+  const float high[] = {1, 1, 1}, low[] = {0, 0, 0};
+  assert(qd_measured_rows(&c, low, 4) == 1); // use the plain step
+  assert(qd_measured_rows(&c, high, 1) == 1);
+  assert(qd_measured_rows(&c, high, 3) == 2); // never exceed room
+  assert(qd_measured_rows(&c, high, 16) == 4); // recover past an expensive width
+  c.ms[0] = 0.01; // cheaper proposal shifts the best rate towards the short pass
+  assert(qd_measured_rows(&c, high, 4) == 2);
+  c.ms[2] = c.ms[1];
+  assert(qd_measured_rows(&c, low, 4) == 1); // a tie
+  assert(qd_cost_parse(json, strlen(json), "other", 4, &c));
+  assert(qd_cost_parse(json, strlen(json), "mac", 3, &c));
+  assert(qd_cost_parse(json, sizeof json - 2, "mac", 4, &c));
+  assert(c.ms[0] == 0.01); // failure leaves the existing curve untouched
+  const char *bad[] = {"[1,2,3]", "[1,2,3,4,5,6]", "[0,2,3,4,5]", "[1,-2,3,4,5]",
+                       "[1,2,3,4,null]", "[1,2,3,true,5]", "[1,2,3,4,1e999]"};
+  for (size_t i = 0; i < sizeof bad / sizeof *bad; ++i) {
+    char text[160];
+    snprintf(text, sizeof text, "{\"version\":1,\"key\":\"mac\",\"cap\":4,\"position\":0,"
+                                "\"ms\":%s}", bad[i]);
+    assert(qd_cost_parse(text, strlen(text), "mac", 4, &c));
+  }
+  c.ms[4] = INFINITY;
+  assert(!qd_cost_valid(&c));
+  c.ms[4] = NAN;
+  assert(!qd_cost_valid(&c));
+  c.cap = QD_COST_ROWS + 1;
+  assert(!qd_cost_valid(&c));
+}
+
 int main(void) {
+  measured_width();
   for (uint32_t cap = 1; cap <= 256; ++cap)
     for (uint32_t chunk = 1; chunk <= 2048; chunk *= 2)
       for (uint32_t verify = 1; verify <= 128; verify *= 2) {

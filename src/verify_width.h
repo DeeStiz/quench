@@ -69,6 +69,42 @@ static inline uint32_t qd_verify_width(const float *confidence, uint32_t min_row
   return best;
 }
 
+// One measured DFlash cycle. ms[0] is the proposal, ms[1] the plain
+// target step, and ms[2..cap] target verification. A zero cap means off.
+enum { QD_COST_ROWS = 16 };
+typedef struct {
+  uint32_t cap;
+  double ms[QD_COST_ROWS + 1];
+} qd_draft_costs;
+
+static inline int qd_cost_valid(const qd_draft_costs *costs) {
+  if (costs->cap < 2 || costs->cap > QD_COST_ROWS)
+    return 0;
+  for (uint32_t i = 0; i <= costs->cap; ++i)
+    if (!(costs->ms[i] > 0.0 && costs->ms[i] < 1e6))
+      return 0;
+  return 1;
+}
+
+// Greedy only, after a proposal. Even a plain step pays for that proposal.
+// The same conditional acceptance estimate as qd_verify_width, divided by
+// measured time. Cross multiply so ties keep the shorter block.
+static inline uint32_t qd_measured_rows(const qd_draft_costs *costs, const float *confidence,
+                                         uint32_t limit) {
+  double reach = 1, expected = 1, best_expected = 1;
+  uint32_t best = 1;
+  for (uint32_t r = 2; r <= limit && r <= costs->cap; ++r) {
+    reach *= 0.95 * (double)confidence[r - 2];
+    expected += reach;
+    if (expected * (costs->ms[0] + costs->ms[best]) >
+        best_expected * (costs->ms[0] + costs->ms[r])) {
+      best = r;
+      best_expected = expected;
+    }
+  }
+  return best;
+}
+
 // Count only greedy DSpark blocks. A narrow verification costs less than a
 // wide one. Use a conservative cost floor of 1.1 + 0.2 * drafts target rows
 // (see qd_dspark_choose_rows), avoiding wall-clock decisions during replay.

@@ -1,6 +1,7 @@
 // Time LFM3 decode steps on the GPU: one plain row, verified blocks of 1-16
 // rows and one draft, then each step's time by kernel. Contents are arbitrary.
 //   lfm3_step_bench MODEL DRAFT METALLIB POSITION [profile]
+//   lfm3_step_bench MODEL DRAFT METALLIB POSITION --save-costs FILE [CAP]
 // Or check whole blocks and print each slot's confidence up to the first
 // rejection, for prompts of token IDs on stdin, one per line:
 //   lfm3_step_bench MODEL DRAFT METALLIB 0 calibrate < IDS
@@ -22,11 +23,11 @@ static int step(lfm3_engine *e, int rows, uint32_t at) {
     ids[i] = 1000 + 37 * i;
   e->run.pos = at;
   if (!rows)
-    return propose(e, ids[0], BLOCK_DRAFT_ROWS - 1u, out) < 0;
+    return propose(e, ids[0], e->max_drafts, out, 0) < 0;
   if (rows < 0) {
-    qd_rows_pipeline p = {0};
+    qd_step_pipeline p = {0};
     int st = qd_rows_step(&e->run, ids[0], 0, &p);
-    qd_rows_discard(&p);
+    qd_step_discard(&p);
     return st;
   }
   return qd_rows_run(&e->run, ids, (uint32_t)rows, QD_ROWS_VERIFY);
@@ -105,11 +106,18 @@ int main(int argc, char **argv) {
   if (argc < 5)
     return 2;
   char error[512] = "";
-  uint32_t at = (uint32_t)atoi(argv[4]);
+  int save = argc > 5 && !strcmp(argv[5], "--save-costs");
+  uint32_t at = 0, cap = LFM3_VERIFY_ROWS;
+  if (save && (!strcmp(argv[2], "-") || qd_cost_args(argc, argv, &at, &cap)))
+    return 2;
+  if (!save)
+    at = (uint32_t)atoi(argv[4]);
   calibrating = argc > 5 && !strcmp(argv[5], "calibrate");
   int fit = calibrating || (argc > 5 && !strcmp(argv[5], "decode"));
   qd_engine_options o = {.capacity = fit ? 8192 : at + 64, .chunk = 2048, .prewarm = 1, .overlap = 1,
-                         .batch_verify = 1, .dflash_max_rows = argc > 6 ? (uint32_t)atoi(argv[6]) : 0, .dflash_dir = strcmp(argv[2], "-") ? argv[2] : NULL};
+                         .batch_verify = 1, .dflash_dir = strcmp(argv[2], "-") ? argv[2] : NULL,
+                         .dflash_max_rows = save ? cap : argc > 6 ? (uint32_t)atoi(argv[6]) : 0};
+  qd_draft_costs costs = {.cap = cap};
   double opened = qd_rows_now();
   qd_adapter *engine = lfm3_open(argv[1], argv[3], &o, error, sizeof error);
   if (!engine) {
@@ -119,7 +127,9 @@ int main(int argc, char **argv) {
   lfm3_engine *e = (lfm3_engine *)engine;
   fprintf(stderr, "opened in %.2f s\n", qd_rows_now() - opened);
   int st = fit ? calibrate(engine) : 0;
-  for (int rows = fit ? LFM3_VERIFY_ROWS + 1 : -1; !st && rows <= LFM3_VERIFY_ROWS; ++rows) {
+  for (int rows = fit ? LFM3_VERIFY_ROWS + 1 : -1; !st && rows <= (int)cap; ++rows) {
+    if (save && rows == 1)
+      continue; // the one-row alternative uses the plain path
     double wall[RUNS], gpu[RUNS];
     for (int i = -3; !st && i < RUNS; ++i) {
       double t = qd_rows_now(), g = e->run.gpu_seconds;
@@ -127,13 +137,21 @@ int main(int argc, char **argv) {
       if (i >= 0)
         wall[i] = qd_rows_now() - t, gpu[i] = e->run.gpu_seconds - g;
     }
+    if (st)
+      break;
     qsort(wall, RUNS, sizeof *wall, by_value);
+    costs.ms[rows < 0 ? 1 : rows] = wall[RUNS / 2] * 1e3;
     qsort(gpu, RUNS, sizeof *gpu, by_value);
     printf("%s %d: wall %.3f ms, GPU %.3f ms\n", rows < 0 ? "plain" : rows ? "verify" : "draft",
            rows < 0 ? 1 : rows, wall[RUNS / 2] * 1e3, gpu[RUNS / 2] * 1e3);
   }
+  if (save && !st) {
+    st = qd_save_draft_costs(argv[6], lfm3_cost_model(e, argv[1], argv[3]), at, &costs);
+    if (st)
+      fprintf(stderr, "cannot save LFM3 draft costs (use a fresh path)\n");
+  }
   static const int shown[] = {-1, 0, 2, 6, 16};
-  for (int i = 0; !st && argc > 5 && !fit && i < 5; ++i)
+  for (int i = 0; !st && argc > 5 && !fit && !save && i < 5; ++i)
     st = profile(e, shown[i], at);
   if (st)
     fprintf(stderr, "%s\n", e->g.error);

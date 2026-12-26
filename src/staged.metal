@@ -489,6 +489,93 @@ inline void staged_rows(device const B *x, device const FileWord *codes,
 #endif
 }
 
+#ifndef QD_MMA_TILES
+// Transpose one bit of a 4x4 block. Each lane keeps the half whose
+// index agrees with its lane bit and sends the other half to its peer.
+template <ushort MASK>
+inline void transpose_pair(thread uint2 &lo, thread uint2 &hi, uint lane) {
+  bool upper = (lane & MASK) != 0;
+  uint2 peer = simd_shuffle_xor(upper ? lo : hi, MASK);
+  if (upper)
+    lo = peer;
+  else
+    hi = peer;
+}
+#endif
+
+// Short packed projections. One SIMD group covers 16 rows by 32 channels.
+// Each lane unpacks one contiguous 16-weight slice. The four lanes with
+// the same fragment y transpose their four BF16 vectors in registers,
+// avoiding the 64-row kernel's shared memory and threadgroup barriers.
+template <uint TYPE>
+inline void packed_short(device const B *x, device const FileWord *codes, device B *out,
+                         uint k, uint n, uint rows, uint col, uint lane) {
+#ifdef QD_MMA_TILES
+  // Older GPUs already use exact 8x8 blocks. Keep the same accumulation order.
+  Affine<GGML + TYPE, FileBF16> w = {codes, nullptr, nullptr};
+  for (uint c = 0; c < 32; c += 16)
+    linear_blocks<2>(x, FirstRows{rows}, w, out, n, false, k, 64, 0, k, 0, 0, col + c, lane);
+#else
+  uint2 at = fragment_coord(lane);
+  uint part = at.x / 4;
+  uint channel = col + at.y + part * 8;
+  device const B *lo = x + min(at.y, rows - 1) * k + at.x;
+  device const B *hi = x + min(at.y + 8, rows - 1) * k + at.x;
+  F8 acc0 = 0, acc1 = 0;
+  for (uint base = 0; base < k; base += 16) {
+    Packed16 slice = ggml_slice<TYPE>((device const uchar *)codes, channel * k + base);
+    B8 a, right[2];
+    B4 x0 = *(device const B4 *)(lo + base), x1 = *(device const B4 *)(hi + base);
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 4; ++i) {
+      a[i] = x0[i];
+      a[i + 4] = x1[i];
+    }
+    // Constant indices keep the fragments in registers. The two bits of
+    // part occupy lane bits 0 and 3. After both exchanges, group i holds
+    // the four weights this lane needs from channel at.y + 8*i.
+    uint2 group[4];
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 4; ++i)
+      group[i] = as_type<uint2>(B4(fma(slice.four(i), float4(slice.scale), float4(slice.bias))));
+    transpose_pair<1>(group[0], group[1], lane);
+    transpose_pair<1>(group[2], group[3], lane);
+    transpose_pair<8>(group[0], group[2], lane);
+    transpose_pair<8>(group[1], group[3], lane);
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 4; ++i) {
+      B4 block = as_type<B4>(group[i]);
+#pragma clang loop unroll(full)
+      for (uint c = 0; c < 4; ++c)
+        right[i >> 1][(i & 1) * 4 + c] = block[c];
+    }
+    multiply_accumulate(acc0, acc1, a, right[0], right[1]);
+  }
+#pragma clang loop unroll(full)
+  for (uint h = 0; h < 2; ++h) {
+    uint row = at.y + 8 * h;
+    if (row >= rows)
+      continue;
+    device B *dst = out + row * n + col + at.x;
+#pragma clang loop unroll(full)
+    for (uint c = 0; c < 4; ++c) {
+      dst[c] = B(acc0[h * 4 + c]);
+      dst[c + 16] = B(acc1[h * 4 + c]);
+    }
+  }
+#endif
+}
+
+#define X(TYPE, NAME)                                                          \
+  kernel void affine_short_rows_##NAME(                                        \
+      device const B *x, device const FileWord *codes, device const B *,        \
+      device const B *, device B *out, constant uint *p [[buffer(15)]],         \
+      uint g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) { \
+    packed_short<TYPE>(x, codes, out, p[0], p[1], p[4], g * 32u, lane);        \
+  }
+QD_GGML_TYPES(X)
+#undef X
+
 #define STAGED_ROWS_KERNEL(NAME, BITS, TABLE)                                  \
   kernel void NAME(device const B *x, device const FileWord *codes,            \
                    device const TABLE *scales,                                 \
