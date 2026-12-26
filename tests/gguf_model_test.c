@@ -476,6 +476,23 @@ static void test_tokenizer(void) {
   t = qt_open(in("rules", ""), g_error, sizeof g_error);
   assert(t && qt_format(t) == QD_ARCH_QWEN35 && (qt_quirks(t) & QD_TOK_QWEN38_TEMPLATE));
   qt_free(t);
+  // Unsloth Glimmer GGUFs use the inkling2 pre-tokenizer tag.
+  writer glimmer = new_writer("muse-glimmer");
+  add_tokenizer(&glimmer, "inkling2");
+  finish(&glimmer, in("rules", "a.gguf"));
+  t = qt_open(in("rules", ""), g_error, sizeof g_error);
+  assert(t);
+  qt_ids glimmer_ids = {0};
+  assert(!qt_encode(t, text, strlen(text), 1, &glimmer_ids));
+  assert(glimmer_ids.count == sizeof want / sizeof *want && !memcmp(glimmer_ids.ids, want, sizeof want));
+  qt_ids_free(&glimmer_ids);
+  qt_free(t);
+
+  writer other = new_writer("qwen3");
+  add_tokenizer(&other, "inkling2");
+  finish(&other, in("rules", "a.gguf"));
+  assert(!qt_open(in("rules", ""), g_error, sizeof g_error) && strstr(g_error, "'inkling2'"));
+
   static const char *const rules[] = {"llama4", "somebody-elses"};
   for (int i = 0; i < 2; ++i) {
     writer w = new_writer("qwen3");

@@ -252,8 +252,12 @@ int qt_load_gguf(qt_tokenizer *t, const char *directory, char *error, size_t siz
   const qg_kv *types = qg_find_kv(g, "tokenizer.ggml.token_type");
   const char *kind = model && model->type == QG_META_STRING ? model->val.str : "";
   const char *rules = pre && pre->type == QG_META_STRING ? pre->val.str : "";
+  // Some Muse Glimmer GGUFs label the same split rules as inkling2.
+  const char *arch = qg_architecture(g);
+  const char *lookup =
+      arch && !strcmp(arch, "muse-glimmer") && !strcmp(rules, "inkling2") ? "llama4" : rules;
   size_t i = 0, n = sizeof k_pre / sizeof *k_pre;
-  while (i < n && strcmp(rules, k_pre[i].pre))
+  while (i < n && strcmp(lookup, k_pre[i].pre))
     ++i;
   int tekken = t->quirks & QD_TOK_TEKKEN;
   if (strcmp(kind, "gpt2") || (tekken ? strcmp(rules, "tekken-num3") : i == n) ||
