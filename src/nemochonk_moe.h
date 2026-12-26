@@ -1,6 +1,6 @@
 // NemoChonk latent MoE on Metal: the ncm_* kernel signatures
 // (src/nemochonk_moe.metal) and emit helpers that record one MoE block into a
-// q35_graph (docs/nemochonk.md#latent-moe-on-metal-srcnemochonk_moe).
+// qd_graph (docs/nemochonk.md#latent-moe-on-metal-srcnemochonk_moe).
 // Metal-free: the planner and the CPU tests build the same op lists.
 //
 // One block, rows tokens. Inputs are the F32 residual streams [rows, S, dim]
@@ -26,7 +26,7 @@
 #ifndef QUENCH_NEMOCHONK_MOE_H
 #define QUENCH_NEMOCHONK_MOE_H
 
-#include "qwen35_ops.h"
+#include "layer_ops.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -86,11 +86,11 @@ const qd_signature *ncm_ops_signatures(uint32_t *count);
 const char *const *ncm_ops_kernels(uint32_t *count);
 
 typedef struct {
-  q35_matrix gate;        // router [experts, dim], BF16 or 4 or 8 bits, group 64
+  qd_matrix gate;        // router [experts, dim], BF16 or 4 or 8 bits, group 64
   uint32_t router_bias;   // F32 [experts]
-  q35_matrix down, up;    // latent [latent, dim] and [dim, latent]
-  q35_matrix shared_w1;   // [shared_hidden, dim]
-  q35_matrix shared_w2;   // [dim, shared_hidden]
+  qd_matrix down, up;    // latent [latent, dim] and [dim, latent]
+  qd_matrix shared_w1;   // [shared_hidden, dim]
+  qd_matrix shared_w2;   // [dim, shared_hidden]
   uint32_t latent_norm;   // BF16 [latent]
   uint32_t sc_read, ffn_read; // F32 [streams] read logits
   uint32_t sc_norm, ffn_norm; // BF16 [dim]
@@ -114,11 +114,11 @@ enum { NCM_ROUTE = 1, NCM_EXPERTS = 2, NCM_WHOLE = NCM_ROUTE | NCM_EXPERTS };
 
 // Records the block's ops into g. NCM_DECODE takes 1 to 8 rows, NCM_PREFILL
 // any. Returns 0, or -1 (g->failed set) for unsupported input.
-int ncm_emit_block(q35_graph *g, const ncm_dims *d, const ncm_weights *w,
+int ncm_emit_block(qd_graph *g, const ncm_dims *d, const ncm_weights *w,
                    const ncm_scratch *s, uint32_t streams_in,
                    uint32_t streams_mid, uint32_t out, uint32_t rows,
                    uint32_t mode);
-int ncm_emit_halves(q35_graph *g, const ncm_dims *d, const ncm_weights *w,
+int ncm_emit_halves(qd_graph *g, const ncm_dims *d, const ncm_weights *w,
                     const ncm_scratch *s, uint32_t streams_in,
                     uint32_t streams_mid, uint32_t out, uint32_t rows,
                     uint32_t mode, uint32_t halves);

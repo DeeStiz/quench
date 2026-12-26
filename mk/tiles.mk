@@ -1,7 +1,7 @@
 STAGE_AIR += build/kernel_probe.air
 # Only the sources that address opaque 16x32 fragments by lane need a
 # separate compilation. Link the rest from the exact same objects.
-PORTABLE_TILES = $(addprefix build/,$(addsuffix .air,audio_dsp decoder_attention kernel_probe dense_attention dspark gemma4 inkling2 kv_attention latent_attention muse_glimmer nemochonk_moe ple quant_decode qwen35_prefill qwen4_tile sparse staged vocabulary))
+PORTABLE_TILES = $(addprefix build/,$(addsuffix .air,audio_dsp decoder_attention kernel_probe dense_attention dspark gemma4 inkling2 kv_attention latent_attention muse_glimmer nemochonk_moe ple quant_decode layer_prefill qwen4_tile sparse staged vocabulary))
 TILE_AIR = $(patsubst build/%.air,build/simd/%.air,$(filter $(PORTABLE_TILES),$(STAGE_AIR)))
 MMA_AIR = $(patsubst build/simd/%,build/mma/%,$(TILE_AIR))
 build/mma:

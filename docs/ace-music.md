@@ -91,7 +91,7 @@ points.
 
 | Layer | Files | Reused by |
 | --- | --- | --- |
-| Qwen3.5 hybrid block ops: BF16 linear, offset RMSNorm, partial RoPE, gated GQA attention (causal + bidirectional), parameterized GatedDeltaNet | `src/qwen35_ops.metal`, `src/qwen35_ops.{h,c}` | LM, DiT tower and text encoders |
+| Qwen3.5 hybrid block ops: BF16 linear, offset RMSNorm, partial RoPE, gated GQA attention (causal + bidirectional), parameterized GatedDeltaNet | `src/layer_ops.metal`, `src/layer_ops.{h,c}` | LM, DiT tower and text encoders |
 | Qwen3.5 LM adapter with optional loop sidecar (`QD_ARCH_QWEN35`), stage head restriction, hidden taps | `src/qwen35.{h,c}`, `src/qwen35_config.c` | plain Qwen3.5 checkpoints, ACE LM |
 | Stage session: one stage device that several components borrow (`qd_engine_open_in_session`) | `src/stage_session.{h,c}` | LM, DiT, decoder in one process |
 | ACE stage heads as engine head restrictions (plan, abc, music) | `src/ace_head.{h,c}` | ACE LM stages |

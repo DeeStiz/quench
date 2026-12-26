@@ -1,6 +1,6 @@
 # ACE-Music DiT (src/ace_dit.*, build/quench-dit): text encoders, music-code
 # conditioning, the bidirectional hybrid tower with its refiner and the window
-# sampler, on the reusable Qwen3.5 ops (src/qwen35_ops.*) and the flow solver
+# sampler, on the reusable Qwen3.5 ops (src/layer_ops.*) and the flow solver
 # (src/flow.*). Not in ENGINE_OBJECTS: only the DiT and pipeline binaries link it.
 ACE_DIT_SOURCES := src/ace_dit.c src/flow.c src/ace_timeline.c $(TOKENIZER_SOURCES)
 ACE_DIT_OBJECTS = $(call qd_objects,$(ACE_DIT_SOURCES))

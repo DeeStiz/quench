@@ -1,6 +1,6 @@
-// Qwen3.5 live conversation reuse, prompt snapshots and bounded host-RAM
-// parking (see qwen35_park.h).
-#include "qwen35_park.h"
+// Live conversation reuse, prompt snapshots and bounded host-RAM
+// parking (see conversation_park.h).
+#include "conversation_park.h"
 #include "park_copy.h"
 #include "park_shed.h"
 
@@ -26,10 +26,10 @@ static unsigned char *queue(pc_batch *b, unsigned char *p, void *device, size_t 
 
 // The rolling state (always) and the first rows of every attention cache,
 // packed in visit order, to or from p.
-static void transfer_state(const q35_park_store *st, q35_stage_data_fn data_fn,
+static void transfer_state(const qd_park_store *st, qd_stage_data_fn data_fn,
                            unsigned char *p, uint32_t rows, int restore,
                            int include_head) {
-  const q35_park_layout *l = &st->l;
+  const qd_park_layout *l = &st->l;
   pc_batch b = {0};
   if (include_head) {
     p = queue(&b, p, data_fn(l->logits), (size_t)l->vocab * 2u, restore);
@@ -37,7 +37,7 @@ static void transfer_state(const q35_park_store *st, q35_stage_data_fn data_fn,
   }
   size_t stride = (size_t)l->capacity * l->kv_row_bytes, n = (size_t)rows * l->kv_row_bytes;
   for (uint32_t v = 0; v < l->visits; ++v) {
-    const q35_park_state *s = &l->state[v];
+    const qd_park_state *s = &l->state[v];
     if (s->kind == 'L') {
       p = queue(&b, p, data_fn(s->a), l->conv_bytes, restore);
       p = queue(&b, p, data_fn(s->b), l->rec_bytes, restore);
@@ -58,28 +58,28 @@ static void transfer_state(const q35_park_store *st, q35_stage_data_fn data_fn,
   pc_free(&b);
 }
 
-static void discard(q35_history *h) {
+static void discard(qd_history *h) {
   free(h->packed);
   free(h->mark);
   free(h->turn_mark);
   free(h->ids);
-  *h = (q35_history){0};
+  *h = (qd_history){0};
 }
 
-static q35_history take_parked(q35_park_store *st, uint32_t i) {
-  q35_history h = st->parked[i];
+static qd_history take_parked(qd_park_store *st, uint32_t i) {
+  qd_history h = st->parked[i];
   st->parked_bytes -= h.bytes;
   --st->parked_count;
   memmove(&st->parked[i], &st->parked[i + 1], (st->parked_count - i) * sizeof h);
-  st->parked[st->parked_count] = (q35_history){0};
+  st->parked[st->parked_count] = (qd_history){0};
   return h;
 }
 
 // Copy the live conversation to host memory and leave live empty. A
 // conversation that cannot be parked (no budget, too large, no memory) is
 // dropped. The mark comes along when the prompt is part of the history.
-static void park_live(q35_park_store *st, q35_stage_data_fn data_fn) {
-  q35_history *h = &st->live;
+static void park_live(qd_park_store *st, qd_stage_data_fn data_fn) {
+  qd_history *h = &st->live;
   size_t packed = st->rolling_bytes + st->kv_bytes_per_row * h->length;
   int mark = h->mark && h->prompt && h->prompt <= h->length;
   int turn = h->turn_mark && h->turn && h->turn <= h->length;
@@ -88,10 +88,10 @@ static void park_live(q35_park_store *st, q35_stage_data_fn data_fn) {
     h->length = h->prompt = 0;
     return;
   }
-  while (st->parked_count && (st->parked_count >= Q35_PARK_MAX ||
+  while (st->parked_count && (st->parked_count >= QD_PARK_MAX ||
                               st->parked_count >= st->park_count ||
                               st->parked_bytes > st->park_bytes - bytes)) {
-    q35_history old = take_parked(st, 0);
+    qd_history old = take_parked(st, 0);
     discard(&old);
   }
   h->packed = malloc(packed);
@@ -116,12 +116,12 @@ static void park_live(q35_park_store *st, q35_stage_data_fn data_fn) {
   h->bytes = bytes;
   st->parked_bytes += bytes;
   st->parked[st->parked_count++] = *h;
-  *h = (q35_history){0};
+  *h = (qd_history){0};
 }
 
 // Positions of ids reusable from h: all of h, else its prompt (the mark),
 // else none. Records the longest common prefix in r->shared.
-static uint32_t matched(const q35_history *h, const uint32_t *ids, uint32_t count,
+static uint32_t matched(const qd_history *h, const uint32_t *ids, uint32_t count,
                         qd_engine_result *r) {
   uint32_t i = 0;
   while (i < h->length && i < count && h->ids[i] == ids[i])
@@ -135,8 +135,8 @@ static uint32_t matched(const q35_history *h, const uint32_t *ids, uint32_t coun
   return h->turn && h->turn_mark && i >= h->turn ? h->turn : 0;
 }
 
-void q35_park_init(q35_park_store *st, const q35_park_layout *layout,
-                   uint32_t park_count, uint64_t park_bytes) {
+void qd_park_init(qd_park_store *st, const qd_park_layout *layout,
+                  uint32_t park_count, uint64_t park_bytes) {
   memset(st, 0, sizeof *st);
   st->disk.lock_fd = -1;
   st->l = *layout;
@@ -153,32 +153,32 @@ void q35_park_init(q35_park_store *st, const q35_park_layout *layout,
           (layout->state[v].kind == 'C' ? 1ull : 2ull) * layout->kv_heads * layout->kv_row_bytes;
 }
 
-void q35_park_free(q35_park_store *st) {
-  q35_park_disk_close(st);
+void qd_park_free(qd_park_store *st) {
+  qd_park_disk_close(st);
   discard(&st->live);
   for (uint32_t i = 0; i < st->parked_count; ++i)
     discard(&st->parked[i]);
   memset(st, 0, sizeof *st);
 }
 
-void q35_park_clear_live(q35_park_store *st) {
+void qd_park_clear_live(qd_park_store *st) {
   st->live.prompt = st->live.length = st->live.turn = 0;
 }
 
-int q35_park_resume(q35_park_store *st, q35_stage_data_fn data_fn,
-                    const uint32_t *ids, uint32_t count, qd_engine_result *r) {
-  q35_history *h = &st->live;
-  uint32_t best = matched(h, ids, count, r), pick = Q35_PARK_MAX;
+int qd_park_resume(qd_park_store *st, qd_stage_data_fn data_fn,
+                   const uint32_t *ids, uint32_t count, qd_engine_result *r) {
+  qd_history *h = &st->live;
+  uint32_t best = matched(h, ids, count, r), pick = QD_PARK_MAX;
   for (uint32_t i = 0; i < st->parked_count; ++i) {
     uint32_t n = matched(&st->parked[i], ids, count, r);
     if (n > best)
       best = n, pick = i;
   }
-  if (pick < Q35_PARK_MAX || !best) {
+  if (pick < QD_PARK_MAX || !best) {
     double t = now();
     // Remove the selected entry before eviction, even with a one-slot budget.
-    q35_history saved = {0};
-    if (pick < Q35_PARK_MAX)
+    qd_history saved = {0};
+    if (pick < QD_PARK_MAX)
       saved = take_parked(st, pick);
     park_live(st, data_fn);
     if (saved.length) {
@@ -220,9 +220,9 @@ int q35_park_resume(q35_park_store *st, q35_stage_data_fn data_fn,
   return 0;
 }
 
-void q35_park_save_prompt(q35_park_store *st, q35_stage_data_fn data_fn,
-                          const uint32_t *ids, uint32_t count, uint32_t reused) {
-  q35_history *h = &st->live;
+void qd_park_save_prompt(qd_park_store *st, qd_stage_data_fn data_fn,
+                         const uint32_t *ids, uint32_t count, uint32_t reused) {
+  qd_history *h = &st->live;
   if (!h->ids || !h->mark)
     return;
   memcpy(h->ids, ids, (size_t)count * sizeof *ids);
@@ -231,23 +231,23 @@ void q35_park_save_prompt(q35_park_store *st, q35_stage_data_fn data_fn,
   h->prompt = h->length = count;
 }
 
-void q35_park_save_turn(q35_park_store *st, q35_stage_data_fn data_fn, uint32_t pos) {
-  q35_history *h = &st->live;
+void qd_park_save_turn(qd_park_store *st, qd_stage_data_fn data_fn, uint32_t pos) {
+  qd_history *h = &st->live;
   if (!h->turn_mark && !(h->turn_mark = malloc(st->rolling_bytes)))
     return; // the turn mark is optional
   transfer_state(st, data_fn, h->turn_mark, 0, 0, 1);
   h->turn = pos;
 }
 
-void q35_park_push_live(q35_park_store *st, uint32_t id) {
-  q35_history *h = &st->live;
+void qd_park_push_live(qd_park_store *st, uint32_t id) {
+  qd_history *h = &st->live;
   if (h->ids && h->length && h->length < st->l.capacity)
     h->ids[h->length++] = id;
 }
 
-void q35_park_adopt(q35_park_store *st, const uint32_t *ids, uint32_t count) {
-  q35_history *h = &st->live;
-  q35_park_clear_live(st);
+void qd_park_adopt(qd_park_store *st, const uint32_t *ids, uint32_t count) {
+  qd_history *h = &st->live;
+  qd_park_clear_live(st);
   if (count > st->l.capacity ||
       (!h->ids && !(h->ids = malloc((size_t)st->l.capacity * sizeof *ids))))
     return; // not reusable, which costs the next turn a prefill
@@ -257,10 +257,10 @@ void q35_park_adopt(q35_park_store *st, const uint32_t *ids, uint32_t count) {
 
 // parked[] is oldest first. Remove from the highest index down so the
 // remaining indexes stay put.
-uint32_t q35_park_shed(q35_park_store *st, int level, uint64_t *freed) {
-  qd_shed_entry list[Q35_PARK_MAX];
-  uint32_t drop[Q35_PARK_MAX], n = st->parked_count;
-  uint8_t gone[Q35_PARK_MAX] = {0};
+uint32_t qd_park_shed(qd_park_store *st, int level, uint64_t *freed) {
+  qd_shed_entry list[QD_PARK_MAX];
+  uint32_t drop[QD_PARK_MAX], n = st->parked_count;
+  uint8_t gone[QD_PARK_MAX] = {0};
   uint64_t released = 0;
   for (uint32_t i = 0; i < n; ++i)
     list[i] = (qd_shed_entry){st->parked[i].bytes, i};
@@ -269,7 +269,7 @@ uint32_t q35_park_shed(q35_park_store *st, int level, uint64_t *freed) {
     gone[drop[j]] = 1;
   for (uint32_t i = n; i-- > 0;)
     if (gone[i]) {
-      q35_history h = take_parked(st, i);
+      qd_history h = take_parked(st, i);
       released += h.bytes;
       discard(&h);
     }
@@ -278,17 +278,17 @@ uint32_t q35_park_shed(q35_park_store *st, int level, uint64_t *freed) {
   return k;
 }
 
-static size_t disk_payload_bytes(const q35_park_store *st, uint32_t len) {
+static size_t disk_payload_bytes(const qd_park_store *st, uint32_t len) {
   size_t head = (size_t)st->l.vocab * 2u + sizeof(uint32_t);
   size_t body = st->rolling_bytes - head;
   return (size_t)len * sizeof(uint32_t) + body + st->kv_bytes_per_row * len;
 }
 
-int q35_park_disk_key(const char *model_dir, const char *aux_dir,
-                      const char *library_path, int kv_cache_q4,
-                      uint32_t loop_depth, int loop_present, int loopres,
-                      uint32_t norm_flags, int matrix_prefill, uint32_t capacity, uint32_t chunk,
-                      uint8_t key[32]) {
+int qd_park_disk_key(const char *model_dir, const char *aux_dir,
+                     const char *library_path, int kv_cache_q4,
+                     uint32_t loop_depth, int loop_present, int loopres,
+                     uint32_t norm_flags, int matrix_prefill, uint32_t capacity, uint32_t chunk,
+                     uint8_t key[32]) {
   char fmt[64];
   snprintf(fmt, sizeof fmt, "%s-d%u-p%d-l%d-n%u%s", kv_cache_q4 ? "nvfp4" : "bf16",
            loop_depth, loop_present != 0, loopres != 0, norm_flags,
@@ -297,8 +297,8 @@ int q35_park_disk_key(const char *model_dir, const char *aux_dir,
                                  library_path, capacity, chunk, key);
 }
 
-int q35_park_disk_open(q35_park_store *st, const char *root, uint64_t budget,
-                       const uint8_t key[32], char *err, size_t err_size) {
+int qd_park_disk_open(qd_park_store *st, const char *root, uint64_t budget,
+                      const uint8_t key[32], char *err, size_t err_size) {
   if (!st || !key)
     return -1;
   if (qp_private_open(&st->disk, root, "qwen35-v1", budget, err, err_size))
@@ -307,14 +307,14 @@ int q35_park_disk_open(q35_park_store *st, const char *root, uint64_t budget,
   return 0;
 }
 
-void q35_park_disk_close(q35_park_store *st) {
+void qd_park_disk_close(qd_park_store *st) {
   if (!st)
     return;
   qp_private_close(&st->disk);
 }
 
-void q35_park_disk_save(q35_park_store *st, q35_stage_data_fn data_fn,
-                        const uint32_t *ids, uint32_t len, uint32_t chunk) {
+void qd_park_disk_save(qd_park_store *st, qd_stage_data_fn data_fn,
+                       const uint32_t *ids, uint32_t len, uint32_t chunk) {
   if (!st || !st->disk.store || !ids || !len || !chunk || (len % chunk) ||
       len > st->l.capacity)
     return;
@@ -330,13 +330,13 @@ void q35_park_disk_save(q35_park_store *st, q35_stage_data_fn data_fn,
   char err[160] = "";
   if (qp_store_put(st->disk.store, st->disk_key, ids, len, buf, total, err,
                    sizeof err) < 0)
-    fprintf(stderr, "Qwen3.5 prefix write failed: %s\n", err);
+    fprintf(stderr, "prefix write failed: %s\n", err);
   free(buf);
 }
 
-uint32_t q35_park_disk_resume(q35_park_store *st, q35_stage_data_fn data_fn,
-                              const uint32_t *ids, uint32_t limit,
-                              uint32_t chunk) {
+uint32_t qd_park_disk_resume(qd_park_store *st, qd_stage_data_fn data_fn,
+                             const uint32_t *ids, uint32_t limit,
+                             uint32_t chunk) {
   uint32_t n = 0;
   if (!st || !st->disk.store || !ids || !limit || !chunk ||
       qp_store_find_prefix(st->disk.store, st->disk_key, ids, limit, &n) != 1 ||
@@ -358,12 +358,12 @@ uint32_t q35_park_disk_resume(q35_park_store *st, q35_stage_data_fn data_fn,
   return ok ? n : 0;
 }
 
-size_t q35_park_turn_bytes(const q35_park_store *st, uint32_t rows) {
+size_t qd_park_turn_bytes(const qd_park_store *st, uint32_t rows) {
   size_t head = (size_t)st->l.vocab * 2u + sizeof(uint32_t);
   return (st->rolling_bytes - head) + st->kv_bytes_per_row * rows;
 }
 
-void q35_park_turn_transfer(const q35_park_store *st, q35_stage_data_fn data_fn,
-                            unsigned char *buf, uint32_t rows, int restore) {
+void qd_park_turn_transfer(const qd_park_store *st, qd_stage_data_fn data_fn,
+                           unsigned char *buf, uint32_t rows, int restore) {
   transfer_state(st, data_fn, buf, rows, restore, 0);
 }

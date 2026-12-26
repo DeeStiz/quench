@@ -6,7 +6,7 @@
 
 #include "block_draft.h"
 #include "lfm3_config.h"
-#include "qwen35_ops.h"
+#include "layer_ops.h"
 #include "scratch_pool.h"
 #include "vision.h"
 
@@ -22,10 +22,10 @@ enum {
 
 typedef struct {
   uint32_t op_norm, post_op_norm, ffn_norm, post_ffn_norm;
-  q35_matrix gate, up, down;
-  q35_matrix in, out; // convolution
+  qd_matrix gate, up, down;
+  qd_matrix in, out; // convolution
   uint32_t conv;
-  q35_matrix q, k, v, o, head_gate; // attention
+  qd_matrix q, k, v, o, head_gate; // attention
   uint32_t q_norm, k_norm;
 } lfm3_layer;
 
@@ -39,7 +39,7 @@ typedef struct lfm3_graph lfm3_graph;
 struct lfm3_graph {
   lfm3_config c;
   uint32_t capacity;
-  q35_matrix embed;
+  qd_matrix embed;
   uint32_t norm;
   lfm3_layer layer[LFM3_MAX_LAYERS];
   lfm3_state state[LFM3_MAX_LAYERS];

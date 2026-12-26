@@ -1,9 +1,9 @@
-"""Run src/qwen35_ops.metal kernels on MB-sized synthetic buffers and compare them
+"""Run src/layer_ops.metal kernels on MB-sized synthetic buffers and compare them
 with the MLX (CPU) references from tests/qwen35_ops_reference.py.
 
 Usage: python tests/qwen35_ops_test.py OPS_DIR build/stage_device.dylib build/stages.metallib
 
-Drives the op helpers in src/qwen35_ops.c through ctypes (numpy only; MLX is not
+Drives the op helpers in src/layer_ops.c through ctypes (numpy only; MLX is not
 imported in this GPU process). For BF16 outputs it reports the share of bit-equal
 values and the largest distance in BF16 steps (ulp); F32 state is compared by
 absolute difference. Each op has a tolerance; the run fails past it.
@@ -47,7 +47,7 @@ class Device:
         lib.stage_truncate_ops.argtypes = [U32]
         lib.qd_lookup.argtypes = [ct.c_char_p]
         lib.qd_lookup.restype = ct.POINTER(Signature)
-        assert lib.q35_ops_register() == 0
+        assert lib.qd_ops_register() == 0
         assert lib.stage_open(metallib.encode()) == 0, "cannot open Metal"
         self.ops = (Op * 64)()
         self.error = ct.create_string_buffer(256)
@@ -168,22 +168,22 @@ def main():
         if op == "rmsnorm":
             x, w = dev.buffer(A("x")), dev.buffer(A("w"))
             out = dev.buffer(nbytes=A("expect").nbytes)
-            dev.run(lambda g: L.q35_op_rmsnorm(g, x, w, out, c["n"], f32(c["eps"]), c["flags"],
-                                               c["vectors"], c["heads"], c["in_row"], c["in_head"],
-                                               c["out_row"], c["out_head"]))
+            dev.run(lambda g: L.qd_op_rmsnorm(g, x, w, out, c["n"], f32(c["eps"]), c["flags"],
+                                              c["vectors"], c["heads"], c["in_row"], c["in_head"],
+                                              c["out_row"], c["out_head"]))
             check(name, compare_bf16(dev.read(out, np.uint16), A("expect")), max_ulp=0)
         elif op == "add_rmsnorm":
             x, r, w = dev.buffer(A("x")), dev.buffer(A("r")), dev.buffer(A("w"))
             s, n = dev.buffer(nbytes=A("x").nbytes), dev.buffer(nbytes=A("x").nbytes)
             d = dev.buffer(nbytes=256)
-            dev.run(lambda g: L.q35_op_add_rmsnorm(g, x, r, 0, w, s, n, d, c["H"], f32(c["eps"]),
-                                                   1, c["rows"]))
+            dev.run(lambda g: L.qd_op_add_rmsnorm(g, x, r, 0, w, s, n, d, c["H"], f32(c["eps"]),
+                                                  1, c["rows"]))
             check(name + ".sum", compare_bf16(dev.read(s, np.uint16), A("expect_sum")), max_ulp=0)
             check(name, compare_bf16(dev.read(n, np.uint16), A("expect")), max_ulp=0)
         elif op == "rope":
             x = dev.buffer(A("x"))
-            dev.run(lambda g: L.q35_op_rope(g, x, c["heads"], c["head_stride"], c["row_stride"],
-                                            c["rot"], c["pos0"], f32(c["theta"]), c["rows"]))
+            dev.run(lambda g: L.qd_op_rope(g, x, c["heads"], c["head_stride"], c["row_stride"],
+                                           c["rot"], c["pos0"], f32(c["theta"]), c["rows"]))
             got = dev.read(x, np.uint16)
             xs = bf16_float(A("x")).astype(np.float64).reshape(c["rows"], c["heads"], -1)
             half = c["rot"] // 2
@@ -197,9 +197,9 @@ def main():
         elif op == "attention":
             q, kc, vc = dev.buffer(A("q")), dev.buffer(A("k_cache")), dev.buffer(A("v_cache"))
             out = dev.buffer(nbytes=A("expect").nbytes)
-            dev.run(lambda g: L.q35_op_attention(g, q, kc, vc, out, c["pos0"], c["rows"], c["cap"],
-                                                 c["heads"], c["kv_heads"], c["D"],
-                                                 f32(c["scale"]), c["kv_len"]))
+            dev.run(lambda g: L.qd_op_attention(g, q, kc, vc, out, c["pos0"], c["rows"], c["cap"],
+                                                c["heads"], c["kv_heads"], c["D"],
+                                                f32(c["scale"]), c["kv_len"]))
             got = dev.read(out, np.uint16)
             rows, hq, kvh, D = c["rows"], c["heads"], c["kv_heads"], c["D"]
             qf = bf16_float(A("q")).astype(np.float64).reshape(rows, hq, D)
@@ -218,25 +218,25 @@ def main():
         elif op == "kv_append":
             k, v = dev.buffer(A("k")), dev.buffer(A("v"))
             kc, vc = dev.buffer(nbytes=A("expect_k").nbytes), dev.buffer(nbytes=A("expect_v").nbytes)
-            dev.run(lambda g: L.q35_op_kv_append(g, k, v, kc, vc, c["start"], c["cap"],
-                                                 c["kv_heads"], c["D"], c["rows"]))
+            dev.run(lambda g: L.qd_op_kv_append(g, k, v, kc, vc, c["start"], c["cap"],
+                                                c["kv_heads"], c["D"], c["rows"]))
             check(name + ".k", compare_bf16(dev.read(kc, np.uint16), A("expect_k")), max_ulp=0)
             check(name + ".v", compare_bf16(dev.read(vc, np.uint16), A("expect_v")), max_ulp=0)
         elif op == "gate_mul":
             a, gt = dev.buffer(A("a")), dev.buffer(A("gate"))
             y = dev.buffer(nbytes=A("expect").nbytes)
-            dev.run(lambda g: L.q35_op_gate_mul(g, a, gt, y, c["width"], c["D"], c["g_row"],
-                                                c["g_head"], c["g_off"], c["rows"]))
+            dev.run(lambda g: L.qd_op_gate_mul(g, a, gt, y, c["width"], c["D"], c["g_row"],
+                                               c["g_head"], c["g_off"], c["rows"]))
             check(name, compare_bf16(dev.read(y, np.uint16), A("expect")), scale=2 ** -7)
         elif op == "swiglu":
             gt, up = dev.buffer(A("gate")), dev.buffer(A("up"))
             y = dev.buffer(nbytes=A("expect").nbytes)
-            dev.run(lambda g: L.q35_op_swiglu(g, gt, up, y, c["count"]))
+            dev.run(lambda g: L.qd_op_swiglu(g, gt, up, y, c["count"]))
             check(name, compare_bf16(dev.read(y, np.uint16), A("expect")), scale=2 ** -7)
         elif op == "conv_silu":
             x, w, st = dev.buffer(A("x")), dev.buffer(A("w")), dev.buffer(A("state"))
             y = dev.buffer(nbytes=A("expect").nbytes)
-            dev.run(lambda g: L.q35_op_conv_silu(g, x, w, st, y, c["rows"], c["C"], c["K"], c["C"]))
+            dev.run(lambda g: L.qd_op_conv_silu(g, x, w, st, y, c["rows"], c["C"], c["K"], c["C"]))
             check(name, compare_bf16(dev.read(y, np.uint16), A("expect")), scale=2 ** -7)
             check(name + ".state", compare_bf16(dev.read(st, np.uint16), A("expect_state")),
                   max_ulp=0)
@@ -244,16 +244,16 @@ def main():
             bufs = [dev.buffer(bf16_float(A(k)) if k == "A_log" else A(k))
                     for k in ("conv", "a", "b", "A_log", "dt_bias", "state")]
             y = dev.buffer(nbytes=A("expect").nbytes)
-            dev.run(lambda g: L.q35_op_gdn_recur(g, *bufs, y, c["rows"], c["Hk"], c["Hv"], c["Dk"],
-                                                 c["Dv"], c["x_row"], f32(c["eps"])))
+            dev.run(lambda g: L.qd_op_gdn_recur(g, *bufs, y, c["rows"], c["Hk"], c["Hv"], c["Dk"],
+                                                c["Dv"], c["x_row"], f32(c["eps"])))
             check(name, compare_bf16(dev.read(y, np.uint16), A("expect")), scale=2 ** -7)
             check(name + ".state", compare_f32(dev.read(bufs[5], np.float32), A("expect_state")),
                   scale=1e-2)
         elif op == "gated_rmsnorm":
             y, z, w = dev.buffer(A("y")), dev.buffer(A("z")), dev.buffer(A("w"))
             out = dev.buffer(nbytes=A("expect").nbytes)
-            dev.run(lambda g: L.q35_op_gated_rmsnorm(g, y, z, w, out, c["Dv"], f32(c["eps"]),
-                                                     c["heads"], c["z_row"], c["rows"]))
+            dev.run(lambda g: L.qd_op_gated_rmsnorm(g, y, z, w, out, c["Dv"], f32(c["eps"]),
+                                                    c["heads"], c["z_row"], c["rows"]))
             check(name, compare_bf16(dev.read(out, np.uint16), A("expect")), max_ulp=0)
         elif op == "loop_boundary":
             H, rows = c["H"], c["rows"]
@@ -262,18 +262,18 @@ def main():
             sc, dc = dev.buffer(A("scale")), dev.buffer(A("decay"))
             write = dev.buffer(nbytes=rows * H * 2)
             out1, out2 = dev.buffer(nbytes=rows * H * 2), dev.buffer(nbytes=rows * H * 2)
-            dev.run(lambda g: L.q35_op_loop_boundary(g, h, proj, write, init, sc, dc, out1, H, 1,
-                                                     c["ortho"], c["pos0"], f32(c["eps"]), rows))
+            dev.run(lambda g: L.qd_op_loop_boundary(g, h, proj, write, init, sc, dc, out1, H, 1,
+                                                    c["ortho"], c["pos0"], f32(c["eps"]), rows))
             check(name + ".write", compare_bf16(dev.read(write, np.uint16), A("expect_write")),
                   max_ulp=0)
             check(name + ".first", compare_bf16(dev.read(out1, np.uint16), A("expect")), max_ulp=0)
-            dev.run(lambda g: L.q35_op_loop_boundary(g, h2, proj, write, init, sc, dc, out2, H, 0,
-                                                     c["ortho"], c["pos0"], f32(c["eps"]), rows))
+            dev.run(lambda g: L.qd_op_loop_boundary(g, h2, proj, write, init, sc, dc, out2, H, 0,
+                                                    c["ortho"], c["pos0"], f32(c["eps"]), rows))
             check(name + ".later", compare_bf16(dev.read(out2, np.uint16), A("expect2")), max_ulp=0)
             # The chain with our projection: linear then boundary.
             pw = dev.buffer(A("proj_w"))
             p2 = dev.buffer(nbytes=rows * H * 2)
-            dev.run(lambda g: L.q35_op_linear(g, h, pw, p2, H, H, rows))
+            dev.run(lambda g: L.qd_op_linear(g, h, pw, p2, H, H, rows))
             got = dev.read(p2, np.uint16)
             exact = (bf16_float(A("h")).astype(np.float64).reshape(rows, H)
                      @ bf16_float(A("proj_w")).astype(np.float64).reshape(H, H).T)
@@ -290,7 +290,7 @@ def main():
         elif op == "linear":
             x, w = dev.buffer(A("x")), dev.buffer(A("w"))
             y = dev.buffer(nbytes=A("expect").nbytes)
-            dev.run(lambda g: L.q35_op_linear(g, x, w, y, c["K"], c["N"], c["M"]))
+            dev.run(lambda g: L.qd_op_linear(g, x, w, y, c["K"], c["N"], c["M"]))
             full = dev.read(y, np.uint16)
             exact = (bf16_float(A("x")).astype(np.float64).reshape(c["M"], c["K"])
                      @ bf16_float(A("w")).astype(np.float64).reshape(c["N"], c["K"]).T)
@@ -298,15 +298,15 @@ def main():
                          **versus_exact(full, A("expect"), exact)}, scale=2 ** -7)
             # Rows 100..399 through q35_linear_range land at the same columns, same bits.
             y2 = dev.buffer(nbytes=A("expect").nbytes)
-            dev.run(lambda g: L.q35_op_linear_range(g, x, w, y2, c["K"], 300, c["M"], 100, c["N"],
-                                                    100))
+            dev.run(lambda g: L.qd_op_linear_range(g, x, w, y2, c["K"], 300, c["M"], 100, c["N"],
+                                                   100))
             got = dev.read(y2, np.uint16).reshape(c["M"], c["N"])[:, 100:400]
             check(name + ".range_vs_full",
                   compare_bf16(got, full.reshape(c["M"], c["N"])[:, 100:400]), max_ulp=0)
         elif op == "embed":
             ids, table = dev.buffer(A("ids")), dev.buffer(A("table"))
             out = dev.buffer(nbytes=A("expect").nbytes)
-            dev.run(lambda g: L.q35_op_embed(g, ids, table, out, c["H"], c["rows"]))
+            dev.run(lambda g: L.qd_op_embed(g, ids, table, out, c["H"], c["rows"]))
             check(name, compare_bf16(dev.read(out, np.uint16), A("expect")), max_ulp=0)
 
     # Restricted argmax against numpy (first index among equal maxima).
@@ -324,8 +324,8 @@ def main():
     def argmax(allow_bits=None, block=None):
         allow = dev.buffer(allow_bits) if allow_bits is not None else 0
         lo, hi = block or (0, 0)
-        dev.run(lambda g: L.q35_op_argmax(g, lg, allow, pairs, tok, dummy, V, int(block is not None),
-                                          lo, hi))
+        dev.run(lambda g: L.qd_op_argmax(g, lg, allow, pairs, tok, dummy, V, int(block is not None),
+                                         lo, hi))
         return int(dev.read(tok, np.uint32, 1)[0])
 
     vals = bf16_float(top)

@@ -37,7 +37,7 @@ static const char *const ncm_kernels[] = {
 };
 
 int ncm_ops_register(void) {
-  if (q35_ops_register())
+  if (qd_ops_register())
     return -1;
   return qd_register_signatures(
       ncm_signatures, sizeof ncm_signatures / sizeof *ncm_signatures);
@@ -163,27 +163,27 @@ ncm_scratch_bytes ncm_scratch_size(const ncm_dims *d, uint32_t rows,
 
 #define B(...) ((const uint32_t[]){__VA_ARGS__})
 #define EMIT(g, k, bufs, params, gx, gy, gz, w)                                \
-  q35_emit((g), (k), bufs, (uint32_t)(sizeof(bufs) / sizeof(uint32_t)),        \
-           params, (uint32_t)(sizeof(params) / sizeof(uint32_t)), (gx), (gy),  \
-           (gz), (w))
+  qd_emit((g), (k), bufs, (uint32_t)(sizeof(bufs) / sizeof(uint32_t)),        \
+          params, (uint32_t)(sizeof(params) / sizeof(uint32_t)), (gx), (gy),  \
+          (gz), (w))
 
-static int fail(q35_graph *g, const char *why) {
+static int fail(qd_graph *g, const char *why) {
   if (!g->failed && g->error_size)
     snprintf(g->error, g->error_size, "%s", why);
   g->failed = 1;
   return -1;
 }
 
-static int matrix_ok(q35_matrix m) {
+static int matrix_ok(qd_matrix m) {
   return (m.bits == 4u || m.bits == 8u) && m.group == 64u;
 }
 
 // y[rows, N] = x[rows, K] . W^T, BF16 in and out. Above eight rows the staged
 // kernel reads and writes rows up to the next multiple of 16.
-static void linear(q35_graph *g, uint32_t x, q35_matrix w, uint32_t y,
+static void linear(qd_graph *g, uint32_t x, qd_matrix w, uint32_t y,
                    uint32_t K, uint32_t N, uint32_t rows, uint32_t mode) {
   if (mode == NCM_DECODE) {
-    q35_matrix_range(g, x, w, y, K, N, rows, 0, N, 0);
+    qd_matrix_range(g, x, w, y, K, N, rows, 0, N, 0);
     return;
   }
   EMIT(g, w.bits == 8u ? "affine_staged_q8" : "affine_staged_q4",
@@ -192,14 +192,14 @@ static void linear(q35_graph *g, uint32_t x, q35_matrix w, uint32_t y,
        128);
 }
 
-int ncm_emit_block(q35_graph *g, const ncm_dims *d, const ncm_weights *w,
+int ncm_emit_block(qd_graph *g, const ncm_dims *d, const ncm_weights *w,
                    const ncm_scratch *s, uint32_t streams_in,
                    uint32_t streams_mid, uint32_t out, uint32_t rows,
                    uint32_t mode) {
   return ncm_emit_halves(g, d, w, s, streams_in, streams_mid, out, rows, mode, NCM_WHOLE);
 }
 
-int ncm_emit_halves(q35_graph *g, const ncm_dims *d, const ncm_weights *w,
+int ncm_emit_halves(qd_graph *g, const ncm_dims *d, const ncm_weights *w,
                     const ncm_scratch *s, uint32_t streams_in,
                     uint32_t streams_mid, uint32_t out, uint32_t rows,
                     uint32_t mode, uint32_t halves) {
@@ -219,7 +219,7 @@ int ncm_emit_halves(q35_graph *g, const ncm_dims *d, const ncm_weights *w,
     return fail(g, "MoE: matrices must be 4- or 8-bit with groups of 64");
   uint32_t D = d->dim, L = d->latent, H = d->hidden, SH = d->shared_hidden;
   uint32_t E = d->experts, K = d->topk, slots = rows * K;
-  uint32_t eps = q35_f32_bits(d->eps), clamp = q35_f32_bits(d->clamp);
+  uint32_t eps = qd_f32_bits(d->eps), clamp = qd_f32_bits(d->clamp);
   if (halves & NCM_ROUTE)
     EMIT(g, "ncm_read_norm", B(streams_in, w->sc_read, w->sc_norm, s->sc),
          B(D, d->streams, eps), 1, rows, 1, 256);
@@ -235,7 +235,7 @@ int ncm_emit_halves(q35_graph *g, const ncm_dims *d, const ncm_weights *w,
       EMIT(g, "ncm_router_logits_bf16", B(s->sc, w->gate.weight, s->logits), B(D, E, rows),
            E / 8u, up(rows, 8), 1, 128);
     EMIT(g, "ncm_route", B(s->logits, w->router_bias, s->ids, s->wts),
-         B(E, K, q35_f32_bits(d->routed_scale)), 1, rows, 1, 512);
+         B(E, K, qd_f32_bits(d->routed_scale)), 1, rows, 1, 512);
     linear(g, s->sc, w->down, s->lat, D, L, rows, mode);
     if (mode == NCM_PREFILL)
       EMIT(g, "ncm_plan", B(s->ids, s->pos, s->runs), B(slots, E), 1, 1, 1, 512);

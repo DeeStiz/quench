@@ -1,10 +1,10 @@
 # Gemma 4 decode steps: src/gemma4_step.c builds their graph from the kernels of
-# src/gemma4_step.metal and the ones of src/qwen35_step.metal.
+# src/gemma4_step.metal and the ones of src/step_ops.metal.
 ENGINE_SOURCES += src/gemma4_step.c
 STAGE_AIR += build/gemma4_step.air
 
 build/gemma4_step_graph_test: $$(call qd_objects,tests/gemma4_step_graph_test.c src/gemma4_step.c \
-    src/qwen35_step.c) $(QWEN35_OPS) Makefile | build
+    src/step_ops.c) $(QWEN35_OPS) Makefile | build
 	$(CC) $(LDFLAGS) $(filter-out Makefile,$^) $(JSON_LIBS) -lm -o $@
 
 .PHONY: gemma4-step-graph-test

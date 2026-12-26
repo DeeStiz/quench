@@ -3,7 +3,7 @@
 
 #include <stdio.h>
 
-static int packed_bytes(void *context, q35_matrix *w, const char *name, uint32_t rows,
+static int packed_bytes(void *context, qd_matrix *w, const char *name, uint32_t rows,
                         uint32_t columns) {
   uint64_t n = (uint64_t)rows * columns;
   (void)name;

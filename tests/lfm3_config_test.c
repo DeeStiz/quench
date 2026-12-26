@@ -212,7 +212,7 @@ static uint32_t count_ops(const qd_op *ops, uint32_t n, const char *kernel) {
   return found;
 }
 
-static int number_packed(void *context, q35_matrix *w, const char *name, uint32_t rows,
+static int number_packed(void *context, qd_matrix *w, const char *name, uint32_t rows,
                          uint32_t columns) {
   int *next = context;
   assert(w->bits == BLOCK_DRAFT_BITS && !block_draft_stored(name) && rows && columns);
@@ -287,9 +287,9 @@ static void check_graph(const char *dir, const char *draft_dir) {
                                          sizeof g->error));
   // Layers may differ in format: a packed MLP first, then BF16, then one whose
   // gate and up projection differ. Those two take the separate projections.
-  g->layer[0].gate = g->layer[0].up = (q35_matrix){.bits = 4, .group = 32};
-  g->layer[2].gate = (q35_matrix){.bits = 4, .group = 32};
-  g->layer[2].up = (q35_matrix){.bits = 8, .group = 32};
+  g->layer[0].gate = g->layer[0].up = (qd_matrix){.bits = 4, .group = 32};
+  g->layer[2].gate = (qd_matrix){.bits = 4, .group = 32};
+  g->layer[2].up = (qd_matrix){.bits = 8, .group = 32};
   assert(!lfm3_graph_build(g, 0, 64, 1, ops, LFM3_MAX_OPS, &n));
   assert(count_ops(ops, n, "affine_staged_rows_q4_glu") == 1);
   assert(count_ops(ops, n, "q35_swiglu") == LAYERS - 1);

@@ -136,16 +136,16 @@ enum { MAX_OPS = 64 };
 static qd_op ops[MAX_OPS];
 static char error[160];
 
-static q35_graph graph(void) {
+static qd_graph graph(void) {
   memset(ops, 0, sizeof ops);
   error[0] = 0;
-  q35_graph g = {ops, 0, MAX_OPS, 0, error, sizeof error};
+  qd_graph g = {ops, 0, MAX_OPS, 0, error, sizeof error};
   return g;
 }
 
 static void residual_ops(void) {
-  q35_graph g = graph();
-  q35_matrix table = {10, 11, 12, 4, 64};
+  qd_graph g = graph();
+  qd_matrix table = {10, 11, 12, 4, 64};
   CHECK(ncr_emit_embed(&g, &res, 1, table, 2, 7) == 0);
   CHECK(g.count == 1 && !strcmp(ops[0].kernel, "ncr_embed"));
   CHECK(ops[0].buffers[0] == 1 && ops[0].buffers[1] == 10 &&
@@ -205,7 +205,7 @@ static void residual_ops(void) {
 
   // Refusals.
   g = graph();
-  q35_matrix t6 = {10, 11, 12, 6, 64};
+  qd_matrix t6 = {10, 11, 12, 6, 64};
   CHECK(ncr_emit_embed(&g, &res, 1, t6, 2, 7) == -1 && strstr(error, "embedding"));
   g = graph();
   CHECK(ncr_emit_write(&g, &res, 3, 4, 1, 5, 6, 7, 0) == -1 &&
@@ -251,14 +251,14 @@ static ncr_block block(uint32_t mixer, uint32_t ffn) {
   return b;
 }
 
-static int find(const q35_graph *g, const char *kernel, uint32_t from) {
+static int find(const qd_graph *g, const char *kernel, uint32_t from) {
   for (uint32_t i = from; i < g->count; ++i)
     if (!strcmp(ops[i].kernel, kernel))
       return (int)i;
   return -1;
 }
 
-static void barriers(const q35_graph *g) {
+static void barriers(const qd_graph *g) {
   uint8_t plan[MAX_OPS];
   CHECK(qd_plan_ops(ops, g->count, plan) == 0);
   // Every writer waits for the op before it (the update), and the first op
@@ -288,7 +288,7 @@ static void blocks(void) {
   (void)gsp;
   // GDP alone: reader, ten GDP ops, writer in place.
   ncr_block b = block(NCR_MIX_GDP, NCR_FFN_NONE);
-  q35_graph g = graph();
+  qd_graph g = graph();
   CHECK(ncr_emit_block(&g, &model, &b, &rs, STREAMS, 0, 100, NCR_PREFILL) == 0);
   CHECK(g.count == ncr_block_ops(&model, &b, 0, 100, NCR_PREFILL));
   CHECK(g.count == 2 + NCG_OPS_PER_BLOCK);

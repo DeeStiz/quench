@@ -39,7 +39,7 @@ static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
 // Latent attention and experts take packed matrices only. Which width they have
 // makes no difference to the scratch.
 static void pack_placeholders(qd_decoder_graph *g) {
-  const q35_matrix w = {.bits = 4, .group = 64};
+  const qd_matrix w = {.bits = 4, .group = 64};
   for (uint32_t i = 0; i < g->c.layers; ++i) {
     qd_latent_layer *a = &g->layer[i].latent;
     qd_expert_layer *e = &g->layer[i].experts;
@@ -68,7 +68,7 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   qd_plan_add(p, &p->state, qd_pg((uint64_t)rows * c.vocab * 2u));
   uint32_t work = qd_work_rows(chunk, rows, cap);
   p->state += qd_pg((uint64_t)work * 4u) + qd_pg(256) + qd_pg(64) + qd_pg(qd_decoder_rotary(&c) * 2u) +
-              qd_pg((c.vocab + Q35_ARGMAX_SPAN - 1u) / Q35_ARGMAX_SPAN * 8u) +
+              qd_pg((c.vocab + QD_ARGMAX_SPAN - 1u) / QD_ARGMAX_SPAN * 8u) +
               2u * qd_pg(rows * 64u * 4u) + qd_pg(rows * 4u);
 
   qd_decoder_graph *g = calloc(1, sizeof *g);

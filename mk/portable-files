@@ -64,7 +64,7 @@ src/gemma4_scratch.h
 src/gemma4_table.c
 src/gemma4_table.h
 src/decode_graph.h
-src/qwen35_ops.h
+src/layer_ops.h
 src/dflash_check.c
 src/dflash.h
 src/qwen4_config.c
@@ -101,11 +101,11 @@ tests/server_queue_test.c
 src/nemotron_h_graph.c
 src/nemotron_h_graph.h
 src/decode_graph.c
-src/qwen35_ops.c
+src/layer_ops.c
 src/qwen35_forward.c
 src/qwen35_forward.h
-src/qwen35_step.c
-src/qwen35_step.h
+src/step_ops.c
+src/step_ops.h
 src/gemma4_step.c
 src/gemma4_step.h
 src/gemma4_step.metal
@@ -310,10 +310,10 @@ src/gemma4_park.c
 src/gemma4_park.h
 src/nemotron_h_park.c
 src/nemotron_h_park.h
-src/qwen35_park.c
-src/qwen35_park.h
+src/conversation_park.c
+src/conversation_park.h
 mk/qwen35_formats.mk
-mk/qwen35_park.mk
+mk/conversation_park.mk
 src/target_sampling.c
 src/decode_loop.c
 src/decode_loop_internal.h
@@ -348,7 +348,7 @@ tests/gemma4_park_test.c
 tests/gemma4_step_graph_test.c
 tests/nemotron_h_park_test.c
 tests/qwen35_formats_test.c
-tests/qwen35_park_test.c
+tests/conversation_park_test.c
 tests/http_body_test.c
 tests/qwen4_sampler_test.c
 tests/dflash_config_test.c

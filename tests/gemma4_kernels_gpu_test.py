@@ -38,7 +38,7 @@ class Signature(ct.Structure):
 
 
 class Handles(ct.Structure):
-    """q35_matrix"""
+    """qd_matrix"""
     _fields_ = [(f, U) for f in ("weight", "scales", "biases", "bits", "group")]
 
 
@@ -49,7 +49,7 @@ class Layer(ct.Structure):
 
 
 class Graph(ct.Structure):
-    """q35_graph"""
+    """qd_graph"""
     _fields_ = [("ops", ct.POINTER(Op)), ("count", U), ("max", U), ("failed", ct.c_int),
                 ("error", ct.c_void_p), ("error_size", ct.c_size_t)]
 

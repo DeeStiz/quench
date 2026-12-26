@@ -5,7 +5,7 @@
 #define QUENCH_GEMMA4_MOE_H
 
 #include "gemma4_config.h"
-#include "qwen35_ops.h"
+#include "layer_ops.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -43,7 +43,7 @@ int gemma4_moe_alloc(const gemma4_config *c, uint32_t chunk,
 //   h1_in     : [m, H] post_feedforward_layernorm_1(mlp(pre_ff(x_in)))
 //   work_buf  : [m, H] scratch buffer (receives raw expert output, then h1 + h2)
 // On return, work_buf holds h1 + post_feedforward_layernorm_2(experts(pre_ff2(x_in))).
-void gemma4_moe_emit(q35_graph *g, const gemma4_config *c,
+void gemma4_moe_emit(qd_graph *g, const gemma4_config *c,
                      const gemma4_moe_layer *ml, const gemma4_moe_scratch *s,
                      uint32_t x_in, uint32_t h1_in, uint32_t work_buf,
                      uint32_t m, uint32_t pos);

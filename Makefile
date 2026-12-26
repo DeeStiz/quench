@@ -62,8 +62,8 @@ CHAT_SOURCES := src/chat.c src/chat_qwen4.c src/chat_inkling2.c src/chat_nemotro
   src/chat_template.c src/jinja_parse.c src/jinja_value.c src/jinja_render.c src/jinja_builtins.c
 CHAT := $(addprefix $(OBJ)/,$(addsuffix .o,$(basename $(CHAT_SOURCES)))) $(TOKENIZER)
 CHECKPOINT := $(OBJ)/src/checkpoint.o $(GGUF)
-# The op helpers of src/qwen35_ops.h, which other families use too.
-QWEN35_OPS := $(addprefix $(OBJ)/src/,qwen35_ops.o affine_format.o decode_graph.o)
+# The op helpers of src/layer_ops.h, which other families use too.
+QWEN35_OPS := $(addprefix $(OBJ)/src/,layer_ops.o affine_format.o decode_graph.o)
 # build/quench check: the memory planner (pure C) and a hardware probe that
 # uses Metal on macOS and the OS elsewhere (docs/memory-planning.md).
 PLAN_SOURCES := src/park_store.c src/check.c src/model_plan.c src/plan_qwen4.c src/plan_inkling2.c \
@@ -71,8 +71,8 @@ PLAN_SOURCES := src/park_store.c src/check.c src/model_plan.c src/plan_qwen4.c s
   src/provider_policy.c src/model_family.c src/model_dirs.c $(GGUF_SOURCES) \
   src/nemotron_h_config.c src/qwen35_config.c src/inkling2_config.c src/gemma4_config.c src/gemma4_step.c src/gemma4_table.c \
   src/dflash_check.c src/qwen4_config.c src/dspark_check.c src/bind_layout.c src/weight_read.c \
-  src/scratch_pool.c src/decode_graph.c src/decode_build.c src/decode_build_layers.c src/decode_build_draft.c src/nemotron_h_graph.c src/qwen35_ops.c \
-  src/qwen35_forward.c src/qwen35_step.c src/inkling2_graph.c src/qwen3_tts_config.c \
+  src/scratch_pool.c src/decode_graph.c src/decode_build.c src/decode_build_layers.c src/decode_build_draft.c src/nemotron_h_graph.c src/layer_ops.c \
+  src/qwen35_forward.c src/step_ops.c src/inkling2_graph.c src/qwen3_tts_config.c \
   src/mistral5_config.c src/plan_mistral5.c src/nemochonk_graph.c src/nemochonk_residual.c \
   src/nemochonk_experts.c src/expert_store.c \
   src/nemochonk_gdp.c src/nemochonk_attn.c src/nemochonk_moe.c \
@@ -211,7 +211,7 @@ scratch-pool-test: build/scratch_pool_test
 # The adapters' graph builders, which quench check runs for scratch, against
 # the bytes their engines reported.
 GRAPH_SCRATCH := $(addprefix $(OBJ)/src/,scratch_pool.o decode_graph.o \
-  nemotron_h_graph.o nemotron_h_config.o qwen35_forward.o qwen35_ops.o qwen35_step.o qwen35_config.o \
+  nemotron_h_graph.o nemotron_h_config.o qwen35_forward.o layer_ops.o step_ops.o qwen35_config.o \
   block_draft.o muse_glimmer_graph.o int8_prefill.o hardware_common.o affine_format.o inkling2_graph.o inkling2_config.o) $(CHECKPOINT)
 build/graph_scratch_test: $(OBJ)/tests/graph_scratch_test.o $(GRAPH_SCRATCH)
 	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -lm -o $@

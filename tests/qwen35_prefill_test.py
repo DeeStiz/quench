@@ -38,12 +38,12 @@ def errors(got, want):
 def main():
     dev = Device(sys.argv[1], sys.argv[2])
     L, rng, failed = dev.lib, np.random.default_rng(7), 0
-    L.q35_matrix_staged.argtypes = [ct.c_void_p, U32, Matrix] + [U32] * 6
-    L.q35_glu_staged.argtypes = [ct.c_void_p, U32, Matrix, Matrix] + [U32] * 4
-    L.q35_op_swiglu.argtypes = [ct.c_void_p] + [U32] * 4
-    L.q35_op_attention.argtypes = [ct.c_void_p] + [U32] * 10 + [ct.c_float, U32]
-    L.q35_op_attention_prefill.argtypes = [ct.c_void_p] + [U32] * 10 + [ct.c_float]
-    L.q35_op_attention.restype = L.q35_op_swiglu.restype = None
+    L.qd_matrix_staged.argtypes = [ct.c_void_p, U32, Matrix] + [U32] * 6
+    L.qd_glu_staged.argtypes = [ct.c_void_p, U32, Matrix, Matrix] + [U32] * 4
+    L.qd_op_swiglu.argtypes = [ct.c_void_p] + [U32] * 4
+    L.qd_op_attention.argtypes = [ct.c_void_p] + [U32] * 10 + [ct.c_float, U32]
+    L.qd_op_attention_prefill.argtypes = [ct.c_void_p] + [U32] * 10 + [ct.c_float]
+    L.qd_op_attention.restype = L.qd_op_swiglu.restype = None
 
     def report(case, ours, rows, ok=True):
         nonlocal failed
@@ -66,22 +66,22 @@ def main():
             x = dev.buffer(xs)
             stride, col = N + 96, 32
             y = dev.buffer(np.full((M + 2) * stride, CANARY, np.uint16))
-            dev.run(emit(L.q35_matrix_staged, x, W.matrix(), y, K, N, M, stride, col))
+            dev.run(emit(L.qd_matrix_staged, x, W.matrix(), y, K, N, M, stride, col))
             grid = dev.read(y, np.uint16).reshape(M + 2, stride)
             clean = grid.copy()
             clean[:M, col:col + N] = CANARY
             r = dev.buffer(nbytes=M * N * 2)
-            dev.run(lambda g: L.q35_matrix_range(g, x, W.matrix(), r, K, N, M, 0, N, 0))
+            dev.run(lambda g: L.qd_matrix_range(g, x, W.matrix(), r, K, N, M, 0, N, 0))
             want = fx @ w.T
             report(f"q{bits} g{group} {K}x{N} M={M}", errors(grid[:M, col:col + N], want),
                    errors(dev.read(r, np.uint16), want), (clean == CANARY).all())
             # GLU against the two row projections and q35_swiglu.
             y = dev.buffer(np.full((M + 2) * N, CANARY, np.uint16))
-            dev.run(emit(L.q35_glu_staged, x, W.matrix(), U.matrix(), y, K, N, M))
+            dev.run(emit(L.qd_glu_staged, x, W.matrix(), U.matrix(), y, K, N, M))
             got = dev.read(y, np.uint16)
             r2, act = dev.buffer(nbytes=M * N * 2), dev.buffer(nbytes=M * N * 2)
-            dev.run(lambda g: L.q35_matrix_range(g, x, U.matrix(), r2, K, N, M, 0, N, 0))
-            dev.run(lambda g: L.q35_op_swiglu(g, r, r2, act, M * N))
+            dev.run(lambda g: L.qd_matrix_range(g, x, U.matrix(), r2, K, N, M, 0, N, 0))
+            dev.run(lambda g: L.qd_op_swiglu(g, r, r2, act, M * N))
             want = want / (1 + np.exp(-want)) * (fx @ u.T)
             report(f"q{bits} g{group} {K}x{N} M={M} glu", errors(got[:M * N], want),
                    errors(dev.read(act, np.uint16), want), (got[M * N:] == CANARY).all())
@@ -107,8 +107,8 @@ def main():
         n = rows * heads * D
         a, b = dev.buffer(np.full(n + 4096, CANARY, np.uint16)), dev.buffer(nbytes=n * 2)
         args = (pos0, rows, cap, heads, kvh, D, scale)
-        dev.run(emit(L.q35_op_attention_prefill, qb, kb, vb, a, *args))
-        dev.run(lambda g: L.q35_op_attention(g, qb, kb, vb, b, *args, 0))
+        dev.run(emit(L.qd_op_attention_prefill, qb, kb, vb, a, *args))
+        dev.run(lambda g: L.qd_op_attention(g, qb, kb, vb, b, *args, 0))
         got = dev.read(a, np.uint16)
         report(f"attention heads={heads}/{kvh} pos0={pos0} rows={rows}", errors(got[:n], want),
                errors(dev.read(b, np.uint16), want), (got[n:] == CANARY).all())
@@ -118,10 +118,10 @@ def main():
     dev.graph.count = 0
     for M, K, N, bits in ((15, 1024, 64, 4), (64, 1056, 64, 4), (64, 1024, 48, 4), (64, 1024, 64, 0)):
         m = Matrix(1, 1, 1, bits, 64)
-        assert L.q35_matrix_staged(g, 1, m, 1, K, N, M, N, 0) == -1
-        assert L.q35_glu_staged(g, 1, m, m, 1, K, N, M) == -1
-    assert L.q35_op_attention_prefill(g, 1, 1, 1, 1, 0, 15, 64, 8, 2, 256, 1.0) == -1
-    assert L.q35_op_attention_prefill(g, 1, 1, 1, 1, 0, 64, 64, 8, 2, 128, 1.0) == -1
+        assert L.qd_matrix_staged(g, 1, m, 1, K, N, M, N, 0) == -1
+        assert L.qd_glu_staged(g, 1, m, m, 1, K, N, M) == -1
+    assert L.qd_op_attention_prefill(g, 1, 1, 1, 1, 0, 15, 64, 8, 2, 256, 1.0) == -1
+    assert L.qd_op_attention_prefill(g, 1, 1, 1, 1, 0, 64, 64, 8, 2, 128, 1.0) == -1
     assert dev.graph.count == 0
     print("failed", failed)
     return failed != 0

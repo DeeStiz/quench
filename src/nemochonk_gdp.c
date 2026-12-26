@@ -23,7 +23,7 @@ static const char *const ncg_kernels[] = {
 };
 
 int ncg_ops_register(void) {
-  if (q35_ops_register())
+  if (qd_ops_register())
     return -1;
   return qd_register_signatures(
       ncg_signatures, sizeof ncg_signatures / sizeof *ncg_signatures);
@@ -92,20 +92,20 @@ ncg_scratch_bytes ncg_scratch_size(const ncg_dims *d, uint32_t rows) {
 
 #define B(...) ((const uint32_t[]){__VA_ARGS__})
 #define EMIT(g, k, bufs, params, gx, gy, gz, w)                                \
-  q35_emit((g), (k), bufs, (uint32_t)(sizeof(bufs) / sizeof(uint32_t)),        \
-           params, (uint32_t)(sizeof(params) / sizeof(uint32_t)), (gx), (gy),  \
-           (gz), (w))
+  qd_emit((g), (k), bufs, (uint32_t)(sizeof(bufs) / sizeof(uint32_t)),        \
+          params, (uint32_t)(sizeof(params) / sizeof(uint32_t)), (gx), (gy),  \
+          (gz), (w))
 
 static uint32_t up(uint32_t n, uint32_t d) { return (n + d - 1u) / d; }
 
-static int fail(q35_graph *g, const char *why) {
+static int fail(qd_graph *g, const char *why) {
   if (!g->failed && g->error_size)
     snprintf(g->error, g->error_size, "%s", why);
   g->failed = 1;
   return -1;
 }
 
-static int check_mode(q35_graph *g, const ncg_dims *d, uint32_t rows,
+static int check_mode(qd_graph *g, const ncg_dims *d, uint32_t rows,
                       uint32_t mode) {
   char why[96];
   if (g->failed)
@@ -123,7 +123,7 @@ static int check_mode(q35_graph *g, const ncg_dims *d, uint32_t rows,
   return 0;
 }
 
-int ncg_emit_recurrence(q35_graph *g, const ncg_dims *d, const ncg_weights *w,
+int ncg_emit_recurrence(qd_graph *g, const ncg_dims *d, const ncg_weights *w,
                         const ncg_scratch *s, const ncg_cache *c,
                         uint32_t rows, uint32_t mode) {
   if (check_mode(g, d, rows, mode))
@@ -144,7 +144,7 @@ int ncg_emit_recurrence(q35_graph *g, const ncg_dims *d, const ncg_weights *w,
   return g->failed ? -1 : 0;
 }
 
-int ncg_emit_block(q35_graph *g, const ncg_dims *d, const ncg_weights *w,
+int ncg_emit_block(qd_graph *g, const ncg_dims *d, const ncg_weights *w,
                    const ncg_scratch *s, const ncg_cache *c, uint32_t x,
                    uint32_t out, uint32_t rows, uint32_t mode) {
   if (check_mode(g, d, rows, mode))
@@ -152,13 +152,13 @@ int ncg_emit_block(q35_graph *g, const ncg_dims *d, const ncg_weights *w,
   uint32_t H = d->heads, Dk = d->key_dim, Dv = d->value_dim,
            J = d->householder, K = d->dim;
   uint32_t C = ncg_channels(d), gates = ncg_gate_width(d), o = H * Dv;
-  q35_matrix_project(g, x, w->wq, s->qkv, K, H * Dk, rows, 0, C, 0);
-  q35_matrix_project(g, x, w->wk, s->qkv, K, H * J * Dk, rows, w->row.wk, C, H * Dk);
-  q35_matrix_project(g, x, w->wv, s->qkv, K, H * J * Dv, rows, w->row.wv, C,
+  qd_matrix_project(g, x, w->wq, s->qkv, K, H * Dk, rows, 0, C, 0);
+  qd_matrix_project(g, x, w->wk, s->qkv, K, H * J * Dk, rows, w->row.wk, C, H * Dk);
+  qd_matrix_project(g, x, w->wv, s->qkv, K, H * J * Dv, rows, w->row.wv, C,
                    H * Dk * (1u + J));
-  q35_matrix_project(g, x, w->w_decay, s->ab, K, H, rows, 0, gates, 0);
-  q35_matrix_project(g, x, w->w_beta, s->ab, K, H * J, rows, w->row.w_beta, gates, H);
-  q35_matrix_project(g, x, w->wo_gate, s->z, K, o, rows, w->row.wo_gate, o, 0);
+  qd_matrix_project(g, x, w->w_decay, s->ab, K, H, rows, 0, gates, 0);
+  qd_matrix_project(g, x, w->w_beta, s->ab, K, H * J, rows, w->row.w_beta, gates, H);
+  qd_matrix_project(g, x, w->wo_gate, s->z, K, o, rows, w->row.wo_gate, o, 0);
   int capture = (mode & NCG_CAPTURE) != 0;
   EMIT(g, "ncg_conv",
        B(s->qkv, c->conv, w->conv_w, s->conv_out, c->conv,
@@ -167,12 +167,12 @@ int ncg_emit_block(q35_graph *g, const ncg_dims *d, const ncg_weights *w,
   if (ncg_emit_recurrence(g, d, w, s, c, rows, mode))
     return -1;
   EMIT(g, "ncg_gate_norm", B(s->y, s->z, w->o_norm, s->normed),
-       B(H, Dv, o, q35_f32_bits(d->eps)), H, rows, 1, 32);
-  q35_matrix_project(g, s->normed, w->wo, out, o, K, rows, 0, K, 0);
+       B(H, Dv, o, qd_f32_bits(d->eps)), H, rows, 1, 32);
+  qd_matrix_project(g, s->normed, w->wo, out, o, K, rows, 0, K, 0);
   return g->failed ? -1 : 0;
 }
 
-int ncg_emit_restore(q35_graph *g, const ncg_dims *d, const ncg_cache *c,
+int ncg_emit_restore(qd_graph *g, const ncg_dims *d, const ncg_cache *c,
                      uint32_t accepted) {
   char why[96];
   if (g->failed)

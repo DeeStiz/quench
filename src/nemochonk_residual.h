@@ -29,7 +29,7 @@
 #include "nemochonk_attn.h"
 #include "nemochonk_gdp.h"
 #include "nemochonk_moe.h"
-#include "qwen35_ops.h"
+#include "layer_ops.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -55,20 +55,20 @@ const char *const *ncr_ops_kernels(uint32_t *count);
 
 // The streams [rows, S, dim]: every stream of row r = the affine embedding
 // row ids[r] (4 or 8 bits, group 64), fma(code, scale, bias) in F32.
-int ncr_emit_embed(q35_graph *g, const ncr_dims *d, uint32_t ids,
-                   q35_matrix table, uint32_t streams, uint32_t rows);
+int ncr_emit_embed(qd_graph *g, const ncr_dims *d, uint32_t ids,
+                   qd_matrix table, uint32_t streams, uint32_t rows);
 // out BF16 [rows, dim] = rmsnorm(read(streams)) * norm (ncm_read_norm).
-int ncr_emit_read_norm(q35_graph *g, const ncr_dims *d, uint32_t streams,
+int ncr_emit_read_norm(qd_graph *g, const ncr_dims *d, uint32_t streams,
                        uint32_t read_logit, uint32_t norm, uint32_t out,
                        uint32_t rows);
 // dst = keep * src + wr * update; update BF16 (update_f32 0) or F32.
 // dst may be src.
-int ncr_emit_write(q35_graph *g, const ncr_dims *d, uint32_t src,
+int ncr_emit_write(qd_graph *g, const ncr_dims *d, uint32_t src,
                    uint32_t update, uint32_t update_f32, uint32_t write_logit,
                    uint32_t keep_logit, uint32_t dst, uint32_t rows);
 // pre F32 [rows, dim] = read(streams) with the readout logits (before the
 // final norm); out BF16 [rows, dim] = rmsnorm(pre) * norm, the head's input.
-int ncr_emit_readout(q35_graph *g, const ncr_dims *d, uint32_t streams,
+int ncr_emit_readout(qd_graph *g, const ncr_dims *d, uint32_t streams,
                      uint32_t read_logit, uint32_t norm, uint32_t pre,
                      uint32_t out, uint32_t rows);
 
@@ -79,7 +79,7 @@ typedef struct {
 } ncr_connection;
 
 typedef struct {
-  q35_matrix w1, w2; // [dense_hidden, dim] and [dim, dense_hidden], 4/8 bits g64
+  qd_matrix w1, w2; // [dense_hidden, dim] and [dim, dense_hidden], 4/8 bits g64
 } ncr_dense_weights;
 
 enum { NCR_MIX_GDP = 0, NCR_MIX_ATTN = 1 };
@@ -128,7 +128,7 @@ enum { NCR_PREFILL = 0, NCR_DECODE = 1, NCR_CAPTURE = 2 };
 // The dense FFN on x (already read and normed): w1, the clamped squared ReLU,
 // w2, BF16 out. NCR_DECODE (rows <= 8) uses q35_affine_linear, NCR_PREFILL
 // affine_staged_q4/q8 over rows padded to 16.
-int ncr_emit_dense(q35_graph *g, const ncr_dims *d, const ncr_dense_weights *w,
+int ncr_emit_dense(qd_graph *g, const ncr_dims *d, const ncr_dense_weights *w,
                    uint32_t x, uint32_t mid, uint32_t out, uint32_t rows,
                    uint32_t mode);
 
@@ -141,14 +141,14 @@ uint32_t ncr_block_ops(const ncr_model_dims *d, const ncr_block *b,
 // or NCR_DECODE (1 to 8 rows), optionally | NCR_CAPTURE (decode only: the GDP
 // mixer writes per-row checkpoints for MTP rollback). Returns 0, or -1
 // (g->failed set).
-int ncr_emit_block(q35_graph *g, const ncr_model_dims *d, const ncr_block *b,
+int ncr_emit_block(qd_graph *g, const ncr_model_dims *d, const ncr_block *b,
                    const ncr_scratch *s, uint32_t streams, uint32_t pos0,
                    uint32_t rows, uint32_t mode);
 // A MoE block that routes before its mixer runs, with the same result. cut gets
 // g->count after the routing and after the mixer: the experts must be in memory
 // from the second on. The MoE scratch ids, wts, lat, normed, pos and runs and s->upd
 // must not share memory with the mixer's scratch.
-int ncr_emit_split_block(q35_graph *g, const ncr_model_dims *d, const ncr_block *b,
+int ncr_emit_split_block(qd_graph *g, const ncr_model_dims *d, const ncr_block *b,
                          const ncr_scratch *s, uint32_t streams, uint32_t pos0,
                          uint32_t rows, uint32_t mode, uint32_t cut[2]);
 

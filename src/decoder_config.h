@@ -80,7 +80,7 @@ int qd_decoder_matrix_format(uint32_t dtype, uint64_t columns, uint32_t scale_dt
 
 // Every tensor that the config calls for by name, type and shape, and no others.
 // Sets steps: one-row steps and verify blocks can take the kernels of
-// src/qwen35_step.h, which want BF16 or 4 or 8-bit codes (any width with latent
+// src/step_ops.h, which want BF16 or 4 or 8-bit codes (any width with latent
 // attention, which has no other path), and one type for all scales and biases:
 // f16 says which. They load whole words, so weights at offsets not divisible by
 // 8, or tables at odd ones, also set copied. MLX files have either, by the

@@ -1,7 +1,7 @@
 // What the engines that run whole rows share (src/decoder.c, src/lfm3.c): forward
 // passes with the next row encoded early, prefill, and pausing and resuming a
 // reply. A rejected draft row needs no undo: the next block starts at an earlier
-// position. Conversations are kept by the Qwen3.5 store (qwen35_park.h).
+// position. Conversations are kept by the shared store (conversation_park.h).
 //
 // An engine embeds a qd_rows, fills it in when it opens, and keeps its own graph,
 // weights and decode loop.
@@ -12,7 +12,7 @@
 #include "engine.h"
 #include "graph_cache.h"
 #include "logit_sampler.h"
-#include "qwen35_park.h"
+#include "conversation_park.h"
 #include "turn_state.h"
 
 #include <stddef.h>
@@ -42,7 +42,7 @@ typedef struct {
   int reusing; // the current request tracks the live conversation
   double bind_s, prewarm_s, gpu_seconds;
   uint32_t pos;
-  q35_park_store park;
+  qd_park_store park;
   qd_copier copier;
   uint32_t *history; // prompt and output IDs of the current request
   qd_op *ops;

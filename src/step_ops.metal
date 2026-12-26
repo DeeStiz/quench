@@ -1,6 +1,6 @@
-// Qwen3.5 decode kernels (prefix q35_step_, src/qwen35_step.c): one row at a
+// Decode kernels (prefix q35_step_, from Qwen3.5; src/step_ops.c): one row at a
 // time, or a copied-draft verify block of up to eight rows. Prefill chunks use
-// src/qwen35_ops.metal and src/qwen35_prefill.metal.
+// src/layer_ops.metal and src/layer_prefill.metal.
 //
 // A decode step is a long chain of short dispatches, and each link costs a
 // barrier. So the small operations run inside the projections beside them:
@@ -133,7 +133,7 @@ static inline void step_residual(device const B *x, device const uint *w,
 // ---- GatedDeltaNet: projection, causal depthwise convolution, SiLU ------------------
 // v = bf16(inverse RMS * scaled . W) is the new row of the convolution window;
 // y = bf16(silu(conv(window))) and the state keeps the last taps - 1 rows
-// (src/qwen35_ops.metal, q35_conv_silu). A verify block also stores v, from
+// (src/layer_ops.metal, q35_conv_silu). A verify block also stores v, from
 // which a rollback rebuilds the state.
 // p: K, C, rows, group, eps_bits, taps (<= 8).
 template <uint BITS, uint ROWS, uint COLS>
@@ -261,7 +261,7 @@ QD_GGML_TYPES(X)
 // ---- GatedDeltaNet: recurrence and gated norm -----------------------------------------
 // One value head per threadgroup (128 value rows of 128 key channels, eight
 // value rows at a time in each SIMD group's registers), as q35_gdn_recur in
-// src/qwen35_ops.metal but with F32 between the operations:
+// src/layer_ops.metal but with F32 between the operations:
 //   q = q / |q| * 128^-0.5, k = k / |k|
 //   g = exp(-exp(A_log) * softplus(a + dt_bias)), beta = sigmoid(b)
 //   S = S * g; S += k * ((v - S k) * beta); y = S q

@@ -118,15 +118,15 @@ enum { MAX_OPS = 32 };
 static qd_op ops[MAX_OPS];
 static char error[160];
 
-static q35_graph graph(void) {
+static qd_graph graph(void) {
   memset(ops, 0, sizeof ops);
   error[0] = 0;
-  q35_graph g = {ops, 0, MAX_OPS, 0, error, sizeof error};
+  qd_graph g = {ops, 0, MAX_OPS, 0, error, sizeof error};
   return g;
 }
 
-static q35_matrix mat(uint32_t base, uint32_t bits) {
-  q35_matrix m = {base, base + 1, base + 2, bits, 64};
+static qd_matrix mat(uint32_t base, uint32_t bits) {
+  qd_matrix m = {base, base + 1, base + 2, bits, 64};
   return m;
 }
 
@@ -139,15 +139,15 @@ static const ncg_weights weights = {
 static const ncg_scratch scratch = {40, 41, 42, 43, 44, 45};
 static const ncg_cache cache = {50, 51, 52, 53, 54};
 
-// Projections of Q35_ROWS_MIN rows or more take the many-row kernels, which
+// Projections of QD_ROWS_MIN rows or more take the many-row kernels, which
 // keep q35_affine_linear's parameters and bits.
 static int is_kernel(const qd_op *o, const char *want) {
-  if (!strcmp(want, "q35_affine_linear") && o->params[2] >= Q35_ROWS_MIN)
+  if (!strcmp(want, "q35_affine_linear") && o->params[2] >= QD_ROWS_MIN)
     want = o->params[6] == 8 ? "q35_affine_rows_q8" : "q35_affine_rows_q4";
   return !strcmp(o->kernel, want);
 }
 
-static const qd_op *find(const q35_graph *g, const char *kernel) {
+static const qd_op *find(const qd_graph *g, const char *kernel) {
   for (uint32_t i = 0; i < g->count; ++i)
     if (!strcmp(g->ops[i].kernel, kernel))
       return &g->ops[i];
@@ -155,7 +155,7 @@ static const qd_op *find(const q35_graph *g, const char *kernel) {
 }
 
 static void block(void) {
-  q35_graph g = graph();
+  qd_graph g = graph();
   CHECK(ncg_emit_block(&g, &nemochonk, &weights, &scratch, &cache, 1, 2, 13,
                        NCG_PREFILL) == 0);
   CHECK(g.count == NCG_OPS_PER_BLOCK);
@@ -260,22 +260,22 @@ static void block(void) {
 static void shared_matrices(void) {
   ncg_weights w = weights;
   w.wq = w.wk = w.wv = w.wo_gate = mat(10, 4);
-  w.w_decay = w.w_beta = (q35_matrix){22, 0, 0, 0, 0};
+  w.w_decay = w.w_beta = (qd_matrix){22, 0, 0, 0, 0};
   w.row.wk = 3072;
   w.row.wv = 12288;
   w.row.wo_gate = 16896;
   w.row.w_beta = 24;
   const uint32_t first[] = {0, 3072, 12288, 0, 24, 16896};
   for (uint32_t rows = 1; rows <= 13; rows += 4) {
-    q35_graph g = graph();
+    qd_graph g = graph();
     CHECK(ncg_emit_block(&g, &nemochonk, &w, &scratch, &cache, 1, 2, rows,
                          NCG_PREFILL) == 0);
     for (uint32_t i = 0; i < 6; ++i) {
       CHECK(ops[i].params[3] == first[i]);
       int half = i == 3 || i == 4;
       CHECK(ops[i].buffers[1] == (half ? 22u : 10u));
-      const char *k = half ? rows >= Q35_ROWS_MIN ? "q35_linear_rows" : "q35_linear_range"
-                           : rows >= Q35_ROWS_MIN ? "q35_affine_rows_q4" : "q35_affine_linear";
+      const char *k = half ? rows >= QD_ROWS_MIN ? "q35_linear_rows" : "q35_linear_range"
+                           : rows >= QD_ROWS_MIN ? "q35_affine_rows_q4" : "q35_affine_linear";
       CHECK(!strcmp(ops[i].kernel, k));
       const qd_signature *s = qd_lookup(ops[i].kernel);
       CHECK(s && s->count == ops[i].count);

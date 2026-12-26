@@ -446,7 +446,7 @@ static void test_formats(void) {
       binds(all[r], &c, 0, roles);
       assert(roles->table.bits == widths[b] && roles->table.group == 64);
       const gemma4_layer *l = roles->layers + 1;
-      const q35_matrix got[] = {l->q, l->k, l->v, l->o, l->gate, l->up, l->down};
+      const qd_matrix got[] = {l->q, l->k, l->v, l->o, l->gate, l->up, l->down};
       for (int m = 0; m < 7; m++)
         assert(got[m].bits == widths[b] && got[m].group == 64 && got[m].weight &&
                got[m].scales && got[m].biases);

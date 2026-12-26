@@ -1,4 +1,4 @@
-// Reusable Qwen3.5 hybrid-block kernels (prefix q35_), parameterized by head
+// Layer kernels for any adapter (prefix q35_, from Qwen3.5), parameterized by head
 // counts and dimensions: BF16 embedding gather and row-range linear, offset /
 // plain RMSNorm over strided head vectors, residual add + RMSNorm, partial
 // RoPE, KV-cache append, gated GQA attention (causal or bidirectional), output

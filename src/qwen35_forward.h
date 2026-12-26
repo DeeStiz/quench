@@ -9,8 +9,8 @@
 #include "adapter.h"
 #include "block_draft.h"
 #include "qwen35.h"
-#include "qwen35_ops.h"
-#include "qwen35_step.h"
+#include "layer_ops.h"
+#include "step_ops.h"
 #include "scratch_pool.h"
 #include "vision.h"
 
@@ -25,12 +25,12 @@ enum {
 
 typedef struct {
   uint32_t in_norm, post_norm;
-  q35_matrix gate, up, down;
+  qd_matrix gate, up, down;
   // GatedDeltaNet
-  q35_matrix qkv, z, a, b, out;
+  qd_matrix qkv, z, a, b, out;
   uint32_t a_log, dt_bias, conv_w, gnorm;
   // Attention
-  q35_matrix q, k, v, o;
+  qd_matrix q, k, v, o;
   uint32_t q_norm, k_norm;
 } q35_layer;
 
@@ -53,22 +53,22 @@ struct q35_forward {
   q35_loop loop;
   uint32_t capacity; // positions the attention caches hold
   uint32_t norm_flags;
-  // Prefill chunks of Q35_STAGED_ROWS rows or more take the matrix-unit
+  // Prefill chunks of QD_STAGED_ROWS rows or more take the matrix-unit
   // kernels where the shapes fit. Off: every row keeps the row kernels' bits.
   // The scratch requests are the same either way.
   int matrix_prefill;
   int kv_q4; // NVFP4 attention caches (opt-in; head_dim 256)
-  // Decode steps and verify blocks take the src/qwen35_step.metal kernels
+  // Decode steps and verify blocks take the src/step_ops.metal kernels
   // (needs q35_forward_steps). Off: the kernels of a one-row prefill chunk.
   int step;
 
-  q35_matrix embed, head, loop_proj;
+  qd_matrix embed, head, loop_proj;
   uint32_t norm_f, loop_scale, loop_decay, loop_initial;
-  q35_router router; // Sabi LoopRes (loop.loopres)
+  qd_router router; // Sabi LoopRes (loop.loopres)
   q35_layer layer[Q35_MAX_LAYERS];
-  uint16_t visits[Q35_MAX_VISITS];
+  uint16_t visits[QD_MAX_VISITS];
   uint32_t visit_count;
-  q35_state state[Q35_MAX_VISITS];
+  q35_state state[QD_MAX_VISITS];
 
   uint32_t io_ids, dummy, logits, pairs, token, allow, image_positions;
   // Verify blocks (Q35_VERIFY): per-row argmax partials and IDs. logits

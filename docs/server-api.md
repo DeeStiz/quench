@@ -52,13 +52,13 @@ When the checkpoint uses the Qwen3.8 template, thinking defaults to `xhigh` and 
 
 #### Qwen3.5 prefill route
 
-On M5 and later, prefill chunks of 16 rows or more run the affine projections, the fused gate and up products and BF16 attention (`head_dim` 256) on the GPU's matrix units (`affine_staged_rows_*` in [`src/staged.metal`](../src/staged.metal), [`src/qwen35_prefill.metal`](../src/qwen35_prefill.metal)). Shorter chunks keep the row kernels, and so do ACE-Music, older GPUs and shapes the tiles do not take. Decode steps have [kernels of their own](#qwen35-decode-kernels). BF16 checkpoints such as Dust gain only the attention kernel.
+On M5 and later, prefill chunks of 16 rows or more run the affine projections, the fused gate and up products and BF16 attention (`head_dim` 256) on the GPU's matrix units (`affine_staged_rows_*` in [`src/staged.metal`](../src/staged.metal), [`src/layer_prefill.metal`](../src/layer_prefill.metal)). Shorter chunks keep the row kernels, and so do ACE-Music, older GPUs and shapes the tiles do not take. Decode steps have [kernels of their own](#qwen35-decode-kernels). BF16 checkpoints such as Dust gain only the attention kernel.
 
 The two routes round differently, so the logits after a prompt depend slightly on where its chunks end. A reply that resumes a conversation can therefore differ from a fresh one at a near tie. Set `QUENCH_QWEN35_PREFILL=rows` to keep every prompt row on the row kernels, which give the same bits for any chunking, or `=matrix` to use the matrix units on any GPU. Restart checkpoints from one route are not read by the other. `make qwen35-prefill-accuracy QWEN35_MODEL=DIR` holds the matrix route to the row kernels on a real checkpoint.
 
 #### Qwen3.5 decode kernels
 
-Decode steps and copied-draft verification use [`src/qwen35_step.metal`](../src/qwen35_step.metal) on every supported GPU. The small operations of a step (norms, SiLU gates, the short convolution, residual adds and output gates) run inside the projections beside them, and attention scores all query heads of a key/value head in one pass over its keys. This covers plain Qwen3.5 and Qwen3.8 checkpoints, Dust and Sabi-Noema. ACE loops and checkpoints with other head sizes keep the row kernels for every step. NVFP4 KV keeps its own attention kernel, so BF16 decodes faster after a long prompt.
+Decode steps and copied-draft verification use [`src/step_ops.metal`](../src/step_ops.metal) on every supported GPU. The small operations of a step (norms, SiLU gates, the short convolution, residual adds and output gates) run inside the projections beside them, and attention scores all query heads of a key/value head in one pass over its keys. This covers plain Qwen3.5 and Qwen3.8 checkpoints, Dust and Sabi-Noema. ACE loops and checkpoints with other head sizes keep the row kernels for every step. NVFP4 KV keeps its own attention kernel, so BF16 decodes faster after a long prompt.
 
 These kernels round to BF16 less often than the row kernels, so a decoded ID's logits differ slightly from a prefill of the same IDs, which is a second way a resumed conversation can differ from a fresh one. A block of copied drafts gives each row the bits of a one-row step, so copies never change the output. Set `QUENCH_QWEN35_DECODE=rows` to decode on the row kernels. `make qwen35-decode-accuracy QWEN35_MODEL=DIR` holds the decode kernels to them on a real checkpoint and compares runs with and without copies.
 
@@ -106,7 +106,7 @@ No published 5-bit, 6-bit or mixed file has been run, because none was downloade
 
 #### Qwen3.5 conversation reuse
 
-`src/qwen35_park.c` keeps the IDs the device holds (the prompt and every output ID fed back) and a mark: each GatedDeltaNet visit's conv window and recurrent state, the logits and the greedy ID at the end of the last prompt. Attention caches are position indexed, so resuming at the prompt restores only the mark and overwrites the later rows.
+`src/conversation_park.c` keeps the IDs the device holds (the prompt and every output ID fed back) and a mark: each GatedDeltaNet visit's conv window and recurrent state, the logits and the greedy ID at the end of the last prompt. Attention caches are position indexed, so resuming at the prompt restores only the mark and overwrites the later rows.
 
 | Next input | Where computation resumes |
 | --- | --- |
@@ -117,7 +117,7 @@ No published 5-bit, 6-bit or mixed file has been run, because none was downloade
 | Matches a parked conversation further | Restores it from host memory (`parked`), whole or at its mark, and parks the live one. |
 | Leaves every held sequence inside its prompt, image requests, head restrictions | Full prefill. |
 
-With `--park` and `--park-gib`, a request that shares nothing with the live conversation first copies it to host memory: the rolling state, the attention rows it filled and its marks: up to three times the rolling state (BF16 logits plus each linear-attention visit's conv window and F32 recurrent state) plus `2 × kv_heads × head_dim × 2` bytes per position for each full-attention visit. The oldest is dropped first. A prompt cancelled between chunks drops the live conversation; parked ones stay. `make qwen35-park-test` (portable) checks the store with host buffers.
+With `--park` and `--park-gib`, a request that shares nothing with the live conversation first copies it to host memory: the rolling state, the attention rows it filled and its marks: up to three times the rolling state (BF16 logits plus each linear-attention visit's conv window and F32 recurrent state) plus `2 × kv_heads × head_dim × 2` bytes per position for each full-attention visit. The oldest is dropped first. A prompt cancelled between chunks drops the live conversation; parked ones stay. `make conversation-park-test` (portable) checks the store with host buffers.
 
 For a primary Qwen3.5 model, use `--kv-cache bf16` (or opt-in `--kv-cache nvfp4` for full-attention layers with `head_dim 256`, which turns copies off). A server-wide `--kv-cache nvfp4` leaves Qwen3.5 alternates on BF16 unless named explicitly (`NAME=nvfp4`). The loader accepts [BF16 and MLX affine weights](#qwen35-weight-formats). Embeddings, dense projections and restricted heads read codes directly in Metal. The kernels round each unpacked value to BF16 before multiplication. Per-head `A_log` decay vectors may be BF16 or F32. [Checkpoint validation](archive/adapter-qualification.md#qwen35-packed-decode) compares all logits and Metal allocation with a BF16 control for 0.8B and 4B Q4 models.
 

@@ -140,10 +140,10 @@ int qd_rows_start(qd_rows *e, const qd_engine_request *q, uint32_t *out, qd_engi
 int qd_rows_prefill(qd_rows *e, const qd_engine_request *q, qd_engine_result *r) {
   e->reusing = q->reuse;
   if (e->reusing) {
-    if (q35_park_resume(&e->park, stage_data, q->ids, q->count, r))
+    if (qd_park_resume(&e->park, stage_data, q->ids, q->count, r))
       return EFAIL(e, "cannot allocate a prompt snapshot");
   } else {
-    q35_park_clear_live(&e->park);
+    qd_park_clear_live(&e->park);
   }
   // Positions are written before they are read, so a cold start needs no reset.
   e->pos = r->reused;
@@ -163,15 +163,15 @@ int qd_rows_prefill(qd_rows *e, const qd_engine_request *q, qd_engine_result *r)
       return -1;
     e->chunk_s[r->chunks++] = qd_rows_now() - t;
     if (turn && end == turn)
-      q35_park_save_turn(&e->park, stage_data, turn);
+      qd_park_save_turn(&e->park, stage_data, turn);
     if (end < q->count && q->prefill_progress && q->prefill_progress(q->context, end, q->count)) {
-      q35_park_clear_live(&e->park);
+      qd_park_clear_live(&e->park);
       e->reusing = 0;
       return 1;
     }
   }
   if (e->reusing)
-    q35_park_save_prompt(&e->park, stage_data, q->ids, q->count, r->reused);
+    qd_park_save_prompt(&e->park, stage_data, q->ids, q->count, r->reused);
   return 0;
 }
 
@@ -194,7 +194,7 @@ int qd_rows_pause(qd_rows *e, const qd_rows_job *j, uint32_t n, double gpu_s) {
   const qd_engine_request *q = j->q;
   if (*q->turn_out || j->stop_count > QD_TURN_MAX_STOPS)
     return 0;
-  size_t bytes = q35_park_turn_bytes(&e->park, e->pos);
+  size_t bytes = qd_park_turn_bytes(&e->park, e->pos);
   uint64_t total = sizeof(qd_turn_state) + ((uint64_t)j->prompt + n) * sizeof(uint32_t) + bytes;
   if (q->turn_max_bytes && total > q->turn_max_bytes)
     return 0;
@@ -206,7 +206,7 @@ int qd_rows_pause(qd_rows *e, const qd_rows_job *j, uint32_t n, double gpu_s) {
     qd_turn_state_free(ts);
     return EFAIL(e, "cannot save the turn");
   }
-  q35_park_turn_transfer(&e->park, stage_data, device, e->pos, 0);
+  qd_park_turn_transfer(&e->park, stage_data, device, e->pos, 0);
   ts->arch = e->arch;
   ts->capacity = e->options.capacity;
   ts->pos = e->pos;
@@ -229,7 +229,7 @@ int qd_rows_pause(qd_rows *e, const qd_rows_job *j, uint32_t n, double gpu_s) {
   ts->decode_gpu_s = gpu_s;
   ts->device_state = device;
   ts->device_bytes = bytes;
-  q35_park_clear_live(&e->park);
+  qd_park_clear_live(&e->park);
   *q->turn_out = ts;
   return 1;
 }
@@ -237,7 +237,7 @@ int qd_rows_pause(qd_rows *e, const qd_rows_job *j, uint32_t n, double gpu_s) {
 int qd_rows_resume(qd_rows *e, const qd_engine_request *q, qd_engine_result *r, qd_rows_job *j) {
   const qd_turn_state *ts = q->resume_turn;
   if (e->failed || qd_turn_state_validate(ts, e->arch, e->options.capacity, e->vocab) ||
-      ts->device_bytes != q35_park_turn_bytes(&e->park, ts->pos))
+      ts->device_bytes != qd_park_turn_bytes(&e->park, ts->pos))
     return EFAIL(e, "invalid turn state");
   *j = (qd_rows_job){.q = q, .r = r, .prompt = ts->prompt_count, .max_tokens = ts->max_tokens,
                      .stops = ts->stops, .stop_count = ts->stop_count,
@@ -249,10 +249,10 @@ int qd_rows_resume(qd_rows *e, const qd_engine_request *q, qd_engine_result *r, 
     return EFAIL(e, "cannot restore the sampler");
   e->failed = 1;
   e->reusing = q->reuse && ts->reuse;
-  q35_park_clear_live(&e->park);
-  q35_park_turn_transfer(&e->park, stage_data, ts->device_state, ts->pos, 1);
+  qd_park_clear_live(&e->park);
+  qd_park_turn_transfer(&e->park, stage_data, ts->device_state, ts->pos, 1);
   if (e->reusing)
-    q35_park_adopt(&e->park, ts->ids, ts->prompt_count + ts->generated);
+    qd_park_adopt(&e->park, ts->ids, ts->prompt_count + ts->generated);
   e->pos = ts->pos;
   memcpy(e->history, ts->ids, ((size_t)ts->prompt_count + ts->generated) * sizeof *ts->ids);
   e->copier.misses = ts->copy_misses;

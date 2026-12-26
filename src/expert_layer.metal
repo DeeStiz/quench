@@ -58,7 +58,7 @@ kernel void expert_route(device const B *scores, device const float *bias, devic
 
 // ---- One-row steps and verify blocks -----------------------------------------
 // mid[slot, n] = silu(gate) * up of the slot's expert, from its row's scaled
-// residual and squares (src/qwen35_step.h). One output per SIMD group.
+// residual and squares (src/step_ops.h). One output per SIMD group.
 // p: H, F, top_k, group, eps. Grid (F / 4, rows * top_k, 1), width 128.
 template <uint BITS>
 kernel void expert_glu(device const B *x, device const float *squares, device const uint *ids,

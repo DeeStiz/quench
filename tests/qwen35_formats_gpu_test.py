@@ -71,10 +71,10 @@ class Check:
 def main():
     dev = Device(sys.argv[1], sys.argv[2])
     L, rng, check = dev.lib, np.random.default_rng(1223), Check(dev)
-    L.q35_matrix_embed.argtypes = [ct.c_void_p, U32, Matrix, U32, U32, U32]
-    L.q35_matrix_embed.restype = None
-    L.q35_matrix_staged.argtypes = [ct.c_void_p, U32, Matrix] + [U32] * 6
-    L.q35_glu_staged.argtypes = [ct.c_void_p, U32, Matrix, Matrix] + [U32] * 4
+    L.qd_matrix_embed.argtypes = [ct.c_void_p, U32, Matrix, U32, U32, U32]
+    L.qd_matrix_embed.restype = None
+    L.qd_matrix_staged.argtypes = [ct.c_void_p, U32, Matrix] + [U32] * 6
+    L.qd_glu_staged.argtypes = [ct.c_void_p, U32, Matrix, Matrix] + [U32] * 4
 
     def ok(call, *args):
         assert call(*args) == 0
@@ -90,14 +90,14 @@ def main():
             for M in ROWS:
                 x = dev.buffer(xs[:M])
                 got = check.same(f"{name} M={M} range",
-                                 lambda g, i, y: L.q35_matrix_range(g, x, w[i], y, K, N, M, 0, N, 0),
+                                 lambda g, i, y: L.qd_matrix_range(g, x, w[i], y, K, N, M, 0, N, 0),
                                  (M + 1, N))
                 assert (got[M] == CANARY).all(), f"{name} M={M} wrote past the last row"
                 error, plain = (np.abs(bf16_float(got[:M]) - to[:M]).max() / np.abs(to[:M]).max()
                                 for to in (near, want))
                 worst[bits] = np.maximum(worst.get(bits, 0), (error, plain))
                 assert error < 2.0 ** -8, f"{name} M={M}: relative error {error}"
-                for call in ("q35_matrix_rows", "q35_matrix_project"):
+                for call in ("qd_matrix_rows", "qd_matrix_project"):
                     again = check.same(f"{name} M={M} {call}",
                                        lambda g, i, y: getattr(L, call)(g, x, w[i], y, K, N, M, 0, N, 0),
                                        (M + 1, N))
@@ -105,22 +105,22 @@ def main():
                 # The rows from w_row on, into columns 32 onwards of a wider output.
                 skip, stride = N // 2, N + 40
                 part = check.same(f"{name} M={M} part",
-                                  lambda g, i, y: L.q35_matrix_project(g, x, w[i], y, K, N - skip, M, skip,
-                                                                       stride, 32), (M + 1, stride))
+                                  lambda g, i, y: L.qd_matrix_project(g, x, w[i], y, K, N - skip, M, skip,
+                                                                      stride, 32), (M + 1, stride))
                 assert (part[:M, 32:32 + N - skip] == got[:M, skip:]).all(), f"{name} M={M} part"
                 part[:M, 32:32 + N - skip] = CANARY
                 assert (part == CANARY).all(), f"{name} M={M} part wrote outside its columns"
                 if M < 16 or N % 64:
                     continue
                 tile = check.same(f"{name} M={M} staged",
-                                  lambda g, i, y: ok(L.q35_matrix_staged, g, x, w[i], y, K, N, M, stride, 32),
+                                  lambda g, i, y: ok(L.qd_matrix_staged, g, x, w[i], y, K, N, M, stride, 32),
                                   (M + 1, stride))
                 error = np.abs(bf16_float(tile[:M, 32:32 + N]) - want[:M]).max() / np.abs(want[:M]).max()
                 assert error < 2.0 ** -7, f"{name} M={M} staged: relative error {error}"
                 tile[:M, 32:32 + N] = CANARY
                 assert (tile == CANARY).all(), f"{name} M={M} staged wrote outside its columns"
                 glu = check.same(f"{name} M={M} glu",
-                                 lambda g, i, y: ok(L.q35_glu_staged, g, x, w[i], up[i], y, K, N, M),
+                                 lambda g, i, y: ok(L.qd_glu_staged, g, x, w[i], up[i], y, K, N, M),
                                  (M + 1, N))
                 assert (glu[M] == CANARY).all(), f"{name} M={M} glu wrote past the last row"
             if K % 256:
@@ -129,7 +129,7 @@ def main():
             ids[:3] = 0, N - 1, 0xFFFFFFFF  # the last is an image row, left alone
             handle = dev.buffer(ids)
             rows = check.same(f"{name} embedding",
-                              lambda g, i, y: L.q35_matrix_embed(g, handle, w[i], y, K, len(ids)),
+                              lambda g, i, y: L.qd_matrix_embed(g, handle, w[i], y, K, len(ids)),
                               (len(ids) + 1, K))
             assert (rows[2] == CANARY).all() and (rows[-1] == CANARY).all()
             keep = np.arange(len(ids)) != 2
@@ -137,8 +137,8 @@ def main():
             assert (off <= np.abs(exact[0][ids[keep]]) * 2.0 ** -8 + 1e-30).all(), name
     wide = {k for k in check.kernels if "_q5" in k or "_q6" in k}
     count = U32()
-    L.q35_wide_table.restype = ct.POINTER(type(L.qd_lookup(b"q35_copy").contents))
-    table = L.q35_wide_table(ct.byref(count))
+    L.qd_wide_table.restype = ct.POINTER(type(L.qd_lookup(b"q35_copy").contents))
+    table = L.qd_wide_table(ct.byref(count))
     assert wide == {table[i].name.decode() for i in range(count.value)}, wide
     for bits, (error, plain) in worst.items():
         print(f"{bits}-bit row kernels: largest error {error:.6f} against BF16-rounded weights "

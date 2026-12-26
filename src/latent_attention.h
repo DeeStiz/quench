@@ -14,7 +14,7 @@
 #ifndef QUENCH_LATENT_ATTENTION_H
 #define QUENCH_LATENT_ATTENTION_H
 
-#include "qwen35_step.h"
+#include "step_ops.h"
 #include "scratch_pool.h"
 
 #include <stddef.h>
@@ -43,7 +43,7 @@ typedef struct {
 // Packed matrices with BF16 scales and biases. embed and unembed hold one
 // matrix per head: [heads, 512, 192] and [heads, 256, 512].
 typedef struct {
-  q35_matrix q_down, q_up, kv_down, embed, unembed;
+  qd_matrix q_down, q_up, kv_down, embed, unembed;
   uint32_t q_norm, kv_norm;
   uint32_t cache;
 } qd_latent_layer;
@@ -67,7 +67,7 @@ static inline uint64_t qd_latent_cache_bytes(uint32_t capacity) {
   return (uint64_t)capacity * QD_LATENT_ROW * 2u;
 }
 
-// Take the scratch of a step (up to Q35_STEP_ROWS rows, `keys` positions with
+// Take the scratch of a step (up to QD_STEP_ROWS rows, `keys` positions with
 // them) or of a chunk in a cache of `capacity` rows. -1 with a message.
 int qd_latent_take_step(qd_latent_work *w, const qd_latent_shape *a, qd_scratch_pool *pool,
                         uint32_t rows, uint32_t keys, char *error, size_t size);
@@ -77,16 +77,16 @@ int qd_latent_take_chunk(qd_latent_work *w, const qd_latent_shape *a, qd_scratch
 // One row, or a verify block: cache rows start .. start + s->rows of the
 // residual that s holds, and attend. A row's result does not depend on the
 // others.
-void qd_latent_step(q35_graph *g, const qd_latent_shape *a, const qd_latent_layer *l,
-                    const qd_latent_work *w, const q35_step *s, uint32_t start);
+void qd_latent_step(qd_graph *g, const qd_latent_shape *a, const qd_latent_layer *l,
+                    const qd_latent_work *w, const qd_step *s, uint32_t start);
 
 // A prompt chunk of any number of rows, x normed. begin once per graph, then
 // for each layer append, and attend unless nothing reads the result.
-void qd_latent_begin(q35_graph *g, const qd_latent_shape *a, const qd_latent_work *w,
+void qd_latent_begin(qd_graph *g, const qd_latent_shape *a, const qd_latent_work *w,
                      uint32_t rows);
-void qd_latent_append(q35_graph *g, const qd_latent_shape *a, const qd_latent_layer *l,
+void qd_latent_append(qd_graph *g, const qd_latent_shape *a, const qd_latent_layer *l,
                       const qd_latent_work *w, uint32_t x, uint32_t start, uint32_t rows);
-void qd_latent_attend(q35_graph *g, const qd_latent_shape *a, const qd_latent_layer *l,
+void qd_latent_attend(qd_graph *g, const qd_latent_shape *a, const qd_latent_layer *l,
                       const qd_latent_work *w, uint32_t x, uint32_t start, uint32_t rows);
 
 #endif

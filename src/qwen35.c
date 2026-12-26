@@ -2,11 +2,11 @@
 // attention hybrid with a dense SiLU-GLU MLP and BF16 or affine weights, plus the
 // optional ACE-Music or Sabi LoopRes sidecar (src/qwen35.h). Implements
 // qd_qwen35_adapter_ops over the shared Metal 4 runtime (stage_device.m),
-// the barrier planner (decode_graph.c) and the op helpers in qwen35_ops.c.
+// the barrier planner (decode_graph.c) and the op helpers in layer_ops.c.
 //
 // Fixed-ID requests start from zeroed state. Streamed requests can reuse the
 // live conversation or its prompt snapshot and restore a byte-budgeted
-// parked conversation (src/qwen35_park.c); image requests, head
+// parked conversation (src/conversation_park.c); image requests, head
 // restrictions and taps run without reuse.
 // The adapter either owns the stage device (open: stage_open ... stage_close)
 // or borrows a stage session another host opened (open_in_session,
@@ -32,7 +32,7 @@
 #include "logit_sampler.h"
 #include "muse_glimmer_graph.h"
 #include "qwen35_forward.h"
-#include "qwen35_park.h"
+#include "conversation_park.h"
 #include "stage_device.h"
 #include "turn_state.h"
 #include "weight_read.h"
@@ -67,7 +67,7 @@ typedef struct {
   uint64_t conv_bytes, rec_bytes;
   uint32_t pos;
   uint32_t tap_rows; // rows the taps hold
-  q35_park_store park;
+  qd_park_store park;
   int reusing; // the current request tracks the live conversation
 
   // The draft model (options.dflash_dir), in use while f.draft is set.
@@ -222,7 +222,7 @@ static int bind_weights(q35_engine *e, const char *directory) {
   return st;
 }
 
-static int bind_tensor(q35_engine *e, uint32_t *out, q35_matrix *matrix,
+static int bind_tensor(q35_engine *e, uint32_t *out, qd_matrix *matrix,
                        const char *fmt, ...) {
   char name[256];
   va_list ap;
@@ -234,7 +234,7 @@ static int bind_tensor(q35_engine *e, uint32_t *out, q35_matrix *matrix,
     return fail(e->f.error, sizeof e->f.error, "missing Qwen3.5 tensor %s", name);
   uint32_t h = e->handles[t - e->m.tensors];
   if (matrix) {
-    *matrix = (q35_matrix){.weight = h, .bits = t->bits, .group = e->f.c.quant_group};
+    *matrix = (qd_matrix){.weight = h, .bits = t->bits, .group = e->f.c.quant_group};
     if (t->bits) {
       matrix->scales = e->handles[t->scale_index];
       matrix->biases = e->handles[t->bias_index];
@@ -313,7 +313,7 @@ static int bind_roles(q35_engine *e) {
 #undef M
   }
   if (!err && e->f.loop.loopres) {
-    q35_router *r = &e->f.router;
+    qd_router *r = &e->f.router;
     err = need(e, &r->query_norm, "loopres.norm_query.weight") ||
           need(e, &r->key_norm, "loopres.norm_key.weight") ||
           need(e, &r->keys, "loopres.k_loop") ||
@@ -363,8 +363,8 @@ static int loop_constants(q35_engine *e) {
   for (uint32_t i = 0; i < H; ++i) {
     float x = bf16_value(pd + 2 * i);
     float step = fmaxf(x, 0.0f) + log1pf(expf(-fabsf(x)));
-    scale[i] = q35_bf16_bits(step);
-    decay[i] = q35_bf16_bits(expf(-step * expf(bf16_value(pl + 2 * i))));
+    scale[i] = qd_bf16_nearest(step);
+    decay[i] = qd_bf16_nearest(expf(-step * expf(bf16_value(pl + 2 * i))));
   }
   return 0;
 }
@@ -402,7 +402,7 @@ static int alloc_state(q35_engine *e) {
       return -1;
     }
   }
-  uint32_t blocks = (c->vocab + Q35_ARGMAX_SPAN - 1) / Q35_ARGMAX_SPAN;
+  uint32_t blocks = (c->vocab + QD_ARGMAX_SPAN - 1) / QD_ARGMAX_SPAN;
   // Drafts keep each GatedDeltaNet visit's state and inputs across a verify
   // block, and one logits row per verified ID.
   uint32_t vrows = verifies(e) ? Q35_VERIFY_ROWS : 1u;
@@ -438,7 +438,7 @@ static int alloc_state(q35_engine *e) {
     return -1;
   (void)H;
   e->draft.dummy = e->f.dummy;
-  q35_park_layout layout = {.visits = e->f.visit_count, .logits = e->f.logits,
+  qd_park_layout layout = {.visits = e->f.visit_count, .logits = e->f.logits,
                              .token = e->f.token, .vocab = c->vocab,
                              .kv_heads = c->n_kv, .kv_row_bytes = row,
                              .capacity = cap, .conv_bytes = e->conv_bytes,
@@ -446,16 +446,16 @@ static int alloc_state(q35_engine *e) {
   for (uint32_t v = 0; v < e->f.visit_count; ++v) {
     const q35_state *S = &e->f.state[v];
     layout.state[v] = c->kind[e->f.visits[v]] == 'L'
-                          ? (q35_park_state){.kind = 'L', .a = S->conv, .b = S->rec}
-                          : (q35_park_state){.kind = 'A', .a = S->k_cache, .b = S->v_cache};
+                          ? (qd_park_state){.kind = 'L', .a = S->conv, .b = S->rec}
+                          : (qd_park_state){.kind = 'A', .a = S->k_cache, .b = S->v_cache};
   }
   // The draft's rings hold its last positions only, so they are rolling state.
   uint64_t ring = block_draft_kv_bytes(&e->draft);
   for (uint32_t i = 0; e->f.draft && i < BLOCK_DRAFT_LAYERS; ++i)
-    layout.state[layout.visits++] = (q35_park_state){
+    layout.state[layout.visits++] = (qd_park_state){
         .kind = 'R', .a = e->draft.layer[i].kc, .b = e->draft.layer[i].vc,
         .a_bytes = ring, .b_bytes = ring};
-  q35_park_init(&e->park, &layout, e->options.park_count, e->options.park_bytes);
+  qd_park_init(&e->park, &layout, e->options.park_count, e->options.park_bytes);
   e->ops = calloc(Q35_MAX_OPS, sizeof *e->ops);
   e->chunks = malloc((e->options.capacity + 1u) * sizeof *e->chunks);
   e->chunk_s = malloc((e->options.capacity + 1u) * sizeof *e->chunk_s);
@@ -623,7 +623,7 @@ static int check_request(q35_engine *e, const uint32_t *ids, uint32_t count,
   return 0;
 }
 
-// Only prefill the unmatched suffix (q35_park_resume). Forced boundaries
+// Only prefill the unmatched suffix (qd_park_resume). Forced boundaries
 // let tests compare against a fresh request with exactly the same prefill
 // arithmetic. Returns 1 when q->prefill_progress cancels at a chunk
 // boundary: the live conversation no longer matches the advanced rolling
@@ -637,7 +637,7 @@ static int prefill(q35_engine *e, const uint32_t *ids, uint32_t count,
   uint32_t disk_mark = 0;
   int use_disk = 0;
   if (e->reusing) {
-    if (q35_park_resume(&e->park, stage_data, ids, count, r))
+    if (qd_park_resume(&e->park, stage_data, ids, count, r))
       return fail(e->f.error, sizeof e->f.error, "cannot allocate Qwen3.5 prompt snapshot");
     if (!r->reused && q->early_mark && !split_count && e->park.disk.store &&
         count > e->options.chunk) {
@@ -646,8 +646,8 @@ static int prefill(q35_engine *e, const uint32_t *ids, uint32_t count,
       if (disk_mark && (!q->turn_mark || q->turn_mark >= disk_mark)) {
         use_disk = 1;
         double tp = now();
-        uint32_t got = q35_park_disk_resume(&e->park, stage_data, ids,
-                                            disk_mark, e->options.chunk);
+        uint32_t got = qd_park_disk_resume(&e->park, stage_data, ids,
+                                           disk_mark, e->options.chunk);
         if (got) {
           r->reused = got;
           if (got > r->shared)
@@ -659,7 +659,7 @@ static int prefill(q35_engine *e, const uint32_t *ids, uint32_t count,
     }
     e->pos = r->reused;
   } else {
-    q35_park_clear_live(&e->park);
+    qd_park_clear_live(&e->park);
   }
   if (!r->reused) {
     double t = now();
@@ -690,25 +690,25 @@ static int prefill(q35_engine *e, const uint32_t *ids, uint32_t count,
     e->chunk_s[i] = now() - tc;
     done += e->chunks[i];
     if (turn && done == turn)
-      q35_park_save_turn(&e->park, stage_data, turn);
+      qd_park_save_turn(&e->park, stage_data, turn);
     int cancelled = i + 1 < n && q && q->prefill_progress &&
                     q->prefill_progress(q->context, done, count);
     if (!cancelled && use_disk && done == disk_mark) {
       double tp = now();
-      q35_park_disk_save(&e->park, stage_data, ids, done, e->options.chunk);
+      qd_park_disk_save(&e->park, stage_data, ids, done, e->options.chunk);
       r->park_s += now() - tp;
     }
     if (cancelled) {
       r->chunks = i + 1;
       r->chunk_seconds = e->chunk_s;
-      q35_park_clear_live(&e->park);
+      qd_park_clear_live(&e->park);
       e->reusing = 0;
       return 1;
     }
   }
   r->chunk_seconds = e->chunk_s;
   if (e->reusing)
-    q35_park_save_prompt(&e->park, stage_data, ids, count, r->reused);
+    qd_park_save_prompt(&e->park, stage_data, ids, count, r->reused);
   return 0;
 }
 
@@ -771,7 +771,7 @@ static int pause_turn(q35_engine *e, const qd_engine_request *q,
   if (!q->preempt_check || !q->turn_out || *q->turn_out ||
       stop_count > QD_TURN_MAX_STOPS)
     return 0;
-  size_t dev_bytes = q35_park_turn_bytes(&e->park, e->pos);
+  size_t dev_bytes = qd_park_turn_bytes(&e->park, e->pos);
   uint64_t est = (uint64_t)sizeof(qd_turn_state) +
                  ((uint64_t)prompt_count + gen_count) * sizeof(uint32_t) +
                  dev_bytes;
@@ -788,7 +788,7 @@ static int pause_turn(q35_engine *e, const qd_engine_request *q,
     return -1;
   }
   if (dev_bytes)
-    q35_park_turn_transfer(&e->park, stage_data, dev, e->pos, 0);
+    qd_park_turn_transfer(&e->park, stage_data, dev, e->pos, 0);
   ts->arch = QD_ARCH_QWEN35;
   ts->capacity = e->options.capacity;
   ts->pos = e->pos;
@@ -810,7 +810,7 @@ static int pause_turn(q35_engine *e, const qd_engine_request *q,
   ts->decode_gpu_s = decode_gpu_s;
   ts->device_state = dev;
   ts->device_bytes = dev_bytes;
-  q35_park_clear_live(&e->park);
+  qd_park_clear_live(&e->park);
   *q->turn_out = ts;
   return 1;
 }
@@ -944,7 +944,7 @@ static int draft_decode(q35_engine *e, const qd_engine_request *q, uint32_t firs
     if (sample)
       qs_record(e->sampler, id);
     if (e->reusing) // the state consumes id below (accepted row or next block)
-      q35_park_push_live(&e->park, id);
+      qd_park_push_live(&e->park, id);
     h[n++] = id;
     if (accepted) {
       ++row; // this ID was the block's row + 1 input: already consumed
@@ -1066,7 +1066,7 @@ static int q35_stream(qd_adapter *a, const qd_engine_request *q,
         qd_turn_state_validate(ts, QD_ARCH_QWEN35, e->options.capacity,
                                e->f.c.vocab))
       return fail(e->f.error, sizeof e->f.error, "invalid Qwen3.5 turn state");
-    size_t need_dev = q35_park_turn_bytes(&e->park, ts->pos);
+    size_t need_dev = qd_park_turn_bytes(&e->park, ts->pos);
     if (ts->device_bytes != need_dev)
       return fail(e->f.error, sizeof e->f.error, "Qwen3.5 turn state size mismatch");
     int sample = ts->has_sampling;
@@ -1077,10 +1077,10 @@ static int q35_stream(qd_adapter *a, const qd_engine_request *q,
     e->f.vision = NULL;
     e->reusing = q->reuse && ts->reuse && !e->f.restricted && !e->f.tap_count;
     e->failed = 1;
-    q35_park_clear_live(&e->park);
-    q35_park_turn_transfer(&e->park, stage_data, ts->device_state, ts->pos, 1);
+    qd_park_clear_live(&e->park);
+    qd_park_turn_transfer(&e->park, stage_data, ts->device_state, ts->pos, 1);
     if (e->reusing)
-      q35_park_adopt(&e->park, ts->ids, ts->prompt_count + ts->generated);
+      qd_park_adopt(&e->park, ts->ids, ts->prompt_count + ts->generated);
     e->pos = ts->pos;
     if (drafts_on(e, q->vision)) {
       if (draft_decode(e, q, ts->pending_id, NULL, sample, now(), ts, r))
@@ -1134,7 +1134,7 @@ static int q35_stream(qd_adapter *a, const qd_engine_request *q,
       if (sample)
         qs_record(e->sampler, id);
       if (e->reusing)
-        q35_park_push_live(&e->park, id);
+        qd_park_push_live(&e->park, id);
       if (hist)
         hist[hlen++] = id;
       if (hist && q->preempt_check(q->context, n)) {
@@ -1253,7 +1253,7 @@ static int q35_stream(qd_adapter *a, const qd_engine_request *q,
         break;
     }
     if (e->reusing)
-      q35_park_push_live(&e->park, id);
+      qd_park_push_live(&e->park, id);
     if (run_row_pipelined(e, id, n + 1u < q->max_tokens, &pipe, &id)) {
       pipe_discard(&pipe);
       free(hist);
@@ -1363,7 +1363,7 @@ static void q35_close(qd_adapter *a) {
   qs_close(e->sampler);
   qd_copy_free(&e->copier);
   free(e->history);
-  q35_park_free(&e->park);
+  qd_park_free(&e->park);
   if (e->session)
     qd_stage_session_return(e->session);
   else if (e->opened)
@@ -1401,7 +1401,7 @@ static int matrix_prefill(int ace) {
   return support.tuned != 0;
 }
 
-// Whether decode steps take their own kernels (src/qwen35_step.h).
+// Whether decode steps take their own kernels (src/step_ops.h).
 // QUENCH_QWEN35_DECODE=rows keeps the kernels of a one-row prefill chunk, the
 // reference tests/qwen35_decode_accuracy.py measures the others against.
 static int step_kernels(const q35_forward *f) {
@@ -1543,9 +1543,9 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
   e->f.matrix_prefill = matrix_prefill(ace);
   e->f.step = step_kernels(&e->f);
   if (!st) {
-    e->f.norm_flags = e->m.offset_norms ? Q35_NORM_OFFSET : 0;
+    e->f.norm_flags = e->m.offset_norms ? QD_NORM_OFFSET : 0;
     e->f.visit_count = q35_visits(&e->f.c, &e->f.loop, e->f.visits);
-    if (e->f.visit_count > Q35_MAX_VISITS)
+    if (e->f.visit_count > QD_MAX_VISITS)
       st = fail(e->f.error, sizeof e->f.error, "too many logical layers");
   }
   uint8_t disk_key[32] = {0};
@@ -1559,12 +1559,12 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
       aux_dir = aux_buf;
   }
   if (!st && disk &&
-      q35_park_disk_key(directory, aux_dir, metallib, e->f.kv_q4, depth,
-                        e->f.loop.present, e->f.loop.loopres, e->f.norm_flags,
-                        e->f.matrix_prefill, e->options.capacity, e->options.chunk, disk_key))
+      qd_park_disk_key(directory, aux_dir, metallib, e->f.kv_q4, depth,
+                       e->f.loop.present, e->f.loop.loopres, e->f.norm_flags,
+                       e->f.matrix_prefill, e->options.capacity, e->options.chunk, disk_key))
     st = fail(e->f.error, sizeof e->f.error,
               "cannot identify files for Qwen3.5 disk prefix reuse");
-  if (!st && (q35_ops_register() || q35_step_register() ||
+  if (!st && (qd_ops_register() || qd_step_register() ||
               (drafting && mg15_ops_register())))
     st = fail(e->f.error, sizeof e->f.error, "cannot register Qwen3.5 kernels");
   if (!st && session) {
@@ -1589,16 +1589,16 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
   e->bind_s = now() - t0;
   if (disk) {
     uint8_t check[32];
-    if (q35_park_disk_key(directory, aux_dir, metallib, e->f.kv_q4, depth,
-                          e->f.loop.present, e->f.loop.loopres, e->f.norm_flags,
-                          e->f.matrix_prefill, e->options.capacity, e->options.chunk, check) ||
+    if (qd_park_disk_key(directory, aux_dir, metallib, e->f.kv_q4, depth,
+                         e->f.loop.present, e->f.loop.loopres, e->f.norm_flags,
+                         e->f.matrix_prefill, e->options.capacity, e->options.chunk, check) ||
         memcmp(check, disk_key, sizeof check)) {
       fail(error, error_size, "cannot establish a stable Qwen3.5 prefix cache");
       q35_close((qd_adapter *)e);
       return NULL;
     }
-    if (q35_park_disk_open(&e->park, options->prefix_dir, options->prefix_bytes,
-                           disk_key, error, error_size)) {
+    if (qd_park_disk_open(&e->park, options->prefix_dir, options->prefix_bytes,
+                          disk_key, error, error_size)) {
       q35_close((qd_adapter *)e);
       return NULL;
     }
@@ -1613,9 +1613,9 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
   if (e->options.prewarm) {
     double tp = now();
     uint32_t n;
-    const char *const *kernels = q35_ops_kernels(&n);
+    const char *const *kernels = qd_ops_kernels(&n);
     uint32_t np;
-    const char *const *prefill = q35_prefill_kernels(&np);
+    const char *const *prefill = qd_prefill_kernels(&np);
     if (stage_compile_pipelines(kernels, n) ||
         (e->f.matrix_prefill && stage_compile_pipelines(prefill, np)) || compile_packed(e) ||
         compile_steps(e) || stage_warm_residency() < 0) {
@@ -1658,7 +1658,7 @@ static const char *q35_draft_mode(const qd_adapter *a) {
 }
 
 static uint32_t q35_shed(qd_adapter *a, int level, uint64_t *freed) {
-  return q35_park_shed(&((q35_engine *)a)->park, level, freed);
+  return qd_park_shed(&((q35_engine *)a)->park, level, freed);
 }
 
 const qd_adapter_ops qd_qwen35_adapter_ops = {

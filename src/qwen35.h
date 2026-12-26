@@ -7,7 +7,7 @@
 // The configuration and manifest functions here are CPU only: they read
 // config.json and safetensors headers (8-byte length + JSON), never tensor
 // payloads, and never touch Metal. src/qwen35.c is the Metal adapter
-// (QD_ARCH_QWEN35) built on src/qwen35_ops.{h,metal}.
+// (QD_ARCH_QWEN35) built on src/layer_ops.{h,metal}.
 #ifndef QUENCH_QWEN35_H
 #define QUENCH_QWEN35_H
 
@@ -18,7 +18,7 @@ struct qd_checkpoint;
 
 enum {
   Q35_MAX_LAYERS = 128,
-  Q35_MAX_VISITS = 512,
+  QD_MAX_VISITS = 512,
   Q35_MAX_EOS = 8,
   Q35_MAX_FILES = 64,
   Q35_MAX_DIMS = 5, // includes the ignored vision patch convolution

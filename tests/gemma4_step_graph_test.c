@@ -26,9 +26,9 @@ static const gemma4_step_buffers buffers = {
 static qd_op one[MAX_OPS], block[MAX_OPS];
 
 static uint32_t handle = 100;
-static q35_matrix matrix(uint32_t bits) {
+static qd_matrix matrix(uint32_t bits) {
   handle += 3;
-  return (q35_matrix){handle, handle + 1, handle + 2, bits, 64};
+  return (qd_matrix){handle, handle + 1, handle + 2, bits, 64};
 }
 
 static void model(void) {
@@ -40,7 +40,7 @@ static void model(void) {
   for (uint32_t i = 0; i < LAYERS; ++i) {
     config.layer_is_full[i] = i % 6 == 5;
     gemma4_layer *l = &roles.layers[i];
-    q35_matrix *w[] = {&l->q, &l->k, &l->v, &l->o, &l->gate, &l->up, &l->down};
+    qd_matrix *w[] = {&l->q, &l->k, &l->v, &l->o, &l->gate, &l->up, &l->down};
     for (size_t j = 0; j < sizeof w / sizeof *w; ++j)
       *w[j] = matrix(4);
     handle += 3;
@@ -69,8 +69,8 @@ static void small_model(void) {
     config.layer_is_full[i] = i % 5 == 4;
     gemma4_layer *l = &roles.layers[i];
     int owner = gemma4_owns_kv(&config, i);
-    q35_matrix *w[] = {&l->q, &l->o, &l->gate, &l->up, &l->down, &l->input_gate, &l->input_proj,
-                       &l->k, &l->v};
+    qd_matrix *w[] = {&l->q, &l->o, &l->gate, &l->up, &l->down, &l->input_gate, &l->input_proj,
+                      &l->k, &l->v};
     for (size_t j = 0; j < (owner ? 9u : 7u); ++j)
       *w[j] = matrix(4);
     handle += 3;
@@ -89,7 +89,7 @@ static void small_model(void) {
 
 static uint32_t build(qd_op *ops, uint32_t pos, uint32_t rows, int verify) {
   char error[256] = "";
-  q35_graph g = {.ops = ops, .max = MAX_OPS, .error = error, .error_size = sizeof error};
+  qd_graph g = {.ops = ops, .max = MAX_OPS, .error = error, .error_size = sizeof error};
   gemma4_step_build(&g, &config, &roles, &buffers, pos, rows, verify);
   if (g.failed)
     fprintf(stderr, "%s\n", error);
@@ -266,7 +266,7 @@ static void check_small(void) {
 }
 
 int main(void) {
-  assert(!q35_ops_register() && !gemma4_step_register() && !gemma4_step_register());
+  assert(!qd_ops_register() && !gemma4_step_register() && !gemma4_step_register());
   assert(!qd_register_signatures(adapter, sizeof adapter / sizeof *adapter));
   model();
   check_source();

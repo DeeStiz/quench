@@ -124,10 +124,10 @@ enum { MAX_OPS = 32 };
 static qd_op ops[MAX_OPS];
 static char error[160];
 
-static q35_graph graph(void) {
+static qd_graph graph(void) {
   memset(ops, 0, sizeof ops);
   error[0] = 0;
-  q35_graph g = {ops, 0, MAX_OPS, 0, error, sizeof error};
+  qd_graph g = {ops, 0, MAX_OPS, 0, error, sizeof error};
   return g;
 }
 
@@ -140,15 +140,15 @@ static const nca_weights weights = {
 static const nca_scratch scratch = {40, 41, 42, 43, 44, 45, 46, 47};
 static const nca_cache cache = {50, 51, 52, 53, 4096};
 
-// Projections of Q35_ROWS_MIN rows or more take the many-row kernels, which
+// Projections of QD_ROWS_MIN rows or more take the many-row kernels, which
 // keep q35_affine_linear's parameters and bits.
 static int is_kernel(const qd_op *o, const char *want) {
-  if (!strcmp(want, "q35_affine_linear") && o->params[2] >= Q35_ROWS_MIN)
+  if (!strcmp(want, "q35_affine_linear") && o->params[2] >= QD_ROWS_MIN)
     want = o->params[6] == 8 ? "q35_affine_rows_q8" : "q35_affine_rows_q4";
   return !strcmp(o->kernel, want);
 }
 
-static void check_order(const q35_graph *g, const char *const *order,
+static void check_order(const qd_graph *g, const char *const *order,
                         uint32_t n) {
   CHECK(g->count == n);
   for (uint32_t i = 0; i < g->count && i < n; ++i) {
@@ -176,12 +176,12 @@ static void common(const qd_op *o, uint32_t pos0, uint32_t rows) {
         key->buffers[2] == 34 && key->buffers[3] == 52 &&
         key->buffers[4] == 53);
   CHECK(key->params[0] == rows && key->params[1] == pos0 &&
-        key->params[2] == q35_f32_bits(1e-6f));
+        key->params[2] == qd_f32_bits(1e-6f));
   CHECK(key->groups[0] == rows && key->width == 32);
 }
 
 static void dense(void) {
-  q35_graph g = graph();
+  qd_graph g = graph();
   CHECK(nca_emit_block(&g, &nemochonk, &weights, &scratch, &cache, 1, 2, 100,
                        13) == 0);
   const char *order[] = {"q35_affine_linear", "q35_affine_linear",
@@ -195,7 +195,7 @@ static void dense(void) {
         at->buffers[3] == 47);
   CHECK(at->params[0] == 100 && at->params[1] == 13 && at->params[2] == 4096 &&
         at->params[3] == 16 && at->params[4] == 1 && at->params[5] == 256 &&
-        at->params[6] == q35_f32_bits(0.0625f) && at->params[7] == 0);
+        at->params[6] == qd_f32_bits(0.0625f) && at->params[7] == 0);
   CHECK(ops[6].buffers[0] == 47 && ops[6].buffers[1] == 19 &&
         ops[6].buffers[4] == 2 && ops[6].params[0] == 4096 &&
         ops[6].params[1] == 3072);
@@ -207,7 +207,7 @@ static void dense(void) {
 }
 
 static void sparse(void) {
-  q35_graph g = graph();
+  qd_graph g = graph();
   CHECK(nca_emit_block(&g, &nemochonk, &weights, &scratch, &cache, 1, 2, 2046,
                        4) == 0);
   const char *order[] = {"q35_affine_linear", "q35_affine_linear",
@@ -221,7 +221,7 @@ static void sparse(void) {
   const qd_op *ln = &ops[5];
   CHECK(ln->buffers[0] == 1 && ln->buffers[1] == 31 && ln->buffers[2] == 32 &&
         ln->buffers[3] == 42 && ln->params[0] == 3072 &&
-        ln->params[1] == q35_f32_bits(1e-6f) && ln->groups[0] == 4 &&
+        ln->params[1] == qd_f32_bits(1e-6f) && ln->groups[0] == 4 &&
         ln->width == 256);
   // wq_b reads the normed x; weights_proj reads x itself, eight-bit codes.
   CHECK(ops[6].buffers[0] == 42 && ops[6].buffers[1] == 22 &&
@@ -235,7 +235,7 @@ static void sparse(void) {
   CHECK(sc->params[0] == 2046 && sc->params[1] == 4 && sc->params[2] == 2050 &&
         sc->params[3] == 4 && sc->params[5] == 4);
   // 128^-1/2 * 4^-1/2, as the oracle's Python double rounded once.
-  CHECK(sc->params[4] == q35_f32_bits((float)0.044194173824159216));
+  CHECK(sc->params[4] == qd_f32_bits((float)0.044194173824159216));
   CHECK(sc->groups[0] == 65 && sc->groups[1] == 4 && sc->width == 256);
   const qd_op *sel = &ops[9];
   CHECK(sel->buffers[0] == 45 && sel->buffers[1] == 46);
@@ -246,7 +246,7 @@ static void sparse(void) {
   CHECK(at->buffers[0] == 40 && at->buffers[1] == 50 && at->buffers[2] == 51 &&
         at->buffers[3] == 46 && at->buffers[4] == 47);
   CHECK(at->params[0] == 2046 && at->params[1] == 4 && at->params[2] == 16 &&
-        at->params[3] == 256 && at->params[4] == q35_f32_bits(0.0625f) &&
+        at->params[3] == 256 && at->params[4] == qd_f32_bits(0.0625f) &&
         at->params[5] == 2048 && at->groups[0] == 16 && at->groups[1] == 4);
   // A one-row decode deep in the cache: the score grid covers every key.
   g = graph();
@@ -272,7 +272,7 @@ static void score_bands(void) {
   CHECK(bytes.scores == 128u * 1024u * 1024u);
   CHECK(nca_scratch_size(&nemochonk, 65536 - rows, rows).scores == bytes.scores);
   CHECK(nca_scratch_size(&nemochonk, 65536 - 512, 512).scores == bytes.scores);
-  q35_graph g = graph();
+  qd_graph g = graph();
   CHECK(!nca_emit_block(&g, &nemochonk, &weights, &scratch, &c, 1, 2, pos, rows));
   CHECK(g.count == NCA_OPS_SPARSE + 16 &&
         g.count == nca_block_ops(&nemochonk, pos, rows));
@@ -293,7 +293,7 @@ static void score_bands(void) {
 }
 
 static void refusals(void) {
-  q35_graph g = graph();
+  qd_graph g = graph();
   CHECK(nca_emit_block(&g, &nemochonk, &weights, &scratch, &cache, 1, 2, 4090,
                        7) == -1);
   CHECK(g.failed && strstr(error, "capacity"));
@@ -324,11 +324,11 @@ static void shared_matrices(void) {
   w.wk = w.wv = w.wq;
   w.wk_row = 4096;
   w.wv_row = 4352;
-  w.iq = (q35_matrix){22, 0, 0, 0, 0};
-  w.ik = (q35_matrix){25, 0, 0, 0, 0};
-  w.iw = (q35_matrix){28, 0, 0, 0, 0};
+  w.iq = (qd_matrix){22, 0, 0, 0, 0};
+  w.ik = (qd_matrix){25, 0, 0, 0, 0};
+  w.iw = (qd_matrix){28, 0, 0, 0, 0};
   for (uint32_t rows = 1; rows <= 13; rows += 4) {
-    q35_graph g = graph();
+    qd_graph g = graph();
     CHECK(nca_emit_block(&g, &nemochonk, &w, &scratch, &cache, 1, 2, 0, rows) == 0);
     CHECK(ops[0].params[3] == 0 && ops[1].params[3] == 4096 && ops[2].params[3] == 4352);
     for (uint32_t i = 0; i < 3; ++i)

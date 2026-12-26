@@ -48,7 +48,7 @@ int main(int argc, char **argv) {
     printf("%s\"%s\"", i ? ", " : "", m.files[i]);
   printf("], \"loop\": ");
   if (l.present) {
-    uint16_t visits[Q35_MAX_VISITS];
+    uint16_t visits[QD_MAX_VISITS];
     uint32_t n = q35_visits(&c, &l, visits);
     printf("{\"layout\": [%u, %u, %u], \"depth\": %u, \"default_depth\": %u, "
            "\"injection\": \"%s\", \"eps\": %g, \"initial_rows\": %u, "

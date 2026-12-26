@@ -24,7 +24,7 @@ static const char *const nca_kernels[] = {
 };
 
 int nca_ops_register(void) {
-  if (q35_ops_register())
+  if (qd_ops_register())
     return -1;
   return qd_register_signatures(
       nca_signatures, sizeof nca_signatures / sizeof *nca_signatures);
@@ -108,20 +108,20 @@ nca_scratch_bytes nca_scratch_size(const nca_dims *d, uint32_t pos0,
 
 #define B(...) ((const uint32_t[]){__VA_ARGS__})
 #define EMIT(g, k, bufs, params, gx, gy, gz, w)                                \
-  q35_emit((g), (k), bufs, (uint32_t)(sizeof(bufs) / sizeof(uint32_t)),        \
-           params, (uint32_t)(sizeof(params) / sizeof(uint32_t)), (gx), (gy),  \
-           (gz), (w))
+  qd_emit((g), (k), bufs, (uint32_t)(sizeof(bufs) / sizeof(uint32_t)),        \
+          params, (uint32_t)(sizeof(params) / sizeof(uint32_t)), (gx), (gy),  \
+          (gz), (w))
 
 static uint32_t up(uint32_t n, uint32_t d) { return (n + d - 1u) / d; }
 
-static int fail(q35_graph *g, const char *why) {
+static int fail(qd_graph *g, const char *why) {
   if (!g->failed && g->error_size)
     snprintf(g->error, g->error_size, "%s", why);
   g->failed = 1;
   return -1;
 }
 
-static int check_call(q35_graph *g, const nca_dims *d, const nca_cache *c,
+static int check_call(qd_graph *g, const nca_dims *d, const nca_cache *c,
                       uint32_t pos0, uint32_t rows) {
   char why[112];
   if (g->failed)
@@ -142,51 +142,51 @@ static float attn_scale(const nca_dims *d) {
   return (float)(1.0 / sqrt((double)d->head_dim));
 }
 
-int nca_emit_attend(q35_graph *g, const nca_dims *d, const nca_weights *w,
+int nca_emit_attend(qd_graph *g, const nca_dims *d, const nca_weights *w,
                     const nca_scratch *s, const nca_cache *c, uint32_t out,
                     uint32_t pos0, uint32_t rows) {
   if (check_call(g, d, c, pos0, rows))
     return -1;
   uint32_t qw = d->heads * d->head_dim;
   EMIT(g, "nca_attend", B(s->q, c->k, c->v, s->sel, s->attn),
-       B(pos0, rows, d->heads, d->head_dim, q35_f32_bits(attn_scale(d)),
+       B(pos0, rows, d->heads, d->head_dim, qd_f32_bits(attn_scale(d)),
          d->topk),
        d->heads, rows, 1, 256);
-  q35_matrix_project(g, s->attn, w->wo, out, qw, d->dim, rows, 0, d->dim, 0);
+  qd_matrix_project(g, s->attn, w->wo, out, qw, d->dim, rows, 0, d->dim, 0);
   return g->failed ? -1 : 0;
 }
 
-int nca_emit_block(q35_graph *g, const nca_dims *d, const nca_weights *w,
+int nca_emit_block(qd_graph *g, const nca_dims *d, const nca_weights *w,
                    const nca_scratch *s, const nca_cache *c, uint32_t x,
                    uint32_t out, uint32_t pos0, uint32_t rows) {
   if (check_call(g, d, c, pos0, rows))
     return -1;
   uint32_t K = d->dim, D = d->head_dim, qw = d->heads * D;
   uint32_t Hi = d->index_heads, Di = d->index_dim;
-  q35_matrix_project(g, x, w->wq, s->q, K, qw, rows, 0, qw, 0);
+  qd_matrix_project(g, x, w->wq, s->q, K, qw, rows, 0, qw, 0);
   // One KV head: cache row pos0 + r is element (pos0 + r) * D.
-  q35_matrix_project(g, x, w->wk, c->k, K, D, rows, w->wk_row, D, pos0 * D);
-  q35_matrix_project(g, x, w->wv, c->v, K, D, rows, w->wv_row, D, pos0 * D);
-  q35_matrix_project(g, x, w->ik, s->ik, K, Di, rows, 0, Di, 0);
+  qd_matrix_project(g, x, w->wk, c->k, K, D, rows, w->wk_row, D, pos0 * D);
+  qd_matrix_project(g, x, w->wv, c->v, K, D, rows, w->wv_row, D, pos0 * D);
+  qd_matrix_project(g, x, w->ik, s->ik, K, Di, rows, 0, Di, 0);
   EMIT(g, "nca_index_key", B(s->ik, w->k_norm_w, w->k_norm_b, c->ik, c->iks),
-       B(rows, pos0, q35_f32_bits(d->eps)), rows, 1, 1, 32);
+       B(rows, pos0, qd_f32_bits(d->eps)), rows, 1, 1, 32);
   if (!nca_sparse(d, pos0, rows)) {
-    q35_op_attention(g, s->q, c->k, c->v, s->attn, pos0, rows, c->cap,
-                     d->heads, 1, D, attn_scale(d), 0);
-    q35_matrix_project(g, s->attn, w->wo, out, qw, K, rows, 0, K, 0);
+    qd_op_attention(g, s->q, c->k, c->v, s->attn, pos0, rows, c->cap,
+                    d->heads, 1, D, attn_scale(d), 0);
+    qd_matrix_project(g, s->attn, w->wo, out, qw, K, rows, 0, K, 0);
     return g->failed ? -1 : 0;
   }
   uint32_t keys = pos0 + rows;
   float iscale = (float)(1.0 / sqrt((double)Di) / sqrt((double)Hi));
   EMIT(g, "nca_layernorm", B(x, w->q_norm_w, w->q_norm_b, s->xn),
-       B(K, q35_f32_bits(d->eps)), rows, 1, 1, 256);
-  q35_matrix_project(g, s->xn, w->iq, s->iq, K, Hi * Di, rows, 0, Hi * Di, 0);
-  q35_matrix_project(g, x, w->iw, s->iw, K, Hi, rows, 0, Hi, 0);
+       B(K, qd_f32_bits(d->eps)), rows, 1, 1, 256);
+  qd_matrix_project(g, s->xn, w->iq, s->iq, K, Hi * Di, rows, 0, Hi * Di, 0);
+  qd_matrix_project(g, x, w->iw, s->iw, K, Hi, rows, 0, Hi, 0);
   uint32_t band = (uint32_t)(score_values(keys, rows) / keys);
   for (uint32_t first = 0; first < rows && !g->failed;) {
     uint32_t n = rows - first < band ? rows - first : band;
     EMIT(g, "nca_index_score", B(s->iq, s->iw, c->ik, c->iks, s->scores),
-         B(pos0, n, keys, Hi, q35_f32_bits(iscale), Hi, first), up(keys, 32), n, 1, 256);
+         B(pos0, n, keys, Hi, qd_f32_bits(iscale), Hi, first), up(keys, 32), n, 1, 256);
     EMIT(g, "nca_select", B(s->scores, s->sel), B(pos0, keys, d->topk, first),
          n, 1, 1, NCA_SELECT_WIDTH);
     first += n;

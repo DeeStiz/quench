@@ -11,7 +11,7 @@ GEMMA4_MODEL ?= $(HOME)/models/gemma-4-12B-it-4bit
 
 # The config, the binder and the graph helpers, without Metal.
 GEMMA4_PORTABLE := $(call qd_objects,src/gemma4_config.c src/gemma4_ops.c src/affine_format.c \
-  src/qwen35_ops.c src/decode_graph.c)
+  src/layer_ops.c src/decode_graph.c)
 
 build/gemma4_config_test build/gemma4_ops_test: build/%: $(OBJ)/tests/%.o $(GEMMA4_PORTABLE) $(OBJ)/src/gemma4_table.o $(CHECKPOINT) Makefile | build
 	$(CC) $(LDFLAGS) $(filter-out Makefile,$^) $(JSON_LIBS) -lm -o $@

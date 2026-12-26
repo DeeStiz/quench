@@ -164,10 +164,10 @@ enum { MAX_OPS = 32 };
 static qd_op ops[MAX_OPS];
 static char error[160];
 
-static q35_graph graph(void) {
+static qd_graph graph(void) {
   memset(ops, 0, sizeof ops);
   error[0] = 0;
-  q35_graph g = {ops, 0, MAX_OPS, 0, error, sizeof error};
+  qd_graph g = {ops, 0, MAX_OPS, 0, error, sizeof error};
   return g;
 }
 
@@ -180,7 +180,7 @@ static const ncm_weights weights = {
 static const ncm_scratch scratch = {40, 41, 42, 43, 44, 45, 46, 47,
                                     48, 49, 50, 51, 52, 53, 54};
 
-static void check_kernels(const q35_graph *g, const char *const *order,
+static void check_kernels(const qd_graph *g, const char *const *order,
                           uint32_t n) {
   CHECK(g->count == n);
   for (uint32_t i = 0; i < g->count && i < n; ++i) {
@@ -193,7 +193,7 @@ static void check_kernels(const q35_graph *g, const char *const *order,
 }
 
 static void decode(void) {
-  q35_graph g = graph();
+  qd_graph g = graph();
   CHECK(ncm_emit_block(&g, &nemochonk, &weights, &scratch, 1, 2, 3, 4,
                        NCM_DECODE) == 0);
   const char *order[] = {
@@ -243,7 +243,7 @@ static void decode(void) {
 }
 
 static void prefill(void) {
-  q35_graph g = graph();
+  qd_graph g = graph();
   CHECK(ncm_emit_block(&g, &nemochonk, &weights, &scratch, 1, 2, 3, 100,
                        NCM_PREFILL) == 0);
   const char *order[] = {
@@ -314,7 +314,7 @@ static void prefill(void) {
 static void mxfp4(void) {
   static qd_op packed[MAX_OPS];
   ncm_weights w = weights;
-  w.gate = (q35_matrix){10, 0, 0, 0, 0};
+  w.gate = (qd_matrix){10, 0, 0, 0, 0};
   w.table = w.codes = w.scales = 0;
   w.up_codes = 60;
   w.up_scales = 61;
@@ -322,7 +322,7 @@ static void mxfp4(void) {
   w.down_scales = 63;
   for (int mode = NCM_PREFILL; mode <= NCM_DECODE; ++mode) {
     uint32_t rows = mode == NCM_DECODE ? 4 : 100, up = mode == NCM_DECODE ? 5 : 7;
-    q35_graph g = graph();
+    qd_graph g = graph();
     CHECK(ncm_emit_block(&g, &nemochonk, &weights, &scratch, 1, 2, 3, rows,
                          (uint32_t)mode) == 0);
     uint32_t count = g.count;

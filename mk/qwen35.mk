@@ -1,12 +1,12 @@
 # Qwen3.5 hybrid language model (QD_ARCH_QWEN35) with the optional ACE-Music
-# loop sidecar: reusable op kernels (src/qwen35_ops.*), config and manifest
+# loop sidecar: reusable op kernels (src/layer_ops.*), config and manifest
 # (src/qwen35_config.c), the forward graph builder (src/qwen35_forward.c, no
 # Metal: quench check runs it too) and the adapter (src/qwen35.c).
 # src/stage_session.c is the shared stage device several components borrow
 # (qd_engine_open_in_session); adapter.c refers to it, so every engine binary
 # links it.
-ENGINE_SOURCES += src/qwen35_ops.c src/qwen35_step.c src/qwen35_config.c src/qwen35_forward.c src/qwen35.c src/stage_session.c
-STAGE_AIR += build/qwen35_ops.air build/qwen35_step.air build/qwen35_prefill.air
+ENGINE_SOURCES += src/layer_ops.c src/step_ops.c src/qwen35_config.c src/qwen35_forward.c src/qwen35.c src/stage_session.c
+STAGE_AIR += build/layer_ops.air build/step_ops.air build/layer_prefill.air
 
 # Config, loop sidecar and every tensor role against the safetensors headers
 # (CPU only: no Metal, no tensor payloads). QWEN35_MODEL defaults to the
@@ -26,7 +26,7 @@ QWEN35_TMP ?= $(or $(TMPDIR),/tmp)/qwen35-test-$(notdir $(CURDIR))
 build/qwen35_cli: $$(ENGINE_OBJECTS) $(OBJ)/tests/qwen35_cli.o
 	$(CC) $(LDFLAGS) $^ $(APPLE_LIBS) $(JSON_LIBS) -o $@
 
-# Kernel signature table against src/qwen35_ops.metal (no GPU).
+# Kernel signature table against src/layer_ops.metal (no GPU).
 .PHONY: qwen35-signature-test qwen35-ops-test qwen35-parity-test qwen35-session-test qwen35-rows-test
 qwen35-signature-test: build/stage_device.dylib
 	$(QWEN35_PYTHON) tests/qwen35_signature_test.py build/stage_device.dylib

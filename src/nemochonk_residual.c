@@ -80,18 +80,18 @@ ncr_scratch_bytes ncr_scratch_size(const ncr_dims *d, uint32_t rows) {
 
 #define B(...) ((const uint32_t[]){__VA_ARGS__})
 #define EMIT(g, k, bufs, params, gx, gy, gz, w)                                \
-  q35_emit((g), (k), bufs, (uint32_t)(sizeof(bufs) / sizeof(uint32_t)),        \
-           params, (uint32_t)(sizeof(params) / sizeof(uint32_t)), (gx), (gy),  \
-           (gz), (w))
+  qd_emit((g), (k), bufs, (uint32_t)(sizeof(bufs) / sizeof(uint32_t)),        \
+          params, (uint32_t)(sizeof(params) / sizeof(uint32_t)), (gx), (gy),  \
+          (gz), (w))
 
-static int fail(q35_graph *g, const char *why) {
+static int fail(qd_graph *g, const char *why) {
   if (!g->failed && g->error_size)
     snprintf(g->error, g->error_size, "%s", why);
   g->failed = 1;
   return -1;
 }
 
-static int check(q35_graph *g, const ncr_dims *d, uint32_t rows) {
+static int check(qd_graph *g, const ncr_dims *d, uint32_t rows) {
   char why[96];
   if (g->failed)
     return -1;
@@ -102,12 +102,12 @@ static int check(q35_graph *g, const ncr_dims *d, uint32_t rows) {
   return 0;
 }
 
-static int matrix_ok(q35_matrix m) {
+static int matrix_ok(qd_matrix m) {
   return (m.bits == 4u || m.bits == 8u) && m.group == 64u;
 }
 
-int ncr_emit_embed(q35_graph *g, const ncr_dims *d, uint32_t ids,
-                   q35_matrix table, uint32_t streams, uint32_t rows) {
+int ncr_emit_embed(qd_graph *g, const ncr_dims *d, uint32_t ids,
+                   qd_matrix table, uint32_t streams, uint32_t rows) {
   if (check(g, d, rows))
     return -1;
   if (!matrix_ok(table))
@@ -118,44 +118,44 @@ int ncr_emit_embed(q35_graph *g, const ncr_dims *d, uint32_t ids,
   return g->failed ? -1 : 0;
 }
 
-int ncr_emit_read_norm(q35_graph *g, const ncr_dims *d, uint32_t streams,
+int ncr_emit_read_norm(qd_graph *g, const ncr_dims *d, uint32_t streams,
                        uint32_t read_logit, uint32_t norm, uint32_t out,
                        uint32_t rows) {
   if (check(g, d, rows))
     return -1;
   EMIT(g, "ncm_read_norm", B(streams, read_logit, norm, out),
-       B(d->dim, d->streams, q35_f32_bits(d->eps)), 1, rows, 1, 256);
+       B(d->dim, d->streams, qd_f32_bits(d->eps)), 1, rows, 1, 256);
   return g->failed ? -1 : 0;
 }
 
-int ncr_emit_write(q35_graph *g, const ncr_dims *d, uint32_t src,
+int ncr_emit_write(qd_graph *g, const ncr_dims *d, uint32_t src,
                    uint32_t update, uint32_t update_f32, uint32_t write_logit,
                    uint32_t keep_logit, uint32_t dst, uint32_t rows) {
   if (check(g, d, rows))
     return -1;
   EMIT(g, "ncr_write", B(src, update, write_logit, keep_logit, dst),
-       B(d->dim, d->streams, update_f32 ? 1u : 0u, q35_f32_bits(d->max_forget)),
+       B(d->dim, d->streams, update_f32 ? 1u : 0u, qd_f32_bits(d->max_forget)),
        up(d->dim, 256), rows, 1, 256);
   return g->failed ? -1 : 0;
 }
 
-int ncr_emit_readout(q35_graph *g, const ncr_dims *d, uint32_t streams,
+int ncr_emit_readout(qd_graph *g, const ncr_dims *d, uint32_t streams,
                      uint32_t read_logit, uint32_t norm, uint32_t pre,
                      uint32_t out, uint32_t rows) {
   if (check(g, d, rows))
     return -1;
   EMIT(g, "ncr_readout", B(streams, read_logit, norm, out, pre),
-       B(d->dim, d->streams, q35_f32_bits(d->eps)), 1, rows, 1, 256);
+       B(d->dim, d->streams, qd_f32_bits(d->eps)), 1, rows, 1, 256);
   return g->failed ? -1 : 0;
 }
 
 // y[rows, N] = x[rows, K] . W^T, BF16 in and out, as the MoE block's
 // projections: q35_affine_linear for decode, affine_staged above (reading and
 // writing rows up to the next multiple of 16).
-static void linear(q35_graph *g, uint32_t x, q35_matrix w, uint32_t y,
+static void linear(qd_graph *g, uint32_t x, qd_matrix w, uint32_t y,
                    uint32_t K, uint32_t N, uint32_t rows, uint32_t mode) {
   if (mode & NCR_DECODE) {
-    q35_matrix_range(g, x, w, y, K, N, rows, 0, N, 0);
+    qd_matrix_range(g, x, w, y, K, N, rows, 0, N, 0);
     return;
   }
   EMIT(g, w.bits == 8u ? "affine_staged_q8" : "affine_staged_q4",
@@ -164,7 +164,7 @@ static void linear(q35_graph *g, uint32_t x, q35_matrix w, uint32_t y,
        128);
 }
 
-static int check_mode(q35_graph *g, uint32_t rows, uint32_t mode) {
+static int check_mode(qd_graph *g, uint32_t rows, uint32_t mode) {
   if (mode & ~(uint32_t)(NCR_DECODE | NCR_CAPTURE))
     return fail(g, "residual: unknown mode");
   if ((mode & NCR_CAPTURE) && !(mode & NCR_DECODE))
@@ -174,7 +174,7 @@ static int check_mode(q35_graph *g, uint32_t rows, uint32_t mode) {
   return 0;
 }
 
-int ncr_emit_dense(q35_graph *g, const ncr_dims *d, const ncr_dense_weights *w,
+int ncr_emit_dense(qd_graph *g, const ncr_dims *d, const ncr_dense_weights *w,
                    uint32_t x, uint32_t mid, uint32_t out, uint32_t rows,
                    uint32_t mode) {
   if (check(g, d, rows) || check_mode(g, rows, mode))
@@ -186,13 +186,13 @@ int ncr_emit_dense(q35_graph *g, const ncr_dims *d, const ncr_dense_weights *w,
   uint32_t D = d->dim, Hd = d->dense_hidden;
   linear(g, x, w->w1, mid, D, Hd, rows, mode);
   uint32_t act = ((mode & NCR_DECODE) ? rows : ncr_pad_rows(rows)) * Hd;
-  EMIT(g, "ncm_act", B(mid), B(act, q35_f32_bits(d->clamp)), up(act, 256), 1,
+  EMIT(g, "ncm_act", B(mid), B(act, qd_f32_bits(d->clamp)), up(act, 256), 1,
        1, 256);
   linear(g, mid, w->w2, out, Hd, D, rows, mode);
   return g->failed ? -1 : 0;
 }
 
-static int block_ok(q35_graph *g, const ncr_model_dims *d, const ncr_block *b,
+static int block_ok(qd_graph *g, const ncr_model_dims *d, const ncr_block *b,
                     uint32_t rows, uint32_t mode) {
   if (check(g, &d->res, rows) || check_mode(g, rows, mode))
     return -1;
@@ -241,7 +241,7 @@ uint32_t ncr_block_ops(const ncr_model_dims *d, const ncr_block *b,
   return n;
 }
 
-static int emit_block(q35_graph *g, const ncr_model_dims *d, const ncr_block *b,
+static int emit_block(qd_graph *g, const ncr_model_dims *d, const ncr_block *b,
                       const ncr_scratch *s, uint32_t streams, uint32_t pos0,
                       uint32_t rows, uint32_t mode, uint32_t *cut) {
   if (block_ok(g, d, b, rows, mode))
@@ -285,13 +285,13 @@ static int emit_block(q35_graph *g, const ncr_model_dims *d, const ncr_block *b,
   return g->failed ? -1 : 0;
 }
 
-int ncr_emit_block(q35_graph *g, const ncr_model_dims *d, const ncr_block *b,
+int ncr_emit_block(qd_graph *g, const ncr_model_dims *d, const ncr_block *b,
                    const ncr_scratch *s, uint32_t streams, uint32_t pos0,
                    uint32_t rows, uint32_t mode) {
   return emit_block(g, d, b, s, streams, pos0, rows, mode, NULL);
 }
 
-int ncr_emit_split_block(q35_graph *g, const ncr_model_dims *d, const ncr_block *b,
+int ncr_emit_split_block(qd_graph *g, const ncr_model_dims *d, const ncr_block *b,
                          const ncr_scratch *s, uint32_t streams, uint32_t pos0,
                          uint32_t rows, uint32_t mode, uint32_t cut[2]) {
   if (b->ffn != NCR_FFN_MOE) {

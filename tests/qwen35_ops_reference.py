@@ -1,4 +1,4 @@
-"""Per-op references for src/qwen35_ops.metal, from MLX on the CPU device.
+"""Per-op references for src/layer_ops.metal, from MLX on the CPU device.
 
 Usage: python tests/qwen35_ops_reference.py OUT_DIR
 

@@ -43,19 +43,19 @@ static uint32_t rec_elements(const q35_config *c) {
 
 // As the recurrences take them.
 static uint32_t key_heads(const q35_config *c) {
-  return c->k_heads | (c->tiled_heads ? Q35_TILED_HEADS : 0);
+  return c->k_heads | (c->tiled_heads ? QD_TILED_HEADS : 0);
 }
 
 // y[rows, N] = x[rows, K] . W^T, through the matrix units for a wide enough
 // prefill chunk.
-static void project(const q35_forward *f, q35_graph *g, uint32_t x,
-                    q35_matrix w, uint32_t y, uint32_t K, uint32_t N,
+static void project(const q35_forward *f, qd_graph *g, uint32_t x,
+                    qd_matrix w, uint32_t y, uint32_t K, uint32_t N,
                     uint32_t rows) {
-  if (!f->matrix_prefill || q35_matrix_staged(g, x, w, y, K, N, rows, N, 0))
-    q35_matrix_project(g, x, w, y, K, N, rows, 0, N, 0);
+  if (!f->matrix_prefill || qd_matrix_staged(g, x, w, y, K, N, rows, N, 0))
+    qd_matrix_project(g, x, w, y, K, N, rows, 0, N, 0);
 }
 
-static uint32_t mixer_linear(q35_forward *f, q35_graph *g, uint32_t hn,
+static uint32_t mixer_linear(q35_forward *f, qd_graph *g, uint32_t hn,
                              const q35_layer *L, const q35_state *S,
                              uint32_t rows, int verify) {
   const q35_config *c = &f->c;
@@ -64,8 +64,8 @@ static uint32_t mixer_linear(q35_forward *f, q35_graph *g, uint32_t hn,
   uint32_t qkv, a, b, conv;
   if (verify) {
     // Keep the state before the block and the block's recurrence inputs.
-    q35_op_copy(g, S->conv, S->conv_save, conv_elements(c), 0, 0);
-    q35_op_copy(g, S->rec, S->rec_save, rec_elements(c), 0, 0);
+    qd_op_copy(g, S->conv, S->conv_save, conv_elements(c), 0, 0);
+    qd_op_copy(g, S->rec, S->rec_save, rec_elements(c), 0, 0);
     qkv = S->in_qkv;
     a = S->in_a;
     b = S->in_b;
@@ -86,18 +86,18 @@ static uint32_t mixer_linear(q35_forward *f, q35_graph *g, uint32_t hn,
   project(f, g, hn, L->z, z, H, vd, rows);
   project(f, g, hn, L->a, a, H, Hv, rows);
   project(f, g, hn, L->b, b, H, Hv, rows);
-  q35_op_conv_silu(g, qkv, L->conv_w, S->conv, conv, rows, cd, c->conv_kernel,
-                   cd);
+  qd_op_conv_silu(g, qkv, L->conv_w, S->conv, conv, rows, cd, c->conv_kernel,
+                  cd);
   // mlx_lm normalize_qk uses eps 1e-6 regardless of rms_norm_eps.
-  q35_op_gdn_recur(g, conv, a, b, L->a_log, L->dt_bias, S->rec, y, rows,
-                   key_heads(c), Hv, c->k_dim, c->v_dim, cd, 1e-6f);
-  q35_op_gated_rmsnorm(g, y, z, L->gnorm, gn, c->v_dim, c->eps, Hv, vd, rows);
+  qd_op_gdn_recur(g, conv, a, b, L->a_log, L->dt_bias, S->rec, y, rows,
+                  key_heads(c), Hv, c->k_dim, c->v_dim, cd, 1e-6f);
+  qd_op_gated_rmsnorm(g, y, z, L->gnorm, gn, c->v_dim, c->eps, Hv, vd, rows);
   project(f, g, gn, L->out, r, vd, H, rows);
   return r;
 }
 
 // Attention from the projected rows to the gated output [rows, heads * D].
-static uint32_t attend(q35_forward *f, q35_graph *g, const q35_layer *L,
+static uint32_t attend(q35_forward *f, qd_graph *g, const q35_layer *L,
                        const q35_state *S, uint32_t qp, uint32_t k, uint32_t v,
                        uint32_t start, uint32_t rows) {
   const q35_config *c = &f->c;
@@ -107,35 +107,35 @@ static uint32_t attend(q35_forward *f, q35_graph *g, const q35_layer *L,
   uint32_t kn = scratch_alloc(f, (uint64_t)rows * KV * 2);
   uint32_t att = scratch_alloc(f, (uint64_t)rows * Q * 2);
   uint32_t ga = scratch_alloc(f, (uint64_t)rows * Q * 2);
-  q35_op_rmsnorm(g, qp, L->q_norm, qn, D, c->eps, f->norm_flags, rows * nh, nh,
-                 2 * Q, 2 * D, Q, D);
-  q35_op_rmsnorm(g, k, L->k_norm, kn, D, c->eps, f->norm_flags, rows * nkv, nkv,
-                 KV, D, KV, D);
+  qd_op_rmsnorm(g, qp, L->q_norm, qn, D, c->eps, f->norm_flags, rows * nh, nh,
+                2 * Q, 2 * D, Q, D);
+  qd_op_rmsnorm(g, k, L->k_norm, kn, D, c->eps, f->norm_flags, rows * nkv, nkv,
+                KV, D, KV, D);
   if (f->vision) {
-    q35_op_mrope(g, qn, nh, D, Q, f->image_positions, c->rope_theta, rows);
-    q35_op_mrope(g, kn, nkv, D, KV, f->image_positions, c->rope_theta, rows);
+    qd_op_mrope(g, qn, nh, D, Q, f->image_positions, c->rope_theta, rows);
+    qd_op_mrope(g, kn, nkv, D, KV, f->image_positions, c->rope_theta, rows);
   } else {
-    q35_op_rope(g, qn, nh, D, Q, c->rot_dims, start, c->rope_theta, rows);
-    q35_op_rope(g, kn, nkv, D, KV, c->rot_dims, start, c->rope_theta, rows);
+    qd_op_rope(g, qn, nh, D, Q, c->rot_dims, start, c->rope_theta, rows);
+    qd_op_rope(g, kn, nkv, D, KV, c->rot_dims, start, c->rope_theta, rows);
   }
   float scale = (float)pow((double)D, -0.5);
   if (f->kv_q4) {
-    q35_op_kv_append_q4(g, kn, v, S->k_cache, S->v_cache, start, cap, nkv, D, rows);
-    q35_op_attention_q4(g, qn, S->k_cache, S->v_cache, att, start, rows, cap, nh,
-                        nkv, scale);
+    qd_op_kv_append_q4(g, kn, v, S->k_cache, S->v_cache, start, cap, nkv, D, rows);
+    qd_op_attention_q4(g, qn, S->k_cache, S->v_cache, att, start, rows, cap, nh,
+                       nkv, scale);
   } else {
-    q35_op_kv_append(g, kn, v, S->k_cache, S->v_cache, start, cap, nkv, D, rows);
+    qd_op_kv_append(g, kn, v, S->k_cache, S->v_cache, start, cap, nkv, D, rows);
     if (!f->matrix_prefill ||
-        q35_op_attention_prefill(g, qn, S->k_cache, S->v_cache, att, start,
-                                 rows, cap, nh, nkv, D, scale))
-      q35_op_attention(g, qn, S->k_cache, S->v_cache, att, start, rows, cap, nh,
-                       nkv, D, scale, 0);
+        qd_op_attention_prefill(g, qn, S->k_cache, S->v_cache, att, start,
+                                rows, cap, nh, nkv, D, scale))
+      qd_op_attention(g, qn, S->k_cache, S->v_cache, att, start, rows, cap, nh,
+                      nkv, D, scale, 0);
   }
-  q35_op_gate_mul(g, att, qp, ga, Q, D, 2 * Q, 2 * D, D, rows);
+  qd_op_gate_mul(g, att, qp, ga, Q, D, 2 * Q, 2 * D, D, rows);
   return ga;
 }
 
-static uint32_t mixer_attention(q35_forward *f, q35_graph *g, uint32_t hn,
+static uint32_t mixer_attention(q35_forward *f, qd_graph *g, uint32_t hn,
                                 const q35_layer *L, const q35_state *S,
                                 uint32_t start, uint32_t rows) {
   const q35_config *c = &f->c;
@@ -160,17 +160,17 @@ static int tap_index(const q35_forward *f, uint32_t v) {
 
 // After logical layer v left the residual in x: keep it for a debug tap and
 // for the draft.
-static void tap(const q35_forward *f, q35_graph *g, uint32_t v, uint32_t x, uint32_t drafts,
+static void tap(const q35_forward *f, qd_graph *g, uint32_t v, uint32_t x, uint32_t drafts,
                 uint32_t rows) {
   int t = tap_index(f, v);
   if (t >= 0)
-    q35_op_copy(g, x, f->tap_buf[t], rows * f->c.hidden, 0, 0);
+    qd_op_copy(g, x, f->tap_buf[t], rows * f->c.hidden, 0, 0);
   if (f->draft)
     block_draft_tap(f->draft, g, v, x, drafts, rows);
 }
 
 // Extend the draft's K and V by the rows of this forward.
-static void extend_draft(q35_forward *f, q35_graph *g, uint32_t drafts, uint32_t start,
+static void extend_draft(q35_forward *f, qd_graph *g, uint32_t drafts, uint32_t start,
                          uint32_t rows) {
   if (!f->draft || g->failed || f->error[0])
     return;
@@ -179,31 +179,31 @@ static void extend_draft(q35_forward *f, q35_graph *g, uint32_t drafts, uint32_t
 }
 
 // The greedy ID of every row of f->logits.
-static void verify_argmax(q35_forward *f, q35_graph *g, uint32_t rows) {
-  q35_emit(g, "vocab_argmax_rows_p1", (const uint32_t[]){f->logits, f->row_vals, f->row_ids},
-           3, (const uint32_t[]){f->c.vocab, 64}, 2, 64, rows, 1, 256);
-  q35_emit(g, "vocab_argmax_rows_p2",
-           (const uint32_t[]){f->row_vals, f->row_ids, f->row_tokens}, 3,
-           (const uint32_t[]){64}, 1, 1, rows, 1, 64);
+static void verify_argmax(q35_forward *f, qd_graph *g, uint32_t rows) {
+  qd_emit(g, "vocab_argmax_rows_p1", (const uint32_t[]){f->logits, f->row_vals, f->row_ids},
+          3, (const uint32_t[]){f->c.vocab, 64}, 2, 64, rows, 1, 256);
+  qd_emit(g, "vocab_argmax_rows_p2",
+          (const uint32_t[]){f->row_vals, f->row_ids, f->row_tokens}, 3,
+          (const uint32_t[]){64}, 1, 1, rows, 1, 64);
 }
 
 // The allowed ranges of one normalized row's logits.
-static void head_ranges(const q35_forward *f, q35_graph *g, uint32_t normed) {
+static void head_ranges(const q35_forward *f, qd_graph *g, uint32_t normed) {
   // The packed kernels compute all of them. The bitmap still leaves out the others.
   if (f->head.bits >= QD_TYPE_GGML) {
-    q35_matrix_linear(g, normed, f->head, f->logits, f->c.hidden, f->c.vocab, 1);
+    qd_matrix_linear(g, normed, f->head, f->logits, f->c.hidden, f->c.vocab, 1);
     return;
   }
   for (uint32_t i = 0; i < f->allow_count; ++i) {
     const qd_id_range *a = &f->allow_ranges[i];
-    q35_matrix_range(g, normed, f->head, f->logits, f->c.hidden, a->last - a->first + 1,
-                     1, a->first, f->c.vocab, a->first);
+    qd_matrix_range(g, normed, f->head, f->logits, f->c.hidden, a->last - a->first + 1,
+                    1, a->first, f->c.vocab, a->first);
   }
 }
 
 // ---- Decode steps -------------------------------------------------------------
 
-static void step_linear(q35_forward *f, q35_graph *g, const q35_step *s,
+static void step_linear(q35_forward *f, qd_graph *g, const qd_step *s,
                         const q35_layer *L, const q35_state *S) {
   const q35_config *c = &f->c;
   uint32_t rows = s->rows, cd = q35_conv_dim(c), vd = q35_value_dim(c);
@@ -215,17 +215,17 @@ static void step_linear(q35_forward *f, q35_graph *g, const q35_step *s,
   }
   uint32_t z = scratch_alloc(f, (uint64_t)rows * vd * 2);
   uint32_t out = scratch_alloc(f, (uint64_t)rows * vd * 2);
-  q35_step_conv(g, s, L->qkv, L->conv_w, S->conv, conv, s->verify ? S->in_qkv : 0,
-                cd, c->conv_kernel);
-  q35_step_project(g, s, L->z, z, vd);
-  q35_step_project(g, s, L->a, a, Hv);
-  q35_step_project(g, s, L->b, b, Hv);
-  q35_step_recur(g, conv, a, b, z, L->a_log, L->dt_bias, L->gnorm, S->rec, out,
-                 rows, key_heads(c), Hv, 1e-6f, c->eps);
-  q35_step_residual(g, s, out, L->out, vd, 1, L->post_norm);
+  qd_step_conv(g, s, L->qkv, L->conv_w, S->conv, conv, s->verify ? S->in_qkv : 0,
+               cd, c->conv_kernel);
+  qd_step_project(g, s, L->z, z, vd);
+  qd_step_project(g, s, L->a, a, Hv);
+  qd_step_project(g, s, L->b, b, Hv);
+  qd_step_recur(g, conv, a, b, z, L->a_log, L->dt_bias, L->gnorm, S->rec, out,
+                rows, key_heads(c), Hv, 1e-6f, c->eps);
+  qd_step_residual(g, s, out, L->out, vd, 1, L->post_norm);
 }
 
-static void step_attention(q35_forward *f, q35_graph *g, const q35_step *s,
+static void step_attention(q35_forward *f, qd_graph *g, const qd_step *s,
                            const q35_layer *L, const q35_state *S,
                            uint32_t start) {
   const q35_config *c = &f->c;
@@ -234,35 +234,35 @@ static void step_attention(q35_forward *f, q35_graph *g, const q35_step *s,
   uint32_t qp = scratch_alloc(f, (uint64_t)rows * 2 * Q * 2);
   uint32_t k = scratch_alloc(f, (uint64_t)rows * KV * 2);
   uint32_t v = scratch_alloc(f, (uint64_t)rows * KV * 2);
-  q35_step_project(g, s, L->q, qp, 2 * Q);
-  q35_step_project(g, s, L->k, k, KV);
-  q35_step_project(g, s, L->v, v, KV);
+  qd_step_project(g, s, L->q, qp, 2 * Q);
+  qd_step_project(g, s, L->k, k, KV);
+  qd_step_project(g, s, L->v, v, KV);
   if (f->kv_q4) {
     out = attend(f, g, L, S, qp, k, v, start, rows);
   } else {
     uint32_t q = scratch_alloc(f, (uint64_t)rows * Q * 2);
-    uint32_t rec = scratch_alloc(f, q35_step_record_bytes(rows, nh, nkv));
+    uint32_t rec = scratch_alloc(f, qd_step_record_bytes(rows, nh, nkv));
     out = scratch_alloc(f, (uint64_t)rows * Q * 2);
-    q35_step_heads(g, s, qp, k, v, L->q_norm, L->k_norm,
-                   f->vision ? f->image_positions : 0, q, S->k_cache, S->v_cache,
-                   nh, nkv, start, cap, c->rope_theta);
-    q35_step_attention(g, q, S->k_cache, S->v_cache, rec, qp, out, start, rows,
-                       cap, nh, nkv, (float)pow((double)D, -0.5));
+    qd_step_heads(g, s, qp, k, v, L->q_norm, L->k_norm,
+                  f->vision ? f->image_positions : 0, q, S->k_cache, S->v_cache,
+                  nh, nkv, start, cap, c->rope_theta);
+    qd_step_attention(g, q, S->k_cache, S->v_cache, rec, qp, out, start, rows,
+                      cap, nh, nkv, (float)pow((double)D, -0.5));
   }
-  q35_step_residual(g, s, out, L->o, Q, 1, L->post_norm);
+  qd_step_residual(g, s, out, L->o, Q, 1, L->post_norm);
 }
 
-static int step_build(q35_forward *f, q35_graph *g, uint32_t start,
+static int step_build(q35_forward *f, qd_graph *g, uint32_t start,
                       uint32_t rows, int verify) {
   const q35_config *c = &f->c;
   uint32_t H = c->hidden, I = c->inter, V = c->vocab;
   qd_scratch_reset(&f->scratch);
-  q35_step s = {.H = H, .rows = rows, .offset = f->norm_flags & Q35_NORM_OFFSET,
-                .eps = c->eps, .verify = verify};
+  qd_step s = {.H = H, .rows = rows, .offset = f->norm_flags & QD_NORM_OFFSET,
+               .eps = c->eps, .verify = verify};
   s.x = scratch_alloc(f, (uint64_t)rows * H * 2);
   s.scaled = scratch_alloc(f, (uint64_t)rows * H * 2);
-  s.squares = scratch_alloc(f, (uint64_t)rows * (H / Q35_STEP_SPAN) * 4);
-  q35_route_work route = {0};
+  s.squares = scratch_alloc(f, (uint64_t)rows * (H / QD_STEP_SPAN) * 4);
+  qd_route_work route = {0};
   if (f->loop.loopres) {
     route.bank = scratch_alloc(f, (uint64_t)rows * 17 * H * 2);
     route.inv = scratch_alloc(f, (uint64_t)rows * 17 * 4);
@@ -276,40 +276,40 @@ static int step_build(q35_forward *f, q35_graph *g, uint32_t start,
   // The state before a verify block, for q35_forward_rollback.
   for (uint32_t v = 0; verify && v < f->visit_count; ++v)
     if (c->kind[f->visits[v]] == 'L') {
-      q35_op_copy(g, f->state[v].conv, f->state[v].conv_save, conv_elements(c), 0, 0);
-      q35_op_copy(g, f->state[v].rec, f->state[v].rec_save, rec_elements(c), 0, 0);
+      qd_op_copy(g, f->state[v].conv, f->state[v].conv_save, conv_elements(c), 0, 0);
+      qd_op_copy(g, f->state[v].rec, f->state[v].rec_save, rec_elements(c), 0, 0);
     }
-  q35_matrix_embed(g, f->io_ids, f->embed, s.x, H, rows);
+  qd_matrix_embed(g, f->io_ids, f->embed, s.x, H, rows);
   int normed = 0;
   for (uint32_t v = 0; v < f->visit_count && !g->failed && !f->error[0]; ++v) {
     qd_scratch_restore(&f->scratch);
     const q35_layer *L = &f->layer[f->visits[v]];
     const q35_state *S = &f->state[v];
     if (f->loop.loopres && v >= 16 && v <= 80 && v % 4 == 0) {
-      q35_op_loopres(g, &f->router, route, s.x, (v - 16) / 4, rows, c->eps);
+      qd_op_loopres(g, &f->router, route, s.x, (v - 16) / 4, rows, c->eps);
       if (v >= 48)
         normed = 0; // routing replaced the residual before this layer
     }
     if (!normed)
-      q35_step_norm(g, &s, L->in_norm);
+      qd_step_norm(g, &s, L->in_norm);
     if (c->kind[f->visits[v]] == 'L')
       step_linear(f, g, &s, L, S);
     else
       step_attention(f, g, &s, L, S, start);
     uint32_t act = scratch_alloc(f, (uint64_t)rows * I * 2);
     if (L->gate.bits == L->up.bits) {
-      q35_step_glu(g, &s, L->gate, L->up, act, I);
+      qd_step_glu(g, &s, L->gate, L->up, act, I);
     } else { // different widths, or one of them stored in BF16
       uint32_t gate = scratch_alloc(f, (uint64_t)rows * I * 2);
       uint32_t up = scratch_alloc(f, (uint64_t)rows * I * 2);
-      q35_step_project(g, &s, L->gate, gate, I);
-      q35_step_project(g, &s, L->up, up, I);
-      q35_op_swiglu(g, gate, up, act, rows * I);
+      qd_step_project(g, &s, L->gate, gate, I);
+      qd_step_project(g, &s, L->up, up, I);
+      qd_op_swiglu(g, gate, up, act, rows * I);
     }
     // The next norm is the next visit's, or the head's after the last.
     normed = !(f->loop.loopres && v + 1 >= 48 && v + 1 <= 80 && (v + 1) % 4 == 0);
-    q35_step_residual(g, &s, act, L->down, I, normed,
-                      v + 1 < f->visit_count ? f->layer[f->visits[v + 1]].in_norm : f->norm_f);
+    qd_step_residual(g, &s, act, L->down, I, normed,
+                     v + 1 < f->visit_count ? f->layer[f->visits[v + 1]].in_norm : f->norm_f);
     tap(f, g, v, s.x, drafts, rows);
   }
   extend_draft(f, g, drafts, start, rows);
@@ -318,16 +318,16 @@ static int step_build(q35_forward *f, q35_graph *g, uint32_t start,
   qd_scratch_restore(&f->scratch);
   if (f->allow_count) {
     uint32_t last = scratch_alloc(f, (uint64_t)H * 2);
-    q35_op_rmsnorm(g, s.x, f->norm_f, last, H, c->eps, f->norm_flags, 1, 1, H, 0, H, 0);
+    qd_op_rmsnorm(g, s.x, f->norm_f, last, H, c->eps, f->norm_flags, 1, 1, H, 0, H, 0);
     head_ranges(f, g, last);
   } else {
-    q35_step_head(g, &s, f->head, f->logits, V, 0);
+    qd_step_head(g, &s, f->head, f->logits, V, 0);
   }
   if (verify)
     verify_argmax(f, g, rows);
   else
-    q35_op_argmax(g, f->logits, f->restricted ? f->allow : 0, f->pairs, f->token,
-                  f->dummy, V, 0, 0, 0);
+    qd_op_argmax(g, f->logits, f->restricted ? f->allow : 0, f->pairs, f->token,
+                 f->dummy, V, 0, 0, 0);
   return g->failed || f->error[0] ? -1 : 0;
 }
 
@@ -344,8 +344,8 @@ int q35_forward_build(q35_forward *f, uint32_t start, uint32_t rows, int logits,
                       qd_op *ops, uint32_t max_ops, uint32_t *out_count) {
   *out_count = 0;
   f->error[0] = 0;
-  q35_graph g = {.ops = ops, .max = max_ops, .error = f->error,
-                 .error_size = sizeof f->error};
+  qd_graph g = {.ops = ops, .max = max_ops, .error = f->error,
+                .error_size = sizeof f->error};
   const q35_config *c = &f->c;
   uint32_t H = c->hidden, I = c->inter, nf = f->norm_flags;
   float eps = c->eps;
@@ -369,7 +369,7 @@ int q35_forward_build(q35_forward *f, uint32_t start, uint32_t rows, int logits,
   uint32_t xb = scratch_alloc(f, (uint64_t)rows * H * 2);
   uint32_t hn = scratch_alloc(f, (uint64_t)rows * H * 2);
   uint32_t write = 0;
-  q35_route_work route = {0};
+  qd_route_work route = {0};
   if (f->loop.loopres) {
     route.bank = scratch_alloc(f, (uint64_t)rows * 17 * H * 2);
     route.inv = scratch_alloc(f, (uint64_t)rows * 17 * 4);
@@ -382,7 +382,7 @@ int q35_forward_build(q35_forward *f, uint32_t start, uint32_t rows, int logits,
   qd_scratch_save(&f->scratch);
   if (f->vision && f->overlay(f, xa, start, rows))
     return -1;
-  q35_matrix_embed(&g, f->io_ids, f->embed, xa, H, rows);
+  qd_matrix_embed(&g, f->io_ids, f->embed, xa, H, rows);
   uint32_t x = xa;
   int normed = 0;
   for (uint32_t v = 0; v < f->visit_count && !g.failed && !f->error[0]; ++v) {
@@ -391,7 +391,7 @@ int q35_forward_build(q35_forward *f, uint32_t start, uint32_t rows, int logits,
     const q35_layer *L = &f->layer[l];
     const q35_state *S = &f->state[v];
     if (f->loop.loopres && v >= 16 && v <= 80 && v % 4 == 0) {
-      q35_op_loopres(&g, &f->router, route, x, (v - 16) / 4, rows, eps);
+      qd_op_loopres(&g, &f->router, route, x, (v - 16) / 4, rows, eps);
       if (v >= 48)
         normed = 0; // routing replaced the residual before this layer
     }
@@ -402,30 +402,30 @@ int q35_forward_build(q35_forward *f, uint32_t start, uint32_t rows, int logits,
         proj = scratch_alloc(f, (uint64_t)rows * H * 2);
         project(f, &g, x, f->loop_proj, proj, H, H, rows);
       }
-      q35_op_loop_boundary(&g, x, proj, write, f->loop_initial, f->loop_scale,
-                           f->loop_decay, nx, H, d == 0, f->loop.ortho, start,
-                           f->loop.eps, rows);
+      qd_op_loop_boundary(&g, x, proj, write, f->loop_initial, f->loop_scale,
+                          f->loop_decay, nx, H, d == 0, f->loop.ortho, start,
+                          f->loop.eps, rows);
       x = nx;
       normed = 0;
     }
     if (!normed)
-      q35_op_rmsnorm(&g, x, L->in_norm, hn, H, eps, nf, rows, 1, H, 0, H, 0);
+      qd_op_rmsnorm(&g, x, L->in_norm, hn, H, eps, nf, rows, 1, H, 0, H, 0);
     uint32_t r = c->kind[l] == 'L' ? mixer_linear(f, &g, hn, L, S, rows, verify)
                                    : mixer_attention(f, &g, hn, L, S, start,
                                                      rows);
     uint32_t h = x == xa ? xb : xa;
     uint32_t hn2 = scratch_alloc(f, (uint64_t)rows * H * 2);
-    q35_op_add_rmsnorm(&g, x, r, 0, L->post_norm, h, hn2, f->dummy, H, eps, nf,
-                       rows);
+    qd_op_add_rmsnorm(&g, x, r, 0, L->post_norm, h, hn2, f->dummy, H, eps, nf,
+                      rows);
     uint32_t gate = scratch_alloc(f, (uint64_t)rows * I * 2);
     uint32_t upb = scratch_alloc(f, (uint64_t)rows * I * 2);
     uint32_t act = scratch_alloc(f, (uint64_t)rows * I * 2);
     uint32_t down = scratch_alloc(f, (uint64_t)rows * H * 2);
     if (!f->matrix_prefill ||
-        q35_glu_staged(&g, hn2, L->gate, L->up, act, H, I, rows)) {
+        qd_glu_staged(&g, hn2, L->gate, L->up, act, H, I, rows)) {
       project(f, &g, hn2, L->gate, gate, H, I, rows);
       project(f, &g, hn2, L->up, upb, H, I, rows);
-      q35_op_swiglu(&g, gate, upb, act, rows * I);
+      qd_op_swiglu(&g, gate, upb, act, rows * I);
     }
     project(f, &g, act, L->down, down, I, H, rows);
     // Residual add fused with the next layer's input norm, unless the loop
@@ -433,9 +433,9 @@ int q35_forward_build(q35_forward *f, uint32_t start, uint32_t rows, int logits,
     int routed = f->loop.loopres && v + 1 >= 48 && v + 1 <= 80 && (v + 1) % 4 == 0;
     int fuse = v + 1 < f->visit_count && core_entry(f, v + 1) < 0 && !routed;
     uint32_t nx = h == xa ? xb : xa;
-    q35_op_add_rmsnorm(&g, h, down, 0,
-                       fuse ? f->layer[f->visits[v + 1]].in_norm : 0, nx,
-                       fuse ? hn : 0, f->dummy, H, eps, nf, rows);
+    qd_op_add_rmsnorm(&g, h, down, 0,
+                      fuse ? f->layer[f->visits[v + 1]].in_norm : 0, nx,
+                      fuse ? hn : 0, f->dummy, H, eps, nf, rows);
     x = nx;
     normed = fuse;
     tap(f, &g, v, x, drafts, rows);
@@ -446,24 +446,24 @@ int q35_forward_build(q35_forward *f, uint32_t start, uint32_t rows, int logits,
     // the kernels compute each row independently of the others.
     qd_scratch_restore(&f->scratch);
     uint32_t normed = scratch_alloc(f, (uint64_t)rows * H * 2);
-    q35_op_rmsnorm(&g, x, f->norm_f, normed, H, eps, nf, rows, 1, H, 0, H, 0);
+    qd_op_rmsnorm(&g, x, f->norm_f, normed, H, eps, nf, rows, 1, H, 0, H, 0);
     uint32_t V = c->vocab;
-    q35_matrix_linear(&g, normed, f->head, f->logits, H, V, rows);
+    qd_matrix_linear(&g, normed, f->head, f->logits, H, V, rows);
     verify_argmax(f, &g, rows);
   } else if (logits && !g.failed && !f->error[0]) {
     qd_scratch_restore(&f->scratch);
     uint32_t last = scratch_alloc(f, (uint64_t)H * 2);
     uint32_t normed_last = scratch_alloc(f, (uint64_t)H * 2);
-    q35_op_copy(&g, x, last, H, (rows - 1) * H, 0);
-    q35_op_rmsnorm(&g, last, f->norm_f, normed_last, H, eps, nf, 1, 1, H, 0, H,
-                   0);
+    qd_op_copy(&g, x, last, H, (rows - 1) * H, 0);
+    qd_op_rmsnorm(&g, last, f->norm_f, normed_last, H, eps, nf, 1, 1, H, 0, H,
+                  0);
     uint32_t V = c->vocab;
     if (f->allow_count)
       head_ranges(f, &g, normed_last);
     else
-      q35_matrix_linear(&g, normed_last, f->head, f->logits, H, V, 1);
-    q35_op_argmax(&g, f->logits, f->restricted ? f->allow : 0, f->pairs,
-                  f->token, f->dummy, V, 0, 0, 0);
+      qd_matrix_linear(&g, normed_last, f->head, f->logits, H, V, 1);
+    qd_op_argmax(&g, f->logits, f->restricted ? f->allow : 0, f->pairs,
+                 f->token, f->dummy, V, 0, 0, 0);
   }
   if (g.failed || f->error[0]) {
     if (!f->error[0])
@@ -481,8 +481,8 @@ int q35_forward_rollback(q35_forward *f, uint32_t keep, qd_op *ops, uint32_t max
   const q35_config *c = &f->c;
   if (!keep || keep > Q35_VERIFY_ROWS)
     return fail(f->error, sizeof f->error, "cannot roll back to %u rows", keep);
-  q35_graph g = {.ops = ops, .max = max_ops, .error = f->error,
-                 .error_size = sizeof f->error};
+  qd_graph g = {.ops = ops, .max = max_ops, .error = f->error,
+                .error_size = sizeof f->error};
   uint32_t cd = q35_conv_dim(c), vd = q35_value_dim(c);
   qd_scratch_reset(&f->scratch);
   uint32_t conv = scratch_alloc(f, (uint64_t)keep * cd * 2);
@@ -493,18 +493,18 @@ int q35_forward_rollback(q35_forward *f, uint32_t keep, qd_op *ops, uint32_t max
       continue;
     const q35_layer *L = &f->layer[l];
     const q35_state *S = &f->state[v];
-    q35_op_copy(&g, S->conv_save, S->conv, conv_elements(c), 0, 0);
-    q35_op_copy(&g, S->rec_save, S->rec, rec_elements(c), 0, 0);
+    qd_op_copy(&g, S->conv_save, S->conv, conv_elements(c), 0, 0);
+    qd_op_copy(&g, S->rec_save, S->rec, rec_elements(c), 0, 0);
     // The same kernels and inputs as the verify block, over its first rows:
     // the conv output matches in_conv, which the recurrence reads.
-    q35_op_conv_silu(&g, S->in_qkv, L->conv_w, S->conv, conv, keep, cd, c->conv_kernel, cd);
+    qd_op_conv_silu(&g, S->in_qkv, L->conv_w, S->conv, conv, keep, cd, c->conv_kernel, cd);
     if (f->step)
       // The norm's gate input does not reach the state.
-      q35_step_recur(&g, S->in_conv, S->in_a, S->in_b, S->in_conv, L->a_log, L->dt_bias,
-                     L->gnorm, S->rec, y, keep, key_heads(c), c->v_heads, 1e-6f, c->eps);
+      qd_step_recur(&g, S->in_conv, S->in_a, S->in_b, S->in_conv, L->a_log, L->dt_bias,
+                    L->gnorm, S->rec, y, keep, key_heads(c), c->v_heads, 1e-6f, c->eps);
     else
-      q35_op_gdn_recur(&g, S->in_conv, S->in_a, S->in_b, L->a_log, L->dt_bias, S->rec, y, keep,
-                       key_heads(c), c->v_heads, c->k_dim, c->v_dim, cd, 1e-6f);
+      qd_op_gdn_recur(&g, S->in_conv, S->in_a, S->in_b, L->a_log, L->dt_bias, S->rec, y, keep,
+                      key_heads(c), c->v_heads, c->k_dim, c->v_dim, cd, 1e-6f);
   }
   if (g.failed || f->error[0]) {
     if (!f->error[0])

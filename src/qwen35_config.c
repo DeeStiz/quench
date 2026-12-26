@@ -227,7 +227,7 @@ int q35_config_load(const char *directory, q35_config *c, char *error,
   if (st)
     return -1;
 
-  // What the kernels assume (src/qwen35_ops.metal).
+  // What the kernels assume (src/layer_ops.metal).
   if (!c->n_kv || c->n_heads % c->n_kv || c->head_dim % 32 ||
       c->head_dim > 256 || c->rot_dims % 2 || c->rot_dims > c->head_dim ||
       !c->rot_dims)

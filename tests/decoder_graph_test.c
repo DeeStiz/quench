@@ -126,7 +126,7 @@ static void check(uint32_t hidden, uint32_t inter, uint32_t heads, uint32_t kv_h
   free(f);
 }
 
-static q35_matrix shared(uint32_t *next, uint8_t bits) {
+static qd_matrix shared(uint32_t *next, uint8_t bits) {
   qd_decoder_matrix w = matrix(next);
   w.format.bits = bits;
   return qd_decoder_shared_matrix(w);

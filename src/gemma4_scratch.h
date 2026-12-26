@@ -65,7 +65,7 @@ static inline void gemma4_scratch_sizes(const gemma4_config *c, uint32_t chunk,
       (size_t)H * 2u,          // last
       partial > step_parts ? partial : step_parts, // partial
       (size_t)V * 2u * (copy_limit + 1u),        // logits
-      (size_t)(V / Q35_ARGMAX_SPAN) * 8u,        // pairs
+      (size_t)(V / QD_ARGMAX_SPAN) * 8u,        // pairs
       4u * ((size_t)copy_limit + 1u),            // token
       (size_t)rows * (H / 16u) * 4u,             // squares
       (size_t)rows * (summed / 16u) * 4u,        // update_squares

@@ -4,8 +4,8 @@
 #define BIT(n) ((uint16_t)(1u << (n)))
 #define B(...) ((const uint32_t[]){__VA_ARGS__})
 #define EMIT(g, name, bufs, params, gx, gy, gz, width)                                             \
-  q35_emit(g, name, bufs, sizeof(bufs) / sizeof(uint32_t), params,                                 \
-           sizeof(params) / sizeof(uint32_t), gx, gy, gz, width)
+  qd_emit(g, name, bufs, sizeof(bufs) / sizeof(uint32_t), params,                                 \
+          sizeof(params) / sizeof(uint32_t), gx, gy, gz, width)
 
 static const qd_signature k_signatures[] = {
     {"latent_append", 4, BIT(3), 0},   {"latent_query", 4, BIT(2) | BIT(3), 0},
@@ -21,7 +21,7 @@ static const qd_signature k_signatures[] = {
 };
 
 int qd_latent_register(void) {
-  return q35_ops_register() || q35_step_register() ||
+  return qd_ops_register() || qd_step_register() ||
          qd_register_signatures(k_signatures, sizeof k_signatures / sizeof *k_signatures);
 }
 
@@ -51,7 +51,7 @@ int qd_latent_take_step(qd_latent_work *w, const qd_latent_shape *a, qd_scratch_
   *w = (qd_latent_work){.parts = split_keys(keys)};
   w->low = TAKE(m * a->q_rank * 2u);
   w->scaled = TAKE(m * a->q_rank * 2u);
-  w->squares = TAKE(m * (a->q_rank / Q35_STEP_SPAN) * 4u);
+  w->squares = TAKE(m * (a->q_rank / QD_STEP_SPAN) * 4u);
   w->query = TAKE(heads * QD_LATENT_QUERY * 2u);
   w->plain = TAKE(heads * QD_LATENT_PLAIN * 2u);
   w->rotary = TAKE(heads * QD_LATENT_ROTARY * 2u);
@@ -100,22 +100,22 @@ int qd_latent_take_chunk(qd_latent_work *w, const qd_latent_shape *a, qd_scratch
   return failed ? -1 : 0;
 }
 
-static void append(q35_graph *g, const qd_latent_shape *a, const qd_latent_layer *l,
+static void append(qd_graph *g, const qd_latent_shape *a, const qd_latent_layer *l,
                    const qd_latent_work *w, uint32_t start, uint32_t rows) {
   EMIT(g, "latent_append", B(w->kv, l->kv_norm, a->frequencies, l->cache),
-       B(start, q35_f32_bits(a->eps)), 1, rows, 1, 256);
+       B(start, qd_f32_bits(a->eps)), 1, rows, 1, 256);
 }
 
 // Split each query head into its plain part and its rotated part. Head h of row
 // r goes to vector h * head + r * row.
-static void split(q35_graph *g, const qd_latent_shape *a, const qd_latent_work *w, uint32_t start,
+static void split(qd_graph *g, const qd_latent_shape *a, const qd_latent_work *w, uint32_t start,
                   uint32_t rows, uint32_t head, uint32_t row) {
   EMIT(g, "latent_query", B(w->query, a->frequencies, w->plain, w->rotary),
        B(a->heads, start, head, row), a->heads, rows, 1, 128);
 }
 
 // y[r, h, N] = x[r, h, K] . W[h]^T for a few rows.
-static void by_head(q35_graph *g, const qd_latent_shape *a, q35_matrix w, uint32_t x, uint32_t y,
+static void by_head(qd_graph *g, const qd_latent_shape *a, qd_matrix w, uint32_t x, uint32_t y,
                     uint32_t K, uint32_t N, uint32_t rows) {
   EMIT(g,
        w.bits == 4   ? "latent_heads_q4"
@@ -126,16 +126,16 @@ static void by_head(q35_graph *g, const qd_latent_shape *a, q35_matrix w, uint32
        rows, 256);
 }
 
-void qd_latent_step(q35_graph *g, const qd_latent_shape *a, const qd_latent_layer *l,
-                    const qd_latent_work *w, const q35_step *s, uint32_t start) {
+void qd_latent_step(qd_graph *g, const qd_latent_shape *a, const qd_latent_layer *l,
+                    const qd_latent_work *w, const qd_step *s, uint32_t start) {
   uint32_t rows = s->rows, heads = a->heads;
-  q35_step low = {.x = w->low, .scaled = w->scaled, .squares = w->squares, .H = a->q_rank,
-                  .rows = rows, .eps = a->eps, .verify = s->verify};
-  q35_step_project(g, s, l->q_down, w->low, a->q_rank);
-  q35_step_project(g, s, l->kv_down, w->kv, QD_LATENT_ROW);
-  q35_step_norm(g, &low, l->q_norm);
+  qd_step low = {.x = w->low, .scaled = w->scaled, .squares = w->squares, .H = a->q_rank,
+                 .rows = rows, .eps = a->eps, .verify = s->verify};
+  qd_step_project(g, s, l->q_down, w->low, a->q_rank);
+  qd_step_project(g, s, l->kv_down, w->kv, QD_LATENT_ROW);
+  qd_step_norm(g, &low, l->q_norm);
   append(g, a, l, w, start, rows);
-  q35_step_project(g, &low, l->q_up, w->query, heads * QD_LATENT_QUERY);
+  qd_step_project(g, &low, l->q_up, w->query, heads * QD_LATENT_QUERY);
   split(g, a, w, start, rows, 1, heads);
   by_head(g, a, l->embed, w->plain, w->embedded, QD_LATENT_PLAIN, QD_LATENT, rows);
   uint32_t groups = heads / QD_LATENT_HEADS;
@@ -145,16 +145,16 @@ void qd_latent_step(q35_graph *g, const qd_latent_shape *a, const qd_latent_laye
   by_head(g, a, l->unembed, w->averaged, w->context, QD_LATENT, QD_LATENT_VALUE, rows);
 }
 
-static void project(q35_graph *g, uint32_t x, q35_matrix w, uint32_t y, uint32_t K, uint32_t N,
+static void project(qd_graph *g, uint32_t x, qd_matrix w, uint32_t y, uint32_t K, uint32_t N,
                     uint32_t rows) {
-  if (q35_matrix_tile(g, x, w, y, K, N, rows, N, 0))
+  if (qd_matrix_tile(g, x, w, y, K, N, rows, N, 0))
     g->failed = 1;
 }
 
 // y[h, r, N] = x[h, r, K] . W[h]^T: src/staged.metal's product of a bank of
 // matrices, with whole tiles of 16 rows for each.
-static void bank(q35_graph *g, const qd_latent_shape *a, const qd_latent_work *w, uint32_t x,
-                 q35_matrix m, uint32_t y, uint32_t K, uint32_t N, uint32_t rows) {
+static void bank(qd_graph *g, const qd_latent_shape *a, const qd_latent_work *w, uint32_t x,
+                 qd_matrix m, uint32_t y, uint32_t K, uint32_t N, uint32_t rows) {
   EMIT(g,
        m.bits == 4   ? "affine_staged_q4"
        : m.bits == 5 ? "affine_staged_q5"
@@ -165,7 +165,7 @@ static void bank(q35_graph *g, const qd_latent_shape *a, const qd_latent_work *w
        128);
 }
 
-void qd_latent_begin(q35_graph *g, const qd_latent_shape *a, const qd_latent_work *w,
+void qd_latent_begin(qd_graph *g, const qd_latent_shape *a, const qd_latent_work *w,
                      uint32_t rows) {
   if (rows >= QD_LATENT_EXPAND_ROWS)
     return;
@@ -173,14 +173,14 @@ void qd_latent_begin(q35_graph *g, const qd_latent_shape *a, const qd_latent_wor
        up(a->heads * up(rows, 16), 256), 1, 1, 256);
 }
 
-void qd_latent_append(q35_graph *g, const qd_latent_shape *a, const qd_latent_layer *l,
+void qd_latent_append(qd_graph *g, const qd_latent_shape *a, const qd_latent_layer *l,
                       const qd_latent_work *w, uint32_t x, uint32_t start, uint32_t rows) {
   project(g, x, l->kv_down, w->kv, a->hidden, QD_LATENT_ROW, rows);
   append(g, a, l, w, start, rows);
 }
 
 // m unpacked, BF16 [heads, N, K], or transposed.
-static void unpack(q35_graph *g, const qd_latent_shape *a, q35_matrix m, uint32_t out, uint32_t N,
+static void unpack(qd_graph *g, const qd_latent_shape *a, qd_matrix m, uint32_t out, uint32_t N,
                    uint32_t K, uint32_t transpose) {
   EMIT(g,
        m.bits == 4   ? "latent_matrices_q4"
@@ -193,7 +193,7 @@ static void unpack(q35_graph *g, const qd_latent_shape *a, q35_matrix m, uint32_
 
 // Attention over the keys and values of every head, for as many heads at a time
 // as there is room for.
-static void attend_expanded(q35_graph *g, const qd_latent_shape *a, const qd_latent_layer *l,
+static void attend_expanded(qd_graph *g, const qd_latent_shape *a, const qd_latent_layer *l,
                             const qd_latent_work *w, uint32_t start, uint32_t rows) {
   uint32_t keys = start + rows;
   uint64_t fit = w->room / keys;
@@ -207,16 +207,16 @@ static void attend_expanded(q35_graph *g, const qd_latent_shape *a, const qd_lat
     EMIT(g, "latent_expand", B(l->cache, w->embed, w->unembed, w->keys, w->heads_values),
          B(first, keys), heads, up(keys, 16), 2, 256);
     EMIT(g, "q35_attention_prefill", B(w->query, w->keys, w->heads_values, w->context),
-         B(start, rows, keys, a->heads, a->heads, QD_LATENT_QUERY, q35_f32_bits(0.0625f), first),
+         B(start, rows, keys, a->heads, a->heads, QD_LATENT_QUERY, qd_f32_bits(0.0625f), first),
          heads, up(rows, 64), 1, 256);
   }
 }
 
-void qd_latent_attend(q35_graph *g, const qd_latent_shape *a, const qd_latent_layer *l,
+void qd_latent_attend(qd_graph *g, const qd_latent_shape *a, const qd_latent_layer *l,
                       const qd_latent_work *w, uint32_t x, uint32_t start, uint32_t rows) {
   uint32_t R = a->q_rank, padded = up(rows, 16) * 16u;
   project(g, x, l->q_down, w->low, a->hidden, R, rows);
-  q35_op_rmsnorm(g, w->low, l->q_norm, w->scaled, R, a->eps, 0, rows, 1, R, 0, R, 0);
+  qd_op_rmsnorm(g, w->low, l->q_norm, w->scaled, R, a->eps, 0, rows, 1, R, 0, R, 0);
   project(g, w->scaled, l->q_up, w->query, R, a->heads * QD_LATENT_QUERY, rows);
   if (rows >= QD_LATENT_EXPAND_ROWS) {
     attend_expanded(g, a, l, w, start, rows);
