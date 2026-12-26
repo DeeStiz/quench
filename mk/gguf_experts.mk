@@ -1,5 +1,5 @@
-# Qwen4's experts in GGUF's Q3_K and Q2_K against the engine's 4-bit kernels
-# (docs/experiments.md, "3-bit GGUF experts"). A trial, not wired into the engine.
+# Qwen4's experts in GGUF's Q3_K and Q2_K and in PRQ against the engine's 4-bit kernels
+# (docs/experiments.md, "3-bit GGUF experts" and "PRQ weights"). A trial, not wired into the engine.
 # This only builds it. Run it from the root in an exclusive GPU window:
 #   quench-build gpu --consumers-paused -- build/gguf_experts LIBGGML_BASE
 ifeq ($(shell uname -s),Darwin)
