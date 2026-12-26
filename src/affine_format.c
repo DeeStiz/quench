@@ -179,39 +179,59 @@ static int fits(uint32_t k, uint32_t n, uint32_t m) {
   return k && k % 64u == 0 && n && n % 64u == 0 && m && (uint64_t)k * n <= UINT32_MAX;
 }
 
-int qd_affine_rows(qd_affine f, uint32_t k, uint32_t n, uint32_t m, qd_op *op) {
+// Resolve the operation once, as the graph is built. An explicit request
+// must fail closed: silently substituting a tile changes a row's arithmetic.
+int qd_affine_select(qd_affine f, uint32_t k, uint32_t n, uint32_t m,
+                     qd_affine_request request, qd_op *op) {
   int at = slot(f);
-  if (at < 0 || !fits(k, n, m) || m > 8u)
+  if (at < 0 || !fits(k, n, m) || (uint64_t)m * k > UINT32_MAX ||
+      (uint64_t)m * n > UINT32_MAX)
     return -1;
-  // Four output channels a SIMD group and four groups for one row, two and
-  // two for more.
-  uint32_t channels = m == 1u ? 16u : 4u;
-  set(op, m <= QD_AFFINE_ROWS ? k_kernels[at][m - 1u] : k_more_rows[at][m - 1u - QD_AFFINE_ROWS],
-      5, (uint32_t[6]){k, n, f.bits, f.group}, n / channels, 1u, m == 1u ? 128u : 64u);
-  return 0;
+  const char *const *names = k_kernels[at];
+  int short_tile = m <= 16u && at < MLX_FORMATS;
+  if (request == QD_PROJECT_DEFAULT)
+    request = m <= QD_AFFINE_ROWS ? QD_PROJECT_EXACT
+              : short_tile        ? QD_PROJECT_TILE16
+                                  : QD_PROJECT_TILE64;
+  switch (request) {
+  case QD_PROJECT_EXACT: {
+    if (m > 8u)
+      return -1;
+    // Four output channels a SIMD group and four groups for one row,
+    // two and two for more.
+    const char *kernel = m <= QD_AFFINE_ROWS ? names[m - 1u]
+                                             : k_more_rows[at][m - 1u - QD_AFFINE_ROWS];
+    set(op, kernel, 5, (uint32_t[6]){k, n, f.bits, f.group}, n / (m == 1u ? 16u : 4u),
+        1u, m == 1u ? 128u : 64u);
+    return 0;
+  }
+  case QD_PROJECT_TILE16:
+    if (!short_tile)
+      return -1;
+    set(op, names[QD_AFFINE_TILE], 5, (uint32_t[6]){k, n, f.bits, f.group, m}, n / 32u, 1u, 256u);
+    return 0;
+  case QD_PROJECT_TILE64:
+  case QD_PROJECT_SWIGLU: {
+    int gated = request == QD_PROJECT_SWIGLU;
+    set(op, names[gated ? QD_AFFINE_SWIGLU : QD_AFFINE_STAGED], gated ? 8 : 5,
+        (uint32_t[6]){k, n, m, f.group, n, 0u}, n / 64u, tiles(m, 64u), 128u);
+    return 0;
+  }
+  default:
+    return -1;
+  }
+}
+
+int qd_affine_rows(qd_affine f, uint32_t k, uint32_t n, uint32_t m, qd_op *op) {
+  return qd_affine_select(f, k, n, m, QD_PROJECT_EXACT, op);
 }
 
 int qd_affine_project(qd_affine f, uint32_t k, uint32_t n, uint32_t m, qd_op *op) {
-  const char *const *names = qd_affine_kernels(f);
-  if (!names || !fits(k, n, m))
-    return -1;
-  if (m <= QD_AFFINE_ROWS)
-    return qd_affine_rows(f, k, n, m, op);
-  if (m <= 16u && f.bits < QD_TYPE_GGML)
-    set(op, names[QD_AFFINE_TILE], 5, (uint32_t[6]){k, n, f.bits, f.group, m}, n / 32u, 1u, 256u);
-  else
-    set(op, names[QD_AFFINE_STAGED], 5, (uint32_t[6]){k, n, m, f.group, n, 0u}, n / 64u,
-        tiles(m, 64u), 128u);
-  return 0;
+  return qd_affine_select(f, k, n, m, QD_PROJECT_DEFAULT, op);
 }
 
 int qd_affine_swiglu(qd_affine f, uint32_t k, uint32_t n, uint32_t m, qd_op *op) {
-  const char *const *names = qd_affine_kernels(f);
-  if (!names || !fits(k, n, m))
-    return -1;
-  set(op, names[QD_AFFINE_SWIGLU], 8, (uint32_t[6]){k, n, m, f.group, n, 0u}, n / 64u,
-      tiles(m, 64u), 128u);
-  return 0;
+  return qd_affine_select(f, k, n, m, QD_PROJECT_SWIGLU, op);
 }
 
 int qd_affine_embed(qd_affine f, uint32_t k, uint32_t m, float eps, qd_op *op) {

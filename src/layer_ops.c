@@ -250,7 +250,7 @@ void qd_matrix_range(qd_graph *g, uint32_t x, qd_matrix w, uint32_t y,
     qd_op op = {0};
     const qd_affine f = qd_affine_packed(w.bits);
     if (w_row || y_col || y_row != N ||
-        (M <= 8 ? qd_affine_rows(f, K, N, M, &op) : qd_affine_project(f, K, N, M, &op)))
+        qd_affine_select(f, K, N, M, M <= 8 ? QD_PROJECT_EXACT : QD_PROJECT_DEFAULT, &op))
       g->failed = 1;
     else
       emit_op(g, &op, B(x, w.weight, w.scales, w.biases, y));

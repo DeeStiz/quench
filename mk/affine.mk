@@ -19,3 +19,11 @@ AFFINE_PYTHON ?= $(HOME)/.local/share/omlx-python315/0.8.5/bin/python
 .PHONY: affine-kernels-gpu-test
 affine-kernels-gpu-test: build/stage_device.dylib build/stages.metallib
 	sh tests/qwen35_gpu_guard.sh $(AFFINE_PYTHON) -I tests/affine_kernels_gpu_test.py --verbose
+
+# The capture tool includes the adapter to stop before a specific projection.
+$(OBJ)/tests/kernel_replay.o: tools/kernel_replay.c Makefile | $(OBJ)/tests
+	$(CC) $(CPPFLAGS) $(STRICT) $(JSON_CFLAGS) $(DEPFLAGS) -c $< -o $@
+
+build/kernel-replay: $$(filter-out $(OBJ)/src/muse_glimmer.o,$$(ENGINE_OBJECTS)) \
+    $(OBJ)/tests/kernel_replay.o
+	$(CC) $(LDFLAGS) -fobjc-arc $^ $(APPLE_LIBS) $(JSON_LIBS) -o $@

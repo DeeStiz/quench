@@ -257,6 +257,45 @@ For floating-point tensors, predeclare per-point absolute and relative tolerance
 
 The [kernel gate](#kernel-gate) ran before the engine existed, so its fixtures were captured in Step 0. For the four gated stages (routed experts, Gated DeltaNet, sparse attention, and hyper-connections), record contiguous **chunk-shaped** inputs (`[C, D]` matching the Step 0 prefill chunk size `C`), incoming state (including growing KV and sparse-index history up to 64K for sparse attention), and outputs. Sampled positions are not enough to time a kernel, and a monolithic 64K activation tensor does not match real chunked prefill. Store all fixtures outside Git with a manifest of checkpoint revision or all shard digests, oMLX revision, tokenizer/encoder fingerprints, exact activation and cache dtypes, chunk size, settings, rendered text and prompt IDs, replay data, tolerances, and file hashes. For a larger chunk candidate, capture contiguous reference inputs and state at that size before timing it. They derive from the model weights, so settle redistribution rights before publishing them.
 
+### Replay a short projection
+
+Build `make build/kernel-replay build/stages.metallib`. The tool stops a Muse
+Glimmer graph at the selected projection. It supports MLX affine and packed
+GGUF matrices. Use a JSON array of 1 to 16 IDs from that checkpoint's
+tokenizer. The first ID is at position zero. This isolates a real input to
+one operation, with no prior history or speculative acceptance decision.
+
+Check the headers, shape and route before reserving the GPU. For the example
+use six to eight IDs so the row kernel differs from the default. If both
+kernel names are the same, the pair measures repeatability only.
+
+```sh
+build/kernel-replay check "$MODEL" build/ids.json 1 q rows
+```
+
+In one [exclusive GPU window](../AGENTS.md#quench-working-guide), run:
+
+```sh
+build/kernel-replay capture "$MODEL" build/stages.metallib build/ids.json 1 q build/activation.bin
+build/kernel-replay replay "$MODEL" build/stages.metallib build/activation.bin 15 rows
+```
+
+The layer index starts at zero. Projections are `q`, `k`, `v`, `o` and `down`.
+The last two replay arguments are optional, a run count from 1 to 101
+(default 15) and a route. `default` requires the recorded BF16 output bit
+for bit. `rows` (up to eight rows), `tile16` (up to sixteen MLX rows)
+and `tile64` compare an alternate to the default in alternating order.
+The JSON gives median synchronized wall and GPU microseconds after one
+warm-up, changed values, maximum absolute error and relative RMS error.
+A successful comparison does not qualify different rounding for inference.
+Measure full requests and check state before switching a default.
+
+Keep the new fixture outside the checkpoint and out of Git. It contains
+activations and reference outputs, which can reveal prompt information.
+It pins local model metadata, the projection weights and input digest.
+Replay requires the original model files and reports both builds.
+See [the selector](../src/affine_format.h) for the supported dispatches.
+
 ## How to claim a result
 
 1. Pin the checkpoint, tokenizer and chat/reasoning/tool serialization, engine revision, OS, hardware, model settings, activation precision (16-bit vs. opt-in `QxA8`), prefill chunk size, `reasoning_effort`, sampling parameters, and prompt token IDs. Record KV and indexer cache precision, speculative mode (off, MTP with `index_share_for_mtp_iteration`, or DFlash2 with pinned draft checkpoint), QoS/residency-refresh settings, context, prompt-cache state, output budget, and active request count.

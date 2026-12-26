@@ -2,6 +2,35 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## December 25, 2026: short projection replay
+
+The [selector and replay tool](benchmarks.md#replay-a-short-projection) preserve
+the default dispatch. Glimmer layer 1 query projections at 8 and 16 IDs
+replayed exactly for MLX oQ4e and GGUF IQ3_S. At eight rows the explicit
+row implementation differed at 6 and 8,498 of 32,768 BF16 values respectively.
+The GGUF matrix here was IQ2_S. At 16 rows the GGUF control dispatched
+the same staged kernel twice (429.0 and 428.3 µs, medians of 15).
+
+[All trials](../benchmarks/projection-replay-2026-12-25.csv), M5 Max 48 GiB,
+macOS 27.3. Three rounds of fresh processes per model, rotating the order
+of the baseline (`cc984db`), selector and mlx-lm 0.32.3.dev8+g0d4d3d04f
+(MLX 0.32.5). The rename prompt from `tools/mlx_lm_compare.py` with
+`src/tokenizer.c`, 4,096 prompt IDs and 128 greedy outputs. Quench used
+BF16 KV and prefill, chunk 2,048, no autotuning, no drafts. mlx-lm read
+the same IDs once before the timed pass. Setup excluded. Medians of all
+rounds, tokens/s after the first ID and seconds through the last ID.
+
+| Checkpoint | Baseline | Selector | mlx-lm |
+| --- | ---: | ---: | ---: |
+| Qwen3.5 4B 4-bit | 172.22 / 1.718 | 173.69 / 1.707 | 153.96 / 1.469 |
+| Llama 3.2 1B Instruct 4-bit | 453.80 / 0.466 | 450.79 / 0.469 | 360.78 / 0.546 |
+| Glimmer 30B oQ4e | 28.27 / 9.877 | 28.23 / 10.025 | 28.59 / 9.803 |
+
+All Quench replies matched their baseline ID for ID. mlx-lm differed on
+Qwen3.5. It reached the first token there in 0.644 s versus 0.976 s with the
+selector. Only one Glimmer round stayed thermally nominal. The small shifts
+between Quench builds do not establish a speed change.
+
 ## December 25, 2026: IQ codebooks with a value to a byte
 
 **Live in the kernels: 3-bit Glimmer needs 16% less time per ID, and is now as fast as llama.cpp and as its own INT4 file.** The IQ types store weights as entries of a codebook, and Quench kept the codebooks packed at 2 or 3 bits a value. For every 16 weights a kernel looked up two or four entries and spread their bits into bytes. The shader compiler now makes the codebooks with a byte for each value (`ggml_book2` and `ggml_book3` in `src/ggml_slices.h`), so an entry is ready to use. The weights are the same, so the output is too.
