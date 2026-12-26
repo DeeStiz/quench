@@ -361,6 +361,11 @@ static void check_exl3(bool moe) {
 }
 
 int main(void) {
+  assert(qd_decoder_exl3_drafts(124, 7) == 2); // spans 125..127
+  assert(qd_decoder_exl3_drafts(127, 7) == 0); // 128 and 129 use different splits
+  assert(qd_decoder_exl3_drafts(128, 7) == 7);
+  assert(qd_decoder_exl3_drafts(254, 7) == 1);
+  assert(qd_decoder_exl3_drafts(4095, 7) == 7);
   assert(!qd_decoder_register() && !qd_decoder_register());
   check_exl3(false);
   check_exl3(true);

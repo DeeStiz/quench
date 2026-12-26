@@ -300,7 +300,7 @@ int q35_config_load(const char *directory, q35_config *c, char *error,
                 "%u, rotary %u)",
                 c->n_heads, c->n_kv, c->head_dim, c->rot_dims);
   if (!c->k_heads || c->v_heads % c->k_heads || c->k_dim % 32 ||
-      c->k_dim > 256 || !c->v_dim || c->v_dim > 1024 || !c->conv_kernel ||
+      c->k_dim > 256 || !c->v_dim || c->v_dim % 4 || c->v_dim > 1024 || !c->conv_kernel ||
       c->conv_kernel > 8)
     return fail(error, error_size,
                 "unsupported GatedDeltaNet shape (%u key heads of %u, %u value "

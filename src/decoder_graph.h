@@ -74,6 +74,8 @@ static inline uint32_t qd_decoder_caches(const qd_decoder_config *c) { return c-
 uint32_t qd_decoder_cache_row(const qd_decoder_config *c);
 uint64_t qd_decoder_cache_bytes(const qd_decoder_config *c, uint32_t capacity);
 
+uint32_t qd_decoder_exl3_drafts(uint32_t start, uint32_t drafts);
+
 // Record rows starting at start. Rejected rows of a verify block need no
 // undo: the next step starts at an earlier position and overwrites them.
 int qd_decoder_graph_build(qd_decoder_graph *f, uint32_t start, uint32_t rows,

@@ -353,6 +353,16 @@ static void test_exl3_moe(void) {
   assert(q35_manifest_find(&m, L "mlp.shared_expert_gate.weight")->role);
   q35_manifest_free(&m);
   assert(!unlink(path));
+  // Without an index the same header must still produce complete banks.
+  assert(!load(&c, &m) && m.bound == m.count);
+  q35_manifest_free(&m);
+  snprintf(path, sizeof path, "%s/config.json", dir);
+  json_t *config = json_load_file(path, 0, NULL);
+  assert(config && !json_object_set_new(json_object_get(config, "text_config"),
+                                        "linear_value_head_dim", json_integer(127)));
+  assert(!json_dump_file(config, path, JSON_COMPACT));
+  json_decref(config);
+  assert(q35_config_load(dir, &c, error, sizeof error) && strstr(error, "GatedDeltaNet"));
 #undef L
 #undef P
 

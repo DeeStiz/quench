@@ -341,6 +341,8 @@ static int decode(decoder *e, const qd_rows_job *j, const qd_turn_state *ts) {
     if (drafts > most)
       drafts = most;
     block_start = e->run.pos;
+    if (drafts && e->g.c.exl3)
+      drafts = qd_decoder_exl3_drafts(block_start, drafts);
     row = 0;
     verified = drafts != 0;
     ++r->mtp[2];
