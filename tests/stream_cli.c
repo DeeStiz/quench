@@ -1,6 +1,6 @@
 // Test driver for qd_engine_stream. Each stdin line is a JSON command:
 //   {"open": {"model": DIR, "metallib": PATH, "capacity": N, "chunk": N,
-//             "loop_depth": N, "copy_gram": N, "expert_gib": N}}
+//             "loop_depth": N, "copy_gram": N, "expert_gib": N, "mtp": N}}
 //   {"ids": [...], "max_tokens": N, "reuse": bool, "splits": [...],
 //    "sampling": {"temperature": T, "top_p": P, "top_k": K, "min_p": M,
 //                 "presence": R, "seed": S},
@@ -250,7 +250,9 @@ int main(void) {
                       : dflt                ? (uint32_t)strtoul(dflt, NULL, 10)
                                             : 0u;
         o.copy_limit = (uint32_t)json_integer_value(json_object_get(open, "copy_limit"));
-        o.batch_verify = o.copy_gram != 0 || (df && *df);
+        if (arch == QD_ARCH_MISTRAL5)
+          o.depth = (uint32_t)json_integer_value(json_object_get(open, "mtp"));
+        o.batch_verify = o.depth || o.copy_gram || (df && *df);
       }
       if (json_is_true(json_object_get(open, "plain"))) {
         o.depth = o.vocab_limit = o.copy_gram = 0;

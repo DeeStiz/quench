@@ -1,10 +1,13 @@
 // CPU-only contracts. Pass MODEL and an inline image request file to exercise
 // the complete tower without allocating a Metal device.
 #include "../src/vision_input.h"
+#include "../src/nemochonk_embedding.h"
+#include "../src/nemochonk_vision_file.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 // The image and audio input of a Gemma 4 12B file: its settings and the headers
@@ -146,12 +149,99 @@ static void test_gemma_probe(void) {
   assert(!gemma_probe(4, patch, "\"audio_embed_dim\":640,\"audio_samples_per_token\":320"));
 }
 
+static int nemo_encodes;
+
+static int fake_nemo(const qv_connector *c, const qd_checkpoint *ck, qv_image *im,
+                     const uint8_t *rgba, int metal, char *error, size_t size) {
+  (void)error;
+  (void)size;
+  assert(!ck && !metal && rgba && c->directory && !strcmp(c->directory, "nano"));
+  assert(im->height == 2 && im->width == 2);
+  ++nemo_encodes;
+  im->features = calloc(4 * NKV_OUT, sizeof(uint16_t));
+  assert(im->features);
+  for (int i = 0; i < 4; ++i)
+    im->features[i * NKV_OUT] = (uint16_t)(i + 1);
+  return 0;
+}
+
+static int memory_pressure(void) {
+  int level = 0;
+  size_t size = sizeof level;
+  return !sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &size, NULL, 0) && level > 1;
+}
+
+static void test_nemo_images(void) {
+  // The 32px PNG from quench_favicon_ico in src/server_favicon.h.
+  static const char url[] =
+      "data:image/png;base64,"
+      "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"
+      "SUVORK5CYII=";
+  json_t *messages = json_pack("[{s:[{s:s,s:{s:s}},{s:s,s:{s:s}}]}]", "content",
+                               "type", "image_url", "image_url", "url", url,
+                               "type", "image_url", "image_url", "url", url);
+  const qd_vision_adapter_ops ops = {.arch = QD_ARCH_MISTRAL5, .encode = fake_nemo};
+  qv_connector c = {.ops = &ops, .pad = NK_IMG, .end = NK_END, .out = NKV_OUT};
+  qv_cache *cache = qv_cache_open(&c);
+  assert(messages && cache);
+  qt_ids ids = {0};
+  const uint32_t prompt[] = {95, NK_IMG, 71, NK_IMG, 111};
+  for (int i = 0; i < 5; ++i)
+    assert(!qt_ids_push(&ids, prompt[i]));
+  qv_prompt v = {0};
+  char error[256];
+  const uint32_t expanded[] = {95, 10, 10, 12, 10, 10, 13, 71, 10, 10, 12, 10, 10, 13, 111};
+  // Reserve one slot for generation and leave the original IDs intact on failure.
+  assert(qv_prepare(&c, cache, "nano", messages, &ids, 15, &v, error, sizeof error));
+  assert(!v.count && !nemo_encodes && ids.count == 5 && !memcmp(ids.ids, prompt, sizeof prompt));
+  int pressure = memory_pressure();
+  assert(!qv_prepare(&c, cache, "nano", messages, &ids, 16, &v, error, sizeof error));
+  assert(ids.count == 15 && !memcmp(ids.ids, expanded, sizeof expanded));
+  assert(v.count == 2 && v.pad == NK_IMG && v.dim == NKV_OUT);
+  assert(v.images[0].start == 1 && v.images[1].start == 8);
+  // The cache deliberately bypasses both reads and writes under memory pressure.
+  assert(v.cache_hits == 1 || pressure || memory_pressure());
+  assert(nemo_encodes + v.cache_hits == 2);
+  assert(v.images[0].features != v.images[1].features);
+  for (int i = 0; i < 4; ++i)
+    assert(v.images[0].features[i * NKV_OUT] == i + 1 &&
+           v.images[1].features[i * NKV_OUT] == i + 1);
+  qv_cache_close(cache);
+  qv_free(&v);
+  qt_ids_free(&ids);
+  json_decref(messages);
+}
+
 int main(int argc, char **argv) {
   qv_prompt v = {.count = 2,
                  .images = {{.start = 3, .height = 2, .width = 3},
                             {.start = 11, .height = 3, .width = 1}}};
   test_gemma_probe();
   test_small_gemma_probe();
+  test_nemo_images();
   assert(qv_position(NULL, 131199) == 131199);
   assert(qv_position(&v, 2) == 2 && qv_position(&v, 3) == 3);
   assert(qv_position(&v, 8) == (3 | (1 << 18) | (2 << 25)));

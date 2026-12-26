@@ -479,6 +479,8 @@ static int resolve(const qd_plan_context *c, const qd_plan_options *o, qd_plan_s
   // Inkling's --mtp N drafts with its DSpark sidecar.
   if (depth && !(caps & (QD_CAP_MTP | QD_CAP_DSPARK)))
     return fail(error, size, "%s has no MTP head", name);
+  if (c->arch == QD_ARCH_MISTRAL5 && depth > 3)
+    return fail(error, size, "NemoChonk supports --mtp 0..3");
   if (o->mtp_depth > 0 && dflash)
     return fail(error, size, "MTP and DFlash2 are exclusive");
   if (o->kv_nvfp4 == 1 && !(caps & QD_CAP_NVFP4))
@@ -499,7 +501,7 @@ static int resolve(const qd_plan_context *c, const qd_plan_options *o, qd_plan_s
       .chunk = o->chunk ? o->chunk : pol->default_chunk,
       .depth = (uint32_t)depth,
       .vocab_limit = depth && (caps & QD_CAP_MTP) ? pol->default_mtp_vocab_limit : 0,
-      .copy_gram = pol->default_copy_gram,
+      .copy_gram = c->arch == QD_ARCH_MISTRAL5 && depth ? 0 : pol->default_copy_gram,
       // Omitted --kv-cache: the server's default (QUENCH_KV_CACHE=nvfp4 for
       // tuned families, else BF16).
       .nvfp4 = o->kv_nvfp4 == 1 || (o->kv_nvfp4 < 0 && pol->supports_tuning && tune_default_nvfp4()),
@@ -587,7 +589,7 @@ static int plan_with(qd_plan_context *c, const qd_plan_options *options, uint64_
            s.dflash_dir                    ? "dflash2"
            : s.dspark && p->draft_weights  ? (s.copy_gram ? "dspark+copy" : "dspark")
            : s.depth                       ? "mtp"
-           // Mistral 5's MTP head is planned, not yet run.
+           // The consolidated preview only estimates its embedded MTP head.
            : c->arch == QD_ARCH_MISTRAL5 && p->draft_weights ? "mtp head (unused)"
            : s.copy_gram                   ? "copy"
                                            : "none");

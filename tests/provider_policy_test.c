@@ -82,7 +82,7 @@ int main(void) {
   // Mistral 5's engine is text only: copied drafts but no MTP, tuning or
   // NVFP4.
   const qd_provider_policy *m5 = qd_provider_policy_for_arch(QD_ARCH_MISTRAL5);
-  assert(!qd_policy_has(m5, QD_CAP_NVFP4) && !qd_policy_has(m5, QD_CAP_MTP) &&
+  assert(!qd_policy_has(m5, QD_CAP_NVFP4) && qd_policy_has(m5, QD_CAP_MTP | QD_CAP_IMAGE) &&
          qd_policy_has(m5, QD_CAP_COPIES) && m5->batch_verify && m5->default_copy_gram == 8 &&
          !m5->auto_drafts && !m5->supports_tuning && !m5->default_mtp_depth &&
          m5->default_chunk == 2048);

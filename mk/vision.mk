@@ -1,4 +1,4 @@
-VISION := $(OBJ)/src/gemma_media.o $(OBJ)/src/gemma_project.o $(OBJ)/src/gemma4_vit.o $(OBJ)/src/vision_tower.o $(OBJ)/src/lfm3_vision.o $(OBJ)/src/vision_adapter.o $(OBJ)/src/vision_metal.o $(OBJ)/src/vision.o $(OBJ)/src/vision_input.o
+VISION := $(OBJ)/src/nemochonk_vision.o $(OBJ)/src/nemochonk_vision_file.o $(OBJ)/src/gemma_media.o $(OBJ)/src/gemma_project.o $(OBJ)/src/gemma4_vit.o $(OBJ)/src/vision_tower.o $(OBJ)/src/lfm3_vision.o $(OBJ)/src/vision_adapter.o $(OBJ)/src/vision_metal.o $(OBJ)/src/vision.o $(OBJ)/src/vision_input.o
 build/quench-server: $(VISION)
 build/quench-server: LDFLAGS += -framework MetalPerformanceShaders -framework Accelerate -framework CoreGraphics -framework ImageIO -framework AVFoundation -framework CoreMedia
 

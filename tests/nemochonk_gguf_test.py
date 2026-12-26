@@ -124,7 +124,7 @@ def value(v):
 def write_sparse(path, settings, tensors):
     geometry = {0: (1, 4), 8: (32, 34), 12: (256, 144), 16: (256, 66), 17: (256, 74),
                 18: (256, 98), 21: (256, 110), 22: (256, 82), 23: (256, 136), 29: (256, 56),
-                30: (1, 2)}
+                30: (1, 2), 39: (32, 17)}
     header = bytearray(struct.pack("<4sIQQ", b"GGUF", 3, len(tensors), len(settings) + 1))
     header += text("general.architecture") + value("nemochonk")
     for key, v in settings.items():
@@ -148,13 +148,15 @@ def main():
     with tempfile.TemporaryDirectory(dir="build") as tmp:
         path = Path(tmp).resolve() / "nano.gguf"
 
-        def check(settings=SETTINGS, weights=tensors, *, reject=None):
+        def check(settings=SETTINGS, weights=tensors, *, memory="48", experts="auto",
+                  reject=None, code=3):
             payload = write_sparse(path, settings, weights)
-            result = subprocess.run([sys.argv[1], "check", str(path.parent), "--memory-gib", "48",
-                                     "--capacity", "2048", "--chunk", "128", "--json"],
+            result = subprocess.run([sys.argv[1], "check", str(path.parent), "--memory-gib", memory,
+                                     "--expert-memory", experts, "--capacity", "2048", "--chunk",
+                                     "128", "--json"],
                                     capture_output=True, text=True)
             if reject:
-                assert result.returncode == 3 and reject in result.stderr, (
+                assert result.returncode == code and reject in result.stderr, (
                     reject, result.returncode, result.stderr, result.stdout)
                 return
             assert result.returncode == 0, (result.stderr, result.stdout)
@@ -164,10 +166,20 @@ def main():
             assert plan["model_max_context"] == settings["context_length"], plan
             assert plan["capacity"] == 2048 and plan["kv"] == "bf16", plan
             assert "variants" not in plan and plan["disk_bytes"] == path.stat().st_size, plan
-            # Packed experts stay packed. The 1.5 GiB embedding is staged by row.
-            assert (29 << 30) < plan["weights"] < (31 << 30), plan
+            return plan
 
-        check()
+        whole = check()
+        # Packed experts stay packed. The 1.5 GiB embedding is staged by row.
+        assert "experts" not in whole and (29 << 30) < whole["weights"] < (31 << 30), whole
+        split = check(experts="8")
+        assert split["experts"] == 8 << 30 and split["fit"] == "tight", split
+        # Sum of the 56 routed tensors in the manifest, without slot padding.
+        assert split["expert_total"] == 29_909_581_824, split
+        assert abs(whole["weights"] - split["weights"] - split["expert_total"]) < 4 << 20, split
+        auto = check(memory="16")
+        assert 0 < auto["experts"] < auto["expert_total"] and auto["weights"] == split["weights"], auto
+        assert "experts" not in check(experts="28")
+        check(experts="0.5", reject="too little", code=2)
         check(SETTINGS | {"router_bias_space": "logit"}, reject="router_bias_space")
         check(SETTINGS | {"ssm.decay_min": -0.5}, reject="ssm.decay_min")
         check(SETTINGS | {"attention.head_count_kv": [0] * 39}, reject="per block")

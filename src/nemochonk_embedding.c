@@ -48,3 +48,43 @@ int nk_input_stage(const nk_input *input, const uint32_t *ids, uint32_t count) {
   }
   return 0;
 }
+
+// Pixtral inserts a text separator after each grid row, including the last.
+int nk_images_valid(const qv_prompt *v, const uint32_t *ids, uint32_t count, uint32_t dim) {
+  if (!v->count || v->count > QV_IMAGES || v->dim != dim || v->pad != NK_IMG)
+    return 0;
+  uint32_t end = 0;
+  for (uint32_t k = 0; k < v->count; ++k) {
+    const qv_image *im = v->images + k;
+    if (!im->features || !im->height || !im->width || im->width > QV_GROUPS ||
+        im->height > QV_GROUPS / im->width || im->start < end || im->start >= count ||
+        im->height * (im->width + 1) > count - im->start)
+      return 0;
+    end = im->start;
+    for (uint32_t y = 0; y < im->height; ++y) {
+      for (uint32_t x = 0; x < im->width; ++x)
+        if (ids[end++] != NK_IMG)
+          return 0;
+      if (ids[end++] != (y + 1 == im->height ? NK_END : NK_BREAK))
+        return 0;
+    }
+  }
+  return 1;
+}
+
+// Overlay only the projected patches in this chunk of the BF16 input table.
+void nk_images_stage(const nk_input *input, const qv_prompt *v, uint32_t pos, uint32_t rows) {
+  const nk_input_view *t = &input->view[NK_CODES];
+  for (uint32_t k = 0; k < v->count; ++k) {
+    const qv_image *im = v->images + k;
+    for (uint32_t y = 0; y < im->height; ++y) {
+      uint32_t start = im->start + y * (im->width + 1);
+      uint32_t a = start > pos ? start : pos;
+      uint32_t b = start + im->width < pos + rows ? start + im->width : pos + rows;
+      if (a < b)
+        memcpy(t->chunk + (a - pos) * t->stride,
+               im->features + (size_t)(y * im->width + a - start) * v->dim,
+               (b - a) * t->stride);
+    }
+  }
+}

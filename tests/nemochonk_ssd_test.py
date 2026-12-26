@@ -49,7 +49,9 @@ def drop_cache(model):
                           ctypes.c_longlong]
     libc.msync.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
     libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
-    for path in Path(model).glob("*.safetensors"):
+    for path in Path(model).iterdir():
+        if path.suffix.lower() not in (".safetensors", ".gguf") or not path.is_file():
+            continue
         with path.open("rb") as file:
             size = path.stat().st_size
             at = libc.mmap(None, size, mmap.PROT_READ, mmap.MAP_SHARED, file.fileno(), 0)

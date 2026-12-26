@@ -396,6 +396,14 @@ static void gguf(void) {
     CHECK(ops[up + 1].groups[0] == (step ? 192u : 12u));
     uint8_t plan[MAX_OPS];
     CHECK(qd_plan_ops(ops, g.count, plan) == 0 && plan[up + 1] && plan[up + 2]);
+    CHECK(!ops[up].params[5] && !ops[up + 1].params[step ? 3 : 5]);
+    ncm_weights split = w;
+    split.up_stride = 1600000;
+    split.down_stride = 1700000;
+    g = graph();
+    CHECK(ncm_emit_block(&g, &nemochonk, &split, &scratch, 1, 2, 3, rows, mode) == 0);
+    CHECK(ops[up].params[5] == split.up_stride);
+    CHECK(ops[up + 1].params[step ? 3 : 5] == split.down_stride);
   }
   w.down_ggml = 0;
   qd_graph g = graph();

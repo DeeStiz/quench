@@ -38,6 +38,8 @@ typedef struct {
 typedef struct {
   ncr_model_dims d;
   uint32_t vocab, blocks, capacity;
+  uint32_t hidden; // normalized BF16 rows consumed by the draft head
+  int mtp;
   nk_block block[M5_MAX_BLOCKS];
   qd_matrix embed, head;
   uint32_t readout, norm_f; // F32 [streams] read logits, BF16 [dim]

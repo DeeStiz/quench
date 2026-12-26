@@ -46,6 +46,37 @@ static int read_table(const qd_checkpoint *k, const qd_tensor *t, uint32_t *tabl
   return st;
 }
 
+// Use two buffers with one shared slot number. Read just the packed bytes
+// belonging to that expert: the next one in the file can start earlier than
+// the next slot does in memory.
+static int map_gguf(const m5_config *c, const m5_converted *v, const qd_checkpoint *k,
+                    nk_expert_map *m, char *error, size_t size) {
+  const char *const names[] = {"w1.weight", "w2.weight"};
+  qd_expert_files *f = &m->files;
+  f->layer_bytes = m->layer_bytes;
+  for (uint32_t l = 0; l < f->layers; ++l)
+    for (uint32_t p = 0; p < 2; ++p) {
+      const qd_tensor *t = find(c, v, k, m->block[l], names[p], error, size);
+      if (!t)
+        return -1;
+      if (!t->in_place || t->stored || t->dtype < QD_TYPE_GGML || t->rank != 3 ||
+          t->rows != f->experts || !t->bytes || t->bytes % f->experts ||
+          t->bytes / f->experts > UINT32_MAX) {
+        snprintf(error, size, "invalid packed expert tensor %s", t->name);
+        return -1;
+      }
+      uint64_t bytes = t->bytes / f->experts;
+      m->path[2 * l + p] = qd_checkpoint_shard(k, t->shard);
+      m->layer_bytes[2 * l + p] = bytes;
+      m->ggml[l][p] = (uint8_t)(t->dtype - QD_TYPE_GGML);
+      if (bytes > f->bytes[0][p])
+        f->bytes[0][p] = bytes;
+      for (uint32_t e = 0; e < f->experts; ++e)
+        m->offset[((size_t)l * f->experts + e) * 2 + p] = t->offset + e * bytes;
+    }
+  return 0;
+}
+
 int nk_expert_map_open(const m5_config *c, const m5_converted *v, const qd_checkpoint *checkpoint,
                        nk_expert_map *m, char *error, size_t size) {
   static const char *const mlx[] = {"w1.weight", "w1.scales", "w2.weight", "w2.scales"};
@@ -58,18 +89,29 @@ int nk_expert_map_open(const m5_config *c, const m5_converted *v, const qd_check
       m->block[layers++] = b;
   }
   qd_expert_files *f = &m->files;
-  *f = (qd_expert_files){.layers = layers, .experts = E, .parts = parts, .sizes = v->mlx ? 1 : 3,
+  *f = (qd_expert_files){.layers = layers, .experts = E, .parts = parts,
+                         .sizes = v->mlx || c->gguf ? 1 : 3,
                          .directory = qd_checkpoint_directory(checkpoint)};
   m->path = calloc((size_t)layers * parts, sizeof *m->path);
   m->offset = calloc((size_t)layers * E * parts, sizeof *m->offset);
   m->size = calloc((size_t)layers * E, 1);
-  uint32_t *table = malloc((size_t)E * M5_EXPERT_RECORD * sizeof *table);
-  int st = m->path && m->offset && m->size && table ? 0 : -1;
-  if (st)
+  uint32_t *table = c->gguf ? NULL : malloc((size_t)E * M5_EXPERT_RECORD * sizeof *table);
+  if (!m->path || !m->offset || !m->size || (!c->gguf && !table)) {
     snprintf(error, size, "out of memory");
+    nk_expert_map_free(m);
+    free(table);
+    return -1;
+  }
   f->path = m->path;
   f->offset = m->offset;
   f->size = m->size;
+  if (c->gguf) {
+    if (!map_gguf(c, v, checkpoint, m, error, size))
+      return 0;
+    nk_expert_map_free(m);
+    return -1;
+  }
+  int st = 0;
   for (uint32_t k = 0; !v->mlx && k < f->sizes; ++k) {
     f->bytes[k][0] = m5_expert_words(c, k + 2) * 4;
     f->bytes[k][1] = m5_expert_values(c) * 2;

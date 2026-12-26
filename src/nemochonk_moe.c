@@ -230,7 +230,8 @@ int ncm_emit_halves(qd_graph *g, const ncm_dims *d, const ncm_weights *w,
   uint32_t D = d->dim, L = d->latent, H = d->hidden, SH = d->shared_hidden;
   uint32_t E = d->experts, K = d->topk, slots = rows * K;
   int ggml = w->up_ggml || w->down_ggml;
-  if (ggml && (w->table || !qd_affine_packed(QD_TYPE_GGML + w->up_ggml).bits ||
+  if (ggml && (w->table || !!w->up_stride != !!w->down_stride ||
+               !qd_affine_packed(QD_TYPE_GGML + w->up_ggml).bits ||
                !qd_affine_packed(QD_TYPE_GGML + w->down_ggml).bits ||
                H % 256u || (uint64_t)E * H * L > UINT32_MAX))
     return fail(g, "MoE: invalid packed GGUF expert formats or dimensions");
@@ -261,9 +262,9 @@ int ncm_emit_halves(qd_graph *g, const ncm_dims *d, const ncm_weights *w,
   if (mode == NCM_DECODE) {
     if (ggml) {
       EMIT(g, "ncm_expert_up_ggml", B(s->lat, s->ids, w->up_codes, s->mid),
-           B(K, clamp, L, H, w->up_ggml), H / 16u, slots, 1, 128);
+           B(K, clamp, L, H, w->up_ggml, w->up_stride), H / 16u, slots, 1, 128);
       EMIT(g, "ncm_expert_down_ggml", B(s->mid, s->ids, w->down_codes, s->y),
-           B(L, H, w->down_ggml), L / 4u, slots, 1, 128);
+           B(L, H, w->down_ggml, w->down_stride), L / 4u, slots, 1, 128);
     } else if (mxfp4) {
       EMIT(g, "ncm_expert_up_mxfp4", B(s->lat, s->ids, w->up_codes, w->up_scales, s->mid),
            B(K, clamp, L, H), H / 16u, slots, 1, 128);
@@ -282,9 +283,9 @@ int ncm_emit_halves(qd_graph *g, const ncm_dims *d, const ncm_weights *w,
     EMIT(g, "ncm_pack", B(s->lat, s->pos, s->packed), B(L, K), slots, 1, 1, 256);
     if (ggml) {
       EMIT(g, "ncm_expert_mm_ggml", B(s->packed, s->runs, w->up_codes, s->mid),
-           B(L, H, 0, clamp, w->up_ggml), H / 64u, bound, 1, 128);
+           B(L, H, 0, clamp, w->up_ggml, w->up_stride), H / 64u, bound, 1, 128);
       EMIT(g, "ncm_expert_mm_ggml", B(s->mid, s->runs, w->down_codes, s->y),
-           B(H, L, 1, clamp, w->down_ggml), L / 64u, bound, 1, 128);
+           B(H, L, 1, clamp, w->down_ggml, w->down_stride), L / 64u, bound, 1, 128);
     } else if (mxfp4) {
       EMIT(g, "ncm_expert_mm_mxfp4", B(s->packed, s->runs, w->up_codes, w->up_scales, s->mid),
            B(L, H, 0, clamp), H / 64u, bound, 1, 128);

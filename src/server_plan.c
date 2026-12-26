@@ -19,7 +19,8 @@ static qd_plan_options options_for(const qs_model *m, const qd_hardware *hw, uin
   return (qd_plan_options){.capacity = capacity,
                            .chunk = m->chunk,
                            .kv_nvfp4 = m->kv_nvfp4 ? 1 : 0,
-                           .mtp_depth = -1,
+                           .mtp_depth = m->arch == QD_ARCH_MISTRAL5 && m->nemo_mtp
+                                            ? (int)m->nemo_mtp : -1,
                            .dflash_dir = m->dflash_dir && *m->dflash_dir ? m->dflash_dir : NULL,
                            .no_dspark = m->no_dspark,
                            .prefill = m->prefill,
@@ -241,6 +242,8 @@ json_t *qs_plan_json(const qs_model_plan *p, const qd_hardware *hw, const qs_dec
       (json_int_t)p->max_fits, "max_capacity_tight", (json_int_t)p->max_tight,
       "engine_max_capacity", (json_int_t)m->max_capacity, "model_max_context",
       (json_int_t)m->model_positions);
+  if (plan && m->arch == QD_ARCH_MISTRAL5 && m->mtp_depth)
+    json_object_set_new(plan, "mtp_depth", json_integer(m->mtp_depth));
   if (plan && m->experts) {
     json_object_set_new(plan, "experts", json_integer((json_int_t)m->experts));
     json_object_set_new(plan, "expert_total", json_integer((json_int_t)m->expert_all));

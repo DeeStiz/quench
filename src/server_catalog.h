@@ -11,12 +11,17 @@ typedef struct qs_catalog qs_catalog;
 typedef struct {
   qs_model_plan plan;
   qv_connector vision;
+  int nemo_head;
   qd_arch arch;
   qc_thinking thinking;
   char dir[PATH_MAX];
   uint64_t stamp;
   int hidden; // another folder has this ID and is offered instead
 } qs_entry;
+
+// 1 for a validated head, -1 for a NemoChonk GGUF with a missing or
+// unusable companion, 0 for other checkpoints.
+int qs_nemo_head(qd_arch arch, const char *directory, char *error, size_t size);
 
 // The request's chunk, dspark and tuning policy apply to newly found models.
 // Named registrations have priority both by ID and by checkpoint directory.

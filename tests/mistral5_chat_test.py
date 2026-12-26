@@ -85,7 +85,7 @@ CASES = [
     ("wrong result id", [U("x"), A(None, tool_calls=[call(1, "add", "{}")]), T(2, "r")], [ADD], None),
     ("bad tool name", [U("x"), A(None, tool_calls=[call(1, "a b", "{}")]), T(1, "r")], None, None),
     ("unknown role", [{"role": "developer", "content": "x"}, U("y")], None, None),
-    ("image", [U([{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}])], None, None),
+    ("audio", [U([{"type": "input_audio", "input_audio": {}}])], None, None),
     ("no messages", [], None, None),
 ]
 

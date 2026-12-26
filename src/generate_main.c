@@ -292,7 +292,7 @@ int main(int argc, char **argv) {
     free(ids);
     return usage(message);
   }
-  int copy_only = qd_generate_copy_only(arch);
+  int standalone_copy = qd_generate_standalone_copy(arch);
   char option_err[256];
   if (qd_generate_resolve(arch, tokens, depth_set,
                           getenv("QUENCH_LOOP_DEPTH") != NULL, &o, option_err,
@@ -376,13 +376,13 @@ int main(int argc, char **argv) {
                         : o.depth);
     if (getenv("QUENCH_CALIBRATION_CHILD"))
       printf("\"calibration_build\": \"%s/%s\", ", QUENCH_VERSION, QUENCH_GIT_SHA);
-    int has_draft = o.depth || o.dflash_dir || (copy_only && o.copy_gram);
+    int has_draft = o.depth || o.dflash_dir || (standalone_copy && o.copy_gram);
     if (has_draft)
       printf(
           "\"mtp\": {\"verifier\": \"%s\", \"proposed\": %u, \"accepted\": %u, "
           "\"target_calls\": %u, \"verification_blocks\": %u, "
           "\"replayed_prefixes\": 0",
-          copy_only
+          standalone_copy
               ? qd_engine_draft_mode(e)
               : (o.dflash_dir
                      ? "dflash2"
@@ -392,7 +392,7 @@ int main(int argc, char **argv) {
       printf(", \"copy_gram\": %u, \"copy_blocks\": %u, \"copy_proposed\": %u, "
              "\"copy_accepted\": %u",
              o.copy_gram, r.copy[0], r.copy[1], r.copy[2]);
-    if (has_draft && !copy_only && (qd_capabilities(arch) & QD_CAP_MTP))
+    if (has_draft && !standalone_copy && (qd_capabilities(arch) & QD_CAP_MTP))
       printf("}, \"draft_vocab_limit\": %u, ",
              o.vocab_limit ? o.vocab_limit : 248320);
     else if (has_draft)
