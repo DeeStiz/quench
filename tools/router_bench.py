@@ -15,6 +15,7 @@ from memory_probe import host_state
 
 TOKENS = 257
 ROUTER = Path("build/quench-router")
+ROW_ROUTER = Path("build/quench-row-router")
 CASES = {
     **PROMPTS,
     "intervals": "Implement a Python function that merges overlapping intervals. Accept unsorted "
@@ -95,8 +96,9 @@ def launch(arm, cmd, prompt, deadline, extra_env):
                 pressure=[pressure, level], swapouts=after - swaps, clean=clean), proc.stderr
 
 
-def run(args, arm, prompt, deadline, *, policy=None, weights_path=None):
-    cmd = [STOCK if arm == "stock" else ROUTER, args.model, "--ids-stdin", "--tokens", str(TOKENS),
+def run(args, arm, prompt, deadline, *, policy=None, weights_path=None, single=False):
+    exe = STOCK if arm == "stock" else ROW_ROUTER if single else ROUTER
+    cmd = [exe, args.model, "--ids-stdin", "--tokens", str(TOKENS),
            "--no-autotune", "--chunk", "2048", "--kv-cache", "bf16", "--dflash", args.draft,
            "--copy-drafts", "8", "--copy-limit", "7", "--bulk-copy"]
     policy = policy or args.policy
@@ -104,7 +106,7 @@ def run(args, arm, prompt, deadline, *, policy=None, weights_path=None):
     if arm == "router":
         env["QUENCH_ROUTER_POLICY"] = policy
         if weights_path:
-            env["QUENCH_ROUTER_WEIGHTS"] = str(weights_path)
+            env["QUENCH_ROW_WEIGHTS" if single else "QUENCH_ROUTER_WEIGHTS"] = str(weights_path)
     record, stderr = launch(arm, cmd, prompt, deadline, env)
     data, wall = record["result"], record["process_s"]
     ids, mtp = data["generated_ids"], data["mtp"]
@@ -119,7 +121,10 @@ def run(args, arm, prompt, deadline, *, policy=None, weights_path=None):
                                 rel_tol=2e-5)):
         raise ValueError(f"{arm} returned unexpected configuration, IDs or timing")
     counts = counters(stderr) if arm == "router" else {}
-    if counts and (sum(counts[k] for k in "dmc") != mtp["verification_blocks"]
+    if counts and (sum(counts[k] for k in "dmc") + counts.get("s", 0) != mtp["verification_blocks"]
+                   or (single and ("s" not in counts or counts["m"]))
+                   or (not single and counts.get("s", 0))
+                   or (policy == "collect" and (counts["m"] or counts.get("s", 0)))
                    or counts["c"] != mtp["copy_blocks"]
                    or counts["proposed"] != 2 * counts["m"]
                    or counts["accepted"] > counts["proposed"]

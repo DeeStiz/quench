@@ -52,7 +52,31 @@ static void learned_test(void) {
   assert(!router_candidate(&r, 8, 0));
 }
 
+static void single_test(void) {
+  draft_router r;
+  float confidence[] = {0.5f, 0.5f};
+  uint16_t hidden[] = {0x3f80};
+  assert(!router_init(&r, "learned"));
+  r.weights[0] = 1;
+  assert(!router_selected(&r, 8, 0));
+  router_observe(&r, 'd', 2, 0);
+  router_features(&r, confidence, 2, 0, hidden, 1);
+  assert(!router_selected(&r, 2, 0) && !router_selected(&r, 8, 1));
+  assert(router_selected(&r, 3, 0));
+  router_observe(&r, 's', 0, 0);
+  assert(r.s == 1 && !r.c && !r.m && !r.proposed && !r.accepted);
+  assert(!r.passes && !r.recent && !router_selected(&r, 8, 0));
+  router_observe(&r, 'c', 7, 7);
+  assert(r.c == 1 && r.switches == 2 && !r.retired);
+  router_observe(&r, 'd', 2, 1);
+  router_features(&r, confidence, 2, 1, hidden, 1);
+  assert(router_selected(&r, 8, 0));
+  r.weights[0] = 0;
+  assert(!router_selected(&r, 8, 0));
+}
+
 int main(void) {
+  single_test();
   learned_test();
   draft_router r;
   assert(router_init(&r, "invalid"));

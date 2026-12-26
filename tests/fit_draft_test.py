@@ -33,6 +33,35 @@ class DraftFitTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 examples(invalid, trace)
 
+    def test_dense_single_row_prices(self):
+        trace = [(i, "s", 1, 1, i != 4, 0.001 * i) for i in range(1, 6)]
+        lines = ["example 2 3 2 0.010" + " 1" * 8, "example 4 2 1 0.006" + " 0" * 8]
+        rows = examples(lines, trace, single=True)
+        self.assertEqual(rows, [([1] * 8, 2, 0.010, 1, 0.003, True),
+                                ([0] * 8, 1, 0.006, 1, 0.003, False)])
+        for index, value in ((0, 3), (1, "m"), (2, 2), (3, 2), (5, math.nan)):
+            first = list(trace[0])
+            first[index] = value
+            with self.assertRaises(ValueError):
+                examples(lines, [first, *trace[1:]], single=True)
+
+    def test_single_row_has_no_mtp_charge(self):
+        # A 0.2 ms win is small enough that charging for MTP would veto it.
+        row = ([0] * 8, 1, 0.010, 1, 0.0098, True)
+        _, mtp = fit([row], [row])
+        self.assertTrue(mtp["fallback"])
+        self.assertEqual(mtp["switch_seconds"], 0.0004)
+        weights, report = fit([row], [row], single=True)
+        self.assertEqual(report["switch_seconds"], 0)
+        self.assertAlmostEqual(report["estimated_seconds_saved"], 0.0002)
+        result = control(weights, [[row]], single=True)
+        self.assertAlmostEqual(result["saving_s"], 0.0002)
+        self.assertAlmostEqual(result["random_mean_s"], 0.0002)
+        _, rejected = fit([row], [(*row[:-1], False)], single=True)
+        self.assertTrue(rejected["fallback"])
+        with self.assertRaises(ValueError):
+            fit([probe(0)], [row], single=True)
+
     def test_matched_control(self):
         weights = [-12, 1] + [0] * 7
         # Only one of two first-prompt probes switches. The second prompt

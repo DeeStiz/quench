@@ -22,7 +22,7 @@ static int probe_init(uint32_t tokens) {
   FILE *f = fopen(path, "r");
   if (!f)
     return -1;
-  int ok = fscanf(f, " %c", &probe.mode) == 1 && strchr("tdmcpr", probe.mode);
+  int ok = fscanf(f, " %c", &probe.mode) == 1 && strchr("tdmcprs", probe.mode);
   for (uint32_t i = 0; ok && i < tokens; ++i)
     ok = fscanf(f, "%u %c %u", &probe.ids[i], &probe.plan[i], &probe.widths[i]) == 3 &&
          probe.widths[i] <= tokens - i &&

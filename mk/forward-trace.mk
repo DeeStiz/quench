@@ -24,6 +24,10 @@ build/block-probe: $(OBJ)/tests/block_probe.o $(OBJ)/src/generate_main.o \
                    $$(filter-out $$(OBJ)/src/decode_loop_speculate.o,$$(ENGINE_OBJECTS))
 	$(CC) $(LDFLAGS) -fobjc-arc $^ $(APPLE_LIBS) $(JSON_LIBS) -o $@
 
+build/quench-row-router: $(OBJ)/tests/row_router.o $(OBJ)/src/generate_main.o \
+                         $$(filter-out $$(OBJ)/src/decode_loop_speculate.o,$$(ENGINE_OBJECTS))
+	$(CC) $(LDFLAGS) -fobjc-arc $^ $(APPLE_LIBS) $(JSON_LIBS) -o $@
+
 # Only the experimental fixed-token binary loads both Qwen4 draft heads.
 build/quench-router: $(OBJ)/tests/router_engine.o $(OBJ)/tests/router_decode.o $(OBJ)/tests/router_loop.o $(OBJ)/src/generate_main.o \
                      $$(filter-out $$(OBJ)/src/engine.o $$(OBJ)/src/decode_loop.o $$(OBJ)/src/decode_loop_speculate.o,$$(ENGINE_OBJECTS))

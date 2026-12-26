@@ -12,7 +12,7 @@ from block_oracle import PROBE, STOCK
 from block_path import blocks
 from competitive_bench import isolated
 from fit_draft import FEATURES, control, examples, fit
-from router_bench import CASES, ROUTER, TOKENS, launch, prepare, run
+from router_bench import CASES, ROUTER, ROW_ROUTER, TOKENS, launch, prepare, run
 
 TRAIN = {
     "heap": "Implement a binary min heap in Python with tests. Do not import heapq.",
@@ -49,6 +49,8 @@ def inputs(args):
         raise ValueError("overlapping prompts")
     for source in (PROBE, Path(__file__), Path(__file__).with_name("fit_draft.py")):
         prepared["files"][source.name] = digest(source)
+    if args.single:
+        prepared["files"][ROW_ROUTER.name] = digest(ROW_ROUTER)
     if args.weights:
         w = list(map(float, args.weights.read_text().split()))
         if len(w) != FEATURES + 1 or not all(map(math.isfinite, w)):
@@ -58,23 +60,30 @@ def inputs(args):
 
 
 def probe(args, prompt, deadline, path):
-    baseline = run(args, "router", prompt, deadline, policy="collect")
+    baseline = run(args, "router", prompt, deadline, policy="collect", single=args.single)
     ids = baseline["result"]["generated_ids"]
-    if baseline["counters"]["m"]:
-        raise ValueError("unexpected MTP training pass")
-    path.write_text("m\n" + "".join(f"{i} a 0\n" for i in ids))
+    mode = "s" if args.single else "m"
+    path.write_text(mode + "\n" + "".join(f"{i} a 0\n" for i in ids))
     cmd = [PROBE, args.model, "--ids-stdin", "--tokens", str(TOKENS), "--no-autotune",
-           "--chunk", "2048", "--kv-cache", "bf16", "--mtp", "2",
-           "--experimental-batch-verify", "--experimental-draft-vocab", "32768"]
+           "--chunk", "2048", "--kv-cache", "bf16"]
+    if args.single:
+        cmd.extend(["--dflash", args.draft, "--copy-drafts", "8", "--copy-limit", "7", "--bulk-copy"])
+    else:
+        cmd.extend(["--mtp", "2", "--experimental-batch-verify", "--experimental-draft-vocab", "32768"])
     record, stderr = launch("probe", cmd, prompt, deadline, {"QUENCH_TEST_BLOCKS": str(path)})
     data = record["result"]
-    if (data["generated_ids"] != ids or data["prompt_ids"] != len(prompt)
-            or data["chunk"] != min(len(prompt), 2048) or data["mtp_depth"] != 2
-            or data["draft_vocab_limit"] != 32768 or data["mtp"]["verifier"] != "experimental_batch"
+    if args.single:
+        valid = (data["mtp_depth"] == 7 and data["mtp"]["verifier"] == "dflash2"
+                 and data["mtp"]["copy_gram"] == 8 and not data["mtp"]["copy_blocks"])
+    else:
+        valid = (data["mtp_depth"] == 2 and data["draft_vocab_limit"] == 32768
+                 and data["mtp"]["verifier"] == "experimental_batch")
+    if (not valid or data["generated_ids"] != ids or data["prompt_ids"] != len(prompt)
+            or data["chunk"] != min(len(prompt), 2048)
             or data["kv_cache"] != "bf16" or data["prefill"] != "bf16"):
         raise ValueError("probe failed to follow the training trajectory")
     trace = blocks(stderr.splitlines(), TOKENS, True)
-    rows = examples(baseline["examples"], trace)
+    rows = examples(baseline["examples"], trace, single=args.single)
     clean = baseline["clean"] and record["clean"]
     return dict(baseline=baseline, probe=record, trace=trace, rows=rows, clean=clean)
 
@@ -90,9 +99,9 @@ def train(args, prompts, deadline, directory, save):
 
     training = [row for group in collect(TRAIN) for row in group]
     validation = [row for group in collect(CALIBRATE) for row in group]
-    weights, report = fit(training, validation)
+    weights, report = fit(training, validation, single=args.single)
     policies = {"learned": weights}
-    if report["fallback"]:
+    if args.single or report["fallback"]:
         # Separately test whether the ranking has any value even if no
         # calibrated cutoff was safe. Freeze a top-decile diagnostic here.
         raw = report["raw_weights"]
@@ -103,7 +112,7 @@ def train(args, prompts, deadline, directory, save):
     holdout = list(collect(CONTROL))
     if not holdout:
         raise ValueError("no clean control prompts")
-    save(control={name: control(w, holdout) for name, w in policies.items()})
+    save(control={name: control(w, holdout, single=args.single) for name, w in policies.items()})
     return policies
 
 
@@ -121,7 +130,8 @@ def compare(args, prompts, deadline, policies, directory, save):
             records = {}
             for arm in order:
                 record = run(args, "stock" if arm == "stock" else "router", prompts[name], deadline,
-                             policy="learned" if arm in files else arm, weights_path=files.get(arm))
+                             policy="learned" if arm in files else arm, weights_path=files.get(arm),
+                             single=args.single and arm in files)
                 record.update(arm=arm, case=name, pair=pair)
                 records[arm] = record
             stock = records["stock"]["result"]["generated_ids"]
@@ -134,7 +144,8 @@ def compare(args, prompts, deadline, policies, directory, save):
                 eligible = diff is None and record["clean"] and records["stock"]["clean"]
                 save(**record, eligible=eligible, first_difference=diff)
                 print(name, pair, arm, round(record["result"]["decode_tokens_s"], 1),
-                      "MTP", record["counters"].get("m", 0), "diff", diff, "eligible", eligible,
+                      "MTP", record["counters"].get("m", 0), "single", record["counters"].get("s", 0),
+                      "diff", diff, "eligible", eligible,
                       flush=True)
             order.reverse()
 
@@ -144,16 +155,21 @@ def main():
     for key in ("model", "draft", "output"):
         parser.add_argument(key, type=Path)
     parser.add_argument("--weights", type=Path, help="skip fitting and run a frozen policy")
+    parser.add_argument("--single", action="store_true",
+                        help="train or replay DFlash2 versus one target row, keeping adaptive MTP as a control")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
-    args.policy = "learned"
+    args.policy = "single" if args.single else "learned"
     deadline = time.monotonic() + 540
     if not args.dry_run:
         isolated()
     prepared = inputs(args)
     prompts = prepared["prompts"]
     if args.dry_run:
-        for exe in (STOCK, ROUTER, PROBE):
+        executables = [STOCK, ROUTER, PROBE]
+        if args.single:
+            executables.append(ROW_ROUTER)
+        for exe in executables:
             help_text = subprocess.check_output([exe, "--help"], text=True)
             if not all(flag in help_text for flag in ("--dflash", "--bulk-copy", "--ids-stdin")):
                 parser.error("incompatible generator")

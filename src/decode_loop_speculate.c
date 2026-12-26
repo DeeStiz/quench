@@ -1023,13 +1023,22 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
     return qd_dl_fail(d, "invalid greedy block probe");
   int dense = probe.mode != 't' && probe.mode != 'r';
 #endif
-#ifdef QD_DRAFT_ROUTER
+#if defined(QD_DRAFT_ROUTER) || defined(QD_ROW_ROUTER)
   draft_router router;
-  if (!d->dflash || !d->mtp || !d->batch || d->depth != 2 || resume_n ||
-      d->preempt_check || d->constraint || d->sampling ||
+  if (!d->dflash || !d->batch || resume_n || d->preempt_check || d->constraint || d->sampling ||
       router_init(&router, getenv("QUENCH_ROUTER_POLICY")))
     return qd_dl_fail(d, "router requires a fresh greedy request and a valid policy");
-  if (router.policy == ROUTE_LEARNED && router_load(&router, getenv("QUENCH_ROUTER_WEIGHTS")))
+#ifdef QD_ROW_ROUTER
+  if (d->mtp || d->depth != QD_DFLASH_SLOTS ||
+      (router.policy != ROUTE_LEARNED && router.policy != ROUTE_COLLECT))
+    return qd_dl_fail(d, "single-row routing requires eight-row DFlash2 and learned or collect");
+  const char *weight_key = "QUENCH_ROW_WEIGHTS";
+#else
+  if (!d->mtp || d->depth != 2)
+    return qd_dl_fail(d, "draft router requires depth-two MTP");
+  const char *weight_key = "QUENCH_ROUTER_WEIGHTS";
+#endif
+  if (router.policy == ROUTE_LEARNED && router_load(&router, getenv(weight_key)))
     return qd_dl_fail(d, "invalid or missing draft router weights");
 #endif
   while (!stopped && n < max_tokens) {
@@ -1106,6 +1115,8 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
 #ifdef QD_DRAFT_ROUTER
       router_observe(&router, 'b', bulk - 1, rows - 1);
       o.block.fold_rows = 0; // The MTP head is retired for this request.
+#elif defined(QD_ROW_ROUTER)
+      router_observe(&router, 'c', bulk - 1, rows - 1);
 #endif
       proposed += bulk - 1, c->proposed += bulk - 1;
       accepted += rows - 1, c->accepted += rows - 1;
@@ -1143,10 +1154,21 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
     double t_db0 = block_start_s, t_db1 = block_start_s;
     double t_ve0 = 0, t_ve1 = 0, t_dw = 0, t_re = 0, t_vh = 0, t_vw = 0;
     int df_draft = d->dflash && !copied && count > 0;
-#ifdef QD_DRAFT_ROUTER
+#if defined(QD_DRAFT_ROUTER) || defined(QD_ROW_ROUTER)
     int collect = router.policy == ROUTE_COLLECT && router_candidate(&router, remaining, copied != 0);
     double example_start = collect ? qd_dl_now() : 0;
+#ifdef QD_ROW_ROUTER
+    int single = router_selected(&router, remaining, copied != 0);
+    char source = copied ? 'c' : single ? 's' : 'd';
+    if (single) {
+      // Still commit the preceding taps and rollback. Verify only the
+      // pending token, exactly as on a one-row tail of a greedy request.
+      df_draft = 0;
+      count = 0;
+    }
+#else
     int use_mtp = router_mtp(&router, remaining, copied != 0);
+    char source = copied ? 'c' : use_mtp ? 'm' : 'd';
     if (!router.retired && d->head_offset + 1 != d->position)
       return qd_dl_fail(d, "router draft history out of sync");
     if (use_mtp) {
@@ -1159,6 +1181,7 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
       if (head_begin(d, &o, count, pending, hidden, 0, &head_pending))
         return -1;
     }
+#endif
 #endif
     uint32_t pre_rows = count + 1;
     if (df_draft && count >= 2 && last_df_rows < pre_rows)
@@ -1372,7 +1395,7 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
       }
       dfb.commit_position = block_start;
       dfb.commit_rows = keep + 1;
-#ifdef QD_DRAFT_ROUTER
+#if defined(QD_DRAFT_ROUTER) || defined(QD_ROW_ROUTER)
       // Pair features from the previous pass with this observed outcome.
       if (collect) {
         fprintf(stderr, "example %u %u %u %.9f", n, count + 1, rows, qd_dl_now() - example_start);
@@ -1380,9 +1403,11 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
           fprintf(stderr, " %.17g", router.features[i]);
         fputc('\n', stderr);
       }
-      router_observe(&router, copied ? 'c' : use_mtp ? 'm' : 'd', count, keep);
+      router_observe(&router, source, count, keep);
       if (df_draft && (router.policy == ROUTE_LEARNED || router.policy == ROUTE_COLLECT))
         router_features(&router, df_conf, count, keep, verified_hidden[rows - 1], STREAMS);
+#endif
+#ifdef QD_DRAFT_ROUTER
       if (!router.retired && n + rows < max_tokens) {
         // The first MTP prediction already appended (hidden, pending).
         // Replace every speculative suffix with actual target residuals.
@@ -1461,9 +1486,9 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
       break;
     }
   }
-#ifdef QD_DRAFT_ROUTER
-  fprintf(stderr, "router d=%u m=%u c=%u switches=%u accepted=%u proposed=%u\n",
-          router.d, router.m, router.c, router.switches, router.accepted, router.proposed);
+#if defined(QD_DRAFT_ROUTER) || defined(QD_ROW_ROUTER)
+  fprintf(stderr, "router d=%u m=%u c=%u s=%u switches=%u accepted=%u proposed=%u\n",
+          router.d, router.m, router.c, router.s, router.switches, router.accepted, router.proposed);
 #endif
   d->generated = n;
   d->saved_last_df_rows = last_df_rows;

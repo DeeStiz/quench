@@ -152,6 +152,38 @@ The driver records those numbers in `policies.learned`.
    run only when that policy's `eligible` flag is true. For multi-policy
    comparisons take the intersection. Check full IDs even on excluded runs.
 
+### Training DFlash2 versus one target row
+
+```sh
+make build/quench-row-router build/quench-router build/quench-generate build/block-probe build/chat_cli build/stages.metallib
+python3.15 tools/learned_bench.py "$MODEL" "$DRAFT" build/rows.jsonl --single --dry-run
+```
+
+Repeat without `--dry-run` in one exclusive benchmark window. Use a new
+output path. This variant uses the [same prompts, features and
+calibration](#training-a-draft-policy). Its collection pass keeps only
+DFlash2 resident. The second pass measures one target row at every
+offset with the same draft resident and copy proposals disabled. The
+probe checks the prediction before advancing by the reference ID.
+Charge the median row time on that prompt without the MTP surcharge.
+The timing estimate misses interactions between successive passes,
+including the cost of rolling back a wide block before a single row.
+
+For free generation, compare stock, adaptive MTP, the calibrated row
+policy (`learned`) and the calibration top-decile diagnostic (`ranked`).
+Only the adaptive control loads MTP. A selected row skips proposal
+generation and commits the preceding DFlash2 state normally. Copy
+proposals keep priority. Require room for at least three IDs and a
+fresh DFlash2 observation after a single row or copy. The `s` counter
+counts deliberate skips. One-row tails and mandatory boundary steps
+stay in the ordinary `d` count.
+
+To replay a frozen row policy use `--single --weights FILE`. For direct
+use with `build/quench-row-router`, set `QUENCH_ROUTER_POLICY=learned`
+and `QUENCH_ROW_WEIGHTS=FILE` with the nine numbers from the chosen row
+policy. Keep the raw logs and fitted files local. MTP coefficients use
+the same layout but predict a different decision.
+
 ## Reading the trial data
 
 Start with [reproduction and exclusions](archive/engine-audit.md#reproducing-the-service-trials). The file dates mark the series. Use the recorded build, prompt and timing boundary to identify a comparison. Keep excluded attempts for correctness and exclude the whole affected pair or round from speed comparisons.
