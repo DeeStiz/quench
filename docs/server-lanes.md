@@ -35,10 +35,10 @@ curl -sS http://127.0.0.1:8090/v1/embeddings \
 
 Check `/v1/models` for `image_input` in each model's `quench.capabilities`.
 [Gemma 4 Unified](google-models.md#media-inputs) uses its own image and audio
-projections and samples video frames. The rest of this section covers Qwen and [LFM3-VL](lfm3.md).
-Quench checks the configuration and BF16 vision tensor headers before advertising
-image support. Connectors cover Qwen4 35B-A3B oQ4, Qwen3.5 0.8B, 4B and 9B
-layouts and LFM3-VL. Text-only exports, Inkling and Nemotron cannot read images. Send
+projections and samples video frames. [NemoChonk Nano GGUF](nemochonk.md#gguf-companions)
+uses a Q8_0 or BF16 projector. Quench checks the configuration and vision tensor
+headers before advertising image support. Other connectors cover Qwen4 35B-A3B
+oQ4, Qwen3.5 0.8B, 4B and 9B layouts and [LFM3-VL](lfm3.md). Text-only exports, Inkling and Nemotron cannot read images. Send
 image bytes in a user message.
 
 ```json
@@ -52,7 +52,7 @@ Replace `BASE64_BYTES` with the file's base64 data. Inline static JPEG and
 PNG are accepted. File paths and remote URLs are rejected. Send at most four
 images, each up to 16 MiB decoded file size, 50 megapixels, 16,384 pixels per
 side and 64:1 aspect ratio. ImageIO applies orientation and converts to sRGB.
-The server resizes to a 32-pixel grid with up to 512 merged patches per image (256 for Dust).
+NemoChonk uses a 28-pixel grid with a separator token per row. Qwen and LFM3 use a 32-pixel grid. Each image can have up to 512 merged patches (256 for Dust).
 Crop small text when necessary. Prompt usage includes those patches.
 
 For media input, use `image_url` or `image` on an image-capable checkpoint.
