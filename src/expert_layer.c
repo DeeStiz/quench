@@ -58,6 +58,17 @@ int qd_expert_take_chunk(qd_expert_work *w, const qd_expert_shape *e, qd_scratch
   w->scores = TAKE((uint64_t)rows * e->experts * 2u);
   w->ids = TAKE(slots * 4ull);
   w->weights = TAKE(slots * 4ull);
+  if (e->exl3) {
+    // Gate and up share a token row, but each slot has different factors.
+    // After SwiGLU the down projection can reuse the up output.
+    uint64_t count = (uint64_t)slots * (e->hidden > e->inter ? e->hidden : e->inter);
+    w->rot = TAKE(count * 4u);
+    w->dots = TAKE(count * 4u);
+    w->mid = TAKE((uint64_t)slots * e->inter * 2u);
+    w->packed = TAKE(count * 2u);
+    w->out = TAKE((uint64_t)rows * e->hidden * 2u);
+    return failed ? -1 : 0;
+  }
   w->mid = TAKE(packed * e->inter * 2u);
   w->pos = TAKE(slots * 4ull);
   w->owner = TAKE(packed / 16u * 4u);
@@ -111,9 +122,30 @@ void qd_expert_step(qd_graph *g, const qd_expert_shape *e, const qd_expert_layer
        B(F, H, K, l->down.group), up(H, 8), s->rows, 1, 128);
 }
 
+static void exl3_slots(qd_graph *g, const qd_expert_work *w, qd_matrix m, uint32_t offsets,
+                       uint32_t x, uint32_t y, uint32_t K, uint32_t N, uint32_t slots,
+                       uint32_t expand) {
+  EMIT(g, "exl3_expert_input", B(x, m.scales, w->ids, w->rot), B(K, expand), K / 128, slots, 1, 128);
+  EMIT(g, "exl3_expert_product", B(w->rot, m.weight, w->ids, offsets, w->dots), B(K, N),
+       N / 16, slots, 1, 128);
+  EMIT(g, "exl3_expert_output", B(w->dots, m.biases, w->ids, y), B(N), N / 128, slots, 1, 128);
+}
+
 void qd_expert_chunk(qd_graph *g, const qd_expert_shape *e, const qd_expert_layer *l,
                      const qd_expert_work *w, uint32_t x, uint32_t rows) {
   uint32_t H = e->hidden, F = e->inter, slots = rows * e->top_k;
+  if (e->exl3) {
+    qd_exl3_project(g, l->router, x, w->scores, H, e->experts, rows, w->rot, w->dots);
+    route(g, e, l, w, rows);
+    exl3_slots(g, w, l->gate, l->offsets[0], x, w->mid, H, F, slots, 1);
+    exl3_slots(g, w, l->up, l->offsets[1], x, w->packed, H, F, slots, 1);
+    qd_op_swiglu(g, w->mid, w->packed, w->mid, slots * F);
+    exl3_slots(g, w, l->down, l->offsets[2], w->mid, w->packed, F, H, slots, 0);
+    // The same contiguous [row, slot, channel] order as Inkling's experts.
+    EMIT(g, "ink_moe_combine_slots", B(w->packed, w->weights, w->out), B(H, rows, e->top_k),
+         up(rows * (H / 4), 256), 1, 1, 256);
+    return;
+  }
   uint32_t packed = qd_expert_rows(slots, e->experts), runs = qd_expert_runs(slots, e->experts);
   qd_matrix_project(g, x, l->router, w->scores, H, e->experts, rows, 0, e->experts, 0);
   route(g, e, l, w, rows);

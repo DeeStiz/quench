@@ -1,5 +1,6 @@
 // The plain and quantized projections in an EXL3 safetensors folder.
 #include "exl3.h"
+#include "exl3_banks.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -99,4 +100,24 @@ int qd_exl3_check_matrix(const qd_checkpoint *ck, const char *base, uint32_t K, 
 uint64_t qd_exl3_sign_bytes(const qd_tensor *t) {
   const char *dot = strrchr(t->name, '.');
   return dot && (!strcmp(dot, ".su") || !strcmp(dot, ".sv")) ? t->bytes * 16u : 0;
+}
+
+int qd_exl3_check_bank(const qd_checkpoint *ck, const char *base, uint32_t experts,
+                       uint32_t K, uint32_t N, uint32_t *consumed, char *error, size_t size) {
+  checker k = {ck, base, 0, error, size};
+  const qd_tensor *t = field(&k, "trellis", true), *u = field(&k, "suh", true),
+                  *v = field(&k, "svh", true), *m = field(&k, "offsets", true);
+  if (!t || !u || !v || !m)
+    return -1;
+  // Only the checkpoint reader can create these virtual tensors. It has
+  // validated each projection's dimensions, width, factors and source ranges.
+  if (!t->stored || t->stored->change != QD_EXL3_BANK ||
+      !u->stored || u->stored->change != QD_EXL3_BANK ||
+      !v->stored || v->stored->change != QD_EXL3_BANK ||
+      !m->stored || m->stored->change != QD_EXL3_BANK ||
+      u->rows != experts || u->columns != K || v->rows != experts || v->columns != N ||
+      m->rows != experts || m->columns != 3)
+    return fail(error, size, "%s: expected %u packed EXL3 experts [%u, %u]", base, experts, N, K);
+  *consumed += k.found;
+  return 0;
 }

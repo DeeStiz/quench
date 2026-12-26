@@ -259,7 +259,7 @@ static void step_attention(q35_forward *f, qd_graph *g, const qd_step *s,
 
 static qd_expert_shape expert_shape(const q35_config *c) {
   return (qd_expert_shape){.hidden = c->hidden, .inter = c->moe_inter, .experts = c->experts,
-                           .top_k = c->top_k, .scale = 1.0f, .softmax = 1};
+                           .top_k = c->top_k, .scale = 1.0f, .softmax = 1, .exl3 = c->exl3};
 }
 
 // The shared expert's sigmoid multiplies its entire down projection. Add
@@ -507,7 +507,10 @@ int q35_forward_build(q35_forward *f, uint32_t start, uint32_t rows, int logits,
     uint32_t first = h, second = down, residual = 0;
     if (c->experts) {
       uint32_t score = scratch_alloc(f, (uint64_t)rows * 2u);
-      qd_matrix_linear(&g, hn2, L->shared_gate, score, H, 1, rows);
+      if (c->exl3)
+        project(f, &g, hn2, L->shared_gate, score, H, 1, rows);
+      else
+        qd_matrix_linear(&g, hn2, L->shared_gate, score, H, 1, rows);
       qd_expert_chunk(&g, &experts, &L->experts, &ew, hn2, rows);
       // hn2 is dead after both routers read it. Combine shared + routed
       // before the residual, matching the order of the one-row step.

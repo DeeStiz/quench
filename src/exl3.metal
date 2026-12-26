@@ -100,7 +100,7 @@ kernel void exl3_product(device const float *rot, device const uint *packed, dev
   product16(rot, packed, out, p[0], p[1], p[2], p[3], g, t, parts);
 }
 
-// Qwen4 routes eight experts per token. The gate and up projections share
+// The Qwen adapters route eight experts per token. The gate and up projections share
 // the token input, while down projects one distinct activation per selection.
 kernel void exl3_expert_input(device const bfloat *x, device const half *su, device const uint *ids,
                               device float *rot, PARAM, GRID, TID) {

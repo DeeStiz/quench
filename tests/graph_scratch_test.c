@@ -532,6 +532,55 @@ static void qwen35_family(const char *name, uint32_t hidden, uint32_t inter, int
   free(g);
 }
 
+// The EXL3 adapter primes scratch from the config, before its weight handles
+// are available. Exercise both mixers at the layer limit and a partial rollback.
+static void qwen35_exl3_moe(void) {
+  q35_forward *g = calloc(1, sizeof *g);
+  assert(g);
+  g->capacity = 4096;
+  g->c = (q35_config){.exl3 = 1, .hidden = 2048, .layers = Q35_MAX_LAYERS,
+                      .vocab = 248320, .inter = 512, .n_heads = 16, .n_kv = 2,
+                      .head_dim = 256, .rot_dims = 64, .rope_theta = 1e7f,
+                      .k_heads = 16, .v_heads = 32, .k_dim = 128, .v_dim = 128,
+                      .conv_kernel = 4, .eps = 1e-6f, .experts = 256,
+                      .top_k = 8, .moe_inter = 512};
+  for (uint32_t i = 0; i < g->c.layers; ++i)
+    g->c.kind[i] = (i + 1) % 4 ? 'L' : 'A';
+  g->visit_count = q35_visits(&g->c, &g->loop, g->visits);
+  assert(g->visit_count == g->c.layers && !q35_forward_steps(g));
+  backend b;
+  g->scratch = pool(&(family){0}, &b);
+  assert(!q35_forward_prime(g, 512, 1, ops, Q35_MAX_OPS));
+  uint64_t bytes = g->scratch.bytes;
+  const qd_matrix packed = {1, 2, 3, QD_EXL3_PACKED + 8, 1};
+  const qd_matrix half = {.weight = 4, .bits = QD_EXL3_F16};
+  g->embed = half;
+  g->head = packed;
+  for (uint32_t i = 0; i < g->c.layers; ++i) {
+    q35_layer *l = &g->layer[i];
+    l->q = l->k = l->v = l->o = l->qkv = l->z = l->out = packed;
+    l->a = l->b = l->shared_gate = l->experts.router = half;
+    l->gate = l->up = l->down = packed;
+    l->experts.gate = l->experts.up = l->experts.down = (qd_matrix){5, 6, 7, QD_EXL3_PACKED, 0};
+  }
+  uint32_t count, layers = g->c.layers;
+  const uint32_t sizes[] = {1, Q35_VERIFY_ROWS, 512};
+  for (unsigned i = 0; i < 3; ++i) {
+    int head = i == 0 ? Q35_STEP : i == 1 ? Q35_VERIFY : 1;
+    assert(!q35_forward_build(g, 0, sizes[i], head, ops, Q35_MAX_OPS, &count));
+    assert(kernels(count, "expert_route_softmax") == layers);
+    assert(kernels(count, "exl3_expert_product") == 3 * layers);
+    assert(kernels(count, "ink_moe_combine_slots") == layers);
+    assert(kernels(count, "decoder_f16_linear") == 2 * layers + 2 * (layers * 3 / 4));
+    assert(kernels(count, "q35_gate_mul") == layers + layers / 4);
+    assert(!kernels(count, "expert_plan") && g->scratch.bytes == bytes);
+  }
+  assert(!q35_forward_rollback(g, 3, ops, Q35_MAX_OPS, &count));
+  assert(!kernels(count, "exl3_expert_product") && g->scratch.bytes == bytes);
+  qd_scratch_free(&g->scratch);
+  free(g);
+}
+
 // Sabi-Noema 1.5: the same graph with the LoopRes router (loopres_adapter/),
 // 96 visits of 64 layers. The router's four buffers come first and stay for
 // the step, and nine routed layers take their input norm as an op of its own.
@@ -760,6 +809,7 @@ int main(void) {
   // (Qwen3.5 4B), 1,645,696 and 466,426,496 bytes (Dust 9B).
   qwen35_family("qwen35-4b", 2560, 9216, 1, 2264064, 306456576); // Qwen3.5 4B
   qwen35_family("dust-9b", 4096, 12288, 0, 2565120, 381960192);  // Dust 9B
+  qwen35_exl3_moe();
   sabi_loopres();
   inkling2();
   assert(!rmdir(root));

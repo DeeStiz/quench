@@ -19,7 +19,7 @@
 #include <stdint.h>
 
 enum {
-  Q35_MAX_OPS = 40 * Q35_MAX_LAYERS + 128, // three ops per EXL3 projection
+  Q35_MAX_OPS = 52 * Q35_MAX_LAYERS + 128, // EXL3 shared and routed experts during verify
   Q35_MAX_TAPS = 8,
   Q35_MAX_RANGES = 16,
 };

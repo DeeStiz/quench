@@ -229,8 +229,8 @@ static int parse(const json_t *root, qd_decoder_config *c, char *error, size_t s
   const json_t *quant = json_object_get(root, "quantization_config");
   const char *method = json_string_value(json_object_get(quant, "quant_method"));
   c->exl3 = method && !strcmp(method, "exl3");
-  if (c->exl3 && (k_models[i].latent || k_models[i].softmax))
-    return fail(error, size, "EXL3 requires a dense Qwen3 or Llama model");
+  if (c->exl3 && k_models[i].latent)
+    return fail(error, size, "EXL3 does not support latent attention");
   c->qk_norm = k_models[i].qk_norm;
   c->tied = json_is_true(json_object_get(root, "tie_word_embeddings"));
   c->hidden = get_uint(&r, root, "hidden_size", 0);
@@ -246,6 +246,9 @@ static int parse(const json_t *root, qd_decoder_config *c, char *error, size_t s
       (k_models[i].latent && get_latent(&r, root, c)) ||
       (k_models[i].softmax && get_softmax(&r, root, c)))
     return -1;
+  if (c->exl3 && c->softmax &&
+      (c->hidden != 2048 || c->experts != 128 || c->top_k != 8 || c->expert_inter != 768))
+    return fail(error, size, "Qwen3 MoE EXL3 requires 8 of 128 experts, width 768, hidden 2048");
   // Bounds first: later products stay inside 32 bits.
   if (c->hidden > 16384 || c->inter > 65536 || c->vocab > 1u << 20 || c->heads > 256 ||
       c->layers > QD_DECODER_MAX_LAYERS || c->kv_heads > c->heads || c->heads % c->kv_heads ||
@@ -405,6 +408,15 @@ static int check_matrix(checker *k, const char *stem, const char *name, uint32_t
 // expert's each.
 static int check_bank(checker *k, const char *stem, const char *name, uint32_t count, uint32_t n,
                       uint32_t K) {
+  if (k->exl3) {
+    char base[160];
+    snprintf(base, sizeof base, "%s%s", stem, name);
+    if (qd_exl3_check_bank(k->ck, base, count, K, n, &k->found, k->error, k->size))
+      return -1;
+    k->trellis = true;
+    k->last = (qd_affine){0};
+    return 0;
+  }
   const qd_tensor *t = get(k, stem, name, "weight"), *s, *b;
   if (!t)
     return -1;
@@ -534,7 +546,7 @@ int qd_decoder_check_tensors(qd_decoder_config *c, const qd_checkpoint *ck, char
     return fail(k->error, k->size,
                 "latent attention needs packed matrices with BF16 scales and biases, and gate and "
                 "up projections of one format");
-  if (c->softmax && (!c->steps || k->table != QD_TYPE_BF16))
+  if (c->softmax && !c->exl3 && (!c->steps || k->table != QD_TYPE_BF16))
     return fail(k->error, k->size,
                 "softmax experts need BF16 scales and biases, matching gate and up formats, "
                 "and a BF16 or 4/8-bit router and backbone");

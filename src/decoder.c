@@ -141,6 +141,8 @@ static int bind_mlp(decoder *e, uint32_t layer, qd_decoder_layer *l, const char 
   char full[96];
   if (qd_decoder_has_experts(c, layer)) {
     qd_expert_layer *x = &l->experts;
+    if (c->exl3)
+      return qd_expert_bind_exl3(e->weights, s, x, e->g.error, sizeof e->g.error);
     if (!c->softmax) {
       snprintf(full, sizeof full, "%smlp.gate.e_score_correction_bias", s);
       const qd_bound_tensor *bias = bound(e, full);
@@ -339,6 +341,8 @@ static int decode(decoder *e, const qd_rows_job *j, const qd_turn_state *ts) {
     if (drafts > most)
       drafts = most;
     block_start = e->run.pos;
+    if (drafts && e->g.c.exl3)
+      drafts = qd_decoder_exl3_drafts(block_start, drafts);
     row = 0;
     verified = drafts != 0;
     ++r->mtp[2];
