@@ -131,6 +131,31 @@ Every output was the same. With a top-k, token picking takes 4 to 12 times as lo
 
 Worth another look when it has Objective-C or links foreign objects, and has `arm_neon.h`. Not tested: its stable x86-64 version, macOS, and its profile-guided mode.
 
+## December 25, 2026: NemoChonk Nano GGUF and llama.cpp
+
+[Quench at 25cf6da](https://github.com/DeeStiz/quench/commit/25cf6dae8226ff95c664ae51bc8bbc741e0d6ec6) and llama.cpp b13718 (`5595b906d`) ran the [same GSQ-RCO IQ2_S](nemochonk.md#gguf-files) on a 48 GiB M5 Max, macOS 27.3 (26C62), on AC power. File SHA-256 `b069ce9b8cccaf8d7fd03c632e9558d175b5d6b530da5990813cab950755816d`. Quench used the embedded Tekken vocabulary and packed Metal projections and experts. No conversion step.
+
+| Input | Eligible pairs | Quench prompt | llama.cpp prompt | Quench decode | llama.cpp decode |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Fish arithmetic, 83 IDs | 1 | 142 ms | 164 ms | 92.13 IDs/s | 76.04 IDs/s |
+| Inventory lookup, 540 IDs | 2 | 311 ms | 486 ms | 91.97 IDs/s | 75.63 IDs/s |
+
+Medians within each input from the [eight trials](../benchmarks/nemochonk-gguf-2026-12-25.csv). Exclude both sides of the first arithmetic pair because the Mac swapped out pages during the Quench process. Every other run had zero swapouts. Thermal readings were nominal and memory pressure was normal at the boundaries. File cache state was uncontrolled. Setup includes prewarming and ends at engine readiness or server health. Quench reported 30.25–30.33 GiB of Metal allocations. Peak process footprint excludes reclaimable file pages and cannot be used to compare total GPU memory.
+
+Each engine started fresh for each request, Quench first for both inputs in round one and llama.cpp first in round two. Both tokenizers reproduced the original Tekken prompt IDs. Both engines took those IDs directly in one chunk with BF16 KV, greedy decoding, no drafts or prefix reuse. Use the CSV's space-separated `prompt_ids` as JSON arrays. The hashes use SHA-256 over Python's default `json.dumps` of each integer list.
+
+```sh
+build/quench-generate "$dir" --ids-stdin --tokens 256 --chunk 1024 --no-autotune \
+  --mtp 0 --kv-cache bf16 --prefill bf16 --metallib build/stages.metallib
+llama-server --model "$dir/$model.gguf" --offline --no-ui --parallel 1 --ctx-size 2048 \
+  --batch-size 1024 --ubatch-size 1024 --n-gpu-layers 99 --cache-type-k bf16 \
+  --cache-type-v bf16 --cache-ram 0 --ctx-checkpoints 0
+```
+
+Run separately in an [exclusive window](benchmarks.md). Use the model and directory from [the download](nemochonk.md#gguf-files). Send the array as `prompt` to loopback `/completion` with `n_predict=256`, `temperature=0`, `seed=42`, `ignore_eos=false`, `cache_prompt=false`, `return_tokens=true` and `stream=false`. Quench allocates input length plus 255 positions. Prompt timing is Quench's `first_id_s` or llama.cpp's `prompt_ms`. Decode counts 255 IDs after the first, divided by `decode_wall_s` or `predicted_ms` in seconds. All runs reached 256 IDs without EOS.
+
+Each engine repeated both of its own outputs exactly. The engines agreed for the first 32 and 92 output IDs respectively, then diverged. The difference in decode rate applies to these continuations. Quench returned 48 fish initially and 42 remaining both times. At the cutoff llama.cpp was still reasoning on that task, as were both engines on lookup (`pending` in the CSV). This test does not establish answer quality or token parity across engines. An additional Quench streaming pass with eight-token copy matching accepted 6 of 21 proposals on arithmetic and 2 of 7 on lookup. All 512 output IDs matched plain Quench.
+
 ## December 25, 2026: the published IQ3_S files of Qwen3.8 27B and Muse Glimmer
 
 **Both work, and save memory at the cost of speed.** The 3-bit files of [Qwen3.8 27B](https://huggingface.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF) and [Muse Glimmer 1.5](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) have the published checksums. They take 3.1 and 2.0 GiB less than the installed 4-bit models and reply more slowly, most of all with a draft.

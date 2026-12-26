@@ -17,7 +17,7 @@ quench run "$dir" "How many fish are in six tanks of eight fish each?" --tempera
 
 This path supports the 40-block Nano text model with BF16 KV. Leave out the separate vision projector and MTP head. All experts must fit in memory, so `--expert-memory` cannot move any to the SSD. Check [context limits](memory-planning.md#longest-context) and the plan for your Mac before running.
 
-[The GGUF reader](../src/gguf_nemochonk.c) maps `nemochonk` blocks to the same engine as the converted checkpoint. Metal reads the quantized projections, output head and experts in their packed formats. The up and down projections of the routed experts can use different formats in the same block. Quench stages only the BF16 embedding rows needed for each chunk.
+[The GGUF reader](../src/gguf_nemochonk.c) maps `nemochonk` blocks to the same engine as the converted checkpoint. Metal reads the quantized projections, output head and experts in their packed formats. The up and down projections of the routed experts can use different formats in the same block. Quench stages only the BF16 embedding rows needed for each chunk. See the [paired runs against llama.cpp](experiments.md#december-25-2026-nemochonk-nano-gguf-and-llamacpp) for speed and output checks.
 
 ## C reader, tokenizer and memory plan
 
