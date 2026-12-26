@@ -39,6 +39,7 @@ http-body-test
 draft-config-test
 forward-trace-test
 block-path-test
+draft-router-test
 ple-tables-test
 q4-kv-scale-test
 q4-kv-store-test

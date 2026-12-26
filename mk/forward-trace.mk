@@ -23,3 +23,16 @@ build/qwen4_trace.dylib: $(OBJ)/tests/trace_graph.o $(OBJ)/tests/trace_qwen4.o \
 build/block-probe: $(OBJ)/tests/block_probe.o $(OBJ)/src/generate_main.o \
                    $$(filter-out $$(OBJ)/src/decode_loop_speculate.o,$$(ENGINE_OBJECTS))
 	$(CC) $(LDFLAGS) -fobjc-arc $^ $(APPLE_LIBS) $(JSON_LIBS) -o $@
+
+# Only the experimental fixed-token binary loads both Qwen4 draft heads.
+build/quench-router: $(OBJ)/tests/router_engine.o $(OBJ)/tests/router_decode.o $(OBJ)/tests/router_loop.o $(OBJ)/src/generate_main.o \
+                     $$(filter-out $$(OBJ)/src/engine.o $$(OBJ)/src/decode_loop.o $$(OBJ)/src/decode_loop_speculate.o,$$(ENGINE_OBJECTS))
+	$(CC) $(LDFLAGS) -fobjc-arc $^ $(APPLE_LIBS) $(JSON_LIBS) -o $@
+
+.PHONY: draft-router-test
+portable-test: draft-router-test
+draft-router-test: build/draft_router_test
+	./build/draft_router_test
+
+build/draft_router_test: $(OBJ)/tests/draft_router_test.o
+	$(CC) $(LDFLAGS) $^ -o $@

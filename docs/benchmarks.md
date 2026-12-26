@@ -59,12 +59,56 @@ Run the same Python command without `--dry-run` once inside the [exclusive bench
 
 The mixed estimate assumes free access to different draft states. A deployed selector would need to predict the choices and pay to keep those states current. Dense probes exercise different rollback patterns, and matching IDs do not imply identical hidden states. The schedule may encounter different block boundaries or copy eligibility in an unforced run. The optimizer sees only the candidates measured here, including the existing DFlash2 width rule. Its result is an estimate for these traces.
 
+## Running the Qwen4 draft router
+
+The experimental `build/quench-router` generator can switch between DFlash2
+and the Qwen4 MTP head during one greedy request. It takes the ordinary
+generator's DFlash2 arguments. Use the 35B-A3B oQ4 checkpoint with its
+MTP weights, the r12 draft, BF16 KV and the default eight-row DFlash2
+limit. The server and the regular generator retain their usual settings.
+
+```sh
+make build/quench-router build/quench-generate build/chat_cli build/stages.metallib
+python3.15 tools/router_bench.py "$MODEL" "$DRAFT" build/router.jsonl --dry-run
+```
+
+Repeat the Python command without `--dry-run` under the
+[exclusive benchmark wrapper](../AGENTS.md). Pick a fresh output file
+for each policy. Keep these files local. They contain checkpoint metadata
+and complete token sequences. Run `make draft-router-test` for the host
+policy checks.
+
+- The default `--policy adaptive` starts on DFlash2. If its last eight
+  consecutive passes emitted at most 18 IDs including corrections, use
+  two chained MTP predictions from the 32,768-ID shortlist. Return to
+  DFlash2 after a complete miss or four MTP passes. `--policy conservative`
+  lowers the entry threshold to 15 IDs. `--policy stress` alternates heads
+  for a diagnostic. Copy proposals take precedence in all three.
+- Both heads see the prompt. Each new GPU submission commits the prior
+  verified DFlash2 rows, updates MTP history using accepted target
+  residuals, and generates proposals from one head. The regular target
+  verifier handles acceptance and rollback. A bulk copy ends MTP routing
+  for the request because it may exceed the eight-row history buffer.
+  The generator prints `router` counters on stderr. The JSON verifier
+  label describes the outer DFlash2 settings and its counts include all
+  sources.
+- The [paired driver](../tools/router_bench.py) runs two pairs per prompt
+  in opposite order. Select a subset with `--cases module,prose`. The
+  first five prompts repeat the [offline study](#qwen4-block-selection-with-hindsight).
+  Intervals, compost and the proof about cubes are additional prompts.
+  Neither arm receives reference output. Compare every one of the 257
+  greedily generated IDs and divide 256 by decode wall time. For pooled
+  throughput divide total decoded IDs by total decode time. Check
+  `eligible` for the whole pair and `counters.m` for actual MTP use.
+  Report copy trials separately.
+
 ## Reading the trial data
 
 Start with [reproduction and exclusions](archive/engine-audit.md#reproducing-the-service-trials). The file dates mark the series. Use the recorded build, prompt and timing boundary to identify a comparison. Keep excluded attempts for correctness and exclude the whole affected pair or round from speed comparisons.
 
 | Data | Compare within | Common mistake |
 | --- | --- | --- |
+| [Qwen4 router](../benchmarks/qwen4-router-2026-12-26.csv) | Match policy, case and pair. Check every ID and compare only eligible pairs. | The [online router](experiments.md#online-qwen4-dflash2-and-mtp-routing) can keep DFlash2 throughout a request. Read the MTP counts. |
 | [Qwen4 blocks](../benchmarks/qwen4-blocks-2026-12-26.csv) | Compare paired stock and replay times on matching IDs. Check the [schedule and timing limits](experiments.md#qwen4-draft-selection-with-hindsight). | Forced probes measure candidate costs. Their decode times do not measure generation speed. |
 | [Qwen4 scoring](../benchmarks/qwen4-score-bands-2026-12-18.csv) | Compare the same input, cache and pair. Use `kept=1` for timing. The [protocol](memory-planning.md#bounded-index-scoring) gives build hashes and flags. | Scratch is part of the Metal allocation. Adding the two counts it twice. |
 | [Service](../benchmarks/service-2026-12-13.csv) | `final-local-long` compares [#135](https://github.com/DeeStiz/quench/commit/5eee8e78d0a68c1e07a4c825940954d5b1f0f537) and [#179](https://github.com/DeeStiz/quench/commit/6378426b520c122c7a40f901d7d61e66930db522) at 65,532 IDs. `final-comparison` compares [#179](https://github.com/DeeStiz/quench/commit/6378426b520c122c7a40f901d7d61e66930db522) and oMLX at 65,536. Filter `eligible=1` and separate cold and warm phases. | `ttft_ms` begins at request submission. `process_first_ms` starts at launch and may refer to the greeting. |

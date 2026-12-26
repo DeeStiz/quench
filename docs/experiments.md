@@ -2,6 +2,79 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Online Qwen4 DFlash2 and MTP routing
+
+**Keep stock DFlash2.** On December 26, 2026 the adaptive router matched
+all 4,112 output IDs in 16 pairs. It reached **300.8 tokens/s** over three
+coding prompts, where stock reached **308.7**. Across the seven non-copy
+prompts it fell from 250.7 to 242.3 tokens/s. That is a 3.3% slowdown.
+The [hindsight estimate](#qwen4-draft-selection-with-hindsight) assumed a
+known answer and free access to both draft states. The
+[online generator](benchmarks.md#running-the-qwen4-draft-router) makes its
+decisions from past verification results and pays to keep both states.
+
+[Trial records](../benchmarks/qwen4-router-2026-12-26.csv) cover 76 fresh
+processes. Each prompt has two pairs in opposite order per policy. The
+first ID comes from prefill. Rates pool the next 256 IDs per process over
+total decode wall time. The table uses the adaptive policy. The last column
+counts MTP passes per run. The two runs had the same counts.
+
+| Prompt | Stock tokens/s | Adaptive tokens/s | MTP passes |
+| --- | ---: | ---: | ---: |
+| Python TTL cache | 301.6 | 315.0 | 2 |
+| C merge sort | 301.2 | 284.2 | 0 |
+| Python intervals | 324.3 | 304.9 | 4 |
+| Bicycle explanation | 177.2 | 166.0 | 22 |
+| Compost letter | 160.3 | 164.6 | 24 |
+| Box-count proof | 286.1 | 259.2 | 0 |
+| Sum of cubes | 353.7 | 337.7 | 0 |
+| Repeated text, separate | 1,004.8 | 985.9 | 0 |
+
+- Across just the two coding prompts that used MTP, stock reached 312.5
+  tokens/s and the router 309.9. On the TTL cache, the router won the
+  first pair (313.1 against 284.8) and lost the second (316.9 against 320.4).
+  Two pairs do not establish a reliable win.
+- Across the four prompts that used both heads, stock took 718 verification
+  passes and the router took 728. MTP supplied 208 proposals in 104 passes
+  and the verifier accepted 90 (43.3%). The router needed more target
+  passes even before accounting for the cost of maintaining both heads.
+- On the original four non-copy prompts, stock reached 253.6 tokens/s and
+  the router 241.3. On the three additional prompts the rates were 246.9
+  and 243.6. Repetition exercises bulk copies and is excluded throughout.
+- The conservative policy matched 14 of 16 pairs. Both compost letters
+  diverged at the 72nd ID. The alternating stress policy matched four of
+  six pairs, diverging at the 47th ID on both TTL cache runs. Both policies
+  used normal greedy target verification. Switching block shapes can
+  change rounding and the resulting continuation. Exclude all four pairs
+  from speed comparisons. Adaptive equality applies only to these inputs,
+  weights, hardware and budgets.
+
+Across the 14 non-copy adaptive pairs, mean initial setup took 532.0 ms
+stock and 544.2 ms routed. Mean prefill to first ID took 75.3 and 76.1 ms,
+decode 1,021.2 and 1,056.5 ms, and the full processes 1,758.2 and
+1,806.5 ms. Mean child CPU time was 746.8 and 795.4 ms. Peak process
+memory was 1,277 and 1,281 MB. Peak Metal allocations were 22,036 and
+22,550 MB, including mappings. These memory counters overlap. All 76
+processes had nominal thermal endpoints, normal pressure and no swap-outs.
+
+### Routing trial inputs
+
+On the 40-core M5 Max with 48 GiB and macOS 27.3, use revision `9d8ba88`
+and the [same target, draft, Metal library and chat CLI](#reproducing-the-qwen4-block-trials).
+Run the driver with `--policy stress --cases module,prose,copy`, then
+`--policy adaptive` and `--policy conservative` on all eight prompts.
+Use BF16 KV and prefill, greedy 257-ID generation, no thinking or
+autotuning, chunks up to 2,048, DFlash2 r12 with eight rows, copy gram
+eight, limit seven and bulk copies. Stock runs across policies matched
+on every ID. CSV `first_diff` is zero-based. `switches` includes entering
+and leaving copy blocks. Times are seconds and memory is in bytes.
+Input and output hashes use SHA-256 over `json.dumps(ids).encode()`.
+
+| Executable | SHA-256 |
+| --- | --- |
+| Stock | `11b9a948c4da9c8b3a2f42112626fcc0ea64a35eec22c7ddb2a39b6c02212af8` |
+| Router | `258eecf712d435beb6f6dafb387b34b4e3751163c004861af6fa78bc0dc0e1fa` |
+
 ## December 26, 2026: PRQ weights
 
 **Practical on Metal, but not a way to decode faster.** NVIDIA has [proposed six PRQ types for llama.cpp](https://github.com/ggml-org/llama.cpp/pull/34992) ([paper](https://arxiv.org/abs/2612.11878)), for a Nemotron model that isn't out yet. A block of 128 weights holds 8-bit scales and the seeds of a random number generator. One step of it turns a seed into 4 to 16 weights of 4 bits, which are then scaled. The proposal has code for the CPU, and Metal falls back to that. The question was whether the GPU can make the weights while it multiplies.

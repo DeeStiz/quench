@@ -1209,7 +1209,10 @@ int qd_decoder_prewarm(qd_decoder *d, uint32_t depth, uint32_t vocab_limit,
                                  &segments) &&
           warm(d, starts, segments, count))
         return -1;
+#ifndef QD_DRAFT_ROUTER
     return 0;
+#endif
+    // The dual-head generator also warms the MTP folds and proposals.
   }
   // Copied drafts verify up to limit + 1 rows and fold the pending row too.
   uint32_t copies = d->copy.gram && batch ? d->copy.limit : 0;
