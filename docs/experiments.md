@@ -2,11 +2,61 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## December 25, 2026: the published IQ3_S files of Qwen3.8 27B and Muse Glimmer
+
+**Both work, and save memory at the cost of speed.** The 3-bit files of [Qwen3.8 27B](https://huggingface.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF) and [Muse Glimmer 1.5](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) have the published checksums. They take 3.1 and 2.0 GiB less than the installed 4-bit models and reply more slowly, most of all with a draft.
+
+**Speed and memory** on 48 GiB M5 Max, 128 greedy IDs for a short coding question, a short request for prose and a summary of a long document. [Every run](../benchmarks/gguf-iq3-2026-12-25.csv), with its output IDs:
+
+| | Tokens/s, no draft | Tokens/s, DFlash2 (code, prose, summary) | Long prompt | Metal memory, no draft | With draft |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen3.8 27B, IQ3_S | 26.3–30.4 | 58–59, 44, 37 | 5.0 s | 11.1–11.8 GiB | 12.8–13.6 GiB |
+| Qwen3.8 27B, 4-bit MLX | 32.5–33.6 | 75, 57, 54 | 4.4–4.5 s | 14.3–15.0 GiB | 15.9–16.7 GiB |
+| Muse Glimmer, IQ3_S | 24.5–24.6 | 45, 38, 46 | 5.0 s | 11.4–11.8 GiB | 13.0–13.6 GiB |
+| Muse Glimmer, INT4 | 31.9–34.6 | 67, 73, 68 | 4.1–4.2 s | 13.4–13.7 GiB | 15.1–15.6 GiB |
+
+- **Drafts work with a GGUF main model.** For every prompt, the IQ3_S files gave the same 128 IDs with and without the draft. The INT4 Glimmer parted from its own plain reply once, at ID 51 on the coding question. Its wider verify kernels can differ at near ties, and the score there was not recorded.
+- **Drafts were trained for other weights.** How much of the gap with drafts comes from fewer accepted IDs and how much from slower checking was not separated.
+- **At 65,536 positions**, `quench check` plans 15.8 GiB for Qwen3.8 against 18.9, and 12.6 for Glimmer against 14.6.
+- **The tokenizer and chat format** made from the GGUF settings gave the same IDs as the installed models on 2,677 texts and seven chats each.
+
+**Against llama.cpp**, on the coding question without drafts, one run each:
+
+| | Quench, tokens/s | llama.cpp, tokens/s | Replies |
+| --- | ---: | ---: | --- |
+| Qwen3.8 27B | 26.3–30.4 | 30.9 | The same text for all 128 IDs |
+| Muse Glimmer | 24.5 | 32.5 | Part after 30 characters |
+
+Quench answers the short prompts sooner (0.10 and 0.21 s against 0.33 and 0.35 s). The scores where Glimmer's replies part were not recorded, so it is not known whether that is a near tie. Both go on sensibly.
+
+**Tasks.** Parts of the [suite](evaluation.md) at temperature 0, chosen to fit the time, with DFlash2 drafts for both files of a model. The installed models ran on the live server.
+
+| | Tasks | 4-bit passed | IQ3_S passed | Output IDs | Seconds |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen3.8 27B, thinking off | 59 | 29 | 31 | 1,634 and 2,575 | 97 and 102 |
+| Qwen3.8 27B, low effort | 7 | 7 | 7 | not compared | 63 and 84 |
+| Muse Glimmer, low effort | 51 | 51 | 51 | 9,027 and 9,068 | 109 and 148 |
+
+Without thinking, Qwen3.8 lost one task and won three (McNemar p = 0.63). The Glimmer tasks are ones the INT4 model passes, so they could only show a loss. The low-effort run of Qwen3.8 stopped after 7 of 16 tasks when its time was up. Fewer than about six changed tasks would not be seen, so these sets rule out a large loss and not a small one.
+
+**How it was run.**
+
+- **Builds.** Quench at `5631999`, llama.cpp build 13368 (`7b923e60a`), macOS 27.3, in one exclusive GPU window of 9 min 41 s.
+- **IQ3_S weights.** Qwen3.8 at revision `b00a77081c17303af762b6166ebfe0f07d0bfc90`, SHA-256 `64b53b64c7aa39f20a7e54bd80582fe595b1d745624ee8a72e92508c0326d810`. Glimmer at `910b6e20c9764098ef08b708df2e2be98a3c8394`, `646f88d3fc5837a5d1c2a5e698c26669c800ca3a693ad069301708849ea984a5`.
+- **4-bit weights.** `Qwen3.8-27B-4bit`, `model.safetensors.index.json` SHA-256 `13b840162b4cb35c66fef7df072f7dbb4717908204364f5e5d9f9655a2758fa8`, and `Muse-Glimmer-1.5-30B-INT4`, `c1dc3841b27efd919ea124e048b4222a1091caa250a2caf1ade50bc515a804c0`. Drafts: `Qwen3.8-27B-DFlash2` and `Muse-Glimmer-1.5-30B-INT4-assistant`.
+- **Prompts**, in each model's chat format, for Qwen3.8 with thinking off: `Write a Python function that merges overlapping intervals, with a docstring and three tests.`; `Explain in three paragraphs why the sky is blue and why sunsets are red.`; and the first 9,000 characters of `docs/runtime.md` at `0694c8d`, a blank line and `Summarise the document above in five bullet points.` They have 29, 29 and 3,062 IDs for Qwen3.8 and 158, 157 and 2,998 for Glimmer.
+- **Settings.** `quench-generate --ids-stdin --tokens 128 --no-autotune`, and `--dflash` with the draft: a chunk of 2,048, BF16 prompts and cache. `llama-completion --temp 0 -no-cnv -c 4096 -b 2048 -ub 2048`. Each run is a new process.
+- **Order.** IQ3_S, 4-bit, IQ3_S with draft, 4-bit with draft, for each prompt. Only Qwen3.8's coding question ran a second time, in the opposite order, and its slowest plain run (26.3) is from there.
+- **Timing.** Decode is 127 IDs over the time after the first one, and for llama.cpp its own `eval time`. Loading is not in either.
+- **State.** The thermal level was 0 at the start and 1 from the third prompt on. Swap in use fell from 7.0 to 6.8 GiB.
+
+Not tested: the IQ2_XS files, the files with the model's own draft layer (`-mtp`), Glimmer and Qwen3.8 from GGUF on an M1 to M4, and why Glimmer is slower than llama.cpp.
+
 ## December 25, 2026: Qwen3.8 27B from GGUF
 
 **Built, for memory.** The engine for Qwen3.5 and Qwen3.8 reads GGUF files with a type of its own for each matrix, such as the GSQ-RCO files of [Qwen3.8 27B](https://huggingface.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF). All large matrices stay packed as they are in the file, the embedding and the output head too. Only two small matrices of each linear-attention layer (48 rows) become 8-bit codes, if they are packed at all. One-row decode steps and verify blocks have kernels for all 16 types, with the norms and gates inside the products as for MLX files.
 
-**No published file has been run.** From their headers, the weights take 11.0 GiB (IQ3_S) and 7.8 GiB (IQ2_XS) without the model's own draft layer, which Quench doesn't load. The 4-bit MLX file takes 14.1.
+**The published IQ3_S file [has run since](#december-25-2026-the-published-iq3_s-files-of-qwen38-27b-and-muse-glimmer).** This section is from before that. From their headers, the weights take 11.0 GiB (IQ3_S) and 7.8 GiB (IQ2_XS) without the model's own draft layer, which Quench doesn't load. The 4-bit MLX file takes 14.1.
 
 **Tested on four layers.** The first four layers of `mlx-community/Qwen3.8-27B-4bit`, three with linear attention and one with full attention, in three files: MLX as published, all large matrices in Q8_0, and a mix of 15 types, among them all eight IQ types. The reference is an FP32 pass of mlx-lm's code on the CPU over the weights of the same file. The texts have 35, 814 and 2,341 IDs, of which the last 9, 65 and 65 positions are scored. On 48 GiB M5 Max with macOS 27.3:
 
@@ -20,19 +70,19 @@ Use this page before repeating a trial. Each link gives the setup and the compar
 - **The order of the value heads** is what a converter changes in this model: it puts heads that share a key head 16 apart instead of side by side. Rows of packed types can't all be moved, so the recurrence reads the other order. The test would show a mistake there: with the heads in the wrong order the FP32 pass moves by a KL of 0.04 to 0.07.
 - **Four layers are not a language model.** They answer every prompt with spaces, so equal top IDs say little, and neither do the 96 equal IDs with and without copied drafts. That a verify block gives each row the bits of a one-row step is held by `make qwen35-step-test`, for every type.
 - **Chunks of 256 and 2,048** gave the same KL to six digits. With the kernels for M1 to M4, run on the M5, it was 0.000017 to 0.000027.
-- **Speed of the four layers**, 256 IDs, one run each: 306 IDs/s in 4-bit MLX, 293 with the 15 types and 151 in Q8_0. On the row kernels 285, 279 and 139. How fast a whole file replies is not known.
+- **Speed of the four layers**, 256 IDs, one run each: 306 IDs/s in 4-bit MLX, 293 with the 15 types and 151 in Q8_0. On the row kernels 285, 279 and 139.
 
 **The tokenizer and chat format match.** The settings in the published IQ3_S file gave the same 1.3 million IDs as `tokenizer.json` on 2,677 texts, and the same prompts and thinking levels. Only the chat template tells Qwen3.8 from Qwen3.5, so Quench now looks for it in the GGUF file too.
 
 **Nothing changes for other files.** Ornith-1.5 9B and Qwen3.8 27B in 4-bit gave the same 96 IDs as `main` after 2,477 prompt IDs, at 104 and 33.4 IDs/s against 102–104 and 32.6–33.4 (two runs each), and Qwen3.8 27B with its DFlash2 draft did in one run.
 
-Not tested: a real file with its memory and speed, the DFlash2 draft with a GGUF main model, a real M1 to M4, and files from converters that join `attn_qkv` with `attn_gate` or `ssm_beta` with `ssm_alpha`. Quench refuses those and names the tensor.
+Not tested: a real M1 to M4, and files from converters that join `attn_qkv` with `attn_gate` or `ssm_beta` with `ssm_alpha`. Quench refuses those and names the tensor.
 
 ## December 25, 2026: IQ types, and Muse Glimmer from GGUF
 
 **Built, for memory and not for speed.** Quench reads all eight IQ types of ggml, from IQ1_S to IQ4_XS, and has kernels for whole matrices in every packed type, not only for experts. Muse Glimmer 1.5 is the first dense model on them. That covers the types in the GSQ-RCO files of [Muse Glimmer](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF), which mix 11 and 13 of the 16.
 
-**No published Glimmer file has been run.** They are 10.2 GiB (IQ2_XS) and 12.5 GiB (IQ3_S), of which 2.5 GiB is a BF16 embedding that Quench holds at 8 bits. From their headers that leaves about 9.1 and 11.3 GiB of weights, against 13.4 for the INT4 file. The tests below use the first and fourth layer of the INT4 model as a model of two layers, one with a sliding window and one without.
+**The published IQ3_S file [has run since](#december-25-2026-the-published-iq3_s-files-of-qwen38-27b-and-muse-glimmer).** This section is from before that. The two files are 10.2 GiB (IQ2_XS) and 12.5 GiB (IQ3_S), of which 2.5 GiB is a BF16 embedding that Quench holds at 8 bits. From their headers that leaves about 9.1 and 11.3 GiB of weights, against 13.4 for the INT4 file. The tests below use the first and fourth layer of the INT4 model as a model of two layers, one with a sliding window and one without.
 
 **Speed.** Products of one matrix on 48 GiB M5 Max with macOS 27.3, against the 4-bit MLX kernels. Medians of eight samples (four at 512 rows) in alternating order, after one that is left out, with random weights and no thermal warning. [All samples](../benchmarks/ggml-dense-2026-12-25.csv):
 
@@ -51,7 +101,7 @@ Not tested: a real file with its memory and speed, the DFlash2 draft with a GGUF
 | IQ2_XXS | 2.06 | 0.90× | 0.77× | 0.96× | 0.95× | 0.81× | 0.95× |
 
 - **The IQ types are never faster than 4-bit MLX weights**, though they read up to 54% fewer bytes. Looking up each group of weights in a grid takes the time that saves. Q2_K and, for one row, Q3_K are faster, but these files use them for less than a fifth of their matrices.
-- **What that means for a whole model** is not known. With 2 to 5 rows, as in a drafted step, a product in an IQ type takes 3 to 40% longer.
+- **For a whole model**, [the IQ3_S file](#december-25-2026-the-published-iq3_s-files-of-qwen38-27b-and-muse-glimmer) decodes at 71 to 77% of the INT4 file's speed. With 2 to 5 rows, as in a drafted step, a product in an IQ type takes 3 to 40% longer.
 
 **Checked on the GPU.** `make ggml-experts-gpu-test` compares the five expert kernels of all 16 types with exact products, on both shader libraries: at most 0.50% of the largest value. `make affine-kernels-gpu-test` does it for whole matrices of 1 to 130 rows and for SwiGLU.
 

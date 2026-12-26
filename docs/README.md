@@ -61,7 +61,7 @@ Start with [current status](current-status.md) and [supported models](runtime.md
 | --- | --- |
 | [experiments.md](experiments.md) | Outcome table of accepted and rejected experiments by subsystem |
 | [speedup-candidates.md](speedup-candidates.md) | Untested and follow-up optimization leads grounded in prior records |
-| [roadmap-models.md](roadmap-models.md) | Verified configs and bring-up specs for GGUF, mixed-bit `oQ4e`, dense GQA, `gpt_oss`, Laya and DeepSeek-V4.1 |
+| [roadmap-models.md](roadmap-models.md) | What GGUF, mixed-bit `oQ4e` and dense GQA still need, and bring-up specs for `gpt_oss`, Laya and DeepSeek-V4.1 |
 | [benchmarks.md](benchmarks.md) | Acceptance rules, Core AI embedding measurements and CSV guide |
 | [copy-drafts.md](copy-drafts.md) | Context-copy drafting for Qwen4 and the hybrid recurrent adapters |
 | [muse-glimmer-performance.md](muse-glimmer-performance.md) | Muse Glimmer OpenCode replay timings and kernel changes |

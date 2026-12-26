@@ -79,8 +79,8 @@ All can be set explicitly on any chip (`--capacity`, `--chunk`, the other [tunin
 
 ## What is unverified on other chips
 
-- **Coverage.** The M1 Max reports do not establish correctness on all of family 7. They cover one chip, macOS 27 and two models, and only Qwen4's output was compared token by token. On 0.3.4 each Mac ran three rounds of every chunk and one of chunk 9, and both ran every chunk again on 0.3.5. Families 8, 9 and 11 still need native runs. Apple's offline compiler does turn the 685 kernels without tensor operations into machine code for M1, M2, M3 and M4 (`make older-gpu-test`). It cannot translate the other 125 for any GPU, the M5 included.
-- **Tensor operations.** 98 of the 641 kernels, in 20 of the 35 stage shaders (`STAGE_AIR`), reach Metal Performance Primitives `matmul2d`. Apple's tables list tensors and machine-learning encoding from family 7, and the operation is resolved by the OS for the GPU at pipeline build time. Chips before the M5 run it without matrix units, more slowly ([which kernels, and the cost](#kernels-with-tensor-operations)).
+- **Coverage.** The M1 Max reports do not establish correctness on all of family 7. They cover one chip, macOS 27 and two models, and only Qwen4's output was compared token by token. On 0.3.4 each Mac ran three rounds of every chunk and one of chunk 9, and both ran every chunk again on 0.3.5. Families 8, 9 and 11 still need native runs. Apple's offline compiler does turn the 1,007 kernels without tensor operations into machine code for M1, M2, M3 and M4 (`make older-gpu-test`). It cannot translate the other 189 for any GPU, the M5 included.
+- **Tensor operations.** 189 of the 1,196 kernels, in 23 of the 42 stage shaders (`STAGE_AIR`), reach Metal Performance Primitives `matmul2d`. Apple's tables list tensors and machine-learning encoding from family 7, and the operation is resolved by the OS for the GPU at pipeline build time. Chips before the M5 run it without matrix units, more slowly ([which kernels, and the cost](#kernels-with-tensor-operations)).
 - **Thread groups.** Some Qwen4, NemoChonk, Nemotron-H and Gemma 4 kernels are dispatched with 512 or 1,024 threads in a group, and an M1 or M2 allows fewer when a kernel needs many registers. On December 22, 2026 the offline compiler's register counts put all 29 of them within the limit there. If one did not fit, the engine would stop with the kernel's name and both numbers.
 - **Token parity.** The layout of a cooperative tensor and the accumulation order inside `matmul2d` are the implementation's. Outputs on another family can differ in the last bits, and a greedy token can flip. Parity claims in the other documents are for the M5 Max.
 - **Speed and thermals.** Chunk sizes, row limits, fusion choices and thread-group shapes were chosen on the M5 Max.
@@ -89,7 +89,7 @@ All can be set explicitly on any chip (`--capacity`, `--chunk`, the other [tunin
 
 ### Kernels with tensor operations
 
-An M5 or M6 GPU runs `matmul2d` on matrix units. An M1 to M4 has none, so its shader cores do the work. `python tools/older_gpu_kernels.py --list` names the 125 kernels that use it. The engine does not run all of them. Where its [checks](#check-metal-kernels) reject `matmul2d`, as on both M1 Max reports, the handwritten layouts come from the scalar or matrix library instead, which do not use it. The last column lists what else a model has:
+An M5 or M6 GPU runs `matmul2d` on matrix units. An M1 to M4 has none, so its shader cores do the work. `python tools/older_gpu_kernels.py --list` names the 189 kernels that use it. The engine does not run all of them. Where its [checks](#check-metal-kernels) reject `matmul2d`, as on both M1 Max reports, the handwritten layouts come from the scalar or matrix library instead, which do not use it. The last column lists what else a model has:
 
 | Model | Shaders | When they run | Kernels without them |
 | --- | --- | --- | --- |

@@ -11,7 +11,7 @@
 [qwen4]
 guide = "docs/qwen4.md"
 build = "mk/qwen4.mk"
-readme = "oQ4, [Swift oQ4e](docs/swift-qwen4.md), [oQ3h/oQ4h trellis](docs/trellis.md) and [4-bit text exports](docs/qwen4.md#mlx-lm-text-exports); {input}; {drafting}; {kv}"
+readme = "oQ4, [Swift oQ4e](docs/swift-qwen4.md), [oQ3h/oQ4h trellis](docs/trellis.md), [4-bit text exports](docs/qwen4.md#mlx-lm-text-exports) and [GGUF](docs/experiments.md#december-25-2026-the-published-qwen4-q3_k-file); {input}; {drafting}; {kv}"
 
 [inkling2_loop]
 guide = "docs/runtime.md#running-a-model"
@@ -26,7 +26,7 @@ readme = "Lightning and Cascade-3 30B-A3B; {input}; {drafting}; {kv}"
 [qwen3_5]
 guide = "docs/server-api.md#qwen35-text-chat"
 build = "mk/qwen35*.mk"
-readme = "Plain 0.8B and 4B, Qwen3.8 27B, [4 to 8-bit and GGUF](docs/server-api.md#qwen35-weight-formats) (GGUF tested on four layers), [Sandflow Dust 9B](docs/server-api.md#sandflow-dust-9b) and [Sabi-Noema 1.5 LoopRes](docs/sabi.md); {input}; {drafting}; {kv}"
+readme = "Plain 0.8B and 4B, Qwen3.8 27B, [4 to 8-bit and GGUF](docs/server-api.md#qwen35-weight-formats), [Sandflow Dust 9B](docs/server-api.md#sandflow-dust-9b) and [Sabi-Noema 1.5 LoopRes](docs/sabi.md); {input}; {drafting}; {kv}"
 
 [gemma4]
 guide = "docs/google-models.md"
@@ -41,7 +41,7 @@ readme = "Converted KS-33mg or oQ4e MLX checkpoints; {input}; {drafting}; {kv}"
 [muse_glimmer]
 guide = "docs/muse-glimmer.md"
 build = "mk/muse_glimmer.mk"
-readme = "Native `fractional_q4` INT4 or [MLX 4 to 8-bit](docs/muse-glimmer.md#mlx-affine-checkpoints), [GGUF](docs/muse-glimmer.md#gguf-files) (two layers tested), `o200k_base` tokenizer, ATEM tools, optional [DFlash-2](docs/muse-glimmer.md#native-dflash-2) and restart checkpoints"
+readme = "Native `fractional_q4` INT4 or [MLX 4 to 8-bit](docs/muse-glimmer.md#mlx-affine-checkpoints), [GGUF](docs/muse-glimmer.md#gguf-files), `o200k_base` tokenizer, ATEM tools, optional [DFlash-2](docs/muse-glimmer.md#native-dflash-2) and restart checkpoints"
 
 [lfm3]
 guide = "docs/lfm3.md"
@@ -51,7 +51,7 @@ readme = "LFM3-VL 2B in BF16 or MLX 4-bit; {input}; {drafting}; {kv}"
 [qwen3]
 guide = "docs/runtime.md#shared-decoder"
 build = "mk/decoder.mk"
-readme = "Dense Qwen3 (tested on 0.6B) in BF16 or MLX 4, 5, 6 or 8-bit; {input}; {drafting}; {kv}"
+readme = "Dense Qwen3 (tested on 0.6B) in BF16, MLX 4, 5, 6 or 8-bit or [GGUF](docs/experiments.md#december-25-2026-packed-gguf-weights-as-8-bit-codes); {input}; {drafting}; {kv}"
 
 [llama]
 guide = "docs/runtime.md#shared-decoder"
