@@ -96,11 +96,21 @@ def launch(arm, cmd, prompt, deadline, extra_env):
                 pressure=[pressure, level], swapouts=after - swaps, clean=clean), proc.stderr
 
 
-def generate(args, arm, prompt, deadline, exe, env):
+def generate(args, arm, prompt, deadline, exe, env, *, verifier=None):
     cmd = [exe, args.model, "--ids-stdin", "--tokens", str(TOKENS),
            "--no-autotune", "--chunk", "2048", "--kv-cache", "bf16", "--dflash", args.draft,
-           "--copy-drafts", "8", "--copy-limit", "7", "--bulk-copy"]
+           "--copy-drafts", "8", "--copy-limit", "7"]
+    if verifier is None:
+        cmd.append("--bulk-copy")
+    else:
+        # A bulk copy uses prefill kernels instead of the selected verifier.
+        env = {**env, "QUENCH_QWEN4_VERIFY": verifier}
+        cmd.append("--explain")
     record, stderr = launch(arm, cmd, prompt, deadline, env)
+    if verifier is not None:
+        if f"Qwen4, verifier {verifier} (explicit override)" not in stderr:
+            raise ValueError(f"generator did not confirm {verifier} verification")
+        record["verifier"] = verifier
     data, wall = record["result"], record["process_s"]
     ids, mtp = data["generated_ids"], data["mtp"]
     if (len(ids) != TOKENS or not all(type(i) is int and 0 <= i < 248320 for i in ids)

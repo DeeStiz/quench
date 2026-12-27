@@ -322,6 +322,35 @@ setup time. Report `copy` separately. The CSV's `first_diff` and
 control. A blank means no difference or an inapplicable comparison.
 Hashes use SHA-256 of Python's default `json.dumps` of each ID list.
 
+#### Comparing verification arithmetic
+
+Add `--compare-verifiers` to the command above for the
+[fixed arithmetic trial](experiments.md#matching-qwen4-drafts-to-plain-decoding).
+It disables bulk copying, which would verify long copies with prefill
+kernels. It still looks for eight-token matches and verifies at most
+seven copied tokens per block.
+The driver sets `QUENCH_QWEN4_VERIFY=rows` for every draft and repeats the
+first draft with `matrix`. It checks `--explain` on each launch. The
+`matrix` name is reserved for that control. Eligibility still compares
+against the first draft, now using rows. Read `plain_diff` separately.
+
+For a second check, build `make build/qwen4_trace.dylib` before the
+window. From the completed JSONL, make a cases file for
+[`tests/qwen4_wide_verify_test.py`](../tests/qwen4_wide_verify_test.py).
+For each case use the header's prompt IDs as `prompt` and the corresponding
+plain control's 257 generated IDs as `reply`. Use the same exclusive
+window for the replay.
+
+```sh
+python3.15 -I tests/qwen4_wide_verify_test.py "$MODEL" build/cases.json build/wide --step replay
+```
+
+After restoring the service, use `--step judge` on those files to
+compare the next 256 positions per case, with eight input IDs per
+block. Check each row's highest-scoring ID against reply positions 1–256.
+This fixes both the prefixes and the width. The draft runs above choose
+widths and discard rejected suffixes. Keep the two comparisons separate.
+
 ## Comparing Qwen4 prompt tails
 
 The [short expert comparison](experiments.md#qwen4-experts-on-short-prompt-steps)
