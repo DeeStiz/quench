@@ -123,9 +123,16 @@ static void prepare(qjs_builder *b) {
   uint32_t at = QG_END;
   for (int i = 0; i < INDENT; ++i)
     at = qg_or(g, QG_END, qg_bytes(g, indent, 2, at));
-  at = range(g, '\n', '\n', at);
-  at = qg_or(g, at, range(g, '\r', '\r', at));
-  b->space = qjs_rule_of(g, qg_or(g, QG_END, qg_or(g, range(g, ' ', ' ', QG_END), at)));
+  // A space, LF and CRLF have different first bytes. Share one waiting
+  // parse for them or whitespace alone can exhaust QG_MAX_PARSES.
+  static const uint8_t classes[256] = {[' '] = 1, ['\n'] = 2, ['\r'] = 3};
+  uint32_t to[QG_CLASSES];
+  for (int i = 0; i < QG_CLASSES; ++i)
+    to[i] = QG_NONE;
+  to[1] = QG_END;
+  to[2] = at;
+  to[3] = range(g, '\n', '\n', at);
+  b->space = qjs_rule_of(g, qg_or(g, QG_END, qg_switch(g, classes, to)));
 
   b->string = qjs_rule_of(g, qjs_open(b, qjs_string_rest(b, 0, UINT32_MAX, QG_END)));
   b->any = qg_rule(g);
@@ -170,7 +177,7 @@ void qjs_free(qjs_builder *b) {
   json_decref(b->no_members);
   json_decref(b->anything);
   free(b->path);
-  free(b->seen);
+  qjs_clear_index(b);
   free(b);
 }
 
@@ -380,7 +387,8 @@ static int has_type(const json_t *v, const char *type) {
   return !strcmp(type, "array") && json_is_array(v);
 }
 
-static int type_allows(const json_t *type, const json_t *v) {
+int qjs_type_allows(const json_t *schema, const json_t *v) {
+  const json_t *type = json_object_get(schema, "type");
   if (!type)
     return 1;
   if (json_is_string(type))
@@ -393,42 +401,10 @@ static int type_allows(const json_t *type, const json_t *v) {
   return 0;
 }
 
-// Without rounding: neighbouring integers above 2^53 are the same double.
-static int same_number(const json_t *x, const json_t *y) {
-  if (json_is_real(x) == json_is_real(y))
-    return json_is_real(x) ? json_real_value(x) == json_real_value(y)
-                           : json_integer_value(x) == json_integer_value(y);
-  double real = json_real_value(json_is_real(x) ? x : y);
-  return real >= -0x1p63 && real < 0x1p63 && real == floor(real) &&
-         (json_int_t)real == json_integer_value(json_is_real(x) ? y : x);
-}
-
-// Equal as JSON Schema counts it: 1 and 1.0 are the same number.
-static int same_value(const json_t *x, const json_t *y) {
-  const char *key;
-  json_t *v;
-  size_t i;
-  if (json_is_number(x) && json_is_number(y))
-    return same_number(x, y);
-  if (json_is_array(x) && json_is_array(y) && json_array_size(x) == json_array_size(y)) {
-    json_array_foreach((json_t *)x, i, v)
-      if (!same_value(v, json_array_get(y, i)))
-        return 0;
-    return 1;
-  }
-  if (json_is_object(x) && json_is_object(y) && json_object_size(x) == json_object_size(y)) {
-    json_object_foreach((json_t *)x, key, v)
-      if (!same_value(v, json_object_get(y, key)))
-        return 0;
-    return 1;
-  }
-  return json_equal(x, y);
-}
-
 // Whether the reader of a plain value makes v of this text.
 static int reads_back(const qjs_builder *b, const char *text, size_t len, const json_t *v) {
   json_t *got = b->read ? b->read(text, len, b->member) : NULL;
-  int same = !b->read || same_value(got, v);
+  int same = !b->read || qjs_same_value(got, v);
   json_decref(got);
   return same;
 }
@@ -477,76 +453,98 @@ static int is_one_of(const json_t *values, const json_t *v) {
   size_t i;
   json_t *one;
   json_array_foreach((json_t *)values, i, one)
-    if (same_value(one, v))
+    if (qjs_same_value(one, v))
       return 1;
   return 0;
 }
 
-// The given values, those that the schema's type and enum allow.
-static uint32_t choices(qjs_builder *b, const json_t *schema, const json_t *values,
-                        const char *key) {
+// A union of finite sets can use the same two word trees as an enum.
+// Keep the branch boundaries while checking the values. A branch that
+// cannot write anything must still be diagnosed at its own schema path.
+typedef struct {
+  qg_word *words;
+  size_t front, back; // strings grow forward, other spellings backward
+  uint32_t close;
+} choice_set;
+
+static void add_choices(qjs_builder *b, const json_t *schema, choice_set *set) {
   static const char *const with[] = {"type", "enum", "const", NULL};
-  static const char *const types[] = {"null", "boolean", "integer", "number", "object", "array"};
+  const json_t *one = json_object_get(schema, "const"), *listed = json_object_get(schema, "enum");
+  const char *key = one ? "const" : "enum";
   if (!only(b, schema, key, with))
-    return QG_NONE;
-  size_t count = json_array_size(values), strings = 0, others = 0, i;
-  size_t slots = 2 * count + 1; // strings from the front, others from the back
-  qg_word *words = calloc(slots, sizeof *words);
-  json_t *v;
-  if (!words)
-    return QG_NONE;
-  uint32_t close = qjs_close(b, QG_END);
+    return;
+  size_t before = set->back - set->front;
   int plain = qjs_is_plain(b), lost = 0;
-  json_array_foreach((json_t *)values, i, v) {
-    const json_t *listed = json_object_get(schema, "enum");
-    if (!type_allows(json_object_get(schema, "type"), v) || (listed && listed != values && !is_one_of(listed, v)))
+  for (size_t i = 0, n = qjs_value_count(schema); i < n; ++i) {
+    const json_t *v = one ? one : json_array_get(listed, i);
+    if (!qjs_type_allows(schema, v) || (one && listed && !is_one_of(listed, v)))
       continue;
     if (b->outermost && json_object_get(v, "name") &&
         (json_object_get(v, "parameters") || json_object_get(v, "arguments")))
       continue;
-    if (json_is_string(v) &&
-        (!plain || reads_back(b, json_string_value(v), json_string_length(v), v))) {
-      words[strings].next = close;
-      words[strings].text = inside(b, v, &words[strings].len);
-      lost += !words[strings].text;
-      strings += words[strings].text != NULL;
-    } else if (json_is_string(v)) {
-      ++lost;
+    if (json_is_string(v)) {
+      if (!plain || reads_back(b, json_string_value(v), json_string_length(v), v)) {
+        qg_word *w = &set->words[set->front];
+        w->next = set->close;
+        w->text = inside(b, v, &w->len);
+        lost += !w->text;
+        set->front += w->text != NULL;
+      } else {
+        ++lost;
+      }
+      if (!(plain && b->quotes))
+        continue;
     }
-    if (json_is_string(v) && !(plain && b->quotes))
+    if (b->mark != QG_NONE && (json_is_array(v) || json_is_object(v))) {
+      if (!lacking(b, "a list or an object in \"%s\" is not supported for this model", key))
+        return;
       continue;
-    size_t type = 0;
-    while (type < sizeof types / sizeof *types && !has_type(v, types[type]))
-      ++type;
-    if (b->mark != QG_NONE && type >= 4 &&
-        !lacking(b, "a list or an object in \"%s\" is not supported for this model", key))
-      break;
-    if (b->mark != QG_NONE && type >= 4)
-      continue;
-    qg_word *w = &words[slots - 1 - others];
-    w->next = plain ? close : QG_END;
+    }
+    qg_word *w = &set->words[set->back - 1];
+    w->next = plain ? set->close : QG_END;
     w->text = guarded(b, literal(v, &w->len), &w->len);
     if (w->text && plain && !reads_back(b, w->text, w->len, v)) {
       free((char *)w->text);
       w->text = NULL;
       ++lost;
     }
-    others += w->text != NULL;
+    set->back -= w->text != NULL;
   }
-  uint32_t at = QG_NONE;
-  if (strings)
-    at = qjs_open(b, qg_words(b->g, words, strings));
-  if (others)
-    at = qg_or(b->g, at, qg_words(b->g, words + slots - others, others));
-  if (!strings && !others)
+  if (before == set->back - set->front)
     lacking(b, lost ? "\"%s\" has no value that this model's tool calls can write"
                     : "\"%s\" leaves no value to choose", key);
-  for (i = 0; i < slots; ++i)
-    free((char *)words[i].text);
-  free(words);
+}
+
+// Compile one const/enum or a list of such schemas. Plain tool readers
+// can take two spellings of the same string.
+static uint32_t choices(qjs_builder *b, const json_t *schema, size_t count) {
+  size_t slots = 2 * count + 1;
+  choice_set set = {.words = calloc(slots, sizeof *set.words), .back = slots};
+  if (!set.words)
+    return QG_NONE;
+  set.close = qjs_close(b, QG_END);
+  if (json_is_array(schema)) {
+    for (size_t i = json_array_size(schema); i-- && !b->failed;) {
+      char index[24];
+      int len = snprintf(index, sizeof index, "%zu", i);
+      size_t before = enter(b, index, (size_t)len);
+      add_choices(b, json_array_get(schema, i), &set);
+      leave(b, before);
+    }
+  } else {
+    add_choices(b, schema, &set);
+  }
+  uint32_t at = QG_NONE;
+  if (!b->failed && set.front)
+    at = qjs_open(b, qg_words(b->g, set.words, set.front));
+  if (!b->failed && set.back < slots)
+    at = qg_or(b->g, at, qg_words(b->g, set.words + set.back, slots - set.back));
+  for (size_t i = 0; i < slots; ++i)
+    free((char *)set.words[i].text);
+  free(set.words);
   if (b->failed)
     return QG_NONE;
-  return strings || others ? at : anything(b);
+  return set.front || set.back < slots ? at : anything(b);
 }
 
 typedef struct {
@@ -570,15 +568,6 @@ static void free_members(members *all) {
   for (size_t i = 0; all->m && i < all->count; ++i)
     free(all->m[i].key);
   free(all->m);
-}
-
-static int names_it(const json_t *list, const char *name) {
-  size_t i;
-  json_t *v;
-  json_array_foreach((json_t *)list, i, v)
-    if (json_is_string(v) && !strcmp(json_string_value(v), name))
-      return (int)i + 1;
-  return 0;
 }
 
 static int by_rank(const void *a, const void *b) {
@@ -706,10 +695,10 @@ static int read_members(qjs_builder *b, const json_t *schema, const qjs_tags *ta
       }
       continue; // a name that cannot be written needs no bar
     }
-    uint32_t rank = (uint32_t)names_it(order, key);
+    uint32_t rank = (uint32_t)qjs_names_it(order, key);
     if (!add_member(b, tags, all, key, member_value(b, tags, 1, key, value),
                     rank ? rank : (uint32_t)(json_array_size(order) + all->count + 1),
-                    names_it(required, key)))
+                    qjs_names_it(required, key)))
       return 0;
   }
   leave(b, before);
@@ -721,7 +710,7 @@ static int read_members(qjs_builder *b, const json_t *schema, const qjs_tags *ta
       continue;
     }
     const json_t *declared = json_object_get(properties, name);
-    if ((declared && !json_is_false(declared)) || (size_t)names_it(required, name) != i + 1)
+    if ((declared && !json_is_false(declared)) || (size_t)qjs_names_it(required, name) != i + 1)
       continue; // declared above, or listed twice
     if (declared || (extra && all->extra == QG_NONE)) {
       if (!lacking(b, "required property \"%.60s\" is not allowed by the schema", name))
@@ -760,8 +749,6 @@ static uint32_t undeclared(qjs_builder *b, const char *close, const members *all
   return close ? at : range(b->g, '"', '"', at);
 }
 
-static const json_t *follow_refs(qjs_builder *b, const json_t *schema);
-
 // Whether an object may be written with a member of this name and JSON type.
 static int may_have(qjs_builder *b, const json_t *schema, const members *all, const char *name,
                     const char *type) {
@@ -771,8 +758,8 @@ static int may_have(qjs_builder *b, const json_t *schema, const members *all, co
   json_t *v;
   size_t i;
   if (!own)
-    return all->extra != QG_NONE || names_it(json_object_get(schema, "required"), name);
-  own = follow_refs(b, own);
+    return all->extra != QG_NONE || qjs_names_it(json_object_get(schema, "required"), name);
+  own = qjs_follow_refs(b, own);
   types = json_object_get(own, "type");
   json_object_foreach((json_t *)own, key, v)
     if (is(key, other))
@@ -806,8 +793,8 @@ static int unlike_a_call(qjs_builder *b, const json_t *schema, members *all) {
   if (!may_have(b, schema, all, "name", "string"))
     return 1;
   for (int i = 0; i < 2; ++i)
-    if (names_it(required, second[i]) && may_have(b, schema, all, second[i], "object")) {
-      if (names_it(required, "name")) {
+    if (qjs_names_it(required, second[i]) && may_have(b, schema, all, second[i], "object")) {
+      if (qjs_names_it(required, "name")) {
         snprintf(b->error, b->error_size, "with \"tools\", this model cannot tell an object with "
                  "\"name\" and \"%s\" from a tool call", second[i]);
         b->failed = 1;
@@ -1129,7 +1116,7 @@ static void spend(qjs_builder *b, size_t steps) {
   b->ref_steps = steps < REF_STEPS - b->ref_steps ? b->ref_steps + (uint32_t)steps : REF_STEPS;
 }
 
-static const json_t *follow_refs(qjs_builder *b, const json_t *schema) {
+const json_t *qjs_follow_refs(qjs_builder *b, const json_t *schema) {
   for (int hops = 0; schema && hops < 64; ++hops) {
     const char *ref = json_string_value(json_object_get(schema, "$ref"));
     if (!ref)
@@ -1158,7 +1145,7 @@ static int takes_all(qjs_builder *b, const json_t *schema, const char *type, int
   size_t i;
   json_t *v;
   spend(b, LOOK);
-  schema = follow_refs(b, schema);
+  schema = qjs_follow_refs(b, schema);
   if (b->ref_steps == REF_STEPS)
     return 0;
   if (json_is_true(schema))
@@ -1258,9 +1245,28 @@ static unsigned written_types(const json_t *schema) {
   return bits == 63 && json_object_get(schema, "properties") ? OBJECT_BIT : bits;
 }
 
-// 1 when no value written for one can satisfy the other: other types, or objects
-// whose shared required property takes different fixed values.
+static qjs_group *choice_groups(qjs_builder *b, const json_t *list, size_t n) {
+  if (n < 16 || n > QG_MAX_PLACES)
+    return NULL;
+  qjs_group *rows = calloc(n, sizeof *rows);
+  if (!rows)
+    return NULL;
+  for (size_t i = 0; i < n; ++i) {
+    const json_t *x = qjs_follow_refs(b, json_array_get(list, i));
+    if (!x || (!qjs_value_count(x) && written_types(x) != OBJECT_BIT)) {
+      free(rows);
+      return NULL;
+    }
+    rows[i].schema = x;
+  }
+  qjs_group_choices(b, rows, (uint32_t)n);
+  return rows;
+}
+
+// 1 if no value written for one can satisfy the other, -1 on failure.
 static int exclusive(qjs_builder *b, const json_t *x, const json_t *y) {
+  if (qjs_value_count(x) && qjs_value_count(y))
+    return qjs_disjoint(b, x, y);
   if (!(written_types(x) & accepted(y)) && !(accepted(x) & written_types(y)))
     return 1;
   if (written_types(x) != OBJECT_BIT || written_types(y) != OBJECT_BIT)
@@ -1268,23 +1274,50 @@ static int exclusive(qjs_builder *b, const json_t *x, const json_t *y) {
   const char *key;
   json_t *p;
   json_object_foreach(json_object_get(x, "properties"), key, p) {
-    const json_t *a = follow_refs(b, p);
-    const json_t *c = follow_refs(b, json_object_get(json_object_get(y, "properties"), key));
-    if (!a || !c || !names_it(json_object_get(x, "required"), key) ||
-        !names_it(json_object_get(y, "required"), key))
+    const json_t *a = qjs_follow_refs(b, p);
+    const json_t *c = qjs_follow_refs(b, json_object_get(json_object_get(y, "properties"), key));
+    if (!a || !c || !qjs_names_it(json_object_get(x, "required"), key) ||
+        !qjs_names_it(json_object_get(y, "required"), key))
       continue;
-    json_t *left = json_object_get(a, "const"), *right = json_object_get(c, "const");
-    json_t *many = json_object_get(a, "enum"), *others = json_object_get(c, "enum");
-    size_t n = left ? 1 : json_array_size(many), k = right ? 1 : json_array_size(others);
-    int same = !n || !k;
-    for (size_t i = 0; i < n && !same; ++i)
-      for (size_t j = 0; j < k && !same; ++j)
-        same = same_value(left ? left : json_array_get(many, i),
-                          right ? right : json_array_get(others, j));
-    if (!same)
-      return 1;
+    int apart = qjs_disjoint(b, a, c);
+    if (apart)
+      return apart;
   }
   return 0;
+}
+
+static int exclusive_choices(qjs_builder *b, const json_t *list, size_t n) {
+  qjs_group *rows = choice_groups(b, list, n);
+  for (size_t i = 0; i < n; ++i)
+    for (size_t j = rows ? rows[i].first : 0; j < i; j = rows ? rows[j].next : j + 1) {
+      const json_t *x = rows ? rows[i].schema : qjs_follow_refs(b, json_array_get(list, i));
+      const json_t *y = rows ? rows[j].schema : qjs_follow_refs(b, json_array_get(list, j));
+      int apart = x && y ? exclusive(b, x, y) : 0;
+      if (apart > 0)
+        continue;
+      free(rows);
+      if (apart < 0)
+        return lacking(b, "out of memory");
+      return lacking(b, "\"oneOf\" choices %zu and %zu can both match; give them different types "
+                        "or a required property with different \"const\" values, or use \"anyOf\"",
+                     j, i);
+    }
+  free(rows);
+  return 1;
+}
+
+// A reference needs its own target rule. Keep relaxed unions on the
+// ordinary path too: a branch with no spellings can widen to any value.
+static size_t finite_union(const json_t *list) {
+  size_t count = 0, i;
+  json_t *part;
+  json_array_foreach((json_t *)list, i, part) {
+    size_t n = qjs_value_count(part);
+    if (!n || n > QG_MAX_PLACES - count || json_object_get(part, "$ref"))
+      return 0;
+    count += n;
+  }
+  return count;
 }
 
 static uint32_t any_of(qjs_builder *b, const json_t *schema, const char *key) {
@@ -1297,18 +1330,15 @@ static uint32_t any_of(qjs_builder *b, const json_t *schema, const char *key) {
     lacking(b, "\"%s\" must be a list of schemas", key);
     return b->relax ? anything(b) : QG_NONE;
   }
-  if (!strcmp(key, "oneOf"))
-    for (size_t i = 0; i < n; ++i)
-      for (size_t j = 0; j < i; ++j) {
-        const json_t *x = follow_refs(b, json_array_get(list, i));
-        const json_t *y = follow_refs(b, json_array_get(list, j));
-        if ((!x || !y || !exclusive(b, x, y)) &&
-            !lacking(b, "\"oneOf\" choices %zu and %zu can both match; give them different types "
-                        "or a required property with different \"const\" values, or use \"anyOf\"",
-                     j, i))
-          return QG_NONE;
-      }
+  if (!b->relax && !strcmp(key, "oneOf") && !exclusive_choices(b, list, n))
+    return QG_NONE;
   size_t before = enter(b, key, strlen(key));
+  size_t count = !b->relax && b->depth < NESTED ? finite_union(list) : 0;
+  if (count) {
+    uint32_t at = choices(b, list, count);
+    leave(b, before);
+    return at;
+  }
   uint32_t at = QG_NONE;
   for (size_t i = n; i-- && !b->failed;) {
     char index[24];
@@ -1317,6 +1347,10 @@ static uint32_t any_of(qjs_builder *b, const json_t *schema, const char *key) {
     if (!b->failed)
       at = qg_or(b->g, qg_call(b->g, rule, QG_END), at);
   }
+  // Without shared prefixes every object waits separately at the first
+  // optional space, exhausting QG_MAX_PARSES before reaching its tag.
+  if (!b->failed && !b->stop && n >= 256)
+    qg_share_prefixes(b->g, at, b->space);
   leave(b, before);
   return b->failed ? QG_NONE : at;
 }
@@ -1349,16 +1383,12 @@ static uint32_t body_of(qjs_builder *b, const json_t *schema) {
       return lacking(b, "\"$ref\" to \"%.80s\" is not in this schema", ref ? ref : "?") ? any : QG_NONE;
     return qg_call(g, compile(b, target), QG_END);
   }
-  if ((v = json_object_get(schema, "const"))) {
-    json_t *one = json_pack("[O]", v);
-    uint32_t at = one ? choices(b, schema, one, "const") : QG_NONE;
-    json_decref(one);
-    return at;
-  }
+  if (json_object_get(schema, "const"))
+    return choices(b, schema, 1);
   if ((v = json_object_get(schema, "enum"))) {
     if (!json_is_array(v))
       return lacking(b, "\"enum\" must be a list") ? any : QG_NONE;
-    return choices(b, schema, v, "enum");
+    return choices(b, schema, json_array_size(v));
   }
   if (json_object_get(schema, "anyOf"))
     return any_of(b, schema, "anyOf");
@@ -1404,25 +1434,17 @@ static uint32_t body_of(qjs_builder *b, const json_t *schema) {
 
 // One rule per schema object, so a schema may refer to itself.
 static uint32_t compile(qjs_builder *b, const json_t *schema) {
-  for (uint32_t i = 0; i < b->seen_count; ++i)
-    if (b->seen[i].schema == schema && b->seen[i].text == b->text &&
-        b->seen[i].outermost == b->outermost)
-      return b->seen[i].rule;
   if (b->failed)
     return QG_NONE;
-  if (b->seen_count == b->seen_cap) {
-    uint32_t want = b->seen_cap ? b->seen_cap * 2 : 64;
-    qjs_known *more = realloc(b->seen, want * sizeof *more);
-    if (!more) {
-      lacking(b, "out of memory");
-      b->failed = 1;
-      return QG_NONE;
-    }
-    b->seen = more;
-    b->seen_cap = want;
+  uint32_t rule, start = QG_NONE;
+  int added = qjs_index_rule(b, schema, &rule);
+  if (added < 0) {
+    lacking(b, "out of memory");
+    b->failed = 1;
+    return QG_NONE;
   }
-  uint32_t rule = qg_rule(b->g), start = QG_NONE;
-  b->seen[b->seen_count++] = (qjs_known){schema, rule, b->text, b->outermost};
+  if (!added)
+    return rule;
   if (b->depth == NESTED) {
     if (lacking(b, "schemas nested more than %d deep are not supported", NESTED))
       start = anything(b);
@@ -1444,7 +1466,7 @@ static void begin(qjs_builder *b, const json_t *root, int relax, char *error, si
   b->failed = b->depth = b->own_document = b->outermost = 0;
   b->error = error;
   b->error_size = error_size;
-  b->seen_count = 0;
+  qjs_clear_index(b);
   leave(b, 0);
 }
 
@@ -1473,7 +1495,7 @@ static const json_t *object_schema(qjs_builder *b, const json_t *schema) {
   const json_t *type = json_object_get(schema, "type");
   if (!json_is_object(schema) || (type && !(json_is_string(type)
                                                 ? !strcmp(json_string_value(type), "object")
-                                                : names_it(type, "object"))))
+                                                : qjs_names_it(type, "object"))))
     return lacking(b, "the parameters of a function must be an object schema") ? b->anything : NULL;
   return only(b, schema, NULL, with) ? schema : NULL;
 }

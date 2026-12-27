@@ -75,6 +75,27 @@ class Replay(unittest.TestCase):
         self.assertEqual(r.returncode, status, r.stdout + r.stderr)
         return r.stdout
 
+    def test_schema_prompt_once(self):
+        schema = {"type": "string", "enum": ["A", "B"], "description": "The first letter."}
+        user = [{"role": "user", "content": "Pick one"}]
+        ask = {"messages": user, "max_tokens": 12, "temperature": 0,
+               "response_format": {"type": "json_schema", "json_schema": {"schema": schema}}}
+        suffix = "\n\nUse this JSON Schema for the final answer.\n" + json.dumps(schema, separators=(",", ":"))
+        with Server(STUB, self.model, "--record", str(self.folder), "--api-key", "secret-key",
+                    token_ms=2) as s:
+            for extra in ({}, {"quench_schema_prompt": False}, {"quench_schema_prompt": True},
+                          {"messages": [{"role": "user", "content": "Pick one" + suffix}]}):
+                post(s.port, "/v1/chat/completions", {**ask, **extra})
+        path, = self.folder.iterdir()
+        turns = [r["turn"] for r in map(json.loads, path.read_text().splitlines()) if "turn" in r]
+        self.assertEqual(len(turns), 4)
+        self.assertEqual(turns[0]["prompt_hash"], turns[1]["prompt_hash"])
+        self.assertNotEqual(turns[0]["prompt_hash"], turns[2]["prompt_hash"])
+        self.assertEqual(turns[2]["prompt_hash"], turns[3]["prompt_hash"])
+        self.assertEqual(turns[2]["request"]["messages"], user)
+        self.assertIs(turns[2]["request"]["quench_schema_prompt"], True)
+        self.assertIn("4 of 4 replies are the same", self.replay(path))
+
     def test_record_and_replay(self):
         path = self.record()
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)

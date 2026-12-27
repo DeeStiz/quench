@@ -2,6 +2,1827 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Glimmer 30B Quench4
+
+The [converter](quench4.md) builds **Glimmer 30B · Quench4** (Qn4)
+from Meta's BF16 weights. It allocates 18.95 GiB of tensor data,
+including 3.58 GiB for the original BF16 vision tensors. With tables
+and norms included, the text model takes 4.740 bits per weight.
+The complete model takes 5.467. This is a local conversion. No model
+files are in this repository.
+
+### Choosing the fit
+
+The compact trial put eight bits in K and V, six in the embedding,
+five in the head and four in every other matrix. It tried the first
+two starting points of the [group fit](../tools/affine_fit.c), used
+only the plain text for calibration, fit rank-32 bias corrections
+at strength 0.25 and stopped before the integer sweep. That took
+18.73 GiB. The [width planner](../tools/glimmer_precision.py) spent
+some of the K/V budget and another 229 MiB on other projections.
+It also prices the cost of scoring the vocabulary twice on a
+DFlash2 block. The [kernel timings](#glimmer-affine-projection-costs)
+come from this Mac.
+
+With those widths fixed, compare
+[five fits](../benchmarks/glimmer-quench4-rounding-2026-12-27.csv).
+Each uses ten starts per nonconstant group. The table gives the sum of
+squared projection errors on 128 evenly spaced output rows and 216
+input positions sampled from three development chats. The text-only
+bias fit used strength 0.25. The other four used 0.05. With text
+alone, one sweep of the integer codes lowered the median error by
+3.2% relative to the text-only bias fit. With text and chats, fitting
+biases alone saved 6.8%, one sweep saved 22.4% and two saved 20.4%.
+One sweep with chats won against the text-only bias fit on all 57
+matrices tested. These are development measurements. They do not
+measure answer accuracy.
+
+### Five checkpoints on the same engine
+
+The [benchmark](benchmarks.md#glimmer-30b-quantization-check) ran
+one model at a time on a 48 GiB M5 Max. Conversion from a verified
+local BF16 copy took 1,326.5 s (1,167.3 user and 93.6 system) with
+a peak physical footprint of 4.69 GiB. Separate checks read every
+file, compared the 1,018 unchanged tensors byte for byte and unpacked
+four rows independently from each compressed matrix.
+
+Quench needs packed weights for Glimmer. The 55.46 GiB BF16 original
+provides a CPU reference for accuracy only. Start comparisons of
+speed with Meta's native INT4. The size column counts all
+[weight files](../benchmarks/glimmer-quench4-models-2026-12-27.csv).
+The files differ in how much they store for images. The Metal
+column counts live allocations for text with the same 1.63 GiB
+assistant, at 8,192 positions. The process peak alone misses mapped
+weights. These measurements overlap.
+
+| Target | Files GiB | Metal GiB | First ID ms | Decode s | IDs/s | Blocks | ms/block | CPU s | Wall s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Meta INT4 | 14.92 | 15.35 | 445.9 | 2.754 | 116.2 | 62 | 44.42 | 0.929 | 6.744 |
+| Qn4 | 18.95 | 17.34 | 461.3 | 2.509 | 127.5 | 53 | 47.35 | 0.837 | 6.446 |
+| Compact trial | 18.73 | 17.12 | 513.0 | 3.211 | 99.7 | 69 | 46.54 | 0.865 | 7.525 |
+| oQ4e | 19.15 | 17.54 | 492.7 | 2.926 | 109.4 | 61 | 47.96 | 1.053 | 7.512 |
+| IQ3_S | 12.52 | 13.33 | 566.8 | 4.030 | 79.4 | 74 | 54.45 | 4.156 | 9.158 |
+
+Each fresh process ran five sampled prompts of 173–676 IDs,
+65 new tokens each. Settings were DFlash2 at 16 rows, BF16 prefill
+and KV, no prefix reuse. The first ID column averages the five
+first-token latencies. Decode counts the remaining 320 IDs. CPU and
+wall include opening the model, a separate warmup and closing the
+process. Peak process footprints ranged from 0.94 to 2.30 GiB.
+
+The first two rounds ran in opposite orders with nominal thermals,
+normal pressure and no swap-outs. The table reports their medians.
+The third round ran warm and included 748 swapped-out pages. We excluded
+it from timing. All 325 timed output IDs per model repeated exactly
+in all three rounds.
+
+Qn4 produced 9.7% more tokens per second than native INT4 on this
+mix. The first token took 15 ms longer on average. Including those
+first tokens, the five requests took 4.816 vs 4.984 s, a 3.4% saving.
+Against oQ4e, Qn4 saved 10.6% including first tokens and took
+201 MiB less space. The results varied by prompt. The inventory request
+decoded at 106 vs 86 IDs/s for Qn4 and native INT4. The module
+decoded at 230 vs 244.
+
+Draft acceptance explains most of the decode lead. Qn4 accepted
+267 of 326 proposals, native INT4 258 of 364. Each native block
+was cheaper, but native needed nine more blocks. On one replay of
+Qn4's exact continuation, oQ4e accepted 270 proposals to Qn4's 267.
+That pair ran warm and the opposite path did not fit in the time
+window. This sample does not establish a kernel speedup or a general
+ranking.
+
+### File layout and chat checks
+
+The [memory planner](../benchmarks/glimmer-quench4-models-2026-12-27.csv)
+reported 29 buffers for Qn4 text weights with no copies, 343 for
+oQ4e and 76 for native INT4. This measures
+the layout on this Mac. File order and quantization both differ
+between models, so these timings cannot isolate a speed benefit from
+the layout.
+
+All five models passed the [inventory exchange and nine short
+answers](../benchmarks/glimmer-quench4-http-2026-12-27.csv). Qn4
+generated 933 IDs over those eleven requests, oQ4e 911 and native
+INT4 993. These checks include reasoning and tool syntax. No tool
+was executed. The easy questions did not separate the models, and
+thermal state reached fair, so the HTTP times are diagnostic.
+
+### Comparing the full distributions
+
+[Score every next token](../benchmarks/glimmer-quench4-quality-2026-12-27.csv)
+after the same recorded history on a separate 640-position passage.
+Lower mean KL indicates a distribution closer to the original
+BF16 weights run on the CPU with FP32 math. Loss is the average
+negative log probability of the recorded token in nats. Same top ID
+counts matches with the CPU reference. A large miss changes that ID
+where the reference margin exceeds 0.5 nats. Text hits count matches
+with the actual continuation. All three counts are out of 640.
+
+| Model | Mean KL | Loss | Perplexity | Same top ID | Large misses | Text hits |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| BF16 CPU | 0.00000 | 1.6600 | 5.259 | 640 | 0 | 378 |
+| Meta INT4 | 0.04056 | 1.6821 | 5.377 | 564 | 14 | 377 |
+| Qn4 | 0.01267 | 1.6703 | 5.314 | 598 | 5 | 380 |
+| Compact trial | 0.01517 | 1.6631 | 5.275 | 599 | 4 | 381 |
+| oQ4e | 0.01797 | 1.6772 | 5.351 | 596 | 5 | 375 |
+| IQ3_S | 0.04810 | 1.6916 | 5.428 | 575 | 15 | 372 |
+
+Qn4 reduced mean KL by 29.5% relative to oQ4e and 68.8% relative to
+native INT4. The paired difference against oQ4e was −0.00530 nats
+(95% block bootstrap interval −0.00764 to −0.00317). The compact
+trial had the most top-ID matches and the lowest loss among the five
+compressed models. Its lead over Qn4 was one match and 0.00724 nats
+of loss. The intervals for Qn4's differences in loss include zero
+against all four peers. This is one passage, with ten blocks for
+resampling. It says little about the success rate on other tasks.
+
+[Repeating the comparison on the CPU](../benchmarks/glimmer-quench4-numerics-2026-12-27.csv)
+removes differences between CPU and Metal arithmetic. Qn4 still had
+the lowest mean KL at 0.01205, followed by the compact trial at
+0.01450, oQ4e at 0.01760 and native INT4 at 0.03976. The CPU reader
+cannot unpack IQ3_S. Comparing each of those four checkpoints with
+itself across CPU and Metal gave KL values of 0.00050 to 0.00058
+and changed 11 to 16 top IDs. None of these changes exceeded the
+large-miss threshold.
+
+[Plain and assisted replays](../benchmarks/glimmer-quench4-controls-2026-12-27.csv)
+compared five 33-token histories per file. With the five-row cap,
+all 825 draws and all 166,689,600 BF16 logits matched plain decoding.
+With the default cap of 16 rows, five draws changed. Qn4, the
+compact trial and native INT4 changed one apiece, oQ4e changed two
+and IQ3_S none. All were on the inventory prompt. These are
+differences at a fixed history. A free continuation can diverge
+after a single change.
+
+## Glimmer affine projection costs
+
+**Measure each projection at the row counts the model will use.** On
+December 27, 2026 the [M5 Max sweep](../benchmarks/glimmer-affine-costs-2026-12-27.csv)
+found several reversals. Here are median GPU times in microseconds.
+Changes are medians of paired ratios against four bits with BF16
+scales and biases, so they can differ from ratios of the two medians.
+
+| Projection | Rows | Q4 BF16 | Alternative | Time | Change | Faster pairs |
+| --- | ---: | ---: | --- | ---: | ---: | ---: |
+| Output head | 1 | 1,444.37 | Q5 BF16 | 1,607.50 | +16.22% | 5/16 |
+| Output head | 5 | 2,032.60 | Q5 BF16 | 1,929.06 | −5.13% | 15/16 |
+| Output head | 16 | 1,749.73 | Q5 BF16 | 2,103.21 | +20.00% | 2/16 |
+| MLP down | 5 | 246.69 | Q4 F16 | 217.13 | −12.10% | 14/16 |
+| Key or value | 5 | 16.93 | Q8 F16 | 10.95 | −35.38% | 15/16 |
+| Key or value | 512 | 82.45 | Q8 F16 | 102.13 | +23.89% | 0/16 |
+
+The [selector](../src/affine_format.c) switches from per-row
+projections to tiles after five rows. The assistant and verifier
+can both read the head, at different widths. Keeping one more bit
+on that matrix can cost time even if verification alone gets faster.
+The key and value matrices are small enough that a large percentage
+change buys little time per layer.
+
+With 512 input rows and Q4 BF16 tables, fused gate and up took
+4,870.60 µs versus 4,755.19 for two projections and SwiGLU.
+Those two series ran separately. Keep the current fusion policy
+pending a paired prefill test. The [benchmark](benchmarks.md#glimmer-affine-projection-costs)
+uses synthetic inputs. It does not measure model accuracy, draft
+acceptance, or time to a complete answer.
+
+## Unpacking GGUF verification rows
+
+**Keep the byte conversion for packed matrices with several input
+rows.** Across 20 [paired rounds](../benchmarks/gguf-rows-micro-2026-12-27.csv)
+on the 48 GiB M5 Max, GPU time for two through five rows fell by a
+median 3.96% on the sampled Glimmer layers and 2.90% on Qwen3.8.
+Every width improved at the median. The summed widths won 20 and 18
+rounds respectively. Whole replies still need a cooler comparison.
+
+The [short projections](../src/affine_rows.metal) already have four
+unsigned code bytes in each word. Binary16 represents each integer
+from 1,024 through 1,279 exactly. Set the exponent and the low eight
+fraction bits in two pairs of lanes, then subtract 1,024 before widening
+to FP32. This uses the idea behind [MARLIN's conversion](https://arxiv.org/pdf/2408.11743#page=6)
+on the decoded bytes. It keeps the FP32 product order, scale, bias and
+accumulator. The one-row and MLX paths still use their own code reads.
+
+All ten builds matched the reference on 13,483,008 BF16 values each,
+including all 16 packed types. `convert` changes just the conversion.
+Holding input rows as BF16 scalars (`brief`), vectors (`chunk`) or
+vectors with a cast through half (`bytes`) saved at most 0.13% on the
+combined score. BF16 vectors with the same binary16 conversion
+(`magic`) finished within 0.16 percentage points of `convert`. Sharing
+packed slices across rows (`shared`, `stream`) and doing so with
+binary16 (`direct`, `serial`) also failed to beat the simpler change.
+See the [selection rule and setup](benchmarks.md#gguf-verification-rows).
+
+**Whole-engine times were mixed.** Both members of only four of 14
+[fresh process pairs](../benchmarks/gguf-rows-engine-2026-12-27.csv)
+stayed at nominal temperature. Times below are medians of those pairs
+only, in seconds. Each process ran four prompts with 65 output IDs
+apiece. First ID and decode sum the four intervals separately. Process
+wall includes startup. Peak is the reported process footprint in MiB.
+
+| IQ3_S with DFlash2 | Nominal | First ID | Decode | Process wall | CPU | Peak |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Glimmer 30B, cap 5 | 2/6 | 1.57 → 1.66 | 3.68 → 3.75 | 6.64 → 6.75 | 3.56 → 3.68 | 2357 → 2356 |
+| Glimmer 30B, cap 16 | 1/4 | 1.90 → 1.86 | 2.49 → 2.41 | 5.73 → 5.66 | 3.30 → 3.37 | 2361 → 2361 |
+| Qwen3.8 27B, cap 8 | 1/4 | 1.54 → 1.54 | 3.41 → 3.41 | 6.01 → 6.35 | 4.27 → 4.29 | 2937 → 2937 |
+
+All 5,355 IDs per build matched, as did the draft counts and resumed
+turns. At 132 positions, Glimmer's 26,670,336 BF16 scores matched
+across libraries and between plain decoding and the five-row cap.
+The [HTTP checks](../benchmarks/gguf-rows-http-2026-12-27.csv) got
+the inventory call and result and all nine short answers right on
+both builds. The second HTTP process ended at elevated temperature.
+
+## Glimmer effort and short answers
+
+**For short extractions and calculations on IQ3_S, try `low` if reasoning
+takes the whole reply.** On [nine questions](benchmarks.md#glimmer-effort-check)
+on December 27, 2026, IQ3_S answered all nine correctly with
+`"reasoning_effort": "low"`. With `xhigh` it needed a higher output limit
+to finish five of them. All seven unfinished trial replies across both files
+had empty final text. The [effort](https://dev.meta.ai/docs/muse-glimmer/settings)
+is a prompt setting. The output limit counts reasoning and the answer
+together.
+
+| Glimmer 1.5 30B | Effort | Output limit | Exact | Cut off | Reasoning IDs | Total IDs |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Native INT4 | xhigh | short | 7/9 | 2 | 1,457 | 1,544 |
+| GGUF IQ3_S | xhigh | short | 4/9 | 5 | 1,691 | 1,754 |
+| GGUF IQ3_S | low | short | 9/9 | 0 | 686 | 789 |
+| GGUF IQ3_S | xhigh | 768 | 9/9 | 0 | 2,662 | 2,765 |
+| GGUF IQ3_S | xhigh with experimental close | short | 7/9 | 0 | 864 | 967 |
+
+Short means 192 IDs except 384 for the marbles question.
+[Per question](../benchmarks/glimmer-effort-answers-2026-12-27.csv),
+`low` used 55% fewer output IDs in total than `xhigh` with the same
+limits. The effort comparison ran at elevated thermal state. Use the
+counts for this set only. We have no matched speed measurement, native
+`low` comparison or coding result from this test. Keep the
+[OpenCode settings](muse-glimmer.md#tuning-an-opencode-session).
+
+**Dropped the Glimmer cutoff.** Inspired by the early stop in
+[s1](https://arxiv.org/abs/2501.19393), a trial build kept the `xhigh`
+prompt and replaced the next replaceable ID at a block boundary with `<|eom|>`
+once the self message had used 96 IDs. All nine continuations followed
+their original first 99 IDs, including the self header, before the
+replacement. It stopped the marbles calculation at 41 instead of 58
+and returned Ana instead of Gil in the race. Quench has no
+`reasoning_budget` option for Glimmer.
+
+**Kept the Qwen4 budget module.** The [planner](../src/chat_budget.c)
+owns the existing request, step and automatic rules. In 32,000 cases
+under address and undefined behavior sanitizers, 19,200 were rejected
+by both planners and all accepted decisions agreed. A [scripted HTTP
+test](../tests/reasoning_budget_http_test.py) covers a separate bug.
+At the target, the old server recorded `</think>` in place of either
+`<|endoftext|>` or `<|im_end|>`. The server now keeps those IDs and
+reports no budget intervention for either.
+
+In [seven launches](../benchmarks/glimmer-effort-launches-2026-12-27.csv)
+the original and trial servers matched all output IDs, prompt hashes and
+finish reasons on 18 Glimmer controls (3,298 IDs per build) and 172 Qwen4
+requests (21,173 IDs per build). Both Qwen4 quality probes **failed on
+both builds**. With BF16 KV the adaptive and unrestricted runs each
+scored 59/61, missing the exact answer twice on `bounds`. On the
+[file selection probes](server-api.md#experimental-qwen4-reasoning-budgets)
+step and unrestricted mode each chose the right file 5/12 times,
+with different misses. The two end tokens were tested on the stub.
+The final server drops the trial's Glimmer branch.
+
+## Glimmer draft acceptance and verification time
+
+**Improve the cost of checking several rows on IQ3_S.** On the
+[same five prompts](benchmarks.md#comparing-glimmer-verification-costs),
+the extra time with the [GGUF checkpoint](muse-glimmer.md#gguf-files)
+came mostly from time per block. Both targets accepted a similar number of
+guesses on these short, sampled paths. The two targets can choose
+different IDs, so each followed both sets of recorded continuations.
+
+On December 27, 2026, on the 48 GiB M5 Max, each run produced 485 IDs,
+including five from prefill. The [replay tool](muse-glimmer.md#comparing-sampled-runs)
+counts one block for each decode ID that does not follow a hit.
+For this experiment `B = 480 − accepted` and `C = decode time / B`.
+The cost of a block includes making proposals, target work and
+sampling. Split the difference in time exactly as
+`ΔB × mean(C) + mean(B) × ΔC`, averaging the two targets in each pair.
+This separates changes in block count from changes in time per block.
+The second term includes the choice of widths.
+
+| Recorded path | Blocks INT4 / IQ3_S | Decode ms INT4 / IQ3_S | Extra ms from block count | Extra ms from time per block |
+| --- | ---: | ---: | ---: | ---: |
+| INT4 | 104 / 109 | 4,253 / 5,655 | 232 | 1,171 |
+| IQ3_S | 111 / 111 | 4,575 / 5,902 | 0 | 1,327 |
+
+Only two of six [regular pairs](../benchmarks/glimmer-cost-trials-2026-12-27.csv)
+stayed thermally nominal. Their mean difference was 1,365 ms,
+including 1,249 ms from time per block. The first pair ran INT4
+first, the second IQ3_S first. Including model open and exit, the
+means were 7.11 and 9.83 s wall, 0.52 and 3.91 s CPU and 969 and
+2,357 MiB peak physical footprint. The footprint excludes some
+file-backed pages. Neither plain nor five-row pairs stayed cool enough
+to time.
+
+The [step benchmark](../benchmarks/glimmer-cost-steps-2026-12-27.csv)
+at position 512 also shows the gap. One nominal pair of profiles
+survived out of two. Median wall times over 15 steps in ms were
+
+| Checkpoint | Proposal | 1 row | 2 | 3 | 4 | 5 | 8 | 16 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Native INT4 | 6.66 | 27.90 | 28.44 | 29.42 | 31.26 | 39.93 | 47.39 | 48.34 |
+| IQ3_S | 7.15 | 26.63 | 32.10 | 38.55 | 45.85 | 54.37 | 57.71 | 62.45 |
+
+The single row was competitive. The short verification blocks
+spent most of their time on packed projections. At 16 rows this
+checkpoint uses the 64-row staged kernels. The breakdown in the
+serialized profile cannot be added to the normal wall times.
+
+As a cross-check, multiply the differences between target step times
+by the mean block count at each width. Interpolating missing widths
+linearly gives 618 ms of extra target work at widths 2–5 and 435 ms
+at widths 6–16, averaged over both paths. Actual context lengths vary
+and this estimate omits assistant work and sampling.
+
+**Keep the existing scheduler.** With checkpoint-specific costs
+(`priced`), the mean IQ3_S time per block fell from 52.53 to 47.70 ms.
+The block count rose from 110 to 116. The two nominal runs per
+schedule averaged 5.779 and 5.533 s on IQ3_S and 4.414 and 4.346 s
+on INT4. Both regular runs preceded both experiments. The change
+also altered target draws, so these figures only suggest a follow-up.
+
+In the [sampled checks](muse-glimmer.md#comparing-sampled-runs)
+with 970 original target draws per checkpoint, the five-row cap
+matched plain decoding everywhere. The default limit of 16 differed
+at eight positions on INT4 and six on IQ3_S. The experimental costs
+differed from plain at nine and three. Comparing two forced output
+arrays alone would have hidden every difference.
+
+**Fresh HTTP replies.** At `xhigh` and the 16-row cap, both called
+inventory for AX, returned 17 and copied all 18 lines exactly.
+On the arithmetic request with 384 output IDs, INT4 returned 58
+in 345 IDs. IQ3_S reached the limit with 381 reasoning IDs and
+no final text. These are individual examples. They and the
+recorded continuations say little about general model quality.
+
+## Full quantization groups for Glimmer
+
+**Read the scale and offset once per 256 weights on the M5 matrix
+path.** A native [INT4 group](muse-glimmer.md#checkpoint-format-fractional_q4)
+in Muse Glimmer 1.5 holds 256 weights. The
+[verification loop](../src/muse_glimmer.metal) previously split
+that group in half and loaded the same parameters twice. The new
+loop walks all sixteen 16-weight tiles before the next load. It
+keeps the FP32 scale and offset calculation, the cast to FP16 and
+the order of the matrix products. Both full and restricted vocabulary
+projections use the same loop.
+
+On two layers in [24 rounds](../benchmarks/glimmer-wide-micro-2026-12-27.csv)
+with the 30B target, the sum of GPU times for 6, 10 and 16 rows fell
+in every round, by a median 5.01%. The two vocabulary products together
+took 0.60% longer. Every alternative matched all 13,097,536 BF16 outputs
+in [150 direct cases](benchmarks.md#glimmer-int4-verification-tiles).
+The Metal library for the original entry is `base`, and `group` is
+the new loop.
+
+Reducing the span to 64 weights (`shorter`) cost 11.87% on layers.
+Converting each code through half (`half`), vector conversion
+(`vector`, `halfvec`) and loading activations earlier (`early`) stayed
+within 1% at 128. Unpacking both bytes with binary16 fraction bits
+(`packed`) cost 5.73%. Unpacking two channels together (`pair`) saved
+1.08%. None of the 64-weight versions (`halfstep`, `pack64`, `pair64`)
+helped.
+
+**The width still matters.** In the 22-turn state test, caps of 2,
+3, 4 and 5 reproduced the plain decoder's IDs and final scores.
+Forcing blocks of 6, 8, 12 and 16 on ordinary text reproduced the
+[previous gap to plain decoding](#december-22-2026-wide-draft-blocks-for-glimmers-int4-file).
+At every width, 12 of 381 positions had KL divergence above 0.03,
+the median was 0.00040, the maximum 0.37317 and 25 draws differed.
+The streamed inventory request at five rows matched the plain
+server's reasoning, tool call, result and usage.
+
+**Default decoding was flat.** Compare the two libraries within
+each mode. They use different budgets and sampling. The medians
+below sum four prompts per process. Paired savings take the median
+of the relative changes within launch pairs, so the sign can differ
+from the change between column medians. Of the
+[alternating pairs](../benchmarks/glimmer-wide-engine-2026-12-27.csv),
+three of nine default and three of six forced pairs stayed thermally
+nominal on both sides. Pressure was normal with no swapouts.
+
+| Schedule | Decode ms | GPU ms | Paired saving | Wins | Process wall s | CPU s | Peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Default, 97 IDs each | 3,199 → 3,231 | 3,118 → 3,148 | 0.25% | 2/3 | 4.91 → 4.98 | 0.369 → 0.373 | 971 → 971 |
+| Force wide, 65 IDs each | 1,664 → 1,636 | 1,634 → 1,606 | 1.41% | 3/3 | 3.40 → 3.39 | 0.330 → 0.327 | 966 → 966 |
+
+Across these pairs, saved-score runs and HTTP at 16 rows, all 6,145
+output IDs per build agreed. So did the 39,601,408 scores at 196
+positions checked at forced widths. In both builds the server called
+`inventory` for `AX`, gave `17` after tool feedback, answered the sum
+with `58` and copied all 18 lines. The two HTTP runs were warm and
+serve as correctness checks only. The change affects neither the
+MLX and GGUF targets nor the older Mac matrix kernels.
+
+## Keeping short projection inputs in BF16
+
+**Keep a single loop for two through eight input rows.** Three rows
+used to have their own kernel. In the
+[shared Metal kernel](../src/stages.metal) each lane retains its
+activation strip in the original BF16, then widens to FP32 for the
+activation total and each multiply-add. Four-bit products keep four
+terms per partial sum. Eight-bit products keep their single running
+sum. Quench already checks for groups of 32, 64 or 128 weights,
+so the group index is a shift by the number of trailing zeros in the
+group size. The names and dispatch shapes stay the same.
+
+On December 27 on the 48 GiB M5 Max, eight alternatives and the
+original each matched 3,153,088 BF16 outputs from the single-row
+reference across 252 cases. In the
+[isolated test](../benchmarks/projection-rows-micro-2026-12-27.csv),
+merging the loops alone (`common`) cost Glimmer 13.7% at three rows.
+Replacing division alone in the merged loop (`shift`) still cost 6.5%
+there. Keeping inputs in BF16 (`brief`) saved 3.0% there and 17.3%
+at four rows. It won the combined widths on both models in all 18
+rounds. Median paired savings were 6.21% for Glimmer oQ4e and 2.45%
+for Qwen4 oQ4.
+
+The other alternatives tried byte vectors (`byte`) and a binary16
+unpack (`packed`) for Q8, and the
+[two-part Q4 dot product](#unpacking-routed-q4-weights) with buffered
+inputs (`pair`), with a byte-vector Q8 path (`fused`) or while
+reading the inputs once per pair of weight words (`stream`). Only
+`brief` and `stream` met the [per-model and per-width limits](benchmarks.md#short-projections-with-bf16-inputs).
+
+**On Glimmer 30B oQ4e with DFlash-2 limited to five rows**, all six
+[fresh process pairs](../benchmarks/projection-rows-engine-2026-12-27.csv)
+finished decoding sooner. For 65 IDs each of proof, code, reasoning and
+copy, median paired decode time fell 4.11%, including 4.24% on copy.
+The four prompts kept the same 188 of 199 proposals. These are medians
+per process. The paired percentages compare the two sides within each
+launch pair before taking the median.
+
+| Glimmer oQ4e | Before | After |
+| --- | ---: | ---: |
+| Time to first ID, summed | 1,568 ms | 1,562 ms |
+| Decode, wall | 3,489 ms | 3,316 ms |
+| Decode, GPU | 3,437 ms | 3,265 ms |
+| Process wall | 5.408 s | 5.239 s |
+| Process CPU | 331 ms | 326 ms |
+| Peak process footprint | 965.94 MiB | 966.00 MiB |
+
+There was no consistent first-ID gain. Other Glimmer formats such
+as the native INT4 and IQ3_S files use different projections. The
+five-row measurement does not cover the wider default.
+
+Qwen4's full decode time barely changed. Two of six DFlash2 pairs
+and two of four MTP pairs stayed nominal. One of two [HTTP pairs](../benchmarks/projection-rows-http-2026-12-27.csv)
+did. The other pairs had elevated temperatures.
+
+| Qwen4 35B oQ4 | Decode ms | Process wall s | CPU s | Peak MiB |
+| --- | ---: | ---: | ---: | ---: |
+| DFlash2 r12, BF16 KV | 7,320 → 7,301 | 8.93 → 8.90 | 1.32 → 1.26 | 2,232 → 2,232 |
+| MTP, NVFP4 KV | 2,081 → 2,077 | 3.44 → 3.46 | 0.80 → 0.80 | 1,481 → 1,480 |
+
+Both builds gave the same 29,726 output IDs each, including warm
+engine runs and excluding the HTTP warm-up prompt. Draft counts,
+resumed output, repeated prompts, HTTP text and stop reasons also
+matched. Of 108,311,040 equal BF16 scores per build, 47,677,440 came
+from Qwen4, 7,292,928 from Qwen3 0.6B and 53,340,672 from Glimmer.
+The Glimmer scores at 132 positions also agreed exactly between
+plain and assisted decoding on each build, including a seeded sample.
+
+## Choices of fixed values
+
+**Combine finite choices before writing grammar rules.** For
+[`oneOf`](https://json-schema.org/draft/2020-12/json-schema-core#section-10.2.1.3)
+exactly one branch must match. When the branches allow disjoint sets of
+values their union is safe. Apply the same type filter to the
+[overlap check](../src/json_index.c) and to generation. Group candidates
+by key, then compare actual values, including numbers that share a key
+after rounding. Keep strict validation and error paths per branch.
+Compile the spellings together as for a single enum. References, relaxed
+unions and mixed rules still take the general path.
+
+The [older compiler](https://github.com/DeeStiz/quench/tree/50acd377fc6c)
+could lose options while waiting on too many separate parses. For 5,000
+`anyOf` branches with two integers each it admitted 4,207 of 10,000.
+The new compiler admitted all 10,000. On 8,192 labels sharing a 60-byte
+prefix, coverage rose from 128 to 257 of 257 sampled labels. The same
+inputs with `oneOf` used to be refused outright. In the
+[full check](../benchmarks/finite-coverage-2026-12-27.csv) the new build
+accepted all 53,416 legal probes and rejected all 180 invalid ones.
+
+Qwen3 0.6B copied 8/16 requested values under those two `anyOf` schemas,
+then 16/16. The eight misses were exactly the values its grammar had
+excluded. For example, 4810 became 481. The new `anyOf` and `oneOf`
+answers matched every ID of the flat enum. Gemma 4 E2B got all 16
+previously refused `oneOf` calls right. The [two orders](../benchmarks/finite-answers-2026-12-27.csv)
+matched on all 1,276 control IDs across the two passes per build.
+These are constrained copying and selection tasks.
+
+The [paired timings](../benchmarks/schema-finite-2026-12-27.csv) only
+cover unchanged answers. All 40 pairs met the
+[protocol](benchmarks.md#checking-fixed-choices). Each child starts the
+CLI, reads the input, compiles the schema and tests candidates. Wall and
+CPU are medians in ms and RSS is the largest child peak in MiB.
+
+| Input | Wall | CPU | RSS |
+| --- | ---: | ---: | ---: |
+| 8,192 integers | 12.12 → 9.94 | 10.46 → 8.30 | 12.64 → 9.97 |
+| 8,192 labels | 12.90 → 10.66 | 11.11 → 8.95 | 14.84 → 10.72 |
+| 4,096 long labels | 15.20 → 11.11 | 13.21 → 9.07 | 15.73 → 9.89 |
+| 1,024 objects with two tags | 9.04 → 9.02 | 7.49 → 7.36 | 9.00 → 9.02 |
+
+## Gemma tool properties
+
+**Keep the choices visible when a property lacks a single type.**
+An [enum](https://json-schema.org/understanding-json-schema/reference/enum)
+can stand on its own and [type](https://json-schema.org/understanding-json-schema/reference/type)
+can be a list. The four Gemma templates write a blank type or a string
+representation of that list, dropping the enum. Use the template's
+array-item notation instead and include referenced definitions once.
+The strict grammar still sees the original schema.
+
+In [96 forced calls](../benchmarks/gemma-properties-2026-12-27.csv) on
+Gemma 4 E2B 4-bit, `1a98122847b2` returned HTTP 400 for 80. Both the
+checkpoint template control and the new renderer produced legal arguments
+for all 96. Asking for the first through fourth options exposed the difference
+between legal and correct. On the 40 previously refused calls asking by
+position, the template got 2 right and the new renderer got 40. Naming the
+answer in the question gave both 40/40. The extra detail cost an average of
+22.75 input IDs across those 80 requests.
+
+The 16 ordinary typed calls had identical prompts and all 220 output IDs
+on all three builds. Reversing the [run](benchmarks.md#gemma-tool-properties)
+repeated every output ID. The five forms reuse the same eight sets of choices
+and positions. This measures selection from a declaration on E2B. The larger
+three checkpoints passed tokenizer and prompt checks only.
+
+## Unpacking weights for prompt tiles
+
+**Unpack two codes at a time, then apply each weight's scale and bias in
+FP32.** The [binary16 trick](https://arxiv.org/pdf/2408.11743#page=6)
+used by the [Q4 expert products](#unpacking-routed-q4-weights) also works
+for Q8. The spacing at 1,024 is one and every high nibble fits in eight
+bits even before shifting it down. Thus both `(1024 + q) - 1024` and
+`(1024 + 16q) / 16 - 64` recover the exact integer. We still round once
+to BF16 after the affine multiply-add. The same function stages 32
+projection weights or 16 gate or up weights. No change to tile selection,
+input alignment, the MMA fallback on older GPUs or the accumulation order.
+
+On the 48 GiB M5 Max with macOS 27.3, [six alternatives to
+`b4395bf9fc45`](../benchmarks/staged-screen-2026-12-27.csv)
+each matched 28,831,744 16-bit words over 59 cases. With 14 rounds per
+shape, the geometric mean of seven paired median GPU time ratios was
+0.9834 with binary16 and one shift per byte, 0.9870 shifting per code,
+0.9962 for integer pairs, 0.9981 for BF16 on Q4, 1.0008 for shared
+scalar extraction and 1.0041 for byte vectors. The winner saved 2.38%
+on routed gate/up and 1.59% on routed down. One dense linear projection
+(2,560 × 4,096) took 0.84% longer. The Q8 controls took 0.26–2.24%
+less time.
+
+[Fresh launches](../benchmarks/staged-trials-2026-12-27.csv) used the
+[rename task](benchmarks.md#unpacking-weights-for-prompt-tiles) on
+December 27, 2026. Each first-ID column gives the median warm time
+in milliseconds before and after. The last two columns use paired
+changes in the sum of first-ID times over the listed lengths.
+
+| Four-bit model | 512 | 2,048 | 4,096 | Pairs faster | Median time saved |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen3.5 4B | 82.35 → 80.30 | 355.75 → 347.68 | 730.15 → 722.37 | 6/8 | 0.65% |
+| Qwen3.5 35B-A3B | 95.99 → 94.83 | 391.17 → 386.48 | — | 6/6 | 1.23% |
+| Qwen4 35B-A3B oQ4 | 114.15 → 112.90 | 471.15 → 468.63 | — | 5/6 | 0.87% |
+
+All pairs met thermal, memory pressure and swap criteria. Variation
+within nominal thermal state matters. On 4B the sum ranged from 5.73%
+slower to 3.41% faster. Decode changed by at most 0.23% in the paired
+median. Whole-process CPU changed by under 0.7%, median peak footprint
+by under 1 MiB and Metal allocation was unchanged. This comparison
+covers plain decoding with BF16 prefill and KV, chunk 512. It leaves
+the [earlier comparison with mlx-lm](#dense-qwen35-4b-prompts) open.
+
+Across 52 launches, all 2,695 output IDs per build and the 57,297,920
+BF16 scores saved on the first pair matched, including the Qwen3.5 0.8B,
+Llama 3.2 1B and Gemma 4 E2B controls. The Qwen3.5 float64 comparisons,
+dense tile checks, 698 five- and six-bit comparisons against eight-bit
+weights, 16 ggml expert formats and the stage tests passed.
+
+## Large tagged choices
+
+**Check possible overlaps, then share the prefixes that the model writes.**
+A [`oneOf` value](https://json-schema.org/understanding-json-schema/reference/combining)
+must satisfy exactly one alternative. A table with two columns can have
+1,024 unique rows even when each column has just 32 different values.
+Quench used to compare all 523,776 pairs in that example.
+
+The [schema index](../src/json_index.c) now splits choices by up to eight
+common required properties. Within each group, connect choices that
+share a value key, including keys from lists. Each connected component
+is a candidate group for the next split. Overlap implies a shared key
+in every such field. Hash collisions or chains of ties keep extra pairs
+for the exact comparison in input order. No product of the lists is
+needed. The example above needed zero exact checks. Duplicating the last
+pair needed one, and reported the same conflicting choices.
+
+On December 27 the [paired Mac runs](../benchmarks/schema-tags-2026-12-27.csv)
+used [this protocol](benchmarks.md#checking-tagged-replies). All 40 pairs
+had nominal thermals, normal pressure, no new swap-outs and identical
+output. Wall time includes starting the child, reading, compiling and
+checking examples. CPU is user plus system. Times are medians in ms.
+RSS is the largest child peak in MiB.
+
+| Choices | Wall | CPU | RSS |
+| --- | ---: | ---: | ---: |
+| 1,024 pairs of tags | 136.28 → 9.03 | 134.48 → 7.51 | 9.02 → 8.98 |
+| 1,024 with a constant first field | 187.93 → 9.59 | 186.19 → 7.91 | 9.64 → 9.48 |
+| 576 pairs of two-value lists | 50.84 → 7.55 | 49.21 → 5.96 | 7.59 → 7.53 |
+| 1,000 triples | 134.77 → 10.61 | 132.98 → 8.89 | 10.22 → 10.17 |
+| 1,024 with a duplicate at the end | 137.52 → 7.67 | 135.73 → 6.03 | 7.61 → 7.63 |
+| 200 lists of 200 numbers | 20.95 → 21.32 | 19.14 → 19.32 | 13.91 → 13.98 |
+
+Each two- or three-field case won all four pairs. Single tags,
+small schemas and 20,000 empty alternatives moved less than 3%.
+These measurements cover the parser only.
+
+A second problem appeared while testing why large schemas were
+slow. Two open parses per object at the first optional space exhausted
+the limit of 4,096. Choice 2,049 could be silently lost. For 256 or more
+alternatives the [grammar builder](../src/grammar.c) now tries to share
+the literal prefixes, including whitespace calls. It retains the original
+continuations. A prefix stops at 512 bytes, and the pass branches on at
+most one short list per path. The first prototype handled only closed
+objects of constants and missed seven of 16 shapes. Another used space
+needed by later rules. Waiting until the full grammar fits restored the
+same largest optional suffix of 1,032,401 bytes next to 800 choices.
+
+Across the 16 shapes, all 324 intended values were reachable, up from
+140. All 91 invalid probes stayed out. A separate sanitizer run checked
+120,705 inputs across 13 large schemas, including references. Results
+and error text matched on 4,450 smaller differential cases. The parser
+still bounds simultaneous parses. Long or variable prefixes and schemas
+without space left for sharing can still meet the limit.
+
+### Choosing a value after two calls
+
+[JSONSchemaBench](https://arxiv.org/abs/2501.10868) separates constraint
+coverage from answer quality. Both builds wrote legal objects for all
+eight copy prompts, but the original answered `240` when asked for
+`2407`. With 3,000 possible tags, exact numbers rose from 4/8 to 8/8
+on **each** model. In [two orders](../benchmarks/structured-runs-2026-12-27.csv)
+all 520 input counts matched. Across the other 60 cases per model
+and a streamed repeat, all 2,820 output IDs per build matched.
+
+For the [failed tool](#failed-tool-results) pairs, each of the two
+possible values was correct half the time. The following
+[exact counts](../benchmarks/structured-lookup-2026-12-27.csv)
+are the same on both builds. Models could call again. A call or
+truncated reply counts as a miss. Showing a schema uses
+[`quench_schema_prompt`](server-api.md#structured-replies).
+
+| Output requested | Qwen3 0.6B | Qwen4 35B oQ4 |
+| --- | ---: | ---: |
+| Value alone | 0/8 | 0/8 |
+| JSON string | 6/8 | 1/8 |
+| String restricted to both values | 7/8 | 3/8 |
+| Same two choices shown to the model | 6/8 | 0/8 |
+| Source and value, 4 × 4 combinations | 2/8 | 6/8 |
+| Same 16 combinations shown to the model | 3/8 | 7/8 |
+| Source and value, 16 × 16 combinations | 2/8 | 6/8 |
+
+When shown just the two values Qwen4 started another tool call on all
+eight and reached the 16-ID limit. In a [separate service check](../benchmarks/structured-service-2026-12-27.csv)
+with DFlash2 r12, explicitly closing the tools for that turn took that
+score from 0/8 to 8/8. The 16-way object with the schema hidden went
+from 6/8 to 8/8. Hiding the two-value schema still gave only 2/8
+with tools closed. Use the final-turn setting when another lookup
+would be wrong. These eight fixtures do not establish a best format
+across models.
+
+## Failed tool results
+
+**Keep the failure on the tool result.** A `tool_result` from
+`/v1/messages` lost its `is_error` flag during translation. Success and
+failure with the same text produced exactly the same prompt. The
+[translator](server-api.md#tools-usage-and-other-fields-on-v1messages)
+now marks the text inside the family's usual result wrapper and
+preserves the flag for Qwen4's reasoning budget. A failed search
+leaves the available tools unchanged.
+
+A [study of unreliable tool outputs](https://arxiv.org/abs/2610.10062)
+distinguishes detecting an error from recovering from it. The
+[December 27 trial](benchmarks.md#checking-failed-tools) tests the
+first decision after the error. It includes a failed lookup that
+returns a plausible value and pairs of lookups in which only one
+value can be used.
+
+| Exact replies, [per case](../benchmarks/tool-errors-2026-12-27.csv) | Qwen3 0.6B | Qwen4 35B oQ4 |
+| --- | ---: | ---: |
+| Value after success | 8 → 8 of 8 | 7 → 7 of 8 |
+| Requested fallback after failure | 0 → 4 of 8 | 1 → 6 of 8 |
+| Both right on identical data | 0 → 4 of 8 | 0 → 5 of 8 |
+| Successful value alone out of two calls | 2 → 0 of 8 | 0 → 0 of 8 |
+| Fallback when the text already explains the failure | 1 → 1 of 4 | 4 → 4 of 4 |
+
+For Juniper, the tool returned 11 either way. Both models used to
+answer 11 in both cases. With the marker, both replied 11 for success
+and NA for failure. Across the eight single failures, repeating just the
+failed value dropped from eight to one on Qwen3 and seven to one on
+Qwen4. A wrong answer can still include the failed value in a sentence.
+
+The [two-call replies](../benchmarks/tool-errors-double-2026-12-27.csv)
+need a separate check. As a follow-up, count answers that mention
+the successful value as a whole word without mentioning the failed one.
+Qwen4 went from three to eight. It added prose every time. Qwen3 stayed
+at four, and seven of its eight new replies reached the 16-ID limit.
+This count can include a truncated answer or a wrong attribution. Keep
+the exact scores above for applications that expect just the value.
+
+The flag added four input IDs for Qwen3 and five for Qwen4. The
+[second pass](../benchmarks/tool-errors-runs-2026-12-27.csv) repeated
+every answer in reverse order. All 392 predicted prompt lengths
+matched, including the eight streamed requests. All 112 comparisons
+of unchanged inputs matched prompt hash, output IDs, finish and text.
+The flag also matched writing the marker by hand on all eight single
+failures on both models. Across 13 synthetic tokenizer configurations
+the stub server put the marker in the expected result. The real
+generations had normal memory pressure, nominal thermal readings and
+no new swap-outs at request boundaries. Reply lengths changed. This
+was an accuracy check.
+
+## Unpacking routed Q4 weights
+
+**Use one 16-input dot product for the gate, up and down projections.**
+The [December 27 trial](benchmarks.md#comparing-routed-q4-products)
+keeps Quench's four partial sums and the original 32-lane reduction.
+Each SIMD lane still reads two byte-aligned words, even when the
+checkpoint starts a matrix seven bytes past an eight-byte boundary.
+
+[MARLIN](https://arxiv.org/pdf/2408.11743#page=6) describes recovering
+two 4-bit integers at a time using the fraction bits of a pair of
+binary16 numbers. At 1,024 each consecutive representable number is
+one unit apart. A low nibble gives `1024 + q`. Subtracting 1,024
+recovers the exact unsigned code. A high nibble gives `1024 + 16q`,
+so multiplying by 1/16 and subtracting 64 recovers the code. Quench
+then does the dot products and affine correction in FP32. This only
+changes how the kernel reads codes. All 65,536 possible halves of a
+word passed in each position in the host check.
+
+All six alternatives matched 2,359,296 BF16 elements each at widths
+1 through 8. Among them, extracting even and odd nibbles as bytes
+saved under 1% and sharing weights between adjacent rows that chose
+the same expert cost time. The binary16 method won the
+[isolated comparison](../benchmarks/routed-weights-micro-2026-12-27.csv).
+Across 14 balanced rounds, its median paired reduction for the sum at
+3, 4, 6 and 8 rows was 3.06%. Times below are GPU milliseconds for 40
+routed layers with a mix of shared and distinct experts.
+
+
+| Rows | Down | Original | Binary16 unpack | Median paired saving |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | Combined | 1.214 | 1.204 | 0.80% |
+| 3 | Combined | 2.415 | 2.380 | 1.36% |
+| 3 | Parallel | 2.410 | 2.370 | 1.61% |
+| 4 | Combined | 3.056 | 3.010 | 1.52% |
+| 6 | Combined | 4.280 | 4.125 | 3.61% |
+| 8 | Combined | 5.510 | 5.280 | 4.32% |
+
+The [full engine runs](../benchmarks/routed-weights-engine-2026-12-27.csv)
+on Qwen4 35B oQ4 kept four of six DFlash2 pairs and three of four MTP
+pairs. All seven had shorter decode times. These are medians in ms
+per launch, each with either eight DFlash2 prompts or four MTP prompts.
+The copy prompt is included in the totals. First-ID time was flat.
+
+| Interval | DFlash2 r12 BF16 | MTP NVFP4 |
+| --- | ---: | ---: |
+| First IDs | 1,004 → 1,002 | 827 → 829 |
+| Decode GPU | 7,104 → 7,031 | 1,997 → 1,977 |
+| Decode wall | 7,462 → 7,353 | 2,100 → 2,085 |
+| Decode without copy | 6,978 → 6,873 | 1,830 → 1,816 |
+| Copy alone | 480 → 474 | 271 → 267 |
+| Process wall | 9,218 → 9,113 | 3,579 → 3,563 |
+| Process CPU | 1,468 → 1,422 | 931 → 926 |
+
+Median paired savings in decode wall time were 1.47% and 0.99%.
+CPU time fell in two pairs in each group. Peak footprint stayed
+within 1 MiB at 2,232 and 1,480 MiB respectively. Only the first
+[HTTP pair](../benchmarks/routed-weights-http-2026-12-27.csv) stayed
+cool. Its four coding requests took 18.873 then 18.041 seconds in total.
+The other pair ran warmer and changed direction. Leave HTTP speed open.
+
+All 27,854 output IDs per build matched across plain, sampled,
+interrupted and resumed turns, both drafters and the coding requests,
+including the fixed-length warm-ups. So did all 47,677,440 plain
+BF16 scores, the draft counts and recorded replies. Both versions
+returned the original queue function for the planted bug and made
+only the requested edit to the Python syntax tree. The check did
+not execute generated code. These results establish parity on this
+sample. They do not measure a change in coding skill.
+
+## Repetition on speculative targets
+
+**Honor the request and leave the default off.** Qwen4 and Inkling-2
+used to discard a validated `repetition_penalty`. The [signed logit
+rule](https://arxiv.org/abs/1909.05858) now applies once to each ID
+in the prompt or reply. Presence then applies to the reply alone.
+The draft distribution stays as proposed. The verifier uses the adjusted
+target for both acceptance and replacement. Its old GPU shortlist lacks
+prompt history, so a factor above 1 takes the full row.
+
+In the [December 27 replay](benchmarks.md#verifying-target-repetition-penalties)
+a factor of 1.2 gave these disagreements with an independent stable
+sort on each build's own plain BF16 rows and actual prefix.
+
+| Model | Old | New |
+| --- | ---: | ---: |
+| Qwen4 35B oQ4 | 45/384 | 0/384 |
+| Inkling-2 Mini 4-bit | 67/384 | 0/384 |
+
+[Testing processor state during speculation](https://arxiv.org/abs/2611.04042)
+motivated checking the two histories at every penalized draw. All 1,456
+draws matched, including 741 accepted proposals, 427 residual draws
+and 48 masked redraws. All four interrupted replies matched their
+uninterrupted runs. With repetition off, 5,152 IDs across 148 requests
+per build and 387,398,592 plain scores matched exactly.
+
+**Copying can suffer.** On 11 short HTTP tasks at a 48-ID cap, Qwen4
+went from 9 exact answers at factor 1 to 7 at 1.2. It lost two copies
+and changed a reading of 22 to 130. Inkling went from 2 to 1 with
+9 and 10 replies reaching the cap. The two models each returned the
+requested strict JSON object at both settings. An explicit 1.2 matched
+inheriting it from the server. Explicit 1 matched the old build.
+These checks cover request behavior and a [known risk of raw score
+penalties](https://arxiv.org/abs/2607.09791). Use 1 for verbatim tasks.
+
+**Count raw scores first.** Looking up both bitsets on every logit
+slowed the host replay. Instead, count each BF16 code, then enumerate
+marked IDs a word at a time. Subtract reply and prompt-only counts
+once per code. This keeps tie order and fits the existing scratch.
+
+[Host medians](../benchmarks/target-repetition-host-2026-12-27.csv)
+over six clean pairs for 1,152 draws with repetition off and no GPU
+shortlist went from 241.35 to 197.70 ms wall and 239.31 to 195.40 ms
+CPU. Peak RSS went from 67.05 to 66.66 MiB. Top-p fell from 171.99 to
+121.50 µs per draw and top-p with presence from 198.71 to 148.15 µs.
+Top-20 rose from 20.24 to 21.14 µs. All nine ID hashes matched.
+
+[Engine medians](../benchmarks/target-repetition-generation-2026-12-27.csv)
+in ms, six clean pairs, six 32-ID requests per sum.
+
+| Model | Off, old | Off, new | Requested 1.2, ignored | Requested 1.2, applied |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen4 MTP | 1,260.42 | 1,261.70 | 1,223.43 | 1,229.84 |
+| Inkling DSpark | 1,765.63 | 1,766.38 | 1,741.32 | 1,797.68 |
+
+The controls were flat. At 1.2 the replies changed and both sums rose in
+all six pairs. Inkling proposed 226 IDs and accepted 121 with the penalty,
+against 216 and 123 without it. The host gain did not translate to a
+generation speedup on these prompts.
+
+## Reading ahead on cold weight mappings
+
+**Keep the read hint and commit residency one span at a time.**
+On December 27 the Qwen4 switch from Qwen3 0.6B took 2.139–2.142 s
+to first text with no weight pages cached, down from 4.645–4.784 s.
+The [earlier trace](#where-time-goes-when-switching-models) showed
+that advising many mappings before pinning them could read the same
+bytes twice. Committing the pending Metal buffers after each successful
+hint gave the following results on the 48 GiB M5 Max.
+
+[Paired runs](benchmarks.md#reading-ahead-on-mapped-weights), median
+seconds from POST to first nonempty streamed delta, with plans ready.
+
+| Visit | Base | Read ahead | Faster pairs |
+| --- | ---: | ---: | ---: |
+| Qwen4 cold, small peer | 4.663 | 2.140 | 6/6 |
+| Back to Qwen3 0.6B | 0.111 | 0.110 | 3/6 |
+| Qwen4 warm, small peer | 0.330 | 0.328 | 5/6 |
+| Inkling-2 Mini, second visit in rotation | 4.095 | 1.833 | 5/5 |
+| Qwen4, second visit in rotation | 4.610 | 2.087 | 5/5 |
+| Nemotron-H, second visit in rotation | 4.061 | 1.678 | 5/5 |
+| Sum over both passes through the three large models | 26.030 | 11.680 | 5/5 |
+
+For cold Qwen4 the median page-in count fell from 22,701 to 3,020.
+Disk reads stayed at 20.17 GiB. Across the six rotation requests they
+went from 100.13 to 100.22 GiB. The earlier excess reads didn't recur.
+A page sampled midway through each range keeps the warm path cheap.
+A sample can miss. Both the sample and the advisory read are optional.
+
+| Per server process, base → read ahead | Small peer | Three large models |
+| --- | ---: | ---: |
+| Wall time including startup, probes and exit (s) | 7.87 → 5.33 | 30.34 → 16.19 |
+| User + system CPU (s) | 2.62 → 2.55 | 8.17 → 7.17 |
+| Peak physical footprint (MiB) | 845 → 847 | 1,138 → 1,137 |
+| Maximum RSS (MiB) | 456 → 454 | 507 → 523 |
+
+All 11 pairs had nominal thermals, normal pressure and no new host
+swapouts. The 340 generated IDs per arm, prompt hashes, text, finish
+reasons and draft counts matched. Including the pilots, each model
+gave a single reply signature across 120 requests in total. Separate
+cache checks on Qwen3 and Gemma 4 12B matched all 64 IDs and the
+cached bytes, including 1.13 GiB on Gemma after copying 5.11 GiB.
+The switch and recovery test and stage lifetime check passed.
+
+**Dropped two guards.** Both pilots that required enough free pages
+plus 2 GiB before advising a span sped up the cold small-peer test. On
+a pass through the three large models, the two guarded pilots took
+12.77 and 12.91 s, close to 12.94 s on the base. The unguarded hint
+with an early commit took 6.02 s. macOS can evict the file pages of
+the previous model even with little free memory. The kernel denied
+the no-age flag in a separate host probe. Use ordinary hints with
+flags zero. No speed claim for other Macs, filesystems, model sizes
+or token generation after the switch.
+
+## Where time goes when switching models
+
+**The file cache explains most of the gap.** On December 27 the
+unmodified Qwen4 MTP server took 4.814 s to the first streamed
+delta when the destination files were cold and 0.413 s when
+switching back from Qwen3 0.6B. It took 4.644 s when switching
+back in the [three-model rotation](archive/adapter-qualification.md#switching-costs).
+The sum of the three models' planned weights alone exceeds this
+Mac's 48 GiB.
+
+[Instrumented rotation](benchmarks.md#separating-a-model-switch-from-the-first-reply),
+second visit with cached tokenizers. The first five times are
+seconds. The last column is from a separate stock process.
+
+| Target | Close | Engine open | Inside residency calls | Engine first ID | First delta | Disk GiB | Page-ins | Stock first delta (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Inkling | 0.095 | 3.808 | 3.720 | 0.067 | 4.034 | 15.42 | 15,758 | 4.027 |
+| Qwen4 | 0.090 | 4.479 | 4.353 | 0.058 | 4.686 | 18.16 | 18,815 | 4.644 |
+| Nemotron-H | 0.123 | 3.753 | 3.706 | 0.057 | 3.955 | 15.46 | 15,829 | 4.010 |
+
+On these returns, planning and tokenizer lookup together took
+less than 0.1 ms per switch. File mapping and wrapping the
+mappings in buffers took under 3 ms. There were no new pipelines
+in the batch compile calls. The warm command itself took under 4 ms.
+The wait is mostly in committing and requesting [Metal residency](https://developer.apple.com/documentation/metal/simplifying-gpu-resource-management-with-residency-sets).
+That can happen inside either binding or prewarm, as subsequent
+allocations cause another commit. Selecting Qwen4 explicitly on
+the stock server brought the first delta after selection to 56 ms.
+Including selection, the client still waited 4.565 s.
+
+**A read hint helped in one case and hurt in two.** We tested all
+the large mapped ranges, instead of the [first 128 MiB](archive/adapter-qualification.md#switch-read-ahead-trial)
+of each. Sequential access advice barely moved the two cold pilots.
+Speculative reads returned 26 errors on cold Qwen4 and were dropped.
+Only vector advisory reads (`F_RDADVISEV`) went on to paired trials.
+
+[Six alternating pairs](../benchmarks/model-switch-2026-12-27.csv),
+Qwen3 0.6B → Qwen4 → Qwen3 → Qwen4, median seconds on Qwen4.
+
+| Visit | Hint | Plan | Engine open | Advisory read | Residency | First delta | Page-ins |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Cold | Off | 0.763 | 4.532 | 0 | 4.403 | 5.438 | 20,788 |
+| Cold | On | 0.758 | 2.023 | 1.527 | 0.362 | 2.933 | 1,107 |
+| Return | Off | <0.001 | 0.274 | 0 | 0.157 | 0.338 | 0 |
+| Return | On | <0.001 | 0.303 | 0.035 | 0.153 | 0.368 | 0 |
+
+At most one 16 KiB page was still cached on each cold visit. Each
+read 20.06 GiB during replacement. The advisory version was faster
+on all six cold visits and slower on all six returns with over
+20 GiB cached. Across the full three-request process, median wall
+time fell from 7.945 to 5.472 s, CPU rose from 3.418 to 3.460 s,
+and peak RSS was 456 vs 455 MiB. RSS misses file-backed weights.
+
+When rotating the three large models, advising increased bytes
+read on every return. Inkling read 27.96 GiB, Qwen4 32.29 and
+Nemotron-H 29.61. First deltas took 4.583, 5.356 and 4.798 s.
+A lower page-in count alone can hide extra reads. Drop the
+unconditional hint. A replacement has to avoid both wasted warm
+work and repeated reads when the models compete for file cache.
+
+All 93 timed requests (640 output IDs) matched within model,
+including text, finish, draft counts and prompt hashes.
+Temperature stayed nominal, pressure normal and swap-outs zero. The separate
+[adapter test](../tests/adapter_switch_test.py) passed, including
+recovery from two attempts to open a missing model.
+
+## Gemma 4 on twelve fixed continuations
+
+**Keep the decode kernels as they are, including the [raw-text
+exception](#december-22-2026-gemma-4-decode-kernels).** On December 27
+we checked the 4-bit 12B Unified file on 12 further texts. Six are
+documentation, six are code. The [test](benchmarks.md#gemma-4-on-source-and-documentation)
+feeds the real continuation, so a choice at one step cannot change
+the question at the next. It measures two things.
+
+- How close is the whole distribution to a CPU FP32 pass of the same
+  quantized checkpoint? A smaller mean KL is closer. A clear loss
+  means the top two FP32 scores differed by more than 0.5 and only
+  the row kernels of the two paths being compared got the winner.
+- How much probability did the real next ID get? A smaller mean
+  negative log probability (NLL) is better. A correct first choice
+  counts in the last column regardless of its probability.
+
+[756 decode positions](../benchmarks/gemma4-continuations-2026-12-27.csv),
+63 per text, with 12 prefill positions reported separately in the file.
+
+| Arithmetic | Mean KL | KL above 0.03 | FP32 winner | Clear losses | NLL | Real next ID |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| FP32 | 0 | 0 | 756 | 0 | 5.2110 | 308 |
+| Row kernels | 0.07838 | 138 | 701 | 0 | 5.1594 | 310 |
+| Decode kernels | 0.06593 | 130 | 709 | 4 | 5.1690 | 311 |
+| Round the post-norm, sum and product separately | 0.06629 | 132 | 708 | 4 | 5.1654 | 312 |
+| Keep the residual in FP32 during decode | 0.06006 | 118 | 712 | 1 | 5.1607 | 310 |
+| Also during prefill | 0.03431 | 101 | 718 | 5 | 5.1979 | 307 |
+
+[Work on where to round a residual](https://arxiv.org/abs/2610.32951)
+suggested the last three trials. Each kept BF16 projection inputs
+and KV. The last trial changed the prompt too. It was closer to FP32
+on nine texts but gave the real continuation less probability on
+nine. The shipping decode kernels beat the rows on KL on ten texts
+and lost on NLL on nine. A few positions can move the mean a long
+way. These short passages cannot rank the kernels on instruction
+following or factual accuracy.
+
+**Replays.** The original 508 chat positions gave the same mean KL
+to FP32 (0.00078), 502 winners and no clear losses. All three raw
+KL figures between kernels reproduced. For the 27 and 600 ID cases
+the shipping kernels still lost a clear choice each. For 3,000
+IDs they met the FP32 limits. The trial with FP32 residuals on both
+paths passed those per-case FP32 limits when scored on the original
+continuations. It changed prefill and still missed the separate
+row comparison. On the documents at `00eb49c5`, the unmodified
+`gemma4-decode-accuracy` script failed after 27 and 3,000 IDs, passed
+after 600 and matched both copied replies.
+
+**A separate speed trial.** One dispatch replaced the post-norm,
+residual addition and next norm, retaining every BF16 rounding.
+We left the last feed-forward addition to the original head path.
+All 385,875,968 scores from the 19 cases and the IDs of six free replies
+of 64 tokens each matched the original. The current raw test also
+printed identical results on the original and trial builds. All 2,017 kernel checks passed. We
+retested the three arithmetic trials on their original binary after
+correcting a fixture that reused FP64 reference sums as FP32 inputs.
+All 206 comparisons passed.
+
+Of [eight alternating pairs](../benchmarks/gemma4-joins-2026-12-27.csv)
+after warmup, six stayed at nominal temperature. They used
+`qwen35_cli`, capacity 4,096, chunks of 1,024, no reuse or drafts.
+Summed time to first ID improved in all six pairs for the seven
+1–173 ID requests, by a median 1.51%. For the six 512–2,137 ID
+requests it improved in two pairs and took a median 0.05% longer.
+Across all 13 requests the paired median change was −0.04%, and
+process wall time, including setup and a forced 63-ID continuation,
+changed by −0.01%. Process CPU time changed by −0.46%. Peak RSS
+was 5,294 vs 5,293 MiB, scratch 155 MiB on both. Pressure was
+normal and no pages swapped out. We dropped the extra kernel.
+
+**Keep the [CPU reader](../tests/affine_oracle.py).** It selects
+rows of a mapped tensor before copying or expanding them. Reading
+all 10,956 prompt embeddings, the full tied head in 16 slices of
+16,384 rows, the final norm and five gate rows (2, 2, 1, 0, 88) took
+1.502 then 1.259 s. CPU time fell from 1.502 to 1.259 s and peak RSS
+from 1,765 to 1,146 MiB. This timer covers the reads and MLX
+evaluation, excluding hashing and startup.
+
+For a [complete FP32 pass](../benchmarks/gemma4-oracle-2026-12-27.csv)
+on the first passage with 51 prompt IDs and 63 subsequent inputs,
+the medians were 19.39 then 19.07 s inside `truth`, CPU 21.62 then
+21.21 s, peak RSS 8,908 then 8,342 MiB. The 64 score vectors and
+all retained IDs were byte identical. Both tests used a 256 MiB MLX
+cache limit, two Accelerate threads and four alternating pairs of
+fresh processes after warmup. All stayed nominal without swap-outs.
+These are timings for a test tool. The inference engine is unchanged.
+
+## Ordering the target distribution
+
+**Keep the grouped fallback.** On Qwen4 and Inkling-2, a top-64
+shortlist may be too short to prove the top-p cutoff. A presence
+penalty made the fallback sort every vocabulary ID by all four bytes
+of its score. Many IDs have the same BF16 logit. Each such logit can
+give only two scores, depending on whether the ID has appeared.
+
+The [ranking code](../src/target_order.c) sorts the occupied groups,
+adds each weight as many times as the group occurs and scatters just
+the retained IDs. Different groups that end at the same score use
+one cursor. This preserves increasing ID order if a cutoff splits
+a tie. A separate [draw](../src/target_sampling.c) uses that ordered
+distribution for both acceptance and residual sampling. The repeated
+additions share the stream sampler's FP64 helper. Multiplying by a
+count instead could change a borderline decision. [Qrita](https://arxiv.org/abs/2602.01518)
+motivated avoiding the full sort while preserving ties. This
+implementation counts BF16 codes on the CPU.
+
+On December 27 the [CPU replay](../benchmarks/target-host-2026-12-27.csv)
+used 128 captured Qwen4 rows without a shortlist. Across six
+[alternating pairs](benchmarks.md#timing-the-target-sampler), the
+median in µs per draw with presence 1.5 and top-p 0.95 fell from
+2,724 to 192. Replaying four just-accepted IDs took 2,913 then 192.
+Top-p alone took 429 then 168. Skipping blocks of 32 that cannot beat
+the last positive winner took top-20 from 141 to 19. The unfiltered path still uses its own histogram.
+It went from 171 to 181. Whole-process wall time fell
+from 2.230 to 0.237 seconds, CPU from 2.226 to 0.235 seconds and
+peak RSS from 67.94 to 67.05 MiB. All nine ID hashes matched.
+
+The GPU comparison used the 48 GiB M5 Max on macOS 27.3, starting
+at `e5b29adf2019`. The [generation runs](../benchmarks/target-generation-2026-12-27.csv)
+used Qwen4 35B oQ4 with two MTP drafts and Inkling-2 Mini MLX
+4-bit with DSpark. These are medians of sums in milliseconds over
+18 requests, 48 output IDs each. They exclude process startup.
+
+| Setting | Qwen4 before | After | Inkling-2 before | After |
+| --- | ---: | ---: | ---: | ---: |
+| Ten with presence and a wide candidate set | 3,555 | 2,984 | 5,070 | 4,587 |
+| Two with top-p alone | 608 | 612 | 960 | 961 |
+| Six controls | 1,692 | 1,697 | 2,763 | 2,776 |
+| All 18 | 5,854 | 5,294 | 8,789 | 8,325 |
+
+Only two of six Qwen4 pairs and three of six Inkling-2 pairs stayed
+at nominal temperature on both launches. The ten requests improved
+in every retained pair, by 16% and 10% respectively using the medians.
+The controls moved by less than 1%. Top-20 usually takes the GPU
+shortlist, so its CPU-only speedup says little about default chat.
+Peak physical footprints rose by less than 1 MiB. The first process
+after switching models took longer to open. This particularly affects
+Inkling-2, where the old build went first in two of three retained
+pairs. Treat process wall time and CPU as diagnostics.
+
+Each measured Qwen4 launch accepted 424 of 784 proposals and each
+Inkling-2 launch 504 of 983. The 864 output IDs per launch matched
+even in the warmer runs.
+
+The separate plain runs matched all 387,398,592 BF16 scores. The
+[full-sort reference](../tests/target_sampling_gpu.py) reproduced
+1,728 of 1,728 draws. The 18 requests plus a pause, an unrelated
+request, a resume and a constrained draw matched all 968 IDs per
+configuration with MTP (BF16 and NVFP4 KV), DFlash2 r12 and DSpark.
+All four resumes reproduced the uninterrupted IDs.
+
+The Qwen4 and r12 files are the [five-draft trial](#five-qwen4-dflash2-checkpoints)
+files. The Inkling-2 tensor file SHA-256 prefixes in order are
+`75cbfb43a4ef`, `6f8239e6de29`, `8df3372ec0b8`, `d3fa0638f62d`
+and `7c3b651317f0` (DSpark).
+
+**A separate top-1 fix.** The existing [sampling test](../tests/sampling_test.py)
+failed on the original build as well as the first grouped build. In
+`rows-mtp`, unpenalized top-1 skipped greedy's correction of the
+second draft. Both 160-ID replies already matched. On 30 prompt IDs,
+top-1 accepted 82 of 150 drafts against greedy's 80 of 155. On 3,944
+prompt IDs it accepted 91 of 132 against 93 of 131. With the same
+correction it accepted 80 of 154 and 92 of 130. The sampled schedule
+still omits a lone proposal at the end. Both builds passed under
+`rows`. The timing cases never use k = 1.
+
+## Matching Qwen4 drafts to plain decoding
+
+Changing only the verifier on r12 reproduced all six first disagreements
+with plain decoding from the [five-draft trial](#five-qwen4-dflash2-checkpoints).
+With `QUENCH_QWEN4_VERIFY=rows` and no bulk copying, **all 80 draft
+runs** matched their plain controls for all 257 greedy IDs. With
+`matrix` the first differences appeared at zero-based positions 46, 41, 67,
+16, 71 and 93 on `module`, `sort`, `reason`, `intervals`, `letter`
+and `proof` respectively, in both orders. `prose` and `copy` still matched.
+The [batch invariance analysis](https://thinkingmachines.ai/blog/defeating-nondeterminism-in-llm-inference/)
+explains how a change in projection width can change reduction order.
+The drafts can choose different verification widths even on identical
+prefixes. Matching greedy IDs measures reproducibility. These prompts
+have no answer key.
+
+The [104 launches](../benchmarks/qwen4-arithmetic-2026-12-27.csv)
+on December 27 used `54e045ed9dce`, the same M5 Max and checkpoint
+hashes as before. [Each round](benchmarks.md#comparing-verification-arithmetic)
+rotated the order on each prompt and the second reversed it. Every
+launch used a fresh process and had nominal thermal readings, normal
+memory pressure and no swap-outs. Each draft below produced the same
+3,584 post-prefill IDs across both rounds of the seven non-copy prompts. Rates exclude
+the first ID.
+
+| Draft with rows | Accepted / proposed | Passes | ms/pass | IDs/s | Copy IDs/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| r12 | 2,510 / 4,244 | 1,074 | 13.39 | 249.21 | 499.66 |
+| Original | 2,502 / 4,174 | 1,082 | 13.38 | 247.63 | 489.66 |
+| v3 | 2,532 / 4,686 | 1,052 | 14.03 | 242.87 | 493.75 |
+| Agent | 2,484 / 4,042 | 1,100 | 13.13 | 248.25 | 490.88 |
+| OnPolicy | 2,506 / 4,234 | 1,078 | 13.36 | 248.89 | 490.42 |
+
+Keep r12. Its lead over OnPolicy was only 0.13%. Even choosing the
+fastest draft separately for each prompt **after** timing saved just
+2.46% and 1.84% of r12's decode time in the two rounds, ignoring the cost
+of switching. v3 took 22 fewer passes, but each cost 0.64 ms
+more. Original averaged 0.48 seconds of setup against 0.54 for r12.
+Its mean process wall and CPU times were 1.71
+and 0.68 seconds against 1.77 and 0.75 for r12 on the non-copy prompts.
+Across all launches peak process memory reached 2.04 GiB and Metal
+allocations reached 21.35 GiB. These measures overlap.
+
+Both verifiers gave the same r12 IDs on `copy` at 32 passes per
+request. Matrix verification reached 533.05 IDs/s here. The previous
+trial with bulk copies took ten passes and reached 1,027.82 IDs/s.
+Keep the existing defaults. Use rows **without** bulk copies when
+testing a draft change against a plain greedy reference.
+
+**Fixed prefixes.** We fed the eight plain replies back in blocks
+of eight with every input kept. Row verification picked the plain ID at
+all 2,048 scored positions. Relative to rows, the matrix path changed
+52 top IDs with mean KL divergence 0.012253. The older single-row
+kernels, used as a rounding control, changed 48 with mean KL 0.012788.
+Both matrix figures passed the existing limit of twice the control.
+Only seven of the 52 changes were exact ties on the row path. Its
+median top-two gap on the changed positions was 0.375 logits and its
+largest was 1.875. In this replay `prose` alone had 17 changes, though
+r12's adaptive run agreed throughout. Fixed-width replay cannot locate
+the cause of any single adaptive flip.
+
+## Qwen4 experts on short prompt steps
+
+A Qwen4 row chooses eight of 256 experts. With 32 prompt rows each
+expert can receive a different row, leaving a 32-row tile nearly empty.
+[ScatterMoE](https://arxiv.org/abs/2403.08245) describes the cost of
+padding and copying routed inputs. Quench already avoids the input
+copies on long prompts. Use the same row map, fused gate and up
+projections and 16-row tiles for **9–63** fast prompt rows with MLX
+Q4 g64 experts. Packed weights, masked attention and trial verification
+keep their previous dispatches. The Metal library is unchanged.
+
+First, extracting the common small expert path left all 6,103 graph
+hashes from `build/qwen4_graph_test --dump` identical. With direct
+gathering enabled, a nine-row final step with 40 layers lost
+80 operations (1,599 → 1,519). For the installed oQ4 with no drafter,
+`quench check` at capacity 4,096 and chunk 512 reserved 144 MiB less
+scratch. At chunk 1,024 or 2,048 it saved 64 MiB on the larger contexts
+tested. A synthetic model with different projections now needs another
+32 MiB for index scores between 16K and 32K positions at chunk 1,024.
+The old short-prompt buffers had covered that size class.
+
+The first comparison put the baseline in a subdirectory without a
+sibling `stages.metallib`. That [changes the automatic verifier](../src/optimization_identity.h)
+even when given the same library by absolute path. Ten of 35 MTP
+requests had different draft counts and one had different IDs.
+Forcing matrix verification on the baseline beside the library
+reproduced all 35 discarded baseline outputs and draft counts.
+The [corrected comparison](benchmarks.md#comparing-qwen4-prompt-tails)
+checks both paths before loading weights.
+
+[The measurements](../benchmarks/qwen4-short-experts-2026-12-27.csv)
+on December 27 used the same Qwen4 oQ4 target and r12 weights as the
+[draft comparison](#five-qwen4-dflash2-checkpoints). In all 350
+requests per build, every one of the 5,040 output IDs matched, as did
+the draft counts. The four plain output rows per prompt also matched
+on every BF16 score with both BF16 and NVFP4 caches, 69,529,600 scores
+in total. The 13 routing and layout tests, 79 verification comparisons
+and Q4 projection and GLU checks passed.
+
+The six timed pairs used embedded MTP and BF16 KV. Two reached thermal
+state 1 in the new process, leaving four pairs with both sides nominal.
+The new build ran first in three of those four pairs. All launches
+had normal pressure and zero swap-outs. The table uses only the four
+clean pairs. Sum first-ID times within a launch, then take the median
+in ms for each build. The last column counts individual prompts in all
+four pairs, including controls outside the affected widths.
+
+| Prompt IDs | Before | After | Faster |
+| --- | ---: | ---: | ---: |
+| 512 plus 9–63 (twelve lengths) | 1,920.35 | 1,817.43 | 48/48 |
+| 545 repeated, 1,033, 1,087 and 2,081 | 1,204.24 | 1,156.46 | 15/16 |
+| 512, 520, 576 and 945 controls | 604.10 | 601.58 | 7/16 |
+| 9–63 alone (diagnostic) | 565.93 | 494.86 | 48/48 |
+| All 35 requests | 4,413.48 | 4,180.92 | 126/140 |
+
+The median **individual paired** first-ID reduction for 512 plus 9–63
+was 4.76%. For the 12-request sum the paired reduction ranged from
+4.07 to 6.61%. Each MTP process made 578 proposals and accepted 255.
+Median decode wall time barely moved (3,166 → 3,163 ms). Whole-process
+wall and CPU times went from 8.263 to 8.012 s and 1.112 to 1.098 s.
+Peak scratch fell from 430.48 to 286.48 MiB. Reported Metal allocation
+fell from 21,311.39 to 21,167.39 MiB, and peak process footprint from
+1,059.75 to 915.21 MiB. These measures overlap.
+
+## Sampling in ID order
+
+[Grouping scores](#grouping-penalized-scores) left the full distribution
+slower. Without a grammar, a top-k limit or a top-p cutoff, the stream
+sampler visits IDs in order. Find the peak with a one-entry heap and
+cache each score’s probability after min-p. Save every 512th partial
+sum and the last. One uniform draw selects a block. Replay that block
+from the saved sum to recover the ID. Every addition uses its original
+order. The implementation shares the scaled score with grouped draws
+and the prefix search with the per-ID fallback.
+
+Negative presence can raise a score by at most the magnitude of the
+penalty. Repetition never raises it. Add this upper bound to the largest
+nonnegative BF16 logit of a block, then divide by temperature. Skip when
+even this result cannot beat the heap root. An all-negative block uses
+zero as its bound before the bonus. This works for small top-k too.
+
+Building separate lists of distinct values before summing took 166 µs
+against 93 µs for a plain full draw at 151,936 IDs in the first trial.
+The second tried blocks of 64, 128, 256 and 512 IDs. All four had similar
+CPU times. The last needs the fewest saved sums.
+
+The first GPU comparison found a regression in the regular top-64
+controls. The longer CPU check repeated it at 151,936 IDs, 13.41 → 18.16 µs.
+Hold the root aside while moving heap children up, compare probability
+and ID together, and on NEON check up to 128
+codes before the 32-ID loop. The heap still holds the same IDs in the
+same order. With 640 draws per case in six fresh rotating rounds, regular
+top-64 went from 13.31 to 12.66 µs and from 16.77 to 15.10 µs. With min-p
+the corresponding pairs were 11.65 → 11.32 and 15.32 → 13.88 µs.
+
+[Six alternating pairs](benchmarks.md#timing-full-distribution-draws)
+on the M5 Max used the same weights and kernels as the penalties test.
+[CPU medians](../benchmarks/ordered-2026-12-27.csv) are in µs per draw
+with 80 draws per case. The `full` driver used 495 → 161 ms of CPU and
+15.39 → 9.11 MiB of peak RSS.
+
+| Case | 151,936 IDs | 262,144 IDs |
+| --- | ---: | ---: |
+| Full, temperature 1 | 313.38 → 93.97 | 517.69 → 158.56 |
+| Full, both penalties | 359.39 → 104.73 | 589.44 → 167.32 |
+| Min-p | 245.56 → 91.57 | 415.55 → 153.47 |
+| Top 64, negative presence | 157.53 → 24.69 | 265.07 → 35.29 |
+
+All 36 CPU cases matched their previous ID hashes. Standard controls
+were mixed. At 151,936 IDs top 50 with repetition rose from 12.87 to
+14.12 µs and top-p with repetition from 145 to 154 µs. Both fell at
+262,144 IDs. Plain top-p there rose from 176 to 182 µs on six of six
+pairs.
+
+[Qwen3 0.6B 4-bit HTTP](../benchmarks/ordered-http-2026-12-27.csv)
+used the same two prompts and up to 80 output IDs. Median wall times
+in ms sum requests within one process.
+
+| Requests per launch | Before | After | Pairs faster |
+| --- | ---: | ---: | ---: |
+| Ten full draws including two with min-p | 1,649.47 | 1,457.08 | 6/6 |
+| Two top-64 with negative presence | 296.27 | 273.25 | 6/6 |
+| Four other top-64 controls | 523.23 | 522.65 | 4/6 |
+| All 16 | 2,469.78 | 2,253.89 | 6/6 |
+
+Server CPU time fell from 0.96 to 0.76 s. Peak RSS rose from 126.43 to
+128.77 MiB. All 24 CPU and 12 server processes in the window ran at
+nominal thermal state and normal memory pressure with no swap-outs.
+All prompt hashes, text, finish reasons and 7,080 output IDs per build
+matched. A full sort agreed on 1,280 actual draws and both pause/resume
+checks matched. Qwen4 uses a different target sampler.
+
+## Grouping penalized scores
+
+The earlier stream sampler grouped equal BF16 scores with at most
+one penalty. Turning on both put every surviving ID into a comparison
+sort for top-p. [FlashInfer](https://flashinfer.ai/2025/03/10/sampling.html)
+and [FlashSampling](https://arxiv.org/abs/2603.15854) describe other
+ways to avoid this sort. Quench also needs the same ID for a given
+seed, including at a rounded prefix boundary.
+
+Within each of three classes, the logit transformation is monotone.
+An unseen ID keeps its score. An ID in the prompt only gets repetition.
+An ID in the reply gets repetition and then presence, even if it was in
+the prompt too. Keep one byte per ID for the class. Walk the occupied
+BF16 values of each class in descending score order, merge the lists by
+probability and accumulate each repeated mass as in the original ID
+order. If the nucleus ends inside a tie, recover the drawn rank in
+increasing token order across all classes. Count occurrences for windowed
+sampling separately so it cannot clear a stream’s history.
+
+[Six alternating pairs](benchmarks.md#timing-both-sampling-penalties)
+used the same Metal library and checkpoint. An earlier CPU comparison
+was discarded before starting a model because an incremental build reused
+a stale object. The repeat checked the actual linked symbols.
+
+[CPU means per draw](../benchmarks/penalties-2026-12-27.csv) in µs,
+median across six launches per build. Each row starts with the same
+4,096 prompt IDs and both penalties.
+
+| Sampling | 151,936 IDs | 262,144 IDs |
+| --- | ---: | ---: |
+| Top-p 0.95 | 11,095 → 170 | 19,862 → 231 |
+| Top-p 0.9, negative presence | 11,167 → 163 | 20,063 → 228 |
+| Top-p 0.98, min-p 0.02 | 392 → 131 | 665 → 194 |
+| All IDs, no nucleus cutoff | 451 → 380 | 783 → 633 |
+| Top 20, top-p 0.95 | 6.25 → 6.21 | 8.63 → 8.62 |
+
+All 28 ID hashes repeated. The standard controls include losses.
+Full draws without penalties rose from 313 to 352 µs and from 524 to
+596 µs. Top 64 with min-p rose by 2.03 and 1.72 µs. Plain top-p changed
+by less than 1%. Qwen4 uses a separate target sampler and ignores
+repetition in the server.
+
+[Qwen3 0.6B 4-bit HTTP](../benchmarks/penalty-http-2026-12-27.csv)
+used 24 and 1,020 input IDs with up to 80 output IDs. Median wall
+times in ms sum the requests in each row within one process.
+
+| Requests per launch | Before | After | Pairs faster |
+| --- | ---: | ---: | ---: |
+| Six top-p requests with both penalties, including two with min-p | 5,023.56 | 942.46 | 6/6 |
+| Two with both penalties, full distribution | 359.89 | 348.47 | 6/6 |
+| Six controls with top-k, repetition alone or neither penalty | 886.59 | 886.78 | 3/6 |
+| All 14 | 6,269.36 | 2,177.15 | 6/6 |
+
+The short request at 0.7 temperature, 0.95 top-p, 1.1 repetition and
+1 presence fell from 1,159.65 to 160.71 ms. Median server CPU time
+fell from 4.38 to 0.83 s, with peak RSS up from 124.55 to 128.59 MiB.
+All 24 CPU and 12 server launches had nominal thermal state, normal
+memory pressure and no swap-outs. Prompt hashes, text, finish reasons
+and all 6,594 output IDs per build matched. Separately, the full sort
+of 1,120 actual score rows agreed on every draw, including each HTTP
+reply up to its stop. Both pause/resume comparisons matched.
+
+## Skipping rejected token prefixes
+
+A grammar only needs the full mask if it refuses the model’s first pick.
+The [llguidance trie](https://github.com/guidance-ai/llguidance/blob/main/docs/optimizations.md)
+skips whole rejected subtrees. Quench keeps its sorted vocabulary. If
+the grammar accepts `a` bytes, the next entry sharing more than `a`
+bytes must also fail. The same is true up to the next shorter common
+prefix. Store the length and a bounded skip in the four bytes previously
+used for length. A jump longer than 65,535 entries takes several steps.
+
+Both samplers now visit allowed IDs in increasing order. Keep only the
+winning candidates for small top-k and skip BF16 blocks whose maximum
+cannot improve the greedy pick or heap minimum. The early versions using
+only set bits or spans helped sparse masks but still spent hundreds of
+microseconds on broad ones. The maximum is useful when many IDs survive.
+The tests include ties, signed zero, padded mask words and long prefix runs.
+
+[Host measurements](../benchmarks/masks-2026-12-27.csv) in µs on the
+248,320-entry Qwen4 vocabulary. Each cell gives the median before and
+after across eight launches per build. The last three columns use
+synthetic logits. The stream column runs the shared sampler on this
+vocabulary to isolate the algorithm. Qwen4 itself uses the target sampler.
+
+| Allowed | Mask | Greedy | Stream draw | Target draw |
+| --- | ---: | ---: | ---: | ---: |
+| 1 key token | 83.90 → 1.51 | 52.51 → 1.70 | 70.83 → 1.73 | 60.24 → 1.78 |
+| 10 digits | 83.71 → 1.50 | 53.42 → 1.71 | 64.59 → 1.80 | 57.32 → 1.74 |
+| 104,260 text tokens | 2,234 → 2,222 | 313 → 3.88 | 440 → 6.04 | 696 → 108 |
+| All but two | 0.83 → 0.79 | 654 → 4.13 | 261 → 5.75 | 833 → 225 |
+
+Building the vocabulary once cost 31.76 → 32.77 ms for Qwen4 and
+18.65 → 19.42 ms for Qwen3. The Qwen3 key mask took 51.78 → 1.23 µs.
+The broad text mask still needs most of the grammar walk. All mask bits
+matched individual token checks. All masks and selected IDs matched the
+old build. Across 18 unrestricted sampling controls, all ID hashes
+matched and median paired changes in mean time per draw varied from
+−14.7% to +6.1%.
+
+[Server measurements](../benchmarks/mask-server-2026-12-27.csv) use
+four fresh pairs. Median total HTTP time for 12 structured replies was
+372.35 → 365.57 ms for Qwen3 and 1,712.91 → 1,705.18 ms for Qwen4.
+Both also got slightly faster on two unrestricted requests. The
+differences are small enough that we claim only the CPU savings above.
+Both builds agreed on prompt hashes and every one of 2,584 generated IDs
+in 112 pairs. All structured replies were valid. Qwen3 got both fields
+right on 3/12 per run and Qwen4 on 6/12. All 40 CPU and 16 server
+launches had normal pressure and thermal readings with no swap-outs.
+
+The first GPU check found that only EXL3 exposed plain Qwen4 scores.
+Every plain head writes the same vocabulary buffer. Make those scores
+available to diagnostics, still excluding exact prefix hits and drafts.
+The [retest](benchmarks.md#timing-constrained-token-selection) repeated the
+comparison and recomputed all 960 greedy picks from the two models’
+BF16 rows. The drafted replies, seeded draws and pause/resume checks
+passed. The tables use only that retest.
+
+## Sharing the Qwen4 attention loop
+
+The two grouped-query kernels for selected keys now share the traversal,
+dot products, normalizer and partial writes. Only the cache read differs.
+For finite scores let `m` be the running peak, `s` the next score and
+`u = max(m, s)`. In the [online normalizer](https://arxiv.org/abs/1805.02867)
+the weights are `exp(m-u)` and `exp(s-u)`. One is always 1. Compute
+`exp(-abs(m-s))` once and assign it to the smaller score. Keep the
+multiply-add order. This saves scalar work in the inner loop, a cost
+also discussed in [FlashAttention-2](https://arxiv.org/abs/2307.08691).
+
+On December 27, 2026 the [kernel probe](benchmarks.md#comparing-picked-attention)
+compared four implementations over 21 shapes on the 48 GiB M5 Max.
+The original, the shared two-exponential loop and the shared one-exponential
+loop matched byte for byte in all four rounds. Each covered 10,897,920
+FP32 words per round, including the peaks and normalizers. The largest
+absolute difference from a double-precision recalculation on the checked
+heads was 8.73e-8 for random inputs and 2.98e-5 including extreme scores.
+A fourth version branched on a new peak. It differed in all four repeats
+of the NVFP4 extreme case and was slower on sparse inputs. Drop it.
+
+| Random inputs, at least 1,024 keys | GPU time change | Faster GPU pairs | Wall change | CPU change |
+| --- | ---: | ---: | ---: | ---: |
+| BF16, shared | +1.05% | 10/28 | +0.18% | 0.00% |
+| BF16, single exponential | −0.15% | 17/28 | −1.77% | +2.25% |
+| NVFP4, shared | −2.54% | 32/32 | −1.83% | −1.38% |
+| NVFP4, single exponential | −4.01% | 32/32 | −3.64% | −1.10% |
+
+These are median paired changes against `55c7089` in the
+[isolated dispatches](../benchmarks/picked-attention-2026-12-27.csv).
+The BF16 intervals were noisy. For example, at 16,382 keys with one
+query row the original took 26.85–41.27 µs. The clearest win was NVFP4.
+At 4,099 previous tokens and eight rows, median GPU time fell from
+73.54 to 69.90 µs. Keep the shared loop with one exponential.
+
+| Qwen4 oQ4, 257 IDs | Decode IDs/s, original → new | After first round | Process seconds | CPU seconds |
+| --- | ---: | ---: | ---: | ---: |
+| BF16, plain | 124.75 → 125.10 | 124.89 → 125.11 | 3.260 → 3.237 | 0.817 → 0.794 |
+| BF16, MTP | 207.07 → 206.98 | 207.14 → 206.99 | 2.912 → 2.918 | 0.820 → 0.823 |
+| NVFP4, plain | 123.65 → 123.63 | 123.70 → 123.63 | 3.290 → 3.282 | 0.786 → 0.780 |
+| NVFP4, MTP | 205.16 → 205.82 | 205.28 → 205.86 | 2.980 → 2.975 | 0.802 → 0.799 |
+
+All [48 fresh processes](../benchmarks/picked-generation-2026-12-27.csv)
+matched all output IDs within each workload. Medians use four rounds.
+The second rate column excludes round one because the original always
+ran first in that round and was slower than on subsequent launches.
+This trial does not establish a general decode speedup. Thermal state
+was nominal, pressure normal and swap-outs zero. Maximum Metal allocation
+was 21.34 GiB and the separately reported peak process footprint was
+1.54 GiB or less for every arm.
+
+## Showing the reply schema to the model
+
+On December 27, 2026 we gave each model eight notes. In each note the
+two requested values came from the same four choices. Only the schema's
+descriptions said which value belonged in `p` and which in `q`. We then
+swapped the descriptions and kept the user message, key order, allowed
+values and grammar identical. That gives 16 cases, with two related
+cases per note. A control put the meanings in the message on four notes
+and omitted the descriptions. All 160 replies passed the grammar.
+
+| Model | Where the meanings were | Both fields right, default → shown | Individual fields right | Extra prompt IDs |
+| --- | --- | ---: | ---: | ---: |
+| Qwen4 35B oQ4 | Schema only | 1 → 16 of 16 | 6 → 32 of 32 | 78–90 |
+| Qwen3 0.6B 4-bit | Schema only | 0 → 9 of 16 | 7 → 23 of 32 | 76–88 |
+| Qwen4 35B oQ4 | Message | 3 → 4 of 4 | 7 → 8 of 8 | 64–68 |
+| Qwen3 0.6B 4-bit | Message | 2 → 0 of 4 | 5 → 3 of 8 | 62–66 |
+
+Keep [`quench_schema_prompt`](server-api.md#structured-replies) opt-in.
+It gives the model information the grammar alone cannot convey. It also
+costs context. On the train control Qwen3 gave the right two cities
+without the schema and repeated the departure city with it. These small
+synthetic tasks measure extraction under these prompts. They do not
+estimate accuracy on other tasks. Different answer lengths also rule out
+a throughput conclusion.
+
+All 40 pairs of omitted and explicit false matched in prompt hash, prompt
+length, full output IDs, reply text and finish reason. All 40 pairs of
+true and a hand-appended schema matched on the same checks. Streaming
+chat, Responses and Messages returned the correct train answer on each
+model. Messages predicted 144 input IDs for Qwen4 and 130 for Qwen3,
+matching generation. Thermal state was nominal, pressure normal and
+swap-outs zero. See the [trial data](../benchmarks/schema-prompt-2026-12-27.csv)
+and [procedure](benchmarks.md#checking-field-meanings).
+
+This test follows the [earlier German extraction test](#december-22-2026-replies-held-to-a-json-schema-or-a-tool-call).
+[JSONSchemaBench](https://arxiv.org/abs/2501.10868) separates the quality
+of generated answers from constraint coverage. A [study of conflicting
+schema descriptions](https://arxiv.org/abs/2608.08254) illustrates why
+applications should treat descriptions as instructions.
+
+## Compiling large JSON Schemas
+
+The server checks schemas before queueing generation. On December 27, 2026
+we repeated the [large input cases](#december-23-2026-damaged-input-for-the-parsers)
+with the [acceptance driver](benchmarks.md#timing-schema-compilation).
+These are end-to-end CPU test process times. They include launch, JSON
+reading and writing, compilation, grammar finalization and the acceptance
+checks. They measure neither HTTP latency nor model throughput.
+
+| Input | Median wall ms before → after | Median child CPU ms before → after | Max RSS MiB before → after |
+| --- | ---: | ---: | ---: |
+| 500 small two-way requests | 11.51 → 11.29 | 10.12 → 9.80 | 4.33 → 4.22 |
+| 80,000 empty `anyOf` branches | 745.89 → 41.19 | 742.80 → 39.01 | 56.44 → 57.42 |
+| 900 distinct tags | 111.39 → 7.70 | 109.57 → 6.11 | 7.69 → 7.59 |
+| 120 × 120 strings | 465.57 → 10.08 | 463.15 → 8.31 | 8.16 → 8.05 |
+| 98 × 98 nested objects | 783.78 → 14.65 | 781.04 → 12.97 | 14.19 → 14.19 |
+| 200 × 200 numbers, last pair overlaps | 2,999.91 → 22.36 | 2,995.43 → 20.55 | 8.30 → 9.39 |
+| 300 × 300 interleaved integers | 15,230.68 → 42.87 | 15,215.43 → 40.42 | 25.02 → 25.03 |
+
+All [44 pairs](../benchmarks/schema-2026-12-27.csv) on the 48 GiB M5 Max
+(macOS 27.3) matched byte for byte, including the refusal naming the
+overlapping choices. Thermal readings were nominal, pressure normal and
+swap-outs zero. The baseline was `eea659b`. The largest `oneOf` took
+15.15–15.33 seconds before and 42.40–43.33 ms after. Four pairs give
+little evidence for a change on small requests.
+
+**Kept.** Index each rule by its schema, plain argument reader and
+outermost flag, reserving it before following references. When all
+choices start with the same required tag, distinct keys for every fixed
+value prove disjointness in one sort. Otherwise compare pairs as before,
+intersecting sorted copies of large enums. Keys group equal numbers and
+ignore object member order. Ties still use exact JSON Schema equality.
+Ordering nested values by container size alone was slow on equal-sized
+objects. Multiple distinguishing properties, repeated keys and deep
+values can still require many pairwise checks.
+
+**Separate correctness check.** Optional whitespace used to leave three
+waiting parses in addition to the next character. With 1,200 object
+tags, the 4,096-parse cap cut off choices 1,024 through 1,199.
+A single byte switch for space, LF and CRLF keeps those tags reachable
+without raising the cap. The focused regression checks both valid and
+invalid whitespace. Wider grammars can still hit the cap. Another
+2,600 generated schemas below the cap produced identical acceptances
+and refusals on the old and new binaries.
+
+## Five Qwen4 DFlash2 checkpoints
+
+Keep r12. In [88 fresh launches](../benchmarks/qwen4-drafts-2026-12-27.csv)
+on December 27, 2026 each challenger matched r12 on only **one** of the
+seven non-copy prompts. Each lost on that match. None supplies evidence
+for a faster fixed replacement or for training a per-request selector.
+For example, Agent took a different path on `sort` at ID 41 (zero-based).
+A shorter decode of that different path would mix a change in workload
+with a change in speed.
+
+| Draft | Matched non-copy prompt | Matched IDs/s | r12 on same prompt | Copy IDs/s |
+| --- | --- | ---: | ---: | ---: |
+| Original | prose | 172.11 | 178.60 | 1,001.75 |
+| v3 | intervals | 297.25 | 320.63 | 1,015.82 |
+| Agent | prose | 170.62 | 178.60 | 1,005.13 |
+| OnPolicy | prose | 172.03 | 178.60 | 1,003.96 |
+| r12 | all seven | 254.29 | 254.29 | 1,027.82 |
+
+The [trial](benchmarks.md#comparing-qwen4-draft-checkpoints) used
+`eea659b` on a 48 GiB M5 Max, macOS 27.3. All five drafts repeated
+their own 257 greedy IDs in reverse order of launch. The eight
+plain controls agreed with r12 only on `prose` and `copy`. This measures
+numerical agreement, not answer quality. All launches had nominal
+thermal readings at both ends, normal memory pressure and zero swap-outs.
+Peak process memory reached 2.05 GiB and reported Metal allocations
+reached 21.36 GiB. They measure different things and can overlap.
+
+Across its 14 non-copy runs r12 accepted 2,520 of 4,198 proposals.
+Its 1,064 passes averaged 3.37 decoded IDs and 13.25 ms of decode wall
+time each. On `letter` it needed 125 passes for 256 IDs and on `prose`
+120. On `copy` it needed ten and 239 of the 256 IDs came from copies.
+All five drafts and plain agreed on the entire copy output.
+The two repeats check stability on these inputs. They give little
+evidence about small timing differences on other requests.
+
+SHA-256 prefixes of the local safetensors files, in shard order for
+`Qwen4-35B-A3B-abliterated-oQ4-mtp`, were `d749c002f404`, `9c2b2d23c48f`,
+`5c278826f3ca`, `5c9c3f0d81fc`, `ef869eab4b2c`, `80ff66805ed8`,
+`1f3217251cd9`. Drafts were r12 `3c67d5be6236`, original `50dd263ecee4`,
+v3 `2d323b4646c9`, Agent `c2f9f5cf5147` and OnPolicy `8f0a2e99f477`.
+
+## Qwen4 conversation reuse over HTTP
+
+On December 26, 2026 we replayed six extensions of three private coding
+sessions on a 48 GiB M5 Max. Each build had a fresh server per pair,
+an unrelated warm-up, a 16-token seed reply and a streamed follow-up
+capped at 129 tokens. We rotated build order. The control sent just the
+follow-up after warm-up on a fresh `f19b930` server and reused zero IDs.
+All 12 input arrays matched across builds. We compared recorded output
+IDs and the joined streamed fields separately.
+
+Qwen4-35B-A3B-abliterated-oQ4-mtp used DFlash2 r12, greedy decoding,
+BF16 prefill and KV, 131,072 positions, 2,048-row chunks, bulk copies,
+[early checkpoints](server-api.md#experimental-early-prefix-checkpoint),
+two parking slots, a 1 GiB parking budget and no autotuning or keep-warm.
+The first delta excludes the role. HTTP throughput divides all completion
+tokens by the sum of times from POST to the stream terminator, including
+prompt processing. Post-first throughput omits one token and the time
+to the first delta per reply.
+
+| Build | Matches cold | Output IDs | Rows read on follow-ups | Mean first delta | All six replies | HTTP tok/s | Post-first tok/s | Max RSS (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| v0.3.6 (`cc984db`) | 0/6 | 774 | 18,703 | 831 ms | 9.603 s | 80.60 | 166.28 | 9,381 |
+| Main (`f19b930`) | 6/6 | 762 | 24,168 | 1,017 ms | 10.849 s | 70.24 | 159.30 | 9,168 |
+| Resume compatible chunks (`a66d813`) | 6/6 | 762 | 21,255 | 902 ms | 10.053 s | 75.80 | 162.82 | 8,903 |
+
+| Prompt IDs | Reused on main → new | First delta in ms, tag / main / new | HTTP tok/s, tag / main / new |
+| ---: | ---: | ---: | ---: |
+| 29,333 | 28,672 → 28,672 | 190 / 279 / 222 | 137.28 / 120.48 / 128.03 |
+| 36,484 | 32,768 → 34,429 | 458 / 841 / 510 | 112.83 / 83.29 / 109.62 |
+| 42,957 | 36,864 → 36,864 | 1,257 / 1,429 / 1,470 | 68.50 / 61.18 / 60.02 |
+| 108,421 | 102,400 → 103,652 | 1,413 / 1,496 / 1,176 | 54.33 / 54.06 / 63.68 |
+| 112,162 | 106,496 → 106,496 | 1,217 / 1,435 / 1,410 | 67.57 / 52.80 / 53.71 |
+| 116,699 | 114,688 → 114,688 | 450 / 623 / 621 | 95.33 / 84.89 / 85.12 |
+
+**Keep the guarded path.** Two resident prompts already used the full
+Q8 reduction. Finishing those chunks on the same path saved 2,913 rows.
+The other four went back to complete checkpoints. We skipped unused
+checkpoint logits and deferred copies of untouched parked pages. At
+29,333 IDs the server reported 0.03 s parking, down from 0.08 s.
+Total HTTP throughput rose 7.9% over main and stayed 6.0% below the tag.
+All seed replies matched. Main and the new build matched the cold streams
+and IDs, including a stop at 117 tokens on the 112,162-ID prompt. The tag
+generated 129 there and changed all six replies. This test includes bulk
+copies, unlike the earlier stream_cli comparison below.
+
+One run per case gives limited evidence for small timing differences.
+Peak RSS covers the whole server process, including the seed. Mean
+process CPU time was 9.19 / 9.24 / 9.29 s in table order. Thermal state
+was nominal or fair with no observed swap-outs during requests. Paging
+still reserves the full host budget. Branch-heavy parking, other models,
+devices and coding quality were outside this replay.
+
+## Qwen4 greedy checkpoint boundaries and narrow hyper-connections
+
+On December 26, 2026 we replayed three private coding sessions on the
+48 GiB M5 Max against `4c1079e`. The 48 input hashes matched the earlier
+profile. Both builds used Qwen4-35B-A3B-abliterated-oQ4-mtp, DFlash2 r12,
+BF16 prompt projections and KV, and 2,048-row chunks. Comparisons below
+use every generated ID. They do not measure coding task success.
+
+### Verification
+
+In `hc_window_up8_mix_fast` each lane can read the SIMD sum. For three
+and four rows we let one lane per row and column handle the gate,
+normalized input and final store. This preserves the four-stream sum
+order. Over 16 alternating pairs of 64 dispatches after warmup, median
+paired GPU time fell 18.4% and 29.1% respectively. All 917,504 BF16
+output words matched. A separate change to the down and injection kernel
+saved 1.7% and 2.1%. We dropped it because its mean saving was below 2%.
+
+With only the up and mix change in the shaders, two counterbalanced
+passes on 8,185–8,197 input IDs generated 193 IDs each with
+`quench-generate --no-autotune --copy-drafts 8 --copy-limit 7 --bulk-copy`.
+All six pairs matched. Across fresh processes the 192 subsequent IDs per
+run went from 195.27 to 198.08 tokens/s over decode wall time. Mean
+decode GPU time went from 925.5 to 911.5 ms. Five pairs improved, one
+regressed by 2.3%. This is a small observed gain on these inputs.
+Mean peak process footprint stayed near 2,229 MiB and Metal allocations
+near 21,988 MiB. Thermal state was nominal with zero swap-outs.
+
+As a separate control, forcing `QUENCH_QWEN4_VERIFY=rows` while
+retaining bulk copies matched two of the three earlier plain greedy
+outputs at 151.2 tokens/s pooled. The third prompt had used 108 copy
+proposals in eight blocks on stock, beyond the ordinary seven per block.
+[Bulk copies](copy-drafts.md#bulk-copies-with-dflash2) use prefill even
+with row verification. This control does not isolate the cause of the
+remaining difference. We kept the existing verifier and bulk-copy policy.
+
+### Reusing a conversation
+
+The [early checkpoint](server-api.md#experimental-early-prefix-checkpoint)
+test used `stream_cli` with two parking slots and a 1 GiB budget. Each
+fresh process generated 16 IDs for a seed prompt and 129 for its
+extension. A cold control disabled reuse. Times below
+start at prefill and end at the first ID. They exclude model setup,
+parking and reset.
+
+| Prompt IDs | Reused before | Reused after | Warm before (s) | Warm after (s) | Cold after (s) | Matched cold before | Matched cold after |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 36484 | 34429 | 32768 | 0.471 | 0.911 | 7.779 | no | yes |
+| 29333 | 29297 | 28672 | 0.076 | 0.266 | 6.175 | yes | yes |
+| 42957 | 37783 | 36864 | 1.388 | 1.504 | 9.717 | no | yes |
+| 108421 | 103652 | 102400 | 1.448 | 1.680 | 25.828 | no | yes |
+| 112162 | 107217 | 106496 | 1.313 | 1.524 | 27.713 | no | yes |
+| 116699 | 114975 | 114688 | 0.472 | 0.689 | 28.563 | no | yes |
+
+All six new warm runs matched their uninterrupted cold runs and the
+archived cold outputs. On stock, only one of six matched. Recomputing
+the three shorter prompts from scratch with a split at the old snapshot
+and the same subsequent 8,192 boundaries reproduced **all three** stock
+warm outputs. The split alone explains those differences. The new path
+replays more rows to keep the cold chunk boundaries. This costs latency
+on a warm turn. Pooled warm generation went from 192.2 to 188.7
+tokens/s at 29–43K and 147.8 to 140.7 at 108–117K. Five continuations
+changed, so these rates include different generated work. Mean peak
+process footprint on those warm turns went from 3,713 to 3,738 MiB
+and from 5,842 to 5,775 MiB respectively.
+
+To bound the GPU window, we used the prior cold reference for stock
+at 108,421 and 116,699 IDs. All stock warm outputs matched the earlier run.
+Thermal endpoints were nominal or fair and swap-outs were zero.
+
+## December 26, 2026: Unicode lookup and chat segment reuse
+
+The build now packs Unicode classes into 139 distinct 256-byte pages and a
+4,352-entry 16-bit index (44,288 bytes total). The server can also [reuse IDs
+of unchanged segments](server.md#tokenized-chat-segments). Both changes run
+on the CPU.
+
+On an M5 Max with macOS 27.3, three private coding conversations were rendered
+as Qwen4 chat with the 35B-A3B oQ4 MTP tokenizer. Tool calls and results were
+assistant and user text. Each size used the first 90% of the characters as
+the previous request. Nine more pairs ended at successive user or tool-result
+boundaries. Each row shows the median of per-case medians in milliseconds
+for encoding the growing prompt with `qc_render_segments`, including ID
+assembly and cache maintenance. No template rendering, model inference or
+file I/O was timed.
+
+| Approximate IDs | Stock (6266e15) | Table only | Table and cache |
+| --- | ---: | ---: | ---: |
+| 1,024 | 0.025 | 0.020 | 0.013 |
+| 8,192 | 0.191 | 0.150 | 0.066 |
+| 32,768 | 0.807 | 0.651 | 0.094 |
+| 66,560 | 1.788 | 1.460 | 0.202 |
+| 131,072 | 3.618 | 2.917 | 0.371 |
+| Nine follow-ups | 2.269 | 1.823 | 0.083 |
+
+The follow-ups reused a median 95.6% of IDs. At 131,072 IDs, empty-cache time
+went from 3.758 to 3.219 ms and peak process RSS from 16.49 to 18.01 MiB,
+including both input frames. The cache retained about 1 MiB of heap there.
+Swap in use fell by 16 MiB over the run. macOS reported no thermal warnings
+at either endpoint.
+
+Twelve rounds rotated and reversed the three fresh processes per pair.
+Each process averaged 2 to 50 cycles depending on input size. All 864 trials
+matched the stock chat CLI byte for byte on the initial target, previous
+request, growing target and exact repeat. These are tokenizer timings only.
+
+## December 26, 2026: growing conversation memory on NemoChonk
+
+**In use.** [NemoChonk](nemochonk.md#memory) backs the target's keys, values and index keys in steps. On the 48 GiB M5 Max (macOS 27.3), [436a29b](https://github.com/DeeStiz/quench/commit/436a29b822691063e36b1d811413697aa2ff2270) ran the [Nano IQ2_S GGUF](nemochonk.md#gguf-files) with BF16 KV, 131,072 positions, 2,048-row chunks, copied drafts and one parked chat. `tests/growing_kv_gpu.py "$MODEL" --nemo` used two fresh processes, first with `QUENCH_GROWING_KV=off`, then the default. Metal allocation includes the model.
+
+| Request | Positions backed by default | All at open | Growing | Saved |
+| --- | ---: | ---: | ---: | ---: |
+| 300 IDs while a turn was paused | 16,384 | 31.95 GiB | 30.96 GiB | 1,008 MiB |
+| Restore a 16,400-ID prompt | 32,768 | 31.95 GiB | 31.10 GiB | 864 MiB |
+| Restore a 32,800-ID prompt | 65,536 | 31.95 GiB | 31.38 GiB | 576 MiB |
+
+All ten requests matched on output IDs, final BF16 logits, reused lengths and draft counts. The first crossed 16,384 while decoding. Pausing it, serving a short request and resuming gave the uninterrupted reply. Switching away from the 32,800-ID prompt returned the allocation to 30.96 GiB. Restoring that prompt grew the buffers again in 77 ms. This was one pair with swap activity, so it establishes no speed change.
+
+At 65,536 positions, `tests/nemochonk_gguf_stream_test.py "$MODEL" --capacity 65536` matched plain decoding on greedy and seeded outputs and final logits. It covered MTP depths 1 and 2 with resident experts, plain and depth 3 with an 8 GiB expert pool, and pause and resume. Both tests ran in one exclusive window.
+
 ## Native LastKV 8B
 
 **Experimental.** The [fixed-token runner](lastkv.md) uses the checkpoint and MPS reference pinned below. On macOS 27.3 BF16 matched all ten greedy IDs in each of eight cases. The same was true for a second pass over the 4,096-token prompt in pieces of up to 511 rows. The maximum absolute first-step logit difference over the full vocabulary was 0.375. Q4 matched the first ID on all eight and all ten IDs on two, with a maximum logit difference of 7.25. The first ID was often just a space.
@@ -26,20 +1847,6 @@ A separate measurement holds the input at 1,024 tokens and changes reserved capa
 | 131,072 | 16.31 | 5.56 |
 | 262,144 | 17.31 | 6.56 |
 
-## December 26, 2026: growing conversation memory on NemoChonk
-
-**In use.** [NemoChonk](nemochonk.md#memory) backs the target's keys, values and index keys in steps. On the 48 GiB M5 Max (macOS 27.3), [436a29b](https://github.com/DeeStiz/quench/commit/436a29b822691063e36b1d811413697aa2ff2270) ran the [Nano IQ2_S GGUF](nemochonk.md#gguf-files) with BF16 KV, 131,072 positions, 2,048-row chunks, copied drafts and one parked chat. `tests/growing_kv_gpu.py "$MODEL" --nemo` used two fresh processes, first with `QUENCH_GROWING_KV=off`, then the default. Metal allocation includes the model.
-
-| Request | Positions backed by default | All at open | Growing | Saved |
-| --- | ---: | ---: | ---: | ---: |
-| 300 IDs while a turn was paused | 16,384 | 31.95 GiB | 30.96 GiB | 1,008 MiB |
-| Restore a 16,400-ID prompt | 32,768 | 31.95 GiB | 31.10 GiB | 864 MiB |
-| Restore a 32,800-ID prompt | 65,536 | 31.95 GiB | 31.38 GiB | 576 MiB |
-
-All ten requests matched on output IDs, final BF16 logits, reused lengths and draft counts. The first crossed 16,384 while decoding. Pausing it, serving a short request and resuming gave the uninterrupted reply. Switching away from the 32,800-ID prompt returned the allocation to 30.96 GiB. Restoring that prompt grew the buffers again in 77 ms. This was one pair with swap activity, so it establishes no speed change.
-
-At 65,536 positions, `tests/nemochonk_gguf_stream_test.py "$MODEL" --capacity 65536` matched plain decoding on greedy and seeded outputs and final logits. It covered MTP depths 1 and 2 with resident experts, plain and depth 3 with an 8 GiB expert pool, and pause and resume. Both tests ran in one exclusive window.
-
 ### LastKV 8B reference on the same Mac
 
 The [256K base checkpoint](https://huggingface.co/ZefanCai/LastKV-LLM-8B-Base/tree/735c923431bfc6da880ea4fddc0049675d020e85) ran separately in the [authors' implementation](https://github.com/Zefan-Cai/LastKV/tree/cbc0bf67448540050bbf48fada0d87b25bc0ad9c/llm) with PyTorch 2.16.0, MPS, BF16, SDPA and Transformers 4.57.6. It needs its own adapter. Every 1,024 tokens, it feeds the last layer's history into earlier layers and blends the previous chunk with learned parameters. Existing NemoChonk weights expect each layer's own history.
@@ -54,6 +1861,152 @@ One greedy completion at each length retrieved the six-digit inventory number fo
 | 32,768 | 256 MiB | 4,096 MiB | 26.39 s | 11.4 |
 
 LastKV counts distinct tensor storage in the cache at chunk boundaries. The comparison counts 32 layers × 8 KV heads × 128 channels × two BF16 tensors per position. Both exclude weights and temporary memory. Loading took 6.35 s. Prefill covers the synchronized forward pass with input IDs on the GPU. Decode times just nine more IDs after the first. No swapouts during this reference run. These are single observations in PyTorch. The memory warrants a native experiment, but this one lookup leaves broader retrieval quality, chat, tool use and contexts beyond 32K untested.
+
+## Narrow Qwen4 verification schedules
+
+**Keep the current schedule.** On December 26, 2026, running routed
+expert projections in parallel and using four SIMD groups together
+reached 254.95 tokens/s on seven non-copy prompts, up 1.36% from stock.
+The gain was 2.70% in the first round and 0.02% in reverse order.
+Stock coding throughput itself moved from 292.38 to 315.62 tokens/s.
+Two rounds give little evidence for a dependable speedup.
+
+[Paired runs](../benchmarks/qwen4-narrow-2026-12-26.csv) used the
+existing eight-row DFlash2 cap and unchanged width decisions. Each
+candidate matched all 4,112 timed stock IDs and the number of
+verification blocks in every process. Each rate pools 256 decode IDs
+per process over decode wall time, excluding the first ID. The
+[driver](benchmarks.md#narrow-qwen4-verification) changes scheduling
+at three and four rows only. One and four refer to SIMD groups per
+threadgroup for paired projections and shared expert gate/up. Parallel
+changes the routed down projection. The combined variant uses both changes.
+
+| Workload | Stock | One | Four | Parallel | Both |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Three coding prompts | 303.56 | 308.17 | 313.88 | 315.56 | 315.36 |
+| Two reasoning prompts | 316.14 | 317.50 | 311.63 | 306.92 | 316.80 |
+| Two prose prompts | 172.10 | 168.70 | 167.47 | 172.36 | 171.96 |
+| All non-copy prompts | 251.52 | 250.99 | 250.73 | 253.37 | 254.95 |
+| Repeated text | 1,037.35 | 1,034.16 | 1,036.16 | 1,044.95 | 1,036.78 |
+
+### Three- and four-row timings
+
+The 20 additional profiles on the two prose prompts matched all
+1,028 stock IDs per candidate. Each policy executed 196 three-row
+and 186 four-row DFlash2 blocks across four processes. Mean times
+below are milliseconds per pass, computed from the summed profile
+times and counts per width. The whole block includes drafting.
+Parallel alone cut verification GPU time by 0.32% at three rows
+and 0.72% at four. These differences were too small to move prose
+throughput consistently.
+
+| Schedule | GPU 3 | GPU 4 | Block 3 | Block 4 |
+| --- | ---: | ---: | ---: | ---: |
+| Stock | 9.211 | 9.996 | 11.443 | 12.250 |
+| One | 9.188 | 10.005 | 11.457 | 12.266 |
+| Four | 9.190 | 10.019 | 11.455 | 12.323 |
+| Parallel | 9.182 | 9.924 | 11.415 | 12.168 |
+| Both | 9.187 | 9.965 | 11.423 | 12.228 |
+
+The following means cover 14 unprofiled non-copy processes per arm.
+Times are milliseconds and peaks are decimal MB. Process and Metal
+memory overlap. All 100 processes had nominal thermal endpoints,
+normal memory pressure and no swap-outs.
+
+| Schedule | Setup | First ID | Decode | Full process | CPU | Peak MB | Metal MB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Stock | 517.0 | 78.0 | 1,017.8 | 1,728.7 | 753.9 | 1,276.6 | 22,035.9 |
+| One | 515.9 | 74.3 | 1,020.0 | 1,726.4 | 745.3 | 1,276.8 | 22,035.9 |
+| Four | 510.9 | 73.9 | 1,021.0 | 1,720.7 | 734.0 | 1,276.9 | 22,035.9 |
+| Parallel | 510.2 | 73.6 | 1,010.4 | 1,713.6 | 724.3 | 1,276.9 | 22,035.9 |
+| Both | 515.7 | 72.9 | 1,004.1 | 1,718.2 | 709.6 | 1,276.7 | 22,035.9 |
+
+Use revision `4ac7792c8a9f` and the [routing trial inputs](#routing-trial-inputs).
+In the CSV, `proj`, `shared` and `parallel` count changes during graph
+building, including discarded encodings. The suffix is the row count.
+Only profile rows have executed per-width counts and times. Filter on
+`eligible=1` for unprofiled speed comparisons.
+
+| Binary | SHA-256 |
+| --- | --- |
+| Stock | `5ddbbffb066fa88b1430f48b4dd65cff1ca60584c47800d0b9792de1b9a1e8fc` |
+| Narrow probe | `d24f2344d60e3ae561f043abdfd30159e176cc11feb8a718886865aeabce4d21` |
+
+## Sixteen-row Qwen4 verification
+
+**Keep stock DFlash2 and bulk copies.** On December 26, 2026, each
+16-row variant matched stock on 16 of 20 free runs. Both changed the
+output on sorting at ID index 242 and box counts at 145 in each round
+(zero-based). The variants matched **each other** on all 20 free runs
+and 14 replay runs, including both rounds.
+The experiment does not isolate which operation first diverged from stock.
+
+The [timed records](../benchmarks/qwen4-verify16-2026-12-26.csv) compare
+two fresh processes per policy per prompt in reversed order. Stock
+reached 309.15 tokens/s on the three coding prompts. A matched speed
+for all three is unavailable because sorting diverged. Module and
+intervals never found 15 copied proposals. The seven original non-copy
+prompts triggered only eight wide passes in 14 runs per variant. None
+of those passes accepted all 15 drafts.
+
+The table covers every prompt where a 16-row pass ran and every output
+matched. Rates pool 256 decode IDs per run over wall time. Pass counts
+sum the two runs for one experimental variant. A full pass emitted 16 IDs.
+
+| Prompt | Stock tokens/s | Grouped tokens/s | Fused tiles tokens/s | Full / attempted |
+| --- | ---: | ---: | ---: | ---: |
+| Proof | 353.86 | 313.35 | 324.87 | 0 / 4 |
+| Long copy | 1,046.44 | 363.17 | 401.00 | 30 / 30 |
+| Short copy | 542.62 | 368.03 | 410.34 | 30 / 30 |
+| Rename in code | 428.39 | 278.14 | 302.72 | 24 / 34 |
+| Pooled | 502.59 | 326.34 | 353.60 | 84 / 98 |
+
+Stock can use [64 or 128 rows](copy-drafts.md#bulk-copies-with-dflash2)
+on long repeats. The experiment replaced those blocks and eligible
+short copies with 16-row chunks. Both variants bucket routes by expert.
+Using mapped inputs, a fused Q4 gate/up projection and 16-row matrix
+tiles cut mean pass time from 45.57 to 41.08 ms on the 98 matched passes.
+This includes prior pending work, target execution, scoring and rejection
+recovery. It excludes the final draft cache commit. The kernel changes
+were measured together.
+
+Mean times in ms and peak decimal MB across these eight processes per
+policy follow. Metal and process memory overlap.
+
+| Policy | Setup | First ID | Decode | Full process | CPU | Peak MB | Metal MB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Stock | 478.7 | 267.9 | 509.4 | 1,369.5 | 643.7 | 2,204.1 | 22,932.3 |
+| Grouped | 476.8 | 270.4 | 784.5 | 1,640.8 | 669.3 | 2,193.4 | 22,922.6 |
+| Fused tiles | 482.5 | 266.8 | 724.0 | 1,588.9 | 654.7 | 2,193.3 | 22,922.6 |
+
+Across the nine clean, matching non-copy runs per policy (original
+seven prompts only), stock reached 253.16 tokens/s, grouped 251.39 and
+fused tiles 247.72. Only the proof used wide passes in this subset.
+All 88 processes had nominal thermal endpoints and normal pressure.
+The first stock letter run recorded 6,089 swap-outs. Exclude that
+round for all policies. No other run recorded swap-outs.
+
+### Reference proposals
+
+The r12 draft supplies seven proposals. A separate diagnostic supplied
+15 **known stock IDs** per attempt until the first divergent prefix.
+Only the module matched throughout, in both rounds. The target consumed
+the reference proposals at 370.45 tokens/s with ordinary grouping and
+414.88 with fused tiles. These figures omit proposal generation.
+Each variant matched just 2 of 14 replays. Changing how the trunk runs
+can change the continuation even with reference proposals.
+
+Use revision `ea3132566851`, the [driver](benchmarks.md#sixteen-row-qwen4-verification)
+and the [routing trial inputs](#routing-trial-inputs). In the CSV,
+`calls` counts wide passes, `emitted` counts IDs from those passes and
+`layers` counts uses of the fused graph path (40 per wide pass).
+`wide_s` sums pass time. Use only paired free runs with `eligible=1`.
+Stock matched the preceding width trial on all eight shared prompts.
+
+| Binary | SHA-256 |
+| --- | --- |
+| Stock | `a74e3a33dcb9f8ec6bea730029989b8b76c89274b94530209519e320d62a98dd` |
+| Verification probe | `e89157c2e113a1af32c38bc174b938f30e0b427476e9d472b85540131d730088` |
 
 ## Trained Qwen4 verification widths
 
@@ -3592,7 +5545,7 @@ The whole test, with these and 5,800 other checks, now takes 0.6 s.
 
 A repeat now stops once a copy of its body adds nothing. Two totals limit the rest: 8 steps for each of the 1,048,576 places a grammar may have, and 16 Mi characters of `$ref` when a string is told apart from other types.
 
-**Not fixed.** Time still grows with the square of a schema's size. One `anyOf` with 20,000, 40,000 and 80,000 empty schemas took 0.06, 0.21 and 0.79 s. A `oneOf` of 100, 200 and 300 objects, each with as many `enum` values, took 0.21, 3.2 and 16 s.
+**Follow-up.** Before [indexing the compiler](#compiling-large-json-schemas), time grew with the square of the input size on these cases. One `anyOf` with 20,000, 40,000 and 80,000 empty schemas took 0.06, 0.21 and 0.79 s. A `oneOf` of 100, 200 and 300 objects, each with as many `enum` values, took 0.21, 3.2 and 16 s.
 
 ## December 23, 2026: shared projection and cache experiments
 

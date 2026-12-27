@@ -640,96 +640,10 @@ kernel void affine_vector_three(device const B *x, device const FileWord *code,
     out[2 * n + g.x] = B(c);
   }
 }
-// affine_vector_three with BITS a compile-time constant and R adjacent output
-// rows per simdgroup (two simdgroups a threadgroup). Each output repeats
-// affine_vector_three's arithmetic exactly: the same lane owns the same
-// elements, and dot, activation total and sum update in the same order. Only
-// the activation loads and their totals are shared across the R rows.
-// p: k, n, bits, group. Requires n % (2 * R) == 0.
-template <uint BITS, uint R>
-kernel void affine_vector_three_rows(device const B *x, device const FileWord *code,
-                                     device const FileBF16 *scale, device const FileBF16 *bias,
-                                     device B *out, PARAM,
-                                     uint g [[threadgroup_position_in_grid]],
-                                     uint sg [[simdgroup_index_in_threadgroup]],
-                                     uint sgs [[simdgroups_per_threadgroup]], LANE) {
-  constexpr uint per = 32 / BITS, width = 2 * per;
-  uint k = p[0], n = p[1], group = p[3];
-  uint first = (g * sgs + sg) * R;
-  if (first >= n)
-    return;
-  float3 sum[R];
-  for (uint r = 0; r < R; ++r)
-    sum[r] = 0;
-  for (uint start = lane * width; start < k; start += 32 * width) {
-    float3 v[width];
-    float3 total = 0;
-    for (uint word_id = 0; word_id < 2; ++word_id)
-      for (uint part = 0; part < per; part += 4) {
-        uint at = word_id * per + part;
-        float4 x0 = float4(*(device const bfloat4 *)(x + start + at));
-        float4 x1 = float4(*(device const bfloat4 *)(x + k + start + at));
-        float4 x2 = float4(*(device const bfloat4 *)(x + 2 * k + start + at));
-        v[at]     = float3(x0.x, x1.x, x2.x);
-        v[at + 1] = float3(x0.y, x1.y, x2.y);
-        v[at + 2] = float3(x0.z, x1.z, x2.z);
-        v[at + 3] = float3(x0.w, x1.w, x2.w);
-        if (BITS == 8) {
-          for (uint j = 0; j < 4; ++j)
-            total += v[at + j];
-        } else {
-          total += ((v[at] + v[at + 1]) + v[at + 2]) + v[at + 3];
-        }
-      }
-    for (uint r = 0; r < R; ++r) {
-      uint base = (first + r) * k;
-      float3 dot = 0;
-      for (uint word_id = 0; word_id < 2; ++word_id) {
-        uint word = code[(base + start) / per + word_id];
-        for (uint part = 0; part < per; part += 4) {
-          uint at = word_id * per + part;
-          if (BITS == 8) {
-            for (uint j = 0; j < 4; ++j)
-              dot = fma(v[at + j], float3((word >> (8 * j)) & 255), dot);
-          } else {
-            float3 partial = v[at] * float((word >> (4 * part)) & 15);
-            for (uint j = 1; j < 4; ++j)
-              partial = fma(v[at + j], float3((word >> (4 * (part + j))) & 15), partial);
-            dot += partial;
-          }
-        }
-      }
-      uint gr = (base + start) / group;
-      sum[r] += fma(float3(float(scale[gr])), dot, float(bias[gr]) * total);
-    }
-  }
-  for (uint r = 0; r < R; ++r) {
-    float a = simd_sum(sum[r].x), b = simd_sum(sum[r].y), c = simd_sum(sum[r].z);
-    if (!lane) {
-      out[first + r] = B(a);
-      out[n + first + r] = B(b);
-      out[2 * n + first + r] = B(c);
-    }
-  }
-}
-#define AFFINE_THREE(BITS, R)                                                     \
-  template [[host_name("affine_vector_three_q" #BITS "_r" #R)]] kernel void       \
-  affine_vector_three_rows<BITS, R>(device const B *, device const FileWord *,    \
-                                    device const FileBF16 *, device const FileBF16 *, \
-                                    device B *, constant uint *, uint, uint, uint, uint);
-AFFINE_THREE(4, 1)
-AFFINE_THREE(4, 2)
-AFFINE_THREE(4, 4)
-AFFINE_THREE(8, 1)
-AFFINE_THREE(8, 2)
-AFFINE_THREE(8, 4)
-#undef AFFINE_THREE
-// affine_vector_four and affine_vector_n<N> (4 to 8 rows) with BITS a
-// compile-time constant and R adjacent output rows a simdgroup, two simdgroups
-// a threadgroup. Each output repeats their arithmetic exactly (the same lane
-// owns the same elements; dot, activation total and sum update in the same
-// order); only the activation loads and totals are shared across the R rows.
-// p: k, n, bits, group. Requires n % (2 * R) == 0.
+// Verify N input rows (2 to 8). A SIMD group shares activation loads and
+// totals across R adjacent outputs. Match affine_vector's lane assignment,
+// addition order and four-code Q4 partials so every row has the same bits
+// as a step on its own. p: k, n, bits, group. Requires n % (sgs * R) == 0.
 template <uint BITS, uint R, uint N>
 kernel void affine_vector_n_rows(device const B *x, device const FileWord *code,
                                  device const FileBF16 *scale, device const FileBF16 *bias,
@@ -738,7 +652,7 @@ kernel void affine_vector_n_rows(device const B *x, device const FileWord *code,
                                  uint sg [[simdgroup_index_in_threadgroup]],
                                  uint sgs [[simdgroups_per_threadgroup]], LANE) {
   constexpr uint per = 32 / BITS, width = 2 * per;
-  uint k = p[0], n = p[1], group = p[3];
+  uint k = p[0], n = p[1], shift = ctz(p[3]); // Groups of 32, 64 or 128.
   uint first = (g * sgs + sg) * R;
   if (first >= n)
     return;
@@ -747,7 +661,7 @@ kernel void affine_vector_n_rows(device const B *x, device const FileWord *code,
     for (uint t = 0; t < N; ++t)
       sum[r][t] = 0;
   for (uint start = lane * width; start < k; start += 32 * width) {
-    float v[width][N];
+    B v[width][N];
     float total[N];
     for (uint t = 0; t < N; ++t)
       total[t] = 0;
@@ -755,8 +669,9 @@ kernel void affine_vector_n_rows(device const B *x, device const FileWord *code,
       for (uint part = 0; part < per; part += 4) {
         uint at = word_id * per + part;
         for (uint t = 0; t < N; ++t) {
-          float4 xf = float4(*(device const bfloat4 *)(x + t * k + start + at));
-          v[at][t] = xf.x; v[at + 1][t] = xf.y; v[at + 2][t] = xf.z; v[at + 3][t] = xf.w;
+          bfloat4 a = *(device const bfloat4 *)(x + t * k + start + at);
+          v[at][t] = a.x; v[at + 1][t] = a.y; v[at + 2][t] = a.z; v[at + 3][t] = a.w;
+          float4 xf = float4(a);
           if (BITS == 8) {
             total[t] = (((total[t] + xf.x) + xf.y) + xf.z) + xf.w;
           } else {
@@ -776,17 +691,17 @@ kernel void affine_vector_n_rows(device const B *x, device const FileWord *code,
           for (uint t = 0; t < N; ++t) {
             if (BITS == 8) {
               for (uint j = 0; j < 4; ++j)
-                dot[t] = fma(v[at + j][t], float((word >> (8 * j)) & 255), dot[t]);
+                dot[t] = fma(float(v[at + j][t]), float((word >> (8 * j)) & 255), dot[t]);
             } else {
-              float partial = v[at][t] * float((word >> (4 * part)) & 15);
+              float partial = float(v[at][t]) * float((word >> (4 * part)) & 15);
               for (uint j = 1; j < 4; ++j)
-                partial = fma(v[at + j][t], float((word >> (4 * (part + j))) & 15), partial);
+                partial = fma(float(v[at + j][t]), float((word >> (4 * (part + j))) & 15), partial);
               dot[t] += partial;
             }
           }
         }
       }
-      uint gr = (base + start) / group;
+      uint gr = (base + start) >> shift;
       float s = float(scale[gr]), b = float(bias[gr]);
       for (uint t = 0; t < N; ++t)
         sum[r][t] += fma(s, dot[t], b * total[t]);
@@ -805,6 +720,10 @@ kernel void affine_vector_n_rows(device const B *x, device const FileWord *code,
                                    device const FileBF16 *, device const FileBF16 *, \
                                    device B *, constant uint *, uint, uint, uint, uint);
 AFFINE_N_ROWS("affine_vector_n_2", 4, 2, 2) AFFINE_N_ROWS("affine_vector_n_2", 8, 2, 2)
+AFFINE_N_ROWS("affine_vector_three", 4, 1, 3) AFFINE_N_ROWS("affine_vector_three", 4, 2, 3)
+AFFINE_N_ROWS("affine_vector_three", 4, 4, 3)
+AFFINE_N_ROWS("affine_vector_three", 8, 1, 3) AFFINE_N_ROWS("affine_vector_three", 8, 2, 3)
+AFFINE_N_ROWS("affine_vector_three", 8, 4, 3)
 AFFINE_N_ROWS("affine_vector_four", 4, 1, 4) AFFINE_N_ROWS("affine_vector_four", 4, 2, 4)
 AFFINE_N_ROWS("affine_vector_four", 8, 1, 4) AFFINE_N_ROWS("affine_vector_four", 8, 2, 4)
 AFFINE_N_ROWS("affine_vector_n_5", 4, 1, 5) AFFINE_N_ROWS("affine_vector_n_5", 4, 2, 5)
@@ -1500,6 +1419,10 @@ kernel void hc_window_up8_mix_fast(
     total[r] = ((((((xv0[r].x + xv0[r].y) + xv0[r].z) + xv0[r].w) +
                   xv1[r].x) + xv1[r].y) + xv1[r].z) + xv1[r].w;
   }
+  // Each SIMD sum is broadcast. For 3/4 rows, collect one result per
+  // lane so all the sigmoid gates and norm loads can run together.
+  constexpr bool parallel = R == 3 || R == 4;
+  float picked = 0;
   threadgroup float terms[C][R][4];
   for (uint c = 0; c < C; ++c) {
     uint col = col0 + c;
@@ -1520,19 +1443,27 @@ kernel void hc_window_up8_mix_fast(
       dot = fma(xv1[r].z, w6, dot);
       dot = fma(xv1[r].w, w7, dot);
       float combined = simd_sum(fma(s, dot, b * total[r]));
-      if (!lane) {
+      if (parallel) {
+        if (lane == r * C + c) picked = combined;
+      } else if (!lane) {
         float gate = 1.f / (1.f + fast::exp(-combined));
         terms[c][r][stream] = gate * float(normed[r * 8192 + j]);
       }
     }
   }
+  if (parallel && lane < R * C) {
+    uint r = lane / C, c = lane % C;
+    float gate = 1.f / (1.f + fast::exp(-picked));
+    terms[c][r][stream] = gate * float(normed[r * 8192 + stream * 2048 + col0 + c]);
+  }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (!sg && !lane) {
-    for (uint c = 0; c < C; ++c)
-      for (uint r = 0; r < R; ++r)
-        out[r * 2048 + col0 + c] =
-            B(((terms[c][r][0] + terms[c][r][1]) +
-               (terms[c][r][2] + terms[c][r][3])) * .25f);
+  if (!sg && lane < (parallel ? R * C : 1u)) {
+    for (uint i = lane; i < R * C; i += parallel ? R * C : 1u) {
+      uint r = i / C, c = i % C;
+      out[r * 2048 + col0 + c] =
+          B(((terms[c][r][0] + terms[c][r][1]) +
+             (terms[c][r][2] + terms[c][r][3])) * .25f);
+    }
   }
 }
 #define HC_UP_FAST(R, C)                                                           \
@@ -1831,6 +1762,43 @@ MOE_SH_DOWN_Q4(1) MOE_SH_DOWN_Q4(2) MOE_SH_DOWN_Q4(3) MOE_SH_DOWN_Q4(4)
 MOE_SH_DOWN_Q4(5) MOE_SH_DOWN_Q4(6) MOE_SH_DOWN_Q4(7) MOE_SH_DOWN_Q4(8)
 #undef MOE_SH_DOWN_Q4
 
+// Add the nibble as the low mantissa bits of 1024 in binary16.
+// For the odd nibble divide by 16 as well. Both operations are exact.
+static inline float2 expert_pair(float4 first, float4 second, uint word) {
+  constexpr uint base = 0x64006400u;
+  half2 a = as_type<half2>(base | (word & 0x000f000fu)) - half(1024);
+  half2 b = fma(as_type<half2>(base | (word & 0x00f000f0u)), half2(0.0625h), half2(-64));
+  half2 c = as_type<half2>(base | ((word >> 8) & 0x000f000fu)) - half(1024);
+  half2 d = fma(as_type<half2>(base | ((word >> 8) & 0x00f000f0u)), half2(0.0625h), half2(-64));
+  float2 sum = float2(first.x, second.x) * float2(a);
+  sum = fma(float2(first.y, second.y), float2(b), sum);
+  sum = fma(float2(first.z, second.z), float2(c), sum);
+  return fma(float2(first.w, second.w), float2(d), sum);
+}
+
+// A SIMD lane processes 16 BF16 activations for the routed projections.
+// Each of four partial products rounds separately before summation.
+struct ExpertInput {
+  float4 x0, x1, x2, x3;
+
+  float total() const thread {
+    return (((x0.x + x0.y) + x0.z) + x0.w) +
+           (((x1.x + x1.y) + x1.z) + x1.w) +
+           (((x2.x + x2.y) + x2.z) + x2.w) +
+           (((x3.x + x3.y) + x3.z) + x3.w);
+  }
+
+  float dot(uint low, uint high) const thread {
+    float2 a = expert_pair(x0, x1, low), b = expert_pair(x2, x3, high);
+    return ((a.x + a.y) + b.x) + b.y;
+  }
+};
+
+static inline ExpertInput expert_input(device const B *x) {
+  device const bfloat4 *v = (device const bfloat4 *)x;
+  return {float4(v[0]), float4(v[1]), float4(v[2]), float4(v[3])};
+}
+
 // Pure Q4 routed-expert gate+up+SwiGLU: loads x once per K-step for both gate
 // and up using bfloat4, with no 8-bit shared-expert straggler. Bit-exact to
 // moe_one_glu (g.y < 8). Grid (512/4, 8, rows), width 128.
@@ -1847,29 +1815,11 @@ kernel void moe_routed_glu(
   uint base = (expert * 512 + col) * 2048;
   float gsum = 0, usum = 0;
   for (uint start = lane * 16; start < 2048; start += 512) {
-    float4 x0 = float4(*(device const bfloat4 *)(x + start));
-    float4 x1 = float4(*(device const bfloat4 *)(x + start + 4));
-    float4 x2 = float4(*(device const bfloat4 *)(x + start + 8));
-    float4 x3 = float4(*(device const bfloat4 *)(x + start + 12));
-    float total = (((x0.x + x0.y) + x0.z) + x0.w) +
-                  (((x1.x + x1.y) + x1.z) + x1.w) +
-                  (((x2.x + x2.y) + x2.z) + x2.w) +
-                  (((x3.x + x3.y) + x3.z) + x3.w);
+    ExpertInput v = expert_input(x + start);
+    float total = v.total();
     uint widx = (base + start) / 8;
-    uint gw0 = gate_w[widx], gw1 = gate_w[widx + 1];
-    uint uw0 = up_w[widx],   uw1 = up_w[widx + 1];
-    float gp0 = fma(x0.w, float((gw0 >> 12) & 15), fma(x0.z, float((gw0 >> 8) & 15), fma(x0.y, float((gw0 >> 4) & 15), x0.x * float(gw0 & 15))));
-    float gp1 = fma(x1.w, float((gw0 >> 28) & 15), fma(x1.z, float((gw0 >> 24) & 15), fma(x1.y, float((gw0 >> 20) & 15), x1.x * float((gw0 >> 16) & 15))));
-    float gp2 = fma(x2.w, float((gw1 >> 12) & 15), fma(x2.z, float((gw1 >> 8) & 15), fma(x2.y, float((gw1 >> 4) & 15), x2.x * float(gw1 & 15))));
-    float gp3 = fma(x3.w, float((gw1 >> 28) & 15), fma(x3.z, float((gw1 >> 24) & 15), fma(x3.y, float((gw1 >> 20) & 15), x3.x * float((gw1 >> 16) & 15))));
-    float gdot = ((gp0 + gp1) + gp2) + gp3;
-
-    float up0 = fma(x0.w, float((uw0 >> 12) & 15), fma(x0.z, float((uw0 >> 8) & 15), fma(x0.y, float((uw0 >> 4) & 15), x0.x * float(uw0 & 15))));
-    float up1 = fma(x1.w, float((uw0 >> 28) & 15), fma(x1.z, float((uw0 >> 24) & 15), fma(x1.y, float((uw0 >> 20) & 15), x1.x * float((uw0 >> 16) & 15))));
-    float up2 = fma(x2.w, float((uw1 >> 12) & 15), fma(x2.z, float((uw1 >> 8) & 15), fma(x2.y, float((uw1 >> 4) & 15), x2.x * float(uw1 & 15))));
-    float up3 = fma(x3.w, float((uw1 >> 28) & 15), fma(x3.z, float((uw1 >> 24) & 15), fma(x3.y, float((uw1 >> 20) & 15), x3.x * float((uw1 >> 16) & 15))));
-    float udot = ((up0 + up1) + up2) + up3;
-
+    float gdot = v.dot(gate_w[widx], gate_w[widx + 1]);
+    float udot = v.dot(up_w[widx], up_w[widx + 1]);
     uint gr = (base + start) / 64;
     gsum += fma(float(gate_s[gr]), gdot, float(gate_b[gr]) * total);
     usum += fma(float(up_s[gr]), udot, float(up_b[gr]) * total);
@@ -1882,24 +1832,12 @@ kernel void moe_routed_glu(
 inline B routed_down_rank(device const B *xj, device const FileWord *routed,
                           device const FileBF16 *routed_s, device const FileBF16 *routed_b,
                           uint expert, uint col, uint lane) {
-  float4 x0 = float4(*(device const bfloat4 *)(xj));
-  float4 x1 = float4(*(device const bfloat4 *)(xj + 4));
-  float4 x2 = float4(*(device const bfloat4 *)(xj + 8));
-  float4 x3 = float4(*(device const bfloat4 *)(xj + 12));
-  float total = (((x0.x + x0.y) + x0.z) + x0.w) +
-                (((x1.x + x1.y) + x1.z) + x1.w) +
-                (((x2.x + x2.y) + x2.z) + x2.w) +
-                (((x3.x + x3.y) + x3.z) + x3.w);
+  ExpertInput v = expert_input(xj);
   uint base = (expert * 2048 + col) * 512 + lane * 16;
   uint widx = base / 8;
-  uint w0 = routed[widx], w1 = routed[widx + 1];
-  float p0 = fma(x0.w, float((w0 >> 12) & 15), fma(x0.z, float((w0 >> 8) & 15), fma(x0.y, float((w0 >> 4) & 15), x0.x * float(w0 & 15))));
-  float p1 = fma(x1.w, float((w0 >> 28) & 15), fma(x1.z, float((w0 >> 24) & 15), fma(x1.y, float((w0 >> 20) & 15), x1.x * float((w0 >> 16) & 15))));
-  float p2 = fma(x2.w, float((w1 >> 12) & 15), fma(x2.z, float((w1 >> 8) & 15), fma(x2.y, float((w1 >> 4) & 15), x2.x * float(w1 & 15))));
-  float p3 = fma(x3.w, float((w1 >> 28) & 15), fma(x3.z, float((w1 >> 24) & 15), fma(x3.y, float((w1 >> 20) & 15), x3.x * float((w1 >> 16) & 15))));
-  float dot = ((p0 + p1) + p2) + p3;
+  float dot = v.dot(routed[widx], routed[widx + 1]);
   uint gr = base / 64;
-  B val = B(simd_sum(fma(float(routed_s[gr]), dot, float(routed_b[gr]) * total)));
+  B val = B(simd_sum(fma(float(routed_s[gr]), dot, float(routed_b[gr]) * v.total())));
   return val;
 }
 

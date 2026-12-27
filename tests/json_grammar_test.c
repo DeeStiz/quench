@@ -368,6 +368,8 @@ static const example k_tagged[] = {
       P("a", "\xc3\xa9"), P("a", "a\r")}},
     {OBJECT("\"a\":{\"type\":\"string\",\"minLength\":1}", ""),
      {"", P("a", "x"), P("a", "\n</p"), P("a", "\n"), P("a", "long\ntext\n</p\n")}, {P("a", "")}},
+    {OBJECT("\"a\":{\"oneOf\":[{\"const\":\"ab\"},{\"enum\":[\"abc\",4]}]}", "\"a\""),
+     {P("a", "ab"), P("a", "abc"), P("a", "4")}, {P("a", "a"), P("a", "5"), P("a", "abcd")}},
     {OBJECT("\"m\":{\"enum\":[\"fast\",\"a \\\"b\\\"\",null]},\"k\":{\"const\":3}", "\"m\",\"k\""),
      {P("m", "fast") P("k", "3"), P("m", "a \"b\"") P("k", "3"), P("m", "null") P("k", "3")},
      {P("m", "\"fast\"") P("k", "3"), P("m", "fas") P("k", "3"), P("m", "fast") P("k", "4"),
@@ -415,6 +417,8 @@ static const example k_marked[] = {
      {"{b:1}", "{A:\7x\7,b:1}", "{A:\7\7,b:1,c.d-e:true}"},
      {"{}", "{b: 1}", "{b:1,A:\7x\7}", "{\"b\":1}", "{b:1,}", "{b:1,x:2}", "{ b:1}"}},
     {"{\"type\":\"object\"}", {"{}", "{a:{b:[1,\7x\7,null,{}]},c_1:-2.5e3}"}, {"{:1}", "{a b:1}", "{a:x}"}},
+    {"{\"oneOf\":[{\"const\":\"red\"},{\"enum\":[\"redder\",false]}]}",
+     {"\7red\7", "\7redder\7", "false"}, {"red", "\7red", "\7red\7der", "true"}},
     {"{\"enum\":[\"a\",\"b\\\"\",2,true,null]}", {"\7a\7", "\7b\"\7", "2", "true", "null"}, {"a", "\7c\7", "3"}},
     {"{\"type\":\"string\",\"minLength\":2,\"maxLength\":3}", {"\7ab\7", "\7<|\7", "\7<|\"\7", "\7\xc3\xa9<<\7"},
      {"\7a\7", "\7abcd\7", "\7\7"}},
@@ -465,6 +469,8 @@ static const struct {
      "a string length above 13107 is not supported (at #/properties/a)"},
     {MARKED, OBJECT("\"a b\":{}", ""),
      "this model's tool calls cannot name a property \"a b\" (at #/properties)"},
+    {MARKED, "{\"anyOf\":[{\"const\":1},{\"const\":[2]}]}",
+     "a list or an object in \"const\" is not supported for this model (at #/anyOf/1)"},
     {MARKED, "{\"enum\":[[1]]}", "a list or an object in \"enum\" is not supported for this model (at #)"},
 };
 
@@ -526,6 +532,73 @@ static void check_masks(form as, const char *schema) {
   check(!qg_failed(m.r), "mask memory", schema);
   qg_vocab_free(v);
   close_machine(&m);
+}
+
+// More than a 16-bit jump's worth of tokens that share a failed prefix.
+// Insert the survivors out of order, including two IDs with the same bytes.
+static const uint8_t *run_bytes(void *context, uint32_t id, size_t *len, int *special) {
+  (void)context;
+  *special = 0;
+  const char *s = id < 2 ? "match" : id == 2 ? "z" : id == 3 ? "ma" : "many";
+  *len = strlen(s);
+  return (const uint8_t *)s;
+}
+
+// A literal zero still consumes a zero, even though the temporary word
+// tree uses zero for a call. A marker must remain a whole token.
+static void check_alternatives(void) {
+  machine m = {.g = qg_new()};
+  qg_grammar *g = m.g;
+  uint32_t space = qg_rule(g), root = qg_rule(g), rules[3];
+  qg_define(g, space, qg_or(g, QG_END, qg_text(g, " ", 1, QG_END)));
+  for (int i = 0; i < 3; ++i)
+    rules[i] = qg_rule(g);
+  qg_define(g, rules[0], qg_text(g, "x\0a", 3, QG_END));
+  qg_define(g, rules[1], qg_text(g, "x", 1, qg_call(g, space, qg_text(g, "b", 1, QG_END))));
+  qg_define(g, rules[2], qg_text(g, "x", 1, qg_token(g, MARKER, QG_END)));
+  uint32_t at = QG_NONE;
+  for (int i = 3; i--;)
+    at = qg_or(g, qg_call(g, rules[i], QG_END), at);
+  uint32_t places = qg_places(g);
+  qg_share_prefixes(g, at, space);
+  check(places == qg_places(g), "sharing leaves room for later rules", "choice");
+  qg_define(g, root, at);
+  check(!qg_finish(g, root, m.error, sizeof m.error), "alternative prefixes", m.error);
+  check(qg_places(g) > places, "shared prefixes", "choice was not factored");
+  m.r = qg_run_new(g);
+  static const struct {
+    const char *text;
+    size_t len;
+    int want;
+  } tests[] = {{"x\0a", 3, 1}, {"xb", 2, 1}, {"x b", 3, 1}, {"x\7", 2, 1}, {"xa", 2, 0},
+               {"x a", 3, 0}, {"x\0b", 3, 0}, {"x  b", 4, 0}, {"x", 1, 0}};
+  for (size_t i = 0; i < sizeof tests / sizeof *tests; ++i) {
+    qg_start(m.r, &m.at);
+    int matched = feed(&m, tests[i].text, tests[i].len) && qg_complete(&m.at);
+    check(matched == tests[i].want, "literal byte, space, or token", tests[i].text);
+  }
+  close_machine(&m);
+}
+
+static void check_long_run(void) {
+  enum { N = 70007 };
+  qg_vocab *v = qg_vocab_new(N, run_bytes, NULL);
+  qg_grammar *g = qg_new();
+  uint32_t rule = qg_rule(g);
+  qg_define(g, rule, qg_or(g, qg_text(g, "match", 5, QG_END),
+                           qg_text(g, "z", 1, QG_END)));
+  char error[100] = "";
+  check(v && !qg_finish(g, rule, error, sizeof error), "prefix run", error);
+  qg_run *run = qg_run_new(g);
+  qg_state state = {0};
+  uint32_t mask[(N + 31) / 32];
+  qg_start(run, &state);
+  check(qg_mask(run, v, &state, mask) == 4 && mask[0] == 15 && !qg_failed(run),
+        "after jumping over a long rejected prefix", "duplicates, shorter word and sibling");
+  qg_state_free(&state);
+  qg_run_free(run);
+  qg_vocab_free(v);
+  qg_free(g);
 }
 
 // Free tokens up to a marker, beside text that may begin at any time.
@@ -834,6 +907,8 @@ int main(int argc, char **argv) {
   make_words();
   check_machine();
   check_free();
+  check_long_run();
+  check_alternatives();
   check_hostile();
   check_endless();
   check_examples(JSON, k_examples, sizeof k_examples / sizeof *k_examples);

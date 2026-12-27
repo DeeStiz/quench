@@ -74,6 +74,8 @@ void qd_model_matrix_verify(qd_model *m, int on);
 int qd_model_rows_mtp(qd_model *m, const char *route, uint32_t depth, int batch, int quant_kv);
 int qd_model_has_fast_decode(const qd_model *m);
 int qd_model_has_trellis(const qd_model *m);
+int qd_model_can_resume_q8(const qd_model *m);
+void qd_model_resume_at(qd_model *m, uint32_t position);
 int qd_model_has_exl3(const qd_model *m);
 void qd_model_quant_kv(qd_model *m, int on);
 int qd_model_has_quant_kv(const qd_model *m);
@@ -163,6 +165,7 @@ double qd_decoder_phase_seconds(const qd_decoder *d, uint32_t i);
 int qd_decoder_step(qd_decoder *d, uint32_t token, uint32_t *next);
 int qd_decoder_run(qd_decoder *d, uint32_t token, uint32_t count,
                    uint32_t *out, double *seconds);
+// DFlash checkpoint-only segments can omit both next and hidden.
 int qd_decoder_prefill(qd_decoder *d, const uint32_t *ids, uint32_t count,
                        const uint32_t *chunks, uint32_t chunk_count,
                        uint32_t *next, uint16_t *hidden, double *seconds);
@@ -197,7 +200,9 @@ int qd_decoder_stream(qd_decoder *d,
 
 typedef qd_engine_sampling qd_sampling;
 void qd_model_sampling_mode(qd_model *m, int on, const qd_sampling *s);
-int qd_decoder_sampling(qd_decoder *d, const qd_sampling *s);
+int qd_decoder_sampling(qd_decoder *d, const qd_sampling *s,
+                        const uint32_t *prompt, uint32_t count);
+void qd_decoder_sampling_end(qd_decoder *d);
 uint32_t qd_decoder_draw(qd_decoder *d, const uint16_t *logits, uint32_t index);
 // Holds every ID of the next run to c; call it after qd_decoder_sampling,
 // which clears it. qd_decoder_hold does so for one ID picked from logits as

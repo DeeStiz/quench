@@ -139,8 +139,7 @@ struct qd_decoder {
   int (*progress)(void *, uint32_t, uint32_t);
   void *progress_context;
   int cancelled;
-  // Sampling (qd_decoder_sampling): the verification logits and the IDs
-  // output so far for the presence penalty.
+  // Verification logits and prompt and reply histories for the penalties.
   int sampling, gpu_topk, has_topk_meta;
   qd_sampling sample;
   uint32_t scores, batch_scores[QD_VERIFY_ROWS + 1];
@@ -149,7 +148,8 @@ struct qd_decoder {
       draft_dist_n[MAX_DEPTH];
   uint32_t sample_cursor;
   const qd_constraint *constraint; // qd_decoder_constrain
-  uint8_t *seen; // VOCAB bits
+  uint8_t *seen; // reply, then space for a prompt bitset
+  const uint8_t *prompt_seen;
   qd_candidate *candidates;
   double *probs;
   uint32_t stop_ids[QD_STOP_IDS], stop_count, generated;

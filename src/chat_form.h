@@ -10,6 +10,11 @@
 // -1 with a message for a 400 and the field it is about.
 int qc_form_error(const json_t *body, const char **param, char *error, size_t size);
 
+// With out == NULL only check the opt-in. Otherwise return an owned copy
+// for rendering or set *out to NULL to keep the original messages. Returns
+// -1 for a request error or -2 for an allocation failure.
+int qc_schema_prompt(const json_t *body, json_t **out, char *error, size_t size);
+
 // What holds the reply to a request that passed qc_form_error, or NULL if it
 // leaves the form open. tools are those the model is shown. *vocab keeps the
 // tokenizer's vocabulary for the next request: start with NULL, and free it

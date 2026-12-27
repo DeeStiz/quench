@@ -37,7 +37,7 @@ static void exact_repeat(void) {
       double stop = strict ? INFINITY : a + n * p * .6;
       if (a >= stop)
         continue; // the caller never starts at the stop
-      uint32_t x = add_repeat(&a, p, n, stop, strict),
+      uint32_t x = qs_add_repeat(&a, p, n, stop, strict),
                y = naive_repeat(&b, p, n, stop, strict);
       assert(x == y && a == b);
     }
@@ -52,7 +52,7 @@ static void exact_repeat(void) {
     double stop = trial % 4 == 0 ? INFINITY : a + test_uniform() * n * p * 1.2;
     if (!(strict ? a > stop : a >= stop)) {
       double b = a;
-      uint32_t x = add_repeat(&a, p, n, stop, strict),
+      uint32_t x = qs_add_repeat(&a, p, n, stop, strict),
                y = naive_repeat(&b, p, n, stop, strict);
       assert(x == y && a == b);
       adds += y;
@@ -60,9 +60,80 @@ static void exact_repeat(void) {
   }
 }
 
-// The all-ones mask runs the per-ID sorter with the same distribution as
-// the unrestricted draw. Compare complete sequences, including ties across
-// raw BF16 values, penalties and the top-p boundary.
+// Use the per-ID path even for small top-k. A full mask alone now uses
+// the same bounded heap as an unrestricted draw.
+static int64_t full_draw(qs_sampler *s, const uint16_t *row, const uint32_t *mask) {
+  const qd_engine_sampling *o = &s->options;
+  qs_params p = {o->temperature, o->top_k, o->top_p != 0 ? o->top_p : 1, 1, 0};
+  return sample(s, row, mask, &p, NULL, 0, &s->rng, 1);
+}
+
+// Check a sparse and a dense mask against an independent walk over every
+// ID. Mark rejected entries as NaN for the full-scan stream oracle.
+static void masked_stream(void) {
+  enum { V = 8195 };
+  const uint32_t limits[] = {0, 1, 7, 20, 64, 256, 257};
+  uint16_t row[V], reference[V];
+  uint32_t masks[(V + 31) / 32], all[(V + 31) / 32];
+  memset(all, 0xff, sizeof all);
+  qs_sampler *fast = NULL, *slow = NULL;
+  uint32_t state = 75;
+  for (unsigned k = 0; k < sizeof limits / sizeof *limits; ++k) {
+    for (unsigned variant = 0; variant < 3; ++variant) {
+      qd_engine_sampling options = {.temperature = variant == 2 ? .7f : 1,
+                                    .top_k = limits[k], .top_p = variant == 1 ? 1 : .95f,
+                                    .min_p = variant == 2 ? .1f : 0,
+                                    .presence = variant == 0 ? -.5f : 1.f,
+                                    .repetition = 1.1f, .seed = 12345};
+      assert(!qs_begin(&fast, V, &options, NULL, 0) && !qs_begin(&slow, V, &options, NULL, 0));
+      for (unsigned trial = 0; trial < 64; ++trial) {
+        for (unsigned j = 0; j < sizeof masks / sizeof *masks; ++j) {
+          state = state * 1664525u + 1013904223u;
+          switch (trial % 6) {
+          case 0: masks[j] = 0; break;
+          case 1: masks[j] = j == 0 || j > V / 32 - 3 ? state : 0; break;
+          case 2: masks[j] = 1u << (j % 32); break;
+          case 3: masks[j] = UINT32_MAX; break;
+          case 4: masks[j] = j & 1 ? state : 0; break;
+          default: masks[j] = state; break;
+          }
+        }
+        masks[V / 32] |= 0xfffffff8u; // the last 29 bits are outside the row
+        float peak = -INFINITY;
+        uint32_t best = V;
+        for (uint32_t i = 0; i < V; ++i) {
+          state = state * 1664525u + 1013904223u;
+          switch (trial % 5) {
+          case 0: row[i] = (uint16_t)(state >> 16); break;
+          case 1: row[i] = i % 2 ? 0x8000 : 0; break;
+          case 2: row[i] = (uint16_t)(0xbe00 + state % 512); break;
+          case 3: row[i] = i % 3 ? 0x7fc0 : 0x7f80; break;
+          default: row[i] = (uint16_t)(0x3f00 + state % 10); break;
+          }
+          reference[i] = masks[i / 32] >> (i % 32) & 1u ? row[i] : 0x7fc0;
+          float value = bf16(reference[i]);
+          if (isfinite(value) && value > peak) {
+            peak = value;
+            best = i;
+          }
+        }
+        assert(qs_best(row, V, masks) == best);
+        int64_t got = qs_draw(fast, row, masks);
+        assert(got == full_draw(slow, reference, all));
+        assert(qs_rng(fast) == qs_rng(slow));
+        if (got >= 0) {
+          qs_record(fast, (uint32_t)got);
+          qs_record(slow, (uint32_t)got);
+        }
+      }
+    }
+  }
+  qs_close(fast);
+  qs_close(slow);
+}
+
+// Compare complete sequences, including ties across raw BF16 values,
+// penalties and the top-p boundary.
 static void large_stream(void) {
   enum { N = 8193 };
   uint16_t row[N];
@@ -89,6 +160,9 @@ static void large_stream(void) {
       {.temperature = .001f, .top_k = 256, .presence = 2, .seed = 12},
       {.temperature = 2, .top_k = 33, .top_p = 1, .presence = 1e37f, .seed = 13},
       {.temperature = .5f, .top_k = 16, .presence = -.25f, .seed = 14},
+      {.temperature = .5f, .top_k = 64, .presence = -2, .top_p = .95f, .seed = 12},
+      {.temperature = .6f, .top_k = 1, .presence = -2, .repetition = 1.125f, .seed = 30},
+      {.temperature = 3, .top_k = 20, .presence = -1e37f, .repetition = 1e10f, .seed = 31},
       // Unfiltered rows and large top-k use the memoized exp.
       {.temperature = 1, .top_p = 1, .seed = 15},
       {.temperature = .7f, .top_p = 1, .presence = .5f, .seed = 16},
@@ -128,7 +202,7 @@ static void large_stream(void) {
         }
       }
       int64_t a = qs_draw(fast, row, NULL);
-      int64_t b = qs_draw(ref, row, mask);
+      int64_t b = full_draw(ref, row, mask);
       assert(a == b);
       if (step % 5 == 0)
         assert(a < 0);
@@ -140,6 +214,148 @@ static void large_stream(void) {
   }
   qs_close(fast);
   qs_close(ref);
+}
+
+// Every skip decision must bound even the largest possible presence
+// boost, including negative logits, signed zero and rounded endpoints.
+static void check_bonus(void) {
+  const float temps[] = {.01f, .6f, 1, 1.25f, 1e30f};
+  const float bonuses[] = {0, .1f, .5f, 3.5f, 1e35f};
+  const uint16_t hints[] = {0, 0x1, 0x3b80, 0x3f00, 0x41a1, 0x7f7f, 0x8000, 0xc200};
+  for (size_t t = 0; t < sizeof temps / sizeof *temps; ++t)
+    for (size_t k = 0; k < sizeof bonuses / sizeof *bonuses; ++k)
+      for (size_t i = 0; i < sizeof hints / sizeof *hints; ++i) {
+        float temp = temps[t], bonus = bonuses[k];
+        float root = (bf16(hints[i]) + bonus) / temp;
+        int limit = skip_limit(root, temp, hints[i], bonus);
+        int expected = INT32_MIN;
+        for (int code = 0; code <= 0x7f7f; ++code)
+          if ((bf16((uint16_t)code) + bonus) / temp <= root)
+            expected = code;
+        assert(limit == expected);
+      }
+}
+
+// Put all the mass immediately before, on and after a block boundary,
+// with a partial last block and nonfinite entries between candidates.
+static void check_prefixes(void) {
+  enum { N = 4097 };
+  uint16_t row[N];
+  uint32_t ids[] = {0, 127, 128, 129, 511, 512, 513, 1023, 1024, 1025, 4095, 4096};
+  uint32_t all[(N + 31) / 32];
+  memset(all, 0xff, sizeof all);
+  qs_sampler *fast = NULL, *ref = NULL;
+  qd_engine_sampling o = {.temperature = 1, .min_p = 1, .seed = 42};
+  assert(!qs_begin(&fast, N, &o, NULL, 0) && !qs_begin(&ref, N, &o, NULL, 0));
+  for (size_t i = 0; i < N; ++i)
+    row[i] = 0x7fc0;
+  assert(qs_draw(fast, row, NULL) < 0 && qs_rng(fast) == 42);
+  for (size_t i = 0; i < sizeof ids / sizeof *ids; ++i) {
+    row[ids[i]] = 0xc000;  // One valid negative value.
+    assert(qs_draw(fast, row, NULL) == ids[i]);
+    assert(full_draw(ref, row, all) == ids[i] && qs_rng(fast) == qs_rng(ref));
+    row[ids[i]] = 0xff80;
+  }
+  for (size_t i = 0; i < N; ++i)
+    row[i] = (uint16_t)(i & 1 ? 0x8000 : 0); // Equal masses.
+  uint64_t seed = qs_rng(fast);
+  fast->epoch = UINT32_MAX; // invalidate the masses from the single-ID draws
+  for (unsigned step = 0; step < 256; ++step) {
+    assert(qs_draw(fast, row, NULL) == (int64_t)(qs_uniform(&seed) * N));
+    assert(qs_rng(fast) == seed);
+  }
+  qs_close(fast);
+  qs_close(ref);
+}
+
+// Windowed sampling counts occurrences. A stream penalizes each ID only
+// once. A draw from one must not read or clear the other one's history.
+static void independent_history(void) {
+  const uint16_t row[] = {0x4080, 0x3fc0}; // 4, 1.5
+  uint32_t history[257] = {0};
+  qs_sampler *s = NULL;
+  qd_engine_sampling p = {.temperature = 1, .top_k = 1, .presence = 1, .repetition = 2};
+  qs_params window = {.temperature = 1, .top_k = 1, .top_p = 1, .penalty = 2, .window = 257};
+  uint64_t rng = 1;
+  assert(!qs_begin(&s, 2, &p, history, 1));
+  qs_record(s, 0);
+  assert(qs_draw(s, row, NULL) == 1); // 4 / 2 - 1
+  assert(qs_sample(s, row, NULL, &window, history, 1, &rng) == 0); // 4 / 2
+  assert(qs_sample(s, row, NULL, &window, history, 257, &rng) == 1);
+  assert(qs_draw(s, row, NULL) == 1);
+  qs_close(s);
+}
+
+// Every BF16 pattern occurs in each scoring class. The same sampler is
+// reused across changes in the number of classes and across both filters.
+static void penalty_groups(void) {
+  enum { N = 3 * 65536, PROMPT = 65536 };
+  static uint16_t row[N];
+  static uint32_t mask[N / 32], ids[2 * PROMPT];
+  memset(mask, 0xff, sizeof mask);
+  for (uint32_t i = 0; i < PROMPT; ++i) {
+    row[3 * i] = row[3 * i + 1] = row[3 * i + 2] = (uint16_t)i;
+    ids[i] = 3 * i + 1;
+    ids[PROMPT + i] = 3 * i + 2;
+  }
+  const qd_engine_sampling cases[] = {
+      {.temperature = 1e38f, .top_p = .95f, .seed = 108},
+      {.temperature = 1e38f, .top_p = .875f, .presence = 1e37f, .repetition = 1.1f, .seed = 9},
+      {.temperature = 1e38f, .top_p = 1, .presence = -1e37f, .repetition = 1.25f, .seed = 81},
+      {.temperature = 1e38f, .top_p = 1, .repetition = 1.25f, .seed = 92},
+      {.temperature = 1e38f, .top_p = .75f, .presence = -1e35f, .seed = 91},
+      {.temperature = 1e38f, .top_p = .99f, .min_p = .01f, .presence = -1e35f,
+       .repetition = 1.01f, .seed = 1},
+      // The biggest adjusted score overflows before temperature scaling.
+      // min_p then rejects every ID. Preserve the error and the seed.
+      {.temperature = 1e38f, .top_p = .99f, .min_p = .01f, .presence = -1e37f,
+       .repetition = 1.01f, .seed = 5},
+  };
+  qs_sampler *fast = NULL, *slow = NULL;
+  size_t count = sizeof cases / sizeof *cases;
+  for (size_t i = 0; i < count; ++i) {
+    const qd_engine_sampling *p = &cases[i];
+    assert(!qs_restore(&fast, N, p, p->seed, ids, PROMPT, PROMPT));
+    assert(!qs_restore(&slow, N, p, p->seed, ids, PROMPT, PROMPT));
+    for (int step = 0; step < 3; ++step) {
+      int64_t actual = qs_draw(fast, row, NULL);
+      assert(actual == full_draw(slow, row, mask) && qs_rng(fast) == qs_rng(slow));
+      if (i + 1 == count) {
+        assert(actual == -1 && qs_rng(fast) == p->seed);
+        continue;
+      }
+      assert(actual >= 0);
+      qs_record(fast, (uint32_t)actual);
+      qs_record(slow, (uint32_t)actual);
+    }
+  }
+  qs_close(fast);
+  qs_close(slow);
+}
+
+// A three-way tie across banks. All adjusted logits are exactly 1, so
+// top-p must keep the first half of the IDs in their original order.
+static void tied_penalties(void) {
+  enum { N = 9216 };
+  uint16_t row[N];
+  uint32_t ids[N];
+  for (uint32_t j = 0; j < N / 3; ++j) {
+    row[j * 3] = 0x4080;     // 4 / 2 - 1, in both prompt and reply
+    row[j * 3 + 1] = 0x4000; // 2 / 2, only in prompt
+    row[j * 3 + 2] = 0x3f80; // unseen
+    ids[2 * j] = ids[2 * N / 3 + j] = 3 * j;
+    ids[2 * j + 1] = 3 * j + 1;
+  }
+  qd_engine_sampling p = {.temperature = 1, .top_p = .5f, .min_p = 1, .presence = 1,
+                          .repetition = 2, .seed = 912};
+  uint64_t rng = p.seed;
+  qs_sampler *s = NULL;
+  assert(!qs_restore(&s, N, &p, rng, ids, 2 * N / 3, N / 3));
+  for (int i = 0; i < 256; ++i) {
+    assert(qs_draw(s, row, NULL) == (int64_t)(qs_uniform(&rng) * (N / 2)));
+    assert(qs_rng(s) == rng);
+  }
+  qs_close(s);
 }
 
 // Exercise every BF16 bit pattern with and without a prior occurrence.
@@ -161,7 +377,7 @@ static void all_keys(void) {
   }
   for (int step = 0; step < 4; ++step) {
     int64_t result = qs_draw(fast, row, NULL);
-    assert(result >= 0 && result == qs_draw(ref, row, mask));
+    assert(result >= 0 && result == full_draw(ref, row, mask));
   }
   qs_close(fast);
   qs_close(ref);
@@ -198,7 +414,7 @@ static void sparse_stream(void) {
             row[i] = (i & 1) ? 0x8000 : 0x0000;
         if (step & 16)
           row[N - 1] = 0x4000;
-        assert(qs_draw(fast, row, NULL) == qs_draw(ref, row, allowed));
+        assert(qs_draw(fast, row, NULL) == full_draw(ref, row, allowed));
       }
     }
   }
@@ -311,7 +527,13 @@ int main(void) {
   constrained();
   exact_repeat();
   sparse_stream();
+  masked_stream();
   all_keys();
+  check_bonus();
+  check_prefixes();
+  independent_history();
+  tied_penalties();
+  penalty_groups();
   large_stream();
   const uint16_t logits[] = {0x3f80, 0x4000, 0x4000, 0xff80, 0x7fc0}; // 1,2,2,-inf,nan
   uint32_t allowed = 5;

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Independent MLX reference oracle for Muse Glimmer 1.5 checkpoints.
 
-Reads the shards of a packed INT4 file (fractional_q4, (q + offset) * scale) or
-of an MLX affine conversion (q * scale + bias, with the widths taken from the
+Reads Meta's BF16 or packed INT4 weights (fractional_q4, (q + offset) * scale)
+or an MLX affine conversion (q * scale + bias, with the widths taken from the
 tensor shapes) one matrix at a time and follows modeling_muse_glimmer.py
 op-for-op, in BF16/FP32 or with --dtype float32 in FP32 throughout.
 Supports generating greedy token IDs, teacher-forced logits/KL checks, and
@@ -10,10 +10,12 @@ saving per-layer residual taps for bisecting against Quench.
 Use --device cpu with float32: MLX's FP32 has been wrong on the M5 GPU.
 """
 import argparse
+import fcntl
 import json
 import math
 from pathlib import Path
 import struct
+import sys
 
 import mlx.core as mx
 import numpy as np
@@ -31,11 +33,12 @@ class ShardReader:
             with open(path, "rb") as f:
                 size = struct.unpack("<Q", f.read(8))[0]
                 header = json.loads(f.read(size))
-            data = np.memmap(path, np.uint8, "r")
             for name, t in header.items():
                 if name != "__metadata__":
                     begin, end = (8 + size + o for o in t["data_offsets"])
-                    self.index[name] = (data, begin, end, t["dtype"], t["shape"])
+                    if name in self.index:
+                        raise ValueError(f"duplicate tensor {name}")
+                    self.index[name] = (path, begin, end, t["dtype"], t["shape"])
         names = ("model.language_model.", "language_model.model.", "model.")
         self.text = next(p for p in names if f"{p}norm.weight" in self.index)
         self.affine = f"{self.text}embed_tokens.scales" in self.index
@@ -43,10 +46,26 @@ class ShardReader:
                          if any(k.startswith(f"{p}.") for k in self.index))
 
     def get(self, name: str, rows=slice(None)) -> mx.array:
-        data, begin, end, dtype, shape = self.index[name]
+        path, begin, end, dtype, shape = self.index[name]
         store, view = self.TYPES[dtype]
-        # The copy also aligns a tensor that starts at an odd byte.
-        a = mx.array(np.frombuffer(data[begin:end].tobytes(), store).reshape(shape)[rows])
+        count = math.prod(shape)
+        if begin < 0 or end - begin != count * np.dtype(store).itemsize or end > path.stat().st_size:
+            raise ValueError(f"invalid extent for {name}")
+        if isinstance(rows, slice) and rows.step in (None, 1):
+            start, stop, _ = rows.indices(shape[0])
+            shape = [max(stop - start, 0), *shape[1:]]
+            begin += start * math.prod(shape[1:]) * np.dtype(store).itemsize
+            count = math.prod(shape)
+            # A dense 30B pass would otherwise compete with the server for the file cache.
+            with path.open("rb", buffering=0) as file:
+                if sys.platform == "darwin":
+                    fcntl.fcntl(file.fileno(), fcntl.F_NOCACHE, 1)
+                file.seek(begin)
+                data = np.fromfile(file, dtype=store, count=count).reshape(shape)
+        else:
+            # An embedding lookup needs only the selected rows.
+            data = np.memmap(path, store, "r", offset=begin, shape=tuple(shape))[rows]
+        a = mx.array(np.ascontiguousarray(data))
         return a.view(view) if view else a
 
     def matrix(self, module: str, K: int, dtype, rows=slice(None)) -> mx.array:
@@ -58,11 +77,17 @@ class ShardReader:
             bits, group = w.shape[1] * 32 // K, K // scales.shape[1]
             parts = []
             # MLX's CPU fallback makes one integer per bit for 5 and 6-bit codes.
-            for i in range(0, w.shape[0], 16384):
-                s, b = (x[i:i + 16384].astype(mx.float32) for x in (scales, biases))
-                parts.append(mx.dequantize(w[i:i + 16384], s, b, group, bits).astype(dtype))
+            step = 1024 if bits in (5, 6) else 16384
+            for i in range(0, w.shape[0], step):
+                s, b = (x[i:i + step].astype(mx.float32) for x in (scales, biases))
+                parts.append(mx.dequantize(w[i:i + step], s, b, group, bits).astype(dtype))
                 mx.eval(parts[-1])
             return mx.concatenate(parts)
+        if f"{module}.weight" in self.index:
+            _, _, _, kind, shape = self.index[f"{module}.weight"]
+            if kind != "BF16" or len(shape) != 2 or shape[1] != K:
+                raise ValueError(f"expected a dense BF16 matrix at {module}")
+            return self.get(f"{module}.weight", rows).astype(dtype)
         packed = self.get(f"{module}.weight_packed", rows)  # uint8 [N, K/2]
         scale = self.get(f"{module}.weight_scale", rows).astype(mx.float32)  # float16 [N, K/256]
         offset = self.get(f"{module}.weight_offset", rows).astype(mx.float32)  # float16 [N, K/256]
@@ -101,8 +126,12 @@ def apply_rope(x: mx.array, pos: mx.array, theta: float) -> mx.array:
 
 
 def forward(reader: ShardReader, cfg: dict, ids: list[int], dump_taps: bool = False,
-            dtype=mx.bfloat16, rows: int = 1):
-    """Logits of the last rows positions [rows, V], and the last position's taps."""
+            dtype=mx.bfloat16, rows: int = 1, observe=None):
+    """Return the final rows of logits and optional taps at the last position.
+
+    For calibration, observe each distinct projection input once. Q, K, V
+    and the attention gate share one, as do the MLP gate and up projection.
+    """
     tc = cfg["text_config"]
     L = tc["num_hidden_layers"]
     H = tc["hidden_size"]
@@ -134,6 +163,8 @@ def forward(reader: ShardReader, cfg: dict, ids: list[int], dump_taps: bool = Fa
         p = f"{reader.text}layers.{i}"
         in_w = reader.get(f"{p}.input_layernorm.weight")
         h = rms_norm(x, in_w, eps, centered=True)
+        if observe:
+            observe(f"{p}.self_attn", h)
 
         wq = reader.matrix(f"{p}.self_attn.q_proj", H, dtype)
         wk = reader.matrix(f"{p}.self_attn.k_proj", H, dtype)
@@ -165,19 +196,26 @@ def forward(reader: ShardReader, cfg: dict, ids: list[int], dump_taps: bool = Fa
         probs = mx.softmax(scores, axis=-1).astype(dtype)
         attn = (probs @ v_rep).transpose(1, 0, 2).reshape(T, heads * D)
         attn = (attn * mx.sigmoid(g)).astype(dtype)
+        if observe:
+            observe(f"{p}.self_attn.o_proj", attn)
         attn = attn @ wo.T
         post_aw = reader.get(f"{p}.post_attention_layernorm.weight")
         x = (x + rms_norm(attn, post_aw, post_eps, centered=True)).astype(dtype)
 
         pre_fw = reader.get(f"{p}.pre_feedforward_layernorm.weight")
         h = rms_norm(x, pre_fw, eps, centered=True)
+        if observe:
+            observe(f"{p}.mlp", h)
         mfg = reader.matrix(f"{p}.mlp.gate_proj", H, dtype)
         mfu = reader.matrix(f"{p}.mlp.up_proj", H, dtype)
         mfd = reader.matrix(f"{p}.mlp.down_proj", FF, dtype)
         fg = h @ mfg.T
         fu = h @ mfu.T
         silu_fg = (fg * mx.sigmoid(fg)).astype(dtype)
-        ff = (silu_fg * fu) @ mfd.T
+        gated = silu_fg * fu
+        if observe:
+            observe(f"{p}.mlp.down_proj", gated)
+        ff = gated @ mfd.T
         post_fw = reader.get(f"{p}.post_feedforward_layernorm.weight")
         x = (x + rms_norm(ff, post_fw, post_eps, centered=True)).astype(dtype)
         mx.eval(x)
@@ -185,8 +223,16 @@ def forward(reader: ShardReader, cfg: dict, ids: list[int], dump_taps: bool = Fa
             taps.append(np.array(x[-1].astype(mx.float32)))
 
     fn = reader.get(f"{reader.text}norm.weight")
-    last = rms_norm(x[-rows:], fn, eps, centered=False)
-    logits = last @ reader.matrix(reader.head, H, dtype).T
+    if observe:
+        observe(reader.head, rms_norm(x, fn, eps))
+    last = rms_norm(x[-rows:], fn, eps)
+    # At 202,048 rows the dense head alone would need 5 GiB in FP32.
+    parts = []
+    for start in range(0, tc["vocab_size"], 16384):
+        weights = reader.matrix(reader.head, H, dtype, slice(start, start + 16384))
+        parts.append(last @ weights.T)
+        mx.eval(parts[-1])
+    logits = mx.concatenate(parts, axis=-1)
     logits = (logits * out_mult).astype(dtype)
     logits = (logits / softcap).astype(dtype)
     logits = (mx.tanh(logits.astype(mx.float32)).astype(dtype) * softcap).astype(dtype)
@@ -206,6 +252,7 @@ def main():
     args = ap.parse_args()
 
     mx.set_default_device(mx.gpu if args.device == "gpu" else mx.cpu)
+    mx.set_cache_limit(256 << 20)
 
     with open(f"{args.model_dir}/config.json") as f:
         cfg = json.load(f)

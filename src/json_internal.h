@@ -1,15 +1,9 @@
 // Shared by the files of the JSON Schema compiler: json_grammar.c (schemas),
-// json_string.c, json_number.c and json_pattern.c.
+// json_index.c, json_string.c, json_number.c and json_pattern.c.
 #ifndef QUENCH_JSON_INTERNAL_H
 #define QUENCH_JSON_INTERNAL_H
 
 #include "json_grammar.h"
-
-typedef struct {
-  const json_t *schema;
-  uint32_t rule, text; // text: the plain-text value it was compiled for, or 0
-  int outermost;
-} qjs_known;
 
 struct qjs_builder {
   qg_grammar *g;
@@ -42,7 +36,8 @@ struct qjs_builder {
   size_t error_size;
   char *path;
   size_t path_len, path_cap;
-  qjs_known *seen;
+  struct qjs_known *seen;
+  uint32_t *buckets;
   uint32_t seen_count, seen_cap;
   // Work that adds no places, which QG_MAX_PLACES therefore does not limit.
   uint32_t pattern_steps, ref_steps;
@@ -50,6 +45,30 @@ struct qjs_builder {
 };
 
 static inline int qjs_is_plain(const qjs_builder *b) { return b->stop && b->mark == QG_NONE; }
+
+const json_t *qjs_follow_refs(qjs_builder *b, const json_t *schema);
+int qjs_type_allows(const json_t *schema, const json_t *v);
+
+// ---- json_index.c -----------------------------------------------------------
+
+// Reserve a new rule (1), return the one already reserved (0), or -1 on failure.
+int qjs_index_rule(qjs_builder *b, const json_t *schema, uint32_t *rule);
+void qjs_clear_index(qjs_builder *b);
+int qjs_names_it(const json_t *list, const char *name);
+// On entry first is zero for all rows. On return first and next form
+// ordered lists of choices that may overlap.
+typedef struct {
+  const json_t *schema;
+  uint32_t first, next;
+} qjs_group;
+void qjs_group_choices(qjs_builder *b, qjs_group *rows, uint32_t n);
+// A const takes precedence over an enum. Both may be present.
+static inline size_t qjs_value_count(const json_t *schema) {
+  return json_object_get(schema, "const") ? 1 : json_array_size(json_object_get(schema, "enum"));
+}
+int qjs_same_value(const json_t *x, const json_t *y);
+// True if the const/enum constraints have no common value, -1 on failure.
+int qjs_disjoint(qjs_builder *b, const json_t *x, const json_t *y);
 
 // ---- json_string.c -----------------------------------------------------------
 

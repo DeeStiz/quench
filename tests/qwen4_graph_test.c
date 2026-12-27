@@ -594,6 +594,7 @@ static void score_bands(int fast, int quant) {
   qd_kv_schedule schedule = {.capacity = TEST_MAX_LAYERS, .splits = cuts};
   qd_model_kv_schedule(model, &schedule);
   static const uint32_t lengths[][2] = {
+      {16384, 1024}, {16388, 1024}, {32768, 1024}, {32772, 1024},
       {16384, 2048}, {16388, 2048}, {32768, 2048}, {32772, 2048},
       {32769, 2047}, {65536, 2043},
       {65536, 512},  {65536, 513},  {131072, 2048}, {QD_POSITION_LIMIT, 2048}};
@@ -681,14 +682,26 @@ static void rows_mtp_route(const spec *s) {
   CHECK(qd_model_rows_mtp(model, "rows-mtp", 2, 1, 0), "no depth-two opt-in");
   CHECK(!matrix_ops(7, "qt_") && matrix_ops(3, "moe_routed_down_parallel") == s->layers,
         "wrong rows-mtp verify route");
-  for (uint32_t n = 1; n <= 2; ++n) {
-    qd_block b = {.predicts = n, .predict_offset = 1028, .vocab_limit = 32768};
-    uint32_t count, starts[8], segments, corrections = 0;
-    if (qd_build_block(model, &b, ops, TEST_MAX_OPS, &count, starts, &segments))
-      die("rows-mtp predictions");
-    for (uint32_t i = 0; i < count; ++i)
-      corrections += !strcmp(ops[i].kernel, "mtp_correct_residual");
-    CHECK(corrections == n - 1, "wrong correction count for %u predictions", n);
+  const qd_sampling modes[] = {
+      {0},
+      {.temperature = 1, .top_k = 1},
+      {.temperature = .7f, .top_k = 1, .presence = .5f},
+      {.temperature = .7f, .top_k = 20, .top_p = .95f},
+  };
+  for (size_t mode = 0; mode < sizeof modes / sizeof *modes; ++mode) {
+    qd_model_sampling_mode(model, 1, &modes[mode]);
+    for (uint32_t n = 1; n <= 2; ++n) {
+      qd_block b = {.predicts = n, .predict_offset = 1028, .vocab_limit = 32768};
+      uint32_t count, starts[8], segments, corrections = 0, draws = 0;
+      if (qd_build_block(model, &b, ops, TEST_MAX_OPS, &count, starts, &segments))
+        die("rows-mtp predictions");
+      for (uint32_t i = 0; i < count; ++i) {
+        corrections += !strcmp(ops[i].kernel, "mtp_correct_residual");
+        draws += !strcmp(ops[i].kernel, "vocab_topk_sample");
+      }
+      CHECK(corrections == (mode <= 1 ? n - 1 : 0) && draws == (mode ? n : 0),
+            "mode %zu, %u predictions: %u corrections and %u draws", mode, n, corrections, draws);
+    }
   }
   close_model();
 }
@@ -797,6 +810,34 @@ static void ngram_rows(const spec *s) {
   ple_row = QD_PLE_ROW_Q4;
 }
 
+// Restoring a partial full-K prompt must not split the reduction in the
+// short suffix, or change the plan for any subsequent prompt chunk.
+static void resume_projection(void) {
+  spec s = make(40, "LLLA", 0, 0, 1);
+  open_capacity(&s, CAPACITY, 1, 0);
+  CHECK(qd_model_can_resume_q8(model), "expected affine Q8 DFlash");
+  uint32_t suffix = 387, start = 3 * CHUNK - suffix;
+  qd_model_resume_at(model, start);
+  for (int i = 0; i < 3; ++i) {
+    uint32_t count, at = i == 1 ? start + suffix : start;
+    if (i == 2)
+      qd_model_resume_at(model, 0);
+    if (qd_build_prefill_chunk(model, at, 0, suffix, 1, ops, TEST_MAX_OPS, &count))
+      die("resume graph");
+    unsigned split = 0, half = 0, taps = 0;
+    for (uint32_t j = 0; j < count; ++j) {
+      const qd_op *op = &ops[j];
+      split += !strcmp(op->kernel, "sum_partitions");
+      half += !strcmp(op->kernel, "projection_32x64");
+      taps += !strcmp(op->kernel, "dflash_capture_tap");
+      CHECK(strcmp(op->kernel, "vocab_argmax"), "checkpoint projected logits");
+    }
+    CHECK(i ? split > 0 : !split && half, "wrong Q8 plan after resume");
+    CHECK(taps == QD_DFLASH_TAPS, "missing draft taps at checkpoint");
+  }
+  close_model();
+}
+
 static uint32_t prompt_ops(uint32_t rows, const char *kernel) {
   uint32_t count, found = 0;
   if (qd_build_prefill_chunk(model, 0, 0, rows, 0, ops, TEST_MAX_OPS, &count))
@@ -804,6 +845,49 @@ static uint32_t prompt_ops(uint32_t rows, const char *kernel) {
   for (uint32_t i = 0; i < count; ++i)
     found += !strcmp(ops[i].kernel, kernel);
   return found;
+}
+
+// The fast MLX prompt path gathers expert rows directly from row 9.
+// Verify and prompt use the same small kernels but select different reductions.
+static void prompt_experts(const spec *s) {
+  open_capacity(s, CAPACITY, 1, 0);
+  for (uint32_t rows = 1; rows <= 8; ++rows) {
+    for (int verify = 0; verify < 2; ++verify) {
+      uint32_t count, routed = 0;
+      if (verify ? qd_build_verify_rows(model, 32, 0, rows, ops, TEST_MAX_OPS, &count)
+                 : qd_build_prefill_chunk(model, 32, 0, rows, 0, ops, TEST_MAX_OPS, &count))
+        die("small expert rows");
+      for (uint32_t i = 0; i < count; ++i)
+        if (!strcmp(ops[i].kernel, "route_rows")) {
+          CHECK(ops[i].params[0] == (verify ? 1 : rows), "routing at %u rows", rows);
+          ++routed;
+        }
+      CHECK(routed == s->layers, "missing router at %u rows", rows);
+    }
+  }
+  for (uint32_t rows = 9; rows <= 64; ++rows) {
+    uint32_t count, maps = 0, fused = 0;
+    if (qd_build_prefill_chunk(model, 512, 0, rows, 0, ops, TEST_MAX_OPS, &count))
+      die("expert tail");
+    for (uint32_t i = 0; i < count; ++i) {
+      const qd_op *op = &ops[i];
+      CHECK(strcmp(op->kernel, "pack_tokens"), "packed %u input rows", rows);
+      if (!strcmp(op->kernel, "expert_row_map")) {
+        CHECK(op->params[0] == rows * 8 && op->params[1] == 16, "row map at %u", rows);
+        ++maps;
+      }
+      if (!strcmp(op->kernel, "affine_staged_q4_glu_dual32")) {
+        CHECK(op->params[4] == 2 && op->params[5] == 1, "expert tiles at %u", rows);
+        ++fused;
+      }
+    }
+    CHECK(maps == s->layers && fused == s->layers, "unfused experts at %u", rows);
+  }
+  close_model();
+  open_capacity(s, CAPACITY, 0, 0);
+  CHECK(prompt_ops(63, "pack_tokens") == s->layers &&
+        prompt_ops(63, "expert_offsets32_parallel") == s->layers, "non-fast expert tail");
+  close_model();
 }
 
 // Experts in ggml's blocks change only the kernels that read them.
@@ -841,6 +925,8 @@ static void packed_experts(const spec *s) {
             "%s: %u rows of packed experts", types[i].name, rows);
     CHECK(prompt_ops(5, glu) == s->layers && prompt_ops(5, down) == s->layers, "%s: a short prompt",
           types[i].name);
+    CHECK(prompt_ops(63, "pack_tokens") == s->layers &&
+          prompt_ops(63, "expert_offsets32_parallel") == s->layers, "%s: a tail", types[i].name);
     CHECK(prompt_ops(512, prompt) == s->layers && prompt_ops(512, linear) == s->layers,
           "%s: a prompt", types[i].name);
     for (int large = 0; large < 2; ++large) {
@@ -910,10 +996,12 @@ int main(int argc, char **argv) {
   architecture = architectures[0];
 
   spec wide = make(40, "LLLA", 0, 1, 0);
+  resume_projection();
   matrix_route(&wide);
   rows_mtp_route(&wide);
   reserves(&wide);
   ngram_rows(&wide);
+  prompt_experts(&wide);
   packed_experts(&wide);
   exl3_graphs();
 

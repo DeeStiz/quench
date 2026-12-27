@@ -64,23 +64,12 @@ int q4_state_copy(qwen4_park_state *e, uint32_t bank, uint8_t *data, int save) {
   return 0;
 }
 
-// Record the state after a prompt's prefill (the device is idle).
-void q4_take_into(qwen4_park_state *e, q4_snapshot *pool, uint32_t n,
-                      const uint32_t *ids, uint32_t len, uint32_t bank,
-                      uint32_t first, const uint16_t *hidden,
-                      uint8_t **rolling, int move);
-
-void q4_take_snapshot(qwen4_park_state *e, const uint32_t *ids, uint32_t len,
-                          uint32_t bank, uint32_t first, const uint16_t *hidden) {
-  q4_take_into(e, e->snapshots, Q4_SNAPSHOTS, ids, len, bank, first, hidden, NULL, 0);
-}
-
 // A consuming restore gives us the rolling state. A branch keeps its
 // copy. A new q4_snapshot (no host state) reads the device bank.
 void q4_take_into(qwen4_park_state *e, q4_snapshot *pool, uint32_t n,
-                      const uint32_t *ids, uint32_t len, uint32_t bank,
-                      uint32_t first, const uint16_t *hidden,
-                      uint8_t **rolling, int move) {
+                  const uint32_t *ids, uint32_t len, uint32_t bank,
+                  uint32_t first, const uint16_t *hidden, uint8_t **rolling,
+                  int move, int regular) {
   // Replace a q4_snapshot of the same length (the same IDs: every valid
   // q4_snapshot agrees with the trunk), else a free one, else the oldest.
   q4_snapshot *s = NULL;
@@ -108,7 +97,7 @@ void q4_take_into(qwen4_park_state *e, q4_snapshot *pool, uint32_t n,
     s->data = *rolling;
     *rolling = NULL;
   } else if (rolling) {
-    memcpy(s->data, *rolling, e->state_bytes);
+    pc_copy(&(pc_span){s->data, *rolling, e->state_bytes}, 1);
   } else if (q4_state_copy(e, bank, s->data, 1))
     return;
   memcpy(s->ids, ids, (size_t)len * sizeof *ids);
@@ -116,6 +105,7 @@ void q4_take_into(qwen4_park_state *e, q4_snapshot *pool, uint32_t n,
   s->bank = bank;
   s->first = first;
   memcpy(s->hidden, hidden, sizeof s->hidden);
+  s->regular = regular;
   s->has_logits = 0;
   s->tick = ++e->tick;
   s->valid = 1;
@@ -228,11 +218,14 @@ int q4_cache_transfer(qwen4_park_state *e, q4_parked *q, uint32_t len,
   return 0;
 }
 
-// A q4_parked suffix still lives in the device buffer until a request can
-// overwrite it. Reserve and charge its full size up front. Copy only the
-// complete pages intersecting [0, end) that we have not saved yet.
-int q4_preserve_pages(qwen4_park_state *e, uint32_t end, const q4_parked *consuming) {
-  uint32_t needed = (end + Q4_PAGE_IDS - 1) / Q4_PAGE_IDS;
+// A parked suffix stays on the device until a write can overwrite it.
+// Host copies form a contiguous prefix. On overlap, save through the last
+// affected complete page, including any earlier pages still on the device.
+int q4_preserve_range(qwen4_park_state *e, uint32_t begin, uint32_t end,
+                      const q4_parked *consuming) {
+  if (begin >= end)
+    return 0;
+  uint32_t first = begin / Q4_PAGE_IDS, needed = (end - 1) / Q4_PAGE_IDS + 1;
   for (uint32_t i = 0; i < Q4_PARK_SLOTS; ++i) {
     q4_parked *q = &e->parks[i];
     if (!q->valid || q == consuming)
@@ -240,13 +233,17 @@ int q4_preserve_pages(qwen4_park_state *e, uint32_t end, const q4_parked *consum
     uint32_t pages = q->len / Q4_PAGE_IDS;
     if (pages > needed)
       pages = needed;
-    if (pages <= q->host_pages)
+    if (pages <= first || pages <= q->host_pages)
       continue;
     if (q4_cache_transfer(e, q, pages * Q4_PAGE_IDS, Q4_SAVE_PAGES, NULL))
       return fail(e->error, sizeof e->error, "cannot save a q4_parked page");
     q->host_pages = pages;
   }
   return 0;
+}
+
+int q4_preserve_pages(qwen4_park_state *e, uint32_t end, const q4_parked *consuming) {
+  return q4_preserve_range(e, 0, end, consuming);
 }
 
 uint32_t q4_park_needs(const qwen4_park_state *e) {
@@ -315,7 +312,7 @@ void q4_adopt_marks(qwen4_park_state *e, q4_parked *q, uint32_t len, int consumi
     q4_snapshot *m = &q->marks[i];
     if (m->valid && m->len <= len)
       q4_take_into(e, e->marks, Q4_MARKS, q->ids, m->len, m->bank, 0, m->hidden,
-                &m->data, consuming);
+                   &m->data, consuming, m->regular);
   }
 }
 
@@ -499,14 +496,16 @@ int q4_park(qwen4_park_state *e, const q4_point *p, const q4_parked *keep,
     q4_drop_parked(q);
     return 0;
   }
+  pc_span copies[1 + Q4_MARKS];
+  size_t copy_count = 0;
   if (p->rolling)
-    memcpy(q->data, p->rolling, e->state_bytes);
+    copies[copy_count++] = (pc_span){q->data, p->rolling, e->state_bytes};
   else if (q4_state_copy(e, p->bank, q->data, 1)) {
     q4_drop_parked(q);
     return -1;
   }
-  // The new request will call preserve_pages before writing to the
-  // device. Only the last incomplete page needs a private copy now.
+  // The next write will preserve any complete pages it touches.
+  // Only the last incomplete page needs a private copy now.
   q->host_pages = matched;
   if (q4_cache_transfer(e, q, p->len, Q4_SAVE_TAIL, NULL) ||
       q4_tail_copy(e, p->len, q->tail, 1)) {
@@ -531,7 +530,7 @@ int q4_park(qwen4_park_state *e, const q4_point *p, const q4_parked *keep,
       return 0;
     }
     if (k->data)
-      memcpy(k->data, m->data, e->state_bytes);
+      copies[copy_count++] = (pc_span){k->data, m->data, e->state_bytes};
     ++j;
     if (q4_tail_copy(e, m->len, k->tail, 1)) {
       q4_drop_parked(q);
@@ -540,8 +539,10 @@ int q4_park(qwen4_park_state *e, const q4_point *p, const q4_parked *keep,
     memcpy(k->hidden, m->hidden, sizeof k->hidden);
     k->len = m->len;
     k->bank = m->bank;
+    k->regular = m->regular;
     k->valid = 1;
   }
+  pc_copy(copies, copy_count);
   memcpy(q->ids, p->ids, (size_t)p->len * sizeof *q->ids);
   memcpy(q->carry, p->carry, sizeof q->carry);
   q->bank = p->bank;

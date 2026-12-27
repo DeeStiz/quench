@@ -50,13 +50,13 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 | `--dflash-max-rows [NAME=]N` | 8 for Qwen4 and Qwen3.8 27B, 16 for Muse Glimmer ([5 on scalar kernels](optimization-policy.md#local-calibration)) and LFM3 | Limit DFlash2 target verification to 3–8 rows for Qwen4, 2–8 for Qwen3.8 27B or 2–16 for Muse Glimmer and LFM3, including the pending token. Omit the name for the primary. Named limits affect only the selected DFlash2 registration. The limit for copied drafts stays separate. Muse Glimmer matches plain decoding exactly only [up to five rows](muse-glimmer.md#native-dflash-2), and Qwen4 on M5 and later [up to six](qwen4.md#checking-seven-or-eight-tokens). The cap controls verification work independently of reasoning effort. |
 | `--bulk-copy` | off | On Qwen4 models with DFlash2, verify [long copied runs](copy-drafts.md#bulk-copies-with-dflash2) 64 or 128 IDs at a time. Greedy text can differ from plain decoding at near ties. |
 | `--omlx-tool-descriptions` | off | Fill absent descriptions on top-level Qwen4 tool parameters with an empty string for the [pinned tool test](archive/dflash-performance.md) |
-| `--no-reuse` | reuse on | Start every request with an [empty prefix](native-engine.md#empty-prefix-resets) |
+| `--no-reuse` | reuse on | Start every request with an [empty prefix](native-engine.md#empty-prefix-resets) and disable the in-memory segment cache |
 | `--chunk N` | Adapter default or [local calibration](optimization-policy.md#local-calibration) | Pin prompt tokens per step for all models, up to 2,048 |
 | `--no-autotune` | tuning on | Ignore saved [tuning](tuning.md) profiles and skip calibration |
 | `--explain` | off | Print the settings tuning applied |
 | `--optimize MODE` | `auto` | Tuning objective: `auto`, `latency`, `throughput` or `memory` ([tuning](tuning.md)) |
 | `--park N`, `--park-gib [NAME=]GIB` | 8, 8 | Conversations kept in host memory when another takes the caches over, and the memory they may use; `--park 0` turns it off |
-| `--early-prefix-mark` | off | Save a [reusable point](server-api.md#experimental-early-prefix-checkpoint) early in a long prompt, so a request that changes only the end starts sooner |
+| `--early-prefix-mark` | off | Save a [complete prompt chunk](server-api.md#experimental-early-prefix-checkpoint) for requests that change the end |
 | `--record DIR` | off | Save each chat for [`quench replay`](commands.md#replay-recorded-chats). Full prompts and replies are stored unencrypted in this absolute folder |
 | `--park-dir DIR`, `--park-disk-gib GIB` | off | [Keep the prompt cache across restarts](#keep-the-prompt-cache-across-restarts), up to this much disk space. Works with every chat family except LFM3. Prompt IDs and KV data are stored unencrypted. Needs `--early-prefix-mark`, reuse and parking, and excludes the Glimmer pair below |
 | `--qwen4-park-tokens N` | off | Save Qwen4 prompt checkpoints in steps of 8,192 tokens up to N. Use a multiple of 8,192 up to 131,072 with `--park-dir` and `--park-disk-gib` |
@@ -80,6 +80,16 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 | `--metallib PATH` | beside the executable | Metal library |
 
 For the earlier Qwen4 BF16 configuration, setup took about 1–3 s. The process footprint at full capacity is about 5–6 GiB on top of the mapped checkpoint, plus parked conversations. Only one engine fits on the GPU at a time.
+
+### Tokenized chat segments
+
+Qwen4, Inkling-2, Muse Glimmer and Mistral 5 can reuse token IDs for unchanged
+segments of the last rendered request. Each segment must match at the same
+position, byte for byte, with the same special-token handling. Chat and
+`/v1/messages/count_tokens` each retain at most 2 MiB of text, IDs and index
+data. Prompts over 4,096 segments are not saved. Switching tokenizers clears
+the corresponding cache. These caches never write to disk. Use `--no-reuse`
+to turn both off.
 
 ### Per-model cache settings
 
@@ -145,10 +155,11 @@ A request's own `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `r
 
 `repetition_penalty` divides the logit of every token already in the prompt or the reply by this number, or multiplies it when the logit is negative. It must be at least 1, and 1 turns it off. A token counts once however often it occurs. It is applied before the presence penalty, which counts the reply only.
 
-- LFM3, Muse Glimmer, Gemma 4, Nemotron-H and Qwen3.5 apply it and list `repetition_penalty` in their `quench.capabilities`. Qwen4, Inkling and NemoChonk ignore it.
-- Only [LFM3](lfm3.md) has it on by default, at 1.1.
+- Check for `repetition_penalty` in the model's `quench.capabilities` at `/v1/models`. All current chat families except NemoChonk apply it.
+- Qwen4 and Inkling-2 now honor explicit values above 1. If your client sent a value that older builds ignored, set it to 1 for the old behavior. With it enabled, the target checks the full vocabulary before truncation. During draft verification only earlier accepted IDs count toward the reply. An exact prompt hit or a resumed turn still counts the whole prompt.
+- Only [LFM3](lfm3.md) has it on by default, at 1.1. Set it to 1 for verbatim copies or field extraction. [A higher value can penalize the answer itself](experiments.md#repetition-on-speculative-targets).
 - At temperature 0 the reply takes the best token after the penalty.
-- Setting both penalties without a `top_k` takes about 13 ms a token on a 152K vocabulary, because every token is then sorted.
+- With both penalties, no grammar or `top_k`, and `0 < top_p < 1`, the stream sampler can [group equal scores](experiments.md#grouping-penalized-scores) on vocabularies of 4,096 or more IDs.
 
 ### Running as a macOS LaunchAgent
 

@@ -1,0 +1,8 @@
+checkpoint,build,phase,clean,thermal_start,thermal_end,pressure_start,pressure_end,swapouts,requests,generated,wall_s,cpu_s,peak_rss_mib
+native,old,standard,1,0,0,1,1,0,9,1544,15.61343,1.36142,612.6562
+native,new,standard,1,0,0,1,1,0,9,1544,14.75604,1.11953,617.8594
+gguf,new,standard,1,0,0,1,1,0,9,1754,24.32234,5.26928,1916.6719
+gguf,old,standard,0,0,1,1,1,0,9,1754,23.14487,4.92633,1923.2812
+qwen4,old,control,0,1,1,1,1,0,172,21173,119.5986,12.44556,3779.7656
+qwen4,new,control,0,1,1,1,1,0,172,21173,119.88019,8.17943,3926.1094
+gguf,new,primary,0,1,1,1,1,0,27,4521,66.7658,5.65515,1929.2031

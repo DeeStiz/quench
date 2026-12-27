@@ -1,240 +1,34 @@
+// Verify one proposal or draw a token directly from a target distribution.
 #include "target_sampling.h"
-#include <float.h>
+#include "sampling_math.h"
 #include <math.h>
-#include <string.h>
 
-static inline float bf16(uint16_t v) {
-  uint32_t bits = (uint32_t)v << 16;
-  float f;
-  memcpy(&f, &bits, sizeof f);
-  return f;
+const uint8_t *qd_target_begin(uint8_t *seen, uint32_t vocab,
+                               const qd_engine_sampling *s,
+                               const uint32_t *ids, uint32_t count) {
+  size_t bytes = qd_target_history_bytes(vocab) / 2;
+  memset(seen, 0, bytes);
+  if (!(s->repetition > 1))
+    return NULL;
+  uint8_t *prompt = seen + bytes;
+  memset(prompt, 0, bytes);
+  for (uint32_t j = 0; j < count; ++j) {
+    uint32_t id = ids[j];
+    if (id < vocab)
+      prompt[id >> 3] |= (uint8_t)(1u << (id & 7));
+  }
+  return prompt;
 }
 
-static inline int earlier(qd_candidate a, qd_candidate b) {
-  return a.logit > b.logit || (a.logit == b.logit && a.id < b.id);
-}
-
-// Map finite floats to unsigned keys in descending logit order. Treat
-// signed zeros as a tie. A stable sort retains increasing ID within ties.
-static inline uint32_t order_key(float value) {
-  uint32_t bits;
-  memcpy(&bits, &value, sizeof bits);
-  if (value == 0)
-    bits = 0;
-  return bits & 0x80000000u ? bits : bits ^ 0x7fffffffu;
-}
-
-static void order_all(qd_candidate *c, qd_candidate *scratch, uint32_t n,
-                      int penalized) {
-  // Without a presence adjustment the low 16 bits of every logit are
-  // zero. Sort by the high bytes only, preserving the full BF16 order.
-  for (unsigned shift = penalized ? 0 : 16; shift < 32; shift += 8) {
-    uint32_t offsets[256] = {0};
-    for (uint32_t i = 0; i < n; ++i)
-      ++offsets[(order_key(c[i].logit) >> shift) & 255];
-    uint32_t start = 0;
-    for (unsigned i = 0; i < 256; ++i) {
-      uint32_t count = offsets[i];
-      offsets[i] = start;
-      start += count;
-    }
-    for (uint32_t i = 0; i < n; ++i)
-      scratch[offsets[(order_key(c[i].logit) >> shift) & 255]++] = c[i];
-    qd_candidate *swap = c;
-    c = scratch;
-    scratch = swap;
-  }
-}
-
-// A single counting pass and a stable scatter suffice for unadjusted
-// BF16 logits. Reuse the second candidate buffer as the histogram.
-static uint32_t order_bf16(const uint16_t *logits, uint32_t vocab,
-                           uint32_t k, qd_candidate *c) {
-  qd_candidate *bucket = c + vocab;
-  memset(bucket, 0, 65536 * sizeof *bucket);
-  for (uint32_t i = 0; i < vocab; ++i) {
-    float f = bf16(logits[i]);
-    if (!isfinite(f))
-      return 0;
-    ++bucket[order_key(f) >> 16].id;
-  }
-  uint32_t start = 0;
-  for (unsigned i = 0; i < 65536; ++i) {
-    uint32_t count = bucket[i].id;
-    bucket[i].id = start;
-    start += count;
-  }
-  for (uint32_t i = 0; i < vocab; ++i) {
-    float f = bf16(logits[i]);
-    uint32_t rank = bucket[order_key(f) >> 16].id++;
-    if (rank < k)
-      c[rank] = (qd_candidate){f, i};
-  }
-  return k;
-}
-
-static inline int contains(const uint32_t *ids, uint32_t n, uint32_t id) {
-  for (uint32_t i = 0; i < n; ++i)
-    if (ids[i] == id)
-      return 1;
-  return 0;
-}
-
-// Insertion into a small sorted list. A full list rejects any item that
-// ranks below its last entry without shifting the array.
-static inline uint32_t insert(qd_candidate *c, uint32_t n, uint32_t limit,
-                              qd_candidate item) {
-  if (n == limit && !earlier(item, c[n - 1]))
-    return n;
-  if (n < limit)
-    ++n;
-  uint32_t i = n - 1;
-  while (i && earlier(item, c[i - 1])) {
-    c[i] = c[i - 1];
-    --i;
-  }
-  c[i] = item;
-  return n;
-}
-
-static uint32_t filtered(const qd_engine_sampling *s, const qd_candidate *c,
-                         double *probs, uint32_t n, uint32_t k) {
-  if (!n)
-    return 0;
-
-  double total = 0;
-  for (uint32_t i = 0; i < n; ++i) {
-    probs[i] = i && c[i].logit == c[i - 1].logit
-                   ? probs[i - 1]
-                   : exp((double)(c[i].logit - c[0].logit) / s->temperature);
-    total += probs[i];
-  }
-  if (s->top_p > 0 && s->top_p < 1) {
-    // A sorted prefix of n is sufficient only if even giving all k-n
-    // unknown entries the last known weight cannot move the cutoff.
-    // Allow for rounding in the full row's sequential sum.
-    double upper = total;
-    if (n < k)
-      upper = (total + (k - n) * probs[n - 1]) * (1 + 2.0 * k * DBL_EPSILON);
-    double run = 0;
-    for (uint32_t i = 0; i < n; ++i)
-      if ((run += probs[i]) >= s->top_p * total) {
-        if (run < s->top_p * upper)
-          return 0;
-        n = i + 1;
-        total = run;
-        break;
-      }
-  } else if (n < k && probs[n - 1] >= s->min_p) {
-    return 0;
-  }
-  if (s->min_p > 0) {
-    uint32_t keep = 1;
-    double run = probs[0];
-    while (keep < n && probs[keep] >= s->min_p * probs[0])
-      run += probs[keep++];
-    n = keep;
-    total = run;
-  }
-  double inv = 1.0 / total;
-  for (uint32_t i = 0; i < n; ++i)
-    probs[i] *= inv;
-  return n;
-}
-
-uint32_t qd_target_dist(const qd_engine_sampling *s, uint32_t vocab,
-                        const uint16_t *logits, const uint8_t *seen,
-                        const uint32_t *intra, uint32_t intra_n,
-                        const float *values, const uint32_t *ids,
-                        qd_candidate *c, double *probs) {
-  if (!(s->temperature > 0) || !isfinite(s->temperature) ||
-      !isfinite(s->presence) || !vocab)
-    return 0;
-  const float penalty = s->presence;
-  const uint32_t k = s->top_k && s->top_k < vocab ? s->top_k : vocab;
-  // Keep only a small winning set when k is bounded. This also avoids
-  // sorting a full row when an intra-block adjustment needs a rescan.
-  enum { SMALL = 256 };
-  uint32_t n = 0;
-  // At most intra_n entries can drop below the GPU cutoff. A negative
-  // penalty could promote an ID from anywhere outside the shortlist.
-  uint32_t reserve = penalty ? intra_n : 0;
-  if (values && ids && qd_use_shortlist(s) && vocab >= 64 &&
-      reserve < 64 && (!reserve || penalty > 0)) {
-    uint32_t known = k < 64 - reserve ? k : 64 - reserve;
-    uint32_t examined = known + reserve;
-    for (uint32_t i = 0; i < examined; ++i) {
-      if (ids[i] >= vocab || !isfinite(values[i]))
-        return 0;
-      float value = values[i];
-      if (penalty && contains(intra, intra_n, ids[i])) {
-        value -= penalty;
-        if (!isfinite(value))
-          return 0;
-      }
-      n = insert(c, n, known, (qd_candidate){value, ids[i]});
-    }
-    uint32_t kept = filtered(s, c, probs, n, k);
-    if (kept)
-      return kept;
-    n = 0;
-  }
-  if (logits && !penalty && k > SMALL && vocab >= 65536) {
-    n = order_bf16(logits, vocab, k, c);
-  } else {
-    if (!logits || (penalty && !seen))
-      return 0;
-    for (uint32_t i = 0; i < vocab; ++i) {
-      float value = bf16(logits[i]);
-      if (!isfinite(value))
-        return 0;
-      // IDs arrive in increasing order. A nonnegative penalty cannot
-      // make a tie or a lower score outrank an existing winner.
-      if (k <= SMALL && n == k && penalty >= 0 && value <= c[n - 1].logit)
-        continue;
-      if (penalty && ((seen[i >> 3] & (1u << (i & 7))) ||
-                      contains(intra, intra_n, i))) {
-        value -= penalty;
-        if (!isfinite(value))
-          return 0;
-      }
-      if (k <= SMALL)
-        n = insert(c, n, k, (qd_candidate){value, i});
-      else
-        c[n++] = (qd_candidate){value, i};
-    }
-    if (k > SMALL) {
-      order_all(c, c + vocab, n, penalty != 0);
-      if (n > k)
-        n = k;
-    }
-  }
-  return filtered(s, c, probs, n, k);
-}
-
-// As qd_target_dist, over the allowed IDs of a full row.
-static uint32_t allowed_dist(qd_target_row row) {
-  const qd_engine_sampling *s = row.sample;
-  const float penalty = s->presence;
-  uint32_t n = 0;
-  if (!(s->temperature > 0) || !isfinite(s->temperature) || !isfinite(penalty) ||
-      !row.logits || (penalty && !row.seen))
-    return 0;
-  for (uint32_t i = 0; i < row.vocab; ++i) {
-    if (!(row.allowed[i >> 5] >> (i & 31) & 1u))
-      continue;
-    float value = bf16(row.logits[i]);
-    if (penalty && ((row.seen[i >> 3] & (1u << (i & 7))) ||
-                    contains(row.intra, row.intra_n, i)))
-      value -= penalty;
-    if (!isfinite(value))
-      return 0;
-    row.c[n++] = (qd_candidate){value, i};
-  }
-  order_all(row.c, row.c + row.vocab, n, penalty != 0);
-  if (s->top_k && s->top_k < n)
-    n = s->top_k;
-  return filtered(s, row.c, row.probs, n, n);
+uint32_t qd_target_hold(qd_target_row row, const qd_constraint *c, uint32_t id, double u) {
+  if (id >= row.vocab || c->accept(c->context, id))
+    return id;
+  if (!row.logits || !(row.allowed = c->mask(c->context, row.vocab)))
+    return row.vocab;
+  id = qd_target_pick(row, NULL, u, 0);
+  if (id < row.vocab)
+    c->accept(c->context, id);
+  return id;
 }
 
 static double residual(qd_candidate *c, double *probs, uint32_t n,
@@ -268,7 +62,7 @@ static double residual(qd_candidate *c, double *probs, uint32_t n,
   return remaining;
 }
 
-// With no filtering or presence adjustment the BF16 logit determines
+// With no filtering or penalties, the BF16 logit determines
 // each ID's probability. Sum equal scores in a histogram, then visit
 // only the chosen bucket in ID order instead of sorting the full row.
 // The same residual subtraction applies to each proposed ID, even if
@@ -366,14 +160,13 @@ uint32_t qd_target_pick(qd_target_row row, const qd_proposal *q,
     if (!(qx > 0))
       return row.vocab;
   }
-  if (!row.allowed && row.vocab >= 2 * 65536 && row.logits && !s->presence && !s->min_p &&
+  if (!row.allowed && row.vocab >= 2 * 65536 && row.logits &&
+      s->presence == 0 && s->min_p == 0 && (s->repetition == 0 || s->repetition == 1) &&
       s->temperature > 0 && isfinite(s->temperature) &&
-      (!s->top_p || s->top_p == 1) && (!s->top_k || s->top_k >= row.vocab))
+      (s->top_p == 0 || s->top_p == 1) && (!s->top_k || s->top_k >= row.vocab))
     return full_draw(row, q, draft, qx, u, accept);
 
-  uint32_t n = row.allowed ? allowed_dist(row)
-                           : qd_target_dist(s, row.vocab, row.logits, row.seen, row.intra,
-                                            row.intra_n, row.values, row.ids, row.c, row.probs);
+  uint32_t n = qd_target_dist(row);
   if (!n)
     return row.vocab;
   if (q) {

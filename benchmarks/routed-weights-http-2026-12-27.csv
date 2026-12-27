@@ -1,0 +1,5 @@
+mode,pair,arm,clean,thermal,pressure,swapouts,wall_ms,cpu_ms,ids,id_hash,write_first_ms,write_total_ms,edit_first_ms,edit_total_ms,fix_first_ms,fix_total_ms,test_first_ms,test_total_ms,total_ms
+coding,1,base,1,0.0,1.1,0,20702.658,7183.03,5211,28359d6651afa0a5,73.0,4719.0,636.0,2994.0,3007.0,7160.0,151.0,4000.0,18873.0
+coding,1,packed,1,0.0,1.1,0,19997.127,5509.582,5211,28359d6651afa0a5,75.0,4546.0,470.0,2814.0,2739.0,6766.0,137.0,3915.0,18041.0
+coding,2,packed,0,0.1,1.1,0,19628.8,4448.082,5211,28359d6651afa0a5,73.0,4506.0,461.0,2856.0,2623.0,6661.0,153.0,3844.0,17867.0
+coding,2,base,0,1.1,1.1,0,19492.314,4620.493,5211,28359d6651afa0a5,73.0,4570.0,419.0,2737.0,2483.0,6522.0,137.0,3847.0,17676.0

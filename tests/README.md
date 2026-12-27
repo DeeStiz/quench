@@ -9,7 +9,7 @@ Runs in seconds on Linux or macOS without a GPU, server, or model weights:
 - **GGUF:** `gguf_test.c` (the format), `gguf_model_test.c` (settings, names, tokenizer and unpacked values of each family), `affine_format_test.c` and `qwen35_formats_test.c` (which kernel each packed type gets)
 - **Conversation Memory:** `growing_kv_test.c`
 - **Sampling & Speculative Width:** `logit_sampler_test.c`, `qwen4_sampler_test.c`, `verify_width_test.c`, `draft_router_test.c`, `fit_draft_test.py`, `width_router_test.c`, `fit_width_test.py`
-- **Untrusted Files, Clients & Output:** `make sanitize-unit-test` (eight of these tests with ASan and UBSan), `parser_mutation_test.c`, `tokenizer_safety_test.py`, `tokenizer_rules_test.py`, `server_access_test.c`, `server_http_test.c`, `server_paths_test.py`, `chat_utf8_test.py`
+- **Untrusted Files, Clients & Output:** `make sanitize-unit-test` (ASan and UBSan), `segment_cache_test.c` (Unicode classes and bounded segment reuse), `parser_mutation_test.c`, `tokenizer_safety_test.py`, `tokenizer_rules_test.py`, `server_access_test.c`, `server_http_test.c`, `server_paths_test.py`, `chat_utf8_test.py`
 - **Server Protocol, Queue & Persistence:** `server_queue_test.c`, `http_body_test.c`, `chat_request_test.c`, `api_anthropic_test.c`, `park_store_test.c`, `loop_test.c`
 - **Chat Templates:** `jinja_test.py` (stored and hostile templates), `chat_template_test.py` (what a template gets to see)
 - **Server Sources:** `make server-compile-test` compiles `src/server_main.c` and the other server sources without linking them, all but `src/server_media.c`, which needs Apple frameworks. On Linux, `apple_headers/` stands in for the two Mach headers
@@ -42,6 +42,7 @@ Each needs the GPU and a checkpoint, and says at its top how to run it.
 - **Growing conversation memory.** `growing_kv_gpu.py` compares fixed and growing allocations. Use `--nemo` for [NemoChonk](../docs/nemochonk.md#memory) with a short request between saving and restoring a long turn.
 - **NemoChonk Nano GGUF.** `nemochonk_gguf_stream_test.py` compares plain generation, MTP depths 1–3, [SSD expert reads and pause recovery](../docs/nemochonk.md#gguf-companions) with identical prompt splits.
 - **Copied drafts, state and long prompts, any family:** `copy_drafts_test.py`, `bulk_copy_test.py`, `prefill_cancel_test.py`, `long_context_test.py`, `file_cache_gpu_test.py`, `constraint_gpu.py` (replies held to a rule)
+- [Gemma 4 continuations](../docs/benchmarks.md#gemma-4-on-source-and-documentation) use `gemma4_continuations.py` to fix the inputs and score the next IDs. `affine_reader_test.py` checks how the CPU reference reads packed weights without a checkpoint.
 - **Other families:** `decoder_state_test.py`, `gemma4_test.py`, `inkling2_park_test.py`, `nemochonk_engine_test.py`, `nemochonk_long_test.py`, `nemotron_h_stream_test.py`
 - **Nemotron-H against mlx-lm:** `nemotron_h_parity.py` (greedy IDs), `nemotron_h_teacher.py` (fixed IDs against stored logits), `nemotron_h_long_reference.py` (long prompts and their time)
 - **Finding the layer where Qwen4 and oMLX part:** `teacher_forced.py` feeds each layer oMLX's previous output, and `sampled_boundaries.py` keeps only some rows of the traces

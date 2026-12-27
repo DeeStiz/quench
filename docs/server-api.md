@@ -262,7 +262,7 @@ Quench returns the full thinking text whatever `thinking.display` says, without 
 ### Tools, usage and other fields on `/v1/messages`
 
 - **Tools.** A tool has no `type` or the type `custom`. `web_search_*`, which Claude Code offers, is left out because there is no search here. Any other type gets a 400 that names it.
-- **Failed tools.** `is_error` on a `tool_result` is not passed on. The model sees only the result's text, so the text has to say what went wrong.
+- **Failed tools.** Set [`is_error` to `true`](https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls) on a failed `tool_result`. Quench puts `[Tool error]` on its own line inside that call's result, before any text. A failed search can name a deferred tool without loading it. Omit the flag or send `false` for success. Both Messages routes reject a non-boolean flag with a 400. [Examples and results](experiments.md#failed-tool-results).
 - **Usage.** `input_tokens` leaves out the part of the prompt that was cached, which `cache_read_input_tokens` counts. In a stream, `message_start` gives the whole prompt as `input_tokens`, and the final `message_delta` the split.
 - **Other fields.** Unknown top-level fields are ignored. The log names them once each time the set changes.
 
@@ -275,7 +275,7 @@ Quench returns the full thinking text whatever `thinking.display` says, without 
 | `input` | A string, or an array of the items below |
 | `instructions` | Goes before the first message |
 | `tools` | `function`, with optional `strict`. Functions in a `namespace` reach the model as `NAMESPACE__NAME`, and calls come back with `namespace` and `name` apart. `web_search` is accepted because Codex always sends it, but the model isn't shown it and nothing is searched |
-| `tool_choice`, `parallel_tool_calls`, `text.format` | As in [structured replies](#structured-replies). `text.format` is `response_format` with the schema one level higher |
+| `tool_choice`, `parallel_tool_calls`, `text.format`, `quench_schema_prompt` | As in [structured replies](#structured-replies). `text.format` is `response_format` with the schema one level higher |
 | `reasoning` | `effort` as `reasoning_effort`. `summary` is accepted, but no summary is written: you get the reasoning itself |
 | `include` | Only `reasoning.encrypted_content` |
 | `max_output_tokens`, `temperature`, `top_p`, `stream` | As in chat completions |
@@ -314,7 +314,9 @@ A function with `"strict": true` gets arguments that follow its `parameters`. So
 `/v1/messages` takes the same requests as `tool_choice` `any` and `tool`, `disable_parallel_tool_use`, `strict` on a tool and `output_config.format`.
 
 - **Limits.** A reply cut off by `max_tokens` has `finish_reason` `length` and its JSON is incomplete.
-- **Prompt.** The model isn't told about `response_format`. Put the schema in a message too, or say there what each field means. Without that, replies have the right form but often [the wrong content](experiments.md#december-22-2026-replies-held-to-a-json-schema-or-a-tool-call).
+- **After a lookup.** When the answer must use the results already returned, close the tools for that turn with `"tool_choice":{"type":"none"}` on Messages or `"tool_choice":"none"` on chat completions. A response schema alone still allows a [further call](experiments.md#choosing-a-value-after-two-calls).
+- **Field meanings.** By default the model sees only what you put in the conversation. The grammar can enforce valid JSON even when the model [doesn't know what to extract](experiments.md#december-22-2026-replies-held-to-a-json-schema-or-a-tool-call). Set `"quench_schema_prompt": true` at the top level to append the compact schema, including descriptions, to the last user message for this reply. Leave it off if your message already explains the fields. The extra text counts toward the context limit and [can hurt accuracy when the message is already explicit](experiments.md#showing-the-reply-schema-to-the-model). Use trusted descriptions, since the model can follow instructions in them.
+- **Where it works.** The option needs a user message and a JSON Schema in `response_format` for chat completions, `text.format` for Responses or `output_config.format` for Messages. A forced tool call or a plain `json_object` format cannot use it. Messages token counts include the appended text. Recordings keep the original user content and the option so that replay shows the schema once.
 - **Fields that used to be ignored.** Up to 0.2.0 the server ignored `parallel_tool_calls`, `strict` on a function, and on `/v1/messages` `output_config.format`, `strict` and `disable_parallel_tool_use`. It now follows them, and `strict` or a format with an unsupported schema gets the error below. Tools without `strict` are never refused for their schema.
 - **Llama 3 with tools.** Llama writes a call as plain JSON, so a request that uses one of these fields gets a call whenever the reply starts with `{`. With `response_format` as well, both JSON and calls are possible, and the JSON never has a `name` next to `parameters` or `arguments`. A schema that requires both is refused, unless `tool_choice` is `none`.
 - **Speed.** Qwen4 wrote the same JSON within 3% of its normal speed.
@@ -330,7 +332,14 @@ A function with `"strict": true` gets arguments that follow its `parameters`. So
 | Strings | `minLength`, `maxLength`, `pattern`, `format` (`date`, `time`, `date-time`, `duration`, `email`, `hostname`, `ipv4`, `ipv6`, `uuid`) |
 | Numbers | `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum` |
 
-These are refused: `not`, `if`, `patternProperties`, `propertyNames`, `minProperties`, `maxProperties`, `dependentRequired`, `dependentSchemas`, `unevaluatedProperties`, `unevaluatedItems`, `contains`, `uniqueItems`, `multipleOf` (other than 1 for integers), an `allOf` with several entries, and `pattern` together with `format` or a length. So are bounds beyond ±9,007,199,254,740,991 and string lengths above 65,536. For tool arguments that a family writes outside JSON quotes (Qwen4, Qwen3.5, Nemotron-H, LFM3 and Muse Glimmer), the length limit is lower. There an argument that can be a string or something else is refused if the other type has limits, because `12` could be either. Patterns cannot use look-around, back-references, `\b`, `\p` or an inner `^` or `$`, and one that takes too many steps to compile is refused. Gemma 4 also refuses lists and objects inside an `enum`. With `"strict": false` in `json_schema`, the server ignores these keywords instead. Annotations such as `title` and `description` are always ignored.
+These are refused: `not`, `if`, `patternProperties`, `propertyNames`, `minProperties`, `maxProperties`, `dependentRequired`, `dependentSchemas`, `unevaluatedProperties`, `unevaluatedItems`, `contains`, `uniqueItems`, `multipleOf` (other than 1 for integers), an `allOf` with several entries, and `pattern` together with `format` or a length. So are bounds beyond ±9,007,199,254,740,991 and string lengths above 65,536. For tool arguments that a family writes outside JSON quotes (Qwen4, Qwen3.5, Nemotron-H, LFM3 and Muse Glimmer), the length limit is lower. There an argument that can be a string or something else is refused if the other type has limits, because `12` could be either. Patterns cannot use look-around, back-references, `\b`, `\p` or an inner `^` or `$`, and one that takes too many steps to compile is refused. Gemma 4 also refuses lists and objects inside an `enum`. With `"strict": false` in `json_schema`, the server ignores these keywords instead. Annotations such as `title` and `description` never restrict the allowed tokens.
+
+For a strict `oneOf`, Quench must be able to tell the branches apart.
+It checks for separate types, [disjoint sets of fixed values](experiments.md#choices-of-fixed-values)
+and [different required tags](experiments.md#large-tagged-choices).
+For example, `{"oneOf":[{"const":"red"},{"enum":["blue","green"]}]}`
+works. Two branches listing `1` and `1.0` overlap. Use `anyOf` when the
+same value may satisfy more than one branch.
 
 Some valid JSON is never written:
 
@@ -375,7 +384,33 @@ cold prefixes across reloads. This requires both disk options, early
 marks, reuse and host parking. It writes unencrypted prompt data. The
 default uses memory only.
 
-With `--early-prefix-mark`, Qwen4 can save a state on the first prefill of 4,097 through 8,191 tokens with reuse and parking enabled. The checkpoint is at the last complete chunk strictly before the end of the prompt. The engine skips this extra checkpoint on continuations, explicit splits or a detected fork. Regular checkpoints remain 8,192 tokens apart. This consumes a save point and can add cold prefill work. It only helps when a subsequent request shares the checkpoint prefix.
+For Qwen4, `--early-prefix-mark` requires reuse and host parking. Regular
+checkpoints are 8,192 tokens apart. A checkpoint takes a save slot and can
+add prefill work. It helps when a later request shares the saved prefix.
+
+For greedy DFlash2 with BF16 KV and in-memory parking, the engine saves
+the last full chunk before the prompt ends. Intermediate checkpoints
+keep the draft state without computing a next token. A continuation
+normally rereads the partial chunk and any generated reply. Exact
+retries can use the whole prompt.
+
+On the fast affine path with Q8 mixer projections and 2,048-token chunks,
+a resident prompt past 4,096 tokens can also supply part of a chunk.
+The prompt must have used a single reduction over all input columns,
+the extension must reach the next chunk boundary and both pieces need
+at least 256 rows. The engine finishes the chunk with the same reduction
+and resumes regular chunks there. It never uses generated rows for this.
+A parked conversation keeps untouched complete pages on the device until
+a write overlaps them. They still count against the parking budget.
+
+The checkpoint policy applies to chunks of at least 1,024 tokens dividing 8,192,
+without explicit splits, a smaller short-prompt chunk in use or a
+narrow-row threshold above the chunk size.
+
+In other configurations, including sampling, the extra checkpoint is on
+the first prefill of 4,097 through 8,191 tokens, at the last complete
+chunk strictly before the end. The engine skips it on continuations,
+explicit splits or a detected fork.
 
 For a fresh isolated Qwen4 server on port 18296 with 2,048-token chunks and the option enabled, run `python3.15 tests/early_mark_test.py MODEL_ID` in an exclusive GPU window. For the two-file repair, use `python3.15 tests/opencode_repair_test.py MODEL_ID REQUEST.json original` or `compact` with a trusted local OpenCode fixture. Only its system message and tool catalog are reused. The harness checks the sequence of calls, restricts generated edits to a macro and arithmetic, and runs a fixed Clang build and test instead of executing generated commands.
 
@@ -402,7 +437,7 @@ The rules above require a read-only catalog (`read`, `glob`, `grep`, `list`) or 
 
 Step mode also watches for 12 consecutive matching prose sentences with a cycle of one to four sentences, or three complete repetitions of a five to eight sentence passage. Each must have at least five words. Numbers, code punctuation and truncated lines reset the detector. A cycle ends reasoning at the next replaceable token even on an otherwise unrestricted step. The existing 40-sentence guard still applies. Explicit thinking and effort controls bypass both new features. The ordinary loop guard remains available. Inspect `usage.quench_reasoning.step` and `loop_closed` on steps requests without explicit effort controls.
 
-When reasoning reaches its target, the next replaceable ID at the end of a verification block becomes the closing reasoning marker. A block can overshoot the target. Answer text and tool arguments are outside the budget. The ordinary completion limit still counts everything, so a small `max_tokens` can still truncate a response. Neither the prompt template nor the sampling defaults change.
+When reasoning reaches its target, the next replaceable ID at the end of a verification block becomes the closing reasoning marker. A block can overshoot the target. The budget preserves a natural `</think>`, `<|im_end|>` or `<|endoftext|>` at that boundary. Answer text and tool arguments are outside the budget. The ordinary completion limit still counts everything, so a small `max_tokens` can still truncate a response. Neither the prompt template nor the sampling defaults change.
 
 For budget-enabled requests, inspect `usage.quench_reasoning.budget` (zero means no additional limit) and `usage.quench_reasoning.closed` (the budget caused a close). Streaming requires `stream_options.include_usage`. The existing reasoning token count reports actual usage. For validation run `python3.15 tests/reasoning_server_test.py MODEL_ID` in an exclusive window against an isolated Qwen4 server on port 18296 with the flag enabled. The harness grades generated tool calls without executing them.
 

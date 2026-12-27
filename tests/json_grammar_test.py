@@ -286,6 +286,127 @@ def formats():
     return failures
 
 
+def finite_choices():
+    """A strict union of constants or enums keeps each branch's checks."""
+    options = [{"const": x} for x in ["red", "blue", False, 0, 1, "1", None]]
+    names = [{"const": f"item{i}"} for i in range(20)]
+    permitted = [{"type": "integer", "enum": [i, "other"]} for i in range(20)]
+    lists = [{"enum": [2 * i, 2 * i + 1]} for i in range(5000)]
+    prefix = "x" * 550
+    long = [{"const": prefix + str(i)} for i in range(2100)]
+    cases = [
+        ({"oneOf": options}, ['"red"', '"blue"', "false", "0", "1", '"1"', "null", "true", "2"], "111111100"),
+        ({"oneOf": names + [{"enum": [2**53, 0]}, {"const": 2**53 + 1}]},
+         [str(2**53), str(2**53 + 1), str(2**53 + 2), '"item19"'], "1101"),
+        ({"oneOf": names + [{"enum": ["item19", "item3"]}]}, [], 'refused: "oneOf" choices 3 and 20 '),
+        ({"oneOf": permitted + [{"const": "other"}]}, ['"other"', "19", "20"], "110"),
+        ({"oneOf": permitted + [{"const": 4.0}]}, [], 'refused: "oneOf" choices 4 and 20 '),
+        ({"oneOf": [{"type": "integer", "enum": list(range(i, 20, 2)) + ["x"]} for i in range(2)]},
+         ["4", "5", '"x"'], "110"),
+        ({"oneOf": [{"const": [1]}, {"const": {"k": [2]}}, {"enum": [3, 3.0, 4]}]},
+         ["[1]", '{"k":[2]}', "3", "4", "5"], "11110"),
+        ({"$defs": {"v": {"const": 2}}, "oneOf": [{"$ref": "#/$defs/v"}, {"const": 1}]},
+         ["1", "2", "3"], "110"),
+        ({"anyOf": names + [{"const": 4, "enum": [5]}]}, [],
+         'refused: "const" leaves no value to choose (at #/anyOf/20)'),
+        ({"oneOf": names + [{"const": 4, "minimum": 5}]}, [],
+         'refused: "minimum" next to "const" is not supported (at #/oneOf/20)'),
+    ]
+    for x, y in [(0, -0.0), (2**53, float(2**53)), ({"a": 1, "b": [2]}, {"b": [2.0], "a": 1.0})]:
+        cases.append(({"oneOf": [{"const": x}, {"const": y}]}, [], 'refused: "oneOf" choices 0 and 1 '))
+    for key in ("oneOf", "anyOf"):
+        # Separate parses once lost later values. Separate rules also
+        # exhausted the place limit before sharing long prefixes.
+        cases.append(({key: lists}, ["0", "4096", "9999", "10000"], "1110"))
+        cases.append(({key: long}, [json.dumps(prefix + i) for i in ("0", "2099", "2100")], "110"))
+    return cases
+
+
+def indexed_choices():
+    """The accelerated rule and enum lookups must preserve the schema language."""
+    def tag(values):
+        return {"type": "object", "properties": {"k": {"enum": values}}, "required": ["k"]}
+
+    def choice(a, b):
+        return {"oneOf": [tag(list(range(0, 60, 2)) + [a]), tag(list(range(1, 60, 2)) + [b])]}
+
+    # Force several table growths before looking up the same recursive rule.
+    node = {"type": "array", "items": {"$ref": "#/$defs/node"}, "maxItems": 2}
+    ref = {"$ref": "#/$defs/node"}
+    cases = [
+        ({"$defs": {"node": node}, "anyOf": [ref] + [{"const": i} for i in range(210)] + [ref]},
+         ["[[],[[]]]", "[1]", "140", "210"], "1010"),
+        ({"anyOf": [{} for _ in range(4096)]}, ["42", "true", "[]", "/"], "1110"),
+        ({"oneOf": [tag(list(range(i, 96 * 96, 96))) for i in range(96)]},
+         ['{"k":0}', '{"k":7001}', '{"k":9215}', '{"k":9216}', '{}'], "11100"),
+        (choice(2**53, 2**53 + 1), ['{"k":9007199254740992}', '{"k":9007199254740993}'], "11"),
+        (choice(["a", 1], ["a", 2]), ['{"k":["a",1]}', '{"k":["a",3]}'], "10"),
+        (choice("a", "aa"), ['{"k":"a"}', '{"k":"aa"}', '{"k":"b"}'], "110"),
+    ]
+    # Each choice waits for the same optional space after "{". Four
+    # open parses per tag used to drop every tag past the first 1,024.
+    tags = [dict(tag([i]), additionalProperties=False) for i in range(1200)]
+    cases.append(({"oneOf": tags},
+                  ['{"k":0}', '{"k":1023}', '{"k":1024}', '{"k":1199}', '{"k":1200}',
+                   '{ "k":1199}', '{\n  "k":1199}', '{\r\n\t"k":1199}', '{\r"k":1199}',
+                   '{\t"k":1199}', '{  "k":1199}'], "11110111000"))
+    simple = [{"properties": {"k": {"const": i}}, "required": ["k"]} for i in range(20)]
+    for last in (tag([14.0]), simple[14]):
+        cases.append(({"oneOf": simple + [last]}, [], 'refused: "oneOf" choices 14 and 20 '))
+    optional = {"properties": {"k": {"const": 21}}}
+    cases.append(({"oneOf": simple + [optional]}, [], 'refused: "oneOf" choices 0 and 20 '))
+    # Duplicate enum values within one choice need not overlap another.
+    cases.append(({"oneOf": simple + [tag([23, 23.0, 24])]}, ['{"k":23}', '{"k":24}'], "11"))
+    # A repeated key need not mean an overlap (rounding and alternative tags).
+    cases.append(({"oneOf": simple + [tag([2**53]), tag([2**53 + 1])]},
+                  ['{"k":9007199254740993}'], "1"))
+    two = [dict(properties=dict(k=dict(const=20), other=dict(const=name)), required=["k", "other"])
+           for name in ["left", "right"]]
+    cases.append(({"oneOf": simple + two}, ['{"k":20,"other":"left"}', '{"k":20}'], "10"))
+    for x, y in [(100, 100.0), (0, -0.0), (2**53, float(2**53)), ("same", "same"),
+                 ({"a": 1, "b": [2]}, {"b": [2.0], "a": 1.0}), ([1, "x"], [1.0, "x"])]:
+        cases.append((choice(x, y), [], 'refused: "oneOf" choices 0 and 1 '))
+    # A tie with a different integer must not hide the actual overlap.
+    tied = choice(2**53 + 1, float(2**53))
+    tied["oneOf"][0]["properties"]["k"]["enum"].append(2**53)
+    cases.append((tied, [], 'refused: "oneOf" choices 0 and 1 '))
+    # Two fields identify a choice. Even two parses per tag would lose
+    # choice 2048, and neither field by itself can prove exclusivity.
+    grid = [{"properties": {"group": {"const": i // 64}, "k": {"const": i % 64},
+                             "note": {"type": "string"}},
+             "required": ["group", "k"], "additionalProperties": False} for i in range(4160)]
+    texts = ['{"group":%d,"k":%d}' % divmod(i, 64) for i in range(len(grid))]
+    cases.append(({"oneOf": grid}, texts + [
+        '{\n "group": 64, "k": 63,"note":"end" }', '{"group":64,"k":64}', '{"group":65,"k":0}',
+        '{"group":64,"k":63,"note":7}', '{"k":63,"group":64}', '{"group":  64,"k":63}'],
+        "1" * len(texts) + "100000"))
+    # A list of spellings may branch at several digits. Both the enclosing
+    # object and its tag can be references, with annotation and a continuation.
+    objects = [{"properties": {"k": {"$ref": f"#/$defs/t/{i}"}, "ok": {"type": "boolean"}},
+                "required": ["k", "ok"], "title": str(i)} for i in range(2100)]
+    values = [{"enum": [i, i + 5000, i + 10000]} for i in range(len(objects))]
+    cases.append(({"$defs": {"o": objects, "t": values},
+                   "oneOf": [{"$ref": f"#/$defs/o/{i}"} for i in range(len(objects))]},
+                  ['{"k":0,"ok":true}', '{"k":7099,"ok":false}', '{"k":12099,"ok":true}',
+                   '{"k":2100,"ok":true}', '{"k":12099}', '{"k":2099,"ok":0}'], "111000"))
+    # Transitive enum overlap keeps rows together. Even where several
+    # pairs conflict, the same first conflict must be reported.
+    bridge = [tag([100, 101]), tag([103]), tag([102, 103, 101]), tag([100, 102])]
+    cases.append(({"oneOf": simple + bridge}, [], 'refused: "oneOf" choices 20 and 22 '))
+    cases.append(({"oneOf": grid[:-1] + [grid[65]]}, [], 'refused: "oneOf" choices 65 and 4159 '))
+    # Combining branches may not bypass schema validation or whitespace.
+    cases.append(({"anyOf": grid[:256] + [{"type": "string", "not": {}}]},
+                  [], 'refused: "not" is not supported (at #/anyOf/256)'))
+    cases.extend(finite_choices())
+    lines = "".join(json.dumps([schema, texts]) + "\n" for schema, texts, _ in cases)
+    result = subprocess.run([sys.argv[1], "accept"], input=lines, capture_output=True, text=True, check=True)
+    errors = []
+    for i, ((_, _, want), got) in enumerate(zip(cases, result.stdout.splitlines(), strict=True)):
+        if not (got.startswith(want) if want.startswith("refused:") else got == want):
+            errors.append(f"indexed schema {i}: expected {want!r}, got {got[:200]!r}")
+    return errors
+
+
 def no_repeats(pairs):
     names = [k for k, _ in pairs]
     if len(names) != len(set(names)):
@@ -321,7 +442,7 @@ def main():
             if not valid(schema, value, schema):
                 failures.append(f"not valid: {text!r} for {declared}")
     assert len(groups) == len(schemas) + 1, (len(groups), len(schemas))
-    failures += untidy(6000) + formats()
+    failures += untidy(6000) + formats() + indexed_choices()
     for line in failures[:20]:
         print("FAIL", line)
     print(f"json_grammar_test.py: {total} texts for {len(schemas)} schemas, {len(failures)} failures")

@@ -96,6 +96,7 @@ static const char *const fields[][2] = {
      "\"prompt_cache_key\":\"k\",\"client_metadata\":{\"a\":\"b\"},\"metadata\":{},\"service_tier\":\"auto\","
      "\"previous_response_id\":null,\"background\":false,\"truncation\":\"disabled\",\"text\":{\"verbosity\":\"medium\"}",
      "{}"},
+    {"\"quench_schema_prompt\":true", "{\"quench_schema_prompt\":true}"},
     {"\"text\":{\"format\":{\"type\":\"text\"}}", "{\"response_format\":{\"type\":\"text\"}}"},
     {"\"text\":{\"format\":{\"type\":\"json_schema\",\"name\":\"n\",\"strict\":true,\"schema\":{\"type\":\"object\"}}}",
      "{\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"n\",\"strict\":true,\"schema\":{\"type\":\"object\"}}}}"},

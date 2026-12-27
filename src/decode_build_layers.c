@@ -312,6 +312,12 @@ uint32_t qd_db_linear_rows_nax(qd_model *m, uint32_t x, const affine *a,
     const char *three = three_rows_kernel(rows, n, a->bits);
     if (k % 512 == 0 && n % 8 == 0 && three) {
       unsigned groups = choice ? choice : 2;
+#ifdef QD_NARROW_TRIAL
+      if (m->fast_decode && narrow(rows) && narrow_groups != 2) {
+        groups = narrow_groups;
+        ++projections[rows - 3];
+      }
+#endif
       OP(m, three, B(x, a->w, a->s, a->b, y), P(k, n, a->bits, a->group),
          n / (2 * groups), 1, 1, 32 * groups);
     } else if (rows >= 3 && k % 512 == 0 && n % 8 == 0)
@@ -421,13 +427,18 @@ uint32_t qd_db_linear_large(qd_model *m, uint32_t x, const affine *a,
   // affine_q8_vec and running Apple MPP matmul2d avoids staging weights
   // repeatedly and eliminates the IN_MIX_DOWN K-partition sum.
   if (m->fast_decode && a->bits == 8 && rows >= 256 && n % 64 == 0 &&
-      padded % 64 == 0) {
+      (padded % 64 == 0 || m->resume_full_k)) {
     uint32_t words = n * k / 4;
     uint32_t unpacked = qd_db_alloc(m, (uint64_t)n * k * 2);
     FLAT(m, "affine_q8_vec", B(a->w, a->s, a->b, unpacked), words,
          P(words, a->group));
     if (where == IN_MIX_DOWN && n == 256)
       narrow_projection(m, x, unpacked, y, k, n, padded);
+    // A resumed chunk can end on a half tile. Keep the uninterrupted
+    // chunk's full reduction, without reading beyond the 32-row padding.
+    else if (padded % 64)
+      OP(m, "projection_32x64", B(x, unpacked, y), P(k, n, padded), n / 64,
+         padded / 32, 1, 64);
     else if (padded % 128 == 0 && n >= 2048)
       OP(m, "projection_128x64", B(x, unpacked, y), P(k, n, padded), n / 64,
          padded / 128, 1, 128);
@@ -1119,44 +1130,9 @@ static const char *const sh_down_q4[9] = {
     [4] = "moe_shared_down_q4_r4", [5] = "moe_shared_down_q4_r5", [6] = "moe_shared_down_q4_r6",
     [7] = "moe_shared_down_q4_r7", [8] = "moe_shared_down_q4_r8"};
 
-// Stage.moe for 2-8 prefill rows: route, group the rows by expert in 32-row
-// tiles, run the routed GLU per group, the shared expert over all rows, and
-// scatter the weighted sum.
+// Small fallback when a shared expert cannot take the fused path.
 static void moe_grouped(qd_model *m, const moe *e, uint32_t x, uint32_t out,
                         uint32_t rows) {
-  int q8 = shared_q8(e), q4 = !q8 && shared_q4(e);
-  if (m->fast_decode && rows <= QD_VERIFY_ROWS && (q8 || q4)) {
-    const char *const *sh_glu = q8 ? sh_glu_q8 : sh_glu_q4;
-    const char *const *sh_down = q8 ? sh_down_q8 : sh_down_q4;
-    uint32_t logits = qd_db_alloc(m, PADDED * 256 * 2);
-    uint32_t sh_hidden = qd_db_alloc(m, rows * 512 * 2);
-    uint32_t sh_out = qd_db_alloc(m, rows * HIDDEN * 2);
-    const uint32_t *g = e->glu, *d = e->down;
-    const qd_expert_kernels *glu = e->expert[0].packed, *down = e->expert[2].packed;
-    // Interval 1: router + shared expert GLU + shared gate (all read x only, zero barriers between them).
-    OP(m, routers[rows], B(x, e->gate, logits), P(HIDDEN, 256), 256 / 2, 1, 1, 64);
-    unsigned groups = qd_plan.active ? qd_plan.expert[rows] : 2;
-    OP(m, sh_glu[rows],
-       B(x, g[6], g[7], g[8], g[9], g[10], g[11], sh_hidden),
-       NONE, 512 / groups, 1, 1, groups * 32);
-    uint32_t gate = qd_db_linear_rows(m, x, &e->shared_gate, 0, rows);
-    // Interval 2: route_rows + shared expert down (shared down hides route_rows latency!).
-    uint32_t ids = qd_db_alloc(m, rows * 8 * 4), probs = qd_db_alloc(m, rows * 8 * 2);
-    OP(m, "route_rows", B(logits, ids, probs), P(rows), rows, 1, 1, 32);
-    OP(m, sh_down[rows], B(sh_hidden, d[3], d[4], d[5], gate, sh_out),
-       NONE, HIDDEN / 4, 1, 1, 64);
-    // Interval 3: pure Q4 routed GLU (fused gate+up sharing x loads).
-    uint32_t hidden = qd_db_alloc(m, rows * 8 * 512 * 2);
-    OP(m, glu ? glu->glu : "moe_routed_glu",
-       B(x, g[0], g[1], g[2], g[3], g[4], g[5], ids, hidden),
-       NONE, 512 / 4, 8, rows, 128);
-    // Interval 4: pure Q4 routed down fused with weighted combine + shared sum.
-    OP(m, down ? down->down[m->rows_mtp]
-       : m->rows_mtp ? "moe_routed_down_parallel" : "moe_routed_down_combine",
-       B(hidden, d[0], d[1], d[2], ids, probs, sh_out, out),
-       NONE, HIDDEN / (m->rows_mtp ? 2 : 4), rows, 1, m->rows_mtp ? 256 : 128);
-    return;
-  }
   uint32_t logits = qd_db_alloc(m, PADDED * 256 * 2);
   OP(m, "moe_router_vector", B(x, e->gate, logits), P(HIDDEN, 256), 256, rows,
      1, 32);
@@ -1245,7 +1221,7 @@ static void moe_large(qd_model *m, const moe *e, uint32_t x, uint32_t out,
                       uint32_t rows) {
   uint32_t padded = tile_rows(rows);
   uint32_t logits = qd_db_alloc(m, (uint64_t)padded * 256 * 2);
-  if (m->fast_decode && padded % 64 == 0)
+  if (m->fast_decode && (padded % 64 == 0 || m->resume_full_k))
     narrow_projection(m, x, e->gate, logits, HIDDEN, 256, padded);
   else
     OP(m, "projection", B(x, e->gate, logits, m->dummy, m->dummy),
@@ -1253,9 +1229,24 @@ static void moe_large(qd_model *m, const moe *e, uint32_t x, uint32_t out,
   uint32_t ids = qd_db_alloc(m, rows * 8 * 4), ordinal = qd_db_alloc(m, rows * 8 * 4);
   uint32_t inverse = qd_db_alloc(m, rows * 8 * 4), probs = qd_db_alloc(m, rows * 8 * 2);
   uint32_t counts = qd_db_alloc(m, 256 * 4), base = qd_db_alloc(m, 256 * 4);
-  const affine *down = &e->expert[2];
-  int tune = rows >= 64;
-  uint32_t tile = tune && down->k == 512 && down->n == HIDDEN &&
+  const affine *g = &e->expert[0], *u = &e->expert[1], *down = &e->expert[2];
+  // Binding requires Q4 g64 for all three MLX projections. Gather directly
+  // for short prompt steps too. Keep packed weights and trial verification
+  // on their existing schedules.
+  int fused = rows >= 64 || (m->fast_decode && !m->verify_rows &&
+                             !g->packed && !u->packed && !down->packed);
+#ifdef QD_VERIFY16_TRIAL
+  // Reuse the large-prompt expert buckets, mapped inputs, fused Q4 GLU
+  // and half-tile matrix projections for one small verification chunk.
+  if (rows == 16 && verify16_tiles) {
+    if (!m->fast_decode || down->k != 512 || down->n != HIDDEN ||
+        (down->bits != 4 && down->bits != 8) || e->expert[0].packed)
+      return (void)qd_db_fail(m, "unsupported 16-row expert format");
+    fused = 1;
+    ++verify16_layers;
+  }
+#endif
+  uint32_t tile = fused && down->k == 512 && down->n == HIDDEN &&
                           (down->bits == 4 || down->bits == 8)
                       ? 16
                       : 32;
@@ -1272,7 +1263,7 @@ static void moe_large(qd_model *m, const moe *e, uint32_t x, uint32_t out,
   OP(m, tile == 16 ? "expert_offsets16_parallel" : "expert_offsets32_parallel",
      B(counts, base, owner, total, runs), NONE, 1, 1, 1, 256);
   uint32_t packed = 0, source = 0;
-  if (tune && m->fast_decode) {
+  if (fused && m->fast_decode) {
     source = qd_db_alloc(m, capacity * 4);
     FLAT(m, "expert_row_map", B(ids, ordinal, base, counts, source, inverse),
          rows * 8, P(rows * 8, tile));
@@ -1281,9 +1272,8 @@ static void moe_large(qd_model *m, const moe *e, uint32_t x, uint32_t out,
     OP(m, "pack_tokens", B(x, ids, ordinal, base, packed, inverse), NONE,
        rows * 8, 1, 1, 32);
   }
-  const affine *g = &e->expert[0], *u = &e->expert[1];
   uint32_t act;
-  if (tune) {
+  if (fused) {
     if (g->bits != 4 || u->bits != 4 || g->group != u->group)
       return (void)qd_db_fail(m, "the routed gate/up projections are not Q4");
     act = qd_db_alloc(m, (uint64_t)capacity * g->n * 2);
@@ -1367,6 +1357,66 @@ static void trellis_moe(qd_model *m, const moe *e, uint32_t x, uint32_t out,
        rows * HIDDEN, P(rows));
 }
 
+// Fused shared and routed experts for prompts, decode and verification up to eight rows.
+static void moe_fast_rows(qd_model *m, const moe *e, uint32_t x, uint32_t out,
+                          uint32_t rows, int q8) {
+  const char *const *sh_glu = q8 ? sh_glu_q8 : sh_glu_q4;
+  const char *const *sh_down = q8 ? sh_down_q8 : sh_down_q4;
+  uint32_t logits = qd_db_alloc(m, PADDED * 256 * 2);
+  uint32_t sh_hidden = qd_db_alloc(m, rows * 512 * 2);
+  uint32_t sh_out = qd_db_alloc(m, rows * HIDDEN * 2);
+  const uint32_t *g = e->glu, *d = e->down;
+  const qd_expert_kernels *glu = e->expert[0].packed, *down = e->expert[2].packed;
+  // The router, shared GLU and gate read only x. Start all three before a barrier.
+  OP(m, routers[rows], B(x, e->gate, logits), P(HIDDEN, 256), 256 / 2, 1, 1, 64);
+  unsigned groups = qd_plan.active ? qd_plan.expert[rows] : 2;
+#ifdef QD_NARROW_TRIAL
+  int parallel_down = 0;
+  if (m->verify_rows && narrow(rows)) {
+    if (narrow_groups != 2) {
+      groups = narrow_groups;
+      ++shared[rows - 3];
+    }
+    if (!down && narrow_parallel) {
+      parallel_down = 1;
+      ++parallel[rows - 3];
+    }
+  }
+#endif
+  OP(m, sh_glu[rows],
+     B(x, g[6], g[7], g[8], g[9], g[10], g[11], sh_hidden),
+     NONE, 512 / groups, 1, 1, groups * 32);
+  uint32_t gate = qd_db_linear_rows(m, x, &e->shared_gate, 0, rows);
+  // Run routing and the shared down projection together.
+  uint32_t ids = qd_db_alloc(m, rows * 8 * 4), probs = qd_db_alloc(m, rows * 8 * 2);
+  // Verification uses the single-token reduction independently on every row.
+  OP(m, "route_rows", B(logits, ids, probs), P(m->verify_rows ? 1 : rows), rows, 1, 1, 32);
+  if (matrix_rows(m, rows) && q8)
+    OP(m, "qt_shared_down", B(sh_hidden, d[3], d[4], d[5], gate, sh_out),
+       P(rows), HIDDEN / 32, 1, 1, 128);
+  else
+    OP(m, sh_down[rows], B(sh_hidden, d[3], d[4], d[5], gate, sh_out),
+       NONE, HIDDEN / 4, 1, 1, 64);
+  // The routed GLU shares input loads across the gate and up projections.
+  uint32_t hidden = qd_db_alloc(m, rows * 8 * 512 * 2);
+  OP(m, glu ? glu->glu : "moe_routed_glu",
+     B(x, g[0], g[1], g[2], g[3], g[4], g[5], ids, hidden),
+     NONE, 512 / 4, 8, rows, 128);
+  // The routed down projection adds the weighted and shared contributions.
+#ifdef QD_NARROW_TRIAL
+  if (parallel_down) {
+    OP(m, "moe_routed_down_parallel",
+       B(hidden, d[0], d[1], d[2], ids, probs, sh_out, out),
+       NONE, HIDDEN / 2, rows, 1, 256);
+    return;
+  }
+#endif
+  OP(m, down ? down->down[m->rows_mtp]
+     : m->rows_mtp ? "moe_routed_down_parallel" : "moe_routed_down_combine",
+     B(hidden, d[0], d[1], d[2], ids, probs, sh_out, out),
+     NONE, HIDDEN / (m->rows_mtp ? 2 : 4), rows, 1, m->rows_mtp ? 256 : 128);
+}
+
 void qd_db_moe_block(qd_model *m, const moe *e, uint32_t x, uint32_t out,
                       uint32_t rows) {
   if (m->exl3 || e->expert[0].code) {
@@ -1382,50 +1432,15 @@ void qd_db_moe_block(qd_model *m, const moe *e, uint32_t x, uint32_t out,
     moe_large(m, e, x, out, rows);
     return;
   }
-  if ((rows > 1 && !m->verify_rows) ||
-      !(q8 || (q4 && m->fast_decode && rows <= QD_VERIFY_ROWS))) {
+  if (m->fast_decode && rows <= QD_VERIFY_ROWS && (q8 || q4)) {
+    moe_fast_rows(m, e, x, out, rows, q8);
+    return;
+  }
+  if ((rows > 1 && !m->verify_rows) || !q8) {
     moe_grouped(m, e, x, out, rows);
     return;
   }
-  // Here rows are either a single token or independent verification
-  // positions. P(1) selects single-token softmax arithmetic for every
-  // grid row. The grouped prefill above keeps its original reduction.
-  if (m->fast_decode && rows <= QD_VERIFY_ROWS) {
-    const char *const *sh_glu = q8 ? sh_glu_q8 : sh_glu_q4;
-    const char *const *sh_down = q8 ? sh_down_q8 : sh_down_q4;
-    uint32_t logits = qd_db_alloc(m, PADDED * 256 * 2);
-    uint32_t sh_hidden = qd_db_alloc(m, rows * 512 * 2);
-    uint32_t sh_out = qd_db_alloc(m, rows * HIDDEN * 2);
-    const uint32_t *g = e->glu, *d = e->down;
-    const qd_expert_kernels *glu = e->expert[0].packed, *down = e->expert[2].packed;
-    // Interval 1: router + shared expert GLU + shared gate (all read x only, zero barriers between them).
-    OP(m, routers[rows], B(x, e->gate, logits), P(HIDDEN, 256), 256 / 2, 1, 1, 64);
-    unsigned groups = qd_plan.active ? qd_plan.expert[rows] : 2;
-    OP(m, sh_glu[rows],
-       B(x, g[6], g[7], g[8], g[9], g[10], g[11], sh_hidden),
-       NONE, 512 / groups, 1, 1, groups * 32);
-    uint32_t gate = qd_db_linear_rows(m, x, &e->shared_gate, 0, rows);
-    // Interval 2: route_rows + shared expert down (shared down hides route_rows latency!).
-    uint32_t ids = qd_db_alloc(m, rows * 8 * 4), probs = qd_db_alloc(m, rows * 8 * 2);
-    OP(m, "route_rows", B(logits, ids, probs), P(1), rows, 1, 1, 32);
-    if (matrix_rows(m, rows) && q8)
-      OP(m, "qt_shared_down", B(sh_hidden, d[3], d[4], d[5], gate, sh_out),
-         P(rows), HIDDEN / 32, 1, 1, 128);
-    else
-      OP(m, sh_down[rows], B(sh_hidden, d[3], d[4], d[5], gate, sh_out),
-         NONE, HIDDEN / 4, 1, 1, 64);
-    // Interval 3: pure Q4 routed GLU (fused gate+up sharing x loads).
-    uint32_t hidden = qd_db_alloc(m, rows * 8 * 512 * 2);
-    OP(m, glu ? glu->glu : "moe_routed_glu",
-       B(x, g[0], g[1], g[2], g[3], g[4], g[5], ids, hidden),
-       NONE, 512 / 4, 8, rows, 128);
-    // Interval 4: pure Q4 routed down fused with weighted combine + shared sum.
-    OP(m, down ? down->down[m->rows_mtp]
-       : m->rows_mtp ? "moe_routed_down_parallel" : "moe_routed_down_combine",
-       B(hidden, d[0], d[1], d[2], ids, probs, sh_out, out),
-       NONE, HIDDEN / (m->rows_mtp ? 2 : 4), rows, 1, m->rows_mtp ? 256 : 128);
-    return;
-  }
+  // The remaining Q8 path handles a single row or independent verification positions.
   uint32_t logits = qd_db_alloc(m, PADDED * 256 * 2);
   OP(m, "moe_router_vector", B(x, e->gate, logits), P(HIDDEN, 256), 256, rows,
      1, 32);
@@ -1667,6 +1682,7 @@ static int build_trunk(qd_model *m, uint32_t position, uint32_t bank,
     m->kv_schedule->rows = rows;
     m->kv_schedule->count = 0;
   }
+  m->resume_full_k = !verify && position && position == m->resume_at;
   m->verify_rows = verify;
   m->capture = verify && rows > 1;
   qd_db_embed(m, m->ids, m->embedded, rows, 4);
@@ -1766,7 +1782,7 @@ static int build_trunk(qd_model *m, uint32_t position, uint32_t bank,
   }
 finish:
   m->ops = NULL;
-  m->verify_rows = m->capture = 0;
+  m->verify_rows = m->capture = m->resume_full_k = 0;
   if (m->error[0])
     return -1;
   *count = m->op_count;
@@ -1800,6 +1816,21 @@ void qd_model_fast_decode(qd_model *m, int on) {
 }
 
 int qd_model_has_trellis(const qd_model *m) { return m->trellis || m->exl3; }
+
+int qd_model_can_resume_q8(const qd_model *m) {
+  if (!m->fast_decode || qd_model_has_trellis(m) || !m->has_dflash ||
+      m->quant_kv || m->mixer.down.bits != 8)
+    return 0;
+  for (uint32_t i = 0; i < m->layers; ++i)
+    if (m->layer[i].attn_hyper.down.bits != 8 || m->layer[i].mlp_hyper.down.bits != 8)
+      return 0;
+  return 1;
+}
+
+void qd_model_resume_at(qd_model *m, uint32_t position) {
+  m->resume_at = position;
+  m->resume_full_k = 0;
+}
 
 int qd_model_has_exl3(const qd_model *m) { return m->exl3; }
 

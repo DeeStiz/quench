@@ -101,6 +101,62 @@ static int read_form(const json_t *body, const json_t *tools, form *w, char *err
   return read_format(body, w, error, size) || read_choice(body, tools, w, error, size) ? -1 : 0;
 }
 
+// The grammar can enforce the shape of a reply without teaching the model
+// what its fields mean. Only the caller knows if that information is already
+// in the conversation. Attach it to user content, never to system instructions.
+int qc_schema_prompt(const json_t *body, json_t **out, char *error, size_t size) {
+  const json_t *show = field(body, "quench_schema_prompt");
+  if (out)
+    *out = NULL;
+  if (!show || json_is_false(show))
+    return 0;
+  if (!json_is_true(show))
+    return qc_fail(error, size, "quench_schema_prompt must be boolean");
+  const json_t *format = field(body, "response_format"), *choice = field(body, "tool_choice");
+  const json_t *schema = field(field(format, "json_schema"), "schema");
+  if (!is(field(format, "type"), "json_schema") || !json_is_object(schema))
+    return qc_fail(error, size, "quench_schema_prompt needs a JSON Schema for the reply");
+  if (is(choice, "required") || json_is_object(choice))
+    return qc_fail(error, size, "quench_schema_prompt cannot be used with a forced tool call");
+  json_t *messages = json_object_get(body, "messages");
+  size_t i = json_array_size(messages);
+  while (i && !is(field(json_array_get(messages, i - 1), "role"), "user"))
+    --i;
+  json_t *user = i ? json_array_get(messages, i - 1) : NULL;
+  json_t *content = json_object_get(user, "content");
+  if (!json_is_string(content) && !json_is_array(content))
+    return qc_fail(error, size, "quench_schema_prompt needs a user message with content");
+  if (!out)
+    return 0;
+
+  // Only the array, one message and its content change. Record and replay
+  // the original request, so rendering it again adds the schema exactly once.
+  qc_buf b = {0};
+  json_t *copy = json_copy(messages), *turn = json_copy(user), *parts = NULL, *text = NULL;
+  int failed = !copy || !turn ||
+               (json_is_string(content) &&
+                qc_buf_put(&b, json_string_value(content), json_string_length(content))) ||
+               qc_buf_puts(&b, "\n\nUse this JSON Schema for the final answer.\n") ||
+               qc_dump_json(schema, &b, 1, 0) || !(text = json_stringn(b.data, b.len));
+  qc_buf_free(&b);
+  if (!failed && json_is_array(content)) {
+    parts = json_copy(content);
+    failed = !parts || json_array_append_new(parts, json_pack("{s:s,s:O}", "type", "text",
+                                                              "text", text));
+  }
+  failed = failed || json_object_set(turn, "content", parts ? parts : text) ||
+           json_array_set(copy, i - 1, turn);
+  json_decref(text);
+  json_decref(parts);
+  json_decref(turn);
+  if (failed) {
+    json_decref(copy);
+    return -2;
+  }
+  *out = copy;
+  return 0;
+}
+
 // Compiles one schema by itself: the content's, or a strict function's.
 static int compiles(const json_t *schema, int content, int relax, char *why, size_t size) {
   qg_grammar *g = qg_new();
@@ -124,6 +180,10 @@ int qc_form_error(const json_t *body, const char **param, char *error, size_t si
   form w;
   size_t i;
   int status = read_form(body, tools, &w, error, size);
+  if (!status && qc_schema_prompt(body, NULL, error, size)) {
+    w.param = "quench_schema_prompt";
+    status = -1;
+  }
   if (!status && w.f.schema && w.f.calls != QC_CALLS_SOME &&
       !compiles(w.f.schema, 1, w.f.relax, why, sizeof why)) {
     w.param = "response_format";

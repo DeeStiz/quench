@@ -45,7 +45,7 @@ muse-glimmer-request-test: build/muse_glimmer_request_test
 build/muse_glimmer_request_test: $(OBJ)/tests/muse_glimmer_request_test.o $(OBJ)/src/muse_glimmer_config.o \
     $(OBJ)/src/muse_glimmer_draft.o $(OBJ)/src/muse_glimmer_graph.o $(OBJ)/src/muse_glimmer_park.o \
     $(OBJ)/src/muse_glimmer_prefix.o $(OBJ)/src/park_store.o $(OBJ)/src/scratch_pool.o $(OBJ)/src/decode_graph.o \
-    $(CHECKPOINT) $(OBJ)/src/dflash.o $(OBJ)/src/logit_sampler.o $(OBJ)/src/turn_state.o \
+    $(CHECKPOINT) $(OBJ)/src/dflash.o $(OBJ)/src/logit_sampler.o $(OBJ)/src/score_groups.o $(OBJ)/src/turn_state.o \
     $(OBJ)/src/affine_format.o $(OBJ)/src/int8_prefill.o $(OBJ)/src/hardware_common.o $(OBJ)/src/growing_kv.o
 	$(CC) $(LDFLAGS) $(DEAD_STRIP_LDFLAGS) $^ $(JSON_LIBS) -lm -o $@
 portable-test: muse-glimmer-request-test
@@ -58,6 +58,20 @@ MUSE_GLIMMER_SAVED ?= build/glimmer-$(notdir $(MUSE_GLIMMER_MLX))
 .PHONY: muse-glimmer-reference muse-glimmer-truth muse-glimmer-oracle-test
 muse-glimmer-reference: build/chat_cli
 	$(AFFINE_PYTHON) tests/muse_glimmer_oracle.py mlx "$(MUSE_GLIMMER_MLX)" build/chat_cli "$(MUSE_GLIMMER_SAVED)-mlx.npz"
+
+.PHONY: muse-glimmer-precision-test
+muse-glimmer-precision-test:
+	$(PYTHON) tools/glimmer_precision.py
+portable-test: muse-glimmer-precision-test
+
+.PHONY: muse-glimmer-reference-test
+muse-glimmer-reference-test:
+	$(AFFINE_PYTHON) tests/muse_glimmer_reference_test.py
+
+.PHONY: muse-glimmer-quantize-test
+muse-glimmer-quantize-test: build/affine_fit.dylib
+	$(AFFINE_PYTHON) tests/glimmer_quantize_test.py
+
 muse-glimmer-truth:
 	$(AFFINE_PYTHON) tests/muse_glimmer_oracle.py truth "$(MUSE_GLIMMER_MLX)" "$(MUSE_GLIMMER_SAVED)-mlx.npz" "$(MUSE_GLIMMER_SAVED)-fp32.npz"
 muse-glimmer-oracle-test: build/qwen35_cli build/stream_cli build/stages.metallib

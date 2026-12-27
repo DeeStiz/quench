@@ -530,27 +530,35 @@ int qd_decoder_constrain(qd_decoder *d, const qd_constraint *c) {
   return 0;
 }
 
-int qd_decoder_sampling(qd_decoder *d, const qd_sampling *s) {
-  d->sampling = s && s->temperature > 0;
-  d->gpu_topk = 0;
+void qd_decoder_sampling_end(qd_decoder *d) {
+  d->sampling = d->gpu_topk = 0;
   d->constraint = NULL;
-  if (!d->sampling) {
-    qd_model_sampling_mode(d->model, 0, NULL);
+  d->prompt_seen = NULL;
+  qd_model_sampling_mode(d->model, 0, NULL);
+}
+
+int qd_decoder_sampling(qd_decoder *d, const qd_sampling *s,
+                        const uint32_t *prompt, uint32_t count) {
+  if (!s || !(s->temperature > 0)) {
+    qd_decoder_sampling_end(d);
     return 0;
   }
+  d->sampling = 1;
+  d->gpu_topk = 0;
+  d->constraint = NULL;
   if (!d->batch && (d->mtp || d->dflash))
     return qd_dl_fail(d, "sampling with drafts needs batched verification");
   if (bind_scores(d))
     return -1;
   d->sample = *s;
-  if (!d->seen && !(d->seen = malloc(VOCAB / 8 + 1)))
+  if (!d->seen && !(d->seen = malloc(qd_target_history_bytes(VOCAB))))
     return qd_dl_fail(d, "out of memory");
   if (!d->candidates &&
       !(d->candidates = malloc(2 * VOCAB * sizeof *d->candidates)))
     return qd_dl_fail(d, "out of memory");
   if (!d->probs && !(d->probs = malloc(VOCAB * sizeof *d->probs)))
     return qd_dl_fail(d, "out of memory");
-  memset(d->seen, 0, VOCAB / 8 + 1);
+  d->prompt_seen = qd_target_begin(d->seen, VOCAB, s, prompt, count);
   qd_model *m = d->model;
   if (!d->batch) {
     // Each plain step projects a single full vocabulary. Use the same
@@ -602,6 +610,12 @@ static uint64_t mix64(uint64_t z) {
   return z ^ (z >> 31);
 }
 
+static qd_target_row target_row(qd_decoder *d, const uint16_t *logits) {
+  return (qd_target_row){.sample = &d->sample, .vocab = VOCAB, .logits = logits,
+                         .seen = d->seen, .prompt = d->prompt_seen,
+                         .c = d->candidates, .probs = d->probs};
+}
+
 uint32_t qd_decoder_draw(qd_decoder *d, const uint16_t *logits, uint32_t index) {
   if (!d->sampling) {
     uint32_t best = VOCAB;
@@ -617,10 +631,8 @@ uint32_t qd_decoder_draw(qd_decoder *d, const uint16_t *logits, uint32_t index) 
     }
     return best;
   }
-  qd_target_row row = {.sample = &d->sample, .vocab = VOCAB, .logits = logits,
-                       .seen = d->seen, .c = d->candidates, .probs = d->probs};
   double u = (double)(mix64(d->sample.seed ^ mix64(index)) >> 11) * 0x1.0p-53;
-  return qd_target_pick(row, NULL, u, 0);
+  return qd_target_pick(target_row(d, logits), NULL, u, 0);
 }
 
 static inline double sample_uniform(uint64_t seed, uint32_t index, uint32_t tag) {
@@ -633,21 +645,12 @@ static uint32_t hold(qd_decoder *d, uint32_t id, qd_target_row row, uint32_t ind
   const qd_constraint *c = d->constraint;
   if (!c || !d->sampling)
     return qs_hold(c, id, row.logits, VOCAB, NULL);
-  if (id >= VOCAB || c->accept(c->context, id))
-    return id;
-  if (!(row.allowed = c->mask(c->context, VOCAB)))
-    return VOCAB;
-  id = qd_target_pick(row, NULL, sample_uniform(d->sample.seed, index, 4), 0);
-  if (id < VOCAB)
-    c->accept(c->context, id);
-  return id;
+  return qd_target_hold(row, c, id, sample_uniform(d->sample.seed, index, 4));
 }
 
 uint32_t qd_decoder_hold(qd_decoder *d, uint32_t id, const uint16_t *logits,
                          uint32_t index) {
-  return hold(d, id, (qd_target_row){.sample = &d->sample, .vocab = VOCAB, .logits = logits,
-                                     .seen = d->seen, .c = d->candidates, .probs = d->probs},
-              index);
+  return hold(d, id, target_row(d, logits), index);
 }
 
 // Holds the greedy IDs of a verified block, up to the one that ends it.
@@ -679,9 +682,11 @@ static int sampled_rows(qd_decoder *d, uint32_t count, uint32_t cursor,
     return qd_dl_fail(d, "unmapped sampling results");
   uint32_t intra[MAX_COPY], intra_n = 0;
   for (uint32_t r = 0; r <= count; ++r) {
-    qd_target_row row = {&d->sample, VOCAB, logits + (size_t)r * VOCAB,
-                         d->seen, intra, intra_n, values + r * 64, ids + r * 64,
-                         d->candidates, d->probs, NULL};
+    qd_target_row row = target_row(d, logits + (size_t)r * VOCAB);
+    row.intra = intra;
+    row.intra_n = intra_n;
+    row.values = values + r * 64;
+    row.ids = ids + r * 64;
     qd_proposal q = {0};
     int propose = r < count && !copied;
     if (propose) {
@@ -708,7 +713,7 @@ static int sampled_rows(qd_decoder *d, uint32_t count, uint32_t cursor,
     verified[r] = x;
     if (r == count || x != guesses[r] || is_stop(d, x))
       break;
-    if (d->sample.presence && !(d->seen[x >> 3] & (1u << (x & 7))))
+    if (qd_target_new(row, x))
       intra[intra_n++] = x;
   }
   return 0;
@@ -1047,6 +1052,14 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
   if (router.policy == ROUTE_LEARNED && router_load(&router, getenv(weight_key)))
     return qd_dl_fail(d, "invalid or missing draft router weights");
 #endif
+#ifdef QD_VERIFY16_TRIAL
+  wide_trial wide = {0};
+  if (!d->dflash || d->mtp || !d->batch || d->depth != 7 || resume_n ||
+      d->sampling || d->constraint || d->preempt_check || !d->bulk_copy ||
+      !qd_model_has_fast_decode(d->model) || !d->has_topk_meta || profile ||
+      max_tokens != 257 || d->max_rows < 16 || wide_open(&wide))
+    return qd_dl_fail(d, "expected greedy 257-ID DFlash2 verification trial");
+#endif
   while (!stopped && n < max_tokens) {
 #ifdef QD_BLOCK_PROBE
     double probe_start = qd_dl_now();
@@ -1099,6 +1112,22 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
     if (route == 'c')
       bulk = 0;
 #endif
+#ifdef QD_VERIFY16_TRIAL
+    // Preserve the attention boundaries. Replay stops at the first
+    // divergent prefix and never substitutes a reference for a target ID.
+    bulk = 0;
+    if (remaining >= 16) {
+      if (wide.replay) {
+        if (!memcmp(tokens, wide.reference, n * sizeof *tokens)) {
+          memcpy(bulk_inputs + 1, wide.reference + n, 15 * sizeof *tokens);
+          bulk = 16;
+        }
+      } else if (copied == MAX_COPY && copy_propose(c, bulk_inputs + 1, 15) == 15) {
+        bulk = 16;
+      }
+    }
+    double wide_start = bulk ? qd_dl_now() : 0;
+#endif
     if (bulk) {
       uint32_t picked[BULK_ROWS], start = d->position;
       // Submit what the last block still owes, as after the last block.
@@ -1115,6 +1144,12 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
       if (kept < 0)
         return -1;
       uint32_t rows = (uint32_t)kept + 1;
+#ifdef QD_VERIFY16_TRIAL
+      ++wide.passes;
+      wide.emitted += rows;
+      wide.full += rows == 16;
+      wide.seconds += qd_dl_now() - wide_start;
+#endif
       dfb.commit_position = start;
       dfb.commit_rows = rows;
       ++blocks, ++calls, ++c->blocks;
@@ -1515,6 +1550,10 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
           router.d, router.m, router.c, router.s, router.switches, router.accepted, router.proposed);
 #endif
   d->generated = n;
+#ifdef QD_VERIFY16_TRIAL
+  fprintf(stderr, "verify16 %u %u %u %u %.9f\n", wide.passes, wide.emitted,
+          wide.full, verify16_layers, wide.seconds);
+#endif
 #ifdef QD_WIDTH_ROUTER
   width_print(&trial);
 #endif

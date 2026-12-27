@@ -58,7 +58,7 @@ Seven chat renders gave the same IDs as the oQ4 tokenizer. A separate comparison
 
 With drafts, one pass checks the pending token and up to seven drafted ones. On M5 and later, unless [row verification applies](#depth-two-mtp-verification), a pass over seven or eight tokens runs the projections, both hyper-connection projections and the shared expert's down projection on the GPU's matrix units ([`src/qwen4_tile.metal`](../src/qwen4_tile.metal)). It takes [less GPU time](experiments.md#december-22-2026-matrix-units-for-qwen4-from-seven-rows): 7 to 11% at eight tokens and 3 to 6% at seven.
 
-These kernels round differently from the ones that check fewer tokens, so at a near tie greedy text with drafts can differ from plain decoding. Set `QUENCH_QWEN4_VERIFY=rows` to give every token the bytes of plain decoding, or `=matrix` to use the matrix-unit kernels on an older chip.
+These kernels round differently from the ones that check fewer tokens, so at a near tie greedy text with drafts can differ from plain decoding. Set `QUENCH_QWEN4_VERIFY=rows` for row verification, or `=matrix` to use the matrix-unit kernels on an older chip. [Bulk copies](copy-drafts.md#bulk-copies-with-dflash2) still use prefill kernels with either setting. Leave `--bulk-copy` off when checking row verification against plain decoding.
 
 ### Depth-two MTP verification
 

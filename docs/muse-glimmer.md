@@ -45,6 +45,16 @@ the recorded OpenCode conversation. The tables below document earlier
 builds and individual experiments. Their speeds depend on prompt length,
 proposal acceptance and how long the GPU has been working.
 
+## When reasoning fills a short reply
+
+A `length` finish and empty answer can mean the model was still reasoning.
+Check `usage.completion_tokens_details.reasoning_tokens`. For a short
+extraction or calculation, try `"reasoning_effort": "low"`. To keep
+`xhigh`, allow more output in `max_tokens`. Both approaches worked on
+[nine short questions](experiments.md#glimmer-effort-and-short-answers)
+with IQ3_S. Glimmer always reasons. Effort changes the strength in
+the prompt and does not impose a token limit.
+
 ## Native DFlash-2
 
 Use Meta's `Muse-Glimmer-1.5-30B-INT4-assistant` with the matching 30B INT4
@@ -92,7 +102,10 @@ reply can part from a plain run. Scores stayed close over
 and their error against FP32 is no larger than plain decoding's. A few
 test positions with the INT4 file still
 [differ far more](experiments.md#december-22-2026-wide-draft-blocks-for-glimmers-int4-file).
-Set `--dflash-max-rows 5` when a run must match plain decoding. The
+Set `--dflash-max-rows 5` when a run must match plain decoding.
+On M5 the native INT4 target reads each scale and offset once per
+[256 weights](experiments.md#full-quantization-groups-for-glimmer)
+when checking six or more rows on the matrix units. The
 [scheduler](muse-glimmer-performance.md#sixteen-row-verification)
 uses the estimated probability of reaching each row and the measured
 cost of wider batches. It shortens uncertain proposals, respects the
@@ -162,8 +175,9 @@ use the project interpreter to run the following checks.
 
 Quench also runs the text model of MLX conversions, with 4, 5, 6 or 8-bit codes in groups of 64. The width may change from one matrix to the next, as in oQ files, and scales and biases may be BF16 or F16.
 
-| Published file | Weights | Quench |
+| File | Weights | Quench |
 | --- | --- | --- |
+| [Glimmer 30B · Quench4](quench4.md) | 4, 5, 6 and 8-bit groups | [Tested](experiments.md#glimmer-30b-quench4), 16.55 GiB at 65,536 positions |
 | `mlx-community/Muse-Glimmer-1.5-30B-oQ4e` | 4-bit, 98 matrices at 5 bits and 5 at 6 | [Tested](experiments.md#december-22-2026-mlx-files-for-muse-glimmer), 16.73 GiB at 65,536 positions |
 | `Muse-Glimmer-1.5-30B-MLX-4bit` from mlx-community and lmstudio-community, `…-QAD-INT4-MLX-4bit` | 4-bit | Not run. `quench check` accepts their published `config.json` with stand-in tensors, 15.75 GiB |
 | `…-oQ6e`, `…-oQ8e`, `…-MLX-8bit` | 6 and 8-bit | Not run, checked the same way, 22.89 GiB for oQ6e and 28.73 GiB for the 8-bit files |
@@ -172,6 +186,12 @@ Quench also runs the text model of MLX conversions, with 4, 5, 6 or 8-bit codes 
 For a file it cannot read, Quench names the first such tensor and the formats it supports. Tools, sampling, prefix reuse, parking, restart checkpoints and [DFlash-2](#native-dflash-2) with Meta's INT4 assistant work as they do with the INT4 file. MLX copies of the assistant do not load. The assistant always scores the full vocabulary, because the [shorter projection](#native-dflash-2) for long prompts reads packed weights only. Images are not supported.
 
 `src/affine_format.h` holds the format of each matrix and picks its kernel. It knows no model family, so other adapters can use it. `make affine-format-test` covers parsing and dispatch, and `make affine-kernels-gpu-test` compares every kernel with exact products in an exclusive GPU window. The `muse-glimmer-reference`, `muse-glimmer-truth` and `muse-glimmer-oracle-test` goals compare a real file with mlx-lm.
+
+For [short verification blocks](experiments.md#keeping-short-projection-inputs-in-bf16),
+keep the MLX and native INT4 results separate. With
+`--dflash-max-rows 5` on oQ4e, Quench checks several rows of the
+4-bit projections together using their original BF16 inputs. The
+5- and 6-bit projections have their own kernels.
 
 ## GGUF files
 
@@ -444,6 +464,17 @@ reported thermal, pressure and swap samples before interpreting times.
 The comparison cannot establish model provenance, tool correctness or
 quality on a fresh session. Run `make muse-glimmer-compare-test` for the
 model-free checks.
+
+Each first ID belongs to prefill. A later ID starts a new block
+unless the preceding ID matched a guess. `blocks` counts those starts
+and includes plain one-row steps. `ids_per_block` and `ms_per_block`
+divide the total number of decode IDs and engine decode time by the
+block count. With no decode IDs both means are null. `by_width` groups
+the blocks by one plus the number of proposals, including copies.
+The width counts IDs in the verification block, which can span several
+GPU dispatches. `accepted` counts hits in that group. `interval_s`
+sums the intervals between stream callbacks for the group, including
+sampling and callback overhead. Use the step benchmark for kernel costs.
 
 ### Optional OpenCode context hook
 

@@ -1411,7 +1411,7 @@ inline void mgdf_tile(device const B *x, device const ushort *codes,
   for (uint i = 0; i < 16u; ++i)
     acc[i] = 0.0f;
 #pragma clang loop unroll(disable)
-  for (uint start = 0; start < k; start += 128u) {
+  for (uint start = 0; start < k; start += 256u) {
     float scale[4], offset[4];
 #pragma clang loop unroll(full)
     for (uint i = 0; i < 4u; ++i) {
@@ -1420,7 +1420,7 @@ inline void mgdf_tile(device const B *x, device const ushort *codes,
       offset[i] = float(offsets[index]);
     }
 #pragma clang loop unroll(full)
-    for (uint delta = 0; delta < 128u; delta += 16u) {
+    for (uint delta = 0; delta < 256u; delta += 16u) {
       uint s = start + delta;
 #pragma clang loop unroll(full)
       for (uint i = 0; i < 4u; ++i) {

@@ -6,15 +6,22 @@ src/engine.h
 src/affine_widen.h
 src/qwen4_mlx.h
 src/ple_layout.h
+mk/tokenizer.mk
+tools/token_classes.c
 tests/tokenizer_cli.c
 tests/qwen4_layout_test.c
 tests/qwen4_tokenizer_json_test.py
 tests/tokenizer_rules_test.py
 src/logit_sampler.c
 src/logit_sampler.h
+src/score_groups.c
+src/sampler_internal.h
+src/sampling_math.h
+src/token_mask.h
 mk/sampling.mk
 tests/logit_sampler_test.c
 tests/logit_sampler_bench.c
+tests/target_sampler_bench.c
 src/stage_session.h
 src/tuning.h
 src/optimization_apply.h
@@ -215,6 +222,7 @@ src/grammar.c
 src/grammar.h
 src/json_grammar.c
 src/json_grammar.h
+src/json_index.c
 src/json_internal.h
 src/json_number.c
 src/json_pattern.c
@@ -222,6 +230,7 @@ src/json_string.c
 tests/chat_cli.c
 tests/chat_form_test.c
 tests/chat_grammar_cli.c
+tests/mask_bench.c
 tests/chat_grammar_test.py
 tests/late_system_test.py
 tests/thinking_options_test.py
@@ -248,6 +257,8 @@ src/affine_format.h
 src/affine_load.c
 src/affine_load.h
 tests/affine_format_test.c
+tests/affine_fit_test.c
+tools/affine_fit.c
 mk/affine.mk
 # Muse Glimmer 1.5: config parser, graph builder, memory plan, chat and tests.
 src/muse_glimmer_config.c
@@ -268,6 +279,11 @@ src/plan_muse_glimmer.c
 src/chat_muse_glimmer.c
 tests/muse_glimmer_config_test.c
 tools/glimmer_compare.py
+tools/glimmer_precision.py
+tools/glimmer_quench4.json
+benchmarks/glimmer-sensitivity-2026-12-27.csv
+benchmarks/glimmer-cost-trials-2026-12-27.csv
+benchmarks/glimmer-affine-costs-2026-12-27.csv
 tests/glimmer_compare_test.py
 mk/muse_glimmer.mk
 # Chat templates: the interpreter and its stored cases (src/chat_* is synced anyway).
@@ -301,6 +317,8 @@ mk/block_draft.mk
 src/plan_lfm3.c
 src/chat_decoder.c
 src/chat_late_system.c
+src/chat_budget.c
+src/chat_budget.h
 src/chat_thinking.c
 src/chat_thinking.h
 src/chat_lfm3.c
@@ -329,6 +347,7 @@ src/conversation_park.h
 mk/qwen35_formats.mk
 mk/conversation_park.mk
 src/target_sampling.c
+src/target_order.c
 src/q4_kv_store.c
 src/q4_kv_store.h
 tests/q4_kv_scale_test.c
@@ -538,6 +557,7 @@ tests/int8_prefill_test.c
 # Crafted tokenizer files (tests/tokenizer_safety_test.py builds them).
 mk/tokenizer_safety.mk
 tests/tokenizer_safety_test.py
+tests/segment_cache_test.c
 # The parsers under sanitizers, and damaged input for them (make sanitize-test).
 mk/sanitize.mk
 tests/parser_mutation_test.c
@@ -588,6 +608,7 @@ src/gemma4_moe.h
 src/inkling2.h
 src/weight_read.c
 src/weight_read.h
+src/mapped_read.h
 tests/weight_read_test.c
 tests/file_cache_lint_test.py
 src/tune_report.c

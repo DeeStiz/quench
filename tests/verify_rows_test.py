@@ -47,14 +47,16 @@ def affine(d, rows, bits, k, group):
     codes = d.upload(rng.integers(0, 2**32, size=(n, k * bits // 32), dtype=np.uint32))
     scales, biases = d.upload(bf16((n, k // group), 0.01)), d.upload(bf16((n, k // group), 0.01))
     buffers = [d.upload(x), codes, scales, biases]
-    fast, one = d.alloc(rows * n * 2), d.alloc(rows * n * 2)
+    one = d.alloc(rows * n * 2)
     dummy = d.alloc(4)
     name = {3: "three", 4: "four"}.get(rows, f"n_{rows}")
-    if rows >= 5:
-        kernel, width = f"affine_vector_fast_q{bits}_r{rows}", 128
-    else:
-        kernel, width = f"affine_vector_{name}_q{bits}_r2", 64
-    d.op(kernel, [*buffers, fast], [k, n, bits, group], (n // 4, 1, 1), width)
+    kernels = [(f"affine_vector_{name}_q{bits}_r2", 64)]
+    if rows >= 5 and (bits == 4 or group == 64):
+        kernels.append((f"affine_vector_fast_q{bits}_r{rows}", 128))
+    outputs = {}
+    for kernel, width in kernels:
+        outputs[kernel] = d.alloc(rows * n * 2)
+        d.op(kernel, [*buffers, outputs[kernel]], [k, n, bits, group], (n // 4, 1, 1), width)
     d.op("affine_vector", [*buffers, one, dummy, dummy], [k, n, bits, group, 0], (n, rows, 1))
     if rows >= 5:
         whole = d.alloc(rows * n * 2)
@@ -66,10 +68,13 @@ def affine(d, rows, bits, k, group):
             d.op("affine_vector_four", [part, codes, scales, biases, out], [k, n, bits, group], (n, 1, 1))
             parts.append((first, out))
     d.run()
-    np.testing.assert_array_equal(d.read(fast, (rows, n), np.uint16), d.read(one, (rows, n), np.uint16),
-                                  err_msg=f"{kernel} K={k} group={group}")
+    reference = d.read(one, (rows, n), np.uint16)
+    for kernel, handle in outputs.items():
+        np.testing.assert_array_equal(d.read(handle, (rows, n), np.uint16), reference,
+                                      err_msg=f"{kernel} K={k} group={group}")
     if rows >= 5:
         compare(d, f"affine_vector_n_{rows} q{bits}", rows, whole, parts, n)
+    return len(outputs) + (rows >= 5)
 
 
 def vocabulary(d, rows):
@@ -217,9 +222,9 @@ def main():
     for rows in range(2, 9):
         d = Device(a.host, a.metallib)
         try:
-            for bits, k, group in ((4, 2048, 64), (4, 4096, 128), (8, 2048, 64), (8, 4096, 64)):
-                affine(d, rows, bits, k, group)
-                cases += 1 + (rows >= 5)
+            for bits, k, group in ((4, 512, 32), (4, 2048, 64), (4, 4096, 128),
+                                   (8, 512, 32), (8, 2048, 64), (8, 4096, 64), (8, 2048, 128)):
+                cases += affine(d, rows, bits, k, group)
             shared_q4(d, rows)
             cases += 2
             fast_vocabulary(d, rows)

@@ -45,6 +45,7 @@ typedef struct {
   uint8_t *tail;    // trailing <= 4 rows of index & positions for unpark_to
   uint16_t *logits; // the last row's, for sampling an exact repeat
   int has_logits;
+  int regular; // Whole prefix was prefilled on the engine's regular chunk grid.
   uint16_t hidden[Q4_STREAMS];
   uint64_t tick;
   int valid;
@@ -128,9 +129,26 @@ int q4_state_copy(qwen4_park_state *e, uint32_t bank, uint8_t *data, int save);
 void q4_take_into(qwen4_park_state *e, q4_snapshot *pool, uint32_t n,
                   const uint32_t *ids, uint32_t len, uint32_t bank,
                   uint32_t first, const uint16_t *hidden, uint8_t **rolling,
-                  int move);
-void q4_take_snapshot(qwen4_park_state *e, const uint32_t *ids, uint32_t len,
-                      uint32_t bank, uint32_t first, const uint16_t *hidden);
+                  int move, int regular);
+
+// An exact prompt can have a partial final chunk. Extending that partial
+// chunk changes the row grouping relative to an uninterrupted prefill.
+static inline int q4_schedule_matches(const q4_snapshot *s, uint32_t count,
+                                      uint32_t grid) {
+  return !grid || (s->regular && (s->len == count || s->len % grid == 0));
+}
+// Only a prompt snapshot (never generated rows) can finish a full
+// chunk this way. The prefix must already have taken the full-K Q8
+// path: >=256 rows rounded up to an even number of 32-row tiles.
+// Stay in long sparse attention and leave another large projection.
+static inline int q4_can_finish_chunk(const q4_snapshot *s, uint32_t count,
+                                      uint32_t grid, uint32_t narrow_below) {
+  if (!s->regular || grid != 2048 || s->len < 4096 || count <= s->len)
+    return 0;
+  uint32_t prefix = s->len % grid, left = grid - prefix;
+  return prefix >= 256 && prefix >= narrow_below && (prefix + 31) / 32 % 2 == 0 &&
+         left >= 256 && left <= count - s->len;
+}
 int q4_prefix_of(const uint32_t *a, uint32_t len, const uint32_t *ids,
                  uint32_t count);
 int q4_reusable_prompt(const q4_snapshot *s, const uint32_t *ids,
@@ -138,6 +156,10 @@ int q4_reusable_prompt(const q4_snapshot *s, const uint32_t *ids,
 uint64_t q4_cache_bytes(const qwen4_park_state *e, uint32_t len);
 int q4_cache_transfer(qwen4_park_state *e, q4_parked *q, uint32_t len,
                       enum q4_cache_action action, uint32_t *matched);
+// Protect parked pages before writing [begin, end) in the resident cache.
+// Restoring a different conversation can write the prefix, so use begin = 0.
+int q4_preserve_range(qwen4_park_state *e, uint32_t begin, uint32_t end,
+                      const q4_parked *consuming);
 int q4_preserve_pages(qwen4_park_state *e, uint32_t end,
                       const q4_parked *consuming);
 // The positions whose device copy a parked conversation still needs.

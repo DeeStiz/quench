@@ -41,6 +41,248 @@ matched prompts, report lengths and grade the completed tasks. A forced
 path can measure divergence, even when it cannot predict how much work
 a live answer will do.
 
+## Glimmer 30B quantization check
+
+The [Quench4 experiment](experiments.md#glimmer-30b-quench4) used the
+Quench engine at `f612bb74f3fe`, macOS 27.3 and a 48 GiB M5 Max.
+Run `make all build/stages.metallib build/tokenizer_cli build/chat_cli
+build/stream_cli`. Check the [conversion](quench4.md) on the CPU.
+Use an exclusive benchmark window for the GPU trials. Load one
+target at a time.
+
+Use the native INT4, oQ4e and IQ3_S files in the
+[model guide](muse-glimmer.md), the compact trial and Qn4. Pin the
+local inputs by SHA-256. For each directory, hash the sorted JSON
+object mapping basenames to SHA-256 hex strings with Python's
+`json.dumps(..., sort_keys=True)`. Include only the safetensors or
+GGUF weight files in each checkpoint.
+
+1. For a numerical check, tokenize the
+   [scoring text](../benchmarks/glimmer-heldout.txt) after stripping the
+   ends. Use `tokenizer_cli` with `special: false`, prepend BOS 200000
+   and check 656 IDs (SHA-256 prefix `6a99e36381619d7f` over the same
+   Python JSON encoding). This text played no role in fitting or
+   choosing widths. Run the [reference](../tools/muse_glimmer_reference.py)
+   on the original BF16 weights with `mx.cpu` and
+   `forward(reader, config, ids[:-1], dtype=mx.float32, rows=640)`.
+   For the plain Quench path, use `ids[:16]` and feed back `ids[16:]`
+   as `follow_ids` for 640 steps. Use `row_file` to save each full
+   BF16 score vector privately. Convert to FP64 and compare all
+   202,048 logits after log-softmax. Compute KL(reference ∥ Quench),
+   top ID agreement and the mean loss on the recorded continuation.
+   Count a miss as large if the reference ranked its best ID over
+   0.5 nats above the runner-up. Use
+   [64-position blocks](../tools/logit_score.py) for intervals on
+   differences. Ten blocks give little information about other text.
+2. For free generation, use `stream_cli`, capacity 8,192, chunk 512,
+   BF16 prompt and KV, parking, copies and reuse all off. Use the
+   native INT4 assistant with DFlash2 capped at 16 rows. Open a
+   fresh process each run. Warm it with the first 96 plain-text
+   calibration IDs and draw three greedy IDs.
+   Use [prepare](../tools/glimmer_replay.py) at `xhigh` for 65 IDs,
+   `compact=False`, overriding `reuse=False`. Use
+   [proof, module, reason](../tools/router_bench.py) with seeds
+   63879, 9388 and 20261219 respectively, then the copy request
+   below with seed 321, then the first [inventory turn](../tests/muse_glimmer_draft_http.py)
+   with seed 20261219. Check all five prompt token streams match
+   across checkpoints.
+
+   ```python
+   prompt = "Reproduce these rows exactly, in their existing order. No introduction.\n"
+   prompt += "\n".join(f"case {i:03d} : tank[{i%21}] = {3+i*7};" for i in range(42))
+   ```
+
+   Measure the first ID separately from the next 64. Divide 320 by
+   the sum of the five decode times. These include target
+   sampling and synchronization. Loading, warming up and I/O are
+   outside those timers. The process clock includes them all.
+   Report CPU time, the peak physical footprint and Metal allocation
+   separately. They overlap. Check thermal state and VM pressure at
+   both ends of each run and request, and reject runs with swapouts
+   or non-nominal readings for timing comparisons. Compare all output
+   IDs between repetitions of the same checkpoint. Different targets
+   may accept different draft lengths or choose different tokens.
+3. To check the assisted path, draw 33 IDs from each prompt in plain
+   mode. For that same model replay the resulting histories with
+   `follow_ids` at five rows and at 16 rows, saving each `row_file`.
+   Compare each unmodified draw (`steps[i][0]`) and the full scores
+   with plain decoding. Score these replays separately from timing.
+4. For completed replies, run the streamed inventory check, then
+   the nine [effort questions](#glimmer-effort-check) at `low` with
+   seed 732648, temperature zero and each question's output budget.
+   Use a fresh server per model with chunk 512, no reuse, BF16 KV,
+   no autotune, capacity 8,192, the same assistant and row cap,
+   and `--keep-warm 0`. Require the expected tool name and code AX,
+   followed by an answer containing 17 after a synthetic tool result.
+   For the nine answers require a normal stop and an exact match
+   after trimming. Never execute a proposed tool call.
+
+The [weight pins](../benchmarks/glimmer-quench4-models-2026-12-27.csv)
+also give `quench check --dflash ASSISTANT` estimates at capacity
+65,536 and chunk 2,048. Only the `regular` rows in the
+[process table](../benchmarks/glimmer-quench4-engine-2026-12-27.csv)
+and [prompt table](../benchmarks/glimmer-quench4-items-2026-12-27.csv)
+measure free DFlash2 generation as described above. Sum the five
+first-ID times per process and divide by five. Compute the throughput
+and first-ID medians over the common, complete rounds in which all
+five models passed the thermal and VM checks. Calculate blocks as the
+number of IDs after the first in each request minus accepted draft
+IDs. One more accepted ID saves one new block on this path.
+The `plain`, `five` and `wide` rows include score capture. The
+`bare` runs omit the assistant and capture, and use 33 IDs. The
+`follow` runs keep DFlash2 but replace draws in the callback with the
+65 IDs generated by the indicated model. They test how much the chosen
+continuation affects the comparison.
+
+The three regular rounds used Qn4, native INT4, oQ4e, compact,
+IQ3_S, then the reverse, then native INT4, compact, Qn4, IQ3_S,
+oQ4e. The HTTP, replay and unassisted runs came between rounds two
+and three. Use temperature 1, top-p 0.95 and top-k 64 for the
+sampled prompts. Prompt and output digests in these CSVs use SHA-256
+over `json.dumps(ids, separators=(",", ":")).encode()`.
+
+For the [arithmetic comparison](../benchmarks/glimmer-quench4-numerics-2026-12-27.csv),
+repeat the CPU reference with each compressed safetensors file on
+the same IDs. Compare the CPU scores both with the dense reference
+and with that model's Metal scores. The reader cannot unpack IQ3_S.
+A KL from one comparison cannot be added to another.
+
+## Glimmer effort check
+
+Use the [nine cases](../benchmarks/glimmer-effort-prompts.json) in order.
+On the 48 GiB M5 Max with macOS 27.3 the [December 27 comparison](experiments.md#glimmer-effort-and-short-answers)
+used `87e9962ea292` and a trial server with the same Metal library
+(SHA-256 prefix `2574207c7f52d835`). Use the two targets and assistant
+from [the verification test](#comparing-glimmer-verification-costs).
+In an exclusive window start one fresh server per group with
+`--strict-model --capacity 8192 --chunk 256 --no-autotune --no-reuse --kv-cache bf16`,
+`--keep-warm 0`, `--dflash` pointing at the INT4 assistant and
+`--dflash-max-rows 16`. Record to private directories.
+
+Use [stream](../tests/server_test.py) on Chat Completions. Send each
+`prompt` as the sole user message, temperature 0, seed 732648 and
+the given `max_tokens`. Require `stop`, no tool calls and the exact
+`answer` after stripping outside whitespace. Inspect the complete
+output ID list and the prompt hash in the recording. The CSV digest
+is the first 16 hex digits of SHA-256 over Python's default
+`json.dumps(ids).encode()`.
+
+1. Compare `reasoning_effort` set to `xhigh` (`std`) on native INT4,
+   original then trial, then IQ3_S in the other order.
+2. Run [the Qwen4 probes](server-api.md#experimental-qwen4-reasoning-budgets)
+   on port 18296, adaptive then step script in each process, original
+   then trial. Keep the same flags with `--adaptive-reasoning`,
+   the Qwen4 35B abliterated oQ4 MTP pack and r12 draft (manifest
+   prefixes `4a310e4f2c6c0590` and `e28f6985e64edd03`), four rows.
+3. For each IQ3_S question in a fresh group, rotate the order of the
+   experimental close (`96`), `low` and `xhigh` with 768 output IDs
+   (`long`) one place left each question. Omit `96` on a normal build.
+   The remaining native and coding groups were skipped at the time
+   cutoff for starting another group.
+
+Request time includes the initial host sample and local HTTP to stream
+completion. First delta starts at the client request. Group wall time
+includes startup and shutdown. CPU and peak RSS use child process
+counters. Clean requires nominal thermal state and normal memory pressure
+at both ends with no swap-outs. Treat timings as diagnostics.
+
+## Comparing Glimmer verification costs
+
+For the [December 27 replay](experiments.md#glimmer-draft-acceptance-and-verification-time)
+use `18ee843b7d73`, an M5 Max and the model and assistant from
+[the INT4 trial](#glimmer-int4-verification-tiles). Compare against
+the [IQ3_S file](muse-glimmer.md#gguf-files)
+with SHA-256 starting `646f88d3fc5837a5`. Build `stream_cli`,
+`chat_cli`, `muse_glimmer_step_bench`, the server and the Metal library
+in `build/`. Use one exclusive window.
+
+1. Run [the first four prompts](#short-projections-with-bf16-inputs)
+   in order, then the initial inventory request with the tool from
+   [the HTTP test](../tests/muse_glimmer_draft_http.py). Use
+   `tools/glimmer_replay.py`'s `prepare` with `xhigh`, 97 generated
+   IDs each, temperature 1, top 64, top-p 0.95 and seeds 63879, 9388,
+   20261219, 321 and 20261219. Check for 173, 300, 182, 659 and 676
+   prompt IDs. Set `reuse` false. Open each target with BF16 prefill
+   and KV, capacity 8192, chunk 512, the same INT4 assistant, up to 16
+   rows and no copies or parking. Record both sets of output IDs.
+2. Replay **each** set with both targets by passing `follow_ids`
+   and keeping the pre-replacement steps. Retain logs in the
+   [sampled replay format](muse-glimmer.md#comparing-sampled-runs).
+   Use fresh processes, reversing both the source and the target order
+   between rounds. Check target draws between repeats of the same model
+   and schedule. Different checkpoints need not sample the same IDs.
+   Include runs without the assistant and with the row cap at five.
+   Keep only pairs with normal pressure, nominal thermal state and no
+   swapouts for timing. The [trial table](../benchmarks/glimmer-cost-trials-2026-12-27.csv)
+   keeps excluded runs too. CPU and wall include open and exit.
+   Peak MiB is the process lifetime maximum physical footprint. Rows count blocks by width.
+3. After each of the first two rounds run `build/muse_glimmer_step_bench
+   MODEL ASSISTANT build/stages.metallib 512` in alternating order.
+   [Width zero](../benchmarks/glimmer-cost-steps-2026-12-27.csv)
+   means a full proposal. The remaining rows are target steps. The
+   serialized kernel report is for attribution only.
+4. For the experimental schedule, leave `mgdf_verify_rows`'s formula
+   alone and substitute a private `mgdf_costs` per checkpoint. Take
+   medians of the nominal wall samples from step 3 (all if none are
+   nominal), linearly interpolate missing widths, add the proposal
+   to each and scale the context coefficient by the new 16-row price
+   divided by 67 ms. Check draws separately from timings.
+5. For a quality check on the regular schedule use the HTTP requests of
+   [the INT4 trial](#glimmer-int4-verification-tiles), including both
+   turns of the inventory request. Inspect the actual call and reply,
+   the numeric answer and every copied line. Use no recorded feedback.
+
+## Glimmer INT4 verification tiles
+
+The [December 27 comparison](experiments.md#full-quantization-groups-for-glimmer)
+uses commit `3328e44bf849`, the same M5 Max, and the same native
+executables with each Metal library. Build the server, `build/chat_cli`,
+`build/stream_cli`, `build/stream_wide_cli` and `build/stage_device.dylib`.
+Use the [Glimmer draft tests](muse-glimmer.md#native-dflash-2)
+in an exclusive window. Use the native INT4 target and assistant. Their
+SHA-256 manifests start with `96ee0c95e498d1e2` and `603fcb705ff4bbea`.
+Hash the sorted JSON object mapping a filename to the hex SHA-256
+of its contents with Python's default separators. Include all JSON,
+Jinja and safetensors files and any tokenizer data files.
+
+1. Run [matrix_kernels_test.py](../tests/matrix_kernels_test.py) with
+   both libraries and `--kernel mg15_tile_q4 --kernel mg15_tile_short`.
+   For the [isolated trials](../benchmarks/glimmer-wide-micro-2026-12-27.csv),
+   use rows 6, 10 and 16. Compare all BF16 results before timing. Check
+   trailing storage and partial tiles with 68, 300 and 1,044 channels
+   and all 16 widths, dense and with 16 fewer channels in shuffled
+   groups of four. Keep file offsets for real weights.
+2. Seed NumPy with 644158. Draw 16 rows of standard normal inputs for
+   K = 512, 1536, 4096, 6656 and 19968 in order and round to BF16.
+   The layer group runs Q, gate, K, V, output, MLP gate, up and down
+   for layers 0 and 43. The head group runs the entire vocabulary
+   and 71,548 channels. For the latter, keep the first 65,536 and
+   everything from 199,936 onwards, plus 975 other four-channel
+   groups in ascending order. Time each group in one submission
+   with barriers. Rotate the twelve libraries through all starting
+   positions then reverse the order. Pair 0 is warm-up.
+3. Rank each alternative by median paired GPU time ratios for the
+   sum of widths, weighting the layers 94% and vocabulary 6%. Require
+   eight thermally nominal pairs per sum, less than 1.2% regression
+   on either group and at most 3% per width. Prefer a simpler change
+   within 0.3 percentage points.
+4. For the [engine pairs](../benchmarks/glimmer-wide-engine-2026-12-27.csv)
+   reuse the four [short projection prompts](#short-projections-with-bf16-inputs).
+   Use BF16 prefill and KV, chunk 512, capacity 8192, `xhigh`, no
+   reuse or parking. For `default`, enable copies (`copy_gram = 8`),
+   allow up to 16 rows and request 97 IDs. Sample proof and reason at
+   temperature 1, top 64, top-p 0.95, seeds 63879 and 20261219.
+   For `forced`, use `stream_wide_cli`, no copies, 65 greedy IDs.
+   Separately save 49 positions per prompt with `row_file`, forced
+   widths and the two sampling seeds. Compare like widths on the two
+   builds. Alternate fresh launch order and keep both sides nominal,
+   with normal pressure and no swapouts. Fixed budgets can pass stop IDs.
+5. Run the Glimmer state and HTTP checks, including all eight widths
+   in the [Glimmer guide](muse-glimmer.md). Repeat the streamed
+   inventory conversation at the 16-row cap on both builds. Check
+   calls, usage, complete output IDs and answers to a sum and a
+   verbatim copy request through HTTP. Keep recordings private.
+
 ## Qwen4 block selection with hindsight
 
 The [driver](../tools/block_oracle.py) compares the current DFlash2 and copy policy with an offline schedule. Use the same Qwen4 35B-A3B oQ4 target and r12 draft throughout. From the repository root with `MODEL` and `DRAFT` set to the checkpoint directories, build and check the inputs without the GPU.
@@ -236,12 +478,856 @@ order and the switching cost, separated by whitespace. The native binary
 reads it with `QUENCH_WIDTH_MODE=frozen` and `QUENCH_WIDTH_WEIGHTS=FILE`.
 Only this experimental binary accepts these settings.
 
+### Sixteen-row Qwen4 verification
+
+Use the [draft router setup](#running-the-qwen4-draft-router) and run
+
+```sh
+make build/quench-verify16 build/quench-generate build/chat_cli build/stages.metallib
+python3.15 tools/verify16_bench.py "$MODEL" "$DRAFT" build/verify16.jsonl --dry-run
+```
+
+Repeat without `--dry-run` in one exclusive window. Keep the JSONL private.
+The separate generator requires greedy 257-ID requests with bulk copies.
+When 15 copied proposals are available and fit the attention span, verify
+the pending ID and all 15 proposals in one target chunk. Score logits
+in two groups of eight, stopping at the first rejection. Restore and
+recompute the accepted prefix on rejection as for ordinary bulk copies.
+Other passes retain the eight-row draft or short copy path.
+
+The driver compares stock, `grouped` (ordinary 32-row expert tiles)
+and `tiles` (16-row expert tiles, mapped inputs and fused Q4 gate/up).
+Both group routes by expert, sharing weight reads across rows and
+scattering results back to their original positions. Count a pass only
+when the target actually verified 16 rows. Rotate process order and
+reverse it for the second round. Check all 257 IDs before comparing
+256 decode IDs over wall time.
+
+On the seven original non-copy prompts, two more rounds supply stock
+IDs as proposals until the first divergent prefix. Only the target
+can emit tokens. These probes omit the cost of obtaining the drafts
+and measure the verifier with unusually good proposals. Exclude every
+replay from speed comparisons, even when all IDs match.
+
+### Narrow Qwen4 verification
+
+Use the [router trial settings](#running-the-qwen4-draft-router) and run
+
+```sh
+make build/quench-narrow build/quench-generate build/chat_cli build/stages.metallib
+python3.15 tools/narrow_bench.py "$MODEL" "$DRAFT" build/narrow.jsonl --dry-run
+```
+
+Repeat without `--dry-run` in the exclusive window. Use a new output
+path and keep the JSONL private. The separate generator reads
+`QUENCH_NARROW` once. For three and four verification rows only,
+`one` and `four` use that many SIMD groups per threadgroup instead
+of two in the paired affine projections and the shared expert gate/up
+kernel. `parallel` uses one SIMD group per routed expert in the
+down projection, retaining the BF16 rounding and rank order.
+`both` combines four groups with parallel down. All variants keep
+the existing draft model, width rule, copy policy and attention plans.
+
+The [driver](../tools/narrow_bench.py) rotates the five arms across
+eight prompts and reverses each order in a second round. Compare all
+257 IDs. Pool 256 decode IDs per run over wall time for clean matched
+pairs. Measure the two prose prompts again with `QUENCH_PROFILE_DRAFT`
+for per-width GPU timings. Keep these runs separate. Graph selection
+counts include speculative encodings and can differ from executed
+block counts.
+
+### Comparing Qwen4 draft checkpoints
+
+Use the [router settings](#running-the-qwen4-draft-router). Supply
+distinct checkpoint directories as `name=directory`, reference first.
+
+```sh
+make build/quench-generate build/chat_cli build/stages.metallib
+python3.15 tools/draft_compare.py "$MODEL" build/drafts.jsonl \
+  "r12=$DRAFT" "original=$ORIGINAL" "v3=$V3" "agent=$AGENT" "onpolicy=$ONPOLICY" --dry-run
+```
+
+Repeat without `--dry-run` in the exclusive benchmark window. Use a
+fresh output path. Keep the JSONL local and check the final `complete`
+record. The [driver](../tools/draft_compare.py) pins the rendered IDs,
+checkpoint metadata, configuration and binaries. Record weight revisions
+or file hashes separately. Each of the eight prompts gets one plain
+`--mtp 0` control, then two rounds of all drafts. The first draft to run
+rotates by prompt, then the order reverses. Each launch uses a fresh
+process. The control checks numerical agreement only.
+
+For each draft and the reference in the same prompt and round, require
+clean launches and all 257 greedy IDs equal. Divide 256 times the number
+of matched runs by their total decode wall seconds. Exclude first-ID and
+setup time. Report `copy` separately. The CSV's `first_diff` and
+`plain_diff` are zero-based offsets against the reference and plain
+control. A blank means no difference or an inapplicable comparison.
+Hashes use SHA-256 of Python's default `json.dumps` of each ID list.
+
+#### Comparing verification arithmetic
+
+Add `--compare-verifiers` to the command above for the
+[fixed arithmetic trial](experiments.md#matching-qwen4-drafts-to-plain-decoding).
+It disables bulk copying, which would verify long copies with prefill
+kernels. It still looks for eight-token matches and verifies at most
+seven copied tokens per block.
+The driver sets `QUENCH_QWEN4_VERIFY=rows` for every draft and repeats the
+first draft with `matrix`. It checks `--explain` on each launch. The
+`matrix` name is reserved for that control. Eligibility still compares
+against the first draft, now using rows. Read `plain_diff` separately.
+
+For a second check, build `make build/qwen4_trace.dylib` before the
+window. From the completed JSONL, make a cases file for
+[`tests/qwen4_wide_verify_test.py`](../tests/qwen4_wide_verify_test.py).
+For each case use the header's prompt IDs as `prompt` and the corresponding
+plain control's 257 generated IDs as `reply`. Use the same exclusive
+window for the replay.
+
+```sh
+python3.15 -I tests/qwen4_wide_verify_test.py "$MODEL" build/cases.json build/wide --step replay
+```
+
+After restoring the service, use `--step judge` on those files to
+compare the next 256 positions per case, with eight input IDs per
+block. Check each row's highest-scoring ID against reply positions 1–256.
+This fixes both the prefixes and the width. The draft runs above choose
+widths and discard rejected suffixes. Keep the two comparisons separate.
+
+## Comparing Qwen4 prompt tails
+
+The [short expert comparison](experiments.md#qwen4-experts-on-short-prompt-steps)
+uses the same native library, checkpoint and prompt IDs with two builds
+of `stream_cli`. Build `make build/stream_cli` on `a361f2165674`.
+Keep that executable as `build/stock-stream` **beside the candidate's
+`build/stages.metallib`** so both qualify for the same default verifier.
+The [driver](../tools/prompt_compare.py) checks the device and inode of
+the library beside each real executable, as the engine does.
+
+```sh
+make build/stream_cli build/chat_cli build/stages.metallib
+MODEL=~/models/Qwen4-35B-A3B-abliterated-oQ4-mtp
+DF=~/models/Qwen4-35B-A3B-DFlash2-r12
+python3.15 tools/prompt_compare.py "$MODEL" build/stock-stream build/prompts.jsonl --dflash "$DF" --dry-run
+```
+
+In one [exclusive window](../AGENTS.md), run the Python command
+without `--dry-run`. Leave the verifier and picked-attention overrides
+unset. Use a new output file. Keep the raw output local. It contains
+checkpoint metadata and complete token IDs.
+
+Each process opens one engine at capacity 4,096 and chunk 512. Prompt
+reuse is off. For each of 35 requests, check chunk boundaries and
+record all output IDs and proposal and acceptance counts. The plain
+BF16 and NVFP4 checks digest all 248,320 scores for each of four
+outputs. The DFlash2 check and each embedded MTP request generate 17 IDs.
+Only the latter are timed for comparison. Discard MTP pair zero as
+warmup. Reverse process order for each subsequent pair. Compare only
+pairs with matching outputs, nominal temperature, normal pressure and
+no swap-outs. First-ID time excludes model setup. The process time
+includes opening, all requests and closing. In the CSV, `tails_ms`
+sums first-ID times for twelve prompts of 512 plus 9–63 IDs. `steps_ms`
+uses the same twelve widths in isolation. `other_ms` covers one
+repetitive and three longer inputs. `controls_ms` covers 512, 520, 576
+and 945 IDs.
+
+## Checking fixed choices
+
+Follow [timing schema compilation](#timing-schema-compilation) with
+`--finite` on both invocations. Require 80 rows and four clean pairs
+per case. Only compare accepted inputs. In a separate correctness run,
+check every value of `request("pairs", 5000)` in the [same tool](../tools/schema_bench.py),
+every 32nd entry and the last of `request("prefix", 8192)`, and both
+forms with `oneOf` in place of `anyOf`.
+
+For the [model comparison](experiments.md#choices-of-fixed-values), use
+the [Gemma trial settings](#gemma-tool-properties), including fresh
+processes in reverse order on the second pass. Skip the template control.
+Use Chat with thinking off and send each request once per launch.
+
+- Qwen3 0.6B 4-bit (weights `392e8d466d56`, tokenizer `aeb13307a71a`,
+  SHA-256 prefixes). Request each of 103, 681, 1250, 2000, 4810, 7364,
+  8907 and 9999 with `pairs` above. With `prefix`, request the strings at
+  zero-based indices 13, 256, 2500, 4095, 4096, 4953, 7034 and 8191.
+  Append the JSON spelling to `Reply with this JSON value exactly: `.
+  Set `max_tokens` to 52. For each value use a strict JSON schema named
+  `answer` in three forms, the flat enum in ascending order, `anyOf`
+  and `oneOf`. Leave the schema out of the prompt. Compare parsed values
+  and require the same output IDs as the flat enum on the new build.
+- Gemma 4 E2B. Use `typed` and `union` from the
+  [tool fixtures](../tools/gemma_tool_cases.py). After each `union`
+  also send a copy with `oneOf` replacing `anyOf` (`exclusive`).
+  Use the same grading as for the original tool trial.
+
+Require both builds to refuse a `oneOf` of 1 and 1.0. In the
+[results](../benchmarks/finite-answers-2026-12-27.csv) the outcomes
+are in input case order even in the reversed pass. A dot is HTTP 400,
+0 is wrong, 1 is correct. Hash the ordered list of successful output
+ID arrays as compact JSON.
+
+## Checking tagged replies
+
+Compare `37aeef063173` with the [shared prefix change](experiments.md#large-tagged-choices).
+For the CPU comparison add `--composite` to both invocations in
+[timing schema compilation](#timing-schema-compilation). Require 80 rows.
+The grid has 32 columns, the three tags are decimal digits, and lists
+have two allowed values per field. The last tie duplicates the
+penultimate choice. Check the exact rejection as well as valid replies.
+Keep timing separate from cases where the two builds accept different
+answers.
+
+For model answers run `python3.15 tools/structured_cases.py`. Use the
+[failed tool protocol](#checking-failed-tools), switching to the 64
+emitted requests and streaming an extra `wide:1:first` at the end.
+The generator sets the output limit per case to 16, 24 or 48 IDs.
+Use the tool fixtures as given. Score `text` after stripping outer
+whitespace, and other cases by the decoded JSON value. Count a
+truncation or an unexpected tool call as a miss. Reverse request and
+build order in the second pair. Check all output IDs on unchanged
+cases, including the first four numbers of the 3,000-tag trial. The
+last four numbers were unreachable before the fix.
+
+The separate service check used the Qwen4 35B oQ4 server at the
+original revision with DFlash2 r12, BF16 KV, a 131,072-ID cap and
+prefix reuse on. Skip `tag`. Pair each request as given with the
+same request plus `"tool_choice":{"type":"none"}`. Start with
+`none` on the first request, then alternate. Check counts including
+cached inputs. Keep these results separate from the fresh runs.
+
+## Checking failed tools
+
+Compare `680a4709d8bf` with the [failed tool change](experiments.md#failed-tool-results)
+on the [same Qwen3 and Qwen4 checkpoints](#checking-field-meanings).
+Run `python3.15 tools/tool_result_cases.py` to emit 48 JSON lines.
+Only send the `request` member. Set its model name. Use the same
+Metal library for the two builds and a new private recording directory
+for each server in an [exclusive window](../AGENTS.md).
+
+- Use `--no-autotune --no-reuse --capacity 4096 --chunk 512 --keep-warm 0
+  --temperature 0 --record "$ABSOLUTE_PRIVATE_DIR"`, BF16 KV and the
+  default decoder per checkpoint. Each request disables thinking and
+  limits output to 16 IDs. The calls and their replies are fixtures.
+  No tool runs during the trial.
+- Send each request to `/v1/messages/count_tokens` then `/v1/messages`.
+  Check predicted input length, zero reuse, prompt hash, finish reason,
+  reply and complete output IDs. Stream a repeat of `single:1:failed`
+  at the end. Run once in file order and once in reverse, switching
+  the order of the two builds. Start the first Qwen3 pair on the
+  original build and the first Qwen4 pair on the change.
+- Score exact text after stripping outer whitespace. For a single
+  lookup, check the value on success and the requested fallback on
+  failure. Compare an omitted flag with false and a literal marker
+  with true. For two calls, score the successful value. Switch
+  which call failed without changing either value. The last two
+  examples return the results in reverse order. The controls already
+  say the lookup failed. Count each distinct case once, regardless
+  of how many times the same prompt ran.
+
+In the case CSV, `base_ids` and `change_ids` are the first 16 hex digits
+of SHA-256 over the array of output IDs as compact JSON. The prompt
+hash comes from the recording. In the runs CSV, `unchanged_ms` sums
+the 28 requests that should render identically per launch (omitted,
+false, manual marker and plain error text). Wall and CPU include
+server startup, token counts and shutdown. The two-call CSV includes
+both answers per pair and build, with outer whitespace stripped.
+
+## Gemma tool properties
+
+To repeat the [declaration comparison](experiments.md#gemma-tool-properties),
+use the [four Gemma checkpoints](google-models.md) with Jinja2 3.1.6 and
+tokenizers 0.23.3. Run `make gemma4-chat-test GEMMA4_MODEL=...` on each.
+Generate the [cases](../tools/gemma_tool_cases.py) with
+`python3.15 tools/gemma_tool_cases.py`. Each line has a request and the
+expected argument object. For the template control on these fixtures, take
+the base renderer at `1a98122847b2` and write only a quoted type when the
+property type is absent (empty string) or a list (uppercase Python list
+representation). Check every control prompt against the checkpoint's
+`chat_template.jinja` and compare the IDs with its tokenizer.
+
+Only the smallest checkpoint, E2B, needs a GPU. Its weights and tokenizer
+have SHA-256 prefixes `038e39a37a76` and `cc8d3a0ce364`. Build each
+`quench-server` with the same `stages.metallib`. In one exclusive window
+start fresh processes in base, template, new order, then reverse both the
+builds and cases. Use `--capacity 4096 --chunk 512 --no-autotune --no-reuse
+--keep-warm 0 --temperature 0`, BF16 KV, copy drafts and a private
+`--record` path. Send each request to `/v1/chat/completions` with the model
+ID. Require HTTP 200, a completed call to `choose` and an allowed value,
+then compare the parsed arguments with `expected`. Compare the saved
+prompt hashes and output IDs on the typed controls and across orders.
+In the [table](../benchmarks/gemma-properties-2026-12-27.csv),
+`cases_0_to_7` records correct (1), incorrect (0) and refused (.) in case
+order. Each row sums the token counts of successful requests.
+
+## Unpacking weights for prompt tiles
+
+Reproduce the [prompt tile comparison](experiments.md#unpacking-weights-for-prompt-tiles)
+on a Mac with matrix units. Use two worktrees with the same compiler,
+the same fast-math setting and the same minimum OS. Build
+`make build/stages.metallib build/stage_device.dylib build/stream_cli build/chat_cli`.
+Use one copy of `stream_cli` next to each library and specify its
+corresponding metallib. Run Metal work only in an exclusive benchmark
+window. Recheck the SHA-256 of the inputs and libraries before and after.
+
+1. Use [matrix fixtures](../tests/matrix_kernels_test.py) with separate
+   device contexts and the [dense kernel arguments](../tests/qwen35_dense_tiles_test.py).
+   Seed NumPy with 20261227 plus the zero-based case number. Use BF16
+   activations from standard normal FP32 values times 0.45. For routed
+   projections use `prompt_plan` first, then the activations, and map
+   layer 7 of Qwen4 oQ4. For the rest use `make_bank` after the inputs.
+   Validate all words including FP32 partial sums and check guard rows.
+   Also run `qwen35-prefill-test`, `qwen35-formats-gpu-test`,
+   `ggml-experts-gpu-test` and `stage-test`.
+2. For [kernel times](../benchmarks/staged-screen-2026-12-27.csv)
+   run the following in order, repeating each dispatch in one command
+   buffer with barriers. Run one warm-up, then rotate the order of the
+   seven libraries and repeat in reverse. Compare paired GPU durations.
+   Use the geometric mean of the seven Q4 median ratios. Require at least
+   seven nominal pairs per shape, reject a median regression over 3.5%
+   on any shape and prefer scalar within 0.4 percentage points.
+
+   | Case | Inputs × outputs | Rows | Repeats |
+   | --- | --- | ---: | ---: |
+   | Dense gate/up, dual tile | 2,560 × 9,216 | 512 | 2 |
+   | Dense down | 9,216 × 2,560 | 512 | 4 |
+   | Dense linear | 2,560 × 4,096 | 512 | 7 |
+   | Dense gate/up, row tile | 2,560 × 9,216 | 93 | 5 |
+   | Routed gate/up | 2,048 × 512 | 512 | 3 |
+   | Routed down | 512 × 2,048 | 512 | 3 |
+   | Short routed gate/up | 2,048 × 512 | 32 | 6 |
+   | Q8 dual gate/up | 2,048 × 512 | 512 | 24 |
+   | Q8 down | 512 × 2,048 | 512 | 36 |
+   | Q8, four K partitions | 8,192 × 256 | 128 | 32 |
+
+   Use groups of 64 except for Q8 gate/up and down (128). The CSV names
+   are the original (`base`), shared scalar extraction (`scalar`), binary16
+   with a shift per code (`paired`) or a shift per byte (`packed`),
+   integer pairs (`ushort`), byte vectors (`byte`) and BF16 extraction
+   for Q4 (`bfloat`). Pair 0 is the warm-up.
+3. For [end-to-end results](../benchmarks/staged-trials-2026-12-27.csv)
+   render the rename task from [mlx_lm_compare](../tools/mlx_lm_compare.py)
+   over `src/tokenizer.c`. If the tokenizer skips the requested count,
+   target 16 more and take the first requested IDs. Use plain decoding,
+   BF16 prefill and KV, capacity 8,192, chunk 512, no reuse or parking.
+   Pair 0 records 19 output IDs with all vocabulary scores. Time the
+   winner and base in fresh processes with alternating launch order.
+   Within each process, step through the prompt lengths in ascending
+   order. Prime each prompt with three output IDs, then ask again with
+   64 on dense 4B and 32 on the two routed models. Check every ID,
+   including repeats. Sum warm first-ID times per process and compare
+   paired ratios. Require nominal thermal state, normal memory pressure
+   and no swap-outs on both sides. CPU and wall time cover the whole
+   process and repeat on each row. The weight manifest hash uses Python
+   `json.dumps` with sorted keys on the map of safetensors file names
+   to their SHA-256 digests.
+
+## Glimmer affine projection costs
+
+To reproduce the [December 27 experiment](experiments.md#glimmer-affine-projection-costs)
+use the 48 GiB M5 Max on macOS 27.3, engine `d6edd871579a`,
+Python 3.15.3 with NumPy 2.5.5 and MLX 0.32.5. The measured Metal
+library had SHA-256
+`a9f47a1db4cec3f3a3156a8b8bffde8d608db05bd1e59cdd71be78124e009440`.
+Build `make build/stage_device.dylib build/stages.metallib` first.
+Check the selector on the CPU, then pause consumers and drain the
+server before the second command in an exclusive window.
+
+```sh
+python3.15 tests/glimmer_affine_cost.py --dry-run
+quench-build benchmark --consumers-paused -- python3.15 tests/glimmer_affine_cost.py --output prices.csv
+```
+
+The [driver](../tests/glimmer_affine_cost.py) uses synthetic BF16
+activations, random packed weights, groups of 64 and the engine's
+dispatch rules. It discards one pass after checking output guards,
+finiteness and coverage. Each of eight formats then takes each slot
+twice, once per direction. Within a shape, row counts shuffle each
+round with a fixed seed. One submission covers 24 distinct matrices
+for `kv`, four for `query` (also the attention gate) and `out`,
+and one for each other shape. Divide both intervals by that count.
+At 512 rows, `gate_up` times a fused pair and `separate` times a pair
+followed by the activation. At smaller widths `gate_up` times one
+projection. The head skips 512 rows.
+
+In the [summary](../benchmarks/glimmer-affine-costs-2026-12-27.csv)
+group samples by role, rows, table and bits. Count `nominal` samples
+with zero thermal readings, normal pressure (1) and no swap-outs.
+Report median Metal and synchronous host intervals (`gpu_us`,
+`wall_us`) for those samples, and median GPU time over all rounds
+(`all_gpu_us`). Match nominal samples to nominal Q4 BF16 in the same
+role, row count and round. Report that count (`q4_pairs`), the median
+of GPU time ratios (`ratio`) and strict improvements (`wins`).
+All 4,608 samples qualified. The routed job took 31.00 s wall and
+14.19 s CPU with 8.22 GiB peak sampled process-tree RSS, including
+fixture setup.
+
+## GGUF verification rows
+
+The [December 27 comparison](experiments.md#unpacking-gguf-verification-rows)
+used macOS 27.3, baseline `ad599893e016` and the same binaries
+beside each shader library. Use the [two IQ3_S files and their
+drafts](experiments.md#december-25-2026-the-published-iq3_s-files-of-qwen38-27b-and-muse-glimmer).
+Draft manifest prefixes were `603fcb705ff4bbea` for Glimmer and
+`dee8dec9d1d61dcc` for Qwen3.8. Use one exclusive window on an
+otherwise idle GPU. Compare only matched pairs with normal memory
+pressure, no swap-outs and nominal thermal readings throughout the
+samples. Retain all other samples in the tables.
+
+1. Run the shared [row and affine checks](#short-projections-with-bf16-inputs).
+   For the packed cases, map each packed matrix in file order in
+   Glimmer layers 0, 1 and 36 and Qwen3.8 layers 2, 18 and 36. Use
+   NumPy's default generator seeded with 171779 for eight standard
+   normal rows at each distinct input width, ascending, including
+   768. Round to BF16. Add a 272 × 768 matrix from
+   [blocks_of](../tests/ggml_experts_gpu_test.py) for each type,
+   leaving eight untouched elements on either side of each output
+   row. Compare all BF16 outputs for widths 1 through 8. For the
+   byte conversion alone, check all 65,536 pairs of unsigned bytes.
+2. Time only the real matrices, one model and width per command
+   buffer with barriers. Use widths 2 through 5. Rotate the ten
+   builds through all starting positions, then use the reverse orders.
+   Discard round −1. For each model take the median paired ratio
+   of total GPU time over those four widths, requiring at least six
+   good rounds. Reject a slowdown of 0.6% or more per model or over
+   3.2% per width. Rank by geometric mean of the model ratios and
+   prefer the simpler code within 0.3 percentage points.
+3. For each model run the four [short projection prompts](#short-projections-with-bf16-inputs)
+   with BF16 prompts and KV, 512-ID chunks, capacity 8192 and no
+   reuse or parking. Use `xhigh` for Glimmer and disable thinking for
+   Qwen3.8. Check 33 output IDs each, plain and at a five-row cap,
+   with the seeded proof case. Save Glimmer's scores. Interrupt a
+   37-ID proof at nine, run eight IDs of module and resume. Alternate
+   fresh launches at 65 greedy IDs per prompt, six pairs for Glimmer
+   at cap 5 and four each at cap 16 for Glimmer and cap 8 for Qwen3.8.
+   Fixed output counts can pass stop tokens. ID digests use SHA-256
+   of Python's default JSON object of case names to ID arrays in order.
+4. Separately use the Glimmer HTTP server at cap 16 and chunk 256 for
+   [the inventory exchange](../tests/muse_glimmer_draft_http.py) and
+   the [nine short questions](#glimmer-effort-check) with low effort.
+   Both use natural stops. Launch-level fields repeat on each HTTP row.
+
+## Short projections with BF16 inputs
+
+For the [December 27 experiment](experiments.md#keeping-short-projection-inputs-in-bf16)
+build `2aa0cf321373` and the new library as in the
+[routed Q4 comparison](#comparing-routed-q4-products). Keep one set of
+executables, next to each library. Follow the same rules for thermal state,
+swap and the exclusive GPU window. Keep input and output IDs private.
+
+1. Run [verify_rows_test.py](../tests/verify_rows_test.py) and
+   [affine_kernels_gpu_test.py](../tests/affine_kernels_gpu_test.py)
+   against the new library. Compare the two-output kernels with
+   `affine_vector` at each width from 2 through 8. Check groups of 32,
+   64 and 128 and extra words beyond the output. Keep original byte
+   offsets for the following mapped matrices, in this order.
+   - Qwen4 oQ4, 8 bits. Use layer 0 linear attention QKV, Z and
+     output, then layer 3 attention query, key and output.
+   - Glimmer 30B oQ4e, 4 bits. Use layer 0 gate and up, layer 23
+     down, layer 0 query, layer 24 output and layer 0 key.
+2. For the [isolated runs](../benchmarks/projection-rows-micro-2026-12-27.csv),
+   seed NumPy with 9142370 and draw 8 rows of standard normal inputs at
+   K = 512, 1536, 2048, 4096, 6656 and 19968 in order. Round to BF16.
+   Use one command buffer with barriers per measurement. Repeat the
+   six projections nine times for Qwen4, three for Glimmer. Use
+   widths 2–4 and 2–5 respectively. Rotate the nine libraries through
+   all starting positions, then reverse the orders. Discard pair 0.
+   Compare median paired ratios for the sum at 3 and 4 rows on Qwen4
+   and 2 through 5 on Glimmer. Rank by their geometric mean, requiring
+   six nominal pairs per sum, less than 0.8% regression per model and
+   at most 3.5% per width. Prefer a simpler loop within 0.4 percentage
+   points. The variants are described in the experiment.
+3. For Qwen4 use steps 4–6 of the [routed trial](#comparing-routed-q4-products).
+   For Qwen3 0.6B 4-bit, take the first 2–5 IDs of its module prompt,
+   no thinking. Dump scores for 12 greedy steps per input.
+4. For Glimmer use `mlx-community/Muse-Glimmer-1.5-30B-oQ4e` and
+   Meta's INT4 assistant (file manifests `65670994b5b3d2c1` and
+   `603fcb705ff4bbea`), BF16 prompt and KV, chunk 512, capacity 8192,
+   `xhigh`, five target rows at most, no bulk copies, reuse or parking.
+   Use proof, module and reason in [CASES](../tools/router_bench.py).
+   For copy use the following Python expression.
+
+   ```python
+   "Reproduce these rows exactly, in their existing order. No introduction.\n" + "\n".join(
+       f"case {i:03d} : tank[{i%21}] = {3+i*7};" for i in range(42))
+   ```
+
+   Compare `row_file` and all IDs at 33 outputs each, plain and assisted.
+   Sample proof at temperature 1, top 64, top-p 0.95, seed 63879.
+   Then time 65 greedy IDs each, assisted, in six fresh process pairs.
+   Alternate the launch order. The fixed budgets include reasoning and
+   may pass a stop ID. They test generation speed and exact arithmetic.
+
+## Comparing routed Q4 products
+
+The [routed expert trial](experiments.md#unpacking-routed-q4-weights)
+compares `5b5c29a3d298` with a change to the routed projections in
+`src/stages.metal`. Build `build/stages.metallib`, `build/stage_device.dylib`,
+`build/chat_cli`, `build/stream_cli` and `build/quench-server`. Use a fresh
+directory per library. Put the identical stream and server executables
+beside each library as [verifier selection](#comparing-verification-arithmetic)
+depends on the path. Use the 35B oQ4 checkpoint (`4a310e4f2c6c0590`) and
+DFlash2 r12 (config `62812584d0cb`), with automatic verification.
+
+1. Run the stage checks in an [exclusive GPU window](../AGENTS.md).
+   `StageTest.test_routed_q4_matches_separate_projections` compares
+   both down kernels and the intermediate BF16 values against the
+   separate projections of the same odd-offset data.
+2. For the isolated comparison map gate, up and down including scales
+   and biases from `mlp.switch_mlp` at layers 0, 7, 19 and 31 with
+   their original byte offsets. For each width 1–8 compare all BF16
+   results at eight sets of routes per library. Include disjoint
+   routes, identical expert sets in different orders and partial
+   overlaps. Use NumPy generator seed 20261227 for the inputs and
+   routes. Guard each output with 64 extra BF16 words.
+3. Time one submission of 40 successive gate/up and down dispatch
+   pairs, with a barrier between dispatches. Cycle through the four
+   mapped banks. For rows 1, 3, 4, 6 and 8 use the combined down
+   kernel and at three also test parallel down. Per width, cycle
+   through seven starting positions then reverse each order.
+   Exclude pair 0 for warm-up. Compare the sum of GPU times for
+   widths 3, 4, 6 and 8 with combined down. Discard candidates with
+   a median paired loss above 2.5% on any of the six shapes.
+   Test the winner on complete generations separately.
+   In the CSV, `scalar` shares the old products, `lanes` uses byte
+   vectors, `masks` uses paired integer masks, `packed` uses exact
+   binary16 extraction, `byte` masks the packed bytes and `pair`
+   shares loads for adjacent rows with equal expert IDs.
+4. Use the [draft prompts](../tools/router_bench.py) in `CASES` order
+   with thinking off and `tests/stream_cli.c`. No reuse or parking,
+   chunk 2,048, capacity 8,192. Use 257 output IDs per prompt with
+   r12 at up to eight rows and BF16 KV. Separately use 129 output
+   IDs for module, reason, prose and copy with MTP and NVFP4 KV.
+   Use one warm-up pair, then alternate launch order in fresh
+   processes. Compare every output ID and draft count. Sum prompt
+   to first ID, decode wall and decode GPU intervals separately.
+   Process wall, CPU and peak footprint include opening the engine.
+   The ID hash is the first 16 hex digits of SHA-256 over the output
+   arrays keyed by prompt as compact, sorted JSON.
+5. For score equality, use plain BF16, capacity 16,384 and the first
+   6, 31, 1,023, 2,051, 4,097 and 8,193 IDs of the repeated copy
+   prompt. Compare all 248,320 scores at each of 32 steps. With
+   r12 sample letter for 64 IDs using seed 42, temperature 0.7,
+   top 20, top-p 0.95, presence 1.5 and repetition 1.2. Pause after
+   19 IDs, run proof for 12 and resume. Compare the joined output
+   with uninterrupted generation and repeat with prefix reuse.
+6. For HTTP run [coding_bench.py](../tools/coding_bench.py) with all
+   four prompts and its normal limits. Use `--capacity 32768 --chunk 2048
+   --kv-cache bf16 --no-autotune --keep-warm 0 --dflash DRAFT
+   --dflash-max-rows 8 --bulk-copy` and `--record` in a new absolute
+   directory. Compare the recorded IDs, text, reasoning and finish
+   reasons on both sides. Reverse the launch order for pair 2.
+
+Use only pairs with nominal thermal readings at both process endpoints,
+normal pressure and no new swap-outs. For the fixed lengths also require
+nominal readings at every request endpoint. For the isolated timings
+check thermal state on both sides of each submission.
+
+
+## Verifying target repetition penalties
+
+For [the penalty trial](experiments.md#repetition-on-speculative-targets)
+compare `477a00989366` and the patch with the [target sampler setup](#timing-the-target-sampler)
+and the same 128-row host file. Build each revision's own host driver.
+Use the Qwen4 35B oQ4 with MTP (`4a310e4f2c6c0590`) and Inkling-2
+Mini 4-bit (`d4d698423dbec738`). Leave the verifier on automatic.
+Both CLIs must see the same adjacent Metal library.
+
+- Add `--repetition` to the [GPU checker](../tests/target_sampling_gpu.py)
+  for 26 plain requests per checkpoint. To test the old build, draw
+  twice from each captured row with the same uniform and actual past IDs,
+  once with the requested factor and once with factor 1. Compare the ID
+  to both. Only compare score bytes between builds on the controls.
+- For timings, take `penalty`, `top-k-20`, `full`, `repeat-first`,
+  `repeat-short` and `repeat-wide` from `cases(build, model, True)`,
+  in that order per prompt. Use 32 IDs, drafts on, BF16 KV, no dumps.
+  Follow the same paired order and exclusions as below. The first
+  three settings per prompt make up `control`, the other three
+  `repeat`. Each sum covers six requests. Hash the output arrays
+  keyed by case name as compact JSON with sorted keys using the first
+  16 hex digits of SHA-256. The host hash covers the nine driver hashes
+  keyed by setting.
+- Separately exercise Qwen4 MTP with BF16 and NVFP4 KV, DFlash2 r12
+  with BF16 and Inkling DSpark with BF16. Use all eight repetition cases,
+  interrupt the first wide reply at 11, run eight IDs on the other
+  prompt, resume and compare with the uninterrupted reply. Use
+  `hold=3` on the second short case for constrained redraws. Repeat
+  that prompt with reuse for 12 IDs at factors 1, 1.2, 1.2, 1.
+  In an untimed probe log each penalized target call's inputs and
+  result. Check both bitsets plus accepted IDs against the prompt and
+  output prefix, rebuild the masked distribution by stable sort, and
+  replay the [acceptance and residual draws](https://proceedings.mlr.press/v202/leviathan23a.html).
+  Compare output IDs with the uninstrumented executable.
+
+For the HTTP check set `--repetition-penalty 1.2 --capacity 4096
+--kv-cache nvfp4 --no-autotune --keep-warm 0` and give `--record` an
+absolute directory. Use greedy chat, presence 0, seed 42,
+`enable_thinking: false` and at most 48 IDs. For each of four short
+copies, four field lookups, a number sequence, a product and a strict
+two-field JSON object, send 1, 1.2 and then omit the factor. Compare
+prompt hashes, output IDs, content and finish reason. Score trimmed
+text by exact match and JSON by parsed equality.
+
+## Timing the target sampler
+
+The [target sampler trial](experiments.md#ordering-the-target-distribution)
+uses two separate measurements.
+
+1. For the CPU measurement, capture every sixteenth row starting at
+   zero from each 256-position `rows-*.npy` [verification replay](#comparing-verification-arithmetic),
+   in prompt order. Concatenate the eight runs into a headerless file of
+   128 × 248,320 little-endian BF16 logits (SHA-256 prefix
+   `164f8ac2e3024593`). Run `make build/target_sampler_bench` and
+   `build/target_sampler_bench ROWS.bf16`. On `e5b29adf2019`, copy the
+   same bench source and link the old target and stream sampler objects
+   and `score_groups.o`. Check all nine ID hashes. The driver times
+   only the draws, with no shortlist or draft proposal. The host CSV
+   gives µs per draw and wall time, CPU and peak RSS for the whole
+   process including the file read.
+2. For generation, build `build/stream_cli`, `build/chat_cli` and
+   `build/stages.metallib`. Keep both stream executables beside the
+   same library so automatic Qwen4 verifier selection is identical.
+   [The GPU checker](../tests/target_sampling_gpu.py) takes the model
+   directory and, for Inkling-2, `--inkling`. First use `--dry-run`.
+   In an [exclusive window](../AGENTS.md), run
+   without that flag for plain BF16 score capture and full-sort replay.
+
+For timing, pass `cases(build, model)` to `run_session` in order,
+without the dumps. Use BF16 KV, capacity 2,048, chunk 512, parking
+off and the stream CLI's default drafts. Each of the two prompts has
+nine settings at 48 generated IDs each. Check all output IDs and
+proposal and acceptance counts. For both measurements use fresh
+processes. For generation do one pair on Inkling-2 and one on Qwen4
+at each repetition. Exclude pair zero for warm-up and reverse the order on
+each of six pairs per model. Keep a pair only if both launches have normal
+pressure, nominal thermal readings at every recorded endpoint
+and no new swap-outs.
+
+The generation CSV sums the engine's time to first ID and decode time
+for each request. `penalized` covers the ten requests with presence
+and either no top-k or k = 512. `top_p` covers two with top-p alone.
+`controls` covers the remaining six with k = 20, k = 64 or a full
+unpenalized draw. Columns ending in `_2_ms` sum one setting across
+the two prompts. Decode time excludes the first ID. Process wall and
+CPU include opening and closing the engine. Peak is lifetime physical
+footprint. Metal and scratch give the largest reported allocations
+within the launch.
+
+## Timing full-distribution draws
+
+For the [ID-order run](experiments.md#sampling-in-id-order), repeat the
+[penalties protocol](#timing-both-sampling-penalties) against
+`9b6e406706db`, replacing `--penalties` with `--full` on the CPU driver.
+Use the same two pinned prompts, server flags and six alternating pairs.
+Send `cases(full=True)` from [the checker](../tests/penalty_gpu.py) and
+pass `--full` to both its dry run and its independent GPU check.
+
+Each launch now serves 16 requests. `hot` sums the ten without top-k
+or a nucleus cutoff. Two of those use min-p. `bonus` sums the two top-64
+requests with negative presence. `control` sums the four remaining
+top-64 requests with and without min-p. The last group also checks that
+the previous optimization for nonnegative presence still works.
+
+The separate `full-640` CPU rows use 640 draws per case. They give the
+two selected revisions from a three-way rotation including a version with
+only the shorter scan. The order rotates three times, then repeats with
+each order reversed. These runs used the Mac CPU with an idle server.
+The primary 80-draw and HTTP comparisons ran in the exclusive window.
+
+## Timing both sampling penalties
+
+Use the same [CPU driver](../tests/logit_sampler_bench.c) on both
+revisions. Build each revision with its own link rules. For the
+[December 27 comparison](experiments.md#grouping-penalized-scores),
+the baseline was `53873704294e`. Run six fresh pairs of each command,
+reversing the order each pair.
+
+```sh
+make build/logit_sampler_bench
+build/logit_sampler_bench 80 --penalties
+build/logit_sampler_bench 80
+```
+
+Check every ID hash. The first batch (`both`) starts from 4,096 prompt
+IDs. The second (`standard`) starts empty. Each column headed by the
+vocabulary size gives the mean ns per draw over all 80 draws after four
+warm-ups. The digest covers the ordered array of vocabulary, case and
+ID hash triples.
+
+Use [the same Qwen3 weights and server flags](#checking-field-meanings)
+for the HTTP check, with one absolute recording directory per process.
+Build `all build/stages.metallib build/chat_cli build/stream_cli` and run
+`python3.15 tests/penalty_gpu.py "$MODEL" --dry-run` before reserving the GPU.
+Send each body from [`cases()`](../tests/penalty_gpu.py) in order with
+`model` added, in six alternating pairs of fresh servers. Verify the
+settings in the server log, zero reuse, the prompt hash, input and output
+counts, every output ID, text and finish reason. The digest covers those
+fields in case order, starting each row with the prompt label and mode.
+Both digests use SHA-256 of compact ASCII JSON without a newline.
+
+HTTP times include opening a connection through reading the entire reply.
+`hot` sums mixed, negative and min-p across both prompts. `all` sums the
+untruncated draws with both penalties and `control` sums top-k, repeat
+and plain. Process wall time includes startup, requests, a 200 ms drain
+delay and shutdown. CPU time and peak resident bytes come from `wait4`.
+Check thermal state, memory pressure and swap-outs around each process.
+
+In the same [exclusive window](../AGENTS.md), run the script without
+`--dry-run` on the candidate. It needs NumPy. This separate check draws
+80 IDs even past a stop, replays each from the full BF16 row, and checks
+the interrupted and resumed replies. Keep score dumps out of timings.
+
+## Timing constrained token selection
+
+Use the [same two checkpoints and server flags](#checking-field-meanings)
+as the field test. For the [December 27 comparison](experiments.md#skipping-rejected-token-prefixes),
+build both revisions with the same `tests/mask_bench.c` and its link rule
+in `mk/structured_output.mk`. The original was `8c9e045`. Keep assertions on.
+
+```sh
+make build/mask_bench build/logit_sampler_bench
+build/mask_bench "$MODEL" > answers.bin 2> timings.csv
+build/logit_sampler_bench 80
+```
+
+Alternate the launch order in eight fresh CPU pairs per vocabulary and
+four pairs of the unrestricted sampler. Compare `answers.bin` byte for
+byte. It holds the mask words and the three ID sequences per case. Check
+all 18 unrestricted ID hashes too. After the one-time vocabulary setup
+in ms, each timing row gives the case, vocabulary, allowed count, calls
+per stage and mean µs for mask construction, greedy search, a seeded
+stream draw and a Qwen4 target draw. The row uses 512 repeating positive
+BF16 values and top-k 20, top-p 0.9, temperature 0.7. These are CPU costs
+when a first pick is refused. They exclude the forward pass.
+
+For HTTP, use four fresh pairs per model with identical Metal libraries.
+Run the [server](server.md) and GPU checks in an [exclusive window](../AGENTS.md).
+Use zero-based entries 0, 1, 8, 11, 12 and 15 from `cases()` in
+`tools/schema_prompt_cases.py`, each with `body("default", ...)` then
+`body("on", ...)`. For entries 1, 8 and 15 set temperature 0.6, top-k 20,
+top-p 0.95, presence penalty 0.15 and seed 17. Finish with “Name six
+rivers in Europe and give one fact about each.” twice without a schema,
+thinking off, 64 output tokens, top-k 20, top-p 0.95, seed 17 and
+temperatures 0 then 0.6. Compare prompt hashes, counts, all output IDs,
+text, stop reasons and scores. HTTP times sum the requests in each group,
+including connection setup. Launch wall time includes startup, probes
+and shutdown. The server digest hashes the compact JSON array of the 14 output ID arrays. CPU and peak RSS come from the child process. RSS excludes
+some GPU allocations and cannot establish total model memory use.
+
+For an independent greedy check, build `build/chat_cli build/stream_cli
+build/stages.metallib` and run `python3.15 tests/constraint_gpu.py "$MODEL"
+--copy-gram 8 --max-tokens 160 --check-scores` in that window. It also
+checks seeded replies, drafted blocks and a pause/resume.
+
+## Comparing picked attention
+
+Build `make stage-probe build/quench-generate build/chat_cli` on the Mac.
+Keep each revision's `build/stages.metallib` under a different name.
+Use the same native probe, generator and Python 3.15 environment with
+NumPy and MLX for all runs. Check every fixture on the CPU first.
+
+```sh
+python3.15 tools/picked_attention_bench.py partials.jsonl before.metallib single.metallib --dry-run
+```
+
+Repeat without `--dry-run` in the [exclusive window](../AGENTS.md).
+The driver compares all bytes, including empty partitions, after a warmup
+and after 17 timed submissions. Reject a maximum absolute error above 1e-5 for normal inputs or 1e-3 for extreme scores on the sampled heads. Each submission repeats the same dispatch
+24 times for up to three rows and 12 otherwise, with barriers between
+writes. Compare medians per dispatch. GPU time is the Metal interval.
+Wall time covers encoding through completion. CPU time is the process
+clock around the submission. The double-precision check combines the
+partial numerators and normalizers for heads 0, 7, 8 and 15 of the first
+and last rows, then compares with a direct softmax over the chosen keys.
+
+For the [December 27 comparison](experiments.md#sharing-the-qwen4-attention-loop)
+we used four libraries in the order before, shared, single, split. Rotate
+the sequence before, shared, split, single by adding one to each index
+modulo four each round. The two-library command above alternates order.
+A mismatch fails the probe after saving the results for diagnosis.
+
+For model checks use the [same Qwen4 weights](#checking-field-meanings).
+Render one user message with `enable_thinking` false using `build/chat_cli`.
+The following Python builds the two prompts.
+
+```python
+def prompt(mtp):
+    task = ("Write a Python function to parse this log, find anomalous records and test it." if mtp
+            else "Identify any missing numbers and summarize the log in 15 sentences.")
+    lines = (f"Sample {i:04d}: pH {65+i%11:d}/10, temperature {22+i%5} C, nitrate {3+(i*7)%31} mg/L.\n"
+             for i in range(195 if mtp else 109) if i % 39 != 5)
+    return "These are numbered water readings.\n" + "".join(lines) + task
+```
+
+Use fresh `build/quench-generate MODEL --ids-stdin --tokens 257 --chunk 2048
+--no-autotune --kv-cache PRECISION --metallib LIBRARY` processes. Test
+`bf16` and `nvfp4` separately. Add `--mtp 0` for the 3,201-ID prompt
+and leave the default depth of two for the 5,704-ID prompt. Check all
+257 generated IDs within each workload. Decode rate uses 256 IDs over
+decode wall time. First-ID time excludes load and setup. CPU time and
+peak footprint cover the child. The CSV hashes compact JSON arrays of
+IDs using SHA-256. Check thermal state, pressure, swap-outs and accuracy
+before reporting performance.
+
+## Checking field meanings
+
+Use `python3.15 tools/schema_prompt_cases.py` to write 80 JSON lines
+per checkpoint. Keep `expected` out of the request. In an
+[exclusive window](../AGENTS.md), run one local server at a time
+with `--no-autotune --no-reuse --capacity 4096 --chunk 512 --keep-warm 0
+--temperature 0 --record "$ABSOLUTE_PRIVATE_DIR"`. Use a fresh recording
+directory for each model. Send each `request` in order with the served
+model name added to `/v1/chat/completions`. The four modes rotate within
+each case. All use greedy decoding, seed 70, thinking off and an 80-token
+limit. Check for a normal stop and zero reuse. Parse the answer, check
+the exact two keys and membership in their enums, then compare each
+value to the answer key. Score both fields together as one correct case.
+
+The [December 27 run](experiments.md#showing-the-reply-schema-to-the-model)
+used BF16 KV on a 48 GiB M5 Max running macOS 27.3. Pin the weights by
+concatenating the lowercase SHA-256 hex digests of the safetensors files
+in filename order without separators and hashing that ASCII string with
+SHA-256. The tokenizer column gives the first 16 hex digits of its SHA-256.
+
+| Checkpoint | Weight fingerprint | Tokenizer |
+| --- | --- | --- |
+| `Qwen3-0.6B-4bit` | `94e2b4b5e11ca6a622562b421ef85d8fbcd496dab5c9fc71f8eb96390e43b14d` | `aeb13307a71acd8f` |
+| `Qwen4-35B-A3B-abliterated-oQ4-mtp` | `875a36d8a048d149db7dee9c2f62a18eb04660a9e5c34fccdbc8d6ed25b2f345` | `0962a705e31bbe4a` |
+
+In the CSV, `ms` measures from before opening the HTTP connection to the
+last byte of the response. The prompt hash is the recorder's first eight
+SHA-256 bytes over the prompt IDs. `output_sha256` hashes the compact JSON
+array of generated IDs, with no spaces or newline. Compare complete ID
+arrays and prompt hashes for default against off, and on against manual.
+Keep recordings private.
+
+## Timing schema compilation
+
+Build `make build/json_grammar_test` at both revisions on the same Mac.
+Keep separate copies as `$BEFORE` and `$AFTER`. Run the
+[driver](../tools/schema_bench.py) from the candidate checkout.
+
+```sh
+python3.15 tools/schema_bench.py "$BEFORE" "$AFTER" --dry-run
+```
+
+Repeat without `--dry-run` inside the [exclusive benchmark window](../AGENTS.md)
+and save the driver's standard output as CSV. Each arm gets one untimed
+smoke test. Four pairs per case alternate process order. Require all 88
+rows, matching input and output hashes, and paired nominal thermal state,
+normal pressure and no swap-outs. Compare medians for wall and CPU time
+separately. Use the maximum of the child peak resident sizes (bytes on macOS).
+The timed child reads a prebuilt `[schema, texts]` line, compiles the schema
+and tests the texts. The small control repeats its line 500 times per child.
+`numbers` interleaves the integers 0 through n² − 1 by residue modulo n in
+n required tag enums. `overlap` repeats one value in the last two choices.
+
 ## Reading the trial data
 
 Start with [reproduction and exclusions](archive/engine-audit.md#reproducing-the-service-trials). The file dates mark the series. Use the recorded build, prompt and timing boundary to identify a comparison. Keep excluded attempts for correctness and exclude the whole affected pair or round from speed comparisons.
 
 | Data | Compare within | Common mistake |
 | --- | --- | --- |
+| [Five Qwen4 drafts](../benchmarks/qwen4-drafts-2026-12-27.csv) | Match draft to r12 within prompt and round. | Use the [matched subset](experiments.md#five-qwen4-dflash2-checkpoints) for each comparison. |
+| [Qwen4 narrow schedules](../benchmarks/qwen4-narrow-2026-12-26.csv) | Match prompt and round. | Separate [profile timings](experiments.md#narrow-qwen4-verification-schedules) from ordinary runs. |
+| [Qwen4 16-row verification](../benchmarks/qwen4-verify16-2026-12-26.csv) | Match case and pair. | Exclude [reference proposals](experiments.md#reference-proposals) and check how many wide passes ran. |
 | [Qwen4 verification widths](../benchmarks/qwen4-width-2026-12-26.csv) | Pair each policy with stock on case and round. | [Exclude divergent outputs](experiments.md#trained-qwen4-verification-widths) and separate repeated text. |
 | [Qwen4 single rows](../benchmarks/qwen4-rows-2026-12-26.csv) | Match case and pair, including all IDs. | Check [single-row counts](experiments.md#trained-qwen4-single-row-routing) before crediting the policy for throughput. |
 | [Trained Qwen4 router](../benchmarks/qwen4-trained-2026-12-26.csv) | Match case and pair. Read `learned` as calibrated. | Check [actual MTP use](experiments.md#trained-qwen4-dflash2-and-mtp-router) before attributing speed to the trained score. |
@@ -342,6 +1428,176 @@ quench-build benchmark --consumers-paused -- python3.15 tools/adapter_bench.py "
 The default workloads use native chat rendering for code, arithmetic and repeated text. Pass `--ids FILE` with a JSON object mapping workload names to ID arrays for fixed fixtures or Qwen3.5. Omit `--compare` for plain generation. The harness hashes weights, the binary and Metal library before timing, alternates fresh processes in reverse order each round and records all prompts, outputs, thermal codes, swap counters, footprint, setup, prefill and decode. It exits nonzero on any ID mismatch. Inspect mismatches and host counters before using a timing result.
 
 Run `make engine-abi-test` to verify the profiling bindings. For Qwen4 diagnostics, `tools/profile_prefill.py MODEL IDS --count 65536 --trace --kv-cache nvfp4 --dflash DIR` writes tab-separated `prefill` records to stderr for every chunk. Each interval is attributed to its first kernel. Profiling changes scheduling and disables PLE overlap. Measure normal client latency separately.
+
+### Gemma 4 on source and documentation
+
+[The December 27 study](experiments.md#gemma-4-on-twelve-fixed-continuations)
+uses the 4-bit 12B Unified file. Pin both the model and the repository
+revision. The run used MLX 0.32.5, mlx-lm at `0d4d3d04f8ab7ce4a51e7209e8615755a48ba94d`, NumPy 2.5.5
+and tokenizers 0.23.3. SHA-256 prefixes were `0d58feed0c98a69c`
+and `5b00a1bcb596ce6e` for the two safetensors shards,
+`fbc1c1cb48ed86ec` for the config and `cc8d3a0ce36466cc` for the
+tokenizer. Use a new scratch directory
+on each run. None of the score files belong in Git.
+
+```sh
+python3.15 tests/affine_reader_test.py
+make build/qwen35_cli build/stages.metallib
+REV=00eb49c5707ebb017c4c50a5f1a1465fbcb4dd4b
+D=build/gemma-continuations
+mkdir "$D"
+python3.15 tests/gemma4_continuations.py corpus "$MODEL" "$REV" "$D/inputs.npz"
+VECLIB_MAXIMUM_THREADS=2 STEPS=64 python3.15 tests/affine_oracle.py truth \
+  "$MODEL" "$D/inputs.npz" "$D/truth.npz"
+```
+
+Drain requests and pause consumers for this [GPU step](../AGENTS.md#quench-working-guide).
+
+```sh
+quench-build gpu --consumers-paused -- env STEPS=64 python3.15 tests/affine_oracle.py decode \
+  "$MODEL" "$D/inputs.npz" build "$D/scores.npz"
+```
+
+Back on the CPU, run the comparison.
+
+```sh
+python3.15 tests/gemma4_continuations.py judge \
+  "$D/inputs.npz" "$D/scores.npz" "$D/truth.npz"
+```
+
+The [corpus](../tests/gemma4_continuations.py) starts each file at its first byte. For each of six prefix
+lengths (51, 173, 541, 1,025, 1,551 and 2,137 IDs, including BOS),
+one document and one source file supply 64 further IDs. The SHA-256
+of the 12 complete sequences concatenated as little-endian 32-bit
+IDs was `ebd3b372300045088f4cfbf8d91d118a70964985c84b88b9a169400934ab72f3`.
+Both kernels score the same next ID at each position with the true
+preceding IDs, capacity 8,192, chunk 2,048, BF16 KV and no drafts.
+The first score per file is from prefill and must match exactly.
+The other 756 scores count equally. The judge prints the negative
+log probability (NLL) of the actual ID in nats and the number of
+correct top guesses alongside the distance from the CPU FP32 pass.
+
+The raw cases of December 22 used different continuations, generated
+by the row kernels. To reproduce them, read the inputs of
+[the original test](../tests/qwen35_decode_accuracy.py) at
+`58252664d35a58d4b6161aa180e995c386ab7cec`, including the versions
+of `docs/*.md` at that commit. Use the same revision for the chat
+prompts in [the MLX driver](../tests/muse_glimmer_oracle.py). The
+four lengths were 25, 28, 1,462 and 4,058. Keep the current raw
+test separate. Its input changes when those documents change.
+
+### Separating a model switch from the first reply
+
+[December 27 results](experiments.md#where-time-goes-when-switching-models)
+used `0670cc2d` on the 48 GiB M5 Max. The server had
+`--capacity 4096 --no-autotune --strict-model --cache-tokenizers --keep-warm 0`
+and `--record` in a fresh private directory. These were the local
+checkpoints and the first 16 digits of the SHA-256 of each manifest.
+
+| Alias | Model | KV | Manifest |
+| --- | --- | --- | --- |
+| nem | `NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit` | NVFP4 | `1d7905fe585f6c6e` |
+| ink | `lmstudio-community/Inkling-2-Mini-MLX-4bit` | NVFP4 | `d4d698423dbec738` |
+| qw | `Qwen4-35B-A3B-abliterated-oQ4-mtp` | NVFP4 | `4a310e4f2c6c0590` |
+| tiny | `Qwen3-0.6B-4bit` | BF16 | `980c5d11a17ac40b` |
+
+For the manifest hash, map each top-level filename ending in
+`.safetensors`, `.json`, `.model` or `.jinja` to its SHA-256 in lowercase hex
+and hash `json.dumps(files, sort_keys=True).encode()`. Keep the binary next
+to its own metallib. Use an [exclusive GPU window](../AGENTS.md#quench-working-guide).
+
+- **Rotation.** Start with nem and list ink, qw and an absent directory
+  named missing as alternates. Use the [switch test](../tests/adapter_switch_test.py)
+  for recovery, streaming and explicit selection. For the timed rotation
+  use just the question `What is 2+2?`, 8 tokens, no thinking,
+  temperature 0, seed 42. [Stream](../tests/server_test.py) ink, qw and
+  nem in order, twice. On a third pass issue `POST /v1/models/load`
+  before each request and measure that separately.
+- **Controlled return.** Start each fresh server with tiny, list qw and
+  missing as alternates. Use [the file cache probe](../tests/file_cache_gpu_test.py)
+  with `drop=True` on the inactive qw folder only. Before the clock,
+  measure how much of that folder is cached. Request qw, tiny and qw in
+  order. No other cache resets. The first switch can include time to
+  plan the alternate, which the server starts in the background.
+  Compare **within** a visit type. On subsequent visits the plan
+  and tokenizer are cached.
+
+The [CSV](../benchmarks/model-switch-2026-12-27.csv) records seconds,
+bytes and counts. One tag is one process. `pilot` runs chose the hint,
+`pair` runs alternate two fresh servers. Modes 0–3 mean no hint,
+`F_RDADVISEV`, `MADV_SEQUENTIAL` and `F_SPECULATIVE_READ`. Each hint
+applied only to mappings at least 16 MiB, after `mmap` and before
+creating the Metal buffer. Mode 1 split a span into ranges of at most
+512 MiB, up to 64 per call with flags zero.
+
+- `http` is selection time plus time to the first nonempty delta,
+  excluding the cache probe. `held` is all cached weight-file bytes in
+  the destination folder, including any CPU-only tables. `signature`
+  hashes reasoning, content, finish reason, prompt hash, output IDs and
+  draft counts. The last column gives accepted/proposed, accepted/proposed
+  copies and copied blocks.
+- `log_*` comes from the stock server log. For `probe` rows, temporary
+  timers in `server_main.c` split planning from tokenizer lookup, closing,
+  applying options and opening. CPU, disk bytes and page-ins (`ins`) are
+  process deltas over replacement from `getrusage` and `proc_pid_rusage`.
+  Footprint and lifetime peak are snapshots at its end. The counters
+  include any concurrent background planning. Disk bytes and page-ins
+  are different counters. A page-in can read many pages.
+- In `stage_device.m`, sum time in `stage_map_file` excluding hints, in
+  the commit and attach work of `ensure_residency` (`pin`), in
+  `stage_compile_pipelines` when compiling new pipelines and in the
+  warm command after ensuring residency (`dispatch`). The engine
+  already reports binding, prewarm and the first ID. These are nested
+  timers. Do not add the stage times to the engine times.
+
+### Reading ahead on mapped weights
+
+For [the follow-up](experiments.md#reading-ahead-on-cold-weight-mappings),
+start with `edf15901` and use the machine, aliases, checkpoints, server
+options, prompt and streaming settings [above](#separating-a-model-switch-from-the-first-reply).
+Use a single metallib for all four arms. In this test, wait up to six
+seconds for every listed model to have a memory plan in `GET /v1/models`
+before taking a sample. No absent alternate or explicit selection in
+the timed runs. Don't compare these times directly with the earlier study.
+
+- **Controlled return.** One `start` pilot per arm, then `pair` runs.
+  Begin with tiny. Invalidate cached pages of inactive qw only and
+  check residency with the file cache probe. Stream qw, tiny, qw.
+- **Rotation.** One `circle` pilot per arm starting with nem and
+  requesting ink, qw and nem. In `trio` runs repeat those three requests
+  once in the same process. Leave the cache alone. The second pass
+  reuses tokenizer and plan information even when the checkpoint
+  no longer fits in cache.
+- **Arms.** `stock` is the base. `paced` is the current
+  [hint](../src/mapped_read.h) followed by a residency commit after each
+  advised span. `room` also required free pages to cover the span and a
+  2 GiB reserve. `spare` kept that guard but omitted the early commit.
+  Pick one using the pilots, then compare it to stock with fresh
+  processes in alternating order. Start the first controlled pair with
+  stock and the first rotation pair with the candidate.
+
+The [requests](../benchmarks/mapped-load-2026-12-27.csv) and
+[processes](../benchmarks/mapped-process-2026-12-27.csv) join on `tag`.
+Use seconds, bytes and counts. `http` starts just before the streaming
+request and ends at the first nonempty delta. `held`, `total`, system
+free and file-backed bytes are pre-request readings. `disk` and `ins`
+are deltas over the entire reply in the request table. Use
+`proc_pid_rusage` v4 before and after the request for those and
+take footprint, peak physical footprint and RSS at the end. The hashes
+and `log_*` columns follow the preceding study.
+
+Process wall time includes startup, waiting for plans, probes, requests
+and shutdown. CPU and maximum RSS come from `wait4`. The last sample
+before shutdown gives disk, page-ins and peak footprint. None of these
+host memory counters alone measures GPU residency. Require nominal
+thermals (0), normal pressure (1) and no new host swapouts for both
+processes and every request in a timing pair. Check the full recording
+against each row and compare every output ID per model.
+
+In the same window run `stage_lifetime_test`, the switch test with an
+absent alternate, and `tests/file_cache_gpu_test.py` on tiny and
+`gemma-4-12B-it-4bit` (manifest `30c268f562b7a37b`). Compare both file
+cache readings and generated IDs to the base.
 
 ## Existing oMLX measurements
 

@@ -147,15 +147,42 @@ inline void glu_blocks(device const B *x, ROWS source, Affine<GATE, TABLE> gate,
 }
 
 #else
-// Code i of 32 packed in BITS words, before masking.
-template <uint BITS> inline uint code(thread const uint *raw, uint i) {
-  if constexpr (32 % BITS) {
-    uint bit = BITS * i, word = bit / 32, shift = bit % 32;
-    uint low = raw[word] >> shift;
-    return shift + BITS > 32 ? low | (raw[word + 1] << (32 - shift)) : low;
-  } else {
-    constexpr uint PER = 32 / BITS;
-    return raw[i / PER] >> (BITS * (i % PER));
+// Unpack 16 gate or up weights or 32 projection weights into the tile.
+// Keep the affine operation in float and round the result once.
+template <uint BITS, uint COUNT>
+inline void stage_affine(threadgroup B *dst, thread const uint *raw,
+                         float scale, float bias) {
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < COUNT; i += 8) {
+    B8 values;
+    if constexpr (BITS == 4 || BITS == 8) {
+      constexpr uint per = 32 / BITS;
+#pragma clang loop unroll(full)
+      for (uint j = 0; j < 8; j += per) {
+        uint word = raw[(i + j) / per];
+#pragma clang loop unroll(full)
+        for (uint c = 0; c < per / 2; ++c) {
+          // As in expert_pair, recover one code from each half-word.
+          // The spacing at 1024 in binary16 is one, so the low fraction
+          // bits give 1024 + q, or 1024 + 16*q for the high nibble.
+          constexpr uint base = 0x64006400u;
+          uint w = word >> (BITS == 4 ? (c / 2) * 8 : c * 8);
+          constexpr uint mask = BITS == 4 ? 0x000f000fu : 0x00ff00ffu;
+          half2 q = as_type<half2>(base | (w & mask)) - half(1024);
+          if (BITS == 4 && (c & 1))
+            q = fma(as_type<half2>(base | (w & 0x00f000f0u)),
+                    half2(0.0625h), half2(-64));
+          float2 v = fma(float2(q), float2(scale), float2(bias));
+          values[j + c] = B(v.x);
+          values[j + c + per / 2] = B(v.y);
+        }
+      }
+    } else {
+#pragma clang loop unroll(full)
+      for (uint c = 0; c < 8; ++c)
+        values[c] = B(fma(affine_code16<BITS>(raw, i + c), scale, bias));
+    }
+    *(threadgroup B8 *)(dst + i) = values;
   }
 }
 
@@ -175,7 +202,7 @@ inline void staged_accumulate(device const B *x, device const FileWord *codes,
   // little-endian bit stream (MLX packs eight in five or six bytes).
   // ggml's blocks are read as two slices of 16.
   constexpr bool PACKED = BITS >= GGML;
-  constexpr uint WORDS = PACKED ? 1 : BITS, MASK = (1u << WORDS) - 1;
+  constexpr uint WORDS = PACKED ? 1 : BITS;
   // Tile channel c reads output channel col + c % 16 + c / 16 * block_stride
   // (contiguous for the default stride of 16).
   uint index = sg * 32 + lane, channel = index >> 1, shift = (index & 1) * 32;
@@ -200,17 +227,19 @@ inline void staged_accumulate(device const B *x, device const FileWord *codes,
   }
 #define STORE(tile)                                                            \
   {                                                                            \
-    B v[32];                                                                   \
-    _Pragma("clang loop unroll(full)")                                         \
-    for (uint i = 0; i < 32; i++)                                              \
-      if constexpr (PACKED)                                                    \
-        v[i] = B(packed[i / 16].weight(i % 16));                               \
-      else                                                                     \
-        v[i] = B(fma(float(code<BITS>(raw, i) & MASK), scale, bias));          \
-    threadgroup B *dst = weights + (tile) * TILE + channel * STRIDE + shift;    \
-    _Pragma("clang loop unroll(full)")                                         \
-    for (uint i = 0; i < 32; i += 8)                                           \
-      *(threadgroup B8 *)(dst + i) = *(thread B8 *)(v + i);                    \
+    threadgroup B *dst = weights + (tile) * TILE + channel * STRIDE + shift;   \
+    if constexpr (PACKED) {                                                    \
+      _Pragma("clang loop unroll(full)")                                       \
+      for (uint i = 0; i < 32; i += 8) {                                       \
+        B8 values;                                                             \
+        _Pragma("clang loop unroll(full)")                                     \
+        for (uint c = 0; c < 8; ++c)                                           \
+          values[c] = B(packed[i / 16].weight(i % 16 + c));                    \
+        *(threadgroup B8 *)(dst + i) = values;                                 \
+      }                                                                        \
+    } else {                                                                   \
+      stage_affine<BITS, 32>(dst, raw, scale, bias);                           \
+    }                                                                          \
   }
 
   uint2 at = fragment_coord(lane);
@@ -797,13 +826,17 @@ constant uint GLU_STRIDE = 96, GLU_TILE = 32 * GLU_STRIDE;
 
 template <uint BITS>
 inline void stage_slice(threadgroup B *dst, thread const Slice<BITS> &slice) {
+  if constexpr (BITS < GGML) {
+    stage_affine<BITS, 16>(dst, slice.raw, slice.scale, slice.bias);
+  } else {
 #pragma clang loop unroll(full)
-  for (uint i = 0; i < 16; i += 8) {
-    B8 values;
+    for (uint i = 0; i < 16; i += 8) {
+      B8 values;
 #pragma clang loop unroll(full)
-    for (uint c = 0; c < 8; ++c)
-      values[c] = B(slice.weight(i + c));
-    *(threadgroup B8 *)(dst + i) = values;
+      for (uint c = 0; c < 8; ++c)
+        values[c] = B(slice.weight(i + c));
+      *(threadgroup B8 *)(dst + i) = values;
+    }
   }
 }
 

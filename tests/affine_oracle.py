@@ -132,8 +132,9 @@ def widened(codes, bits, rng):
         yield out.view(np.uint8).reshape(-1, out.itemsize)[:, :bits if bits == 5 else 3].tobytes()
 
 
-def bf16(raw):
-    return (np.frombuffer(raw, np.uint16).astype(np.uint32) << 16).view(np.float32)
+def bf16(raw, shape=-1, rows=slice(None)):
+    bits = np.frombuffer(raw, np.uint16).reshape(shape)[rows]
+    return (bits.astype(np.uint32) << 16).view(np.float32)
 
 
 def to_bf16(values):
@@ -292,30 +293,51 @@ class Qwen35:
 FAMILIES = {"gemma4": Gemma4, "gemma4_unified": Gemma4, "qwen3_5": Qwen35}
 
 
+def weight_reader(model, quantization):
+    """Map a text tower and return its named tensors and an FP32 row reader."""
+    import mlx.core as mx
+    prefix = "language_model."
+    tensors = {name.removeprefix(prefix): (dtype, shape, raw)
+               for name, dtype, shape, raw in shards(model) if name.startswith(prefix)}
+
+    def select(name, rows):
+        # Take the requested rows of the mapping first. The embedding and
+        # output head can share a table of several hundred megabytes.
+        dtype, shape, raw = tensors[name]
+        if dtype == "BF16":
+            return mx.array(bf16(raw, shape, rows))
+        kind = np.float32 if dtype == "F32" else np.uint32
+        selected = np.frombuffer(raw, kind).reshape(shape)[rows]
+        # NumPy can report a one-row reverse slice as contiguous.
+        # MLX requires nonnegative strides even for that row.
+        if any(step < 0 for step in selected.strides):
+            selected = selected.copy()
+        return mx.array(selected)
+
+    def dense(name, rows=slice(None)):
+        """A tensor, or rows of a matrix, in FP32."""
+        values = select(name, rows)
+        if tensors[name][0] in ("BF16", "F32"):
+            return values
+        module = name.removesuffix(".weight")
+        bits = quantization.get(prefix + module, quantization)["bits"]
+        if not values.size:
+            # dequantize cannot infer the leading dimension of an empty batch.
+            return mx.zeros((*values.shape[:-1], values.shape[-1] * 32 // bits), mx.float32)
+        tables = [select(f"{module}.{t}", rows) for t in ("scales", "biases")]
+        return mx.dequantize(values, *tables, group_size=64, bits=bits)
+
+    return tensors, dense
+
+
 def truth(model, saved, out, *only):
     import mlx.core as mx
     from mlx_lm.models.base import create_causal_mask
     mx.set_default_device(mx.cpu)
     config = json.loads((Path(model) / "config.json").read_text())
     family = FAMILIES[config["model_type"]](config)
-    args, prefix, quantization = family.args, "language_model.", config["quantization"]
-    tensors = {name.removeprefix(prefix): (dtype, shape, raw)
-               for name, dtype, shape, raw in shards(model) if name.startswith(prefix)}
-
-    def dense(name, rows=slice(None)):
-        """A tensor, or rows of a matrix, in FP32."""
-        dtype, shape, raw = tensors[name]
-        if dtype == "BF16":
-            return mx.array(bf16(raw.tobytes()).reshape(shape)[rows])
-        if dtype == "F32":
-            return mx.array(np.frombuffer(raw.tobytes(), np.float32).reshape(shape)[rows])
-        module = name.removesuffix(".weight")
-        bits = quantization.get(prefix + module, quantization)["bits"]
-        codes = mx.array(np.frombuffer(raw.tobytes(), np.uint32).reshape(shape)[rows])
-        tables = [mx.array(bf16(tensors[f"{module}.{t}"][2].tobytes()).reshape(
-            tensors[f"{module}.{t}"][1])[rows]) for t in ("scales", "biases")]
-        return mx.dequantize(codes, *tables, group_size=64, bits=bits)
-
+    args = family.args
+    tensors, dense = weight_reader(model, config["quantization"])
     result = dict(np.load(out)) if Path(out).exists() else {}
     todo = [c for c in cases(np.load(saved)) if not only or str(c[0]) in only]
     states = [dense("model.embed_tokens.weight", np.array(ids + made[:-1]))[None] * family.scale

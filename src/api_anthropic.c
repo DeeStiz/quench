@@ -126,11 +126,12 @@ static json_t *image_block_to_openai(const json_t *blk, char *err,
 
 // available: tool name -> whether the next reply may call it. A tool declared
 // with defer_loading stays out of the prompt until a message brings it in.
-static int set_available(json_t *available, const char *name, int on, char *err,
+// NULL checks the name without changing its availability.
+static int set_available(json_t *available, const char *name, json_t *on, char *err,
                          size_t err_size) {
   if (!name || !json_object_get(available, name))
     return qa_fail(err, err_size, "tool '%s' is not declared in tools", name ? name : "");
-  return json_object_set_new(available, name, json_boolean(on))
+  return on && json_object_set(available, name, on)
              ? qa_fail(err, err_size, "out of memory")
              : 0;
 }
@@ -147,27 +148,68 @@ static json_t *declared_tools(const json_t *tools) {
   return available;
 }
 
-// A client's own tool search answers with tool_reference blocks. They load
-// tools, and the model reads their names in the result. NULL on error.
-static json_t *load_references(const json_t *content, json_t *available, char *err,
-                               size_t err_size) {
-  json_t *out = json_is_array(content) ? json_array() : json_incref((json_t *)content), *blk;
+// A successful tool search can load deferred tools. A failed search can
+// mention a declared name without changing which tools the model can use.
+static json_t *load_references(const json_t *content, json_t *available, int failed,
+                               char *err, size_t err_size) {
+  if (!json_is_array(content))
+    return json_incref((json_t *)content);
+  json_t *out = json_array(), *blk;
+  if (!out)
+    goto oom;
   size_t i;
   json_array_foreach(content, i, blk) {
     const char *type = json_string_value(json_object_get(blk, "type"));
     if (!type || strcmp(type, "tool_reference")) {
-      json_array_append(out, blk);
+      if (json_array_append(out, blk))
+        goto oom;
       continue;
     }
     const char *name = json_string_value(json_object_get(blk, "tool_name"));
-    if (set_available(available, name, 1, err, err_size)) {
+    if (set_available(available, name, failed ? NULL : json_true(), err, err_size)) {
       json_decref(out);
       return NULL;
     }
-    json_array_append_new(out, json_pack("{s:s,s:o}", "type", "text", "text",
-                                         json_sprintf("%sLoaded tool: %s", i ? "\n" : "", name)));
+    json_t *text = json_sprintf("%s%s: %s", i ? "\n" : "",
+                                failed ? "Tool reference" : "Loaded tool", name);
+    if (json_array_append_new(out, json_pack("{s:s,s:o}", "type", "text", "text", text)))
+      goto oom;
   }
   return out;
+oom:
+  json_decref(out);
+  qa_fail(err, err_size, "out of memory");
+  return NULL;
+}
+
+static int add_tool_result(const json_t *blk, json_t *available, json_t *out_msgs,
+                           char *err, size_t err_size) {
+  json_t *id = json_object_get(blk, "tool_use_id"), *flag = json_object_get(blk, "is_error");
+  if (!json_string_length(id) || strlen(json_string_value(id)) != json_string_length(id))
+    return qa_fail(err, err_size, "tool_result requires tool_use_id without NUL");
+  if (flag && !json_is_boolean(flag))
+    return qa_fail(err, err_size, "tool_result.is_error must be boolean");
+
+  int failed = json_is_true(flag);
+  json_t *given = json_object_get(blk, "content");
+  json_t *result = given ? load_references(given, available, failed, err, err_size) : NULL;
+  char *text = NULL;
+  size_t len = 0;
+  int bad = (given && !result) ||
+            flatten_text_blocks(result, &text, &len, "tool_result.content", err, err_size);
+  json_decref(result);
+  if (bad)
+    return -1;
+
+  // Keep the status for the step budget and show it inside the family's
+  // usual tool result, even if the tool supplied no error description.
+  json_t *m = failed
+      ? json_pack("{s:s,s:O,s:b,s:s+%}", "role", "tool", "tool_call_id", id, "is_error", 1,
+                  "content", len ? "[Tool error]\n" : "[Tool error]", text ? text : "", len)
+      : json_pack("{s:s,s:O,s:s%}", "role", "tool", "tool_call_id", id,
+                  "content", text ? text : "", len);
+  free(text);
+  return json_array_append_new(out_msgs, m) ? qa_fail(err, err_size, "out of memory") : 0;
 }
 
 static int convert_user_message(const json_t *content, json_t *available, json_t *out_msgs,
@@ -216,29 +258,9 @@ static int convert_user_message(const json_t *content, json_t *available, json_t
         return -1;
       }
     } else if (!strcmp(type, "tool_result")) {
-      const char *id = json_string_value(json_object_get(blk, "tool_use_id"));
-      if (!id || !*id) {
-        json_decref(parts);
-        return qa_fail(err, err_size, "tool_result requires tool_use_id");
-      }
-      char *text = NULL;
-      size_t tlen = 0;
-      json_t *given = json_object_get(blk, "content");
-      json_t *result = given ? load_references(given, available, err, err_size) : NULL;
-      int bad = (given && !result) ||
-                flatten_text_blocks(result, &text, &tlen, "tool_result.content", err, err_size);
-      json_decref(result);
-      if (bad) {
+      if (add_tool_result(blk, available, out_msgs, err, err_size)) {
         json_decref(parts);
         return -1;
-      }
-      json_t *tm = json_pack("{s:s,s:s,s:s%}", "role", "tool", "tool_call_id",
-                             id, "content", text ? text : "", tlen);
-      free(text);
-      if (!tm || json_array_append_new(out_msgs, tm)) {
-        json_decref(tm);
-        json_decref(parts);
-        return qa_fail(err, err_size, "out of memory");
       }
     } else {
       json_decref(parts);
@@ -479,8 +501,8 @@ static int convert_system_message(const json_t *msgs, size_t at, json_t *availab
                  ? qa_fail(err, err_size,
                            "messages[%zu].content[%zu].tool must be a tool_reference to a tool "
                            "declared in tools", at, i)
-                 : set_available(available, json_string_value(json_object_get(tool, "name")), adds,
-                                 err, err_size);
+                 : set_available(available, json_string_value(json_object_get(tool, "name")),
+                                 json_boolean(adds), err, err_size);
     if (st) {
       json_decref(texts);
       return -1;
@@ -597,11 +619,12 @@ int qa_to_openai_request(const json_t *in, json_t **openai_out, char *err,
                           json_pack("{s:b}", "include_usage", 1));
   }
 
-  static const char *const passthrough[] = {"temperature", "top_p", "top_k"};
+  static const char *const passthrough[] = {"temperature", "top_p", "top_k",
+                                           "quench_schema_prompt"};
   for (size_t k = 0; k < sizeof passthrough / sizeof *passthrough; ++k) {
     json_t *v = json_object_get(in, passthrough[k]);
-    if (v)
-      json_object_set(out, passthrough[k], v);
+    if (v && json_object_set(out, passthrough[k], v))
+      return json_decref(out), qa_fail(err, err_size, "out of memory");
   }
 
   json_t *stops = json_object_get(in, "stop_sequences");
@@ -761,7 +784,8 @@ int qa_to_openai_request(const json_t *in, json_t **openai_out, char *err,
 size_t qa_ignored_fields(const json_t *in, char *out, size_t size) {
   static const char *const read[] = {
       "model", "messages", "max_tokens", "system", "stream", "temperature", "top_p", "top_k",
-      "stop_sequences", "metadata", "thinking", "tools", "tool_choice", "output_config"};
+      "stop_sequences", "metadata", "thinking", "tools", "tool_choice", "output_config",
+      "quench_schema_prompt"};
   size_t len = 0, count = 0;
   const char *name;
   json_t *value;
