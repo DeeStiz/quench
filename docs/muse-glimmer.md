@@ -454,6 +454,17 @@ The comparison cannot establish model provenance, tool correctness or
 quality on a fresh session. Run `make muse-glimmer-compare-test` for the
 model-free checks.
 
+Each first ID belongs to prefill. A later ID starts a new block
+unless the preceding ID matched a guess. `blocks` counts those starts
+and includes plain one-row steps. `ids_per_block` and `ms_per_block`
+divide the total number of decode IDs and engine decode time by the
+block count. With no decode IDs both means are null. `by_width` groups
+the blocks by one plus the number of proposals, including copies.
+The width counts IDs in the verification block, which can span several
+GPU dispatches. `accepted` counts hits in that group. `interval_s`
+sums the intervals between stream callbacks for the group, including
+sampling and callback overhead. Use the step benchmark for kernel costs.
+
 ### Optional OpenCode context hook
 
 For OpenCode 2.6.3, install [the Glimmer hook](../tools/opencode-glimmer/server.js)

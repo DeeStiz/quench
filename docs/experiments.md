@@ -2,6 +2,80 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Glimmer draft acceptance and verification time
+
+**Improve the cost of checking several rows on IQ3_S.** On the
+[same five prompts](benchmarks.md#comparing-glimmer-verification-costs),
+the extra time with the [GGUF checkpoint](muse-glimmer.md#gguf-files)
+came mostly from time per block. Both targets accepted a similar number of
+guesses on these short, sampled paths. The two targets can choose
+different IDs, so each followed both sets of recorded continuations.
+
+On December 27, 2026, on the 48 GiB M5 Max, each run produced 485 IDs,
+including five from prefill. The [replay tool](muse-glimmer.md#comparing-sampled-runs)
+counts one block for each decode ID that does not follow a hit.
+For this experiment `B = 480 − accepted` and `C = decode time / B`.
+The cost of a block includes making proposals, target work and
+sampling. Split the difference in time exactly as
+`ΔB × mean(C) + mean(B) × ΔC`, averaging the two targets in each pair.
+This separates changes in block count from changes in time per block.
+The second term includes the choice of widths.
+
+| Recorded path | Blocks INT4 / IQ3_S | Decode ms INT4 / IQ3_S | Extra ms from block count | Extra ms from time per block |
+| --- | ---: | ---: | ---: | ---: |
+| INT4 | 104 / 109 | 4,253 / 5,655 | 232 | 1,171 |
+| IQ3_S | 111 / 111 | 4,575 / 5,902 | 0 | 1,327 |
+
+Only two of six [regular pairs](../benchmarks/glimmer-cost-trials-2026-12-27.csv)
+stayed thermally nominal. Their mean difference was 1,365 ms,
+including 1,249 ms from time per block. The first pair ran INT4
+first, the second IQ3_S first. Including model open and exit, the
+means were 7.11 and 9.83 s wall, 0.52 and 3.91 s CPU and 969 and
+2,357 MiB peak physical footprint. The footprint excludes some
+file-backed pages. Neither plain nor five-row pairs stayed cool enough
+to time.
+
+The [step benchmark](../benchmarks/glimmer-cost-steps-2026-12-27.csv)
+at position 512 also shows the gap. One nominal pair of profiles
+survived out of two. Median wall times over 15 steps in ms were
+
+| Checkpoint | Proposal | 1 row | 2 | 3 | 4 | 5 | 8 | 16 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Native INT4 | 6.66 | 27.90 | 28.44 | 29.42 | 31.26 | 39.93 | 47.39 | 48.34 |
+| IQ3_S | 7.15 | 26.63 | 32.10 | 38.55 | 45.85 | 54.37 | 57.71 | 62.45 |
+
+The single row was competitive. The short verification blocks
+spent most of their time on packed projections. At 16 rows this
+checkpoint uses the 64-row staged kernels. The breakdown in the
+serialized profile cannot be added to the normal wall times.
+
+As a cross-check, multiply the differences between target step times
+by the mean block count at each width. Interpolating missing widths
+linearly gives 618 ms of extra target work at widths 2–5 and 435 ms
+at widths 6–16, averaged over both paths. Actual context lengths vary
+and this estimate omits assistant work and sampling.
+
+**Keep the existing scheduler.** With checkpoint-specific costs
+(`priced`), the mean IQ3_S time per block fell from 52.53 to 47.70 ms.
+The block count rose from 110 to 116. The two nominal runs per
+schedule averaged 5.779 and 5.533 s on IQ3_S and 4.414 and 4.346 s
+on INT4. Both regular runs preceded both experiments. The change
+also altered target draws, so these figures only suggest a follow-up.
+
+In the [sampled checks](muse-glimmer.md#comparing-sampled-runs)
+with 970 original target draws per checkpoint, the five-row cap
+matched plain decoding everywhere. The default limit of 16 differed
+at eight positions on INT4 and six on IQ3_S. The experimental costs
+differed from plain at nine and three. Comparing two forced output
+arrays alone would have hidden every difference.
+
+**Fresh HTTP replies.** At `xhigh` and the 16-row cap, both called
+inventory for AX, returned 17 and copied all 18 lines exactly.
+On the arithmetic request with 384 output IDs, INT4 returned 58
+in 345 IDs. IQ3_S reached the limit with 381 reasoning IDs and
+no final text. These are individual examples. They and the
+recorded continuations say little about general model quality.
+
 ## Full quantization groups for Glimmer
 
 **Read the scale and offset once per 256 weights on the M5 matrix
