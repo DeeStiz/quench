@@ -2,6 +2,57 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Failed tool results
+
+**Keep the failure on the tool result.** A `tool_result` from
+`/v1/messages` lost its `is_error` flag during translation. Success and
+failure with the same text produced exactly the same prompt. The
+[translator](server-api.md#tools-usage-and-other-fields-on-v1messages)
+now marks the text inside the family's usual result wrapper and
+preserves the flag for Qwen4's reasoning budget. A failed search
+leaves the available tools unchanged.
+
+A [study of unreliable tool outputs](https://arxiv.org/abs/2610.10062)
+distinguishes detecting an error from recovering from it. The
+[December 27 trial](benchmarks.md#checking-failed-tools) tests the
+first decision after the error. It includes a failed lookup that
+returns a plausible value and pairs of lookups in which only one
+value can be used.
+
+| Exact replies, [per case](../benchmarks/tool-errors-2026-12-27.csv) | Qwen3 0.6B | Qwen4 35B oQ4 |
+| --- | ---: | ---: |
+| Value after success | 8 → 8 of 8 | 7 → 7 of 8 |
+| Requested fallback after failure | 0 → 4 of 8 | 1 → 6 of 8 |
+| Both right on identical data | 0 → 4 of 8 | 0 → 5 of 8 |
+| Successful value alone out of two calls | 2 → 0 of 8 | 0 → 0 of 8 |
+| Fallback when the text already explains the failure | 1 → 1 of 4 | 4 → 4 of 4 |
+
+For Juniper, the tool returned 11 either way. Both models used to
+answer 11 in both cases. With the marker, both replied 11 for success
+and NA for failure. Across the eight single failures, repeating just the
+failed value dropped from eight to one on Qwen3 and seven to one on
+Qwen4. A wrong answer can still include the failed value in a sentence.
+
+The [two-call replies](../benchmarks/tool-errors-double-2026-12-27.csv)
+need a separate check. As a follow-up, count answers that mention
+the successful value as a whole word without mentioning the failed one.
+Qwen4 went from three to eight. It added prose every time. Qwen3 stayed
+at four, and seven of its eight new replies reached the 16-ID limit.
+This count can include a truncated answer or a wrong attribution. Keep
+the exact scores above for applications that expect just the value.
+
+The flag added four input IDs for Qwen3 and five for Qwen4. The
+[second pass](../benchmarks/tool-errors-runs-2026-12-27.csv) repeated
+every answer in reverse order. All 392 predicted prompt lengths
+matched, including the eight streamed requests. All 112 comparisons
+of unchanged inputs matched prompt hash, output IDs, finish and text.
+The flag also matched writing the marker by hand on all eight single
+failures on both models. Across 13 synthetic tokenizer configurations
+the stub server put the marker in the expected result. The real
+generations had normal memory pressure, nominal thermal readings and
+no new swap-outs at request boundaries. Reply lengths changed. This
+was an accuracy check.
+
 ## Unpacking routed Q4 weights
 
 **Use one 16-input dot product for the gate, up and down projections.**

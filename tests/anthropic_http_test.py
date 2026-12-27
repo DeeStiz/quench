@@ -76,15 +76,15 @@ def agent_requests():
     comes back as a string where it was a block before."""
     blocks = {"role": "system", "content": [
         {"type": "text", "text": PLACE, "cache_control": {"type": "ephemeral"}}]}
-    history = [
-        {"role": "assistant", "content": [
-            {"type": "thinking", "thinking": "I should look."},
-            {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {"file_path": "notes.txt"}}]},
-        {"role": "user", "content": [
-            {"type": "tool_result", "tool_use_id": "toolu_1", "content": "buy milk",
-             "cache_control": {"type": "ephemeral"}}]}]
     yield {**AGENT, "messages": [ASK, blocks]}
-    yield {**AGENT, "messages": [ASK, {"role": "system", "content": PLACE}, *history]}
+    read = {"role": "assistant", "content": [
+        {"type": "thinking", "thinking": "I should look."},
+        {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {"file_path": "notes.txt"}}]}
+    for flag in ({}, {"is_error": False}, {"is_error": True}):
+        result = {"type": "tool_result", "tool_use_id": "toolu_1", "content": "buy milk",
+                  "cache_control": {"type": "ephemeral"}, **flag}
+        yield {**AGENT, "messages": [ASK, {"role": "system", "content": PLACE}, read,
+                                     {"role": "user", "content": [result]}]}
 
 
 def check_agent(binary, tmp):
@@ -100,13 +100,23 @@ def check_agent(binary, tmp):
         helper.write_model(model, kind)
         names = {t["id"]: t["content"] for t in json.loads((model / "tokenizer.json").read_text())["added_tokens"]}
         prompts = Path(tmp) / f"{kind}.prompts"
+        counts = []
         os.environ["QUENCH_STUB_PROMPTS"] = str(prompts)
         try:
             with helper.Server(binary, model, token_ms=1) as srv:
                 for stream in (False, True):
                     for body in agent_requests():
+                        st, raw = post_json(srv.port, "/v1/messages/count_tokens", body)
+                        check(f"{kind} count tokens", st == 200, raw)
+                        counts.append(json.loads(raw).get("input_tokens"))
                         st, raw = post_json(srv.port, "/v1/messages?beta=true", {**body, "stream": stream})
                         check(f"{kind} agent request stream={stream}", st == 200, f"{st} {raw[:600]}")
+                bad = list(agent_requests())[-1]
+                bad["messages"][-1]["content"][0]["is_error"] = 1
+                for path in ("/v1/messages", "/v1/messages/count_tokens"):
+                    st, raw = post_json(srv.port, path, bad)
+                    check(f"{kind} {path} validates is_error",
+                          st == 400 and "tool_result.is_error" in raw, raw)
                 for name, change in {
                     "system first": [{"role": "system", "content": "x"}, ASK],
                     "system before a user turn": [ASK, {"role": "system", "content": "x"}, ASK],
@@ -122,9 +132,13 @@ def check_agent(binary, tmp):
         texts = []
         for line in prompts.read_text().splitlines():
             ids = [int(i) for i in line.split(",")]
+            check(f"{kind} predicted prompt length", counts[len(texts)] == len(ids), counts)
             texts.append(b"".join(names[i].encode() if i >= 256 else bytes([i]) for i in ids).decode())
-        check(f"{kind} four prompts", len(texts) == 4 and texts[:2] == texts[2:], len(texts))
-        first, second = texts[:2]
+        check(f"{kind} streamed and nonstreamed prompts", len(texts) == 8 and texts[:4] == texts[4:], len(texts))
+        first, second, success, failure = texts[:4]
+        check(f"{kind} success is unchanged", second == success, success)
+        check(f"{kind} only the tool result changes on failure",
+              failure == second.replace("buy milk", "[Tool error]\nbuy milk"), failure)
         check(f"{kind} the system message keeps its place", turn in first and first.count(PLACE) == 1, first)
         check(f"{kind} the tools", '"Read"' in first and "ToolSearch" in first and "Held" not in first, first)
         before = first[:first.index(turn) + len(turn)]

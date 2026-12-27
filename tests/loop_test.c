@@ -31,6 +31,9 @@ static void step_tests(void) {
   json_t *calls = json_object_get(json_array_get(messages, 1), "tool_calls");
   json_t *fn = json_object_get(json_array_get(calls, 0), "function");
   assert(qc_step_budget(messages, tools, &step) == 96 && !strcmp(step, "navigation"));
+  json_object_set_new(last, "is_error", json_true());
+  assert(!qc_step_budget(messages, tools, &step) && !strcmp(step, "full"));
+  json_object_del(last, "is_error");
   json_array_append_new(tools, json_pack("{s:{s:s}}", "function", "name", "edit"));
   assert(!qc_step_budget(messages, tools, &step));
   json_object_set_new(json_array_get(messages, 0), "content", json_string("Fix sched.S. Run tests."));
