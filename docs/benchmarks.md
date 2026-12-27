@@ -713,6 +713,51 @@ window. Recheck the SHA-256 of the inputs and libraries before and after.
    `json.dumps` with sorted keys on the map of safetensors file names
    to their SHA-256 digests.
 
+## GGUF verification rows
+
+The [December 27 comparison](experiments.md#unpacking-gguf-verification-rows)
+used macOS 27.3, baseline `ad599893e016` and the same binaries
+beside each shader library. Use the [two IQ3_S files and their
+drafts](experiments.md#december-25-2026-the-published-iq3_s-files-of-qwen38-27b-and-muse-glimmer).
+Draft manifest prefixes were `603fcb705ff4bbea` for Glimmer and
+`dee8dec9d1d61dcc` for Qwen3.8. Use one exclusive window on an
+otherwise idle GPU. Compare only matched pairs with normal memory
+pressure, no swap-outs and nominal thermal readings throughout the
+samples. Retain all other samples in the tables.
+
+1. Run the shared [row and affine checks](#short-projections-with-bf16-inputs).
+   For the packed cases, map each packed matrix in file order in
+   Glimmer layers 0, 1 and 36 and Qwen3.8 layers 2, 18 and 36. Use
+   NumPy's default generator seeded with 171779 for eight standard
+   normal rows at each distinct input width, ascending, including
+   768. Round to BF16. Add a 272 × 768 matrix from
+   [blocks_of](../tests/ggml_experts_gpu_test.py) for each type,
+   leaving eight untouched elements on either side of each output
+   row. Compare all BF16 outputs for widths 1 through 8. For the
+   byte conversion alone, check all 65,536 pairs of unsigned bytes.
+2. Time only the real matrices, one model and width per command
+   buffer with barriers. Use widths 2 through 5. Rotate the ten
+   builds through all starting positions, then use the reverse orders.
+   Discard round −1. For each model take the median paired ratio
+   of total GPU time over those four widths, requiring at least six
+   good rounds. Reject a slowdown of 0.6% or more per model or over
+   3.2% per width. Rank by geometric mean of the model ratios and
+   prefer the simpler code within 0.3 percentage points.
+3. For each model run the four [short projection prompts](#short-projections-with-bf16-inputs)
+   with BF16 prompts and KV, 512-ID chunks, capacity 8192 and no
+   reuse or parking. Use `xhigh` for Glimmer and disable thinking for
+   Qwen3.8. Check 33 output IDs each, plain and at a five-row cap,
+   with the seeded proof case. Save Glimmer's scores. Interrupt a
+   37-ID proof at nine, run eight IDs of module and resume. Alternate
+   fresh launches at 65 greedy IDs per prompt, six pairs for Glimmer
+   at cap 5 and four each at cap 16 for Glimmer and cap 8 for Qwen3.8.
+   Fixed output counts can pass stop tokens. ID digests use SHA-256
+   of Python's default JSON object of case names to ID arrays in order.
+4. Separately use the Glimmer HTTP server at cap 16 and chunk 256 for
+   [the inventory exchange](../tests/muse_glimmer_draft_http.py) and
+   the [nine short questions](#glimmer-effort-check) with low effort.
+   Both use natural stops. Launch-level fields repeat on each HTTP row.
+
 ## Short projections with BF16 inputs
 
 For the [December 27 experiment](experiments.md#keeping-short-projection-inputs-in-bf16)

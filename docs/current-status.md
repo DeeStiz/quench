@@ -101,7 +101,7 @@ This is the only list of open work. When an item ships or is dropped, delete it 
 ### Memory and hardware
 
 - **GSQ-RCO files.** 3-bit GGUF files of [Qwen4](experiments.md#december-25-2026-the-published-qwen4-q3_k-file), [Qwen3.8 27B and Muse Glimmer](experiments.md#december-25-2026-the-published-iq3_s-files-of-qwen38-27b-and-muse-glimmer) run, in 2 to 5 GiB less memory than the 4-bit models. What is left:
-  - **Drafts on 3-bit files.** [Glimmer on two recorded paths](experiments.md#glimmer-draft-acceptance-and-verification-time) spent most of its extra time per block. Start with its 2–5 row packed projections, especially IQ3_S and IQ3_XXS. Check the same draws after each change.
+  - **Drafts on 3-bit files.** [Glimmer on two recorded paths](experiments.md#glimmer-draft-acceptance-and-verification-time) spent most of its extra time per block. [Unpacking four codes at a time](experiments.md#unpacking-gguf-verification-rows) saved about 4% in the isolated projections. Check the effect on longer replies with more cool pairs, and profile the IQ3_S and IQ3_XXS sign lookups.
   - **Replies against llama.cpp.** Record the scores where Qwen4's and Glimmer's replies part from its own.
   - **Loading Qwen4.** 4.6 s with the file cached, against 0.4 for the MLX model, for making the 8-bit codes.
   - **Not run:** the IQ2_XS files, and any of them on an M1 to M4. Newer converters can join two pairs of Qwen3.8's matrices (`attn_qkv_gate`, `ssm_beta_alpha`), which Quench refuses until such a file turns up.
