@@ -125,6 +125,79 @@ def apply_rope(x: mx.array, pos: mx.array, theta: float) -> mx.array:
     return x * cos + rotate_half(x) * sin
 
 
+def layer(reader, tc, i, x, pos, mask, observe=None):
+    """One layer on a token matrix with explicit positions and attention mask."""
+    T, H = x.shape
+    dtype = x.dtype
+    heads = tc["num_attention_heads"]
+    kvh = tc["num_key_value_heads"]
+    D = tc["head_dim"]
+    Q, FF = heads * D, tc["intermediate_size"]
+    eps = tc["rms_norm_eps"]
+    post_eps = tc["post_norm_eps"]
+    qk_scale = tc["qk_scale_factor"]
+    scale = D ** -0.5
+    p = f"{reader.text}layers.{i}"
+    in_w = reader.get(f"{p}.input_layernorm.weight")
+    h = rms_norm(x, in_w, eps, centered=True)
+    if observe:
+        observe(f"{p}.self_attn", h)
+
+    wq = reader.matrix(f"{p}.self_attn.q_proj", H, dtype)
+    wk = reader.matrix(f"{p}.self_attn.k_proj", H, dtype)
+    wv = reader.matrix(f"{p}.self_attn.v_proj", H, dtype)
+    wg = reader.matrix(f"{p}.self_attn.gate_proj", H, dtype)
+    wo = reader.matrix(f"{p}.self_attn.o_proj", Q, dtype)
+
+    q = (h @ wq.T).reshape(T, heads, D)
+    k = (h @ wk.T).reshape(T, kvh, D)
+    v = (h @ wv.T).reshape(T, kvh, D)
+    g = h @ wg.T
+
+    q = (rms_norm(q, None, eps) * qk_scale).astype(dtype)
+    k = rms_norm(k, None, eps)
+
+    theta = tc["layer_rope_theta"][i]
+    if theta:
+        q = apply_rope(q, pos, float(theta))
+        k = apply_rope(k, pos, float(theta))
+
+    # GQA expand
+    rep = heads // kvh
+    k_rep = mx.repeat(k, rep, axis=1).transpose(1, 0, 2)  # [heads, T, D]
+    v_rep = mx.repeat(v, rep, axis=1).transpose(1, 0, 2)
+    q_t = q.transpose(1, 0, 2)
+    scores = (q_t.astype(mx.float32) @ k_rep.transpose(0, 2, 1).astype(mx.float32)) * scale
+    scores = scores + mask[None, :, :]
+    probs = mx.softmax(scores, axis=-1).astype(dtype)
+    attn = (probs @ v_rep).transpose(1, 0, 2).reshape(T, heads * D)
+    attn = (attn * mx.sigmoid(g)).astype(dtype)
+    if observe:
+        observe(f"{p}.self_attn.o_proj", attn)
+    attn = attn @ wo.T
+    post_aw = reader.get(f"{p}.post_attention_layernorm.weight")
+    x = (x + rms_norm(attn, post_aw, post_eps, centered=True)).astype(dtype)
+
+    pre_fw = reader.get(f"{p}.pre_feedforward_layernorm.weight")
+    h = rms_norm(x, pre_fw, eps, centered=True)
+    if observe:
+        observe(f"{p}.mlp", h)
+    mfg = reader.matrix(f"{p}.mlp.gate_proj", H, dtype)
+    mfu = reader.matrix(f"{p}.mlp.up_proj", H, dtype)
+    mfd = reader.matrix(f"{p}.mlp.down_proj", FF, dtype)
+    fg = h @ mfg.T
+    fu = h @ mfu.T
+    silu_fg = (fg * mx.sigmoid(fg)).astype(dtype)
+    gated = silu_fg * fu
+    if observe:
+        observe(f"{p}.mlp.down_proj", gated)
+    ff = gated @ mfd.T
+    post_fw = reader.get(f"{p}.post_feedforward_layernorm.weight")
+    x = (x + rms_norm(ff, post_fw, post_eps, centered=True)).astype(dtype)
+    mx.eval(x)
+    return x
+
+
 def forward(reader: ShardReader, cfg: dict, ids: list[int], dump_taps: bool = False,
             dtype=mx.bfloat16, rows: int = 1, observe=None):
     """Return the final rows of logits and optional taps at the last position.
@@ -135,19 +208,12 @@ def forward(reader: ShardReader, cfg: dict, ids: list[int], dump_taps: bool = Fa
     tc = cfg["text_config"]
     L = tc["num_hidden_layers"]
     H = tc["hidden_size"]
-    heads = tc["num_attention_heads"]
-    kvh = tc["num_key_value_heads"]
-    D = tc["head_dim"]
     win = tc["sliding_window"]
     eps = tc["rms_norm_eps"]
-    post_eps = tc["post_norm_eps"]
-    qk_scale = tc["qk_scale_factor"]
     out_mult = tc["output_multiplier"]
     softcap = tc["final_logit_softcapping"]
-    scale = D ** -0.5
     T = len(ids)
     pos = mx.arange(T, dtype=mx.int32)
-    Q, FF = heads * D, tc["intermediate_size"]
 
     x = rms_norm(reader.matrix(f"{reader.text}embed_tokens", H, dtype, np.array(ids)), None, eps)
     mx.eval(x)
@@ -160,65 +226,8 @@ def forward(reader: ShardReader, cfg: dict, ids: list[int], dump_taps: bool = Fa
     swa_mask = mx.where((ki <= qi) & (ki > qi - win), 0.0, -1e9).astype(mx.float32)
 
     for i in range(L):
-        p = f"{reader.text}layers.{i}"
-        in_w = reader.get(f"{p}.input_layernorm.weight")
-        h = rms_norm(x, in_w, eps, centered=True)
-        if observe:
-            observe(f"{p}.self_attn", h)
-
-        wq = reader.matrix(f"{p}.self_attn.q_proj", H, dtype)
-        wk = reader.matrix(f"{p}.self_attn.k_proj", H, dtype)
-        wv = reader.matrix(f"{p}.self_attn.v_proj", H, dtype)
-        wg = reader.matrix(f"{p}.self_attn.gate_proj", H, dtype)
-        wo = reader.matrix(f"{p}.self_attn.o_proj", Q, dtype)
-
-        q = (h @ wq.T).reshape(T, heads, D)
-        k = (h @ wk.T).reshape(T, kvh, D)
-        v = (h @ wv.T).reshape(T, kvh, D)
-        g = h @ wg.T
-
-        q = (rms_norm(q, None, eps) * qk_scale).astype(dtype)
-        k = rms_norm(k, None, eps)
-
-        theta = tc["layer_rope_theta"][i]
-        if theta:
-            q = apply_rope(q, pos, float(theta))
-            k = apply_rope(k, pos, float(theta))
-
-        # GQA expand
-        rep = heads // kvh
-        k_rep = mx.repeat(k, rep, axis=1).transpose(1, 0, 2)  # [heads, T, D]
-        v_rep = mx.repeat(v, rep, axis=1).transpose(1, 0, 2)
-        q_t = q.transpose(1, 0, 2)
-        scores = (q_t.astype(mx.float32) @ k_rep.transpose(0, 2, 1).astype(mx.float32)) * scale
         mask = swa_mask if tc["layer_types"][i] == "sliding_attention" else causal_mask
-        scores = scores + mask[None, :, :]
-        probs = mx.softmax(scores, axis=-1).astype(dtype)
-        attn = (probs @ v_rep).transpose(1, 0, 2).reshape(T, heads * D)
-        attn = (attn * mx.sigmoid(g)).astype(dtype)
-        if observe:
-            observe(f"{p}.self_attn.o_proj", attn)
-        attn = attn @ wo.T
-        post_aw = reader.get(f"{p}.post_attention_layernorm.weight")
-        x = (x + rms_norm(attn, post_aw, post_eps, centered=True)).astype(dtype)
-
-        pre_fw = reader.get(f"{p}.pre_feedforward_layernorm.weight")
-        h = rms_norm(x, pre_fw, eps, centered=True)
-        if observe:
-            observe(f"{p}.mlp", h)
-        mfg = reader.matrix(f"{p}.mlp.gate_proj", H, dtype)
-        mfu = reader.matrix(f"{p}.mlp.up_proj", H, dtype)
-        mfd = reader.matrix(f"{p}.mlp.down_proj", FF, dtype)
-        fg = h @ mfg.T
-        fu = h @ mfu.T
-        silu_fg = (fg * mx.sigmoid(fg)).astype(dtype)
-        gated = silu_fg * fu
-        if observe:
-            observe(f"{p}.mlp.down_proj", gated)
-        ff = gated @ mfd.T
-        post_fw = reader.get(f"{p}.post_feedforward_layernorm.weight")
-        x = (x + rms_norm(ff, post_fw, post_eps, centered=True)).astype(dtype)
-        mx.eval(x)
+        x = layer(reader, tc, i, x, pos, mask, observe)
         if dump_taps:
             taps.append(np.array(x[-1].astype(mx.float32)))
 

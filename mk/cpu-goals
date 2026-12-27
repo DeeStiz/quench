@@ -130,6 +130,8 @@ affine-format-test
 affine-fit-test
 muse-glimmer-precision-test
 muse-glimmer-reference-test
+muse-glimmer-choices-test
+muse-glimmer-batch-test
 muse-glimmer-quantize-test
 muse-glimmer-compare-test
 muse-glimmer-config-test
