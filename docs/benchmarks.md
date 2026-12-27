@@ -809,6 +809,70 @@ prompts in [the MLX driver](../tests/muse_glimmer_oracle.py). The
 four lengths were 25, 28, 1,462 and 4,058. Keep the current raw
 test separate. Its input changes when those documents change.
 
+### Separating a model switch from the first reply
+
+[December 27 results](experiments.md#where-time-goes-when-switching-models)
+used `0670cc2d` on the 48 GiB M5 Max. The server had
+`--capacity 4096 --no-autotune --strict-model --cache-tokenizers --keep-warm 0`
+and `--record` in a fresh private directory. These were the local
+checkpoints and the first 16 digits of the SHA-256 of each manifest.
+
+| Alias | Model | KV | Manifest |
+| --- | --- | --- | --- |
+| nem | `NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit` | NVFP4 | `1d7905fe585f6c6e` |
+| ink | `lmstudio-community/Inkling-2-Mini-MLX-4bit` | NVFP4 | `d4d698423dbec738` |
+| qw | `Qwen4-35B-A3B-abliterated-oQ4-mtp` | NVFP4 | `4a310e4f2c6c0590` |
+| tiny | `Qwen3-0.6B-4bit` | BF16 | `980c5d11a17ac40b` |
+
+For the manifest hash, map each top-level filename ending in
+`.safetensors`, `.json`, `.model` or `.jinja` to its SHA-256 in lowercase hex
+and hash `json.dumps(files, sort_keys=True).encode()`. Keep the binary next
+to its own metallib. Use an [exclusive GPU window](../AGENTS.md#quench-working-guide).
+
+- **Rotation.** Start with nem and list ink, qw and an absent directory
+  named missing as alternates. Use the [switch test](../tests/adapter_switch_test.py)
+  for recovery, streaming and explicit selection. For the timed rotation
+  use just the question `What is 2+2?`, 8 tokens, no thinking,
+  temperature 0, seed 42. [Stream](../tests/server_test.py) ink, qw and
+  nem in order, twice. On a third pass issue `POST /v1/models/load`
+  before each request and measure that separately.
+- **Controlled return.** Start each fresh server with tiny, list qw and
+  missing as alternates. Use [the file cache probe](../tests/file_cache_gpu_test.py)
+  with `drop=True` on the inactive qw folder only. Before the clock,
+  measure how much of that folder is cached. Request qw, tiny and qw in
+  order. No other cache resets. The first switch can include time to
+  plan the alternate, which the server starts in the background.
+  Compare **within** a visit type. On subsequent visits the plan
+  and tokenizer are cached.
+
+The [CSV](../benchmarks/model-switch-2026-12-27.csv) records seconds,
+bytes and counts. One tag is one process. `pilot` runs chose the hint,
+`pair` runs alternate two fresh servers. Modes 0–3 mean no hint,
+`F_RDADVISEV`, `MADV_SEQUENTIAL` and `F_SPECULATIVE_READ`. Each hint
+applied only to mappings at least 16 MiB, after `mmap` and before
+creating the Metal buffer. Mode 1 split a span into ranges of at most
+512 MiB, up to 64 per call with flags zero.
+
+- `http` is selection time plus time to the first nonempty delta,
+  excluding the cache probe. `held` is all cached weight-file bytes in
+  the destination folder, including any CPU-only tables. `signature`
+  hashes reasoning, content, finish reason, prompt hash, output IDs and
+  draft counts. The last column gives accepted/proposed, accepted/proposed
+  copies and copied blocks.
+- `log_*` comes from the stock server log. For `probe` rows, temporary
+  timers in `server_main.c` split planning from tokenizer lookup, closing,
+  applying options and opening. CPU, disk bytes and page-ins (`ins`) are
+  process deltas over replacement from `getrusage` and `proc_pid_rusage`.
+  Footprint and lifetime peak are snapshots at its end. The counters
+  include any concurrent background planning. Disk bytes and page-ins
+  are different counters. A page-in can read many pages.
+- In `stage_device.m`, sum time in `stage_map_file` excluding hints, in
+  the commit and attach work of `ensure_residency` (`pin`), in
+  `stage_compile_pipelines` when compiling new pipelines and in the
+  warm command after ensuring residency (`dispatch`). The engine
+  already reports binding, prewarm and the first ID. These are nested
+  timers. Do not add the stage times to the engine times.
+
 ## Existing oMLX measurements
 
 The historical December 6, 2026 matched comparison below used an 18-core CPU, 40-core GPU M5 Max MacBook Pro, macOS 27.2.1, and a local oMLX build at `b7a08502be611891f2bfc18639f2b796825fcbb3`. The figures are medians for the Python 3.15.2 JIT-off arm, with two runs. The model was loaded, MTP and SSD embedding offload were enabled, prefill used 16-bit activations, packed KV was disabled, and the server had one request slot and a 28 GiB memory guard. “Cold” here means a prefix-cache miss with the model already resident. Model loading is a separate measurement.
