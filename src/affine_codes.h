@@ -15,7 +15,7 @@ inline void affine_load16(device const uchar *at, thread uint (&raw)[(BITS + 1) 
     raw[BITS / 2] = as_type<ushort>(uchar2(*(device const packed_uchar2 *)(at + 4 * (BITS / 2))));
 }
 
-// Code i of those 16.
+// Code i from the words covering a 16- or 32-weight block.
 template <uint BITS>
 inline float affine_code16(thread const uint *raw, uint i) {
   uint bit = BITS * i, word = bit / 32, shift = bit % 32;

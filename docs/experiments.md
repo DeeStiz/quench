@@ -2,6 +2,55 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Unpacking weights for prompt tiles
+
+**Unpack two codes at a time, then apply each weight's scale and bias in
+FP32.** The [binary16 trick](https://arxiv.org/pdf/2408.11743#page=6)
+used by the [Q4 expert products](#unpacking-routed-q4-weights) also works
+for Q8. The spacing at 1,024 is one and every high nibble fits in eight
+bits even before shifting it down. Thus both `(1024 + q) - 1024` and
+`(1024 + 16q) / 16 - 64` recover the exact integer. We still round once
+to BF16 after the affine multiply-add. The same function stages 32
+projection weights or 16 gate or up weights. No change to tile selection,
+input alignment, the MMA fallback on older GPUs or the accumulation order.
+
+On the 48 GiB M5 Max with macOS 27.3, [six alternatives to
+`b4395bf9fc45`](../benchmarks/staged-screen-2026-12-27.csv)
+each matched 28,831,744 16-bit words over 59 cases. With 14 rounds per
+shape, the geometric mean of seven paired median GPU time ratios was
+0.9834 with binary16 and one shift per byte, 0.9870 shifting per code,
+0.9962 for integer pairs, 0.9981 for BF16 on Q4, 1.0008 for shared
+scalar extraction and 1.0041 for byte vectors. The winner saved 2.38%
+on routed gate/up and 1.59% on routed down. One dense linear projection
+(2,560 × 4,096) took 0.84% longer. The Q8 controls took 0.26–2.24%
+less time.
+
+[Fresh launches](../benchmarks/staged-trials-2026-12-27.csv) used the
+[rename task](benchmarks.md#unpacking-weights-for-prompt-tiles) on
+December 27, 2026. Each first-ID column gives the median warm time
+in milliseconds before and after. The last two columns use paired
+changes in the sum of first-ID times over the listed lengths.
+
+| Four-bit model | 512 | 2,048 | 4,096 | Pairs faster | Median time saved |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen3.5 4B | 82.35 → 80.30 | 355.75 → 347.68 | 730.15 → 722.37 | 6/8 | 0.65% |
+| Qwen3.5 35B-A3B | 95.99 → 94.83 | 391.17 → 386.48 | — | 6/6 | 1.23% |
+| Qwen4 35B-A3B oQ4 | 114.15 → 112.90 | 471.15 → 468.63 | — | 5/6 | 0.87% |
+
+All pairs met thermal, memory pressure and swap criteria. Variation
+within nominal thermal state matters. On 4B the sum ranged from 5.73%
+slower to 3.41% faster. Decode changed by at most 0.23% in the paired
+median. Whole-process CPU changed by under 0.7%, median peak footprint
+by under 1 MiB and Metal allocation was unchanged. This comparison
+covers plain decoding with BF16 prefill and KV, chunk 512. It leaves
+the [earlier comparison with mlx-lm](#dense-qwen35-4b-prompts) open.
+
+Across 52 launches, all 2,695 output IDs per build and the 57,297,920
+BF16 scores saved on the first pair matched, including the Qwen3.5 0.8B,
+Llama 3.2 1B and Gemma 4 E2B controls. The Qwen3.5 float64 comparisons,
+dense tile checks, 698 five- and six-bit comparisons against eight-bit
+weights, 16 ggml expert formats and the stage tests passed.
+
 ## Large tagged choices
 
 **Check possible overlaps, then share the prefixes that the model writes.**

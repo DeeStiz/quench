@@ -454,6 +454,68 @@ false, manual marker and plain error text). Wall and CPU include
 server startup, token counts and shutdown. The two-call CSV includes
 both answers per pair and build, with outer whitespace stripped.
 
+## Unpacking weights for prompt tiles
+
+Reproduce the [prompt tile comparison](experiments.md#unpacking-weights-for-prompt-tiles)
+on a Mac with matrix units. Use two worktrees with the same compiler,
+the same fast-math setting and the same minimum OS. Build
+`make build/stages.metallib build/stage_device.dylib build/stream_cli build/chat_cli`.
+Use one copy of `stream_cli` next to each library and specify its
+corresponding metallib. Run Metal work only in an exclusive benchmark
+window. Recheck the SHA-256 of the inputs and libraries before and after.
+
+1. Use [matrix fixtures](../tests/matrix_kernels_test.py) with separate
+   device contexts and the [dense kernel arguments](../tests/qwen35_dense_tiles_test.py).
+   Seed NumPy with 20261227 plus the zero-based case number. Use BF16
+   activations from standard normal FP32 values times 0.45. For routed
+   projections use `prompt_plan` first, then the activations, and map
+   layer 7 of Qwen4 oQ4. For the rest use `make_bank` after the inputs.
+   Validate all words including FP32 partial sums and check guard rows.
+   Also run `qwen35-prefill-test`, `qwen35-formats-gpu-test`,
+   `ggml-experts-gpu-test` and `stage-test`.
+2. For [kernel times](../benchmarks/staged-screen-2026-12-27.csv)
+   run the following in order, repeating each dispatch in one command
+   buffer with barriers. Run one warm-up, then rotate the order of the
+   seven libraries and repeat in reverse. Compare paired GPU durations.
+   Use the geometric mean of the seven Q4 median ratios. Require at least
+   seven nominal pairs per shape, reject a median regression over 3.5%
+   on any shape and prefer scalar within 0.4 percentage points.
+
+   | Case | Inputs × outputs | Rows | Repeats |
+   | --- | --- | ---: | ---: |
+   | Dense gate/up, dual tile | 2,560 × 9,216 | 512 | 2 |
+   | Dense down | 9,216 × 2,560 | 512 | 4 |
+   | Dense linear | 2,560 × 4,096 | 512 | 7 |
+   | Dense gate/up, row tile | 2,560 × 9,216 | 93 | 5 |
+   | Routed gate/up | 2,048 × 512 | 512 | 3 |
+   | Routed down | 512 × 2,048 | 512 | 3 |
+   | Short routed gate/up | 2,048 × 512 | 32 | 6 |
+   | Q8 dual gate/up | 2,048 × 512 | 512 | 24 |
+   | Q8 down | 512 × 2,048 | 512 | 36 |
+   | Q8, four K partitions | 8,192 × 256 | 128 | 32 |
+
+   Use groups of 64 except for Q8 gate/up and down (128). The CSV names
+   are the original (`base`), shared scalar extraction (`scalar`), binary16
+   with a shift per code (`paired`) or a shift per byte (`packed`),
+   integer pairs (`ushort`), byte vectors (`byte`) and BF16 extraction
+   for Q4 (`bfloat`). Pair 0 is the warm-up.
+3. For [end-to-end results](../benchmarks/staged-trials-2026-12-27.csv)
+   render the rename task from [mlx_lm_compare](../tools/mlx_lm_compare.py)
+   over `src/tokenizer.c`. If the tokenizer skips the requested count,
+   target 16 more and take the first requested IDs. Use plain decoding,
+   BF16 prefill and KV, capacity 8,192, chunk 512, no reuse or parking.
+   Pair 0 records 19 output IDs with all vocabulary scores. Time the
+   winner and base in fresh processes with alternating launch order.
+   Within each process, step through the prompt lengths in ascending
+   order. Prime each prompt with three output IDs, then ask again with
+   64 on dense 4B and 32 on the two routed models. Check every ID,
+   including repeats. Sum warm first-ID times per process and compare
+   paired ratios. Require nominal thermal state, normal memory pressure
+   and no swap-outs on both sides. CPU and wall time cover the whole
+   process and repeat on each row. The weight manifest hash uses Python
+   `json.dumps` with sorted keys on the map of safetensors file names
+   to their SHA-256 digests.
+
 ## Comparing routed Q4 products
 
 The [routed expert trial](experiments.md#unpacking-routed-q4-weights)
