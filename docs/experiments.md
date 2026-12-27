@@ -67,6 +67,76 @@ One greedy completion at each length retrieved the six-digit inventory number fo
 
 LastKV counts distinct tensor storage in the cache at chunk boundaries. The comparison counts 32 layers × 8 KV heads × 128 channels × two BF16 tensors per position. Both exclude weights and temporary memory. Loading took 6.35 s. Prefill covers the synchronized forward pass with input IDs on the GPU. Decode times just nine more IDs after the first. No swapouts during this reference run. These are single observations in PyTorch. The memory warrants a native experiment, but this one lookup leaves broader retrieval quality, chat, tool use and contexts beyond 32K untested.
 
+## Narrow Qwen4 verification schedules
+
+**Keep the current schedule.** On December 26, 2026, running routed
+expert projections in parallel and using four SIMD groups together
+reached 254.95 tokens/s on seven non-copy prompts, up 1.36% from stock.
+The gain was 2.70% in the first round and 0.02% in reverse order.
+Stock coding throughput itself moved from 292.38 to 315.62 tokens/s.
+Two rounds give little evidence for a dependable speedup.
+
+[Paired runs](../benchmarks/qwen4-narrow-2026-12-26.csv) used the
+existing eight-row DFlash2 cap and unchanged width decisions. Each
+candidate matched all 4,112 timed stock IDs and the number of
+verification blocks in every process. Each rate pools 256 decode IDs
+per process over decode wall time, excluding the first ID. The
+[driver](benchmarks.md#narrow-qwen4-verification) changes scheduling
+at three and four rows only. One and four refer to SIMD groups per
+threadgroup for paired projections and shared expert gate/up. Parallel
+changes the routed down projection. The combined variant uses both changes.
+
+| Workload | Stock | One | Four | Parallel | Both |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Three coding prompts | 303.56 | 308.17 | 313.88 | 315.56 | 315.36 |
+| Two reasoning prompts | 316.14 | 317.50 | 311.63 | 306.92 | 316.80 |
+| Two prose prompts | 172.10 | 168.70 | 167.47 | 172.36 | 171.96 |
+| All non-copy prompts | 251.52 | 250.99 | 250.73 | 253.37 | 254.95 |
+| Repeated text | 1,037.35 | 1,034.16 | 1,036.16 | 1,044.95 | 1,036.78 |
+
+### Three- and four-row timings
+
+The 20 additional profiles on the two prose prompts matched all
+1,028 stock IDs per candidate. Each policy executed 196 three-row
+and 186 four-row DFlash2 blocks across four processes. Mean times
+below are milliseconds per pass, computed from the summed profile
+times and counts per width. The whole block includes drafting.
+Parallel alone cut verification GPU time by 0.32% at three rows
+and 0.72% at four. These differences were too small to move prose
+throughput consistently.
+
+| Schedule | GPU 3 | GPU 4 | Block 3 | Block 4 |
+| --- | ---: | ---: | ---: | ---: |
+| Stock | 9.211 | 9.996 | 11.443 | 12.250 |
+| One | 9.188 | 10.005 | 11.457 | 12.266 |
+| Four | 9.190 | 10.019 | 11.455 | 12.323 |
+| Parallel | 9.182 | 9.924 | 11.415 | 12.168 |
+| Both | 9.187 | 9.965 | 11.423 | 12.228 |
+
+The following means cover 14 unprofiled non-copy processes per arm.
+Times are milliseconds and peaks are decimal MB. Process and Metal
+memory overlap. All 100 processes had nominal thermal endpoints,
+normal memory pressure and no swap-outs.
+
+| Schedule | Setup | First ID | Decode | Full process | CPU | Peak MB | Metal MB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Stock | 517.0 | 78.0 | 1,017.8 | 1,728.7 | 753.9 | 1,276.6 | 22,035.9 |
+| One | 515.9 | 74.3 | 1,020.0 | 1,726.4 | 745.3 | 1,276.8 | 22,035.9 |
+| Four | 510.9 | 73.9 | 1,021.0 | 1,720.7 | 734.0 | 1,276.9 | 22,035.9 |
+| Parallel | 510.2 | 73.6 | 1,010.4 | 1,713.6 | 724.3 | 1,276.9 | 22,035.9 |
+| Both | 515.7 | 72.9 | 1,004.1 | 1,718.2 | 709.6 | 1,276.7 | 22,035.9 |
+
+Use revision `4ac7792c8a9f` and the [routing trial inputs](#routing-trial-inputs).
+In the CSV, `proj`, `shared` and `parallel` count changes during graph
+building, including discarded encodings. The suffix is the row count.
+Only profile rows have executed per-width counts and times. Filter on
+`eligible=1` for unprofiled speed comparisons.
+
+| Binary | SHA-256 |
+| --- | --- |
+| Stock | `5ddbbffb066fa88b1430f48b4dd65cff1ca60584c47800d0b9792de1b9a1e8fc` |
+| Narrow probe | `d24f2344d60e3ae561f043abdfd30159e176cc11feb8a718886865aeabce4d21` |
+
 ## Sixteen-row Qwen4 verification
 
 **Keep stock DFlash2 and bulk copies.** On December 26, 2026, each
