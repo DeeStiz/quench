@@ -1,0 +1,92 @@
+[
+  {
+    "messages": [
+      {
+        "role": "user",
+        "content": "Recommend a short introduction to astronomy from the library. Check it first."
+      },
+      {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+          {
+            "id": "call_a",
+            "type": "function",
+            "function": {
+              "name": "find_books",
+              "arguments": "{\"subject\": \"astronomy\"}"
+            }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "content": "[{\"title\": \"Winter Stars\", \"pages\": 132, \"copies\": 0}, {\"title\": \"Our Sky\", \"pages\": 116, \"copies\": 2}]",
+        "tool_call_id": "call_a"
+      },
+      {
+        "role": "assistant",
+        "content": "Our Sky is a 116-page introduction. The library has two copies available."
+      },
+      {
+        "role": "user",
+        "content": "Which one is currently checked out?"
+      }
+    ],
+    "tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "find_books",
+          "description": "Find available books with this subject.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "subject": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "subject"
+            ]
+          }
+        }
+      }
+    ],
+    "reasoning_effort": "medium"
+  },
+  {
+    "messages": [
+      {
+        "role": "user",
+        "content": "My script converts a comma-separated line to integers. Blank cells have to keep their position. Show a small function, then check an example."
+      },
+      {
+        "role": "assistant",
+        "content": "def cells(line):\n    return [int(x) if x.strip() else None for x in line.split(\",\")]\n\nassert cells(\" 2,,7, \") == [2, None, 7, None]\n\nA missing cell remains None, so later values stay in the correct column. If the file supports quotes or escaped delimiters, pass the entire file through a CSV reader instead."
+      },
+      {
+        "role": "user",
+        "content": "Convert it to accept quoted values using the standard library."
+      }
+    ],
+    "reasoning_effort": "medium"
+  },
+  {
+    "messages": [
+      {
+        "role": "user",
+        "content": "Two boxes contain 24 oranges altogether. The larger box holds five times as many as the smaller one. Explain the calculation to a ten year old."
+      },
+      {
+        "role": "assistant",
+        "content": "Draw a row of six identical baskets. Put one basket in the small box and five in the big box. Each basket has the same number of oranges, so divide 24 by six. That gives four oranges in each basket. The small box gets four and the big box gets twenty. You can check by adding four and twenty together."
+      },
+      {
+        "role": "user",
+        "content": "What changes if three oranges are moved from the large box to the small one?"
+      }
+    ],
+    "reasoning_effort": "low"
+  }
+]

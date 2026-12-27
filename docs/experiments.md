@@ -2,6 +2,159 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Glimmer 30B Quench4
+
+The [converter](quench4.md) builds **Glimmer 30B · Quench4** (Qn4)
+from Meta's BF16 weights. It allocates 18.95 GiB of tensor data,
+including 3.58 GiB for the original BF16 vision tensors. With tables
+and norms included, the text model takes 4.740 bits per weight.
+The complete model takes 5.467. This is a local conversion. No model
+files are in this repository.
+
+### Choosing the fit
+
+The compact trial put eight bits in K and V, six in the embedding,
+five in the head and four in every other matrix. It tried the first
+two starting points of the [group fit](../tools/affine_fit.c), used
+only the plain text for calibration, fit rank-32 bias corrections
+at strength 0.25 and stopped before the integer sweep. That took
+18.73 GiB. The [width planner](../tools/glimmer_precision.py) spent
+some of the K/V budget and another 229 MiB on other projections.
+It also prices the cost of scoring the vocabulary twice on a
+DFlash2 block. The [kernel timings](#glimmer-affine-projection-costs)
+come from this Mac.
+
+With those widths fixed, compare
+[five fits](../benchmarks/glimmer-quench4-rounding-2026-12-27.csv).
+Each uses ten starts per nonconstant group. The table gives the sum of
+squared projection errors on 128 evenly spaced output rows and 216
+input positions sampled from three development chats. The text-only
+bias fit used strength 0.25. The other four used 0.05. With text
+alone, one sweep of the integer codes lowered the median error by
+3.2% relative to the text-only bias fit. With text and chats, fitting
+biases alone saved 6.8%, one sweep saved 22.4% and two saved 20.4%.
+One sweep with chats won against the text-only bias fit on all 57
+matrices tested. These are development measurements. They do not
+measure answer accuracy.
+
+### Five checkpoints on the same engine
+
+The [benchmark](benchmarks.md#glimmer-30b-quantization-check) ran
+one model at a time on a 48 GiB M5 Max. Conversion from a verified
+local BF16 copy took 1,326.5 s (1,167.3 user and 93.6 system) with
+a peak physical footprint of 4.69 GiB. Separate checks read every
+file, compared the 1,018 unchanged tensors byte for byte and unpacked
+four rows independently from each compressed matrix.
+
+Quench needs packed weights for Glimmer. The 55.46 GiB BF16 original
+provides a CPU reference for accuracy only. Start comparisons of
+speed with Meta's native INT4. The size column counts all
+[weight files](../benchmarks/glimmer-quench4-models-2026-12-27.csv).
+The files differ in how much they store for images. The Metal
+column counts live allocations for text with the same 1.63 GiB
+assistant, at 8,192 positions. The process peak alone misses mapped
+weights. These measurements overlap.
+
+| Target | Files GiB | Metal GiB | First ID ms | Decode s | IDs/s | Blocks | ms/block | CPU s | Wall s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Meta INT4 | 14.92 | 15.35 | 445.9 | 2.754 | 116.2 | 62 | 44.42 | 0.929 | 6.744 |
+| Qn4 | 18.95 | 17.34 | 461.3 | 2.509 | 127.5 | 53 | 47.35 | 0.837 | 6.446 |
+| Compact trial | 18.73 | 17.12 | 513.0 | 3.211 | 99.7 | 69 | 46.54 | 0.865 | 7.525 |
+| oQ4e | 19.15 | 17.54 | 492.7 | 2.926 | 109.4 | 61 | 47.96 | 1.053 | 7.512 |
+| IQ3_S | 12.52 | 13.33 | 566.8 | 4.030 | 79.4 | 74 | 54.45 | 4.156 | 9.158 |
+
+Each fresh process ran five sampled prompts of 173–676 IDs,
+65 new tokens each. Settings were DFlash2 at 16 rows, BF16 prefill
+and KV, no prefix reuse. The first ID column averages the five
+first-token latencies. Decode counts the remaining 320 IDs. CPU and
+wall include opening the model, a separate warmup and closing the
+process. Peak process footprints ranged from 0.94 to 2.30 GiB.
+
+The first two rounds ran in opposite orders with nominal thermals,
+normal pressure and no swap-outs. The table reports their medians.
+The third round ran warm and included 748 swapped-out pages. We excluded
+it from timing. All 325 timed output IDs per model repeated exactly
+in all three rounds.
+
+Qn4 produced 9.7% more tokens per second than native INT4 on this
+mix. The first token took 15 ms longer on average. Including those
+first tokens, the five requests took 4.816 vs 4.984 s, a 3.4% saving.
+Against oQ4e, Qn4 saved 10.6% including first tokens and took
+201 MiB less space. The results varied by prompt. The inventory request
+decoded at 106 vs 86 IDs/s for Qn4 and native INT4. The module
+decoded at 230 vs 244.
+
+Draft acceptance explains most of the decode lead. Qn4 accepted
+267 of 326 proposals, native INT4 258 of 364. Each native block
+was cheaper, but native needed nine more blocks. On one replay of
+Qn4's exact continuation, oQ4e accepted 270 proposals to Qn4's 267.
+That pair ran warm and the opposite path did not fit in the time
+window. This sample does not establish a kernel speedup or a general
+ranking.
+
+### File layout and chat checks
+
+The [memory planner](../benchmarks/glimmer-quench4-models-2026-12-27.csv)
+reported 29 buffers for Qn4 text weights with no copies, 343 for
+oQ4e and 76 for native INT4. This measures
+the layout on this Mac. File order and quantization both differ
+between models, so these timings cannot isolate a speed benefit from
+the layout.
+
+All five models passed the [inventory exchange and nine short
+answers](../benchmarks/glimmer-quench4-http-2026-12-27.csv). Qn4
+generated 933 IDs over those eleven requests, oQ4e 911 and native
+INT4 993. These checks include reasoning and tool syntax. No tool
+was executed. The easy questions did not separate the models, and
+thermal state reached fair, so the HTTP times are diagnostic.
+
+### Comparing the full distributions
+
+[Score every next token](../benchmarks/glimmer-quench4-quality-2026-12-27.csv)
+after the same recorded history on a separate 640-position passage.
+Lower mean KL indicates a distribution closer to the original
+BF16 weights run on the CPU with FP32 math. Loss is the average
+negative log probability of the recorded token in nats. Same top ID
+counts matches with the CPU reference. A large miss changes that ID
+where the reference margin exceeds 0.5 nats. Text hits count matches
+with the actual continuation. All three counts are out of 640.
+
+| Model | Mean KL | Loss | Perplexity | Same top ID | Large misses | Text hits |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| BF16 CPU | 0.00000 | 1.6600 | 5.259 | 640 | 0 | 378 |
+| Meta INT4 | 0.04056 | 1.6821 | 5.377 | 564 | 14 | 377 |
+| Qn4 | 0.01267 | 1.6703 | 5.314 | 598 | 5 | 380 |
+| Compact trial | 0.01517 | 1.6631 | 5.275 | 599 | 4 | 381 |
+| oQ4e | 0.01797 | 1.6772 | 5.351 | 596 | 5 | 375 |
+| IQ3_S | 0.04810 | 1.6916 | 5.428 | 575 | 15 | 372 |
+
+Qn4 reduced mean KL by 29.5% relative to oQ4e and 68.8% relative to
+native INT4. The paired difference against oQ4e was −0.00530 nats
+(95% block bootstrap interval −0.00764 to −0.00317). The compact
+trial had the most top-ID matches and the lowest loss among the five
+compressed models. Its lead over Qn4 was one match and 0.00724 nats
+of loss. The intervals for Qn4's differences in loss include zero
+against all four peers. This is one passage, with ten blocks for
+resampling. It says little about the success rate on other tasks.
+
+[Repeating the comparison on the CPU](../benchmarks/glimmer-quench4-numerics-2026-12-27.csv)
+removes differences between CPU and Metal arithmetic. Qn4 still had
+the lowest mean KL at 0.01205, followed by the compact trial at
+0.01450, oQ4e at 0.01760 and native INT4 at 0.03976. The CPU reader
+cannot unpack IQ3_S. Comparing each of those four checkpoints with
+itself across CPU and Metal gave KL values of 0.00050 to 0.00058
+and changed 11 to 16 top IDs. None of these changes exceeded the
+large-miss threshold.
+
+[Plain and assisted replays](../benchmarks/glimmer-quench4-controls-2026-12-27.csv)
+compared five 33-token histories per file. With the five-row cap,
+all 825 draws and all 166,689,600 BF16 logits matched plain decoding.
+With the default cap of 16 rows, five draws changed. Qn4, the
+compact trial and native INT4 changed one apiece, oQ4e changed two
+and IQ3_S none. All were on the inventory prompt. These are
+differences at a fixed history. A free continuation can diverge
+after a single change.
+
 ## Glimmer affine projection costs
 
 **Measure each projection at the row counts the model will use.** On

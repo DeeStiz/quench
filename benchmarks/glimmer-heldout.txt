@@ -1,0 +1,25 @@
+At eight in the morning the repair café opens its doors. A volunteer ties a length of red ribbon to the handle of each machine that is waiting for parts. When something has been fixed she replaces the ribbon with a little folded note. The owner of a broken lamp arrives just in time to watch its bulb come on. She reads the note twice, puts it into her pocket and asks if she can help at the next session. By closing time every chair is taken, and the volunteers have started to plan a larger workshop for the following month.
+
+A box contains six white stones and four black stones. Two stones are drawn without replacement. To find the probability of drawing one of each color, split the event into two possible orders. White followed by black has probability six tenths times four ninths. Black followed by white has the same probability. Their sum is forty-eight ninetieths, or eight fifteenths. A second method counts unordered pairs. There are twenty-four ways to choose stones of different colors and forty-five ways to choose any two stones.
+
+We can update a running mean using a single pass over the data. The next observation changes the old mean by the difference between the observation and the mean, divided by the new count.
+def averages(measurements):
+    count = 0
+    mean = 0.0
+    for value in measurements:
+        if value is None:
+            continue
+        count += 1
+        mean += (value - mean) / count
+        yield mean
+
+assert list(averages([3, None, 9, 6])) == [3.0, 6.0, 6.0]
+
+El primer sábado de abril, los vecinos se reunieron en la plaza para intercambiar semillas. Un grupo de estudiantes organizó las mesas por especie y escribió los nombres en pequeñas tarjetas de cartón. Las plantas que necesitaban más luz se quedaron cerca de la ventana. Al terminar la tarde todavía quedaban varias cajas de tomates, pero nadie había traído las macetas que hacían falta. Decidieron guardarlas en el salón de la escuela y volver al día siguiente con los materiales.
+
+When a sheet of paper is folded along a straight crease, each point on one side is reflected across the line of the fold. A point lying exactly on the crease stays where it was. The segment joining any other point to its reflection is perpendicular to the crease, and the crease passes through its midpoint. This gives a simple construction for the perpendicular bisector of a segment. Bring the two endpoints together, press the paper flat, then unfold it and draw along the crease.
+
+The service accepts a search request with a destination and a list of tags. For a successful request the response body includes the matching records and an optional cursor.
+{"destination":"North Hall","tags":["chairs","lighting"],"limit":2}
+{"records":[{"id":41,"label":"Reading light","available":true},{"id":72,"label":"Folding chair","available":false}],"cursor":"page-3"}
+Pass the cursor unchanged to request the next page. An empty records array can still be followed by more pages. Stop only when the response omits the cursor.

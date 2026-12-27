@@ -257,6 +257,8 @@ src/affine_format.h
 src/affine_load.c
 src/affine_load.h
 tests/affine_format_test.c
+tests/affine_fit_test.c
+tools/affine_fit.c
 mk/affine.mk
 # Muse Glimmer 1.5: config parser, graph builder, memory plan, chat and tests.
 src/muse_glimmer_config.c
@@ -277,6 +279,11 @@ src/plan_muse_glimmer.c
 src/chat_muse_glimmer.c
 tests/muse_glimmer_config_test.c
 tools/glimmer_compare.py
+tools/glimmer_precision.py
+tools/glimmer_quench4.json
+benchmarks/glimmer-sensitivity-2026-12-27.csv
+benchmarks/glimmer-cost-trials-2026-12-27.csv
+benchmarks/glimmer-affine-costs-2026-12-27.csv
 tests/glimmer_compare_test.py
 mk/muse_glimmer.mk
 # Chat templates: the interpreter and its stored cases (src/chat_* is synced anyway).

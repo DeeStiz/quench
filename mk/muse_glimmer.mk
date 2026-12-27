@@ -58,6 +58,20 @@ MUSE_GLIMMER_SAVED ?= build/glimmer-$(notdir $(MUSE_GLIMMER_MLX))
 .PHONY: muse-glimmer-reference muse-glimmer-truth muse-glimmer-oracle-test
 muse-glimmer-reference: build/chat_cli
 	$(AFFINE_PYTHON) tests/muse_glimmer_oracle.py mlx "$(MUSE_GLIMMER_MLX)" build/chat_cli "$(MUSE_GLIMMER_SAVED)-mlx.npz"
+
+.PHONY: muse-glimmer-precision-test
+muse-glimmer-precision-test:
+	$(PYTHON) tools/glimmer_precision.py
+portable-test: muse-glimmer-precision-test
+
+.PHONY: muse-glimmer-reference-test
+muse-glimmer-reference-test:
+	$(AFFINE_PYTHON) tests/muse_glimmer_reference_test.py
+
+.PHONY: muse-glimmer-quantize-test
+muse-glimmer-quantize-test: build/affine_fit.dylib
+	$(AFFINE_PYTHON) tests/glimmer_quantize_test.py
+
 muse-glimmer-truth:
 	$(AFFINE_PYTHON) tests/muse_glimmer_oracle.py truth "$(MUSE_GLIMMER_MLX)" "$(MUSE_GLIMMER_SAVED)-mlx.npz" "$(MUSE_GLIMMER_SAVED)-fp32.npz"
 muse-glimmer-oracle-test: build/qwen35_cli build/stream_cli build/stages.metallib
