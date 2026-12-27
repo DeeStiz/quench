@@ -2,6 +2,53 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Glimmer answer choices and tools
+
+**Qn4 answered 286 of 299 correctly** on the validation split of
+[ARC-Challenge](evaluation.md#glimmer-answer-choices). The original
+BF16 model scored 289. On each question we compared the next-token
+scores of the possible letters. No examples or generated reasoning.
+The original ran on the CPU in FP32. The five compressed models ran
+on Metal in Quench with BF16 prefill, no draft and no prefix reuse.
+
+| Model | Correct | Same choice as BF16 | Gained | Lost | KL from BF16 | Log loss | Tool tasks |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Meta BF16 | 289 | 299 | — | — | 0 | 0.1170 | — |
+| Meta INT4 | 283 | 293 | 0 | 6 | 0.02126 | 0.1539 | 8/8 |
+| Quench4 | 286 | 294 | 1 | 4 | 0.00752 | 0.1242 | 8/8 |
+| Compact trial | 285 | 295 | 0 | 4 | 0.01041 | 0.1286 | 8/8 |
+| oQ4e | 286 | 294 | 1 | 4 | 0.00840 | 0.1213 | 8/8 |
+| IQ3_S | 286 | 294 | 1 | 4 | 0.02729 | 0.1542 | 8/8 |
+
+Qn4 stayed closest to the original distribution over letters, as on
+the [full vocabulary check](#glimmer-30b-quench4). Among the quants,
+oQ4e assigned the least log loss to the correct answers. The compact
+trial matched the most original choices. Each of oQ4e and IQ3_S had
+one tie. Splitting credit on ties gives both 286.5. Four of the five
+Qn4 changes came on questions where the top BF16 scores were within
+0.5 logits of each other.
+
+Against Meta INT4 directly, Qn4 got four more right and one more
+wrong (two-sided exact paired test, p = 0.375). It traded two wins
+and two losses with oQ4e. These small differences on a single public
+validation set do not establish a general accuracy ranking. We did
+not use the questions to tune the quant.
+
+The [tool checks](benchmarks.md#glimmer-answer-choices-and-tools)
+exercised the chat server with a 16-row DFlash2 limit and low reasoning
+effort. All 40 tasks passed, 17 requests per model. They include
+escaped and nested arguments, multiple calls, a long tool result
+and a request that needs no tool. The longest prompt took 4,270 IDs.
+All 85 completion lengths matched the server recordings. Prompt reuse
+was off. No pages swapped out. The Mac warmed up during the second
+science run, so use the [separate paired measurements](#glimmer-30b-quench4)
+for speed.
+
+The CPU reference packed the 299 questions into 36 independent
+batches, 19,385 IDs total. The five passes took 799 seconds excluding
+queue time. Two single-question checks with a full head picked the
+same letters, with a maximum score difference below 0.000018.
+
 ## Glimmer 30B Quench4
 
 The [converter](quench4.md) builds **Glimmer 30B · Quench4** (Qn4)

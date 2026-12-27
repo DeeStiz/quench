@@ -279,6 +279,8 @@ src/plan_muse_glimmer.c
 src/chat_muse_glimmer.c
 tests/muse_glimmer_config_test.c
 tools/glimmer_compare.py
+tools/glimmer_choices.py
+tests/glimmer_choices_test.py
 tools/glimmer_precision.py
 tools/glimmer_quench4.json
 benchmarks/glimmer-sensitivity-2026-12-27.csv
