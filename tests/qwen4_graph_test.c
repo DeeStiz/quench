@@ -594,6 +594,7 @@ static void score_bands(int fast, int quant) {
   qd_kv_schedule schedule = {.capacity = TEST_MAX_LAYERS, .splits = cuts};
   qd_model_kv_schedule(model, &schedule);
   static const uint32_t lengths[][2] = {
+      {16384, 1024}, {16388, 1024}, {32768, 1024}, {32772, 1024},
       {16384, 2048}, {16388, 2048}, {32768, 2048}, {32772, 2048},
       {32769, 2047}, {65536, 2043},
       {65536, 512},  {65536, 513},  {131072, 2048}, {QD_POSITION_LIMIT, 2048}};
@@ -834,6 +835,49 @@ static uint32_t prompt_ops(uint32_t rows, const char *kernel) {
   return found;
 }
 
+// The fast MLX prompt path gathers expert rows directly from row 9.
+// Verify and prompt use the same small kernels but select different reductions.
+static void prompt_experts(const spec *s) {
+  open_capacity(s, CAPACITY, 1, 0);
+  for (uint32_t rows = 1; rows <= 8; ++rows) {
+    for (int verify = 0; verify < 2; ++verify) {
+      uint32_t count, routed = 0;
+      if (verify ? qd_build_verify_rows(model, 32, 0, rows, ops, TEST_MAX_OPS, &count)
+                 : qd_build_prefill_chunk(model, 32, 0, rows, 0, ops, TEST_MAX_OPS, &count))
+        die("small expert rows");
+      for (uint32_t i = 0; i < count; ++i)
+        if (!strcmp(ops[i].kernel, "route_rows")) {
+          CHECK(ops[i].params[0] == (verify ? 1 : rows), "routing at %u rows", rows);
+          ++routed;
+        }
+      CHECK(routed == s->layers, "missing router at %u rows", rows);
+    }
+  }
+  for (uint32_t rows = 9; rows <= 64; ++rows) {
+    uint32_t count, maps = 0, fused = 0;
+    if (qd_build_prefill_chunk(model, 512, 0, rows, 0, ops, TEST_MAX_OPS, &count))
+      die("expert tail");
+    for (uint32_t i = 0; i < count; ++i) {
+      const qd_op *op = &ops[i];
+      CHECK(strcmp(op->kernel, "pack_tokens"), "packed %u input rows", rows);
+      if (!strcmp(op->kernel, "expert_row_map")) {
+        CHECK(op->params[0] == rows * 8 && op->params[1] == 16, "row map at %u", rows);
+        ++maps;
+      }
+      if (!strcmp(op->kernel, "affine_staged_q4_glu_dual32")) {
+        CHECK(op->params[4] == 2 && op->params[5] == 1, "expert tiles at %u", rows);
+        ++fused;
+      }
+    }
+    CHECK(maps == s->layers && fused == s->layers, "unfused experts at %u", rows);
+  }
+  close_model();
+  open_capacity(s, CAPACITY, 0, 0);
+  CHECK(prompt_ops(63, "pack_tokens") == s->layers &&
+        prompt_ops(63, "expert_offsets32_parallel") == s->layers, "non-fast expert tail");
+  close_model();
+}
+
 // Experts in ggml's blocks change only the kernels that read them.
 static void packed_experts(const spec *s) {
   static const struct {
@@ -869,6 +913,8 @@ static void packed_experts(const spec *s) {
             "%s: %u rows of packed experts", types[i].name, rows);
     CHECK(prompt_ops(5, glu) == s->layers && prompt_ops(5, down) == s->layers, "%s: a short prompt",
           types[i].name);
+    CHECK(prompt_ops(63, "pack_tokens") == s->layers &&
+          prompt_ops(63, "expert_offsets32_parallel") == s->layers, "%s: a tail", types[i].name);
     CHECK(prompt_ops(512, prompt) == s->layers && prompt_ops(512, linear) == s->layers,
           "%s: a prompt", types[i].name);
     for (int large = 0; large < 2; ++large) {
@@ -943,6 +989,7 @@ int main(int argc, char **argv) {
   rows_mtp_route(&wide);
   reserves(&wide);
   ngram_rows(&wide);
+  prompt_experts(&wide);
   packed_experts(&wide);
   exl3_graphs();
 

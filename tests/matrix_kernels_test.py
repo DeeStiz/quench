@@ -53,9 +53,9 @@ class Shape(NamedTuple):
 
 
 SHAPES = (
-    # Qwen4: routed gate and up from 64 rows, each of them below that, routed
-    # down, shared down, hyper-connection down.
-    Shape("affine_staged_q4_glu_dual32", 4, 2048, 512, 64, EXPERTS, DENSE_ROWS, PROMPTS),
+    # Qwen4: routed gate and up, the unfused fallback, routed down,
+    # shared down and hyper-connection down.
+    Shape("affine_staged_q4_glu_dual32", 4, 2048, 512, 64, EXPERTS, DENSE_ROWS, {16: 8, 32: 4, **PROMPTS}),
     Shape("affine_staged_q4", 4, 2048, 512, 64, EXPERTS, DENSE_ROWS, {16: 4, 32: 4}),
     Shape("affine_staged_q4", 4, 512, 2048, 64, EXPERTS, DENSE_ROWS, {16: 16, 32: 8, **PROMPTS}, (1, 2, 4)),
     # The checkpoint has no routed Q8 matrix, so a few experts do, and the
@@ -235,7 +235,9 @@ def check_plans(rng, shape):
 def prompt_plan(rng, shape, rows):
     """Eight experts a row, some experts more popular than others, in the tiles
     and with the dispatch bound of moe_large (decode_build_layers.c)."""
-    experts, tile = shape.experts, 16 if rows >= 64 else 32
+    experts = shape.experts
+    separate = shape.kernel == "affine_staged_q4" and shape.k == 2048
+    tile = 32 if separate and rows < 64 else 16
     scores = rng.normal(size=experts) + rng.gumbel(size=(rows, experts))
     chosen = np.argsort(-scores, axis=1)[:, :8]
     groups = [(e, np.flatnonzero((chosen == e).any(axis=1))) for e in np.unique(chosen)]

@@ -21,6 +21,7 @@ The [README](../README.md#measured-performance) has one table of headline speeds
 | --- | --- |
 | How do the chat models compare on one prompt, and with mlx-lm? | [Seven models on 4,096 tokens](experiments.md#december-22-2026-seven-models-on-one-4096-token-prompt) |
 | Is Qwen4 faster than oMLX on a long tool call? | [Matched 65,536-token comparison](archive/engine-audit.md#matched-65536-token-comparison) |
+| What happens when Qwen4 finishes a prompt with a short step? | [Expert routing at 9–63 rows](experiments.md#qwen4-experts-on-short-prompt-steps) |
 | How does Muse Glimmer do in a real coding session? | [OpenCode replays](muse-glimmer-engines.md) |
 | How much memory does each model need? | [Planned and measured memory](memory-planning.md#calibration-m5-max-48-gib-december-20-2026) |
 | How do I measure a change? | [Benchmark acceptance](benchmarks.md#how-to-claim-a-result) |
@@ -92,7 +93,6 @@ This is the only list of open work. When an item ships or is dropped, delete it 
 - **Nemotron-H past 140,000 IDs.** Lightning goes from 127 IDs/s at 8,148 IDs to 40 at 262,092. Profile a decode step at both lengths, cooled, to see [how much of that is attention](experiments.md#december-23-2026-ideas-from-three-long-context-papers) before trying to read fewer keys.
 - **Gemma 4 decode kernels (`O8`).** They [missed two accuracy limits](experiments.md#december-22-2026-gemma-4-decode-kernels) on raw text and shipped as an exception. Compare them and the row kernels with FP32 on more texts, to see whether a small loss is real. They do not run 5 and 6-bit files yet, though the products they share with Qwen3.5 now read those widths. Time copied drafts on them.
 - **5 and 6-bit files on the shared decoder.** Qwen3.5's decode kernels now read these widths, but `src/decoder_config.c` still uses them only for BF16, 4 and 8 bits. Files with F16 scales need their own versions first.
-- **Qwen4 prompt steps of 9 to 63 rows.** From 64 rows the experts use a fused gate and up projection and [16-row tiles](archive/adapter-qualification.md). Shorter steps, such as the end of a prompt or a short tool result, still take the older path with 32-row tiles. Time both paths there.
 - **Inkling-2 and Nemotron-H decode steps.** One-token steps of [Qwen3.5](experiments.md#december-22-2026-qwen35-decode-kernels) and [Gemma 4](experiments.md#december-22-2026-gemma-4-decode-kernels) got faster when the projections took over the norm and the residual add. Both of these families still run several of those as kernels of their own. Profile a step first.
 - **Qwen3.8 27B verify blocks.** With its [draft model](server-api.md#qwen38-27b-with-a-dflash2-draft), most of the time goes to checking proposals on the row kernels, which repeat a one-row step's bits. A 16-row tile on matrix units, as Muse Glimmer has, could be cheaper: the existing 64-row one would not be. Replies could then differ from plain decoding at near ties, so judge it by the [decode accuracy check](experiments.md#december-22-2026-qwen35-decode-kernels).
 - **LFM3-VL drafts.** Three [draft ideas](experiments.md#december-22-2026-lfm3-vl-and-its-dflash2-draft) are untested.

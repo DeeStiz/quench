@@ -2,6 +2,70 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Qwen4 experts on short prompt steps
+
+A Qwen4 row chooses eight of 256 experts. With 32 prompt rows each
+expert can receive a different row, leaving a 32-row tile nearly empty.
+[ScatterMoE](https://arxiv.org/abs/2403.08245) describes the cost of
+padding and copying routed inputs. Quench already avoids the input
+copies on long prompts. Use the same row map, fused gate and up
+projections and 16-row tiles for **9–63** fast prompt rows with MLX
+Q4 g64 experts. Packed weights, masked attention and trial verification
+keep their previous dispatches. The Metal library is unchanged.
+
+First, extracting the common small expert path left all 6,103 graph
+hashes from `build/qwen4_graph_test --dump` identical. With direct
+gathering enabled, a nine-row final step with 40 layers lost
+80 operations (1,599 → 1,519). For the installed oQ4 with no drafter,
+`quench check` at capacity 4,096 and chunk 512 reserved 144 MiB less
+scratch. At chunk 1,024 or 2,048 it saved 64 MiB on the larger contexts
+tested. A synthetic model with different projections now needs another
+32 MiB for index scores between 16K and 32K positions at chunk 1,024.
+The old short-prompt buffers had covered that size class.
+
+The first comparison put the baseline in a subdirectory without a
+sibling `stages.metallib`. That [changes the automatic verifier](../src/optimization_identity.h)
+even when given the same library by absolute path. Ten of 35 MTP
+requests had different draft counts and one had different IDs.
+Forcing matrix verification on the baseline beside the library
+reproduced all 35 discarded baseline outputs and draft counts.
+The [corrected comparison](benchmarks.md#comparing-qwen4-prompt-tails)
+checks both paths before loading weights.
+
+[The measurements](../benchmarks/qwen4-short-experts-2026-12-27.csv)
+on December 27 used the same Qwen4 oQ4 target and r12 weights as the
+[draft comparison](#five-qwen4-dflash2-checkpoints). In all 350
+requests per build, every one of the 5,040 output IDs matched, as did
+the draft counts. The four plain output rows per prompt also matched
+on every BF16 score with both BF16 and NVFP4 caches, 69,529,600 scores
+in total. The 13 routing and layout tests, 79 verification comparisons
+and Q4 projection and GLU checks passed.
+
+The six timed pairs used embedded MTP and BF16 KV. Two reached thermal
+state 1 in the new process, leaving four pairs with both sides nominal.
+The new build ran first in three of those four pairs. All launches
+had normal pressure and zero swap-outs. The table uses only the four
+clean pairs. Sum first-ID times within a launch, then take the median
+in ms for each build. The last column counts individual prompts in all
+four pairs, including controls outside the affected widths.
+
+| Prompt IDs | Before | After | Faster |
+| --- | ---: | ---: | ---: |
+| 512 plus 9–63 (twelve lengths) | 1,920.35 | 1,817.43 | 48/48 |
+| 545 repeated, 1,033, 1,087 and 2,081 | 1,204.24 | 1,156.46 | 15/16 |
+| 512, 520, 576 and 945 controls | 604.10 | 601.58 | 7/16 |
+| 9–63 alone (diagnostic) | 565.93 | 494.86 | 48/48 |
+| All 35 requests | 4,413.48 | 4,180.92 | 126/140 |
+
+The median **individual paired** first-ID reduction for 512 plus 9–63
+was 4.76%. For the 12-request sum the paired reduction ranged from
+4.07 to 6.61%. Each MTP process made 578 proposals and accepted 255.
+Median decode wall time barely moved (3,166 → 3,163 ms). Whole-process
+wall and CPU times went from 8.263 to 8.012 s and 1.112 to 1.098 s.
+Peak scratch fell from 430.48 to 286.48 MiB. Reported Metal allocation
+fell from 21,311.39 to 21,167.39 MiB, and peak process footprint from
+1,059.75 to 915.21 MiB. These measures overlap.
+
 ## Sampling in ID order
 
 [Grouping scores](#grouping-penalized-scores) left the full distribution

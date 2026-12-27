@@ -322,6 +322,43 @@ setup time. Report `copy` separately. The CSV's `first_diff` and
 control. A blank means no difference or an inapplicable comparison.
 Hashes use SHA-256 of Python's default `json.dumps` of each ID list.
 
+## Comparing Qwen4 prompt tails
+
+The [short expert comparison](experiments.md#qwen4-experts-on-short-prompt-steps)
+uses the same native library, checkpoint and prompt IDs with two builds
+of `stream_cli`. Build `make build/stream_cli` on `a361f2165674`.
+Keep that executable as `build/stock-stream` **beside the candidate's
+`build/stages.metallib`** so both qualify for the same default verifier.
+The [driver](../tools/prompt_compare.py) checks the device and inode of
+the library beside each real executable, as the engine does.
+
+```sh
+make build/stream_cli build/chat_cli build/stages.metallib
+MODEL=~/models/Qwen4-35B-A3B-abliterated-oQ4-mtp
+DF=~/models/Qwen4-35B-A3B-DFlash2-r12
+python3.15 tools/prompt_compare.py "$MODEL" build/stock-stream build/prompts.jsonl --dflash "$DF" --dry-run
+```
+
+In one [exclusive window](../AGENTS.md), run the Python command
+without `--dry-run`. Leave the verifier and picked-attention overrides
+unset. Use a new output file. Keep the raw output local. It contains
+checkpoint metadata and complete token IDs.
+
+Each process opens one engine at capacity 4,096 and chunk 512. Prompt
+reuse is off. For each of 35 requests, check chunk boundaries and
+record all output IDs and proposal and acceptance counts. The plain
+BF16 and NVFP4 checks digest all 248,320 scores for each of four
+outputs. The DFlash2 check and each embedded MTP request generate 17 IDs.
+Only the latter are timed for comparison. Discard MTP pair zero as
+warmup. Reverse process order for each subsequent pair. Compare only
+pairs with matching outputs, nominal temperature, normal pressure and
+no swap-outs. First-ID time excludes model setup. The process time
+includes opening, all requests and closing. In the CSV, `tails_ms`
+sums first-ID times for twelve prompts of 512 plus 9–63 IDs. `steps_ms`
+uses the same twelve widths in isolation. `other_ms` covers one
+repetitive and three longer inputs. `controls_ms` covers 512, 520, 576
+and 945 IDs.
+
 ## Timing full-distribution draws
 
 For the [ID-order run](experiments.md#sampling-in-id-order), repeat the

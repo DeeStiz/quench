@@ -492,6 +492,9 @@ class Stage:
         if not 1 <= self.rows <= max_rows or (live_rows is None and fields["input"].shape[0] != 1):
             raise ValueError("unsupported batch or prefill length for " + name)
         self.tune = self.rows >= 64 if tune is None else tune
+        if (name == "mlp" and tune is None and expert_tile is None
+                and 8 < self.rows < 64 and self.short_q4_experts()):
+            self.tune, expert_tile = True, 16
         if expert_tile is None:
             expert_tile = 32
             if name == "mlp" and self.tune and self.rows >= 64:
@@ -874,6 +877,19 @@ class Stage:
             (hidden // 64, self.expert_run_bound, 1), 128,
         )
         return out
+
+    def short_q4_experts(self):
+        """Match the native Q4 g64 binding before fusing a short prompt."""
+        for proj, k, n in (("down", 512, 2048), ("gate", 2048, 512), ("up", 2048, 512)):
+            name = f"switch_mlp.{proj}_proj."
+            weight = self.weight_tensor(name + "weight")
+            if weight.dtype != np.uint32 or weight.shape != (256, n, k // 8):
+                return False
+            for suffix in ("scales", "biases"):
+                field = self.weight_tensor(name + suffix)
+                if field.dtype != np.uint16 or field.shape != (256, n, k // 64):
+                    return False
+        return True
 
     def decode_expert_weights(self):
         """Bind the exact layouts consumed by the one-token expert kernels."""
