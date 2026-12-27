@@ -63,41 +63,91 @@ def metadata(source, dest, recipe, index, total, ids, chats):
 base_model: {recipe['base_model']}
 base_model_relation: quantized
 license: apache-2.0
+pipeline_tag: text-generation
 tags:
-- mlx
 - quench
+- metal
+- apple-silicon
 ---
 
 # {recipe['display']}
 
-`{recipe['long']}` uses the short name **{recipe['short']}** in comparisons.
-It is a mixed-precision conversion of [Meta's BF16 model](https://huggingface.co/{recipe['base_model']}/tree/{recipe['revision']}).
-Quench runs the text path. The optional DFlash2 assistant is a separate
-download. The [Quench4 guide](https://github.com/DeeStiz/quench/blob/main/docs/quench4.md)
-describes the conversion.
+A mixed-precision version of [Meta's Muse Glimmer 1.5 30B](https://huggingface.co/{recipe['base_model']}/tree/{recipe['revision']})
+for text on Macs with Apple silicon. It runs in [Quench](https://github.com/DeeStiz/quench)
+and was tested with version 0.4.0. Other engines have not been tried.
 
-From the Quench checkout, inspect memory use with
-`build/quench check {recipe['long']}` after installing this folder in
-`~/models`.
+Most matrices use 4 bits. Those where rounding costs the most accuracy for
+their size use 5, 6 or 8. In the tests below the scores of this version,
+**{recipe['short']}** in the tables, stay closer to the original's than those of
+three other compressed versions.
 
-The text matrices use 4, 5, 6 or 8 bits with one F16 scale and bias per
-64 weights. Quench used original text and synthetic chat to fit each group,
-refined the codes and biases across groups, and arranged the tensors in
-execution order. The configuration records the per-matrix widths. The
-normalization weights and vision weights retain their BF16 values. The vision
-shard is included for completeness. Image and video inference have
-not been evaluated.
+## Run it
 
-| Measurement | Value |
+Install Quench with `brew install deestiz/tap/quench` and put this folder in
+`~/.quench/models` under the name `{recipe['long']}`. Then:
+
+```sh
+quench check {recipe['long']}
+quench run {recipe['long']}
+```
+
+`quench check` says whether it fits your Mac and how long a conversation can
+get. `quench serve` starts a server for apps that speak the OpenAI or
+Anthropic API. Replies come faster with Meta's draft model,
+[Muse-Glimmer-1.5-30B-INT4-assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant).
+`quench serve` uses it when it is in the same place and fits.
+
+By Quench's estimate a Mac with 32 GB of memory runs both, and one with 24 GB
+runs neither at the default conversation length.
+
+## Measurements
+
+On a MacBook Pro with M5 Max and 48 GB, all in the same build of Quench.
+Speed is with the draft model, over five short prompts. KL is the distance
+from the original's next-token scores over one passage of 640 tokens, where
+lower is closer. The last column counts correct answers to 299 science
+questions (ARC-Challenge), of which the original gets 289.
+
+| Version | Text and draft in GPU memory | Tokens/s | First token | KL | Science |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| {recipe['short']} | 17.34 GiB | 127.5 | 461 ms | 0.0127 | 286 |
+| Meta INT4 | 15.35 GiB | 116.2 | 446 ms | 0.0406 | 283 |
+| oQ4e | 17.54 GiB | 109.4 | 493 ms | 0.0180 | 286 |
+| GSQ-RCO IQ3_S | 13.33 GiB | 79.4 | 567 ms | 0.0481 | 286 |
+
+These are small samples. The differences in science answers are too small to
+rank the versions, and speed varied by prompt: Meta INT4 was faster on one of
+the five. Without a draft model, one run of each gave 29.4 tokens/s here and
+33.0 for Meta INT4. The [full report](https://github.com/DeeStiz/quench/blob/main/docs/experiments.md#glimmer-30b-quench4)
+has the inputs and conditions.
+
+## What was changed
+
+- The text matrices were rounded to 4, 5, 6 or 8 bits, with an F16 scale and
+  bias for each 64 weights. `config.json` lists the width of each matrix.
+- Text and chats written for this conversion were used to choose the rounding.
+  The model was not trained further.
+- The normalization weights keep their BF16 values, and so do the vision
+  weights. Quench does not use the vision weights, and pictures and video have
+  not been tried.
+
+| Size | |
 | --- | ---: |
 | Tensor bytes | {total:,} |
-| Text bits per weight including tables and norms | {text_bpw:.3f} |
-| Complete bits per weight including vision | {full_bpw:.3f} |
+| Bits per weight, text | {text_bpw:.3f} |
+| Bits per weight, with vision | {full_bpw:.3f} |
 
-[Recipe and source hashes](quench_quant.json) · [Original model card](UPSTREAM.md) · [License](LICENSE) · [Usage policy](USAGE_POLICY.md)
+The [guide](https://github.com/DeeStiz/quench/blob/main/docs/quench4.md) explains
+the method and how to build the same files. [quench_quant.json](quench_quant.json)
+has the recipe and the checksums of the source files. `shasum -a 256 -c SHA256SUMS`
+checks this folder.
 
-The original getting-started notes refer to the upstream checkpoints.
-Run `shasum -a 256 -c SHA256SUMS` in this directory to check the local files.
+## Limits and license
+
+The limits in [Meta's model card](UPSTREAM.md) apply here too, and Meta's
+safety results were not repeated for this version. The license is
+[Apache 2.0](LICENSE), as for the original, with Meta's [usage policy](USAGE_POLICY.md).
+[GETTING_STARTED.md](GETTING_STARTED.md) is Meta's and describes the original files.
 """
     (dest / "README.md").write_text(card)
     sums = [f"{sha256(path)}  {path.name}\n" for path in sorted(dest.iterdir())]
