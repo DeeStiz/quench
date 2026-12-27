@@ -205,7 +205,7 @@ typedef struct {
   int (*emit)(void *context, uint32_t *ids, uint32_t count);
   void *context;
   int reuse;
-  int early_mark; // optional first prompt checkpoint below the regular interval
+  int early_mark; // optional checkpoint at a complete prompt chunk
   // With reuse, where the final assistant turn's header starts (0: unknown).
   // A later request re-renders that turn differently (templates drop
   // reasoning and the empty thinking block from history), so an adapter

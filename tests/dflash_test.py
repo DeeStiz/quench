@@ -3,15 +3,46 @@ import sys
 from pathlib import Path
 
 from prefix_reuse_test import Engine
-from tokenizer_test import reference
+
+
+def aligned_replay(cli, model, lib, draft, ids):
+    """Compare with uninterrupted greedy prefill, including across a park."""
+    e = Engine(cli, model, lib, 12288, 2048, park=3, park_bytes=2 << 30,
+               dflash=draft, kv_cache="bf16")
+    try:
+        def run(prompt, reuse=True, splits=()):
+            result = e.send(dict(ids=prompt, reuse=reuse, max_tokens=48,
+                                 early_mark=True, splits=splits))
+            assert "error" not in result, result.get("error")
+            return result
+
+        target = ids[:11441]
+        fresh = run(target, False)
+        # Even an aligned mark is unusable if an earlier split shifted it.
+        run(ids[:10813], splits=[3073])
+        seed = run(ids[:10813])
+        assert seed["reused"] == 0
+        run(ids[10000:12000])
+        warm = run(target)
+        assert warm["source"] == 4 and warm["reused"] == 10240 and not warm["fork"]
+        exact = run(target)
+        assert exact["source"] == 3
+        for key in ("out", "proposed", "accepted"):
+            assert fresh[key] == warm[key] == exact[key], key
+        print("Greedy aligned DFlash2 replay passed", flush=True)
+    finally:
+        e.close()
 
 
 def main():
+    from tokenizer_test import reference
+
     model, draft, cli, lib = sys.argv[1:]
     enc = reference(Path(model))
     text = Path("src/decode_loop.c").read_text()
     ids = enc.encode(text, disallowed_special=())
     assert len(ids) > 12000
+    aligned_replay(cli, model, lib, draft, ids)
     sampling = dict(temperature=0.6, top_p=0.95, top_k=20, seed=117)
     for kv, chunk in (("nvfp4", 2048), ("bf16", 513)):
         e = Engine(cli, model, lib, 12288, chunk, park=4, park_bytes=3 << 30,

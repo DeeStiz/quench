@@ -56,7 +56,7 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 | `--explain` | off | Print the settings tuning applied |
 | `--optimize MODE` | `auto` | Tuning objective: `auto`, `latency`, `throughput` or `memory` ([tuning](tuning.md)) |
 | `--park N`, `--park-gib [NAME=]GIB` | 8, 8 | Conversations kept in host memory when another takes the caches over, and the memory they may use; `--park 0` turns it off |
-| `--early-prefix-mark` | off | Save a [reusable point](server-api.md#experimental-early-prefix-checkpoint) early in a long prompt, so a request that changes only the end starts sooner |
+| `--early-prefix-mark` | off | Save a [complete prompt chunk](server-api.md#experimental-early-prefix-checkpoint) for requests that change the end |
 | `--record DIR` | off | Save each chat for [`quench replay`](commands.md#replay-recorded-chats). Full prompts and replies are stored unencrypted in this absolute folder |
 | `--park-dir DIR`, `--park-disk-gib GIB` | off | [Keep the prompt cache across restarts](#keep-the-prompt-cache-across-restarts), up to this much disk space. Works with every chat family except LFM3. Prompt IDs and KV data are stored unencrypted. Needs `--early-prefix-mark`, reuse and parking, and excludes the Glimmer pair below |
 | `--qwen4-park-tokens N` | off | Save Qwen4 prompt checkpoints in steps of 8,192 tokens up to N. Use a multiple of 8,192 up to 131,072 with `--park-dir` and `--park-disk-gib` |

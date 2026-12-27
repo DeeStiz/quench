@@ -172,8 +172,10 @@ static void test_turn_restore(qwen4_park_state *e) {
 static void test_mark_transfer(qwen4_park_state *e) {
   q4_snapshot *m = &e->marks[0];
   uint8_t initial = 87, *state = &initial;
-  q4_take_into(e, e->marks, Q4_MARKS, ids, Q4_PAGE_IDS + 1, 0, 0, carry, &state, 0);
-  assert(m->valid);
+  q4_take_into(e, e->marks, Q4_MARKS, ids, Q4_PAGE_IDS + 1, 0, 0, carry, &state, 0, 1);
+  assert(m->valid && q4_schedule_matches(m, m->len, Q4_PAGE_IDS));
+  assert(!q4_schedule_matches(m, N, Q4_PAGE_IDS));
+  assert(q4_schedule_matches(m, N, 0));
   uint8_t *data = m->data;
   uint32_t n = m->len;
   ids[N - 1] = 1;
@@ -185,7 +187,7 @@ static void test_mark_transfer(qwen4_park_state *e) {
   for (uint32_t i = 0; i < Q4_PARK_SLOTS; ++i)
     if (e->parks[i].valid) {
       q4_snapshot *saved = &e->parks[i].marks[0];
-      assert(saved->valid && saved->data != data && *saved->data == initial);
+      assert(saved->valid && saved->regular && saved->data != data && *saved->data == initial);
       q4_drop_parked(&e->parks[i]);
     }
   assert(m->valid && m->data == data);
@@ -196,11 +198,15 @@ static void test_mark_transfer(qwen4_park_state *e) {
   q4_snapshot *k = &q->marks[0];
   assert(k->data == data && k->valid && !m->valid && !m->data);
   assert(!q4_unpark_to(e, q, n, 0));
-  assert(m->valid && k->valid && m->data != data && k->data == data);
+  assert(m->valid && m->regular && k->valid && m->data != data && k->data == data);
   *m->data = 21;
   assert(*k->data == initial);
   assert(!q4_unpark_to(e, q, n, 1));
-  assert(!k->data && m->valid && m->data == data);
+  assert(!k->data && m->valid && m->regular && m->data == data);
+  q4_snapshot aligned = {.len = Q4_PAGE_IDS};
+  assert(!q4_schedule_matches(&aligned, N, Q4_PAGE_IDS));
+  aligned.regular = 1;
+  assert(q4_schedule_matches(&aligned, N, Q4_PAGE_IDS));
   q4_drop_parked(q);
   assert(*m->data == initial && m->len == n);
   q4_release_snapshot(m);
@@ -216,7 +222,7 @@ static void test_prompts(qwen4_park_state *e) {
   e->tail_part_count = 1;
   e->tail_bytes = 4;
   q4_snapshot *s = &e->snapshots[0];
-  q4_take_into(e, s, 1, ids, n, 0, 29, carry, &state, 0);
+  q4_take_into(e, s, 1, ids, n, 0, 29, carry, &state, 0, 0);
   assert(s->valid && !s->has_logits);
   // Missing scores prevent only an exact sampled retry. A longer
   // request gets new scores when it prefills the rest of the prompt.

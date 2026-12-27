@@ -2,6 +2,76 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Qwen4 greedy checkpoint boundaries and narrow hyper-connections
+
+On December 26, 2026 we replayed three private coding sessions on the
+48 GiB M5 Max against `4c1079e`. The 48 input hashes matched the earlier
+profile. Both builds used Qwen4-35B-A3B-abliterated-oQ4-mtp, DFlash2 r12,
+BF16 prompt projections and KV, and 2,048-row chunks. Comparisons below
+use every generated ID. They do not measure coding task success.
+
+### Verification
+
+In `hc_window_up8_mix_fast` each lane can read the SIMD sum. For three
+and four rows we let one lane per row and column handle the gate,
+normalized input and final store. This preserves the four-stream sum
+order. Over 16 alternating pairs of 64 dispatches after warmup, median
+paired GPU time fell 18.4% and 29.1% respectively. All 917,504 BF16
+output words matched. A separate change to the down and injection kernel
+saved 1.7% and 2.1%. We dropped it because its mean saving was below 2%.
+
+With only the up and mix change in the shaders, two counterbalanced
+passes on 8,185–8,197 input IDs generated 193 IDs each with
+`quench-generate --no-autotune --copy-drafts 8 --copy-limit 7 --bulk-copy`.
+All six pairs matched. Across fresh processes the 192 subsequent IDs per
+run went from 195.27 to 198.08 tokens/s over decode wall time. Mean
+decode GPU time went from 925.5 to 911.5 ms. Five pairs improved, one
+regressed by 2.3%. This is a small observed gain on these inputs.
+Mean peak process footprint stayed near 2,229 MiB and Metal allocations
+near 21,988 MiB. Thermal state was nominal with zero swap-outs.
+
+As a separate control, forcing `QUENCH_QWEN4_VERIFY=rows` while
+retaining bulk copies matched two of the three earlier plain greedy
+outputs at 151.2 tokens/s pooled. The third prompt had used 108 copy
+proposals in eight blocks on stock, beyond the ordinary seven per block.
+[Bulk copies](copy-drafts.md#bulk-copies-with-dflash2) use prefill even
+with row verification. This control does not isolate the cause of the
+remaining difference. We kept the existing verifier and bulk-copy policy.
+
+### Reusing a conversation
+
+The [early checkpoint](server-api.md#experimental-early-prefix-checkpoint)
+test used `stream_cli` with two parking slots and a 1 GiB budget. Each
+fresh process generated 16 IDs for a seed prompt and 129 for its
+extension. A cold control disabled reuse. Times below
+start at prefill and end at the first ID. They exclude model setup,
+parking and reset.
+
+| Prompt IDs | Reused before | Reused after | Warm before (s) | Warm after (s) | Cold after (s) | Matched cold before | Matched cold after |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 36484 | 34429 | 32768 | 0.471 | 0.911 | 7.779 | no | yes |
+| 29333 | 29297 | 28672 | 0.076 | 0.266 | 6.175 | yes | yes |
+| 42957 | 37783 | 36864 | 1.388 | 1.504 | 9.717 | no | yes |
+| 108421 | 103652 | 102400 | 1.448 | 1.680 | 25.828 | no | yes |
+| 112162 | 107217 | 106496 | 1.313 | 1.524 | 27.713 | no | yes |
+| 116699 | 114975 | 114688 | 0.472 | 0.689 | 28.563 | no | yes |
+
+All six new warm runs matched their uninterrupted cold runs and the
+archived cold outputs. On stock, only one of six matched. Recomputing
+the three shorter prompts from scratch with a split at the old snapshot
+and the same subsequent 8,192 boundaries reproduced **all three** stock
+warm outputs. The split alone explains those differences. The new path
+replays more rows to keep the cold chunk boundaries. This costs latency
+on a warm turn. Pooled warm generation went from 192.2 to 188.7
+tokens/s at 29–43K and 147.8 to 140.7 at 108–117K. Five continuations
+changed, so these rates include different generated work. Mean peak
+process footprint on those warm turns went from 3,713 to 3,738 MiB
+and from 5,842 to 5,775 MiB respectively.
+
+To bound the GPU window, we used the prior cold reference for stock
+at 108,421 and 116,699 IDs. All stock warm outputs matched the earlier run.
+Thermal endpoints were nominal or fair and swap-outs were zero.
+
 ## December 26, 2026: Unicode lookup and chat segment reuse
 
 The build now packs Unicode classes into 139 distinct 256-byte pages and a

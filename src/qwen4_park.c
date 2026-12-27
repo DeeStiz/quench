@@ -64,23 +64,12 @@ int q4_state_copy(qwen4_park_state *e, uint32_t bank, uint8_t *data, int save) {
   return 0;
 }
 
-// Record the state after a prompt's prefill (the device is idle).
-void q4_take_into(qwen4_park_state *e, q4_snapshot *pool, uint32_t n,
-                      const uint32_t *ids, uint32_t len, uint32_t bank,
-                      uint32_t first, const uint16_t *hidden,
-                      uint8_t **rolling, int move);
-
-void q4_take_snapshot(qwen4_park_state *e, const uint32_t *ids, uint32_t len,
-                          uint32_t bank, uint32_t first, const uint16_t *hidden) {
-  q4_take_into(e, e->snapshots, Q4_SNAPSHOTS, ids, len, bank, first, hidden, NULL, 0);
-}
-
 // A consuming restore gives us the rolling state. A branch keeps its
 // copy. A new q4_snapshot (no host state) reads the device bank.
 void q4_take_into(qwen4_park_state *e, q4_snapshot *pool, uint32_t n,
-                      const uint32_t *ids, uint32_t len, uint32_t bank,
-                      uint32_t first, const uint16_t *hidden,
-                      uint8_t **rolling, int move) {
+                  const uint32_t *ids, uint32_t len, uint32_t bank,
+                  uint32_t first, const uint16_t *hidden, uint8_t **rolling,
+                  int move, int regular) {
   // Replace a q4_snapshot of the same length (the same IDs: every valid
   // q4_snapshot agrees with the trunk), else a free one, else the oldest.
   q4_snapshot *s = NULL;
@@ -116,6 +105,7 @@ void q4_take_into(qwen4_park_state *e, q4_snapshot *pool, uint32_t n,
   s->bank = bank;
   s->first = first;
   memcpy(s->hidden, hidden, sizeof s->hidden);
+  s->regular = regular;
   s->has_logits = 0;
   s->tick = ++e->tick;
   s->valid = 1;
@@ -315,7 +305,7 @@ void q4_adopt_marks(qwen4_park_state *e, q4_parked *q, uint32_t len, int consumi
     q4_snapshot *m = &q->marks[i];
     if (m->valid && m->len <= len)
       q4_take_into(e, e->marks, Q4_MARKS, q->ids, m->len, m->bank, 0, m->hidden,
-                &m->data, consuming);
+                   &m->data, consuming, m->regular);
   }
 }
 
@@ -540,6 +530,7 @@ int q4_park(qwen4_park_state *e, const q4_point *p, const q4_parked *keep,
     memcpy(k->hidden, m->hidden, sizeof k->hidden);
     k->len = m->len;
     k->bank = m->bank;
+    k->regular = m->regular;
     k->valid = 1;
   }
   memcpy(q->ids, p->ids, (size_t)p->len * sizeof *q->ids);
