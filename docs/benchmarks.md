@@ -322,6 +322,56 @@ setup time. Report `copy` separately. The CSV's `first_diff` and
 control. A blank means no difference or an inapplicable comparison.
 Hashes use SHA-256 of Python's default `json.dumps` of each ID list.
 
+## Comparing picked attention
+
+Build `make stage-probe build/quench-generate build/chat_cli` on the Mac.
+Keep each revision's `build/stages.metallib` under a different name.
+Use the same native probe, generator and Python 3.15 environment with
+NumPy and MLX for all runs. Check every fixture on the CPU first.
+
+```sh
+python3.15 tools/picked_attention_bench.py partials.jsonl before.metallib single.metallib --dry-run
+```
+
+Repeat without `--dry-run` in the [exclusive window](../AGENTS.md).
+The driver compares all bytes, including empty partitions, after a warmup
+and after 17 timed submissions. Reject a maximum absolute error above 1e-5 for normal inputs or 1e-3 for extreme scores on the sampled heads. Each submission repeats the same dispatch
+24 times for up to three rows and 12 otherwise, with barriers between
+writes. Compare medians per dispatch. GPU time is the Metal interval.
+Wall time covers encoding through completion. CPU time is the process
+clock around the submission. The double-precision check combines the
+partial numerators and normalizers for heads 0, 7, 8 and 15 of the first
+and last rows, then compares with a direct softmax over the chosen keys.
+
+For the [December 27 comparison](experiments.md#sharing-the-qwen4-attention-loop)
+we used four libraries in the order before, shared, single, split. Rotate
+the sequence before, shared, split, single by adding one to each index
+modulo four each round. The two-library command above alternates order.
+A mismatch fails the probe after saving the results for diagnosis.
+
+For model checks use the [same Qwen4 weights](#checking-field-meanings).
+Render one user message with `enable_thinking` false using `build/chat_cli`.
+The following Python builds the two prompts.
+
+```python
+def prompt(mtp):
+    task = ("Write a Python function to parse this log, find anomalous records and test it." if mtp
+            else "Identify any missing numbers and summarize the log in 15 sentences.")
+    lines = (f"Sample {i:04d}: pH {65+i%11:d}/10, temperature {22+i%5} C, nitrate {3+(i*7)%31} mg/L.\n"
+             for i in range(195 if mtp else 109) if i % 39 != 5)
+    return "These are numbered water readings.\n" + "".join(lines) + task
+```
+
+Use fresh `build/quench-generate MODEL --ids-stdin --tokens 257 --chunk 2048
+--no-autotune --kv-cache PRECISION --metallib LIBRARY` processes. Test
+`bf16` and `nvfp4` separately. Add `--mtp 0` for the 3,201-ID prompt
+and leave the default depth of two for the 5,704-ID prompt. Check all
+257 generated IDs within each workload. Decode rate uses 256 IDs over
+decode wall time. First-ID time excludes load and setup. CPU time and
+peak footprint cover the child. The CSV hashes compact JSON arrays of
+IDs using SHA-256. Check thermal state, pressure, swap-outs and accuracy
+before reporting performance.
+
 ## Checking field meanings
 
 Use `python3.15 tools/schema_prompt_cases.py` to write 80 JSON lines

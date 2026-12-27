@@ -1066,80 +1066,108 @@ kernel void attention_picked_partition(device const B *q, device const B *k,
   }
 }
 
-// GQA-sharing variant of attention_picked_partition: one threadgroup (4 SIMD
-// groups = 128 threads) handles all 8 query heads belonging to one KV head
-// (2 query heads per SIMD group), reading K and V once as bfloat4 per step
-// instead of 8 separate scalar loads across 8 threadgroups.
-// Grid: (2, rows, parts), width 128.
-kernel void attention_picked_gqa(device const B *q, device const B *k,
-    device const B *v, device const uint *selected, device float *partial,
-    PARAM, GROUP, LANE, uint sg [[simdgroup_index_in_threadgroup]]) {
+// The two query heads of a SIMD group share one load of the key and value.
+// Grid (2, rows, parts), four SIMD groups per KV head. The cache format
+// changes only how each lane reads its eight channels.
+struct PickedChannels {
+  float4 lo, hi;
+};
+
+inline PickedChannels picked_load(device const B *cache, uint row, uint lane) {
+  device const bfloat4 *ptr = (device const bfloat4 *)(cache + row * 256 + lane * 8);
+  return {float4(ptr[0]), float4(ptr[1])};
+}
+
+inline PickedChannels picked_load(device const uchar *cache, uint row, uint lane) {
+  device const uchar *ptr = cache + ulong(row) * NVFP4_ROW_BYTES;
+  uint word = *(device const uint *)(ptr + lane * 4);
+  float scale = float(*(device const half *)(ptr + 128 + (lane >> 1) * 2));
+  PickedChannels channels;
+  nvfp4_decode8_f32(word, scale, channels.lo, channels.hi);
+  return channels;
+}
+
+inline PickedChannels picked_query(device const B *q, uint head, uint lane) {
+  PickedChannels x = picked_load(q, head, lane);
+  return {x.lo * .0625f, x.hi * .0625f};
+}
+
+inline float picked_score(PickedChannels q, PickedChannels k) {
+  float s = fma(q.lo.x, k.lo.x, 0.f);
+  s = fma(q.lo.y, k.lo.y, s);
+  s = fma(q.lo.z, k.lo.z, s);
+  s = fma(q.lo.w, k.lo.w, s);
+  s = fma(q.hi.x, k.hi.x, s);
+  s = fma(q.hi.y, k.hi.y, s);
+  s = fma(q.hi.z, k.hi.z, s);
+  s = fma(q.hi.w, k.hi.w, s);
+  return simd_sum(s);
+}
+
+struct PickedSum {
+  float4 lo, hi;
+  float peak, sum;
+};
+
+inline void picked_add(thread PickedSum &a, float s, PickedChannels v) {
+  // Online softmax for finite scores. One exponent is zero and the other
+  // is the negative distance to the new maximum. Keep the two FMAs in order.
+  float weight = fast::exp(-abs(a.peak - s));
+  float old = s > a.peak ? weight : 1.f;
+  float add = s > a.peak ? 1.f : weight;
+  a.sum = fma(a.sum, old, add);
+  a.lo = fma(a.lo, float4(old), add * v.lo);
+  a.hi = fma(a.hi, float4(old), add * v.hi);
+  a.peak = max(a.peak, s);
+}
+
+inline void picked_store(device float *dst, uint lane, PickedSum a) {
+  // A 258-float stride need not be float4 aligned.
+  for (uint i = 0; i < 4; ++i) {
+    dst[8 * lane + i] = a.lo[i];
+    dst[8 * lane + 4 + i] = a.hi[i];
+  }
+  if (!lane) {
+    dst[256] = a.peak;
+    dst[257] = a.sum;
+  }
+}
+
+template <typename T>
+inline void picked_gqa(device const B *q, device const T *k, device const T *v,
+                       device const uint *selected, device float *partial,
+                       constant uint *p, uint3 g, uint lane, uint sg) {
   uint kv = g.x, row = g.y, split = g.z, stride = p[2], parts = p[3];
   uint end = p[0] + row + 1, full = end / 4, winners = min(full, 512u);
   uint limit = 4 * winners + end % 4;
-  uint column = 8 * lane;
-  uint h0 = row * 16 + kv * 8 + sg * 2;
-  uint h1 = h0 + 1;
-  float4 q0a = float4(*(device const bfloat4 *)(q + h0 * 256 + column)) * .0625f;
-  float4 q0b = float4(*(device const bfloat4 *)(q + h0 * 256 + column + 4)) * .0625f;
-  float4 q1a = float4(*(device const bfloat4 *)(q + h1 * 256 + column)) * .0625f;
-  float4 q1b = float4(*(device const bfloat4 *)(q + h1 * 256 + column + 4)) * .0625f;
-  float4 num0a = 0, num0b = 0, num1a = 0, num1b = 0;
-  float peak0 = -FLT_MAX, sum0 = 0;
-  float peak1 = -FLT_MAX, sum1 = 0;
+  uint h = row * 16 + kv * 8 + sg * 2;
+  PickedChannels q0 = picked_query(q, h, lane), q1 = picked_query(q, h + 1, lane);
+  PickedSum a = {0, 0, -FLT_MAX, 0}, b = {0, 0, -FLT_MAX, 0};
   for (uint t = split; t < limit; t += parts) {
     uint pos = t;
     if (full > 512)
       pos = t < winners * 4 ? selected[row * 512 + t / 4] * 4 + t % 4
                             : full * 4 + t % 4;
-    uint addr = (kv * stride + pos) * 256 + column;
-    float4 ka = float4(*(device const bfloat4 *)(k + addr));
-    float4 kb = float4(*(device const bfloat4 *)(k + addr + 4));
-    float4 va = float4(*(device const bfloat4 *)(v + addr));
-    float4 vb = float4(*(device const bfloat4 *)(v + addr + 4));
-
-    float s0 = fma(q0a.x, ka.x, 0.f);
-    s0 = fma(q0a.y, ka.y, s0); s0 = fma(q0a.z, ka.z, s0); s0 = fma(q0a.w, ka.w, s0);
-    s0 = fma(q0b.x, kb.x, s0); s0 = fma(q0b.y, kb.y, s0); s0 = fma(q0b.z, kb.z, s0); s0 = fma(q0b.w, kb.w, s0);
-    s0 = simd_sum(s0);
-
-    float s1 = fma(q1a.x, ka.x, 0.f);
-    s1 = fma(q1a.y, ka.y, s1); s1 = fma(q1a.z, ka.z, s1); s1 = fma(q1a.w, ka.w, s1);
-    s1 = fma(q1b.x, kb.x, s1); s1 = fma(q1b.y, kb.y, s1); s1 = fma(q1b.z, kb.z, s1); s1 = fma(q1b.w, kb.w, s1);
-    s1 = simd_sum(s1);
-
-    float up0 = max(peak0, s0);
-    float ow0 = fast::exp(peak0 - up0), nw0 = fast::exp(s0 - up0);
-    sum0 = fma(sum0, ow0, nw0);
-    num0a = fma(num0a, float4(ow0), nw0 * va);
-    num0b = fma(num0b, float4(ow0), nw0 * vb);
-    peak0 = up0;
-
-    float up1 = max(peak1, s1);
-    float ow1 = fast::exp(peak1 - up1), nw1 = fast::exp(s1 - up1);
-    sum1 = fma(sum1, ow1, nw1);
-    num1a = fma(num1a, float4(ow1), nw1 * va);
-    num1b = fma(num1b, float4(ow1), nw1 * vb);
-    peak1 = up1;
+    uint index = kv * stride + pos;
+    PickedChannels key = picked_load(k, index, lane), value = picked_load(v, index, lane);
+    float s0 = picked_score(q0, key), s1 = picked_score(q1, key);
+    picked_add(a, s0, value);
+    picked_add(b, s1, value);
   }
-  uint base0 = (h0 * parts + split) * 258;
-  partial[base0 + column + 0] = num0a.x; partial[base0 + column + 1] = num0a.y;
-  partial[base0 + column + 2] = num0a.z; partial[base0 + column + 3] = num0a.w;
-  partial[base0 + column + 4] = num0b.x; partial[base0 + column + 5] = num0b.y;
-  partial[base0 + column + 6] = num0b.z; partial[base0 + column + 7] = num0b.w;
-  if (!lane) {
-    partial[base0 + 256] = peak0;
-    partial[base0 + 257] = sum0;
-  }
-  uint base1 = (h1 * parts + split) * 258;
-  partial[base1 + column + 0] = num1a.x; partial[base1 + column + 1] = num1a.y;
-  partial[base1 + column + 2] = num1a.z; partial[base1 + column + 3] = num1a.w;
-  partial[base1 + column + 4] = num1b.x; partial[base1 + column + 5] = num1b.y;
-  partial[base1 + column + 6] = num1b.z; partial[base1 + column + 7] = num1b.w;
-  if (!lane) {
-    partial[base1 + 256] = peak1;
-    partial[base1 + 257] = sum1;
-  }
+  picked_store(partial + (h * parts + split) * 258, lane, a);
+  picked_store(partial + ((h + 1) * parts + split) * 258, lane, b);
+}
+
+kernel void attention_picked_gqa(device const B *q, device const B *k,
+    device const B *v, device const uint *selected, device float *partial,
+    PARAM, GROUP, LANE, uint sg [[simdgroup_index_in_threadgroup]]) {
+  picked_gqa(q, k, v, selected, partial, p, g, lane, sg);
+}
+
+kernel void attention_picked_gqa_q4(device const B *q, device const uchar *k,
+    device const uchar *v, device const uint *selected, device float *partial,
+    PARAM, GROUP, LANE, uint sg [[simdgroup_index_in_threadgroup]]) {
+  picked_gqa(q, k, v, selected, partial, p, g, lane, sg);
 }
 
 kernel void attention_masked_gate(device const float *partial, device const B *query,
@@ -1342,87 +1370,6 @@ kernel void attention_append_q4(device const B *k, device const B *v,
           qk[row * p[3] + p[3] - 128u + tid];
     if (tid == 0u)
       positions[p[0] + row] = pos[row];
-  }
-}
-
-// GQA-sharing decode & short-prefill attention over NVFP4 KV cache (160 B/row).
-// Handles both sparse (full > 512, using selected) and dense (full <= 512).
-// Each lane loads 1 uint32 + 1 half scale for 8 channels (3.2x less DRAM!).
-// Grid: (2, rows, parts), width 128. p: start, rows, capacity, parts.
-kernel void attention_picked_gqa_q4(device const B *q, device const uchar *k,
-                                    device const uchar *v,
-                                    device const uint *selected,
-                                    device float *partial, PARAM, GROUP, LANE,
-                                    uint sg [[simdgroup_index_in_threadgroup]]) {
-  uint kv = g.x, row = g.y, split = g.z, stride = p[2], parts = p[3];
-  uint end = p[0] + row + 1u, full = end >> 2, winners = min(full, 512u);
-  uint limit = 4u * winners + (end & 3u);
-  uint column = 8u * lane, grp = lane >> 1;
-  uint h0 = row * 16u + kv * 8u + sg * 2u;
-  uint h1 = h0 + 1u;
-  float4 q0a = float4(*(device const bfloat4 *)(q + h0 * 256u + column)) * .0625f;
-  float4 q0b = float4(*(device const bfloat4 *)(q + h0 * 256u + column + 4u)) * .0625f;
-  float4 q1a = float4(*(device const bfloat4 *)(q + h1 * 256u + column)) * .0625f;
-  float4 q1b = float4(*(device const bfloat4 *)(q + h1 * 256u + column + 4u)) * .0625f;
-  float4 num0a = 0, num0b = 0, num1a = 0, num1b = 0;
-  float peak0 = -FLT_MAX, sum0 = 0;
-  float peak1 = -FLT_MAX, sum1 = 0;
-  ulong kv_base = ulong(kv) * ulong(stride) * NVFP4_ROW_BYTES;
-  for (uint t = split; t < limit; t += parts) {
-    uint pos = t;
-    if (full > 512u)
-      pos = t < winners * 4u ? selected[row * 512u + (t >> 2)] * 4u + (t & 3u)
-                             : full * 4u + (t & 3u);
-    ulong row_off = kv_base + ulong(pos) * NVFP4_ROW_BYTES;
-    uint kw = *(device const uint *)(k + row_off + lane * 4u);
-    float ks = float(*(device const half *)(k + row_off + 128u + grp * 2u));
-    uint vw = *(device const uint *)(v + row_off + lane * 4u);
-    float vs = float(*(device const half *)(v + row_off + 128u + grp * 2u));
-    float4 ka, kb, va, vb;
-    nvfp4_decode8_f32(kw, ks, ka, kb);
-    nvfp4_decode8_f32(vw, vs, va, vb);
-
-    float s0 = fma(q0a.x, ka.x, 0.f);
-    s0 = fma(q0a.y, ka.y, s0); s0 = fma(q0a.z, ka.z, s0); s0 = fma(q0a.w, ka.w, s0);
-    s0 = fma(q0b.x, kb.x, s0); s0 = fma(q0b.y, kb.y, s0); s0 = fma(q0b.z, kb.z, s0); s0 = fma(q0b.w, kb.w, s0);
-    s0 = simd_sum(s0);
-
-    float s1 = fma(q1a.x, ka.x, 0.f);
-    s1 = fma(q1a.y, ka.y, s1); s1 = fma(q1a.z, ka.z, s1); s1 = fma(q1a.w, ka.w, s1);
-    s1 = fma(q1b.x, kb.x, s1); s1 = fma(q1b.y, kb.y, s1); s1 = fma(q1b.z, kb.z, s1); s1 = fma(q1b.w, kb.w, s1);
-    s1 = simd_sum(s1);
-
-    float up0 = max(peak0, s0);
-    float ow0 = fast::exp(peak0 - up0), nw0 = fast::exp(s0 - up0);
-    sum0 = fma(sum0, ow0, nw0);
-    num0a = fma(num0a, float4(ow0), nw0 * va);
-    num0b = fma(num0b, float4(ow0), nw0 * vb);
-    peak0 = up0;
-
-    float up1 = max(peak1, s1);
-    float ow1 = fast::exp(peak1 - up1), nw1 = fast::exp(s1 - up1);
-    sum1 = fma(sum1, ow1, nw1);
-    num1a = fma(num1a, float4(ow1), nw1 * va);
-    num1b = fma(num1b, float4(ow1), nw1 * vb);
-    peak1 = up1;
-  }
-  uint base0 = (h0 * parts + split) * 258u;
-  partial[base0 + column + 0] = num0a.x; partial[base0 + column + 1] = num0a.y;
-  partial[base0 + column + 2] = num0a.z; partial[base0 + column + 3] = num0a.w;
-  partial[base0 + column + 4] = num0b.x; partial[base0 + column + 5] = num0b.y;
-  partial[base0 + column + 6] = num0b.z; partial[base0 + column + 7] = num0b.w;
-  if (!lane) {
-    partial[base0 + 256u] = peak0;
-    partial[base0 + 257u] = sum0;
-  }
-  uint base1 = (h1 * parts + split) * 258u;
-  partial[base1 + column + 0] = num1a.x; partial[base1 + column + 1] = num1a.y;
-  partial[base1 + column + 2] = num1a.z; partial[base1 + column + 3] = num1a.w;
-  partial[base1 + column + 4] = num1b.x; partial[base1 + column + 5] = num1b.y;
-  partial[base1 + column + 6] = num1b.z; partial[base1 + column + 7] = num1b.w;
-  if (!lane) {
-    partial[base1 + 256u] = peak1;
-    partial[base1 + 257u] = sum1;
   }
 }
 

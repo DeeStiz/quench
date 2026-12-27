@@ -2,6 +2,57 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Sharing the Qwen4 attention loop
+
+The two grouped-query kernels for selected keys now share the traversal,
+dot products, normalizer and partial writes. Only the cache read differs.
+For finite scores let `m` be the running peak, `s` the next score and
+`u = max(m, s)`. In the [online normalizer](https://arxiv.org/abs/1805.02867)
+the weights are `exp(m-u)` and `exp(s-u)`. One is always 1. Compute
+`exp(-abs(m-s))` once and assign it to the smaller score. Keep the
+multiply-add order. This saves scalar work in the inner loop, a cost
+also discussed in [FlashAttention-2](https://arxiv.org/abs/2307.08691).
+
+On December 27, 2026 the [kernel probe](benchmarks.md#comparing-picked-attention)
+compared four implementations over 21 shapes on the 48 GiB M5 Max.
+The original, the shared two-exponential loop and the shared one-exponential
+loop matched byte for byte in all four rounds. Each covered 10,897,920
+FP32 words per round, including the peaks and normalizers. The largest
+absolute difference from a double-precision recalculation on the checked
+heads was 8.73e-8 for random inputs and 2.98e-5 including extreme scores.
+A fourth version branched on a new peak. It differed in all four repeats
+of the NVFP4 extreme case and was slower on sparse inputs. Drop it.
+
+| Random inputs, at least 1,024 keys | GPU time change | Faster GPU pairs | Wall change | CPU change |
+| --- | ---: | ---: | ---: | ---: |
+| BF16, shared | +1.05% | 10/28 | +0.18% | 0.00% |
+| BF16, single exponential | −0.15% | 17/28 | −1.77% | +2.25% |
+| NVFP4, shared | −2.54% | 32/32 | −1.83% | −1.38% |
+| NVFP4, single exponential | −4.01% | 32/32 | −3.64% | −1.10% |
+
+These are median paired changes against `55c7089` in the
+[isolated dispatches](../benchmarks/picked-attention-2026-12-27.csv).
+The BF16 intervals were noisy. For example, at 16,382 keys with one
+query row the original took 26.85–41.27 µs. The clearest win was NVFP4.
+At 4,099 previous tokens and eight rows, median GPU time fell from
+73.54 to 69.90 µs. Keep the shared loop with one exponential.
+
+| Qwen4 oQ4, 257 IDs | Decode IDs/s, original → new | After first round | Process seconds | CPU seconds |
+| --- | ---: | ---: | ---: | ---: |
+| BF16, plain | 124.75 → 125.10 | 124.89 → 125.11 | 3.260 → 3.237 | 0.817 → 0.794 |
+| BF16, MTP | 207.07 → 206.98 | 207.14 → 206.99 | 2.912 → 2.918 | 0.820 → 0.823 |
+| NVFP4, plain | 123.65 → 123.63 | 123.70 → 123.63 | 3.290 → 3.282 | 0.786 → 0.780 |
+| NVFP4, MTP | 205.16 → 205.82 | 205.28 → 205.86 | 2.980 → 2.975 | 0.802 → 0.799 |
+
+All [48 fresh processes](../benchmarks/picked-generation-2026-12-27.csv)
+matched all output IDs within each workload. Medians use four rounds.
+The second rate column excludes round one because the original always
+ran first in that round and was slower than on subsequent launches.
+This trial does not establish a general decode speedup. Thermal state
+was nominal, pressure normal and swap-outs zero. Maximum Metal allocation
+was 21.34 GiB and the separately reported peak process footprint was
+1.54 GiB or less for every arm.
+
 ## Showing the reply schema to the model
 
 On December 27, 2026 we gave each model eight notes. In each note the
