@@ -202,6 +202,40 @@ and IQ3_S none. All were on the inventory prompt. These are
 differences at a fixed history. A free continuation can diverge
 after a single change.
 
+## Glimmer at three bits
+
+**Dropped a 3-bit Quench version of Glimmer.** On December 27, 2026 a trial
+fitted five of the 52 layers and the output head at three bits, with the
+[Quench4 method](quench4.md#how-the-stored-values-are-fit) and the same F16
+scale and bias per 64 weights, which makes 3.5 bits per weight. It compared
+them with the same matrices in the published
+[IQ3_S file](muse-glimmer.md#gguf-files), which mixes types of 2 to 4 bits.
+The error is that of each projection's output on 216 positions of the
+[scoring text](../benchmarks/glimmer-heldout.txt), relative to the BF16
+weights, all in FP32 on the CPU.
+
+- **The file is better for its bits.** On the seven matrices it stores as
+  IQ3_S, in 3.44 bits, its error was about half of ours or less. Over all
+  [31 matrices](../benchmarks/glimmer-three-bits-2026-12-27.csv) the median was
+  0.46 times ours, after scaling our error to the file's bits at a factor of
+  four per bit. Between three and four bits we measured 4.0 to 4.2 on the
+  matrices that Quench4 stores in four.
+- **A mix of widths does not make up for it.** The
+  [sensitivities](../benchmarks/glimmer-sensitivity-2026-12-27.csv) and these
+  errors estimate a KL of 0.047 for the IQ3_S file, where 0.0481 was
+  [measured](#comparing-the-full-distributions), and 0.0138 for Quench4,
+  where 0.0127 was. The best mix of 3, 4, 5, 6 and 8 bits, without a limit on
+  time, comes to 0.055 in 12.40 GiB of text weights and 0.049 in 12.65, the
+  size of the file's matrices. The file spends 2.51 GiB of that on a BF16
+  embedding. With ours at six bits it would take 11.2 GiB.
+- **From 13.5 GiB on it could be useful.** The estimate is 0.033 there and
+  0.026 at 14 GiB, against 15.4 GiB for Quench4's text weights. That needs
+  3-bit kernels, which Quench does not have for MLX affine weights, and
+  nobody has timed them.
+
+These are estimates. The one for the IQ3_S file scales up the five layers. No
+3-bit model was built or run. The trial's only change to the tools was to let `affine_fit` take three bits.
+
 ## Glimmer affine projection costs
 
 **Measure each projection at the row counts the model will use.** On
