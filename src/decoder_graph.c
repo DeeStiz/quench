@@ -16,6 +16,7 @@
 static const qd_signature k_signatures[] = {
     {"decoder_biased_heads", 10, BIT(7) | BIT(8) | BIT(9), 0},
     {"decoder_kv_heads", 6, BIT(4) | BIT(5), 0},
+    {"decoder_lastkv", 8, BIT(6) | BIT(7), 0},
     {"decoder_heads", 4, BIT(3), 0},
     {"decoder_residual_norm", 4, BIT(0) | BIT(3), 0},
     {"decoder_spans_64", 4, BIT(3), 0},
@@ -132,7 +133,7 @@ static void rotate(const qd_decoder_graph *f, qd_graph *g, uint32_t x, uint32_t 
   const qd_decoder_config *c = &f->c;
   float scale = c->rope.type == QD_ROPE_YARN ? c->rope.attention_factor : 1.0f;
   EMIT(g, "decoder_heads", B(x, w ? w : f->dummy, f->frequencies, y),
-       B(c->head_dim, heads, qd_f32_bits(c->eps), w != 0, start, qd_f32_bits(scale)), heads, rows,
+       B(c->head_dim, heads, qd_f32_bits(c->eps), c->lastkv ? 2u : w != 0, start, qd_f32_bits(scale)), heads, rows,
        1, c->head_dim);
 }
 
@@ -157,6 +158,19 @@ uint32_t qd_decoder_exl3_drafts(uint32_t start, uint32_t drafts) {
 static void append(const qd_decoder_graph *f, qd_graph *g, const qd_decoder_layer *l, uint32_t k,
                    uint32_t v, uint32_t start, uint32_t rows) {
   uint32_t KV = f->c.kv_heads * f->c.head_dim;
+  if (f->c.lastkv) {
+    // The two-chunk ring survives arbitrary splits. Older rows come from the
+    // final layer. Materialize one layer at a time for shared GQA kernels.
+    EMIT(g, "mg15_kv_append", B(k, v, l->ring_k, l->ring_v), B(KV, rows, start, 2048),
+         up(rows * KV, 256u), 1, 1, 256);
+    EMIT(g, "decoder_lastkv",
+         B(f->deep_k, f->deep_v, l->ring_k, l->ring_v, l->alpha, l->scale, l->k_cache, l->v_cache),
+         B(start / 1024u * 1024u), 4, start + rows, 1, 256);
+    if (l == &f->layer[f->c.layers - 1])
+      EMIT(g, "mg15_kv_append", B(k, v, f->deep_k, f->deep_v), B(KV, rows, start, f->capacity),
+           up(rows * KV, 256u), 1, 1, 256);
+    return;
+  }
   EMIT(g, "mg15_kv_append", B(k, v, l->k_cache, l->v_cache), B(KV, rows, start, f->capacity),
        up(rows * KV, 256u), 1, 1, 256);
 }
@@ -353,6 +367,7 @@ int qd_decoder_graph_build(qd_decoder_graph *f, uint32_t start, uint32_t rows,
   *count = 0;
   f->error[0] = 0;
   if (!rows || start > f->capacity || rows > f->capacity - start ||
+      (c->lastkv && (verify || rows > 1024u - start % 1024u)) ||
       (verify && rows > QD_DECODER_VERIFY_ROWS)) {
     snprintf(f->error, sizeof f->error, "cannot run %u rows at position %u of %u", rows, start,
              f->capacity);

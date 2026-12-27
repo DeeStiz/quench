@@ -175,6 +175,38 @@ static void check(uint32_t hidden, uint32_t inter, uint32_t heads, uint32_t kv_h
   assert(qd_decoder_graph_build(f, 0, QD_DECODER_VERIFY_ROWS + 1, QD_DECODER_VERIFY, ops,
                                 QD_DECODER_MAX_OPS, &n));
   assert(qd_decoder_graph_build(f, 0, 1, QD_DECODER_LAST, ops, 40, &n)); // too few ops
+  if (!steps && hidden == 4096 && qk_norm && !moe) {
+    f->c.lastkv = true;
+    f->deep_k = take(&next);
+    f->deep_v = take(&next);
+    for (uint32_t i = 0; i < layers; ++i) {
+      qd_decoder_layer *l = &f->layer[i];
+      l->ring_k = take(&next);
+      l->ring_v = take(&next);
+      l->alpha = take(&next);
+      l->scale = take(&next);
+      l->k_cache = f->layer[0].k_cache;
+      l->v_cache = f->layer[0].v_cache;
+    }
+    assert(qd_decoder_graph_build(f, 1023, 2, QD_DECODER_LAST, ops, QD_DECODER_MAX_OPS, &n));
+    assert(qd_decoder_graph_build(f, 1024, 1, QD_DECODER_VERIFY, ops, QD_DECODER_MAX_OPS, &n));
+    for (uint32_t pos = 1023; pos <= 2049; ++pos) {
+      if (pos > 1025 && pos < 2047)
+        continue;
+      assert(!qd_decoder_graph_build(f, pos, 1, QD_DECODER_LAST, ops, QD_DECODER_MAX_OPS, &n));
+      assert(!qd_plan_ops(ops, n, plan));
+      assert(count_ops(ops, n, "decoder_lastkv") == layers);
+      assert(count_ops(ops, n, "mg15_kv_append") == layers + 1);
+      for (uint32_t i = 0; i < n; ++i) {
+        if (!strcmp(ops[i].kernel, "decoder_heads"))
+          assert(ops[i].params[3] == 2);
+        if (!strcmp(ops[i].kernel, "decoder_lastkv")) {
+          assert(ops[i].params[0] == pos / 1024 * 1024);
+          assert(ops[i].buffers[0] == f->deep_k && ops[i].buffers[1] == f->deep_v);
+        }
+      }
+    }
+  }
   qd_scratch_free(&f->scratch);
   free(f);
 }

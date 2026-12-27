@@ -1870,6 +1870,30 @@ All ten requests matched on output IDs, final BF16 logits, reused lengths and dr
 
 At 65,536 positions, `tests/nemochonk_gguf_stream_test.py "$MODEL" --capacity 65536` matched plain decoding on greedy and seeded outputs and final logits. It covered MTP depths 1 and 2 with resident experts, plain and depth 3 with an 8 GiB expert pool, and pause and resume. Both tests ran in one exclusive window.
 
+## Native LastKV 8B
+
+**Experimental.** The [fixed-token runner](lastkv.md) uses the checkpoint and MPS reference pinned below. On macOS 27.3 BF16 matched all ten greedy IDs in each of eight cases. The same was true for a second pass over the 4,096-token prompt in pieces of up to 511 rows. The maximum absolute first-step logit difference over the full vocabulary was 0.375. Q4 matched the first ID on all eight and all ten IDs on two, with a maximum logit difference of 7.25. The first ID was often just a space.
+
+Both formats returned 583172 after 1,023, 1,024, 1,025, 2,049 and 4,096 tokens. Both completed a clamp expression, multiplied 17 by 23 and chose the updated tank number 718. These short completions and a single repeated lookup are too narrow to qualify general assistance.
+
+Q4 used fresh processes, 1,024-row prefill, BF16 KV and greedy decoding. Prefill starts after model open and ends with the first ID available. Decode times the next nine IDs after dumping the first logits. One completed trial per length.
+
+| Prompt IDs | Prefill, seconds | Decode, IDs/s | Retrieved |
+| ---: | ---: | ---: | --- |
+| 65,536 | 54.51 | 16.90 | 583172 |
+| 131,072 | 188.41 | 9.41 | 583172 |
+| 262,134 | 651.61 | 4.94 | 179157 (wrong) |
+
+**The 256K lookup failed.** After two timeouts, a dedicated 15-minute window allowed the same prompt to finish with ten positions reserved for generation. Q4 returned Tank 8451’s number at token offset 262,022. The requested Kestrel Reef number 583172 was at offset 26. Each appeared once. The completed run used 6.56 GiB of Metal allocations after prefill with no thermal warning or new swapouts. No BF16 or reference run at this length establishes whether the miss came from quantization, the native implementation or the checkpoint.
+
+A separate measurement holds the input at 1,024 tokens and changes reserved capacity. Metal allocation after prefill includes weights, the two-chunk rings, shared history, the temporary attention view and scratch. The BF16 checkpoint has 16,060,539,904 tensor bytes and its affine copy has 4,517,422,080. Process RSS misses much of the mapped data.
+
+| Capacity | BF16, GiB | Q4, GiB |
+| ---: | ---: | ---: |
+| 65,536 | 15.81 | 5.06 |
+| 131,072 | 16.31 | 5.56 |
+| 262,144 | 17.31 | 6.56 |
+
 ### LastKV 8B reference on the same Mac
 
 The [256K base checkpoint](https://huggingface.co/ZefanCai/LastKV-LLM-8B-Base/tree/735c923431bfc6da880ea4fddc0049675d020e85) ran separately in the [authors' implementation](https://github.com/Zefan-Cai/LastKV/tree/cbc0bf67448540050bbf48fada0d87b25bc0ad9c/llm) with PyTorch 2.16.0, MPS, BF16, SDPA and Transformers 4.57.6. It needs its own adapter. Every 1,024 tokens, it feeds the last layer's history into earlier layers and blends the previous chunk with learned parameters. Existing NemoChonk weights expect each layer's own history.

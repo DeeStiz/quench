@@ -112,6 +112,8 @@ static const struct {
 } k_models[] = {
     {"qwen3", "Qwen3ForCausalLM", true, false, false},
     {"qwen3_moe", "Qwen3MoeForCausalLM", true, false, true},
+    {"custom_recurrent_marin_akv254_reusekv", "CustomRecurrentMarinAKV254ReuseKVForCausalLM",
+     true, false, false},
     {"llama", "LlamaForCausalLM", false, false, false},
     {"gpt_oss", "GptOssForCausalLM", false, false, false},
     {"glm4_moe_lite", "Glm4MoeLiteForCausalLM", false, true, false},
@@ -294,6 +296,18 @@ static int parse(const json_t *root, qd_decoder_config *c, char *error, size_t s
       (k_models[i].latent && get_latent(&r, root, c)) ||
       (k_models[i].softmax && get_softmax(&r, root, c)))
     return -1;
+  c->lastkv = !strcmp(type, "custom_recurrent_marin_akv254_reusekv");
+  if (c->lastkv &&
+      (c->hidden != 4096 || c->inter != 14336 || c->heads != 32 || c->kv_heads != 8 ||
+       c->head_dim != 128 || c->layers != 32 || c->vocab != 128256 || c->exl3 || c->tied ||
+       c->max_positions != 262144 || c->rope.type != QD_ROPE_LLAMA3 ||
+       json_integer_value(json_object_get(root, "chunk_size")) != 1024 ||
+       !json_is_true(json_object_get(root, "deep_kv_rescale")) ||
+       !json_is_false(json_object_get(root, "use_nope")) ||
+       !json_is_true(json_object_get(root, "use_qk_norm")) ||
+       !json_is_string(json_object_get(root, "deep_rescale_mode")) ||
+       strcmp(json_string_value(json_object_get(root, "deep_rescale_mode")), "v")))
+    return fail(error, size, "expected LastKV 8B with 1024-row chunks and V rescaling");
   if (c->exl3 && c->softmax &&
       (c->hidden != 2048 || c->experts != 128 || c->top_k != 8 || c->expert_inter != 768))
     return fail(error, size, "Qwen3 MoE EXL3 requires 8 of 128 experts, width 768, hidden 2048");
@@ -403,6 +417,15 @@ static const qd_tensor *lookup(checker *k, const char *stem, const char *name, c
 
 static const qd_tensor *get(checker *k, const char *stem, const char *name, const char *field) {
   return lookup(k, stem, name, field, true);
+}
+
+static int check_blend(checker *k, const char *stem, const char *field) {
+  const qd_tensor *t = get(k, stem, "self_attn", field);
+  if (!t)
+    return -1;
+  if (t->dtype != QD_TYPE_BF16 || t->rank != 1 || t->rows != 8)
+    return fail(k->error, k->size, "%s: expected BF16 [8]", t->name);
+  return 0;
 }
 
 static int check_vector(checker *k, const char *stem, const char *name, uint32_t n) {
@@ -635,6 +658,8 @@ int qd_decoder_check_tensors(qd_decoder_config *c, const qd_checkpoint *ck, char
                          check_matrix(k, s, "self_attn.o_proj", H, Q)) ||
         (qd_decoder_has_experts(c, i) ? check_experts(k, c, s)
                                       : check_mlp(k, s, "mlp", 0, H, F)) ||
+        (c->lastkv && (check_blend(k, s, "prev_chunk_alphas") ||
+                       check_blend(k, s, "deep_v_scale"))) ||
         (c->qk_norm && (check_vector(k, s, "self_attn.q_norm", D) ||
                         check_vector(k, s, "self_attn.k_norm", D))))
       return -1;
@@ -645,7 +670,7 @@ int qd_decoder_check_tensors(qd_decoder_config *c, const qd_checkpoint *ck, char
   uint32_t count = qd_checkpoint_count(k->ck);
   if (count != k->found)
     return fail(k->error, k->size, "%u tensors, but this decoder uses %u", count, k->found);
-  c->steps = k->steps && H % 64u == 0 && F % 16u == 0 && Q % 16u == 0;
+  c->steps = !c->lastkv && k->steps && H % 64u == 0 && F % 16u == 0 && Q % 16u == 0;
   c->copied = c->steps && k->copied;
   c->f16 = c->steps && k->table == QD_TYPE_F16;
   if (c->latent && (!c->steps || k->table != QD_TYPE_BF16))
