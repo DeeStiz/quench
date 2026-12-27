@@ -640,96 +640,10 @@ kernel void affine_vector_three(device const B *x, device const FileWord *code,
     out[2 * n + g.x] = B(c);
   }
 }
-// affine_vector_three with BITS a compile-time constant and R adjacent output
-// rows per simdgroup (two simdgroups a threadgroup). Each output repeats
-// affine_vector_three's arithmetic exactly: the same lane owns the same
-// elements, and dot, activation total and sum update in the same order. Only
-// the activation loads and their totals are shared across the R rows.
-// p: k, n, bits, group. Requires n % (2 * R) == 0.
-template <uint BITS, uint R>
-kernel void affine_vector_three_rows(device const B *x, device const FileWord *code,
-                                     device const FileBF16 *scale, device const FileBF16 *bias,
-                                     device B *out, PARAM,
-                                     uint g [[threadgroup_position_in_grid]],
-                                     uint sg [[simdgroup_index_in_threadgroup]],
-                                     uint sgs [[simdgroups_per_threadgroup]], LANE) {
-  constexpr uint per = 32 / BITS, width = 2 * per;
-  uint k = p[0], n = p[1], group = p[3];
-  uint first = (g * sgs + sg) * R;
-  if (first >= n)
-    return;
-  float3 sum[R];
-  for (uint r = 0; r < R; ++r)
-    sum[r] = 0;
-  for (uint start = lane * width; start < k; start += 32 * width) {
-    float3 v[width];
-    float3 total = 0;
-    for (uint word_id = 0; word_id < 2; ++word_id)
-      for (uint part = 0; part < per; part += 4) {
-        uint at = word_id * per + part;
-        float4 x0 = float4(*(device const bfloat4 *)(x + start + at));
-        float4 x1 = float4(*(device const bfloat4 *)(x + k + start + at));
-        float4 x2 = float4(*(device const bfloat4 *)(x + 2 * k + start + at));
-        v[at]     = float3(x0.x, x1.x, x2.x);
-        v[at + 1] = float3(x0.y, x1.y, x2.y);
-        v[at + 2] = float3(x0.z, x1.z, x2.z);
-        v[at + 3] = float3(x0.w, x1.w, x2.w);
-        if (BITS == 8) {
-          for (uint j = 0; j < 4; ++j)
-            total += v[at + j];
-        } else {
-          total += ((v[at] + v[at + 1]) + v[at + 2]) + v[at + 3];
-        }
-      }
-    for (uint r = 0; r < R; ++r) {
-      uint base = (first + r) * k;
-      float3 dot = 0;
-      for (uint word_id = 0; word_id < 2; ++word_id) {
-        uint word = code[(base + start) / per + word_id];
-        for (uint part = 0; part < per; part += 4) {
-          uint at = word_id * per + part;
-          if (BITS == 8) {
-            for (uint j = 0; j < 4; ++j)
-              dot = fma(v[at + j], float3((word >> (8 * j)) & 255), dot);
-          } else {
-            float3 partial = v[at] * float((word >> (4 * part)) & 15);
-            for (uint j = 1; j < 4; ++j)
-              partial = fma(v[at + j], float3((word >> (4 * (part + j))) & 15), partial);
-            dot += partial;
-          }
-        }
-      }
-      uint gr = (base + start) / group;
-      sum[r] += fma(float3(float(scale[gr])), dot, float(bias[gr]) * total);
-    }
-  }
-  for (uint r = 0; r < R; ++r) {
-    float a = simd_sum(sum[r].x), b = simd_sum(sum[r].y), c = simd_sum(sum[r].z);
-    if (!lane) {
-      out[first + r] = B(a);
-      out[n + first + r] = B(b);
-      out[2 * n + first + r] = B(c);
-    }
-  }
-}
-#define AFFINE_THREE(BITS, R)                                                     \
-  template [[host_name("affine_vector_three_q" #BITS "_r" #R)]] kernel void       \
-  affine_vector_three_rows<BITS, R>(device const B *, device const FileWord *,    \
-                                    device const FileBF16 *, device const FileBF16 *, \
-                                    device B *, constant uint *, uint, uint, uint, uint);
-AFFINE_THREE(4, 1)
-AFFINE_THREE(4, 2)
-AFFINE_THREE(4, 4)
-AFFINE_THREE(8, 1)
-AFFINE_THREE(8, 2)
-AFFINE_THREE(8, 4)
-#undef AFFINE_THREE
-// affine_vector_four and affine_vector_n<N> (4 to 8 rows) with BITS a
-// compile-time constant and R adjacent output rows a simdgroup, two simdgroups
-// a threadgroup. Each output repeats their arithmetic exactly (the same lane
-// owns the same elements; dot, activation total and sum update in the same
-// order); only the activation loads and totals are shared across the R rows.
-// p: k, n, bits, group. Requires n % (2 * R) == 0.
+// Verify N input rows (2 to 8). A SIMD group shares activation loads and
+// totals across R adjacent outputs. Match affine_vector's lane assignment,
+// addition order and four-code Q4 partials so every row has the same bits
+// as a step on its own. p: k, n, bits, group. Requires n % (sgs * R) == 0.
 template <uint BITS, uint R, uint N>
 kernel void affine_vector_n_rows(device const B *x, device const FileWord *code,
                                  device const FileBF16 *scale, device const FileBF16 *bias,
@@ -738,7 +652,7 @@ kernel void affine_vector_n_rows(device const B *x, device const FileWord *code,
                                  uint sg [[simdgroup_index_in_threadgroup]],
                                  uint sgs [[simdgroups_per_threadgroup]], LANE) {
   constexpr uint per = 32 / BITS, width = 2 * per;
-  uint k = p[0], n = p[1], group = p[3];
+  uint k = p[0], n = p[1], shift = ctz(p[3]); // Groups of 32, 64 or 128.
   uint first = (g * sgs + sg) * R;
   if (first >= n)
     return;
@@ -747,7 +661,7 @@ kernel void affine_vector_n_rows(device const B *x, device const FileWord *code,
     for (uint t = 0; t < N; ++t)
       sum[r][t] = 0;
   for (uint start = lane * width; start < k; start += 32 * width) {
-    float v[width][N];
+    B v[width][N];
     float total[N];
     for (uint t = 0; t < N; ++t)
       total[t] = 0;
@@ -755,8 +669,9 @@ kernel void affine_vector_n_rows(device const B *x, device const FileWord *code,
       for (uint part = 0; part < per; part += 4) {
         uint at = word_id * per + part;
         for (uint t = 0; t < N; ++t) {
-          float4 xf = float4(*(device const bfloat4 *)(x + t * k + start + at));
-          v[at][t] = xf.x; v[at + 1][t] = xf.y; v[at + 2][t] = xf.z; v[at + 3][t] = xf.w;
+          bfloat4 a = *(device const bfloat4 *)(x + t * k + start + at);
+          v[at][t] = a.x; v[at + 1][t] = a.y; v[at + 2][t] = a.z; v[at + 3][t] = a.w;
+          float4 xf = float4(a);
           if (BITS == 8) {
             total[t] = (((total[t] + xf.x) + xf.y) + xf.z) + xf.w;
           } else {
@@ -776,17 +691,17 @@ kernel void affine_vector_n_rows(device const B *x, device const FileWord *code,
           for (uint t = 0; t < N; ++t) {
             if (BITS == 8) {
               for (uint j = 0; j < 4; ++j)
-                dot[t] = fma(v[at + j][t], float((word >> (8 * j)) & 255), dot[t]);
+                dot[t] = fma(float(v[at + j][t]), float((word >> (8 * j)) & 255), dot[t]);
             } else {
-              float partial = v[at][t] * float((word >> (4 * part)) & 15);
+              float partial = float(v[at][t]) * float((word >> (4 * part)) & 15);
               for (uint j = 1; j < 4; ++j)
-                partial = fma(v[at + j][t], float((word >> (4 * (part + j))) & 15), partial);
+                partial = fma(float(v[at + j][t]), float((word >> (4 * (part + j))) & 15), partial);
               dot[t] += partial;
             }
           }
         }
       }
-      uint gr = (base + start) / group;
+      uint gr = (base + start) >> shift;
       float s = float(scale[gr]), b = float(bias[gr]);
       for (uint t = 0; t < N; ++t)
         sum[r][t] += fma(s, dot[t], b * total[t]);
@@ -805,6 +720,10 @@ kernel void affine_vector_n_rows(device const B *x, device const FileWord *code,
                                    device const FileBF16 *, device const FileBF16 *, \
                                    device B *, constant uint *, uint, uint, uint, uint);
 AFFINE_N_ROWS("affine_vector_n_2", 4, 2, 2) AFFINE_N_ROWS("affine_vector_n_2", 8, 2, 2)
+AFFINE_N_ROWS("affine_vector_three", 4, 1, 3) AFFINE_N_ROWS("affine_vector_three", 4, 2, 3)
+AFFINE_N_ROWS("affine_vector_three", 4, 4, 3)
+AFFINE_N_ROWS("affine_vector_three", 8, 1, 3) AFFINE_N_ROWS("affine_vector_three", 8, 2, 3)
+AFFINE_N_ROWS("affine_vector_three", 8, 4, 3)
 AFFINE_N_ROWS("affine_vector_four", 4, 1, 4) AFFINE_N_ROWS("affine_vector_four", 4, 2, 4)
 AFFINE_N_ROWS("affine_vector_four", 8, 1, 4) AFFINE_N_ROWS("affine_vector_four", 8, 2, 4)
 AFFINE_N_ROWS("affine_vector_n_5", 4, 1, 5) AFFINE_N_ROWS("affine_vector_n_5", 4, 2, 5)

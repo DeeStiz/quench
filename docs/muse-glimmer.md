@@ -173,6 +173,12 @@ For a file it cannot read, Quench names the first such tensor and the formats it
 
 `src/affine_format.h` holds the format of each matrix and picks its kernel. It knows no model family, so other adapters can use it. `make affine-format-test` covers parsing and dispatch, and `make affine-kernels-gpu-test` compares every kernel with exact products in an exclusive GPU window. The `muse-glimmer-reference`, `muse-glimmer-truth` and `muse-glimmer-oracle-test` goals compare a real file with mlx-lm.
 
+For [short verification blocks](experiments.md#keeping-short-projection-inputs-in-bf16),
+keep the MLX and native INT4 results separate. With
+`--dflash-max-rows 5` on oQ4e, Quench checks several rows of the
+4-bit projections together using their original BF16 inputs. The
+5- and 6-bit projections have their own kernels.
+
 ## GGUF files
 
 A folder with a GGUF file of Muse Glimmer 1.5 works like any other model folder. Its matrices may have any of ggml's types from IQ1_S to Q8_0, and each may have its own. Metal reads them where they are in the file. Only the embedding is copied, as 8-bit codes.

@@ -577,6 +577,57 @@ window. Recheck the SHA-256 of the inputs and libraries before and after.
    `json.dumps` with sorted keys on the map of safetensors file names
    to their SHA-256 digests.
 
+## Short projections with BF16 inputs
+
+For the [December 27 experiment](experiments.md#keeping-short-projection-inputs-in-bf16)
+build `2aa0cf321373` and the new library as in the
+[routed Q4 comparison](#comparing-routed-q4-products). Keep one set of
+executables, next to each library. Follow the same rules for thermal state,
+swap and the exclusive GPU window. Keep input and output IDs private.
+
+1. Run [verify_rows_test.py](../tests/verify_rows_test.py) and
+   [affine_kernels_gpu_test.py](../tests/affine_kernels_gpu_test.py)
+   against the new library. Compare the two-output kernels with
+   `affine_vector` at each width from 2 through 8. Check groups of 32,
+   64 and 128 and extra words beyond the output. Keep original byte
+   offsets for the following mapped matrices, in this order.
+   - Qwen4 oQ4, 8 bits. Use layer 0 linear attention QKV, Z and
+     output, then layer 3 attention query, key and output.
+   - Glimmer 30B oQ4e, 4 bits. Use layer 0 gate and up, layer 23
+     down, layer 0 query, layer 24 output and layer 0 key.
+2. For the [isolated runs](../benchmarks/projection-rows-micro-2026-12-27.csv),
+   seed NumPy with 9142370 and draw 8 rows of standard normal inputs at
+   K = 512, 1536, 2048, 4096, 6656 and 19968 in order. Round to BF16.
+   Use one command buffer with barriers per measurement. Repeat the
+   six projections nine times for Qwen4, three for Glimmer. Use
+   widths 2–4 and 2–5 respectively. Rotate the nine libraries through
+   all starting positions, then reverse the orders. Discard pair 0.
+   Compare median paired ratios for the sum at 3 and 4 rows on Qwen4
+   and 2 through 5 on Glimmer. Rank by their geometric mean, requiring
+   six nominal pairs per sum, less than 0.8% regression per model and
+   at most 3.5% per width. Prefer a simpler loop within 0.4 percentage
+   points. The variants are described in the experiment.
+3. For Qwen4 use steps 4–6 of the [routed trial](#comparing-routed-q4-products).
+   For Qwen3 0.6B 4-bit, take the first 2–5 IDs of its module prompt,
+   no thinking. Dump scores for 12 greedy steps per input.
+4. For Glimmer use `mlx-community/Muse-Glimmer-1.5-30B-oQ4e` and
+   Meta's INT4 assistant (file manifests `65670994b5b3d2c1` and
+   `603fcb705ff4bbea`), BF16 prompt and KV, chunk 512, capacity 8192,
+   `xhigh`, five target rows at most, no bulk copies, reuse or parking.
+   Use proof, module and reason in [CASES](../tools/router_bench.py).
+   For copy use the following Python expression.
+
+   ```python
+   "Reproduce these rows exactly, in their existing order. No introduction.\n" + "\n".join(
+       f"case {i:03d} : tank[{i%21}] = {3+i*7};" for i in range(42))
+   ```
+
+   Compare `row_file` and all IDs at 33 outputs each, plain and assisted.
+   Sample proof at temperature 1, top 64, top-p 0.95, seed 63879.
+   Then time 65 greedy IDs each, assisted, in six fresh process pairs.
+   Alternate the launch order. The fixed budgets include reasoning and
+   may pass a stop ID. They test generation speed and exact arithmetic.
+
 ## Comparing routed Q4 products
 
 The [routed expert trial](experiments.md#unpacking-routed-q4-weights)
