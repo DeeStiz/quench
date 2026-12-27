@@ -2,6 +2,65 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Full quantization groups for Glimmer
+
+**Read the scale and offset once per 256 weights on the M5 matrix
+path.** A native [INT4 group](muse-glimmer.md#checkpoint-format-fractional_q4)
+in Muse Glimmer 1.5 holds 256 weights. The
+[verification loop](../src/muse_glimmer.metal) previously split
+that group in half and loaded the same parameters twice. The new
+loop walks all sixteen 16-weight tiles before the next load. It
+keeps the FP32 scale and offset calculation, the cast to FP16 and
+the order of the matrix products. Both full and restricted vocabulary
+projections use the same loop.
+
+On two layers in [24 rounds](../benchmarks/glimmer-wide-micro-2026-12-27.csv)
+with the 30B target, the sum of GPU times for 6, 10 and 16 rows fell
+in every round, by a median 5.01%. The two vocabulary products together
+took 0.60% longer. Every alternative matched all 13,097,536 BF16 outputs
+in [150 direct cases](benchmarks.md#glimmer-int4-verification-tiles).
+The Metal library for the original entry is `base`, and `group` is
+the new loop.
+
+Reducing the span to 64 weights (`shorter`) cost 11.87% on layers.
+Converting each code through half (`half`), vector conversion
+(`vector`, `halfvec`) and loading activations earlier (`early`) stayed
+within 1% at 128. Unpacking both bytes with binary16 fraction bits
+(`packed`) cost 5.73%. Unpacking two channels together (`pair`) saved
+1.08%. None of the 64-weight versions (`halfstep`, `pack64`, `pair64`)
+helped.
+
+**The width still matters.** In the 22-turn state test, caps of 2,
+3, 4 and 5 reproduced the plain decoder's IDs and final scores.
+Forcing blocks of 6, 8, 12 and 16 on ordinary text reproduced the
+[previous gap to plain decoding](#december-22-2026-wide-draft-blocks-for-glimmers-int4-file).
+At every width, 12 of 381 positions had KL divergence above 0.03,
+the median was 0.00040, the maximum 0.37317 and 25 draws differed.
+The streamed inventory request at five rows matched the plain
+server's reasoning, tool call, result and usage.
+
+**Default decoding was flat.** Compare the two libraries within
+each mode. They use different budgets and sampling. The medians
+below sum four prompts per process. Paired savings take the median
+of the relative changes within launch pairs, so the sign can differ
+from the change between column medians. Of the
+[alternating pairs](../benchmarks/glimmer-wide-engine-2026-12-27.csv),
+three of nine default and three of six forced pairs stayed thermally
+nominal on both sides. Pressure was normal with no swapouts.
+
+| Schedule | Decode ms | GPU ms | Paired saving | Wins | Process wall s | CPU s | Peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Default, 97 IDs each | 3,199 → 3,231 | 3,118 → 3,148 | 0.25% | 2/3 | 4.91 → 4.98 | 0.369 → 0.373 | 971 → 971 |
+| Force wide, 65 IDs each | 1,664 → 1,636 | 1,634 → 1,606 | 1.41% | 3/3 | 3.40 → 3.39 | 0.330 → 0.327 | 966 → 966 |
+
+Across these pairs, saved-score runs and HTTP at 16 rows, all 6,145
+output IDs per build agreed. So did the 39,601,408 scores at 196
+positions checked at forced widths. In both builds the server called
+`inventory` for `AX`, gave `17` after tool feedback, answered the sum
+with `58` and copied all 18 lines. The two HTTP runs were warm and
+serve as correctness checks only. The change affects neither the
+MLX and GGUF targets nor the older Mac matrix kernels.
+
 ## Keeping short projection inputs in BF16
 
 **Keep a single loop for two through eight input rows.** Three rows

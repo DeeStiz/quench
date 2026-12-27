@@ -41,6 +41,57 @@ matched prompts, report lengths and grade the completed tasks. A forced
 path can measure divergence, even when it cannot predict how much work
 a live answer will do.
 
+## Glimmer INT4 verification tiles
+
+The [December 27 comparison](experiments.md#full-quantization-groups-for-glimmer)
+uses commit `3328e44bf849`, the same M5 Max, and the same native
+executables with each Metal library. Build the server, `build/chat_cli`,
+`build/stream_cli`, `build/stream_wide_cli` and `build/stage_device.dylib`.
+Use the [Glimmer draft tests](muse-glimmer.md#native-dflash-2)
+in an exclusive window. Use the native INT4 target and assistant. Their
+SHA-256 manifests start with `96ee0c95e498d1e2` and `603fcb705ff4bbea`.
+Hash the sorted JSON object mapping a filename to the hex SHA-256
+of its contents with Python's default separators. Include all JSON,
+Jinja and safetensors files and any tokenizer data files.
+
+1. Run [matrix_kernels_test.py](../tests/matrix_kernels_test.py) with
+   both libraries and `--kernel mg15_tile_q4 --kernel mg15_tile_short`.
+   For the [isolated trials](../benchmarks/glimmer-wide-micro-2026-12-27.csv),
+   use rows 6, 10 and 16. Compare all BF16 results before timing. Check
+   trailing storage and partial tiles with 68, 300 and 1,044 channels
+   and all 16 widths, dense and with 16 fewer channels in shuffled
+   groups of four. Keep file offsets for real weights.
+2. Seed NumPy with 644158. Draw 16 rows of standard normal inputs for
+   K = 512, 1536, 4096, 6656 and 19968 in order and round to BF16.
+   The layer group runs Q, gate, K, V, output, MLP gate, up and down
+   for layers 0 and 43. The head group runs the entire vocabulary
+   and 71,548 channels. For the latter, keep the first 65,536 and
+   everything from 199,936 onwards, plus 975 other four-channel
+   groups in ascending order. Time each group in one submission
+   with barriers. Rotate the twelve libraries through all starting
+   positions then reverse the order. Pair 0 is warm-up.
+3. Rank each alternative by median paired GPU time ratios for the
+   sum of widths, weighting the layers 94% and vocabulary 6%. Require
+   eight thermally nominal pairs per sum, less than 1.2% regression
+   on either group and at most 3% per width. Prefer a simpler change
+   within 0.3 percentage points.
+4. For the [engine pairs](../benchmarks/glimmer-wide-engine-2026-12-27.csv)
+   reuse the four [short projection prompts](#short-projections-with-bf16-inputs).
+   Use BF16 prefill and KV, chunk 512, capacity 8192, `xhigh`, no
+   reuse or parking. For `default`, enable copies (`copy_gram = 8`),
+   allow up to 16 rows and request 97 IDs. Sample proof and reason at
+   temperature 1, top 64, top-p 0.95, seeds 63879 and 20261219.
+   For `forced`, use `stream_wide_cli`, no copies, 65 greedy IDs.
+   Separately save 49 positions per prompt with `row_file`, forced
+   widths and the two sampling seeds. Compare like widths on the two
+   builds. Alternate fresh launch order and keep both sides nominal,
+   with normal pressure and no swapouts. Fixed budgets can pass stop IDs.
+5. Run the Glimmer state and HTTP checks, including all eight widths
+   in the [Glimmer guide](muse-glimmer.md). Repeat the streamed
+   inventory conversation at the 16-row cap on both builds. Check
+   calls, usage, complete output IDs and answers to a sum and a
+   verbatim copy request through HTTP. Keep recordings private.
+
 ## Qwen4 block selection with hindsight
 
 The [driver](../tools/block_oracle.py) compares the current DFlash2 and copy policy with an offline schedule. Use the same Qwen4 35B-A3B oQ4 target and r12 draft throughout. From the repository root with `MODEL` and `DRAFT` set to the checkpoint directories, build and check the inputs without the GPU.
