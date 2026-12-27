@@ -2,6 +2,58 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Qwen4 conversation reuse over HTTP
+
+On December 26, 2026 we replayed six extensions of three private coding
+sessions on a 48 GiB M5 Max. Each build had a fresh server per pair,
+an unrelated warm-up, a 16-token seed reply and a streamed follow-up
+capped at 129 tokens. We rotated build order. The control sent just the
+follow-up after warm-up on a fresh `f19b930` server and reused zero IDs.
+All 12 input arrays matched across builds. We compared recorded output
+IDs and the joined streamed fields separately.
+
+Qwen4-35B-A3B-abliterated-oQ4-mtp used DFlash2 r12, greedy decoding,
+BF16 prefill and KV, 131,072 positions, 2,048-row chunks, bulk copies,
+[early checkpoints](server-api.md#experimental-early-prefix-checkpoint),
+two parking slots, a 1 GiB parking budget and no autotuning or keep-warm.
+The first delta excludes the role. HTTP throughput divides all completion
+tokens by the sum of times from POST to the stream terminator, including
+prompt processing. Post-first throughput omits one token and the time
+to the first delta per reply.
+
+| Build | Matches cold | Output IDs | Rows read on follow-ups | Mean first delta | All six replies | HTTP tok/s | Post-first tok/s | Max RSS (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| v0.3.6 (`cc984db`) | 0/6 | 774 | 18,703 | 831 ms | 9.603 s | 80.60 | 166.28 | 9,381 |
+| Main (`f19b930`) | 6/6 | 762 | 24,168 | 1,017 ms | 10.849 s | 70.24 | 159.30 | 9,168 |
+| Resume compatible chunks (`a66d813`) | 6/6 | 762 | 21,255 | 902 ms | 10.053 s | 75.80 | 162.82 | 8,903 |
+
+| Prompt IDs | Reused on main → new | First delta in ms, tag / main / new | HTTP tok/s, tag / main / new |
+| ---: | ---: | ---: | ---: |
+| 29,333 | 28,672 → 28,672 | 190 / 279 / 222 | 137.28 / 120.48 / 128.03 |
+| 36,484 | 32,768 → 34,429 | 458 / 841 / 510 | 112.83 / 83.29 / 109.62 |
+| 42,957 | 36,864 → 36,864 | 1,257 / 1,429 / 1,470 | 68.50 / 61.18 / 60.02 |
+| 108,421 | 102,400 → 103,652 | 1,413 / 1,496 / 1,176 | 54.33 / 54.06 / 63.68 |
+| 112,162 | 106,496 → 106,496 | 1,217 / 1,435 / 1,410 | 67.57 / 52.80 / 53.71 |
+| 116,699 | 114,688 → 114,688 | 450 / 623 / 621 | 95.33 / 84.89 / 85.12 |
+
+**Keep the guarded path.** Two resident prompts already used the full
+Q8 reduction. Finishing those chunks on the same path saved 2,913 rows.
+The other four went back to complete checkpoints. We skipped unused
+checkpoint logits and deferred copies of untouched parked pages. At
+29,333 IDs the server reported 0.03 s parking, down from 0.08 s.
+Total HTTP throughput rose 7.9% over main and stayed 6.0% below the tag.
+All seed replies matched. Main and the new build matched the cold streams
+and IDs, including a stop at 117 tokens on the 112,162-ID prompt. The tag
+generated 129 there and changed all six replies. This test includes bulk
+copies, unlike the earlier stream_cli comparison below.
+
+One run per case gives limited evidence for small timing differences.
+Peak RSS covers the whole server process, including the seed. Mean
+process CPU time was 9.19 / 9.24 / 9.29 s in table order. Thermal state
+was nominal or fair with no observed swap-outs during requests. Paging
+still reserves the full host budget. Branch-heavy parking, other models,
+devices and coding quality were outside this replay.
+
 ## Qwen4 greedy checkpoint boundaries and narrow hyper-connections
 
 On December 26, 2026 we replayed three private coding sessions on the
