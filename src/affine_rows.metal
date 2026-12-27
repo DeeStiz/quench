@@ -56,13 +56,22 @@ kernel void affine_rows(device const bfloat *x, device const uchar *codes,
         dot[t] = 0;
 #pragma clang loop unroll(full)
       for (uint i = 0; i < 16; i += 4) {
-        float c0 = w.code(i), c1 = w.code(i + 1), c2 = w.code(i + 2), c3 = w.code(i + 3);
+        float4 c;
+        if constexpr (BITS >= GGML && N > 1) {
+          // Each byte becomes the low fraction bits of 1024 + its code.
+          uint word = w.packed.codes[i / 4];
+          half2 even = as_type<half2>((word & 0x00ff00ffu) | 0x64006400u) - 1024.0h;
+          half2 odd = as_type<half2>(((word >> 8) & 0x00ff00ffu) | 0x64006400u) - 1024.0h;
+          c = float4(even.x, odd.x, even.y, odd.y);
+        } else {
+          c = float4(w.code(i), w.code(i + 1), w.code(i + 2), w.code(i + 3));
+        }
 #pragma clang loop unroll(full)
         for (uint t = 0; t < N; ++t) {
-          float part = v[i][t] * c0;
-          part = fma(v[i + 1][t], c1, part);
-          part = fma(v[i + 2][t], c2, part);
-          part = fma(v[i + 3][t], c3, part);
+          float part = v[i][t] * c.x;
+          part = fma(v[i + 1][t], c.y, part);
+          part = fma(v[i + 2][t], c.z, part);
+          part = fma(v[i + 3][t], c.w, part);
           dot[t] += part;
         }
       }

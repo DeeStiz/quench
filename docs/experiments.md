@@ -2,6 +2,53 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Unpacking GGUF verification rows
+
+**Keep the byte conversion for packed matrices with several input
+rows.** Across 20 [paired rounds](../benchmarks/gguf-rows-micro-2026-12-27.csv)
+on the 48 GiB M5 Max, GPU time for two through five rows fell by a
+median 3.96% on the sampled Glimmer layers and 2.90% on Qwen3.8.
+Every width improved at the median. The summed widths won 20 and 18
+rounds respectively. Whole replies still need a cooler comparison.
+
+The [short projections](../src/affine_rows.metal) already have four
+unsigned code bytes in each word. Binary16 represents each integer
+from 1,024 through 1,279 exactly. Set the exponent and the low eight
+fraction bits in two pairs of lanes, then subtract 1,024 before widening
+to FP32. This uses the idea behind [MARLIN's conversion](https://arxiv.org/pdf/2408.11743#page=6)
+on the decoded bytes. It keeps the FP32 product order, scale, bias and
+accumulator. The one-row and MLX paths still use their own code reads.
+
+All ten builds matched the reference on 13,483,008 BF16 values each,
+including all 16 packed types. `convert` changes just the conversion.
+Holding input rows as BF16 scalars (`brief`), vectors (`chunk`) or
+vectors with a cast through half (`bytes`) saved at most 0.13% on the
+combined score. BF16 vectors with the same binary16 conversion
+(`magic`) finished within 0.16 percentage points of `convert`. Sharing
+packed slices across rows (`shared`, `stream`) and doing so with
+binary16 (`direct`, `serial`) also failed to beat the simpler change.
+See the [selection rule and setup](benchmarks.md#gguf-verification-rows).
+
+**Whole-engine times were mixed.** Both members of only four of 14
+[fresh process pairs](../benchmarks/gguf-rows-engine-2026-12-27.csv)
+stayed at nominal temperature. Times below are medians of those pairs
+only, in seconds. Each process ran four prompts with 65 output IDs
+apiece. First ID and decode sum the four intervals separately. Process
+wall includes startup. Peak is the reported process footprint in MiB.
+
+| IQ3_S with DFlash2 | Nominal | First ID | Decode | Process wall | CPU | Peak |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Glimmer 30B, cap 5 | 2/6 | 1.57 → 1.66 | 3.68 → 3.75 | 6.64 → 6.75 | 3.56 → 3.68 | 2357 → 2356 |
+| Glimmer 30B, cap 16 | 1/4 | 1.90 → 1.86 | 2.49 → 2.41 | 5.73 → 5.66 | 3.30 → 3.37 | 2361 → 2361 |
+| Qwen3.8 27B, cap 8 | 1/4 | 1.54 → 1.54 | 3.41 → 3.41 | 6.01 → 6.35 | 4.27 → 4.29 | 2937 → 2937 |
+
+All 5,355 IDs per build matched, as did the draft counts and resumed
+turns. At 132 positions, Glimmer's 26,670,336 BF16 scores matched
+across libraries and between plain decoding and the five-row cap.
+The [HTTP checks](../benchmarks/gguf-rows-http-2026-12-27.csv) got
+the inventory call and result and all nine short answers right on
+both builds. The second HTTP process ended at elevated temperature.
+
 ## Glimmer effort and short answers
 
 **For short extractions and calculations on IQ3_S, try `low` if reasoning
