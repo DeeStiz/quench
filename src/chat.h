@@ -32,10 +32,6 @@ enum {
 };
 // Opt-in shortening of known OpenCode descriptions for this chat format.
 int qc_compact_tools(json_t *tools, int format);
-// Qwen4 only. Zero preserves the existing reasoning policy.
-uint32_t qc_step_budget(const json_t *messages, const json_t *tools,
-                        const char **step);
-uint32_t qc_auto_budget(const json_t *messages, const json_t *tools);
 // A request's thinking settings as the QC_EFFORT_* its prompt is rendered with.
 // enable_thinking is -1 (unset), 0 or 1. effort is NULL or none (or off),
 // minimal, low, medium, high, xhigh or max; a level the model doesn't have

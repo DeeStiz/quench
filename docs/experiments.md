@@ -2,6 +2,62 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Glimmer effort and short answers
+
+**For short extractions and calculations on IQ3_S, try `low` if reasoning
+takes the whole reply.** On [nine questions](benchmarks.md#glimmer-effort-check)
+on December 27, 2026, IQ3_S answered all nine correctly with
+`"reasoning_effort": "low"`. With `xhigh` it needed a higher output limit
+to finish five of them. All seven unfinished trial replies across both files
+had empty final text. The [effort](https://dev.meta.ai/docs/muse-glimmer/settings)
+is a prompt setting. The output limit counts reasoning and the answer
+together.
+
+| Glimmer 1.5 30B | Effort | Output limit | Exact | Cut off | Reasoning IDs | Total IDs |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Native INT4 | xhigh | short | 7/9 | 2 | 1,457 | 1,544 |
+| GGUF IQ3_S | xhigh | short | 4/9 | 5 | 1,691 | 1,754 |
+| GGUF IQ3_S | low | short | 9/9 | 0 | 686 | 789 |
+| GGUF IQ3_S | xhigh | 768 | 9/9 | 0 | 2,662 | 2,765 |
+| GGUF IQ3_S | xhigh with experimental close | short | 7/9 | 0 | 864 | 967 |
+
+Short means 192 IDs except 384 for the marbles question.
+[Per question](../benchmarks/glimmer-effort-answers-2026-12-27.csv),
+`low` used 55% fewer output IDs in total than `xhigh` with the same
+limits. The effort comparison ran at elevated thermal state. Use the
+counts for this set only. We have no matched speed measurement, native
+`low` comparison or coding result from this test. Keep the
+[OpenCode settings](muse-glimmer.md#tuning-an-opencode-session).
+
+**Dropped the Glimmer cutoff.** Inspired by the early stop in
+[s1](https://arxiv.org/abs/2501.19393), a trial build kept the `xhigh`
+prompt and replaced the next replaceable ID at a block boundary with `<|eom|>`
+once the self message had used 96 IDs. All nine continuations followed
+their original first 99 IDs, including the self header, before the
+replacement. It stopped the marbles calculation at 41 instead of 58
+and returned Ana instead of Gil in the race. Quench has no
+`reasoning_budget` option for Glimmer.
+
+**Kept the Qwen4 budget module.** The [planner](../src/chat_budget.c)
+owns the existing request, step and automatic rules. In 32,000 cases
+under address and undefined behavior sanitizers, 19,200 were rejected
+by both planners and all accepted decisions agreed. A [scripted HTTP
+test](../tests/reasoning_budget_http_test.py) covers a separate bug.
+At the target, the old server recorded `</think>` in place of either
+`<|endoftext|>` or `<|im_end|>`. The server now keeps those IDs and
+reports no budget intervention for either.
+
+In [seven launches](../benchmarks/glimmer-effort-launches-2026-12-27.csv)
+the original and trial servers matched all output IDs, prompt hashes and
+finish reasons on 18 Glimmer controls (3,298 IDs per build) and 172 Qwen4
+requests (21,173 IDs per build). Both Qwen4 quality probes **failed on
+both builds**. With BF16 KV the adaptive and unrestricted runs each
+scored 59/61, missing the exact answer twice on `bounds`. On the
+[file selection probes](server-api.md#experimental-qwen4-reasoning-budgets)
+step and unrestricted mode each chose the right file 5/12 times,
+with different misses. The two end tokens were tested on the stub.
+The final server drops the trial's Glimmer branch.
+
 ## Glimmer draft acceptance and verification time
 
 **Improve the cost of checking several rows on IQ3_S.** On the

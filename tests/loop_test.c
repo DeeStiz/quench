@@ -2,6 +2,7 @@
 // varied reasoning, lists and repeated code lines are not. With files as
 // arguments, prints for each whether (and after how many bytes) it loops.
 #include "../src/chat.h"
+#include "../src/chat_budget.h"
 #include <assert.h>
 
 #include <stdio.h>
@@ -19,6 +20,42 @@ static long loops_at(const char *text, size_t len) {
 }
 
 /* Reasoning budgets share the stream loop guard. */
+static void budget_plan_tests(void) {
+  json_t *msg = json_pack("[{s:s,s:s}]", "role", "user", "content", "hello");
+  json_t *limit = json_integer(96), *steps = json_string("steps");
+  json_t *automatic = json_string("auto"), *full = json_string("unlimited");
+  qc_budget plan;
+  qc_budget_options o = {.supported = 1, .thinking = 1};
+  assert(!qc_plan_budget(o, NULL, msg, NULL, &plan) && !plan.report && !plan.limit);
+  assert(!qc_plan_budget(o, automatic, msg, NULL, &plan) && plan.report &&
+         plan.limit == 16 && !plan.step);
+  o.steps = 1;
+  assert(!qc_plan_budget(o, NULL, msg, NULL, &plan) && plan.limit == 16 &&
+         !strcmp(plan.step, "routine"));
+  assert(!qc_plan_budget(o, full, msg, NULL, &plan) && plan.report && !plan.limit);
+  o.explicit_effort = 1;
+  assert(!qc_plan_budget(o, steps, msg, NULL, &plan) && plan.report && !plan.limit);
+  assert(!qc_plan_budget(o, limit, msg, NULL, &plan) && plan.limit == 96);
+  o.thinking = 0;
+  assert(!qc_plan_budget(o, limit, msg, NULL, &plan) && !plan.limit);
+  json_t *bad = json_stringn("unlimited\0x", 11);
+  assert(bad && qc_plan_budget(o, bad, msg, NULL, &plan));
+  json_decref(bad);
+  o = (qc_budget_options){.adaptive = 1, .steps = 1, .thinking = 1};
+  assert(!qc_plan_budget(o, NULL, msg, NULL, &plan) && !plan.report && !plan.limit);
+  assert(qc_plan_budget(o, limit, msg, NULL, &plan));
+  assert(qc_plan_budget(o, full, msg, NULL, &plan));
+  o.messages_api = 1;
+  assert(!qc_plan_budget(o, limit, msg, NULL, &plan) && !plan.report && !plan.limit);
+  o.supported = 1;
+  assert(!qc_plan_budget(o, limit, msg, NULL, &plan) && plan.report && plan.limit == 96);
+  json_decref(automatic);
+  json_decref(full);
+  json_decref(steps);
+  json_decref(limit);
+  json_decref(msg);
+}
+
 static void step_tests(void) {
   const char *step;
   json_t *messages = json_loads(
@@ -164,6 +201,7 @@ static void budget_tests(void) {
 
 int main(int argc, char **argv) {
   budget_tests();
+  budget_plan_tests();
   step_tests();
   if (argc > 1) {
     for (int a = 1; a < argc; ++a) {

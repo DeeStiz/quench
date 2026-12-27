@@ -45,6 +45,16 @@ the recorded OpenCode conversation. The tables below document earlier
 builds and individual experiments. Their speeds depend on prompt length,
 proposal acceptance and how long the GPU has been working.
 
+## When reasoning fills a short reply
+
+A `length` finish and empty answer can mean the model was still reasoning.
+Check `usage.completion_tokens_details.reasoning_tokens`. For a short
+extraction or calculation, try `"reasoning_effort": "low"`. To keep
+`xhigh`, allow more output in `max_tokens`. Both approaches worked on
+[nine short questions](experiments.md#glimmer-effort-and-short-answers)
+with IQ3_S. Glimmer always reasons. Effort changes the strength in
+the prompt and does not impose a token limit.
+
 ## Native DFlash-2
 
 Use Meta's `Muse-Glimmer-1.5-30B-INT4-assistant` with the matching 30B INT4
