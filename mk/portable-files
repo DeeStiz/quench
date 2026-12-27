@@ -217,6 +217,7 @@ src/grammar.c
 src/grammar.h
 src/json_grammar.c
 src/json_grammar.h
+src/json_index.c
 src/json_internal.h
 src/json_number.c
 src/json_pattern.c
