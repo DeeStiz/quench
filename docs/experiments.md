@@ -2,6 +2,42 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## December 26, 2026: Unicode lookup and chat segment reuse
+
+The build now packs Unicode classes into 139 distinct 256-byte pages and a
+4,352-entry 16-bit index (44,288 bytes total). The server can also [reuse IDs
+of unchanged segments](server.md#tokenized-chat-segments). Both changes run
+on the CPU.
+
+On an M5 Max with macOS 27.3, three private coding conversations were rendered
+as Qwen4 chat with the 35B-A3B oQ4 MTP tokenizer. Tool calls and results were
+assistant and user text. Each size used the first 90% of the characters as
+the previous request. Nine more pairs ended at successive user or tool-result
+boundaries. Each row shows the median of per-case medians in milliseconds
+for encoding the growing prompt with `qc_render_segments`, including ID
+assembly and cache maintenance. No template rendering, model inference or
+file I/O was timed.
+
+| Approximate IDs | Stock (6266e15) | Table only | Table and cache |
+| --- | ---: | ---: | ---: |
+| 1,024 | 0.025 | 0.020 | 0.013 |
+| 8,192 | 0.191 | 0.150 | 0.066 |
+| 32,768 | 0.807 | 0.651 | 0.094 |
+| 66,560 | 1.788 | 1.460 | 0.202 |
+| 131,072 | 3.618 | 2.917 | 0.371 |
+| Nine follow-ups | 2.269 | 1.823 | 0.083 |
+
+The follow-ups reused a median 95.6% of IDs. At 131,072 IDs, empty-cache time
+went from 3.758 to 3.219 ms and peak process RSS from 16.49 to 18.01 MiB,
+including both input frames. The cache retained about 1 MiB of heap there.
+Swap in use fell by 16 MiB over the run. macOS reported no thermal warnings
+at either endpoint.
+
+Twelve rounds rotated and reversed the three fresh processes per pair.
+Each process averaged 2 to 50 cycles depending on input size. All 864 trials
+matched the stock chat CLI byte for byte on the initial target, previous
+request, growing target and exact repeat. These are tokenizer timings only.
+
 ## December 26, 2026: growing conversation memory on NemoChonk
 
 **In use.** [NemoChonk](nemochonk.md#memory) backs the target's keys, values and index keys in steps. On the 48 GiB M5 Max (macOS 27.3), [436a29b](https://github.com/DeeStiz/quench/commit/436a29b822691063e36b1d811413697aa2ff2270) ran the [Nano IQ2_S GGUF](nemochonk.md#gguf-files) with BF16 KV, 131,072 positions, 2,048-row chunks, copied drafts and one parked chat. `tests/growing_kv_gpu.py "$MODEL" --nemo` used two fresh processes, first with `QUENCH_GROWING_KV=off`, then the default. Metal allocation includes the model.

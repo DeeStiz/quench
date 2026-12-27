@@ -51,10 +51,21 @@ uint32_t qc_reply_start(const qt_tokenizer *t, const uint32_t *ids, uint32_t cou
 // Token ID that closes an active reasoning block (</think>, <|end_message|> or <channel|>).
 uint32_t qc_reasoning_close_id(const qt_tokenizer *t);
 
+// One previous segmented prompt, owned by a single request lane. Zero-init
+// and clear before freeing or changing its tokenizer. Never shared by threads.
+typedef struct {
+  const qt_tokenizer *tokenizer;
+  struct qc_cached_segment **items;
+  size_t count, reused;
+} qc_segment_cache;
+
+void qc_segment_cache_clear(qc_segment_cache *cache);
+
 typedef struct {
   int effort;            // QC_EFFORT_*
   int preserve_thinking; // keep reasoning of turns before the last user turn
   int generation_prompt; // end with the assistant header and <think>
+  qc_segment_cache *cache; // optional, only for independently encoded segments
 } qc_options;
 
 // Qwen4ChatEncoder.encode + to_tokens for OpenAI-style messages and tools
