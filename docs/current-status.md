@@ -23,6 +23,7 @@ The [README](../README.md#measured-performance) has one table of headline speeds
 | Is Qwen4 faster than oMLX on a long tool call? | [Matched 65,536-token comparison](archive/engine-audit.md#matched-65536-token-comparison) |
 | What happens when Qwen4 finishes a prompt with a short step? | [Expert routing at 9–63 rows](experiments.md#qwen4-experts-on-short-prompt-steps) |
 | How does Muse Glimmer do in a real coding session? | [OpenCode replays](muse-glimmer-engines.md) |
+| How does [Quench4](quench4.md) compare with other Glimmer files? | [Speed, memory and accuracy](experiments.md#glimmer-30b-quench4) |
 | How much memory does each model need? | [Planned and measured memory](memory-planning.md#calibration-m5-max-48-gib-december-20-2026) |
 | How do I measure a change? | [Benchmark acceptance](benchmarks.md#how-to-claim-a-result) |
 

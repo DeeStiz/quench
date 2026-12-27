@@ -1,0 +1,57 @@
+We went to the river before dawn. My cousin had brought an old brass compass that pointed just a little west of north. On the gravel, the guide spread out a map and used two stones to hold the corners down. The marked crossing was under water, so we headed upstream. Twenty minutes later we found a shallow spot behind an island. The water was cold enough to make my knees ache. By the time the sun cleared the ridge our socks were drying on a rock beside the trail. What would the compass have been useful for, and which observation actually changed our route?
+
+Plan a train trip with one transfer and a bicycle. The morning local leaves at 07:42 and runs every 24 minutes. It reaches the junction after 33 minutes. The express toward the coast runs at 08:20, 09:05 and 10:15. Allow at least 12 minutes at the junction to move the bike between platforms. Describe two workable itineraries. For each option include the total travel time up to boarding the express. State any assumptions. Use a short paragraph if the schedule makes an itinerary impossible.
+
+Use these data to write an incident report for the warehouse. On Monday the team found 47 cartons on a pallet marked 50. Two cartons had been taken for inspection, one had a damaged seal, and the rest passed the scan. The scanner recorded local time, while the receipt uses UTC. No one has traced the third missing carton yet. Separate observed facts from hypotheses. Keep the incident open until every carton is accounted for and the times have been reconciled.
+
+The following Python function works on sorted positive numbers. Update it for an arbitrary iterable of signed integers. It should keep the first pair of distinct indices whose values add to the goal. Include tests for duplicates, an empty iterator and a negative target.
+def find_pair(values, goal):
+    for i, n in enumerate(values):
+        if n > goal:
+            break
+        for j in range(i + 1, len(values)):
+            if values[j] + n == goal:
+                return i, j
+    return None
+
+I am building a streaming parser in C. Compare maintaining a small ring buffer versus reallocating an array after every record. Discuss amortized cost, bounds checks and how to report a partial read. Finish this definition with the fields it needs.
+typedef struct {
+    unsigned char *data;
+    size_t capacity;
+    size_t head;
+} line_input;
+The line limit is 8192 bytes including the line terminator. A line may contain tabs, accented letters or an incomplete UTF-8 character at the end of a chunk.
+
+Consider a weather log with columns station, minute and depth. Write SQL to get the last non-null depth per station. When multiple readings have the same timestamp, prefer the largest sequence number. Explain how a compound index changes the plan. Include a test where one station has no valid readings. Here is one possible starting point.
+SELECT station, minute, depth,
+       row_number() OVER (PARTITION BY station ORDER BY minute DESC, seq DESC) AS rank
+FROM observations
+WHERE depth IS NOT NULL
+
+A shop blends three loose leaf teas for a winter sampler. It sells a 240 g tin with jasmine, mint and ginger in a 5 to 3 to 2 ratio. It has enough loose tea for 18 complete tins, plus 100 g of ginger and 60 g of mint left over. Calculate the amount of each tea in one tin. Then find a formula for the largest number of tins a supplier can fill from J, M and G grams. Show the integer rounding explicitly.
+
+下面是一个关于花园的短文。周末下了一整夜的雨，第二天清晨，墙上的小蜗牛爬到了薄荷叶上。园丁把遮阳布卷起来，让阳光照在刚发芽的菜苗上。请把短文翻译成英语，保留天气变化与时间的顺序。然后用两句话说明为什么园丁在早上卷起了遮阳布。
+
+Une équipe de bénévoles répare une petite bibliothèque de quartier. Les pages des livres doivent rester sèches pendant le transport, même si la pluie commence avant midi. Rédige un message aux bénévoles en précisant où déposer les caisses, comment répartir les tâches et quoi faire si le camion arrive trop tôt. Choisis des phrases simples et polies.
+
+The available function check_route has a departure string, arrival string and optional time in minutes. The caller wants to get from Larch Square to Indigo Wharf after 16:30 and only use a direct ferry. Summarize the result for a rider carrying a folding bicycle. Do not invent a fare.
+{"ok":true,"routes":[{"line":"F3","leaves":"16:45","via":["Canal Road"],"bike":false},{"line":"F7","leaves":"17:00","via":[],"bike":true}],"temporary_closures":[]}
+Which constraint rules out the earlier sailing?
+
+You are reviewing two proposals to store large arrays of measured distances. One writes a four-byte value for every reading. The other divides the list into blocks of 64 and stores one base value, one step and an unsigned four-bit number per reading. If the two table entries each take two bytes, work out how many bytes a block needs. Explain how to recover each value, where rounding happens, and why an isolated large observation can change the errors on the rest of the block.
+
+Review this TypeScript snippet for an ordering bug. A stale response can arrive after a later request. The form needs to keep the most recent result even when the server responds out of order.
+async function update(term: string) {
+  const response = await search(term)
+  results.value = response.rows
+  status.value = 'ready'
+}
+Write a small test with delayed promises. Explain how the fix handles cancellation, a network failure and a second keystroke in rapid succession.
+
+The tide reaches its highest point at noon. During the next three hours it recedes, exposing a stretch of flat sand where the gulls circle. Mara counts the birds, puts away her notebook and walks up to the station. At the platform, a child offers her a small green feather. Continue the story for one paragraph. Include a change of perspective without introducing a new narrator.
+
+A team wants to split an ordered list of jobs among four workers. Each job has a positive estimated duration and each worker must receive a contiguous range. Propose a test that decides whether a candidate maximum workload is feasible. Show why increasing the limit preserves feasibility. Find tight lower and upper bounds for a binary search. Include a simple example using the durations [2, 7, 3, 9, 8, 4, 6].
+
+How should a city explain the results of its new bike survey? One hundred residents were selected at random by address. The response rate was much higher on streets that already have cycling lanes. Explain how the pattern may affect the estimate, what the survey can still establish and what a follow-up study should change. Do not assume that people who declined to answer never ride.
+
+Write release notes for the following service changes, grouped by the tasks that users perform. Searches now preserve the selected sort order. A paused export can resume at the last complete record. Empty tags no longer create an extra column. An older database requires a one-time reindex, which can run while the site is online. Use precise language and avoid promises about speed until we have run a benchmark.

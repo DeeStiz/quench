@@ -41,6 +41,112 @@ matched prompts, report lengths and grade the completed tasks. A forced
 path can measure divergence, even when it cannot predict how much work
 a live answer will do.
 
+## Glimmer 30B quantization check
+
+The [Quench4 experiment](experiments.md#glimmer-30b-quench4) used the
+Quench engine at `f612bb74f3fe`, macOS 27.3 and a 48 GiB M5 Max.
+Run `make all build/stages.metallib build/tokenizer_cli build/chat_cli
+build/stream_cli`. Check the [conversion](quench4.md) on the CPU.
+Use an exclusive benchmark window for the GPU trials. Load one
+target at a time.
+
+Use the native INT4, oQ4e and IQ3_S files in the
+[model guide](muse-glimmer.md), the compact trial and Qn4. Pin the
+local inputs by SHA-256. For each directory, hash the sorted JSON
+object mapping basenames to SHA-256 hex strings with Python's
+`json.dumps(..., sort_keys=True)`. Include only the safetensors or
+GGUF weight files in each checkpoint.
+
+1. For a numerical check, tokenize the
+   [scoring text](../benchmarks/glimmer-heldout.txt) after stripping the
+   ends. Use `tokenizer_cli` with `special: false`, prepend BOS 200000
+   and check 656 IDs (SHA-256 prefix `6a99e36381619d7f` over the same
+   Python JSON encoding). This text played no role in fitting or
+   choosing widths. Run the [reference](../tools/muse_glimmer_reference.py)
+   on the original BF16 weights with `mx.cpu` and
+   `forward(reader, config, ids[:-1], dtype=mx.float32, rows=640)`.
+   For the plain Quench path, use `ids[:16]` and feed back `ids[16:]`
+   as `follow_ids` for 640 steps. Use `row_file` to save each full
+   BF16 score vector privately. Convert to FP64 and compare all
+   202,048 logits after log-softmax. Compute KL(reference ∥ Quench),
+   top ID agreement and the mean loss on the recorded continuation.
+   Count a miss as large if the reference ranked its best ID over
+   0.5 nats above the runner-up. Use
+   [64-position blocks](../tools/logit_score.py) for intervals on
+   differences. Ten blocks give little information about other text.
+2. For free generation, use `stream_cli`, capacity 8,192, chunk 512,
+   BF16 prompt and KV, parking, copies and reuse all off. Use the
+   native INT4 assistant with DFlash2 capped at 16 rows. Open a
+   fresh process each run. Warm it with the first 96 plain-text
+   calibration IDs and draw three greedy IDs.
+   Use [prepare](../tools/glimmer_replay.py) at `xhigh` for 65 IDs,
+   `compact=False`, overriding `reuse=False`. Use
+   [proof, module, reason](../tools/router_bench.py) with seeds
+   63879, 9388 and 20261219 respectively, then the copy request
+   below with seed 321, then the first [inventory turn](../tests/muse_glimmer_draft_http.py)
+   with seed 20261219. Check all five prompt token streams match
+   across checkpoints.
+
+   ```python
+   prompt = "Reproduce these rows exactly, in their existing order. No introduction.\n"
+   prompt += "\n".join(f"case {i:03d} : tank[{i%21}] = {3+i*7};" for i in range(42))
+   ```
+
+   Measure the first ID separately from the next 64. Divide 320 by
+   the sum of the five decode times. These include target
+   sampling and synchronization. Loading, warming up and I/O are
+   outside those timers. The process clock includes them all.
+   Report CPU time, the peak physical footprint and Metal allocation
+   separately. They overlap. Check thermal state and VM pressure at
+   both ends of each run and request, and reject runs with swapouts
+   or non-nominal readings for timing comparisons. Compare all output
+   IDs between repetitions of the same checkpoint. Different targets
+   may accept different draft lengths or choose different tokens.
+3. To check the assisted path, draw 33 IDs from each prompt in plain
+   mode. For that same model replay the resulting histories with
+   `follow_ids` at five rows and at 16 rows, saving each `row_file`.
+   Compare each unmodified draw (`steps[i][0]`) and the full scores
+   with plain decoding. Score these replays separately from timing.
+4. For completed replies, run the streamed inventory check, then
+   the nine [effort questions](#glimmer-effort-check) at `low` with
+   seed 732648, temperature zero and each question's output budget.
+   Use a fresh server per model with chunk 512, no reuse, BF16 KV,
+   no autotune, capacity 8,192, the same assistant and row cap,
+   and `--keep-warm 0`. Require the expected tool name and code AX,
+   followed by an answer containing 17 after a synthetic tool result.
+   For the nine answers require a normal stop and an exact match
+   after trimming. Never execute a proposed tool call.
+
+The [weight pins](../benchmarks/glimmer-quench4-models-2026-12-27.csv)
+also give `quench check --dflash ASSISTANT` estimates at capacity
+65,536 and chunk 2,048. Only the `regular` rows in the
+[process table](../benchmarks/glimmer-quench4-engine-2026-12-27.csv)
+and [prompt table](../benchmarks/glimmer-quench4-items-2026-12-27.csv)
+measure free DFlash2 generation as described above. Sum the five
+first-ID times per process and divide by five. Compute the throughput
+and first-ID medians over the common, complete rounds in which all
+five models passed the thermal and VM checks. Calculate blocks as the
+number of IDs after the first in each request minus accepted draft
+IDs. One more accepted ID saves one new block on this path.
+The `plain`, `five` and `wide` rows include score capture. The
+`bare` runs omit the assistant and capture, and use 33 IDs. The
+`follow` runs keep DFlash2 but replace draws in the callback with the
+65 IDs generated by the indicated model. They test how much the chosen
+continuation affects the comparison.
+
+The three regular rounds used Qn4, native INT4, oQ4e, compact,
+IQ3_S, then the reverse, then native INT4, compact, Qn4, IQ3_S,
+oQ4e. The HTTP, replay and unassisted runs came between rounds two
+and three. Use temperature 1, top-p 0.95 and top-k 64 for the
+sampled prompts. Prompt and output digests in these CSVs use SHA-256
+over `json.dumps(ids, separators=(",", ":")).encode()`.
+
+For the [arithmetic comparison](../benchmarks/glimmer-quench4-numerics-2026-12-27.csv),
+repeat the CPU reference with each compressed safetensors file on
+the same IDs. Compare the CPU scores both with the dense reference
+and with that model's Metal scores. The reader cannot unpack IQ3_S.
+A KL from one comparison cannot be added to another.
+
 ## Glimmer effort check
 
 Use the [nine cases](../benchmarks/glimmer-effort-prompts.json) in order.

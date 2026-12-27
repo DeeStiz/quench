@@ -14,6 +14,19 @@ affine-format-test: build/affine_format_test
 	./build/affine_format_test
 portable-test: affine-format-test
 
+# Offline fitting only. Keep these flags out of the inference path.
+AFFINE_FIT_FLAGS = $(CFLAGS) -Werror -O3 -ffp-contract=off -fno-math-errno
+build/affine_fit.dylib: tools/affine_fit.c mk/affine.mk | build
+	$(CC) $(CPPFLAGS) $(AFFINE_FIT_FLAGS) -dynamiclib $< $(LDFLAGS) -o $@
+
+build/affine_fit_test: tests/affine_fit_test.c tools/affine_fit.c mk/affine.mk | build
+	$(CC) $(CPPFLAGS) $(AFFINE_FIT_FLAGS) $< $(LDFLAGS) -lm -o $@
+
+.PHONY: affine-fit-test
+affine-fit-test: build/affine_fit_test
+	$<
+portable-test: affine-fit-test
+
 # GPU (exclusive window): every kernel against exact products.
 AFFINE_PYTHON ?= $(HOME)/.local/share/omlx-python315/0.8.5/bin/python
 .PHONY: affine-kernels-gpu-test

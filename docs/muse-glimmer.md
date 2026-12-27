@@ -175,8 +175,9 @@ use the project interpreter to run the following checks.
 
 Quench also runs the text model of MLX conversions, with 4, 5, 6 or 8-bit codes in groups of 64. The width may change from one matrix to the next, as in oQ files, and scales and biases may be BF16 or F16.
 
-| Published file | Weights | Quench |
+| File | Weights | Quench |
 | --- | --- | --- |
+| [Glimmer 30B · Quench4](quench4.md) | 4, 5, 6 and 8-bit groups | [Tested](experiments.md#glimmer-30b-quench4), 16.55 GiB at 65,536 positions |
 | `mlx-community/Muse-Glimmer-1.5-30B-oQ4e` | 4-bit, 98 matrices at 5 bits and 5 at 6 | [Tested](experiments.md#december-22-2026-mlx-files-for-muse-glimmer), 16.73 GiB at 65,536 positions |
 | `Muse-Glimmer-1.5-30B-MLX-4bit` from mlx-community and lmstudio-community, `…-QAD-INT4-MLX-4bit` | 4-bit | Not run. `quench check` accepts their published `config.json` with stand-in tensors, 15.75 GiB |
 | `…-oQ6e`, `…-oQ8e`, `…-MLX-8bit` | 6 and 8-bit | Not run, checked the same way, 22.89 GiB for oQ6e and 28.73 GiB for the 8-bit files |
