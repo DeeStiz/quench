@@ -2,6 +2,48 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Choices of fixed values
+
+**Combine finite choices before writing grammar rules.** For
+[`oneOf`](https://json-schema.org/draft/2020-12/json-schema-core#section-10.2.1.3)
+exactly one branch must match. When the branches allow disjoint sets of
+values their union is safe. Apply the same type filter to the
+[overlap check](../src/json_index.c) and to generation. Group candidates
+by key, then compare actual values, including numbers that share a key
+after rounding. Keep strict validation and error paths per branch.
+Compile the spellings together as for a single enum. References, relaxed
+unions and mixed rules still take the general path.
+
+The [older compiler](https://github.com/DeeStiz/quench/tree/50acd377fc6c)
+could lose options while waiting on too many separate parses. For 5,000
+`anyOf` branches with two integers each it admitted 4,207 of 10,000.
+The new compiler admitted all 10,000. On 8,192 labels sharing a 60-byte
+prefix, coverage rose from 128 to 257 of 257 sampled labels. The same
+inputs with `oneOf` used to be refused outright. In the
+[full check](../benchmarks/finite-coverage-2026-12-27.csv) the new build
+accepted all 53,416 legal probes and rejected all 180 invalid ones.
+
+Qwen3 0.6B copied 8/16 requested values under those two `anyOf` schemas,
+then 16/16. The eight misses were exactly the values its grammar had
+excluded. For example, 4810 became 481. The new `anyOf` and `oneOf`
+answers matched every ID of the flat enum. Gemma 4 E2B got all 16
+previously refused `oneOf` calls right. The [two orders](../benchmarks/finite-answers-2026-12-27.csv)
+matched on all 1,276 control IDs across the two passes per build.
+These are constrained copying and selection tasks.
+
+The [paired timings](../benchmarks/schema-finite-2026-12-27.csv) only
+cover unchanged answers. All 40 pairs met the
+[protocol](benchmarks.md#checking-fixed-choices). Each child starts the
+CLI, reads the input, compiles the schema and tests candidates. Wall and
+CPU are medians in ms and RSS is the largest child peak in MiB.
+
+| Input | Wall | CPU | RSS |
+| --- | ---: | ---: | ---: |
+| 8,192 integers | 12.12 → 9.94 | 10.46 → 8.30 | 12.64 → 9.97 |
+| 8,192 labels | 12.90 → 10.66 | 11.11 → 8.95 | 14.84 → 10.72 |
+| 4,096 long labels | 15.20 → 11.11 | 13.21 → 9.07 | 15.73 → 9.89 |
+| 1,024 objects with two tags | 9.04 → 9.02 | 7.49 → 7.36 | 9.00 → 9.02 |
+
 ## Gemma tool properties
 
 **Keep the choices visible when a property lacks a single type.**

@@ -44,6 +44,19 @@ def composite(case, n):
 
 
 def request(case, n):
+    if case in ("integers", "labels", "pairs", "prefix"):
+        # Compare the same accepted language. The old compiler refused
+        # oneOf on these values, so only time anyOf.
+        values = list(range(n))
+        if case in ("labels", "prefix"):
+            stem = "step/" if case == "labels" else "tool.result." * 5
+            values = [f"{stem}{i:05d}" for i in values]
+        rows = [{"const": x} for x in values]
+        if case == "pairs":
+            rows = [{"enum": [i, i + n]} for i in values]
+            values += list(range(n, n * 2))
+        texts = [compact(values[i]) for i in (0, len(values) // 2, -2, -1)]
+        return {"anyOf": rows}, texts + ["-1", "null"], "111100"
     if case in ("grid", "lists", "triples", "constant", "last-tie"):
         return composite(case, n)
 
@@ -99,7 +112,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("before", type=Path)
     parser.add_argument("after", type=Path)
-    parser.add_argument("--composite", action="store_true", help="benchmark multi-field object tags")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--composite", action="store_true", help="benchmark multi-field object tags")
+    mode.add_argument("--finite", action="store_true", help="benchmark unions of fixed values")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     binaries = {"before": args.before.resolve(), "after": args.after.resolve()}
@@ -120,6 +135,10 @@ def main():
         cases = [("small", 2, 500), ("tags", 900, 5), ("grid", 64, 20), ("grid", 1024, 1),
                  ("constant", 1024, 1), ("lists", 576, 1), ("triples", 1000, 1),
                  ("last-tie", 1024, 1), ("numbers", 200, 1), ("any", 20000, 1)]
+    if args.finite:
+        cases = [("small", 2, 500), ("integers", 4, 500), ("integers", 1024, 5),
+                 ("integers", 8192, 1), ("labels", 8192, 1), ("prefix", 4096, 1),
+                 ("pairs", 1024, 5), ("tags", 900, 5), ("grid", 1024, 1), ("any", 20000, 1)]
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow("case,n,repeat,round,arm,bytes,wall_s,cpu_s,peak_bytes,thermal_start,thermal_end,"
                     "pressure_start,pressure_end,swapouts,input_sha256,output_sha256".split(","))

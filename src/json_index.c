@@ -181,6 +181,11 @@ static const ranked *sorted(qjs_builder *b, const json_t *values, size_t n) {
   return p->sorted;
 }
 
+// A listed value outside the branch's type is never written.
+static int shared(const json_t *x, const json_t *y, const json_t *a, const json_t *c) {
+  return qjs_same_value(a, c) && qjs_type_allows(x, a) && qjs_type_allows(y, c);
+}
+
 int qjs_disjoint(qjs_builder *b, const json_t *x, const json_t *y) {
   const json_t *left = json_object_get(x, "const"), *right = json_object_get(y, "const");
   const json_t *many = json_object_get(x, "enum"), *others = json_object_get(y, "enum");
@@ -190,8 +195,8 @@ int qjs_disjoint(qjs_builder *b, const json_t *x, const json_t *y) {
   if (n == 1 || k == 1 || (n <= 8 && k <= 8)) {
     for (size_t i = 0; i < n; ++i)
       for (size_t j = 0; j < k; ++j)
-        if (qjs_same_value(left ? left : json_array_get(many, i),
-                           right ? right : json_array_get(others, j)))
+        if (shared(x, y, left ? left : json_array_get(many, i),
+                   right ? right : json_array_get(others, j)))
           return 0;
     return 1;
   }
@@ -206,7 +211,7 @@ int qjs_disjoint(qjs_builder *b, const json_t *x, const json_t *y) {
     while (j < k && c[j].key < a[i].key)
       ++j;
     for (size_t t = j; t < k && c[t].key == a[i].key; ++t)
-      if (qjs_same_value(a[i].value, c[t].value))
+      if (shared(x, y, a[i].value, c[t].value))
         return 0;
   }
   return 1;
@@ -241,21 +246,22 @@ static uint32_t group_root(qjs_group *rows, uint32_t i) {
   return i;
 }
 
-// Refine each group independently. Two objects that can both match must
-// share a value of every common required tag. Keep even hash collisions
-// and transitive ties together for the exact check. An enum contributes
-// one entry per value, never a Cartesian product of several properties.
+// Overlapping alternatives must share a value of every common required
+// tag. With no tag name, group by the choices' own fixed values instead.
+// Keep collisions and transitive ties together for the exact check.
 static int refine(qjs_builder *b, qjs_group *rows, uint32_t n, const char *name) {
   tag *tags = NULL;
   size_t count = 0, cap = 0;
   int done = 0;
   for (uint32_t i = 0; i < n; ++i) {
-    const json_t *x = rows[i].schema;
-    const json_t *p = qjs_follow_refs(b, json_object_get(json_object_get(x, "properties"), name));
-    if (!p || !qjs_names_it(json_object_get(x, "required"), name))
-      goto out;
+    const json_t *p = rows[i].schema;
+    if (name) {
+      if (!qjs_names_it(json_object_get(p, "required"), name))
+        goto out;
+      p = qjs_follow_refs(b, json_object_get(json_object_get(p, "properties"), name));
+    }
+    size_t k = qjs_value_count(p);
     const json_t *v = json_object_get(p, "const"), *values = json_object_get(p, "enum");
-    size_t k = v ? 1 : json_array_size(values);
     if (!k || k > QG_MAX_PLACES - count)
       goto out;
     if (count + k > cap) {
@@ -269,8 +275,9 @@ static int refine(qjs_builder *b, qjs_group *rows, uint32_t n, const char *name)
       tags = more;
     }
     for (size_t j = 0; j < k; ++j) {
-      uint64_t key = value_key(v ? v : json_array_get(values, j), 0);
-      tags[count++] = (tag){key, rows[i].first, i};
+      const json_t *value = v ? v : json_array_get(values, j);
+      if (qjs_type_allows(p, value))
+        tags[count++] = (tag){value_key(value, 0), rows[i].first, i};
     }
   }
   qsort(tags, count, sizeof *tags, by_tag);
@@ -293,12 +300,16 @@ out:
   return done;
 }
 
-void qjs_group_objects(qjs_builder *b, qjs_group *rows, uint32_t n) {
-  json_t *props = json_object_get(rows[0].schema, "properties");
-  int tried = 0; // bound the number of sorts even for very wide schemas
-  for (void *it = json_object_iter(props); it; it = json_object_iter_next(props, it))
-    if (++tried > 8 || refine(b, rows, n, json_object_iter_key(it)))
-      break;
+void qjs_group_choices(qjs_builder *b, qjs_group *rows, uint32_t n) {
+  if (qjs_value_count(rows[0].schema)) {
+    refine(b, rows, n, NULL);
+  } else {
+    json_t *props = json_object_get(rows[0].schema, "properties");
+    int tried = 0; // bound the number of sorts even for very wide schemas
+    for (void *it = json_object_iter(props); it; it = json_object_iter_next(props, it))
+      if (++tried > 8 || refine(b, rows, n, json_object_iter_key(it)))
+        break;
+  }
   // Visit earlier candidates in the same order as the pairwise check.
   for (uint32_t i = 0; i < n; ++i)
     rows[i].next = n;

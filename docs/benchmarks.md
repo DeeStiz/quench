@@ -388,6 +388,40 @@ uses the same twelve widths in isolation. `other_ms` covers one
 repetitive and three longer inputs. `controls_ms` covers 512, 520, 576
 and 945 IDs.
 
+## Checking fixed choices
+
+Follow [timing schema compilation](#timing-schema-compilation) with
+`--finite` on both invocations. Require 80 rows and four clean pairs
+per case. Only compare accepted inputs. In a separate correctness run,
+check every value of `request("pairs", 5000)` in the [same tool](../tools/schema_bench.py),
+every 32nd entry and the last of `request("prefix", 8192)`, and both
+forms with `oneOf` in place of `anyOf`.
+
+For the [model comparison](experiments.md#choices-of-fixed-values), use
+the [Gemma trial settings](#gemma-tool-properties), including fresh
+processes in reverse order on the second pass. Skip the template control.
+Use Chat with thinking off and send each request once per launch.
+
+- Qwen3 0.6B 4-bit (weights `392e8d466d56`, tokenizer `aeb13307a71a`,
+  SHA-256 prefixes). Request each of 103, 681, 1250, 2000, 4810, 7364,
+  8907 and 9999 with `pairs` above. With `prefix`, request the strings at
+  zero-based indices 13, 256, 2500, 4095, 4096, 4953, 7034 and 8191.
+  Append the JSON spelling to `Reply with this JSON value exactly: `.
+  Set `max_tokens` to 52. For each value use a strict JSON schema named
+  `answer` in three forms, the flat enum in ascending order, `anyOf`
+  and `oneOf`. Leave the schema out of the prompt. Compare parsed values
+  and require the same output IDs as the flat enum on the new build.
+- Gemma 4 E2B. Use `typed` and `union` from the
+  [tool fixtures](../tools/gemma_tool_cases.py). After each `union`
+  also send a copy with `oneOf` replacing `anyOf` (`exclusive`).
+  Use the same grading as for the original tool trial.
+
+Require both builds to refuse a `oneOf` of 1 and 1.0. In the
+[results](../benchmarks/finite-answers-2026-12-27.csv) the outcomes
+are in input case order even in the reversed pass. A dot is HTTP 400,
+0 is wrong, 1 is correct. Hash the ordered list of successful output
+ID arrays as compact JSON.
+
 ## Checking tagged replies
 
 Compare `37aeef063173` with the [shared prefix change](experiments.md#large-tagged-choices).

@@ -334,6 +334,13 @@ A function with `"strict": true` gets arguments that follow its `parameters`. So
 
 These are refused: `not`, `if`, `patternProperties`, `propertyNames`, `minProperties`, `maxProperties`, `dependentRequired`, `dependentSchemas`, `unevaluatedProperties`, `unevaluatedItems`, `contains`, `uniqueItems`, `multipleOf` (other than 1 for integers), an `allOf` with several entries, and `pattern` together with `format` or a length. So are bounds beyond ±9,007,199,254,740,991 and string lengths above 65,536. For tool arguments that a family writes outside JSON quotes (Qwen4, Qwen3.5, Nemotron-H, LFM3 and Muse Glimmer), the length limit is lower. There an argument that can be a string or something else is refused if the other type has limits, because `12` could be either. Patterns cannot use look-around, back-references, `\b`, `\p` or an inner `^` or `$`, and one that takes too many steps to compile is refused. Gemma 4 also refuses lists and objects inside an `enum`. With `"strict": false` in `json_schema`, the server ignores these keywords instead. Annotations such as `title` and `description` never restrict the allowed tokens.
 
+For a strict `oneOf`, Quench must be able to tell the branches apart.
+It checks for separate types, [disjoint sets of fixed values](experiments.md#choices-of-fixed-values)
+and [different required tags](experiments.md#large-tagged-choices).
+For example, `{"oneOf":[{"const":"red"},{"enum":["blue","green"]}]}`
+works. Two branches listing `1` and `1.0` overlap. Use `anyOf` when the
+same value may satisfy more than one branch.
+
 Some valid JSON is never written:
 
 - Members come in the order the schema lists them. Other names appear only where `additionalProperties` allows them, or where the schema lists none.
