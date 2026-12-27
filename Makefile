@@ -58,7 +58,7 @@ GGUF_SOURCES := src/gguf.c src/ggml_unpack.c src/gguf_model.c src/gguf_muse_glim
 GGUF := $(addprefix $(OBJ)/,$(addsuffix .o,$(basename $(GGUF_SOURCES))))
 TOKENIZER_SOURCES := src/model_family.c src/model_dirs.c src/tokenizer.c src/tokenizer_hf.c src/tokenizer_tekken.c $(GGUF_SOURCES)
 TOKENIZER := $(addprefix $(OBJ)/,$(addsuffix .o,$(basename $(TOKENIZER_SOURCES))))
-CHAT_SOURCES := src/chat.c src/chat_qwen4.c src/chat_inkling2.c src/chat_nemotron_h.c src/chat_qwen35.c src/chat_gemma4.c src/chat_mistral5.c src/chat_muse_glimmer.c src/chat_lfm3.c src/chat_decoder.c src/chat_late_system.c src/chat_thinking.c \
+CHAT_SOURCES := src/chat.c src/chat_budget.c src/chat_qwen4.c src/chat_inkling2.c src/chat_nemotron_h.c src/chat_qwen35.c src/chat_gemma4.c src/chat_mistral5.c src/chat_muse_glimmer.c src/chat_lfm3.c src/chat_decoder.c src/chat_late_system.c src/chat_thinking.c \
   src/chat_template.c src/jinja_parse.c src/jinja_value.c src/jinja_render.c src/jinja_builtins.c
 CHAT := $(addprefix $(OBJ)/,$(addsuffix .o,$(basename $(CHAT_SOURCES)))) $(TOKENIZER)
 CHECKPOINT := $(OBJ)/src/checkpoint.o $(OBJ)/src/exl3_format.o $(OBJ)/src/exl3_banks.o $(GGUF)

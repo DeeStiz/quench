@@ -42,6 +42,11 @@ endif
 server-queue-http-test: build/quench-server-stub
 	$(PYTHON) tests/server_queue_http_test.py build/quench-server-stub
 
+# Explicit reasoning limits with a scripted stream and no model.
+.PHONY: reasoning-budget-http-test
+reasoning-budget-http-test: build/quench-server-stub
+	$(PYTHON) tests/reasoning_budget_http_test.py build/quench-server-stub
+
 # Forms of reply the server cannot promise get a 400 that names the field.
 .PHONY: reply-form-http-test
 reply-form-http-test: build/quench-server-stub

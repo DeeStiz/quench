@@ -41,6 +41,45 @@ matched prompts, report lengths and grade the completed tasks. A forced
 path can measure divergence, even when it cannot predict how much work
 a live answer will do.
 
+## Glimmer effort check
+
+Use the [nine cases](../benchmarks/glimmer-effort-prompts.json) in order.
+On the 48 GiB M5 Max with macOS 27.3 the [December 27 comparison](experiments.md#glimmer-effort-and-short-answers)
+used `87e9962ea292` and a trial server with the same Metal library
+(SHA-256 prefix `2574207c7f52d835`). Use the two targets and assistant
+from [the verification test](#comparing-glimmer-verification-costs).
+In an exclusive window start one fresh server per group with
+`--strict-model --capacity 8192 --chunk 256 --no-autotune --no-reuse --kv-cache bf16`,
+`--keep-warm 0`, `--dflash` pointing at the INT4 assistant and
+`--dflash-max-rows 16`. Record to private directories.
+
+Use [stream](../tests/server_test.py) on Chat Completions. Send each
+`prompt` as the sole user message, temperature 0, seed 732648 and
+the given `max_tokens`. Require `stop`, no tool calls and the exact
+`answer` after stripping outside whitespace. Inspect the complete
+output ID list and the prompt hash in the recording. The CSV digest
+is the first 16 hex digits of SHA-256 over Python's default
+`json.dumps(ids).encode()`.
+
+1. Compare `reasoning_effort` set to `xhigh` (`std`) on native INT4,
+   original then trial, then IQ3_S in the other order.
+2. Run [the Qwen4 probes](server-api.md#experimental-qwen4-reasoning-budgets)
+   on port 18296, adaptive then step script in each process, original
+   then trial. Keep the same flags with `--adaptive-reasoning`,
+   the Qwen4 35B abliterated oQ4 MTP pack and r12 draft (manifest
+   prefixes `4a310e4f2c6c0590` and `e28f6985e64edd03`), four rows.
+3. For each IQ3_S question in a fresh group, rotate the order of the
+   experimental close (`96`), `low` and `xhigh` with 768 output IDs
+   (`long`) one place left each question. Omit `96` on a normal build.
+   The remaining native and coding groups were skipped at the time
+   cutoff for starting another group.
+
+Request time includes the initial host sample and local HTTP to stream
+completion. First delta starts at the client request. Group wall time
+includes startup and shutdown. CPU and peak RSS use child process
+counters. Clean requires nominal thermal state and normal memory pressure
+at both ends with no swap-outs. Treat timings as diagnostics.
+
 ## Comparing Glimmer verification costs
 
 For the [December 27 replay](experiments.md#glimmer-draft-acceptance-and-verification-time)

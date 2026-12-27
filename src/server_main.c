@@ -24,6 +24,7 @@
 #include "api_responses.h"
 #include "chat.h"
 #include "chat_form.h"
+#include "chat_budget.h"
 #include "chat_request.h"
 #include "http_body.h"
 #include "lane_abi.h"
@@ -153,9 +154,9 @@ typedef struct {
   // last ID becomes </think> so the model moves on to its answer.
   qc_loop *loop;
   uint32_t think_close;
-  int closed_loop, closed_budget, report_budget;
-  const char *step;
-  uint32_t budget;
+  int closed_loop, closed_budget;
+  qc_budget budget;
+  uint32_t stop_ids[3], stop_count;
   struct preempt_ctx *preempt;
   qc_guard *guard; // holds the reply to the form the request asked for
   int cut;         // stopped in the middle of the answer
@@ -287,6 +288,13 @@ static int on_prefill(void *context, uint32_t done, uint32_t total) {
   return 0;
 }
 
+static int is_stop_id(const reply *x, uint32_t id) {
+  for (uint32_t i = 0; i < x->stop_count; ++i)
+    if (id == x->stop_ids[i])
+      return 1;
+  return 0;
+}
+
 static int on_ids(void *context, uint32_t *ids, uint32_t count) {
   reply *x = context;
   uint32_t before = x->generated;
@@ -297,14 +305,15 @@ static int on_ids(void *context, uint32_t *ids, uint32_t count) {
         x->loop ? qc_loop_feed_id(x->loop, ids[i], in_reason) : 0;
     // Only the last ID in a verification block is replaceable. Leave
     // natural closes, final answers and tool JSON alone.
-    if (i + 1 == count && in_reason &&
+    if (i + 1 == count && in_reason && x->think_close != UINT32_MAX &&
         ids[i] != x->think_close && !x->closed_loop && !x->closed_budget) {
       if (x->loop && (x->loop->looping || x->loop->cycle || tok_hit)) {
         ids[i] = x->think_close;
         x->closed_loop = 1;
         x->loop->tok_count = 0;
         x->loop->tok_loop = 0;
-      } else if (x->budget && qc_parser_reasoning_tokens(x->parser) >= x->budget) {
+      } else if (x->budget.limit && qc_parser_reasoning_tokens(x->parser) >= x->budget.limit &&
+                 !is_stop_id(x, ids[i])) {
         ids[i] = x->think_close;
         x->closed_budget = 1;
       }
@@ -334,13 +343,13 @@ static json_t *usage(uint32_t prompt, uint32_t completion, uint32_t cached,
                    (int)(prompt + completion), "prompt_tokens_details",
                    "cached_tokens", (int)cached, "completion_tokens_details",
                    "reasoning_tokens", (int)qc_parser_reasoning_tokens(x->parser));
-  if (x->report_budget)
+  if (x->budget.report)
     json_object_set_new(result, "quench_reasoning",
-                        json_pack("{s:i,s:b}", "budget", (int)x->budget,
+                        json_pack("{s:i,s:b}", "budget", (int)x->budget.limit,
                                   "closed", x->closed_budget));
-  if (x->step) {
+  if (x->budget.step) {
     json_t *info = json_object_get(result, "quench_reasoning");
-    json_object_set_new(info, "step", json_string(x->step));
+    json_object_set_new(info, "step", json_string(x->budget.step));
     json_object_set_new(info, "loop_closed", json_boolean(x->closed_loop));
   }
   return result;
@@ -1016,9 +1025,7 @@ int find_media_slot(const media_slot *slots, uint32_t count,
 typedef struct {
   qc_options options;
   json_t *tools; // those the model is shown, borrowed from the request
-  const char *step;
-  uint32_t limit; // reasoning tokens, or 0
-  int report_budget;
+  qc_budget budget;
   qt_ids ids;
 } rendered;
 
@@ -1064,35 +1071,20 @@ static int render_request(const server *s, connection *c, const model_slot *m,
     respond_error(c, 400, "invalid_request_error", NULL, error);
     return -1;
   }
-  // Anthropic clients send a thinking budget without knowing the model.
-  json_t *budget = c->anthropic && !pol->supports_reasoning_budget
-                       ? NULL
-                       : json_object_get(body, "reasoning_budget");
-  int adaptive = s->cfg->adaptive_reasoning && pol->supports_reasoning_budget;
-  int steps = s->cfg->step_reasoning && pol->supports_reasoning_budget;
-  const char *step = NULL;
-  uint32_t limit_reasoning = 0;
-  if (budget) {
-    const char *mode = json_string_value(budget);
-    steps = mode && json_string_length(budget) == 5 && !strcmp(mode, "steps");
-    adaptive = mode && json_string_length(budget) == 4 && !strcmp(mode, "auto");
-    int full = mode && json_string_length(budget) == 9 && !strcmp(mode, "unlimited");
-    if (!pol->supports_reasoning_budget ||
-        (!steps && !adaptive && !full && (!json_is_integer(budget) ||
-          json_integer_value(budget) < 1 || json_integer_value(budget) > QD_BASE_POSITIONS))) {
-      respond_error(c, 400, "invalid_request_error", NULL,
-                    "reasoning_budget requires a model family that supports it (Qwen4) and steps, auto, unlimited or 1-131200");
-      return -1;
-    }
-    if (json_is_integer(budget) && o.effort != QC_EFFORT_OFF)
-      limit_reasoning = (uint32_t)json_integer_value(budget);
-  }
-  if ((adaptive || steps) && !effort_v && !thinking) {
-    limit_reasoning = qc_auto_budget(messages, tools);
-    if (steps) {
-      if (limit_reasoning) step = "routine";
-      else limit_reasoning = qc_step_budget(messages, tools, &step);
-    }
+  qc_budget budget;
+  qc_budget_options options = {.supported = pol->supports_reasoning_budget,
+                               .messages_api = c->anthropic,
+                               .adaptive = s->cfg->adaptive_reasoning,
+                               .steps = s->cfg->step_reasoning,
+                               .explicit_effort = effort_v || thinking,
+                               .thinking = o.effort != QC_EFFORT_OFF};
+  const char *problem = qc_plan_budget(options, json_object_get(body, "reasoning_budget"),
+                                       messages, tools, &budget);
+  if (!problem && budget.limit && qc_reasoning_close_id(t) == UINT32_MAX)
+    problem = "reasoning_budget needs a tokenizer with a reasoning close token";
+  if (problem) {
+    respond_error(c, 400, "invalid_request_error", "reasoning_budget", problem);
+    return -1;
   }
   json_t *compact = json_object_get(body, "quench_compact_tools");
   if (compact && !json_is_boolean(compact)) {
@@ -1125,8 +1117,7 @@ static int render_request(const server *s, connection *c, const model_slot *m,
       }
     }
   }
-  *p = (rendered){.options = o, .tools = tools, .step = step, .limit = limit_reasoning,
-                  .report_budget = adaptive || steps || budget};
+  *p = (rendered){.options = o, .tools = tools, .budget = budget};
   json_t *shown = NULL;
   int status = qc_schema_prompt(body, &shown, error, sizeof error);
   if (status) {
@@ -1157,7 +1148,7 @@ static void record_turn(server *s, const model_slot *m, json_t *body, const repl
   json_object_del(request, "stream");
   json_object_del(request, "stream_options");
   // /v1/messages ignores a budget that this model has no use for.
-  if (!qd_provider_policy_for_arch(m->arch)->supports_reasoning_budget)
+  if (!x->budget.report)
     json_object_del(request, "reasoning_budget");
   uint8_t digest[32];
   char hash[17];
@@ -1280,10 +1271,9 @@ static void chat_locked(server *s, connection *c, json_t *body,
   }
   int need_loop = thinks || pol->loop_guard_always;
   qc_loop *loop = need_loop ? calloc(1, sizeof *loop) : NULL;
-  if (loop && (prompt.step || pol->loop_detect_cycles))
+  if (loop && (prompt.budget.step || pol->loop_detect_cycles))
     loop->detect_cycles = 1;
-  reply x = {.c = c, .budget = prompt.limit, .step = prompt.step,
-             .report_budget = prompt.report_budget,
+  reply x = {.c = c, .budget = prompt.budget,
              .stream = json_is_true(json_object_get(body, "stream")),
              .anthropic = c->anthropic,
              .created = (long)time(NULL), .calls = json_array(), .loop = loop, .guard = guard,
@@ -1322,8 +1312,7 @@ static void chat_locked(server *s, connection *c, json_t *body,
   if (s->recorder)
     x.output = json_array();
   const char *outcome = "client left";
-  uint32_t stops[3];
-  uint32_t stop_count = qc_stop_ids(s->tokenizer, stops);
+  x.stop_count = qc_stop_ids(s->tokenizer, x.stop_ids);
   uint64_t start_gen = s->engine_gen;
   preempt_ctx pc = {.s = s,
                     .c = c,
@@ -1333,7 +1322,7 @@ static void chat_locked(server *s, connection *c, json_t *body,
   int prefix = !vision.count && !qs_nemo_depth(active);
   x.preempt = allow_preempt ? &pc : NULL;
   qd_engine_request q = {.ids = ids.ids, .count = count, .max_tokens = max_tokens,
-                         .stops = stops, .stop_count = stop_count, .emit = on_ids,
+                         .stops = x.stop_ids, .stop_count = x.stop_count, .emit = on_ids,
                          .context = &x,
                          .reuse = prefix && s->cfg->reuse && qd_policy_has(pol, QD_CAP_REUSE),
                          .early_mark = prefix && s->cfg->early_mark && pol->supports_early_mark,

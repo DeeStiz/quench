@@ -310,6 +310,8 @@ mk/block_draft.mk
 src/plan_lfm3.c
 src/chat_decoder.c
 src/chat_late_system.c
+src/chat_budget.c
+src/chat_budget.h
 src/chat_thinking.c
 src/chat_thinking.h
 src/chat_lfm3.c

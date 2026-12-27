@@ -1,0 +1,56 @@
+[
+  {
+    "name": "marbles",
+    "prompt": "A box holds 18 red and 23 blue marbles. I give away 7 and buy four boxes of 6. How many do I have? Respond with just the number.",
+    "answer": "58",
+    "max_tokens": 384
+  },
+  {
+    "name": "meters",
+    "prompt": "Rae walks 360 meters east, then 120 meters west, then 90 meters east. How far east of her starting point is she in meters? Answer with an integer only.",
+    "answer": "330",
+    "max_tokens": 192
+  },
+  {
+    "name": "share",
+    "prompt": "A class of 28 children has two fewer girls than boys. How many girls are there? Return the number only.",
+    "answer": "13",
+    "max_tokens": 192
+  },
+  {
+    "name": "stock",
+    "prompt": "A truck has 24 crates, each containing 16 bulbs. Unload 4 whole crates, then discard 5 damaged bulbs. How many bulbs remain on the truck? Return only the number.",
+    "answer": "315",
+    "max_tokens": 192
+  },
+  {
+    "name": "rate",
+    "prompt": "A printer produces 9 pages in 12 seconds at a constant rate. How many pages can it print in two minutes? Reply with the number alone.",
+    "answer": "90",
+    "max_tokens": 192
+  },
+  {
+    "name": "time",
+    "prompt": "Thirty-five minutes before 10:12 in the morning is what time? Use 24-hour HH:MM and no other text.",
+    "answer": "09:37",
+    "max_tokens": 192
+  },
+  {
+    "name": "sort",
+    "prompt": "Five people finished a race. Bea finished after Gil, Ana was ahead of Flo, Gil was immediately behind Flo, and Sal was behind Bea. Who was third? Answer with the name alone.",
+    "answer": "Gil",
+    "max_tokens": 192
+  },
+  {
+    "name": "loop",
+    "prompt": "What does this Python program print? Return the integer only.\nx = 2\nfor i in range(4):\n    x = x * 2 - i\nprint(x)",
+    "answer": "21",
+    "max_tokens": 192
+  },
+  {
+    "name": "filter",
+    "prompt": "Select the product code with the highest in-stock count from this JSON. Return the code only.\n[{\"sku\":\"CM-7\",\"stock\":36},{\"sku\":\"FX-4\",\"stock\":41},{\"sku\":\"DX-8\",\"stock\":18}]",
+    "answer": "FX-4",
+    "max_tokens": 192
+  }
+]
