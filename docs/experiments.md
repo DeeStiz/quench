@@ -1750,6 +1750,41 @@ was nominal or fair with no observed swap-outs during requests. Paging
 still reserves the full host budget. Branch-heavy parking, other models,
 devices and coding quality were outside this replay.
 
+### 0.3.6 against 0.4.0
+
+**Follow-ups are no slower in 0.4.0.** The replay above left them 6% behind
+0.3.6. On December 27, 2026 we compared the released 0.3.6 with
+`2f6a667` (0.4.0) after the later Qwen4 changes, on the same Mac and with
+the same settings. The earlier private sessions were not kept, so these
+prompts are Quench's own source files at that commit. Three sessions of
+about 24,000, 45,000 and 101,000 IDs each got a 16-token first reply and
+two follow-ups of 129 tokens, the second with one more file. Each build
+ran four times in a fresh server, in the order 0.3.6, 0.4.0, 0.4.0, 0.3.6
+and again. Medians, 0.3.6 / 0.4.0:
+
+| Prompt IDs | Reused | First delta in ms | Whole reply in ms |
+| ---: | ---: | ---: | ---: |
+| 23,908 | 23,854 / 22,528 | 268 / 324 | 937 / 1,146 |
+| 24,648 | 23,908 / 23,908 | 418 / 252 | 1,194 / 945 |
+| 45,152 | 45,104 / 45,056 | 93 / 77 | 859 / 747 |
+| 45,666 | 45,152 / 45,056 | 206 / 195 | 608 / 725 |
+| 101,373 | 101,326 / 100,352 | 112 / 287 | 929 / 1,015 |
+| 106,785 | 101,373 / 101,373 | 1,611 / 1,460 | 2,570 / 2,188 |
+
+Over the six follow-ups, 0.3.6 wrote 103.6 to 114.6 tokens/s over HTTP
+(median 108.5) and 0.4.0 wrote 112.2 to 118.6 (median 113.1). 0.4.0 was
+faster in three of the four neighbouring pairs and 0.7% slower in the
+last. The lead is within the spread between runs, so this shows no
+slowdown and does not establish a gain. Where 0.4.0 goes back to a complete
+chunk, the first token came up to 0.18 s later.
+
+All six replies differ between the builds, so their decode speeds are for
+different text. Each build repeated its own replies exactly in all four
+runs. We did not compare them with uninterrupted runs this time. After the
+first run the Mac was warm (thermal pressure level 1 or 2). macOS swapped
+out pages in three runs, two of them on 0.3.6. [Every
+request](../benchmarks/qwen4-followups-2026-12-27.csv).
+
 ## Qwen4 greedy checkpoint boundaries and narrow hyper-connections
 
 On December 26, 2026 we replayed three private coding sessions on the
