@@ -43,7 +43,9 @@ def first_difference(ids, other):
     return next((i for i, (a, b) in enumerate(zip(ids, other, strict=True)) if a != b), None)
 
 
-def compare(model, drafts, prompts, deadline, save):
+def compare(model, drafts, prompts, deadline, save, *, compare_verifiers=False):
+    if compare_verifiers:
+        drafts = {**drafts, "matrix": drafts[next(iter(drafts))]}
     names = list(drafts)
     for index, (case, prompt) in enumerate(prompts.items()):
         # Plain is a numerical control. Speed pairs compare to the first draft.
@@ -57,7 +59,10 @@ def compare(model, drafts, prompts, deadline, save):
             records = {}
             for name in order:
                 args = argparse.Namespace(model=model, draft=drafts[name])
-                record, _ = generate(args, name, prompt, deadline, STOCK, {})
+                route = None
+                if compare_verifiers:
+                    route = "matrix" if name == "matrix" else "rows"
+                record, _ = generate(args, name, prompt, deadline, STOCK, {}, verifier=route)
                 ids = record["result"]["generated_ids"]
                 if previous.setdefault(name, ids) != ids:
                     raise ValueError(f"unstable output for {case} with {name}")
@@ -80,12 +85,16 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("drafts", nargs="+", metavar="NAME=DIR", help="reference first")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--compare-verifiers", action="store_true",
+                        help="verify each draft with rows and the first also with matrix, without bulk copies")
     args = parser.parse_args()
     drafts = {}
     for spec in args.drafts:
         name, _, path = spec.partition("=")
         if not name or not path or name == "plain" or name in drafts or Path(path).resolve() in drafts.values():
             parser.error("give each draft a different name and directory, reserving plain")
+        if args.compare_verifiers and name == "matrix":
+            parser.error("matrix is reserved for the arithmetic control")
         drafts[name] = Path(path).resolve()
     if len(drafts) < 2:
         parser.error("give at least two draft models")
@@ -95,7 +104,7 @@ def main():
     info = inputs(args.model, drafts)
     if args.dry_run:
         help_text = subprocess.check_output([STOCK, "--help"], text=True)
-        if not all(flag in help_text for flag in ("--dflash", "--bulk-copy", "--ids-stdin", "--mtp")):
+        if not all(flag in help_text for flag in ("--dflash", "--bulk-copy", "--ids-stdin", "--mtp", "--explain")):
             parser.error("incompatible generator")
         print(list(drafts), {k: len(v) for k, v in info["prompts"].items()})
         return
@@ -103,8 +112,12 @@ def main():
         def save(**record):
             print(json.dumps(record, allow_nan=False), file=out, flush=True)
 
-        save(**info)
-        compare(args.model, drafts, info["prompts"], deadline, save)
+        if args.compare_verifiers:
+            save(**info, bulk_copy=False, matrix_draft=info["reference"])
+        else:
+            save(**info)
+        compare(args.model, drafts, info["prompts"], deadline, save,
+                compare_verifiers=args.compare_verifiers)
         if info != inputs(args.model, drafts):
             raise RuntimeError("inputs changed during the comparison")
         save(complete=True)

@@ -2,6 +2,66 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Matching Qwen4 drafts to plain decoding
+
+Changing only the verifier on r12 reproduced all six first disagreements
+with plain decoding from the [five-draft trial](#five-qwen4-dflash2-checkpoints).
+With `QUENCH_QWEN4_VERIFY=rows` and no bulk copying, **all 80 draft
+runs** matched their plain controls for all 257 greedy IDs. With
+`matrix` the first differences appeared at zero-based positions 46, 41, 67,
+16, 71 and 93 on `module`, `sort`, `reason`, `intervals`, `letter`
+and `proof` respectively, in both orders. `prose` and `copy` still matched.
+The [batch invariance analysis](https://thinkingmachines.ai/blog/defeating-nondeterminism-in-llm-inference/)
+explains how a change in projection width can change reduction order.
+The drafts can choose different verification widths even on identical
+prefixes. Matching greedy IDs measures reproducibility. These prompts
+have no answer key.
+
+The [104 launches](../benchmarks/qwen4-arithmetic-2026-12-27.csv)
+on December 27 used `54e045ed9dce`, the same M5 Max and checkpoint
+hashes as before. [Each round](benchmarks.md#comparing-verification-arithmetic)
+rotated the order on each prompt and the second reversed it. Every
+launch used a fresh process and had nominal thermal readings, normal
+memory pressure and no swap-outs. Each draft below produced the same
+3,584 post-prefill IDs across both rounds of the seven non-copy prompts. Rates exclude
+the first ID.
+
+| Draft with rows | Accepted / proposed | Passes | ms/pass | IDs/s | Copy IDs/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| r12 | 2,510 / 4,244 | 1,074 | 13.39 | 249.21 | 499.66 |
+| Original | 2,502 / 4,174 | 1,082 | 13.38 | 247.63 | 489.66 |
+| v3 | 2,532 / 4,686 | 1,052 | 14.03 | 242.87 | 493.75 |
+| Agent | 2,484 / 4,042 | 1,100 | 13.13 | 248.25 | 490.88 |
+| OnPolicy | 2,506 / 4,234 | 1,078 | 13.36 | 248.89 | 490.42 |
+
+Keep r12. Its lead over OnPolicy was only 0.13%. Even choosing the
+fastest draft separately for each prompt **after** timing saved just
+2.46% and 1.84% of r12's decode time in the two rounds, ignoring the cost
+of switching. v3 took 22 fewer passes, but each cost 0.64 ms
+more. Original averaged 0.48 seconds of setup against 0.54 for r12.
+Its mean process wall and CPU times were 1.71
+and 0.68 seconds against 1.77 and 0.75 for r12 on the non-copy prompts.
+Across all launches peak process memory reached 2.04 GiB and Metal
+allocations reached 21.35 GiB. These measures overlap.
+
+Both verifiers gave the same r12 IDs on `copy` at 32 passes per
+request. Matrix verification reached 533.05 IDs/s here. The previous
+trial with bulk copies took ten passes and reached 1,027.82 IDs/s.
+Keep the existing defaults. Use rows **without** bulk copies when
+testing a draft change against a plain greedy reference.
+
+**Fixed prefixes.** We fed the eight plain replies back in blocks
+of eight with every input kept. Row verification picked the plain ID at
+all 2,048 scored positions. Relative to rows, the matrix path changed
+52 top IDs with mean KL divergence 0.012253. The older single-row
+kernels, used as a rounding control, changed 48 with mean KL 0.012788.
+Both matrix figures passed the existing limit of twice the control.
+Only seven of the 52 changes were exact ties on the row path. Its
+median top-two gap on the changed positions was 0.375 logits and its
+largest was 1.875. In this replay `prose` alone had 17 changes, though
+r12's adaptive run agreed throughout. Fixed-width replay cannot locate
+the cause of any single adaptive flip.
+
 ## Qwen4 experts on short prompt steps
 
 A Qwen4 row chooses eight of 256 experts. With 32 prompt rows each
