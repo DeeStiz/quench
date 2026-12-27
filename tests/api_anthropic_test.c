@@ -176,6 +176,37 @@ static void test_request_translation(void) {
   }
 }
 
+static void test_tool_results(void) {
+  const char *request =
+      "{\"max_tokens\":1,\"messages\":[{\"role\":\"user\",\"content\":["
+      "{\"type\":\"tool_result\",\"tool_use_id\":\"c\",\"is_error\":false,\"content\":\"ok\"},"
+      "{\"type\":\"tool_result\",\"tool_use_id\":\"a\",\"is_error\":true,\"content\":["
+          "{\"type\":\"text\",\"text\":\"read \"},{\"type\":\"text\",\"text\":\"A\\u0000B\"}]},"
+      "{\"type\":\"tool_result\",\"tool_use_id\":\"b\",\"is_error\":true},"
+      "{\"type\":\"tool_result\",\"tool_use_id\":\"d\",\"content\":\"ok\"},"
+      "{\"type\":\"text\",\"text\":\"Summarize\"}]}]}";
+  char err[256];
+  json_t *in = json_loads(request, JSON_ALLOW_NUL, NULL), *out = NULL;
+  assert(in && !qa_to_openai_request(in, &out, err, sizeof err));
+  const char *expected =
+      "[{\"role\":\"tool\",\"tool_call_id\":\"c\",\"content\":\"ok\"},"
+      "{\"role\":\"tool\",\"tool_call_id\":\"a\",\"is_error\":true,"
+          "\"content\":\"[Tool error]\\nread A\\u0000B\"},"
+      "{\"role\":\"tool\",\"tool_call_id\":\"b\",\"is_error\":true,\"content\":\"[Tool error]\"},"
+      "{\"role\":\"tool\",\"tool_call_id\":\"d\",\"content\":\"ok\"},"
+      "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Summarize\"}]}]";
+  json_t *want = json_loads(expected, JSON_ALLOW_NUL, NULL);
+  assert(want && json_equal(json_object_get(out, "messages"), want));
+  json_decref(want);
+  json_decref(out);
+
+  json_t *msg = json_array_get(json_object_get(in, "messages"), 0);
+  json_t *first = json_array_get(json_object_get(msg, "content"), 0);
+  json_object_set_new(first, "tool_use_id", json_stringn("c\0other", 7));
+  assert(qa_to_openai_request(in, &out, err, sizeof err) && !out && strstr(err, "tool_use_id"));
+  json_decref(in);
+}
+
 // System messages inside messages, and what else they carry. U and A are a user
 // and an assistant turn, R a turn of tool results only, S(...) a system message.
 #define U "{\"role\":\"user\",\"content\":\"u\"}"
@@ -243,6 +274,12 @@ static void test_system_messages(void) {
       {TOOLS, U "," A ",{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"1\","
               "\"content\":[{\"type\":\"tool_reference\",\"tool_name\":\"later\"}]}]}",
        "user:u assistant:a tool:Loaded tool: later +now +later"},
+      {TOOLS, U "," A ",{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"1\","
+              "\"is_error\":true,\"content\":[{\"type\":\"tool_reference\",\"tool_name\":\"later\"}]}]}",
+       "user:u assistant:a tool:[Tool error]\nTool reference: later +now"},
+      {"", U "," A ",{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"1\","
+           "\"is_error\":\"false\"}]}",
+       "!tool_result.is_error must be boolean"},
       {TOOLS, U "," A ",{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"1\","
               "\"content\":[{\"type\":\"tool_reference\",\"tool_name\":\"x\"}]}]}",
        "!tool 'x' is not declared"},
@@ -391,6 +428,7 @@ static void test_streaming(void) {
 
 int main(void) {
   test_request_translation();
+  test_tool_results();
   test_system_messages();
   test_tool_types();
   test_response_and_errors();

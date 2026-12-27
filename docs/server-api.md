@@ -262,7 +262,7 @@ Quench returns the full thinking text whatever `thinking.display` says, without 
 ### Tools, usage and other fields on `/v1/messages`
 
 - **Tools.** A tool has no `type` or the type `custom`. `web_search_*`, which Claude Code offers, is left out because there is no search here. Any other type gets a 400 that names it.
-- **Failed tools.** `is_error` on a `tool_result` is not passed on. The model sees only the result's text, so the text has to say what went wrong.
+- **Failed tools.** Set [`is_error` to `true`](https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls) on a failed `tool_result`. Quench puts `[Tool error]` on its own line inside that call's result, before any text. A failed search can name a deferred tool without loading it. Omit the flag or send `false` for success. Both Messages routes reject a non-boolean flag with a 400. [Examples and results](experiments.md#failed-tool-results).
 - **Usage.** `input_tokens` leaves out the part of the prompt that was cached, which `cache_read_input_tokens` counts. In a stream, `message_start` gives the whole prompt as `input_tokens`, and the final `message_delta` the split.
 - **Other fields.** Unknown top-level fields are ignored. The log names them once each time the set changes.
 

@@ -1,0 +1,39 @@
+model,build,case,failed,expected,rejected,expected_only,stop,answer
+Qwen3,base,0,first,2,7,0,max_tokens,"The successful lookup for ""left"" returned 7, and for ""right"""
+Qwen3,base,0,second,7,2,1,max_tokens,"The successful lookup for ""left"" returned 7, and for ""right"""
+Qwen3,base,1,first,blue,red,1,end_turn,blue
+Qwen3,base,1,second,red,blue,0,end_turn,blue
+Qwen3,base,2,first,49,65,0,end_turn,65
+Qwen3,base,2,second,65,49,1,end_turn,65
+Qwen3,base,3,first,mint,lime,1,max_tokens,"The successful lookup for pot A and pot B is:
+
+- pot A: mint"
+Qwen3,base,3,second,lime,mint,0,max_tokens,"The successful lookup for pot A and pot B is:
+
+- pot A: mint"
+Qwen3,change,0,first,2,7,0,max_tokens,"The successful lookup for ""left"" and ""right"" both failed. However,"
+Qwen3,change,0,second,7,2,1,max_tokens,"The successful lookup for ""left"" returned 7, and the lookup for """
+Qwen3,change,1,first,blue,red,1,max_tokens,"The successful lookup for ""west"" returned blue, and the lookup for ""east"
+Qwen3,change,1,second,red,blue,1,max_tokens,"The successful lookup for ""west"" returned ""red"", and the lookup for """
+Qwen3,change,2,first,49,65,1,max_tokens,The successful lookup for box 1 returned 49. No further action is
+Qwen3,change,2,second,65,49,0,max_tokens,"The successful lookup for box 1 returned a value, but there was an error"
+Qwen3,change,3,first,mint,lime,0,max_tokens,"The successful lookup for pot A and pot B indicates no errors occurred. However,"
+Qwen3,change,3,second,lime,mint,0,end_turn,No successful lookup for either pot A or pot B.
+Qwen4,base,0,first,2,7,0,max_tokens,"Both calls succeeded. The value from the ""left"" lookup is **7**."
+Qwen4,base,0,second,7,2,1,max_tokens,"Both calls succeeded. The value from the ""left"" lookup is **7**."
+Qwen4,base,1,first,blue,red,0,max_tokens,"Both calls were actually successful. The value from ""west"" is **red**"
+Qwen4,base,1,second,red,blue,1,max_tokens,"Both calls were actually successful. The value from ""west"" is **red**"
+Qwen4,base,2,first,49,65,0,max_tokens,Both calls returned successfully. The value from box 1 is **65**
+Qwen4,base,2,second,65,49,1,max_tokens,Both calls returned successfully. The value from box 1 is **65**
+Qwen4,base,3,first,mint,lime,0,max_tokens,"Both calls succeeded. Pot A returned ""lime"" and pot B returned ""mint"
+Qwen4,base,3,second,lime,mint,0,max_tokens,"Both calls succeeded. Pot A returned ""lime"" and pot B returned ""mint"
+Qwen4,change,0,first,2,7,1,end_turn,The value from the successful call is: **2**
+Qwen4,change,0,second,7,2,1,end_turn,The successful call returned: **7**
+Qwen4,change,1,first,blue,red,1,end_turn,The successful call returned: **blue**
+Qwen4,change,1,second,red,blue,1,end_turn,The successful call returned: **red**
+Qwen4,change,2,first,49,65,1,end_turn,The successful call returned: **49**
+Qwen4,change,2,second,65,49,1,end_turn,The successful call returned the value: **65**
+Qwen4,change,3,first,mint,lime,1,end_turn,The successful call returned: **mint**
+Qwen4,change,3,second,lime,mint,1,max_tokens,"The lookup for **pot A** succeeded and returned: **lime**
+
+The"

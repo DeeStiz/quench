@@ -388,6 +388,43 @@ uses the same twelve widths in isolation. `other_ms` covers one
 repetitive and three longer inputs. `controls_ms` covers 512, 520, 576
 and 945 IDs.
 
+## Checking failed tools
+
+Compare `680a4709d8bf` with the [failed tool change](experiments.md#failed-tool-results)
+on the [same Qwen3 and Qwen4 checkpoints](#checking-field-meanings).
+Run `python3.15 tools/tool_result_cases.py` to emit 48 JSON lines.
+Only send the `request` member. Set its model name. Use the same
+Metal library for the two builds and a new private recording directory
+for each server in an [exclusive window](../AGENTS.md).
+
+- Use `--no-autotune --no-reuse --capacity 4096 --chunk 512 --keep-warm 0
+  --temperature 0 --record "$ABSOLUTE_PRIVATE_DIR"`, BF16 KV and the
+  default decoder per checkpoint. Each request disables thinking and
+  limits output to 16 IDs. The calls and their replies are fixtures.
+  No tool runs during the trial.
+- Send each request to `/v1/messages/count_tokens` then `/v1/messages`.
+  Check predicted input length, zero reuse, prompt hash, finish reason,
+  reply and complete output IDs. Stream a repeat of `single:1:failed`
+  at the end. Run once in file order and once in reverse, switching
+  the order of the two builds. Start the first Qwen3 pair on the
+  original build and the first Qwen4 pair on the change.
+- Score exact text after stripping outer whitespace. For a single
+  lookup, check the value on success and the requested fallback on
+  failure. Compare an omitted flag with false and a literal marker
+  with true. For two calls, score the successful value. Switch
+  which call failed without changing either value. The last two
+  examples return the results in reverse order. The controls already
+  say the lookup failed. Count each distinct case once, regardless
+  of how many times the same prompt ran.
+
+In the case CSV, `base_ids` and `change_ids` are the first 16 hex digits
+of SHA-256 over the array of output IDs as compact JSON. The prompt
+hash comes from the recording. In the runs CSV, `unchanged_ms` sums
+the 28 requests that should render identically per launch (omitted,
+false, manual marker and plain error text). Wall and CPU include
+server startup, token counts and shutdown. The two-call CSV includes
+both answers per pair and build, with outer whitespace stripped.
+
 ## Comparing routed Q4 products
 
 The [routed expert trial](experiments.md#unpacking-routed-q4-weights)
