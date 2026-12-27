@@ -334,6 +334,33 @@ def indexed_choices():
     tied = choice(2**53 + 1, float(2**53))
     tied["oneOf"][0]["properties"]["k"]["enum"].append(2**53)
     cases.append((tied, [], 'refused: "oneOf" choices 0 and 1 '))
+    # Two fields identify a choice. Even two parses per tag would lose
+    # choice 2048, and neither field by itself can prove exclusivity.
+    grid = [{"properties": {"group": {"const": i // 64}, "k": {"const": i % 64},
+                             "note": {"type": "string"}},
+             "required": ["group", "k"], "additionalProperties": False} for i in range(4160)]
+    texts = ['{"group":%d,"k":%d}' % divmod(i, 64) for i in range(len(grid))]
+    cases.append(({"oneOf": grid}, texts + [
+        '{\n "group": 64, "k": 63,"note":"end" }', '{"group":64,"k":64}', '{"group":65,"k":0}',
+        '{"group":64,"k":63,"note":7}', '{"k":63,"group":64}', '{"group":  64,"k":63}'],
+        "1" * len(texts) + "100000"))
+    # A list of spellings may branch at several digits. Both the enclosing
+    # object and its tag can be references, with annotation and a continuation.
+    objects = [{"properties": {"k": {"$ref": f"#/$defs/t/{i}"}, "ok": {"type": "boolean"}},
+                "required": ["k", "ok"], "title": str(i)} for i in range(2100)]
+    values = [{"enum": [i, i + 5000, i + 10000]} for i in range(len(objects))]
+    cases.append(({"$defs": {"o": objects, "t": values},
+                   "oneOf": [{"$ref": f"#/$defs/o/{i}"} for i in range(len(objects))]},
+                  ['{"k":0,"ok":true}', '{"k":7099,"ok":false}', '{"k":12099,"ok":true}',
+                   '{"k":2100,"ok":true}', '{"k":12099}', '{"k":2099,"ok":0}'], "111000"))
+    # Transitive enum overlap keeps rows together. Even where several
+    # pairs conflict, the same first conflict must be reported.
+    bridge = [tag([100, 101]), tag([103]), tag([102, 103, 101]), tag([100, 102])]
+    cases.append(({"oneOf": simple + bridge}, [], 'refused: "oneOf" choices 20 and 22 '))
+    cases.append(({"oneOf": grid[:-1] + [grid[65]]}, [], 'refused: "oneOf" choices 65 and 4159 '))
+    # Combining branches may not bypass schema validation or whitespace.
+    cases.append(({"anyOf": grid[:256] + [{"type": "string", "not": {}}]},
+                  [], 'refused: "not" is not supported (at #/anyOf/256)'))
     lines = "".join(json.dumps([schema, texts]) + "\n" for schema, texts, _ in cases)
     result = subprocess.run([sys.argv[1], "accept"], input=lines, capture_output=True, text=True, check=True)
     errors = []

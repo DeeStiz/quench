@@ -134,6 +134,7 @@ static uint64_t bytes_key(const char *s, size_t n) {
   return h;
 }
 
+// Equal JSON Schema values always have the same key. Ties need an exact check.
 static uint64_t value_key(const json_t *v, int depth) {
   if (json_is_number(v)) {
     double d = json_number_value(v);
@@ -158,8 +159,6 @@ static uint64_t value_key(const json_t *v, int depth) {
   return h;
 }
 
-uint64_t qjs_value_key(const json_t *v) { return value_key(v, 0); }
-
 static int by_value(const void *a, const void *b) {
   const ranked *x = a, *y = b;
   return (x->key > y->key) - (x->key < y->key);
@@ -176,7 +175,7 @@ static const ranked *sorted(qjs_builder *b, const json_t *values, size_t n) {
     return NULL;
   for (size_t i = 0; i < n; ++i) {
     const json_t *v = json_array_get(values, i);
-    p->sorted[i] = (ranked){v, qjs_value_key(v)};
+    p->sorted[i] = (ranked){v, value_key(v, 0)};
   }
   qsort(p->sorted, n, sizeof *p->sorted, by_value);
   return p->sorted;
@@ -211,4 +210,103 @@ int qjs_disjoint(qjs_builder *b, const json_t *x, const json_t *y) {
         return 0;
   }
   return 1;
+}
+
+int qjs_names_it(const json_t *list, const char *name) {
+  size_t i;
+  json_t *v;
+  json_array_foreach((json_t *)list, i, v)
+    if (json_is_string(v) && !strcmp(json_string_value(v), name))
+      return (int)i + 1;
+  return 0;
+}
+
+typedef struct {
+  uint64_t key;
+  uint32_t group, row;
+} tag;
+
+static int by_tag(const void *a, const void *b) {
+  const tag *x = a, *y = b;
+  if (x->group != y->group)
+    return x->group < y->group ? -1 : 1;
+  return (x->key > y->key) - (x->key < y->key);
+}
+
+static uint32_t group_root(qjs_group *rows, uint32_t i) {
+  while (rows[i].first != i) {
+    rows[i].first = rows[rows[i].first].first;
+    i = rows[i].first;
+  }
+  return i;
+}
+
+// Refine each group independently. Two objects that can both match must
+// share a value of every common required tag. Keep even hash collisions
+// and transitive ties together for the exact check. An enum contributes
+// one entry per value, never a Cartesian product of several properties.
+static int refine(qjs_builder *b, qjs_group *rows, uint32_t n, const char *name) {
+  tag *tags = NULL;
+  size_t count = 0, cap = 0;
+  int done = 0;
+  for (uint32_t i = 0; i < n; ++i) {
+    const json_t *x = rows[i].schema;
+    const json_t *p = qjs_follow_refs(b, json_object_get(json_object_get(x, "properties"), name));
+    if (!p || !qjs_names_it(json_object_get(x, "required"), name))
+      goto out;
+    const json_t *v = json_object_get(p, "const"), *values = json_object_get(p, "enum");
+    size_t k = v ? 1 : json_array_size(values);
+    if (!k || k > QG_MAX_PLACES - count)
+      goto out;
+    if (count + k > cap) {
+      if (!cap)
+        cap = n;
+      while (cap < count + k)
+        cap *= 2;
+      tag *more = realloc(tags, cap * sizeof *more);
+      if (!more)
+        goto out;
+      tags = more;
+    }
+    for (size_t j = 0; j < k; ++j) {
+      uint64_t key = value_key(v ? v : json_array_get(values, j), 0);
+      tags[count++] = (tag){key, rows[i].first, i};
+    }
+  }
+  qsort(tags, count, sizeof *tags, by_tag);
+  for (uint32_t i = 0; i < n; ++i)
+    rows[i].first = i;
+  done = 1;
+  for (size_t j = 1; j < count; ++j) {
+    if (by_tag(tags + j - 1, tags + j))
+      continue;
+    uint32_t a = group_root(rows, tags[j - 1].row), c = group_root(rows, tags[j].row);
+    if (a != c) {
+      rows[a > c ? a : c].first = a < c ? a : c;
+      done = 0;
+    }
+  }
+  for (uint32_t i = 0; i < n; ++i)
+    rows[i].first = group_root(rows, i);
+out:
+  free(tags);
+  return done;
+}
+
+void qjs_group_objects(qjs_builder *b, qjs_group *rows, uint32_t n) {
+  json_t *props = json_object_get(rows[0].schema, "properties");
+  int tried = 0; // bound the number of sorts even for very wide schemas
+  for (void *it = json_object_iter(props); it; it = json_object_iter_next(props, it))
+    if (++tried > 8 || refine(b, rows, n, json_object_iter_key(it)))
+      break;
+  // Visit earlier candidates in the same order as the pairwise check.
+  for (uint32_t i = 0; i < n; ++i)
+    rows[i].next = n;
+  for (uint32_t i = n; i--;) {
+    uint32_t first = rows[i].first;
+    if (first != i) {
+      rows[i].next = rows[first].next;
+      rows[first].next = i;
+    }
+  }
 }

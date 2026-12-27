@@ -57,6 +57,9 @@ typedef struct {
   uint32_t next;
 } qg_word;
 uint32_t qg_words(qg_grammar *g, qg_word *words, size_t count); // sorts words
+// For a chain of qg_or(tail call, rest), share literal prefixes and calls
+// to the whitespace rule at qg_finish if there is room.
+void qg_share_prefixes(qg_grammar *g, uint32_t choice, uint32_t space);
 
 // Checks the program, fixes its first rule and removes choices that could never
 // be completed. Returns 0, or -1 with a reason: out of memory, too large, a

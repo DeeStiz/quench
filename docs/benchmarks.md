@@ -388,6 +388,35 @@ uses the same twelve widths in isolation. `other_ms` covers one
 repetitive and three longer inputs. `controls_ms` covers 512, 520, 576
 and 945 IDs.
 
+## Checking tagged replies
+
+Compare `37aeef063173` with the [shared prefix change](experiments.md#large-tagged-choices).
+For the CPU comparison add `--composite` to both invocations in
+[timing schema compilation](#timing-schema-compilation). Require 80 rows.
+The grid has 32 columns, the three tags are decimal digits, and lists
+have two allowed values per field. The last tie duplicates the
+penultimate choice. Check the exact rejection as well as valid replies.
+Keep timing separate from cases where the two builds accept different
+answers.
+
+For model answers run `python3.15 tools/structured_cases.py`. Use the
+[failed tool protocol](#checking-failed-tools), switching to the 64
+emitted requests and streaming an extra `wide:1:first` at the end.
+The generator sets the output limit per case to 16, 24 or 48 IDs.
+Use the tool fixtures as given. Score `text` after stripping outer
+whitespace, and other cases by the decoded JSON value. Count a
+truncation or an unexpected tool call as a miss. Reverse request and
+build order in the second pair. Check all output IDs on unchanged
+cases, including the first four numbers of the 3,000-tag trial. The
+last four numbers were unreachable before the fix.
+
+The separate service check used the Qwen4 35B oQ4 server at the
+original revision with DFlash2 r12, BF16 KV, a 131,072-ID cap and
+prefix reuse on. Skip `tag`. Pair each request as given with the
+same request plus `"tool_choice":{"type":"none"}`. Start with
+`none` on the first request, then alternate. Check counts including
+cached inputs. Keep these results separate from the fresh runs.
+
 ## Checking failed tools
 
 Compare `680a4709d8bf` with the [failed tool change](experiments.md#failed-tool-results)
