@@ -2,6 +2,94 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Gemma 4 on twelve fixed continuations
+
+**Keep the decode kernels as they are, including the [raw-text
+exception](#december-22-2026-gemma-4-decode-kernels).** On December 27
+we checked the 4-bit 12B Unified file on 12 further texts. Six are
+documentation, six are code. The [test](benchmarks.md#gemma-4-on-source-and-documentation)
+feeds the real continuation, so a choice at one step cannot change
+the question at the next. It measures two things.
+
+- How close is the whole distribution to a CPU FP32 pass of the same
+  quantized checkpoint? A smaller mean KL is closer. A clear loss
+  means the top two FP32 scores differed by more than 0.5 and only
+  the row kernels of the two paths being compared got the winner.
+- How much probability did the real next ID get? A smaller mean
+  negative log probability (NLL) is better. A correct first choice
+  counts in the last column regardless of its probability.
+
+[756 decode positions](../benchmarks/gemma4-continuations-2026-12-27.csv),
+63 per text, with 12 prefill positions reported separately in the file.
+
+| Arithmetic | Mean KL | KL above 0.03 | FP32 winner | Clear losses | NLL | Real next ID |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| FP32 | 0 | 0 | 756 | 0 | 5.2110 | 308 |
+| Row kernels | 0.07838 | 138 | 701 | 0 | 5.1594 | 310 |
+| Decode kernels | 0.06593 | 130 | 709 | 4 | 5.1690 | 311 |
+| Round the post-norm, sum and product separately | 0.06629 | 132 | 708 | 4 | 5.1654 | 312 |
+| Keep the residual in FP32 during decode | 0.06006 | 118 | 712 | 1 | 5.1607 | 310 |
+| Also during prefill | 0.03431 | 101 | 718 | 5 | 5.1979 | 307 |
+
+[Work on where to round a residual](https://arxiv.org/abs/2610.32951)
+suggested the last three trials. Each kept BF16 projection inputs
+and KV. The last trial changed the prompt too. It was closer to FP32
+on nine texts but gave the real continuation less probability on
+nine. The shipping decode kernels beat the rows on KL on ten texts
+and lost on NLL on nine. A few positions can move the mean a long
+way. These short passages cannot rank the kernels on instruction
+following or factual accuracy.
+
+**Replays.** The original 508 chat positions gave the same mean KL
+to FP32 (0.00078), 502 winners and no clear losses. All three raw
+KL figures between kernels reproduced. For the 27 and 600 ID cases
+the shipping kernels still lost a clear choice each. For 3,000
+IDs they met the FP32 limits. The trial with FP32 residuals on both
+paths passed those per-case FP32 limits when scored on the original
+continuations. It changed prefill and still missed the separate
+row comparison. On the documents at `00eb49c5`, the unmodified
+`gemma4-decode-accuracy` script failed after 27 and 3,000 IDs, passed
+after 600 and matched both copied replies.
+
+**A separate speed trial.** One dispatch replaced the post-norm,
+residual addition and next norm, retaining every BF16 rounding.
+We left the last feed-forward addition to the original head path.
+All 385,875,968 scores from the 19 cases and the IDs of six free replies
+of 64 tokens each matched the original. The current raw test also
+printed identical results on the original and trial builds. All 2,017 kernel checks passed. We
+retested the three arithmetic trials on their original binary after
+correcting a fixture that reused FP64 reference sums as FP32 inputs.
+All 206 comparisons passed.
+
+Of [eight alternating pairs](../benchmarks/gemma4-joins-2026-12-27.csv)
+after warmup, six stayed at nominal temperature. They used
+`qwen35_cli`, capacity 4,096, chunks of 1,024, no reuse or drafts.
+Summed time to first ID improved in all six pairs for the seven
+1–173 ID requests, by a median 1.51%. For the six 512–2,137 ID
+requests it improved in two pairs and took a median 0.05% longer.
+Across all 13 requests the paired median change was −0.04%, and
+process wall time, including setup and a forced 63-ID continuation,
+changed by −0.01%. Process CPU time changed by −0.46%. Peak RSS
+was 5,294 vs 5,293 MiB, scratch 155 MiB on both. Pressure was
+normal and no pages swapped out. We dropped the extra kernel.
+
+**Keep the [CPU reader](../tests/affine_oracle.py).** It selects
+rows of a mapped tensor before copying or expanding them. Reading
+all 10,956 prompt embeddings, the full tied head in 16 slices of
+16,384 rows, the final norm and five gate rows (2, 2, 1, 0, 88) took
+1.502 then 1.259 s. CPU time fell from 1.502 to 1.259 s and peak RSS
+from 1,765 to 1,146 MiB. This timer covers the reads and MLX
+evaluation, excluding hashing and startup.
+
+For a [complete FP32 pass](../benchmarks/gemma4-oracle-2026-12-27.csv)
+on the first passage with 51 prompt IDs and 63 subsequent inputs,
+the medians were 19.39 then 19.07 s inside `truth`, CPU 21.62 then
+21.21 s, peak RSS 8,908 then 8,342 MiB. The 64 score vectors and
+all retained IDs were byte identical. Both tests used a 256 MiB MLX
+cache limit, two Accelerate threads and four alternating pairs of
+fresh processes after warmup. All stayed nominal without swap-outs.
+These are timings for a test tool. The inference engine is unchanged.
+
 ## Ordering the target distribution
 
 **Keep the grouped fallback.** On Qwen4 and Inkling-2, a top-64

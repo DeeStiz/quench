@@ -752,6 +752,63 @@ The default workloads use native chat rendering for code, arithmetic and repeate
 
 Run `make engine-abi-test` to verify the profiling bindings. For Qwen4 diagnostics, `tools/profile_prefill.py MODEL IDS --count 65536 --trace --kv-cache nvfp4 --dflash DIR` writes tab-separated `prefill` records to stderr for every chunk. Each interval is attributed to its first kernel. Profiling changes scheduling and disables PLE overlap. Measure normal client latency separately.
 
+### Gemma 4 on source and documentation
+
+[The December 27 study](experiments.md#gemma-4-on-twelve-fixed-continuations)
+uses the 4-bit 12B Unified file. Pin both the model and the repository
+revision. The run used MLX 0.32.5, mlx-lm at `0d4d3d04f8ab7ce4a51e7209e8615755a48ba94d`, NumPy 2.5.5
+and tokenizers 0.23.3. SHA-256 prefixes were `0d58feed0c98a69c`
+and `5b00a1bcb596ce6e` for the two safetensors shards,
+`fbc1c1cb48ed86ec` for the config and `cc8d3a0ce36466cc` for the
+tokenizer. Use a new scratch directory
+on each run. None of the score files belong in Git.
+
+```sh
+python3.15 tests/affine_reader_test.py
+make build/qwen35_cli build/stages.metallib
+REV=00eb49c5707ebb017c4c50a5f1a1465fbcb4dd4b
+D=build/gemma-continuations
+mkdir "$D"
+python3.15 tests/gemma4_continuations.py corpus "$MODEL" "$REV" "$D/inputs.npz"
+VECLIB_MAXIMUM_THREADS=2 STEPS=64 python3.15 tests/affine_oracle.py truth \
+  "$MODEL" "$D/inputs.npz" "$D/truth.npz"
+```
+
+Drain requests and pause consumers for this [GPU step](../AGENTS.md#quench-working-guide).
+
+```sh
+quench-build gpu --consumers-paused -- env STEPS=64 python3.15 tests/affine_oracle.py decode \
+  "$MODEL" "$D/inputs.npz" build "$D/scores.npz"
+```
+
+Back on the CPU, run the comparison.
+
+```sh
+python3.15 tests/gemma4_continuations.py judge \
+  "$D/inputs.npz" "$D/scores.npz" "$D/truth.npz"
+```
+
+The [corpus](../tests/gemma4_continuations.py) starts each file at its first byte. For each of six prefix
+lengths (51, 173, 541, 1,025, 1,551 and 2,137 IDs, including BOS),
+one document and one source file supply 64 further IDs. The SHA-256
+of the 12 complete sequences concatenated as little-endian 32-bit
+IDs was `ebd3b372300045088f4cfbf8d91d118a70964985c84b88b9a169400934ab72f3`.
+Both kernels score the same next ID at each position with the true
+preceding IDs, capacity 8,192, chunk 2,048, BF16 KV and no drafts.
+The first score per file is from prefill and must match exactly.
+The other 756 scores count equally. The judge prints the negative
+log probability (NLL) of the actual ID in nats and the number of
+correct top guesses alongside the distance from the CPU FP32 pass.
+
+The raw cases of December 22 used different continuations, generated
+by the row kernels. To reproduce them, read the inputs of
+[the original test](../tests/qwen35_decode_accuracy.py) at
+`58252664d35a58d4b6161aa180e995c386ab7cec`, including the versions
+of `docs/*.md` at that commit. Use the same revision for the chat
+prompts in [the MLX driver](../tests/muse_glimmer_oracle.py). The
+four lengths were 25, 28, 1,462 and 4,058. Keep the current raw
+test separate. Its input changes when those documents change.
+
 ## Existing oMLX measurements
 
 The historical December 6, 2026 matched comparison below used an 18-core CPU, 40-core GPU M5 Max MacBook Pro, macOS 27.2.1, and a local oMLX build at `b7a08502be611891f2bfc18639f2b796825fcbb3`. The figures are medians for the Python 3.15.2 JIT-off arm, with two runs. The model was loaded, MTP and SSD embedding offload were enabled, prefill used 16-bit activations, packed KV was disabled, and the server had one request slot and a 28 GiB memory guard. “Cold” here means a prefix-cache miss with the model already resident. Model loading is a separate measurement.

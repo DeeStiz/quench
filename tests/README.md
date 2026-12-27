@@ -42,6 +42,7 @@ Each needs the GPU and a checkpoint, and says at its top how to run it.
 - **Growing conversation memory.** `growing_kv_gpu.py` compares fixed and growing allocations. Use `--nemo` for [NemoChonk](../docs/nemochonk.md#memory) with a short request between saving and restoring a long turn.
 - **NemoChonk Nano GGUF.** `nemochonk_gguf_stream_test.py` compares plain generation, MTP depths 1–3, [SSD expert reads and pause recovery](../docs/nemochonk.md#gguf-companions) with identical prompt splits.
 - **Copied drafts, state and long prompts, any family:** `copy_drafts_test.py`, `bulk_copy_test.py`, `prefill_cancel_test.py`, `long_context_test.py`, `file_cache_gpu_test.py`, `constraint_gpu.py` (replies held to a rule)
+- [Gemma 4 continuations](../docs/benchmarks.md#gemma-4-on-source-and-documentation) use `gemma4_continuations.py` to fix the inputs and score the next IDs. `affine_reader_test.py` checks how the CPU reference reads packed weights without a checkpoint.
 - **Other families:** `decoder_state_test.py`, `gemma4_test.py`, `inkling2_park_test.py`, `nemochonk_engine_test.py`, `nemochonk_long_test.py`, `nemotron_h_stream_test.py`
 - **Nemotron-H against mlx-lm:** `nemotron_h_parity.py` (greedy IDs), `nemotron_h_teacher.py` (fixed IDs against stored logits), `nemotron_h_long_reference.py` (long prompts and their time)
 - **Finding the layer where Qwen4 and oMLX part:** `teacher_forced.py` feeds each layer oMLX's previous output, and `sampled_boundaries.py` keeps only some rows of the traces
