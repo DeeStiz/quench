@@ -322,6 +322,27 @@ setup time. Report `copy` separately. The CSV's `first_diff` and
 control. A blank means no difference or an inapplicable comparison.
 Hashes use SHA-256 of Python's default `json.dumps` of each ID list.
 
+## Timing schema compilation
+
+Build `make build/json_grammar_test` at both revisions on the same Mac.
+Keep separate copies as `$BEFORE` and `$AFTER`. Run the
+[driver](../tools/schema_bench.py) from the candidate checkout.
+
+```sh
+python3.15 tools/schema_bench.py "$BEFORE" "$AFTER" --dry-run
+```
+
+Repeat without `--dry-run` inside the [exclusive benchmark window](../AGENTS.md)
+and save the driver's standard output as CSV. Each arm gets one untimed
+smoke test. Four pairs per case alternate process order. Require all 88
+rows, matching input and output hashes, and paired nominal thermal state,
+normal pressure and no swap-outs. Compare medians for wall and CPU time
+separately. Use the maximum of the child peak resident sizes (bytes on macOS).
+The timed child reads a prebuilt `[schema, texts]` line, compiles the schema
+and tests the texts. The small control repeats its line 500 times per child.
+`numbers` interleaves the integers 0 through n² − 1 by residue modulo n in
+n required tag enums. `overlap` repeats one value in the last two choices.
+
 ## Reading the trial data
 
 Start with [reproduction and exclusions](archive/engine-audit.md#reproducing-the-service-trials). The file dates mark the series. Use the recorded build, prompt and timing boundary to identify a comparison. Keep excluded attempts for correctness and exclude the whole affected pair or round from speed comparisons.

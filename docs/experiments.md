@@ -2,6 +2,51 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Compiling large JSON Schemas
+
+The server checks schemas before queueing generation. On December 27, 2026
+we repeated the [large input cases](#december-23-2026-damaged-input-for-the-parsers)
+with the [acceptance driver](benchmarks.md#timing-schema-compilation).
+These are end-to-end CPU test process times. They include launch, JSON
+reading and writing, compilation, grammar finalization and the acceptance
+checks. They measure neither HTTP latency nor model throughput.
+
+| Input | Median wall ms before → after | Median child CPU ms before → after | Max RSS MiB before → after |
+| --- | ---: | ---: | ---: |
+| 500 small two-way requests | 11.51 → 11.29 | 10.12 → 9.80 | 4.33 → 4.22 |
+| 80,000 empty `anyOf` branches | 745.89 → 41.19 | 742.80 → 39.01 | 56.44 → 57.42 |
+| 900 distinct tags | 111.39 → 7.70 | 109.57 → 6.11 | 7.69 → 7.59 |
+| 120 × 120 strings | 465.57 → 10.08 | 463.15 → 8.31 | 8.16 → 8.05 |
+| 98 × 98 nested objects | 783.78 → 14.65 | 781.04 → 12.97 | 14.19 → 14.19 |
+| 200 × 200 numbers, last pair overlaps | 2,999.91 → 22.36 | 2,995.43 → 20.55 | 8.30 → 9.39 |
+| 300 × 300 interleaved integers | 15,230.68 → 42.87 | 15,215.43 → 40.42 | 25.02 → 25.03 |
+
+All [44 pairs](../benchmarks/schema-2026-12-27.csv) on the 48 GiB M5 Max
+(macOS 27.3) matched byte for byte, including the refusal naming the
+overlapping choices. Thermal readings were nominal, pressure normal and
+swap-outs zero. The baseline was `eea659b`. The largest `oneOf` took
+15.15–15.33 seconds before and 42.40–43.33 ms after. Four pairs give
+little evidence for a change on small requests.
+
+**Kept.** Index each rule by its schema, plain argument reader and
+outermost flag, reserving it before following references. When all
+choices start with the same required tag, distinct keys for every fixed
+value prove disjointness in one sort. Otherwise compare pairs as before,
+intersecting sorted copies of large enums. Keys group equal numbers and
+ignore object member order. Ties still use exact JSON Schema equality.
+Ordering nested values by container size alone was slow on equal-sized
+objects. Multiple distinguishing properties, repeated keys and deep
+values can still require many pairwise checks.
+
+**Separate correctness check.** Optional whitespace used to leave three
+waiting parses in addition to the next character. With 1,200 object
+tags, the 4,096-parse cap cut off choices 1,024 through 1,199.
+A single byte switch for space, LF and CRLF keeps those tags reachable
+without raising the cap. The focused regression checks both valid and
+invalid whitespace. Wider grammars can still hit the cap. Another
+2,600 generated schemas below the cap produced identical acceptances
+and refusals on the old and new binaries.
+
 ## Five Qwen4 DFlash2 checkpoints
 
 Keep r12. In [88 fresh launches](../benchmarks/qwen4-drafts-2026-12-27.csv)
@@ -3913,7 +3958,7 @@ The whole test, with these and 5,800 other checks, now takes 0.6 s.
 
 A repeat now stops once a copy of its body adds nothing. Two totals limit the rest: 8 steps for each of the 1,048,576 places a grammar may have, and 16 Mi characters of `$ref` when a string is told apart from other types.
 
-**Not fixed.** Time still grows with the square of a schema's size. One `anyOf` with 20,000, 40,000 and 80,000 empty schemas took 0.06, 0.21 and 0.79 s. A `oneOf` of 100, 200 and 300 objects, each with as many `enum` values, took 0.21, 3.2 and 16 s.
+**Follow-up.** Before [indexing the compiler](#compiling-large-json-schemas), time grew with the square of the input size on these cases. One `anyOf` with 20,000, 40,000 and 80,000 empty schemas took 0.06, 0.21 and 0.79 s. A `oneOf` of 100, 200 and 300 objects, each with as many `enum` values, took 0.21, 3.2 and 16 s.
 
 ## December 23, 2026: shared projection and cache experiments
 

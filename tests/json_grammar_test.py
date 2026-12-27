@@ -286,6 +286,63 @@ def formats():
     return failures
 
 
+def indexed_choices():
+    """The accelerated rule and enum lookups must preserve the schema language."""
+    def tag(values):
+        return {"type": "object", "properties": {"k": {"enum": values}}, "required": ["k"]}
+
+    def choice(a, b):
+        return {"oneOf": [tag(list(range(0, 60, 2)) + [a]), tag(list(range(1, 60, 2)) + [b])]}
+
+    # Force several table growths before looking up the same recursive rule.
+    node = {"type": "array", "items": {"$ref": "#/$defs/node"}, "maxItems": 2}
+    ref = {"$ref": "#/$defs/node"}
+    cases = [
+        ({"$defs": {"node": node}, "anyOf": [ref] + [{"const": i} for i in range(210)] + [ref]},
+         ["[[],[[]]]", "[1]", "140", "210"], "1010"),
+        ({"anyOf": [{} for _ in range(4096)]}, ["42", "true", "[]", "/"], "1110"),
+        ({"oneOf": [tag(list(range(i, 96 * 96, 96))) for i in range(96)]},
+         ['{"k":0}', '{"k":7001}', '{"k":9215}', '{"k":9216}', '{}'], "11100"),
+        (choice(2**53, 2**53 + 1), ['{"k":9007199254740992}', '{"k":9007199254740993}'], "11"),
+        (choice(["a", 1], ["a", 2]), ['{"k":["a",1]}', '{"k":["a",3]}'], "10"),
+        (choice("a", "aa"), ['{"k":"a"}', '{"k":"aa"}', '{"k":"b"}'], "110"),
+    ]
+    # Each choice waits for the same optional space after "{". Four
+    # open parses per tag used to drop every tag past the first 1,024.
+    tags = [dict(tag([i]), additionalProperties=False) for i in range(1200)]
+    cases.append(({"oneOf": tags},
+                  ['{"k":0}', '{"k":1023}', '{"k":1024}', '{"k":1199}', '{"k":1200}',
+                   '{ "k":1199}', '{\n  "k":1199}', '{\r\n\t"k":1199}', '{\r"k":1199}',
+                   '{\t"k":1199}', '{  "k":1199}'], "11110111000"))
+    simple = [{"properties": {"k": {"const": i}}, "required": ["k"]} for i in range(20)]
+    for last in (tag([14.0]), simple[14]):
+        cases.append(({"oneOf": simple + [last]}, [], 'refused: "oneOf" choices 14 and 20 '))
+    optional = {"properties": {"k": {"const": 21}}}
+    cases.append(({"oneOf": simple + [optional]}, [], 'refused: "oneOf" choices 0 and 20 '))
+    # Duplicate enum values within one choice need not overlap another.
+    cases.append(({"oneOf": simple + [tag([23, 23.0, 24])]}, ['{"k":23}', '{"k":24}'], "11"))
+    # A repeated key need not mean an overlap (rounding and alternative tags).
+    cases.append(({"oneOf": simple + [tag([2**53]), tag([2**53 + 1])]},
+                  ['{"k":9007199254740993}'], "1"))
+    two = [dict(properties=dict(k=dict(const=20), other=dict(const=name)), required=["k", "other"])
+           for name in ["left", "right"]]
+    cases.append(({"oneOf": simple + two}, ['{"k":20,"other":"left"}', '{"k":20}'], "10"))
+    for x, y in [(100, 100.0), (0, -0.0), (2**53, float(2**53)), ("same", "same"),
+                 ({"a": 1, "b": [2]}, {"b": [2.0], "a": 1.0}), ([1, "x"], [1.0, "x"])]:
+        cases.append((choice(x, y), [], 'refused: "oneOf" choices 0 and 1 '))
+    # A tie with a different integer must not hide the actual overlap.
+    tied = choice(2**53 + 1, float(2**53))
+    tied["oneOf"][0]["properties"]["k"]["enum"].append(2**53)
+    cases.append((tied, [], 'refused: "oneOf" choices 0 and 1 '))
+    lines = "".join(json.dumps([schema, texts]) + "\n" for schema, texts, _ in cases)
+    result = subprocess.run([sys.argv[1], "accept"], input=lines, capture_output=True, text=True, check=True)
+    errors = []
+    for i, ((_, _, want), got) in enumerate(zip(cases, result.stdout.splitlines(), strict=True)):
+        if not (got.startswith(want) if want.startswith("refused:") else got == want):
+            errors.append(f"indexed schema {i}: expected {want!r}, got {got[:200]!r}")
+    return errors
+
+
 def no_repeats(pairs):
     names = [k for k, _ in pairs]
     if len(names) != len(set(names)):
@@ -321,7 +378,7 @@ def main():
             if not valid(schema, value, schema):
                 failures.append(f"not valid: {text!r} for {declared}")
     assert len(groups) == len(schemas) + 1, (len(groups), len(schemas))
-    failures += untidy(6000) + formats()
+    failures += untidy(6000) + formats() + indexed_choices()
     for line in failures[:20]:
         print("FAIL", line)
     print(f"json_grammar_test.py: {total} texts for {len(schemas)} schemas, {len(failures)} failures")

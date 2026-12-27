@@ -2,7 +2,7 @@
 # (src/grammar.c), JSON Schema to grammar rules (src/json_*.c), the reply
 # format of each chat family (src/chat_grammar.c), what a request asks for
 # (src/chat_form.c) and what holds a reply to it (src/chat_guard.c).
-JSON_GRAMMAR := $(addprefix $(OBJ)/src/,grammar.o json_grammar.o json_string.o json_number.o json_pattern.o)
+JSON_GRAMMAR := $(addprefix $(OBJ)/src/,grammar.o json_grammar.o json_index.o json_string.o json_number.o json_pattern.o)
 REPLY_GRAMMAR := $(OBJ)/src/chat_grammar.o $(JSON_GRAMMAR)
 REPLY_FORM := $(OBJ)/src/chat_form.o $(OBJ)/src/chat_guard.o $(REPLY_GRAMMAR)
 
