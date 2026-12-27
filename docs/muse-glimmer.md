@@ -92,7 +92,10 @@ reply can part from a plain run. Scores stayed close over
 and their error against FP32 is no larger than plain decoding's. A few
 test positions with the INT4 file still
 [differ far more](experiments.md#december-22-2026-wide-draft-blocks-for-glimmers-int4-file).
-Set `--dflash-max-rows 5` when a run must match plain decoding. The
+Set `--dflash-max-rows 5` when a run must match plain decoding.
+On M5 the native INT4 target reads each scale and offset once per
+[256 weights](experiments.md#full-quantization-groups-for-glimmer)
+when checking six or more rows on the matrix units. The
 [scheduler](muse-glimmer-performance.md#sixteen-row-verification)
 uses the estimated probability of reaching each row and the measured
 cost of wider batches. It shortens uncertain proposals, respects the
