@@ -45,6 +45,7 @@ typedef struct {
   uint8_t *tail;    // trailing <= 4 rows of index & positions for unpark_to
   uint16_t *logits; // the last row's, for sampling an exact repeat
   int has_logits;
+  int regular; // Whole prefix was prefilled on the engine's regular chunk grid.
   uint16_t hidden[Q4_STREAMS];
   uint64_t tick;
   int valid;
@@ -128,9 +129,14 @@ int q4_state_copy(qwen4_park_state *e, uint32_t bank, uint8_t *data, int save);
 void q4_take_into(qwen4_park_state *e, q4_snapshot *pool, uint32_t n,
                   const uint32_t *ids, uint32_t len, uint32_t bank,
                   uint32_t first, const uint16_t *hidden, uint8_t **rolling,
-                  int move);
-void q4_take_snapshot(qwen4_park_state *e, const uint32_t *ids, uint32_t len,
-                      uint32_t bank, uint32_t first, const uint16_t *hidden);
+                  int move, int regular);
+
+// An exact prompt can have a partial final chunk. Extending that partial
+// chunk changes the row grouping relative to an uninterrupted prefill.
+static inline int q4_schedule_matches(const q4_snapshot *s, uint32_t count,
+                                      uint32_t grid) {
+  return !grid || (s->regular && (s->len == count || s->len % grid == 0));
+}
 int q4_prefix_of(const uint32_t *a, uint32_t len, const uint32_t *ids,
                  uint32_t count);
 int q4_reusable_prompt(const q4_snapshot *s, const uint32_t *ids,

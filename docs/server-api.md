@@ -375,7 +375,24 @@ cold prefixes across reloads. This requires both disk options, early
 marks, reuse and host parking. It writes unencrypted prompt data. The
 default uses memory only.
 
-With `--early-prefix-mark`, Qwen4 can save a state on the first prefill of 4,097 through 8,191 tokens with reuse and parking enabled. The checkpoint is at the last complete chunk strictly before the end of the prompt. The engine skips this extra checkpoint on continuations, explicit splits or a detected fork. Regular checkpoints remain 8,192 tokens apart. This consumes a save point and can add cold prefill work. It only helps when a subsequent request shares the checkpoint prefix.
+For Qwen4, `--early-prefix-mark` requires reuse and host parking. Regular
+checkpoints are 8,192 tokens apart. A checkpoint takes a save slot and can
+add prefill work. It helps when a later request shares the saved prefix.
+
+For greedy DFlash2 with BF16 KV and in-memory parking, the engine saves
+the last full chunk before the prompt ends. When extending a conversation
+it resumes only from a prefix built with the same full chunks as a cold
+prefill. It can reread part of the previous prompt and the generated
+reply. This avoids changing the numerical result by splitting a chunk at
+a turn boundary. Exact prompt retries can still use a partial final chunk.
+This applies to regular chunks of at least 1,024 tokens dividing 8,192,
+without explicit splits, a smaller short-prompt chunk in use or a
+narrow-row threshold above the chunk size.
+
+In other configurations, including sampling, the extra checkpoint is on
+the first prefill of 4,097 through 8,191 tokens, at the last complete
+chunk strictly before the end. The engine skips it on continuations,
+explicit splits or a detected fork.
 
 For a fresh isolated Qwen4 server on port 18296 with 2,048-token chunks and the option enabled, run `python3.15 tests/early_mark_test.py MODEL_ID` in an exclusive GPU window. For the two-file repair, use `python3.15 tests/opencode_repair_test.py MODEL_ID REQUEST.json original` or `compact` with a trusted local OpenCode fixture. Only its system message and tool catalog are reused. The harness checks the sequence of calls, restricts generated edits to a macro and arithmetic, and runs a fixed Clang build and test instead of executing generated commands.
 

@@ -876,6 +876,16 @@ static int qwen4_stream(qd_adapter *a, const qd_engine_request *q,
   qd_decoder_vision(d, q->vision);
   const qd_engine_sampling *qs = q->sampling;
   int sampling = qs && qs->temperature > 0;
+  // Greedy DFlash requests with early checkpoints can replay the same
+  // chunk schedule as cold prefill. Live decode rows and arbitrary splits
+  // follow different reduction paths, even when their input IDs match.
+  uint32_t req_chunk = o->short_chunk && o->short_chunk < o->chunk && count <= 4096
+                           ? o->short_chunk : o->chunk;
+  uint32_t grid = e->dflash && !sampling && q->reuse && q->early_mark && o->park_count &&
+                          !pk->disk.store && !q->split_count && !o->kv_cache_q4 &&
+                          req_chunk == o->chunk && req_chunk >= Q4_FORK_MIN &&
+                          o->narrow_below <= req_chunk && Q4_MARK_EVERY % req_chunk == 0
+                      ? req_chunk : 0;
   // The deepest reusable state.
   uint32_t start = 0, source = QD_REUSE_NONE;
   q4_snapshot *from = NULL;
@@ -887,11 +897,13 @@ static int qwen4_stream(qd_adapter *a, const qd_engine_request *q,
 select:
   start = 0, source = QD_REUSE_NONE, from = NULL;
   if (q->reuse && e->used) {
-    if (pk->live_ok && pk->live_len < count && q4_prefix_of(pk->live, pk->live_len, ids, count))
+    if (!grid && pk->live_ok && pk->live_len < count &&
+        q4_prefix_of(pk->live, pk->live_len, ids, count))
       start = pk->live_len, source = QD_REUSE_LIVE;
     for (uint32_t i = 0; i < Q4_SNAPSHOTS; ++i) {
       q4_snapshot *s = &pk->snapshots[i];
-      if (!q4_reusable_prompt(s, ids, count, sampling || q->constraint))
+      if (!q4_schedule_matches(s, count, grid) ||
+          !q4_reusable_prompt(s, ids, count, sampling || q->constraint))
         continue;
       if (s->len == count) {
         from = s, start = count, source = QD_REUSE_EXACT;
@@ -903,7 +915,7 @@ select:
     if (source != QD_REUSE_EXACT)
       for (uint32_t i = 0; i < Q4_MARKS; ++i) {
         q4_snapshot *s = &pk->marks[i];
-        if (s->len > start && q4_mark_in(s, ids, count))
+        if (s->len > start && q4_schedule_matches(s, count, grid) && q4_mark_in(s, ids, count))
           from = s, start = s->len, source = QD_REUSE_SNAPSHOT;
       }
     if (source == QD_REUSE_LIVE)
@@ -917,18 +929,21 @@ select:
       if (!p->valid)
         continue;
       if (start < count && p->prompt.valid && p->prompt.len == count &&
+          q4_schedule_matches(&p->prompt, count, grid) &&
           q4_prefix_of(p->ids, count, ids, count)) {
         best = p;
         best_len = count;
         break;
       }
-      if (p->len < count && p->len > best_len && q4_prefix_of(p->ids, p->len, ids, count)) {
+      if (!grid && p->len < count && p->len > best_len &&
+          q4_prefix_of(p->ids, p->len, ids, count)) {
         best = p, best_len = p->len;
         continue;
       }
       for (uint32_t j = 0; j < Q4_MARKS; ++j) {
         const q4_snapshot *m = &p->marks[j];
         if (m->valid && m->len < count && m->len > best_len &&
+            q4_schedule_matches(m, count, grid) &&
             q4_prefix_of(p->ids, m->len, ids, count))
           best = p, best_len = m->len;
       }
@@ -987,8 +1002,6 @@ select:
   pk->live_ok = 0;
   if (qd_kv_trim(&e->kv, count, q4_park_needs(pk)))
     return fail(e->error, sizeof e->error, "cannot release conversation memory");
-  uint32_t req_chunk = o->short_chunk && o->short_chunk < o->chunk && count <= 4096
-                           ? o->short_chunk : o->chunk;
   uint32_t disk_mark = 0;
   int use_disk = 0;
   if (source == QD_REUSE_NONE && q->reuse && !q->vision && q->early_mark &&
@@ -1063,16 +1076,19 @@ select:
     memcpy(hidden, from->hidden, sizeof hidden);
     qd_decoder_carry(d, NULL);
   } else {
-    uint32_t chunk = o->short_chunk && o->short_chunk < o->chunk && count <= 4096
-                         ? o->short_chunk : o->chunk;
+    uint32_t chunk = req_chunk;
     int marking = q->reuse && o->park_count;
-    uint32_t fork = marking && shared >= start + Q4_FORK_MIN && shared < count &&
+    uint32_t fork = marking && !grid && shared >= start + Q4_FORK_MIN && shared < count &&
                             shared % Q4_MARK_EVERY
                         ? shared
                         : 0;
     uint32_t early = marking && q->early_mark && !start && !fork && !q->split_count &&
                              count < Q4_MARK_EVERY && count > 4096 && chunk
                          ? ((count - 1) / chunk) * chunk : 0;
+    // Keep the last full chunk for the next turn, even past the first
+    // regular mark. No fork split inside a chunk on this path.
+    if (grid)
+      early = ((count - 1) / grid) * grid;
     r->fork = fork;
     uint32_t total = 0, position, bank, older, last;
     q4_progress progress = {q, 0, 0};
@@ -1115,7 +1131,7 @@ select:
       total += n;
       qd_decoder_state(d, &position, &bank, &older, &last);
       if (stop < count) {
-        q4_take_into(pk, pk->marks, Q4_MARKS, ids, stop, bank, 0, hidden, NULL, 0);
+        q4_take_into(pk, pk->marks, Q4_MARKS, ids, stop, bank, 0, hidden, NULL, 0, grid != 0);
         qd_decoder_carry(d, hidden);
         cancelled = q->prefill_progress && q->prefill_progress(q->context, stop, count);
         // A fork can change chunk boundaries. Do not mix such a prefix
@@ -1150,7 +1166,8 @@ select:
     }
     const uint16_t *logits = qd_decoder_prefill_logits(d);
     if (q->reuse) {
-      q4_take_snapshot(pk, ids, count, bank, first, hidden);
+      q4_take_into(pk, pk->snapshots, Q4_SNAPSHOTS, ids, count, bank, first, hidden,
+                   NULL, 0, grid != 0);
       for (uint32_t i = 0; i < Q4_SNAPSHOTS && logits; ++i) {
         q4_snapshot *s = &pk->snapshots[i];
         if (s->valid && s->len == count && q4_prefix_of(s->ids, count, ids, count) &&

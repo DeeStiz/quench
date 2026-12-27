@@ -1500,6 +1500,10 @@ kernel void hc_window_up8_mix_fast(
     total[r] = ((((((xv0[r].x + xv0[r].y) + xv0[r].z) + xv0[r].w) +
                   xv1[r].x) + xv1[r].y) + xv1[r].z) + xv1[r].w;
   }
+  // Each SIMD sum is broadcast. For 3/4 rows, collect one result per
+  // lane so all the sigmoid gates and norm loads can run together.
+  constexpr bool parallel = R == 3 || R == 4;
+  float picked = 0;
   threadgroup float terms[C][R][4];
   for (uint c = 0; c < C; ++c) {
     uint col = col0 + c;
@@ -1520,19 +1524,27 @@ kernel void hc_window_up8_mix_fast(
       dot = fma(xv1[r].z, w6, dot);
       dot = fma(xv1[r].w, w7, dot);
       float combined = simd_sum(fma(s, dot, b * total[r]));
-      if (!lane) {
+      if (parallel) {
+        if (lane == r * C + c) picked = combined;
+      } else if (!lane) {
         float gate = 1.f / (1.f + fast::exp(-combined));
         terms[c][r][stream] = gate * float(normed[r * 8192 + j]);
       }
     }
   }
+  if (parallel && lane < R * C) {
+    uint r = lane / C, c = lane % C;
+    float gate = 1.f / (1.f + fast::exp(-picked));
+    terms[c][r][stream] = gate * float(normed[r * 8192 + stream * 2048 + col0 + c]);
+  }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (!sg && !lane) {
-    for (uint c = 0; c < C; ++c)
-      for (uint r = 0; r < R; ++r)
-        out[r * 2048 + col0 + c] =
-            B(((terms[c][r][0] + terms[c][r][1]) +
-               (terms[c][r][2] + terms[c][r][3])) * .25f);
+  if (!sg && lane < (parallel ? R * C : 1u)) {
+    for (uint i = lane; i < R * C; i += parallel ? R * C : 1u) {
+      uint r = i / C, c = i % C;
+      out[r * 2048 + col0 + c] =
+          B(((terms[c][r][0] + terms[c][r][1]) +
+             (terms[c][r][2] + terms[c][r][3])) * .25f);
+    }
   }
 }
 #define HC_UP_FAST(R, C)                                                           \
