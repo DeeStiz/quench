@@ -4,13 +4,6 @@
 #include <math.h>
 #include <stdlib.h>
 
-static inline float scaled(const qd_engine_sampling *o, uint32_t key) {
-  float l = bf16((uint16_t)key);
-  if (key >= BF16_VALUES)
-    l = penalize(o, l, key >> 16);
-  return l / o->temperature;
-}
-
 // Only the drawn mass needs an ID tie-break. Tag *all* keys with that
 // mass (signed zero, rounded logits, penalties), then find the chosen rank
 // in ascending token order, even when top-p cut the tie in the middle.
