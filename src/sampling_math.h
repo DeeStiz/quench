@@ -2,8 +2,26 @@
 #ifndef QUENCH_SAMPLING_MATH_H
 #define QUENCH_SAMPLING_MATH_H
 
+#include "engine.h"
 #include <stdint.h>
 #include <string.h>
+
+// An ID is unseen, gets every enabled penalty, or gets repetition alone.
+enum { UNSEEN, SEEN, PROMPT_ONLY, SCORE_BANKS };
+
+enum { BF16_VALUES = 1u << 16, SCORE_KEYS = SCORE_BANKS * BF16_VALUES };
+
+// Zero is the unset request value. A repetition penalty of one is also off.
+static inline int penalized(const qd_engine_sampling *o) {
+  return o->presence != 0 || o->repetition > 1;
+}
+
+// The logit of an ID that has occurred. It never rises when presence >= 0.
+static inline float penalize(const qd_engine_sampling *o, float l, uint32_t seen) {
+  if (o->repetition > 1)
+    l = l < 0 ? l * o->repetition : l / o->repetition;
+  return seen == SEEN ? l - o->presence : l;
+}
 
 static inline float bf16(uint16_t v) {
   uint32_t u = (uint32_t)v << 16;

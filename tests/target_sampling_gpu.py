@@ -13,7 +13,7 @@ import numpy as np
 from turn_state_parity_gpu import make_prompt_ids, run_session
 
 
-def cases(build, model):
+def cases(build, model, repetition=False):
     prompts = (
         "Name ten rivers and describe one landmark along each river.",
         "Write a Python generator for all unique permutations of a word. Show two examples.",
@@ -38,6 +38,16 @@ def cases(build, model):
                 sampling=dict(temperature=t, top_p=p, top_k=k,
                               min_p=m, presence=penalty, seed=173 + 29 * i),
             )
+        if repetition:
+            for name, k, p, m, presence in (
+                ("first", 1, 1, 0, 0), ("short", 20, .95, 0, 1.5),
+                ("wide", 0, .9, .01, -.5), ("full", 0, 1, 0, 0),
+            ):
+                yield f"{i}-repeat-{name}", dict(
+                    ids=ids, max_tokens=48, reuse=False, measure=True,
+                    sampling=dict(temperature=.7, top_p=p, top_k=k, min_p=m,
+                                  presence=presence, repetition=1.2, seed=173 + 29 * i),
+                )
 
 
 def mix64(z):
@@ -48,9 +58,14 @@ def mix64(z):
     return z ^ (z >> 31)
 
 
-def draw(row, emitted, params, u):
+def draw(row, emitted, params, u, prompt=None):
     scores = (row.astype(np.uint32) << 16).view(np.float32)
     assert np.isfinite(scores).all()
+    factor = np.float32(params.get("repetition", 1))
+    if factor > 1:
+        repeated = prompt | emitted
+        values = scores[repeated]
+        scores[repeated] = np.where(values < 0, values * factor, values / factor)
     scores[emitted] -= np.float32(params["presence"])
     order = np.argsort(-scores, kind="stable")[:params["top_k"] or len(scores)]
     diffs = scores[order] - scores[order[0]]
@@ -71,13 +86,15 @@ def check(inkling, request, ids, path):
     vocab = 200058 if inkling else 248320
     rows = np.memmap(path, np.uint16, "r")
     assert len(ids) == request["max_tokens"] and rows.size == len(ids) * vocab
+    prompt = np.zeros(vocab, dtype=bool)
+    prompt[request["ids"]] = True
     emitted = np.zeros(vocab, dtype=bool)
     params = request["sampling"]
     for i, (row, actual) in enumerate(zip(rows.reshape(-1, vocab), ids, strict=True)):
         # Inkling uses the tag-zero lane of an eight-way counter even without drafts.
         index = i << 3 if inkling else i
         u = (mix64(params["seed"] ^ mix64(index)) >> 11) / 2**53
-        expected = draw(row, emitted, params, u)
+        expected = draw(row, emitted, params, u, prompt)
         assert actual == expected, (path.name, i, actual, expected)
         emitted[actual] = True
 
@@ -86,10 +103,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path)
     parser.add_argument("--inkling", action="store_true")
+    parser.add_argument("--repetition", action="store_true", help="include prompt and reply penalties")
     parser.add_argument("--build", type=Path, default=Path("build"))
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
-    inputs = dict(cases(args.build, args.model))
+    inputs = dict(cases(args.build, args.model, args.repetition))
     cli = args.build / "stream_cli"
     metal = args.build / "stages.metallib"
     assert cli.is_file() and metal.is_file()
@@ -97,6 +115,8 @@ def main():
     test = np.array([0x3f80, 0x3f80, 0x3f80], dtype=np.uint16)
     params = inputs["0-penalty"]["sampling"] | dict(top_k=2, top_p=.5)
     assert draw(test, [True, False, False], params, .9) == 1
+    assert draw(test, np.zeros(3, bool), params | dict(repetition=2), .9,
+                np.array([True, True, False])) == 2
     if args.dry_run:
         print(f"{len(inputs)} requests ready, prompt lengths", sorted({len(r["ids"]) for r in inputs.values()}))
         return

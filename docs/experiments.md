@@ -2,6 +2,66 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Repetition on speculative targets
+
+**Honor the request and leave the default off.** Qwen4 and Inkling-2
+used to discard a validated `repetition_penalty`. The [signed logit
+rule](https://arxiv.org/abs/1909.05858) now applies once to each ID
+in the prompt or reply. Presence then applies to the reply alone.
+The draft distribution stays as proposed. The verifier uses the adjusted
+target for both acceptance and replacement. Its old GPU shortlist lacks
+prompt history, so a factor above 1 takes the full row.
+
+In the [December 27 replay](benchmarks.md#verifying-target-repetition-penalties)
+a factor of 1.2 gave these disagreements with an independent stable
+sort on each build's own plain BF16 rows and actual prefix.
+
+| Model | Old | New |
+| --- | ---: | ---: |
+| Qwen4 35B oQ4 | 45/384 | 0/384 |
+| Inkling-2 Mini 4-bit | 67/384 | 0/384 |
+
+[Testing processor state during speculation](https://arxiv.org/abs/2611.04042)
+motivated checking the two histories at every penalized draw. All 1,456
+draws matched, including 741 accepted proposals, 427 residual draws
+and 48 masked redraws. All four interrupted replies matched their
+uninterrupted runs. With repetition off, 5,152 IDs across 148 requests
+per build and 387,398,592 plain scores matched exactly.
+
+**Copying can suffer.** On 11 short HTTP tasks at a 48-ID cap, Qwen4
+went from 9 exact answers at factor 1 to 7 at 1.2. It lost two copies
+and changed a reading of 22 to 130. Inkling went from 2 to 1 with
+9 and 10 replies reaching the cap. The two models each returned the
+requested strict JSON object at both settings. An explicit 1.2 matched
+inheriting it from the server. Explicit 1 matched the old build.
+These checks cover request behavior and a [known risk of raw score
+penalties](https://arxiv.org/abs/2607.09791). Use 1 for verbatim tasks.
+
+**Count raw scores first.** Looking up both bitsets on every logit
+slowed the host replay. Instead, count each BF16 code, then enumerate
+marked IDs a word at a time. Subtract reply and prompt-only counts
+once per code. This keeps tie order and fits the existing scratch.
+
+[Host medians](../benchmarks/target-repetition-host-2026-12-27.csv)
+over six clean pairs for 1,152 draws with repetition off and no GPU
+shortlist went from 241.35 to 197.70 ms wall and 239.31 to 195.40 ms
+CPU. Peak RSS went from 67.05 to 66.66 MiB. Top-p fell from 171.99 to
+121.50 µs per draw and top-p with presence from 198.71 to 148.15 µs.
+Top-20 rose from 20.24 to 21.14 µs. All nine ID hashes matched.
+
+[Engine medians](../benchmarks/target-repetition-generation-2026-12-27.csv)
+in ms, six clean pairs, six 32-ID requests per sum.
+
+| Model | Off, old | Off, new | Requested 1.2, ignored | Requested 1.2, applied |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen4 MTP | 1,260.42 | 1,261.70 | 1,223.43 | 1,229.84 |
+| Inkling DSpark | 1,765.63 | 1,766.38 | 1,741.32 | 1,797.68 |
+
+The controls were flat. At 1.2 the replies changed and both sums rose in
+all six pairs. Inkling proposed 226 IDs and accepted 121 with the penalty,
+against 216 and 123 without it. The host gain did not translate to a
+generation speedup on these prompts.
+
 ## Reading ahead on cold weight mappings
 
 **Keep the read hint and commit residency one span at a time.**

@@ -8,7 +8,7 @@ static uint16_t logits[VOCAB];
 static uint16_t block[3 * VOCAB]; // the logits of a three-row verification
 static uint32_t ids[3 * 64];
 static float scores[3 * 64];
-static uint8_t seen[VOCAB / 8 + 1];
+static uint8_t seen[2 * (VOCAB / 8 + 1)], prompt[VOCAB / 8 + 1];
 static qd_candidate candidates[2 * VOCAB];
 static double probs[VOCAB];
 
@@ -47,7 +47,7 @@ static int descending(const void *x, const void *y) {
   return (a->id > b->id) - (a->id < b->id);
 }
 
-static void compare_filters(void) {
+static void compare_filters(float repetition) {
   enum { V = 521 };
   qd_candidate all[V];
   uint32_t state = 911;
@@ -60,13 +60,14 @@ static void compare_filters(void) {
   logits[3] = pack(-0.f);
   logits[4] = pack(0.f);
   memset(seen, 0x80, sizeof seen);
+  memset(prompt, 0x33, sizeof prompt);
   const uint32_t intra[] = {19, 32, 100, 286, 257, 25, 70};
   for (unsigned a = 0; a < sizeof widths / sizeof *widths; ++a)
     for (unsigned b = 0; b < sizeof penalties / sizeof *penalties; ++b)
       for (unsigned m = 0; m <= 7; ++m) {
         qd_sampling s = {.top_k = widths[a], .temperature = .8f,
                          .presence = penalties[b], .top_p = m % 2 ? .93f : 1,
-                         .min_p = m % 3 ? .01f : 0};
+                         .min_p = m % 3 ? .01f : 0, .repetition = repetition};
         for (uint32_t i = 0; i < V; ++i)
           all[i] = (qd_candidate){bf16(logits[i]) -
                                       ((i & 7) == 7 ? s.presence : 0), i};
@@ -75,10 +76,16 @@ static void compare_filters(void) {
           scores[j] = all[j].logit;
           ids[j] = all[j].id;
         }
-        for (uint32_t i = 0; i < V; ++i)
+        for (uint32_t i = 0; i < V; ++i) {
+          uint32_t id = all[i].id;
+          int old = (id & 7) == 7;
           for (unsigned j = 0; j < m; ++j)
-            if (all[i].id == intra[j])
-              all[i].logit -= s.presence;
+            old |= id == intra[j];
+          float x = bf16(logits[id]);
+          if (repetition > 1 && (old || id % 4 < 2))
+            x = x < 0 ? x * repetition : x / repetition;
+          all[i].logit = x - (old ? s.presence : 0);
+        }
         qsort(all, V, sizeof *all, descending);
         uint32_t k = s.top_k && s.top_k < V ? s.top_k : V;
         double w[V], sum = 0;
@@ -91,7 +98,8 @@ static void compare_filters(void) {
         for (int gpu = 0; gpu <= 1; ++gpu) {
           qd_target_row row = {.sample = &s, .vocab = V, .logits = logits, .seen = seen,
                                .intra = intra, .intra_n = m, .values = gpu ? scores : NULL,
-                               .ids = gpu ? ids : NULL, .c = candidates, .probs = probs};
+                               .ids = gpu ? ids : NULL, .c = candidates, .probs = probs,
+                               .prompt = repetition > 1 ? prompt : NULL};
           uint32_t n = qd_target_dist(row);
           assert(n == keep);
           for (uint32_t i = 0; i < n; ++i) {
@@ -105,15 +113,18 @@ static void compare_filters(void) {
 
 // The large-row path sorts groups of scores. Compare each retained
 // candidate and its probability with an independent sort of all IDs.
-static void compare_groups(void) {
-  enum { V = 131075 }; // two BF16 tables plus a partial block
+static void compare_groups(float repetition) {
+  // Two or three BF16 tables plus a partial block.
+  const uint32_t V = (repetition > 1 ? 3u : 2u) * 65536 + 3;
   qd_candidate *all = malloc(V * sizeof *all);
   double *p = malloc(V * sizeof *p);
   assert(all && p);
   uint32_t intra[] = {3, 6, 3, V - 1};
-  qd_sampling s = {.temperature = .7f};
+  qd_sampling s = {.temperature = .7f, .repetition = repetition};
   qd_target_row row = {.sample = &s, .vocab = V, .logits = logits, .seen = seen,
-                       .intra = intra, .intra_n = 4, .c = candidates, .probs = probs};
+                       .intra = intra, .intra_n = 4, .c = candidates, .probs = probs,
+                       .prompt = repetition > 1 ? prompt : NULL};
+  memset(prompt, 0x33, sizeof prompt);
   memset(seen, 0xaa, sizeof seen);
   const float penalties[] = {0, 1, -1, .875f};
   const uint32_t widths[] = {0, 20, 257, 2049, V};
@@ -124,7 +135,10 @@ static void compare_groups(void) {
       float value = (int)((i / 2) % 47) * .25f - 5 + (i & 1);
       logits[i] = pack(i < 2 ? (i ? 0.f : -0.f) : value);
       int hit = (i & 1) || i == 6 || i == V - 1;
-      all[i] = (qd_candidate){bf16(logits[i]) - (hit ? s.presence : 0), i};
+      float x = bf16(logits[i]);
+      if (repetition > 1 && (hit || i % 4 < 2))
+        x = x < 0 ? x * repetition : x / repetition;
+      all[i] = (qd_candidate){x - (hit ? s.presence : 0), i};
     }
     qsort(all, V, sizeof *all, descending);
     for (unsigned b = 0; b < sizeof widths / sizeof *widths; ++b) {
@@ -143,6 +157,22 @@ static void compare_groups(void) {
       for (uint32_t i = 0; i < n; ++i) {
         assert(candidates[i].id == all[i].id && candidates[i].logit == all[i].logit);
         assert(probs[i] == p[i] * inv);
+      }
+    }
+  }
+  if (repetition > 1) {
+    // Every ID present, including padding bits outside the final partial word.
+    s = (qd_sampling){.temperature = 1, .top_k = 257, .repetition = 2, .presence = .25f};
+    memset(prompt, 0xff, sizeof prompt);
+    for (uint32_t i = 0; i < V; ++i)
+      logits[i] = pack(2);
+    for (int both = 0; both < 2; ++both) {
+      memset(seen, both ? 0xff : 0, sizeof seen);
+      row.intra_n = 0;
+      assert(qd_target_dist(row) == 257);
+      for (uint32_t i = 0; i < 257; ++i) {
+        assert(candidates[i].id == i && candidates[i].logit == (both ? .75f : 1));
+        assert(probs[i] == 1. / 257);
       }
     }
   }
@@ -172,19 +202,23 @@ static void compare_allowed(void) {
     logits[i] = pack(((int)(state % 79) - 39) / 8.f);
   }
   memset(seen, 0x80, sizeof seen);
+  memset(prompt, 0x33, sizeof prompt);
   const uint32_t intra[] = {14, 32, 100};
   for (unsigned a = 0; a < sizeof widths / sizeof *widths; ++a)
     for (unsigned b = 0; b < sizeof steps / sizeof *steps; ++b)
-      for (unsigned v = 0; v < 8; ++v) {
+      for (unsigned v = 0; v < 16; ++v) {
         qd_sampling s = {.top_k = widths[a], .temperature = .8f,
                          .presence = v & 1 ? 1.123f : 0, .top_p = v & 2 ? .9f : 1,
-                         .min_p = v & 4 ? .02f : 0};
+                         .min_p = v & 4 ? .02f : 0, .repetition = v & 8 ? 1.25f : 1};
         uint32_t allowed[V / 32 + 1] = {0}, n = 0, keep = 0;
         qd_candidate all[V];
         for (uint32_t i = 0; i < V; i += steps[b]) {
           allowed[i >> 5] |= 1u << (i & 31);
           int old = (i & 7) == 7 || i == 14 || i == 32 || i == 100;
-          all[n++] = (qd_candidate){bf16(logits[i]) - (old ? s.presence : 0), i};
+          float x = bf16(logits[i]);
+          if (old || i % 4 < 2)
+            x = x < 0 ? x * s.repetition : x / s.repetition;
+          all[n++] = (qd_candidate){x - (old ? s.presence : 0), i};
         }
         allowed[V / 32] |= UINT32_MAX << (V % 32); // unused bits past the row
         qsort(all, n, sizeof *all, descending);
@@ -197,7 +231,7 @@ static void compare_allowed(void) {
           mass += w[keep++];
         qd_target_row row = {.sample = &s, .vocab = V, .logits = logits, .seen = seen,
                              .intra = intra, .intra_n = 3, .c = candidates, .probs = probs,
-                             .allowed = allowed};
+                             .allowed = allowed, .prompt = s.repetition > 1 ? prompt : NULL};
         for (unsigned j = 0; j < 101; ++j) {
           double u = (j + .3713) / 101, rest = u * mass;
           uint32_t i = 0;
@@ -287,6 +321,47 @@ static void hold_blocks(qd_decoder *d) {
   assert(!qd_decoder_stream(d, NULL, NULL, NULL, 0));
   d->sampling = 1;
   puts("constrained blocks: greedy and sampled picks replaced where refused");
+}
+
+// All 64 GPU winners are prompt IDs. With repetition alone, each
+// accepted ID must also fall behind the next one in the block.
+static void repeat_blocks(qd_decoder *d) {
+  uint32_t input[65], guesses[] = {64, 65}, verified[3];
+  d->sample = (qd_sampling){.temperature = 1, .top_k = 1, .repetition = 2};
+  d->batch_scores[3] = 4;
+  assert(!qd_use_shortlist(&d->sample));
+  uniform(0);
+  for (uint32_t i = 0; i < 64; ++i) {
+    input[i] = i;
+    logits[i] = pack(4);
+    ids[i] = i;
+    scores[i] = 4;
+  }
+  input[64] = 0; // a repeated prompt ID counts once
+  logits[64] = pack(3);
+  logits[65] = pack(2.75f);
+  logits[66] = pack(2.5f);
+  for (unsigned r = 0; r < 3; ++r)
+    memcpy(block + r * VOCAB, logits, sizeof logits);
+  d->prompt_seen = qd_target_begin(seen, VOCAB, &d->sample, input, 65);
+  assert(qd_decoder_draw(d, logits, 0) == 64);
+  assert(!sampled_rows(d, 2, 0, 1, guesses, verified));
+  assert(verified[0] == 64 && verified[1] == 65 && verified[2] == 66);
+  assert(!seen[8]); // tentative history is local to verification
+  guesses[0] = 66;
+  verified[1] = VOCAB;
+  assert(!sampled_rows(d, 2, 0, 1, guesses, verified));
+  assert(verified[0] == 64 && verified[1] == VOCAB && !seen[8]);
+  qd_decoder_seen(d, 64);
+  assert(qd_decoder_draw(d, logits, 1) == 65);
+  // A token in both histories gets the factor only once.
+  qd_decoder_seen(d, 0);
+  logits[0] = pack(6);
+  d->sample.presence = .125f;
+  assert(qd_decoder_draw(d, logits, 2) == 0);
+  d->sample.repetition = 1;
+  d->prompt_seen = qd_target_begin(seen, VOCAB, &d->sample, input, 65);
+  assert(!d->prompt_seen && !seen[0] && !seen[8] && qd_use_shortlist(&d->sample));
 }
 
 // Check the unrestricted histogram against the materialized distribution.
@@ -417,10 +492,13 @@ int main(void) {
   d->sample.temperature = 1;
   d->sample.presence = -INFINITY;
   assert(qd_decoder_draw(d, logits, 0) == VOCAB);
-  compare_filters();
-  compare_groups();
+  compare_filters(0);
+  compare_filters(1.25f);
+  compare_groups(0);
+  compare_groups(1.125f);
   compare_allowed();
   hold_blocks(d);
+  repeat_blocks(d);
   free(d);
   puts("Qwen4 sampler passed");
 }

@@ -388,6 +388,50 @@ uses the same twelve widths in isolation. `other_ms` covers one
 repetitive and three longer inputs. `controls_ms` covers 512, 520, 576
 and 945 IDs.
 
+## Verifying target repetition penalties
+
+For [the penalty trial](experiments.md#repetition-on-speculative-targets)
+compare `477a00989366` and the patch with the [target sampler setup](#timing-the-target-sampler)
+and the same 128-row host file. Build each revision's own host driver.
+Use the Qwen4 35B oQ4 with MTP (`4a310e4f2c6c0590`) and Inkling-2
+Mini 4-bit (`d4d698423dbec738`). Leave the verifier on automatic.
+Both CLIs must see the same adjacent Metal library.
+
+- Add `--repetition` to the [GPU checker](../tests/target_sampling_gpu.py)
+  for 26 plain requests per checkpoint. To test the old build, draw
+  twice from each captured row with the same uniform and actual past IDs,
+  once with the requested factor and once with factor 1. Compare the ID
+  to both. Only compare score bytes between builds on the controls.
+- For timings, take `penalty`, `top-k-20`, `full`, `repeat-first`,
+  `repeat-short` and `repeat-wide` from `cases(build, model, True)`,
+  in that order per prompt. Use 32 IDs, drafts on, BF16 KV, no dumps.
+  Follow the same paired order and exclusions as below. The first
+  three settings per prompt make up `control`, the other three
+  `repeat`. Each sum covers six requests. Hash the output arrays
+  keyed by case name as compact JSON with sorted keys using the first
+  16 hex digits of SHA-256. The host hash covers the nine driver hashes
+  keyed by setting.
+- Separately exercise Qwen4 MTP with BF16 and NVFP4 KV, DFlash2 r12
+  with BF16 and Inkling DSpark with BF16. Use all eight repetition cases,
+  interrupt the first wide reply at 11, run eight IDs on the other
+  prompt, resume and compare with the uninterrupted reply. Use
+  `hold=3` on the second short case for constrained redraws. Repeat
+  that prompt with reuse for 12 IDs at factors 1, 1.2, 1.2, 1.
+  In an untimed probe log each penalized target call's inputs and
+  result. Check both bitsets plus accepted IDs against the prompt and
+  output prefix, rebuild the masked distribution by stable sort, and
+  replay the [acceptance and residual draws](https://proceedings.mlr.press/v202/leviathan23a.html).
+  Compare output IDs with the uninstrumented executable.
+
+For the HTTP check set `--repetition-penalty 1.2 --capacity 4096
+--kv-cache nvfp4 --no-autotune --keep-warm 0` and give `--record` an
+absolute directory. Use greedy chat, presence 0, seed 42,
+`enable_thinking: false` and at most 48 IDs. For each of four short
+copies, four field lookups, a number sequence, a product and a strict
+two-field JSON object, send 1, 1.2 and then omit the factor. Compare
+prompt hashes, output IDs, content and finish reason. Score trimmed
+text by exact match and JSON by parsed equality.
+
 ## Timing the target sampler
 
 The [target sampler trial](experiments.md#ordering-the-target-distribution)

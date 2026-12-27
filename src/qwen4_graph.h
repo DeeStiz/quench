@@ -200,7 +200,9 @@ int qd_decoder_stream(qd_decoder *d,
 
 typedef qd_engine_sampling qd_sampling;
 void qd_model_sampling_mode(qd_model *m, int on, const qd_sampling *s);
-int qd_decoder_sampling(qd_decoder *d, const qd_sampling *s);
+int qd_decoder_sampling(qd_decoder *d, const qd_sampling *s,
+                        const uint32_t *prompt, uint32_t count);
+void qd_decoder_sampling_end(qd_decoder *d);
 uint32_t qd_decoder_draw(qd_decoder *d, const uint16_t *logits, uint32_t index);
 // Holds every ID of the next run to c; call it after qd_decoder_sampling,
 // which clears it. qd_decoder_hold does so for one ID picked from logits as

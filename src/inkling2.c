@@ -77,6 +77,7 @@ typedef struct {
   // Copy drafts & sampling:
   ink_copier copy;
   uint8_t *seen;
+  const uint8_t *prompt_seen;
   qd_candidate *cands;
   double *probs;
 
@@ -382,20 +383,22 @@ static void mark_seen(ink_engine *e, uint32_t id) {
     g[id >> 5] |= 1u << (id & 31);
 }
 
-static void reset_seen(ink_engine *e) {
-  if (e->seen)
-    memset(e->seen, 0, e->g.unpadded_vocab / 8 + 1);
+static void reset_seen(ink_engine *e, const uint32_t *ids, uint32_t count) {
+  e->prompt_seen = qd_target_begin(e->seen, e->g.unpadded_vocab, &e->g.sample, ids, count);
   void *g = stage_data(e->g.vocab_seen);
   if (g)
     memset(g, 0, ((size_t)e->g.unpadded_vocab / 32 + 1) * 4);
 }
 
+static qd_target_row target_row(ink_engine *e, const uint16_t *logits) {
+  return (qd_target_row){.sample = &e->g.sample, .vocab = e->g.unpadded_vocab,
+                         .logits = logits, .seen = e->seen, .prompt = e->prompt_seen,
+                         .c = e->cands, .probs = e->probs};
+}
+
 static uint32_t draw_from_logits(ink_engine *e, const uint16_t *logits,
                                  uint32_t index) {
-  qd_target_row row = {.sample = &e->g.sample, .vocab = e->g.unpadded_vocab,
-                       .logits = logits, .seen = e->seen,
-                       .c = e->cands, .probs = e->probs};
-  return qd_target_pick(row, NULL, sample_u(e->g.sample.seed, index, 0), 0);
+  return qd_target_pick(target_row(e, logits), NULL, sample_u(e->g.sample.seed, index, 0), 0);
 }
 
 // What qs_hold does, for output index, in this engine's own way to draw.
@@ -404,21 +407,12 @@ static uint32_t hold(ink_engine *e, const qd_constraint *c, uint32_t id,
   uint32_t v = e->g.unpadded_vocab;
   if (!c || !e->g.sampling)
     return qs_hold(c, id, row.logits, v, NULL);
-  if (id >= v || c->accept(c->context, id))
-    return id;
-  if (!row.logits || !(row.allowed = c->mask(c->context, v)))
-    return v;
-  id = qd_target_pick(row, NULL, sample_u(e->g.sample.seed, index, 4), 0);
-  if (id < v)
-    c->accept(c->context, id);
-  return id;
+  return qd_target_hold(row, c, id, sample_u(e->g.sample.seed, index, 4));
 }
 
 static uint32_t hold_id(ink_engine *e, const qd_constraint *c, uint32_t id,
                         const uint16_t *logits, uint32_t index) {
-  return hold(e, c, id, (qd_target_row){.sample = &e->g.sample, .vocab = e->g.unpadded_vocab,
-                                        .logits = logits, .seen = e->seen,
-                                        .c = e->cands, .probs = e->probs}, index);
+  return hold(e, c, id, target_row(e, logits), index);
 }
 
 // ---- State reset, snapshots & parking (delegated to inkling2_park.c) -------
@@ -542,8 +536,11 @@ static int sample_verify_rows(ink_engine *e, const qd_constraint *constraint,
     return fail(e->g.error, sizeof e->g.error, "unmapped sampling results");
   uint32_t v = e->g.unpadded_vocab;
   for (uint32_t r = 0; r <= count; ++r) {
-    qd_target_row row = {&e->g.sample, v, logits + (size_t)r * v, e->seen, intra,
-                         intra_n, values + r * 64, ids + r * 64, e->cands, e->probs, NULL};
+    qd_target_row row = target_row(e, logits + (size_t)r * v);
+    row.intra = intra;
+    row.intra_n = intra_n;
+    row.values = values + r * 64;
+    row.ids = ids + r * 64;
     int propose = r < count && use_q;
     qd_proposal q = {0};
     if (propose) {
@@ -562,7 +559,7 @@ static int sample_verify_rows(ink_engine *e, const qd_constraint *constraint,
     verified[r] = x;
     if (r == count || x != guesses[r] || is_stop(stops, stop_count, x))
       break;
-    if (e->g.sample.presence && !(e->seen[x >> 3] & (1u << (x & 7))))
+    if (qd_target_new(row, x))
       intra[intra_n++] = x;
   }
   return 0;
@@ -1148,7 +1145,7 @@ static int alloc_state(ink_engine *e) {
       !e->g.topk_meta)
     return -1;
 
-  e->seen = calloc(e->g.unpadded_vocab / 8u + 1u, 1);
+  e->seen = calloc(qd_target_history_bytes(e->g.unpadded_vocab), 1);
   e->cands = malloc(2ull * e->g.unpadded_vocab * sizeof *e->cands);
   e->probs = malloc((size_t)e->g.unpadded_vocab * sizeof *e->probs);
   e->ops = calloc(INK_MAX_OPS, sizeof *e->ops);
@@ -1526,7 +1523,7 @@ static int inkling2_stream(qd_adapter *a, const qd_engine_request *q,
     e->g.sampling = ts->has_sampling;
     if (e->g.sampling) {
       e->g.sample = ts->sampling;
-      reset_seen(e);
+      reset_seen(e, ts->ids, ts->prompt_count);
       for (uint32_t i = 0; i < ts->generated; ++i)
         mark_seen(e, ts->ids[ts->prompt_count + i]);
     }
@@ -1591,7 +1588,7 @@ static int inkling2_stream(qd_adapter *a, const qd_engine_request *q,
   e->g.sampling = q->sampling && q->sampling->temperature > 0.f;
   if (e->g.sampling) {
     e->g.sample = *q->sampling;
-    reset_seen(e);
+    reset_seen(e, q->ids, count);
   }
 
   double begin = now();
