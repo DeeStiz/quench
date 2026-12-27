@@ -300,6 +300,7 @@ Start with [reproduction and exclusions](archive/engine-audit.md#reproducing-the
 
 | Data | Compare within | Common mistake |
 | --- | --- | --- |
+| [Qwen4 narrow schedules](../benchmarks/qwen4-narrow-2026-12-26.csv) | Match prompt and round. | Separate [profile timings](experiments.md#narrow-qwen4-verification-schedules) from ordinary runs. |
 | [Qwen4 16-row verification](../benchmarks/qwen4-verify16-2026-12-26.csv) | Match case and pair. | Exclude [reference proposals](experiments.md#reference-proposals) and check how many wide passes ran. |
 | [Qwen4 verification widths](../benchmarks/qwen4-width-2026-12-26.csv) | Pair each policy with stock on case and round. | [Exclude divergent outputs](experiments.md#trained-qwen4-verification-widths) and separate repeated text. |
 | [Qwen4 single rows](../benchmarks/qwen4-rows-2026-12-26.csv) | Match case and pair, including all IDs. | Check [single-row counts](experiments.md#trained-qwen4-single-row-routing) before crediting the policy for throughput. |
