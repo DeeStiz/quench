@@ -73,6 +73,15 @@ So every loader copies weights through [`src/weight_read.c`](../src/weight_read.
 
 The cache also gets in the way when models are switched. After a model that is read in place closes, its pages stay cached. If the next one copies its weights, macOS used to compress those new buffers while they were being filled, and keep the old pages. So the binders allocate the buffers of a file, pin them with `stage_pin_buffers`, and only then read. macOS can't compress pinned memory, so it drops the old model's pages.
 
+For a [mapped span](#spans-hold-only-tensors-read-in-place) of at least
+16 MiB, the shared checkpoint binder [asks macOS](../src/mapped_read.h)
+to read ahead on ranges whose middle page is absent. After a successful
+hint it commits the pending buffers before mapping another span. Reading
+too far ahead [can fill the cache twice](experiments.md#reading-ahead-on-cold-weight-mappings).
+The hint never crosses a span boundary. The file layout, copy path and
+final residency check are the same with or without the hint. Older
+SDKs and failed hints use ordinary demand paging.
+
 Four tests keep it that way:
 
 - `make file-cache-lint-test` lists every call in `src/` that reads or maps a file, with its reason. A new one fails until it uses the reader or is listed. A loader that reads many tensors must pin them first.

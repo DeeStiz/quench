@@ -2,6 +2,60 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Reading ahead on cold weight mappings
+
+**Keep the read hint and commit residency one span at a time.**
+On December 27 the Qwen4 switch from Qwen3 0.6B took 2.139–2.142 s
+to first text with no weight pages cached, down from 4.645–4.784 s.
+The [earlier trace](#where-time-goes-when-switching-models) showed
+that advising many mappings before pinning them could read the same
+bytes twice. Committing the pending Metal buffers after each successful
+hint gave the following results on the 48 GiB M5 Max.
+
+[Paired runs](benchmarks.md#reading-ahead-on-mapped-weights), median
+seconds from POST to first nonempty streamed delta, with plans ready.
+
+| Visit | Base | Read ahead | Faster pairs |
+| --- | ---: | ---: | ---: |
+| Qwen4 cold, small peer | 4.663 | 2.140 | 6/6 |
+| Back to Qwen3 0.6B | 0.111 | 0.110 | 3/6 |
+| Qwen4 warm, small peer | 0.330 | 0.328 | 5/6 |
+| Inkling-2 Mini, second visit in rotation | 4.095 | 1.833 | 5/5 |
+| Qwen4, second visit in rotation | 4.610 | 2.087 | 5/5 |
+| Nemotron-H, second visit in rotation | 4.061 | 1.678 | 5/5 |
+| Sum over both passes through the three large models | 26.030 | 11.680 | 5/5 |
+
+For cold Qwen4 the median page-in count fell from 22,701 to 3,020.
+Disk reads stayed at 20.17 GiB. Across the six rotation requests they
+went from 100.13 to 100.22 GiB. The earlier excess reads didn't recur.
+A page sampled midway through each range keeps the warm path cheap.
+A sample can miss. Both the sample and the advisory read are optional.
+
+| Per server process, base → read ahead | Small peer | Three large models |
+| --- | ---: | ---: |
+| Wall time including startup, probes and exit (s) | 7.87 → 5.33 | 30.34 → 16.19 |
+| User + system CPU (s) | 2.62 → 2.55 | 8.17 → 7.17 |
+| Peak physical footprint (MiB) | 845 → 847 | 1,138 → 1,137 |
+| Maximum RSS (MiB) | 456 → 454 | 507 → 523 |
+
+All 11 pairs had nominal thermals, normal pressure and no new host
+swapouts. The 340 generated IDs per arm, prompt hashes, text, finish
+reasons and draft counts matched. Including the pilots, each model
+gave a single reply signature across 120 requests in total. Separate
+cache checks on Qwen3 and Gemma 4 12B matched all 64 IDs and the
+cached bytes, including 1.13 GiB on Gemma after copying 5.11 GiB.
+The switch and recovery test and stage lifetime check passed.
+
+**Dropped two guards.** Both pilots that required enough free pages
+plus 2 GiB before advising a span sped up the cold small-peer test. On
+a pass through the three large models, the two guarded pilots took
+12.77 and 12.91 s, close to 12.94 s on the base. The unguarded hint
+with an early commit took 6.02 s. macOS can evict the file pages of
+the previous model even with little free memory. The kernel denied
+the no-age flag in a separate host probe. Use ordinary hints with
+flags zero. No speed claim for other Macs, filesystems, model sizes
+or token generation after the switch.
+
 ## Where time goes when switching models
 
 **The file cache explains most of the gap.** On December 27 the
