@@ -2,6 +2,47 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Five Qwen4 DFlash2 checkpoints
+
+Keep r12. In [88 fresh launches](../benchmarks/qwen4-drafts-2026-12-27.csv)
+on December 27, 2026 each challenger matched r12 on only **one** of the
+seven non-copy prompts. Each lost on that match. None supplies evidence
+for a faster fixed replacement or for training a per-request selector.
+For example, Agent took a different path on `sort` at ID 41 (zero-based).
+A shorter decode of that different path would mix a change in workload
+with a change in speed.
+
+| Draft | Matched non-copy prompt | Matched IDs/s | r12 on same prompt | Copy IDs/s |
+| --- | --- | ---: | ---: | ---: |
+| Original | prose | 172.11 | 178.60 | 1,001.75 |
+| v3 | intervals | 297.25 | 320.63 | 1,015.82 |
+| Agent | prose | 170.62 | 178.60 | 1,005.13 |
+| OnPolicy | prose | 172.03 | 178.60 | 1,003.96 |
+| r12 | all seven | 254.29 | 254.29 | 1,027.82 |
+
+The [trial](benchmarks.md#comparing-qwen4-draft-checkpoints) used
+`eea659b` on a 48 GiB M5 Max, macOS 27.3. All five drafts repeated
+their own 257 greedy IDs in reverse order of launch. The eight
+plain controls agreed with r12 only on `prose` and `copy`. This measures
+numerical agreement, not answer quality. All launches had nominal
+thermal readings at both ends, normal memory pressure and zero swap-outs.
+Peak process memory reached 2.05 GiB and reported Metal allocations
+reached 21.36 GiB. They measure different things and can overlap.
+
+Across its 14 non-copy runs r12 accepted 2,520 of 4,198 proposals.
+Its 1,064 passes averaged 3.37 decoded IDs and 13.25 ms of decode wall
+time each. On `letter` it needed 125 passes for 256 IDs and on `prose`
+120. On `copy` it needed ten and 239 of the 256 IDs came from copies.
+All five drafts and plain agreed on the entire copy output.
+The two repeats check stability on these inputs. They give little
+evidence about small timing differences on other requests.
+
+SHA-256 prefixes of the local safetensors files, in shard order for
+`Qwen4-35B-A3B-abliterated-oQ4-mtp`, were `d749c002f404`, `9c2b2d23c48f`,
+`5c278826f3ca`, `5c9c3f0d81fc`, `ef869eab4b2c`, `80ff66805ed8`,
+`1f3217251cd9`. Drafts were r12 `3c67d5be6236`, original `50dd263ecee4`,
+v3 `2d323b4646c9`, Agent `c2f9f5cf5147` and OnPolicy `8f0a2e99f477`.
+
 ## Qwen4 conversation reuse over HTTP
 
 On December 26, 2026 we replayed six extensions of three private coding
