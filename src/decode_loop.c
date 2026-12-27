@@ -923,6 +923,8 @@ int qd_decoder_prefill(qd_decoder *d, const uint32_t *ids, uint32_t count,
     return qd_dl_fail(d, "PLE tables are not set");
   if (!qd_positions_fit(qd_model_capacity(d->model), d->position, count))
     return qd_dl_fail(d, "prefill beyond cache capacity");
+  if (!next && (!d->dflash || d->mtp || hidden))
+    return qd_dl_fail(d, "only DFlash checkpoints can omit the next token");
   if (chunk_count > count)
     return qd_dl_fail(d, "more chunks than prompt IDs");
   uint64_t total = 0;
@@ -959,8 +961,11 @@ int qd_decoder_prefill(qd_decoder *d, const uint32_t *ids, uint32_t count,
     }
     uint32_t n;
     uint32_t remaining = count - done - rows;
+    // A checkpoint needs the same taps and ring commit as a final
+    // chunk, but has at least one more prompt row and needs no logits.
+    uint32_t after = last && !next ? 1 : remaining;
     int status = qd_build_prefill_chunk(d->model, d->position, d->bank, rows,
-                                        remaining, d->ops, MAX_OPS, &n);
+                                        after, d->ops, MAX_OPS, &n);
     uint32_t *in = stage_data(d->ids);
     int32_t *positions = stage_data(d->positions);
     if (status || !in || !positions) {
@@ -1072,7 +1077,7 @@ int qd_decoder_prefill(qd_decoder *d, const uint32_t *ids, uint32_t count,
       qd_model_ple_slot(d->model, 0);
       return -1;
     }
-    if (last) {
+    if (last && next) {
       *next = *(const uint32_t *)stage_data(d->token);
       if (*next >= VOCAB) {
         d->broken = 1;

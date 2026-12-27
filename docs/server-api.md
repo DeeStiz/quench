@@ -380,12 +380,21 @@ checkpoints are 8,192 tokens apart. A checkpoint takes a save slot and can
 add prefill work. It helps when a later request shares the saved prefix.
 
 For greedy DFlash2 with BF16 KV and in-memory parking, the engine saves
-the last full chunk before the prompt ends. When extending a conversation
-it resumes only from a prefix built with the same full chunks as a cold
-prefill. It can reread part of the previous prompt and the generated
-reply. This avoids changing the numerical result by splitting a chunk at
-a turn boundary. Exact prompt retries can still use a partial final chunk.
-This applies to regular chunks of at least 1,024 tokens dividing 8,192,
+the last full chunk before the prompt ends. Intermediate checkpoints
+keep the draft state without computing a next token. A continuation
+normally rereads the partial chunk and any generated reply. Exact
+retries can use the whole prompt.
+
+On the fast affine path with Q8 mixer projections and 2,048-token chunks,
+a resident prompt past 4,096 tokens can also supply part of a chunk.
+The prompt must have used a single reduction over all input columns,
+the extension must reach the next chunk boundary and both pieces need
+at least 256 rows. The engine finishes the chunk with the same reduction
+and resumes regular chunks there. It never uses generated rows for this.
+A parked conversation keeps untouched complete pages on the device until
+a write overlaps them. They still count against the parking budget.
+
+The checkpoint policy applies to chunks of at least 1,024 tokens dividing 8,192,
 without explicit splits, a smaller short-prompt chunk in use or a
 narrow-row threshold above the chunk size.
 

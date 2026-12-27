@@ -174,6 +174,8 @@ struct qd_model {
   uint32_t pending_delta;
   // qd_model_fast_decode: fused HC down+inject, simd_sum up+mix, router-overlapped MoE.
   int fast_decode;
+  uint32_t resume_at; // Start of a split full-K prompt chunk, or zero.
+  int resume_full_k;
   // qd_model_matrix_verify: verify seven or more rows on the matrix units.
   int matrix_verify;
   int rows_mtp;  // Strict depth-two verification with corrected draft state.
