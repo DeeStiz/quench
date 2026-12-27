@@ -3,6 +3,34 @@
 #include "sampling_math.h"
 #include <math.h>
 
+const uint8_t *qd_target_begin(uint8_t *seen, uint32_t vocab,
+                               const qd_engine_sampling *s,
+                               const uint32_t *ids, uint32_t count) {
+  size_t bytes = qd_target_history_bytes(vocab) / 2;
+  memset(seen, 0, bytes);
+  if (!(s->repetition > 1))
+    return NULL;
+  uint8_t *prompt = seen + bytes;
+  memset(prompt, 0, bytes);
+  for (uint32_t j = 0; j < count; ++j) {
+    uint32_t id = ids[j];
+    if (id < vocab)
+      prompt[id >> 3] |= (uint8_t)(1u << (id & 7));
+  }
+  return prompt;
+}
+
+uint32_t qd_target_hold(qd_target_row row, const qd_constraint *c, uint32_t id, double u) {
+  if (id >= row.vocab || c->accept(c->context, id))
+    return id;
+  if (!row.logits || !(row.allowed = c->mask(c->context, row.vocab)))
+    return row.vocab;
+  id = qd_target_pick(row, NULL, u, 0);
+  if (id < row.vocab)
+    c->accept(c->context, id);
+  return id;
+}
+
 static double residual(qd_candidate *c, double *probs, uint32_t n,
                        uint32_t vocab, const uint32_t *ids,
                        const double *draft, uint32_t count) {
@@ -34,7 +62,7 @@ static double residual(qd_candidate *c, double *probs, uint32_t n,
   return remaining;
 }
 
-// With no filtering or presence adjustment the BF16 logit determines
+// With no filtering or penalties, the BF16 logit determines
 // each ID's probability. Sum equal scores in a histogram, then visit
 // only the chosen bucket in ID order instead of sorting the full row.
 // The same residual subtraction applies to each proposed ID, even if
@@ -132,9 +160,10 @@ uint32_t qd_target_pick(qd_target_row row, const qd_proposal *q,
     if (!(qx > 0))
       return row.vocab;
   }
-  if (!row.allowed && row.vocab >= 2 * 65536 && row.logits && !s->presence && !s->min_p &&
+  if (!row.allowed && row.vocab >= 2 * 65536 && row.logits &&
+      s->presence == 0 && s->min_p == 0 && (s->repetition == 0 || s->repetition == 1) &&
       s->temperature > 0 && isfinite(s->temperature) &&
-      (!s->top_p || s->top_p == 1) && (!s->top_k || s->top_k >= row.vocab))
+      (s->top_p == 0 || s->top_p == 1) && (!s->top_k || s->top_k >= row.vocab))
     return full_draw(row, q, draft, qx, u, accept);
 
   uint32_t n = qd_target_dist(row);

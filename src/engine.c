@@ -788,8 +788,9 @@ static int qwen4_stream(qd_adapter *a, const qd_engine_request *q,
       return decoder_error(e, "restore turn");
     qd_decoder_carry(d, NULL);
     const qd_engine_sampling *qs = ts->has_sampling ? &ts->sampling : NULL;
-    if (qd_decoder_sampling(d, qs) || qd_decoder_constrain(d, q->constraint)) {
-      qd_decoder_sampling(d, NULL);
+    if (qd_decoder_sampling(d, qs, ts->ids, ts->prompt_count) ||
+        qd_decoder_constrain(d, q->constraint)) {
+      qd_decoder_sampling_end(d);
       return decoder_error(e, "sampling");
     }
     if (ts->has_sampling)
@@ -797,7 +798,7 @@ static int qwen4_stream(qd_adapter *a, const qd_engine_request *q,
         qd_decoder_seen(d, ts->ids[ts->prompt_count + i]);
     uint32_t *out = malloc((size_t)ts->max_tokens * sizeof *out);
     if (!out) {
-      qd_decoder_sampling(d, NULL);
+      qd_decoder_sampling_end(d);
       return fail(e->error, sizeof e->error, "out of memory");
     }
     memcpy(out, ts->ids + ts->prompt_count, (size_t)ts->generated * sizeof *out);
@@ -821,7 +822,7 @@ static int qwen4_stream(qd_adapter *a, const qd_engine_request *q,
                                       ts->max_tokens, out, NULL, stats))) {
       qd_decoder_preempt(d, NULL, NULL);
       qd_decoder_stream(d, NULL, NULL, NULL, 0);
-      qd_decoder_sampling(d, NULL);
+      qd_decoder_sampling_end(d);
       free(out);
       forget(e);
       return decoder_error(e, plain ? "decode" : "speculate");
@@ -829,7 +830,7 @@ static int qwen4_stream(qd_adapter *a, const qd_engine_request *q,
     int paused = qd_decoder_was_paused(d);
     qd_decoder_preempt(d, NULL, NULL);
     qd_decoder_stream(d, NULL, NULL, NULL, 0);
-    qd_decoder_sampling(d, NULL);
+    qd_decoder_sampling_end(d);
     uint32_t n = qd_decoder_generated(d);
     if (plain && n)
       stats[2] = n - 1;
@@ -1062,8 +1063,8 @@ select:
   }
   r->reset_s = now() - reset;
   r->reused = start;
-  if (qd_decoder_sampling(d, qs) || qd_decoder_constrain(d, q->constraint)) {
-    qd_decoder_sampling(d, NULL);
+  if (qd_decoder_sampling(d, qs, ids, count) || qd_decoder_constrain(d, q->constraint)) {
+    qd_decoder_sampling_end(d);
     return decoder_error(e, "sampling");
   }
   r->reuse_source = unparked && source != QD_REUSE_NONE ? QD_REUSE_PARKED : source;
@@ -1167,7 +1168,7 @@ select:
       // The live state stops at a chunk boundary and is discarded. Snapshots
       // and save points at or below it stay valid, as do parked pages.
       qd_decoder_carry(d, NULL);
-      qd_decoder_sampling(d, NULL);
+      qd_decoder_sampling_end(d);
       free(out);
       pk->live_len = 0;
       if (q->vision) {
@@ -1196,7 +1197,7 @@ select:
     first = qd_decoder_hold(d, first, logits, 0);
   }
   if (first >= VOCAB_IDS) {
-    qd_decoder_sampling(d, NULL);
+    qd_decoder_sampling_end(d);
     free(out);
     forget(e);
     return fail(e->error, sizeof e->error, "invalid first token");
@@ -1223,7 +1224,7 @@ select:
              : qd_decoder_speculate(d, first, hidden, tokens, out, NULL, stats))) {
     qd_decoder_preempt(d, NULL, NULL);
     qd_decoder_stream(d, NULL, NULL, NULL, 0);
-    qd_decoder_sampling(d, NULL);
+    qd_decoder_sampling_end(d);
     free(out);
     forget(e);
     return decoder_error(e, plain ? "decode" : "speculate");
@@ -1231,7 +1232,7 @@ select:
   int paused = qd_decoder_was_paused(d);
   qd_decoder_preempt(d, NULL, NULL);
   qd_decoder_stream(d, NULL, NULL, NULL, 0);
-  qd_decoder_sampling(d, NULL);
+  qd_decoder_sampling_end(d);
   uint32_t n = qd_decoder_generated(d);
   if (plain && n)
     stats[2] = n - 1;

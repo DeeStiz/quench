@@ -18,8 +18,8 @@ Every family has chat, sampling, prefix reuse and parking.
 
 | Family | `model_type` | Input | Drafting | KV cache | Also |
 | --- | --- | --- | --- | --- | --- |
-| [Qwen4](qwen4.md) | `qwen4_moe`, `qwen4_moe_text` | text, images | MTP, DFlash2 (3–8 rows), copied drafts | BF16, NVFP4 | [prompt cache on disk](server.md#keep-the-prompt-cache-across-restarts) |
-| [Inkling-2](runtime.md#running-a-model) | `inkling2_loop`, `inkling2_loop_text` | text | DSpark, copied drafts | BF16, NVFP4 | [prompt cache on disk](server.md#keep-the-prompt-cache-across-restarts) |
+| [Qwen4](qwen4.md) | `qwen4_moe`, `qwen4_moe_text` | text, images | MTP, DFlash2 (3–8 rows), copied drafts | BF16, NVFP4 | repetition penalty, [prompt cache on disk](server.md#keep-the-prompt-cache-across-restarts) |
+| [Inkling-2](runtime.md#running-a-model) | `inkling2_loop`, `inkling2_loop_text` | text | DSpark, copied drafts | BF16, NVFP4 | repetition penalty, [prompt cache on disk](server.md#keep-the-prompt-cache-across-restarts) |
 | [Nemotron-H](runtime.md#running-a-model) | `nemotron_h` | text | copied drafts | BF16, NVFP4 | repetition penalty, [prompt cache on disk](server.md#keep-the-prompt-cache-across-restarts) |
 | [Qwen3.5](server-api.md#qwen35-text-chat) | `qwen3_5`, `qwen3_5_text`, `qwen3_5_moe`, `qwen3_5_moe_text` | text, images | DFlash2 (2–8 rows), copied drafts | BF16, NVFP4 | repetition penalty, `--loop-depth`, [prompt cache on disk](server.md#keep-the-prompt-cache-across-restarts) |
 | [Gemma 4](google-models.md) | `gemma4_unified`, `gemma4`, `gemma4_text` | text, images, audio, video | copied drafts | BF16 | repetition penalty, [prompt cache on disk](server.md#keep-the-prompt-cache-across-restarts) |

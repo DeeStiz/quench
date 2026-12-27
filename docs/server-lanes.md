@@ -86,12 +86,12 @@ connectors share preprocessing, the encoder and merged patch positions.
 
 ## Qwen4 behaviour and limits
 
-- **Sampling.** `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty` and `seed` are honoured; `temperature` 0 is greedy, and only `n=1` is supported.
-  - **Defaults.** Without these fields, the server's `--temperature`, `--top-p`, `--top-k` and `--presence-penalty` apply.
+- **Sampling.** Send `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `repetition_penalty` and `seed`. Temperature 0 is greedy. Only `n=1` is supported.
+  - **Defaults.** The [server options](server.md#sampling) apply when the request leaves out those fields.
     - Thinking replies use 0.6, 0.95, 20 and presence penalty 0. The checkpoint suggests 1.0, but drafts then match the sampled ID less often: at 36,000 tokens, 64 tok/s against 87 at 0.55 and 102 greedy.
     - Non-thinking replies: the checkpoint's 0.7, 0.8, 20 and presence penalty 1.5.
   - **Sampled verification.** MTP and DFlash2 use rejection sampling. Copied and bonus rows draw directly from the target. When only one copied ID fits, the sampler verifies the current token alone so both rows cannot share one output buffer. A fixed seed is useful for replay on the same build and settings. Changes to the drafter or random number indexing can change the sequence. See [DFlash2 checks](archive/dflash-performance.md#checks-and-experiments).
-  - **Target distribution.** Qwen4 and Inkling adjust each previously emitted ID once, including IDs accepted in the current block. Positive presence penalties discourage repeats and negative values encourage them. Filters apply in top-k, top-p, min-p order. The GPU's 64 candidates suffice only when omitted scores cannot affect the result. Otherwise the host reads the full BF16 row. Wide distributions can take longer. An unrestricted draw groups identical logits without sorting every ID.
+  - **Target distribution.** Qwen4 and Inkling apply the [repetition penalty](server.md#repetition-penalty) to prompt and reply IDs, then presence to reply IDs only. Earlier accepted IDs in a block count. Rejected drafts never count. Filters apply in top-k, top-p, min-p order. The GPU's 64 candidates suffice only when omitted scores cannot affect the result. Otherwise the host reads the full BF16 row. Wide distributions can take longer. An unrestricted draw groups identical logits without sorting every ID.
 - **Reasoning loop guard.** A reasoning that keeps restating the same lines is closed with `</think>`, and the model goes on to its answer; the log notes "reasoning loop closed".
   - **Rule:** of the last 40 sentences of two or more words, 36 repeat an earlier one.
   - **Calibration:** in 810 stored opencode reasonings it matched exactly the six that had looped (four had run to the 8,192-token limit) and none of the others.

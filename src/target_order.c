@@ -12,7 +12,7 @@ static inline int earlier(qd_candidate a, qd_candidate b) {
 
 static void order_all(qd_candidate *c, qd_candidate *scratch, uint32_t n,
                       int penalized) {
-  // Without a presence adjustment the low 16 bits of every logit are
+  // Without a penalty the low 16 bits of every logit are
   // zero. Sort by the high bytes only, preserving the full BF16 order.
   for (unsigned shift = penalized ? 0 : 16; shift < 32; shift += 8) {
     uint32_t offsets[256] = {0};
@@ -32,10 +32,20 @@ static void order_all(qd_candidate *c, qd_candidate *scratch, uint32_t n,
   }
 }
 
-// A presence penalty splits a BF16 code into at most two scores. A
-// verification block can add accepted IDs before the GPU sees them.
-static inline uint32_t target_key(const uint16_t *logits, const uint8_t *seen, uint32_t i) {
-  uint32_t bank = seen ? (seen[i >> 3] >> (i & 7)) & 1u : 0;
+// A reply ID gets both adjustments, even if it also appeared in the
+// prompt. Prompt-only IDs get the repetition penalty just once.
+static inline int marked(const uint8_t *bits, uint32_t id) {
+  return bits && (bits[id >> 3] & (1u << (id & 7)));
+}
+
+static inline uint32_t target_key(const uint16_t *logits, const uint8_t *seen,
+                                  const uint8_t *prompt, uint32_t i) {
+  uint32_t shift = i & 7;
+  uint32_t bank = seen ? (seen[i >> 3] >> shift) & 1u : 0;
+  if (prompt) {
+    uint32_t present = (prompt[i >> 3] >> shift) & 1u;
+    bank += (present & ~bank) * PROMPT_ONLY;
+  }
   return logits[i] | (bank << 16);
 }
 
@@ -91,7 +101,7 @@ static void scatter(qd_target_row row, const uint8_t *seen, uint32_t groups, uin
     start += count;
   }
   // Narrow nuclei leave most blocks with no score in the retained
-  // range. Test raw codes in parallel before reading any presence bits.
+  // range. Test raw codes in parallel before reading the history.
   for (uint32_t at = 0; at < v;) {
     uint32_t end = v;
     if (kept < v / 32 && v - at >= 32) {
@@ -105,7 +115,7 @@ static void scatter(qd_target_row row, const uint8_t *seen, uint32_t groups, uin
       end = at + 32;
     }
     for (; at < end; ++at) {
-      qd_candidate bin = bins[target_key(row.logits, seen, at)];
+      qd_candidate bin = bins[target_key(row.logits, seen, row.prompt, at)];
       if (bin.id == UINT32_MAX)
         continue;
       uint32_t pos = (uint32_t)p[bin.id]++;
@@ -115,15 +125,83 @@ static void scatter(qd_target_row row, const uint8_t *seen, uint32_t groups, uin
   }
 }
 
+// Ignore padding in the last byte, including any bits set by a caller.
+static inline uint32_t history_word(const uint8_t *bits, uint32_t left) {
+  if (left >= 32)
+    return bits[0] | (uint32_t)bits[1] << 8 | (uint32_t)bits[2] << 16 |
+           (uint32_t)bits[3] << 24;
+  uint32_t word = 0;
+  for (uint32_t i = 0; i < left; i += 8)
+    word |= (uint32_t)*bits++ << i;
+  return word & ((1u << left) - 1);
+}
+
+// Tally just the marked IDs of a 32-token block in one penalty class.
+static inline void count_marked(qd_candidate *bins, const uint16_t *logits, uint32_t mask) {
+  if (mask == UINT32_MAX) {
+    for (uint32_t i = 0; i < 32; ++i)
+      ++bins[logits[i]].id;
+    return;
+  }
+  while (mask)
+    ++bins[logits[qs_take(&mask)]].id;
+}
+
+// Start with one total per raw BF16 code. Split out reply and prompt-only
+// counts by walking the two bitsets. Only codes present in this row need
+// counters in the other banks. At most 'keys' distinct entries fit in c.
+static uint32_t count_scores(qd_target_row row, const uint8_t *seen, uint32_t keys) {
+  uint32_t v = row.vocab;
+  qd_candidate *c = row.c, *bins = c + v;
+  memset(bins, 0, BF16_VALUES * sizeof *bins);
+  uint32_t groups = 0;
+  for (uint32_t i = 0; i < v; ++i) {
+    uint32_t key = row.logits[i];
+    if (!bins[key].id++)
+      c[groups++].id = key;
+  }
+  if (seen) {
+    for (uint32_t g = 0; g < groups; ++g) {
+      uint32_t key = c[g].id;
+      bins[key + SEEN * BF16_VALUES].id = 0;
+      if (row.prompt)
+        bins[key + PROMPT_ONLY * BF16_VALUES].id = 0;
+    }
+    for (uint32_t i = 0; i < v;) {
+      uint32_t n = v - i < 32 ? v - i : 32;
+      uint32_t reply = history_word(seen + (i >> 3), n);
+      count_marked(bins + SEEN * BF16_VALUES, row.logits + i, reply);
+      if (row.prompt) {
+        uint32_t prompt = history_word(row.prompt + (i >> 3), n);
+        count_marked(bins + PROMPT_ONLY * BF16_VALUES, row.logits + i, prompt & ~reply);
+      }
+      i += n;
+    }
+    // Subtract each class once per code. A raw count can fall to zero.
+    uint32_t distinct = groups;
+    for (uint32_t g = 0; g < distinct; ++g) {
+      uint32_t key = c[g].id;
+      for (uint32_t j = key + BF16_VALUES; j < keys; j += BF16_VALUES) {
+        if (bins[j].id) {
+          c[groups++].id = j;
+          bins[key].id -= bins[j].id;
+        }
+      }
+    }
+  }
+  return groups;
+}
+
 // Rank distinct scores, compute the exact retained length, then scatter
 // just those IDs. Unlike the stream sampler a draft may need the entire
 // normalized prefix for a residual draw. Return zero to use the full sort.
 static uint32_t grouped(qd_target_row row, uint32_t k) {
   const qd_engine_sampling *s = row.sample;
-  uint32_t v = row.vocab, keys = s->presence ? 131072 : 65536;
+  uint32_t v = row.vocab;
+  uint32_t keys = row.prompt ? SCORE_KEYS : (1 + (s->presence != 0)) * BF16_VALUES;
   if (v < keys || s->min_p > 1)
     return 0;
-  const uint8_t *seen = s->presence ? row.seen : NULL;
+  const uint8_t *seen = penalized(s) ? row.seen : NULL;
   qd_candidate *c = row.c, *bins = c + v;
   double *p = row.probs;
   // Sorting the groups needs two lists of at most v/2 candidates.
@@ -138,20 +216,23 @@ static uint32_t grouped(qd_target_row row, uint32_t k) {
     }
     seen = copy;
   }
-  memset(bins, 0, keys * sizeof *bins);
-  uint32_t groups = 0;
-  for (uint32_t i = 0; i < v; ++i) {
-    uint32_t key = target_key(row.logits, seen, i);
-    if (bins[key].id++)
+  uint32_t groups = count_scores(row, seen, keys);
+  uint32_t active = 0;
+  for (uint32_t g = 0; g < groups; ++g) {
+    uint32_t key = c[g].id;
+    if (!bins[key].id)
       continue;
-    float score = bf16(row.logits[i]);
-    if (key >= 65536)
-      score -= s->presence;
-    if (!isfinite(score) || groups == v / 2)
+    float score = bf16((uint16_t)key);
+    if (key >= BF16_VALUES)
+      score = penalize(s, score, key >> 16);
+    if (!isfinite(score))
       return 0;
-    c[groups++] = (qd_candidate){score, key};
+    c[active++] = (qd_candidate){score, key};
   }
-  order_all(c, c + groups, groups, s->presence != 0);
+  groups = active;
+  if (groups > v / 2)
+    return 0;
+  order_all(c, c + groups, groups, penalized(s));
 
   double mass = 0;
   uint32_t kept = prefix_mass(row, groups, k, &mass);
@@ -235,23 +316,30 @@ static uint32_t filtered(const qd_engine_sampling *s, const qd_candidate *c,
   return n;
 }
 
+// For a single ID include the accepted part of the current block without
+// changing the history that the other rows and the GPU still use.
+static inline float adjust(qd_target_row row, float value, uint32_t id) {
+  if (marked(row.seen, id) || contains(row.intra, row.intra_n, id))
+    return penalize(row.sample, value, SEEN);
+  if (marked(row.prompt, id))
+    return penalize(row.sample, value, PROMPT_ONLY);
+  return value;
+}
+
 enum { SMALL = 256 };
 
 // A grammar restricts the candidate set before every probability filter.
 static uint32_t allowed_dist(qd_target_row row) {
   const qd_engine_sampling *s = row.sample;
-  const float penalty = s->presence;
   uint32_t n = 0;
-  if (!(s->temperature > 0) || !isfinite(s->temperature) || !isfinite(penalty) ||
-      !row.logits || (penalty && !row.seen))
+  if (!row.logits || (penalized(s) && !row.seen))
     return 0;
   const uint32_t k = s->top_k;
   qs_ids ids = {.mask = row.allowed, .vocab = row.vocab};
   for (uint32_t i = qs_next(&ids); i < row.vocab; i = qs_next(&ids)) {
     float value = bf16(row.logits[i]);
-    if (penalty && ((row.seen[i >> 3] & (1u << (i & 7))) ||
-                    contains(row.intra, row.intra_n, i)))
-      value -= penalty;
+    if (penalized(s))
+      value = adjust(row, value, i);
     if (!isfinite(value))
       return 0;
     if (k && k <= SMALL)
@@ -260,7 +348,7 @@ static uint32_t allowed_dist(qd_target_row row) {
       row.c[n++] = (qd_candidate){value, i};
   }
   if (!k || k > SMALL) {
-    order_all(row.c, row.c + row.vocab, n, penalty != 0);
+    order_all(row.c, row.c + row.vocab, n, penalized(s));
     if (k && k < n)
       n = k;
   }
@@ -268,19 +356,25 @@ static uint32_t allowed_dist(qd_target_row row) {
 }
 
 uint32_t qd_target_dist(qd_target_row row) {
+  const qd_engine_sampling *s = row.sample;
+  if (!(s->temperature > 0) || !isfinite(s->temperature) ||
+      !isfinite(s->presence) || !row.vocab || !isfinite(s->repetition) ||
+      (s->repetition != 0 && s->repetition < 1))
+    return 0;
+  if (s->repetition > 1) {
+    if (!row.prompt || !row.seen)
+      return 0;
+  } else {
+    row.prompt = NULL;
+  }
   if (row.allowed)
     return allowed_dist(row);
-  const qd_engine_sampling *s = row.sample;
   uint32_t vocab = row.vocab, intra_n = row.intra_n;
   const uint16_t *logits = row.logits;
-  const uint8_t *seen = row.seen;
   const uint32_t *intra = row.intra, *ids = row.ids;
   const float *values = row.values;
   qd_candidate *c = row.c;
   double *probs = row.probs;
-  if (!(s->temperature > 0) || !isfinite(s->temperature) ||
-      !isfinite(s->presence) || !vocab)
-    return 0;
   const float penalty = s->presence;
   const uint32_t k = s->top_k && s->top_k < vocab ? s->top_k : vocab;
   // Keep only a small winning set when k is bounded. This also avoids
@@ -309,7 +403,7 @@ uint32_t qd_target_dist(qd_target_row row) {
       return kept;
     n = 0;
   }
-  if (!logits || (penalty && !seen))
+  if (!logits || (penalty && !row.seen))
     return 0;
   if (k > SMALL) {
     uint32_t kept = grouped(row, k);
@@ -340,9 +434,8 @@ uint32_t qd_target_dist(qd_target_row row) {
       // make a tie or a lower score outrank an existing winner.
       if (k <= SMALL && n == k && penalty >= 0 && value <= c[n - 1].logit)
         continue;
-      if (penalty && ((seen[i >> 3] & (1u << (i & 7))) ||
-                      contains(intra, intra_n, i))) {
-        value -= penalty;
+      if (penalized(s)) {
+        value = adjust(row, value, i);
         if (!isfinite(value))
           return 0;
       }
@@ -353,7 +446,7 @@ uint32_t qd_target_dist(qd_target_row row) {
     }
   }
   if (k > SMALL) {
-    order_all(c, c + vocab, n, penalty != 0);
+    order_all(c, c + vocab, n, penalized(s));
     if (n > k)
       n = k;
   }

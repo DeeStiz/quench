@@ -10,9 +10,6 @@ typedef struct {
   uint32_t id;
 } cand;
 
-// An ID is unseen, gets every enabled penalty, or gets repetition alone.
-enum { UNSEEN, SEEN, PROMPT_ONLY, SCORE_BANKS };
-
 struct qs_sampler {
   uint32_t vocab;
   qd_engine_sampling options;
@@ -27,18 +24,6 @@ struct qs_sampler {
   cand *merge;     // per-bank group lists when a penalty splits keys
 };
 
-// Whether seen IDs score differently from the rest.
-static inline int penalized(const qd_engine_sampling *o) {
-  return o->presence != 0 || o->repetition != 1;
-}
-
-// The logit of an ID that has occurred. It never rises when presence >= 0.
-static inline float penalize(const qd_engine_sampling *o, float l, uint32_t seen) {
-  if (o->repetition != 1)
-    l = l < 0 ? l * o->repetition : l / o->repetition;
-  return seen == SEEN ? l - o->presence : l;
-}
-
 // Descending probability, then ascending ID.
 static inline int before(const cand *a, const cand *b) {
   // Both tests are cheap. Evaluate them together on each heap level.
@@ -49,8 +34,6 @@ static inline int compare(const void *x, const void *y) {
   const cand *a = x, *b = y;
   return before(a, b) ? -1 : before(b, a) ? 1 : 0;
 }
-
-enum { BF16_VALUES = 1u << 16, SCORE_KEYS = SCORE_BANKS * BF16_VALUES };
 
 // With either penalty alone, every penalized ID uses the SEEN bank.
 // Only with both penalties do prompt-only IDs need their own bank.
