@@ -368,6 +368,8 @@ static const example k_tagged[] = {
       P("a", "\xc3\xa9"), P("a", "a\r")}},
     {OBJECT("\"a\":{\"type\":\"string\",\"minLength\":1}", ""),
      {"", P("a", "x"), P("a", "\n</p"), P("a", "\n"), P("a", "long\ntext\n</p\n")}, {P("a", "")}},
+    {OBJECT("\"a\":{\"oneOf\":[{\"const\":\"ab\"},{\"enum\":[\"abc\",4]}]}", "\"a\""),
+     {P("a", "ab"), P("a", "abc"), P("a", "4")}, {P("a", "a"), P("a", "5"), P("a", "abcd")}},
     {OBJECT("\"m\":{\"enum\":[\"fast\",\"a \\\"b\\\"\",null]},\"k\":{\"const\":3}", "\"m\",\"k\""),
      {P("m", "fast") P("k", "3"), P("m", "a \"b\"") P("k", "3"), P("m", "null") P("k", "3")},
      {P("m", "\"fast\"") P("k", "3"), P("m", "fas") P("k", "3"), P("m", "fast") P("k", "4"),
@@ -415,6 +417,8 @@ static const example k_marked[] = {
      {"{b:1}", "{A:\7x\7,b:1}", "{A:\7\7,b:1,c.d-e:true}"},
      {"{}", "{b: 1}", "{b:1,A:\7x\7}", "{\"b\":1}", "{b:1,}", "{b:1,x:2}", "{ b:1}"}},
     {"{\"type\":\"object\"}", {"{}", "{a:{b:[1,\7x\7,null,{}]},c_1:-2.5e3}"}, {"{:1}", "{a b:1}", "{a:x}"}},
+    {"{\"oneOf\":[{\"const\":\"red\"},{\"enum\":[\"redder\",false]}]}",
+     {"\7red\7", "\7redder\7", "false"}, {"red", "\7red", "\7red\7der", "true"}},
     {"{\"enum\":[\"a\",\"b\\\"\",2,true,null]}", {"\7a\7", "\7b\"\7", "2", "true", "null"}, {"a", "\7c\7", "3"}},
     {"{\"type\":\"string\",\"minLength\":2,\"maxLength\":3}", {"\7ab\7", "\7<|\7", "\7<|\"\7", "\7\xc3\xa9<<\7"},
      {"\7a\7", "\7abcd\7", "\7\7"}},
@@ -465,6 +469,8 @@ static const struct {
      "a string length above 13107 is not supported (at #/properties/a)"},
     {MARKED, OBJECT("\"a b\":{}", ""),
      "this model's tool calls cannot name a property \"a b\" (at #/properties)"},
+    {MARKED, "{\"anyOf\":[{\"const\":1},{\"const\":[2]}]}",
+     "a list or an object in \"const\" is not supported for this model (at #/anyOf/1)"},
     {MARKED, "{\"enum\":[[1]]}", "a list or an object in \"enum\" is not supported for this model (at #)"},
 };
 

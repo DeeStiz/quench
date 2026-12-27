@@ -47,6 +47,7 @@ struct qjs_builder {
 static inline int qjs_is_plain(const qjs_builder *b) { return b->stop && b->mark == QG_NONE; }
 
 const json_t *qjs_follow_refs(qjs_builder *b, const json_t *schema);
+int qjs_type_allows(const json_t *schema, const json_t *v);
 
 // ---- json_index.c -----------------------------------------------------------
 
@@ -55,12 +56,16 @@ int qjs_index_rule(qjs_builder *b, const json_t *schema, uint32_t *rule);
 void qjs_clear_index(qjs_builder *b);
 int qjs_names_it(const json_t *list, const char *name);
 // On entry first is zero for all rows. On return first and next form
-// ordered lists of object choices that may overlap.
+// ordered lists of choices that may overlap.
 typedef struct {
   const json_t *schema;
   uint32_t first, next;
 } qjs_group;
-void qjs_group_objects(qjs_builder *b, qjs_group *rows, uint32_t n);
+void qjs_group_choices(qjs_builder *b, qjs_group *rows, uint32_t n);
+// A const takes precedence over an enum. Both may be present.
+static inline size_t qjs_value_count(const json_t *schema) {
+  return json_object_get(schema, "const") ? 1 : json_array_size(json_object_get(schema, "enum"));
+}
 int qjs_same_value(const json_t *x, const json_t *y);
 // True if the const/enum constraints have no common value, -1 on failure.
 int qjs_disjoint(qjs_builder *b, const json_t *x, const json_t *y);

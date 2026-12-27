@@ -286,6 +286,42 @@ def formats():
     return failures
 
 
+def finite_choices():
+    """A strict union of constants or enums keeps each branch's checks."""
+    options = [{"const": x} for x in ["red", "blue", False, 0, 1, "1", None]]
+    names = [{"const": f"item{i}"} for i in range(20)]
+    permitted = [{"type": "integer", "enum": [i, "other"]} for i in range(20)]
+    lists = [{"enum": [2 * i, 2 * i + 1]} for i in range(5000)]
+    prefix = "x" * 550
+    long = [{"const": prefix + str(i)} for i in range(2100)]
+    cases = [
+        ({"oneOf": options}, ['"red"', '"blue"', "false", "0", "1", '"1"', "null", "true", "2"], "111111100"),
+        ({"oneOf": names + [{"enum": [2**53, 0]}, {"const": 2**53 + 1}]},
+         [str(2**53), str(2**53 + 1), str(2**53 + 2), '"item19"'], "1101"),
+        ({"oneOf": names + [{"enum": ["item19", "item3"]}]}, [], 'refused: "oneOf" choices 3 and 20 '),
+        ({"oneOf": permitted + [{"const": "other"}]}, ['"other"', "19", "20"], "110"),
+        ({"oneOf": permitted + [{"const": 4.0}]}, [], 'refused: "oneOf" choices 4 and 20 '),
+        ({"oneOf": [{"type": "integer", "enum": list(range(i, 20, 2)) + ["x"]} for i in range(2)]},
+         ["4", "5", '"x"'], "110"),
+        ({"oneOf": [{"const": [1]}, {"const": {"k": [2]}}, {"enum": [3, 3.0, 4]}]},
+         ["[1]", '{"k":[2]}', "3", "4", "5"], "11110"),
+        ({"$defs": {"v": {"const": 2}}, "oneOf": [{"$ref": "#/$defs/v"}, {"const": 1}]},
+         ["1", "2", "3"], "110"),
+        ({"anyOf": names + [{"const": 4, "enum": [5]}]}, [],
+         'refused: "const" leaves no value to choose (at #/anyOf/20)'),
+        ({"oneOf": names + [{"const": 4, "minimum": 5}]}, [],
+         'refused: "minimum" next to "const" is not supported (at #/oneOf/20)'),
+    ]
+    for x, y in [(0, -0.0), (2**53, float(2**53)), ({"a": 1, "b": [2]}, {"b": [2.0], "a": 1.0})]:
+        cases.append(({"oneOf": [{"const": x}, {"const": y}]}, [], 'refused: "oneOf" choices 0 and 1 '))
+    for key in ("oneOf", "anyOf"):
+        # Separate parses once lost later values. Separate rules also
+        # exhausted the place limit before sharing long prefixes.
+        cases.append(({key: lists}, ["0", "4096", "9999", "10000"], "1110"))
+        cases.append(({key: long}, [json.dumps(prefix + i) for i in ("0", "2099", "2100")], "110"))
+    return cases
+
+
 def indexed_choices():
     """The accelerated rule and enum lookups must preserve the schema language."""
     def tag(values):
@@ -361,6 +397,7 @@ def indexed_choices():
     # Combining branches may not bypass schema validation or whitespace.
     cases.append(({"anyOf": grid[:256] + [{"type": "string", "not": {}}]},
                   [], 'refused: "not" is not supported (at #/anyOf/256)'))
+    cases.extend(finite_choices())
     lines = "".join(json.dumps([schema, texts]) + "\n" for schema, texts, _ in cases)
     result = subprocess.run([sys.argv[1], "accept"], input=lines, capture_output=True, text=True, check=True)
     errors = []
