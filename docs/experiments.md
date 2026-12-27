@@ -2,6 +2,72 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Where time goes when switching models
+
+**The file cache explains most of the gap.** On December 27 the
+unmodified Qwen4 MTP server took 4.814 s to the first streamed
+delta when the destination files were cold and 0.413 s when
+switching back from Qwen3 0.6B. It took 4.644 s when switching
+back in the [three-model rotation](archive/adapter-qualification.md#switching-costs).
+The sum of the three models' planned weights alone exceeds this
+Mac's 48 GiB.
+
+[Instrumented rotation](benchmarks.md#separating-a-model-switch-from-the-first-reply),
+second visit with cached tokenizers. The first five times are
+seconds. The last column is from a separate stock process.
+
+| Target | Close | Engine open | Inside residency calls | Engine first ID | First delta | Disk GiB | Page-ins | Stock first delta (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Inkling | 0.095 | 3.808 | 3.720 | 0.067 | 4.034 | 15.42 | 15,758 | 4.027 |
+| Qwen4 | 0.090 | 4.479 | 4.353 | 0.058 | 4.686 | 18.16 | 18,815 | 4.644 |
+| Nemotron-H | 0.123 | 3.753 | 3.706 | 0.057 | 3.955 | 15.46 | 15,829 | 4.010 |
+
+On these returns, planning and tokenizer lookup together took
+less than 0.1 ms per switch. File mapping and wrapping the
+mappings in buffers took under 3 ms. There were no new pipelines
+in the batch compile calls. The warm command itself took under 4 ms.
+The wait is mostly in committing and requesting [Metal residency](https://developer.apple.com/documentation/metal/simplifying-gpu-resource-management-with-residency-sets).
+That can happen inside either binding or prewarm, as subsequent
+allocations cause another commit. Selecting Qwen4 explicitly on
+the stock server brought the first delta after selection to 56 ms.
+Including selection, the client still waited 4.565 s.
+
+**A read hint helped in one case and hurt in two.** We tested all
+the large mapped ranges, instead of the [first 128 MiB](archive/adapter-qualification.md#switch-read-ahead-trial)
+of each. Sequential access advice barely moved the two cold pilots.
+Speculative reads returned 26 errors on cold Qwen4 and were dropped.
+Only vector advisory reads (`F_RDADVISEV`) went on to paired trials.
+
+[Six alternating pairs](../benchmarks/model-switch-2026-12-27.csv),
+Qwen3 0.6B → Qwen4 → Qwen3 → Qwen4, median seconds on Qwen4.
+
+| Visit | Hint | Plan | Engine open | Advisory read | Residency | First delta | Page-ins |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Cold | Off | 0.763 | 4.532 | 0 | 4.403 | 5.438 | 20,788 |
+| Cold | On | 0.758 | 2.023 | 1.527 | 0.362 | 2.933 | 1,107 |
+| Return | Off | <0.001 | 0.274 | 0 | 0.157 | 0.338 | 0 |
+| Return | On | <0.001 | 0.303 | 0.035 | 0.153 | 0.368 | 0 |
+
+At most one 16 KiB page was still cached on each cold visit. Each
+read 20.06 GiB during replacement. The advisory version was faster
+on all six cold visits and slower on all six returns with over
+20 GiB cached. Across the full three-request process, median wall
+time fell from 7.945 to 5.472 s, CPU rose from 3.418 to 3.460 s,
+and peak RSS was 456 vs 455 MiB. RSS misses file-backed weights.
+
+When rotating the three large models, advising increased bytes
+read on every return. Inkling read 27.96 GiB, Qwen4 32.29 and
+Nemotron-H 29.61. First deltas took 4.583, 5.356 and 4.798 s.
+A lower page-in count alone can hide extra reads. Drop the
+unconditional hint. A replacement has to avoid both wasted warm
+work and repeated reads when the models compete for file cache.
+
+All 93 timed requests (640 output IDs) matched within model,
+including text, finish, draft counts and prompt hashes.
+Temperature stayed nominal, pressure normal and swap-outs zero. The separate
+[adapter test](../tests/adapter_switch_test.py) passed, including
+recovery from two attempts to open a missing model.
+
 ## Gemma 4 on twelve fixed continuations
 
 **Keep the decode kernels as they are, including the [raw-text

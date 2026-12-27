@@ -97,7 +97,7 @@ This is the only list of open work. When an item ships or is dropped, delete it 
 - **Qwen3.8 27B verify blocks.** With its [draft model](server-api.md#qwen38-27b-with-a-dflash2-draft), most of the time goes to checking proposals on the row kernels, which repeat a one-row step's bits. A 16-row tile on matrix units, as Muse Glimmer has, could be cheaper: the existing 64-row one would not be. Replies could then differ from plain decoding at near ties, so judge it by the [decode accuracy check](experiments.md#december-22-2026-qwen35-decode-kernels).
 - **LFM3-VL drafts.** Three [draft ideas](experiments.md#december-22-2026-lfm3-vl-and-its-dflash2-draft) are untested.
 - **Dust 9B prefill (`O6`).** Its BF16 projections still use the row kernels. A matrix-unit version is the remaining lead.
-- **Model switching (`O3`).** Opening Qwen4 takes 0.50 s, but a switch over HTTP takes 4.65–5.47 s. Time each phase of one switch.
+- **Model switching (`O3`).** [Most of the wait](experiments.md#where-time-goes-when-switching-models) is in residency calls. Try to read ahead only on cold mappings and avoid reading the same weights twice when switching between large models.
 - **When a workload needs them.** Trellis prefill that expands each layer once per chunk (`Q4`), and lossless packing of Glimmer's weights (`G8`).
 
 ### Memory and hardware
