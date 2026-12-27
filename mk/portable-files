@@ -16,10 +16,12 @@ src/logit_sampler.c
 src/logit_sampler.h
 src/score_groups.c
 src/sampler_internal.h
+src/sampling_math.h
 src/token_mask.h
 mk/sampling.mk
 tests/logit_sampler_test.c
 tests/logit_sampler_bench.c
+tests/target_sampler_bench.c
 src/stage_session.h
 src/tuning.h
 src/optimization_apply.h
@@ -336,6 +338,7 @@ src/conversation_park.h
 mk/qwen35_formats.mk
 mk/conversation_park.mk
 src/target_sampling.c
+src/target_order.c
 src/q4_kv_store.c
 src/q4_kv_store.h
 tests/q4_kv_scale_test.c

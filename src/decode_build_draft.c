@@ -121,7 +121,10 @@ static uint32_t emit_head(qd_model *m, uint32_t offset, uint32_t rows,
   // Estimate the next target residual from the change in mixer output.
   // This scratch result feeds only a subsequent draft. Verification and
   // accepted history still use the actual trunk outputs.
-  if (correct_next && !m->sampling_mode && !m->error[0]) {
+  // Unpenalized top-1 has the same target and draft choices as greedy.
+  // Correct its next draft too, keeping the sampled verification schedule.
+  int greedy = !m->sampling_mode || (m->sample.top_k == 1 && !m->sample.presence);
+  if (correct_next && greedy && !m->error[0]) {
     hyper_out target = qd_db_hyper_block(m, &m->mixer, hidden, NULL, 0, 0, 0);
     uint32_t next = qd_db_alloc(m, STREAMS * 2);
     FLAT(m, "mtp_correct_residual", B(hidden, mixer.mixed, target.mixed, next),

@@ -682,14 +682,26 @@ static void rows_mtp_route(const spec *s) {
   CHECK(qd_model_rows_mtp(model, "rows-mtp", 2, 1, 0), "no depth-two opt-in");
   CHECK(!matrix_ops(7, "qt_") && matrix_ops(3, "moe_routed_down_parallel") == s->layers,
         "wrong rows-mtp verify route");
-  for (uint32_t n = 1; n <= 2; ++n) {
-    qd_block b = {.predicts = n, .predict_offset = 1028, .vocab_limit = 32768};
-    uint32_t count, starts[8], segments, corrections = 0;
-    if (qd_build_block(model, &b, ops, TEST_MAX_OPS, &count, starts, &segments))
-      die("rows-mtp predictions");
-    for (uint32_t i = 0; i < count; ++i)
-      corrections += !strcmp(ops[i].kernel, "mtp_correct_residual");
-    CHECK(corrections == n - 1, "wrong correction count for %u predictions", n);
+  const qd_sampling modes[] = {
+      {0},
+      {.temperature = 1, .top_k = 1},
+      {.temperature = .7f, .top_k = 1, .presence = .5f},
+      {.temperature = .7f, .top_k = 20, .top_p = .95f},
+  };
+  for (size_t mode = 0; mode < sizeof modes / sizeof *modes; ++mode) {
+    qd_model_sampling_mode(model, 1, &modes[mode]);
+    for (uint32_t n = 1; n <= 2; ++n) {
+      qd_block b = {.predicts = n, .predict_offset = 1028, .vocab_limit = 32768};
+      uint32_t count, starts[8], segments, corrections = 0, draws = 0;
+      if (qd_build_block(model, &b, ops, TEST_MAX_OPS, &count, starts, &segments))
+        die("rows-mtp predictions");
+      for (uint32_t i = 0; i < count; ++i) {
+        corrections += !strcmp(ops[i].kernel, "mtp_correct_residual");
+        draws += !strcmp(ops[i].kernel, "vocab_topk_sample");
+      }
+      CHECK(corrections == (mode <= 1 ? n - 1 : 0) && draws == (mode ? n : 0),
+            "mode %zu, %u predictions: %u corrections and %u draws", mode, n, corrections, draws);
+    }
   }
   close_model();
 }

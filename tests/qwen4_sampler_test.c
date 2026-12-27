@@ -89,9 +89,10 @@ static void compare_filters(void) {
         while (keep < k && mass < sum * s.top_p && w[keep] >= s.min_p)
           mass += w[keep++];
         for (int gpu = 0; gpu <= 1; ++gpu) {
-          uint32_t n = qd_target_dist(&s, V, logits, seen, intra, m,
-                                      gpu ? scores : NULL, gpu ? ids : NULL,
-                                      candidates, probs);
+          qd_target_row row = {.sample = &s, .vocab = V, .logits = logits, .seen = seen,
+                               .intra = intra, .intra_n = m, .values = gpu ? scores : NULL,
+                               .ids = gpu ? ids : NULL, .c = candidates, .probs = probs};
+          uint32_t n = qd_target_dist(row);
           assert(n == keep);
           for (uint32_t i = 0; i < n; ++i) {
             assert(candidates[i].id == all[i].id);
@@ -100,6 +101,64 @@ static void compare_filters(void) {
         }
       }
   puts("528 CPU and GPU-shortlist comparisons matched the full-sort oracle");
+}
+
+// The large-row path sorts groups of scores. Compare each retained
+// candidate and its probability with an independent sort of all IDs.
+static void compare_groups(void) {
+  enum { V = 131075 }; // two BF16 tables plus a partial block
+  qd_candidate *all = malloc(V * sizeof *all);
+  double *p = malloc(V * sizeof *p);
+  assert(all && p);
+  uint32_t intra[] = {3, 6, 3, V - 1};
+  qd_sampling s = {.temperature = .7f};
+  qd_target_row row = {.sample = &s, .vocab = V, .logits = logits, .seen = seen,
+                       .intra = intra, .intra_n = 4, .c = candidates, .probs = probs};
+  memset(seen, 0xaa, sizeof seen);
+  const float penalties[] = {0, 1, -1, .875f};
+  const uint32_t widths[] = {0, 20, 257, 2049, V};
+  for (unsigned a = 0; a < sizeof penalties / sizeof *penalties; ++a) {
+    s.presence = penalties[a];
+    for (uint32_t i = 0; i < V; ++i) {
+      // Even and odd codes tie across banks for a penalty of one.
+      float value = (int)((i / 2) % 47) * .25f - 5 + (i & 1);
+      logits[i] = pack(i < 2 ? (i ? 0.f : -0.f) : value);
+      int hit = (i & 1) || i == 6 || i == V - 1;
+      all[i] = (qd_candidate){bf16(logits[i]) - (hit ? s.presence : 0), i};
+    }
+    qsort(all, V, sizeof *all, descending);
+    for (unsigned b = 0; b < sizeof widths / sizeof *widths; ++b) {
+      s.top_k = widths[b];
+      s.top_p = b == 4 ? 1 : b == 2 ? .5f : .95f;
+      s.min_p = b == 3 ? .35f : 0;
+      uint32_t k = s.top_k ? s.top_k : V;
+      double sum = 0, mass = 0;
+      for (uint32_t i = 0; i < k; ++i)
+        sum += p[i] = exp((double)(all[i].logit - all[0].logit) / s.temperature);
+      uint32_t n = 0;
+      while (n < k && (s.top_p == 1 || mass < sum * s.top_p) && p[n] >= s.min_p)
+        mass += p[n++];
+      assert(qd_target_dist(row) == n && seen[0] == 0xaa);
+      double inv = 1. / mass;
+      for (uint32_t i = 0; i < n; ++i) {
+        assert(candidates[i].id == all[i].id && candidates[i].logit == all[i].logit);
+        assert(probs[i] == p[i] * inv);
+      }
+    }
+  }
+  s = (qd_sampling){.temperature = 1, .top_k = 20};
+  // A raw range check must never hide either sign of nonfinite value.
+  for (uint32_t i = 0; i < V; ++i)
+    logits[i] = pack(i < 64 ? 5 : -1);
+  logits[V - 32] = pack(-INFINITY);
+  assert(!qd_target_dist(row));
+  logits[V - 32] = pack(NAN);
+  assert(!qd_target_dist(row));
+  s.top_k = 0;
+  assert(!qd_target_dist(row));
+  free(p);
+  free(all);
+  puts("large target rows matched full-sort IDs, logits and probabilities");
 }
 
 // Draws among the allowed IDs, against a qsort of those alone.
@@ -246,8 +305,10 @@ static void compare_draws(uint32_t vocab, uint32_t k) {
   qd_candidate *sorted = malloc(2 * (size_t)vocab * sizeof *sorted);
   double *w = malloc((size_t)vocab * sizeof *w);
   assert(sorted && w);
-  uint32_t n = qd_target_dist(&s, vocab, logits, seen, NULL, 0, NULL, NULL,
-                              sorted, w);
+  qd_target_row reference = row;
+  reference.c = sorted;
+  reference.probs = w;
+  uint32_t n = qd_target_dist(reference);
   assert(n == (k ? k : vocab));
   assert(qd_target_pick(row, &q, .87, 0) == 42);
   for (int residual = 0; residual <= 1; ++residual) {
@@ -295,11 +356,12 @@ int main(void) {
   logits[VOCAB - 1] = pack(1);
   uint32_t winner = qd_decoder_draw(d, logits, 0);
   printf("top-1 on a flat row: %u (expected %u)\n", winner, VOCAB - 1);
+  qd_target_row sample = {.sample = &d->sample, .vocab = VOCAB, .logits = logits, .seen = seen,
+                          .values = scores, .ids = ids, .c = candidates, .probs = probs};
   uint32_t n;
   uniform(0);
   d->sample.top_k = 0;
-  n = qd_target_dist(&d->sample, VOCAB, logits, seen, NULL, 0, scores, ids,
-                     candidates, probs);
+  n = qd_target_dist(sample);
   printf("unrestricted support: %u (expected %u)\n", n, VOCAB);
   assert(winner == VOCAB - 1 && n == VOCAB);
   assert(probs[0] == 1.0 / VOCAB && probs[n - 1] == probs[0]);
@@ -309,39 +371,37 @@ int main(void) {
   logits[0] = pack(0);
   scores[0] = 0;
   d->sample.top_p = .8f;
-  n = qd_target_dist(&d->sample, VOCAB, logits, seen, NULL, 0, scores, ids,
-                     candidates, probs);
+  n = qd_target_dist(sample);
   double mass = 1 + (VOCAB - 1) * exp(-13.);
   uint32_t nucleus = 1 + (uint32_t)ceil((d->sample.top_p * mass - 1) / exp(-13.));
   assert(n == nucleus && candidates[n - 1].id == n - 1);
   d->sample.min_p = .01f;
-  n = qd_target_dist(&d->sample, VOCAB, logits, seen, NULL, 0, scores, ids,
-                     candidates, probs);
+  n = qd_target_dist(sample);
   assert(n == 1 && fabs(probs[0] - 1) < 1e-10);
 
   // The known nucleus fits, even at the maximum possible tail mass.
   // Without proof, a missing full row must fail instead of silently clipping.
   d->sample = (qd_sampling){.temperature = 1, .top_p = .85f, .top_k = 100};
-  assert(qd_target_dist(&d->sample, VOCAB, NULL, seen, NULL, 0, scores, ids,
-                        candidates, probs) == 1);
+  sample.logits = NULL;
+  assert(qd_target_dist(sample) == 1);
   d->sample.top_k = 0;
-  assert(!qd_target_dist(&d->sample, VOCAB, NULL, seen, NULL, 0, scores, ids,
-                         candidates, probs));
+  assert(!qd_target_dist(sample));
 
   // Penalizing the old best can promote the 65th candidate. Break ties by ID.
   uniform(-1);
   uint32_t within[] = {0};
+  sample.logits = logits;
+  sample.intra = within;
+  sample.intra_n = 1;
   d->sample = (qd_sampling){.temperature = 1, .top_k = 64, .presence = 2};
-  n = qd_target_dist(&d->sample, VOCAB, logits, seen, within, 1, scores, ids,
-                     candidates, probs);
+  n = qd_target_dist(sample);
   assert(n == 64 && candidates[0].id == 1 && candidates[63].id == 64);
 
   // A negative penalty can promote a token missing from the GPU shortlist.
   d->sample.top_k = 1;
   d->sample.presence = -2;
   within[0] = VOCAB - 1;
-  n = qd_target_dist(&d->sample, VOCAB, logits, seen, within, 1, scores, ids,
-                     candidates, probs);
+  n = qd_target_dist(sample);
   assert(n == 1 && candidates[0].id == VOCAB - 1);
   mark_seen(d, VOCAB - 1);
   assert(qd_decoder_draw(d, logits, 1) == VOCAB - 1);
@@ -358,6 +418,7 @@ int main(void) {
   d->sample.presence = -INFINITY;
   assert(qd_decoder_draw(d, logits, 0) == VOCAB);
   compare_filters();
+  compare_groups();
   compare_allowed();
   hold_blocks(d);
   free(d);
