@@ -1208,9 +1208,9 @@ select:
   uint32_t stats[5] = {0};
   if (sampling && !plain)
     qd_decoder_seen(d, first);
-  // Plain streaming emits before advancing. An exact prefix hit can emit
-  // from saved host logits without writing the vocabulary buffer.
-  e->plain_scores = plain && source != QD_REUSE_EXACT && qd_model_has_exl3(e->model);
+  // All plain heads write vocab.scores before emitting. An exact prefix
+  // hit can emit from saved host logits without writing that buffer.
+  e->plain_scores = plain && source != QD_REUSE_EXACT;
   q4_preempt_ctx pctx = {q, pk, count, plain};
   qd_decoder_preempt(d, (!q->vision && q->preempt_check && q->turn_out)
                             ? q4_check_preempt

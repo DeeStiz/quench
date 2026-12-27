@@ -528,6 +528,37 @@ static void check_masks(form as, const char *schema) {
   close_machine(&m);
 }
 
+// More than a 16-bit jump's worth of tokens that share a failed prefix.
+// Insert the survivors out of order, including two IDs with the same bytes.
+static const uint8_t *run_bytes(void *context, uint32_t id, size_t *len, int *special) {
+  (void)context;
+  *special = 0;
+  const char *s = id < 2 ? "match" : id == 2 ? "z" : id == 3 ? "ma" : "many";
+  *len = strlen(s);
+  return (const uint8_t *)s;
+}
+
+static void check_long_run(void) {
+  enum { N = 70007 };
+  qg_vocab *v = qg_vocab_new(N, run_bytes, NULL);
+  qg_grammar *g = qg_new();
+  uint32_t rule = qg_rule(g);
+  qg_define(g, rule, qg_or(g, qg_text(g, "match", 5, QG_END),
+                           qg_text(g, "z", 1, QG_END)));
+  char error[100] = "";
+  check(v && !qg_finish(g, rule, error, sizeof error), "prefix run", error);
+  qg_run *run = qg_run_new(g);
+  qg_state state = {0};
+  uint32_t mask[(N + 31) / 32];
+  qg_start(run, &state);
+  check(qg_mask(run, v, &state, mask) == 4 && mask[0] == 15 && !qg_failed(run),
+        "after jumping over a long rejected prefix", "duplicates, shorter word and sibling");
+  qg_state_free(&state);
+  qg_run_free(run);
+  qg_vocab_free(v);
+  qg_free(g);
+}
+
 // Free tokens up to a marker, beside text that may begin at any time.
 static void check_free(void) {
   enum { END = MARKER + 1, OPEN = 300 };
@@ -834,6 +865,7 @@ int main(int argc, char **argv) {
   make_words();
   check_machine();
   check_free();
+  check_long_run();
   check_hostile();
   check_endless();
   check_examples(JSON, k_examples, sizeof k_examples / sizeof *k_examples);

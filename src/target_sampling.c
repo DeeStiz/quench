@@ -1,4 +1,5 @@
 #include "target_sampling.h"
+#include "token_mask.h"
 #include <float.h>
 #include <math.h>
 #include <string.h>
@@ -142,6 +143,8 @@ static uint32_t filtered(const qd_engine_sampling *s, const qd_candidate *c,
   return n;
 }
 
+enum { SMALL = 256 };
+
 uint32_t qd_target_dist(const qd_engine_sampling *s, uint32_t vocab,
                         const uint16_t *logits, const uint8_t *seen,
                         const uint32_t *intra, uint32_t intra_n,
@@ -154,7 +157,6 @@ uint32_t qd_target_dist(const qd_engine_sampling *s, uint32_t vocab,
   const uint32_t k = s->top_k && s->top_k < vocab ? s->top_k : vocab;
   // Keep only a small winning set when k is bounded. This also avoids
   // sorting a full row when an intra-block adjustment needs a rescan.
-  enum { SMALL = 256 };
   uint32_t n = 0;
   // At most intra_n entries can drop below the GPU cutoff. A negative
   // penalty could promote an ID from anywhere outside the shortlist.
@@ -220,20 +222,25 @@ static uint32_t allowed_dist(qd_target_row row) {
   if (!(s->temperature > 0) || !isfinite(s->temperature) || !isfinite(penalty) ||
       !row.logits || (penalty && !row.seen))
     return 0;
-  for (uint32_t i = 0; i < row.vocab; ++i) {
-    if (!(row.allowed[i >> 5] >> (i & 31) & 1u))
-      continue;
+  const uint32_t k = s->top_k;
+  qs_ids ids = {.mask = row.allowed, .vocab = row.vocab};
+  for (uint32_t i = qs_next(&ids); i < row.vocab; i = qs_next(&ids)) {
     float value = bf16(row.logits[i]);
     if (penalty && ((row.seen[i >> 3] & (1u << (i & 7))) ||
                     contains(row.intra, row.intra_n, i)))
       value -= penalty;
     if (!isfinite(value))
       return 0;
-    row.c[n++] = (qd_candidate){value, i};
+    if (k && k <= SMALL)
+      n = insert(row.c, n, k, (qd_candidate){value, i});
+    else
+      row.c[n++] = (qd_candidate){value, i};
   }
-  order_all(row.c, row.c + row.vocab, n, penalty != 0);
-  if (s->top_k && s->top_k < n)
-    n = s->top_k;
+  if (!k || k > SMALL) {
+    order_all(row.c, row.c + row.vocab, n, penalty != 0);
+    if (k && k < n)
+      n = k;
+  }
   return filtered(s, row.c, row.probs, n, n);
 }
 

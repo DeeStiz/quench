@@ -735,9 +735,16 @@ typedef struct {
   uint32_t len, id;
 } entry;
 
+// Sorted tokens sharing a rejected prefix form a contiguous range. Jump
+// to the first shorter common prefix, stopping early on very long runs.
+// len fits because qg_vocab_new limits a token to UINT16_MAX bytes.
+typedef struct {
+  uint16_t len, skip;
+} prefix;
+
 struct qg_vocab {
   entry *sorted;   // ordinary tokens by bytes
-  uint32_t *shared; // bytes each has in common with the one before it
+  prefix *shared;  // common bytes with the previous token and the run to skip
   entry *by_id;
   uint8_t *special; // one bit per ID
   uint32_t count, vocab, longest;
@@ -769,7 +776,7 @@ qg_vocab *qg_vocab_new(uint32_t count, qg_token_bytes bytes, void *context) {
     const uint8_t *b = bytes(context, id, &len, &special);
     if (special)
       v->special[id >> 3] |= (uint8_t)(1u << (id & 7));
-    if (!b || !len || len > 65535 || special)
+    if (!b || !len || len > UINT16_MAX || special)
       continue;
     entry e = {b, (uint32_t)len, id};
     v->by_id[id] = v->sorted[v->count++] = e;
@@ -782,7 +789,16 @@ qg_vocab *qg_vocab_new(uint32_t count, qg_token_bytes bytes, void *context) {
     uint32_t n = a->len < b->len ? a->len : b->len, k = 0;
     while (k < n && a->bytes[k] == b->bytes[k])
       ++k;
-    v->shared[i] = k;
+    v->shared[i].len = (uint16_t)k;
+  }
+  // A run at least this deep can be crossed in a single step. Process
+  // right to left so the next entry already knows how far that is.
+  for (uint32_t i = v->count; i > 1;) {
+    --i;
+    uint32_t j = i + 1;
+    while (j < v->count && j - i < UINT16_MAX && v->shared[j].len >= v->shared[i].len)
+      j += v->shared[j].skip;
+    v->shared[i].skip = (uint16_t)(j - i > UINT16_MAX ? UINT16_MAX : j - i);
   }
   return v;
 }
@@ -863,12 +879,14 @@ uint32_t qg_mask(qg_run *r, const qg_vocab *v, const qg_state *s, uint32_t *allo
   // Walk the sorted tokens as a tree: at[k] is the state after k bytes, and
   // alive is how many bytes of the current path the grammar accepts.
   uint32_t alive = 0;
-  for (uint32_t i = 0; at && i < v->count; ++i) {
-    const entry *e = &v->sorted[i];
-    uint32_t shared = v->shared[i];
-    if (i && shared > alive)
-      continue; // the path already failed inside the shared part
-    uint32_t k = shared;
+  for (uint32_t i = 0; at && i < v->count;) {
+    prefix common = v->shared[i];
+    if (common.len > alive) {
+      i += common.skip; // every intervening token failed at byte alive
+      continue;
+    }
+    const entry *e = &v->sorted[i++];
+    uint32_t k = common.len;
     alive = k;
     while (k < e->len && qg_step(r, k ? &at[k - 1] : s, e->bytes[k], &at[k]))
       alive = ++k;

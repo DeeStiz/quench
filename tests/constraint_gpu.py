@@ -8,7 +8,7 @@
      rows differently from single rows.
 
   quench-build gpu --consumers-paused -- python3.15 tests/constraint_gpu.py \\
-      MODEL [--copy-gram 8] [--dflash DIR] [--kv-cache nvfp4]
+      MODEL [--copy-gram 8] [--dflash DIR] [--kv-cache nvfp4] [--check-scores]
 """
 import argparse
 import os
@@ -44,6 +44,27 @@ def score(dump, length, at, token):
         return struct.unpack("<f", b"\0\0" + f.read(2))[0]
 
 
+def check_greedy(dump, ids, every):
+    """Check every plain row, including the first and any refused greedy picks."""
+    width, extra = divmod(dump.stat().st_size, 2 * len(ids))
+    assert width and not extra
+    last = 0
+    with dump.open("rb") as f:
+        for at, chosen in enumerate(ids):
+            best, winner = -0x8000, None
+            # BF16 is sign-magnitude. Integer comparison ties both zeros
+            # and retains the lowest ID, independent of the C sampler.
+            for token, bits in enumerate(memoryview(f.read(2 * width)).cast("H")):
+                magnitude = bits & 0x7fff
+                if magnitude >= 0x7f80:
+                    continue
+                value = -magnitude if bits & 0x8000 else magnitude
+                if value > best and (not every or (token + 31 * last + at) % every):
+                    best, winner = value, token
+            assert winner == chosen, (every, at, winner, chosen)
+            last = chosen
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("model", type=Path)
@@ -53,6 +74,8 @@ def main():
     p.add_argument("--copy-gram", type=int, default=0)
     p.add_argument("--dflash", type=Path)
     p.add_argument("--kv-cache", choices=["bf16", "nvfp4"], default="bf16")
+    p.add_argument("--check-scores", action="store_true",
+                   help="recompute plain greedy choices from each dumped row")
     a = p.parse_args()
     if os.environ.get("QUENCH_SLOT") != "exclusive":
         p.error("requires an exclusive GPU window")
@@ -93,6 +116,9 @@ def main():
               f"refused {r[2]['held'][1]} and {r[3]['held'][1]} of {a.max_tokens}")
     for i, dump in dumps.items():
         plain, drafted = replies["plain"][i], replies["drafted"][i]
+        if a.check_scores:
+            check_greedy(dump, plain, requests[i].get("hold", 0))
+            print(f"request {i}: verified {len(plain)} plain greedy rows")
         at = next((k for k, (x, y) in enumerate(zip(plain, drafted)) if x != y), None)
         if at is None:
             continue

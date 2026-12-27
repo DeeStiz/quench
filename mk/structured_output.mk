@@ -33,3 +33,8 @@ build/chat_guard_test: $(OBJ)/tests/chat_guard_test.o $(OBJ)/src/chat_guard.o $(
 build/chat_form_test: $(OBJ)/tests/chat_form_test.o $(REPLY_FORM) $(CHAT)
 build/json_grammar_test build/chat_grammar_cli build/chat_guard_test build/chat_form_test:
 	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -lm -o $@
+
+# One-token mask and selection costs on a checkpoint's vocabulary (CPU only).
+build/mask_bench: $(OBJ)/tests/mask_bench.o $(REPLY_GRAMMAR) $(CHAT) \
+                  $(OBJ)/src/logit_sampler.o $(OBJ)/src/target_sampling.o
+	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -lm -o $@
