@@ -294,12 +294,41 @@ for per-width GPU timings. Keep these runs separate. Graph selection
 counts include speculative encodings and can differ from executed
 block counts.
 
+### Comparing Qwen4 draft checkpoints
+
+Use the [router settings](#running-the-qwen4-draft-router). Supply
+distinct checkpoint directories as `name=directory`, reference first.
+
+```sh
+make build/quench-generate build/chat_cli build/stages.metallib
+python3.15 tools/draft_compare.py "$MODEL" build/drafts.jsonl \
+  "r12=$DRAFT" "original=$ORIGINAL" "v3=$V3" "agent=$AGENT" "onpolicy=$ONPOLICY" --dry-run
+```
+
+Repeat without `--dry-run` in the exclusive benchmark window. Use a
+fresh output path. Keep the JSONL local and check the final `complete`
+record. The [driver](../tools/draft_compare.py) pins the rendered IDs,
+checkpoint metadata, configuration and binaries. Record weight revisions
+or file hashes separately. Each of the eight prompts gets one plain
+`--mtp 0` control, then two rounds of all drafts. The first draft to run
+rotates by prompt, then the order reverses. Each launch uses a fresh
+process. The control checks numerical agreement only.
+
+For each draft and the reference in the same prompt and round, require
+clean launches and all 257 greedy IDs equal. Divide 256 times the number
+of matched runs by their total decode wall seconds. Exclude first-ID and
+setup time. Report `copy` separately. The CSV's `first_diff` and
+`plain_diff` are zero-based offsets against the reference and plain
+control. A blank means no difference or an inapplicable comparison.
+Hashes use SHA-256 of Python's default `json.dumps` of each ID list.
+
 ## Reading the trial data
 
 Start with [reproduction and exclusions](archive/engine-audit.md#reproducing-the-service-trials). The file dates mark the series. Use the recorded build, prompt and timing boundary to identify a comparison. Keep excluded attempts for correctness and exclude the whole affected pair or round from speed comparisons.
 
 | Data | Compare within | Common mistake |
 | --- | --- | --- |
+| [Five Qwen4 drafts](../benchmarks/qwen4-drafts-2026-12-27.csv) | Match draft to r12 within prompt and round. | Use the [matched subset](experiments.md#five-qwen4-dflash2-checkpoints) for each comparison. |
 | [Qwen4 narrow schedules](../benchmarks/qwen4-narrow-2026-12-26.csv) | Match prompt and round. | Separate [profile timings](experiments.md#narrow-qwen4-verification-schedules) from ordinary runs. |
 | [Qwen4 16-row verification](../benchmarks/qwen4-verify16-2026-12-26.csv) | Match case and pair. | Exclude [reference proposals](experiments.md#reference-proposals) and check how many wide passes ran. |
 | [Qwen4 verification widths](../benchmarks/qwen4-width-2026-12-26.csv) | Pair each policy with stock on case and round. | [Exclude divergent outputs](experiments.md#trained-qwen4-verification-widths) and separate repeated text. |
