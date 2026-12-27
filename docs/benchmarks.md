@@ -41,6 +41,52 @@ matched prompts, report lengths and grade the completed tasks. A forced
 path can measure divergence, even when it cannot predict how much work
 a live answer will do.
 
+## Comparing Glimmer verification costs
+
+For the [December 27 replay](experiments.md#glimmer-draft-acceptance-and-verification-time)
+use `18ee843b7d73`, an M5 Max and the model and assistant from
+[the INT4 trial](#glimmer-int4-verification-tiles). Compare against
+the [IQ3_S file](muse-glimmer.md#gguf-files)
+with SHA-256 starting `646f88d3fc5837a5`. Build `stream_cli`,
+`chat_cli`, `muse_glimmer_step_bench`, the server and the Metal library
+in `build/`. Use one exclusive window.
+
+1. Run [the first four prompts](#short-projections-with-bf16-inputs)
+   in order, then the initial inventory request with the tool from
+   [the HTTP test](../tests/muse_glimmer_draft_http.py). Use
+   `tools/glimmer_replay.py`'s `prepare` with `xhigh`, 97 generated
+   IDs each, temperature 1, top 64, top-p 0.95 and seeds 63879, 9388,
+   20261219, 321 and 20261219. Check for 173, 300, 182, 659 and 676
+   prompt IDs. Set `reuse` false. Open each target with BF16 prefill
+   and KV, capacity 8192, chunk 512, the same INT4 assistant, up to 16
+   rows and no copies or parking. Record both sets of output IDs.
+2. Replay **each** set with both targets by passing `follow_ids`
+   and keeping the pre-replacement steps. Retain logs in the
+   [sampled replay format](muse-glimmer.md#comparing-sampled-runs).
+   Use fresh processes, reversing both the source and the target order
+   between rounds. Check target draws between repeats of the same model
+   and schedule. Different checkpoints need not sample the same IDs.
+   Include runs without the assistant and with the row cap at five.
+   Keep only pairs with normal pressure, nominal thermal state and no
+   swapouts for timing. The [trial table](../benchmarks/glimmer-cost-trials-2026-12-27.csv)
+   keeps excluded runs too. CPU and wall include open and exit.
+   Peak MiB is the process lifetime maximum physical footprint. Rows count blocks by width.
+3. After each of the first two rounds run `build/muse_glimmer_step_bench
+   MODEL ASSISTANT build/stages.metallib 512` in alternating order.
+   [Width zero](../benchmarks/glimmer-cost-steps-2026-12-27.csv)
+   means a full proposal. The remaining rows are target steps. The
+   serialized kernel report is for attribution only.
+4. For the experimental schedule, leave `mgdf_verify_rows`'s formula
+   alone and substitute a private `mgdf_costs` per checkpoint. Take
+   medians of the nominal wall samples from step 3 (all if none are
+   nominal), linearly interpolate missing widths, add the proposal
+   to each and scale the context coefficient by the new 16-row price
+   divided by 67 ms. Check draws separately from timings.
+5. For a quality check on the regular schedule use the HTTP requests of
+   [the INT4 trial](#glimmer-int4-verification-tiles), including both
+   turns of the inventory request. Inspect the actual call and reply,
+   the numeric answer and every copied line. Use no recorded feedback.
+
 ## Glimmer INT4 verification tiles
 
 The [December 27 comparison](experiments.md#full-quantization-groups-for-glimmer)

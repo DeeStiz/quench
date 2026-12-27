@@ -50,6 +50,13 @@ class CompareTest(unittest.TestCase):
         self.assertEqual(b["decode_ids_s"], 2)
         self.assertAlmostEqual(b["elapsed_s"], 4.2)
         self.assertEqual(b["swapouts"], 1)
+        self.assertEqual(a["blocks"], 4)
+        self.assertEqual(b["blocks"], 2)
+        self.assertEqual(a["ids_per_block"], 1)
+        self.assertEqual(b["ids_per_block"], 2)
+        self.assertEqual(b["ms_per_block"], 1000)
+        self.assertEqual(a["by_width"]["1"]["blocks"], 4)
+        self.assertEqual(b["by_width"]["2"]["blocks"], 2)
 
     def test_one_id_has_no_decode_rate(self):
         run = trace()
@@ -58,7 +65,39 @@ class CompareTest(unittest.TestCase):
             r.update(out=[1], generated=1, steps=r["steps"][:1], decode_s=0, accepted=0, proposed=0)
         result = self.compare(run, run)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIsNone(json.loads(result.stdout)[0]["decode_ids_s"])
+        row = json.loads(result.stdout)[0]
+        for k in ("decode_ids_s", "ids_per_block", "ms_per_block"):
+            self.assertIsNone(row[k])
+        self.assertEqual(row["blocks"], 0)
+        self.assertEqual(row["by_width"], {})
+
+    def test_mix_of_rejected_and_accepted_blocks(self):
+        run = trace()
+        ids = [1, 2, 3, 4, 5, 6]
+        run[0].update(length=len(ids), output_sha256=hashlib.sha256(json.dumps(ids).encode()).hexdigest())
+        # Reject the first guess of a three-row block, accept the only
+        # guess in the next block, then decode two IDs one at a time.
+        run[3].update(generated=len(ids), out=ids, accepted=1, proposed=3,
+                      steps=[[1, 0, 0, 1], [2, 2, 0, 1.1], [3, 3, 0, 1.2],
+                             [4, 3, 1, 1.25], [5, 3, 1, 1.4], [6, 3, 1, 1.5]])
+        result = self.compare(run, run)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        row = json.loads(result.stdout)[0]
+        self.assertEqual(row["blocks"], 5)
+        self.assertEqual(row["ids_per_block"], 7 / 5)
+        self.assertEqual(row["ms_per_block"], 400)
+        width = row["by_width"]
+        self.assertEqual(set(width), {"1", "2", "3"})
+        self.assertEqual([width[k]["blocks"] for k in ("1", "2", "3")], [2, 2, 1])
+        self.assertEqual([width[k]["accepted"] for k in ("1", "2", "3")], [0, 2, 0])
+        self.assertAlmostEqual(width["2"]["interval_s"], 0.65)
+
+        # An unused draft from the three-row block cannot be accepted later.
+        run[3]["steps"][4][2] = run[3]["steps"][5][2] = run[3]["accepted"] = 2
+        result = self.compare(run, run)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("position 4", result.stderr)
 
     def test_draw_before_replacement_is_required(self):
         run = trace()

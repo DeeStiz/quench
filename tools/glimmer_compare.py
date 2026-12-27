@@ -6,6 +6,7 @@ the same prompts, sampling settings, reuse lengths and pre-replacement draws.
 """
 import argparse
 import hashlib
+from itertools import pairwise
 import json
 import math
 from pathlib import Path
@@ -49,14 +50,17 @@ def validate_turn(i, h, r):
           hashlib.sha256(json.dumps(r["out"]).encode()).hexdigest() == h["output_sha256"],
           f"recorded IDs changed at turn {i}")
 
-    proposed = accepted = 0
+    proposed = accepted = limit = 0
     prior = 0.0
     for j, (draw, p, a, t) in enumerate(r["steps"]):
         check(uint(draw) and draw < 202048, f"invalid target draw at turn {i}, position {j}")
         check(uint(p) and uint(a) and accepted <= a <= min(j, p, accepted + 1)
               and (j > 0 or p == 0) and proposed <= p <= proposed + n - j - 1
-              and (p == proposed or a == accepted) and seconds(t) and t >= prior,
+              and (a == accepted or (p == proposed and a <= limit))
+              and seconds(t) and t >= prior,
               f"invalid counters or timestamp at turn {i}, position {j}")
+        if a == accepted:
+            limit = a + p - proposed  # new block, discard any unused guesses
         proposed, accepted, prior = p, a, t
     check(uint(r["proposed"]) and uint(r["accepted"]) and (proposed, accepted) ==
           (r["proposed"], r["accepted"]), f"wrong proposal totals at turn {i}")
@@ -91,6 +95,25 @@ def compare(reference, candidate):
             check(x[0] == y[0], f"different target draw at turn {i}, position {k}")
 
 
+def block_summary(rows, decode):
+    """A draft hit advances within a block. Every other decode ID starts one."""
+    by_width = {}
+    for r in rows:
+        for (_, p, a, t), (_, q, b, u) in pairwise(r["steps"]):
+            if a == b:
+                # Includes the pending token. A plain step has no proposals.
+                group = by_width.setdefault(q - p + 1, dict(blocks=0, accepted=0, interval_s=0.0))
+                group["blocks"] += 1
+            else:
+                group["accepted"] += 1
+            group["interval_s"] += u - t
+    blocks = sum(g["blocks"] for g in by_width.values())
+    hits = sum(g["accepted"] for g in by_width.values())
+    return dict(blocks=blocks, ids_per_block=1 + hits / blocks if blocks else None,
+                ms_per_block=1000 * decode / blocks if blocks else None,
+                by_width=dict(sorted(by_width.items())))
+
+
 def summary(replay):
     headers, rows = replay
 
@@ -100,7 +123,7 @@ def summary(replay):
     # Each first ID belongs to prefill. Weight decode rate by total decode time.
     decode = total("decode_s")
     count = total("generated") - len(rows)
-    return dict(requests=len(rows), ids=total("generated"),
+    return dict(**block_summary(rows, decode), requests=len(rows), ids=total("generated"),
                 new_prompt_ids=sum(h["count"] for h in headers) - total("reused"),
                 reused=total("reused"), proposed=total("proposed"), accepted=total("accepted"),
                 sum_first_id_s=total("first_id_s"), decode_s=decode,
