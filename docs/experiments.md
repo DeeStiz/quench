@@ -2,6 +2,37 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Glimmer affine projection costs
+
+**Measure each projection at the row counts the model will use.** On
+December 27, 2026 the [M5 Max sweep](../benchmarks/glimmer-affine-costs-2026-12-27.csv)
+found several reversals. Here are median GPU times in microseconds.
+Changes are medians of paired ratios against four bits with BF16
+scales and biases, so they can differ from ratios of the two medians.
+
+| Projection | Rows | Q4 BF16 | Alternative | Time | Change | Faster pairs |
+| --- | ---: | ---: | --- | ---: | ---: | ---: |
+| Output head | 1 | 1,444.37 | Q5 BF16 | 1,607.50 | +16.22% | 5/16 |
+| Output head | 5 | 2,032.60 | Q5 BF16 | 1,929.06 | −5.13% | 15/16 |
+| Output head | 16 | 1,749.73 | Q5 BF16 | 2,103.21 | +20.00% | 2/16 |
+| MLP down | 5 | 246.69 | Q4 F16 | 217.13 | −12.10% | 14/16 |
+| Key or value | 5 | 16.93 | Q8 F16 | 10.95 | −35.38% | 15/16 |
+| Key or value | 512 | 82.45 | Q8 F16 | 102.13 | +23.89% | 0/16 |
+
+The [selector](../src/affine_format.c) switches from per-row
+projections to tiles after five rows. The assistant and verifier
+can both read the head, at different widths. Keeping one more bit
+on that matrix can cost time even if verification alone gets faster.
+The key and value matrices are small enough that a large percentage
+change buys little time per layer.
+
+With 512 input rows and Q4 BF16 tables, fused gate and up took
+4,870.60 µs versus 4,755.19 for two projections and SwiGLU.
+Those two series ran separately. Keep the current fusion policy
+pending a paired prefill test. The [benchmark](benchmarks.md#glimmer-affine-projection-costs)
+uses synthetic inputs. It does not measure model accuracy, draft
+acceptance, or time to a complete answer.
+
 ## Unpacking GGUF verification rows
 
 **Keep the byte conversion for packed matrices with several input

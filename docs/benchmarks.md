@@ -713,6 +713,46 @@ window. Recheck the SHA-256 of the inputs and libraries before and after.
    `json.dumps` with sorted keys on the map of safetensors file names
    to their SHA-256 digests.
 
+## Glimmer affine projection costs
+
+To reproduce the [December 27 experiment](experiments.md#glimmer-affine-projection-costs)
+use the 48 GiB M5 Max on macOS 27.3, engine `d6edd871579a`,
+Python 3.15.3 with NumPy 2.5.5 and MLX 0.32.5. The measured Metal
+library had SHA-256
+`a9f47a1db4cec3f3a3156a8b8bffde8d608db05bd1e59cdd71be78124e009440`.
+Build `make build/stage_device.dylib build/stages.metallib` first.
+Check the selector on the CPU, then pause consumers and drain the
+server before the second command in an exclusive window.
+
+```sh
+python3.15 tests/glimmer_affine_cost.py --dry-run
+quench-build benchmark --consumers-paused -- python3.15 tests/glimmer_affine_cost.py --output prices.csv
+```
+
+The [driver](../tests/glimmer_affine_cost.py) uses synthetic BF16
+activations, random packed weights, groups of 64 and the engine's
+dispatch rules. It discards one pass after checking output guards,
+finiteness and coverage. Each of eight formats then takes each slot
+twice, once per direction. Within a shape, row counts shuffle each
+round with a fixed seed. One submission covers 24 distinct matrices
+for `kv`, four for `query` (also the attention gate) and `out`,
+and one for each other shape. Divide both intervals by that count.
+At 512 rows, `gate_up` times a fused pair and `separate` times a pair
+followed by the activation. At smaller widths `gate_up` times one
+projection. The head skips 512 rows.
+
+In the [summary](../benchmarks/glimmer-affine-costs-2026-12-27.csv)
+group samples by role, rows, table and bits. Count `nominal` samples
+with zero thermal readings, normal pressure (1) and no swap-outs.
+Report median Metal and synchronous host intervals (`gpu_us`,
+`wall_us`) for those samples, and median GPU time over all rounds
+(`all_gpu_us`). Match nominal samples to nominal Q4 BF16 in the same
+role, row count and round. Report that count (`q4_pairs`), the median
+of GPU time ratios (`ratio`) and strict improvements (`wins`).
+All 4,608 samples qualified. The routed job took 31.00 s wall and
+14.19 s CPU with 8.22 GiB peak sampled process-tree RSS, including
+fixture setup.
+
 ## GGUF verification rows
 
 The [December 27 comparison](experiments.md#unpacking-gguf-verification-rows)
