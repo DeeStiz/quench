@@ -873,6 +873,55 @@ creating the Metal buffer. Mode 1 split a span into ranges of at most
   already reports binding, prewarm and the first ID. These are nested
   timers. Do not add the stage times to the engine times.
 
+### Reading ahead on mapped weights
+
+For [the follow-up](experiments.md#reading-ahead-on-cold-weight-mappings),
+start with `edf15901` and use the machine, aliases, checkpoints, server
+options, prompt and streaming settings [above](#separating-a-model-switch-from-the-first-reply).
+Use a single metallib for all four arms. In this test, wait up to six
+seconds for every listed model to have a memory plan in `GET /v1/models`
+before taking a sample. No absent alternate or explicit selection in
+the timed runs. Don't compare these times directly with the earlier study.
+
+- **Controlled return.** One `start` pilot per arm, then `pair` runs.
+  Begin with tiny. Invalidate cached pages of inactive qw only and
+  check residency with the file cache probe. Stream qw, tiny, qw.
+- **Rotation.** One `circle` pilot per arm starting with nem and
+  requesting ink, qw and nem. In `trio` runs repeat those three requests
+  once in the same process. Leave the cache alone. The second pass
+  reuses tokenizer and plan information even when the checkpoint
+  no longer fits in cache.
+- **Arms.** `stock` is the base. `paced` is the current
+  [hint](../src/mapped_read.h) followed by a residency commit after each
+  advised span. `room` also required free pages to cover the span and a
+  2 GiB reserve. `spare` kept that guard but omitted the early commit.
+  Pick one using the pilots, then compare it to stock with fresh
+  processes in alternating order. Start the first controlled pair with
+  stock and the first rotation pair with the candidate.
+
+The [requests](../benchmarks/mapped-load-2026-12-27.csv) and
+[processes](../benchmarks/mapped-process-2026-12-27.csv) join on `tag`.
+Use seconds, bytes and counts. `http` starts just before the streaming
+request and ends at the first nonempty delta. `held`, `total`, system
+free and file-backed bytes are pre-request readings. `disk` and `ins`
+are deltas over the entire reply in the request table. Use
+`proc_pid_rusage` v4 before and after the request for those and
+take footprint, peak physical footprint and RSS at the end. The hashes
+and `log_*` columns follow the preceding study.
+
+Process wall time includes startup, waiting for plans, probes, requests
+and shutdown. CPU and maximum RSS come from `wait4`. The last sample
+before shutdown gives disk, page-ins and peak footprint. None of these
+host memory counters alone measures GPU residency. Require nominal
+thermals (0), normal pressure (1) and no new host swapouts for both
+processes and every request in a timing pair. Check the full recording
+against each row and compare every output ID per model.
+
+In the same window run `stage_lifetime_test`, the switch test with an
+absent alternate, and `tests/file_cache_gpu_test.py` on tiny and
+`gemma-4-12B-it-4bit` (manifest `30c268f562b7a37b`). Compare both file
+cache readings and generated IDs to the base.
+
 ## Existing oMLX measurements
 
 The historical December 6, 2026 matched comparison below used an 18-core CPU, 40-core GPU M5 Max MacBook Pro, macOS 27.2.1, and a local oMLX build at `b7a08502be611891f2bfc18639f2b796825fcbb3`. The figures are medians for the Python 3.15.2 JIT-off arm, with two runs. The model was loaded, MTP and SSD embedding offload were enabled, prefill used 16-bit activations, packed KV was disabled, and the server had one request slot and a 28 GiB memory guard. “Cold” here means a prefix-cache miss with the model already resident. Model loading is a separate measurement.

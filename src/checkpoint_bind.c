@@ -15,6 +15,7 @@
 #include "exl3_banks.h"
 #include "decode_graph.h"
 #include "gguf_read.h"
+#include "mapped_read.h"
 #include "stage_device.h"
 #include "weight_read.h"
 
@@ -256,6 +257,9 @@ static int bind_shard(qd_weights *w, int fd, const qd_bind_record *records,
       backing = stage_map_file(fd, s->start, s->end - s->start);
       if (backing < 0)
         return fail(error, size, "cannot map %s: %s", t->shard, strerror(errno));
+      const void *data = stage_mapped_data((unsigned)backing);
+      if (qd_prefetch_mapped(fd, data, s->start, s->end - s->start))
+        stage_pin_buffers();
       w->spans[w->span_count++] =
           (qd_bound_span){(uint32_t)backing, t->shard, s->start, s->end - s->start};
       mapped = *k;

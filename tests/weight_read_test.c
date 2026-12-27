@@ -1,5 +1,6 @@
 // qd_weight_read: right bytes for any piece, and on macOS nothing left in the file
 // cache. A plain read of the same file is the control: it has to show up there.
+#include "../src/mapped_read.h"
 #include "../src/weight_read.h"
 
 #include <assert.h>
@@ -27,6 +28,29 @@ static uint64_t cached(int fd, uint64_t size) {
   munmap(map, (size_t)size);
   free(in);
   return (uint64_t)held * page;
+}
+
+// A hint can be unavailable, rejected, or ignored. In all three cases the
+// mapping and descriptor must still work, including for unaligned tensors.
+static void mapped(int fd) {
+  size_t begin = 8 * MIB + 123, length = 20 * MIB + 791;
+  const uint8_t *base = mmap(NULL, SIZE, PROT_READ, MAP_SHARED, fd, 0);
+  assert(base != MAP_FAILED);
+  const uint8_t *data = base + begin;
+  off_t before = lseek(fd, 0, SEEK_CUR);
+  errno = EDOM;
+  assert(!qd_prefetch_mapped(fd, data, begin, MIB));
+  assert(!qd_prefetch_mapped(-1, data, begin, length) && errno == EDOM);
+  assert(!cached(fd, SIZE));
+  size_t sent = qd_prefetch_mapped(fd, data, begin, length);
+  assert(!sent || sent == length);
+  assert(lseek(fd, 0, SEEK_CUR) == before);
+  assert(data[0] == byte_at(begin) && data[length - 1] == byte_at(begin + length - 1));
+  assert(data[length / 2] == byte_at(begin + length / 2));
+  assert(!qd_prefetch_mapped(fd, data, begin, length)); // middle is in cache
+  assert(!munmap((void *)base, SIZE));
+  puts(sent ? "mapped read: cold range advised, warm range skipped"
+            : "mapped read: ordinary mapping fallback, no advisory reads issued");
 }
 #endif
 
@@ -92,6 +116,7 @@ int main(void) {
   assert(cached(fd, SIZE) > SIZE / 2); // else the check above can't see anything
   qd_file_cache_drop(path);
   assert(!cached(fd, SIZE));
+  mapped(fd);
   puts("weight read: ok, nothing left in the file cache");
 #else
   puts("weight read: ok (the file cache is only checked on macOS)");
