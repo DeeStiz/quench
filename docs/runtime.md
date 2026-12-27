@@ -184,8 +184,8 @@ Every LLM provider uses the same layered layout: table-driven server policy, per
 │                       Shared Core Runtime  (Makefile)                         │
 │  adapter.c · stage_device.m · decode_graph.c · checkpoint.c                   │
 │  checkpoint_bind.c · model_plan.c · bind_layout.c · scratch_pool.c            │
-│  stage_session.c · logit_sampler.c · target_sampling.c · tuning.c             │
-│  hardware_common.c                                                            │
+│  stage_session.c · logit_sampler.c · score_groups.c · sampling_math.h         │
+│  target_order.c · target_sampling.c · tuning.c · hardware_common.c            │
 │  Shared Metal: packed · staged · dense_attention · kv_attention               │
 │                weight_touch · vocabulary · quant_decode                       │
 └──────────────────────────────────────┬────────────────────────────────────────┘

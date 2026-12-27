@@ -3,7 +3,7 @@
 #define QUENCH_SAMPLER_INTERNAL_H
 
 #include "logit_sampler.h"
-#include <string.h>
+#include "sampling_math.h"
 
 typedef struct {
   double p;
@@ -39,13 +39,6 @@ static inline float penalize(const qd_engine_sampling *o, float l, uint32_t seen
   return seen == SEEN ? l - o->presence : l;
 }
 
-static inline float bf16(uint16_t v) {
-  uint32_t u = (uint32_t)v << 16;
-  float f;
-  memcpy(&f, &u, sizeof f);
-  return f;
-}
-
 // Descending probability, then ascending ID.
 static inline int before(const cand *a, const cand *b) {
   // Both tests are cheap. Evaluate them together on each heap level.
@@ -78,6 +71,5 @@ static inline float scaled(const qd_engine_sampling *o, uint32_t key) {
 }
 
 int64_t qs_draw_by_score(qs_sampler *s, const uint16_t *logits, uint64_t *rng);
-uint32_t qs_add_repeat(double *acc, double p, uint32_t n, double stop, int strict);
 
 #endif

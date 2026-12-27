@@ -388,6 +388,51 @@ uses the same twelve widths in isolation. `other_ms` covers one
 repetitive and three longer inputs. `controls_ms` covers 512, 520, 576
 and 945 IDs.
 
+## Timing the target sampler
+
+The [target sampler trial](experiments.md#ordering-the-target-distribution)
+uses two separate measurements.
+
+1. For the CPU measurement, capture every sixteenth row starting at
+   zero from each 256-position `rows-*.npy` [verification replay](#comparing-verification-arithmetic),
+   in prompt order. Concatenate the eight runs into a headerless file of
+   128 × 248,320 little-endian BF16 logits (SHA-256 prefix
+   `164f8ac2e3024593`). Run `make build/target_sampler_bench` and
+   `build/target_sampler_bench ROWS.bf16`. On `e5b29adf2019`, copy the
+   same bench source and link the old target and stream sampler objects
+   and `score_groups.o`. Check all nine ID hashes. The driver times
+   only the draws, with no shortlist or draft proposal. The host CSV
+   gives µs per draw and wall time, CPU and peak RSS for the whole
+   process including the file read.
+2. For generation, build `build/stream_cli`, `build/chat_cli` and
+   `build/stages.metallib`. Keep both stream executables beside the
+   same library so automatic Qwen4 verifier selection is identical.
+   [The GPU checker](../tests/target_sampling_gpu.py) takes the model
+   directory and, for Inkling-2, `--inkling`. First use `--dry-run`.
+   In an [exclusive window](../AGENTS.md), run
+   without that flag for plain BF16 score capture and full-sort replay.
+
+For timing, pass `cases(build, model)` to `run_session` in order,
+without the dumps. Use BF16 KV, capacity 2,048, chunk 512, parking
+off and the stream CLI's default drafts. Each of the two prompts has
+nine settings at 48 generated IDs each. Check all output IDs and
+proposal and acceptance counts. For both measurements use fresh
+processes. For generation do one pair on Inkling-2 and one on Qwen4
+at each repetition. Exclude pair zero for warm-up and reverse the order on
+each of six pairs per model. Keep a pair only if both launches have normal
+pressure, nominal thermal readings at every recorded endpoint
+and no new swap-outs.
+
+The generation CSV sums the engine's time to first ID and decode time
+for each request. `penalized` covers the ten requests with presence
+and either no top-k or k = 512. `top_p` covers two with top-p alone.
+`controls` covers the remaining six with k = 20, k = 64 or a full
+unpenalized draw. Columns ending in `_2_ms` sum one setting across
+the two prompts. Decode time excludes the first ID. Process wall and
+CPU include opening and closing the engine. Peak is lifetime physical
+footprint. Metal and scratch give the largest reported allocations
+within the launch.
+
 ## Timing full-distribution draws
 
 For the [ID-order run](experiments.md#sampling-in-id-order), repeat the

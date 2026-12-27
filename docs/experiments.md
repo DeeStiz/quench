@@ -2,6 +2,85 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Ordering the target distribution
+
+**Keep the grouped fallback.** On Qwen4 and Inkling-2, a top-64
+shortlist may be too short to prove the top-p cutoff. A presence
+penalty made the fallback sort every vocabulary ID by all four bytes
+of its score. Many IDs have the same BF16 logit. Each such logit can
+give only two scores, depending on whether the ID has appeared.
+
+The [ranking code](../src/target_order.c) sorts the occupied groups,
+adds each weight as many times as the group occurs and scatters just
+the retained IDs. Different groups that end at the same score use
+one cursor. This preserves increasing ID order if a cutoff splits
+a tie. A separate [draw](../src/target_sampling.c) uses that ordered
+distribution for both acceptance and residual sampling. The repeated
+additions share the stream sampler's FP64 helper. Multiplying by a
+count instead could change a borderline decision. [Qrita](https://arxiv.org/abs/2602.01518)
+motivated avoiding the full sort while preserving ties. This
+implementation counts BF16 codes on the CPU.
+
+On December 27 the [CPU replay](../benchmarks/target-host-2026-12-27.csv)
+used 128 captured Qwen4 rows without a shortlist. Across six
+[alternating pairs](benchmarks.md#timing-the-target-sampler), the
+median in µs per draw with presence 1.5 and top-p 0.95 fell from
+2,724 to 192. Replaying four just-accepted IDs took 2,913 then 192.
+Top-p alone took 429 then 168. Skipping blocks of 32 that cannot beat
+the last positive winner took top-20 from 141 to 19. The unfiltered path still uses its own histogram.
+It went from 171 to 181. Whole-process wall time fell
+from 2.230 to 0.237 seconds, CPU from 2.226 to 0.235 seconds and
+peak RSS from 67.94 to 67.05 MiB. All nine ID hashes matched.
+
+The GPU comparison used the 48 GiB M5 Max on macOS 27.3, starting
+at `e5b29adf2019`. The [generation runs](../benchmarks/target-generation-2026-12-27.csv)
+used Qwen4 35B oQ4 with two MTP drafts and Inkling-2 Mini MLX
+4-bit with DSpark. These are medians of sums in milliseconds over
+18 requests, 48 output IDs each. They exclude process startup.
+
+| Setting | Qwen4 before | After | Inkling-2 before | After |
+| --- | ---: | ---: | ---: | ---: |
+| Ten with presence and a wide candidate set | 3,555 | 2,984 | 5,070 | 4,587 |
+| Two with top-p alone | 608 | 612 | 960 | 961 |
+| Six controls | 1,692 | 1,697 | 2,763 | 2,776 |
+| All 18 | 5,854 | 5,294 | 8,789 | 8,325 |
+
+Only two of six Qwen4 pairs and three of six Inkling-2 pairs stayed
+at nominal temperature on both launches. The ten requests improved
+in every retained pair, by 16% and 10% respectively using the medians.
+The controls moved by less than 1%. Top-20 usually takes the GPU
+shortlist, so its CPU-only speedup says little about default chat.
+Peak physical footprints rose by less than 1 MiB. The first process
+after switching models took longer to open. This particularly affects
+Inkling-2, where the old build went first in two of three retained
+pairs. Treat process wall time and CPU as diagnostics.
+
+Each measured Qwen4 launch accepted 424 of 784 proposals and each
+Inkling-2 launch 504 of 983. The 864 output IDs per launch matched
+even in the warmer runs.
+
+The separate plain runs matched all 387,398,592 BF16 scores. The
+[full-sort reference](../tests/target_sampling_gpu.py) reproduced
+1,728 of 1,728 draws. The 18 requests plus a pause, an unrelated
+request, a resume and a constrained draw matched all 968 IDs per
+configuration with MTP (BF16 and NVFP4 KV), DFlash2 r12 and DSpark.
+All four resumes reproduced the uninterrupted IDs.
+
+The Qwen4 and r12 files are the [five-draft trial](#five-qwen4-dflash2-checkpoints)
+files. The Inkling-2 tensor file SHA-256 prefixes in order are
+`75cbfb43a4ef`, `6f8239e6de29`, `8df3372ec0b8`, `d3fa0638f62d`
+and `7c3b651317f0` (DSpark).
+
+**A separate top-1 fix.** The existing [sampling test](../tests/sampling_test.py)
+failed on the original build as well as the first grouped build. In
+`rows-mtp`, unpenalized top-1 skipped greedy's correction of the
+second draft. Both 160-ID replies already matched. On 30 prompt IDs,
+top-1 accepted 82 of 150 drafts against greedy's 80 of 155. On 3,944
+prompt IDs it accepted 91 of 132 against 93 of 131. With the same
+correction it accepted 80 of 154 and 92 of 130. The sampled schedule
+still omits a lone proposal at the end. Both builds passed under
+`rows`. The timing cases never use k = 1.
+
 ## Matching Qwen4 drafts to plain decoding
 
 Changing only the verifier on r12 reproduced all six first disagreements
