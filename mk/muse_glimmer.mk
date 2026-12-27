@@ -45,7 +45,7 @@ muse-glimmer-request-test: build/muse_glimmer_request_test
 build/muse_glimmer_request_test: $(OBJ)/tests/muse_glimmer_request_test.o $(OBJ)/src/muse_glimmer_config.o \
     $(OBJ)/src/muse_glimmer_draft.o $(OBJ)/src/muse_glimmer_graph.o $(OBJ)/src/muse_glimmer_park.o \
     $(OBJ)/src/muse_glimmer_prefix.o $(OBJ)/src/park_store.o $(OBJ)/src/scratch_pool.o $(OBJ)/src/decode_graph.o \
-    $(CHECKPOINT) $(OBJ)/src/dflash.o $(OBJ)/src/logit_sampler.o $(OBJ)/src/turn_state.o \
+    $(CHECKPOINT) $(OBJ)/src/dflash.o $(OBJ)/src/logit_sampler.o $(OBJ)/src/score_groups.o $(OBJ)/src/turn_state.o \
     $(OBJ)/src/affine_format.o $(OBJ)/src/int8_prefill.o $(OBJ)/src/hardware_common.o $(OBJ)/src/growing_kv.o
 	$(CC) $(LDFLAGS) $(DEAD_STRIP_LDFLAGS) $^ $(JSON_LIBS) -lm -o $@
 portable-test: muse-glimmer-request-test

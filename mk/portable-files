@@ -14,6 +14,8 @@ tests/qwen4_tokenizer_json_test.py
 tests/tokenizer_rules_test.py
 src/logit_sampler.c
 src/logit_sampler.h
+src/score_groups.c
+src/sampler_internal.h
 src/token_mask.h
 mk/sampling.mk
 tests/logit_sampler_test.c

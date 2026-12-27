@@ -2,6 +2,68 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Grouping penalized scores
+
+The earlier stream sampler grouped equal BF16 scores with at most
+one penalty. Turning on both put every surviving ID into a comparison
+sort for top-p. [FlashInfer](https://flashinfer.ai/2025/03/10/sampling.html)
+and [FlashSampling](https://arxiv.org/abs/2603.15854) describe other
+ways to avoid this sort. Quench also needs the same ID for a given
+seed, including at a rounded prefix boundary.
+
+Within each of three classes, the logit transformation is monotone.
+An unseen ID keeps its score. An ID in the prompt only gets repetition.
+An ID in the reply gets repetition and then presence, even if it was in
+the prompt too. Keep one byte per ID for the class. Walk the occupied
+BF16 values of each class in descending score order, merge the lists by
+probability and accumulate each repeated mass as in the original ID
+order. If the nucleus ends inside a tie, recover the drawn rank in
+increasing token order across all classes. Count occurrences for windowed
+sampling separately so it cannot clear a stream’s history.
+
+[Six alternating pairs](benchmarks.md#timing-both-sampling-penalties)
+used the same Metal library and checkpoint. An earlier CPU comparison
+was discarded before starting a model because an incremental build reused
+a stale object. The repeat checked the actual linked symbols.
+
+[CPU means per draw](../benchmarks/penalties-2026-12-27.csv) in µs,
+median across six launches per build. Each row starts with the same
+4,096 prompt IDs and both penalties.
+
+| Sampling | 151,936 IDs | 262,144 IDs |
+| --- | ---: | ---: |
+| Top-p 0.95 | 11,095 → 170 | 19,862 → 231 |
+| Top-p 0.9, negative presence | 11,167 → 163 | 20,063 → 228 |
+| Top-p 0.98, min-p 0.02 | 392 → 131 | 665 → 194 |
+| All IDs, no nucleus cutoff | 451 → 380 | 783 → 633 |
+| Top 20, top-p 0.95 | 6.25 → 6.21 | 8.63 → 8.62 |
+
+All 28 ID hashes repeated. The standard controls include losses.
+Full draws without penalties rose from 313 to 352 µs and from 524 to
+596 µs. Top 64 with min-p rose by 2.03 and 1.72 µs. Plain top-p changed
+by less than 1%. Qwen4 uses a separate target sampler and ignores
+repetition in the server.
+
+[Qwen3 0.6B 4-bit HTTP](../benchmarks/penalty-http-2026-12-27.csv)
+used 24 and 1,020 input IDs with up to 80 output IDs. Median wall
+times in ms sum the requests in each row within one process.
+
+| Requests per launch | Before | After | Pairs faster |
+| --- | ---: | ---: | ---: |
+| Six top-p requests with both penalties, including two with min-p | 5,023.56 | 942.46 | 6/6 |
+| Two with both penalties, full distribution | 359.89 | 348.47 | 6/6 |
+| Six controls with top-k, repetition alone or neither penalty | 886.59 | 886.78 | 3/6 |
+| All 14 | 6,269.36 | 2,177.15 | 6/6 |
+
+The short request at 0.7 temperature, 0.95 top-p, 1.1 repetition and
+1 presence fell from 1,159.65 to 160.71 ms. Median server CPU time
+fell from 4.38 to 0.83 s, with peak RSS up from 124.55 to 128.59 MiB.
+All 24 CPU and 12 server launches had nominal thermal state, normal
+memory pressure and no swap-outs. Prompt hashes, text, finish reasons
+and all 6,594 output IDs per build matched. Separately, the full sort
+of 1,120 actual score rows agreed on every draw, including each HTTP
+reply up to its stop. Both pause/resume comparisons matched.
+
 ## Skipping rejected token prefixes
 
 A grammar only needs the full mask if it refuses the model’s first pick.
