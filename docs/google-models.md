@@ -128,7 +128,11 @@ Add a `tools` array to the chat body. This example requests a call without execu
 }
 ```
 
-For `finish_reason: "tool_calls"`, read `message.tool_calls` or collect the streamed deltas. The [renderer and parser](../src/chat_gemma4.c) translate between [Gemma control tokens](https://gemma.ai/get-started/prompt-formatting/) and OpenAI function calls. Names must match declared functions and arguments must parse as JSON objects. Use simple object schemas with typed properties, arrays, string enums and required fields. The caller validates arguments, decides whether to run the function and supplies the result. Append the returned assistant message and then `{"role":"tool","tool_call_id":"<returned id>","content":"Sunny, 23 degrees Celsius."}` to the history. Resend the tools. A mismatched call ID fails validation. Use `tool_choice: "none"` to omit declarations. Forced choices and arbitrary JSON Schema constraints are not enforced.
+For `finish_reason: "tool_calls"`, read `message.tool_calls` or collect the streamed deltas. The [renderer and parser](../src/chat_gemma4.c) translate between [Gemma control tokens](https://gemma.ai/get-started/prompt-formatting/) and OpenAI function calls. Names must match declared functions and arguments must parse as JSON objects. Use [structured replies](server-api.md#structured-replies) to require a specific call or enforce supported constraints with `"strict": true`. Use `tool_choice: "none"` to hide the declarations.
+
+A property can have a single type, a type list such as `["string","null"]`, or no type, as in `{"enum":["north","south"]}`. For the last two forms Quench [shows the choices](experiments.md#gemma-tool-properties) in Gemma's array-item notation. It leaves local references in place and includes the parameter definitions once. Use object schemas for properties and simple names (letters, digits, underscore, hyphen or dot). Gemma reserves `<|"|>` as a string delimiter.
+
+Validate the returned arguments before deciding whether to run the function. Append the assistant message and then `{"role":"tool","tool_call_id":"<returned id>","content":"Sunny, 23 degrees Celsius."}` to the history. Resend the tools. A mismatched call ID fails validation.
 
 ## Reuse, conversation parking, loop guard and speculative decoding
 

@@ -25,12 +25,46 @@ static int gem_string(qc_buf *b, const char *s) {
   return !s || strstr(s, GQUOTE) || qc_buf_puts(b, GQUOTE) ||
          qc_buf_puts(b, s) || qc_buf_puts(b, GQUOTE);
 }
-enum gem_style { VALUE, PROPERTIES, SCHEMA, ITEMS };
-static int gem_value(qc_buf *b, json_t *v, enum gem_style style, int depth);
-static int gem_schema(qc_buf *b, json_t *v, int depth) {
+
+enum gem_style { VALUE, PROPERTIES, TYPE, ITEMS, SCHEMA, DEFINITIONS };
+typedef struct {
+  qc_buf *out;
+  int refs;
+} gem_writer;
+
+// The declaration template assumes a single type per property. Use its
+// array-item notation when a property has several types or none. Keep the
+// schema itself untouched for argument validation.
+static int gem_type_list(json_t *types) {
+  static const char *const names[] = {
+      "array", "boolean", "integer", "null", "number", "object", "string"};
+  const size_t count = sizeof names / sizeof *names;
+  unsigned seen = 0;
+  size_t i;
+  json_t *v;
+  json_array_foreach(types, i, v) {
+    const char *s = json_string_value(v);
+    if (!s)
+      return 0;
+    size_t j = 0;
+    while (j < count && strcmp(s, names[j]))
+      j++;
+    if (j == count || (seen & (1u << j)))
+      return 0;
+    seen |= 1u << j;
+  }
+  return seen != 0;
+}
+
+static int gem_value(gem_writer *w, json_t *v, enum gem_style style, int depth);
+static int gem_schema(gem_writer *w, json_t *v, int depth) {
+  qc_buf *b = w->out;
   if (!json_is_object(v))
     return -1;
-  const char *type = json_string_value(json_object_get(v, "type"));
+  json_t *kind = json_object_get(v, "type");
+  if (!kind || json_is_array(kind))
+    return gem_value(w, v, SCHEMA, depth);
+  const char *type = json_string_value(kind);
   if (!type || !*type || qc_buf_puts(b, "{"))
     return -1;
   const char *fields[] = {"description", "enum",     "items", "nullable",
@@ -52,24 +86,47 @@ static int gem_schema(qc_buf *b, json_t *v, int depth) {
     if (i == 4 && !x) {
       if (qc_buf_puts(b, "{}"))
         return -1;
-    } else if (gem_value(b, x,
+    } else if (gem_value(w, x,
                          i == 2   ? ITEMS
                          : i == 4 ? PROPERTIES
-                         : i == 6 ? SCHEMA
+                         : i == 6 ? TYPE
                                   : VALUE,
                          depth + 1))
       return -1;
   }
   return qc_buf_puts(b, "}");
 }
-static int gem_value(qc_buf *b, json_t *v, enum gem_style style, int depth) {
-  if (!v || depth > 40)
+
+// Only schema keywords determine how to write nested types. A property
+// or a literal object can itself have a field named "type".
+static enum gem_style gem_child(enum gem_style style, const char *key) {
+  if (style == DEFINITIONS)
+    return SCHEMA;
+  if (style != ITEMS && style != SCHEMA)
+    return VALUE;
+  if (!strcmp(key, "type"))
+    return TYPE;
+  if (!strcmp(key, "properties"))
+    return PROPERTIES;
+  if (!strcmp(key, "$defs") || (style == SCHEMA && !strcmp(key, "definitions")))
+    return DEFINITIONS;
+  if (style == SCHEMA && (!strcmp(key, "anyOf") || !strcmp(key, "oneOf") ||
+                          !strcmp(key, "allOf") || !strcmp(key, "items") ||
+                          !strcmp(key, "prefixItems") || !strcmp(key, "additionalProperties")))
+    return SCHEMA;
+  return VALUE;
+}
+
+static int gem_value(gem_writer *w, json_t *v, enum gem_style style, int depth) {
+  qc_buf *b = w->out;
+  if (!v || depth > 40 ||
+      ((style == PROPERTIES || style == DEFINITIONS) && !json_is_object(v)))
     return -1;
   if (json_is_string(v)) {
     const char *s = json_string_value(v);
     if (strlen(s) != json_string_length(v))
       return -1;
-    if (style != SCHEMA)
+    if (style != TYPE)
       return gem_string(b, s);
     char name[32];
     if (strlen(s) >= sizeof name)
@@ -87,11 +144,16 @@ static int gem_value(qc_buf *b, json_t *v, enum gem_style style, int depth) {
     json_t *x;
     json_array_foreach(v, i,
                        x) if ((i && qc_buf_puts(b, ",")) ||
-                              gem_value(b, x, style, depth + 1)) return -1;
+                              gem_value(w, x, style, depth + 1)) return -1;
     return qc_buf_puts(b, "]");
   }
   if (!json_is_object(v))
     return qc_dumps(v, b);
+  if (style == SCHEMA) {
+    json_t *kind = json_object_get(v, "type");
+    if (kind && !json_string_length(kind) && !gem_type_list(kind))
+      return -1;
+  }
   if (qc_buf_puts(b, "{"))
     return -1;
   size_t n = 0;
@@ -107,19 +169,58 @@ static int gem_value(qc_buf *b, json_t *v, enum gem_style style, int depth) {
   for (size_t i = 0; !rc && i < n; i++) {
     k = keys[i];
     x = json_object_get(v, k);
-    enum gem_style sub = VALUE;
-    if (style == ITEMS && !strcmp(k, "properties"))
-      sub = PROPERTIES;
-    if (style == ITEMS && !strcmp(k, "type"))
-      sub = SCHEMA;
-    rc = !gem_key(k) || (i && qc_buf_puts(b, ",")) || qc_buf_puts(b, k) ||
+    enum gem_style sub = gem_child(style, k);
+    int ref = (style == ITEMS || style == SCHEMA) && !strcmp(k, "$ref");
+    if (ref)
+      w->refs = 1;
+    // '$' is only legal on a schema keyword, never in a property or tool name.
+    rc = (ref && !json_is_string(x)) || (!ref && sub != DEFINITIONS && !gem_key(k)) ||
+         (i && qc_buf_puts(b, ",")) || qc_buf_puts(b, k) ||
          qc_buf_puts(b, ":") ||
-         (style == PROPERTIES ? gem_schema(b, x, depth + 1)
-                              : gem_value(b, x, sub, depth + 1));
+         (style == PROPERTIES ? gem_schema(w, x, depth + 1)
+                              : gem_value(w, x, sub, depth + 1));
   }
   free(keys);
   return rc || qc_buf_puts(b, "}");
 }
+
+static int gem_literal(qc_buf *b, json_t *v) {
+  return gem_value(&(gem_writer){.out = b}, v, VALUE, 0);
+}
+
+static int gem_parameters(qc_buf *b, json_t *params) {
+  if (params && !json_is_object(params))
+    return -1;
+  if (!json_object_size(params))
+    return 0;
+  json_t *props = json_object_get(params, "properties"),
+         *required = json_object_get(params, "required");
+  const char *type = json_string_value(json_object_get(params, "type"));
+  if ((type && strcasecmp(type, "object")) || (props && !json_is_object(props)) ||
+      (required && !json_is_array(required)) || qc_buf_puts(b, ",parameters:{"))
+    return -1;
+
+  gem_writer w = {.out = b};
+  if (json_object_size(props) &&
+      (qc_buf_puts(b, "properties:") || gem_value(&w, props, PROPERTIES, 0) ||
+       qc_buf_puts(b, ",")))
+    return -1;
+  // Write definitions once. Recursive references cannot be expanded in place.
+  if (w.refs) {
+    const char *defs[] = {"$defs", "definitions"};
+    for (int i = 0; i < 2; i++) {
+      json_t *d = json_object_get(params, defs[i]);
+      if (d && (!json_is_object(d) || qc_buf_puts(b, defs[i]) || qc_buf_puts(b, ":") ||
+                gem_value(&w, d, DEFINITIONS, 0) || qc_buf_puts(b, ",")))
+        return -1;
+    }
+  }
+  if (json_array_size(required) &&
+      (qc_buf_puts(b, "required:") || gem_literal(b, required) || qc_buf_puts(b, ",")))
+    return -1;
+  return qc_buf_puts(b, "type:" GQUOTE "OBJECT" GQUOTE "}");
+}
+
 static int gem_tools(qc_buf *b, const json_t *tools) {
   size_t i;
   json_t *tool;
@@ -133,31 +234,8 @@ static int gem_tools(qc_buf *b, const json_t *tools) {
     if ((kind && (!json_is_string(kind) || strcmp(json_string_value(kind), "function"))) ||
         !gem_key(name) || qc_buf_puts(b, "<|tool>declaration:") ||
         qc_buf_puts(b, name) || qc_buf_puts(b, "{description:") ||
-        gem_string(b, description ? description : ""))
-      return -1;
-    if (params && !json_is_object(params))
-      return -1;
-    if (json_object_size(params)) {
-      json_t *props = json_object_get(params, "properties"),
-             *required = json_object_get(params, "required");
-      const char *type = json_string_value(json_object_get(params, "type"));
-      if ((type && strcasecmp(type, "object")) ||
-          (props && !json_is_object(props)) ||
-          (required && !json_is_array(required)) ||
-          qc_buf_puts(b, ",parameters:{"))
-        return -1;
-      if (json_object_size(props) &&
-          (qc_buf_puts(b, "properties:") ||
-           gem_value(b, props, PROPERTIES, 0) || qc_buf_puts(b, ",")))
-        return -1;
-      if (json_array_size(required) &&
-          (qc_buf_puts(b, "required:") || gem_value(b, required, VALUE, 0) ||
-           qc_buf_puts(b, ",")))
-        return -1;
-      if (qc_buf_puts(b, "type:" GQUOTE "OBJECT" GQUOTE "}"))
-        return -1;
-    }
-    if (qc_buf_puts(b, "}<tool|>"))
+        gem_string(b, description ? description : "") || gem_parameters(b, params) ||
+        qc_buf_puts(b, "}<tool|>"))
       return -1;
   }
   return 0;
@@ -175,7 +253,7 @@ static int gem_history(qc_buf *b, json_t *calls) {
             : json_incref(args);
     int rc = !gem_key(name) || !json_is_object(obj) ||
              qc_buf_puts(b, "<|tool_call>call:") || qc_buf_puts(b, name) ||
-             gem_value(b, obj, VALUE, 0) || qc_buf_puts(b, "<tool_call|>");
+             gem_literal(b, obj) || qc_buf_puts(b, "<tool_call|>");
     json_decref(obj);
     if (rc)
       return -1;
@@ -197,7 +275,7 @@ static int gem_response(qc_buf *b, json_t *calls, json_t *result) {
       qc_buf_puts(b, name))
     return -1;
   if (json_is_object(content)) {
-    if (gem_value(b, content, VALUE, 0))
+    if (gem_literal(b, content))
       return -1;
   } else {
     if (qc_buf_puts(b, "{value:"))
@@ -214,7 +292,7 @@ static int gem_response(qc_buf *b, json_t *calls, json_t *result) {
       }
       if (qc_buf_puts(b, GQUOTE))
         return -1;
-    } else if (gem_value(b, content, VALUE, 0))
+    } else if (gem_literal(b, content))
       return -1;
     if (qc_buf_puts(b, "}"))
       return -1;
