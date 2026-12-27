@@ -2,6 +2,75 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Unpacking routed Q4 weights
+
+**Use one 16-input dot product for the gate, up and down projections.**
+The [December 27 trial](benchmarks.md#comparing-routed-q4-products)
+keeps Quench's four partial sums and the original 32-lane reduction.
+Each SIMD lane still reads two byte-aligned words, even when the
+checkpoint starts a matrix seven bytes past an eight-byte boundary.
+
+[MARLIN](https://arxiv.org/pdf/2408.11743#page=6) describes recovering
+two 4-bit integers at a time using the fraction bits of a pair of
+binary16 numbers. At 1,024 each consecutive representable number is
+one unit apart. A low nibble gives `1024 + q`. Subtracting 1,024
+recovers the exact unsigned code. A high nibble gives `1024 + 16q`,
+so multiplying by 1/16 and subtracting 64 recovers the code. Quench
+then does the dot products and affine correction in FP32. This only
+changes how the kernel reads codes. All 65,536 possible halves of a
+word passed in each position in the host check.
+
+All six alternatives matched 2,359,296 BF16 elements each at widths
+1 through 8. Among them, extracting even and odd nibbles as bytes
+saved under 1% and sharing weights between adjacent rows that chose
+the same expert cost time. The binary16 method won the
+[isolated comparison](../benchmarks/routed-weights-micro-2026-12-27.csv).
+Across 14 balanced rounds, its median paired reduction for the sum at
+3, 4, 6 and 8 rows was 3.06%. Times below are GPU milliseconds for 40
+routed layers with a mix of shared and distinct experts.
+
+
+| Rows | Down | Original | Binary16 unpack | Median paired saving |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | Combined | 1.214 | 1.204 | 0.80% |
+| 3 | Combined | 2.415 | 2.380 | 1.36% |
+| 3 | Parallel | 2.410 | 2.370 | 1.61% |
+| 4 | Combined | 3.056 | 3.010 | 1.52% |
+| 6 | Combined | 4.280 | 4.125 | 3.61% |
+| 8 | Combined | 5.510 | 5.280 | 4.32% |
+
+The [full engine runs](../benchmarks/routed-weights-engine-2026-12-27.csv)
+on Qwen4 35B oQ4 kept four of six DFlash2 pairs and three of four MTP
+pairs. All seven had shorter decode times. These are medians in ms
+per launch, each with either eight DFlash2 prompts or four MTP prompts.
+The copy prompt is included in the totals. First-ID time was flat.
+
+| Interval | DFlash2 r12 BF16 | MTP NVFP4 |
+| --- | ---: | ---: |
+| First IDs | 1,004 → 1,002 | 827 → 829 |
+| Decode GPU | 7,104 → 7,031 | 1,997 → 1,977 |
+| Decode wall | 7,462 → 7,353 | 2,100 → 2,085 |
+| Decode without copy | 6,978 → 6,873 | 1,830 → 1,816 |
+| Copy alone | 480 → 474 | 271 → 267 |
+| Process wall | 9,218 → 9,113 | 3,579 → 3,563 |
+| Process CPU | 1,468 → 1,422 | 931 → 926 |
+
+Median paired savings in decode wall time were 1.47% and 0.99%.
+CPU time fell in two pairs in each group. Peak footprint stayed
+within 1 MiB at 2,232 and 1,480 MiB respectively. Only the first
+[HTTP pair](../benchmarks/routed-weights-http-2026-12-27.csv) stayed
+cool. Its four coding requests took 18.873 then 18.041 seconds in total.
+The other pair ran warmer and changed direction. Leave HTTP speed open.
+
+All 27,854 output IDs per build matched across plain, sampled,
+interrupted and resumed turns, both drafters and the coding requests,
+including the fixed-length warm-ups. So did all 47,677,440 plain
+BF16 scores, the draft counts and recorded replies. Both versions
+returned the original queue function for the planted bug and made
+only the requested edit to the Python syntax tree. The check did
+not execute generated code. These results establish parity on this
+sample. They do not measure a change in coding skill.
+
 ## Repetition on speculative targets
 
 **Honor the request and leave the default off.** Qwen4 and Inkling-2

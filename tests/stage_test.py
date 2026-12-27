@@ -18,6 +18,10 @@ from native_stages import AttentionCache, Device, Stage, barrier_plan, kernel_si
 METALLIB = Path("build/stages.metallib")
 
 
+def truncated_bf16(values):
+    return (values.astype(np.float32).view(np.uint32) >> 16).astype(np.uint16)
+
+
 class StageLayoutTest(unittest.TestCase):
     def test_one_row_expert_buffer_slots(self):
         signatures = kernel_signatures()
@@ -632,6 +636,56 @@ class StageTest(unittest.TestCase):
         for actual, e in zip(outputs(), expected):
             np.testing.assert_array_equal(actual, e)
 
+    def test_routed_q4_matches_separate_projections(self):
+        # Shuffled overlaps, a disjoint pair and an unpaired row.
+        rng = np.random.default_rng(917)
+        d = self.d
+        rows = 5
+        routes = [rng.permutation(8), rng.permutation(8), np.arange(8),
+                  np.arange(8, 16), rng.permutation(16)[:8]]
+        ids = d.upload(np.array(routes, np.uint32))
+
+        def unaligned(data):
+            # Tensor data in a safetensors file may start at an odd byte.
+            raw = d.upload(np.r_[np.uint8(0), data.ravel().view(np.uint8)])
+            d.seal(raw)
+            return d.mapped_slice(raw, 1, data.nbytes)
+
+        def matrix():
+            count = 16 * 512 * 2048
+            return [unaligned(rng.integers(256, size=count // 2, dtype=np.uint8)),
+                    unaligned(truncated_bf16(rng.uniform(.001, .01, count // 64))),
+                    unaligned(truncated_bf16(rng.uniform(-.075, 0, count // 64)))]
+
+        gate, up, down = matrix(), matrix(), matrix()
+        x = d.upload(truncated_bf16(rng.standard_normal((rows, 2048))))
+        weights = d.upload(truncated_bf16(rng.uniform(.01, .2, (rows, 8))))
+        # Dispatch just the eight routed slots of the general kernels.
+        # Leave their ninth slot (the shared contribution) at zero.
+        separate = d.alloc(rows * 9 * 512 * 2)
+        values = d.upload(np.zeros((rows, 9, 2048), np.uint16))
+        shared = d.upload(np.zeros((rows, 2048), np.uint16))
+        reference = d.alloc(rows * 2048 * 2)
+        d.op("moe_one_glu", [x, *gate, *up, *gate, *up, ids, separate], [], (128, 8, rows), 128)
+        d.op("moe_one_down", [separate, *down, *down, ids, values], [], (512, 8, rows), 128)
+        d.op("moe_one_combine", [values, weights, shared, reference], [rows], (16 * rows, 1, 1), 128)
+
+        hidden = d.alloc(rows * 8 * 512 * 2)
+        d.op("moe_routed_glu", [x, *gate, *up, ids, hidden], [], (128, 8, rows), 128)
+        outputs = []
+        for kind, columns, threads in (("combine", 512, 128), ("parallel", 1024, 256)):
+            output = d.alloc(rows * 2048 * 2)
+            d.op("moe_routed_down_" + kind, [hidden, *down, ids, weights, shared, output],
+                 [], (columns, rows, 1), threads)
+            outputs.append(output)
+        d.run()
+        np.testing.assert_array_equal(d.read(hidden, (rows, 8, 512), np.uint16),
+                                      d.read(separate, (rows, 9, 512), np.uint16)[:, :8])
+        expected = d.read(reference, (rows, 2048), np.uint16)
+        self.assertTrue(expected.any())
+        for output in outputs:
+            np.testing.assert_array_equal(d.read(output, expected.shape, np.uint16), expected)
+
     def test_expert_ties_and_inverse_scatter(self):
         d = self.d
         # Every one of these rows has exactly tied logits. Each selected expert
@@ -826,19 +880,16 @@ class StageTest(unittest.TestCase):
         d, rng = self.d, np.random.default_rng(97)
         rows, k, n, group = 65, 2048, 512, 64
 
-        def bf16(values):
-            return (values.astype(np.float32).view(np.uint32) >> 16).astype(np.uint16)
-
         def projection():
             shape = (8, n, k // group)
             return [d.upload(rng.integers(0, 2**32, (8, n, k // 8), dtype=np.uint32)),
-                    d.upload(bf16(rng.uniform(0.001, 0.01, shape))),
-                    d.upload(bf16(rng.uniform(-0.1, 0, shape)))]
+                    d.upload(truncated_bf16(rng.uniform(0.001, 0.01, shape))),
+                    d.upload(truncated_bf16(rng.uniform(-0.1, 0, shape)))]
 
         # All eight experts get a full run and a one-row tail. Different
         # atomic arrival orders make the two halves of each SIMD tile
         # gather unrelated token rows.
-        tokens = bf16(rng.standard_normal((rows, k)))
+        tokens = truncated_bf16(rng.standard_normal((rows, k)))
         x, gate, up = d.upload(tokens), projection(), projection()
         ids = np.tile(np.arange(8, dtype=np.uint32), rows)
         ranks = np.stack([rng.permutation(rows) for _ in range(8)], axis=1).astype(np.uint32)
@@ -907,9 +958,6 @@ class StageTest(unittest.TestCase):
     def test_gemma_expert_gather_matches_separate_geglu(self):
         d, rng = self.d, np.random.default_rng(713)
 
-        def bf16(values):
-            return (values.astype(np.float32).view(np.uint32) >> 16).astype(np.uint16)
-
         # Two full runs, tails, and unused experts. The real 26B bank has
         # H=2816 and MF=704. Only the first three experts need weights.
         h, n, e = 2816, 704, 64
@@ -917,8 +965,8 @@ class StageTest(unittest.TestCase):
         def projection():
             shape = (3, n, h // 64)
             return [d.upload(rng.integers(2**32, size=(3, n, h // 8), dtype=np.uint32)),
-                    d.upload(bf16(rng.uniform(.001, .01, shape))),
-                    d.upload(bf16(rng.uniform(-.1, 0, shape)))]
+                    d.upload(truncated_bf16(rng.uniform(.001, .01, shape))),
+                    d.upload(truncated_bf16(rng.uniform(-.1, 0, shape)))]
 
         gate, up = projection(), projection()
         for rows, top in ((65, 2), (9, 1), (273, 2)):
@@ -927,7 +975,7 @@ class StageTest(unittest.TestCase):
                 ids[:, 1] = 1
                 ids[-1, 1] = 2
                 ids[::2] = ids[::2, ::-1].copy()
-            tokens = bf16(rng.standard_normal((rows, h)) * 4)
+            tokens = truncated_bf16(rng.standard_normal((rows, h)) * 4)
             slots = ids.size
             counts = np.bincount(ids.ravel(), minlength=e)
             padded = (counts + 15) // 16 * 16
@@ -975,21 +1023,18 @@ class StageTest(unittest.TestCase):
         # 16-row tail of a partial 64-row tile.
         d, rng = self.d, np.random.default_rng(714)
 
-        def bf16(values):
-            return (values.astype(np.float32).view(np.uint32) >> 16).astype(np.uint16)
-
         h, n = 1024, 1536
 
         def projection():
             shape = (n, h // 64)
             return [d.upload(rng.integers(2**32, size=(n, h // 8), dtype=np.uint32)),
-                    d.upload(bf16(rng.uniform(.001, .01, shape))),
-                    d.upload(bf16(rng.uniform(-.1, 0, shape)))]
+                    d.upload(truncated_bf16(rng.uniform(.001, .01, shape))),
+                    d.upload(truncated_bf16(rng.uniform(-.1, 0, shape)))]
 
         gate, up = projection(), projection()
         for m in (16, 37, 80, 257):
             rows = (m + 15) // 16 * 16
-            x = d.upload(bf16(rng.standard_normal((rows, h)) * 4))
+            x = d.upload(truncated_bf16(rng.standard_normal((rows, h)) * 4))
             source = d.upload(np.arange(rows, dtype=np.uint32))
             old, tmp, new = [d.alloc(rows * n * 2) for _ in range(3)]
             params = [h, n, rows, 64, 0, 1]
@@ -1046,12 +1091,9 @@ class StageTest(unittest.TestCase):
         k, n, m, group = 192, 128, 96, 64
         rng = np.random.default_rng(7)
 
-        def bf16(values):
-            return (values.astype(np.float32).view(np.uint32) >> 16).astype(np.uint16)
-
-        x = d.upload(bf16(rng.standard_normal((m, k))))
-        scale = d.upload(bf16(rng.uniform(0.001, 0.01, (n, k // group))))
-        bias = d.upload(bf16(rng.uniform(-0.5, 0.5, (n, k // group))))
+        x = d.upload(truncated_bf16(rng.standard_normal((m, k))))
+        scale = d.upload(truncated_bf16(rng.uniform(0.001, 0.01, (n, k // group))))
+        bias = d.upload(truncated_bf16(rng.uniform(-0.5, 0.5, (n, k // group))))
         for bits in (4, 8):
             codes = d.upload(
                 rng.integers(0, 2**32, (n, k * bits // 32), dtype=np.uint32)
@@ -1081,13 +1123,10 @@ class StageTest(unittest.TestCase):
         d, rng = self.d, np.random.default_rng(98)
         k, widths, rows, group = 512, (256, 128), 96, 64
 
-        def bf16(values):
-            return (values.astype(np.float32).view(np.uint32) >> 16).astype(np.uint16)
-
-        x = d.upload(bf16(rng.standard_normal((rows, k))))
+        x = d.upload(truncated_bf16(rng.standard_normal((rows, k))))
         weights = [[d.upload(rng.integers(0, 2**32, (n, k // 4), dtype=np.uint32)),
-                    d.upload(bf16(rng.uniform(0.001, 0.01, (n, k // group)))),
-                    d.upload(bf16(rng.uniform(-0.5, 0.5, (n, k // group))))] for n in widths]
+                    d.upload(truncated_bf16(rng.uniform(0.001, 0.01, (n, k // group)))),
+                    d.upload(truncated_bf16(rng.uniform(-0.5, 0.5, (n, k // group))))] for n in widths]
         old, new = ([d.alloc(rows * n * 2) for n in widths] for _ in range(2))
         for n, matrix, out in zip(widths, weights, old):
             d.op("affine_staged_q8", [x, *matrix, out, d.dummy, d.dummy], [k, n, rows, group, 0, 1],
@@ -1104,15 +1143,12 @@ class StageTest(unittest.TestCase):
         d = self.d
         rng = np.random.default_rng(11)
 
-        def bf16(values):
-            return (values.astype(np.float32).view(np.uint32) >> 16).astype(np.uint16)
-
         # Cached rows, a row count that fills neither a 64-row block nor a
         # 4-row tile, and totals that do and do not end on a 32-key block.
         for past, rows in ((0, 64), (40, 101), (27, 37), (0, 2048)):
             total = past + rows
-            q = d.upload(bf16(rng.standard_normal((rows, 16, 256))))
-            keys, values = (bf16(rng.standard_normal((2, total, 256))) for _ in range(2))
+            q = d.upload(truncated_bf16(rng.standard_normal((rows, 16, 256))))
+            keys, values = (truncated_bf16(rng.standard_normal((2, total, 256))) for _ in range(2))
             stride = total + 7
             wide_keys, wide_values = (
                 d.upload(np.pad(kv, ((0, 0), (0, 7), (0, 0)))) for kv in (keys, values)
