@@ -1,5 +1,6 @@
 // CPU logit sampler. See logit_sampler.h.
 #include "logit_sampler.h"
+#include "token_mask.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -135,7 +136,7 @@ static inline int16_t max_code32(const uint16_t *p) {
 }
 
 // The stream score of one finite logit, exactly as the reference loop in
-// sample() computes it (no allowed mask, no windowed penalty).
+// sample() computes it (no windowed penalty).
 // Without a penalty l is unchanged, so skip the count lookup.
 static inline float stream_score(const qs_sampler *s, float l, uint32_t id) {
   if (penalized(&s->options) && s->count[id])
@@ -190,15 +191,16 @@ static int32_t skip_limit(double root, float t, uint16_t hint) {
   return lo;
 }
 
-// A top-k draw with no mask and a nonnegative presence penalty can keep the
+// A top-k draw with a nonnegative presence penalty can keep the
 // same heap as the reference path without materializing one candidate per
 // vocabulary entry. IDs arrive in ascending order, so ties cannot beat the
 // current minimum.
 static size_t stream_topk(qs_sampler *s, const uint16_t *logits, size_t k,
-                          float *best) {
+                          const uint32_t *allowed, float *best) {
   size_t n = 0;
-  uint32_t id = 0;
-  for (; id < s->vocab; ++id) {
+  qs_ids ids = {.mask = allowed, .vocab = s->vocab};
+  uint32_t id = qs_next(&ids);
+  for (; id < s->vocab; id = qs_next(&ids)) {
     float l = bf16(logits[id]);
     if (!isfinite(l))
       continue;
@@ -210,7 +212,7 @@ static size_t stream_topk(qs_sampler *s, const uint16_t *logits, size_t k,
       *best = l;
   }
   // Do not reorder a row with <= k valid entries, including when top_p=1.
-  if (id == s->vocab)
+  if (id >= s->vocab)
     return n;
   for (size_t i = k / 2; i-- > 0;)
     sift(s->c, k, i);
@@ -224,11 +226,19 @@ static size_t stream_topk(qs_sampler *s, const uint16_t *logits, size_t k,
     // fall through to the exact loop.
     while (s->vocab - id >= 32 && max_code32(logits + id) <= limit)
       id += 32;
+    if (allowed && id < s->vocab && !allowed[id >> 5]) {
+      uint32_t word = (id >> 5) + 1;
+      while (word <= (s->vocab - 1) / 32 && !allowed[word])
+        ++word;
+      if (word > (s->vocab - 1) / 32)
+        break;
+      id = word * 32;
+    }
     uint32_t width = s->vocab - id < 32 ? s->vocab - id : 32;
     int moved = 0;
     for (uint32_t end = id + width; id < end; ++id) {
       // The same bound per ID (a stale limit is only more conservative).
-      if ((int16_t)logits[id] <= limit)
+      if ((int16_t)logits[id] <= limit || (allowed && !(allowed[id >> 5] >> (id & 31) & 1u)))
         continue;
       float l = bf16(logits[id]);
       if (!isfinite(l))
@@ -279,49 +289,10 @@ static int memo_begin(qs_sampler *s) {
   return 1;
 }
 
-static int64_t sample(qs_sampler *s, const uint16_t *logits, const uint32_t *allowed,
-                  const qs_params *p, const uint32_t *history, size_t history_count,
-                  uint64_t *rng, int stream) {
-  if (!s || !logits || !p || !rng || !(p->temperature > 0) || !(p->top_p > 0) ||
-      p->top_p > 1 || !(p->penalty >= 1))
-    return -1;
-  // Penalty: counts over the last `window` history IDs.
-  size_t first = p->window && history_count > p->window ? history_count - p->window : 0;
-  const int windowed = p->penalty != 1.0f && p->window && history_count;
-  if (windowed)
-    for (size_t i = first; i < history_count; ++i)
-      if (history[i] < s->vocab)
-        ++s->count[history[i]];
-  size_t n = 0;
-  float best = -INFINITY;
-  if (stream && !allowed && s->options.presence >= 0 && p->top_k &&
-      p->top_k <= 256 && s->vocab >= 4096) {
-    n = stream_topk(s, logits, p->top_k, &best);
-  } else {
-    for (uint32_t id = 0; id < s->vocab; ++id) {
-      if (allowed && !(allowed[id >> 5] >> (id & 31) & 1u))
-        continue;
-      float l = bf16(logits[id]);
-      if (!isfinite(l))
-        continue;
-      if (stream && s->count[id])
-        l = penalize(&s->options, l, s->count[id]);
-      if (windowed && s->count[id]) {
-        float m = powf(p->penalty, (float)s->count[id]);
-        l = l < 0 ? l * m : l / m;
-      }
-      l /= p->temperature;
-      s->c[n].id = id;
-      s->c[n].p = l;
-      if (l > best)
-        best = l;
-      ++n;
-    }
-  }
-  if (windowed)
-    for (size_t i = first; i < history_count; ++i)
-      if (history[i] < s->vocab)
-        s->count[history[i]] = 0;
+// Both the bounded heap and the full scan feed the same filters and RNG.
+static int64_t draw_candidates(qs_sampler *s, const uint16_t *logits, const uint32_t *allowed,
+                               const qs_params *p, uint64_t *rng, int stream, size_t n,
+                               float best) {
   if (!n)
     return -1;
   // The stream path can prune on logits before exponentiating the shortlist.
@@ -419,6 +390,46 @@ static int64_t sample(qs_sampler *s, const uint16_t *logits, const uint32_t *all
   return s->c[lo < keep ? lo : keep - 1].id;
 }
 
+static int64_t sample(qs_sampler *s, const uint16_t *logits, const uint32_t *allowed,
+                      const qs_params *p, const uint32_t *history, size_t history_count,
+                      uint64_t *rng, int stream) {
+  if (!s || !logits || !p || !rng || !(p->temperature > 0) || !(p->top_p > 0) ||
+      p->top_p > 1 || !(p->penalty >= 1))
+    return -1;
+  // Penalty: counts over the last `window` history IDs.
+  size_t first = p->window && history_count > p->window ? history_count - p->window : 0;
+  const int windowed = p->penalty != 1.0f && p->window && history_count;
+  if (windowed)
+    for (size_t i = first; i < history_count; ++i)
+      if (history[i] < s->vocab)
+        ++s->count[history[i]];
+  size_t n = 0;
+  float best = -INFINITY;
+  qs_ids ids = {.mask = allowed, .vocab = s->vocab};
+  for (uint32_t id = qs_next(&ids); id < s->vocab; id = qs_next(&ids)) {
+    float l = bf16(logits[id]);
+    if (!isfinite(l))
+      continue;
+    if (stream && s->count[id])
+      l = penalize(&s->options, l, s->count[id]);
+    if (windowed && s->count[id]) {
+      float m = powf(p->penalty, (float)s->count[id]);
+      l = l < 0 ? l * m : l / m;
+    }
+    l /= p->temperature;
+    s->c[n].id = id;
+    s->c[n].p = l;
+    if (l > best)
+      best = l;
+    ++n;
+  }
+  if (windowed)
+    for (size_t i = first; i < history_count; ++i)
+      if (history[i] < s->vocab)
+        s->count[history[i]] = 0;
+  return draw_candidates(s, logits, allowed, p, rng, stream, n, best);
+}
+
 int64_t qs_sample(qs_sampler *s, const uint16_t *logits, const uint32_t *allowed,
                   const qs_params *p, const uint32_t *history, size_t history_count,
                   uint64_t *rng) {
@@ -457,13 +468,23 @@ void qs_record(qs_sampler *s, uint32_t id) {
 uint32_t qs_best(const uint16_t *logits, uint32_t vocab, const uint32_t *allowed) {
   uint32_t best = vocab;
   float peak = -INFINITY;
-  for (uint32_t id = 0; id < vocab; ++id) {
-    if (!(allowed[id >> 5] >> (id & 31) & 1u))
+  int32_t limit = INT32_MIN;
+  for (uint32_t word = 0; word < vocab / 32 + (vocab % 32 != 0); ++word) {
+    uint32_t base = word * 32, bits = allowed[word];
+    // The block maximum bounds every allowed logit in it. Later ties lose.
+    if (!bits || (vocab - base >= 32 && max_code32(logits + base) <= limit))
       continue;
-    float value = bf16(logits[id]);
-    if (value > peak && value < INFINITY) {
-      peak = value;
-      best = id;
+    while (bits) {
+      uint32_t id = base + qs_take(&bits);
+      if (id >= vocab)
+        break;
+      float value = bf16(logits[id]);
+      if (value > peak && value < INFINITY) {
+        peak = value;
+        best = id;
+        if (value >= 0)
+          limit = logits[id] & 0x7fff;
+      }
     }
   }
   return best;
@@ -772,6 +793,11 @@ int64_t qs_draw(qs_sampler *s, const uint16_t *logits, const uint32_t *allowed) 
       s->rng = rng;
       return result;
     }
+  }
+  if (logits && o->presence >= 0 && p.top_k && p.top_k <= 256 && s->vocab >= 4096) {
+    float best = -INFINITY;
+    size_t n = stream_topk(s, logits, p.top_k, allowed, &best);
+    return draw_candidates(s, logits, allowed, &p, &s->rng, 1, n, best);
   }
   return sample(s, logits, allowed, &p, NULL, 0, &s->rng, 1);
 }

@@ -2,6 +2,62 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Skipping rejected token prefixes
+
+A grammar only needs the full mask if it refuses the model’s first pick.
+The [llguidance trie](https://github.com/guidance-ai/llguidance/blob/main/docs/optimizations.md)
+skips whole rejected subtrees. Quench keeps its sorted vocabulary. If
+the grammar accepts `a` bytes, the next entry sharing more than `a`
+bytes must also fail. The same is true up to the next shorter common
+prefix. Store the length and a bounded skip in the four bytes previously
+used for length. A jump longer than 65,535 entries takes several steps.
+
+Both samplers now visit allowed IDs in increasing order. Keep only the
+winning candidates for small top-k and skip BF16 blocks whose maximum
+cannot improve the greedy pick or heap minimum. The early versions using
+only set bits or spans helped sparse masks but still spent hundreds of
+microseconds on broad ones. The maximum is useful when many IDs survive.
+The tests include ties, signed zero, padded mask words and long prefix runs.
+
+[Host measurements](../benchmarks/masks-2026-12-27.csv) in µs on the
+248,320-entry Qwen4 vocabulary. Each cell gives the median before and
+after across eight launches per build. The last three columns use
+synthetic logits. The stream column runs the shared sampler on this
+vocabulary to isolate the algorithm. Qwen4 itself uses the target sampler.
+
+| Allowed | Mask | Greedy | Stream draw | Target draw |
+| --- | ---: | ---: | ---: | ---: |
+| 1 key token | 83.90 → 1.51 | 52.51 → 1.70 | 70.83 → 1.73 | 60.24 → 1.78 |
+| 10 digits | 83.71 → 1.50 | 53.42 → 1.71 | 64.59 → 1.80 | 57.32 → 1.74 |
+| 104,260 text tokens | 2,234 → 2,222 | 313 → 3.88 | 440 → 6.04 | 696 → 108 |
+| All but two | 0.83 → 0.79 | 654 → 4.13 | 261 → 5.75 | 833 → 225 |
+
+Building the vocabulary once cost 31.76 → 32.77 ms for Qwen4 and
+18.65 → 19.42 ms for Qwen3. The Qwen3 key mask took 51.78 → 1.23 µs.
+The broad text mask still needs most of the grammar walk. All mask bits
+matched individual token checks. All masks and selected IDs matched the
+old build. Across 18 unrestricted sampling controls, all ID hashes
+matched and median paired changes in mean time per draw varied from
+−14.7% to +6.1%.
+
+[Server measurements](../benchmarks/mask-server-2026-12-27.csv) use
+four fresh pairs. Median total HTTP time for 12 structured replies was
+372.35 → 365.57 ms for Qwen3 and 1,712.91 → 1,705.18 ms for Qwen4.
+Both also got slightly faster on two unrestricted requests. The
+differences are small enough that we claim only the CPU savings above.
+Both builds agreed on prompt hashes and every one of 2,584 generated IDs
+in 112 pairs. All structured replies were valid. Qwen3 got both fields
+right on 3/12 per run and Qwen4 on 6/12. All 40 CPU and 16 server
+launches had normal pressure and thermal readings with no swap-outs.
+
+The first GPU check found that only EXL3 exposed plain Qwen4 scores.
+Every plain head writes the same vocabulary buffer. Make those scores
+available to diagnostics, still excluding exact prefix hits and drafts.
+The [retest](benchmarks.md#timing-constrained-token-selection) repeated the
+comparison and recomputed all 960 greedy picks from the two models’
+BF16 rows. The drafted replies, seeded draws and pause/resume checks
+passed. The tables use only that retest.
+
 ## Sharing the Qwen4 attention loop
 
 The two grouped-query kernels for selected keys now share the traversal,

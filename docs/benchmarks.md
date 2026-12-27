@@ -322,6 +322,48 @@ setup time. Report `copy` separately. The CSV's `first_diff` and
 control. A blank means no difference or an inapplicable comparison.
 Hashes use SHA-256 of Python's default `json.dumps` of each ID list.
 
+## Timing constrained token selection
+
+Use the [same two checkpoints and server flags](#checking-field-meanings)
+as the field test. For the [December 27 comparison](experiments.md#skipping-rejected-token-prefixes),
+build both revisions with the same `tests/mask_bench.c` and its link rule
+in `mk/structured_output.mk`. The original was `8c9e045`. Keep assertions on.
+
+```sh
+make build/mask_bench build/logit_sampler_bench
+build/mask_bench "$MODEL" > answers.bin 2> timings.csv
+build/logit_sampler_bench 80
+```
+
+Alternate the launch order in eight fresh CPU pairs per vocabulary and
+four pairs of the unrestricted sampler. Compare `answers.bin` byte for
+byte. It holds the mask words and the three ID sequences per case. Check
+all 18 unrestricted ID hashes too. After the one-time vocabulary setup
+in ms, each timing row gives the case, vocabulary, allowed count, calls
+per stage and mean µs for mask construction, greedy search, a seeded
+stream draw and a Qwen4 target draw. The row uses 512 repeating positive
+BF16 values and top-k 20, top-p 0.9, temperature 0.7. These are CPU costs
+when a first pick is refused. They exclude the forward pass.
+
+For HTTP, use four fresh pairs per model with identical Metal libraries.
+Run the [server](server.md) and GPU checks in an [exclusive window](../AGENTS.md).
+Use zero-based entries 0, 1, 8, 11, 12 and 15 from `cases()` in
+`tools/schema_prompt_cases.py`, each with `body("default", ...)` then
+`body("on", ...)`. For entries 1, 8 and 15 set temperature 0.6, top-k 20,
+top-p 0.95, presence penalty 0.15 and seed 17. Finish with “Name six
+rivers in Europe and give one fact about each.” twice without a schema,
+thinking off, 64 output tokens, top-k 20, top-p 0.95, seed 17 and
+temperatures 0 then 0.6. Compare prompt hashes, counts, all output IDs,
+text, stop reasons and scores. HTTP times sum the requests in each group,
+including connection setup. Launch wall time includes startup, probes
+and shutdown. The server digest hashes the compact JSON array of the 14 output ID arrays. CPU and peak RSS come from the child process. RSS excludes
+some GPU allocations and cannot establish total model memory use.
+
+For an independent greedy check, build `build/chat_cli build/stream_cli
+build/stages.metallib` and run `python3.15 tests/constraint_gpu.py "$MODEL"
+--copy-gram 8 --max-tokens 160 --check-scores` in that window. It also
+checks seeded replies, drafted blocks and a pause/resume.
+
 ## Comparing picked attention
 
 Build `make stage-probe build/quench-generate build/chat_cli` on the Mac.

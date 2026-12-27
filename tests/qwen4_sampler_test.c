@@ -105,7 +105,7 @@ static void compare_filters(void) {
 // Draws among the allowed IDs, against a qsort of those alone.
 static void compare_allowed(void) {
   enum { V = 521 };
-  const uint32_t widths[] = {0, 1, 20, 300};
+  const uint32_t widths[] = {0, 1, 20, 256, 257, 300};
   const uint32_t steps[] = {1, 2, 7, V}; // every, each second, each seventh, one ID
   uint32_t state = 77, drawn = 0;
   for (uint32_t i = 0; i < V; ++i) {
@@ -127,6 +127,7 @@ static void compare_allowed(void) {
           int old = (i & 7) == 7 || i == 14 || i == 32 || i == 100;
           all[n++] = (qd_candidate){bf16(logits[i]) - (old ? s.presence : 0), i};
         }
+        allowed[V / 32] |= UINT32_MAX << (V % 32); // unused bits past the row
         qsort(all, n, sizeof *all, descending);
         if (s.top_k && s.top_k < n)
           n = s.top_k;
