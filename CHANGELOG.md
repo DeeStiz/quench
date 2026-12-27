@@ -4,10 +4,13 @@ Changes in each release, newest first. The archives and their checksums are on t
 
 ## Unreleased
 
-## 0.4.0-dev
+## 0.4.0
 
-- **LastKV 8B experiment.** The fixed-token test runner reads the 256K base checkpoint in BF16 or group-64 affine Q4. It shares history between layers. Server support remains disabled.
-
+- **Glimmer 30B · Quench4.** [Build a local mixed-precision model](docs/quench4.md) from Meta's BF16 files. The weights take 18.95 GiB including vision. With a DFlash2 assistant on a 48 GiB M5 Max, it wrote 128 tokens/s across [five short prompts](docs/experiments.md#glimmer-30b-quench4). Meta INT4 wrote 116 and returned the first token 15 ms sooner. Quench4 answered 286 of 299 [science questions](docs/experiments.md#glimmer-answer-choices-and-tools) correctly, against 289 for the original BF16 model. No weights ship with Quench.
+- **Repetition penalties on Qwen4 and Inkling-2.** When using a draft model, the server now applies the [penalty to the target](docs/experiments.md#repetition-on-speculative-targets) during verification too.
+- **Tool calls and structured replies.** The Messages API [keeps failed tool results](docs/experiments.md#failed-tool-results). [Large sets of choices](docs/experiments.md#large-tagged-choices) cost less to compile, and [more property types](docs/experiments.md#gemma-tool-properties) reach Gemma.
+- **Switching models.** Quench [reads ahead](docs/experiments.md#reading-ahead-on-cold-weight-mappings) while making weights available to Metal.
+- **LastKV 8B experiment.** The [fixed-token runner](docs/lastkv.md) shares history between layers. Q4 retrieved the expected value at 128K and missed it at 256K. This base checkpoint remains outside the chat server.
 - **GPT-OSS 20B.** `mlx-community/gpt-oss-20b-MXFP4-Q8` runs as a text chat with low, medium or high reasoning effort. Function calls are refused. On a 48 GiB M5 Max it wrote 147 tokens/s after a 2,048-token prompt, against 126 in mlx-lm. See [the guide](docs/runtime.md#gpt-oss).
 - **EXL3 checkpoints run as they are.** Quench reads the published files of Qwen3, Llama 3, Qwen3.5, Qwen3.8 and Qwen4 without converting them, text only. It is much slower than the other formats so far: on a 48 GiB M5 Max, Qwen3.8 27B wrote 6 tokens/s and the models with experts 27 to 50. See [the guide](docs/exl3.md).
 - **Qwen3 30B-A3B and Qwen3.5 35B-A3B.** These models with experts run from MLX 4-bit, EXL3 and GGUF files, text only and without a DFlash2 draft. On a 48 GiB M5 Max the MLX files wrote 172 and 185 tokens/s, against 132 and 142 in mlx-lm. See [the guide](docs/runtime.md#qwen-experts).
