@@ -2,6 +2,74 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Sampling in ID order
+
+[Grouping scores](#grouping-penalized-scores) left the full distribution
+slower. Without a grammar, a top-k limit or a top-p cutoff, the stream
+sampler visits IDs in order. Find the peak with a one-entry heap and
+cache each score’s probability after min-p. Save every 512th partial
+sum and the last. One uniform draw selects a block. Replay that block
+from the saved sum to recover the ID. Every addition uses its original
+order. The implementation shares the scaled score with grouped draws
+and the prefix search with the per-ID fallback.
+
+Negative presence can raise a score by at most the magnitude of the
+penalty. Repetition never raises it. Add this upper bound to the largest
+nonnegative BF16 logit of a block, then divide by temperature. Skip when
+even this result cannot beat the heap root. An all-negative block uses
+zero as its bound before the bonus. This works for small top-k too.
+
+Building separate lists of distinct values before summing took 166 µs
+against 93 µs for a plain full draw at 151,936 IDs in the first trial.
+The second tried blocks of 64, 128, 256 and 512 IDs. All four had similar
+CPU times. The last needs the fewest saved sums.
+
+The first GPU comparison found a regression in the regular top-64
+controls. The longer CPU check repeated it at 151,936 IDs, 13.41 → 18.16 µs.
+Hold the root aside while moving heap children up, compare probability
+and ID together, and on NEON check up to 128
+codes before the 32-ID loop. The heap still holds the same IDs in the
+same order. With 640 draws per case in six fresh rotating rounds, regular
+top-64 went from 13.31 to 12.66 µs and from 16.77 to 15.10 µs. With min-p
+the corresponding pairs were 11.65 → 11.32 and 15.32 → 13.88 µs.
+
+[Six alternating pairs](benchmarks.md#timing-full-distribution-draws)
+on the M5 Max used the same weights and kernels as the penalties test.
+[CPU medians](../benchmarks/ordered-2026-12-27.csv) are in µs per draw
+with 80 draws per case. The `full` driver used 495 → 161 ms of CPU and
+15.39 → 9.11 MiB of peak RSS.
+
+| Case | 151,936 IDs | 262,144 IDs |
+| --- | ---: | ---: |
+| Full, temperature 1 | 313.38 → 93.97 | 517.69 → 158.56 |
+| Full, both penalties | 359.39 → 104.73 | 589.44 → 167.32 |
+| Min-p | 245.56 → 91.57 | 415.55 → 153.47 |
+| Top 64, negative presence | 157.53 → 24.69 | 265.07 → 35.29 |
+
+All 36 CPU cases matched their previous ID hashes. Standard controls
+were mixed. At 151,936 IDs top 50 with repetition rose from 12.87 to
+14.12 µs and top-p with repetition from 145 to 154 µs. Both fell at
+262,144 IDs. Plain top-p there rose from 176 to 182 µs on six of six
+pairs.
+
+[Qwen3 0.6B 4-bit HTTP](../benchmarks/ordered-http-2026-12-27.csv)
+used the same two prompts and up to 80 output IDs. Median wall times
+in ms sum requests within one process.
+
+| Requests per launch | Before | After | Pairs faster |
+| --- | ---: | ---: | ---: |
+| Ten full draws including two with min-p | 1,649.47 | 1,457.08 | 6/6 |
+| Two top-64 with negative presence | 296.27 | 273.25 | 6/6 |
+| Four other top-64 controls | 523.23 | 522.65 | 4/6 |
+| All 16 | 2,469.78 | 2,253.89 | 6/6 |
+
+Server CPU time fell from 0.96 to 0.76 s. Peak RSS rose from 126.43 to
+128.77 MiB. All 24 CPU and 12 server processes in the window ran at
+nominal thermal state and normal memory pressure with no swap-outs.
+All prompt hashes, text, finish reasons and 7,080 output IDs per build
+matched. A full sort agreed on 1,280 actual draws and both pause/resume
+checks matched. Qwen4 uses a different target sampler.
+
 ## Grouping penalized scores
 
 The earlier stream sampler grouped equal BF16 scores with at most

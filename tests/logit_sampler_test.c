@@ -160,6 +160,9 @@ static void large_stream(void) {
       {.temperature = .001f, .top_k = 256, .presence = 2, .seed = 12},
       {.temperature = 2, .top_k = 33, .top_p = 1, .presence = 1e37f, .seed = 13},
       {.temperature = .5f, .top_k = 16, .presence = -.25f, .seed = 14},
+      {.temperature = .5f, .top_k = 64, .presence = -2, .top_p = .95f, .seed = 12},
+      {.temperature = .6f, .top_k = 1, .presence = -2, .repetition = 1.125f, .seed = 30},
+      {.temperature = 3, .top_k = 20, .presence = -1e37f, .repetition = 1e10f, .seed = 31},
       // Unfiltered rows and large top-k use the memoized exp.
       {.temperature = 1, .top_p = 1, .seed = 15},
       {.temperature = .7f, .top_p = 1, .presence = .5f, .seed = 16},
@@ -208,6 +211,58 @@ static void large_stream(void) {
         qs_record(ref, (uint32_t)b);
       }
     }
+  }
+  qs_close(fast);
+  qs_close(ref);
+}
+
+// Every skip decision must bound even the largest possible presence
+// boost, including negative logits, signed zero and rounded endpoints.
+static void check_bonus(void) {
+  const float temps[] = {.01f, .6f, 1, 1.25f, 1e30f};
+  const float bonuses[] = {0, .1f, .5f, 3.5f, 1e35f};
+  const uint16_t hints[] = {0, 0x1, 0x3b80, 0x3f00, 0x41a1, 0x7f7f, 0x8000, 0xc200};
+  for (size_t t = 0; t < sizeof temps / sizeof *temps; ++t)
+    for (size_t k = 0; k < sizeof bonuses / sizeof *bonuses; ++k)
+      for (size_t i = 0; i < sizeof hints / sizeof *hints; ++i) {
+        float temp = temps[t], bonus = bonuses[k];
+        float root = (bf16(hints[i]) + bonus) / temp;
+        int limit = skip_limit(root, temp, hints[i], bonus);
+        int expected = INT32_MIN;
+        for (int code = 0; code <= 0x7f7f; ++code)
+          if ((bf16((uint16_t)code) + bonus) / temp <= root)
+            expected = code;
+        assert(limit == expected);
+      }
+}
+
+// Put all the mass immediately before, on and after a block boundary,
+// with a partial last block and nonfinite entries between candidates.
+static void check_prefixes(void) {
+  enum { N = 4097 };
+  uint16_t row[N];
+  uint32_t ids[] = {0, 127, 128, 129, 511, 512, 513, 1023, 1024, 1025, 4095, 4096};
+  uint32_t all[(N + 31) / 32];
+  memset(all, 0xff, sizeof all);
+  qs_sampler *fast = NULL, *ref = NULL;
+  qd_engine_sampling o = {.temperature = 1, .min_p = 1, .seed = 42};
+  assert(!qs_begin(&fast, N, &o, NULL, 0) && !qs_begin(&ref, N, &o, NULL, 0));
+  for (size_t i = 0; i < N; ++i)
+    row[i] = 0x7fc0;
+  assert(qs_draw(fast, row, NULL) < 0 && qs_rng(fast) == 42);
+  for (size_t i = 0; i < sizeof ids / sizeof *ids; ++i) {
+    row[ids[i]] = 0xc000;  // One valid negative value.
+    assert(qs_draw(fast, row, NULL) == ids[i]);
+    assert(full_draw(ref, row, all) == ids[i] && qs_rng(fast) == qs_rng(ref));
+    row[ids[i]] = 0xff80;
+  }
+  for (size_t i = 0; i < N; ++i)
+    row[i] = (uint16_t)(i & 1 ? 0x8000 : 0); // Equal masses.
+  uint64_t seed = qs_rng(fast);
+  fast->epoch = UINT32_MAX; // invalidate the masses from the single-ID draws
+  for (unsigned step = 0; step < 256; ++step) {
+    assert(qs_draw(fast, row, NULL) == (int64_t)(qs_uniform(&seed) * N));
+    assert(qs_rng(fast) == seed);
   }
   qs_close(fast);
   qs_close(ref);
@@ -474,6 +529,8 @@ int main(void) {
   sparse_stream();
   masked_stream();
   all_keys();
+  check_bonus();
+  check_prefixes();
   independent_history();
   tied_penalties();
   penalty_groups();

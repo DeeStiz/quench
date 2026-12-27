@@ -14,23 +14,35 @@ import numpy as np
 from turn_state_parity_gpu import make_prompt_ids, run_session
 
 
-def cases():
+def cases(full=False):
     logs = [f"Tank Delta day {i}: nitrate {12 + i % 3}, temperature 24, water clear."
             for i in range(1, 49)]
     prompts = [
         ("short", "Name six rivers in Europe and give one fact about each."),
         ("long", "\n".join(logs + ["Describe the nitrate trend in two sentences."])),
     ]
+    settings = (
+        ("mixed", .7, .95, 0, 0, 1, 1.1),
+        ("negative", .6, .9, 0, 0, -.5, 1.2),
+        ("min-p", .8, .98, 0, .02, .5, 1.1),
+        ("all", 1, 1, 0, 0, 1, 1.1),
+        ("top-k", .7, .95, 20, 0, 1, 1.1),
+        ("repeat", .7, .95, 0, 0, 0, 1.1),
+        ("plain", .7, .95, 0, 0, 0, 1),
+    )
+    if full:
+        settings = (
+            ("all", 1, 1, 0, 0, 0, 1),
+            ("mixed", 1, 1, 0, 0, 1, 1.1),
+            ("repeat", .7, 1, 0, 0, 0, 1.1),
+            ("min-p", .8, 1, 0, .02, 1, 1),
+            ("negative", .6, 1, 0, 0, -.5, 1.2),
+            ("top-k", 1, .95, 64, 0, 0, 1),
+            ("k-min-p", 1, .95, 64, .05, 0, 1),
+            ("k-bonus", .6, .95, 64, 0, -.5, 1),
+        )
     for i, (label, text) in enumerate(prompts):
-        for mode, temp, p, k, minimum, presence, repetition in (
-            ("mixed", .7, .95, 0, 0, 1, 1.1),
-            ("negative", .6, .9, 0, 0, -.5, 1.2),
-            ("min-p", .8, .98, 0, .02, .5, 1.1),
-            ("all", 1, 1, 0, 0, 1, 1.1),
-            ("top-k", .7, .95, 20, 0, 1, 1.1),
-            ("repeat", .7, .95, 0, 0, 0, 1.1),
-            ("plain", .7, .95, 0, 0, 0, 1),
-        ):
+        for mode, temp, p, k, minimum, presence, repetition in settings:
             yield label, mode, dict(
                 messages=[dict(role="user", content=text)], enable_thinking=False,
                 max_tokens=80, temperature=temp, top_p=p, top_k=k, min_p=minimum,
@@ -96,13 +108,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--full", action="store_true", help="check ID-order sampling and top-k controls")
     args = parser.parse_args()
     build = Path("build")
     config = dict(model=str(args.model), metallib=str(build / "stages.metallib"),
                   capacity=4096, chunk=512, park=0, park_bytes=0, plain=True)
     requests, draws, pauses, prompts = [], [], [], {}
     with tempfile.TemporaryDirectory(dir=build) as directory:
-        for label, mode, body in cases():
+        for label, mode, body in cases(args.full):
             if label not in prompts:
                 ids = make_prompt_ids(build, args.model, body["messages"][0]["content"])
                 assert 0 < len(ids) <= config["capacity"] - body["max_tokens"]

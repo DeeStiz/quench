@@ -46,29 +46,33 @@ double qs_uniform(uint64_t *rng) {
 
 // Min-heap on "before" (the worst candidate at the root).
 static void sift(cand *h, size_t n, size_t i) {
-  for (;;) {
-    size_t l = 2 * i + 1, r = l + 1, w = i;
-    if (l < n && before(&h[w], &h[l]))
-      w = l;
-    if (r < n && before(&h[w], &h[r]))
-      w = r;
-    if (w == i)
-      return;
-    cand t = h[i];
-    h[i] = h[w];
-    h[w] = t;
-    i = w;
+  cand value = h[i];
+  while (i < n / 2) {
+    size_t child = 2 * i + 1;
+    if (child + 1 < n && before(&h[child], &h[child + 1]))
+      ++child;
+    if (!before(&value, &h[child]))
+      break;
+    h[i] = h[child];
+    i = child;
   }
+  h[i] = value;
 }
 
 // Largest signed 16-bit code among 32 BF16 logits. Positive BF16 bit
 // patterns order like their values; every negative encoding is below them.
-static inline int16_t max_code32(const uint16_t *p) {
 #if defined(__ARM_NEON)
+static inline int16x8_t block_max(const uint16_t *p) {
   const int16_t *q = (const int16_t *)p;
   int16x8_t a = vmaxq_s16(vld1q_s16(q), vld1q_s16(q + 8));
   int16x8_t b = vmaxq_s16(vld1q_s16(q + 16), vld1q_s16(q + 24));
-  return vmaxvq_s16(vmaxq_s16(a, b));
+  return vmaxq_s16(a, b);
+}
+#endif
+
+static inline int16_t max_code32(const uint16_t *p) {
+#if defined(__ARM_NEON)
+  return vmaxvq_s16(block_max(p));
 #else
   int16_t high = INT16_MIN;
   for (unsigned i = 0; i < 32; ++i) {
@@ -89,18 +93,15 @@ static inline float stream_score(const qs_sampler *s, float l, uint32_t id) {
   return t == 1 ? l : l / t; // l / 1 == l exactly
 }
 
-// Largest BF16 code c in [0, 0x7f7f] with c / t <= root, or INT32_MIN when
-// root < 0 (then no block can be skipped). Division by t > 0 is monotonic,
-// so gallop from the root's own logit code, then bisect. A block whose
-// largest signed code is <= the limit scores <= root everywhere.
-static int32_t skip_limit(double root, float t, uint16_t hint) {
-  if (!(root >= 0))
+// Repetition never raises a score. Negative presence can raise it by at
+// most bonus. Find the last positive BF16 code whose upper bound cannot
+// beat the heap root. Even zero must be tested before skipping negatives.
+static int32_t search_limit(double root, float t, uint16_t hint, float bonus) {
+  if (!(root >= (bonus > 0 ? bonus / t : 0)))
     return INT32_MIN;
   enum { TOP = 0x7f7f };
   int32_t c = hint & 0x8000 ? 0 : hint > TOP ? TOP : hint, lo, hi, step = 1;
-  if (t == 1 && bf16((uint16_t)c) == root)
-    return c; // the next code is a larger finite value or past TOP
-#define OK(code) (bf16((uint16_t)(code)) / t <= root)
+#define OK(code) ((bf16((uint16_t)(code)) + bonus) / t <= root)
   if (OK(c)) { // OK(lo) holds; OK(hi) fails or hi is past TOP
     lo = c;
     hi = TOP + 1;
@@ -112,7 +113,7 @@ static int32_t skip_limit(double root, float t, uint16_t hint) {
       lo += step;
       step *= 2;
     }
-  } else { // OK(0) always holds since root >= 0
+  } else { // OK(0) holds by the initial check
     hi = c;
     lo = 0;
     while (hi - step > 0) {
@@ -135,9 +136,14 @@ static int32_t skip_limit(double root, float t, uint16_t hint) {
   return lo;
 }
 
-// A top-k draw with a nonnegative presence penalty can keep the
-// same heap as the reference path without materializing one candidate per
-// vocabulary entry. IDs arrive in ascending order, so ties cannot beat the
+static inline int32_t skip_limit(double root, float t, uint16_t hint, float bonus) {
+  if (bonus == 0 && t == 1 && hint <= 0x7f7f && bf16(hint) == root)
+    return hint;
+  return search_limit(root, t, hint, bonus);
+}
+
+// Keep the same top-k heap as the reference path without writing a candidate
+// for each token. IDs arrive in ascending order, so ties cannot beat the
 // current minimum.
 static size_t stream_topk(qs_sampler *s, const uint16_t *logits, size_t k,
                           const uint32_t *allowed, float *best) {
@@ -161,13 +167,20 @@ static size_t stream_topk(qs_sampler *s, const uint16_t *logits, size_t k,
   for (size_t i = k / 2; i-- > 0;)
     sift(s->c, k, i);
   const float t = s->options.temperature;
-  int32_t limit = skip_limit(s->c[0].p, t, logits[s->c[0].id]);
+  const float bonus = s->options.presence < 0 ? -s->options.presence : 0;
+  int32_t limit = skip_limit(s->c[0].p, t, logits[s->c[0].id], bonus);
   while (id < s->vocab) {
-    // Skip blocks whose largest logit cannot beat the root. With
-    // presence >= 0, penalize(l) / t <= max / t for every l <= max
-    // (IEEE arithmetic is monotonic and repetition >= 1). An all-negative block
-    // scores <= -0. Positive NaN or infinity codes exceed the limit and
-    // fall through to the exact loop.
+    // The upper bound (max + bonus) / t is monotone in max. Positive
+    // NaN and infinity codes fall through to the exact loop.
+#if defined(__ARM_NEON)
+    while (s->vocab - id >= 128) {
+      int16x8_t hi = vmaxq_s16(block_max(logits + id), block_max(logits + id + 32));
+      int16x8_t next = vmaxq_s16(block_max(logits + id + 64), block_max(logits + id + 96));
+      if (vmaxvq_s16(vmaxq_s16(hi, next)) > limit)
+        break;
+      id += 128;
+    }
+#endif
     while (s->vocab - id >= 32 && max_code32(logits + id) <= limit)
       id += 32;
     if (allowed && id < s->vocab && !allowed[id >> 5]) {
@@ -197,7 +210,7 @@ static size_t stream_topk(qs_sampler *s, const uint16_t *logits, size_t k,
       }
     }
     if (moved)
-      limit = skip_limit(s->c[0].p, t, logits[s->c[0].id]);
+      limit = skip_limit(s->c[0].p, t, logits[s->c[0].id], bonus);
   }
   return n;
 }
@@ -221,6 +234,67 @@ static int memo_begin(qs_sampler *s) {
     s->epoch = 1;
   }
   return 1;
+}
+
+// First prefix strictly above the draw, or n when none is.
+static size_t first_above(const cand *c, size_t n, double u) {
+  size_t lo = 0, hi = n;
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2;
+    if (u < c[mid].p)
+      hi = mid;
+    else
+      lo = mid + 1;
+  }
+  return lo;
+}
+
+static inline double ordered_mass(qs_sampler *s, uint16_t bits, uint32_t bank, float best) {
+  uint32_t key = bits | (bank << 16);
+  if (s->stamp[key] != s->epoch) {
+    s->stamp[key] = s->epoch;
+    const qd_engine_sampling *o = &s->options;
+    double p = isfinite(bf16(bits)) ? exp((double)scaled(o, key) - best) : 0;
+    s->memo[key] = p >= o->min_p ? p : 0;
+  }
+  return s->memo[key];
+}
+
+// With no top-k or top-p truncation, the reference CDF is in ID order.
+// Save only the end of each block. Replay the selected block from that
+// exact prefix, with the same rounding at every addition.
+static int64_t draw_in_order(qs_sampler *s, const uint16_t *logits, uint64_t *rng) {
+  float best = -INFINITY;
+  if (!stream_topk(s, logits, 1, NULL, &best) || !isfinite(best) || !memo_begin(s))
+    return -1;
+  const qd_engine_sampling *o = &s->options;
+  const uint8_t *classes = penalized(o) ? s->classes : NULL;
+  const uint32_t block = 512;
+  uint32_t n = 0;
+  double total = 0;
+  for (uint32_t base = 0; base < s->vocab;) {
+    uint32_t len = s->vocab - base < block ? s->vocab - base : block;
+    if (classes) {
+      for (uint32_t i = base; i < base + len; ++i)
+        total += ordered_mass(s, logits[i], classes[i], best);
+    } else {
+      for (uint32_t i = base; i < base + len; ++i)
+        total += ordered_mass(s, logits[i], UNSEEN, best);
+    }
+    s->c[n++].p = total;
+    base += len;
+  }
+  double u = qs_uniform(rng) * total;
+  uint32_t b = (uint32_t)first_above(s->c, n, u);
+  if (b == n)
+    return -1;
+  double partial = b ? s->c[b - 1].p : 0;
+  for (uint32_t id = b * block; id < s->vocab; ++id) {
+    partial += s->memo[score_key(s, logits, id)];
+    if (u < partial)
+      return id;
+  }
+  return -1;
 }
 
 // Both the bounded heap and the full scan feed the same filters and RNG.
@@ -308,15 +382,9 @@ static int64_t draw_candidates(qs_sampler *s, const uint16_t *logits, const uint
     total = s->c[keep - 1].p;
   }
   double u = qs_uniform(rng) * total;
-  size_t lo = 0, hi = keep; // first i with u < prefix, or keep
+  size_t lo = 0;
   if (sorted) {
-    while (lo < hi) {
-      size_t mid = lo + (hi - lo) / 2;
-      if (u < s->c[mid].p)
-        hi = mid;
-      else
-        lo = mid + 1;
-    }
+    lo = first_above(s->c, keep, u);
   } else {
     while (lo < keep && !(u < s->c[lo].p))
       ++lo;
@@ -462,16 +530,16 @@ int qs_restore(qs_sampler **slot, uint32_t vocab, const qd_engine_sampling *p,
 int64_t qs_draw(qs_sampler *s, const uint16_t *logits, const uint32_t *allowed) {
   const qd_engine_sampling *o = &s->options;
   qs_params p = {o->temperature, o->top_k, o->top_p != 0 ? o->top_p : 1, 1, 0};
-  if (logits && !allowed && !p.top_k && p.top_p > 0 && p.top_p < 1 &&
-      s->vocab >= 4096 && s->vocab < UINT32_MAX) {
+  if (logits && !allowed && !p.top_k && s->vocab >= 4096 && s->vocab < UINT32_MAX) {
     uint64_t rng = s->rng;
-    int64_t result = qs_draw_by_score(s, logits, &rng);
+    int64_t result = p.top_p < 1 ? qs_draw_by_score(s, logits, &rng)
+                                 : draw_in_order(s, logits, &rng);
     if (result >= 0) {
       s->rng = rng;
       return result;
     }
   }
-  if (logits && o->presence >= 0 && p.top_k && p.top_k <= 256 && s->vocab >= 4096) {
+  if (logits && p.top_k && p.top_k <= 256 && s->vocab >= 4096) {
     float best = -INFINITY;
     size_t n = stream_topk(s, logits, p.top_k, allowed, &best);
     return draw_candidates(s, logits, allowed, &p, &s->rng, 1, n, best);

@@ -322,6 +322,27 @@ setup time. Report `copy` separately. The CSV's `first_diff` and
 control. A blank means no difference or an inapplicable comparison.
 Hashes use SHA-256 of Python's default `json.dumps` of each ID list.
 
+## Timing full-distribution draws
+
+For the [ID-order run](experiments.md#sampling-in-id-order), repeat the
+[penalties protocol](#timing-both-sampling-penalties) against
+`9b6e406706db`, replacing `--penalties` with `--full` on the CPU driver.
+Use the same two pinned prompts, server flags and six alternating pairs.
+Send `cases(full=True)` from [the checker](../tests/penalty_gpu.py) and
+pass `--full` to both its dry run and its independent GPU check.
+
+Each launch now serves 16 requests. `hot` sums the ten without top-k
+or a nucleus cutoff. Two of those use min-p. `bonus` sums the two top-64
+requests with negative presence. `control` sums the four remaining
+top-64 requests with and without min-p. The last group also checks that
+the previous optimization for nonnegative presence still works.
+
+The separate `full-640` CPU rows use 640 draws per case. They give the
+two selected revisions from a three-way rotation including a version with
+only the shorter scan. The order rotates three times, then repeats with
+each order reversed. These runs used the Mac CPU with an idle server.
+The primary 80-draw and HTTP comparisons ran in the exclusive window.
+
 ## Timing both sampling penalties
 
 Use the same [CPU driver](../tests/logit_sampler_bench.c) on both

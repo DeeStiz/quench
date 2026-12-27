@@ -3,8 +3,9 @@
 // mean, and an FNV-1a hash of every drawn ID so that two builds can be
 // compared for identical output.
 //
-//   build/logit_sampler_bench [draws] [--penalties]
-// --penalties starts from 4,096 prompt IDs and measures both penalties.
+//   build/logit_sampler_bench [draws] [--penalties|--full]
+// Both switches start from 4,096 prompt IDs. --penalties combines the
+// two penalties. --full covers ID-order draws and top-k controls.
 #include "../src/logit_sampler.h"
 
 #include <math.h>
@@ -49,8 +50,9 @@ static double now(void) {
 
 int main(int argc, char **argv) {
   int both = argc > 1 && !strcmp(argv[argc - 1], "--penalties");
-  int draws = argc - both == 2 ? atoi(argv[1]) : 200;
-  if (argc - both > 2 || draws < 1)
+  int full = argc > 1 && !strcmp(argv[argc - 1], "--full");
+  int draws = argc - both - full == 2 ? atoi(argv[1]) : 200;
+  if (argc - both - full > 2 || draws < 1)
     return 2;
   const uint32_t vocabs[] = {151936, 262144};
   typedef struct {
@@ -75,9 +77,20 @@ int main(int argc, char **argv) {
       {"all", {.temperature = 1, .top_p = 1, .repetition = 1.1f, .presence = 1, .seed = 11}},
       {"top-k", {.temperature = .7f, .top_k = 20, .top_p = .95f, .repetition = 1.1f, .presence = 1, .seed = 12}},
   };
-  const workload *cases = both ? penalties : standard;
-  size_t count = (both ? sizeof penalties : sizeof standard) / sizeof *cases;
-  uint32_t prompt[4096], n = both ? 4096 : 0;
+  const workload ordered[] = {
+      {"all", {.temperature = 1, .top_p = 1, .seed = 5}},
+      {"cool", {.temperature = .7f, .top_p = 1, .seed = 8}},
+      {"repeat", {.temperature = .7f, .top_p = 1, .repetition = 1.1f, .seed = 7}},
+      {"both", {.temperature = 1, .top_p = 1, .repetition = 1.1f, .presence = 1, .seed = 11}},
+      {"min-p", {.temperature = .8f, .top_p = 1, .min_p = .02f, .presence = 1, .seed = 10}},
+      {"negative", {.temperature = .6f, .top_p = 1, .presence = -.5f, .repetition = 1.2f, .seed = 9}},
+      {"top-k", {.temperature = 1, .top_k = 64, .top_p = .95f, .seed = 3}},
+      {"k-min-p", {.temperature = 1, .top_k = 64, .top_p = .95f, .min_p = .05f, .seed = 3}},
+      {"k-bonus", {.temperature = .6f, .top_k = 64, .top_p = .95f, .presence = -.5f, .seed = 4}},
+  };
+  const workload *cases = full ? ordered : both ? penalties : standard;
+  size_t count = (full ? sizeof ordered : both ? sizeof penalties : sizeof standard) / sizeof *cases;
+  uint32_t prompt[4096], n = full || both ? 4096 : 0;
   for (size_t v = 0; v < sizeof vocabs / sizeof *vocabs; ++v) {
     uint32_t vocab = vocabs[v];
     uint16_t *rows = malloc((size_t)ROWS * vocab * sizeof *rows);

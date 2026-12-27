@@ -48,7 +48,8 @@ static inline float bf16(uint16_t v) {
 
 // Descending probability, then ascending ID.
 static inline int before(const cand *a, const cand *b) {
-  return a->p > b->p || (a->p == b->p && a->id < b->id);
+  // Both tests are cheap. Evaluate them together on each heap level.
+  return (a->p > b->p) | ((a->p == b->p) & (a->id < b->id));
 }
 
 static inline int compare(const void *x, const void *y) {
@@ -67,6 +68,13 @@ static inline unsigned score_banks(const qd_engine_sampling *o) {
 static inline uint32_t score_key(const qs_sampler *s, const uint16_t *logits, uint32_t id) {
   uint32_t bank = penalized(&s->options) ? s->classes[id] : UNSEEN;
   return logits[id] | (bank << 16);
+}
+
+static inline float scaled(const qd_engine_sampling *o, uint32_t key) {
+  float l = bf16((uint16_t)key);
+  if (key >= BF16_VALUES)
+    l = penalize(o, l, key >> 16);
+  return l / o->temperature;
 }
 
 int64_t qs_draw_by_score(qs_sampler *s, const uint16_t *logits, uint64_t *rng);
