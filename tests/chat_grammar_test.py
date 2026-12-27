@@ -350,6 +350,56 @@ def wrong_with(request, reply):
     return None
 
 
+def gemma_properties(chat, grammar, fail):
+    """A declaration can lack a single type while the grammar still restricts calls."""
+    def tools(value, **extra):
+        return [tool("get", {"type": "object", "properties": {"x": value},
+                             "required": ["x"], "additionalProperties": False, **extra}, strict=True)]
+
+    def render(spec):
+        return chat({"messages": [{"role": "user", "content": "Use get."}], "tools": spec})
+
+    for value, field in [
+        ({}, "properties:{x:{}}"),
+        ({"enum": ["A", "B"]}, 'enum:[<|"|>A<|"|>,<|"|>B<|"|>]'),
+        ({"type": ["string", "null"]}, 'type:[<|"|>STRING<|"|>,<|"|>NULL<|"|>]'),
+        ({"const": None}, 'const:null'),
+        ({"oneOf": [{"const": 1}, {"const": 2}]}, 'oneOf:[{const:1},{const:2}]'),
+        ({"const": {"type": "Aaa"}}, 'const:{type:<|"|>Aaa<|"|>}'),
+        ({"type": "array", "items": {"type": "object", "properties": {"type": {"enum": ["A"]}}}},
+         'properties:{type:{enum:[<|"|>A<|"|>]}}'),
+    ]:
+        got = render(tools(value))
+        if field not in got.get("text", ""):
+            fail("lost Gemma schema field", (value, got.get("error", got.get("text"))))
+
+    ref = {"$ref": "#/$defs/tag"}
+    spec = tools(ref, **{"$defs": {"tag": {"enum": ["A", "B"]}}})
+    text = render(spec).get("text", "")
+    if '$ref:<|"|>#/$defs/tag<|"|>' not in text or text.count('$defs:{tag:{enum:') != 1:
+        fail("Gemma declaration needs one definition", text)
+    for tag in ("A", "B", "C"):
+        call = '<|tool_call>call:get{x:<|"|>' + tag + '<|"|>}<tool_call|><|tool_response>'
+        out = grammar({"tools": spec, "calls": "some", "one_call": True, "text": call})
+        if "error" in out or bool(out.get("complete") and out["accepted"] == out["count"]) != (tag in "AB"):
+            fail("Gemma reference changed the legal values", (tag, out))
+    spec = tools({"type": "array", "items": {"$ref": "#/definitions/tag"}},
+                 definitions={"tag": {"type": "integer"}})
+    if 'definitions:{tag:{type:<|"|>INTEGER<|"|>}}' not in render(spec).get("text", ""):
+        fail("lost Gemma array item definition", spec)
+    tree = {"type": "object", "properties": {"next": ref}}
+    recursive = render(tools(ref, **{"$defs": {"tag": tree}})).get("text", "")
+    if recursive.count("$ref:") != 2 or recursive.count("$defs:") != 1:
+        fail("repeated Gemma definition", recursive)
+    for bad in ([], [1], ["integer", "integer"], ["bad"], ["string", None], 1, "", None):
+        if "error" not in render(tools({"type": bad})):
+            fail("accepted malformed Gemma type", bad)
+    for bad in ({"enum": ['a<|"|>b']}, {"$ref": 1}, {"properties": {"x,other": {}}},
+                {"properties": {"$ref": {}}}, {"properties": []}, {"$defs": []}):
+        if "error" not in render(tools(bad)):
+            fail("accepted malformed Gemma declaration", bad)
+
+
 def template_calls(chat, tools, count=2):
     """How the family's template writes two calls, up to the end of the reply, or None."""
     made = [("get_weather", {"location": "Paris <b>\"x\"</b>", "days": 3}),
@@ -489,6 +539,8 @@ def check(name, directory, cli, chat_cli, samples, untidy, may_think):
             out = grammar({"calls": mode, "tools": tools, "text": said})
             if out.get("error") or out["accepted"] != out["count"] or not out["complete"]:
                 fail(f"refuses the template's own calls ({mode})", f"{out}\n  {said!r}")
+    if name.lower().startswith("gemma"):
+        gemma_properties(chat, grammar, fail)
     # Inkling-2 writes each thought as a message. With a form to keep, one is all
     # it gets, or it could think again whenever it would rather write text.
     if name.lower().startswith("inkling"):

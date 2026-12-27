@@ -454,6 +454,33 @@ false, manual marker and plain error text). Wall and CPU include
 server startup, token counts and shutdown. The two-call CSV includes
 both answers per pair and build, with outer whitespace stripped.
 
+## Gemma tool properties
+
+To repeat the [declaration comparison](experiments.md#gemma-tool-properties),
+use the [four Gemma checkpoints](google-models.md) with Jinja2 3.1.6 and
+tokenizers 0.23.3. Run `make gemma4-chat-test GEMMA4_MODEL=...` on each.
+Generate the [cases](../tools/gemma_tool_cases.py) with
+`python3.15 tools/gemma_tool_cases.py`. Each line has a request and the
+expected argument object. For the template control on these fixtures, take
+the base renderer at `1a98122847b2` and write only a quoted type when the
+property type is absent (empty string) or a list (uppercase Python list
+representation). Check every control prompt against the checkpoint's
+`chat_template.jinja` and compare the IDs with its tokenizer.
+
+Only the smallest checkpoint, E2B, needs a GPU. Its weights and tokenizer
+have SHA-256 prefixes `038e39a37a76` and `cc8d3a0ce364`. Build each
+`quench-server` with the same `stages.metallib`. In one exclusive window
+start fresh processes in base, template, new order, then reverse both the
+builds and cases. Use `--capacity 4096 --chunk 512 --no-autotune --no-reuse
+--keep-warm 0 --temperature 0`, BF16 KV, copy drafts and a private
+`--record` path. Send each request to `/v1/chat/completions` with the model
+ID. Require HTTP 200, a completed call to `choose` and an allowed value,
+then compare the parsed arguments with `expected`. Compare the saved
+prompt hashes and output IDs on the typed controls and across orders.
+In the [table](../benchmarks/gemma-properties-2026-12-27.csv),
+`cases_0_to_7` records correct (1), incorrect (0) and refused (.) in case
+order. Each row sums the token counts of successful requests.
+
 ## Unpacking weights for prompt tiles
 
 Reproduce the [prompt tile comparison](experiments.md#unpacking-weights-for-prompt-tiles)

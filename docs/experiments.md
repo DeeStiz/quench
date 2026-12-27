@@ -2,6 +2,31 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Gemma tool properties
+
+**Keep the choices visible when a property lacks a single type.**
+An [enum](https://json-schema.org/understanding-json-schema/reference/enum)
+can stand on its own and [type](https://json-schema.org/understanding-json-schema/reference/type)
+can be a list. The four Gemma templates write a blank type or a string
+representation of that list, dropping the enum. Use the template's
+array-item notation instead and include referenced definitions once.
+The strict grammar still sees the original schema.
+
+In [96 forced calls](../benchmarks/gemma-properties-2026-12-27.csv) on
+Gemma 4 E2B 4-bit, `1a98122847b2` returned HTTP 400 for 80. Both the
+checkpoint template control and the new renderer produced legal arguments
+for all 96. Asking for the first through fourth options exposed the difference
+between legal and correct. On the 40 previously refused calls asking by
+position, the template got 2 right and the new renderer got 40. Naming the
+answer in the question gave both 40/40. The extra detail cost an average of
+22.75 input IDs across those 80 requests.
+
+The 16 ordinary typed calls had identical prompts and all 220 output IDs
+on all three builds. Reversing the [run](benchmarks.md#gemma-tool-properties)
+repeated every output ID. The five forms reuse the same eight sets of choices
+and positions. This measures selection from a declaration on E2B. The larger
+three checkpoints passed tokenizer and prompt checks only.
+
 ## Unpacking weights for prompt tiles
 
 **Unpack two codes at a time, then apply each weight's scale and bias in
