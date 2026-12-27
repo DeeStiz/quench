@@ -972,16 +972,101 @@ uint32_t qc_reasoning_close_id(const qt_tokenizer *t) {
   return ops ? ops->reasoning_close_id(t) : UINT32_MAX;
 }
 
+// Only independently encoded segments are reusable. Keep a copy of the IDs:
+// callers may rewrite the output for media or release it after rendering.
+typedef struct qc_cached_segment {
+  size_t len, count;
+  int special;
+  uint32_t ids[]; // followed by len bytes of rendered text
+} qc_cached_segment;
+
+enum { CACHE_BYTES = 2 * 1024 * 1024, CACHE_SEGMENTS = 4096 };
+
+void qc_segment_cache_clear(qc_segment_cache *cache) {
+  for (size_t i = 0; i < cache->count; ++i)
+    free(cache->items[i]);
+  free(cache->items);
+  *cache = (qc_segment_cache){0};
+}
+
+static int append_cached(qt_ids *ids, const qc_cached_segment *old) {
+  if (old->count > SIZE_MAX / sizeof(uint32_t) - ids->count)
+    return -1;
+  size_t end = ids->count + old->count;
+  if (end > ids->capacity) {
+    size_t capacity = end <= SIZE_MAX / sizeof(uint32_t) / 2 ? end * 2 : end;
+    uint32_t *p = realloc(ids->ids, capacity * sizeof *p);
+    if (!p)
+      return -1;
+    ids->ids = p;
+    ids->capacity = capacity;
+  }
+  memcpy(ids->ids + ids->count, old->ids, old->count * sizeof(uint32_t));
+  ids->count = end;
+  return 0;
+}
+
+static qc_cached_segment *remember(const qc_segment *g, const qt_ids *ids,
+                                    size_t start, size_t *left) {
+  size_t n = ids->count - start;
+  if (!n || *left < sizeof(qc_cached_segment) ||
+      g->len > *left - sizeof(qc_cached_segment) ||
+      n > (*left - sizeof(qc_cached_segment) - g->len) / sizeof(uint32_t))
+    return NULL;
+  size_t size = sizeof(qc_cached_segment) + g->len + n * sizeof(uint32_t);
+  qc_cached_segment *item = malloc(size);
+  if (item) {
+    *item = (qc_cached_segment){g->len, n, g->special};
+    memcpy(item->ids, ids->ids + start, n * sizeof(uint32_t));
+    memcpy(item->ids + n, g->text, g->len);
+    *left -= size;
+  }
+  return item;
+}
+
 int qc_render_segments(const qt_tokenizer *t, qc_segments *s, qt_ids *ids,
                        qc_buf *text) {
   int status = s->failed;
+  qc_segment_cache *cache = s->cache;
+  if (cache && cache->tokenizer != t)
+    qc_segment_cache_clear(cache);
+  qc_segment_cache next = {.tokenizer = t};
+  if (cache && !status && s->count && s->count <= CACHE_SEGMENTS) {
+    next.items = calloc(s->count, sizeof *next.items);
+    if (next.items)
+      next.count = s->count;
+  }
+  size_t left = CACHE_BYTES - next.count * sizeof *next.items;
   for (size_t i = 0; i < s->count; ++i) {
     qc_segment *g = &s->items[i];
-    if (!status && qt_encode(t, g->text, g->len, g->special, ids))
-      status = qc_fail(s->error, s->error_size, "out of memory");
+    qc_cached_segment *old = cache && i < cache->count ? cache->items[i] : NULL;
+    size_t start = ids->count;
+    if (!status && old && old->special == g->special && old->len == g->len &&
+        !memcmp(old->ids + old->count, g->text, g->len)) {
+      if (append_cached(ids, old))
+        status = qc_fail(s->error, s->error_size, "out of memory");
+      next.reused += old->count;
+      size_t size = sizeof *old + old->len + old->count * sizeof(uint32_t);
+      if (next.items && size <= left) {
+        next.items[i] = old;
+        cache->items[i] = NULL;
+        left -= size;
+      }
+    } else if (!status) {
+      if (qt_encode(t, g->text, g->len, g->special, ids))
+        status = qc_fail(s->error, s->error_size, "out of memory");
+      else if (next.items)
+        next.items[i] = remember(g, ids, start, &left);
+    }
     if (!status && text && qc_buf_put(text, g->text, g->len))
       status = qc_fail(s->error, s->error_size, "out of memory");
     free(g->text);
+  }
+  if (cache) {
+    qc_segment_cache_clear(cache);
+    if (status)
+      qc_segment_cache_clear(&next);
+    *cache = next;
   }
   free(s->items);
   s->items = NULL;
@@ -1001,7 +1086,7 @@ int qc_render_prompt_buf(const qt_tokenizer *t, qc_segments *s, qc_buf *prompt,
 int qc_render(const qt_tokenizer *t, const json_t *messages,
               const json_t *tools, const qc_options *o, qt_ids *ids,
               qc_buf *text, char *error, size_t error_size) {
-  qc_segments s = {.error = error, .error_size = error_size};
+  qc_segments s = {.cache = o->cache, .error = error, .error_size = error_size};
   if (o->effort < QC_EFFORT_OFF || o->effort > QC_EFFORT_XHIGH)
     return qc_fail(error, error_size, "invalid reasoning effort");
   const qc_chat_ops *ops = chat_ops_for(t);

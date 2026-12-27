@@ -141,6 +141,8 @@ typedef struct {
   // The tokenizer of /v1/messages/count_tokens (count_lock).
   pthread_mutex_t count_lock;
   qt_tokenizer *counter;
+  qc_segment_cache count_segments; // count_lock
+  qc_segment_cache chat_segments;  // LLM lane
   uint64_t counter_stamp;
   uint32_t active;
   char active_draft[64];

@@ -932,6 +932,7 @@ static int switch_model_held(server *s, uint32_t idx, int *drained, char *error,
     snprintf(error, err_size, "cannot load model %s", m->name);
     return -1;
   }
+  qc_segment_cache_clear(&s->chat_segments);
   qg_vocab_free(s->vocab);
   s->vocab = NULL;
   if (s->cfg->cache_tokenizers)
@@ -1023,7 +1024,8 @@ typedef struct {
 
 // Renders body for model m with its tokenizer. 0, or -1 once answered.
 static int render_request(const server *s, connection *c, const model_slot *m,
-                          const qt_tokenizer *t, json_t *body, rendered *p) {
+                          const qt_tokenizer *t, qc_segment_cache *cache,
+                          json_t *body, rendered *p) {
   json_t *messages = json_object_get(body, "messages");
   char error[512];
   if ((c->anthropic || c->responses) && qc_place_system(t, messages)) {
@@ -1050,7 +1052,8 @@ static int render_request(const server *s, connection *c, const model_slot *m,
   int default_preserve = pol->preserves_thinking_by_default ||
                          (qt_quirks(t) &
                           (QD_TOK_QWEN38_TEMPLATE | QD_TOK_CASCADE3_TEMPLATE)) != 0;
-  qc_options o = {.generation_prompt = 1,
+  qc_options o = {.cache = s->cfg->reuse ? cache : NULL,
+                  .generation_prompt = 1,
                   .preserve_thinking = json_is_boolean(truncate)
                       ? json_is_false(truncate)
                       : (json_is_boolean(preserve) ? json_is_true(preserve)
@@ -1169,7 +1172,8 @@ static void chat_locked(server *s, connection *c, json_t *body,
     return;
   }
   rendered prompt;
-  if (render_request(s, c, &s->cfg->models[s->active], s->tokenizer, body, &prompt))
+  if (render_request(s, c, &s->cfg->models[s->active], s->tokenizer,
+                     &s->chat_segments, body, &prompt))
     return;
   const qd_provider_policy *pol =
       qd_provider_policy_for_arch(s->cfg->models[s->active].arch);
@@ -1813,6 +1817,7 @@ static void count_tokens(server *s, connection *c, const request *r) {
   char error[512] = "the model cannot be read";
   pthread_mutex_lock(&s->count_lock);
   if (!s->counter || s->counter_stamp != m->stamp || strcmp(qt_directory(s->counter), m->dir)) {
+    qc_segment_cache_clear(&s->count_segments);
     qt_free(s->counter);
     s->counter = m->arch == QD_ARCH_UNKNOWN ? NULL : qt_open(m->dir, error, sizeof error);
     s->counter_stamp = m->stamp;
@@ -1824,7 +1829,7 @@ static void count_tokens(server *s, connection *c, const request *r) {
   rendered prompt = {0};
   if (!s->counter) {
     respond_error(c, 500, "server_error", NULL, error);
-  } else if (!render_request(s, c, m, s->counter, body, &prompt)) {
+  } else if (!render_request(s, c, m, s->counter, &s->count_segments, body, &prompt)) {
     json_t *messages = json_object_get(body, "messages");
     int gemma = qd_provider_policy_for_arch(m->arch)->media_kind == QD_MEDIA_GEMMA_BLOCKS;
     qv_connector vision = m->vision;
@@ -2565,6 +2570,8 @@ static void close_all(server *s) {
   decision_close(s->classifier);
   qe_lane_close(&s->embeddings);
   qs_catalog_close(s->catalog);
+  qc_segment_cache_clear(&s->chat_segments);
+  qc_segment_cache_clear(&s->count_segments);
   qg_vocab_free(s->vocab);
   if (cfg->cache_tokenizers) {
     for (uint32_t i = 0; i < ENGINE_SLOTS; ++i)
