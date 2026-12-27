@@ -118,10 +118,16 @@ static void test_deferred_pages(qwen4_park_state *e) {
   assert(a->host_pages == 1 && b->host_pages == 1);
   assert(q4_parked_total(e, NULL, NULL, &count) == 2 * bytes - page && count == 2);
 
-  // Crossing the boundary by one position must preserve the whole page
+  // Appending past the complete pages leaves both branches on the device.
+  assert(!q4_preserve_range(e, Q4_PAGE_IDS, Q4_PAGE_IDS, NULL));
+  assert(!q4_preserve_range(e, 2 * Q4_PAGE_IDS, N, NULL));
+  assert(a->host_pages == 1 && b->host_pages == 1);
+  assert(q4_park_needs(e) == 2 * Q4_PAGE_IDS);
+
+  // A later write to the last row of the second page must preserve it
   // for both branches, without saving the overwritten first page again.
   heads[0][0] = 33;
-  assert(!q4_preserve_pages(e, Q4_PAGE_IDS + 1, NULL));
+  assert(!q4_preserve_range(e, 2 * Q4_PAGE_IDS - 1, N, NULL));
   assert(a->host_pages == 2 && b->host_pages == 2 && !q4_park_needs(e));
   heads[1][Q4_PAGE_IDS] = 44;
   pooled[Q4_PAGE_IDS / 4] = 37;
@@ -149,8 +155,10 @@ static void test_turn_restore(qwen4_park_state *e) {
   assert(!q4_park_turn_transfer(e, len, 0, turn, 1));
   memcpy(heads, before, sizeof heads);
 
-  // Parked by a request that wrote no page of it.
+  // A resident suffix write left both complete pages on the device.
+  // Restoring a different turn must still protect the whole prefix.
   q4_parked *q = save_before(e, 8, 0);
+  assert(!q4_preserve_range(e, 2 * Q4_PAGE_IDS, N, NULL));
   assert(!q->host_pages);
   e->live_len = N;
   e->live_ok = 1;
@@ -169,6 +177,26 @@ static void test_turn_restore(qwen4_park_state *e) {
   e->state_count = 0;
 }
 
+static void test_resume_schedule(void) {
+  uint32_t grid = 2048, base = 2 * grid, end = base + grid;
+  q4_snapshot s = {.len = base + 1661, .regular = 1};
+  assert(q4_can_finish_chunk(&s, end, grid, 0));
+  assert(!q4_can_finish_chunk(&s, end - 1, grid, 0));
+  assert(!q4_can_finish_chunk(&s, end, grid, 1662));
+  assert(!q4_can_finish_chunk(&s, end, 1024, 0));
+  s.regular = 0;
+  assert(!q4_can_finish_chunk(&s, end, grid, 0));
+  s.regular = 1;
+  s.len = base + 919; // 29 tiles, split reduction
+  assert(!q4_can_finish_chunk(&s, end, grid, 0));
+  s.len = base + 192;
+  assert(!q4_can_finish_chunk(&s, end, grid, 0));
+  s.len = end - 192;
+  assert(!q4_can_finish_chunk(&s, end, grid, 0));
+  s.len = 1024;
+  assert(!q4_can_finish_chunk(&s, end, grid, 0));
+}
+
 static void test_mark_transfer(qwen4_park_state *e) {
   q4_snapshot *m = &e->marks[0];
   uint8_t initial = 87, *state = &initial;
@@ -179,7 +207,8 @@ static void test_mark_transfer(qwen4_park_state *e) {
   uint8_t *data = m->data;
   uint32_t n = m->len;
   ids[N - 1] = 1;
-  q4_point p = {.ids = ids, .len = N, .carry = carry};
+  uint8_t rolling = 42;
+  q4_point p = {.ids = ids, .len = N, .carry = carry, .rolling = &rolling};
   // A mark at the incoming branch point must remain resident.
   assert(!q4_park(e, &p, NULL, 0, n));
   uint32_t count;
@@ -187,6 +216,7 @@ static void test_mark_transfer(qwen4_park_state *e) {
   for (uint32_t i = 0; i < Q4_PARK_SLOTS; ++i)
     if (e->parks[i].valid) {
       q4_snapshot *saved = &e->parks[i].marks[0];
+      assert(*e->parks[i].data == rolling);
       assert(saved->valid && saved->regular && saved->data != data && *saved->data == initial);
       q4_drop_parked(&e->parks[i]);
     }
@@ -422,6 +452,7 @@ static void test_increments(qwen4_park_state *e, const char *root, const uint8_t
 }
 
 int main(void) {
+  test_resume_schedule();
   qwen4_park_state *e = calloc(1, sizeof *e);
   assert(e);
   e->park_count = Q4_MAX_PARKED;

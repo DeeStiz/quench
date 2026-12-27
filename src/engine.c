@@ -902,8 +902,11 @@ select:
       start = pk->live_len, source = QD_REUSE_LIVE;
     for (uint32_t i = 0; i < Q4_SNAPSHOTS; ++i) {
       q4_snapshot *s = &pk->snapshots[i];
-      if (!q4_schedule_matches(s, count, grid) ||
-          !q4_reusable_prompt(s, ids, count, sampling || q->constraint))
+      if (!q4_reusable_prompt(s, ids, count, sampling || q->constraint))
+        continue;
+      if (!q4_schedule_matches(s, count, grid) &&
+          !(q4_can_finish_chunk(s, count, grid, o->narrow_below) &&
+            qd_model_can_resume_q8(e->model)))
         continue;
       if (s->len == count) {
         from = s, start = count, source = QD_REUSE_EXACT;
@@ -985,8 +988,9 @@ select:
     e->failed = 0;
   }
   e->failed = 1; // until the request completes
-  if (!unparked && o->park_count && preserve_pages(e, write_end, NULL))
-    return -1;
+  if (!unparked && o->park_count &&
+      q4_preserve_range(pk, grid ? start : 0, write_end, NULL))
+    return park_error(e);
   r->park_s = now() - park_begin;
   double reset = now();
   if (!q->reuse || !e->used) {
@@ -1067,7 +1071,7 @@ select:
   uint32_t *out = malloc((size_t)tokens * sizeof *out);
   if (!out)
     return fail(e->error, sizeof e->error, "out of memory");
-  uint16_t hidden[Q4_STREAMS];
+  uint16_t hidden[Q4_STREAMS] = {0};
   double begin = now();
   uint32_t first;
   if (source == QD_REUSE_EXACT) {
@@ -1106,6 +1110,9 @@ select:
       uint32_t *chunks = e->chunks + total, n = 0;
       for (uint32_t at = from_at; at < stop;) {
         uint32_t end = at + qd_prompt_rows(chunk, o->narrow_below, stop - at);
+        // Finish the interrupted chunk, then return to cold boundaries.
+        if (at == start && grid && start % grid)
+          end = start + grid - start % grid;
         for (uint32_t i = 0; i < q->split_count; ++i)
           if (q->splits[i] > at && q->splits[i] < end)
             end = q->splits[i];
@@ -1116,8 +1123,15 @@ select:
       progress.completed = 0;
       qd_decoder_prefill_progress(d, q->prefill_progress ? q4_on_progress : NULL,
                                   &progress);
+      int checkpoint = grid && stop < count;
+      int resume = grid && from_at % grid;
+      if (resume)
+        qd_model_resume_at(e->model, from_at);
       int status = qd_decoder_prefill(d, ids + from_at, stop - from_at, chunks, n,
-                                      &first, hidden, e->seconds + total);
+                                     checkpoint ? NULL : &first, checkpoint ? NULL : hidden,
+                                     e->seconds + total);
+      if (resume)
+        qd_model_resume_at(e->model, 0);
       qd_decoder_prefill_progress(d, NULL, NULL);
       if (status) {
         free(out);
@@ -1132,7 +1146,7 @@ select:
       qd_decoder_state(d, &position, &bank, &older, &last);
       if (stop < count) {
         q4_take_into(pk, pk->marks, Q4_MARKS, ids, stop, bank, 0, hidden, NULL, 0, grid != 0);
-        qd_decoder_carry(d, hidden);
+        qd_decoder_carry(d, checkpoint ? NULL : hidden);
         cancelled = q->prefill_progress && q->prefill_progress(q->context, stop, count);
         // A fork can change chunk boundaries. Do not mix such a prefix
         // into a chain that assumes the regular prompt schedule.

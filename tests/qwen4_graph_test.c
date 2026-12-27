@@ -797,6 +797,34 @@ static void ngram_rows(const spec *s) {
   ple_row = QD_PLE_ROW_Q4;
 }
 
+// Restoring a partial full-K prompt must not split the reduction in the
+// short suffix, or change the plan for any subsequent prompt chunk.
+static void resume_projection(void) {
+  spec s = make(40, "LLLA", 0, 0, 1);
+  open_capacity(&s, CAPACITY, 1, 0);
+  CHECK(qd_model_can_resume_q8(model), "expected affine Q8 DFlash");
+  uint32_t suffix = 387, start = 3 * CHUNK - suffix;
+  qd_model_resume_at(model, start);
+  for (int i = 0; i < 3; ++i) {
+    uint32_t count, at = i == 1 ? start + suffix : start;
+    if (i == 2)
+      qd_model_resume_at(model, 0);
+    if (qd_build_prefill_chunk(model, at, 0, suffix, 1, ops, TEST_MAX_OPS, &count))
+      die("resume graph");
+    unsigned split = 0, half = 0, taps = 0;
+    for (uint32_t j = 0; j < count; ++j) {
+      const qd_op *op = &ops[j];
+      split += !strcmp(op->kernel, "sum_partitions");
+      half += !strcmp(op->kernel, "projection_32x64");
+      taps += !strcmp(op->kernel, "dflash_capture_tap");
+      CHECK(strcmp(op->kernel, "vocab_argmax"), "checkpoint projected logits");
+    }
+    CHECK(i ? split > 0 : !split && half, "wrong Q8 plan after resume");
+    CHECK(taps == QD_DFLASH_TAPS, "missing draft taps at checkpoint");
+  }
+  close_model();
+}
+
 static uint32_t prompt_ops(uint32_t rows, const char *kernel) {
   uint32_t count, found = 0;
   if (qd_build_prefill_chunk(model, 0, 0, rows, 0, ops, TEST_MAX_OPS, &count))
@@ -910,6 +938,7 @@ int main(int argc, char **argv) {
   architecture = architectures[0];
 
   spec wide = make(40, "LLLA", 0, 1, 0);
+  resume_projection();
   matrix_route(&wide);
   rows_mtp_route(&wide);
   reserves(&wide);

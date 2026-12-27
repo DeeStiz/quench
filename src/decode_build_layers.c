@@ -427,13 +427,18 @@ uint32_t qd_db_linear_large(qd_model *m, uint32_t x, const affine *a,
   // affine_q8_vec and running Apple MPP matmul2d avoids staging weights
   // repeatedly and eliminates the IN_MIX_DOWN K-partition sum.
   if (m->fast_decode && a->bits == 8 && rows >= 256 && n % 64 == 0 &&
-      padded % 64 == 0) {
+      (padded % 64 == 0 || m->resume_full_k)) {
     uint32_t words = n * k / 4;
     uint32_t unpacked = qd_db_alloc(m, (uint64_t)n * k * 2);
     FLAT(m, "affine_q8_vec", B(a->w, a->s, a->b, unpacked), words,
          P(words, a->group));
     if (where == IN_MIX_DOWN && n == 256)
       narrow_projection(m, x, unpacked, y, k, n, padded);
+    // A resumed chunk can end on a half tile. Keep the uninterrupted
+    // chunk's full reduction, without reading beyond the 32-row padding.
+    else if (padded % 64)
+      OP(m, "projection_32x64", B(x, unpacked, y), P(k, n, padded), n / 64,
+         padded / 32, 1, 64);
     else if (padded % 128 == 0 && n >= 2048)
       OP(m, "projection_128x64", B(x, unpacked, y), P(k, n, padded), n / 64,
          padded / 128, 1, 128);
@@ -1251,7 +1256,7 @@ static void moe_large(qd_model *m, const moe *e, uint32_t x, uint32_t out,
                       uint32_t rows) {
   uint32_t padded = tile_rows(rows);
   uint32_t logits = qd_db_alloc(m, (uint64_t)padded * 256 * 2);
-  if (m->fast_decode && padded % 64 == 0)
+  if (m->fast_decode && (padded % 64 == 0 || m->resume_full_k))
     narrow_projection(m, x, e->gate, logits, HIDDEN, 256, padded);
   else
     OP(m, "projection", B(x, e->gate, logits, m->dummy, m->dummy),
@@ -1705,6 +1710,7 @@ static int build_trunk(qd_model *m, uint32_t position, uint32_t bank,
     m->kv_schedule->rows = rows;
     m->kv_schedule->count = 0;
   }
+  m->resume_full_k = !verify && position && position == m->resume_at;
   m->verify_rows = verify;
   m->capture = verify && rows > 1;
   qd_db_embed(m, m->ids, m->embedded, rows, 4);
@@ -1804,7 +1810,7 @@ static int build_trunk(qd_model *m, uint32_t position, uint32_t bank,
   }
 finish:
   m->ops = NULL;
-  m->verify_rows = m->capture = 0;
+  m->verify_rows = m->capture = m->resume_full_k = 0;
   if (m->error[0])
     return -1;
   *count = m->op_count;
@@ -1838,6 +1844,21 @@ void qd_model_fast_decode(qd_model *m, int on) {
 }
 
 int qd_model_has_trellis(const qd_model *m) { return m->trellis || m->exl3; }
+
+int qd_model_can_resume_q8(const qd_model *m) {
+  if (!m->fast_decode || qd_model_has_trellis(m) || !m->has_dflash ||
+      m->quant_kv || m->mixer.down.bits != 8)
+    return 0;
+  for (uint32_t i = 0; i < m->layers; ++i)
+    if (m->layer[i].attn_hyper.down.bits != 8 || m->layer[i].mlp_hyper.down.bits != 8)
+      return 0;
+  return 1;
+}
+
+void qd_model_resume_at(qd_model *m, uint32_t position) {
+  m->resume_at = position;
+  m->resume_full_k = 0;
+}
 
 int qd_model_has_exl3(const qd_model *m) { return m->exl3; }
 
