@@ -159,6 +159,9 @@ def main(binary):
             st, raw = post(srv.port, {"model": "stub", "input": "Hi", "text": form, "max_output_tokens": 400})
             text = json.loads(raw)["output"][-1]["content"][0]["text"] if st == 200 else ""
             check("a schema", st == 200 and valid(SCHEMA, json.loads(text), SCHEMA), raw)
+            st, err = post(srv.port, {"model": "stub", "input": "Hi", "quench_schema_prompt": True})
+            check("asking to show an absent schema", st == 400 and
+                  "quench_schema_prompt" in json.loads(err)["error"]["message"], err)
             st, raw = post(srv.port, {"model": "stub", "input": "Hi", "tools": AGENT["tools"], "max_output_tokens": 400,
                                       "tool_choice": {"type": "function", "namespace": "goals", "name": "get"}})
             output = json.loads(raw).get("output", [])

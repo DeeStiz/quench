@@ -1127,7 +1127,18 @@ static int render_request(const server *s, connection *c, const model_slot *m,
   }
   *p = (rendered){.options = o, .tools = tools, .step = step, .limit = limit_reasoning,
                   .report_budget = adaptive || steps || budget};
-  if (qc_render(t, messages, tools, &o, &p->ids, NULL, error, sizeof error)) {
+  json_t *shown = NULL;
+  int status = qc_schema_prompt(body, &shown, error, sizeof error);
+  if (status) {
+    if (status == -2)
+      respond_error(c, 500, "server_error", NULL, "out of memory");
+    else
+      respond_error(c, 400, "invalid_request_error", "quench_schema_prompt", error);
+    return -1;
+  }
+  status = qc_render(t, shown ? shown : messages, tools, &o, &p->ids, NULL, error, sizeof error);
+  json_decref(shown);
+  if (status) {
     respond_error(c, 400, "invalid_request_error", NULL, error);
     qt_ids_free(&p->ids);
     return -1;

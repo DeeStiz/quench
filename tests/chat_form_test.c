@@ -11,7 +11,56 @@
 #define CHOOSE(name) "\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"" name "\"}}"
 #define ODD ",\"parameters\":{\"type\":\"object\",\"properties\":{\"b\":{\"not\":{}}}}"
 
+static void schema_prompt(void) {
+  const char *param;
+  char error[512];
+  const char *shown = "\n\nUse this JSON Schema for the final answer.\n"
+                      "{\"type\":\"string\",\"description\":\"Año \\\"X\\\"\"}";
+  json_t *body = json_loads(
+      "{\"messages\":[{\"role\":\"system\",\"content\":\"stay\"},"
+      "{\"role\":\"user\",\"content\":\"first\"},"
+      "{\"role\":\"user\",\"content\":\"last\"},"
+      "{\"role\":\"tool\",\"content\":\"result\"}]," SCHEMA(
+          "\"schema\":{\"type\":\"string\",\"description\":\"Año \\\"X\\\"\"}") "}",
+      0, NULL);
+  assert(body);
+  json_t *original = json_object_get(body, "messages"), *messages;
+  assert(!qc_schema_prompt(body, &messages, error, sizeof error) && !messages);
+  json_object_set_new(body, "quench_schema_prompt", json_false());
+  assert(!qc_schema_prompt(body, &messages, error, sizeof error) && !messages);
+  json_object_set_new(body, "quench_schema_prompt", json_true());
+  assert(!qc_form_error(body, &param, error, sizeof error));
+  json_t *saved = json_deep_copy(body);
+  for (int repeat = 0; repeat < 2; ++repeat) {
+    assert(!qc_schema_prompt(body, &messages, error, sizeof error));
+    assert(messages && messages != original && json_array_size(messages) == 4);
+    for (size_t i = 0; i < 4; ++i)
+      if (i != 2)
+        assert(json_equal(json_array_get(original, i), json_array_get(messages, i)));
+    const char *s = json_string_value(json_object_get(json_array_get(messages, 2), "content"));
+    assert(s && !strncmp(s, "last", 4) && !strcmp(s + 4, shown));
+    json_decref(messages);
+    assert(json_equal(saved, body));
+  }
+  json_decref(saved);
+  json_t *parts = json_loads("[{\"type\":\"text\",\"text\":\"first\"},"
+                             "{\"type\":\"image_url\",\"image_url\":{\"url\":\"test\"}}]", 0, NULL);
+  json_object_set_new(json_array_get(original, 2), "content", parts);
+  assert(!qc_schema_prompt(body, &messages, error, sizeof error));
+  json_t *copy = json_object_get(json_array_get(messages, 2), "content");
+  assert(json_array_size(parts) == 2 && json_array_size(copy) == 3);
+  assert(json_equal(json_array_get(copy, 1), json_array_get(parts, 1)));
+  json_t *part = json_array_get(copy, 2);
+  assert(!strcmp(json_string_value(json_object_get(part, "type")), "text"));
+  assert(!strcmp(json_string_value(json_object_get(part, "text")), shown));
+  json_decref(messages);
+  json_object_set_new(json_array_get(original, 2), "content", json_integer(1));
+  assert(qc_form_error(body, &param, error, sizeof error) < 0 && !strcmp(param, "quench_schema_prompt"));
+  json_decref(body);
+}
+
 int main(void) {
+  schema_prompt();
   static const char *const good[] = {
       "",
       TOOLS,
@@ -32,6 +81,16 @@ int main(void) {
   static const struct {
     const char *fields, *param, *message;
   } bad[] = {
+      {"\"quench_schema_prompt\":1", "quench_schema_prompt", "quench_schema_prompt must be boolean"},
+      {"\"quench_schema_prompt\":true", "quench_schema_prompt", "quench_schema_prompt needs a JSON"},
+      {"\"quench_schema_prompt\":true,\"response_format\":{\"type\":\"json_object\"}",
+       "quench_schema_prompt", "quench_schema_prompt needs a JSON"},
+      {"\"quench_schema_prompt\":true," SCHEMA("\"schema\":{}"),
+       "quench_schema_prompt", "quench_schema_prompt needs a user"},
+      {"\"quench_schema_prompt\":true," SCHEMA("\"schema\":{}") "," TOOLS "," CHOOSE("put"),
+       "quench_schema_prompt", "quench_schema_prompt cannot be used"},
+      {"\"quench_schema_prompt\":true," SCHEMA("\"schema\":{}") "," TOOLS ",\"tool_choice\":\"required\"",
+       "quench_schema_prompt", "quench_schema_prompt cannot be used"},
       {"\"response_format\":\"json\"", "response_format", "response_format.type must be \"text\", "},
       {"\"response_format\":{\"type\":\"grammar\"}", "response_format", "response_format.type must be"},
       {"\"response_format\":{\"type\":\"json_schema\"}", "response_format",

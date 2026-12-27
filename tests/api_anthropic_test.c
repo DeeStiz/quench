@@ -109,6 +109,7 @@ static void test_request_translation(void) {
   static const struct {
     const char *said, *field, *passed;
   } forms[] = {
+      {"\"quench_schema_prompt\":true", "quench_schema_prompt", "true"},
       {"\"tool_choice\":{\"type\":\"any\"}", "tool_choice", "\"required\""},
       {"\"tool_choice\":{\"type\":\"tool\",\"name\":\"a\"}", "tool_choice",
        "{\"function\":{\"name\":\"a\"},\"type\":\"function\"}"},
@@ -312,7 +313,7 @@ static void test_tool_types(void) {
 
   char names[64];
   json_t *in = json_loads("{\"model\":\"m\",\"service_tier\":\"auto\",\"container\":null,"
-                          "\"a\\nb\":1,\"tools\":[]}", 0, NULL);
+                          "\"a\\nb\":1,\"tools\":[],\"quench_schema_prompt\":true}", 0, NULL);
   assert(qa_ignored_fields(in, names, sizeof names) == 2 && !strcmp(names, "service_tier, a?b"));
   assert(qa_ignored_fields(in, names, 8) == 2 && !strcmp(names, "service"));
   json_decref(in);

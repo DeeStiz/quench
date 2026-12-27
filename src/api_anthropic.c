@@ -597,11 +597,12 @@ int qa_to_openai_request(const json_t *in, json_t **openai_out, char *err,
                           json_pack("{s:b}", "include_usage", 1));
   }
 
-  static const char *const passthrough[] = {"temperature", "top_p", "top_k"};
+  static const char *const passthrough[] = {"temperature", "top_p", "top_k",
+                                           "quench_schema_prompt"};
   for (size_t k = 0; k < sizeof passthrough / sizeof *passthrough; ++k) {
     json_t *v = json_object_get(in, passthrough[k]);
-    if (v)
-      json_object_set(out, passthrough[k], v);
+    if (v && json_object_set(out, passthrough[k], v))
+      return json_decref(out), qa_fail(err, err_size, "out of memory");
   }
 
   json_t *stops = json_object_get(in, "stop_sequences");
@@ -761,7 +762,8 @@ int qa_to_openai_request(const json_t *in, json_t **openai_out, char *err,
 size_t qa_ignored_fields(const json_t *in, char *out, size_t size) {
   static const char *const read[] = {
       "model", "messages", "max_tokens", "system", "stream", "temperature", "top_p", "top_k",
-      "stop_sequences", "metadata", "thinking", "tools", "tool_choice", "output_config"};
+      "stop_sequences", "metadata", "thinking", "tools", "tool_choice", "output_config",
+      "quench_schema_prompt"};
   size_t len = 0, count = 0;
   const char *name;
   json_t *value;
