@@ -2,6 +2,74 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Keeping short projection inputs in BF16
+
+**Keep a single loop for two through eight input rows.** Three rows
+used to have their own kernel. In the
+[shared Metal kernel](../src/stages.metal) each lane retains its
+activation strip in the original BF16, then widens to FP32 for the
+activation total and each multiply-add. Four-bit products keep four
+terms per partial sum. Eight-bit products keep their single running
+sum. Quench already checks for groups of 32, 64 or 128 weights,
+so the group index is a shift by the number of trailing zeros in the
+group size. The names and dispatch shapes stay the same.
+
+On December 27 on the 48 GiB M5 Max, eight alternatives and the
+original each matched 3,153,088 BF16 outputs from the single-row
+reference across 252 cases. In the
+[isolated test](../benchmarks/projection-rows-micro-2026-12-27.csv),
+merging the loops alone (`common`) cost Glimmer 13.7% at three rows.
+Replacing division alone in the merged loop (`shift`) still cost 6.5%
+there. Keeping inputs in BF16 (`brief`) saved 3.0% there and 17.3%
+at four rows. It won the combined widths on both models in all 18
+rounds. Median paired savings were 6.21% for Glimmer oQ4e and 2.45%
+for Qwen4 oQ4.
+
+The other alternatives tried byte vectors (`byte`) and a binary16
+unpack (`packed`) for Q8, and the
+[two-part Q4 dot product](#unpacking-routed-q4-weights) with buffered
+inputs (`pair`), with a byte-vector Q8 path (`fused`) or while
+reading the inputs once per pair of weight words (`stream`). Only
+`brief` and `stream` met the [per-model and per-width limits](benchmarks.md#short-projections-with-bf16-inputs).
+
+**On Glimmer 30B oQ4e with DFlash-2 limited to five rows**, all six
+[fresh process pairs](../benchmarks/projection-rows-engine-2026-12-27.csv)
+finished decoding sooner. For 65 IDs each of proof, code, reasoning and
+copy, median paired decode time fell 4.11%, including 4.24% on copy.
+The four prompts kept the same 188 of 199 proposals. These are medians
+per process. The paired percentages compare the two sides within each
+launch pair before taking the median.
+
+| Glimmer oQ4e | Before | After |
+| --- | ---: | ---: |
+| Time to first ID, summed | 1,568 ms | 1,562 ms |
+| Decode, wall | 3,489 ms | 3,316 ms |
+| Decode, GPU | 3,437 ms | 3,265 ms |
+| Process wall | 5.408 s | 5.239 s |
+| Process CPU | 331 ms | 326 ms |
+| Peak process footprint | 965.94 MiB | 966.00 MiB |
+
+There was no consistent first-ID gain. Other Glimmer formats such
+as the native INT4 and IQ3_S files use different projections. The
+five-row measurement does not cover the wider default.
+
+Qwen4's full decode time barely changed. Two of six DFlash2 pairs
+and two of four MTP pairs stayed nominal. One of two [HTTP pairs](../benchmarks/projection-rows-http-2026-12-27.csv)
+did. The other pairs had elevated temperatures.
+
+| Qwen4 35B oQ4 | Decode ms | Process wall s | CPU s | Peak MiB |
+| --- | ---: | ---: | ---: | ---: |
+| DFlash2 r12, BF16 KV | 7,320 → 7,301 | 8.93 → 8.90 | 1.32 → 1.26 | 2,232 → 2,232 |
+| MTP, NVFP4 KV | 2,081 → 2,077 | 3.44 → 3.46 | 0.80 → 0.80 | 1,481 → 1,480 |
+
+Both builds gave the same 29,726 output IDs each, including warm
+engine runs and excluding the HTTP warm-up prompt. Draft counts,
+resumed output, repeated prompts, HTTP text and stop reasons also
+matched. Of 108,311,040 equal BF16 scores per build, 47,677,440 came
+from Qwen4, 7,292,928 from Qwen3 0.6B and 53,340,672 from Glimmer.
+The Glimmer scores at 132 positions also agreed exactly between
+plain and assisted decoding on each build, including a seeded sample.
+
 ## Choices of fixed values
 
 **Combine finite choices before writing grammar rules.** For
