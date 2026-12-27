@@ -388,6 +388,72 @@ uses the same twelve widths in isolation. `other_ms` covers one
 repetitive and three longer inputs. `controls_ms` covers 512, 520, 576
 and 945 IDs.
 
+## Comparing routed Q4 products
+
+The [routed expert trial](experiments.md#unpacking-routed-q4-weights)
+compares `5b5c29a3d298` with a change to the routed projections in
+`src/stages.metal`. Build `build/stages.metallib`, `build/stage_device.dylib`,
+`build/chat_cli`, `build/stream_cli` and `build/quench-server`. Use a fresh
+directory per library. Put the identical stream and server executables
+beside each library as [verifier selection](#comparing-verification-arithmetic)
+depends on the path. Use the 35B oQ4 checkpoint (`4a310e4f2c6c0590`) and
+DFlash2 r12 (config `62812584d0cb`), with automatic verification.
+
+1. Run the stage checks in an [exclusive GPU window](../AGENTS.md).
+   `StageTest.test_routed_q4_matches_separate_projections` compares
+   both down kernels and the intermediate BF16 values against the
+   separate projections of the same odd-offset data.
+2. For the isolated comparison map gate, up and down including scales
+   and biases from `mlp.switch_mlp` at layers 0, 7, 19 and 31 with
+   their original byte offsets. For each width 1–8 compare all BF16
+   results at eight sets of routes per library. Include disjoint
+   routes, identical expert sets in different orders and partial
+   overlaps. Use NumPy generator seed 20261227 for the inputs and
+   routes. Guard each output with 64 extra BF16 words.
+3. Time one submission of 40 successive gate/up and down dispatch
+   pairs, with a barrier between dispatches. Cycle through the four
+   mapped banks. For rows 1, 3, 4, 6 and 8 use the combined down
+   kernel and at three also test parallel down. Per width, cycle
+   through seven starting positions then reverse each order.
+   Exclude pair 0 for warm-up. Compare the sum of GPU times for
+   widths 3, 4, 6 and 8 with combined down. Discard candidates with
+   a median paired loss above 2.5% on any of the six shapes.
+   Test the winner on complete generations separately.
+   In the CSV, `scalar` shares the old products, `lanes` uses byte
+   vectors, `masks` uses paired integer masks, `packed` uses exact
+   binary16 extraction, `byte` masks the packed bytes and `pair`
+   shares loads for adjacent rows with equal expert IDs.
+4. Use the [draft prompts](../tools/router_bench.py) in `CASES` order
+   with thinking off and `tests/stream_cli.c`. No reuse or parking,
+   chunk 2,048, capacity 8,192. Use 257 output IDs per prompt with
+   r12 at up to eight rows and BF16 KV. Separately use 129 output
+   IDs for module, reason, prose and copy with MTP and NVFP4 KV.
+   Use one warm-up pair, then alternate launch order in fresh
+   processes. Compare every output ID and draft count. Sum prompt
+   to first ID, decode wall and decode GPU intervals separately.
+   Process wall, CPU and peak footprint include opening the engine.
+   The ID hash is the first 16 hex digits of SHA-256 over the output
+   arrays keyed by prompt as compact, sorted JSON.
+5. For score equality, use plain BF16, capacity 16,384 and the first
+   6, 31, 1,023, 2,051, 4,097 and 8,193 IDs of the repeated copy
+   prompt. Compare all 248,320 scores at each of 32 steps. With
+   r12 sample letter for 64 IDs using seed 42, temperature 0.7,
+   top 20, top-p 0.95, presence 1.5 and repetition 1.2. Pause after
+   19 IDs, run proof for 12 and resume. Compare the joined output
+   with uninterrupted generation and repeat with prefix reuse.
+6. For HTTP run [coding_bench.py](../tools/coding_bench.py) with all
+   four prompts and its normal limits. Use `--capacity 32768 --chunk 2048
+   --kv-cache bf16 --no-autotune --keep-warm 0 --dflash DRAFT
+   --dflash-max-rows 8 --bulk-copy` and `--record` in a new absolute
+   directory. Compare the recorded IDs, text, reasoning and finish
+   reasons on both sides. Reverse the launch order for pair 2.
+
+Use only pairs with nominal thermal readings at both process endpoints,
+normal pressure and no new swap-outs. For the fixed lengths also require
+nominal readings at every request endpoint. For the isolated timings
+check thermal state on both sides of each submission.
+
+
 ## Verifying target repetition penalties
 
 For [the penalty trial](experiments.md#repetition-on-speculative-targets)

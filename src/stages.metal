@@ -1843,6 +1843,43 @@ MOE_SH_DOWN_Q4(1) MOE_SH_DOWN_Q4(2) MOE_SH_DOWN_Q4(3) MOE_SH_DOWN_Q4(4)
 MOE_SH_DOWN_Q4(5) MOE_SH_DOWN_Q4(6) MOE_SH_DOWN_Q4(7) MOE_SH_DOWN_Q4(8)
 #undef MOE_SH_DOWN_Q4
 
+// Add the nibble as the low mantissa bits of 1024 in binary16.
+// For the odd nibble divide by 16 as well. Both operations are exact.
+static inline float2 expert_pair(float4 first, float4 second, uint word) {
+  constexpr uint base = 0x64006400u;
+  half2 a = as_type<half2>(base | (word & 0x000f000fu)) - half(1024);
+  half2 b = fma(as_type<half2>(base | (word & 0x00f000f0u)), half2(0.0625h), half2(-64));
+  half2 c = as_type<half2>(base | ((word >> 8) & 0x000f000fu)) - half(1024);
+  half2 d = fma(as_type<half2>(base | ((word >> 8) & 0x00f000f0u)), half2(0.0625h), half2(-64));
+  float2 sum = float2(first.x, second.x) * float2(a);
+  sum = fma(float2(first.y, second.y), float2(b), sum);
+  sum = fma(float2(first.z, second.z), float2(c), sum);
+  return fma(float2(first.w, second.w), float2(d), sum);
+}
+
+// A SIMD lane processes 16 BF16 activations for the routed projections.
+// Each of four partial products rounds separately before summation.
+struct ExpertInput {
+  float4 x0, x1, x2, x3;
+
+  float total() const thread {
+    return (((x0.x + x0.y) + x0.z) + x0.w) +
+           (((x1.x + x1.y) + x1.z) + x1.w) +
+           (((x2.x + x2.y) + x2.z) + x2.w) +
+           (((x3.x + x3.y) + x3.z) + x3.w);
+  }
+
+  float dot(uint low, uint high) const thread {
+    float2 a = expert_pair(x0, x1, low), b = expert_pair(x2, x3, high);
+    return ((a.x + a.y) + b.x) + b.y;
+  }
+};
+
+static inline ExpertInput expert_input(device const B *x) {
+  device const bfloat4 *v = (device const bfloat4 *)x;
+  return {float4(v[0]), float4(v[1]), float4(v[2]), float4(v[3])};
+}
+
 // Pure Q4 routed-expert gate+up+SwiGLU: loads x once per K-step for both gate
 // and up using bfloat4, with no 8-bit shared-expert straggler. Bit-exact to
 // moe_one_glu (g.y < 8). Grid (512/4, 8, rows), width 128.
@@ -1859,29 +1896,11 @@ kernel void moe_routed_glu(
   uint base = (expert * 512 + col) * 2048;
   float gsum = 0, usum = 0;
   for (uint start = lane * 16; start < 2048; start += 512) {
-    float4 x0 = float4(*(device const bfloat4 *)(x + start));
-    float4 x1 = float4(*(device const bfloat4 *)(x + start + 4));
-    float4 x2 = float4(*(device const bfloat4 *)(x + start + 8));
-    float4 x3 = float4(*(device const bfloat4 *)(x + start + 12));
-    float total = (((x0.x + x0.y) + x0.z) + x0.w) +
-                  (((x1.x + x1.y) + x1.z) + x1.w) +
-                  (((x2.x + x2.y) + x2.z) + x2.w) +
-                  (((x3.x + x3.y) + x3.z) + x3.w);
+    ExpertInput v = expert_input(x + start);
+    float total = v.total();
     uint widx = (base + start) / 8;
-    uint gw0 = gate_w[widx], gw1 = gate_w[widx + 1];
-    uint uw0 = up_w[widx],   uw1 = up_w[widx + 1];
-    float gp0 = fma(x0.w, float((gw0 >> 12) & 15), fma(x0.z, float((gw0 >> 8) & 15), fma(x0.y, float((gw0 >> 4) & 15), x0.x * float(gw0 & 15))));
-    float gp1 = fma(x1.w, float((gw0 >> 28) & 15), fma(x1.z, float((gw0 >> 24) & 15), fma(x1.y, float((gw0 >> 20) & 15), x1.x * float((gw0 >> 16) & 15))));
-    float gp2 = fma(x2.w, float((gw1 >> 12) & 15), fma(x2.z, float((gw1 >> 8) & 15), fma(x2.y, float((gw1 >> 4) & 15), x2.x * float(gw1 & 15))));
-    float gp3 = fma(x3.w, float((gw1 >> 28) & 15), fma(x3.z, float((gw1 >> 24) & 15), fma(x3.y, float((gw1 >> 20) & 15), x3.x * float((gw1 >> 16) & 15))));
-    float gdot = ((gp0 + gp1) + gp2) + gp3;
-
-    float up0 = fma(x0.w, float((uw0 >> 12) & 15), fma(x0.z, float((uw0 >> 8) & 15), fma(x0.y, float((uw0 >> 4) & 15), x0.x * float(uw0 & 15))));
-    float up1 = fma(x1.w, float((uw0 >> 28) & 15), fma(x1.z, float((uw0 >> 24) & 15), fma(x1.y, float((uw0 >> 20) & 15), x1.x * float((uw0 >> 16) & 15))));
-    float up2 = fma(x2.w, float((uw1 >> 12) & 15), fma(x2.z, float((uw1 >> 8) & 15), fma(x2.y, float((uw1 >> 4) & 15), x2.x * float(uw1 & 15))));
-    float up3 = fma(x3.w, float((uw1 >> 28) & 15), fma(x3.z, float((uw1 >> 24) & 15), fma(x3.y, float((uw1 >> 20) & 15), x3.x * float((uw1 >> 16) & 15))));
-    float udot = ((up0 + up1) + up2) + up3;
-
+    float gdot = v.dot(gate_w[widx], gate_w[widx + 1]);
+    float udot = v.dot(up_w[widx], up_w[widx + 1]);
     uint gr = (base + start) / 64;
     gsum += fma(float(gate_s[gr]), gdot, float(gate_b[gr]) * total);
     usum += fma(float(up_s[gr]), udot, float(up_b[gr]) * total);
@@ -1894,24 +1913,12 @@ kernel void moe_routed_glu(
 inline B routed_down_rank(device const B *xj, device const FileWord *routed,
                           device const FileBF16 *routed_s, device const FileBF16 *routed_b,
                           uint expert, uint col, uint lane) {
-  float4 x0 = float4(*(device const bfloat4 *)(xj));
-  float4 x1 = float4(*(device const bfloat4 *)(xj + 4));
-  float4 x2 = float4(*(device const bfloat4 *)(xj + 8));
-  float4 x3 = float4(*(device const bfloat4 *)(xj + 12));
-  float total = (((x0.x + x0.y) + x0.z) + x0.w) +
-                (((x1.x + x1.y) + x1.z) + x1.w) +
-                (((x2.x + x2.y) + x2.z) + x2.w) +
-                (((x3.x + x3.y) + x3.z) + x3.w);
+  ExpertInput v = expert_input(xj);
   uint base = (expert * 2048 + col) * 512 + lane * 16;
   uint widx = base / 8;
-  uint w0 = routed[widx], w1 = routed[widx + 1];
-  float p0 = fma(x0.w, float((w0 >> 12) & 15), fma(x0.z, float((w0 >> 8) & 15), fma(x0.y, float((w0 >> 4) & 15), x0.x * float(w0 & 15))));
-  float p1 = fma(x1.w, float((w0 >> 28) & 15), fma(x1.z, float((w0 >> 24) & 15), fma(x1.y, float((w0 >> 20) & 15), x1.x * float((w0 >> 16) & 15))));
-  float p2 = fma(x2.w, float((w1 >> 12) & 15), fma(x2.z, float((w1 >> 8) & 15), fma(x2.y, float((w1 >> 4) & 15), x2.x * float(w1 & 15))));
-  float p3 = fma(x3.w, float((w1 >> 28) & 15), fma(x3.z, float((w1 >> 24) & 15), fma(x3.y, float((w1 >> 20) & 15), x3.x * float((w1 >> 16) & 15))));
-  float dot = ((p0 + p1) + p2) + p3;
+  float dot = v.dot(routed[widx], routed[widx + 1]);
   uint gr = base / 64;
-  B val = B(simd_sum(fma(float(routed_s[gr]), dot, float(routed_b[gr]) * total)));
+  B val = B(simd_sum(fma(float(routed_s[gr]), dot, float(routed_b[gr]) * v.total())));
   return val;
 }
 
