@@ -322,6 +322,49 @@ setup time. Report `copy` separately. The CSV's `first_diff` and
 control. A blank means no difference or an inapplicable comparison.
 Hashes use SHA-256 of Python's default `json.dumps` of each ID list.
 
+## Timing both sampling penalties
+
+Use the same [CPU driver](../tests/logit_sampler_bench.c) on both
+revisions. Build each revision with its own link rules. For the
+[December 27 comparison](experiments.md#grouping-penalized-scores),
+the baseline was `53873704294e`. Run six fresh pairs of each command,
+reversing the order each pair.
+
+```sh
+make build/logit_sampler_bench
+build/logit_sampler_bench 80 --penalties
+build/logit_sampler_bench 80
+```
+
+Check every ID hash. The first batch (`both`) starts from 4,096 prompt
+IDs. The second (`standard`) starts empty. Each column headed by the
+vocabulary size gives the mean ns per draw over all 80 draws after four
+warm-ups. The digest covers the ordered array of vocabulary, case and
+ID hash triples.
+
+Use [the same Qwen3 weights and server flags](#checking-field-meanings)
+for the HTTP check, with one absolute recording directory per process.
+Build `all build/stages.metallib build/chat_cli build/stream_cli` and run
+`python3.15 tests/penalty_gpu.py "$MODEL" --dry-run` before reserving the GPU.
+Send each body from [`cases()`](../tests/penalty_gpu.py) in order with
+`model` added, in six alternating pairs of fresh servers. Verify the
+settings in the server log, zero reuse, the prompt hash, input and output
+counts, every output ID, text and finish reason. The digest covers those
+fields in case order, starting each row with the prompt label and mode.
+Both digests use SHA-256 of compact ASCII JSON without a newline.
+
+HTTP times include opening a connection through reading the entire reply.
+`hot` sums mixed, negative and min-p across both prompts. `all` sums the
+untruncated draws with both penalties and `control` sums top-k, repeat
+and plain. Process wall time includes startup, requests, a 200 ms drain
+delay and shutdown. CPU time and peak resident bytes come from `wait4`.
+Check thermal state, memory pressure and swap-outs around each process.
+
+In the same [exclusive window](../AGENTS.md), run the script without
+`--dry-run` on the candidate. It needs NumPy. This separate check draws
+80 IDs even past a stop, replays each from the full BF16 row, and checks
+the interrupted and resumed replies. Keep score dumps out of timings.
+
 ## Timing constrained token selection
 
 Use the [same two checkpoints and server flags](#checking-field-meanings)

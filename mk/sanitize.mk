@@ -1,4 +1,4 @@
-# The parsers that read other people's bytes, built with AddressSanitizer and
+# Parser and sampler checks built with AddressSanitizer and
 # UBSan in a directory of their own. Where the compiler cannot link these, the
 # build fails. UNSANITIZED=1 builds and runs the same tests without them.
 SAN := build/$(if $(UNSANITIZED),unsanitized,sanitized)
@@ -11,10 +11,11 @@ $(SAN)/%.o: %.c Makefile mk/sanitize.mk
 	$(CC) $(CPPFLAGS) $(STRICT) $(SANITIZE) $(JSON_CFLAGS) $(DEPFLAGS) -c $< -o $@
 
 SAN_TESTS := bind_layout_test park_store_test http_body_test chat_guard_test api_anthropic_test \
-  gguf_test gguf_model_test server_http_test json_grammar_test segment_cache_test
+  gguf_test gguf_model_test server_http_test json_grammar_test segment_cache_test logit_sampler_test
 SAN_TOOLS := jinja_cli tokenizer_cli parser_mutation_test
 $(SAN)/bind_layout_test: $(SAN)/src/bind_layout.o
 $(SAN)/park_store_test: $(SAN)/src/park_store.o
+$(SAN)/logit_sampler_test: $(SAN)/src/score_groups.o
 $(SAN)/http_body_test: $(SAN)/src/http_body.o
 $(SAN)/chat_guard_test: $(SAN)/src/chat_guard.o $(SAN)/src/grammar.o
 $(SAN)/api_anthropic_test: $(SAN)/src/api_anthropic.o

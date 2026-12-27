@@ -3,7 +3,8 @@
 // mean, and an FNV-1a hash of every drawn ID so that two builds can be
 // compared for identical output.
 //
-//   build/logit_sampler_bench [draws]
+//   build/logit_sampler_bench [draws] [--penalties]
+// --penalties starts from 4,096 prompt IDs and measures both penalties.
 #include "../src/logit_sampler.h"
 
 #include <math.h>
@@ -47,14 +48,16 @@ static double now(void) {
 }
 
 int main(int argc, char **argv) {
-  int draws = argc > 1 ? atoi(argv[1]) : 200;
-  if (draws < 1)
-    draws = 1;
+  int both = argc > 1 && !strcmp(argv[argc - 1], "--penalties");
+  int draws = argc - both == 2 ? atoi(argv[1]) : 200;
+  if (argc - both > 2 || draws < 1)
+    return 2;
   const uint32_t vocabs[] = {151936, 262144};
-  const struct {
+  typedef struct {
     const char *name;
     qd_engine_sampling p;
-  } cases[] = {
+  } workload;
+  const workload standard[] = {
       {"t0.6/k20/p0.95", {.temperature = .6f, .top_k = 20, .top_p = .95f, .seed = 1}},
       {"t0.6/k20/p0.95/pres1.5", {.temperature = .6f, .top_k = 20, .top_p = .95f, .presence = 1.5f, .seed = 2}},
       {"t0.1/k50/rep1.1", {.temperature = .1f, .top_k = 50, .repetition = 1.1f, .seed = 6}},
@@ -65,6 +68,16 @@ int main(int argc, char **argv) {
       {"t0.7/p0.95", {.temperature = .7f, .top_p = .95f, .seed = 4}},
       {"t1/p1", {.temperature = 1, .top_p = 1, .seed = 5}},
   };
+  const workload penalties[] = {
+      {"top-p", {.temperature = .7f, .top_p = .95f, .repetition = 1.1f, .presence = 1, .seed = 8}},
+      {"negative", {.temperature = .6f, .top_p = .9f, .repetition = 1.2f, .presence = -.5f, .seed = 9}},
+      {"min-p", {.temperature = .8f, .top_p = .98f, .min_p = .02f, .repetition = 1.1f, .presence = .5f, .seed = 10}},
+      {"all", {.temperature = 1, .top_p = 1, .repetition = 1.1f, .presence = 1, .seed = 11}},
+      {"top-k", {.temperature = .7f, .top_k = 20, .top_p = .95f, .repetition = 1.1f, .presence = 1, .seed = 12}},
+  };
+  const workload *cases = both ? penalties : standard;
+  size_t count = (both ? sizeof penalties : sizeof standard) / sizeof *cases;
+  uint32_t prompt[4096], n = both ? 4096 : 0;
   for (size_t v = 0; v < sizeof vocabs / sizeof *vocabs; ++v) {
     uint32_t vocab = vocabs[v];
     uint16_t *rows = malloc((size_t)ROWS * vocab * sizeof *rows);
@@ -73,13 +86,15 @@ int main(int argc, char **argv) {
     lcg = 0x243f6a8885a308d3ull + vocab;
     for (int r = 0; r < ROWS; ++r)
       fill(rows + (size_t)r * vocab, vocab);
-    for (size_t c = 0; c < sizeof cases / sizeof *cases; ++c) {
+    for (uint32_t j = 0; j < n; ++j)
+      prompt[j] = (j * 104729u) % vocab;
+    for (size_t c = 0; c < count; ++c) {
       qs_sampler *s = NULL;
-      if (qs_begin(&s, vocab, &cases[c].p, NULL, 0))
+      if (qs_begin(&s, vocab, &cases[c].p, prompt, n))
         return 1;
       for (int w = 0; w < 4; ++w) // warm-up, not timed or hashed
         (void)qs_draw(s, rows + (size_t)(w % ROWS) * vocab, NULL);
-      if (qs_begin(&s, vocab, &cases[c].p, NULL, 0))
+      if (qs_begin(&s, vocab, &cases[c].p, prompt, n))
         return 1;
       // Report the fastest of several 40-draw sets: the minimum is the
       // least sensitive to other load on a shared machine.

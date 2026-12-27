@@ -155,10 +155,10 @@ A request's own `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `r
 
 `repetition_penalty` divides the logit of every token already in the prompt or the reply by this number, or multiplies it when the logit is negative. It must be at least 1, and 1 turns it off. A token counts once however often it occurs. It is applied before the presence penalty, which counts the reply only.
 
-- LFM3, Muse Glimmer, Gemma 4, Nemotron-H and Qwen3.5 apply it and list `repetition_penalty` in their `quench.capabilities`. Qwen4, Inkling and NemoChonk ignore it.
+- LFM3, Muse Glimmer, Gemma 4, Nemotron-H, Qwen3.5 and the [shared decoder](runtime.md#shared-decoder) apply it and list `repetition_penalty` in their `quench.capabilities`. Qwen4, Inkling and NemoChonk ignore it.
 - Only [LFM3](lfm3.md) has it on by default, at 1.1.
 - At temperature 0 the reply takes the best token after the penalty.
-- Setting both penalties without a `top_k` takes about 13 ms a token on a 152K vocabulary, because every token is then sorted.
+- With both penalties, no grammar or `top_k`, and `0 < top_p < 1`, the stream sampler can [group equal scores](experiments.md#grouping-penalized-scores) on vocabularies of 4,096 or more IDs.
 
 ### Running as a macOS LaunchAgent
 

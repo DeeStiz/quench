@@ -37,7 +37,7 @@ static void exact_repeat(void) {
       double stop = strict ? INFINITY : a + n * p * .6;
       if (a >= stop)
         continue; // the caller never starts at the stop
-      uint32_t x = add_repeat(&a, p, n, stop, strict),
+      uint32_t x = qs_add_repeat(&a, p, n, stop, strict),
                y = naive_repeat(&b, p, n, stop, strict);
       assert(x == y && a == b);
     }
@@ -52,7 +52,7 @@ static void exact_repeat(void) {
     double stop = trial % 4 == 0 ? INFINITY : a + test_uniform() * n * p * 1.2;
     if (!(strict ? a > stop : a >= stop)) {
       double b = a;
-      uint32_t x = add_repeat(&a, p, n, stop, strict),
+      uint32_t x = qs_add_repeat(&a, p, n, stop, strict),
                y = naive_repeat(&b, p, n, stop, strict);
       assert(x == y && a == b);
       adds += y;
@@ -211,6 +211,96 @@ static void large_stream(void) {
   }
   qs_close(fast);
   qs_close(ref);
+}
+
+// Windowed sampling counts occurrences. A stream penalizes each ID only
+// once. A draw from one must not read or clear the other one's history.
+static void independent_history(void) {
+  const uint16_t row[] = {0x4080, 0x3fc0}; // 4, 1.5
+  uint32_t history[257] = {0};
+  qs_sampler *s = NULL;
+  qd_engine_sampling p = {.temperature = 1, .top_k = 1, .presence = 1, .repetition = 2};
+  qs_params window = {.temperature = 1, .top_k = 1, .top_p = 1, .penalty = 2, .window = 257};
+  uint64_t rng = 1;
+  assert(!qs_begin(&s, 2, &p, history, 1));
+  qs_record(s, 0);
+  assert(qs_draw(s, row, NULL) == 1); // 4 / 2 - 1
+  assert(qs_sample(s, row, NULL, &window, history, 1, &rng) == 0); // 4 / 2
+  assert(qs_sample(s, row, NULL, &window, history, 257, &rng) == 1);
+  assert(qs_draw(s, row, NULL) == 1);
+  qs_close(s);
+}
+
+// Every BF16 pattern occurs in each scoring class. The same sampler is
+// reused across changes in the number of classes and across both filters.
+static void penalty_groups(void) {
+  enum { N = 3 * 65536, PROMPT = 65536 };
+  static uint16_t row[N];
+  static uint32_t mask[N / 32], ids[2 * PROMPT];
+  memset(mask, 0xff, sizeof mask);
+  for (uint32_t i = 0; i < PROMPT; ++i) {
+    row[3 * i] = row[3 * i + 1] = row[3 * i + 2] = (uint16_t)i;
+    ids[i] = 3 * i + 1;
+    ids[PROMPT + i] = 3 * i + 2;
+  }
+  const qd_engine_sampling cases[] = {
+      {.temperature = 1e38f, .top_p = .95f, .seed = 108},
+      {.temperature = 1e38f, .top_p = .875f, .presence = 1e37f, .repetition = 1.1f, .seed = 9},
+      {.temperature = 1e38f, .top_p = 1, .presence = -1e37f, .repetition = 1.25f, .seed = 81},
+      {.temperature = 1e38f, .top_p = 1, .repetition = 1.25f, .seed = 92},
+      {.temperature = 1e38f, .top_p = .75f, .presence = -1e35f, .seed = 91},
+      {.temperature = 1e38f, .top_p = .99f, .min_p = .01f, .presence = -1e35f,
+       .repetition = 1.01f, .seed = 1},
+      // The biggest adjusted score overflows before temperature scaling.
+      // min_p then rejects every ID. Preserve the error and the seed.
+      {.temperature = 1e38f, .top_p = .99f, .min_p = .01f, .presence = -1e37f,
+       .repetition = 1.01f, .seed = 5},
+  };
+  qs_sampler *fast = NULL, *slow = NULL;
+  size_t count = sizeof cases / sizeof *cases;
+  for (size_t i = 0; i < count; ++i) {
+    const qd_engine_sampling *p = &cases[i];
+    assert(!qs_restore(&fast, N, p, p->seed, ids, PROMPT, PROMPT));
+    assert(!qs_restore(&slow, N, p, p->seed, ids, PROMPT, PROMPT));
+    for (int step = 0; step < 3; ++step) {
+      int64_t actual = qs_draw(fast, row, NULL);
+      assert(actual == full_draw(slow, row, mask) && qs_rng(fast) == qs_rng(slow));
+      if (i + 1 == count) {
+        assert(actual == -1 && qs_rng(fast) == p->seed);
+        continue;
+      }
+      assert(actual >= 0);
+      qs_record(fast, (uint32_t)actual);
+      qs_record(slow, (uint32_t)actual);
+    }
+  }
+  qs_close(fast);
+  qs_close(slow);
+}
+
+// A three-way tie across banks. All adjusted logits are exactly 1, so
+// top-p must keep the first half of the IDs in their original order.
+static void tied_penalties(void) {
+  enum { N = 9216 };
+  uint16_t row[N];
+  uint32_t ids[N];
+  for (uint32_t j = 0; j < N / 3; ++j) {
+    row[j * 3] = 0x4080;     // 4 / 2 - 1, in both prompt and reply
+    row[j * 3 + 1] = 0x4000; // 2 / 2, only in prompt
+    row[j * 3 + 2] = 0x3f80; // unseen
+    ids[2 * j] = ids[2 * N / 3 + j] = 3 * j;
+    ids[2 * j + 1] = 3 * j + 1;
+  }
+  qd_engine_sampling p = {.temperature = 1, .top_p = .5f, .min_p = 1, .presence = 1,
+                          .repetition = 2, .seed = 912};
+  uint64_t rng = p.seed;
+  qs_sampler *s = NULL;
+  assert(!qs_restore(&s, N, &p, rng, ids, 2 * N / 3, N / 3));
+  for (int i = 0; i < 256; ++i) {
+    assert(qs_draw(s, row, NULL) == (int64_t)(qs_uniform(&rng) * (N / 2)));
+    assert(qs_rng(s) == rng);
+  }
+  qs_close(s);
 }
 
 // Exercise every BF16 bit pattern with and without a prior occurrence.
@@ -384,6 +474,9 @@ int main(void) {
   sparse_stream();
   masked_stream();
   all_keys();
+  independent_history();
+  tied_penalties();
+  penalty_groups();
   large_stream();
   const uint16_t logits[] = {0x3f80, 0x4000, 0x4000, 0xff80, 0x7fc0}; // 1,2,2,-inf,nan
   uint32_t allowed = 5;
