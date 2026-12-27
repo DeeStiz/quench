@@ -2,6 +2,97 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Large tagged choices
+
+**Check possible overlaps, then share the prefixes that the model writes.**
+A [`oneOf` value](https://json-schema.org/understanding-json-schema/reference/combining)
+must satisfy exactly one alternative. A table with two columns can have
+1,024 unique rows even when each column has just 32 different values.
+Quench used to compare all 523,776 pairs in that example.
+
+The [schema index](../src/json_index.c) now splits choices by up to eight
+common required properties. Within each group, connect choices that
+share a value key, including keys from lists. Each connected component
+is a candidate group for the next split. Overlap implies a shared key
+in every such field. Hash collisions or chains of ties keep extra pairs
+for the exact comparison in input order. No product of the lists is
+needed. The example above needed zero exact checks. Duplicating the last
+pair needed one, and reported the same conflicting choices.
+
+On December 27 the [paired Mac runs](../benchmarks/schema-tags-2026-12-27.csv)
+used [this protocol](benchmarks.md#checking-tagged-replies). All 40 pairs
+had nominal thermals, normal pressure, no new swap-outs and identical
+output. Wall time includes starting the child, reading, compiling and
+checking examples. CPU is user plus system. Times are medians in ms.
+RSS is the largest child peak in MiB.
+
+| Choices | Wall | CPU | RSS |
+| --- | ---: | ---: | ---: |
+| 1,024 pairs of tags | 136.28 → 9.03 | 134.48 → 7.51 | 9.02 → 8.98 |
+| 1,024 with a constant first field | 187.93 → 9.59 | 186.19 → 7.91 | 9.64 → 9.48 |
+| 576 pairs of two-value lists | 50.84 → 7.55 | 49.21 → 5.96 | 7.59 → 7.53 |
+| 1,000 triples | 134.77 → 10.61 | 132.98 → 8.89 | 10.22 → 10.17 |
+| 1,024 with a duplicate at the end | 137.52 → 7.67 | 135.73 → 6.03 | 7.61 → 7.63 |
+| 200 lists of 200 numbers | 20.95 → 21.32 | 19.14 → 19.32 | 13.91 → 13.98 |
+
+Each two- or three-field case won all four pairs. Single tags,
+small schemas and 20,000 empty alternatives moved less than 3%.
+These measurements cover the parser only.
+
+A second problem appeared while testing why large schemas were
+slow. Two open parses per object at the first optional space exhausted
+the limit of 4,096. Choice 2,049 could be silently lost. For 256 or more
+alternatives the [grammar builder](../src/grammar.c) now tries to share
+the literal prefixes, including whitespace calls. It retains the original
+continuations. A prefix stops at 512 bytes, and the pass branches on at
+most one short list per path. The first prototype handled only closed
+objects of constants and missed seven of 16 shapes. Another used space
+needed by later rules. Waiting until the full grammar fits restored the
+same largest optional suffix of 1,032,401 bytes next to 800 choices.
+
+Across the 16 shapes, all 324 intended values were reachable, up from
+140. All 91 invalid probes stayed out. A separate sanitizer run checked
+120,705 inputs across 13 large schemas, including references. Results
+and error text matched on 4,450 smaller differential cases. The parser
+still bounds simultaneous parses. Long or variable prefixes and schemas
+without space left for sharing can still meet the limit.
+
+### Choosing a value after two calls
+
+[JSONSchemaBench](https://arxiv.org/abs/2501.10868) separates constraint
+coverage from answer quality. Both builds wrote legal objects for all
+eight copy prompts, but the original answered `240` when asked for
+`2407`. With 3,000 possible tags, exact numbers rose from 4/8 to 8/8
+on **each** model. In [two orders](../benchmarks/structured-runs-2026-12-27.csv)
+all 520 input counts matched. Across the other 60 cases per model
+and a streamed repeat, all 2,820 output IDs per build matched.
+
+For the [failed tool](#failed-tool-results) pairs, each of the two
+possible values was correct half the time. The following
+[exact counts](../benchmarks/structured-lookup-2026-12-27.csv)
+are the same on both builds. Models could call again. A call or
+truncated reply counts as a miss. Showing a schema uses
+[`quench_schema_prompt`](server-api.md#structured-replies).
+
+| Output requested | Qwen3 0.6B | Qwen4 35B oQ4 |
+| --- | ---: | ---: |
+| Value alone | 0/8 | 0/8 |
+| JSON string | 6/8 | 1/8 |
+| String restricted to both values | 7/8 | 3/8 |
+| Same two choices shown to the model | 6/8 | 0/8 |
+| Source and value, 4 × 4 combinations | 2/8 | 6/8 |
+| Same 16 combinations shown to the model | 3/8 | 7/8 |
+| Source and value, 16 × 16 combinations | 2/8 | 6/8 |
+
+When shown just the two values Qwen4 started another tool call on all
+eight and reached the 16-ID limit. In a [separate service check](../benchmarks/structured-service-2026-12-27.csv)
+with DFlash2 r12, explicitly closing the tools for that turn took that
+score from 0/8 to 8/8. The 16-way object with the schema hidden went
+from 6/8 to 8/8. Hiding the two-value schema still gave only 2/8
+with tools closed. Use the final-turn setting when another lookup
+would be wrong. These eight fixtures do not establish a best format
+across models.
+
 ## Failed tool results
 
 **Keep the failure on the tool result.** A `tool_result` from

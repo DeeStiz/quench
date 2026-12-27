@@ -538,6 +538,42 @@ static const uint8_t *run_bytes(void *context, uint32_t id, size_t *len, int *sp
   return (const uint8_t *)s;
 }
 
+// A literal zero still consumes a zero, even though the temporary word
+// tree uses zero for a call. A marker must remain a whole token.
+static void check_alternatives(void) {
+  machine m = {.g = qg_new()};
+  qg_grammar *g = m.g;
+  uint32_t space = qg_rule(g), root = qg_rule(g), rules[3];
+  qg_define(g, space, qg_or(g, QG_END, qg_text(g, " ", 1, QG_END)));
+  for (int i = 0; i < 3; ++i)
+    rules[i] = qg_rule(g);
+  qg_define(g, rules[0], qg_text(g, "x\0a", 3, QG_END));
+  qg_define(g, rules[1], qg_text(g, "x", 1, qg_call(g, space, qg_text(g, "b", 1, QG_END))));
+  qg_define(g, rules[2], qg_text(g, "x", 1, qg_token(g, MARKER, QG_END)));
+  uint32_t at = QG_NONE;
+  for (int i = 3; i--;)
+    at = qg_or(g, qg_call(g, rules[i], QG_END), at);
+  uint32_t places = qg_places(g);
+  qg_share_prefixes(g, at, space);
+  check(places == qg_places(g), "sharing leaves room for later rules", "choice");
+  qg_define(g, root, at);
+  check(!qg_finish(g, root, m.error, sizeof m.error), "alternative prefixes", m.error);
+  check(qg_places(g) > places, "shared prefixes", "choice was not factored");
+  m.r = qg_run_new(g);
+  static const struct {
+    const char *text;
+    size_t len;
+    int want;
+  } tests[] = {{"x\0a", 3, 1}, {"xb", 2, 1}, {"x b", 3, 1}, {"x\7", 2, 1}, {"xa", 2, 0},
+               {"x a", 3, 0}, {"x\0b", 3, 0}, {"x  b", 4, 0}, {"x", 1, 0}};
+  for (size_t i = 0; i < sizeof tests / sizeof *tests; ++i) {
+    qg_start(m.r, &m.at);
+    int matched = feed(&m, tests[i].text, tests[i].len) && qg_complete(&m.at);
+    check(matched == tests[i].want, "literal byte, space, or token", tests[i].text);
+  }
+  close_machine(&m);
+}
+
 static void check_long_run(void) {
   enum { N = 70007 };
   qg_vocab *v = qg_vocab_new(N, run_bytes, NULL);
@@ -866,6 +902,7 @@ int main(int argc, char **argv) {
   check_machine();
   check_free();
   check_long_run();
+  check_alternatives();
   check_hostile();
   check_endless();
   check_examples(JSON, k_examples, sizeof k_examples / sizeof *k_examples);

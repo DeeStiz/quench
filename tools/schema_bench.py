@@ -17,7 +17,36 @@ def compact(value):
     return json.dumps(value, separators=(",", ":"))
 
 
+def composite(case, n):
+    rows, texts = [], []
+    for i in range(n):
+        a, b = divmod(i, 32)
+        props = {"x": {"const": a}, "y": {"const": b}}
+        example = {"x": a, "y": b}
+        if case == "lists":
+            props = {"x": {"enum": [a, a + 1000]}, "y": {"enum": [b, b + 100]}}
+            example = {"x": a + 1000, "y": b + 100}
+        elif case == "triples":
+            example = {f"k{d}": i // 10 ** d % 10 for d in range(3)}
+            props = {k: {"const": v} for k, v in example.items()}
+        elif case == "constant":
+            props = {"kind": {"const": "event"}, "code": {"const": i}}
+            example = {"kind": "event", "code": i}
+        rows.append({"type": "object", "properties": props, "required": list(props),
+                     "additionalProperties": False})
+        if i in (0, n // 2, n - 2, n - 1):
+            texts.append(compact(example))
+    expected = "111100"
+    if case == "last-tie":
+        rows[-1] = rows[-2]
+        expected = f'refused: "oneOf" choices {n - 2} and {n - 1} '
+    return {"oneOf": rows}, texts + ["{}", "null"], expected
+
+
 def request(case, n):
+    if case in ("grid", "lists", "triples", "constant", "last-tie"):
+        return composite(case, n)
+
     def tag(values):
         return {"type": "object", "properties": {"k": {"enum": values}},
                 "required": ["k"], "additionalProperties": False}
@@ -70,6 +99,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("before", type=Path)
     parser.add_argument("after", type=Path)
+    parser.add_argument("--composite", action="store_true", help="benchmark multi-field object tags")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     binaries = {"before": args.before.resolve(), "after": args.after.resolve()}
@@ -86,6 +116,10 @@ def main():
     cases = [("small", 2, 500), ("any", 20000, 1), ("any", 40000, 1), ("any", 80000, 1),
              ("tags", 900, 1), ("strings", 120, 1), ("nested", 98, 1), ("overlap", 200, 1),
              ("numbers", 100, 1), ("numbers", 200, 1), ("numbers", 300, 1)]
+    if args.composite:
+        cases = [("small", 2, 500), ("tags", 900, 5), ("grid", 64, 20), ("grid", 1024, 1),
+                 ("constant", 1024, 1), ("lists", 576, 1), ("triples", 1000, 1),
+                 ("last-tie", 1024, 1), ("numbers", 200, 1), ("any", 20000, 1)]
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow("case,n,repeat,round,arm,bytes,wall_s,cpu_s,peak_bytes,thermal_start,thermal_end,"
                     "pressure_start,pressure_end,swapouts,input_sha256,output_sha256".split(","))

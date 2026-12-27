@@ -28,12 +28,18 @@ typedef struct {
   uint32_t count, ids[QG_EXCEPT];
 } id_list;
 
+typedef struct {
+  uint32_t at, space;
+} choice_site;
+
 struct qg_grammar {
   place *places;
   byte_set *sets;
   byte_classes *classes;
   byte_switch *switches;
   id_list *lists;
+  choice_site *choices;
+  uint32_t choice_count, choice_cap;
   uint32_t *rules; // each rule's first place; QG_NONE matches nothing
   uint32_t place_count, place_cap, set_count, set_cap, switch_count, switch_cap;
   uint32_t class_count, class_cap, list_count, list_cap;
@@ -91,6 +97,7 @@ void qg_free(qg_grammar *g) {
   free(g->classes);
   free(g->switches);
   free(g->lists);
+  free(g->choices);
   free(g->rules);
   free(g);
 }
@@ -106,6 +113,8 @@ uint32_t qg_text(qg_grammar *g, const char *s, size_t n, uint32_t next) {
 uint32_t qg_bytes(qg_grammar *g, const uint8_t (*ranges)[2], size_t count, uint32_t next) {
   if (next == QG_NONE)
     return QG_NONE;
+  if (count == 1 && ranges[0][0] == ranges[0][1])
+    return add(g, OP_BYTE, ranges[0][0], next);
   byte_set set = {0};
   for (size_t i = 0; i < count; ++i)
     for (unsigned c = ranges[i][0]; c <= ranges[i][1]; ++c)
@@ -198,7 +207,8 @@ static int by_text(const void *a, const void *b) {
 }
 
 // words[0..count) are sorted and agree on their first depth bytes.
-static uint32_t word_tree(qg_grammar *g, const qg_word *words, size_t count, size_t depth) {
+static uint32_t word_tree(qg_grammar *g, const qg_word *words, size_t count, size_t depth,
+                          uint32_t space) {
   const char *text = words->text;
   const qg_word *last = &words[count - 1];
   size_t end = depth;
@@ -213,18 +223,157 @@ static uint32_t word_tree(qg_grammar *g, const qg_word *words, size_t count, siz
     size_t same = 1;
     while (same < count && words[same].text[end] == words->text[end])
       ++same;
-    start = qg_or(g, start, word_tree(g, words, same, end));
+    start = qg_or(g, start, word_tree(g, words, same, end, space));
     words += same;
     count -= same;
   }
-  return qg_text(g, text + depth, end - depth, start);
+  if (space == QG_NONE)
+    return qg_text(g, text + depth, end - depth, start);
+  while (end > depth) {
+    --end;
+    start = text[end] ? qg_text(g, text + end, 1, start) : qg_call(g, space, start);
+  }
+  return start;
 }
 
 uint32_t qg_words(qg_grammar *g, qg_word *words, size_t count) {
   if (!count)
     return QG_NONE;
   qsort(words, count, sizeof *words, by_text);
-  return word_tree(g, words, count, 0);
+  return word_tree(g, words, count, 0, QG_NONE);
+}
+
+// Collect the deterministic beginnings of a large choice. Inline complete
+// literal calls only. Leave every other rule (including recursive calls)
+// as a continuation of the prefix, just as the grammar was built.
+enum { PREFIX = 512, SPLITS = 32 };
+
+typedef struct {
+  qg_word *words;
+  uint32_t count, capacity, room, space;
+  char text[PREFIX];
+} prefixes;
+
+static void discard_prefixes(prefixes *p, uint32_t to) {
+  while (p->count > to) {
+    qg_word *w = &p->words[--p->count];
+    p->room += (uint32_t)w->len + 1;
+    free((char *)w->text);
+  }
+}
+
+static int save_prefix(prefixes *p, size_t len, uint32_t next) {
+  // At most one place per byte and one OR per word, even without sharing.
+  if (len + 1 > p->room ||
+      grow((void **)&p->words, &p->capacity, p->count, sizeof *p->words))
+    return 0;
+  char *s = malloc(len);
+  if (!s)
+    return 0;
+  memcpy(s, p->text, len);
+  p->words[p->count++] = (qg_word){s, len, next};
+  p->room -= (uint32_t)len + 1;
+  return 1;
+}
+
+// A short list of literal spellings (e.g. an enum). Stop at the return,
+// so a string of such calls never expands into their Cartesian product.
+static int spellings(const qg_grammar *g, prefixes *p, uint32_t at, size_t len, uint32_t next,
+                     int *splits) {
+  while (at < g->place_count && len < PREFIX) {
+    const place *q = g->places + at;
+    if (q->op == OP_END)
+      return save_prefix(p, len, next);
+    if (q->op == OP_OR && --*splits >= 0)
+      return spellings(g, p, q->a, len, next, splits) &&
+             spellings(g, p, q->b, len, next, splits);
+    if (q->op != OP_BYTE || !q->a)
+      break;
+    p->text[len++] = (char)q->a;
+    at = q->b;
+  }
+  return 0;
+}
+
+// A reference can be a chain of tail calls. Leave unresolved rules and
+// cycles to the ordinary builder and its checks.
+static uint32_t rule_start(const qg_grammar *g, uint32_t rule) {
+  uint32_t at = g->rules[rule];
+  for (int hops = 0; hops < 64 && at < g->place_count; ++hops) {
+    const place *q = g->places + at;
+    if (q->op != OP_CALL || q->b != QG_END)
+      break;
+    at = g->rules[q->a];
+  }
+  return at;
+}
+
+static int collect_prefix(const qg_grammar *g, prefixes *p, uint32_t at) {
+  size_t len = 0;
+  while (at < g->place_count && len < PREFIX) {
+    const place *q = g->places + at;
+    if (q->op == OP_BYTE && q->a) {
+      p->text[len++] = (char)q->a;
+    } else if (q->op == OP_CALL && q->a == p->space) {
+      p->text[len++] = 0; // a literal zero ends the scan instead
+    } else if (q->op == OP_CALL && len) {
+      uint32_t value = rule_start(g, q->a);
+      size_t end = len;
+      while (value < g->place_count && end < PREFIX &&
+             g->places[value].op == OP_BYTE && g->places[value].a) {
+        p->text[end++] = (char)g->places[value].a;
+        value = g->places[value].b;
+      }
+      if (value != QG_END) {
+        if (value < g->place_count && g->places[value].op == OP_OR) {
+          uint32_t before = p->count;
+          int splits = SPLITS;
+          if (spellings(g, p, value, end, q->b, &splits))
+            return 1;
+          discard_prefixes(p, before);
+        }
+        break;
+      }
+      len = end;
+    } else {
+      break;
+    }
+    at = q->b;
+  }
+  return len && save_prefix(p, len, at);
+}
+
+// Wait until the entire grammar fits. Sharing a prefix is optional and
+// must never consume a later rule's share of the place budget.
+void qg_share_prefixes(qg_grammar *g, uint32_t choice, uint32_t space) {
+  if (g->failed || choice >= g->place_count || g->places[choice].op != OP_OR ||
+      grow((void **)&g->choices, &g->choice_cap, g->choice_count, sizeof *g->choices))
+    return;
+  g->choices[g->choice_count++] = (choice_site){choice, space};
+}
+
+static void share_prefixes(qg_grammar *g, choice_site site) {
+  prefixes p = {.room = QG_MAX_PLACES - g->place_count, .space = site.space};
+  uint32_t at = site.at;
+  while (at < g->place_count) {
+    const place *q = g->places + at;
+    uint32_t part = q->op == OP_OR ? q->a : at;
+    if (part >= g->place_count)
+      break;
+    const place *call = g->places + part;
+    if (call->op != OP_CALL || call->b != QG_END || !collect_prefix(g, &p, rule_start(g, call->a)))
+      break;
+    if (q->op != OP_OR) {
+      qsort(p.words, p.count, sizeof *p.words, by_text);
+      uint32_t tree = word_tree(g, p.words, p.count, 0, site.space);
+      if (!g->failed && tree != QG_NONE)
+        g->places[site.at] = g->places[tree];
+      break;
+    }
+    at = q->b;
+  }
+  discard_prefixes(&p, 0);
+  free(p.words);
 }
 
 // ---- Checks ------------------------------------------------------------------
@@ -387,6 +536,9 @@ int qg_finish(qg_grammar *g, uint32_t root, char *error, size_t size) {
   visitor v = {.g = g};
   uint32_t *first = NULL, *path = NULL, *next = NULL;
   uint8_t *color = NULL, *ends = NULL, *empty = NULL;
+  for (uint32_t i = 0; !g->failed && i < g->choice_count; ++i)
+    share_prefixes(g, g->choices[i]);
+  g->choice_count = 0;
   if (g->failed) {
     why = g->too_large ? "it is too large" : "out of memory";
     goto done;

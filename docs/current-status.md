@@ -72,7 +72,6 @@ This is the only list of open work. When an item ships or is dropped, delete it 
 - **Gemma 4 tool schemas.** A tool with a property that has no string `type` gets a 400, which some clients' tools run into.
 - **Abandoned pictures and videos.** One that has started runs to the end after its client left. Stop it between steps, and clean up what `quench-media` and ffmpeg leave behind.
 - **Images in tool results.** `/v1/messages` refuses a `tool_result` that holds an image, which an agent sends after reading a picture.
-- **Large schemas.** [Indexing rules and enum values](experiments.md#compiling-large-json-schemas) fixed the two slow cases. Measure overlapping tags that need several properties to tell choices apart before changing the remaining pairwise checks.
 - **Server privacy.** Keep a video request's prompt out of the process list and its pictures out of `/tmp` ([what the server exposes](../SECURITY.md#what-the-server-exposes)).
 
 ### Speed
