@@ -322,6 +322,38 @@ setup time. Report `copy` separately. The CSV's `first_diff` and
 control. A blank means no difference or an inapplicable comparison.
 Hashes use SHA-256 of Python's default `json.dumps` of each ID list.
 
+## Checking field meanings
+
+Use `python3.15 tools/schema_prompt_cases.py` to write 80 JSON lines
+per checkpoint. Keep `expected` out of the request. In an
+[exclusive window](../AGENTS.md), run one local server at a time
+with `--no-autotune --no-reuse --capacity 4096 --chunk 512 --keep-warm 0
+--temperature 0 --record "$ABSOLUTE_PRIVATE_DIR"`. Use a fresh recording
+directory for each model. Send each `request` in order with the served
+model name added to `/v1/chat/completions`. The four modes rotate within
+each case. All use greedy decoding, seed 70, thinking off and an 80-token
+limit. Check for a normal stop and zero reuse. Parse the answer, check
+the exact two keys and membership in their enums, then compare each
+value to the answer key. Score both fields together as one correct case.
+
+The [December 27 run](experiments.md#showing-the-reply-schema-to-the-model)
+used BF16 KV on a 48 GiB M5 Max running macOS 27.3. Pin the weights by
+concatenating the lowercase SHA-256 hex digests of the safetensors files
+in filename order without separators and hashing that ASCII string with
+SHA-256. The tokenizer column gives the first 16 hex digits of its SHA-256.
+
+| Checkpoint | Weight fingerprint | Tokenizer |
+| --- | --- | --- |
+| `Qwen3-0.6B-4bit` | `94e2b4b5e11ca6a622562b421ef85d8fbcd496dab5c9fc71f8eb96390e43b14d` | `aeb13307a71acd8f` |
+| `Qwen4-35B-A3B-abliterated-oQ4-mtp` | `875a36d8a048d149db7dee9c2f62a18eb04660a9e5c34fccdbc8d6ed25b2f345` | `0962a705e31bbe4a` |
+
+In the CSV, `ms` measures from before opening the HTTP connection to the
+last byte of the response. The prompt hash is the recorder's first eight
+SHA-256 bytes over the prompt IDs. `output_sha256` hashes the compact JSON
+array of generated IDs, with no spaces or newline. Compare complete ID
+arrays and prompt hashes for default against off, and on against manual.
+Keep recordings private.
+
 ## Timing schema compilation
 
 Build `make build/json_grammar_test` at both revisions on the same Mac.

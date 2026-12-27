@@ -479,7 +479,7 @@ static int check_fields(const json_t *in, char *error, size_t size) {
       // Read below or in the chat path.
       "model", "input", "instructions", "tools", "tool_choice", "parallel_tool_calls", "reasoning",
       "text", "include", "stream", "store", "max_output_tokens", "temperature", "top_p",
-      "truncation",
+      "truncation", "quench_schema_prompt",
       // Labels and hints for a hosted service.
       "metadata", "client_metadata", "prompt_cache_key", "prompt_cache_options",
       "prompt_cache_retention", "safety_identifier", "service_tier", "stream_options", "user"};
@@ -531,6 +531,7 @@ int qr_to_chat_request(const json_t *in, json_t **chat, qr_request *request, cha
               {"temperature", "temperature"},
               {"top_p", "top_p"},
               {"parallel_tool_calls", "parallel_tool_calls"},
+              {"quench_schema_prompt", "quench_schema_prompt"},
               {"user", "user"}};
   *request = (qr_request){.echo = response_object(in), .names = json_object()};
   *chat = json_pack("{s:[]}", "messages");

@@ -171,6 +171,22 @@ def check_clients(binary, tmp):
             usage = [d for e, d in parse_sse(raw) if e == "message_delta"][0]["usage"]
             check("a stream ends with the same usage", usage == reply["usage"], usage)
 
+            schema = {"type": "string", "description": "Answer in one word."}
+            structured = {**ask, "output_config": {"format": {"type": "json_schema", "schema": schema}}}
+            st, original = post("/v1/messages/count_tokens", structured)
+            check("schema alone adds no prompt", st == 200 and original == count, original)
+            guided = {**structured, "quench_schema_prompt": True}
+            st, shown = post("/v1/messages/count_tokens", guided)
+            check("the schema adds prompt tokens when requested",
+                  st == 200 and shown["input_tokens"] > total, shown)
+            suffix = "\n\nUse this JSON Schema for the final answer.\n" + json.dumps(schema, separators=(",", ":"))
+            manual = {**structured, "messages": [{"role": "user", "content": "hello" + suffix}]}
+            st, direct = post("/v1/messages/count_tokens", manual)
+            check("counted once", st == 200 and shown == direct, (shown, direct))
+            st, bad = post("/v1/messages/count_tokens", {**guided, "quench_schema_prompt": "yes"})
+            check("count_tokens validates the option", st == 400 and "quench_schema_prompt" in
+                  bad["error"]["message"], bad)
+
             # Tools and instructions count, and no request has to finish first.
             st, more = post("/v1/messages/count_tokens", {**AGENT, "messages": [ASK]})
             check("count_tokens with tools", st == 200 and more["input_tokens"] > total + 100, f"{st} {more}")

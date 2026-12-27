@@ -2,6 +2,46 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Showing the reply schema to the model
+
+On December 27, 2026 we gave each model eight notes. In each note the
+two requested values came from the same four choices. Only the schema's
+descriptions said which value belonged in `p` and which in `q`. We then
+swapped the descriptions and kept the user message, key order, allowed
+values and grammar identical. That gives 16 cases, with two related
+cases per note. A control put the meanings in the message on four notes
+and omitted the descriptions. All 160 replies passed the grammar.
+
+| Model | Where the meanings were | Both fields right, default → shown | Individual fields right | Extra prompt IDs |
+| --- | --- | ---: | ---: | ---: |
+| Qwen4 35B oQ4 | Schema only | 1 → 16 of 16 | 6 → 32 of 32 | 78–90 |
+| Qwen3 0.6B 4-bit | Schema only | 0 → 9 of 16 | 7 → 23 of 32 | 76–88 |
+| Qwen4 35B oQ4 | Message | 3 → 4 of 4 | 7 → 8 of 8 | 64–68 |
+| Qwen3 0.6B 4-bit | Message | 2 → 0 of 4 | 5 → 3 of 8 | 62–66 |
+
+Keep [`quench_schema_prompt`](server-api.md#structured-replies) opt-in.
+It gives the model information the grammar alone cannot convey. It also
+costs context. On the train control Qwen3 gave the right two cities
+without the schema and repeated the departure city with it. These small
+synthetic tasks measure extraction under these prompts. They do not
+estimate accuracy on other tasks. Different answer lengths also rule out
+a throughput conclusion.
+
+All 40 pairs of omitted and explicit false matched in prompt hash, prompt
+length, full output IDs, reply text and finish reason. All 40 pairs of
+true and a hand-appended schema matched on the same checks. Streaming
+chat, Responses and Messages returned the correct train answer on each
+model. Messages predicted 144 input IDs for Qwen4 and 130 for Qwen3,
+matching generation. Thermal state was nominal, pressure normal and
+swap-outs zero. See the [trial data](../benchmarks/schema-prompt-2026-12-27.csv)
+and [procedure](benchmarks.md#checking-field-meanings).
+
+This test follows the [earlier German extraction test](#december-22-2026-replies-held-to-a-json-schema-or-a-tool-call).
+[JSONSchemaBench](https://arxiv.org/abs/2501.10868) separates the quality
+of generated answers from constraint coverage. A [study of conflicting
+schema descriptions](https://arxiv.org/abs/2608.08254) illustrates why
+applications should treat descriptions as instructions.
+
 ## Compiling large JSON Schemas
 
 The server checks schemas before queueing generation. On December 27, 2026
