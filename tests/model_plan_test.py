@@ -1224,19 +1224,20 @@ class Check(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             return plan["scratch"]
 
-        # With builder-reported scratch, the banded sparse score buffer reuses
-        # power-of-two pools already allocated by the chunk and tail graphs, so
-        # scratch stays flat across 16K..128K instead of double-counting tiers.
+        # With 1,024-row chunks the short experts no longer reserve two
+        # 32 MiB buffers for packed inputs and outputs. Scores grow from
+        # 16 to 32 MiB at 16K..32K positions, costing one more 32 MiB buffer.
+        # The 2,048-row graphs already have buffers of their largest score size.
         bf2048 = scratch(32768, 2048, "bf16")
         nv2048 = scratch(16384, 2048, "nvfp4")
         bf1024 = scratch(32768, 1024, "bf16")
         self.assertGreaterEqual(bf2048, nv2048)
         self.assertGreater(nv2048, bf1024)
-        for rows, fmt, end, expected in ((2048, "bf16", 32768, bf2048),
-                                         (2048, "nvfp4", 16384, nv2048),
-                                         (1024, "bf16", 32768, bf1024)):
+        for rows, fmt, end, expected, growth in ((2048, "bf16", 32768, bf2048, 0),
+                                                 (2048, "nvfp4", 16384, nv2048, 0),
+                                                 (1024, "bf16", 32768, bf1024, 32 << 20)):
             with self.subTest(rows=rows, fmt=fmt):
-                self.assertEqual(scratch(end // 2, rows, fmt), expected)
+                self.assertEqual(scratch(end // 2, rows, fmt), expected - growth)
                 self.assertEqual(scratch(65536, rows, fmt), expected)
                 self.assertEqual(scratch(131072, rows, fmt), expected)
         # Request-specific plans must cover decode transitions through prompt+tokens-1.
@@ -1254,14 +1255,14 @@ class Check(unittest.TestCase):
 
     def test_qwen4_unrestricted_covers_intermediate_tails(self):
         # An 8-layer affine LLLA model with no drafter must not allocate extra
-        # scratch for intermediate tail prefills (e.g. 33 rows crossing the
-        # 32 MiB moe_large packed bucket while tile is still 32).
+        # scratch for intermediate tails, including the switch to 16-row
+        # routed expert tiles after eight rows.
         for fmt in ("bf16", "nvfp4"):
             base, r0 = self.qwen4_check(
                 f"tail-base-{fmt}", qwen4_config(8, "LLLA"),
                 "--capacity", "65536", "--chunk", "2048", "--kv-cache", fmt)
             self.assertEqual(r0.returncode, 0, r0.stdout + r0.stderr)
-            for tail in (9, 31, 33, 49, 63, 65, 129, 255, 513, 545, 1025, 1569, 2047):
+            for tail in (8, 9, 16, 17, 31, 33, 49, 63, 64, 65, 129, 255, 513, 545, 1025, 1569, 2047):
                 prompt = 65536 - 2048 + tail
                 req, r1 = self.qwen4_check(
                     f"tail-{fmt}-{tail}", qwen4_config(8, "LLLA"),

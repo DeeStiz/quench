@@ -411,9 +411,8 @@ static int builder_scratch(const qd_plan_source *s, const qd_plan_settings *o,
       }
     }
     // Enumerate every reachable prefill tail width below min(eff_chunk, capacity)
-    // so intermediate kernel/padding transitions (such as moe_large switching
-    // from tile=32 to tile=16 at rows=64, which pushes rows=33..63 above the
-    // 32 MiB packed buffer bucket) cannot exceed the unrestricted plan.
+    // so intermediate changes of kernel or scratch size class cannot exceed
+    // the unrestricted plan. Packed experts still switch tiles at 64 rows.
     if (!rc) {
       uint32_t max_tail = eff_chunk < o->capacity ? eff_chunk : o->capacity;
       for (uint32_t tail = 1; tail < max_tail && !rc; ++tail) {

@@ -43,9 +43,28 @@ class StageLayoutTest(unittest.TestCase):
             self.assertEqual(stage.weight_tensor.call_count, len(tensors))
         stage.d.upload.assert_not_called()
 
+    def test_short_expert_tiles(self):
+        def tensor(name):
+            k, n = (512, 2048) if "down_proj" in name else (2048, 512)
+            if name.endswith(".weight"):
+                return SimpleNamespace(dtype=np.uint32, shape=(256, n, k // 8))
+            return SimpleNamespace(dtype=np.uint16, shape=(256, n, k // 64))
+
+        weights = Mock()
+        weights.tensor.side_effect = tensor
+        with patch("native_stages.validate_boundary"), patch.object(Stage, "moe"):
+            for rows in (9, 16, 32, 33, 63):
+                fields = {"input": SimpleNamespace(shape=(1, rows, 2048))}
+                stage = Stage(None, weights, 0, "mlp", fields, 0, input_handle=1)
+                self.assertTrue(stage.tune)
+                self.assertEqual(stage.expert_tile, 16)
+
     def test_expert_tile_selection_preserves_other_projection_paths(self):
         for rows, tune, dtype, packed_width, explicit, expected, inspections in (
-            (63, None, np.uint32, 64, None, 32, 0),
+            (8, None, np.uint32, 64, None, 32, 0),
+            (9, None, np.uint16, 512, None, 32, 1),
+            (63, None, np.uint32, 64, None, 32, 2),  # scales have the wrong shape
+            (63, False, np.uint32, 64, None, 32, 0),
             (64, None, np.uint32, 64, None, 16, 1),
             (65, None, np.uint32, 128, None, 16, 1),
             (513, None, np.uint32, 96, None, 32, 1),
