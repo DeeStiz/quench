@@ -68,6 +68,15 @@ portable-test: muse-glimmer-precision-test
 muse-glimmer-reference-test:
 	$(AFFINE_PYTHON) tests/muse_glimmer_reference_test.py
 
+.PHONY: muse-glimmer-choices-test
+muse-glimmer-choices-test:
+	$(PYTHON) tests/glimmer_choices_test.py
+portable-test: muse-glimmer-choices-test
+
+.PHONY: muse-glimmer-batch-test
+muse-glimmer-batch-test:
+	$(AFFINE_PYTHON) tests/glimmer_batch_test.py
+
 .PHONY: muse-glimmer-quantize-test
 muse-glimmer-quantize-test: build/affine_fit.dylib
 	$(AFFINE_PYTHON) tests/glimmer_quantize_test.py

@@ -41,6 +41,53 @@ matched prompts, report lengths and grade the completed tasks. A forced
 path can measure divergence, even when it cannot predict how much work
 a live answer will do.
 
+## Glimmer answer choices and tools
+
+The [choices](evaluation.md#glimmer-answer-choices) were scored with
+the same local [weight files](../benchmarks/glimmer-quench4-models-2026-12-27.csv)
+as the [Quench4 comparison](#glimmer-30b-quantization-check). The runtime on
+`6eb7f919103c` matches `f612bb74f3fe`. Both builds used the same
+Metal library. The Apple MLX CPU reference used FP32 with the BF16
+release. For the local run, keep batches in order as each layer
+runs, saving the FP32 hidden states after layers 2, 15, 28 and 40
+(counting from one) so that other work can run between passes.
+Compare questions 1 and 239 independently with the full vocabulary
+using the [single-sequence reference](../tools/muse_glimmer_reference.py).
+With Quench, run all 299 questions in a single fresh process per file.
+First use native INT4, then Qn4, oQ4e, the compact trial and IQ3_S.
+Use one GPU window. These are accuracy runs. The process timings
+include loading, reading and scoring the responses.
+
+For the [scores](../benchmarks/glimmer-choices-scores-2026-12-27.csv),
+count matches to BF16 (`same`) and questions newly right or newly
+wrong (`gained` and `lost`). The `paired_p` column is the exact
+two-sided binomial test of equal gains and losses, counting only
+changes in correctness. The `fractional` column replaces the tie
+rule with one point divided among the answers tied for first.
+The `clear` subset has a BF16 margin over the runner-up greater than
+0.5 logits. Count all changed choices there in `changed_clear`.
+For each question, normalize the scores over the available letters
+only. Average the negative log probability of the answer and the KL
+divergence from BF16 using natural logs (`label_nll` and `label_kl`).
+The [process times](../benchmarks/glimmer-choices-times-2026-12-27.csv)
+include startup, shutdown and host work. Use them only to estimate the cost of running the checks.
+
+For the tool checks, run the `eval-1` tasks in the `tool_calls` category
+through [the evaluator](../tools/reasoning_bench.py) in suite order.
+Use `--suite extended --strict-format --gen-seed 20261216 --seed 117
+--temperature 0 --limit 192 --effort low`. Use the names in the
+[tool results](../benchmarks/glimmer-choices-tools-2026-12-27.csv)
+in `--only`, separated by commas. The limit applies to each request.
+The evaluator compares the names and parsed arguments and sends
+back only predefined results. It checks the final answer and the
+finish reason as well. Run a fresh server with Meta's INT4 assistant
+at 16 rows, chunk 512, BF16 KV, capacity 8,192, `--strict-model
+--no-reuse --no-autotune --keep-warm 0`. Start with Qn4, then native
+INT4, oQ4e, the compact trial and IQ3_S. Check the output token
+counts against a local [recording](commands.md#replay-recorded-chats).
+The `output_sha256` column hashes the ordered list of output ID lists for
+that task with SHA-256 over the default Python JSON serialization.
+
 ## Glimmer 30B quantization check
 
 The [Quench4 experiment](experiments.md#glimmer-30b-quench4) used the

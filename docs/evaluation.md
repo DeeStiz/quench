@@ -2,7 +2,7 @@
 
 [reasoning_bench.py](../tools/reasoning_bench.py) scores complete, non-streamed chat replies from a running Quench server with deterministic graders. Precision, drafting and KV-format changes are accepted or rejected partly on these scores, so this page states what a score can and cannot show.
 
-The standard live entry point checks for an active Qwen4 model. The
+The live entry point supports Qwen4, Qwen3.5, Gemma 4 and Muse Glimmer. The
 [Glimmer precision experiment](muse-glimmer-engines.md#int8-prefill-quality)
 used a separate test harness for Glimmer's sampling settings and xhigh
 tasks. Both precision paths passed 24 of 24 selected tasks in one pass.
@@ -44,7 +44,7 @@ The tool never runs generated code or tools. Tool results are fixed fixtures.
 
 ## Running against the server
 
-Run against an isolated server or, for a baseline of the deployed build, the live service with its consumers paused. The tool refuses to run unless the active model matches the name given and is a Qwen4 checkpoint. Use a new output name each time, because existing files are never overwritten.
+Run against an isolated server or, for a baseline of the deployed build, the live service with its consumers paused. The tool checks the active model's name and architecture and sets the family's usual top-k. Use a new output name each time, because existing files are never overwritten.
 
 ```sh
 python3.15 tools/reasoning_bench.py Qwen4-35B-A3B-abliterated-oQ4-mtp build/eval-low.jsonl   --port 8090 --suite full --strict-format --effort low --temperature 0 --seed 117
@@ -91,4 +91,66 @@ How much a difference means:
 - The McNemar p-values match brute-force enumeration, and the compare report handles flips, changed replies, missing tasks, changed prompts and errors.
 - The full CLI runs against an in-process fake server on an ephemeral loopback port, with one all-correct server and one that answers seven tasks wrongly.
 
-To change a task, edit its builder and verifier, bump `SUITE_VERSION` and update the pinned digest in the test. Results from different suite versions do not pair: the compare tool excludes tasks whose fingerprint changed.
+To change a task, edit its builder and verifier, bump `SUITE_VERSION` and update the pinned digest in the test. The compare tool excludes tasks whose fingerprint changed.
+
+## Glimmer answer choices
+
+[glimmer_choices.py](../tools/glimmer_choices.py) scores the 299
+validation questions in the Challenge split of [AI2's ARC science
+dataset](https://huggingface.co/datasets/allenai/ai2_arc)
+([Clark et al.](https://arxiv.org/abs/1803.05457)). Use the local
+file `ARC-Challenge/validation-00000-of-00001.parquet` from revision
+`210d026faf9955653af8916fad021475a3f00453`. The tool checks the file,
+the order of the questions and every token ID. Keep the questions
+and any scores by item outside the repository.
+
+Each question uses the original choice order. Relabel the options A–E,
+including when the original labels are numbers. Join the question,
+one line per option in the form `A. choice` and the words
+`The correct answer is` with newlines. Start with BOS (200000).
+No examples or chat template. Read the logits of the single tokens
+` A`, ` B`, ` C`, ` D` and ` E`. Take the highest among the three to
+five available answers. When scores tie, take the earliest and count
+the tie. The hash covers all 299 zero-based choices in order, one
+byte per answer. A gain means the reference was wrong and the
+candidate was right. A loss means the reverse.
+
+This custom test measures the model's next-token preference. The chat
+[tool tasks](#suites) measure completed responses. Other ARC protocols
+can give different results, for example when scoring the full text of
+each option. A model can have seen a public question during training.
+
+### Running the comparison
+
+Build `all build/stages.metallib build/stream_cli build/tokenizer_cli`.
+Set `PY` to a Python environment with DuckDB (tested with 2.0.1).
+The CPU reference also uses MLX and NumPy as in the
+[conversion guide](quench4.md). Set `VALIDATION` to the parquet file,
+`BF16` to the original Glimmer release and `MODEL` to one compressed
+checkpoint. Use new output names and run `dry` on every model first.
+
+```sh
+make muse-glimmer-choices-test
+make muse-glimmer-reference-test muse-glimmer-batch-test AFFINE_PYTHON="$PY"
+"$PY" tools/glimmer_choices.py dry "$VALIDATION" "$MODEL"
+export VECLIB_MAXIMUM_THREADS=1
+"$PY" tools/glimmer_choices.py cpu "$VALIDATION" "$BF16" --save build/reference.json
+```
+
+Use `build-local` for Apple CPU commands on a routed Mac. The
+[CPU batcher](../tools/glimmer_batch.py) reads one layer at a time
+and applies it to groups of at most 576 tokens with FP32 math.
+Positions restart at zero and attention cannot cross questions.
+It reads only the five required rows of the output head.
+
+Follow the [GPU coordination instructions](../AGENTS.md#quench-working-guide)
+before running the next command inside an exclusive window. The Metal
+path uses a fresh process per model, capacity 8,192, chunk 512,
+BF16 prefill and KV, plain decoding and no reuse, copies or parking.
+For each question, save the complete BF16 logit row temporarily, read
+the five entries, then discard the row. Ignore the sampled token.
+
+```sh
+"$PY" tools/glimmer_choices.py metal "$VALIDATION" "$MODEL" \
+    --against build/reference.json --save build/candidate.json
+```

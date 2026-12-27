@@ -1,0 +1,11 @@
+order,model,mode,wall_s,cpu_s,thermal_in,thermal_out,pressure_in,pressure_out,swapouts
+1,native,questions,32.328187875,0.857624,0,0,1,1,0
+2,qn4,questions,38.169171375,1.029031,0,1,1,1,0
+3,oq,questions,42.529931875,1.075398,1,1,1,1,0
+4,compact,questions,43.817949375,1.039134,1,1,1,1,0
+5,iq,questions,44.744495167,4.292635,1,1,1,1,0
+6,qn4,tools,41.044911625,1.68171,1,1,1,1,0
+7,native,tools,36.582525125,1.56051,1,1,1,1,0
+8,oq,tools,39.726990708,1.762556,1,1,1,1,0
+9,compact,tools,39.797972333,1.692273,1,1,1,1,0
+10,iq,tools,43.898881042,5.140648,1,1,1,1,0
