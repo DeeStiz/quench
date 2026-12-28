@@ -958,7 +958,9 @@ static void exl3_graphs(void) {
   open_capacity(&s, CAPACITY, 1, 0);
   CHECK(prompt_ops(43, "exl3_ple") == 1 && prompt_ops(43, "exl3_embed_tokens") == 1,
         "expected packed EXL3 tables");
-  CHECK(prompt_ops(43, "exl3_expert_product") == 3 * s.layers &&
+  CHECK(prompt_ops(43, "exl3_expert_product_grouped") == 3 * s.layers &&
+            prompt_ops(43, "expert_plan") == s.layers &&
+            prompt_ops(43, "exl3_q4_combine_grouped") == s.layers &&
             matrix_ops(1, "exl3_expert_product") == 3 * s.layers,
         "each layer uses three routed EXL3 banks");
   uint32_t count;

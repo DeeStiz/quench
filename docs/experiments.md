@@ -2,6 +2,27 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## EXL3 coalesced/multi-row decode, 64×64 NAX prefill, grouped NAX MoE, and F16 NAX linear
+
+Rewrote EXL3 packed matrix and MoE projections (`src/exl3.metal`, `src/exl3_graph.c`, `src/expert_layer.c`, `src/decode_build_layers.c`, `mk/tiles.mk`) with:
+- Coalesced threadgroup tile staging for 1-row decode (`exl3_product`) and register multi-row reuse (`exl3_product_r2`..`r8`) for 2–8 row speculative verification (bit-exact with `exl3_product`).
+- Double-buffered 64×64 F16 NAX / portable / MMA tiled prefill (`exl3_product_nax`, using already-qualified `case 5` `<half, half, 16, true, true>` with an exact power-of-2 `rot * 0.0625f` / `acc * 16.0f` range shift keeping `|rot|` headroom up to `1,048,064`).
+- Expert-grouped 64×64 NAX MoE prefill (`exl3_expert_{input,product,output}_grouped`, `exl3_q4_combine_grouped`) for chunks (`rows >= 16`).
+- 64×64 NAX / portable / MMA linear (`decoder_f16_linear_nax`, `case 4` `<bfloat, half, 16, true, true>`) for plain FP16 EXL3 projections.
+
+Verified on the 48 GiB M5 Max (`tests/exl3_gpu_test.py`) across `stages.metallib` (NAX, `--bench`), `stages-portable.metallib`, and `stages-mma.metallib` — all 5 codebook/bitrate combinations (`book 0` 4/6 bpw, `book 1` 3 bpw, `book 2` 2.5/8 bpw across 1/3/9/16/65 rows), 1–8 bit PLE/embeddings, mixed experts, 18-row grouped MoE + bit-exact `expert_combine` / `exl3_q4_combine_grouped`, and `decoder_f16_linear_nax` passed on all three metallibs:
+
+| Synthetic EXL3 kernel (`tests/exl3_gpu_test.py --bench`, M5 Max) | Baseline (`exl3_product` / ungrouped) | New kernel | Speedup |
+| --- | ---: | ---: | ---: |
+| Dense `2048×2048` 4.0 bpw `mul1`, `r=8` verify (`exl3_product_r8`) | 0.425 ms | 0.258 ms | **1.65×** |
+| Dense `2048×2048` 4.0 bpw `mul1`, `r=512` prefill (`exl3_product_nax`) | 3.640 ms | 0.383 ms | **9.50×** |
+| Dense `2048×2048` 3.0 bpw `MCG`, `r=8` verify (`exl3_product_r8`) | 0.180 ms | 0.144 ms | **1.25×** |
+| Dense `2048×2048` 3.0 bpw `MCG`, `r=512` prefill (`exl3_product_nax`) | 3.496 ms | 0.398 ms | **8.79×** |
+| Dense `2048×2048` 2.5 bpw `mul1`, `r=8` verify (`exl3_product_r8`) | 0.248 ms | 0.156 ms | **1.59×** |
+| Dense `2048×2048` 2.5 bpw `mul1`, `r=512` prefill (`exl3_product_nax`) | 7.444 ms | 0.470 ms | **15.85×** |
+| MoE 256 rows (`2048` slots, 256E) `2048×512` 4.0 bpw (`exl3_expert_*_grouped`) | 3.728 ms | 2.126 ms | **1.75×** |
+| Plain F16 `2048×4096` `r=512` (`decoder_f16_linear_nax`) | 2.147 ms | 0.321 ms | **6.69×** |
+
 ## Quench4 v2 offline quantizer (ActOrder GPTQ, CDQuant, AWQ, g32/g128)
 
 Extended `tools/affine_fit.{c,py}` with group sizes `32`/`64`/`128`, non-uniform 4-bit LUT fitting, multithreaded `pthread` full-Hessian ActOrder GPTQ (`affine_gptq_rows`), multi-sweep coordinate-descent refinement (`affine_cd_rows`, CDQuant), and zero-overhead AWQ scale search/folding (`awq_search_scales`, `fold_norm_scales`, `fold_up_down_scales`), plus `tools/quench_quantize.py` for end-to-end LFM3-VL and standard GQA BF16 checkpoints.

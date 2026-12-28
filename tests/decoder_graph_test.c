@@ -619,38 +619,57 @@ static void check_exl3(bool moe) {
   for (size_t i = 0; i < sizeof sizes / sizeof *sizes; ++i) {
     uint32_t count, rows = sizes[i];
     bool verify = rows == VERIFY;
+    bool grouped = rows >= 16u;
+    const char *dense_k = rows == 1u ? "exl3_product"
+                          : rows <= 8u ? "exl3_product_r8"
+                                       : "exl3_product_nax";
+    const char *f16_k = rows >= 9u ? "decoder_f16_linear_nax" : "decoder_f16_linear";
+    const char *exp_k = grouped ? "exl3_expert_product_grouped" : "exl3_expert_product";
     assert(!qd_decoder_graph_build(f, 0, rows, verify ? QD_DECODER_VERIFY : QD_DECODER_LAST,
                                    ops, QD_DECODER_MAX_OPS, &count));
     assert(f->scratch.bytes == bytes && f->exl3_input != f->exl3_product);
     assert(count_ops(ops, count, "decoder_f16_embed") == 1);
     uint32_t routed = moe ? f->c.layers : 0;
-    assert(count_ops(ops, count, "decoder_f16_linear") == (moe ? routed : 1));
-    assert(count_ops(ops, count, "exl3_product") == (moe ? 4 * routed + 1 : 7 * f->c.layers));
+    assert(count_ops(ops, count, f16_k) == (moe ? routed : 1));
+    uint32_t total_dense = moe ? 4 * routed + 1 : 7 * f->c.layers;
+    if (rows == 1u || verify) {
+      assert(count_ops(ops, count, dense_k) == total_dense);
+    } else {
+      assert(count_ops(ops, count, dense_k) == total_dense - 1u);
+      assert(count_ops(ops, count, "exl3_product") == 1u);
+    }
     assert(count_ops(ops, count, "expert_route_softmax") == routed);
-    assert(count_ops(ops, count, "exl3_expert_product") == 3 * routed);
-    assert(count_ops(ops, count, "ink_moe_combine_slots") == routed);
-    assert(!count_ops(ops, count, "expert_plan"));
+    assert(count_ops(ops, count, exp_k) == 3 * routed);
+    assert(count_ops(ops, count, grouped ? "expert_combine" : "ink_moe_combine_slots") == routed);
+    assert(count_ops(ops, count, "expert_plan") == (grouped ? routed : 0));
     assert(!qd_plan_ops(ops, count, plan));
     for (uint32_t a = 0; a < count; ++a) {
       known(ops[a].kernel);
-      if (!strcmp(ops[a].kernel, "exl3_expert_product")) {
-        uint32_t bank = ops[a].buffers[3] - 18;
+      if (!strcmp(ops[a].kernel, exp_k)) {
+        uint32_t bank = ops[a].buffers[grouped ? 4 : 3] - 18;
         assert(bank < 3 && ops[a].buffers[1] == 9 + bank * 3);
-        assert(a && a + 1 < count && !strcmp(ops[a - 1].kernel, "exl3_expert_input") &&
-               !strcmp(ops[a + 1].kernel, "exl3_expert_output"));
+        assert(a && a + 1 < count &&
+               !strcmp(ops[a - 1].kernel,
+                       grouped ? "exl3_expert_input_grouped" : "exl3_expert_input") &&
+               !strcmp(ops[a + 1].kernel,
+                       grouped ? "exl3_expert_output_grouped" : "exl3_expert_output"));
         assert(ops[a].params[0] == (bank == 2 ? 768u : 2048u));
         assert(ops[a].params[1] == (bank == 2 ? 2048u : 768u));
         assert(ops[a - 1].params[1] == (bank != 2));
-        assert(ops[a].groups[1] == rows * 8 && plan[a] && plan[a + 1]);
+        if (!grouped)
+          assert(ops[a].groups[1] == rows * 8);
+        assert(plan[a] && plan[a + 1]);
       }
-      if (strcmp(ops[a].kernel, "exl3_product"))
+      if (strcmp(ops[a].kernel, "exl3_product") && strcmp(ops[a].kernel, dense_k))
         continue;
       bool head = ops[a].buffers[1] == f->head.weight;
       assert(a && a + 1 < count && !strcmp(ops[a - 1].kernel, "exl3_input") &&
              !strcmp(ops[a + 1].kernel, "exl3_output"));
       assert(plan[a] && plan[a + 1]);
       assert(ops[a].params[2] == (head ? 12u : 5u) && ops[a].params[3] == (head ? 0u : 2u));
-      assert(ops[a].groups[1] == (head && !verify ? 1u : rows));
+      uint32_t eff = head && !verify ? 1u : rows;
+      uint32_t expect_gy = eff <= 8u ? 1u : (eff + 63u) / 64u;
+      assert(ops[a].groups[1] == expect_gy);
     }
   }
   qd_scratch_free(&f->scratch);
