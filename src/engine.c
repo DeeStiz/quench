@@ -34,7 +34,7 @@ static uint32_t copy_limit(const qd_engine_options *o) {
 
 enum {
   VOCAB_IDS = Q4_VOCAB_IDS,
-  LIMIT = QD_POSITION_LIMIT,
+  LIMIT = QD_ENGINE_MAX_CAPACITY,
   MAX_CHUNKS = LIMIT + 1,
 };
 

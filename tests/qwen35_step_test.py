@@ -384,6 +384,23 @@ class Test:
         self.judge(f"recurrence {tag}", error(bf16_float(y), want), error(self.f(out, ROWS, Hv * D),
                                                                           want), 0.0025)
 
+    def prompt_positions(self, heads=4, D=256, theta=1e7):
+        """Prompt rows of an image rotate each axis as text at that position does."""
+        d = self.dev
+        x = bf16(self.rng, (ROWS, heads, D))
+        t = self.rng.integers(0, 2 ** 18, ROWS)
+        tall, small, large = np.arange(ROWS) % 2, self.rng.integers(0, 32, ROWS), self.rng.integers(32, 128, ROWS)
+
+        def rotated(positions):
+            out, at = d.buffer(x), d.buffer(positions.astype(np.uint32))
+            d.run(lambda g: self.lib.qd_op_mrope(g, out, heads, D, heads * D, at, theta, ROWS))
+            return d.read(out, np.uint16).reshape(x.shape)[..., :64]
+        got = rotated(t | tall << 19 | small << 20 | large << 25)
+        ats = t, t + np.where(tall, large, small), t + np.where(tall, small, large)
+        for axis, at in enumerate(ats):
+            i = np.arange(64) % 32 % 3 == axis
+            self.same(f"image positions, axis {axis}", got[..., i], rotated(at)[..., i])
+
     # ---- Attention ---------------------------------------------------------------------
     def attention(self, heads, kvh, offset, image, pos0, cap=1100, theta=1e7):
         d, L, D = self.dev, self.lib, 256
@@ -394,9 +411,10 @@ class Test:
                                    offset)) for _ in range(2))
         packed = None
         if image:
-            t = self.rng.integers(0, 2 ** 15, ROWS)
-            packed = (t | self.rng.integers(0, 128, ROWS) << 18 |
-                      self.rng.integers(0, 128, ROWS) << 25).astype(np.uint32)
+            # Half the rows are taller than wide (src/image_positions.h).
+            t, tall = self.rng.integers(0, 2 ** 15, ROWS), np.arange(ROWS) % 2
+            small, large = self.rng.integers(0, 32, ROWS), self.rng.integers(32, 128, ROWS)
+            packed = (t | tall << 19 | small << 20 | large << 25).astype(np.uint32)
         positions = d.buffer(packed) if image else 0
         # Earlier keys and values, random.
         fill = [bf16(self.rng, (kvh, cap, D)) for _ in range(2)]
@@ -435,8 +453,9 @@ class Test:
             t = (pos0 + np.arange(ROWS))[:, None] * np.ones(32)
             if image:
                 p = packed.astype(np.int64)[:, None]
-                t = (p & 0x3ffff) + np.where(i % 3 == 1, p >> 18 & 127,
-                                             np.where(i % 3 == 2, p >> 25, 0))
+                tall, small, large = p >> 19 & 1, p >> 20 & 31, p >> 25
+                t = (p & 0x7ffff) + np.where(i % 3 == 1, np.where(tall, large, small),
+                                             np.where(i % 3 == 2, np.where(tall, small, large), 0))
             angle = (t * theta ** (-i / 32.0))[:, None, :]
             a, b = x[..., :32].copy(), x[..., 32:64].copy()
             x[..., :32] = a * np.cos(angle) - b * np.sin(angle)
@@ -482,6 +501,7 @@ def main():
     dev = Device(sys.argv[1], sys.argv[2])
     declare(dev.lib)
     t = Test(dev)
+    t.prompt_positions()
     # Whole models' shapes, then widths that are no multiple of a SIMD group's
     # 512 channels.
     for H, I, bits, group, offset in ((1024, 3584, 4, 64, 0), (2560, 9216, 4, 64, 0),

@@ -878,10 +878,10 @@ static uint32_t masked_partitions(const qd_model *m, uint32_t rows,
   return total <= 8192 ? 128 : total <= 32768 ? 256 : total <= 65536 ? 512 : 1024;
 }
 
-// The selector scans packed pairs of 16-bit counts, one per complete block.
-_Static_assert(QD_POSITION_LIMIT / 4 <= UINT16_MAX, "selector count overflow");
+// The selector counts the blocks that tie in 20 bits (select_row in sparse.metal).
+_Static_assert(QD_ENGINE_MAX_CAPACITY / 4 < 1u << 20, "selector count overflow");
 
-_Static_assert(QD_INDEX_MIN_BAND_BYTES >= ((QD_POSITION_LIMIT / 4 + 31) / 32 * 32) * 8 * 4,
+_Static_assert(QD_INDEX_MIN_BAND_BYTES >= ((QD_ENGINE_MAX_CAPACITY / 4 + 31) / 32 * 32) * 8 * 4,
                "an index band must hold one full scoring tile");
 
 // The four head scores are reduced into one FP32 score per row and

@@ -48,6 +48,7 @@ int qd_is_dust(const json_t *config, const char *directory) {
 static const qd_model_family k_families[] = {
     {
         .arch = QD_ARCH_QWEN4,
+        .max_positions = QD_ENGINE_MAX_CAPACITY,
         .name = "qwen4",
         .display_name = "Qwen4",
         MATCHES({"qwen4_moe", NULL, NULL}, {NULL, "qwen4_moe_text", NULL},

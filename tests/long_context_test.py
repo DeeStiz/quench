@@ -140,7 +140,7 @@ def check(model, a, text, work, until, mlx_until, use_mlx):
     middle, middle_at = prompt(model, chat, text, a.middle, [*early, (second, 0.95)],
                                (first, second))
     size = a.capacity - 2 * a.tokens + 1 - len(middle)
-    tail, tail_at = prompt(model, chat, text[half:] + text[:half], size, [(last, 0.5)],
+    tail, tail_at = prompt(model, chat, text[half:] + text[:half], size, [(last, 0.95)],
                            (third, last))
     assert middle_at[second] > OLD_LIMIT, middle_at
     tail = tail[1:] if tail[0] == 2 else tail  # Gemma's start of text belongs only at the start
@@ -243,7 +243,7 @@ def main():
     p.add_argument("out", type=Path)
     p.add_argument("models", type=Path, nargs="+")
     p.add_argument("--capacity", type=int, default=262144)
-    p.add_argument("--tokens", type=int, default=24)
+    p.add_argument("--tokens", type=int, default=64)
     p.add_argument("--short", type=int, default=8192)
     p.add_argument("--kv", choices=("bf16", "nvfp4"), default="bf16")
     p.add_argument("--build", type=Path, default=ROOT / "build")

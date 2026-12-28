@@ -591,7 +591,7 @@ static totals run(const spec *s, const char *prefix) {
 static void score_bands(int fast, int quant) {
   // Exercise the largest op count and the four query heads on padded tails.
   spec s = make(TEST_MAX_LAYERS, "A", 0, !quant, quant);
-  open_capacity(&s, QD_POSITION_LIMIT, fast, quant);
+  open_capacity(&s, QD_ENGINE_MAX_CAPACITY, fast, quant);
   qd_kv_split cuts[TEST_MAX_LAYERS];
   qd_kv_schedule schedule = {.capacity = TEST_MAX_LAYERS, .splits = cuts};
   qd_model_kv_schedule(model, &schedule);
@@ -599,7 +599,8 @@ static void score_bands(int fast, int quant) {
       {16384, 1024}, {16388, 1024}, {32768, 1024}, {32772, 1024},
       {16384, 2048}, {16388, 2048}, {32768, 2048}, {32772, 2048},
       {32769, 2047}, {65536, 2043},
-      {65536, 512},  {65536, 513},  {131072, 2048}, {QD_POSITION_LIMIT, 2048}};
+      {65536, 512},  {65536, 513},  {131072, 2048}, {QD_BASE_POSITIONS, 2048},
+      {QD_ENGINE_MAX_CAPACITY, 2048}};
   for (size_t c = 0; c < sizeof lengths / sizeof *lengths; ++c) {
     uint32_t end = lengths[c][0], rows = lengths[c][1], count;
     uint32_t width = (end / 4 + 31) / 32 * 32;

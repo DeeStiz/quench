@@ -4,6 +4,8 @@ Changes in each release, newest first. The archives and their checksums are on t
 
 ## Unreleased
 
+- **Longer conversations on Qwen4.** It runs up to 278,528 tokens with `--capacity 272000` or `--capacity max`, where the limit was 131,200. The default stays as it was. See [longest context](docs/memory-planning.md#longest-context).
+
 ## 0.4.0
 
 - **Glimmer 30B · Quench4.** [Build a local mixed-precision model](docs/quench4.md) from Meta's BF16 files. The weights take 18.95 GiB including vision. With a DFlash2 assistant on a 48 GiB M5 Max, it wrote 128 tokens/s across [five short prompts](docs/experiments.md#glimmer-30b-quench4). Meta INT4 wrote 116 and returned the first token 15 ms sooner. Quench4 answered 286 of 299 [science questions](docs/experiments.md#glimmer-answer-choices-and-tools) correctly, against 289 for the original BF16 model. No weights ship with Quench.

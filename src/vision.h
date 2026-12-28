@@ -1,10 +1,14 @@
 // One still image occupies height * width merged patches in prompt order.
 #ifndef QUENCH_VISION_H
 #define QUENCH_VISION_H
+#include "engine.h"
+#include "image_positions.h"
 #include <stdint.h>
 #include <string.h>
 
 enum { QV_IMAGES = 4, QV_GROUPS = 512, QV_DIM = 2048, QV_PAD = 248056 };
+_Static_assert(QD_ENGINE_MAX_CAPACITY <= QV_POSITIONS && QV_GROUPS <= 32 * 32,
+               "image positions do not fit their word");
 typedef struct {
   uint32_t start, height, width;
   uint16_t *features; // BF16 rows, valid until stream completion
@@ -18,8 +22,8 @@ typedef struct qv_prompt {
 } qv_prompt;
 
 // In the trunk, text after an image advances by the longer side of
-// the merged grid. Pack t,h-t,w-t into the existing 32-bit position
-// cache, including the sparse indexer's pooled positions.
+// the merged grid. Pack t,h-t,w-t (image_positions.h) into the existing
+// 32-bit position cache, including the sparse indexer's pooled positions.
 static inline uint32_t qv_position(const qv_prompt *v, uint32_t pos) {
   if (!v)
     return pos;
@@ -30,8 +34,7 @@ static inline uint32_t qv_position(const qv_prompt *v, uint32_t pos) {
       break;
     uint32_t j = pos - im->start, area = im->height * im->width;
     if (j < area)
-      return (im->start - shift) | ((j / im->width) << 18) |
-             ((j % im->width) << 25);
+      return qv_pack(im->start - shift, j / im->width, j % im->width);
     shift += area - (im->width > im->height ? im->width : im->height);
   }
   return pos - shift;

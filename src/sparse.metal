@@ -8,6 +8,7 @@ typedef bfloat B;
 #include "bf16_gate.h"
 #include "nvfp4.h"
 #include "kv_q8.h"
+#include "image_positions.h"
 #define PARAM constant uint *p [[buffer(15)]]
 #define GLOBAL uint i [[thread_position_in_grid]]
 #define GROUP uint3 g [[threadgroup_position_in_grid]]
@@ -39,12 +40,8 @@ kernel void normalize_rope(device const B *x, device const B *weight,
     if (j < 64) {
       uint peer = j ^ 32u, frequency = j % 32;
       float u = B(float(x[base + peer]) * inv * (1.f + float(weight[peer])));
-      // Qwen4 interleaved M-RoPE sections [11,11,10]. For text
-      // both offsets are zero and the low 18 bits hold the position.
-      uint packed = uint(positions[row]);
-      uint offset = frequency % 3 == 1 ? ((packed >> 18) & 127u)
-                    : frequency % 3 == 2 ? (packed >> 25) : 0u;
-      float angle = float((packed & 0x3ffffu) + offset) *
+      // Qwen4 interleaved M-RoPE sections [11,11,10].
+      float angle = float(qv_axis(uint(positions[row]), frequency % 3)) *
                     (1.f / precise::pow(10000000.f, float(frequency) / 32.f));
       v = fma(v, fast::cos(angle), (j < 32 ? -u : u) * fast::sin(angle));
     }
@@ -115,9 +112,7 @@ kernel void pool_normalize_bank(device const B *keys,
     uint j = 4u * lane + k;
     if (j < 64u) {
       uint frequency = j % 32u;
-      uint offset = frequency % 3u == 1u ? ((packed >> 18) & 127u)
-                  : frequency % 3u == 2u ? (packed >> 25) : 0u;
-      float angle = float((packed & 0x3ffffu) + offset) *
+      float angle = float(qv_axis(packed, frequency % 3u)) *
                     (1.f / precise::pow(10000000.f, float(frequency) / 32.f));
       v[k] = fma(v[k], fast::cos(angle), (j < 32u ? -u : u) * fast::sin(angle));
     }
@@ -271,17 +266,17 @@ inline void select_row(device const float *scores, device uint *selected,
     equal = popcount(eq);
   }
 
-  // There are at most 32,800 blocks. The tie count cannot carry into the
-  // high half, so a single scan counts both categories before each slice.
-  uint counts = (greater << 16) + equal;
+  // At most 512 blocks score higher and fewer than 2^20 tie, so the tie count
+  // cannot carry and a single scan counts both categories before each slice.
+  uint counts = (greater << 20) + equal;
   uint local = simd_prefix_exclusive_sum(counts), total = simd_sum(counts);
   if (!lane)
     s.sums[simd] = total;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   uint groups = simd_prefix_exclusive_sum(lane < WIDTH / 32 ? s.sums[lane] : 0u);
   uint before = local + simd_shuffle(groups, simd);
-  uint used = min(before & 65535u, s.rank);
-  uint at = (before >> 16) + used, ties = min(equal, s.rank - used);
+  uint used = min(before & 0xfffffu, s.rank);
+  uint at = (before >> 20) + used, ties = min(equal, s.rank - used);
   if (cache) {
     // Reserve the earliest remaining ties, then emit set bits from low to high.
     for (uint j = 0; j < ties; ++j) {

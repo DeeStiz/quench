@@ -6015,6 +6015,35 @@ Where the second code should start, Quench gave the wrong word 66% and mlx-lm 94
 
 Gemma 4 stays at 131,200, because nothing past 140,000 IDs has been checked. Quench read both prompts more slowly than mlx-lm. That is one run each with the Mac already warm for Quench, so it is a lead and not a measurement.
 
+## December 28, 2026: contexts of 278,528 positions
+
+The engine's limit went from 262,144 to 278,528 positions (272 × 1,024), for models that allow more than 262,144. Only Qwen4 uses it so far. It stopped at 131,200 before and needed three changes:
+
+- **Positions.** Text and image positions share a 32-bit word, which had 18 bits for the position. It has [19 now](../src/image_positions.h). An image has at most 512 patches, so the smaller of its row and column offsets fits in 5 bits instead of 7. The Qwen3.5 kernels read the same word.
+- **Block selector.** It counted equal scores in 16 bits, and 278,528 positions are 69,632 blocks. It uses 20.
+- **Parked conversations.** Their page table ended at 131,072. The number of save points stays at 20, because each one is a copy of the whole rolling state in host memory. Past 163,840 IDs the oldest make room.
+
+[`tests/long_context_test.py`](../tests/long_context_test.py) at a capacity of 278,528, greedy, no drafts, BF16 KV, 2,048-row chunks, 48 GiB M5 Max at thermal level 1, one run each. The prompts past 140,000 IDs continue the conversation before them, so their time adds both parts.
+
+| Model | Prompt IDs | Codes found | Whole prompt | Decode (IDs/s) |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen4 oQ4 | 8,155 | 2 of 2 | 1.8 s | 108 |
+| | 139,948 | 1, then cut short | 48.0 s | 83 |
+| | 278,498 | 1, then cut short | 97.7 s | 73 |
+| Cascade 3 | 8,156 | 2 of 2 | 2.4 s | 113 |
+| | 139,943 | 2 of 2 | 65.2 s | 68 |
+| | 278,457 | 1 of 2 | 228.2 s | 42 |
+
+Metal held 27.01 GiB for Qwen4 (26.85 planned) and 18.66 for Cascade 3 (18.66).
+
+- **Qwen4 as the server runs it.** With the r12 DFlash2 draft and NVFP4 KV, a prompt of 271,923 IDs returned its first token after 74.8 s. The conversation was parked for another one and then continued at 274,918 IDs: 271,946 were reused, the first token came after 1.1 s and the reply had the code at position 267,335.
+- **Replies were cut short at first.** Both models wrote a sentence instead of two codes, and the test stopped them at 24 IDs. It allows 64 now. Qwen4 was not run again, so its rows show only the first code. The conversation above covers the far one, with a draft and NVFP4 KV.
+- **Not covered:** scores against another engine at these lengths, `q8` and `k8v4` KV, MTP and images past 131,200 positions, and prefixes on disk.
+
+### Cascade 3's missed code
+
+At 278,457 IDs `Nemotron-Labs-Cascade-3-30B-A3B-MLX-4bit` gave the right code for position 4,385 and the wrong one for 271,994: it repeated a code from the start of the prompt. No other engine has read this prompt, so it is open whether the model or Quench is wrong. Nemotron-H stays at 262,144. The farthest code that Lightning found in the [earlier check](#december-23-2026-contexts-past-131200-positions) was halfway through the added text, near 200,000. The test now puts it near the end.
+
 ## December 23, 2026: GLM-4.7-Flash on the shared decoder
 
 The third family on the [shared decoder](runtime.md#shared-decoder), and the first there with latent attention and expert layers: `mlx-community/GLM-4.7-Flash-4bit` at `1454cff` on the 48 GiB M5 Max.

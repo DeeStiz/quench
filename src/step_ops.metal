@@ -17,6 +17,7 @@
 // perform the one-row kernels' operations in the same order, so a verified row
 // has the bits of the one-row step it stands for.
 #include "step_products.h"
+#include "image_positions.h"
 
 static inline float step_sigmoid(float x) { return 1.0f / (1.0f + exp(-x)); }
 
@@ -378,12 +379,8 @@ kernel void q35_step_heads(device const B *qp, device const B *k,
   if (tid < 64u) {
     uint i = tid & 31u;
     float at = float(pos);
-    if (p[6] & 2u) {
-      uint packed = positions[row];
-      at = float((packed & 0x3ffffu) + (i % 3u == 1u   ? (packed >> 18) & 127u
-                                        : i % 3u == 2u ? packed >> 25
-                                                       : 0u));
-    }
+    if (p[6] & 2u)
+      at = float(qv_axis(positions[row], i % 3u));
     float angle = at * exp2(-(float(i) / 32.0f) * as_type<float>(p[4]));
     float c = cos(angle), n = sin(angle);
     x = tid < 32u ? turn[i] * c - turn[i + 32u] * n
