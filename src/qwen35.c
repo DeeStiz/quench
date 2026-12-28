@@ -299,7 +299,8 @@ static int bind_tensor(q35_engine *e, uint32_t *out, qd_matrix *matrix,
     return fail(e->f.error, sizeof e->f.error, "missing Qwen3.5 tensor %s", name);
   uint32_t h = e->handles[t - e->m.tensors];
   if (matrix) {
-    *matrix = (qd_matrix){.weight = h, .bits = t->bits, .group = e->f.c.quant_group};
+    *matrix = (qd_matrix){.weight = h, .bits = t->bits,
+                          .group = t->bits ? (t->group ? t->group : e->f.c.quant_group) : 0};
     if (t->bits) {
       matrix->scales = e->handles[t->scale_index];
       matrix->biases = e->handles[t->bias_index];
@@ -372,7 +373,8 @@ static int bind_roles(q35_engine *e) {
             if (!t || !t->role)
               err = fail(e->f.error, sizeof e->f.error, "missing Qwen3.5 tensor %s", name);
             else
-              *banks[p] = (qd_matrix){.bits = t->bits, .group = c->quant_group};
+              *banks[p] = (qd_matrix){.bits = t->bits,
+                                      .group = t->bits ? (t->group ? t->group : c->quant_group) : 0};
           }
           if (!err)
             qd_moe_bind_layer(e->store, &e->experts, l, &L->experts);

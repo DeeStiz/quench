@@ -227,6 +227,7 @@ static const qd_signature k_q4x_sigs[] = {
     {"q4x_ple_save_conv", 2, BIT(1), 0},
     {"q4x_index_append", 3, BIT(1) | BIT(2), 0},
     {"q4x_index_q_rope", 3, BIT(2), 0},
+    {"q4x_pool_normalize_bank", 4, BIT(3), 0},
     {"q4x_attn_selected_bf16", 5, BIT(4), 0},
     {"q4x_attn_selected_q4", 5, BIT(4), 0},
 };
@@ -237,8 +238,8 @@ static const char *const k_q4x_kernels[] = {
     "q4x_hc_mix",              "q4x_hc_inject",          "q4x_residual_write",
     "q4x_ple_dequant",         "q4x_ple_rows_bf16",      "q4x_ple_rows_q8_0",
     "q4x_ple_gate",            "q4x_ple_conv",           "q4x_ple_save_conv",
-    "q4x_index_append",        "q4x_index_q_rope",       "q4x_attn_selected_bf16",
-    "q4x_attn_selected_q4",    "pool_normalize_bank",    "index_scores_reduced_32x128",
+    "q4x_index_append",        "q4x_index_q_rope",       "q4x_pool_normalize_bank",
+    "q4x_attn_selected_bf16",  "q4x_attn_selected_q4",   "index_scores_reduced_32x128",
     "select_blocks_512",
 };
 
@@ -393,8 +394,11 @@ static uint32_t emit_attention_layer(q4x_graph *g, qd_graph *lg, const q4x_layer
          PARAMS(start, rows, 640u, 512u), up(rows * 128u, 256), 1, 1, 256);
     uint32_t first_blk = start / 4u, end_blk = total / 4u;
     if (end_blk > first_blk && L->bank) {
-      EMIT(lg, "pool_normalize_bank", BUFS(L->index_cache, L->positions, L->idx_k_norm, L->bank),
-           PARAMS(end_blk, first_blk), end_blk - first_blk, 1, 1, 32);
+      EMIT(lg, "q4x_pool_normalize_bank",
+           BUFS(L->index_cache, L->positions, L->idx_k_norm, L->bank),
+           PARAMS(end_blk, first_blk, (uint32_t)g->norm_offset, qd_f32_bits(c->eps),
+                  qd_f32_bits(c->rope_theta)),
+           end_blk - first_blk, 1, 1, 32);
     }
     if (sparse && L->bank) {
       uint32_t width = up(end_blk, 32u) * 32u;

@@ -255,7 +255,7 @@ static void loads(const file *f, const char *quantization, uint32_t group) {
     char name[160];
     snprintf(name, sizeof name, "%s.weight", f->m[i].module);
     const q35_tensor *t = q35_manifest_find(&m, name);
-    assert(t && t->role && t->bits == f->m[i].bits);
+    assert(t && t->role && t->bits == f->m[i].bits && (!t->bits || t->group == f->m[i].group));
     if (t->bits) {
       snprintf(name, sizeof name, "%s.scales", f->m[i].module);
       assert(!strcmp(m.tensors[t->scale_index].name, name));
@@ -461,6 +461,32 @@ static void test_experts(void) {
   f = matrices(4, 64, 8);
   find(&f, L0 "mlp.shared_expert_gate")->n = 2;
   refuses(&f, SETTING(4, 64), "mlp.shared_expert_gate.weight", "for [1, 128] weights");
+  // Mixed MoE checkpoints with per-module group_size overrides preserve each matrix's group.
+  f = matrices(4, 64, 8);
+  find(&f, L0 "mlp.gate")->bits = 8;
+  find(&f, L0 "mlp.gate")->group = 32;
+  find(&f, L0 "mlp.shared_expert.gate_proj")->group = 128;
+  find(&f, L0 "mlp.switch_mlp.gate_proj")->group = 128;
+  find(&f, L0 "mlp.switch_mlp.up_proj")->group = 128;
+  find(&f, L0 "mlp.switch_mlp.down_proj")->bits = 8;
+  find(&f, L0 "mlp.switch_mlp.down_proj")->group = 32;
+  loads(&f,
+        "{\"group_size\":64,\"bits\":4,\"mode\":\"affine\","
+        "\"" L0 "mlp.gate\":{\"bits\":8,\"group_size\":32},"
+        "\"" L0 "mlp.shared_expert.gate_proj\":{\"bits\":4,\"group_size\":128},"
+        "\"" L0 "mlp.switch_mlp.gate_proj\":{\"bits\":4,\"group_size\":128},"
+        "\"" L0 "mlp.switch_mlp.up_proj\":{\"bits\":4,\"group_size\":128},"
+        "\"" L0 "mlp.switch_mlp.down_proj\":{\"bits\":8,\"group_size\":32}}",
+        64);
+  // Expert gate and up banks share a single group parameter in the fused GLU kernel.
+  find(&f, L0 "mlp.switch_mlp.up_proj")->group = 64;
+  refuses(&f,
+          "{\"group_size\":64,\"bits\":4,\"mode\":\"affine\","
+          "\"" L0 "mlp.gate\":{\"bits\":8,\"group_size\":32},"
+          "\"" L0 "mlp.shared_expert.gate_proj\":{\"bits\":4,\"group_size\":128},"
+          "\"" L0 "mlp.switch_mlp.gate_proj\":{\"bits\":4,\"group_size\":128},"
+          "\"" L0 "mlp.switch_mlp.down_proj\":{\"bits\":8,\"group_size\":32}}",
+          L0 "mlp.switch_mlp.up_proj.weight", "gate and up formats must match");
 }
 
 static void test_refusals(void) {

@@ -414,9 +414,9 @@ static int step_build(q35_forward *f, qd_graph *g, uint32_t start,
     else
       step_attention(f, g, &s, L, S, start);
     uint32_t act = scratch_alloc(f, (uint64_t)rows * I * 2);
-    if (L->gate.bits == L->up.bits) {
+    if (L->gate.bits == L->up.bits && L->gate.group == L->up.group) {
       qd_step_glu(g, &s, L->gate, L->up, act, I);
-    } else { // different widths, or one of them stored in BF16
+    } else { // different widths, group sizes, or one of them stored in BF16
       uint32_t gate = scratch_alloc(f, (uint64_t)rows * I * 2);
       uint32_t up = scratch_alloc(f, (uint64_t)rows * I * 2);
       qd_step_project(g, &s, L->gate, gate, I);

@@ -131,7 +131,8 @@ static expert_products products(qd_graph *g, const qd_expert_shape *e,
 #undef PAIR
   uint32_t gate = l->gate.bits, down = l->down.bits;
   size_t count = sizeof kernels / sizeof *kernels;
-  if (gate != l->up.bits || gate >= count || down >= count ||
+  if (gate != l->up.bits || (gate < QD_TYPE_GGML && l->gate.group != l->up.group) ||
+      gate >= count || down >= count ||
       !kernels[gate][chunk].glu || !kernels[down][chunk].down) {
     g->failed = 1;
     return (expert_products){0};

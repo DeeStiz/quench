@@ -713,7 +713,7 @@ typedef struct {
   size_t size;
   int moe, qwen3_next;
   int exl3, trellis;
-  uint32_t gate_type;
+  uint32_t gate_type, gate_group;
 } checker;
 
 // EXL3 replaces a logical .weight with several tensors. Claim exactly
@@ -810,9 +810,13 @@ static int expect(checker *k, uint32_t dims, uint32_t d0, uint32_t d1,
         t->scale_index = index;
     }
     t->bits = f.bits;
-    if (bank && strstr(name, ".gate_proj."))
+    t->group = f.group;
+    if (bank && strstr(name, ".gate_proj.")) {
       k->gate_type = t->bits;
-    if (bank && strstr(name, ".up_proj.") && t->bits != k->gate_type)
+      k->gate_group = t->group;
+    }
+    if (bank && strstr(name, ".up_proj.") &&
+        (t->bits != k->gate_type || t->group != k->gate_group))
       return fail(k->error, k->size, "%s: expert gate and up formats must match", name);
     want[dims - 1] = t->shape[dims - 1];
     ok = 1;

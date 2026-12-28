@@ -138,16 +138,26 @@ static void test_config_and_graph(const char *root) {
   assert(saw_spans12 && saw_ple && saw_hc && saw_res);
 
   // 2. Sparse 1-row step at pos 4099 (completes block 1024, BF16 KV): QSA indexer + selected attention.
-  assert(!q4x_graph_build(g, 4099, 1, 1, ops, Q4X_MAX_OPS, &count));
-  assert(g->cut_count == 48);
-  int saw_bank = 0, saw_qrope = 0, saw_sel = 0, saw_attn_bf16 = 0;
-  for (uint32_t i = 0; i < count; ++i) {
-    saw_bank |= !strcmp(ops[i].kernel, "pool_normalize_bank");
-    saw_qrope |= !strcmp(ops[i].kernel, "q4x_index_q_rope");
-    saw_sel |= !strcmp(ops[i].kernel, "select_blocks_512");
-    saw_attn_bf16 |= !strcmp(ops[i].kernel, "q4x_attn_selected_bf16");
+  for (int norm_off = 1; norm_off >= 0; --norm_off) {
+    g->norm_offset = norm_off;
+    assert(!q4x_graph_build(g, 4099, 1, 1, ops, Q4X_MAX_OPS, &count));
+    assert(g->cut_count == 48);
+    int saw_bank = 0, saw_qrope = 0, saw_sel = 0, saw_attn_bf16 = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+      if (!strcmp(ops[i].kernel, "q4x_pool_normalize_bank")) {
+        assert(ops[i].params[2] == (uint32_t)norm_off);
+        saw_bank = 1;
+      }
+      if (!strcmp(ops[i].kernel, "q4x_index_q_rope")) {
+        assert(ops[i].params[1] == (uint32_t)norm_off);
+        saw_qrope = 1;
+      }
+      saw_sel |= !strcmp(ops[i].kernel, "select_blocks_512");
+      saw_attn_bf16 |= !strcmp(ops[i].kernel, "q4x_attn_selected_bf16");
+    }
+    assert(saw_bank && saw_qrope && saw_sel && saw_attn_bf16);
   }
-  assert(saw_bank && saw_qrope && saw_sel && saw_attn_bf16);
+  g->norm_offset = 1;
 
   // 3. Sparse 1-row step with NVFP4 KV cache.
   g->kv_cache_q4 = 1;

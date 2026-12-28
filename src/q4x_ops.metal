@@ -272,6 +272,49 @@ kernel void q4x_index_q_rope(device const B *raw, device const FileBF16 *weight,
   }
 }
 
+// Pool 4 adjacent 128-wide index keys into 1 block key, RMSNorm (honoring
+// offset_norm), and partial-RoPE at positions[4 * block], writing BF16 to bank.
+// p: end_blk, first_blk, offset_norm, eps_bits, theta_bits.
+// Grid (end_blk - first_blk, 1, 1), width 32.
+kernel void q4x_pool_normalize_bank(device const B *keys, device const int *positions,
+                                    device const FileBF16 *weight, device B *bank,
+                                    Q4X_P, Q4X_GROUP, Q4X_LANE) {
+  uint block = p[1] + g.x;
+  if (block >= p[0])
+    return;
+  uint offset = p[2];
+  float eps = as_type<float>(p[3]), theta = as_type<float>(p[4]);
+  float x[4], sq = 0.0f;
+  for (uint k = 0; k < 4u; ++k) {
+    uint j = 4u * lane + k;
+    float s = 0.0f;
+    for (uint r = 0; r < 4u; ++r)
+      s += float(keys[(ulong(block) * 4u + r) * 128u + j]);
+    x[k] = float(B(s * 0.25f));
+    sq = fma(x[k], x[k], sq);
+  }
+  float inv = precise::rsqrt(simd_sum(sq) / 128.0f + eps);
+  float v[4];
+  for (uint k = 0; k < 4u; ++k) {
+    uint j = 4u * lane + k;
+    float wt = float(weight[j]);
+    if (offset)
+      wt = 1.0f + wt;
+    v[k] = float(B(x[k] * inv * wt));
+  }
+  float pos = float(positions[4u * block]);
+  for (uint k = 0; k < 4u; ++k) {
+    uint j = 4u * lane + k;
+    float u = simd_shuffle_xor(v[k], 8u);
+    float r = v[k];
+    if (j < 64u) {
+      float angle = pos / precise::pow(theta, float(j & 31u) / 32.0f);
+      r = fma(r, fast::cos(angle), (j < 32u ? -u : u) * fast::sin(angle));
+    }
+    bank[ulong(block) * 128u + j] = B(r);
+  }
+}
+
 // Causal attention over up to 512 selected 4-token blocks (QSA) for head_dim 256,
 // any heads and kv_heads. BF16 KV cache layout: [kv_heads, cap, 256].
 // p: start, rows, cap, heads, kv_heads, scale_bits. Grid (heads, rows, 1), width 32.
