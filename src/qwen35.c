@@ -176,15 +176,17 @@ static int open_experts(q35_engine *e, const char *directory) {
     return -1;
   int st = q35_moe_map(&e->f.c, ck ? ck : owned, e->m.prefix, &e->experts, e->f.error,
                        sizeof e->f.error);
+  if (!st && !e->experts.files.layers)
+    st = fail(e->f.error, sizeof e->f.error, "Qwen3.5 checkpoint has no paged experts");
+  if (!st) {
+    qd_expert_host host = {.context = e, .buffer = expert_buffer};
+    e->store = qd_expert_store_open(&e->experts.files, e->options.expert_bytes, &host, e->f.error,
+                                    sizeof e->f.error);
+    if (!e->store)
+      st = -1;
+  }
   qd_checkpoint_close(owned);
-  if (st)
-    return -1;
-  if (!e->experts.files.layers)
-    return fail(e->f.error, sizeof e->f.error, "Qwen3.5 checkpoint has no paged experts");
-  qd_expert_host host = {.context = e, .buffer = expert_buffer};
-  e->store = qd_expert_store_open(&e->experts.files, e->options.expert_bytes, &host, e->f.error,
-                                  sizeof e->f.error);
-  return e->store ? 0 : -1;
+  return st;
 }
 
 // The shared binder reads packed GGUF and EXL3 arrays in their file layout.

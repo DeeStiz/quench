@@ -247,14 +247,29 @@ static void test_mlx2_heterogeneous(void) {
   char err[256] = {0};
   qd_checkpoint *ck = qd_checkpoint_open(dir, err, sizeof err);
   CHECK(ck != NULL);
-  qd_moe_spec spec = {.kind = QD_MOE_MLX_2,
-                      .layers = 2,
-                      .experts = 32,
-                      .prefix = "backbone.layers.",
-                      .bank = "mixer.switch_mlp",
-                      .layer_id = layer_ids,
-                      .layer_experts = layer_e};
+  const uint32_t layer_i[2] = {128, 256};
+  // Reject heterogeneous sizes when the caller does not supply padded widths
+  // (3-matrix SwiGLU consumers cannot address padded slots safely).
+  qd_moe_spec no_pad = {.kind = QD_MOE_MLX_2,
+                        .layers = 2,
+                        .experts = 32,
+                        .prefix = "backbone.layers.",
+                        .bank = "mixer.switch_mlp",
+                        .layer_id = layer_ids,
+                        .layer_experts = layer_e};
   qd_moe_map map;
+  CHECK(qd_moe_map_open(ck, &no_pad, &map, err, sizeof err) == -1);
+  CHECK(strstr(err, "uniform") != NULL);
+
+  // Reject mismatched quantization ratio even when layer_inter is supplied.
+  const uint32_t bad_i[2] = {256, 256};
+  qd_moe_spec bad_ratio = no_pad;
+  bad_ratio.layer_inter = bad_i;
+  CHECK(qd_moe_map_open(ck, &bad_ratio, &map, err, sizeof err) == -1);
+  CHECK(strstr(err, "matching quantization") != NULL);
+
+  qd_moe_spec spec = no_pad;
+  spec.layer_inter = layer_i;
   CHECK(!qd_moe_map_open(ck, &spec, &map, err, sizeof err));
   CHECK(map.files.parts == 6 && map.files.layer_bytes != NULL);
   CHECK(map.files.bytes[0][0] == 256);

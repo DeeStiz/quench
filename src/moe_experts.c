@@ -82,6 +82,8 @@ int qd_moe_map_open(const qd_checkpoint *checkpoint, const qd_moe_spec *spec, qd
   int ggml = spec->kind == QD_MOE_GGML_3 || spec->kind == QD_MOE_GGML_2;
   int varies = 0;
   uint64_t max_per[QD_STORE_PARTS] = {0};
+  uint8_t part_dtype[QD_STORE_PARTS] = {0};
+  uint32_t max_inter = 0;
   for (uint32_t l = 0; l < L; ++l) {
     uint32_t lid = spec->layer_id ? spec->layer_id[l] : l;
     uint32_t el = spec->layer_experts ? spec->layer_experts[l] : E;
@@ -89,6 +91,15 @@ int qd_moe_map_open(const qd_checkpoint *checkpoint, const qd_moe_spec *spec, qd
       snprintf(error, size, "invalid per-layer expert count %u at layer %u", el, lid);
       qd_moe_map_free(m);
       return -1;
+    }
+    if (spec->layer_inter) {
+      if (!spec->layer_inter[l]) {
+        snprintf(error, size, "invalid per-layer expert width 0 at layer %u", lid);
+        qd_moe_map_free(m);
+        return -1;
+      }
+      if (spec->layer_inter[l] > max_inter)
+        max_inter = spec->layer_inter[l];
     }
     m->layer_id[l] = lid;
     for (uint32_t p = 0; p < parts; ++p) {
@@ -111,6 +122,14 @@ int qd_moe_map_open(const qd_checkpoint *checkpoint, const qd_moe_spec *spec, qd
         qd_moe_map_free(m);
         return -1;
       }
+      if (!l) {
+        part_dtype[p] = t->dtype;
+      } else if (t->dtype != part_dtype[p]) {
+        snprintf(error, size,
+                 "%s: SSD expert paging requires uniform tensor type across layers", name);
+        qd_moe_map_free(m);
+        return -1;
+      }
       uint64_t per = t->bytes / el;
       m->layer_bytes[(size_t)l * parts + p] = per;
       if (!l)
@@ -123,6 +142,28 @@ int qd_moe_map_open(const qd_checkpoint *checkpoint, const qd_moe_spec *spec, qd
       for (uint32_t e = 0; e < el; ++e)
         m->offset[((size_t)l * E + e) * parts + p] = t->offset + (uint64_t)e * per;
     }
+  }
+  if (spec->layer_inter) {
+    for (uint32_t l = 0; l < L; ++l) {
+      uint64_t il = spec->layer_inter[l];
+      for (uint32_t p = 0; p < parts; ++p) {
+        uint64_t per = m->layer_bytes[(size_t)l * parts + p];
+        if ((__uint128_t)per * max_inter != (__uint128_t)max_per[p] * il) {
+          snprintf(error, size,
+                   "SSD expert paging requires matching quantization across layers "
+                   "(layer %u part %u: %llu bytes for width %llu vs max %llu for %u)",
+                   m->layer_id[l], p, (unsigned long long)per, (unsigned long long)il,
+                   (unsigned long long)max_per[p], max_inter);
+          qd_moe_map_free(m);
+          return -1;
+        }
+      }
+    }
+  } else if (varies) {
+    snprintf(error, size,
+             "SSD expert paging requires uniform per-expert byte size across layers");
+    qd_moe_map_free(m);
+    return -1;
   }
   if (varies) {
     for (uint32_t p = 0; p < parts; ++p)

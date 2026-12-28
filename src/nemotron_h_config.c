@@ -297,6 +297,7 @@ int nh_config_load(const char *directory, nh_config *c, char *error,
     read_layer_array(tc, "layer_experts", c->layers, c->layer_experts);
     read_layer_array(tc, "layer_top_k", c->layers, c->layer_top_k);
     read_layer_array(tc, "layer_moe_intermediate_size", c->layers, c->layer_moe_inter);
+    uint32_t max_e = 0, max_k = 0, max_i = 0;
     for (uint32_t l = 0; l < c->layers; ++l) {
       if (c->kind[l] != 'E')
         continue;
@@ -306,12 +307,17 @@ int nh_config_load(const char *directory, nh_config *c, char *error,
         c->layer_top_k[l] = c->top_k;
       if (!c->layer_moe_inter[l])
         c->layer_moe_inter[l] = c->moe_inter;
-      if (c->layer_experts[l] > c->n_experts)
-        c->n_experts = c->layer_experts[l];
-      if (c->layer_top_k[l] > c->top_k)
-        c->top_k = c->layer_top_k[l];
-      if (c->layer_moe_inter[l] > c->moe_inter)
-        c->moe_inter = c->layer_moe_inter[l];
+      if (c->layer_experts[l] > max_e)
+        max_e = c->layer_experts[l];
+      if (c->layer_top_k[l] > max_k)
+        max_k = c->layer_top_k[l];
+      if (c->layer_moe_inter[l] > max_i)
+        max_i = c->layer_moe_inter[l];
+    }
+    if (c->n_moe) {
+      c->n_experts = max_e;
+      c->top_k = max_k;
+      c->moe_inter = max_i;
     }
   }
   json_decref(root);

@@ -32,11 +32,12 @@ int nh_moe_map(const nh_config *c, const qd_checkpoint *ck, const char *prefix,
   memset(m, 0, sizeof *m);
   if (!c->n_moe)
     return 0;
-  uint32_t layer_id[NH_MAX_LAYERS], layer_e[NH_MAX_LAYERS], n = 0;
+  uint32_t layer_id[NH_MAX_LAYERS], layer_e[NH_MAX_LAYERS], layer_i[NH_MAX_LAYERS], n = 0;
   for (uint32_t l = 0; l < c->layers; ++l)
     if (c->kind[l] == 'E') {
       layer_id[n] = l;
       layer_e[n] = nh_layer_experts(c, l);
+      layer_i[n] = nh_layer_moe_inter(c, l);
       ++n;
     }
   const char *p = prefix;
@@ -56,6 +57,7 @@ int nh_moe_map(const nh_config *c, const qd_checkpoint *ck, const char *prefix,
       .bank = "mixer.switch_mlp",
       .layer_id = layer_id,
       .layer_experts = layer_e,
+      .layer_inter = layer_i,
   };
   return qd_moe_map_open(ck, &spec, m, error, size);
 }

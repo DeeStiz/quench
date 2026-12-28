@@ -28,6 +28,10 @@ typedef struct {
   const char *bank;              // e.g. "mlp.switch_mlp", "mlp.experts", "mixer.switch_mlp"
   const uint32_t *layer_id;      // checkpoint layer index for each MoE layer (NULL: 0..layers-1)
   const uint32_t *layer_experts; // optional per-layer expert counts (<= experts; NULL: uniform)
+  // Optional per-layer intermediate widths for consumers whose kernels accept a
+  // padded max-width slot stride (Nemotron-H Bolt). NULL requires uniform
+  // per-expert byte size across all layers.
+  const uint32_t *layer_inter;
 } qd_moe_spec;
 
 typedef struct {
