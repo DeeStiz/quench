@@ -2096,6 +2096,129 @@ One greedy completion at each length retrieved the six-digit inventory number fo
 
 LastKV counts distinct tensor storage in the cache at chunk boundaries. The comparison counts 32 layers × 8 KV heads × 128 channels × two BF16 tensors per position. Both exclude weights and temporary memory. Loading took 6.35 s. Prefill covers the synchronized forward pass with input IDs on the GPU. Decode times just nine more IDs after the first. No swapouts during this reference run. These are single observations in PyTorch. The memory warrants a native experiment, but this one lookup leaves broader retrieval quality, chat, tool use and contexts beyond 32K untested.
 
+## Qwen4 experts at one and two rows
+
+**Keep the current expert kernels.** In the [projection trial](#qwen4-projections-at-three-and-four-rows),
+pairing two expert products saved 8.34% at one row and 5.66% at two
+in a four-layer rotation. Each won 12 of 12 rounds. We repeated this
+on the same M5 Max and 35B oQ4 checkpoint with all 40 layers and
+[nine schedules](benchmarks.md#measuring-qwen4-experts-at-one-and-two-rows).
+All matched the reference bits and preserved the guards. None passed
+the speed criteria for both widths.
+
+| Two ranks, 128 threads | Median GPU time saved | Wins |
+| --- | ---: | ---: |
+| One row, three inputs | 7.65% | 60/60 |
+| Two rows, same experts in different orders | 9.65% | 20/20 |
+| Two rows, some shared experts | 8.00% | 20/20 |
+| Two rows, disjoint experts | −0.44% | 4/20 |
+| Two rows, pooled | 8.00% | 44/60 |
+
+This was the fastest [isolated kernel](../benchmarks/qwen4-small-experts-kernels-2026-12-28.csv)
+by mean time saved across widths. We ran it on six non-copy prompts
+to measure the effect on a full decode. The trial changed only the
+ordinary fused Q4 down projection at one and two rows.
+
+| 24 warm pairs per mode | Stock IDs/s | Trial IDs/s | Rate change | GPU time saved | Stock first | Trial first |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Plain | 130.11 | 130.28 | +0.13% | +0.14% | +0.18% | +0.08% |
+| Default MTP | 223.41 | 223.25 | −0.07% | −0.15% | +0.02% | −0.16% |
+
+The last two columns give the rate change by launch order. In isolation,
+the one-row kernel saved 0.035 ms across 40 layers. For scale, stock
+plain decoding took 7.69 ms per ID. The measured saving in plain decode
+was 0.010 ms per ID, or 1.93 ms per 192 decoded IDs. The trial won 15 of
+24 pairs and three of six prompts after pooling each prompt's four pairs.
+
+Default depth-two MTP was a control. The
+[qualified route](optimization-policy.md#automatic-qwen4-selection)
+used `moe_routed_down_parallel` in both builds, including at one and
+two rows. All 911 lines of the separate MTP graph dumps matched.
+Only the isolated tests measured the new two-row kernel directly.
+
+All [108 launches](../benchmarks/qwen4-small-experts-2026-12-28.csv)
+had nominal thermal endpoints, normal memory pressure and no swap-outs.
+Mean process CPU time was 707 and 706 ms for stock and trial in plain
+decode and 691 and 697 ms with MTP. Peak process memory stayed below
+643 MB. Metal allocations peaked at 21,382 MB in plain decode and
+21,934 MB with MTP, identical within pairs.
+
+All 9,264 timed output IDs and the draft counters matched. So did
+258 IDs in separate graph checks. Both modes gave the same 193 IDs
+on each prompt. The [DFlash2 replay](../benchmarks/qwen4-small-experts-http-2026-12-28.csv)
+reproduced all 8,027 HTTP IDs from the first window, including the same
+two JSON failures. The total of 17,549 IDs per build counts repeats.
+
+## Qwen4 projections at three and four rows
+
+**Keep the current kernels at these widths.** On December 28, 2026, the
+48 GiB M5 Max on macOS 27.3 ran `Qwen4-35B-A3B-abliterated-oQ4-mtp`
+at `f1515cad5486` with DFlash2 r12, up to eight verification rows, BF16
+KV and prefill, 2,048-ID chunks and no autotune. Q8 and Q4 here
+describe the weights. We used
+the [router settings](#routing-trial-inputs) and screened seven changes
+on the [original mapped weights](benchmarks.md#measuring-narrow-qwen4-projections).
+
+| Median paired GPU time saved | 3 rows | Wins / 20 | 4 rows | Wins / 20 |
+| --- | ---: | ---: | ---: | ---: |
+| Combine three Q8 dispatches | −0.27% | 5 | −0.31% | 3 |
+| Decode Q8 bytes with FP16 | +0.39% | 15 | +0.49% | 18 |
+| Unroll two Q8 input steps | −0.15% | 8 | −0.20% | 7 |
+| Accumulate Q4 gate and up together | −0.10% | 6 | −0.06% | 7 |
+| Two columns per SIMD group for Q4 gate and up | −5.57% | 1 | −4.40% | 1 |
+| Pair Q4 down products by expert rank | +2.75% | 20 | +1.42% | 20 |
+| Two columns per SIMD group for Q4 down | −4.95% | 1 | −4.14% | 1 |
+
+The [kernel measurements](../benchmarks/qwen4-projections-kernels-2026-12-28.csv)
+matched all 13,502,080 reference BF16 values and preserved the output
+guards. The combined dispatch handled Z and the two DeltaNet gates, or
+K, V and the attention index. It cut the number of Q8 dispatches per
+40 layers from 200 to 120. The byte unpack kept FP32 accumulation and
+saved 0.42% and 0.53% in DeltaNet, 0.46% and 0.63% in dense attention
+and 0.71% and 0.54% with the full sparse index. Neither it nor the
+ordered pairs of down products cleared 2% at both widths.
+
+### Warm decode and verification
+
+We ran the best Q8 and Q4 candidates separately to see how those
+savings carried through. The [fresh processes](../benchmarks/qwen4-projections-2026-12-28.csv)
+all matched the output IDs and draft counters with nominal thermal
+endpoints, normal memory pressure and no swap-outs.
+
+| Build | Coding | Reasoning | Prose | Copy | Non-copy | Verify 3, ms | Verify 4, ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Stock | 322.55 | 324.59 | 177.22 | 1,065.43 | 261.70 | 8.900 | 9.570 |
+| Q8 bytes | 323.34 | 325.55 | 176.83 | 1,066.01 | 261.86 | 8.918 | 9.581 |
+| Q4 rank pairs | 325.34 | 327.45 | 176.70 | 1,065.68 | 262.69 | 8.892 | 9.561 |
+
+Rates are IDs/s, pooling 256 decoded IDs per run. The last columns use
+196 three-row and 186 four-row blocks per build in separate prose
+profiles. The Q4 change won 12 of 14 non-copy pairs and saved 0.33%
+of GPU time. Its throughput rose 1.08% when stock ran earlier and fell
+0.32% when the candidate ran earlier. The first round lost 0.02% and
+its reverse gained 0.78%. For stock, Q8 bytes and Q4 rank pairs,
+mean process CPU time was 764, 747 and 743 ms. On non-copy runs
+all three stayed below 1,216 MB of process memory and peaked at
+21,972 MB of Metal allocations. These counters overlap.
+
+Priming a prompt mattered more. On the seven non-copy prompts,
+we compared the first stock launch to the mean of its two warmed repeats.
+The median extra decode time was 59.7 ms. The median GPU difference
+was −0.11 ms. Median major faults fell from 11,207 to 5 per process.
+These are whole-process counters. They do not isolate PLE reads.
+
+Each build matched the 4,112 timed IDs, 1,028 profile IDs and a
+129-ID MTP control. Stock and rank pairs also matched all 8,027 IDs
+in [two HTTP suites](../benchmarks/qwen4-projections-http-2026-12-28.csv).
+The CLI edit, duration sum, lookup and ring repair passed. Both builds
+returned the wrong JSON shapes on the generator trace and filter/sort.
+All four streamed answers were byte-identical to the
+[previously graded code](#coding-and-tool-checks), including the same
+mistaken cache test at expiry. The edit started at 1,996 tokens and
+crossed the sparse-index boundary. The tool repair began at 32,732
+tokens. The streamed coding runs reached fair thermal state. Use these
+single server runs for correctness only.
+
 ## Narrow Qwen4 DeltaNet verification
 
 **Keep the rolling convolution and the existing deferred scan.**

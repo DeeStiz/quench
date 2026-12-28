@@ -611,6 +611,91 @@ draft counters. Report the non-copy results in both launch orders.
 Keep the per-width profiles and any serialized dispatch traces out
 of throughput measurements.
 
+### Measuring narrow Qwen4 projections
+
+The [projection trials](experiments.md#qwen4-projections-at-three-and-four-rows)
+use the same 35B checkpoint and r12 draft as the [router](#running-the-qwen4-draft-router).
+Build from the same revision with the same Metal flags. Keep each
+generator, server and shader library together. Check graph signatures
+and model plans before loading any weights.
+
+For [isolated timings](../benchmarks/qwen4-projections-kernels-2026-12-28.csv)
+use the mapped weights at their original byte offsets. Generate BF16
+activations with a fixed seed. Give each output 64 extra guard words.
+Check all BF16 bits and guards after warm-up and again after timing.
+For Q8 use independent single-row projections as a second reference.
+
+- Run the input projections together, followed by the output projection
+  with an independent input. Time all 30 DeltaNet layers and all ten
+  attention layers in separate submissions. Add the two GPU times by
+  round for the dense score. Time the 640-column sparse index in a
+  separate submission in place of the 128-column view.
+- For Q4 time gate/up and down separately. Cycle through layers 0, 7,
+  19 and 31 ten times. Draw eight distinct experts per row. Include
+  disjoint, fully shared and partly shared sets and vary rank order.
+- Rotate the implementations every two rounds, reversing the second
+  order. Report the median of the paired fractions of GPU time saved
+  against stock and the number of wins. Require exact output, clean
+  endpoints, at least 2% savings and 14 wins in 20 rounds at each width.
+  Reject regressions over 2.5% on an individual projection block or
+  on other affected expert widths (12 rounds at 1, 2 and 5–8 rows).
+
+Prime each prompt on stock. Rotate the builds by prompt and reverse
+each order once. Leave at least 1.6 seconds between processes and
+start at nominal thermal state. Compare all generated IDs and draft
+counters, including primers. In the [generator CSV](../benchmarks/qwen4-projections-2026-12-28.csv),
+pool 256 decoded IDs per paired warm run over decode wall time. Keep
+copy, profiles, serialized traces and [HTTP requests](../benchmarks/qwen4-projections-http-2026-12-28.csv)
+separate. Process CPU, faults and block input operations cover only the
+generator child. These counters cannot identify which file caused I/O.
+
+Require lower wall and GPU time on non-copy prompts in both rounds
+and both relative launch orders, faster three- and four-row verification
+in separate profiles, and at most 1% lower coding or reasoning throughput.
+A full run of an implementation that missed the isolated thresholds
+is exploratory.
+
+### Measuring Qwen4 experts at one and two rows
+
+Use the [same checkpoint](#measuring-narrow-qwen4-projections) and all
+40 routed down projections. Stock computes eight expert products in
+rank order, weighting each product and rounding the running sum to
+BF16. Try computing two, four or eight independent products before each
+ordered reduction. Keep one output column per SIMD group and test two,
+four and eight SIMD groups per threadgroup. Keep the nonzero shared
+contribution and the rounding points identical.
+
+- Draw three inputs for each width. For two rows, use the same eight
+  experts in different orders, disjoint sets, then sets with one to
+  seven shared experts. Rotate all ten implementations through every
+  launch position twice in 20 rounds per input. Each timing covers
+  40 layers. Verify all outputs and guards before and after timing.
+- In the [kernel CSV](../benchmarks/qwen4-small-experts-kernels-2026-12-28.csv),
+  `pooled` combines the 60 pairs at one width. `saved_ms` and
+  `saved_pct` are medians of paired differences and paired percentages.
+  Require exact outputs, clean measurements, positive median savings
+  on every input, at least 2% median savings and at least 42 wins at
+  each width. Rank by the mean of the two median time savings. Prefer
+  two ranks and 128 threads if eligible and within 0.002 ms of the best.
+- Run the [generator](../benchmarks/qwen4-small-experts-2026-12-28.csv)
+  without a draft checkpoint. Use `--mtp 0` for plain decoding and omit
+  `--mtp` for automatic depth-two MTP. Keep BF16 KV and prefill, a
+  2,048-ID chunk limit, greedy decoding and no autotune. Alternate which
+  mode starts by prompt. Prime each mode and prompt once on stock.
+  Compare four pairs of fresh processes in the order AB BA BA AB,
+  starting with A for stock and B for the trial. Swap A and B on
+  alternate prompts and between modes. Compare all
+  193 IDs and draft counters within each mode. Pool the 192 IDs after
+  the first over decode wall seconds. Exclude primers, graph dumps and
+  [DFlash2 HTTP replays](../benchmarks/qwen4-small-experts-http-2026-12-28.csv).
+
+Check `QUENCH_GRAPH_SHAPES=1` in separate runs to see which projections
+each mode selected. An unchanged dispatch is a control. Require lower
+decode wall and GPU time in each mode, and again in each
+launch order pooled across modes. Reject any loss over 1% on coding or
+reasoning in either mode. Check the ordinary DFlash2 path, including
+the two HTTP suites, against the stock recordings from the wider trial.
+
 ### Comparing Qwen4 draft checkpoints
 
 Use the [router settings](#running-the-qwen4-draft-router). Supply
@@ -1400,6 +1485,8 @@ Start with [reproduction and exclusions](archive/engine-audit.md#reproducing-the
 
 | Data | Compare within | Common mistake |
 | --- | --- | --- |
+| [Qwen4 experts at one and two rows](../benchmarks/qwen4-small-experts-2026-12-28.csv) | Match mode, case and pair. Exclude pair zero. | [Default MTP](experiments.md#qwen4-experts-at-one-and-two-rows) used the same parallel down kernel in both builds. |
+| [Qwen4 projections at three and four rows](../benchmarks/qwen4-projections-2026-12-28.csv) | Match case and pair within `warm` or `profile`. | Keep [copy, primers and profiles](experiments.md#warm-decode-and-verification) out of the pooled non-copy comparison. |
 | [Five Qwen4 drafts](../benchmarks/qwen4-drafts-2026-12-27.csv) | Match draft to r12 within prompt and round. | Use the [matched subset](experiments.md#five-qwen4-dflash2-checkpoints) for each comparison. |
 | [Qwen4 PLE reads](../benchmarks/qwen4-ple-2026-12-28.csv) and [HTTP](../benchmarks/qwen4-ple-http-2026-12-28.csv) | Match mode, case and pair across all three builds. Exclude primers and triples with any `clean=0`. | The [cold series](experiments.md#measuring-cold-ple-rows) isolates embedding tables. The HTTP checks share the file cache. |
 | [Qwen4 narrow projections](../benchmarks/qwen4-narrow-2026-12-28.csv) and [HTTP](../benchmarks/qwen4-narrow-http-2026-12-28.csv) | Match case and round (`pair`) in file order. HTTP `idx` identifies the server. | [Compare each order separately](experiments.md#narrow-qwen4-projection-arithmetic). Use HTTP only for output parity. |

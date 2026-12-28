@@ -478,6 +478,41 @@ class StageTest(unittest.TestCase):
                     d.run()
                     np.testing.assert_array_equal(d.read(new, (rows, n), np.uint16), d.read(old, (rows, n), np.uint16))
 
+    def test_narrow_q8_file_projections(self):
+        # Match the gate, index, key/value, Z, QKV, PLE and output shapes. Weights
+        # in the 35B checkpoint can start 7 or 13 bytes into a 16-byte block.
+        d = self.d
+        rng = np.random.default_rng(873)
+
+        def mapped(values, offset):
+            buf = d.upload(np.concatenate((np.zeros(offset, np.uint8), values.ravel().view(np.uint8))))
+            d.seal(buf)
+            return d.mapped_slice(buf, offset, values.nbytes)
+
+        checks = []
+        for k, n in ((2048, 32), (2048, 128), (2048, 512), (2048, 640),
+                     (2048, 2048), (2048, 4096), (2048, 8192), (4096, 2048)):
+            x = d.upload(truncated_bf16(rng.standard_normal((4, k), dtype=np.float32)))
+            codes = rng.integers(256, size=(n, k), dtype=np.uint8)
+            scale = truncated_bf16(rng.uniform(.001, .01, (n, k // 64)))
+            bias = truncated_bf16(rng.uniform(-1., 0., (n, k // 64)))
+            ref = d.alloc(4 * n * 2)
+            d.op("affine_vector", [x, d.upload(codes), d.upload(scale), d.upload(bias),
+                                   ref, d.dummy, d.dummy], [k, n, 8, 64, 0], (n, 4, 1))
+            weights = [mapped(codes, 13), mapped(scale, 7), mapped(bias, 5)]
+            for rows, name in ((3, "three"), (4, "four")):
+                out = d.upload(np.full((rows + 1, n), 0x7fc1, np.uint16))
+                d.op(f"affine_vector_{name}_q8_r2", [x, *weights, out], [k, n, 8, 64],
+                     (n // 4, 1, 1), 64)
+                checks.append((k, n, rows, ref, out))
+        d.run()
+        for k, n, rows, ref, out in checks:
+            with self.subTest(k=k, n=n, rows=rows):
+                actual = d.read(out, (rows + 1, n), np.uint16)
+                expected = d.read(ref, (4, n), np.uint16)
+                np.testing.assert_array_equal(actual[:rows], expected[:rows])
+                np.testing.assert_array_equal(actual[rows], 0x7fc1)
+
     def test_batched_affine_matches_single_row_arithmetic(self):
         d = self.d
         rng = np.random.default_rng(124)
@@ -718,31 +753,40 @@ class StageTest(unittest.TestCase):
         gate, up, down = matrix(), matrix(), matrix()
         x = d.upload(truncated_bf16(rng.standard_normal((rows, 2048))))
         weights = d.upload(truncated_bf16(rng.uniform(.01, .2, (rows, 8))))
-        # Dispatch just the eight routed slots of the general kernels.
-        # Leave their ninth slot (the shared contribution) at zero.
+        # A zero gate logit halves the general kernel's ninth expert. Supply
+        # the equivalent nonzero shared result directly to the fused kernels.
+        values = np.zeros((rows, 9, 2048), np.uint16)
+        contribution = rng.standard_normal((rows, 2048), dtype=np.float32)
+        values[:, 8] = truncated_bf16(2 * contribution)
+        shared = d.upload(truncated_bf16(contribution))
         separate = d.alloc(rows * 9 * 512 * 2)
-        values = d.upload(np.zeros((rows, 9, 2048), np.uint16))
-        shared = d.upload(np.zeros((rows, 2048), np.uint16))
+        values = d.upload(values)
+        logits = d.upload(np.zeros(rows, np.uint16))
         reference = d.alloc(rows * 2048 * 2)
         d.op("moe_one_glu", [x, *gate, *up, *gate, *up, ids, separate], [], (128, 8, rows), 128)
         d.op("moe_one_down", [separate, *down, *down, ids, values], [], (512, 8, rows), 128)
-        d.op("moe_one_combine", [values, weights, shared, reference], [rows], (16 * rows, 1, 1), 128)
+        d.op("moe_one_combine", [values, weights, logits, reference], [rows], (16 * rows, 1, 1), 128)
 
-        hidden = d.alloc(rows * 8 * 512 * 2)
-        d.op("moe_routed_glu", [x, *gate, *up, ids, hidden], [], (128, 8, rows), 128)
-        outputs = []
-        for kind, columns, threads in (("combine", 512, 128), ("parallel", 1024, 256)):
-            output = d.alloc(rows * 2048 * 2)
-            d.op("moe_routed_down_" + kind, [hidden, *down, ids, weights, shared, output],
-                 [], (columns, rows, 1), threads)
-            outputs.append(output)
+        checks = []
+        for count in range(1, rows + 1):
+            hidden = d.alloc(count * 8 * 512 * 2)
+            d.op("moe_routed_glu", [x, *gate, *up, ids, hidden], [], (128, 8, count), 128)
+            for kind, columns, threads in (("combine", 512, 128), ("parallel", 1024, 256)):
+                output = d.upload(np.full((count + 1, 2048), 0x7fc1, np.uint16))
+                d.op("moe_routed_down_" + kind, [hidden, *down, ids, weights, shared, output],
+                     [], (columns, count, 1), threads)
+                checks.append((count, kind, hidden, output))
         d.run()
-        np.testing.assert_array_equal(d.read(hidden, (rows, 8, 512), np.uint16),
-                                      d.read(separate, (rows, 9, 512), np.uint16)[:, :8])
         expected = d.read(reference, (rows, 2048), np.uint16)
+        expected_hidden = d.read(separate, (rows, 9, 512), np.uint16)[:, :8]
         self.assertTrue(expected.any())
-        for output in outputs:
-            np.testing.assert_array_equal(d.read(output, expected.shape, np.uint16), expected)
+        for count, kind, hidden, output in checks:
+            with self.subTest(rows=count, kind=kind):
+                np.testing.assert_array_equal(d.read(hidden, (count, 8, 512), np.uint16),
+                                              expected_hidden[:count])
+                actual = d.read(output, (count + 1, 2048), np.uint16)
+                np.testing.assert_array_equal(actual[:count], expected[:count])
+                np.testing.assert_array_equal(actual[count], 0x7fc1)
 
     def test_expert_ties_and_inverse_scatter(self):
         d = self.d
