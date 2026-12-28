@@ -147,8 +147,15 @@ static int grow_caches(qd_engine *e) {
     count += (uint32_t)attention_state(e, i, state, sizeof state);
   e->kv.name = "Qwen4";
   e->kv.capacity = capacity;
-  int kv_k = qd_kv_add(&e->kv, kv_k_row(e), 2, count);
-  int kv_v = kv_k < 0 ? -1 : qd_kv_add(&e->kv, kv_v_row(e), 2, count);
+  uint32_t k_row = kv_k_row(e), v_row = kv_v_row(e);
+  int kv_k, kv_v;
+  if (k_row == v_row) {
+    kv_k = qd_kv_add(&e->kv, k_row, 2, 2u * count);
+    kv_v = kv_k < 0 ? -1 : kv_k + (int)count;
+  } else {
+    kv_k = qd_kv_add(&e->kv, k_row, 2, count);
+    kv_v = kv_k < 0 ? -1 : qd_kv_add(&e->kv, v_row, 2, count);
+  }
   int index = kv_v < 0 ? -1 : qd_kv_add(&e->kv, 256, 1, count);
   if (index < 0 || qd_kv_reserve(&e->kv, QD_KV_START))
     return -1;
