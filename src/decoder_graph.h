@@ -7,6 +7,7 @@
 #include "affine_format.h"
 #include "decoder_config.h"
 #include "expert_layer.h"
+#include "kv_cache.h"
 #include "latent_attention.h"
 #include "step_ops.h"
 #include "scratch_pool.h"
@@ -55,6 +56,7 @@ typedef struct {
 typedef struct {
   qd_decoder_config c;
   bool paired_step; // measured fused KV + terminal inverse RMS combination
+  int kv_mode;      // qd_kv_mode (0 BF16, 2 Q8, 3 K8V4 for head_dim=128 GQA)
   uint32_t capacity;
   qd_decoder_matrix embed, head; // the same matrix when tied
   uint32_t exl3_input, exl3_product; // FP32 scratch shared across all projections
@@ -77,6 +79,22 @@ const char *const *qd_decoder_kernels(uint32_t *count);
 
 // One layer's caches: keys and values, or the one of latent attention.
 static inline uint32_t qd_decoder_caches(const qd_decoder_config *c) { return c->latent ? 1u : 2u; }
+// Whether the shared decoder runs this KV mode on checkpoint c.
+static inline int qd_decoder_kv_supported(const qd_decoder_config *c, int mode) {
+  if (mode == QD_KV_BF16)
+    return 1;
+  if (mode != QD_KV_Q8 && mode != QD_KV_K8V4)
+    return 0;
+  return !c->latent && !c->sliding_window && !c->lastkv &&
+         c->head_dim == 128u && c->kv_heads && c->heads / c->kv_heads <= 16u;
+}
+// Bytes of one K or V position across all kv_heads for mode.
+static inline uint32_t qd_decoder_cache_k_row(const qd_decoder_config *c, int mode) {
+  return c->latent ? QD_LATENT_ROW * 2u : c->kv_heads * qd_kv_k_row_bytes(mode, c->head_dim);
+}
+static inline uint32_t qd_decoder_cache_v_row(const qd_decoder_config *c, int mode) {
+  return c->latent ? 0u : c->kv_heads * qd_kv_v_row_bytes(mode, c->head_dim);
+}
 // Bytes of one of them, and of a position in it.
 uint32_t qd_decoder_cache_row(const qd_decoder_config *c);
 uint64_t qd_decoder_cache_bytes(const qd_decoder_config *c, uint32_t capacity);

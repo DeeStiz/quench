@@ -87,9 +87,8 @@ enum cache_key cache_key_for(const char *option) {
 
 int cache_value(cache_settings *cache, enum cache_key key, const char *value) {
   if (key == CACHE_KV) {
-    if (strcmp(value, "bf16") && strcmp(value, "nvfp4"))
-      return usage_exit("invalid --kv-cache (use bf16 or nvfp4)");
-    cache->kv_cache_q4 = !strcmp(value, "nvfp4");
+    if (qd_kv_parse(value, &cache->kv_cache_q4))
+      return usage_exit("invalid --kv-cache (use bf16, nvfp4, q8 or k8v4)");
   } else if (key == CACHE_CAPACITY) {
     long capacity;
     // The model's own limits are checked once every option is known

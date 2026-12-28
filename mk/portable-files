@@ -3,6 +3,7 @@
 src/adapter.c
 src/adapter.h
 src/engine.h
+src/kv_cache.h
 src/affine_widen.h
 src/qwen4_mlx.h
 src/ple_layout.h

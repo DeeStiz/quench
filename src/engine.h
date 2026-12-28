@@ -4,6 +4,8 @@
 #ifndef QUENCH_ENGINE_H
 #define QUENCH_ENGINE_H
 
+#include "kv_cache.h"
+
 #include <stddef.h>
 #include <stdint.h>
 
@@ -55,7 +57,7 @@ typedef struct {
   // request takes the caches over (0 for none), and the bytes they may use.
   uint32_t park_count;
   uint64_t park_bytes;
-  int kv_cache_q4;       // QAT-native NVFP4 KV cache (160 B/row, 3.2x smaller)
+  int kv_cache_q4;       // qd_kv_mode (src/kv_cache.h): 0 BF16, 1 NVFP4, 2 Q8, 3 K8V4
   int prefill;           // qd_prefill: precision of prompt projections (src/int8_prefill.h)
   const char *dflash_dir; // DFlash2 draft checkpoint directory (mutually exclusive with depth)
   int no_dspark;          // Inkling copy-only benchmark, ignore the optional sidecar

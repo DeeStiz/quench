@@ -2,6 +2,30 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Group-32 Q8_0 and mixed K8V4 KV cache quantization
+
+Added opt-in `--kv-cache q8` (symmetric group-32 INT8 with FP16 scales: `136 B` for `D=128`, `272 B` for `D=256`, `1.88×` smaller than BF16) and `--kv-cache k8v4` (Q8_0 keys + NVFP4 values, `2.37×` smaller than BF16) across Qwen4, Nemotron-H, Qwen3.5 (`head_dim 256`), and shared-decoder `head_dim 128` GQA families (Qwen3, Llama 3), including asymmetric K/V row-byte host parking/restore (`src/kv_cache.h`, `src/kv_q8.h`, `src/kv_attention.metal`, `src/layer_ops.metal`, `src/dense_attention.metal`, `src/sparse.metal`, `src/attention_blocks.h`). BF16 remains the default.
+
+Measured on the 48 GiB M5 Max (`--no-autotune`, `--mtp 0`) against BF16 KV:
+
+- **Teacher-forced logit KL & top-1 agreement vs BF16 (16 steps):**
+
+| Model | `q8` KL / top-1 | `k8v4` KL / top-1 | `nvfp4` KL / top-1 |
+| --- | ---: | ---: | ---: |
+| `Qwen3-0.6B-4bit` (`D=128`, 512p) | 0.007439 / 16/16 | 0.015965 / 14/16 | — |
+| `Meta-Llama-3.1-8B-Instruct-4bit` (`D=128`, 512p) | 0.000357 / 16/16 | 0.002480 / 16/16 | — |
+| `Qwen4-35B-A3B-abliterated-oQ4-mtp` dense (`D=256`, 512p) | 0.014568 / 16/16 | 0.023131 / 16/16 | 0.031757 / 15/16 |
+| `Qwen4-35B-A3B-abliterated-oQ4-mtp` sparse (`D=256`, 2304p) | 0.029585 / 16/16 | 0.041451 / 15/16 | 0.044124 / 13/16 |
+| `NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit` (`D=128`, 1024p) | 0.005621 / 16/16 | 0.011599 / 16/16 | 0.041815 / 16/16 |
+| `Qwen3.8-27B-4bit` (`D=256`, 512p) | 0.000519 / 16/16 | 0.003206 / 15/16 | 0.008314 / 16/16 |
+
+- **Long-context speed & Metal allocation (100% greedy match vs BF16 on all runs):**
+  - `Qwen3-0.6B-4bit` (8192p→64, 64/64): `1.26 → 0.85 GiB` (`q8`, `288.6 tok/s`) / `0.75 GiB` (`k8v4`, `277.4 tok/s`) vs BF16 `305.9 tok/s`.
+  - `Meta-Llama-3.1-8B-Instruct-4bit` (8192p→64, 64/64): `5.42 → 4.95 GiB` (`q8`, `85.0 tok/s`) / `4.84 GiB` (`k8v4`, `86.2 tok/s`) vs BF16 `91.4 tok/s`.
+  - `NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit` (16384p→48, 48/48): `q8` **120.8 tok/s** and `k8v4` **119.4 tok/s** vs BF16 `123.4 tok/s` (**2.16×** faster than `nvfp4` at `55.9 tok/s` via register-streaming split-K `kv_decode_stream_d128_*`).
+  - `Qwen4-35B-A3B-abliterated-oQ4-mtp` (8192p→48, 48/48): prefill `2048.2 → 1500.1 ms` (`q8`, **1.37×**) / `1509.1 ms` (`k8v4`, **1.36×**), decode `122.4 tok/s` vs `123.6 tok/s`.
+- **Host parking/restore & portable/MMA shaders:** Asymmetric `k8v4` host parking and restore matched unparked output bit-identically on `Qwen3-0.6B-4bit` (24.7 MiB), `NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit` (95.4 MiB), and `Qwen4-35B-A3B-abliterated-oQ4-mtp` (1,280p, 135.0 MiB). `stages-portable.metallib` and `stages-mma.metallib` both built with zero warnings and ran `q8` and `k8v4` on `Qwen3-0.6B-4bit` and `Qwen4-35B-A3B-abliterated-oQ4-mtp` (dense and sparse).
+
 ## Qwen4 verify kernels and TG-staged / group-64 INT8 prefill
 
 Measured on the 48 GiB M5 Max in paired fresh processes (`--no-autotune`)

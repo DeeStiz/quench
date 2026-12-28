@@ -11,6 +11,8 @@
 #ifndef QUENCH_MODEL_FAMILY_H
 #define QUENCH_MODEL_FAMILY_H
 
+#include "kv_cache.h"
+
 #include <stddef.h>
 #include <stdint.h>
 
@@ -50,8 +52,20 @@ enum {
   QD_CAP_LOOP_DEPTH = 8192u, // accepts --loop-depth (an ACE loop sidecar)
   QD_CAP_INT8_PREFILL = 32768u, // accepts --prefill int8 (src/int8_prefill.h)
   QD_CAP_SSD_EXPERTS = 65536u, // can read experts from the SSD (src/expert_store.h)
-  QD_CAP_PARK_DISK = 131072u // keeps parked prefixes on disk (--park-dir)
+  QD_CAP_PARK_DISK = 131072u, // keeps parked prefixes on disk (--park-dir)
+  QD_CAP_KV_Q8 = 262144u // accepts --kv-cache q8 and k8v4 (src/kv_cache.h)
 };
+
+// Whether a family capability mask supports KV precision mode (qd_kv_mode).
+static inline int qd_kv_supported(uint32_t caps, int mode) {
+  if (mode == QD_KV_BF16)
+    return 1;
+  if (mode == QD_KV_NVFP4)
+    return (caps & QD_CAP_NVFP4) != 0;
+  if (mode == QD_KV_Q8 || mode == QD_KV_K8V4)
+    return (caps & QD_CAP_KV_Q8) != 0;
+  return 0;
+}
 
 // Tokenizer behaviours that differ by family (tokenizer.json path only).
 enum {

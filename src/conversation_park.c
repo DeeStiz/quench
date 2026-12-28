@@ -35,7 +35,10 @@ static void transfer_state(const qd_park_store *st, qd_stage_data_fn data_fn,
     p = queue(&b, p, data_fn(l->logits), (size_t)l->vocab * 2u, restore);
     p = queue(&b, p, data_fn(l->token), sizeof(uint32_t), restore);
   }
-  size_t stride = (size_t)l->capacity * l->kv_row_bytes, n = (size_t)rows * l->kv_row_bytes;
+  size_t k_row = l->kv_row_bytes;
+  size_t v_row = l->kv_v_row_bytes ? l->kv_v_row_bytes : k_row;
+  size_t k_stride = (size_t)l->capacity * k_row, kn = (size_t)rows * k_row;
+  size_t v_stride = (size_t)l->capacity * v_row, vn = (size_t)rows * v_row;
   for (uint32_t v = 0; v < l->visits; ++v) {
     const qd_park_state *s = &l->state[v];
     if (s->kind == 'L') {
@@ -48,9 +51,9 @@ static void transfer_state(const qd_park_store *st, qd_stage_data_fn data_fn,
     } else if (rows) {
       unsigned char *k = data_fn(s->a), *vv = s->kind == 'C' ? NULL : data_fn(s->b);
       for (uint32_t h = 0; h < l->kv_heads; ++h) {
-        p = queue(&b, p, k + h * stride, n, restore);
+        p = queue(&b, p, k + h * k_stride, kn, restore);
         if (vv)
-          p = queue(&b, p, vv + h * stride, n, restore);
+          p = queue(&b, p, vv + h * v_stride, vn, restore);
       }
     }
   }
@@ -148,9 +151,12 @@ void qd_park_init(qd_park_store *st, const qd_park_layout *layout,
       st->rolling_bytes += layout->conv_bytes + layout->rec_bytes;
     else if (layout->state[v].kind == 'R')
       st->rolling_bytes += layout->state[v].a_bytes + layout->state[v].b_bytes;
-    else
+    else {
+      uint64_t k_row = layout->kv_row_bytes;
+      uint64_t v_row = layout->kv_v_row_bytes ? layout->kv_v_row_bytes : k_row;
       st->kv_bytes_per_row +=
-          (layout->state[v].kind == 'C' ? 1ull : 2ull) * layout->kv_heads * layout->kv_row_bytes;
+          (layout->state[v].kind == 'C' ? k_row : k_row + v_row) * layout->kv_heads;
+    }
 }
 
 void qd_park_free(qd_park_store *st) {
@@ -290,7 +296,7 @@ int qd_park_disk_key(const char *model_dir, const char *aux_dir,
                      uint32_t norm_flags, int matrix_prefill, uint32_t capacity, uint32_t chunk,
                      uint8_t key[32]) {
   char fmt[64];
-  snprintf(fmt, sizeof fmt, "%s-d%u-p%d-l%d-n%u%s", kv_cache_q4 ? "nvfp4" : "bf16",
+  snprintf(fmt, sizeof fmt, "%s-d%u-p%d-l%d-n%u%s", qd_kv_name(kv_cache_q4),
            loop_depth, loop_present != 0, loopres != 0, norm_flags,
            matrix_prefill ? "-mx" : "");
   return qp_model_namespace_hash("qwen3_5", fmt, 1, model_dir, aux_dir,

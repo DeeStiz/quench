@@ -169,10 +169,11 @@ static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
 }
 
 // One attention layer's caches at capacity c.
-static uint64_t attention_layer(uint64_t c, uint64_t unit, uint64_t *largest) {
-  uint64_t kv = qd_pg(2 * c * unit);
-  *largest = qd_max64(*largest, kv);
-  uint64_t bytes = 2 * kv + qd_pg(256 * c) + qd_pg(4 * c);
+static uint64_t attention_layer(uint64_t c, uint64_t k_unit, uint64_t v_unit,
+                                uint64_t *largest) {
+  uint64_t kv_k = qd_pg(2 * c * k_unit), kv_v = qd_pg(2 * c * v_unit);
+  *largest = qd_max64(*largest, qd_max64(kv_k, kv_v));
+  uint64_t bytes = kv_k + kv_v + qd_pg(256 * c) + qd_pg(4 * c);
   if (c / 4 > 512) { // sparse attention's BF16 block bank (fused pool_normalize_bank)
     uint64_t w = qd_round_up((c + 3) / 4, 32);
     bytes += qd_pg(256 * w);
@@ -369,7 +370,7 @@ static int builder_scratch(const qd_plan_source *s, const qd_plan_settings *o,
   if (!qd_model_rows_mtp(m, o->verifier, o->depth, batch, o->nvfp4))
     qd_model_matrix_verify(m, o->verifier && !strcmp(o->verifier, "matrix"));
   if (o->nvfp4)
-    qd_model_quant_kv(m, 1);
+    qd_model_quant_kv(m, o->nvfp4);
   if (batch)
     qd_model_deferred_delta(m, 1);
   qd_model_own_state(m, batch);
@@ -538,11 +539,13 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
     snprintf(error, size, "%s: config.json has no layer_types", s->directory);
     return -1;
   }
-  uint64_t c = o->capacity, k = o->chunk, unit = o->nvfp4 ? 160 : 512, largest = 0;
-  p->kv = attention * attention_layer(c, unit, &largest);
+  uint64_t c = o->capacity, k = o->chunk, largest = 0;
+  uint64_t k_unit = qd_kv_k_row_bytes(o->nvfp4, 256u);
+  uint64_t v_unit = qd_kv_v_row_bytes(o->nvfp4, 256u);
+  p->kv = attention * attention_layer(c, k_unit, v_unit, &largest);
   uint64_t ignored = 0;
   p->per_position =
-      (attention * attention_layer(c + 1024, unit, &ignored) - p->kv + 1023) / 1024;
+      (attention * attention_layer(c + 1024, k_unit, v_unit, &ignored) - p->kv + 1023) / 1024;
   p->largest_buffer = qd_max64(p->largest_buffer, largest);
 
   int snapshots = o->depth || o->dflash_dir;

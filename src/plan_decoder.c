@@ -68,15 +68,23 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   if (qd_decoder_config_load(s->directory, &c, error, size) ||
       qd_decoder_check_tensors(&c, s->checkpoint, error, size))
     return -1;
-  if (o->nvfp4) {
-    snprintf(error, size, "this model requires --kv-cache bf16");
+  if (!qd_decoder_kv_supported(&c, o->nvfp4)) {
+    snprintf(error, size,
+             o->nvfp4 == QD_KV_Q8 || o->nvfp4 == QD_KV_K8V4
+                 ? "this checkpoint requires --kv-cache bf16 (quantized KV needs GQA head_dim 128)"
+                 : "this model requires --kv-cache bf16");
     return -1;
   }
   p->max_capacity = (uint32_t)qd_min64(c.max_positions, p->max_capacity);
   uint32_t cap = o->capacity, chunk = o->chunk < cap ? o->chunk : cap;
-  for (uint32_t i = 0; i < qd_decoder_caches(&c) * c.layers; ++i)
-    qd_plan_add(p, &p->kv, qd_pg(qd_decoder_cache_bytes(&c, cap)));
-  p->per_position = (uint64_t)c.layers * qd_decoder_caches(&c) * qd_decoder_cache_row(&c);
+  uint64_t k_row = qd_decoder_cache_k_row(&c, o->nvfp4);
+  uint64_t v_row = qd_decoder_cache_v_row(&c, o->nvfp4);
+  for (uint32_t i = 0; i < c.layers; ++i) {
+    qd_plan_add(p, &p->kv, qd_pg((uint64_t)cap * k_row));
+    if (!c.latent)
+      qd_plan_add(p, &p->kv, qd_pg((uint64_t)cap * v_row));
+  }
+  p->per_position = (uint64_t)c.layers * (k_row + v_row);
   bool verify = o->copy_gram && o->batch_verify;
   uint32_t rows = verify ? QD_DECODER_VERIFY_ROWS : 1u;
   qd_plan_add(p, &p->state, qd_pg((uint64_t)rows * c.vocab * 2u));
@@ -90,6 +98,7 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   int st = -1;
   if (g && ops) {
     g->c = c;
+    g->kv_mode = o->nvfp4;
     g->capacity = cap;
     qd_plan_counter counter = {0};
     g->scratch = qd_plan_pool(&counter, 0);

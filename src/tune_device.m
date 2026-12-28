@@ -231,18 +231,18 @@ static NSString *modelPath(NSString *model, NSString *key) {
 
 static NSString *sibling(NSString *file);
 static NSDictionary *modelTune(NSString *model, NSString *key, BOOL deep,
-                               NSString *draft, BOOL nvfp4);
+                               NSString *draft, int kv_mode);
 
 // Version model probes separately from the device-only kernel measurements.
 // Bump when an automatic verifier change can alter timings or token IDs.
 static const unsigned kModelPolicyVersion = 2;
 
-static NSString *modelKey(NSString *key, BOOL nvfp4) {
+static NSString *modelKey(NSString *key, int kv_mode) {
   if (!key)
     return nil;
   const char *route = getenv("QUENCH_QWEN4_VERIFY");
-  return [NSString stringWithFormat:@"%@-%@-policy%u-%s-%@",
-                                   key, nvfp4 ? @"nvfp4" : @"bf16",
+  return [NSString stringWithFormat:@"%@-%s-policy%u-%s-%@",
+                                   key, qd_kv_name(kv_mode),
                                    kModelPolicyVersion, route ? "explicit" : "auto",
                                    route ? (@(route) ?: @"invalid") : @""];
 }
@@ -278,8 +278,8 @@ void tune_apply(tune_options options, const char *model, const char *library,
     }
     engine->park_bytes = tune_park(
         engine->park_bytes, NSProcessInfo.processInfo.physicalMemory, options);
-    BOOL nvfp4 = engine->kv_cache_q4;
-    NSString *key = modelKey(obj[@"key"], nvfp4);
+    int kv_mode = engine->kv_cache_q4;
+    NSString *key = modelKey(obj[@"key"], kv_mode);
     NSDictionary *modelPlan = readProfile(modelPath(@(model), key));
     // Only the server pays for first-use prefill probes. A generator is also
     // the probe executable and must never recursively launch calibration.
@@ -292,7 +292,7 @@ void tune_apply(tune_options options, const char *model, const char *library,
                         .stringByResolvingSymlinksInPath] &&
         [NSFileManager.defaultManager
             isExecutableFileAtPath:sibling(@"quench-generate")]) {
-      modelPlan = modelTune(@(model), key, NO, nil, nvfp4);
+      modelPlan = modelTune(@(model), key, NO, nil, kv_mode);
     }
     if ([modelPlan[@"key"] isEqual:key] && !options.depth_set) {
       // Deep probes use the automatic objective and inherit explicit
@@ -341,7 +341,7 @@ void tune_apply(tune_options options, const char *model, const char *library,
             @"slope" : @(qd_plan.slope ?: .082),
             @"mtp_depth" : @(engine->depth),
             @"dflash_cap" : @(engine->dflash_max_rows),
-            @"kv_cache" : nvfp4 ? @"nvfp4" : @"bf16",
+            @"kv_cache" : @(qd_kv_name(kv_mode)),
             @"park_bytes" : @(engine->park_bytes),
             @"model_profile" : modelPlan ?: @{}
           },
@@ -641,7 +641,7 @@ void tune_optimize(qd_arch arch, tune_options options, const char *dir, const ch
 }
 
 static NSDictionary *probe(NSString *model, int chunk, NSArray *ids, int tokens,
-                           NSArray *mode, BOOL nvfp4, NSNumber *slope) {
+                           NSArray *mode, int kv_mode, NSNumber *slope) {
   NSTask *task = [NSTask new];
   task.executableURL = [NSURL fileURLWithPath:sibling(@"quench-generate")];
   NSMutableArray *args = [@[
@@ -649,7 +649,7 @@ static NSDictionary *probe(NSString *model, int chunk, NSArray *ids, int tokens,
     @"--tokens", @(tokens).stringValue
   ] mutableCopy];
   [args addObjectsFromArray:mode];
-  [args addObjectsFromArray:@[ @"--kv-cache", nvfp4 ? @"nvfp4" : @"bf16" ]];
+  [args addObjectsFromArray:@[ @"--kv-cache", @(qd_kv_name(kv_mode)) ]];
   [args addObject:@"--ids"];
   for (NSNumber *token in ids)
     [args addObject:token.stringValue];
@@ -680,7 +680,7 @@ static NSDictionary *probe(NSString *model, int chunk, NSArray *ids, int tokens,
 // Explicit model calibration runs fresh generators serially. The parent
 // stage is closed before child creation. Pin chunk to prevent recursion.
 static BOOL qualifyDrafts(NSString *model, NSString *draft,
-                          NSMutableDictionary *out, BOOL nvfp4) {
+                          NSMutableDictionary *out, int kv_mode) {
   // Fixed token fixtures from tools/adapter_bench.py (Qwen4 code and reason).
   NSArray *prompts = @[
     @[
@@ -703,7 +703,7 @@ static BOOL qualifyDrafts(NSString *model, NSString *draft,
   NSMutableArray *reference = [NSMutableArray array];
   NSArray *plain = @[ @"--mtp", @"0" ];
   for (NSArray *ids in prompts) {
-    NSDictionary *r = probe(model, 2048, ids, 128, plain, nvfp4, nil);
+    NSDictionary *r = probe(model, 2048, ids, 128, plain, kv_mode, nil);
     if (!r)
       return NO;
     [reference addObject:r[@"generated_ids"]];
@@ -720,7 +720,7 @@ static BOOL qualifyDrafts(NSString *model, NSString *draft,
     BOOL exact = YES;
     for (int i = 0; i < 2; ++i) {
       NSDictionary *r =
-          probe(model, 2048, prompts[i], 128, mode, nvfp4, draft ? @82 : nil);
+          probe(model, 2048, prompts[i], 128, mode, kv_mode, draft ? @82 : nil);
       if (!r)
         return NO;
       exact &= [reference[i] isEqual:r[@"generated_ids"]];
@@ -750,7 +750,7 @@ static BOOL qualifyDrafts(NSString *model, NSString *draft,
       BOOL same = YES;
       for (int i = 0; i < 2; i++) {
         NSDictionary *r =
-            probe(model, 2048, prompts[i], 128, mode, nvfp4, slope);
+            probe(model, 2048, prompts[i], 128, mode, kv_mode, slope);
         if (!r)
           return NO;
         same &= [reference[i] isEqual:r[@"generated_ids"]];
@@ -768,7 +768,7 @@ static BOOL qualifyDrafts(NSString *model, NSString *draft,
 }
 
 static NSDictionary *modelTune(NSString *model, NSString *key, BOOL deep,
-                               NSString *draft, BOOL nvfp4) {
+                               NSString *draft, int kv_mode) {
   int steps = deep ? 3 : 1, tokens = deep ? 64 : 16;
   NSMutableDictionary *out = [@{@"key" : key} mutableCopy];
   NSArray *goals = @[ @"auto", @"latency", @"throughput", @"memory" ];
@@ -783,7 +783,7 @@ static NSDictionary *modelTune(NSString *model, NSString *key, BOOL deep,
     BOOL valid = YES;
     for (int j = 0; j < steps; ++j) {
       NSDictionary *r =
-          probe(model, chunk, ids, tokens, @[ @"--mtp", @"0" ], nvfp4, nil);
+          probe(model, chunk, ids, tokens, @[ @"--mtp", @"0" ], kv_mode, nil);
       if (!r)
         return nil;
       if (!reference)
@@ -807,11 +807,11 @@ static NSDictionary *modelTune(NSString *model, NSString *key, BOOL deep,
         out[goals[g]] = @(chunk);
       }
   }
-  if (deep && !qualifyDrafts(model, nil, out, nvfp4))
+  if (deep && !qualifyDrafts(model, nil, out, kv_mode))
     return nil;
   if (draft) {
     NSString *identity = modelPath(draft, key).lastPathComponent;
-    if (!identity || !qualifyDrafts(model, draft, out, nvfp4))
+    if (!identity || !qualifyDrafts(model, draft, out, kv_mode))
       return nil;
     out[@"drafter"] = identity;
   }
@@ -866,7 +866,7 @@ int tune_command(int argc, char **argv) {
       printJSON(report, stdout);
       return 0;
     }
-    BOOL nvfp4 = tune_default_nvfp4();
+    int kv_mode = tune_default_nvfp4();
     BOOL show = NO, refresh = NO, deep = NO, explain = NO, json = NO;
     NSString *model = nil, *draft = nil;
     const char *asked = NULL;
@@ -880,10 +880,8 @@ int tune_command(int argc, char **argv) {
         char path[PATH_MAX];
         draft = @(qd_model_dir(argv[++i], path, sizeof path));
       } else if (!strcmp(argv[i], "--kv-cache") && i + 1 < argc) {
-        const char *kv = argv[++i];
-        if (strcmp(kv, "nvfp4") && strcmp(kv, "bf16"))
+        if (qd_kv_parse(argv[++i], &kv_mode))
           return 2;
-        nvfp4 = !strcmp(kv, "nvfp4");
       } else if (!strcmp(argv[i], "--deep"))
         deep = YES;
       else if (!strcmp(argv[i], "--refresh"))
@@ -908,7 +906,7 @@ int tune_command(int argc, char **argv) {
         return 2;
       }
     }
-    tune_report text = {.explain = explain, .nvfp4 = nvfp4, .now = time(NULL)};
+    tune_report text = {.explain = explain, .nvfp4 = kv_mode, .now = time(NULL)};
     NSDictionary *obj = profile(sibling(@"stages.metallib"), refresh || deep,
                                 deep, show, &text.origin);
     if (!obj) {
@@ -922,16 +920,16 @@ int tune_command(int argc, char **argv) {
     }
     NSMutableDictionary *report = [obj mutableCopy];
     if (model) {
-      NSString *key = modelKey(obj[@"key"], nvfp4);
+      NSString *key = modelKey(obj[@"key"], kv_mode);
       NSDictionary *m = show ? readProfile(modelPath(model, key))
-                             : modelTune(model, key, deep, draft, nvfp4);
+                             : modelTune(model, key, deep, draft, kv_mode);
       qd_model_name(model.fileSystemRepresentation, name, sizeof name);
       if (!m) {
         if (show)
           fprintf(stderr,
                   "%s is not tuned yet with this cache. Run "
                   "quench tune --model %s --kv-cache %s.\n",
-                  name, asked, nvfp4 ? "nvfp4" : "bf16");
+                  name, asked, qd_kv_name(kv_mode));
         else
           fprintf(stderr, "Could not measure %s.\n", name);
         return 1;

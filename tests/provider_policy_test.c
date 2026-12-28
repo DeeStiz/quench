@@ -105,6 +105,25 @@ int main(void) {
                        QD_CAP_PARK | QD_CAP_COPIES | QD_CAP_DFLASH));
   assert(mg->think_temp == 1.0f && mg->think_top_p == 0.95f && mg->think_top_k == 64u);
 
+  // 4. Quantized KV cache parsing, row layouts and capability gates.
+  int kv_mode = -1;
+  assert(!qd_kv_parse("bf16", &kv_mode) && kv_mode == QD_KV_BF16);
+  assert(!qd_kv_parse("nvfp4", &kv_mode) && kv_mode == QD_KV_NVFP4);
+  assert(!qd_kv_parse("q8", &kv_mode) && kv_mode == QD_KV_Q8);
+  assert(!qd_kv_parse("k8v4", &kv_mode) && kv_mode == QD_KV_K8V4);
+  assert(qd_kv_parse("fp8", &kv_mode) != 0);
+  assert(qd_kv_k_row_bytes(QD_KV_Q8, 128) == 136u && qd_kv_v_row_bytes(QD_KV_Q8, 128) == 136u);
+  assert(qd_kv_k_row_bytes(QD_KV_K8V4, 128) == 136u && qd_kv_v_row_bytes(QD_KV_K8V4, 128) == 80u);
+  assert(qd_kv_k_row_bytes(QD_KV_Q8, 256) == 272u && qd_kv_v_row_bytes(QD_KV_K8V4, 256) == 160u);
+  assert(qd_kv_supported(qd_capabilities(QD_ARCH_QWEN4), QD_KV_Q8) &&
+         qd_kv_supported(qd_capabilities(QD_ARCH_QWEN4), QD_KV_K8V4) &&
+         qd_kv_supported(qd_capabilities(QD_ARCH_NEMOTRON_H), QD_KV_Q8) &&
+         qd_kv_supported(qd_capabilities(QD_ARCH_QWEN35), QD_KV_K8V4) &&
+         qd_kv_supported(qd_capabilities(QD_ARCH_LLAMA), QD_KV_Q8) &&
+         qd_kv_supported(qd_capabilities(QD_ARCH_QWEN3), QD_KV_K8V4) &&
+         !qd_kv_supported(qd_capabilities(QD_ARCH_GEMMA4), QD_KV_Q8) &&
+         !qd_kv_supported(qd_capabilities(QD_ARCH_INKLING2), QD_KV_Q8));
+
   puts("provider_policy_test: all checks passed");
   return 0;
 }

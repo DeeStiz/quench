@@ -704,7 +704,7 @@ int q4_park_disk_key(const char *model_dir, const char *dflash_dir,
   int use_df = dflash_dir && dflash_dir[0];
   char fmt[128];
   snprintf(fmt, sizeof fmt, "%s-%s-d%u-b%d-v%u-m%d-p%d-sc%u-%s",
-           kv_cache_q4 ? "nvfp4" : "bf16",
+           qd_kv_name(kv_cache_q4),
            use_df ? "df" : (depth ? "mtp" : "plain"), depth,
            batch_verify != 0, vocab_limit, masked_attention != 0,
            prime_parts != 0, short_chunk, verifier);

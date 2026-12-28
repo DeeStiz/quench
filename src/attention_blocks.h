@@ -14,6 +14,7 @@
 // block t channel 4 * c + t. A lane then reads 8 consecutive channels of a key.
 #include "matrix_blocks.h"
 #include "nvfp4.h"
+#include "kv_q8.h"
 
 // Keys or values of one head, DIM channels each. load() returns 8 channels from
 // a multiple of 8.
@@ -31,6 +32,13 @@ struct CacheNVFP4 {
     device const uchar *row = base + key * NVFP4_ROW_BYTES;
     return nvfp4_decode8_h(*(device const uint *)(row + channel / 2),
                            *(device const half *)(row + 128 + channel / 16 * 2));
+  }
+};
+struct CacheQ8 {
+  enum { DIM = 256 };
+  device const uchar *base;
+  vec<half, 8> load(uint key, uint channel) const {
+    return kv_q8_load8_h(base + ulong(key) * KV_Q8_ROW_BYTES, channel, 256u);
   }
 };
 
@@ -173,8 +181,9 @@ inline void score_part(device const B *query, SOURCE source, CACHE keys,
 // query(row) is the offset of a row's channels, key(i) the cache row of the
 // i-th key, visible(row) the first key that a row sees and the one after its
 // last, and block_end(block) the furthest that a row of the block sees.
-template <uint ROWS, uint PARTS, uint KEYS, uint CHANNELS, typename SOURCE, typename CACHE>
-inline void attend(device const B *query, CACHE keys, CACHE values, SOURCE source,
+template <uint ROWS, uint PARTS, uint KEYS, uint CHANNELS, typename SOURCE, typename KCACHE,
+          typename VCACHE>
+inline void attend(device const B *query, KCACHE keys, VCACHE values, SOURCE source,
                    uint first, uint limit, float scale, uint2 at, uint sg,
                    threadgroup Window<ROWS, PARTS, KEYS> &window,
                    thread Attention<ROWS, CHANNELS> &sums) {
@@ -187,7 +196,7 @@ inline void attend(device const B *query, CACHE keys, CACHE values, SOURCE sourc
     sums.denom[r] = 0;
   }
   for (; first < limit; first += PARTS * KEYS * 8) {
-    for (uint i = sg; i < ROWS * PARTS; i += CACHE::DIM / 32 / CHANNELS)
+    for (uint i = sg; i < ROWS * PARTS; i += KCACHE::DIM / 32 / CHANNELS)
       score_part<KEYS>(query, source, keys, scale, i / PARTS, i % PARTS,
                        first + i % PARTS * KEYS * 8, at, window);
     threadgroup_barrier(mem_flags::mem_threadgroup);

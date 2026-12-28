@@ -510,8 +510,11 @@ static int serve_main(int argc, char **argv) {
         given.capacity = (uint32_t)strtoul(v, NULL, 10), asked = 1;
       else if (!strcmp(argv[i], "--chunk"))
         given.chunk = (uint32_t)strtoul(v, NULL, 10);
-      else if (!strcmp(argv[i], "--kv-cache"))
-        given.kv_nvfp4 = !strcmp(v, "nvfp4");
+      else if (!strcmp(argv[i], "--kv-cache")) {
+        int kv;
+        if (!qd_kv_parse(v, &kv))
+          given.kv_nvfp4 = kv;
+      }
       else if (!strcmp(argv[i], "--prefill")) {
         qd_prefill prefill;
         if (!qd_prefill_parse(v, &prefill)) // the server reports a bad value

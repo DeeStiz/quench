@@ -361,17 +361,20 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
     return -1;
   }
   if (o->nvfp4 && hd != 256) {
-    snprintf(error, size, "%s: NVFP4 KV needs head_dim 256 (this checkpoint has %llu)",
-             s->directory, (unsigned long long)hd);
+    snprintf(error, size, "%s: %s KV needs head_dim 256 (this checkpoint has %llu)",
+             s->directory, qd_kv_display(o->nvfp4), (unsigned long long)hd);
     return -1;
   }
-  // Cached rows (src/qwen35.c alloc_state): BF16, or NVFP4 (D / 2 + D / 8).
+  // Cached rows (src/qwen35.c alloc_state): BF16, NVFP4, Q8 or K8V4.
   uint32_t k = qd_work_rows(o->chunk, verifies(o) ? Q35_VERIFY_ROWS : 1u, o->capacity);
-  uint64_t c = o->capacity, row = o->nvfp4 ? hd / 2 + hd / 8 : hd * 2;
-  uint64_t layer_kv = qd_pg(nkv * c * row);
-  p->kv = 2 * full * layer_kv;
-  p->per_position = 2 * full * nkv * row;
-  p->largest_buffer = qd_max64(p->largest_buffer, layer_kv);
+  uint64_t c = o->capacity;
+  uint64_t k_row = qd_kv_k_row_bytes(o->nvfp4, (uint32_t)hd);
+  uint64_t v_row = qd_kv_v_row_bytes(o->nvfp4, (uint32_t)hd);
+  uint64_t layer_k = qd_pg(nkv * c * k_row);
+  uint64_t layer_v = qd_pg(nkv * c * v_row);
+  p->kv = full * (layer_k + layer_v);
+  p->per_position = full * nkv * (k_row + v_row);
+  p->largest_buffer = qd_max64(p->largest_buffer, qd_max64(layer_k, layer_v));
   p->state = linear * (qd_pg((kernel - 1) * (2 * kh * kd + vh * vd) * 2) +
                        qd_pg(vh * vd * kd * 4)) +
              2 * qd_pg(4 * k) + qd_pg(256) + qd_pg(2 * vocab) +
