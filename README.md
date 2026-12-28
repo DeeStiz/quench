@@ -75,7 +75,12 @@ hf download audreyt/Qwen4-35B-A3B-DFlash2-r12 --local-dir ~/.quench/models/Qwen4
 quench serve Qwen4-35B-A3B-abliterated-oQ4-mtp
 ```
 
-**Muse Glimmer 30B · Quench4** is a mixed-precision version that you [build yourself](docs/quench4.md) from Meta's original weights. There is no download of the finished model. The conversion needs the 59.5 GB original, about 20 GiB of free space, a source checkout and Python with MLX, and took 22 minutes on an M5 Max. In [one test](docs/experiments.md#comparing-the-full-distributions) its next-token scores were closer to the original's than those of Meta's INT4 files. With a draft model it wrote 128 tokens per second on five short prompts, against 116 for INT4, and takes 2 GiB more memory.
+**Muse Glimmer 1.5 30B · Quench4** is a mixed-precision version of Meta's model. [Download the weights from Hugging Face](https://huggingface.co/DeeStiz/Muse-Glimmer-1.5-30B-Quench4) (18.95 GiB) or [build them from the original](docs/quench4.md#build-from-the-original-weights) (22 minutes on an M5 Max). In [one test](docs/experiments.md#comparing-the-full-distributions) its next-token scores were closer to the original's than those of Meta's INT4 files. With a draft model it wrote 128 tokens per second on five short prompts, against 116 for INT4, and takes 2 GiB more memory.
+
+```sh
+hf download DeeStiz/Muse-Glimmer-1.5-30B-Quench4
+quench run DeeStiz/Muse-Glimmer-1.5-30B-Quench4
+```
 
 ## What else it does
 
