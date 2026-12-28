@@ -583,6 +583,34 @@ for per-width GPU timings. Keep these runs separate. Graph selection
 counts include speculative encodings and can differ from executed
 block counts.
 
+### Measuring narrow DeltaNet kernels
+
+Use the same Qwen4 checkpoint, DFlash2 draft and [eight prompts](#narrow-qwen4-verification)
+for both builds. Keep each generator, server and Metal library together.
+In a separate process per candidate, compare the two kernels in one
+library. Use 30 layers with independent buffers and a barrier before
+each dispatch. Check the outputs and both state buffers byte for byte
+after four warmups and again after 20 timed pairs in alternating order.
+
+For convolution, dispatch one SIMD group per head and row. Each row
+reads its four inputs from the previous three rows followed by the
+current block. Only the last row writes the next history. Check every
+saved window against the unfused operations. For the deferred scan,
+assign two or four adjacent value channels to one SIMD group. Keep
+the key lanes, reduction order and FP32 state. Replay 0, 1, 3 or 7
+accepted rows, averaging the four GPU times for each build and pair
+before computing the median paired change. In the [kernel results](../benchmarks/qwen4-delta-kernels-2026-12-28.csv)
+these averages have `prior=mean`. Test rollback separately against
+two consecutive scans.
+
+The December 28 trial advanced kernels with at least 3% median
+savings and 14 wins in 20 clean pairs at both widths. Warm each
+prompt once on stock. Alternate which build starts by prompt and
+reverse the order for each repeat. Compare all generated IDs and
+draft counters. Report the non-copy results in both launch orders.
+Keep the per-width profiles and any serialized dispatch traces out
+of throughput measurements.
+
 ### Comparing Qwen4 draft checkpoints
 
 Use the [router settings](#running-the-qwen4-draft-router). Supply

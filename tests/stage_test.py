@@ -367,6 +367,64 @@ class StageTest(unittest.TestCase):
                     np.testing.assert_array_equal(actual_state[row], d.read(state_ref, (32, 128, 128), np.float32))
                     np.testing.assert_array_equal(actual_out[row], d.read(out_ref, (4096,), np.uint16))
 
+    def test_fused_convolution_preserves_every_checkpoint(self):
+        d = self.d
+        rng = np.random.default_rng(1710)
+
+        def inputs(shape):
+            values = rng.standard_normal(shape, dtype=np.float32) * .1
+            return d.upload(truncated_bf16(values))
+
+        for rows in (3, 4):
+            with self.subTest(rows=rows):
+                args = [inputs((rows, 8192)), inputs((3, 8192)), inputs((8192, 4))]
+                sizes = [rows * 8192, 3 * 8192, rows * 3 * 8192]
+                want, got = ([d.alloc(n * 2) for n in sizes] for _ in range(2))
+                d.flat("causal_conv_checkpoints", [*args, *want], rows * 8192, rows)
+                d.op("delta_qk", [want[0]], [], (32, rows, 1))
+                d.op("causal_conv_qk", [*args, *got], [rows, 1], (64, 1, 1))
+                d.run()
+                for actual, expected, n in zip(got, want, sizes):
+                    np.testing.assert_array_equal(d.read(actual, (n,), np.uint16),
+                                                  d.read(expected, (n,), np.uint16))
+
+    def test_deferred_scan_preserves_anchor_and_next_state(self):
+        d = self.d
+        rng = np.random.default_rng(797)
+        shape = (32, 128, 128)
+
+        def inputs(rows):
+            values = rng.standard_normal((rows, 8192), dtype=np.float32) * .05
+            gates = rng.uniform([.7, .1], [1., .9], size=(rows, 32, 2)).astype(np.float32)
+            return [d.upload(truncated_bf16(values)), d.upload(gates)]
+
+        prior = inputs(7)
+        for rows in (3, 4):
+            current = inputs(rows)
+            for replay in (0, 1, 2, 7):
+                with self.subTest(rows=rows, replay=replay):
+                    state = rng.standard_normal(shape, dtype=np.float32) * .02
+                    anchor = d.upload(state)
+                    if replay:
+                        seed, anchor = anchor, d.alloc(state.nbytes)
+                        d.op("delta_scan", [*prior, seed, anchor, d.alloc(replay * 4096 * 2)],
+                             [replay], (128, 32, 1))
+                    end, ref = d.alloc(state.nbytes), d.alloc(rows * 4096 * 2)
+                    d.op("delta_scan", [*current, anchor, end, ref], [rows], (128, 32, 1))
+                    # A rejection leaves the old anchor in the alternate bank.
+                    cur, alt = d.upload(state), d.alloc(state.nbytes)
+                    if replay:
+                        cur, alt = alt, cur
+                    out = d.alloc(rows * 4096 * 2)
+                    d.op("delta_scan_deferred", [*prior, *current, cur, alt, out],
+                         [rows, replay], (128, 32, 1))
+                    d.run()
+                    for got, want in ((cur, anchor), (alt, end)):
+                        np.testing.assert_array_equal(d.read(got, shape, np.uint32),
+                                                      d.read(want, shape, np.uint32))
+                    np.testing.assert_array_equal(d.read(out, (rows, 4096), np.uint16),
+                                                  d.read(ref, (rows, 4096), np.uint16))
+
     def test_short_projections_match_reference(self):
         d = self.d
         rng = np.random.default_rng(125)

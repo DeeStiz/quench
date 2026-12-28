@@ -18,7 +18,10 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))  # shared tools
 from bench_loader import mapped_spans
 from checkpoint_weights import file_extent
-from native_stages import AttentionCache, Device, Stage, VERIFY_ROWS, masked_attention_partitions, tiles
+from native_stages import AttentionCache, Device, GGML_FORMATS, Stage, VERIFY_ROWS, masked_attention_partitions, tiles
+
+
+STAGED_FORMATS = (*GGML_FORMATS, "q3", "q4", "q5", "q6", "q8")
 
 
 class BoundTensor(ct.Structure):
@@ -239,23 +242,28 @@ class ForwardDevice(Device):
         *(f"hc_window_up8_mix_fast_r{r}" for r in range(1, 9)),
         *(f"moe_shared_down_r{r}" for r in range(1, 9)),
         *(f"moe_shared_down_q4_r{r}" for r in range(1, 9)),
-        "moe_routed_down_combine",
+        "moe_routed_down_combine", "moe_routed_down_parallel", "qt_hc_up", "qt_shared_down",
+        *(f"moe_routed_down_{op}_{fmt}" for fmt in GGML_FORMATS for op in ("combine", "parallel")),
         "hc_up_combine", "vocab_embed_q8", "vocab_project_q6", "vocab_project_q6_three", "vocab_project_q6_four", "vocab_project_q6_n_5",
         "vocab_project_q6_n_6", "vocab_project_q6_n_7", "vocab_project_q6_n_8", "vocab_project_q6_nax", "vocab_project_q6_wide",
         # Large-row prefill projections.
-        "affine_staged_q4", "affine_staged_q6", "affine_staged_q8", "affine_staged_q4_rows128",
+        *(f"affine_staged_{fmt}" for fmt in STAGED_FORMATS),
+        "affine_staged_q4_rows128",
         "affine_staged_q8_rows128",
         "affine_projection", "hc_prefill_inject_q8",
     ), (1, 2, 3)) | {
         **dict.fromkeys((*(f"hc_window_down8_inject_r{r}" for r in range(1, 9)),
                          *(f"moe_shared_glu_r{r}" for r in range(1, 9)),
                          *(f"moe_shared_glu_q4_r{r}" for r in range(1, 9)),
-                         "moe_routed_glu"), range(1, 7)),
+                         *(f"moe_routed_glu_{fmt}" for fmt in GGML_FORMATS),
+                         "moe_routed_glu", "qt_hc_down"), range(1, 7)),
         "weight_touch": (0,), "moe_one_glu": range(1, 13),
         "moe_one_down": range(1, 7), "affine": (0, 1, 2),
         "affine_q8_vec": (0, 1, 2),
         "affine_staged_q4_glu": (1, 2, 3, 7, 8, 9),
-        "affine_staged_q4_glu_dual32": (1, 2, 3, 7, 8, 9),
+        "affine_staged_q4_glu_dense32": (1, 2, 3, 7, 8, 9),
+        **{f"affine_staged_{fmt}_glu_dual32": (1, 2, 3, 7, 8, 9)
+           for fmt in STAGED_FORMATS},
         **{f"tq_{op}_{w}": (1,) for op in ("product", "batch")
            for w in (16, 20, 24, 28, 32, 40, 48)},
         "delta_qkv_z": range(1, 7),

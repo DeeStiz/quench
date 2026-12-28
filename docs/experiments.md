@@ -2096,6 +2096,83 @@ One greedy completion at each length retrieved the six-digit inventory number fo
 
 LastKV counts distinct tensor storage in the cache at chunk boundaries. The comparison counts 32 layers × 8 KV heads × 128 channels × two BF16 tensors per position. Both exclude weights and temporary memory. Loading took 6.35 s. Prefill covers the synchronized forward pass with input IDs on the GPU. Decode times just nine more IDs after the first. No swapouts during this reference run. These are single observations in PyTorch. The memory warrants a native experiment, but this one lookup leaves broader retrieval quality, chat, tool use and contexts beyond 32K untested.
 
+## Narrow Qwen4 DeltaNet verification
+
+**Keep the rolling convolution and the existing deferred scan.**
+On December 28, 2026, running the convolution rows in parallel saved
+about 0.03 ms across the 30 DeltaNet layers in isolation. Over 27
+[paired non-copy runs](../benchmarks/qwen4-delta-2026-12-28.csv),
+stock decoded 235.21 IDs/s and parallel decoded 234.97. Parallel won
+10 of 13 pairs when it ran second (+1.02% pooled) and 2 of 14 when
+it ran first (−1.16%). The second launch won 22 of the 27 pairs.
+
+| Warm decode | Pairs | Stock IDs/s | Parallel IDs/s | Parallel wins |
+| --- | ---: | ---: | ---: | ---: |
+| Coding | 12 | 293.87 | 292.84 | 5 |
+| Reasoning | 7 | 292.81 | 288.83 | 2 |
+| Prose | 8 | 159.84 | 160.98 | 5 |
+| Repeated text | 4 | 965.12 | 965.64 | 2 |
+
+The 48 GiB M5 Max ran macOS 27.3. Both builds used `2e70632f2766`,
+`Qwen4-35B-A3B-abliterated-oQ4-mtp`, DFlash2 r12 capped at eight
+rows, BF16 KV and prefill, and the [router settings](#routing-trial-inputs).
+Only fast deferred verification at three and four rows used the new
+grid. We warmed each prompt once, alternated fresh processes and
+reversed launch order for each repeat. Rates pool 256 IDs per run
+over decode wall seconds after the first ID. The time guard stopped
+the last launch after a cooling delay. Exclude its unmatched stock
+run on the cube proof, marked `paired=0`. The first two complete
+rounds gave 238.93 and 237.96 non-copy IDs/s. Keeping only pairs
+with a reverse-order repeat on the same prompt left 26 non-copy
+pairs at 232.55 and 232.58 IDs/s.
+
+Across those 27 pairs, stock and parallel averaged 1,088.38 and
+1,089.50 ms of decode wall time, including 1,035.56 and 1,036.54 ms
+on the GPU. Whole-process CPU time averaged 841.23 and 831.59 ms.
+Peak process memory stayed below 1,217 MB. Metal allocated 21,910 to
+21,972 MB depending on the prompt, identical within each pair.
+The counters overlap. All 79 DFlash2 generator launches had
+nominal thermal endpoints, normal memory pressure and no swap-outs.
+
+### Kernel and pass timings
+
+The [isolated trials](../benchmarks/qwen4-delta-kernels-2026-12-28.csv)
+compared a SIMD group per head and row (`rows`) with a group per head,
+and two or four value channels per SIMD group (`pair` and `quad`)
+with one in the deferred scan. Each candidate matched the reference
+outputs and states byte for byte. Only convolution cleared the
+[screening criteria](benchmarks.md#measuring-narrow-deltanet-kernels)
+at both widths.
+
+| Median paired GPU time saved | Three rows | Wins / 20 | Four rows | Wins / 20 |
+| --- | ---: | ---: | ---: | ---: |
+| Parallel convolution | 32.96% | 20 | 39.11% | 19 |
+| Two value channels | 1.94% | 14 | −3.38% | 6 |
+| Four value channels | 2.49% | 12 | 3.69% | 15 |
+
+In four separate prose profiles per build, mean verification GPU time
+fell from 9.990 to 9.822 ms for 196 three-row blocks and from 10.643
+to 10.532 ms for 186 four-row blocks. The advantage did not hold
+across both launch orders in ordinary decoding. All 7,967 paired
+warm IDs and 1,028 profiled IDs matched, as did the draft counts.
+Default depth-two MTP also matched on 129 reasoning IDs.
+
+### Coding and tool checks
+
+The [HTTP runs](../benchmarks/qwen4-delta-http-2026-12-28.csv) matched
+all 2,790 output IDs across 11 turns. Both builds passed the CLI edit,
+duration sum, tool lookup and ring repair with 8,256 index checks.
+Both returned the wrong JSON shapes for the generator trace and
+filter/sort tasks. A separate run of [the coding requests](../tools/coding_bench.py)
+matched all 5,237 IDs. The queue fix exactly restored the reference
+function and the generated test caught the planted reversal. The
+cache matched 10,000 operations against a reference, but one of its
+11 generated tests expected a hit at the expiration time.
+
+Each suite used one fresh server per build. Coding ran parallel first
+and reached fair thermal state. Its thermal and peak memory columns
+cover the entire suite. Treat HTTP times as single observations.
+
 ## Qwen4 cold embedding reads
 
 **Tell macOS the embedding reads are random and request the pending
