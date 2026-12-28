@@ -1373,6 +1373,7 @@ Start with [reproduction and exclusions](archive/engine-audit.md#reproducing-the
 | Data | Compare within | Common mistake |
 | --- | --- | --- |
 | [Five Qwen4 drafts](../benchmarks/qwen4-drafts-2026-12-27.csv) | Match draft to r12 within prompt and round. | Use the [matched subset](experiments.md#five-qwen4-dflash2-checkpoints) for each comparison. |
+| [Qwen4 PLE reads](../benchmarks/qwen4-ple-2026-12-28.csv) and [HTTP](../benchmarks/qwen4-ple-http-2026-12-28.csv) | Match mode, case and pair across all three builds. Exclude primers and triples with any `clean=0`. | The [cold series](experiments.md#measuring-cold-ple-rows) isolates embedding tables. The HTTP checks share the file cache. |
 | [Qwen4 narrow projections](../benchmarks/qwen4-narrow-2026-12-28.csv) and [HTTP](../benchmarks/qwen4-narrow-http-2026-12-28.csv) | Match case and round (`pair`) in file order. HTTP `idx` identifies the server. | [Compare each order separately](experiments.md#narrow-qwen4-projection-arithmetic). Use HTTP only for output parity. |
 | [Qwen4 narrow schedules](../benchmarks/qwen4-narrow-2026-12-26.csv) | Match prompt and round. | Separate [profile timings](experiments.md#narrow-qwen4-verification-schedules) from ordinary runs. |
 | [Qwen4 16-row verification](../benchmarks/qwen4-verify16-2026-12-26.csv) | Match case and pair. | Exclude [reference proposals](experiments.md#reference-proposals) and check how many wide passes ran. |

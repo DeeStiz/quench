@@ -2096,6 +2096,90 @@ One greedy completion at each length retrieved the six-digit inventory number fo
 
 LastKV counts distinct tensor storage in the cache at chunk boundaries. The comparison counts 32 layers × 8 KV heads × 128 channels × two BF16 tensors per position. Both exclude weights and temporary memory. Loading took 6.35 s. Prefill covers the synchronized forward pass with input IDs on the GPU. Decode times just nine more IDs after the first. No swapouts during this reference run. These are single observations in PyTorch. The memory warrants a native experiment, but this one lookup leaves broader retrieval quality, chat, tool use and contexts beyond 32K untested.
 
+## Qwen4 cold embedding reads
+
+**Tell macOS the embedding reads are random and request the pending
+token's pages while DFlash2 drafts.** On December 28, 2026, this raised
+decode throughput from 229.45 to 243.23 IDs/s (+6.01%) over seven
+non-copy prompts with cold per-layer embedding (PLE) tables. All 14
+pairs got faster, including every pair in reverse order. The first
+round went from 229.46 to 243.22 IDs/s and the reverse round from
+229.44 to 243.24. The [earlier first-run gap](#narrow-qwen4-projection-arithmetic)
+led to this test.
+
+The target hashes a token and its preceding two IDs into 16 rows.
+On the oQ4 pack a row needs three small reads. Nearby pages usually
+belong to unrelated tokens. `random` applies `MADV_RANDOM` once to
+each new gather mapping. `ahead` adds `F_RDADVISEV` for the known
+token while the draft runs. The verification still plans and reads
+the whole block. A failed hint does not change the input.
+
+| Cold PLE | Coding | Reasoning | Prose | Non-copy | Copy |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Stock | 283.25 | 283.31 | 155.55 | 229.45 | 1,055.24 |
+| Random | 289.88 | 285.82 | 160.88 | 235.07 | 1,052.68 |
+| Ahead | 298.37 | 301.05 | 165.55 | 243.23 | 1,066.53 |
+
+Each rate pools 256 decode IDs per process over decode wall time,
+excluding the first ID. The next table averages 14 non-copy processes
+per build. Times are ms. Reads are MiB charged to the process during
+decode. Wait measures time blocked on PLE after other host work. The
+GPU column covers decode. CPU and elapsed cover the whole process.
+
+| Cold PLE | Reads | Wait | Commit to GPU start | GPU | Decode | First ID | CPU | Elapsed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Stock | 561.00 | 118.10 | 32.42 | 935.22 | 1,115.71 | 86.05 | 1,155.20 | 1,879.04 |
+| Random | 215.72 | 100.05 | 24.50 | 935.44 | 1,089.02 | 81.93 | 995.86 | 1,845.07 |
+| Ahead | 215.72 | 74.29 | 18.02 | 930.91 | 1,052.49 | 80.58 | 950.67 | 1,813.42 |
+
+The 63.22 ms reduction in decode wall time included 43.81 ms less
+PLE wait and 14.40 ms less time from commit to GPU start. Graph build
+and patch together took 5.12 ms on stock and 5.26 ms with both hints.
+Peak process memory stayed within 1 MB of 1,216 MB and Metal allocation
+was 21,972 MB throughout the cold non-copy set. The two counters overlap.
+
+**Cached rows.** After a primer for each prompt, non-copy throughput
+was 256.50, 257.86 and 257.41 IDs/s for stock, random and ahead.
+Ahead won seven of 13 pairs (+0.36% pooled). Treat that as a tie.
+The module primer ran before the cold series. The other primers ran
+immediately before each prompt's warm comparisons. Exclude all three
+runs for module round one from timing because one ended at fair thermal
+state. The remaining 45 warm runs and all 48 cold runs had nominal
+thermal endpoints, normal memory pressure and no swap-outs.
+Each build matched all 8,224 generated IDs across both series, including
+the excluded round, and every draft and verification count.
+
+[HTTP checks](../benchmarks/qwen4-ple-http-2026-12-28.csv) ran six
+tasks on one fresh server per build, in stock, random, ahead order.
+All three matched the same 2,790 completion IDs across 11 turns.
+The CLI edit, duration addition, three-turn tool lookup and four-turn
+ring repair passed, including the 8,256 index checks after the edit.
+All three returned the wrong JSON shape on the generator trace and
+filter/sort problems. Total request time was 14.43, 14.38 and 14.62 s
+respectively. One ordered run with shared file caches checks parity
+but cannot establish a server speedup.
+
+### Measuring cold PLE rows
+
+The [generator data](../benchmarks/qwen4-ple-2026-12-28.csv) compare
+`857a0ed5664c` and the two changes above on the 48 GiB M5 Max with
+macOS 27.3. Use Qwen4-35B-A3B-abliterated-oQ4-mtp, DFlash2 r12 capped
+at eight rows and the [router prompts and settings](#routing-trial-inputs).
+Rotate the first build by prompt, then reverse all three builds for
+the second round. Compare every ID, draft count and verification count.
+
+For each cold process, make private APFS clones (`clonefile`) of the
+safetensors shards, index and config in a new directory. In a diagnostic
+build of [the engine](../src/engine.c), pass this directory only to
+`qd_ple_tables_read` when opening Qwen4. Keep the original paths for
+all other weights. This isolates file-cache entries without evicting
+the rest of the model. It does not simulate a cold model load. Sample
+`proc_pid_rusage`'s `ri_diskio_bytesread` before prefill, after the
+first ID and after decode, and take differences of the eight
+`qd_decoder_phase_seconds` counters over decode. The phases can overlap.
+Remove each clone after the child exits. Warm runs use the ordinary
+generator and the original files throughout.
+
 ## Narrow Qwen4 projection arithmetic
 
 **Keep the stock kernel.** On December 28, 2026, two changes to

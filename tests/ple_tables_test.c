@@ -44,6 +44,25 @@ int main(int argc, char **argv) {
   uint32_t position, bank, older, last;
   qd_decoder_state(d, &position, &bank, &older, &last);
   assert(position == 1 && bank == 0 && older == 248044 && last == 7);
+
+  // The anchor read during drafting must be the first row planned for the
+  // whole block. Planning it twice may not consume the two-token history.
+  uint32_t inputs[] = {5, 13, 248044, 5};
+  uint8_t anchor[16 * QD_PLE_ROW_BF16] = {0};
+  assert(d->ple_mapped && !qd_dl_ple_plan(d, inputs, 1));
+  for (uint32_t i = 0; i < d->pieces; ++i)
+    assert(pread(d->piece_fds[i], anchor + d->piece_targets[i], d->piece_sizes[i],
+                 (off_t)d->piece_offsets[i]) == d->piece_sizes[i]);
+  for (uint32_t width = 3; width <= 4; ++width) {
+    uint8_t block[4 * sizeof anchor] = {0};
+    assert(!qd_dl_ple_plan(d, inputs, width));
+    assert(!stage_ple_gather_mapped(d->piece_srcs, d->piece_sizes,
+                                    d->piece_targets, d->pieces, block));
+    assert(!memcmp(block, anchor, 16 * t.row));
+  }
+  qd_decoder_state(d, &position, &bank, &older, &last);
+  assert(position == 1 && bank == 0 && older == 248044 && last == 7);
+
   t.multipliers[2] = UINT64_MAX;
   assert(attach(d, &t));
   t.multipliers[2] = 5;
