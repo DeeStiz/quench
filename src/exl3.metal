@@ -138,6 +138,7 @@ inline void decode_tile_lane(device const uint *tile, uint bits2, uint lane,
       uint b = window16_tg(tg, words, ((pos + 4u) * b2) >> 1);
       w[j] = half2(value16_book<BOOK>(a), value16_book<BOOK>(b));
     }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
 
@@ -454,6 +455,8 @@ kernel void exl3_expert_input_grouped(device const bfloat *x, device const half 
     uint dst = first + r;
     uint src = expand ? source[dst] : dst;
     rot[ulong(dst) * K + col] = hadamard128(float(x[ulong(src) * K + col]) * scale, t, block);
+    if (r + 1u < limit)
+      threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
 
@@ -490,6 +493,8 @@ kernel void exl3_expert_output_grouped(device const float *product, device const
   for (uint r = 0; r < limit; ++r) {
     ulong i = ulong(first + r) * N + col;
     y[i] = bfloat(hadamard128(product[i], t, block) * scale);
+    if (r + 1u < limit)
+      threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
 
