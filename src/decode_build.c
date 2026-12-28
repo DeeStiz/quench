@@ -32,7 +32,7 @@ static binding *slot(qd_model *m, const char *name) {
 qd_model *qd_model_new_hooks(uint32_t capacity, uint32_t layers,
                              const uint8_t *kinds, uint32_t ple_layer,
                              const qd_stage_hooks *hooks) {
-  if (!capacity || capacity > QD_POSITION_LIMIT || !layers ||
+  if (!capacity || capacity > QD_ENGINE_MAX_CAPACITY || !layers ||
       layers > MAX_LAYERS || ple_layer >= layers || !hooks || !hooks->buffer ||
       !hooks->data || !hooks->architecture)
     return NULL;

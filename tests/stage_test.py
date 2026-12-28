@@ -1312,6 +1312,7 @@ class StageTest(unittest.TestCase):
             (16388, 85, 32, "select_blocks", 256),
             (65536, 137, 64, "select_blocks_512", 512),
             (131200, 33, 16, "select_blocks_wide", 1024),
+            (278528, 33, 16, "select_blocks_wide", 1024),
         ):
             width = (end // 4 + 31) // 32 * 32
             count = (rows + 7) // 8 * 32
@@ -1482,12 +1483,40 @@ class StageTest(unittest.TestCase):
         rng = np.random.default_rng(81)
         # The 512-thread kernel switches from 64-bit masks to a rescan
         # above 131,072 tokens. Exercise both sides and the full capacity.
-        for total in (8300, 45000, 65000, 65536, 131072, 131200):
+        for total in (8300, 45000, 65000, 65536, 131072, 131200, 262144, 278528):
             rows = 3
             width = (total // 4 + 31) // 32 * 32
             scores = np.abs(rng.standard_normal((rows, width))).astype(np.float32)
             self.check_selections(total - rows, scores)
             self.check_selections(total - rows, np.round(scores * 4) / 4)
+
+    def test_image_positions_rotate_like_text(self):
+        # Each axis of an image row (src/image_positions.h) must rotate its channels as
+        # text at that position does, past 18 bits too.
+        d, rng = self.d, np.random.default_rng(272)
+        rows = np.array([(5, 0, 0), (262143, 3, 90), (262144, 90, 3), (278000, 21, 22)])
+        t, h, w = rows.T
+        tall = h > w
+        packed = t | tall << 19 | np.minimum(h, w) << 20 | np.maximum(h, w) << 25
+        x = d.upload(rng.integers(0x3E00, 0x4080, (4 * len(rows), 128)).astype("uint16"))
+        weight, n = d.upload(np.zeros(128, "uint16")), len(rows)
+
+        def rotated(kernel, positions):
+            out, positions = d.alloc(n * 128 * 2), positions.astype("uint32")
+            if kernel == "normalize_rope":
+                d.op(kernel, [x, weight, d.upload(positions), out], [128, 1, 128, 128, 0], (1, n, 1), 32)
+            else:
+                d.op(kernel, [x, d.upload(np.repeat(positions, 4)), weight, out], [n, 0], (n, 1, 1), 32)
+            d.run()
+            return d.read(out, (n, 128), "uint16").copy()
+
+        axis = np.arange(64) % 32 % 3
+        for kernel in ("normalize_rope", "pool_normalize_bank"):
+            got = rotated(kernel, packed)
+            for i, at in enumerate((t, t + h, t + w)):
+                np.testing.assert_array_equal(got[:, :64][:, axis == i],
+                                              rotated(kernel, at)[:, :64][:, axis == i], f"{kernel} axis {i}")
+            self.assertTrue((rotated(kernel, t) != rotated(kernel, t + 1)).any(1).all())
 
     def test_sparse_selection_radix_bins(self):
         # A full cutoff bin, an exact fit with several low bytes, and

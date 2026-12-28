@@ -21,6 +21,7 @@
 using namespace metal;
 #include "nvfp4.h"
 #include "kv_q8.h"
+#include "image_positions.h"
 
 typedef bfloat B;
 typedef vec<B, 4> B4;
@@ -165,10 +166,7 @@ kernel void q35_rope(device B *x, Q35_P, Q35_GROUP, Q35_TID) {
 kernel void q35_mrope(device B *x, device const uint *positions,
                       Q35_P, Q35_GROUP, Q35_TID) {
   device B *h = x + ulong(g.y) * p[1] + ulong(g.x) * p[0];
-  uint packed = positions[g.y];
-  uint offset = tid % 3 == 1 ? ((packed >> 18) & 127u)
-                : tid % 3 == 2 ? (packed >> 25) : 0u;
-  float pos = float((packed & 0x3ffffu) + offset);
+  float pos = float(qv_axis(positions[g.y], tid % 3));
   float angle = pos * exp2(-(float(tid) / 32.f) * as_type<float>(p[2]));
   float c = cos(angle), s = sin(angle), a = float(h[tid]), b = float(h[tid+32]);
   h[tid] = B(a*c - b*s);

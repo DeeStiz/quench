@@ -350,7 +350,7 @@ static void emit_dflash_draft(qd_model *m, uint32_t prefix_len, int shortlist) {
   }
   // Mask slots past the request end only use block-local K/V. Absolute
   // positions for RoPE need no entries in the target's context buffers.
-  if (prefix_len >= m->capacity || prefix_len >= QD_POSITION_LIMIT) {
+  if (prefix_len >= m->capacity || prefix_len >= QD_ENGINE_MAX_CAPACITY) {
     qd_db_fail(m, "DFlash2 draft prefix %u is outside the decode graph", prefix_len);
     return;
   }

@@ -487,7 +487,7 @@ class Check(unittest.TestCase):
     def test_options_the_family_rejects(self):
         write_model(self.root / "nem", NEMOTRON, TENSORS)
         model = str(self.root / "nem")
-        for args in (["--dflash", str(self.root)], ["--mtp", "2"], ["--capacity", "262145"],
+        for args in (["--dflash", str(self.root)], ["--mtp", "2"], ["--capacity", "278529"],
                      ["--chunk", "4096"], ["--kv-cache", "fp8"], ["--capacity", "0"],
                      ["--chunk", "0"], ["--memory-gib", "inf"], ["--memory-gib", "16x"],
                      ["--memory-gib", "1e300"]):

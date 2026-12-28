@@ -6,7 +6,7 @@
 
 ## Choosing a decoding path
 
-The default output budget is eight IDs. The built-in chunk size is 2,048, capped at the prompt length. [Qwen4 tuning](tuning.md) can change the chunk size, MTP depth and DFlash2 verification policy. Use `--no-autotune` to reproduce the built-in settings. The CLI checks `prompt IDs + requested output IDs − 1 ≤ 131,200`. An adapter can impose a smaller limit. The [HTTP budget](server-lanes.md#qwen4-behaviour-and-limits) also counts the final output ID, so a prompt filling the context is rejected there.
+The default output budget is eight IDs. The built-in chunk size is 2,048, capped at the prompt length. [Qwen4 tuning](tuning.md) can change the chunk size, MTP depth and DFlash2 verification policy. Use `--no-autotune` to reproduce the built-in settings. The CLI checks `prompt IDs + requested output IDs − 1` against the [family's limit](memory-planning.md#longest-context). The [HTTP budget](server-lanes.md#qwen4-behaviour-and-limits) also counts the final output ID, so a prompt filling the context is rejected there.
 
 | Adapter | Behaviour and options |
 | --- | --- |
