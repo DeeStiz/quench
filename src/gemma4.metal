@@ -21,6 +21,55 @@ kernel void gemma_residual(device bfloat *x, device const bfloat *update,
   x[i] = p[1] ? bfloat(float(sum) * float(scale[0])) : sum;
 }
 
+// Fuse post-block RMSNorm, residual add, optional layer scalar, and optional
+// next-block RMSNorm per row (matches gemma_norm + gemma_residual + gemma_norm
+// bit for bit while keeping update and x hot in L1 instead of 3 dispatches).
+// p: H, eps_bits, has_scalar, do_next_norm. Grid (1, m, 1), width 256.
+kernel void gemma_post_norm_residual(device const bfloat *update,
+                                     device const bfloat *post_w,
+                                     device const bfloat *scalar,
+                                     device const bfloat *next_w,
+                                     device bfloat *x, device bfloat *next_out,
+                                     PARAMS,
+                                     uint2 g [[threadgroup_position_in_grid]],
+                                     uint tid [[thread_index_in_threadgroup]],
+                                     uint lane [[thread_index_in_simdgroup]],
+                                     uint sg [[simdgroup_index_in_threadgroup]]) {
+  uint d = p[0], has_scalar = p[2], do_next = p[3];
+  float eps = as_type<float>(p[1]);
+  ulong base = ulong(g.y) * d;
+  float ss = 0.f;
+  for (uint c = tid; c < d; c += 256u) {
+    float a = float(update[base + c]);
+    ss = fma(a, a, ss);
+  }
+  threadgroup float sums[8];
+  float part = simd_sum(ss);
+  if (!lane) sums[sg] = part;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float inv_u = rsqrt(simd_sum(lane < 8u ? sums[lane] : 0.f) / float(d) + eps);
+  float sc = has_scalar ? float(scalar[0]) : 1.f;
+  float sq_x = 0.f;
+  for (uint c = tid; c < d; c += 256u) {
+    bfloat upd = bfloat(float(update[base + c]) * inv_u * float(post_w[c]));
+    bfloat sum = bfloat(float(x[base + c]) + float(upd));
+    bfloat xv = has_scalar ? bfloat(float(sum) * sc) : sum;
+    x[base + c] = xv;
+    if (do_next) {
+      float fx = float(xv);
+      sq_x = fma(fx, fx, sq_x);
+    }
+  }
+  if (!do_next) return;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  part = simd_sum(sq_x);
+  if (!lane) sums[sg] = part;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float inv_x = rsqrt(simd_sum(lane < 8u ? sums[lane] : 0.f) / float(d) + eps);
+  for (uint c = tid; c < d; c += 256u)
+    next_out[base + c] = bfloat(float(x[base + c]) * inv_x * float(next_w[c]));
+}
+
 kernel void gemma_geglu(device bfloat *gate, device const bfloat *up,
                          PARAMS, INDEX) {
   if (i >= p[0]) return;
