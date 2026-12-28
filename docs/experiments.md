@@ -2,6 +2,20 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Quench4 v2 offline quantizer (ActOrder GPTQ, CDQuant, AWQ, g32/g128)
+
+Extended `tools/affine_fit.{c,py}` with group sizes `32`/`64`/`128`, non-uniform 4-bit LUT fitting, multithreaded `pthread` full-Hessian ActOrder GPTQ (`affine_gptq_rows`), multi-sweep coordinate-descent refinement (`affine_cd_rows`, CDQuant), and zero-overhead AWQ scale search/folding (`awq_search_scales`, `fold_norm_scales`, `fold_up_down_scales`), plus `tools/quench_quantize.py` for end-to-end LFM3-VL and standard GQA BF16 checkpoints.
+
+Evaluated on the 48 GiB M5 Max (`build/stream_cli` + `build/quench-generate --no-autotune`) converting `LFM3-VL-2B` (BF16) to `LFM3-VL-2B-Quench4` (`4-bit g32`, `8-bit` tied embeddings, BF16 tables, 8,224 calibration tokens from `tools/glimmer_calibration.txt`, ActOrder GPTQ + 2 CDQuant sweeps, `1.13 GiB` weights) against stock `LFM3-VL-2B-MLX-4bit` over three held-out sequences (`code`, `prose`, `readme`, 64 teacher-forced steps each = 192 positions) and DFlash2 speculative decoding (`LFM3-VL-2B-DFlash2`, 400p→192):
+
+| Model | Held-out KL vs BF16 | Code / Prose / README KL | Held-out PPL | Top-1 vs BF16 | DFlash2 acceptance | DFlash2 decode |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `LFM3-VL-2B` (BF16 ref) | 0.00000 | 0.00000 / 0.00000 / 0.00000 | 12.933 | 192/192 (100.0%) | — | — |
+| `LFM3-VL-2B-MLX-4bit` (stock) | 0.08055 | 0.05462 / 0.09455 / 0.09248 | 14.287 | 166/192 (86.5%) | 150/163 (41 blocks) | 565.2 tok/s |
+| `LFM3-VL-2B-Quench4` (v2, `g32`) | **0.06049** (−24.9%) | **0.04801 / 0.06275 / 0.07069** | **13.943** | 162/192 (84.4%) | **157/162** (34 blocks) | **687.1 tok/s** (1.22×) |
+
+- **Tried and gated (`--compensate` least-squares `W_eff`):** On ~2K calibration tokens (`T < K` for `6144`-wide FFN projections), fitting `W_eff = W (X_fp^T X_q) H_q^{-1}` severely overfit the calibration corpus (`rel_rmse` on held-out sequences and KL degraded). Disabled by default (`--compensate` opt-in, gated on `T >= 4 * K` with adaptive ridge damping `max(damp, 0.05 * K / T)`). AWQ channel folding is also opt-in for BF16 scale tables (default on for F16 tables).
+
 ## Group-32 Q8_0 and mixed K8V4 KV cache quantization
 
 Added opt-in `--kv-cache q8` (symmetric group-32 INT8 with FP16 scales: `136 B` for `D=128`, `272 B` for `D=256`, `1.88×` smaller than BF16) and `--kv-cache k8v4` (Q8_0 keys + NVFP4 values, `2.37×` smaller than BF16) across Qwen4, Nemotron-H, Qwen3.5 (`head_dim 256`), and shared-decoder `head_dim 128` GQA families (Qwen3, Llama 3), including asymmetric K/V row-byte host parking/restore (`src/kv_cache.h`, `src/kv_q8.h`, `src/kv_attention.metal`, `src/layer_ops.metal`, `src/dense_attention.metal`, `src/sparse.metal`, `src/attention_blocks.h`). BF16 remains the default.
