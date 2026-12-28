@@ -2,6 +2,30 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Gemma 4 fused post-norm residual and dropped prefill/decode trials
+
+Measured on the 48 GiB M5 Max in paired fresh processes (`--no-autotune`)
+comparing `main` against candidate kernels:
+
+- **Kept (`gemma_post_norm_residual`, `src/gemma4.{c,metal}`).** Fuses
+  post-block RMSNorm, residual add, optional layer scalar, and next-block
+  RMSNorm per row with zero register spill (`x` stays hot in L1). Matched
+  `main` token for token on both NAX (`stages.metallib`) and MMA
+  (`stages-mma.metallib`) and lowered 2,048-token prefill latency on both
+  `gemma-4-E4B-it-MLX-4bit` (`344.9 -> 340.2 ms`, 1.01×) and
+  `gemma-4-12B-it-4bit` (`859.6 -> 854.3 ms`, 1.01×).
+- **Dropped (`gemma_global_prefill_32`).** A 256-thread 32-row global
+  attention tile doubled threadgroup exchange memory to 16 KiB, halving
+  occupancy on M5 (`0.85×` slower on E4B 2048p: `344.7 -> 407.5 ms`) and
+  changed FP32 score-sum associativity (`diff@13` on 12B, MMA divergence).
+- **Dropped (`bf16_staged_rows`).** Staging dense BF16 weights through
+  threadgroup memory was `0.73×` slower than `main`'s existing BF16 path on
+  `LFM3-VL-2B` BF16 2048p (`123.4 -> 169.9 ms`, though exact on NAX and MMA).
+- **Dropped (register-streaming `nh_attn_decode`).** Removing threadgroup
+  staging from Nemotron-H's split-K GQA decode did not improve bandwidth-bound
+  decode (`135.3 -> 134.2 tok/s` at 4K with `diff@6`; `123.7 -> 125.4 tok/s`
+  at 16K).
+
 ## MLX/GGUF formats, Gemma 4 MoE fused decode, Qwen3.8 DFlash2 NAX verify and parallel GGUF load
 
 Measured on the 48 GiB M5 Max in paired fresh processes (`--no-autotune`)

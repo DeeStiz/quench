@@ -35,6 +35,7 @@ enum {
 
 static const qd_signature signatures[] = {
     {"gemma_embed_scale", 2, 1, 0},    {"gemma_residual", 3, 1, 0},
+    {"gemma_post_norm_residual", 6, 48, 0},
     {"gemma_geglu", 2, 1, 0},          {"gemma_softcap", 1, 1, 0},
     {"gemma_norm", 3, 4, 0},           {"gemma_append", 4, 12, 0},
     {"gemma_global_prefill", 5, 8, 0}, {"gemma_local_prefill", 5, 8, 0},
@@ -252,6 +253,8 @@ static int build_rows(gemma *e, uint32_t pos, uint32_t m, uint32_t head,
     gemma4_project(&g, e->x, e->roles.input_proj, e->in.inputs, H, L * P, m);
     gemma4_layer_inputs(&g, c, &e->roles, &e->in, e->gate, m);
   }
+  uint32_t eps_bits = qd_f32_bits(c->rms_eps);
+  NORM(e->x, e->roles.layers[0].input, e->hidden, H, 1, 0, 0);
   for (uint32_t i = 0; i < L; ++i) {
     gemma4_layer *l = e->roles.layers + i;
     int is_full = c->layer_is_full[i], values = gemma4_has_values(c, i);
@@ -259,7 +262,6 @@ static int build_rows(gemma *e, uint32_t pos, uint32_t m, uint32_t head,
     uint32_t heads = is_full ? c->global_kv_heads : c->kv_heads;
     uint32_t FF = gemma4_ff(c, i);
     uint32_t kv = d * heads;
-    NORM(e->x, l->input, e->hidden, H, 1, 0, 0);
     gemma4_project(&g, e->hidden, l->q, e->q, H, HEADS * d, m);
     if (gemma4_owns_kv(c, i)) {
       gemma4_project(&g, e->hidden, l->k, e->k, H, kv, m);
@@ -315,10 +317,9 @@ static int build_rows(gemma *e, uint32_t pos, uint32_t m, uint32_t head,
               d / 4);
     }
     gemma4_project(&g, e->context, l->o, e->update, HEADS * d, H, m);
-    NORM(e->update, l->post, e->hidden, H, 1, 0, 0);
-    EMIT("gemma_residual", B(e->x, e->hidden, l->scalar), B(m * H, 0),
-         up_div(m * H, 256u), 1);
-    NORM(e->x, l->pre_ff, e->hidden, H, 1, 0, 0);
+    EMIT("gemma_post_norm_residual",
+         B(e->update, l->post, l->scalar, l->pre_ff, e->x, e->hidden),
+         B(H, eps_bits, 0u, 1u), 1, m);
     if (fuse) {
       gemma4_geglu(&g, e->hidden, l->gate, l->up, e->gate, e->up, H, FF, m);
     } else {
@@ -333,20 +334,25 @@ static int build_rows(gemma *e, uint32_t pos, uint32_t m, uint32_t head,
       gemma4_moe_emit(&g, c, &l->moe, &e->moe, e->x, e->hidden, e->update, m,
                       pos);
     }
-    NORM(e->update, l->post_ff, e->hidden, H, 1, 0, 0);
-    EMIT("gemma_residual", B(e->x, e->hidden, l->scalar), B(m * H, !P),
-         up_div(m * H, 256u), 1);
-    if (!P)
+    uint32_t next_w = i + 1u < L ? e->roles.layers[i + 1u].input : e->roles.norm;
+    uint32_t do_next = (i + 1u < L || head > 1u) ? 1u : 0u;
+    if (!P) {
+      EMIT("gemma_post_norm_residual",
+           B(e->update, l->post_ff, l->scalar, next_w, e->x, e->hidden),
+           B(H, eps_bits, 1u, do_next), 1, m);
       continue;
+    }
+    EMIT("gemma_post_norm_residual",
+         B(e->update, l->post_ff, l->scalar, l->post_ff, e->x, e->hidden),
+         B(H, eps_bits, 0u, 0u), 1, m);
     gemma4_project(&g, e->x, l->input_gate, e->gate, H, P, m);
     gemma4_input_glu(&g, c, e->gate, e->in.inputs, i, m);
     gemma4_project(&g, e->gate, l->input_proj, e->update, P, H, m);
-    NORM(e->update, l->post_input, e->hidden, H, 1, 0, 0);
-    EMIT("gemma_residual", B(e->x, e->hidden, l->scalar), B(m * H, 1),
-         up_div(m * H, 256u), 1);
+    EMIT("gemma_post_norm_residual",
+         B(e->update, l->post_input, l->scalar, next_w, e->x, e->hidden),
+         B(H, eps_bits, 1u, do_next), 1, m);
   }
   if (head > 1) {
-    NORM(e->x, e->roles.norm, e->hidden, H, 1, 0, 0);
     gemma4_project(&g, e->hidden, e->roles.table, e->logits, H, V, m);
     EMIT("gemma_softcap", B(e->logits), B(m * V), up_div(m * V, 256u), 1);
     EMIT("gemma_pick", B(e->logits, e->token), B(V), m, 1);
