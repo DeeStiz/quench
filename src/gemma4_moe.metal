@@ -139,7 +139,7 @@ static inline float g4m_total(thread const float4 (&x)[4]) {
 // ---- Decode/short-batch fused expert gate+up+GeGLU (m <= 8) -----------------
 // Reads x[row] once for both gate[e, o] and up[e, o], whose codes may differ
 // in width.
-// p: H, MF, K. Grid ((MF + 3) / 4, rows * K, 1), width 128.
+// p: H, MF, K, [gate_group (0->64), up_group (0->64)]. Grid ((MF + 3) / 4, rows * K, 1), width 128.
 template <uint GATE, uint UP>
 kernel void gemma4_moe_geglu(device const B *x, device const uint *ids,
                              device const uchar *gw,
@@ -150,6 +150,8 @@ kernel void gemma4_moe_geglu(device const B *x, device const uint *ids,
                              device const FileBF16 *ub, device B *mid,
                              G4M_P, G4M_GROUP, G4M_SG, G4M_LANE) {
   uint H = p[0], MF = p[1], K = p[2];
+  uint gs_shift = p[3] ? ctz(p[3]) : 6u;
+  uint us_shift = p[4] ? ctz(p[4]) : gs_shift;
   uint o = g.x * 4u + sg;
   if (o >= MF)
     return;
@@ -158,12 +160,13 @@ kernel void gemma4_moe_geglu(device const B *x, device const uint *ids,
   device const B *xr = x + ulong(row) * H;
   float gsum = 0.0f, usum = 0.0f;
   for (uint start = lane * 16u; start < H; start += 512u) {
-    ulong gr = (at + start) >> 6;
     float4 xs[4];
     g4m_load16(xr + start, xs);
     float tot = g4m_total(xs);
-    gsum += fma(float(gs[gr]), g4m_dot16<GATE>(gw, at + start, xs), float(gb[gr]) * tot);
-    usum += fma(float(us[gr]), g4m_dot16<UP>(uw, at + start, xs), float(ub[gr]) * tot);
+    gsum += fma(float(gs[(at + start) >> gs_shift]), g4m_dot16<GATE>(gw, at + start, xs),
+                float(gb[(at + start) >> gs_shift]) * tot);
+    usum += fma(float(us[(at + start) >> us_shift]), g4m_dot16<UP>(uw, at + start, xs),
+                float(ub[(at + start) >> us_shift]) * tot);
   }
   float gv = g4m_bf(simd_sum(gsum));
   float uv = g4m_bf(simd_sum(usum));
@@ -176,7 +179,7 @@ kernel void gemma4_moe_geglu(device const B *x, device const uint *ids,
 
 // ---- Decode/short-batch expert down + weighted combine (m <= 8) -------------
 // out[row, o] = bf16(sum_k bf16(bf16(mid[slot] . down[e, o]) * wts[slot])).
-// p: H, MF, K. Grid ((H + 3) / 4, rows, 1), width 128.
+// p: H, MF, K, [group (0->64)]. Grid ((H + 3) / 4, rows, 1), width 128.
 template <uint BITS>
 kernel void gemma4_moe_down(device const B *mid, device const uint *ids,
                             device const float *wts,
@@ -185,6 +188,7 @@ kernel void gemma4_moe_down(device const B *mid, device const uint *ids,
                             device const FileBF16 *b, device B *out, G4M_P,
                             G4M_GROUP, G4M_SG, G4M_LANE) {
   uint H = p[0], MF = p[1], K = p[2];
+  uint gshift = p[3] ? ctz(p[3]) : 6u;
   uint o = g.x * 4u + sg;
   if (o >= H)
     return;
@@ -196,7 +200,7 @@ kernel void gemma4_moe_down(device const B *mid, device const uint *ids,
     device const B *ms = mid + ulong(slot) * MF;
     float sum = 0.0f;
     for (uint start = lane * 16u; start < MF; start += 512u) {
-      ulong gr = (at + start) >> 6;
+      ulong gr = (at + start) >> gshift;
       float4 xs[4];
       g4m_load16(ms + start, xs);
       sum += fma(float(s[gr]), g4m_dot16<BITS>(w, at + start, xs),
@@ -217,12 +221,13 @@ kernel void gemma4_moe_down(device const B *mid, device const uint *ids,
       device const FileBF16 *, device const FileBF16 *, device B *,            \
       constant uint *, uint3, uint, uint);
 #define G4M_WIDTH(BITS)                                                        \
-  G4M_GEGLU(BITS, 4) G4M_GEGLU(BITS, 5) G4M_GEGLU(BITS, 6) G4M_GEGLU(BITS, 8)  \
+  G4M_GEGLU(BITS, 3) G4M_GEGLU(BITS, 4) G4M_GEGLU(BITS, 5) G4M_GEGLU(BITS, 6) G4M_GEGLU(BITS, 8) \
   template [[host_name("gemma4_moe_down_q" #BITS)]] kernel void                \
   gemma4_moe_down<BITS>(device const B *, device const uint *,                 \
                         device const float *, device const uchar *,            \
                         device const FileBF16 *, device const FileBF16 *,      \
                         device B *, constant uint *, uint3, uint, uint);
+G4M_WIDTH(3)
 G4M_WIDTH(4)
 G4M_WIDTH(5)
 G4M_WIDTH(6)

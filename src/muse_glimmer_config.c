@@ -77,7 +77,11 @@ static int module_format(const json_t *quant, const char *module, qd_affine *out
   const char *bare = module + sizeof "language_model." - 1;
   const char *key = !json_object_get(quant, module) && json_object_get(quant, bare)
                         ? bare : module;
-  return qd_affine_parse(quant, module, key, out, error, size);
+  if (qd_affine_parse(quant, module, key, out, error, size))
+    return -1;
+  if (out->lut)
+    return fail(error, size, "%s uses lut4; Muse Glimmer reads MLX affine codes", module);
+  return 0;
 }
 
 static int parse_formats(const json_t *quant, mg15_config *c, char *error,

@@ -2,6 +2,29 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## MLX/GGUF formats, Gemma 4 MoE fused decode, Qwen3.8 DFlash2 NAX verify and parallel GGUF load
+
+Measured on the 48 GiB M5 Max in paired fresh processes (`--no-autotune`)
+comparing `main` against this branch. Every model matched `main` token for
+token on greedy decoding.
+
+- **Synthetic GPU checks.** `tests/affine_kernels_gpu_test.py` passed on both
+  `stages.metallib` (NAX) and `stages-mma.metallib` (MMA) across 3-, 4-, 5-,
+  6-, 8-bit and non-uniform 4-bit LUT (`lut4`) with group sizes 32, 64 and 128
+  and both BF16/F16 tables, plus all packed GGUF types and 8-SIMD-group
+  `affine_short_rows_*` kernels (`<= 1.79x` BF16 rounding error across all
+  formats, `<= 1.000x` on `rows`/`tile` affine). `tests/gemma4_step_test.py`
+  passed 2,484 of 2,484 checks including `q3`/`q5`/`q6` fused decode and
+  `moe_prep`/`moe_join` (`H=2816`).
+- **End-to-end paired runs (exact greedy parity on all four):**
+
+| Workload | `main` | Branch | Speedup |
+| --- | ---: | ---: | ---: |
+| `gemma-4-26b-a4b-it-4bit` decode (512p→64, fused MoE steps) | 128.1 tok/s | 152.9 tok/s | 1.19× |
+| `Qwen3.8-27B-4bit` + `Qwen3.8-27B-DFlash2` decode (512p→128, 6–8 row `TILE16` NAX verify) | 105.0 tok/s | 122.8 tok/s | 1.17× |
+| `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S` cold wall time (512p→48, parallel GGUF unpack) | 4.07 s | 2.75 s | 1.48× |
+| `Qwen4-35B-A3B-GSQ-RCO-Q3_K` cold wall / prefill / decode (128p→16, parallel `pthread` Q8 unpack+quantize) | 8.53 s / 146.8 ms / 126.8 tok/s | 2.79 s / 65.9 ms / 134.5 tok/s | 3.06× / 2.23× / 1.06× |
+
 ## Glimmer answer choices and tools
 
 **Qn4 answered 286 of 299 correctly** on the validation split of

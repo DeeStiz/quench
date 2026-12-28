@@ -919,11 +919,10 @@ class Check(unittest.TestCase):
     def test_gemma4_decode_scratch(self):
         # Decode steps keep 64 runs of attention records for each row and full
         # head, and every row's logits. Without copied drafts one row's records
-        # fit in the 256 runs the row kernels take. A MoE file has no decode
-        # kernels (src/gemma4_step.h), so its records stay.
+        # fit in the 256 runs the row kernels take.
         pages = lambda size: (size + PAGE - 1) // PAGE * PAGE
         logits = pages(8 * 262144 * 2) - pages(262144 * 2)
-        for name, heads in (("12B", 16), ("31B", 32), ("26B", 0)):
+        for name, heads in (("12B", 16), ("31B", 32), ("26B", 16)):
             config, tensors = gemma4_release(name, {"group_size": 64, "bits": 4}, lambda module: 4)
             write_model(self.root / name, config, tensors)
             extra = self.scratch(self.root / name) - self.scratch(self.root / name, "--plain")
@@ -931,13 +930,13 @@ class Check(unittest.TestCase):
             self.assertEqual(extra, logits + records, name)
 
     def test_gemma4_refusals(self):
-        # 3-bit experts, another quantization mode, and a file whose tensors
+        # 2-bit experts, another quantization mode, and a file whose tensors
         # are not in the format its config names.
         up = "language_model.model.layers.0.experts.switch_glu.up_proj"
-        three = {"group_size": 64, "bits": 4, up: {"group_size": 64, "bits": 3}}
+        two = {"group_size": 64, "bits": 4, up: {"group_size": 64, "bits": 2}}
         four = {"group_size": 64, "bits": 4, "mode": "affine"}
         for name, quantization, expected in (
-                ("26B", three, f"{up} has 3-bit codes in groups of 64"),
+                ("26B", two, f"{up} has 2-bit codes in groups of 64"),
                 ("12B", {"group_size": 32, "bits": 8, "mode": "mxfp8"}, "'mxfp8'"),
                 ("12B", dict(four, bits=6), "language_model.model.embed_tokens.weight is U32 "
                  "[262144, 480]; expected U32 [262144, 720]"),

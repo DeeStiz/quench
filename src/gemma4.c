@@ -223,7 +223,8 @@ static int build_decode(gemma *e, uint32_t pos, uint32_t m,
                                  .logits = e->logits,
                                  .pairs = e->pairs,
                                  .token = e->token,
-                                 .in = e->in};
+                                 .in = e->in,
+                                 .moe = e->cfg.enable_moe ? &e->moe : NULL};
   qd_graph g = {.ops = e->ops,
                 .max = MAX_OPS,
                 .error = e->error,

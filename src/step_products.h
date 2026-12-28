@@ -62,10 +62,10 @@ static inline step_column_of<T> step_column_at(device const uint *w,
                                                device const T *scales,
                                                device const T *biases, uint n,
                                                uint K) {
-  constexpr uint UNIT = BITS >= GGML               ? 1u
-                        : BITS == 5u || BITS == 6u ? 8u
-                        : BITS                     ? 32u / BITS
-                                                   : 4u;
+  constexpr uint UNIT = BITS >= GGML                             ? 1u
+                        : BITS == 3u || BITS == 5u || BITS == 6u ? 8u
+                        : BITS                                   ? 32u / BITS
+                                                                 : 4u;
   return {w, scales, biases, n * (K / UNIT)};
 }
 
@@ -87,6 +87,17 @@ static inline void step_weights(step_column_of<T> c, uint at, uint shift,
 #pragma clang loop unroll(full)
     for (uint i = 0; i < V; ++i)
       v[i] = W(fma(s.four(i), s.scale, s.bias));
+  } else if constexpr (BITS == 3u) {
+    uint run = c.first + at / 8u, group = run >> (shift - 3u);
+    float4 s = float(c.scale[group]), b = float(c.bias[group]);
+    device const uchar *base = (device const uchar *)c.code;
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < V / 2u; ++i) {
+      packed_uchar3 p3 = *(device const packed_uchar3 *)(base + (run + i) * 3u);
+      uint bits24 = uint(p3[0]) | (uint(p3[1]) << 8) | (uint(p3[2]) << 16);
+      v[2u * i] = W(fma(float4((uint4(bits24) >> uint4(0, 3, 6, 9)) & 7u), s, b));
+      v[2u * i + 1u] = W(fma(float4((uint4(bits24) >> uint4(12, 15, 18, 21)) & 7u), s, b));
+    }
   } else if constexpr (BITS == 4u) {
     uint word = c.first + at / 8u, group = word >> (shift - 3u);
     float4 s = float(c.scale[group]), b = float(c.bias[group]);

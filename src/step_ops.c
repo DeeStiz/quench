@@ -13,11 +13,13 @@
 #define FORMAT(NAME, FORMAT, COUNT, WRITES)                                                        \
   {"q35_step_" NAME "_" FORMAT, COUNT, WRITES, 0}, {"q35_step_" NAME "_" FORMAT "_rows", COUNT, WRITES, 0}
 #define FORMATS(NAME, COUNT, WRITES)                                                               \
-  FORMAT(NAME, "q4", COUNT, WRITES), FORMAT(NAME, "q5", COUNT, WRITES),                            \
-      FORMAT(NAME, "q6", COUNT, WRITES), FORMAT(NAME, "q8", COUNT, WRITES),                        \
-      FORMAT(NAME, "bf16", COUNT, WRITES)
+  FORMAT(NAME, "q3", COUNT, WRITES), FORMAT(NAME, "q4", COUNT, WRITES),                            \
+      FORMAT(NAME, "q5", COUNT, WRITES), FORMAT(NAME, "q6", COUNT, WRITES),                        \
+      FORMAT(NAME, "q8", COUNT, WRITES), FORMAT(NAME, "bf16", COUNT, WRITES)
 #define F16_TABLES(NAME, COUNT, WRITES)                                                            \
-  FORMAT(NAME, "q4_f16", COUNT, WRITES), FORMAT(NAME, "q8_f16", COUNT, WRITES)
+  FORMAT(NAME, "q3_f16", COUNT, WRITES), FORMAT(NAME, "q4_f16", COUNT, WRITES),                    \
+      FORMAT(NAME, "q5_f16", COUNT, WRITES), FORMAT(NAME, "q6_f16", COUNT, WRITES),                \
+      FORMAT(NAME, "q8_f16", COUNT, WRITES)
 static const qd_signature signatures[] = {
     {"q35_step_inverse", 1, BIT(0), 0},
 #define X(TYPE, TYPE_NAME)                                                                         \
@@ -87,6 +89,7 @@ static const packed_kernels *packed(uint32_t bits) {
 
 #define PICK(KIND, w, verify)                                                                      \
   ((w).bits >= QD_TYPE_GGML ? packed((w).bits)->KIND[(verify) != 0]                                \
+   : (w).bits == 3          ? ROWS(#KIND "_q3", verify)                                            \
    : (w).bits == 4          ? ROWS(#KIND "_q4", verify)                                            \
    : (w).bits == 5          ? ROWS(#KIND "_q5", verify)                                            \
    : (w).bits == 6          ? ROWS(#KIND "_q6", verify)                                            \
@@ -94,7 +97,10 @@ static const packed_kernels *packed(uint32_t bits) {
                             : ROWS(#KIND "_bf16", verify))
 #define PICK_TABLE(KIND, w, s)                                                                     \
   (!(s)->f16 || !(w).bits ? PICK(KIND, w, (s)->verify)                                             \
+   : (w).bits == 3        ? ROWS(#KIND "_q3_f16", (s)->verify)                                     \
    : (w).bits == 4        ? ROWS(#KIND "_q4_f16", (s)->verify)                                     \
+   : (w).bits == 5        ? ROWS(#KIND "_q5_f16", (s)->verify)                                     \
+   : (w).bits == 6        ? ROWS(#KIND "_q6_f16", (s)->verify)                                     \
                           : ROWS(#KIND "_q8_f16", (s)->verify))
 
 // Weight columns per SIMD group (STEP_FORMAT in src/step_ops.metal). Four

@@ -66,21 +66,30 @@ static const char *const matrix_names[GEMMA4_FORMATS] = {
     [GEMMA4_INPUT_PROJ] = "per_layer_projection",
 };
 
+static int parse_module(const json_t *quantization, const char *module, qd_affine *out,
+                        char *error, size_t error_size) {
+  if (qd_affine_parse(quantization, module, NULL, out, error, error_size))
+    return -1;
+  if (out->lut)
+    return fail(error, error_size, "%s uses lut4; Gemma 4 reads MLX affine codes", module);
+  return 0;
+}
+
 static int parse_formats(const json_t *quantization, gemma4_config *c,
                          char *error, size_t error_size) {
   if (!json_is_object(quantization))
     return fail(error, error_size,
                 "config.json: missing quantization; Quench reads Gemma 4 as "
                 QD_AFFINE_SUPPORTED);
-  if (qd_affine_parse(quantization, "language_model.model.embed_tokens", NULL,
-                      &c->embed, error, error_size))
+  if (parse_module(quantization, "language_model.model.embed_tokens",
+                   &c->embed, error, error_size))
     return -1;
   if (c->layer_inputs &&
-      (qd_affine_parse(quantization, GEMMA4_TABLE_NAME, NULL, &c->input_table,
-                       error, error_size) ||
-       qd_affine_parse(quantization,
-                       "language_model.model.per_layer_model_projection", NULL,
-                       &c->input_proj, error, error_size)))
+      (parse_module(quantization, GEMMA4_TABLE_NAME, &c->input_table,
+                    error, error_size) ||
+       parse_module(quantization,
+                    "language_model.model.per_layer_model_projection",
+                    &c->input_proj, error, error_size)))
     return -1;
   for (uint32_t i = 0; i < c->layers; i++)
     for (int m = 0; m < GEMMA4_FORMATS; m++) {
@@ -92,8 +101,8 @@ static int parse_formats(const json_t *quantization, gemma4_config *c,
       char module[96];
       snprintf(module, sizeof module, "language_model.model.layers.%u.%s", i,
                matrix_names[m]);
-      if (qd_affine_parse(quantization, module, NULL, &c->formats[i][m], error,
-                          error_size)) {
+      if (parse_module(quantization, module, &c->formats[i][m], error,
+                       error_size)) {
         // A router may stay in BF16: named as false, or with no entry in a
         // file whose defaults Quench can't read. Its tensors tell.
         const json_t *own = json_object_get(quantization, module);

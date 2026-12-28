@@ -18,8 +18,8 @@ scales and biases in BF16 and in F16 the test compares
 
 For every packed type of GGUF it makes the first two comparisons, that of the
 SwiGLU and that of the plain embedding, with weights that src/ggml_unpack.c
-decodes. It also compares the 16-row and 64-row tiles byte for byte and
-against the double-precision product on short verification blocks.
+decodes. It also compares the 8-SIMD-group 16-row and 64-row tiles against the
+double-precision product and against each other on short verification blocks.
 
 A pattern after every output catches writes past the last row.
 """
@@ -45,7 +45,8 @@ rng = np.random.default_rng(1222)
 
 
 class Affine(ct.Structure):
-    _fields_ = [("bits", ct.c_uint8), ("table", ct.c_uint8), ("group", ct.c_uint16)]
+    _fields_ = [("bits", ct.c_uint8), ("table", ct.c_uint8), ("group", ct.c_uint16),
+                ("lut", ct.c_uint8)]
 
 
 class Op(ct.Structure):
@@ -74,7 +75,7 @@ class Matrix:
     """Random weights quantized to n rows of k codes in groups."""
 
     def __init__(self, n, k, bits, table, group=64, limit=None):
-        self.n, self.k, self.format = n, k, Affine(bits, table, group)
+        self.n, self.k, self.format = n, k, Affine(bits, table, group, 0)
         levels = (limit or 1 << bits) - 1
         weights = rng.normal(0, 0.02, (n, k // group, group)).astype(np.float32)
         low, high = weights.min(-1), weights.max(-1)
@@ -101,18 +102,45 @@ class Matrix:
         """The same codes and table values in another format."""
         other = object.__new__(Matrix)
         other.n, other.k, other.codes = self.n, self.k, self.codes
-        other.format = Affine(bits, table, self.format.group)
+        other.format = Affine(bits, table, self.format.group, 0)
         other.set(*self.values())
         for mine, theirs in zip(self.values(), other.values()):
             np.testing.assert_array_equal(mine, theirs)
         return other
 
 
+class MatrixLut4:
+    """Random weights quantized to 4-bit non-uniform LUT4 codes."""
+
+    def __init__(self, n, k, table, group=64):
+        self.n, self.k, self.format = n, k, Affine(4, table, group, 1)
+        raw_lut = np.array(
+            [0.0, 0.14, 0.23, 0.30, 0.36, 0.41, 0.46, 0.50,
+             0.54, 0.59, 0.64, 0.70, 0.77, 0.86, 0.93, 1.0], np.float32)
+        self.lut_raw = to_bf16(raw_lut) if table == BF16 else raw_lut.astype(np.float16).view(np.uint16)
+        self.lut_val = (from_bf16(self.lut_raw) if table == BF16
+                        else self.lut_raw.view(np.float16).astype(np.float32))
+        scales = rng.uniform(0.02, 0.08, (n, k // group)).astype(np.float32)
+        biases = rng.normal(0.0, 0.03, (n, k // group)).astype(np.float32)
+        self.tables = [to_bf16(t) if table == BF16 else t.astype(np.float16).view(np.uint16)
+                       for t in (scales, biases)]
+        self.codes = rng.integers(0, 16, (n, k), dtype=np.uint32)
+
+    def values(self):
+        return [from_bf16(t) if self.format.table == BF16 else t.view(np.float16).astype(np.float32)
+                for t in self.tables]
+
+    def dense(self):
+        scales, biases = (np.repeat(v.astype(np.float64), self.format.group, axis=1)
+                          for v in self.values())
+        return self.lut_val.astype(np.float64)[self.codes] * scales + biases
+
+
 class Packed:
     """Random blocks of a packed type: n rows of k weights."""
 
     def __init__(self, host, n, k, number):
-        self.n, self.k, self.format = n, k, Affine(GGML + number, BF16, 64)
+        self.n, self.k, self.format = n, k, Affine(GGML + number, BF16, 64, 0)
         self.blocks, weights = blocks_of(rng, host, number, n * k)
         self.weights = weights.reshape(n, k).astype(np.float64)
 
@@ -147,6 +175,10 @@ class Bench:
     def matrix(self, w, offset=0):
         if isinstance(w, Packed):  # at any even byte
             return [self.tensor(w.blocks, 2 * offset)] * 3
+        if isinstance(w, MatrixLut4):
+            step = (0, 0, 0, 0) if not offset else (offset, offset + 2, offset + 5, 0)
+            return [self.tensor(t, o)
+                    for t, o in zip((pack(w.codes, 4), *w.tables, w.lut_raw), step)]
         step = (0, 0, 0) if not offset else (offset, offset + 2, offset + 5)
         return [self.tensor(t, o) for t, o in zip((pack(w.codes, w.format.bits), *w.tables), step)]
 
@@ -163,13 +195,11 @@ class Bench:
 
     def affine(self, call, w, m, buffers, group=None):
         op = Op()
-        f = Affine(w.format.bits, w.format.table, 64)
+        f = Affine(w.format.bits, w.format.table, group or w.format.group, w.format.lut)
         if call(f, w.k, w.n, m, ct.byref(op)):
             raise AssertionError(f"no kernel for {w.format.bits} bits, {w.k} x {w.n}, {m} rows")
-        params = list(op.params)
-        if group:  # not a format qd_affine_parse accepts
-            params[3] = group
-        self.dispatch(op.kernel, buffers, params, op.groups, op.width, {4})
+        writes = {5} if w.format.lut else {4}
+        self.dispatch(op.kernel, buffers, list(op.params), op.groups, op.width, writes)
         return op.kernel.decode()
 
     def project(self, x, w, handles, m, group=None, rows=False):
@@ -220,6 +250,8 @@ def activations(m, k):
 def label(w):
     if isinstance(w, Packed):
         return dict(types())[w.format.bits - GGML]
+    if isinstance(w, MatrixLut4):
+        return f"lut4{'_f16' if w.format.table == F16 else ''}"
     return f"q{w.format.bits}{'_f16' if w.format.table == F16 else ''}"
 
 
@@ -230,7 +262,7 @@ def check_product(got, exact, w, name, family, report):
     report[key] = max(report.get(key, 0), error / ideal)
     # Staged kernels round every weight to BF16 before the product. For packed types
     # the reference has rounded weights, and the row kernels don't round them.
-    limit = 1.05 if family != "staged" and not isinstance(w, Packed) else 2.2
+    limit = 1.05 if family not in ("staged", "tile") and not isinstance(w, Packed) else 2.2
     assert error < limit * ideal, f"{name}, {len(got)} rows: {error:.3e}, rounding {ideal:.3e}"
 
 
@@ -259,7 +291,11 @@ def check_projection(bench, w, report, offset=0, group=None):
             assert (raw[m:] == GUARD).all(), f"{name} wrote past row {m}"
             check_product(raw[:m], exact[:m], w, name, family, report)
             outputs.append(raw[:m])
-        np.testing.assert_array_equal(*outputs, err_msg=f"{short[1]} and {wide[1]}, {m} rows")
+        # 8-SG K-split in tile16 reduces in 8 partial sums vs 1 in tile64; both stay near BF16 ULP.
+        ideal = relative(from_bf16(to_bf16(exact[:m])).astype(np.float64), exact[:m])
+        diff = relative(from_bf16(outputs[0]).astype(np.float64),
+                        from_bf16(outputs[1]).astype(np.float64))
+        assert diff < 2.2 * ideal, f"{short[1]} vs {wide[1]}, {m} rows: diff {diff:.3e}"
     single = np.concatenate([bench.result(h, 1, w.n, "one row") for h in alone])
     for m, handle, name in more:
         np.testing.assert_array_equal(bench.result(handle, m, w.n, name), single[:m],
@@ -277,7 +313,7 @@ def check_projection(bench, w, report, offset=0, group=None):
 
 def check_same_bytes(bench, bits, table):
     """Formats that hold the same values give the same bytes."""
-    a = Matrix(128, 1024, 4, F16)
+    a = Matrix(128, 1024, 4, F16, limit=8 if bits == 3 else None)
     a.set(*(np.round(v * 2**14) / 2**14 for v in a.values()))  # exact in either type
     a.set(*(from_bf16(to_bf16(v)) for v in a.values()))
     base, other = a.like(4, BF16), a.like(bits, table)
@@ -362,7 +398,7 @@ def main():
     a = p.parse_args()
     report, cases = {}, 0
     for table in (BF16, F16):
-        for bits in (4, 5, 6, 8):
+        for bits in (3, 4, 5, 6, 8):
             bench = Bench(a.host, a.metallib)
             try:
                 # Glimmer's widths, then Gemma 4's, which are odd multiples
@@ -379,15 +415,28 @@ def main():
                 for offset in (1, 6):
                     check_projection(bench, w, report, offset)
                     cases += 1
-                # Kernels take any power-of-two group from 32. The loader
-                # accepts 64 only.
-                check_projection(bench, Matrix(128, 1024, bits, table, group=128), report, group=128)
-                cases += 1 + check_same_bytes(bench, bits, table)
+                # Group sizes 32 and 128.
+                for grp in (32, 128):
+                    check_projection(bench, Matrix(128, 1024, bits, table, group=grp),
+                                     report, group=grp)
+                    cases += 1
+                cases += check_same_bytes(bench, bits, table)
                 gate, up = (Matrix(192, 1536, bits, table) for _ in range(2))
                 gate.set(*(40 * v for v in gate.values()))  # drive the sigmoid through its range
                 cases += check_swiglu(bench, gate, up) + check_embedding(bench, bits, table)
             finally:
                 bench.close()
+        # Non-uniform 4-bit LUT4 across group sizes 32, 64, 128.
+        bench = Bench(a.host, a.metallib)
+        try:
+            for grp in (32, 64, 128):
+                check_projection(bench, MatrixLut4(128, 1024, table, group=grp),
+                                 report, offset=3 if grp == 64 else 0, group=grp)
+                bench.d.graph.clear()
+                bench.api.stage_truncate_ops(0)
+                cases += 1
+        finally:
+            bench.close()
     for number, name in types():
         bench = Bench(a.host, a.metallib)
         try:
@@ -403,7 +452,7 @@ def main():
     if a.verbose:
         for (name, family), ratio in sorted(report.items()):
             print(f"{name:7} {family:6} at most {ratio:.3f} x the BF16 rounding error")
-    print(f"affine kernels: {cases} cases at 4, 5, 6 and 8 bits with BF16 and F16 tables, "
+    print(f"affine kernels: {cases} cases at 3, 4, 5, 6, 8 bits and LUT4 with BF16 and F16 tables, "
           f"and {len(types())} packed types")
 
 

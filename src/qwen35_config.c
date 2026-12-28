@@ -91,7 +91,11 @@ static int format_of(const json_t *quantization, const char *module,
     *out = (qd_affine){.bits = (uint8_t)bits, .group = (uint16_t)group};
     return 0;
   }
-  return qd_affine_parse(quantization, module, NULL, out, error, size);
+  if (qd_affine_parse(quantization, module, NULL, out, error, size))
+    return -1;
+  if (out->lut)
+    return fail(error, size, "%s uses lut4; this adapter reads MLX affine codes", module);
+  return 0;
 }
 
 // Match the checkpoint reader's file precedence even when a folder holds

@@ -472,7 +472,7 @@ static void test_formats(void) {
   c = parse(&moe26, with_entries(6, 30, "\"#.router.proj\":false"));
   binds(&moe26, &c, 1, roles);
   assert(!roles->layers[0].moe.router_proj.bits && roles->layers[0].moe.up.bits == 6);
-  // A 3-bit default is fine while nothing takes it, which a router without an
+  // A 2-bit default is fine while nothing takes it, which a router without an
   // entry does not. The gate of the experts is the first to do so here.
   char every[1024] = "";
   static const char *const modules[] = {
@@ -481,13 +481,13 @@ static void test_formats(void) {
       "experts.switch_glu.down_proj", "experts.switch_glu.gate_proj"};
   for (int m = 0; m < 10; m++) {
     if (m == 9)
-      refuses(&moe26, with_embed(with_entries(3, 30, every)),
-              "language_model.model.layers.0.experts.switch_glu.gate_proj has 3-bit codes",
+      refuses(&moe26, with_embed(with_entries(2, 30, every)),
+              "language_model.model.layers.0.experts.switch_glu.gate_proj has 2-bit codes",
               QD_AFFINE_SUPPORTED);
     size_t n = strlen(every);
     snprintf(every + n, sizeof every - n, "%s\"#.%s\":{\"bits\":4}", m ? "," : "", modules[m]);
   }
-  c = parse(&moe26, with_embed(with_entries(3, 30, every)));
+  c = parse(&moe26, with_embed(with_entries(2, 30, every)));
   binds(&moe26, &c, 1, roles);
   assert(!roles->layers[0].moe.router_proj.bits && roles->layers[0].moe.gate.bits == 4);
   free(roles);
@@ -511,19 +511,27 @@ static void test_refusals(void) {
   positions = 262144;
 
   refuses(&dense12, NULL, "missing quantization", QD_AFFINE_SUPPORTED);
-  refuses(&dense12, "{\"bits\":3,\"group_size\":64}", "language_model.model.embed_tokens",
-          "3-bit codes in groups of 64");
+  refuses(&dense12, "{\"bits\":2,\"group_size\":64}", "language_model.model.embed_tokens",
+          "2-bit codes in groups of 64");
   refuses(&dense12, "{\"bits\":8,\"group_size\":32,\"mode\":\"mxfp8\"}", "'mxfp8'",
           QD_AFFINE_SUPPORTED);
-  refuses(&moe26, with_entries(4, 30, "\"#.experts.switch_glu.up_proj\":{\"bits\":3}"),
-          "language_model.model.layers.0.experts.switch_glu.up_proj has 3-bit codes",
+  refuses(&moe26, with_entries(4, 30, "\"#.experts.switch_glu.up_proj\":{\"bits\":2}"),
+          "language_model.model.layers.0.experts.switch_glu.up_proj has 2-bit codes",
           QD_AFFINE_SUPPORTED);
   refuses(&dense31, with_entries(4, 60, "\"#.mlp.down_proj\":false"),
           "language_model.model.layers.0.mlp.down_proj is not quantized", QD_AFFINE_SUPPORTED);
-  refuses(&dense31, with_entries(4, 60, "\"#.self_attn.k_proj\":{\"group_size\":32,\"bits\":4}"),
-          "language_model.model.layers.0.self_attn.k_proj", "groups of 32");
+  refuses(&dense31, with_entries(4, 60, "\"#.self_attn.k_proj\":{\"group_size\":256,\"bits\":4}"),
+          "language_model.model.layers.0.self_attn.k_proj", "groups of 256");
+  // 3-bit and groups of 32/128 are supported.
+  assert(parse(&dense12, "{\"bits\":3,\"group_size\":64}").embed.bits == 3);
+  assert(parse(&dense31, with_entries(4, 60, "\"#.self_attn.k_proj\":{\"group_size\":32,\"bits\":4}"))
+             .formats[0][GEMMA4_K]
+             .group == 32);
+  assert(parse(&dense31, with_entries(4, 60, "\"#.self_attn.k_proj\":{\"group_size\":128,\"bits\":4}"))
+             .formats[0][GEMMA4_K]
+             .group == 128);
   // Dense files have no experts, so an entry for one is not read.
-  parse(&dense31, with_entries(4, 1, "\"#.experts.switch_glu.up_proj\":{\"bits\":3}"));
+  parse(&dense31, with_entries(4, 1, "\"#.experts.switch_glu.up_proj\":{\"bits\":2}"));
 
   // Widths that disagree with the tensors.
   c = parse(&dense12, affine);

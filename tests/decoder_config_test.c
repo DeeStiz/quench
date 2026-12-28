@@ -495,7 +495,9 @@ int main(void) {
   check_file((tensors){.bits = 4, .misaligned = true}, NULL);
   check_file((tensors){.bits = 4, .head_scales = "F16", .no_steps = true}, NULL);
   check_file((tensors){.bits = 4, .scales = "F16", .norms = "F16", .misaligned = true}, NULL); // Llama
-  check_file((tensors){.tied = true, .bits = 6, .no_steps = true}, NULL);
+  check_file((tensors){.tied = true, .bits = 3}, NULL);
+  check_file((tensors){.tied = true, .bits = 5, .scales = "F16"}, NULL);
+  check_file((tensors){.tied = true, .bits = 6}, NULL);
   check_file((tensors){.qk_norm = true, .bits = 2}, "model.embed_tokens.weight: expected [128, 512]");
   check_file((tensors){.bits = 4, .norms = "F32"}, "model.norm.weight: expected BF16 or F16 [512]");
   check_file((tensors){.bits = 4, .extra = "model.layers.1.input_layernorm"},

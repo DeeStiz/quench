@@ -471,7 +471,9 @@ static int check_matrix(checker *k, const char *stem, const char *name, uint32_t
                 t->name, n, K / format.group);
   if (s && !k->table)
     k->table = format.table;
-  k->steps &= s ? (k->latent || format.bits == 4 || format.bits == 8) && format.table == k->table
+  k->steps &= s ? (k->latent || format.bits == 3 || format.bits == 4 || format.bits == 5 ||
+                   format.bits == 6 || format.bits == 8) &&
+                      format.table == k->table
                 : !k->latent;
   k->copied |= t->offset % 8u || (s && (s->offset % 2u || b->offset % 2u));
   k->last = format;

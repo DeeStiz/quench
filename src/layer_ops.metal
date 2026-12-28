@@ -822,8 +822,7 @@ static inline void q35_unpack8(device const uint *w, device const B *scales,
 }
 
 // The same eight values for 5 and 6-bit codes, a little-endian bit stream.
-// `at` is a multiple of eight, so its 40 or 48 bits start on a byte, and the
-// two words that hold them stay inside the row.
+// `at` is a multiple of eight, so its 24, 40 or 48 bits start on a byte.
 template <uint BITS>
 static inline void q35_unpack_stream(device const uint *w,
                                      device const B *scales,
@@ -831,14 +830,21 @@ static inline void q35_unpack_stream(device const uint *w,
                                      uint gshift, thread B4 &lo,
                                      thread B4 &hi) {
   float s = float(scales[at >> gshift]), b = float(biases[at >> gshift]);
+  uint4 step = uint4(0, 1, 2, 3) * BITS;
+  constexpr uint MASK = (1u << BITS) - 1u;
+  if constexpr (BITS == 3u) {
+    packed_uchar3 p3 = *(device const packed_uchar3 *)((device const uchar *)w + (at >> 3) * 3u);
+    uint bits24 = uint(p3[0]) | (uint(p3[1]) << 8) | (uint(p3[2]) << 16);
+    lo = B4(fma(float4((uint4(bits24) >> step) & MASK), float4(s), float4(b)));
+    hi = B4(fma(float4((uint4(bits24 >> 12) >> step) & MASK), float4(s), float4(b)));
+    return;
+  }
   ulong bit = at * BITS;
   uint shift = uint(bit) & 31u;
   uint w0 = w[bit >> 5], w1 = w[(bit >> 5) + 1u];
   // Bits 0-31 and the 32 from bit 4 * BITS, where the second four codes start.
   uint first = (w0 >> shift) | ((w1 << (31u - shift)) << 1u);
   uint second = (first >> (4u * BITS)) | ((w1 >> shift) << (32u - 4u * BITS));
-  uint4 step = uint4(0, 1, 2, 3) * BITS;
-  constexpr uint MASK = (1u << BITS) - 1u;
   lo = B4(fma(float4((uint4(first) >> step) & MASK), float4(s), float4(b)));
   hi = B4(fma(float4((uint4(second) >> step) & MASK), float4(s), float4(b)));
 }
@@ -872,6 +878,12 @@ static inline void q35_affine_embed_stream(device const uint *ids,
   device B4 *out = (device B4 *)(y + ulong(g.y) * H + col);
   out[0] = lo;
   out[1] = hi;
+}
+
+kernel void q35_affine_embed_q3(device const uint *ids, device const uint *w,
+                                device const B *scales, device const B *biases,
+                                device B *y, Q35_P, Q35_GROUP, Q35_TID) {
+  q35_affine_embed_stream<3>(ids, w, scales, biases, y, p, g, tid);
 }
 
 kernel void q35_affine_embed_q5(device const uint *ids, device const uint *w,
@@ -936,7 +948,7 @@ static inline void q35_affine_linear_impl(device const B *x,
       u1 = float4(B4(fma(float4(as_type<uchar4>(w0b)), float4(s0), float4(b0))));
       v0 = float4(B4(fma(float4(as_type<uchar4>(w1a)), float4(s1), float4(b1))));
       v1 = float4(B4(fma(float4(as_type<uchar4>(w1b)), float4(s1), float4(b1))));
-    } else if constexpr (BITS == 5u || BITS == 6u) {
+    } else if constexpr (BITS == 3u || BITS == 5u || BITS == 6u) {
       B4 lo, hi, lo1, hi1;
       q35_unpack_stream<BITS>(w, scales, biases, row + k, gshift, lo, hi);
       q35_unpack_stream<BITS>(w, scales, biases, row1 + k, gshift, lo1, hi1);
@@ -1071,6 +1083,13 @@ static inline void q35_affine_linear_stream(device const B *x,
                                    p[7], lane);
 }
 
+kernel void q35_affine_linear_q3(device const B *x, device const uint *w,
+                                 device const B *scales, device const B *biases,
+                                 device B *y, Q35_P, Q35_GROUP, Q35_SG,
+                                 Q35_LANE) {
+  q35_affine_linear_stream<3>(x, w, scales, biases, y, p, g, sg, lane);
+}
+
 kernel void q35_affine_linear_q5(device const B *x, device const uint *w,
                                  device const B *scales, device const B *biases,
                                  device B *y, Q35_P, Q35_GROUP, Q35_SG,
@@ -1117,7 +1136,7 @@ static inline void q35_rows_unpack_b4(device const uint *w,
     uint w0 = w[at >> 2], w1 = w[(at >> 2) + 1u];
     lo = B4(fma(float4(as_type<uchar4>(w0)), float4(s), float4(b)));
     hi = B4(fma(float4(as_type<uchar4>(w1)), float4(s), float4(b)));
-  } else if constexpr (BITS == 5u || BITS == 6u) {
+  } else if constexpr (BITS == 3u || BITS == 5u || BITS == 6u) {
     q35_unpack_stream<BITS>(w, scales, biases, at, gshift, lo, hi);
   } else {
     device const B *wr = (device const B *)w + at;
@@ -1187,6 +1206,13 @@ static inline void q35_rows_impl(device const B *x, device const uint *w,
 }
 
 #define Q35_ROWS_CALL x, w, scales, biases, y, p, g, sg, lane
+
+kernel void q35_affine_rows_q3(device const B *x, device const uint *w,
+                               device const B *scales, device const B *biases,
+                               device B *y, Q35_P, Q35_GROUP, Q35_SG,
+                               Q35_LANE) {
+  q35_rows_impl<3, 8, 4, 1, 4>(Q35_ROWS_CALL);
+}
 
 kernel void q35_affine_rows_q4(device const B *x, device const uint *w,
                                device const B *scales, device const B *biases,

@@ -12,7 +12,7 @@
 
 enum { H = 2816, FF = 2112, MF = 704, E = 128, K = 8, V = 262144 };
 enum { X = 1, Y = 2, IDS = 3, WEIGHTS = 4, ROWS = 5, OWNER = 6, RUNS = 7, MID = 8 };
-static const uint32_t widths[] = {4, 5, 6, 8};
+static const uint32_t widths[] = {4, 3, 5, 6, 8};
 
 static qd_op ops[4];
 static char error[256];
@@ -98,8 +98,8 @@ static void test_saved_outputs(void) {
     gemma4_expert_rows(fresh(), &l, X, IDS, WEIGHTS, MID, Y, H, MF, K, m);
     assert(graph.count == 2);
     expect(0, "gemma4_moe_geglu_q4_q4", LIST(X, IDS, 10, 11, 12, 20, 21, 22, MID),
-           LIST(H, MF, K), MF / 4, m * K, 128);
-    expect(1, "gemma4_moe_down_q4", LIST(MID, IDS, WEIGHTS, 30, 31, 32, Y), LIST(H, MF, K), H / 4,
+           LIST(H, MF, K, 64, 64), MF / 4, m * K, 128);
+    expect(1, "gemma4_moe_down_q4", LIST(MID, IDS, WEIGHTS, 30, 31, 32, Y), LIST(H, MF, K, 64), H / 4,
            m, 128);
     outputs(0, MID), outputs(1, Y);
   }
@@ -115,7 +115,7 @@ static void test_saved_outputs(void) {
 
 static void test_other_widths(void) {
   char name[64];
-  for (size_t b = 1; b < 4; b++) {
+  for (size_t b = 1; b < sizeof widths / sizeof *widths; b++) {
     uint32_t bits = widths[b];
     qd_affine f = {.bits = (uint8_t)bits, .table = QD_TYPE_BF16, .group = 64};
     qd_matrix w = matrix(10, bits);
@@ -142,7 +142,7 @@ static void test_other_widths(void) {
     }
   }
   // The head: more code words than 32 bits count, but fewer weights.
-  for (size_t b = 0; b < 4; b++) {
+  for (size_t b = 0; b < sizeof widths / sizeof *widths; b++) {
     gemma4_project(fresh(), X, matrix(10, widths[b]), Y, 5376, V, 1);
     assert(graph.count == 1 && !graph.failed);
   }
@@ -159,11 +159,12 @@ static void test_other_widths(void) {
 // Gate and up may differ in width, and so may down.
 static void test_experts(void) {
   char name[64];
-  for (size_t a = 0; a < 4; a++)
-    for (size_t b = 0; b < 4; b++) {
+  const size_t nw = sizeof widths / sizeof *widths;
+  for (size_t a = 0; a < nw; a++)
+    for (size_t b = 0; b < nw; b++) {
       const gemma4_moe_layer l = {.gate = matrix(10, widths[a]),
                                   .up = matrix(20, widths[b]),
-                                  .down = matrix(30, widths[(a + b) % 4])};
+                                  .down = matrix(30, widths[(a + b) % nw])};
       gemma4_expert_rows(fresh(), &l, X, IDS, WEIGHTS, MID, Y, H, MF, K, 3);
       assert(graph.count == 2 && !graph.failed);
       snprintf(name, sizeof name, "gemma4_moe_geglu_q%u_q%u", widths[a], widths[b]);
@@ -191,18 +192,18 @@ static void test_experts(void) {
 }
 
 static void test_failures(void) {
-  qd_matrix odd = matrix(10, 3), four = matrix(20, 4);
+  qd_matrix odd = matrix(10, 2), four = matrix(20, 4);
   gemma4_project(fresh(), X, odd, Y, H, FF, 1);
-  assert(graph.failed && strstr(error, "3-bit"));
+  assert(graph.failed && strstr(error, "2-bit"));
   gemma4_project(fresh(), X, odd, Y, H, FF, 100);
   assert(graph.failed);
   gemma4_embed(fresh(), IDS, odd, Y, H, 1);
   assert(graph.failed);
   gemma4_geglu(fresh(), X, four, odd, Y, ROWS, H, FF, 16);
-  assert(graph.failed && strstr(error, "3-bit"));
+  assert(graph.failed && strstr(error, "2-bit"));
   const gemma4_moe_layer l = {.gate = four, .up = four, .down = odd};
   gemma4_expert_rows(fresh(), &l, X, IDS, WEIGHTS, MID, Y, H, MF, K, 1);
-  assert(graph.failed && strstr(error, "3-bit") && !graph.count);
+  assert(graph.failed && strstr(error, "2-bit") && !graph.count);
 }
 
 int main(void) {

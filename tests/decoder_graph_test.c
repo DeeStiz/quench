@@ -23,7 +23,7 @@ static qd_decoder_matrix matrix(uint32_t *next) {
   uint32_t first = *next;
   *next += 3;
   return (qd_decoder_matrix){.weight = first, .scales = first + 1, .biases = first + 2,
-                             .format = {4, table, 64}};
+                             .format = {.bits = 4, .table = table, .group = 64}};
 }
 
 static uint32_t count_ops(const qd_op *ops, uint32_t n, const char *kernel) {

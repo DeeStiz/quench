@@ -9,8 +9,10 @@
 #include <errno.h>
 #include <math.h>
 #include <float.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 // Nearest BF16, ties to even.
 static uint16_t bf16(float value) {
@@ -145,6 +147,35 @@ int qd_gguf_read(int fd, const qd_stored *s, uint64_t rows, uint64_t bytes, void
   return status;
 }
 
+typedef struct {
+  uint32_t type, group, bits;
+  uint64_t rows, columns, stride;
+  const uint8_t *packed;
+  uint16_t *values;
+  uint8_t *codes;
+  uint16_t *scales, *biases;
+  int status;
+} gguf_affine_job;
+
+static void *gguf_affine_worker(void *arg) {
+  gguf_affine_job *j = arg;
+  j->status = qd_ggml_unpack(j->type, j->packed, j->rows * j->columns, j->values);
+  if (!j->status)
+    qd_affine_quantize(j->values, (uint32_t)j->rows, (uint32_t)j->columns, j->group, j->bits,
+                       j->codes, j->scales, j->biases);
+  return NULL;
+}
+
+static unsigned gguf_worker_count(uint64_t rows, uint64_t columns) {
+  if (rows < 64 || rows * columns < 262144u)
+    return 1u;
+  long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+  unsigned threads = cpus > 1 ? (unsigned)(cpus > 8 ? 8 : cpus) : 1u;
+  if (threads > rows / 32u)
+    threads = (unsigned)(rows / 32u);
+  return threads > 1u ? threads : 1u;
+}
+
 int qd_gguf_read_affine(int fd, const qd_stored *s, uint64_t rows, uint64_t columns,
                         uint8_t *codes, uint16_t *scales, uint16_t *biases) {
   const uint32_t type = s->type == QG_TYPE_F32 ? QG_TYPE_BF16 : s->type; // qd_gguf_read's
@@ -155,9 +186,10 @@ int qd_gguf_read_affine(int fd, const qd_stored *s, uint64_t rows, uint64_t colu
     return -1;
   }
   const uint64_t stride = columns / block * block_bytes, stored = (s->bytes[0] + s->bytes[1]) / rows;
-  // A megabyte of values at a time, so that a large table needs no copy in memory.
-  // Rows that were moved or come in two parts are read all at once.
-  const uint64_t step = columns < 1u << 20 ? (1u << 20) / columns : 1;
+  // A few megabytes of values at a time keeps memory bounded while giving
+  // worker threads enough rows to saturate CPU unpack + Q8 quantization.
+  const uint64_t chunk_elems = 4u << 20;
+  const uint64_t step = columns < chunk_elems ? chunk_elems / columns : 1;
   const uint64_t read = s->change || s->bytes[1] || rows < step ? rows : step;
   uint8_t *packed = malloc(read * stride);
   uint16_t *values = malloc((rows < step ? rows : step) * columns * sizeof *values);
@@ -170,11 +202,49 @@ int qd_gguf_read_affine(int fd, const qd_stored *s, uint64_t rows, uint64_t colu
         part.offset[0] += r * stored, part.bytes[0] = n * stored;
       status = qd_gguf_read(fd, &part, read < rows ? n : rows, (read < rows ? n : rows) * stride, packed);
     }
-    if (!status)
-      status = qd_ggml_unpack(type, packed + r % read * stride, n * columns, values);
-    if (!status)
-      qd_affine_quantize(values, (uint32_t)n, (uint32_t)columns, s->group, s->bits,
-                         codes + r * columns * s->bits / 8, scales + r * groups, biases + r * groups);
+    if (status)
+      break;
+    const uint8_t *base_packed = packed + (r % read) * stride;
+    unsigned workers = gguf_worker_count(n, columns);
+    if (workers <= 1u) {
+      status = qd_ggml_unpack(type, base_packed, n * columns, values);
+      if (!status)
+        qd_affine_quantize(values, (uint32_t)n, (uint32_t)columns, s->group, s->bits,
+                           codes + r * columns * s->bits / 8, scales + r * groups, biases + r * groups);
+      continue;
+    }
+    pthread_t tids[8];
+    gguf_affine_job jobs[8];
+    unsigned started = 0;
+    for (unsigned t = 0; t < workers; ++t) {
+      uint64_t lo = n * t / workers, hi = n * (t + 1u) / workers;
+      jobs[t] = (gguf_affine_job){
+          .type = type,
+          .group = s->group,
+          .bits = s->bits,
+          .rows = hi - lo,
+          .columns = columns,
+          .stride = stride,
+          .packed = base_packed + lo * stride,
+          .values = values + lo * columns,
+          .codes = codes + (r + lo) * columns * s->bits / 8,
+          .scales = scales + (r + lo) * groups,
+          .biases = biases + (r + lo) * groups,
+          .status = 0,
+      };
+      if (t + 1u == workers) {
+        gguf_affine_worker(&jobs[t]);
+      } else if (!pthread_create(&tids[started], NULL, gguf_affine_worker, &jobs[t])) {
+        ++started;
+      } else {
+        gguf_affine_worker(&jobs[t]);
+      }
+    }
+    for (unsigned t = 0; t < started; ++t)
+      pthread_join(tids[t], NULL);
+    for (unsigned t = 0; t < workers; ++t)
+      if (jobs[t].status)
+        status = jobs[t].status;
   }
   free(packed), free(values);
   return status;

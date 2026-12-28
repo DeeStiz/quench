@@ -3,8 +3,8 @@
 ENGINE_SOURCES += src/gemma4_step.c
 STAGE_AIR += build/gemma4_step.air
 
-build/gemma4_step_graph_test: $$(call qd_objects,tests/gemma4_step_graph_test.c src/gemma4_step.c \
-    src/step_ops.c) $(QWEN35_OPS) Makefile | build
+build/gemma4_step_graph_test: $$(call qd_objects,tests/gemma4_step_graph_test.c src/gemma4_ops.c \
+    src/gemma4_step.c src/step_ops.c) $(QWEN35_OPS) Makefile | build
 	$(CC) $(LDFLAGS) $(filter-out Makefile,$^) $(JSON_LIBS) -lm -o $@
 
 .PHONY: gemma4-step-graph-test

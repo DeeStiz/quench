@@ -23,10 +23,15 @@ static int parse(const char *json, const char *module, const char *key, qd_affin
   return status;
 }
 
-static void accepts(const char *json, const char *module, const char *key, unsigned bits) {
+static void accepts_g(const char *json, const char *module, const char *key,
+                      unsigned bits, unsigned group, unsigned lut) {
   qd_affine f;
   assert(!parse(json, module, key, &f));
-  assert(f.bits == bits && f.group == 64 && f.table == 0);
+  assert(f.bits == bits && f.group == group && f.table == 0 && f.lut == lut);
+}
+
+static void accepts(const char *json, const char *module, const char *key, unsigned bits) {
+  accepts_g(json, module, key, bits, 64, 0);
 }
 
 static void refuses(const char *json, const char *module, const char *reason) {
@@ -45,6 +50,9 @@ static void test_parse(void) {
       "\"a.v\":{\"group_size\":64,\"bits\":8,\"mode\":null},"
       "\"a.norm\":false,\"a.up\":true,\"a.empty\":{},\"a.three\":{\"bits\":3},"
       "\"a.wide\":{\"bits\":4,\"group_size\":128},"
+      "\"a.tight\":{\"bits\":4,\"group_size\":32},"
+      "\"a.lut\":{\"mode\":\"lut4\",\"bits\":4,\"group_size\":64},"
+      "\"a.badgrp\":{\"bits\":4,\"group_size\":256},"
       "\"a.fp4\":{\"mode\":\"nvfp4\",\"bits\":4,\"group_size\":16},"
       "\"a.text\":{\"bits\":\"4\"},\"a.number\":4}";
   accepts(mixed, "a.other", NULL, 4);
@@ -53,23 +61,27 @@ static void test_parse(void) {
   accepts(mixed, "a.k", NULL, 6);
   accepts(mixed, "a.v", NULL, 8);
   accepts(mixed, "a.up", NULL, 4);
+  accepts(mixed, "a.three", NULL, 3);
+  accepts_g(mixed, "a.wide", NULL, 4, 128, 0);
+  accepts_g(mixed, "a.tight", NULL, 4, 32, 0);
+  accepts_g(mixed, "a.lut", NULL, 4, 64, 1);
   // An entry that names no bits gets MLX's default, not the file's.
   accepts("{\"bits\":8,\"group_size\":64,\"m\":{\"group_size\":64}}", "m", NULL, 4);
   accepts("{\"bits\":8,\"group_size\":64}", "m", NULL, 8);
   accepts("{}", "m", NULL, 4);
 
   refuses(mixed, "a.norm", "not quantized");
-  refuses(mixed, "a.three", "3-bit codes in groups of 64");
-  refuses(mixed, "a.wide", "4-bit codes in groups of 128");
+  refuses(mixed, "a.badgrp", "4-bit codes in groups of 256");
   refuses(mixed, "a.fp4", "'nvfp4'");
   refuses(mixed, "a.text", QD_AFFINE_SUPPORTED);
   refuses(mixed, "a.number", "must be an object");
-  refuses("{\"bits\":4,\"group_size\":32}", "m", "groups of 32");
-  static const int unsupported[] = {-1, 0, 1, 2, 3, 7, 9, 16, 260};
+  refuses("{\"bits\":4,\"group_size\":16}", "m", "groups of 16");
+  refuses("{\"mode\":\"lut4\",\"bits\":5,\"group_size\":64}", "m", "5-bit codes");
+  static const int unsupported[] = {-1, 0, 1, 2, 7, 9, 16, 260};
   for (size_t i = 0; i < sizeof unsupported / sizeof *unsupported; ++i) {
     char json[64];
     snprintf(json, sizeof json, "{\"group_size\":64,\"bits\":%d}", unsupported[i]);
-    refuses(json, "m", "4, 5, 6 or 8-bit codes");
+    refuses(json, "m", "3, 4, 5, 6 or 8-bit codes");
   }
   qd_affine f;
   assert(parse("[4, 64]", "m", NULL, &f) == -1 && strstr(error, "must be an object"));
@@ -78,13 +90,13 @@ static void test_parse(void) {
 }
 
 static void test_dispatch(void) {
-  static const uint8_t bits[] = {4, 5, 6, 8};
+  static const uint8_t bits[] = {3, 4, 5, 6, 8};
   static const uint8_t tables[] = {QD_TYPE_BF16, QD_TYPE_F16};
-  const char *seen[8 * QD_AFFINE_KERNELS];
+  const char *seen[10 * QD_AFFINE_KERNELS];
   size_t count = 0;
   assert(!qd_affine_register() && !qd_affine_register());
   for (size_t t = 0; t < 2; ++t)
-    for (size_t b = 0; b < 4; ++b) {
+    for (size_t b = 0; b < 5; ++b) {
       qd_affine f = {.bits = bits[b], .table = tables[t], .group = 64};
       const uint32_t k = 1536, n = 192;
       assert(qd_affine_words(f, k) == k / 32u * bits[b] && qd_affine_groups(f, k) == k / 64u);
@@ -139,7 +151,19 @@ static void test_dispatch(void) {
       // k need not fill the eight groups of a SIMD-group round.
       assert(!qd_affine_project(f, 704, n, 1, &op) && !qd_affine_project(f, 3840, n, 40, &op));
     }
-  // A packed type of GGUF: the same row kernels, then tiles for any more rows.
+  // LUT4 dispatch (6 buffers, BF16 and F16 tables, groups 32/64/128).
+  for (size_t t = 0; t < 2; ++t) {
+    qd_affine fl = {.bits = 4, .table = tables[t], .group = 64, .lut = 1};
+    qd_op op = {0};
+    assert(!qd_affine_project(fl, 1024, 192, 1, &op) && op.count == 6 &&
+           strstr(op.kernel, "_lut4_r4"));
+    assert(!qd_affine_project(fl, 1024, 192, 12, &op) && op.count == 6 &&
+           strstr(op.kernel, "affine_short_nax_fast_lut4") && op.width == 256);
+    assert(!qd_affine_project(fl, 1024, 192, 64, &op) && op.count == 6 &&
+           strstr(op.kernel, "affine_staged_rows_lut4"));
+    assert(qd_affine_swiglu(fl, 1024, 192, 64, &op) < 0);
+  }
+  // A packed type of GGUF: row kernels (1..5), 8-SG short tile (6..16), staged (17+).
   qd_affine f = qd_affine_packed(QD_TYPE_GGML + 21);
   const char *const *names = qd_affine_kernels(f);
   assert(f.bits == QD_TYPE_GGML + 21 && names && !strcmp(names[2], "affine_vector_three_iq3_s_r2"));
@@ -150,6 +174,9 @@ static void test_dispatch(void) {
     assert(s && s->count == 5 && s->writes == 1u << 4 && s->byte_reads == 0x0e);
     if (m <= QD_AFFINE_ROWS)
       assert(op.kernel == names[m - 1] && op.groups[0] * (m == 1 ? 16 : 4) == 192);
+    else if (m <= 16)
+      assert(!strcmp(op.kernel, "affine_short_rows_iq3_s") && op.params[4] == m &&
+             op.groups[0] == 6 && op.width == 256);
     else
       assert(!strcmp(op.kernel, "affine_staged_rows_iq3_s") && op.params[2] == m &&
              op.groups[0] == 3 && op.groups[1] == (m + 63) / 64);
@@ -168,8 +195,8 @@ static void test_dispatch(void) {
   const qd_affine none[] = {{0},
                             {.bits = 4, .group = 64},
                             {.bits = 4, .group = 64, .table = QD_TYPE_F32},
-                            {.bits = 4, .group = 128, .table = QD_TYPE_BF16},
-                            {.bits = 3, .group = 64, .table = QD_TYPE_BF16},
+                            {.bits = 4, .group = 256, .table = QD_TYPE_BF16},
+                            {.bits = 2, .group = 64, .table = QD_TYPE_BF16},
                             {.bits = 9, .group = 64, .table = QD_TYPE_BF16}};
   for (size_t i = 0; i < sizeof none / sizeof *none; ++i) {
     qd_op op = {0};
@@ -184,9 +211,9 @@ static void test_rows(void) {
   static const char *const names[] = {"rows_q%u_r4%s",  "n_2_q%u_r2%s", "three_q%u_r2%s",
                                       "four_q%u_r2%s", "n_5_q%u_r2%s", "n_6_q%u_r2%s",
                                       "n_7_q%u_r2%s",  "n_8_q%u_r2%s"};
-  static const uint8_t bits[] = {4, 5, 6, 8};
+  static const uint8_t bits[] = {3, 4, 5, 6, 8};
   for (int t = 0; t < 2; ++t)
-    for (size_t b = 0; b < 4; ++b) {
+    for (size_t b = 0; b < 5; ++b) {
       qd_affine f = {.bits = bits[b], .table = t ? QD_TYPE_F16 : QD_TYPE_BF16, .group = 64};
       for (uint32_t m = 1; m <= 8; ++m) {
         qd_op op = {0}, same = {0};
@@ -220,8 +247,8 @@ static void test_rows(void) {
   const qd_signature *s = qd_lookup("affine_embed");
   assert(s && s->count == 5 && s->writes == 1u << 4 && s->byte_reads == 0x0e);
   qd_op op = {0};
-  const qd_affine three = {.bits = 3, .table = QD_TYPE_BF16, .group = 64};
-  assert(qd_affine_rows(three, 512, 64, 1, &op) && qd_affine_embed(three, 512, 1, 0, &op));
+  const qd_affine two = {.bits = 2, .table = QD_TYPE_BF16, .group = 64};
+  assert(qd_affine_rows(two, 512, 64, 1, &op) && qd_affine_embed(two, 512, 1, 0, &op));
 }
 
 enum { K = 192, N = 3 };
@@ -381,7 +408,8 @@ static void test_load(void) {
 }
 
 static void test_selection(void) {
-  qd_affine formats[] = {{4, QD_TYPE_BF16, 64}, {6, QD_TYPE_F16, 64},
+  qd_affine formats[] = {{4, QD_TYPE_BF16, 64, 0}, {6, QD_TYPE_F16, 64, 0},
+                         {3, QD_TYPE_BF16, 32, 0}, {4, QD_TYPE_F16, 64, 1},
                          qd_affine_packed(QD_TYPE_GGML + 21)};
   for (size_t i = 0; i < sizeof formats / sizeof *formats; ++i) {
     qd_affine f = formats[i];
@@ -398,7 +426,7 @@ static void test_selection(void) {
       if (tiled) {
         assert(op.params[4] == m && op.groups[0] == 16 && op.groups[1] == 1);
         if (f.bits >= QD_TYPE_GGML)
-          assert(!strcmp(op.kernel, "affine_short_rows_iq3_s") && op.width == 32);
+          assert(!strcmp(op.kernel, "affine_short_rows_iq3_s") && op.width == 256);
         else
           assert(op.kernel == names[QD_AFFINE_TILE] && op.width == 256);
       }

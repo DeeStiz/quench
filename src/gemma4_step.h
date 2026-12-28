@@ -13,6 +13,7 @@
 #define QUENCH_GEMMA4_STEP_H
 
 #include "gemma4_config.h"
+#include "gemma4_moe.h"
 #include "step_ops.h"
 
 #include <stdint.h>
@@ -39,7 +40,8 @@ typedef struct {
   uint32_t ids, x, scaled, squares, update, update_squares;
   uint32_t q, k, v, query, parts, context, act;
   uint32_t logits, pairs, token;
-  gemma4_input_buffers in; // E2B and E4B only
+  gemma4_input_buffers in;      // E2B and E4B only
+  const gemma4_moe_scratch *moe; // 26B-A4B MoE only (NULL for dense)
 } gemma4_step_buffers;
 
 // Register the signatures (idempotent). gemma4_step_build also names kernels
