@@ -15,6 +15,7 @@ from checkpoint_weights import Weights
 
 
 SOURCES = Path(__file__).resolve().parents[2] / "src"
+GGML_FORMATS = tuple(re.findall(r"X\(\d+,\s*(\w+)\)", (SOURCES / "ggml_types.h").read_text()))
 
 
 def _closing(text, start):
@@ -80,6 +81,16 @@ def kernel_signatures(sources=SOURCES):
         for name, _, base in re.findall(instance, text.replace("\\\n", " ")):
             for call in re.finditer(rf'^{name}\(\s*"(\w+)"', text, re.M):
                 found[call.group(1)] = found[base]
+        # QD_GGML_TYPES pastes or stringifies the format name. Resolve these
+        # before prefix lookup mistakes e.g. a packed dual GLU for a plain Q4.
+        if path.name == "staged.metal":
+            for fmt in GGML_FORMATS:
+                found[f"affine_staged_{fmt}"] = macros["STAGED_KERNEL"]
+                found[f"affine_staged_{fmt}_glu_dual32"] = found["affine_staged_glu_dual32"]
+        if path.name == "ggml_experts.metal":
+            for fmt in GGML_FORMATS:
+                for op in ("glu", "down_combine", "down_parallel"):
+                    found[f"moe_routed_{op}_{fmt}"] = found[f"ggml_routed_{op}"]
     return found
 
 
