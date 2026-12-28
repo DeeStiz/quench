@@ -1,5 +1,7 @@
 // Qwen4 speculative decode, MTP/DFlash2 drafting, copy drafts and sampling.
 #include "decode_loop_internal.h"
+#include <errno.h>
+#include <fcntl.h>
 
 // Head and rollback work owed before the next verification. The inputs it
 // reads (fold rows, the PLE convolution window) are written to the device
@@ -963,6 +965,33 @@ static int bulk_block(qd_decoder *d, const uint32_t *inputs, uint32_t rows,
   return (int)keep;
 }
 
+// The anchor is known before the draft returns. Ask for its scattered PLE
+// pieces while the GPU works. Verification still plans and reads every row.
+static void advise_anchor(qd_decoder *d, uint32_t anchor) {
+#if defined(__APPLE__) && defined(F_RDADVISEV) && defined(READ_ADVISE_RANGES_MAX)
+  if (!d->ple_mapped || anchor >= VOCAB || qd_dl_ple_plan(d, &anchor, 1))
+    return;
+  int saved = errno;
+  struct radvisory ranges[READ_ADVISE_RANGES_MAX];
+  for (uint32_t i = 0; i < d->pieces;) {
+    int fd = d->piece_fds[i];
+    struct radvisoryv hint = {.rav_ranges = ranges};
+    do {
+      ranges[hint.rav_count++] = (struct radvisory){
+          (off_t)d->piece_offsets[i], (int)d->piece_sizes[i]};
+      ++i;
+    } while (i < d->pieces && d->piece_fds[i] == fd &&
+             hint.rav_count < READ_ADVISE_RANGES_MAX);
+    if (fcntl(fd, F_RDADVISEV, &hint))
+      break;
+  }
+  errno = saved;
+#else
+  (void)d;
+  (void)anchor;
+#endif
+}
+
 int qd_decoder_speculate(qd_decoder *d, uint32_t first,
                          const uint16_t *first_hidden, uint32_t max_tokens,
                          uint32_t *tokens, uint32_t *drafts, uint32_t *stats) {
@@ -1244,6 +1273,8 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
                    : qd_dflash_use_shortlist(tokens, n));
       if (dflash_begin(d, &dfb, pending, df_draft, overlap, &head_pending, &o.block))
         return -1;
+      if (head_pending && df_draft)
+        advise_anchor(d, pending);
       if (profile) {
         t_db1 = qd_dl_now();
         if (!overlap) {

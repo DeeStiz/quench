@@ -1003,6 +1003,9 @@ static const char *file_map(int32_t fd, uint64_t *size) {
   void *m = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
   if (m == MAP_FAILED)
     return NULL;
+  // PLE hashes scatter each token's rows across the table. Reading adjacent
+  // pages on a miss wastes I/O. Keep the mapping even if the hint fails.
+  (void)madvise(m, (size_t)st.st_size, MADV_RANDOM);
   mapped[mapped_count].device = st.st_dev;
   mapped[mapped_count].inode = st.st_ino;
   mapped[mapped_count].base = m;

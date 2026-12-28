@@ -35,6 +35,14 @@ ranges and up to 256 partitions. Each packed row uses 64 bytes of U32
 codes and 8 bytes each of BF16 scales and biases. The multipliers, lengths
 and offsets are I64 vectors. The test uses a small temporary checkpoint.
 
+The PLE gather maps each shard with a random access hint because the
+n-gram hashes scatter rows. During an asynchronous DFlash2 draft,
+the pending token and its history are already known. Quench
+[requests those pages early](experiments.md#qwen4-cold-embedding-reads)
+with `F_RDADVISEV` when available. This does not advance the history.
+Verification still reads every row, including the pending token's,
+after the draft selects the block width.
+
 `src/decode_loop.c` runs greedy one-row decode steps over a prepared model. Each step:
 
 1. Hashes the token's 16 PLE n-gram rows and starts reading them on a background queue.

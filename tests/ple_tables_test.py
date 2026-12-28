@@ -84,7 +84,9 @@ def check_per_head(path, case, error):
             rows -= 1
         for name, dtype, width in (("weight", "U32", 16), ("scales", "BF16", 2), ("biases", "BF16", 2)):
             start = len(data)
-            data.extend(bytes(rows * width * (4 if dtype == "U32" else 2)))
+            # Distinguish rows and fields in the mapped read check.
+            stride = width * (4 if dtype == "U32" else 2)
+            data.extend((start + i) % 251 for i in range(rows * stride))
             header[f"{PER_HEAD}ngram_embedding.{h}.{name}"] = dict(
                 dtype=dtype, shape=[rows, width], data_offsets=[start, len(data)])
     run(path, case, error, data, header)
