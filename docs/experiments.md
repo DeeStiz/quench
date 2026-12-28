@@ -2096,6 +2096,63 @@ One greedy completion at each length retrieved the six-digit inventory number fo
 
 LastKV counts distinct tensor storage in the cache at chunk boundaries. The comparison counts 32 layers × 8 KV heads × 128 channels × two BF16 tensors per position. Both exclude weights and temporary memory. Loading took 6.35 s. Prefill covers the synchronized forward pass with input IDs on the GPU. Decode times just nine more IDs after the first. No swapouts during this reference run. These are single observations in PyTorch. The memory warrants a native experiment, but this one lookup leaves broader retrieval quality, chat, tool use and contexts beyond 32K untested.
 
+## Narrow Qwen4 projection arithmetic
+
+**Keep the stock kernel.** On December 28, 2026, two changes to
+`affine_vector_n_rows` saved at most 0.028 ms per verification pass
+on the M5 Max. Both targeted eight-bit **weights** at three and four
+rows with two outputs per SIMD group. KV and prefill stayed BF16.
+`bytes` unpacked each word as an `uchar4` instead of shifting and
+masking. `pair` unpacked both outputs up front and accumulated them
+together in a `float2`, one input row at a time.
+
+[Generator runs](../benchmarks/qwen4-narrow-2026-12-28.csv) used
+`c6cbbebe05fe`, Qwen4-35B-A3B-abliterated-oQ4-mtp and DFlash2 r12.
+We kept the [routing trial settings](#routing-trial-inputs), including
+the eight-row cap, and changed only the Metal library between runs.
+The [narrow driver](benchmarks.md#narrow-qwen4-verification) rotated
+stock, bytes and pair across eight prompts, reversing the order for
+each repeat. Each candidate passed 132 kernel checks and matched all
+4,112 timed and 1,028 profiled output IDs, verification counts and
+copy counts. All 60 processes had nominal thermal endpoints, normal
+memory pressure and no swap-outs.
+
+| Kernel | Coding | Reasoning | Prose | Copy | Non-copy | Round 1 non-copy | Reverse non-copy |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Stock | 315.42 | 318.19 | 172.63 | 1,062.42 | 255.64 | 249.91 | 261.64 |
+| Bytes | 317.47 | 321.15 | 176.99 | 1,057.16 | 259.48 | 256.62 | 262.40 |
+| Pair | 317.73 | 324.25 | 173.14 | 1,068.76 | 257.72 | 253.95 | 261.61 |
+
+Rates pool 256 IDs per eligible run over decode wall seconds. On all
+seven non-copy prompts the first process took 48–131 ms longer to
+decode than its own repeat. Its GPU time differed by at most 6.2 ms.
+Stock went first three times, each candidate twice. The apparent 1.50%
+lead for bytes fell to 0.29% in reverse order. For the next trial,
+warm each prompt separately and report first runs apart from repeats.
+
+| Kernel | Verify GPU 3 (ms) | Verify GPU 4 (ms) | Non-copy GPU (s) | Non-copy wall (s) | Process CPU (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Stock | 8.925 | 9.593 | 13.023 | 14.020 | 11.223 |
+| Bytes | 8.906 | 9.566 | 12.999 | 13.812 | 10.735 |
+| Pair | 8.914 | 9.574 | 13.000 | 13.907 | 10.867 |
+
+The first two columns divide summed verification GPU milliseconds by
+196 three-row and 186 four-row blocks per kernel in separate prose
+profiles. The last three sum the 14 ordinary non-copy runs per kernel.
+GPU and wall cover decode. CPU covers the whole process. Each kernel
+peaked at 1.216 GB process memory and 21.972 GB Metal allocation in
+those runs, rounded to decimal GB. These figures overlap.
+
+[HTTP runs](../benchmarks/qwen4-narrow-http-2026-12-28.csv) used
+six fresh servers in stock, bytes, pair, pair, bytes, stock order.
+Each served the [coding](../tools/coding_bench.py) edit and fix prompts
+and the [router](../tools/router_bench.py) letter with greedy decoding,
+low reasoning effort, seed 117 and a 4,096-ID limit. All six sets
+stopped naturally and matched all 3,451 output IDs per set. Request
+seconds include the full response and exclude server startup. Thermal
+state rose from nominal to fair during server four and stayed fair at
+the remaining endpoints. Use these runs for parity only.
+
 ## Narrow Qwen4 verification schedules
 
 **Keep the current schedule.** On December 26, 2026, running routed
