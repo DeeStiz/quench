@@ -56,6 +56,12 @@ typedef struct {
 typedef struct {
   qd_decoder_config c;
   bool paired_step; // measured fused KV + terminal inverse RMS combination
+  bool split;       // routed experts paged from SSD: record graph cuts after each router
+  bool step_mode;   // set by build: true for step/verify, false for chunk
+  uint32_t cut_count;
+  uint32_t cuts[QD_DECODER_MAX_LAYERS];
+  uint32_t cut_layer[QD_DECODER_MAX_LAYERS]; // MoE layer index 0..moe_layers-1
+  uint32_t expert_ids, expert_owner, expert_runs;
   int kv_mode;      // qd_kv_mode (0 BF16, 2 Q8, 3 K8V4 for head_dim=128 GQA)
   uint32_t capacity;
   qd_decoder_matrix embed, head; // the same matrix when tied
@@ -90,7 +96,8 @@ static inline int qd_decoder_kv_supported(const qd_decoder_config *c, int mode) 
 }
 // Bytes of one K or V position across all kv_heads for mode.
 static inline uint32_t qd_decoder_cache_k_row(const qd_decoder_config *c, int mode) {
-  return c->latent ? QD_LATENT_ROW * 2u : c->kv_heads * qd_kv_k_row_bytes(mode, c->head_dim);
+  return c->latent ? qd_latent_row_dim(c->latent_dim) * 2u
+                   : c->kv_heads * qd_kv_k_row_bytes(mode, c->head_dim);
 }
 static inline uint32_t qd_decoder_cache_v_row(const qd_decoder_config *c, int mode) {
   return c->latent ? 0u : c->kv_heads * qd_kv_v_row_bytes(mode, c->head_dim);

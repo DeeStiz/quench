@@ -3,6 +3,9 @@
 // attention has no RoPE.
 #include "nemotron_h_graph.h"
 
+#include "checkpoint.h"
+#include "ggml_types.h"
+
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -24,11 +27,56 @@ static inline uint32_t f32_bits(float v) {
   return u;
 }
 
+int nh_moe_map(const nh_config *c, const qd_checkpoint *ck, const char *prefix,
+               qd_moe_map *m, char *error, size_t size) {
+  memset(m, 0, sizeof *m);
+  if (!c->n_moe)
+    return 0;
+  uint32_t layer_id[NH_MAX_LAYERS], layer_e[NH_MAX_LAYERS], layer_i[NH_MAX_LAYERS], n = 0;
+  for (uint32_t l = 0; l < c->layers; ++l)
+    if (c->kind[l] == 'E') {
+      layer_id[n] = l;
+      layer_e[n] = nh_layer_experts(c, l);
+      layer_i[n] = nh_layer_moe_inter(c, l);
+      ++n;
+    }
+  const char *p = prefix;
+  if (!p) {
+    p = "backbone.layers.";
+    for (uint32_t i = 0; i < qd_checkpoint_count(ck); ++i)
+      if (!strncmp(qd_checkpoint_tensor(ck, i)->name, "language_model.backbone.", 24)) {
+        p = "language_model.backbone.layers.";
+        break;
+      }
+  }
+  qd_moe_spec spec = {
+      .kind = c->gguf ? QD_MOE_GGML_2 : QD_MOE_MLX_2,
+      .layers = n,
+      .experts = c->n_experts,
+      .prefix = p,
+      .bank = "mixer.switch_mlp",
+      .layer_id = layer_id,
+      .layer_experts = layer_e,
+      .layer_inter = layer_i,
+  };
+  return qd_moe_map_open(ck, &spec, m, error, size);
+}
+
+static void shape_q4(nh_q4 *p, uint32_t in, uint32_t out, const nh_config *c) {
+  p->k = in;
+  p->n = out;
+  if (!p->w && !p->bits && !c->gguf) {
+    p->bits = c->bits ? c->bits : 4u;
+    p->group = c->group_size ? c->group_size : 64u;
+  }
+}
+
 void nh_graph_shape(nh_graph *g) {
   const nh_config *c = &g->c;
   uint32_t H = c->hidden, V = c->vocab, di = nh_d_inner(c), ip = nh_in_proj(c);
   uint32_t Q = c->n_heads * c->head_dim, KV = c->n_kv * c->head_dim;
-#define SHAPE(p, in, out) ((p).k = (in), (p).n = (out))
+  uint32_t mi = nh_moe_in(c);
+#define SHAPE(p, in, out) shape_q4(&(p), (in), (out), c)
   SHAPE(g->embed, H, V);
   SHAPE(g->head, H, V);
   for (uint32_t l = 0; l < c->layers; ++l) {
@@ -42,8 +90,13 @@ void nh_graph_shape(nh_graph *g) {
       SHAPE(L->v, H, KV);
       SHAPE(L->o, Q, H);
     } else {
-      SHAPE(L->fc1, H, c->moe_inter);
-      SHAPE(L->fc2, c->moe_inter, H);
+      uint32_t fl = nh_layer_moe_inter(c, l);
+      if (c->moe_latent) {
+        SHAPE(L->latent_down, H, c->moe_latent);
+        SHAPE(L->latent_up, c->moe_latent, H);
+      }
+      SHAPE(L->fc1, mi, fl);
+      SHAPE(L->fc2, fl, mi);
       SHAPE(L->sh_up, H, c->shared_inter);
       SHAPE(L->sh_down, c->shared_inter, H);
     }
@@ -109,27 +162,91 @@ static uint32_t tile_rows(uint32_t rows) {
   return rows <= 8 ? rows : ((rows + 31u) & ~31u);
 }
 
-// y[rows, n] = x[rows, k] . W^T for an MLX affine 4-bit group-64 linear. x
-// must hold tile_rows(rows) rows; y is allocated with that many unless dst.
+static qd_matrix as_matrix(const nh_q4 *w) {
+  return (qd_matrix){.weight = w->w,
+                     .scales = w->s ? w->s : w->w,
+                     .biases = w->b ? w->b : w->w,
+                     .bits = w->bits,
+                     .group = w->group};
+}
+
+static void emit_embed(builder *b, uint32_t ids, const nh_q4 *w, uint32_t out,
+                       uint32_t H, uint32_t rows) {
+  if (w->bits == 4u && (!w->group || w->group == 64u)) {
+    EMIT(b, "nh_embed_q4", B(ids, w->w, w->s, w->b, out), P(H), 1, rows, 1, 256);
+    return;
+  }
+  if (b->failed)
+    return;
+  qd_graph lg = {.ops = b->ops, .count = b->count, .max = b->max,
+                 .error = b->g->error, .error_size = sizeof b->g->error};
+  qd_matrix_embed(&lg, ids, as_matrix(w), out, H, rows);
+  b->count = lg.count;
+  if (lg.failed)
+    b->failed = 1;
+}
+
+// y[rows, n] = x[rows, k] . W^T for 4/5/6/8-bit MLX affine, BF16 or packed GGML.
 static uint32_t emit_q4(builder *b, uint32_t x, const nh_q4 *w, uint32_t rows,
                         uint32_t dst) {
   nh_graph *g = b->g;
   uint32_t padded = tile_rows(rows);
   uint32_t y = dst ? dst : scratch_alloc(g, (uint64_t)padded * w->n * 2);
-  if (rows <= 8) {
-    static const char *const small[9] = {
-        [1] = "ink_affine_q4_r1", [2] = "ink_affine_q4_r2",
-        [3] = "ink_affine_q4_r3", [4] = "ink_affine_q4_r4",
-        [5] = "ink_affine_q4_r5", [6] = "ink_affine_q4_r6",
-        [7] = "ink_affine_q4_r7", [8] = "ink_affine_q4_r8"};
-    EMIT(b, small[rows], B(x, w->w, w->s, w->b, y), P(w->k, w->n, 0),
-         (w->n + 3u) / 4u, 1, 1, 128);
-  } else {
-    EMIT(b, "affine_staged_q4", B(x, w->w, w->s, w->b, y, g->dummy, g->dummy),
-         P(w->k, w->n, padded, 64, 0, 1), w->n / 64u, (padded + 63u) / 64u, 1,
-         128);
+  if (w->bits == 4u && (!w->group || w->group == 64u)) {
+    if (rows <= 8) {
+      static const char *const small[9] = {
+          [1] = "ink_affine_q4_r1", [2] = "ink_affine_q4_r2",
+          [3] = "ink_affine_q4_r3", [4] = "ink_affine_q4_r4",
+          [5] = "ink_affine_q4_r5", [6] = "ink_affine_q4_r6",
+          [7] = "ink_affine_q4_r7", [8] = "ink_affine_q4_r8"};
+      EMIT(b, small[rows], B(x, w->w, w->s, w->b, y), P(w->k, w->n, 0),
+           (w->n + 3u) / 4u, 1, 1, 128);
+    } else {
+      EMIT(b, "affine_staged_q4", B(x, w->w, w->s, w->b, y, g->dummy, g->dummy),
+           P(w->k, w->n, padded, 64, 0, 1), w->n / 64u, (padded + 63u) / 64u, 1,
+           128);
+    }
+    return y;
   }
+  if (b->failed)
+    return y;
+  qd_graph lg = {.ops = b->ops, .count = b->count, .max = b->max,
+                 .error = g->error, .error_size = sizeof g->error};
+  qd_matrix m = as_matrix(w);
+  if (qd_matrix_staged(&lg, x, m, y, w->k, w->n, rows, w->n, 0))
+    qd_matrix_project(&lg, x, m, y, w->k, w->n, rows, 0, w->n, 0);
+  b->count = lg.count;
+  if (lg.failed)
+    b->failed = 1;
   return y;
+}
+
+static const char *moe_staged_kernel(uint32_t bits) {
+  switch (bits) {
+  case 4: return "affine_staged_q4";
+  case 5: return "affine_staged_q5";
+  case 6: return "affine_staged_q6";
+  case 8: return "affine_staged_q8";
+#define X(TYPE, NAME) case QD_TYPE_GGML + TYPE: return "affine_staged_" #NAME;
+  QD_GGML_TYPES(X)
+#undef X
+  default: return NULL;
+  }
+}
+
+static const char *moe_fc_kernel(uint32_t bits, int second) {
+  switch (bits) {
+  case 4: return second ? "nh_moe_fc2" : "nh_moe_fc1";
+  case 5: return second ? "nh_moe_fc2_q5" : "nh_moe_fc1_q5";
+  case 6: return second ? "nh_moe_fc2_q6" : "nh_moe_fc1_q6";
+  case 8: return second ? "nh_moe_fc2_q8" : "nh_moe_fc1_q8";
+#define X(TYPE, NAME)                                                          \
+  case QD_TYPE_GGML + TYPE:                                                    \
+    return second ? "nh_moe_fc2_" #NAME : "nh_moe_fc1_" #NAME;
+  QD_GGML_TYPES(X)
+#undef X
+  default: return NULL;
+  }
 }
 
 static uint32_t elementwise_groups(uint32_t count) { return (count + 255u) / 256u; }
@@ -169,11 +286,12 @@ int nh_graph_forward(nh_graph *g, uint32_t start, uint32_t rows, int logits,
                      qd_op *ops, uint32_t max_ops, uint32_t *out_count) {
   *out_count = 0;
   g->error[0] = 0;
+  g->cut_count = 0;
   builder b = {.g = g, .ops = ops, .max = max_ops};
   const nh_config *c = &g->c;
   uint32_t H = c->hidden, padded = tile_rows(rows);
   uint32_t di = nh_d_inner(c), cd = nh_conv_dim(c), ip = nh_in_proj(c);
-  uint32_t Q = c->n_heads * c->head_dim, K = c->top_k, I = c->moe_inter;
+  uint32_t Q = c->n_heads * c->head_dim, mi = nh_moe_in(c);
   uint32_t SI = c->shared_inter, eps = f32_bits(c->eps);
   uint32_t scale = f32_bits(1.0f / sqrtf((float)c->head_dim));
   int q4kv = g->kv_cache_q4;
@@ -188,12 +306,21 @@ int nh_graph_forward(nh_graph *g, uint32_t start, uint32_t rows, int logits,
   uint32_t xb = scratch_alloc(g, (uint64_t)padded * H * 2);
   uint32_t ha = scratch_alloc(g, (uint64_t)padded * H * 2);
   uint32_t hb = scratch_alloc(g, (uint64_t)padded * H * 2);
+  if (g->split && c->n_moe) {
+    uint32_t max_s = rows * c->top_k, max_e = c->n_experts;
+    uint32_t max_act = max_s < max_e ? max_s : max_e;
+    uint32_t max_cap = (max_s + max_act * 31u + 31u) & ~31u;
+    uint32_t max_bound = max_cap / 64u + max_act;
+    g->expert_ids = scratch_alloc(g, (uint64_t)max_s * 4u);
+    g->expert_owner = scratch_alloc(g, (uint64_t)(max_cap / 32u) * 4u);
+    g->expert_runs = scratch_alloc(g, (uint64_t)(max_bound + 1u) * 4u);
+  }
   qd_scratch_save(&g->scratch);
-  EMIT(&b, "nh_embed_q4", B(g->io_ids, g->embed.w, g->embed.s, g->embed.b, xa),
-       P(H), 1, rows, 1, 256);
+  emit_embed(&b, g->io_ids, &g->embed, xa, H, rows);
   EMIT(&b, "nh_rmsnorm", B(xa, g->layer[0].norm, ha), P(H, eps, 0, 0), 1, rows,
        1, 256);
   uint32_t x = xa, h = ha;
+  uint32_t moe_idx = 0;
 
   for (uint32_t l = 0; l < c->layers && !b.failed; ++l) {
     qd_scratch_restore(&g->scratch);
@@ -257,47 +384,84 @@ int nh_graph_forward(nh_graph *g, uint32_t start, uint32_t rows, int logits,
       }
       mix = emit_q4(&b, att, &L->o, rows, 0);
     } else {
-      uint32_t ids = scratch_alloc(g, (uint64_t)rows * K * 4);
-      uint32_t wts = scratch_alloc(g, (uint64_t)rows * K * 4);
+      uint32_t E = nh_layer_experts(c, l), K = nh_layer_top_k(c, l);
+      uint32_t I = nh_layer_moe_inter(c, l), S = rows * K;
+      uint32_t ids = g->split ? g->expert_ids : scratch_alloc(g, (uint64_t)S * 4);
+      uint32_t wts = scratch_alloc(g, (uint64_t)S * 4);
       EMIT(&b, "nh_moe_route", B(h, L->gate_w, L->gate_bias, ids, wts),
-           P(H, c->n_experts, K, f32_bits(c->route_scale), (uint32_t)c->norm_topk),
+           P(H, E, K, f32_bits(c->route_scale), (uint32_t)c->norm_topk),
            1, rows, 1, 256);
-      uint32_t routed = scratch_alloc(g, (uint64_t)rows * H * 2);
-      uint32_t S = rows * K, E = c->n_experts;
-      if (rows > 8 && H % 64u == 0 && I % 64u == 0 && E <= 256u) {
+      uint32_t xin = c->moe_latent ? emit_q4(&b, h, &L->latent_down, rows, 0) : h;
+      uint32_t routed_in = scratch_alloc(g, (uint64_t)(c->moe_latent ? padded : rows) * mi * 2);
+      const char *st1 = moe_staged_kernel(L->fc1.bits);
+      const char *st2 = moe_staged_kernel(L->fc2.bits);
+      int grouped = rows > 8 && mi % 64u == 0 && I % 64u == 0 && st1 && st2 &&
+                    (!g->split || I == c->moe_inter) &&
+                    (uint64_t)E * I * mi < (1ULL << 32);
+      uint32_t fc1_s = L->fc1.s ? L->fc1.s : L->fc1.w;
+      uint32_t fc1_b = L->fc1.b ? L->fc1.b : L->fc1.w;
+      uint32_t fc2_s = L->fc2.s ? L->fc2.s : L->fc2.w;
+      uint32_t fc2_b = L->fc2.b ? L->fc2.b : L->fc2.w;
+      if (grouped) {
         // Expert-grouped: each expert's slots fill 32-row tiles of packed
         // rows (cap bounds the padding), runs of up to two tiles each.
         uint32_t active = S < E ? S : E;
         uint32_t cap = (S + active * 31u + 31u) & ~31u;
         uint32_t bound = cap / 64u + active;
         uint32_t pos = scratch_alloc(g, (uint64_t)S * 4);
-        uint32_t owner = scratch_alloc(g, (uint64_t)(cap / 32u) * 4);
-        uint32_t runs = scratch_alloc(g, (uint64_t)(bound + 1u) * 4);
+        uint32_t owner = g->split ? g->expert_owner : scratch_alloc(g, (uint64_t)(cap / 32u) * 4);
+        uint32_t runs = g->split ? g->expert_runs : scratch_alloc(g, (uint64_t)(bound + 1u) * 4);
         EMIT(&b, "nh_moe_plan", B(ids, pos, owner, runs), P(S, E), 1, 1, 1,
              256);
-        uint32_t packed = scratch_alloc(g, (uint64_t)cap * H * 2);
-        EMIT(&b, "nh_moe_pack", B(h, pos, packed), P(H, K), S, 1, 1, 256);
+        if (g->split) {
+          g->cuts[g->cut_count] = b.count;
+          g->cut_layer[g->cut_count] = moe_idx;
+          g->cut_slots[g->cut_count] = bound;
+          g->cut_experts[g->cut_count] = E;
+          g->cut_is_step[g->cut_count] = 0;
+          ++g->cut_count;
+        }
+        uint32_t packed = scratch_alloc(g, (uint64_t)cap * mi * 2);
+        EMIT(&b, "nh_moe_pack", B(xin, pos, packed), P(mi, K), S, 1, 1, 256);
         uint32_t f1 = scratch_alloc(g, (uint64_t)cap * I * 2);
-        EMIT(&b, "affine_staged_q4",
-             B(packed, L->fc1.w, L->fc1.s, L->fc1.b, f1, owner, runs),
-             P(H, I, cap, 64, 1, 1), I / 64u, bound, 1, 128);
+        EMIT(&b, st1,
+             B(packed, L->fc1.w, fc1_s, fc1_b, f1, owner, runs),
+             P(mi, I, cap, L->fc1.group ? L->fc1.group : 64u, 1, 1), I / 64u, bound, 1, 128);
         uint32_t mid = scratch_alloc(g, (uint64_t)cap * I * 2);
         EMIT(&b, "nh_relu2", B(f1, mid), P(cap * I),
              elementwise_groups(cap * I), 1, 1, 256);
-        uint32_t y = scratch_alloc(g, (uint64_t)cap * H * 2);
-        EMIT(&b, "affine_staged_q4",
-             B(mid, L->fc2.w, L->fc2.s, L->fc2.b, y, owner, runs),
-             P(I, H, cap, 64, 1, 1), H / 64u, bound, 1, 128);
-        EMIT(&b, "nh_moe_combine", B(y, pos, wts, routed), P(H, K, rows),
-             elementwise_groups(rows * H), 1, 1, 256);
+        uint32_t y = scratch_alloc(g, (uint64_t)cap * mi * 2);
+        EMIT(&b, st2,
+             B(mid, L->fc2.w, fc2_s, fc2_b, y, owner, runs),
+             P(I, mi, cap, L->fc2.group ? L->fc2.group : 64u, 1, 1), mi / 64u, bound, 1, 128);
+        EMIT(&b, "nh_moe_combine", B(y, pos, wts, routed_in), P(mi, K, rows),
+             elementwise_groups(rows * mi), 1, 1, 256);
       } else {
+        const char *k1 = moe_fc_kernel(L->fc1.bits, 0);
+        const char *k2 = moe_fc_kernel(L->fc2.bits, 1);
+        if (!k1 || !k2) {
+          fail(g->error, sizeof g->error, "unsupported Nemotron-H MoE format (%u/%u)",
+               L->fc1.bits, L->fc2.bits);
+          b.failed = 1;
+          break;
+        }
+        if (g->split) {
+          g->cuts[g->cut_count] = b.count;
+          g->cut_layer[g->cut_count] = moe_idx;
+          g->cut_slots[g->cut_count] = S;
+          g->cut_experts[g->cut_count] = E;
+          g->cut_is_step[g->cut_count] = 1;
+          ++g->cut_count;
+        }
+        uint32_t slot_elems = (g->split && I != c->moe_inter) ? c->moe_inter * mi : 0u;
         uint32_t mid = scratch_alloc(g, (uint64_t)S * I * 2);
-        EMIT(&b, "nh_moe_fc1", B(h, ids, L->fc1.w, L->fc1.s, L->fc1.b, mid),
-             P(H, I, K), I / 4u, S, 1, 128);
-        EMIT(&b, "nh_moe_fc2",
-             B(mid, ids, wts, L->fc2.w, L->fc2.s, L->fc2.b, routed),
-             P(H, I, K), H / 4u, rows, 1, 128);
+        EMIT(&b, k1, B(xin, ids, L->fc1.w, fc1_s, fc1_b, mid),
+             P(mi, I, K, slot_elems), I / 4u, S, 1, 128);
+        EMIT(&b, k2,
+             B(mid, ids, wts, L->fc2.w, fc2_s, fc2_b, routed_in),
+             P(mi, I, K, slot_elems), mi / 4u, rows, 1, 128);
       }
+      uint32_t routed = c->moe_latent ? emit_q4(&b, routed_in, &L->latent_up, rows, 0) : routed_in;
       uint32_t up = emit_q4(&b, h, &L->sh_up, rows, 0);
       uint32_t act = scratch_alloc(g, (uint64_t)padded * SI * 2);
       EMIT(&b, "nh_relu2", B(up, act), P(rows * SI),
@@ -305,6 +469,7 @@ int nh_graph_forward(nh_graph *g, uint32_t start, uint32_t rows, int logits,
       mix = routed;
       extra = emit_q4(&b, act, &L->sh_down, rows, 0);
       has_extra = 1;
+      ++moe_idx;
     }
     // Residual add fused with the next block's norm (none after the last).
     uint32_t next = x == xa ? xb : xa, hn = h == ha ? hb : ha;
@@ -353,6 +518,7 @@ int nh_graph_rollback(nh_graph *g, uint32_t keep, qd_op *ops, uint32_t max_ops,
                       uint32_t *out_count) {
   *out_count = 0;
   g->error[0] = 0;
+  g->cut_count = 0;
   const nh_config *c = &g->c;
   if (!keep || keep > NH_VERIFY_ROWS)
     return fail(g->error, sizeof g->error, "cannot roll back to %u rows", keep);

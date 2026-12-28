@@ -411,7 +411,7 @@ static inline float step_score(float4 q0, float4 q1, float4 k0, float4 k1) {
   float4 d = fma(q0, k0, q1 * k1);
   return simd_sum((d.x + d.y) + (d.z + d.w));
 }
-template <uint G>
+template <uint G, uint PARTS = 1u>
 static inline void step_spans(device const B *q, device const B *k_cache,
                               device const B *v_cache, device float *rec,
                               constant uint *p, uint3 g, uint span, uint lane) {
@@ -419,6 +419,7 @@ static inline void step_spans(device const B *q, device const B *k_cache,
   float scale = as_type<float>(p[4]);
   uint first = uint(ulong(keys) * span / spans);
   uint last = uint(ulong(keys) * (span + 1u) / spans);
+  uint kv = g.x / PARTS;
   uint head = g.z * heads + g.x * G, col = lane * 8u;
   float4 q0[G], q1[G], a0[G], a1[G];
   float peak[G], total[G];
@@ -431,7 +432,7 @@ static inline void step_spans(device const B *q, device const B *k_cache,
     peak[h] = STEP_LOWEST;
     total[h] = 0.0f;
   }
-  ulong base = (ulong(g.x) * cap + first) * 256u + col;
+  ulong base = (ulong(kv) * cap + first) * 256u + col;
   device const B4 *kr = (device const B4 *)(k_cache + base);
   device const B4 *vr = (device const B4 *)(v_cache + base);
   uint t = first;
@@ -477,17 +478,20 @@ static inline void step_spans(device const B *q, device const B *k_cache,
           float2(peak[h], total[h]);
   }
 }
-#define STEP_SPANS(G)                                                          \
-  kernel void q35_step_spans_##G(                                              \
+#define STEP_SPANS_SPLIT(NAME, G, PARTS)                                       \
+  kernel void q35_step_spans_##NAME(                                           \
       device const B *q, device const B *k_cache, device const B *v_cache,     \
       device float *rec, STEP_P, uint3 g [[threadgroup_position_in_grid]],     \
       STEP_SG, uint sgs [[simdgroups_per_threadgroup]], STEP_LANE) {           \
-    step_spans<G>(q, k_cache, v_cache, rec, p, g, g.y * sgs + sg, lane);       \
+    step_spans<G, PARTS>(q, k_cache, v_cache, rec, p, g, g.y * sgs + sg, lane); \
   }
+#define STEP_SPANS(G) STEP_SPANS_SPLIT(G, G, 1u)
 STEP_SPANS(2)
 STEP_SPANS(4)
 STEP_SPANS(6)
 STEP_SPANS(8)
+STEP_SPANS_SPLIT(12, 6, 2u)
+STEP_SPANS_SPLIT(16, 8, 2u)
 
 // Merge a query head's spans and apply its output gate:
 // out = bf16(sigmoid(gate) * sum(e^(peak - highest) * sums) / total).

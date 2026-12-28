@@ -5,13 +5,24 @@ ENGINE_SOURCES += src/exl3_graph.c src/exl3_banks.c src/exl3_format.c src/exl3_b
 # Prefill, one-row steps and pausing, shared with src/lfm3.c.
 ENGINE_SOURCES += src/row_engine.c
 STAGE_AIR += build/decoder.air build/decoder_attention.air build/exl3.air
-# Latent attention and mixture-of-experts layers, which know no model family.
-ENGINE_SOURCES += src/latent_attention.c src/expert_layer.c
+# Latent attention, mixture-of-experts layers and SSD expert paging, which know
+# no model family.
+ENGINE_SOURCES += src/latent_attention.c src/expert_layer.c src/moe_experts.c
 STAGE_AIR += build/latent_attention.air build/expert_layer.air
 
+build/moe_experts_test: $(OBJ)/tests/moe_experts_test.o $(OBJ)/src/moe_experts.o \
+    $(OBJ)/src/expert_store.o $(CHECKPOINT)
+	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -lpthread -o $@
+
+.PHONY: moe-experts-test
+moe-experts-test: build/moe_experts_test
+	build/moe_experts_test
+portable-test: moe-experts-test
+
 build/decoder_config_test: $(OBJ)/tests/decoder_config_test.o $(OBJ)/src/decoder_config.o \
-    $(OBJ)/src/affine_format.o $(OBJ)/src/decode_graph.o $(CHECKPOINT)
-	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -lm -o $@
+    $(OBJ)/src/affine_format.o $(OBJ)/src/decode_graph.o $(OBJ)/src/moe_experts.o \
+    $(OBJ)/src/expert_store.o $(CHECKPOINT)
+	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -lm -lpthread -o $@
 
 .PHONY: decoder-config-test
 decoder-config-test: build/decoder_config_test

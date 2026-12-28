@@ -7,6 +7,8 @@
 // host-parked conversations through the shared store (conversation_park.h).
 #include "adapter.h"
 #include "exl3.h"
+#include "model_plan.h"
+#include "moe_experts.h"
 #include "verify_width.h"
 #include "decoder_graph.h"
 #include "hardware.h"
@@ -26,6 +28,8 @@ typedef struct {
   qd_decoder_graph g;
   qd_checkpoint *checkpoint;
   qd_weights *weights;
+  qd_moe_map experts;
+  qd_expert_store *store;
   int opened;
 } decoder;
 
@@ -128,18 +132,113 @@ static int handle(decoder *e, const char *stem, const char *field, uint32_t *out
   return 0;
 }
 
-static int bind_mxfp4(decoder *e, const char *s, qd_expert_layer *x) {
+static int keep_resident(const char *name) { return !qd_moe_is_expert_tensor(name); }
+
+static int expert_buffer(void *context, uint64_t bytes, uint32_t *handle, void **data) {
+  decoder *e = context;
+  uint32_t h = buffer(e, bytes);
+  if (!h)
+    return -1;
+  *handle = h;
+  *data = stage_data(h);
+  return *data ? 0 : -1;
+}
+
+static int open_store(decoder *e) {
+  if (qd_decoder_moe_map(&e->g.c, e->checkpoint, &e->experts, e->g.error, sizeof e->g.error))
+    return -1;
+  if (!e->experts.files.layers)
+    return EFAIL(e, "%s has no paged experts", e->family->display_name);
+  qd_expert_host host = {.context = e, .buffer = expert_buffer};
+  e->store = qd_expert_store_open(&e->experts.files, e->run.options.expert_bytes, &host,
+                                  e->g.error, sizeof e->g.error);
+  return e->store ? 0 : -1;
+}
+
+static int run_split_ops(void *context, const qd_op *ops, uint32_t count, uint32_t rows) {
+  decoder *e = context;
+  const qd_decoder_graph *g = &e->g;
+  for (uint32_t c = 0; c <= g->cut_count; ++c) {
+    uint32_t start = c ? g->cuts[c - 1u] : 0u;
+    uint32_t end = c < g->cut_count ? g->cuts[c] : count;
+    if (qd_graph_cache_run(&e->run.cache, ops + start, end - start, &e->run.gpu_seconds,
+                           e->g.error, sizeof e->g.error))
+      return -1;
+    if (c == g->cut_count)
+      break;
+    uint32_t layer = g->cut_layer[c];
+    if (g->step_mode) {
+      uint32_t *ids = stage_data(g->expert_ids);
+      if (!ids || qd_moe_load_step(e->store, &e->experts, layer, ids, rows * g->c.top_k,
+                                   e->g.error, sizeof e->g.error))
+        return -1;
+    } else {
+      uint32_t *owner = stage_data(g->expert_owner);
+      const uint32_t *runs = stage_data(g->expert_runs);
+      uint32_t max_runs = qd_expert_runs(rows * g->c.top_k, g->c.experts);
+      if (!owner || !runs ||
+          qd_moe_load_chunk(e->store, &e->experts, layer, owner, runs, max_runs, e->g.error,
+                            sizeof e->g.error))
+        return -1;
+      if (c + 1u < g->cut_count && rows * g->c.top_k >= g->c.experts)
+        (void)qd_expert_store_ahead(e->store, g->cut_layer[c + 1u]);
+    }
+  }
+  return 0;
+}
+
+static const qd_tensor *find_ck_tensor(const qd_checkpoint *ck, const char *name) {
+  for (uint32_t i = 0; i < qd_checkpoint_count(ck); ++i) {
+    const qd_tensor *t = qd_checkpoint_tensor(ck, i);
+    if (!strcmp(t->name, name))
+      return t;
+  }
+  return NULL;
+}
+
+static int paged_bank_format(decoder *e, qd_matrix *out, const char *stem, const char *name,
+                             uint32_t K) {
+  char full[256];
+  snprintf(full, sizeof full, "%s%s.weight", stem, name);
+  const qd_tensor *t = find_ck_tensor(e->checkpoint, full);
+  if (!t)
+    return EFAIL(e, "missing tensor %s", full);
+  if (t->rank == 3 && t->dtype >= QD_TYPE_GGML) {
+    qd_affine f = qd_affine_packed(t->dtype);
+    out->bits = f.bits;
+    out->group = f.group;
+    return f.bits ? 0 : EFAIL(e, "unsupported packed matrix %s", t->name);
+  }
+  snprintf(full, sizeof full, "%s%s.scales", stem, name);
+  const qd_tensor *s = find_ck_tensor(e->checkpoint, full);
+  qd_affine f = {0};
+  if (qd_decoder_matrix_format(
+          t->dtype, qd_decoder_width(t->rank, t->rows, t->columns, t->bytes, 4), s ? s->dtype : 0,
+          s ? qd_decoder_width(s->rank, s->rows, s->columns, s->bytes, 2) : 0, K, &f))
+    return EFAIL(e, "unsupported matrix %s", t->name);
+  out->bits = f.bits;
+  out->group = f.group;
+  return 0;
+}
+
+static int bind_mxfp4(decoder *e, uint32_t moe_layer, const char *s, qd_expert_layer *x) {
   if (shared(e, &x->router, s, "mlp.router", e->g.c.hidden) ||
       handle(e, s, "mlp.router.bias", &x->bias))
     return -1;
   qd_matrix *banks[] = {&x->gate, &x->up, &x->down};
   const char *const names[] = {"gate_proj", "up_proj", "down_proj"};
   for (int i = 0; i < 3; ++i) {
+    banks[i]->bits = 4;
+    banks[i]->group = 32;
+  }
+  if (e->store) {
+    qd_moe_bind_layer(e->store, &e->experts, moe_layer, x);
+    return 0;
+  }
+  for (int i = 0; i < 3; ++i) {
     char stem[128];
     snprintf(stem, sizeof stem, "%smlp.experts.%s.", s, names[i]);
     qd_matrix *m = banks[i];
-    m->bits = 4;
-    m->group = 32;
     if (handle(e, stem, "weight", &m->weight) || handle(e, stem, "scales", &m->scales) ||
         handle(e, stem, "bias", &m->biases))
       return -1;
@@ -147,10 +246,74 @@ static int bind_mxfp4(decoder *e, const char *s, qd_expert_layer *x) {
   return 0;
 }
 
+static uint16_t f32_to_bf16(float v) {
+  uint32_t u;
+  memcpy(&u, &v, sizeof u);
+  return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+
+// Unpack 2D self_attn.kv_b_proj [heads * (plain + value), latent] into BF16
+// embed [heads, latent, plain] (transposed) and unembed [heads, value, latent].
+static int unpack_kv_b_proj(decoder *e, const char *s, qd_latent_layer *a) {
+  const qd_decoder_config *c = &e->g.c;
+  uint32_t H = c->heads, P = c->latent_plain, V = c->latent_value, L = c->latent_dim;
+  qd_decoder_matrix m;
+  if (matrix(e, &m, s, "self_attn.kv_b_proj", L))
+    return -1;
+  uint64_t eb = (uint64_t)H * L * P * 2u, ub = (uint64_t)H * V * L * 2u;
+  uint32_t eh = buffer(e, eb), uh = eh ? buffer(e, ub) : 0;
+  uint16_t *ed = eh ? stage_data(eh) : NULL, *ud = uh ? stage_data(uh) : NULL;
+  if (!ed || !ud)
+    return -1;
+  float *row = m.format.bits ? malloc((size_t)L * sizeof *row) : NULL;
+  if (m.format.bits && !row)
+    return EFAIL(e, "out of memory");
+  const uint32_t *w32 = m.format.bits ? stage_data(m.weight) : NULL;
+  const uint16_t *sc = m.format.bits ? stage_data(m.scales) : NULL;
+  const uint16_t *bi = m.format.bits ? stage_data(m.biases) : NULL;
+  const uint16_t *w16 = !m.format.bits ? stage_data(m.weight) : NULL;
+  uint64_t wstride = m.format.bits ? (uint64_t)L * m.format.bits / 32u : L;
+  uint64_t sstride = m.format.bits ? (uint64_t)L / m.format.group : 0;
+  for (uint32_t h = 0; h < H; ++h) {
+    uint64_t base = (uint64_t)h * (P + V);
+    for (uint32_t p = 0; p < P; ++p) {
+      uint64_t r = base + p;
+      if (m.format.bits) {
+        qd_affine_weights(m.format, w32 + r * wstride, sc + r * sstride, bi + r * sstride, L, row);
+        for (uint32_t l = 0; l < L; ++l)
+          ed[((uint64_t)h * L + l) * P + p] = f32_to_bf16(row[l]);
+      } else {
+        const uint16_t *src = w16 + r * L;
+        for (uint32_t l = 0; l < L; ++l)
+          ed[((uint64_t)h * L + l) * P + p] = src[l];
+      }
+    }
+    for (uint32_t v = 0; v < V; ++v) {
+      uint64_t r = base + P + v;
+      uint16_t *dst = ud + ((uint64_t)h * V + v) * L;
+      if (m.format.bits) {
+        qd_affine_weights(m.format, w32 + r * wstride, sc + r * sstride, bi + r * sstride, L, row);
+        for (uint32_t l = 0; l < L; ++l)
+          dst[l] = f32_to_bf16(row[l]);
+      } else {
+        memcpy(dst, w16 + r * L, (size_t)L * 2u);
+      }
+    }
+  }
+  free(row);
+  if (stage_seal_buffer(eh) || stage_seal_buffer(uh))
+    return EFAIL(e, "cannot seal unpacked kv_b_proj buffers");
+  a->embed = (qd_matrix){.weight = eh};
+  a->unembed = (qd_matrix){.weight = uh};
+  return 0;
+}
+
 static int bind_attention(decoder *e, qd_decoder_layer *l, const char *s) {
   const qd_decoder_config *c = &e->g.c;
   uint32_t H = c->hidden;
-  if (matrix(e, &l->o, s, "self_attn.o_proj", c->heads * c->head_dim))
+  uint32_t O = c->latent ? c->heads * (c->latent_value ? c->latent_value : QD_LATENT_VALUE)
+                         : c->heads * c->head_dim;
+  if (matrix(e, &l->o, s, "self_attn.o_proj", O))
     return -1;
   if (c->sliding_window &&
       (handle(e, s, "self_attn.sinks", &l->sinks) ||
@@ -166,13 +329,18 @@ static int bind_attention(decoder *e, qd_decoder_layer *l, const char *s) {
            (c->qk_norm && (vector(e, &l->q_norm, s, "self_attn.q_norm") ||
                            vector(e, &l->k_norm, s, "self_attn.k_norm")));
   qd_latent_layer *a = &l->latent;
-  return shared(e, &a->q_down, s, "self_attn.q_a_proj", H) ||
-         vector(e, &a->q_norm, s, "self_attn.q_a_layernorm") ||
-         shared(e, &a->q_up, s, "self_attn.q_b_proj", c->q_rank) ||
-         shared(e, &a->kv_down, s, "self_attn.kv_a_proj_with_mqa", H) ||
-         vector(e, &a->kv_norm, s, "self_attn.kv_a_layernorm") ||
-         shared(e, &a->embed, s, "self_attn.embed_q", QD_LATENT_PLAIN) ||
-         shared(e, &a->unembed, s, "self_attn.unembed_out", QD_LATENT);
+  uint32_t L = c->latent_dim ? c->latent_dim : QD_LATENT;
+  uint32_t P = c->latent_plain ? c->latent_plain : QD_LATENT_PLAIN;
+  if (shared(e, &a->q_down, s, "self_attn.q_a_proj", H) ||
+      vector(e, &a->q_norm, s, "self_attn.q_a_layernorm") ||
+      shared(e, &a->q_up, s, "self_attn.q_b_proj", c->q_rank) ||
+      shared(e, &a->kv_down, s, "self_attn.kv_a_proj_with_mqa", H) ||
+      vector(e, &a->kv_norm, s, "self_attn.kv_a_layernorm"))
+    return -1;
+  if (c->kv_b_proj)
+    return unpack_kv_b_proj(e, s, a);
+  return shared(e, &a->embed, s, "self_attn.embed_q", P) ||
+         shared(e, &a->unembed, s, "self_attn.unembed_out", L);
 }
 
 static int bind_mlp(decoder *e, uint32_t layer, qd_decoder_layer *l, const char *s) {
@@ -181,11 +349,12 @@ static int bind_mlp(decoder *e, uint32_t layer, qd_decoder_layer *l, const char 
   const char *name = "mlp";
   char full[96];
   if (qd_decoder_has_experts(c, layer)) {
+    uint32_t moe_layer = layer - c->dense_layers;
     qd_expert_layer *x = &l->experts;
     if (c->exl3)
       return qd_expert_bind_exl3(e->weights, s, x, e->g.error, sizeof e->g.error);
     if (c->mxfp4)
-      return bind_mxfp4(e, s, x);
+      return bind_mxfp4(e, moe_layer, s, x);
     if (!c->softmax) {
       snprintf(full, sizeof full, "%smlp.gate.e_score_correction_bias", s);
       const qd_bound_tensor *bias = bound(e, full);
@@ -193,11 +362,19 @@ static int bind_mlp(decoder *e, uint32_t layer, qd_decoder_layer *l, const char 
         return -1;
       x->bias = bias->handle;
     }
-    if (shared(e, &x->router, s, "mlp.gate", H) ||
-        shared(e, &x->gate, s, "mlp.switch_mlp.gate_proj", H) ||
-        shared(e, &x->up, s, "mlp.switch_mlp.up_proj", H) ||
-        shared(e, &x->down, s, "mlp.switch_mlp.down_proj", c->expert_inter))
+    if (shared(e, &x->router, s, "mlp.gate", H))
       return -1;
+    if (e->store) {
+      if (paged_bank_format(e, &x->gate, s, "mlp.switch_mlp.gate_proj", H) ||
+          paged_bank_format(e, &x->up, s, "mlp.switch_mlp.up_proj", H) ||
+          paged_bank_format(e, &x->down, s, "mlp.switch_mlp.down_proj", c->expert_inter))
+        return -1;
+      qd_moe_bind_layer(e->store, &e->experts, moe_layer, x);
+    } else if (shared(e, &x->gate, s, "mlp.switch_mlp.gate_proj", H) ||
+               shared(e, &x->up, s, "mlp.switch_mlp.up_proj", H) ||
+               shared(e, &x->down, s, "mlp.switch_mlp.down_proj", c->expert_inter)) {
+      return -1;
+    }
     if (!(F = c->shared_inter))
       return 0;
     name = "mlp.shared_experts";
@@ -215,16 +392,20 @@ static int bind_mlp(decoder *e, uint32_t layer, qd_decoder_layer *l, const char 
 static int bind_roles(decoder *e) {
   qd_decoder_graph *g = &e->g;
   const qd_decoder_config *c = &g->c;
+  const char *pref = c->prefixed ? "language_model." : "";
+  char model_stem[32];
+  snprintf(model_stem, sizeof model_stem, "%smodel.", pref);
   uint32_t H = c->hidden;
-  if (matrix(e, &g->embed, "model.", "embed_tokens", H) || vector(e, &g->norm, "model.", "norm") ||
-      (!c->tied && matrix(e, &g->head, "", "lm_head", H)))
+  if (matrix(e, &g->embed, model_stem, "embed_tokens", H) ||
+      vector(e, &g->norm, model_stem, "norm") ||
+      (!c->tied && matrix(e, &g->head, pref, "lm_head", H)))
     return -1;
   if (c->tied)
     g->head = g->embed;
   for (uint32_t i = 0; i < c->layers; ++i) {
     qd_decoder_layer *l = &g->layer[i];
     char s[64];
-    snprintf(s, sizeof s, "model.layers.%u.", i);
+    snprintf(s, sizeof s, "%smodel.layers.%u.", pref, i);
     if (c->lastkv && (handle(e, s, "self_attn.prev_chunk_alphas", &l->alpha) ||
                       handle(e, s, "self_attn.deep_v_scale", &l->scale)))
       return -1;
@@ -477,6 +658,8 @@ static void decoder_close(qd_adapter *a) {
   decoder *e = (decoder *)a;
   if (!e)
     return;
+  qd_expert_store_close(e->store); // its threads write into Metal buffers
+  qd_moe_map_free(&e->experts);
   qs_close(e->run.sampler);
   qd_copy_free(&e->run.copier);
   qd_park_free(&e->run.park);
@@ -590,7 +773,12 @@ static int open_engine(decoder *e, const char *directory, const char *metallib, 
   g->scratch.limit = o->scratch_limit ? o->scratch_limit : QD_ENGINE_SCRATCH_LIMIT;
   e->run.copier.gram = o->copy_gram;
   e->run.copier.limit = o->copy_limit ? o->copy_limit : QD_ENGINE_COPY_LIMIT;
-  if (qd_graph_cache_init(&e->run.cache, o->variant_limit ? o->variant_limit : VARIANTS))
+  bool split = o->expert_bytes && o->expert_bytes != QD_EXPERTS_ALL && g->c.experts && !g->c.exl3;
+  g->split = split;
+  uint32_t variants = o->variant_limit ? o->variant_limit
+                      : split          ? g->c.layers * 4u + VARIANTS
+                                       : VARIANTS;
+  if (qd_graph_cache_init(&e->run.cache, variants))
     return EFAIL(e, "out of memory");
   if (qd_decoder_register())
     return EFAIL(e, "cannot register the kernels");
@@ -598,10 +786,19 @@ static int open_engine(decoder *e, const char *directory, const char *metallib, 
     return EFAIL(e, "%s", stage_open_error());
   e->opened = 1;
   double t = qd_rows_now();
-  e->weights = g->c.copied ? qd_weights_bind_selected(e->checkpoint, QD_BACKBONE, NULL,
-                                                      g->error, sizeof g->error)
-                           : qd_weights_bind_packed(e->checkpoint, QD_BACKBONE,
-                                                    g->error, sizeof g->error);
+  if (split) {
+    if (open_store(e))
+      return -1;
+    e->run.run_ops = run_split_ops;
+    e->run.run_context = e;
+    e->weights = qd_weights_bind_selected(e->checkpoint, QD_BACKBONE, keep_resident,
+                                          g->error, sizeof g->error);
+  } else {
+    e->weights = g->c.copied ? qd_weights_bind_selected(e->checkpoint, QD_BACKBONE, NULL,
+                                                        g->error, sizeof g->error)
+                             : qd_weights_bind_packed(e->checkpoint, QD_BACKBONE,
+                                                      g->error, sizeof g->error);
+  }
   if (!e->weights || bind_roles(e) || alloc_state(e))
     return -1;
   // Limit the automatic pair to the two measured dense shapes. No timing

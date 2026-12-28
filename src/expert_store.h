@@ -12,7 +12,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-enum { QD_STORE_PARTS = 4, QD_STORE_SIZES = 4 };
+enum { QD_STORE_PARTS = 9, QD_STORE_SIZES = 4 };
 // The largest buffer it asks for: under Metal's limit on a 16 GB Mac.
 #define QD_STORE_BUFFER (8ull << 30)
 

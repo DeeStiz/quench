@@ -38,9 +38,15 @@ static int load_ids(qd_rows *e, const uint32_t *ids, uint32_t rows) {
 
 int qd_rows_run(qd_rows *e, const uint32_t *ids, uint32_t rows, qd_rows_output output) {
   uint32_t count;
-  if (load_ids(e, ids, rows) || e->build(e->graph, e->pos, rows, output, e->ops, &count) ||
-      qd_graph_cache_run(&e->cache, e->ops, count, &e->gpu_seconds, e->error, e->error_size))
+  if (load_ids(e, ids, rows) || e->build(e->graph, e->pos, rows, output, e->ops, &count))
     return -1;
+  if (e->run_ops) {
+    if (e->run_ops(e->run_context, e->ops, count, rows))
+      return -1;
+  } else if (qd_graph_cache_run(&e->cache, e->ops, count, &e->gpu_seconds, e->error,
+                                e->error_size)) {
+    return -1;
+  }
   e->pos += rows;
   return 0;
 }
@@ -51,7 +57,7 @@ static int build_step(void *engine, uint32_t pos, qd_op *ops, uint32_t *count) {
 }
 
 int qd_rows_step(qd_rows *e, uint32_t id, int more, qd_step_pipeline *p) {
-  if (stage_profiling()) {
+  if (stage_profiling() || e->run_ops) {
     qd_step_discard(p);
     return qd_rows_run(e, &id, 1, QD_ROWS_LAST);
   }

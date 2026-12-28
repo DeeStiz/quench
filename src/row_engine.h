@@ -28,11 +28,15 @@ typedef enum {
 // Record the ops of rows starting at start.
 typedef int (*qd_rows_build)(void *graph, uint32_t start, uint32_t rows, int output,
                              qd_op *ops, uint32_t *count);
+// Optional custom submission hook (for split SSD-expert graphs).
+typedef int (*qd_rows_submit)(void *context, const qd_op *ops, uint32_t count, uint32_t rows);
 
 typedef struct {
   qd_engine_options options;
   void *graph;
   qd_rows_build build;
+  qd_rows_submit run_ops;
+  void *run_context;
   char *error; // the graph's
   size_t error_size;
   uint32_t arch, vocab;

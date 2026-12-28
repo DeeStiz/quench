@@ -331,6 +331,7 @@ const char *qg_type_name(uint32_t type) {
   case QG_TYPE_TQ1_0: return "TQ1_0";
   case QG_TYPE_TQ2_0: return "TQ2_0";
   case QG_TYPE_MXFP4: return "MXFP4";
+  case QG_TYPE_NVFP4: return "NVFP4";
   case QG_TYPE_Q2_0: return "Q2_0";
   default: return "UNKNOWN";
   }
@@ -355,6 +356,7 @@ int qg_type_geometry(uint32_t type, uint64_t *block_elems, uint64_t *type_bytes)
   case QG_TYPE_Q8_0: b = 32; s = 34; break;
   case QG_TYPE_Q8_1: b = 32; s = 36; break;
   case QG_TYPE_MXFP4: b = 32; s = 17; break;
+  case QG_TYPE_NVFP4: b = 64; s = 36; break;
   case QG_TYPE_Q2_0: b = 64; s = 18; break;
   case QG_TYPE_Q2_K: b = 256; s = 84; break;
   case QG_TYPE_Q3_K: b = 256; s = 110; break;

@@ -27,13 +27,14 @@ CHATML = "<|im_end|>\n<|im_start|>system\n{}<|im_end|>\n"
 GEMMA = "<turn|>\n<|turn>system\n{}<turn|>\n"
 # How a format writes it in its place. The others take one only at the start.
 IN_PLACE = {
-    "qwen4": CHATML, "nemotron_h": CHATML, "lfm3": CHATML, "qwen3": CHATML,
+    "qwen4": CHATML, "qwen4_exp": CHATML, "nemotron_h": CHATML, "lfm3": CHATML, "qwen3": CHATML,
     "qwen3, prompts open <think>": CHATML,
     "llama": "<|eot_id|><|start_header_id|>system<|end_header_id|>\n\n{}<|eot_id|>",
     "glm": "<|system|>{}",
     "muse_glimmer": "<|eot|><|start|>system<|message|>{}<|eot|>",
     "inkling2": "<|end_message|><|message_system|><|content_text|>{}<|end_message|>",
     "mistral5": "[/INST][SYSTEM_PROMPT]{}[/SYSTEM_PROMPT]",
+    "mistral4": "[/INST][SYSTEM_PROMPT]{}[/SYSTEM_PROMPT]",
     "gemma4": GEMMA, "gemma4, E2B and E4B": GEMMA,
 }
 REMINDER = "<system-reminder>\n{}\n</system-reminder>"
@@ -83,7 +84,7 @@ def main(cli):
                   and (place is not None) == ("system-reminder" not in text), text)
             text = render(root, TOP, ASK, CALL, RESULT, LATER, tools=TOOLS)
             # Mistral takes a user turn after a tool result, but no system message.
-            reminds = place is None or family == "mistral5"
+            reminds = place is None or family in ("mistral5", "mistral4")
             if family == "gpt_oss":
                 check(f"{family}: tools refused", text.startswith("error: GPT-OSS does not support tools"), text)
             else:

@@ -255,7 +255,7 @@ static void loads(const file *f, const char *quantization, uint32_t group) {
     char name[160];
     snprintf(name, sizeof name, "%s.weight", f->m[i].module);
     const q35_tensor *t = q35_manifest_find(&m, name);
-    assert(t && t->role && t->bits == f->m[i].bits);
+    assert(t && t->role && t->bits == f->m[i].bits && (!t->bits || t->group == f->m[i].group));
     if (t->bits) {
       snprintf(name, sizeof name, "%s.scales", f->m[i].module);
       assert(!strcmp(m.tensors[t->scale_index].name, name));
@@ -446,8 +446,8 @@ static void test_experts(void) {
   f.extra = "\"norm_topk_prob\":false,";
   refuses(&f, SETTING(4, 64), "Qwen3.5 MoE", "normalized");
   f.extra = NULL;
-  f.top_k = 17;
-  refuses(&f, SETTING(4, 64), "MoE shape", "top 17");
+  f.top_k = 33;
+  refuses(&f, SETTING(4, 64), "MoE shape", "top 33");
   f.top_k = 8;
   refuses(&f, SETTING(8, 64), "Qwen3.5 MoE", "4-bit");
   find(&f, L0 "mlp.switch_mlp.up_proj")->experts--;
@@ -461,6 +461,32 @@ static void test_experts(void) {
   f = matrices(4, 64, 8);
   find(&f, L0 "mlp.shared_expert_gate")->n = 2;
   refuses(&f, SETTING(4, 64), "mlp.shared_expert_gate.weight", "for [1, 128] weights");
+  // Mixed MoE checkpoints with per-module group_size overrides preserve each matrix's group.
+  f = matrices(4, 64, 8);
+  find(&f, L0 "mlp.gate")->bits = 8;
+  find(&f, L0 "mlp.gate")->group = 32;
+  find(&f, L0 "mlp.shared_expert.gate_proj")->group = 128;
+  find(&f, L0 "mlp.switch_mlp.gate_proj")->group = 128;
+  find(&f, L0 "mlp.switch_mlp.up_proj")->group = 128;
+  find(&f, L0 "mlp.switch_mlp.down_proj")->bits = 8;
+  find(&f, L0 "mlp.switch_mlp.down_proj")->group = 32;
+  loads(&f,
+        "{\"group_size\":64,\"bits\":4,\"mode\":\"affine\","
+        "\"" L0 "mlp.gate\":{\"bits\":8,\"group_size\":32},"
+        "\"" L0 "mlp.shared_expert.gate_proj\":{\"bits\":4,\"group_size\":128},"
+        "\"" L0 "mlp.switch_mlp.gate_proj\":{\"bits\":4,\"group_size\":128},"
+        "\"" L0 "mlp.switch_mlp.up_proj\":{\"bits\":4,\"group_size\":128},"
+        "\"" L0 "mlp.switch_mlp.down_proj\":{\"bits\":8,\"group_size\":32}}",
+        64);
+  // Expert gate and up banks share a single group parameter in the fused GLU kernel.
+  find(&f, L0 "mlp.switch_mlp.up_proj")->group = 64;
+  refuses(&f,
+          "{\"group_size\":64,\"bits\":4,\"mode\":\"affine\","
+          "\"" L0 "mlp.gate\":{\"bits\":8,\"group_size\":32},"
+          "\"" L0 "mlp.shared_expert.gate_proj\":{\"bits\":4,\"group_size\":128},"
+          "\"" L0 "mlp.switch_mlp.gate_proj\":{\"bits\":4,\"group_size\":128},"
+          "\"" L0 "mlp.switch_mlp.down_proj\":{\"bits\":8,\"group_size\":32}}",
+          L0 "mlp.switch_mlp.up_proj.weight", "gate and up formats must match");
 }
 
 static void test_refusals(void) {
@@ -690,6 +716,69 @@ static void test_gguf(void) {
   for (size_t i = 0; i < sizeof rejected / sizeof *rejected; ++i) {
     write_gguf(path, QG_TYPE_Q8_0, rejected[i].variant);
     assert(load(&c, &m) == -1 && strstr(error, rejected[i].why));
+  }
+  // Qwen3-Next GGUF: modern (split attn_qkv/attn_gate + fused ssm_ba) and legacy (fused ssm_in + ssm_ba).
+  for (int legacy = 0; legacy < 2; ++legacy) {
+    writer w = new_writer("qwen3next");
+    set_int(&w, "qwen3next.block_count", 2);
+    set_int(&w, "qwen3next.embedding_length", MOE_HIDDEN);
+    set_int(&w, "qwen3next.context_length", 4096);
+    set_int(&w, "qwen3next.attention.head_count", HEADS);
+    set_int(&w, "qwen3next.attention.head_count_kv", KV);
+    set_int(&w, "qwen3next.attention.key_length", D);
+    set_int(&w, "qwen3next.rope.dimension_count", D / 4);
+    set_int(&w, "qwen3next.full_attention_interval", 2);
+    set_int(&w, "qwen3next.ssm.conv_kernel", 4);
+    set_int(&w, "qwen3next.ssm.state_size", DK);
+    set_int(&w, "qwen3next.ssm.group_count", KH / 2);
+    set_int(&w, "qwen3next.ssm.time_step_rank", KH);
+    set_int(&w, "qwen3next.expert_count", EXPERTS);
+    set_int(&w, "qwen3next.expert_used_count", 10);
+    set_int(&w, "qwen3next.expert_feed_forward_length", ROUTED);
+    set_int(&w, "qwen3next.expert_shared_feed_forward_length", I);
+    set_float(&w, "qwen3next.rope.freq_base", 1e7f);
+    set_float(&w, "qwen3next.attention.layer_norm_rms_epsilon", 1e-6f);
+    set_int(&w, "tokenizer.ggml.eos_token_id", 2);
+    tensor(&w, "token_embd.weight", QG_TYPE_Q4_0, MOE_HIDDEN, V, NULL, MOE_HIDDEN / 32 * 18 * V);
+    tensor(&w, "output.weight", QG_TYPE_Q8_0, MOE_HIDDEN, V, NULL, MOE_HIDDEN / 32 * 34 * V);
+    tensor(&w, "output_norm.weight", QG_TYPE_F32, 0, MOE_HIDDEN, NULL, 4 * MOE_HIDDEN);
+    const uint32_t values = KH * DK, qkv = KH * DK + values;
+    for (uint32_t i = 0; i < 2; ++i) {
+      put_vector(&w, i, "attn_norm.weight", MOE_HIDDEN);
+      put_vector(&w, i, "post_attention_norm.weight", MOE_HIDDEN);
+      put_experts(&w, i, MOE);
+      if (i == 1) {
+        put_matrix(&w, i, "attn_q", QG_TYPE_Q4_0, MOE_HIDDEN, 2 * HEADS * D);
+        put_matrix(&w, i, "attn_k", QG_TYPE_Q8_0, MOE_HIDDEN, KV * D);
+        put_matrix(&w, i, "attn_v", QG_TYPE_Q8_0, MOE_HIDDEN, KV * D);
+        put_matrix(&w, i, "attn_output", QG_TYPE_Q4_0, HEADS * D, MOE_HIDDEN);
+        put_vector(&w, i, "attn_q_norm.weight", D);
+        put_vector(&w, i, "attn_k_norm.weight", D);
+      } else {
+        if (legacy)
+          put_matrix(&w, i, "ssm_in", QG_TYPE_Q4_0, MOE_HIDDEN, qkv + values);
+        else {
+          put_matrix(&w, i, "attn_qkv", QG_TYPE_Q4_0, MOE_HIDDEN, qkv);
+          put_matrix(&w, i, "attn_gate", QG_TYPE_Q8_0, MOE_HIDDEN, values);
+        }
+        put_matrix(&w, i, "ssm_ba", QG_TYPE_Q8_0, MOE_HIDDEN, 2 * KH);
+        put_matrix(&w, i, "ssm_out", QG_TYPE_Q4_0, values, MOE_HIDDEN);
+        put_vector(&w, i, "ssm_a", KH);
+        put_vector(&w, i, "ssm_dt.bias", KH);
+        put_vector(&w, i, "ssm_norm.weight", DK);
+        char cname[64];
+        snprintf(cname, sizeof cname, "blk.%u.ssm_conv1d.weight", i);
+        tensor(&w, cname, QG_TYPE_F32, 4, qkv, NULL, 16 * qkv);
+      }
+    }
+    finish(&w, path);
+    if (load(&c, &m)) {
+      fprintf(stderr, "qwen3next (legacy=%d): %s\n", legacy, error);
+      abort();
+    }
+    assert(c.qwen3_next && c.gguf && !c.tiled_heads && c.top_k == 10 && m.fused_ba &&
+           m.fused_qkvz == legacy && m.bound == m.count);
+    q35_manifest_free(&m);
   }
   unlink(path);
 }

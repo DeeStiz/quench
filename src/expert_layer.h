@@ -15,7 +15,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-enum { QD_EXPERTS_MAX = 256, QD_EXPERTS_TOP_MAX = 16 };
+enum { QD_EXPERTS_MAX = 512, QD_EXPERTS_TOP_MAX = 32 };
 
 typedef struct {
   uint32_t hidden, inter; // channels of the model and of an expert, both % 64
@@ -79,6 +79,18 @@ int qd_expert_take_step(qd_expert_work *w, const qd_expert_shape *e, qd_scratch_
                         uint32_t rows, char *error, size_t size);
 int qd_expert_take_chunk(qd_expert_work *w, const qd_expert_shape *e, qd_scratch_pool *pool,
                          uint32_t rows, char *error, size_t size);
+
+// Split routing and execution for SSD-backed experts (src/moe_experts.h): the
+// caller stops between route and run to load the selected experts into the
+// pool and remap w->ids (steps) or w->owner (chunks) to pool slot indices.
+void qd_expert_step_route(qd_graph *g, const qd_expert_shape *e, const qd_expert_layer *l,
+                          const qd_expert_work *w, const qd_step *s);
+void qd_expert_step_run(qd_graph *g, const qd_expert_shape *e, const qd_expert_layer *l,
+                        const qd_expert_work *w, const qd_step *s);
+void qd_expert_chunk_route(qd_graph *g, const qd_expert_shape *e, const qd_expert_layer *l,
+                           const qd_expert_work *w, uint32_t x, uint32_t rows);
+void qd_expert_chunk_run(qd_graph *g, const qd_expert_shape *e, const qd_expert_layer *l,
+                         const qd_expert_work *w, uint32_t x, uint32_t rows);
 
 // One row, or a verify block: s->x += the experts of the normed residual that s
 // holds. The caller adds what else the layer has and prepares the next norm. A

@@ -44,6 +44,8 @@ static const qd_signature signatures[] = {
     {"q35_step_spans_4", 4, BIT(3), 0},
     {"q35_step_spans_6", 4, BIT(3), 0},
     {"q35_step_spans_8", 4, BIT(3), 0},
+    {"q35_step_spans_12", 4, BIT(3), 0},
+    {"q35_step_spans_16", 4, BIT(3), 0},
     {"q35_step_merge", 3, BIT(2), 0},
 };
 #undef F16_TABLES
@@ -197,11 +199,16 @@ void qd_step_attention(qd_graph *g, uint32_t q, uint32_t k_cache, uint32_t v_cac
                        uint32_t qp, uint32_t out, uint32_t pos0, uint32_t rows, uint32_t cap,
                        uint32_t heads, uint32_t kv_heads, float scale) {
   uint32_t G = heads / kv_heads, n = spans(heads, kv_heads);
+  uint32_t parts = (G == 12 || G == 16) ? 2u : 1u;
   // Eight pairs of queries and value accumulators need more registers per lane.
-  uint32_t simds = G == 8 ? 4u : 8u;
-  EMIT(g, G == 2 ? "q35_step_spans_2" : G == 4 ? "q35_step_spans_4"
-                                      : G == 6 ? "q35_step_spans_6" : "q35_step_spans_8",
-       B(q, k_cache, v_cache, rec), B(pos0, n, cap, heads, qd_f32_bits(scale)), kv_heads, n / simds,
-       rows, 32u * simds);
+  uint32_t simds = (G == 8 || G == 16) ? 4u : 8u;
+  const char *kernel = G == 2    ? "q35_step_spans_2"
+                       : G == 4  ? "q35_step_spans_4"
+                       : G == 6  ? "q35_step_spans_6"
+                       : G == 12 ? "q35_step_spans_12"
+                       : G == 16 ? "q35_step_spans_16"
+                                 : "q35_step_spans_8";
+  EMIT(g, kernel, B(q, k_cache, v_cache, rec), B(pos0, n, cap, heads, qd_f32_bits(scale)),
+       kv_heads * parts, n / simds, rows, 32u * simds);
   EMIT(g, "q35_step_merge", B(rec, qp, out), B(n, heads), heads, rows, 1, 256);
 }

@@ -488,3 +488,13 @@ const qc_chat_ops qc_qwen4_chat_ops = {
     .parser_push = qc_parser_push_default,
     .read_call = qwen4_read_call,
 };
+
+const qc_chat_ops qc_qwen4_exp_chat_ops = {
+    .format = QT_FORMAT_QWEN4_EXP,
+    .stop_ids = qwen4_stop_ids,
+    .reasoning_close_id = qwen4_reasoning_close_id,
+    .render = qwen4_render,
+    .parser_init = qwen4_parser_init,
+    .parser_push = qc_parser_push_default,
+    .read_call = qwen4_read_call,
+};

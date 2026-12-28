@@ -48,6 +48,7 @@ typedef struct {
   uint32_t n_linear, n_attn;
   // With routed experts, inter is the shared expert's width.
   uint32_t experts, top_k, moe_inter;
+  int qwen3_next; // model_type qwen3_next (interleaved fused GDN projections)
 } q35_config;
 
 static inline uint32_t q35_key_dim(const q35_config *c) {
@@ -113,9 +114,9 @@ typedef struct {
   uint64_t bytes;
   uint32_t dims, shape[Q35_MAX_DIMS];
   char dtype[8];
-  // Matrices only: the width of MLX affine codes, or the packed type of a GGUF file
-  // (QD_TYPE_GGML and up), whose scales are in the matrix itself.
-  uint32_t bits, scale_index, bias_index;
+  // Matrices only: the width and group size of MLX affine codes, or the packed
+  // type of a GGUF file (QD_TYPE_GGML and up), whose scales are in the matrix itself.
+  uint32_t bits, group, scale_index, bias_index;
   int role; // nonzero once the manifest bound it
 } q35_tensor;
 
@@ -132,6 +133,7 @@ typedef struct {
   int offset_norms; // HF layout (conv1d [C, 1, K]): the input, post-attention,
                     // final, q and k norms scale by bf16(1 + w), as mlx_lm's
                     // sanitize makes them
+  int fused_qkvz, fused_ba; // Qwen3-Next fused linear_attn.in_proj_{qkvz,ba}
   struct qd_checkpoint *checkpoint; // GGUF and EXL3 use the shared binder
 } q35_manifest;
 

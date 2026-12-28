@@ -172,11 +172,14 @@ static int classify(context *x, const char *name) {
       !strncmp(name, "model.vision_projection.", 24) ||
       !strncmp(name, "vision_tower.", 13) || !strncmp(name, "vision_embedder.", 16) ||
       !strncmp(name, "vision_adapter.", 15) || !strncmp(name, "vision_projection.", 18) ||
+      !strncmp(name, "vision_model.", 13) || !strncmp(name, "radio_model.", 12) ||
+      !strncmp(name, "vision_projector.", 17) ||
       !strncmp(name, "embed_vision.", 13) || !strncmp(name, "multi_modal_projector.", 22) ||
       !strncmp(name, "model.multi_modal_projector.", 28))
     return QD_VISION;
   if (!strncmp(name, "embed_audio.", 12) || !strncmp(name, "audio_encoder.", 14) ||
-      !strncmp(name, "audio_tower.", 12))
+      !strncmp(name, "audio_tower.", 12) || !strncmp(name, "audio_model.", 12) ||
+      !strncmp(name, "audio_projector.", 16))
     return QD_AUDIO;
   if (!strcmp(name, "model.embed_tokens.trellis"))
     return bad(x, "EXL3 embeddings must be F16 or BF16");

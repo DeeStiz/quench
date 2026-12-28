@@ -9,6 +9,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+static int keep_resident(const char *name) { return !qd_moe_is_expert_tensor(name); }
+
 static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory_plan *p,
                    char *error, size_t size) {
   qd_decoder_config c;
@@ -16,7 +18,10 @@ static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
       qd_decoder_check_tensors(&c, s->checkpoint, error, size))
     return -1;
   qd_bind_bytes b;
-  if (o->dflash_dir || qd_plan_bind_checkpoint(s->checkpoint, QD_BACKBONE, c.copied, &b)) {
+  int split = o->expert_bytes != 0 && c.experts && !c.exl3;
+  if (o->dflash_dir ||
+      (split ? qd_plan_bind_selected(s->checkpoint, QD_BACKBONE, keep_resident, &b)
+             : qd_plan_bind_checkpoint(s->checkpoint, QD_BACKBONE, c.copied, &b))) {
     snprintf(error, size, o->dflash_dir ? "this model takes no draft model" : "out of memory");
     return -1;
   }
@@ -38,6 +43,15 @@ static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
     b.largest = qd_max64(b.largest, bytes);
     ++b.buffers;
   }
+  // Unpacked BF16 embed/unembed buffers created from kv_b_proj on load.
+  if (c.kv_b_proj) {
+    uint64_t eb = qd_pg((uint64_t)c.heads * c.latent_dim * c.latent_plain * 2u);
+    uint64_t ub = qd_pg((uint64_t)c.heads * c.latent_value * c.latent_dim * 2u);
+    b.copies += (eb + ub) * c.layers;
+    b.total += (eb + ub) * c.layers;
+    b.largest = qd_max64(b.largest, qd_max64(eb, ub));
+    b.buffers += 2u * c.layers;
+  }
   p->weights = b.total;
   p->weight_copies = b.copies;
   p->weight_duplicates = b.duplicates;
@@ -53,7 +67,9 @@ static void pack_placeholders(qd_decoder_graph *g) {
   for (uint32_t i = 0; i < g->c.layers; ++i) {
     qd_latent_layer *a = &g->layer[i].latent;
     qd_expert_layer *e = &g->layer[i].experts;
-    a->q_down = a->q_up = a->kv_down = a->embed = a->unembed = w;
+    a->q_down = a->q_up = a->kv_down = w;
+    if (!g->c.kv_b_proj)
+      a->embed = a->unembed = w;
     e->gate = e->up = e->down = w;
     if (g->c.mxfp4) {
       e->router = (qd_matrix){.bits = 8, .group = 64};
@@ -100,6 +116,7 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
     g->c = c;
     g->kv_mode = o->nvfp4;
     g->capacity = cap;
+    g->split = o->expert_bytes != 0 && c.experts && !c.exl3;
     qd_plan_counter counter = {0};
     g->scratch = qd_plan_pool(&counter, 0);
     if (c.latent || (c.experts && !c.exl3))
@@ -118,4 +135,25 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   return st;
 }
 
-const qd_family_planner qd_plan_decoder = {.weights = weights, .runtime = runtime, .validate = qd_decoder_validate_checkpoint};
+static int decoder_experts(const qd_plan_source *s, uint64_t *least, uint64_t *all, char *error,
+                           size_t size) {
+  qd_decoder_config c;
+  *least = *all = 0;
+  if (qd_decoder_config_load(s->directory, &c, error, size))
+    return -1;
+  if (!c.experts || c.exl3)
+    return 0;
+  qd_moe_map map;
+  if (qd_decoder_moe_map(&c, s->checkpoint, &map, error, size))
+    return -1;
+  if (map.files.layers) {
+    *least = qd_expert_store_least(&map.files);
+    *all = qd_expert_store_all(&map.files);
+  }
+  qd_moe_map_free(&map);
+  return 0;
+}
+
+const qd_family_planner qd_plan_decoder = {.weights = weights, .runtime = runtime,
+                                           .validate = qd_decoder_validate_checkpoint,
+                                           .experts = decoder_experts};

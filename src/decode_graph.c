@@ -479,6 +479,16 @@ static const qd_signature signatures[] = {
     {"nh_moe_route", 5, BIT(3) | BIT(4), 0},
     {"nh_moe_fc1", 6, BIT(5), BIT(2) | BIT(3) | BIT(4)},
     {"nh_moe_fc2", 7, BIT(6), BIT(3) | BIT(4) | BIT(5)},
+    {"nh_moe_fc1_q5", 6, BIT(5), 0},
+    {"nh_moe_fc2_q5", 7, BIT(6), 0},
+    {"nh_moe_fc1_q6", 6, BIT(5), 0},
+    {"nh_moe_fc2_q6", 7, BIT(6), 0},
+    {"nh_moe_fc1_q8", 6, BIT(5), 0},
+    {"nh_moe_fc2_q8", 7, BIT(6), 0},
+#define X(TYPE, NAME)                                                          \
+  {"nh_moe_fc1_" #NAME, 6, BIT(5), 0}, {"nh_moe_fc2_" #NAME, 7, BIT(6), 0},
+    QD_GGML_TYPES(X)
+#undef X
     {"nh_moe_plan", 4, BIT(1) | BIT(2) | BIT(3), 0},
     {"nh_moe_pack", 3, BIT(2), 0},
     {"nh_moe_combine", 4, BIT(3), 0},

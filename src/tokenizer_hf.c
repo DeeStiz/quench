@@ -23,6 +23,7 @@ static const char k_letters[] = LETTERS("");
 static const char k_marks[] =
     CONTRACTION "|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+" REST("");
 static const char k_cased[] = CASED(CONTRACTION "?", "{1,3}");
+static const char k_tekken[] = CASED("", "");
 static const struct {
   const char *regex;
   qt_split split;
@@ -31,7 +32,7 @@ static const struct {
     {k_letters, QT_SPLIT_LETTERS},
     {LETTERS("{1,3}"), QT_SPLIT_LETTERS_3},
     {k_cased, QT_SPLIT_CASED_3},
-    {CASED("", ""), QT_SPLIT_CASED},
+    {k_tekken, QT_SPLIT_CASED},
 };
 
 static const char *type_of(const json_t *stage) {
@@ -197,6 +198,8 @@ static const struct {
     {"qwen35", k_marks, 1, 0},
     {"qwen4", k_marks, 0, 1},
     {"llama4", k_cased, 0, 1}, // as in Muse Glimmer's tokenizer.json
+    {"tekken", k_tekken, 0, 1},
+    {"pixtral", k_tekken, 0, 1},
 };
 
 typedef struct {

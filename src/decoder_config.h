@@ -8,6 +8,7 @@
 #include "affine_format.h"
 #include "checkpoint.h"
 #include "latent_attention.h"
+#include "moe_experts.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -25,6 +26,8 @@ typedef struct {
   float beta_fast, beta_slow;  // yarn
   float attention_factor;      // yarn: scales sine and cosine
   float attn_factor;           // yarn: DeepSeek's key, 0 if absent. The references ignore it.
+  float mscale_all_dim;        // yarn MLA: folds yarn_scale(factor, mscale_all_dim)^2 into softmax
+  float llama4_beta;           // Mistral 4: 1 + beta * log(1 + floor(pos / original_positions))
   bool fractional; // YaRN truncate=false keeps the fractional correction bounds
 } qd_rope;
 
@@ -36,6 +39,9 @@ typedef struct {
   bool lastkv; // Experimental fixed-token runner only.
   bool qk_norm; // RMS norm of each query and key head
   bool latent;  // latent attention: head_dim is the query's, and kv_heads is 1
+  uint32_t latent_dim, latent_plain, latent_value; // kv_lora_rank, qk_nope, v_head_dim
+  bool kv_b_proj; // single 2D kv_b_proj matrix unpacked into BF16 embed/unembed on load
+  bool prefixed;  // multimodal wrapper: backbone tensors sit under language_model.
   uint32_t sliding_window; // GPT-OSS: even layers use this many keys, odd layers use all
   uint32_t q_rank;       // latent: the queries' bottleneck
   uint32_t experts;      // routed experts of a layer, 0: none
@@ -96,5 +102,9 @@ int qd_decoder_check_tensors(qd_decoder_config *c, const qd_checkpoint *ck, char
 
 // The config and the tensors of a directory (the planner's check).
 int qd_decoder_validate_checkpoint(const char *directory, char *error, size_t size);
+
+// Map routed expert banks for SSD paging (0 with empty map when dense or EXL3).
+int qd_decoder_moe_map(const qd_decoder_config *c, const qd_checkpoint *ck, qd_moe_map *m,
+                       char *error, size_t size);
 
 #endif

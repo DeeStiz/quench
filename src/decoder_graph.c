@@ -65,7 +65,7 @@ const char *const *qd_decoder_kernels(uint32_t *count) {
 static uint32_t up(uint32_t n, uint32_t d) { return (n + d - 1u) / d; }
 
 uint32_t qd_decoder_cache_row(const qd_decoder_config *c) {
-  return c->latent ? QD_LATENT_ROW * 2u : c->kv_heads * c->head_dim * 2u;
+  return c->latent ? qd_latent_row_dim(c->latent_dim) * 2u : c->kv_heads * c->head_dim * 2u;
 }
 
 uint64_t qd_decoder_cache_bytes(const qd_decoder_config *c, uint32_t capacity) {
@@ -272,8 +272,20 @@ static void attention(const qd_decoder_graph *f, qd_graph *g, uint32_t layer,
 }
 
 static qd_latent_shape latent_shape(const qd_decoder_graph *f) {
-  return (qd_latent_shape){.hidden = f->c.hidden, .heads = f->c.heads, .q_rank = f->c.q_rank,
-                           .frequencies = f->frequencies, .eps = f->c.eps};
+  const qd_decoder_config *c = &f->c;
+  uint32_t L = c->latent_dim ? c->latent_dim : QD_LATENT;
+  uint32_t P = c->latent_plain ? c->latent_plain : QD_LATENT_PLAIN;
+  uint32_t V = c->latent_value ? c->latent_value : QD_LATENT_VALUE;
+  float scale = 1.0f / sqrtf((float)(P + QD_LATENT_ROTARY));
+  if (c->rope.type == QD_ROPE_YARN && c->rope.mscale_all_dim > 0.0f && c->rope.factor > 1.0f) {
+    float ms = 0.1f * c->rope.mscale_all_dim * logf(c->rope.factor) + 1.0f;
+    scale *= ms * ms;
+  }
+  return (qd_latent_shape){.hidden = c->hidden, .heads = c->heads, .q_rank = c->q_rank,
+                           .frequencies = f->frequencies, .eps = c->eps,
+                           .latent = L, .plain = P, .value = V, .scale = scale,
+                           .llama4_beta = c->rope.llama4_beta,
+                           .llama4_orig = c->rope.original_positions};
 }
 
 static qd_expert_shape expert_shape(const qd_decoder_config *c) {
@@ -322,12 +334,16 @@ static void build_step(qd_decoder_graph *f, qd_graph *g, uint32_t start, uint32_
     k = take(f, m * KV * 2u), kr = take(f, m * KV * 2u), v = take(f, m * KV * 2u);
     partial = take(f, m * c->heads * parts * (c->head_dim + 2u) * 4u);
   }
-  if (c->experts)
+  if (c->experts) {
     qd_expert_take_step(&ew, &experts, &f->scratch, rows, f->error, sizeof f->error);
+    f->expert_ids = ew.ids;
+  }
+  f->step_mode = true;
   if (f->error[0])
     return;
   embed(f, g, s.x, rows);
   qd_step_norm(g, &s, f->layer[0].attention_norm);
+  uint32_t moe_idx = 0;
   for (uint32_t i = 0; i < c->layers && !g->failed; ++i) {
     const qd_decoder_layer *l = &f->layer[i];
     uint32_t next = i + 1u < c->layers ? f->layer[i + 1u].attention_norm : f->norm;
@@ -364,8 +380,17 @@ static void build_step(qd_decoder_graph *f, qd_graph *g, uint32_t start, uint32_
     } else {
       qd_step_residual(g, &s, q, qd_decoder_shared_matrix(l->o), Q, 1, l->mlp_norm);
     }
-    if (qd_decoder_has_experts(c, i))
-      qd_expert_step(g, &experts, &l->experts, &ew, &s);
+    if (qd_decoder_has_experts(c, i)) {
+      if (f->split) {
+        qd_expert_step_route(g, &experts, &l->experts, &ew, &s);
+        f->cuts[f->cut_count] = g->count;
+        f->cut_layer[f->cut_count++] = moe_idx;
+        qd_expert_step_run(g, &experts, &l->experts, &ew, &s);
+      } else {
+        qd_expert_step(g, &experts, &l->experts, &ew, &s);
+      }
+      ++moe_idx;
+    }
     if (F) {
       qd_step_glu(g, &s, qd_decoder_shared_matrix(l->gate), qd_decoder_shared_matrix(l->up), act, F);
       qd_step_residual(g, &s, act, qd_decoder_shared_matrix(l->down), F, 1, next);
@@ -399,6 +424,9 @@ int qd_decoder_graph_build(qd_decoder_graph *f, uint32_t start, uint32_t rows,
   const qd_decoder_config *c = &f->c;
   bool verify = output == QD_DECODER_VERIFY;
   *count = 0;
+  f->cut_count = 0;
+  f->step_mode = false;
+  f->expert_ids = f->expert_owner = f->expert_runs = 0;
   f->error[0] = 0;
   if (!rows || start > f->capacity || rows > f->capacity - start ||
       (c->lastkv && (verify || rows > 1024u - start % 1024u)) ||
@@ -438,8 +466,11 @@ int qd_decoder_graph_build(qd_decoder_graph *f, uint32_t start, uint32_t rows,
     if (rows < CHUNK_ROWS)
       partial = take(f, m * c->heads * parts * (c->head_dim + 2u) * 4u);
   }
-  if (c->experts)
+  if (c->experts) {
     qd_expert_take_chunk(&ew, &experts, &f->scratch, rows, f->error, sizeof f->error);
+    f->expert_owner = ew.owner;
+    f->expert_runs = ew.runs;
+  }
   // Short batches, and layers that mix two formats, need both. Latent
   // attention comes with one format (qd_decoder_check_tensors).
   uint64_t widest = widest_mlp(c);
@@ -462,6 +493,7 @@ int qd_decoder_graph_build(qd_decoder_graph *f, uint32_t start, uint32_t rows,
     qd_latent_begin(&g, &latent, &lw, rows);
   embed(f, &g, x, rows);
   qd_op_rmsnorm(&g, x, f->layer[0].attention_norm, n, H, c->eps, 0, rows, 1, H, 0, H, 0);
+  uint32_t moe_idx = 0;
   for (uint32_t i = 0; i < c->layers && !g.failed; ++i) {
     const qd_decoder_layer *l = &f->layer[i];
     bool cache_only = output == QD_DECODER_STATE && i + 1u == c->layers;
@@ -498,8 +530,17 @@ int qd_decoder_graph_build(qd_decoder_graph *f, uint32_t start, uint32_t rows,
       qd_op_bias_add(&g, r, l->o_bias, 0, f->dummy, H, H, 0, H, rows);
     EMIT(&g, "decoder_residual_norm", B(x, r, l->mlp_norm, n), B(H, qd_f32_bits(c->eps)), 1, rows,
          1, 256);
-    if (qd_decoder_has_experts(c, i))
-      qd_expert_chunk(&g, &experts, &l->experts, &ew, n, rows);
+    if (qd_decoder_has_experts(c, i)) {
+      if (f->split) {
+        qd_expert_chunk_route(&g, &experts, &l->experts, &ew, n, rows);
+        f->cuts[f->cut_count] = g.count;
+        f->cut_layer[f->cut_count++] = moe_idx;
+        qd_expert_chunk_run(&g, &experts, &l->experts, &ew, n, rows);
+      } else {
+        qd_expert_chunk(&g, &experts, &l->experts, &ew, n, rows);
+      }
+      ++moe_idx;
+    }
     if (F) {
       swiglu(f, &g, l, n, gate, wide, F, rows);
       project(f, &g, gate, l->down, r, F, H, rows);

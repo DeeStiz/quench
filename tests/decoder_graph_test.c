@@ -311,6 +311,67 @@ static void check_gpt_oss(void) {
     assert(f->scratch.bytes == bytes);
     qd_scratch_free(&f->scratch);
   }
+  // GPT-OSS-120B (36 layers, 128 experts, g32 8-bit projections) with SSD expert cuts.
+  qd_decoder_graph *g = calloc(1, sizeof *g);
+  assert(g);
+  g->c = f->c;
+  g->c.layers = 36;
+  g->c.experts = 128;
+  g->split = true;
+  g->capacity = CAPACITY;
+  uint32_t next120 = 1;
+  g->embed = q8(&next120);
+  g->embed.format.group = 32;
+  g->head = q8(&next120);
+  g->head.format.group = 32;
+  uint32_t *single120[] = {&g->norm, &g->frequencies, &g->io_ids, &g->dummy, &g->logits, &g->pairs,
+                           &g->token, &g->row_values, &g->row_ids, &g->row_tokens};
+  for (size_t i = 0; i < sizeof single120 / sizeof *single120; ++i)
+    *single120[i] = take(&next120);
+  for (uint32_t i = 0; i < g->c.layers; ++i) {
+    qd_decoder_layer *l = &g->layer[i];
+    *l = (qd_decoder_layer){.attention_norm = take(&next120), .mlp_norm = take(&next120),
+                            .q = q8(&next120), .k = q8(&next120), .v = q8(&next120), .o = q8(&next120),
+                            .q_bias = take(&next120), .k_bias = take(&next120), .v_bias = take(&next120),
+                            .o_bias = take(&next120), .sinks = take(&next120),
+                            .k_cache = take(&next120), .v_cache = take(&next120)};
+    l->q.format.group = l->k.format.group = l->v.format.group = l->o.format.group = 32;
+    l->experts = (qd_expert_layer){.router = shared(&next120, 8), .bias = take(&next120),
+                                   .gate = shared(&next120, 4), .up = shared(&next120, 4),
+                                   .down = shared(&next120, 4)};
+    l->experts.gate.group = l->experts.up.group = l->experts.down.group = 32;
+  }
+  g->scratch.create = counter;
+  g->scratch.context = &next120;
+  g->scratch.lowest_handle = 1;
+  assert(!qd_decoder_graph_prime(g, CHUNK, VERIFY, ops, QD_DECODER_MAX_OPS));
+  uint64_t bytes120 = g->scratch.bytes;
+  for (size_t i = 0; i < sizeof sizes / sizeof *sizes; ++i) {
+    uint32_t rows = sizes[i], n;
+    bool state = rows == 33, step = rows == 1 || rows == VERIFY;
+    qd_decoder_output output = state ? QD_DECODER_STATE
+                               : rows == VERIFY ? QD_DECODER_VERIFY : QD_DECODER_LAST;
+    assert(!qd_decoder_graph_build(g, 300, rows, output, ops, QD_DECODER_MAX_OPS, &n));
+    assert(g->scratch.bytes == bytes120);
+    assert(g->step_mode == step);
+    assert(g->cut_count == g->c.layers - state);
+    assert(step ? g->expert_ids != 0 : (g->expert_owner != 0 && g->expert_runs != 0));
+    uint32_t from = 0;
+    for (uint32_t c = 0; c <= g->cut_count; ++c) {
+      uint32_t end = c < g->cut_count ? g->cuts[c] : n;
+      assert(end > from && end <= n);
+      if (c < g->cut_count) {
+        assert(g->cut_layer[c] == c);
+        assert(!strcmp(ops[end - 1].kernel, step ? "expert_route_softmax" : "expert_plan"));
+      }
+      assert(!qd_plan_ops(ops + from, end - from, plan));
+      from = end;
+    }
+    for (uint32_t j = 0; j < n; ++j)
+      known(ops[j].kernel);
+  }
+  qd_scratch_free(&g->scratch);
+  free(g);
   free(f);
 }
 
@@ -432,6 +493,83 @@ static void check_glm(uint32_t layers, uint32_t dense, bool with_shared, uint8_t
   free(f);
 }
 
+// Mistral Small 4 119B: 256-latent MLA (plain 64, value 128), BF16 unpacked
+// embed/unembed from kv_b_proj, YaRN + Llama 4 scaling, 128 softmax experts
+// with 1 shared expert, and SSD expert cuts.
+static void check_mistral4(void) {
+  static qd_op ops[QD_DECODER_MAX_OPS];
+  static uint8_t plan[QD_DECODER_MAX_OPS];
+  qd_decoder_graph *f = calloc(1, sizeof *f);
+  assert(f);
+  table = QD_TYPE_BF16;
+  f->c = (qd_decoder_config){
+      .hidden = 4096, .inter = 12288, .vocab = 131072, .layers = 36, .heads = 32, .kv_heads = 1,
+      .head_dim = 128, .max_positions = 1048576, .eps = 1e-6f,
+      .rope = {.type = QD_ROPE_YARN, .theta = 10000.0f, .factor = 128.0f,
+               .original_positions = 8192, .beta_fast = 32.0f, .beta_slow = 1.0f,
+               .attention_factor = 1.0f, .mscale_all_dim = 1.0f, .llama4_beta = 0.1f},
+      .latent = true, .latent_dim = 256, .latent_plain = 64, .latent_value = 128,
+      .kv_b_proj = true, .prefixed = true, .q_rank = 1024, .experts = 128, .top_k = 4,
+      .expert_inter = 2048, .shared_inter = 2048, .dense_layers = 0, .expert_scale = 1.0f,
+      .softmax = true, .steps = true};
+  f->split = true;
+  f->capacity = CAPACITY;
+  uint32_t next = 1, n;
+  f->embed = matrix(&next);
+  f->head = matrix(&next);
+  uint32_t *single[] = {&f->norm, &f->frequencies, &f->io_ids, &f->dummy, &f->logits, &f->pairs,
+                        &f->token, &f->row_values, &f->row_ids, &f->row_tokens};
+  for (size_t i = 0; i < sizeof single / sizeof *single; ++i)
+    *single[i] = take(&next);
+  for (uint32_t i = 0; i < f->c.layers; ++i) {
+    qd_decoder_layer *l = &f->layer[i];
+    *l = (qd_decoder_layer){.attention_norm = take(&next), .mlp_norm = take(&next),
+                            .o = matrix(&next), .gate = matrix(&next), .up = matrix(&next),
+                            .down = matrix(&next)};
+    l->latent = (qd_latent_layer){
+        .q_down = shared(&next, 4), .q_up = shared(&next, 4), .kv_down = shared(&next, 4),
+        .embed = {.weight = take(&next)}, .unembed = {.weight = take(&next)},
+        .q_norm = take(&next), .kv_norm = take(&next), .cache = take(&next)};
+    l->experts = (qd_expert_layer){.router = shared(&next, 8), .gate = shared(&next, 4),
+                                   .up = shared(&next, 4), .down = shared(&next, 4)};
+  }
+  f->scratch.create = counter;
+  f->scratch.context = &next;
+  f->scratch.lowest_handle = 1;
+  assert(!qd_decoder_graph_prime(f, CHUNK, VERIFY, ops, QD_DECODER_MAX_OPS));
+  uint64_t bytes = f->scratch.bytes;
+  assert(qd_decoder_cache_bytes(&f->c, 100) == 100 * 320 * 2 && qd_decoder_caches(&f->c) == 1);
+  const uint32_t sizes[] = {1, VERIFY, 16, 200, CHUNK};
+  for (size_t i = 0; i < sizeof sizes / sizeof *sizes; ++i) {
+    uint32_t rows = sizes[i];
+    bool step = rows == 1 || rows == VERIFY;
+    qd_decoder_output output = rows == VERIFY ? QD_DECODER_VERIFY : QD_DECODER_LAST;
+    assert(!qd_decoder_graph_build(f, 300, rows, output, ops, QD_DECODER_MAX_OPS, &n));
+    assert(f->scratch.bytes == bytes);
+    assert(f->cut_count == f->c.layers && f->step_mode == step);
+    assert(count_ops(ops, n, "latent_append_256") == f->c.layers);
+    assert(count_ops(ops, n, "latent_query_256") == f->c.layers);
+    assert(count_ops(ops, n, "latent_spans_256") == (step ? f->c.layers : 0));
+    assert(count_ops(ops, n, "latent_merge_256") == (step ? f->c.layers : 0));
+    assert(count_ops(ops, n, "latent_heads_bf16") == (step ? 2u * f->c.layers : 0));
+    assert(count_ops(ops, n, "latent_prefill_256") == (step ? 0 : f->c.layers));
+    assert(count_ops(ops, n, "latent_bank_bf16") == (step ? 0 : 2u * f->c.layers));
+    assert(count_ops(ops, n, "latent_join_256") == (step ? 0 : f->c.layers));
+    assert(count_ops(ops, n, "expert_route_softmax") == f->c.layers);
+    uint32_t from = 0;
+    for (uint32_t c = 0; c <= f->cut_count; ++c) {
+      uint32_t end = c < f->cut_count ? f->cuts[c] : n;
+      assert(end > from && end <= n);
+      assert(!qd_plan_ops(ops + from, end - from, plan));
+      from = end;
+    }
+    for (uint32_t j = 0; j < n; ++j)
+      known(ops[j].kernel);
+  }
+  qd_scratch_free(&f->scratch);
+  free(f);
+}
+
 // Run a mixed EXL3 graph at the layer limit, including the separate head.
 // The memory planner primes the same buffers without binding any matrices.
 static void check_exl3(bool moe) {
@@ -547,6 +685,7 @@ int main(void) {
     check_glm(47, 1, true, bits);
   check_glm(3, 3, true, 4);  // no expert layers at all
   check_glm(3, 0, false, 4); // and nothing else, without an MLP beside them
+  check_mistral4();
   qd_decoder_config c = {.kv_heads = 8, .head_dim = 128};
   assert(qd_decoder_cache_bytes(&c, 100) == 100 * 8 * 128 * 2);
   puts("decoder graph: ok");

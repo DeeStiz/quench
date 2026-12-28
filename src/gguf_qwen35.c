@@ -35,9 +35,11 @@ static const qd_gguf_name k_layer_names[] = {
     // Linear attention.
     {.from = "attn_qkv.weight", .to = "linear_attn.in_proj_qkv.weight", .change = KERNELS},
     {.from = "attn_gate.weight", .to = "linear_attn.in_proj_z.weight", .change = KERNELS},
+    {.from = "ssm_in.weight", .to = "linear_attn.in_proj_qkvz.weight", .change = KERNELS},
     // A row for each value head, fewer than the packed kernels take.
     {.from = "ssm_alpha.weight", .to = "linear_attn.in_proj_a.weight", .group = 64},
     {.from = "ssm_beta.weight", .to = "linear_attn.in_proj_b.weight", .group = 64},
+    {.from = "ssm_ba.weight", .to = "linear_attn.in_proj_ba.weight", .group = 64},
     {.from = "ssm_a", .to = "linear_attn.A_log", .change = QD_GGUF_MINUS_EXP},
     {.from = "ssm_dt.bias", .to = "linear_attn.dt_bias"},
     {.from = "ssm_conv1d.weight", .to = "linear_attn.conv1d.weight", .change = QD_GGUF_LAST_AXIS},
@@ -59,6 +61,8 @@ static const qd_gguf_name k_draft_names[] = {
     {.from = "nextn.enorm.weight", .to = "mtp.pre_fc_norm_embedding.weight"},
     {.from = "nextn.hnorm.weight", .to = "mtp.pre_fc_norm_hidden.weight"},
     {.from = "nextn.shared_head_norm.weight", .to = "mtp.norm.weight"},
+    {.from = "nextn.embed_tokens.weight", .to = "mtp.embed_tokens.weight", .change = KERNELS},
+    {.from = "nextn.shared_head_head.weight", .to = "mtp.shared_head.weight", .change = KERNELS},
     {0},
 };
 
@@ -95,16 +99,24 @@ static json_t *config(const qg_file *g) {
       {"nextn_predict_layers", "mtp_num_hidden_layers"},
       {0},
   };
-  int moe = !strcmp(qg_architecture(g), "qwen35moe");
-  json_t *text = json_pack("{s:s,s:b,s:s}", "model_type",
-                           moe ? "qwen3_5_moe_text" : "qwen3_5_text", "tie_word_embeddings",
-                           !qd_gguf_tensor(g, "output.weight", NULL), "linear_value_head_order",
-                           "tiled");
+  int qnext = !strcmp(qg_architecture(g), "qwen3next");
+  int moe = qnext || !strcmp(qg_architecture(g), "qwen35moe");
+  json_t *text = qnext ? json_pack("{s:s,s:[s],s:b,s:{s:i,s:i}}", "model_type", "qwen3_next",
+                                   "architectures", "Qwen3NextForCausalLM",
+                                   "tie_word_embeddings", !qd_gguf_tensor(g, "output.weight", NULL),
+                                   "quantization", "bits", 8, "group_size", 64)
+                       : json_pack("{s:s,s:b,s:s}", "model_type",
+                                   moe ? "qwen3_5_moe_text" : "qwen3_5_text", "tie_word_embeddings",
+                                   !qd_gguf_tensor(g, "output.weight", NULL),
+                                   "linear_value_head_order", "tiled");
   // The matrices that become MLX affine have 8-bit codes.
-  json_t *root = json_pack("{s:s,s:[s],s:{s:i,s:i},s:o}", "model_type",
-                           moe ? "qwen3_5_moe" : "qwen3_5", "architectures",
-                           moe ? "Qwen3_5MoeForConditionalGeneration" : "Qwen3_5ForConditionalGeneration",
-                           "quantization", "bits", 8, "group_size", 64, "text_config", text);
+  json_t *root =
+      qnext ? text
+            : json_pack("{s:s,s:[s],s:{s:i,s:i},s:o}", "model_type",
+                        moe ? "qwen3_5_moe" : "qwen3_5", "architectures",
+                        moe ? "Qwen3_5MoeForConditionalGeneration"
+                            : "Qwen3_5ForConditionalGeneration",
+                        "quantization", "bits", 8, "group_size", 64, "text_config", text);
   json_t *theta = qd_gguf_json(g, qd_gguf_value(g, "rope.freq_base"));
   json_int_t head = whole(g, "attention.key_length"), rotary = whole(g, "rope.dimension_count");
   int bad = !root || qd_gguf_settings(text, g, settings) ||
@@ -130,4 +142,5 @@ static json_t *config(const qg_file *g) {
 
 const qd_gguf_family qd_gguf_qwen35 = FAMILY("qwen35");
 const qd_gguf_family qd_gguf_qwen35moe = FAMILY("qwen35moe");
+const qd_gguf_family qd_gguf_qwen3next = FAMILY("qwen3next");
 #undef FAMILY

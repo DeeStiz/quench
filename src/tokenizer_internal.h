@@ -68,6 +68,7 @@ struct qt_tokenizer {
   size_t added_max_len;
   // Mistral tekken.json (tokenizer_tekken.c): specials are IDs 0..base-1.
   int tekken;
+  int tekken_single_digit; // pattern uses \p{N} instead of \p{N}{1,3}
   char tekken_version[8];
   int tekken_settings;          // model_settings_builder has reasoning_effort
   char tekken_efforts[64];      // its values, comma-separated
@@ -109,6 +110,7 @@ int qt_load_tekken_hf(qt_tokenizer *t, const char *path, char *error, size_t siz
 int qt_load_tekken_vocab(qt_tokenizer *t, const char *path, const json_t *vocab,
                          const json_t *added, char *error, size_t size);
 size_t qt_piece_end_tekken(qt_text t, size_t i);
+size_t qt_piece_end_tekken_digits(qt_text t, size_t i, int single_digit);
 // The end of [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+ at i, or 0.
 size_t qt_upper_then_lower(qt_text t, size_t i);
 

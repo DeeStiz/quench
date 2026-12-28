@@ -7,18 +7,21 @@
 #define QUENCH_NEMOTRON_H_GRAPH_H
 
 #include "decode_graph.h"
+#include "layer_ops.h"
+#include "moe_experts.h"
 #include "nemotron_h.h"
 #include "scratch_pool.h"
 
 #include <stddef.h>
 #include <stdint.h>
 
-enum { NH_MAX_OPS = 1024 }; // the ops one graph may hold
+enum { NH_MAX_OPS = 2048 }; // the ops one graph may hold
 
-// An MLX affine 4-bit group-64 linear: weight, scales, biases; k inputs, n
-// outputs.
+// A quantized or BF16 linear: weight, scales, biases; k inputs, n outputs.
+// bits == 0: BF16; 4/5/6/8: MLX affine with `group` inputs per scale;
+// >= QD_TYPE_GGML: packed GGML tensor (scales and biases alias weight).
 typedef struct {
-  uint32_t w, s, b, k, n;
+  uint32_t w, s, b, k, n, bits, group;
 } nh_q4;
 
 typedef struct {
@@ -33,8 +36,9 @@ typedef struct {
   // Attention
   nh_q4 q, k, v, o;
   uint32_t k_cache, v_cache;
-  // MoE
+  // MoE (optional LatentMoE down/up projections when c->moe_latent != 0)
   uint32_t gate_w, gate_bias;
+  nh_q4 latent_down, latent_up;
   nh_q4 fc1, fc2, sh_up, sh_down;
 } nh_layer;
 
@@ -44,6 +48,7 @@ typedef struct {
   nh_config c;
   uint32_t capacity; // positions the attention caches hold
   int kv_cache_q4;   // NVFP4 KV rows
+  int split;         // SSD-paged experts: split ops after routing/planning
   nh_q4 embed, head;
   uint32_t norm_f;
   nh_layer layer[NH_MAX_LAYERS];
@@ -51,9 +56,19 @@ typedef struct {
   // Verify blocks (NH_VERIFY): per-row argmax partials and IDs; logits then
   // holds one row per verified ID.
   uint32_t row_vals, row_ids, row_tokens;
+  // SSD expert cuts recorded by nh_graph_forward when split is set.
+  uint32_t cut_count, cuts[NH_MAX_LAYERS], cut_layer[NH_MAX_LAYERS];
+  uint32_t cut_slots[NH_MAX_LAYERS], cut_experts[NH_MAX_LAYERS];
+  uint8_t cut_is_step[NH_MAX_LAYERS];
+  uint32_t expert_ids, expert_owner, expert_runs;
   qd_scratch_pool scratch;
   char error[512];
 } nh_graph;
+
+struct qd_checkpoint;
+// Map every MoE layer's routed expert tensors for SSD paging (src/moe_experts.h).
+int nh_moe_map(const nh_config *c, const struct qd_checkpoint *ck, const char *prefix,
+               qd_moe_map *m, char *error, size_t size);
 
 // Set k and n of every projection from g->c.
 void nh_graph_shape(nh_graph *g);

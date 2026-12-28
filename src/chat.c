@@ -923,6 +923,8 @@ static const qc_chat_ops *const k_chat_ops[QD_ARCH_COUNT] = {
     [QD_ARCH_LLAMA] = &qc_llama_chat_ops,
     [QD_ARCH_GLM] = &qc_glm_chat_ops,
     [QD_ARCH_GPT_OSS] = &qc_gpt_oss_chat_ops,
+    [QD_ARCH_MISTRAL4] = &qc_mistral4_chat_ops,
+    [QD_ARCH_QWEN4_EXP] = &qc_qwen4_exp_chat_ops,
 };
 
 const qc_chat_ops *qc_chat_ops_for_format(int format) {
@@ -931,7 +933,11 @@ const qc_chat_ops *qc_chat_ops_for_format(int format) {
 }
 
 static const qc_chat_ops *chat_ops_for(const qt_tokenizer *t) {
-  return t ? qc_chat_ops_for_format(qt_format(t)) : NULL;
+  if (!t)
+    return NULL;
+  if (qt_format(t) == QT_FORMAT_QWEN35 && (qt_quirks(t) & QD_TOK_QWEN3_NEXT))
+    return &qc_qwen3_chat_ops;
+  return qc_chat_ops_for_format(qt_format(t));
 }
 
 int qc_has_chat(const qt_tokenizer *t) { return chat_ops_for(t) != NULL; }

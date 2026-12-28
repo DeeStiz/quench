@@ -54,7 +54,7 @@ all: build/quench build/quench-generate build/quench-server
 DEPFLAGS = -MMD -MP -MF $@.d -MT $@
 OBJ := build/obj
 # GGUF models: the format, the families that have a table and nothing of Metal.
-GGUF_SOURCES := src/gguf.c src/ggml_unpack.c src/gguf_model.c src/gguf_muse_glimmer.c src/gguf_qwen3.c src/gguf_qwen35.c src/gguf_qwen4.c src/gguf_nemochonk.c
+GGUF_SOURCES := src/gguf.c src/ggml_unpack.c src/gguf_model.c src/gguf_muse_glimmer.c src/gguf_qwen3.c src/gguf_qwen35.c src/gguf_qwen4.c src/gguf_nemochonk.c src/gguf_nemotron_h.c
 GGUF := $(addprefix $(OBJ)/,$(addsuffix .o,$(basename $(GGUF_SOURCES))))
 TOKENIZER_SOURCES := src/model_family.c src/model_dirs.c src/tokenizer.c src/tokenizer_hf.c src/tokenizer_tekken.c $(GGUF_SOURCES)
 TOKENIZER := $(addprefix $(OBJ)/,$(addsuffix .o,$(basename $(TOKENIZER_SOURCES))))
@@ -79,7 +79,8 @@ PLAN_SOURCES := src/park_store.c src/check.c src/model_plan.c src/plan_qwen4.c s
   src/affine_format.c \
   src/muse_glimmer_config.c src/muse_glimmer_graph.c src/muse_glimmer_draft.c src/plan_muse_glimmer.c \
   src/lfm3_config.c src/lfm3_graph.c src/block_draft.c src/plan_block_draft.c src/plan_lfm3.c src/int8_prefill.c \
-  src/exl3_graph.c src/decoder_config.c src/decoder_graph.c src/latent_attention.c src/expert_layer.c src/plan_decoder.c
+  src/qwen4_exp_graph.c src/plan_qwen4_exp.c \
+  src/exl3_graph.c src/decoder_config.c src/decoder_graph.c src/latent_attention.c src/expert_layer.c src/moe_experts.c src/plan_decoder.c
 PLAN := $(addprefix $(OBJ)/,$(addsuffix .o,$(basename $(PLAN_SOURCES))))
 ifeq ($(shell uname -s),Darwin)
 PLAN += $(OBJ)/src/hardware_apple.o
@@ -115,7 +116,7 @@ build/quench: $(OBJ)/src/inspect.o $(OBJ)/src/cli.o $(CHECKPOINT) $(PLAN)
 build/tokenizer_cli: $(OBJ)/tests/tokenizer_cli.o $(TOKENIZER)
 build/chat_cli: $(OBJ)/tests/chat_cli.o $(CHAT)
 build/loop_test: $(OBJ)/tests/loop_test.o $(CHAT)
-build/nemotron_h_manifest_cli: $(OBJ)/tests/nemotron_h_manifest_cli.o $(OBJ)/src/nemotron_h_config.o $(CHECKPOINT)
+build/nemotron_h_manifest_cli: $(OBJ)/tests/nemotron_h_manifest_cli.o $(OBJ)/src/nemotron_h_config.o $(OBJ)/src/affine_format.o $(OBJ)/src/decode_graph.o $(CHECKPOINT)
 build/quench build/tokenizer_cli build/chat_cli build/loop_test build/nemotron_h_manifest_cli:
 	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -lm -o $@
 
@@ -211,10 +212,10 @@ scratch-pool-test: build/scratch_pool_test
 # The adapters' graph builders, which quench check runs for scratch, against
 # the bytes their engines reported.
 GRAPH_SCRATCH := $(addprefix $(OBJ)/src/,scratch_pool.o decode_graph.o \
-  nemotron_h_graph.o nemotron_h_config.o qwen35_forward.o expert_layer.o exl3_graph.o layer_ops.o step_ops.o qwen35_config.o \
+  nemotron_h_graph.o nemotron_h_config.o qwen35_forward.o expert_layer.o moe_experts.o expert_store.o exl3_graph.o layer_ops.o step_ops.o qwen35_config.o \
   block_draft.o muse_glimmer_graph.o int8_prefill.o hardware_common.o affine_format.o inkling2_graph.o inkling2_config.o) $(CHECKPOINT)
 build/graph_scratch_test: $(OBJ)/tests/graph_scratch_test.o $(GRAPH_SCRATCH)
-	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -lm -o $@
+	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -lm -lpthread -o $@
 
 .PHONY: graph-scratch-test
 graph-scratch-test: build/graph_scratch_test

@@ -40,6 +40,7 @@ typedef enum {
   QG_TYPE_TQ1_0 = 34,
   QG_TYPE_TQ2_0 = 35,
   QG_TYPE_MXFP4 = 39,
+  QG_TYPE_NVFP4 = 40,
   QG_TYPE_Q2_0 = 42
 } qg_type;
 

@@ -14,10 +14,12 @@
 #include "nemotron_h_park.h"
 
 #include "adapter.h"
+#include "affine_format.h"
 #include "checkpoint.h"
 #include "copy_draft.h"
 #include "graph_cache.h"
 #include "logit_sampler.h"
+#include "model_plan.h"
 #include "stage_device.h"
 #include "turn_state.h"
 #include "weights_bind.h"
@@ -29,7 +31,7 @@
 #include <string.h>
 #include <time.h>
 
-enum { NH_VARIANTS = 64 };
+enum { NH_VARIANTS = 192 };
 
 typedef struct {
   qd_engine_options options;
@@ -37,6 +39,8 @@ typedef struct {
   qs_sampler *sampler;
   nh_graph g; // config, bound handles, scratch pool and error
   qd_weights *weights;
+  qd_moe_map experts;
+  qd_expert_store *store;
   int opened, failed;
   double bind_s, prewarm_s;
 
@@ -77,10 +81,17 @@ static int fail(char *error, size_t size, const char *format, ...) {
 typedef struct {
   const char *name;
   uint32_t handle;
+  uint8_t dtype;
+  uint64_t bytes;
 } w_entry;
 
 static int cmp_w(const void *a, const void *b) {
   return strcmp(((const w_entry *)a)->name, ((const w_entry *)b)->name);
+}
+
+static const w_entry *find_w(const w_entry *t, uint32_t n, const char *name) {
+  w_entry key = {.name = name};
+  return bsearch(&key, t, n, sizeof *t, cmp_w);
 }
 
 static int need_w(nh_engine *e, const w_entry *t, uint32_t n, uint32_t *out,
@@ -90,71 +101,193 @@ static int need_w(nh_engine *e, const w_entry *t, uint32_t n, uint32_t *out,
   va_start(ap, fmt);
   vsnprintf(name, sizeof name, fmt, ap);
   va_end(ap);
-  w_entry key = {.name = name};
-  const w_entry *f = bsearch(&key, t, n, sizeof *t, cmp_w);
+  const w_entry *f = find_w(t, n, name);
   if (!f)
     return fail(e->g.error, sizeof e->g.error, "missing Nemotron-H tensor %s", name);
   *out = f->handle;
   return 0;
 }
 
-// The projection's shape comes from nh_graph_shape.
-static int need_q4(nh_engine *e, const w_entry *t, uint32_t n, nh_q4 *p,
-                   const char *stem) {
-  return need_w(e, t, n, &p->w, "%s.weight", stem) ||
-         need_w(e, t, n, &p->s, "%s.scales", stem) ||
+static const qd_tensor *find_ck(const qd_checkpoint *ck, const char *name) {
+  for (uint32_t i = 0; i < qd_checkpoint_count(ck); ++i) {
+    const qd_tensor *t = qd_checkpoint_tensor(ck, i);
+    if (!strcmp(t->name, name))
+      return t;
+  }
+  return NULL;
+}
+
+static int infer_format(nh_engine *e, const qd_tensor *w, uint32_t experts,
+                        uint64_t n, uint64_t k, uint32_t *bits, uint32_t *group) {
+  if (w->dtype >= QD_TYPE_GGML) {
+    *bits = w->dtype;
+    *group = 0;
+    return 0;
+  }
+  if (w->dtype == QD_TYPE_BF16) {
+    *bits = 0;
+    *group = 0;
+    return 0;
+  }
+  uint64_t elems = (experts ? (uint64_t)experts : 1ull) * n * k;
+  if (w->dtype == QD_TYPE_U32 && elems && (w->bytes * 8ull) % elems == 0) {
+    uint64_t b = (w->bytes * 8ull) / elems;
+    if (b == 4 || b == 5 || b == 6 || b == 8) {
+      *bits = (uint32_t)b;
+      *group = 64u;
+      return 0;
+    }
+  }
+  return fail(e->g.error, sizeof e->g.error, "%s: unsupported matrix format", w->name);
+}
+
+// Bind a resident linear (MLX affine 4/5/6/8-bit, BF16, or packed GGML).
+static int need_q4(nh_engine *e, const w_entry *t, uint32_t n, const qd_checkpoint *ck,
+                   nh_q4 *p, uint32_t experts, const char *stem) {
+  char name[256];
+  snprintf(name, sizeof name, "%s.weight", stem);
+  const qd_tensor *wt = find_ck(ck, name);
+  if (!wt)
+    return fail(e->g.error, sizeof e->g.error, "missing Nemotron-H tensor %s", name);
+  if (infer_format(e, wt, experts, p->n, p->k, &p->bits, &p->group))
+    return -1;
+  if (need_w(e, t, n, &p->w, "%s.weight", stem))
+    return -1;
+  if (p->bits == 0 || p->bits >= QD_TYPE_GGML) {
+    p->s = p->b = p->w;
+    return 0;
+  }
+  return need_w(e, t, n, &p->s, "%s.scales", stem) ||
          need_w(e, t, n, &p->b, "%s.biases", stem);
 }
 
-static int bind_roles(nh_engine *e) {
+// Convert F32 A_log to BF16 once at open time if a checkpoint stores it as F32.
+static int bind_a_log(nh_engine *e, const w_entry *t, uint32_t n, uint32_t *out,
+                      const char *name) {
+  const w_entry *f = find_w(t, n, name);
+  if (!f)
+    return fail(e->g.error, sizeof e->g.error, "missing Nemotron-H tensor %s", name);
+  if (f->dtype == QD_TYPE_BF16) {
+    *out = f->handle;
+    return 0;
+  }
+  if (f->dtype != QD_TYPE_F32 || f->bytes != (uint64_t)e->g.c.m_heads * 4ull)
+    return fail(e->g.error, sizeof e->g.error, "%s: expected BF16 or F32 A_log", name);
+  const float *src = stage_data(f->handle);
+  int h = stage_buffer((size_t)e->g.c.m_heads * 2u);
+  if (!src || h <= 0)
+    return fail(e->g.error, sizeof e->g.error, "cannot convert %s to BF16", name);
+  uint16_t *dst = stage_data((uint32_t)h);
+  for (uint32_t i = 0; i < e->g.c.m_heads; ++i)
+    dst[i] = qd_bf16_nearest(src[i]);
+  *out = (uint32_t)h;
+  return 0;
+}
+
+static int bind_roles(nh_engine *e, const qd_checkpoint *ck) {
   uint32_t n = qd_weights_count(e->weights);
   w_entry *t = malloc((size_t)(n ? n : 1) * sizeof *t);
   if (!t)
     return fail(e->g.error, sizeof e->g.error, "out of memory");
   for (uint32_t i = 0; i < n; ++i) {
     const qd_bound_tensor *b = qd_weights_tensor(e->weights, i);
-    t[i] = (w_entry){b->name, b->handle};
+    t[i] = (w_entry){b->name, b->handle, b->dtype, b->bytes};
   }
   qsort(t, n, sizeof *t, cmp_w);
   const nh_config *c = &e->g.c;
+  const char *P = find_w(t, n, "language_model.backbone.norm_f.weight") ? "language_model." : "";
   nh_graph_shape(&e->g);
-  int err = need_q4(e, t, n, &e->g.embed, "backbone.embeddings") ||
-            need_q4(e, t, n, &e->g.head, "lm_head") ||
-            need_w(e, t, n, &e->g.norm_f, "backbone.norm_f.weight");
-  char stem[160];
+  char stem[192];
+  int err = need_q4(e, t, n, ck, &e->g.embed, 0,
+                    (snprintf(stem, sizeof stem, "%sbackbone.embeddings", P), stem)) ||
+            need_q4(e, t, n, ck, &e->g.head, 0,
+                    (snprintf(stem, sizeof stem, "%slm_head", P), stem)) ||
+            need_w(e, t, n, &e->g.norm_f, "%sbackbone.norm_f.weight", P);
+  uint32_t moe_idx = 0;
   for (uint32_t l = 0; l < c->layers && !err; ++l) {
     nh_layer *L = &e->g.layer[l];
-#define STEM(s) (snprintf(stem, sizeof stem, "backbone.layers.%u.mixer." s, l), stem)
-    err = need_w(e, t, n, &L->norm, "backbone.layers.%u.norm.weight", l);
+#define STEM(s) (snprintf(stem, sizeof stem, "%sbackbone.layers.%u.mixer." s, P, l), stem)
+    err = need_w(e, t, n, &L->norm, "%sbackbone.layers.%u.norm.weight", P, l);
     if (err)
       break;
     if (c->kind[l] == 'M') {
-      err = need_q4(e, t, n, &L->in_proj, STEM("in_proj")) ||
-            need_q4(e, t, n, &L->out_proj, STEM("out_proj")) ||
+      err = need_q4(e, t, n, ck, &L->in_proj, 0, STEM("in_proj")) ||
+            need_q4(e, t, n, ck, &L->out_proj, 0, STEM("out_proj")) ||
             need_w(e, t, n, &L->conv_w, "%s", STEM("conv1d.weight")) ||
             need_w(e, t, n, &L->conv_b, "%s", STEM("conv1d.bias")) ||
-            need_w(e, t, n, &L->a_log, "%s", STEM("A_log")) ||
+            bind_a_log(e, t, n, &L->a_log, STEM("A_log")) ||
             need_w(e, t, n, &L->d, "%s", STEM("D")) ||
             need_w(e, t, n, &L->dt_bias, "%s", STEM("dt_bias")) ||
             need_w(e, t, n, &L->gnorm, "%s", STEM("norm.weight"));
     } else if (c->kind[l] == '*') {
-      err = need_q4(e, t, n, &L->q, STEM("q_proj")) ||
-            need_q4(e, t, n, &L->k, STEM("k_proj")) ||
-            need_q4(e, t, n, &L->v, STEM("v_proj")) ||
-            need_q4(e, t, n, &L->o, STEM("o_proj"));
+      err = need_q4(e, t, n, ck, &L->q, 0, STEM("q_proj")) ||
+            need_q4(e, t, n, ck, &L->k, 0, STEM("k_proj")) ||
+            need_q4(e, t, n, ck, &L->v, 0, STEM("v_proj")) ||
+            need_q4(e, t, n, ck, &L->o, 0, STEM("o_proj"));
     } else {
+      uint32_t el = nh_layer_experts(c, l);
       err = need_w(e, t, n, &L->gate_w, "%s", STEM("gate.weight")) ||
             need_w(e, t, n, &L->gate_bias, "%s",
                    STEM("gate.e_score_correction_bias")) ||
-            need_q4(e, t, n, &L->fc1, STEM("switch_mlp.fc1")) ||
-            need_q4(e, t, n, &L->fc2, STEM("switch_mlp.fc2")) ||
-            need_q4(e, t, n, &L->sh_up, STEM("shared_experts.up_proj")) ||
-            need_q4(e, t, n, &L->sh_down, STEM("shared_experts.down_proj"));
+            (c->moe_latent && (need_q4(e, t, n, ck, &L->latent_down, 0, STEM("fc1_latent_proj")) ||
+                               need_q4(e, t, n, ck, &L->latent_up, 0, STEM("fc2_latent_proj")))) ||
+            need_q4(e, t, n, ck, &L->sh_up, 0, STEM("shared_experts.up_proj")) ||
+            need_q4(e, t, n, ck, &L->sh_down, 0, STEM("shared_experts.down_proj"));
+      if (!err && e->store) {
+        const qd_tensor *w1 = find_ck(ck, STEM("switch_mlp.fc1.weight"));
+        const qd_tensor *w2 = find_ck(ck, STEM("switch_mlp.fc2.weight"));
+        if (!w1 || !w2) {
+          err = fail(e->g.error, sizeof e->g.error, "missing Nemotron-H expert bank at layer %u", l);
+        } else {
+          err = infer_format(e, w1, el, L->fc1.n, L->fc1.k, &L->fc1.bits, &L->fc1.group) ||
+                infer_format(e, w2, el, L->fc2.n, L->fc2.k, &L->fc2.bits, &L->fc2.group);
+          if (!err) {
+            qd_matrix m1 = {0}, m2 = {0};
+            qd_moe_bind_2(e->store, &e->experts, moe_idx, &m1, &m2);
+            L->fc1.w = m1.weight;
+            L->fc1.s = m1.scales;
+            L->fc1.b = m1.biases;
+            L->fc2.w = m2.weight;
+            L->fc2.s = m2.scales;
+            L->fc2.b = m2.biases;
+          }
+        }
+      } else if (!err) {
+        err = need_q4(e, t, n, ck, &L->fc1, el, STEM("switch_mlp.fc1")) ||
+              need_q4(e, t, n, ck, &L->fc2, el, STEM("switch_mlp.fc2"));
+      }
+      ++moe_idx;
     }
 #undef STEM
   }
   free(t);
   return err ? -1 : 0;
+}
+
+static int keep_non_expert(const char *name) { return !qd_moe_is_expert_tensor(name); }
+
+static int expert_buffer(void *context, uint64_t bytes, uint32_t *handle, void **data) {
+  (void)context;
+  int h = stage_buffer(bytes);
+  if (h < 0)
+    return -1;
+  void *p = stage_data((uint32_t)h);
+  if (!p)
+    return -1;
+  *handle = (uint32_t)h;
+  *data = p;
+  return 0;
+}
+
+static int open_experts(nh_engine *e, const qd_checkpoint *ck) {
+  if (nh_moe_map(&e->g.c, ck, NULL, &e->experts, e->g.error, sizeof e->g.error))
+    return -1;
+  if (!e->experts.files.layers)
+    return fail(e->g.error, sizeof e->g.error, "Nemotron-H checkpoint has no paged experts");
+  qd_expert_host host = {.context = e, .buffer = expert_buffer};
+  e->store = qd_expert_store_open(&e->experts.files, e->options.expert_bytes, &host,
+                                  e->g.error, sizeof e->g.error);
+  return e->store ? 0 : -1;
 }
 
 // ---- Buffers ---------------------------------------------------------------
@@ -254,7 +387,37 @@ static int scratch_buffer(void *context, uint64_t bytes) {
 
 // ---- Saved graph variants (src/graph_cache.c) -------------------------------
 
+static int run_split_ops(nh_engine *e, const qd_op *ops, uint32_t count) {
+  const nh_graph *g = &e->g;
+  uint32_t at = 0;
+  for (uint32_t c = 0; c < g->cut_count; ++c) {
+    uint32_t end = g->cuts[c];
+    if (qd_graph_cache_run(&e->cache, ops + at, end - at, &e->gpu_seconds,
+                           e->g.error, sizeof e->g.error))
+      return -1;
+    uint32_t ml = g->cut_layer[c];
+    if (g->cut_is_step[c]) {
+      uint32_t *ids = stage_data(g->expert_ids);
+      if (!ids || qd_moe_load_step(e->store, &e->experts, ml, ids, g->cut_slots[c],
+                                   e->g.error, sizeof e->g.error))
+        return -1;
+    } else {
+      uint32_t *owner = stage_data(g->expert_owner);
+      const uint32_t *runs = stage_data(g->expert_runs);
+      if (!owner || !runs ||
+          qd_moe_load_chunk(e->store, &e->experts, ml, owner, runs, g->cut_slots[c],
+                            e->g.error, sizeof e->g.error))
+        return -1;
+    }
+    at = end;
+  }
+  return qd_graph_cache_run(&e->cache, ops + at, count - at, &e->gpu_seconds,
+                            e->g.error, sizeof e->g.error);
+}
+
 static int submit_ops(nh_engine *e, const qd_op *ops, uint32_t count) {
+  if (e->store && e->g.cut_count)
+    return run_split_ops(e, ops, count);
   return qd_graph_cache_run(&e->cache, ops, count, &e->gpu_seconds, e->g.error,
                             sizeof e->g.error);
 }
@@ -289,7 +452,7 @@ static int build_step(void *engine, uint32_t pos, qd_op *ops, uint32_t *count) {
 
 static int run_row_pipelined(nh_engine *e, uint32_t id, int has_next,
                              qd_step_pipeline *p, uint32_t *next) {
-  if (stage_profiling()) {
+  if (stage_profiling() || e->store) {
     qd_step_discard(p);
     return run_rows(e, &id, 1, 1, next);
   }
@@ -927,6 +1090,8 @@ static void nh_close(qd_adapter *a) {
   qd_copy_free(&e->copier);
   free(e->history);
   nh_park_free(&e->park);
+  qd_expert_store_close(e->store);
+  qd_moe_map_free(&e->experts);
   qd_weights_free(e->weights);
   if (e->opened)
     stage_close();
@@ -989,7 +1154,8 @@ static qd_adapter *nh_open(const char *directory, const char *metallib,
   e->g.scratch.lowest_handle = 1;
   e->g.scratch.limit = e->options.scratch_limit ? e->options.scratch_limit
                                               : QD_ENGINE_SCRATCH_LIMIT;
-  if (qd_graph_cache_init(&e->cache, options->variant_limit ? options->variant_limit : NH_VARIANTS)) {
+  if (qd_ops_register() || qd_affine_register() ||
+      qd_graph_cache_init(&e->cache, options->variant_limit ? options->variant_limit : NH_VARIANTS)) {
     fail(error, error_size, "out of memory");
     nh_close((qd_adapter *)e);
     return NULL;
@@ -1007,9 +1173,24 @@ static qd_adapter *nh_open(const char *directory, const char *metallib,
     return NULL;
   }
   double t0 = now();
-  if (!(e->weights = qd_weights_bind(directory, QD_BACKBONE, e->g.error,
-                                     sizeof e->g.error)) ||
-      bind_roles(e) || alloc_state(e)) {
+  qd_checkpoint *ck = qd_checkpoint_open(directory, e->g.error, sizeof e->g.error);
+  int split = e->options.expert_bytes && e->options.expert_bytes != QD_EXPERTS_ALL &&
+              e->g.c.n_moe != 0;
+  e->g.split = split;
+  int bind_err = !ck || (split && open_experts(e, ck));
+  if (!bind_err) {
+    e->weights = e->store
+                     ? qd_weights_bind_selected(ck, QD_BACKBONE, keep_non_expert,
+                                                e->g.error, sizeof e->g.error)
+                     : e->g.c.gguf
+                           ? qd_weights_bind_packed(ck, QD_BACKBONE, e->g.error,
+                                                    sizeof e->g.error)
+                           : qd_weights_bind(directory, QD_BACKBONE, e->g.error,
+                                             sizeof e->g.error);
+    bind_err = !e->weights || bind_roles(e, ck) || alloc_state(e);
+  }
+  qd_checkpoint_close(ck);
+  if (bind_err) {
     fail(error, error_size, "%s", e->g.error);
     nh_close((qd_adapter *)e);
     return NULL;
@@ -1039,7 +1220,29 @@ static qd_adapter *nh_open(const char *directory, const char *metallib,
   }
   if (e->options.prewarm) {
     double tp = now();
-    if (stage_compile_pipelines(nh_kernels, sizeof nh_kernels / sizeof *nh_kernels) ||
+    const char *names[128];
+    size_t n = 0;
+    for (size_t i = 0; i < sizeof nh_kernels / sizeof *nh_kernels && n < 128; ++i)
+      names[n++] = nh_kernels[i];
+    uint32_t sc = 0;
+    if (!nh_graph_forward(&e->g, 0, 1, 1, e->ops, NH_MAX_OPS, &sc))
+      for (uint32_t i = 0; i < sc && n < 128; ++i) {
+        int dup = 0;
+        for (size_t j = 0; j < n && !dup; ++j)
+          dup = !strcmp(names[j], e->ops[i].kernel);
+        if (!dup)
+          names[n++] = e->ops[i].kernel;
+      }
+    if (!nh_graph_forward(&e->g, 0, e->options.chunk < e->g.capacity ? e->options.chunk : e->g.capacity,
+                          1, e->ops, NH_MAX_OPS, &sc))
+      for (uint32_t i = 0; i < sc && n < 128; ++i) {
+        int dup = 0;
+        for (size_t j = 0; j < n && !dup; ++j)
+          dup = !strcmp(names[j], e->ops[i].kernel);
+        if (!dup)
+          names[n++] = e->ops[i].kernel;
+      }
+    if (stage_compile_pipelines(names, n) ||
         stage_warm_residency() < 0) {
       fail(error, error_size, "cannot compile Nemotron-H pipelines");
       nh_close((qd_adapter *)e);

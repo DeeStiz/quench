@@ -227,6 +227,12 @@ void qd_op_argmax(qd_graph *g, uint32_t logits, uint32_t allow,
                   int block, uint32_t lo, uint32_t hi);
 void qd_op_copy(qd_graph *g, uint32_t src, uint32_t dst, uint32_t count,
                 uint32_t src_off, uint32_t dst_off);
+// Unpack Qwen3-Next's per-key-head interleaved in_proj_qkvz and in_proj_ba.
+void qd_op_split_qkvz(qd_graph *g, uint32_t in, uint32_t qkv, uint32_t z,
+                      uint32_t Hk, uint32_t Hv, uint32_t Dk, uint32_t Dv,
+                      uint32_t rows);
+void qd_op_split_ba(qd_graph *g, uint32_t in, uint32_t b, uint32_t a,
+                    uint32_t Hk, uint32_t Hv, uint32_t rows);
 
 // ---- Bidirectional (diffusion) tower entries --------------------------------
 // y[r * y_row + y_off + c] = bf16(y + bias[c]) (bias nonzero), then

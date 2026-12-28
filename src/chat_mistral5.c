@@ -23,8 +23,9 @@ enum { M5_SYSTEM, M5_USER, M5_ASSISTANT, M5_TOOL };
 static const char *const k_role[] = {"system", "user", "assistant", "tool"};
 
 static const char *effort_value(int effort) {
-  return effort == QC_EFFORT_LOW    ? "low"
-         : effort == QC_EFFORT_HIGH ? "high"
+  return effort == QC_EFFORT_OFF     ? "none"
+         : effort == QC_EFFORT_LOW   ? "low"
+         : effort == QC_EFFORT_HIGH  ? "high"
          : effort == QC_EFFORT_XHIGH ? "max"
                                      : NULL;
 }
@@ -714,6 +715,16 @@ static int m5_parser_push(qc_parser *p, uint32_t id) {
 
 const qc_chat_ops qc_mistral5_chat_ops = {
     .format = QT_FORMAT_MISTRAL5,
+    .stop_ids = m5_stop_ids,
+    .reasoning_close_id = m5_reasoning_close_id,
+    .render = m5_render,
+    .parser_init = m5_parser_init,
+    .parser_push = m5_parser_push,
+    .read_call = m5_read_call,
+};
+
+const qc_chat_ops qc_mistral4_chat_ops = {
+    .format = QD_ARCH_MISTRAL4,
     .stop_ids = m5_stop_ids,
     .reasoning_close_id = m5_reasoning_close_id,
     .render = m5_render,

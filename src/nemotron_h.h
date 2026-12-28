@@ -12,8 +12,8 @@
 enum {
   NH_MAX_LAYERS = 128,
   NH_MAX_EOS = 8,
-  NH_MAX_TOPK = 8,
-  NH_MAX_EXPERTS = 256,
+  NH_MAX_TOPK = 32,
+  NH_MAX_EXPERTS = 512,
 };
 
 typedef struct {
@@ -24,18 +24,37 @@ typedef struct {
   uint32_t m_heads, m_head_dim, m_groups, m_state, conv_kernel;
   float dt_lo, dt_hi; // time_step_limit, (0, inf) when absent
   // MoE ('E' layers): sigmoid router with selection-only correction bias,
-  // ReLU^2 routed experts plus one shared ReLU^2 expert.
-  uint32_t n_experts, top_k, moe_inter, shared_inter;
+  // ReLU^2 routed experts (optionally through moe_latent) plus one shared
+  // ReLU^2 expert. Per-layer arrays support heterogeneous Puzzle models (Bolt).
+  uint32_t n_experts, top_k, moe_inter, shared_inter, moe_latent;
+  uint32_t layer_experts[NH_MAX_LAYERS];
+  uint32_t layer_top_k[NH_MAX_LAYERS];
+  uint32_t layer_moe_inter[NH_MAX_LAYERS];
   int norm_topk;
   float route_scale;
   float eps;
-  uint32_t group_size, bits; // MLX affine quantization
+  uint32_t group_size, bits; // MLX affine quantization (0 on GGUF)
+  int gguf;                  // packed GGML checkpoint (nemotron_h_moe)
+  int prefixed;              // language_model. wrapper (nemotron_h_omni)
   uint32_t eos[NH_MAX_EOS], eos_count;
   uint32_t mtp_layers; // num_nextn_predict_layers as declared (may be absent
                        // from the tensors)
   char kind[NH_MAX_LAYERS]; // 'M', '*' or 'E' per layer
   uint32_t n_mamba, n_attn, n_moe;
 } nh_config;
+
+static inline uint32_t nh_moe_in(const nh_config *c) {
+  return c->moe_latent ? c->moe_latent : c->hidden;
+}
+static inline uint32_t nh_layer_experts(const nh_config *c, uint32_t l) {
+  return c->layer_experts[l] ? c->layer_experts[l] : c->n_experts;
+}
+static inline uint32_t nh_layer_top_k(const nh_config *c, uint32_t l) {
+  return c->layer_top_k[l] ? c->layer_top_k[l] : c->top_k;
+}
+static inline uint32_t nh_layer_moe_inter(const nh_config *c, uint32_t l) {
+  return c->layer_moe_inter[l] ? c->layer_moe_inter[l] : c->moe_inter;
+}
 
 static inline uint32_t nh_d_inner(const nh_config *c) {
   return c->m_heads * c->m_head_dim;

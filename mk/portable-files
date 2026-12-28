@@ -416,9 +416,16 @@ src/gguf_qwen35.c
 src/gguf_muse_glimmer.c
 src/gguf_qwen4.c
 src/gguf_nemochonk.c
+src/gguf_nemotron_h.c
 src/gguf_read.c
 src/gguf_read.h
 src/qwen4_ple.c
+mk/qwen4_exp.mk
+src/qwen4_exp_graph.h
+src/qwen4_exp_graph.c
+src/plan_qwen4_exp.c
+src/q4x_ops.metal
+tests/qwen4_exp_test.c
 tests/gguf_test.c
 tests/gguf_model_test.c
 mk/gguf.mk
@@ -434,6 +441,9 @@ src/latent_attention.metal
 src/expert_layer.h
 src/expert_layer.c
 src/expert_layer.metal
+src/moe_experts.c
+src/moe_experts.h
+tests/moe_experts_test.c
 src/expert_store.c
 src/expert_store.h
 tests/expert_store_test.c

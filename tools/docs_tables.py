@@ -79,12 +79,13 @@ def read_families():
         shared = "QD_ENGINE_DECODER" in row
         if name not in notes:
             raise SystemExit(f"docs/data/families.toml has no [{name}]")
+        note = notes.pop(name)
         families.append({
-            **notes.pop(name),
+            **note,
             "arch": arch,
             "title": re.search(r'\.display_name = "(.+?)"', row)[1],
             "types": list(dict.fromkeys(types)),
-            "chat": f"src/chat_{'decoder' if shared else chat[arch]}.c",
+            "chat": note.get("chat", f"src/chat_{'decoder' if shared else chat[arch]}.c"),
             "plan": f"src/plan_{'decoder' if shared else plan[arch]}.c",
             "inputs": ["text"] + [word for bit, word in INPUTS.items() if bit in caps],
             "drafts": [word for bit, word in DRAFTS.items() if bit in caps],

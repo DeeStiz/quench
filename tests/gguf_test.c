@@ -89,6 +89,10 @@ int main(void) {
          elems == 96 && bytes == 51);
   assert(!qg_tensor_bytes(QG_TYPE_Q8_0, 2, s2, &elems, &bytes) &&
          elems == 96 && bytes == 102);
+  uint64_t s3[] = {64, 5};
+  assert(!qg_tensor_bytes(QG_TYPE_NVFP4, 2, s3, &elems, &bytes) &&
+         elems == 320 && bytes == 180);
+  assert(!strcmp(qg_type_name(QG_TYPE_NVFP4), "NVFP4"));
   uint64_t bad_shape[] = {17, 2};
   assert(qg_tensor_bytes(QG_TYPE_Q4_K, 2, bad_shape, &elems, &bytes) == -1);
   uint64_t ovf_shape[] = {256, UINT64_MAX};

@@ -150,8 +150,8 @@ static int check_moe(const q35_config *c, json_t *tc, const json_t *quant,
       return fail(error, size, "Qwen3.5 MoE requires a unit-scale softmax router and one shared expert");
     return 0;
   }
-  if (!quant || c->quant_group != 64 || is_mixed(quant) ||
-      json_integer_value(json_object_get(quant, "bits")) != 4)
+  if (!quant || c->quant_group != 64 ||
+      (!c->qwen3_next && json_integer_value(json_object_get(quant, "bits")) != 4))
     return fail(error, size, "Qwen3.5 MoE requires 4-bit MLX affine weights in groups of 64");
   return 0;
 }
@@ -173,8 +173,11 @@ int q35_config_load(const char *directory, q35_config *c, char *error,
   int st = 0;
   const char *mt = json_string_value(json_object_get(root, "model_type"));
   const char *tmt = json_string_value(json_object_get(tc, "model_type"));
-  int moe = mt && (!strcmp(mt, "qwen3_5_moe") || !strcmp(mt, "qwen3_5_moe_text"));
-  if (moe || (tmt && !strcmp(tmt, "qwen3_5_moe_text"))) {
+  int qnext = mt && !strcmp(mt, "qwen3_next");
+  int moe = qnext || (mt && (!strcmp(mt, "qwen3_5_moe") || !strcmp(mt, "qwen3_5_moe_text")));
+  if (qnext) {
+    c->qwen3_next = 1;
+  } else if (moe || (tmt && !strcmp(tmt, "qwen3_5_moe_text"))) {
     if (!moe || !tmt || strcmp(tmt, "qwen3_5_moe_text"))
       st = fail(error, error_size, "%s: inconsistent Qwen3.5 MoE model_type", path);
   } else if (!((mt && (!strcmp(mt, "qwen3_5") || !strcmp(mt, "qwen3_5_text"))) ||
@@ -247,6 +250,13 @@ int q35_config_load(const char *directory, q35_config *c, char *error,
     if (json_is_number(v))
       theta = json_number_value(v);
     v = json_object_get(rp, "partial_rotary_factor");
+    if (json_is_number(v))
+      factor = json_number_value(v);
+  } else if (!st && c->qwen3_next) {
+    json_t *v = json_object_get(tc, "rope_theta");
+    if (json_is_number(v))
+      theta = json_number_value(v);
+    v = json_object_get(tc, "partial_rotary_factor");
     if (json_is_number(v))
       factor = json_number_value(v);
   } else if (!st) {
@@ -701,9 +711,9 @@ typedef struct {
   const json_t *quantization; // NULL in an unquantized file
   char *error;
   size_t size;
-  int moe;
+  int moe, qwen3_next;
   int exl3, trellis;
-  uint32_t gate_type;
+  uint32_t gate_type, gate_group;
 } checker;
 
 // EXL3 replaces a logical .weight with several tensors. Claim exactly
@@ -762,7 +772,7 @@ static int expect(checker *k, uint32_t dims, uint32_t d0, uint32_t d1,
   int weight = len > 7 && !strcmp(name + len - 7, ".weight");
   int expert = k->moe && weight && strstr(name, ".mlp.");
   int bank = expert && dims == 3;
-  if (expert && !k->m->checkpoint && strcmp(t->dtype, "U32"))
+  if ((bank || (expert && !k->qwen3_next)) && !k->m->checkpoint && strcmp(t->dtype, "U32"))
     return fail(k->error, k->size, "%s: expected packed U32 expert weights", name);
   if (bank && k->m->checkpoint && t->bits < QD_TYPE_GGML)
     return fail(k->error, k->size, "%s: expected packed GGUF expert weights", name);
@@ -800,6 +810,14 @@ static int expect(checker *k, uint32_t dims, uint32_t d0, uint32_t d1,
         t->scale_index = index;
     }
     t->bits = f.bits;
+    t->group = f.group;
+    if (bank && strstr(name, ".gate_proj.")) {
+      k->gate_type = t->bits;
+      k->gate_group = t->group;
+    }
+    if (bank && strstr(name, ".up_proj.") &&
+        (t->bits != k->gate_type || t->group != k->gate_group))
+      return fail(k->error, k->size, "%s: expert gate and up formats must match", name);
     want[dims - 1] = t->shape[dims - 1];
     ok = 1;
   }
@@ -917,7 +935,8 @@ int q35_manifest_check(const char *directory, const q35_config *c,
   snprintf(path, sizeof path, "%s/config.json", directory);
   json_t *root = qd_load_model_json(path, 0, NULL);
   checker k = {.m = m, .quantization = quantization_of(root), .error = error,
-               .size = error_size, .moe = c->experts != 0, .exl3 = c->exl3};
+               .size = error_size, .moe = c->experts != 0, .qwen3_next = c->qwen3_next,
+               .exl3 = c->exl3};
   uint32_t H = c->hidden, V = c->vocab, I = c->inter, cd = q35_conv_dim(c);
   uint32_t vd = q35_value_dim(c), q = c->n_heads * c->head_dim;
   uint32_t kv = c->n_kv * c->head_dim;
@@ -939,6 +958,16 @@ int q35_manifest_check(const char *directory, const q35_config *c,
       snprintf(m->head, sizeof m->head, "%s", head);
   }
   int offset = -1;
+  for (uint32_t i = 0; c->qwen3_next && i < c->layers; ++i) {
+    if (c->kind[i] != 'L')
+      continue;
+    char probe[256];
+    snprintf(probe, sizeof probe, "%slayers.%u.linear_attn.in_proj_qkvz.weight", P, i);
+    m->fused_qkvz = find(m, probe) != NULL;
+    snprintf(probe, sizeof probe, "%slayers.%u.linear_attn.in_proj_ba.weight", P, i);
+    m->fused_ba = find(m, probe) != NULL;
+    break;
+  }
   for (uint32_t i = 0; !st && i < c->layers; ++i) {
     const char *shared = c->experts ? "shared_expert." : "";
     st = expect(&k, 1, H, 0, 0, "%slayers.%u.input_layernorm.weight", P, i) ||
@@ -965,14 +994,17 @@ int q35_manifest_check(const char *directory, const q35_config *c,
       int hf = t && t->dims == 3 && t->shape[2] != 1;
       if (offset < 0 || hf)
         offset = hf; // mlx_lm: any unsanitized conv1d means HF norms
-      st = expect(&k, 2, cd, H, 0, "%slayers.%u.linear_attn.in_proj_qkv.weight",
-                  P, i) ||
-           expect(&k, 2, vd, H, 0, "%slayers.%u.linear_attn.in_proj_z.weight", P,
-                  i) ||
-           expect(&k, 2, c->v_heads, H, 0,
-                  "%slayers.%u.linear_attn.in_proj_a.weight", P, i) ||
-           expect(&k, 2, c->v_heads, H, 0,
-                  "%slayers.%u.linear_attn.in_proj_b.weight", P, i) ||
+      st = (m->fused_qkvz
+                ? expect(&k, 2, cd + vd, H, 0, "%slayers.%u.linear_attn.in_proj_qkvz.weight", P, i)
+                : (expect(&k, 2, cd, H, 0, "%slayers.%u.linear_attn.in_proj_qkv.weight", P, i) ||
+                   expect(&k, 2, vd, H, 0, "%slayers.%u.linear_attn.in_proj_z.weight", P, i))) ||
+           (m->fused_ba
+                ? expect(&k, 2, 2u * c->v_heads, H, 0, "%slayers.%u.linear_attn.in_proj_ba.weight",
+                         P, i)
+                : (expect(&k, 2, c->v_heads, H, 0, "%slayers.%u.linear_attn.in_proj_a.weight", P,
+                          i) ||
+                   expect(&k, 2, c->v_heads, H, 0, "%slayers.%u.linear_attn.in_proj_b.weight", P,
+                          i))) ||
            expect(&k, 1, c->v_heads, 0, 0, "%slayers.%u.linear_attn.A_log", P,
                   i) ||
            expect(&k, 1, c->v_heads, 0, 0, "%slayers.%u.linear_attn.dt_bias", P,

@@ -185,8 +185,8 @@ def run(base):
                   for m in server.get("/v1/models")[1]["data"]}
         assert listed["stub"] - listed["special"] == {"tools"}, listed  # Dust takes none
         assert listed["special"] == {"chat", "sampling", "repetition_penalty", "prefix_reuse",
-                                     "parking", "nvfp4", "copies", "dflash2",
-                                     "structured_outputs"}, listed
+                                     "parking", "nvfp4", "kv_q8", "copies", "dflash2",
+                                     "ssd_experts", "structured_outputs"}, listed
         assert ids(server, gateway) == {"stub"}
     with Server(mp.RUNNER, primary, "--api-key", "test-only") as server:
         assert server.get("/v1/opencode/models")[0] == 401

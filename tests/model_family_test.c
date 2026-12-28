@@ -94,6 +94,10 @@ int main(void) {
                 "\"architectures\":[\"Qwen3_5MoeForConditionalGeneration\"]}") == QD_ARCH_QWEN35);
   assert(detect("{\"model_type\":\"qwen3_5_moe_text\",\"architectures\":[\"Qwen3_5MoeForCausalLM\"]}") ==
          QD_ARCH_QWEN35);
+  assert(detect("{\"model_type\":\"qwen3_next\",\"architectures\":[\"Qwen3NextForCausalLM\"]}") ==
+         QD_ARCH_QWEN35);
+  assert(detect("{\"model_type\":\"qwen3_next\",\"architectures\":[\"DFlash2DraftModel\"]}") ==
+         QD_ARCH_UNKNOWN);
   assert(detect("{\"model_type\":\"gemma4_unified\",\"text_config\":{\"model_type\":\"gemma4_unified_text\"}}") == QD_ARCH_GEMMA4);
   assert(detect("{\"model_type\":\"gemma4\",\"text_config\":{\"model_type\":\"gemma4_text\"}}") == QD_ARCH_GEMMA4);
   assert(detect("{\"model_type\":\"gemma4_text\"}") == QD_ARCH_GEMMA4);
@@ -114,6 +118,20 @@ int main(void) {
   assert(detect("{\"model_type\":\"llama\",\"architectures\":[\"LlamaForCausalLMEagle3\"]}") == QD_ARCH_UNKNOWN);
   assert(detect("{\"model_type\":\"glm4_moe_lite\",\"architectures\":[\"Glm4MoeLiteForCausalLM\"]}") == QD_ARCH_GLM);
   assert(detect("{\"model_type\":\"gpt_oss\",\"architectures\":[\"GptOssForCausalLM\"]}") == QD_ARCH_GPT_OSS);
+  assert(detect("{\"model_type\":\"mistral3\",\"text_config\":{\"model_type\":\"mistral4\"},"
+                "\"architectures\":[\"Mistral3ForConditionalGeneration\"]}") == QD_ARCH_MISTRAL4);
+  assert(detect("{\"model_type\":\"mistral4\",\"architectures\":[\"Mistral4ForCausalLM\"]}") ==
+         QD_ARCH_MISTRAL4);
+  assert(detect("{\"model_type\":\"mistral3\",\"text_config\":{\"model_type\":\"mistral\"},"
+                "\"architectures\":[\"Mistral3ForConditionalGeneration\"]}") == QD_ARCH_UNKNOWN);
+  assert(detect("{\"model_type\":\"nemotron_h_puzzle\"}") == QD_ARCH_NEMOTRON_H);
+  assert(detect("{\"model_type\":\"nemotron_h_omni\",\"llm_config\":{\"model_type\":\"nemotron_h\"}}") ==
+         QD_ARCH_NEMOTRON_H);
+  assert(detect("{\"model_type\":\"nemotron_h_omni\",\"llm_config\":{\"model_type\":\"other\"}}") ==
+         QD_ARCH_UNKNOWN);
+  assert(detect("{\"model_type\":\"qwen4_exp\",\"text_config\":{\"model_type\":\"qwen4_exp_text\"}}") ==
+         QD_ARCH_QWEN4_EXP);
+  assert(detect("{\"model_type\":\"qwen4_exp_text\"}") == QD_ARCH_QWEN4_EXP);
   assert(detect("{\"model_type\":\"glm4_moe\",\"architectures\":[\"Glm4MoeForCausalLM\"]}") == QD_ARCH_UNKNOWN);
   assert(detect("{\"model_type\":\"lfm3_dflash2_draft\"}") == QD_ARCH_UNKNOWN);
   // Mistral consolidated checkpoints are matched from params.json, by the
@@ -189,9 +207,12 @@ int main(void) {
   assert(qd_family(QD_ARCH_NEMOTRON_H)->tokenizer_quirks == QD_TOK_NEMOTRON_H);
   assert(qd_family(QD_ARCH_MISTRAL5)->tokenizer_quirks == QD_TOK_TEKKEN &&
          qd_family(QD_ARCH_MISTRAL5)->consolidated);
+  assert(qd_family(QD_ARCH_MISTRAL4)->tokenizer_quirks == QD_TOK_TEKKEN &&
+         !qd_family(QD_ARCH_MISTRAL4)->consolidated);
   assert(!qd_family(QD_ARCH_QWEN35)->tokenizer_quirks &&
          !qd_family(QD_ARCH_MUSE_GLIMMER)->tokenizer_quirks &&
          !qd_family(QD_ARCH_LFM3)->tokenizer_quirks && !qd_family(QD_ARCH_QWEN4)->tokenizer_quirks &&
+         !qd_family(QD_ARCH_QWEN4_EXP)->tokenizer_quirks &&
          !qd_family(QD_ARCH_INKLING2)->tokenizer_quirks);
 
   puts("model family registry: ok");

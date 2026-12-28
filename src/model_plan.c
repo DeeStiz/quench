@@ -29,6 +29,7 @@ static const qd_family_planner *const k_planners[QD_ARCH_COUNT] = {
     [QD_ARCH_MISTRAL5] = &qd_plan_mistral5,
     [QD_ARCH_MUSE_GLIMMER] = &qd_plan_muse_glimmer,
     [QD_ARCH_LFM3] = &qd_plan_lfm3,
+    [QD_ARCH_QWEN4_EXP] = &qd_plan_qwen4_exp,
 };
 
 static const qd_family_planner *planner_of(qd_arch arch) {
@@ -440,6 +441,8 @@ uint32_t qd_plan_default_capacity(qd_arch arch, const char *directory,
 
 uint32_t qd_plan_position_limit(const qd_plan_context *c, uint32_t *model) {
   const json_t *text = json_object_get(c->config, "text_config");
+  if (!json_is_object(text))
+    text = json_object_get(c->config, "llm_config");
   uint64_t own = qd_plan_uint(text, "max_position_embeddings",
                               qd_plan_uint(c->config, "max_position_embeddings", 0));
   if (model)
@@ -553,6 +556,8 @@ static int resolve(const qd_plan_context *c, const qd_plan_options *o, qd_plan_s
 
 static qd_plan_source source_of(const qd_plan_context *c) {
   const json_t *text = json_object_get(c->config, "text_config");
+  if (!json_is_object(text))
+    text = json_object_get(c->config, "llm_config");
   return (qd_plan_source){c->directory, c->config, json_is_object(text) ? text : c->config,
                           c->checkpoint};
 }

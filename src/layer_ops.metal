@@ -1768,3 +1768,44 @@ kernel void q35_lr_mix(device const B *bank, device const float *inv,
     out[i] = B(value);
   }
 }
+
+// ---- Qwen3-Next fused GDN projection unpack -----------------------------------
+// Unpacks in_proj_qkvz [rows, Hk * (2*Dk + 2*r*Dv)] per key-head group into
+// qkv [rows, 2*Hk*Dk + Hv*Dv] ([q, k, v]) and z [rows, Hv*Dv], where r = Hv/Hk.
+// p: Hk, Dk, r, Dv. Grid ((Hk * (2*Dk + 2*r*Dv) + 255) / 256, rows, 1), width 256.
+kernel void q35_split_qkvz(device const B *in, device B *qkv, device B *z,
+                           Q35_P, Q35_GROUP, Q35_TID) {
+  uint Hk = p[0], Dk = p[1], r = p[2], Dv = p[3];
+  uint vd_grp = r * Dv, gstride = 2u * Dk + 2u * vd_grp, total = Hk * gstride;
+  uint c = g.x * 256u + tid;
+  if (c >= total)
+    return;
+  uint row = g.y, hk = c / gstride, off = c % gstride;
+  uint key_dim = Hk * Dk, vd = Hk * vd_grp, cd = 2u * key_dim + vd;
+  B val = in[ulong(row) * total + c];
+  if (off < Dk)
+    qkv[ulong(row) * cd + hk * Dk + off] = val;
+  else if (off < 2u * Dk)
+    qkv[ulong(row) * cd + key_dim + hk * Dk + (off - Dk)] = val;
+  else if (off < 2u * Dk + vd_grp)
+    qkv[ulong(row) * cd + 2u * key_dim + hk * vd_grp + (off - 2u * Dk)] = val;
+  else
+    z[ulong(row) * vd + hk * vd_grp + (off - 2u * Dk - vd_grp)] = val;
+}
+
+// Unpacks in_proj_ba [rows, Hk * 2 * r] per key-head group (beta then alpha)
+// into b [rows, Hv] and a [rows, Hv].
+// p: Hk, r. Grid ((2*Hk*r + 255) / 256, rows, 1), width 256.
+kernel void q35_split_ba(device const B *in, device B *b, device B *a,
+                         Q35_P, Q35_GROUP, Q35_TID) {
+  uint Hk = p[0], r = p[1], Hv = Hk * r, total = 2u * Hv;
+  uint c = g.x * 256u + tid;
+  if (c >= total)
+    return;
+  uint row = g.y, hk = c / (2u * r), off = c % (2u * r);
+  B val = in[ulong(row) * total + c];
+  if (off < r)
+    b[ulong(row) * Hv + hk * r + off] = val;
+  else
+    a[ulong(row) * Hv + hk * r + (off - r)] = val;
+}
