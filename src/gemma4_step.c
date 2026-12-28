@@ -1,5 +1,6 @@
 // Gemma 4 decode steps; see gemma4_step.h.
 #include "gemma4_step.h"
+#include "gemma4_ops.h"
 
 #include <math.h>
 #include <string.h>
@@ -7,21 +8,26 @@
 #define BIT(n) (1u << (n))
 
 // As declared in src/gemma4_step.metal (tests/gemma4_step_test.py).
+#define FORMAT_ONE(NAME, W, COUNT, WRITES)                                                         \
+  {"gemma_step_" NAME "_" W, COUNT, WRITES, 0}, {"gemma_step_" NAME "_" W "_rows", COUNT, WRITES, 0}
 #define FORMATS(NAME, COUNT, WRITES)                                                               \
-  {"gemma_step_" NAME "_q4", COUNT, WRITES, 0}, {"gemma_step_" NAME "_q4_rows", COUNT, WRITES, 0}, \
-      {"gemma_step_" NAME "_q8", COUNT, WRITES, 0},                                                \
-      {"gemma_step_" NAME "_q8_rows", COUNT, WRITES, 0}
+  FORMAT_ONE(NAME, "q3", COUNT, WRITES), FORMAT_ONE(NAME, "q4", COUNT, WRITES),                    \
+      FORMAT_ONE(NAME, "q5", COUNT, WRITES), FORMAT_ONE(NAME, "q6", COUNT, WRITES),                \
+      FORMAT_ONE(NAME, "q8", COUNT, WRITES)
 static const qd_signature signatures[] = {
     FORMATS("out", 6, BIT(4) | BIT(5)),
     FORMATS("geglu", 9, BIT(8)),
     {"gemma_step_join", 8, BIT(5) | BIT(6) | BIT(7), 0},
+    {"gemma_step_moe_prep", 6, BIT(4) | BIT(5), 0},
+    {"gemma_step_join_moe", 11, BIT(8) | BIT(9) | BIT(10), 0},
     {"gemma_step_heads", 8, BIT(5) | BIT(6) | BIT(7), 0},
     {"gemma_step_query", 3, BIT(2), 0},
 };
 #undef FORMATS
+#undef FORMAT_ONE
 
 int gemma4_step_register(void) {
-  return qd_step_register() ||
+  return qd_step_register() || gemma4_ops_register() ||
          qd_register_signatures(signatures, sizeof signatures / sizeof *signatures);
 }
 
@@ -35,8 +41,11 @@ const qd_signature *gemma4_step_signatures(uint32_t *count) {
   qd_emit((g), (k), bufs, (uint32_t)(sizeof(bufs) / sizeof(uint32_t)), params,                    \
           (uint32_t)(sizeof(params) / sizeof(uint32_t)), (gx), (gy), (gz), (w))
 #define PICK(NAME, w, verify)                                                                      \
-  ((w).bits == 4 ? ((verify) ? "gemma_step_" NAME "_q4_rows" : "gemma_step_" NAME "_q4")           \
-                 : ((verify) ? "gemma_step_" NAME "_q8_rows" : "gemma_step_" NAME "_q8"))
+  ((w).bits == 3   ? ((verify) ? "gemma_step_" NAME "_q3_rows" : "gemma_step_" NAME "_q3")         \
+   : (w).bits == 4 ? ((verify) ? "gemma_step_" NAME "_q4_rows" : "gemma_step_" NAME "_q4")         \
+   : (w).bits == 5 ? ((verify) ? "gemma_step_" NAME "_q5_rows" : "gemma_step_" NAME "_q5")         \
+   : (w).bits == 6 ? ((verify) ? "gemma_step_" NAME "_q6_rows" : "gemma_step_" NAME "_q6")         \
+                   : ((verify) ? "gemma_step_" NAME "_q8_rows" : "gemma_step_" NAME "_q8"))
 
 static uint32_t up_div(uint32_t n, uint32_t d) { return (n + d - 1u) / d; }
 
@@ -135,11 +144,16 @@ uint64_t gemma4_step_part_bytes(const gemma4_config *c, uint32_t rows) {
 }
 
 int gemma4_step_shapes(const gemma4_config *c) {
-  return !c->enable_moe && c->head_dim == 256 && c->global_head_dim == 512 && c->kv_heads &&
+  if (c->enable_moe && (c->layer_inputs || c->hidden > 4096u || c->moe_ff % 16u))
+    return 0;
+  return c->head_dim == 256 && c->global_head_dim == 512 && c->kv_heads &&
          c->global_kv_heads && c->hidden % 64 == 0 && c->ff % 16 == 0 && c->layer_inputs % 256 == 0;
 }
 
-static int packed(qd_matrix w) { return (w.bits == 4 || w.bits == 8) && w.group >= 32; }
+static int packed(qd_matrix w) {
+  return (w.bits == 3 || w.bits == 4 || w.bits == 5 || w.bits == 6 || w.bits == 8) &&
+         (w.group == 32 || w.group == 64 || w.group == 128);
+}
 
 int gemma4_step_formats(const gemma4_config *c, const gemma4_roles *r) {
   if (!gemma4_step_shapes(c) || !packed(r->table) ||
@@ -155,6 +169,10 @@ int gemma4_step_formats(const gemma4_config *c, const gemma4_roles *r) {
     if (!packed(l->q) ||
         !packed(l->o) || !packed(l->gate) || !packed(l->down) || l->gate.bits != l->up.bits ||
         l->gate.group != l->up.group)
+      return 0;
+    if (c->enable_moe &&
+        (!packed(l->moe.gate) || !packed(l->moe.up) || !packed(l->moe.down) ||
+         (l->moe.router_proj.bits && !packed(l->moe.router_proj))))
       return 0;
   }
   return 1;
@@ -195,6 +213,24 @@ void gemma4_step_build(qd_graph *g, const gemma4_config *c, const gemma4_roles *
     gemma4_step_join(g, &s, b->update, b->update_squares, l->post, 0, l->pre_ff);
     gemma4_step_geglu(g, &s, l->gate, l->up, b->act, FF);
     gemma4_step_out(g, b->act, l->down, b->update, b->update_squares, FF, H, rows, verify);
+    if (c->enable_moe && b->moe) {
+      const gemma4_moe_layer *ml = &l->moe;
+      const gemma4_moe_scratch *ms = b->moe;
+      float inv_sqrt_h = qd_bf16_round(1.0f / sqrtf((float)H));
+      EMIT(g, "gemma_step_moe_prep",
+           B(s.x, s.squares, ml->router_scale, ml->pre_ff2, ms->r_in, ms->h2_in),
+           B(H, qd_f32_bits(inv_sqrt_h), qd_f32_bits(s.eps)), H / 32u, rows, 1, 32);
+      gemma4_route(g, ms->r_in, ml->router_proj, ms->r_logits, H, c->num_experts, rows);
+      EMIT(g, "gemma4_moe_route", B(ms->r_logits, ml->per_expert_scale, ms->ids, ms->wts),
+           B(c->num_experts, c->top_k), 1, rows, 1, 256);
+      gemma4_expert_rows(g, ml, ms->h2_in, ms->ids, ms->wts, ms->mid_small, ms->h2_out, H,
+                         c->moe_ff, c->top_k, rows);
+      EMIT(g, "gemma_step_join_moe",
+           B(b->update, b->update_squares, ms->h2_out, ml->post_ff1, ml->post_ff2, l->post_ff,
+             l->scalar, next, s.x, s.scaled, s.squares),
+           B(H, qd_f32_bits(s.eps)), 1, rows, 1, 256);
+      continue;
+    }
     // With per-layer inputs, theirs is the last block of a layer. It reads the
     // residual itself, so the norm after the feed-forward goes unused.
     gemma4_step_join(g, &s, b->update, b->update_squares, l->post_ff, P ? 0 : l->scalar, next);

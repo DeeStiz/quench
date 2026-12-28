@@ -107,8 +107,10 @@ kernel void affine_rows(device const bfloat *x, device const uchar *codes,
   AFFINE_ROWS("affine_vector_n_6_" NAME "_r2" SUFFIX, BITS, TABLE, 2, 6)         \
   AFFINE_ROWS("affine_vector_n_7_" NAME "_r2" SUFFIX, BITS, TABLE, 2, 7)         \
   AFFINE_ROWS("affine_vector_n_8_" NAME "_r2" SUFFIX, BITS, TABLE, 2, 8)
+AFFINE_FORMAT(3, FileBF16, "")
 AFFINE_FORMAT(5, FileBF16, "")
 AFFINE_FORMAT(6, FileBF16, "")
+AFFINE_FORMAT(3, FileF16, "_f16")
 AFFINE_FORMAT(4, FileF16, "_f16")
 AFFINE_FORMAT(5, FileF16, "_f16")
 AFFINE_FORMAT(6, FileF16, "_f16")
@@ -116,6 +118,100 @@ AFFINE_FORMAT(8, FileF16, "_f16")
 #define X(TYPE, NAME) AFFINE_KERNELS(#NAME, GGML + TYPE, FileBF16, "")
 QD_GGML_TYPES(X)
 #undef X
+
+// Non-uniform 4-bit LUT4 row kernels: w = scale * lut[q] + bias.
+template <typename TABLE, uint R, uint N>
+kernel void affine_lut4_rows(device const bfloat *x, device const uchar *codes,
+                             device const TABLE *scales, device const TABLE *biases,
+                             device const TABLE *lut, device bfloat *out,
+                             constant uint *p [[buffer(15)]],
+                             uint g [[threadgroup_position_in_grid]],
+                             uint sg [[simdgroup_index_in_threadgroup]],
+                             uint sgs [[simdgroups_per_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+  uint k = p[0], n = p[1], group_shift = ctz(p[3]);
+  uint first = (g * sgs + sg) * R;
+  if (first >= n)
+    return;
+  float book[16];
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < 16u; ++i)
+    book[i] = float(lut[i]);
+  float sum[R][N];
+  for (uint r = 0; r < R; ++r)
+    for (uint t = 0; t < N; ++t)
+      sum[r][t] = 0;
+  for (uint start = lane * 16; start < k; start += 512) {
+    float v[16][N], total[N];
+#pragma clang loop unroll(full)
+    for (uint t = 0; t < N; ++t) {
+      total[t] = 0;
+#pragma clang loop unroll(full)
+      for (uint i = 0; i < 16; i += 4) {
+        float4 a = float4(*(device const bfloat4 *)(x + t * k + start + i));
+        v[i][t] = a.x;
+        v[i + 1][t] = a.y;
+        v[i + 2][t] = a.z;
+        v[i + 3][t] = a.w;
+        total[t] += ((a.x + a.y) + a.z) + a.w;
+      }
+    }
+#pragma clang loop unroll(full)
+    for (uint r = 0; r < R; ++r) {
+      uint at = (first + r) * k + start;
+      uint2 raw = uint2(*(device const FileWord *)(codes + (at >> 1)),
+                        *(device const FileWord *)(codes + (at >> 1) + 4u));
+      float sc = float(scales[at >> group_shift]), bi = float(biases[at >> group_shift]);
+      float dot[N];
+#pragma clang loop unroll(full)
+      for (uint t = 0; t < N; ++t)
+        dot[t] = 0;
+#pragma clang loop unroll(full)
+      for (uint i = 0; i < 16; i += 4) {
+        uint shift = (i & 7u) * 4u;
+        uint w = raw[i >> 3] >> shift;
+        float4 c = float4(book[w & 15u], book[(w >> 4) & 15u], book[(w >> 8) & 15u],
+                          book[(w >> 12) & 15u]);
+#pragma clang loop unroll(full)
+        for (uint t = 0; t < N; ++t) {
+          float part = v[i][t] * c.x;
+          part = fma(v[i + 1][t], c.y, part);
+          part = fma(v[i + 2][t], c.z, part);
+          part = fma(v[i + 3][t], c.w, part);
+          dot[t] += part;
+        }
+      }
+#pragma clang loop unroll(full)
+      for (uint t = 0; t < N; ++t)
+        sum[r][t] += fma(sc, dot[t], bi * total[t]);
+    }
+  }
+  for (uint r = 0; r < R; ++r)
+    for (uint t = 0; t < N; ++t) {
+      float value = simd_sum(sum[r][t]);
+      if (!lane)
+        out[t * n + first + r] = bfloat(value);
+    }
+}
+
+#define AFFINE_LUT4(NAME, TABLE, R, N)                                           \
+  template [[host_name(NAME)]] kernel void affine_lut4_rows<TABLE, R, N>(        \
+      device const bfloat *, device const uchar *, device const TABLE *,         \
+      device const TABLE *, device const TABLE *, device bfloat *,               \
+      constant uint *, uint, uint, uint, uint);
+#define AFFINE_LUT4_KERNELS(TABLE, SUFFIX)                                       \
+  AFFINE_LUT4("affine_vector_rows_lut4_r4" SUFFIX, TABLE, 4, 1)                  \
+  AFFINE_LUT4("affine_vector_n_2_lut4_r2" SUFFIX, TABLE, 2, 2)                   \
+  AFFINE_LUT4("affine_vector_three_lut4_r2" SUFFIX, TABLE, 2, 3)                 \
+  AFFINE_LUT4("affine_vector_four_lut4_r2" SUFFIX, TABLE, 2, 4)                  \
+  AFFINE_LUT4("affine_vector_n_5_lut4_r2" SUFFIX, TABLE, 2, 5)                   \
+  AFFINE_LUT4("affine_vector_n_6_lut4_r2" SUFFIX, TABLE, 2, 6)                   \
+  AFFINE_LUT4("affine_vector_n_7_lut4_r2" SUFFIX, TABLE, 2, 7)                   \
+  AFFINE_LUT4("affine_vector_n_8_lut4_r2" SUFFIX, TABLE, 2, 8)
+AFFINE_LUT4_KERNELS(FileBF16, "")
+AFFINE_LUT4_KERNELS(FileF16, "_f16")
+#undef AFFINE_LUT4_KERNELS
+#undef AFFINE_LUT4
 
 static inline float affine_table(device const packed_uchar2 *table, uint i, bool f16) {
   ushort raw = as_type<ushort>(uchar2(table[i]));

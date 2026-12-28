@@ -309,6 +309,77 @@ class Test(Base):
             self.judge(f"{tag}: GLU of layer {layer}", error(self.f(act, ROWS, 256), exact), None,
                        0.004)
 
+    # ---- MoE prep & join (26B-A4B fused decode step) ----------------------------------
+    def moe_step(self, H):
+        d = self.dev
+        X = bf16(self.rng, (ROWS, H), 3.0)
+        H1 = bf16(self.rng, (ROWS, H), 25.0)
+        H2 = bf16(self.rng, (ROWS, H), 18.0)
+        sq_x = np.sum(bf16_float(X).reshape(ROWS, -1, 16) ** 2, 2, dtype=np.float32)
+        sq_1 = np.sum(bf16_float(H1).reshape(ROWS, -1, 16) ** 2, 2, dtype=np.float32)
+        (r_scale, wr), (pre2, wp2) = self.vector(H), self.vector(H)
+        (post1, w1), (post2, w2) = self.vector(H), self.vector(H)
+        (post_ff, wff), (following, wn) = self.vector(H), self.vector(H)
+        factor = to_bf16(np.array([0.42] * 8, np.float32))
+        scalar, k = d.buffer(factor), float(bf16_float(factor)[0])
+        inv_sqrt_h = float(bf16_float(to_bf16(np.array([H ** -0.5], np.float32)))[0])
+
+        def run_prep(rows):
+            xb, sqb = d.buffer(X[:rows]), d.buffer(sq_x[:rows])
+            r_in, h2_in = self.half(rows, H), self.half(rows, H)
+            d.run(lambda g: self.emit(
+                g, "gemma_step_moe_prep", [xb, sqb, r_scale, pre2, r_in, h2_in],
+                [H, bits(inv_sqrt_h), bits(EPS)], H // 32, rows, 32))
+            return [d.read(h, np.uint16).reshape(rows, H) for h in (r_in, h2_in)]
+
+        one_p = [run_prep(1)]
+        for r in range(1, ROWS):
+            xb, sqb = d.buffer(X[r:r + 1]), d.buffer(sq_x[r:r + 1])
+            r_in, h2_in = self.half(1, H), self.half(1, H)
+            d.run(lambda g: self.emit(
+                g, "gemma_step_moe_prep", [xb, sqb, r_scale, pre2, r_in, h2_in],
+                [H, bits(inv_sqrt_h), bits(EPS)], H // 32, 1, 32))
+            one_p.append([d.read(h, np.uint16).reshape(1, H) for h in (r_in, h2_in)])
+        got_p = run_prep(ROWS)
+        for r in range(ROWS):
+            self.same(f"moe_prep {H}: r_in row {r}", got_p[0][r], one_p[r][0][0])
+            self.same(f"moe_prep {H}: h2_in row {r}", got_p[1][r], one_p[r][1][0])
+        x64 = bf16_float(X).astype(np.float64)
+        rms_x = np.sqrt(np.mean(x64 ** 2, 1, keepdims=True) + EPS)
+        self.judge(f"moe_prep {H}: r_in", error(bf16_float(got_p[0]), x64 / rms_x * wr * inv_sqrt_h),
+                   None, 0.0025)
+        self.judge(f"moe_prep {H}: h2_in", error(bf16_float(got_p[1]), x64 / rms_x * wp2),
+                   None, 0.0025)
+
+        def run_join(rows, start=0):
+            xb = d.buffer(X[start:start + rows])
+            h1b, sq1b = d.buffer(H1[start:start + rows]), d.buffer(sq_1[start:start + rows])
+            h2b = d.buffer(H2[start:start + rows])
+            scaled, sq_out = self.half(rows, H), d.buffer(nbytes=rows * H // 16 * 4)
+            d.run(lambda g: self.emit(
+                g, "gemma_step_join_moe",
+                [h1b, sq1b, h2b, post1, post2, post_ff, scalar, following, xb, scaled, sq_out],
+                [H, bits(EPS)], 1, rows, 256))
+            return (d.read(xb, np.uint16).reshape(rows, H),
+                    d.read(scaled, np.uint16).reshape(rows, H),
+                    d.read(sq_out, np.float32).reshape(rows, H // 16))
+
+        one_j = [run_join(1, r) for r in range(ROWS)]
+        got_j = run_join(ROWS, 0)
+        for r in range(ROWS):
+            for a, b in zip(got_j, one_j[r]):
+                self.same(f"moe_join {H}: row {r}", a[r], b[0])
+        h1_64, h2_64 = bf16_float(H1).astype(np.float64), bf16_float(H2).astype(np.float64)
+        n1 = h1_64 / np.sqrt(np.mean(h1_64 ** 2, 1, keepdims=True) + EPS) * w1
+        n2 = h2_64 / np.sqrt(np.mean(h2_64 ** 2, 1, keepdims=True) + EPS) * w2
+        s = n1 + n2
+        want = (x64 + s / np.sqrt(np.mean(s ** 2, 1, keepdims=True) + EPS) * wff) * k
+        self.judge(f"moe_join {H}: x", error(bf16_float(got_j[0]), want), None, 0.004)
+        v = bf16_float(got_j[0])
+        self.same(f"moe_join {H}: scaled", got_j[1], to_bf16(v * wn.astype(np.float32)))
+        exact_sq = np.sum(v.astype(np.float64).reshape(ROWS, -1, 16) ** 2, 2)
+        self.check(np.max(np.abs(got_j[2] / exact_sq - 1)) < 1e-6, f"moe_join {H}: squares")
+
 
 def main():
     dev = Device(sys.argv[1], sys.argv[2])
@@ -316,7 +387,8 @@ def main():
     t = Test(dev)
     for name, H, FF, n, local, full, window in MODELS:
         slots = window + 511
-        for width in (4, 8) if name in ("12b", "e4b") else (4,):
+        widths = (3, 4, 5, 6, 8) if name == "e4b" else (4, 8) if name == "12b" else (4,)
+        for width in widths:
             for K in (n * 256, n * 512, FF):
                 t.out(K, H, width, 64)
             t.geglu(H, FF, width, 64)
@@ -335,6 +407,7 @@ def main():
             t.out(H, 256, 4, 64)
             t.out(256, H, 4, 64)
             t.inputs(H, layers)
+    t.moe_step(2816)
     t.tails()
     print(f"gemma4 decode kernels: {t.checks - len(t.failures)} of {t.checks} checks passed")
     return bool(t.failures)

@@ -65,16 +65,22 @@ static const qd_signature q35_prefill_signatures[] = {
      BIT(1) | BIT(2) | BIT(3) | BIT(5) | BIT(6) | BIT(7)},
     {"q35_attention_prefill", 4, BIT(3), 0},
 };
-// 5 and 6-bit matrices. Only files that have them compile these kernels.
+// 3, 5 and 6-bit matrices. Only files that have them compile these kernels.
 static const qd_signature q35_wide_signatures[] = {
+    {"q35_affine_embed_q3", 5, BIT(4), 0},
     {"q35_affine_embed_q5", 5, BIT(4), 0},
     {"q35_affine_embed_q6", 5, BIT(4), 0},
+    {"q35_affine_linear_q3", 5, BIT(4), 0},
     {"q35_affine_linear_q5", 5, BIT(4), 0},
     {"q35_affine_linear_q6", 5, BIT(4), 0},
+    {"q35_affine_rows_q3", 5, BIT(4), 0},
     {"q35_affine_rows_q5", 5, BIT(4), 0},
     {"q35_affine_rows_q6", 5, BIT(4), 0},
+    {"affine_staged_rows_q3", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"affine_staged_rows_q5", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"affine_staged_rows_q6", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
+    {"affine_staged_rows_q3_glu", 8, BIT(4),
+     BIT(1) | BIT(2) | BIT(3) | BIT(5) | BIT(6) | BIT(7)},
     {"affine_staged_rows_q5_glu", 8, BIT(4),
      BIT(1) | BIT(2) | BIT(3) | BIT(5) | BIT(6) | BIT(7)},
     {"affine_staged_rows_q6_glu", 8, BIT(4),
@@ -214,9 +220,9 @@ void qd_op_linear_range(qd_graph *g, uint32_t x, uint32_t w, uint32_t y,
 }
 
 // The kernel for the width of w's codes.
-static const char *by_width(qd_matrix w, const char *q4, const char *q5,
+static const char *by_width(qd_matrix w, const char *q3, const char *q4, const char *q5,
                             const char *q6, const char *q8) {
-  return w.bits == 5 ? q5 : w.bits == 6 ? q6 : w.bits == 8 ? q8 : q4;
+  return w.bits == 3 ? q3 : w.bits == 5 ? q5 : w.bits == 6 ? q6 : w.bits == 8 ? q8 : q4;
 }
 
 // ggml's packed types run on the kernels of affine_format.h.
@@ -239,7 +245,7 @@ void qd_matrix_embed(qd_graph *g, uint32_t ids, qd_matrix w, uint32_t out,
     qd_op_embed(g, ids, w.weight, out, H, rows);
   else
     EMIT(g,
-         by_width(w, "q35_affine_embed", "q35_affine_embed_q5",
+         by_width(w, "q35_affine_embed_q3", "q35_affine_embed", "q35_affine_embed_q5",
                   "q35_affine_embed_q6", "q35_affine_embed"),
          B(ids, w.weight, w.scales, w.biases, out),
          B(H, w.bits, w.group), up(H / 8, 128), rows, 1, 128);
@@ -267,7 +273,7 @@ void qd_matrix_range(qd_graph *g, uint32_t x, qd_matrix w, uint32_t y,
     qd_op_linear_range(g, x, w.weight, y, K, N, M, w_row, y_row, y_col);
   else
     EMIT(g,
-         by_width(w, "q35_affine_linear", "q35_affine_linear_q5",
+         by_width(w, "q35_affine_linear_q3", "q35_affine_linear", "q35_affine_linear_q5",
                   "q35_affine_linear_q6", "q35_affine_linear"),
          B(x, w.weight, w.scales, w.biases, y),
          B(K, N, M, w_row, y_row, y_col, w.bits, w.group), up(N, 8),
@@ -283,7 +289,7 @@ void qd_matrix_linear(qd_graph *g, uint32_t x, qd_matrix w, uint32_t y,
 }
 
 static int packed(qd_matrix w) {
-  return w.bits == 4 || w.bits == 5 || w.bits == 6 || w.bits == 8;
+  return w.bits == 3 || w.bits == 4 || w.bits == 5 || w.bits == 6 || w.bits == 8;
 }
 
 // Every q35_affine_rows_* / q35_linear_rows tile: 8 rows by 4 columns per
@@ -296,7 +302,7 @@ int qd_matrix_rows(qd_graph *g, uint32_t x, qd_matrix w, uint32_t y,
   if (K % 8 || (w.bits && !packed(w)))
     return -1;
   const char *kernel =
-      w.bits ? by_width(w, "q35_affine_rows_q4", "q35_affine_rows_q5",
+      w.bits ? by_width(w, "q35_affine_rows_q3", "q35_affine_rows_q4", "q35_affine_rows_q5",
                         "q35_affine_rows_q6", "q35_affine_rows_q8")
              : "q35_linear_rows";
   uint32_t s = w.bits ? w.scales : w.weight, b = w.bits ? w.biases : w.weight;
@@ -330,7 +336,7 @@ int qd_matrix_tile(qd_graph *g, uint32_t x, qd_matrix w, uint32_t y,
   if (!staged_fits(w, K, N))
     return -1;
   EMIT(g,
-       by_width(w, "affine_staged_rows_q4", "affine_staged_rows_q5",
+       by_width(w, "affine_staged_rows_q3", "affine_staged_rows_q4", "affine_staged_rows_q5",
                 "affine_staged_rows_q6", "affine_staged_rows_q8"),
        B(x, w.weight, w.scales, w.biases, y), B(K, N, M, w.group, y_row, y_col),
        N / 64, up(M, 64), 1, 128);
@@ -350,8 +356,9 @@ int qd_glu_tile(qd_graph *g, uint32_t x, qd_matrix gate, qd_matrix upw,
       upw.group != gate.group)
     return -1;
   EMIT(g,
-       by_width(gate, "affine_staged_rows_q4_glu", "affine_staged_rows_q5_glu",
-                "affine_staged_rows_q6_glu", "affine_staged_rows_q8_glu"),
+       by_width(gate, "affine_staged_rows_q3_glu", "affine_staged_rows_q4_glu",
+                "affine_staged_rows_q5_glu", "affine_staged_rows_q6_glu",
+                "affine_staged_rows_q8_glu"),
        B(x, gate.weight, gate.scales, gate.biases, y, upw.weight, upw.scales,
          upw.biases),
        B(K, N, M, gate.group, N, 0), N / 64, up(M, 64), 1, 128);

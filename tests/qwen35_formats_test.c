@@ -464,19 +464,19 @@ static void test_experts(void) {
 }
 
 static void test_refusals(void) {
-  file f = uniform(3, 64);
-  refuses(&f, SETTING(3, 64), "3-bit codes in groups of 64", QD_AFFINE_SUPPORTED);
-  f = uniform(5, 32);
-  refuses(&f, SETTING(5, 32), "5-bit codes in groups of 32", QD_AFFINE_SUPPORTED);
+  file f = uniform(2, 64);
+  refuses(&f, SETTING(2, 64), "2-bit codes in groups of 64", QD_AFFINE_SUPPORTED);
+  f = uniform(5, 16);
+  refuses(&f, SETTING(5, 16), "5-bit codes in groups of 16", QD_AFFINE_SUPPORTED);
   f = uniform(4, 64);
   refuses(&f, "{\"group_size\":64,\"bits\":4,\"mode\":\"mxfp4\"}", "'mxfp4'", QD_AFFINE_SUPPORTED);
   refuses(&f, "[4, 64]", "quantization must be an object", "config.json");
   refuses(&f, NULL, "embed_tokens.weight: U32", "expected BF16");
   // One matrix in a format Quench does not read.
-  refuses(&f, "{\"group_size\":64,\"bits\":4,\"" L0 "mlp.down_proj\":{\"bits\":3}}",
-          L0 "mlp.down_proj has 3-bit codes in groups of 64", QD_AFFINE_SUPPORTED);
-  refuses(&f, "{\"group_size\":64,\"bits\":4,\"" L0 "mlp.down_proj\":{\"group_size\":32}}",
-          L0 "mlp.down_proj has 4-bit codes in groups of 32", QD_AFFINE_SUPPORTED);
+  refuses(&f, "{\"group_size\":64,\"bits\":4,\"" L0 "mlp.down_proj\":{\"bits\":2}}",
+          L0 "mlp.down_proj has 2-bit codes in groups of 64", QD_AFFINE_SUPPORTED);
+  refuses(&f, "{\"group_size\":64,\"bits\":4,\"" L0 "mlp.down_proj\":{\"group_size\":16}}",
+          L0 "mlp.down_proj has 4-bit codes in groups of 16", QD_AFFINE_SUPPORTED);
   refuses(&f, "{\"group_size\":64,\"bits\":4,\"" L0 "linear_attn.in_proj_z\":{\"mode\":\"mxfp8\"}}",
           L0 "linear_attn.in_proj_z has quantization mode 'mxfp8'", QD_AFFINE_SUPPORTED);
   // A width that disagrees with the tensor.
@@ -838,11 +838,18 @@ static void test_kernels(void) {
 
   g = graph();
   qd_matrix three = {2, 3, 4, 3, 64};
-  assert(qd_matrix_rows(&g, 1, three, 8, H, I, 20, 0, I, 0) == -1);
-  assert(qd_matrix_staged(&g, 1, three, 8, H, I, 40, I, 0) == -1 && !g.count);
+  assert(!qd_matrix_rows(&g, 1, three, 8, H, I, 20, 0, I, 0));
+  assert(!qd_matrix_staged(&g, 1, three, 8, H, I, 40, I, 0) && g.count == 2);
+  IS(&ops[0], "q35_affine_rows_q3", H, I, 20, 0, I, 0, 3, 64);
+  IS(&ops[1], "affine_staged_rows_q3", H, I, 40, 64, I, 0);
+
+  g = graph();
+  qd_matrix two = {2, 3, 4, 2, 64};
+  assert(qd_matrix_rows(&g, 1, two, 8, H, I, 20, 0, I, 0) == -1);
+  assert(qd_matrix_staged(&g, 1, two, 8, H, I, 40, I, 0) == -1 && !g.count);
   uint32_t n;
   const qd_signature *wide = qd_wide_table(&n);
-  assert(n == 10);
+  assert(n == 15);
   for (uint32_t i = 0; i < n; i++)
     assert(qd_lookup(wide[i].name));
 }

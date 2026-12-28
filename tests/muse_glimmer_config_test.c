@@ -315,9 +315,9 @@ static void test_affine_files(const char *dir) {
 
   // Formats without kernels, and files that disagree with their config.
 #define Q1 "language_model.model.layers.1.self_attn.q_proj"
-  REFUSES("3-bit codes in groups of 64", Q1, .entries = "\"" Q1 "\":{\"bits\":3}");
-  REFUSES("groups of 128; Quench reads " QD_AFFINE_SUPPORTED, "language_model.model.embed_tokens",
-          .defaults = "\"group_size\":128,\"bits\":4");
+  REFUSES("2-bit codes in groups of 64", Q1, .entries = "\"" Q1 "\":{\"bits\":2}");
+  REFUSES("groups of 256; Quench reads " QD_AFFINE_SUPPORTED, "language_model.model.embed_tokens",
+          .defaults = "\"group_size\":256,\"bits\":4");
   REFUSES("not quantized", "language_model.lm_head", .entries = "\"lm_head\":false");
   REFUSES("quantization mode 'mxfp8'", Q1,
           .entries = "\"model.layers.1.self_attn.q_proj\":{\"mode\":\"mxfp8\"}");

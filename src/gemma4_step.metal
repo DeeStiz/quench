@@ -194,10 +194,107 @@ kernel void gemma_step_query(device const B *q, device const B *q_norm,
                                                uw, us, ub, y, p, g * sgs + sg, \
                                                lane);                          \
   }
+// Prepare both router_norm and pre_ff2 norm for Gemma 4 MoE from s->x and
+// s->squares in one pass (no extra reduction barrier).
+// p: H, inv_sqrt_H_bits, eps_bits. Grid (H / 32, rows, 1), width 32.
+kernel void gemma_step_moe_prep(device const B *x, device const float *squares,
+                                device const B *router_scale,
+                                device const B *pre_ff2, device B *r_in,
+                                device B *h2_in, STEP_P,
+                                uint3 g [[threadgroup_position_in_grid]],
+                                STEP_LANE) {
+  uint H = p[0], n = g.x * 32u + lane;
+  ulong at = ulong(g.y) * H + n;
+  float inv = step_inverse(squares, g.y, H, as_type<float>(p[2]), lane);
+  float v = float(x[at]);
+  float rs = float(B(float(router_scale[n]) * as_type<float>(p[1])));
+  r_in[at] = B(v * inv * rs);
+  h2_in[at] = B(v * inv * float(pre_ff2[n]));
+}
+
+// Fuse Gemma 4 MoE post_ff1(h1) + post_ff2(h2) -> post_ff norm -> residual add
+// + layer_scalar -> next layer scaled & squares in one threadgroup per row.
+// p: H (<= 4096, % 32 == 0), eps_bits. Grid (1, rows, 1), width 256.
+kernel void gemma_step_join_moe(device const B *h1, device const float *h1_sq,
+                                device const B *h2, device const B *post_ff1,
+                                device const B *post_ff2,
+                                device const B *post_ff,
+                                device const B *scalar, device const B *next,
+                                device B *x, device B *scaled,
+                                device float *squares, STEP_P,
+                                uint3 g [[threadgroup_position_in_grid]],
+                                uint tid [[thread_index_in_threadgroup]],
+                                STEP_SG, STEP_LANE) {
+  threadgroup float sm[8];
+  uint H = p[0], row = g.y;
+  float eps = as_type<float>(p[1]);
+  ulong base = ulong(row) * H;
+  float inv1 = step_inverse(h1_sq, row, H, eps, lane);
+
+  float sq2 = 0.0f;
+  for (uint c = tid; c < H; c += 256u) {
+    float v = float(h2[base + c]);
+    sq2 = fma(v, v, sq2);
+  }
+  sq2 = simd_sum(sq2);
+  if (!lane)
+    sm[sg] = sq2;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float tot2 = 0.0f;
+  for (uint i = 0; i < 8u; ++i)
+    tot2 += sm[i];
+  float inv2 = rsqrt(tot2 / float(H) + eps);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  float comb[16];
+  float sqc = 0.0f;
+  uint j = 0;
+  for (uint c = tid; c < H; c += 256u, ++j) {
+    float u1 = float(B(float(h1[base + c]) * inv1 * float(post_ff1[c])));
+    float u2 = float(B(float(h2[base + c]) * inv2 * float(post_ff2[c])));
+    float s = float(B(u1 + u2));
+    comb[j] = s;
+    sqc = fma(s, s, sqc);
+  }
+  sqc = simd_sum(sqc);
+  if (!lane)
+    sm[sg] = sqc;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float totc = 0.0f;
+  for (uint i = 0; i < 8u; ++i)
+    totc += sm[i];
+  float invc = rsqrt(totc / float(H) + eps);
+
+  float sc = float(scalar[0]);
+  uint spans = H / STEP_SPAN;
+  j = 0;
+  for (uint blk = 0; blk < H; blk += 256u, ++j) {
+    uint c = blk + tid;
+    float v = 0.0f;
+    if (c < H) {
+      float upd = float(B(comb[j] * invc * float(post_ff[c])));
+      v = float(B(float(B(float(x[base + c]) + upd)) * sc));
+      x[base + c] = B(v);
+      scaled[base + c] = B(v * float(next[c]));
+    }
+    float2 q = lane < STEP_SPAN ? float2(v * v, 0.0f) : float2(0.0f, v * v);
+    q = simd_sum(q);
+    uint sp = (blk >> 4) + sg * 2u;
+    if (!lane && sp < spans) {
+      squares[row * spans + sp] = q.x;
+      if (sp + 1u < spans)
+        squares[row * spans + sp + 1u] = q.y;
+    }
+  }
+}
+
 #define GEMMA_FORMAT(NAME, BITS)                                               \
   GEMMA_OUT(NAME, BITS, 1, 2)                                                  \
   GEMMA_GEGLU(NAME, BITS, 1, 1)                                                \
   GEMMA_OUT(NAME##_rows, BITS, STEP_ROWS, 4)                                   \
   GEMMA_GEGLU(NAME##_rows, BITS, STEP_ROWS, 2)
+GEMMA_FORMAT(q3, 3)
 GEMMA_FORMAT(q4, 4)
+GEMMA_FORMAT(q5, 5)
+GEMMA_FORMAT(q6, 6)
 GEMMA_FORMAT(q8, 8)

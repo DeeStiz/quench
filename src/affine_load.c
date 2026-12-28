@@ -59,6 +59,9 @@ static int format(const qd_checkpoint *ck, const char *module, qd_affine *f, cha
                                         error, size)
                       : fail(error, size, "cannot read config.json");
   json_decref(config);
+  if (!status && f->lut)
+    status = fail(error, size, "%s uses lut4; CPU weight loader reads MLX affine codes only",
+                  module);
   f->table = QD_TYPE_BF16;
   return status;
 }

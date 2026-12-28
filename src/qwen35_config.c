@@ -91,7 +91,11 @@ static int format_of(const json_t *quantization, const char *module,
     *out = (qd_affine){.bits = (uint8_t)bits, .group = (uint16_t)group};
     return 0;
   }
-  return qd_affine_parse(quantization, module, NULL, out, error, size);
+  if (qd_affine_parse(quantization, module, NULL, out, error, size))
+    return -1;
+  if (out->lut)
+    return fail(error, size, "%s uses lut4; this adapter reads MLX affine codes", module);
+  return 0;
 }
 
 // Match the checkpoint reader's file precedence even when a folder holds
@@ -768,6 +772,8 @@ static int expect(checker *k, uint32_t dims, uint32_t d0, uint32_t d1,
     qd_affine f;
     if (format_of(k->quantization, module, &f, k->error, k->size))
       return -1;
+    if (dims == 3 && f.bits == 3u)
+      return fail(k->error, k->size, "%s: 3-bit expert banks are not supported yet", name);
     // The switch MLP stacks [N,K] matrices as [experts,N,K]. Only K is packed.
     uint32_t columns = want[dims - 1];
     if (dims == 3 && (t->dims != 3 || columns % f.group || t->shape[0] != d0 ||

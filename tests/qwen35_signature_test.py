@@ -107,14 +107,17 @@ def main():
     staged = (ROOT / "src" / "staged.metal").read_text().replace("\\\n", "\n")
     ggml = re.findall(r"X\(\d+, (\w+)\)", (ROOT / "src" / "ggml_types.h").read_text())
     expected = {}
-    for macro, extra_args in (("STAGED_ROWS_KERNEL", ""), ("STAGED_ROWS_GLU", ", ACTIVATION")):
-        body = re.search(rf"#define {macro}\(NAME, BITS, TABLE{extra_args}\)(.*?)\{{", staged,
-                         re.S).group(1)
+    for macro, params, call in (
+        ("STAGED_ROWS_KERNEL", "NAME, BITS, TABLE", r"(\w+), \d, File\w+"),
+        ("STAGED_ROWS_LUT4_KERNEL", "NAME, TABLE", r"(\w+), File\w+"),
+        ("STAGED_ROWS_GLU", "NAME, BITS, TABLE, ACTIVATION", r"(\w+), \d, File\w+, \w+"),
+    ):
+        body = re.search(rf"#define {macro}\({params}\)(.*?)\{{", staged, re.S).group(1)
         args = [a.strip() for a in body.split("(", 1)[1].split(",")]
         slots = [a for a in args if a.startswith("device")]
         shape = (len(slots), {i for i, a in enumerate(slots) if not a.startswith("device const")},
                  {i for i, a in enumerate(slots) if re.search(r"\b(File\w+|TABLE)\b", a)})
-        for name in re.findall(rf"^{macro}\((\w+), \d, File\w+(?:, \w+)?\)", staged, re.M):
+        for name in re.findall(rf"^{macro}\({call}\)", staged, re.M):
             expected[name] = shape
         # One for each type of ggml, from #define X(TYPE, NAME).
         for before, after in re.findall(rf"{macro}\((\w+)##NAME(?:##(\w+))?, GGML", staged):

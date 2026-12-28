@@ -26,11 +26,12 @@ struct json_t;
 typedef struct {
   uint8_t bits;   // 0: neither MLX affine nor packed; QD_TYPE_GGML + type: packed
   uint8_t table;  // type of .scales and .biases: QD_TYPE_BF16 or QD_TYPE_F16
-  uint16_t group; // inputs that share a scale and a bias
+  uint16_t group; // inputs that share a scale and a bias (32, 64 or 128)
+  uint8_t lut;    // 0: linear scale * q + bias; 1: 4-bit LUT4 scale * lut[q] + bias
 } qd_affine;
 
 // What the kernels read, for messages.
-#define QD_AFFINE_SUPPORTED "MLX affine 4, 5, 6 or 8-bit codes in groups of 64"
+#define QD_AFFINE_SUPPORTED "MLX affine 3, 4, 5, 6 or 8-bit codes in groups of 32, 64 or 128"
 
 // Columns of .weight, and of .scales and .biases, for a matrix of k inputs.
 static inline uint64_t qd_affine_words(qd_affine f, uint32_t k) {
@@ -40,7 +41,7 @@ static inline uint64_t qd_affine_groups(qd_affine f, uint32_t k) {
   return k / f.group;
 }
 static inline int qd_affine_equal(qd_affine a, qd_affine b) {
-  return a.bits == b.bits && a.table == b.table && a.group == b.group;
+  return a.bits == b.bits && a.table == b.table && a.group == b.group && a.lut == b.lut;
 }
 
 // The format of a matrix with a stored type of GGUF, all 0 for one without kernels.

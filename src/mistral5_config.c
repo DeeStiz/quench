@@ -1972,11 +1972,11 @@ static int mlx_load(const char *directory, const m5_config *c, const qd_checkpoi
     qd_affine f = {0};
     if (coded)
       st = qd_affine_parse(quantization, at.name, NULL, &f, error, size);
-    if (!st && coded && f.bits != 4 && f.bits != 8)
+    if (!st && coded && (f.lut || f.group != 64u || (f.bits != 4 && f.bits != 8)))
       st = fail(error, size,
-                "%s has %u-bit codes; NemoChonk's kernels read MLX affine 4 or 8-bit codes in "
-                "groups of 64",
-                at.name, f.bits);
+                "%s has %u-bit codes in groups of %u; NemoChonk's kernels read MLX affine 4 or "
+                "8-bit codes in groups of 64",
+                at.name, f.bits, f.group);
     if (!st && !coded && needs_codes(stem))
       st = fail(error, size,
                 "%s is not quantized; NemoChonk reads it as MLX affine 4 or 8-bit codes in groups "

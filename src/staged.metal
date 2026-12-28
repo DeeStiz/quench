@@ -177,6 +177,33 @@ inline void stage_affine(threadgroup B *dst, thread const uint *raw,
           values[j + c + per / 2] = B(v.y);
         }
       }
+    } else if constexpr (BITS == 3) {
+      uint bit = 3u * i, widx = bit >> 5, s = bit & 31u;
+      uint v24 = raw[widx] >> s;
+      if (s > 8u)
+        v24 |= raw[widx + 1u] << (32u - s);
+#pragma clang loop unroll(full)
+      for (uint p = 0; p < 4u; ++p) {
+        uint pair = ((v24 >> (6u * p)) & 7u) | (((v24 >> (6u * p + 3u)) & 7u) << 16);
+        half2 q = as_type<half2>(0x64006400u | pair) - 1024.0h;
+        float2 v = fma(float2(q), float2(scale), float2(bias));
+        values[2u * p] = B(v.x);
+        values[2u * p + 1u] = B(v.y);
+      }
+    } else if constexpr (BITS == 5 || BITS == 6) {
+      // Eight 5-bit (40 bits) or 6-bit (48 bits) codes always span at most two words.
+      uint bit = BITS * i, widx = bit >> 5, s = bit & 31u;
+      ulong bits64 = (ulong(raw[widx]) | (ulong(raw[widx + 1u]) << 32)) >> s;
+      constexpr uint MASK = (1u << BITS) - 1u;
+#pragma clang loop unroll(full)
+      for (uint p = 0; p < 4u; ++p) {
+        uint lo = uint(bits64 >> (2u * BITS * p)) & MASK;
+        uint hi = uint(bits64 >> (2u * BITS * p + BITS)) & MASK;
+        half2 q = as_type<half2>(0x64006400u | lo | (hi << 16)) - 1024.0h;
+        float2 v = fma(float2(q), float2(scale), float2(bias));
+        values[2u * p] = B(v.x);
+        values[2u * p + 1u] = B(v.y);
+      }
     } else {
 #pragma clang loop unroll(full)
       for (uint c = 0; c < 8; ++c)
@@ -230,12 +257,25 @@ inline void staged_accumulate(device const B *x, device const FileWord *codes,
     threadgroup B *dst = weights + (tile) * TILE + channel * STRIDE + shift;   \
     if constexpr (PACKED) {                                                    \
       _Pragma("clang loop unroll(full)")                                       \
-      for (uint i = 0; i < 32; i += 8) {                                       \
-        B8 values;                                                             \
+      for (uint p = 0; p < 2u; ++p) {                                          \
+        float sc = packed[p].scale, bi = packed[p].bias;                       \
         _Pragma("clang loop unroll(full)")                                     \
-        for (uint c = 0; c < 8; ++c)                                           \
-          values[c] = B(packed[i / 16].weight(i % 16 + c));                    \
-        *(threadgroup B8 *)(dst + i) = values;                                 \
+        for (uint w = 0; w < 4u; w += 2u) {                                    \
+          B8 values;                                                           \
+          _Pragma("clang loop unroll(full)")                                   \
+          for (uint j = 0; j < 2u; ++j) {                                      \
+            uint word = packed[p].codes[w + j];                                \
+            half2 even = as_type<half2>((word & 0x00ff00ffu) | 0x64006400u) - 1024.0h; \
+            half2 odd = as_type<half2>(((word >> 8) & 0x00ff00ffu) | 0x64006400u) - 1024.0h; \
+            float2 ve = fma(float2(even), float2(sc), float2(bi));             \
+            float2 vo = fma(float2(odd), float2(sc), float2(bi));              \
+            values[j * 4u + 0u] = B(ve.x);                                     \
+            values[j * 4u + 1u] = B(vo.x);                                     \
+            values[j * 4u + 2u] = B(ve.y);                                     \
+            values[j * 4u + 3u] = B(vo.y);                                     \
+          }                                                                    \
+          *(threadgroup B8 *)(dst + p * 16u + w * 4u) = values;                \
+        }                                                                      \
       }                                                                        \
     } else {                                                                   \
       stage_affine<BITS, 32>(dst, raw, scale, bias);                           \
@@ -431,11 +471,14 @@ inline void staged(device const B *x, device const FileWord *codes,
     staged<BITS, ROWS>(x, codes, scales, biases, out, owner, runs, p, weights, g,    \
                  sg, lane);                                                    \
   }
+STAGED_KERNEL(affine_staged_q3, 3, 64)
 STAGED_KERNEL(affine_staged_q4, 4, 64)
 STAGED_KERNEL(affine_staged_q8, 8, 64)
 STAGED_KERNEL(affine_staged_q6, 6, 64)
 STAGED_KERNEL(affine_staged_q5, 5, 64)
 STAGED_KERNEL(affine_staged_q4_rows128, 4, 128)
+STAGED_KERNEL(affine_staged_q5_rows128, 5, 128)
+STAGED_KERNEL(affine_staged_q6_rows128, 6, 128)
 STAGED_KERNEL(affine_staged_q8_rows128, 8, 128)
 #define X(TYPE, NAME) STAGED_KERNEL(affine_staged_##NAME, GGML + TYPE, 64)
 QD_GGML_TYPES(X)
@@ -532,15 +575,45 @@ inline void transpose_pair(thread uint2 &lo, thread uint2 &hi, uint lane) {
 }
 #endif
 
-// Short packed projections. One SIMD group covers 16 rows by 32 channels.
-// Each lane unpacks one contiguous 16-weight slice. The four lanes with
-// the same fragment y transpose their four BF16 vectors in registers,
-// avoiding the 64-row kernel's shared memory and threadgroup barriers.
+#ifndef QD_MMA_TILES
+inline void multiply_accumulate_half(thread F8 &c0, thread F8 &c1, B8 a, vec<half, 8> b0,
+                                     vec<half, 8> b1) {
+  constexpr auto spec =
+      matmul2d_descriptor(16, 32, 16, false, true, true,
+                          matmul2d_descriptor::mode::multiply_accumulate);
+  QD_TILE(spec, 16, true) op;
+  auto left = op.get_left_input_cooperative_tensor<B, half, float>();
+  auto right = op.get_right_input_cooperative_tensor<B, half, float>();
+  auto acc = mpp_accumulator(op, left, right);
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < 8; i++) {
+    left[i] = a[i];
+    right[i] = b0[i];
+    right[8 + i] = b1[i];
+    acc[i] = c0[i];
+    acc[8 + i] = c1[i];
+  }
+  op.run(left, right, acc);
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < 8; i++) {
+    c0[i] = acc[i];
+    c1[i] = acc[8 + i];
+  }
+}
+#endif
+
+// Short packed projections. Eight SIMD groups split K across 16 rows by 32
+// channels, using half weights (11-bit mantissa) and vectorized binary16 byte
+// unpack, then combine partials once in threadgroup memory.
 template <uint TYPE>
 inline void packed_short(device const B *x, device const FileWord *codes, device B *out,
-                         uint k, uint n, uint rows, uint col, uint lane) {
+                         uint k, uint n, uint rows, uint col, uint sg, uint lane,
+                         threadgroup float (*partial)[32][16]) {
 #ifdef QD_MMA_TILES
+  (void)partial;
   // Older GPUs already use exact 8x8 blocks. Keep the same accumulation order.
+  if (sg)
+    return;
   Affine<GGML + TYPE, FileBF16> w = {codes, nullptr, nullptr};
   for (uint c = 0; c < 32; c += 16)
     linear_blocks<2>(x, FirstRows{rows}, w, out, n, false, k, 64, 0, k, 0, 0, col + c, lane);
@@ -551,9 +624,10 @@ inline void packed_short(device const B *x, device const FileWord *codes, device
   device const B *lo = x + min(at.y, rows - 1) * k + at.x;
   device const B *hi = x + min(at.y + 8, rows - 1) * k + at.x;
   F8 acc0 = 0, acc1 = 0;
-  for (uint base = 0; base < k; base += 16) {
+  for (uint base = sg * 16u; base < k; base += 128u) {
     Packed16 slice = ggml_slice<TYPE>((device const uchar *)codes, channel * k + base);
-    B8 a, right[2];
+    B8 a;
+    vec<half, 8> right[2];
     B4 x0 = *(device const B4 *)(lo + base), x1 = *(device const B4 *)(hi + base);
 #pragma clang loop unroll(full)
     for (uint i = 0; i < 4; ++i) {
@@ -562,23 +636,48 @@ inline void packed_short(device const B *x, device const FileWord *codes, device
     }
     // Constant indices keep the fragments in registers. The two bits of
     // part occupy lane bits 0 and 3. After both exchanges, group i holds
-    // the four weights this lane needs from channel at.y + 8*i.
+    // the four half weights this lane needs from channel at.y + 8*i.
     uint2 group[4];
+    float sc = slice.scale, bi = slice.bias;
 #pragma clang loop unroll(full)
-    for (uint i = 0; i < 4; ++i)
-      group[i] = as_type<uint2>(B4(fma(slice.four(i), float4(slice.scale), float4(slice.bias))));
+    for (uint i = 0; i < 4; ++i) {
+      uint word = slice.codes[i];
+      half2 even = as_type<half2>((word & 0x00ff00ffu) | 0x64006400u) - 1024.0h;
+      half2 odd = as_type<half2>(((word >> 8) & 0x00ff00ffu) | 0x64006400u) - 1024.0h;
+      float2 ve = fma(float2(even), float2(sc), float2(bi));
+      float2 vo = fma(float2(odd), float2(sc), float2(bi));
+      group[i] = as_type<uint2>(half4(half(ve.x), half(vo.x), half(ve.y), half(vo.y)));
+    }
     transpose_pair<1>(group[0], group[1], lane);
     transpose_pair<1>(group[2], group[3], lane);
     transpose_pair<8>(group[0], group[2], lane);
     transpose_pair<8>(group[1], group[3], lane);
 #pragma clang loop unroll(full)
     for (uint i = 0; i < 4; ++i) {
-      B4 block = as_type<B4>(group[i]);
+      half4 block = as_type<half4>(group[i]);
 #pragma clang loop unroll(full)
       for (uint c = 0; c < 4; ++c)
         right[i >> 1][(i & 1) * 4 + c] = block[c];
     }
-    multiply_accumulate(acc0, acc1, a, right[0], right[1]);
+    multiply_accumulate_half(acc0, acc1, a, right[0], right[1]);
+  }
+  if (sg) {
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 8u; ++i) {
+      partial[sg - 1u][lane][i] = acc0[i];
+      partial[sg - 1u][lane][8u + i] = acc1[i];
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg)
+    return;
+#pragma clang loop unroll(full)
+  for (uint z = 0; z < 7u; ++z) {
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 8u; ++i) {
+      acc0[i] += partial[z][lane][i];
+      acc1[i] += partial[z][lane][8u + i];
+    }
   }
 #pragma clang loop unroll(full)
   for (uint h = 0; h < 2; ++h) {
@@ -599,8 +698,12 @@ inline void packed_short(device const B *x, device const FileWord *codes, device
   kernel void affine_short_rows_##NAME(                                        \
       device const B *x, device const FileWord *codes, device const B *,        \
       device const B *, device B *out, constant uint *p [[buffer(15)]],         \
-      uint g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) { \
-    packed_short<TYPE>(x, codes, out, p[0], p[1], p[4], g * 32u, lane);        \
+      uint g [[threadgroup_position_in_grid]],                                  \
+      uint sg [[simdgroup_index_in_threadgroup]],                               \
+      uint lane [[thread_index_in_simdgroup]]) {                                \
+    threadgroup float partial[7][32][16];                                       \
+    packed_short<TYPE>(x, codes, out, p[0], p[1], p[4], g * 32u, sg, lane,      \
+                       partial);                                                \
   }
 QD_GGML_TYPES(X)
 #undef X
@@ -617,10 +720,12 @@ QD_GGML_TYPES(X)
     staged_rows<BITS, LINEAR>(x, codes, scales, biases, y, p, weights, g, sg,  \
                               lane);                                           \
   }
+STAGED_ROWS_KERNEL(affine_staged_rows_q3, 3, FileBF16)
 STAGED_ROWS_KERNEL(affine_staged_rows_q4, 4, FileBF16)
 STAGED_ROWS_KERNEL(affine_staged_rows_q5, 5, FileBF16)
 STAGED_ROWS_KERNEL(affine_staged_rows_q6, 6, FileBF16)
 STAGED_ROWS_KERNEL(affine_staged_rows_q8, 8, FileBF16)
+STAGED_ROWS_KERNEL(affine_staged_rows_q3_f16, 3, FileF16)
 STAGED_ROWS_KERNEL(affine_staged_rows_q4_f16, 4, FileF16)
 STAGED_ROWS_KERNEL(affine_staged_rows_q5_f16, 5, FileF16)
 STAGED_ROWS_KERNEL(affine_staged_rows_q6_f16, 6, FileF16)
@@ -628,6 +733,196 @@ STAGED_ROWS_KERNEL(affine_staged_rows_q8_f16, 8, FileF16)
 #define X(TYPE, NAME) STAGED_ROWS_KERNEL(affine_staged_rows_##NAME, GGML + TYPE, FileBF16)
 QD_GGML_TYPES(X)
 #undef X
+
+// Staged 64x64 tiled prefill for non-uniform 4-bit LUT4 (w = scale * lut[q] + bias).
+#ifdef QD_MMA_TILES
+struct Lut4Slice {
+  uint raw[2];
+  float scale, bias;
+  const thread float *book;
+  float weight(uint i) const thread {
+    return fma(book[(raw[i >> 3] >> ((i & 7u) * 4u)) & 15u], scale, bias);
+  }
+};
+
+template <typename TABLE> struct Lut4Weight {
+  device const FileWord *codes;
+  device const TABLE *scales;
+  device const TABLE *biases;
+  const thread float *book;
+  Lut4Slice slice(uint index, uint group) const {
+    device const FileWord *w = codes + (index >> 3);
+    return {{w[0], w[1]}, float(scales[index >> ctz(group)]),
+            float(biases[index >> ctz(group)]), book};
+  }
+};
+#endif
+
+template <typename TABLE>
+inline void staged_rows_lut4(device const B *x, device const FileWord *codes,
+                             device const TABLE *scales,
+                             device const TABLE *biases,
+                             device const TABLE *lut, device B *y,
+                             constant uint *p, threadgroup B *weights,
+                             uint3 g, uint sg, uint lane) {
+  uint k = p[0], m = p[2], group = p[3];
+  uint col = g.x * 64u, row = g.y * 64u, limit = min(64u, m - row);
+  float book[16];
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < 16u; ++i)
+    book[i] = float(lut[i]);
+#ifdef QD_MMA_TILES
+  Lut4Weight<TABLE> w = {codes, scales, biases, book};
+  uint2 at = block_coord(lane);
+  uint c_col = col + sg * 16u;
+#define PASS(N)                                                                \
+  {                                                                            \
+    simdgroup_float8x8 sums[2][N];                                             \
+    accumulate_blocks(x, FirstRows{m}, row + done * 8u, w, c_col + at.y, w,    \
+                      c_col + 8u + at.y, k, group, 0u, k, at, sums[0],         \
+                      sums[1]);                                                \
+    _Pragma("clang loop unroll(full)")                                         \
+    for (uint r = 0; r < N; ++r)                                               \
+      _Pragma("clang loop unroll(full)")                                       \
+      for (uint e = 0; e < 2u; ++e) {                                          \
+        uint to = row + (done + r) * 8u + at.x + e;                            \
+        if (to >= m)                                                           \
+          continue;                                                            \
+        _Pragma("clang loop unroll(full)")                                     \
+        for (uint c = 0; c < 2u; ++c)                                          \
+          y[ulong(to) * p[4] + p[5] + c_col + c * 8u + at.y] =                 \
+              B(sums[c][r].thread_elements()[e]);                              \
+      }                                                                        \
+  }
+  BLOCK_PASSES((limit + 7u) / 8u, PASS)
+#undef PASS
+  (void)weights;
+#else
+  uint index = sg * 32u + lane, channel = index >> 1, shift = (index & 1u) * 32u;
+  uint value = (col + channel) * k + shift;
+  uint raw[4];
+  float scale, bias;
+#define LUT4_FETCH(first)                                                      \
+  {                                                                            \
+    device const FileWord *word = codes + ((value + (first)) >> 3);            \
+    raw[0] = word[0]; raw[1] = word[1]; raw[2] = word[2]; raw[3] = word[3];    \
+    scale = float(scales[(value + (first)) >> ctz(group)]);                    \
+    bias = float(biases[(value + (first)) >> ctz(group)]);                     \
+  }
+#define LUT4_STORE(tile)                                                       \
+  {                                                                            \
+    threadgroup B *dst = weights + (tile) * TILE + channel * STRIDE + shift;   \
+    _Pragma("clang loop unroll(full)")                                         \
+    for (uint w = 0; w < 4u; ++w) {                                            \
+      uint word = raw[w];                                                      \
+      B8 vals;                                                                 \
+      _Pragma("clang loop unroll(full)")                                       \
+      for (uint c = 0; c < 8u; ++c)                                            \
+        vals[c] = B(fma(book[(word >> (4u * c)) & 15u], scale, bias));         \
+      *(threadgroup B8 *)(dst + w * 8u) = vals;                                \
+    }                                                                          \
+  }
+  uint2 at = fragment_coord(lane);
+  bool active = sg * 16u < limit;
+  uint input_row = active ? row + sg * 16u + at.y : 0u;
+  device const B *x0 = x + ulong(min(input_row, m - 1u)) * k + at.x;
+  device const B *x1 = x + ulong(min(input_row + 8u, m - 1u)) * k + at.x;
+  B4 current[4][2], next[4][2];
+  F8 acc[4];
+#pragma clang loop unroll(full)
+  for (uint j = 0; j < 4u; ++j)
+    acc[j] = F8(0);
+  LUT4_FETCH(0u)
+  LUT4_STORE(0u)
+  if (active) {
+#pragma clang loop unroll(full)
+    for (uint s = 0; s < 4u; ++s) {
+      current[s][0] = *(device const B4 *)(x0 + s * 16u);
+      current[s][1] = *(device const B4 *)(x1 + s * 16u);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint first = 0, step = 0; first < k; first += 64u, ++step) {
+    bool more = first + 64u < k;
+    if (more)
+      LUT4_FETCH(first + 64u)
+    if (active) {
+      uint ahead = more ? first + 64u : first;
+#pragma clang loop unroll(full)
+      for (uint s = 0; s < 4u; ++s) {
+        next[s][0] = *(device const B4 *)(x0 + ahead + s * 16u);
+        next[s][1] = *(device const B4 *)(x1 + ahead + s * 16u);
+      }
+      threadgroup const B *tile = weights + (step & 1u) * TILE + at.y * STRIDE + at.x;
+#pragma clang loop unroll(full)
+      for (uint s = 0; s < 4u; ++s) {
+        B8 a;
+#pragma clang loop unroll(full)
+        for (uint c = 0; c < 4u; ++c) {
+          a[c] = current[s][0][c];
+          a[4u + c] = current[s][1][c];
+        }
+#pragma clang loop unroll(full)
+        for (uint j = 0; j < 4u; j += 2u) {
+          threadgroup const B *w0 = tile + j * 16u * STRIDE + s * 16u;
+          threadgroup const B *w1 = w0 + 16u * STRIDE;
+          B8 b0, b1;
+#pragma clang loop unroll(full)
+          for (uint h = 0; h < 2u; ++h) {
+            B4 u0 = *(threadgroup const B4 *)(w0 + h * 8u * STRIDE);
+            B4 u1 = *(threadgroup const B4 *)(w1 + h * 8u * STRIDE);
+#pragma clang loop unroll(full)
+            for (uint c = 0; c < 4u; ++c) {
+              b0[h * 4u + c] = u0[c];
+              b1[h * 4u + c] = u1[c];
+            }
+          }
+          multiply_accumulate(acc[j], acc[j + 1u], a, b0, b1);
+        }
+      }
+#pragma clang loop unroll(full)
+      for (uint s = 0; s < 4u; ++s) {
+        current[s][0] = next[s][0];
+        current[s][1] = next[s][1];
+      }
+    }
+    if (more)
+      LUT4_STORE((step + 1u) & 1u)
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+#undef LUT4_FETCH
+#undef LUT4_STORE
+  if (!active)
+    return;
+#pragma clang loop unroll(full)
+  for (uint h = 0; h < 2u; ++h) {
+    uint r = row + sg * 16u + at.y + h * 8u;
+    if (r >= m)
+      continue;
+    device B *out = y + ulong(r) * p[4] + p[5] + col + at.x;
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < 4u; ++j)
+#pragma clang loop unroll(full)
+      for (uint c = 0; c < 4u; ++c)
+        out[j * 16u + c] = B(acc[j][h * 4u + c]);
+  }
+#endif
+}
+
+#define STAGED_ROWS_LUT4_KERNEL(NAME, TABLE)                                   \
+  kernel void NAME(device const B *x, device const FileWord *codes,            \
+                   device const TABLE *scales, device const TABLE *biases,     \
+                   device const TABLE *lut, device B *y,                       \
+                   constant uint *p [[buffer(15)]],                            \
+                   uint3 g [[threadgroup_position_in_grid]],                   \
+                   uint sg [[simdgroup_index_in_threadgroup]],                 \
+                   uint lane [[thread_index_in_simdgroup]]) {                  \
+    threadgroup B weights[2 * TILE];                                           \
+    staged_rows_lut4<TABLE>(x, codes, scales, biases, lut, y, p, weights, g,   \
+                            sg, lane);                                         \
+  }
+STAGED_ROWS_LUT4_KERNEL(affine_staged_rows_lut4, FileBF16)
+STAGED_ROWS_LUT4_KERNEL(affine_staged_rows_lut4_f16, FileF16)
 
 #define STAGED_ROWS_GLU(NAME, BITS, TABLE, ACTIVATION)                         \
   kernel void NAME(device const B *x, device const FileWord *codes,            \
@@ -644,14 +939,17 @@ QD_GGML_TYPES(X)
     staged_rows<BITS, ACTIVATION>(x, codes, scales, biases, y, p, weights, g,  \
                                   sg, lane, up_codes, up_scales, up_biases);   \
   }
+STAGED_ROWS_GLU(affine_staged_rows_q3_glu, 3, FileBF16, GLU_BF16)
 STAGED_ROWS_GLU(affine_staged_rows_q4_glu, 4, FileBF16, GLU_BF16)
 STAGED_ROWS_GLU(affine_staged_rows_q5_glu, 5, FileBF16, GLU_BF16)
 STAGED_ROWS_GLU(affine_staged_rows_q6_glu, 6, FileBF16, GLU_BF16)
 STAGED_ROWS_GLU(affine_staged_rows_q8_glu, 8, FileBF16, GLU_BF16)
+STAGED_ROWS_GLU(affine_staged_rows_q3_swiglu, 3, FileBF16, GLU_FP32)
 STAGED_ROWS_GLU(affine_staged_rows_q4_swiglu, 4, FileBF16, GLU_FP32)
 STAGED_ROWS_GLU(affine_staged_rows_q5_swiglu, 5, FileBF16, GLU_FP32)
 STAGED_ROWS_GLU(affine_staged_rows_q6_swiglu, 6, FileBF16, GLU_FP32)
 STAGED_ROWS_GLU(affine_staged_rows_q8_swiglu, 8, FileBF16, GLU_FP32)
+STAGED_ROWS_GLU(affine_staged_rows_q3_swiglu_f16, 3, FileF16, GLU_FP32)
 STAGED_ROWS_GLU(affine_staged_rows_q4_swiglu_f16, 4, FileF16, GLU_FP32)
 STAGED_ROWS_GLU(affine_staged_rows_q5_swiglu_f16, 5, FileF16, GLU_FP32)
 STAGED_ROWS_GLU(affine_staged_rows_q6_swiglu_f16, 6, FileF16, GLU_FP32)
@@ -999,6 +1297,7 @@ kernel void affine_staged_glu_dual32(
       device const uint *, device const FileWord *, device const FileBF16 *,  \
       device const FileBF16 *, device const uint *, constant uint *, uint3,   \
       uint, uint);
+DUAL_GLU("affine_staged_q3_glu_dual32", 3, 3, false)
 DUAL_GLU("affine_staged_q4_glu_dual32", 4, 4, false)
 DUAL_GLU("affine_staged_q4_glu_dense32", 4, 4, false, true)
 DUAL_GLU("affine_staged_q5_glu_dual32", 5, 5, false)
@@ -1007,10 +1306,11 @@ DUAL_GLU("affine_staged_q8_glu_dual32", 8, 8, false)
 DUAL_GLU("affine_staged_q4_glu_dual32_geglu", 4, 4, true)
 #define DUAL_GEGLU(GATE, UP)                                                  \
   DUAL_GLU("affine_staged_q" #GATE "_q" #UP "_glu_dual32_geglu", GATE, UP, true)
-DUAL_GEGLU(4, 5) DUAL_GEGLU(4, 6) DUAL_GEGLU(4, 8)
-DUAL_GEGLU(5, 4) DUAL_GEGLU(5, 5) DUAL_GEGLU(5, 6) DUAL_GEGLU(5, 8)
-DUAL_GEGLU(6, 4) DUAL_GEGLU(6, 5) DUAL_GEGLU(6, 6) DUAL_GEGLU(6, 8)
-DUAL_GEGLU(8, 4) DUAL_GEGLU(8, 5) DUAL_GEGLU(8, 6) DUAL_GEGLU(8, 8)
+DUAL_GEGLU(3, 3) DUAL_GEGLU(3, 4) DUAL_GEGLU(3, 5) DUAL_GEGLU(3, 6) DUAL_GEGLU(3, 8)
+DUAL_GEGLU(4, 3) DUAL_GEGLU(4, 5) DUAL_GEGLU(4, 6) DUAL_GEGLU(4, 8)
+DUAL_GEGLU(5, 3) DUAL_GEGLU(5, 4) DUAL_GEGLU(5, 5) DUAL_GEGLU(5, 6) DUAL_GEGLU(5, 8)
+DUAL_GEGLU(6, 3) DUAL_GEGLU(6, 4) DUAL_GEGLU(6, 5) DUAL_GEGLU(6, 6) DUAL_GEGLU(6, 8)
+DUAL_GEGLU(8, 3) DUAL_GEGLU(8, 4) DUAL_GEGLU(8, 5) DUAL_GEGLU(8, 6) DUAL_GEGLU(8, 8)
 #undef DUAL_GEGLU
 #define X(TYPE, NAME) DUAL_GLU("affine_staged_" #NAME "_glu_dual32", GGML + TYPE, GGML + TYPE, false)
 QD_GGML_TYPES(X)

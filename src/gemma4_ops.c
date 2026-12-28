@@ -8,31 +8,34 @@
 #define BIT(n) (1u << (n))
 #define B(...) ((const uint32_t[]){__VA_ARGS__})
 
-// Kernels by code width, in the order 4, 5, 6 and 8 bits.
-enum { WIDTHS = 4 };
+// Kernels by code width, in the order 3, 4, 5, 6 and 8 bits.
+enum { WIDTHS = 5 };
 static int width(uint32_t bits) {
-  return bits >= 4u && bits <= 6u ? (int)bits - 4 : bits == 8u ? 3 : -1;
+  return bits >= 3u && bits <= 6u ? (int)bits - 3 : bits == 8u ? 4 : -1;
 }
 
 #define GLU(GATE, UP) "affine_staged_q" #GATE "_q" #UP "_glu_dual32_geglu"
 static const char *const glu[WIDTHS][WIDTHS] = {
-    {"affine_staged_q4_glu_dual32_geglu", GLU(4, 5), GLU(4, 6), GLU(4, 8)},
-    {GLU(5, 4), GLU(5, 5), GLU(5, 6), GLU(5, 8)},
-    {GLU(6, 4), GLU(6, 5), GLU(6, 6), GLU(6, 8)},
-    {GLU(8, 4), GLU(8, 5), GLU(8, 6), GLU(8, 8)},
+    {GLU(3, 3), GLU(3, 4), GLU(3, 5), GLU(3, 6), GLU(3, 8)},
+    {GLU(4, 3), "affine_staged_q4_glu_dual32_geglu", GLU(4, 5), GLU(4, 6), GLU(4, 8)},
+    {GLU(5, 3), GLU(5, 4), GLU(5, 5), GLU(5, 6), GLU(5, 8)},
+    {GLU(6, 3), GLU(6, 4), GLU(6, 5), GLU(6, 6), GLU(6, 8)},
+    {GLU(8, 3), GLU(8, 4), GLU(8, 5), GLU(8, 6), GLU(8, 8)},
 };
 #define ROWS(GATE, UP) "gemma4_moe_geglu_q" #GATE "_q" #UP
 static const char *const expert_glu[WIDTHS][WIDTHS] = {
-    {ROWS(4, 4), ROWS(4, 5), ROWS(4, 6), ROWS(4, 8)},
-    {ROWS(5, 4), ROWS(5, 5), ROWS(5, 6), ROWS(5, 8)},
-    {ROWS(6, 4), ROWS(6, 5), ROWS(6, 6), ROWS(6, 8)},
-    {ROWS(8, 4), ROWS(8, 5), ROWS(8, 6), ROWS(8, 8)},
+    {ROWS(3, 3), ROWS(3, 4), ROWS(3, 5), ROWS(3, 6), ROWS(3, 8)},
+    {ROWS(4, 3), ROWS(4, 4), ROWS(4, 5), ROWS(4, 6), ROWS(4, 8)},
+    {ROWS(5, 3), ROWS(5, 4), ROWS(5, 5), ROWS(5, 6), ROWS(5, 8)},
+    {ROWS(6, 3), ROWS(6, 4), ROWS(6, 5), ROWS(6, 6), ROWS(6, 8)},
+    {ROWS(8, 3), ROWS(8, 4), ROWS(8, 5), ROWS(8, 6), ROWS(8, 8)},
 };
 static const char *const expert_down[WIDTHS] = {
-    "gemma4_moe_down_q4", "gemma4_moe_down_q5", "gemma4_moe_down_q6",
+    "gemma4_moe_down_q3", "gemma4_moe_down_q4", "gemma4_moe_down_q5", "gemma4_moe_down_q6",
     "gemma4_moe_down_q8"};
-static const char *const staged[WIDTHS] = {"affine_staged_q4", "affine_staged_q5",
-                                           "affine_staged_q6", "affine_staged_q8"};
+static const char *const staged[WIDTHS] = {"affine_staged_q3", "affine_staged_q4",
+                                           "affine_staged_q5", "affine_staged_q6",
+                                           "affine_staged_q8"};
 
 #define TABLES (BIT(1) | BIT(2) | BIT(3))
 #define GLUS(NAME) {NAME, 11, BIT(4), TABLES | BIT(7) | BIT(8) | BIT(9)}
@@ -41,16 +44,19 @@ static const char *const staged[WIDTHS] = {"affine_staged_q4", "affine_staged_q5
 #define EXPERT_DOWN(BITS)                                                      \
   {"gemma4_moe_down_q" #BITS, 7, BIT(6), BIT(3) | BIT(4) | BIT(5)}
 static const qd_signature signatures[] = {
-    GLUS("affine_staged_q4_glu_dual32_geglu"),
+    GLUS(GLU(3, 3)), GLUS(GLU(3, 4)), GLUS(GLU(3, 5)), GLUS(GLU(3, 6)), GLUS(GLU(3, 8)),
+    GLUS(GLU(4, 3)), GLUS("affine_staged_q4_glu_dual32_geglu"),
     GLUS(GLU(4, 5)), GLUS(GLU(4, 6)), GLUS(GLU(4, 8)),
-    GLUS(GLU(5, 4)), GLUS(GLU(5, 5)), GLUS(GLU(5, 6)), GLUS(GLU(5, 8)),
-    GLUS(GLU(6, 4)), GLUS(GLU(6, 5)), GLUS(GLU(6, 6)), GLUS(GLU(6, 8)),
-    GLUS(GLU(8, 4)), GLUS(GLU(8, 5)), GLUS(GLU(8, 6)), GLUS(GLU(8, 8)),
-    EXPERT_GLU(4, 4), EXPERT_GLU(4, 5), EXPERT_GLU(4, 6), EXPERT_GLU(4, 8),
-    EXPERT_GLU(5, 4), EXPERT_GLU(5, 5), EXPERT_GLU(5, 6), EXPERT_GLU(5, 8),
-    EXPERT_GLU(6, 4), EXPERT_GLU(6, 5), EXPERT_GLU(6, 6), EXPERT_GLU(6, 8),
-    EXPERT_GLU(8, 4), EXPERT_GLU(8, 5), EXPERT_GLU(8, 6), EXPERT_GLU(8, 8),
-    EXPERT_DOWN(4), EXPERT_DOWN(5), EXPERT_DOWN(6), EXPERT_DOWN(8),
+    GLUS(GLU(5, 3)), GLUS(GLU(5, 4)), GLUS(GLU(5, 5)), GLUS(GLU(5, 6)), GLUS(GLU(5, 8)),
+    GLUS(GLU(6, 3)), GLUS(GLU(6, 4)), GLUS(GLU(6, 5)), GLUS(GLU(6, 6)), GLUS(GLU(6, 8)),
+    GLUS(GLU(8, 3)), GLUS(GLU(8, 4)), GLUS(GLU(8, 5)), GLUS(GLU(8, 6)), GLUS(GLU(8, 8)),
+    EXPERT_GLU(3, 3), EXPERT_GLU(3, 4), EXPERT_GLU(3, 5), EXPERT_GLU(3, 6), EXPERT_GLU(3, 8),
+    EXPERT_GLU(4, 3), EXPERT_GLU(4, 4), EXPERT_GLU(4, 5), EXPERT_GLU(4, 6), EXPERT_GLU(4, 8),
+    EXPERT_GLU(5, 3), EXPERT_GLU(5, 4), EXPERT_GLU(5, 5), EXPERT_GLU(5, 6), EXPERT_GLU(5, 8),
+    EXPERT_GLU(6, 3), EXPERT_GLU(6, 4), EXPERT_GLU(6, 5), EXPERT_GLU(6, 6), EXPERT_GLU(6, 8),
+    EXPERT_GLU(8, 3), EXPERT_GLU(8, 4), EXPERT_GLU(8, 5), EXPERT_GLU(8, 6), EXPERT_GLU(8, 8),
+    EXPERT_DOWN(3), EXPERT_DOWN(4), EXPERT_DOWN(5), EXPERT_DOWN(6), EXPERT_DOWN(8),
+    {"gemma4_moe_route", 4, BIT(2) | BIT(3), 0},
 };
 
 int gemma4_ops_register(void) {
@@ -161,10 +167,10 @@ void gemma4_expert_rows(qd_graph *g, const gemma4_moe_layer *l, uint32_t x,
   qd_emit(g, expert_glu[gate][up],
           B(x, ids, l->gate.weight, l->gate.scales, l->gate.biases,
             l->up.weight, l->up.scales, l->up.biases, mid),
-          9, B(H, MF, K), 3, (MF + 3u) / 4u, m * K, 1, 128);
+          9, B(H, MF, K, l->gate.group, l->up.group), 5, (MF + 3u) / 4u, m * K, 1, 128);
   qd_emit(g, expert_down[down],
           B(mid, ids, weights, l->down.weight, l->down.scales, l->down.biases, y),
-          7, B(H, MF, K), 3, (H + 3u) / 4u, m, 1, 128);
+          7, B(H, MF, K, l->down.group), 4, (H + 3u) / 4u, m, 1, 128);
 }
 
 void gemma4_expert_groups(qd_graph *g, const gemma4_moe_layer *l, uint32_t x,

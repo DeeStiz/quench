@@ -22,7 +22,7 @@ static const qd_signature adapter[] = {
 static gemma4_config config;
 static gemma4_roles roles;
 static const gemma4_step_buffers buffers = {
-    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, {17, {18, 19, 20, 4, 64}, 21}};
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, {17, {18, 19, 20, 4, 64}, 21}, NULL};
 static qd_op one[MAX_OPS], block[MAX_OPS];
 
 static uint32_t handle = 100;
@@ -202,15 +202,21 @@ static void check_formats(void) {
   l->down.bits = 8; // each projection picks its own kernel
   assert(gemma4_step_formats(&config, &roles));
   build(one, 0, 1, 0);
-  l->down.bits = 6; // no decode kernel
+  l->down.bits = 6; // 3/5/6-bit supported on fused decode steps
+  assert(gemma4_step_formats(&config, &roles));
+  l->down.bits = 7; // unsupported width
   assert(!gemma4_step_formats(&config, &roles));
   l->down.bits = 4;
   l->gate.bits = 8; // gate and up share a kernel
   assert(!gemma4_step_formats(&config, &roles));
   l->gate.bits = 4;
   config.enable_moe = 1;
+  config.moe_ff = 704;
+  assert(gemma4_step_shapes(&config));
+  config.moe_ff = 700; // not a multiple of 16
   assert(!gemma4_step_shapes(&config) && !gemma4_step_formats(&config, &roles));
   config.enable_moe = 0;
+  config.moe_ff = 0;
   assert(gemma4_step_part_bytes(&config, 8) == 8ull * 16 * 64 * 514 * 4);
 }
 
@@ -260,7 +266,7 @@ static void check_small(void) {
       ++same;
     assert(same == m - 1 || same == m); // all but the greedy pick
   }
-  roles.layers[20].input_gate.bits = 6;
+  roles.layers[20].input_gate.bits = 7;
   assert(!gemma4_step_formats(&config, &roles));
   roles.layers[20].input_gate.bits = 4;
 }
