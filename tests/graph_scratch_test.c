@@ -568,13 +568,17 @@ static void qwen35_exl3_moe(void) {
   const uint32_t sizes[] = {1, Q35_VERIFY_ROWS, 512};
   for (unsigned i = 0; i < 3; ++i) {
     int head = i == 0 ? Q35_STEP : i == 1 ? Q35_VERIFY : 1;
+    int grouped = sizes[i] >= 16u;
     assert(!q35_forward_build(g, 0, sizes[i], head, ops, Q35_MAX_OPS, &count));
     assert(kernels(count, "expert_route_softmax") == layers);
-    assert(kernels(count, "exl3_expert_product") == 3 * layers);
-    assert(kernels(count, "ink_moe_combine_slots") == layers);
-    assert(kernels(count, "decoder_f16_linear") == 2 * layers + 2 * (layers * 3 / 4));
+    assert(kernels(count, grouped ? "exl3_expert_product_grouped" : "exl3_expert_product") ==
+           3 * layers);
+    assert(kernels(count, grouped ? "exl3_expert_combine_grouped" : "ink_moe_combine_slots") ==
+           layers);
+    assert(kernels(count, sizes[i] >= 9u ? "decoder_f16_linear_nax" : "decoder_f16_linear") ==
+           2 * layers + 2 * (layers * 3 / 4));
     assert(kernels(count, "q35_gate_mul") == layers + layers / 4);
-    assert(!kernels(count, "expert_plan") && g->scratch.bytes == bytes);
+    assert(kernels(count, "expert_plan") == (grouped ? layers : 0) && g->scratch.bytes == bytes);
   }
   assert(!q35_forward_rollback(g, 3, ops, Q35_MAX_OPS, &count));
   assert(!kernels(count, "exl3_expert_product") && g->scratch.bytes == bytes);

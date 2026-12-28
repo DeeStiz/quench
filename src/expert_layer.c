@@ -27,7 +27,6 @@ static const qd_signature k_signatures[] = {
 #define X(TYPE, NAME) {"expert_glu_" #NAME, 10, BIT(9), 0}, {"expert_down_" #NAME, 7, BIT(6), 0},
     QD_GGML_TYPES(X)
 #undef X
-    {"expert_plan", 5, BIT(1) | BIT(2) | BIT(3) | BIT(4), 0},
     {"expert_combine", 4, BIT(3), 0},
 };
 
@@ -68,12 +67,16 @@ int qd_expert_take_chunk(qd_expert_work *w, const qd_expert_shape *e, qd_scratch
   w->ids = TAKE(slots * 4ull);
   w->weights = TAKE(slots * 4ull);
   if (e->exl3) {
-    // Gate and up share a token row, but each slot has different factors.
-    // After SwiGLU the down projection can reuse the up output.
-    uint64_t count = (uint64_t)slots * (e->hidden > e->inter ? e->hidden : e->inter);
+    // Gate and up share a token row, while each expert has its own factors.
+    // Prompt chunks (16+ rows) group slots by expert onto 64x64 NAX tiles.
+    uint64_t count = packed * (e->hidden > e->inter ? e->hidden : e->inter);
     w->rot = TAKE(count * 4u);
     w->dots = TAKE(count * 4u);
-    w->mid = TAKE((uint64_t)slots * e->inter * 2u);
+    w->mid = TAKE(packed * e->inter * 2u);
+    w->pos = TAKE(slots * 4ull);
+    w->owner = TAKE(packed / 16u * 4u);
+    w->runs = TAKE((1u + qd_expert_runs(slots, e->experts)) * 4ull);
+    w->source = TAKE(packed * 4u);
     w->packed = TAKE(count * 2u);
     w->out = TAKE((uint64_t)rows * e->hidden * 2u);
     return failed ? -1 : 0;
@@ -176,6 +179,17 @@ static void exl3_slots(qd_graph *g, const qd_expert_work *w, qd_matrix m, uint32
   EMIT(g, "exl3_expert_output", B(w->dots, m.biases, w->ids, y), B(N), N / 128, slots, 1, 128);
 }
 
+static void exl3_slots_grouped(qd_graph *g, const qd_expert_work *w, qd_matrix m, uint32_t offsets,
+                               uint32_t x, uint32_t y, uint32_t K, uint32_t N, uint32_t runs,
+                               uint32_t expand) {
+  EMIT(g, "exl3_expert_input_grouped", B(x, m.scales, w->owner, w->runs, w->source, w->rot),
+       B(K, expand), K / 128, runs, 1, 128);
+  EMIT(g, "exl3_expert_product_grouped", B(w->rot, m.weight, w->owner, w->runs, offsets, w->dots),
+       B(K, N), N / 64, runs, 1, 128);
+  EMIT(g, "exl3_expert_output_grouped", B(w->dots, m.biases, w->owner, w->runs, y), B(N),
+       N / 128, runs, 1, 128);
+}
+
 void qd_expert_chunk_route(qd_graph *g, const qd_expert_shape *e, const qd_expert_layer *l,
                            const qd_expert_work *w, uint32_t x, uint32_t rows) {
   uint32_t slots = rows * e->top_k;
@@ -207,6 +221,18 @@ void qd_expert_chunk(qd_graph *g, const qd_expert_shape *e, const qd_expert_laye
   if (e->exl3) {
     qd_exl3_project(g, l->router, x, w->scores, H, e->experts, rows, w->rot, w->dots);
     route(g, e, l, w, rows);
+    if (rows >= 16u) {
+      uint32_t packed = qd_expert_rows(slots, e->experts);
+      uint32_t runs = qd_expert_runs(slots, e->experts);
+      qd_expert_plan(g, w->ids, w->pos, w->owner, w->runs, w->source, slots, e->experts, e->top_k);
+      exl3_slots_grouped(g, w, l->gate, l->offsets[0], x, w->mid, H, F, runs, 1);
+      exl3_slots_grouped(g, w, l->up, l->offsets[1], x, w->packed, H, F, runs, 1);
+      qd_op_swiglu(g, w->mid, w->packed, w->mid, packed * F);
+      exl3_slots_grouped(g, w, l->down, l->offsets[2], w->mid, w->packed, F, H, runs, 0);
+      EMIT(g, "exl3_expert_combine_grouped", B(w->packed, w->pos, w->weights, w->out),
+           B(H, e->top_k, rows), up(rows * (H / 4u), 256u), 1, 1, 256);
+      return;
+    }
     exl3_slots(g, w, l->gate, l->offsets[0], x, w->mid, H, F, slots, 1);
     exl3_slots(g, w, l->up, l->offsets[1], x, w->packed, H, F, slots, 1);
     qd_op_swiglu(g, w->mid, w->packed, w->mid, slots * F);

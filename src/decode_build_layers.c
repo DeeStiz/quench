@@ -169,6 +169,12 @@ static uint32_t trellis_linear(qd_model *m, uint32_t x, const affine *a,
   return y;
 }
 
+static const char *const exl3_row_kernels[9] = {
+    [1] = "exl3_product",    [2] = "exl3_product_r2", [3] = "exl3_product_r3",
+    [4] = "exl3_product_r4", [5] = "exl3_product_r5", [6] = "exl3_product_r6",
+    [7] = "exl3_product_r7", [8] = "exl3_product_r8",
+};
+
 // EXL3 keeps one rotation and one FP32 product per selected expert. The
 // routed gate and up read a token row eight times, each with a different
 // expert's factors. The down projection already has one row per slot.
@@ -180,7 +186,11 @@ static uint32_t exl3_linear(qd_model *m, const affine *a, uint32_t x, uint32_t r
   if (!out)
     out = qd_db_alloc(m, (uint64_t)tile_rows(rows) * n * 2);
   if (a->plain == QD_TYPE_F16) {
-    OP(m, "decoder_f16_linear", B(x, a->w, out), P(k, n), (n + 3) / 4, rows, 1, 128);
+    if (rows >= 9u && k % 16u == 0u)
+      OP(m, "decoder_f16_linear_nax", B(x, a->w, out), P(k, n, rows),
+         (n + 63u) / 64u, (rows + 63u) / 64u, 1, 128);
+    else
+      OP(m, "decoder_f16_linear", B(x, a->w, out), P(k, n), (n + 3) / 4, rows, 1, 128);
   } else if (a->plain == QD_TYPE_BF16) {
     OP(m, "skinny", B(x, a->w, out), P(k, n), n, rows, 1, 32);
   } else {
@@ -193,11 +203,32 @@ static uint32_t exl3_linear(qd_model *m, const affine *a, uint32_t x, uint32_t r
       OP(m, "exl3_expert_output", B(dots, a->b, ids, out), P(n), n / 128, rows, 1, 128);
     } else {
       OP(m, "exl3_input", B(x, a->s, rot), P(k), k / 128, rows, 1, 128);
-      OP(m, "exl3_product", B(rot, a->w, dots), P(k, n, a->exl3_bits2, a->book),
-         n / 16, rows, 1, 128);
+      if (rows <= 8u) {
+        OP(m, exl3_row_kernels[rows], B(rot, a->w, dots), P(k, n, a->exl3_bits2, a->book),
+           n / 16, 1, 1, 128);
+      } else {
+        OP(m, "exl3_product_nax", B(rot, a->w, dots), P(k, n, a->exl3_bits2, a->book, rows),
+           n / 64, (rows + 63u) / 64u, 1, 128);
+      }
       OP(m, "exl3_output", B(dots, a->b, out), P(n), n / 128, rows, 1, 128);
     }
   }
+  return out;
+}
+
+static uint32_t exl3_expert_grouped(qd_model *m, const affine *a, uint32_t x, uint32_t packed,
+                                    uint32_t runs, uint32_t owner, uint32_t runs_buf,
+                                    uint32_t source, uint32_t expand) {
+  uint32_t k = a->k, n = a->n;
+  uint32_t rot = qd_db_alloc(m, (uint64_t)packed * k * 4);
+  uint32_t dots = qd_db_alloc(m, (uint64_t)packed * n * 4);
+  uint32_t out = qd_db_alloc(m, (uint64_t)packed * n * 2);
+  OP(m, "exl3_expert_input_grouped", B(x, a->s, owner, runs_buf, source, rot), P(k, expand),
+     k / 128, runs, 1, 128);
+  OP(m, "exl3_expert_product_grouped", B(rot, a->w, owner, runs_buf, a->offsets, dots), P(k, n),
+     n / 64, runs, 1, 128);
+  OP(m, "exl3_expert_output_grouped", B(dots, a->b, owner, runs_buf, out), P(n),
+     n / 128, runs, 1, 128);
   return out;
 }
 
@@ -1356,6 +1387,30 @@ static void trellis_moe(qd_model *m, const moe *e, uint32_t x, uint32_t out,
   uint32_t gate = rows <= 8 ? qd_db_linear_rows(m, x, &e->shared_gate, 0, rows)
                             : qd_db_linear_large(m, x, &e->shared_gate, rows, IN_MLP);
   uint32_t result[2];
+  if (m->exl3 && rows >= 16u) {
+    uint32_t slots = rows * 8u;
+    uint32_t active = slots < 256u ? slots : 256u;
+    uint32_t packed = (active + (slots - active) / 16u) * 16u;
+    uint32_t runs = active + (slots - active) / 64u;
+    uint32_t pos = qd_db_alloc(m, (uint64_t)slots * 4u);
+    uint32_t owner = qd_db_alloc(m, (uint64_t)(packed / 16u) * 4u);
+    uint32_t runs_buf = qd_db_alloc(m, (uint64_t)(1u + runs) * 4u);
+    uint32_t source = qd_db_alloc(m, (uint64_t)packed * 4u);
+    OP(m, "expert_plan", B(ids, pos, owner, runs_buf, source), P(slots, 256u, 8u), 1, 1, 1, 256);
+    uint32_t g = exl3_expert_grouped(m, &e->expert[0], x, packed, runs, owner, runs_buf, source, 1);
+    uint32_t u = exl3_expert_grouped(m, &e->expert[1], x, packed, runs, owner, runs_buf, source, 1);
+    uint32_t hidden = qd_db_alloc(m, (uint64_t)packed * 512u * 2u);
+    FLAT(m, "swiglu", B(g, u, hidden), packed * 512u, P(packed * 512u));
+    result[0] = exl3_expert_grouped(m, &e->expert[2], hidden, packed, runs, owner, runs_buf, source, 0);
+    uint32_t sg = exl3_linear(m, &e->shared[0], x, rows, 0, 1, 0);
+    uint32_t su = exl3_linear(m, &e->shared[1], x, rows, 0, 1, 0);
+    uint32_t sh = qd_db_alloc(m, (uint64_t)rows * 512u * 2u);
+    FLAT(m, "swiglu", B(sg, su, sh), rows * 512u, P(rows * 512u));
+    result[1] = exl3_linear(m, &e->shared[2], sh, rows, 0, 0, 0);
+    FLAT(m, "exl3_q4_combine_grouped", B(result[0], pos, probs, result[1], gate, out),
+         rows * HIDDEN, P(rows));
+    return;
+  }
   for (unsigned shared = 0; shared < 2; ++shared) {
     const affine *a = shared ? e->shared : e->expert;
     uint32_t count = rows * (shared ? 1 : 8) * 512;
