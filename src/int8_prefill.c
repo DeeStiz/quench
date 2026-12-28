@@ -5,21 +5,35 @@
 
 enum {
   BLOCK = 256, // inputs that share a step, and codes in a packed INT4 group
+  G64 = 64,    // inputs in an MLX affine g64 group
   TILE = 64,   // rows and outputs of a tile
   // Fewer rows spend more on packing than the products save.
   MIN_ROWS = 64,
 };
 
 #define BIT(n) ((uint16_t)(1u << (n)))
+#define AFFINE_SIG(NAME) {NAME, 6, BIT(4), BIT(1) | BIT(2) | BIT(3)}
 
 static const qd_signature k_signatures[] = {
     {"int8_pack", 3, BIT(1) | BIT(2), 0},
     {"int8_packed_q4", 6, BIT(4), BIT(0) | BIT(1)},
     {"int8_packed_q4_swiglu", 6, BIT(4), BIT(0) | BIT(1)},
+    {"int8_pack_g64", 3, BIT(1) | BIT(2), 0},
+    AFFINE_SIG("int8_affine_q4_g64"),
+    AFFINE_SIG("int8_affine_q4_g64_f16"),
+    AFFINE_SIG("int8_affine_q4_g64_swiglu"),
+    AFFINE_SIG("int8_affine_q4_g64_swiglu_f16"),
+    AFFINE_SIG("int8_affine_q8_g64"),
+    AFFINE_SIG("int8_affine_q8_g64_f16"),
 };
 
 static const char *const k_kernels[] = {
-    "int8_pack", "int8_packed_q4", "int8_packed_q4_swiglu"};
+    "int8_pack", "int8_packed_q4", "int8_packed_q4_swiglu",
+    "int8_pack_g64",
+    "int8_affine_q4_g64", "int8_affine_q4_g64_f16",
+    "int8_affine_q4_g64_swiglu", "int8_affine_q4_g64_swiglu_f16",
+    "int8_affine_q8_g64", "int8_affine_q8_g64_f16",
+};
 
 int qd_int8_register(void) {
   return qd_register_signatures(k_signatures,
@@ -72,6 +86,11 @@ int qd_int8_fits(uint32_t k, uint32_t n, uint32_t m) {
          (uint64_t)k * n <= UINT32_MAX;
 }
 
+int qd_int8_fits_g64(uint32_t k, uint32_t n, uint32_t m) {
+  return m >= MIN_ROWS && k && k % G64 == 0 && n && n % TILE == 0 &&
+         (uint64_t)k * n <= UINT32_MAX;
+}
+
 static uint32_t tiles(uint32_t n, uint32_t size) { return (n + size - 1u) / size; }
 static uint32_t padded(uint32_t m) { return tiles(m, TILE) * TILE; }
 
@@ -79,6 +98,10 @@ uint64_t qd_int8_code_bytes(uint32_t k, uint32_t m) { return (uint64_t)k * padde
 
 uint64_t qd_int8_step_bytes(uint32_t k, uint32_t m) {
   return (uint64_t)(k / BLOCK) * padded(m) * 4u * sizeof(float);
+}
+
+uint64_t qd_int8_step_bytes_g64(uint32_t k, uint32_t m) {
+  return (uint64_t)(k / G64) * padded(m) * 4u * sizeof(float);
 }
 
 static void set(qd_op *op, const char *kernel, uint8_t count, uint32_t k, uint32_t n,
@@ -105,4 +128,20 @@ void qd_int8_packed(uint32_t k, uint32_t n, uint32_t m, qd_op *op) {
 
 void qd_int8_packed_swiglu(uint32_t k, uint32_t n, uint32_t m, qd_op *op) {
   set(op, "int8_packed_q4_swiglu", 6, k, n, m, n / TILE, tiles(m, TILE), 128u);
+}
+
+void qd_int8_pack_g64(uint32_t k, uint32_t m, qd_op *op) {
+  // One SIMD group packs four consecutive 64-input blocks of one row.
+  set(op, "int8_pack_g64", 3, k, 0, m, tiles(k / G64, 4u), padded(m), 32u);
+}
+
+void qd_int8_affine_g64(uint32_t k, uint32_t n, uint32_t m, uint32_t bits, int f16, qd_op *op) {
+  const char *kernel = bits == 8u ? (f16 ? "int8_affine_q8_g64_f16" : "int8_affine_q8_g64")
+                                  : (f16 ? "int8_affine_q4_g64_f16" : "int8_affine_q4_g64");
+  set(op, kernel, 6, k, n, m, n / TILE, tiles(m, TILE), 128u);
+}
+
+void qd_int8_affine_g64_swiglu(uint32_t k, uint32_t n, uint32_t m, int f16, qd_op *op) {
+  const char *kernel = f16 ? "int8_affine_q4_g64_swiglu_f16" : "int8_affine_q4_g64_swiglu";
+  set(op, kernel, 6, k, n, m, n / TILE, tiles(m, TILE), 128u);
 }

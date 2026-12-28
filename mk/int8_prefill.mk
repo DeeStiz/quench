@@ -9,8 +9,8 @@ build/int8_prefill_test: $(OBJ)/tests/int8_prefill_test.o $(OBJ)/src/int8_prefil
 
 # GPU (exclusive window): the kernels against scalar code on synthetic data.
 build/int8_prefill_gpu_test: $(OBJ)/tests/int8_prefill_gpu_test.o $(OBJ)/src/int8_prefill.o \
-    $(OBJ)/src/decode_graph.o $(OBJ)/src/stage_device.o $(STAGE_HARDWARE)
-	$(CC) $(LDFLAGS) -fobjc-arc $^ $(APPLE_LIBS) -o $@
+    $(OBJ)/src/affine_format.o $(OBJ)/src/decode_graph.o $(OBJ)/src/stage_device.o $(STAGE_HARDWARE)
+	$(CC) $(LDFLAGS) -fobjc-arc $^ $(APPLE_LIBS) $(JSON_LIBS) -o $@
 
 .PHONY: int8-prefill-gpu-test int8-prefill-engine-test
 int8-prefill-gpu-test: build/int8_prefill_gpu_test build/stages.metallib

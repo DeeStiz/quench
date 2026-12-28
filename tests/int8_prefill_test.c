@@ -94,6 +94,26 @@ static void dispatches(void) {
   op = (qd_op){0};
   qd_int8_packed_swiglu(6656, 19968, 100, &op);
   assert(op.groups[1] == 2 && op.count == qd_lookup(op.kernel)->count);
+
+  // Block-64 MLX affine g64 dispatches.
+  assert(qd_int8_fits_g64(2112, 2816, 64) && qd_int8_fits_g64(6656, 19968, 128));
+  assert(!qd_int8_fits_g64(2112, 2816, 63) && !qd_int8_fits_g64(100, 64, 64));
+  op = (qd_op){0};
+  qd_int8_pack_g64(2112, 65, &op);
+  assert(op.groups[0] == 9 && op.groups[1] == 128 && op.width == 32 &&
+         op.count == qd_lookup(op.kernel)->count);
+  assert(qd_int8_step_bytes_g64(2112, 65) == 33u * 128u * 16u);
+  for (int f16 = 0; f16 <= 1; ++f16) {
+    op = (qd_op){0};
+    qd_int8_affine_g64(6656, 19968, 128, 4, f16, &op);
+    assert(op.count == qd_lookup(op.kernel)->count && op.groups[0] == 312 && op.groups[1] == 2);
+    op = (qd_op){0};
+    qd_int8_affine_g64(6656, 19968, 128, 8, f16, &op);
+    assert(op.count == qd_lookup(op.kernel)->count && op.groups[0] == 312 && op.groups[1] == 2);
+    op = (qd_op){0};
+    qd_int8_affine_g64_swiglu(6656, 19968, 100, f16, &op);
+    assert(op.count == qd_lookup(op.kernel)->count && op.groups[1] == 2);
+  }
 }
 
 int main(void) {

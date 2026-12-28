@@ -1321,9 +1321,17 @@ kernel void hc_prefill_inject_q8(device const B *x, device const uchar *codes,
 
 // ---- Fast decode/verify kernels (Step 3) ------------------------------------
 
+static inline float4 stages_unpack_q4(uint v) {
+  constexpr uint hbase = 0x64006400u;
+  half2 lo = as_type<half2>(hbase | (v & 0x000fu) | ((v << 12) & 0x000f0000u)) - half2(1024.0h);
+  half2 hi = as_type<half2>(hbase | ((v >> 8) & 0x000fu) | ((v << 4) & 0x000f0000u)) - half2(1024.0h);
+  return float4(float2(lo), float2(hi));
+}
+
 // Fused HC down8+low (g.x < 64) and optional block_inject8+sigmoid (g.x == 64)
 // in one dispatch for R rows. Eliminates 160 inject dispatches/token and uses
-// bfloat4 activation loads. Bit-exact to hc_window_down8_low_r{R} + inject.
+// bfloat4 activation loads + coalesced FileWord weight loads. Bit-exact to
+// hc_window_down8_low_r{R} + inject.
 template <uint R>
 kernel void hc_window_down8_inject(
     device const B *x,
@@ -1354,19 +1362,19 @@ kernel void hc_window_down8_inject(
                     xv1[r].x) + xv1[r].y) + xv1[r].z) + xv1[r].w;
     }
     uint base = col * 8192 + j;
-    float c0 = float(codes[base]),     c1 = float(codes[base + 1]),
-          c2 = float(codes[base + 2]), c3 = float(codes[base + 3]),
-          c4 = float(codes[base + 4]), c5 = float(codes[base + 5]),
-          c6 = float(codes[base + 6]), c7 = float(codes[base + 7]);
+    uint w0 = uint(*(device const FileWord *)(codes + base));
+    uint w1 = uint(*(device const FileWord *)(codes + base + 4));
+    float4 c0 = float4(as_type<uchar4>(w0));
+    float4 c1 = float4(as_type<uchar4>(w1));
     for (uint r = 0; r < R; ++r) {
-      float d = fma(xv0[r].x, c0, 0.f);
-      d = fma(xv0[r].y, c1, d);
-      d = fma(xv0[r].z, c2, d);
-      d = fma(xv0[r].w, c3, d);
-      d = fma(xv1[r].x, c4, d);
-      d = fma(xv1[r].y, c5, d);
-      d = fma(xv1[r].z, c6, d);
-      d = fma(xv1[r].w, c7, d);
+      float d = fma(xv0[r].x, c0.x, 0.f);
+      d = fma(xv0[r].y, c0.y, d);
+      d = fma(xv0[r].z, c0.z, d);
+      d = fma(xv0[r].w, c0.w, d);
+      d = fma(xv1[r].x, c1.x, d);
+      d = fma(xv1[r].y, c1.y, d);
+      d = fma(xv1[r].z, c1.z, d);
+      d = fma(xv1[r].w, c1.w, d);
       dot[r] = d;
     }
     float s = float(scales[base / group]), b = float(biases[base / group]);
@@ -1419,29 +1427,29 @@ kernel void hc_window_up8_mix_fast(
     total[r] = ((((((xv0[r].x + xv0[r].y) + xv0[r].z) + xv0[r].w) +
                   xv1[r].x) + xv1[r].y) + xv1[r].z) + xv1[r].w;
   }
-  // Each SIMD sum is broadcast. For 3/4 rows, collect one result per
-  // lane so all the sigmoid gates and norm loads can run together.
-  constexpr bool parallel = R == 3 || R == 4;
+  // Each SIMD sum is broadcast. For 3..8 rows, collect one result per
+  // lane so all sigmoid gates, norm loads, and final writes run in parallel.
+  constexpr bool parallel = R >= 3;
   float picked = 0;
   threadgroup float terms[C][R][4];
   for (uint c = 0; c < C; ++c) {
     uint col = col0 + c;
     uint j = stream * 2048 + col;
     uint base = j * 256 + i;
-    float w0 = float(codes[base]),     w1 = float(codes[base + 1]),
-          w2 = float(codes[base + 2]), w3 = float(codes[base + 3]),
-          w4 = float(codes[base + 4]), w5 = float(codes[base + 5]),
-          w6 = float(codes[base + 6]), w7 = float(codes[base + 7]);
+    uint word0 = uint(*(device const FileWord *)(codes + base));
+    uint word1 = uint(*(device const FileWord *)(codes + base + 4));
+    float4 w0 = float4(as_type<uchar4>(word0));
+    float4 w1 = float4(as_type<uchar4>(word1));
     float s = float(scales[base / group]), b = float(biases[base / group]);
     for (uint r = 0; r < R; ++r) {
-      float dot = fma(xv0[r].x, w0, 0.f);
-      dot = fma(xv0[r].y, w1, dot);
-      dot = fma(xv0[r].z, w2, dot);
-      dot = fma(xv0[r].w, w3, dot);
-      dot = fma(xv1[r].x, w4, dot);
-      dot = fma(xv1[r].y, w5, dot);
-      dot = fma(xv1[r].z, w6, dot);
-      dot = fma(xv1[r].w, w7, dot);
+      float dot = fma(xv0[r].x, w0.x, 0.f);
+      dot = fma(xv0[r].y, w0.y, dot);
+      dot = fma(xv0[r].z, w0.z, dot);
+      dot = fma(xv0[r].w, w0.w, dot);
+      dot = fma(xv1[r].x, w1.x, dot);
+      dot = fma(xv1[r].y, w1.y, dot);
+      dot = fma(xv1[r].z, w1.z, dot);
+      dot = fma(xv1[r].w, w1.w, dot);
       float combined = simd_sum(fma(s, dot, b * total[r]));
       if (parallel) {
         if (lane == r * C + c) picked = combined;
@@ -1542,25 +1550,27 @@ kernel void moe_shared_glu(
     uint gr = (base + start) / 128;
     float gs = float(gate_s[gr]), gb = float(gate_b[gr]);
     float us = float(up_s[gr]),   ub = float(up_b[gr]);
+    float4 gq0 = float4(as_type<uchar4>(gw0)), gq1 = float4(as_type<uchar4>(gw1));
+    float4 uq0 = float4(as_type<uchar4>(uw0)), uq1 = float4(as_type<uchar4>(uw1));
     for (uint r = 0; r < R; ++r) {
-      float gd = fma(xv0[r].x, float(gw0 & 255), 0.f);
-      gd = fma(xv0[r].y, float((gw0 >> 8) & 255), gd);
-      gd = fma(xv0[r].z, float((gw0 >> 16) & 255), gd);
-      gd = fma(xv0[r].w, float((gw0 >> 24) & 255), gd);
-      gd = fma(xv1[r].x, float(gw1 & 255), gd);
-      gd = fma(xv1[r].y, float((gw1 >> 8) & 255), gd);
-      gd = fma(xv1[r].z, float((gw1 >> 16) & 255), gd);
-      gd = fma(xv1[r].w, float((gw1 >> 24) & 255), gd);
+      float gd = fma(xv0[r].x, gq0.x, 0.f);
+      gd = fma(xv0[r].y, gq0.y, gd);
+      gd = fma(xv0[r].z, gq0.z, gd);
+      gd = fma(xv0[r].w, gq0.w, gd);
+      gd = fma(xv1[r].x, gq1.x, gd);
+      gd = fma(xv1[r].y, gq1.y, gd);
+      gd = fma(xv1[r].z, gq1.z, gd);
+      gd = fma(xv1[r].w, gq1.w, gd);
       gsum[r] += fma(gs, gd, gb * total[r]);
 
-      float ud = fma(xv0[r].x, float(uw0 & 255), 0.f);
-      ud = fma(xv0[r].y, float((uw0 >> 8) & 255), ud);
-      ud = fma(xv0[r].z, float((uw0 >> 16) & 255), ud);
-      ud = fma(xv0[r].w, float((uw0 >> 24) & 255), ud);
-      ud = fma(xv1[r].x, float(uw1 & 255), ud);
-      ud = fma(xv1[r].y, float((uw1 >> 8) & 255), ud);
-      ud = fma(xv1[r].z, float((uw1 >> 16) & 255), ud);
-      ud = fma(xv1[r].w, float((uw1 >> 24) & 255), ud);
+      float ud = fma(xv0[r].x, uq0.x, 0.f);
+      ud = fma(xv0[r].y, uq0.y, ud);
+      ud = fma(xv0[r].z, uq0.z, ud);
+      ud = fma(xv0[r].w, uq0.w, ud);
+      ud = fma(xv1[r].x, uq1.x, ud);
+      ud = fma(xv1[r].y, uq1.y, ud);
+      ud = fma(xv1[r].z, uq1.z, ud);
+      ud = fma(xv1[r].w, uq1.w, ud);
       usum[r] += fma(us, ud, ub * total[r]);
     }
   }
@@ -1609,15 +1619,16 @@ kernel void moe_shared_down(
       uint w0 = w[base / 4], w1 = w[base / 4 + 1];
       uint gr = base / 128;
       float s = float(scales[gr]), b = float(biases[gr]);
+      float4 q0 = float4(as_type<uchar4>(w0)), q1 = float4(as_type<uchar4>(w1));
       for (uint r = 0; r < R; ++r) {
-        float d = fma(xv0[r].x, float(w0 & 255), 0.f);
-        d = fma(xv0[r].y, float((w0 >> 8) & 255), d);
-        d = fma(xv0[r].z, float((w0 >> 16) & 255), d);
-        d = fma(xv0[r].w, float((w0 >> 24) & 255), d);
-        d = fma(xv1[r].x, float(w1 & 255), d);
-        d = fma(xv1[r].y, float((w1 >> 8) & 255), d);
-        d = fma(xv1[r].z, float((w1 >> 16) & 255), d);
-        d = fma(xv1[r].w, float((w1 >> 24) & 255), d);
+        float d = fma(xv0[r].x, q0.x, 0.f);
+        d = fma(xv0[r].y, q0.y, d);
+        d = fma(xv0[r].z, q0.z, d);
+        d = fma(xv0[r].w, q0.w, d);
+        d = fma(xv1[r].x, q1.x, d);
+        d = fma(xv1[r].y, q1.y, d);
+        d = fma(xv1[r].z, q1.z, d);
+        d = fma(xv1[r].w, q1.w, d);
         sum[c][r] += fma(s, d, b * total[r]);
       }
     }
@@ -1660,14 +1671,14 @@ kernel void moe_shared_glu_q4(
     uint gr = (base + start) / 64;
     float gs = float(gate_s[gr]), gb = float(gate_b[gr]);
     float us = float(up_s[gr]),   ub = float(up_b[gr]);
-    float4 gq0 = float4(float(gw0 & 15u), float((gw0 >> 4) & 15u), float((gw0 >> 8) & 15u), float((gw0 >> 12) & 15u));
-    float4 gq1 = float4(float((gw0 >> 16) & 15u), float((gw0 >> 20) & 15u), float((gw0 >> 24) & 15u), float((gw0 >> 28) & 15u));
-    float4 gq2 = float4(float(gw1 & 15u), float((gw1 >> 4) & 15u), float((gw1 >> 8) & 15u), float((gw1 >> 12) & 15u));
-    float4 gq3 = float4(float((gw1 >> 16) & 15u), float((gw1 >> 20) & 15u), float((gw1 >> 24) & 15u), float((gw1 >> 28) & 15u));
-    float4 uq0 = float4(float(uw0 & 15u), float((uw0 >> 4) & 15u), float((uw0 >> 8) & 15u), float((uw0 >> 12) & 15u));
-    float4 uq1 = float4(float((uw0 >> 16) & 15u), float((uw0 >> 20) & 15u), float((uw0 >> 24) & 15u), float((uw0 >> 28) & 15u));
-    float4 uq2 = float4(float(uw1 & 15u), float((uw1 >> 4) & 15u), float((uw1 >> 8) & 15u), float((uw1 >> 12) & 15u));
-    float4 uq3 = float4(float((uw1 >> 16) & 15u), float((uw1 >> 20) & 15u), float((uw1 >> 24) & 15u), float((uw1 >> 28) & 15u));
+    float4 gq0 = stages_unpack_q4(gw0);
+    float4 gq1 = stages_unpack_q4(gw0 >> 16);
+    float4 gq2 = stages_unpack_q4(gw1);
+    float4 gq3 = stages_unpack_q4(gw1 >> 16);
+    float4 uq0 = stages_unpack_q4(uw0);
+    float4 uq1 = stages_unpack_q4(uw0 >> 16);
+    float4 uq2 = stages_unpack_q4(uw1);
+    float4 uq3 = stages_unpack_q4(uw1 >> 16);
     for (uint r = 0; r < R; ++r) {
       device const B *xr = x + r * 2048 + start;
       float4 x0 = float4(*(device const bfloat4 *)(xr));
@@ -1737,10 +1748,10 @@ kernel void moe_shared_down_q4(
     uint w0 = w[base / 8], w1 = w[base / 8 + 1];
     uint gr = base / 64;
     float s = float(scales[gr]), b = float(biases[gr]);
-    float4 q0 = float4(float(w0 & 15u), float((w0 >> 4) & 15u), float((w0 >> 8) & 15u), float((w0 >> 12) & 15u));
-    float4 q1 = float4(float((w0 >> 16) & 15u), float((w0 >> 20) & 15u), float((w0 >> 24) & 15u), float((w0 >> 28) & 15u));
-    float4 q2 = float4(float(w1 & 15u), float((w1 >> 4) & 15u), float((w1 >> 8) & 15u), float((w1 >> 12) & 15u));
-    float4 q3 = float4(float((w1 >> 16) & 15u), float((w1 >> 20) & 15u), float((w1 >> 24) & 15u), float((w1 >> 28) & 15u));
+    float4 q0 = stages_unpack_q4(w0);
+    float4 q1 = stages_unpack_q4(w0 >> 16);
+    float4 q2 = stages_unpack_q4(w1);
+    float4 q3 = stages_unpack_q4(w1 >> 16);
     for (uint r = 0; r < R; ++r) {
       float p0 = fma(xv0[r].w, q0.w, fma(xv0[r].z, q0.z, fma(xv0[r].y, q0.y, xv0[r].x * q0.x)));
       float p1 = fma(xv1[r].w, q1.w, fma(xv1[r].z, q1.z, fma(xv1[r].y, q1.y, xv1[r].x * q1.x)));
@@ -1930,11 +1941,10 @@ kernel void affine_vector_fast(device const B *x, device const FileWord *code,
       q[0] = float4(as_type<uchar4>(w0));
       q[1] = float4(as_type<uchar4>(w1));
     } else {
-      for (uint i = 0; i < 4; ++i) {
-        uint word = (i < 2 ? w0 : w1) >> ((i & 1u) * 16u);
-        q[i] = float4(float(word & 15u), float((word >> 4) & 15u),
-                      float((word >> 8) & 15u), float((word >> 12) & 15u));
-      }
+      q[0] = stages_unpack_q4(w0);
+      q[1] = stages_unpack_q4(w0 >> 16);
+      q[2] = stages_unpack_q4(w1);
+      q[3] = stages_unpack_q4(w1 >> 16);
     }
 #pragma clang loop unroll(full)
     for (uint t = 0; t < N; ++t) {
