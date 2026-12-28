@@ -70,7 +70,7 @@ static int help(void) {
        "  --ids-stdin                    Read the prompt as a JSON array\n"
        "  --tokens N                     Tokens to generate (8)\n"
        "  --repeat N                     Run it N times, one line of JSON each (1)\n"
-       "  --kv-cache bf16|nvfp4          Context precision (bf16)\n"
+       "  --kv-cache bf16|nvfp4|q8|k8v4  Context precision (bf16)\n"
        "  --kv-backing MODE              Qwen4 experiment with --mtp 0, one request\n"
        "                                 int8 (RAM), ssd-bf16 or ssd-int8\n"
        "  --kv-hot-blocks N              Retain N selected blocks/layer for SSD (0)\n"
@@ -239,13 +239,8 @@ int main(int argc, char **argv) {
         return usage("--kv-hot-blocks must be between 0 and 2048");
     } else if (!strcmp(a, "--kv-cache") && i + 1 < argc) {
       kv_set = 1;
-      const char *v = argv[++i];
-      if (!strcmp(v, "nvfp4"))
-        o.kv_cache_q4 = 1;
-      else if (!strcmp(v, "bf16"))
-        o.kv_cache_q4 = 0;
-      else
-        return usage("invalid --kv-cache (use bf16 or nvfp4)");
+      if (qd_kv_parse(argv[++i], &o.kv_cache_q4))
+        return usage("invalid --kv-cache (use bf16, nvfp4, q8 or k8v4)");
     } else if (!strcmp(a, "--prefill") && i + 1 < argc) {
       qd_prefill prefill;
       if (qd_prefill_parse(argv[++i], &prefill))
@@ -396,7 +391,7 @@ int main(int argc, char **argv) {
       printf("%s%u", i ? ", " : "", out[i]);
     printf("], \"prompt_ids\": %u, \"chunk\": %u, \"prefill_chunks\": %u, "
            "\"kv_cache\": \"%s\", \"prefill\": \"%s\", \"mtp_depth\": %u, ",
-           count, o.chunk, r.chunks, o.kv_cache_q4 ? "nvfp4" : "bf16", qd_engine_prefill(e),
+           count, o.chunk, r.chunks, qd_kv_name(o.kv_cache_q4), qd_engine_prefill(e),
            o.dflash_dir ? (o.dflash_max_rows ? o.dflash_max_rows : family->dflash_max_rows) - 1u
                         : o.depth);
     if (getenv("QUENCH_CALIBRATION_CHILD"))

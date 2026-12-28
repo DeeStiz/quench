@@ -13,7 +13,12 @@
 //
 // NAX cooperative-tensor tiling follows dense_attention.metal / MLX steel NAX.
 #include "nvfp4.h"
+#include "kv_q8.h"
 #include "kv_tiles.h"
+
+constant uint KV_FMT_BF16 = 0u;
+constant uint KV_FMT_Q4 = 1u;
+constant uint KV_FMT_Q8 = 2u;
 
 static inline float kv_sigmoid(float x) {
   return x >= 0.0f ? (1.0f / (1.0f + exp(-x)))
@@ -43,6 +48,53 @@ kernel void kv_append_q4_d128(device const B *k_in, device const B *v_in,
   nvfp4_store_d128(dst, lane, float(x[0]), float(x[1]), float(x[2]), float(x[3]));
 }
 
+// Quantizes [rows, n_kv, 128] BF16 K and V into [n_kv, cap, 136 B] Q8_0 cache.
+// p: start_pos, cap, is_ring (0=linear, 1=ring), n_kv.
+// Grid: (2 * n_kv, rows, 1), width 32.
+kernel void kv_append_q8_d128(device const B *k_in, device const B *v_in,
+                              device uchar *k_cache, device uchar *v_cache,
+                              constant uint *p [[buffer(15)]],
+                              uint3 g [[threadgroup_position_in_grid]],
+                              uint lane [[thread_index_in_simdgroup]]) {
+  uint start_pos = p[0], cap = p[1], is_ring = p[2], n_kv = p[3];
+  uint row = g.y;
+  uint pos = start_pos + row;
+  uint slot = is_ring ? (pos % cap) : pos;
+  bool is_v = g.x >= n_kv;
+  uint h = is_v ? (g.x - n_kv) : g.x;
+  device const B *src =
+      (is_v ? v_in : k_in) + (ulong(row) * n_kv + h) * 128u + lane * 4u;
+  device uchar *dst =
+      (is_v ? v_cache : k_cache) + (ulong(h) * cap + slot) * KV_Q8_ROW_BYTES_D128;
+  B4 x = *(device const B4 *)src;
+  kv_q8_store_d128(dst, lane, float(x[0]), float(x[1]), float(x[2]), float(x[3]));
+}
+
+// Mixed K8+V4 append: K -> Q8_0 (136 B/row), V -> NVFP4 (80 B/row).
+// Grid: (2 * n_kv, rows, 1), width 32.
+kernel void kv_append_k8v4_d128(device const B *k_in, device const B *v_in,
+                                device uchar *k_cache, device uchar *v_cache,
+                                constant uint *p [[buffer(15)]],
+                                uint3 g [[threadgroup_position_in_grid]],
+                                uint lane [[thread_index_in_simdgroup]]) {
+  uint start_pos = p[0], cap = p[1], is_ring = p[2], n_kv = p[3];
+  uint row = g.y;
+  uint pos = start_pos + row;
+  uint slot = is_ring ? (pos % cap) : pos;
+  bool is_v = g.x >= n_kv;
+  uint h = is_v ? (g.x - n_kv) : g.x;
+  device const B *src =
+      (is_v ? v_in : k_in) + (ulong(row) * n_kv + h) * 128u + lane * 4u;
+  B4 x = *(device const B4 *)src;
+  if (is_v) {
+    device uchar *dst = v_cache + (ulong(h) * cap + slot) * NVFP4_ROW_BYTES_D128;
+    nvfp4_store_d128(dst, lane, float(x[0]), float(x[1]), float(x[2]), float(x[3]));
+  } else {
+    device uchar *dst = k_cache + (ulong(h) * cap + slot) * KV_Q8_ROW_BYTES_D128;
+    kv_q8_store_d128(dst, lane, float(x[0]), float(x[1]), float(x[2]), float(x[3]));
+  }
+}
+
 // ---- 2. NAX FlashAttention-2 Prefill (head_dim = 128) ----------------------
 // 4 simdgroups (width 128) cover 64 Q rows of 1 head against 32-key tiles
 // staged once in threadgroup SRAM (8.7 KiB), dequantizing NVFP4 K/V once per
@@ -63,7 +115,7 @@ kernel void kv_append_q4_d128(device const B *k_in, device const B *v_in,
 //   p[4]=n_kv, p[5]=window (0=global), p[6]=rel_ext, p[7]=scale_bits (float)
 // Grid: (n_heads, (count + 63) / 64, 1), width 128.
 
-template <bool IS_Q4>
+template <uint FMT>
 inline void kv_stage_tile32_d128(device const uchar *cache_head, uint cap,
                                  uint window, uint first, uint k_limit,
                                  uint tid, threadgroup B (&tg_kv)[32][136]) {
@@ -72,13 +124,13 @@ inline void kv_stage_tile32_d128(device const uchar *cache_head, uint cap,
   uint kp = min(first + lk, k_limit - 1u);
   uint slot = window ? (kp % cap) : kp;
   threadgroup B4 *dst = (threadgroup B4 *)(&tg_kv[lk][lc]);
-  if (!IS_Q4) {
+  if constexpr (FMT == KV_FMT_BF16) {
     device const B4 *src =
         (device const B4 *)(cache_head + ulong(slot) * 256u) + (lc >> 2);
 #pragma clang loop unroll(full)
     for (uint u = 0; u < 8u; ++u)
       dst[u] = src[u];
-  } else {
+  } else if constexpr (FMT == KV_FMT_Q4) {
     device const uchar *row = cache_head + ulong(slot) * NVFP4_ROW_BYTES_D128;
     uint grp0 = lc >> 4;
     half s0 = *(device const half *)(row + 64u + grp0 * 2u);
@@ -93,10 +145,19 @@ inline void kv_stage_tile32_d128(device const uchar *cache_head, uint cap,
       dst[u * 2u + 0u] = B4(B(a.x), B(a.y), B(a.z), B(a.w));
       dst[u * 2u + 1u] = B4(B(b.x), B(b.y), B(b.z), B(b.w));
     }
+  } else {
+    device const uchar *row = cache_head + ulong(slot) * KV_Q8_ROW_BYTES_D128;
+    float sc = float(*(device const half *)(row + 128u + (lc >> 5) * 2u));
+    device const char4 *qp = (device const char4 *)(row + lc);
+#pragma clang loop unroll(full)
+    for (uint u = 0; u < 8u; ++u) {
+      float4 v = float4(qp[u]) * sc;
+      dst[u] = B4(B(v.x), B(v.y), B(v.z), B(v.w));
+    }
   }
 }
 
-template <bool IS_Q4, bool HAS_REL, bool HAS_SINK, bool HAS_GATE>
+template <uint K_FMT, uint V_FMT, bool HAS_REL, bool HAS_SINK, bool HAS_GATE>
 inline void kv_flash_prefill_d128_impl(
     device const B *q, device const uchar *k_cache, device const uchar *v_cache,
     device const B *r, device const B *rel_proj, device const B *sinks,
@@ -156,9 +217,12 @@ inline void kv_flash_prefill_d128_impl(
     }
   }
 
-  ulong row_stride_b = IS_Q4 ? ulong(NVFP4_ROW_BYTES_D128) : 256ul;
-  device const uchar *k_head = k_cache + ulong(kv_h) * ulong(cap) * row_stride_b;
-  device const uchar *v_head = v_cache + ulong(kv_h) * ulong(cap) * row_stride_b;
+  ulong k_stride_b = K_FMT == KV_FMT_Q8 ? ulong(KV_Q8_ROW_BYTES_D128)
+                                        : (K_FMT == KV_FMT_Q4 ? ulong(NVFP4_ROW_BYTES_D128) : 256ul);
+  ulong v_stride_b = V_FMT == KV_FMT_Q8 ? ulong(KV_Q8_ROW_BYTES_D128)
+                                        : (V_FMT == KV_FMT_Q4 ? ulong(NVFP4_ROW_BYTES_D128) : 256ul);
+  device const uchar *k_head = k_cache + ulong(kv_h) * ulong(cap) * k_stride_b;
+  device const uchar *v_head = v_cache + ulong(kv_h) * ulong(cap) * v_stride_b;
 
   uint q_min_pos = past + q_blk_start;
   uint q_max_pos = past + q_blk_end - 1u;
@@ -168,7 +232,7 @@ inline void kv_flash_prefill_d128_impl(
   uint k_limit = q_max_pos + 1u;
 
   for (uint first = k_start; first < k_limit; first += 32u) {
-    kv_stage_tile32_d128<IS_Q4>(k_head, cap, window, first, k_limit, tid, tg_kv);
+    kv_stage_tile32_d128<K_FMT>(k_head, cap, window, first, k_limit, tid, tg_kv);
 
     uint k_last = min(first + 31u, k_limit - 1u);
     uint d_lo = (q_min_pos > k_last) ? (q_min_pos - k_last) : 0u;
@@ -250,7 +314,7 @@ inline void kv_flash_prefill_d128_impl(
     largest = peak;
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    kv_stage_tile32_d128<IS_Q4>(v_head, cap, window, first, k_limit, tid, tg_kv);
+    kv_stage_tile32_d128<V_FMT>(v_head, cap, window, first, k_limit, tid, tg_kv);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     F8 rescale = F8(prev[0], prev[0], prev[0], prev[0],
@@ -296,7 +360,7 @@ inline void kv_flash_prefill_d128_impl(
   }
 }
 
-#define KV_FLASH_PREFILL(NAME, IS_Q4, HAS_REL, HAS_SINK, HAS_GATE)             \
+#define KV_FLASH_PREFILL(NAME, K_FMT, V_FMT, HAS_REL, HAS_SINK, HAS_GATE)      \
   kernel void NAME(device const B *q, device const uchar *k_cache,             \
                    device const uchar *v_cache, device const B *r,             \
                    device const B *rel_proj, device const B *sinks,            \
@@ -308,18 +372,97 @@ inline void kv_flash_prefill_d128_impl(
                    uint sg [[simdgroup_index_in_threadgroup]]) {               \
     threadgroup B tg_kv[32][136];                                              \
     threadgroup B tg_rel[(HAS_REL) ? 96 : 1][(HAS_REL) ? 20 : 1];              \
-    kv_flash_prefill_d128_impl<IS_Q4, HAS_REL, HAS_SINK, HAS_GATE>(            \
+    kv_flash_prefill_d128_impl<K_FMT, V_FMT, HAS_REL, HAS_SINK, HAS_GATE>(     \
         q, k_cache, v_cache, r, rel_proj, sinks, gate, out, p, g, tid, lane,   \
         sg, tg_kv, tg_rel);                                                    \
   }
 
-KV_FLASH_PREFILL(kv_flash_prefill_d128_bf16, false, false, false, false)
-KV_FLASH_PREFILL(kv_flash_prefill_d128_q4, true, false, false, false)
-KV_FLASH_PREFILL(kv_flash_prefill_d128_gate_bf16, false, false, false, true)
-KV_FLASH_PREFILL(kv_flash_prefill_d128_gate_q4, true, false, false, true)
-KV_FLASH_PREFILL(kv_flash_prefill_d128_rel_sink_gate_bf16, false, true, true, true)
-KV_FLASH_PREFILL(kv_flash_prefill_d128_rel_sink_gate_q4, true, true, true, true)
+KV_FLASH_PREFILL(kv_flash_prefill_d128_bf16, KV_FMT_BF16, KV_FMT_BF16, false, false, false)
+KV_FLASH_PREFILL(kv_flash_prefill_d128_q4, KV_FMT_Q4, KV_FMT_Q4, false, false, false)
+KV_FLASH_PREFILL(kv_flash_prefill_d128_q8, KV_FMT_Q8, KV_FMT_Q8, false, false, false)
+KV_FLASH_PREFILL(kv_flash_prefill_d128_k8v4, KV_FMT_Q8, KV_FMT_Q4, false, false, false)
+KV_FLASH_PREFILL(kv_flash_prefill_d128_gate_bf16, KV_FMT_BF16, KV_FMT_BF16, false, false, true)
+KV_FLASH_PREFILL(kv_flash_prefill_d128_gate_q4, KV_FMT_Q4, KV_FMT_Q4, false, false, true)
+KV_FLASH_PREFILL(kv_flash_prefill_d128_rel_sink_gate_bf16, KV_FMT_BF16, KV_FMT_BF16, true, true, true)
+KV_FLASH_PREFILL(kv_flash_prefill_d128_rel_sink_gate_q4, KV_FMT_Q4, KV_FMT_Q4, true, true, true)
 #undef KV_FLASH_PREFILL
+
+// ---- Register-streaming split-K GQA decode for Q8_0 / K8+V4 (D = 128) -------
+// Zero threadgroup memory, zero barriers. One SIMD group per query head sharing
+// a KV head; each lane holds 4 channels in registers and streams quantized K/V.
+// Outputs [rows, n_heads, parts, 130] = (max, sum, o[128]) for kv_decode_reduce_d128.
+// p: start, cap, parts, n_heads, n_kv, scale_bits.
+// Grid: (n_kv, rows, parts), width 32 * gqa (gqa <= 16).
+template <uint V_FMT>
+inline void kv_decode_stream_d128_impl(device const B *q,
+                                       device const uchar *kc,
+                                       device const uchar *vc,
+                                       device float *partial,
+                                       constant uint *p, uint3 g, uint sg,
+                                       uint lane) {
+  uint start = p[0], cap = p[1], parts = p[2], n_heads = p[3], n_kv = p[4];
+  float scale = as_type<float>(p[5]) * KV_LOG2E;
+  uint kv = g.x, row = g.y, part = g.z, gqa = n_heads / n_kv;
+  uint h = kv * gqa + sg;
+  uint span = start + row + 1u;
+  uint per = (span + parts - 1u) / parts;
+  uint k_lo = min(span, part * per), k_hi = min(span, k_lo + per);
+  uint col = lane * 4u;
+  float4 qv = float4(*(device const B4 *)(q + (ulong(row) * n_heads + h) * 128u + col)) * scale;
+  device const uchar *kh = kc + ulong(kv) * ulong(cap) * ulong(KV_Q8_ROW_BYTES_D128);
+  constexpr ulong v_stride =
+      V_FMT == KV_FMT_Q8 ? ulong(KV_Q8_ROW_BYTES_D128) : ulong(NVFP4_ROW_BYTES_D128);
+  device const uchar *vh = vc + ulong(kv) * ulong(cap) * v_stride;
+  float m = -1e30f, l = 0.0f;
+  float4 o = float4(0.0f);
+  for (uint kp = k_lo; kp < k_hi; ++kp) {
+    float4 kv4 = kv_q8_load4_d128(kh + ulong(kp) * ulong(KV_Q8_ROW_BYTES_D128), lane);
+    float4 d4 = qv * kv4;
+    float s = simd_sum((d4.x + d4.y) + (d4.z + d4.w));
+    float m_new = max(m, s);
+    float alpha = exp2(m - m_new);
+    float pr = exp2(s - m_new);
+    l = l * alpha + pr;
+    device const uchar *vr = vh + ulong(kp) * v_stride;
+    float4 vv4;
+    if constexpr (V_FMT == KV_FMT_Q8) {
+      vv4 = kv_q8_load4_d128(vr, lane);
+    } else {
+      ushort vw = *(device const ushort *)(vr + lane * 2u);
+      half vs = *(device const half *)(vr + 64u + (lane >> 2) * 2u);
+      vv4 = nvfp4_decode4_f32(vw, vs);
+    }
+    o = fma(float4(pr), vv4, o * alpha);
+    m = m_new;
+  }
+  device float *dst = partial + ((ulong(row) * n_heads + h) * parts + part) * 130u;
+  if (!lane) {
+    dst[0] = m;
+    dst[1] = l;
+  }
+  dst[2u + col + 0u] = o.x;
+  dst[2u + col + 1u] = o.y;
+  dst[2u + col + 2u] = o.z;
+  dst[2u + col + 3u] = o.w;
+}
+
+kernel void kv_decode_stream_d128_q8(device const B *q, device const uchar *kc,
+                                     device const uchar *vc, device float *partial,
+                                     constant uint *p [[buffer(15)]],
+                                     uint3 g [[threadgroup_position_in_grid]],
+                                     uint sg [[simdgroup_index_in_threadgroup]],
+                                     uint lane [[thread_index_in_simdgroup]]) {
+  kv_decode_stream_d128_impl<KV_FMT_Q8>(q, kc, vc, partial, p, g, sg, lane);
+}
+
+kernel void kv_decode_stream_d128_k8v4(device const B *q, device const uchar *kc,
+                                       device const uchar *vc, device float *partial,
+                                       constant uint *p [[buffer(15)]],
+                                       uint3 g [[threadgroup_position_in_grid]],
+                                       uint sg [[simdgroup_index_in_threadgroup]],
+                                       uint lane [[thread_index_in_simdgroup]]) {
+  kv_decode_stream_d128_impl<KV_FMT_Q4>(q, kc, vc, partial, p, g, sg, lane);
+}
 
 // ---- 3. GQA-Fused Split-K Decode Attention (head_dim = 128) ----------------
 // One threadgroup owns 1 KV head (sharing K/V/rel_proj DRAM loads across all

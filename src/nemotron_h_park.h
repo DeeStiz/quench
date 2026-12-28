@@ -35,6 +35,7 @@ typedef struct {
   nh_park_handles handles;
   uint32_t capacity;
   uint32_t kv_row_bytes;
+  uint32_t kv_v_row_bytes;
   uint32_t park_count;
   uint64_t park_bytes;
   uint64_t conv_bytes, ssm_bytes;
@@ -45,6 +46,10 @@ typedef struct {
   uint8_t disk_key[32];
 } nh_park_store;
 
+void nh_park_init_kv(nh_park_store *st, const nh_config *cfg,
+                     const nh_park_handles *handles, uint32_t capacity,
+                     uint32_t k_row_bytes, uint32_t v_row_bytes,
+                     uint32_t park_count, uint64_t park_bytes);
 void nh_park_init(nh_park_store *st, const nh_config *cfg,
                   const nh_park_handles *handles, uint32_t capacity,
                   uint32_t kv_row_bytes, uint32_t park_count,

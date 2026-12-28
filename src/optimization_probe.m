@@ -200,7 +200,7 @@ static int sample_read(json_t *json, const qd_engine_options *e,
   double first = json_number_value(json_object_get(json, "first_id_s"));
   double decode = json_number_value(json_object_get(json, "decode_wall_s"));
   uint32_t chunk = candidate.chunk < count ? candidate.chunk : count;
-  const char *kv = e->kv_cache_q4 ? "nvfp4" : "bf16";
+  const char *kv = qd_kv_name(e->kv_cache_q4);
   if (!expected_string(json_object_get(json, "calibration_build"), QUENCH_VERSION "/" QUENCH_GIT_SHA) ||
       !json_is_integer(json_object_get(json, "mtp_depth")) ||
       json_array_size(ids) != PROBE_TOKENS || json_array_size(thermal) != 2 ||
@@ -263,7 +263,7 @@ static int measure(char *helper, char *model, const qd_engine_options *e,
   snprintf(values[v], sizeof values[v], "%u", depth);
   args[n++] = values[v++];
   args[n++] = "--kv-cache";
-  args[n++] = e->kv_cache_q4 ? "nvfp4" : "bf16";
+  args[n++] = (char *)qd_kv_name(e->kv_cache_q4);
   args[n++] = "--prefill";
   args[n++] = e->prefill == QD_PREFILL_AUTO ? "auto" :
               e->prefill == QD_PREFILL_INT8 ? "int8" : "bf16";

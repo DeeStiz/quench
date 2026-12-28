@@ -45,7 +45,7 @@ static const help_line k_help[] = {
     {"--keep-warm S", "Keep the GPU awake for S idle seconds (300)"},
 
     {"Memory and saved conversations", NULL},
-    {"--kv-cache [NAME=]bf16|nvfp4", "Context precision; nvfp4 uses less memory (bf16)"},
+    {"--kv-cache [NAME=]bf16|nvfp4|q8|k8v4", "Context precision; q8/k8v4/nvfp4 use less memory (bf16)"},
     {"--expert-memory [NAME=]auto|all|GIB", "Memory for experts, the rest on the SSD (auto)"},
     {"--gpu-budget-gib GIB", "GPU memory shared by all models (32)"},
     {"--allow-overcommit", "Load a model whose plan does not fit"},

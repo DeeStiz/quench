@@ -1266,6 +1266,11 @@ static qd_adapter *inkling2_open(const char *directory, const char *metallib,
     fail(error, error_size, "DFlash2 is not supported with Inkling2");
     return NULL;
   }
+  if (options->kv_cache_q4 && options->kv_cache_q4 != QD_KV_NVFP4) {
+    fail(error, error_size, "Inkling-2 does not support --kv-cache %s",
+         qd_kv_name(options->kv_cache_q4));
+    return NULL;
+  }
   if (options->depth > QD_DSPARK_MAX_SLOTS) {
     fail(error, error_size, "Inkling2 DSpark supports --mtp 1..%u",
          QD_DSPARK_MAX_SLOTS);

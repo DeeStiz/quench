@@ -67,7 +67,7 @@ static int bench_usage(FILE *out, int status) {
         "  --lengths N,N,...    Up to 8 prompt lengths in tokens (512,2048,8192,32768)\n"
         "  --rounds N           Times to run each length (3)\n"
         "  --minutes N          Time to spend; longer prompts are left out (2)\n"
-        "  --kv-cache bf16|nvfp4  Context precision\n"
+        "  --kv-cache bf16|nvfp4|q8|k8v4  Context precision\n"
         "  --chunk N            Prompt tokens per step (2048)\n"
         "  --metallib PATH      Metal shader library\n",
         out);
@@ -911,7 +911,10 @@ static uint32_t read_lengths(const char *text, uint32_t out[MAX_LENGTHS]) {
 
 // Whether the memory plan says this length does not fit, with the reason.
 static int too_large(qd_plan_context *plan, const qd_hardware *hw, const bench *b, outcome *o) {
-  qd_plan_options want = {.kv_nvfp4 = b->kv ? !strcmp(b->kv, "nvfp4") : -1, .mtp_depth = 0,
+  int kv_mode = -1;
+  if (b->kv)
+    (void)qd_kv_parse(b->kv, &kv_mode);
+  qd_plan_options want = {.kv_nvfp4 = kv_mode, .mtp_depth = 0,
                           .plain = 1, .hardware = hw, .expert_bytes = QD_EXPERTS_ALL, .prompt = o->length, .tokens = REPLY,
                           .capacity = o->length + REPLY - 1, .chunk = b->step};
   qd_memory_plan p;
@@ -1007,8 +1010,7 @@ static int measure_model(int argc, char **argv, int diagnose) {
       ++i;
     } else if (!strcmp(arg, "--minutes") && value && !number(value, 1, 1440, &minutes)) {
       ++i;
-    } else if (!strcmp(arg, "--kv-cache") && value &&
-               (!strcmp(value, "bf16") || !strcmp(value, "nvfp4"))) {
+    } else if (!strcmp(arg, "--kv-cache") && value && !qd_kv_parse(value, &(int){0})) {
       b.kv = argv[++i];
     } else if (!strcmp(arg, "--metallib") && value) {
       b.library = argv[++i];

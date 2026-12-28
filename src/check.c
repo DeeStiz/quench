@@ -35,7 +35,7 @@
 #define GiB (1024.0 * 1024.0 * 1024.0)
 
 static int usage(FILE *out, int status) {
-  fputs("usage: quench check MODEL [--capacity N|max] [--chunk N] [--kv-cache bf16|nvfp4]\n"
+  fputs("usage: quench check MODEL [--capacity N|max] [--chunk N] [--kv-cache bf16|nvfp4|q8|k8v4]\n"
         "                    [--prefill auto|bf16|int8] [--mtp N] [--dflash DIR]\n"
         "                    [--expert-memory auto|all|GIB]\n"
         "                    [--no-dspark] [--plain] [--prompt N [--tokens N]]\n"
@@ -146,6 +146,7 @@ static void capability_list(uint32_t caps, char *out, size_t size) {
                {QD_CAP_VIDEO, "video"},     {QD_CAP_MTP, "MTP drafts"},
                {QD_CAP_DFLASH, "DFlash2"},  {QD_CAP_DSPARK, "DSpark"},
                {QD_CAP_COPIES, "copy drafts"}, {QD_CAP_NVFP4, "NVFP4 KV cache"},
+               {QD_CAP_KV_Q8, "Q8/K8V4 KV cache"},
                {QD_CAP_REUSE, "prefix reuse"}, {QD_CAP_PARK, "parking"}};
   size_t n = 0;
   out[0] = 0;
@@ -285,7 +286,7 @@ static int unsupported(const char *dir, const char *reason, const qd_hardware *h
 
 static void print_plan(const qd_memory_plan *p) {
   printf("  Engine: capacity %u, chunk %u, KV %s, drafts %s\n", p->capacity, p->chunk,
-         p->kv_nvfp4 ? "NVFP4" : "BF16", p->drafts);
+         qd_kv_display(p->kv_nvfp4), p->drafts);
   printf("  Metal memory: %.2f GiB (weights %.2f, of which copies %.2f; drafts %.2f; "
          "state %.2f; KV %.2f; scratch %.2f)\n",
          (double)p->total / GiB, (double)p->weights / GiB, (double)p->weight_copies / GiB,
@@ -313,7 +314,7 @@ static void print_json(const char *dir, const qd_memory_plan *p, qd_fit fit,
       "{s:b,s:s,s:s,s:I,s:I,s:s,s:s,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,"
       "s:s,s:s,s:s,s:s,s:I,s:I,s:I,s:I,s:I,s:I,s:{s:I,s:I,s:I,s:I,s:b,s:b,s:s}}",
       "supported", 1, "model", dir, "family", f ? f->name : "", "capacity",
-      (json_int_t)p->capacity, "chunk", (json_int_t)p->chunk, "kv", p->kv_nvfp4 ? "nvfp4" : "bf16",
+      (json_int_t)p->capacity, "chunk", (json_int_t)p->chunk, "kv", qd_kv_name(p->kv_nvfp4),
       "drafts", p->drafts, "weights", (json_int_t)p->weights, "weight_copies",
       (json_int_t)p->weight_copies, "weight_duplicates", (json_int_t)p->weight_duplicates,
       "weight_buffers", (json_int_t)p->weight_buffers,
@@ -511,8 +512,8 @@ int quench_check_main(int argc, char **argv) {
       ++i;
     else if (!strcmp(a, "--mtp") && (!strcmp(v, "0") ? (depth = 0, 1) : !parse_uint(v, 3, &depth)))
       o.mtp_depth = (int)depth, ++i;
-    else if (!strcmp(a, "--kv-cache") && (!strcmp(v, "bf16") || !strcmp(v, "nvfp4")))
-      o.kv_nvfp4 = !strcmp(v, "nvfp4"), ++i;
+    else if (!strcmp(a, "--kv-cache") && !qd_kv_parse(v, &o.kv_nvfp4))
+      ++i;
     else if (!strcmp(a, "--prefill") && !qd_prefill_parse(v, &prefill))
       o.prefill = prefill, ++i;
     else if (!strcmp(a, "--expert-memory") && !qd_expert_memory_parse(v, &o.expert_bytes))

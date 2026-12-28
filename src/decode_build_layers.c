@@ -793,6 +793,11 @@ static void kv_split(qd_model *m, const attention *a, uint32_t picks) {
 // AttentionCache.append for `rows` new keys, then its block-index update.
 // raw holds the index keys alone (stride 128) or after the index queries in
 // the full projection (stride 640).
+static const char *q4_kv_kernel(int mode, const char *q4, const char *q8,
+                                const char *k8v4) {
+  return mode == QD_KV_Q8 ? q8 : mode == QD_KV_K8V4 ? k8v4 : q4;
+}
+
 void qd_db_append_rows(qd_model *m, const attention *a, uint32_t k,
                         uint32_t value, uint32_t raw, uint32_t pos,
                         uint32_t start, uint32_t rows, uint32_t stride) {
@@ -803,7 +808,8 @@ void qd_db_append_rows(qd_model *m, const attention *a, uint32_t k,
     return;
   }
   if (m->quant_kv)
-    OP(m, "attention_append_q4",
+    OP(m, q4_kv_kernel(m->quant_kv, "attention_append_q4", "attention_append_q8",
+                       "attention_append_k8v4"),
        B(k, value, raw, pos, a->keys, a->values, a->index_cache, a->positions),
        P(start, rows, m->capacity, stride), rows, 2, 1, 256);
   else
@@ -913,7 +919,9 @@ static uint32_t sparse_attention(qd_model *m, const attention *a, uint32_t q,
     uint32_t parts = m->picked_parts ? m->picked_parts : 32u;
     uint32_t partial = qd_db_alloc(m, (uint64_t)rows * 16 * parts * 258 * 4);
     uint32_t gated = qd_db_alloc(m, PADDED * 4096 * 2);
-    OP(m, "attention_picked_gqa_q4", B(q, a->keys, a->values, picks, partial),
+    OP(m, q4_kv_kernel(m->quant_kv, "attention_picked_gqa_q4",
+                       "attention_picked_gqa_q8", "attention_picked_gqa_k8v4"),
+       B(q, a->keys, a->values, picks, partial),
        P(start, rows, m->capacity, parts), 2, rows, parts, 128);
     partition_gate(m, partial, query, gated, parts, rows);
     return gated;
@@ -987,17 +995,24 @@ static uint32_t attention_large(qd_model *m, const attention *a, uint32_t x,
   uint32_t gated = qd_db_alloc(m, (uint64_t)tile_rows(rows) * 4096 * 2);
   if (m->quant_kv) {
     if (sparse && rows >= 32) {
-      OP(m, "attention_selected_fast_q4",
+      OP(m, q4_kv_kernel(m->quant_kv, "attention_selected_fast_q4",
+                         "attention_selected_fast_q8",
+                         "attention_selected_fast_k8v4"),
          B(q, a->keys, a->values, picks, query, gated),
          P(start, rows, m->capacity), rows, 2, 1, 64);
     } else if (rows >= 32) {
-      OP(m, "attention_dense_staged_q4",
+      OP(m, q4_kv_kernel(m->quant_kv, "attention_dense_staged_q4",
+                         "attention_dense_staged_q8",
+                         "attention_dense_staged_k8v4"),
          B(q, a->keys, a->values, query, gated), P(start, rows, m->capacity),
          16, (rows + 63) / 64, 1, 256);
     } else {
       uint32_t parts = 16u;
       uint32_t partial = qd_db_alloc(m, (uint64_t)rows * 16 * parts * 258 * 4);
-      OP(m, "attention_picked_gqa_q4", B(q, a->keys, a->values, picks, partial),
+      OP(m, q4_kv_kernel(m->quant_kv, "attention_picked_gqa_q4",
+                         "attention_picked_gqa_q8",
+                         "attention_picked_gqa_k8v4"),
+         B(q, a->keys, a->values, picks, partial),
          P(start, rows, m->capacity, parts), 2, rows, parts, 128);
       partition_gate(m, partial, query, gated, parts, rows);
     }
@@ -1048,12 +1063,16 @@ uint32_t qd_db_attention_block(qd_model *m, const attention *a, uint32_t x,
     if (total >= 1024) {
       uint32_t parts = 32u;
       uint32_t partial = qd_db_alloc(m, (uint64_t)rows * 16 * parts * 258 * 4);
-      OP(m, "attention_picked_gqa_q4",
+      OP(m, q4_kv_kernel(m->quant_kv, "attention_picked_gqa_q4",
+                         "attention_picked_gqa_q8",
+                         "attention_picked_gqa_k8v4"),
          B(q, a->keys, a->values, m->dummy, partial),
          P(start, rows, m->capacity, parts), 2, rows, parts, 128);
       partition_gate(m, partial, query, gated, parts, rows);
     } else {
-      OP(m, "attention_dense_vector_q4",
+      OP(m, q4_kv_kernel(m->quant_kv, "attention_dense_vector_q4",
+                         "attention_dense_vector_q8",
+                         "attention_dense_vector_k8v4"),
          B(q, a->keys, a->values, query, gated), P(start, m->capacity), 16,
          rows, 1, 1024);
     }

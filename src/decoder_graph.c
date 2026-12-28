@@ -3,6 +3,7 @@
 #include "exl3.h"
 #include "muse_glimmer_graph.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,6 +26,13 @@ static const qd_signature k_signatures[] = {
     {"decoder_merge_64", 2, BIT(1), 0},
     {"decoder_prefill_64", 4, BIT(3), 0},
     {"decoder_prefill_64_sinks", 5, BIT(4), 0},
+    {"kv_append_q8_d128", 4, BIT(2) | BIT(3), 0},
+    {"kv_append_k8v4_d128", 4, BIT(2) | BIT(3), 0},
+    {"kv_flash_prefill_d128_q8", 8, BIT(7), 0},
+    {"kv_flash_prefill_d128_k8v4", 8, BIT(7), 0},
+    {"kv_decode_stream_d128_q8", 4, BIT(3), 0},
+    {"kv_decode_stream_d128_k8v4", 4, BIT(3), 0},
+    {"kv_decode_reduce_d128", 3, BIT(2), 0},
 };
 
 // Its own kernels, with the attention for 64-wide heads, and the attention for
@@ -35,6 +43,9 @@ static const char *const k_kernels[] = {
     "mg15_attn_merge",      "mg15_prefill_global",   "vocab_argmax_rows_p1",
     "vocab_argmax_rows_p2", "affine_embed",          "decoder_spans_64",
     "decoder_spans_64_quad", "decoder_merge_64",     "decoder_prefill_64",
+    "kv_append_q8_d128",    "kv_append_k8v4_d128",   "kv_flash_prefill_d128_q8",
+    "kv_flash_prefill_d128_k8v4", "kv_decode_stream_d128_q8",
+    "kv_decode_stream_d128_k8v4", "kv_decode_reduce_d128",
 };
 
 // From this many rows attention runs as a prompt chunk.
@@ -171,6 +182,12 @@ static void append(const qd_decoder_graph *f, qd_graph *g, const qd_decoder_laye
            up(rows * KV, 256u), 1, 1, 256);
     return;
   }
+  if (f->kv_mode == QD_KV_Q8 || f->kv_mode == QD_KV_K8V4) {
+    EMIT(g, f->kv_mode == QD_KV_Q8 ? "kv_append_q8_d128" : "kv_append_k8v4_d128",
+         B(k, v, l->k_cache, l->v_cache), B(start, f->capacity, 0u, f->c.kv_heads),
+         2u * f->c.kv_heads, rows, 1, 32);
+    return;
+  }
   EMIT(g, "mg15_kv_append", B(k, v, l->k_cache, l->v_cache), B(KV, rows, start, f->capacity),
        up(rows * KV, 256u), 1, 1, 256);
 }
@@ -203,6 +220,23 @@ static void attention(const qd_decoder_graph *f, qd_graph *g, uint32_t layer,
       EMIT(g, "decoder_spans_64_sinks", B(q, l->k_cache, l->v_cache, l->sinks, partial),
            B(start, parts, heads, kv, window), heads / 8, parts, rows, 64);
       EMIT(g, "decoder_merge_64", B(partial, out), B(parts, heads), heads, rows, 1, 64);
+    }
+    return;
+  }
+  if (f->kv_mode == QD_KV_Q8 || f->kv_mode == QD_KV_K8V4) {
+    uint32_t scale = qd_f32_bits(1.0f / sqrtf((float)f->c.head_dim));
+    if (rows >= CHUNK_ROWS) {
+      EMIT(g,
+           f->kv_mode == QD_KV_Q8 ? "kv_flash_prefill_d128_q8" : "kv_flash_prefill_d128_k8v4",
+           B(q, l->k_cache, l->v_cache, f->dummy, f->dummy, f->dummy, f->dummy, out),
+           B(start, rows, f->capacity, heads, kv, 0u, 0u, scale), heads, up(rows, 64u), 1, 128);
+    } else {
+      EMIT(g,
+           f->kv_mode == QD_KV_Q8 ? "kv_decode_stream_d128_q8" : "kv_decode_stream_d128_k8v4",
+           B(q, l->k_cache, l->v_cache, partial),
+           B(start, f->capacity, parts, heads, kv, scale), kv, rows, parts, 32u * group);
+      EMIT(g, "kv_decode_reduce_d128", B(partial, f->dummy, out), B(parts, heads), heads, rows, 1,
+           128);
     }
     return;
   }
@@ -308,7 +342,7 @@ static void build_step(qd_decoder_graph *f, qd_graph *g, uint32_t start, uint32_
         biased_heads(f, g, l, q, k, v, qr, start, rows, false);
       else
         rotate(f, g, q, l->q_norm, qr, c->heads, start, rows);
-      if (fused && !c->sliding_window) {
+      if (fused && !c->sliding_window && !f->kv_mode) {
         float scale = c->rope.type == QD_ROPE_YARN ? c->rope.attention_factor : 1.0f;
         EMIT(g, "decoder_kv_heads",
              B(k, l->k_norm ? l->k_norm : f->dummy, f->frequencies, v, l->k_cache, l->v_cache),

@@ -37,13 +37,15 @@ static void transfer_state(const nh_park_store *st, nh_stage_data_fn data_fn,
       p = queue_copy(&b, p, data_fn(a->conv_state), st->conv_bytes, restore);
       p = queue_copy(&b, p, data_fn(a->ssm_state), st->ssm_bytes, restore);
     } else if (rows && st->cfg.kind[l] == '*') {
-      size_t stride = st->kv_row_bytes;
+      size_t k_stride = st->kv_row_bytes;
+      size_t v_stride = st->kv_v_row_bytes ? st->kv_v_row_bytes : k_stride;
       for (uint32_t h = 0; h < st->cfg.n_kv; ++h) {
-        size_t offset = h * stride * st->capacity;
-        p = queue_copy(&b, p, (unsigned char *)data_fn(a->k_cache) + offset,
-                       rows * stride, restore);
-        p = queue_copy(&b, p, (unsigned char *)data_fn(a->v_cache) + offset,
-                       rows * stride, restore);
+        p = queue_copy(&b, p,
+                       (unsigned char *)data_fn(a->k_cache) + h * k_stride * st->capacity,
+                       rows * k_stride, restore);
+        p = queue_copy(&b, p,
+                       (unsigned char *)data_fn(a->v_cache) + h * v_stride * st->capacity,
+                       rows * v_stride, restore);
       }
     }
   }
@@ -102,16 +104,17 @@ static uint32_t matched(const nh_history *h, const uint32_t *ids,
   return i == h->length ? i : i >= h->prompt ? h->prompt : 0;
 }
 
-void nh_park_init(nh_park_store *st, const nh_config *cfg,
-                  const nh_park_handles *handles, uint32_t capacity,
-                  uint32_t kv_row_bytes, uint32_t park_count,
-                  uint64_t park_bytes) {
+void nh_park_init_kv(nh_park_store *st, const nh_config *cfg,
+                     const nh_park_handles *handles, uint32_t capacity,
+                     uint32_t k_row_bytes, uint32_t v_row_bytes,
+                     uint32_t park_count, uint64_t park_bytes) {
   memset(st, 0, sizeof *st);
   st->disk.lock_fd = -1;
   st->cfg = *cfg;
   st->handles = *handles;
   st->capacity = capacity;
-  st->kv_row_bytes = kv_row_bytes;
+  st->kv_row_bytes = k_row_bytes;
+  st->kv_v_row_bytes = v_row_bytes ? v_row_bytes : k_row_bytes;
   st->park_count = park_count;
   st->park_bytes = park_bytes;
   st->conv_bytes = (uint64_t)(cfg->conv_kernel - 1) * nh_conv_dim(cfg) * 2u;
@@ -120,9 +123,18 @@ void nh_park_init(nh_park_store *st, const nh_config *cfg,
     if (cfg->kind[l] == 'M')
       st->rolling_bytes += st->conv_bytes + st->ssm_bytes;
     else if (cfg->kind[l] == '*')
-      st->kv_bytes_per_row += 2ull * cfg->n_kv * kv_row_bytes;
+      st->kv_bytes_per_row +=
+          (uint64_t)cfg->n_kv * ((uint64_t)st->kv_row_bytes + st->kv_v_row_bytes);
   }
   st->rolling_bytes += (size_t)cfg->vocab * 2 + sizeof(uint32_t);
+}
+
+void nh_park_init(nh_park_store *st, const nh_config *cfg,
+                  const nh_park_handles *handles, uint32_t capacity,
+                  uint32_t kv_row_bytes, uint32_t park_count,
+                  uint64_t park_bytes) {
+  nh_park_init_kv(st, cfg, handles, capacity, kv_row_bytes, kv_row_bytes,
+                  park_count, park_bytes);
 }
 
 void nh_park_free(nh_park_store *st) {
@@ -244,7 +256,7 @@ static size_t disk_payload_bytes(const nh_park_store *st, uint32_t len) {
 int nh_park_disk_key(const char *model_dir, const char *library_path,
                      int kv_cache_q4, uint32_t capacity, uint32_t chunk,
                      uint8_t key[32]) {
-  return qp_model_namespace_hash("nemotron_h", kv_cache_q4 ? "nvfp4" : "bf16",
+  return qp_model_namespace_hash("nemotron_h", qd_kv_name(kv_cache_q4),
                                  1, model_dir, NULL, library_path, capacity,
                                  chunk, key);
 }

@@ -20,6 +20,7 @@
 #include <metal_stdlib>
 using namespace metal;
 #include "nvfp4.h"
+#include "kv_q8.h"
 
 typedef bfloat B;
 typedef vec<B, 4> B4;
@@ -339,6 +340,68 @@ kernel void q35_kv_append_q4(device const B *k, device const B *v,
         half(a > 0.0f ? a * (1.0f / 6.0f) : 0.0f);
 }
 
+// Symmetric Q8_0 (group-32, D + D/16 B/row) KV append for Qwen3.5 (D <= 256).
+// Grid (2 * kv_heads, rows, 1), width 256.
+kernel void q35_kv_append_q8(device const B *k, device const B *v,
+                             device uchar *k_cache, device uchar *v_cache,
+                             Q35_P, Q35_GROUP, Q35_TID) {
+  uint start = p[0], cap = p[1], kvh = p[2], D = p[3];
+  uint head = g.x % kvh, rb = kv_q8_row_bytes(D);
+  bool key = g.x < kvh;
+  device const B *src = (key ? k : v) + (ulong(g.y) * kvh + head) * D;
+  device uchar *dst = (key ? k_cache : v_cache) +
+                      (ulong(head) * cap + start + g.y) * rb;
+  float x = tid < D ? float(src[tid]) : 0.0f;
+  float a = simd_max(fabs(x));
+  float sc = a > 0.0f ? a * (1.0f / 127.0f) : 0.0f;
+  float inv = a > 0.0f ? 127.0f / a : 0.0f;
+  if (tid < D)
+    ((device int8_t *)dst)[tid] = kv_q8_encode(x, inv);
+  if (tid < D && (tid & 31u) == 0u)
+    *(device half *)(dst + D + (tid >> 5) * 2u) = half(sc);
+}
+
+// Mixed K8+V4 KV append for Qwen3.5: K in Q8_0, V in NVFP4.
+// Grid (2 * kv_heads, rows, 1), width 256.
+kernel void q35_kv_append_k8v4(device const B *k, device const B *v,
+                               device uchar *k_cache, device uchar *v_cache,
+                               Q35_P, Q35_GROUP, Q35_TID) {
+  uint start = p[0], cap = p[1], kvh = p[2], D = p[3];
+  uint head = g.x % kvh;
+  bool key = g.x < kvh;
+  device const B *src = (key ? k : v) + (ulong(g.y) * kvh + head) * D;
+  float x = tid < D ? float(src[tid]) : 0.0f;
+  if (key) {
+    uint rb = kv_q8_row_bytes(D);
+    device uchar *dst = k_cache + (ulong(head) * cap + start + g.y) * rb;
+    float a = simd_max(fabs(x));
+    float sc = a > 0.0f ? a * (1.0f / 127.0f) : 0.0f;
+    float inv = a > 0.0f ? 127.0f / a : 0.0f;
+    if (tid < D)
+      ((device int8_t *)dst)[tid] = kv_q8_encode(x, inv);
+    if (tid < D && (tid & 31u) == 0u)
+      *(device half *)(dst + D + (tid >> 5) * 2u) = half(sc);
+  } else {
+    uint rb = nvfp4_row_bytes(D);
+    device uchar *dst = v_cache + (ulong(head) * cap + start + g.y) * rb;
+    float a = fabs(x);
+    a = max(a, simd_shuffle_xor(a, 8));
+    a = max(a, simd_shuffle_xor(a, 4));
+    a = max(a, simd_shuffle_xor(a, 2));
+    a = max(a, simd_shuffle_xor(a, 1));
+    float inv = a > 0.0f ? 6.0f / a : 0.0f;
+    uint code = nvfp4_encode(x, inv) << ((tid & 7u) * 4u);
+    code |= simd_shuffle_xor(code, 1);
+    code |= simd_shuffle_xor(code, 2);
+    code |= simd_shuffle_xor(code, 4);
+    if (tid < D && (tid & 7u) == 0u)
+      *(device uint *)(dst + (tid >> 3) * 4u) = code;
+    if (tid < D && (tid & 15u) == 0u)
+      *(device half *)(dst + (D >> 1) + (tid >> 4) * 2u) =
+          half(a > 0.0f ? a * (1.0f / 6.0f) : 0.0f);
+  }
+}
+
 // Eight channels 8w..8w+7 of an NVFP4 row, decoded exactly in F32 (the FP4
 // value times the FP16 scale).
 static inline void q35_nvfp4_load8(device const uchar *row, uint w, uint D,
@@ -352,16 +415,24 @@ static inline void q35_nvfp4_load8(device const uchar *row, uint w, uint D,
   }
 }
 
-// q35_attention_q4: q35_attention<256> over NVFP4 caches, with the same key
-// order, online softmax and eight-way merge; lane l owns channels 8l..8l+7
-// (one code word). Causal only (kv_len 0). p as q35_attention with D == 256.
-// Grid (heads, rows, 1), width 256.
-kernel void q35_attention_q4(device const B *q, device const uchar *k_cache,
-                             device const uchar *v_cache, device B *out, Q35_P,
-                             Q35_GROUP, Q35_TID, Q35_SG, Q35_LANE) {
-  threadgroup float sm_m[8], sm_l[8];
-  threadgroup float sm_acc[8][256];
-  const uint D = 256u, rb = nvfp4_row_bytes(256u);
+static inline void q35_q8_load8(device const uchar *row, uint w, uint D,
+                                thread float (&x)[8]) {
+  float4 lo, hi;
+  kv_q8_decode8_f32(row, w, D, lo, hi);
+  x[0] = lo.x; x[1] = lo.y; x[2] = lo.z; x[3] = lo.w;
+  x[4] = hi.x; x[5] = hi.y; x[6] = hi.z; x[7] = hi.w;
+}
+
+template <bool K_Q8, bool V_Q8>
+inline void q35_attention_quant(device const B *q, device const uchar *k_cache,
+                                device const uchar *v_cache, device B *out,
+                                constant uint *p, uint3 g, uint tid, uint sg,
+                                uint lane, threadgroup float (&sm_m)[8],
+                                threadgroup float (&sm_l)[8],
+                                threadgroup float (&sm_acc)[8][256]) {
+  const uint D = 256u;
+  constexpr uint krb = K_Q8 ? kv_q8_row_bytes(256u) : nvfp4_row_bytes(256u);
+  constexpr uint vrb = V_Q8 ? kv_q8_row_bytes(256u) : nvfp4_row_bytes(256u);
   uint pos0 = p[0], cap = p[2], heads = p[3], kvh = p[4];
   float scale = as_type<float>(p[6]);
   uint head = g.x, row = g.y, kv = head / (heads / kvh);
@@ -373,10 +444,13 @@ kernel void q35_attention_q4(device const B *q, device const uchar *k_cache,
     acc[i] = 0.0f;
   }
   float m = -INFINITY, l = 0.0f;
-  device const uchar *kb = k_cache + ulong(kv) * cap * rb;
-  device const uchar *vb = v_cache + ulong(kv) * cap * rb;
+  device const uchar *kb = k_cache + ulong(kv) * cap * krb;
+  device const uchar *vb = v_cache + ulong(kv) * cap * vrb;
   for (uint j = sg; j < keys; j += 8u) {
-    q35_nvfp4_load8(kb + ulong(j) * rb, lane, D, kx);
+    if constexpr (K_Q8)
+      q35_q8_load8(kb + ulong(j) * krb, lane, D, kx);
+    else
+      q35_nvfp4_load8(kb + ulong(j) * krb, lane, D, kx);
     float s = 0.0f;
     for (uint i = 0; i < 8u; ++i)
       s = fma(qv[i], kx[i], s);
@@ -384,7 +458,10 @@ kernel void q35_attention_q4(device const B *q, device const uchar *k_cache,
     float nm = max(m, s);
     float f = exp(m - nm), e = exp(s - nm);
     l = l * f + e;
-    q35_nvfp4_load8(vb + ulong(j) * rb, lane, D, vx);
+    if constexpr (V_Q8)
+      q35_q8_load8(vb + ulong(j) * vrb, lane, D, vx);
+    else
+      q35_nvfp4_load8(vb + ulong(j) * vrb, lane, D, vx);
     for (uint i = 0; i < 8u; ++i)
       acc[i] = acc[i] * f + e * vx[i];
     m = nm;
@@ -406,6 +483,34 @@ kernel void q35_attention_q4(device const B *q, device const uchar *k_cache,
   for (uint s = 0; s < 8u; ++s)
     o += sm_m[s] == -INFINITY ? 0.0f : sm_acc[s][tid] * exp(sm_m[s] - M);
   out[(ulong(row) * heads + head) * D + tid] = B(o / L);
+}
+
+// q35_attention_q4: q35_attention<256> over NVFP4 caches.
+kernel void q35_attention_q4(device const B *q, device const uchar *k_cache,
+                             device const uchar *v_cache, device B *out, Q35_P,
+                             Q35_GROUP, Q35_TID, Q35_SG, Q35_LANE) {
+  threadgroup float sm_m[8], sm_l[8];
+  threadgroup float sm_acc[8][256];
+  q35_attention_quant<false, false>(q, k_cache, v_cache, out, p, g, tid, sg,
+                                    lane, sm_m, sm_l, sm_acc);
+}
+
+kernel void q35_attention_q8(device const B *q, device const uchar *k_cache,
+                             device const uchar *v_cache, device B *out, Q35_P,
+                             Q35_GROUP, Q35_TID, Q35_SG, Q35_LANE) {
+  threadgroup float sm_m[8], sm_l[8];
+  threadgroup float sm_acc[8][256];
+  q35_attention_quant<true, true>(q, k_cache, v_cache, out, p, g, tid, sg,
+                                  lane, sm_m, sm_l, sm_acc);
+}
+
+kernel void q35_attention_k8v4(device const B *q, device const uchar *k_cache,
+                               device const uchar *v_cache, device B *out,
+                               Q35_P, Q35_GROUP, Q35_TID, Q35_SG, Q35_LANE) {
+  threadgroup float sm_m[8], sm_l[8];
+  threadgroup float sm_acc[8][256];
+  q35_attention_quant<true, false>(q, k_cache, v_cache, out, p, g, tid, sg,
+                                   lane, sm_m, sm_l, sm_acc);
 }
 
 // ---- Output gate --------------------------------------------------------------

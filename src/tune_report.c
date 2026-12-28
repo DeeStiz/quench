@@ -1,5 +1,6 @@
 // The text `quench tune` prints. No Metal here, so any machine can test it.
 #include "tune_report.h"
+#include "kv_cache.h"
 
 enum { SETTINGS = 23 };
 
@@ -61,7 +62,7 @@ static void details(FILE *f, const tune_plan *p, const tune_plan *b) {
 
 static void model(FILE *f, const tune_report *r) {
   static const char *const goals[4] = {"auto", "latency", "throughput", "memory"};
-  fprintf(f, "\n%s with the %s cache:\n", r->model, r->nvfp4 ? "NVFP4" : "BF16");
+  fprintf(f, "\n%s with the %s cache:\n", r->model, qd_kv_display(r->nvfp4));
   if (r->chunk[AUTO])
     fprintf(f, "  Prompts up to 4,096 tokens are read %d at a time (default 2048).\n", r->chunk[AUTO]);
   if (r->explain)

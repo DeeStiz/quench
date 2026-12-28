@@ -319,12 +319,22 @@ static const qd_signature signatures[] = {
     // Step 9 4-lane FP32 DeltaNet prefill scan and vectorized norm_gate.
     {"delta_scan_prefill_4", 5, BIT(3) | BIT(4), 0},
     {"delta_norm_gate_fast", 4, BIT(3), 0},
-    // Step 10 QAT-native NVFP4 KV cache (160 B/row, 3.2x smaller than BF16).
+    // Step 10 Quantized KV cache (NVFP4, Q8_0, and mixed K8+V4).
     {"attention_append_q4", 8, BIT(4) | BIT(5) | BIT(6) | BIT(7), 0},
+    {"attention_append_q8", 8, BIT(4) | BIT(5) | BIT(6) | BIT(7), 0},
+    {"attention_append_k8v4", 8, BIT(4) | BIT(5) | BIT(6) | BIT(7), 0},
     {"attention_picked_gqa_q4", 5, BIT(4), 0},
+    {"attention_picked_gqa_q8", 5, BIT(4), 0},
+    {"attention_picked_gqa_k8v4", 5, BIT(4), 0},
     {"attention_dense_vector_q4", 5, BIT(4), 0},
+    {"attention_dense_vector_q8", 5, BIT(4), 0},
+    {"attention_dense_vector_k8v4", 5, BIT(4), 0},
     {"attention_selected_fast_q4", 6, BIT(5), 0},
+    {"attention_selected_fast_q8", 6, BIT(5), 0},
+    {"attention_selected_fast_k8v4", 6, BIT(5), 0},
     {"attention_dense_staged_q4", 5, BIT(4), 0},
+    {"attention_dense_staged_q8", 5, BIT(4), 0},
+    {"attention_dense_staged_k8v4", 5, BIT(4), 0},
     // DFlash2 block-diffusion parallel speculative drafting.
     {"dflash_capture_tap", 2, BIT(1), 0},
     {"dflash_bf16_linear_small", 3, BIT(2), 0},
@@ -337,10 +347,16 @@ static const qd_signature signatures[] = {
     {"dflash_qk_norm_rope", 6, BIT(4) | BIT(5), 0},
     {"dflash_k_norm_rope_append", 5, BIT(3) | BIT(4), 0},
     {"dflash_attn_sliding", 6, BIT(5), 0},
-    // Shared head_dim=128 NAX FlashAttention, GQA split-K decode, and NVFP4 KV append.
+    // Shared head_dim=128 NAX FlashAttention, GQA split-K decode, and quantized KV append.
     {"kv_append_q4_d128", 4, BIT(2) | BIT(3), 0},
+    {"kv_append_q8_d128", 4, BIT(2) | BIT(3), 0},
+    {"kv_append_k8v4_d128", 4, BIT(2) | BIT(3), 0},
     {"kv_flash_prefill_d128_bf16", 8, BIT(7), 0},
     {"kv_flash_prefill_d128_q4", 8, BIT(7), 0},
+    {"kv_flash_prefill_d128_q8", 8, BIT(7), 0},
+    {"kv_flash_prefill_d128_k8v4", 8, BIT(7), 0},
+    {"kv_decode_stream_d128_q8", 4, BIT(3), 0},
+    {"kv_decode_stream_d128_k8v4", 4, BIT(3), 0},
     {"kv_flash_prefill_d128_gate_bf16", 8, BIT(7), 0},
     {"kv_flash_prefill_d128_gate_q4", 8, BIT(7), 0},
     {"kv_flash_prefill_d128_rel_sink_gate_bf16", 8, BIT(7), 0},

@@ -7,6 +7,7 @@ using namespace mpp::tensor_ops;
 typedef bfloat B;
 #include "bf16_gate.h"
 #include "nvfp4.h"
+#include "kv_q8.h"
 #define PARAM constant uint *p [[buffer(15)]]
 #define GLOBAL uint i [[thread_position_in_grid]]
 #define GROUP uint3 g [[threadgroup_position_in_grid]]
@@ -586,8 +587,8 @@ SELECTED(attention_selected_prefetch)
 SELECTED(attention_selected_prefetch_values)
 
 // The same with the gate applied, over either cache format.
-template <typename CACHE>
-inline void selected_gated(device const B *query, CACHE keys, CACHE values,
+template <typename KCACHE, typename VCACHE>
+inline void selected_gated(device const B *query, KCACHE keys, VCACHE values,
                            device const uint *selected, device const B *qgate,
                            device B *out, constant uint *p, uint3 g, uint lane,
                            uint sg, threadgroup SelectedWindow &window) {
@@ -621,6 +622,27 @@ kernel void attention_selected_fast_q4(device const B *query, device const uchar
   threadgroup SelectedWindow window;
   uint base = g.y * (p[2] ? p[2] : p[0] + p[1]) * NVFP4_ROW_BYTES;
   selected_gated(query, CacheNVFP4{keys + base}, CacheNVFP4{values + base}, selected, qgate,
+                 out, p, g, lane, sg, window);
+}
+kernel void attention_selected_fast_q8(device const B *query, device const uchar *keys,
+                                       device const uchar *values, device const uint *selected,
+                                       device const B *qgate, device B *out, PARAM, GROUP, LANE,
+                                       uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup SelectedWindow window;
+  ulong stride = ulong(p[2] ? p[2] : p[0] + p[1]);
+  ulong base = ulong(g.y) * stride * KV_Q8_ROW_BYTES;
+  selected_gated(query, CacheQ8{keys + base}, CacheQ8{values + base}, selected, qgate,
+                 out, p, g, lane, sg, window);
+}
+kernel void attention_selected_fast_k8v4(device const B *query, device const uchar *keys,
+                                         device const uchar *values, device const uint *selected,
+                                         device const B *qgate, device B *out, PARAM, GROUP, LANE,
+                                         uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup SelectedWindow window;
+  ulong stride = ulong(p[2] ? p[2] : p[0] + p[1]);
+  ulong kbase = ulong(g.y) * stride * KV_Q8_ROW_BYTES;
+  ulong vbase = ulong(g.y) * stride * NVFP4_ROW_BYTES;
+  selected_gated(query, CacheQ8{keys + kbase}, CacheNVFP4{values + vbase}, selected, qgate,
                  out, p, g, lane, sg, window);
 }
 #else
@@ -1164,10 +1186,54 @@ kernel void attention_picked_gqa(device const B *q, device const B *k,
   picked_gqa(q, k, v, selected, partial, p, g, lane, sg);
 }
 
+inline PickedChannels picked_load_q8(device const uchar *cache, uint row, uint lane) {
+  PickedChannels channels;
+  kv_q8_decode8_f32(cache + ulong(row) * KV_Q8_ROW_BYTES, lane, 256u, channels.lo, channels.hi);
+  return channels;
+}
+
+template <bool K_Q8, bool V_Q8>
+inline void picked_gqa_quant(device const B *q, device const uchar *k, device const uchar *v,
+                             device const uint *selected, device float *partial,
+                             constant uint *p, uint3 g, uint lane, uint sg) {
+  uint kv = g.x, row = g.y, split = g.z, stride = p[2], parts = p[3];
+  uint end = p[0] + row + 1, full = end / 4, winners = min(full, 512u);
+  uint limit = 4 * winners + end % 4;
+  uint h = row * 16 + kv * 8 + sg * 2;
+  PickedChannels q0 = picked_query(q, h, lane), q1 = picked_query(q, h + 1, lane);
+  PickedSum a = {0, 0, -FLT_MAX, 0}, b = {0, 0, -FLT_MAX, 0};
+  for (uint t = split; t < limit; t += parts) {
+    uint pos = t;
+    if (full > 512)
+      pos = t < winners * 4 ? selected[row * 512 + t / 4] * 4 + t % 4
+                            : full * 4 + t % 4;
+    uint index = kv * stride + pos;
+    PickedChannels key = K_Q8 ? picked_load_q8(k, index, lane) : picked_load(k, index, lane);
+    PickedChannels value = V_Q8 ? picked_load_q8(v, index, lane) : picked_load(v, index, lane);
+    float s0 = picked_score(q0, key), s1 = picked_score(q1, key);
+    picked_add(a, s0, value);
+    picked_add(b, s1, value);
+  }
+  picked_store(partial + (h * parts + split) * 258, lane, a);
+  picked_store(partial + ((h + 1) * parts + split) * 258, lane, b);
+}
+
 kernel void attention_picked_gqa_q4(device const B *q, device const uchar *k,
     device const uchar *v, device const uint *selected, device float *partial,
     PARAM, GROUP, LANE, uint sg [[simdgroup_index_in_threadgroup]]) {
   picked_gqa(q, k, v, selected, partial, p, g, lane, sg);
+}
+
+kernel void attention_picked_gqa_q8(device const B *q, device const uchar *k,
+    device const uchar *v, device const uint *selected, device float *partial,
+    PARAM, GROUP, LANE, uint sg [[simdgroup_index_in_threadgroup]]) {
+  picked_gqa_quant<true, true>(q, k, v, selected, partial, p, g, lane, sg);
+}
+
+kernel void attention_picked_gqa_k8v4(device const B *q, device const uchar *k,
+    device const uchar *v, device const uint *selected, device float *partial,
+    PARAM, GROUP, LANE, uint sg [[simdgroup_index_in_threadgroup]]) {
+  picked_gqa_quant<true, false>(q, k, v, selected, partial, p, g, lane, sg);
 }
 
 kernel void attention_masked_gate(device const float *partial, device const B *query,
@@ -1373,30 +1439,113 @@ kernel void attention_append_q4(device const B *k, device const B *v,
   }
 }
 
-// One-pass short dense decode attention over NVFP4 KV cache (< 1024 keys).
-// Grid: (16, rows, 1), width 1024. p: start, capacity.
-kernel void attention_dense_vector_q4(device const B *q, device const uchar *k,
-                                      device const uchar *v,
-                                      device const B *qgate, device B *out,
-                                      PARAM, GROUP, LANE,
-                                      uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup float peaks[32], sums[32], transpose[32 * 32];
+template <bool V_Q8>
+inline void attention_append_q8_impl(device const B *k, device const B *v,
+                                     device const B *qk, device const int *pos,
+                                     device uchar *keys, device uchar *values,
+                                     device B *index, device int *positions,
+                                     constant uint *p, uint3 g, uint tid) {
+  uint row = g.x, kv = g.y;
+  if (row >= p[1])
+    return;
+  uint src_idx = (row * 2u + kv) * 256u + tid;
+  float fk = float(k[src_idx]);
+  float fv = float(v[src_idx]);
+
+  // K in Q8_0 (group-32, 272 B/head/pos).
+  float ak = simd_max(fabs(fk));
+  float sk = ak > 0.f ? ak * (1.f / 127.f) : 0.f;
+  float invk = ak > 0.f ? 127.f / ak : 0.f;
+  ulong k_off = (ulong(kv) * ulong(p[2]) + ulong(p[0] + row)) * KV_Q8_ROW_BYTES;
+  ((device int8_t *)(keys + k_off))[tid] = kv_q8_encode(fk, invk);
+  if ((tid & 31u) == 0u)
+    *(device half *)(keys + k_off + 256u + (tid >> 5) * 2u) = half(sk);
+
+  if constexpr (V_Q8) {
+    float av = simd_max(fabs(fv));
+    float sv = av > 0.f ? av * (1.f / 127.f) : 0.f;
+    float invv = av > 0.f ? 127.f / av : 0.f;
+    ((device int8_t *)(values + k_off))[tid] = kv_q8_encode(fv, invv);
+    if ((tid & 31u) == 0u)
+      *(device half *)(values + k_off + 256u + (tid >> 5) * 2u) = half(sv);
+  } else {
+    uint grp = tid >> 4, e = tid & 15u;
+    float av = fabs(fv);
+    av = max(av, simd_shuffle_xor(av, 8));
+    av = max(av, simd_shuffle_xor(av, 4));
+    av = max(av, simd_shuffle_xor(av, 2));
+    av = max(av, simd_shuffle_xor(av, 1));
+    float sv = av > 0.f ? av / 6.f : 0.f;
+    float invv = av > 0.f ? 6.f / av : 0.f;
+    uint cv = nvfp4_encode(fv, invv) << ((e & 7u) * 4u);
+    cv |= simd_shuffle_xor(cv, 1);
+    cv |= simd_shuffle_xor(cv, 2);
+    cv |= simd_shuffle_xor(cv, 4);
+    ulong v_off = (ulong(kv) * ulong(p[2]) + ulong(p[0] + row)) * NVFP4_ROW_BYTES;
+    if ((e & 7u) == 0u)
+      *(device uint *)(values + v_off + (grp * 2u + (e >> 3)) * 4u) = cv;
+    if (e == 0u)
+      *(device half *)(values + v_off + 128u + grp * 2u) = half(sv);
+  }
+  if (kv == 0u) {
+    if (tid < 128u)
+      index[(p[0] + row) * 128u + tid] = qk[row * p[3] + p[3] - 128u + tid];
+    if (tid == 0u)
+      positions[p[0] + row] = pos[row];
+  }
+}
+
+kernel void attention_append_q8(device const B *k, device const B *v,
+                                device const B *qk, device const int *pos,
+                                device uchar *keys, device uchar *values,
+                                device B *index, device int *positions,
+                                PARAM, GROUP, uint tid [[thread_index_in_threadgroup]]) {
+  attention_append_q8_impl<true>(k, v, qk, pos, keys, values, index, positions, p, g, tid);
+}
+
+kernel void attention_append_k8v4(device const B *k, device const B *v,
+                                  device const B *qk, device const int *pos,
+                                  device uchar *keys, device uchar *values,
+                                  device B *index, device int *positions,
+                                  PARAM, GROUP, uint tid [[thread_index_in_threadgroup]]) {
+  attention_append_q8_impl<false>(k, v, qk, pos, keys, values, index, positions, p, g, tid);
+}
+
+// One-pass short dense decode attention over Q8_0 or K8+V4 KV cache (< 1024 keys).
+template <bool K_Q8, bool V_Q8>
+inline void attention_dense_vector_quant(device const B *q, device const uchar *k,
+                                         device const uchar *v, device const B *qgate,
+                                         device B *out, constant uint *p, uint3 g,
+                                         uint lane, uint sg,
+                                         threadgroup float (&peaks)[32],
+                                         threadgroup float (&sums)[32],
+                                         threadgroup float (&transpose)[32 * 32]) {
+  constexpr ulong K_BYTES = K_Q8 ? KV_Q8_ROW_BYTES : NVFP4_ROW_BYTES;
+  constexpr ulong V_BYTES = V_Q8 ? KV_Q8_ROW_BYTES : NVFP4_ROW_BYTES;
   uint head = g.y * 16u + g.x, column = lane * 8u, grp = lane >> 1;
   uint end = p[0] + g.y + 1u;
   float4 qa = float4(*(device const bfloat4 *)(q + head * 256u + column)) * 0.0625f;
   float4 qb = float4(*(device const bfloat4 *)(q + head * 256u + column + 4u)) * 0.0625f;
   float4 numa = 0, numb = 0;
   float peak = -FLT_MAX, sum = 0;
-  ulong kv_base = ulong(g.x >> 3) * ulong(p[1]) * NVFP4_ROW_BYTES;
+  ulong k_base = ulong(g.x >> 3) * ulong(p[1]) * K_BYTES;
+  ulong v_base = ulong(g.x >> 3) * ulong(p[1]) * V_BYTES;
   for (uint pos = sg; pos < end; pos += 32u) {
-    ulong row_off = kv_base + ulong(pos) * NVFP4_ROW_BYTES;
-    uint kw = *(device const uint *)(k + row_off + lane * 4u);
-    float ks = float(*(device const half *)(k + row_off + 128u + grp * 2u));
-    uint vw = *(device const uint *)(v + row_off + lane * 4u);
-    float vs = float(*(device const half *)(v + row_off + 128u + grp * 2u));
     float4 ka, kb, va, vb;
-    nvfp4_decode8_f32(kw, ks, ka, kb);
-    nvfp4_decode8_f32(vw, vs, va, vb);
+    if constexpr (K_Q8) {
+      kv_q8_decode8_f32(k + k_base + ulong(pos) * K_BYTES, lane, 256u, ka, kb);
+    } else {
+      ulong row_off = k_base + ulong(pos) * K_BYTES;
+      nvfp4_decode8_f32(*(device const uint *)(k + row_off + lane * 4u),
+                        float(*(device const half *)(k + row_off + 128u + grp * 2u)), ka, kb);
+    }
+    if constexpr (V_Q8) {
+      kv_q8_decode8_f32(v + v_base + ulong(pos) * V_BYTES, lane, 256u, va, vb);
+    } else {
+      ulong row_off = v_base + ulong(pos) * V_BYTES;
+      nvfp4_decode8_f32(*(device const uint *)(v + row_off + lane * 4u),
+                        float(*(device const half *)(v + row_off + 128u + grp * 2u)), va, vb);
+    }
     float score = fma(qa.x, ka.x, fma(qa.y, ka.y, fma(qa.z, ka.z, qa.w * ka.w)));
     score = fma(qb.x, kb.x, fma(qb.y, kb.y, fma(qb.z, kb.z, fma(qb.w, kb.w, score))));
     score = simd_sum(score);
@@ -1427,17 +1576,50 @@ kernel void attention_dense_vector_q4(device const B *q, device const uchar *k,
   }
 }
 
+kernel void attention_dense_vector_q4(device const B *q, device const uchar *k,
+                                      device const uchar *v,
+                                      device const B *qgate, device B *out,
+                                      PARAM, GROUP, LANE,
+                                      uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float peaks[32], sums[32], transpose[32 * 32];
+  attention_dense_vector_quant<false, false>(q, k, v, qgate, out, p, g, lane, sg,
+                                             peaks, sums, transpose);
+}
+
+kernel void attention_dense_vector_q8(device const B *q, device const uchar *k,
+                                      device const uchar *v,
+                                      device const B *qgate, device B *out,
+                                      PARAM, GROUP, LANE,
+                                      uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float peaks[32], sums[32], transpose[32 * 32];
+  attention_dense_vector_quant<true, true>(q, k, v, qgate, out, p, g, lane, sg,
+                                           peaks, sums, transpose);
+}
+
+kernel void attention_dense_vector_k8v4(device const B *q, device const uchar *k,
+                                        device const uchar *v,
+                                        device const B *qgate, device B *out,
+                                        PARAM, GROUP, LANE,
+                                        uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float peaks[32], sums[32], transpose[32 * 32];
+  attention_dense_vector_quant<true, false>(q, k, v, qgate, out, p, g, lane, sg,
+                                            peaks, sums, transpose);
+}
+
 #ifndef QD_MMA_TILES
-// Fast prefill sparse NAX attention over NVFP4 KV cache + fused SiLU gate.
+// Fast prefill sparse NAX attention over quantized KV caches + fused SiLU gate.
 // Grid: (rows, 2, 1), width 64 (2 simdgroups, 128 output channels each).
-kernel void attention_selected_fast_q4(device const B *query,
-                                       device const uchar *keys,
-                                       device const uchar *values,
-                                       device const uint *selected,
-                                       device const B *qgate, device B *out,
-                                       PARAM, GROUP, LANE,
-                                       uint half_dim
-                                       [[simdgroup_index_in_threadgroup]]) {
+template <bool K_Q8, bool V_Q8>
+inline void attention_selected_fast_quant(device const B *query,
+                                          device const uchar *keys,
+                                          device const uchar *values,
+                                          device const uint *selected,
+                                          device const B *qgate, device B *out,
+                                          constant uint *p, uint3 g, uint lane,
+                                          uint half_dim,
+                                          threadgroup float (&exchange)[2][2][32][8]) {
+  constexpr ulong K_BYTES = K_Q8 ? KV_Q8_ROW_BYTES : NVFP4_ROW_BYTES;
+  constexpr ulong V_BYTES = V_Q8 ? KV_Q8_ROW_BYTES : NVFP4_ROW_BYTES;
   constexpr auto mode = matmul2d_descriptor::mode::multiply_accumulate;
   constexpr auto qt = matmul2d_descriptor(16, 32, 32, false, true, true, mode);
   constexpr auto vt = matmul2d_descriptor(16, 32, 32, false, false, true, mode);
@@ -1449,8 +1631,6 @@ kernel void attention_selected_fast_q4(device const B *query,
   auto v = weighted.get_right_input_cooperative_tensor<half, half, float>();
   auto score = mpp_accumulator(dots, q, k);
   using Acc = decltype(mpp_accumulator(weighted, w, v));
-  // Only eight of the sixteen MPP rows contain query heads. Keep the
-  // four live lanes in each half of the accumulator between KV tiles.
   vec<float, 8> acc[4] = {};
   uint head = fragment_row(lane), col = fragment_column(lane), row = g.x,
        kv = g.y;
@@ -1460,8 +1640,8 @@ kernel void attention_selected_fast_q4(device const B *query,
   uint visible = 4u * kept + (end & 3u);
   uint ch_base = half_dim * 128u + 2u * col;
   device const B *qbase = query + ((row * 2u + kv) * 8u + head) * 256u + ch_base;
-  device const uchar *kbase = keys + ulong(kv) * ulong(stride) * NVFP4_ROW_BYTES;
-  device const uchar *vbase = values + ulong(kv) * ulong(stride) * NVFP4_ROW_BYTES;
+  device const uchar *kbase = keys + ulong(kv) * ulong(stride) * K_BYTES;
+  device const uchar *vbase = values + ulong(kv) * ulong(stride) * V_BYTES;
 
   vec<half, 8> qreg[4];
 #pragma clang loop unroll(full)
@@ -1471,20 +1651,18 @@ kernel void attention_selected_fast_q4(device const B *query,
                            half(qb[4]), half(qb[5]), half(qb[6]), half(qb[7]));
   }
 
-  threadgroup float exchange[2][2][32][8];
   float largest = -INFINITY, denom = 0.f;
-
   uint step = 0u;
   for (uint first = 0u; first < visible; first += 32u, ++step) {
     bool full_tile = first + 32u <= visible;
-    // 131,200 cache rows at 160 bytes each fit in a 32-bit offset.
-    uint offset[4];
+    ulong k_off[4], v_off[4];
 #pragma clang loop unroll(full)
     for (uint i = 0; i < 4u; ++i) {
       uint ordinal = first + i * 8u + head, b = ordinal >> 2;
       uint token = b < kept ? 4u * selected[row * 512u + b] + (ordinal & 3u)
                             : min(end - 1u, 4u * complete + (ordinal & 3u));
-      offset[i] = token * NVFP4_ROW_BYTES;
+      k_off[i] = ulong(token) * K_BYTES;
+      v_off[i] = ulong(token) * V_BYTES;
     }
 #pragma clang loop unroll(full)
     for (uint i = 0; i < 16u; ++i)
@@ -1499,10 +1677,11 @@ kernel void attention_selected_fast_q4(device const B *query,
       uint woff = (ch >> 3) * 4u, soff = 128u + (ch >> 4) * 2u;
 #pragma clang loop unroll(full)
       for (uint r = 0; r < 4u; ++r) {
-        device const uchar *kr = kbase + offset[r];
-        uint kw = *(device const uint *)(kr + woff);
-        half ks = *(device const half *)(kr + soff);
-        vec<half, 8> b = nvfp4_decode8_h(kw, ks);
+        device const uchar *kr = kbase + k_off[r];
+        vec<half, 8> b = K_Q8
+            ? kv_q8_load8_h(kr, ch, 256u)
+            : nvfp4_decode8_h(*(device const uint *)(kr + woff),
+                              *(device const half *)(kr + soff));
 #pragma clang loop unroll(full)
         for (uint j = 0; j < 8u; ++j)
           k[(j >> 2) * 16u + r * 4u + (j & 3u)] = b[j];
@@ -1555,12 +1734,16 @@ kernel void attention_selected_fast_q4(device const B *query,
       uint woff = (ch >> 3) * 4u, soff = 128u + (ch >> 4) * 2u;
 #pragma clang loop unroll(full)
       for (uint r = 0; r < 2u; ++r) {
-        device const uchar *vr0 = vbase + offset[r];
-        device const uchar *vr1 = vbase + offset[2u + r];
-        vec<half, 8> d0 = nvfp4_decode8_h(*(device const uint *)(vr0 + woff),
-                                          *(device const half *)(vr0 + soff));
-        vec<half, 8> d1 = nvfp4_decode8_h(*(device const uint *)(vr1 + woff),
-                                          *(device const half *)(vr1 + soff));
+        device const uchar *vr0 = vbase + v_off[r];
+        device const uchar *vr1 = vbase + v_off[2u + r];
+        vec<half, 8> d0 = V_Q8
+            ? kv_q8_load8_h(vr0, ch, 256u)
+            : nvfp4_decode8_h(*(device const uint *)(vr0 + woff),
+                              *(device const half *)(vr0 + soff));
+        vec<half, 8> d1 = V_Q8
+            ? kv_q8_load8_h(vr1, ch, 256u)
+            : nvfp4_decode8_h(*(device const uint *)(vr1 + woff),
+                              *(device const half *)(vr1 + soff));
 #pragma clang loop unroll(full)
         for (uint j = 0; j < 8u; ++j) {
           uint pos = (j >> 2) * 8u + r * 4u + (j & 3u);
@@ -1593,5 +1776,47 @@ kernel void attention_selected_fast_q4(device const B *query,
       out[obase + ch] =
           B(acc[t][j] * inv_denom) * gate_probability(qgate[gbase + ch]);
     }
+}
+
+kernel void attention_selected_fast_q4(device const B *query,
+                                       device const uchar *keys,
+                                       device const uchar *values,
+                                       device const uint *selected,
+                                       device const B *qgate, device B *out,
+                                       PARAM, GROUP, LANE,
+                                       uint half_dim
+                                       [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float exchange[2][2][32][8];
+  attention_selected_fast_quant<false, false>(query, keys, values, selected,
+                                              qgate, out, p, g, lane, half_dim,
+                                              exchange);
+}
+
+kernel void attention_selected_fast_q8(device const B *query,
+                                       device const uchar *keys,
+                                       device const uchar *values,
+                                       device const uint *selected,
+                                       device const B *qgate, device B *out,
+                                       PARAM, GROUP, LANE,
+                                       uint half_dim
+                                       [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float exchange[2][2][32][8];
+  attention_selected_fast_quant<true, true>(query, keys, values, selected,
+                                            qgate, out, p, g, lane, half_dim,
+                                            exchange);
+}
+
+kernel void attention_selected_fast_k8v4(device const B *query,
+                                         device const uchar *keys,
+                                         device const uchar *values,
+                                         device const uint *selected,
+                                         device const B *qgate, device B *out,
+                                         PARAM, GROUP, LANE,
+                                         uint half_dim
+                                         [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float exchange[2][2][32][8];
+  attention_selected_fast_quant<true, false>(query, keys, values, selected,
+                                             qgate, out, p, g, lane, half_dim,
+                                             exchange);
 }
 #endif
