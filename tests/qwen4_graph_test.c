@@ -95,6 +95,7 @@ static void reset_device(void) {
 typedef struct {
   uint32_t layers;
   uint8_t kinds[Q4_MAX_LAYERS];
+  int q8_projections; // 35B oQ4 attention and DeltaNet projections
   int exl3;    // EXL3 after packing each expert bank
   int trellis; // every projection the builder accepts as oQh trellis words
   int head;    // the MTP draft head
@@ -212,6 +213,7 @@ static void layer(const spec *s, const char *base, uint32_t kind) {
   hyper(s, name, 1);
   snprintf(name, sizeof name, "%s.mlp_hyper_connection", base);
   hyper(s, name, 1);
+  uint32_t bits = s->q8_projections ? 8 : 4;
   if (kind == QD_LINEAR) {
     static const struct {
       const char *name;
@@ -221,7 +223,7 @@ static void layer(const spec *s, const char *base, uint32_t kind) {
              {"out_proj", 4096, HIDDEN}};
     for (size_t j = 0; j < sizeof p / sizeof *p; ++j) {
       snprintf(name, sizeof name, "%s.linear_attn.%s", base, p[j].name);
-      projection(s, name, p[j].k, p[j].n, 4, 64);
+      projection(s, name, p[j].k, p[j].n, bits, 64);
     }
     bind(STREAMS * 4 * 2, "%s.linear_attn.conv1d.weight", base);
     bind(32 * 2, "%s.linear_attn.A_log", base);
@@ -235,7 +237,7 @@ static void layer(const spec *s, const char *base, uint32_t kind) {
              {"v_proj", HIDDEN, 512},  {"o_proj", 4096, HIDDEN}};
     for (size_t j = 0; j < sizeof p / sizeof *p; ++j) {
       snprintf(name, sizeof name, "%s.self_attn.%s", base, p[j].name);
-      projection(s, name, p[j].k, p[j].n, 4, 64);
+      projection(s, name, p[j].k, p[j].n, bits, 64);
     }
     snprintf(name, sizeof name, "%s.self_attn.indexer.index_qk_proj", base);
     if (s->exl3) {
@@ -243,8 +245,8 @@ static void layer(const spec *s, const char *base, uint32_t kind) {
     } else if (s->trellis) {
       trellis(name, 1, HIDDEN, 640);
     } else {
-      affine(name, "", 1, HIDDEN, 640, 4, 64);
-      affine(name, "[512:640]", 1, HIDDEN, 128, 4, 64); // the binder's derived view
+      affine(name, "", 1, HIDDEN, 640, bits, 64);
+      affine(name, "[512:640]", 1, HIDDEN, 128, bits, 64); // the binder's derived view
     }
     bind(256 * 2, "%s.self_attn.q_norm.weight", base);
     bind(256 * 2, "%s.self_attn.k_norm.weight", base);
@@ -669,6 +671,63 @@ static uint32_t matrix_ops(uint32_t rows, const char *kernel) {
   return found;
 }
 
+// The oQ4 checkpoint stores attention and DeltaNet projections in Q8
+// and the routed experts in Q4. Cross the dense-to-sparse index boundary.
+static void narrow_projections(void) {
+  spec s = make(40, "LLLA", 0, 0, 1);
+  s.q8_projections = 1;
+  open_capacity(&s, CAPACITY, 1, 0);
+  qd_model_matrix_verify(model, 1);
+  for (uint32_t rows = 3; rows <= 4; ++rows) {
+    for (uint32_t sparse = 0; sparse <= 1; ++sparse) {
+      uint32_t count, full = 0, output = 0, z = 0, gates = 0, kv = 0, index = 0;
+      uint32_t routed = 0, down = 0;
+      uint32_t start = (sparse ? 2052 : 2051) - rows;
+      if (qd_build_verify_rows(model, start, 0, rows, ops, TEST_MAX_OPS, &count))
+        die("narrow projections");
+      for (uint32_t i = 0; i < count; ++i) {
+        const qd_op *op = &ops[i];
+        const char *name = op->kernel;
+        if (!strcmp(name, rows == 3 ? "affine_vector_three_q8_r2" : "affine_vector_four_q8_r2")) {
+          uint32_t k = op->params[0], n = op->params[1];
+          CHECK(op->params[2] == 8 && op->params[3] == 64 && op->width == 64 &&
+                op->groups[0] == n / 4, "Q8 geometry at %u rows", rows);
+          full += k == HIDDEN && n == 8192;
+          output += k == 4096 && n == HIDDEN;
+          z += k == HIDDEN && n == 4096;
+          gates += k == HIDDEN && n == 32;
+          kv += k == HIDDEN && n == 512;
+          index += k == HIDDEN && n == (sparse ? 640u : 128u);
+        }
+        routed += !strcmp(name, "moe_routed_glu") && op->groups[0] == 128 &&
+                  op->groups[1] == 8 && op->groups[2] == rows && op->width == 128;
+        down += !strcmp(name, "moe_routed_down_combine") && op->groups[0] == 512 &&
+                op->groups[1] == rows && op->width == 128;
+      }
+      // The PLE key projection adds one HIDDEN-to-8192 dispatch.
+      CHECK(full == 41 && output == 40 && z == 30 && gates == 60 && kv == 20 && index == 10,
+            "Q8 projections at %u rows, sparse=%u: %u %u %u %u %u %u",
+            rows, sparse, full, output, z, gates, kv, index);
+      CHECK(routed == s.layers && down == s.layers, "Q4 experts at %u rows: %u %u", rows,
+            routed, down);
+    }
+  }
+  close_model();
+}
+
+// The qualified depth-two route uses parallel down even for one row.
+// Check the ordinary token graph separately from the verification graphs.
+static void expert_route(const spec *s, const char *kernel) {
+  uint32_t count, down = 0;
+  if (qd_build(model, 1028, 0, ops, TEST_MAX_OPS, &count))
+    die("expert decode");
+  for (uint32_t i = 0; i < count; ++i)
+    down += !strcmp(ops[i].kernel, kernel);
+  CHECK(down == s->layers, "%s in decode: %u", kernel, down);
+  for (uint32_t rows = 1; rows <= 3; ++rows)
+    CHECK(matrix_ops(rows, kernel) == s->layers, "%s at %u verification rows", kernel, rows);
+}
+
 static void rows_mtp_route(const spec *s) {
   open_capacity(s, CAPACITY, 1, 0);
   qd_model_matrix_verify(model, 1);
@@ -677,11 +736,12 @@ static void rows_mtp_route(const spec *s) {
         !qd_model_rows_mtp(model, "rows-mtp", 3, 1, 0) &&
         !qd_model_rows_mtp(model, "rows-mtp", 2, 0, 0) &&
         !qd_model_rows_mtp(model, "rows-mtp", 2, 1, 1), "unexpected opt-in");
+  expert_route(s, "moe_routed_down_combine");
   CHECK(!matrix_ops(3, "moe_routed_down_parallel") && matrix_ops(7, "qt_"),
         "unexpected change to normal verification");
   CHECK(qd_model_rows_mtp(model, "rows-mtp", 2, 1, 0), "no depth-two opt-in");
-  CHECK(!matrix_ops(7, "qt_") && matrix_ops(3, "moe_routed_down_parallel") == s->layers,
-        "wrong rows-mtp verify route");
+  expert_route(s, "moe_routed_down_parallel");
+  CHECK(!matrix_ops(7, "qt_"), "wrong rows-mtp verify route");
   const qd_sampling modes[] = {
       {0},
       {.temperature = 1, .top_k = 1},
@@ -692,13 +752,15 @@ static void rows_mtp_route(const spec *s) {
     qd_model_sampling_mode(model, 1, &modes[mode]);
     for (uint32_t n = 1; n <= 2; ++n) {
       qd_block b = {.predicts = n, .predict_offset = 1028, .vocab_limit = 32768};
-      uint32_t count, starts[8], segments, corrections = 0, draws = 0;
+      uint32_t count, starts[8], segments, corrections = 0, draws = 0, down = 0;
       if (qd_build_block(model, &b, ops, TEST_MAX_OPS, &count, starts, &segments))
         die("rows-mtp predictions");
       for (uint32_t i = 0; i < count; ++i) {
         corrections += !strcmp(ops[i].kernel, "mtp_correct_residual");
         draws += !strcmp(ops[i].kernel, "vocab_topk_sample");
+        down += !strcmp(ops[i].kernel, "moe_routed_down_parallel");
       }
+      CHECK(down == n, "mode %zu, %u predictions: %u parallel expert projections", mode, n, down);
       CHECK(corrections == (mode <= 1 ? n - 1 : 0) && draws == (mode ? n : 0),
             "mode %zu, %u predictions: %u corrections and %u draws", mode, n, corrections, draws);
     }
@@ -1000,6 +1062,7 @@ int main(int argc, char **argv) {
   spec wide = make(40, "LLLA", 0, 1, 0);
   resume_projection();
   matrix_route(&wide);
+  narrow_projections();
   rows_mtp_route(&wide);
   reserves(&wide);
   ngram_rows(&wide);
