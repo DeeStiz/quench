@@ -730,12 +730,13 @@ class StageTest(unittest.TestCase):
             np.testing.assert_array_equal(actual, e)
 
     def test_routed_q4_matches_separate_projections(self):
-        # Shuffled overlaps, a disjoint pair and an unpaired row.
+        # Include two permutations of the same experts and one disjoint
+        # row in the three-row case. Also cover the wider copy batches.
         rng = np.random.default_rng(917)
         d = self.d
-        rows = 5
-        routes = [rng.permutation(8), rng.permutation(8), np.arange(8),
-                  np.arange(8, 16), rng.permutation(16)[:8]]
+        routes = [rng.permutation(8), rng.permutation(8), np.arange(8, 16), np.arange(8)]
+        routes.extend(rng.permutation(16)[:8] for _ in range(4))
+        rows = len(routes)
         ids = d.upload(np.array(routes, np.uint32))
 
         def unaligned(data):
@@ -771,7 +772,8 @@ class StageTest(unittest.TestCase):
         for count in range(1, rows + 1):
             hidden = d.alloc(count * 8 * 512 * 2)
             d.op("moe_routed_glu", [x, *gate, *up, ids, hidden], [], (128, 8, count), 128)
-            for kind, columns, threads in (("combine", 512, 128), ("parallel", 1024, 256)):
+            parallel = "parallel_r3" if count == 3 else "parallel"
+            for kind, columns, threads in (("combine", 512, 128), (parallel, 1024, 256)):
                 output = d.upload(np.full((count + 1, 2048), 0x7fc1, np.uint16))
                 d.op("moe_routed_down_" + kind, [hidden, *down, ids, weights, shared, output],
                      [], (columns, count, 1), threads)
@@ -787,6 +789,28 @@ class StageTest(unittest.TestCase):
                 actual = d.read(output, (count + 1, 2048), np.uint16)
                 np.testing.assert_array_equal(actual[:count], expected[:count])
                 np.testing.assert_array_equal(actual[count], 0x7fc1)
+
+    def test_parallel_expert_rank_order(self):
+        # At 256, adding a quarter rounds away in BF16. Only the middle
+        # row keeps it. Adjacent columns have different dot products.
+        d = self.d
+        x = np.zeros((3, 8, 512), np.float32)
+        x[:, :3, 0] = [[256, .25, -256], [256, -256, .25], [-256, .25, 256]]
+        codes = np.zeros((8, 2048, 64), np.uint32)
+        codes[:, :, 0] = np.tile([1, 2], 1024)
+        scales = np.ones((8, 2048, 8), np.float32)
+        ids = np.tile(np.arange(8, dtype=np.uint32), (3, 1))
+        weights = np.full((3, 8), .125, np.float32)
+        shared = np.full((3, 2048), 1 / 64, np.float32)
+        output = d.alloc(shared.nbytes // 2)
+        buffers = [d.upload(truncated_bf16(x)), d.upload(codes), d.upload(truncated_bf16(scales)),
+                   d.upload(np.zeros(scales.shape, np.uint16)), d.upload(ids),
+                   d.upload(truncated_bf16(weights)), d.upload(truncated_bf16(shared)), output]
+        d.op("moe_routed_down_parallel_r3", buffers, [], (1024, 3, 1), 256)
+        d.run()
+        expected = shared.copy()
+        expected[1] += codes[0, :, 0] / 32
+        np.testing.assert_array_equal(d.read(output, expected.shape, np.uint16), truncated_bf16(expected))
 
     def test_expert_ties_and_inverse_scatter(self):
         d = self.d

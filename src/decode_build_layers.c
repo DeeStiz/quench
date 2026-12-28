@@ -1485,8 +1485,12 @@ static void moe_fast_rows(qd_model *m, const moe *e, uint32_t x, uint32_t out,
     return;
   }
 #endif
-  OP(m, down ? down->down[m->rows_mtp]
-     : m->rows_mtp ? "moe_routed_down_parallel" : "moe_routed_down_combine",
+  const char *kernel = "moe_routed_down_combine";
+  if (down)
+    kernel = down->down[m->rows_mtp];
+  else if (m->rows_mtp)
+    kernel = rows == 3 ? "moe_routed_down_parallel_r3" : "moe_routed_down_parallel";
+  OP(m, kernel,
      B(hidden, d[0], d[1], d[2], ids, probs, sh_out, out),
      NONE, HIDDEN / (m->rows_mtp ? 2 : 4), rows, 1, m->rows_mtp ? 256 : 128);
 }
