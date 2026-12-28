@@ -40,6 +40,7 @@ static const qd_signature signatures[] = {
     {"exl3_expert_input_grouped", 6, BIT(5), 0},
     {"exl3_expert_product_grouped", 6, BIT(5), 0},
     {"exl3_expert_output_grouped", 5, BIT(4), 0},
+    {"exl3_expert_combine_grouped", 4, BIT(3), 0},
     {"exl3_q4_combine_grouped", 6, BIT(5), 0},
     {"expert_plan", 5, BIT(1) | BIT(2) | BIT(3) | BIT(4), 0},
     {"exl3_embed_tokens", 4, BIT(3), 0},

@@ -640,7 +640,8 @@ static void check_exl3(bool moe) {
     }
     assert(count_ops(ops, count, "expert_route_softmax") == routed);
     assert(count_ops(ops, count, exp_k) == 3 * routed);
-    assert(count_ops(ops, count, grouped ? "expert_combine" : "ink_moe_combine_slots") == routed);
+    assert(count_ops(ops, count,
+                     grouped ? "exl3_expert_combine_grouped" : "ink_moe_combine_slots") == routed);
     assert(count_ops(ops, count, "expert_plan") == (grouped ? routed : 0));
     assert(!qd_plan_ops(ops, count, plan));
     for (uint32_t a = 0; a < count; ++a) {

@@ -7,10 +7,10 @@ Use this page before repeating a trial. Each link gives the setup and the compar
 Rewrote EXL3 packed matrix and MoE projections (`src/exl3.metal`, `src/exl3_graph.c`, `src/expert_layer.c`, `src/decode_build_layers.c`, `mk/tiles.mk`) with:
 - Coalesced threadgroup tile staging for 1-row decode (`exl3_product`) and register multi-row reuse (`exl3_product_r2`..`r8`) for 2–8 row speculative verification (bit-exact with `exl3_product`).
 - Double-buffered 64×64 F16 NAX / portable / MMA tiled prefill (`exl3_product_nax`, using already-qualified `case 5` `<half, half, 16, true, true>` with an exact power-of-2 `rot * 0.0625f` / `acc * 16.0f` range shift keeping `|rot|` headroom up to `1,048,064`).
-- Expert-grouped 64×64 NAX MoE prefill (`exl3_expert_{input,product,output}_grouped`, `exl3_q4_combine_grouped`) for chunks (`rows >= 16`).
+- Expert-grouped 64×64 NAX MoE prefill (`exl3_expert_{input,product,output,combine}_grouped`, `exl3_q4_combine_grouped`) for chunks (`rows >= 16`).
 - 64×64 NAX / portable / MMA linear (`decoder_f16_linear_nax`, `case 4` `<bfloat, half, 16, true, true>`) for plain FP16 EXL3 projections.
 
-Verified on the 48 GiB M5 Max (`tests/exl3_gpu_test.py`) across `stages.metallib` (NAX, `--bench`), `stages-portable.metallib`, and `stages-mma.metallib` — all 5 codebook/bitrate combinations (`book 0` 4/6 bpw, `book 1` 3 bpw, `book 2` 2.5/8 bpw across 1/3/9/16/65 rows), 1–8 bit PLE/embeddings, mixed experts, 18-row grouped MoE + bit-exact `expert_combine` / `exl3_q4_combine_grouped`, and `decoder_f16_linear_nax` passed on all three metallibs:
+Verified on the 48 GiB M5 Max (`tests/exl3_gpu_test.py`) across `stages.metallib` (NAX, `--bench`), `stages-portable.metallib`, and `stages-mma.metallib` — all 5 codebook/bitrate combinations (`book 0` 4/6 bpw, `book 1` 3 bpw, `book 2` 2.5/8 bpw across 1/3/9/16/65 rows), 1–8 bit PLE/embeddings, mixed experts, 18-row grouped MoE + bit-exact `exl3_expert_combine_grouped` / `exl3_q4_combine_grouped`, and `decoder_f16_linear_nax` passed on all three metallibs:
 
 | Synthetic EXL3 kernel (`tests/exl3_gpu_test.py --bench`, M5 Max) | Baseline (`exl3_product` / ungrouped) | New kernel | Speedup |
 | --- | ---: | ---: | ---: |

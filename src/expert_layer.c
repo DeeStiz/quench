@@ -229,7 +229,8 @@ void qd_expert_chunk(qd_graph *g, const qd_expert_shape *e, const qd_expert_laye
       exl3_slots_grouped(g, w, l->up, l->offsets[1], x, w->packed, H, F, runs, 1);
       qd_op_swiglu(g, w->mid, w->packed, w->mid, packed * F);
       exl3_slots_grouped(g, w, l->down, l->offsets[2], w->mid, w->packed, F, H, runs, 0);
-      qd_expert_combine(g, w->packed, w->pos, w->weights, w->out, H, e->top_k, rows);
+      EMIT(g, "exl3_expert_combine_grouped", B(w->packed, w->pos, w->weights, w->out),
+           B(H, e->top_k, rows), up(rows * (H / 4u), 256u), 1, 1, 256);
       return;
     }
     exl3_slots(g, w, l->gate, l->offsets[0], x, w->mid, H, F, slots, 1);

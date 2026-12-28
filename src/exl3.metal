@@ -498,6 +498,26 @@ kernel void exl3_expert_output_grouped(device const float *product, device const
   }
 }
 
+// Combine expert-grouped down outputs into out[row, H] in FP32 (matching ink_moe_combine_slots).
+// p: H (%4==0), top_k, rows. Grid: ((rows * (H / 4) + 255) / 256, 1, 1), width 256.
+kernel void exl3_expert_combine_grouped(device const bfloat *slot_out, device const uint *pos,
+                                        device const float *weights, device bfloat *out,
+                                        PARAM, uint i [[thread_position_in_grid]]) {
+  uint H4 = p[0] >> 2, top_k = p[1], rows = p[2];
+  uint total = rows * H4;
+  if (i >= total)
+    return;
+  uint row = i / H4;
+  uint c4 = i - row * H4;
+  device const bfloat4 *s4 = (device const bfloat4 *)slot_out;
+  float4 sum = float4(0.0f);
+  for (uint k = 0; k < top_k; ++k) {
+    uint slot = row * top_k + k;
+    sum = fma(float4(s4[ulong(pos[slot]) * H4 + c4]), float4(weights[slot]), sum);
+  }
+  ((device bfloat4 *)out)[i] = bfloat4(sum);
+}
+
 // Combine expert-grouped down outputs for Qwen4 (matches tq_combine for >8 rows).
 // p: rows. Grid: ((rows * 2048 + 255) / 256, 1, 1), width 256.
 kernel void exl3_q4_combine_grouped(device const bfloat *experts, device const uint *pos,

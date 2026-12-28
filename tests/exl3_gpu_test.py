@@ -20,7 +20,7 @@ def dispatch(device, commands):
             op.params[:len(params)] = params
             op.groups[:] = (*groups, 1)
             op.width = 256 if name in ("exl3_embed_tokens", "ink_moe_combine_slots",
-                                       "expert_plan", "expert_combine",
+                                       "expert_plan", "exl3_expert_combine_grouped",
                                        "exl3_q4_combine_grouped") else 128
             device.graph.count += 1
     device.run(emit)
@@ -223,7 +223,8 @@ def experts(device, cases):
          [k, n], (n // 64, max_runs)),
         ("exl3_expert_output_grouped", [dots_g, right, owner, runs, out_g],
          [n], (n // 128, max_runs)),
-        ("expert_combine", [out_g, pos, buf(wts_m), comb], [n, 8, m], ((m * n + 255) // 256, 1)),
+        ("exl3_expert_combine_grouped", [out_g, pos, buf(wts_m), comb], [n, 8, m],
+         ((m * (n // 4) + 255) // 256, 1)),
     ])
     pos_host = device.read(pos, np.uint32)
     out_g_host = bf16_float(device.read(out_g, np.uint16)).reshape(packed_rows, n)
@@ -237,7 +238,7 @@ def experts(device, cases):
             ref_row = exp_all[e, idx_m[r]]
             np.testing.assert_allclose(got_row, ref_row, rtol=.005,
                                        atol=max(2e-4, 1e-3 * float(np.abs(ref_row).max())))
-            want_comb[r] += bf16_float(to_bf16_bits(got_row * wts_m[slot]))
+            want_comb[r] += got_row * wts_m[slot]
     np.testing.assert_array_equal(device.read(comb, np.uint16), to_bf16_bits(want_comb).ravel())
     # Also verify Qwen4 grouped expert combine (exl3_q4_combine_grouped).
     q4_m = 4
@@ -317,7 +318,7 @@ def bench(device):
             op.params[:len(params)] = params
             op.groups[:] = (*groups, 1)
             op.width = 256 if name in ("exl3_embed_tokens", "ink_moe_combine_slots",
-                                       "expert_plan", "expert_combine",
+                                       "expert_plan", "exl3_expert_combine_grouped",
                                        "exl3_q4_combine_grouped") else 128
             device.graph.count += 1
         for i in range(device.graph.count):

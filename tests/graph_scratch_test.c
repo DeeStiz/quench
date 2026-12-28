@@ -573,7 +573,8 @@ static void qwen35_exl3_moe(void) {
     assert(kernels(count, "expert_route_softmax") == layers);
     assert(kernels(count, grouped ? "exl3_expert_product_grouped" : "exl3_expert_product") ==
            3 * layers);
-    assert(kernels(count, grouped ? "expert_combine" : "ink_moe_combine_slots") == layers);
+    assert(kernels(count, grouped ? "exl3_expert_combine_grouped" : "ink_moe_combine_slots") ==
+           layers);
     assert(kernels(count, sizes[i] >= 9u ? "decoder_f16_linear_nax" : "decoder_f16_linear") ==
            2 * layers + 2 * (layers * 3 / 4));
     assert(kernels(count, "q35_gate_mul") == layers + layers / 4);
