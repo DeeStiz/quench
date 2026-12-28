@@ -78,11 +78,15 @@ static void test_config_and_graph(const char *root) {
   assert(g->c.has_ple && g->c.ple_layer == 1 && g->c.ple_embed_dim == 2560);
   assert(g->c.has_indexer && g->c.indexer_budget == 2048);
 
-  // Refuse unsupported hc_count != 4.
+  // Refuse unsupported hc_count != 4 and unnormalized routing.
   write_file(path, "{\"model_type\":\"qwen4_exp_text\",\"hidden_size\":2560,\"hc_count\":8,"
                    "\"hc_lowrank\":320,\"vocab_size\":248320,\"layer_types\":[\"linear_attention\",\"full_attention\"]}");
   q4x_config bad;
   assert(q4x_config_load(dir, &bad, err, sizeof err) == -1 && strstr(err, "hyper-connection"));
+  write_file(path, "{\"model_type\":\"qwen4_exp_text\",\"hidden_size\":2560,\"hc_count\":4,"
+                   "\"hc_lowrank\":320,\"norm_topk_prob\":false,\"vocab_size\":248320,"
+                   "\"layer_types\":[\"linear_attention\",\"full_attention\"]}");
+  assert(q4x_config_load(dir, &bad, err, sizeof err) == -1 && strstr(err, "norm_topk_prob"));
   assert(!unlink(path) && !rmdir(dir));
 
   assert(!q4x_ops_register());

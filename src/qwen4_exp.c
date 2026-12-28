@@ -411,18 +411,22 @@ static int alloc_state(q4x_engine *e) {
         return -1;
       pl.state[pl.visits++] = (qd_park_state){.kind = 'A', .a = L->k_cache, .b = L->v_cache};
       if (c->has_indexer) {
-        size_t idx_bytes = (size_t)cap * 128u * 2u, pos_bytes = (size_t)cap * 4u;
+        size_t idx_bytes = (size_t)cap * 128u * 2u, pos_bytes = (size_t)cap * 4u, bank_bytes = 0;
         if (!(L->index_cache = alloc_buf(e, idx_bytes)) || !(L->positions = alloc_buf(e, pos_bytes)))
           return -1;
         if (cap / 4u > 512u) {
           size_t bwidth = ((size_t)cap + 3u) / 4u;
           bwidth = (bwidth + 31u) & ~(size_t)31u;
-          if (!(L->bank = alloc_buf(e, bwidth * 128u * 2u)))
+          bank_bytes = bwidth * 128u * 2u;
+          if (!(L->bank = alloc_buf(e, bank_bytes)))
             return -1;
         }
-        if (pl.visits < QD_MAX_VISITS)
-          pl.state[pl.visits++] = (qd_park_state){.kind = 'R', .a = L->index_cache, .b = L->positions,
-                                                  .a_bytes = idx_bytes, .b_bytes = pos_bytes};
+        if (pl.visits + (L->bank ? 2u : 1u) > QD_MAX_VISITS)
+          return EFAIL(e, "too many Qwen4-Exp park states");
+        pl.state[pl.visits++] = (qd_park_state){.kind = 'R', .a = L->index_cache, .b = L->positions,
+                                                .a_bytes = idx_bytes, .b_bytes = pos_bytes};
+        if (L->bank)
+          pl.state[pl.visits++] = (qd_park_state){.kind = 'R', .a = L->bank, .a_bytes = bank_bytes};
       }
     }
   }
@@ -437,9 +441,10 @@ static int alloc_state(q4x_engine *e) {
     e->ple_targets = malloc((size_t)e->ple_cap * sizeof *e->ple_targets);
     if (!e->ple_fds || !e->ple_offs || !e->ple_sizes || !e->ple_targets)
       return EFAIL(e, "out of memory");
-    if (pl.visits < QD_MAX_VISITS)
-      pl.state[pl.visits++] = (qd_park_state){.kind = 'R', .a = e->g.ple.conv_state,
-                                              .a_bytes = e->ple_conv_bytes};
+    if (pl.visits >= QD_MAX_VISITS)
+      return EFAIL(e, "too many Qwen4-Exp park states");
+    pl.state[pl.visits++] = (qd_park_state){.kind = 'R', .a = e->g.ple.conv_state,
+                                            .a_bytes = e->ple_conv_bytes};
   }
   uint32_t pairs = (c->vocab + QD_ARGMAX_SPAN - 1u) / QD_ARGMAX_SPAN;
   if (!(e->g.io_ids = alloc_buf(e, (size_t)chunk * 4u)) ||

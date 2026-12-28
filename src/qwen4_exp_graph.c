@@ -92,7 +92,11 @@ int q4x_config_load(const char *directory, q4x_config *c, char *error, size_t si
   c->max_positions = get_u32(tc, "max_position_embeddings", 262144);
   c->eps = get_f32(tc, "rms_norm_eps", 1e-6f);
   const json_t *norm_topk = json_object_get(tc, "norm_topk_prob");
-  c->norm_topk = !norm_topk || json_is_true(norm_topk);
+  if (norm_topk && !json_is_null(norm_topk) && !json_is_true(norm_topk)) {
+    json_decref(root);
+    return fail(error, size, "qwen4_exp requires norm_topk_prob: true");
+  }
+  c->norm_topk = 1;
 
   const json_t *rp = json_object_get(tc, "rope_parameters");
   if (!json_is_object(rp))
@@ -449,7 +453,7 @@ int q4x_graph_build(q4x_graph *g, uint32_t start, uint32_t rows, int output,
       .experts = c->experts,
       .top_k = c->top_k,
       .scale = 1.0f,
-      .softmax = c->norm_topk ? 1 : 0,
+      .softmax = 1,
   };
   qd_expert_work ew = {0};
   if (g->split) {
