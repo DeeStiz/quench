@@ -522,6 +522,9 @@ static int check_bank(checker *k, const char *stem, const char *name, uint32_t c
                                &format))
     return fail(k->error, k->size, "%s: expected [%u, %u, %u] as " QD_AFFINE_SUPPORTED, t->name,
                 count, n, K);
+  if (format.bits == 3u)
+    return fail(k->error, k->size, "%s: 3-bit 3D expert/latent banks are not supported yet",
+                t->name);
   if (!k->table)
     k->table = format.table;
   k->steps &= format.table == k->table;
