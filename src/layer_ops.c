@@ -2,6 +2,7 @@
 #include "layer_ops.h"
 #include "affine_format.h"
 #include "checkpoint.h"
+#include "kv_cache.h"
 
 #include <math.h>
 #include <stdarg.h>
@@ -24,6 +25,10 @@ static const qd_signature q35_signatures[] = {
     {"q35_attention", 4, BIT(3), 0},
     {"q35_kv_append_q4", 4, BIT(2) | BIT(3), 0},
     {"q35_attention_q4", 4, BIT(3), 0},
+    {"q35_kv_append_q8", 4, BIT(2) | BIT(3), 0},
+    {"q35_attention_q8", 4, BIT(3), 0},
+    {"q35_kv_append_k8v4", 4, BIT(2) | BIT(3), 0},
+    {"q35_attention_k8v4", 4, BIT(3), 0},
     {"q35_gate_mul", 3, BIT(2), 0},
     {"q35_swiglu", 3, BIT(2), 0},
     {"q35_conv_silu", 4, BIT(2) | BIT(3), 0},
@@ -107,6 +112,8 @@ static const char *const q35_kernels[] = {
     "q35_add_rmsnorm_f32", "q35_linear_bias_range", "quant_bf16_linear_small",
     "q35_affine_rows_q4", "q35_affine_rows_q8", "q35_linear_rows",
     "q35_kv_append_q4",  "q35_attention_q4",
+    "q35_kv_append_q8",  "q35_attention_q8",
+    "q35_kv_append_k8v4","q35_attention_k8v4",
     "q35_split_qkvz",    "q35_split_ba",
 };
 
@@ -477,20 +484,42 @@ void qd_op_attention(qd_graph *g, uint32_t q, uint32_t k_cache,
        heads, rows, 1, 256);
 }
 
+void qd_op_kv_append_quant(qd_graph *g, int mode, uint32_t k, uint32_t v,
+                           uint32_t k_cache, uint32_t v_cache, uint32_t start,
+                           uint32_t cap, uint32_t kv_heads, uint32_t D,
+                           uint32_t rows) {
+  const char *name = mode == QD_KV_Q8     ? "q35_kv_append_q8"
+                     : mode == QD_KV_K8V4 ? "q35_kv_append_k8v4"
+                                          : "q35_kv_append_q4";
+  EMIT(g, name, B(k, v, k_cache, v_cache), B(start, cap, kv_heads, D),
+       2u * kv_heads, rows, 1, 256);
+}
+
+void qd_op_attention_quant(qd_graph *g, int mode, uint32_t q, uint32_t k_cache,
+                           uint32_t v_cache, uint32_t out, uint32_t pos0,
+                           uint32_t rows, uint32_t cap, uint32_t heads,
+                           uint32_t kv_heads, float scale) {
+  const char *name = mode == QD_KV_Q8     ? "q35_attention_q8"
+                     : mode == QD_KV_K8V4 ? "q35_attention_k8v4"
+                                          : "q35_attention_q4";
+  EMIT(g, name, B(q, k_cache, v_cache, out),
+       B(pos0, rows, cap, heads, kv_heads, 256u, qd_f32_bits(scale), 0u),
+       heads, rows, 1, 256);
+}
+
 void qd_op_kv_append_q4(qd_graph *g, uint32_t k, uint32_t v, uint32_t k_cache,
                         uint32_t v_cache, uint32_t start, uint32_t cap,
                         uint32_t kv_heads, uint32_t D, uint32_t rows) {
-  EMIT(g, "q35_kv_append_q4", B(k, v, k_cache, v_cache),
-       B(start, cap, kv_heads, D), 2u * kv_heads, rows, 1, 256);
+  qd_op_kv_append_quant(g, QD_KV_NVFP4, k, v, k_cache, v_cache, start, cap,
+                        kv_heads, D, rows);
 }
 
 void qd_op_attention_q4(qd_graph *g, uint32_t q, uint32_t k_cache,
                         uint32_t v_cache, uint32_t out, uint32_t pos0,
                         uint32_t rows, uint32_t cap, uint32_t heads,
                         uint32_t kv_heads, float scale) {
-  EMIT(g, "q35_attention_q4", B(q, k_cache, v_cache, out),
-       B(pos0, rows, cap, heads, kv_heads, 256u, qd_f32_bits(scale), 0u),
-       heads, rows, 1, 256);
+  qd_op_attention_quant(g, QD_KV_NVFP4, q, k_cache, v_cache, out, pos0, rows,
+                        cap, heads, kv_heads, scale);
 }
 
 void qd_op_gate_mul(qd_graph *g, uint32_t a, uint32_t gate, uint32_t y,

@@ -176,9 +176,10 @@ static uint32_t attend(q35_forward *f, qd_graph *g, const q35_layer *L,
   }
   float scale = (float)pow((double)D, -0.5);
   if (f->kv_q4) {
-    qd_op_kv_append_q4(g, kn, v, S->k_cache, S->v_cache, start, cap, nkv, D, rows);
-    qd_op_attention_q4(g, qn, S->k_cache, S->v_cache, att, start, rows, cap, nh,
-                       nkv, scale);
+    qd_op_kv_append_quant(g, f->kv_q4, kn, v, S->k_cache, S->v_cache, start,
+                          cap, nkv, D, rows);
+    qd_op_attention_quant(g, f->kv_q4, qn, S->k_cache, S->v_cache, att, start,
+                          rows, cap, nh, nkv, scale);
   } else {
     qd_op_kv_append(g, kn, v, S->k_cache, S->v_cache, start, cap, nkv, D, rows);
     if (!f->matrix_prefill ||

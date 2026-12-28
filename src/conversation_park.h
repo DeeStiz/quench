@@ -44,7 +44,7 @@ typedef struct {
   uint32_t visits;
   qd_park_state state[QD_MAX_VISITS];
   uint32_t logits, token;
-  uint32_t vocab, kv_heads, kv_row_bytes, capacity;
+  uint32_t vocab, kv_heads, kv_row_bytes, kv_v_row_bytes, capacity;
   uint64_t conv_bytes, rec_bytes;
 } qd_park_layout;
 

@@ -531,9 +531,10 @@ static void resolve_layer(qd_model *m, layer *l, uint32_t kind,
     a->q_norm = weight(m, QD_TYPE_BF16, Q4_HEAD_DIM, 0, 0, "%s.%s.q_norm.weight", base, p);
     a->k_norm = weight(m, QD_TYPE_BF16, Q4_HEAD_DIM, 0, 0, "%s.%s.k_norm.weight", base, p);
     uint64_t c = m->capacity;
-    uint64_t kv_unit = m->quant_kv ? 160u : 256u * 2u;
-    a->keys = role(m, 2 * c * kv_unit, "%s.keys", state);
-    a->values = role(m, 2 * c * kv_unit, "%s.values", state);
+    uint64_t kv_k = qd_kv_k_row_bytes(m->quant_kv, 256u);
+    uint64_t kv_v = qd_kv_v_row_bytes(m->quant_kv, 256u);
+    a->keys = role(m, 2 * c * kv_k, "%s.keys", state);
+    a->values = role(m, 2 * c * kv_v, "%s.values", state);
     a->index_cache = role(m, c * 128 * 2, "%s.index", state);
     a->positions = role(m, c * 4, "%s.positions", state);
     a->has_bank = c / 4 > 512;

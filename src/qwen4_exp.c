@@ -653,6 +653,11 @@ static qd_adapter *q4x_open(const char *directory, const char *metallib,
     qd_rows_fail(error, error_size, "Qwen4-Exp currently runs plain decoding (use --mtp 0)");
     return NULL;
   }
+  if (options->kv_cache_q4 != QD_KV_BF16 && options->kv_cache_q4 != QD_KV_NVFP4) {
+    qd_rows_fail(error, error_size, "Qwen4-Exp does not support --kv-cache %s",
+                 qd_kv_name(options->kv_cache_q4));
+    return NULL;
+  }
   q4x_engine *e = calloc(1, sizeof *e);
   if (!e) {
     qd_rows_fail(error, error_size, "out of memory");

@@ -630,7 +630,7 @@ static void record_model(const server *s, const model_slot *m, const qd_engine_o
            json_pack("{s:s,s:s,s:i,s:i,s:i,s:i,s:s,s:s,s:s,s:i,s:i,s:i,s:i}", "name", m->name,
                      "fingerprint", mark, "capacity", (int)o->capacity, "chunk", (int)o->chunk,
                      "short_chunk", (int)o->short_chunk, "narrow_below", (int)o->narrow_below,
-                     "kv_cache", o->kv_cache_q4 ? "nvfp4" : "bf16", "prefill",
+                     "kv_cache", qd_kv_name(o->kv_cache_q4), "prefill",
                      qd_engine_prefill(s->engine), "draft", qd_engine_draft_mode(s->engine),
                      "draft_depth", (int)o->depth, "draft_vocab", (int)o->vocab_limit,
                      "draft_rows", (int)o->dflash_max_rows, "copy_gram", (int)o->copy_gram));
@@ -951,7 +951,7 @@ static int switch_model_held(server *s, uint32_t idx, int *drained, char *error,
   say("tokenizer %s %.3f s, engine replacement %.3f s", hit ? "cached" : "loaded",
       tokenizer_s, now() - t0 - tokenizer_s);
   say("switched to %s (%s, kv-cache %s, prefill %s, draft %s) in %.2f s", m->name,
-      qd_engine_arch(s->engine), m->cache.kv_cache_q4 ? "nvfp4" : "bf16",
+      qd_engine_arch(s->engine), qd_kv_name(m->cache.kv_cache_q4),
       qd_engine_prefill(s->engine), qd_engine_draft_mode(s->engine), now() - t0);
   return 0;
 }
@@ -2234,14 +2234,20 @@ static int detect_models(config *cfg, const start_options *o, const qd_hardware 
         if (access(loop, F_OK) == 0)
           return usage_exit("ACE loop models require quench-music or quench-generate");
       }
-      if (!qd_policy_has(pol, QD_CAP_NVFP4)) {
+      uint32_t caps = qd_capabilities(pol->arch);
+      if (!qd_kv_supported(caps, slot->cache.kv_cache_q4)) {
         if ((!i || o->specified[CACHE_KV][i]) && slot->cache.kv_cache_q4) {
-          char msg[128];
-          snprintf(msg, sizeof msg, "%s requires --kv-cache bf16", pol->display_name);
+          char msg[160];
+          if (caps & (QD_CAP_NVFP4 | QD_CAP_KV_Q8))
+            snprintf(msg, sizeof msg, "%s does not support --kv-cache %s",
+                     pol->display_name, qd_kv_name(slot->cache.kv_cache_q4));
+          else
+            snprintf(msg, sizeof msg, "%s requires --kv-cache bf16", pol->display_name);
           return usage_exit(msg);
         }
         slot->cache.kv_cache_q4 = 0;
-      } else if (pol->nvfp4_named_only && i && !o->specified[CACHE_KV][i]) {
+      } else if (pol->nvfp4_named_only && i && !o->specified[CACHE_KV][i] &&
+                 slot->cache.kv_cache_q4 == QD_KV_NVFP4) {
         slot->cache.kv_cache_q4 = 0;
       }
       if (!qd_policy_has(pol, QD_CAP_INT8_PREFILL)) {
@@ -2516,7 +2522,7 @@ static void announce(server *s, const char *host, int port, double seconds) {
         QUENCH_VERSION, cfg->models[0].cache.capacity,
         cfg->reuse && !qs_nemo_depth(&cfg->models[0]) && qd_policy_has(primary_pol, QD_CAP_REUSE)
             ? "on" : "off",
-        cfg->models[0].cache.kv_cache_q4 ? "nvfp4" : "bf16",
+        qd_kv_name(cfg->models[0].cache.kv_cache_q4),
         qd_engine_prefill(s->engine), qd_engine_draft_mode(s->engine), cfg->model_count, cfg->image_model_count,
         cfg->tts_model_count, cfg->asr_model_count, cfg->video_model_count,
         cfg->gpu_budget_gib, seconds);

@@ -302,15 +302,20 @@ static uint32_t zero_buf(nh_engine *e, size_t bytes) {
   return (uint32_t)h;
 }
 
-static uint32_t kv_row_bytes(const nh_engine *e) {
-  return e->options.kv_cache_q4 ? 80u : e->g.c.head_dim * 2u;
+static uint32_t kv_k_row_bytes(const nh_engine *e) {
+  return qd_kv_k_row_bytes(e->options.kv_cache_q4, e->g.c.head_dim);
+}
+static uint32_t kv_v_row_bytes(const nh_engine *e) {
+  return qd_kv_v_row_bytes(e->options.kv_cache_q4, e->g.c.head_dim);
 }
 
 static int alloc_state(nh_engine *e) {
   const nh_config *c = &e->g.c;
   e->conv_bytes = (uint64_t)(c->conv_kernel - 1) * nh_conv_dim(c) * 2u;
   e->ssm_bytes = (uint64_t)c->m_heads * c->m_head_dim * c->m_state * 4u;
-  size_t kv = (size_t)c->n_kv * e->options.capacity * kv_row_bytes(e);
+  uint32_t k_row = kv_k_row_bytes(e), v_row = kv_v_row_bytes(e);
+  size_t kv_k = (size_t)c->n_kv * e->options.capacity * k_row;
+  size_t kv_v = (size_t)c->n_kv * e->options.capacity * v_row;
   nh_park_handles ph = {0};
   for (uint32_t l = 0; l < c->layers; ++l) {
     nh_layer *L = &e->g.layer[l];
@@ -321,7 +326,7 @@ static int alloc_state(nh_engine *e) {
       ph.layers[l].conv_state = L->conv_state;
       ph.layers[l].ssm_state = L->ssm_state;
     } else if (c->kind[l] == '*') {
-      if (!(L->k_cache = zero_buf(e, kv)) || !(L->v_cache = zero_buf(e, kv)))
+      if (!(L->k_cache = zero_buf(e, kv_k)) || !(L->v_cache = zero_buf(e, kv_v)))
         return -1;
       ph.layers[l].k_cache = L->k_cache;
       ph.layers[l].v_cache = L->v_cache;
@@ -357,8 +362,8 @@ static int alloc_state(nh_engine *e) {
     return -1;
   ph.logits = e->g.logits;
   ph.token = e->g.token;
-  nh_park_init(&e->park, c, &ph, e->options.capacity, kv_row_bytes(e),
-               e->options.park_count, e->options.park_bytes);
+  nh_park_init_kv(&e->park, c, &ph, e->options.capacity, k_row, v_row,
+                  e->options.park_count, e->options.park_bytes);
   e->ops = calloc(NH_MAX_OPS, sizeof *e->ops);
   e->chunk_s = malloc((e->options.capacity + 1u) * sizeof *e->chunk_s);
   if (!e->ops || !e->chunk_s)
@@ -1069,8 +1074,11 @@ static const char *const nh_kernels[] = {
     "ink_affine_q4_r1", "ink_affine_q4_r2", "ink_affine_q4_r3",
     "ink_affine_q4_r4", "ink_affine_q4_r5", "ink_affine_q4_r6",
     "ink_affine_q4_r7", "ink_affine_q4_r8", "affine_staged_q4",
-    "kv_append_q4_d128", "kv_flash_prefill_d128_bf16",
-    "kv_flash_prefill_d128_q4", "vocab_argmax", "vocab_argmax_rows_p1",
+    "kv_append_q4_d128", "kv_append_q8_d128", "kv_append_k8v4_d128",
+    "kv_flash_prefill_d128_bf16", "kv_flash_prefill_d128_q4",
+    "kv_flash_prefill_d128_q8", "kv_flash_prefill_d128_k8v4",
+    "kv_decode_stream_d128_q8", "kv_decode_stream_d128_k8v4",
+    "vocab_argmax", "vocab_argmax_rows_p1",
     "vocab_argmax_rows_p2", "ink_copy_bf16",
 };
 

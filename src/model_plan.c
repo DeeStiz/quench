@@ -486,8 +486,12 @@ static int resolve(const qd_plan_context *c, const qd_plan_options *o, qd_plan_s
     return fail(error, size, "NemoChonk supports --mtp 0..3");
   if (o->mtp_depth > 0 && dflash)
     return fail(error, size, "MTP and DFlash2 are exclusive");
-  if (o->kv_nvfp4 == 1 && !(caps & QD_CAP_NVFP4))
+  if (o->kv_nvfp4 > 0 && !qd_kv_supported(caps, o->kv_nvfp4)) {
+    if (caps & (QD_CAP_NVFP4 | QD_CAP_KV_Q8))
+      return fail(error, size, "%s does not support --kv-cache %s", name,
+                  qd_kv_name(o->kv_nvfp4));
     return fail(error, size, "%s requires --kv-cache bf16", name);
+  }
   if (o->prefill == QD_PREFILL_INT8 && !(caps & QD_CAP_INT8_PREFILL))
     return fail(error, size, "%s has no 8-bit prompt processing (use --prefill bf16)", name);
   const qd_plan_requant *q = &o->requant;
@@ -507,7 +511,9 @@ static int resolve(const qd_plan_context *c, const qd_plan_options *o, qd_plan_s
       .copy_gram = c->arch == QD_ARCH_MISTRAL5 && depth ? 0 : pol->default_copy_gram,
       // Omitted --kv-cache: the server's default (QUENCH_KV_CACHE=nvfp4 for
       // tuned families, else BF16).
-      .nvfp4 = o->kv_nvfp4 == 1 || (o->kv_nvfp4 < 0 && pol->supports_tuning && tune_default_nvfp4()),
+      .nvfp4 = o->kv_nvfp4 >= 0
+                   ? o->kv_nvfp4
+                   : (pol->supports_tuning && tune_default_nvfp4() ? QD_KV_NVFP4 : QD_KV_BF16),
       .batch_verify = pol->batch_verify,
       .int8_prefill = o->hardware && qd_int8_prefill((qd_prefill)o->prefill, o->hardware, NULL, 0),
       .dspark = (caps & QD_CAP_DSPARK) && (depth > 0 || (pol->batch_verify && !o->no_dspark)),

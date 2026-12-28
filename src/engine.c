@@ -91,8 +91,11 @@ static int decoder_error(qd_engine *e, const char *what) {
 size_t stage_length(unsigned index);
 
 // Bytes of a position in one head of the keys or values.
-static uint32_t kv_row(const qd_engine *e) {
-  return qd_model_has_quant_kv(e->model) ? 160u : 512u;
+static uint32_t kv_k_row(const qd_engine *e) {
+  return qd_kv_k_row_bytes(qd_model_has_quant_kv(e->model), 256u);
+}
+static uint32_t kv_v_row(const qd_engine *e) {
+  return qd_kv_v_row_bytes(qd_model_has_quant_kv(e->model), 256u);
 }
 
 // The state name of layer i, or of the draft head after the last layer.
@@ -144,14 +147,22 @@ static int grow_caches(qd_engine *e) {
     count += (uint32_t)attention_state(e, i, state, sizeof state);
   e->kv.name = "Qwen4";
   e->kv.capacity = capacity;
-  int kv = qd_kv_add(&e->kv, kv_row(e), 2, 2 * count);
-  int index = kv < 0 ? -1 : qd_kv_add(&e->kv, 256, 1, count);
+  uint32_t k_row = kv_k_row(e), v_row = kv_v_row(e);
+  int kv_k, kv_v;
+  if (k_row == v_row) {
+    kv_k = qd_kv_add(&e->kv, k_row, 2, 2u * count);
+    kv_v = kv_k < 0 ? -1 : kv_k + (int)count;
+  } else {
+    kv_k = qd_kv_add(&e->kv, k_row, 2, count);
+    kv_v = kv_k < 0 ? -1 : qd_kv_add(&e->kv, v_row, 2, count);
+  }
+  int index = kv_v < 0 ? -1 : qd_kv_add(&e->kv, 256, 1, count);
   if (index < 0 || qd_kv_reserve(&e->kv, QD_KV_START))
     return -1;
   static const char *const parts[] = {"keys", "values", "index"};
   for (uint32_t i = 0; i <= e->config.layers; ++i)
     for (uint32_t j = 0; j < 3 && attention_state(e, i, state, sizeof state); ++j) {
-      uint32_t handle = (uint32_t)(j < 2 ? kv++ : index++);
+      uint32_t handle = (uint32_t)(j == 0 ? kv_k++ : j == 1 ? kv_v++ : index++);
       snprintf(name, sizeof name, "%s.%s", state, parts[j]);
       if (qd_bind(e->model, name, handle, stage_length(handle)))
         return -1;
@@ -171,13 +182,12 @@ static int find_parts(qd_engine *e) {
   // and consumed immediately by normalize_rope). index and positions are only
   // read for the trailing incomplete 4-token block [len & ~3u .. len - 1], so
   // we park only those <= 3 rows per saved point instead of all len positions.
-  uint32_t kv_unit = kv_row(e);
   const struct {
     const char *name;
     uint32_t heads, per, unit;
     int optional, tail_only;
-  } shapes[] = {{"keys", 2, 1, kv_unit, 0, 0},
-                {"values", 2, 1, kv_unit, 0, 0},
+  } shapes[] = {{"keys", 2, 1, kv_k_row(e), 0, 0},
+                {"values", 2, 1, kv_v_row(e), 0, 0},
                 {"index", 1, 1, 256, 0, 1},
                 {"positions", 1, 1, 4, 0, 1},
                 {"bank", 1, 4, 256, 1, 0}};
@@ -264,7 +274,7 @@ static int setup(qd_engine *e, const char *directory, const char *metallib) {
   const char *route = qd_verify_name(choice.selected);
   if (policy && policy->explain)
     fprintf(stderr, "quench: Qwen4, verifier %s (%s), depth %u, chunk %u, KV %s\n",
-            route, choice.reason, o->depth, o->chunk, o->kv_cache_q4 ? "nvfp4" : "bf16");
+            route, choice.reason, o->depth, o->chunk, qd_kv_name(o->kv_cache_q4));
   uint8_t disk_key[32] = {0};
   if (disk && q4_park_disk_key(directory, o->dflash_dir, metallib,
                                o->kv_cache_q4, o->depth, o->batch_verify,
@@ -320,7 +330,7 @@ static int setup(qd_engine *e, const char *directory, const char *metallib) {
     if (!qd_model_rows_mtp(e->model, route, o->depth, batch, o->kv_cache_q4))
       qd_model_matrix_verify(e->model, choice.selected == QD_VERIFY_MATRIX);
     if (o->kv_cache_q4)
-      qd_model_quant_kv(e->model, 1);
+      qd_model_quant_kv(e->model, o->kv_cache_q4);
     if (batch)
       qd_model_deferred_delta(e->model, 1);
   }

@@ -106,7 +106,7 @@ void nh_graph_shape(nh_graph *g) {
 
 uint32_t nh_graph_parts(const nh_graph *g, uint32_t start, uint32_t rows) {
   const nh_config *c = &g->c;
-  if (rows > 8 || g->kv_cache_q4 || c->n_heads / c->n_kv > 16)
+  if (rows > 8 || g->kv_cache_q4 == QD_KV_NVFP4 || c->n_heads / c->n_kv > 16)
     return 0;
   uint32_t span = start + rows;
   return span < 1024u ? 4u : span < 4096u ? 8u : span < 16384u ? 32u : 64u;
@@ -347,25 +347,36 @@ int nh_graph_forward(nh_graph *g, uint32_t start, uint32_t rows, int logits,
       uint32_t k = emit_q4(&b, h, &L->k, rows, 0);
       uint32_t v = emit_q4(&b, h, &L->v, rows, 0);
       uint32_t cap = g->capacity;
-      if (q4kv)
-        EMIT(&b, "kv_append_q4_d128", B(k, v, L->k_cache, L->v_cache),
+      if (q4kv) {
+        const char *ak = q4kv == QD_KV_Q8     ? "kv_append_q8_d128"
+                         : q4kv == QD_KV_K8V4 ? "kv_append_k8v4_d128"
+                                              : "kv_append_q4_d128";
+        EMIT(&b, ak, B(k, v, L->k_cache, L->v_cache),
              P(start, cap, 0, c->n_kv), 2u * c->n_kv, rows, 1, 32);
-      else
+      } else {
         EMIT(&b, "nh_kv_append", B(k, v, L->k_cache, L->v_cache),
              P(start, cap, c->n_kv), 2u * c->n_kv, rows, 1, 128);
+      }
       uint32_t att = scratch_alloc(g, (uint64_t)padded * Q * 2);
       uint32_t gqa = c->n_heads / c->n_kv;
       uint32_t parts = nh_graph_parts(g, start, rows);
       if (parts) {
         // Split-K decode: the gqa query heads of a KV head share each K/V tile.
+        const char *dk = q4kv == QD_KV_Q8     ? "kv_decode_stream_d128_q8"
+                         : q4kv == QD_KV_K8V4 ? "kv_decode_stream_d128_k8v4"
+                                              : "nh_attn_decode";
         uint32_t part = scratch_alloc(g, (uint64_t)rows * c->n_heads * parts * 130u * 4u);
-        EMIT(&b, "nh_attn_decode", B(q, L->k_cache, L->v_cache, part),
+        EMIT(&b, dk, B(q, L->k_cache, L->v_cache, part),
              P(start, cap, parts, c->n_heads, c->n_kv, scale), c->n_kv, rows,
              parts, 32u * gqa);
         EMIT(&b, "kv_decode_reduce_d128", B(part, g->dummy, att),
              P(parts, c->n_heads), c->n_heads, rows, 1, 128);
       } else {
-        EMIT(&b, q4kv ? "kv_flash_prefill_d128_q4" : "kv_flash_prefill_d128_bf16",
+        const char *pk = q4kv == QD_KV_Q8      ? "kv_flash_prefill_d128_q8"
+                         : q4kv == QD_KV_K8V4  ? "kv_flash_prefill_d128_k8v4"
+                         : q4kv == QD_KV_NVFP4 ? "kv_flash_prefill_d128_q4"
+                                               : "kv_flash_prefill_d128_bf16";
+        EMIT(&b, pk,
              B(q, L->k_cache, L->v_cache, g->dummy, g->dummy, g->dummy, g->dummy,
                att),
              P(start, rows, cap, c->n_heads, c->n_kv, 0, 0, scale), c->n_heads,

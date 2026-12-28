@@ -7,7 +7,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-enum { QD_KV_START = 16384, QD_KV_GROUPS = 2 };
+enum { QD_KV_START = 16384, QD_KV_GROUPS = 3 };
 
 // Zero-initialize it, then set name and capacity.
 typedef struct {

@@ -148,7 +148,7 @@ The report names the chip, macOS, Quench and the model. Two reports with the sam
 | `--lengths N,N,...` | Up to 8 prompt lengths in tokens, 512 to 131,072, or 262,016 for Nemotron-H and Qwen3.5 |
 | `--rounds N` | Times to run each length (3) |
 | `--minutes N` | Time to spend (2). Longer prompts get fewer rounds or are left out |
-| `--kv-cache bf16\|nvfp4` | Context precision, for models that support NVFP4 |
+| `--kv-cache bf16\|nvfp4\|q8\|k8v4` | Context precision (`nvfp4`, symmetric `q8`, or mixed `k8v4` where supported) |
 | `--chunk N` | Prompt tokens per step, up to 2,048. A smaller step keeps the GPU busy for less time at once |
 | `--metallib PATH` | Another build of the Metal shader library |
 

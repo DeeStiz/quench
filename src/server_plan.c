@@ -18,7 +18,7 @@ uint32_t qs_default_capacity(const qs_model *m, const qd_hardware *hw) {
 static qd_plan_options options_for(const qs_model *m, const qd_hardware *hw, uint32_t capacity) {
   return (qd_plan_options){.capacity = capacity,
                            .chunk = m->chunk,
-                           .kv_nvfp4 = m->kv_nvfp4 ? 1 : 0,
+                           .kv_nvfp4 = m->kv_nvfp4,
                            .mtp_depth = m->arch == QD_ARCH_MISTRAL5 && m->nemo_mtp
                                             ? (int)m->nemo_mtp : -1,
                            .dflash_dir = m->dflash_dir && *m->dflash_dir ? m->dflash_dir : NULL,
@@ -185,7 +185,7 @@ void qs_plan_line(const qs_model_plan *p, const qd_hardware *hw, char *out, size
                    p->name, (double)m->total / GiB, (double)qd_hardware_gpu_limit(hw) / GiB,
                    (double)m->weights / GiB, (double)m->draft_weights / GiB,
                    (double)m->state / GiB, (double)m->kv / GiB, (double)m->scratch / GiB,
-                   p->capacity, m->chunk, m->kv_nvfp4 ? "nvfp4" : "bf16", m->drafts,
+                   p->capacity, m->chunk, qd_kv_name(m->kv_nvfp4), m->drafts,
                    qd_fit_name(qd_plan_fit(m, hw)));
   if (n > 0 && (size_t)n < size) {
     if (p->max_tight)
@@ -232,7 +232,7 @@ json_t *qs_plan_json(const qs_model_plan *p, const qd_hardware *hw, const qs_dec
   const qd_model_family *f = qd_family(m->arch);
   json_t *plan = json_pack(
       "{s:s,s:I,s:s,s:s,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:s,s:s,s:I,s:I,s:I,s:I,s:I,s:I}", "family",
-      f ? f->name : "", "chunk", (json_int_t)m->chunk, "kv", m->kv_nvfp4 ? "nvfp4" : "bf16",
+      f ? f->name : "", "chunk", (json_int_t)m->chunk, "kv", qd_kv_name(m->kv_nvfp4),
       "drafts", m->drafts, "total", (json_int_t)m->total, "weights", (json_int_t)m->weights,
       "draft_weights", (json_int_t)m->draft_weights, "state", (json_int_t)m->state, "kv_bytes",
       (json_int_t)m->kv, "scratch", (json_int_t)m->scratch, "largest_buffer",

@@ -72,6 +72,10 @@ static void fill_placeholders(q4x_graph *g) {
 
 static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory_plan *p,
                    char *error, size_t size) {
+  if (o->nvfp4 != QD_KV_BF16 && o->nvfp4 != QD_KV_NVFP4) {
+    snprintf(error, size, "Qwen4-Exp does not support --kv-cache %s", qd_kv_name(o->nvfp4));
+    return -1;
+  }
   q4x_plan *w = calloc(1, sizeof *w);
   if (!w) {
     snprintf(error, size, "out of memory");

@@ -232,11 +232,13 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   }
   uint64_t c = o->capacity, k = qd_work_rows(o->chunk, copies(o) ? NH_VERIFY_ROWS : 1u, o->capacity);
   uint64_t conv = heads * head_dim + 2 * groups * ssm;
-  uint64_t row = o->nvfp4 ? hd / 2 + hd / 8 : 2 * hd;
-  uint64_t layer_kv = qd_pg(nkv * c * row);
-  p->kv = 2 * attention * layer_kv;
-  p->per_position = 2 * attention * nkv * row;
-  p->largest_buffer = qd_max64(p->largest_buffer, layer_kv);
+  uint64_t k_row = qd_kv_k_row_bytes(o->nvfp4, (uint32_t)hd);
+  uint64_t v_row = qd_kv_v_row_bytes(o->nvfp4, (uint32_t)hd);
+  uint64_t layer_k = qd_pg(nkv * c * k_row);
+  uint64_t layer_v = qd_pg(nkv * c * v_row);
+  p->kv = attention * (layer_k + layer_v);
+  p->per_position = attention * nkv * (k_row + v_row);
+  p->largest_buffer = qd_max64(p->largest_buffer, qd_max64(layer_k, layer_v));
   p->state = mamba * (qd_pg((kernel - 1) * conv * 2) + qd_pg(heads * head_dim * ssm * 4)) +
              qd_pg(4 * k) + qd_pg(256) + qd_pg(2 * vocab) + qd_pg((vocab + 255) / 256 * 4) +
              qd_pg(64) + (1u << 20);

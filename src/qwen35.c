@@ -490,16 +490,18 @@ static int alloc_state(q35_engine *e) {
   uint32_t cap = e->options.capacity, H = c->hidden;
   e->conv_bytes = (uint64_t)(c->conv_kernel - 1) * q35_conv_dim(c) * 2u;
   e->rec_bytes = (uint64_t)c->v_heads * c->v_dim * c->k_dim * 4u;
-  uint32_t row = q35_kv_row_bytes(c, e->f.kv_q4);
-  size_t kv = (size_t)c->n_kv * cap * row;
+  uint32_t k_row = qd_kv_k_row_bytes(e->f.kv_q4, c->head_dim);
+  uint32_t v_row = qd_kv_v_row_bytes(e->f.kv_q4, c->head_dim);
+  size_t kv_k = (size_t)c->n_kv * cap * k_row;
+  size_t kv_v = (size_t)c->n_kv * cap * v_row;
   for (uint32_t v = 0; v < e->f.visit_count; ++v) {
     q35_state *S = &e->f.state[v];
     if (c->kind[e->f.visits[v]] == 'L') {
       if (!(S->conv = zero_buf(e, e->conv_bytes)) ||
           !(S->rec = zero_buf(e, e->rec_bytes)))
         return -1;
-    } else if (!(S->k_cache = zero_buf(e, kv)) ||
-               !(S->v_cache = zero_buf(e, kv))) {
+    } else if (!(S->k_cache = zero_buf(e, kv_k)) ||
+               !(S->v_cache = zero_buf(e, kv_v))) {
       return -1;
     }
   }
@@ -541,7 +543,8 @@ static int alloc_state(q35_engine *e) {
   e->draft.dummy = e->f.dummy;
   qd_park_layout layout = {.visits = e->f.visit_count, .logits = e->f.logits,
                              .token = e->f.token, .vocab = c->vocab,
-                             .kv_heads = c->n_kv, .kv_row_bytes = row,
+                             .kv_heads = c->n_kv, .kv_row_bytes = k_row,
+                             .kv_v_row_bytes = v_row,
                              .capacity = cap, .conv_bytes = e->conv_bytes,
                              .rec_bytes = e->rec_bytes};
   for (uint32_t v = 0; v < e->f.visit_count; ++v) {
@@ -1644,12 +1647,12 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
     st = fail(e->f.error, sizeof e->f.error, "capacity %u exceeds %u positions",
               e->options.capacity, limit);
   e->f.capacity = e->options.capacity;
-  // NVFP4 attention caches (opt-in): one code word per lane needs D == 256.
-  e->f.kv_q4 = options->kv_cache_q4 != 0;
+  // Quantized attention caches (opt-in): one code word per lane needs D == 256.
+  e->f.kv_q4 = options->kv_cache_q4;
   if (!st && e->f.kv_q4 && e->f.c.head_dim != 256)
     st = fail(e->f.error, sizeof e->f.error,
-              "NVFP4 KV needs head_dim 256 (this checkpoint has %u); use --kv-cache bf16",
-              e->f.c.head_dim);
+              "%s KV needs head_dim 256 (this checkpoint has %u); use --kv-cache bf16",
+              qd_kv_display(e->f.kv_q4), e->f.c.head_dim);
   e->f.matrix_prefill = matrix_prefill(ace);
   e->f.step = q35_forward_steps(&e->f);
   e->f.fused_qkvz = e->m.fused_qkvz;

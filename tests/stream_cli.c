@@ -219,6 +219,9 @@ int main(void) {
         fputs("invalid prefill (auto, bf16 or int8)\n", stderr);
         return 1;
       }
+      int kv_mode = 0;
+      if (kv)
+        (void)qd_kv_parse(kv, &kv_mode);
       qd_engine_options o = {
           .capacity = (uint32_t)json_integer_value(json_object_get(open, "capacity")),
           .chunk = (uint32_t)json_integer_value(json_object_get(open, "chunk")),
@@ -235,7 +238,7 @@ int main(void) {
                               : (uint64_t)json_integer_value(json_object_get(open, "glimmer_prefix_bytes")),
           .park_count = (uint32_t)json_integer_value(json_object_get(open, "park")),
           .park_bytes = (uint64_t)json_integer_value(json_object_get(open, "park_bytes")),
-          .kv_cache_q4 = kv && !strcmp(kv, "nvfp4"), .prefill = prefill,
+          .kv_cache_q4 = kv_mode, .prefill = prefill,
           .no_dspark = json_is_true(json_object_get(open, "no_dspark")),
           .dflash_max_rows = (uint32_t)json_integer_value(json_object_get(open, "dflash_max_rows")),
           .dflash_dir = df, .mtp_optional = arch == QD_ARCH_QWEN4};

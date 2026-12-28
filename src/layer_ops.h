@@ -167,6 +167,14 @@ void qd_op_attention_q4(qd_graph *g, uint32_t q, uint32_t k_cache,
                         uint32_t v_cache, uint32_t out, uint32_t pos0,
                         uint32_t rows, uint32_t cap, uint32_t heads,
                         uint32_t kv_heads, float scale);
+void qd_op_kv_append_quant(qd_graph *g, int mode, uint32_t k, uint32_t v,
+                           uint32_t k_cache, uint32_t v_cache, uint32_t start,
+                           uint32_t cap, uint32_t kv_heads, uint32_t D,
+                           uint32_t rows);
+void qd_op_attention_quant(qd_graph *g, int mode, uint32_t q, uint32_t k_cache,
+                           uint32_t v_cache, uint32_t out, uint32_t pos0,
+                           uint32_t rows, uint32_t cap, uint32_t heads,
+                           uint32_t kv_heads, float scale);
 void qd_op_gate_mul(qd_graph *g, uint32_t a, uint32_t gate, uint32_t y,
                     uint32_t width, uint32_t D, uint32_t g_row,
                     uint32_t g_head, uint32_t g_off, uint32_t rows);

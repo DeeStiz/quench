@@ -285,6 +285,7 @@ DENSE_ATTENTION(attention_short_split, true)
 
 #include "bf16_gate.h"
 #include "nvfp4.h"
+#include "kv_q8.h"
 // The split matrix kernel stores an FP32 numerator per partition. MLX
 // reduces the denominator across lanes and the numerator in partition order.
 kernel void attention_short_split_gate(device const float *partial, device const B *query,
@@ -352,21 +353,20 @@ kernel void attention_bf16_value(device const B *probs, device const B *values,
   }
 }
 
-// Attention over the NVFP4 cache with the gate applied. The grid, the buffers
-// and the parameters are those of the kernel below.
-kernel void attention_dense_staged_q4(device const B *query, device const uchar *keys,
-                                      device const uchar *values, device const B *qgate,
-                                      device B *out, constant uint *p [[buffer(15)]],
-                                      uint3 g [[threadgroup_position_in_grid]],
-                                      uint lane [[thread_index_in_simdgroup]],
-                                      uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup Window<4, 2, 4> window;
+// Attention over quantized (NVFP4, Q8_0 or K8+V4) caches with gate applied.
+template <typename KC, typename VC, uint K_BYTES, uint V_BYTES>
+inline void attention_dense_staged_quant_mma(
+    device const B *query, device const uchar *keys, device const uchar *values,
+    device const B *qgate, device B *out, constant uint *p, uint3 g, uint lane,
+    uint sg, threadgroup Window<4, 2, 4> &window) {
   uint past = p[0], count = p[1], stride = p[2] ? p[2] : past + count;
-  uint head = g.x, base = head / 8 * stride * NVFP4_ROW_BYTES;
+  uint head = g.x;
+  ulong kbase = ulong(head / 8u) * ulong(stride) * K_BYTES;
+  ulong vbase = ulong(head / 8u) * ulong(stride) * V_BYTES;
   uint2 at = block_coord(lane);
   for (uint row0 = g.y * 64; row0 < min(count, g.y * 64 + 64); row0 += 32) {
     Attention<4, 1> sums;
-    attend(query, CacheNVFP4{keys + base}, CacheNVFP4{values + base},
+    attend(query, KC{keys + kbase}, VC{values + vbase},
            CausalRows{past, count, row0, 16, head}, 0, past + min(count, row0 + 32),
            1.f / 16.f, at, sg, window, sums);
 #pragma clang loop unroll(full)
@@ -383,6 +383,39 @@ kernel void attention_dense_staged_q4(device const B *query, device const uchar 
             gate_probability(qgate[index * 512 + 256 + channel + i]);
     }
   }
+}
+
+kernel void attention_dense_staged_q4(device const B *query, device const uchar *keys,
+                                      device const uchar *values, device const B *qgate,
+                                      device B *out, constant uint *p [[buffer(15)]],
+                                      uint3 g [[threadgroup_position_in_grid]],
+                                      uint lane [[thread_index_in_simdgroup]],
+                                      uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup Window<4, 2, 4> window;
+  attention_dense_staged_quant_mma<CacheNVFP4, CacheNVFP4, NVFP4_ROW_BYTES, NVFP4_ROW_BYTES>(
+      query, keys, values, qgate, out, p, g, lane, sg, window);
+}
+
+kernel void attention_dense_staged_q8(device const B *query, device const uchar *keys,
+                                      device const uchar *values, device const B *qgate,
+                                      device B *out, constant uint *p [[buffer(15)]],
+                                      uint3 g [[threadgroup_position_in_grid]],
+                                      uint lane [[thread_index_in_simdgroup]],
+                                      uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup Window<4, 2, 4> window;
+  attention_dense_staged_quant_mma<CacheQ8, CacheQ8, KV_Q8_ROW_BYTES, KV_Q8_ROW_BYTES>(
+      query, keys, values, qgate, out, p, g, lane, sg, window);
+}
+
+kernel void attention_dense_staged_k8v4(device const B *query, device const uchar *keys,
+                                        device const uchar *values, device const B *qgate,
+                                        device B *out, constant uint *p [[buffer(15)]],
+                                        uint3 g [[threadgroup_position_in_grid]],
+                                        uint lane [[thread_index_in_simdgroup]],
+                                        uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup Window<4, 2, 4> window;
+  attention_dense_staged_quant_mma<CacheQ8, CacheNVFP4, KV_Q8_ROW_BYTES, NVFP4_ROW_BYTES>(
+      query, keys, values, qgate, out, p, g, lane, sg, window);
 }
 #else
 // Multiply BF16 probabilities by values using the reference's matrix arithmetic.
@@ -436,15 +469,22 @@ inline B8 load_q4(device const uchar *row0, device const uchar *row1, uint ch) {
   return B8(a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]);
 }
 
-kernel void attention_dense_staged_q4(device const B *query,
-                                      device const uchar *keys,
-                                      device const uchar *values,
-                                      device const B *qgate, device B *out_buf,
-                                      constant uint *p [[buffer(15)]],
-                                      uint3 g [[threadgroup_position_in_grid]],
-                                      uint lane [[thread_index_in_simdgroup]],
-                                      uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup float exchange[4][2][32 * 16];
+inline B8 load_q8(device const uchar *row0, device const uchar *row1, uint ch) {
+  B4 a = kv_q8_load4_bf16(row0, ch, 256u);
+  B4 b = kv_q8_load4_bf16(row1, ch, 256u);
+  return B8(a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]);
+}
+
+template <bool K_Q8, bool V_Q8>
+inline void attention_dense_staged_quant_nax(device const B *query,
+                                             device const uchar *keys,
+                                             device const uchar *values,
+                                             device const B *qgate, device B *out_buf,
+                                             constant uint *p, uint3 g, uint lane,
+                                             uint sg,
+                                             threadgroup float (&exchange)[4][2][32 * 16]) {
+  constexpr ulong K_BYTES = K_Q8 ? KV_Q8_ROW_BYTES : NVFP4_ROW_BYTES;
+  constexpr ulong V_BYTES = V_Q8 ? KV_Q8_ROW_BYTES : NVFP4_ROW_BYTES;
   uint past = p[0], count = p[1], total = past + count;
   uint stride = p[2] ? p[2] : total;
   uint head = g.x, kv = head >> 3, group = sg >> 1, side = sg & 1u;
@@ -462,8 +502,8 @@ kernel void attention_dense_staged_q4(device const B *query,
 #pragma clang loop unroll(full)
   for (uint d = 0; d < 8u; ++d)
     q[d] = load(q0 + d * 16u, q1 + d * 16u);
-  device const uchar *kbase = keys + ulong(kv) * ulong(stride) * NVFP4_ROW_BYTES;
-  device const uchar *vbase = values + ulong(kv) * ulong(stride) * NVFP4_ROW_BYTES;
+  device const uchar *kbase = keys + ulong(kv) * ulong(stride) * K_BYTES;
+  device const uchar *vbase = values + ulong(kv) * ulong(stride) * V_BYTES;
   F8 out[4][2];
 #pragma clang loop unroll(full)
   for (uint t = 0; t < 4u; ++t)
@@ -471,22 +511,25 @@ kernel void attention_dense_staged_q4(device const B *query,
   float2 largest = float2(-INFINITY), denom = float2(0);
 
   for (uint first = 0u; first < limit; first += 32u) {
-    ulong token[2][2];
+    ulong ktok[2][2], vtok[2][2];
 #pragma clang loop unroll(full)
     for (uint f = 0; f < 2u; ++f)
 #pragma clang loop unroll(full)
-      for (uint h = 0; h < 2u; ++h)
-        token[f][h] =
-            ulong(min(first + f * 16u + at.y + h * 8u, total - 1u)) *
-            NVFP4_ROW_BYTES;
+      for (uint h = 0; h < 2u; ++h) {
+        ulong idx = ulong(min(first + f * 16u + at.y + h * 8u, total - 1u));
+        ktok[f][h] = idx * K_BYTES;
+        vtok[f][h] = idx * V_BYTES;
+      }
 
     F8 s[2] = {F8(0), F8(0)};
 #pragma clang loop unroll(full)
     for (uint d = 0; d < 8u; ++d) {
       uint ch = channel + d * 16u;
-      score_step(s[0], s[1], q[d],
-                 load_q4(kbase + token[0][0], kbase + token[0][1], ch),
-                 load_q4(kbase + token[1][0], kbase + token[1][1], ch));
+      B8 k0 = K_Q8 ? load_q8(kbase + ktok[0][0], kbase + ktok[0][1], ch)
+                   : load_q4(kbase + ktok[0][0], kbase + ktok[0][1], ch);
+      B8 k1 = K_Q8 ? load_q8(kbase + ktok[1][0], kbase + ktok[1][1], ch)
+                   : load_q4(kbase + ktok[1][0], kbase + ktok[1][1], ch);
+      score_step(s[0], s[1], q[d], k0, k1);
     }
 
     threadgroup float *mine = exchange[group][side] + lane * 16u;
@@ -537,10 +580,13 @@ kernel void attention_dense_staged_q4(device const B *query,
       out[t][1] *= rescale;
       uint ch0 = channel + t * 32u, ch1 = ch0 + 16u;
 #pragma clang loop unroll(full)
-      for (uint f = 0; f < 2u; ++f)
-        value_step(out[t][0], out[t][1], s[f],
-                   load_q4(vbase + token[f][0], vbase + token[f][1], ch0),
-                   load_q4(vbase + token[f][0], vbase + token[f][1], ch1));
+      for (uint f = 0; f < 2u; ++f) {
+        B8 v0 = V_Q8 ? load_q8(vbase + vtok[f][0], vbase + vtok[f][1], ch0)
+                     : load_q4(vbase + vtok[f][0], vbase + vtok[f][1], ch0);
+        B8 v1 = V_Q8 ? load_q8(vbase + vtok[f][0], vbase + vtok[f][1], ch1)
+                     : load_q4(vbase + vtok[f][0], vbase + vtok[f][1], ch1);
+        value_step(out[t][0], out[t][1], s[f], v0, v1);
+      }
     }
   }
 
@@ -564,5 +610,44 @@ kernel void attention_dense_staged_q4(device const B *query,
               gate_probability(qgate[gbase + off]);
         }
   }
+}
+
+kernel void attention_dense_staged_q4(device const B *query,
+                                      device const uchar *keys,
+                                      device const uchar *values,
+                                      device const B *qgate, device B *out_buf,
+                                      constant uint *p [[buffer(15)]],
+                                      uint3 g [[threadgroup_position_in_grid]],
+                                      uint lane [[thread_index_in_simdgroup]],
+                                      uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float exchange[4][2][32 * 16];
+  attention_dense_staged_quant_nax<false, false>(query, keys, values, qgate, out_buf,
+                                                 p, g, lane, sg, exchange);
+}
+
+kernel void attention_dense_staged_q8(device const B *query,
+                                      device const uchar *keys,
+                                      device const uchar *values,
+                                      device const B *qgate, device B *out_buf,
+                                      constant uint *p [[buffer(15)]],
+                                      uint3 g [[threadgroup_position_in_grid]],
+                                      uint lane [[thread_index_in_simdgroup]],
+                                      uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float exchange[4][2][32 * 16];
+  attention_dense_staged_quant_nax<true, true>(query, keys, values, qgate, out_buf,
+                                               p, g, lane, sg, exchange);
+}
+
+kernel void attention_dense_staged_k8v4(device const B *query,
+                                        device const uchar *keys,
+                                        device const uchar *values,
+                                        device const B *qgate, device B *out_buf,
+                                        constant uint *p [[buffer(15)]],
+                                        uint3 g [[threadgroup_position_in_grid]],
+                                        uint lane [[thread_index_in_simdgroup]],
+                                        uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float exchange[4][2][32 * 16];
+  attention_dense_staged_quant_nax<true, false>(query, keys, values, qgate, out_buf,
+                                                p, g, lane, sg, exchange);
 }
 #endif

@@ -40,7 +40,7 @@ static inline void qd_apply_optimization(qd_arch arch, tune_options tune,
   if (arch != QD_ARCH_QWEN4 && tune.explain) {
     qd_optimization d = qd_select_optimization(arch, e, NULL, tune.policy == AUTO, 0, NULL);
     fprintf(stderr, "quench: %s, %s, chunk %u, KV %s, copy gram %u, draft %s\n",
-            family->display_name, d.reason, e->chunk, e->kv_cache_q4 ? "nvfp4" : "bf16",
+            family->display_name, d.reason, e->chunk, qd_kv_name(e->kv_cache_q4),
             e->copy_gram, e->dflash_dir ? "DFlash2" : "family policy");
   }
 }

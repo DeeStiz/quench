@@ -48,6 +48,7 @@ static json_t *describe_model(server *s, const model_slot *m, const qs_model_pla
                   {QD_CAP_REUSE, "prefix_reuse"},
                   {QD_CAP_PARK, "parking"},
                   {QD_CAP_NVFP4, "nvfp4"},
+                  {QD_CAP_KV_Q8, "kv_q8"},
                   {QD_CAP_COPIES, "copies"},
                   {QD_CAP_MTP, "mtp"},
                   {QD_CAP_DFLASH, "dflash2"},
@@ -79,7 +80,7 @@ static json_t *describe_model(server *s, const model_slot *m, const qs_model_pla
   pthread_mutex_unlock(&s->meta_lock);
   json_t *meta = json_pack("{s:s,s:s,s:o,s:b,s:s}", "architecture", qd_arch_name(m->arch),
                            "lane", "llm", "capabilities", caps, "active", active,
-                           "kv_cache", m->cache.kv_cache_q4 ? "nvfp4" : "bf16");
+                           "kv_cache", qd_kv_name(m->cache.kv_cache_q4));
   if (m->stamp)
     json_object_set_new(meta, "discovered", json_true());
   if (m->dflash[0])

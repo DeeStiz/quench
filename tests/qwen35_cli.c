@@ -127,7 +127,8 @@ int main(void) {
           .chunk = (uint32_t)json_integer_value(json_object_get(open, "chunk")),
           .prewarm = 1};
       const char *kv = json_string_value(json_object_get(open, "kv_cache"));
-      o.kv_cache_q4 = kv && !strcmp(kv, "nvfp4");
+      if (kv)
+        (void)qd_kv_parse(kv, &o.kv_cache_q4);
       char error[512];
       e = qd_engine_open(json_string_value(json_object_get(open, "model")),
                          json_string_value(json_object_get(open, "metallib")), &o,

@@ -6,6 +6,7 @@
 #define QUENCH_MODEL_PLAN_H
 
 #include "hardware.h"
+#include "kv_cache.h"
 #include "model_family.h"
 
 #include <stddef.h>
@@ -25,7 +26,7 @@ typedef struct {
 typedef struct {
   uint32_t capacity;      // positions held: prompt plus output
   uint32_t chunk;         // prefill rows per step
-  int kv_nvfp4;           // -1 default (BF16), 0 BF16, 1 NVFP4 where supported
+  int kv_nvfp4;           // -1 default (BF16), else qd_kv_mode (0 BF16, 1 NVFP4, 2 Q8, 3 K8V4)
   int mtp_depth;          // -1 family default, 0 off
   const char *dflash_dir; // DFlash2 draft checkpoint (Qwen4 or Muse Glimmer)
   int no_dspark;          // ignore Inkling's DSpark sidecar

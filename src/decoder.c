@@ -437,14 +437,19 @@ static int alloc_state(decoder *e) {
   if (!frequencies)
     return EFAIL(e, "unmapped frequency buffer");
   qd_decoder_rope_frequencies(c, frequencies);
-  qd_park_layout layout = {.visits = c->layers, .logits = g->logits, .token = g->token,
-                           .vocab = c->vocab, .kv_heads = 1,
-                           .kv_row_bytes = qd_decoder_cache_row(c), .capacity = cap};
-  uint64_t bytes = qd_decoder_cache_bytes(c, cap);
+  uint64_t k_bytes = (uint64_t)cap * qd_decoder_cache_k_row(c, g->kv_mode);
+  uint64_t v_bytes = (uint64_t)cap * qd_decoder_cache_v_row(c, g->kv_mode);
+  qd_park_layout layout = {
+      .visits = c->layers, .logits = g->logits, .token = g->token, .vocab = c->vocab,
+      .kv_heads = g->kv_mode ? c->kv_heads : 1u,
+      .kv_row_bytes = g->kv_mode ? qd_kv_k_row_bytes(g->kv_mode, c->head_dim)
+                                 : qd_decoder_cache_row(c),
+      .kv_v_row_bytes = g->kv_mode ? qd_kv_v_row_bytes(g->kv_mode, c->head_dim) : 0u,
+      .capacity = cap};
   // Only the fixed-token runner can own this state. There is no park layout.
   uint32_t view_k = 0, view_v = 0;
-  if (c->lastkv && (!(g->deep_k = buffer(e, bytes)) || !(g->deep_v = buffer(e, bytes)) ||
-                    !(view_k = buffer(e, bytes)) || !(view_v = buffer(e, bytes))))
+  if (c->lastkv && (!(g->deep_k = buffer(e, k_bytes)) || !(g->deep_v = buffer(e, v_bytes)) ||
+                    !(view_k = buffer(e, k_bytes)) || !(view_v = buffer(e, v_bytes))))
     return -1;
   for (uint32_t i = 0; i < c->layers; ++i) {
     qd_decoder_layer *l = &g->layer[i];
@@ -457,15 +462,15 @@ static int alloc_state(decoder *e) {
       continue;
     }
     if (c->latent) {
-      if (!(l->latent.cache = buffer(e, bytes)))
+      if (!(l->latent.cache = buffer(e, k_bytes)))
         return -1;
-      layout.state[i] = (qd_park_state){.kind = 'C', .a = l->latent.cache, .a_bytes = bytes};
+      layout.state[i] = (qd_park_state){.kind = 'C', .a = l->latent.cache, .a_bytes = k_bytes};
       continue;
     }
-    if (!(l->k_cache = buffer(e, bytes)) || !(l->v_cache = buffer(e, bytes)))
+    if (!(l->k_cache = buffer(e, k_bytes)) || !(l->v_cache = buffer(e, v_bytes)))
       return -1;
     layout.state[i] = (qd_park_state){.kind = 'A', .a = l->k_cache, .b = l->v_cache,
-                                      .a_bytes = bytes, .b_bytes = bytes};
+                                      .a_bytes = k_bytes, .b_bytes = v_bytes};
   }
   if (!c->lastkv)
     qd_park_init(&e->run.park, &layout, e->run.options.park_count, e->run.options.park_bytes);
@@ -724,8 +729,11 @@ static int check_options(decoder *e) {
       (o->copy_gram && !o->batch_verify) || o->copy_gram > 64 ||
       o->copy_limit > QD_ENGINE_COPY_LIMIT || (!o->copy_gram && o->copy_limit))
     return EFAIL(e, "%s drafts with --copy-drafts only (use --mtp 0)", name);
-  if (o->kv_cache_q4)
+  if (o->kv_cache_q4 && !qd_kv_supported(e->family->capabilities, o->kv_cache_q4)) {
+    if (e->family->capabilities & QD_CAP_KV_Q8)
+      return EFAIL(e, "%s does not support --kv-cache %s", name, qd_kv_name(o->kv_cache_q4));
     return EFAIL(e, "%s requires --kv-cache bf16", name);
+  }
   if ((o->prefix_dir && *o->prefix_dir) || o->prefix_bytes)
     return EFAIL(e, "%s has no disk prefix reuse", name);
   return 0;
@@ -740,6 +748,10 @@ static int open_engine(decoder *e, const char *directory, const char *metallib, 
     return -1;
   if (lastkv != g->c.lastkv)
     return EFAIL(e, "LastKV requires the dedicated fixed-token runner");
+  if (!qd_decoder_kv_supported(&g->c, o->kv_cache_q4))
+    return EFAIL(e, "%s checkpoint requires --kv-cache bf16 (quantized KV needs GQA head_dim 128)",
+                 e->family->display_name);
+  g->kv_mode = o->kv_cache_q4;
   // Bind the same index we check, including all optional EXL3 fields.
   e->checkpoint = qd_checkpoint_open(directory, g->error, sizeof g->error);
   if (!e->checkpoint || qd_decoder_check_tensors(&g->c, e->checkpoint, g->error, sizeof g->error))

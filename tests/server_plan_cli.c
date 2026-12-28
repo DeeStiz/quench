@@ -56,8 +56,11 @@ int main(int argc, char **argv) {
       m.capacity_default = 0, ++i;
     else if (!strcmp(a, "--chunk"))
       m.chunk = (uint32_t)strtoul(v, NULL, 10), ++i;
-    else if (!strcmp(a, "--kv-cache"))
-      m.kv_nvfp4 = !strcmp(v, "nvfp4"), ++i;
+    else if (!strcmp(a, "--kv-cache")) {
+      if (qd_kv_parse(v, &m.kv_nvfp4))
+        return 2;
+      ++i;
+    }
     else if (!strcmp(a, "--prefill")) {
       qd_prefill prefill;
       if (qd_prefill_parse(v, &prefill))
