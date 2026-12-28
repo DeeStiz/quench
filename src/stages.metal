@@ -1901,6 +1901,33 @@ kernel void moe_routed_down_parallel(
   }
 }
 
+// Three-row verification. Each group computes 2 columns using 8 SIMD groups.
+kernel void moe_routed_down_parallel_r3(
+    device const B *x,
+    device const FileWord *routed, device const FileBF16 *routed_s, device const FileBF16 *routed_b,
+    device const uint *ids, device const B *weights, device const B *shared_out,
+    device B *out, GROUP, LANE, uint sg [[simdgroup_index_in_threadgroup]]) {
+  uint col = 2 * g.x;
+  threadgroup bfloat2 partial[8];
+  uint slot = g.y * 8 + sg;
+  device const B *xr = x + slot * 512 + lane * 16;
+  bfloat2 products;
+  for (uint ch = 0; ch < 2; ++ch) {
+    B val = routed_down_rank(xr, routed, routed_s, routed_b, ids[slot], col + ch, lane);
+    products[ch] = B(val * weights[slot]);
+  }
+  if (!lane && sg)
+    partial[sg] = products;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (!sg && !lane) {
+    bfloat2 sum = bfloat2(0) + products;
+    for (uint rank = 1; rank < 8; ++rank)
+      sum += partial[rank];
+    uint index = g.y * 2048 + col;
+    *(device bfloat2 *)(out + index) = sum + *(device const bfloat2 *)(shared_out + index);
+  }
+}
+
 // Each of Qwen4's four residual streams receives the same half-step.
 kernel void mtp_correct_residual(device const B *input, device const B *head,
                                  device const B *target, device B *out, GLOBAL) {

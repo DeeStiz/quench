@@ -696,6 +696,76 @@ launch order pooled across modes. Reject any loss over 1% on coding or
 reasoning in either mode. Check the ordinary DFlash2 path, including
 the two HTTP suites, against the stock recordings from the wider trial.
 
+### Measuring the parallel Qwen4 expert projection
+
+Use the [35B oQ4 checkpoint](#measuring-narrow-qwen4-projections)
+with BF16 KV and prefill, default depth-two MTP, a 2,048-ID
+chunk limit, greedy decoding and no autotune. Confirm the
+[qualified route](optimization-policy.md#automatic-qwen4-selection)
+with `QUENCH_GRAPH_SHAPES=1` in a separate process. A saved variant
+shows that the graph exists. Count executions in a separate
+`QUENCH_TRACE_VERIFY=1` run with overlap off.
+
+1. Use the eight text cases in [router_bench.py](../tools/router_bench.py).
+   For six of them, save the inputs to `moe_routed_down_parallel` on
+   the fifth three-row verification pass. In a diagnostic build, turn
+   off overlap, wait for the PLE reads and submit the graph in sections
+   ending just before and after each projection. Copy the hidden rows,
+   expert IDs, probabilities, shared projection and result before
+   scratch reuse. Check each 65-ID prefix against ordinary generation.
+2. Replay all 40 layers in order with a barrier between dispatches.
+   Keep the original weight file offsets. Compare against the captured
+   BF16 outputs and the serial kernel. Include nonzero shared outputs
+   and guard words. The [kernel data](../benchmarks/qwen4-parallel-down-kernels-2026-12-28.csv)
+   give medians of paired differences and percentages. For each input
+   warm up in both orders, rotate the schedule order and run the
+   reverse after every rotation.
+3. Screen 28 alternatives, stock and a serial control on `module`,
+   `reason` and `letter`, then synthetic rows with identical, mixed
+   and disjoint expert sets. Use 60 rounds per input. Require a
+   positive median saving per real input, at least 2% and 70% wins
+   pooled across the three, and at most 1% median loss per synthetic
+   input. Rank qualifying schedules first by median milliseconds
+   saved. Reserve one of three places for the fastest schedule using
+   the stock host dispatch.
+   Repeat the real-input gates on `sort`, `proof` and `prose` over
+   40 rounds per input. Choose the largest of the smaller savings
+   across stages, preferring the stock dispatch within 0.003 ms.
+4. Check the chosen library separately on the six captures and all
+   other widths. In the [generator data](../benchmarks/qwen4-parallel-down-2026-12-28.csv),
+   exclude pair zero. Alternate fresh processes in six pairs per
+   non-copy input and four on copy. With A for stock and B for the
+   candidate, run AB, BA, BA, AB, AB, BA. Reverse the order on
+   alternate prompts. Compare all 193 IDs, draft counters and
+   [HTTP outputs](../benchmarks/qwen4-parallel-down-http-2026-12-28.csv).
+   Pool 192 IDs per launch after the first over decode wall seconds.
+   Require nominal thermal state, normal memory pressure, no swap-outs,
+   a positive median paired throughput change, at least 0.5%
+   higher pooled non-copy throughput and lower non-copy wall and GPU
+   times in both launch orders. Reject a loss over 1% on coding,
+   reasoning, prose or copy. A candidate missing a kernel gate can
+   run for diagnosis only.
+5. Compare two fresh local servers per build with default MTP and
+   BF16 KV. Use the [task and tool checks](experiments.md#coding-and-tool-checks)
+   on one and stream [four coding turns](../tools/coding_bench.py)
+   on the other. Exclude the coding primer. Check the recorded input
+   hashes, cache reuse, generated IDs, replies, calls, finish reasons
+   and grades. In the HTTP table the task grade repeats on every
+   turn. Streamed coding has no automatic grade. `coding-repeat`
+   repeats those four turns in reverse build order. Record thermal state
+   per task turn and across the streamed suite. Use HTTP for parity only.
+   Hash each token list as the UTF-8 of Python’s default `json.dumps`
+   output with SHA-256. HTTP prompt hashes come from the server.
+
+In the kernel table, `visitN` interleaves the three rows every N
+groups by remapping the grid. `gNcM` uses N SIMD groups to produce
+M columns, dividing the eight ranks among those groups. `vecM`
+reduces M columns as a vector. `carry` keeps the first pair local
+and reads the other seven pairs from threadgroup memory. The `t`
+suffix splits the grid into tiles eight groups wide. `serial` is
+the ordinary non-MTP comparison. The two inputs to each percentage
+are from the same round. A positive value means less GPU time.
+
 ### Comparing Qwen4 draft checkpoints
 
 Use the [router settings](#running-the-qwen4-draft-router). Supply
@@ -1485,6 +1555,7 @@ Start with [reproduction and exclusions](archive/engine-audit.md#reproducing-the
 
 | Data | Compare within | Common mistake |
 | --- | --- | --- |
+| [Parallel Qwen4 expert down](../benchmarks/qwen4-parallel-down-2026-12-28.csv) | Match case and pair. Exclude pair zero and keep copy separate. | [Default MTP](experiments.md#qwen4-parallel-expert-down-in-default-mtp) compares stock with `carry` at three rows. |
 | [Qwen4 experts at one and two rows](../benchmarks/qwen4-small-experts-2026-12-28.csv) | Match mode, case and pair. Exclude pair zero. | [Default MTP](experiments.md#qwen4-experts-at-one-and-two-rows) used the same parallel down kernel in both builds. |
 | [Qwen4 projections at three and four rows](../benchmarks/qwen4-projections-2026-12-28.csv) | Match case and pair within `warm` or `profile`. | Keep [copy, primers and profiles](experiments.md#warm-decode-and-verification) out of the pooled non-copy comparison. |
 | [Five Qwen4 drafts](../benchmarks/qwen4-drafts-2026-12-27.csv) | Match draft to r12 within prompt and round. | Use the [matched subset](experiments.md#five-qwen4-dflash2-checkpoints) for each comparison. |

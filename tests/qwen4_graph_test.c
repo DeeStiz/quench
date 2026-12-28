@@ -715,17 +715,28 @@ static void narrow_projections(void) {
   close_model();
 }
 
-// The qualified depth-two route uses parallel down even for one row.
-// Check the ordinary token graph separately from the verification graphs.
-static void expert_route(const spec *s, const char *kernel) {
-  uint32_t count, down = 0;
-  if (qd_build(model, 1028, 0, ops, TEST_MAX_OPS, &count))
-    die("expert decode");
-  for (uint32_t i = 0; i < count; ++i)
-    down += !strcmp(ops[i].kernel, kernel);
-  CHECK(down == s->layers, "%s in decode: %u", kernel, down);
-  for (uint32_t rows = 1; rows <= 3; ++rows)
-    CHECK(matrix_ops(rows, kernel) == s->layers, "%s at %u verification rows", kernel, rows);
+// Every parallel group covers two columns with one SIMD group per rank.
+static int expert_down(const qd_op *op, uint32_t rows, int parallel) {
+  const char *kernel = parallel ? "moe_routed_down_parallel" : "moe_routed_down_combine";
+  if (parallel && rows == 3)
+    kernel = "moe_routed_down_parallel_r3";
+  return !strcmp(op->kernel, kernel) && op->count == 8 &&
+         op->groups[0] == (parallel ? 1024u : 512u) && op->groups[1] == rows &&
+         op->groups[2] == 1 && op->width == (parallel ? 256u : 128u);
+}
+
+// Check ordinary decode (zero here) separately from one-row verification.
+static void expert_route(const spec *s, int parallel) {
+  for (uint32_t rows = 0; rows <= QD_VERIFY_ROWS; ++rows) {
+    uint32_t count, down = 0;
+    if (rows ? qd_build_verify_rows(model, 1028, 0, rows, ops, TEST_MAX_OPS, &count)
+             : qd_build(model, 1028, 0, ops, TEST_MAX_OPS, &count))
+      die("expert route");
+    for (uint32_t i = 0; i < count; ++i)
+      down += expert_down(&ops[i], rows ? rows : 1, parallel);
+    CHECK(down == s->layers, "parallel=%d, verify rows=%u: %u expert projections", parallel,
+          rows, down);
+  }
 }
 
 static void rows_mtp_route(const spec *s) {
@@ -736,11 +747,11 @@ static void rows_mtp_route(const spec *s) {
         !qd_model_rows_mtp(model, "rows-mtp", 3, 1, 0) &&
         !qd_model_rows_mtp(model, "rows-mtp", 2, 0, 0) &&
         !qd_model_rows_mtp(model, "rows-mtp", 2, 1, 1), "unexpected opt-in");
-  expert_route(s, "moe_routed_down_combine");
+  expert_route(s, 0);
   CHECK(!matrix_ops(3, "moe_routed_down_parallel") && matrix_ops(7, "qt_"),
         "unexpected change to normal verification");
   CHECK(qd_model_rows_mtp(model, "rows-mtp", 2, 1, 0), "no depth-two opt-in");
-  expert_route(s, "moe_routed_down_parallel");
+  expert_route(s, 1);
   CHECK(!matrix_ops(7, "qt_"), "wrong rows-mtp verify route");
   const qd_sampling modes[] = {
       {0},
@@ -758,7 +769,7 @@ static void rows_mtp_route(const spec *s) {
       for (uint32_t i = 0; i < count; ++i) {
         corrections += !strcmp(ops[i].kernel, "mtp_correct_residual");
         draws += !strcmp(ops[i].kernel, "vocab_topk_sample");
-        down += !strcmp(ops[i].kernel, "moe_routed_down_parallel");
+        down += expert_down(&ops[i], 1, 1);
       }
       CHECK(down == n, "mode %zu, %u predictions: %u parallel expert projections", mode, n, down);
       CHECK(corrections == (mode <= 1 ? n - 1 : 0) && draws == (mode ? n : 0),

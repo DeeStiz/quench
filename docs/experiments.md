@@ -2096,6 +2096,79 @@ One greedy completion at each length retrieved the six-digit inventory number fo
 
 LastKV counts distinct tensor storage in the cache at chunk boundaries. The comparison counts 32 layers × 8 KV heads × 128 channels × two BF16 tensors per position. Both exclude weights and temporary memory. Loading took 6.35 s. Prefill covers the synchronized forward pass with input IDs on the GPU. Decode times just nine more IDs after the first. No swapouts during this reference run. These are single observations in PyTorch. The memory warrants a native experiment, but this one lookup leaves broader retrieval quality, chat, tool use and contexts beyond 32K untested.
 
+## Qwen4 parallel expert down in default MTP
+
+The [three-row trial](benchmarks.md#measuring-the-parallel-qwen4-expert-projection)
+raised non-copy throughput by **0.66%** on December 28, 2026. The
+48 GiB M5 Max on macOS 27.3 ran `Qwen4-35B-A3B-abliterated-oQ4-mtp`
+from `d503542510f8` with automatic depth-two MTP, BF16 KV and prefill,
+greedy decoding, 2,048-ID chunks and no autotune.
+
+In a separate 49-ID trace, 24 of 25 verification passes used three
+rows. Each dispatched `moe_routed_down_parallel` once per layer. It
+accounted for 0.936 ms of 11.36 ms per three-row pass on stock. With
+overlap off and dispatches serialized, the trial brought that to
+0.873 ms of 11.45 ms. Use the ordinary generator for throughput.
+
+Each threadgroup projects two columns for eight experts. The trial
+keeps the first expert’s weighted pair in registers and reads seven
+pairs from threadgroup memory. One lane adds the pairs in BF16 in
+rank order, then adds the shared output. This changes only the
+three-row affine Q4 kernel on the [parallel route](optimization-policy.md#automatic-qwen4-selection).
+The MTP head, other widths, ordinary serial path and packed expert
+kernels keep their dispatches.
+
+| [40-layer replays](../benchmarks/qwen4-parallel-down-kernels-2026-12-28.csv) | First three prompts | Held-out three |
+| --- | ---: | ---: |
+| Keep the first pair | 6.54% saved, 180/180 wins | 7.39% saved, 120/120 wins |
+| Store all eight pairs | 5.71% saved, 180/180 wins | 6.49% saved, 119/120 wins |
+| Switch rows every 16 groups | 3.35% slower, 0/180 wins | 3.08% slower, 2/120 wins |
+
+All 28 variants matched the captured BF16 outputs and preserved the
+guards. The winner also saved 8.66%, 6.69% and 2.98% on synthetic
+rows with identical, mixed and disjoint expert sets. In the six real
+captures, 1,976 of 5,760 selections repeated an expert from an earlier
+row. Only 523 of those repeated at the same rank.
+
+| [Generator](../benchmarks/qwen4-parallel-down-2026-12-28.csv) | Stock IDs/s | Trial IDs/s | Rate change | Faster pairs |
+| --- | ---: | ---: | ---: | ---: |
+| Coding | 240.68 | 242.07 | +0.58% | 16/18 |
+| Reasoning | 221.32 | 222.94 | +0.73% | 11/12 |
+| Prose | 189.83 | 191.13 | +0.69% | 10/12 |
+| Non-copy | 218.50 | 219.93 | +0.66% | 37/42 |
+| Copy | 492.06 | 492.62 | +0.11% | 2/4 |
+
+The median non-copy pair gained 0.66%. Running stock first gave
++0.69% throughput and 0.59% less GPU time. Running the trial first
+gave +0.63% and 0.68% less GPU time. Omitting any one prompt left a
+0.58–0.71% gain. The middle 95% of all 823,543 resamples of seven
+whole prompts with replacement spanned +0.45% to +0.87%. This measures
+sensitivity to the prompt mix on one Mac.
+
+For 192 IDs after the first, mean non-copy decode fell from 878.7 to
+873.0 ms and GPU time from 831.9 to 826.6 ms. Mean process time was
+1,589 and 1,575 ms, including 510 and 501 ms for setup and 65 and
+64 ms to first ID after setup. CPU time was 697 and 690 ms. Peak
+process memory was 643 MB on both. Metal allocations peaked at
+21,934 MB on both. These counters overlap. All 100 launches, including
+eight primers, had nominal thermal state, normal memory pressure and
+no swap-outs.
+
+All 8,878 paired IDs and draft counters matched. So did 308 IDs
+from separate MTP, plain and DFlash2 r12 checks. Across the [HTTP
+checks](../benchmarks/qwen4-parallel-down-http-2026-12-28.csv) both
+builds returned the same 8,150 IDs. The CLI edit, duration sum, tool
+chain and four-turn ring repair starting at 32,732 tokens passed.
+Both gave the wrong JSON shapes on two tasks. Both streamed the
+correct queue fix and spent all 1,200 tokens on reasoning for the
+follow-up, returning no test code.
+
+The Mac reached fair thermal state during the final streamed coding
+checks. A separate repeat at nominal temperature, with the build order
+reversed, matched all 5,397 coding IDs again. A final checksum step
+missed two relative paths after the repeat. All 18 pinned inputs
+matched when checked offline. Both HTTP runs count only for parity.
+
 ## Qwen4 experts at one and two rows
 
 **Keep the current expert kernels.** In the [projection trial](#qwen4-projections-at-three-and-four-rows),
