@@ -59,22 +59,88 @@ def sigmoid(x):
     return 1.0 / (1.0 + np.exp(-np.clip(x, -40.0, 40.0)))
 
 
-def apply_rope(x, theta, rot_dim=None):
+def apply_rope(x, theta=None, rot_dim=None, inv_freq=None, attn_scale=1.0):
     """Apply rotary embedding to [T, H, D] (or its first rot_dim channels)."""
     t, _, d = x.shape
     rot = d if rot_dim is None else rot_dim
     half = rot // 2
     pos = np.arange(t, dtype=np.float32)[:, None]
-    inv_freq = 1.0 / (float(theta) ** (np.arange(0, rot, 2, dtype=np.float32) / float(d)))
+    if inv_freq is None:
+        inv_freq = 1.0 / (float(theta) ** (np.arange(0, rot, 2, dtype=np.float32) / float(d)))
+    else:
+        inv_freq = np.asarray(inv_freq, dtype=np.float32)
     angles = pos * inv_freq[None, :]
     cos = np.cos(angles)[:, None, :]
     sin = np.sin(angles)[:, None, :]
     x_rot = x[..., :rot]
     x1, x2 = x_rot[..., :half], x_rot[..., half:]
     out_rot = np.concatenate([x1 * cos - x2 * sin, x2 * cos + x1 * sin], axis=-1)
+    if float(attn_scale) != 1.0:
+        out_rot = out_rot * float(attn_scale)
     if rot == d:
         return out_rot.astype(np.float32)
     return np.concatenate([out_rot, x[..., rot:]], axis=-1).astype(np.float32)
+
+
+def _yarn_scale(factor, by):
+    return 1.0 if factor <= 1.0 else 0.1 * by * math.log(factor) + 1.0
+
+
+def _gqa_rope_params(cfg, head_dim):
+    """Build (inv_freq, attn_scale) matching get_rope()/qd_decoder_rope_frequencies()."""
+    p = cfg.get("rope_parameters")
+    if not isinstance(p, dict):
+        p = cfg.get("rope_scaling")
+    theta = p.get("rope_theta") if isinstance(p, dict) and p.get("rope_theta") is not None else cfg.get("rope_theta")
+    if theta is None or float(theta) <= 0.0:
+        raise ValueError("config.json: positive rope_theta is required")
+    theta = float(theta)
+    d = float(head_dim)
+    idx = np.arange(0, head_dim // 2, dtype=np.float64)
+    freq = theta ** (-2.0 * idx / d)
+    attn_scale = 1.0
+    if not isinstance(p, dict):
+        return freq.astype(np.float32), attn_scale
+    if p.get("partial_rotary_factor") is not None and float(p["partial_rotary_factor"]) != 1.0:
+        raise ValueError("config.json: partial_rotary_factor != 1.0 is not supported for GQA")
+    rtype = p.get("rope_type") or p.get("type")
+    if not rtype or rtype == "default":
+        return freq.astype(np.float32), attn_scale
+    factor = float(p.get("factor") or 0.0)
+    orig = int(p.get("original_max_position_embeddings") or 0)
+    if factor <= 0.0 or orig <= 0:
+        raise ValueError(f"config.json: rope_type '{rtype}' requires positive factor and original_max_position_embeddings")
+    slow = freq / factor
+    if rtype == "llama3":
+        low_f = float(p.get("low_freq_factor") or 0.0)
+        high_f = float(p.get("high_freq_factor") or 0.0)
+        if low_f <= 0.0 or high_f <= low_f:
+            raise ValueError("config.json: llama3 RoPE requires 0 < low_freq_factor < high_freq_factor")
+        turns = orig * freq / (2.0 * math.pi)
+        mix = np.clip((turns - low_f) / (high_f - low_f), 0.0, 1.0)
+        freq = (1.0 - mix) * slow + mix * freq
+    elif rtype == "yarn":
+        if p.get("truncate") is False:
+            raise ValueError("config.json: yarn truncate=false is not supported for dense GQA")
+        if theta <= 1.0:
+            raise ValueError("config.json: yarn RoPE requires rope_theta > 1")
+        beta_fast = float(p["beta_fast"]) if p.get("beta_fast") is not None else 32.0
+        beta_slow = float(p["beta_slow"]) if p.get("beta_slow") is not None else 1.0
+        low = max(math.floor(d * math.log(orig / (beta_fast * 2.0 * math.pi)) / (2.0 * math.log(theta))), 0.0)
+        high = min(math.ceil(d * math.log(orig / (beta_slow * 2.0 * math.pi)) / (2.0 * math.log(theta))), d - 1.0)
+        if high == low:
+            high += 0.001
+        mix = np.clip((idx - low) / (high - low), 0.0, 1.0)
+        freq = mix * slow + (1.0 - mix) * freq
+        by = float(p.get("mscale") or 0.0)
+        all_d = float(p.get("mscale_all_dim") or 0.0)
+        default_scale = (_yarn_scale(factor, by) / _yarn_scale(factor, all_d)
+                         if (by != 0.0 and all_d != 0.0) else _yarn_scale(factor, 1.0))
+        attn_scale = (float(p["attention_factor"]) if p.get("attention_factor") is not None
+                      else default_scale)
+    else:
+        raise ValueError(f"config.json: rope_type '{rtype}' is not supported")
+    return freq.astype(np.float32), attn_scale
 
 
 def gqa_attention(q, k, v, window=None):
@@ -520,7 +586,7 @@ def quantize_gqa_dense(source, target, sequences, bits=4, embed_bits=8, head_bit
     heads = int(cfg["num_attention_heads"])
     kv = int(cfg.get("num_key_value_heads", heads))
     d = int(cfg.get("head_dim", cfg["hidden_size"] // heads))
-    theta = float(cfg.get("rope_theta", 10000.0))
+    rope_freq, rope_scale = _gqa_rope_params(cfg, d)
     out_tensors = {}
     quant_cfg = {"group_size": group, "bits": bits, "mode": "affine"}
 
@@ -567,8 +633,8 @@ def quantize_gqa_dense(source, target, sequences, bits=4, embed_bits=8, head_bit
                     q = rms_norm(q, qn, eps)
                 if kn is not None:
                     k = rms_norm(k, kn, eps)
-                q = apply_rope(q, theta)
-                k = apply_rope(k, theta)
+                q = apply_rope(q, inv_freq=rope_freq, attn_scale=rope_scale)
+                k = apply_rope(k, inv_freq=rope_freq, attn_scale=rope_scale)
                 ctx = gqa_attention(q, k, v).reshape(t, heads * d)
                 o_ins.append(ctx)
                 outs.append(ctx @ mo.T)
@@ -737,6 +803,13 @@ def main():
         group = args.group or 32
         try:
             _validate_lfm3_quant(args.bits, args.embed_bits, group)
+        except ValueError as exc:
+            ap.error(str(exc))
+    else:
+        heads = int(cfg["num_attention_heads"])
+        d = int(cfg.get("head_dim", cfg["hidden_size"] // heads))
+        try:
+            _gqa_rope_params(cfg, d)
         except ValueError as exc:
             ap.error(str(exc))
     seqs = _calibration_sequences(args.source, args.build_dir, args.calib, args.calib_tokens)

@@ -30,7 +30,14 @@ from glimmer_calibrate import STRENGTH, collect, quantizer
 from glimmer_pack import EMBED, HEAD, MATRIX, SOURCE_TEXT, config, pack, plan, widths
 from glimmer_quantize import COPIED, RECIPE, install, metadata, sha256, verify
 from muse_glimmer_reference import ShardReader, forward
-from quench_quantize import f32_to_bf16, quantize_gqa_dense, quantize_lfm3, rms_norm, write_safetensors
+from quench_quantize import (
+    _gqa_rope_params,
+    f32_to_bf16,
+    quantize_gqa_dense,
+    quantize_lfm3,
+    rms_norm,
+    write_safetensors,
+)
 
 
 class Quantization(unittest.TestCase):
@@ -311,14 +318,29 @@ class Quantization(unittest.TestCase):
             self.assertEqual(out_cfg["quantization"]["bits"], 4)
             self.assertEqual(out_cfg["quantization"]["language_model.model.embed_tokens"]["bits"], 8)
 
-            # Tiny 1-layer standard GQA model (Llama/Qwen3 style)
+            # Tiny 1-layer standard GQA model (Llama 3 RoPE scaling + nested rope_parameters checks)
             gqa_src, gqa_dst = base / "gqa_src", base / "gqa_dst"
             gqa_src.mkdir()
             gcfg = dict(
-                model_type="qwen3", hidden_size=h, intermediate_size=inter, vocab_size=vocab,
+                model_type="llama", hidden_size=h, intermediate_size=inter, vocab_size=vocab,
                 num_hidden_layers=1, num_attention_heads=heads, num_key_value_heads=kv,
-                head_dim=d, rms_norm_eps=1e-5, rope_theta=10000.0, tie_word_embeddings=False,
+                head_dim=d, rms_norm_eps=1e-5, rope_theta=500000.0, tie_word_embeddings=False,
+                rope_scaling=dict(rope_type="llama3", factor=8.0, low_freq_factor=1.0,
+                                  high_freq_factor=4.0, original_max_position_embeddings=8192),
             )
+            f_unscaled, s_unscaled = _gqa_rope_params(dict(rope_theta=500000.0), d)
+            f_llama3, s_llama3 = _gqa_rope_params(gcfg, d)
+            self.assertEqual(s_unscaled, 1.0)
+            self.assertEqual(s_llama3, 1.0)
+            self.assertFalse(np.allclose(f_llama3, f_unscaled))
+            f_yarn, s_yarn = _gqa_rope_params(
+                dict(rope_parameters=dict(rope_theta=1000000.0, rope_type="yarn", factor=4.0,
+                                          original_max_position_embeddings=32768)), d)
+            self.assertGreater(s_yarn, 1.0)
+            self.assertEqual(f_yarn.shape, (d // 2,))
+            with self.assertRaises(ValueError):
+                _gqa_rope_params(dict(rope_theta=10000.0, rope_scaling=dict(rope_type="linear", factor=2.0,
+                                                                            original_max_position_embeddings=4096)), d)
             (gqa_src / "config.json").write_text(json.dumps(gcfg))
             gt = {
                 "model.embed_tokens.weight": rand_bf16((vocab, h), 0.2),
