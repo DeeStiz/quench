@@ -63,6 +63,7 @@ def metadata(source, dest, recipe, index, total, ids, chats):
 base_model: {recipe['base_model']}
 base_model_relation: quantized
 license: apache-2.0
+library_name: quench
 pipeline_tag: text-generation
 tags:
 - quench
