@@ -4,7 +4,7 @@
 
 This changes precision. A reply can differ from the BF16 one, so read [quality](#quality) before turning it on.
 
-Muse Glimmer's packed INT4 checkpoint has it today. Meta trained that file for INT4 weights with INT8 activations: `qat_quantization_spec.json` describes the rounding, and the model card names the M5 as its target. [MLX conversions](muse-glimmer.md#mlx-affine-checkpoints) of the model have other weight groups and stay in BF16.
+Muse Glimmer's packed INT4 checkpoint has it today. Meta trained that file for INT4 weights with INT8 activations: `qat_quantization_spec.json` describes the rounding, and the model card names the M5 as its target. [MLX conversions](muse-glimmer.md#mlx-affine-checkpoints) with group-64 4-bit or 8-bit weights also accept opt-in `--prefill int8` using block-64 asymmetric packing (`int8_pack_g64`, `int8_affine_q4_g64[_f16][_swiglu]`, `int8_affine_q8_g64[_f16]`); 5-bit and 6-bit matrices fall back to BF16.
 
 ## Turning it on
 
@@ -67,6 +67,19 @@ Time to the first token on the same Mac, medians of three rounds of fresh proces
 On the server, one run each with the 8-bit one first, the bug search with 13,355 tokens started after 16.7 s instead of 25.8 s, and took 23.1 s in all instead of 32.0 s. The edit with 1,978 tokens started after 2.3 s instead of 3.7 s. Writing speed does not change.
 
 At 2,048-token chunks the codes add 42 MB of scratch memory (208 to 250 MB).
+
+### Threadgroup-staged block-256 and MLX group-64 benchmarks
+
+Staging per-block weight scales/offsets and row quantization parameters into threadgroup memory (`tg_scale[2][64]`, `tg_offset[2][64]`, `tg_steps[2][64]`) eliminated repeated global scale loads inside the K loop while remaining bit-exact against scalar code. On the 48 GiB M5 Max (`int8_prefill_gpu_test --bench`, `m=2048`):
+
+| Kernel | `6656 × 19968` | `19968 × 6656` |
+| --- | ---: | ---: |
+| `int8_packed_q4` (g256, TG-staged) | 5.78 ms (94.2 TFLOPS) | 6.37 ms (85.5 TFLOPS) |
+| `int8_affine_q4_g64_f16` (g64 4-bit) | 8.41 ms (64.7 TFLOPS) | 8.99 ms (60.5 TFLOPS) |
+| `bf16_staged_rows_q4_f16` (BF16 NAX) | 9.42 ms (57.8 TFLOPS) | 9.86 ms (55.2 TFLOPS) |
+| `int8_affine_q8_g64_f16` (g64 8-bit) | 11.59 ms (47.0 TFLOPS) | 12.29 ms (44.3 TFLOPS) |
+
+End-to-end 2,048-token prefill on `Muse-Glimmer-1.5-30B-INT4` (`--prefill int8`) dropped from `1308.4 ms` to `1237.9 ms` (`1565 → 1654 tok/s`, **1.06×**, bit-exact). On mixed-width `Muse-Glimmer-1.5-30B-Quench4` (4/5/6/8-bit), `--prefill int8` agreed on 32/32 greedy tokens (`1927.1 ms` vs `1897.8 ms` BF16, `0.98×`) because 5/6-bit fallback layers and 8-bit `g64` projections offset the 1.10–1.12× 4-bit matmul win; BF16 remains the default.
 
 ## Checks
 

@@ -124,7 +124,22 @@ static uint32_t add_kernels(const char **names, uint32_t count,
   return count;
 }
 
-int mg15_graph_int8(const mg15_graph *g) { return g->int8_prefill && !g->cfg.affine; }
+static int affine_int8_matrix(qd_affine f) {
+  return !f.lut && f.group == 64u && (f.bits == 4u || f.bits == 8u) &&
+         (f.table == QD_TYPE_BF16 || f.table == QD_TYPE_F16);
+}
+
+int mg15_graph_int8(const mg15_graph *g) {
+  if (!g->int8_prefill)
+    return 0;
+  if (!g->cfg.affine)
+    return 1;
+  for (uint32_t i = 0; i < g->cfg.layers; ++i)
+    for (uint32_t w = 0; w < MG15_PROJECTIONS; ++w)
+      if (affine_int8_matrix(g->cfg.projection[i][w]))
+        return 1;
+  return 0;
+}
 
 uint32_t mg15_graph_kernels(const mg15_graph *g, const char **names) {
 #define ADD(LIST) n = add_kernels(names, n, LIST, sizeof LIST / sizeof *LIST)
@@ -256,11 +271,14 @@ static void emit_op(builder *b, const qd_op *op, const uint32_t *bufs) {
 }
 
 // The codes of x, made once for consecutive projections of the same input.
-static void emit_codes(builder *b, uint32_t x, uint32_t k, uint32_t m) {
+static void emit_codes(builder *b, uint32_t x, uint32_t k, uint32_t m, int g64) {
   if (x && b->coded == x)
     return;
   qd_op op = {0};
-  qd_int8_pack(k, m, &op);
+  if (g64)
+    qd_int8_pack_g64(k, m, &op);
+  else
+    qd_int8_pack(k, m, &op);
   emit_op(b, &op, B(x, b->codes, b->steps));
 }
 
@@ -283,7 +301,12 @@ static void emit_linear(builder *b, uint32_t x, mg15_matrix w, uint32_t y,
                         uint32_t k, uint32_t n, uint32_t m) {
   if (w.format.bits) {
     qd_op op = {0};
-    if (qd_affine_project(w.format, k, n, m, &op))
+    if (b->codes && affine_int8_matrix(w.format) && qd_int8_fits_g64(k, n, m)) {
+      qd_int8_affine_g64(k, n, m, w.format.bits, w.format.table == QD_TYPE_F16, &op);
+      emit_codes(b, x, k, m, 1);
+      emit_op(b, &op, B(b->codes, w.packed, w.scale, w.offset, y, b->steps));
+      b->coded = x != y ? x : 0;
+    } else if (qd_affine_project(w.format, k, n, m, &op))
       fail(b, "no affine kernel for a %u-bit %u x %u matrix", w.format.bits, n, k);
     else
       emit(b, op.kernel, B(x, w.packed, w.scale, w.offset, y), op.count, op.params, 6,
@@ -317,7 +340,7 @@ static void emit_linear(builder *b, uint32_t x, mg15_matrix w, uint32_t y,
   } else if (b->codes && qd_int8_fits(k, n, m)) {
     qd_op op = {0};
     qd_int8_packed(k, n, m, &op);
-    emit_codes(b, x, k, m);
+    emit_codes(b, x, k, m, 0);
     emit_op(b, &op, B(b->codes, w.packed, w.scale, w.offset, y, b->steps));
     b->coded = x != y ? x : 0;
   } else if (direct_q4(k, n, m)) {
@@ -562,9 +585,11 @@ int mg15_graph_build(mg15_graph *g, uint32_t pos0, uint32_t rows,
     two_ff = !fused_swiglu(&g->layers[i]);
   uint32_t ff_u = two_ff ? alloc_buf(g, (uint64_t)rows * FF * 2u) : 0;
   // The widest input is the down projection's. Bulk verification stays in BF16.
-  if (mg15_graph_int8(g) && !small && !bulk && qd_int8_fits(FF, H, rows)) {
+  if (mg15_graph_int8(g) && !small && !bulk &&
+      (c->affine ? qd_int8_fits_g64(FF, H, rows) : qd_int8_fits(FF, H, rows))) {
     b.codes = alloc_buf(g, qd_int8_code_bytes(FF, rows));
-    b.steps = alloc_buf(g, qd_int8_step_bytes(FF, rows));
+    b.steps = alloc_buf(g, c->affine ? qd_int8_step_bytes_g64(FF, rows)
+                                     : qd_int8_step_bytes(FF, rows));
   }
   if (g->error[0])
     return -1;
@@ -705,11 +730,18 @@ int mg15_graph_build(mg15_graph *g, uint32_t pos0, uint32_t rows,
       emit_linear(&b, norm_h, l->mlp_up, ff_u, H, FF, rows);
       emit(&b, "mg15_swiglu", B(ff_g, ff_u, ff_g), 3, P(rows * FF), 1,
            up_div(rows * FF, 256u), 1u, 1u, 256u);
-    } else if (b.codes && qd_int8_fits(H, FF, rows)) {
+    } else if (b.codes && !l->mlp_gate.format.bits && qd_int8_fits(H, FF, rows)) {
       // Two products from the same codes; the second folds the gate in place.
       emit_linear(&b, norm_h, l->mlp_gate, ff_g, H, FF, rows);
       qd_op op = {0};
       qd_int8_packed_swiglu(H, FF, rows, &op);
+      emit_op(&b, &op, B(b.codes, l->mlp_up.packed, l->mlp_up.scale, l->mlp_up.offset, ff_g,
+                         b.steps));
+    } else if (b.codes && l->mlp_gate.format.bits == 4u &&
+               affine_int8_matrix(l->mlp_gate.format) && qd_int8_fits_g64(H, FF, rows)) {
+      emit_linear(&b, norm_h, l->mlp_gate, ff_g, H, FF, rows);
+      qd_op op = {0};
+      qd_int8_affine_g64_swiglu(H, FF, rows, l->mlp_up.format.table == QD_TYPE_F16, &op);
       emit_op(&b, &op, B(b.codes, l->mlp_up.packed, l->mlp_up.scale, l->mlp_up.offset, ff_g,
                          b.steps));
     } else if (l->mlp_gate.format.bits) {

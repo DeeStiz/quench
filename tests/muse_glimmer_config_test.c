@@ -888,8 +888,9 @@ static void test_affine_graphs(qd_op *ops, uint8_t *plan) {
       if (file == 9)
         g.cfg.projection[7][MG15_MLP_UP].bits = 6;
       mg15_graph_formats(&g);
-      // The 8-bit kernels read packed INT4, so an affine file ignores the choice.
-      g.int8_prefill = file & 1u;
+      // Affine g64 4/8-bit files opt into 8-bit prefill only when requested;
+      // keep this pass on BF16 and exercise affine INT8 in test_int8 below.
+      g.int8_prefill = 0;
       assert(!mg15_graph_int8(&g));
       assert(g.head.format.bits == f.bits && g.embed.format.table == f.table);
       for (uint32_t i = 0; i < g.cfg.layers; ++i)
@@ -1038,6 +1039,39 @@ static void test_int8(qd_op *ops, uint8_t *plan) {
   for (uint32_t i = 0; i < n; ++i)
     assert(strncmp(ops[i].kernel, "int8_", 5));
   qd_scratch_free(&g.scratch);
+
+  // MLX affine g64 4-bit and 8-bit checkpoints opt into block-64 INT8 prefill.
+  mg15_graph ga = {.capacity = 65536, .int8_prefill = 1};
+  ga.cfg = (mg15_config){.layers = 52, .hidden = MGDF_H, .vocab = MGDF_VOCAB,
+                         .intermediate = MGDF_FF, .heads = 32, .kv_heads = 2,
+                         .head_dim = 128, .sliding_window = MGDF_WINDOW,
+                         .rms_norm_eps = 1e-5f, .affine = 1};
+  qd_affine q4f = {.bits = 4, .group = 64, .table = QD_TYPE_F16};
+  qd_affine q8f = {.bits = 8, .group = 64, .table = QD_TYPE_BF16};
+  ga.cfg.embed = ga.cfg.head = q4f;
+  for (uint32_t i = 0; i < ga.cfg.layers; ++i) {
+    ga.cfg.is_sliding[i] = i % 4 != 3;
+    ga.layers[i].slots = ga.cfg.is_sliding[i] ? 4095 : ga.capacity;
+    for (uint32_t w = 0; w < MG15_PROJECTIONS; ++w)
+      ga.cfg.projection[i][w] = (w == MG15_O) ? q8f : q4f;
+  }
+  mg15_graph_formats(&ga);
+  assert(mg15_graph_int8(&ga));
+  next = 0;
+  ga.scratch = (qd_scratch_pool){.context = &next, .create = sized_alloc, .lowest_handle = 1};
+  assert(!mg15_graph_prime(&ga, 2048u, ops, MG15_MAX_OPS));
+  assert(!mg15_graph_build(&ga, 0u, 128u, 1, ops, MG15_MAX_OPS, &n));
+  assert(!qd_plan_ops(ops, n, plan));
+  check_kernels(&ga, ops, n);
+  uint32_t p64 = 0, q4_g64 = 0, q8_g64 = 0, glu_g64 = 0;
+  for (uint32_t i = 0; i < n; ++i) {
+    p64 += !strcmp(ops[i].kernel, "int8_pack_g64");
+    q4_g64 += !strcmp(ops[i].kernel, "int8_affine_q4_g64_f16");
+    q8_g64 += !strcmp(ops[i].kernel, "int8_affine_q8_g64");
+    glu_g64 += !strcmp(ops[i].kernel, "int8_affine_q4_g64_swiglu_f16");
+  }
+  assert(p64 == 52u * 4u && q8_g64 == 52u && glu_g64 == 52u && q4_g64 == 52u * 6u);
+  qd_scratch_free(&ga.scratch);
 }
 
 int main(void) {

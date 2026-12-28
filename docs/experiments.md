@@ -2,6 +2,18 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Qwen4 verify kernels and TG-staged / group-64 INT8 prefill
+
+Measured on the 48 GiB M5 Max in paired fresh processes (`--no-autotune`)
+comparing `main` against this branch:
+
+- **Qwen4 verify hot kernels (`src/stages.metal`).** Bit-exact `FileWord`/`uchar4`/`half2` unpack, parallel `R >= 3` rows in `hc_window_up8_mix_fast`, and hoisted shared-expert unpack (`moe_shared_glu`/`moe_shared_down`). Matched `main` token for token:
+  - `Qwen4-35B-A3B-abliterated-oQ4-mtp` (`--mtp 2`, 512p→128): decode **110.7 → 114.9 tok/s (1.04×)**, identical 74/105 accepted across 53 blocks.
+  - `Qwen4-35B-A3B-abliterated-oQ4-mtp` (`--dflash Qwen4-35B-A3B-DFlash2-r12`, 512p→160): decode **264.3 → 272.2 tok/s (1.03×)**, prefill **142.1 → 125.1 ms (1.14×)**, identical 115/163 accepted across 44 blocks.
+- **TG-staged block-256 and MLX group-64 INT8 prefill (`src/int8_prefill.{h,c,metal}`, `src/muse_glimmer_graph.c`).** `int8_prefill_gpu_test --bench` passed bit-exact across all 9 `g256` shapes and 16 `g64` (`q4`/`q8` × `bf16`/`f16`/SwiGLU) shapes:
+  - `int8_packed_q4` (g256, TG-staged): **94.2 TFLOPS** (`6656×19968×2048`), **85.5 TFLOPS** (`19968×6656×2048`). On `Muse-Glimmer-1.5-30B-INT4` 2048p (`--prefill int8`): **1308.4 → 1237.9 ms (1.06×)**, bit-exact.
+  - `int8_affine_q4_g64_f16`: **64.7 TFLOPS** vs BF16 NAX **57.8 TFLOPS** (**1.12×**) on `6656×19968×2048`, and **60.5** vs **55.2 TFLOPS** (**1.10×**) on `19968×6656×2048`. On mixed-width `Muse-Glimmer-1.5-30B-Quench4` 2048p (`--prefill int8` vs `bf16`): `1927.1` vs `1897.8 ms` (`0.98×`), 32/32 greedy agreement (BF16 stays default).
+
 ## Gemma 4 fused post-norm residual and dropped prefill/decode trials
 
 Measured on the 48 GiB M5 Max in paired fresh processes (`--no-autotune`)
