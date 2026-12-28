@@ -11,13 +11,32 @@
 #include <stdlib.h>
 #include <string.h>
 
-// The v13/v15 pre-tokenizer pattern this file implements (qt_piece_end_tekken).
-// Another pattern is refused rather than tokenized differently.
+// The v13/v15 pre-tokenizer patterns this file implements (qt_piece_end_tekken).
+// Mistral 5 groups digits in 1..3; Mistral Small 4 splits single digits (\p{N}).
 static const char k_pattern[] =
     "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+"
     "|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*"
     "|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|\\p{N}{1,2}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*"
     "|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+static const char k_pattern_single[] =
+    "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+"
+    "|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*"
+    "|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*"
+    "|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+
+static int match_pattern(const char *pattern, int *single_digit) {
+  if (!pattern)
+    return 0;
+  if (!strcmp(pattern, k_pattern)) {
+    *single_digit = 0;
+    return 1;
+  }
+  if (!strcmp(pattern, k_pattern_single)) {
+    *single_digit = 1;
+    return 1;
+  }
+  return 0;
+}
 
 static int b64(int c) {
   if (c >= 'A' && c <= 'Z')
@@ -142,9 +161,10 @@ int qt_load_tekken(qt_tokenizer *t, const char *path, char *error, size_t size) 
   const char *version = json_string_value(json_object_get(config, "version"));
   json_int_t total = json_integer_value(json_object_get(config, "default_vocab_size"));
   json_int_t nspecial = json_integer_value(json_object_get(config, "default_num_special_tokens"));
+  int single_digit = 0;
   if (!pattern || !version || !json_is_array(vocab) || !json_is_array(specials))
     st = qt_fail(error, size, "%s: not a tekken.json (config, vocab, special_tokens)", path);
-  else if (strcmp(pattern, k_pattern))
+  else if (!match_pattern(pattern, &single_digit))
     st = qt_fail(error, size,
                  "%s: config.pattern is not the v13/v15 pre-tokenizer this tokenizer implements",
                  path);
@@ -156,6 +176,7 @@ int qt_load_tekken(qt_tokenizer *t, const char *path, char *error, size_t size) 
     json_decref(root);
     return -1;
   }
+  t->tekken_single_digit = single_digit;
   uint32_t ns = (uint32_t)nspecial, nv = (uint32_t)total;
   snprintf(t->tekken_version, sizeof t->tekken_version, "%s", version);
   // Filler names, then each token's bytes.
@@ -239,9 +260,9 @@ int qt_load_tekken_hf(qt_tokenizer *t, const char *path, char *error, size_t siz
   const char *behavior = json_string_value(json_object_get(split, "behavior"));
   const char *kind = json_string_value(json_object_get(bytelevel, "type"));
   const json_t *normalizer = json_object_get(root, "normalizer");
-  int st = 0;
+  int st = 0, single_digit = 0;
   if (!json_is_object(vocab) || !json_is_true(json_object_get(model, "ignore_merges")) ||
-      json_array_size(stages) != 2 || !pattern || strcmp(pattern, k_pattern) || !behavior ||
+      json_array_size(stages) != 2 || !match_pattern(pattern, &single_digit) || !behavior ||
       strcmp(behavior, "Isolated") || !json_is_false(json_object_get(split, "invert")) || !kind ||
       strcmp(kind, "ByteLevel") || !json_is_false(json_object_get(bytelevel, "use_regex")) ||
       !json_is_false(json_object_get(bytelevel, "add_prefix_space")) ||
@@ -250,8 +271,10 @@ int qt_load_tekken_hf(qt_tokenizer *t, const char *path, char *error, size_t siz
                  "%s: not a tokenizer.json made from a v13/v15 tekken.json (its pattern, "
                  "ByteLevel text and ignore_merges)",
                  path);
-  else
+  else {
+    t->tekken_single_digit = single_digit;
     st = qt_load_tekken_vocab(t, path, vocab, added, error, size);
+  }
   json_decref(root);
   return st;
 }
@@ -314,8 +337,13 @@ int qt_load_tekken_vocab(qt_tokenizer *t, const char *path, const json_t *vocab,
     st = build(t, path, spans, (uint32_t)ns, spans + ns, (uint32_t)(total - ns), error, size);
   if (!st && settings) {
     t->tekken_settings = 1;
-    snprintf(t->tekken_efforts, sizeof t->tekken_efforts, "low,high,max");
-    snprintf(t->tekken_effort_default, sizeof t->tekken_effort_default, "high");
+    if (t->format == QD_ARCH_MISTRAL4) {
+      snprintf(t->tekken_efforts, sizeof t->tekken_efforts, "none,high");
+      snprintf(t->tekken_effort_default, sizeof t->tekken_effort_default, "none");
+    } else {
+      snprintf(t->tekken_efforts, sizeof t->tekken_efforts, "low,high,max");
+      snprintf(t->tekken_effort_default, sizeof t->tekken_effort_default, "high");
+    }
   }
   free(spans);
   free(bytes);
@@ -362,7 +390,7 @@ static size_t upper_run(qt_text t, size_t j) {
   return k > j ? qt_run(t, k, T_LOWER) : 0;
 }
 
-size_t qt_piece_end_tekken(qt_text t, size_t i) {
+size_t qt_piece_end_tekken_digits(qt_text t, size_t i, int single_digit) {
   const uint8_t *s = t.s;
   size_t w0, w;
   unsigned c0 = qt_class_at(t, i, &w0);
@@ -377,6 +405,8 @@ size_t qt_piece_end_tekken(qt_text t, size_t i) {
   if ((end = upper_run(t, i)))
     return end;
   if (c0 & QT_NUMBER) {
+    if (single_digit)
+      return i + w0;
     // \p{N}{1,3} groups from the right, so only a run's first piece is short.
     // A digit before i means the previous piece ended inside this run and the
     // rest is whole groups of three: no need to rescan it (that would make a
@@ -434,6 +464,8 @@ size_t qt_piece_end_tekken(qt_text t, size_t i) {
     return end;
   return last;
 }
+
+size_t qt_piece_end_tekken(qt_text t, size_t i) { return qt_piece_end_tekken_digits(t, i, 0); }
 
 int qt_is_control(const qt_tokenizer *t, uint32_t id) { return t->tekken && id < t->base; }
 

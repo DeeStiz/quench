@@ -55,6 +55,12 @@ typedef struct {
 typedef struct {
   qd_decoder_config c;
   bool paired_step; // measured fused KV + terminal inverse RMS combination
+  bool split;       // routed experts paged from SSD: record graph cuts after each router
+  bool step_mode;   // set by build: true for step/verify, false for chunk
+  uint32_t cut_count;
+  uint32_t cuts[QD_DECODER_MAX_LAYERS];
+  uint32_t cut_layer[QD_DECODER_MAX_LAYERS]; // MoE layer index 0..moe_layers-1
+  uint32_t expert_ids, expert_owner, expert_runs;
   uint32_t capacity;
   qd_decoder_matrix embed, head; // the same matrix when tied
   uint32_t exl3_input, exl3_product; // FP32 scratch shared across all projections

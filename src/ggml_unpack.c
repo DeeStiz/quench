@@ -30,6 +30,18 @@ static float half(const uint8_t *p) {
   return v >> 15 ? -x : x;
 }
 
+static float ue4m3(uint8_t x) {
+  if (x == 0 || x == 0x7Fu)
+    return 0.0f;
+  uint32_t exp = (x >> 3) & 0xFu, man = x & 7u;
+  if (!exp)
+    return (float)man * 0x1p-10f;
+  uint32_t bits = ((exp + 119u) << 23) | (man << 20);
+  float v;
+  memcpy(&v, &bits, sizeof v);
+  return v;
+}
+
 // Every group has one symmetric scale.
 static void symmetric(block *b, uint32_t group, uint32_t g, float scale, float zero) {
   b->group = group, b->scale[g] = scale, b->bias[g] = -zero * scale;
@@ -145,6 +157,19 @@ static void unpack(uint32_t type, const uint8_t *p, block *b) {
       b->code[i] = p[2 + i / 4] >> i % 4 * 2 & 3;
     symmetric(b, 64, 0, half(p), 1);
     break;
+  case QG_TYPE_NVFP4: {
+    static const uint8_t lut[16] = {128, 129, 130, 131, 132, 134, 136, 140,
+                                    128, 127, 126, 125, 124, 122, 120, 116};
+    for (int s = 0; s < 4; ++s) {
+      for (int j = 0; j < 8; ++j) {
+        uint8_t q = p[4 + s * 8 + j];
+        b->code[s * 16 + j] = lut[q & 15u];
+        b->code[s * 16 + j + 8] = lut[q >> 4];
+      }
+      symmetric(b, 16, (uint32_t)s, ue4m3(p[s]), 128);
+    }
+    break;
+  }
   case QG_TYPE_Q2_K:
     for (int i = 0; i < 256; ++i)
       b->code[i] = p[16 + i / 128 * 32 + i % 32] >> i / 32 % 4 * 2 & 3;
@@ -187,7 +212,7 @@ static void unpack(uint32_t type, const uint8_t *p, block *b) {
 int qd_ggml_unpacks(uint32_t type) {
   switch (type) {
   case QG_TYPE_F32: case QG_TYPE_F16: case QG_TYPE_BF16: case QG_TYPE_Q8_0: case QG_TYPE_Q4_0:
-  case QG_TYPE_Q2_0: case QG_TYPE_Q2_K: case QG_TYPE_Q3_K: case QG_TYPE_Q4_K: case QG_TYPE_Q5_K:
+  case QG_TYPE_NVFP4: case QG_TYPE_Q2_0: case QG_TYPE_Q2_K: case QG_TYPE_Q3_K: case QG_TYPE_Q4_K: case QG_TYPE_Q5_K:
   case QG_TYPE_Q6_K: case QG_TYPE_IQ4_XS: case QG_TYPE_IQ3_XXS: case QG_TYPE_IQ3_S:
   case QG_TYPE_IQ2_XXS: case QG_TYPE_IQ2_XS: case QG_TYPE_IQ2_S: case QG_TYPE_IQ1_S:
   case QG_TYPE_IQ1_M:

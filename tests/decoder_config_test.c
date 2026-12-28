@@ -350,6 +350,50 @@ static void check_glm(const tensors t, const char *why) {
                 why);
 }
 
+// One layer of Mistral Small 4 (wrapped under language_model. with a skipped vision tensor).
+static void check_mistral4(const tensors t, const char *why) {
+  enum { H = 512, V = 128, HEADS = 4, RANK = 128, L = 256, P = 64, VAL = 128, E = 64, EF = 64 };
+  header h = {0};
+  uint32_t bits = t.bits;
+  add(&h, &t, "vision_tower.patch_conv", "weight", "BF16", 16, 16);
+  matrix(&h, &t, "language_model.model.embed_tokens", V, H, bits);
+  add(&h, &t, "language_model.model.norm", "weight", "BF16", H, 0);
+  matrix(&h, &t, "language_model.lm_head", V, H, bits);
+#define S "language_model.model.layers.0."
+  add(&h, &t, S "input_layernorm", "weight", "BF16", H, 0);
+  add(&h, &t, S "post_attention_layernorm", "weight", "BF16", H, 0);
+  matrix(&h, &t, S "self_attn.q_a_proj", RANK, H, bits);
+  add(&h, &t, S "self_attn.q_a_layernorm", "weight", "BF16", RANK, 0);
+  matrix(&h, &t, S "self_attn.q_b_proj", HEADS * (P + 64), RANK, bits);
+  matrix(&h, &t, S "self_attn.kv_a_proj_with_mqa", L + 64, H, bits);
+  add(&h, &t, S "self_attn.kv_a_layernorm", "weight", "BF16", L, 0);
+  matrix(&h, &t, S "self_attn.kv_b_proj", HEADS * (P + VAL), L, t.loose ? 0 : bits);
+  matrix(&h, &t, S "self_attn.o_proj", H, HEADS * VAL, bits);
+  matrix(&h, &t, S "mlp.gate", E, H, t.router_bits);
+  matrix(&h, &t, S "mlp.shared_experts.gate_proj", EF, H, bits);
+  matrix(&h, &t, S "mlp.shared_experts.up_proj", EF, H, bits);
+  matrix(&h, &t, S "mlp.shared_experts.down_proj", H, EF, bits);
+  bank(&h, &t, S "mlp.switch_mlp.gate_proj", E, EF, H, bits);
+  bank(&h, &t, S "mlp.switch_mlp.up_proj", E, EF, H, bits);
+  bank(&h, &t, S "mlp.switch_mlp.down_proj", E, H, EF, bits);
+#undef S
+  check_tensors(&h, &t,
+                "{\"model_type\":\"mistral3\",\"architectures\":[\"Mistral3ForConditionalGeneration\"],"
+                "\"text_config\":{\"model_type\":\"mistral4\",\"hidden_size\":512,"
+                "\"intermediate_size\":512,\"vocab_size\":128,\"num_hidden_layers\":1,"
+                "\"num_attention_heads\":4,\"num_key_value_heads\":4,\"head_dim\":128,"
+                "\"max_position_embeddings\":1048576,\"rms_norm_eps\":1e-6,\"hidden_act\":\"silu\","
+                "\"q_lora_rank\":128,\"kv_lora_rank\":256,\"qk_nope_head_dim\":64,"
+                "\"qk_rope_head_dim\":64,\"v_head_dim\":128,\"rope_interleave\":true,"
+                "\"n_routed_experts\":64,\"num_experts_per_tok\":4,\"moe_intermediate_size\":64,"
+                "\"n_shared_experts\":1,\"first_k_dense_replace\":0,\"norm_topk_prob\":true,"
+                "\"routed_scaling_factor\":1.0,\"eos_token_id\":2,\"rope_parameters\":{"
+                "\"type\":\"yarn\",\"factor\":128.0,\"beta_fast\":32.0,\"beta_slow\":1.0,"
+                "\"original_max_position_embeddings\":8192,\"rope_theta\":10000.0,"
+                "\"mscale\":1.0,\"mscale_all_dim\":1.0,\"llama_4_scaling_beta\":0.1}}}",
+                why);
+}
+
 // One GPT-OSS layer at its actual projection widths, with a small vocabulary.
 static void check_gpt(const char *extra, const char *scale_type, const char *without,
                       const char *why) {
@@ -426,8 +470,21 @@ int main(void) {
   refuse("{" QWEN3_MOE ",\"norm_topk_prob\":false}", "norm_topk_prob");
   refuse("{" QWEN3_MOE ",\"scoring_func\":\"sigmoid\"}", "scoring_func");
   refuse("{" QWEN3_MOE ",\"routed_scaling_factor\":1.8}", "routed_scaling_factor");
-  refuse("{" QWEN3_MOE ",\"num_experts_per_tok\":17}", "17 of 128 experts");
-  refuse("{" QWEN3_MOE ",\"num_experts\":512}", "8 of 512 experts");
+  refuse("{" QWEN3_MOE ",\"num_experts_per_tok\":33}", "33 of 128 experts");
+  refuse("{" QWEN3_MOE ",\"num_experts\":528}", "8 of 528 experts");
+  // GPT-OSS 120B (128 experts, 36 layers, MXFP4 + 8-bit g32/g64 overrides).
+  assert(!load("{\"model_type\":\"gpt_oss\",\"architectures\":[\"GptOssForCausalLM\"],"
+               "\"hidden_size\":2880,\"intermediate_size\":2880,\"vocab_size\":201088,"
+               "\"num_hidden_layers\":36,\"num_attention_heads\":64,\"num_key_value_heads\":8,"
+               "\"head_dim\":64,\"max_position_embeddings\":131072,\"rms_norm_eps\":1e-5,"
+               "\"rope_theta\":150000,\"rope_scaling\":{\"rope_type\":\"yarn\",\"factor\":32.0,"
+               "\"beta_fast\":32.0,\"beta_slow\":1.0,\"original_max_position_embeddings\":4096,"
+               "\"truncate\":false},\"num_local_experts\":128,\"num_experts_per_tok\":4,"
+               "\"experts_per_token\":4,\"sliding_window\":128,\"swiglu_limit\":7.0,"
+               "\"attention_bias\":true,\"tie_word_embeddings\":false,"
+               "\"quantization\":{\"mode\":\"mxfp4\",\"bits\":4,\"group_size\":32}}",
+               &c));
+  assert(c.mxfp4 && c.experts == 128 && c.layers == 36 && c.top_k == 4 && c.sliding_window == 128);
   refuse("{" QWEN3_MOE ",\"moe_intermediate_size\":65}", "128 experts x 65");
 
   // Newer files keep the same settings in rope_parameters.
@@ -464,7 +521,7 @@ int main(void) {
   refuse("{" GLM_FLASH ",\"norm_topk_prob\":false}", "norm_topk_prob false is not supported");
   refuse("{" GLM_FLASH ",\"scoring_func\":\"softmax\"}", "scoring_func 'softmax'");
   refuse("{" GLM_FLASH ",\"first_k_dense_replace\":48}", "between 0 and 47");
-  refuse("{" GLM_FLASH ",\"num_experts_per_tok\":17}", "17 of 64 experts");
+  refuse("{" GLM_FLASH ",\"num_experts_per_tok\":33}", "33 of 64 experts");
   refuse("{" GLM_FLASH ",\"num_attention_heads\":6}", "unsupported dimensions");
 
   // A draft for another model.
@@ -553,6 +610,43 @@ int main(void) {
   check_glm((tensors){.bits = 4, .loose = true}, "latent attention needs packed matrices");
   check_glm((tensors){.bits = 4, .without = "model.layers.1.mlp.gate.e_score_correction_bias"},
             "missing tensor model.layers.1.mlp.gate.e_score_correction_bias");
+  // Mistral Small 4 119B (mistral3 wrapper + mistral4 text_config, YaRN + Llama 4 scaling).
+  assert(!load(
+      "{\"model_type\":\"mistral3\",\"architectures\":[\"Mistral3ForConditionalGeneration\"],"
+      "\"text_config\":{\"model_type\":\"mistral4\",\"hidden_size\":4096,"
+      "\"intermediate_size\":12288,\"vocab_size\":131072,\"num_hidden_layers\":36,"
+      "\"num_attention_heads\":32,\"num_key_value_heads\":32,\"head_dim\":128,"
+      "\"max_position_embeddings\":1048576,\"rms_norm_eps\":1e-6,\"hidden_act\":\"silu\","
+      "\"q_lora_rank\":1024,\"kv_lora_rank\":256,\"qk_nope_head_dim\":64,"
+      "\"qk_rope_head_dim\":64,\"v_head_dim\":128,\"rope_interleave\":true,"
+      "\"n_routed_experts\":128,\"num_experts_per_tok\":4,\"moe_intermediate_size\":2048,"
+      "\"n_shared_experts\":1,\"first_k_dense_replace\":0,\"norm_topk_prob\":true,"
+      "\"routed_scaling_factor\":1.0,\"eos_token_id\":2,\"rope_parameters\":{"
+      "\"type\":\"yarn\",\"factor\":128.0,\"beta_fast\":32.0,\"beta_slow\":1.0,"
+      "\"original_max_position_embeddings\":8192,\"rope_theta\":10000.0,"
+      "\"mscale\":1.0,\"mscale_all_dim\":1.0,\"llama_4_scaling_beta\":0.1}}}",
+      &c));
+  assert(c.latent && c.softmax && c.kv_b_proj && c.prefixed && c.latent_dim == 256 &&
+         c.latent_plain == 64 && c.latent_value == 128 && c.head_dim == 128 && c.heads == 32 &&
+         c.experts == 128 && c.top_k == 4 && c.expert_inter == 2048 && c.shared_inter == 2048 &&
+         c.rope.type == QD_ROPE_YARN && fabsf(c.rope.mscale_all_dim - 1.0f) < 1e-6f &&
+         fabsf(c.rope.llama4_beta - 0.1f) < 1e-6f);
+  // Standalone mistral4 text export (unprefixed) also parses cleanly.
+  assert(!load(
+      "{\"model_type\":\"mistral4\",\"architectures\":[\"Mistral4ForCausalLM\"],"
+      "\"hidden_size\":4096,\"intermediate_size\":12288,\"vocab_size\":131072,"
+      "\"num_hidden_layers\":36,\"num_attention_heads\":32,\"num_key_value_heads\":32,"
+      "\"head_dim\":128,\"max_position_embeddings\":1048576,\"rms_norm_eps\":1e-6,"
+      "\"q_lora_rank\":1024,\"kv_lora_rank\":256,\"qk_nope_head_dim\":64,"
+      "\"qk_rope_head_dim\":64,\"v_head_dim\":128,\"n_routed_experts\":128,"
+      "\"num_experts_per_tok\":4,\"moe_intermediate_size\":2048,\"n_shared_experts\":1,"
+      "\"first_k_dense_replace\":0,\"rope_theta\":10000.0,\"eos_token_id\":2}",
+      &c));
+  assert(c.latent && c.softmax && c.kv_b_proj && !c.prefixed);
+  check_mistral4((tensors){.bits = 4, .router_bits = 8}, NULL);
+  check_mistral4((tensors){.bits = 4, .router_bits = 0, .loose = true}, NULL);
+  check_mistral4((tensors){.bits = 4, .without = "language_model.model.layers.0.self_attn.kv_b_proj.weight"},
+                 "missing tensor language_model.model.layers.0.self_attn.kv_b_proj.weight");
   rmdir(directory);
   puts("decoder config: ok");
 }

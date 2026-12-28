@@ -143,7 +143,10 @@ static char *gguf_template(const char *directory, size_t *size) {
 // The quirks that a family's checkpoints differ by, from what they ship.
 static uint32_t template_quirks(const char *directory, int format, const json_t *cfg) {
   uint32_t quirks = 0;
-  if (format == QT_FORMAT_QWEN35 && qd_is_dust(cfg, directory))
+  const char *mt = json_string_value(json_object_get(cfg, "model_type"));
+  if (format == QT_FORMAT_QWEN35 && mt && !strcmp(mt, "qwen3_next"))
+    quirks |= QD_TOK_QWEN3_NEXT;
+  else if (format == QT_FORMAT_QWEN35 && qd_is_dust(cfg, directory))
     quirks |= QD_TOK_DUST;
   else if (format == QT_FORMAT_QWEN35 ||
            format == QT_FORMAT_NEMOTRON_H || format == QT_FORMAT_LFM3 ||
@@ -260,7 +263,17 @@ static int load(qt_tokenizer *t, const char *directory, char *error,
   char *text = read_file(path, &bytes);
   if (!text)
     return qt_fail(error, size, "cannot read %s", path);
-  set_format(t, QD_ARCH_QWEN4); // tiktoken.model is Qwen4's encoding
+  // tiktoken.model is Qwen4's encoding (shared by Qwen4 and Qwen4-Exp).
+  qd_arch tiktoken_arch = QD_ARCH_QWEN4;
+  if (directory) {
+    char cpath[4096];
+    snprintf(cpath, sizeof cpath, "%s/config.json", directory);
+    json_t *cfg = qd_load_model_json(cpath, 0, NULL);
+    if (qd_chat_family_of_config(cfg) == QD_ARCH_QWEN4_EXP)
+      tiktoken_arch = QD_ARCH_QWEN4_EXP;
+    json_decref(cfg);
+  }
+  set_format(t, tiktoken_arch);
   // A CR or an LF ends each rank's line. The last line may have neither.
   size_t lines = 1;
   for (size_t i = 0; i < bytes; ++i)
@@ -711,7 +724,7 @@ static int encode_pieces(const qt_tokenizer *t, const uint8_t *s, size_t len,
   int digits = t->split == QT_SPLIT_LETTERS_3 || t->split == QT_SPLIT_CASED_3 ? 3 : 1;
   unsigned word = t->split == QT_SPLIT_MARKS ? QT_LETTER | QT_MARK : QT_LETTER;
   for (size_t i = 0; i < len;) {
-    size_t end = t->tekken ? qt_piece_end_tekken(x, i)
+    size_t end = t->tekken ? qt_piece_end_tekken_digits(x, i, t->tekken_single_digit)
                  : cased ? qt_piece_end_cased(x, i, t->split == QT_SPLIT_CASED_3, digits)
                          : piece_end(x, i, word, digits);
     if (end <= i)

@@ -98,8 +98,13 @@ static int get_rope(reader *r, const json_t *root, qd_rope *rope) {
     if (by != 0.0 && all != 0.0)
       scale = yarn_scale(rope->factor, by) / yarn_scale(rope->factor, all);
     rope->attention_factor = get_float(r, p, "attention_factor", scale);
+    if (all > 0.0)
+      rope->mscale_all_dim = (float)all;
     if (json_object_get(p, "attn_factor"))
       rope->attn_factor = get_float(r, p, "attn_factor", 0.0);
+    const json_t *l4 = json_object_get(p, "llama_4_scaling_beta");
+    if (l4 && !json_is_null(l4))
+      rope->llama4_beta = get_float(r, p, "llama_4_scaling_beta", 0.0);
   }
   return r->bad ? -1 : 0;
 }
@@ -117,6 +122,7 @@ static const struct {
     {"llama", "LlamaForCausalLM", false, false, false},
     {"gpt_oss", "GptOssForCausalLM", false, false, false},
     {"glm4_moe_lite", "Glm4MoeLiteForCausalLM", false, true, false},
+    {"mistral4", "Mistral4ForCausalLM", false, true, true},
 };
 
 static bool is_number(const json_t *root, const char *key, double want) {
@@ -162,32 +168,48 @@ static int get_softmax(reader *r, const json_t *root, qd_decoder_config *c) {
   return get_experts(r, root, c, "num_experts");
 }
 
-// Latent attention and the expert layers of DeepSeek's design, as GLM has them.
-static int get_latent(reader *r, const json_t *root, qd_decoder_config *c) {
-  static const struct {
+// Latent attention and MoE: GLM-4.7-Flash (512/192/256, sigmoid + bias, embed_q/unembed_out)
+// and Mistral Small 4 (256/64/128, softmax, YaRN + Llama 4 scaling, kv_b_proj).
+static int get_latent(reader *r, const json_t *root, qd_decoder_config *c, bool softmax) {
+  uint32_t want_latent = softmax ? 256u : QD_LATENT;
+  uint32_t want_plain = softmax ? 64u : QD_LATENT_PLAIN;
+  uint32_t want_value = softmax ? 128u : QD_LATENT_VALUE;
+  const struct {
     const char *key;
     double only;
   } fixed[] = {
-      {"kv_lora_rank", QD_LATENT},   {"qk_rope_head_dim", QD_LATENT_ROTARY},
-      {"qk_nope_head_dim", QD_LATENT_PLAIN}, {"v_head_dim", QD_LATENT_VALUE},
+      {"kv_lora_rank", want_latent},   {"qk_rope_head_dim", QD_LATENT_ROTARY},
+      {"qk_nope_head_dim", want_plain}, {"v_head_dim", want_value},
       {"n_group", 1}, {"topk_group", 1}, {"moe_layer_freq", 1}, {"partial_rotary_factor", 1},
   };
   for (size_t i = 0; i < sizeof fixed / sizeof *fixed; ++i)
     if (!is_number(root, fixed[i].key, fixed[i].only))
       return fail(r->error, r->size, "config.json: %s must be %g", fixed[i].key, fixed[i].only);
-  static const char *const names[][2] = {{"topk_method", "noaux_tc"}, {"scoring_func", "sigmoid"}};
-  for (size_t i = 0; i < sizeof names / sizeof *names; ++i) {
-    const char *given = json_string_value(json_object_get(root, names[i][0]));
-    if (given && strcmp(given, names[i][1]))
-      return fail(r->error, r->size, "config.json: %s '%s' is not supported", names[i][0], given);
+  if (!softmax) {
+    static const char *const names[][2] = {{"topk_method", "noaux_tc"},
+                                           {"scoring_func", "sigmoid"}};
+    for (size_t i = 0; i < sizeof names / sizeof *names; ++i) {
+      const char *given = json_string_value(json_object_get(root, names[i][0]));
+      if (given && strcmp(given, names[i][1]))
+        return fail(r->error, r->size, "config.json: %s '%s' is not supported", names[i][0], given);
+    }
+  } else {
+    const char *score = json_string_value(json_object_get(root, "scoring_func"));
+    if (score && strcmp(score, "softmax"))
+      return fail(r->error, r->size, "config.json: scoring_func '%s' is not supported", score);
   }
   static const char *const on[] = {"norm_topk_prob", "rope_interleave"};
   for (size_t i = 0; i < sizeof on / sizeof *on; ++i)
     if (json_is_false(json_object_get(root, on[i])))
       return fail(r->error, r->size, "config.json: %s false is not supported", on[i]);
   c->latent = true;
+  c->softmax = softmax;
+  c->latent_dim = want_latent;
+  c->latent_plain = want_plain;
+  c->latent_value = want_value;
+  c->kv_b_proj = softmax;
   c->kv_heads = 1;
-  c->head_dim = QD_LATENT_PLAIN + QD_LATENT_ROTARY;
+  c->head_dim = want_plain + QD_LATENT_ROTARY;
   c->q_rank = get_uint(r, root, "q_lora_rank", 0);
   if (get_experts(r, root, c, "n_routed_experts"))
     return -1;
@@ -208,8 +230,10 @@ static int get_latent(reader *r, const json_t *root, qd_decoder_config *c) {
                 "%u, %u shared)",
                 c->heads, c->q_rank, c->top_k, c->experts, c->expert_inter, shared);
   c->shared_inter = shared * c->expert_inter;
-  if (c->rope.type != QD_ROPE_DEFAULT)
+  if (!softmax && c->rope.type != QD_ROPE_DEFAULT)
     return fail(r->error, r->size, "config.json: latent attention takes no rope scaling");
+  if (softmax && c->rope.type != QD_ROPE_DEFAULT && c->rope.type != QD_ROPE_YARN)
+    return fail(r->error, r->size, "config.json: Mistral 4 supports default or YaRN RoPE only");
   return 0;
 }
 
@@ -233,11 +257,12 @@ static int get_gpt_oss(reader *r, const json_t *root, qd_decoder_config *c) {
   c->expert_scale = 1.0f;
   c->softmax = true;
   if (c->hidden != 2880 || c->inter != 2880 || c->heads != 64 || c->kv_heads != 8 ||
-      c->head_dim != 64 || c->experts != 32 || c->top_k != 4 || c->sliding_window != 128 ||
-      !is_number(root, "experts_per_token", 4) || !is_number(root, "swiglu_limit", 7) ||
+      c->head_dim != 64 || (c->experts != 32 && c->experts != 128) || c->top_k != 4 ||
+      c->sliding_window != 128 || !is_number(root, "experts_per_token", 4) ||
+      !is_number(root, "swiglu_limit", 7) ||
       !json_is_true(json_object_get(root, "attention_bias")) || c->tied ||
       c->rope.type != QD_ROPE_YARN || !c->rope.fractional)
-    return fail(r->error, r->size, "expected GPT-OSS 20B dimensions, attention biases, "
+    return fail(r->error, r->size, "expected GPT-OSS 20B or 120B dimensions, attention biases, "
                 "128-token sliding attention, fractional YaRN and SwiGLU limit 7");
   const json_t *types = json_object_get(root, "layer_types");
   if (types) {
@@ -256,6 +281,20 @@ static int parse(const json_t *root, qd_decoder_config *c, char *error, size_t s
   const char *type = json_string_value(json_object_get(root, "model_type"));
   const char *architecture =
       json_string_value(json_array_get(json_object_get(root, "architectures"), 0));
+  const json_t *cfg = root;
+  // Mistral Small 4 multimodal wrapper (mistral3 + text_config.model_type == mistral4).
+  if (type && !strcmp(type, "mistral3") && architecture &&
+      !strcmp(architecture, "Mistral3ForConditionalGeneration")) {
+    const json_t *tc = json_object_get(root, "text_config");
+    const char *tmt = json_is_object(tc) ? json_string_value(json_object_get(tc, "model_type"))
+                                         : NULL;
+    if (tmt && !strcmp(tmt, "mistral4")) {
+      cfg = tc;
+      type = "mistral4";
+      architecture = "Mistral4ForCausalLM";
+      c->prefixed = true;
+    }
+  }
   size_t n = sizeof k_models / sizeof *k_models, i = 0;
   while (i < n && (!type || strcmp(type, k_models[i].model_type)))
     ++i;
@@ -268,9 +307,9 @@ static int parse(const json_t *root, qd_decoder_config *c, char *error, size_t s
   bool gpt_oss = !strcmp(type, "gpt_oss");
   static const char *const off[] = {"attention_bias", "mlp_bias", "use_sliding_window"};
   for (size_t k = gpt_oss ? 1 : 0; k < sizeof off / sizeof *off; ++k)
-    if (json_is_true(json_object_get(root, off[k])))
+    if (json_is_true(json_object_get(cfg, off[k])))
       return fail(error, size, "config.json: %s is not supported", off[k]);
-  const char *act = json_string_value(json_object_get(root, "hidden_act"));
+  const char *act = json_string_value(json_object_get(cfg, "hidden_act"));
   if (act && strcmp(act, "silu"))
     return fail(error, size, "config.json: hidden_act '%s' is not supported", act);
 
@@ -281,20 +320,20 @@ static int parse(const json_t *root, qd_decoder_config *c, char *error, size_t s
   if (c->exl3 && k_models[i].latent)
     return fail(error, size, "EXL3 does not support latent attention");
   c->qk_norm = k_models[i].qk_norm;
-  c->tied = json_is_true(json_object_get(root, "tie_word_embeddings"));
-  c->hidden = get_uint(&r, root, "hidden_size", 0);
-  c->inter = get_uint(&r, root, "intermediate_size", 0);
-  c->vocab = get_uint(&r, root, "vocab_size", 0);
-  c->layers = get_uint(&r, root, "num_hidden_layers", 0);
-  c->heads = get_uint(&r, root, "num_attention_heads", 0);
-  c->kv_heads = get_uint(&r, root, "num_key_value_heads", c->heads);
-  c->head_dim = get_uint(&r, root, "head_dim", c->hidden / c->heads);
-  c->max_positions = get_uint(&r, root, "max_position_embeddings", 0);
-  c->eps = get_float(&r, root, "rms_norm_eps", 0.0);
-  if (r.bad || get_rope(&r, root, &c->rope) ||
+  c->tied = json_is_true(json_object_get(cfg, "tie_word_embeddings"));
+  c->hidden = get_uint(&r, cfg, "hidden_size", 0);
+  c->inter = get_uint(&r, cfg, "intermediate_size", 0);
+  c->vocab = get_uint(&r, cfg, "vocab_size", 0);
+  c->layers = get_uint(&r, cfg, "num_hidden_layers", 0);
+  c->heads = get_uint(&r, cfg, "num_attention_heads", 0);
+  c->kv_heads = get_uint(&r, cfg, "num_key_value_heads", c->heads);
+  c->head_dim = get_uint(&r, cfg, "head_dim", c->hidden / c->heads);
+  c->max_positions = get_uint(&r, cfg, "max_position_embeddings", 0);
+  c->eps = get_float(&r, cfg, "rms_norm_eps", 0.0);
+  if (r.bad || get_rope(&r, cfg, &c->rope) ||
       (gpt_oss && get_gpt_oss(&r, root, c)) ||
-      (k_models[i].latent && get_latent(&r, root, c)) ||
-      (k_models[i].softmax && get_softmax(&r, root, c)))
+      (k_models[i].latent && get_latent(&r, cfg, c, k_models[i].softmax)) ||
+      (!k_models[i].latent && k_models[i].softmax && get_softmax(&r, cfg, c)))
     return -1;
   c->lastkv = !strcmp(type, "custom_recurrent_marin_akv254_reusekv");
   if (c->lastkv &&
@@ -320,7 +359,9 @@ static int parse(const json_t *root, qd_decoder_config *c, char *error, size_t s
                 "layers %u, heads %u/%u x %u)",
                 c->hidden, c->inter, c->vocab, c->layers, c->heads, c->kv_heads, c->head_dim);
 
-  const json_t *eos = json_object_get(root, "eos_token_id");
+  const json_t *eos = json_object_get(cfg, "eos_token_id");
+  if (!eos || json_is_null(eos))
+    eos = json_object_get(root, "eos_token_id");
   size_t count = json_is_array(eos) ? json_array_size(eos) : eos && !json_is_null(eos);
   if (count > QD_DECODER_MAX_EOS)
     return fail(error, size, "config.json: more than %d end tokens", QD_DECODER_MAX_EOS);
@@ -463,18 +504,21 @@ static int check_matrix(checker *k, const char *stem, const char *name, uint32_t
     return fail(k->error, k->size,
                 "%s: expected [%u, %u] as BF16 or as " QD_AFFINE_SUPPORTED,
                 t->name, n, K);
-  if (k->mxfp4 && (format.bits != 8 || format.group != 64 || format.table != QD_TYPE_BF16))
-    return fail(k->error, k->size, "%s: expected 8-bit affine with BF16 tables in groups of 64", t->name);
+  if (k->mxfp4 && (format.bits != 8 || (format.group != 32 && format.group != 64) ||
+                   format.table != QD_TYPE_BF16))
+    return fail(k->error, k->size,
+                "%s: expected 8-bit affine with BF16 tables in groups of 32 or 64", t->name);
   if (s && (b->dtype != s->dtype || s->rank != 2 || b->rank != 2 || s->rows != n || b->rows != n ||
             b->columns != s->columns))
     return fail(k->error, k->size, "%s: scales and biases must be two [%u, %u] of one type",
                 t->name, n, K / format.group);
   if (s && !k->table)
     k->table = format.table;
+  bool allow_bf16 = !k->latent || !strcmp(name, "self_attn.kv_b_proj") || !strcmp(name, "mlp.gate");
   k->steps &= s ? (k->latent || format.bits == 3 || format.bits == 4 || format.bits == 5 ||
                    format.bits == 6 || format.bits == 8) &&
                       format.table == k->table
-                : !k->latent;
+                : allow_bf16;
   k->copied |= t->offset % 8u || (s && (s->offset % 2u || b->offset % 2u));
   k->last = format;
   return 0;
@@ -553,14 +597,20 @@ static int check_mlp(checker *k, const char *stem, const char *name, uint32_t co
 
 static int check_latent(checker *k, const qd_decoder_config *c, const char *s) {
   uint32_t H = c->hidden;
-  return check_matrix(k, s, "self_attn.q_a_proj", c->q_rank, H) ||
-         check_vector(k, s, "self_attn.q_a_layernorm", c->q_rank) ||
-         check_matrix(k, s, "self_attn.q_b_proj", c->heads * c->head_dim, c->q_rank) ||
-         check_matrix(k, s, "self_attn.kv_a_proj_with_mqa", QD_LATENT_ROW, H) ||
-         check_vector(k, s, "self_attn.kv_a_layernorm", QD_LATENT) ||
-         check_bank(k, s, "self_attn.embed_q", c->heads, QD_LATENT, QD_LATENT_PLAIN) ||
-         check_bank(k, s, "self_attn.unembed_out", c->heads, QD_LATENT_VALUE, QD_LATENT) ||
-         check_matrix(k, s, "self_attn.o_proj", H, c->heads * QD_LATENT_VALUE);
+  uint32_t L = c->latent_dim ? c->latent_dim : QD_LATENT;
+  uint32_t P = c->latent_plain ? c->latent_plain : QD_LATENT_PLAIN;
+  uint32_t V = c->latent_value ? c->latent_value : QD_LATENT_VALUE;
+  if (check_matrix(k, s, "self_attn.q_a_proj", c->q_rank, H) ||
+      check_vector(k, s, "self_attn.q_a_layernorm", c->q_rank) ||
+      check_matrix(k, s, "self_attn.q_b_proj", c->heads * c->head_dim, c->q_rank) ||
+      check_matrix(k, s, "self_attn.kv_a_proj_with_mqa", L + QD_LATENT_ROTARY, H) ||
+      check_vector(k, s, "self_attn.kv_a_layernorm", L) ||
+      check_matrix(k, s, "self_attn.o_proj", H, c->heads * V))
+    return -1;
+  if (c->kv_b_proj)
+    return check_matrix(k, s, "self_attn.kv_b_proj", c->heads * (P + V), L);
+  return check_bank(k, s, "self_attn.embed_q", c->heads, L, P) ||
+         check_bank(k, s, "self_attn.unembed_out", c->heads, V, L);
 }
 
 static int check_router(checker *k, const qd_decoder_config *c, const char *s) {
@@ -646,14 +696,17 @@ int qd_decoder_check_tensors(qd_decoder_config *c, const qd_checkpoint *ck, char
       }
     }
   }
+  const char *pref = c->prefixed ? "language_model." : "";
+  char model_stem[32];
+  snprintf(model_stem, sizeof model_stem, "%smodel.", pref);
   uint32_t H = c->hidden, F = c->inter, D = c->head_dim, Q = c->heads * D, KV = c->kv_heads * D;
-  if (check_matrix(k, "model.", "embed_tokens", c->vocab, H) ||
-      check_vector(k, "model.", "norm", H) ||
-      (!c->tied && check_matrix(k, "", "lm_head", c->vocab, H)))
+  if (check_matrix(k, model_stem, "embed_tokens", c->vocab, H) ||
+      check_vector(k, model_stem, "norm", H) ||
+      (!c->tied && check_matrix(k, pref, "lm_head", c->vocab, H)))
     return -1;
   for (uint32_t i = 0; i < c->layers; ++i) {
     char s[64];
-    snprintf(s, sizeof s, "model.layers.%u.", i);
+    snprintf(s, sizeof s, "%smodel.layers.%u.", pref, i);
     if (check_vector(k, s, "input_layernorm", H) ||
         check_vector(k, s, "post_attention_layernorm", H) ||
         (c->latent ? check_latent(k, c, s)
@@ -671,8 +724,10 @@ int qd_decoder_check_tensors(qd_decoder_config *c, const qd_checkpoint *ck, char
   }
   if (c->exl3 && !k->trellis)
     return fail(k->error, k->size, "EXL3 checkpoint contains no trellis matrices");
-  // Names are unique, so any surplus is a tensor this decoder doesn't know.
-  uint32_t count = qd_checkpoint_count(k->ck);
+  // Names are unique, so any surplus backbone tensor is one this decoder doesn't know.
+  uint32_t count = 0;
+  for (uint32_t i = 0; i < qd_checkpoint_count(k->ck); ++i)
+    count += !c->prefixed || qd_checkpoint_tensor(k->ck, i)->component == QD_BACKBONE;
   if (count != k->found)
     return fail(k->error, k->size, "%u tensors, but this decoder uses %u", count, k->found);
   c->steps = !c->lastkv && k->steps && H % 64u == 0 && F % 16u == 0 && Q % 16u == 0;
@@ -699,4 +754,33 @@ int qd_decoder_validate_checkpoint(const char *directory, char *error, size_t si
   int status = qd_decoder_check_tensors(&c, ck, error, size);
   qd_checkpoint_close(ck);
   return status;
+}
+
+int qd_decoder_moe_map(const qd_decoder_config *c, const qd_checkpoint *ck, qd_moe_map *m,
+                       char *error, size_t size) {
+  memset(m, 0, sizeof *m);
+  if (!c->experts || c->exl3 || c->dense_layers >= c->layers)
+    return 0;
+  uint32_t moe_layers = c->layers - c->dense_layers;
+  uint32_t layer_ids[QD_DECODER_MAX_LAYERS];
+  for (uint32_t i = 0; i < moe_layers; ++i)
+    layer_ids[i] = c->dense_layers + i;
+  const char *prefix = c->prefixed ? "language_model.model.layers." : "model.layers.";
+  qd_moe_kind kind = c->mxfp4 ? QD_MOE_MXFP4_3 : QD_MOE_MLX_3;
+  if (!c->mxfp4) {
+    char probe[160];
+    snprintf(probe, sizeof probe, "%s%u.mlp.switch_mlp.gate_proj.weight", prefix, layer_ids[0]);
+    for (uint32_t i = 0; i < qd_checkpoint_count(ck); ++i) {
+      const qd_tensor *t = qd_checkpoint_tensor(ck, i);
+      if (!strcmp(t->name, probe) && t->dtype >= QD_TYPE_GGML) {
+        kind = QD_MOE_GGML_3;
+        break;
+      }
+    }
+  }
+  qd_moe_spec spec = {.kind = kind, .layers = moe_layers, .experts = c->experts,
+                      .prefix = prefix,
+                      .bank = c->mxfp4 ? "mlp.experts" : "mlp.switch_mlp",
+                      .layer_id = layer_ids};
+  return qd_moe_map_open(ck, &spec, m, error, size);
 }

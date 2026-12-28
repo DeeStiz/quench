@@ -134,11 +134,13 @@ struct qc_chat_ops {
 };
 
 extern const qc_chat_ops qc_qwen4_chat_ops;
+extern const qc_chat_ops qc_qwen4_exp_chat_ops;
 extern const qc_chat_ops qc_inkling2_chat_ops;
 extern const qc_chat_ops qc_nemotron_h_chat_ops;
 extern const qc_chat_ops qc_qwen35_chat_ops;
 extern const qc_chat_ops qc_gemma4_chat_ops;
 extern const qc_chat_ops qc_mistral5_chat_ops;
+extern const qc_chat_ops qc_mistral4_chat_ops;
 extern const qc_chat_ops qc_muse_glimmer_chat_ops;
 extern const qc_chat_ops qc_lfm3_chat_ops;
 extern const qc_chat_ops qc_qwen3_chat_ops;

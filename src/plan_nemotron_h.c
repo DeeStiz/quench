@@ -53,11 +53,15 @@ static int count_blocks(const json_t *t, uint64_t *mamba, uint64_t *attention) {
   return 0;
 }
 
+static int keep_non_expert(const char *name) { return !qd_moe_is_expert_tensor(name); }
+
 static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory_plan *p,
                    char *error, size_t size) {
-  (void)o;
   qd_bind_bytes b;
-  if (qd_plan_bind_checkpoint(s->checkpoint, QD_BACKBONE, 0, &b)) {
+  int st = o->expert_bytes && o->expert_bytes != QD_EXPERTS_ALL
+               ? qd_plan_bind_selected(s->checkpoint, QD_BACKBONE, keep_non_expert, &b)
+               : qd_plan_bind_checkpoint(s->checkpoint, QD_BACKBONE, 0, &b);
+  if (st) {
     snprintf(error, size, "out of memory");
     return -1;
   }
@@ -100,6 +104,69 @@ static int copies(const qd_plan_settings *o) {
   return o->copy_gram && o->batch_verify && !o->nvfp4;
 }
 
+static void set_matrix_bits(const qd_checkpoint *ck, nh_q4 *p, uint32_t experts,
+                            const char *stem) {
+  char name[256];
+  snprintf(name, sizeof name, "%s.weight", stem);
+  for (uint32_t i = 0; i < qd_checkpoint_count(ck); ++i) {
+    const qd_tensor *t = qd_checkpoint_tensor(ck, i);
+    if (strcmp(t->name, name))
+      continue;
+    if (t->dtype >= QD_TYPE_GGML) {
+      p->bits = t->dtype;
+      p->group = 0;
+    } else if (t->dtype == QD_TYPE_BF16) {
+      p->bits = 0;
+      p->group = 0;
+    } else if (t->dtype == QD_TYPE_U32) {
+      uint64_t elems = (experts ? (uint64_t)experts : 1ull) * p->n * p->k;
+      if (elems && (t->bytes * 8ull) % elems == 0) {
+        p->bits = (uint32_t)((t->bytes * 8ull) / elems);
+        p->group = 64u;
+      }
+    }
+    return;
+  }
+}
+
+static void shape_from_checkpoint(nh_graph *g, const qd_checkpoint *ck) {
+  nh_graph_shape(g);
+  const nh_config *c = &g->c;
+  const char *P = "";
+  for (uint32_t i = 0; i < qd_checkpoint_count(ck); ++i)
+    if (!strncmp(qd_checkpoint_tensor(ck, i)->name, "language_model.backbone.", 24)) {
+      P = "language_model.";
+      break;
+    }
+  char stem[192];
+  set_matrix_bits(ck, &g->embed, 0, (snprintf(stem, sizeof stem, "%sbackbone.embeddings", P), stem));
+  set_matrix_bits(ck, &g->head, 0, (snprintf(stem, sizeof stem, "%slm_head", P), stem));
+  for (uint32_t l = 0; l < c->layers; ++l) {
+    nh_layer *L = &g->layer[l];
+#define STEM(s) (snprintf(stem, sizeof stem, "%sbackbone.layers.%u.mixer." s, P, l), stem)
+    if (c->kind[l] == 'M') {
+      set_matrix_bits(ck, &L->in_proj, 0, STEM("in_proj"));
+      set_matrix_bits(ck, &L->out_proj, 0, STEM("out_proj"));
+    } else if (c->kind[l] == '*') {
+      set_matrix_bits(ck, &L->q, 0, STEM("q_proj"));
+      set_matrix_bits(ck, &L->k, 0, STEM("k_proj"));
+      set_matrix_bits(ck, &L->v, 0, STEM("v_proj"));
+      set_matrix_bits(ck, &L->o, 0, STEM("o_proj"));
+    } else {
+      uint32_t el = nh_layer_experts(c, l);
+      if (c->moe_latent) {
+        set_matrix_bits(ck, &L->latent_down, 0, STEM("fc1_latent_proj"));
+        set_matrix_bits(ck, &L->latent_up, 0, STEM("fc2_latent_proj"));
+      }
+      set_matrix_bits(ck, &L->fc1, el, STEM("switch_mlp.fc1"));
+      set_matrix_bits(ck, &L->fc2, el, STEM("switch_mlp.fc2"));
+      set_matrix_bits(ck, &L->sh_up, 0, STEM("shared_experts.up_proj"));
+      set_matrix_bits(ck, &L->sh_down, 0, STEM("shared_experts.down_proj"));
+    }
+#undef STEM
+  }
+}
+
 static int scratch(const qd_plan_source *s, const qd_plan_settings *o, qd_memory_plan *p,
                    char *error, size_t size) {
   nh_plan *w = calloc(1, sizeof *w);
@@ -115,7 +182,8 @@ static int scratch(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
     nh_graph *g = &w->g;
     g->capacity = o->capacity;
     g->kv_cache_q4 = o->nvfp4;
-    nh_graph_shape(g);
+    g->split = o->expert_bytes && o->expert_bytes != QD_EXPERTS_ALL && g->c.n_moe != 0;
+    shape_from_checkpoint(g, s->checkpoint);
     g->io_ids = g->dummy = g->logits = g->winners = g->token = QD_PLAN_HANDLE;
     g->scratch = qd_plan_pool(&w->counter, 0);
     // The whole chunk's graph the engine builds when it opens.
@@ -193,4 +261,36 @@ static int validate(const char *directory, char *error, size_t size) {
   return st;
 }
 
-const qd_family_planner qd_plan_nemotron_h = {.weights = weights, .runtime = runtime, .validate = validate};
+static int has_expert_tensors(const qd_checkpoint *ck) {
+  for (uint32_t i = 0; i < qd_checkpoint_count(ck); ++i)
+    if (qd_moe_is_expert_tensor(qd_checkpoint_tensor(ck, i)->name))
+      return 1;
+  return 0;
+}
+
+static int nh_experts(const qd_plan_source *s, uint64_t *least, uint64_t *all, char *error,
+                      size_t size) {
+  *least = *all = 0;
+  if (!has_expert_tensors(s->checkpoint))
+    return 0;
+  nh_config *c = calloc(1, sizeof *c);
+  if (!c) {
+    snprintf(error, size, "out of memory");
+    return -1;
+  }
+  int st = nh_config_load(s->directory, c, error, size);
+  if (!st && c->n_moe) {
+    qd_moe_map m;
+    st = nh_moe_map(c, s->checkpoint, NULL, &m, error, size);
+    if (!st && m.files.layers) {
+      *least = qd_expert_store_least(&m.files);
+      *all = qd_expert_store_all(&m.files);
+    }
+    qd_moe_map_free(&m);
+  }
+  free(c);
+  return st;
+}
+
+const qd_family_planner qd_plan_nemotron_h = {
+    .weights = weights, .runtime = runtime, .validate = validate, .experts = nh_experts};

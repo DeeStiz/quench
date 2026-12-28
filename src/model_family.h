@@ -32,6 +32,8 @@ typedef enum {
   QD_ARCH_LLAMA = 10,
   QD_ARCH_GLM = 11,
   QD_ARCH_GPT_OSS = 12,
+  QD_ARCH_MISTRAL4 = 13,
+  QD_ARCH_QWEN4_EXP = 14,
   QD_ARCH_COUNT
 } qd_arch;
 
@@ -66,6 +68,7 @@ enum {
   QD_TOK_GEMMA_PLAIN_REPLY = 512u, // Gemma 4 E2B and E4B templates: no empty
                                    // thought block before a reply
   QD_TOK_QWEN35_THINKS = 1024u, // Qwen3.5 template that thinks unless told not to
+  QD_TOK_QWEN3_NEXT = 2048u,    // Qwen3-Next: JSON <tool_call> ChatML template
 };
 
 // Dust ships a stock Qwen3.5 config. Only opt in by exact checkpoint

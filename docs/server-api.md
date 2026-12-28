@@ -224,6 +224,7 @@ A tool with `defer_loading: true` stays out of the prompt until a `tool_addition
 | Model | Thinking | `supported_efforts` | `default_effort` |
 |---|---|---|---|
 | Qwen4 | Levels | `xhigh`, `high`, `low`, `none` | `high` |
+| Qwen4-Exp | Levels | `xhigh`, `high`, `low`, `none` | `high` |
 | Inkling-2 | Levels | `xhigh`, `high`, `medium`, `low`, `minimal`, `none` | `high` |
 | Qwen3.8, Sabi-Noema 1.5 | Levels | `xhigh`, `medium`, `low`, `none` | `xhigh` |
 | Muse Glimmer 1.5 | Levels | `xhigh`, `high`, `medium`, `low` | `xhigh` |
@@ -236,6 +237,7 @@ A tool with `defer_loading: true` stays out of the prompt until a `tool_addition
 | Qwen3.5 4B, Ornith-1.5 | On or off | `high`, `none` | `high` |
 | Qwen3.5 0.8B | On or off | `high`, `none` | `none` |
 | Gemma 4 | On or off | `high`, `none` | `none` |
+| Mistral Small 4 | On or off | `high`, `none` | `none` |
 | DeepSeek-R1-0528-Qwen3 | Always on | | |
 | Llama 3, Dust | None | | |
 

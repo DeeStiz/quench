@@ -131,14 +131,17 @@ static int listed(json_t *config, const char *name, uint64_t *out, uint32_t coun
   return 1;
 }
 
-// GGUF's single table of whole rows.
+// GGUF's single table of whole rows (128 values on Qwen4, 160 on Qwen4-Exp).
 static int whole_rows(qd_ple_tables *t, const qd_checkpoint *c, int32_t *by_shard,
-                      const qd_tensor *x, char *error, size_t size) {
+                      const qd_tensor *x, uint32_t head_dim, char *error, size_t size) {
   uint64_t width = x->rows ? x->bytes / x->rows : 0;
+  uint64_t q8_row = (uint64_t)(head_dim / 32u) * 34u;
+  uint64_t bf16_row = (uint64_t)head_dim * 2u;
   if (x->rank != 2 || x->bytes != width * x->rows ||
-      (!(x->dtype == QD_TYPE_GGML + QG_TYPE_Q8_0 && width == QD_PLE_ROW_Q8_0) &&
-       !(x->dtype == QD_TYPE_BF16 && width == QD_PLE_ROW_BF16)))
-    return fail(error, size, "%s: n-gram rows must be 128 values of Q8_0 or BF16", x->name);
+      (!(x->dtype == QD_TYPE_GGML + QG_TYPE_Q8_0 && width == q8_row) &&
+       !(x->dtype == QD_TYPE_BF16 && width == bf16_row)))
+    return fail(error, size, "%s: n-gram rows must be %u values of Q8_0 or BF16", x->name,
+                head_dim);
   int fd = shard_fd(t, c, x->shard, by_shard);
   if (fd < 0)
     return fail(error, size, "%s: %s", x->name, strerror(errno));
@@ -171,13 +174,14 @@ int qd_ple_tables_read(const char *directory, qd_ple_tables *t, char *error,
                integer(config, "ple_embed_dim", &dim) ||
                integer(config, "split_ngram_parts", &parts);
   if (status || t->vocab != VOCAB_IDS || t->eos >= t->vocab ||
-      ngram != 3 || heads != 8 || dim != 2048 ||
+      ngram != 3 || heads != 8 || (dim != 2048 && dim != 2560) ||
       json_array_size(layers) != 1 ||
       json_integer_value(json_array_get(layers, 0)) != 2 || !parts ||
       parts > QD_PLE_MAX_SHARDS) {
     json_decref(root);
     return fail(error, size, "unsupported Qwen4 PLE configuration");
   }
+  uint32_t head_dim = (uint32_t)(dim / QD_PLE_HEADS);
   int in_config[3] = {listed(config, "layer_multipliers", t->multipliers, 3),
                       listed(config, "ngram_heads_vocab_sizes", t->sizes, 16),
                       listed(config, "ngram_heads_offsets", t->offsets, 16)};
@@ -190,7 +194,7 @@ int qd_ple_tables_read(const char *directory, qd_ple_tables *t, char *error,
   // Room for the shards or, in an mlx-lm export, the 16 head tables.
   uint64_t slots = parts > QD_PLE_HEADS ? parts : QD_PLE_HEADS;
   t->shards = (uint32_t)parts;
-  t->row = QD_PLE_ROW_Q4;
+  t->row = head_dim / 2u + (head_dim / 32u) * 4u;
   t->fds = malloc(3 * slots * sizeof *t->fds);
   t->starts = malloc(3 * slots * sizeof *t->starts);
   t->strides = malloc(3 * slots * sizeof *t->strides);
@@ -269,7 +273,7 @@ int qd_ple_tables_read(const char *directory, qd_ple_tables *t, char *error,
     goto done;
   }
   if (whole) {
-    status = whole_rows(t, c, by_shard, whole, error, size);
+    status = whole_rows(t, c, by_shard, whole, head_dim, error, size);
     if (!status && t->rows[0] < end)
       status = fail(error, size, "PLE tables do not cover the head ranges");
     goto done;
@@ -311,11 +315,11 @@ int qd_ple_tables_read(const char *directory, qd_ple_tables *t, char *error,
       status = fail(error, size, "EXL3 PLE tables do not cover the head ranges");
     goto done;
   }
-  // Each logical row: 64 code bytes (128 4-bit values), then 8 scale and 8
-  // bias bytes per 32 values (oQ) or 4 and 4 per 64 values (mlx-lm), which
-  // the decoder spreads to the 32-value layout.
+  // Each logical row: head_dim/2 code bytes (4-bit values), then scale and
+  // bias bytes per 32 values (oQ) or per 64 values (mlx-lm when head_dim % 64 == 0).
   static const char *const fields[3] = {"weight", "scales", "biases"};
-  const uint32_t widths[3] = {64, per_head ? 4 : 8, per_head ? 4 : 8};
+  uint32_t group = per_head && head_dim % 64u == 0 ? 64u : 32u;
+  const uint32_t widths[3] = {head_dim / 2u, (head_dim / group) * 2u, (head_dim / group) * 2u};
   if (per_head)
     parts = QD_PLE_HEADS;
   t->shards = (uint32_t)parts;

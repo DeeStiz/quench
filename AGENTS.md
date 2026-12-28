@@ -50,5 +50,7 @@ Read [README.md](README.md) and [current status](docs/current-status.md) first. 
 | Llama 3 | `mk/decoder.mk` | `src/chat_decoder.c` | `src/plan_decoder.c` | [runtime.md](docs/runtime.md#shared-decoder) |
 | GLM-4.7-Flash | `mk/decoder.mk` | `src/chat_decoder.c` | `src/plan_decoder.c` | [runtime.md](docs/runtime.md#shared-decoder) |
 | GPT-OSS | `mk/decoder.mk` | `src/chat_decoder.c` | `src/plan_decoder.c` | [runtime.md](docs/runtime.md#gpt-oss) |
+| Mistral Small 4 | `mk/decoder.mk` | `src/chat_mistral5.c` | `src/plan_decoder.c` | [runtime.md](docs/runtime.md#shared-decoder) |
+| Qwen4-Exp | `mk/qwen4_exp.mk` | `src/chat_qwen4.c` | `src/plan_qwen4_exp.c` | [qwen4.md](docs/qwen4.md) |
 
 <!-- end families -->

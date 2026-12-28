@@ -196,7 +196,8 @@ int main(void) {
                   arch == QD_ARCH_MISTRAL5 ||
                   arch == QD_ARCH_MUSE_GLIMMER || arch == QD_ARCH_LFM3 ||
                   arch == QD_ARCH_QWEN3 || arch == QD_ARCH_LLAMA || arch == QD_ARCH_GLM ||
-                  arch == QD_ARCH_GPT_OSS;
+                  arch == QD_ARCH_GPT_OSS || arch == QD_ARCH_MISTRAL4 ||
+                  arch == QD_ARCH_QWEN4_EXP;
       json_t *ld = json_object_get(open, "loop_depth");
       if (json_is_integer(ld)) {
         char depth[16];
@@ -248,7 +249,7 @@ int main(void) {
       if (arch == QD_ARCH_GEMMA4 || arch == QD_ARCH_NEMOTRON_H || arch == QD_ARCH_QWEN35 ||
           arch == QD_ARCH_MISTRAL5 || arch == QD_ARCH_MUSE_GLIMMER || arch == QD_ARCH_LFM3 ||
           arch == QD_ARCH_QWEN3 || arch == QD_ARCH_LLAMA || arch == QD_ARCH_GLM ||
-                  arch == QD_ARCH_GPT_OSS) {
+                  arch == QD_ARCH_GPT_OSS || arch == QD_ARCH_MISTRAL4) {
         // STREAM_CLI_COPY_GRAM supplies a default, so wrapper tests that
         // open their own engines can run with copies on.
         const char *dflt = getenv("STREAM_CLI_COPY_GRAM");

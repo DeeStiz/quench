@@ -30,6 +30,7 @@ CHATML = ["<|endoftext|>", "<|im_start|>", "<|im_end|>", "<think>", "</think>", 
 # model_type and added tokens
 FAMILIES = {
     "qwen4": (None, CHATML),
+    "qwen4_exp": (None, CHATML),
     "qwen3_5": ("qwen3_5_text", CHATML),
     "nemotron_h": ("nemotron_h", CHATML + ["</s>"]),
     "lfm3": ("lfm3", CHATML + ["<function=", "</function>", "<parameter=", "</parameter>"]),
@@ -50,6 +51,9 @@ FAMILIES = {
                                   "<|content_tool_error|>", "<|content_xml|>", "<|end_message|>",
                                   "<|content_model_end_sampling|>"]),
     "mistral5": (None, ["<unk>", "<s>", "</s>", "[INST]", "[/INST]", "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]",
+                        "[TOOL_RESULTS]", "[/TOOL_RESULTS]", "[TOOL_CALLS]", "[ARGS]", "[THINK]", "[/THINK]",
+                        "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]", "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]"]),
+    "mistral4": (None, ["<unk>", "<s>", "</s>", "[INST]", "[/INST]", "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]",
                         "[TOOL_RESULTS]", "[/TOOL_RESULTS]", "[TOOL_CALLS]", "[ARGS]", "[THINK]", "[/THINK]",
                         "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]", "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]"]),
     "gemma4": ("gemma4_text", None),
@@ -145,22 +149,32 @@ def write_tokenizer(root, family):
         if word not in words:
             words.append(word)
     pieces = [bytes([b]) for b in range(256)] + [w.encode() for w in words]
-    if family == "mistral5":
+    if family in ("mistral5", "mistral4"):
         source = (ROOT / "src/tokenizer_tekken.c").read_text()
-        pattern = "".join(re.findall(r'^\s*"((?:[^"\\]|\\.)*)"', source.split("k_pattern[] =")[1].split(";")[0], re.M))
-        (root / "tekken.json").write_text(json.dumps({
+        key = "k_pattern_single[] =" if family == "mistral4" else "k_pattern[] ="
+        pattern = "".join(re.findall(r'^\s*"((?:[^"\\]|\\.)*)"', source.split(key)[1].split(";")[0], re.M))
+        tekken = {
             "config": {"pattern": pattern.replace("\\\\", "\\"), "version": "v15",
                        "default_vocab_size": len(pieces) + 32, "default_num_special_tokens": 32},
             "vocab": [{"rank": i, "token_bytes": base64.b64encode(p).decode()} for i, p in enumerate(pieces)],
             "special_tokens": [{"rank": i, "token_str": s} for i, s in enumerate(specials)],
-        }))
-        (root / "params.json").write_text(json.dumps({"hybrid_layer_pattern": "M", "gdp": {"x": 1}}))
-    elif family == "qwen4":
+        }
+        if family == "mistral4":
+            tekken["model_settings_builder"] = {"reasoning_effort": {
+                "type": "enum", "values": ["none", "high"], "default": "none"}}
+            (root / "config.json").write_text(json.dumps({
+                "model_type": "mistral3", "architectures": ["Mistral3ForConditionalGeneration"],
+                "text_config": {"model_type": "mistral4"}}))
+        else:
+            (root / "params.json").write_text(json.dumps({"hybrid_layer_pattern": "M", "gdp": {"x": 1}}))
+        (root / "tekken.json").write_text(json.dumps(tekken))
+    elif family in ("qwen4", "qwen4_exp"):
         lines = [f"{base64.b64encode(p).decode()} {i}\n" for i, p in enumerate(pieces)]
         (root / "tiktoken.model").write_text("".join(lines))
         (root / "tokenizer_config.json").write_text(json.dumps(
             {"added_tokens_decoder": {str(len(pieces) + i): {"content": s} for i, s in enumerate(specials)}}))
-        (root / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}))
+        mt = "qwen4_exp" if family == "qwen4_exp" else "qwen4_moe"
+        (root / "config.json").write_text(json.dumps({"model_type": mt}))
     else:
         names = byte_names()
         vocab = {"".join(names[b] for b in p): i for i, p in enumerate(pieces)}

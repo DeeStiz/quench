@@ -102,10 +102,22 @@ static uint32_t mixer_linear(q35_forward *f, qd_graph *g, uint32_t hn,
   uint32_t y = scratch_alloc(f, (uint64_t)rows * vd * 2);
   uint32_t gn = scratch_alloc(f, (uint64_t)rows * vd * 2);
   uint32_t r = scratch_alloc(f, (uint64_t)rows * H * 2);
-  project(f, g, hn, L->qkv, qkv, H, cd, rows);
-  project(f, g, hn, L->z, z, H, vd, rows);
-  project(f, g, hn, L->a, a, H, Hv, rows);
-  project(f, g, hn, L->b, b, H, Hv, rows);
+  if (f->fused_qkvz) {
+    uint32_t qkvz = scratch_alloc(f, (uint64_t)rows * (cd + vd) * 2);
+    project(f, g, hn, L->qkvz, qkvz, H, cd + vd, rows);
+    qd_op_split_qkvz(g, qkvz, qkv, z, c->k_heads, Hv, c->k_dim, c->v_dim, rows);
+  } else {
+    project(f, g, hn, L->qkv, qkv, H, cd, rows);
+    project(f, g, hn, L->z, z, H, vd, rows);
+  }
+  if (f->fused_ba) {
+    uint32_t ba = scratch_alloc(f, (uint64_t)rows * 2u * Hv * 2);
+    project(f, g, hn, L->ba, ba, H, 2u * Hv, rows);
+    qd_op_split_ba(g, ba, b, a, c->k_heads, Hv, rows);
+  } else {
+    project(f, g, hn, L->a, a, H, Hv, rows);
+    project(f, g, hn, L->b, b, H, Hv, rows);
+  }
   // mlx_lm normalize_qk uses eps 1e-6 regardless of rms_norm_eps.
   if (verify && f->step && rows <= QD_STEP_ROWS) {
     // Match step_build and q35_forward_rollback recurrence bit for bit.
@@ -259,11 +271,25 @@ static void step_linear(q35_forward *f, qd_graph *g, const qd_step *s,
   }
   uint32_t z = scratch_alloc(f, (uint64_t)rows * vd * 2);
   uint32_t out = scratch_alloc(f, (uint64_t)rows * vd * 2);
-  qd_step_conv(g, s, L->qkv, L->conv_w, S->conv, conv, s->verify ? S->in_qkv : 0,
-               cd, c->conv_kernel);
-  qd_step_project(g, s, L->z, z, vd);
-  qd_step_project(g, s, L->a, a, Hv);
-  qd_step_project(g, s, L->b, b, Hv);
+  if (f->fused_qkvz) {
+    uint32_t qkvz = scratch_alloc(f, (uint64_t)rows * (cd + vd) * 2);
+    uint32_t qkv = s->verify ? S->in_qkv : scratch_alloc(f, (uint64_t)rows * cd * 2);
+    qd_step_project(g, s, L->qkvz, qkvz, cd + vd);
+    qd_op_split_qkvz(g, qkvz, qkv, z, c->k_heads, Hv, c->k_dim, c->v_dim, rows);
+    qd_op_conv_silu(g, qkv, L->conv_w, S->conv, conv, rows, cd, c->conv_kernel, cd);
+  } else {
+    qd_step_conv(g, s, L->qkv, L->conv_w, S->conv, conv, s->verify ? S->in_qkv : 0,
+                 cd, c->conv_kernel);
+    qd_step_project(g, s, L->z, z, vd);
+  }
+  if (f->fused_ba) {
+    uint32_t ba = scratch_alloc(f, (uint64_t)rows * 2u * Hv * 2);
+    qd_step_project(g, s, L->ba, ba, 2u * Hv);
+    qd_op_split_ba(g, ba, b, a, c->k_heads, Hv, rows);
+  } else {
+    qd_step_project(g, s, L->a, a, Hv);
+    qd_step_project(g, s, L->b, b, Hv);
+  }
   qd_step_recur(g, conv, a, b, z, L->a_log, L->dt_bias, L->gnorm, S->rec, out,
                 rows, key_heads(c), Hv, 1e-6f, c->eps);
   qd_step_residual(g, s, out, L->out, vd, 1, L->post_norm);
@@ -305,7 +331,7 @@ static qd_expert_shape expert_shape(const q35_config *c) {
 // routed outputs to that gated row, then add the attention residual once.
 // qd_expert_step reads the normalized input from scaled and squares, so it
 // can accumulate into a different buffer without changing the router input.
-static void step_experts(q35_forward *f, qd_graph *g, const q35_layer *l,
+static void step_experts(q35_forward *f, qd_graph *g, uint32_t layer_id, const q35_layer *l,
                          const qd_expert_shape *shape, const qd_expert_work *work,
                          qd_step *s, uint32_t act, uint32_t *other, uint32_t next) {
   uint32_t rows = s->rows, H = s->H;
@@ -316,7 +342,16 @@ static void step_experts(q35_forward *f, qd_graph *g, const q35_layer *l,
   qd_step_project(g, s, l->shared_gate, score, 1);
   qd_matrix_linear(g, act, l->down, down, f->c.inter, H, rows);
   qd_op_head_gate(g, down, score, sum.x, 1, H, rows);
-  qd_expert_step(g, shape, &l->experts, work, &sum);
+  if (f->split) {
+    qd_expert_step_route(g, shape, &l->experts, work, &sum);
+    if (f->cut_count < Q35_MAX_LAYERS) {
+      f->cuts[f->cut_count] = g->count;
+      f->cut_layer[f->cut_count++] = layer_id;
+    }
+    qd_expert_step_run(g, shape, &l->experts, work, &sum);
+  } else {
+    qd_expert_step(g, shape, &l->experts, work, &sum);
+  }
   qd_op_add_rmsnorm(g, s->x, sum.x, 0, 0, *other, 0, f->dummy, H, s->eps, 0, rows);
   uint32_t prev = s->x;
   s->x = *other;
@@ -328,6 +363,7 @@ static int step_build(q35_forward *f, qd_graph *g, uint32_t start,
                       uint32_t rows, int verify) {
   const q35_config *c = &f->c;
   uint32_t H = c->hidden, I = c->inter, V = c->vocab;
+  f->step_mode = 1;
   qd_scratch_reset(&f->scratch);
   qd_step s = {.H = H, .rows = rows, .offset = f->norm_flags & QD_NORM_OFFSET,
                .eps = c->eps, .verify = verify};
@@ -341,6 +377,7 @@ static int step_build(q35_forward *f, qd_graph *g, uint32_t start,
     other = scratch_alloc(f, (uint64_t)rows * H * 2u);
     if (qd_expert_take_step(&ew, &experts, &f->scratch, rows, f->error, sizeof f->error))
       return -1;
+    f->expert_ids = ew.ids;
   }
   qd_route_work route = {0};
   if (f->loop.loopres) {
@@ -390,7 +427,7 @@ static int step_build(q35_forward *f, qd_graph *g, uint32_t start,
     normed = !(f->loop.loopres && v + 1 >= 48 && v + 1 <= 80 && (v + 1) % 4 == 0);
     uint32_t next = v + 1 < f->visit_count ? f->layer[f->visits[v + 1]].in_norm : f->norm_f;
     if (c->experts)
-      step_experts(f, g, L, &experts, &ew, &s, act, &other, next);
+      step_experts(f, g, f->visits[v], L, &experts, &ew, &s, act, &other, next);
     else
       qd_step_residual(g, &s, act, L->down, I, normed, next);
     tap(f, g, v, s.x, drafts, rows);
@@ -425,13 +462,17 @@ int q35_forward_steps(const q35_forward *f) {
   return !c->exl3 && !(f->loop.present && !f->loop.loopres) && c->head_dim == 256 &&
          c->rot_dims == 64 && c->k_dim == 128 && c->v_dim == 128 &&
          c->conv_kernel <= 8 && c->hidden % 64 == 0 && c->inter % 16 == 0 &&
-         (G == 2 || G == 4 || G == 6 || (G == 8 && c->experts));
+         (G == 2 || G == 4 || G == 6 ||
+          ((G == 8 || G == 12 || G == 16) && c->experts));
 }
 
 int q35_forward_build(q35_forward *f, uint32_t start, uint32_t rows, int logits,
                       qd_op *ops, uint32_t max_ops, uint32_t *out_count) {
   *out_count = 0;
   f->error[0] = 0;
+  f->cut_count = 0;
+  f->step_mode = 0;
+  f->last_rows = rows;
   qd_graph g = {.ops = ops, .max = max_ops, .error = f->error,
                 .error_size = sizeof f->error};
   const q35_config *c = &f->c;
@@ -462,6 +503,8 @@ int q35_forward_build(q35_forward *f, uint32_t start, uint32_t rows, int logits,
   if (c->experts &&
       qd_expert_take_chunk(&ew, &experts, &f->scratch, rows, f->error, sizeof f->error))
     return -1;
+  f->expert_owner = ew.owner;
+  f->expert_runs = ew.runs;
   if (c->exl3) {
     // Include the combined GDN QKV and gated query widths. The head
     // projects only the last row except when verifying draft tokens.
@@ -551,7 +594,16 @@ int q35_forward_build(q35_forward *f, uint32_t start, uint32_t rows, int logits,
         project(f, &g, hn2, L->shared_gate, score, H, 1, rows);
       else
         qd_matrix_linear(&g, hn2, L->shared_gate, score, H, 1, rows);
-      qd_expert_chunk(&g, &experts, &L->experts, &ew, hn2, rows);
+      if (f->split) {
+        qd_expert_chunk_route(&g, &experts, &L->experts, &ew, hn2, rows);
+        if (f->cut_count < Q35_MAX_LAYERS) {
+          f->cuts[f->cut_count] = g.count;
+          f->cut_layer[f->cut_count++] = l;
+        }
+        qd_expert_chunk_run(&g, &experts, &L->experts, &ew, hn2, rows);
+      } else {
+        qd_expert_chunk(&g, &experts, &L->experts, &ew, hn2, rows);
+      }
       // hn2 is dead after both routers read it. Combine shared + routed
       // before the residual, matching the order of the one-row step.
       qd_op_head_gate(&g, down, score, hn2, 1, H, rows);
@@ -611,6 +663,7 @@ int q35_forward_rollback(q35_forward *f, uint32_t keep, qd_op *ops, uint32_t max
                          uint32_t *out_count) {
   *out_count = 0;
   f->error[0] = 0;
+  f->cut_count = 0;
   const q35_config *c = &f->c;
   if (!keep || keep > Q35_VERIFY_ROWS)
     return fail(f->error, sizeof f->error, "cannot roll back to %u rows", keep);
@@ -664,4 +717,42 @@ int q35_forward_prime(q35_forward *f, uint32_t chunk, int verify, qd_op *ops, ui
   return f->draft ? block_draft_graph(f->draft, &f->scratch, f->capacity - 1u, ops, max_ops, &count,
                                       f->error, sizeof f->error)
                   : 0;
+}
+
+int q35_moe_map(const q35_config *c, const qd_checkpoint *ck, const char *prefix,
+                qd_moe_map *m, char *error, size_t size) {
+  memset(m, 0, sizeof *m);
+  if (!c->experts || c->exl3 || !ck)
+    return 0;
+  char layers_prefix[96] = {0};
+  if (prefix && *prefix) {
+    snprintf(layers_prefix, sizeof layers_prefix, "%slayers.", prefix);
+  } else {
+    static const char *const candidates[] = {"model.language_model.layers.",
+                                             "language_model.model.layers.", "model.layers."};
+    for (size_t p = 0; p < 3 && !layers_prefix[0]; ++p) {
+      char probe[160];
+      snprintf(probe, sizeof probe, "%s0.mlp.switch_mlp.gate_proj.weight", candidates[p]);
+      for (uint32_t i = 0; i < qd_checkpoint_count(ck); ++i)
+        if (!strcmp(qd_checkpoint_tensor(ck, i)->name, probe)) {
+          snprintf(layers_prefix, sizeof layers_prefix, "%s", candidates[p]);
+          break;
+        }
+    }
+  }
+  if (!layers_prefix[0])
+    return fail(error, size, "cannot find Qwen3.5 MoE expert banks in checkpoint");
+  qd_moe_kind kind = QD_MOE_MLX_3;
+  char probe[160];
+  snprintf(probe, sizeof probe, "%s0.mlp.switch_mlp.gate_proj.weight", layers_prefix);
+  for (uint32_t i = 0; i < qd_checkpoint_count(ck); ++i) {
+    const qd_tensor *t = qd_checkpoint_tensor(ck, i);
+    if (!strcmp(t->name, probe) && t->dtype >= QD_TYPE_GGML) {
+      kind = QD_MOE_GGML_3;
+      break;
+    }
+  }
+  qd_moe_spec spec = {.kind = kind, .layers = c->layers, .experts = c->experts,
+                      .prefix = layers_prefix, .bank = "mlp.switch_mlp"};
+  return qd_moe_map_open(ck, &spec, m, error, size);
 }

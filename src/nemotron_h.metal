@@ -9,13 +9,9 @@
 // MLX op's BF16 output is rounded where the reference materializes it. The
 // recurrence is the token-at-a-time form (mlx_lm ssm_update_kernel), used for
 // prefill too, so prefill is near (not bit-equal to) MLX's chunked ssm_attn.
-#include <metal_simdgroup>
-#include <metal_stdlib>
-using namespace metal;
-
+#include "step_products.h"
 #include "file_affine.h"
 
-typedef bfloat B;
 #define NH_P constant uint *p [[buffer(15)]]
 #define NH_GROUP uint3 g [[threadgroup_position_in_grid]]
 #define NH_TID uint tid [[thread_index_in_threadgroup]]
@@ -92,7 +88,7 @@ kernel void nh_add(device const B *a, device const B *b, device B *out, NH_P,
 // Residual add fused with the next block's RMSNorm. With has_c the mixer
 // output is bf16(b + c) first (MoE: routed + shared), as the reference adds.
 // sum = bf16(a + mix); norm = w * bf16(sum * rsqrt(mean(sum^2) + eps)).
-// p: H (<= 3072), eps_bits, has_c, do_norm. Grid (1, rows, 1), width 256.
+// p: H (<= 4096), eps_bits, has_c, do_norm. Grid (1, rows, 1), width 256.
 kernel void nh_add_norm(device const B *a, device const B *b,
                         device const B *c, device const B *w, device B *sum,
                         device B *norm, NH_P, NH_GROUP, NH_TID, NH_SG,
@@ -100,7 +96,7 @@ kernel void nh_add_norm(device const B *a, device const B *b,
   uint H = p[0], has_c = p[2], do_norm = p[3];
   float eps = as_type<float>(p[1]);
   ulong base = ulong(g.y) * H;
-  float v[12];
+  float v[16];
   uint n = 0;
   float sq = 0.0f;
   for (uint col = tid; col < H; col += 256u) {
@@ -207,14 +203,14 @@ kernel void nh_ssm(device const B *conv, device const B *proj,
 // ---- Gated group RMSNorm (MambaRMSNormGated) --------------------------------
 // v = silu(gate) * y; per group: w * bf16(v * rsqrt(mean(v^2) + eps)).
 // gate: in_proj columns [0, d_inner). p: d_inner, group, proj_stride, eps_bits.
-// Grid (groups, rows, 1), width 256; group <= 1024.
+// Grid (groups, rows, 1), width 256; group <= 2048.
 kernel void nh_gated_norm(device const B *y, device const B *proj,
                           device const B *w, device B *out, NH_P, NH_GROUP,
                           NH_TID, NH_SG, NH_LANE) {
   uint di = p[0], G = p[1], ps = p[2];
   float eps = as_type<float>(p[3]);
   uint row = g.y, base = g.x * G;
-  float v[4];
+  float v[8];
   uint n = 0;
   float sq = 0.0f;
   for (uint c = tid; c < G; c += 256u) {
@@ -318,7 +314,7 @@ kernel void nh_attn_decode(device const B *q, device const B *kc,
 // ---- MoE router --------------------------------------------------------------
 // logits = bf16(x . gate_w); s = sigmoid(f32); pick top_k by s + bias;
 // weights = s[picked] (/ sum + 1e-20 when norm) * scale.
-// p: H, E, K, scale_bits, norm. Grid (1, rows, 1), width 256; H % 128 == 0.
+// p: H, E (<= 512), K (<= 32), scale_bits, norm. Grid (1, rows, 1), width 256; H % 128 == 0.
 kernel void nh_moe_route(device const B *x, device const B *gw,
                          device const float *bias, device uint *ids,
                          device float *wts, NH_P, NH_GROUP, NH_TID, NH_SG,
@@ -326,7 +322,7 @@ kernel void nh_moe_route(device const B *x, device const B *gw,
   uint H = p[0], E = p[1], K = p[2], norm = p[4];
   float scale = as_type<float>(p[3]);
   uint row = g.y;
-  threadgroup float score[256], pick[256];
+  threadgroup float score[512], pick[512];
   device const B *xr = x + ulong(row) * H;
   for (uint e = sg; e < E; e += 8u) {
     device const B *wr = gw + ulong(e) * H;
@@ -344,13 +340,17 @@ kernel void nh_moe_route(device const B *x, device const B *gw,
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  // Parallel top-k: highest pick, lowest expert index on ties.
+  // Parallel top-k (2 experts per thread at width 256): highest pick, lowest ID on ties.
   threadgroup float sv[8];
-  threadgroup uint si[8], chosen[8];
-  float mine = tid < E ? pick[tid] : -INFINITY;
+  threadgroup uint si[8], chosen[32];
+  uint tid1 = tid + 256u;
+  float mine0 = tid < E ? pick[tid] : -INFINITY;
+  float mine1 = tid1 < E ? pick[tid1] : -INFINITY;
   for (uint k = 0; k < K; ++k) {
+    float mine = mine1 > mine0 ? mine1 : mine0;
+    uint eid = mine1 > mine0 ? tid1 : tid;
     float best = simd_max(mine);
-    uint idx = simd_min(mine == best ? tid : 0xFFFFFFFFu);
+    uint idx = simd_min(mine == best ? eid : 0xFFFFFFFFu);
     if (!lane) {
       sv[sg] = best;
       si[sg] = idx;
@@ -364,15 +364,17 @@ kernel void nh_moe_route(device const B *x, device const B *gw,
           bv = sv[s];
           be = si[s];
         }
-      chosen[k] = be;
+      chosen[k] = min(be, E - 1u);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == chosen[k])
-      mine = -INFINITY;
+      mine0 = -INFINITY;
+    else if (tid1 == chosen[k])
+      mine1 = -INFINITY;
   }
   if (tid)
     return;
-  float w[8], sum = 0.0f;
+  float w[32], sum = 0.0f;
   for (uint k = 0; k < K; ++k) {
     w[k] = score[chosen[k]];
     sum += w[k];
@@ -423,17 +425,18 @@ static inline float nh_q4_dot(device const B *x, device const FileWord *w,
 // ---- Routed experts: fc1 (ReLU^2) -------------------------------------------
 // w/s/b: switch_mlp.fc1 [E, I, H/8] / [E, I, H/64].
 // mid[slot, o] = bf16(relu(bf16(x . fc1[e, o]))^2), slot = row * K + k.
-// p: H, I, K. Grid (I / 4, rows * K, 1), width 128.
+// p: H, I, K, slot_elems (0: I * H). Grid (I / 4, rows * K, 1), width 128.
 kernel void nh_moe_fc1(device const B *x, device const uint *ids,
                        device const FileWord *w, device const FileBF16 *s,
                        device const FileBF16 *b, device B *mid, NH_P, NH_GROUP,
                        NH_SG, NH_LANE) {
   uint H = p[0], I = p[1], K = p[2];
+  ulong slot_elems = p[3] ? ulong(p[3]) : ulong(I) * H;
   uint o = g.x * 4u + sg;
   if (o >= I)
     return;
   uint slot = g.y, row = slot / K;
-  ulong at = (ulong(ids[slot]) * I + o) * H;
+  ulong at = ulong(ids[slot]) * slot_elems + ulong(o) * H;
   float y = nh_bf(nh_q4_dot(x + ulong(row) * H, w, s, b, at, H, lane));
   if (!lane) {
     float v = max(y, 0.0f);
@@ -443,12 +446,13 @@ kernel void nh_moe_fc1(device const B *x, device const uint *ids,
 
 // ---- Routed experts: fc2 and the weighted combine ---------------------------
 // out[row, o] = bf16(sum_k f32(bf16(mid[slot] . fc2[e, o])) * w[slot]).
-// p: H, I, K. Grid (H / 4, rows, 1), width 128.
+// p: H, I, K, slot_elems (0: H * I). Grid (H / 4, rows, 1), width 128.
 kernel void nh_moe_fc2(device const B *mid, device const uint *ids,
                        device const float *wts, device const FileWord *w,
                        device const FileBF16 *s, device const FileBF16 *b,
                        device B *out, NH_P, NH_GROUP, NH_SG, NH_LANE) {
   uint H = p[0], I = p[1], K = p[2];
+  ulong slot_elems = p[3] ? ulong(p[3]) : ulong(H) * I;
   uint o = g.x * 4u + sg;
   if (o >= H)
     return;
@@ -456,7 +460,7 @@ kernel void nh_moe_fc2(device const B *mid, device const uint *ids,
   float acc = 0.0f;
   for (uint k = 0; k < K; ++k) {
     uint slot = row * K + k;
-    ulong at = (ulong(ids[slot]) * H + o) * I;
+    ulong at = ulong(ids[slot]) * slot_elems + ulong(o) * I;
     float y = nh_bf(nh_q4_dot(mid + ulong(slot) * I, w, s, b, at, I, lane));
     acc += y * wts[slot];
   }
@@ -464,46 +468,139 @@ kernel void nh_moe_fc2(device const B *mid, device const uint *ids,
     out[ulong(row) * H + o] = B(acc);
 }
 
+// Generic ReLU^2 routed experts for 5/6/8-bit MLX affine and packed GGML banks
+// (including NVFP4), sharing step_products.h's row dot kernels. Advancing the
+// base pointers by the slot offset in 64-bit avoids 32-bit element overflow on
+// 512-expert banks and supports heterogeneous Bolt SSD pool slots.
+template <uint BITS>
+static inline step_column nh_slot_col(device const uint *w, device const B *s,
+                                      device const B *b, uint slot_id,
+                                      ulong slot_elems, uint row, uint K) {
+  ulong elem0 = ulong(slot_id) * slot_elems;
+  if constexpr (BITS >= GGML) {
+    device const uint *ws =
+        (device const uint *)((device const uchar *)w + ggml_bytes<BITS - GGML>(elem0));
+    return step_column_at<BITS>(ws, s, b, row, K);
+  } else {
+    device const uint *ws = w + (elem0 * BITS) / 32ul;
+    device const B *ss = s + (elem0 >> 6);
+    device const B *bs = b + (elem0 >> 6);
+    return step_column_at<BITS>(ws, ss, bs, row, K);
+  }
+}
+
+template <uint BITS>
+kernel void nh_moe_fc1_t(device const B *x, device const uint *ids,
+                         device const uint *w, device const B *s,
+                         device const B *b, device B *mid, NH_P, NH_GROUP,
+                         NH_SG, NH_LANE) {
+  uint H = p[0], I = p[1], K = p[2];
+  ulong slot_elems = p[3] ? ulong(p[3]) : ulong(I) * H;
+  uint o = g.x * 4u + sg;
+  if (o >= I)
+    return;
+  uint slot = g.y, row = slot / K;
+  step_column c[1] = {nh_slot_col<BITS>(w, s, b, ids[slot], slot_elems, o, H)};
+  float sum[1][1];
+  step_dots<BITS, 1, 1>(x + ulong(row) * H, c, H, 64u, 1, lane, sum);
+  float y = nh_bf(simd_sum(sum[0][0]));
+  if (!lane) {
+    float v = max(y, 0.0f);
+    mid[ulong(slot) * I + o] = B(v * v);
+  }
+}
+
+template <uint BITS>
+kernel void nh_moe_fc2_t(device const B *mid, device const uint *ids,
+                         device const float *wts, device const uint *w,
+                         device const B *s, device const B *b,
+                         device B *out, NH_P, NH_GROUP, NH_SG, NH_LANE) {
+  uint H = p[0], I = p[1], K = p[2];
+  ulong slot_elems = p[3] ? ulong(p[3]) : ulong(H) * I;
+  uint o = g.x * 4u + sg;
+  if (o >= H)
+    return;
+  uint row = g.y;
+  float acc = 0.0f;
+  for (uint k = 0; k < K; ++k) {
+    uint slot = row * K + k;
+    step_column c[1] = {nh_slot_col<BITS>(w, s, b, ids[slot], slot_elems, o, I)};
+    float sum[1][1];
+    step_dots<BITS, 1, 1>(mid + ulong(slot) * I, c, I, 64u, 1, lane, sum);
+    float y = nh_bf(simd_sum(sum[0][0]));
+    acc += y * wts[slot];
+  }
+  if (!lane)
+    out[ulong(row) * H + o] = B(acc);
+}
+
+#define NH_MOE_WIDTH(NAME, BITS)                                               \
+  template [[host_name("nh_moe_fc1_" #NAME)]] kernel void nh_moe_fc1_t<BITS>(  \
+      device const B *, device const uint *, device const uint *,              \
+      device const B *, device const B *, device B *, constant uint *, uint3,  \
+      uint, uint);                                                             \
+  template [[host_name("nh_moe_fc2_" #NAME)]] kernel void nh_moe_fc2_t<BITS>(  \
+      device const B *, device const uint *, device const float *,             \
+      device const uint *, device const B *, device const B *, device B *,     \
+      constant uint *, uint3, uint, uint);
+NH_MOE_WIDTH(q5, 5)
+NH_MOE_WIDTH(q6, 6)
+NH_MOE_WIDTH(q8, 8)
+#define X(TYPE, NAME) NH_MOE_WIDTH(NAME, GGML + TYPE)
+QD_GGML_TYPES(X)
+#undef X
+
 // ---- Routed experts grouped by expert (chunks above eight rows) ------------
-// The projections run as affine_staged_q4 in its expert-grouped mode (p[4] =
+// The projections run as affine_staged_* in its expert-grouped mode (p[4] =
 // 1: runs of one or two 32-row tiles), so each weight tile is dequantized once
 // for up to 64 of an expert's rows instead of once per (row, slot).
 // Plan, per expert e in slot order (deterministic): pos[slot] = its packed
 // row; owner[tile] = e; runs[0] = run count, runs[1 + r] = first tile |
 // tiles << 24. Padded rows are computed but never read back.
-// p: slots (rows * K), experts (<= 256). Grid (1, 1, 1), width 256.
+// p: slots (rows * K), experts (<= 512). Grid (1, 1, 1), width 256.
 kernel void nh_moe_plan(device const uint *ids, device uint *pos,
                         device uint *owner, device uint *runs, NH_P, NH_TID) {
   uint S = p[0], E = p[1];
-  threadgroup uint tiles_sm[256];
-  uint count = 0;
-  if (tid < E)
-    for (uint s = 0; s < S; ++s)
-      count += uint(ids[s] == tid);
-  uint tiles = (count + 31u) / 32u;
-  tiles_sm[tid] = tid < E ? tiles : 0u;
+  threadgroup uint tiles_sm[512];
+  uint counts[2] = {0u, 0u};
+  for (uint pass = 0; pass < 2u; ++pass) {
+    uint e = tid + pass * 256u;
+    uint c = 0u;
+    if (e < E)
+      for (uint s = 0; s < S; ++s)
+        c += uint(ids[s] == e);
+    counts[pass] = c;
+    tiles_sm[e] = e < E ? (c + 31u) / 32u : 0u;
+  }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  uint first = 0, run0 = 0, all_runs = 0;
-  for (uint e = 0; e < 256u; ++e) {
-    uint t = tiles_sm[e], r = (t + 1u) / 2u;
-    if (e < tid) {
-      first += t;
-      run0 += r;
+  uint all_runs = 0u;
+  for (uint pass = 0; pass < 2u; ++pass) {
+    uint me = tid + pass * 256u;
+    uint first = 0u, run0 = 0u, total = 0u;
+    for (uint e = 0; e < E; ++e) {
+      uint t = tiles_sm[e], r = (t + 1u) / 2u;
+      if (e < me) {
+        first += t;
+        run0 += r;
+      }
+      total += r;
     }
-    all_runs += r;
+    if (pass == 0u)
+      all_runs = total;
+    if (me < E && counts[pass]) {
+      uint tiles = tiles_sm[me];
+      for (uint j = 0; j < tiles; ++j)
+        owner[first + j] = me;
+      for (uint j = 0; j < tiles; j += 2u)
+        runs[1u + run0 + j / 2u] = (first + j) | (min(2u, tiles - j) << 24);
+      uint at = first * 32u;
+      for (uint s = 0; s < S; ++s)
+        if (ids[s] == me)
+          pos[s] = at++;
+    }
   }
   if (tid == 0)
     runs[0] = all_runs;
-  if (tid >= E || !count)
-    return;
-  for (uint j = 0; j < tiles; ++j)
-    owner[first + j] = tid;
-  for (uint j = 0; j < tiles; j += 2u)
-    runs[1u + run0 + j / 2u] = (first + j) | (min(2u, tiles - j) << 24);
-  uint at = first * 32u;
-  for (uint s = 0; s < S; ++s)
-    if (ids[s] == tid)
-      pos[s] = at++;
 }
 
 // Each slot's input row into its packed row. p: H (multiple of 4), K.

@@ -32,6 +32,7 @@ CASCADE3 = "render_tool_as_user truncate_history_thinking if truncate_history_th
 # (the row in the docs, the fixture, its template if not the fixture's own, the folder if its name counts)
 CASES = [
     ("Qwen4", "qwen4", None, None),
+    ("Qwen4-Exp", "qwen4_exp", None, None),
     ("Inkling-2", "inkling2", None, None),
     ("Qwen3.8, Sabi-Noema 1.5", "qwen3_5", QWEN38, None),
     ("Muse Glimmer 1.5", "muse_glimmer", None, None),
@@ -48,6 +49,7 @@ CASES = [
     ("Qwen3.5 0.8B", "qwen3_5", None, None),  # a checkpoint without a template
     ("Gemma 4", "gemma4", None, None),
     ("Gemma 4", "gemma4, E2B and E4B", None, None),
+    ("Mistral Small 4", "mistral4", None, None),
     ("Always thinks", "mistral5", None, None),  # tekken.json without settings
     ("DeepSeek-R1-0528-Qwen3", "qwen3", TEMPLATE + SPLITS, None),
     ("DeepSeek-R1-0528-Qwen3", "qwen3", TEMPLATE + "<think>\n", None),

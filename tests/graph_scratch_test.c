@@ -6,6 +6,7 @@
 // whole chunk's graph took, and the one thing a step's position may change,
 // the attention split (nh_graph_parts, ink_graph_parts), which quench check
 // builds one graph for.
+#include "../src/affine_format.h"
 #include "../src/inkling2_graph.h"
 #include "../src/nemotron_h_graph.h"
 #include "../src/muse_glimmer_graph.h"
@@ -802,14 +803,159 @@ static void inkling2(void) {
   free(g);
 }
 
+// Qwen3.5-122B-A10B (G=16, 256 experts, top-8, SSD-paged) and Qwen3-Next-80B-A3B
+// (fused in_proj_qkvz/ba, 512 experts, top-10, SSD-paged).
+static void qwen35_large_moe(void) {
+  static const char q122[] =
+      "{\"model_type\":\"qwen3_5_moe\",\"architectures\":[\"Qwen3_5MoeForConditionalGeneration\"],"
+      "\"quantization\":{\"bits\":4,\"group_size\":64},"
+      "\"text_config\":{\"model_type\":\"qwen3_5_moe_text\",\"hidden_size\":3072,"
+      "\"shared_expert_intermediate_size\":1024,\"moe_intermediate_size\":1024,"
+      "\"num_experts\":256,\"num_experts_per_tok\":8,\"vocab_size\":248320,"
+      "\"num_hidden_layers\":48,\"num_attention_heads\":32,\"num_key_value_heads\":2,"
+      "\"head_dim\":256,\"linear_num_key_heads\":16,\"linear_num_value_heads\":64,"
+      "\"linear_key_head_dim\":128,\"linear_value_head_dim\":128,\"linear_conv_kernel_dim\":4,"
+      "\"full_attention_interval\":4,\"rms_norm_eps\":1e-6,\"norm_topk_prob\":true,"
+      "\"rope_parameters\":{\"rope_type\":\"default\",\"rope_theta\":10000000,"
+      "\"partial_rotary_factor\":0.25}}}";
+  static const char qnext[] =
+      "{\"model_type\":\"qwen3_next\",\"architectures\":[\"Qwen3NextForCausalLM\"],"
+      "\"quantization\":{\"bits\":4,\"group_size\":64,\"model.layers.0.mlp.gate\":{\"bits\":8}},"
+      "\"hidden_size\":2048,\"shared_expert_intermediate_size\":512,\"moe_intermediate_size\":512,"
+      "\"num_experts\":512,\"num_experts_per_tok\":10,\"vocab_size\":151936,"
+      "\"num_hidden_layers\":48,\"num_attention_heads\":16,\"num_key_value_heads\":2,"
+      "\"head_dim\":256,\"linear_num_key_heads\":16,\"linear_num_value_heads\":32,"
+      "\"linear_key_head_dim\":128,\"linear_value_head_dim\":128,\"linear_conv_kernel_dim\":4,"
+      "\"full_attention_interval\":4,\"rms_norm_eps\":1e-6,\"norm_topk_prob\":true,"
+      "\"rope_theta\":10000000,\"partial_rotary_factor\":0.25}";
+  assert(!qd_ops_register() && !qd_step_register() && !qd_expert_register());
+  for (int which = 0; which < 2; ++which) {
+    const char *name = which ? "qwen3-next-80b" : "qwen35-122b";
+    const char *dir = config(name, which ? qnext : q122);
+    q35_forward *f = calloc(1, sizeof *f);
+    assert(f && !q35_config_load(dir, &f->c, error, sizeof error));
+    remove_config(name);
+    f->capacity = 4096;
+    f->visit_count = q35_visits(&f->c, &f->loop, f->visits);
+    f->step = q35_forward_steps(f);
+    assert(f->step);
+    f->fused_qkvz = f->fused_ba = which;
+    f->split = 1;
+    f->io_ids = f->dummy = f->logits = f->pairs = f->token = f->allow = STATE;
+    const qd_matrix m4 = {STATE, STATE, STATE, 4, 64};
+    f->embed = f->head = m4;
+    for (uint32_t i = 0; i < f->c.layers; ++i) {
+      q35_layer *L = &f->layer[i];
+      L->gate = L->up = L->down = L->shared_gate = m4;
+      L->experts.router = L->experts.gate = L->experts.up = L->experts.down = m4;
+      L->qkv = L->z = L->a = L->b = L->qkvz = L->ba = L->out = m4;
+      L->q = L->k = L->v = L->o = m4;
+    }
+    backend b = {0};
+    f->scratch = (qd_scratch_pool){.create = count_buffer, .context = &b, .lowest_handle = 1};
+    uint32_t count = 0;
+    assert(!q35_forward_build(f, 0, 1, Q35_STEP, ops, Q35_MAX_OPS, &count));
+    assert(f->cut_count == 48 && f->step_mode == 1);
+    int saw_spans16 = 0, saw_split = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+      if (!strcmp(ops[i].kernel, "q35_step_spans_16"))
+        saw_spans16 = 1;
+      if (!strcmp(ops[i].kernel, "q35_split_qkvz"))
+        saw_split = 1;
+    }
+    assert(which ? saw_split && !saw_spans16 : saw_spans16 && !saw_split);
+    assert(!q35_forward_build(f, 0, 32, 1, ops, Q35_MAX_OPS, &count));
+    assert(f->cut_count == 48 && f->step_mode == 0);
+    assert(!q35_forward_rollback(f, 4, ops, Q35_MAX_OPS, &count));
+    assert(f->cut_count == 0);
+    qd_scratch_free(&f->scratch);
+    free(f);
+  }
+}
+
+// Nemotron-H Super VL 120B (nemotron_h_omni, LatentMoE 1024, 512 experts,
+// top-22, hidden 4096, SSD-paged) and Bolt 74B (nemotron_h_puzzle,
+// heterogeneous per-layer MoE widths + NVFP4 experts, SSD-paged).
+static void nemotron_h_large(void) {
+  static const char super_vl[] =
+      "{\"model_type\":\"nemotron_h_omni\",\"llm_config\":{"
+      "\"model_type\":\"nemotron_h\",\"hidden_size\":4096,\"vocab_size\":131072,"
+      "\"num_attention_heads\":32,\"num_key_value_heads\":2,\"head_dim\":128,"
+      "\"mamba_num_heads\":128,\"mamba_head_dim\":64,\"n_groups\":8,\"ssm_state_size\":128,"
+      "\"conv_kernel\":4,\"n_routed_experts\":512,\"num_experts_per_tok\":22,"
+      "\"moe_intermediate_size\":2688,\"moe_shared_expert_intermediate_size\":5376,"
+      "\"moe_latent_size\":1024,\"n_shared_experts\":1,\"routed_scaling_factor\":5.0,"
+      "\"norm_topk_prob\":true,\"layer_norm_epsilon\":1e-5,\"use_conv_bias\":true,"
+      "\"eos_token_id\":2,\"hybrid_override_pattern\":\"ME*EME\"},"
+      "\"quantization\":{\"group_size\":64,\"bits\":4}}";
+  static const char bolt[] =
+      "{\"model_type\":\"nemotron_h_puzzle\",\"hidden_size\":4096,\"vocab_size\":131072,"
+      "\"num_attention_heads\":32,\"num_key_value_heads\":2,\"head_dim\":128,"
+      "\"mamba_num_heads\":128,\"mamba_head_dim\":64,\"n_groups\":8,\"ssm_state_size\":128,"
+      "\"conv_kernel\":4,\"n_routed_experts\":512,\"num_experts_per_tok\":9,"
+      "\"moe_intermediate_size\":2688,\"moe_shared_expert_intermediate_size\":5376,"
+      "\"moe_latent_size\":1024,\"n_shared_experts\":1,\"routed_scaling_factor\":5.0,"
+      "\"norm_topk_prob\":true,\"layer_norm_epsilon\":1e-5,\"use_conv_bias\":true,"
+      "\"eos_token_id\":2,\"hybrid_override_pattern\":\"ME*E\","
+      "\"block_configs\":[{},"
+      "{\"ffn\":{\"n_routed_experts\":256,\"num_experts_per_tok\":6,\"moe_intermediate_size\":1920}},"
+      "{},{\"ffn\":{\"n_routed_experts\":512,\"num_experts_per_tok\":9,\"moe_intermediate_size\":2688}}],"
+      "\"quantization\":{\"group_size\":64,\"bits\":4}}";
+  assert(!qd_ops_register() && !qd_affine_register());
+  for (int which = 0; which < 2; ++which) {
+    const char *name = which ? "nemotron-bolt-74b" : "nemotron-super-120b";
+    const char *dir = config(name, which ? bolt : super_vl);
+    nh_graph *g = calloc(1, sizeof *g);
+    assert(g && !nh_config_load(dir, &g->c, error, sizeof error));
+    remove_config(name);
+    g->capacity = 8192;
+    g->split = 1;
+    g->io_ids = g->dummy = g->logits = g->winners = g->token = STATE;
+    nh_graph_shape(g);
+    if (which) {
+      // Simulate NVFP4 experts on Bolt layer 1 (heterogeneous width 1920).
+      g->layer[1].fc1.bits = QD_TYPE_GGML + 40u;
+      g->layer[1].fc2.bits = QD_TYPE_GGML + 40u;
+      g->layer[1].fc1.group = g->layer[1].fc2.group = 0;
+    }
+    backend b = {0};
+    g->scratch = (qd_scratch_pool){.create = count_buffer, .context = &b, .lowest_handle = 1};
+    uint32_t count = 0;
+    assert(!nh_graph_forward(g, 0, 1, 1, ops, NH_MAX_OPS, &count));
+    assert(g->cut_count == g->c.n_moe);
+    for (uint32_t i = 0; i < g->cut_count; ++i)
+      assert(g->cut_is_step[i] == 1);
+    assert(!nh_graph_forward(g, 0, 32, 1, ops, NH_MAX_OPS, &count));
+    assert(g->cut_count == g->c.n_moe);
+    if (which) {
+      // Layer 1 has smaller width (1920 < 2688): uses per-slot NVFP4 kernel with slot_elems.
+      assert(g->cut_is_step[0] == 1 && g->cut_is_step[1] == 0);
+      int saw_nvfp4_fc1 = 0;
+      for (uint32_t i = 0; i < count; ++i)
+        if (!strcmp(ops[i].kernel, "nh_moe_fc1_nvfp4") && ops[i].params[3] == 2688u * 1024u)
+          saw_nvfp4_fc1 = 1;
+      assert(saw_nvfp4_fc1);
+    } else {
+      for (uint32_t i = 0; i < g->cut_count; ++i)
+        assert(g->cut_is_step[i] == 0);
+    }
+    assert(!nh_graph_rollback(g, 2, ops, NH_MAX_OPS, &count));
+    assert(g->cut_count == 0);
+    qd_scratch_free(&g->scratch);
+    free(g);
+  }
+}
+
 int main(void) {
   assert(mkdtemp(root));
   nemotron_h();
+  nemotron_h_large();
   // Before the pool reused larger buffers: 1,313,920 and 374,229,632 bytes
   // (Qwen3.5 4B), 1,645,696 and 466,426,496 bytes (Dust 9B).
   qwen35_family("qwen35-4b", 2560, 9216, 1, 2264064, 306456576); // Qwen3.5 4B
   qwen35_family("dust-9b", 4096, 12288, 0, 2565120, 381960192);  // Dust 9B
   qwen35_exl3_moe();
+  qwen35_large_moe();
   sabi_loopres();
   inkling2();
   assert(!rmdir(root));

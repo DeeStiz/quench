@@ -9,6 +9,7 @@
 #include "adapter.h"
 #include "block_draft.h"
 #include "expert_layer.h"
+#include "moe_experts.h"
 #include "qwen35.h"
 #include "layer_ops.h"
 #include "step_ops.h"
@@ -30,7 +31,7 @@ typedef struct {
   qd_matrix shared_gate;    // one sigmoid gate per token
   qd_expert_layer experts;
   // GatedDeltaNet
-  qd_matrix qkv, z, a, b, out;
+  qd_matrix qkv, z, a, b, qkvz, ba, out;
   uint32_t a_log, dt_bias, conv_w, gnorm;
   // Attention
   qd_matrix q, k, v, o;
@@ -64,6 +65,12 @@ struct q35_forward {
   // Decode steps and verify blocks take the src/step_ops.metal kernels
   // (needs q35_forward_steps). Off: the kernels of a one-row prefill chunk.
   int step;
+  int fused_qkvz, fused_ba; // Qwen3-Next fused GDN input projections
+  // SSD-paged experts: split each MoE layer between route/plan and expert matmuls.
+  int split, step_mode;
+  uint32_t last_rows, cut_count;
+  uint32_t cuts[Q35_MAX_LAYERS], cut_layer[Q35_MAX_LAYERS];
+  uint32_t expert_ids, expert_owner, expert_runs;
 
   qd_matrix embed, head, loop_proj;
   uint32_t exl3_input, exl3_product; // FP32, shared by the row projections
@@ -136,5 +143,10 @@ static inline block_draft_target q35_draft_target(const q35_config *c) {
 // nothing (the next block overwrites the rejected positions).
 int q35_forward_rollback(q35_forward *f, uint32_t keep, qd_op *ops, uint32_t max_ops,
                          uint32_t *out_count);
+
+// Describe the SSD-paged routed expert banks of a Qwen3.5 / Qwen3-Next MoE
+// checkpoint (prefix NULL probes the checkpoint for its model prefix).
+int q35_moe_map(const q35_config *c, const struct qd_checkpoint *ck, const char *prefix,
+                qd_moe_map *m, char *error, size_t size);
 
 #endif

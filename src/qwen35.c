@@ -28,9 +28,12 @@
 #include "block_draft_run.h"
 #include "copy_draft.h"
 #include "exl3.h"
+#include "expert_store.h"
 #include "graph_cache.h"
 #include "hardware.h"
 #include "logit_sampler.h"
+#include "model_plan.h"
+#include "moe_experts.h"
 #include "muse_glimmer_graph.h"
 #include "qwen35_forward.h"
 #include "conversation_park.h"
@@ -49,7 +52,7 @@
 #include <unistd.h>
 
 enum {
-  Q35_VARIANTS = 64,
+  Q35_VARIANTS = 192,
   Q35_SPAN_LIMIT = 1u << 30,
 };
 
@@ -86,6 +89,8 @@ typedef struct {
   qd_op *ops;
   qd_graph_cache cache;
   double gpu_seconds;
+  qd_moe_map experts;
+  qd_expert_store *store;
 
   uint32_t *chunks;
   double *chunk_s;
@@ -147,13 +152,53 @@ static int copy_tensors(q35_engine *e, int fd, const span_entry *list, uint32_t 
   return st;
 }
 
+static int keep_non_paged_expert(const char *name) {
+  return !strstr(name, ".mtp.") && !strstr(name, ".mlp.switch_mlp.");
+}
+
+static int expert_buffer(void *context, uint64_t bytes, uint32_t *handle, void **data) {
+  (void)context;
+  int h = stage_buffer(bytes);
+  if (h < 0)
+    return -1;
+  void *p = stage_data((unsigned)h);
+  if (!p)
+    return -1;
+  *handle = (uint32_t)h;
+  *data = p;
+  return 0;
+}
+
+static int open_experts(q35_engine *e, const char *directory) {
+  qd_checkpoint *owned = NULL;
+  const qd_checkpoint *ck = e->m.checkpoint;
+  if (!ck && !(owned = qd_checkpoint_open(directory, e->f.error, sizeof e->f.error)))
+    return -1;
+  int st = q35_moe_map(&e->f.c, ck ? ck : owned, e->m.prefix, &e->experts, e->f.error,
+                       sizeof e->f.error);
+  qd_checkpoint_close(owned);
+  if (st)
+    return -1;
+  if (!e->experts.files.layers)
+    return fail(e->f.error, sizeof e->f.error, "Qwen3.5 checkpoint has no paged experts");
+  qd_expert_host host = {.context = e, .buffer = expert_buffer};
+  e->store = qd_expert_store_open(&e->experts.files, e->options.expert_bytes, &host, e->f.error,
+                                  sizeof e->f.error);
+  return e->store ? 0 : -1;
+}
+
 // The shared binder reads packed GGUF and EXL3 arrays in their file layout.
 static int bind_checkpoint(q35_engine *e) {
   const q35_manifest *m = &e->m;
-  e->weights = e->f.c.exl3 ? qd_weights_bind_selected(m->checkpoint, QD_BACKBONE, q35_exl3_keep,
-                                                      e->f.error, sizeof e->f.error)
-                           : qd_weights_bind_packed(m->checkpoint, QD_BACKBONE,
-                                                    e->f.error, sizeof e->f.error);
+  e->weights = e->f.c.exl3
+                   ? qd_weights_bind_selected(m->checkpoint, QD_BACKBONE, q35_exl3_keep,
+                                              e->f.error, sizeof e->f.error)
+                   : e->store
+                         ? qd_weights_bind_selected(m->checkpoint, QD_BACKBONE,
+                                                    keep_non_paged_expert, e->f.error,
+                                                    sizeof e->f.error)
+                         : qd_weights_bind_packed(m->checkpoint, QD_BACKBONE, e->f.error,
+                                                  sizeof e->f.error);
   if (!e->weights)
     return -1;
   for (uint32_t i = 0; i < qd_weights_count(e->weights); ++i) {
@@ -189,7 +234,8 @@ static int bind_weights(q35_engine *e, const char *directory) {
   for (uint32_t f = 0; f < m->file_count && !st; ++f) {
     uint32_t n = 0;
     for (uint32_t i = 0; i < m->count; ++i)
-      if (m->tensors[i].file == f && m->tensors[i].role)
+      if (m->tensors[i].file == f && m->tensors[i].role &&
+          (!e->store || !strstr(m->tensors[i].name, ".mlp.switch_mlp.")))
         list[n++] = (span_entry){i, m->tensors[i].offset, m->tensors[i].bytes};
     if (!n)
       continue;
@@ -312,6 +358,23 @@ static int bind_roles(q35_engine *e) {
         char stem[160];
         snprintf(stem, sizeof stem, "%slayers.%u.", P, l);
         err = qd_expert_bind_exl3(e->weights, stem, &L->experts, e->f.error, sizeof e->f.error);
+      } else if (e->store) {
+        err = M(experts.router, "mlp.gate.weight");
+        if (!err) {
+          static const char *const parts[] = {"gate_proj", "up_proj", "down_proj"};
+          qd_matrix *banks[] = {&L->experts.gate, &L->experts.up, &L->experts.down};
+          for (int p = 0; p < 3 && !err; ++p) {
+            char name[256];
+            snprintf(name, sizeof name, "%slayers.%u.mlp.switch_mlp.%s.weight", P, l, parts[p]);
+            const q35_tensor *t = q35_manifest_find(&e->m, name);
+            if (!t || !t->role)
+              err = fail(e->f.error, sizeof e->f.error, "missing Qwen3.5 tensor %s", name);
+            else
+              *banks[p] = (qd_matrix){.bits = t->bits, .group = c->quant_group};
+          }
+          if (!err)
+            qd_moe_bind_layer(e->store, &e->experts, l, &L->experts);
+        }
       } else
         err = M(experts.router, "mlp.gate.weight") ||
               M(experts.gate, "mlp.switch_mlp.gate_proj.weight") ||
@@ -327,10 +390,12 @@ static int bind_roles(q35_engine *e) {
     if (err)
       break;
     if (c->kind[l] == 'L')
-      err = M(qkv, "linear_attn.in_proj_qkv.weight") ||
-            M(z, "linear_attn.in_proj_z.weight") ||
-            M(a, "linear_attn.in_proj_a.weight") ||
-            M(b, "linear_attn.in_proj_b.weight") ||
+      err = (e->m.fused_qkvz ? M(qkvz, "linear_attn.in_proj_qkvz.weight")
+                             : (M(qkv, "linear_attn.in_proj_qkv.weight") ||
+                                M(z, "linear_attn.in_proj_z.weight"))) ||
+            (e->m.fused_ba ? M(ba, "linear_attn.in_proj_ba.weight")
+                           : (M(a, "linear_attn.in_proj_a.weight") ||
+                              M(b, "linear_attn.in_proj_b.weight"))) ||
             bind_decay(e, &L->a_log, l) || W(dt_bias, "linear_attn.dt_bias") ||
             W(conv_w, "linear_attn.conv1d.weight") ||
             W(gnorm, "linear_attn.norm.weight") ||
@@ -527,7 +592,41 @@ static int overlay(q35_forward *f, uint32_t xa, uint32_t start, uint32_t rows) {
 
 // ---- Saved graph variants (src/graph_cache.c) -------------------------------
 
+static int run_split_ops(q35_engine *e, const qd_op *ops, uint32_t count) {
+  const q35_forward *f = &e->f;
+  uint32_t rows = f->last_rows;
+  for (uint32_t c = 0; c <= f->cut_count; ++c) {
+    uint32_t start = c ? f->cuts[c - 1u] : 0u;
+    uint32_t end = c < f->cut_count ? f->cuts[c] : count;
+    if (qd_graph_cache_run(&e->cache, ops + start, end - start, &e->gpu_seconds, e->f.error,
+                           sizeof e->f.error))
+      return -1;
+    if (c == f->cut_count)
+      break;
+    uint32_t layer = f->cut_layer[c];
+    if (f->step_mode) {
+      uint32_t *ids = stage_data(f->expert_ids);
+      if (!ids || qd_moe_load_step(e->store, &e->experts, layer, ids, rows * f->c.top_k,
+                                   e->f.error, sizeof e->f.error))
+        return -1;
+    } else {
+      uint32_t *owner = stage_data(f->expert_owner);
+      const uint32_t *runs = stage_data(f->expert_runs);
+      uint32_t max_runs = qd_expert_runs(rows * f->c.top_k, f->c.experts);
+      if (!owner || !runs ||
+          qd_moe_load_chunk(e->store, &e->experts, layer, owner, runs, max_runs, e->f.error,
+                            sizeof e->f.error))
+        return -1;
+      if (c + 1u < f->cut_count && rows * f->c.top_k >= f->c.experts)
+        (void)qd_expert_store_ahead(e->store, f->cut_layer[c + 1u]);
+    }
+  }
+  return 0;
+}
+
 static int submit_ops(q35_engine *e, const qd_op *ops, uint32_t count) {
+  if (e->store && e->f.cut_count)
+    return run_split_ops(e, ops, count);
   return qd_graph_cache_run(&e->cache, ops, count, &e->gpu_seconds, e->f.error,
                             sizeof e->f.error);
 }
@@ -565,7 +664,7 @@ static int build_step(void *engine, uint32_t pos, qd_op *ops, uint32_t *count) {
 // the alternate command-buffer slot.
 static int run_row_pipelined(q35_engine *e, uint32_t id, int has_next,
                              qd_step_pipeline *p, uint32_t *next) {
-  if (e->f.vision || stage_profiling()) {
+  if (e->f.vision || e->store || stage_profiling()) {
     qd_step_discard(p);
     return run_rows(e, &id, 1, Q35_STEP, next);
   }
@@ -1348,6 +1447,8 @@ static void q35_close(qd_adapter *a) {
   qd_copy_free(&e->copier);
   free(e->history);
   qd_park_free(&e->park);
+  qd_expert_store_close(e->store);
+  qd_moe_map_free(&e->experts);
   if (e->session)
     qd_stage_session_return(e->session);
   else if (e->opened)
@@ -1547,6 +1648,10 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
               e->f.c.head_dim);
   e->f.matrix_prefill = matrix_prefill(ace);
   e->f.step = q35_forward_steps(&e->f);
+  e->f.fused_qkvz = e->m.fused_qkvz;
+  e->f.fused_ba = e->m.fused_ba;
+  e->f.split = options->expert_bytes && options->expert_bytes != QD_EXPERTS_ALL &&
+               e->f.c.experts && !e->f.c.exl3;
   // EXL3 uses the same slot-order projections for a single token and a verify block.
   if (!st && e->f.c.experts && !e->f.c.exl3 && e->copier.gram && !e->f.step)
     st = fail(e->f.error, sizeof e->f.error, "Qwen3.5 MoE copied drafts require decode kernels");
@@ -1590,8 +1695,9 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
     st = fail(e->f.error, sizeof e->f.error, "invalid or mismatched QUENCH_DRAFT_COSTS for Qwen3.5");
   double t0 = now();
   if (!st)
-    st = bind_weights(e, directory) || bind_roles(e) ||
-         (ace && loop_constants(e)) || (drafting && bind_draft(e)) || alloc_state(e);
+    st = (e->f.split && open_experts(e, directory)) || bind_weights(e, directory) ||
+         bind_roles(e) || (ace && loop_constants(e)) || (drafting && bind_draft(e)) ||
+         alloc_state(e);
   if (st) {
     fail(error, error_size, "%s", e->f.error);
     q35_close((qd_adapter *)e);

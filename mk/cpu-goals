@@ -67,6 +67,7 @@ inkling2-config-test
 inkling2-park-test
 nemotron-h-park-test
 qwen35-formats-test
+qwen4-exp-test
 conversation-park-test
 nemochonk-park-test
 provider-policy-test
@@ -184,6 +185,7 @@ chat-template-models-test
 weight-read-test
 file-cache-lint-test
 expert-store-test
+moe-experts-test
 
 tile-policy-test
 hardware-matrix-test

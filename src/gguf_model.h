@@ -60,11 +60,13 @@ typedef struct {
   // for layer_names, and plain `to` for draft_names. NULL without any.
   const char *draft_layers;
   const qd_gguf_name *draft_names;
+  const qd_gguf_name *(*layer_names_for)(const qg_file *g); // optional override of layer_names
   json_t *(*config)(const qg_file *g); // as in config.json; NULL when out of memory
 } qd_gguf_family;
 
 extern const qd_gguf_family qd_gguf_qwen3, qd_gguf_qwen3moe, qd_gguf_qwen35, qd_gguf_qwen35moe,
-    qd_gguf_qwen4, qd_gguf_muse_glimmer, qd_gguf_nemochonk;
+    qd_gguf_qwen3next, qd_gguf_qwen4, qd_gguf_muse_glimmer, qd_gguf_nemochonk,
+    qd_gguf_nemotron_h_moe;
 
 // The model's GGUF file in a folder, by name; of a split model, the first.
 // 0 when there is none. 1 with error set when Quench can't tell which it is.

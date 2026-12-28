@@ -926,6 +926,105 @@ static void test_ngrams(void) {
   qd_checkpoint_close(c);
 }
 
+static void test_nvfp4_and_nemotron_h(void) {
+  // 1. Bit-exact NVFP4 block unpack: 4 sub-blocks of 16 weights (36 bytes).
+  // d[0]=0x38 (UE4M3 exp=7, man=0 -> 2^-1 = 0.5x of doubled E2M1 -> exact E2M1 values).
+  // d[1]=0x00 -> all zeros. d[2]=0x7F (NaN) -> all zeros.
+  // d[3]=0x04 (subnormal exp=0, man=4 -> 4 * 2^-10 = 2^-8).
+  uint8_t blk[36] = {0};
+  blk[0] = 0x38;
+  blk[1] = 0x00;
+  blk[2] = 0x7F;
+  blk[3] = 0x04;
+  for (int i = 0; i < 8; ++i) {
+    blk[4 + i] = (uint8_t)(i | ((i + 8) << 4));      // sub-block 0: codes 0..7 low, 8..15 high
+    blk[12 + i] = 0x77;                              // sub-block 1: scale 0 -> 0
+    blk[20 + i] = 0x77;                              // sub-block 2: NaN -> 0
+    blk[28 + i] = 0xF7;                              // sub-block 3: +12 low, -12 high
+  }
+  uint16_t out[64] = {0};
+  assert(!qd_ggml_unpack(QG_TYPE_NVFP4, blk, 64, out));
+  static const float e2m1[16] = {0, 0.5f, 1, 1.5f, 2, 3, 4, 6, 0, -0.5f, -1, -1.5f, -2, -3, -4, -6};
+  for (int i = 0; i < 16; ++i)
+    assert(fabsf(widen(out[i]) - e2m1[i]) < 1e-6f);
+  for (int i = 16; i < 48; ++i)
+    assert(widen(out[i]) == 0.0f);
+  for (int i = 0; i < 8; ++i) {
+    assert(fabsf(widen(out[48 + i]) - 12.0f * (1.0f / 256.0f)) < 1e-4f);
+    assert(fabsf(widen(out[56 + i]) + 12.0f * (1.0f / 256.0f)) < 1e-4f);
+  }
+
+  // 2. End-to-end nemotron_h_moe GGUF with Mamba + Attention + LatentMoE + NVFP4 + tekken.
+  const char *dir = folder("nemotron-h");
+  writer w = new_writer("nemotron_h_moe");
+  set_text(&w, "general.type", "model");
+  set_int(&w, "nemotron_h_moe.block_count", 3);
+  set_int(&w, "nemotron_h_moe.embedding_length", 128);
+  set_int(&w, "nemotron_h_moe.ssm.conv_kernel", 4);
+  set_int(&w, "nemotron_h_moe.ssm.state_size", 128);
+  set_int(&w, "nemotron_h_moe.ssm.group_count", 1);
+  set_int(&w, "nemotron_h_moe.ssm.time_step_rank", 4);
+  set_int(&w, "nemotron_h_moe.ssm.inner_size", 256);
+  set_float(&w, "nemotron_h_moe.attention.layer_norm_rms_epsilon", 1e-5f);
+  set_int(&w, "nemotron_h_moe.expert_count", 4);
+  set_int(&w, "nemotron_h_moe.expert_used_count", 2);
+  set_int(&w, "nemotron_h_moe.expert_feed_forward_length", 64);
+  set_int(&w, "nemotron_h_moe.expert_shared_feed_forward_length", 128);
+  set_int(&w, "nemotron_h_moe.moe_latent_size", 64);
+  set_float(&w, "nemotron_h_moe.expert_weights_scale", 2.5f);
+  set_int(&w, "nemotron_h_moe.attention.key_length", 128);
+  set_int(&w, "nemotron_h_moe.attention.value_length", 128);
+  set_list(&w, "nemotron_h_moe.attention.head_count", QG_META_UINT32, 3);
+  put32(&w.settings, 0), put32(&w.settings, 2), put32(&w.settings, 0);
+  set_list(&w, "nemotron_h_moe.attention.head_count_kv", QG_META_UINT32, 3);
+  put32(&w.settings, 0), put32(&w.settings, 1), put32(&w.settings, 0);
+  set_list(&w, "nemotron_h_moe.feed_forward_length", QG_META_UINT32, 3);
+  put32(&w.settings, 0), put32(&w.settings, 0), put32(&w.settings, 64);
+  add_tokenizer(&w, "tekken");
+
+  uint64_t emb_b = 0, fc_b = 0;
+  uint8_t *emb = fill(QG_TYPE_NVFP4, 128 * VOCAB, &emb_b);
+  uint8_t *fc = fill(QG_TYPE_NVFP4, 64 * 64 * 4, &fc_b);
+  float ssm_a[4] = {-1.0f, -2.0f, -4.0f, -8.0f};
+  tensor(&w, "token_embd.weight", QG_TYPE_NVFP4, 128, VOCAB, emb, emb_b);
+  tensor(&w, "output.weight", QG_TYPE_NVFP4, 128, VOCAB, emb, emb_b);
+  tensor(&w, "output_norm.weight", QG_TYPE_F32, 0, 128, NULL, 128 * 4);
+  tensor(&w, "blk.0.attn_norm.weight", QG_TYPE_F32, 0, 128, NULL, 128 * 4);
+  tensor(&w, "blk.0.ssm_a", QG_TYPE_F32, 0, 4, ssm_a, sizeof ssm_a);
+  tensor(&w, "blk.1.attn_norm.weight", QG_TYPE_F32, 0, 128, NULL, 128 * 4);
+  tensor(&w, "blk.2.attn_norm.weight", QG_TYPE_F32, 0, 128, NULL, 128 * 4);
+  tensor(&w, "blk.2.ffn_latent_down.weight", QG_TYPE_NVFP4, 128, 64, emb, 128 / 64 * 36 * 64);
+  tensor(&w, "blk.2.ffn_latent_up.weight", QG_TYPE_NVFP4, 64, 128, emb, 64 / 64 * 36 * 128);
+  bank_tensor(&w, "blk.2.ffn_up_exps.weight", QG_TYPE_NVFP4, 64, 64, 4, fc, fc_b);
+  bank_tensor(&w, "blk.2.ffn_down_exps.weight", QG_TYPE_NVFP4, 64, 64, 4, fc, fc_b);
+  finish(&w, in("nemotron-h", "a.gguf"));
+  free(emb);
+  free(fc);
+
+  qd_checkpoint *c = qd_checkpoint_open(dir, g_error, sizeof g_error);
+  if (!c) {
+    fprintf(stderr, "nemotron-h open: %s\n", g_error);
+    assert(0);
+  }
+  const qd_tensor *t = find(c, "backbone.layers.2.mixer.switch_mlp.fc1.weight");
+  assert(t->dtype == QD_TYPE_GGML + QG_TYPE_NVFP4 && t->in_place && t->rows == 4 && t->columns == 64);
+  assert(find(c, "backbone.layers.2.mixer.fc1_latent_proj.weight")->dtype == QD_TYPE_GGML + QG_TYPE_NVFP4);
+  uint16_t *alog = read_tensor(c, dir, "backbone.layers.0.mixer.A_log");
+  assert(fabsf(widen(alog[0]) - 0.0f) < 1e-3f);
+  assert(fabsf(widen(alog[1]) - logf(2.0f)) < 2e-2f);
+  free(alog);
+  json_error_t je;
+  json_t *cfg = qd_load_model_json(in("nemotron-h", "config.json"), 0, &je);
+  assert(cfg && !strcmp(json_string_value(json_object_get(cfg, "model_type")), "nemotron_h"));
+  assert(!strcmp(json_string_value(json_object_get(cfg, "hybrid_override_pattern")), "M*E"));
+  assert(json_integer_value(json_object_get(cfg, "moe_latent_size")) == 64);
+  json_decref(cfg);
+  qt_tokenizer *tok = qt_open(dir, g_error, sizeof g_error);
+  assert(tok != NULL);
+  qt_free(tok);
+  qd_checkpoint_close(c);
+}
+
 int main(void) {
   assert(mkdtemp(g_root));
   test_settings();
@@ -941,15 +1040,17 @@ int main(void) {
   test_qwen4();
   test_qwen4_affine();
   test_ngrams();
+  test_nvfp4_and_nemotron_h();
   static const char *const files[] = {
       "plain/Some-Model.gguf", "packed/a.gguf", "affine/a.gguf", "beside/model.gguf", "beside/mmproj-model.gguf",
       "beside/draft.gguf", "beside/other.gguf", "split/m-00001-of-00002.gguf",
       "split/m-00002-of-00002.gguf", "settings-first/m-00001-of-00002.gguf",
       "settings-first/m-00002-of-00002.gguf", "unknown/a.gguf", "other/a.gguf", "rules/a.gguf",
-      "qwen4/a.gguf", "qwen4-affine/a.gguf", "ngrams/a.gguf", "nemochonk/a.gguf", "banks/a.gguf", "values"};
+      "qwen4/a.gguf", "qwen4-affine/a.gguf", "ngrams/a.gguf", "nemochonk/a.gguf", "banks/a.gguf",
+      "nemotron-h/a.gguf", "values"};
   static const char *const folders[] = {"plain", "packed", "affine", "beside", "split", "unknown", "settings-first",
                                         "other", "empty", "rules", "qwen4", "qwen4-affine", "ngrams",
-                                        "nemochonk", "banks"};
+                                        "nemochonk", "banks", "nemotron-h"};
   for (size_t i = 0; i < sizeof files / sizeof *files; ++i)
     assert(!unlink(in(files[i], "")));
   for (size_t i = 0; i < sizeof folders / sizeof *folders; ++i)

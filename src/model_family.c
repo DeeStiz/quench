@@ -73,9 +73,12 @@ static const qd_model_family k_families[] = {
         .max_positions = 262144,
         .name = "nemotron_h",
         .display_name = "Nemotron-H",
-        MATCHES({"nemotron_h", NULL, NULL}),
+        MATCHES({"nemotron_h", NULL, NULL}, {"nemotron_h_puzzle", NULL, NULL},
+                {"nemotron_h_omni", "nemotron_h", NULL},
+                {"nemotron_h_omni", "nemotron_h_puzzle", NULL}),
         .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING | QD_CAP_REPETITION |
-                        QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_PARK_DISK | QD_CAP_NVFP4 | QD_CAP_COPIES,
+                        QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_PARK_DISK | QD_CAP_NVFP4 |
+                        QD_CAP_COPIES | QD_CAP_SSD_EXPERTS,
         .tokenizer_quirks = QD_TOK_NEMOTRON_H,
     },
     {
@@ -86,10 +89,11 @@ static const qd_model_family k_families[] = {
         MATCHES({"qwen3_5", NULL, NULL}, {"qwen3_5_text", NULL, NULL},
                 {NULL, "qwen3_5_text", NULL},
                 {"qwen3_5_moe", "qwen3_5_moe_text", "Qwen3_5MoeForConditionalGeneration"},
-                {"qwen3_5_moe_text", QD_ABSENT, "Qwen3_5MoeForCausalLM"}),
+                {"qwen3_5_moe_text", QD_ABSENT, "Qwen3_5MoeForCausalLM"},
+                {"qwen3_next", QD_ABSENT, "Qwen3NextForCausalLM"}),
         .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING | QD_CAP_REPETITION | QD_CAP_REUSE |
                         QD_CAP_PARK | QD_CAP_PARK_DISK | QD_CAP_IMAGE | QD_CAP_LOOP_DEPTH | QD_CAP_COPIES |
-                        QD_CAP_NVFP4 | QD_CAP_DFLASH,
+                        QD_CAP_NVFP4 | QD_CAP_DFLASH | QD_CAP_SSD_EXPERTS,
         .dflash_min_rows = 2,
         .dflash_max_rows = 8, // Q35_VERIFY_ROWS
     },
@@ -155,7 +159,7 @@ static const qd_model_family k_families[] = {
         .architecture = "Qwen3ForCausalLM",
         .engine = QD_ENGINE_DECODER,
         .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING | QD_CAP_REPETITION |
-                        QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_COPIES,
+                        QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_COPIES | QD_CAP_SSD_EXPERTS,
     },
     {
         .arch = QD_ARCH_LLAMA,
@@ -175,7 +179,7 @@ static const qd_model_family k_families[] = {
         .architecture = "Glm4MoeLiteForCausalLM",
         .engine = QD_ENGINE_DECODER,
         .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING | QD_CAP_REPETITION |
-                        QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_COPIES,
+                        QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_COPIES | QD_CAP_SSD_EXPERTS,
     },
     {
         .arch = QD_ARCH_GPT_OSS,
@@ -185,7 +189,28 @@ static const qd_model_family k_families[] = {
         .architecture = "GptOssForCausalLM",
         .engine = QD_ENGINE_DECODER,
         .capabilities = QD_CAP_CHAT | QD_CAP_SAMPLING | QD_CAP_REPETITION |
-                        QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_COPIES,
+                        QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_COPIES | QD_CAP_SSD_EXPERTS,
+    },
+    {
+        .arch = QD_ARCH_MISTRAL4,
+        .name = "mistral4",
+        .display_name = "Mistral Small 4",
+        MATCHES({"mistral3", "mistral4", "Mistral3For" "ConditionalGeneration"},
+                {"mistral4", QD_ABSENT, "Mistral4ForCausalLM"}),
+        .engine = QD_ENGINE_DECODER,
+        .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING | QD_CAP_REPETITION |
+                        QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_COPIES | QD_CAP_SSD_EXPERTS,
+        .tokenizer_quirks = QD_TOK_TEKKEN,
+    },
+    {
+        .arch = QD_ARCH_QWEN4_EXP,
+        .max_positions = 262144,
+        .name = "qwen4_exp",
+        .display_name = "Qwen4-Exp",
+        MATCHES({"qwen4_exp", NULL, NULL}, {NULL, "qwen4_exp_text", NULL},
+                {"qwen4_exp_text", NULL, NULL}),
+        .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING | QD_CAP_REPETITION |
+                        QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_NVFP4 | QD_CAP_SSD_EXPERTS,
     },
 };
 
@@ -247,6 +272,8 @@ static int names_class(const json_t *config, const char *want) {
 
 static void types_of(const json_t *config, const char **mt, const char **tmt) {
   json_t *tc = json_object_get(config, "text_config");
+  if (!json_is_object(tc))
+    tc = json_object_get(config, "llm_config");
   *mt = json_string_value(json_object_get(config, "model_type"));
   *tmt = json_is_object(tc)
              ? json_string_value(json_object_get(tc, "model_type"))

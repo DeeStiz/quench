@@ -91,7 +91,7 @@ int qd_expert_take_chunk(qd_expert_work *w, const qd_expert_shape *e, qd_scratch
 void qd_expert_plan(qd_graph *g, uint32_t ids, uint32_t pos, uint32_t owner, uint32_t runs,
                     uint32_t source, uint32_t slots, uint32_t experts, uint32_t top_k) {
   EMIT(g, "expert_plan", B(ids, pos, owner, runs, source), B(slots, experts, top_k), 1, 1, 1,
-       QD_EXPERTS_MAX);
+       256);
 }
 
 void qd_expert_combine(qd_graph *g, uint32_t packed, uint32_t pos, uint32_t weights, uint32_t out,
@@ -110,7 +110,7 @@ static void route(qd_graph *g, const qd_expert_shape *e, const qd_expert_layer *
     return;
   }
   EMIT(g, "expert_route", B(w->scores, l->bias, w->ids, w->weights),
-       B(e->experts, e->top_k, qd_f32_bits(e->scale)), 1, rows, 1, QD_EXPERTS_MAX);
+       B(e->experts, e->top_k, qd_f32_bits(e->scale)), 1, rows, 1, 256);
 }
 
 // Affine and ggml banks use step_products.h and the gathered projections
@@ -139,14 +139,18 @@ static expert_products products(qd_graph *g, const qd_expert_shape *e,
   return (expert_products){kernels[gate][chunk].glu, kernels[down][chunk].down};
 }
 
-void qd_expert_step(qd_graph *g, const qd_expert_shape *e, const qd_expert_layer *l,
-                    const qd_expert_work *w, const qd_step *s) {
+void qd_expert_step_route(qd_graph *g, const qd_expert_shape *e, const qd_expert_layer *l,
+                          const qd_expert_work *w, const qd_step *s) {
+  qd_step_project(g, s, l->router, w->scores, e->experts);
+  route(g, e, l, w, s->rows);
+}
+
+void qd_expert_step_run(qd_graph *g, const qd_expert_shape *e, const qd_expert_layer *l,
+                        const qd_expert_work *w, const qd_step *s) {
   uint32_t H = e->hidden, F = e->inter, K = e->top_k;
   expert_products ops = products(g, e, l, 0);
   if (g->failed)
     return;
-  qd_step_project(g, s, l->router, w->scores, e->experts);
-  route(g, e, l, w, s->rows);
   EMIT(g, ops.glu,
        B(s->scaled, s->squares, w->ids, l->gate.weight, l->gate.scales, l->gate.biases,
          l->up.weight, l->up.scales, l->up.biases, w->mid),
@@ -156,6 +160,12 @@ void qd_expert_step(qd_graph *g, const qd_expert_shape *e, const qd_expert_layer
        B(F, H, K, l->down.group), up(H, 8), s->rows, 1, 128);
 }
 
+void qd_expert_step(qd_graph *g, const qd_expert_shape *e, const qd_expert_layer *l,
+                    const qd_expert_work *w, const qd_step *s) {
+  qd_expert_step_route(g, e, l, w, s);
+  qd_expert_step_run(g, e, l, w, s);
+}
+
 static void exl3_slots(qd_graph *g, const qd_expert_work *w, qd_matrix m, uint32_t offsets,
                        uint32_t x, uint32_t y, uint32_t K, uint32_t N, uint32_t slots,
                        uint32_t expand) {
@@ -163,6 +173,31 @@ static void exl3_slots(qd_graph *g, const qd_expert_work *w, qd_matrix m, uint32
   EMIT(g, "exl3_expert_product", B(w->rot, m.weight, w->ids, offsets, w->dots), B(K, N),
        N / 16, slots, 1, 128);
   EMIT(g, "exl3_expert_output", B(w->dots, m.biases, w->ids, y), B(N), N / 128, slots, 1, 128);
+}
+
+void qd_expert_chunk_route(qd_graph *g, const qd_expert_shape *e, const qd_expert_layer *l,
+                           const qd_expert_work *w, uint32_t x, uint32_t rows) {
+  uint32_t slots = rows * e->top_k;
+  qd_matrix_project(g, x, l->router, w->scores, e->hidden, e->experts, rows, 0, e->experts, 0);
+  route(g, e, l, w, rows);
+  qd_expert_plan(g, w->ids, w->pos, w->owner, w->runs, w->source, slots, e->experts, e->top_k);
+}
+
+void qd_expert_chunk_run(qd_graph *g, const qd_expert_shape *e, const qd_expert_layer *l,
+                         const qd_expert_work *w, uint32_t x, uint32_t rows) {
+  uint32_t H = e->hidden, F = e->inter, slots = rows * e->top_k;
+  expert_products ops = products(g, e, l, 1);
+  if (g->failed)
+    return;
+  uint32_t packed = qd_expert_rows(slots, e->experts), runs = qd_expert_runs(slots, e->experts);
+  EMIT(g, ops.glu,
+       B(x, l->gate.weight, l->gate.scales, l->gate.biases, w->mid, w->owner, w->runs,
+         l->up.weight, l->up.scales, l->up.biases, w->source),
+       B(H, F, packed, l->gate.group, 2, 1), F / (e->mxfp4 ? 64u : 32u), runs, 1, 128);
+  EMIT(g, ops.down,
+       B(w->mid, l->down.weight, l->down.scales, l->down.biases, w->packed, w->owner, w->runs),
+       B(F, H, packed, l->down.group, 2, 1), H / 64u, runs, 1, 128);
+  qd_expert_combine(g, w->packed, w->pos, w->weights, w->out, H, e->top_k, rows);
 }
 
 void qd_expert_chunk(qd_graph *g, const qd_expert_shape *e, const qd_expert_layer *l,
@@ -180,19 +215,6 @@ void qd_expert_chunk(qd_graph *g, const qd_expert_shape *e, const qd_expert_laye
          up(rows * (H / 4), 256), 1, 1, 256);
     return;
   }
-  expert_products ops = products(g, e, l, 1);
-  if (g->failed)
-    return;
-  uint32_t packed = qd_expert_rows(slots, e->experts), runs = qd_expert_runs(slots, e->experts);
-  qd_matrix_project(g, x, l->router, w->scores, H, e->experts, rows, 0, e->experts, 0);
-  route(g, e, l, w, rows);
-  qd_expert_plan(g, w->ids, w->pos, w->owner, w->runs, w->source, slots, e->experts, e->top_k);
-  EMIT(g, ops.glu,
-       B(x, l->gate.weight, l->gate.scales, l->gate.biases, w->mid, w->owner, w->runs,
-         l->up.weight, l->up.scales, l->up.biases, w->source),
-       B(H, F, packed, l->gate.group, 2, 1), F / (e->mxfp4 ? 64u : 32u), runs, 1, 128);
-  EMIT(g, ops.down,
-       B(w->mid, l->down.weight, l->down.scales, l->down.biases, w->packed, w->owner, w->runs),
-       B(F, H, packed, l->down.group, 2, 1), H / 64u, runs, 1, 128);
-  qd_expert_combine(g, w->packed, w->pos, w->weights, w->out, H, e->top_k, rows);
+  qd_expert_chunk_route(g, e, l, w, x, rows);
+  qd_expert_chunk_run(g, e, l, w, x, rows);
 }

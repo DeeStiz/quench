@@ -110,6 +110,18 @@ inline uint4 ggml_iq1(uint a, uint b, bool down_a, bool down_b) {
 // 128 plus ggml's sixteen values for IQ4 codes.
 constant uchar ggml_iq4[16] = {1,   24,  45,  63,  79,  93,  106, 118,
                                129, 141, 153, 166, 181, 197, 217, 241};
+// 128 plus doubled E2M1 values for NVFP4 (cancelled by 0.5x in ggml_ue4m3).
+constant uchar ggml_nvfp4[16] = {128, 129, 130, 131, 132, 134, 136, 140,
+                                 128, 127, 126, 125, 124, 122, 120, 116};
+
+inline float ggml_ue4m3(uchar x) {
+  if (x == 0u || x == 0x7Fu)
+    return 0.0f;
+  uint exp = (uint(x) >> 3) & 0xFu, man = uint(x) & 7u;
+  if (!exp)
+    return float(man) * 0x1p-10f;
+  return as_type<float>(((exp + 119u) << 23) | (man << 20));
+}
 
 // Block: 256 weights in 32 vectors of eight, or 64 of four. j: of 16 weights, with
 // vectors v and v + 1, which are k and k + 1 of the 32 weights that share bits.
@@ -196,6 +208,21 @@ template <uint TYPE> inline Packed16 ggml_slice(device const uchar *b, uint inde
     b += index / 32 * 18;
     s.codes = ggml_load16(b + 2) >> (4 * (j & 1)) & 0x0f0f0f0fu;
     ggml_symmetric(s, ggml_half(b), 8);
+  } else if (TYPE == 40) { // NVFP4: 64 weights in 4 sub-blocks of 16 (36 bytes)
+    b += index / 64 * 36;
+    uint sub = j & 3u;
+    device const uchar *q = b + 4 + sub * 8;
+    uchar4 c0 = uchar4(ggml_nvfp4[q[0] & 15], ggml_nvfp4[q[1] & 15],
+                       ggml_nvfp4[q[2] & 15], ggml_nvfp4[q[3] & 15]);
+    uchar4 c1 = uchar4(ggml_nvfp4[q[4] & 15], ggml_nvfp4[q[5] & 15],
+                       ggml_nvfp4[q[6] & 15], ggml_nvfp4[q[7] & 15]);
+    uchar4 c2 = uchar4(ggml_nvfp4[q[0] >> 4], ggml_nvfp4[q[1] >> 4],
+                       ggml_nvfp4[q[2] >> 4], ggml_nvfp4[q[3] >> 4]);
+    uchar4 c3 = uchar4(ggml_nvfp4[q[4] >> 4], ggml_nvfp4[q[5] >> 4],
+                       ggml_nvfp4[q[6] >> 4], ggml_nvfp4[q[7] >> 4]);
+    s.codes = uint4(as_type<uint>(c0), as_type<uint>(c1),
+                    as_type<uint>(c2), as_type<uint>(c3));
+    ggml_symmetric(s, ggml_ue4m3(b[sub]), 128);
   } else if (TYPE == 42) { // 64 weights, four neighbours in a byte
     b += index / 64 * 18;
     uint4 four = uint4(*(device const packed_uchar4 *)(b + 2 + j % 4 * 4));
@@ -223,13 +250,27 @@ template <uint TYPE> inline Packed16 ggml_slice(device const uchar *b, uint inde
     ggml_scales_6bit(s, b, j / 2);
   } else {
     static_assert(iq_bytes || TYPE == 14 || TYPE == 13 || TYPE == 12 || TYPE == 11 || TYPE == 10 ||
-                  TYPE == 42 || TYPE == 2 || TYPE == 8, "no such type");
+                  TYPE == 40 || TYPE == 42 || TYPE == 2 || TYPE == 8, "no such type");
     b += index / 256 * 210;
     s.codes = (ggml_load16(b + j / 8 * 64 + j % 4 * 16) >> (j / 4 % 2 * 4) & 0x0f0f0f0fu) |
               (ggml_load16(b + 128 + j / 8 * 32 + side) >> (j & 6) & 0x03030303u) << 4;
     ggml_symmetric(s, ggml_half(b + 208) * float(as_type<char>(uchar(b[192 + j]))), 32);
   }
   return s;
+}
+
+// Byte size of n contiguous weights in ggml's packed layout (n % block == 0).
+template <uint TYPE> inline ulong ggml_bytes(ulong n) {
+  constexpr ulong blk = TYPE == 2 || TYPE == 8 ? 32 : TYPE == 40 || TYPE == 42 ? 64 : 256;
+  constexpr ulong sz = TYPE == 2 ? 18 : TYPE == 8 ? 34 : TYPE == 10 ? 84 : TYPE == 11 ? 110
+                     : TYPE == 12 ? 144 : TYPE == 13 ? 176 : TYPE == 14 ? 210
+                     : TYPE == 40 ? 36 : TYPE == 42 ? 18 : TYPE == 16 ? 66 : TYPE == 17 ? 74
+                     : TYPE == 18 ? 98 : TYPE == 19 ? 50 : TYPE == 21 ? 110 : TYPE == 22 ? 82
+                     : TYPE == 23 ? 136 : 56;
+  static_assert(TYPE == 2 || TYPE == 8 || (TYPE >= 10 && TYPE <= 14) ||
+                (TYPE >= 16 && TYPE <= 19) || (TYPE >= 21 && TYPE <= 23) ||
+                TYPE == 29 || TYPE == 40 || TYPE == 42, "no such type");
+  return (n / blk) * sz;
 }
 
 // 16 weights of either kind.

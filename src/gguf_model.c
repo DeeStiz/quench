@@ -15,7 +15,8 @@
 
 static const qd_gguf_family *const k_families[] = {
     &qd_gguf_qwen3, &qd_gguf_qwen3moe, &qd_gguf_qwen35, &qd_gguf_qwen35moe,
-    &qd_gguf_qwen4, &qd_gguf_muse_glimmer, &qd_gguf_nemochonk};
+    &qd_gguf_qwen3next, &qd_gguf_qwen4, &qd_gguf_muse_glimmer, &qd_gguf_nemochonk,
+    &qd_gguf_nemotron_h_moe};
 
 static int fail(char *error, size_t size, const char *format, ...) {
   if (size) {
@@ -505,7 +506,8 @@ static int add(lister *l, const char *prefix, const char *layer, const qd_gguf_n
   return append(l, name, made, transform ? &how : NULL);
 }
 
-static int list_names(lister *l, const qd_gguf_family *f, uint32_t layers, uint32_t drafts) {
+static int list_names(lister *l, const qd_gguf_family *f, const qd_gguf_name *layer_names,
+                      uint32_t layers, uint32_t drafts) {
   for (const qd_gguf_name *n = f->names; n->from; ++n)
     if (add(l, "", "", n, "", ""))
       return -1;
@@ -514,7 +516,7 @@ static int list_names(lister *l, const qd_gguf_family *f, uint32_t layers, uint3
     int draft = i >= layers - drafts;
     snprintf(from, sizeof from, "%u.", i);
     snprintf(to, sizeof to, "%u.", draft ? i - (layers - drafts) : i);
-    for (const qd_gguf_name *n = f->layer_names; n->from; ++n)
+    for (const qd_gguf_name *n = layer_names; n->from; ++n)
       if (add(l, "blk.", from, n, draft ? f->draft_layers : f->layers, to))
         return -1;
     for (const qd_gguf_name *n = f->draft_names; draft && n->from; ++n)
@@ -587,7 +589,8 @@ int qd_gguf_list(const char *directory, qd_gguf_listing *out, char *error, size_
           (source){qg_tensor_at(opened[i], j), qg_data_offset(opened[i]), 0, i};
   if (!status) {
     qsort(l.sources, l.source_count, sizeof *l.sources, by_name);
-    status = list_names(&l, f, layers, drafts);
+    const qd_gguf_name *ln = f->layer_names_for ? f->layer_names_for(first) : f->layer_names;
+    status = list_names(&l, f, ln, layers, drafts);
   }
   free(l.sources);
   for (unsigned i = 0; opened && i < parts; ++i)

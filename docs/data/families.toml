@@ -21,12 +21,12 @@ readme = "Inkling-2 Mini; {input}; {drafting}; {kv}"
 [nemotron_h]
 guide = "docs/runtime.md#running-a-model"
 build = "mk/nemotron_h.mk"
-readme = "Lightning and Cascade-3 30B-A3B; {input}; {drafting}; {kv}"
+readme = "Lightning and Cascade-3 30B-A3B, Bolt 74B-A9B and Super VL 120B-A12B (LatentMoE, MLX 4–8-bit or NVFP4 GGUF, SSD experts); {input}; {drafting}; {kv}"
 
 [qwen3_5]
 guide = "docs/server-api.md#qwen35-text-chat"
 build = "mk/qwen35*.mk"
-readme = "Plain 0.8B and 4B, [35B-A3B MoE](docs/runtime.md#qwen-experts) (MLX, EXL3 or GGUF text, no DFlash2), Qwen3.8 27B, [EXL3 text](docs/exl3.md), [4 to 8-bit and GGUF](docs/server-api.md#qwen35-weight-formats), [Sandflow Dust 9B](docs/server-api.md#sandflow-dust-9b) and [Sabi-Noema 1.5 LoopRes](docs/sabi.md); {input}; {drafting}; {kv}"
+readme = "Plain 0.8B and 4B, [35B-A3B and 122B-A10B MoE](docs/runtime.md#qwen-experts) (MLX, EXL3 or GGUF text, SSD experts), Qwen3-Next 80B-A3B, Qwen3.8 27B, [EXL3 text](docs/exl3.md), [4 to 8-bit and GGUF](docs/server-api.md#qwen35-weight-formats), [Sandflow Dust 9B](docs/server-api.md#sandflow-dust-9b) and [Sabi-Noema 1.5 LoopRes](docs/sabi.md); {input}; {drafting}; {kv}"
 
 [gemma4]
 guide = "docs/google-models.md"
@@ -66,4 +66,16 @@ readme = "GLM-4.7-Flash, 30B with experts, in MLX 4, 5, 6 or 8-bit; {input}; {dr
 [gpt_oss]
 guide = "docs/runtime.md#gpt-oss"
 build = "mk/decoder.mk"
-readme = "GPT-OSS 20B with MXFP4 experts and 8-bit affine projections, Harmony chat with low, medium or high reasoning effort, no tools. {input}, {drafting}, {kv}"
+readme = "GPT-OSS 20B and 120B with MXFP4 experts and 8-bit affine projections, Harmony chat with low, medium or high reasoning effort, no tools. {input}, {drafting}, {kv}"
+
+[mistral4]
+guide = "docs/runtime.md#shared-decoder"
+build = "mk/decoder.mk"
+chat = "src/chat_mistral5.c"
+readme = "Mistral Small 4 119B (256-latent MLA, YaRN + Llama 4 scaling, 128 softmax experts, Tekken chat); {input}; {drafting}; {kv}"
+
+[qwen4_exp]
+guide = "docs/qwen4.md"
+build = "mk/qwen4_exp.mk"
+chat = "src/chat_qwen4.c"
+readme = "Qwen3.8-Flash-Next (2560-wide 4-stream hyper-connections, 16-head PLE, GatedDeltaNet + QSA sparse attention, 512 experts with SSD paging); {input}; {drafting}; {kv}"

@@ -394,3 +394,297 @@ kernel void latent_join(device const B *x, device B *y, LATENT_P, LATENT_GROUP, 
   device B4 *to = (device B4 *)(y + (ulong(g.y) * p[0] + g.x) * VALUE);
   to[tid] = from[tid];
 }
+
+// ---- 256-latent MLA variant (Mistral Small 4: latent 256, plain 64, value 128) ----
+
+constant uint LATENT256 = 256, PLAIN64 = 64, VALUE128 = 128;
+constant uint ROW320 = LATENT256 + ROTARY, QUERY128 = PLAIN64 + ROTARY;
+
+// Cache a 320-channel row: RMSNorm of 256 latent channels, rotate 64 key channels.
+// p: start, eps. Grid (1, rows, 1), width 256.
+kernel void latent_append_256(device const B *x, device const B *w,
+                              device const float *frequencies, device B *cache, LATENT_P,
+                              LATENT_GROUP, LATENT_TID, LATENT_SG) {
+  threadgroup float sums[8];
+  device const B *in = x + ulong(g.y) * ROW320;
+  device B *out = cache + ulong(p[0] + g.y) * ROW320;
+  float v = float(in[tid]);
+  sums[sg] = simd_sum(v * v);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float square = 0.0f;
+  for (uint i = 0; i < 8u; ++i)
+    square += sums[i];
+  float inv = rsqrt(square / float(LATENT256) + as_type<float>(p[1]));
+  out[tid] = B(v * inv * float(w[tid]));
+  if (tid >= ROTARY / 2u)
+    return;
+  uint at = LATENT256 + 2u * tid;
+  float2 r = latent_turn(float2(in[at], in[at + 1u]), float(p[0] + g.y) * frequencies[tid]);
+  out[at] = B(r.x);
+  out[at + 1u] = B(r.y);
+}
+
+// Split a 128-channel query head into plain[64] and rotated rotary[64], applying
+// optional Llama 4 position scaling 1 + beta * log(1 + floor(pos / orig)).
+// p: heads, start, head stride, row stride, llama4_beta, llama4_orig.
+// Grid (heads, rows, 1), width 64.
+kernel void latent_query_256(device const B *x, device const float *frequencies, device B *plain,
+                             device B *rotary, LATENT_P, LATENT_GROUP, LATENT_TID) {
+  uint pos = p[1] + g.y;
+  float beta = as_type<float>(p[4]);
+  float qscale = (beta != 0.0f && p[5])
+                     ? float(B(1.0f + beta * log(1.0f + floor(float(pos) / float(p[5])))))
+                     : 1.0f;
+  device const B *in = x + (ulong(g.y) * p[0] + g.x) * QUERY128;
+  ulong to = ulong(g.x) * p[2] + ulong(g.y) * p[3];
+  if (tid < PLAIN64 / 2u) {
+    plain[to * PLAIN64 + 2u * tid] = B(float(in[2u * tid]) * qscale);
+    plain[to * PLAIN64 + 2u * tid + 1u] = B(float(in[2u * tid + 1u]) * qscale);
+    return;
+  }
+  uint i = tid - PLAIN64 / 2u;
+  float2 r = latent_turn(float2(in[PLAIN64 + 2u * i], in[PLAIN64 + 2u * i + 1u]),
+                         float(pos) * frequencies[i]);
+  rotary[to * ROTARY + 2u * i] = B(float(B(r.x)) * qscale);
+  rotary[to * ROTARY + 2u * i + 1u] = B(float(B(r.y)) * qscale);
+}
+
+// BF16 per-head projection: y[r, h, n] = x[r, h, :] . W[h, n, :].
+// p: K (% 4), N, heads. Grid ((N + 255) / 256, heads, rows), width 256.
+kernel void latent_heads_bf16(device const B *x, device const B *w, device B *y, LATENT_P,
+                              LATENT_GROUP, LATENT_TID) {
+  uint K = p[0], N = p[1], n = g.x * 256u + tid;
+  if (n >= N)
+    return;
+  ulong vector = ulong(g.z) * p[2] + g.y;
+  device const B4 *in = (device const B4 *)(x + vector * K);
+  device const B4 *wr = (device const B4 *)(w + (ulong(g.y) * N + n) * K);
+  float sum = 0.0f;
+  for (uint i = 0; i < K / 4u; ++i)
+    sum += dot(float4(in[i]), float4(wr[i]));
+  y[vector * N + n] = B(sum);
+}
+
+// BF16 per-head chunk bank: y[h, r, n] = x[h, r, :] . W[h, n, :].
+// x: [heads, padded, K], w: [heads, N, K], y: [heads, padded, N].
+// p: K (% 16), N (% 64), padded (% 16). Grid (N / 64, padded / 16, heads), width 64.
+kernel void latent_bank_bf16(device const B *x, device const B *w, device B *y, LATENT_P,
+                             LATENT_GROUP, LATENT_SG, LATENT_LANE) {
+  uint K = p[0], N = p[1], padded = p[2];
+  uint head = g.z, row0 = g.y * 16u, col0 = g.x * 64u + sg * 32u;
+  uint2 at = kv_patch(lane);
+  device const B *xh = x + (ulong(head) * padded + row0 + at.y) * K;
+  device const B *wh = w + (ulong(head) * N + col0 + at.y) * K;
+  F8 c0 = F8(0.0f), c1 = F8(0.0f);
+  for (uint k = 0; k < K; k += 16u) {
+    B8 a = kv_load_dev(xh + k + at.x, xh + 8u * K + k + at.x);
+    B8 b0 = kv_load_dev(wh + k + at.x, wh + 8u * K + k + at.x);
+    B8 b1 = kv_load_dev(wh + 16u * K + k + at.x, wh + 24u * K + k + at.x);
+    kv_score_step(c0, c1, a, b0, b1);
+  }
+  device B *out = y + (ulong(head) * padded + row0 + at.y) * N + col0 + at.x;
+#pragma clang loop unroll(full)
+  for (uint h = 0; h < 2u; ++h) {
+    device B *dst = out + ulong(h * 8u) * N;
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < 4u; ++j) {
+      dst[j] = B(c0[4u * h + j]);
+      dst[16u + j] = B(c1[4u * h + j]);
+    }
+  }
+}
+
+// Decode attention for 256-latent cache: 4 heads per SIMD group, 8 latent + 2 rotary per lane.
+// p: position, parts, heads, scale_bits. Grid (heads / 4, parts, rows), width 32.
+kernel void latent_spans_256(device const B *q, device const B *r, device const B *cache,
+                             device float *records, LATENT_P, LATENT_GROUP, LATENT_LANE) {
+  constexpr uint HEADS = 4;
+  typedef vec<B, 2> B2;
+  uint keys = p[0] + g.z + 1u, parts = p[1], heads = p[2], head = g.x * HEADS;
+  float scale = as_type<float>(p[3]);
+  uint first = uint(ulong(keys) * g.y / parts), stop = uint(ulong(keys) * (g.y + 1u) / parts);
+  uint col = lane * 8u, turn = lane * 2u;
+  B4 query[HEADS][2];
+  float2 rotary[HEADS];
+  float4 sum[HEADS][2];
+  float4 peak = LOWEST, total = 0.0f;
+#pragma clang loop unroll(full)
+  for (uint h = 0; h < HEADS; ++h) {
+    ulong vector = ulong(g.z) * heads + head + h;
+    rotary[h] = float2(*(device const B2 *)(r + vector * ROTARY + turn));
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 2u; ++i) {
+      query[h][i] = *(device const B4 *)(q + vector * LATENT256 + col + 4u * i);
+      sum[h][i] = 0.0f;
+    }
+  }
+  for (uint t = first; t < stop; t += 2u) {
+    bool used = t + 1u < stop;
+    device const B *row[2] = {cache + ulong(t) * ROW320,
+                              cache + ulong(used ? t + 1u : t) * ROW320};
+    B4 key[2][2];
+    float4 s[2];
+#pragma clang loop unroll(full)
+    for (uint k = 0; k < 2u; ++k) {
+      float2 kr = float2(*(device const B2 *)(row[k] + LATENT256 + turn));
+#pragma clang loop unroll(full)
+      for (uint i = 0; i < 2u; ++i)
+        key[k][i] = *(device const B4 *)(row[k] + col + 4u * i);
+#pragma clang loop unroll(full)
+      for (uint h = 0; h < HEADS; ++h) {
+        float a = dot(rotary[h], kr);
+#pragma clang loop unroll(full)
+        for (uint i = 0; i < 2u; ++i)
+          a += dot(float4(query[h][i]), float4(key[k][i]));
+        s[k][h] = a;
+      }
+    }
+    s[0] = simd_sum(s[0]) * scale;
+    s[1] = used ? simd_sum(s[1]) * scale : LOWEST;
+    float4 next = max(peak, max(s[0], s[1]));
+    float4 keep = fast::exp(peak - next), e0 = fast::exp(s[0] - next);
+    float4 e1 = used ? fast::exp(s[1] - next) : 0.0f;
+    total = total * keep + (e0 + e1);
+    peak = next;
+#pragma clang loop unroll(full)
+    for (uint h = 0; h < HEADS; ++h)
+#pragma clang loop unroll(full)
+      for (uint i = 0; i < 2u; ++i)
+        sum[h][i] = fma(e1[h], float4(key[1][i]),
+                        fma(e0[h], float4(key[0][i]), sum[h][i] * keep[h]));
+  }
+#pragma clang loop unroll(full)
+  for (uint h = 0; h < HEADS; ++h) {
+    device float *out =
+        records + ((ulong(g.z) * heads + head + h) * parts + g.y) * (LATENT256 + 2u);
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 2u; ++i)
+#pragma clang loop unroll(full)
+      for (uint j = 0; j < 4u; ++j)
+        out[col + 4u * i + j] = sum[h][i][j];
+    if (!lane) {
+      out[LATENT256] = peak[h];
+      out[LATENT256 + 1u] = total[h];
+    }
+  }
+}
+
+// Merge parts of 256-latent decode attention. p: parts, heads. Grid (heads, rows, 1), width 256.
+kernel void latent_merge_256(device const float *records, device B *out, LATENT_P, LATENT_GROUP,
+                             LATENT_TID, LATENT_LANE) {
+  uint parts = p[0], stride = LATENT256 + 2u;
+  ulong head = ulong(g.y) * p[1] + g.x;
+  device const float *from = records + head * parts * stride;
+  float highest = LOWEST;
+  for (uint i = lane; i < parts; i += 32u)
+    highest = max(highest, from[i * stride + LATENT256]);
+  highest = simd_max(highest);
+  float sum = 0.0f, total = 0.0f;
+  for (uint i = 0; i < parts; ++i) {
+    device const float *r = from + i * stride;
+    float e = fast::exp(r[LATENT256] - highest);
+    total += e * r[LATENT256 + 1u];
+    sum = fma(e, r[tid], sum);
+  }
+  out[head * LATENT256 + tid] = B(sum / total);
+}
+
+// Causal chunk attention for 256-latent cache (any chunk length).
+// q: [heads, padded, 256], r: [heads, padded, 64], out as q.
+// p: past, rows, padded, scale_bits. Grid (heads, (rows + 15) / 16, 1), width 128.
+kernel void latent_prefill_256(device const B *q, device const B *r, device const B *cache,
+                               device B *out, LATENT_P, LATENT_GROUP, LATENT_SG, LATENT_LANE) {
+  constexpr uint COLUMNS = 4; // 4 x 16 = 64 latent channels per SIMD group (256 total)
+  threadgroup F8 shared[2][4][32][2];
+  uint past = p[0], count = p[1], first = g.y * 16u;
+  float scale = as_type<float>(p[3]) * KV_LOG2E;
+  uint2 at = kv_patch(lane);
+  uint2 row = first + at.y + uint2(0u, 8u), safe = min(row, uint2(count - 1u));
+  uint limit = past + min(first + 16u, count);
+  ulong2 vector = ulong(g.x) * p[2] + ulong2(safe);
+  uint col = sg * COLUMNS * 16u + at.x, turn = sg * 16u + at.x;
+  B8 query[COLUMNS + 1u];
+  F8 sum[COLUMNS];
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < COLUMNS; ++i) {
+    query[i] = kv_load_dev(q + vector.x * LATENT256 + col + i * 16u,
+                           q + vector.y * LATENT256 + col + i * 16u);
+    sum[i] = F8(0.0f);
+  }
+  query[COLUMNS] = kv_load_dev(r + vector.x * ROTARY + turn, r + vector.y * ROTARY + turn);
+  float2 peak = LOWEST, total = 0.0f;
+  uint bank = 0;
+  for (uint t = 0; t < limit; t += 32u, bank ^= 1u) {
+    ulong4 off = ulong4(min(t + at.y + uint4(0u, 8u, 16u, 24u), uint4(limit - 1u))) * ROW320;
+    F8 s[2] = {F8(0.0f), F8(0.0f)};
+#pragma clang loop unroll(full)
+    for (uint i = 0; i <= COLUMNS; ++i) {
+      device const B *k = cache + (i < COLUMNS ? col + i * 16u : LATENT256 + turn);
+      kv_score_step(s[0], s[1], query[i], kv_load_dev(k + off.x, k + off.y),
+                    kv_load_dev(k + off.z, k + off.w));
+    }
+    shared[bank][sg][lane][0] = s[0];
+    shared[bank][sg][lane][1] = s[1];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+    for (uint f = 0; f < 2u; ++f)
+      s[f] = (shared[bank][0][lane][f] + shared[bank][1][lane][f]) +
+             (shared[bank][2][lane][f] + shared[bank][3][lane][f]);
+    float2 next = peak;
+    bool seen[2][8];
+#pragma clang loop unroll(full)
+    for (uint f = 0; f < 2u; ++f)
+#pragma clang loop unroll(full)
+      for (uint i = 0; i < 8u; ++i) {
+        seen[f][i] = t + f * 16u + at.x + (i & 3u) <= past + safe[i >> 2];
+        s[f][i] = seen[f][i] ? s[f][i] * scale : LOWEST;
+        next[i >> 2] = max(next[i >> 2], s[f][i]);
+      }
+    next = max(next, simd_shuffle_xor(next, 1));
+    next = max(next, simd_shuffle_xor(next, 8));
+    float2 keep = fast::exp2(peak - next), sums = 0.0f;
+    peak = next;
+#pragma clang loop unroll(full)
+    for (uint f = 0; f < 2u; ++f)
+#pragma clang loop unroll(full)
+      for (uint i = 0; i < 8u; ++i) {
+        s[f][i] = seen[f][i] ? fast::exp2(s[f][i] - peak[i >> 2]) : 0.0f;
+        sums[i >> 2] += s[f][i];
+      }
+    sums += simd_shuffle_xor(sums, 1);
+    sums += simd_shuffle_xor(sums, 8);
+    total = total * keep + sums;
+    F8 decay = F8(keep.x, keep.x, keep.x, keep.x, keep.y, keep.y, keep.y, keep.y);
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < COLUMNS; i += 2u) {
+      sum[i] *= decay;
+      sum[i + 1u] *= decay;
+#pragma clang loop unroll(full)
+      for (uint f = 0; f < 2u; ++f) {
+        device const B *a = cache + off[f * 2u] + col + i * 16u;
+        device const B *b = cache + off[f * 2u + 1u] + col + i * 16u;
+        kv_value_step(sum[i], sum[i + 1u], s[f], kv_load_dev(a, b),
+                      kv_load_dev(a + 16u, b + 16u));
+      }
+    }
+  }
+#pragma clang loop unroll(full)
+  for (uint h = 0; h < 2u; ++h) {
+    if (row[h] >= count)
+      continue;
+    float inv = 1.0f / total[h];
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < COLUMNS; ++i)
+#pragma clang loop unroll(full)
+      for (uint j = 0; j < 4u; ++j)
+        out[vector[h] * LATENT256 + col + i * 16u + j] = B(sum[i][4u * h + j] * inv);
+  }
+}
+
+// [heads, padded rows, 128] back to [rows, heads, 128].
+// p: heads, padded rows. Grid (heads, rows, 1), width 32.
+kernel void latent_join_256(device const B *x, device B *y, LATENT_P, LATENT_GROUP, LATENT_TID) {
+  device const B4 *from = (device const B4 *)(x + (ulong(g.x) * p[1] + g.y) * VALUE128);
+  device B4 *to = (device B4 *)(y + (ulong(g.y) * p[0] + g.x) * VALUE128);
+  to[tid] = from[tid];
+}

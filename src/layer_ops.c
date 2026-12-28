@@ -51,6 +51,8 @@ static const qd_signature q35_signatures[] = {
     {"q35_affine_rows_q4", 5, BIT(4), 0},
     {"q35_affine_rows_q8", 5, BIT(4), 0},
     {"q35_linear_rows", 5, BIT(4), 0},
+    {"q35_split_qkvz", 3, BIT(1) | BIT(2), 0},
+    {"q35_split_ba", 3, BIT(1) | BIT(2), 0},
 };
 
 // Matrix-unit prefill kernels (src/staged.metal, src/layer_prefill.metal).
@@ -105,6 +107,7 @@ static const char *const q35_kernels[] = {
     "q35_add_rmsnorm_f32", "q35_linear_bias_range", "quant_bf16_linear_small",
     "q35_affine_rows_q4", "q35_affine_rows_q8", "q35_linear_rows",
     "q35_kv_append_q4",  "q35_attention_q4",
+    "q35_split_qkvz",    "q35_split_ba",
 };
 
 int qd_ops_register(void) {
@@ -601,6 +604,19 @@ void qd_op_copy(qd_graph *g, uint32_t src, uint32_t dst, uint32_t count,
                 uint32_t src_off, uint32_t dst_off) {
   EMIT(g, "q35_copy", B(src, dst), B(count, src_off, dst_off), up(count, 256),
        1, 1, 256);
+}
+
+void qd_op_split_qkvz(qd_graph *g, uint32_t in, uint32_t qkv, uint32_t z,
+                      uint32_t Hk, uint32_t Hv, uint32_t Dk, uint32_t Dv,
+                      uint32_t rows) {
+  uint32_t r = Hv / Hk, total = Hk * (2u * Dk + 2u * r * Dv);
+  EMIT(g, "q35_split_qkvz", B(in, qkv, z), B(Hk, Dk, r, Dv), up(total, 256), rows, 1, 256);
+}
+
+void qd_op_split_ba(qd_graph *g, uint32_t in, uint32_t b, uint32_t a,
+                    uint32_t Hk, uint32_t Hv, uint32_t rows) {
+  uint32_t r = Hv / Hk;
+  EMIT(g, "q35_split_ba", B(in, b, a), B(Hk, r), up(2u * Hv, 256), rows, 1, 256);
 }
 
 void qd_op_bias_add(qd_graph *g, uint32_t y, uint32_t bias, uint32_t res,

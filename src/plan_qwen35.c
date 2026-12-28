@@ -98,19 +98,25 @@ static int draft_weights(const qd_plan_source *s, const qd_plan_settings *o, qd_
              : 0;
 }
 
+static int keep_gguf_non_paged(const char *name) {
+  return !strstr(name, ".mtp.") && !strstr(name, ".mlp.switch_mlp.");
+}
+
 // GGUF and EXL3 both use the shared binder. Count additional EXL3 sign,
 // norm and per-head decay buffers exactly as the engine allocates them.
-static int shared_weights(const qd_plan_source *s, int exl3, qd_memory_plan *p,
+static int shared_weights(const qd_plan_source *s, int exl3, int paged, qd_memory_plan *p,
                           char *error, size_t size) {
   qd_bind_bytes b;
   if (exl3 ? qd_plan_bind_selected(s->checkpoint, QD_BACKBONE, q35_exl3_keep, &b)
-           : qd_plan_bind_checkpoint(s->checkpoint, QD_BACKBONE, 0, &b)) {
+           : paged ? qd_plan_bind_selected(s->checkpoint, QD_BACKBONE, keep_gguf_non_paged, &b)
+                   : qd_plan_bind_checkpoint(s->checkpoint, QD_BACKBONE, 0, &b)) {
     snprintf(error, size, "out of memory");
     return -1;
   }
   for (uint32_t i = 0; i < qd_checkpoint_count(s->checkpoint); ++i) {
     const qd_tensor *t = qd_checkpoint_tensor(s->checkpoint, i);
-    if (t->component != QD_BACKBONE || (exl3 && !q35_exl3_keep(t->name)))
+    if (t->component != QD_BACKBONE || (exl3 && !q35_exl3_keep(t->name)) ||
+        (paged && !keep_gguf_non_paged(t->name)))
       continue;
     uint64_t bytes = exl3 ? qd_exl3_sign_bytes(t) : 0;
     if (exl3 && q35_exl3_convert(t->name, t->rank, t->dtype))
@@ -141,8 +147,11 @@ static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   p->largest_buffer = qd_max64(p->largest_buffer, loop.largest);
   const char *file = qd_checkpoint_shard(s->checkpoint, 0);
   int exl3 = qd_exl3_config(s->config);
+  int paged = !exl3 && o->expert_bytes != 0 && qd_plan_uint(s->text, "num_experts", 0) != 0;
   if (exl3 || (file && strlen(file) > 5 && !strcmp(file + strlen(file) - 5, ".gguf")))
-    return shared_weights(s, exl3, p, error, size) || draft_weights(s, o, p, error, size) ? -1 : 0;
+    return shared_weights(s, exl3, paged, p, error, size) || draft_weights(s, o, p, error, size)
+               ? -1
+               : 0;
   uint32_t total = qd_checkpoint_count(s->checkpoint), n = 0;
   item *t = malloc((total ? total : 1) * sizeof *t);
   if (!t) {
@@ -152,7 +161,8 @@ static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   for (uint32_t i = 0; i < total; ++i) {
     const qd_tensor *x = qd_checkpoint_tensor(s->checkpoint, i);
     // MLX files keep a draft head under the text model's name. It is not loaded.
-    if (x->component == QD_BACKBONE && x->bytes && !strstr(x->name, ".mtp."))
+    if (x->component == QD_BACKBONE && x->bytes && !strstr(x->name, ".mtp.") &&
+        (!paged || !strstr(x->name, ".mlp.switch_mlp.")))
       t[n++] = (item){qd_checkpoint_shard(s->checkpoint, x->shard), x->offset, x->bytes};
   }
   qsort(t, n, sizeof *t, by_place);
@@ -287,6 +297,14 @@ static int scratch(const qd_plan_source *s, const qd_plan_settings *o, const blo
     }
   }
   if (!st) {
+    for (uint32_t i = 0; f->c.qwen3_next && i < qd_checkpoint_count(s->checkpoint); ++i) {
+      const char *name = qd_checkpoint_tensor(s->checkpoint, i)->name;
+      if (strstr(name, ".linear_attn.in_proj_qkvz.weight"))
+        f->fused_qkvz = 1;
+      if (strstr(name, ".linear_attn.in_proj_ba.weight"))
+        f->fused_ba = 1;
+    }
+    f->split = o->expert_bytes && o->expert_bytes != QD_EXPERTS_ALL && f->c.experts && !f->c.exl3;
     f->capacity = o->capacity;
     f->kv_q4 = o->nvfp4;
     f->io_ids = f->dummy = f->logits = f->pairs = f->token = f->allow = QD_PLAN_HANDLE;
@@ -418,4 +436,36 @@ static int validate(const char *directory, char *error, size_t size) {
   return st;
 }
 
-const qd_family_planner qd_plan_qwen35 = {.weights = weights, .runtime = runtime, .validate = validate};
+static int has_expert_tensors(const qd_checkpoint *ck) {
+  for (uint32_t i = 0; i < qd_checkpoint_count(ck); ++i)
+    if (qd_moe_is_expert_tensor(qd_checkpoint_tensor(ck, i)->name))
+      return 1;
+  return 0;
+}
+
+static int q35_experts(const qd_plan_source *s, uint64_t *least, uint64_t *all, char *error,
+                       size_t size) {
+  *least = *all = 0;
+  if (!has_expert_tensors(s->checkpoint))
+    return 0;
+  q35_config *c = calloc(1, sizeof *c);
+  if (!c) {
+    snprintf(error, size, "out of memory");
+    return -1;
+  }
+  int st = q35_config_load(s->directory, c, error, size);
+  if (!st && c->experts && !c->exl3) {
+    qd_moe_map m;
+    st = q35_moe_map(c, s->checkpoint, NULL, &m, error, size);
+    if (!st && m.files.layers) {
+      *least = qd_expert_store_least(&m.files);
+      *all = qd_expert_store_all(&m.files);
+    }
+    qd_moe_map_free(&m);
+  }
+  free(c);
+  return st;
+}
+
+const qd_family_planner qd_plan_qwen35 = {
+    .weights = weights, .runtime = runtime, .validate = validate, .experts = q35_experts};

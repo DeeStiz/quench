@@ -28,6 +28,7 @@ static const struct {
      {OFF | MINIMAL | LOW | MEDIUM | HIGH | XHIGH, QC_EFFORT_HIGH, NULL}},
     {QD_ARCH_NEMOTRON_H, 0, 0, {OFF | ON, QC_EFFORT_HIGH, NULL}},
     // Medium is the template's plain prompt, without a word about effort.
+    {QD_ARCH_QWEN35, QD_TOK_QWEN3_NEXT, 1, {0}},
     {QD_ARCH_QWEN35, QD_TOK_QWEN38_TEMPLATE, 0,
      {OFF | LOW | MEDIUM | XHIGH, QC_EFFORT_XHIGH, NULL}},
     {QD_ARCH_QWEN35, QD_TOK_DUST, 0, {0, QC_EFFORT_OFF, NULL}},
@@ -42,6 +43,8 @@ static const struct {
     {QD_ARCH_LLAMA, 0, 1, {0}},
     {QD_ARCH_GLM, 0, 1, {0}},
     {QD_ARCH_GPT_OSS, 0, 0, {LOW | MEDIUM | HIGH, QC_EFFORT_MEDIUM, NULL}},
+    {QD_ARCH_MISTRAL4, 0, 1, {OFF | ON, QC_EFFORT_OFF, NULL}},
+    {QD_ARCH_QWEN4_EXP, 0, 0, {OFF | LOW | HIGH | XHIGH, QC_EFFORT_HIGH, NULL}},
 };
 enum { ROWS = sizeof k_rows / sizeof *k_rows };
 
@@ -66,12 +69,16 @@ int qc_thinking_for(const qt_tokenizer *t, qc_thinking *out, char *error, size_t
   *out = k_rows[row].options;
   if (!k_rows[row].by_file)
     return 0;
-  if (qt_format(t) == QT_FORMAT_MISTRAL5) {
+  if (qt_format(t) == QT_FORMAT_MISTRAL5 || qt_format(t) == QD_ARCH_MISTRAL4) {
     // An older tekken.json has no settings, and then the prompt can't name one.
+    if (!qt_tekken_accepts_effort(t, "none"))
+      out->levels &= (uint8_t)~OFF;
     if (!qt_tekken_accepts_effort(t, "low"))
       out->levels &= (uint8_t)~LOW;
     if (!qt_tekken_accepts_effort(t, "max"))
       out->levels &= (uint8_t)~XHIGH;
+    if (out->standard == QC_EFFORT_OFF && !(out->levels & OFF))
+      out->standard = QC_EFFORT_HIGH;
     return 0;
   }
   bool thinks, can_stop;

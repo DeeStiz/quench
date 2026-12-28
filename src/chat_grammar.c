@@ -258,6 +258,8 @@ static uint32_t mistral_reply(reply *r) {
   bar(r, "[TOOL_CALLS]");
   uint32_t call = marker(r, "[TOOL_CALLS]", named(r, "", "", mistral_arguments));
   uint32_t body = content_or_calls(r, "[TOOL_CALLS]", as_rule(r, call), 0);
+  if (!r->f->in_reasoning && qt_format(r->t) == QD_ARCH_MISTRAL4)
+    return body;
   return qg_or(r->g, body, marker(r, "[THINK]", through(r, "[/THINK]", body)));
 }
 
@@ -441,6 +443,8 @@ static uint32_t (*const k_replies[QD_ARCH_COUNT])(reply *) = {
     [QD_ARCH_LLAMA] = llama_reply,
     [QD_ARCH_GLM] = glm_reply,
     [QD_ARCH_GPT_OSS] = harmony_reply,
+    [QD_ARCH_MISTRAL4] = mistral_reply,
+    [QD_ARCH_QWEN4_EXP] = xml_reply,
 };
 
 int qc_has_reply_grammar(int format) {
@@ -514,7 +518,9 @@ qg_grammar *qc_reply_grammar(const qt_tokenizer *t, const qc_reply_format *f, ch
       goto done;
     }
   }
-  start = k_replies[qt_format(t)](&r);
+  start = (qt_format(t) == QT_FORMAT_QWEN35 && (qt_quirks(t) & QD_TOK_QWEN3_NEXT))
+              ? decoder_reply(&r)
+              : k_replies[qt_format(t)](&r);
   if (*error) {
     start = QG_NONE;
     goto done;
