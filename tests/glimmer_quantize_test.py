@@ -287,7 +287,7 @@ class Quantization(unittest.TestCase):
                 tensors[f"{lp}feed_forward.w2.weight"] = rand_bf16((h, inter))
                 if kind == "conv":
                     tensors[f"{lp}conv.in_proj.weight"] = rand_bf16((3 * h, h))
-                    tensors[f"{lp}conv.conv.weight"] = rand_bf16((h, 1, 4))
+                    tensors[f"{lp}conv.conv.weight"] = rand_bf16((h, 4, 1))
                     tensors[f"{lp}conv.out_proj.weight"] = rand_bf16((h, h))
                 else:
                     tensors[f"{lp}self_attn.q_proj.weight"] = rand_bf16((heads * d, h))
@@ -298,9 +298,14 @@ class Quantization(unittest.TestCase):
                     tensors[f"{lp}self_attn.q_norm.weight"] = ("BF16", [d], f32_to_bf16(np.ones(d, np.float32)))
                     tensors[f"{lp}self_attn.k_norm.weight"] = ("BF16", [d], f32_to_bf16(np.ones(d, np.float32)))
             write_safetensors(lfm_src / "model.safetensors", tensors)
-            seqs = [list(range(1, 25)), list(range(24, 0, -1))]
+            # Unequal sequence lengths with verbose=True verify progress reporting and [H, K, 1] conv layout.
+            seqs = [list(range(1, 25)), list(range(15, 0, -1))]
+            with self.assertRaises(ValueError):
+                quantize_lfm3(lfm_src, lfm_dst, seqs, bits=3, embed_bits=8, group=32, verbose=False)
+            with self.assertRaises(ValueError):
+                quantize_lfm3(lfm_src, lfm_dst, seqs, bits=4, embed_bits=6, group=32, verbose=False)
             quantize_lfm3(lfm_src, lfm_dst, seqs, bits=4, embed_bits=8, group=32,
-                          cd_sweeps=2, verbose=False)
+                          cd_sweeps=2, verbose=True)
             out_cfg = json.loads((lfm_dst / "config.json").read_bytes())
             self.assertEqual(out_cfg["quantization"]["group_size"], 32)
             self.assertEqual(out_cfg["quantization"]["bits"], 4)
@@ -331,7 +336,7 @@ class Quantization(unittest.TestCase):
             }
             write_safetensors(gqa_src / "model.safetensors", gt)
             quantize_gqa_dense(gqa_src, gqa_dst, seqs, bits=4, embed_bits=8, head_bits=8,
-                               group=64, half=True, cd_sweeps=2, verbose=False)
+                               group=64, half=True, cd_sweeps=2, verbose=True)
             gout = json.loads((gqa_dst / "config.json").read_bytes())
             self.assertEqual(gout["quantization"]["group_size"], 64)
             self.assertEqual(gout["quantization"]["lm_head"]["bits"], 8)

@@ -191,14 +191,21 @@ def _quantize_linear_v2(w, x_q, x_fp, bits, group, half, damp=0.05,
     return q, s, b, w_hat
 
 
+def _rel_rmse(xs_fp, xs_q):
+    """Relative RMSE across variable-length calibration sequences."""
+    err = sum(float(np.sum((a - b) ** 2)) for a, b in zip(xs_fp, xs_q, strict=True))
+    ref = sum(float(np.sum(a ** 2)) for a in xs_fp)
+    return math.sqrt(err) / max(math.sqrt(ref), 1e-8)
+
+
 def _lfm3_conv_forward(x_norm, in_w, conv_w, out_w):
     """LFM3 gated depthwise short convolution on a batch of sequences [list of [T, H]]."""
     outs = []
     in_inputs = []
     out_inputs = []
     h_dim = conv_w.shape[0]
-    k_taps = conv_w.shape[-1]
-    cw = conv_w.reshape(h_dim, k_taps)
+    cw = conv_w.reshape(h_dim, -1)
+    k_taps = cw.shape[1]
     for seq in x_norm:
         in_inputs.append(seq)
         proj = seq @ in_w.T  # [T, 3H]
@@ -256,10 +263,20 @@ def _lfm3_ffn_forward(x_norm, w1, w3, w2):
     return outs, np.vstack(in_list), np.vstack(down_list)
 
 
+def _validate_lfm3_quant(bits, embed_bits, group):
+    if bits not in (4, 8):
+        raise ValueError(f"LFM3 supports only 4- or 8-bit projections (got --bits {bits})")
+    if embed_bits not in (4, 8):
+        raise ValueError(f"LFM3 supports only 4- or 8-bit embeddings (got --embed-bits {embed_bits})")
+    if group not in (32, 64, 128):
+        raise ValueError(f"LFM3 supports group sizes 32, 64, or 128 (got --group {group})")
+
+
 def quantize_lfm3(source, target, sequences, bits=4, embed_bits=8, group=32,
                   use_awq=False, use_gptq=True, cd_sweeps=2, sequential=False,
                   damp=0.05, verbose=True):
     """Convert an LFM3-VL BF16 checkpoint to Quench4 v2 MLX affine format."""
+    _validate_lfm3_quant(bits, embed_bits, group)
     source, target = Path(source), Path(target)
     cfg = json.loads((source / "config.json").read_bytes())
     tc = cfg["text_config"]
@@ -461,9 +478,7 @@ def quantize_lfm3(source, target, sequences, bits=4, embed_bits=8, group=32,
         x_q = [a + rms_norm(b, post_ffn, eps) for a, b in zip(x_q, ffn_q, strict=True)]
 
         if verbose:
-            err = float(np.sqrt(np.mean([(a - b) ** 2 for a, b in zip(x_fp, x_q, strict=True)])))
-            ref = float(np.sqrt(np.mean([a ** 2 for a in x_fp])))
-            print(f"LFM3 layer {i:2d}/{layers} ({kind:17s}): rel_rmse={err / max(ref, 1e-8):.4f}",
+            print(f"LFM3 layer {i:2d}/{layers} ({kind:17s}): rel_rmse={_rel_rmse(x_fp, x_q):.4f}",
                   flush=True)
 
     # Final norm + non-text tensors (e.g. vision tower copied verbatim so VL metadata stays intact).
@@ -646,9 +661,7 @@ def quantize_gqa_dense(source, target, sequences, bits=4, embed_bits=8, head_bit
         x_fp = [a + b for a, b in zip(x_fp, m_fp, strict=True)]
         x_q = [a + b for a, b in zip(x_q, m_q, strict=True)]
         if verbose:
-            err = float(np.sqrt(np.mean([(a - b) ** 2 for a, b in zip(x_fp, x_q, strict=True)])))
-            ref = float(np.sqrt(np.mean([a ** 2 for a in x_fp])))
-            print(f"GQA layer {i:2d}/{layers}: rel_rmse={err / max(ref, 1e-8):.4f}", flush=True)
+            print(f"GQA layer {i:2d}/{layers}: rel_rmse={_rel_rmse(x_fp, x_q):.4f}", flush=True)
 
     fn = reader.read_f32(f"{prefix}norm.weight")
     store_bf16(f"{prefix}norm.weight", fn)
@@ -720,9 +733,14 @@ def main():
 
     cfg = json.loads((args.source / "config.json").read_bytes())
     model_type = cfg.get("model_type", "")
-    seqs = _calibration_sequences(args.source, args.build_dir, args.calib, args.calib_tokens)
     if model_type == "lfm3_vl":
         group = args.group or 32
+        try:
+            _validate_lfm3_quant(args.bits, args.embed_bits, group)
+        except ValueError as exc:
+            ap.error(str(exc))
+    seqs = _calibration_sequences(args.source, args.build_dir, args.calib, args.calib_tokens)
+    if model_type == "lfm3_vl":
         use_awq = args.awq and not args.no_awq
         quantize_lfm3(args.source, args.target, seqs, bits=args.bits, embed_bits=args.embed_bits,
                       group=group, use_awq=use_awq, use_gptq=not args.no_gptq,
