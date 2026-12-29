@@ -13,6 +13,17 @@
 
 enum { QD_STEP_ROWS = 8, QD_STEP_SPAN = 16 };
 
+// MLX Q4 with BF16 tables. step_dots repeats the last row up to the kernel's
+// fixed width. Even a one-row verify needs the block's rollback writes.
+#define QD_STEP_Q4_KERNEL(NAME, VERIFY, ROWS)                                                      \
+  (!(VERIFY)       ? NAME "_q4"                                                                    \
+   : (ROWS) <= 2u  ? NAME "_q4_rows2"                                                              \
+   : (ROWS) <= 4u  ? NAME "_q4_rows4"                                                              \
+                   : NAME "_q4_rows")
+#define QD_STEP_Q4_SIGNATURES(NAME, COUNT, WRITES)                                                 \
+  {NAME "_q4", COUNT, WRITES, 0}, {NAME "_q4_rows", COUNT, WRITES, 0},                             \
+      {NAME "_q4_rows2", COUNT, WRITES, 0}, {NAME "_q4_rows4", COUNT, WRITES, 0}
+
 int qd_step_register(void);
 const qd_signature *qd_step_signatures(uint32_t *count);
 

@@ -1524,10 +1524,15 @@ static int compile_steps(q35_engine *e) {
     if (stage_compile_pipelines(names, count))
       return -1;
   }
-  if (verifies(e) && e->f.draft && e->f.matrix_prefill &&
-      q35_verify_rows(&e->f) > QD_AFFINE_ROWS) {
-    uint32_t count = 0;
-    if (q35_forward_build(&e->f, 0, QD_AFFINE_ROWS, Q35_VERIFY, e->ops, Q35_MAX_OPS, &count))
+  // The widest graph can use matrix tiles. Include the row kernels below
+  // that boundary and the two shorter Q4 block shapes when available.
+  const uint32_t widths[] = {2, 4, QD_AFFINE_ROWS};
+  for (size_t k = 0; verifies(e) && k < sizeof widths / sizeof *widths; ++k) {
+    uint32_t rows = widths[k], count = 0;
+    if (rows >= q35_verify_rows(&e->f) ||
+        (rows == QD_AFFINE_ROWS ? !(e->f.draft && e->f.matrix_prefill) : !e->f.step))
+      continue;
+    if (q35_forward_build(&e->f, 0, rows, Q35_VERIFY, e->ops, Q35_MAX_OPS, &count))
       return -1;
     for (uint32_t i = 0; i < count; ++i)
       names[i] = e->ops[i].kernel;

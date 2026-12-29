@@ -11,7 +11,7 @@
 #define FORMAT_ONE(NAME, W, COUNT, WRITES)                                                         \
   {"gemma_step_" NAME "_" W, COUNT, WRITES, 0}, {"gemma_step_" NAME "_" W "_rows", COUNT, WRITES, 0}
 #define FORMATS(NAME, COUNT, WRITES)                                                               \
-  FORMAT_ONE(NAME, "q3", COUNT, WRITES), FORMAT_ONE(NAME, "q4", COUNT, WRITES),                    \
+  FORMAT_ONE(NAME, "q3", COUNT, WRITES), QD_STEP_Q4_SIGNATURES("gemma_step_" NAME, COUNT, WRITES), \
       FORMAT_ONE(NAME, "q5", COUNT, WRITES), FORMAT_ONE(NAME, "q6", COUNT, WRITES),                \
       FORMAT_ONE(NAME, "q8", COUNT, WRITES)
 static const qd_signature signatures[] = {
@@ -40,9 +40,9 @@ const qd_signature *gemma4_step_signatures(uint32_t *count) {
 #define EMIT(g, k, bufs, params, gx, gy, gz, w)                                                    \
   qd_emit((g), (k), bufs, (uint32_t)(sizeof(bufs) / sizeof(uint32_t)), params,                    \
           (uint32_t)(sizeof(params) / sizeof(uint32_t)), (gx), (gy), (gz), (w))
-#define PICK(NAME, w, verify)                                                                      \
+#define PICK(NAME, w, verify, rows)                                                                \
   ((w).bits == 3   ? ((verify) ? "gemma_step_" NAME "_q3_rows" : "gemma_step_" NAME "_q3")         \
-   : (w).bits == 4 ? ((verify) ? "gemma_step_" NAME "_q4_rows" : "gemma_step_" NAME "_q4")         \
+   : (w).bits == 4 ? QD_STEP_Q4_KERNEL("gemma_step_" NAME, verify, rows)                           \
    : (w).bits == 5 ? ((verify) ? "gemma_step_" NAME "_q5_rows" : "gemma_step_" NAME "_q5")         \
    : (w).bits == 6 ? ((verify) ? "gemma_step_" NAME "_q6_rows" : "gemma_step_" NAME "_q6")         \
                    : ((verify) ? "gemma_step_" NAME "_q8_rows" : "gemma_step_" NAME "_q8"))
@@ -80,7 +80,7 @@ static uint32_t columns(int verify) { return verify ? 4u : 2u; }
 
 void gemma4_step_out(qd_graph *g, uint32_t in, qd_matrix w, uint32_t y, uint32_t squares,
                      uint32_t K, uint32_t H, uint32_t rows, int verify) {
-  EMIT(g, PICK("out", w, verify), B(in, w.weight, w.scales, w.biases, y, squares),
+  EMIT(g, PICK("out", w, verify, rows), B(in, w.weight, w.scales, w.biases, y, squares),
        B(K, H, rows, w.group), H / QD_STEP_SPAN, 1, 1, 32u * QD_STEP_SPAN / columns(verify));
 }
 
@@ -93,7 +93,7 @@ void gemma4_step_join(qd_graph *g, const qd_step *s, uint32_t update, uint32_t s
 
 void gemma4_step_geglu(qd_graph *g, const qd_step *s, qd_matrix gate, qd_matrix up, uint32_t y,
                        uint32_t N) {
-  EMIT(g, PICK("geglu", gate, s->verify),
+  EMIT(g, PICK("geglu", gate, s->verify, s->rows),
        B(s->scaled, s->squares, gate.weight, gate.scales, gate.biases, up.weight, up.scales,
          up.biases, y),
        B(s->H, N, s->rows, gate.group, qd_f32_bits(s->eps)), up_div(N, 2u * columns(s->verify)), 1,

@@ -126,13 +126,14 @@ static void check(uint32_t hidden, uint32_t inter, uint32_t heads, uint32_t kv_h
         assert(!qd_decoder_graph_build(f, starts[s], rows, output, ops, QD_DECODER_MAX_OPS, &n));
         bool state = output == QD_DECODER_STATE;
         bool step = steps && (output == QD_DECODER_VERIFY || (rows == 1 && !state));
-        char project[64], glu[64], residual[64], *names[] = {project, glu, residual};
-        for (int i = 0; i < 3; ++i)
-          snprintf(names[i], 64, "q35_step_%s_q4%s%s", (const char *[]){"project", "glu", "residual"}[i],
-                   table == QD_TYPE_F16 ? "_f16" : "", output == QD_DECODER_VERIFY ? "_rows" : "");
-        char head[64];
-        snprintf(head, sizeof head, "q35_step_head_q4%s%s", table == QD_TYPE_F16 ? "_f16" : "",
-                 output == QD_DECODER_VERIFY ? "_rows" : "");
+        const char *suffix = output != QD_DECODER_VERIFY ? ""
+                             : table == QD_TYPE_F16 || rows > 4 ? "_rows"
+                             : rows <= 2 ? "_rows2" : "_rows4";
+        char project[64], glu[64], residual[64], head[64], *names[] = {project, glu, residual, head};
+        const char *kinds[] = {"project", "glu", "residual", "head"};
+        for (int i = 0; i < 4; ++i)
+          snprintf(names[i], 64, "q35_step_%s_q4%s%s", kinds[i], table == QD_TYPE_F16 ? "_f16" : "",
+                   suffix);
         uint32_t routed = moe ? layers - state : 0;
         assert(count_ops(ops, n, "expert_route_softmax") == routed);
         assert(!count_ops(ops, n, "expert_route"));

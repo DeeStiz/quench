@@ -42,6 +42,7 @@ def declare(lib):
     for name, args in {
             "qd_step_norm": [P, S, U32],
             "qd_step_project": [P, S, Matrix, U32, U32],
+            "qd_step_head": [P, S, Matrix, U32, U32, ct.c_int],
             "qd_step_glu": [P, S, Matrix, Matrix, U32, U32],
             "qd_step_residual": [P, S, U32, Matrix, U32, ct.c_int, U32],
             "qd_step_conv": [P, S, Matrix, U32, U32, U32, U32, U32, U32],
@@ -181,15 +182,18 @@ class Test:
             d.run(lambda g, r=r, one=one: emit(g, one, keep, r))
             single.append([d.read(h, t) for h, (_, t) in zip(keep, outputs)])
         block = [d.buffer(nbytes=ROWS * n * np.dtype(t).itemsize) for n, t in outputs]
-        for rows in (1, 2, 3, 5, 8):
+        for rows in range(1, ROWS + 1):
             if prepare:
                 prepare(None)
             whole.rows = rows
+            for h in block:
+                d.fill(h, 0x7E)
             d.run(lambda g: emit(g, whole, block, None))
             for i, (h, (n, t)) in enumerate(zip(block, outputs)):
                 got = d.read(h, t).reshape(ROWS, n)
                 for r in range(rows):
                     self.same(f"{what}: row {r} of {rows}", got[r], single[r][i])
+                assert (got[rows:].view(np.uint8) == 0x7E).all(), f"{what}: wrote past {rows} rows"
         whole.rows = ROWS
         return [d.read(h, t).reshape(ROWS, n) for h, (n, t) in zip(block, outputs)]
 
@@ -204,6 +208,17 @@ class Test:
 
         y, = self.blocks(f"project {tag}", whole, ones, [(I, np.uint16)],
                          lambda g, s, o, r: L.qd_step_project(g, ct.byref(s), up.matrix(), o[0], I))
+        if bits == 4:
+            # The head overwrites the first sum of squares per row with the inverse RMS.
+            for rows in range(1, ROWS + 1):
+                head = Step.from_buffer_copy(whole)
+                head.rows = rows
+                head.squares = d.buffer(d.read(whole.squares, np.float32))
+                d.fill(separate, 0x7E)
+                d.run(lambda g: L.qd_step_head(g, ct.byref(head), up.matrix(), separate, I, 1))
+                got = d.read(separate, np.uint16).reshape(ROWS, I)
+                self.same(f"head {tag}: {rows} rows", got[:rows], y[:rows])
+                assert (got[rows:] == 0x7E7E).all(), f"head {tag}: wrote past {rows} rows"
         U = dense(d, up, I, H)
         old = lambda g: L.qd_matrix_range(g, old_in, up.matrix(), separate, H, I, ROWS, 0, I, 0)
         d.run(old)
@@ -252,7 +267,7 @@ class Test:
                 o = [d.buffer(X[r]), self.half(H), d.buffer(nbytes=H // 16 * 4)]
                 d.run(lambda g, r=r, o=o: emit(g, ones[r], o, r))
                 single.append([d.read(h, t) for h, t in zip(o, (np.uint16, np.uint16, np.float32))])
-            for rows in (1, 3, 8):
+            for rows in range(1, ROWS + 1):
                 o = [d.buffer(X), self.half(ROWS, H), d.buffer(nbytes=ROWS * H // 16 * 4)]
                 whole.rows = rows
                 d.run(lambda g, o=o: emit(g, whole, o, None))
@@ -295,7 +310,6 @@ class Test:
         taps = d.buffer(bf16(self.rng, (C, T), 0.5))
         start = bf16(self.rng, (T - 1, C))
         state, save = d.buffer(start), self.half(ROWS, C)
-        kept = {}
 
         def fresh(r):
             # One-row steps follow each other; a block starts over.
@@ -318,6 +332,21 @@ class Test:
         again = self.half(ROWS, C)
         d.run(lambda g: L.qd_op_conv_silu(g, save, taps, state, again, ROWS, C, T, C))
         self.same(f"conv {tag}: rebuilt state", d.read(state, np.uint16), after)
+        if bits == 4:
+            # A partial acceptance must save exactly the same rollback rows as a full block.
+            history = np.concatenate([start, saved])
+            for rows in range(1, 5):
+                whole.rows = rows
+                fresh(None)
+                d.fill(save, 0x7E)
+                kernels, _ = d.run(lambda g: emit(g, whole, [again], None))
+                assert kernels == ["q35_step_conv_q4_rows2" if rows <= 2 else "q35_step_conv_q4_rows4"]
+                prefix = d.read(save, np.uint16).reshape(ROWS, C)
+                self.same(f"conv {tag}: saved {rows}", prefix[:rows], saved[:rows])
+                assert (prefix[rows:] == 0x7E7E).all(), f"conv {tag}: saved past {rows} rows"
+                self.same(f"conv {tag}: state at {rows}", d.read(state, np.uint16),
+                          history[rows:rows + T - 1].ravel())
+            whole.rows = ROWS
         V = N @ dense(d, qkv, C, H).T
         window = np.concatenate([bf16_float(start).astype(np.float64).reshape(T - 1, C), V])
         w = self.f(taps, C, T)

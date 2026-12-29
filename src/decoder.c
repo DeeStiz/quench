@@ -680,7 +680,7 @@ static int prewarm_matrix(const qd_decoder_matrix *m) {
   return kernels ? stage_compile_pipelines(kernels, QD_AFFINE_KERNELS) : 0;
 }
 
-// The kernels that a one-row step or the largest verify block names.
+// The kernels that a one-row step or a verify block names.
 static int prewarm_step(decoder *e, uint32_t rows, qd_decoder_output output) {
   static const char *names[QD_DECODER_MAX_OPS];
   uint32_t count;
@@ -696,9 +696,12 @@ static int prewarm(decoder *e) {
   const char *const *sets[] = {qd_decoder_kernels(&n[0]), qd_ops_kernels(&n[1]),
                                qd_prefill_kernels(&n[2])};
   double t = qd_rows_now();
-  int status = prewarm_matrix(&e->g.head) || prewarm_step(e, 1, QD_DECODER_LAST) ||
-               (e->run.copier.gram && e->g.capacity >= QD_DECODER_VERIFY_ROWS &&
-                prewarm_step(e, QD_DECODER_VERIFY_ROWS, QD_DECODER_VERIFY));
+  int status = prewarm_matrix(&e->g.head) || prewarm_step(e, 1, QD_DECODER_LAST);
+  if (!status && e->run.copier.gram && e->g.capacity >= QD_DECODER_VERIFY_ROWS) {
+    if (e->g.c.steps && !e->g.c.f16)
+      status = prewarm_step(e, 2, QD_DECODER_VERIFY) || prewarm_step(e, 4, QD_DECODER_VERIFY);
+    status = status || prewarm_step(e, QD_DECODER_VERIFY_ROWS, QD_DECODER_VERIFY);
+  }
   for (int i = 0; !status && i < 3; ++i)
     status = stage_compile_pipelines(sets[i], n[i]);
   // The one-row graph already compiled the sink and expert step kernels.

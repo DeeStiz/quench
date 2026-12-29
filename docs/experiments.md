@@ -2,6 +2,95 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Short verification blocks on MLX 4-bit weights
+
+December 29, 2026, 48 GiB M5 Max, macOS 27.3 (26C62). Against `9c4d2476`,
+specializing the BF16-scale Q4 kernels cut Gemma 4 E2B verification time
+by 37% at two rows and 27% at three. Drafted replies gained about 1%.
+The kernels cover 1–2 and 3–4 verification rows. Ordinary one-row decode,
+5–8 rows, FP16 scales and packed GGUF use their existing kernels.
+The stock and candidate Metal libraries had SHA-256 prefixes
+`cae8da99a603` and `b0def4f4f1f2`.
+
+**Gemma 4 E2B.** Four fresh processes in stock, candidate, candidate,
+stock order. Both builds ran `gemma4_draft_bench` with
+`GEMMA4_BENCH_IDS` pointing at a fresh file for each process,
+`GEMMA4_BUILT_IN_COSTS=1`, 8-ID copies and the five prompts from
+[the draft test](../tests/gemma4_draft_test.py) (review, code, prose,
+math and JSON, input file SHA-256 prefix `923624bd44df`). The target was
+`gemma-4-e2b-it-4bit` with `gemma-4-E2B-it-assistant` (assistant weight
+SHA-256 `93682eb1c97639d18f007704dc880bd74cbe530adaf7b1bb561213863fdad2a6`).
+
+After a 1,458-ID prefill, each process measured nine wall times per width
+after two warmups. The two stock medians for two rows were 7.28 and
+7.33 ms, the candidate's 4.60 and 4.61 ms. Three rows went from 7.39
+and 7.41 to 5.37 and 5.41 ms. Across both builds one step took 3.98–4.00 ms,
+five rows 7.67–7.72 ms and eight 8.18–8.27 ms.
+
+Plain, copies and assistant plus copies rotated within each process.
+Each reply had 96 IDs, greedy or sampled (temperature 1, top-p 0.95,
+top-k 64, seed 7). Rates count 95 IDs after the first in each reply
+over summed decode wall time. Greedy with the assistant went from 286.7
+and 285.7 to 290.2 and 289.8 IDs/s. Sampled went from 277.5 and 273.0 to
+279.2 and 277.5. All 30 replies per process matched across builds
+(output file SHA-256 prefix `c8afe78eb32d`). Draft acceptance stayed at
+104/233 greedy and 124/276 sampled. Peak footprint was 3,111–3,113 MiB
+(`time -l`). The separate state test matched all 822 IDs in 12 replies
+across plain, drafts with copies and three-token drafts, including
+parking, resume, reuse and cache wraparound.
+
+**Shared kernels.** Synthetic BF16 inputs, Q4 group 64, NumPy seed 35504.
+Query, key and GLU used K = 2,560 and N = 8,192/1,024/9,216 (Qwen3.5 4B)
+or K = 1,024 and N = 2,048/1,024/3,072 (Qwen3 0.6B). In the candidate
+library only the kernel name changed between A (eight-row capacity) and
+B (two or four). One warmup ABBA preceded ten timed ABBAs, 16 dispatches
+per submission. All 12 cases matched every BF16 output and preserved the
+guard. Median paired A/B GPU time ranged from 1.79–2.20× at two rows and
+1.42–1.65× at four. Wall ratios including encoding and wait were 1.23–1.95×
+and 1.15–1.54×. These isolate kernels, with no Qwen drafting speed claim.
+
+**Plain greedy control.** The [competitive check](benchmarks.md#competitive-regression-checks)
+used `--prompt 1024 --tokens 96 --rounds 4` on the tokenizer rename task.
+Fresh processes rotated, with no drafts or tuning, one BF16 prefill chunk
+and BF16 KV in Quench. Timings use Quench's second request and mlx-lm
+after a one-ID warmup. Total is time to first ID plus 95 IDs of decode,
+excluding load. Times and rates are warm medians for stock then candidate.
+
+| MLX 4-bit target and weight SHA-256 or HF revision prefix | First ID (ms) | Decode (IDs/s) | Total (ms) | Native peak process GiB, both builds |
+| --- | ---: | ---: | ---: | ---: |
+| E2B `038e39a37a76` | 81.0 / 80.6 | 250.5 / 250.7 | 460 / 459 | 1.43 |
+| Qwen3.5 4B `5fb9acd02468` | 157.0 / 157.2 | 182.5 / 187.1 | 680 / 665 | 2.61 |
+| Qwen3 0.6B HF `73e3e38d9813` | 24.2 / 24.2 | 604.2 / 607.8 | 181 / 181 | 0.32 |
+
+All cold and warm native IDs matched. Thermal state rose to fair in
+Qwen3.5 round two, excluding the round from timing. Retained runs had
+nominal thermal endpoints, normal pressure and no swap-outs. All native
+paired median times passed the 5% regression limit. With Python 3.15.3,
+MLX 0.32.5 and mlx-lm `0.32.3.dev8+g0d4d3d04f`, only E2B matched all
+96 IDs (43.7 ms first ID, 190.5 IDs/s, 543 ms total). The Qwen models
+shared only 21 and 20 initial IDs with mlx-lm, so neither supports a
+matched-output speed comparison.
+
+**Multi-turn control.** Repeating [the repairs](#multi-turn-file-repairs)
+on Qwen3.5 4B in order stock, candidate, mlx-lm and then the reverse,
+every run passed the same two tasks. The four Quench runs matched every
+prompt hash, output ID, reuse count and stop reason. The suite took
+7.36 and 7.47 s on stock, 7.34 and 7.44 s on the candidate and 9.61
+and 9.74 s on mlx-lm. Output counts stayed at 1,396 in Quench and 1,230
+in mlx-lm. Nominal thermal endpoints, normal pressure, no swap-outs.
+
+**Numerical checks.** Gemma passed all 3,759 synthetic checks. On E2B
+and Qwen3.5 4B the decode-versus-row test passed at 27, 600 and 3,000
+prompt IDs (64 steps each, largest mean KL 0.00104). Copies matched
+plain IDs on repeated text and zeros. The Qwen3.5 synthetic test still
+fails. Running every comparison through the end for diagnosis left the
+same three failures on stock and candidate. For packed Q5_K projection
+the relative RMS error was 0.006749 against 0.005244 on row kernels,
+for Q5_K GLU 0.009477 against 0.007778 and for Q5_1 projection
+0.006050 against 0.005431. These paths do not use the new kernels.
+All Q4 widths, saved convolution states, packed NVFP4 and attention
+checks passed. The test limits are unchanged.
+
 ## Multi-turn file repairs
 
 December 29, 2026. [Four repairs](evaluation.md#graded-file-repairs) on

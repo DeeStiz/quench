@@ -228,16 +228,24 @@ static inline void step_conv(device const B *x, device const float *squares,
 
 // T: the type of the scales and biases. No model with F16 ones has a
 // convolution.
+#define STEP_VERIFY(NAME, BITS, T, ROWS)                                       \
+  STEP_PROJECT(project, NAME, BITS, T, ROWS, 4, false)                         \
+  STEP_GLU(NAME, BITS, T, ROWS, 2)                                             \
+  STEP_RESIDUAL(NAME, BITS, T, ROWS, 4)
 #define STEP_FORMAT(NAME, BITS, T)                                             \
-  STEP_PROJECT(project, NAME, BITS, T, 1, 2, false)                                            \
+  STEP_PROJECT(project, NAME, BITS, T, 1, 2, false)                            \
   STEP_GLU(NAME, BITS, T, 1, 1)                                                \
   STEP_RESIDUAL(NAME, BITS, T, 1, 2)                                           \
-  STEP_PROJECT(project, NAME##_rows, BITS, T, STEP_ROWS, 4, false)                             \
-  STEP_GLU(NAME##_rows, BITS, T, STEP_ROWS, 2)                                 \
-  STEP_RESIDUAL(NAME##_rows, BITS, T, STEP_ROWS, 4)
+  STEP_VERIFY(NAME##_rows, BITS, T, STEP_ROWS)
 #define STEP_CONVS(NAME, BITS)                                                 \
   STEP_CONV(NAME, BITS, 1, 2)                                                  \
   STEP_CONV(NAME##_rows, BITS, STEP_ROWS, 4)
+#define STEP_SHORT_Q4(NAME, ROWS)                                              \
+  STEP_VERIFY(NAME, 4, B, ROWS)                                                \
+  STEP_PROJECT(head, NAME, 4, B, ROWS, 4, true)                                \
+  STEP_CONV(NAME, 4, ROWS, 4)
+STEP_SHORT_Q4(q4_rows2, 2)
+STEP_SHORT_Q4(q4_rows4, 4)
 // Dedicated entry points keep inverse handling out of the ordinary products.
 STEP_PROJECT(head, q4, 4, B, 1, 2, true)
 STEP_PROJECT(head, q4_rows, 4, B, STEP_ROWS, 4, true)

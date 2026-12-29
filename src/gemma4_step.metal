@@ -288,11 +288,15 @@ kernel void gemma_step_join_moe(device const B *h1, device const float *h1_sq,
   }
 }
 
+#define GEMMA_VERIFY(NAME, BITS, ROWS)                                         \
+  GEMMA_OUT(NAME, BITS, ROWS, 4)                                               \
+  GEMMA_GEGLU(NAME, BITS, ROWS, 2)
 #define GEMMA_FORMAT(NAME, BITS)                                               \
   GEMMA_OUT(NAME, BITS, 1, 2)                                                  \
   GEMMA_GEGLU(NAME, BITS, 1, 1)                                                \
-  GEMMA_OUT(NAME##_rows, BITS, STEP_ROWS, 4)                                   \
-  GEMMA_GEGLU(NAME##_rows, BITS, STEP_ROWS, 2)
+  GEMMA_VERIFY(NAME##_rows, BITS, STEP_ROWS)
+GEMMA_VERIFY(q4_rows2, 4, 2)
+GEMMA_VERIFY(q4_rows4, 4, 4)
 GEMMA_FORMAT(q3, 3)
 GEMMA_FORMAT(q4, 4)
 GEMMA_FORMAT(q5, 5)

@@ -13,7 +13,7 @@
 #define FORMAT(NAME, FORMAT, COUNT, WRITES)                                                        \
   {"q35_step_" NAME "_" FORMAT, COUNT, WRITES, 0}, {"q35_step_" NAME "_" FORMAT "_rows", COUNT, WRITES, 0}
 #define FORMATS(NAME, COUNT, WRITES)                                                               \
-  FORMAT(NAME, "q3", COUNT, WRITES), FORMAT(NAME, "q4", COUNT, WRITES),                            \
+  FORMAT(NAME, "q3", COUNT, WRITES), QD_STEP_Q4_SIGNATURES("q35_step_" NAME, COUNT, WRITES),       \
       FORMAT(NAME, "q5", COUNT, WRITES), FORMAT(NAME, "q6", COUNT, WRITES),                        \
       FORMAT(NAME, "q8", COUNT, WRITES), FORMAT(NAME, "bf16", COUNT, WRITES)
 #define F16_TABLES(NAME, COUNT, WRITES)                                                            \
@@ -28,7 +28,7 @@ static const qd_signature signatures[] = {
       FORMAT("conv", #TYPE_NAME, 9, BIT(6) | BIT(7) | BIT(8)),
     QD_GGML_TYPES(X)
 #undef X
-    FORMAT("head", "q4", 6, BIT(5)),
+    QD_STEP_Q4_SIGNATURES("q35_step_head", 6, BIT(5)),
     FORMAT("head", "q4_f16", 6, BIT(5)),
     FORMATS("project", 6, BIT(5)),
     FORMATS("glu", 9, BIT(8)),
@@ -89,16 +89,16 @@ static const packed_kernels *packed(uint32_t bits) {
   return &kernels[bits - QD_TYPE_GGML];
 }
 
-#define PICK(KIND, w, verify)                                                                      \
+#define PICK(KIND, w, verify, rows)                                                                \
   ((w).bits >= QD_TYPE_GGML ? packed((w).bits)->KIND[(verify) != 0]                                \
    : (w).bits == 3          ? ROWS(#KIND "_q3", verify)                                            \
-   : (w).bits == 4          ? ROWS(#KIND "_q4", verify)                                            \
+   : (w).bits == 4          ? QD_STEP_Q4_KERNEL("q35_step_" #KIND, verify, rows)                   \
    : (w).bits == 5          ? ROWS(#KIND "_q5", verify)                                            \
    : (w).bits == 6          ? ROWS(#KIND "_q6", verify)                                            \
    : (w).bits == 8          ? ROWS(#KIND "_q8", verify)                                            \
                             : ROWS(#KIND "_bf16", verify))
 #define PICK_TABLE(KIND, w, s)                                                                     \
-  (!(s)->f16 || !(w).bits ? PICK(KIND, w, (s)->verify)                                             \
+  (!(s)->f16 || !(w).bits ? PICK(KIND, w, (s)->verify, (s)->rows)                                  \
    : (w).bits == 3        ? ROWS(#KIND "_q3_f16", (s)->verify)                                     \
    : (w).bits == 4        ? ROWS(#KIND "_q4_f16", (s)->verify)                                     \
    : (w).bits == 5        ? ROWS(#KIND "_q5_f16", (s)->verify)                                     \
@@ -130,7 +130,7 @@ static void project(qd_graph *g, const qd_step *s, qd_matrix w, uint32_t y, uint
   EMIT(g,
        !shared  ? PICK_TABLE(project, w, s)
        : s->f16 ? ROWS("head_q4_f16", s->verify)
-                : ROWS("head_q4", s->verify),
+                : QD_STEP_Q4_KERNEL("q35_step_head", s->verify, s->rows),
        B(s->scaled, s->squares, w.weight, scales(w), biases(w), y),
        B(s->H, N, s->rows, w.group, qd_f32_bits(s->eps)),
        up(N, simds * columns(s)), 1, 1, simds * 32u);
@@ -162,7 +162,7 @@ void qd_step_residual(qd_graph *g, const qd_step *s, uint32_t in, qd_matrix w, u
 
 void qd_step_conv(qd_graph *g, const qd_step *s, qd_matrix w, uint32_t taps, uint32_t state,
                   uint32_t y, uint32_t save, uint32_t C, uint32_t T) {
-  EMIT(g, PICK(conv, w, s->verify),
+  EMIT(g, PICK(conv, w, s->verify, s->rows),
        B(s->scaled, s->squares, w.weight, scales(w), biases(w), taps, state, y, save ? save : y),
        B(s->H, C, s->rows, w.group, qd_f32_bits(s->eps), T), up(C, 4u * columns(s)), 1, 1, 128);
 }

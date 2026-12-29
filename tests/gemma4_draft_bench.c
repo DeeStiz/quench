@@ -1,6 +1,8 @@
 // Gemma 4 with its draft model, on the GPU.
 //   gemma4_draft_bench MODEL DRAFT METALLIB TOKENS [DUMP] < PROMPTS
 // PROMPTS has the token IDs of one prompt per line, the longest first.
+// GEMMA4_BENCH_IDS names a new text file for cross-build comparisons. Each line:
+// zero-based prompt index, greedy/sampled, plain/copies/drafts, output count, IDs.
 //
 // After the first prompt it times a one-row step, blocks of checked rows and runs
 // of draft steps, and sets the costs that choose how much to draft. DUMP gets what
@@ -147,15 +149,15 @@ typedef struct {
   uint32_t drafted, accepted, blocks, copied, differ;
 } totals;
 
-static int decode(gemma *e, const uint32_t *ids, uint32_t n, uint32_t tokens, int sampled, int first,
-                  totals *sum) {
+static int decode(gemma *e, const uint32_t *ids, uint32_t n, uint32_t tokens, int sampled, int prompt,
+                  totals *sum, FILE *record) {
   static const uint32_t stops[] = {1, 106, 50};
   static reply out[MODES];
   qd_engine_result r[MODES] = {0};
   gemma4_drafter *drafter = e->drafter;
   uint32_t gram = e->gram;
   for (int k = 0; k < MODES; ++k) {
-    int mode = (first + k) % MODES;
+    int mode = (prompt + sampled + k) % MODES;
     qd_engine_sampling s = {.temperature = 1.0f, .top_p = 0.95f, .top_k = 64, .seed = 7};
     qd_engine_request q = {.ids = ids, .count = n, .max_tokens = tokens, .stops = stops,
                            .stop_count = 3, .emit = keep, .context = &out[mode],
@@ -170,6 +172,20 @@ static int decode(gemma *e, const uint32_t *ids, uint32_t n, uint32_t tokens, in
       return -1;
     sum->seconds[mode] += r[mode].decode_wall_s;
     sum->ids[mode] += out[mode].count - 1u;
+  }
+  // Serialize after all three timed runs, always in the same order.
+  if (record) {
+    static const char *const names[MODES] = {"plain", "copies", "drafts"};
+    for (int m = 0; m < MODES; ++m) {
+      if (!out[m].count || out[m].count != r[m].generated)
+        return fail(e, "incomplete reply for prompt %d, %s", prompt, names[m]);
+      fprintf(record, "%d %s %s %u", prompt, sampled ? "sampled" : "greedy", names[m], out[m].count);
+      for (uint32_t i = 0; i < out[m].count; ++i)
+        fprintf(record, " %u", out[m].ids[i]);
+      fputc('\n', record);
+    }
+    if (ferror(record))
+      return fail(e, "cannot write GEMMA4_BENCH_IDS");
   }
   int same[MODES] = {1, 1, 1};
   for (int m = COPIES; m < MODES; ++m) {
@@ -217,6 +233,8 @@ int main(int argc, char **argv) {
   printf("%s kernels, opened in %.1f s\n", e->steps ? "step" : "row", now() - opened);
   static uint32_t ids[MAX_PROMPT];
   totals sum[2] = {0};
+  const char *path = getenv("GEMMA4_BENCH_IDS");
+  FILE *record = NULL;
   char *text = NULL;
   size_t room = 0;
   int st = 0;
@@ -236,10 +254,16 @@ int main(int argc, char **argv) {
       qd_engine_request q = {.ids = ids, .count = n, .max_tokens = 1, .emit = keep, .context = &one};
       st = run(e, &q, NULL, &r) || (argc > 5 && dump(e, argv[5], n)) || measure(e, n);
     }
+    if (!st && path && !record && !(record = fopen(path, "wx")))
+      st = fail(e, "cannot create %s", path);
     for (int sampled = 0; !st && sampled < 2; ++sampled)
-      st = decode(e, ids, n, tokens, sampled, prompt + sampled, &sum[sampled]);
+      st = decode(e, ids, n, tokens, sampled, prompt, &sum[sampled], record);
   }
   free(text);
+  if (!st && path && (!record || ferror(stdin)))
+    st = fail(e, "missing prompts or input error for GEMMA4_BENCH_IDS");
+  if (record && fclose(record))
+    st = fail(e, "cannot close %s", path);
   for (int i = 0; !st && i < 2; ++i)
     if (sum[i].ids[0] > 0)
       printf("%s in all: plain %.1f, copies %.1f, drafts %.1f tok/s; accepted %u of %u in %u blocks; "
