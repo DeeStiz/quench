@@ -1007,6 +1007,7 @@ void discovered_slot(const config *cfg, model_slot *m, const qs_entry *e) {
                     .est_bytes = e->plan.plan.total};
   m->cache.capacity = e->plan.capacity;
   strcpy(m->dir, e->dir);
+  strcpy(m->dflash, e->draft);
   strcpy(m->name, e->plan.name);
 }
 
