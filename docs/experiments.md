@@ -2,6 +2,50 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Gemma 4's own draft models
+
+**Added** on December 29, 2026: Google's `gemma-4-*-it-assistant` as a [draft model](google-models.md#draft-model) for all five sizes, from GGUF (`mtp-gemma-4-*.gguf` in Q8_0) or safetensors. `quench serve` uses it unasked for the four GGUF targets that were faster on every prompt, E4B, 12B, 26B-A4B and 31B. For MLX targets it is an option.
+
+48 GiB M5 Max. Prompts: a review of a document (1,458 IDs), code (34), prose (22) and math with thinking (59); the 31B ran the first two, the 12B and 26B-A4B from MLX the first three. Each reply was written with no drafts, with copies only and with the draft model and copies, alternating in one process. Tokens per second over all prompts:
+
+| Target, IDs per reply | Greedy: none / copies / draft | Sampled: none / copies / draft | Accepted, greedy; sampled |
+| --- | ---: | ---: | ---: |
+| E4B GGUF, 160 | 94.9 / 95.5 / 158.7 | 93.0 / 92.9 / 151.0 | 340 of 583; 323 of 572 |
+| 12B GGUF, 112 | 48.3 / 46.4 / 77.2 | 47.9 / 47.6 / 74.3 | 266 of 381; 253 of 390 |
+| 26B-A4B GGUF, 128 | 86.3 / 89.6 / 147.4 | 86.4 / 86.2 / 138.5 | 327 of 496; 316 of 489 |
+| 31B GGUF, 64 | 21.7 / 20.1 / 33.1 | 21.2 / 20.7 / 33.2 | 68 of 93; 70 of 105 |
+| E2B MLX, 160 | 226.6 / 223.1 / 236.4 | 229.2 / 214.6 / 239.3 | 156 of 328; 204 of 417 |
+| 12B MLX, 96 | 60.5 / 59.2 / 66.7 | 59.9 / 58.4 / 62.6 | 104 of 193; 114 of 243 |
+| 26B-A4B MLX, 96 | 133.2 / 129.7 / 128.5 | 122.9 / 128.0 / 128.0 | 124 of 212; 81 of 143 |
+
+These are single runs. With nothing to copy, a reply with copies does the work of a plain one, and the two differed by up to 13%, so the MLX totals are close to the noise. Prose gained least: 92.9 to 121.5 on E4B GGUF, and 246 to 237 on E2B MLX. The largest loss was the review on the 26B-A4B MLX, 130 to 107. The prompts have almost nothing to copy (7 IDs in all), so they don't show what copies add.
+
+**The formats differ in what a checked block costs.** Milliseconds:
+
+| Target | Plain step | 2 / 3 / 5 / 8 rows | 1 / 2 / 4 / 7 draft steps |
+| --- | ---: | ---: | ---: |
+| E4B GGUF | 8.91 | 9.09 / 9.35 / 11.59 / 18.64 | 0.47 / 0.84 / 1.49 / 2.42 |
+| 12B GGUF | 19.75 | 18.63 / 23.40 / 33.34 / 51.02 | 1.31 / 2.45 / 4.69 / 7.89 |
+| 26B-A4B GGUF | 9.99 | 11.26 / 12.33 / 15.22 / 21.77 | 1.22 / 2.20 / 4.31 / 7.35 |
+| 31B GGUF | 43.71 | 47.03 / 78.58 / 102.83 / 152.01 | 1.41 / 2.79 / 5.51 / 9.09 |
+| E2B MLX | 4.25 | 8.17 / 8.95 / 9.43 / 9.99 | 0.45 / 0.95 / 1.70 / 2.79 |
+| 12B MLX | 16.72 | 29.90 / 35.70 / 39.40 / 37.34 | 1.25 / 2.22 / 4.34 / 7.89 |
+| 26B-A4B MLX | 7.38 | 11.53 / 12.42 / 14.90 / 19.32 | 1.21 / 2.23 / 4.27 / 7.34 |
+
+The [decode kernels](google-models.md#decode-kernels) make a plain MLX step fast, and a second row nearly doubles its time on E2B and the 12B. A GGUF target has no such kernels and a second row costs it little. The number of tokens to draft comes from a line fitted to these times.
+
+**Correctness.** All 48 greedy and sampled replies above had the IDs of plain decoding. On E2B MLX and E4B GGUF, so did 12 replies each with reuse, parking, pausing, a full context and a wrapped sliding window, also with at most three drafts and no copies. `quench-server` gave three equal replies with E4B GGUF. A sampled reply draws once per token from Gemma's own scores and keeps a draft only if it is the drawn token, so its distribution can't change. Without a draft model, E2B MLX and E4B GGUF gave the same IDs with the same scratch memory as `47588f8b`, at 230 against 230 tokens/s and 105 against 104.
+
+**The draft against 32 bits.** A NumPy program repeated four draft steps for each target from the same caches and hidden rows. The first choice was equal in 27 of 28 steps. The other, on E2B, was a tie within 0.014. Scores were off by 0.05 to 0.16 rms with the larger drafts and 0.15 to 0.31 with those of E2B and E4B.
+
+Tried on E2B on the CPU in 32 bits and left out:
+
+- **The cluster head** in Google's files for E2B and E4B. At least one and two drafts were accepted in 49 and 24% of places in prose, against 51 and 24% with the full head; in code 73 and 54% against 78 and 61%.
+- **4-bit drafts.** Accepted less often than 8-bit ones: in code 73 / 47 / 33 / 27% for at least one to four drafts against 80 / 63 / 50 / 47%. 8 bits gave the acceptance of BF16.
+- **Gemma's hidden row before its last norm** as the draft's input. Clearly worse.
+
+Not run: E2B from GGUF, E4B and 31B from MLX, a target with 8-bit weights, and any Mac but the M5 Max.
+
 ## Dory2.0 on NVIDIA's NVFP4 files
 
 **Built.** [Dory2.0](dory2.md) loads NVIDIA's NVFP4 checkpoint directly. December 29, 2026,

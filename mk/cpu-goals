@@ -63,6 +63,7 @@ gemma4-config-test
 gemma4-ops-test
 gemma4-park-test
 gemma4-step-graph-test
+gemma4-draft-test
 inkling2-config-test
 inkling2-graph-test
 gguf-chat-test

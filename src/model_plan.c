@@ -477,7 +477,7 @@ static int resolve(const qd_plan_context *c, const qd_plan_options *o, qd_plan_s
   const qd_model_family *family = qd_family(c->arch);
   const char *name = family ? family->display_name : "this family";
   if (o->dflash_dir && !(caps & QD_CAP_DFLASH))
-    return fail(error, size, "%s has no DFlash2 drafts", name);
+    return fail(error, size, "%s takes no draft model", name);
   int dflash = o->dflash_dir && *o->dflash_dir;
   int depth = dflash ? 0 : o->mtp_depth >= 0 ? o->mtp_depth : (int)pol->default_mtp_depth;
   // Inkling's --mtp N drafts with its DSpark sidecar.
@@ -598,7 +598,7 @@ static int plan_with(qd_plan_context *c, const qd_plan_options *options, uint64_
   p->mtp_depth = s.depth;
   p->kv_nvfp4 = (uint8_t)s.nvfp4;
   snprintf(p->drafts, sizeof p->drafts, "%s",
-           s.dflash_dir                    ? "dflash2"
+           s.dflash_dir                    ? qd_family_draft(c->arch)
            : s.dspark && p->draft_weights  ? (s.copy_gram ? "dspark+copy" : "dspark")
            : s.depth                       ? "mtp"
            // The consolidated preview only estimates its embedded MTP head.

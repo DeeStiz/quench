@@ -4,6 +4,7 @@
 #include "cli.h"
 
 #include "bench.h"
+#include "gemma4_draft.h"
 #include "gguf_model.h"
 #include "hardware.h"
 #include "int8_prefill.h"
@@ -142,10 +143,20 @@ static json_int_t config_int(const json_t *config, const char *key) {
 }
 
 // A DFlash2 draft has its settings in dflash_config or, in Liquid's, beside
-// the rest.
+// the rest. Gemma 4's drafts are a model type of their own.
 static int is_draft_config(const json_t *config) {
   return json_is_object(json_object_get(config, "dflash_config")) ||
-         json_is_integer(json_object_get(config, "selector_rank"));
+         json_is_integer(json_object_get(config, "selector_rank")) ||
+         gemma4_is_draft(config, NULL);
+}
+
+// Whether a draft's config names a target of this shape.
+static int drafts_for(const json_t *draft, json_int_t hidden, json_int_t vocab) {
+  uint32_t target;
+  if (gemma4_is_draft(draft, &target))
+    return target == hidden;
+  return is_draft_config(draft) && config_int(draft, "hidden_size") == hidden &&
+         config_int(draft, "vocab_size") == vocab;
 }
 
 static int is_draft(const char *dir) {
@@ -180,9 +191,9 @@ static int is_measured_draft(qd_arch arch, const char *dir) {
   return 0;
 }
 
-// The family's measured DFlash2 draft, else the newest (by its config.json),
-// beside the target or among the installed models, that has the target's shape
-// and that the planner accepts. A draft only proposes tokens, so a poor match
+// The draft in the target's companions folder. Otherwise the family's measured
+// one, else the newest (by its config.json), beside the target or among the
+// installed models, that has the target's shape and that the planner accepts. A draft only proposes tokens, so a poor match
 // costs speed and never changes what the target picks.
 static void find_draft(const char *target, qd_plan_context *plan, const qd_plan_options *given,
                        settings *s) {
@@ -191,9 +202,19 @@ static void find_draft(const char *target, qd_plan_context *plan, const qd_plan_
   json_t *config = qd_policy_has(pol, QD_CAP_DFLASH) ? load_config(target) : NULL;
   json_int_t hidden = config_int(config, "hidden_size"), vocab = config_int(config, "vocab_size");
   json_decref(config);
-  if (!hidden || !vocab)
+  if (!hidden || !vocab || (s->arch == QD_ARCH_GEMMA4 &&
+                            !gemma4_draft_by_default((uint32_t)hidden, qd_gguf_known(target))))
     return;
-  char beside[PATH_MAX];
+  char beside[PATH_MAX], why[512];
+  qd_plan_options companion = *given;
+  qd_memory_plan plan_beside;
+  companion.dflash_dir = beside;
+  if (snprintf(beside, sizeof beside, "%s/companions", target) < (int)sizeof beside &&
+      !access(beside, R_OK) && !qd_plan_eval(plan, &companion, &plan_beside, why, sizeof why) &&
+      !(hw && qd_plan_fit(&plan_beside, hw) == QD_FIT_NO)) {
+    snprintf(s->draft, sizeof s->draft, "%s", beside);
+    return;
+  }
   snprintf(beside, sizeof beside, "%s", target);
   size_t end = strlen(beside);
   while (end > 1 && beside[end - 1] == '/')
@@ -223,7 +244,7 @@ static void find_draft(const char *target, qd_plan_context *plan, const qd_plan_
       if (!ok || stat(file, &st))
         continue;
       json_t *draft = load_config(dir);
-      ok = is_draft_config(draft) && config_int(draft, "hidden_size") == hidden && config_int(draft, "vocab_size") == vocab;
+      ok = drafts_for(draft, hidden, vocab);
       json_decref(draft);
       qd_plan_options o = *given;
       o.dflash_dir = dir;
@@ -523,7 +544,7 @@ static int add_settings(const settings *s, const char **args, int n, char *capac
   if (s->draft[0]) {
     char name[PATH_MAX];
     qd_model_name(s->draft, name, sizeof name);
-    fprintf(stderr, "Draft model: %s", name);
+    fprintf(stderr, "Draft model: %s", strcmp(name, "companions") ? name : "in the model's companions folder");
     if (s->others)
       fprintf(stderr, " (%s of %u; choose with --dflash)",
               s->measured ? "the one we measured" : "newest", s->others + 1);
