@@ -14,6 +14,10 @@ RELEASE_DIR := build/release/$(RELEASE_NAME)
 RELEASE_TARBALL := build/release/$(RELEASE_NAME).tar.gz
 RELEASE_SHA256 := $(RELEASE_TARBALL).sha256
 RELEASE_BINS := build/quench build/quench-generate build/quench-server build/quench-tune build/quench-decision
+# The optional calibration command and its imports. The formula installs the
+# same tree under libexec, keeping tools/ next to the native executable.
+RELEASE_CALIBRATION := tools/calibrate_coding.py tools/repair_bench.py tools/repair_tasks.py \
+    tools/reasoning_bench.py tools/eval_tasks.py tools/memory_probe.py
 RELEASE_STATIC_JANSSON ?= 1
 RELEASE_METAL41 ?= 0
 
@@ -42,8 +46,9 @@ release:
 	rm -f $(RELEASE_BINS) $(VERSION_OBJECTS) $(RELEASE_METALLIBS); \
 	$(MAKE) QUENCH_ROUTED=1 JSON_LIBS="$$json_libs" $(RELEASE_BINS) $(RELEASE_METALLIBS)
 	@rm -rf "$(RELEASE_DIR)" "$(RELEASE_TARBALL)" "$(RELEASE_SHA256)"
-	@mkdir -p "$(RELEASE_DIR)/docs/assets"
+	@mkdir -p "$(RELEASE_DIR)/docs/assets" "$(RELEASE_DIR)/tools"
 	@cp $(RELEASE_BINS) $(RELEASE_LIBRARIES) VERSION LICENSE THIRD_PARTY_NOTICES.md "$(RELEASE_DIR)/"
+	@cp $(RELEASE_CALIBRATION) "$(RELEASE_DIR)/tools/"
 	@$(PYTHON) tools/release_files.py readme "$(RELEASE_DIR)/README.md"
 	@cp docs/assets/quench-logo-dark.svg docs/assets/quench-logo-light.svg docs/assets/quench-mark.svg docs/assets/quench-icon-1024.png docs/assets/quench-run.svg "$(RELEASE_DIR)/docs/assets/"
 	@if [ '$(RELEASE_METAL41)' = '1' ]; then \

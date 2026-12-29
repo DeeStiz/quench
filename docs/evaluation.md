@@ -103,6 +103,15 @@ python3.15 tools/repair_bench.py MODEL build/repairs.json --port 18296 --limit 3
 python3.15 tools/repair_bench.py default_model build/other.json --port 18297 --limit 384 --engine mlx-lm
 ```
 
+To model a longer conversation, add `--history .` on both sides from the
+same trusted Quench checkout. This includes the contents of
+`src/server_queue.c`, `src/scratch_pool.c` and `src/chat_budget.c` as
+earlier tool replies in **every** request to the local server. Uncommitted
+edits count. Leave space for this history in the server context. Compare
+matching `suite` and `prefix_sha256` values. The regular
+[coding calibration](commands.md#choose-a-model-for-coding) uses short
+prompts without this history.
+
 Each task gets a fresh directory and up to twelve greedy replies. The model
 reads files, replaces exact return lines, runs public examples and must
 confirm the repair with `FIXED`. The grader interprets a bounded subset of
@@ -129,6 +138,21 @@ Use both launch orders with fresh processes, report task flips and inspect
 tool traces. These four small tasks measure a constrained edit workflow.
 Use [competitive checks](benchmarks.md#competitive-regression-checks)
 for fixed-input generation and output-ID regression checks.
+
+Run A then B, followed by B then A. Check the recorded thermal state,
+pressure, swap-outs, model revision and launch options separately. Supply
+the baseline first in each pair, including the reverse-order pair.
+
+```sh
+python3.15 tools/repair_compare.py build/a1.json build/b1.json build/a2.json build/b2.json
+```
+
+The comparison flags a lost pass on either pair or, when the same tasks
+passed, a rise of more than 5% in total client time. It reports output
+tokens separately. Add `--reference` for a different server with its own
+model alias. This displays the results without applying the regression
+limit. The reports alone cannot verify hardware conditions or exact ID
+parity.
 
 ## Comparing two builds
 

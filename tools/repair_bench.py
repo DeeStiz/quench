@@ -8,10 +8,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 import sys
 import tempfile
 import time
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from eval_tasks import parse_json
@@ -25,6 +26,44 @@ INSTRUCTIONS = (
     "fails, inspect the result and repair it. Once tests pass, reply with exactly FIXED."
 )
 MAX_TURNS = 12
+HISTORY_FILES = ("server_queue.c", "scratch_pool.c", "chat_budget.c")
+MAX_SOURCE_BYTES = 64 * 1024
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def history(root):
+    """Snapshot a completed review once. The grader never accesses the checkout."""
+    result = [dict(role="user", content="Read the queue, scratch allocator and reasoning budget "
+                   "sources in the companion service. Summarize responsibilities only. "
+                   "We'll then switch to the Python project in a different checkout.")]
+    src = os.open(root / "src", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for n, name in enumerate(HISTORY_FILES):
+            path = f"src/{name}"
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=src)
+            with os.fdopen(fd, "rb") as f:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MAX_SOURCE_BYTES:
+                    raise ValueError(f"expected a regular file of 1 to {MAX_SOURCE_BYTES} bytes: {path}")
+                data = f.read(MAX_SOURCE_BYTES + 1)
+            if len(data) != info.st_size or b"\0" in data:
+                raise ValueError(f"changed size or binary contents: {path}")
+            contents = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+            key = f"call_previous_{n}"
+            fn = dict(name="read_file", arguments=json.dumps(dict(path=path)))
+            result.extend([dict(role="assistant", content=None,
+                                tool_calls=[dict(id=key, type="function", function=fn)]),
+                           dict(role="tool", tool_call_id=key, content=contents)])
+    finally:
+        os.close(src)
+    result.append(dict(role="assistant", content="The queue schedules waiting requests, the "
+                       "scratch pool reuses temporary buffers, and the budget module decides "
+                       "how much reasoning a request may use. No files were changed."))
+    return result
 
 
 def suite_id():
@@ -67,9 +106,9 @@ def tool_call(message, finish):
     return call["id"], fn["name"], args
 
 
-def run_task(name, settings, send, pid=None):
+def run_task(name, settings, send, pid=None, *, prefix=()):
     task = TASKS[name]
-    messages = [dict(role="user", content=f"{task.prompt}\n{INSTRUCTIONS}")]
+    messages = [*prefix, dict(role="user", content=f"{task.prompt}\n{INSTRUCTIONS}")]
     turns, seen = [], set()
     first_tool = first_test = error = None
     attempts = valid = checks = 0
@@ -156,13 +195,23 @@ def main(argv=None):
     p.add_argument("--effort", default="default", choices=["default", "none", "low", "medium", "high", "xhigh"])
     p.add_argument("--limit", type=int, default=512, help="maximum tokens per request")
     p.add_argument("--server-pid", type=int, help="sample the isolated server footprint on macOS")
+    p.add_argument("--history", type=Path, metavar="DIR",
+                   help="prepend a review of src/{server_queue,scratch_pool,chat_budget}.c from a Quench checkout")
     args = p.parse_args(argv)
     if not 1 <= args.port <= 65535 or args.limit < 1 or (args.server_pid is not None and args.server_pid < 1):
         p.error("expected valid port, positive limit and positive PID")
     url = f"http://127.0.0.1:{args.port}/v1/chat/completions"
+    prefix, post = (), urlopen
+    if args.history is not None:
+        try:
+            prefix = history(args.history)
+        except (OSError, ValueError) as exc:
+            p.error(f"--history: {exc}")
+        # Never forward checkout contents to a proxy or a redirect target.
+        post = build_opener(ProxyHandler({}), NoRedirect()).open
 
     def send(data):
-        with urlopen(Request(url, data, {"Content-Type": "application/json"}), timeout=120) as response:
+        with post(Request(url, data, {"Content-Type": "application/json"}), timeout=120) as response:
             return response.read()
 
     settings = dict(model=args.model, temperature=0, max_tokens=args.limit)
@@ -170,9 +219,11 @@ def main(argv=None):
         settings["reasoning_effort"] = args.effort
     os.umask(0o077)
     with args.output.open("x") as f:
-        rows = [run_task(name, settings, send, args.server_pid) for name in TASKS]
+        rows = [run_task(name, settings, send, args.server_pid, prefix=prefix) for name in TASKS]
         report = dict(suite=suite_id(), engine=args.engine, settings=settings, rows=rows,
                       summary=summary(rows))
+        if prefix:
+            report["prefix_sha256"] = hashlib.sha256(json.dumps(prefix).encode()).hexdigest()
         json.dump(report, f, allow_nan=False)
     print(json.dumps(report["summary"]))
     return 2 if report["summary"]["errors"] else int(not all(r["passed"] for r in rows))

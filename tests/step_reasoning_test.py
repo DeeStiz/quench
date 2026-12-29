@@ -3,6 +3,7 @@ import ast
 import json
 import operator
 import os
+import sys
 
 from reasoning_server_test import ask, user
 
@@ -96,6 +97,8 @@ def run(name, task, source, cases, mode):
 def main():
     if os.getenv("QUENCH_SLOT") != "exclusive":
         raise SystemExit("reserve GPU first")
+    if sys.argv[2:] == ["--selection-only"]:
+        return selection()
     assert not check("f()", [({}, 0)])
     assert not check("n // 4096", [({"n": 1}, 1)])
     tasks = [
@@ -115,6 +118,11 @@ def main():
                 assert a[phase].get(key) == b[phase].get(key)
             assert argument(a[phase], "replace_expression", "expression") == argument(
                 b[phase], "replace_expression", "expression")
+    selection()
+    print("Step workflow checks passed")
+
+
+def selection():
     # Additional file selection probes.
     # Force a genuine choice among plausible module names, with no writes
     # or shell available. Require the exact file, including directory.
@@ -147,7 +155,6 @@ def main():
             if not pair["steps"]:
                 regressions.append((target, seed, pair["unlimited"]))
     assert not regressions, regressions
-    print("Step workflow checks passed")
 
 
 if __name__ == "__main__":

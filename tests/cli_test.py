@@ -103,7 +103,7 @@ class CliTests(unittest.TestCase):
         self.env = dict(os.environ, QUENCH_MODELS=str(self.models), STUB_LOG=str(self.log),
                         TMPDIR=str(root), HOME=str(root / "home"))
         for name in ("QUENCH_API_KEY", "HF_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "XDG_CACHE_HOME",
-                     "OMLX_BASE_PATH", "OSU_MODELS_DIR"):
+                     "OMLX_BASE_PATH", "OSU_MODELS_DIR", "QUENCH_CODING_PROFILES"):
             self.env.pop(name, None)
         self.home = root / "home"
         self.home.mkdir()
@@ -430,6 +430,151 @@ class CliTests(unittest.TestCase):
         for extra in [("--capacity", "4096x"), ("--port", "0"), ("--workload", "chat")]:
             self.quench("optimize", "short", "--workload", "coding", *extra, status=2)
         self.quench("optimize", "short", "--workload", "chat", "--capacity", "2000000", status=1)
+        self.assertFalse(self.log.exists())
+
+    def coding_plan(self, model, capacity, reasoning, draft=None):
+        args = ["optimize", model, "--workload", "coding", "--capacity", str(capacity),
+                "--calibration-plan", "--reasoning-budget", reasoning]
+        if draft:
+            args += ["--dflash", draft, "--dflash-max-rows", "4"]
+        result = json.loads(self.quench(*args).stdout)
+        plan, argv = result["plan"], result["argv"]
+        expected = dict(model=str(model.resolve()), capacity=capacity, reasoning=reasoning,
+                        draft=str(draft.resolve()) if draft else "", rows=4 if draft else 0)
+        self.assertEqual({k: plan[k] for k in expected}, expected)
+        self.assertEqual(argv[:2], [str(self.bin / "quench-server"), expected["model"]])
+        self.assertNotIn("--port", argv)
+        self.assertEqual(argv[argv.index("--metallib") + 1], str(self.bin / "stages.metallib"))
+        self.assertIn("--early-prefix-mark", argv)
+        for flag, value in (("--capacity", str(capacity)), ("--kv-cache", "bf16"),
+                            ("--reasoning-budget", "auto" if reasoning == "auto" else None),
+                            ("--dflash", expected["draft"]), ("--dflash-max-rows", "4" if draft else None)):
+            if value:
+                self.assertEqual(argv[argv.index(flag) + 1], value)
+            else:
+                self.assertNotIn(flag, argv)
+        return plan, argv
+
+    @staticmethod
+    def coding_profile(plan, seconds):
+        return dict(plan=plan, seconds_per_success=seconds, peak_bytes=1 << 30,
+                    output_tokens=512, trials=2, successes=8)
+
+    def test_coding_selects_the_fastest_calibrated_command_at_the_requested_capacity(self):
+        (self.bin / "stages.metallib").write_bytes(b"metal")
+        short, fast = self.models / "short", self.models / "agent's $model"
+        plans.write_model(short, plans.QWEN35, plans.TENSORS)
+        plans.write_model(fast, plans.qwen4_config(), plans.TENSORS)
+        draft = self.add_draft("draft model", 1000)
+        small, small_cmd = self.coding_plan(short, 4096, "unlimited")
+        large, _ = self.coding_plan(short, 8192, "auto")
+        winner, win_cmd = self.coding_plan(fast, 8192, "auto", draft)
+        cache = self.home / ".quench/coding.json"
+        cache.parent.mkdir(exist_ok=True)
+        profiles = [self.coding_profile(small, 1.5), self.coding_profile(winner, 1.25),
+                    self.coding_profile(large, 2.0), dict(self.coding_profile(large, 0.1), successes=0)]
+        cache.write_text(json.dumps(dict(version=1, profiles=profiles)))
+        cache.chmod(0o600)  # Match the calibrator regardless of the host umask.
+        coding = ("--workload", "coding")
+        for capacity, expected in (((), win_cmd), (("--capacity", "4096"), small_cmd),
+                                   (("--capacity", "8192"), win_cmd)):
+            r = self.quench("recommend", *coding, *capacity)
+            self.assertIn(Path(expected[1]).name, r.stdout)
+            self.assertIn("s/success", r.stdout)
+            self.assertEqual(shlex.split(self.quench("optimize", *coding, *capacity).stdout), expected)
+        for command in ("recommend", "optimize"):
+            r = self.quench(command, *coding, "--capacity", "6144", status=1)
+            self.assertIn("calibrate_coding.py", r.stderr)
+        self.assertFalse(self.log.exists())
+        args = ("optimize", *coding, "--port", "8976")
+        cmd = shlex.split(self.quench(*args).stdout)
+        i = cmd.index("--port")
+        self.assertEqual(cmd[i + 1], "8976")
+        self.assertEqual(cmd[:i] + cmd[i + 2:], win_cmd)
+        self.quench(*args, "--serve", STUB_ARGS_ONLY="1")
+        self.assertEqual(self.records("args"), [cmd[1:]])
+
+    def test_coding_rejects_invalid_profiles_and_never_serves_cached_argv(self):
+        (self.bin / "stages.metallib").write_bytes(b"metal")
+        model = self.models / "agent"
+        plans.write_model(model, plans.QWEN35, plans.TENSORS)
+        plan, argv = self.coding_plan(model, 4096, "unlimited")
+        profile = self.coding_profile(plan, 1.0)
+        cache = self.home / "profiles.json"
+        self.env.update(QUENCH_CODING_PROFILES=str(cache), STUB_ARGS_ONLY="1")
+        args = ("optimize", "--workload", "coding")
+        invalid = [dict(profile, seconds_per_success=-1), dict(profile, trials=0),
+                   dict(profile, plan=dict(plan, rows=4)), dict(profile, plan=dict(plan, model=model.name)),
+                   dict(profile, plan=dict(plan, reasoning="32")), dict(profile, plan={}, argv=argv),
+                   dict(profile, plan=dict(plan, reasoning="auto"))]
+        for data in (None, "{", json.dumps(dict(version=2, profiles=[profile])),
+                     json.dumps(dict(version=1, profiles=invalid))):
+            if data is not None:
+                cache.write_text(data)
+                cache.chmod(0o600)
+            r = self.quench(*args, "--serve", status=1)
+            self.assertIn("calibrate_coding.py", r.stderr)
+        self.assertFalse(self.log.exists())
+        cache.write_text(json.dumps(dict(version=1, profiles=[profile])))
+        cache.chmod(0o620)
+        self.quench(*args, "--serve", status=1)
+        self.assertFalse(self.log.exists())
+        cache.chmod(0o600)
+        self.assertEqual(shlex.split(self.quench(*args).stdout), argv)
+        self.quench(*args, status=1, QUENCH_QWEN35_DECODE="rows")
+        self.quench(*args, status=1, QUENCH_PICKED_PARTS="2")
+        (self.bin / "stages-portable.metallib").write_bytes(b"fallback")
+        self.quench(*args, status=1)
+
+    def test_coding_drops_stale_server_kernels_model_and_draft(self):
+        metal = self.bin / "stages.metallib"
+        metal.write_bytes(b"metal")
+        model = self.models / "Qwen4-tiny"
+        plans.write_model(model, plans.qwen4_config(), plans.TENSORS)
+        draft = self.add_draft("draft", 1000)
+        cache = self.home / "profiles.json"
+        self.env["QUENCH_CODING_PROFILES"] = str(cache)
+        sidecar = model / "companions/dspark-test.gguf"
+        sidecar.parent.mkdir()
+        sidecar.write_bytes(b"sidecar")
+        plan, _ = self.coding_plan(model, 4096, "auto", draft)
+        altered = self.coding_profile(dict(plan, rows=6), 1.0)
+        cache.write_text(json.dumps(dict(version=1, profiles=[altered])))
+        cache.chmod(0o600)
+        self.quench("recommend", "--workload", "coding", status=1)
+        for path in (metal, self.bin / "quench-server", model / "model.safetensors",
+                     draft / "model.safetensors", sidecar):
+            with self.subTest(path=path):
+                plan, _ = self.coding_plan(model, 4096, "auto", draft)
+                cache.write_text(json.dumps(dict(version=1, profiles=[self.coding_profile(plan, 1.0)])))
+                cache.chmod(0o600)
+                self.quench("recommend", "--workload", "coding")
+                st = path.stat()
+                if path.parent == self.bin:
+                    # Replace one byte without changing the size or mtime.
+                    path.write_bytes(path.read_bytes()[:-1] + b" ")
+                    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+                else:
+                    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
+                r = self.quench("recommend", "--workload", "coding", status=1)
+                self.assertIn("calibrate_coding.py", r.stderr)
+
+    def test_coding_rejects_unsupported_options_before_launch(self):
+        model = self.models / "Qwen4-tiny"
+        plans.write_model(model, plans.qwen4_config(), plans.TENSORS)
+        draft = self.add_draft("draft", 1000)
+        coding = ("--workload", "coding")
+        plan = ("optimize", model, *coding, "--calibration-plan", "--reasoning-budget", "auto")
+        cap = ("--capacity", "4096")
+        self.quench(*plan, *cap, status=1)  # No stages.metallib to fingerprint.
+        (self.bin / "stages.metallib").write_bytes(b"metal")
+        rows = (*plan, *cap, "--dflash", draft, "--dflash-max-rows")
+        for args in [plan, (*plan, *cap, "--serve"), (*plan, *cap, "--port", "8989"),
+                     (*plan, *cap, "--dflash-max-rows", "4"), (*rows, "2"), (*rows, "9"),
+                     ("optimize", "--workload", "chat"), ("optimize", *coding, "--reasoning-budget", "auto"),
+                     ("recommend", *coding, "--serve"), ("recommend", *coding, "--port", "8989")]:
+            with self.subTest(args=args):
+                self.quench(*args, status=2, STUB_ARGS_ONLY="1")
         self.assertFalse(self.log.exists())
 
     def test_optimize_lean_and_reasoning_overrides(self):

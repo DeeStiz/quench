@@ -2,6 +2,12 @@
 
 Changes in each release, newest first. The archives and their checksums are on the [releases page](https://github.com/DeeStiz/quench/releases).
 
+## 0.5.0
+
+- **Graded coding sessions.** [Four repair tasks](docs/evaluation.md#graded-file-repairs) run against local chat servers. They check the resulting files, include failed tests and conflicting edits, and report time per successful task, first tool response, tokens, reuse and memory. Add `--history` for a longer conversation.
+- **Faster verification of short drafts.** Shared Q4 kernels now check small blocks in groups of two or four. On a 48 GiB M5 Max, [Gemma 4 E2B](docs/experiments.md#short-verification-blocks-on-mlx-4-bit-weights) took 4.6 ms to check two rows, down from 7.3 ms. Across five prompts with a draft model, throughput rose about 1%.
+- **Local coding profiles.** [Compare checkpoints, reasoning settings and an optional draft](docs/commands.md#choose-a-model-for-coding). Once calibrated, `quench recommend --workload coding` shows the fastest qualifying setup that fits and `quench optimize --workload coding --serve` starts it. The original memory-based recommendation remains available.
+
 ## 0.4.2
 
 - **Gemma 4 from GGUF, with pictures and drafts.** All five sizes run from [GGUF files](docs/google-models.md#gguf-files), and read pictures with [their projector](docs/google-models.md#image-projectors-for-gguf). E2B and E4B now read pictures from MLX files too. Google's small [draft models](docs/google-models.md#draft-model) are used unasked for GGUF files when one is installed. On a 48 GiB M5 Max they made greedy replies [1.5 to 1.7 times as fast](docs/experiments.md#gemma-4s-own-draft-models) on a few prompts. MLX files gained little, so ask for a draft there with `--dflash`.

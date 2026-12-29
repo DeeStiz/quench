@@ -2,6 +2,121 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Local coding calibration
+
+December 29, 2026, 48 GiB M5 Max. The [coding calibrator](commands.md#choose-a-model-for-coding)
+ran [four repairs](evaluation.md#graded-file-repairs), suite `6e6c508eb6e9`,
+with Muse Glimmer 1.5 30B Quench4 and its INT4 assistant. BF16 KV and
+prefill, 2,048-row chunks, 32,768 positions, DFlash2 capped at 16 rows,
+early prefix checkpoints and background deferral. Greedy requests,
+384 output tokens each, no client effort setting. The server planned
+18.00 GiB of Metal allocation.
+
+A first run tried both copies alone and the assistant. Copies alone
+solved 2/4 at xhigh and 4/4 at low, but the Mac warmed to fair.
+Two assistant launches and the final copies baseline missed the thermal
+gate. The tool refused to write a profile. In the two usable assistant
+runs it solved 4/4 at low and 2/4 at xhigh.
+
+The repeat held the installed assistant fixed (`--require-draft`) and
+allowed 28 seconds between processes plus time to return to nominal.
+Fresh servers ran xhigh, low, low and xhigh, with an eight-token primer
+outside the timed region. Client time includes every graded request
+and all four tasks, even misses.
+
+| Reasoning | Passed per run | Seconds per run | Seconds per success | Output IDs per run | Cached prompt IDs per run |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Native (xhigh) | 2/4 | 21.21, 21.28 | 10.62 | 2,658 | 19,908 |
+| Auto (low) | 4/4 | 15.63, 15.75 | 3.92 | 1,679 | 22,609 |
+
+The first valid tool result on each repair took 1.05–1.76 s at xhigh
+and 0.54–1.30 s at low. The native setting hit the per-request output
+limit on both single-file calibration tasks. Both modes repaired the
+conflict and changed both files on the retry task. All four timed runs
+had nominal thermal endpoints, normal pressure and zero swap-outs.
+Sampled process footprint peaked at 1.49 GiB. This excludes much of the
+mapped model, so use the Metal plan for fit. The target's `SHA256SUMS`
+digest starts `24a70e8f54c6`, the assistant's HF revision `1966a87abdb3`,
+and the server's SHA-256 `3994a9989dd2`.
+
+A separate `optimize --workload coding --serve` process loaded the
+private test profile. Its catalog confirmed low reasoning, 16-row
+DFlash2, BF16 KV and 32,768 positions. It solved the conflict case
+after a 10,727-token opening prompt with the earlier review
+(`--history .`, prefix digest `3fea1d8a05b0`). The four short tasks
+alone cannot establish a general coding default. The user must opt
+into calibration before Quench uses this selection.
+
+In a separate longer replay, each fresh server solved both held-out
+tasks after the same review, with a 10,727-token opening request on
+the conflict task and 10,739 tokens on the retry. Seed 117, greedy,
+384 output tokens per request, order xhigh, low, low, xhigh. This
+control disabled parking and keep-warm, and omitted the extra prefix
+and deferral flags. Output counts for the two tasks together were
+1,295 at xhigh and 815 at low. Full output IDs repeated within each
+setting (SHA-256 prefixes `2982eb068441` and `8ba467be0e59`). Pressure
+was normal and swap-outs stayed at zero. All four runs had fair thermal
+readings, so they count for correctness and tokens only.
+
+An unassisted mlx-lm run with the same Glimmer weights and low
+reasoning did not finish the four repairs within the 150-second
+comparison limit. It provides neither a score nor a speed ratio.
+
+### Controls on other models
+
+Use the [paired report check](evaluation.md#graded-file-repairs) on
+isolated runs, and check prompt hashes and full output IDs from the
+native recordings separately. No calibrated plan was saved for the
+following checkpoints.
+
+**Qwen3.5 4B.** A second comparison used oMLX 0.8.5 with the
+[original weights](#short-verification-blocks-on-mlx-4-bit-weights)
+and the same greedy repairs at 384 output tokens per turn. Quench
+used automatic reasoning, BF16 KV and prefill, copies and 8,192
+positions. oMLX used `enable_thinking=false`, a fresh paged cache
+and one concurrent request. Fresh servers in Quench, oMLX, oMLX,
+Quench order all passed cartons and overlap only. Output counts per
+run were 1,396 and 1,461 respectively. Sampled peak process footprint
+was 3.18 and 4.05 GiB respectively, pressure normal, zero swap-outs.
+All four had fair thermal readings, ruling out a timing comparison.
+
+**Qwen4.** In a preliminary single pass on `9c4d2476`, the 35B-A3B
+abliterated oQ4 checkpoint with its built-in MTP head passed three
+repairs at both native and automatic reasoning. Both missed the
+two-file retry, with 926 and 697 output tokens across the four tasks.
+BF16 KV and prefill, 8,192 positions, 2,048-row chunks, greedy,
+384 output tokens per turn. Both runs were warm enough to exclude
+timing. The separate full step workflow stopped on an incorrect
+read path on the ring task.
+
+For the [selection probes](server-api.md#experimental-qwen4-reasoning-budgets),
+use `tests/step_reasoning_test.py MODEL_ID --selection-only` on a fresh
+server with the r12 DFlash2 assistant capped at four rows and
+`--step-reasoning`. Temperature 0.6, 4,096 output tokens, three seeds
+for each of four files. Both builds scored 6/12 in steps mode (1,418
+output IDs) and 5/12 with unlimited reasoning (3,858). All 24 file
+choices, prompt hashes, output IDs, reuse counts and stop reasons
+matched across builds. Steps missed two choices where unlimited
+succeeded. Keep step reasoning experimental.
+
+**Qwen3.8 27B 4-bit.** HF revision `b935172e4bb5`. Same short
+repair settings as [Qwen3.5](#multi-turn-file-repairs), suite
+`6e6c508eb6e9`, fresh processes in stock, candidate, mlx-lm and
+reverse order. The four native recordings matched on every prompt
+hash, output ID, reuse count and stop reason (combined SHA-256
+prefix per run `9fa412b13df7`). Each produced 1,416 output IDs.
+Each mlx-lm run produced 1,406.
+
+The strict workflow score was 0/4 on both Quench builds and 1/4 on
+mlx-lm, in both orders. Replaying each recorded tool call into a
+fresh project, checking its return value and testing all inputs on
+the final files gave a different picture. Quench fixed both overlap
+and cursor, then explained the patch instead of replying `FIXED`.
+mlx-lm fixed and confirmed cursor only. The remaining attempts used
+all twelve turns. Neither server qualified. Pressure stayed normal,
+with no swap-outs. Five runs had at least one fair thermal endpoint,
+so the times are excluded.
+
 ## Short verification blocks on MLX 4-bit weights
 
 December 29, 2026, 48 GiB M5 Max, macOS 27.3 (26C62). Against `9c4d2476`,
@@ -35,7 +150,11 @@ and 285.7 to 290.2 and 289.8 IDs/s. Sampled went from 277.5 and 273.0 to
 279.2 and 277.5. All 30 replies per process matched across builds
 (output file SHA-256 prefix `c8afe78eb32d`). Draft acceptance stayed at
 104/233 greedy and 124/276 sampled. Peak footprint was 3,111–3,113 MiB
-(`time -l`). The separate state test matched all 822 IDs in 12 replies
+(`time -l`). In run order, whole-process wall times were 12.61, 12.62,
+12.61 and 12.85 s. User plus system CPU times were 1.77, 2.03, 2.17 and
+2.19 s. The changed C and Metal source in `step_ops` and `gemma4_step`
+went from 19,552 to 19,759 cl100k tokens. The separate state test
+matched all 822 IDs in 12 replies
 across plain, drafts with copies and three-token drafts, including
 parking, resume, reuse and cache wraparound.
 

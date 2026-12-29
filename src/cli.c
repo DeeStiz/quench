@@ -4,6 +4,7 @@
 #include "cli.h"
 
 #include "bench.h"
+#include "coding_profile.h"
 #include "gemma4_draft.h"
 #include "gguf_model.h"
 #include "hardware.h"
@@ -41,12 +42,12 @@ void quench_help(FILE *out) {
         "  list                       Show the models you have and whether they fit this Mac\n"
         "  search TEXT                Filter installed chat models by name or family\n"
         "  pull PUBLISHER/MODEL       Print an hf download command without running it\n"
-        "  recommend [--capacity N]   Find the smallest comfortable memory plan\n"
+        "  recommend [options]        Find a memory fit or a calibrated coding plan\n"
         "  doctor                     Check GPU support and local server files\n"
         "  top [--port N]             Show the active model and queue now\n"
         "  run MODEL [PROMPT]         Ask one question, or chat when there is no prompt\n"
         "  serve MODEL [options]      Start the OpenAI- and Anthropic-compatible server\n"
-        "  optimize MODEL [options]   Plan a serve command for a workload\n"
+        "  optimize [MODEL] [options] Plan a serve command for a workload\n"
         "  check MODEL [options]      Show a model's memory use and longest context\n"
         "  check --kernels            Check Metal tile products without loading a model\n"
         "  qualify --report           Compare Metal backends without a model (JSON)\n"
@@ -84,13 +85,17 @@ static int run_usage(FILE *out, int status) {
 }
 
 static int optimize_usage(FILE *out, int status) {
-  fputs("usage: quench optimize MODEL --workload coding|chat|long-context|lean [options]\n\n"
+  fputs("usage: quench optimize MODEL --workload coding|chat|long-context|lean [options]\n"
+        "       quench optimize --workload coding [--capacity N] [--port N] [--serve]\n\n"
+        "Without MODEL, use the fastest verified local coding profile that fits.\n"
         "Print a memory-checked serve command. No benchmark or server starts by default.\n"
         "  --reasoning-budget auto|N|unlimited  Short answers by model (default for lean),\n"
         "                   a Qwen4 limit (1-1048576), or the native model default\n"
         "  --capacity N    Require this many positions instead of sizing automatically\n"
         "  --port N        Select the server port (default 8090)\n"
-        "  --serve         Start the server instead of printing the command\n", out);
+        "  --serve         Start the server instead of printing the command\n"
+        "  --calibration-plan  Emit a coding trial as JSON with MODEL and --capacity.\n"
+        "                   Accepts --dflash DIR and --dflash-max-rows N for trials.\n", out);
   return status;
 }
 
@@ -324,7 +329,7 @@ static int choose(const char *dir, qd_plan_options given, int want_draft, settin
   return 0;
 }
 
-static void print_command(FILE *out, const char *const *args) {
+void cli_print_command(FILE *out, const char *const *args) {
   for (int i = 0; args[i]; ++i) {
     const char *s = args[i];
     if (i)
@@ -361,7 +366,7 @@ static int download_command(FILE *out, const char *repo, const char *folder) {
     return 1;
   }
   const char *args[] = {"hf", "download", repo, "--local-dir", path, NULL};
-  print_command(out, args);
+  cli_print_command(out, args);
   return 0;
 }
 
@@ -631,17 +636,21 @@ static int doctor(void) {
 
 static int optimize_main(int argc, char **argv) {
   const char *work = NULL, *port = NULL, *reasoning = NULL;
-  uint32_t budget = 0;
-  int launch = 0;
+  uint32_t budget = 0, rows = 0;
+  int launch = 0, calibrate = 0;
+  const char *draft = NULL;
   qd_plan_options o = {.kv_nvfp4 = QD_KV_BF16, .mtp_depth = -1};
   if (argc == 3 && (!strcmp(argv[2], "--help") || !strcmp(argv[2], "-h")))
     return optimize_usage(stdout, 0);
-  if (argc < 3 || argv[2][0] == '-')
-    return optimize_usage(stderr, 2);
-  for (int i = 3; i < argc; ++i) {
+  int implicit = argc < 3 || argv[2][0] == '-';
+  for (int i = implicit ? 2 : 3; i < argc; ++i) {
     const char *a = argv[i];
     if (!strcmp(a, "--help") || !strcmp(a, "-h"))
       return optimize_usage(stdout, 0);
+    if (!strcmp(a, "--calibration-plan") && !calibrate) {
+      calibrate = 1;
+      continue;
+    }
     if (!strcmp(a, "--serve") && !launch) {
       launch = 1;
       continue;
@@ -650,7 +659,11 @@ static int optimize_main(int argc, char **argv) {
       return optimize_usage(stderr, 2);
     const char *v = argv[i];
     unsigned long n = decimal(v);
-    if (!strcmp(a, "--workload") && !work)
+    if (!strcmp(a, "--dflash") && !draft && *v)
+      draft = v;
+    else if (!strcmp(a, "--dflash-max-rows") && !rows && n && n <= UINT32_MAX)
+      rows = (uint32_t)n;
+    else if (!strcmp(a, "--workload") && !work)
       work = v;
     else if (!strcmp(a, "--reasoning-budget") && !reasoning && !qd_parse_reasoning_budget(v, &budget))
       reasoning = v;
@@ -661,8 +674,19 @@ static int optimize_main(int argc, char **argv) {
     else
       return optimize_usage(stderr, 2);
   }
-  if (!work)
+  if (!work || (!calibrate && (draft || rows)))
     return optimize_usage(stderr, 2);
+  if (implicit) {
+    if (strcmp(work, "coding") || reasoning || calibrate)
+      return optimize_usage(stderr, 2);
+    return qd_coding_select(o.capacity, 0, launch, port);
+  }
+  if (calibrate) {
+    if (strcmp(work, "coding") || !o.capacity || launch || port || (rows && !draft) ||
+        (budget && budget != QD_REASONING_AUTO))
+      return optimize_usage(stderr, 2);
+    return qd_coding_calibration(argv[2], o.capacity, reasoning ? reasoning : "unlimited", draft, rows);
+  }
   int lean = !strcmp(work, "lean"), coding = lean || !strcmp(work, "coding");
   int longest = !strcmp(work, "long-context");
   if (lean && !reasoning) {
@@ -752,15 +776,13 @@ static int optimize_main(int argc, char **argv) {
     else
       fputs("Reasoning: keeping this model's native settings.\n", stderr);
   }
-  if (coding && qd_provider_policy_for_arch(p.arch)->supports_early_mark)
-    args[n++] = "--early-prefix-mark";
-  if (coding && p.arch == QD_ARCH_MUSE_GLIMMER)
-    args[n++] = "--defer-opencode-background";
+  if (coding)
+    n = qd_coding_flags(p.arch, args, n);
   fprintf(stderr, "%s: %u positions, BF16 KV, %s drafts, %.2f GiB planned. "
                   "Server calibration remains automatic.\n", work, p.capacity, p.drafts,
           (double)p.total / (1ull << 30));
   if (!launch) {
-    print_command(stdout, args);
+    cli_print_command(stdout, args);
     return 0;
   }
   execv(server, (char *const *)(uintptr_t)args);
@@ -1598,12 +1620,22 @@ int quench_cli_main(int argc, char **argv) {
     return help ? 0 : 2;
   }
   if (!strcmp(argv[1], "recommend")) {
-    unsigned long n = argc == 2 ? 8192 : 0;
-    if (argc == 4 && !strcmp(argv[2], "--capacity"))
-      n = decimal(argv[3]);
-    if (n >= MIN_CONTEXT && n < UINT32_MAX)
-      return recommend((uint32_t)n);
-    fputs("usage: quench recommend [--capacity N]\nLeast planned memory at N positions (default 8192, minimum 4096).\n",
+    unsigned long n = 0;
+    int coding = 0, valid = argc % 2 == 0;
+    for (int i = 2; valid && i < argc; i += 2) {
+      if (!strcmp(argv[i], "--capacity") && !n) {
+        n = decimal(argv[i + 1]);
+        valid = n >= MIN_CONTEXT && n < UINT32_MAX;
+      } else if (!strcmp(argv[i], "--workload") && !coding && !strcmp(argv[i + 1], "coding"))
+        coding = 1;
+      else
+        valid = 0;
+    }
+    if (valid)
+      return coding ? qd_coding_select((uint32_t)n, 1, 0, NULL) : recommend(n ? (uint32_t)n : 8192);
+    fputs("usage: quench recommend [--capacity N] [--workload coding]\n"
+          "Least planned memory at N positions (default 8192, minimum 4096).\n"
+          "For coding, select a verified local plan, optionally at exactly N positions.\n",
           help ? stdout : stderr);
     return help ? 0 : 2;
   }

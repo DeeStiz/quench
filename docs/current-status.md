@@ -9,7 +9,7 @@ This page says what is true of `main` now and what is still open. Results and dr
 - **Chat models.** [Supported models](runtime.md#running-a-model) lists each family's inputs, drafting and KV formats, and the checkpoints we have run. `build/quench check MODEL` says whether one fits your Mac.
 - **Other models.** [Models and lanes](runtime.md#non-llm-models-and-lanes) covers speech, images, video, embeddings, decisions and music. ACE-Music runs from the command line only.
 - **Server.** [`quench-server`](server.md) keeps one chat model loaded and [switches on request](server-api.md#selecting-a-model). The [other lanes](server-lanes.md) load beside it when memory allows and replace idle ones when it doesn't.
-- **Workload planning.** [`quench optimize`](commands.md#plan-for-a-workload) prints a server command or starts it with `--serve`. The [Lean profile](commands.md#reasoning-defaults) selects reasoning settings for short proofs. Other workloads keep native reasoning unless you opt in.
+- **Workload planning.** [`quench optimize`](commands.md#plan-for-a-workload) prints a server command or starts it with `--serve`. The [Lean profile](commands.md#reasoning-defaults) selects reasoning settings for short proofs. [Coding profiles](commands.md#choose-a-model-for-coding) rank installed plans by measured time per successful repair and recheck that the winner fits. Without a profile, specify a model to plan for it directly.
 - **Hardware.** Everything here was measured on a 48 GiB M5 Max. Other Apple chips are [unverified](hardware.md#what-is-unverified-on-other-chips), and an M1 Max, which got wrong output from 0.3.0, gives the [right output](hardware.md) since 0.3.3 at every prompt chunk tested on macOS 27.
 
 Qwen4 has had the most testing. Start with its [guide](qwen4.md), then the [engine](native-engine.md), the [generator's defaults](fixed-token-generation.md#choosing-a-decoding-path) and [tuning](tuning.md).
@@ -39,7 +39,8 @@ For Qwen4, keep three comparisons separate.
 - **Server state, exactly.** Reused, parked and save-point state must give the same output IDs as a fresh engine with the same chunk boundaries. Replaying the rows in a different batch size can change them. The draft statistics must match too, except after prefix reuse, which is checked within 0.15 of fresh acceptance. Tokenizer and chat rendering are checked against the checkpoint's Python. [Server tests](server.md#tests)
 
 [Task evaluation](evaluation.md) checks answers separately from engine parity.
-The 71-task suite, three [agent workflows](evaluation.md#agent-workflows) and
+The 71-task suite, three [agent workflows](evaluation.md#agent-workflows),
+four [file repairs](evaluation.md#graded-file-repairs) and
 [100 Lean proof tasks](evaluation.md#lean-proof-tasks) have separate scores.
 Compare the [first attempts with different server defaults](experiments.md#reasoning-defaults-for-lean)
 separately from the [runs with compiler feedback](experiments.md#lean-proofs-with-one-retry).

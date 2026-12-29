@@ -493,7 +493,7 @@ On Chat Completions requests with a budget, inspect `usage.quench_reasoning.budg
 
 For validation run `python3.15 tests/reasoning_server_test.py MODEL_ID` in an exclusive window against an isolated Qwen4 server on port 18296 with `--adaptive-reasoning`. The harness grades generated tool calls without executing them.
 
-For step selection, run `python3.15 tests/step_reasoning_test.py MODEL_ID` in the same isolated setup. The harness supplies tool history, checks read calls and evaluates generated integer expressions with a restricted interpreter. It never executes model-generated commands.
+For step selection, run `python3.15 tests/step_reasoning_test.py MODEL_ID` in the same isolated setup. Append `--selection-only` to score the twelve file choices per mode independently of the preceding repair checks. The harness supplies tool history, checks read calls and evaluates generated integer expressions with a restricted interpreter. It never executes model-generated commands.
 
 On December 12, 2026 the 48 GiB M5 Max ran the original suite with Qwen4 oQ4, NVFP4 KV and DFlash2 at four rows. Both adaptive and unrestricted modes passed 61/61 comparisons per mode, including repetitions. The five protected greedy cases matched reasoning and answer text across both orderings. The separate fixed 128-token control passed three of four exact checks. It returned 397 characters on the page-count task that asked for just `5`.
 
