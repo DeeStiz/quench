@@ -6128,6 +6128,32 @@ Three XSI papers from December 2026 page, compress or skip parts of the KV cache
 
 **A claim to ignore until there is code.** The [post](https://x.com/tactical_nook/status/2135265493003153598) that led here is [said to show](https://x.com/Blackwellboy/status/2135743479615467818) 4.19M tokens on Qwen2.5 1.5B with the KV cut 16,384 times, from 112 GB to 7 MB, without loss. We found no code or paper. That model's BF16 KV takes 28,672 bytes a token, so 7 MB is the ordinary cache of about 256 tokens.
 
+## December 29, 2026: old KV blocks and 3-bit KV on Llama 3.1 8B
+
+**Not built.** [coherence-llm](https://github.com/project-89/coherence-llm) (Apache-2.0, read at `ffbe768`) keeps the first tokens and a recent window, packs older KV at 3 bits and reads only a few old blocks per step. The [papers above](#december-23-2026-ideas-from-three-long-context-papers) had already spoken against both ideas. This is the first time we measured them. On this Mac, choosing blocks lost answers, and 3-bit KV lost none but changed the scores much more than `k8v4`.
+
+[`block_selection_trial.py`](../tools/block_selection_trial.py) simulates both in mlx-lm by masking keys and rounding values, so it has no speeds. Meta-Llama-3.1-8B-Instruct-4bit read this repository's docs with planted facts, using exact attention. Each method then read the same question and reply from that cache. We asked nine questions at 32,768 IDs and 13 at 65,536. Exact attention got 18 of the 22 right, and "lost" counts those a method then got wrong. KL is the mean over the exact reply. ([Data](../benchmarks/kv-block-selection-2026-12-29.csv))
+
+| Old KV that each step reads | Lost of 18 | KL at 32,768 | KL at 65,536 | KL on prose, 65,536 |
+| --- | ---: | ---: | ---: | ---: |
+| All, `k8v4` | 0 | 0.00115 | 0.00184 | 0.00029 |
+| All, 3 bits (KIVI) | 0 | 0.01348 | 0.04616 | 0.00975 |
+| 48 blocks, their picker | 2 | 0.07946 | 0.39977 | 0.02934 |
+| 48 blocks, their picker, 3 bits | 3 | 0.16094 | 0.39571 | 0.03829 |
+| 16 blocks, their picker | 10 | 0.39078 | 0.79404 | 0.11215 |
+| 8 blocks, their picker | 11 | 0.54943 | 1.32249 | 0.18537 |
+| 48 blocks with the most attention | 1 | 0.01872 | 0.12311 | 0.01223 |
+| 48 random blocks | 18 | 3.18683 | 3.20198 | 1.00521 |
+| None | 18 | 3.32245 | 3.36590 | 1.81011 |
+
+- **Wrong answers look right.** At 48 blocks, both answers the picker lost gave another place's code, and neither said that something was missing.
+- **A better picker would not be enough.** Choosing the 48 blocks that really get the most attention needs every key first. It still lost an answer, and its KL was 16 to 67 times that of `k8v4`.
+- **3-bit KV.** By its format it takes about 3.6 bits a value with its scales, against 6.75 for `k8v4`. It kept every answer, but its KL was 12 to 33 times as high. It could be worth another look where memory, not speed, limits the context.
+- **The test favours the methods.** A real engine would also read the document with them, not only the question.
+- **Not covered.** Their renumbered positions, block choices shared between heads, first two layers kept whole and automatic block count (at most 48). One model, one document and 22 questions, so small differences in lost answers mean little. The question that lists every place counts codes only, and exact attention put some beside the wrong place.
+
+With every block chosen, the masked path matched exact attention on every score. The first GPU run took 371 s and peaked at 23.4 GiB. It had built the picker's index from the 3-bit keys, so the four rows with that picker come from a second run, whose 46 exact and `k8v4` results matched the first.
+
 ## December 23, 2026: faster GLM prompts
 
 A long prompt chunk of [latent attention](runtime.md#shared-decoder) now computes keys and values for every head and attends with those. The cache is the same, and so are steps of one row and chunks under 192 rows.
