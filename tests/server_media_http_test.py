@@ -143,6 +143,15 @@ def abandoned(server):
           and log.count("the client left") == 2, log)
 
 
+def resized_after_eviction(server):
+    """A new context is planned like any other when a media lane closed the chat model."""
+    status, _, body = ask(server, "/v1/images/edits", form(("image", b"PNG"), ("prompt", "first")))
+    check("a picture closes the chat model", status == 200 and "evicted LLM lane" in server.log(), body[:200])
+    status, _, reply, _ = server.post("/v1/models/load", {"model": "stub", "context_length": 16384})
+    check("the chat model opens at the new context", status == 200 and reply["model"]["context_length"] == 16384
+          and "now holds 16384 tokens" in server.log(), reply)
+
+
 def main():
     binary, image, voice = (str(Path(arg).resolve()) for arg in sys.argv[1:4])
     Path("build").mkdir(exist_ok=True)
@@ -155,6 +164,8 @@ def main():
         with Server(binary, model, *flags) as server:
             edits(server)
             transcripts(server)
+        with Server(binary, model, *flags, "--gpu-budget-gib", "0") as server:
+            resized_after_eviction(server)
         os.environ["QUENCH_STUB_IMAGE_MS"] = "700"
         with Server(binary, model, *flags) as server:
             abandoned(server)

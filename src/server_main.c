@@ -2087,7 +2087,9 @@ static void load_model(server *s, connection *c, const request *r) {
   if (set)
     set_context(s, target, chosen, &plan);
   ql_acquire(&s->lanes, QL_LANE_LLM, llm_resident_bytes(s, target));
-  resize = resize && s->engine && target == s->active;
+  // A media lane may have closed the active model since; the new size is checked all the same.
+  resize = resize && target == s->active;
+  int was_open = s->engine != NULL;
   int changed = resize || !s->engine || target != s->active;
   double begin = now();
   int rc = resize ? resize_model(s, error, sizeof error)
@@ -2095,7 +2097,7 @@ static void load_model(server *s, connection *c, const request *r) {
   if (rc && set) { // the context that worked before, open again if it was
     char ignored[512];
     set_context(s, target, before, &old);
-    if (resize && !s->engine && switch_model(s, target, ignored, sizeof ignored))
+    if (resize && was_open && !s->engine && switch_model(s, target, ignored, sizeof ignored))
       say("could not open %s again: %s", old.name, ignored);
   }
   double elapsed = now() - begin;
