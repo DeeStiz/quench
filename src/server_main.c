@@ -1116,15 +1116,25 @@ static int render_request(const server *s, connection *c, const model_slot *m,
     respond_error(c, 400, "invalid_request_error", NULL, error);
     return -1;
   }
+  json_t *requested_budget = json_object_get(body, "reasoning_budget");
+  uint32_t default_limit = 0;
+  // The profile is a single fallback. A client choosing just one control
+  // gets the same native semantics it would have on an ordinary server.
+  if (s->cfg->reasoning_budget && !effort_v && !thinking && !requested_budget) {
+    qc_thinking effective;
+    default_limit = qs_reasoning_default(s->cfg, m, &effective);
+    if (effective.levels)
+      o.effort = effective.standard;
+  }
   qc_budget budget;
   qc_budget_options options = {.supported = pol->supports_reasoning_budget,
                                .messages_api = c->anthropic,
                                .adaptive = s->cfg->adaptive_reasoning,
                                .steps = s->cfg->step_reasoning,
+                               .default_limit = default_limit,
                                .explicit_effort = effort_v || thinking,
                                .thinking = o.effort != QC_EFFORT_OFF};
-  const char *problem = qc_plan_budget(options, json_object_get(body, "reasoning_budget"),
-                                       messages, tools, &budget);
+  const char *problem = qc_plan_budget(options, requested_budget, messages, tools, &budget);
   if (!problem && budget.limit && qc_reasoning_close_id(t) == UINT32_MAX)
     problem = "reasoning_budget needs a tokenizer with a reasoning close token";
   if (problem) {
@@ -2411,6 +2421,9 @@ static int detect_models(config *cfg, const start_options *o, const qd_hardware 
       fprintf(stderr, "warning: alternate %s is unavailable until it can be "
                       "detected: %s\n", slot->name, error);
     const qd_provider_policy *pol = qd_provider_policy_for_arch(slot->arch);
+    if (!i && cfg->reasoning_budget && cfg->reasoning_budget != QD_REASONING_AUTO &&
+        !pol->supports_reasoning_budget)
+      return usage_exit("a numeric --reasoning-budget requires a Qwen4 primary model");
     if (i && slot->dflash[0] && !qd_policy_has(pol, QD_CAP_DFLASH))
       return usage_exit("--alt-dflash requires an alternate whose family takes a draft model (Qwen4, Qwen3.5, Muse Glimmer, LFM3 or Gemma 4)");
     if (slot->arch != QD_ARCH_UNKNOWN) {

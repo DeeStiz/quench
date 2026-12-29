@@ -5,7 +5,33 @@
 #include <stdio.h>
 #include <string.h>
 
+static void reasoning_profiles(void) {
+  uint32_t n;
+  assert(!qd_parse_reasoning_budget("auto", &n) && n == QD_REASONING_AUTO);
+  assert(!qd_parse_reasoning_budget("unlimited", &n) && !n);
+  assert(!qd_parse_reasoning_budget("1", &n) && n == 1);
+  assert(!qd_parse_reasoning_budget("1048576", &n) && n == 1048576);
+  const char *bad[] = {"", "0", "1.5", " 32", "4 ", "+4", "-1", "1048577",
+                       "18446744073709551616", "steps"};
+  assert(qd_parse_reasoning_budget(NULL, &n));
+  for (size_t i = 0; i < sizeof bad / sizeof *bad; ++i)
+    assert(qd_parse_reasoning_budget(bad[i], &n));
+
+  qd_reasoning_profile q4 = qd_reasoning_for(QD_ARCH_QWEN4, QD_REASONING_AUTO);
+  assert(!strcmp(q4.effort, "low") && q4.limit == 32);
+  assert(qd_reasoning_for(QD_ARCH_QWEN4, 128).limit == 128);
+  assert(!qd_reasoning_for(QD_ARCH_QWEN4, 0).effort);
+  assert(!qd_reasoning_for(QD_ARCH_GPT_OSS, QD_REASONING_AUTO).effort);
+  const qd_arch others[] = {QD_ARCH_QWEN35, QD_ARCH_GEMMA4, QD_ARCH_MUSE_GLIMMER};
+  for (size_t i = 0; i < sizeof others / sizeof *others; ++i) {
+    qd_reasoning_profile p = qd_reasoning_for(others[i], QD_REASONING_AUTO);
+    assert(!p.limit && !strcmp(p.effort, others[i] == QD_ARCH_MUSE_GLIMMER ? "low" : "none"));
+    assert(!qd_reasoning_for(others[i], 32).effort);
+  }
+}
+
 int main(void) {
+  reasoning_profiles();
   // 1. Every known family has its own row.
   const qd_arch arches[] = {QD_ARCH_QWEN4, QD_ARCH_INKLING2, QD_ARCH_NEMOTRON_H,
                             QD_ARCH_QWEN35, QD_ARCH_GEMMA4, QD_ARCH_MISTRAL5,

@@ -26,6 +26,14 @@ static void budget_plan_tests(void) {
   json_t *automatic = json_string("auto"), *full = json_string("unlimited");
   qc_budget plan;
   qc_budget_options o = {.supported = 1, .thinking = 1};
+  o.default_limit = 32;
+  assert(!qc_plan_budget(o, NULL, msg, NULL, &plan) && plan.report && plan.limit == 32);
+  assert(!qc_plan_budget(o, limit, msg, NULL, &plan) && plan.limit == 96);
+  assert(!qc_plan_budget(o, full, msg, NULL, &plan) && plan.report && !plan.limit);
+  o.explicit_effort = 1;
+  assert(!qc_plan_budget(o, NULL, msg, NULL, &plan) && !plan.report && !plan.limit);
+  o.explicit_effort = 0;
+  o.default_limit = 0;
   assert(!qc_plan_budget(o, NULL, msg, NULL, &plan) && !plan.report && !plan.limit);
   assert(!qc_plan_budget(o, automatic, msg, NULL, &plan) && plan.report &&
          plan.limit == 16 && !plan.step);

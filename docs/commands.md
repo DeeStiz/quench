@@ -106,14 +106,45 @@ calibrate on a cache miss; `--explain` shows what [tuning](tuning.md) applied.
 
 - `coding` uses the family's recommended context, early prefix checkpoints
   where supported and background OpenCode deferral for Muse Glimmer.
+- `lean` uses the coding plan and selects a short-answer reasoning profile
+  for [Lean proof tasks](evaluation.md#lean-proof-tasks).
 - `chat` caps the context at the usual server default.
 - `long-context` takes the longest comfortable context without an external draft.
   This is a memory estimate, not a retrieval score.
 
-All three keep BF16 KV and leave an eighth of the working set free beside
+All four keep BF16 KV and leave an eighth of the working set free beside
 other apps. `--capacity N` requests an exact context (at least 4,096) and
-fails rather than shrinking it. For coding and chat, an installed measured
+fails rather than shrinking it. For coding, lean and chat, an installed measured
 Qwen4 DFlash2 draft is used only if it fits at the chosen capacity.
+
+### Reasoning defaults
+
+```sh
+quench optimize MODEL --workload lean
+quench optimize MODEL --workload coding --reasoning-budget auto
+quench optimize QWEN4_MODEL --workload lean --reasoning-budget 64 --serve
+```
+
+The first two commands print the same launch plan. `--reasoning-budget auto`
+selects the following defaults for each served model, including alternates.
+
+| Model | Effort | Reasoning token target |
+| --- | --- | --- |
+| Qwen4 | low | 32 |
+| Qwen3.5 and Qwen3.8 | none if available | no limit |
+| Gemma 4 | none if available | no limit |
+| Muse Glimmer | low | no limit |
+| Other models | checkpoint default | no limit |
+
+Only Qwen4 supports a numeric target (`1` through `1048576`). It keeps low
+effort and may finish a verification block before closing reasoning.
+`--reasoning-budget unlimited` restores native defaults, including for
+`lean`. The other workloads leave reasoning alone unless you pass the flag.
+
+Any explicit request effort, thinking switch or budget replaces the entire
+profile. Clients that send their own effort on every request will keep it.
+The server still enforces the request's total output limit. See the
+[server options](server.md) for how to inspect the active default.
 
 ## Qualify without a model
 

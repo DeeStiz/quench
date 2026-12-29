@@ -438,6 +438,13 @@ With the early checkpoint enabled throughout, four fresh greedy server runs repl
 
 ### Experimental Qwen4 reasoning budgets
 
+A server started with [`--reasoning-budget auto`](commands.md#reasoning-defaults)
+uses a per-model profile. It applies only when the request omits
+`reasoning_effort`, `enable_thinking` (including in `chat_template_kwargs`)
+and `reasoning_budget`. The same rule applies after translating Responses and
+Messages requests. An explicit `"reasoning_budget": "auto"` invokes the
+Qwen4 request classifier below, even on a server with a launch profile.
+
 The default server does not add a budget. Opt in per request with `"reasoning_budget": "auto"` or start `quench-server` with `--adaptive-reasoning`. A request can override the flag. Other adapters ignore the flag and reject the request field.
 
 | Request value | Behavior |

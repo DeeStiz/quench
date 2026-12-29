@@ -3,6 +3,7 @@
 #include "server_internal.h"
 #include "decision.h"
 #include "model_dirs.h"
+#include "provider_policy.h"
 #include "server_queue.h"
 
 #include <float.h>
@@ -15,6 +16,7 @@
 // what is wrong.
 int parse_options(int argc, char **argv, const char *metallib, config *cfg, start_options *o) {
   *o = (start_options){.host = "127.0.0.1", .port = 8090};
+  int budget_set = 0;
   const char *alt_drafts[MAX_MODELS - 1];
   const char *row_limits[MAX_MODELS];
   uint32_t draft_count = 0, limit_count = 0;
@@ -53,6 +55,13 @@ int parse_options(int argc, char **argv, const char *metallib, config *cfg, star
     }
     if (!strcmp(a, "--defer-opencode-background")) { cfg->defer_opencode = 1; continue; }
     if (!strcmp(a, "--compact-opencode-tools")) { cfg->compact_tools = 1; continue; }
+    if (!strcmp(a, "--reasoning-budget")) {
+      if (budget_set || qd_parse_reasoning_budget(value, &cfg->reasoning_budget))
+        return usage_exit("--reasoning-budget requires auto, unlimited or 1-1048576, once");
+      budget_set = 1;
+      ++i;
+      continue;
+    }
     if (!strcmp(a, "--step-reasoning")) { cfg->step_reasoning = 1; continue; }
     if (!strcmp(a, "--adaptive-reasoning")) { cfg->adaptive_reasoning = 1; continue; }
     if (!strcmp(a, "--no-autotune")) { cfg->tune.disabled = 1; continue; }
@@ -339,7 +348,11 @@ int parse_options(int argc, char **argv, const char *metallib, config *cfg, star
     }
   }
   // A positional Decision checkpoint can also serve alone without opening Metal.
+  if (budget_set && (cfg->adaptive_reasoning || cfg->step_reasoning))
+    return usage_exit("--reasoning-budget conflicts with --adaptive-reasoning and --step-reasoning");
   if (decision_is_checkpoint(cfg->models[0].dir)) {
+    if (budget_set)
+      return usage_exit("--reasoning-budget requires a chat model");
     if (cfg->model_count != 1 || cfg->decision_model.dir[0] || cfg->models[0].dflash[0])
       return usage_exit("for mixed serving use a chat primary and --decision-model");
     snprintf(cfg->decision_model.dir, sizeof cfg->decision_model.dir, "%s", cfg->models[0].dir);

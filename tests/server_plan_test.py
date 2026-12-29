@@ -259,6 +259,18 @@ class ServerPlanFlag(unittest.TestCase):
                            timeout=60)
         return (json.loads(r.stdout) if r.stdout.strip() else None), r
 
+    def test_launch_reasoning_options(self):
+        base = (self.q35, "--plan", "--plan-memory-gib", 16, "--reasoning-budget")
+        for flag in ("auto", "unlimited"):
+            plan, r = self.server(*base, flag)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertTrue(plan["starts"])
+        for extra in ((), ("32",), ("-2",), ("steps",), ("auto", "--adaptive-reasoning"),
+                      ("auto", "--step-reasoning"), ("unlimited", "--reasoning-budget", "auto")):
+            _, r = self.server(*base, *extra)
+            self.assertEqual(r.returncode, 2, (extra, r.stderr))
+            self.assertIn("--reasoning-budget", r.stderr)
+
     def test_profile_uses_q8_only_with_evidence_and_memory_pressure(self):
         library = self.root / "test.metallib"
         library.write_bytes(b"fixture")

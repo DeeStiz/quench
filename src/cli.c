@@ -84,8 +84,10 @@ static int run_usage(FILE *out, int status) {
 }
 
 static int optimize_usage(FILE *out, int status) {
-  fputs("usage: quench optimize MODEL --workload coding|chat|long-context [options]\n\n"
+  fputs("usage: quench optimize MODEL --workload coding|chat|long-context|lean [options]\n\n"
         "Print a memory-checked serve command. No benchmark or server starts by default.\n"
+        "  --reasoning-budget auto|N|unlimited  Short answers by model (default for lean),\n"
+        "                   a Qwen4 limit (1-1048576), or the native model default\n"
         "  --capacity N    Require this many positions instead of sizing automatically\n"
         "  --port N        Select the server port (default 8090)\n"
         "  --serve         Start the server instead of printing the command\n", out);
@@ -628,7 +630,8 @@ static int doctor(void) {
 }
 
 static int optimize_main(int argc, char **argv) {
-  const char *work = NULL, *port = NULL;
+  const char *work = NULL, *port = NULL, *reasoning = NULL;
+  uint32_t budget = 0;
   int launch = 0;
   qd_plan_options o = {.kv_nvfp4 = QD_KV_BF16, .mtp_depth = -1};
   if (argc == 3 && (!strcmp(argv[2], "--help") || !strcmp(argv[2], "-h")))
@@ -649,6 +652,8 @@ static int optimize_main(int argc, char **argv) {
     unsigned long n = decimal(v);
     if (!strcmp(a, "--workload") && !work)
       work = v;
+    else if (!strcmp(a, "--reasoning-budget") && !reasoning && !qd_parse_reasoning_budget(v, &budget))
+      reasoning = v;
     else if (!strcmp(a, "--port") && !port && n && n <= UINT16_MAX)
       port = v;
     else if (!strcmp(a, "--capacity") && !o.capacity && n >= MIN_CONTEXT && n < UINT32_MAX)
@@ -658,7 +663,12 @@ static int optimize_main(int argc, char **argv) {
   }
   if (!work)
     return optimize_usage(stderr, 2);
-  int coding = !strcmp(work, "coding"), longest = !strcmp(work, "long-context");
+  int lean = !strcmp(work, "lean"), coding = lean || !strcmp(work, "coding");
+  int longest = !strcmp(work, "long-context");
+  if (lean && !reasoning) {
+    reasoning = "auto";
+    budget = QD_REASONING_AUTO;
+  }
   if (!coding && !longest && strcmp(work, "chat"))
     return optimize_usage(stderr, 2);
   char dir[PATH_MAX], server[PATH_MAX], error[1024], capacity[16];
@@ -716,7 +726,12 @@ static int optimize_main(int argc, char **argv) {
     return 1;
   }
   snprintf(capacity, sizeof capacity, "%u", p.capacity);
-  const char *args[16] = {server, dir, "--capacity", capacity, "--kv-cache", "bf16", "--explain"};
+  qd_reasoning_profile profile = qd_reasoning_for(p.arch, budget);
+  if (budget && budget != QD_REASONING_AUTO && !profile.limit) {
+    fputs("A numeric --reasoning-budget requires Qwen4. Use auto for other models.\n", stderr);
+    return 2;
+  }
+  const char *args[20] = {server, dir, "--capacity", capacity, "--kv-cache", "bf16", "--explain"};
   int n = 7;
   if (port) {
     args[n++] = "--port";
@@ -725,6 +740,17 @@ static int optimize_main(int argc, char **argv) {
   if (o.dflash_dir) {
     args[n++] = "--dflash";
     args[n++] = o.dflash_dir;
+  }
+  if (budget) {
+    args[n++] = "--reasoning-budget";
+    args[n++] = reasoning;
+    if (profile.limit)
+      fprintf(stderr, "Reasoning: %s effort, target %u reasoning tokens.\n",
+              profile.effort, profile.limit);
+    else if (profile.effort)
+      fprintf(stderr, "Reasoning: %s where supported, no numeric cutoff.\n", profile.effort);
+    else
+      fputs("Reasoning: keeping this model's native settings.\n", stderr);
   }
   if (coding && qd_provider_policy_for_arch(p.arch)->supports_early_mark)
     args[n++] = "--early-prefix-mark";

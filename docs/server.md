@@ -62,6 +62,7 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 | `--qwen4-park-tokens N` | off | Save Qwen4 prompt checkpoints in steps of 8,192 tokens up to N. Use a multiple of 8,192 up to 1,048,576 with `--park-dir` and `--park-disk-gib` |
 | `--glimmer-prefix-dir DIR`, `--glimmer-prefix-gib GIB` | off | Save [Glimmer restart checkpoints](muse-glimmer.md#restart-checkpoints) with unencrypted prompt IDs and KV data in a private directory |
 | `--keep-warm S` | 300 | During the first S idle seconds, submit a small GPU dispatch every 750 ms to reduce [wake-up delays](server-lanes.md#idle-wake-up). Use 0 to turn it off |
+| `--reasoning-budget auto\|N\|unlimited` | native | Use [model-specific defaults](commands.md#reasoning-defaults), a Qwen4 target, or native settings. Incompatible with the two flags below. See `quench.thinking.default` and, for a numeric target, `quench.reasoning_budget` on `/v1/models`. |
 | `--adaptive-reasoning`, `--step-reasoning` | off | Default to the `auto` or `steps` [reasoning budget](server-api.md#experimental-qwen4-reasoning-budgets) on Qwen4, which shortens reasoning on routine requests |
 | `--compact-opencode-tools` | off | Shorten OpenCode's known [tool descriptions](server-api.md#experimental-opencode-tool-descriptions) for Qwen4 and Muse Glimmer |
 | `--defer-opencode-background` | off | Let foreground requests pass queued OpenCode titles and checkpoints for a named Glimmer model. See [request queue](#request-queue) |

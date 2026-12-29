@@ -258,6 +258,11 @@ const char *qc_plan_budget(qc_budget_options options, const json_t *value,
       return "reasoning_budget requires Qwen4";
     return NULL;
   }
+  if (!value && !options.explicit_effort && options.thinking && options.default_limit) {
+    out->limit = options.default_limit;
+    out->report = 1;
+    return NULL;
+  }
   int steps = options.steps, adaptive = options.adaptive;
   if (value) {
     steps = exact(value, "steps");

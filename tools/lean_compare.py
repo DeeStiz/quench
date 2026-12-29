@@ -118,7 +118,9 @@ def configuration(row):
             "context_length": row["active"]["context_length"],
             "max_model_len": row["active"].get("max_model_len"),
             "dflash_max_rows": catalog.get("dflash_max_rows"),
-            **{k: v for k, v in engine.items() if k != "name"}}
+            **{k: v for k, v in engine.items() if k != "name"},
+            "default_effort": catalog.get("thinking", {}).get("default"),
+            "default_budget": catalog.get("reasoning_budget")}
 
 
 def independent(runs):
@@ -192,7 +194,8 @@ def main(argv=None):
     parser.add_argument("candidate", type=Path)
     parser.add_argument("--repeat", nargs=2, action="append", default=[], type=Path,
                         metavar=("BASE", "CANDIDATE"), help="independent runs, launched in reverse order")
-    parser.add_argument("--vary", action="append", default=[], help="one required change in request or recorded engine settings")
+    parser.add_argument("--vary", action="append", default=[],
+                        help="one required change in request, engine or server defaults (default_effort, default_budget)")
     parser.add_argument("--exact", action="store_true", help="require matching prompt hashes and complete output token IDs")
     args = parser.parse_args(argv)
     try:
