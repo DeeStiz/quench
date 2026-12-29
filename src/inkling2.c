@@ -1149,8 +1149,8 @@ static int alloc_state(ink_engine *e) {
   e->cands = malloc(2ull * e->g.unpadded_vocab * sizeof *e->cands);
   e->probs = malloc((size_t)e->g.unpadded_vocab * sizeof *e->probs);
   e->ops = calloc(INK_MAX_OPS, sizeof *e->ops);
-  e->chunks = malloc((QD_POSITION_LIMIT + 1u) * sizeof(uint32_t));
-  e->chunk_s = malloc((QD_POSITION_LIMIT + 1u) * sizeof(double));
+  e->chunks = malloc((QD_ENGINE_MAX_CAPACITY + 1u) * sizeof(uint32_t));
+  e->chunk_s = malloc((QD_ENGINE_MAX_CAPACITY + 1u) * sizeof(double));
   if (!e->seen || !e->cands || !e->probs || !e->ops || !e->chunks ||
       !e->chunk_s ||
       ink_park_init(&e->park, &e->cfg, e->options.capacity, rb,
@@ -1293,7 +1293,7 @@ static qd_adapter *inkling2_open(const char *directory, const char *metallib,
     e->options.batch_verify = 1;
   if (!e->options.chunk || e->options.chunk > QD_MAX_CHUNK)
     e->options.chunk = 512;
-  if (!e->options.capacity || e->options.capacity > QD_POSITION_LIMIT)
+  if (!e->options.capacity || e->options.capacity > QD_ENGINE_MAX_CAPACITY)
     e->options.capacity = 32768;
   e->g.capacity = e->options.capacity;
   e->g.kv_cache_q4 = e->options.kv_cache_q4;

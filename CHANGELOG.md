@@ -4,7 +4,7 @@ Changes in each release, newest first. The archives and their checksums are on t
 
 ## Unreleased
 
-- **Longer conversations on Qwen4.** It runs up to 278,528 tokens with `--capacity 272000` or `--capacity max`, where the limit was 131,200. The default stays as it was. See [longest context](docs/memory-planning.md#longest-context).
+- **Longer conversations.** A model now runs up to the maximum its configuration names, 1,048,576 tokens at most, if the memory is there. Most families stopped at 131,200 before. Ask for a length with `--capacity N`, or the longest that fits beside your open apps with `--capacity max`. The longest prompt read so far is 278,528 tokens, on Qwen4, so treat longer ones as untested. The defaults stay as they were. See [longest context](docs/memory-planning.md#longest-context).
 
 ## 0.4.0
 

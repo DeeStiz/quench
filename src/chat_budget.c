@@ -263,11 +263,11 @@ const char *qc_plan_budget(qc_budget_options options, const json_t *value,
     steps = exact(value, "steps");
     adaptive = exact(value, "auto");
     if (json_is_integer(value) && json_integer_value(value) > 0 &&
-        json_integer_value(value) <= QD_BASE_POSITIONS) {
+        json_integer_value(value) <= QD_ENGINE_MAX_CAPACITY) {
       if (options.thinking)
         out->limit = (uint32_t)json_integer_value(value);
     } else if (!steps && !adaptive && !exact(value, "unlimited")) {
-      return "reasoning_budget must be steps, auto, unlimited or 1-131200";
+      return "reasoning_budget must be steps, auto, unlimited or 1-1048576";
     }
   }
   out->report = value || adaptive || steps;

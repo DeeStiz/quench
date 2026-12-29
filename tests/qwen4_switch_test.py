@@ -46,7 +46,7 @@ def main():
         result = subprocess.run(cmd + alt + flag + bad, capture_output=True, timeout=15)
         assert result.returncode == 2 and b"--dflash-max-rows" in result.stderr.splitlines()[0]
     for option, good, bad in (("--kv-cache", "bf16", "float"),
-                              ("--capacity", "4096", "131201"),
+                              ("--capacity", "4096", "1048577"),
                               ("--park-gib", "1.5", "nan")):
         for value in ("unknown=" + good, "=" + good, "candidate=" + bad, "candidate="):
             result = subprocess.run(cmd + alt + [option, value], capture_output=True, timeout=15)

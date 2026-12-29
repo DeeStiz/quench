@@ -717,7 +717,7 @@ inline void mg_gqa_tile(device const B *k, device const B *v,
   float scores[KEYS][HEADS];
 #pragma clang loop unroll(full)
   for (uint r = 0; r < KEYS; ++r) {
-    // Two KV heads at the engine limit of 131,200 slots fit in 32 bits.
+    // Two KV heads fit in 32 bits at any capacity (QD_ENGINE_MAX_CAPACITY).
     // Other layouts retain the general address calculation.
     ulong off = TWO ? ulong((slot * 2u + kv) * 128u + col)
                     : (ulong(slot) * kv_heads + kv) * 128u + col;

@@ -184,18 +184,23 @@ Two tests hold this without a GPU. `make graph-scratch-test` runs the three buil
 
 ## Longest context
 
-The context stops at the smallest of three limits: the model's own maximum (`max_position_embeddings`), the most Quench runs its family at (`max_positions` in [`src/model_family.c`](../src/model_family.c)) and what fits the Mac.
+A model runs up to the maximum its configuration names (`max_position_embeddings`, or `model_max_length` for Inkling-2) if the memory is there. The engine itself stops at 1,048,576 positions. A configuration that names no maximum gets 131,200.
 
-| Family | Quench runs it at up to | Largest maximum among supported models |
-| --- | ---: | ---: |
-| Nemotron-H | 262,144 | 262,144 (Lightning), 1,048,576 (Cascade 3) |
-| Qwen4 | 278,528 | 1,048,576 |
-| Qwen3.5, Qwen3.8 | 262,144 | 262,144 |
-| Gemma 4 | 131,200 | 262,144 (E2B and E4B 131,072) |
-| Inkling-2, Muse Glimmer, NemoChonk | 131,200 | 1,048,576 |
-| LFM3, Qwen3, Llama 3 | 131,200 | 131,072 or less in the models tested |
+| Maximum | Models |
+| ---: | --- |
+| 1,048,576 | Qwen4, Inkling-2, Muse Glimmer, NemoChonk, Nemotron Cascade 3 |
+| 262,144 | Nemotron Lightning, Qwen3.5, Qwen3.8, Gemma 4 12B and larger, LFM3 1.7B |
+| 202,752 | GLM-4.7-Flash |
+| 131,072 | Gemma 4 E2B and E4B, Llama 3, GPT-OSS |
 
-To raise a family, check that its buffers, 32-bit offsets and operation counts hold at the new length and set its `max_positions`. Before merging that, run [`tests/long_context_test.py`](../tests/long_context_test.py) on it: facts to find on both sides of the old limit, and scores against mlx-lm. Nemotron-H and Qwen3.5 passed. Gemma 4 [has not](experiments.md#december-23-2026-contexts-past-131200-positions), and neither has Cascade 3 [past 262,144](experiments.md#cascade-3s-missed-code). No family goes past 278,528 (272 × 1,024), the engine's own limit. Positions of Qwen4 and Qwen3.5 [have 19 bits](../src/image_positions.h), so 524,288 is the most those two could have without another format.
+`quench check MODEL` shows a model's own maximum and how much of it fits. Four things to know before using a very long one:
+
+- **Finding facts.** Some models lose track long before their maximum. Cascade 3 [missed a code](experiments.md#cascade-3s-missed-code) at 278,457 IDs and Gemma 4 26B-A4B [missed a fact](experiments.md#december-23-2026-contexts-past-131200-positions) at 140,000.
+- **Other apps.** A plan compares the model with the GPU working set, which is most of the memory. On December 28, 2026 a 30 GiB Qwen4 plan at 1,048,576 positions fit a 48 GiB Mac on paper and still ran it out of memory, because open apps held about 14 GiB. So `quench check` warns when a model does not fit beside what is open now, and `--capacity max` stops at what does, though never below the default. Both leave an eighth of the memory for the system.
+- **Reading time.** Qwen4 looks at a fixed number of earlier blocks for each token. Models with dense attention slow down as the prompt grows.
+- **What has been read.** **No model has read a whole prompt of 1,048,576 IDs yet.** The longest was 278,528, on Qwen4. The [experiments](experiments.md#december-28-2026-contexts-of-1048576-positions) list the lengths each model has read. The rest is covered by [kernel](../tests/stage_test.py) and [graph](../tests/qwen4_graph_test.c) tests at the last position.
+
+[`tests/long_context_test.py`](../tests/long_context_test.py) hides facts in a long prompt and compares the scores with mlx-lm.
 
 ## Bounded index scoring
 
@@ -207,7 +212,7 @@ The fast graph now scores a band of adjacent rows, selects 512 blocks per row an
 - A full 2,048-row BF16 chunk can reuse a 64 MiB pool already in the graph. For other chunks and NVFP4 the score cap is 32 MiB. A graph that fits in one band still uses the original [scoring kernel](../src/sparse.metal).
 - The [memory estimate](../src/plan_qwen4.c) limits the extra score pools to the same sizes. Its sum is an upper bound on growth from these pools. A pool can serve different layers at different times, so bounding the sum can reduce the estimate more than it reduces actual scratch. The reference graph used for masked attention retains full scores.
 
-The [model-free check](../tests/qwen4_graph_test.c) exercises both cache formats and both schedules on a 48-layer all-attention model, including partial bands and chunks ending at 131,200 and 278,528. The [Metal fixture](../tests/stage_test.py) checks the block IDs against full scoring, including ties and spare buffer space.
+The [model-free check](../tests/qwen4_graph_test.c) exercises both cache formats and both schedules on a 48-layer all-attention model, including partial bands and chunks ending at 131,200 and 1,048,576. The [Metal fixture](../tests/stage_test.py) checks the block IDs against full scoring, including ties and spare buffer space.
 
 A separate graph experiment compared fixed caps of 16, 32, 64 and 128 MiB with full scores. It built consecutive 2,048-row chunks from position zero on a synthetic 40-layer affine model with DFlash2 and the released attention pattern. At a filled length of 65,536 with BF16 KV, the 16, 32 and 64 MiB caps each saved 128 MiB of allocated scratch. At 131,072 they each saved 384 MiB. At the 65,536 boundary the 64 MiB cap required only two bands, against four at 32 MiB. For NVFP4 KV, reducing the cap from 64 to 32 MiB saved another 64 MiB at both lengths. These are graph allocations without weights or model execution.
 

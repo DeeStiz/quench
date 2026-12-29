@@ -272,9 +272,9 @@ int parse_options(int argc, char **argv, const char *metallib, config *cfg, star
       o->park_disk_bytes = (uint64_t)(gib * (1ull << 30));
     } else if (!strcmp(a, "--qwen4-park-tokens")) {
       long n;
-      if (o->qwen4_park_tokens || parse_int(value, QD_QWEN4_MARK, QD_BASE_POSITIONS, &n) ||
+      if (o->qwen4_park_tokens || parse_int(value, QD_QWEN4_MARK, QD_ENGINE_MAX_CAPACITY, &n) ||
           n % QD_QWEN4_MARK)
-        return usage_exit("--qwen4-park-tokens requires a multiple of 8192 up to 131072");
+        return usage_exit("--qwen4-park-tokens requires a multiple of 8192 up to 1048576");
       o->qwen4_park_tokens = (uint32_t)n;
     } else if (!strcmp(a, "--glimmer-prefix-dir")) {
       if (o->prefix_dir || value[0] != '/' || !value[1])

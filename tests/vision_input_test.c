@@ -243,20 +243,19 @@ int main(int argc, char **argv) {
   test_small_gemma_probe();
   test_nemo_images();
   assert(qv_position(NULL, QD_ENGINE_MAX_CAPACITY - 1) == QD_ENGINE_MAX_CAPACITY - 1);
-  // Text past 18 bits stays its own position on every axis.
+  // Text stays its own position on every axis.
   for (uint32_t axis = 0; axis < 3; ++axis)
     assert(qv_axis(QD_ENGINE_MAX_CAPACITY - 1, axis) == QD_ENGINE_MAX_CAPACITY - 1);
   // Every row and column of every shape an image can have.
   for (uint32_t h = 0; h < 128; ++h)
     for (uint32_t w = 0; w < 128 && (h + 1) * (w + 1) <= QV_GROUPS; ++w) {
-      uint32_t at = qv_pack(270000, h, w);
-      assert(qv_axis(at, 0) == 270000 && qv_axis(at, 1) == 270000 + h &&
-             qv_axis(at, 2) == 270000 + w);
+      uint32_t t = QD_ENGINE_MAX_CAPACITY - 1, at = qv_pack(t, h, w);
+      assert(qv_axis(at, 0) == t && qv_axis(at, 1) == t + h && qv_axis(at, 2) == t + w);
     }
   assert(qv_position(&v, 2) == 2 && qv_position(&v, 3) == 3);
-  assert(qv_position(&v, 8) == (3 | (1 << 20) | (2 << 25)));
+  assert(qv_position(&v, 8) == (3 | (1 << 20) | (2 << 26)));
   assert(qv_position(&v, 9) == 6 && qv_position(&v, 11) == 8);
-  assert(qv_position(&v, 13) == (8 | (1 << 19) | (2 << 25)));
+  assert(qv_position(&v, 13) == (8 | (2 << 20)));
   assert(qv_position(&v, 14) == 11);
   // Cross a prefill boundary with the tail of one image, text and the
   // first row of the next image. Keep each Qwen4 stream identical.

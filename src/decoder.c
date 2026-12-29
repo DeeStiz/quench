@@ -756,7 +756,7 @@ static int open_engine(decoder *e, const char *directory, const char *metallib, 
   e->checkpoint = qd_checkpoint_open(directory, g->error, sizeof g->error);
   if (!e->checkpoint || qd_decoder_check_tensors(&g->c, e->checkpoint, g->error, sizeof g->error))
     return -1;
-  uint32_t limit = g->c.max_positions < QD_POSITION_LIMIT ? g->c.max_positions : QD_POSITION_LIMIT;
+  uint32_t limit = g->c.max_positions < QD_ENGINE_MAX_CAPACITY ? g->c.max_positions : QD_ENGINE_MAX_CAPACITY;
   if (lastkv)
     limit = g->c.max_positions;
   if (!e->run.options.capacity)

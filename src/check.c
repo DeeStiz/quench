@@ -677,6 +677,12 @@ int quench_check_main(int argc, char **argv) {
              : p.experts && p.experts < p.expert_all / 2
                  ? ". Less than half of the experts are in memory, so replies are slower"
                  : ", less than an eighth: little room for other GPU work");
+    uint64_t elsewhere = hw.measured ? qd_memory_elsewhere() : 0;
+    qd_hardware now = hw;
+    qd_hardware_beside(&now, elsewhere);
+    if (fit != QD_FIT_NO && p.total > qd_hardware_gpu_limit(&now))
+      printf("  Not beside what is open now: other apps hold %.1f GiB of memory. Close some, or use\n"
+             "  less context.\n", (double)elsewhere / GiB);
     if (fits)
       printf("  Longest context with room to spare: %u positions\n", fits);
     if (tight > fits)

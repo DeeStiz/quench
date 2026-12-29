@@ -162,7 +162,7 @@ void nkt_split_mxfp4(const uint8_t *src, uint8_t *codes, uint8_t *exponents, siz
 }
 
 uint64_t nkt_buffers(nkt_graph *d, uint32_t capacity, int (*make)(size_t)) {
-  nca_scratch_bytes a = nca_scratch_size(&attention, QD_POSITION_LIMIT - 1, 1);
+  nca_scratch_bytes a = nca_scratch_size(&attention, QD_ENGINE_MAX_CAPACITY - 1, 1);
   ncm_scratch_bytes m = ncm_scratch_size(&moe, 1, NCM_DECODE);
   uint64_t total = 0;
 #define TAKE(field, bytes)                                                      \
@@ -254,7 +254,7 @@ int nkt_build(qd_graph *g, const nkt_graph *d, uint32_t pos, uint32_t hidden,
               uint32_t first, uint32_t rows, int mode) {
   int propose = mode == NKT_PROPOSE;
   if (!rows || rows > NKT_CHUNK || (propose && rows != 1) || !hidden ||
-      (uint64_t)pos + rows > d->cache.cap || (uint64_t)first + rows > QD_POSITION_LIMIT)
+      (uint64_t)pos + rows > d->cache.cap || (uint64_t)first + rows > QD_ENGINE_MAX_CAPACITY)
     return -1;
   const uint32_t *w = d->w;
   const nca_weights aw = {

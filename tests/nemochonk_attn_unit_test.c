@@ -120,7 +120,7 @@ static void signatures(const char *path) {
     CHECK(qd_lookup(names[i]) != NULL);
 }
 
-enum { MAX_OPS = 32 };
+enum { MAX_OPS = 160 };
 static qd_op ops[MAX_OPS];
 static char error[160];
 
@@ -262,10 +262,11 @@ static void sparse(void) {
         !strcmp(ops[1].kernel, "q35_affine_linear"));
 }
 
-static void score_bands(void) {
-  // A 2,048-row chunk at the engine limit has eight 255-row bands and
-  // an eight-row tail. Keys and selected positions are global throughout.
-  const uint32_t rows = 2048, keys = 131200, pos = keys - rows;
+// A 2,048-row chunk at 131,200 positions has eight 255-row bands and an
+// eight-row tail, and one at the engine limit has 64 of 32 rows. Keys and
+// selected positions are global throughout.
+static void score_bands(uint32_t keys, uint32_t band) {
+  const uint32_t rows = 2048, pos = keys - rows, bands = (rows + band - 1) / band;
   nca_cache c = cache;
   c.cap = keys;
   nca_scratch_bytes bytes = nca_scratch_size(&nemochonk, pos, rows);
@@ -274,12 +275,12 @@ static void score_bands(void) {
   CHECK(nca_scratch_size(&nemochonk, 65536 - 512, 512).scores == bytes.scores);
   qd_graph g = graph();
   CHECK(!nca_emit_block(&g, &nemochonk, &weights, &scratch, &c, 1, 2, pos, rows));
-  CHECK(g.count == NCA_OPS_SPARSE + 16 &&
+  CHECK(g.count == NCA_OPS_SPARSE + 2 * (bands - 1) &&
         g.count == nca_block_ops(&nemochonk, pos, rows));
   uint32_t first = 0;
   for (uint32_t i = 8; i < g.count - 2; i += 2) {
     const qd_op *score = &ops[i], *select = &ops[i + 1];
-    uint32_t n = first == 2040 ? 8 : 255;
+    uint32_t n = rows - first < band ? rows - first : band;
     CHECK(!strcmp(score->kernel, "nca_index_score") && score->groups[1] == n &&
           score->params[0] == pos && score->params[1] == n && score->params[2] == keys &&
           score->params[6] == first && (uint64_t)n * keys * 4 <= bytes.scores);
@@ -349,7 +350,8 @@ int main(int argc, char **argv) {
   signatures(argv[1]);
   dense();
   sparse();
-  score_bands();
+  score_bands(131200, 255);
+  score_bands(QD_ENGINE_MAX_CAPACITY, 32);
   refusals();
   shared_matrices();
   if (failures) {

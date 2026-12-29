@@ -6015,6 +6015,25 @@ Where the second code should start, Quench gave the wrong word 66% and mlx-lm 94
 
 Gemma 4 stays at 131,200, because nothing past 140,000 IDs has been checked. Quench read both prompts more slowly than mlx-lm. That is one run each with the Mac already warm for Quench, so it is a lead and not a measurement.
 
+## December 28, 2026: contexts of 1,048,576 positions
+
+Each family had its own limit, between 131,200 and 278,528 positions. A model now runs to the maximum its configuration names, up to 1,048,576. That needed:
+
+- **Positions.** The [word](../src/image_positions.h) that text and image positions share has 20 bits for the position now. An offset past 63 uses a code that no real image can produce otherwise, so images can start anywhere.
+- **Operation counts.** Block and key scores go through a buffer of fixed size, in 64 bands per layer for a 2,048-row chunk at the last position. The largest Qwen4 model needs about 8,500 operations for that and had room for 4,096. NemoChonk had room for 2,048.
+
+What ran on a 48 GiB M5 Max:
+
+| Check | Result |
+| --- | --- |
+| [Kernel tests](../tests/stage_test.py), with block selection and rotation angles up to 1,048,576 | 59 of 59 passed |
+| Qwen3.5 attention at positions with and without images, against MLX | 218 checks passed |
+| One GPU command of 58 s, where a 2,048-row chunk near the end should take about 11 s on Cascade 3 (an estimate) | Finished, same output |
+| Qwen4, NVFP4 KV, 8,155 and 139,948 prompt IDs at a capacity of 1,048,576 | First ID after 2.4 s and 35.4 s |
+| Qwen4, about 1,048,500 prompt IDs | **Stopped after about four minutes, with no result** |
+
+The last run used up the Mac's memory. The plan was 30.04 GiB, which fits the 37.4 GiB working set, but open apps held about 14 GiB more. The planner had not counted them. `quench check` and `--capacity max` do now. A complete read at 1,048,576 is [still to do](current-status.md#next), on a Mac with nothing else open or with more memory.
+
 ## December 28, 2026: contexts of 278,528 positions
 
 The engine's limit went from 262,144 to 278,528 positions (272 × 1,024), for models that allow more than 262,144. Only Qwen4 uses it so far. It stopped at 131,200 before and needed three changes:

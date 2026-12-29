@@ -429,7 +429,7 @@ The default server does not add a budget. Opt in per request with `"reasoning_bu
 | `"auto"` | Shorten selected routine first turns. Explicit thinking or effort controls, conversation history, multimodal input and unmatched requests keep the original policy. |
 | `"steps"` | Add tool-step selection and earlier cycle detection to `"auto"`. Use `--step-reasoning` for this server default. |
 | `"unlimited"` | Bypass the extra budget. Existing loop detection, context and output limits still apply. |
-| integer 1–131200 | Manually request a reasoning token target. This can end useful reasoning early. Thinking disabled stays disabled. |
+| integer 1–1048576 | Manually request a reasoning token target. This can end useful reasoning early. Thinking disabled stays disabled. |
 
 The original `"auto"` policy uses the entire plain-text user request after any system or developer messages. It recognizes a few greetings and literal replies (16), addition of two numbers up to three digits each (32), and a single relative path in `Read file src/chat.c` form when a read tool with a path parameter is available (96). A tool result or previous assistant message excludes the request. Kernel reviews and general coding work keep their normal effort. This policy does not estimate task difficulty from prompt length.
 

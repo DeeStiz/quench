@@ -108,11 +108,6 @@ typedef struct {
   qd_engine_kind engine;
   uint32_t capabilities;     // QD_CAP_*
   uint32_t tokenizer_quirks; // QD_TOK_*
-  // The most context positions the engine runs this family at. 0 is
-  // QD_BASE_POSITIONS (engine.h); a larger value needs the checks in
-  // docs/memory-planning.md#longest-context. The model's own maximum also
-  // applies.
-  uint32_t max_positions;
   // Target rows a DFlash2 step may verify, including the pending token. The
   // maximum is the default. Zero without QD_CAP_DFLASH.
   uint8_t dflash_min_rows, dflash_max_rows;
@@ -140,6 +135,12 @@ const qd_model_family *qd_family_match_params(const json_t *params);
 json_t *qd_load_model_config(const char *directory, int *consolidated, char *error,
                              size_t error_size);
 
+// The most context positions a model runs at: the maximum its configuration
+// names (*named, 0 for none), up to QD_ENGINE_MAX_CAPACITY (engine.h). With no
+// maximum it is QD_BASE_POSITIONS.
+uint32_t qd_config_positions(const json_t *config, uint32_t *named);
+uint32_t qd_model_positions(const char *directory);
+
 // Companions belong to the active Nano GGUF. A directory can also contain
 // unrelated GGUFs beside a converted or MLX checkpoint.
 int qd_nemochonk_gguf(const char *directory);
@@ -149,7 +150,6 @@ int qd_nemochonk_gguf(const char *directory);
 qd_arch qd_detect_arch(const char *directory, char *error, size_t error_size);
 const char *qd_arch_name(qd_arch arch);
 uint32_t qd_capabilities(qd_arch arch);
-uint32_t qd_family_positions(qd_arch arch);
 
 // The chat protocol a tokenizer.json directory speaks: its family, or a
 // tokenizer-only alias (a checkpoint that reuses a family's chat format

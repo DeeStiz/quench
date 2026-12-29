@@ -15,7 +15,7 @@
 #include <stdint.h>
 
 enum {
-  NK_MAX_OPS = 2048, // 40 blocks, including up to nine score bands per sparse layer
+  NK_MAX_OPS = 4096, // room for 64 score bands in each of 18 sparse layers
 };
 
 // The kernels' dimensions from params.json (no checks).

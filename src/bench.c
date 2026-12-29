@@ -1046,9 +1046,10 @@ static int measure_model(int argc, char **argv, int diagnose) {
     fprintf(stderr, "%s\n", error);
     return 1;
   }
-  if (lengths[count - 1] > qd_family_positions(arch) - REPLY) {
+  uint32_t positions = qd_model_positions(dir);
+  if (lengths[count - 1] + REPLY > positions) {
     fprintf(stderr, "%s runs prompts of up to %u tokens here\n", qd_family(arch)->display_name,
-            qd_family_positions(arch) - REPLY);
+            positions > REPLY ? positions - REPLY : 0);
     return 2;
   }
   if (qd_beside_program("quench-generate", b.generator, sizeof b.generator)) {

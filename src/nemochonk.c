@@ -570,7 +570,7 @@ static int alloc_state(nk_engine *e) {
   for (uint32_t i = 0; i < e->input.capacity; ++i)
     indices[i] = i;
   e->ops = calloc(NK_MAX_OPS, sizeof *e->ops);
-  e->chunk_s = malloc((QD_POSITION_LIMIT + 1u) * sizeof *e->chunk_s);
+  e->chunk_s = malloc((QD_ENGINE_MAX_CAPACITY + 1u) * sizeof *e->chunk_s);
   if (!e->ops || !e->chunk_s)
     return EFAIL(e, "out of memory");
   return 0;
@@ -1479,8 +1479,8 @@ static qd_adapter *nk_open(const char *directory, const char *metallib,
     nk_dims(&e->c, &e->f.d);
     st = nk_dims_check(&e->f.d, e->f.error, sizeof e->f.error);
   }
-  uint32_t limit = (uint32_t)(e->c.max_positions < QD_POSITION_LIMIT ? e->c.max_positions
-                                                                    : QD_POSITION_LIMIT);
+  uint32_t limit = (uint32_t)(e->c.max_positions < QD_ENGINE_MAX_CAPACITY ? e->c.max_positions
+                                                                    : QD_ENGINE_MAX_CAPACITY);
   if (!e->options.capacity)
     e->options.capacity = limit < NK_DEFAULT_CAPACITY ? limit : NK_DEFAULT_CAPACITY;
   if (!st && e->options.capacity > limit)

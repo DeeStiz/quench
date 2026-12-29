@@ -92,10 +92,10 @@ typedef struct {
 } qd_qwen4_options;
 
 #define QD_ENGINE_SCRATCH_LIMIT (6ull << 30)
-// The most positions any family runs at. Each has its own limit
-// (qd_family_positions in model_family.h): QD_BASE_POSITIONS until its longer
-// contexts have been checked.
-#define QD_ENGINE_MAX_CAPACITY 278528u // 272 * 1024
+// The most positions of any model. Each runs up to its own maximum
+// (qd_config_positions in model_family.h), or to QD_BASE_POSITIONS if its
+// configuration names none.
+#define QD_ENGINE_MAX_CAPACITY 1048576u
 #define QD_BASE_POSITIONS 131200u
 #define QD_QWEN4_MARK 8192u
 #define QD_ENGINE_COPY_LIMIT 7

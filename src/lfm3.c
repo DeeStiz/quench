@@ -466,7 +466,7 @@ static int open_engine(lfm3_engine *e, const char *directory, const char *metall
                                                           g->error, sizeof g->error))))
     return -1;
   e->max_drafts = (o->dflash_max_rows ? o->dflash_max_rows : LFM3_VERIFY_ROWS) - 1u;
-  uint32_t limit = g->c.max_positions < QD_POSITION_LIMIT ? g->c.max_positions : QD_POSITION_LIMIT;
+  uint32_t limit = g->c.max_positions < QD_ENGINE_MAX_CAPACITY ? g->c.max_positions : QD_ENGINE_MAX_CAPACITY;
   if (!e->run.options.capacity)
     e->run.options.capacity = limit < 32768u ? limit : 32768u;
   if (e->run.options.capacity > limit)

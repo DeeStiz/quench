@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import numpy as np
+from image_positions import pack
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import reference_path  # noqa: E402,F401  (tests/reference on sys.path)
@@ -1312,7 +1313,7 @@ class StageTest(unittest.TestCase):
             (16388, 85, 32, "select_blocks", 256),
             (65536, 137, 64, "select_blocks_512", 512),
             (131200, 33, 16, "select_blocks_wide", 1024),
-            (278528, 33, 16, "select_blocks_wide", 1024),
+            (1048576, 33, 16, "select_blocks_wide", 1024),
         ):
             width = (end // 4 + 31) // 32 * 32
             count = (rows + 7) // 8 * 32
@@ -1483,7 +1484,7 @@ class StageTest(unittest.TestCase):
         rng = np.random.default_rng(81)
         # The 512-thread kernel switches from 64-bit masks to a rescan
         # above 131,072 tokens. Exercise both sides and the full capacity.
-        for total in (8300, 45000, 65000, 65536, 131072, 131200, 262144, 278528):
+        for total in (8300, 45000, 65000, 65536, 131072, 131200, 262144, 1048576):
             rows = 3
             width = (total // 4 + 31) // 32 * 32
             scores = np.abs(rng.standard_normal((rows, width))).astype(np.float32)
@@ -1492,12 +1493,11 @@ class StageTest(unittest.TestCase):
 
     def test_image_positions_rotate_like_text(self):
         # Each axis of an image row (src/image_positions.h) must rotate its channels as
-        # text at that position does, past 18 bits too.
+        # text at that position does, up to the last position.
         d, rng = self.d, np.random.default_rng(272)
-        rows = np.array([(5, 0, 0), (262143, 3, 90), (262144, 90, 3), (278000, 21, 22)])
+        rows = np.array([(5, 0, 0), (262143, 3, 90), (524288, 90, 3), (1048000, 21, 22)])
         t, h, w = rows.T
-        tall = h > w
-        packed = t | tall << 19 | np.minimum(h, w) << 20 | np.maximum(h, w) << 25
+        packed = pack(t, t + h, t + w)
         x = d.upload(rng.integers(0x3E00, 0x4080, (4 * len(rows), 128)).astype("uint16"))
         weight, n = d.upload(np.zeros(128, "uint16")), len(rows)
 
@@ -1517,6 +1517,29 @@ class StageTest(unittest.TestCase):
                 np.testing.assert_array_equal(got[:, :64][:, axis == i],
                                               rotated(kernel, at)[:, :64][:, axis == i], f"{kernel} axis {i}")
             self.assertTrue((rotated(kernel, t) != rotated(kernel, t + 1)).any(1).all())
+
+    def test_rotation_angles_at_long_positions(self):
+        # One nonzero channel per frequency gives its cosine and sine. A float32
+        # angle near 1,048,576 is within 0.04 radians, plus the BF16 output.
+        d = self.d
+        at = np.array([1, 1000, 131199, 278000, 524289, 777777, 1048575], np.uint32)
+        weight, angle = d.upload(np.zeros(128, "uint16")), at[:, None] / 1e7 ** (np.arange(32) / 32)
+        x = np.zeros((len(at), 128), "uint16")
+        x[:, :32] = 0x3F80
+        for kernel in ("normalize_rope", "pool_normalize_bank"):
+            out, wide = d.alloc(x.nbytes), kernel == "pool_normalize_bank"
+            buffers = [d.upload(np.repeat(x, 4, 0) if wide else x),
+                       d.upload(np.repeat(at, 4) if wide else at)]
+            if wide:
+                d.op(kernel, [*buffers, weight, out], [len(at), 0], (len(at), 1, 1), 32)
+            else:
+                d.op(kernel, [buffers[0], weight, buffers[1], out], [128, 1, 128, 128, 0],
+                     (1, len(at), 1), 32)
+            d.run()
+            got = (d.read(out, x.shape, "uint16").astype("uint32") << 16).view("float32")
+            off = np.angle((got[:, :32] + 1j * got[:, 32:64]) * np.exp(-1j * angle))
+            self.assertLess(np.abs(off[:, 0]).max(), 0.01, kernel)  # its angle is the position
+            self.assertLess(np.abs(off).max(), 0.08, kernel)
 
     def test_sparse_selection_radix_bins(self):
         # A full cutoff bin, an exact fit with several low bytes, and

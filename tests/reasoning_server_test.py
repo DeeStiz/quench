@@ -143,7 +143,7 @@ def main():
         print(json.dumps(dict(case=name, mode="fixed128", ok=grade(expected, response),
                               answer_chars=len(response.get("content") or ""), **stats)), flush=True)
     prompt = user("Reply only with READY_7")
-    for value in (0, -1, 2.5, True, "unrecognized", 131201):
+    for value in (0, -1, 2.5, True, "unrecognized", 1048577):
         try:
             ask(prompt, reasoning_budget=value)
         except urllib.error.HTTPError as exc:

@@ -15,3 +15,7 @@ int qd_hardware_probe(qd_hardware *h) {
   qd_hardware_apply_override(h); // no Apple family here, so it changes nothing
   return 0;
 }
+
+uint64_t qd_memory_elsewhere(void) {
+  return 0;
+}

@@ -39,14 +39,15 @@ int qs_resolve_capacity(const qs_model *m, const qd_hardware *hw, uint32_t *capa
   qd_plan_context *c = most && !hw ? NULL : qd_plan_open(m->directory, why, sizeof why);
   if (!c) {
     // No plan to check against: only the engine's own ceiling is known.
-    if (!most && m->capacity <= qd_family_positions(m->arch))
+    uint32_t positions = qd_model_positions(m->directory);
+    if (!most && m->capacity <= positions)
       return 0;
     if (most)
       snprintf(error, size, "--capacity max needs a memory plan for %s: %s; give a number instead",
                m->name, why);
     else
       snprintf(error, size, "capacity %u is past the %u positions Quench runs it at",
-               m->capacity, qd_family_positions(m->arch));
+               m->capacity, positions);
     *capacity = 0;
     return -1;
   }
@@ -66,6 +67,18 @@ int qs_resolve_capacity(const qs_model *m, const qd_hardware *hw, uint32_t *capa
         snprintf(error, size, "%s does not fit this Mac at any context length; run quench check "
                               "for the figures", m->name);
         rc = -1;
+      }
+      // Other apps hold memory too. They lower the choice, but not below the
+      // default, which opens whatever else is running.
+      if (hw->measured) {
+        qd_hardware now = *hw;
+        qd_hardware_beside(&now, qd_memory_elsewhere());
+        uint32_t beside = qd_plan_max_capacity(c, &o, &now, QD_FIT_YES);
+        uint32_t usual = qs_default_capacity(m, hw);
+        if (beside < usual)
+          beside = usual;
+        if (beside < *capacity)
+          *capacity = beside;
       }
     }
     if (rc)

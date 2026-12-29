@@ -3,6 +3,8 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include <mach/mach.h>
+#include <stdlib.h>
 #include <string.h>
 
 int qd_hardware_probe_device(qd_hardware *h, void *metal_device) {
@@ -41,4 +43,20 @@ int qd_hardware_probe(qd_hardware *h) {
     id<MTLDevice> gpu = MTLCreateSystemDefaultDevice();
     return qd_hardware_probe_device(h, (__bridge void *)gpu);
   }
+}
+
+uint64_t qd_memory_elsewhere(void) {
+  const char *given = getenv("QUENCH_OTHER_APPS_GIB");
+  if (given)
+    return (uint64_t)(MAX(strtod(given, NULL), 0) * (double)(1ull << 30));
+  vm_statistics64_data_t vm;
+  task_vm_info_data_t own;
+  mach_msg_type_number_t vm_count = HOST_VM_INFO64_COUNT, own_count = TASK_VM_INFO_COUNT;
+  if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &vm_count) ||
+      task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&own, &own_count))
+    return 0;
+  // Mapped weights are file-backed, so no count has them.
+  uint64_t held = ((uint64_t)vm.internal_page_count + vm.compressor_page_count -
+                   vm.purgeable_count) * vm_kernel_page_size;
+  return held > own.phys_footprint ? held - own.phys_footprint : 0;
 }
