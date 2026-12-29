@@ -172,6 +172,7 @@ lean-bench-test:
 	$(PYTHON) tests/lean_check_test.py
 	$(PYTHON) tests/lean_bench_test.py
 	$(PYTHON) tests/lean_compare_test.py
+	$(PYTHON) tests/lean_grade_test.py
 
 # The C tokenizer against the checkpoint's tiktoken encoder (needs tiktoken).
 .PHONY: tokenizer-test

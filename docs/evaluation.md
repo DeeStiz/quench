@@ -281,6 +281,19 @@ python3.15 tools/lean_bench.py build/lean/tasks.json "$run/graded.jsonl" \
   --mode grade --input "$run/raw.jsonl" --lean "$LEAN" --check-timeout 240
 ```
 
+When comparing many runs, [lean_grade.py](../tools/lean_grade.py) can grade
+them in one process. It validates each run against the same task file. It
+checks each distinct combination of task, response and finish reason once,
+without reusing a proof across tasks. It divides that check's elapsed time
+among the identical answers and records the count in `checker_copies`. It
+writes a fresh `pooled.jsonl` beside each input. A shared verdict does not
+count as an independent generation.
+
+```sh
+python3.15 tools/lean_grade.py build/lean/tasks.json \
+  build/lean/a/raw.jsonl build/lean/b/raw.jsonl --lean "$LEAN"
+```
+
 For a second attempt, start a fresh server with the same settings. Run
 `--mode retry --input "$run/graded.jsonl"` with the model and port and a new
 output path. Give it the new recording and log paths. It reuses the original
@@ -302,9 +315,14 @@ settings only. For example, to compare two KV formats use
 python3.15 tools/lean_compare.py a1.jsonl b1.jsonl --repeat a2.jsonl b2.jsonl --vary kv_cache
 ```
 
-Each input is a graded JSONL. Repeat `--vary` for each expected settings
-difference. Add `--exact` when no output ID may change. Missing or changed
-IDs then exit 1. A different precision may change IDs even when Lean accepts
+Each input is a graded JSONL. Declare each changed setting with
+`--vary`. The list must match the differences in the request and the
+effective settings recorded by the server, including the fingerprint, KV
+format, prefill and draft parameters. Unsupported efforts are rejected.
+The recommendation requires recordings from distinct generations in
+alternating order. Run on one host with a stable clock. Add `--exact` when
+neither the rendered prompt nor any output ID may change. Missing or changed
+prompt hashes or incomplete or different ID lists then exit 1. A different precision may change IDs even when Lean accepts
 both proofs. The paired results include gains, losses, a two-sided exact
 McNemar test, tokens and seconds per success including failed attempts.
 Checker time includes the shared import cost divided among checked attempts.
