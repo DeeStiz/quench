@@ -88,7 +88,7 @@ Step 2 of [Next: Metal](nemochonk.md#next-metal). These are the kernels and the 
 
 ### Rollback
 
-Qwen3.5's adapter has no rollback: it refuses drafts. Qwen4 has two paths in `src/decode_build.c`: per-row snapshots (`causal_conv_checkpoints`, `delta_scan_checkpoints`, used under capture) and deferred replay (`delta_scan_deferred`, from PR [#115](https://github.com/DeeStiz/quench/commit/03f398f389caec18b0cebdc0dc72b17e34aac5ea)). Deferred replay rescans the accepted rows of the previous block from the anchor state and keeps no snapshots. This mirrors the snapshot path:
+Qwen3.5's adapter rolls back via `q35_forward_rollback` (re-running conv and recurrence over accepted rows for copied drafts and DFlash2). Qwen4 has two paths in `src/decode_build.c`: per-row snapshots (`causal_conv_checkpoints`, `delta_scan_checkpoints`, used under capture) and deferred replay (`delta_scan_deferred`, from PR [#115](https://github.com/DeeStiz/quench/commit/03f398f389caec18b0cebdc0dc72b17e34aac5ea)). Deferred replay rescans the accepted rows of the previous block from the anchor state and keeps no snapshots. This mirrors the snapshot path:
 1. A verify batch runs `ncg_decode` and `ncg_conv` with capture. They write the state and conv window after every row.
 2. `ncg_emit_restore(accepted)` copies row `accepted − 1` back.
 
@@ -278,7 +278,7 @@ quench-build gpu --consumers-paused -- make nemochonk-moe-gpu-test
 **Unit test.** It checks dimensions and refusals, the expert table's offsets and 16-byte alignment, the scratch sizes and grouped bounds, and the signature table against the `.metal` source. It also checks the decode and prefill op lists, their grids and parameters, and the barrier plan. It passes on Linux under `make portable-test`.
 
 **Fixture.** `tools/nemochonk_moe_fixture.py` runs the oracle on 512 IDs of mixed text (prose, code, French and German, numbers) through block 4. It captures MoE blocks 3 (after attention) and 4 (after GDP): the streams at both read points and the oracle's update with the checkpoint's weights. Then it requantises:
-- **Routed experts.** All 512 per layer, from MXFP4, by expert ID mod 3: q2g128a, q3g128c and q4g128c (the study's free affine with clip search). Real allocation comes from the knapsack later. They are packed in the layout settled on `spike/nemochonk-expert-layout` (its `docs/nemochonk.md` "Expert layout"; not on main yet).
+- **Routed experts.** All 512 per layer, from MXFP4, by expert ID mod 3: q2g128a, q3g128c and q4g128c (the study's free affine with clip search). Real allocation comes from the knapsack later. They are packed in the expert layout described in `docs/nemochonk.md`.
 - **Gate** q8g64. **Latent projections and shared expert** q4g64 by MLX's rule, from the BF16 source as the study's requantising policies do (FP8 qscales dropped).
 
 It reruns the oracle's own MoE pieces in `run_blocks`' order (`_read`, `rms_norm`, `_route`, `_experts`, `_dense`). The weights are dequantised exactly, as `code · scale + bias` in F32. The reader outputs are rounded to BF16 as the kernels store them. Without that rounding, 10 of 512 rows (block 3) and 17 (block 4) change their top 10.
@@ -433,7 +433,7 @@ quench-build gpu --consumers-paused -- make nemochonk-residual-gpu-test
 
 ## Engine assembly
 
-The plan the [engine](nemochonk.md#engine) was built from, kept as written; the engine follows it except where that section says otherwise (no MTP, scratch from the shared pool). Buffer sizes come from `ncr_/ncg_/nca_/ncm_scratch_size` (computed through `build/stage_device.dylib`, no GPU), not from prose.
+The plan the [engine](nemochonk.md#engine) was built from, kept as written; the engine follows it except where that section says otherwise (GGUF MTP added later, scratch from the shared pool). Buffer sizes come from `ncr_/ncg_/nca_/ncm_scratch_size` (computed through `build/stage_device.dylib`, no GPU), not from prose.
 
 ### Per-token op list
 

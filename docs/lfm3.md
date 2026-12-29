@@ -1,6 +1,6 @@
 # LFM3-VL
 
-Liquid's LFM3-VL-2B is a small vision-language model: a 24-layer text decoder that mixes gated short convolutions with attention, and a 14-layer image tower. Quench runs the original BF16 checkpoint and the MLX 4-bit export, drafts with the matching DFlash2 model and reads inline images.
+Liquid's LFM3-VL-2B is a small vision-language model: a 24-layer text decoder that mixes gated short convolutions with attention, and a 14-layer image tower. Quench runs the original BF16 checkpoint and MLX affine exports (4- or 8-bit in groups of 32, 64 or 128, including [Quench4 v2](quench4.md#quench4-v2-offline-quantizer-toolsquench_quantizepy)), drafts with the matching DFlash2 model and reads inline images.
 
 | Checkpoint | Size | Use |
 | --- | --- | --- |
@@ -42,7 +42,7 @@ Queries and keys are RMS-normalized per head. Each head's output is scaled by on
 | --- | --- | --- |
 | Config, tensor check | `src/lfm3_config.c` | checkpoint index |
 | Forward graph | `src/lfm3_graph.c`, three kernels in `src/lfm3.metal` (`lfm3_conv`, `lfm3_conv_keep`, `lfm3_residual_norm`) | Qwen3.5 projections, norms, SwiGLU, embedding and argmax; Glimmer's 128-wide attention, ring append and merge; `scratch_pool.c`, `graph_ir.h` |
-| Adapter | `src/lfm3.c` | `graph_cache.c`, `weights_bind.h`, the shared conversation store, copied drafts, the sampler, turn state |
+| Adapter | `src/lfm3.c` | `row_engine.{h,c}` (prefill, one-row steps, graph cache, shared conversation store, copied drafts, sampler, preemption), `weights_bind.h` |
 | Draft | `src/block_draft.c` and `src/block_draft_run.c`, shared with [Qwen3.8 27B](server-api.md#qwen38-27b-with-a-dflash2-draft); `src/affine_quantize.c` | Glimmer's block attention, tap and convolution kernels; the DFlash2 selector (`qd_dflash_walk`); `qd_verify_width` |
 | Images | `src/lfm3_vision.c` | `qv_prepare`, its cache and Metal projections; `src/vision_tower.c`, split out of Gemma 4's tower |
 | Chat | `src/chat_lfm3.c` | JSON, tool and reasoning helpers in `chat.c`; `tokenizer_hf.c` |

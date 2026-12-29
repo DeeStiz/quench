@@ -80,7 +80,7 @@ The hybrid pattern `M-M-M*EMEMEM*EMEM...EMEM-M-` has 72 sublayers: a mixer (`M` 
 - Letters split into an optional non-letter prefix, a run of upper, title, modifier, other letters and marks, then lower, modifier, other letters and marks, with the backtracking the regex implies.
 - Digits split from the right, so each run is cut into groups of three with the remainder first.
 - Punctuation takes trailing `/` and line breaks.
-- The loader refuses any other `config.pattern`.
+- The loader accepts the v13/v15 pre-tokenizer patterns for Mistral 5 NemoChonk (1..3-digit grouping) and Mistral Small 4 (single-digit `\p{N}`), and refuses any other `config.pattern`.
 
 Special-token names in text stay text, as in mistral-common: `[INST]` typed by a user encodes as ordinary pieces.
 
@@ -145,7 +145,7 @@ The stored checkpoint still exceeds the working set by more than 22 GiB. Under t
 
 - Generation from the original Mistral checkpoint requires [conversion](#converted-checkpoint).
 - Image input requires a [GGUF projector](#gguf-companions).
-- Structured output: `tekken.json` also has a `json_schema` setting (`response_format`). The renderer writes only `reasoning_effort`.
+- Structured output: `tekken.json` also has a `json_schema` setting in `[MODEL_SETTINGS]`; the renderer writes only `reasoning_effort`, while Quench enforces `response_format: json_schema` and required tools via constrained decoding (`mistral_reply` in `src/chat_grammar.c`).
 - Continuing a final assistant message (mistral-common's `prefix`) is refused, as a conversation must end on a user or tool turn.
 - Tool schemas are not validated as Draft 7 JSON Schema. A tool without `parameters`, which mistral-common refuses, is written with `{}`.
 - Tool arguments with `NaN`, `Infinity` or integers past 64 bits are not JSON to jansson, so they are written as a string where Python would keep the number.
@@ -194,7 +194,7 @@ KS-33mg/R-q4 from the [recommendation](nemochonk-studies.md#recommendation), wit
 | MTP head: 512 experts at q2g128a, its matrices q4g64 / q8g64, norms | | 0.886 |
 | **Total** (36,586,484,400 bytes on disk in 31 shards, headers included) | | **34.074** |
 
-The text-only total is the study's 33.00 GiB plus the head's 0.1875 GiB. The plan in the [recommendation](nemochonk-studies.md#recommendation) (KS-33m with MTP, 35.56 GiB, 1.9 GiB spare at 65,536 positions) came from `quench check --rest-bits 4.5`, which prices large BF16 matrices, the head included, at the rest bits, so the converted head's q8g64 should leave about 1.7 GiB (an estimate; `quench check` cannot read the folder yet).
+The text-only total is the study's 33.00 GiB plus the head's 0.1875 GiB. The plan in the [recommendation](nemochonk-studies.md#recommendation) (KS-33m with MTP, 35.56 GiB, 1.9 GiB spare at 65,536 positions) came from `quench check --rest-bits 4.5`, which prices large BF16 matrices, the head included, at the rest bits; [`quench check`](#verification) plans the converted folder directly at 34.03 GiB with copied drafts.
 
 - **Matrices are requantised from the BF16 source.** The 112 FP8 `qscale_weight` tensors are dropped, as the study's requantising policies and the kernel fixtures do; the study's KL numbers were measured that way. Folding the qscales in (quantising the FP8-rounded weights the official loader serves) was not measured and was not done.
 - **Experts are requantised from MXFP4**, dequantised exactly, then quantised by their rung's search. The 59,392 MXFP4 tensors are not kept.
@@ -291,11 +291,11 @@ Quench opens the oQ4e export of this model without converting it:
 
 | File | Format | |
 | --- | --- | --- |
-| [`mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp`](https://huggingface.co/mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp) | MXFP4 experts as Mistral published them, other matrices at 8 bits | Opens. 50.1 GiB of Metal memory at 65,536 positions, so it needs a Mac with 96 GB |
+| [`mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp`](https://huggingface.co/mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp) | MXFP4 experts as Mistral published them, other matrices at 8 bits | Opens. 50.1 GiB of Metal memory at 65,536 positions with all experts resident (needs 96 GB), or runs on 48–64 GB Macs with [SSD expert paging](ssd-experts.md) |
 | `…-oQ3e-mtp` | 3-bit affine experts | Refused |
 | `…-3bit-MLX`, `…-MLX-MXFP4-BF16-MTP` (`model_type` `nemochonk`) | Other names and layouts | Refused |
 
-With 64 GB, use the smaller [converted checkpoint](#converted-checkpoint). No Mac here can hold the whole export, so it has been checked in parts ([results](#checks-of-the-mlx-layout)).
+With 48–64 GB, use either the smaller [converted checkpoint](#converted-checkpoint) or [SSD expert paging](ssd-experts.md) (`--expert-memory`). No Mac here can hold all experts of the oQ4e export in memory at once, so resident parity was checked in parts ([results](#checks-of-the-mlx-layout)) and the full file has run with SSD experts.
 
 - **What is read.** The text model. The MTP head and the vision encoder stay on disk, as with the converted checkpoint.
 - **Formats.** Every module's format comes from the `quantization` block of `config.json` and is checked against its tensors. The routed experts must be MXFP4 in groups of 32. The embedding, head, latent projections, shared experts and dense FFNs must be affine at 4 or 8 bits in groups of 64. Any other matrix may be affine or BF16. Anything else is refused with the module's name and its format.
@@ -316,7 +316,7 @@ With 64 GB, use the smaller [converted checkpoint](#converted-checkpoint). No Ma
 | The first five blocks of Mistral's release, written in the oQ4e layout, against the FP32 oracle on the CPU (`tools/nemochonk_mlx_cut.py`) | FP32's top ID at all 68 positions, 9 to 2,400 prompt IDs. KL at most 0.0001 |
 | Prompt reuse and parking on those five blocks (`tests/nemochonk_prefix_test.py`) | 68 of 69 checks pass, among them every comparison with a fresh request. The other check needs an accepted copied draft, and the cut model's replies never repeat the prompt |
 | The converted checkpoint before and after the change | Same IDs and final scores in four replies, 7 to 3,000 prompt IDs. All 69 reuse checks pass |
-| The whole export | Not run: it needs a Mac with 96 GB |
+| The whole export (all experts resident) | Not run all-resident (needs 96 GB); ran on 48 GB with [SSD experts](experiments.md#december-25-2026-experts-on-the-ssd) |
 
 The five blocks hold every kind of module and format in the published file. They came from Mistral's release, so the export's own weights have not been read. mlx-lm 0.32.3 has no `mistral_large5` model to compare with.
 
@@ -341,7 +341,7 @@ The expert steps of one MoE block on the 48 GiB M5 Max, with 512 experts:
 - **Between requests.** Streamed requests can [reuse a prefix](#prefix-reuse). A cold prefill zeroes the GDP state and conv windows, then writes each attention row before reading it. Fixed-ID generation always starts cold. Other conversations can be [parked](#parking) in host memory. Image and MTP requests start cold.
 - **Scratch.** When the engine opens, it builds the largest graph (one chunk ending at the capacity) without running it. Every later graph runs in those buffers.
 - **Debug taps.** `set_taps` with any layer list records each block's last-row streams and MoE routing into a tap buffer (`tap` returns it); with none, no ops are added. `tools/nemochonk_tap_bisect.py` uses them.
-- **Rollback hooks.** `NCR_CAPTURE` and `ncg_emit_restore` stay in the emitters. The adapter allocates no checkpoints (they point at a dummy buffer) and never runs the hooks. They are untested at the engine level.
+- **Rollback hooks.** `NCR_CAPTURE` and `ncg_emit_restore` allocate GDP checkpoint buffers and run at the engine level for both copied drafts and [GGUF MTP](#gguf-companions) (`make nemochonk-drafts-test`).
 
 ### Logit gates against the oracle
 
@@ -606,7 +606,7 @@ These measurements predate [scratch reuse](#scratch-reuse). They document the or
 
 - The indexer's key selection at the logit level. Past 2,048 positions the logits pass every gate, but on the tested prompt dense attention is only KL 0.0022 from sparse. Only the block-level look at one row ([long-context gates](#long-context-gates-past-2048-positions)) favours the sparse oracle, for both prefill and decode, at blocks 7–17.
 - Past 2,048 positions: more than one prompt, and positions past 3,711.
-- The MTP rollback hooks at the engine level.
+- MTP rollback on converted/MLX checkpoints (GGUF MTP rollback is verified by `make nemochonk-drafts-test`).
 - Host sampling against an oracle. It is seeded and repeatable through the server, but its distribution was not checked.
 - NemoChonk coexisting with every optional server lane at once. The private server test ran the primary, NemoChonk and Qwen3-TTS, so the image and Decision lanes were not exercised while NemoChonk is active.
 - The `force` option of `build/qwen35_cli` beyond the decode taps. Those taps depend on it. In that run, the forced step's next ID (1096) equals the gate run's first ID, and at block 3 decode and prefill differ by 1.3e-4.

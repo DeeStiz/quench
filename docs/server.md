@@ -58,7 +58,7 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 | `--park N`, `--park-gib [NAME=]GIB` | 8, 8 | Conversations kept in host memory when another takes the caches over, and the memory they may use; `--park 0` turns it off |
 | `--early-prefix-mark` | off | Save a [complete prompt chunk](server-api.md#experimental-early-prefix-checkpoint) for requests that change the end |
 | `--record DIR` | off | Save each chat for [`quench replay`](commands.md#replay-recorded-chats). Full prompts and replies are stored unencrypted in this absolute folder |
-| `--park-dir DIR`, `--park-disk-gib GIB` | off | [Keep the prompt cache across restarts](#keep-the-prompt-cache-across-restarts), up to this much disk space. Works with every chat family except LFM3. Prompt IDs and KV data are stored unencrypted. Needs `--early-prefix-mark`, reuse and parking, and excludes the Glimmer pair below |
+| `--park-dir DIR`, `--park-disk-gib GIB` | off | [Keep the prompt cache across restarts](#keep-the-prompt-cache-across-restarts), up to this much disk space. Works with Qwen4, Inkling-2, Nemotron-H, Qwen3.5, Gemma 4, NemoChonk (without `--nemo-mtp`) and Muse Glimmer. Prompt IDs and KV data are stored unencrypted. Needs `--early-prefix-mark`, reuse and parking, and excludes the Glimmer pair below |
 | `--qwen4-park-tokens N` | off | Save Qwen4 prompt checkpoints in steps of 8,192 tokens up to N. Use a multiple of 8,192 up to 1,048,576 with `--park-dir` and `--park-disk-gib` |
 | `--glimmer-prefix-dir DIR`, `--glimmer-prefix-gib GIB` | off | Save [Glimmer restart checkpoints](muse-glimmer.md#restart-checkpoints) with unencrypted prompt IDs and KV data in a private directory |
 | `--keep-warm S` | 300 | During the first S idle seconds, submit a small GPU dispatch every 750 ms to reduce [wake-up delays](server-lanes.md#idle-wake-up). Use 0 to turn it off |
@@ -72,9 +72,9 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 | `--queue-wait S` | 0 (no limit) | Longest wait in that queue, 0.1–86,400 seconds, before HTTP 503 |
 | `--queue-keepalive S` | 0 (off) | Send a waiting streaming request the event-stream head and a comment every S seconds. Changes how a later queue timeout is reported |
 | `--parallel N` | 1, or 4 with media or Decision lanes | Threads accepting connections, 1–8. Each connection gets its own thread, so this matters only [past the thread limit](#request-queue) |
-| `--kv-cache [NAME=]bf16\|nvfp4\|q8\|k8v4` | bf16 | KV precision: `nvfp4` on Qwen4, Inkling, Nemotron-H and Qwen3.5; `q8` (group-32 INT8) and `k8v4` (Q8 keys, NVFP4 values) on Qwen4, Nemotron-H, Qwen3.5 (`head_dim 256`), Qwen3 and Llama 3 (`head_dim 128` GQA). Qwen3.5 takes `nvfp4` only as the primary or when named (`NAME=nvfp4`); a server-wide `nvfp4` leaves Qwen3.5 alternates on BF16. Qwen3.5 with quantized KV decodes without copies. Gemma 4 uses BF16. Quantized KV shrinks K/V storage; other state and parked snapshots have separate costs. |
+| `--kv-cache [NAME=]bf16\|nvfp4\|q8\|k8v4` | bf16 | KV precision: `nvfp4` on Qwen4, Qwen4-Exp, Inkling, Nemotron-H and Qwen3.5; `q8` (group-32 INT8) and `k8v4` (Q8 keys, NVFP4 values) on Qwen4, Nemotron-H, Qwen3.5 (`head_dim 256`), Qwen3 and Llama 3 (`head_dim 128` GQA). Qwen3.5 takes `nvfp4` only as the primary or when named (`NAME=nvfp4`); a server-wide `nvfp4` leaves Qwen3.5 alternates on BF16. Qwen3.5 and Nemotron-H with quantized KV decode without copies. Other families use BF16. Quantized KV shrinks K/V storage; other state and parked snapshots have separate costs. |
 | `--kv-profile FILE` | off | [Measured KV choice](#measured-kv-choice) for a Qwen3.5 primary: BF16 when comfortable, otherwise qualified Q8 |
-| `--expert-memory [NAME=]auto\|all\|GIB` | auto | Memory for the experts of a NemoChonk. The others are [read from the SSD](ssd-experts.md). `auto` keeps all experts in memory when the model fits, and otherwise as many as fit comfortably |
+| `--expert-memory [NAME=]auto\|all\|GIB` | auto | Memory for experts on MoE families with [SSD expert paging](ssd-experts.md) (measured on NemoChonk, wired for eight families). The others are read from the SSD. `auto` keeps all experts in memory when the model fits, and otherwise as many as fit comfortably |
 | `--prefill [NAME=]auto\|bf16\|int8` | bf16 | [Prompt precision](int8-prefill.md) for Muse Glimmer. `int8` rounds the inputs of prompt projections to 8 bits, which an M5 multiplies faster. `auto` does so on an M5 or newer with macOS 27 and keeps BF16 elsewhere. The log's `serving` line names the precision in use |
 | `--temperature`, `--top-p`, `--top-k`, `--presence-penalty` | see [Sampling](#sampling) | Sampling for requests that leave it out |
 | `--repetition-penalty X` | 1.1 for LFM3, else off | [Repetition penalty](#repetition-penalty) for requests that leave it out; 1 turns it off |
@@ -84,7 +84,7 @@ For the earlier Qwen4 BF16 configuration, setup took about 1–3 s. The process 
 
 ### Tokenized chat segments
 
-Qwen4, Inkling-2, Muse Glimmer and Mistral 5 can reuse token IDs for unchanged
+Qwen4, Qwen4-Exp, Inkling-2, Muse Glimmer, Mistral 5 and Mistral Small 4 can reuse token IDs for unchanged
 segments of the last rendered request. Each segment must match at the same
 position, byte for byte, with the same special-token handling. Chat and
 `/v1/messages/count_tokens` each retain at most 2 MiB of text, IDs and index
@@ -160,7 +160,7 @@ The server plans each LLM with the [memory planner](memory-planning.md) behind `
 - **An explicit `--capacity` that does not fit stops the start.** The message gives the shortfall and the longest context that fits. Exit status is 1.
 - **`--capacity max` takes the longest context that fits with room to spare**, an eighth of the working set, or the longest that fits at all when there is no such room. It counts the memory that other apps hold when the server starts, but never goes below the default. The log says what it chose. It plans the model alone, so with image or video lanes a smaller number leaves them space. The start stops when nothing fits or the model cannot be planned.
 - **A `--capacity` past the model's limit stops the start.** The message names the model's own maximum, the most Quench runs it at and the longest context that fits this Mac. Exit status is 2. When the value was given for every model, an alternate that allows less opens at its limit with a warning. An alternate that `max` cannot plan keeps its default.
-- **The default capacity never changes by itself.** A client can [choose another](server-api.md#selecting-a-model) for a model while the server runs. The default is 65,536, 32,768 for the families on the shared decoder, or 131,072 for [eligible Qwen4 with NVFP4 KV](tuning.md#context-capacity). When the plan says it does not fit, the server warns, names the capacity that would, and starts as before.
+- **The default capacity never changes by itself.** A client can [choose another](server-api.md#selecting-a-model) for a model while the server runs. The default is 65,536, 32,768 for Qwen4-Exp and the families on the shared decoder, or 131,072 for [eligible Qwen4 with NVFP4 KV](tuning.md#context-capacity). When the plan says it does not fit, the server warns, names the capacity that would, and starts as before.
 - **A switch is refused before anything is closed.** The plan is compared with the GPU working set less what the image and video lanes hold after the lane coordinator's own evictions. When it does not fit, the request gets HTTP 503 with `"code": "insufficient_memory"` and the shortfall in the message. The active model keeps serving. Reloading the model that was already active is not checked.
 - **`--allow-overcommit`** turns both refusals into warnings. Metal's working set is a recommendation, and the Qwen4 plan runs up to 2.4% high at long contexts, so a refusal near the limit may be loadable.
 - **A model without a plan loads as before**: an unknown family, a checkpoint the adapter's own check refuses, a default capacity past the model's own maximum, or a Mac whose memory cannot be read. The startup line then reads `memory plan for NAME: none (reason)`.
@@ -265,7 +265,7 @@ curl -fsS http://127.0.0.1:8090/health
 curl -fsS http://127.0.0.1:8090/v1/models
 ```
 
-In [the catalog implementation](../src/server_main.c) and [provider policy table](../src/provider_policy.c), `quench.capabilities` describes adapter features with media inputs filtered by connector availability. Read `kv_cache` for the selected format and `draft_mode` on the active entry for the running method. An inactive DFlash2 entry without an explicit cap can report eight until its profile loads. For greedy helper calls, send `"temperature": 0`; requests that omit sampling fields use the active model's [sampling defaults](server-lanes.md#qwen4-behaviour-and-limits).
+In [the catalog implementation](../src/server_catalog_http.c) and [provider policy table](../src/provider_policy.c), `quench.capabilities` describes adapter features with media inputs filtered by connector availability. Read `kv_cache` for the selected format and `draft_mode` on the active entry for the running method. An inactive DFlash2 entry without an explicit cap can report eight until its profile loads. For greedy helper calls, send `"temperature": 0`; requests that omit sampling fields use the active model's [sampling defaults](server-lanes.md#qwen4-behaviour-and-limits).
 
 
 > Companion documents: [chat & adapter API](server-api.md) · [embeddings, image input and Qwen4 limits](server-lanes.md).
@@ -370,11 +370,11 @@ The files hold your prompts unencrypted, including any source code in them. Use 
 - **Space.** Each model family has its own subfolder, and the server deletes the least recently used entries once a store reaches `--park-disk-gib`. Each file's modification time is when it was last used, so the order survives a restart.
 - **Clearing it.** Stop the server and delete the folder. Leaving out the options stops the cache but keeps the files.
 
-LFM3 runs without this cache. If it is the only model, the server refuses these options.
+Families without `QD_CAP_PARK_DISK` (LFM3, Qwen3, Llama 3, GLM-4.7-Flash, GPT-OSS, Mistral Small 4 and Qwen4-Exp, plus NemoChonk with `--nemo-mtp`) run without this cache. If none of the registered models supports it, the server refuses these options.
 
 ## Memory pressure
 
-On macOS the server watches the system's memory-pressure level (`src/server_memory.c`) and frees host-parked conversations (`--park-gib`) for every family that parks them: Qwen4, Inkling-2, Nemotron-H, Gemma 4, Glimmer, Qwen3.5 and NemoChonk.
+On macOS the server watches the system's memory-pressure level (`src/server_memory.c`) and frees host-parked conversations (`--park-gib`) for every chat family (`QD_CAP_PARK`).
 
 - **Warning.** Drops the least recently used parked conversations until at most half of their bytes remain, and always at least one. Qwen4 counts each shared page only once when it reports the bytes freed.
 - **Critical.** Drops every parked conversation. Glimmer also stops taking new snapshots until its own pressure check at the start of a request finds the level normal again ([details](muse-glimmer.md#conversation-reuse)).
@@ -518,7 +518,7 @@ Start with the tokenizer, chat and loop checks. Reuse, parking, sampling, scratc
 | `make mistral5-server-test PYTHON=...` | The Mistral 5 chat path through the real HTTP code with no weights and no GPU (`build/quench-server-stub`, NemoChonk's `params.json` and `tekken.json`): rendered prompts against mistral-common 2.0.0rc1 for system, two turns, every effort name and tools; refusals; parsed reasoning, content and tool calls, streamed and not; stops; switching and the prefix reuse flag. `PYTHON` needs mistral-common |
 | `quench-build gpu --consumers-paused -- build/venv/bin/python -I tests/nemochonk_server_test.py [--tts DIR]` | A private server with the primary and NemoChonk: chat, streaming, cached second turn, a tool round trip, a seeded retry, Qwen3-TTS's 503 beside it, switching back and `/health` |
 | `make server-access-test server-http-test server-paths-test chat-utf8-test` | [Who can use the server](#who-can-use-the-server) (Host and Origin rules), request deadlines, connection threads, lane library lookup and model output that is not UTF-8 (also in `make portable-test`) |
-| `make mac-cpu-test` | Every check of the HTTP server that needs macOS but no model, GPU or running server |
+| `make mac-cpu-test` | Every check of the HTTP server that needs macOS but no model, GPU or running server (including `replay-http-test` and `reasoning-budget-http-test`) |
 | `make server-security-http-test` | The same through the real HTTP path with no model and no GPU: web pages and host names, a wrong key with a large body, 100 silent clients, invalid output and a downloaded folder with libraries of its own |
 | `make server-queue-http-test` | The queue through the real HTTP path with no model and no GPU: `build/quench-server-stub` is `src/server_main.c` over a scripted engine. Checks unchanged single-client replies, order of service, health and status during a generation, a queued model load, 429 and 503 with `Retry-After`, a queued or running client that leaves, stops reading or only closes its write side, a port already in use, keep-alive comments and Glimmer-only OpenCode priority |
 | `python3.15 tools/bench_fairness.py MODE --url URL --model ID` | Against an isolated server: `replies` records a fixed set of replies to compare between builds, `fairness` times a short request behind another client's burst and `/health` meanwhile, `limits` fills the queue |

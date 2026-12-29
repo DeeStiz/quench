@@ -4,7 +4,7 @@
 
 This changes precision. A reply can differ from the BF16 one, so read [quality](#quality) before turning it on.
 
-Muse Glimmer's packed INT4 checkpoint has it today. Meta trained that file for INT4 weights with INT8 activations: `qat_quantization_spec.json` describes the rounding, and the model card names the M5 as its target. [MLX conversions](muse-glimmer.md#mlx-affine-checkpoints) with group-64 4-bit or 8-bit weights also accept opt-in `--prefill int8` using block-64 asymmetric packing (`int8_pack_g64`, `int8_affine_q4_g64[_f16][_swiglu]`, `int8_affine_q8_g64[_f16]`); 5-bit and 6-bit matrices fall back to BF16.
+Muse Glimmer's packed INT4 checkpoint has it today. Meta trained that file for INT4 weights with INT8 activations: `qat_quantization_spec.json` describes the rounding, and the model card names the M5 as its target. [MLX conversions](muse-glimmer.md#mlx-affine-checkpoints) with group-64 4-bit or 8-bit weights also accept opt-in `--prefill int8` using block-64 asymmetric packing (`int8_pack_g64`, `int8_affine_q4_g64[_swiglu][_f16]`, `int8_affine_q8_g64[_f16]`); 3-bit, 5-bit, 6-bit and non-g64 matrices fall back to BF16.
 
 ## Turning it on
 
@@ -27,8 +27,8 @@ Pass `--prefill` to `quench-server`, `quench serve`, `quench-generate` or `quenc
 
 `src/int8_prefill.c` chooses the precision and describes the dispatches. `src/int8_prefill.metal` has the kernels.
 
-1. **Pack.** `int8_pack` splits each row of an input into blocks of 256 values. The block's smallest value takes code -128 and its largest 127, which gives the block a step and a base, and each value is rounded to the nearest code. Consecutive projections of one input share its codes.
-2. **Multiply.** A 4-bit weight is `(code + offset) * scale`, with one scale and offset per 256 weights. The matrix units multiply the input codes by the weight codes and give an exact 32-bit sum for each group. The step, base, scale and offset are applied in FP32.
+1. **Pack.** `int8_pack` splits each row of an input into blocks of 256 values (or `int8_pack_g64` into blocks of 64 values for MLX group-64 checkpoints, with 4× the step-table bytes). The block's smallest value takes code -128 and its largest 127, which gives the block a step and a base, and each value is rounded to the nearest code. Consecutive projections of one input share its codes.
+2. **Multiply.** A packed INT4 weight is `(code + offset) * scale`, with one scale and offset per 256 weights; an MLX group-64 4-bit or 8-bit weight is `code * scale + bias` with BF16 or F16 tables (`int8_affine_q4_g64[_swiglu][_f16]`, `int8_affine_q8_g64[_f16]`). The matrix units multiply the input codes by the weight codes and give an exact 32-bit sum for each group. The step, base, scale and offset/bias are applied in FP32.
 3. **Round once.** The groups are added in FP32 and the result is rounded to BF16, as the BF16 kernels do.
 
 So the input's rounding is the only new error. The checkpoint was trained with one step per token, centred on zero. A step per block is finer, because a single large value only coarsens its own 256 neighbours, and the base spends no codes on values the block does not have.

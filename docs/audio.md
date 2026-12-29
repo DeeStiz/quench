@@ -8,7 +8,7 @@ On [three real latents](archive/adapter-qualification.md#full-music-pipeline), f
 
 | File | Role | ACE-specific |
 | --- | --- | --- |
-| `src/audio_dsp.metal` | `qa_conv2d_f32` (implicit-GEMM ordinary and transposed 2-D convolutions, 64x64 simdgroup-matrix tiles, one grid z per stride phase, bias plus a residual that can be nearest-upsampled), `qa_conv2d_narrow_f32` (8 or fewer output channels), `qa_activation_f32` (Snake per channel or per bin, SiLU, GELU-tanh, tanh, leaky ReLU, ELU), `qa_swap_axes_f32` | no |
+| `src/audio_dsp.metal` | `qa_conv2d_f32` (implicit-GEMM ordinary and transposed 2-D convolutions, 64x64 simdgroup-matrix tiles, one grid z per stride phase, bias plus a residual that can be nearest-upsampled), `qa_conv2d_fast` (mixed-precision M5 tensor kernel for `--fast-decoder`), `qa_conv2d_narrow_f32` (8 or fewer output channels), `qa_activation_f32` (Snake per channel or per bin, SiLU, GELU-tanh, tanh, leaky ReLU, ELU), `qa_swap_axes_f32` | no |
 | `src/audio_dsp.{h,c}` | Op recorders over the shared stage runtime, the signature table (`qa_dsp_register`), `qa_submit`, and the CPU inverse STFT (vDSP DFT, `torch.istft(center=True)` overlap-add, any window, n = f * 2^k) | no |
 | `src/audio_io.{h,c}` | RIFF WAV writer: PCM16, PCM24 or float32, any channel count and rate, streamed appends, header fixup on close (placeholders when the output is a pipe) | no |
 | `src/ace_decoder.{h,c}` | Config and manifest check, weight loading, the decoder graph, and upstream's `iter_pcm` chunking with `start_sample` | yes |
@@ -17,7 +17,7 @@ On [three real latents](archive/adapter-qualification.md#full-music-pipeline), f
 
 Tensors are F32 and channels last (`[batch, height, width, channels]`). A 1-D signal uses
 width 1. The audio sources are not in `ENGINE_SOURCES` because they link Accelerate. A binary
-that hosts the decoder adds `$(AUDIO_SOURCES)` and `$(AUDIO_LIBS)`.
+that hosts the decoder adds `$(AUDIO_OBJECTS)` and `$(AUDIO_LIBS)`.
 
 The iSTFT runs on the CPU. Each chunk needs 1,024 inverse FFTs of 4,096 points plus a short
 overlap-add, a few milliseconds with vDSP. A Metal FFT would add code and risk without a
@@ -64,7 +64,7 @@ has a pending submission.
 
 ```
 build/quench-decode --model ~/models/ACE-Music-V1-Flash/decoder --check   # headers only, no GPU
-build/quench-decode --model DIR --latent latent.npy -o out.wav [--pcm16|--pcm24] [--fast-decoder] [--start-sample N]
+build/quench-decode --model DIR --latent latent.npy -o|--output out.wav [--metallib PATH] [--pcm16|--pcm24] [--fast-decoder] [--start-sample N]
 ```
 
 ## Tests

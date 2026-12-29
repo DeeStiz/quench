@@ -25,8 +25,8 @@ Send chat JSON with `Content-Length` or `Transfer-Encoding: chunked`. The server
 
 ### Gemma 4 chat
 
-Register the [12B Unified or 26B-A4B MoE instruction checkpoint](google-models.md) with
-`--alt-model gemma-4-12B-it-4bit` or `--alt-model gemma-4-26b-a4b-it-4bit`, or serve either as the primary with BF16 KV.
+Register a [Gemma 4 instruction checkpoint](google-models.md) (12B Unified, 26B-A4B MoE, 31B Dense, E2B or E4B) with
+`--alt-model gemma-4-12B-it-4bit` or `--alt-model gemma-4-26b-a4b-it-4bit`, or serve any as the primary with BF16 KV.
 Use the exact catalog ID. Gemma accepts [inline images (plus speech and video on 12B Unified)](google-models.md#media-inputs)
 and [function calls and results](google-models.md#tool-calling). The server verifies
 eight-token copy drafts, enables the repetition-loop guard, reuses [live text prefixes](google-models.md#reuse-conversation-parking-loop-guard-and-speculative-decoding),
@@ -46,7 +46,7 @@ channel. Use temperature zero for greedy output. Sampling defaults to temperatur
 
 [Sabi-Noema 1.5](sabi.md) uses this text route with a two-pass LoopRes adapter and separate state for each pass. See its guide for conversion and verification.
 
-Use a plain `qwen3_5` or `qwen3_5_text` checkpoint with the Qwen NFC ByteLevel tokenizer. For `qwen3_5_moe` see the [supported text checkpoint and limits](runtime.md#qwen-experts). A leading system message is optional. Include a user query and use strings or OpenAI text parts. Thinking starts as the checkpoint's `chat_template.jinja` has it: on for Qwen3.5 4B and Ornith-1.5, off for Qwen3.5 0.8B and for a checkpoint without that file. Set `enable_thinking` to change it. The renderer discards prior reasoning through the last user turn. Compatible checkpoints also accept [inline images](server-lanes.md#image-input) in user messages. Plain checkpoints support function tools, XML tool calls and grouped tool results. Dust rejects tools. Audio, video and ACE loop sidecars are rejected. Sampling is supported. [Conversation reuse](#qwen35-conversation-reuse) keeps the live conversation and parks others in host memory. Text requests with BF16 KV enable [copied drafts](copy-drafts.md#hybrid-recurrent-adapters) (`copy_gram = 8`) by default; image prompts, NVFP4 KV, restricted heads and hidden taps decode plainly.
+Use a plain `qwen3_5` or `qwen3_5_text` checkpoint with the Qwen NFC ByteLevel tokenizer. For `qwen3_5_moe` (35B-A3B and 122B-A10B) and `qwen3_next` (Qwen3-Next 80B-A3B) see the [supported text checkpoints and limits](runtime.md#qwen-experts). A leading system message is optional. Include a user query and use strings or OpenAI text parts. Thinking starts as the checkpoint's `chat_template.jinja` has it: on for Qwen3.5 4B and Ornith-1.5, off for Qwen3.5 0.8B and for a checkpoint without that file. Set `enable_thinking` to change it. The renderer discards prior reasoning through the last user turn. Compatible checkpoints also accept [inline images](server-lanes.md#image-input) in user messages. Plain checkpoints support function tools, XML tool calls and grouped tool results. Dust rejects tools. Audio, video and ACE loop sidecars are rejected. Sampling is supported. [Conversation reuse](#qwen35-conversation-reuse) keeps the live conversation and parks others in host memory. Text requests with BF16 KV enable [copied drafts](copy-drafts.md#hybrid-recurrent-adapters) (`copy_gram = 8`) by default; image prompts, quantized KV (`nvfp4`, `q8`, `k8v4`), restricted heads and hidden taps decode plainly.
 
 When the checkpoint uses the Qwen3.8 template, thinking defaults to `xhigh` and prior reasoning is preserved by default. Set `reasoning_effort` to `medium` for no extra reasoning instruction or `low` for a brief one. Set `enable_thinking` to false to turn thinking off.
 
@@ -60,7 +60,7 @@ The two routes round differently, so the logits after a prompt depend slightly o
 
 #### Qwen3.5 decode kernels
 
-Decode steps and copied-draft verification use [`src/step_ops.metal`](../src/step_ops.metal) on every supported GPU. The small operations of a step (norms, SiLU gates, the short convolution, residual adds and output gates) run inside the projections beside them, and attention scores all query heads of a key/value head in one pass over its keys. This covers plain Qwen3.5 and Qwen3.8 checkpoints, Dust and Sabi-Noema. ACE loops and checkpoints with other head sizes keep the row kernels for every step. NVFP4 KV keeps its own attention kernel, so BF16 decodes faster after a long prompt.
+Decode steps and copied-draft verification use [`src/step_ops.metal`](../src/step_ops.metal) on every supported GPU. The small operations of a step (norms, SiLU gates, the short convolution, residual adds and output gates) run inside the projections beside them, and attention scores all query heads of a key/value head in one pass over its keys. This covers plain Qwen3.5 and Qwen3.8 checkpoints, Dust and Sabi-Noema. ACE loops and checkpoints with other head sizes keep the row kernels for every step. Quantized KV (`nvfp4`, `q8`, `k8v4`) uses its own attention kernels, so BF16 decodes faster after a long prompt.
 
 These kernels round to BF16 less often than the row kernels, so a decoded ID's logits differ slightly from a prefill of the same IDs, which is a second way a resumed conversation can differ from a fresh one. A block of copied drafts gives each row the bits of a one-row step, so copies never change the output. Set `QUENCH_QWEN35_DECODE=rows` to decode on the row kernels. `make qwen35-decode-accuracy QWEN35_MODEL=DIR` holds the decode kernels to them on a real checkpoint and compares runs with and without copies.
 
@@ -86,9 +86,7 @@ The [EXL3 text checkpoints](exl3.md) include dense Qwen3.5, Qwen3.8 and Qwen3.5 
 
 | Codes | Groups | Examples |
 | --- | --- | --- |
-| 4 or 8 bits, one setting for the file | 32, 64 or 128 | `mlx-community/Qwen3.8-27B-4bit` |
-| 5 or 6 bits, one setting for the file | 64 | `lmstudio-community/Qwen3.8-27B-MLX-5bit`, `…-6bit` |
-| 4, 5, 6 and 8 bits, chosen per matrix | 64 | `Jundot/Qwen3.8-27B-oQ4e-mtp`, `mlx-community/Qwen3.5-4B-OptiQ-4bit` |
+| 3, 4, 5, 6 or 8 bits, one setting or per-matrix mixed | 32, 64 or 128 | `mlx-community/Qwen3.8-27B-4bit`, `lmstudio-community/Qwen3.8-27B-MLX-5bit`, `…-6bit`, `Jundot/Qwen3.8-27B-oQ4e-mtp`, `mlx-community/Qwen3.5-4B-OptiQ-4bit` |
 
 GGUF files load too, from [a folder of their own](commands.md#where-models-are-found), with a type from IQ1_S to Q8_0 for each matrix:
 
@@ -99,9 +97,9 @@ GGUF files load too, from [a folder of their own](commands.md#where-models-are-f
 
 [Four layers of the model](experiments.md#december-25-2026-qwen38-27b-from-gguf) in these types match FP32 as closely as the 4-bit MLX file does, which takes 14.1 GiB. Choose GGUF to save memory: it is slower, with a draft too. A GGUF model takes no images.
 
-- **Checks.** Each matrix's width comes from the `quantization` block of `config.json` and must match the shapes of its codes, scales and biases. Quench refuses anything else and names the matrix: MXFP4 and MXFP8, 3-bit codes, F16 scales, and groups of 32 in a file with per-matrix settings.
-- **Public files.** Of 69 checked by their settings and tensor headers on December 22, 2026, 63 pass. Six are refused: three MXFP4 or MXFP8 files, two with groups of 32 in some matrices and one with F16 scales.
-- **Kernels.** 5 and 6-bit matrices have their own row, step and prefill kernels in the same files as the 4 and 8-bit ones. Gate and up projections of different widths run as two projections instead of one.
+- **Checks.** Each matrix's width comes from the `quantization` block of `config.json` and must match the shapes of its codes, scales and biases. Dense 2D matrices accept 3, 4, 5, 6 or 8-bit codes in groups of 32, 64 or 128 (3D MoE expert banks refuse 3-bit). Quench refuses anything else and names the matrix: MXFP4, MXFP8, `lut4` and F16 scales.
+- **Public files.** Of 69 checked by their settings and tensor headers on December 22, 2026, 63 passed before group-32 per-matrix support was added.
+- **Kernels.** 3, 5 and 6-bit matrices have their own row, step and prefill kernels in the same files as the 4 and 8-bit ones. Gate and up projections of different widths or group sizes run as two projections instead of one.
 - **MTP heads** in these files are not loaded, and `quench check` leaves them out.
 
 No published 5-bit, 6-bit or mixed file has been run, because none was downloaded. [The results](experiments.md#december-23-2026-mlx-files-with-other-widths-for-qwen35) are from copies of 4-bit files in those formats. They match FP32 as closely as the 4-bit file does.
@@ -121,7 +119,7 @@ No published 5-bit, 6-bit or mixed file has been run, because none was downloade
 
 With `--park` and `--park-gib`, a request that shares nothing with the live conversation first copies it to host memory: the rolling state, the attention rows it filled and its marks: up to three times the rolling state (BF16 logits plus each linear-attention visit's conv window and F32 recurrent state) plus `2 × kv_heads × head_dim × 2` bytes per position for each full-attention visit. The oldest is dropped first. A prompt cancelled between chunks drops the live conversation; parked ones stay. `make conversation-park-test` (portable) checks the store with host buffers.
 
-For a primary Qwen3.5 model, use `--kv-cache bf16` (or opt-in `--kv-cache nvfp4` for full-attention layers with `head_dim 256`, which turns copies off). A server-wide `--kv-cache nvfp4` leaves Qwen3.5 alternates on BF16 unless named explicitly (`NAME=nvfp4`). The loader accepts [BF16 and MLX affine weights](#qwen35-weight-formats). Embeddings, dense projections and restricted heads read codes directly in Metal. The kernels round each unpacked value to BF16 before multiplication. Per-head `A_log` decay vectors may be BF16 or F32. [Checkpoint validation](archive/adapter-qualification.md#qwen35-packed-decode) compares all logits and Metal allocation with a BF16 control for 0.8B and 4B Q4 models.
+For a primary Qwen3.5 model, use `--kv-cache bf16` (or opt-in `--kv-cache nvfp4|q8|k8v4` for full-attention layers with `head_dim 256`, which turns copies off, or `--kv-profile FILE` for [measured Q8 selection](server.md#measured-kv-choice)). A server-wide `--kv-cache nvfp4` leaves Qwen3.5 alternates on BF16 unless named explicitly (`NAME=nvfp4`); a server-wide `q8` or `k8v4` applies to Qwen3.5 alternates as well. The loader accepts [BF16 and MLX affine weights](#qwen35-weight-formats). Embeddings, dense projections and restricted heads read codes directly in Metal. The kernels round each unpacked value to BF16 before multiplication. Per-head `A_log` decay vectors may be BF16 or F32. [Checkpoint validation](archive/adapter-qualification.md#qwen35-packed-decode) compares all logits and Metal allocation with a BF16 control for 0.8B and 4B Q4 models.
 
 ### Sandflow Dust 9B
 
@@ -185,11 +183,11 @@ It takes a number from 1,024 to the model's own maximum, `"max"` for the most th
 
 A client that wants less context than the model has can compact its conversations earlier, without a load.
 
-`model` must be a nonempty string, and no other fields are allowed. Malformed bodies return 400. Unknown IDs always return 404, even with chat fallback enabled. A load failure returns 500. A model whose [memory plan](server.md#memory-planning) does not fit returns 503 (`insufficient_memory`) and leaves the active model loaded; a chat request naming it gets the same error. [Switch measurements](archive/adapter-qualification.md#explicit-model-selection) include both the load and the following request.
+`model` must be a nonempty string, and only `context_length` may appear beside it. Malformed bodies return 400. Unknown IDs always return 404, even with chat fallback enabled. A load failure returns 500. A model whose [memory plan](server.md#memory-planning) does not fit returns 503 (`insufficient_memory`) and leaves the active model loaded; a chat request naming it gets the same error. [Switch measurements](archive/adapter-qualification.md#explicit-model-selection) include both the load and the following request.
 
 The server logs close and open times during replacement. The first successful completion after open also logs how much setup time went to binding and prewarming. These setup times precede generation.
 
-Each catalog entry has a `quench` object with `architecture`, `capabilities`, `active` and `kv_cache`. Capabilities describe adapter support. Only the active entry includes `draft_mode` and `prefill`, which report the loaded configuration. `prefill` is the [prompt precision](int8-prefill.md) in use, `bf16` or `int8`. For example, an Inkling adapter can support DSpark without a sidecar installed. `structured_outputs` means that the model takes the fields under [structured replies](#structured-replies).
+Each catalog entry has a `quench` object with `architecture`, `capabilities`, `active` and `kv_cache` (plus `kv_retrieval_tokens` when qualified by `--kv-profile`). Capabilities describe adapter support. Only the active entry includes `draft_mode` and `prefill`, which report the loaded configuration. `prefill` is the [prompt precision](int8-prefill.md) in use, `bf16` or `int8`. For example, an Inkling adapter can support DSpark without a sidecar installed. `structured_outputs` means that the model takes the fields under [structured replies](#structured-replies).
 
 Only the primary loads at startup. On a switch the server checks the new model's memory plan, opens the new tokenizer, closes the old engine and loads the new one. This loses resident and parked conversations. If engine loading fails it attempts to reopen the previous model and returns HTTP 500. The switch log separates tokenizer load or cache hit from engine replacement. `--cache-tokenizers` trades host memory for faster return visits. It never retains a second engine. A catalog entry alone does not guarantee a successful load.
 
@@ -487,17 +485,13 @@ For Inkling, `enable_thinking: false` sets the template’s effort level to zero
 
 ### Nemotron-H
 
-The Nemotron 3.5 Lightning 30B-A3B MLX 4-bit checkpoint uses Hugging Face
-ByteLevel BPE and its own C port of `chat_template.jinja`. It accepts text,
-streams reasoning and content, and uses XML function calls. Old reasoning is
-removed by default; set `chat_template_kwargs.truncate_history_thinking` to
-`false` to keep it. `enable_thinking: false` closes the thought in the prompt.
+Nemotron 3.5 Lightning and Cascade-3 30B-A3B (MLX 4–8-bit) run today, and Bolt 74B-A9B and Super VL 120B-A12B (`nemotron_h_puzzle`/`nemotron_h_omni`, LatentMoE + `NVFP4` GGUF and [SSD expert paging](ssd-experts.md)) are wired and awaiting real-checkpoint GPU parity. The adapter uses Hugging Face ByteLevel BPE and its own C port of `chat_template.jinja`. It accepts text, streams reasoning and content, and uses XML function calls. Old reasoning is removed by default; set `chat_template_kwargs.truncate_history_thinking` to `false` to keep it. `enable_thinking: false` closes the thought in the prompt.
 
 Nemotron defaults to greedy decoding. A positive temperature enables seeded
 BF16 logit sampling on the CPU with `top_k`, `top_p`, `min_p` and
 `presence_penalty`. The penalty applies to emitted IDs. There is no draft head;
 [copied drafts](copy-drafts.md#hybrid-recurrent-adapters) (`copy_gram = 8`) are on
-by default with BF16 KV.
+by default with BF16 KV and disabled under quantized KV (`nvfp4`, `q8`, `k8v4`).
 
 With reuse enabled the engine keeps the live prefix through the penultimate
 output ID. It snapshots recurrent state and logits at the prompt boundary,
@@ -508,12 +502,12 @@ limit. Earlier forks without a matching prompt snapshot recompute from zero.
 
 ### Mistral 5 NemoChonk
 
-The converted [NemoChonk](nemochonk.md#chat-server) checkpoint (`tools/nemochonk_convert.py`) runs as an alternate: `--alt-model ~/.quench/models/NemoChonk-95B-A7B-KS33mg-quench`. It [plans 34.03 GiB](nemochonk.md#memory-plan-srcplan_mistral5c) at the default 65,536 positions with copied drafts ("tight" on the 48 GiB M5 Max) with BF16 KV whatever `--kv-cache` says.
+The converted [NemoChonk](nemochonk.md#chat-server) checkpoint (`tools/nemochonk_convert.py`), the published oQ4e MLX export, and the [IQ2_S GGUF file](nemochonk.md#gguf-files) run as primary or alternate models (for example `--alt-model ~/.quench/models/NemoChonk-95B-A7B-KS33mg-quench`). Converted KS-33mg [plans 34.03 GiB](nemochonk.md#memory-plan-srcplan_mistral5c) at the default 65,536 positions with copied drafts ("tight" on the 48 GiB M5 Max), and models that exceed memory can [read experts from the SSD](ssd-experts.md). NemoChonk uses BF16 KV whatever `--kv-cache` says.
 
 - **Requests.** System, multi-turn, tools and streaming work as for other families, with the Mistral v15 format checked against mistral-common. The model always reasons. It has [three efforts](#thinking-options): low, high and max, with high as the default. `"none"` and `enable_thinking: false` get 400. Earlier reasoning is always rendered, and `preserve_thinking` is ignored.
 - **Limits.**
   - [Prefix reuse](nemochonk.md#prefix-reuse) keeps the active conversation and its last prompt. Repeating a prompt reuses all its IDs. A continuation, including the next turn, resumes at the end of the last prompt and replays the previous reply as prefill, so its reply equals a fresh request's; `cached_tokens` counts only the prompt. An earlier edit or a model switch starts a fresh prefill. With `--park`, a conversation another request would overwrite moves to host memory and comes back at its prompt when its IDs return ([parking](nemochonk.md#parking)). Pass `--no-reuse` to turn this off.
-  - No MTP and no image input. Copied drafts are on by default.
+  - Copied drafts are on by default. The IQ2_S GGUF file also supports [MTP drafting (`--nemo-mtp`, which disables reuse and parking) and inline image input](nemochonk.md#gguf-companions) when its companion files are present; converted and MLX checkpoints run without MTP or images.
   - [Sampling](nemochonk.md#host-sampling) (default temperature 0.7, top-p 0.95) runs on the host. The updated sampler decoded at 81.7 IDs/s in a 20-ID prompt smoke test. Greedy (`"temperature": 0`) decodes at 84–89 IDs/s on short prompts and 63–66 IDs/s at 2,048–8,192 positions.
 - **Qwen3-TTS.** While NemoChonk is active, `qwen3-tts` speech requests get 503 because speech needs 4.26 GiB and the model leaves less than that available. Supertonic and Qwen3-ASR are unaffected. A switch to NemoChonk unloads a resident Qwen3-TTS first, and Qwen3-TTS answers again once the primary is back (all seen in `tests/nemochonk_server_test.py --tts`).
 

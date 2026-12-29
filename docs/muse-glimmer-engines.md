@@ -300,8 +300,4 @@ On the original 12 requests the same variant reduced new prompt IDs
 from 35,088 to 33,768. Two fresh runs per setting in reversed order
 averaged 161.74 s on the release and 162.16 s with the variant. A separate
 change indexing repeated search lines also showed little benefit.
-The preview change remains outside the release. The next test is a
-paired replay of the longer trace. Check the cost of attending to the
-extra history, exact joins, time to first ID at each break and whether
-the model can still find the omitted lines. Fewer invalidations alone
-do not establish a net gain.
+The 4,000-unit preview and opt-in `QUENCH_STABLE_READS=1` mode have since shipped in the OpenCode hook ([details](muse-glimmer.md#optional-opencode-context-hook)), with stable reads off by default. The next test is a paired replay of the longer trace before considering making stable reads the default. Check the cost of attending to the extra history, exact joins, time to first ID at each break and whether the model can still find the omitted lines. Fewer invalidations alone do not establish a net gain.

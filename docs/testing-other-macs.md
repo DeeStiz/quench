@@ -21,7 +21,7 @@ To compare reply speed with and without drafts on Qwen4, run `quench-generate` o
 
 ## Run the test
 
-**1. Install Quench** 0.2.0 or newer, or build it from source. The [README](../README.md) has the commands. If you build it, write `build/quench` for `quench` below.
+**1. Install Quench** (the latest release, 0.3.6 or newer for all commands below), or build it from source. The [README](../README.md) has the commands. If you build it, write `build/quench` for `quench` below.
 
 **2. Get a model** that fits your Mac. If `quench list` shows it, you have it already. Otherwise download it:
 
@@ -76,5 +76,5 @@ make stage-test
 A row in the [hardware table](hardware.md) stays "unverified" until all of this has run on that chip:
 
 1. `make portable-test` and `make stage-test` pass.
-2. `quench bench` gives the expected output on models of about 4B, 8B and 27B, on Macs with 16, 24 and 32 GB, with BF16 and NVFP4 context where the model supports both. The thermal state stays below serious.
+2. `quench bench` gives the expected output on models of about 4B, 8B and 27B, on Macs with 16, 24 and 32 GB, with BF16 and quantized (`nvfp4`/`q8`/`k8v4`) context where the model supports them. The thermal state stays below serious.
 3. `build/plan_probe` confirms the share of memory that Metal allows the GPU and the largest buffer, which the [planner](memory-planning.md) assumes for a Mac it has not measured.

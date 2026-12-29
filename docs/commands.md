@@ -13,7 +13,8 @@
 | `quench run MODEL [PROMPT]` | Answers one question, or starts a chat |
 | `quench serve MODEL` | Starts the [server](server.md) with suitable settings |
 | `quench optimize MODEL --workload coding` | Prints a [memory-checked server command](#plan-for-a-workload) |
-| `quench check MODEL` | Shows a model's [memory use](memory-planning.md) and longest context |
+| `quench check MODEL` | Shows a model's [memory use](memory-planning.md), suggested context and longest context |
+| `quench qualify --report` | [Check Metal kernels](hardware.md#check-metal-kernels) without a model in a local JSON report |
 | `quench diagnose MODEL --report` | [Check kernels and compare chunks](#diagnose-a-model) in a local JSON report |
 | `quench bench MODEL` | [Measures](#measure-a-model) a model's speed, checks its output and prints a report to paste |
 | `quench replay FILE` | [Runs recorded chats again](#replay-recorded-chats) and reports the first token that differs |
@@ -41,7 +42,7 @@ Quench runs models where they are, so you don't need a second copy of one that a
 - **Unfinished downloads.** A model in another app's folder counts only when all its weight files are there.
 - **Removing models.** If you delete a model in the other app, Quench loses it too.
 - **Ollama** keeps models as numbered blobs rather than as model folders, so Quench cannot use them.
-- **GGUF files** go in a folder of their own. Qwen3, Qwen3.5, Qwen3.8, Qwen4 and Muse Glimmer run with weights in Q8_0, Q4_0, a K type such as Q4_K_M or an IQ type such as IQ3_S (Qwen3 also in BF16). The IQ3_S files of [Glimmer](muse-glimmer.md#gguf-files) and [Qwen3.8 27B](server-api.md#qwen35-weight-formats) save 2 to 3 GiB. With a draft model both reply more slowly than the 4-bit models. Without one Glimmer is as fast and Qwen3.8 a little slower. Qwen4 needs its n-gram table too, which is a file of its own in the same folder. The experts of Qwen4, the large matrices of Qwen3.5 and Qwen3.8 and all of Glimmer's but the embedding stay packed in memory. All other packed weights are held at 8 bits, so a 4-bit Qwen3 file needs as much memory as an 8-bit model. [NemoChonk Nano IQ2_S](nemochonk.md#gguf-files) keeps its quantized matrices packed, supports [SSD expert reads](ssd-experts.md) and looks in `companions/` for [MTP and image files](nemochonk.md#gguf-companions). For files that don't run, `quench check` names the types that are missing.
+- **GGUF files** go in a folder of their own. Qwen3 (dense and MoE), Qwen3.5 (dense, MoE and Qwen3-Next), Qwen3.8, Qwen4 (and Qwen4-Exp), Nemotron-H MoE (including NVFP4), Muse Glimmer and [NemoChonk Nano](nemochonk.md#gguf-files) run with weights in Q8_0, Q4_0, Q2_0, a K type such as Q4_K_M or an IQ type such as IQ3_S (Qwen3 also in BF16). The IQ3_S files of [Glimmer](muse-glimmer.md#gguf-files) and [Qwen3.8 27B](server-api.md#qwen35-weight-formats) save 2 to 3 GiB. With a draft model both reply more slowly than the 4-bit models. Without one Glimmer is as fast and Qwen3.8 a little slower. Qwen4 needs its n-gram table too, which is a file of its own in the same folder. The routed experts of Qwen3 MoE and Qwen4, the large matrices of Qwen3.5, Qwen3.8 and Nemotron-H MoE, and all of Glimmer's but the embedding stay packed in memory. All other packed weights are held at 8 bits, so a 4-bit dense Qwen3 file needs as much memory as an 8-bit model. [NemoChonk Nano IQ2_S](nemochonk.md#gguf-files) keeps its quantized matrices packed, supports [SSD expert reads](ssd-experts.md) and looks in `companions/` for [MTP and image files](nemochonk.md#gguf-companions). For files that don't run, `quench check` names the types that are missing.
 
 When a model is nowhere on the Mac, Quench prints the `hf download` command that puts it in its own folder. It never downloads anything itself.
 
@@ -87,7 +88,7 @@ The reply goes to stdout and everything else to stderr. Set `QUENCH_API_KEY` if 
 `quench serve MODEL` runs `quench-server` with settings chosen for the model and the Mac. It accepts every [server option](server.md#run), and an option you give replaces the automatic choice.
 
 - **Draft model.** Qwen4, Muse Glimmer, [LFM3](lfm3.md) and [Qwen3.8 27B](server-api.md#qwen38-27b-with-a-dflash2-draft) reply faster with a DFlash2 draft model. `serve` uses one of the [installed models](#where-models-are-found), or one from the folder beside the model, when its shape matches, the [memory planner](memory-planning.md) accepts it and both fit. With several, it takes the one we [measured](experiments.md#december-21-2026-qwen4-dflash2-draft-models) as fastest overall, `Qwen4-35B-A3B-DFlash2-r12` for Qwen4, or else the newest file, and says so. Choose with `--dflash DIR`, or turn this off with `--no-draft`.
-- **Context.** When the default context does not fit, `serve` uses the longest that does. The plan uses the draft, `--kv-cache` and `--chunk` you give. A converted, MLX or GGUF NemoChonk that cannot hold 4,096 tokens [reads some experts from the SSD](ssd-experts.md). Any other such model is refused. Set your own with `--capacity N`, or ask for the longest that fits with `--capacity max`. `quench check MODEL` suggests a length for this Mac, and a client can [choose one](server-api.md#selecting-a-model) while the server runs.
+- **Context.** When the default context does not fit, `serve` uses the longest that does. The plan uses the draft, `--kv-cache` and `--chunk` you give. A model whose family supports [SSD expert paging](ssd-experts.md) and that cannot hold 4,096 tokens with all experts resident falls back to reading some experts from the SSD; any other such model is refused. Set your own with `--capacity N`, or ask for the longest that fits with `--capacity max`. `quench check MODEL` suggests a length for this Mac, and a client can [choose one](server-api.md#selecting-a-model) while the server runs.
 
 - **Workspace cache.** `quench serve MODEL --workspace-cache "$HOME/.quench-myproject"` enables [prefix checkpoints](server.md#keep-the-prompt-cache-across-restarts) for branches and restarts. This is shorthand for `--early-prefix-mark --park-dir DIR --park-disk-gib 4`. Set `--park-disk-gib` to change the per-store limit. Use a dedicated absolute path outside your checkout and cloud sync: **the files contain unencrypted prompts**. Choose a different directory for each workspace. All clients of the server share it; it isn't a client isolation boundary. Don't combine it with `--no-reuse`, another `--park-dir`, `--glimmer-prefix-dir` or `--glimmer-prefix-gib`.
 
@@ -192,7 +193,7 @@ The report names the chip, macOS, Quench and the model. Two reports with the sam
 | Option | Meaning |
 | --- | --- |
 | `--json` | Print the report as JSON, with every round |
-| `--lengths N,N,...` | Up to 8 prompt lengths in tokens, 512 to 131,072, or 262,016 for Nemotron-H and Qwen3.5 |
+| `--lengths N,N,...` | Up to 8 prompt lengths in tokens, 512 up to the model's maximum minus 128 (at most 1,048,448) |
 | `--rounds N` | Times to run each length (3) |
 | `--minutes N` | Time to spend (2). Longer prompts get fewer rounds or are left out |
 | `--kv-cache bf16\|nvfp4\|q8\|k8v4` | Context precision (`nvfp4`, symmetric `q8`, or mixed `k8v4` where supported) |

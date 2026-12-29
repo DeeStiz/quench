@@ -24,7 +24,7 @@ python3.15 tools/media_pack.py ltx-2.5 "$HOME/models/LTX-2.5"
 | --- | --- | --- |
 | `flux3-klein` | [Klein Q8_0](https://huggingface.co/leejet/flux-3-image-klein-GGUF), [Qwen3-VL 4B Instruct Q8_0](https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct-GGUF) and [FLUX.2 VAE](https://huggingface.co/Comfy-Org/Flux-2-Klein-4B) matching FLUX.3's `ae.safetensors` digest | 10.77 GB |
 | `ltx-2.5` | [Distilled 22B transformer Q4_K_M](https://huggingface.co/vantagewithai/LTX-2.5-GGUF), [projected Gemma 4 12B BF16, convolutional video VAE and audio VAE](https://huggingface.co/unsloth/LTX-2.5-GGUF) | 43.77 GB |
-| `ltx-2.5-upscaler` | Optional [2× spatial latent upscaler BF16](https://huggingface.co/unsloth/LTX-2.5-GGUF) for `--two-stage` | 0.93 GB |
+| `ltx-2.5-upscaler` | Optional [2× spatial latent upscaler BF16](https://huggingface.co/unsloth/LTX-2.5-GGUF) for `--two-stage` | 1.00 GB (0.93 GiB) |
 
 Use `--weights DIR` for another location with the same filenames. The MLX FLUX.2 directory uses a different layout. Chat Gemma lacks the LTX text projection. By default, when packed MLX transformer weights exist in the model directory (see [Native MLX LTX-2.5 backend](#native-mlx-ltx-25-backend)), `quench-media` runs the native MLX C image encoder, 22B transformer, audio VAE and video VAE; pass `--sampler sd` or `--reference-decoder` for the `stable-diffusion.cpp` provider path. Add `--two-stage` with the optional upscaler for half-resolution Stage 1 (8 steps) plus 2× latent upscaling and 3-step full-resolution refinement. See [LTX prompt encoding](#ltx-prompt-encoding) for optional local weight formats and cache behavior.
 
@@ -52,7 +52,7 @@ quench-build gpu --consumers-paused -- build/quench-media --model ltx-2.5 \
 - Use a new output path, a prompt up to 8,192 bytes and an optional nonnegative signed 64-bit `--seed` (default 42). Inputs must be single, upright PNG or JPEG files matching the output size.
 - FLUX.3 accepts up to ten `--image` references. Each dimension must be a multiple of 16 from 256 through 1,024. Default 512 × 512. Supply a descriptive prompt directly. Sampling uses Euler, 16 steps and CFG 1.
 - LTX accepts one optional initial frame. Each dimension must be a multiple of 32 from 256 through 768. Start with the default 384 × 256 for one second. Use `--seconds 1` through `4`. The model generates 24 frames per second plus one endpoint. The writer drops that endpoint, checks the audio duration and sample values, and muxes H.264 and AAC. Both channels share one gain, capped at 36 dB with peak headroom. The writer trims or pads at sample precision before encoding. It writes raw streams to a private temporary directory beside the output and publishes the MP4 only on success.
-- [Request construction](../src/media_main.c), [output validation and encoding](../src/media_output.c) and [model-free tests](../tests/media_test.py) are separate from the chat and MLX C binaries.
+- [Request construction](../src/media_main.c), [output validation and encoding](../src/media_output.c) and [model-free tests](../tests/media_test.py) are separate from `quench-server` and `quench-image` (and link MLX C inside `quench-media`).
 
 Use `python3.15 tests/media_verify.py steam.mp4 1` to decode both tracks and check timing against the requested second count, frame variation and nonzero finite audio. Inspect motion and sound separately for prompt adherence.
 
@@ -60,7 +60,7 @@ Use `python3.15 tests/media_verify.py steam.mp4 1` to decode both tracks and che
 
 The `stable-diffusion.cpp` sampler dispatched over 120k Metal kernels per 1 s clip (mostly FP32 copies, casts and AdaLN broadcasts). Quench replaces the entire LTX-2.5 inference path after prompt conditioning with native MLX C modules:
 
-- **Offline repacker ([ltx_mlx_pack.c](../tools/ltx_mlx_pack.c)).** Converts the pinned `Q4_K_M` GGUF transformer on CPU into MLX affine group-64 `U32` weights with `F16` scales and biases (`ltx-2.5-22b-distilled-mlx-q6.safetensors`, 16.01 GB, or `ltx-2.5-22b-distilled-mlx-q4.safetensors`, 11.38 GB).
+- **Offline repacker ([ltx_mlx_pack.c](../tools/ltx_mlx_pack.c)).** Converts the pinned `Q4_K_M` GGUF transformer on CPU into MLX affine group-64 `U32` weights with `F16` scales and biases (`ltx-2.5-22b-distilled-mlx-q6.safetensors`, 16.01 GB, `ltx-2.5-22b-distilled-mlx-q4.safetensors`, 11.38 GB, or `ltx-2.5-22b-distilled-mlx-mixed.safetensors`).
 - **1-frame video VAE encoder ([ltx_decode.c](../src/ltx_decode.c)).** Runs in FP32 MLX C (`5.46 → 0.21–0.74 s`, latent cosine `0.9999952`, frame-0 PSNR `41.60 dB`).
 - **22B audio-video DiT ([ltx_dit.c](../src/ltx_dit.c)).** Hybrid FP32 residual/AdaLN/norm/RoPE with FP16 NAX `quantized_matmul`, SDPA and clamped GELU, using 1-block double-buffered pipelining and a 6 GiB MLX buffer cache limit.
 - **Audio VAE + Vocoder + BWE ([ltx_audio.c](../src/ltx_audio.c)).** FP32 MLX C implementation verified against `sd.cpp` `audio_vae_decode` at Pearson correlation `0.999378` (1 s, `na=27`) and `0.999179` (4 s, `na=102`), cutting audio decode wall time 2.75–3.2× (`1.10 → 0.36 s` for 1 s, `2.83 → 1.00 s` for 4 s).
@@ -114,7 +114,7 @@ When started with `--video-model ltx-2.5="$HOME/models/LTX-2.5"`, [`quench-serve
 
 ## Initial images and audio
 
-With the default decoder, both media executables encode the starting image at most once per invocation, including [batches](#resident-ltx-batches). The [pinned LTX encoder](https://github.com/leejet/stable-diffusion.cpp/blob/bb5af6a8ae0eb55b76586a1b0874e11dfdd701b3/src/model/vae/ltx_vae.hpp) extracts means and ignores the RNG. Each clip still gets its own diffusion noise. Recheck this assumption before changing the model or provider.
+With the default decoder, both media executables encode the starting image via native MLX `ltx_encode` (`src/ltx_decode.c`) once per invocation, including [batches](#resident-ltx-batches) (with `--two-stage`, the starting image is encoded at full resolution and at half resolution for Stage 1). The encoder extracts posterior means deterministically, while each clip still gets its own diffusion noise. Recheck this assumption before changing the model or provider.
 
 To reuse the same image in later invocations, pass `--cache-image` on the first and subsequent runs. For example, after pausing clients and draining the service, run
 
@@ -127,7 +127,7 @@ quench-build gpu --consumers-paused -- build/quench-media-m5 --model ltx-2.5 \
 
 **Privacy.** The optional [image cache](../src/ltx_cache.c) holds one normalized FP32 latent in `~/Library/Caches/com.deestiz.quench.ltx/image.bin`. It is private to the account (0600), unencrypted and can reveal the image. Delete the file to clear it. Omitting the flag leaves it untouched. The key includes decoded RGB bytes, dimensions, VAE file identity, graph and provider version. A miss or failed checksum triggers encoding. The prompt cache is independent. Dry runs bypass both caches.
 
-**Timing.** With mapped weights on a Mac with at least 48 GiB, the [runner](../src/ltx_generate.c) overlaps transformer loading with image encoding. It retries normal loading if preloading fails. After eight sampling steps, the audio VAE reconstructs stereo samples while MLX decodes video. Both must finish successfully before publication. Smaller Macs and `--buffered-weights` use sequential stages.
+**Timing.** On the `--sampler sd` path with mapped weights on a Mac with at least 48 GiB, the [runner](../src/ltx_generate.c) overlaps transformer loading with image encoding (retrying normal loading if preloading fails) and decodes audio on `sd.cpp` concurrently while MLX decodes video. On the default native MLX path (and on smaller Macs or with `--buffered-weights`), image encoding, sampling, audio VAE decoding and video VAE decoding run sequentially so MLX stages do not contend for Metal memory.
 
 - `LTX image preparation` includes the wait for both the normalized frame and any concurrent preload. On a cache hit the transformer loads during sampling.
 - `LTX sampling` ends when the video and audio latents are ready. Audio and video timings may overlap. Use `decode wall` for the elapsed time of the pair.
@@ -179,7 +179,7 @@ quench-build gpu --consumers-paused -- build/quench-media-m5 \
 - Supply 1–16 objects in order. Each requires a new `.mp4` path. Paths are relative to the working directory and their parent directories must exist. The CLI checks all entries before inference. If a later render fails, the process stops and leaves completed files in place.
 - Each job may override the command's prompt and seed. Every job needs a prompt from one of those sources. Seed defaults to 42. The dimensions, duration, optional initial image, weights, encoder and loading mode are shared. Omit `--output` and `--reference-decoder`. A dry run validates the manifest and graph inputs without loading weights.
 - The [batch runner](../src/ltx_generate.c) encodes each distinct prompt once, closes the text context, then runs a fresh sampling graph and random sequence per clip. Duplicate prompts share immutable embeddings. With the current model each distinct pair costs 24 MiB, up to 384 MiB per batch. `--no-prompt-cache` disables disk reads and writes for embeddings. In-memory reuse still applies.
-- With two or more jobs the provider reuses the diffusion model and the normalized starting frame. Each clip has its own audio decoder. The sampler stays open during intermediate MLX video decodes. It closes before the final decode. Each MP4 is published independently. Separate invocations start fresh. Use single exports when memory is tight.
+- With two or more jobs under `--sampler sd`, the provider reuses the diffusion model and the normalized starting frame, keeping the sampler open during intermediate MLX video decodes and closing it before the final decode. On the default native MLX path, the normalized starting frame is reused while each job opens and closes its DiT stage cleanly. Each MP4 is published independently. Separate invocations start fresh. Use single exports when memory is tight.
 - `LTX job` measures each job from graph construction through MP4 publication, excluding the up-front prompt and image preparation phases. It reports process footprint at that point, which undercounts mapped weights. Use `/usr/bin/time -l` around the executable inside the wrapper for the entire batch.
 
 ### Resident batch checks on December 14–15, 2026
@@ -324,11 +324,11 @@ The M5 kernel reduced mean eight-step time by 8.7% on the initial image and 5.2%
 
 ## LTX video decoder
 
-The default LTX path uses [separate provider graphs](../src/ltx_generate.c) for text, optional first-frame encoding, eight joint sampling steps and audio. It hands the normalized video latent to [the MLX C decoder](../src/ltx_decode.c). The weights, frame count, step schedule, seed and output size stay the same. Use `--reference-decoder` with LTX to reproduce the previous provider pipeline for comparison.
+With packed MLX weights (default), only prompt conditioning uses a `stable-diffusion.cpp` provider graph; first-frame encoding (`ltx_encode`), sampling (`ltx_dit.c`), audio decoding (`ltx_audio.c`) and video decoding (`ltx_decode.c`) all run in native MLX C. Under `--sampler sd`, separate provider graphs run text, eight joint sampling steps and audio while `ltx_encode` and `ltx_decode` handle the image/video VAE. Use `--reference-decoder` to reproduce the earlier end-to-end provider pipeline for comparison.
 
 The new decoder uses the existing BF16 convolutional VAE file. It packs three neighboring frames into channels, rearranges the corresponding 3D filter taps, then runs MLX 2D convolutions. Batches share neighboring frames across their boundaries. Only the ends of the clip repeat an edge frame. Convolution operands are FP16. Residual additions, normalization and pixel conversion use FP32. Expect small rounding differences.
 
-For a single clip the sampling context closes before MLX opens the VAE. [Batches](#resident-ltx-batches) retain the sampler between clips. The MLX cache limit is 256 MiB. The provider memory budget controls placement and segmentation. It does not cap total process memory on a unified-memory Mac.
+For a single clip the sampling context closes before MLX opens the VAE. [Batches](#resident-ltx-batches) retain the `--sampler sd` sampler between clips. The MLX cache limits are 1 GiB for video decoding (`ltx_decode`) and upscaling (`ltx_upscale`), 256 MiB for single-frame image encoding (`ltx_encode`), and 6 GiB for DiT sampling (`ltx_dit`). The provider memory budget controls placement and segmentation. It does not cap total process memory on a unified-memory Mac.
 
 ### Reproduce a comparison
 

@@ -1,12 +1,12 @@
 # Experts on the SSD
 
-Quench can run a NemoChonk that is larger than the Mac's memory. It keeps some of the model's experts in memory and reads the others from the SSD when a token needs them. The replies are the same as with everything in memory.
+Quench can run MoE models that are larger than the Mac's memory. It keeps some of the model's experts in memory and reads the others from the SSD when a token needs them. The replies are the same as with everything in memory.
 
-It works for every kind of [NemoChonk file](nemochonk.md) that Quench reads: converted, MLX and GGUF. The other models keep all their weights in memory.
+It is measured end-to-end on every kind of [NemoChonk file](nemochonk.md) (converted, MLX and GGUF), and wired through the shared mapper [`src/moe_experts.c`](../src/moe_experts.c) for seven more MoE families (`QD_CAP_SSD_EXPERTS`): Nemotron-H MoE, Qwen3.5 MoE / Qwen3-Next, Qwen3 MoE, GLM-4.7-Flash, GPT-OSS, Mistral Small 4 and Qwen4-Exp (excluding EXL3 MoE exports). Dense models and the remaining families keep all their weights in memory.
 
 ## Use it
 
-Nothing to set. When a NemoChonk does not fit, `quench serve`, `quench run` and `quench-server` work out how much memory is left beside the rest of the model and give it to the experts. A model that fits runs as before. See the plan first:
+Nothing to set. When a supported MoE model does not fit, `quench serve`, `quench run` and `quench-server` work out how much memory is left beside the rest of the model and give it to the experts. A model that fits runs as before. See the plan first:
 
 ```sh
 quench check MODEL
@@ -38,18 +38,19 @@ Reading does not wear out an SSD. Quench writes nothing.
 
 - **Packed GGUF experts.** The [NemoChonk Nano](nemochonk.md) IQ2_S file uses different formats across layers. Quench reserves a slot large enough for the largest up and down matrices and reads each matrix at its packed size. The slot padding counts toward `--expert-memory`. For this file 8 GiB holds 3,177 of 14,336 experts.
 - **Choosing what stays** ([`src/expert_store.c`](../src/expert_store.c)). Several layers share one pool of memory, and the expert that has gone unused the longest makes room. A long prompt would push out everything that replies use, so what a prompt brings in is replaced first.
-- **Working while it reads.** NemoChonk picks a layer's experts before that layer's attention. The GPU runs the attention while the CPU reads what is missing. During a long prompt, Quench also starts on the experts that the next layer needed for the previous chunk, but only as many as the SSD can read before the real choice is known.
+- **Working while it reads.** NemoChonk picks a layer's experts before that layer's attention, so the GPU runs attention while the CPU reads what is missing. The other seven MoE families split routing, CPU expert loading (`qd_moe_load_step` / `qd_moe_load_chunk`) and expert execution around `qd_expert_store_ahead`. During a long prompt, Quench also starts on the experts that the next layer needed for the previous chunk, up to what the SSD can read before the real choice is known.
 - **Reading.** Eight threads read whole pages of the model file past macOS's file cache (`F_NOCACHE`), straight from the SSD. Otherwise macOS would keep a second copy of the experts and take the memory away again. Metal's own file reading (`MTLIOCommandQueue`) is as fast, but [fills that cache](experiments.md#ways-to-read-the-ssd).
 - **No GPU waits for a file.** The CPU submits a layer's experts only when they are in memory, because macOS 27 stops GPU work that waits longer than 5 seconds.
 - **When a read fails**, the request ends with an error. The next one tries again.
 
-[`src/nemochonk_experts.c`](../src/nemochonk_experts.c) says where each expert is in the model's files, and the [memory planner](memory-planning.md) uses the same map.
+[`src/nemochonk_experts.c`](../src/nemochonk_experts.c) maps NemoChonk's expert locations and [`src/moe_experts.c`](../src/moe_experts.c) maps MLX, MXFP4 and GGML expert banks for the other seven MoE families; each [memory planner](memory-planning.md) uses the same map.
 
 ## Tests
 
 | Command | What it checks |
 | --- | --- |
 | `make expert-store-test` | The pools, reading and read-ahead on small files, without a model. Damaged files and wrong expert numbers too |
+| `make moe-experts-test` | Shared 2- and 3-matrix expert bank mapping, slot remapping and planning across the non-NemoChonk MoE adapters (portable) |
 | `make nemochonk-ssd-test` | GPU, exclusive window. Every reply, its final scores and its drafts are the same with all, 22 and 8 GiB of experts |
 | `make ssd-read-tool` | Builds `build/ssd_read_bench FILE`, which times Apple's ways to read a file |
 

@@ -34,12 +34,7 @@ curl -sS http://127.0.0.1:8090/v1/embeddings \
 ## Image input
 
 Check `/v1/models` for `image_input` in each model's `quench.capabilities`.
-[Gemma 4 Unified](google-models.md#media-inputs) uses its own image and audio
-projections and samples video frames. [NemoChonk Nano GGUF](nemochonk.md#gguf-companions)
-uses a Q8_0 or BF16 projector. Quench checks the configuration and vision tensor
-headers before advertising image support. Other connectors cover Qwen4 35B-A3B
-oQ4, Qwen3.5 0.8B, 4B and 9B layouts and [LFM3-VL](lfm3.md). Text-only exports, Inkling and Nemotron cannot read images. Send
-image bytes in a user message.
+[Gemma 4](google-models.md#media-inputs) uses its Unified media projections on 12B (images, audio and video) and `gemma4_vit` for images on 26B-A4B and 31B. [NemoChonk Nano GGUF](nemochonk.md#gguf-companions) uses a Q8_0 or BF16 projector. Quench checks the configuration and vision tensor headers before advertising image support. Other connectors cover Qwen4 35B-A3B oQ4, Qwen3.5 0.8B, 4B and 9B, Qwen3.8 27B and [LFM3-VL](lfm3.md). Text-only exports, Inkling and Nemotron cannot read images. Send image bytes in a user message.
 
 ```json
 {"messages":[{"role":"user","content":[
@@ -102,7 +97,7 @@ connectors share preprocessing, the encoder and merged patch positions.
 - **Greedy retries.** Immediately repeating the same prompt with the same greedy budget replays the prompt snapshot and regenerates the answer without parking the previous suffix. A disconnect or changed stop condition can shorten the suffix retained for the next turn. Sampling and different budgets still use normal parking.
 - **Sampled retries.** An exact prompt snapshot needs scores to sample its first output. [If score allocation failed](archive/engine-audit.md#qwen4-sampled-retries), Quench skips that exact snapshot for sampling. Greedy retries and longer prompts can still use its rolling state.
 - **Prefix reuse.** The resident state covers the prompt and all but the last output ID. The engine also keeps snapshots for the four most recent prompts. It resumes at the deepest matching prefix. Only one conversation holds the device attention caches.
-- **Parking.** Before a switch, Quench can save a conversation of at least 1,024 tokens in RAM. Qwen4 shares [complete 2,048-position pages](native-engine.md#parked-qwen4-pages) across parked histories when the prefix IDs and saved bytes match. If a short request will leave complete pages untouched, Quench [delays the copies](archive/engine-audit.md#keeping-untouched-pages-in-place) until another request needs to write there. The byte limit still covers the reserved space. Other rows and rolling state stay private. The log counts shared pages once. The oldest eligible entry is evicted to fit `--park` (up to 16) and `--park-gib`. A conversation too large to fit on its own is skipped. Use `--park 0` to disable parking. This changes host storage only. [Measurements and rejected experiments](archive/qwen4-sparse-trials.md).
+- **Parking.** Before a switch, Quench can save a conversation of at least 1,024 tokens in RAM (or shorter when resuming a preempted turn under `--preempt`). Qwen4 shares [complete 2,048-position pages](native-engine.md#parked-qwen4-pages) across parked histories when the prefix IDs and saved bytes match. If a short request will leave complete pages untouched, Quench [delays the copies](archive/engine-audit.md#keeping-untouched-pages-in-place) until another request needs to write there. The byte limit still covers the reserved space. Other rows and rolling state stay private. The log counts shared pages once. The oldest eligible entry is evicted to fit `--park` (up to 16) and `--park-gib`. A conversation too large to fit on its own is skipped. Use `--park 0` to disable parking. This changes host storage only. [Measurements and rejected experiments](archive/qwen4-sparse-trials.md).
 - **Returning to a prompt.** When there is room under the byte limit, the server also keeps the longest eligible prompt snapshot with its saved scores. An exact match can [reuse the whole prompt after another conversation](archive/engine-audit.md#returning-to-a-long-prompt). Quench regenerates the answer. Greedy retries with the same budget can replace the old suffix. Sampling and changed budgets keep that continuation available. If the server needs space for another conversation, it can release this optional snapshot first.
 - **Save points.** The engine saves rolling state every 8,192 prefill positions and at eligible forks. A 40,000-token history rewritten after 20,000 tokens can resume at 16,384. The log identifies `parked` restores and `save point N`. Each DFlash2 snapshot includes a 10 MiB draft ring in addition to the DeltaNet and PLE state.
 - **Log.** Each request logs:
@@ -116,7 +111,7 @@ connectors share preprocessing, the encoder and merged patch positions.
 
 ### Idle wake-up
 
-After startup and each request that takes an engine ticket (including a model listing), a dedicated timer waits 750 ms between submissions until `--keep-warm` seconds have elapsed. Health checks and partially received requests do not renew the window. The timer uses the engine lock and skips generation, queued work and model changes. The dispatch calls `stage_warm_residency()` across all seven text adapters to keep the GPU awake, which can use extra power.
+After startup and each request that takes an engine ticket (including a model listing), a dedicated timer waits 750 ms between submissions until `--keep-warm` seconds have elapsed. Health checks and partially received requests do not renew the window. The timer uses the engine lock and skips generation, queued work and model changes. The dispatch calls `stage_warm_residency()` across all ten text adapters (covering all 14 families) to keep the GPU awake, which can use extra power.
 
 Set `QUENCH_PROFILE_WARM=1` to log the idle time and dispatch duration. In an exclusive window, run `python3.15 tests/server_warm_test.py MODEL` to check partial HTTP requests with one and four workers, expiry, reactivation and opt-out.
 

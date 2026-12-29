@@ -10,7 +10,7 @@ For maintainers. A release is one archive for Apple silicon, a Homebrew bottle m
    - `notes.md`, the release text with the checksum filled in
    - `quench.rb`, the Homebrew formula without a bottle
 3. Run `packaging/homebrew/bottle.sh`. It installs the archive from a temporary local tap, packs it as `quench-VERSION.arm64_tahoe.bottle.tar.gz`, installs it again from that bottle, runs the formula's test and audit, adds the bottle to `quench.rb`, and removes the tap and the install.
-4. Unpack the archive in an empty folder outside the repository and try `quench list`, `check`, `run` and `serve` with an installed model. `run` and `serve` use the GPU, so follow the [live server steps](../AGENTS.md) first.
+4. Unpack the archive in an empty folder outside the repository and try `quench doctor`, `list`, `check`, `run` and `serve` with an installed model. `run` and `serve` use the GPU, so follow the [live server steps](../AGENTS.md) first.
 
 Nothing is uploaded by any of these. A later commit that changes a program or a file in the archive needs a new archive, and a new archive needs a new bottle.
 
@@ -19,11 +19,11 @@ Nothing is uploaded by any of these. A later commit that changes a program or a 
 Tag the commit that the archive was built from. `quench --version` prints it.
 
 ```sh
-git tag v0.3.1 COMMIT
-git push origin v0.3.1
-gh release create v0.3.1 -R DeeStiz/quench --verify-tag --title "Quench 0.3.1" --notes-file build/release/notes.md \
-  build/release/quench-v0.3.1-macos-arm64.tar.gz build/release/quench-v0.3.1-macos-arm64.tar.gz.sha256 \
-  build/release/quench-0.3.1.arm64_tahoe.bottle.tar.gz
+git tag v0.4.1 COMMIT
+git push origin v0.4.1
+gh release create v0.4.1 -R DeeStiz/quench --verify-tag --title "Quench 0.4.1" --notes-file build/release/notes.md \
+  build/release/quench-v0.4.1-macos-arm64.tar.gz build/release/quench-v0.4.1-macos-arm64.tar.gz.sha256 \
+  build/release/quench-0.4.1.arm64_tahoe.bottle.tar.gz
 ```
 
 Then copy `build/release/quench.rb` to `Formula/quench.rb` in `DeeStiz/homebrew-tap` and push. The formula downloads from the release, so publish the release first. Check the result with `brew install deestiz/tap/quench`.
@@ -59,7 +59,7 @@ The message is a window titled “quench” Not Opened. It says "Apple could not
 - **Clear the mark from the whole folder.** The release text tells people to do this, and it worked in our test.
 
   ```sh
-  xattr -dr com.apple.quarantine quench-v0.3.1-macos-arm64
+  xattr -dr com.apple.quarantine quench-v0.4.1-macos-arm64
   ```
 
 - **Allow it in System Settings.** We have not tried this. [Apple's steps](https://support.apple.com/guide/mac-help/mh40616/mac): within about an hour of the warning, open System Settings > Privacy & Security, go to Security, click Open, then Open Anyway, and enter your login password. That allows the program you tried to start, and Quench has five.

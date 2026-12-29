@@ -140,9 +140,32 @@ column. Solve for the biases once more. This form of coordinate descent
 builds on [QuantEase](https://arxiv.org/abs/2309.01885) and
 [CDQuant](https://arxiv.org/abs/2406.17542).
 
-All fitting happens during conversion. The engine reads ordinary MLX
-affine codes with a scale and bias per 64 weights. It needs no new
-buffers or shaders. The [comparison](experiments.md#glimmer-30b-quench4)
+All fitting happens during conversion. The Glimmer engine reads ordinary MLX
+affine codes with a scale and bias per 64 weights (and Quench's affine kernels
+now support 3–8-bit codes in groups of 32, 64 or 128, plus `lut4`). It needs no
+new buffers or shaders. The [comparison](experiments.md#glimmer-30b-quench4)
 measures the full result and lists the limits of the evaluation. For
 scored questions and multi-turn calls, see the [answer and tool
 checks](experiments.md#glimmer-answer-choices-and-tools).
+
+## Quench4 v2 offline quantizer (`tools/quench_quantize.py`)
+
+[`tools/quench_quantize.py`](../tools/quench_quantize.py) extends Quench4
+beyond Muse Glimmer to **LFM3-VL** and **standard GQA** (Llama/Qwen3-style)
+BF16 checkpoints. [`tools/affine_fit.c`](../tools/affine_fit.c) and
+[`tools/affine_fit.py`](../tools/affine_fit.py) now support:
+
+- Group sizes 32, 64 and 128, bit widths 3, 4, 5, 6 and 8, and non-uniform
+  4-bit LUT (`lut4`) fitting.
+- Multithreaded `pthread` full-Hessian ActOrder GPTQ (`affine_gptq_rows`).
+- Multi-sweep full-Hessian coordinate-descent refinement (`affine_cd_rows`,
+  CDQuant) with joint F16/BF16 `(scale, bias)` refits.
+- Zero-overhead AWQ channel scaling and folding (`awq_search_scales`,
+  `fold_norm_scales`, `fold_up_down_scales`, default on for F16 tables and
+  opt-in for BF16 tables).
+- Opt-in `--compensate` least-squares `W_eff` fitting (disabled by default
+  and gated on `T >= 4 * K`).
+
+Run `make affine-fit-test` (portable) and `make muse-glimmer-quantize-test`
+to verify the fitter and quantizer. See [the LFM3-VL-2B-Quench4 evaluation](experiments.md#quench4-v2-offline-quantizer-actorder-gptq-cdquant-awq-g32g128)
+(−24.9% held-out KL and 1.22× DFlash2 decode speed vs stock 4-bit).

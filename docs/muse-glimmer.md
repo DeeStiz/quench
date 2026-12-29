@@ -173,7 +173,7 @@ use the project interpreter to run the following checks.
 
 ## MLX affine checkpoints
 
-Quench also runs the text model of MLX conversions, with 4, 5, 6 or 8-bit codes in groups of 64. The width may change from one matrix to the next, as in oQ files, and scales and biases may be BF16 or F16.
+Quench also runs the text model of MLX conversions, with 3, 4, 5, 6 or 8-bit codes in groups of 32, 64 or 128 (`lut4` is refused). The width and group size may change from one matrix to the next, as in oQ files, and scales and biases may be BF16 or F16.
 
 | File | Weights | Quench |
 | --- | --- | --- |
@@ -181,7 +181,7 @@ Quench also runs the text model of MLX conversions, with 4, 5, 6 or 8-bit codes 
 | `mlx-community/Muse-Glimmer-1.5-30B-oQ4e` | 4-bit, 98 matrices at 5 bits and 5 at 6 | [Tested](experiments.md#december-22-2026-mlx-files-for-muse-glimmer), 16.73 GiB at 65,536 positions |
 | `Muse-Glimmer-1.5-30B-MLX-4bit` from mlx-community and lmstudio-community, `…-QAD-INT4-MLX-4bit` | 4-bit | Not run. `quench check` accepts their published `config.json` with stand-in tensors, 15.75 GiB |
 | `…-oQ6e`, `…-oQ8e`, `…-MLX-8bit` | 6 and 8-bit | Not run, checked the same way, 22.89 GiB for oQ6e and 28.73 GiB for the 8-bit files |
-| `…-Uncensored-QAD-Q4-MLX`, `…-QAD-INT4-Vision-MLX`, `…-oQe-9.2G-MLX` | Groups of 128, or 3-bit | Refused |
+| `…-Uncensored-QAD-Q4-MLX`, `…-QAD-INT4-Vision-MLX`, `…-oQe-9.2G-MLX` | Groups of 128, or 3-bit | Accepted by the loader (`src/affine_format.c`); untested on real weights |
 
 For a file it cannot read, Quench names the first such tensor and the formats it supports. Tools, sampling, prefix reuse, parking, restart checkpoints and [DFlash-2](#native-dflash-2) with Meta's INT4 assistant work as they do with the INT4 file. MLX copies of the assistant do not load. The assistant always scores the full vocabulary, because the [shorter projection](#native-dflash-2) for long prompts reads packed weights only. Images are not supported.
 
@@ -218,7 +218,7 @@ For Glimmer GGUFs without a separate `tokenizer.json`, Quench reads the vocabula
 | `src/muse_glimmer_draft.{h,c}` | Validates the packed assistant, builds the prompt-specific vocabulary shortlist and selects a verification width. The graph builder emits its taps and predictions. |
 | `src/muse_glimmer_prefix.{h,c}` | Optional restart checkpoint format, validation and disk limits. |
 | `src/muse_glimmer_park.{h,c}` | Bounded host snapshots of histories, prompt scores, global KV, local rings and their write positions. |
-| `src/chat_muse_glimmer.c` | `chat_template.jinja` renderer (system prompt, `Reasoning strength` rewrite, escaping, tool schemas with `additionalProperties: false`, namespaces/deferred tools, ATEM tool history, `<tool_output>`) and streaming parser (`to=self` reasoning, `to=commentary`/`to=user` content, `to=<tool>` ATEM XML calls). Rejects `enable_thinking=false` and image/video parts in text-only v1; omits `Current date:` (deterministic prefix reuse) and `response_format: json_schema` in v1. |
+| `src/chat_muse_glimmer.c` | `chat_template.jinja` renderer (system prompt, `Reasoning strength` rewrite, escaping, tool schemas with `additionalProperties: false`, namespaces/deferred tools, ATEM tool history, `<tool_output>`) and streaming parser (`to=self` reasoning, `to=commentary`/`to=user` content, `to=<tool>` ATEM XML calls). Rejects `enable_thinking=false` and image/video parts in text-only v1; omits `Current date:` (deterministic prefix reuse). [Structured replies](server-api.md#structured-replies) (`response_format: json_schema`, forced tools) are enforced via `glimmer_reply` in `src/chat_grammar.c`. |
 | `src/plan_muse_glimmer.c` | Memory planner running `mg15_graph_prime` on a counting pool. |
 | `src/affine_format.{h,c}`, `src/affine_rows.metal` | Formats and kernels of [MLX affine matrices](#mlx-affine-checkpoints), shared with `src/ple.metal` and `src/staged.metal`. |
 | `tools/muse_glimmer_reference.py` | Independent MLX reference oracle reading INT4 or MLX shards directly (`--device cpu|gpu`, `--dtype`). |
@@ -330,8 +330,9 @@ Compare the two in the exclusive GPU window with
 
 By default Glimmer discards parked data when the engine closes. On a
 trusted single-user machine, the server can also keep cold prefill
-checkpoints across engine restarts and model switches. An example set
-of extra server arguments for a registered Glimmer model is
+checkpoints across engine restarts and model switches. Use the server-wide
+[`--park-dir` / `--park-disk-gib`](server.md#keep-the-prompt-cache-across-restarts)
+options (or `quench serve --workspace-cache`), or the Glimmer-only aliases below:
 
 ```sh
 --early-prefix-mark --park 8 --park-gib Muse-Glimmer-1.5-30B-INT4=2 \

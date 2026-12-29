@@ -39,7 +39,7 @@ curl -fsS http://127.0.0.1:8090/health
 
 ## Implementation
 
-The CLI builds the graph in C. [MLX C](https://github.com/ml-explore/mlx-c) supplies tensor operations and Metal execution. This dependency is confined to the image targets. [The array helpers](../src/klein_tensor.c) retain temporary handles until a block finishes. The program releases each stage's checkpoint before opening the next one.
+The CLI builds the graph in C. [MLX C](https://github.com/ml-explore/mlx-c) supplies tensor operations and Metal execution (linked by the image and `quench-media` targets, never by `quench-server`). [The array helpers](../src/klein_tensor.c) retain temporary handles until a block finishes. The program releases each stage's checkpoint before opening the next one.
 
 1. [The Qwen3 encoder](../src/klein_text.c) uses Quench's BPE tokenizer, the no-thinking template and hidden states after layers 9, 18 and 27. Padded queries remain part of the context. Padding keys are masked.
 2. [The autoencoder](../src/klein_vae.c) encodes a reference into the posterior mean, packs two-by-two patches and applies the checkpoint's normalization. Reference tokens carry time coordinate 10.
