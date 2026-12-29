@@ -41,6 +41,13 @@ class CompareTest(unittest.TestCase):
         self.assertEqual(report["overall"]["choice"], "baseline")
         self.assertAlmostEqual(report["runs"][0]["candidate"]["seconds_per_success"], 50/39)
 
+    def test_split_generation(self):
+        a, b = rows(2), rows(1, 2)
+        b["1"]["attempts"][0]["generation_id"] = "resumed"
+        report = lc.compare([(a, b), (rows(2, 4), rows(1, 3))])
+        self.assertEqual(report["overall"]["choice"], "baseline")
+        self.assertIn("split generation", report["overall"]["reason"])
+
     def test_parity(self):
         a, b = rows(2), rows(1, 2)
         b["1"]["attempts"][0]["output_ids"].pop()

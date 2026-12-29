@@ -281,6 +281,14 @@ python3.15 tools/lean_bench.py build/lean/tasks.json "$run/graded.jsonl" \
   --mode grade --input "$run/raw.jsonl" --lean "$LEAN" --check-timeout 240
 ```
 
+If an exclusive window ends mid-run, keep the complete JSONL lines. Start
+the same model in another window with a new recording directory, log and
+output. Repeat the original `generate` or `retry` command, adding
+`--resume PATH/TO/partial.jsonl`. A retry still needs its original graded
+`--input`. The tool verifies the ordered prefix and preserves the original
+attempts and times. Grade only the complete result. Report the restart
+because it drops the live prefix cache. A split run cannot qualify a setting.
+
 When comparing many runs, [lean_grade.py](../tools/lean_grade.py) can grade
 them in one process. It validates each run against the same task file. It
 checks each distinct combination of task, response and finish reason once,

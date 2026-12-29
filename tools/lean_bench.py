@@ -48,6 +48,13 @@ def index(entries):
     return out
 
 
+def same_active(a, b):
+    # The catalog also contains host memory estimates, which can change on restart.
+    return (all(a.get(k) == b.get(k) for k in ("id", "context_length", "max_model_len"))
+            and all(a["quench"].get(k) == b["quench"].get(k) for k in (
+                "architecture", "kv_cache", "prefill", "draft_mode", "dflash_max_rows", "thinking")))
+
+
 def read_tasks(args):
     tasks = index(json.loads(args.tasks.read_text()))
     saved = {}
@@ -72,7 +79,8 @@ def read_tasks(args):
             if row["task_count"] != len(tasks) or row["plan_sha256"] != plan:
                 raise ValueError("incomplete or reordered input batch")
             first = next(iter(saved.values()))
-            if any(row[k] != first[k] for k in ("model", "active", "settings", "attempt_limit")):
+            if (any(row[k] != first[k] for k in ("model", "settings", "attempt_limit"))
+                    or row["active"] != first["active"] and not same_active(row["active"], first["active"])):
                 raise ValueError("mixed runs in input")
             if (row["task_sha256"] != digest([SYSTEM, task]) or row["category"] != task["category"]
                     or row["source"] != task.get("source")):
@@ -311,7 +319,53 @@ def finish(row):
     return row
 
 
+def resume_prefix(path, tasks, rows):
+    """Verify the plan and saved attempts before opening a new output."""
+    with path.open() as f:
+        prefix = list(index(json.loads(line) for line in f).values())
+    if len(prefix) >= len(rows):
+        raise ValueError("--resume requires a nonempty, incomplete prefix")
+    engine = None
+    for expected, old in zip(rows, prefix):
+        key = expected["id"]
+        history = expected["attempts"]
+        if not same_active(old["active"], expected["active"]):
+            raise ValueError(f"{key}: different active configuration")
+        attempts = old["attempts"]
+        if history and history[0]["status"] == "pass":
+            # Retry carries first-pass successes through without another request.
+            if attempts != history:
+                raise ValueError(f"{key}: changed first-pass result")
+        elif (len(attempts) != len(history) + 1 or attempts[:-1] != history
+              or attempts[-1]["status"] != "ungraded" or attempts[-1]["checker_s"] is not None
+              or attempts[-1]["diagnostic"] is not None):
+            raise ValueError(f"{key}: unexpected resumed attempt history")
+        for i, a in enumerate(attempts):
+            body = dict(expected["settings"], model=expected["model"],
+                        messages=messages(tasks[key], attempts[:i]))
+            if (a["request_sha256"] != digest(body) or not a["prompt_hash"]
+                    or a["finish_reason"] not in ("stop", "length", "tool_calls")
+                    or not isinstance(a["candidate"], str) or not a["output_ids"]
+                    or not 0 < a["started_ns"] <= a["ended_ns"] or not a["request_s"] > 0):
+                raise ValueError(f"{key}: incomplete or mismatched recorded attempt")
+            uuid.UUID(a["generation_id"])
+            check_ids(a["output_ids"], a["usage"])
+            if (not ENGINE_FIELDS <= a["engine"].keys() or a["engine"]["name"] != expected["model"]
+                    or engine is not None and a["engine"] != engine):
+                raise ValueError(f"{key}: missing or inconsistent recorded engine")
+            engine = a["engine"]
+        # Recompute totals and require every other field, including task and
+        # plan fingerprints, to match the requested row in this position.
+        reconstructed = finish(dict(expected, active=old["active"], attempts=attempts))
+        if digest(old) != digest(reconstructed):
+            raise ValueError(f"{key}: resumed row differs from requested run")
+    rows[:len(prefix)] = prefix
+    return len(prefix), engine
+
+
 def run(args):
+    if args.resume and (args.mode not in ("generate", "retry") or not args.record_dir):
+        raise ValueError("--resume requires generate or retry and --record-dir")
     tasks, saved = read_tasks(args)
     if args.mode != "grade":
         generation_id = str(uuid.uuid4())
@@ -324,14 +378,10 @@ def run(args):
         send = http_send(base, args.timeout)
         opts = settings(args, active)
         for row in saved.values():
-            old, new = row["active"]["quench"], active["quench"]
-            check_effort(new, row["settings"].get("reasoning_effort"))
+            check_effort(active["quench"], row["settings"].get("reasoning_effort"))
             if "engine" in row["attempts"][0] and not args.record_dir:
                 raise ValueError("retry requires --record-dir to verify the recorded engine")
-            if (row["active"].get("context_length") != active.get("context_length")
-                    or row["active"].get("max_model_len") != active.get("max_model_len")
-                    or row["model"] != args.model or any(old.get(k) != new.get(k) for k in (
-                        "architecture", "kv_cache", "prefill", "draft_mode", "dflash_max_rows"))):
+            if row["model"] != args.model or not same_active(row["active"], active):
                 raise ValueError("retry requires the original model and server configuration")
     plan = digest(list(tasks))
     rows = list(saved.values()) if saved else [
@@ -342,10 +392,15 @@ def run(args):
     if args.mode == "retry":
         for row in rows:
             row["attempt_limit"] = 2
+    completed = 0
+    if args.resume:
+        completed, batch_engine = resume_prefix(args.resume, tasks, rows)
     with args.output.open("x") as out:
+        for row in rows[:completed]:
+            print(json.dumps(row, allow_nan=False), file=out, flush=True)
         for _ in range(args.attempts if args.mode == "live" else 1):
             if args.mode != "grade":
-                for row in rows:
+                for row in rows[completed:]:
                     if not row["attempts"] or row["attempts"][-1]["status"] == "fail":
                         generate(args, send, tasks[row["id"]], row, generation_id, engines)
                         engine = row["attempts"][-1].get("engine")
@@ -370,6 +425,7 @@ def parser():
     p.add_argument("output", type=Path)
     p.add_argument("--mode", choices=["live", "generate", "grade", "retry"], default="live")
     p.add_argument("--input", type=Path, help="previous JSONL, includes settings used by retry")
+    p.add_argument("--resume", type=Path, help="copy a verified recorded prefix and generate the suffix")
     p.add_argument("--ids", help="comma-separated task IDs in request order")
     p.add_argument("--attempts", type=int, choices=[1, 2], default=2, help="live only")
     p.add_argument("--model", "--model-name")

@@ -129,6 +129,11 @@ def independent(runs):
             keys = {a.get("generation_id") for a in attempts}
             if not all(keys) or any(not a.get("engine") for a in attempts):
                 return "missing generation or engine record"
+            for turn in range(2):
+                ids = {row["attempts"][turn]["generation_id"] for row in side.values()
+                       if len(row["attempts"]) > turn}
+                if len(ids) > 1:
+                    return "split generation within a round"
             if seen.intersection(keys):
                 return "reused generation"
             seen.update(keys)

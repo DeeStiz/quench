@@ -141,6 +141,54 @@ class LeanBench(unittest.TestCase):
                  exit_code=3)
         self.assertEqual(len(self.sent), 1)
 
+    def test_resume_generate_and_retry(self):
+        self.answers = [("wrong", "stop")] * 3 + [("rfl", "stop")] * 3
+        record = ["--record-dir", str(self.folder)]
+        prefix = self.folder / "partial"
+        resume = [*record, "--resume", str(prefix)]
+        raw = self.cli("raw", "generate", *record)
+        prefix.write_text(json.dumps(raw[0]) + "\n")
+        combined = self.cli("combined", "generate", *resume)
+        self.assertEqual(len(self.sent), 3)
+        self.assertEqual(combined[0], raw[0])
+        self.assertNotEqual(combined[1]["attempts"][0]["generation_id"],
+                            raw[1]["attempts"][0]["generation_id"])
+        self.cli("first", "grade", source="combined")
+        retry = self.cli("retry", "retry", *record, source="first")
+        prefix.write_text(json.dumps(retry[0]) + "\n")
+        combined = self.cli("retried", "retry", *resume, source="first")
+        self.assertEqual(len(self.sent), 6)
+        self.assertEqual(combined[0], retry[0])
+        self.assertTrue(all(r["passed"] for r in self.cli("final", "grade", source="retried")))
+        retry[0]["attempts"][0]["diagnostic"] = "changed"
+        prefix.write_text(json.dumps(retry[0]) + "\n")
+        self.cli("altered", "retry", *resume, source="first", exit_code=3)
+        self.assertEqual(len(self.sent), 6)
+
+    def test_resume_rejects_mismatches(self):
+        record = ["--record-dir", str(self.folder)]
+        prefix = self.folder / "partial"
+        resume = [*record, "--resume", str(prefix)]
+        raw = self.cli("raw", "generate", *record)
+        for lines in ([], raw, [raw[1]]):
+            prefix.write_text("".join(json.dumps(r) + "\n" for r in lines))
+            self.cli("bad", "generate", *resume, exit_code=3)
+        for field, bad in (("request_sha256", "wrong"), ("output_ids", [7]),
+                           ("status", "pass"), ("engine", {})):
+            changed = dict(raw[0], attempts=[dict(raw[0]["attempts"][0], **{field: bad})])
+            prefix.write_text(json.dumps(changed) + "\n")
+            self.cli("bad", "generate", *resume, exit_code=3)
+        prefix.write_text(json.dumps(raw[0]) + "\n")
+        self.cli("bad", "generate", *resume, "--seed", "5", exit_code=3)
+        self.cli("bad", "generate", "--resume", str(prefix), exit_code=3)
+        self.cli("bad", "live", *resume, exit_code=3)
+        self.assertEqual(len(self.sent), 2)
+        self.engine["chunk"] = 1024
+        self.record = self.folder / "quench-restarted.jsonl"
+        self.cli("different-engine", "generate", *resume, exit_code=3)
+        self.assertEqual(len(self.sent), 3)
+        self.assertEqual(prefix.read_text(), json.dumps(raw[0]) + "\n")
+
     def test_live_and_truncated(self):
         self.answers = [(None, "length"), ("rfl", "stop")]
         row, = self.cli("live", "live", "--ids", "easy-01")
