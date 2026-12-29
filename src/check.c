@@ -140,7 +140,7 @@ static const qd_model_family *nearest(const char *model_type, const char **relat
   return NULL;
 }
 
-static void capability_list(uint32_t caps, char *out, size_t size) {
+static void capability_list(qd_arch arch, uint32_t caps, char *out, size_t size) {
   static const struct {
     uint32_t bit;
     const char *name;
@@ -156,7 +156,8 @@ static void capability_list(uint32_t caps, char *out, size_t size) {
   for (size_t i = 0; i < sizeof names / sizeof *names; ++i)
     if (caps & names[i].bit)
       n += (size_t)snprintf(out + n, n < size ? size - n : 0, "%s%s", n ? ", " : "",
-                            names[i].name);
+                            names[i].bit == QD_CAP_DFLASH && strcmp(qd_family_draft(arch), "dflash2")
+                                ? "draft model" : names[i].name);
 }
 
 static void describe_hardware(const qd_hardware *hw) {
@@ -673,7 +674,7 @@ int quench_check_main(int argc, char **argv) {
       media_note[0] = 0;
     i2v_close(&images);
     char caps[256];
-    capability_list(caps_bits, caps, sizeof caps);
+    capability_list(f->arch, caps_bits, caps, sizeof caps);
     printf("%s: %s\n  Can: %s\n", dir, f->display_name, caps);
     if (media_note[0])
       printf("  No pictures: %s\n", media_note);

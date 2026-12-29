@@ -7,6 +7,7 @@
 #include "checkpoint.h"
 #include "copy_draft.h"
 #include "gemma4_config.h"
+#include "gemma4_draft_run.h"
 #include "gemma4_moe.h"
 #include "gemma4_ops.h"
 #include "gemma4_park.h"
@@ -59,6 +60,8 @@ typedef struct {
   gemma4_table table; // of the per-layer inputs, with buffers for a step's rows
   gemma4_input_buffers in;
   uint32_t cap, chunk, work_rows, ends;
+  gemma4_drafter *drafter; // the draft model, if any
+  uint32_t verify;         // most tokens a step checks, copied or drafted
   uint32_t gram, limit, row, valid, written, saved_count, saved_token;
   qd_copier copier;
   uint32_t *history;
@@ -120,7 +123,9 @@ static int state(gemma *e, uint64_t limit) {
   }
   // One buffer per size in gemma4_scratch_sizes, in its order.
   size_t bytes[GEMMA4_SCRATCH];
-  gemma4_scratch_sizes(c, e->work_rows, e->cap, e->limit, bytes);
+  gemma4_scratch_sizes(c, e->work_rows, e->cap, e->verify, bytes);
+  if (e->drafter && !e->steps)
+    bytes[GEMMA4_PARTIAL] = gemma4_row_part_bytes(c, e->cap, e->verify + 1u);
   uint32_t *const handle[GEMMA4_SCRATCH] = {
       &e->ids,    &e->ends, &e->x,      &e->hidden,  &e->update,
       &e->q,      &e->qr,   &e->context, &e->k,      &e->v,
@@ -238,6 +243,28 @@ static int build_decode(gemma *e, uint32_t pos, uint32_t m,
   return g.failed ? -1 : 0;
 }
 
+// The runs of keys that build_rows splits the attention of a one-row step into:
+// 0 for the kernel without runs.
+static uint32_t global_runs(uint32_t pos) {
+  uint32_t runs = (pos + 63u) / 64u;
+  return pos < 512u ? 0 : runs < PARTS ? runs : PARTS;
+}
+static uint32_t local_runs(const gemma *e, uint32_t pos) {
+  uint32_t seen = pos + 1u < e->cfg.window ? pos + 1u : e->cfg.window, runs = (seen + 63u) / 64u;
+  return pos < 128u ? 0 : runs < 16u ? runs : 16u;
+}
+
+// How many of the rows from pos have the runs of the first one. Checked rows
+// must, to have the bits of one-row steps. The kernels of gemma4_step.c see to it
+// themselves.
+static uint32_t even_rows(const gemma *e, uint32_t pos, uint32_t rows) {
+  uint32_t n = 1;
+  while (n < rows && (e->steps || (global_runs(pos + n) == global_runs(pos) &&
+                                   local_runs(e, pos + n) == local_runs(e, pos))))
+    ++n;
+  return n;
+}
+
 // The rows of a prompt chunk, or of a decode step without kernels of its own.
 static int build_rows(gemma *e, uint32_t pos, uint32_t m, uint32_t head,
                       const qv_prompt *vision, uint32_t *out_count) {
@@ -245,6 +272,8 @@ static int build_rows(gemma *e, uint32_t pos, uint32_t m, uint32_t head,
   uint32_t H = c->hidden, V = c->vocab, L = c->layers, HEADS = c->heads,
            P = c->layer_inputs;
   int fuse = fused_geglu(m);
+  // With a draft model, checked rows get the runs of a row on its own.
+  uint32_t sharing = e->drafter && head > 1u ? 1u : m;
   qd_graph g = {.ops = e->ops,
                 .max = MAX_OPS,
                 .error = e->error,
@@ -283,7 +312,7 @@ static int build_rows(gemma *e, uint32_t pos, uint32_t m, uint32_t head,
     if (is_full && m < 16 && pos >= 512) {
       // Group all query heads sharing each global KV head in one threadgroup
       // so each K/V row is read once per partition with vectorized loads.
-      uint32_t parts = PARTS / m;
+      uint32_t parts = PARTS / sharing;
       if (parts > (pos + 63u) / 64u)
         parts = (pos + 63u) / 64u;
       if (!parts)
@@ -295,7 +324,7 @@ static int build_rows(gemma *e, uint32_t pos, uint32_t m, uint32_t head,
            HEADS, m);
     } else if (!is_full && !vision && m < 16 && pos >= 128) {
       uint32_t win = pos + 1u < c->window ? pos + 1u : c->window;
-      uint32_t parts = 32u / m;
+      uint32_t parts = 32u / sharing;
       if (parts > 16u)
         parts = 16u;
       if (parts > (win + 63u) / 64u)
@@ -493,6 +522,12 @@ static uint32_t prefix(gemma *e, const qd_engine_request *q,
   return live_n;
 }
 
+static gemma4_draft_runner draft_runner(gemma *e) {
+  return (gemma4_draft_runner){.cache = &e->cache, .ops = e->ops, .max_ops = MAX_OPS,
+                               .parts = e->partial, .gpu_seconds = &e->gpu_s,
+                               .error = e->error, .error_size = sizeof e->error};
+}
+
 // Copy the continuation of the latest matching suffix in O(1) via qd_copier.
 // The model scores the actual token and all proposals in one causal forward.
 static uint32_t propose(gemma *e, uint32_t n, uint32_t *block, uint32_t room) {
@@ -609,10 +644,14 @@ static int run(gemma *e, const qd_engine_request *q, uint32_t *out,
   int sample = 0;
   double start = now(), first = 0, gpu = 0, gpu_base = 0;
   uint32_t block[QD_ENGINE_COPY_LIMIT + 1] = {0}, drafts = 0, i = 0, id = 0;
+  int copied = 0;    // the drafts come from the text, not from the draft model
+  uint32_t tap = 0; // has the last row of the last forward in row e->row, or 0
   e->copier.gram = e->gram;
   e->copier.limit = e->limit;
   e->copier.misses = e->copier.pause = 0;
   int overlap = !stage_profiling();
+  if (e->drafter)
+    gemma4_drafter_begin(e->drafter);
   qd_step_pipeline pipe = {0};
   if (ts) {
     if (qd_turn_state_validate(ts, QD_ARCH_GEMMA4, e->cap, V))
@@ -731,6 +770,7 @@ static int run(gemma *e, const qd_engine_request *q, uint32_t *out,
     if (forward(e, q->ids + pos, pos, end - pos, 0, end == q->count,
                 q->vision))
       return -1;
+    tap = e->last;
     e->times[r->chunks++] = now() - t;
     pos = end;
     int cancelled = pos < q->count && q->prefill_progress &&
@@ -790,7 +830,7 @@ static int run(gemma *e, const qd_engine_request *q, uint32_t *out,
     int accepted = e->row < drafts && id == block[e->row + 1];
     if (accepted) {
       r->mtp[1]++;
-      r->copy[2]++;
+      r->copy[2] += (uint32_t)copied;
     }
     if (stop || i + 1 == max_tokens) {
       qd_step_discard(&pipe);
@@ -803,8 +843,10 @@ static int run(gemma *e, const qd_engine_request *q, uint32_t *out,
       ++e->row;
       continue;
     }
-    if (drafts)
+    if (drafts && copied)
       qd_copy_observe(&e->copier, drafts, e->row);
+    else if (drafts)
+      gemma4_drafter_observe(e->drafter, drafts, e->row);
     if (!q->vision && q->preempt_check && q->turn_out &&
         q->preempt_check(q->context, i + 1)) {
       qd_step_discard(&pipe);
@@ -825,9 +867,30 @@ static int run(gemma *e, const qd_engine_request *q, uint32_t *out,
   next_block:
     block[0] = id;
     drafts = propose(e, pos, block, max_tokens - i - 1);
+    copied = drafts > 0;
+    // The draft model writes only where the text has nothing to copy.
+    if (e->drafter) {
+      uint32_t left = max_tokens - i - 1u;
+      uint32_t rows = left < e->verify + 1u ? left : e->verify + 1u;
+      uint32_t room = even_rows(e, pos - 1u, rows ? rows : 1u) - 1u;
+      if (drafts > room)
+        drafts = room;
+      uint32_t steps = copied || !tap ? 0 : gemma4_drafter_steps(e->drafter, room);
+      copied = drafts > 0;
+      if (steps) {
+        // The next step's graph may be the one that a draft evicts or patches.
+        qd_step_discard(&pipe);
+        gemma4_draft_runner runner = draft_runner(e);
+        int n = gemma4_drafter_propose(e->drafter, &runner, tap, e->row, pos - 1u, id, steps,
+                                       block + 1);
+        if (n < 0)
+          return -1;
+        drafts = (uint32_t)n;
+      }
+    }
     if (drafts) {
-      r->copy[0]++;
-      r->copy[1] += drafts;
+      r->copy[0] += (uint32_t)copied;
+      r->copy[1] += copied ? drafts : 0;
       r->mtp[0] += drafts;
       r->mtp[3]++;
     }
@@ -843,6 +906,7 @@ static int run(gemma *e, const qd_engine_request *q, uint32_t *out,
       if (forward(e, block, pos - 1, drafts + 1, 1, drafts + 1, NULL))
         return -1;
     }
+    tap = e->x;
   }
   qd_step_discard(&pipe);
   if (q->reuse && !q->vision)
@@ -872,6 +936,7 @@ static void close_model(qd_adapter *a) {
     return;
   qs_close(e->sampler);
   gemma4_park_close(e->park);
+  gemma4_drafter_close(e->drafter);
   gemma4_table_close(&e->table);
   qd_copy_free(&e->copier);
   free(e->times);
@@ -910,15 +975,23 @@ static int prewarm(gemma *e) {
   const char *names[512]; // GGUF files mix many types
   uint32_t count = 0;
   // Then the decode steps of gemma4_step.c, which only differ between one row
-  // and more.
-  for (uint32_t i = 0; i < kinds + (e->steps ? e->limit ? 2u : 1u : 0u); i++) {
+  // and more. The draft model comes last.
+  const uint32_t steps = kinds + (e->steps ? e->verify ? 2u : 1u : 0u);
+  for (uint32_t i = 0; i < steps + (e->drafter != NULL); i++) {
     uint32_t m = i < kinds ? rows[i / 2] : i == kinds ? 1u : 2u, ops = 0;
     if (m > e->work_rows)
       continue;
-    uint32_t head = m <= e->limit + 1u ? m : 1u;
-    if (i < kinds ? build_rows(e, i % 2 ? 512u : 0u, m, head, NULL, &ops)
-                  : build_decode(e, 0, m, &ops))
+    uint32_t head = m <= e->verify + 1u ? m : 1u;
+    if (i == steps) {
+      gemma4_draft_runner runner = draft_runner(e);
+      int n = gemma4_drafter_ops(e->drafter, &runner, 2u);
+      if (n < 0)
+        return -1;
+      ops = (uint32_t)n;
+    } else if (i < kinds ? build_rows(e, i % 2 ? 512u : 0u, m, head, NULL, &ops)
+                         : build_decode(e, 0, m, &ops)) {
       return -1;
+    }
     for (uint32_t j = 0; j < ops; j++) {
       uint32_t k = 0;
       while (k < count && strcmp(names[k], e->ops[j].kernel))
@@ -955,12 +1028,13 @@ static qd_adapter *open_model(const char *dir, const char *lib,
   e->cap = o->capacity ? o->capacity : 65536;
   e->chunk = o->chunk ? o->chunk : 512;
   if (e->cap > QD_ENGINE_MAX_CAPACITY || e->chunk > QD_MAX_CHUNK || o->depth ||
-      (!!o->batch_verify != !!o->copy_gram) || o->copy_gram > 64 ||
+      (!o->dflash_dir && !!o->batch_verify != !!o->copy_gram) || o->copy_gram > 64 ||
       o->copy_limit > QD_ENGINE_COPY_LIMIT ||
-      (!o->copy_gram && o->copy_limit) || o->vocab_limit || o->dflash_dir ||
+      (!o->copy_gram && o->copy_limit) || o->vocab_limit ||
+      (o->dflash_dir && (o->dflash_max_rows == 1u || o->dflash_max_rows > GEMMA4_STEP_ROWS)) ||
       o->kv_cache_q4 || o->masked_attention || o->reserve_last ||
       o->no_dspark) {
-    fail(e, "Gemma 4 requires plain or copy decoding, BF16 KV and a supported "
+    fail(e, "Gemma 4 requires plain, copy or draft model decoding, BF16 KV and a supported "
             "capacity and chunk");
     goto bad;
   }
@@ -973,7 +1047,10 @@ static qd_adapter *open_model(const char *dir, const char *lib,
   e->gram = o->copy_gram;
   e->limit =
       e->gram ? (o->copy_limit ? o->copy_limit : QD_ENGINE_COPY_LIMIT) : 0;
-  e->work_rows = qd_work_rows(e->chunk, e->limit + 1u, e->cap);
+  uint32_t draft_steps =
+      !o->dflash_dir ? 0 : (o->dflash_max_rows ? o->dflash_max_rows : GEMMA4_STEP_ROWS) - 1u;
+  e->verify = e->limit > draft_steps ? e->limit : draft_steps;
+  e->work_rows = qd_work_rows(e->chunk, e->verify + 1u, e->cap);
   uint32_t key_rows = qd_prefix_rows_key(e->chunk, e->work_rows);
   int disk = o->prefix_dir && *o->prefix_dir;
   if (disk != !!o->prefix_bytes ||
@@ -1012,12 +1089,20 @@ static qd_adapter *open_model(const char *dir, const char *lib,
   double t = now();
   e->weights = qd_weights_bind_selected(e->ck, QD_BACKBONE, gemma4_loads,
                                         e->error, sizeof e->error);
-  if (!e->weights || bind_weights(e) ||
+  if (!e->weights || bind_weights(e))
+    goto bad;
+  e->steps = step_kernels(e);
+  if (o->dflash_dir && !gemma4_step_shapes(&e->cfg)) {
+    fail(e, "this Gemma 4 model's sizes have no kernels for checking drafts");
+    goto bad;
+  }
+  if ((o->dflash_dir &&
+       !(e->drafter = gemma4_drafter_open(o->dflash_dir, &e->cfg, &e->roles, draft_steps, e->steps,
+                                          e->error, sizeof e->error))) ||
       (e->cfg.layer_inputs &&
        gemma4_table_open(&e->table, &e->cfg, e->ck, e->error, sizeof e->error)) ||
       state(e, o->scratch_limit ? o->scratch_limit : QD_ENGINE_SCRATCH_LIMIT))
     goto bad;
-  e->steps = step_kernels(e);
   if (o->park_count && o->park_bytes)
     e->park = gemma4_park_open(o->park_count, o->park_bytes);
   if (disk) {
@@ -1059,7 +1144,8 @@ static const uint16_t *logits(const qd_adapter *a, uint32_t *count) {
   return (const uint16_t *)stage_data(e->logits) + (size_t)e->row * e->cfg.vocab;
 }
 static const char *draft_mode(const qd_adapter *a) {
-  return ((const gemma *)a)->gram ? "copy" : "none";
+  const gemma *e = (const gemma *)a;
+  return e->drafter ? "mtp" : e->gram ? "copy" : "none";
 }
 
 static uint32_t shed_parked(qd_adapter *a, int level, uint64_t *freed) {

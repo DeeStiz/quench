@@ -15,6 +15,7 @@ typedef struct {
   qd_arch arch;
   qc_thinking thinking;
   char dir[PATH_MAX];
+  char draft[PATH_MAX]; // its companions folder, when that has a draft to use unasked
   uint64_t stamp;
   int hidden; // another folder has this ID and is offered instead
 } qs_entry;

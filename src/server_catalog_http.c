@@ -61,7 +61,8 @@ static json_t *describe_model(server *s, const model_slot *m, const qs_model_pla
   json_t *caps = json_array();
   for (size_t j = 0; j < sizeof features / sizeof *features; ++j)
     if (flags & features[j].flag)
-      json_array_append_new(caps, json_string(features[j].key));
+      json_array_append_new(caps, json_string(features[j].flag == QD_CAP_DFLASH
+                                                  ? qd_family_draft(m->arch) : features[j].key));
   if (qc_has_reply_grammar((int)m->arch)) // response_format, required calls and strict tools
     json_array_append_new(caps, json_string("structured_outputs"));
   ql_snapshot snap;

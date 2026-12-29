@@ -1,7 +1,7 @@
 """Inkling-2's DSpark drafts from GGUF and its image input, on the GPU.
 
   python tests/inkling2_gpu_test.py MLX_MODEL GGUF_MODEL [--baseline QUENCH_GENERATE] [--dry]
-      [--only drafts,reuse,baseline,memory,encoder,server]
+      [--only drafts,reuse,baseline,memory,encoder,server] [--limit SECONDS]
 
 Needs an exclusive GPU window (docs/benchmarks.md), numpy and Pillow. One run of about
 six minutes checks that
@@ -11,7 +11,8 @@ six minutes checks that
 - they stay the same after reuse, a cancelled reply, parking and a paused turn;
 - the MLX model gives the IDs and draft counts of an earlier build (--baseline);
 - the encoder gives the same features on the GPU as on the CPU;
-- a server describes images with both files, and text conversations survive them.
+- a server describes images with both files, the GGUF model found through --models-dir,
+  and text conversations survive them.
 
 --dry does everything that needs no GPU: files, prompts, images and expected counts.
 """
@@ -20,6 +21,7 @@ import base64
 import io
 import json
 from pathlib import Path
+import signal
 import subprocess
 import tempfile
 import time
@@ -34,6 +36,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PORT = 18431
 TOKENS = 320
 failures = []
+processes = []
 
 
 def check(name, ok, detail=""):
@@ -69,6 +72,7 @@ class Engine:
     def __init__(self, model, **options):
         self.p = subprocess.Popen([ROOT / "build/stream_cli"], stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, text=True)
+        processes.append(self.p)
         assert self.send({"open": {"model": str(model), "capacity": 8192, "chunk": 1024,
                                    "metallib": str(ROOT / "build/stages.metallib"),
                                    **options}})["opened"]
@@ -271,6 +275,7 @@ class Server:
         self.log = open(ROOT / "build/scratch/inkling2-server.log", "ab")
         self.p = subprocess.Popen([ROOT / "build/quench-server", *map(str, arguments), "--port",
                                    str(PORT), "--park", "4"], stdout=self.log, stderr=self.log)
+        processes.append(self.p)
         self.base = f"http://127.0.0.1:{PORT}/v1"
         for _ in range(240):
             if self.p.poll() is not None:
@@ -297,10 +302,19 @@ class Server:
         self.log.close()
 
 
-def server(mlx, gguf):
+def found(gguf, folder):
+    """Options that let the server find the GGUF model, with its companions, in a folder."""
+    root = Path(folder).resolve() / "found"
+    if not root.exists():
+        root.mkdir()
+        subprocess.run(["cp", "-Rc", gguf, root / "gguf"], check=True)  # an APFS clone, no copy
+    return "--models-dir", root
+
+
+def server(mlx, gguf, folder):
     names = {"mlx": mlx, "gguf": gguf}
     replies, talk = {}, conversation(None)
-    s = Server(mlx, "--model-name", "mlx", "--alt-model", f"gguf={gguf}")
+    s = Server(mlx, "--model-name", "mlx", *found(gguf, folder))
     try:
         listed = {m["id"]: m["quench"]["capabilities"] for m in
                   json.loads(urllib.request.urlopen(s.base + "/models").read())["data"]}
@@ -356,11 +370,20 @@ def server(mlx, gguf):
         s.close()
 
 
+class OutOfTime(BaseException):
+    """Not an Exception, so that no stage goes on."""
+
+
+def out_of_time(*_):
+    raise OutOfTime
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("mlx"), parser.add_argument("gguf")
     parser.add_argument("--baseline"), parser.add_argument("--dry", action="store_true")
     parser.add_argument("--only")
+    parser.add_argument("--limit", type=int, default=600, help="seconds until it stops itself")
     a = parser.parse_args()
     texts = prompts(a.gguf)
     assert texts == prompts(a.mlx), "the two files render prompts differently"
@@ -368,17 +391,26 @@ def main():
     for name in ("build/stream_cli", "build/stages.metallib", "build/quench-generate",
                  "build/quench-server", "build/lfm3_vision_cli"):
         assert (ROOT / name).exists(), name
+    for stop in (signal.SIGALRM, signal.SIGTERM):
+        signal.signal(stop, out_of_time)
+    signal.alarm(a.limit)
     if a.dry:
         for case in ("square", "wide", "tall", "clear"):
             print(case, [expected_tokens(m, CASES[case], QUESTION) for m in (a.mlx, a.gguf)])
         print(len(render(a.gguf, [conversation(None)])[0]), "tokens in the conversation")
+        with tempfile.TemporaryDirectory(dir=ROOT / "build") as folder:
+            plan = subprocess.run([ROOT / "build/quench-server", a.mlx, *found(a.gguf, folder), "--plan"],
+                                  check=True, capture_output=True, text=True).stdout
+        for m in json.loads(plan)["models"]:
+            assert m["media"] and m["drafts"] == "dspark+copy" and m["action"] == "load", m
+            print(m["id"], m["role"], m["drafts"], f"{m['total'] / 2**30:.2f} GiB")
         return
-    with tempfile.TemporaryDirectory() as folder:
+    with tempfile.TemporaryDirectory(dir=ROOT / "build") as folder:
         stages = [("drafts", lambda: drafts(a.gguf, texts)), ("reuse", lambda: reuse(a.gguf, texts)),
                   ("baseline", lambda: a.baseline and against(a.baseline, a.mlx, texts)),
                   ("memory", lambda: memory(a.gguf, texts)),
                   ("encoder", lambda: [encoder(m, folder) for m in (a.mlx, a.gguf)]),
-                  ("server", lambda: server(a.mlx, a.gguf))]
+                  ("server", lambda: server(a.mlx, a.gguf, folder))]
         for name, stage in stages:
             if a.only and name not in a.only.split(","):
                 continue
@@ -392,4 +424,11 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except OutOfTime:
+        raise SystemExit("stopped at the time limit or by a signal")
+    finally:
+        for p in processes:
+            if p.poll() is None:
+                p.kill()

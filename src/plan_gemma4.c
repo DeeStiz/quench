@@ -2,6 +2,7 @@
 // binding copies every unaligned tensor; scratch is the adapter's own list of
 // buffers (src/gemma4_scratch.h).
 #include "gemma4_config.h"
+#include "gemma4_draft.h"
 #include "verify_width.h"
 #include "gemma4_scratch.h"
 #include "gemma_media_memory.h"
@@ -13,11 +14,53 @@
 #include <stdio.h>
 #include <string.h>
 
+// The most copied tokens a step checks. A draft model may write as many.
 enum { COPY_LIMIT = 7 };
+
+static qd_checkpoint *open_draft(const qd_plan_source *s, const char *directory, gemma4_draft *d,
+                                 char *error, size_t size) {
+  gemma4_config *c = calloc(1, sizeof *c);
+  if (!c)
+    snprintf(error, size, "out of memory");
+  qd_checkpoint *ck = c && !gemma4_parse_config(s->directory, c, error, size)
+                          ? gemma4_draft_open(directory, c, d, error, size) : NULL;
+  free(c);
+  return ck;
+}
+
+// A matrix that the loader packs, which the file has in BF16.
+static int packed_bytes(void *context, qd_matrix *w, const char *name, uint32_t rows,
+                        uint32_t columns) {
+  (void)name;
+  qd_memory_plan *p = context;
+  uint64_t n = (uint64_t)rows * columns, groups = qd_pg(n / w->group * 2u);
+  qd_plan_add(p, &p->draft_weights, qd_pg(n * w->bits / 8u));
+  p->draft_weights += 2 * groups;
+  return 0;
+}
+
+static int draft_weights(const qd_plan_source *s, const char *directory, qd_memory_plan *p,
+                         char *error, size_t size) {
+  gemma4_draft d;
+  qd_checkpoint *ck = open_draft(s, directory, &d, error, size);
+  if (!ck)
+    return -1;
+  qd_bind_bytes b;
+  int status = qd_plan_bind_selected(ck, QD_BACKBONE, gemma4_draft_keep(&d), &b);
+  if (status)
+    snprintf(error, size, "out of memory");
+  else {
+    p->draft_weights = b.total;
+    p->largest_buffer = qd_max64(p->largest_buffer, b.largest);
+    if (!d.packed)
+      gemma4_draft_matrices(&d, packed_bytes, p);
+  }
+  qd_checkpoint_close(ck);
+  return status;
+}
 
 static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory_plan *p,
                    char *error, size_t size) {
-  (void)o;
   qd_bind_bytes b;
   if (qd_plan_bind_selected(s->checkpoint, QD_BACKBONE, gemma4_loads, &b)) {
     snprintf(error, size, "out of memory");
@@ -32,7 +75,7 @@ static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   for (uint32_t i = 0; i < qd_checkpoint_count(s->checkpoint); ++i)
     if (gemma4_is_table(qd_checkpoint_tensor(s->checkpoint, i)->name))
       p->host_bytes += qd_checkpoint_tensor(s->checkpoint, i)->bytes;
-  return 0;
+  return o->dflash_dir ? draft_weights(s, o->dflash_dir, p, error, size) : 0;
 }
 
 // What reading the longest input takes: with the encoder in the checkpoint, or
@@ -93,7 +136,8 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   }
   if (positions && positions < p->max_capacity)
     p->max_capacity = (uint32_t)positions;
-  uint64_t c = o->capacity, k = qd_work_rows(o->chunk, o->copy_gram ? COPY_LIMIT + 1u : 1u, o->capacity);
+  uint32_t checked = o->copy_gram || o->dflash_dir ? COPY_LIMIT : 0; // tokens a step checks
+  uint64_t c = o->capacity, k = qd_work_rows(o->chunk, checked + 1u, o->capacity);
   uint64_t ring = window + k - 1, sliding_slots = qd_min64(c, ring);
   uint64_t full_kv = qd_pg(c * ghd * gkvh * 2), sliding_kv = qd_pg(sliding_slots * hd * kvh * 2);
   // The last shared layers read the caches of earlier ones.
@@ -150,8 +194,25 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
                  gemma4_table_format(&g, s->checkpoint, error, size)))
     return -1;
   size_t bytes[GEMMA4_SCRATCH], moe_bytes[GEMMA4_MOE_SCRATCH];
-  gemma4_scratch_sizes(&g, (uint32_t)k, o->capacity, o->copy_gram ? COPY_LIMIT : 0, bytes);
+  gemma4_scratch_sizes(&g, (uint32_t)k, o->capacity, checked, bytes);
   p->scratch = 0;
+  if (o->dflash_dir) {
+    gemma4_draft d;
+    qd_checkpoint *ck = open_draft(s, o->dflash_dir, &d, error, size);
+    if (!ck)
+      return -1;
+    qd_checkpoint_close(ck);
+    size_t draft[G4D_BUFFERS];
+    gemma4_draft_sizes(&d, checked, draft);
+    for (uint32_t i = 0; i < G4D_BUFFERS; ++i)
+      scratch(p, draft[i]);
+    // A GGUF file's checked rows run as a short prompt chunk.
+    int blocks = 0;
+    for (uint32_t i = 0; i < qd_checkpoint_count(s->checkpoint); ++i)
+      blocks |= qd_checkpoint_tensor(s->checkpoint, i)->dtype >= QD_TYPE_GGML;
+    if (blocks)
+      bytes[GEMMA4_PARTIAL] = gemma4_row_part_bytes(&g, o->capacity, checked + 1u);
+  }
   for (uint32_t i = 0; i < GEMMA4_SCRATCH; ++i)
     scratch(p, bytes[i]);
   if (g.enable_moe) {

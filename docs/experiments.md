@@ -2,6 +2,54 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Gemma 4's own draft models
+
+**Added** on December 29, 2026: Google's `gemma-4-*-it-assistant` as a [draft model](google-models.md#draft-model) for all five sizes, from GGUF (`mtp-gemma-4-*.gguf` in Q8_0) or safetensors. `quench serve` uses it unasked for GGUF targets, which wrote 44 to 71% more tokens a second. For MLX targets it is an option.
+
+48 GiB M5 Max. Prompts: a review of a document (1,458 IDs), code (34), prose (22) and math with thinking (59); the 31B ran the first two, the 12B and 26B-A4B from MLX the first three. The two rows marked * ran later, with the step costs that are built in; the others used costs measured in the same run. Each reply was written with no drafts, with copies only and with the draft model and copies, alternating in one process. Tokens per second over all prompts:
+
+| Target, IDs per reply | Greedy: none / copies / draft | Sampled: none / copies / draft | Accepted, greedy; sampled |
+| --- | ---: | ---: | ---: |
+| E2B GGUF*, 160 | 151.1 / 153.4 / 228.6 | 145.2 / 144.8 / 208.6 | 281 of 466; 253 of 464 |
+| E4B GGUF, 160 | 94.9 / 95.5 / 158.7 | 93.0 / 92.9 / 151.0 | 340 of 583; 323 of 572 |
+| 12B GGUF, 112 | 48.3 / 46.4 / 77.2 | 47.9 / 47.6 / 74.3 | 266 of 381; 253 of 390 |
+| 26B-A4B GGUF, 128 | 86.3 / 89.6 / 147.4 | 86.4 / 86.2 / 138.5 | 327 of 496; 316 of 489 |
+| 31B GGUF, 64 | 21.7 / 20.1 / 33.1 | 21.2 / 20.7 / 33.2 | 68 of 93; 70 of 105 |
+| E2B MLX, 160 | 226.6 / 223.1 / 236.4 | 229.2 / 214.6 / 239.3 | 156 of 328; 204 of 417 |
+| E4B MLX*, 128 | 89.3 / 88.9 / 97.7 | 91.3 / 91.9 / 105.2 | 125 of 228; 167 of 331 |
+| 12B MLX, 96 | 60.5 / 59.2 / 66.7 | 59.9 / 58.4 / 62.6 | 104 of 193; 114 of 243 |
+| 26B-A4B MLX, 96 | 133.2 / 129.7 / 128.5 | 122.9 / 128.0 / 128.0 | 124 of 212; 81 of 143 |
+
+These are single runs. With nothing to copy, a reply with copies does the work of a plain one, and the two differed by up to 13%, so the MLX totals are close to the noise. Prose gained least: 92.9 to 121.5 on E4B GGUF, 147 to 145 on E2B GGUF and 246 to 237 on E2B MLX. Greedy, E4B MLX gained on math only (79 to 213) and lost 6 to 15% on the others. The largest loss was the review on the 26B-A4B MLX, 130 to 107. The prompts have almost nothing to copy (7 IDs in all), so they don't show what copies add.
+
+**The formats differ in what a checked block costs.** Milliseconds:
+
+| Target | Plain step | 2 / 3 / 5 / 8 rows | 1 / 2 / 4 / 7 draft steps |
+| --- | ---: | ---: | ---: |
+| E2B GGUF | 5.20 | 5.29 / 5.52 / 6.81 / 9.93 | 0.47 / 0.82 / 1.43 / 2.37 |
+| E4B GGUF | 8.91 | 9.09 / 9.35 / 11.59 / 18.64 | 0.47 / 0.84 / 1.49 / 2.42 |
+| 12B GGUF | 19.75 | 18.63 / 23.40 / 33.34 / 51.02 | 1.31 / 2.45 / 4.69 / 7.89 |
+| 26B-A4B GGUF | 9.99 | 11.26 / 12.33 / 15.22 / 21.77 | 1.22 / 2.20 / 4.31 / 7.35 |
+| 31B GGUF | 43.71 | 47.03 / 78.58 / 102.83 / 152.01 | 1.41 / 2.79 / 5.51 / 9.09 |
+| E2B MLX | 4.25 | 8.17 / 8.95 / 9.43 / 9.99 | 0.45 / 0.95 / 1.70 / 2.79 |
+| E4B MLX | 10.08 | 14.86 / 16.04 / 16.62 / 17.09 | 0.50 / 1.04 / 1.63 / 2.98 |
+| 12B MLX | 16.72 | 29.90 / 35.70 / 39.40 / 37.34 | 1.25 / 2.22 / 4.34 / 7.89 |
+| 26B-A4B MLX | 7.38 | 11.53 / 12.42 / 14.90 / 19.32 | 1.21 / 2.23 / 4.27 / 7.34 |
+
+The [decode kernels](google-models.md#decode-kernels) make a plain MLX step fast, and a second row makes it 1.5 to 1.9 times as long. A GGUF target has no such kernels and a second row costs it little. The number of tokens to draft comes from a line fitted to these times. For E2B GGUF and E4B MLX the engine still has the estimates that they were timed with. In plain steps for a draft, a row and a block, those are 0.09, 0.18 and 0 against 0.06, 0.15 and 0 measured, and 0.09, 0.065 and 0.95 against 0.04, 0.033 and 0.50. The engine therefore drafts less there than it should. With the built-in costs, E4B GGUF went from 88.1 to 146.5 greedy and 88.9 to 140.9 sampled, and the 12B GGUF on two prompts from 48.7 to 74.4 and 47.3 to 74.0.
+
+**Correctness.** All 64 greedy and sampled replies in the table had the IDs of plain decoding, and so did 12 more of the second run. On E2B MLX and E4B GGUF, so did 12 replies each with reuse, parking, pausing, a full context and a wrapped sliding window, also with at most three drafts and no copies. `quench-server` gave four equal replies each with E4B and 12B GGUF, one of them about a picture. A sampled reply draws once per token from Gemma's own scores and keeps a draft only if it is the drawn token, so its distribution can't change. Without a draft model, E2B MLX and E4B GGUF gave the same IDs with the same scratch memory as `47588f8b`, at 230 against 230 tokens/s and 105 against 104.
+
+**The draft against 32 bits.** A NumPy program repeated four draft steps for each target from the same caches and hidden rows. The first choice was equal in 35 of 36 steps. The other, on E2B, was a tie within 0.014. Scores were off by 0.05 to 0.16 rms with the larger drafts and 0.15 to 0.82 with those of E2B and E4B.
+
+Tried on E2B on the CPU in 32 bits and left out:
+
+- **The cluster head** in Google's files for E2B and E4B. At least one and two drafts were accepted in 49 and 24% of places in prose, against 51 and 24% with the full head; in code 73 and 54% against 78 and 61%.
+- **4-bit drafts.** Accepted less often than 8-bit ones: in code 73 / 47 / 33 / 27% for at least one to four drafts against 80 / 63 / 50 / 47%. 8 bits gave the acceptance of BF16.
+- **Gemma's hidden row before its last norm** as the draft's input. Clearly worse.
+
+Not run: the 31B from MLX, a target with 8-bit weights, and any Mac but the M5 Max.
+
 ## Dory2.0 on NVIDIA's NVFP4 files
 
 **Built.** [Dory2.0](dory2.md) loads NVIDIA's NVFP4 checkpoint directly. December 29, 2026,
@@ -221,6 +269,161 @@ are decoded IDs per second and accepted drafts.
 - **A GGUF bug, now fixed.** The same test stopped on the IQ2_S file with "no finite logit", with and without drafts. When the last chunk of a prompt had 9 to 16 tokens, the kernel for that many packed rows wrote GDP projections to the wrong places, because it has no output stride. Replies to such prompts were wrong or failed in 0.4.0 and 0.4.1. They now use the tile for longer chunks.
 - **GGUF reuse gives the same IDs, not always the same scores.** With the fix, every reused reply on the IQ2_S file had the IDs of a fresh one. In nine comparisons the final BF16 logits differed, the same nine with three drafts and with none, so the drafts don't cause it. [As recorded before](#december-26-2026-nemochonk-nano-gguf-companions), scores of packed rows depend on where the prompt is split, because short chunks take other kernels. The [streaming test](../tests/nemochonk_gguf_stream_test.py), which keeps the splits the same, still matched exactly.
 - **Not tried: copies first, then the head.** `--nemo-mtp` turns copied drafts off. Copying was twice as fast on the file copies, and the head was faster on the other two replies.
+
+## Lean proofs with one retry
+
+**Measured December 29, 2026 on a 48 GiB M5 Max.** The
+[100-task evaluation](evaluation.md#lean-proof-tasks) uses selected
+`ForMathlib` proofs from GLN. A pass requires Lean to accept a completion
+of the given statement. The score says nothing about the project's main
+conjectures. Forty tasks are easy completions, 30 intermediate, 20 repairs
+and 10 long dependency contexts. Of the 100, 41 ask for the ending of a
+partially supplied proof.
+
+| Initial configuration | First pass | With feedback | HTTP seconds, first → total | Output tokens, first → total | Lean seconds, first → total |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen3.8 27B 4-bit | 22 | 27 | 176.1 → 322.6 | 2,684 → 5,561 | 19.3 → 34.3 |
+| Glimmer 30B Quench4 | 13 | 16 | 387.9 → 772.5 | 18,443 → 35,067 | 29.3 → 54.6 |
+| Qwen4 35B oQ4 MTP | 5 | 9 | 51.9 → 96.8 | 7,201 → 13,932 | 31.4 → 42.9 |
+| Gemma 4 26B 4-bit | 5 | 6 | 39.0 → 74.5 | 4,476 → 8,851 | 38.7 → 54.2 |
+
+One retry per miss added 13 passes from 355 requests across the four
+runs. Each retry received the previous answer and a diagnostic, including
+an explicit failure reason for a truncated or empty answer. In the first
+round, Qwen3.8 hit its token cap 8 times, Gemma 27 times, Qwen4 55 times
+and Glimmer 86 times. Glimmer spent 17,814 of 18,443 output tokens on
+reasoning. It returned no answer text 82 times, yet solved 13 of the 14
+tasks that stopped normally. A truncated reply never earned credit.
+
+### Paired trials
+
+For Qwen4 and Qwen3.8, use the first eight easy, six intermediate, four repair and two long
+tasks by ID, in manifest order. This gives 11 calibration and nine
+held-out tasks grouped by source file. The order was fixed before grading.
+Controls ran before the alternatives on the first pass and after them on
+the repeat. Each run starts a fresh process. Repeated greedy outputs on
+the same problems do not increase the number of independent problems.
+
+**Qwen4.** Keep low effort as an opt-in Lean setting. At the same 96-token
+cap, `--effort low --reasoning-budget 32` solved 6/20 twice against 1/20
+with reasoning off, in about 10.7 seconds each. Raising only the cap to
+256 tokens still solved 1/20, in 17.6 and 17.3 seconds. Switching KV from
+BF16 to Q8 changed 16/20 outputs, retaining the same one pass. K8V4
+changed 18 and lost that pass. DFlash2 in place of MTP changed seven and
+kept the one pass.
+
+The effort result prompted a second comparison using all 100 tasks,
+including the original 20. The first control is the original `q4` run.
+Both full repeats gave the same scores and output IDs within each setting.
+
+| Qwen4, 100 tasks | Passes | Truncations | Output tokens | HTTP seconds, run 1 / 2 |
+| --- | ---: | ---: | ---: | ---: |
+| Reasoning off | 5 | 55 | 7,201 | 51.91 / 66.77 |
+| Low, budget 32 | 21 | 20 | 6,362 | 53.03 / 57.22 |
+
+Low gained 18 proofs but lost `repair-10` and `intermediate-24` (paired
+two-sided McNemar p = 0.00040, exploratory). Calibration improved from
+2/69 to 16/69 and held-out files from 3/31 to 5/31. Both losses were
+on held-out files. The comparator therefore retained the baseline. The
+full run overlaps the initial selection, so it is not an independent
+replication on new problems.
+
+**Qwen3.8.** On the 20-task set, DFlash2 and the 4-bit control with copy
+drafts solved the same seven tasks. Request times were 32.13 vs 36.58
+and 24.84 vs 29.04 seconds. One output differed both times. The second
+held-out comparison saved only 1.8%, below the 5% threshold. IQ3_S
+solved four, losing three, and changed 16 outputs. These are different
+checkpoint formats and files. The comparison cannot isolate bit width.
+
+**Glimmer.** With the remaining window time, take the first two easy,
+two intermediate, one repair and one long task in manifest order. Quench4
+and INT4 with BF16 prefill each solved 1/6. Raising the Quench4 token
+cap from 192 to 384 solved 2/6, as did switching INT4 to INT8 prefill
+at the original cap. The second INT4 control incurred 16,489 swapouts.
+Exclude it from speed claims. Six tasks provide too little evidence to
+recommend either setting. No trial changed a server or optimizer default.
+
+### Reproducing the Lean measurement
+
+The [Lean evaluation guide](evaluation.md#lean-proof-tasks) covers corpus generation,
+checking, feedback and comparisons. The server and Metal library were built from
+`47588f8b` (unchanged at `8e0fef3e`). SHA-256 for the server was
+`69c04af1a4bb033d6b7262cb09af6c8ea6b280d8764b7ba59e8f927adb66b28a`
+and for the Metal library
+`d046f7d8a7888f949f568a56ef02687294c6b08bf05cdf780cb76e34c4c5a1d3`.
+The prepared 100-task file hashed to
+`8cf002db49f492fab566e86aeaa45d20ab4021e1d2387faea35bab52b182c627`.
+Lean 4.34.1 accepted all 100 references and rejected all 20 deliberately broken
+endings in 45.0 seconds with the pinned Mathlib on macOS 27.3.
+
+Start a fresh single-model server for each run with `--no-autotune --park 0
+--keep-warm 0 --capacity 16384 --chunk 2048` and a fresh `--record`
+directory. Send serial non-streamed requests in manifest order. Use seed 117,
+temperature 0, top-p 0.95, presence penalty 0 and the runner's family top-k.
+Glimmer requires reasoning, so it gets low effort and 192 tokens per request.
+The other baselines use effort none and 96 tokens. Tokenizers, live prefix
+reuse, model architectures and budgets differ. Use the within-model comparisons
+for tuning. None of these scores estimates a model's ceiling with longer answers.
+
+CSV request time covers the HTTP exchanges, including failures. It excludes
+loading, reading the recording, waiting in the build queue and running Lean.
+The `first_id_ms` column is a median from server logs rounded to 10 ms.
+Matched trials share offline grading costs across identical proofs.
+Use HTTP times for comparisons. The baseline and retry rows were graded
+separately, so their checking costs include separate imports.
+Footprint is the largest server sample at request boundaries, which can miss
+transient peaks and does not measure the total GPU allocation. The model
+fingerprint in recordings is supplemented by the full file pins below.
+
+The [run totals](../benchmarks/lean-runs-2026-12-29.csv) give per-category
+scores and solved IDs, completion tokens, prompt tokens reused, draft counts,
+timings and memory. Tags ending in `-r` total both attempts. For those rows
+the load, pressure, thermal and swap columns refer to the retry process.
+`glim-full` combines 94 completed requests from one window with the remaining
+six in the next. The prefix matched byte for byte. Load time includes both
+starts and the missing swap delta is left blank. The timed-out, unfinished
+request and downtime are excluded. A restart loses the live prefix cache,
+so this split run is for coverage only. The [paired results](../benchmarks/lean-pairs-2026-12-29.csv)
+separate changed output IDs from changed rendered prompts. Each output
+digest hashes Python's default JSON encoding of the ordered integer lists
+nested by task and attempt.
+
+The [weight pins](../benchmarks/lean-weights-2026-12-29.csv) hash the UTF-8
+encoding of Python `json.dumps(files, sort_keys=True)`, where `files` maps
+each top-level filename ending in `.json`, `.jinja`, `.safetensors`, `.gguf`
+or `.model` to its lowercase SHA-256 hex digest. Supply the matching DFlash2
+assistant to each Glimmer launch and the two Qwen DFlash2 alternatives.
+Otherwise use the built-in MTP head for Qwen4 or copy drafts for Gemma and
+Qwen3.8. Each selected checkpoint ran on the same build.
+
+For the full Qwen4 comparison, `q4-100` in the paired file refers to
+`q4` and `q4-100-b`. Elsewhere append `-a` and `-b` to the control
+and candidate names for the two runs. The controls and alternatives in
+each family ran in the order listed in the totals. All repeats
+within the same configuration had identical complete output ID sequences.
+The recorded host pressure was normal and thermal states were nominal
+or fair. Excluding the split run with no end sample for its first part,
+all measured swap deltas were zero except the INT4 repeat above.
+
+### Sharing offline checks
+
+On the same 300 first replies from Qwen4, Gemma and Qwen3.8, single-run
+grading used three Lean sessions. Pooling loaded Mathlib once and found
+291 distinct task, response and finish combinations. All 32 passes and
+268 misses agreed. After dropping only the timing of checking, derived
+elapsed time and `checker_copies`, Nano verified byte-identical records
+including diagnostics and generation data.
+
+| Offline path | Wall time | CPU | Peak RSS | Source tokens |
+| --- | ---: | ---: | ---: | ---: |
+| Separate | 89.59 s | 48.71 s | 5.75 GiB | 7,819 |
+| Pooled | 51.65 s | 37.59 s | 5.77 GiB | 8,760 |
+
+One observation for each path. Wall and CPU sum the separate jobs, RSS
+takes the maximum from macOS time. Source counts use cl100k_base on
+`lean_bench.py` and `lean_check.py`, plus `lean_grade.py` in the pooled
+case. The 42% wall-time reduction includes avoiding repeated imports.
+The trial did not isolate how much came from the nine duplicate checks.
 
 ## Qwen3.5 4B agent workflows
 

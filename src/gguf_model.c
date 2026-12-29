@@ -16,7 +16,8 @@
 static const qd_gguf_family *const k_families[] = {
     &qd_gguf_qwen3, &qd_gguf_qwen3moe, &qd_gguf_qwen35, &qd_gguf_qwen35moe,
     &qd_gguf_qwen3next, &qd_gguf_qwen4, &qd_gguf_muse_glimmer, &qd_gguf_nemochonk,
-    &qd_gguf_nemotron_h_moe, &qd_gguf_gemma4, &qd_gguf_inkling2};
+    &qd_gguf_nemotron_h_moe, &qd_gguf_gemma4, &qd_gguf_gemma4_draft,
+    &qd_gguf_inkling2};
 
 static int fail(char *error, size_t size, const char *format, ...) {
   if (size) {
@@ -63,24 +64,28 @@ static void part_name(char out[NAME_MAX + 1], const char *first, unsigned part, 
 }
 
 // Image projectors, imatrix files and drafts are often in the same folder.
-static int is_model(const char *directory, const char *file) {
+enum { ANOTHER_FILE, DRAFT_FILE, MODEL_FILE };
+static int kind_of(const char *directory, const char *file) {
   char path[PATH_MAX], ignored[1];
   snprintf(path, sizeof path, "%s/%s", directory, file);
   qg_file *g = qg_open(path, ignored, 0);
   if (!g)
-    return 1; // worth an error message
+    return MODEL_FILE; // worth an error message
   const qg_kv *type = qg_find_kv(g, "general.type");
   const char *architecture = qg_architecture(g);
-  int model = (!type || type->type != QG_META_STRING || !strcmp(type->val.str, "model")) &&
-              !(architecture && !strcmp(architecture, "dflash"));
+  int kind = type && type->type == QG_META_STRING && strcmp(type->val.str, "model") ? ANOTHER_FILE
+             : architecture && (!strcmp(architecture, "dflash") ||
+                                !strcmp(architecture, qd_gguf_gemma4_draft.architecture))
+                 ? DRAFT_FILE
+                 : MODEL_FILE;
   qg_close(g);
-  return model;
+  return kind;
 }
 
 int qd_gguf_find(const char *directory, char file[NAME_MAX + 1], char *error, size_t size) {
   DIR *d = opendir(directory);
   char other[NAME_MAX + 1] = "";
-  int found = 0;
+  int found = 0, kind = -1;
   if (size)
     error[0] = 0;
   for (struct dirent *e; d && (e = readdir(d));) {
@@ -89,10 +94,17 @@ int qd_gguf_find(const char *directory, char file[NAME_MAX + 1], char *error, si
     if (e->d_name[0] == '.' || n < 6 || strcmp(e->d_name + n - 5, ".gguf") || part > 1)
       continue;
     // Headers are long, so look into them only when there is a choice.
-    if (found == 1 && !is_model(directory, file))
-      found = 0;
-    else if (found && !is_model(directory, e->d_name))
-      continue;
+    // A draft counts when the folder has no model.
+    if (found) {
+      if (kind < 0)
+        kind = kind_of(directory, file);
+      int next = kind_of(directory, e->d_name);
+      if (next < kind)
+        continue;
+      if (next > kind || kind == ANOTHER_FILE)
+        found = 0;
+      kind = next;
+    }
     snprintf(found ? other : file, NAME_MAX + 1, "%s", e->d_name);
     ++found;
   }
@@ -632,7 +644,8 @@ int qd_gguf_list(const char *directory, qd_gguf_listing *out, char *error, size_
     status = fail(error, size, "out of memory");
   else if (!f)
     status = unknown_family(first, error, size);
-  else if (!layers || layers > 1024 || drafts >= layers || (drafts && !f->draft_layers))
+  else if (!layers || layers > 1024 ||
+           (!f->draft_model && (drafts >= layers || (drafts && !f->draft_layers))))
     status = fail(error, size, "%s: unexpected number of layers", file);
   if (opened)
     opened[0] = first;
@@ -662,7 +675,7 @@ int qd_gguf_list(const char *directory, qd_gguf_listing *out, char *error, size_
   if (!status) {
     qsort(l.sources, l.source_count, sizeof *l.sources, by_name);
     const qd_gguf_name *ln = f->layer_names_for ? f->layer_names_for(first) : f->layer_names;
-    status = list_names(&l, f, ln, layers, drafts);
+    status = list_names(&l, f, ln, layers, f->draft_model ? 0 : drafts);
   }
   free(l.sources);
   for (unsigned i = 0; opened && i < parts; ++i)

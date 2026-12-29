@@ -80,7 +80,7 @@ static int help(void) {
        "  --mtp DEPTH                    Draft with the model's own head; 0 is off. Leave it\n"
        "                                 out for the fastest setting: a DEPTH alone checks\n"
        "                                 drafts one at a time\n"
-       "  --dflash DIR                   Draft with a DFlash2 model\n"
+       "  --dflash DIR                   Draft with this draft model\n"
        "  --dflash-max-rows N            Most tokens checked per draft step\n"
        "  --copy-drafts [GRAM]           Draft by copying repeated text\n"
        "  --copy-limit N                 Most tokens copied per step\n"
@@ -405,7 +405,7 @@ int main(int argc, char **argv) {
           standalone_copy
               ? qd_engine_draft_mode(e)
               : (o.dflash_dir
-                     ? "dflash2"
+                     ? qd_family_draft(arch)
                      : (o.batch_verify ? "experimental_batch" : "single_row")),
           r.mtp[0], r.mtp[1], r.mtp[2], r.mtp[3]);
     if (has_draft && o.copy_gram)
