@@ -2,6 +2,7 @@
 #include "server_internal.h"
 #include "chat_grammar.h"
 #include "model_family.h"
+#include "provider_policy.h"
 #include "server_catalog.h"
 #include "server_embed.h"
 #include "server_lanes.h"
@@ -10,6 +11,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+// The same defaults drive all catalogs and the actual prompt. Do not
+// round an unsupported effort or mutate the underlying checkpoint options.
+uint32_t qs_reasoning_default(const config *cfg, const model_slot *m, qc_thinking *thinking) {
+  *thinking = m->thinking;
+  qd_reasoning_profile profile = qd_reasoning_for(m->arch, cfg->reasoning_budget);
+  return qc_set_default_effort(thinking, profile.effort) ? 0 : profile.limit;
+}
 
 static json_t *describe_model(server *s, const model_slot *m, const qs_model_plan *plan,
                               qs_list_format format) {
@@ -34,10 +43,12 @@ static json_t *describe_model(server *s, const model_slot *m, const qs_model_pla
     }
   }
   uint32_t capacity = m->chosen ? m->chosen : m->cache.capacity;
+  qc_thinking thinking;
+  uint32_t budget = qs_reasoning_default(s->cfg, m, &thinking);
   if (format == QS_LIST_OPENCODE)
-    return qs_opencode_model(m->name, capacity, flags, &m->thinking);
+    return qs_opencode_model(m->name, capacity, flags, &thinking);
   if (format == QS_LIST_CODEX)
-    return qs_codex_model(m->name, capacity, flags, &m->thinking);
+    return qs_codex_model(m->name, capacity, flags, &thinking);
   static const struct { uint32_t flag; const char *key;
   } features[] = {{QD_CAP_CHAT, "chat"},
                   {QD_CAP_SAMPLING, "sampling"},
@@ -101,13 +112,15 @@ static json_t *describe_model(server *s, const model_slot *m, const qs_model_pla
     json_object_set_new(meta, "recommended_context",
                         json_integer(qd_plan_recommended(m->arch, plan->max_fits, plan->max_tight,
                                                          &s->hardware)));
+  if (budget)
+    json_object_set_new(meta, "reasoning_budget", json_integer(budget));
   if (flags & QD_CAP_CHAT)
-    json_object_set_new(meta, "thinking", qc_thinking_quench(&m->thinking));
+    json_object_set_new(meta, "thinking", qc_thinking_quench(&thinking));
   return json_pack("{s:s,s:s,s:i,s:s,s:i,s:i,s:o*,s:o}", "id", m->name,
                    "object", "model", "created", 0, "owned_by", "quench",
                    "context_length", (int)capacity, "max_model_len", (int)capacity,
                    "reasoning",
-                   qc_thinking_json(&m->thinking), "quench", meta);
+                   qc_thinking_json(&thinking), "quench", meta);
 }
 
 json_t *model_json(server *s, uint32_t i, qs_list_format format) {

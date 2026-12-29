@@ -239,6 +239,73 @@ are decoded IDs per second and accepted drafts.
 - **GGUF reuse gives the same IDs, not always the same scores.** With the fix, every reused reply on the IQ2_S file had the IDs of a fresh one. In nine comparisons the final BF16 logits differed, the same nine with three drafts and with none, so the drafts don't cause it. [As recorded before](#december-26-2026-nemochonk-nano-gguf-companions), scores of packed rows depend on where the prompt is split, because short chunks take other kernels. The [streaming test](../tests/nemochonk_gguf_stream_test.py), which keeps the splits the same, still matched exactly.
 - **Not tried: copies first, then the head.** `--nemo-mtp` turns copied drafts off. Copying was twice as fast on the file copies, and the head was faster on the other two replies.
 
+## Reasoning defaults for Lean
+
+**December 29, 2026, M5 Max with 48 GiB.** Compare stock `quench optimize
+MODEL --workload coding` (A) with the [Lean profile](commands.md#reasoning-defaults)
+(B). Send the same requests without effort or budget fields. Each cell gives
+first attempts only. Pass counts and token totals repeated exactly.
+
+| Model | Accepted, A → B | Output tokens, A → B | HTTP seconds A, runs 1 / 2 | HTTP seconds B, runs 1 / 2 |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen4 35B oQ4 | 1 → 22 of 100 | 9,592 → 6,403 | 56.01 / 73.04 | 55.11 / 67.63 |
+| Qwen3.8 27B 4-bit | 0 → 2 of 8 | 768 → 129 | 37.42 / 31.99 | 16.52 / 17.00 |
+| Glimmer 30B Quench4 | 0 → 1 of 4 | 768 → 724 | 17.26 / 18.41 | 37.46 / 36.61 |
+| Gemma 4 26B 4-bit | 0 → 0 of 20 | 824 → 824 | 9.27 / 9.03 | 9.11 / 9.21 |
+
+Qwen4 changed from high effort to low with a 32-token target. It spent
+3,419 tokens reasoning against 9,584 on A. Reasoning closed at a block
+boundary on all 100 requests. Truncations fell from 99 to 17. B gained 21
+proofs and lost none. Calibration went from 1/69 to 16/69 and held-out
+files from 0/31 to 6/31. The comparator retained A because the held-out
+baseline has no passes to price. These are the same tasks used for the
+[earlier trials](#lean-proofs-with-one-retry). The control here is the
+native high effort with DFlash2. The earlier control disabled reasoning
+and used MTP.
+
+Qwen3.8 went from xhigh to none. All eight A replies reached the output
+cap and all eight B replies finished below it. Glimmer went from xhigh
+to low. It took longer despite using fewer tokens. The server accepted
+540 copied tokens on A against 24 on B. Three of four B replies still
+hit the cap. Gemma already had reasoning off and matched every rendered
+prompt hash and output ID. Treat the three smaller samples as checks of
+behavior. The results support offering an opt-in profile for short proofs.
+They do not establish a general coding speedup or justify changing a
+default for other workloads.
+
+### Repeating the optimizer comparison
+
+Use the [same corpus and weight pins](#reproducing-the-lean-measurement)
+with stock `0fc31a53` (identical engine and CLI sources at `1146bfc2`) and
+candidate `158a1edc`. Run the table in order, each row A1, B1, B2, A2 in
+fresh processes. Keep `QUENCH_OTHER_APPS_GIB=16` on the command printer
+only and select `--capacity 16384`. Run the printed command on a free
+loopback port with normal host memory checks, `--model-name` set to the
+folder name, `--no-autotune --park 0 --keep-warm 0 --chunk 2048` and a
+fresh `--record` directory. Both arms used BF16 KV and prefill, Qwen4's
+r12 DFlash2 draft, and copy drafts elsewhere. Use the same sampling and
+[Lean runner](evaluation.md#lean-proof-tasks) as below, with 96 output
+tokens (192 on Glimmer). In manifest order take the first 4/2/1/1 tasks
+by category for Qwen3.8, 1/1/1/1 for Glimmer and 8/6/4/2 for Gemma
+(easy, intermediate, repair, long). No retries.
+
+The [16 runs](../benchmarks/optimize-lean-2026-12-29.csv) hash the exact
+newline-delimited request bytes. Each trace digest hashes compact JSON of
+`[prompt_hash, output_ids]` pairs nested by task and attempt. All repeats
+matched within each arm. HTTP time excludes launch and checking. Server
+time includes startup and trace collection through the final request.
+CPU time and peak RSS come from reaping that server. Footprint is the
+largest pre/post-request reading. Pressure stayed normal at the sampled
+boundaries and swapouts stayed at zero. Thermal state went from nominal
+to fair during B1 on Qwen4 and stayed fair. The window ran for 546.8 s.
+Pooled grading took 45.3 s for 228 distinct combinations across 528
+requests. The CSV divides shared check time among identical attempts.
+
+All 12 legacy workload plans across these checkpoints matched after
+normalizing the executable path and fixing the other-app estimate at
+zero. Nanolize 1.1 counted 75,650 → 77,113 cl100k_base tokens across
+the 12 changed C sources and headers.
+
 ## Lean proofs with one retry
 
 **Measured December 29, 2026 on a 48 GiB M5 Max.** The

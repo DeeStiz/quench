@@ -432,6 +432,53 @@ class CliTests(unittest.TestCase):
         self.quench("optimize", "short", "--workload", "chat", "--capacity", "2000000", status=1)
         self.assertFalse(self.log.exists())
 
+    def test_optimize_lean_and_reasoning_overrides(self):
+        self.env["QUENCH_OTHER_APPS_GIB"] = "0"
+        served = []
+        for name, config, detail in (("Qwen4-tiny", plans.qwen4_config(), "target 32 reasoning tokens"),
+                                     ("Glimmer", plans.GLIMMER, "no numeric cutoff")):
+            model = self.models / name
+            plans.write_model(model, config, plans.TENSORS)
+            args = ("optimize", name, "--capacity", "4096", "--port", "8976", "--workload")
+            base = [str(self.bin / "quench-server"), str(model), "--capacity", "4096",
+                    "--kv-cache", "bf16", "--explain", "--port", "8976"]
+            coding = ["--early-prefix-mark"]
+            if name == "Glimmer":
+                coding.append("--defer-opencode-background")
+            for work in ("chat", "coding", "long-context"):
+                plan = self.quench(*args, work)
+                self.assertEqual(shlex.split(plan.stdout), base + (coding if work == "coding" else []))
+                self.assertNotIn("Reasoning:", plan.stderr)
+
+            # The alias must use coding's automatic context sizing too.
+            auto = ("optimize", name, "--workload")
+            lean = self.quench(*auto, "lean")
+            self.assertEqual(lean.stdout, self.quench(*auto, "coding", "--reasoning-budget", "auto").stdout)
+            self.assertIn(detail, lean.stderr)
+            options = [((), "auto"), (("--reasoning-budget", "unlimited"), None)]
+            if name == "Qwen4-tiny":
+                options.extend((("--reasoning-budget", n), n) for n in ("1", "1048576"))
+            for flags, budget in options:
+                cmd = shlex.split(self.quench(*args, "lean", *flags).stdout)
+                self.assertEqual(cmd, base + (["--reasoning-budget", budget] if budget else []) + coding)
+                self.quench(*args, "lean", *flags, "--serve", STUB_ARGS_ONLY="1")
+                served.append(cmd[1:])
+        self.assertEqual(self.records("args"), served)
+
+    def test_optimize_rejects_invalid_reasoning_before_launch(self):
+        plans.write_model(self.models / "Qwen4-tiny", plans.qwen4_config(), plans.TENSORS)
+        flags = ("--workload", "lean", "--capacity", "4096", "--serve", "--reasoning-budget")
+        for values in [(), ("",), ("0",), ("-1",), ("+7",), ("3.5",), ("32x",), ("1048577",),
+                       ("steps",), ("auto", "--reasoning-budget", "1"),
+                       ("unlimited", "--reasoning-budget", "auto")]:
+            with self.subTest(values=values):
+                self.quench("optimize", "Qwen4-tiny", *flags, *values, status=2, STUB_ARGS_ONLY="1")
+        for name, config in (("Glimmer", plans.GLIMMER), ("short", plans.QWEN35)):
+            plans.write_model(self.models / name, config, plans.TENSORS)
+            result = self.quench("optimize", name, *flags, "32", status=2, STUB_ARGS_ONLY="1")
+            self.assertIn("requires Qwen4", result.stderr)
+        self.assertFalse(self.log.exists())
+
     def test_serve_passes_options(self):
         r = self.quench("serve", "publisher/nested", "--dry-run", "--no-draft", "--port", "9", "--bulk-copy")
         self.assertEqual(r.stdout.split(), [str(self.bin / "quench-server"),

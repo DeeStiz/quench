@@ -16,6 +16,7 @@ typedef struct {
   int messages_api; // clients may send a budget without knowing the model
   int adaptive, steps; // server defaults
   int explicit_effort, thinking;
+  uint32_t default_limit; // soft target only if the client omitted all thinking controls
 } qc_budget_options;
 
 typedef struct {

@@ -52,7 +52,8 @@ def same_active(a, b):
     # The catalog also contains host memory estimates, which can change on restart.
     return (all(a.get(k) == b.get(k) for k in ("id", "context_length", "max_model_len"))
             and all(a["quench"].get(k) == b["quench"].get(k) for k in (
-                "architecture", "kv_cache", "prefill", "draft_mode", "dflash_max_rows", "thinking")))
+                "architecture", "kv_cache", "prefill", "draft_mode", "dflash_max_rows",
+                "thinking", "reasoning_budget")))
 
 
 def read_tasks(args):

@@ -128,6 +128,10 @@ class LeanBench(unittest.TestCase):
         self.cli("context", "retry", "--record-dir", str(self.folder), source="first", exit_code=3)
         self.assertEqual(len(self.sent), 1)
         self.active["context_length"] = 8192
+        self.active["quench"]["reasoning_budget"] = 32
+        self.cli("budget", "retry", "--record-dir", str(self.folder), source="first", exit_code=3)
+        self.assertEqual(len(self.sent), 1)
+        del self.active["quench"]["reasoning_budget"]
         self.record = self.folder / "quench-new.jsonl"
         self.engine["chunk"] = 1024
         self.cli("engine", "retry", "--record-dir", str(self.folder), source="first", exit_code=3)

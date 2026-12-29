@@ -104,6 +104,7 @@ typedef struct {
   // comments to a queued streaming client (0: none).
   uint32_t queue_depth;
   double queue_wait, queue_beat;
+  uint32_t reasoning_budget;
   int adaptive_reasoning, step_reasoning, compact_tools, early_mark, bulk_copy, defer_opencode;
   int preempt;
   double preempt_slice_s, preempt_max_gib;
@@ -209,6 +210,8 @@ int find_media_slot(const media_slot *slots, uint32_t count,
 
 // Model catalog and queue status HTTP handlers (server_catalog_http.c).
 typedef enum { QS_LIST_OPENAI, QS_LIST_OPENCODE, QS_LIST_CODEX } qs_list_format;
+// Effective default prompt and soft limit for an otherwise unconfigured request.
+uint32_t qs_reasoning_default(const config *cfg, const model_slot *model, qc_thinking *thinking);
 json_t *model_json(server *s, uint32_t i, qs_list_format format);
 json_t *discovered_json(server *s, const qs_entry *e, qs_list_format format);
 void list_models(server *s, connection *c, qs_list_format format);

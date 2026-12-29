@@ -311,6 +311,12 @@ use `--effort low --reasoning-budget 32 --max-tokens 96`. The reasoning
 budget is a soft limit. The server can finish a verification block before
 closing reasoning. Check the actual reasoning tokens in the response.
 
+To test [`quench optimize MODEL --workload lean`](commands.md#reasoning-defaults),
+start its printed command and omit both `--effort` and `--reasoning-budget`
+from `lean_bench.py`. The comparison records the server defaults separately
+from request fields. Declare `--vary default_effort` or `--vary default_budget`
+for each default that actually changed.
+
 For a second attempt, start a fresh server with the same settings. Run
 `--mode retry --input "$run/graded.jsonl"` with the model and port and a new
 output path. Give it the new recording and log paths. It reuses the original

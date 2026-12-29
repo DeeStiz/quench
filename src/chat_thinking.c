@@ -125,6 +125,21 @@ static const struct {
                {"high", QC_EFFORT_HIGH},     {"xhigh", QC_EFFORT_XHIGH},
                {"max", QC_EFFORT_XHIGH},     {"off", QC_EFFORT_OFF}};
 
+static int effort_level(const char *effort) {
+  for (size_t i = 0; effort && i < sizeof k_names / sizeof *k_names; ++i)
+    if (!strcasecmp(effort, k_names[i].name))
+      return k_names[i].level;
+  return -1;
+}
+
+int qc_set_default_effort(qc_thinking *k, const char *effort) {
+  int level = effort_level(effort);
+  if (level < 0 || !(k->levels & (1u << level)))
+    return -1;
+  k->standard = level;
+  return 0;
+}
+
 static const char *name_of(const qc_thinking *k, int level) {
   return level == QC_EFFORT_XHIGH && k->top ? k->top : k_names[level].name;
 }
@@ -177,10 +192,7 @@ int qc_effort_for(const qt_tokenizer *t, int enable_thinking, const char *effort
   qc_thinking k;
   if (qc_thinking_for(t, &k, error, size))
     return -1;
-  int level = -1;
-  for (size_t i = 0; effort && i < sizeof k_names / sizeof *k_names; ++i)
-    if (!strcasecmp(effort, k_names[i].name))
-      level = k_names[i].level;
+  int level = effort_level(effort);
   if (effort && level < 0)
     return qc_fail(error, size,
                    "unsupported reasoning_effort value: '%s', expected one of none, minimal, "

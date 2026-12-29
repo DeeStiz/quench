@@ -16,6 +16,17 @@ typedef enum {
   QD_MEDIA_GEMMA_BLOCKS = 1 // Gemma image/audio/video blocks (gemma_media.m)
 } qd_media_kind;
 
+// Optional defaults for short answers. Only a model with a safe reasoning
+// close token can set a numeric limit. A null effort retains the native prompt.
+typedef struct {
+  const char *effort;
+  uint32_t limit;
+} qd_reasoning_profile;
+
+#define QD_REASONING_AUTO UINT32_MAX
+int qd_parse_reasoning_budget(const char *text, uint32_t *out);
+qd_reasoning_profile qd_reasoning_for(qd_arch arch, uint32_t budget);
+
 // Server and generator behaviour per family. What a family can do is its
 // capability set in model_family.c; this table holds defaults and protocol
 // details only.
@@ -38,6 +49,7 @@ typedef struct {
   uint8_t auto_drafts;
   uint8_t supports_tuning;
   uint8_t supports_reasoning_budget;
+  qd_reasoning_profile short_answer;
   uint8_t supports_compact_tools;
   uint8_t supports_omlx_tool_desc;
   uint8_t supports_early_mark;

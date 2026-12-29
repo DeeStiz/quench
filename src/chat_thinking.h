@@ -20,6 +20,8 @@ typedef enum {
   QC_THINKS_LEVELS  // more than one level; off too if QC_EFFORT_OFF is one
 } qc_thinking_kind;
 
+// Return -1 without changing the default if the exact level is unavailable.
+int qc_set_default_effort(qc_thinking *k, const char *effort);
 qc_thinking_kind qc_thinking_kind_of(const qc_thinking *k);
 // "never", "always", "switch" or "levels".
 const char *qc_thinking_name(const qc_thinking *k);

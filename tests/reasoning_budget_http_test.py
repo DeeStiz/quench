@@ -88,8 +88,111 @@ def glimmer(binary, root):
         assert "reasoning_budget" not in r["request"] and r["output"] == ids
 
 
+def launch(binary, root, family, option, replies):
+    script = root / f"{family}-{option}.txt"
+    script.write_text("".join(",".join(map(str, row)) + "\n" for row in replies))
+    prompts = script.with_suffix(".prompts")
+    return Server(binary, root / family, "--reasoning-budget", option, token_ms=0,
+                  QUENCH_STUB_SCRIPT=str(script), QUENCH_STUB_PROMPTS=str(prompts)), prompts
+
+
+def catalog(server, budget):
+    status, models, _ = server.get("/v1/models")
+    assert status == 200, models
+    model, = [m for m in models["data"] if m["id"] == "stub"]
+    for entry in (model, server.get("/v1/models/stub")[1]):
+        assert entry["reasoning"]["default_effort"] == "low", entry
+        quench = entry["quench"]
+        assert quench["thinking"]["default"] == "low", quench
+        if budget is None:
+            assert "reasoning_budget" not in quench, quench
+        else:
+            assert quench["reasoning_budget"] == budget, quench
+
+
+def check_prompts(path, pattern, levels):
+    # Inspect the actual model instructions. Usage alone cannot tell if
+    # overriding the cap also restored the checkpoint's normal effort.
+    lines = path.read_text().splitlines()
+    assert len(lines) == len(levels), (len(lines), levels)
+    for line, level in zip(lines, levels):
+        prompt = bytes(i if i < 256 else 0 for i in map(int, line.split(",")))
+        assert (pattern % level).encode() in prompt, (level, prompt)
+
+
+THOUGHT = "abcdefghijklmnopqrstuvwxyz0123456789"
+
+
+def launch_qwen4(binary, root):
+    end, close = 258, 260
+    natural = [*THOUGHT.encode(), close, *b"17", end]
+    plain = [*b"17", end]
+
+    def forced(limit):
+        # The first ID after the budget is replaced by </think>.
+        return [*THOUGHT[:limit].encode(), ord("!"), *b"17", end]
+
+    for option, limit in (("auto", 32), ("3", 3)):
+        # Request fields take precedence over both parts of the launch default.
+        cases = [
+            ({}, "low", limit),
+            ({"chat_template_kwargs": {"preserve_thinking": False}}, "low", limit),
+            ({"reasoning_budget": 2}, "high", 2),
+            ({"reasoning_budget": "unlimited"}, "high", 0),
+            ({"reasoning_effort": "low"}, "low", 0),
+            ({"enable_thinking": True}, "high", 0),
+            ({"chat_template_kwargs": {"reasoning_effort": "xhigh"}}, "xhigh", 0),
+            ({"chat_template_kwargs": {"enable_thinking": False}}, "off", 0),
+        ]
+        replies = [forced(n) if n else plain if effort == "off" else natural
+                   for _, effort, n in cases]
+        server, prompts = launch(binary, root, "qwen4", option, replies + [natural, natural])
+        with server as s:
+            catalog(s, limit)
+            for fields, effort, n in cases:
+                st, _, data, _ = s.post("/v1/chat/completions", chat("hello", 256, **fields))
+                assert st == 200, (fields, data)
+                message = data["choices"][0]["message"]
+                assert message["content"] == "17", (fields, message)
+                expected = "" if effort == "off" else THOUGHT[:n or None]
+                assert (message.get("reasoning_content") or "") == expected, (fields, message)
+                usage = data["usage"]
+                assert usage["completion_tokens_details"]["reasoning_tokens"] == len(expected), usage
+                if n or "reasoning_budget" in fields:
+                    assert usage["quench_reasoning"] == {"budget": n, "closed": bool(n)}, usage
+                else:
+                    assert "quench_reasoning" not in usage, usage
+
+            body = chat("hello", 256, output_config={"effort": "high"})
+            st, _, data, _ = s.post("/v1/messages", body)
+            assert st == 200 and data["content"][0]["thinking"] == THOUGHT, data
+            body = dict(model="stub", input="hello", max_output_tokens=256, reasoning={"effort": "xhigh"})
+            st, _, data, _ = s.post("/v1/responses", body)
+            assert st == 200 and data["usage"]["output_tokens_details"]["reasoning_tokens"] == len(THOUGHT), data
+        check_prompts(prompts, "Reasoning effort is set to %s.",
+                      [effort for _, effort, _ in cases] + ["high", "xhigh"])
+
+
+def launch_glimmer(binary, root):
+    start, message, end, close = 258, 259, 260, 261
+    ids = [*b" to=self", message, *THOUGHT.encode(), close, start, *b"assistant to=user", message, *b"17", end]
+    server, prompts = launch(binary, root, "glimmer", "auto", [ids] * 3)
+    with server as s:
+        catalog(s, None)
+        st, _, data, _ = s.post("/v1/chat/completions", chat("hello", 256, reasoning_budget=1))
+        assert st == 400 and "reasoning_budget" in data["error"]["message"], data
+        for fields in ({}, {"reasoning_effort": "medium"}, {"enable_thinking": True}):
+            st, _, data, _ = s.post("/v1/chat/completions", chat("hello", 256, **fields))
+            assert st == 200 and "quench_reasoning" not in data["usage"], data
+            msg = data["choices"][0]["message"]
+            assert msg["reasoning_content"] == THOUGHT and msg["content"] == "17", msg
+    check_prompts(prompts, "Reasoning strength: %s.", [8, 32, 512])
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         qwen4(sys.argv[1], Path(directory))
         glimmer(sys.argv[1], Path(directory))
+        launch_qwen4(sys.argv[1], Path(directory))
+        launch_glimmer(sys.argv[1], Path(directory))
     print("Qwen4 reasoning limits, natural stops and Glimmer effort controls passed")

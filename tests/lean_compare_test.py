@@ -58,6 +58,22 @@ class CompareTest(unittest.TestCase):
             lc.compare([(a, b)])
         lc.compare([(a, b)], ["dflash_max_rows"])
 
+    def test_reasoning_defaults(self):
+        a, b = rows(2), rows(1, 2)
+        for run, effort in ((a, "high"), (b, "low")):
+            for row in run.values():
+                row["active"]["quench"]["thinking"] = dict(default=effort)
+        with self.assertRaises(ValueError):
+            lc.compare([(a, b)])
+        lc.compare([(a, b)], ["default_effort"])
+        for row in b.values():
+            row["active"]["quench"]["reasoning_budget"] = 32
+        with self.assertRaises(ValueError):
+            lc.compare([(a, b)], ["default_effort"])
+        out = lc.compare([(a, b)], ["default_effort", "default_budget"])
+        self.assertEqual([(s["default_effort"], s["default_budget"]) for s in out["settings"]],
+                         [("high", None), ("low", 32)])
+
     def test_parity(self):
         a, b = rows(2), rows(1, 2)
         b["1"]["attempts"][0]["output_ids"].pop()

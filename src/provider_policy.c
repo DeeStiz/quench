@@ -1,4 +1,36 @@
 #include "provider_policy.h"
+#include "engine.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+int qd_parse_reasoning_budget(const char *text, uint32_t *out) {
+  if (!text || !*text)
+    return -1;
+  if (!strcmp(text, "auto"))
+    *out = QD_REASONING_AUTO;
+  else if (!strcmp(text, "unlimited"))
+    *out = 0;
+  else {
+    if (text[strspn(text, "0123456789")])
+      return -1;
+    unsigned long n = strtoul(text, NULL, 10);
+    if (!n || n > QD_ENGINE_MAX_CAPACITY)
+      return -1;
+    *out = (uint32_t)n;
+  }
+  return 0;
+}
+
+qd_reasoning_profile qd_reasoning_for(qd_arch arch, uint32_t budget) {
+  const qd_provider_policy *pol = qd_provider_policy_for_arch(arch);
+  if (!budget || (budget != QD_REASONING_AUTO && !pol->supports_reasoning_budget))
+    return (qd_reasoning_profile){0};
+  qd_reasoning_profile profile = pol->short_answer;
+  if (budget != QD_REASONING_AUTO)
+    profile.limit = budget;
+  return profile;
+}
 
 static const qd_provider_policy k_fallback = {
     .arch = QD_ARCH_UNKNOWN,
@@ -17,6 +49,7 @@ static const qd_provider_policy k_fallback = {
 static const qd_provider_policy k_policies[] = {
     {
         .arch = QD_ARCH_QWEN4,
+        .short_answer = {"low", 32},
         .display_name = "Qwen4",
         .media_label = "images",
         .default_chunk = 2048,
@@ -91,6 +124,7 @@ static const qd_provider_policy k_policies[] = {
     },
     {
         .arch = QD_ARCH_QWEN35,
+        .short_answer = {"none", 0},
         .display_name = "Qwen3.5",
         .media_label = "images",
         .default_chunk = 2048,
@@ -116,6 +150,7 @@ static const qd_provider_policy k_policies[] = {
     },
     {
         .arch = QD_ARCH_GEMMA4,
+        .short_answer = {"none", 0},
         .display_name = "Gemma 4",
         .media_label = "media blocks",
         .default_chunk = 2048,
@@ -166,6 +201,7 @@ static const qd_provider_policy k_policies[] = {
         // Meta Muse Glimmer 1.5 (text engine): sampling defaults from
         // generation_config.json / model card (T=1.0, top_p=0.95, top_k=64).
         .arch = QD_ARCH_MUSE_GLIMMER,
+        .short_answer = {"low", 0},
         .display_name = "Muse Glimmer 1.5",
         .prefill_progress_sse = 1,
         .media_label = "images",
