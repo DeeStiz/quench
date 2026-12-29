@@ -439,6 +439,14 @@ uint32_t qd_plan_default_capacity(qd_arch arch, const char *directory,
   return tune_context(hw->memory, hw->working_set, weights + draft, (tune_options){0});
 }
 
+uint32_t qd_plan_recommended(qd_arch arch, uint32_t fits, uint32_t tight, const qd_hardware *hw) {
+  const qd_provider_policy *pol = qd_provider_policy_for_arch(arch);
+  qd_gpu_support gpu;
+  qd_hardware_support(hw, &gpu);
+  uint32_t best = gpu.tuned && pol->long_context ? pol->long_context : pol->default_capacity;
+  return (uint32_t)qd_min64(best, fits ? fits : tight);
+}
+
 uint32_t qd_plan_position_limit(const qd_plan_context *c, uint32_t *model) {
   return qd_config_positions(c->config, model);
 }

@@ -297,7 +297,23 @@ static void default_capacity(void) {
          long_context);
 }
 
+static void suggested(void) {
+  qd_hardware m5 = {.memory = 48 * GIB, .working_set = 37 * GIB, .apple_family = 10, .unified = 1};
+  qd_hardware m3 = m5;
+  m3.apple_family = 9;
+  // What reads in reasonable time, unless less fits.
+  assert(qd_plan_recommended(QD_ARCH_QWEN4, 1048576, 1048576, &m5) == 262144);
+  assert(qd_plan_recommended(QD_ARCH_QWEN4, 100352, 300032, &m5) == 100352);
+  assert(qd_plan_recommended(QD_ARCH_QWEN4, 0, 30720, &m5) == 30720);
+  assert(!qd_plan_recommended(QD_ARCH_QWEN4, 0, 0, &m5));
+  assert(qd_plan_recommended(QD_ARCH_QWEN4, 1048576, 1048576, &m3) == 65536);
+  assert(qd_plan_recommended(QD_ARCH_NEMOTRON_H, 1048576, 1048576, &m5) == 131072);
+  assert(qd_plan_recommended(QD_ARCH_MUSE_GLIMMER, 1048576, 1048576, &m5) == 65536);
+  assert(qd_plan_recommended(QD_ARCH_QWEN3, 40960, 40960, &m5) == 32768);
+}
+
 int main(void) {
+  suggested();
   assert(!qd_plan_has_arch(QD_ARCH_UNKNOWN) && !qd_plan_has_arch((qd_arch)999));
   for (uint32_t i = 1; i < QD_ARCH_COUNT; ++i)
     assert(qd_plan_has_arch((qd_arch)i));

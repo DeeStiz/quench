@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -43,6 +44,88 @@ def load(server, name, expected=200):
         assert body["model"]["quench"]["active"], body
         assert body["model"]["id"] == name.removeprefix("quench/"), body
     return body
+
+
+def choose(server, name, context, expected=200):
+    status, _, body, _ = server.post("/v1/models/load", {"model": name, "context_length": context})
+    assert status == expected, (status, body)
+    if status == 200:
+        listed = server.get(f"/v1/models/{name}")[1]
+        assert listed["context_length"] == body["model"]["context_length"], (listed, body)
+    return body
+
+
+def contexts(server):
+    """A client chooses how much context a model has, until the server restarts."""
+    own = {name: server.get(f"/v1/models/{name}")[1] for name in ("stub", "one")}
+    fits = own["one"]["quench"]["memory"]["max_capacity_fits"]
+    suggested = own["one"]["quench"]["recommended_context"]
+    assert 0 < suggested <= fits, own
+    for name in ("one", "stub"):  # a discovered model and the primary
+        load(server, name)
+        got = choose(server, name, 20480)
+        assert got["changed"] and got["model"]["context_length"] == 20480, got
+        assert "warning" not in got, got
+        assert not choose(server, name, 20480)["changed"]
+    # Choices outlast a switch, also one that a chat request makes.
+    for name in ("one", "stub"):
+        assert server.get(f"/v1/models/{name}")[1]["context_length"] == 20480
+        assert load(server, name)["model"]["context_length"] == 20480
+    long = [dict(role="user", content="a" * 30000)]
+    status, _, reply, _ = server.post("/v1/chat/completions",
+                                     {**chat("", 3), "model": "stub", "messages": long})
+    assert status == 400 and reply["error"]["code"] == "context_length_exceeded", reply
+    choose(server, "stub", 40960)
+    status, _, reply, _ = server.post("/v1/chat/completions",
+                                     {**chat("", 3), "model": "stub", "messages": long})
+    assert status == 200, reply
+    got = choose(server, "one", "max")
+    assert got["model"]["context_length"] == fits, (got, fits)
+    assert ("warning" in got) == (fits > suggested), got
+    # A refused choice leaves the model as it was.
+    for bad in (0, 1023, -5, 1.5, True, None, "most", [4096], 262145):
+        choose(server, "one", bad, 400)
+    assert server.get("/v1/models/one")[1]["context_length"] == fits
+    assert "maximum of 262144" in choose(server, "one", 262145, 400)["error"]["message"]
+    for name, was in own.items():
+        assert choose(server, name, "auto")["model"]["context_length"] == was["context_length"]
+    status, _, body, _ = server.post("/v1/models/load", {"model": "one", "capacity": 4096})
+    assert status == 400, body
+
+
+def refused_contexts(root):
+    """A context that does not open leaves the model running at the one before."""
+    with Server(mp.RUNNER, root / "primary", "--models-dir", str(root),
+                QUENCH_STUB_MAX_CAPACITY="100000") as server:
+        wait_for(server, ids(server) | {"one"})
+        for name, own in (("stub", 8192), ("one", 65536)):
+            load(server, name)
+            choose(server, name, 20480)
+            for word in (150000, "max"):
+                choose(server, name, word, 500)
+                now = server.get(f"/v1/models/{name}")[1]
+                assert now["context_length"] == 20480 and now["quench"]["active"], now
+                status, _, reply, _ = server.post("/v1/chat/completions",
+                                                 {**chat("test", 3), "model": name})
+                assert status == 200, reply
+            choose(server, name, "auto")
+            assert server.get(f"/v1/models/{name}")[1]["context_length"] == own
+
+
+def busy_mac(root):
+    """Other apps' memory stops a client from choosing more context, not less."""
+    if sys.platform != "darwin":
+        return
+    with Server(mp.RUNNER, root / "primary", "--models-dir", str(root),
+                QUENCH_OTHER_APPS_GIB="1000") as server:
+        wait_for(server, ids(server) | {"one"})
+        load(server, "one")
+        error = choose(server, "one", 131072, 503)["error"]
+        assert error["code"] == "insufficient_memory" and "other apps hold" in error["message"]
+        assert server.get("/v1/models/one")[1]["context_length"] == 65536
+        for context in (20480, "auto", "max"):
+            choose(server, "one", context)
+        assert server.get("/v1/models/one")[1]["context_length"] == 65536
 
 
 def run(base):
@@ -86,6 +169,8 @@ def run(base):
                             "--plan", "--plan-memory-gib", "1", "--plan-gpu-family", "10"],
                            check=True, capture_output=True, text=True)
     assert [m["id"] for m in json.loads(small.stdout)["models"]] == ["stub"]
+    refused_contexts(root)
+    busy_mac(root)
     with Server(mp.RUNNER, primary, *flags) as server:
         names = {"stub", "one", "private"}  # one of the two folders named private
         wait_for(server, names)
@@ -115,6 +200,8 @@ def run(base):
         assert load(server, "quench/one")["changed"]
         assert f"vendor/one park_bytes={8 << 30}\n" in server.log()
         assert not load(server, "one")["changed"]
+        contexts(server)
+        load(server, "one")
         # The offered copy goes, and the other takes over.
         assert server.log().count("two folders are named private") == 1, server.log()
         shutil.rmtree(root / "private")

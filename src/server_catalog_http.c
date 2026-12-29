@@ -35,10 +35,11 @@ static json_t *describe_model(server *s, const model_slot *m, const qs_model_pla
       flags &= ~QD_CAP_TOOLS;
     }
   }
+  uint32_t capacity = m->chosen ? m->chosen : m->cache.capacity;
   if (format == QS_LIST_OPENCODE)
-    return qs_opencode_model(m->name, m->cache.capacity, flags, &m->thinking);
+    return qs_opencode_model(m->name, capacity, flags, &m->thinking);
   if (format == QS_LIST_CODEX)
-    return qs_codex_model(m->name, m->cache.capacity, flags, &m->thinking);
+    return qs_codex_model(m->name, capacity, flags, &m->thinking);
   static const struct { uint32_t flag; const char *key;
   } features[] = {{QD_CAP_CHAT, "chat"},
                   {QD_CAP_SAMPLING, "sampling"},
@@ -95,12 +96,16 @@ static json_t *describe_model(server *s, const model_slot *m, const qs_model_pla
     json_object_set_new(meta, "memory", memory);
   if (plan && plan->planned && plan->plan.model_positions)
     json_object_set_new(meta, "model_max_context", json_integer(plan->plan.model_positions));
+  if (plan && plan->planned && plan->max_tight)
+    json_object_set_new(meta, "recommended_context",
+                        json_integer(qd_plan_recommended(m->arch, plan->max_fits, plan->max_tight,
+                                                         &s->hardware)));
   if (flags & QD_CAP_CHAT)
     json_object_set_new(meta, "thinking", qc_thinking_quench(&m->thinking));
   return json_pack("{s:s,s:s,s:i,s:s,s:i,s:i,s:o*,s:o}", "id", m->name,
                    "object", "model", "created", 0, "owned_by", "quench",
-                   "context_length", (int)m->cache.capacity, "max_model_len",
-                   (int)m->cache.capacity, "reasoning",
+                   "context_length", (int)capacity, "max_model_len", (int)capacity,
+                   "reasoning",
                    qc_thinking_json(&m->thinking), "quench", meta);
 }
 
@@ -110,14 +115,18 @@ json_t *model_json(server *s, uint32_t i, qs_list_format format) {
   int planned = s->plan_ready[i];
   if (planned)
     plan = s->plans[i];
+  model_slot m = s->cfg->models[i]; // a client can choose its context meanwhile
   pthread_mutex_unlock(&s->plan_lock);
-  return describe_model(s, &s->cfg->models[i], planned ? &plan : NULL, format);
+  return describe_model(s, &m, planned ? &plan : NULL, format);
 }
 
 json_t *discovered_json(server *s, const qs_entry *e, qs_list_format format) {
   model_slot m;
   discovered_slot(s->cfg, &m, e);
-  return describe_model(s, &m, &e->plan, format);
+  qs_model_plan plan = e->plan;
+  if (chosen_plan(s, &m, &plan))
+    m.chosen = plan.capacity;
+  return describe_model(s, &m, &plan, format);
 }
 
 static json_t *image_model_json(server *s, uint32_t i) {

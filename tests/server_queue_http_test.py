@@ -63,7 +63,7 @@ def write_model(root, kind="qwen3_5_text"):
 
 
 class Server:
-    def __init__(self, binary, model, *flags, token_ms=20):
+    def __init__(self, binary, model, *flags, token_ms=20, **env):
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             self.port = probe.getsockname()[1]
@@ -73,7 +73,7 @@ class Server:
             [binary, str(model), "--host", "127.0.0.1", "--port", str(self.port),
              "--model-name", "stub", "--keep-warm", "0", "--capacity", "8192", *flags],
             stdout=self.log_file, stderr=self.log_file,
-            env=dict(os.environ, QUENCH_STUB_TOKEN_MS=str(token_ms)))
+            env={**os.environ, "QUENCH_STUB_TOKEN_MS": str(token_ms), "QUENCH_OTHER_APPS_GIB": "0", **env})
         deadline = time.monotonic() + 60
         while "serving " not in self.log():
             if self.proc.poll() is not None or time.monotonic() > deadline:

@@ -13,6 +13,8 @@
 // the script that may stand there takes its place, then a stop ID or whatever
 // closes the reply.
 //
+// An engine with more context than QUENCH_STUB_MAX_CAPACITY, when set, does not open.
+//
 // Three more settings stand in for a slow or warm engine: QUENCH_STUB_OPEN_MS
 // is how long opening takes, QUENCH_STUB_PREFILL_MS how long each of the 100
 // chunks of a prompt takes, and QUENCH_STUB_REUSED how many IDs of it count as
@@ -128,7 +130,8 @@ qd_engine *qd_engine_open(const char *directory, const char *metallib,
   if (open_ms)
     fprintf(stderr, "stub: opening\n");
   rest_ms(open_ms);
-  qd_engine *e = calloc(1, sizeof *e);
+  long most = env_number("QUENCH_STUB_MAX_CAPACITY");
+  qd_engine *e = most && options->capacity > most ? NULL : calloc(1, sizeof *e);
   if (!e) {
     snprintf(error, error_size, "out of memory");
     return NULL;
