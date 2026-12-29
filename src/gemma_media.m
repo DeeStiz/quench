@@ -223,17 +223,19 @@ int qv_gemma_prepare(const qv_connector *c, const char *dir,
   if (k != n)
     goto done;
   if (c->ops->encode) {
-    qd_checkpoint *ck = qd_checkpoint_open(dir, error, size);
-    if (!ck)
+    qv_connector local = *c;
+    local.directory = dir;
+    qd_checkpoint *ck = c->mmproj ? NULL : qd_checkpoint_open(dir, error, size);
+    if (!ck && !c->mmproj)
       goto done;
     int bad = 0;
     for (uint32_t m_idx = 0; !bad && m_idx < v->count; ++m_idx)
-      bad = c->ops->encode(c, ck, &v->images[m_idx], e.raw[m_idx], c->metal,
+      bad = c->ops->encode(&local, ck, &v->images[m_idx], e.raw[m_idx], c->metal,
                            error, size);
     qd_checkpoint_close(ck);
     if (bad)
       goto done;
-  } else if (qv_gemma_project(dir, v, e.tokens.ids, e.raw, error, size)) {
+  } else if (qv_gemma_project(c, dir, v, e.tokens.ids, e.raw, error, size)) {
     goto done;
   }
   qt_ids_free(ids);

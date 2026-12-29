@@ -623,7 +623,7 @@ static int plan_with(qd_plan_context *c, const qd_plan_options *options, uint64_
     if (c->planner->runtime(&src, &s, p, error, size))
       return -1;
   }
-  p->total = p->weights + p->draft_weights + p->state + p->kv + p->scratch + p->experts;
+  p->total = p->weights + p->draft_weights + p->state + p->kv + p->scratch + p->media + p->experts;
   return 0;
 }
 

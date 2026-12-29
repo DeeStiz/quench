@@ -34,7 +34,7 @@ curl -sS http://127.0.0.1:8090/v1/embeddings \
 ## Image input
 
 Check `/v1/models` for `image_input` in each model's `quench.capabilities`.
-[Gemma 4](google-models.md#media-inputs) uses its Unified media projections on 12B (images, audio and video) and `gemma4_vit` for images on 26B-A4B and 31B. [NemoChonk Nano GGUF](nemochonk.md#gguf-companions) uses a Q8_0 or BF16 projector. Quench checks the configuration and vision tensor headers before advertising image support. Other connectors cover Qwen4 35B-A3B oQ4, Qwen3.5 0.8B, 4B and 9B, Qwen3.8 27B and [LFM3-VL](lfm3.md). Inkling-2 reads them with the MLX model or with a [GGUF companion](runtime.md#companions-of-inkling-2). Text-only exports and Nemotron cannot read images. Send image bytes in a user message.
+[Gemma 4](google-models.md#media-inputs) uses its Unified media projections on 12B (images, audio and video) and `gemma4_vit` for images on E2B, E4B, 26B-A4B and 31B. A GGUF model needs [its projector](google-models.md#image-projectors-for-gguf) for them. [NemoChonk Nano GGUF](nemochonk.md#gguf-companions) uses a Q8_0 or BF16 projector. Quench checks the configuration and vision tensor headers before advertising image support. Other connectors cover Qwen4 35B-A3B oQ4, Qwen3.5 0.8B, 4B and 9B, Qwen3.8 27B and [LFM3-VL](lfm3.md). Inkling-2 reads them with the MLX model or with a [GGUF companion](runtime.md#companions-of-inkling-2). Text-only exports and Nemotron cannot read images. Send image bytes in a user message.
 
 ```json
 {"messages":[{"role":"user","content":[

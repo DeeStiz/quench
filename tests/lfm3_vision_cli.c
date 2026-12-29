@@ -1,5 +1,5 @@
 // Encode raw RGBA pixels with a checkpoint's image tower, for
-// tests/lfm3_oracle.py: lfm3_vision_cli MODEL HEIGHT WIDTH RGBA OUT [cpu]
+// tests/lfm3_oracle.py and tests/gemma4_vision_oracle.py: lfm3_vision_cli MODEL HEIGHT WIDTH RGBA OUT [cpu]
 // HEIGHT and WIDTH count merged patches. OUT gets BF16 rows.
 //   lfm3_vision_cli MODEL url FILE OUT PIXELS [cpu]
 // takes the data URL in a JSON list as a request does. PIXELS gets the prepared RGBA.
@@ -9,19 +9,29 @@
 #include <string.h>
 #include <time.h>
 
+// Gemma 4 12B has no tower, only projections that take a whole prompt.
+static int project(const qv_connector *c, const char *model, qv_image *im, void *pixels,
+                   char *error, size_t size) {
+  uint32_t id = GEM_IMAGE;
+  qv_prompt v = {.count = 1, .images = {{.height = im->height, .width = im->width}}};
+  int st = qv_gemma_project(c, model, &v, &id, &pixels, error, size);
+  im->features = v.images[0].features;
+  return st;
+}
+
 int main(int argc, char **argv) {
   if (argc < 6)
     return 2;
   char error[256] = "";
   qd_arch arch = qd_detect_arch(argv[1], error, sizeof error);
   qv_connector c = qv_probe(arch, argv[1]);
-  if (!c.ops || !c.ops->encode) {
+  if (!c.ops || (!c.ops->encode && arch != QD_ARCH_GEMMA4)) {
     fprintf(stderr, "no image tower in %s\n", argv[1]);
     return 1;
   }
   int url = !strcmp(argv[2], "url");
   qv_image im = {.height = (uint32_t)atoi(argv[2]), .width = (uint32_t)atoi(argv[3])};
-  int own = !c.ops->weights; // the encoder opens its own file
+  int own = !c.ops->weights || c.mmproj; // the encoder opens its own file
   int side = arch == QD_ARCH_GEMMA4 ? 48 : (int)qv_side(arch);
   uint8_t *pixels = NULL;
   if (url) {
@@ -49,7 +59,8 @@ int main(int argc, char **argv) {
     clock_gettime(CLOCK_MONOTONIC, &a);
     free(im.features);
     im.features = NULL;
-    st = c.ops->encode(&c, ck, &im, pixels, metal, error, sizeof error);
+    st = c.ops->encode ? c.ops->encode(&c, ck, &im, pixels, metal, error, sizeof error)
+                       : project(&c, argv[1], &im, pixels, error, sizeof error);
     clock_gettime(CLOCK_MONOTONIC, &b);
     printf("%.1f ms\n", (double)(b.tv_sec - a.tv_sec) * 1e3 + (double)(b.tv_nsec - a.tv_nsec) / 1e6);
   }

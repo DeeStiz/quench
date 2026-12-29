@@ -29,7 +29,8 @@ void gemma4_table_strides(const gemma4_config *c, size_t stride[GEMMA4_TABLE_PAR
 int gemma4_table_open(gemma4_table *t, const gemma4_config *c, const qd_checkpoint *ck,
                       char *error, size_t size);
 void gemma4_table_close(gemma4_table *t);
-// Copy the rows of count tokens to the start of the three buffers.
+// Copy the rows of count tokens to the start of the three buffers. UINT32_MAX is
+// a row of an image (qv_overlay), which has the padding token's inputs.
 int gemma4_table_copy(const gemma4_table *t, const uint32_t *ids, uint32_t count,
                       uint8_t *const out[GEMMA4_TABLE_PARTS]);
 

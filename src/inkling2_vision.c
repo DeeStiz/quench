@@ -172,21 +172,20 @@ int i2v_encode(const char *directory, const qd_checkpoint *ck, uint32_t out, qv_
     return -1;
   }
   const int columns = (int)im->width, tokens = (int)im->height * columns, n = 4 * tokens + 1;
-  const int widest = file.out > 4 * D ? (int)file.out : 4 * D;
-  const size_t narrow = (size_t)n * D * sizeof(float);
-  // Room for the patches' values, the hidden rows of the MLP and the projector's.
-  const size_t wide = (size_t)n * I2V_FF * sizeof(float);
+  size_t bytes[I2V_MEM_COUNT];
+  i2v_sizes((size_t)tokens, file.out, bytes);
   void *gpu = metal ? qv_gpu_open() : NULL;
+  float *shared[I2V_MEM_SHARED];
+  for (int i = 0; i < I2V_MEM_SHARED; ++i)
+    shared[i] = qv_alloc(gpu, bytes[i]);
   encoder e = {.file = &file,
                .t = {.family = "Inkling-2", .gpu = gpu, .error = error, .error_size = size,
-                     .weight = qv_alloc(gpu, (size_t)I2V_FF * (size_t)widest * sizeof(float)),
-                     .vec = malloc((size_t)(widest > 2 * D ? widest : 2 * D) * sizeof(float))}};
-  float *x = qv_alloc(gpu, narrow), *y = qv_alloc(gpu, narrow), *q = qv_alloc(gpu, narrow);
-  float *k = qv_alloc(gpu, narrow), *v = qv_alloc(gpu, narrow), *f = qv_alloc(gpu, wide);
-  float *rows = qv_alloc(gpu, (size_t)tokens * (size_t)widest * sizeof(float));
-  float *table = malloc((size_t)n * HEAD * sizeof(float));
-  float *scores = malloc((size_t)QV_ATTN_WORKERS * QV_ATTN_TILE * (size_t)n * sizeof(float));
-  uint16_t *features = malloc((size_t)tokens * file.out * sizeof *features);
+                     .weight = shared[I2V_MEM_WEIGHT], .vec = malloc(bytes[I2V_MEM_VEC])}};
+  float *x = shared[I2V_MEM_X], *y = shared[I2V_MEM_Y], *q = shared[I2V_MEM_Q];
+  float *k = shared[I2V_MEM_K], *v = shared[I2V_MEM_V], *f = shared[I2V_MEM_F];
+  float *rows = shared[I2V_MEM_ROWS], *table = malloc(bytes[I2V_MEM_TABLE]);
+  float *scores = malloc(bytes[I2V_MEM_SCORES]);
+  uint16_t *features = malloc(bytes[I2V_MEM_FEATURES]);
   int rc = -1;
   if (!e.t.weight || !e.t.vec || !x || !y || !q || !k || !v || !f || !rows || !table || !scores ||
       !features) {
@@ -231,10 +230,8 @@ done:
   free(e.t.vec);
   free(table);
   free(scores);
-  if (!gpu) {
-    free(e.t.weight);
-    free(x), free(y), free(q), free(k), free(v), free(f), free(rows);
-  }
+  for (int i = 0; !gpu && i < I2V_MEM_SHARED; ++i)
+    free(shared[i]);
   qv_gpu_close(gpu);
   i2v_close(&file);
   return rc;

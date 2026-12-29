@@ -257,6 +257,8 @@ json_t *qs_plan_json(const qs_model_plan *p, const qd_hardware *hw, const qs_dec
       (json_int_t)m->model_positions);
   if (plan && m->arch == QD_ARCH_MISTRAL5 && m->mtp_depth)
     json_object_set_new(plan, "mtp_depth", json_integer(m->mtp_depth));
+  if (plan && m->media)
+    json_object_set_new(plan, "media", json_integer((json_int_t)m->media));
   if (plan && m->experts) {
     json_object_set_new(plan, "experts", json_integer((json_int_t)m->experts));
     json_object_set_new(plan, "expert_total", json_integer((json_int_t)m->expert_all));

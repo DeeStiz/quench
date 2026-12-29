@@ -47,6 +47,15 @@ int i2v_read(const i2v_file *f, int layer, i2v_part part, float *dst);
 // The rows and columns (1 for a vector) of a part.
 void i2v_shape(const i2v_file *f, i2v_part part, uint32_t *rows, uint32_t *columns);
 
+// The encoder's buffers for an image of `tokens`, those that Metal reads first. It
+// allocates from this list, and the memory plan adds it up.
+enum {
+  I2V_MEM_WEIGHT, I2V_MEM_X, I2V_MEM_Y, I2V_MEM_Q, I2V_MEM_K, I2V_MEM_V, I2V_MEM_F, I2V_MEM_ROWS,
+  I2V_MEM_SHARED, // how many of them those are
+  I2V_MEM_VEC = I2V_MEM_SHARED, I2V_MEM_TABLE, I2V_MEM_SCORES, I2V_MEM_FEATURES, I2V_MEM_COUNT
+};
+void i2v_sizes(size_t tokens, size_t out, size_t bytes[I2V_MEM_COUNT]);
+
 // Whether the model in a folder reads images.
 int i2v_available(const char *directory);
 

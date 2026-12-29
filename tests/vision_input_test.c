@@ -13,17 +13,21 @@
 // The image and audio input of a Gemma 4 12B file: its settings and the headers
 // of its tensors. The probe reads no weights, so the file holds none.
 typedef struct {
-  char header[4096];
+  char header[1 << 17];
   size_t length;
   uint64_t bytes;
 } media_file;
 
+// rows 0: one value without a shape.
 static void tensor(media_file *f, const char *name, const char *dtype, unsigned rows,
                    unsigned columns, unsigned depth) {
-  uint64_t bytes = (uint64_t)rows * (columns ? columns : 1) * (depth ? depth : 1) *
+  uint64_t bytes = (uint64_t)(rows ? rows : 1) * (columns ? columns : 1) * (depth ? depth : 1) *
                    (*dtype == 'U' ? 4 : 2);
   char shape[48];
-  snprintf(shape, sizeof shape, depth ? "%u,%u,%u" : columns ? "%u,%u" : "%u", rows, columns, depth);
+  shape[0] = 0;
+  if (rows)
+    snprintf(shape, sizeof shape, depth ? "%u,%u,%u" : columns ? "%u,%u" : "%u", rows, columns,
+             depth);
   f->length += (size_t)snprintf(
       f->header + f->length, sizeof f->header - f->length,
       "%c\"%s\":{\"dtype\":\"%s\",\"shape\":[%s],\"data_offsets\":[%llu,%llu]}",
@@ -31,6 +35,18 @@ static void tensor(media_file *f, const char *name, const char *dtype, unsigned 
       (unsigned long long)(f->bytes + bytes));
   assert(f->length < sizeof f->header - 16);
   f->bytes += bytes;
+}
+
+static void write_tensors(media_file *f, const char *path) {
+  f->header[f->length++] = '}';
+  while (f->length % 8)
+    f->header[f->length++] = ' ';
+  FILE *out = fopen(path, "wb");
+  uint64_t length = f->length;
+  assert(out && fwrite(&length, 1, 8, out) == 8 &&
+         fwrite(f->header, 1, f->length, out) == f->length);
+  assert(!fflush(out) && !ftruncate(fileno(out), (off_t)(8 + f->length + f->bytes)) &&
+         !fclose(out));
 }
 
 // bits 0: BF16 projections.
@@ -74,14 +90,8 @@ static int gemma_probe(unsigned bits, const char *vision, const char *audio) {
     tensor(&f, name, "BF16", i == 1 || i == 2 ? 6912 : 3840, 0, 0);
   }
   tensor(&f, "vision_embedder.pos_embedding", "BF16", 1120, 2, 3840);
-  f.header[f.length++] = '}';
-  while (f.length % 8)
-    f.header[f.length++] = ' ';
   snprintf(path, sizeof path, "%s/model.safetensors", dir);
-  out = fopen(path, "wb");
-  uint64_t length = f.length;
-  assert(out && fwrite(&length, 1, 8, out) == 8 && fwrite(f.header, 1, f.length, out) == f.length);
-  assert(!fflush(out) && !ftruncate(fileno(out), (off_t)(8 + f.length + f.bytes)) && !fclose(out));
+  write_tensors(&f, path);
 
   qv_connector c = qv_probe(QD_ARCH_GEMMA4, dir);
   assert(!c.ops || c.out == 3840);
@@ -91,44 +101,95 @@ static int gemma_probe(unsigned bits, const char *vision, const char *audio) {
   return c.ops != NULL;
 }
 
-// E2B and E4B have encoders Quench lacks, so neither Gemma connector takes them
-// and the server refuses their images and audio.
-static void test_small_gemma_probe(void) {
-  char dir[] = "/tmp/quench-vision-small.XXXXXX", path[64];
+// The encoder of E2B and E4B: the settings of the published files and the headers
+// of its tensors, without the one called missing.
+static qv_connector small_gemma(const char *clipped, const char *missing) {
+  char dir[] = "/tmp/quench-vision-small.XXXXXX", path[64], name[128];
   assert(mkdtemp(dir));
   snprintf(path, sizeof path, "%s/config.json", dir);
   FILE *out = fopen(path, "w");
   assert(out);
-  fputs("{\"model_type\":\"gemma4\",\"image_token_id\":258880,\"audio_token_id\":258881,"
-        "\"video_token_id\":258884,\"boi_token_id\":255999,\"eoi_token_id\":258882,"
-        "\"boa_token_id\":256000,\"eoa_token_index\":258883,"
-        "\"text_config\":{\"model_type\":\"gemma4_text\",\"hidden_size\":1536},"
-        "\"vision_config\":{\"model_type\":\"gemma4_vision\",\"hidden_size\":768,"
-        "\"num_attention_heads\":12,\"num_key_value_heads\":12,\"head_dim\":64,"
-        "\"intermediate_size\":3072,\"num_hidden_layers\":16,\"patch_size\":16,"
-        "\"pooling_kernel_size\":3,\"position_embedding_size\":10240,"
-        "\"default_output_length\":280,\"standardize\":false,\"use_clipped_linears\":true,"
-        "\"hidden_activation\":\"gelu_pytorch_tanh\","
-        "\"rope_parameters\":{\"rope_type\":\"default\",\"rope_theta\":100.0}},"
-        "\"audio_config\":{\"model_type\":\"gemma4_audio\",\"hidden_size\":1024}}", out);
+  fprintf(out,
+          "{\"model_type\":\"gemma4\",\"image_token_id\":258880,\"audio_token_id\":258881,"
+          "\"video_token_id\":258884,\"boi_token_id\":255999,\"eoi_token_id\":258882,"
+          "\"boa_token_id\":256000,\"eoa_token_index\":258883,"
+          "\"text_config\":{\"model_type\":\"gemma4_text\",\"hidden_size\":1536},"
+          "\"vision_config\":{\"model_type\":\"gemma4_vision\",\"hidden_size\":768,"
+          "\"num_attention_heads\":12,\"num_key_value_heads\":12,\"head_dim\":64,"
+          "\"intermediate_size\":3072,\"num_hidden_layers\":16,\"patch_size\":16,"
+          "\"pooling_kernel_size\":3,\"position_embedding_size\":10240,"
+          "\"default_output_length\":280,\"standardize\":false,\"use_clipped_linears\":%s,"
+          "\"hidden_activation\":\"gelu_pytorch_tanh\","
+          "\"rope_parameters\":{\"rope_type\":\"default\",\"rope_theta\":100.0}},"
+          "\"audio_config\":{\"model_type\":\"gemma4_audio\",\"hidden_size\":1024}}",
+          clipped);
   assert(!fclose(out));
-  qv_connector none = qv_probe(QD_ARCH_GEMMA4, dir);
-  assert(!none.ops);
+
+  static const struct {
+    const char *name;
+    unsigned rows, columns, depth;
+  } layer[] = {{"input_layernorm.weight", 768, 0, 0},
+               {"post_attention_layernorm.weight", 768, 0, 0},
+               {"pre_feedforward_layernorm.weight", 768, 0, 0},
+               {"post_feedforward_layernorm.weight", 768, 0, 0},
+               {"self_attn.q_norm.weight", 64, 0, 0},
+               {"self_attn.k_norm.weight", 64, 0, 0},
+               {"self_attn.q_proj", 768, 768, 0},
+               {"self_attn.k_proj", 768, 768, 0},
+               {"self_attn.v_proj", 768, 768, 0},
+               {"self_attn.o_proj", 768, 768, 0},
+               {"mlp.gate_proj", 3072, 768, 0},
+               {"mlp.up_proj", 3072, 768, 0},
+               {"mlp.down_proj", 768, 3072, 0}};
+  static const char *const parts[] = {"linear.weight", "input_min", "input_max", "output_min",
+                                      "output_max"};
+  static media_file f;
+  f = (media_file){0};
+  tensor(&f, "embed_vision.embedding_projection.weight", "BF16", 1536, 768, 0);
+  tensor(&f, "vision_tower.patch_embedder.input_proj.weight", "BF16", 768, 768, 0);
+  tensor(&f, "vision_tower.patch_embedder.position_embedding_table", "BF16", 2, 10240, 768);
+  for (int l = 0; l < 16; ++l)
+    for (size_t i = 0; i < sizeof layer / sizeof *layer; ++i)
+      for (int part = 0; part < (layer[i].columns ? 5 : 1); ++part) {
+        int length = snprintf(name, sizeof name, "vision_tower.encoder.layers.%d.%s", l, layer[i].name);
+        if (layer[i].columns)
+          snprintf(name + length, sizeof name - (size_t)length, ".%s", parts[part]);
+        if (!missing || strcmp(name, missing))
+          tensor(&f, name, "BF16", part ? 0 : layer[i].rows, part ? 0 : layer[i].columns, 0);
+      }
+  snprintf(path, sizeof path, "%s/model.safetensors", dir);
+  write_tensors(&f, path);
+  qv_connector c = qv_probe(QD_ARCH_GEMMA4, dir);
+
+  // Quench doesn't have their audio encoder, and takes no video for them.
   static const char *const kinds[][2] = {
-      {"image_url", "image"}, {"input_audio", "audio"}, {"video_url", "video"}};
-  for (int i = 0; i < 3; ++i) {
+      {"input_audio", "audio"}, {"video_url", "video"}, {"image_url", "image"}};
+  for (int i = 0; i < (c.ops ? 2 : 3); ++i) {
     json_t *messages = json_pack("[{s:s,s:[{s:s,s:{}}]}]", "role", "user", "content", "type",
                                  kinds[i][0], kinds[i][0]);
     char error[256], want[96];
     snprintf(want, sizeof want, "does not support %s input", kinds[i][1]);
     qt_ids ids = {0};
     qv_prompt prompt = {0};
-    assert(messages && qv_gemma_prepare(&none, dir, NULL, messages, &ids, 64, &prompt, error,
+    assert(messages && qv_gemma_prepare(&c, dir, NULL, messages, &ids, 64, &prompt, error,
                                         sizeof error) == -1);
     assert(strstr(error, want) && !prompt.count);
     json_decref(messages);
   }
+  assert(!unlink(path));
+  snprintf(path, sizeof path, "%s/config.json", dir);
   assert(!unlink(path) && !rmdir(dir));
+  return c;
+}
+
+static void test_small_gemma_probe(void) {
+  qv_connector c = small_gemma("true", NULL);
+  assert(c.ops && c.ops->capabilities == QD_CAP_IMAGE && c.clipped && !c.mmproj);
+  assert(c.width == 768 && c.head == 64 && c.ff == 3072 && c.depth == 16 && c.out == 1536);
+  // Without a clipping bound, or with settings that say it has none, it isn't read.
+  assert(!small_gemma("true", "vision_tower.encoder.layers.15.mlp.up_proj.output_max").ops);
+  assert(!small_gemma("true", "vision_tower.encoder.layers.7.self_attn.k_norm.weight").ops);
+  assert(!small_gemma("false", NULL).ops);
 }
 
 // Inkling-2: an image keeps its size and place, the rest of its last tiles is marked,

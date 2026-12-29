@@ -6,9 +6,9 @@ Quench runs instruction-tuned [Gemma 4 releases](https://gemma.ai/models/release
 | --- | --- | --- | --- |
 | **Gemma 4 12B Unified** | [`mlx-community/gemma-4-12B-it-4bit`](https://huggingface.co/mlx-community/gemma-4-12B-it-4bit/tree/73bcf09092aa277861d5a191b989b666f7f32e8f) (`73bcf09092aa277861d5a191b989b666f7f32e8f`) | Text, tools, thinking, reuse, copy drafts, image/audio/video verified vs MLX-LM | `image_input`, `audio_input`, `video_input` |
 | **Gemma 4 26B-A4B MoE** | [`mlx-community/gemma-4-26b-a4b-it-4bit`](https://huggingface.co/mlx-community/gemma-4-26b-a4b-it-4bit/tree/0d77464eeb233a2da68ebf9d7dc4edaac7db956d) (`0d77464eeb233a2da68ebf9d7dc4edaac7db956d`, 15.34 GB) | Text, tools, thinking, reuse, copy drafts, and inline images (`gemma4_vit`) verified vs MLX-LM / MLX-VLM | `image_input` only (`audio_config: null`) |
-| **Gemma 4 31B Dense** | [`mlx-community/gemma-4-31b-it-4bit`](https://huggingface.co/mlx-community/gemma-4-31b-it-4bit/tree/696d436c404745a59f30e4939a658162b0a9e57f) (`696d436c404745a59f30e4939a658162b0a9e57f`) | Config parser (`1,654` expected text tensors) and `32/16` + `32/4` attention kernels unit-tested; full checkpoint run not yet measured | `image_input` (when checkpoint is installed) |
-| **Gemma 4 E2B** | [`mlx-community/gemma-4-e2b-it-4bit`](https://huggingface.co/mlx-community/gemma-4-e2b-it-4bit/tree/238767527555cb75a05732a84dff5d6ba0dd6809) (`238767527555cb75a05732a84dff5d6ba0dd6809`, 3.58 GB) | Text, tools, thinking, JSON schemas, reuse, parking and copy drafts [checked against FP32 and mlx-lm](#e2b-and-e4b) | Text only |
-| **Gemma 4 E4B** | [`lmstudio-community/gemma-4-E4B-it-MLX-4bit`](https://huggingface.co/lmstudio-community/gemma-4-E4B-it-MLX-4bit/tree/ce713a0013bb7090305edfb8e3773a07ccae35c1) (`ce713a0013bb7090305edfb8e3773a07ccae35c1`, 6.86 GB) | Text and copy drafts [checked against FP32 and mlx-lm](#e2b-and-e4b). Tools, reuse and parking only tested on E2B | Text only |
+| **Gemma 4 31B Dense** | [`mlx-community/gemma-4-31b-it-4bit`](https://huggingface.co/mlx-community/gemma-4-31b-it-4bit/tree/696d436c404745a59f30e4939a658162b0a9e57f) (`696d436c404745a59f30e4939a658162b0a9e57f`) | Config parser (`1,654` expected text tensors) and `32/16` + `32/4` attention kernels unit-tested; this file has not run. [The GGUF file](#gguf-files) answers short requests | `image_input` only |
+| **Gemma 4 E2B** | [`mlx-community/gemma-4-e2b-it-4bit`](https://huggingface.co/mlx-community/gemma-4-e2b-it-4bit/tree/238767527555cb75a05732a84dff5d6ba0dd6809) (`238767527555cb75a05732a84dff5d6ba0dd6809`, 3.58 GB) | Text, tools, thinking, JSON schemas, reuse, parking and copy drafts [checked against FP32 and mlx-lm](#e2b-and-e4b), pictures [against transformers](experiments.md#pictures-for-every-gemma-4-size) | `image_input` only |
+| **Gemma 4 E4B** | [`lmstudio-community/gemma-4-E4B-it-MLX-4bit`](https://huggingface.co/lmstudio-community/gemma-4-E4B-it-MLX-4bit/tree/ce713a0013bb7090305edfb8e3773a07ccae35c1) (`ce713a0013bb7090305edfb8e3773a07ccae35c1`, 6.86 GB) | Text and copy drafts [checked against FP32 and mlx-lm](#e2b-and-e4b). Tools, reuse and parking only tested on E2B. Pictures [checked against transformers](experiments.md#pictures-for-every-gemma-4-size) | `image_input` only |
 
 Keep each checkpoint's config, index, weight shards, tokenizer and chat template together. The tested local directories are `~/models/gemma-4-12B-it-4bit` and `~/models/gemma-4-26b-a4b-it-4bit`.
 
@@ -64,11 +64,11 @@ The second table takes 1.23 GiB in a 4-bit E2B file and 1.48 GiB in E4B's. A ste
 | E4B, 4-bit | 2.90 GiB | 3.77 GiB |
 | E4B, 4-bit with an 8-bit feed-forward (LM Studio) | 4.47 GiB | 5.34 GiB |
 
-These are plans from the tensor headers, not measurements.
+These are plans for text from the tensor headers, not measurements. A file with an image encoder needs [0.13 GiB more](#media-inputs) while it reads a picture, and the plan includes that.
 
 On an M5 Max E2B decodes 231 tokens/s and E4B 91, against 133 and 80 for mlx-lm. mlx-lm reads a 4,096-token prompt about twice as fast ([results](experiments.md#december-23-2026-gemma-4-e2b-and-e4b)).
 
-Only text works. The small models have their own image and audio encoders, which Quench doesn't run. The server answers a request that contains an image, audio or video with status 400, and `/v1/models` leaves those capabilities out.
+They read text and [pictures](#media-inputs). Their encoder is smaller than that of the 26B-A4B and 31B, and rows of a picture use the padding token's inputs in every layer. The small models also have an audio encoder, which Quench doesn't run. The server answers a request with audio or video with status 400, and `/v1/models` leaves those capabilities out.
 
 With thinking off, the templates of the larger models open a reply with an empty thought. Those of E2B and E4B don't. Quench reads which one applies from the checkpoint's `chat_template.jinja`. A [structured reply](server-api.md#structured-replies) from E2B or E4B with thinking off therefore isn't allowed to start with a thought ([why](experiments.md#december-23-2026-gemma-4-e2b-and-e4b)).
 
@@ -76,7 +76,7 @@ With thinking off, the templates of the larger models open a reply with an empty
 
 Quench runs MLX conversions of all five sizes (E2B, E4B, 12B, 26B-A4B and 31B) with 3, 4, 5, 6 or 8-bit codes in groups of 32, 64 or 128. The width and group size may change from one matrix to the next. oQ and OptiQ files do that, and so do recent 4-bit files of the 26B-A4B, which keep its dense layers at 8 bits. The 26B-A4B's router and the image and audio projections can also stay in BF16. Scales, biases and norms must be BF16. Any other format (`lut4`, MXFP4/MXFP8/NVFP4, F16/F32 scales) is refused with the name of the matrix, except in an image or audio projection: the text model still loads and `/v1/models` leaves out `image_input` or `audio_input`.
 
-`quench check` plans this much memory for 65,536 positions:
+`quench check` plans this much memory for text at 65,536 positions, and [0.13 to 0.23 GiB more](#media-inputs) for files that can read pictures:
 
 | Published files | Weights | Memory |
 | --- | --- | --- |
@@ -93,26 +93,54 @@ Tested with copies of the 12B and 26B-A4B that hold the 4-bit weights in the wid
 
 ### GGUF files
 
-A Gemma 4 GGUF file runs from [a folder of its own](commands.md#where-models-are-found), with chat, tools, thinking, reuse, parking and copied drafts as from an MLX file. It takes text only. Quench reads the matrices as they are packed in the file. `quench check` plans this much memory for 65,536 positions:
+A Gemma 4 GGUF file runs from [a folder of its own](commands.md#where-models-are-found), with chat, tools, thinking, reuse, parking and copied drafts as from an MLX file. Pictures need [a second file](#image-projectors-for-gguf). Quench reads the matrices as they are packed in the file. `quench check` plans this much memory for 65,536 positions without the projector:
 
 | Files | Memory | State |
 | --- | --- | --- |
 | [E2B](https://huggingface.co/unsloth/gemma-4-E2B-it-GGUF) `Q4_K_M` | 1.92 GiB, plus 1.50 GiB of tables read from the file as needed | [Runs](experiments.md#gemma-4-and-inkling-2-from-gguf) |
 | E2B `Q4_0`, `Q8_0` | 1.86 and 2.92 GiB, plus 1.50 and 2.32 GiB of tables | Headers checked |
-| [E4B](https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF) `Q4_K_M` | 3.99 GiB, plus 1.80 GiB of tables | Headers checked |
-| [12B](https://huggingface.co/unsloth/gemma-4-12b-it-GGUF) `UD-IQ2_M`, `Q4_K_M`, `Q8_0` | 6.16, 8.87 and 14.03 GiB | Headers checked |
-| [26B-A4B](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF) `UD-IQ2_M`, `UD-IQ4_XS`, `MXFP4_MOE`, `UD-Q4_K_M`, `Q8_0` | 11.48, 14.82, 17.57, 17.94 and 27.17 GiB | Headers checked |
+| [E4B](https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF) `Q4_K_M` | 3.99 GiB, plus 1.80 GiB of tables | [Runs](experiments.md#the-other-gemma-4-sizes-from-gguf) |
+| [12B](https://huggingface.co/unsloth/gemma-4-12b-it-GGUF) `UD-IQ2_M`, `Q4_K_M`, `Q8_0` | 6.16, 8.87 and 14.03 GiB | `Q4_K_M` [runs](experiments.md#the-other-gemma-4-sizes-from-gguf); headers checked for the others |
+| [26B-A4B](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF) `UD-IQ2_M`, `UD-IQ4_XS`, `MXFP4_MOE`, `UD-Q4_K_M`, `Q8_0` | 11.48, 14.82, 17.57, 17.94 and 27.17 GiB | `UD-Q4_K_M` [runs](experiments.md#the-other-gemma-4-sizes-from-gguf); headers checked for the others |
+| [31B](https://huggingface.co/unsloth/gemma-4-31B-it-GGUF) `Q4_K_M` | 24.91 GiB | [Runs](experiments.md#the-other-gemma-4-sizes-from-gguf) |
 
-"Headers checked" means that `quench check` accepts every tensor name, type and shape of the published file, but the model has not run. In all it accepts 49 files: 19 of E2B, 1 of E4B, 13 of 12B and 16 of 26B-A4B, with types from `UD-IQ2_XXS` to `UD-Q8_K_XL`. No 31B file was looked at.
+"Headers checked" means that `quench check` accepts every tensor name, type and shape of the published file, but the model has not run. In all it accepts 49 files: 19 of E2B, 1 of E4B, 13 of 12B and 16 of 26B-A4B, with types from `UD-IQ2_XXS` to `UD-Q8_K_XL`. Of the 31B, only the file above was looked at.
+
+The larger sizes write more slowly from GGUF than from MLX: 45 tokens/s against 60 for the 12B and 86 against 131 for the 26B-A4B ([timings](experiments.md#the-other-gemma-4-sizes-from-gguf)). The [decode kernels](#decode-kernels) read MLX weights only, so a GGUF file decodes with the kernels of a short prompt.
 
 Two kinds of file are refused with the reason:
 
 - **Unquantized experts.** `UD-Q8_K_XL` of the 26B-A4B keeps some experts in BF16.
 - **An unquantized E2B or E4B**, because the table with inputs for every layer has to be packed.
 
-Quench doesn't use the image projector (`mmproj-*.gguf`) or the draft model (`mtp-*.gguf`) that are published beside these files.
+Quench doesn't use the draft model (`mtp-*.gguf`) that is published beside these files.
+
+#### Image projectors for GGUF
+
+The image encoder of a GGUF model is published as a file of its own, `mmproj-*.gguf`. Put the one of the same model in a folder called `companions` inside the model's folder:
+
+```sh
+dir="$HOME/models/gemma-4-E4B-it-Q4_K_M"
+hf download unsloth/gemma-4-E4B-it-GGUF mmproj-BF16.gguf --local-dir "$dir/companions"
+build/quench check "$dir"
+```
+
+`quench check` then lists `images` among what the model can do, and for the 12B also `audio` and `video`. The file takes 0.92 GiB for E2B and E4B, 0.16 GiB for the 12B, and 1.11 and 1.12 GiB for the 26B-A4B and 31B. Quench reads it from disk for every new picture and keeps none of it in memory afterwards.
+
+- **Which files.** BF16, F16 and F32. A quantized projector (`Q8_0`) is refused.
+- **What is checked.** Settings, the name, type and shape of every tensor, and that the projector makes embeddings of this model's width, which differs between all five sizes. If something is wrong, `quench check` says what, and the model runs with text only.
+- **One at a time.** With two files called `mmproj*.gguf` in the folder Quench uses neither and names both.
+- **Audio.** The files of E2B and E4B hold an audio encoder too, which Quench leaves alone.
 
 ## Media inputs
+
+| Model | Pictures | Audio | Video | Memory while reading |
+| --- | --- | --- | --- | ---: |
+| E2B, E4B | yes | no | no | 0.13 GiB |
+| 12B | yes | yes | yes | 0.23 GiB |
+| 26B-A4B, 31B | yes | no | no | 0.20 GiB |
+
+This holds for MLX files that include the encoder and for GGUF files with [their projector](#image-projectors-for-gguf). `quench check` counts the memory in its plan, although it is freed before the reply starts.
 
 Check for `image_input`, `audio_input` and `video_input` under `quench.capabilities`. The server checks the projection tensors at registration. Send up to four attachments across the request, each at most 16 MiB decoded. Use inline data in user messages. Remote URLs and filesystem paths are rejected. Replace the ellipses below with base64 data without line breaks.
 
@@ -187,6 +215,8 @@ The Gemma 4 stack is split into these modules:
 - **Shared text backbone ([`src/gemma4.c`](../src/gemma4.c), [`src/gemma4.metal`](../src/gemma4.metal)):** Dispatched from [`src/adapter.c`](../src/adapter.c) as architecture `"gemma4"`. Shares packed matrix helpers ([`src/layer_ops.metal`](../src/layer_ops.metal), [`src/affine_rows.metal`](../src/affine_rows.metal), [`src/staged.metal`](../src/staged.metal)) and fuses post-block RMSNorm, residual add, optional layer scalar and next-block RMSNorm per row in `gemma_post_norm_residual`. Parameterizes `H`, `FF`, `embed_scale`, `n_heads`, `kv_heads`, `global_kv_heads` and `layer_types` per model (`16/8/1` on 12B, `16/8/2` on 26B-A4B, `32/16/4` on 31B). Global layers share `k_proj` with values before normalization and apply proportional RoPE (`partial_rotary_factor = 0.25`, `theta = 1e6`). Sliding KV rings hold `1,024 + chunk - 1` rows; only sliding layers attend bidirectionally within an image or video frame.
 - **Modular media connectors:** Per-connector capability masks in [`src/vision_input.h`](../src/vision_input.h) and [`src/vision_adapter.c`](../src/vision_adapter.c) ensure `/v1/models` and [`src/gemma_media.m`](../src/gemma_media.m) advertise and accept only supported modalities per checkpoint:
   - **12B Unified ([`src/gemma_project.c`](../src/gemma_project.c)):** Direct 48 × 48 RGB patch and 640-sample audio projection (`image_input`, `audio_input`, `video_input`).
+  - **E2B / E4B ViT (the same file):** 16 layers with `H=768`, 12 heads × `d=64` and a feed-forward of 3,072, without `std_bias`/`std_scale`. Every projection clips its input and output to bounds stored in the checkpoint (`image_input` only).
+  - **GGUF projectors ([`src/gemma_mmproj.c`](../src/gemma_mmproj.c)):** Finds and checks `companions/mmproj*.gguf` without Metal (`make gemma-mmproj-test`) and gives both encoders its tensors under their original names. Patch matrices are stored as three colour planes and the 12B's position table by axis first, so both are put back in order. [`src/gemma_media_memory.h`](../src/gemma_media_memory.h) has the buffer sizes that the encoders allocate and the planner counts.
   - **26B-A4B / 31B ViT ([`src/gemma4_vit.c`](../src/gemma4_vit.c)):** Standalone 27-layer `gemma4_vision` ViT (`H=1152`, 16 heads × `d=72`, 16 × 16 patches, 2D learned position embeddings, 2D RoPE `theta=100`, QKV RMSNorm, `scale=1` bidirectional attention, GeGLU MLP, 3 × 3 pooling × `sqrt(1152)`, `std_bias`/`std_scale`, and `embed_vision` `RMSNormNoScale` + a linear projection in BF16 or any of the [weight formats](#weight-formats)) over MPS (`vision_metal.h`) and Accelerate (`image_input` only when `audio_config` is null).
 - **Tokenizer & chat ([`src/tokenizer.c`](../src/tokenizer.c), [`src/tokenizer_hf.c`](../src/tokenizer_hf.c), [`src/chat.c`](../src/chat.c), [`src/chat_gemma4.c`](../src/chat_gemma4.c)):** Matches `gemma4_unified`, `gemma4` and `gemma4_text` as `QT_FORMAT_GEMMA4` (the 26B-A4B `chat_template.jinja` is byte-for-byte identical to 12B Unified). Normalizes spaces to `▁`, applies ranked Unicode BPE merges, formats BOS/turn/thought/tool tokens, suppresses IDs 258882 and 258883 during generation, and stops on 1, 106 or 50.
 
@@ -212,6 +242,17 @@ quench-build gpu --consumers-paused -- python3.15 tests/gemma4_test.py "$HOME/mo
 quench-build gpu --consumers-paused -- python3.15 tests/gemma4_test.py "$HOME/models/gemma-4-12B-it-4bit" --long
 quench-build gpu --consumers-paused -- python3.15 tests/gemma4_test.py "$HOME/models/gemma-4-26b-a4b-it-4bit"
 quench-build gpu --consumers-paused -- python3.15 tests/gemma4_test.py "$HOME/models/gemma-4-26b-a4b-it-4bit" --features
+```
+
+Three checks cover [pictures](#media-inputs) on every size and format. The first compares the encoder with transformers in 32 bits on the CPU, from the same pixels, and needs torch and transformers 5.27.1. With `cpu` it doesn't use the GPU. The second sends pictures through a real server:
+
+```sh
+make build/lfm3_vision_cli build/quench-server build/stages.metallib
+python tests/gemma4_vision_oracle.py encode "$HOME/models/gemma-4-E4B-it-MLX-4bit" build/lfm3_vision_cli cpu
+# Only inside the approved maintenance procedure
+quench-build gpu --consumers-paused -- python3.15 tests/gemma4_images_test.py build/quench-server "$HOME/models/gemma-4-E4B-it-MLX-4bit" --save build/replies.json
+# E2B and E4B from MLX: does a 32-bit decoder choose the same tokens?
+python tests/gemma4_reply_oracle.py "$HOME/models/gemma-4-E4B-it-MLX-4bit" build/replies.json number "two pictures"
 ```
 
 The [other weight formats](#weight-formats) have their own checks. The kernel test covers every mix of widths. [`affine_oracle.py`](../tests/affine_oracle.py) then copies a 4-bit file into another format without changing a weight, so that one FP32 forward on the CPU can judge both engines on every copy.

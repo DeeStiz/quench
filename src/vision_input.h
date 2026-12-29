@@ -11,6 +11,8 @@ typedef struct qv_connector {
   const char *directory; // borrowed only for an encode call
   int width, head, ff, depth, out, metal;
   int hf_visual, dust;
+  int clipped; // Gemma 4 E2B and E4B: projections with bounds, no standardized rows
+  int mmproj;  // Gemma 4: the weights are in companions/ (gemma_mmproj.h)
   int kv_heads;         // LFM3: 0 for a tower without grouped K and V
   uint32_t conv_layers; // LFM3: one bit per convolution layer
   uint32_t pad, start, end; // the image token and the two around it
@@ -48,7 +50,7 @@ enum { QV_DEFAULT, QV_DUST, QV_PIXTRAL, QV_TILES };
 uint32_t qv_side(qd_arch arch);
 int qv_decode_image(json_t *, qv_image *, uint8_t **, unsigned, int layout);
 int qv_gemma_weights(const qv_connector *, const qd_checkpoint *);
-int qv_gemma_project(const char *, qv_prompt *, const uint32_t *, void **,
+int qv_gemma_project(const qv_connector *, const char *, qv_prompt *, const uint32_t *, void **,
                      char *, size_t);
 int qv_gemma_prepare(const qv_connector *, const char *, const qt_tokenizer *,
                      json_t *, qt_ids *, uint32_t, qv_prompt *, char *, size_t);

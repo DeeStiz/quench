@@ -249,6 +249,14 @@ int main(void) {
   assert(!i2v_read(&f, -1, I2V_CLASS, v) && v[0] == 1 && v[1] == -2 && v[2] == 0);
   qd_checkpoint_close(ck);
   assert(!unlink(at("model.safetensors")) && !unlink(at("config.json")) && !rmdir(g_dir));
+  size_t one[I2V_MEM_COUNT], most[I2V_MEM_COUNT], total = 0;
+  i2v_sizes(1, 2304, one); // four patches and the class row
+  i2v_sizes(512, 2304, most);
+  assert(one[I2V_MEM_X] == 5 * 1024 * 4 && one[I2V_MEM_F] == 5 * 4096 * 4);
+  assert(one[I2V_MEM_ROWS] == 4096 * 4 && one[I2V_MEM_FEATURES] == 2304 * 2);
+  for (int i = 0; i < I2V_MEM_COUNT; ++i)
+    total += most[i];
+  assert(most[I2V_MEM_WEIGHT] == 1u << 26 && total > 150u << 20 && total < 180u << 20);
   puts("Inkling-2 image encoder files passed");
   return 0;
 }

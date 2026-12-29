@@ -214,7 +214,8 @@ def against(baseline, model, texts):
 def memory(model, texts):
     plan = json.loads(subprocess.run(
         [ROOT / "build/quench", "check", model, "--capacity", "8192", "--chunk", "1024", "--json"],
-        check=True, capture_output=True, text=True).stdout)["total"]
+        check=True, capture_output=True, text=True).stdout)
+    plan = plan["total"] - plan["media"]  # this prompt has no picture
     e = Engine(model)
     used = e.run(texts["code"], 32, measure=True)["metal_bytes"]
     e.close()

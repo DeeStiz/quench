@@ -4,8 +4,10 @@
 #include "gguf_model.h"
 #include "inkling2_config.h"
 #include "inkling2_graph.h"
+#include "inkling2_vision_file.h"
 #include "model_plan_internal.h"
 #include "provider_policy.h"
+#include "vision.h"
 
 #include <stdlib.h>
 
@@ -261,12 +263,22 @@ static int scratch(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   return st ? -1 : 0;
 }
 
-// Whether there is an image encoder. Its file is checked by quench check and the server.
-static int has_images(const qd_plan_source *s) {
-  static const char *const any[] = {NULL};
-  char path[PATH_MAX];
-  return json_is_object(json_object_get(s->config, "vision_config")) ||
-         qd_gguf_companion(s->directory, "mmproj-", any, path);
+// What reading the largest image takes, freed before the reply. 0 without an encoder
+// that Quench can use, in the checkpoint or beside a GGUF model.
+static uint64_t media(const qd_plan_source *s, uint32_t hidden) {
+  i2v_file f;
+  char ignored[1];
+  int companion = qd_gguf_known(s->directory); // as src/vision_adapter.c chooses
+  if (companion ? i2v_open(&f, s->directory, ignored, 0)
+                : !i2v_config(s->config) || i2v_from_checkpoint(&f, s->checkpoint, hidden))
+    return 0;
+  i2v_close(&f);
+  size_t bytes[I2V_MEM_COUNT];
+  uint64_t total = 0;
+  i2v_sizes(QV_GROUPS, hidden, bytes);
+  for (int i = 0; i < I2V_MEM_COUNT; ++i)
+    total += qd_pg(bytes[i]);
+  return total;
 }
 
 static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory_plan *p,
@@ -304,7 +316,8 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   if (o->batch_verify)
     state += 2 * visits * (qd_pg(8 * 12 * nkv * hd) + qd_pg(8 * 12 * hidden));
   state += qd_pg(4 * rows) + qd_pg(8 * vocab * 2);
-  if (has_images(s))
+  p->media = media(s, (uint32_t)hidden);
+  if (p->media) // the rows of the images in a chunk (src/inkling2.c place_images)
     state += qd_pg((uint64_t)o->chunk * hidden * 2);
   p->state = state + (1u << 20); // small buffers (measured residual)
   return scratch(s, o, p, error, size);

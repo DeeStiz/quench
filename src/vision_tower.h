@@ -18,6 +18,10 @@ typedef struct {
   void *gpu;          // vision_metal.h, or NULL for Accelerate
   char *error;
   size_t error_size;
+  // Weights that aren't in ck: read gives count values of a tensor as FP32. Its
+  // owner has checked the shapes. NULL without such a file.
+  const void *file;
+  int (*read)(const void *file, const char *name, uint64_t count, float *dst);
 } qv_tower;
 
 static inline float qv_bf16_to_f32(uint16_t bits) {

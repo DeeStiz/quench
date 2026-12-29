@@ -15,6 +15,8 @@ import sys
 import tempfile
 import unittest
 
+from gemma_mmproj_test import SMALL, encoder, settings, write_sparse
+
 RUNNER = Path(sys.argv.pop(1)).resolve()
 # No engine would load these tiny checkpoints; the arithmetic tests skip the
 # adapters' config checks, and test_engine_checks_run_first covers them.
@@ -910,7 +912,8 @@ class Check(unittest.TestCase):
             plan, _ = self.check(str(self.root / name), "--memory-gib", "512", "--gpu-family", "10",
                                  "--capacity", "8192", "--chunk", "2048", code=0)
             self.assertEqual(plan["kv_bytes"], 2 * full * pages(8192 * 512 * kv * 2))
-            # No connector reads their encoders, so the text report offers no media.
+            # Without an encoder in the file the text report offers no media.
+            self.assertEqual(plan["media"], 0)
             text = subprocess.run([RUNNER, "check", str(self.root / name), "--memory-gib", "512",
                                    "--gpu-family", "10"], capture_output=True, text=True).stdout
             can = next(line for line in text.splitlines() if line.startswith("  Can: "))
@@ -919,6 +922,42 @@ class Check(unittest.TestCase):
                 self.assertNotIn(kind, can)
             self.assertEqual(plan["state"] - (1 << 20),
                              2 * sliding * pages((512 + 2047) * 256 * kv * 2))
+
+    def test_gemma4_pictures(self):
+        # An encoder adds what it holds while it reads a picture, wherever it
+        # is stored: in the checkpoint or in the file beside a GGUF model.
+        config, tensors = gemma4_release("E2B", {"group_size": 64, "bits": 4}, lambda module: 4)
+        args = "--memory-gib", "512", "--gpu-family", "10"
+        write_model(self.root / "text", config, tensors)
+        plain, _ = self.check(str(self.root / "text"), *args, code=0)
+        projector = self.root / "text" / "companions" / "mmproj-BF16.gguf"
+        projector.parent.mkdir()
+        write_sparse(projector, settings(*SMALL), encoder(*SMALL))
+        beside, _ = self.check(str(self.root / "text"), *args, code=0)
+        self.assertEqual(plain["media"], 0)
+        # The gate and up projections of 2,520 patches alone take 59 MiB in FP32.
+        self.assertGreater(beside["media"], 1 << 26)
+        self.assertLess(beside["media"], 1 << 28)
+        self.assertEqual(beside["total"], plain["total"] + beside["media"])
+
+        vision = {"hidden_size": 768, "num_attention_heads": 12, "intermediate_size": 3072}
+        write_model(self.root / "own", config | {"vision_config": vision},
+                    [*tensors, ("embed_vision.embedding_projection.weight", "BF16", [1536, 768])])
+        own, _ = self.check(str(self.root / "own"), *args, code=0)
+        self.assertEqual(own["media"], beside["media"])
+
+        def report():
+            return subprocess.run([RUNNER, "check", str(self.root / "text"), *args],
+                                  capture_output=True, text=True).stdout
+
+        self.assertIn("images", report())
+        self.assertIn("Pictures: ", report())
+        # A projector of another model is named, and leaves the model reading text.
+        write_sparse(projector, settings(*SMALL[:4], 2560), encoder(*SMALL[:4], 2560))
+        self.assertNotIn("images", report())
+        self.assertIn("No pictures: ", report())
+        self.assertEqual(self.check(str(self.root / "text"), *args, code=0)[0]["total"],
+                         plain["total"])
 
     def test_gemma4_decode_scratch(self):
         # Decode steps keep 64 runs of attention records for each row and full

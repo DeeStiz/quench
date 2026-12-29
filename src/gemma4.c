@@ -179,11 +179,6 @@ static void stage_inputs(gemma *e, const uint32_t *ids, uint32_t pos,
   uint32_t *local = stage_data(e->ids), *ends = stage_data(e->ends);
   memcpy(local, ids, m * sizeof *ids);
   memset(ends, 0, 4 * m);
-  if (e->cfg.layer_inputs)
-    gemma4_table_copy(&e->table, ids, m,
-                      (uint8_t *const[]){stage_data(e->in.table.weight),
-                                         stage_data(e->in.table.scales),
-                                         stage_data(e->in.table.biases)});
   // The fused GeGLU reads activation rows through a row map. Its steps
   // leave the up buffer unused, so it holds the identity map, padded rows
   // included (unfused steps overwrite it).
@@ -195,7 +190,8 @@ static void stage_inputs(gemma *e, const uint32_t *ids, uint32_t pos,
   }
   if (vision) {
     qv_overlay(vision, pos, m, local, stage_data(e->x), 1);
-    for (uint32_t i = 0; i < vision->count; i++) {
+    // E2B and E4B see an image's rows in order, as they see text.
+    for (uint32_t i = 0; !e->cfg.layer_inputs && i < vision->count; i++) {
       const qv_image *im = vision->images + i;
       if (im->start < pos || im->start >= pos + m ||
           ids[im->start - pos] == GEM_AUDIO)
@@ -205,6 +201,11 @@ static void stage_inputs(gemma *e, const uint32_t *ids, uint32_t pos,
         ends[j - pos] = end;
     }
   }
+  if (e->cfg.layer_inputs) // after the overlay, which marks the rows of images
+    gemma4_table_copy(&e->table, local, m,
+                      (uint8_t *const[]){stage_data(e->in.table.weight),
+                                         stage_data(e->in.table.scales),
+                                         stage_data(e->in.table.biases)});
 }
 
 // A decode step: one row, or a row and its copied drafts.

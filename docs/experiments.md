@@ -30,6 +30,43 @@ Not built:
 - **BF16 instead of NVFP4.** It needs a 7.67 GiB download and a quantization step of ours to
   get to 4 bits, where NVIDIA already chose which matrices stay at 8.
 
+## Pictures for every Gemma 4 size
+
+**Added** on December 29, 2026. E2B and E4B read pictures, and all five sizes read them [from GGUF](google-models.md#image-projectors-for-gguf) with the published `mmproj-BF16.gguf` of `unsloth`. With it the 12B also takes sound and video from GGUF. Before, only MLX files of the 12B, 26B-A4B and 31B had an image encoder in Quench. Run on the 48 GiB M5 Max with 4-bit MLX files (E2B, E4B, 12B, 26B-A4B) and `Q4_K_M` GGUF files (all five).
+
+**The projector files against MLX.** Every tensor that MLX keeps in BF16 is equal: 657 each for E2B and E4B, 355 for the 26B-A4B and 8 for the 12B. The others are 4-bit in MLX and within a quantization step (correlation 0.993 or more). There was no MLX file of the 31B to compare. The files store patch matrices as red, green and blue planes, and the 12B's position table by axis first. Read without reordering, the 12B's patch matrix has no correlation with MLX's.
+
+**Encoders against transformers 5.27.1 in 32 bits on the CPU**, from the same pixels, for pictures of 16 × 17, 9 × 30, 31 × 9 and (on the CPU only) 1 × 5 tokens:
+
+| | Relative error | Lowest cosine of a row |
+| --- | ---: | ---: |
+| E2B, MLX / GGUF | 0.0021 / 0.0017 | 0.9999975 / 0.9999983 |
+| E4B, MLX / GGUF | 0.0021 / 0.0017 | 0.9999974 / 0.9999983 |
+| 12B, MLX / GGUF | 0.0032 / 0.0034 | 0.9999849 / 0.9999805 |
+| 26B-A4B, MLX / GGUF | 0.0021 / 0.0017 | 0.9999974 / 0.9999983 |
+| 31B, GGUF | 0.0017 | 0.9999984 |
+
+These are the highest errors with all work on the CPU. With the projections on the GPU no error was above 0.0021. The 12B's always run on the CPU. Most of the difference is the rounding of the result to BF16.
+
+**Replies through a real server.** Each file got nine or eleven requests: two shapes with their colours, the next turn about them, a drawn number, two pictures in both orders, a picture after 2,000 tokens of text, a photo of a dog, and plain text before and after. The 12B also transcribed speech and described a video. All nine files named the shapes, colours, number and dog correctly when asked about one picture. The harder requests showed limits of the models:
+
+- **Two pictures.** E4B and the E2B GGUF called the red circle above a blue square the flag of Japan or Ukraine, and the E2B MLX file described both pictures when asked for the second. The 12B, 26B-A4B and 31B were right.
+- **A number after a long text.** E4B wrote 42771 instead of 4271. The 26B-A4B in 4-bit MLX talked about the text instead, as it did before this change. The others were right.
+- **The reference agrees.** transformers' own decoder layers in 32 bits, with the unpacked MLX weights and reading the prompt and reply, choose the same token at all 88 places in four replies each of E2B and E4B, the wrong ones included.
+- **Pink.** The 12B in 4-bit MLX called the circle pink, before this change too. The GGUF file, whose projections are in BF16, said red.
+
+**What stayed the same.** Against `47588f8b`: the encoder outputs of the MLX 12B and 26B-A4B for three pictures are equal byte for byte, and so are the 12B's 275 rows of speech. Replies of the 26B-A4B to seven requests with and without pictures are equal, and those of the 12B to two. 64 greedy IDs after a prompt of 701 IDs are equal on E2B (MLX and GGUF), E4B and the 12B.
+
+**Without a valid projector.** With none, or with E4B's beside E2B, the server doesn't list `image_input`, refuses a picture with status 400 and answers text.
+
+**Left out:**
+
+- **Audio for E2B and E4B.** They have a separate audio encoder, which is in the projector file too.
+- **Video for all but the 12B.** Not tried.
+- **Quantized projectors.** The encoder unpacks one matrix at a time and keeps none, so a smaller file would save disk space and no memory.
+
+Not run: the 31B from MLX, projectors in F16 or F32 on a real model (made-up files pass), and any Mac other than the M5 Max. Speed was not compared.
+
 ## Which experts to keep in memory
 
 **Dropped.** The [expert store](ssd-experts.md#how-it-works) keeps the experts that
@@ -132,7 +169,31 @@ DSpark is the default for GGUF, as for MLX, because it was fastest on all three.
 
 **Dropped: Inkling-2's `Old_Support/` files.** They name another architecture (`inkling2`) and have other settings. The current files and `Mainline_Support/` use `inkling2_loop`, so a second table would only serve old downloads.
 
-Not run: the 12B, 26B-A4B and E4B files, a server session, and any file on an M1 to M4.
+Not run on an M1 to M4.
+
+### The other Gemma 4 sizes from GGUF
+
+On December 29, 2026 the `Q4_K_M` files of the E4B, 12B and 31B and the `UD-Q4_K_M` file of the 26B-A4B ran on the live server (`47588f8b`, 48 GiB M5 Max, temperature 0, BF16 cache). It was the first run of a 31B on real weights in any format. Each file and, except for the 31B, a 4-bit MLX model answered the same questions: 15 lookups in a list of 159 lines, and eight short questions. All four files also made a tool call, used its result and reused a 1,823-ID prefix.
+
+| | Lookups, GGUF / MLX | Questions, GGUF / MLX |
+| --- | ---: | ---: |
+| E4B | 15 / 15 | 7 / 7 |
+| 12B | 15 / 15 | 8 / 7 |
+| 26B-A4B | 15 / 15 | 8 / 8 |
+| 31B | 15 / not run | 8 / not run |
+
+The missed question asks for a word spelled backwards. In a second turn the 12B named the wrong colour for one line, with and without the cache, and so did its MLX model. These are checks that the files work. Their logits were not compared with a 32-bit reference, as those of the E2B were.
+
+**Speed.** Medians of three replies of up to 256 IDs, and one prompt of 3,620 or 3,624 IDs, on the server while other work ran on the Mac. The 31B is one reply of 320 IDs and a prompt of 1,833.
+
+| | IDs/s, GGUF | IDs/s, MLX | First ID, GGUF | First ID, MLX |
+| --- | ---: | ---: | ---: | ---: |
+| E4B | 94.9 | 101.7 | 0.99 s | 1.19 s |
+| 12B | 45.3 | 59.9 | 2.76 s | 2.81 s |
+| 26B-A4B | 86.5 | 131.1 | 1.01 s | 1.16 s |
+| 31B | 19.6 | | 4.81 s | |
+
+GGUF files decode more slowly because the [decode kernels](google-models.md#decode-kernels) take MLX's formats only (`gemma4_step_formats`). Other weights use the kernels of a short prompt, which round and pass over the row more often.
 
 ## MTP drafts from NemoChonk's own head
 

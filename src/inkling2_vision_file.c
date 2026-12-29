@@ -1,6 +1,7 @@
 // See inkling2_vision_file.h.
 #include "inkling2_vision_file.h"
 #include "gguf_model.h"
+#include "vision_tower.h"
 #include "weight_read.h"
 
 #include <fcntl.h>
@@ -273,6 +274,20 @@ void i2v_close(i2v_file *f) {
     close(f->fd);
   qg_close(f->gguf);
   *f = (i2v_file){.fd = -1};
+}
+
+void i2v_sizes(size_t tokens, size_t out, size_t bytes[I2V_MEM_COUNT]) {
+  const size_t n = 4 * tokens + 1, joined = 4 * I2V_WIDTH, widest = out > joined ? out : joined;
+  for (int i = I2V_MEM_X; i <= I2V_MEM_V; ++i)
+    bytes[i] = n * I2V_WIDTH * sizeof(float);
+  bytes[I2V_MEM_WEIGHT] = I2V_FF * widest * sizeof(float);
+  // The patches' values, the hidden rows of the MLP and those of the projector.
+  bytes[I2V_MEM_F] = n * I2V_FF * sizeof(float);
+  bytes[I2V_MEM_ROWS] = tokens * widest * sizeof(float);
+  bytes[I2V_MEM_VEC] = widest * sizeof(float);
+  bytes[I2V_MEM_TABLE] = n * (I2V_WIDTH / I2V_HEADS) * sizeof(float);
+  bytes[I2V_MEM_SCORES] = (size_t)QV_ATTN_WORKERS * QV_ATTN_TILE * n * sizeof(float);
+  bytes[I2V_MEM_FEATURES] = tokens * out * sizeof(uint16_t);
 }
 
 int i2v_available(const char *directory) {
