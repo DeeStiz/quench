@@ -184,7 +184,7 @@ class Quantization(unittest.TestCase):
             with self.assertRaises(ValueError):
                 verify(src, recipe)
 
-    def test_v2_solvers_and_awq(self):
+    def test_hessian_solvers_and_awq(self):
         rng = np.random.default_rng(4242)
         k, n, t = 128, 32, 192
         # Correlated activations with strong outlier channels to exercise AWQ + Hessian.
@@ -234,10 +234,10 @@ class Quantization(unittest.TestCase):
         hq = HessianQuantizer(hessian, damp=0.01)
         _, _, _, e_rtn = fit_ex(w, np.maximum(hq.diag / hq.diag.mean(), 0.01), 4, group=64, half=True)
         q_g, s_g, b_g, e_gptq = hq.quantize(w, 4, group=64, half=True, use_gptq=True, cd_sweeps=0)
-        q_v2, s_v2, b_v2, e_v2 = hq.quantize(w, 4, group=64, half=True, use_gptq=True, cd_sweeps=3)
+        q_cd, s_cd, b_cd, e_cd = hq.quantize(w, 4, group=64, half=True, use_gptq=True, cd_sweeps=3)
         self.assertLess(hq.objective(e_gptq), hq.objective(e_rtn))
-        self.assertLess(hq.objective(e_v2), hq.objective(e_gptq))
-        np.testing.assert_allclose(e_v2, w - dequantize_affine(q_v2, s_v2, b_v2, 4, 64, True),
+        self.assertLess(hq.objective(e_cd), hq.objective(e_gptq))
+        np.testing.assert_allclose(e_cd, w - dequantize_affine(q_cd, s_cd, b_cd, 4, 64, True),
                                    rtol=1e-5, atol=1e-6)
 
         # 5. Sequential compensation W_eff lowers output MSE when X_q != X_fp.
@@ -317,6 +317,9 @@ class Quantization(unittest.TestCase):
             self.assertEqual(out_cfg["quantization"]["group_size"], 32)
             self.assertEqual(out_cfg["quantization"]["bits"], 4)
             self.assertEqual(out_cfg["quantization"]["language_model.model.embed_tokens"]["bits"], 8)
+            quant_meta = json.loads((lfm_dst / "quench_quant.json").read_bytes())
+            expected_version = (Path(__file__).resolve().parents[1] / "VERSION").read_text().strip()
+            self.assertEqual(quant_meta["quench_version"], expected_version)
 
             # Tiny 1-layer standard GQA model (Llama 3 RoPE scaling + nested rope_parameters checks)
             gqa_src, gqa_dst = base / "gqa_src", base / "gqa_dst"
