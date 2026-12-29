@@ -2,6 +2,28 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Neutrino-2, not merged
+
+**Dropped on December 29, 2026.** Neutrino-2 is Fermion Research's compressed Inkling-2-Mini. An adapter that reads its own weight file ran, but failed a locked accuracy test, so Quench doesn't support the model. The code was never merged.
+
+The reference is mlx-vlm's Inkling-2 on the CPU with the packed weights decoded to 32 bits. BF16 rounding moves this model far more than Inkling-2, so the limits were set from reference runs with rounding added.
+
+- **First test, failed.** One text showed 0.89 of the difference that leaving out the low-rank corrections of attention makes, with a limit of 0.5. The error of a layer was up to 2.71 times that of the rounded reference, with a limit of 2.
+- **The rules were wrong in part.** One near tie between two experts, in one of 32 steps, held 91% of the 0.89. A reference that rounds everything a BF16 engine rounds failed the layer limit too, with 2.19 to 2.34.
+- **Second test, failed.** The rules were corrected and committed, and then three texts were added that no run had seen. Four correct reference runs passed and five planted mistakes failed. Quench met every limit except one: the share in layer 17 over all three texts was 0.52, with a limit of 0.5.
+
+| Text | Mean KL, of the worse rounded run (limit 2) | Worst layer visit (limit 2) | Share at the first visit (limit 0.5) |
+| --- | ---: | ---: | ---: |
+| Short chat | 1.30 | 1.12 | 0.11 |
+| German letter | 1.04 | 1.15 | 0.03 |
+| Story | 1.16 | 1.12 | 0.01 |
+
+The 0.52 may be chance. Its sign is the opposite of missing corrections, the other eleven layers stayed at 0.13 or less, and in layer 17 correct reference runs also reach 0.69 on single texts. It was still a failure under rules fixed beforehand, on the last run agreed on, so the result stands.
+
+**Measured on a 48 GiB M5 Max.** 2,048 prompt IDs took 1.0 s and replies ran at 78 IDs/s, with 7.18 GiB planned at 65,536 positions. Inkling-2-Mini from MLX 4-bit wrote 88 IDs/s from 18.11 GiB. On the kernels for older GPUs, run on the same Mac, the output was right, but 47 prompt IDs and 32 more took 42 s.
+
+**To take it up again,** find what differs in layer 17 before running another text, and judge it by the sign of the share as well as its size. The model's Fermion Community License 1.1 also has terms of its own for commercial use, attribution and training on its output.
+
 ## Gemma 4's own draft models
 
 **Added** on December 29, 2026: Google's `gemma-4-*-it-assistant` as a [draft model](google-models.md#draft-model) for all five sizes, from GGUF (`mtp-gemma-4-*.gguf` in Q8_0) or safetensors. `quench serve` uses it unasked for GGUF targets, which wrote 44 to 71% more tokens a second. For MLX targets it is an option.
