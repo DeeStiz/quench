@@ -53,9 +53,7 @@ Then point any app for the OpenAI API at `http://127.0.0.1:8090/v1`, with the mo
 
 `quench list` shows your models and whether each fits your Mac. The [command guide](docs/commands.md) covers the rest. Other guides assume a build from source and write `build/quench-server`: leave out `build/`.
 
-The guides track `main`. For [changes since 0.4.1](CHANGELOG.md#unreleased),
-[build from source](#build-from-source) and use `build/quench`. Run
-`quench --version` to check which build is on your path.
+The guides track `main`, which can be ahead of the last release. The [changelog](CHANGELOG.md) lists what each release has, and `quench --version` says which one you run. To use something newer, [build from source](#build-from-source).
 
 ## Models to try
 

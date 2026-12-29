@@ -2,16 +2,16 @@
 
 Changes in each release, newest first. The archives and their checksums are on the [releases page](https://github.com/DeeStiz/quench/releases).
 
-## Unreleased
+## 0.4.2
 
-These changes are on `main` after 0.4.1. [Build from source](README.md#build-from-source) to try them.
-
+- **Gemma 4 from GGUF, with pictures and drafts.** All five sizes run from [GGUF files](docs/google-models.md#gguf-files), and read pictures with [their projector](docs/google-models.md#image-projectors-for-gguf). E2B and E4B now read pictures from MLX files too. Google's small [draft models](docs/google-models.md#draft-model) are used unasked for GGUF files when one is installed. On a 48 GiB M5 Max they made greedy replies [1.5 to 1.7 times as fast](docs/experiments.md#gemma-4s-own-draft-models) on a few prompts. MLX files gained little, so ask for a draft there with `--dflash`.
+- **Inkling-2 Mini from GGUF, with pictures.** [GGUF files](docs/runtime.md#inkling-2-from-gguf) run with an optional DSpark draft and image encoder [beside them](docs/runtime.md#companions-of-inkling-2). The MLX model takes pictures too.
+- **Dory2.0 4B.** NVIDIA's looped text model runs from [its NVFP4 files](docs/dory2.md), with copied drafts.
+- **NemoChonk GGUF fix.** In 0.4.0 and 0.4.1, a reply from the IQ2_S file could be wrong or stop with "no finite logit" when the last chunk of the prompt had [9 to 16 tokens](docs/experiments.md#mtp-drafts-from-nemochonks-own-head). Update if you use that file.
+- **NemoChonk's own drafts.** `--nemo-mtp` now works with the [draft head](docs/nemochonk.md#mtp-drafts) in converted and MLX checkpoints as well as the GGUF companion, and keeps prompt reuse and parking. Copied drafts stay the default.
 - **Reasoning defaults by model.** `quench optimize MODEL --workload lean` selects a [short-answer profile](docs/commands.md#reasoning-defaults). Use `--reasoning-budget auto` with other workloads, a numeric target on Qwen4, or `unlimited` for native defaults. Explicit request settings win.
 - **Lean evaluation.** [100 proof tasks](docs/evaluation.md#lean-proof-tasks) support sandboxed checking, one retry with feedback and paired comparisons. The [launch profile trial](docs/experiments.md#reasoning-defaults-for-lean) measured first attempts separately.
-- **Gemma 4.** All five sizes support [GGUF files and image projectors](docs/google-models.md#gguf-files) and [draft models](docs/google-models.md#draft-model). The server can find an assistant for a GGUF model when switching to it.
-- **Inkling-2 Mini.** Run [GGUF checkpoints](docs/runtime.md#inkling-2-from-gguf) with optional DSpark and image companions. MLX checkpoints with vision weights can also take pictures.
-- **NemoChonk Nano.** Use [MTP heads](docs/nemochonk.md#mtp-drafts) from converted or MLX checkpoints as well as GGUF companions.
-- **Dory2.0.** Run [NVIDIA's 4B NVFP4 checkpoint](docs/dory2.md) with four loops and copied drafts.
+- **More GGUF weight types.** Quench also reads Q4_1, Q5_0, Q5_1, IQ4_NL and ggml's MXFP4.
 
 ## 0.4.1
 

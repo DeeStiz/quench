@@ -119,9 +119,7 @@ Qwen4 DFlash2 draft is used only if it fits at the chosen capacity.
 
 ### Reasoning defaults
 
-The `lean` workload and `--reasoning-budget` were added after 0.4.1.
-If `quench optimize --help` omits them, [build from source](../README.md#build-from-source)
-and run the binary in `build/`. The first two examples print the same launch plan.
+The `lean` workload and `--reasoning-budget` need Quench 0.4.2 or later. The first two examples print the same launch plan.
 The last one starts a server.
 
 ```sh
