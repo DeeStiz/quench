@@ -2,6 +2,49 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Which experts to keep in memory
+
+**Dropped.** The [expert store](ssd-experts.md#how-it-works) keeps the experts that
+replies used last, and what a prompt brings in is replaced first. Counting how
+often an expert is used, and the rule of
+[inferrax](https://github.com/erfanzar/inferrax/blob/a44f43d/src/experts.rs), were replayed against it on December 29, 2026.
+
+The picks are from `NemoChonk-95B-A7B-KS33mg-quench` on the 48 GiB M5 Max: three
+coding and three chat sessions, 37 replies, 12,168 output IDs and 55,768 new
+prompt IDs, greedy, with copied drafts. They ran through `src/expert_store.c`
+in one go, without reading ahead and without the SSD. With 26 GiB that counts
+9,302 reads for replies where the engine made 9,379, and 42,636 for prompts against
+47,862, because the engine also reads ahead.
+"4-bit" takes the same picks and gives every expert the 3,264 KiB it has in the oQ4e
+file, 44.6 GiB in all. The table has the change in reads against the store
+([all runs](../benchmarks/expert-keep-rules-2026-12-29.csv)).
+
+| Experts in memory | The store misses, replies | Fading counts, replies / all | inferrax, replies / all | Best possible, replies / all |
+| --- | ---: | ---: | ---: | ---: |
+| 8 of 30.2 GiB | 17.55% | −3.3 / −2.3% | +7.4 / +7.5% | −59 / −41% |
+| 15 of 30.2 GiB | 4.88% | −2.2 / −0.9% | +2.7 / +7.4% | −67 / −41% |
+| 22 of 30.2 GiB | 0.89% | −0.1 / +0.3% | −10.8 / +3.9% | −65 / −45% |
+| 26 of 30.2 GiB | 0.27% | −0.1 / −0.1% | −15.1 / +12.8% | −66 / −53% |
+| 12 of 44.6 GiB, 4-bit | 13.42% | −4.8 / −2.8% | −3.4 / −0.2% | −59 / −37% |
+| 19 of 44.6 GiB, 4-bit | 5.28% | −2.1 / −0.8% | −3.4 / +6.6% | −65 / −36% |
+| 27.2 of 44.6 GiB, 4-bit | 1.53% | −0.3 / +0.3% | −7.7 / +12.3% | −62 / −40% |
+
+"Replies" counts experts and "all" the bytes read for replies and prompts.
+
+- **Fading counts.** A use counts half after 32 tokens. That is close to "used last",
+  and slower fading is worse: at 512 tokens replies read 38% more with 8 GiB and 46% more with
+  15. An unfinished study of December 22 found the same with other sessions.
+- **inferrax's rule.** Two queues, with the rarest of 16 experts leaving first. It keeps more of
+  what replies use when most experts fit, but lets prompts push out more. With 26 GiB
+  replies spent 3% of their time waiting for the SSD, so 15% fewer reads would hardly show.
+- **Its queues with the store's rule for prompts** read 2.1% fewer to 5.7% more bytes.
+- **Robust.** Sessions in reverse, each from an empty store, or with 32 experts read ahead per
+  layer gave the same picture for the three rules tried (half after 64 tokens, inferrax's, and the mix).
+- **Best possible** knows every later pick. The room it shows needs a prediction of the
+  next picks, not another count of past ones. [Guessing them from the layer before](#december-25-2026-experts-on-the-ssd) did not pay.
+
+Counts only: no reply was timed under another rule. One model and scripted sessions.
+
 ## Qwen3.5 4B agent workflows
 
 One `mlx-community/Qwen3.5-4B-4bit` run of the [agent suite](evaluation.md#agent-workflows)
