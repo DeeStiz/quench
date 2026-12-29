@@ -154,12 +154,12 @@ A model goes to the adapter that already runs its layer types. The shared decode
 | Gemma 4 E2B, E4B | `gemma4` adapter | Nothing for [text](google-models.md#e2b-and-e4b). Images and audio need their own encoders | 1,220,000 |
 | Text-only LFM3 | `lfm3` adapter | Accepting a config without `text_config` | 8,000 |
 | Ornith-1.5-9B | `qwen35` adapter | Its own prompt template | 303,000 |
-| Gemma 4 31B | `gemma4` adapter | Real-weight GPU run (config and kernels tested) | 131,000 |
+| Gemma 4 31B | `gemma4` adapter | Nothing for text: it [runs from GGUF](experiments.md#the-other-gemma-4-sizes-from-gguf). Its MLX files have not run | 131,000 |
 | Mistral Small 4 119B | Shared decoder | Wired (256-latent MLA, 128 softmax experts, Tekken chat, SSD experts); awaits real-checkpoint parity | — |
 | Nemotron 3.5 Bolt / Super VL | `nemotron_h` adapter | Wired (LatentMoE, NVFP4 GGUF, SSD experts); awaits real-checkpoint parity | — |
 | Qwen3.8-Flash-Next (`qwen4_exp`) | `qwen4_exp` adapter | Wired (4-stream hyper-connections, 16-head PLE, QSA sparse attention, 512 SSD experts); awaits real-checkpoint parity | — |
 
-`quench check` already accepts Ornith-1.5-9B and Gemma 4 31B. That was tested on their configs and tensor headers only, so both still need a run on real weights.
+`quench check` already accepts Ornith-1.5-9B. That was tested on its config and tensor headers only, so it still needs a run on real weights. Gemma 4 31B has since run from GGUF.
 
 The alternative was to put every model on the shared decoder. That would have meant building Qwen3.5's GatedDeltaNet a second time, and Gemma 4's extra norms, logit cap and 256- and 512-wide attention.
 
@@ -265,7 +265,7 @@ The split rules come from the tokenizer file, and an unknown pattern is refused 
 3. The shared decoder, with Qwen3. Done ([results](experiments.md#december-22-2026-qwen3-on-the-shared-decoder)).
 4. Llama. This was the first test of the 12-file, 400-line target. Done ([results](experiments.md#december-23-2026-llama-on-the-shared-decoder)).
 5. Text-only LFM3 and Ornith-1.5-9B. Open.
-6. Gemma 4 E2B and E4B. Done for text ([results](experiments.md#december-23-2026-gemma-4-e2b-and-e4b)). The 31B still needs a run on real weights.
+6. Gemma 4 E2B and E4B. Done for text ([results](experiments.md#december-23-2026-gemma-4-e2b-and-e4b)). The 31B [runs from GGUF](experiments.md#the-other-gemma-4-sizes-from-gguf).
 7. Qwen3.5-MoE. Done for [MLX, EXL3 and GGUF text](runtime.md#qwen-experts).
 8. [GPT-OSS 20B](runtime.md#gpt-oss). Done for text with Harmony (without tools); 120B wired with SSD experts.
 9. Qwen3-MoE. Done for [MLX, EXL3 and GGUF text](runtime.md#qwen-experts).
