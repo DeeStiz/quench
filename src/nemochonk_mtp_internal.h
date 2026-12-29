@@ -1,10 +1,8 @@
-// Shared between the MTP GGUF inspector, op builder and Metal adapter.
+// Shared between the MTP companion's inspector, op builder and Metal adapter.
 #ifndef QUENCH_NEMOCHONK_MTP_INTERNAL_H
 #define QUENCH_NEMOCHONK_MTP_INTERNAL_H
 
 #include "gguf.h"
-#include "nemochonk_attn.h"
-#include "nemochonk_moe.h"
 #include "nemochonk_mtp.h"
 
 enum {
@@ -32,8 +30,12 @@ typedef struct {
 qg_file *nkt_inspect(const char *directory, nkt_file *file, char *error, size_t size);
 void nkt_split_mxfp4(const uint8_t *src, uint8_t *codes, uint8_t *exponents, size_t blocks);
 
+// The companion's tensors by handle, as the graph takes them.
+nk_mtp_weights nkt_companion(const uint32_t handle[NKT_TENSORS], uint32_t up_scales,
+                             uint32_t down_scales);
+
 typedef struct {
-  uint32_t w[NKT_TENSORS], up_scales, down_scales;
+  nk_mtp_weights w;
   uint32_t ids, e, eh, x, normed, attention, shortcut, residual, update;
   uint32_t unit, next, logits, pairs, token;
   nca_cache cache;

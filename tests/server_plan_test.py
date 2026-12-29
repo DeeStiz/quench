@@ -370,7 +370,7 @@ class ServerPlanFlag(unittest.TestCase):
             self.assertEqual(side["experts"], 8 * GIB)
         _, r = self.server(*both, "--nemo-mtp", "main=2")
         self.assertEqual(r.returncode, 2, r.stderr)
-        self.assertIn("NemoChonk GGUF", r.stderr)
+        self.assertIn("NemoChonk with an MTP head", r.stderr)
 
     def test_qwen35_nvfp4_is_named_only(self):
         # A server-wide --kv-cache nvfp4 (as on the LaunchAgent) leaves a

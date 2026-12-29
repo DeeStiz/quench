@@ -35,7 +35,7 @@ static const qd_op *op(const qd_graph *g, const char *name) {
   return NULL;
 }
 
-static void graph(const nkt_graph *d, uint32_t pos, uint32_t rows, int propose) {
+static void graph(const nkt_graph *d, uint32_t pos, uint32_t rows, int propose, const char *up) {
   qd_op ops[NKT_OPS];
   qd_graph g = {.ops = ops, .max = NKT_OPS};
   uint32_t hidden = pos ? 40 : d->next;
@@ -61,7 +61,7 @@ static void graph(const nkt_graph *d, uint32_t pos, uint32_t rows, int propose) 
   const qd_op *attn = op(&g, pos >= 2048 ? "nca_attend" : "q35_attention");
   assert(attn && attn->params[0] == pos);
   assert(!!op(&g, "nca_select") == (pos >= 2048));
-  assert(op(&g, "ncm_expert_up_mxfp4") && op(&g, "ncm_expert_down_mxfp4"));
+  assert(op(&g, up));
   assert(op(&g, "nkt_finish") && op(&g, "nkt_finish")->buffers[3] == d->next);
   assert(op(&g, "q35_argmax") && ops[g.count - 1].buffers[3] == d->token);
 }
@@ -70,17 +70,19 @@ int main(int argc, char **argv) {
   assert(argc == 2);
   char error[512];
   uint64_t weights = 0, state = 0, kv = 0;
-  if (nk_mtp_plan(argv[1], &weights, &state, &kv, error, sizeof error)) {
+  if (nk_mtp_companion(argv[1], &weights, error, sizeof error)) {
     fprintf(stderr, "%s\n", error);
     return 1;
   }
+  nk_mtp_state(&state, &kv);
   assert(weights > 3500000000ull && weights < 3520000000ull);
   assert(kv == 1156 && state < 16u << 20);
   packing();
   assert(!nkt_register());
-  nkt_graph d = {.up_scales = 50, .down_scales = 51};
+  uint32_t handles[NKT_TENSORS];
   for (uint32_t i = 0; i < NKT_TENSORS; ++i)
-    d.w[i] = i + 1;
+    handles[i] = i + 1;
+  nkt_graph d = {.w = nkt_companion(handles, 50, 51)};
   uint64_t actual = nkt_buffers(&d, QD_ENGINE_MAX_CAPACITY, allocate);
   assert(actual >= state + kv * QD_ENGINE_MAX_CAPACITY);
   assert(actual - state - kv * QD_ENGINE_MAX_CAPACITY < 4u * 16384);
@@ -90,11 +92,36 @@ int main(int argc, char **argv) {
   assert(!nkt_position(8, 1, 6, 12)); // no gaps
   assert(!nkt_position(5, 3, 6, 8)); // proposal past capacity
   assert(!nkt_position(UINT32_MAX, 1, 8, 8));
-  graph(&d, 0, NKT_CHUNK, 0);
-  graph(&d, 2047, 1, 1);
-  graph(&d, 2048, 1, 1);
-  graph(&d, 2047, 2, 0); // overwrite rejected keys across the sparse boundary
-  graph(&d, QD_ENGINE_MAX_CAPACITY - 1, 1, 1);
+  // The companion, a converted checkpoint's head (packed experts, 4-bit
+  // matrices) and an MLX file's (query, key and value in one matrix).
+  const qd_matrix q4 = {60, 61, 62, 4, 64}, q8 = {63, 64, 65, 8, 64}, bf16 = {.weight = 66};
+  nk_mtp_weights converted = {
+      .embed = q4, .join = q4, .head = q8,
+      .embed_norm = 70, .hidden_norm = 71, .attn_norm = 72, .norm = 73,
+      .attn = {.wq = q4, .wk = q4, .wv = q4, .wo = q4, .iq = q4, .ik = q4, .iw = q8,
+               .q_norm_w = 74, .q_norm_b = 75, .k_norm_w = 76, .k_norm_b = 77},
+      .moe = {.gate = q8, .router_bias = 78, .down = q4, .up = q4, .shared_w1 = q4, .shared_w2 = q4,
+              .latent_norm = 79, .sc_norm = 80, .ffn_norm = 81, .table = 82, .codes = 83, .scales = 84},
+  };
+  nk_mtp_weights mlx = converted;
+  mlx.embed = mlx.attn.wq = mlx.attn.wk = mlx.attn.wv = q8;
+  mlx.join = mlx.attn.iw = mlx.attn.ik = mlx.moe.gate = bf16;
+  mlx.attn.wk_row = 4096;
+  mlx.attn.wv_row = 4352;
+  mlx.moe.table = mlx.moe.codes = mlx.moe.scales = 0;
+  mlx.moe.up_codes = 85, mlx.moe.up_scales = 86, mlx.moe.down_codes = 87, mlx.moe.down_scales = 88;
+  const struct {
+    nk_mtp_weights w;
+    const char *up;
+  } heads[] = {{d.w, "ncm_expert_up_mxfp4"}, {converted, "ncm_expert_up"}, {mlx, "ncm_expert_up_mxfp4"}};
+  for (int i = 0; i < 3; ++i) {
+    d.w = heads[i].w;
+    graph(&d, 0, NKT_CHUNK, 0, NULL);
+    graph(&d, 2047, 1, 1, heads[i].up);
+    graph(&d, 2048, 1, 1, heads[i].up);
+    graph(&d, 2047, 2, 0, NULL); // overwrite rejected keys across the sparse boundary
+    graph(&d, QD_ENGINE_MAX_CAPACITY - 1, 1, 1, heads[i].up);
+  }
   qd_op ops[NKT_OPS];
   qd_graph image = {.ops = ops, .max = NKT_OPS};
   assert(!nkt_build(&image, &d, 1, 40, 0, 3, NKT_IMAGE_FEED));

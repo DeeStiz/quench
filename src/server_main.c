@@ -718,8 +718,6 @@ static int reopen(server *s) {
                          .mtp_optional = 1};
   if (qs_nemo_depth(m)) {
     o.depth = qs_nemo_depth(m);
-    o.park_count = 0;
-    o.park_bytes = 0;
     o.batch_verify = 1;
     o.copy_gram = o.vocab_limit = 0;
     o.mtp_optional = 0;
@@ -928,7 +926,7 @@ static int switch_model_held(server *s, uint32_t idx, int *drained, char *error,
     int head = qs_nemo_head(arch, m->dir, error, err_size);
     if (head < 0 && m->cache.nemo_mtp)
       return -1;
-    // Publish the connector and companion flag before the atomic family.
+    // Publish the connector and head flag before the atomic family.
     if (arch == QD_ARCH_MISTRAL5) {
       qv_connector vision = qv_probe(arch, m->dir);
       vision.metal = m->vision.metal;
@@ -1372,7 +1370,7 @@ static void chat_locked(server *s, connection *c, json_t *body,
                     .ticket = ticket,
                     .slice_s = s->cfg->preempt_slice_s};
   int allow_preempt = s->cfg->preempt && !vision.count && ticket != 0;
-  int prefix = !vision.count && !qs_nemo_depth(active);
+  int prefix = !vision.count;
   x.preempt = allow_preempt ? &pc : NULL;
   qd_engine_request q = {.ids = ids.ids, .count = count, .max_tokens = max_tokens,
                          .stops = x.stop_ids, .stop_count = x.stop_count, .emit = on_ids,
@@ -1413,8 +1411,7 @@ static void chat_locked(server *s, connection *c, json_t *body,
       if (x.output) {
         const char *source = q.reuse ? reuse_source(result.reuse_source)
                              : !s->cfg->reuse ? "disabled"
-                             : vision.count ? "media"
-                             : qs_nemo_depth(active) ? "NemoChonk MTP" : "unsupported";
+                             : vision.count ? "media" : "unsupported";
         cache = json_pack("{s:s,s:i,s:i,s:I,s:I}", "source", source, "shared", (int)result.shared,
                           "fork", (int)result.fork, "engine", (json_int_t)start_gen,
                           "pressure_drops", (json_int_t)s->pressure_drops);
@@ -2396,7 +2393,7 @@ static int detect_models(config *cfg, const start_options *o, const qd_hardware 
       return 2;
     }
     if (o->specified[CACHE_NEMO_MTP][i] && !slot->nemo_head)
-      return usage_exit("--nemo-mtp requires a registered NemoChonk GGUF with an MTP companion");
+      return usage_exit("--nemo-mtp requires a registered NemoChonk with an MTP head");
     if (qs_nemo_depth(slot) && slot->dflash[0])
       return usage_exit("--nemo-mtp and DFlash2 cannot be used on the same model");
     const qd_model_family *family = qd_family(slot->arch);
@@ -2521,7 +2518,7 @@ static int set_disk_caches(config *cfg, const start_options *o) {
     int found = 0, qwen4 = 0;
     for (uint32_t i = 0; i < cfg->model_count; ++i) {
       model_slot *m = &cfg->models[i];
-      if (qs_nemo_depth(m) || !(qd_capabilities(m->arch) & QD_CAP_PARK_DISK))
+      if (!(qd_capabilities(m->arch) & QD_CAP_PARK_DISK))
         continue;
       if (m->cache.park_gib < 0x1p-30)
         return usage_exit("disk prefix cache requires nonzero --park-gib");
@@ -2711,8 +2708,7 @@ static void announce(server *s, const char *host, int port, double seconds) {
         cfg->models[0].name, qd_engine_arch(s->engine),
         (double)llm_resident_bytes(s, 0) / (double)(1ull << 30), host, port,
         QUENCH_VERSION, cfg->models[0].cache.capacity,
-        cfg->reuse && !qs_nemo_depth(&cfg->models[0]) && qd_policy_has(primary_pol, QD_CAP_REUSE)
-            ? "on" : "off",
+        cfg->reuse && qd_policy_has(primary_pol, QD_CAP_REUSE) ? "on" : "off",
         qd_kv_name(cfg->models[0].cache.kv_cache_q4),
         qd_engine_prefill(s->engine), qd_engine_draft_mode(s->engine), cfg->model_count, cfg->image_model_count,
         cfg->tts_model_count, cfg->asr_model_count, cfg->video_model_count,

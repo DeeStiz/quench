@@ -109,8 +109,8 @@ static const qd_model_family k_families[] = {
     {
         // Mistral 5 hybrid (NemoChonk Nano 95B-A7B Preview): consolidated
         // params.json or an oQ export's config.json, tekken tokenizer. The
-        // engine runs converted checkpoints, oQ4e and GGUF. The optional
-        // MTP and image companions are specific to GGUF (docs/nemochonk.md).
+        // engine runs converted checkpoints, oQ4e and GGUF, and drafts with the
+        // MTP head of each. Images need a GGUF companion (docs/nemochonk.md).
         .arch = QD_ARCH_MISTRAL5,
         .name = "mistral_large5",
         .display_name = "Mistral 5 NemoChonk",

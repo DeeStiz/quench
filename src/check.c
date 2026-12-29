@@ -635,14 +635,11 @@ int quench_check_main(int argc, char **argv) {
     }
     if (m5) {
       int gguf = qd_nemochonk_gguf(dir);
-      uint64_t weights, state, kv;
       char why[256];
       if (!gguf || !nk_vision_available(dir))
         caps_bits &= ~(uint32_t)QD_CAP_IMAGE;
-      if (!gguf || nk_mtp_plan(dir, &weights, &state, &kv, why, sizeof why))
+      if (nk_mtp_head(dir, why, sizeof why))
         caps_bits &= ~(uint32_t)QD_CAP_MTP;
-      if (p.mtp_depth)
-        caps_bits &= ~(uint32_t)(QD_CAP_REUSE | QD_CAP_PARK);
     } else if (qd_gguf_known(dir))
       caps_bits &= ~(uint32_t)(QD_CAP_IMAGE | QD_CAP_AUDIO | QD_CAP_VIDEO);
     char caps[256];

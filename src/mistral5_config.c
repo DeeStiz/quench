@@ -506,8 +506,19 @@ static const char *indexer_type(const m5_block *k) {
   return k->mixer == M5_MIXER_ATTENTION ? "F" : "D";
 }
 
-// An oQ export's config.json. Its vision tower and MTP head are not read, so
-// they stay out of the configuration.
+static void read_mtp(const json_t *mtp, m5_config *c) {
+  const json_t *dsa = json_object_get(mtp, "dsa");
+  c->mtp_layers = u32(mtp, "n_layers");
+  c->mtp_depth = u32(mtp, "depth");
+  c->mtp_index_topk = u32(dsa, "topk");
+  c->mtp_index_heads = u32(dsa, "n_heads");
+  c->mtp_index_head_dim = u32(dsa, "head_dim");
+  c->mtp_fp8_indexer = json_is_true(json_object_get(dsa, "fp8_indexer"));
+}
+
+// An oQ export's config.json. Its vision tower is not read. An MTP head this
+// reader does not know stays out of the configuration, since the model runs
+// without it.
 static int parse_mlx(const json_t *config, m5_config *c, char *error, size_t size) {
   const json_t *t = json_object_get(config, "text_config");
   if (!json_is_object(json_object_get(config, "quantization")))
@@ -545,6 +556,11 @@ static int parse_mlx(const json_t *config, m5_config *c, char *error, size_t siz
   c->residual_streams = u32(t, "num_residual_streams");
   c->max_forget = num(t, "wide_residual_max_forget");
   c->qscale_block = 32;
+  const json_t *mtp = json_object_get(t, "mtp_config");
+  char unknown[256];
+  if (json_is_object(mtp) &&
+      !check_object(mtp, k_mtp, "config.json", "mtp_config.", unknown, sizeof unknown))
+    read_mtp(mtp, c);
 
   if (u32(t, "linear_num_value_heads") != c->gdp_heads)
     return fail(error, size,
@@ -816,15 +832,8 @@ int m5_config_parse(const json_t *params, m5_config *c, char *error, size_t size
                   "params.json: vision_encoder.hidden_size %u is not a multiple of its %u heads",
                   c->v_hidden, c->v_heads);
   }
-  if (json_is_object(mtp)) {
-    const json_t *mdsa = json_object_get(mtp, "dsa");
-    c->mtp_layers = u32(mtp, "n_layers");
-    c->mtp_depth = u32(mtp, "depth");
-    c->mtp_index_topk = u32(mdsa, "topk");
-    c->mtp_index_heads = u32(mdsa, "n_heads");
-    c->mtp_index_head_dim = u32(mdsa, "head_dim");
-    c->mtp_fp8_indexer = json_is_true(json_object_get(mdsa, "fp8_indexer"));
-  }
+  if (json_is_object(mtp))
+    read_mtp(mtp, c);
   return 0;
 }
 
@@ -1818,6 +1827,10 @@ static const struct {
     {"norm", "language_model.model.norm"},
     {"output", "language_model.lm_head"},
     {"wide_residual_readout", "language_model.model.wide_residual_readout"},
+    {"mtp_linear", "language_model.mtp.eagle_linear"},
+    {"mtp_norm", "language_model.mtp.norm"},
+    {"mtp_norm_e", "language_model.mtp.norm_e"},
+    {"mtp_norm_h", "language_model.mtp.norm_h"},
 };
 
 // What follows module in name ("" or ".rest"), or NULL.
@@ -1829,7 +1842,12 @@ static const char *after(const char *name, const char *module) {
 int m5_mlx_name(const m5_config *c, const char *name, m5_place *out) {
   *out = (m5_place){0};
   const char *rest;
-  if (!starts(name, "layers.")) {
+  int mtp = starts(name, "mtp_");
+  if (mtp && !c->mtp_layers)
+    return -1;
+  if (starts(name, "mtp_layers."))
+    name += strlen("mtp_");
+  else if (!starts(name, "layers.")) {
     for (size_t i = 0; i < sizeof k_mlx_top / sizeof *k_mlx_top; ++i)
       if ((rest = after(name, k_mlx_top[i].name))) {
         int n = snprintf(out->name, sizeof out->name, "%s%s", k_mlx_top[i].mlx, rest);
@@ -1839,10 +1857,10 @@ int m5_mlx_name(const m5_config *c, const char *name, m5_place *out) {
   }
   char *end;
   unsigned long sub = strtoul(name + 7, &end, 10);
-  if (end == name + 7 || *end != '.' || sub >= c->sublayers)
+  if (end == name + 7 || *end != '.' || sub >= (mtp ? c->mtp_layers : c->sublayers))
     return -1;
-  int block = c->block_of[sub];
-  int mixer = c->block[block].mixer;
+  int block = mtp ? (int)sub : c->block_of[sub];
+  int mixer = mtp ? M5_MIXER_ATTENTION : c->block[block].mixer;
   for (size_t i = 0; i < sizeof k_mlx_names / sizeof *k_mlx_names; ++i) {
     if ((k_mlx_names[i].mixer >= 0 && k_mlx_names[i].mixer != mixer) ||
         !(rest = after(end + 1, k_mlx_names[i].name)))
@@ -1863,23 +1881,25 @@ int m5_mlx_name(const m5_config *c, const char *name, m5_place *out) {
     case FUSE_BETA: out->rows = h + hh * h, out->row = h; break;
     default: break;
     }
-    int n = snprintf(out->name, sizeof out->name, "language_model.model.layers.%d.%s%s", block,
-                     k_mlx_names[i].mlx, rest);
+    int n = snprintf(out->name, sizeof out->name, "language_model.%s.layers.%d.%s%s",
+                     mtp ? "mtp" : "model", block, k_mlx_names[i].mlx, rest);
     return n > 0 && (size_t)n < sizeof out->name ? 0 : -1;
   }
   return -1;
 }
 
 // The parts of an export the text engine does not load.
+static int mlx_vision(const char *name) {
+  return starts(name, "vision_tower.") || starts(name, "multi_modal_projector.");
+}
 static int mlx_unread(const char *name) {
-  return starts(name, "language_model.mtp.") || starts(name, "vision_tower.") ||
-         starts(name, "multi_modal_projector.");
+  return starts(name, "language_model.mtp.") || mlx_vision(name);
 }
 
-// One matrix of the trunk that holds input projections, not convolutions.
+// One matrix that holds input projections, not convolutions.
 static int is_matrix(const entry *w) {
   return w->dtype == QD_TYPE_BF16 && w->rank == 2 && !is_vision(w->key) &&
-         !starts(w->key, "mtp_") && !strstr(w->key, "_conv1d.");
+         !strstr(w->key, "_conv1d.");
 }
 
 // Matrices whose kernels read codes only; the rest also take BF16.
@@ -1912,6 +1932,63 @@ static int check_mxfp4(const json_t *quantization, const char *module, char *err
   return 0;
 }
 
+// Adds the format of w, a matrix or a layer's first expert, to out->quant.
+// names: the file's n tensors, sorted.
+static int mlx_format(const m5_config *c, const json_t *quantization, const char **names,
+                      uint32_t n, const entry *w, m5_converted *out, char *error, size_t size) {
+  char *stem = checkpoint_name(c, w->key);
+  if (!stem)
+    return fail(error, size, "out of memory");
+  m5_place at;
+  int st;
+  if (!is_matrix(w)) {
+    strcpy(strstr(stem, ".experts.") + strlen(".experts."), "w1");
+    st = m5_mlx_name(c, stem, &at) || check_mxfp4(quantization, at.name, error, size);
+    stem[strlen(stem) - 1] = '2';
+    st = st || m5_mlx_name(c, stem, &at) || check_mxfp4(quantization, at.name, error, size);
+    free(stem);
+    return st ? -1 : 0;
+  }
+  stem[strlen(stem) - strlen(".weight")] = 0;
+  if (m5_mlx_name(c, stem, &at)) {
+    st = fail(error, size, "no MLX name for %s", stem);
+    free(stem);
+    return st;
+  }
+  // A module with its own entry has that format. One without takes the
+  // defaults if the file holds its scales, else it is BF16.
+  const json_t *own = json_object_get(quantization, at.name);
+  char scales[sizeof at.name + 8];
+  snprintf(scales, sizeof scales, "%s.scales", at.name);
+  const char *key = scales;
+  int coded = own ? !json_is_false(own)
+                  : bsearch(&key, names, n, sizeof *names, by_name) != NULL;
+  qd_affine f = {0};
+  st = 0;
+  if (coded)
+    st = qd_affine_parse(quantization, at.name, NULL, &f, error, size);
+  if (!st && coded && (f.lut || f.group != 64u || (f.bits != 4 && f.bits != 8)))
+    st = fail(error, size,
+              "%s has %u-bit codes in groups of %u; NemoChonk's kernels read MLX affine 4 or "
+              "8-bit codes in groups of 64",
+              at.name, f.bits, f.group);
+  if (!st && !coded && needs_codes(stem))
+    st = fail(error, size,
+              "%s is not quantized; NemoChonk reads it as MLX affine 4 or 8-bit codes in groups "
+              "of 64",
+              at.name);
+  if (!st && coded && w->columns % f.group)
+    st = fail(error, size, "%s has %llu inputs, which do not fill groups of %u", at.name,
+              (unsigned long long)w->columns, f.group);
+  if (st) {
+    free(stem);
+    return -1;
+  }
+  out->quant[out->quant_count++] = (m5_quant){
+      .name = stem, .bits = f.bits, .group = f.group, .rows = w->rows, .columns = w->columns};
+  return 0;
+}
+
 static int mlx_load(const char *directory, const m5_config *c, const qd_checkpoint *checkpoint,
                     m5_converted *out, char *error, size_t size) {
   char path[4096];
@@ -1935,63 +2012,22 @@ static int mlx_load(const char *directory, const m5_config *c, const qd_checkpoi
       names[i] = qd_checkpoint_tensor(checkpoint, i)->name;
     qsort(names, n, sizeof *names, by_name);
   }
+  for (uint32_t i = 0; i < n && !st && c->mtp_layers; ++i)
+    out->mtp |= starts(names[i], "language_model.mtp.");
   for (size_t i = 0; i < src.count && !st; ++i) {
     const entry *w = &src.items[i];
-    int experts = ends(w->key, ".experts.0.w1.weight") && !starts(w->key, "mtp_");
-    if (!is_matrix(w) && !experts)
+    int mtp = starts(w->key, "mtp_");
+    if ((!is_matrix(w) && !ends(w->key, ".experts.0.w1.weight")) || (mtp && !out->mtp))
       continue;
-    char *stem = checkpoint_name(c, w->key);
-    if (!stem) {
-      st = fail(error, size, "out of memory");
-      break;
+    st = mlx_format(c, quantization, names, n, w, out, error, size);
+    if (st && mtp) { // the model runs without its head; only --mtp needs the reason
+      snprintf(out->mtp_problem, sizeof out->mtp_problem, "%s", error);
+      out->mtp = st = 0;
     }
-    m5_place at;
-    if (experts) {
-      strcpy(strstr(stem, ".experts.") + strlen(".experts."), "w1");
-      st = m5_mlx_name(c, stem, &at) || check_mxfp4(quantization, at.name, error, size);
-      stem[strlen(stem) - 1] = '2';
-      st = st || m5_mlx_name(c, stem, &at) || check_mxfp4(quantization, at.name, error, size) ? -1
-                                                                                              : 0;
-      free(stem);
-      continue;
-    }
-    stem[strlen(stem) - strlen(".weight")] = 0;
-    if (m5_mlx_name(c, stem, &at)) {
-      st = fail(error, size, "no MLX name for %s", stem);
-      free(stem);
-      break;
-    }
-    // A module with its own entry has that format. One without takes the
-    // defaults if the file holds its scales, else it is BF16.
-    const json_t *own = json_object_get(quantization, at.name);
-    char scales[sizeof at.name + 8];
-    snprintf(scales, sizeof scales, "%s.scales", at.name);
-    const char *key = scales;
-    int coded = own ? !json_is_false(own)
-                    : bsearch(&key, names, n, sizeof *names, by_name) != NULL;
-    qd_affine f = {0};
-    if (coded)
-      st = qd_affine_parse(quantization, at.name, NULL, &f, error, size);
-    if (!st && coded && (f.lut || f.group != 64u || (f.bits != 4 && f.bits != 8)))
-      st = fail(error, size,
-                "%s has %u-bit codes in groups of %u; NemoChonk's kernels read MLX affine 4 or "
-                "8-bit codes in groups of 64",
-                at.name, f.bits, f.group);
-    if (!st && !coded && needs_codes(stem))
-      st = fail(error, size,
-                "%s is not quantized; NemoChonk reads it as MLX affine 4 or 8-bit codes in groups "
-                "of 64",
-                at.name);
-    if (!st && coded && w->columns % f.group)
-      st = fail(error, size, "%s has %llu inputs, which do not fill groups of %u", at.name,
-                (unsigned long long)w->columns, f.group);
-    if (st) {
-      free(stem);
-      break;
-    }
-    out->quant[out->quant_count++] = (m5_quant){
-        .name = stem, .bits = f.bits, .group = f.group, .rows = w->rows, .columns = w->columns};
   }
+  while (!st && !out->mtp && out->quant_count &&
+         starts(out->quant[out->quant_count - 1].name, "mtp_"))
+    free(out->quant[--out->quant_count].name);
   if (!st)
     qsort(out->quant, out->quant_count, sizeof *out->quant, by_quant);
   free_entries(&src);
@@ -2021,8 +2057,9 @@ static int check_mlx(const m5_config *c, const m5_converted *v, const qd_checkpo
     const entry *w = &src.items[i];
     int conv = ends(w->key, ".attention.q_conv1d.weight");
     int experts = ends(w->key, ".experts.0.w1.weight");
-    if (is_vision(w->key) || starts(w->key, "mtp_") || ends(w->key, ".qscale_weight") ||
-        (strstr(w->key, ".experts.") && !experts) || (strstr(w->key, "_conv1d.") && !conv))
+    if (is_vision(w->key) || (starts(w->key, "mtp_") && !v->mtp) ||
+        ends(w->key, ".qscale_weight") || (strstr(w->key, ".experts.") && !experts) ||
+        (strstr(w->key, "_conv1d.") && !conv))
       continue;
     char *name = checkpoint_name(c, w->key);
     if (!name) {
@@ -2075,16 +2112,18 @@ static int check_mlx(const m5_config *c, const m5_converted *v, const qd_checkpo
     free_entries(&list);
     return st;
   }
-  if (compare(c, &list, checkpoint, mlx_unread, out, error, size))
+  if (compare(c, &list, checkpoint, v->mtp ? mlx_vision : mlx_unread, out, error, size))
     return -1;
-  for (uint32_t b = 0; b < c->blocks && !st; ++b) {
+  for (uint32_t b = 0; b < c->blocks + (v->mtp ? c->mtp_layers : 0) && !st; ++b) {
     char name[128];
+    int mtp = b >= c->blocks;
 #define SECOND(suffix, n)                                                                          \
-  (snprintf(name, sizeof name, "language_model.model.layers.%u." suffix, b),                       \
+  (snprintf(name, sizeof name, "language_model.%s.layers.%u." suffix, mtp ? "mtp" : "model",       \
+            mtp ? b - c->blocks : b),                                                              \
    check_second(checkpoint, name, n, error, size))
-    if (c->block[b].mixer == M5_MIXER_GDP)
+    if (!mtp && c->block[b].mixer == M5_MIXER_GDP)
       st = SECOND("self_attn.conv1d.weight", c->gdp_conv);
-    if (!st && c->block[b].ffn == M5_FFN_MOE)
+    if (!st && (mtp || c->block[b].ffn == M5_FFN_MOE))
       st = SECOND("mlp.switch_mlp.w1.weight", c->expert_hidden) ||
            SECOND("mlp.switch_mlp.w1.scales", c->expert_hidden) ||
            SECOND("mlp.switch_mlp.w2.weight", c->expert_latent) ||

@@ -12,6 +12,7 @@
 #include "../src/model_plan.h"
 #include "../src/model_plan_internal.h"
 #include "../src/nemochonk_embedding.h"
+#include "../src/nemochonk_mtp.h"
 
 #include <assert.h>
 #include <jansson.h>
@@ -53,7 +54,16 @@ typedef struct {
   const char *swap;   // exchange this tensor's last two dimensions
   uint64_t offset;
   int experts;        // 8 unless set
+  int head;           // with an MTP head in the published layout
 } file;
+
+// The published mtp_config, with the tiny model's indexer.
+static const char k_mtp_config[] =
+    "{\"n_layers\":1,\"depth\":3,\"ragged_attention\":null,\"target_activation_layers\":\"-1\","
+    "\"norm_strategy\":\"megatron\",\"dspark\":null,\"is_moe\":true,\"nope\":\"nope\","
+    "\"shortcut_moe\":true,\"dsa\":{\"topk\":8,\"n_heads\":2,\"head_dim\":128,\"rope_head_dim\":0,"
+    "\"match_nope\":true,\"ssmax_scaling\":false,\"norm_eps\":1e-06,\"sharing\":null,"
+    "\"fp8_indexer\":true,\"fp8_kv_cache\":false}}";
 
 static void add(file *f, const char *dtype, int size, const char *name, int rank, ...) {
   if (f->skip && !strcmp(f->skip, name))
@@ -126,13 +136,15 @@ static void tensors(file *f) {
   matrix(f, "language_model.lm_head", 128, D, 8);
   add(f, "BF16", 2, "language_model.model.norm.weight", 1, D);
   add(f, "F32", 4, "language_model.model.wide_residual_readout.read_logit", 1, 3);
-  for (int b = 0; b < 4; ++b) {
+  for (int b = 0; b < 4 + f->head; ++b) {
     char p[64], n[128];
-    snprintf(p, sizeof p, "language_model.model.layers.%d.", b);
+    int head = b == 4;
+    snprintf(p, sizeof p, "language_model.%s.layers.%d.", head ? "mtp" : "model", head ? 0 : b);
 #define N(suffix) (snprintf(n, sizeof n, "%s" suffix, p), n)
     add(f, "BF16", 2, N("input_layernorm.weight"), 1, D);
-    residual(f, N("attention_wide_residual"));
-    if (b == 1) {
+    if (!head)
+      residual(f, N("attention_wide_residual"));
+    if (b == 1 || head) {
       matrix(f, N("self_attn.qkv_proj"), 64 + 32 + 32, D, 8);
       matrix(f, N("self_attn.o_proj"), D, 64, 8);
       matrix(f, N("self_attn.indexer.wq_b"), 256, D, 8);
@@ -155,7 +167,8 @@ static void tensors(file *f) {
     if (b == 3)
       continue;
     add(f, "BF16", 2, N("post_attention_layernorm.weight"), 1, D);
-    residual(f, N("ffn_wide_residual"));
+    if (!head)
+      residual(f, N("ffn_wide_residual"));
     if (b == 0) {
       matrix(f, N("mlp.w1"), HID, D, 8);
       matrix(f, N("mlp.w2"), D, HID, 8);
@@ -167,7 +180,8 @@ static void tensors(file *f) {
     matrix(f, N("mlp.routed_expert_up_proj"), D, L, 8);
     add(f, "BF16", 2, N("mlp.routed_expert_norm.weight"), 1, L);
     add(f, "BF16", 2, N("mlp.shortcut_norm.weight"), 1, D);
-    add(f, "F32", 4, N("mlp.shortcut_wide_residual.read_logit"), 1, 3);
+    if (!head)
+      add(f, "F32", 4, N("mlp.shortcut_wide_residual.read_logit"), 1, 3);
     matrix(f, N("mlp.shared_experts.w1"), X, D, 8);
     matrix(f, N("mlp.shared_experts.w2"), D, X, 8);
     json_t *mxfp4 = json_pack("{s:i,s:i,s:s}", "bits", 4, "group_size", 32, "mode", "mxfp4");
@@ -179,8 +193,17 @@ static void tensors(file *f) {
     add(f, "U8", 1, N("mlp.switch_mlp.w2.scales"), 3, E, L, X / 32);
 #undef N
   }
-  // Parts the text engine leaves out, large enough to show in a plan.
-  add(f, "BF16", 2, "language_model.mtp.layers.0.linear.weight", 2, 1024, 1024);
+  if (f->head) {
+    json_error_t e;
+    json_object_set_new(json_object_get(f->config, "text_config"), "mtp_config",
+                        json_loads(k_mtp_config, 0, &e));
+    matrix(f, "language_model.mtp.eagle_linear", D, 2 * D, 0);
+    add(f, "BF16", 2, "language_model.mtp.norm.weight", 1, D);
+    add(f, "BF16", 2, "language_model.mtp.norm_e.weight", 1, D);
+    add(f, "BF16", 2, "language_model.mtp.norm_h.weight", 1, D);
+  } else { // one this reader does not know, large enough to show in a plan
+    add(f, "BF16", 2, "language_model.mtp.layers.0.linear.weight", 2, 1024, 1024);
+  }
   add(f, "BF16", 2, "vision_tower.patch_conv.weight", 2, 1024, 1024);
   add(f, "BF16", 2, "multi_modal_projector.w_in.weight", 2, 1024, 1024);
 }
@@ -461,6 +484,48 @@ int main(int argc, char **argv) {
   tensors(&f);
   add(&f, "BF16", 2, LAYER(0, "mlp.gate.weight"), 2, 8, 256);
   refused(&f, broken, LAYER(0, "mlp.gate.weight"), "unexpected tensor");
+
+  // 7. The MTP head: read under the converted checkpoint's names, and left out
+  // with its reason when its format is not one the kernels read.
+  f = begin();
+  f.head = 1;
+  tensors(&f);
+  finish(&f, broken);
+  if (check(broken, &c, &v, &m, error, sizeof error)) {
+    fprintf(stderr, "MTP head: %s\n", error);
+    return 1;
+  }
+  assert(v.mtp && c.mtp_layers == 1 && c.mtp_depth == 3 && c.mtp_index_topk == 8);
+  assert(bits_of(&v, "mtp_linear") == 0 && bits_of(&v, "mtp_layers.0.attention.wv") == 8 &&
+         bits_of(&v, "mtp_layers.0.gate") == 0 && bits_of(&v, "mtp_layers.0.shared_experts.w1") == 8);
+#define HEAD "language_model.mtp."
+  place(&c, "mtp_linear.weight", HEAD "eagle_linear.weight", 0, 0);
+  place(&c, "mtp_norm_h.weight", HEAD "norm_h.weight", 0, 0);
+  place(&c, "mtp_layers.0.attention.wv", HEAD "layers.0.self_attn.qkv_proj", 96, 128);
+  place(&c, "mtp_layers.0.experts.w1.scales", HEAD "layers.0.mlp.switch_mlp.w1.scales", 0, 0);
+  assert(m5_mlx_name(&c, "mtp_layers.1.gate", &at));
+  assert(nk_own_head(HEAD "norm.weight") && !nk_own_head("language_model.model.norm.weight"));
+  assert(nk_mtp_check(&c, &v, error, sizeof error) && strstr(error, "Nano's dimensions"));
+  m5_converted_free(&v);
+  f = begin();
+  f.head = 1;
+  f.skip = HEAD "norm_e.weight";
+  tensors(&f);
+  refused(&f, broken, HEAD "norm_e.weight", "missing tensor");
+  f = begin();
+  f.head = 1;
+  f.swap = HEAD "layers.0.mlp.switch_mlp.w2.weight";
+  tensors(&f);
+  refused(&f, broken, HEAD "layers.0.mlp.switch_mlp.w2.weight", "second dimension");
+  f = begin();
+  f.head = 1;
+  tensors(&f);
+  json_object_set_new(f.quant, HEAD "layers.0.mlp.switch_mlp.w1", format(3, 64, "affine"));
+  finish(&f, broken);
+  assert(!check(broken, &c, &v, &m, error, sizeof error) && !v.mtp);
+  assert(!m5_converted_matrix(&v, "mtp_linear") && m5_converted_matrix(&v, "layers.2.gate"));
+  assert(nk_mtp_check(&c, &v, error, sizeof error) && strstr(error, "3-bit affine"));
+  m5_converted_free(&v);
 
   if (argc > 2) {
     if (check(argv[2], &c, &v, &m, error, sizeof error)) {

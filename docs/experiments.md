@@ -45,6 +45,32 @@ file, 44.6 GiB in all. The table has the change in reads against the store
 
 Counts only: no reply was timed under another rule. One model and scripted sessions.
 
+## MTP drafts from NemoChonk's own head
+
+**Added** as an option on December 29, 2026: `--nemo-mtp` works with the converted checkpoint and oQ4e's layout, and with [reuse and parking](nemochonk.md#mtp-drafts). Copied drafts stay the default.
+
+The converted checkpoint already held the draft head, with 2-bit experts, but Quench only
+drafted with the GGUF companion's. `tests/nemochonk_drafts_test.py` ran on the 48 GiB
+M5 Max: one greedy run of 240 output IDs per prompt and setting, BF16 KV,
+capacity 6,144, chunk 2,048 ([all runs](../benchmarks/nemochonk-mtp-2026-12-29.csv)). The cells
+are decoded IDs per second and accepted drafts.
+
+| Converted checkpoint | File copy, 3,118 IDs | File copy, 2,008 IDs | Prose, 29 IDs | Code, 33 IDs |
+| --- | ---: | ---: | ---: | ---: |
+| No drafts | 84.4 | 84.2 | 92.1 | 92.4 |
+| Copied drafts | 287.4, 203/203 | 282.4, 202/202 | 89.4, 5/7 | 96.9, 21/28 |
+| MTP 1 | 120.0, 116/122 | 116.6, 114/123 | 99.5, 80/158 | 113.9, 106/133 |
+| MTP 2 | 136.1, 153/170 | 137.1, 153/168 | 89.7, 103/269 | 123.0, 138/201 |
+| MTP 3 | 145.9, 171/201 | 143.2, 169/201 | 78.7, 106/393 | 117.0, 152/259 |
+| MTP 3, 22 GiB of experts in memory | 105.0, 171/201 | 132.8, 169/201 | 61.7, 106/393 | 85.6, 152/259 |
+
+- **Output.** All IDs and the final BF16 logits equaled the run with no drafts in every cell.
+- **2-bit experts are enough for the head.** The same target also drafted with the head in oQ4e's layout: MXFP4 experts and 8-bit or BF16 matrices, written from the GGUF companion's weights. It accepted 117/121, 115/122, 79/159 and 105/133 with one draft and 173/195, 172/196, 112/376 and 149/268 with three, 606 of 1,035 in all against 598 of 1,054. That head is 0.80 GiB larger.
+- **oQ4e itself was not run.** Its weights are not on this Mac. The check above covers the layout and kernels of its head. The names, types and shapes of the published file were checked from its headers.
+- **Reuse.** On the converted checkpoint, `make nemochonk-prefix-gpu-test` found equal IDs and logits after an extension, an exact repeat, a fork, a stop, two parked restores and a pause. Each reused reply also accepted and proposed as many drafts as a fresh one, so the head's rows came back too. A restart read a 2,560-ID prefix from disk in 0.12 s to the first ID instead of 2.85 s, with the same reply and drafts.
+- **A GGUF bug, now fixed.** The same test stopped on the IQ2_S file with "no finite logit", with and without drafts. When the last chunk of a prompt had 9 to 16 tokens, the kernel for that many packed rows wrote GDP projections to the wrong places, because it has no output stride. Replies to such prompts were wrong or failed in 0.4.0 and 0.4.1. They now use the tile for longer chunks.
+- **Not tried: copies first, then the head.** `--nemo-mtp` turns copied drafts off. Copying was twice as fast on the file copies, and the head was faster on the other two replies.
+
 ## Qwen3.5 4B agent workflows
 
 One `mlx-community/Qwen3.5-4B-4bit` run of the [agent suite](evaluation.md#agent-workflows)

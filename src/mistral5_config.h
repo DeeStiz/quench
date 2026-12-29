@@ -169,7 +169,8 @@ typedef struct {
 // also lists matrices left in BF16, with bits 0, and the experts are MXFP4.
 typedef struct {
   int mlx;          // an oQ export
-  int mtp;          // the MTP head was converted
+  int mtp;          // holds an MTP head this reader knows
+  char mtp_problem[256]; // why an export's head is not read
   m5_quant *quant;  // sorted by name
   uint32_t quant_count;
 } m5_converted;

@@ -27,6 +27,8 @@ static void transfer(const nk_forward *f, nk_data_fn data, unsigned char *p, int
       p = copy(p, data(b->gdp_cache.conv), conv, restore);
     }
   }
+  if (f->tail)
+    p = copy(p, data(f->tail), nk_tail_bytes(f), restore);
   p = copy(p, data(f->logits), (size_t)f->vocab * 2, restore);
   copy(p, data(f->token), sizeof(uint32_t), restore);
 }
@@ -76,7 +78,7 @@ void nk_prefix_resume(nk_prefix *p, const nk_forward *f, nk_data_fn data, const 
 void nk_prefix_save(nk_prefix *p, const nk_forward *f, nk_data_fn data,
                     const uint32_t *ids, uint32_t count, uint32_t reused) {
   if (!p->ids) {
-    size_t bytes = (size_t)f->vocab * 2 + sizeof(uint32_t);
+    size_t bytes = nk_tail_bytes(f) + (size_t)f->vocab * 2 + sizeof(uint32_t);
     size_t block = ncg_state_bytes(&f->d.gdp) + ncg_conv_bytes(&f->d.gdp);
     for (uint32_t i = 0; i < f->blocks; ++i)
       if (f->block[i].mixer == NCR_MIX_GDP)

@@ -27,9 +27,14 @@ static inline int nk_input_table(const char *name) {
 }
 
 // Backbone tensors the engine binds. An export's MTP head is under the text
-// model's prefix and is not run.
+// model's prefix and is bound only to draft (nk_own_head).
 static inline int nk_resident(const char *name) {
   return nk_input_table(name) < 0 && strncmp(name, "language_model.mtp.", 19);
+}
+
+// The MTP head of a converted checkpoint or an export.
+static inline int nk_own_head(const char *name) {
+  return !strncmp(name, "mtp_", 4) || !strncmp(name, "language_model.mtp.", 19);
 }
 
 // Both the planner and the engine use the validated tensor's row stride.

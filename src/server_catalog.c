@@ -169,10 +169,9 @@ static int by_path(const void *a, const void *b) {
 }
 
 int qs_nemo_head(qd_arch arch, const char *directory, char *error, size_t size) {
-  if (arch != QD_ARCH_MISTRAL5 || !qd_nemochonk_gguf(directory))
+  if (arch != QD_ARCH_MISTRAL5)
     return 0;
-  uint64_t weights, state, per_position;
-  return nk_mtp_plan(directory, &weights, &state, &per_position, error, size) ? -1 : 1;
+  return nk_mtp_head(directory, error, size) ? -1 : 1;
 }
 
 static int inspect(qs_catalog *c, const candidate *item, qs_entry *row) {

@@ -32,11 +32,35 @@ build/quench check "$dir" --capacity 2048 --mtp 3
 build/quench serve "$dir" --capacity 2048 --nemo-mtp 3
 ```
 
-- **MTP.** `quench-generate --mtp 1` through `--mtp 3` or the server's `--nemo-mtp [NAME=]N` selects the MXFP4 head. It adds about 3.27 GiB of weights. Quench pairs target readouts with the following token, verifies proposals in a batch, and rolls back rejected rows. The target still decides each emitted token. MTP replaces copied drafts for this model. Omit the option to keep the usual defaults.
+- **MTP.** The MXFP4 file is the model's draft head, with about 3.27 GiB of weights. [MTP drafts](#mtp-drafts) says how to use it.
 - **Images.** Send inline PNG or JPEG data URLs as user `image_url` parts in `/v1/chat/completions`. Quench checks the projector before advertising image input. It prefers Q8_0, falling back to `mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf`. Set `QUENCH_NEMO_PROJECTOR=bf16` or `q8_0` to require one format. The encoder uses CoreGraphics high-quality resizing and at most 512 merged patches per image, with a longest edge of 1,540 pixels. Each 28 × 28 region contributes one embedding. Each row ends in a text separator. Resizing and the patch limit can change results compared with llama.cpp. Allow extra memory during image processing, outside the decoder plan.
-- **State.** Image requests and MTP requests process the full prompt. Ordinary text prefix snapshots omit image features and the draft cache. If an MTP turn pauses, it resumes with target-only steps. SSD expert settings apply to the target. The MTP head stays resident.
+- **State.** Image requests process the full prompt, because prefix snapshots omit image features. SSD expert settings apply to the target. The MTP head stays resident.
 
 See [the comparison with llama.cpp](experiments.md#december-26-2026-nemochonk-nano-gguf-companions) for the measured draft acceptance, image checks and memory use. To compare the resident and SSD paths on a Mac with room for both, build `build/stream_cli`, `build/quench` and `build/stages.metallib`, then check the inputs with `python3.15 -I tests/nemochonk_gguf_stream_test.py "$dir" --dry-run`. Run the same command without `--dry-run` only inside an [exclusive GPU window](benchmarks.md).
+
+## MTP drafts
+
+NemoChonk comes with a one-layer head that predicts the tokens after the next one. `quench-generate --mtp 1` through `--mtp 3`, or the server's `--nemo-mtp [NAME=]N`, drafts that many tokens per step with it. The model then checks them in one batch and rolls back the rejected ones, so it still decides every token. MTP replaces copied drafts for this model. Without the option, Quench drafts by copying and leaves the head on disk.
+
+| Model file | Where its head is | Size |
+| --- | --- | ---: |
+| [Converted checkpoint](#converted-checkpoint) | In the folder, with 2-bit experts | 0.89 GiB |
+| [oQ4e MLX file](#mlx-files) | In the folder, with MXFP4 experts | 1.69 GiB |
+| [IQ2_S GGUF file](#gguf-files) | In the [companion file](#gguf-companions), with its own token embedding and output matrix | 3.27 GiB |
+
+- **Memory.** `quench check MODEL --mtp 3` includes the head, its cache and the extra state that rolling back needs. The head of a converted or MLX folder uses the model's own embedding and output matrix. Its experts stay in memory when the [model's are on the SSD](ssd-experts.md).
+- **Reuse.** [Prefix reuse](#prefix-reuse), [parking](#parking), the [cache on disk](server.md#keep-the-prompt-cache-across-restarts) and paused replies work with MTP. They keep the head's rows and the model's last output row, which the head pairs with the next token. A cache saved without MTP isn't used with it, or the other way round.
+- **Images** need the GGUF companions, with or without MTP.
+
+Decode speed of the converted checkpoint on a 48 GiB M5 Max, 240 greedy tokens per reply, one run each:
+
+| Reply | No drafts | Copied drafts | MTP 1 | MTP 2 | MTP 3 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Writing a file again (3,118-ID prompt) | 84.4 IDs/s | **287.4** | 120.0 | 136.1 | 145.9 |
+| A C function | 92.4 | 96.9 | 113.9 | **123.0** | 117.0 |
+| An explanation in prose | 92.1 | 89.4 | **99.5** | 89.7 | 78.7 |
+
+For ordinary replies, start with `--nemo-mtp 1` or `2`. Three drafts were slower than none on prose, where only 27% were accepted. Keep copied drafts for work that repeats its input, such as editing files. Every output ID and the final logits equaled the run with no drafts ([all runs](experiments.md#mtp-drafts-from-nemochonks-own-head)).
 
 ## C reader, tokenizer and memory plan
 
@@ -115,7 +139,7 @@ The registry has no reasoning-effort capability (`QD_CAP_*`): its levels are a r
 
 ### Memory plan (`src/plan_mistral5.c`)
 
-`build/quench check MODEL` plans the original checkpoint as stored, and the variants beside it. A converted folder is planned as the engine binds it: its trunk mapped in place except for the [token embedding rows](#token-embedding-memory), no requantisation options, and no MTP head, KV or verify checkpoints because the converted checkpoint has no runnable MTP companion. `--expert-bits B --rest-bits B --no-vision --no-mtp` plans one variant directly; other families refuse those options. The bit counts are effective bits per weight, scales included.
+`build/quench check MODEL` plans the original checkpoint as stored, and the variants beside it. A converted folder is planned as the engine binds it: its trunk mapped in place except for the [token embedding rows](#token-embedding-memory), no requantisation options, and its MTP head, KV and verify checkpoints only with `--mtp N`. `--expert-bits B --rest-bits B --no-vision --no-mtp` plans one variant directly; other families refuse those options. The bit counts are effective bits per weight, scales included.
 
 - **Weights as stored:** the shared binder over the backbone and vision components; the MTP head counts as draft weights. In the preview's shards 60,616 of the 60,861 tensors (58.26 GiB) start at offsets that are not 16-byte aligned, so the binder plans copies of 56.52 of the 57.20 GiB of trunk and vision weights instead of mapping them in place. A converted checkpoint should align them.
 - **Weights requantised:** tensor by tensor from the index. Routed experts are planned at the expert bits (their old scales dropped). BF16 matrices of at least 256 × 256, except the router gate, are planned at the rest bits, and the fp8 qscale tensors are dropped (the converter requantises the BF16 source). Everything else stays as stored. The largest buffer is one layer's experts or the unembedding.
@@ -150,7 +174,6 @@ The stored checkpoint still exceeds the working set by more than 22 GiB. Under t
 - Tool schemas are not validated as Draft 7 JSON Schema. A tool without `parameters`, which mistral-common refuses, is written with `{}`.
 - Tool arguments with `NaN`, `Infinity` or integers past 64 bits are not JSON to jansson, so they are written as a string where Python would keep the number.
 - Sampling defaults (temperature 0.7, top-p 0.95) are provisional.
-- The converted and MLX engines do not use the embedded MTP head.
 
 ### Checks
 
@@ -281,7 +304,7 @@ The converted checkpoint reproduces the study's row to the head's difference (0.
 | Storing the widths (`U8 [512]`) and building the table in the adapter | −10 KiB a layer | | the full table is stored, as the owner asked; the widths are its first column |
 | One worker process | | 0.14 s an expert at q2, 0.067 s at q3 and q4, so about 27 minutes by that estimate (not run) | two workers: 14 minutes measured |
 | Search slices of 2,048, 8,192 or 32,768 groups | | 0.141–0.151 s an expert at q2 | 8,192 kept; no difference |
-| MTP experts at q3g128c | +0.37 GiB | not measured | q2g128a, as the study sized the head (0.89 GiB); MTP acceptance is unmeasured at any width |
+| MTP experts at q3g128c | +0.37 GiB | not measured | q2g128a, as the study sized the head (0.89 GiB); [its acceptance](#mtp-drafts) is measured at this width only |
 | A torch converter | | | numpy only, so the core's tests run on Linux without torch |
 | Zero gaps between tensors without index entries | | the first conversion did this; `safetensors` 0.x refused the two rest shards ("invalid offset"), and the format forbids holes in the byte buffer | gaps are now `__pad__.<n>` U8 tensors; every shard opens with `safe_open` |
 
@@ -297,7 +320,7 @@ Quench opens the oQ4e export of this model without converting it:
 
 With 48–64 GB, use either the smaller [converted checkpoint](#converted-checkpoint) or [SSD expert paging](ssd-experts.md) (`--expert-memory`). No Mac here can hold all experts of the oQ4e export in memory at once, so resident parity was checked in parts ([results](#checks-of-the-mlx-layout)) and the full file has run with SSD experts.
 
-- **What is read.** The text model. The MTP head and the vision encoder stay on disk, as with the converted checkpoint.
+- **What is read.** The text model, and the MTP head [when it drafts](#mtp-drafts). The vision encoder stays on disk, as with the converted checkpoint.
 - **Formats.** Every module's format comes from the `quantization` block of `config.json` and is checked against its tensors. The routed experts must be MXFP4 in groups of 32. The embedding, head, latent projections, shared experts and dense FFNs must be affine at 4 or 8 bits in groups of 64. Any other matrix may be affine or BF16. Anything else is refused with the module's name and its format.
 - **Joined matrices.** The export keeps a GDP block's `wq`, `wk`, `wv` and `wo_gate` as rows of one matrix, `wqkv_gate`, its decay and beta in `w_decay_beta`, and an attention block's `wq`, `wk` and `wv` in `qkv_proj`. `m5_mlx_name` (`src/mistral5_config.c`) gives the MLX name and first row of each converted name, and the emitters pass that row to the shared projection kernels.
 - **Experts.** `ncm_expert_up_mxfp4`, `ncm_expert_down_mxfp4` and `ncm_expert_mm_mxfp4` (`src/nemochonk_moe.metal`) multiply by the published 4-bit codes and exponents. Every MXFP4 weight is exact in BF16, so nothing is lost in the matrix-unit kernel's tiles. `ncm_router_logits_bf16` reads the BF16 router.
@@ -332,16 +355,16 @@ The expert steps of one MoE block on the 48 GiB M5 Max, with 512 experts:
 
 `src/nemochonk.c` (`mk/nemochonk.mk`) is the `QD_ARCH_MISTRAL5` adapter. It runs the [GGUF](#gguf-files), converted and [MLX](#mlx-files) checkpoints through the merged kernels, wired by the Metal-free graph builder `src/nemochonk_graph.c`, whose scratch requests the planner also counts.
 
-- **Open.** For the converted checkpoint, Quench reads `params.json` and `quench_nemochonk.json` and checks every tensor and expert table (`m5_check_converted`). It maps the trunk's shards in place (the MTP head stays on disk) and binds each block's mixer and FFN by the names in [files and tensor names](#files-and-tensor-names). Buffer 0 is reserved, so a handle of 0 always means "unbound".
-- **Refused.** The original checkpoint ("convert it with tools/nemochonk_convert.py"), DFlash and quantized KV. Only the GGUF supports [MTP and images](#gguf-companions).
+- **Open.** For the converted checkpoint, Quench reads `params.json` and `quench_nemochonk.json` and checks every tensor and expert table (`m5_check_converted`). It maps the trunk's shards in place (the MTP head stays on disk unless it [drafts](#mtp-drafts)) and binds each block's mixer and FFN by the names in [files and tensor names](#files-and-tensor-names). Buffer 0 is reserved, so a handle of 0 always means "unbound".
+- **Refused.** The original checkpoint ("convert it with tools/nemochonk_convert.py"), DFlash and quantized KV. Only the GGUF supports [images](#gguf-companions).
 - **[Copied drafts](copy-drafts.md#hybrid-recurrent-adapters).** With `copy_gram` (the server's default, 8) a decode step forwards up to eight rows in one `NCR_DECODE | NCR_CAPTURE` graph (`NK_VERIFY`). Every row goes through the readout, head and argmax. The GDP blocks write their state and conv window after each row into the checkpoint buffers. A rejected row restores the accepted row's checkpoint (`nk_forward_rollback`, which calls `ncg_emit_restore` per GDP block). A block never spans the indexer's top-k, where a one-row step switches between dense and sparse attention.
 - **Prefill.** Chunks of up to the chunk size (2,048 by default, from the provider policy), split further at the request's `splits`. Only the last row goes through the readout and the output head (q8g64 for the converted checkpoint).
 - **Decode.** One token per graph in `NCR_DECODE` mode. Greedy argmax runs on the GPU, and host sampling uses the shared sampler. The stream callback may replace an ID, which is how the tests teacher-force.
 - **Graph variants.** Graphs are saved and replayed with patched parameters (the Qwen3.5 adapter's scheme, up to 64 variants).
-- **Between requests.** Streamed requests can [reuse a prefix](#prefix-reuse). A cold prefill zeroes the GDP state and conv windows, then writes each attention row before reading it. Fixed-ID generation always starts cold. Other conversations can be [parked](#parking) in host memory. Image and MTP requests start cold.
+- **Between requests.** Streamed requests can [reuse a prefix](#prefix-reuse). A cold prefill zeroes the GDP state and conv windows, then writes each attention row before reading it. Fixed-ID generation always starts cold. Other conversations can be [parked](#parking) in host memory. Image requests start cold.
 - **Scratch.** When the engine opens, it builds the largest graph (one chunk ending at the capacity) without running it. Every later graph runs in those buffers.
 - **Debug taps.** `set_taps` with any layer list records each block's last-row streams and MoE routing into a tap buffer (`tap` returns it); with none, no ops are added. `tools/nemochonk_tap_bisect.py` uses them.
-- **Rollback hooks.** `NCR_CAPTURE` and `ncg_emit_restore` allocate GDP checkpoint buffers and run at the engine level for both copied drafts and [GGUF MTP](#gguf-companions) (`make nemochonk-drafts-test`).
+- **Rollback hooks.** `NCR_CAPTURE` and `ncg_emit_restore` allocate GDP checkpoint buffers and run at the engine level for both copied drafts and [MTP](#mtp-drafts) (`make nemochonk-drafts-test`).
 
 ### Logit gates against the oracle
 
@@ -606,7 +629,7 @@ These measurements predate [scratch reuse](#scratch-reuse). They document the or
 
 - The indexer's key selection at the logit level. Past 2,048 positions the logits pass every gate, but on the tested prompt dense attention is only KL 0.0022 from sparse. Only the block-level look at one row ([long-context gates](#long-context-gates-past-2048-positions)) favours the sparse oracle, for both prefill and decode, at blocks 7–17.
 - Past 2,048 positions: more than one prompt, and positions past 3,711.
-- MTP rollback on converted/MLX checkpoints (GGUF MTP rollback is verified by `make nemochonk-drafts-test`).
+- The oQ4e file's own MTP head on the whole model. Its layout is checked against the published file, and [its format ran on another target](#mtp-drafts).
 - Host sampling against an oracle. It is seeded and repeatable through the server, but its distribution was not checked.
 - NemoChonk coexisting with every optional server lane at once. The private server test ran the primary, NemoChonk and Qwen3-TTS, so the image and Decision lanes were not exercised while NemoChonk is active.
 - The `force` option of `build/qwen35_cli` beyond the decode taps. Those taps depend on it. In that run, the forced step's next ID (1096) equals the gate run's first ID, and at block 3 decode and prefill differ by 1.3e-4.
@@ -641,7 +664,7 @@ The model ID is the folder name, `NemoChonk-95B-A7B-KS33mg-quench`, unless it is
 - **Replies.** `[THINK]…[/THINK]` becomes `reasoning_content`, and `[TOOL_CALLS]name[ARGS]{json}` becomes `tool_calls` with finish reason `tool_calls`. Streaming, stop strings, `max_tokens` (finish `length`) and the `</s>` stop ID behave as for other families.
 - **[Prefix reuse](#prefix-reuse).** The engine resumes at the last prompt and replays the rest, so a reused reply equals a fresh one. `usage.prompt_tokens_details.cached_tokens` counts the input IDs actually skipped. [Parking](#parking) keeps other conversations in host memory.
 - **Sampling.** The policy defaults are temperature 0.7, top-p 0.95, no top-k. They are provisional: the preview's card gives none. With `temperature` 0 the engine picks the argmax on the GPU. Sampling reads the logits back to the host and draws there. The [grouped BF16 sampler](#host-sampling) resets the seed and penalty history for each request.
-- **Drafting and images.** The server defaults to copied drafts. For MTP or images, use the [GGUF companions](#gguf-companions).
+- **Drafting and images.** The server defaults to copied drafts. `--nemo-mtp N` uses the [MTP head](#mtp-drafts) instead. Images need the [GGUF companions](#gguf-companions).
 - **Qwen3-TTS.** With NemoChonk active, `POST /v1/audio/speech` for `qwen3-tts` returns 503 because the voice lane needs 4.26 GiB and the remaining GPU working set is smaller. The error's `type` is `invalid_request_error`. Supertonic and Qwen3-ASR run on the CPU and are unaffected. In the other direction, a switch to NemoChonk while Qwen3-TTS is loaded does not fit at first, so `chat_fit` drains speech, unloads Qwen3-TTS and decides again. `tests/server_plan_test.py` checks the first decision without a GPU, and the GPU test saw the unload. Qwen3-TTS answers again after a switch back to the primary.
 
 ### Checks
@@ -693,7 +716,7 @@ The cost is replaying the previous reply as prefill before the first ID of the n
 Attention KV and FP8 indexer rows are append-only, so the rows below the prompt are never copied, and the replay overwrites the rows after it before any query reads them. The single host checkpoint adds about 28 MiB at 65,536 positions for the 32 GDP layers, BF16 logits, greedy ID and token history. Its size is independent of the reply length. It is allocated on first use and falls back to a cold prefill if allocation fails.
 
 - `make nemochonk-prefix-test` checks matching, the rewind to the prompt and the state copies with synthetic host buffers.
-- In an exclusive GPU window, `make nemochonk-prefix-gpu-test` runs one conversation with copied drafts off and on (`copy_gram` 0 and 8, with parking) and requires every reused request's complete output IDs and final BF16 logits to equal a fresh request's, prefilled whole and split where the reused state ended. The cases are a live extension, the live sequence itself, a fork inside a reply, a stop before feedback, the turn after it, and a switch that parks and restores both conversations. It also checks an exact repeat, a cancellation during decode, seeded sampling and a fixed-ID run. The 2,043-ID prompt crosses position 2,048 while decoding.
+- In an exclusive GPU window, `make nemochonk-prefix-gpu-test` runs one conversation with copied drafts off and on (`copy_gram` 0 and 8, with parking) and requires every reused request's complete output IDs and final BF16 logits to equal a fresh request's, prefilled whole and split where the reused state ended. The cases are a live extension, the live sequence itself, a fork inside a reply, a stop before feedback, the turn after it, and a switch that parks and restores both conversations. It also checks an exact repeat, a cancellation during decode, seeded sampling, a fixed-ID run and a paused reply. A model with an MTP head runs once more with three drafts from it, and must accept as many of them after a reuse as after a fresh prompt. The 2,043-ID prompt crosses position 2,048 while decoding.
 - `tests/nemochonk_server_test.py` checks real HTTP usage: a second turn that reuses its first prompt, an unrelated prompt that starts cold, and the first request's prompt coming back from parking with every ID cached.
 
 #### Exact reuse (December 20, 2026)
@@ -708,7 +731,7 @@ One GPU window compared this branch with `w4-baseline` (`adebf36`, which resumed
 
 ### Parking
 
-With `--park` (server default 8) and `--park-gib`, `src/nemochonk_park.c` copies the live conversation to host memory before a request that resumes none of it overwrites the device state: its token IDs, its prompt checkpoint and the attention rows below the prompt (BF16 K and V, the FP8 indexer key and its scale). The state and rows the reply's decode steps wrote are not kept, since a resume never uses them. A later request swaps a parked conversation in when it resumes more of it than of the live one, both counted at their prompts. The engine restores the rows and the checkpoint, then resumes at the end of that prompt as the table above says (`parked` in the server log). The oldest is dropped first within `--park` and `--park-gib`, and memory pressure frees them ([server](server.md#memory-pressure)). Each parked conversation holds about 28 MiB of checkpoint plus 9,248 bytes per prompt position for the 8 attention blocks (BF16 K and V of one 256-channel head, 128 indexer bytes and a 4-byte scale each) and 4 bytes per token ID. `make nemochonk-park-test` (portable) checks swaps, restores at the prompt, the selection rule, budgets and shedding with host buffers.
+With `--park` (server default 8) and `--park-gib`, `src/nemochonk_park.c` copies the live conversation to host memory before a request that resumes none of it overwrites the device state: its token IDs, its prompt checkpoint and the attention rows below the prompt (BF16 K and V, the FP8 indexer key and its scale), with the MTP head's row when it drafts. The state and rows the reply's decode steps wrote are not kept, since a resume never uses them. A later request swaps a parked conversation in when it resumes more of it than of the live one, both counted at their prompts. The engine restores the rows and the checkpoint, then resumes at the end of that prompt as the table above says (`parked` in the server log). The oldest is dropped first within `--park` and `--park-gib`, and memory pressure frees them ([server](server.md#memory-pressure)). Each parked conversation holds about 28 MiB of checkpoint plus 9,248 bytes per prompt position for the 8 attention blocks (BF16 K and V of one 256-channel head, 128 indexer bytes and a 4-byte scale each) and 4 bytes per token ID. `make nemochonk-park-test` (portable) checks swaps, restores at the prompt, the selection rule, budgets and shedding with host buffers.
 
 ### Host sampling
 

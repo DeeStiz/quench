@@ -40,6 +40,10 @@ typedef struct {
   uint32_t vocab, blocks, capacity;
   uint32_t hidden; // normalized BF16 rows consumed by the draft head
   int mtp;
+  // With MTP, what a kept conversation holds besides the target's state: the
+  // head's attention cache and the normalized BF16 row of the last position.
+  nca_cache draft;
+  uint32_t tail;
   nk_block block[M5_MAX_BLOCKS];
   qd_matrix embed, head;
   uint32_t readout, norm_f; // F32 [streams] read logits, BF16 [dim]

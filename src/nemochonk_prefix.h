@@ -1,5 +1,6 @@
 // NemoChonk keeps one live stream and its prompt checkpoint: the GDP state,
-// conv windows, logits and greedy ID at the end of the last prompt. A later
+// conv windows, logits and greedy ID at the end of the last prompt, and with
+// MTP the last row the head reads. A later
 // request that starts with that prompt resumes there and replays the rest as
 // prefill, so its IDs and logits equal a cold request's. It never resumes
 // from state that decode steps or copied-draft blocks wrote for the reply.
@@ -18,6 +19,11 @@ typedef struct {
 } nk_prefix;
 
 void nk_prefix_clear(nk_prefix *p);
+
+// Bytes of the last normalized row (nk_forward.tail), 0 without MTP.
+static inline size_t nk_tail_bytes(const nk_forward *f) {
+  return f->tail ? (size_t)f->d.res.dim * 2u : 0;
+}
 
 // Positions of ids[0..count) that p can resume: its prompt when ids start
 // with it (and the snapshot exists), else 0. Raises *shared (when given) to
