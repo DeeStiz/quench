@@ -83,9 +83,48 @@ static uint64_t conv_row(uint64_t row) {
   return start + (h % 3 * 24 + h / 3) * width + (row - start) % width;
 }
 
+// The columns of a small matrix as rows, the last one first when it is reversed.
+static int read_transposed(int fd, const qd_stored *s, uint64_t rows, uint64_t bytes, uint16_t *out) {
+  const int wide = s->type == QG_TYPE_F32;
+  const uint64_t columns = rows ? bytes / 2 / rows : 0, size = wide ? 4 : 2;
+  if (!columns || bytes != rows * columns * 2 || s->bytes[0] != rows * columns * size ||
+      s->bytes[1] || (!wide && s->type != QG_TYPE_BF16)) {
+    errno = ENOTSUP;
+    return -1;
+  }
+  uint8_t *raw = malloc(s->bytes[0]);
+  qd_weight_piece p = {raw, s->offset[0], s->bytes[0]};
+  int status = raw ? qd_weight_read(fd, &p, 1) : -1;
+  for (uint64_t r = 0; r < rows && !status; ++r)
+    for (uint64_t c = 0; c < columns; ++c) {
+      const uint8_t *at = raw + (c * rows + (s->change & QD_GGUF_REVERSED ? rows - 1 - r : r)) * size;
+      float x;
+      if (wide)
+        memcpy(&x, at, sizeof x), out[r * columns + c] = bf16(x);
+      else
+        memcpy(&out[r * columns + c], at, 2);
+    }
+  free(raw);
+  return status;
+}
+
+// Half of each row straight to its place. An expert's part of a bank is a row
+// here, so a copy of the whole tensor would be hundreds of megabytes.
+static int read_halves(int fd, const qd_stored *s, uint64_t rows, uint64_t width, uint8_t *out) {
+  qd_weight_piece *pieces = malloc(rows * sizeof *pieces);
+  const uint64_t begin = s->offset[0] + (s->change & QD_GGUF_RIGHT ? width : 0);
+  for (uint64_t r = 0; pieces && r < rows; ++r)
+    pieces[r] = (qd_weight_piece){out + r * width, begin + 2 * r * width, width};
+  int status = pieces && rows <= UINT32_MAX ? qd_weight_read(fd, pieces, (uint32_t)rows) : -1;
+  free(pieces);
+  return status;
+}
+
 int qd_gguf_read(int fd, const qd_stored *s, uint64_t rows, uint64_t bytes, void *out) {
   if (s->change & QD_GGUF_F32)
     return read_gates(fd, s, rows, bytes, out);
+  if (s->change & QD_GGUF_TRANSPOSED)
+    return read_transposed(fd, s, rows, bytes, out);
   int conv = (s->change & QD_GGUF_GDP_CONV) != 0;
   if (!rows || (conv && rows != 16896)) {
     errno = ENOTSUP;
@@ -110,6 +149,8 @@ int qd_gguf_read(int fd, const qd_stored *s, uint64_t rows, uint64_t bytes, void
   if (bytes != (wide ? rows * width / 2 : rows * width) ||
       (!wide && s->change & (QD_GGUF_PLUS_ONE | QD_GGUF_MINUS_EXP)))
     return -1;
+  if (!wide && !s->bytes[1] && (s->change == QD_GGUF_LEFT || s->change == QD_GGUF_RIGHT))
+    return read_halves(fd, s, rows, width, out);
 
   uint8_t *raw = malloc(all), *row = malloc(width);
   qd_weight_piece pieces[2] = {{raw, s->offset[0], s->bytes[0]},

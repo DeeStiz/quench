@@ -73,6 +73,20 @@ void qd_expert_plan(qd_graph *g, uint32_t ids, uint32_t pos, uint32_t owner, uin
 void qd_expert_combine(qd_graph *g, uint32_t packed, uint32_t pos, uint32_t weights, uint32_t out,
                        uint32_t hidden, uint32_t top_k, uint32_t rows);
 
+// y = the experts ids [rows, top_k] of x by their weights, for matrices in ggml's
+// packed types and up to 8 rows: x [rows, K], N channels in between. Without scales
+// the activation is Gemma's GeGLU. With them it is Inkling's capped SwiGLU, and
+// if used, input and result hold a factor for each expert (FP32): of gate and up,
+// and of down.
+typedef struct {
+  int used;
+  uint32_t input, result;
+} qd_expert_scales;
+void qd_expert_packed_rows(qd_graph *g, qd_matrix gate, qd_matrix up, qd_matrix down,
+                           const qd_expert_scales *scales, uint32_t x, uint32_t ids,
+                           uint32_t weights, uint32_t mid, uint32_t y, uint32_t K, uint32_t N,
+                           uint32_t top_k, uint32_t rows);
+
 // Take the scratch of a step (up to QD_STEP_ROWS rows) or of a chunk. -1 with
 // a message.
 int qd_expert_take_step(qd_expert_work *w, const qd_expert_shape *e, qd_scratch_pool *pool,

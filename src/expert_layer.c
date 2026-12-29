@@ -3,6 +3,8 @@
 #include "checkpoint.h"
 #include "ggml_types.h"
 
+#include <stdio.h>
+
 #define BIT(n) ((uint16_t)(1u << (n)))
 #define B(...) ((const uint32_t[]){__VA_ARGS__})
 #define EMIT(g, name, bufs, params, gx, gy, gz, width)                                             \
@@ -24,7 +26,10 @@ static const qd_signature k_signatures[] = {
     {"expert_down_mxfp4", 7, BIT(6), 0},
     {"expert_glu_mxfp4_mm", 11, BIT(4), 0},
     {"expert_down_mxfp4_mm", 7, BIT(4), 0},
-#define X(TYPE, NAME) {"expert_glu_" #NAME, 10, BIT(9), 0}, {"expert_down_" #NAME, 7, BIT(6), 0},
+#define X(TYPE, NAME)                                                                              \
+  {"expert_glu_" #NAME, 10, BIT(9), 0}, {"expert_down_" #NAME, 7, BIT(6), 0},                      \
+      {"ggml_expert_glu_" #NAME, 7, BIT(6), BIT(2) | BIT(3)},                                      \
+      {"ggml_expert_down_" #NAME, 5, BIT(4), BIT(1)},
     QD_GGML_TYPES(X)
 #undef X
     {"expert_combine", 4, BIT(3), 0},
@@ -101,6 +106,33 @@ void qd_expert_combine(qd_graph *g, uint32_t packed, uint32_t pos, uint32_t weig
                        uint32_t hidden, uint32_t top_k, uint32_t rows) {
   EMIT(g, "expert_combine", B(packed, pos, weights, out), B(hidden, top_k, rows),
        up(rows * hidden, 256), 1, 1, 256);
+}
+
+void qd_expert_packed_rows(qd_graph *g, qd_matrix gate, qd_matrix up_, qd_matrix down,
+                           const qd_expert_scales *scales, uint32_t x, uint32_t ids,
+                           uint32_t weights, uint32_t mid, uint32_t y, uint32_t K, uint32_t N,
+                           uint32_t top_k, uint32_t rows) {
+#define X(TYPE, NAME) [TYPE] = {"ggml_expert_glu_" #NAME, "ggml_expert_down_" #NAME},
+  static const struct {
+    const char *glu, *down;
+  } kernels[] = {QD_GGML_TYPES(X)};
+#undef X
+  uint32_t a = gate.bits - QD_TYPE_GGML, b = down.bits - QD_TYPE_GGML;
+  size_t count = sizeof kernels / sizeof *kernels;
+  if (gate.bits != up_.bits || a >= count || b >= count || !kernels[a].glu || !kernels[b].down) {
+    if (!g->failed && g->error_size)
+      snprintf(g->error, g->error_size, "no expert kernels for the types of this file");
+    g->failed = 1;
+    return;
+  }
+  int scaled = scales && scales->used;
+  // Without scales the kernel reads neither buffer.
+  EMIT(g, kernels[a].glu,
+       B(x, ids, gate.weight, up_.weight, scaled ? scales->input : ids,
+         scaled ? scales->result : ids, mid),
+       B(K, N, top_k, scales != NULL, (uint32_t)scaled), up(N, 4), rows * top_k, 1, 128);
+  EMIT(g, kernels[b].down, B(mid, down.weight, ids, weights, y), B(N, K, top_k), up(K, 4), rows, 1,
+       128);
 }
 
 static void route(qd_graph *g, const qd_expert_shape *e, const qd_expert_layer *l,

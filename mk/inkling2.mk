@@ -8,14 +8,24 @@ build/inkling2_config_test: $(OBJ)/tests/inkling2_config_test.o $(OBJ)/src/inkli
 build/inkling2_park_test: $(OBJ)/tests/inkling2_park_test.o $(OBJ)/src/inkling2_park.o $(OBJ)/src/park_copy.o $(OBJ)/src/park_store.o Makefile | build
 	$(CC) $(LDFLAGS) $(OBJ)/tests/inkling2_park_test.o $(OBJ)/src/inkling2_park.o $(OBJ)/src/park_copy.o $(OBJ)/src/park_store.o -o $@
 
-.PHONY: inkling2-config-test inkling2-park-test
+# The graph of a step, for MLX checkpoints and GGUF files.
+build/inkling2_graph_test: $(call qd_objects,tests/inkling2_graph_test.c src/inkling2_graph.c src/target_sampling.c src/target_order.c src/logit_sampler.c \
+    src/score_groups.c \
+    src/expert_layer.c src/exl3_graph.c src/layer_ops.c src/step_ops.c src/affine_format.c src/decode_graph.c \
+    src/scratch_pool.c) $(CHECKPOINT) Makefile | build
+	$(CC) $(LDFLAGS) $(filter-out Makefile,$^) $(JSON_LIBS) -lm -o $@
+
+.PHONY: inkling2-config-test inkling2-graph-test inkling2-park-test
+inkling2-graph-test: build/inkling2_graph_test
+	build/inkling2_graph_test
+
 inkling2-config-test: build/inkling2_config_test
 	./build/inkling2_config_test
 
 inkling2-park-test: build/inkling2_park_test
 	build/inkling2_park_test
 
-portable-test: inkling2-config-test inkling2-park-test
+portable-test: inkling2-config-test inkling2-graph-test inkling2-park-test
 
 # Logits and greedy IDs against mlx-vlm on the real checkpoint. The 32-bit
 # reference takes minutes on the CPU. The test needs an exclusive GPU window.

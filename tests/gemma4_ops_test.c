@@ -3,7 +3,9 @@
 // dispatches they have always had, because their saved outputs depend on them.
 #include "../src/affine_format.h"
 #include "../src/checkpoint.h"
+#include "../src/expert_layer.h"
 #include "../src/gemma4_ops.h"
+#include "../src/ggml_types.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -191,6 +193,53 @@ static void test_experts(void) {
     }
 }
 
+// Matrices of a GGUF file, whose three handles are one buffer.
+static void test_packed(void) {
+#define X(TYPE, NAME) {QD_TYPE_GGML + TYPE, #NAME},
+  static const struct {
+    uint32_t bits;
+    const char *name;
+  } types[] = {QD_GGML_TYPES(X)};
+#undef X
+  char name[64];
+  for (size_t t = 0; t < sizeof types / sizeof *types; t++) {
+    const uint32_t bits = types[t].bits;
+    const qd_matrix w = {10, 10, 10, bits, 64}, up = {20, 20, 20, bits, 64};
+    const gemma4_moe_layer l = {.gate = w, .up = up, .down = {30, 30, 30, types[0].bits, 64}};
+    for (uint32_t m = 1; m <= 200; m++) {
+      gemma4_project(fresh(), X, w, Y, H, FF, m);
+      assert(graph.count == 1 && strstr(ops[0].kernel, types[t].name));
+      outputs(0, Y);
+      gemma4_embed(fresh(), IDS, w, Y, H, m);
+      snprintf(name, sizeof name, "affine_embed_%s", types[t].name);
+      assert(graph.count == 1 && !strcmp(ops[0].kernel, name));
+      outputs(0, Y);
+      if (m < 16)
+        continue;
+      gemma4_geglu(fresh(), X, w, up, Y, ROWS, H, FF, m);
+      snprintf(name, sizeof name, "affine_staged_%s_glu_dual32_geglu", types[t].name);
+      assert(graph.count == 1 && !strcmp(ops[0].kernel, name));
+      outputs(0, Y);
+    }
+    for (uint32_t m = 1; m <= 8; m++) {
+      gemma4_expert_rows(fresh(), &l, X, IDS, WEIGHTS, MID, Y, H, MF, K, m);
+      assert(graph.count == 2 && !graph.failed);
+      snprintf(name, sizeof name, "ggml_expert_glu_%s", types[t].name);
+      expect(0, name, LIST(X, IDS, 10, 20, IDS, IDS, MID), LIST(H, MF, K, 0, 0), MF / 4, m * K, 128);
+      snprintf(name, sizeof name, "ggml_expert_down_%s", types[0].name);
+      expect(1, name, LIST(MID, 30, IDS, WEIGHTS, Y), LIST(MF, H, K), H / 4, m, 128);
+      outputs(0, MID), outputs(1, Y);
+    }
+    gemma4_expert_groups(fresh(), &l, X, OWNER, RUNS, ROWS, MID, Y, H, MF, 1024, 130);
+    assert(graph.count == 2 && !graph.failed);
+    outputs(0, MID), outputs(1, Y);
+  }
+  // The gate and up matrices of a file have one type.
+  gemma4_geglu(fresh(), X, (qd_matrix){10, 10, 10, types[0].bits, 64},
+               (qd_matrix){20, 20, 20, types[1].bits, 64}, Y, ROWS, H, FF, 16);
+  assert(graph.failed && strstr(error, "no Gemma kernel for type"));
+}
+
 static void test_failures(void) {
   qd_matrix odd = matrix(10, 2), four = matrix(20, 4);
   gemma4_project(fresh(), X, odd, Y, H, FF, 1);
@@ -207,10 +256,11 @@ static void test_failures(void) {
 }
 
 int main(void) {
-  assert(!gemma4_ops_register() && !gemma4_ops_register());
+  assert(!gemma4_ops_register() && !gemma4_ops_register() && !qd_expert_register());
   test_saved_outputs();
   test_other_widths();
   test_experts();
+  test_packed();
   test_failures();
   puts("gemma4_ops_test: ok");
   return 0;

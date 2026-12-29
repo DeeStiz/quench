@@ -8,6 +8,7 @@
 
 #include "checkpoint.h"
 #include "dspark.h"
+#include "expert_layer.h"
 #include "graph_cache.h"
 #include "inkling2_graph.h"
 #include "stage_device.h"
@@ -163,6 +164,11 @@ static int need_q4(ink_engine *e, const w_entry *tbl, uint32_t n, ink_q4 *p,
   va_start(ap, stem_fmt);
   vsnprintf(stem, sizeof stem, stem_fmt, ap);
   va_end(ap);
+  if (p->type) { // ggml's blocks hold the scales
+    int status = need_w(e, tbl, n, &p->w, "%s.weight", stem);
+    p->s = p->b = p->w;
+    return status;
+  }
   return need_w(e, tbl, n, &p->w, "%s.weight", stem) ||
          need_w(e, tbl, n, &p->s, "%s.scales", stem) ||
          need_w(e, tbl, n, &p->b, "%s.biases", stem);
@@ -959,7 +965,15 @@ static int load_config(ink_engine *e, const char *directory) {
                       sizeof e->g.error))
     return -1;
   ink_graph_configure(&e->g, &e->cfg);
-  return 0;
+  qd_checkpoint *ck = qd_checkpoint_open(directory, e->g.error, sizeof e->g.error);
+  int status = ck ? ink_graph_formats(&e->g, ck) : -1;
+  qd_checkpoint_close(ck);
+  if (!status && e->g.embed.type && qd_expert_register())
+    return fail(e->g.error, sizeof e->g.error, "cannot register the kernels of a GGUF model");
+  if (!status && e->g.embed.type && e->options.depth)
+    return fail(e->g.error, sizeof e->g.error,
+                "Inkling-2 has no --mtp drafts with a GGUF model");
+  return status;
 }
 
 static int bind_weights(ink_engine *e) {
@@ -979,7 +993,8 @@ static int bind_weights(ink_engine *e) {
   err |= need_w(e, tbl, n, &e->g.embed_norm, "language_model.model.embed_norm.weight");
   err |= need_w(e, tbl, n, &e->g.final_query, "language_model.model.final_input.query");
   err |= need_w(e, tbl, n, &e->g.final_norm, "language_model.model.norm.weight");
-  if (e->g.num_passes > 1)
+  e->g.layer_queries = e->g.embed.type != 0;
+  if (e->g.num_passes > 1 && !e->g.layer_queries)
     err |= need_w(e, tbl, n, &e->g.message_queries,
                   "language_model.model.message_queries");
 
@@ -1046,6 +1061,9 @@ static int bind_weights(ink_engine *e) {
     err |= need_w(e, tbl, n, &l->mlp_sconv_w,
                   "language_model.model.layers.%u.mlp_sconv.conv.weight", i);
 
+    if (l->is_loop && e->g.num_passes > 1 && e->g.layer_queries)
+      err |= need_w(e, tbl, n, &l->message_queries,
+                    "language_model.model.layers.%u.message_queries", i);
     if (l->is_loop) {
       static const char *const cnames[4] = {"attn", "k", "v", "mlp"};
       for (uint32_t c = 0; c < 4 && !err; ++c) {
@@ -1067,14 +1085,23 @@ static int bind_weights(ink_engine *e) {
                   "language_model.model.layers.%u.mlp.e_score_correction_bias", i);
     err |= need_w(e, tbl, n, &l->gw,
                   "language_model.model.layers.%u.mlp.switch_mlp.gate_proj.weight", i);
-    err |= need_w(e, tbl, n, &l->gs,
-                  "language_model.model.layers.%u.mlp.switch_mlp.gate_proj.scales", i);
     err |= need_w(e, tbl, n, &l->uw,
                   "language_model.model.layers.%u.mlp.switch_mlp.up_proj.weight", i);
-    err |= need_w(e, tbl, n, &l->us,
-                  "language_model.model.layers.%u.mlp.switch_mlp.up_proj.scales", i);
     err |= need_w(e, tbl, n, &l->dw,
                   "language_model.model.layers.%u.mlp.switch_mlp.down_proj.weight", i);
+    if (l->glu_type) {
+      if (l->scaled) {
+        err |= need_w(e, tbl, n, &l->gs2,
+                      "language_model.model.layers.%u.mlp.switch_mlp.gate_proj.weight_scale_2", i);
+        err |= need_w(e, tbl, n, &l->ds2,
+                      "language_model.model.layers.%u.mlp.switch_mlp.down_proj.weight_scale_2", i);
+      }
+      continue;
+    }
+    err |= need_w(e, tbl, n, &l->gs,
+                  "language_model.model.layers.%u.mlp.switch_mlp.gate_proj.scales", i);
+    err |= need_w(e, tbl, n, &l->us,
+                  "language_model.model.layers.%u.mlp.switch_mlp.up_proj.scales", i);
     err |= need_w(e, tbl, n, &l->ds,
                   "language_model.model.layers.%u.mlp.switch_mlp.down_proj.scales", i);
     char s2name[256];
@@ -1129,7 +1156,8 @@ static int alloc_state(ink_engine *e) {
   e->g.io_ids = alloc_zero_buf(e, (size_t)max_rows * 4u);
   e->g.dummy = alloc_zero_buf(e, 256);
   uint32_t max_lrows = e->options.batch_verify ? 8u : 1u;
-  e->g.logits_buf = alloc_zero_buf(e, (size_t)max_lrows * e->g.unpadded_vocab * 2u);
+  // A head in ggml's blocks computes four IDs at a time, so its last ones can pass the end.
+  e->g.logits_buf = alloc_zero_buf(e, ((size_t)max_lrows * e->g.unpadded_vocab + 4u) * 2u);
   e->g.vocab_token = alloc_zero_buf(e, 64);
   e->g.vocab_winners = alloc_zero_buf(e, ((e->g.unpadded_vocab + 255u) / 256u) * 4u);
   e->g.vocab_seen = alloc_zero_buf(e, ((size_t)e->g.unpadded_vocab / 32u + 1u) * 4u);
@@ -1194,6 +1222,7 @@ static int prewarm_inkling(ink_engine *e) {
       "vocab_argmax", "vocab_argmax_rows_p1", "vocab_argmax_rows_p2",
       "vocab_topk_pass1", "vocab_topk_pass2",
   };
+  // The variants below compile those of a GGUF file's types.
   if (stage_compile_pipelines(kernels, (uint32_t)(sizeof kernels / sizeof *kernels)))
     return fail(e->g.error, sizeof e->g.error, "cannot compile Inkling2 pipelines");
   if (e->dspark) {
@@ -1335,7 +1364,8 @@ static qd_adapter *inkling2_open(const char *directory, const char *metallib,
   }
 
   // Load standalone DSpark sidecar (mtp.safetensors) when batch_verify or --mtp N.
-  if (e->options.depth || (e->options.batch_verify && !e->options.no_dspark)) {
+  if (!e->g.embed.type &&
+      (e->options.depth || (e->options.batch_verify && !e->options.no_dspark))) {
     e->dspark_lm = (qd_dspark_lm){
         .w = e->g.lm_head.w,
         .s = e->g.lm_head.s,

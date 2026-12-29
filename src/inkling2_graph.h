@@ -6,6 +6,7 @@
 #ifndef QUENCH_INKLING2_GRAPH_H
 #define QUENCH_INKLING2_GRAPH_H
 
+#include "checkpoint.h"
 #include "decode_graph.h"
 #include "engine.h"
 #include "inkling2_config.h"
@@ -25,6 +26,7 @@ enum {
 typedef struct {
   uint32_t w, s, b;
   uint32_t k, n;
+  uint32_t type; // 0: MLX's 4-bit codes; else QD_TYPE_BF16 or a packed type, in w alone
 } ink_q4;
 
 typedef struct {
@@ -52,6 +54,11 @@ typedef struct {
   uint32_t gw, gs, gs2; // gate_proj (NVFP4: gs2!=0; MXFP8: gs2==0)
   uint32_t uw, us, us2; // up_proj
   uint32_t dw, ds, ds2; // down_proj
+  // GGUF: the packed types of gate and up, and of down. gs2 and ds2 hold a factor
+  // for each expert, in the layers that have them.
+  uint32_t glu_type, down_type;
+  int scaled;
+  uint32_t message_queries; // GGUF: this layer's part of ink_graph.message_queries
 } ink_layer;
 
 // The drafter's part of a forward graph (src/dspark.c through the adapter).
@@ -87,6 +94,7 @@ typedef struct {
   // Model weights:
   ink_q4 embed, lm_head;
   uint32_t embed_norm, final_query, final_norm, message_queries;
+  int layer_queries; // message_queries are in the layers
   ink_layer layer[INK_MAX_LAYERS];
 
   // Runtime state & I/O buffers:
@@ -112,6 +120,10 @@ typedef struct {
 // Copies the widths, the visit schedule and each layer's kind from c, and
 // sets every projection's shape.
 void ink_graph_configure(ink_graph *g, const ink_config *c);
+
+// Takes the types of the matrices from a GGUF file's tensors, and checks that Quench
+// has kernels for them. MLX files keep type 0. Returns 0, or -1 with g->error set.
+int ink_graph_formats(ink_graph *g, const qd_checkpoint *ck);
 
 // Parts a global layer's split-K attention reduces over in a step of at most
 // eight rows; 0 where the step takes no part buffer (the fused kernel up to

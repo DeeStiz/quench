@@ -263,6 +263,10 @@ def check_product(got, exact, w, name, family, report):
     # Staged kernels round every weight to BF16 before the product. For packed types
     # the reference has rounded weights, and the row kernels don't round them.
     limit = 1.05 if family not in ("staged", "tile") and not isinstance(w, Packed) else 2.2
+    # A block's offset rounds with each of its weights. An FP32 product with the weights
+    # as they are is then up to 2.45 times the rounding error from the reference.
+    if label(w) in ("q4_1", "q5_1"):
+        limit = 3
     assert error < limit * ideal, f"{name}, {len(got)} rows: {error:.3e}, rounding {ideal:.3e}"
 
 

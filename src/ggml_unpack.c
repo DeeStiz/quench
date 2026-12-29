@@ -5,6 +5,7 @@
 #include "ggml_unpack.h"
 #include "gguf.h"
 
+#include <math.h>
 #include <string.h>
 
 enum { MOST = 256 }; // values in the largest block
@@ -81,6 +82,12 @@ static uint32_t eighth(uint32_t signs) {
   return signs | (uint32_t)(__builtin_popcount(signs) & 1) << 7;
 }
 
+// ggml's sixteen values for IQ4 codes, and MXFP4's doubled, around 128.
+static const uint8_t k_iq4[16] = {1,   24,  45,  63,  79,  93,  106, 118,
+                                  129, 141, 153, 166, 181, 197, 217, 241};
+static const uint8_t k_e2m1[16] = {128, 129, 130, 131, 132, 134, 136, 140,
+                                   128, 127, 126, 125, 124, 122, 120, 116};
+
 static uint32_t load16(const uint8_t *p) { return p[0] | (uint32_t)p[1] << 8; }
 
 static void unpack_iq(uint32_t type, const uint8_t *p, block *b) {
@@ -91,9 +98,7 @@ static void unpack_iq(uint32_t type, const uint8_t *p, block *b) {
     switch (type) {
     case QG_TYPE_IQ4_XS:
       for (uint32_t i = 0; i < 8; ++i) {
-        static const int8_t values[] = {-127, -104, -83, -65, -49, -35, -22, -10,
-                                        1,    13,   25,  38,  53,  69,  89,  113};
-        b->code[8 * v + i] = (uint8_t)(128 + values[p[8 + 16 * q + (8 * k + i) % 16] >> k / 2 * 4 & 15]);
+        b->code[8 * v + i] = k_iq4[p[8 + 16 * q + (8 * k + i) % 16] >> k / 2 * 4 & 15];
       }
       bits = (p[4 + q / 2] >> q % 2 * 4 & 15) | (load16(p + 2) >> 2 * q & 3) << 4;
       symmetric(b, 16, g, d * (float)((int)bits - 32), 128);
@@ -152,19 +157,41 @@ static void unpack(uint32_t type, const uint8_t *p, block *b) {
       b->code[i] = p[2 + i] & 15, b->code[16 + i] = p[2 + i] >> 4;
     symmetric(b, 32, 0, half(p), 8);
     break;
+  case QG_TYPE_Q4_1:
+  case QG_TYPE_Q5_1:
+  case QG_TYPE_Q5_0: {
+    // Five bits: the high ones come first, 32 in a word.
+    const int five = type != QG_TYPE_Q4_1, low = type == QG_TYPE_Q5_0 ? 0 : 2;
+    const uint8_t *high = p + 2 + low, *q = high + 4 * five;
+    for (int i = 0; i < 32; ++i)
+      b->code[i] = (uint8_t)((q[i % 16] >> i / 16 * 4 & 15) |
+                             (five ? (high[i / 8] >> i % 8 & 1) << 4 : 0));
+    symmetric(b, 32, 0, half(p), 16);
+    if (low)
+      b->bias[0] = half(p + 2);
+    break;
+  }
+  case QG_TYPE_IQ4_NL:
+    for (int i = 0; i < 32; ++i)
+      b->code[i] = k_iq4[p[2 + i % 16] >> i / 16 * 4 & 15];
+    symmetric(b, 32, 0, half(p), 128);
+    break;
+  case QG_TYPE_MXFP4: // a power of two in one byte, and doubled values
+    for (int i = 0; i < 32; ++i)
+      b->code[i] = k_e2m1[p[1 + i % 16] >> i / 16 * 4 & 15];
+    symmetric(b, 32, 0, ldexpf(1, p[0] - 128), 128);
+    break;
   case QG_TYPE_Q2_0:
     for (int i = 0; i < 64; ++i)
       b->code[i] = p[2 + i / 4] >> i % 4 * 2 & 3;
     symmetric(b, 64, 0, half(p), 1);
     break;
   case QG_TYPE_NVFP4: {
-    static const uint8_t lut[16] = {128, 129, 130, 131, 132, 134, 136, 140,
-                                    128, 127, 126, 125, 124, 122, 120, 116};
     for (int s = 0; s < 4; ++s) {
       for (int j = 0; j < 8; ++j) {
         uint8_t q = p[4 + s * 8 + j];
-        b->code[s * 16 + j] = lut[q & 15u];
-        b->code[s * 16 + j + 8] = lut[q >> 4];
+        b->code[s * 16 + j] = k_e2m1[q & 15u];
+        b->code[s * 16 + j + 8] = k_e2m1[q >> 4];
       }
       symmetric(b, 16, (uint32_t)s, ue4m3(p[s]), 128);
     }
@@ -215,7 +242,8 @@ int qd_ggml_unpacks(uint32_t type) {
   case QG_TYPE_NVFP4: case QG_TYPE_Q2_0: case QG_TYPE_Q2_K: case QG_TYPE_Q3_K: case QG_TYPE_Q4_K: case QG_TYPE_Q5_K:
   case QG_TYPE_Q6_K: case QG_TYPE_IQ4_XS: case QG_TYPE_IQ3_XXS: case QG_TYPE_IQ3_S:
   case QG_TYPE_IQ2_XXS: case QG_TYPE_IQ2_XS: case QG_TYPE_IQ2_S: case QG_TYPE_IQ1_S:
-  case QG_TYPE_IQ1_M:
+  case QG_TYPE_IQ1_M: case QG_TYPE_Q4_1: case QG_TYPE_Q5_0: case QG_TYPE_Q5_1:
+  case QG_TYPE_IQ4_NL: case QG_TYPE_MXFP4:
     return 1;
   }
   return 0;

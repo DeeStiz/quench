@@ -2,6 +2,8 @@
 
 #include "affine_format.h"
 #include "checkpoint.h"
+#include "expert_layer.h"
+#include "ggml_types.h"
 
 #include <stdio.h>
 
@@ -37,6 +39,30 @@ static const char *const staged[WIDTHS] = {"affine_staged_q3", "affine_staged_q4
                                            "affine_staged_q5", "affine_staged_q6",
                                            "affine_staged_q8"};
 
+// The same for ggml's types. The gate and up matrices share theirs.
+static const struct {
+  const char *geglu, *staged;
+} packed[] = {
+#define X(TYPE, NAME)                                                          \
+  [TYPE] = {"affine_staged_" #NAME "_glu_dual32_geglu", "affine_staged_" #NAME},
+    QD_GGML_TYPES(X)
+#undef X
+};
+
+static const char *tile_kernel(uint32_t bits) {
+  uint32_t type = bits - QD_TYPE_GGML;
+  if (bits >= QD_TYPE_GGML)
+    return type < sizeof packed / sizeof *packed ? packed[type].staged : NULL;
+  return width(bits) < 0 ? NULL : staged[width(bits)];
+}
+
+static const char *geglu_kernel(uint32_t gate, uint32_t up) {
+  uint32_t type = gate - QD_TYPE_GGML;
+  if (gate >= QD_TYPE_GGML)
+    return gate == up && type < sizeof packed / sizeof *packed ? packed[type].geglu : NULL;
+  return width(gate) < 0 || width(up) < 0 ? NULL : glu[width(gate)][width(up)];
+}
+
 #define TABLES (BIT(1) | BIT(2) | BIT(3))
 #define GLUS(NAME) {NAME, 11, BIT(4), TABLES | BIT(7) | BIT(8) | BIT(9)}
 #define EXPERT_GLU(GATE, UP)                                                   \
@@ -57,6 +83,9 @@ static const qd_signature signatures[] = {
     EXPERT_GLU(8, 3), EXPERT_GLU(8, 4), EXPERT_GLU(8, 5), EXPERT_GLU(8, 6), EXPERT_GLU(8, 8),
     EXPERT_DOWN(3), EXPERT_DOWN(4), EXPERT_DOWN(5), EXPERT_DOWN(6), EXPERT_DOWN(8),
     {"gemma4_moe_route", 4, BIT(2) | BIT(3), 0},
+#define X(TYPE, NAME) GLUS("affine_staged_" #NAME "_glu_dual32_geglu"),
+    QD_GGML_TYPES(X)
+#undef X
 };
 
 int gemma4_ops_register(void) {
@@ -66,7 +95,9 @@ int gemma4_ops_register(void) {
 
 static void no_kernel(qd_graph *g, uint32_t bits) {
   if (!g->failed && g->error_size)
-    snprintf(g->error, g->error_size, "no Gemma kernel for %u-bit codes", bits);
+    snprintf(g->error, g->error_size,
+             bits < QD_TYPE_GGML ? "no Gemma kernel for %u-bit codes" : "no Gemma kernel for type %u",
+             bits < QD_TYPE_GGML ? bits : bits - QD_TYPE_GGML);
   g->failed = 1;
 }
 
@@ -84,11 +115,11 @@ static void emit(qd_graph *g, const qd_op *op, uint32_t x, qd_matrix w, uint32_t
 static void tiles(qd_graph *g, uint32_t x, qd_matrix w, uint32_t y,
                   uint32_t owner, uint32_t runs, uint32_t k, uint32_t n,
                   uint32_t rows, uint32_t mode, uint32_t bound) {
-  int at = width(w.bits);
-  if (at < 0)
+  const char *kernel = tile_kernel(w.bits);
+  if (!kernel)
     no_kernel(g, w.bits);
   else
-    qd_emit(g, staged[at], B(x, w.weight, w.scales, w.biases, y, owner, runs),
+    qd_emit(g, kernel, B(x, w.weight, w.scales, w.biases, y, owner, runs),
             7, B(k, n, rows, w.group, mode, 1), 6, n / 64u, bound, 1, 128);
 }
 
@@ -139,11 +170,11 @@ void gemma4_embed(qd_graph *g, uint32_t ids, qd_matrix table, uint32_t y,
 static void dual(qd_graph *g, uint32_t x, qd_matrix gate, qd_matrix up,
                  uint32_t y, uint32_t owner, uint32_t runs, uint32_t rows,
                  uint32_t k, uint32_t n, uint32_t m, uint32_t mode, uint32_t bound) {
-  int a = width(gate.bits), b = width(up.bits);
-  if (a < 0 || b < 0)
-    no_kernel(g, a < 0 ? gate.bits : up.bits);
+  const char *kernel = geglu_kernel(gate.bits, up.bits);
+  if (!kernel)
+    no_kernel(g, tile_kernel(gate.bits) ? up.bits : gate.bits);
   else
-    qd_emit(g, glu[a][b],
+    qd_emit(g, kernel,
             B(x, gate.weight, gate.scales, gate.biases, y, owner, runs,
               up.weight, up.scales, up.biases, rows),
             11, B(k, n, m, gate.group, mode, 1), 6, n / 32u, bound, 1, 128);
@@ -159,6 +190,10 @@ void gemma4_geglu(qd_graph *g, uint32_t x, qd_matrix gate, qd_matrix up,
 void gemma4_expert_rows(qd_graph *g, const gemma4_moe_layer *l, uint32_t x,
                         uint32_t ids, uint32_t weights, uint32_t mid, uint32_t y,
                         uint32_t H, uint32_t MF, uint32_t K, uint32_t m) {
+  if (l->gate.bits >= QD_TYPE_GGML) {
+    qd_expert_packed_rows(g, l->gate, l->up, l->down, NULL, x, ids, weights, mid, y, H, MF, K, m);
+    return;
+  }
   int gate = width(l->gate.bits), up = width(l->up.bits), down = width(l->down.bits);
   if (gate < 0 || up < 0 || down < 0) {
     no_kernel(g, gate < 0 ? l->gate.bits : up < 0 ? l->up.bits : l->down.bits);

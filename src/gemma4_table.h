@@ -22,7 +22,8 @@ typedef struct {
   uint32_t rows;
 } gemma4_table;
 
-// Bytes of a packed row in each part. Zero without per-layer inputs.
+// Bytes of a packed row in each part. Zero without per-layer inputs, and for the
+// scales and biases of ggml's types, which keep them between the codes.
 void gemma4_table_strides(const gemma4_config *c, size_t stride[GEMMA4_TABLE_PARTS]);
 // Map the table of a checkpoint that gemma4_validate_checkpoint accepted.
 int gemma4_table_open(gemma4_table *t, const gemma4_config *c, const qd_checkpoint *ck,

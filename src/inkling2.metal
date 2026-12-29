@@ -13,6 +13,7 @@ using namespace metal;
 using namespace mpp::tensor_ops;
 
 #include "file_affine.h"
+#include "inkling2_glu.h"
 #include "nvfp4.h"
 
 typedef bfloat B;
@@ -103,29 +104,6 @@ inline void ink_mma_16x32x16(thread F8 &c0, thread F8 &c1, B8 a, B8 b0, B8 b1) {
   }
 }
 
-inline float ink_tanh(float x) {
-  // Preserve NaN so downstream nonfinite checks catch bugs instead of clamping!
-  if (isnan(x))
-    return x;
-  x = clamp(x, -18.0f, 18.0f);
-  float e = exp(-2.0f * fabs(x));
-  float t = (1.0f - e) / (1.0f + e);
-  return x < 0.0f ? -t : t;
-}
-
-inline float ink_sigmoid(float x) {
-  return x >= 0.0f ? 1.0f / (1.0f + exp(-x))
-                   : (exp(x) / (1.0f + exp(x)));
-}
-
-inline float softcapped_swiglu(float g_val, float u_val) {
-  constexpr float g_cap = 4.0f;
-  constexpr float u_cap = 25.0f;
-  float gc = ink_tanh(g_val * (1.0f / g_cap)) * g_cap;
-  float uc = ink_tanh(u_val * (1.0f / u_cap)) * u_cap;
-  return gc * ink_sigmoid(g_val) * uc;
-}
-
 inline uint load_u32_bytes(device const uchar *base, ulong byte_off) {
   return uint(*(device const FileWord *)(base + byte_off));
 }
@@ -172,6 +150,14 @@ kernel void ink_embed_q4_norm(device const uint *ids,
     float y = vals[idx++] * inv * float(norm_w[c]);
     out[ulong(row) * H + c] = B(y);
   }
+}
+
+// x = cap * tanh(x / cap), after a head that has no soft cap of its own.
+// p: values, cap. Grid ((values + 255) / 256, 1, 1), width 256.
+kernel void ink_softcap(device B *x, PARAM, GLOBAL) {
+  float cap = as_type<float>(p[1]);
+  if (i < p[0])
+    x[i] = B(ink_tanh(float(x[i]) / cap) * cap);
 }
 
 // ---- RMSNorm (BF16 or FP32 input -> BF16 output, vectorized float4) --------

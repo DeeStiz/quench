@@ -91,6 +91,27 @@ These figures come from the published settings and tensor headers. Of 85 public 
 
 Tested with copies of the 12B and 26B-A4B that hold the 4-bit weights in the wider formats, not with the published files above. Over four prompts Quench was on average about as close to an FP32 reference as mlx-lm was, and three checks [missed their limits](experiments.md#december-22-2026-mlx-files-with-other-widths-for-gemma-4). The 12B decoded at 40 tokens/s with 5-bit weights and 31 with 8-bit ones, and copied drafts reached 113.
 
+### GGUF files
+
+A Gemma 4 GGUF file runs from [a folder of its own](commands.md#where-models-are-found), with chat, tools, thinking, reuse, parking and copied drafts as from an MLX file. It takes text only. Quench reads the matrices as they are packed in the file. `quench check` plans this much memory for 65,536 positions:
+
+| Files | Memory | State |
+| --- | --- | --- |
+| [E2B](https://huggingface.co/unsloth/gemma-4-E2B-it-GGUF) `Q4_K_M` | 1.92 GiB, plus 1.50 GiB of tables read from the file as needed | [Runs](experiments.md#gemma-4-and-inkling-2-from-gguf) |
+| E2B `Q4_0`, `Q8_0` | 1.86 and 2.92 GiB, plus 1.50 and 2.32 GiB of tables | Headers checked |
+| [E4B](https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF) `Q4_K_M` | 3.99 GiB, plus 1.80 GiB of tables | Headers checked |
+| [12B](https://huggingface.co/unsloth/gemma-4-12b-it-GGUF) `UD-IQ2_M`, `Q4_K_M`, `Q8_0` | 6.16, 8.87 and 14.03 GiB | Headers checked |
+| [26B-A4B](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF) `UD-IQ2_M`, `UD-IQ4_XS`, `MXFP4_MOE`, `UD-Q4_K_M`, `Q8_0` | 11.48, 14.82, 17.57, 17.94 and 27.17 GiB | Headers checked |
+
+"Headers checked" means that `quench check` accepts every tensor name, type and shape of the published file, but the model has not run. In all it accepts 49 files: 19 of E2B, 1 of E4B, 13 of 12B and 16 of 26B-A4B, with types from `UD-IQ2_XXS` to `UD-Q8_K_XL`. No 31B file was looked at.
+
+Two kinds of file are refused with the reason:
+
+- **Unquantized experts.** `UD-Q8_K_XL` of the 26B-A4B keeps some experts in BF16.
+- **An unquantized E2B or E4B**, because the table with inputs for every layer has to be packed.
+
+Quench doesn't use the image projector (`mmproj-*.gguf`) or the draft model (`mtp-*.gguf`) that are published beside these files.
+
 ## Media inputs
 
 Check for `image_input`, `audio_input` and `video_input` under `quench.capabilities`. The server checks the projection tensors at registration. Send up to four attachments across the request, each at most 16 MiB decoded. Use inline data in user messages. Remote URLs and filesystem paths are rejected. Replace the ellipses below with base64 data without line breaks.

@@ -25,7 +25,9 @@ EXPERTS, HIDDEN, INNER, ROWS, PROMPT = 8, 2048, 512, 3, 80
 BLOCKS = {2: (32, 18, (0,)), 8: (32, 34, (0,)), 10: (256, 84, (80, 82)), 11: (256, 110, (108,)),
           12: (256, 144, (0, 2)), 13: (256, 176, (0, 2)), 14: (256, 210, (208,)), 42: (64, 18, (0,)),
           16: (256, 66, (0,)), 17: (256, 74, (0,)), 18: (256, 98, (0,)), 19: (256, 50, (0,)),
-          21: (256, 110, (0,)), 22: (256, 82, (0,)), 23: (256, 136, (0,)), 29: (256, 56, ())}
+          21: (256, 110, (0,)), 22: (256, 82, (0,)), 23: (256, 136, (0,)), 29: (256, 56, ()),
+          3: (32, 20, (0, 2)), 6: (32, 22, (0,)), 7: (32, 24, (0, 2)), 20: (32, 18, (0,)),
+          39: (32, 17, ()), 40: (64, 36, ())}
 
 
 def types():
@@ -38,6 +40,10 @@ def blocks_of(rng, host, number, count):
     weights, size, halves = BLOCKS[number]
     blocks = rng.integers(0, 256, (count // weights, size), np.uint8)
     values, factor = np.empty(count, np.uint16), 1e-2
+    if number == 39:  # an exponent
+        blocks[:, 0] = rng.integers(118, 122, len(blocks))
+    if number == 40:  # four 8-bit numbers with four bits of exponent
+        blocks[:, :4] = rng.integers(8, 24, (len(blocks), 4))
     for _ in range(2):  # the first round finds the size
         for at in halves:
             scales = (factor * rng.uniform(0.5, 2, len(blocks))).astype(np.float16)
@@ -64,6 +70,18 @@ def sigmoid_linear(gate, up):
     return gate / (1 + np.exp(-gate)) * up
 
 
+def geglu(gate, up):
+    """Gemma's activation, with the tanh GELU."""
+    gate = gate.astype(np.float64)
+    return 0.5 * gate * (1 + np.tanh(np.sqrt(2 / np.pi) * (gate + 0.044715 * gate**3))) * up
+
+
+def softcap(gate, up, scale=1.0, result=1.0):
+    """Inkling-2's, with an expert's factors for its inputs and its result."""
+    gate, up = gate.astype(np.float64) * scale, up.astype(np.float64) * scale
+    return 4 * np.tanh(gate / 4) / (1 + np.exp(-gate)) * 25 * np.tanh(up / 25) * result
+
+
 class Case:
     """The inputs and exact results for one type, made without a GPU."""
 
@@ -86,10 +104,25 @@ class Case:
         self.few_down = from_bf16(self.shared) + np.stack(
             [sum(from_bf16(self.shares[r, j]) * (down[e] @ from_bf16(self.routed[r, j]))
                  for j, e in enumerate(self.ids[r])) for r in range(ROWS)])
+        # The kernels for experts of any size (src/expert_layer.h).
+        self.scale, self.result = rng.uniform(0.5, 3, (2, EXPERTS)).astype(np.float32)
+        self.weights = rng.uniform(0, 0.25, (ROWS, 8)).astype(np.float32)
+        few = [(e, gate[e] @ x[r], up[e] @ x[r]) for r in range(ROWS) for e in self.ids[r]]
+        self.few_any = {"geglu": np.stack([geglu(g, u) for _, g, u in few]),
+                        "softcap": np.stack([softcap(g, u) for _, g, u in few]),
+                        "scaled softcap": np.stack([softcap(g, u, self.scale[e], self.result[e])
+                                                    for e, g, u in few])}
+        self.few_down_any = np.stack(
+            [sum(self.weights[r, j] * (down[e] @ from_bf16(self.routed[r, j]))
+                 for j, e in enumerate(self.ids[r])) for r in range(ROWS)])
         # Prompts: runs of several lengths, and rows of one expert.
         groups = [(e, rng.choice(PROMPT, n, replace=False)) for e, n in ((5, 1), (2, 9), (7, 33), (0, 70))]
         self.plans = [expert_plan(groups, 16, gap=1), expert_plan(groups, 32, gap=1), dense_plan(PROMPT)]
-        self.glu = [sigmoid_linear(x @ gate[e].T, x @ up[e].T) for e in range(EXPERTS)]
+        pairs = [(x @ gate[e].T, x @ up[e].T) for e in range(EXPERTS)]
+        self.glu = {"": [sigmoid_linear(*pair) for pair in pairs],
+                    "_geglu": [geglu(*pair) for pair in pairs],
+                    "_softcap": [softcap(*pair, self.scale[e], self.result[e])
+                                 for e, pair in enumerate(pairs)]}
         self.linear = {"down": [hidden @ down[e].T for e in range(EXPERTS)],
                        "gate": [x @ gate[e].T for e in range(EXPERTS)]}
 
@@ -111,14 +144,38 @@ class Case:
                  [d.upload(self.routed), down, down, down, ids, d.upload(self.shares),
                   d.upload(self.shared), out], [], (HIDDEN // columns, ROWS, 1), width)
             checks.append((f"down {kind}", out, self.few_down, None))
+        scales = d.upload(self.scale), d.upload(self.result)
+        weights, alone = d.upload(self.weights), []
+        for kind, exact in self.few_any.items():
+            params = [HIDDEN, INNER, 8, int("softcap" in kind), int("scaled" in kind)]
+            out = output(ROWS * 8, INNER)
+            d.op(f"ggml_expert_glu_{self.name}", [x, ids, gate, up, *scales, out], params,
+                 (INNER // 4, ROWS * 8, 1), 128)
+            checks.append((kind, out, exact, None))
+            one = output(8, INNER)
+            d.op(f"ggml_expert_glu_{self.name}",
+                 [d.upload(self.x[1:2]), d.upload(self.ids[1:2]), gate, up, *scales, one], params,
+                 (INNER // 4, 8, 1), 128)
+            alone.append((kind, out, one, 8, INNER))
+        out, one = output(ROWS, HIDDEN), output(1, HIDDEN)
+        d.op(f"ggml_expert_down_{self.name}", [d.upload(self.routed), down, ids, weights, out],
+             [INNER, HIDDEN, 8], (HIDDEN // 4, ROWS, 1), 128)
+        d.op(f"ggml_expert_down_{self.name}",
+             [d.upload(self.routed[1:2]), down, d.upload(self.ids[1:2]), d.upload(self.weights[1:2]), one],
+             [INNER, HIDDEN, 8], (HIDDEN // 4, 1, 1), 128)
+        checks.append(("down of any size", out, self.few_down_any, None))
+        alone.append(("down of any size", out, one, 1, HIDDEN))
         for plan in self.plans:
             owner, runs, rows = d.upload(plan.owner), d.upload(plan.runs), len(plan.source)
             params = [HIDDEN, INNER, rows, 64, plan.mode, 1]
-            out = output(rows, INNER)
-            d.op(f"affine_staged_{self.name}_glu_dual32",
-                 [x, gate, gate, gate, out, owner, runs, up, up, up, d.upload(plan.source)], params,
-                 (INNER // 32, plan.bound, 1), 128)
-            checks.append((f"prompt glu, {plan.name()}", out, self.glu, plan))
+            source = d.upload(plan.source)
+            for kind, exact in self.glu.items():
+                out = output(rows, INNER)
+                first, second = scales if kind == "_softcap" else (gate, up)
+                d.op(f"affine_staged_{self.name}_glu_dual32{kind}",
+                     [x, gate, first, gate, out, owner, runs, up, second, up, source], params,
+                     (INNER // 32, plan.bound, 1), 128)
+                checks.append((f"prompt glu{kind}, {plan.name()}", out, exact, plan))
             for part, weights, inputs, columns in (("down", down, self.hidden, HIDDEN),
                                                    ("gate", gate, self.x, INNER)):
                 packed = np.full((rows, inputs.shape[1]), NAN_BF16, np.uint16)
@@ -130,6 +187,10 @@ class Case:
                      [inputs.shape[1], columns, *params[2:]], (columns // 64, plan.bound, 1), 128)
                 checks.append((f"prompt {part}, {plan.name()}", out, self.linear[part], plan))
         d.run()
+        for name, batch, one, count, columns in alone:  # row 1 with others and by itself
+            rows = d.read(batch, (2 * count, columns), np.uint16)[count:]
+            assert (rows == d.read(one, (count, columns), np.uint16)).all(), \
+                f"{self.name}, {name}: a row changes with the others"
         return [self.error(d, *check) for check in checks]
 
     def error(self, d, name, out, exact, plan):
