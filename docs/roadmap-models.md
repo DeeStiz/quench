@@ -149,7 +149,7 @@ A model goes to the adapter that already runs its layer types. The shared decode
 | `qwen3` | Shared decoder | Nothing for dense/MoE MLX, EXL3 or GGUF (including YaRN RoPE scaling); real-weight DeepSeek-R1-0528-Qwen3-8B comparison remains | 177,000 |
 | `llama` | Shared decoder | Nothing for 3.1 and 3.2 text models | 328,000 |
 | `gpt_oss` 20B & 120B | Shared decoder | 20B runs today (MXFP4 experts, attention sinks, biases, YaRN, Harmony chat, no tools); 120B is wired with SSD experts and awaits real-checkpoint parity | 164,000 |
-| `qwen3_moe` | Shared decoder | [30B-A3B](runtime.md#qwen-experts) runs in MLX (4–8-bit g32/g64/g128), EXL3 and GGUF with Q8/K8V4 KV and SSD experts; mixed dense layers remain | 71,000 |
+| `qwen3_moe` | Shared decoder | [30B-A3B](runtime.md#qwen-experts) runs in MLX, EXL3 and GGUF with Q8/K8V4 KV and SSD experts; mixed dense layers remain | 71,000 |
 | `qwen3_5_moe` | `qwen35` adapter | [35B-A3B](runtime.md#qwen-experts) runs in MLX, EXL3 and GGUF; 122B-A10B and Qwen3-Next 80B-A3B are wired with SSD experts and await real checkpoints; no DFlash2 | 255,000 |
 | Gemma 4 E2B, E4B | `gemma4` adapter | Nothing for [text](google-models.md#e2b-and-e4b) and [images](google-models.md#media-inputs). Audio needs its own encoder | 1,220,000 |
 | Text-only LFM3 | `lfm3` adapter | Accepting a config without `text_config` | 8,000 |

@@ -520,7 +520,7 @@ For Inkling, `enable_thinking: false` sets the template’s effort level to zero
 
 ### Nemotron-H
 
-Nemotron 3.5 Lightning and Cascade-3 30B-A3B (MLX 4–8-bit) run today, and Bolt 74B-A9B and Super VL 120B-A12B (`nemotron_h_puzzle`/`nemotron_h_omni`, LatentMoE + `NVFP4` GGUF and [SSD expert paging](ssd-experts.md)) are wired and awaiting real-checkpoint GPU parity. The adapter uses Hugging Face ByteLevel BPE and its own C port of `chat_template.jinja`. It accepts text, streams reasoning and content, and uses XML function calls. Old reasoning is removed by default; set `chat_template_kwargs.truncate_history_thinking` to `false` to keep it. `enable_thinking: false` closes the thought in the prompt.
+Nemotron 3.5 Lightning and Cascade-3 30B-A3B (MLX 4, 5, 6 or 8-bit weights) run today, and Bolt 74B-A9B and Super VL 120B-A12B (`nemotron_h_puzzle`/`nemotron_h_omni`, LatentMoE + `NVFP4` GGUF and [SSD expert paging](ssd-experts.md)) are wired and awaiting real-checkpoint GPU parity. The adapter uses Hugging Face ByteLevel BPE and its own C port of `chat_template.jinja`. It accepts text, streams reasoning and content, and uses XML function calls. Old reasoning is removed by default; set `chat_template_kwargs.truncate_history_thinking` to `false` to keep it. `enable_thinking: false` closes the thought in the prompt.
 
 Nemotron defaults to greedy decoding. A positive temperature enables seeded
 BF16 logit sampling on the CPU with `top_k`, `top_p`, `min_p` and
