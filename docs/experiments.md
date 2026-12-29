@@ -167,7 +167,7 @@ Counts only: no reply was timed under another rule. One model and scripted sessi
 - **The draft is the MLX one.** Its norms, the joint projection, 200,058 rows of the Markov embedding and the mask equal `mtp.safetensors` bit for bit. The 27 projections in Q8_0 are off by 0.5 to 0.6% (relative RMSE).
 - **The image encoder is too.** All 422 tensors equal the MLX vision tower, the patch weights after reordering.
 - **Encoder.** For five images of 1 to 96 tokens, one with transparency, the features are within 0.18% of mlx-vlm's in 32 bits on the CPU, for both files. That is BF16 rounding. The opaque pixels equal the reference processor's. Half-transparent ones are off by at most one level of 255. `make inkling2-vision-oracle` repeats this.
-- **Time.** The encoder takes 0.30 to 0.35 s for 52 to 96 tokens, and 0.84 to 0.94 s for 493. The CPU alone needs 1.04 to 1.08 s for those.
+- **Time.** The encoder takes 0.30 to 0.41 s for 52 to 96 tokens, and 0.84 to 1.00 s for 493. The CPU alone needs 1.04 to 1.08 s for those. Both give the same features.
 
 **Drafts from GGUF.** Greedy replies of 320 IDs, tokens per second in two fresh processes each, in opposite order:
 
@@ -182,6 +182,13 @@ DSpark is the default for GGUF, as for MLX, because it was fastest on all three.
 - **Same replies, up to ties.** Prose and code equal the reply without drafts. The reasoning reply parts at ID 281, with DSpark and with copies alone, where the two choices score 28.000 and 27.875. Steps of several rows round differently from steps of one.
 - **Kept state.** A conversation that was parked goes on with the same IDs and draft counts as one that wasn't. So do a repeated prompt, one after a cancelled reply and a paused turn. Against an engine that reads everything again, two continued replies part where both choices have the same score.
 - **MLX replies are unchanged.** Two prompts of 320 IDs, with DSpark and with copies alone, gave the IDs and draft counts of `47588f8b`. The Metal library is the same file.
+
+**Images through the server.** One `quench-server` ran the MLX model and found the GGUF one through `--models-dir`. The images are drawings of a red house with the number 47 on it.
+
+- **Replies.** Both models read the 47 in five images, among them a transparent one and a large one that was streamed. They said that a black image of the same size as another shows no number, told two images apart, and answered a question about an earlier one. Every prompt had the expected number of tokens.
+- **Conversations.** A text conversation of about 2,800 tokens went on after an image request with the same reply, from its parked state. A repeated image gave the same reply and reused no tokens.
+- **Drafts.** Three GGUF replies about images were the same with DSpark and with copies alone. In eight short image prompts, four for each model, 49 to 63% of the drafts were accepted, copies included. These replies were not timed against each other.
+- **Memory.** With drafts, 8,192 positions and 1,024-row chunks the GGUF model planned 9.195 GiB without the image buffers, and Metal had 9.199. The encoder's own 0.16 GiB is planned but was not measured.
 
 **Not built**
 
