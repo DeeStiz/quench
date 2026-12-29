@@ -223,6 +223,14 @@ class CliTests(unittest.TestCase):
                         QUENCH_OTHER_APPS_GIB="9999", status=1)
         self.assertFalse(self.log.exists())
 
+    def test_recommend_uses_bf16_plan_with_nvfp4_env(self):
+        plans.write_model(self.models / "Qwen4-tiny", plans.qwen4_config(), plans.TENSORS)
+        plain = self.quench("recommend", "--capacity", "65536", QUENCH_KV_CACHE="")
+        nvfp4 = self.quench("recommend", "--capacity", "65536", QUENCH_KV_CACHE="nvfp4")
+        self.assertIn("Qwen4-tiny:", plain.stdout)
+        self.assertIn("(BF16 KV, no external draft)", plain.stdout)
+        self.assertEqual(plain.stdout, nvfp4.stdout)
+
     def test_pull_only_prints_a_quoted_command(self):
         root = self.home / "one's $folder"
         repo = "org/Qwen3.5-4B"

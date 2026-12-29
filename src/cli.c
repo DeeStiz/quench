@@ -553,6 +553,7 @@ static int recommend(uint32_t capacity) {
   qd_hardware available = hw;
   qd_hardware_beside(&available, qd_memory_elsewhere());
   qd_plan_options o = k_defaults;
+  o.kv_nvfp4 = QD_KV_BF16;
   o.capacity = capacity;
   o.hardware = &hw;
   qd_found_model *models;
