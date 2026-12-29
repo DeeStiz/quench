@@ -43,6 +43,12 @@ guide = "docs/muse-glimmer.md"
 build = "mk/muse_glimmer.mk"
 readme = "Native `fractional_q4` INT4 or [MLX 3 to 8-bit](docs/muse-glimmer.md#mlx-affine-checkpoints) (including [Quench4](docs/quench4.md)), [GGUF](docs/muse-glimmer.md#gguf-files), `o200k_base` tokenizer, ATEM tools, [8-bit prompts](docs/int8-prefill.md) and restart checkpoints; {input}; {drafting}; {kv}"
 
+[dory2]
+guide = "docs/dory2.md"
+build = "mk/dory2.mk"
+chat = "src/chat_nemotron_h.c"
+readme = "Nemotron-Labs-Dory2.0 4B from NVIDIA's NVFP4 or BF16 files; {input}; {drafting}; {kv}"
+
 [lfm3]
 guide = "docs/lfm3.md"
 build = "mk/lfm3.mk"

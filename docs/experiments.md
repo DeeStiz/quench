@@ -2,6 +2,34 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Dory2.0 on NVIDIA's NVFP4 files
+
+**Built.** [Dory2.0](dory2.md) loads NVIDIA's NVFP4 checkpoint directly. December 29, 2026,
+48 GiB M5 Max. Errors are against a 32-bit NumPy reference.
+
+NVFP4 matrices keep their codes. MXFP8 matrices become Q8_0, which existing kernels read.
+To see what that costs, the reference ran the first 100 tokens of a 160-token reply with
+each of Quench's differences:
+
+| Reference with | Scores off by, median token | Worst token |
+| --- | ---: | ---: |
+| BF16 rounding around every projection | 0.028 rms | 0.17 |
+| Q8_0 in place of MXFP8 | 0.040 | 0.55 |
+| Both | 0.052 | 0.70 |
+| Quench on the GPU | 0.051 | 0.79 |
+
+The worst token is the same one in every row, and also when random noise of 2⁻⁹ is added
+to the reference (0.10 to 0.13). Its first choice never changed. A kernel that reads MXFP8
+as it is would remove the larger part.
+
+Not built:
+
+- **Caching only the last pass.** The config has a mode for it, and it would cut keys and
+  values from 60 to 24 KiB for each position. Earlier passes then see only the tokens
+  of their own chunk, so a reply depends on how the prompt was split. Quench refuses the mode.
+- **BF16 instead of NVFP4.** It needs a 7.67 GiB download and a quantization step of ours to
+  get to 4 bits, where NVIDIA already chose which matrices stay at 8.
+
 ## Which experts to keep in memory
 
 **Dropped.** The [expert store](ssd-experts.md#how-it-works) keeps the experts that

@@ -290,6 +290,7 @@ See [supported models](docs/runtime.md#running-a-model) for the canonical compat
 | **GPT-OSS** | GPT-OSS 20B and 120B with MXFP4 experts and 8-bit affine projections, Harmony chat with low, medium or high reasoning effort, no tools. text, copied drafts, BF16 KV | [runtime.md](docs/runtime.md#gpt-oss) |
 | **Mistral Small 4** | Mistral Small 4 119B (256-latent MLA, YaRN + Llama 4 scaling, 128 softmax experts, Tekken chat); text; copied drafts; BF16 KV | [runtime.md](docs/runtime.md#shared-decoder) |
 | **Qwen4-Exp** | Qwen3.8-Flash-Next (2560-wide 4-stream hyper-connections, 16-head PLE, GatedDeltaNet + QSA sparse attention, 512 experts with SSD paging); text; no drafting; BF16 or NVFP4 KV | [qwen4.md](docs/qwen4.md) |
+| **Dory2.0** | Nemotron-Labs-Dory2.0 4B from NVIDIA's NVFP4 or BF16 files; text; copied drafts; BF16 KV | [dory2.md](docs/dory2.md) |
 
 <!-- end families -->
 

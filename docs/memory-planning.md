@@ -119,7 +119,7 @@ Process footprint shows the copies (Gemma 26B: 14.65 GiB, against 17.29 GiB coun
 
 ## How each family is planned
 
-Each family has a planner next to its adapter: [`plan_qwen4.c`](../src/plan_qwen4.c), [`plan_inkling2.c`](../src/plan_inkling2.c), [`plan_nemotron_h.c`](../src/plan_nemotron_h.c), [`plan_qwen35.c`](../src/plan_qwen35.c), [`plan_gemma4.c`](../src/plan_gemma4.c), [`plan_mistral5.c`](../src/plan_mistral5.c) (NemoChonk's converted and consolidated formats; [details](nemochonk.md#memory-plan-srcplan_mistral5c)), [`plan_muse_glimmer.c`](../src/plan_muse_glimmer.c) ([Muse Glimmer](muse-glimmer.md)), [`plan_lfm3.c`](../src/plan_lfm3.c) ([LFM3](lfm3.md)), [`plan_decoder.c`](../src/plan_decoder.c) (Qwen3, Llama 3, GLM-4.7-Flash, GPT-OSS and Mistral Small 4) and [`plan_qwen4_exp.c`](../src/plan_qwen4_exp.c) (Qwen4-Exp). Each planner has two functions:
+Each family has a planner next to its adapter: [`plan_qwen4.c`](../src/plan_qwen4.c), [`plan_inkling2.c`](../src/plan_inkling2.c), [`plan_nemotron_h.c`](../src/plan_nemotron_h.c), [`plan_qwen35.c`](../src/plan_qwen35.c), [`plan_gemma4.c`](../src/plan_gemma4.c), [`plan_mistral5.c`](../src/plan_mistral5.c) (NemoChonk's converted and consolidated formats; [details](nemochonk.md#memory-plan-srcplan_mistral5c)), [`plan_muse_glimmer.c`](../src/plan_muse_glimmer.c) ([Muse Glimmer](muse-glimmer.md)), [`plan_lfm3.c`](../src/plan_lfm3.c) ([LFM3](lfm3.md)), [`plan_decoder.c`](../src/plan_decoder.c) (Qwen3, Llama 3, GLM-4.7-Flash, GPT-OSS and Mistral Small 4), [`plan_qwen4_exp.c`](../src/plan_qwen4_exp.c) (Qwen4-Exp) and [`plan_dory2.c`](../src/plan_dory2.c) ([Dory2.0](dory2.md#memory)). Each planner has two functions:
 
 - `weights` runs once per draft setting.
 - `runtime` runs for each capacity and chunk size.
@@ -183,7 +183,7 @@ A model runs up to the maximum its configuration names (`max_position_embeddings
 | Maximum | Models |
 | ---: | --- |
 | 1,048,576 | Qwen4, Inkling-2, Muse Glimmer, NemoChonk, Nemotron Cascade 3 |
-| 262,144 | Nemotron Lightning, Qwen3.5, Qwen3.8, Gemma 4 12B and larger, LFM3 1.7B |
+| 262,144 | Nemotron Lightning, Qwen3.5, Qwen3.8, Gemma 4 12B and larger, LFM3 1.7B, Dory2.0 |
 | 202,752 | GLM-4.7-Flash |
 | 131,072 | Gemma 4 E2B and E4B, Llama 3, GPT-OSS |
 
@@ -330,7 +330,7 @@ The earlier parity window gives an out-of-sample check. Those runs used `quench-
 **Not established:**
 
 - **Qwen4 scratch at every tail width.** `src/plan_qwen4.c` runs the graph builder directly (measured exact at the table's points), while every tail width on real checkpoints at full 64K and 128K contexts still needs measurement.
-- **Pool scratch beyond the calibration table.** The table covers seven of the fourteen chat families; LFM3, the shared-decoder families and Qwen4-Exp still need `plan_probe` measurements, as do alternate chunks and quantized KV modes. `make plan-gpu-test` checks the installed checkpoints.
+- **Pool scratch beyond the calibration table.** The table covers seven of the fifteen chat families, and [Dory2.0](dory2.md#memory) was measured at two settings; LFM3, the shared-decoder families and Qwen4-Exp still need `plan_probe` measurements, as do alternate chunks and quantized KV modes. `make plan-gpu-test` checks the installed checkpoints.
 - **Inkling-2's verify widths.** With drafts every verify width runs in the chunk's buffers, so the plan no longer depends on the widths a run takes. Before, it was an upper bound past position 256, by at most the part buffers of the widths a run never took.
 - **Qwen4 long-context pools.** They are a bound from the code.
 - **Decode with many tokens.** The calibration probe generated 4 tokens (`plan-gpu-test` now generates 64).

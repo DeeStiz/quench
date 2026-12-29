@@ -173,6 +173,10 @@ options-doc-test
 shader-version-test
 older-gpu-test
 lfm3-config-test
+dory2-test
+dory2-chat-test
+dory2-prepare
+dory2-compare
 inkling2-float32
 logit-score-test
 bench-prefill-test

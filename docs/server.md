@@ -370,7 +370,7 @@ The files hold your prompts unencrypted, including any source code in them. Use 
 - **Space.** Each model family has its own subfolder, and the server deletes the least recently used entries once a store reaches `--park-disk-gib`. Each file's modification time is when it was last used, so the order survives a restart.
 - **Clearing it.** Stop the server and delete the folder. Leaving out the options stops the cache but keeps the files.
 
-Families without `QD_CAP_PARK_DISK` (LFM3, Qwen3, Llama 3, GLM-4.7-Flash, GPT-OSS, Mistral Small 4 and Qwen4-Exp) run without this cache. If none of the registered models supports it, the server refuses these options.
+Families without `QD_CAP_PARK_DISK` (LFM3, Qwen3, Llama 3, GLM-4.7-Flash, GPT-OSS, Mistral Small 4, Qwen4-Exp and Dory2.0) run without this cache. If none of the registered models supports it, the server refuses these options.
 
 ## Memory pressure
 

@@ -194,6 +194,10 @@ static int classify(context *x, const char *name) {
       !strcmp(name, "model.embed_tokens.biases") || !strcmp(name, "model.embed_tokens.scales") ||
       !strcmp(name, "model.embed_tokens.weight") || !strcmp(name, "model.norm.weight"))
     return QD_BACKBONE;
+  // Dory2.0: what starts, repeats and ends its loops.
+  if (!strncmp(name, "model.loop_", 11) || !strncmp(name, "model.state_update.", 19) ||
+      !strcmp(name, "model.norm_f.weight"))
+    return QD_BACKBONE;
   // Qwen3-TTS: talker and code predictor, speaker encoder, and the 12 Hz
   // codec in speech_tokenizer/ (docs/qwen3-tts.md).
   if (!strncmp(name, "talker.", 7))
