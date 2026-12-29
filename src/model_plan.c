@@ -323,6 +323,7 @@ struct qd_plan_context {
   qd_plan_requant cached_requant;
   int cached_split; // without the experts
   qd_memory_plan weights;
+  uint64_t memo[QD_PLAN_MEMO / 8];
   int experts_read; // the next two are known
   uint64_t expert_least, expert_all;
 };
@@ -555,12 +556,12 @@ static int resolve(const qd_plan_context *c, const qd_plan_options *o, qd_plan_s
   return 0;
 }
 
-static qd_plan_source source_of(const qd_plan_context *c) {
+static qd_plan_source source_of(qd_plan_context *c) {
   const json_t *text = json_object_get(c->config, "text_config");
   if (!json_is_object(text))
     text = json_object_get(c->config, "llm_config");
   return (qd_plan_source){c->directory, c->config, json_is_object(text) ? text : c->config,
-                          c->checkpoint};
+                          c->checkpoint, c->memo};
 }
 
 // The plan with this much memory for experts, or with all of them (0).

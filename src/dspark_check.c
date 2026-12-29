@@ -2,6 +2,7 @@
 // shape. Shared by the loader (dspark.c) and quench check.
 #include "dspark.h"
 #include "checkpoint.h"
+#include "dspark_gguf.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -27,6 +28,22 @@ static int check_fail(char *error, size_t size, const char *format, ...) {
 static uint32_t positive_dimension(const json_t *config, const char *key) {
   json_int_t n = json_integer_value(json_object_get(config, key));
   return n > 0 && n <= UINT32_MAX ? (uint32_t)n : 0;
+}
+
+int qd_dspark_config_supported(const qd_dspark_config *ds) {
+  return ds->hidden == 0 || (ds->hidden % 64u) != 0 ||
+                 ds->hidden > 4096u || !ds->inter || (ds->inter % 64u) != 0 ||
+                 ds->num_layers == 0 || ds->num_layers > QD_DSPARK_MAX_LAYERS ||
+                 ds->head_dim != 128u || ds->n_kv == 0 ||
+                 // Dispatch parameters pack the head count in the low 16 bits.
+                 !ds->n_heads || ds->n_heads > UINT16_MAX || ds->n_heads % ds->n_kv ||
+                 !isfinite(ds->eps) || ds->eps <= 0 ||
+                 !isfinite(ds->rope_theta) || ds->rope_theta <= 0 ||
+                 ds->block_size < 2 || ds->block_size > QD_DSPARK_MAX_BLOCK ||
+                 ds->rank != 256u || ds->window == 0 ||
+                 ds->num_taps != QD_DSPARK_MAX_TAPS
+             ? -1
+             : 0;
 }
 
 int qd_dspark_decode_config(const json_t *root, qd_dspark_config *ds,
@@ -60,17 +77,7 @@ int qd_dspark_decode_config(const json_t *root, qd_dspark_config *ds,
   ds->num_taps = json_is_array(taps) ? (uint32_t)json_array_size(taps) : 0;
 
   int bad = !mh_type || strcmp(mh_type, "rnn_hidden") ||
-            ds->hidden != lm->k || (ds->hidden % 64u) != 0 ||
-            ds->hidden > 4096u || !ds->inter || (ds->inter % 64u) != 0 ||
-            ds->num_layers == 0 || ds->num_layers > QD_DSPARK_MAX_LAYERS ||
-            ds->head_dim != 128u || ds->n_kv == 0 ||
-            // Dispatch parameters pack the head count in the low 16 bits.
-            !ds->n_heads || ds->n_heads > UINT16_MAX || ds->n_heads % ds->n_kv ||
-            !isfinite(ds->eps) || ds->eps <= 0 ||
-            !isfinite(ds->rope_theta) || ds->rope_theta <= 0 ||
-            ds->block_size < 2 || ds->block_size > QD_DSPARK_MAX_BLOCK ||
-            ds->rank != 256u || ds->window == 0 ||
-            ds->num_taps != QD_DSPARK_MAX_TAPS ||
+            ds->hidden != lm->k || qd_dspark_config_supported(ds) ||
             (locals && !json_is_array(locals));
   if (bad)
     return check_fail(error, esz, "unsupported DSpark mtp_config");
@@ -135,6 +142,12 @@ int qd_dspark_layout(const qd_dspark_config *ds, const char *name, const json_t 
 int qd_dspark_check(const char *directory, const qd_dspark_lm *lm, char *error, size_t size) {
   if (size)
     error[0] = 0;
+  if (qd_dspark_wants_gguf(directory)) {
+    qd_dspark_gguf f;
+    int status = qd_dspark_gguf_open(&f, directory, lm, error, size);
+    qd_dspark_gguf_close(&f);
+    return status;
+  }
   char path[4096];
   snprintf(path, sizeof path, "%s/mtp.safetensors", directory);
   if (access(path, R_OK) != 0)

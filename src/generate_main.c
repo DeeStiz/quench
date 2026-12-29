@@ -85,7 +85,7 @@ static int help(void) {
        "  --copy-drafts [GRAM]           Draft by copying repeated text\n"
        "  --copy-limit N                 Most tokens copied per step\n"
        "  --bulk-copy                    Copy long passages in large steps\n"
-       "  --no-dspark                    Ignore Inkling's draft sidecar\n"
+       "  --no-dspark                    Ignore Inkling's DSpark draft\n"
        "  --experimental-batch-verify    Check --mtp drafts in one batch\n"
        "  --experimental-draft-vocab N   Draft from the first N token IDs\n\n"
        "Tuning and diagnostics\n"

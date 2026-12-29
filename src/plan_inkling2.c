@@ -1,5 +1,7 @@
-// Inkling-2 memory plan (src/inkling2.c, src/inkling2_config.c, src/dspark.c).
-#include "dspark.h"
+// Inkling-2 memory plan (src/inkling2.c, src/inkling2_config.c, src/dspark.c,
+// src/dspark_gguf.c).
+#include "dspark_gguf.h"
+#include "gguf_model.h"
 #include "inkling2_config.h"
 #include "inkling2_graph.h"
 #include "model_plan_internal.h"
@@ -9,6 +11,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 static int dspark_rule(const char *name, uint64_t offset, int quantized, void *context) {
   (void)quantized, (void)context;
@@ -18,19 +21,26 @@ static int dspark_rule(const char *name, uint64_t offset, int quantized, void *c
   return offset % (ctx ? 16 : 8) == 0;
 }
 
-// dspark.c decode_config: text_config.mtp_config, else the root's.
-static const json_t *mtp_config(const qd_plan_source *s) {
-  const json_t *m = json_object_get(s->text, "mtp_config");
-  return json_is_object(m) ? m : json_object_get(s->config, "mtp_config");
-}
-
-static int has_dspark(const qd_plan_source *s, char *path, size_t size) {
-  snprintf(path, size, "%s/mtp.safetensors", s->directory);
-  FILE *f = fopen(path, "rb");
-  if (f)
-    fclose(f);
-  // The settings of a GGUF model have no mtp_config, and the engine takes no drafts.
-  return f != NULL && json_is_object(mtp_config(s));
+// The settings of the model's DSpark draft, from mtp_config or a GGUF model's
+// companion: 1 without a draft, -1 for one the engine wouldn't take. bytes and
+// largest are the companion's weights, and stay 0 for mtp.safetensors.
+static int draft_settings(const qd_plan_source *s, const qd_dspark_lm *lm, qd_dspark_config *c,
+                          uint64_t *bytes, uint64_t *largest, char *error, size_t size) {
+  *bytes = *largest = 0;
+  *c = (qd_dspark_config){0};
+  if (qd_dspark_wants_gguf(s->directory)) {
+    qd_dspark_gguf f;
+    int status = qd_dspark_gguf_open(&f, s->directory, lm, error, size);
+    if (!status) {
+      *c = f.config;
+      *bytes = qd_dspark_gguf_bytes(&f, largest);
+    }
+    qd_dspark_gguf_close(&f);
+    return status;
+  }
+  char path[4096];
+  snprintf(path, sizeof path, "%s/mtp.safetensors", s->directory);
+  return access(path, R_OK) ? 1 : qd_dspark_decode_config(s->config, c, lm, error, size);
 }
 
 static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory_plan *p,
@@ -45,16 +55,8 @@ static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   p->weight_duplicates = b.duplicates;
   p->largest_buffer = b.largest;
   p->weight_buffers = b.buffers;
-  char path[4096];
   if (!o->dspark)
     return 0;
-  if (!has_dspark(s, path, sizeof path)) {
-    if (!o->depth)
-      return 0; // batch verification without a sidecar decodes plainly
-    snprintf(error, size, "Inkling2 --mtp requires mtp.safetensors and mtp_config in %s",
-             s->directory);
-    return -1;
-  }
   // The loader's own checks first (src/dspark_check.c): an unusable sidecar
   // stops the engine from opening, so it is an error rather than a plan.
   ink_config *cfg = calloc(1, sizeof *cfg);
@@ -67,8 +69,29 @@ static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   }
   qd_dspark_lm lm = {.k = cfg->hidden, .vocab = cfg->unpadded_vocab, .last_tap = cfg->num_visits};
   free(cfg);
+  uint64_t bytes, largest;
+  int absent = draft_settings(s, &lm, s->memo, &bytes, &largest, error, size);
+  if (absent < 0)
+    return -1;
+  if (absent) {
+    if (!o->depth)
+      return 0; // batch verification without a sidecar decodes plainly
+    if (qd_dspark_wants_gguf(s->directory))
+      snprintf(error, size, "Inkling2 --mtp requires companions/dspark-*.gguf in %s", s->directory);
+    else
+      snprintf(error, size, "Inkling2 --mtp requires mtp.safetensors and mtp_config in %s",
+               s->directory);
+    return -1;
+  }
+  if (bytes) {
+    p->draft_weights = bytes;
+    p->largest_buffer = qd_max64(p->largest_buffer, largest);
+    return 0;
+  }
   if (qd_dspark_check(s->directory, &lm, error, size) < 0)
     return -1;
+  char path[4096];
+  snprintf(path, sizeof path, "%s/mtp.safetensors", s->directory);
   qd_plan_tensor *t;
   uint32_t n, kept = 0;
   if (qd_plan_read_safetensors(path, &t, &n, error, size))
@@ -146,6 +169,23 @@ static int walk(ink_plan *w, uint64_t first, uint32_t rows, uint64_t stride, uin
   return 0;
 }
 
+// The draft's context caches, folded head and buffers (src/dspark.c allocate).
+static void draft_state(const qd_dspark_config *m, const qd_plan_settings *o, qd_memory_plan *p) {
+  uint64_t c = o->capacity, rows = qd_max64(o->chunk, 8), sliding = 0;
+  for (uint32_t l = 0; l < m->num_layers; ++l)
+    sliding += m->is_local[l];
+  uint64_t global = m->num_layers - sliding, row = o->nvfp4 ? 80 : 256;
+  uint64_t vocab = m->unpadded_vocab;
+  p->kv += 2 * global * qd_pg(m->n_kv * c * row);
+  p->per_position += 2 * global * m->n_kv * row;
+  p->state += 2 * sliding * qd_pg((uint64_t)m->n_kv * m->window * 256) + qd_pg(vocab * 272) +
+              qd_pg(vocab * 2) + qd_pg(rows * m->num_taps * m->hidden * 2) +
+              qd_pg((m->block_size - 1) * vocab * 2) +
+              qd_pg((uint64_t)m->block_size * m->n_heads * 64 * 130 * 4) + qd_pg(vocab * 2);
+}
+
+static_assert(sizeof(qd_dspark_config) <= QD_PLAN_MEMO);
+
 static int scratch(const qd_plan_source *s, const qd_plan_settings *o, qd_memory_plan *p,
                    char *error, size_t size) {
   ink_plan *w = calloc(1, sizeof *w);
@@ -154,17 +194,14 @@ static int scratch(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
     return -1;
   }
   ink_graph *g = &w->g;
-  char path[4096];
   int st = ink_config_load(&w->cfg, s->directory, o->chunk, error, size);
   // The most rows a verify step has: the pending ID plus copied or DSpark
   // drafts (src/inkling2.c decode_loop).
   uint32_t widths = o->batch_verify && o->copy_gram ? INK_COPY_LIMIT + 1u : 1u;
-  if (!st && o->dspark && has_dspark(s, path, sizeof path)) {
-    qd_dspark_lm lm = {.k = w->cfg.hidden,
-                       .vocab = w->cfg.unpadded_vocab,
-                       .last_tap = w->cfg.num_visits};
-    st = qd_dspark_decode_config(s->config, &w->sidecar, &lm, error, size) ? -1 : 0;
-    if (!st) {
+  if (!st && o->dspark) {
+    memcpy(&w->sidecar, s->memo, sizeof w->sidecar); // left by weights()
+    if (w->sidecar.hidden) {
+      draft_state(&w->sidecar, o, p);
       w->drafter = (ink_drafter){.taps = w->sidecar.num_taps,
                                  .tap_visits = w->sidecar.tap_ids,
                                  .capture = no_capture,
@@ -224,6 +261,14 @@ static int scratch(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   return st ? -1 : 0;
 }
 
+// Whether there is an image encoder. Its file is checked by quench check and the server.
+static int has_images(const qd_plan_source *s) {
+  static const char *const any[] = {NULL};
+  char path[PATH_MAX];
+  return json_is_object(json_object_get(s->config, "vision_config")) ||
+         qd_gguf_companion(s->directory, "mmproj-", any, path);
+}
+
 static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory_plan *p,
                    char *error, size_t size) {
   const json_t *t = s->text, *loop = json_object_get(t, "loop_config");
@@ -259,26 +304,8 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   if (o->batch_verify)
     state += 2 * visits * (qd_pg(8 * 12 * nkv * hd) + qd_pg(8 * 12 * hidden));
   state += qd_pg(4 * rows) + qd_pg(8 * vocab * 2);
-  char path[4096];
-  if (o->dspark && has_dspark(s, path, sizeof path)) {
-    const json_t *m = mtp_config(s);
-    const json_t *m_local = json_object_get(m, "local_layer_ids");
-    uint64_t m_layers = qd_plan_uint(m, "num_hidden_layers", 0),
-             m_kv = qd_plan_uint(m, "num_key_value_heads", 0),
-             m_window = qd_plan_uint(m, "sliding_window_size", 0),
-             m_heads = qd_plan_uint(m, "num_attention_heads", 0),
-             m_hidden = qd_plan_uint(m, "hidden_size", hidden),
-             block = qd_plan_uint(m, "block_size", 8),
-             taps = json_array_size(json_object_get(m, "target_layer_ids"));
-    uint64_t m_sliding = json_array_size(m_local), m_global = m_layers - m_sliding;
-    uint64_t m_row = o->nvfp4 ? 80 : 256;
-    state += 2 * m_sliding * qd_pg(m_kv * m_window * 256);
-    p->kv += 2 * m_global * qd_pg(m_kv * c * m_row);
-    p->per_position += 2 * m_global * m_kv * m_row;
-    state += qd_pg(vocab * 272) + qd_pg(vocab * 2); // folded Q8 head
-    state += qd_pg(rows * taps * m_hidden * 2) + qd_pg((block - 1) * vocab * 2) +
-             qd_pg(block * m_heads * 64 * 130 * 4) + qd_pg(vocab * 2);
-  }
+  if (has_images(s))
+    state += qd_pg((uint64_t)o->chunk * hidden * 2);
   p->state = state + (1u << 20); // small buffers (measured residual)
   return scratch(s, o, p, error, size);
 }

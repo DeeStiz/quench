@@ -21,6 +21,7 @@ enum {
   // Copied drafts a verify step may carry. With the pending row that is
   // eight rows, the most a verify step has.
   INK_COPY_LIMIT = 7,
+  INK_MAX_IMAGES = 4,
 };
 
 typedef struct {
@@ -105,6 +106,13 @@ typedef struct {
 
   const ink_drafter *drafter; // NULL without a drafter
 
+  // Rows of this step that images fill: the same rows of image_rows [chunk, hidden],
+  // BF16, take the place of the normed embeddings.
+  uint32_t image_rows, image_runs;
+  struct {
+    uint32_t first, rows;
+  } image_run[INK_MAX_IMAGES];
+
   // Optional debug tap buffer (0 = off): [visits, hidden] BF16, the last
   // row's block after each visit.
   uint32_t tap;
@@ -160,5 +168,11 @@ typedef struct {
 void ink_emit(ink_builder *b, const char *kernel, const uint32_t *bufs,
               uint8_t nbuf, const uint32_t *params, uint32_t nparam,
               uint32_t gx, uint32_t gy, uint32_t gz, uint32_t width);
+// y[rows, H] = the normed embeddings of ids. raw[rows, H] is only for GGUF files.
+int ink_emit_embed(ink_builder *b, uint32_t ids, uint32_t rows, uint32_t raw, uint32_t y);
+// y[rows, unpadded_vocab] = x W^T for a GGUF file's head, up to eight rows and
+// without the softcap (qd_dspark_lm.logits; context is the ink_graph).
+int ink_graph_logits(void *context, uint32_t x, uint32_t rows, uint32_t y, qd_op *ops,
+                     uint32_t *count, uint32_t max);
 
 #endif

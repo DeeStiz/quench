@@ -5,6 +5,7 @@
 #include "cli.h"
 #include "docs_url.h"
 #include "gguf_model.h"
+#include "inkling2_vision_file.h"
 #include "nemochonk_mtp.h"
 #include "nemochonk_vision_file.h"
 #ifdef __APPLE__
@@ -640,16 +641,29 @@ int quench_check_main(int argc, char **argv) {
         caps_bits &= ~(uint32_t)QD_CAP_IMAGE;
       if (nk_mtp_head(dir, why, sizeof why))
         caps_bits &= ~(uint32_t)QD_CAP_MTP;
+    } else if (p.arch == QD_ARCH_INKLING2) {
+      if (!i2v_available(dir))
+        caps_bits &= ~(uint32_t)QD_CAP_IMAGE;
+      if (!p.draft_weights && !o.no_dspark && !o.plain)
+        caps_bits &= ~(uint32_t)QD_CAP_DSPARK;
     } else if (qd_gguf_known(dir))
       caps_bits &= ~(uint32_t)(QD_CAP_IMAGE | QD_CAP_AUDIO | QD_CAP_VIDEO);
+    i2v_file images = {.fd = -1};
+    char refused[PATH_MAX + 128] = "";
+    if (p.arch == QD_ARCH_INKLING2 && qd_gguf_known(dir) &&
+        i2v_open(&images, dir, refused, sizeof refused) >= 0)
+      refused[0] = 0;
+    i2v_close(&images);
     char caps[256];
     capability_list(caps_bits, caps, sizeof caps);
     printf("%s: %s\n  Can: %s\n", dir, f->display_name, caps);
+    if (refused[0])
+      printf("  No images: %s\n", refused);
     if (m5_variants)
       printf("  The engine runs converted checkpoints only\n"
              "  (" QD_DOCS "nemochonk.md#converted-checkpoint).\n"
              "  This plan of the original is an uncalibrated estimate.\n");
-    else if (m5)
+    else if (m5 || (p.arch == QD_ARCH_INKLING2 && (caps_bits & QD_CAP_IMAGE)))
       printf("  The plan includes the selected drafts and excludes temporary image buffers.\n");
     describe_hardware(&hw);
     print_plan(&p);

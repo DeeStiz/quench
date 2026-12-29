@@ -131,6 +131,52 @@ static void test_small_gemma_probe(void) {
   assert(!unlink(path) && !rmdir(dir));
 }
 
+// Inkling-2: an image keeps its size and place, the rest of its last tiles is marked,
+// and transparent pixels show the checkerboard. Large images shrink to the budget.
+static void test_tiles(void) {
+  static const char small[] = "data:image/png;base64,"
+                         "iVBORw0KGgoAAAANSUhEUgAAABEAAAAJCAYAAADU6McMAAAAOElEQVR42mNkYGBg+M/A8P"
+                         "9kihEDNmAx5xzjiRSj/wx4AEEFxAAmBiqAUUMGyhCLOecY8cufZQAAldwNDz2mYygAAAAA"
+                         "SUVORK5CYII=";
+  static const char wide[] = "data:image/png;base64,"
+                         "iVBORw0KGgoAAAANSUhEUgAAB9AAAAH0AQAAAABNrovOAAACAUlEQVR42u3PQQEAAAQEsK"
+                         "N/Z2J42BqsJl911NXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV"
+                         "1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1d"
+                         "XV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV"
+                         "1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1d"
+                         "XV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV"
+                         "1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1d"
+                         "XV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV"
+                         "1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1d"
+                         "XV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV"
+                         "1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dVPLA0JBOemjkCAAAAAAElFTkSuQmCC";
+  assert(qv_side(QD_ARCH_INKLING2) == 40 && qv_side(QD_ARCH_QWEN4) == 32);
+  json_t *url = json_string(small);
+  qv_image im = {0};
+  uint8_t *p = NULL;
+  assert(!qv_decode_image(url, &im, &p, 0, QV_TILES) && im.width == 1 && im.height == 1);
+#define PIXEL(x, y) (p + ((y) * 40 + (x)) * 4)
+  assert(!memcmp(PIXEL(0, 0), (uint8_t[]){204, 204, 204, 255}, 4)); // clear
+  assert(!memcmp(PIXEL(8, 0), (uint8_t[]){153, 153, 153, 255}, 4));
+  assert(!memcmp(PIXEL(8, 8), (uint8_t[]){204, 204, 204, 255}, 4));
+  assert(!memcmp(PIXEL(1, 0), (uint8_t[]){255, 0, 0, 255}, 4));
+  assert(!memcmp(PIXEL(16, 8), (uint8_t[]){0, 0, 255, 255}, 4));
+  assert(!memcmp(PIXEL(2, 5), (uint8_t[]){200, 100, 50, 255}, 4));
+  static const uint8_t none[4];
+  assert(!memcmp(PIXEL(17, 0), none, 4) && !memcmp(PIXEL(0, 9), none, 4));
+  assert(!memcmp(PIXEL(39, 39), none, 4));
+#undef PIXEL
+  free(p);
+  json_decref(url);
+  url = json_string(wide); // 2000 x 500
+  p = NULL;
+  assert(!qv_decode_image(url, &im, &p, 0, QV_TILES));
+  assert(im.width * im.height <= QV_GROUPS && im.width * im.height > 400);
+  assert(im.width > 3 * im.height && im.width < 5 * im.height && p[3] == 255 && p[0] == 255);
+  free(p);
+  json_decref(url);
+}
+
 static void test_gemma_probe(void) {
   const char *const vision = "\"patch_size\":16,\"pooling_kernel_size\":3,\"model_patch_size\":48",
                     *const audio = "\"audio_embed_dim\":640,\"audio_samples_per_token\":640,"
@@ -242,6 +288,7 @@ int main(int argc, char **argv) {
   test_gemma_probe();
   test_small_gemma_probe();
   test_nemo_images();
+  test_tiles();
   assert(qv_position(NULL, QD_ENGINE_MAX_CAPACITY - 1) == QD_ENGINE_MAX_CAPACITY - 1);
   // Text stays its own position on every axis.
   for (uint32_t axis = 0; axis < 3; ++axis)

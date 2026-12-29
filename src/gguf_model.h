@@ -81,6 +81,12 @@ qg_file *qd_gguf_open(const char *directory, char *error, size_t size);
 // Whether the folder holds a whole GGUF model of a family above.
 int qd_gguf_known(const char *directory);
 
+// A file that goes with a GGUF model, PREFIX*.gguf in companions/ beside it. One with
+// an ending earlier in preferred comes first (the list ends with NULL), and any other
+// file last, so that one Quench can't use gets a message. 0 when there is none.
+int qd_gguf_companion(const char *directory, const char *prefix, const char *const *preferred,
+                      char path[PATH_MAX]);
+
 typedef struct {
   char **files;
   uint32_t file_count, count;

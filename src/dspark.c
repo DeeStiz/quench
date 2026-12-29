@@ -1,7 +1,9 @@
 // Reusable DSpark block-diffusion + Markov RNN speculative drafter.
 // See dspark.h for interface and dspark.metal for GPU kernels.
 #include "dspark.h"
+#include "affine_format.h"
 #include "checkpoint.h"
+#include "dspark_gguf.h"
 #include "stage_device.h"
 #include "verify_width.h"
 #include "weight_read.h"
@@ -18,7 +20,7 @@
 #include <unistd.h>
 
 enum {
-  DS_FOLD_ROW_BYTES = 272u, // 256 int8 + 8 half scales (16-B aligned)
+  DS_FOLD_ROW_BYTES = QD_DSPARK_FOLD_BYTES, // 256 int8 + 8 half scales (16-B aligned)
 };
 
 typedef struct {
@@ -43,6 +45,7 @@ struct qd_dspark {
   uint32_t window, capacity, max_rows, padded_max_rows;
   uint32_t num_taps, tap_ids[QD_DSPARK_MAX_TAPS];
   int kv_cache_q4;
+  uint32_t packed; // 0: BF16 projections, else their type in the GGUF file (QD_TYPE_GGML + type)
   float eps, rope_theta;
   // Precomputed BF16-rounded softmax(fuse_weight)[row][tap]:
   // rows 0..num_layers-1 for draft layers, row num_layers for markov_head.
@@ -175,6 +178,17 @@ static int copy_aligned(int fd, uint64_t offset, uint64_t bytes) {
   return h;
 }
 
+static void take_config(qd_dspark *ds, const qd_dspark_config *cfg) {
+  ds->hidden = cfg->hidden, ds->inter = cfg->inter, ds->num_layers = cfg->num_layers;
+  ds->n_heads = cfg->n_heads, ds->n_kv = cfg->n_kv, ds->head_dim = cfg->head_dim;
+  ds->vocab_size = cfg->vocab_size, ds->unpadded_vocab = cfg->unpadded_vocab;
+  ds->block_size = cfg->block_size, ds->rank = cfg->rank, ds->window = cfg->window;
+  ds->num_taps = cfg->num_taps, ds->eps = cfg->eps, ds->rope_theta = cfg->rope_theta;
+  memcpy(ds->tap_ids, cfg->tap_ids, sizeof ds->tap_ids);
+  for (uint32_t i = 0; i < QD_DSPARK_MAX_LAYERS; ++i)
+    ds->layer[i].is_local = cfg->is_local[i];
+}
+
 static int parse_config(const char *directory, qd_dspark *ds, qd_dspark_config *cfg,
                         const qd_dspark_lm *lm, char *error, size_t esz) {
   char path[4096];
@@ -185,17 +199,9 @@ static int parse_config(const char *directory, qd_dspark *ds, qd_dspark_config *
     return 1; // absent or unreadable -> let caller handle
   int status = qd_dspark_decode_config(root, cfg, lm, error, esz);
   json_decref(root);
-  if (status)
-    return status;
-  ds->hidden = cfg->hidden, ds->inter = cfg->inter, ds->num_layers = cfg->num_layers;
-  ds->n_heads = cfg->n_heads, ds->n_kv = cfg->n_kv, ds->head_dim = cfg->head_dim;
-  ds->vocab_size = cfg->vocab_size, ds->unpadded_vocab = cfg->unpadded_vocab;
-  ds->block_size = cfg->block_size, ds->rank = cfg->rank, ds->window = cfg->window;
-  ds->num_taps = cfg->num_taps, ds->eps = cfg->eps, ds->rope_theta = cfg->rope_theta;
-  memcpy(ds->tap_ids, cfg->tap_ids, sizeof ds->tap_ids);
-  for (uint32_t i = 0; i < QD_DSPARK_MAX_LAYERS; ++i)
-    ds->layer[i].is_local = cfg->is_local[i];
-  return 0;
+  if (!status)
+    take_config(ds, cfg);
+  return status;
 }
 
 static int run_fold(qd_dspark *ds, const qd_dspark_lm *lm, char *error,
@@ -237,47 +243,77 @@ static int run_fold(qd_dspark *ds, const qd_dspark_lm *lm, char *error,
   return 0;
 }
 
-qd_dspark *qd_dspark_open(const char *directory, const qd_dspark_lm *lm,
-                          const qd_dspark_init *init, char *error,
-                          size_t error_size) {
-  if (error_size)
-    error[0] = 0;
-  char path[4096];
-  snprintf(path, sizeof path, "%s/mtp.safetensors", directory);
-  if (access(path, R_OK) != 0)
-    return NULL; // optional sidecar absent
-
-  qd_dspark *ds = calloc(1, sizeof *ds);
-  if (!ds) {
-    fail(error, error_size, "out of memory");
-    return NULL;
+// Finds every tensor by its name in mtp.safetensors.
+static int bind_names(qd_dspark *ds, ds_tensor *tbl, uint32_t count, char *error,
+                      size_t error_size) {
+  qsort(tbl, count, sizeof *tbl, by_name);
+  int err = 0;
+  err |= find_t(tbl, count, "mask_embed", &ds->mask_embed, error, error_size);
+  err |= find_t(tbl, count, "norm.weight", &ds->norm, error, error_size);
+  err |= find_t(tbl, count, "markov_head.dflare_norm.weight",
+                &ds->mh_dflare_norm, error, error_size);
+  err |= find_t(tbl, count, "markov_head.markov_w1.weight",
+                &ds->mh_markov_w1, error, error_size);
+  err |= find_t(tbl, count, "markov_head.rnn_proj.weight",
+                &ds->mh_rnn_w, error, error_size);
+  err |= find_t(tbl, count, "markov_head.rnn_proj.bias",
+                &ds->mh_rnn_b, error, error_size);
+  if (!ds->fold_q8) { // a GGUF file has the folded head instead
+    err |= find_t(tbl, count, "markov_head.hidden_out.weight",
+                  &ds->mh_hidden_w, error, error_size);
+    err |= find_t(tbl, count, "markov_head.hidden_out.bias",
+                  &ds->mh_hidden_b, error, error_size);
   }
-  qd_dspark_config cfg = {0};
-  int pc = parse_config(directory, ds, &cfg, lm, error, error_size);
-  if (pc != 0) {
-    free(ds);
-    return NULL;
+
+  for (uint32_t l = 0; l < ds->num_layers && !err; ++l) {
+    ds_layer *dl = &ds->layer[l];
+    err |= find_t(tbl, count, "layers.%u.dflare_norm.weight",
+                  &dl->dflare_norm, error, error_size, l);
+    err |= find_t(tbl, count, "layers.%u.input_layernorm.weight",
+                  &dl->input_norm, error, error_size, l);
+    err |= find_t(tbl, count, "layers.%u.post_attention_layernorm.weight",
+                  &dl->post_norm, error, error_size, l);
+    err |= find_t(tbl, count, "layers.%u.self_attn.q_proj.weight",
+                  &dl->q_proj, error, error_size, l);
+    err |= find_t(tbl, count, "layers.%u.self_attn.k_proj.weight",
+                  &dl->k_proj, error, error_size, l);
+    err |= find_t(tbl, count, "layers.%u.self_attn.v_proj.weight",
+                  &dl->v_proj, error, error_size, l);
+    err |= find_t(tbl, count, "layers.%u.self_attn.k_proj_ctx.weight",
+                  &dl->k_proj_ctx, error, error_size, l);
+    err |= find_t(tbl, count, "layers.%u.self_attn.v_proj_ctx.weight",
+                  &dl->v_proj_ctx, error, error_size, l);
+    err |= find_t(tbl, count, "layers.%u.self_attn.o_proj.weight",
+                  &dl->o_proj, error, error_size, l);
+    err |= find_t(tbl, count, "layers.%u.self_attn.q_norm.weight",
+                  &dl->q_norm, error, error_size, l);
+    err |= find_t(tbl, count, "layers.%u.self_attn.k_norm.weight",
+                  &dl->k_norm, error, error_size, l);
+    err |= find_t(tbl, count, "layers.%u.self_attn.k_norm_ctx.weight",
+                  &dl->k_norm_ctx, error, error_size, l);
+    err |= find_t(tbl, count, "layers.%u.mlp.gate_proj.weight",
+                  &dl->gate_proj, error, error_size, l);
+    err |= find_t(tbl, count, "layers.%u.mlp.up_proj.weight",
+                  &dl->up_proj, error, error_size, l);
+    err |= find_t(tbl, count, "layers.%u.mlp.down_proj.weight",
+                  &dl->down_proj, error, error_size, l);
   }
+  return err;
+}
 
-  ds->kv_cache_q4 = init->kv_cache_q4;
-  ds->capacity = init->capacity;
-  ds->max_rows = init->max_rows > ds->block_size ? init->max_rows : ds->block_size;
-  ds->padded_max_rows = (ds->max_rows + 63u) & ~63u;
-  ds->dummy = init->dummy;
-  ds->vocab_seen = init->vocab_seen;
-
+// Maps or copies mtp.safetensors.
+static int load_sidecar(qd_dspark *ds, const char *path, const qd_dspark_config *cfg,
+                        char *error, size_t error_size) {
   int fd = open(path, O_RDONLY);
   if (fd < 0) {
     fail(error, error_size, "%s: %s", path, strerror(errno));
-    free(ds);
-    return NULL;
+    return -1;
   }
   struct stat st;
   if (fstat(fd, &st) || st.st_size < 16) {
     fail(error, error_size, "%s: invalid safetensors file", path);
     close(fd);
-    free(ds);
-    return NULL;
+    return -1;
   }
   uint64_t file_size = (uint64_t)st.st_size;
   uint64_t hdr_len = 0;
@@ -285,16 +321,14 @@ qd_dspark *qd_dspark_open(const char *directory, const qd_dspark_lm *lm,
       8 + hdr_len > file_size) {
     fail(error, error_size, "%s: invalid header length", path);
     close(fd);
-    free(ds);
-    return NULL;
+    return -1;
   }
   char *hdr_buf = malloc(hdr_len + 1);
   if (!hdr_buf || read_exact(fd, hdr_buf, hdr_len, 8)) {
     free(hdr_buf);
     fail(error, error_size, "%s: cannot read header", path);
     close(fd);
-    free(ds);
-    return NULL;
+    return -1;
   }
   hdr_buf[hdr_len] = 0;
   json_error_t je;
@@ -304,8 +338,7 @@ qd_dspark *qd_dspark_open(const char *directory, const qd_dspark_lm *lm,
     json_decref(hdr);
     fail(error, error_size, "%s: invalid header JSON: %s", path, je.text);
     close(fd);
-    free(ds);
-    return NULL;
+    return -1;
   }
 
   uint64_t base = 8 + hdr_len;
@@ -317,8 +350,7 @@ qd_dspark *qd_dspark_open(const char *directory, const qd_dspark_lm *lm,
     json_decref(hdr);
     close(fd);
     fail(error, error_size, "out of memory");
-    free(ds);
-    return NULL;
+    return -1;
   }
 
   const char *key;
@@ -330,7 +362,7 @@ qd_dspark *qd_dspark_open(const char *directory, const qd_dspark_lm *lm,
     uint64_t o0, o1;
     int invalid = qd_draft_range(key, val, file_size - base, &o0, &o1,
                                  error, error_size);
-    if (!invalid && !qd_dspark_layout(&cfg, key, val))
+    if (!invalid && !qd_dspark_layout(cfg, key, val))
       invalid = fail(error, error_size, "%s: unexpected DSpark shape for %s", path, key);
     if (invalid) {
       parse_err = 1;
@@ -441,70 +473,102 @@ qd_dspark *qd_dspark_open(const char *directory, const qd_dspark_lm *lm,
   }
   close(fd);
 
-  if (!parse_err) {
-    qsort(tbl, count, sizeof *tbl, by_name);
-    int err = 0;
-    err |= find_t(tbl, count, "mask_embed", &ds->mask_embed, error, error_size);
-    err |= find_t(tbl, count, "norm.weight", &ds->norm, error, error_size);
-    err |= find_t(tbl, count, "markov_head.dflare_norm.weight",
-                  &ds->mh_dflare_norm, error, error_size);
-    err |= find_t(tbl, count, "markov_head.markov_w1.weight",
-                  &ds->mh_markov_w1, error, error_size);
-    err |= find_t(tbl, count, "markov_head.rnn_proj.weight",
-                  &ds->mh_rnn_w, error, error_size);
-    err |= find_t(tbl, count, "markov_head.rnn_proj.bias",
-                  &ds->mh_rnn_b, error, error_size);
-    err |= find_t(tbl, count, "markov_head.hidden_out.weight",
-                  &ds->mh_hidden_w, error, error_size);
-    err |= find_t(tbl, count, "markov_head.hidden_out.bias",
-                  &ds->mh_hidden_b, error, error_size);
-
-    for (uint32_t l = 0; l < ds->num_layers && !err; ++l) {
-      ds_layer *dl = &ds->layer[l];
-      err |= find_t(tbl, count, "layers.%u.dflare_norm.weight",
-                    &dl->dflare_norm, error, error_size, l);
-      err |= find_t(tbl, count, "layers.%u.input_layernorm.weight",
-                    &dl->input_norm, error, error_size, l);
-      err |= find_t(tbl, count, "layers.%u.post_attention_layernorm.weight",
-                    &dl->post_norm, error, error_size, l);
-      err |= find_t(tbl, count, "layers.%u.self_attn.q_proj.weight",
-                    &dl->q_proj, error, error_size, l);
-      err |= find_t(tbl, count, "layers.%u.self_attn.k_proj.weight",
-                    &dl->k_proj, error, error_size, l);
-      err |= find_t(tbl, count, "layers.%u.self_attn.v_proj.weight",
-                    &dl->v_proj, error, error_size, l);
-      err |= find_t(tbl, count, "layers.%u.self_attn.k_proj_ctx.weight",
-                    &dl->k_proj_ctx, error, error_size, l);
-      err |= find_t(tbl, count, "layers.%u.self_attn.v_proj_ctx.weight",
-                    &dl->v_proj_ctx, error, error_size, l);
-      err |= find_t(tbl, count, "layers.%u.self_attn.o_proj.weight",
-                    &dl->o_proj, error, error_size, l);
-      err |= find_t(tbl, count, "layers.%u.self_attn.q_norm.weight",
-                    &dl->q_norm, error, error_size, l);
-      err |= find_t(tbl, count, "layers.%u.self_attn.k_norm.weight",
-                    &dl->k_norm, error, error_size, l);
-      err |= find_t(tbl, count, "layers.%u.self_attn.k_norm_ctx.weight",
-                    &dl->k_norm_ctx, error, error_size, l);
-      err |= find_t(tbl, count, "layers.%u.mlp.gate_proj.weight",
-                    &dl->gate_proj, error, error_size, l);
-      err |= find_t(tbl, count, "layers.%u.mlp.up_proj.weight",
-                    &dl->up_proj, error, error_size, l);
-      err |= find_t(tbl, count, "layers.%u.mlp.down_proj.weight",
-                    &dl->down_proj, error, error_size, l);
-    }
-    if (err)
-      parse_err = 1;
-  }
-
+  if (!parse_err)
+    parse_err = bind_names(ds, tbl, count, error, error_size);
   for (uint32_t i = 0; i < count; ++i)
     free(tbl[i].name);
   free(tbl);
 
-  if (parse_err) {
-    free(ds);
-    return NULL;
-  }
+  return parse_err ? -1 : 0;
+}
 
+// markov_w2 has hidden_out multiplied by the target's head before it was quantized,
+// so there is nothing to compute. Its rows get the codes run_fold would write.
+static int load_fold(qd_dspark *ds, int fd, const qg_file *g, const qg_tensor *t) {
+  enum { ROWS = 4096 };
+  const uint32_t V = ds->unpadded_vocab, R = ds->rank;
+  uint8_t *out = stage_data(ds->fold_q8);
+  uint16_t *rows = malloc((size_t)ROWS * R * sizeof *rows);
+  int status = out && rows ? 0 : -1;
+  for (uint32_t v = 0; !status && v < V; v += ROWS) {
+    uint32_t n = V - v < ROWS ? V - v : ROWS;
+    status = qd_dspark_gguf_read(fd, g, t, (uint64_t)v * R, (uint64_t)n * R, rows);
+    for (uint32_t i = 0; !status && i < n; ++i)
+      qd_dspark_fold_row(rows + (size_t)i * R, out + (size_t)(v + i) * DS_FOLD_ROW_BYTES);
+  }
+  free(rows);
+  return status;
+}
+
+// A tensor of the GGUF file in BF16, in a buffer of its own.
+static int load_copy(int fd, const qg_file *g, const qg_tensor *t, uint64_t count) {
+  int h = stage_buffer(count * 2);
+  return h >= 0 && stage_data((unsigned)h) &&
+                 !qd_dspark_gguf_read(fd, g, t, 0, count, stage_data((unsigned)h))
+             ? h
+             : -1;
+}
+
+static int load_gguf(qd_dspark *ds, const qd_dspark_gguf *f, char *error, size_t error_size) {
+  const qg_file *g = f->gguf;
+  const uint32_t n = (uint32_t)qg_tensor_count(g);
+  char (*names)[64] = calloc(n, sizeof *names);
+  ds_tensor *tbl = calloc(n, sizeof *tbl);
+  int fd = open(qg_path(g), O_RDONLY | O_CLOEXEC), failed = !names || !tbl || fd < 0;
+  uint32_t count = 0;
+  if (failed)
+    fail(error, error_size, "cannot open %s", qg_path(g));
+  memcpy(ds->alpha, f->alpha, sizeof ds->alpha);
+  ds->packed = f->type == QG_TYPE_BF16 ? 0 : QD_TYPE_GGML + f->type;
+  ds->fold_q8 = failed ? 0 : alloc_zero((size_t)ds->unpadded_vocab * DS_FOLD_ROW_BYTES, error,
+                                        error_size);
+  failed |= !ds->fold_q8;
+  for (uint32_t i = 0; !failed && i < n; ++i) {
+    const qg_tensor *t = qg_tensor_at(g, i);
+    qd_dspark_use use;
+    int h = -1;
+    failed = qd_dspark_gguf_name(t->name, names[count], &use);
+    if (failed || use == QD_DSPARK_CHECKED)
+      continue;
+    if (use == QD_DSPARK_HEAD) {
+      failed = load_fold(ds, fd, g, t);
+    } else if (use == QD_DSPARK_COPY || use == QD_DSPARK_HEAD_BIAS) {
+      h = load_copy(fd, g, t, t->elements);
+      if (use == QD_DSPARK_HEAD_BIAS && h >= 0)
+        ds->fold_bias = (uint32_t)h;
+    } else if (use == QD_DSPARK_MASK) {
+      // Training gave each slot a row of its own, and the published ones are the same.
+      h = load_copy(fd, g, t, t->elements);
+      const uint16_t *rows = h < 0 ? NULL : stage_data((unsigned)h);
+      for (uint32_t r = 1; rows && r < ds->block_size - 1u; ++r)
+        if (memcmp(rows, rows + (size_t)r * ds->hidden, ds->hidden * sizeof *rows)) {
+          fail(error, error_size, "%s: Quench needs the same mask_embd for every slot", qg_path(g));
+          failed = 1;
+          rows = NULL;
+        }
+    } else {
+      int file = stage_map_file(fd, qg_data_offset(g) + t->offset, t->bytes);
+      h = file < 0 ? -1 : stage_mapped_slice((unsigned)file, 0, t->bytes);
+    }
+    if (!failed && use != QD_DSPARK_HEAD && h < 0)
+      failed = 1;
+    if (failed && !error[0])
+      fail(error, error_size, "%s: cannot load %s", qg_path(g), t->name);
+    if (!failed && *names[count]) {
+      tbl[count] = (ds_tensor){.name = names[count], .handle = (uint32_t)h};
+      ++count;
+    }
+  }
+  if (!failed)
+    failed = bind_names(ds, tbl, count, error, error_size);
+  if (fd >= 0)
+    close(fd);
+  free(tbl);
+  free(names);
+  return failed ? -1 : 0;
+}
+
+static int allocate(qd_dspark *ds, char *error, size_t error_size) {
   // Allocate DSpark context KV caches and fixed workspace buffers.
   uint32_t H = ds->hidden, B = ds->block_size, V = ds->unpadded_vocab;
   uint32_t Q = ds->n_heads * ds->head_dim, KV = ds->n_kv * ds->head_dim;
@@ -515,10 +579,8 @@ qd_dspark *qd_dspark_open(const char *directory, const qd_dspark_lm *lm,
                     : (size_t)ds->n_kv * ds->capacity * glob_rb;
     ds->layer[l].k_cache = alloc_zero(sz, error, error_size);
     ds->layer[l].v_cache = alloc_zero(sz, error, error_size);
-    if (!ds->layer[l].k_cache || !ds->layer[l].v_cache) {
-      free(ds);
-      return NULL;
-    }
+    if (!ds->layer[l].k_cache || !ds->layer[l].v_cache)
+      return -1;
   }
 
   uint32_t slots = B - 1u;
@@ -568,12 +630,47 @@ qd_dspark *qd_dspark_open(const char *directory, const qd_dspark_lm *lm,
       !ds->markov_ctx || !ds->state_a || !ds->state_b || !ds->latent ||
       !ds->greedy_p1 || !ds->draft_logits || !ds->topk_p1_v || !ds->topk_p1_i ||
       !ds->topk_p1_b || !ds->topk_v || !ds->topk_i || !ds->topk_meta ||
-      !ds->draft_ids || !ds->slot_conf || !ds->q_ids || !ds->q_probs) {
-    free(ds);
+      !ds->draft_ids || !ds->slot_conf || !ds->q_ids || !ds->q_probs)
+    return -1;
+  return 0;
+}
+
+qd_dspark *qd_dspark_open(const char *directory, const qd_dspark_lm *lm,
+                          const qd_dspark_init *init, char *error,
+                          size_t error_size) {
+  if (error_size)
+    error[0] = 0;
+  char path[4096];
+  snprintf(path, sizeof path, "%s/mtp.safetensors", directory);
+  const int gguf = qd_dspark_wants_gguf(directory);
+  if (!gguf && access(path, R_OK) != 0)
+    return NULL; // optional sidecar absent
+
+  qd_dspark *ds = calloc(1, sizeof *ds);
+  if (!ds) {
+    fail(error, error_size, "out of memory");
     return NULL;
   }
+  qd_dspark_config cfg = {0};
+  qd_dspark_gguf file = {0};
+  int status = gguf ? qd_dspark_gguf_open(&file, directory, lm, error, error_size)
+                    : parse_config(directory, ds, &cfg, lm, error, error_size);
+  if (gguf && !status)
+    take_config(ds, &file.config);
 
-  if (run_fold(ds, lm, error, error_size)) {
+  ds->kv_cache_q4 = init->kv_cache_q4;
+  ds->capacity = init->capacity;
+  ds->max_rows = init->max_rows > ds->block_size ? init->max_rows : ds->block_size;
+  ds->padded_max_rows = (ds->max_rows + 63u) & ~63u;
+  ds->dummy = init->dummy;
+  ds->vocab_seen = init->vocab_seen;
+
+  if (!status)
+    status = gguf ? load_gguf(ds, &file, error, error_size)
+                  : load_sidecar(ds, path, &cfg, error, error_size);
+  qd_dspark_gguf_close(&file);
+  if (status || allocate(ds, error, error_size) ||
+      (!gguf && run_fold(ds, lm, error, error_size))) {
     free(ds);
     return NULL;
   }
@@ -659,6 +756,20 @@ static int add_op(qd_op *ops, uint32_t *count, uint32_t max_ops,
   return 0;
 }
 
+// y[rows, n] = x W^T for a projection of the draft layers. Up to a block of rows runs on
+// the kernels that need no padding.
+static int project(const qd_dspark *ds, uint32_t x, uint32_t w, uint32_t k, uint32_t n,
+                   uint32_t rows, uint32_t y, qd_op *ops, uint32_t *count, uint32_t max_ops) {
+  if (!ds->packed)
+    return add_op(ops, count, max_ops, "quant_bf16_linear_nax", (const uint32_t[]){x, w, y}, 3,
+                  (const uint32_t[]){k, n, rows}, 3, (n + 31u) / 32u, 1, 1, 128);
+  qd_op op = {0};
+  if (qd_affine_project(qd_affine_packed(ds->packed), k, n, rows, &op))
+    return -1;
+  return add_op(ops, count, max_ops, op.kernel, (const uint32_t[]){x, w, w, w, y}, 5, op.params, 6,
+                op.groups[0], op.groups[1], op.groups[2], op.width);
+}
+
 #define DS_B(...) ((const uint32_t[]){__VA_ARGS__})
 #define DS_P(...) ((const uint32_t[]){__VA_ARGS__})
 #define DS_EMIT(k, bufs, params, gx, gy, gz, w)                                \
@@ -712,7 +823,11 @@ int qd_dspark_emit_commit(const qd_dspark *ds, uint32_t start_pos, uint32_t rows
                  f32_bits(ds->alpha[l][3])),
             1, l_rows, 1, 256);
 
-    if (l_rows <= 16u) {
+    if (ds->packed) {
+      if (project(ds, ds->ctx_mix, dl->k_proj_ctx, H, KV, l_rows, ds->ctx_k, ops, count, max_ops) ||
+          project(ds, ds->ctx_mix, dl->v_proj_ctx, H, KV, l_rows, ds->ctx_v, ops, count, max_ops))
+        return -1;
+    } else if (l_rows <= 16u) {
       DS_EMIT("quant_bf16_linear_small",
               DS_B(ds->ctx_mix, dl->k_proj_ctx, ds->ctx_k),
               DS_P(H, KV, l_rows), (KV + 7u) / 8u, (l_rows + 7u) / 8u, 1, 128);
@@ -771,15 +886,10 @@ int qd_dspark_emit_draft(const qd_dspark *ds, uint32_t anchor_embed_buf,
             DS_P(B, H, eps_u, (uint32_t)(l > 0)), 1, B, 1, 256);
 
     // Block Q/K/V projections (8B-aligned NAX 16x32x16, concurrent!).
-    DS_EMIT("quant_bf16_linear_nax",
-            DS_B(ds->blk_norm, dl->q_proj, ds->blk_q_raw), DS_P(H, Q, B),
-            (Q + 31u) / 32u, 1, 1, 128);
-    DS_EMIT("quant_bf16_linear_nax",
-            DS_B(ds->blk_norm, dl->k_proj, ds->blk_k_raw), DS_P(H, KV, B),
-            (KV + 31u) / 32u, 1, 1, 128);
-    DS_EMIT("quant_bf16_linear_nax",
-            DS_B(ds->blk_norm, dl->v_proj, ds->blk_v_blk), DS_P(H, KV, B),
-            (KV + 31u) / 32u, 1, 1, 128);
+    if (project(ds, ds->blk_norm, dl->q_proj, H, Q, B, ds->blk_q_raw, ops, count, max_ops) ||
+        project(ds, ds->blk_norm, dl->k_proj, H, KV, B, ds->blk_k_raw, ops, count, max_ops) ||
+        project(ds, ds->blk_norm, dl->v_proj, H, KV, B, ds->blk_v_blk, ops, count, max_ops))
+      return -1;
 
     // Block Q/K RMSNorm + NeoX RoPE at offset = prefix_len.
     DS_EMIT("dspark_qk_norm_rope",
@@ -837,9 +947,8 @@ int qd_dspark_emit_draft(const qd_dspark *ds, uint32_t anchor_embed_buf,
     }
 
     // Attention O projection (8B-aligned NAX 16x32x16).
-    DS_EMIT("quant_bf16_linear_nax",
-            DS_B(ds->blk_attn, dl->o_proj, ds->blk_o), DS_P(Q, H, B),
-            (H + 31u) / 32u, 1, 1, 128);
+    if (project(ds, ds->blk_attn, dl->o_proj, Q, H, B, ds->blk_o, ops, count, max_ops))
+      return -1;
 
     // Post-attention residual add + RMSNorm -> blk_norm, residual -> res_end.
     uint32_t res_end = (res_mid == ds->blk_res_a) ? ds->blk_res_b : ds->blk_res_a;
@@ -848,12 +957,21 @@ int qd_dspark_emit_draft(const qd_dspark *ds, uint32_t anchor_embed_buf,
             DS_P(B, H, eps_u, 1u), 1, B, 1, 256);
 
     // Fused SwiGLU + down projection -> blk_x (8B-aligned NAX 16x32x16).
-    DS_EMIT("quant_bf16_glu_nax",
-            DS_B(ds->blk_norm, dl->gate_proj, dl->up_proj, ds->blk_mlp),
-            DS_P(H, ds->inter, B), (ds->inter + 31u) / 32u, 1, 1, 128);
-    DS_EMIT("quant_bf16_linear_nax",
-            DS_B(ds->blk_mlp, dl->down_proj, ds->blk_x), DS_P(ds->inter, H, B),
-            (H + 31u) / 32u, 1, 1, 128);
+    if (ds->packed) {
+      const uint32_t gate = dl->gate_proj, up = dl->up_proj;
+      qd_op op = {0};
+      if (qd_affine_swiglu(qd_affine_packed(ds->packed), H, ds->inter, B, &op) ||
+          add_op(ops, count, max_ops, op.kernel,
+                 DS_B(ds->blk_norm, gate, gate, gate, ds->blk_mlp, up, up, up), 8, op.params, 6,
+                 op.groups[0], op.groups[1], op.groups[2], op.width))
+        return -1;
+    } else {
+      DS_EMIT("quant_bf16_glu_nax",
+              DS_B(ds->blk_norm, dl->gate_proj, dl->up_proj, ds->blk_mlp),
+              DS_P(H, ds->inter, B), (ds->inter + 31u) / 32u, 1, 1, 128);
+    }
+    if (project(ds, ds->blk_mlp, dl->down_proj, ds->inter, H, B, ds->blk_x, ops, count, max_ops))
+      return -1;
 
     cur_res = res_end;
     alt_res = (cur_res == ds->blk_res_a) ? ds->blk_res_b : ds->blk_res_a;
@@ -866,9 +984,14 @@ int qd_dspark_emit_draft(const qd_dspark *ds, uint32_t anchor_embed_buf,
 
   // 4. Batched base logits from target Q4 lm_head (softcap=0) AND Markov f_rnn/context.
   // Coalesced 4-SG M5 Max NAX Q4 GEMM for batched [1..7, V] base logits!
-  DS_EMIT("quant_affine_q4_nax",
-          DS_B(ds->pred_x, lm->w, lm->s, lm->b, ds->base_logits),
-          DS_P(H, V, draft_count, 0), (V + 31u) / 32u, 1, 1, 128);
+  if (lm->logits) {
+    if (lm->logits(lm->context, ds->pred_x, draft_count, ds->base_logits, ops, count, max_ops))
+      return -1;
+  } else {
+    DS_EMIT("quant_affine_q4_nax",
+            DS_B(ds->pred_x, lm->w, lm->s, lm->b, ds->base_logits),
+            DS_P(H, V, draft_count, 0), (V + 31u) / 32u, 1, 1, 128);
+  }
 
   uint32_t mr = ds->num_layers;
   DS_EMIT("dspark_dflare_mix_norm",

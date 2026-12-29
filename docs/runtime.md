@@ -19,7 +19,7 @@ Every family has chat, sampling, prefix reuse and parking.
 | Family | `model_type` | Input | Drafting | KV cache | Also |
 | --- | --- | --- | --- | --- | --- |
 | [Qwen4](qwen4.md) | `qwen4_moe`, `qwen4_moe_text` | text, images | MTP, DFlash2 (3–8 rows), copied drafts | BF16, NVFP4, Q8/K8V4 | repetition penalty, [prompt cache on disk](server.md#keep-the-prompt-cache-across-restarts) |
-| [Inkling-2](runtime.md#running-a-model) | `inkling2_loop`, `inkling2_loop_text` | text | DSpark, copied drafts | BF16, NVFP4 | repetition penalty, [prompt cache on disk](server.md#keep-the-prompt-cache-across-restarts) |
+| [Inkling-2](runtime.md#running-a-model) | `inkling2_loop`, `inkling2_loop_text` | text, images | DSpark, copied drafts | BF16, NVFP4 | repetition penalty, [prompt cache on disk](server.md#keep-the-prompt-cache-across-restarts) |
 | [Nemotron-H](runtime.md#running-a-model) | `nemotron_h`, `nemotron_h_puzzle`, `nemotron_h_omni` | text | copied drafts | BF16, NVFP4, Q8/K8V4 | repetition penalty, [experts on the SSD](ssd-experts.md), [prompt cache on disk](server.md#keep-the-prompt-cache-across-restarts) |
 | [Qwen3.5](server-api.md#qwen35-text-chat) | `qwen3_5`, `qwen3_5_text`, `qwen3_5_moe`, `qwen3_5_moe_text`, `qwen3_next` | text, images | DFlash2 (2–8 rows), copied drafts | BF16, NVFP4, Q8/K8V4 | repetition penalty, `--loop-depth`, [experts on the SSD](ssd-experts.md), [prompt cache on disk](server.md#keep-the-prompt-cache-across-restarts) |
 | [Gemma 4](google-models.md) | `gemma4_unified`, `gemma4`, `gemma4_text` | text, images, audio, video | copied drafts | BF16 | repetition penalty, [prompt cache on disk](server.md#keep-the-prompt-cache-across-restarts) |
@@ -44,8 +44,8 @@ Checkpoints we have run, and what differs from the family above:
 | [Qwen4 GGUF](qwen4.md) | `ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF`, Q3_K, [with the n-gram table of the oQ4 model](experiments.md#december-25-2026-the-published-qwen4-q3_k-file) | Greedy | Text and tools tested | MTP or DFlash2; tested with BF16 KV |
 | [Qwen4 mlx-lm text](qwen4.md#mlx-lm-text-exports) | `Qwen4-35B-A3B-4bit-text` | Greedy | Text only | Plain decoding by default, no MTP head. Tested with BF16 KV. |
 | [Qwen4 oQh v2](trellis.md) | `Qwen4-35B-A3B-oQ3h-mtp`, `Qwen4-35B-A3B-oQ4h-mtp` | Greedy | Text and tools tested | Mixed trellis and affine projections, SSD-backed n-grams, MTP or external DFlash2; tested with BF16 KV |
-| Inkling-2 | `Inkling-2-Mini-MLX-4bit` | Greedy | Sampled or greedy | The DSpark sidecar is optional |
-| [Inkling-2 GGUF](#inkling-2-from-gguf) | `unsloth/Inkling-2-Mini-GGUF`, UD-IQ2_XXS | Greedy | Sampled or greedy | BF16 or NVFP4 KV, copied drafts, no DSpark |
+| Inkling-2 | `Inkling-2-Mini-MLX-4bit` | Greedy | Sampled or greedy, [inline images](server-lanes.md#image-input) | The DSpark sidecar is optional |
+| [Inkling-2 GGUF](#inkling-2-from-gguf) | `unsloth/Inkling-2-Mini-GGUF`, UD-IQ2_XXS | Greedy | Sampled or greedy, inline images with a [companion](#companions-of-inkling-2) | BF16 or NVFP4 KV, copied drafts, DSpark with a companion |
 | Nemotron-H | `NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit`, `Nemotron-Labs-Cascade-3-30B-A3B-MLX-4bit` | Greedy | Sampled or greedy (Cascade-3 template parity [#308](https://github.com/DeeStiz/quench/commit/2ec44fa4fef43aa5f1ef833d5a5ddf591b8521cc); live `enable_thinking: true` tool call verified) | Prompt snapshots; [copied drafts](copy-drafts.md#hybrid-recurrent-adapters) need BF16 KV |
 | [Qwen3.5](ace-music.md#synthetic-qwen35-parity-gates) | Plain `0.8B`/`4B` 4-bit, `Qwen3.8-27B-4bit`, `ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF` [IQ3_S](experiments.md#december-25-2026-the-published-iq3_s-files-of-qwen38-27b-and-muse-glimmer), [Sandflow Dust 9B](server-api.md#sandflow-dust-9b), [Sabi-Noema 1.5 LoopRes](sabi.md) | Greedy, ACE or Sabi LoopRes | Text including Sabi, [inline images](server-lanes.md#image-input) on plain checkpoints (`0.8B`/`4B`, `Qwen3.8-27B-4bit` after [#309](https://github.com/DeeStiz/quench/commit/646f1a2231fbf4f32d8e5983366d312810f75e9c)) and Dust 9B, function tools except on Dust, no ACE sidecars | BF16, [MLX affine weights at 4, 5, 6 and 8 bits and GGUF](server-api.md#qwen35-weight-formats), restricted heads and hidden taps; [conversation reuse](server-api.md#qwen35-conversation-reuse), [copied drafts](copy-drafts.md#hybrid-recurrent-adapters) on text requests |
 | [Mistral 5 NemoChonk](nemochonk.md#engine) | Converted KS-33mg (`tools/nemochonk_convert.py`), or `mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp` [as published](nemochonk.md#mlx-files) (needs 96 GB for all experts resident, or runs on 48 GB with [SSD experts](ssd-experts.md)) | Greedy (converted checkpoint only) | [Sampled or greedy, reasoning always on](nemochonk.md#chat-server) | [Exact reuse at prompt checkpoint](nemochonk.md#prefix-reuse), [host-RAM parking](nemochonk.md#parking); [copied drafts](copy-drafts.md#hybrid-recurrent-adapters) or [MTP](nemochonk.md#mtp-drafts). Logits gated against Quench's CPU oracle below 2,048 positions and 3,584–3,711 (sparse attention) |
@@ -61,7 +61,7 @@ Checkpoints whose config, graph, planner and Metal kernels are wired and unit-te
 
 ### Inkling-2 from GGUF
 
-The files of [`unsloth/Inkling-2-Mini-GGUF`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) run from [a folder of their own](commands.md#where-models-are-found), with the matrices and experts packed as in the file. `quench check` plans this much memory for 65,536 positions with BF16 KV, against 19.07 GiB for the 4-bit MLX model:
+The files of [`unsloth/Inkling-2-Mini-GGUF`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) run from [a folder of their own](commands.md#where-models-are-found), with the matrices and experts packed as in the file. `quench check` plans this much memory for 65,536 positions with BF16 KV, against 19.07 GiB for the 4-bit MLX model. A [DSpark draft](#companions-of-inkling-2) adds 0.70 GiB:
 
 | Files | Memory |
 | --- | --- |
@@ -70,7 +70,21 @@ The files of [`unsloth/Inkling-2-Mini-GGUF`](https://huggingface.co/unsloth/Inkl
 | `UD-IQ3_XXS`, `UD-Q3_K_XL` | 13.42 and 15.25 GiB |
 | `UD-IQ4_XS`, `UD-Q4_K_M`, `UD-Q4_K_XL` | 17.21, 18.03 and 18.98 GiB |
 
-Only UD-IQ2_XXS [has run](experiments.md#gemma-4-and-inkling-2-from-gguf). For the others the names, types and shapes in the published headers were checked. The file in `Mainline_Support/` has the same layout. Two kinds are refused with the reason: `UD-Q8_K_XL`, which keeps some experts in BF16, and the files in `Old_Support/`, which name another architecture (`inkling2`). Quench doesn't use the `dspark-*.gguf` drafts of this repository.
+Only UD-IQ2_XXS [has run](experiments.md#gemma-4-and-inkling-2-from-gguf). For the others the names, types and shapes in the published headers were checked. The file in `Mainline_Support/` has the same layout. Two kinds are refused with the reason: `UD-Q8_K_XL`, which keeps some experts in BF16, and the files in `Old_Support/`, which name another architecture (`inkling2`).
+
+#### Companions of Inkling-2
+
+DSpark drafts and image input need a file each from the same repository. Put them in `companions/` beside the model file:
+
+```sh
+dir=~/models/Inkling-2-Mini-UD-IQ2_XXS
+hf download unsloth/Inkling-2-Mini-GGUF dspark-Inkling-2-Mini-Q8_0.gguf mmproj-BF16.gguf \
+  --local-dir "$dir/companions"
+```
+
+- **Drafts** (`dspark-*.gguf`, 0.47 GiB in Q8_0). They are the MLX model's `mtp.safetensors` in another format, and are on by default. `--no-dspark` turns them off. Quench takes Q8_0 before BF16. It refuses files in the older DSpark layout, and a draft whose embedding norm isn't the model's.
+- **Images** (`mmproj-*.gguf`, 0.60 GiB in BF16). The tensors equal the MLX model's vision tower. Quench reads BF16 and F32. The two files must name the same model.
+- **Checks.** `quench check` plans the draft and says why it refuses an image file. A draft that Quench refuses stops the model from opening, as a broken `mtp.safetensors` does.
 
 ### Qwen experts
 

@@ -34,7 +34,7 @@ curl -sS http://127.0.0.1:8090/v1/embeddings \
 ## Image input
 
 Check `/v1/models` for `image_input` in each model's `quench.capabilities`.
-[Gemma 4](google-models.md#media-inputs) uses its Unified media projections on 12B (images, audio and video) and `gemma4_vit` for images on 26B-A4B and 31B. [NemoChonk Nano GGUF](nemochonk.md#gguf-companions) uses a Q8_0 or BF16 projector. Quench checks the configuration and vision tensor headers before advertising image support. Other connectors cover Qwen4 35B-A3B oQ4, Qwen3.5 0.8B, 4B and 9B, Qwen3.8 27B and [LFM3-VL](lfm3.md). Text-only exports, Inkling and Nemotron cannot read images. Send image bytes in a user message.
+[Gemma 4](google-models.md#media-inputs) uses its Unified media projections on 12B (images, audio and video) and `gemma4_vit` for images on 26B-A4B and 31B. [NemoChonk Nano GGUF](nemochonk.md#gguf-companions) uses a Q8_0 or BF16 projector. Quench checks the configuration and vision tensor headers before advertising image support. Other connectors cover Qwen4 35B-A3B oQ4, Qwen3.5 0.8B, 4B and 9B, Qwen3.8 27B and [LFM3-VL](lfm3.md). Inkling-2 reads them with the MLX model or with a [GGUF companion](runtime.md#companions-of-inkling-2). Text-only exports and Nemotron cannot read images. Send image bytes in a user message.
 
 ```json
 {"messages":[{"role":"user","content":[
@@ -47,12 +47,12 @@ Replace `BASE64_BYTES` with the file's base64 data. Inline static JPEG and
 PNG are accepted. File paths and remote URLs are rejected. Send at most four
 images, each up to 16 MiB decoded file size, 50 megapixels, 16,384 pixels per
 side and 64:1 aspect ratio. ImageIO applies orientation and converts to sRGB.
-NemoChonk uses a 28-pixel grid with a separator token per row. Qwen and LFM3 use a 32-pixel grid. Each image can have up to 512 merged patches (256 for Dust).
+NemoChonk uses a 28-pixel grid with a separator token per row. Qwen and LFM3 use a 32-pixel grid. Inkling-2 uses 40 pixels and keeps the size of an image that needs at most 512 tokens, such as 1,000 x 800 pixels. Each image can have up to 512 merged patches (256 for Dust).
 Crop small text when necessary. Prompt usage includes those patches.
 
 For media input, use `image_url` or `image` on an image-capable checkpoint.
 The server returns HTTP 400 for unsupported content parts, including audio
-and video on Qwen4 and `input_image` on Inkling.
+and video on Qwen4.
 
 The [vision encoder](archive/adapter-qualification.md#image-encoder-timing) uses Metal Performance Shaders for linear projections
 and Accelerate for attention. Set `QUENCH_VISION_BACKEND=cpu` before startup

@@ -43,7 +43,9 @@ int qv_prepare(const qv_connector *connector, qv_cache *cache, const char *dir,
                json_t *messages, qt_ids *ids, uint32_t capacity,
                qv_prompt *prompt, char *error, size_t size);
 void qv_free(qv_prompt *prompt);
-enum { QV_DEFAULT, QV_DUST, QV_PIXTRAL };
+enum { QV_DEFAULT, QV_DUST, QV_PIXTRAL, QV_TILES };
+// The side in pixels of an image token whose pixels qv_prepare makes.
+uint32_t qv_side(qd_arch arch);
 int qv_decode_image(json_t *, qv_image *, uint8_t **, unsigned, int layout);
 int qv_gemma_weights(const qv_connector *, const qd_checkpoint *);
 int qv_gemma_project(const char *, qv_prompt *, const uint32_t *, void **,

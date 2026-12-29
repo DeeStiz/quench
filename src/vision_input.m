@@ -1,6 +1,7 @@
 // Keep image parsing local. Never resolve URLs or open user-supplied paths.
 #include "vision_input.h"
 #include "nemochonk_embedding.h"
+#include "inkling2_vision_file.h"
 #include "nemochonk_vision_file.h"
 #include "image_size.h"
 #include <CommonCrypto/CommonDigest.h>
@@ -59,11 +60,33 @@ int qv_decode_image(json_t *value, qv_image *im, uint8_t **pixels, unsigned budg
   return rc;
 }
 
+uint32_t qv_side(qd_arch arch) {
+  return arch == QD_ARCH_MISTRAL5 ? NKV_PIXELS : arch == QD_ARCH_INKLING2 ? I2V_PIXELS : 32;
+}
+
+// Inkling-2 sees transparent pixels on a grey checkerboard of 8 x 8 squares. Pixels are
+// premultiplied; outside w x h, alpha 0 marks the padding for the encoder.
+static void checker(uint8_t *pixels, size_t stride, size_t rows, size_t w, size_t h) {
+  for (size_t y = 0; y < rows; ++y)
+    for (size_t x = 0; x < stride; ++x) {
+      uint8_t *p = pixels + (y * stride + x) * 4;
+      if (y >= h || x >= w) {
+        memset(p, 0, 4);
+        continue;
+      }
+      unsigned under = (x / 8 + y / 8) % 2 ? 153 : 204;
+      for (int k = 0; k < 3; ++k)
+        p[k] = (uint8_t)MIN(255u, p[k] + (under * (255u - p[3]) + 127) / 255);
+      p[3] = 255;
+    }
+}
+
 int qv_raster(CGImageRef image, qv_image *im, uint8_t **pixels,
               unsigned budget, int layout) {
   size_t w = CGImageGetWidth(image), h = CGImageGetHeight(image);
   if (!w || !h || w > 64 * h || h > 64 * w)
     return -1;
+  size_t drawn_w = 0, drawn_h = 0; // QV_TILES: the image without its padding
   if (budget) {
     double factor = sqrt((double)budget / (w * h));
     im->width = floor(w * factor);
@@ -93,6 +116,22 @@ int qv_raster(CGImageRef image, qv_image *im, uint8_t **pixels,
     }
     w = im->width * NKV_PIXELS;
     h = im->height * NKV_PIXELS;
+  } else if (layout == QV_TILES) {
+    // Whole tiles from the top left corner, at the image's own size. Images past
+    // Quench's budget of tokens are made smaller first.
+    const uint32_t side = I2V_PIXELS;
+    double scale = 1, area = (double)w * h;
+    for (;;) {
+      drawn_w = MAX(1, lrint(w * scale));
+      drawn_h = MAX(1, lrint(h * scale));
+      im->width = (uint32_t)(drawn_w + side - 1) / side;
+      im->height = (uint32_t)(drawn_h + side - 1) / side;
+      if (im->width * im->height <= QV_GROUPS && im->width <= 128 && im->height <= 128)
+        break;
+      scale = scale == 1 ? fmin(0.999, side * sqrt(QV_GROUPS / area)) : scale * 0.995;
+    }
+    w = im->width * side;
+    h = im->height * side;
   } else if (layout == QV_DUST) {
     // Sandflow fit(): nearest 32 pixels, then floor both scaled sides
     // when the rounded area would exceed 512 squared.
@@ -132,11 +171,18 @@ int qv_raster(CGImageRef image, qv_image *im, uint8_t **pixels,
     CGColorSpaceRelease(rgb);
   if (ctx) {
     CGRect rect = CGRectMake(0, 0, w, h);
-    CGContextSetRGBFillColor(ctx, 1, 1, 1, 1);
-    CGContextFillRect(ctx, rect);
+    if (drawn_w) {
+      CGContextClearRect(ctx, rect);
+      rect = CGRectMake(0, h - drawn_h, drawn_w, drawn_h); // y points up
+    } else {
+      CGContextSetRGBFillColor(ctx, 1, 1, 1, 1);
+      CGContextFillRect(ctx, rect);
+    }
     CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
     CGContextDrawImage(ctx, rect, image);
     CGContextRelease(ctx);
+    if (drawn_w)
+      checker(*pixels, w, h, drawn_w, drawn_h);
   }
   return ctx ? 0 : -1;
 }
@@ -183,7 +229,7 @@ static int encode(const qv_connector *c, qv_cache *cache, const char *dir,
   size_t bytes = (size_t)im->height * im->width * c->out * sizeof(uint16_t);
   cached_image *old = NULL;
   if (cache && cache->owner == c) {
-    uint32_t side = c->ops->arch == QD_ARCH_MISTRAL5 ? NKV_PIXELS : 32;
+    uint32_t side = qv_side(c->ops->arch);
     CC_SHA256(pixels, im->width * im->height * side * side * 4, digest);
     for (int i = 0; i < QV_IMAGES; i++) {
       cached_image *e = cache->entries + i;
@@ -203,7 +249,7 @@ static int encode(const qv_connector *c, qv_cache *cache, const char *dir,
         old = e;
     }
   }
-  if (!*ck && c->ops->arch != QD_ARCH_MISTRAL5) {
+  if (!*ck && c->ops->weights) { // else the encoder opens its own file
     *ck = qd_checkpoint_open(dir, error, size);
     if (!*ck)
       return -1;
@@ -236,6 +282,9 @@ int qv_prepare(const qv_connector *c, qv_cache *cache, const char *dir,
                json_t *messages, qt_ids *ids, uint32_t capacity, qv_prompt *v,
                char *error, size_t size) {
   int pixtral = c->ops && c->ops->arch == QD_ARCH_MISTRAL5;
+  int layout = pixtral                                          ? QV_PIXTRAL
+               : c->ops && c->ops->arch == QD_ARCH_INKLING2 ? QV_TILES
+                                                                : c->dust;
   uint8_t *pixels[QV_IMAGES] = {0};
   qd_checkpoint *ck = NULL;
   qt_ids expanded = {0};
@@ -272,7 +321,7 @@ int qv_prepare(const qv_connector *c, qv_cache *cache, const char *dir,
       uint32_t k = v->count++;
       @autoreleasepool {
         if (qv_decode_image(json_object_get(part, type), &v->images[k],
-                            &pixels[k], 0, pixtral ? QV_PIXTRAL : c->dust)) {
+                            &pixels[k], 0, layout)) {
           snprintf(error, size,
                    "image %u requires a valid inline PNG or JPEG data URL "
                    "within size limits",

@@ -37,6 +37,7 @@ chat-form-test
 engine-abi-test
 http-body-test
 draft-config-test
+dspark-gguf-test
 forward-trace-test
 block-path-test
 draft-router-test
@@ -67,6 +68,7 @@ inkling2-config-test
 inkling2-graph-test
 gguf-chat-test
 inkling2-park-test
+inkling2-vision-test
 nemotron-h-park-test
 qwen35-formats-test
 qwen4-exp-test

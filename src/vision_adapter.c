@@ -3,6 +3,7 @@
 #include "vision_input.h"
 #include "exl3.h"
 #include "gguf_model.h"
+#include "inkling2_vision.h"
 #include "nemochonk_vision.h"
 #include "nemochonk_embedding.h"
 #include <stdio.h>
@@ -171,6 +172,24 @@ static int nemo_encode(const qv_connector *c, const qd_checkpoint *ck, qv_image 
   return nk_vision_encode(c->directory, im, pixels, metal, error, size);
 }
 
+static int inkling(json_t *j, qv_connector *c) {
+  c->out = field(json_object_get(j, "text_config"), "hidden_size");
+  c->pad = I2V_PAD;
+  c->start = I2V_START;
+  c->end = I2V_END;
+  return i2v_config(j) && c->out == field(json_object_get(j, "vision_config"), "text_hidden_size");
+}
+
+static int inkling_weights(const qv_connector *c, const qd_checkpoint *ck) {
+  i2v_file f;
+  return !i2v_from_checkpoint(&f, ck, (uint32_t)c->out);
+}
+
+static int inkling_encode(const qv_connector *c, const qd_checkpoint *ck, qv_image *im,
+                          const uint8_t *pixels, int metal, char *error, size_t size) {
+  return i2v_encode(c->directory, ck, (uint32_t)c->out, im, pixels, metal, error, size);
+}
+
 // Each connector owns compatibility, weight verification and encoding.
 static const qd_vision_adapter_ops adapters[] = {
     {QD_ARCH_GEMMA4, QD_CAP_IMAGE | QD_CAP_AUDIO | QD_CAP_VIDEO, gemma,
@@ -180,6 +199,7 @@ static const qd_vision_adapter_ops adapters[] = {
     {QD_ARCH_QWEN4, QD_CAP_IMAGE, qwen4, qv_qwen_weights, qv_qwen_encode},
     {QD_ARCH_QWEN35, QD_CAP_IMAGE, qwen35, qv_qwen_weights, qv_qwen_encode},
     {QD_ARCH_LFM3, QD_CAP_IMAGE, lfm3, qv_lfm3_weights, qv_lfm3_encode},
+    {QD_ARCH_INKLING2, QD_CAP_IMAGE, inkling, inkling_weights, inkling_encode},
 };
 
 qv_connector qv_probe(qd_arch arch, const char *directory) {
@@ -189,6 +209,18 @@ qv_connector qv_probe(qd_arch arch, const char *directory) {
     if (qd_nemochonk_gguf(directory) && nk_vision_available(directory))
       return (qv_connector){.ops = &nano, .out = NKV_OUT, .pad = NK_IMG, .end = NK_END};
     return (qv_connector){0};
+  }
+  if (arch == QD_ARCH_INKLING2 && qd_gguf_known(directory)) {
+    static const qd_vision_adapter_ops companion = {
+        .arch = QD_ARCH_INKLING2, .capabilities = QD_CAP_IMAGE, .encode = inkling_encode};
+    i2v_file f;
+    char ignored[1];
+    qv_connector c = {0};
+    if (!i2v_open(&f, directory, ignored, 0))
+      c = (qv_connector){.ops = &companion, .out = (int)f.out, .pad = I2V_PAD, .start = I2V_START,
+                         .end = I2V_END};
+    i2v_close(&f);
+    return c;
   }
   for (size_t i = 0; i < sizeof adapters / sizeof *adapters; ++i) {
     const qd_vision_adapter_ops *ops = adapters + i;

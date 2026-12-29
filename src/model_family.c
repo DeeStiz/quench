@@ -66,7 +66,7 @@ static const qd_model_family k_families[] = {
         MATCHES({"inkling2_loop", NULL, NULL}, {NULL, "inkling2_loop_text", NULL}),
         .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING | QD_CAP_REPETITION |
                         QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_PARK_DISK | QD_CAP_NVFP4 |
-                        QD_CAP_COPIES | QD_CAP_DSPARK,
+                        QD_CAP_COPIES | QD_CAP_DSPARK | QD_CAP_IMAGE,
     },
     {
         .arch = QD_ARCH_NEMOTRON_H,

@@ -5,6 +5,7 @@
 #include "inkling2.h"
 #include "inkling2_config.h"
 #include "inkling2_park.h"
+#include "inkling2_vision_file.h"
 
 #include "checkpoint.h"
 #include "dspark.h"
@@ -16,6 +17,7 @@
 #include "logit_sampler.h"
 #include "turn_state.h"
 #include "verify_width.h"
+#include "vision.h"
 #include "weights_bind.h"
 
 #ifdef __APPLE__
@@ -73,6 +75,8 @@ typedef struct {
   qd_dspark_lm dspark_lm;
   uint32_t ds_max_drafts;
   uint32_t ds_anchor_embed; // [H] BF16 anchor token embedding for DSpark
+  uint32_t ds_anchor_raw;   // the same before the norm (GGUF)
+  const qv_prompt *vision;  // the request's images, while its prompt is read
   uint64_t ds_local_bytes;
 
   // Copy drafts & sampling:
@@ -102,12 +106,6 @@ static int fail(char *error, size_t size, const char *format, ...) {
     va_end(args);
   }
   return -1;
-}
-
-static inline uint32_t f32_bits(float v) {
-  uint32_t u;
-  memcpy(&u, &v, sizeof u);
-  return u;
 }
 
 static uint64_t mix64(uint64_t z) {
@@ -275,12 +273,10 @@ static int build_dspark_block(ink_engine *e, const ds_owed *owed,
     }
   }
   if (!b.failed && draft_count) {
-    uint32_t eps_u = f32_bits(e->g.eps);
     // Embed anchor token draft_ids[0] with target embed_tokens + embed_norm.
-    EMIT(&b, "ink_embed_q4_norm",
-         B(qd_dspark_draft_ids_buf(e->dspark), e->g.embed.w, e->g.embed.s,
-           e->g.embed.b, e->g.embed_norm, e->ds_anchor_embed),
-         P(H, 64, eps_u), 1, 1, 1, 256);
+    if (ink_emit_embed(&b, qd_dspark_draft_ids_buf(e->dspark), 1, e->ds_anchor_raw,
+                       e->ds_anchor_embed))
+      b.failed = 1;
     if (!b.failed &&
         qd_dspark_emit_draft(e->dspark, e->ds_anchor_embed, prefix_len,
                              draft_count, &e->dspark_lm, samp, b.ops, &b.count,
@@ -453,6 +449,34 @@ static void reset_conv_state(ink_engine *e) {
 
 // ---- Forward runners (prefill + decode/verify loop) ------------------------
 
+// The rows of this chunk that images fill, and their features.
+static int place_images(ink_engine *e, uint32_t rows) {
+  const qv_prompt *v = e->vision;
+  size_t width = (size_t)e->g.hidden * 2u;
+  e->g.image_runs = 0;
+  if (!v)
+    return 0;
+  if (!e->g.image_rows &&
+      !(e->g.image_rows = alloc_zero_buf(e, (size_t)e->options.chunk * width)))
+    return -1;
+  uint8_t *dst = stage_data(e->g.image_rows);
+  if (!dst)
+    return fail(e->g.error, sizeof e->g.error, "unmapped image rows");
+  for (uint32_t i = 0; i < v->count; ++i) {
+    const qv_image *im = v->images + i;
+    uint32_t end = im->start + im->height * im->width;
+    uint32_t from = im->start > e->pos ? im->start : e->pos;
+    uint32_t to = end < e->pos + rows ? end : e->pos + rows;
+    if (from >= to)
+      continue;
+    memcpy(dst + (from - e->pos) * width,
+           (const uint8_t *)im->features + (from - im->start) * width, (to - from) * width);
+    e->g.image_run[e->g.image_runs].first = from - e->pos;
+    e->g.image_run[e->g.image_runs++].rows = to - from;
+  }
+  return 0;
+}
+
 static int run_prefill_chunk(ink_engine *e, const uint32_t *ids, uint32_t rows,
                              int want_logits, uint32_t remaining_after,
                              uint32_t *first_out) {
@@ -466,9 +490,11 @@ static int run_prefill_chunk(ink_engine *e, const uint32_t *ids, uint32_t rows,
     ds_flags = 1 | 2 | (skip_local ? 4 : 0);
   }
   uint32_t op_count = 0;
-  if (ink_graph_forward(&e->g, e->pos, rows, want_logits ? 1 : 0, 0, ds_flags, e->ops,
-                    INK_MAX_OPS, &op_count) ||
-      submit_ops(e, e->ops, op_count))
+  int status = place_images(e, rows) ||
+               ink_graph_forward(&e->g, e->pos, rows, want_logits ? 1 : 0, 0, ds_flags, e->ops,
+                                 INK_MAX_OPS, &op_count);
+  e->g.image_runs = 0; // for this chunk only
+  if (status || submit_ops(e, e->ops, op_count))
     return -1;
   e->pos += rows;
   e->fresh_logits = want_logits;
@@ -908,7 +934,7 @@ static int decode_loop(ink_engine *e, const qd_engine_request *req,
         mark_seen(e, base[i]);
       copy_add(c, base[i]);
     }
-    if (!stopped && n < max_tokens && req && req->preempt_check &&
+    if (!stopped && n < max_tokens && req && req->preempt_check && !req->vision &&
         req->turn_out && req->preempt_check(req->context, n)) {
       uint64_t dev_bytes = ink_park_turn_bytes(&e->park, dsp, e->pos);
       uint64_t est = (uint64_t)sizeof(qd_turn_state) +
@@ -970,9 +996,6 @@ static int load_config(ink_engine *e, const char *directory) {
   qd_checkpoint_close(ck);
   if (!status && e->g.embed.type && qd_expert_register())
     return fail(e->g.error, sizeof e->g.error, "cannot register the kernels of a GGUF model");
-  if (!status && e->g.embed.type && e->options.depth)
-    return fail(e->g.error, sizeof e->g.error,
-                "Inkling-2 has no --mtp drafts with a GGUF model");
   return status;
 }
 
@@ -1363,9 +1386,8 @@ static qd_adapter *inkling2_open(const char *directory, const char *metallib,
     return NULL;
   }
 
-  // Load standalone DSpark sidecar (mtp.safetensors) when batch_verify or --mtp N.
-  if (!e->g.embed.type &&
-      (e->options.depth || (e->options.batch_verify && !e->options.no_dspark))) {
+  // Load DSpark (mtp.safetensors, or a GGUF model's companion) when batch_verify or --mtp N.
+  if (e->options.depth || (e->options.batch_verify && !e->options.no_dspark)) {
     e->dspark_lm = (qd_dspark_lm){
         .w = e->g.lm_head.w,
         .s = e->g.lm_head.s,
@@ -1374,6 +1396,8 @@ static qd_adapter *inkling2_open(const char *directory, const char *metallib,
         .vocab = e->g.unpadded_vocab,
         .logit_cap = e->g.logit_cap,
         .last_tap = e->g.num_visits,
+        .logits = e->g.lm_head.type ? ink_graph_logits : NULL,
+        .context = &e->g,
     };
     qd_dspark_init ds_init = {
         .max_rows = e->options.chunk > 8 ? e->options.chunk : 8,
@@ -1388,7 +1412,9 @@ static qd_adapter *inkling2_open(const char *directory, const char *metallib,
     if (!e->dspark && (ds_err[0] || e->options.depth > 0)) {
       fail(error, error_size, "%s",
            ds_err[0] ? ds_err
-                     : "Inkling2 --mtp requires mtp.safetensors in model folder");
+           : e->g.embed.type
+               ? "Inkling2 --mtp requires companions/dspark-*.gguf beside the GGUF model"
+               : "Inkling2 --mtp requires mtp.safetensors in model folder");
       inkling2_close((qd_adapter *)e);
       return NULL;
     }
@@ -1406,7 +1432,9 @@ static qd_adapter *inkling2_open(const char *directory, const char *metallib,
           (e->options.depth > 0 && e->options.depth < trained) ? e->options.depth
                                                                : trained;
       e->ds_anchor_embed = alloc_zero_buf(e, (size_t)e->g.hidden * 2u);
-      if (!e->ds_anchor_embed) {
+      if (e->g.embed.type)
+        e->ds_anchor_raw = alloc_zero_buf(e, (size_t)e->g.hidden * 2u);
+      if (!e->ds_anchor_embed || (e->g.embed.type && !e->ds_anchor_raw)) {
         fail(error, error_size, "%s", e->g.error);
         inkling2_close((qd_adapter *)e);
         return NULL;
@@ -1417,8 +1445,12 @@ static qd_adapter *inkling2_open(const char *directory, const char *metallib,
     }
   }
   uint8_t disk_key[32] = {0};
+  // The draft's own context is saved too, so another draft file has other entries.
+  char folder[4096];
+  snprintf(folder, sizeof folder, "%s/companions", directory);
+  const char *companions = e->dspark && e->g.embed.type ? folder : NULL;
   if (disk && ink_park_disk_key(directory, metallib, e->options.kv_cache_q4,
-                                e->dspark != NULL, e->options.capacity,
+                                e->dspark != NULL, companions, e->options.capacity,
                                 e->options.chunk, disk_key)) {
     fail(error, error_size, "cannot identify files for Inkling-2 disk prefix reuse");
     inkling2_close((qd_adapter *)e);
@@ -1428,7 +1460,7 @@ static qd_adapter *inkling2_open(const char *directory, const char *metallib,
   if (disk) {
     uint8_t check[32];
     if (ink_park_disk_key(directory, metallib, e->options.kv_cache_q4,
-                          e->dspark != NULL, e->options.capacity,
+                          e->dspark != NULL, companions, e->options.capacity,
                           e->options.chunk, check) ||
         memcmp(check, disk_key, sizeof check)) {
       fail(error, error_size, "cannot establish a stable Inkling-2 prefix cache");
@@ -1534,8 +1566,7 @@ static int inkling2_generate(qd_adapter *a, const uint32_t *ids, uint32_t count,
   return 0;
 }
 
-static int inkling2_stream(qd_adapter *a, const qd_engine_request *q,
-                           qd_engine_result *r) {
+static int stream(qd_adapter *a, const qd_engine_request *q, qd_engine_result *r) {
   ink_engine *e = (ink_engine *)a;
   memset(r, 0, sizeof *r);
   r->bind_s = e->bind_s;
@@ -1620,6 +1651,11 @@ static int inkling2_stream(qd_adapter *a, const qd_engine_request *q,
     if (q->ids[i] >= e->g.vocab_size)
       return fail(e->g.error, sizeof e->g.error, "token ID outside vocabulary");
 
+  if (q->vision && (q->reuse || q->vision->pad != I2V_PAD || q->vision->count > INK_MAX_IMAGES ||
+                    !qv_valid(q->vision, q->ids, count, e->g.hidden)))
+    return fail(e->g.error, sizeof e->g.error, "invalid image input");
+  e->vision = q->vision;
+
   e->g.sampling = q->sampling && q->sampling->temperature > 0.f;
   if (e->g.sampling) {
     e->g.sample = *q->sampling;
@@ -1648,6 +1684,14 @@ static int inkling2_stream(qd_adapter *a, const qd_engine_request *q,
       first = hold_id(e, q->constraint, first, ri.exact_logits, 0);
       have_first = 1;
     }
+  }
+
+  // The IDs of an image prompt don't tell its images apart, so nothing of this request
+  // is kept for reuse. The conversation it replaces is parked.
+  if (q->vision && e->used) {
+    double tp = now();
+    ink_park_store_live(&e->park, e->g.state, stage_data, dsp);
+    r->park_s = now() - tp;
   }
 
   e->failed = 1;
@@ -1721,7 +1765,8 @@ static int inkling2_stream(qd_adapter *a, const qd_engine_request *q,
         // Snapshots up to the reused prefix and parked copies stay valid.
         r->chunks = c + 1;
         r->chunk_seconds = e->chunk_s;
-        ink_park_record_live(&e->park, q->ids, count, NULL, 0, e->pos);
+        if (!q->vision)
+          ink_park_record_live(&e->park, q->ids, count, NULL, 0, e->pos);
         r->variants = qd_graph_cache_count(&e->cache);
         r->evictions = (uint32_t)e->cache.evictions;
         r->scratch_bytes = e->g.scratch.bytes;
@@ -1777,12 +1822,18 @@ static int inkling2_stream(qd_adapter *a, const qd_engine_request *q,
   r->variants = qd_graph_cache_count(&e->cache);
   r->evictions = (uint32_t)e->cache.evictions;
   r->scratch_bytes = e->g.scratch.bytes;
-  if (!paused)
+  if (!paused && !q->vision)
     ink_park_record_live(&e->park, q->ids, count, out, gen, e->pos);
   free(out);
   r->parked_bytes = ink_park_total(&e->park, &r->parked);
   e->failed = 0;
   return 0;
+}
+
+static int inkling2_stream(qd_adapter *a, const qd_engine_request *q, qd_engine_result *r) {
+  int status = stream(a, q, r);
+  ((ink_engine *)a)->vision = NULL; // the request owned it
+  return status;
 }
 
 static uint32_t inkling2_capacity(const qd_adapter *a) {

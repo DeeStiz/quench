@@ -1,8 +1,9 @@
 // Encode raw RGBA pixels with a checkpoint's image tower, for
 // tests/lfm3_oracle.py: lfm3_vision_cli MODEL HEIGHT WIDTH RGBA OUT [cpu]
 // HEIGHT and WIDTH count merged patches. OUT gets BF16 rows.
+//   lfm3_vision_cli MODEL url FILE OUT PIXELS [cpu]
+// takes the data URL in a JSON list as a request does. PIXELS gets the prepared RGBA.
 #include "../src/vision_input.h"
-#include "../src/nemochonk_vision_file.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,18 +19,31 @@ int main(int argc, char **argv) {
     fprintf(stderr, "no image tower in %s\n", argv[1]);
     return 1;
   }
+  int url = !strcmp(argv[2], "url");
   qv_image im = {.height = (uint32_t)atoi(argv[2]), .width = (uint32_t)atoi(argv[3])};
-  int pixtral = arch == QD_ARCH_MISTRAL5;
-  int side = pixtral ? NKV_PIXELS : arch == QD_ARCH_GEMMA4 ? 48 : 32;
+  int own = !c.ops->weights; // the encoder opens its own file
+  int side = arch == QD_ARCH_GEMMA4 ? 48 : (int)qv_side(arch);
+  uint8_t *pixels = NULL;
+  if (url) {
+    json_t *list = json_load_file(argv[3], 0, NULL);
+    int layout = arch == QD_ARCH_INKLING2 ? QV_TILES : arch == QD_ARCH_MISTRAL5 ? QV_PIXTRAL : c.dust;
+    int bad = qv_decode_image(json_array_get(list, 0), &im, &pixels, 0, layout);
+    json_decref(list);
+    if (bad)
+      return 1;
+    printf("%u %u\n", im.height, im.width);
+  }
   size_t bytes = (size_t)im.height * im.width * (size_t)(side * side) * 4u;
-  uint8_t *pixels = malloc(bytes);
-  FILE *in = fopen(argv[4], "rb");
-  if (!pixels || !in || fread(pixels, 1, bytes, in) != bytes)
+  FILE *raw = fopen(argv[url ? 5 : 4], url ? "wb" : "rb");
+  if (!url)
+    pixels = malloc(bytes);
+  if (!pixels || !raw ||
+      (url ? fwrite(pixels, 1, bytes, raw) : fread(pixels, 1, bytes, raw)) != bytes)
     return 1;
-  fclose(in);
+  fclose(raw);
   c.directory = argv[1];
-  qd_checkpoint *ck = pixtral ? NULL : qd_checkpoint_open(argv[1], error, sizeof error);
-  int metal = argc < 7 || strcmp(argv[6], "cpu"), st = (pixtral || ck) ? 0 : -1;
+  qd_checkpoint *ck = own ? NULL : qd_checkpoint_open(argv[1], error, sizeof error);
+  int metal = argc < 7 || strcmp(argv[6], "cpu"), st = (own || ck) ? 0 : -1;
   for (int run = 0; !st && run < 2; ++run) { // the second has warm files
     struct timespec a, b;
     clock_gettime(CLOCK_MONOTONIC, &a);
@@ -43,7 +57,7 @@ int main(int argc, char **argv) {
     fprintf(stderr, "%s\n", error);
     return 1;
   }
-  FILE *out = fopen(argv[5], "wb");
+  FILE *out = fopen(argv[url ? 4 : 5], "wb");
   size_t values = (size_t)im.height * im.width * (size_t)c.out;
   st = !out || fwrite(im.features, 2, values, out) != values;
   st |= out && fclose(out);

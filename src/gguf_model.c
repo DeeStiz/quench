@@ -104,6 +104,37 @@ int qd_gguf_find(const char *directory, char file[NAME_MAX + 1], char *error, si
   return found > 0;
 }
 
+static int companion_rank(const char *file, const char *const *preferred) {
+  size_t n = strlen(file);
+  int rank = 0;
+  for (; preferred[rank]; ++rank) {
+    size_t tail = strlen(preferred[rank]);
+    if (n >= tail && !strcmp(file + n - tail, preferred[rank]))
+      break;
+  }
+  return rank;
+}
+
+int qd_gguf_companion(const char *directory, const char *prefix, const char *const *preferred,
+                      char path[PATH_MAX]) {
+  static const char *const any[] = {".gguf", NULL};
+  char folder[PATH_MAX], best[NAME_MAX + 1] = "";
+  if (snprintf(folder, sizeof folder, "%s/companions", directory) >= (int)sizeof folder)
+    return 0;
+  DIR *d = opendir(folder);
+  for (struct dirent *e; d && (e = readdir(d));) {
+    const char *n = e->d_name;
+    if (strncmp(n, prefix, strlen(prefix)) || companion_rank(n, any))
+      continue;
+    int order = *best ? companion_rank(n, preferred) - companion_rank(best, preferred) : -1;
+    if (order < 0 || (!order && strcmp(n, best) < 0))
+      snprintf(best, sizeof best, "%s", n);
+  }
+  if (d)
+    closedir(d);
+  return *best && snprintf(path, PATH_MAX, "%s/%s", folder, best) < PATH_MAX;
+}
+
 qg_file *qd_gguf_open(const char *directory, char *error, size_t size) {
   char file[NAME_MAX + 1], path[PATH_MAX], why[PATH_MAX + 2 * NAME_MAX];
   if (!qd_gguf_find(directory, file, why, sizeof why))

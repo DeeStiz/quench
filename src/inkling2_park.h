@@ -107,6 +107,10 @@ void ink_park_take_snapshot(ink_park_store *st, const ink_visit_state *vs,
                             const ink_dspark_hooks *ds, const uint32_t *ids,
                             uint32_t len, uint32_t first,
                             const uint16_t *logits);
+// Parks the live conversation when it is long enough, and forgets the live state, for a
+// request that can't resume from anything.
+void ink_park_store_live(ink_park_store *st, const ink_visit_state *vs,
+                         ink_stage_data_fn data_fn, const ink_dspark_hooks *ds);
 void ink_park_prune_snapshots(ink_park_store *st, uint32_t from);
 void ink_park_resume(ink_park_store *st, const ink_visit_state *vs,
                      ink_stage_data_fn data_fn, const ink_dspark_hooks *ds,
@@ -118,7 +122,7 @@ void ink_park_record_live(ink_park_store *st, const uint32_t *prompt_ids,
 
 // Optional persistent SSD store for aligned cold prompt prefixes (src/park_store.h).
 int ink_park_disk_key(const char *model_dir, const char *library_path,
-                      int kv_cache_q4, int has_dspark, uint32_t capacity,
+                      int kv_cache_q4, int has_dspark, const char *companions, uint32_t capacity,
                       uint32_t chunk, uint8_t key[32]);
 int ink_park_disk_open(ink_park_store *st, const char *root, uint64_t budget,
                        const uint8_t key[32], char *err, size_t err_size);

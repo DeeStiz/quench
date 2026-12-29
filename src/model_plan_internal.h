@@ -26,7 +26,11 @@ typedef struct {
   const json_t *config; // config.json
   const json_t *text;   // its text_config, or config.json itself
   const qd_checkpoint *checkpoint;
+  // What weights() read from files for the runtime() calls that follow: 0 at first,
+  // QD_PLAN_MEMO bytes.
+  void *memo;
 } qd_plan_source;
+enum { QD_PLAN_MEMO = 256 };
 
 // Options after the family's server defaults are applied.
 typedef struct {
