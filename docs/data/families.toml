@@ -31,7 +31,7 @@ readme = "Plain 0.8B and 4B, [35B-A3B and 122B-A10B MoE](docs/runtime.md#qwen-ex
 [gemma4]
 guide = "docs/google-models.md"
 build = "mk/gemma4.mk"
-readme = "12B Unified, 26B-A4B MoE and 31B Dense (31B kernels tested only), [E2B and E4B](docs/google-models.md#e2b-and-e4b) (text only), [3 to 8-bit](docs/google-models.md#weight-formats) and [GGUF](docs/google-models.md#gguf-files) (text only); {input} (audio and video on 12B only); {drafting}; {kv}"
+readme = "12B Unified, 26B-A4B MoE and 31B Dense (31B run from GGUF only), [E2B and E4B](docs/google-models.md#e2b-and-e4b) (text only), [3 to 8-bit](docs/google-models.md#weight-formats) and [GGUF](docs/google-models.md#gguf-files) (text only); {input} (audio and video on 12B only); {drafting}; {kv}"
 
 [mistral_large5]
 guide = "docs/nemochonk.md"
