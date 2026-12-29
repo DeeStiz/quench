@@ -87,10 +87,12 @@ void gemma4_table_close(gemma4_table *t) {
 int gemma4_table_copy(const gemma4_table *t, const uint32_t *ids, uint32_t count,
                       uint8_t *const out[GEMMA4_TABLE_PARTS]) {
   for (uint32_t i = 0; i < count; ++i)
-    if (ids[i] >= t->rows)
+    if (ids[i] >= t->rows && ids[i] != UINT32_MAX)
       return -1;
   for (int p = 0; p < GEMMA4_TABLE_PARTS; ++p)
-    for (uint32_t i = 0; i < count; ++i)
-      memcpy(out[p] + i * t->stride[p], t->data[p] + ids[i] * t->stride[p], t->stride[p]);
+    for (uint32_t i = 0; i < count; ++i) {
+      const uint32_t id = ids[i] == UINT32_MAX ? 0 : ids[i]; // <pad>
+      memcpy(out[p] + i * t->stride[p], t->data[p] + id * t->stride[p], t->stride[p]);
+    }
   return 0;
 }

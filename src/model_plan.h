@@ -68,6 +68,7 @@ typedef struct {
   uint64_t state;           // fixed caches, recurrent state, I/O buffers
   uint64_t kv;              // caches that grow with capacity
   uint64_t scratch;         // graph scratch at full chunk and capacity
+  uint64_t media;           // buffers while a picture or sound is read, freed before the reply
   uint64_t experts;         // memory for experts when others stay on the SSD, else 0
   uint64_t expert_all;      // what all experts take, when experts is set
   uint64_t total;           // sum of the above, without expert_all

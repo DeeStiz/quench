@@ -151,7 +151,7 @@ A model goes to the adapter that already runs its layer types. The shared decode
 | `gpt_oss` 20B & 120B | Shared decoder | 20B runs today (MXFP4 experts, attention sinks, biases, YaRN, Harmony chat, no tools); 120B is wired with SSD experts and awaits real-checkpoint parity | 164,000 |
 | `qwen3_moe` | Shared decoder | [30B-A3B](runtime.md#qwen-experts) runs in MLX (4–8-bit g32/g64/g128), EXL3 and GGUF with Q8/K8V4 KV and SSD experts; mixed dense layers remain | 71,000 |
 | `qwen3_5_moe` | `qwen35` adapter | [35B-A3B](runtime.md#qwen-experts) runs in MLX, EXL3 and GGUF; 122B-A10B and Qwen3-Next 80B-A3B are wired with SSD experts and await real checkpoints; no DFlash2 | 255,000 |
-| Gemma 4 E2B, E4B | `gemma4` adapter | Nothing for [text](google-models.md#e2b-and-e4b). Images and audio need their own encoders | 1,220,000 |
+| Gemma 4 E2B, E4B | `gemma4` adapter | Nothing for [text](google-models.md#e2b-and-e4b) and [images](google-models.md#media-inputs). Audio needs its own encoder | 1,220,000 |
 | Text-only LFM3 | `lfm3` adapter | Accepting a config without `text_config` | 8,000 |
 | Ornith-1.5-9B | `qwen35` adapter | Its own prompt template | 303,000 |
 | Gemma 4 31B | `gemma4` adapter | Nothing for text: it [runs from GGUF](experiments.md#the-other-gemma-4-sizes-from-gguf). Its MLX files have not run | 131,000 |
@@ -265,7 +265,7 @@ The split rules come from the tokenizer file, and an unknown pattern is refused 
 3. The shared decoder, with Qwen3. Done ([results](experiments.md#december-22-2026-qwen3-on-the-shared-decoder)).
 4. Llama. This was the first test of the 12-file, 400-line target. Done ([results](experiments.md#december-23-2026-llama-on-the-shared-decoder)).
 5. Text-only LFM3 and Ornith-1.5-9B. Open.
-6. Gemma 4 E2B and E4B. Done for text ([results](experiments.md#december-23-2026-gemma-4-e2b-and-e4b)). The 31B [runs from GGUF](experiments.md#the-other-gemma-4-sizes-from-gguf).
+6. Gemma 4 E2B and E4B. Done for text ([results](experiments.md#december-23-2026-gemma-4-e2b-and-e4b)) and images ([results](experiments.md#pictures-for-every-gemma-4-size)). The 31B [runs from GGUF](experiments.md#the-other-gemma-4-sizes-from-gguf).
 7. Qwen3.5-MoE. Done for [MLX, EXL3 and GGUF text](runtime.md#qwen-experts).
 8. [GPT-OSS 20B](runtime.md#gpt-oss). Done for text with Harmony (without tools); 120B wired with SSD experts.
 9. Qwen3-MoE. Done for [MLX, EXL3 and GGUF text](runtime.md#qwen-experts).
