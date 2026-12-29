@@ -142,8 +142,8 @@ weight-read-test: build/weight_read_test
 file-cache-lint-test:
 	$(PYTHON) tests/file_cache_lint_test.py
 
-.PHONY: portable-test accuracy-test reasoning-bench-test manifest-lint-test repo-hygiene-test docs-tables-test docs-link-test
-portable-test: test file-cache-lint-test loop-test accuracy-test reasoning-bench-test verify-width-test manifest-lint-test repo-hygiene-test docs-tables-test gguf-test decoder-config-test
+.PHONY: portable-test accuracy-test reasoning-bench-test lean-bench-test manifest-lint-test repo-hygiene-test docs-tables-test docs-link-test
+portable-test: test file-cache-lint-test loop-test accuracy-test reasoning-bench-test lean-bench-test verify-width-test manifest-lint-test repo-hygiene-test docs-tables-test gguf-test decoder-config-test
 ifneq ($(wildcard docs/README.md),)
 portable-test: docs-link-test
 endif
@@ -165,6 +165,13 @@ docs-link-test:
 # Graders, prompt generation and compare mode of tools/reasoning_bench.py (no server).
 reasoning-bench-test:
 	$(PYTHON) tests/reasoning_bench_test.py
+
+# Offline fixtures. The real proof checker and inference run separately.
+lean-bench-test:
+	$(PYTHON) tests/lean_corpus_test.py
+	$(PYTHON) tests/lean_check_test.py
+	$(PYTHON) tests/lean_bench_test.py
+	$(PYTHON) tests/lean_compare_test.py
 
 # The C tokenizer against the checkpoint's tiktoken encoder (needs tiktoken).
 .PHONY: tokenizer-test

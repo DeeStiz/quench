@@ -88,6 +88,15 @@ tools/reasoning_bench.py
 tools/eval_tasks.py
 tools/reasoning_compare.py
 tests/reasoning_bench_test.py
+tools/lean_corpus.py
+tools/lean_tasks.json
+tools/lean_check.py
+tools/lean_bench.py
+tools/lean_compare.py
+tests/lean_corpus_test.py
+tests/lean_check_test.py
+tests/lean_bench_test.py
+tests/lean_compare_test.py
 # The Qwen4 config check's matrix test (make qwen4-dims-test).
 tests/qwen4_dims_test.c
 

@@ -184,3 +184,136 @@ the five entries, then discard the row. Ignore the sampled token.
 "$PY" tools/glimmer_choices.py metal "$VALIDATION" "$MODEL" \
     --against build/reference.json --save build/candidate.json
 ```
+
+## Lean proof tasks
+
+[lean_bench.py](../tools/lean_bench.py) runs a separate suite of 100 Lean 4
+tasks. Lean checks each proposed proof against the original statement. A
+different proof can pass. The existing `full` and `agent` suites keep their
+original requests and scores.
+
+[The manifest](../tools/lean_tasks.json) pins line ranges and SHA-256 hashes
+in 28 files from [constantterm/gln at 9924a353](https://github.com/constantterm/gln/tree/9924a353b78b2920c20fdf585ae0e302d6206451/ForMathlib)
+([Apache 2.0](https://github.com/constantterm/gln/blob/9924a353b78b2920c20fdf585ae0e302d6206451/LICENSE)).
+The generated corpus contains adapted excerpts. Keep it local. The generator
+replaces imports with Mathlib, converts term proofs to tactics where needed
+and removes the answer. Only the prompt goes to the model. No task includes
+its own exact reference answer. These are public sources, so earlier exposure
+during training is possible.
+
+| Task group | Count | What the model sees |
+| --- | ---: | --- |
+| easy | 40 | A short theorem or final step |
+| intermediate | 30 | A proof requiring more steps or library knowledge |
+| repair | 20 | A broken ending and the surrounding declarations |
+| long_context | 10 | A target following several thousand characters of dependencies |
+
+The difficulty labels describe the selection. The long cases exercise real
+source dependencies and do not measure the maximum context length of a model.
+
+### Prepare and validate
+
+Use Lean 4.34.1 and the Mathlib commit pinned by GLN. With the toolchain on
+PATH, a clean checkout of Quench and Git, prepare the compiled imports once.
+The checker needs a native Lean executable and absolute paths to compiled
+libraries. The commands below use a POSIX shell.
+
+```sh
+mkdir -p build/lean
+git clone --filter=blob:none https://github.com/leanprover-community/mathlib4.git build/lean/mathlib
+git -C build/lean/mathlib checkout --detach d13f23b723b8a846827a245b89c10fc7d3f11612
+(cd build/lean/mathlib && lake exe cache get)
+LEAN="$(cd build/lean/mathlib && lean --print-prefix)/bin/lean"
+LEAN_PATH=$(printf '%s:' "$PWD"/build/lean/mathlib/.lake/packages/*/.lake/build/lib/lean "$PWD"/build/lean/mathlib/.lake/build/lib/lean)
+export LEAN_PATH="${LEAN_PATH%:}"
+python3.15 tools/lean_corpus.py build/lean/tasks.json --download
+python3.15 tools/lean_check.py build/lean/tasks.json --lean "$LEAN" --timeout 240
+```
+
+For offline preparation use `--source PATH/TO/ForMathlib` instead of
+`--download`. Require all 100 references to pass and all 20 broken repairs to
+fail before measuring. Trust only the pinned inputs, compiled imports and
+checker. A task file includes executable Lean code. Never use a model's reply
+as a task file, library path or command line.
+
+[lean_check.py](../tools/lean_check.py) shares imports within a batch and
+starts each proof in a fresh environment. A quoted tactic block can fill
+only the hole. The checker requires the target theorem to exist and limits
+its transitive axioms to `propext`, `Quot.sound` and `Classical.choice`.
+It restricts syntax, including quoted strings and native evaluation, so it can
+reject some otherwise valid proofs. It runs Lean with one worker in a macOS
+sandbox or Linux Bubblewrap. Missing isolation, failed processes, timeouts and
+incomplete verdicts invalidate the run. Run `make lean-bench-test` for offline
+tests. Set `QUENCH_TEST_LEAN` to the native executable to include a sandbox test.
+
+### Generate, check and retry
+
+Use an isolated server with one active model. Follow the [GPU window
+instructions](../AGENTS.md#quench-working-guide) before starting the server.
+For example, use a fresh private folder for each run and redirect both server
+streams to the same log. In a second shell with the same environment run the
+client while that server owns the window.
+
+```sh
+model=Qwen3.8-27B-4bit
+run="$PWD/build/lean/plain"
+mkdir -m 700 "$run"
+build/quench-server "$HOME/models/$model" --port 18659 --capacity 16384 --chunk 2048 \
+  --no-autotune --park 0 --keep-warm 0 --record "$run/record" >"$run/server.log" 2>&1
+```
+
+```sh
+python3.15 tools/lean_bench.py build/lean/tasks.json "$run/raw.jsonl" \
+  --mode generate --model "$model" --port 18659 --max-tokens 96 --effort none \
+  --record-dir "$run/record" --server-log "$run/server.log"
+```
+
+The server recording supplies output IDs and prompt hashes. The log supplies
+draft counts and the server's time to first token. On macOS add
+`--server-pid PID` to sample process footprint at each request boundary.
+This is an endpoint maximum, not peak GPU memory. For mandatory thinking
+models select a supported effort and allow enough output tokens. To smoke
+test a subset use `--ids easy-01,repair-01`. Stop the isolated server before
+offline grading. No server or weights are needed for this step.
+
+```sh
+python3.15 tools/lean_bench.py build/lean/tasks.json "$run/graded.jsonl" \
+  --mode grade --input "$run/raw.jsonl" --lean "$LEAN" --check-timeout 240
+```
+
+For a second attempt, start a fresh server with the same settings. Run
+`--mode retry --input "$run/graded.jsonl"` with the model and port and a new
+output path. Give it the new recording and log paths. It reuses the original
+request settings and adds the failed attempt and diagnostic. Grade that
+output offline as above. Alternatively, `--mode live --attempts 2` checks both
+rounds in one session. Truncated and empty answers fail. An infrastructure
+failure exits 3. Never compare partial batches. Treat local JSONL files as
+private because they contain responses and diagnostics.
+
+### Compare and choose a setting
+
+Run the same ordered tasks in fresh processes, first A then B, then B then A.
+Use identical model, sampling and output limits except for the declared
+change. Keep checkpoint hashes, launch arguments, thermal state, swap, time
+to load and engine revision with each run. The tool can check recorded
+settings only. For example, to compare two KV formats use
+
+```sh
+python3.15 tools/lean_compare.py a1.jsonl b1.jsonl --repeat a2.jsonl b2.jsonl --vary kv_cache
+```
+
+Each input is a graded JSONL. Repeat `--vary` for each expected settings
+difference. Add `--exact` when no output ID may change. Missing or changed
+IDs then exit 1. A different precision may change IDs even when Lean accepts
+both proofs. The paired results include gains, losses, a two-sided exact
+McNemar test, tokens and seconds per success including failed attempts.
+Checker time includes the shared import cost divided among checked attempts.
+
+[lean_compare.py](../tools/lean_compare.py) also evaluates a choice for the
+whole sample and each group. A deterministic hash of the GLN file holds out
+roughly a third of the sources. To select the candidate, both calibration and
+held-out sources need at least three tasks and a baseline success, no lost
+solutions, no lower first-pass count and at least 5% lower **request time per
+success** in each run. Grading time is excluded from this decision. The
+recommendation applies only to this workload and these settings. A single run
+cannot select a candidate. It never rewrites the server configuration.
