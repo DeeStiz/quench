@@ -116,6 +116,8 @@ def configuration(row):
                       draft=catalog.get("draft_mode"), draft_rows=catalog.get("dflash_max_rows"))
     return {**row["settings"], "model": row["model"], "architecture": catalog["architecture"],
             "context_length": row["active"]["context_length"],
+            "max_model_len": row["active"].get("max_model_len"),
+            "dflash_max_rows": catalog.get("dflash_max_rows"),
             **{k: v for k, v in engine.items() if k != "name"}}
 
 

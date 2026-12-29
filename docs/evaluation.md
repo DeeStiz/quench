@@ -190,7 +190,8 @@ the five entries, then discard the row. Ignore the sampled token.
 [lean_bench.py](../tools/lean_bench.py) runs a separate suite of 100 Lean 4
 tasks. Lean checks each proposed proof against the original statement. A
 different proof can pass. The existing `full` and `agent` suites keep their
-original requests and scores.
+original requests and scores. See the [M5 Max results](experiments.md#lean-proofs-with-one-retry)
+for the measured limits and settings.
 
 [The manifest](../tools/lean_tasks.json) pins line ranges and SHA-256 hashes
 in 28 files from [constantterm/gln at 9924a353](https://github.com/constantterm/gln/tree/9924a353b78b2920c20fdf585ae0e302d6206451/ForMathlib)
@@ -258,11 +259,13 @@ client while that server owns the window.
 model=Qwen3.8-27B-4bit
 run="$PWD/build/lean/plain"
 mkdir -m 700 "$run"
-build/quench-server "$HOME/models/$model" --port 18659 --capacity 16384 --chunk 2048 \
+build/quench-server "$HOME/models/$model" --model-name "$model" --port 18659 --capacity 16384 --chunk 2048 \
   --no-autotune --park 0 --keep-warm 0 --record "$run/record" >"$run/server.log" 2>&1
 ```
 
 ```sh
+model=Qwen3.8-27B-4bit
+run="$PWD/build/lean/plain"
 python3.15 tools/lean_bench.py build/lean/tasks.json "$run/raw.jsonl" \
   --mode generate --model "$model" --port 18659 --max-tokens 96 --effort none \
   --record-dir "$run/record" --server-log "$run/server.log"
@@ -271,7 +274,7 @@ python3.15 tools/lean_bench.py build/lean/tasks.json "$run/raw.jsonl" \
 The server recording supplies output IDs and prompt hashes. The log supplies
 draft counts and the server's time to first token. On macOS add
 `--server-pid PID` to sample process footprint at each request boundary.
-This is an endpoint maximum, not peak GPU memory. For mandatory thinking
+This sampler can miss peaks during a request. For mandatory thinking
 models select a supported effort and allow enough output tokens. To smoke
 test a subset use `--ids easy-01,repair-01`. Stop the isolated server before
 offline grading. No server or weights are needed for this step.
@@ -294,13 +297,19 @@ them in one process. It validates each run against the same task file. It
 checks each distinct combination of task, response and finish reason once,
 without reusing a proof across tasks. It divides that check's elapsed time
 among the identical answers and records the count in `checker_copies`. It
-writes a fresh `pooled.jsonl` beside each input. A shared verdict does not
+writes a fresh `pooled.jsonl` beside each input by default. Use
+`--output-name` to choose another filename. A shared verdict does not
 count as an independent generation.
 
 ```sh
 python3.15 tools/lean_grade.py build/lean/tasks.json \
   build/lean/a/raw.jsonl build/lean/b/raw.jsonl --lean "$LEAN"
 ```
+
+For a Qwen4 run matching the higher-scoring setting in that measurement,
+use `--effort low --reasoning-budget 32 --max-tokens 96`. The reasoning
+budget is a soft limit. The server can finish a verification block before
+closing reasoning. Check the actual reasoning tokens in the response.
 
 For a second attempt, start a fresh server with the same settings. Run
 `--mode retry --input "$run/graded.jsonl"` with the model and port and a new

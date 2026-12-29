@@ -48,6 +48,16 @@ class CompareTest(unittest.TestCase):
         self.assertEqual(report["overall"]["choice"], "baseline")
         self.assertIn("split generation", report["overall"]["reason"])
 
+    def test_effective_draft_cap(self):
+        a, b = rows(2), rows(1, 2)
+        for run, cap in ((a, 8), (b, 16)):
+            for row in run.values():
+                row["attempts"][0]["engine"].update(draft="dflash2", draft_rows=0)
+                row["active"]["quench"]["dflash_max_rows"] = cap
+        with self.assertRaises(ValueError):
+            lc.compare([(a, b)])
+        lc.compare([(a, b)], ["dflash_max_rows"])
+
     def test_parity(self):
         a, b = rows(2), rows(1, 2)
         b["1"]["attempts"][0]["output_ids"].pop()
