@@ -16,8 +16,6 @@ static json_t *describe_model(server *s, const model_slot *m, const qs_model_pla
   uint32_t flags = qd_capabilities(m->arch);
   if (m->arch == QD_ARCH_MISTRAL5 && !m->nemo_head)
     flags &= ~QD_CAP_MTP;
-  if (qs_nemo_depth(m))
-    flags &= ~(QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_PARK_DISK);
   uint32_t media_caps = m->arch != QD_ARCH_UNKNOWN && m->vision.ops
                             ? m->vision.ops->capabilities : 0;
   flags = (flags & ~(QD_CAP_IMAGE | QD_CAP_AUDIO | QD_CAP_VIDEO)) |

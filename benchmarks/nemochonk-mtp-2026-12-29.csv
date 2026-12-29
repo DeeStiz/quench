@@ -1,0 +1,45 @@
+target,head,plan,case,decode_ids_s,accepted,proposed,ids_equal,logits_equal,thermal_before,thermal_after
+converted,,no drafts,past 2048,84.4,0,0,1,1,0,0
+converted,,no drafts,across 2048,84.2,0,0,1,1,0,0
+converted,,no drafts,ocean,92.1,0,0,1,1,0,0
+converted,,no drafts,code,92.4,0,0,1,1,0,0
+converted,,copied,past 2048,287.4,203,203,1,1,0,0
+converted,,copied,across 2048,282.4,202,202,1,1,0,0
+converted,,copied,ocean,89.4,5,7,1,1,0,0
+converted,,copied,code,96.9,21,28,1,1,0,0
+converted,own q2g128a,MTP 1,past 2048,120.0,116,122,1,1,0,0
+converted,own q2g128a,MTP 1,across 2048,116.6,114,123,1,1,0,0
+converted,own q2g128a,MTP 1,ocean,99.5,80,158,1,1,0,0
+converted,own q2g128a,MTP 1,code,113.9,106,133,1,1,0,0
+converted,own q2g128a,MTP 2,past 2048,136.1,153,170,1,1,0,0
+converted,own q2g128a,MTP 2,across 2048,137.1,153,168,1,1,0,0
+converted,own q2g128a,MTP 2,ocean,89.7,103,269,1,1,0,0
+converted,own q2g128a,MTP 2,code,123.0,138,201,1,1,0,0
+converted,own q2g128a,MTP 3,past 2048,145.9,171,201,1,1,0,0
+converted,own q2g128a,MTP 3,across 2048,143.2,169,201,1,1,0,0
+converted,own q2g128a,MTP 3,ocean,78.7,106,393,1,1,0,0
+converted,own q2g128a,MTP 3,code,117.0,152,259,1,1,0,0
+converted,own q2g128a,MTP 3 SSD,past 2048,105.0,171,201,1,1,0,1
+converted,own q2g128a,MTP 3 SSD,across 2048,132.8,169,201,1,1,1,1
+converted,own q2g128a,MTP 3 SSD,ocean,61.7,106,393,1,1,1,1
+converted,own q2g128a,MTP 3 SSD,code,85.6,152,259,1,1,1,1
+converted,,no drafts,past 2048,80.1,0,0,1,1,1,1
+converted,,no drafts,across 2048,78.0,0,0,1,1,1,1
+converted,,no drafts,ocean,83.5,0,0,1,1,1,1
+converted,,no drafts,code,83.5,0,0,1,1,1,1
+converted,oQ4e layout,MTP 1,past 2048,110.8,117,121,1,1,1,1
+converted,oQ4e layout,MTP 1,across 2048,113.5,115,122,1,1,1,1
+converted,oQ4e layout,MTP 1,ocean,84.5,79,159,1,1,1,1
+converted,oQ4e layout,MTP 1,code,105.5,105,133,1,1,1,1
+converted,oQ4e layout,MTP 3,past 2048,142.2,173,195,1,1,1,1
+converted,oQ4e layout,MTP 3,across 2048,134.5,172,196,1,1,1,1
+converted,oQ4e layout,MTP 3,ocean,73.5,112,376,1,1,1,1
+converted,oQ4e layout,MTP 3,code,103.9,149,268,1,1,1,1
+IQ2_S GGUF,,no drafts,past 2048,88.0,0,0,1,1,1,1
+IQ2_S GGUF,,no drafts,across 2048,88.5,0,0,1,1,1,1
+IQ2_S GGUF,,no drafts,ocean,97.1,0,0,1,1,1,1
+IQ2_S GGUF,,no drafts,code,90.3,0,0,1,1,1,1
+IQ2_S GGUF,companion,MTP 3,past 2048,132.5,174,192,1,1,1,1
+IQ2_S GGUF,companion,MTP 3,across 2048,115.6,171,199,1,1,1,1
+IQ2_S GGUF,companion,MTP 3,ocean,72.6,125,339,1,1,1,1
+IQ2_S GGUF,companion,MTP 3,code,105.4,162,231,1,1,1,1

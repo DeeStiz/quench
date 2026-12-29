@@ -58,8 +58,9 @@ typedef struct {
   m5_config c;
   m5_converted conv;
   qd_checkpoint *ck;
-  qd_weights *weights;
-  const qd_bound_tensor **by_name;
+  qd_weights *weights, *head; // head: a converted or MLX checkpoint's own, with MTP
+  const qd_bound_tensor **by_name; // of both
+  uint32_t bound;
   nk_input input;
   int opened, failed;
   double bind_s, prewarm_s;
@@ -79,7 +80,6 @@ typedef struct {
   // Copied drafts (options.copy_gram): the proposer and the prompt and
   // consumed IDs it searches.
   nk_mtp *mtp;
-  uint32_t hidden_row;
   qd_copier copier;
   uint32_t *history;
 
@@ -119,18 +119,25 @@ static int by_tensor_name(const void *a, const void *b) {
   return strcmp((*p)->name, (*q)->name);
 }
 
-static int bind_weights(nk_engine *e) {
+static int bind_weights(nk_engine *e, int own_head) {
   e->weights = qd_weights_bind_selected(e->ck, QD_BACKBONE,
                                         e->options.expert_bytes ? nk_resident_split : nk_resident,
                                         e->f.error, sizeof e->f.error);
   if (!e->weights)
     return -1;
-  uint32_t n = qd_weights_count(e->weights);
+  // The head stays in memory when the target's experts do not.
+  if (own_head &&
+      !(e->head = qd_weights_bind_selected(e->ck, e->conv.mlx ? QD_BACKBONE : QD_MTP, nk_own_head,
+                                           e->f.error, sizeof e->f.error)))
+    return -1;
+  uint32_t trunk = qd_weights_count(e->weights);
+  uint32_t n = e->bound = trunk + (own_head ? qd_weights_count(e->head) : 0);
   e->by_name = calloc(n, sizeof *e->by_name);
   if (!e->by_name)
     return EFAIL(e, "out of memory");
   for (uint32_t i = 0; i < n; ++i)
-    e->by_name[i] = qd_weights_tensor(e->weights, i);
+    e->by_name[i] = i < trunk ? qd_weights_tensor(e->weights, i)
+                              : qd_weights_tensor(e->head, i - trunk);
   qsort(e->by_name, n, sizeof *e->by_name, by_tensor_name);
   return 0;
 }
@@ -175,8 +182,8 @@ static int bind_input(nk_engine *e) {
 static const qd_bound_tensor *lookup(nk_engine *e, const char *name) {
   qd_bound_tensor key = {.name = name};
   const qd_bound_tensor *needle = &key;
-  const qd_bound_tensor *const *t = bsearch(&needle, e->by_name, qd_weights_count(e->weights),
-                                            sizeof *e->by_name, by_tensor_name);
+  const qd_bound_tensor *const *t = bsearch(&needle, e->by_name, e->bound, sizeof *e->by_name,
+                                            by_tensor_name);
   return t ? *t : NULL;
 }
 
@@ -231,10 +238,10 @@ static int submit_ops(nk_engine *e, const qd_op *ops, uint32_t count) {
 }
 
 // The first row of STEM in the matrix that holds it.
-static uint32_t first_row(const nk_engine *e, uint32_t layer, const char *stem) {
+static uint32_t first_row(const nk_engine *e, const char *layer, const char *stem) {
   char name[256];
   m5_place at = {0};
-  snprintf(name, sizeof name, "layers.%u.%s", layer, stem);
+  snprintf(name, sizeof name, "%s.%s", layer, stem);
   if (e->conv.mlx)
     m5_mlx_name(&e->c, name, &at);
   return at.row;
@@ -401,6 +408,53 @@ static int run_split(nk_engine *e, const qd_op *ops, uint32_t count, uint32_t ro
   return st;
 }
 
+#define M(dst, suffix) need_matrix(e, &(dst), "%s." suffix, layer)
+#define V(dst, suffix) need(e, &(dst), "%s." suffix, layer)
+
+// layer is layers.N, or mtp_layers.0 for the draft head.
+static int bind_attention(nk_engine *e, nca_weights *w, const char *layer) {
+  w->wk_row = first_row(e, layer, "attention.wk");
+  w->wv_row = first_row(e, layer, "attention.wv");
+  return M(w->wq, "attention.wq") || M(w->wk, "attention.wk") || M(w->wv, "attention.wv") ||
+         M(w->wo, "attention.wo") || M(w->iq, "attention.indexer.wq_b") ||
+         M(w->ik, "attention.indexer.wk") || M(w->iw, "attention.indexer.weights_proj") ||
+         V(w->q_norm_w, "attention.indexer.q_input_norm.weight") ||
+         V(w->q_norm_b, "attention.indexer.q_input_norm.bias") ||
+         V(w->k_norm_w, "attention.indexer.k_norm.weight") ||
+         V(w->k_norm_b, "attention.indexer.k_norm.bias");
+}
+
+// All but the experts and the readers of the residual streams.
+static int bind_moe(nk_engine *e, ncm_weights *w, const char *layer) {
+  return M(w->gate, "gate") || V(w->router_bias, "router_biases") ||
+         M(w->down, "routed_expert_down_proj") || M(w->up, "routed_expert_up_proj") ||
+         M(w->shared_w1, "shared_experts.w1") || M(w->shared_w2, "shared_experts.w2") ||
+         V(w->latent_norm, "routed_expert_norm.weight") ||
+         V(w->sc_norm, "shortcut_moe_pre_norm.weight");
+}
+
+// A layer's experts, all in memory, as a converted checkpoint or an export has them.
+static int bind_experts(nk_engine *e, ncm_weights *w, const char *layer) {
+  return e->conv.mlx ? V(w->up_codes, "experts.w1.weight") || V(w->up_scales, "experts.w1.scales") ||
+                           V(w->down_codes, "experts.w2.weight") ||
+                           V(w->down_scales, "experts.w2.scales")
+                     : V(w->table, "experts.table") || V(w->codes, "experts.codes") ||
+                           V(w->scales, "experts.scales");
+}
+
+static int bind_head(nk_engine *e, nk_mtp_weights *w) {
+  const char *layer = "mtp_layers.0";
+  w->embed = e->f.embed;
+  w->head = e->f.head;
+  return need_matrix(e, &w->join, "mtp_linear") || need(e, &w->embed_norm, "mtp_norm_e.weight") ||
+         need(e, &w->hidden_norm, "mtp_norm_h.weight") || need(e, &w->norm, "mtp_norm.weight") ||
+         V(w->attn_norm, "attention_norm.weight") || bind_attention(e, &w->attn, layer) ||
+         V(w->moe.ffn_norm, "ffn_norm.weight") || bind_moe(e, &w->moe, layer) ||
+         bind_experts(e, &w->moe, layer);
+}
+#undef M
+#undef V
+
 static int bind_roles(nk_engine *e) {
   nk_forward *f = &e->f;
   if (bind_input(e) || need_matrix(e, &f->head, "output") ||
@@ -417,6 +471,8 @@ static int bind_roles(nk_engine *e) {
     B->mixer = k->mixer == M5_MIXER_GDP ? NCR_MIX_GDP : NCR_MIX_ATTN;
     B->ffn = k->ffn == M5_FFN_MOE ? NCR_FFN_MOE : k->ffn == M5_FFN_DENSE ? NCR_FFN_DENSE
                                                                           : NCR_FFN_NONE;
+    char layer[32];
+    snprintf(layer, sizeof layer, "layers.%u", N); // an MoE block's FFN is there too
     if (bind_connection(e, &B->mix, N, "attention"))
       return -1;
 #define M(dst, suffix) need_matrix(e, &(dst), "layers.%u." suffix, N)
@@ -429,22 +485,12 @@ static int bind_roles(nk_engine *e) {
           V(w->conv_w, "attention.conv_w") || V(w->a_log, "attention.decay.A_log") ||
           V(w->dt_bias, "attention.decay.dt_bias") || V(w->o_norm, "attention.o_norm.weight"))
         return -1;
-      w->row.wk = first_row(e, N, "attention.wk");
-      w->row.wv = first_row(e, N, "attention.wv");
-      w->row.wo_gate = first_row(e, N, "attention.wo_gate");
-      w->row.w_beta = first_row(e, N, "attention.w_beta");
-    } else {
-      nca_weights *w = &B->attn;
-      if (M(w->wq, "attention.wq") || M(w->wk, "attention.wk") || M(w->wv, "attention.wv") ||
-          M(w->wo, "attention.wo") || M(w->iq, "attention.indexer.wq_b") ||
-          M(w->ik, "attention.indexer.wk") || M(w->iw, "attention.indexer.weights_proj") ||
-          V(w->q_norm_w, "attention.indexer.q_input_norm.weight") ||
-          V(w->q_norm_b, "attention.indexer.q_input_norm.bias") ||
-          V(w->k_norm_w, "attention.indexer.k_norm.weight") ||
-          V(w->k_norm_b, "attention.indexer.k_norm.bias"))
-        return -1;
-      w->wk_row = first_row(e, N, "attention.wk");
-      w->wv_row = first_row(e, N, "attention.wv");
+      w->row.wk = first_row(e, layer, "attention.wk");
+      w->row.wv = first_row(e, layer, "attention.wv");
+      w->row.wo_gate = first_row(e, layer, "attention.wo_gate");
+      w->row.w_beta = first_row(e, layer, "attention.w_beta");
+    } else if (bind_attention(e, &B->attn, layer)) {
+      return -1;
     }
 #undef M
 #undef V
@@ -460,12 +506,7 @@ static int bind_roles(nk_engine *e) {
       continue;
     }
     ncm_weights *w = &B->moe;
-    if (M(w->gate, "gate") || V(w->router_bias, "router_biases") ||
-        M(w->down, "routed_expert_down_proj") || M(w->up, "routed_expert_up_proj") ||
-        M(w->shared_w1, "shared_experts.w1") || M(w->shared_w2, "shared_experts.w2") ||
-        V(w->latent_norm, "routed_expert_norm.weight") ||
-        V(w->sc_read, "shortcut_moe_reader.read_logit") ||
-        V(w->sc_norm, "shortcut_moe_pre_norm.weight"))
+    if (bind_moe(e, w, layer) || V(w->sc_read, "shortcut_moe_reader.read_logit"))
       return -1;
     if (e->options.expert_bytes) {
       bind_split_experts(e, w, (uint32_t)e->experts.layer[b]);
@@ -477,12 +518,9 @@ static int bind_roles(nk_engine *e) {
       w->down_codes = down.weight;
       w->up_ggml = up.bits - QD_TYPE_GGML;
       w->down_ggml = down.bits - QD_TYPE_GGML;
-    } else if (e->conv.mlx ? V(w->up_codes, "experts.w1.weight") || V(w->up_scales, "experts.w1.scales") ||
-                          V(w->down_codes, "experts.w2.weight") ||
-                          V(w->down_scales, "experts.w2.scales")
-                    : V(w->table, "experts.table") || V(w->codes, "experts.codes") ||
-                          V(w->scales, "experts.scales"))
+    } else if (bind_experts(e, w, layer)) {
       return -1;
+    }
     // ncr_emit_block passes the FFN connection's reader in their place.
     w->ffn_read = w->ffn_norm = 0;
 #undef M
@@ -666,14 +704,20 @@ static int check_request(nk_engine *e, const uint32_t *ids, uint32_t count, uint
   return 0;
 }
 
+// The head pairs the last position's normalized row with the next token.
+static void keep_tail(nk_engine *e, uint32_t row) {
+  size_t bytes = nk_tail_bytes(&e->f);
+  memcpy(stage_data(e->f.tail), (const char *)stage_data(e->f.hidden) + row * bytes, bytes);
+}
+
 // Returns 1 when q->prefill_progress cancels at a chunk boundary. The GDP
 // state has moved past the saved prefix, which is dropped.
 static int prefill(nk_engine *e, const uint32_t *ids, uint32_t count,
                    const qd_engine_request *q, uint32_t *first, qd_engine_result *r) {
   // A debug tap describes the most recent forward. A checkpoint cannot
   // reproduce it without replaying the prompt.
-  // Neither image features nor the sidecar KV are stored in a prefix.
-  int reuse = q && q->reuse && !q->vision && !e->mtp && !e->f.tap;
+  // Image features are not stored in a prefix.
+  int reuse = q && q->reuse && !q->vision && !e->f.tap;
   uint32_t disk_mark = 0;
   int use_disk = 0;
   double t = now();
@@ -721,9 +765,17 @@ static int prefill(nk_engine *e, const uint32_t *ids, uint32_t count,
   r->reset_s = now() - t;
   if (e->pos == count)
     *first = *(const uint32_t *)stage_data(e->f.token);
-  if (e->mtp && nk_mtp_begin(e->mtp, ids[0], q ? q->vision : NULL, &e->gpu_seconds,
-                             e->f.error, sizeof e->f.error))
+  if (e->mtp && r->reused) {
+    // The head's rows below the kept prompt stayed or came back with it. Its
+    // last target row waited for the token that now follows.
+    nk_mtp_resume(e->mtp, e->pos);
+    if (e->pos < count && nk_mtp_feed(e->mtp, e->pos - 1, e->f.tail, 0, ids + e->pos, 1, NULL,
+                                      &e->gpu_seconds, e->f.error, sizeof e->f.error))
+      return -1;
+  } else if (e->mtp && nk_mtp_begin(e->mtp, ids[0], q ? q->vision : NULL, &e->gpu_seconds,
+                                    e->f.error, sizeof e->f.error)) {
     return -1;
+  }
   while (e->pos < count) {
     uint32_t end = e->pos + e->options.chunk;
     if (end > count)
@@ -738,7 +790,7 @@ static int prefill(nk_engine *e, const uint32_t *ids, uint32_t count,
     if (e->mtp) {
       // Each normalized target row pairs with the following token. The last
       // prompt row waits for the first sampled ID, including across chunks.
-      e->hidden_row = rows - 1;
+      keep_tail(e, rows - 1);
       uint32_t pairs = rows - (end == count);
       if (pairs && nk_mtp_feed(e->mtp, start, e->f.hidden, 0, ids + start + 1, pairs,
                                q ? q->vision : NULL, &e->gpu_seconds, e->f.error, sizeof e->f.error))
@@ -900,8 +952,6 @@ static int draft_decode(nk_engine *e, const qd_engine_request *q, uint32_t first
   uint32_t n = prompt_count;
   uint32_t block[NCR_DECODE_ROWS] = {0}, drafts = 0, row = 0, block_start = 0;
   uint32_t limit = e->input.capacity - 1u;
-  // A paused turn stores target state only. Finish it with target steps.
-  int mtp = e->mtp && !resume;
   int verified = 0;
   uint32_t i = 0, id = first;
   double first_at = now(), gpu0 = e->gpu_seconds, gpu_base = 0;
@@ -911,6 +961,8 @@ static int draft_decode(nk_engine *e, const qd_engine_request *q, uint32_t first
            ((size_t)prompt_count + resume->generated) * sizeof *h);
     n = prompt_count + resume->generated;
     e->pos = resume->pos;
+    if (e->mtp)
+      nk_mtp_resume(e->mtp, e->pos);
     e->copier.misses = resume->copy_misses;
     e->copier.pause = resume->copy_pause;
     memcpy(r->mtp, resume->stats_mtp, sizeof r->mtp);
@@ -995,7 +1047,15 @@ static int draft_decode(nk_engine *e, const qd_engine_request *q, uint32_t first
         qd_copy_observe(&e->copier, drafts, row);
       if (drafts > row && run_rollback(e, block_start, row + 1))
         return -1;
+      // Overwrite speculative KV with the verified target rows. Rejected
+      // suffixes are outside the next attention range.
+      if (e->mtp && row &&
+          nk_mtp_feed(e->mtp, block_start, e->f.hidden, 0, block + 1, row, NULL, &e->gpu_seconds,
+                      e->f.error, sizeof e->f.error))
+        return -1;
     }
+    if (e->mtp && i) // after the first ID, the prompt's
+      keep_tail(e, verified ? row : 0);
     if (q->preempt_check && q->turn_out && q->preempt_check(q->context, i + 1)) {
       qd_step_discard(&pipe);
       int ps = pause_turn(e, q, h, prompt_count, h + prompt_count, i + 1,
@@ -1007,8 +1067,8 @@ static int draft_decode(nk_engine *e, const qd_engine_request *q, uint32_t first
         break;
     }
   next_block:
-    drafts = mtp ? e->options.depth
-                 : qd_copy_propose(&e->copier, h, n, max_tokens - i - 1, block + 1);
+    drafts = e->mtp ? e->options.depth
+                    : qd_copy_propose(&e->copier, h, n, max_tokens - i - 1, block + 1);
     if (drafts > max_tokens - i - 2)
       drafts = max_tokens - i - 2;
     if (drafts > limit)
@@ -1016,22 +1076,15 @@ static int draft_decode(nk_engine *e, const qd_engine_request *q, uint32_t first
     if (drafts > NCR_DECODE_ROWS - 1u)
       drafts = NCR_DECODE_ROWS - 1u;
     drafts = exact_drafts(e, e->pos, drafts);
-    if (mtp) {
-      // Overwrite speculative KV with the verified target rows. Rejected
-      // suffixes are outside the next attention range.
-      if (verified && row &&
-          nk_mtp_feed(e->mtp, block_start, e->f.hidden, 0, block + 1, row, NULL,
-                      &e->gpu_seconds, e->f.error, sizeof e->f.error))
-        return -1;
-      uint32_t last = verified ? row : e->hidden_row;
+    if (e->mtp) {
       if (drafts) {
-        if (nk_mtp_propose(e->mtp, e->pos - 1, e->f.hidden, last, id, drafts, block + 1,
+        if (nk_mtp_propose(e->mtp, e->pos - 1, e->f.tail, 0, id, drafts, block + 1,
                            &e->gpu_seconds, e->f.error, sizeof e->f.error))
           return -1;
-      } else if (nk_mtp_feed(e->mtp, e->pos - 1, e->f.hidden, last, &id, 1, NULL,
-                            &e->gpu_seconds, e->f.error, sizeof e->f.error))
+      } else if (nk_mtp_feed(e->mtp, e->pos - 1, e->f.tail, 0, &id, 1, NULL, &e->gpu_seconds,
+                             e->f.error, sizeof e->f.error)) {
         return -1;
-      e->hidden_row = 0;
+      }
     }
     block[0] = id;
     block_start = e->pos;
@@ -1367,6 +1420,7 @@ static void nk_close(qd_adapter *a) {
   nk_expert_map_free(&e->experts);
   nk_input_close(&e->input);
   qd_weights_free(e->weights);
+  qd_weights_free(e->head);
   qd_checkpoint_close(e->ck);
   m5_converted_free(&e->conv);
   free(e->by_name);
@@ -1382,15 +1436,16 @@ static void nk_close(qd_adapter *a) {
 // Every kernel the graphs can record, for pipeline precompilation.
 static int compile_pipelines(const nk_engine *e) {
   if (e->mtp) {
-    static const char *const draft[] = {"nkt_join", "nkt_residual", "nkt_finish",
-                                        "affine_embed_q8_0", "q35_rmsnorm",
-                                        "q35_linear_rows", "q35_linear_range"};
-    if (stage_compile_pipelines(draft, sizeof draft / sizeof *draft))
+    // A checkpoint's own head otherwise runs the target's kernels.
+    static const char *const draft[] = {"nkt_join", "nkt_residual", "nkt_finish", "q35_rmsnorm",
+                                        "q35_linear_rows", "q35_linear_range",
+                                        "affine_embed_q8_0"};
+    if (stage_compile_pipelines(draft, sizeof draft / sizeof *draft - (e->head != NULL)))
       return -1;
   }
   if (e->c.gguf) {
     uint8_t seen[256] = {0};
-    for (uint32_t i = 0; i < qd_weights_count(e->weights); ++i) {
+    for (uint32_t i = 0; i < e->bound; ++i) {
       const qd_bound_tensor *t = e->by_name[i];
       if (t->rank != 2 || t->dtype < QD_TYPE_GGML || seen[t->dtype])
         continue;
@@ -1491,12 +1546,19 @@ static qd_adapter *nk_open(const char *directory, const char *metallib,
   e->f.vocab = e->c.vocab;
   e->f.blocks = e->c.blocks;
   e->f.mtp = options->depth != 0;
-  if (!st && e->f.mtp && !e->c.gguf)
-    st = EFAIL(e, "NemoChonk MTP requires the Nano GGUF and MXFP4 companion");
+  int own_head = e->f.mtp && !e->c.gguf;
+  if (!st && own_head)
+    st = nk_mtp_check(&e->c, &e->conv, e->f.error, sizeof e->f.error);
   e->f.split = e->options.expert_bytes != 0;
+  // A cache holds rows of the head it was drafted with, so its key covers that file.
+  char companions[4096];
+  const char *heads = !e->f.mtp ? NULL : own_head ? directory : companions;
+  if (!st && heads == companions &&
+      snprintf(companions, sizeof companions, "%s/companions", directory) >= (int)sizeof companions)
+    st = EFAIL(e, "the model path is too long");
   uint8_t disk_key[32] = {0};
   if (!st && disk &&
-      nk_park_disk_key(directory, metallib, e->options.capacity,
+      nk_park_disk_key(directory, heads, metallib, e->options.capacity,
                        e->options.chunk, disk_key))
     st = EFAIL(e, "cannot identify files for NemoChonk disk prefix reuse");
   if (!st && (qd_ops_register() || ncr_ops_register()))
@@ -1511,11 +1573,18 @@ static qd_adapter *nk_open(const char *directory, const char *metallib,
   if (!st && stage_buffer(16) < 0)
     st = EFAIL(e, "cannot allocate");
   if (!st)
-    st = (e->options.expert_bytes && open_store(e)) || bind_weights(e) || bind_roles(e) ||
-         alloc_state(e);
-  if (!st && e->f.mtp &&
-      !(e->mtp = nk_mtp_open(directory, e->f.capacity, e->f.error, sizeof e->f.error)))
-    st = -1;
+    st = (e->options.expert_bytes && open_store(e)) || bind_weights(e, own_head) ||
+         bind_roles(e) || alloc_state(e);
+  if (!st && e->f.mtp) {
+    nk_mtp_weights head = {0};
+    if ((own_head && bind_head(e, &head)) ||
+        !(e->mtp = nk_mtp_open(directory, own_head ? &head : NULL, &e->input, e->f.capacity,
+                               e->f.error, sizeof e->f.error)) ||
+        !(e->f.tail = zero_buf(e, (size_t)e->c.dim * 2u)))
+      st = -1;
+    else
+      e->f.draft = nk_mtp_cache(e->mtp);
+  }
   if (st) {
     fail(error, error_size, "%s", e->f.error);
     nk_close((qd_adapter *)e);
@@ -1524,7 +1593,7 @@ static qd_adapter *nk_open(const char *directory, const char *metallib,
   e->bind_s = now() - t0;
   if (disk) {
     uint8_t check[32];
-    if (nk_park_disk_key(directory, metallib, e->options.capacity,
+    if (nk_park_disk_key(directory, heads, metallib, e->options.capacity,
                          e->options.chunk, check) ||
         memcmp(check, disk_key, sizeof check)) {
       fail(error, error_size, "cannot establish a stable NemoChonk prefix cache");

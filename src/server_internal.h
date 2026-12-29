@@ -49,7 +49,7 @@ typedef struct {
   int park_set;
   qd_prefill prefill; // --prefill
   uint64_t expert_bytes; // --expert-memory (qd_plan_options)
-  uint32_t nemo_mtp;     // requested GGUF draft depth, zero keeps copy drafts
+  uint32_t nemo_mtp;     // requested MTP draft depth, zero keeps copy drafts
 } cache_settings;
 
 typedef struct {
@@ -60,7 +60,7 @@ typedef struct {
   uint32_t kv_retrieval_tokens;
   uint32_t chosen;  // the context a client asked for, 0 for cache.capacity
   qv_connector vision;
-  int nemo_head; // validated MTP companion
+  int nemo_head; // has a usable MTP head
   uint64_t est_bytes, stamp;
   char dir[PATH_MAX];
   char name[256];
@@ -74,8 +74,6 @@ typedef struct {
   qc_thinking thinking; // set before arch when that is only known later
 } model_slot;
 
-// The prompt cache holds target state only. A draft companion needs the
-// readouts of every prompt token to reconstruct its own attention cache.
 static inline uint32_t qs_nemo_depth(const model_slot *m) {
   return m->arch == QD_ARCH_MISTRAL5 && m->nemo_head ? m->cache.nemo_mtp : 0;
 }

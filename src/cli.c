@@ -258,8 +258,8 @@ static int choose(const char *dir, qd_plan_options given, int want_draft, settin
     return 1;
   }
   // The server's --nemo-mtp choice only overrides the draft policy for a
-  // registered NemoChonk GGUF. Other families retain their usual defaults.
-  if (given.mtp_depth > 0 && (s->arch != QD_ARCH_MISTRAL5 || !qd_nemochonk_gguf(dir)))
+  // registered NemoChonk. Other families retain their usual defaults.
+  if (given.mtp_depth > 0 && s->arch != QD_ARCH_MISTRAL5)
     given.mtp_depth = -1;
   qd_plan_context *plan = qd_plan_open(dir, error, sizeof error);
   if (!plan)

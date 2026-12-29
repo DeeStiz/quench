@@ -9,7 +9,10 @@ exact repeat, a cancellation during decode, the live sequence itself, a fork
 inside a reply, a stop before feedback, a switch that parks and restores
 both conversations, seeded sampling and a fixed-ID run. The fresh controls
 run last, since a request without reuse clears the live conversation: once
-whole, and once split where the reused state ended.
+whole, and once split where the reused state ended. A model with an MTP head
+also runs with three drafts from it. The split request must then accept as many
+of them, which shows that the head's own state came back too. So must a reply
+that is paused and continued.
 
     quench-build gpu --consumers-paused -- make nemochonk-prefix-gpu-test
 """
@@ -19,11 +22,14 @@ import os
 import subprocess
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from nemochonk_drafts_test import has_head  # noqa: E402
+
 NONE, SNAPSHOT, LIVE, EXACT, PARKED = range(5)
 
 
-def session(binary, model, metallib, copy_gram):
-    failures = []
+def session(binary, model, metallib, copy_gram, mtp=0):
+    failures, plan = [], f"mtp={mtp}" if mtp else f"copy_gram={copy_gram}"
     with subprocess.Popen([binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as cli:
         def call(**body):
             print(json.dumps(body), file=cli.stdin, flush=True)
@@ -32,13 +38,13 @@ def session(binary, model, metallib, copy_gram):
             return result
 
         assert call(open=dict(model=model, metallib=metallib, capacity=4096, chunk=512,
-                              copy_gram=copy_gram, park=2, park_bytes=2 << 30))["opened"]
+                              copy_gram=copy_gram, mtp=mtp, park=2, park_bytes=2 << 30))["opened"]
         controls, accepted = [], 0
 
         def check(name, ok, detail=""):
-            print("ok  " if ok else "FAIL", f"copy_gram={copy_gram}", name, detail, flush=True)
+            print("ok  " if ok else "FAIL", plan, name, detail, flush=True)
             if not ok:
-                failures.append(f"copy_gram={copy_gram} {name} {detail}")
+                failures.append(f"{plan} {name} {detail}")
 
         def run(name, ids, n, reused=0, source=NONE, fresh=True, **kw):
             nonlocal accepted
@@ -92,8 +98,8 @@ def session(binary, model, metallib, copy_gram):
         s2 = run("sampled repeat", b, 5, len(b), EXACT, sampling=settings, fresh=False)
         check("sampled repeat == sampled", s2["out"] == s1["out"])
         fixed = call(ids=b, max_tokens=4, reuse=True, fixed=True)
-        if copy_gram:
-            check("copies accepted drafts", accepted > 0, f"accepted {accepted}")
+        if copy_gram or mtp:
+            check("accepted drafts", accepted > 0, f"accepted {accepted}")
 
         for name, ids, n, kw, got in controls:
             cold = call(ids=ids, max_tokens=n, logits=True, reuse=False, **kw)
@@ -103,22 +109,36 @@ def session(binary, model, metallib, copy_gram):
                 split = call(ids=ids, max_tokens=n, logits=True, reuse=False, splits=[got["reused"]], **kw)
                 check(f"{name} == fresh split at {got['reused']}",
                       (split["out"], split["logits"]) == (got["out"], got["logits"]))
+                if mtp:
+                    counts = [(x["accepted"], x["proposed"]) for x in (split, got)]
+                    check(f"{name}: the head drafts the same", counts[0] == counts[1], str(counts))
         s3 = call(ids=b, max_tokens=5, reuse=False, sampling=settings)
         check("sampled == fresh", s3["out"] == s1["out"])
         cold_b = call(ids=b, max_tokens=4, reuse=False)
         check("fixed == fresh stream", fixed["out"] == cold_b["out"])
+        whole = call(ids=a, max_tokens=24, reuse=False, logits=True)
+        part = call(ids=a, max_tokens=24, reuse=False, preempt_at=9)
+        call(ids=b, max_tokens=4, reuse=False)
+        rest = call(ids=[], max_tokens=24, resume_turn=True, logits=True)
+        check("paused and continued == whole", part.get("paused") and rest["logits"] == whole["logits"]
+              and part["out"] + rest["out"] == whole["out"])
+        if mtp:
+            check("continued: the head drafts the same", rest["accepted"] == whole["accepted"],
+                  f"{rest['accepted']} {whole['accepted']}")
         assert call(close=True)["closed"]
         cli.stdin.close()
         assert cli.wait(timeout=60) == 0
     return failures
 
 
-def main(binary, model, metallib, *grams):
+def main(binary, model, metallib, *plans):
+    """Plans are copy_gram values, or mtp3 for three drafts from the head."""
     if not __debug__ or os.getenv("QUENCH_SLOT") != "exclusive":
         raise SystemExit("run with quench-build gpu and Python assertions enabled")
     failures = []
-    for copy_gram in [int(g) for g in grams] or [0, 8]:
-        failures += session(binary, model, metallib, copy_gram)
+    for plan in plans or ["0", "8"] + ["mtp3"] * has_head(model):
+        drafts = plan.startswith("mtp")
+        failures += session(binary, model, metallib, 0 if drafts else int(plan), int(plan[3:]) if drafts else 0)
     for f in failures:
         print("FAIL", f)
     print(f"{len(failures)} failures")

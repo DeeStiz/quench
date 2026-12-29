@@ -34,6 +34,8 @@ size_t nk_park_state_bytes(const nk_forward *f, uint32_t length) {
   size_t gdp = ncg_state_bytes(&f->d.gdp) + ncg_conv_bytes(&f->d.gdp);
   size_t row = 2u * attn_row_bytes(f) + f->d.attn.index_dim + 4u;
   size_t bytes = (size_t)f->vocab * 2u + sizeof(uint32_t);
+  if (f->tail)
+    bytes += nk_tail_bytes(f) + row * length;
   for (uint32_t i = 0; i < f->blocks; ++i)
     bytes += f->block[i].mixer == NCR_MIX_GDP ? gdp : row * length;
   return bytes;
@@ -46,13 +48,13 @@ static int transfer(const nk_forward *f, unsigned char *p, uint32_t rows, int re
   size_t kv = (size_t)rows * attn_row_bytes(f);
   const size_t bytes[] = {kv, kv, (size_t)rows * f->d.attn.index_dim, (size_t)rows * 4u};
   pc_batch b = {0};
-  for (uint32_t i = 0; rows && i < f->blocks; ++i) {
-    const nk_block *k = &f->block[i];
-    if (k->mixer == NCR_MIX_GDP)
+  // The MTP head's cache, when there is one, follows the target's.
+  for (uint32_t i = 0; rows && i < f->blocks + (f->tail != 0); ++i) {
+    if (i < f->blocks && f->block[i].mixer == NCR_MIX_GDP)
       continue;
     // A growing cache has a separate CPU address for each step. Keep the
     // same packed order across steps, including for old on-disk prefixes.
-    const nca_cache *c = &k->attn_cache;
+    const nca_cache *c = i < f->blocks ? &f->block[i].attn_cache : &f->draft;
     const uint32_t handles[] = {c->k, c->v, c->ik, c->iks};
     for (size_t j = 0; j < sizeof handles / sizeof *handles; ++j) {
       for (size_t at = 0, n; at < bytes[j]; at += n) {
@@ -199,16 +201,16 @@ uint32_t nk_park_shed(nk_park_store *s, int level, uint64_t *freed) {
   return k;
 }
 
-static size_t disk_gdp_bytes(const nk_forward *f) {
-  size_t per = ncg_state_bytes(&f->d.gdp) + ncg_conv_bytes(&f->d.gdp), bytes = 0;
+static size_t rolling_bytes(const nk_forward *f) {
+  size_t per = ncg_state_bytes(&f->d.gdp) + ncg_conv_bytes(&f->d.gdp), bytes = nk_tail_bytes(f);
   for (uint32_t i = 0; i < f->blocks; ++i)
     if (f->block[i].mixer == NCR_MIX_GDP)
       bytes += per;
   return bytes;
 }
 
-static void transfer_gdp(const nk_forward *f, nk_data_fn data, unsigned char *p,
-                         int restore) {
+static void transfer_rolling(const nk_forward *f, nk_data_fn data, unsigned char *p,
+                             int restore) {
   size_t st = ncg_state_bytes(&f->d.gdp), cv = ncg_conv_bytes(&f->d.gdp);
   pc_batch b = {0};
   for (uint32_t i = 0; i < f->blocks; ++i) {
@@ -218,6 +220,8 @@ static void transfer_gdp(const nk_forward *f, nk_data_fn data, unsigned char *p,
     p = queue(&b, p, data(k->gdp_cache.state), st, restore);
     p = queue(&b, p, data(k->gdp_cache.conv), cv, restore);
   }
+  if (f->tail)
+    queue(&b, p, data(f->tail), nk_tail_bytes(f), restore);
   pc_run(&b);
   pc_free(&b);
 }
@@ -227,9 +231,9 @@ static size_t disk_payload_bytes(const nk_forward *f, uint32_t len) {
   return (size_t)len * sizeof(uint32_t) + nk_park_state_bytes(f, len) - head;
 }
 
-int nk_park_disk_key(const char *model_dir, const char *library_path,
+int nk_park_disk_key(const char *model_dir, const char *head_dir, const char *library_path,
                      uint32_t capacity, uint32_t chunk, uint8_t key[32]) {
-  return qp_model_namespace_hash("mistral5", "bf16", 1, model_dir, NULL,
+  return qp_model_namespace_hash("mistral5", "bf16", 1, model_dir, head_dir,
                                  library_path, capacity, chunk, key);
 }
 
@@ -300,8 +304,8 @@ size_t nk_park_turn_bytes(const nk_forward *f, uint32_t rows) {
 
 int nk_park_turn_transfer(const nk_forward *f, nk_data_fn data,
                           unsigned char *buf, uint32_t rows, int restore) {
-  if (transfer(f, buf + disk_gdp_bytes(f), rows, restore))
+  if (transfer(f, buf + rolling_bytes(f), rows, restore))
     return -1;
-  transfer_gdp(f, data, buf, restore);
+  transfer_rolling(f, data, buf, restore);
   return 0;
 }

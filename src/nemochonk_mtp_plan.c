@@ -1,5 +1,5 @@
-// The layout of the standalone Nano draft layer. Both 'check' and the
-// adapter validate this before allocating any of the expert matrices.
+// The Nano draft layer's dimensions, graph and companion file. Both 'check' and
+// the adapter validate a head before allocating any of the expert matrices.
 #include "nemochonk_mtp_internal.h"
 #include "checkpoint.h"
 
@@ -207,18 +207,44 @@ uint64_t nkt_buffers(nkt_graph *d, uint32_t capacity, int (*make)(size_t)) {
   return total;
 }
 
-int nk_mtp_plan(const char *directory, uint64_t *weights, uint64_t *state,
-                uint64_t *per_position, char *error, size_t size) {
+int nk_mtp_companion(const char *directory, uint64_t *weights, char *error, size_t size) {
   nkt_file file;
   qg_file *g = nkt_inspect(directory, &file, error, size);
   if (!g)
     return -1;
   qg_close(g);
-  nkt_graph d = {0};
   *weights = file.weights;
+  return 0;
+}
+
+int nk_mtp_check(const m5_config *c, const m5_converted *v, char *error, size_t size) {
+  if (!v->mtp) {
+    if (size)
+      snprintf(error, size, "%s",
+               v->mtp_problem[0] ? v->mtp_problem : "this NemoChonk checkpoint has no MTP head");
+    return -1;
+  }
+  const nca_dims *a = &attention;
+  const ncm_dims *m = &moe;
+  if (c->dim == NKT_DIM && c->vocab == NKT_VOCAB && c->heads == a->heads &&
+      c->head_dim == a->head_dim && c->kv_heads == a->kv_heads &&
+      c->mtp_index_heads == a->index_heads && c->mtp_index_head_dim == a->index_dim &&
+      c->mtp_index_topk == a->topk && (float)c->index_norm_eps == a->eps &&
+      c->experts == m->experts && c->experts_per_token == m->topk &&
+      c->expert_latent == m->latent && c->expert_hidden == m->hidden &&
+      c->expert_hidden * c->shared_experts == m->shared_hidden &&
+      (float)c->routed_scale == m->routed_scale && (float)c->tanh_clamp == m->clamp &&
+      (float)c->norm_eps == m->eps)
+    return 0;
+  if (size)
+    snprintf(error, size, "the MTP head does not have NemoChonk Nano's dimensions");
+  return -1;
+}
+
+void nk_mtp_state(uint64_t *state, uint64_t *per_position) {
+  nkt_graph d = {0};
   *state = nkt_buffers(&d, 0, NULL);
   *per_position = nca_cache_bytes_per_position(&attention);
-  return 0;
 }
 
 int nkt_register(void) {
@@ -236,6 +262,25 @@ static qd_matrix packed(uint32_t handle) {
   return (qd_matrix){handle, handle, handle, QD_TYPE_GGML + QG_TYPE_Q8_0, 64};
 }
 
+nk_mtp_weights nkt_companion(const uint32_t w[NKT_TENSORS], uint32_t up_scales,
+                             uint32_t down_scales) {
+  return (nk_mtp_weights){
+      .embed = packed(w[NKT_EMBED]), .join = packed(w[NKT_EH]), .head = packed(w[NKT_HEAD]),
+      .embed_norm = w[NKT_ENORM], .hidden_norm = w[NKT_HNORM], .attn_norm = w[NKT_ATTN_NORM],
+      .norm = w[NKT_FINAL],
+      .attn = {.wq = packed(w[NKT_Q]), .wk = {.weight = w[NKT_K]}, .wv = {.weight = w[NKT_V]},
+               .wo = packed(w[NKT_O]), .iq = packed(w[NKT_IQ]), .ik = packed(w[NKT_IK]),
+               .iw = {.weight = w[NKT_IW]}, .q_norm_w = w[NKT_QN], .q_norm_b = w[NKT_QB],
+               .k_norm_w = w[NKT_KN], .k_norm_b = w[NKT_KB]},
+      .moe = {.gate = {.weight = w[NKT_GATE]}, .router_bias = w[NKT_BIAS],
+              .down = packed(w[NKT_DOWN]), .up = packed(w[NKT_UP]),
+              .shared_w1 = packed(w[NKT_SHARED_UP]), .shared_w2 = packed(w[NKT_SHARED_DOWN]),
+              .latent_norm = w[NKT_LAT_NORM], .sc_norm = w[NKT_SC_NORM],
+              .ffn_norm = w[NKT_FFN_NORM], .up_codes = w[NKT_EXP_UP], .up_scales = up_scales,
+              .down_codes = w[NKT_EXP_DOWN], .down_scales = down_scales},
+  };
+}
+
 #define B(...) ((const uint32_t[]){__VA_ARGS__})
 
 // Prompt and corrected pairs only populate the caches. These are the key
@@ -243,8 +288,8 @@ static qd_matrix packed(uint32_t handle) {
 static void cache_pairs(qd_graph *g, const nkt_graph *d, const nca_weights *w,
                         uint32_t pos, uint32_t rows) {
   uint32_t D = attention.head_dim, I = attention.index_dim;
-  qd_matrix_project(g, d->normed, w->wk, d->cache.k, NKT_DIM, D, rows, 0, D, pos * D);
-  qd_matrix_project(g, d->normed, w->wv, d->cache.v, NKT_DIM, D, rows, 0, D, pos * D);
+  qd_matrix_project(g, d->normed, w->wk, d->cache.k, NKT_DIM, D, rows, w->wk_row, D, pos * D);
+  qd_matrix_project(g, d->normed, w->wv, d->cache.v, NKT_DIM, D, rows, w->wv_row, D, pos * D);
   qd_matrix_project(g, d->normed, w->ik, d->a.ik, NKT_DIM, I, rows, 0, I, 0);
   qd_emit(g, "nca_index_key", B(d->a.ik, w->k_norm_w, w->k_norm_b, d->cache.ik, d->cache.iks),
           5, B(rows, pos, qd_f32_bits(attention.eps)), 3, rows, 1, 1, 32);
@@ -256,44 +301,31 @@ int nkt_build(qd_graph *g, const nkt_graph *d, uint32_t pos, uint32_t hidden,
   if (!rows || rows > NKT_CHUNK || (propose && rows != 1) || !hidden ||
       (uint64_t)pos + rows > d->cache.cap || (uint64_t)first + rows > QD_ENGINE_MAX_CAPACITY)
     return -1;
-  const uint32_t *w = d->w;
-  const nca_weights aw = {
-      .wq = packed(w[NKT_Q]), .wk = {.weight = w[NKT_K]}, .wv = {.weight = w[NKT_V]},
-      .wo = packed(w[NKT_O]), .iq = packed(w[NKT_IQ]), .ik = packed(w[NKT_IK]),
-      .iw = {.weight = w[NKT_IW]}, .q_norm_w = w[NKT_QN], .q_norm_b = w[NKT_QB],
-      .k_norm_w = w[NKT_KN], .k_norm_b = w[NKT_KB],
-  };
+  const nk_mtp_weights *w = &d->w;
   if (mode != NKT_IMAGE_FEED)
-    qd_matrix_embed(g, d->ids, packed(w[NKT_EMBED]), d->e, NKT_DIM, rows);
-  qd_emit(g, "nkt_join", B(d->e, hidden, w[NKT_ENORM], w[NKT_HNORM], d->eh),
+    qd_matrix_embed(g, d->ids, w->embed, d->e, NKT_DIM, rows);
+  qd_emit(g, "nkt_join", B(d->e, hidden, w->embed_norm, w->hidden_norm, d->eh),
           5, B(first, qd_f32_bits(moe.eps)), 2, 2, rows, 1, 256);
-  qd_matrix_linear(g, d->eh, packed(w[NKT_EH]), d->x, 2 * NKT_DIM, NKT_DIM, rows);
-  qd_op_rmsnorm(g, d->x, w[NKT_ATTN_NORM], d->normed, NKT_DIM, moe.eps, 0, rows, 1,
+  qd_matrix_linear(g, d->eh, w->join, d->x, 2 * NKT_DIM, NKT_DIM, rows);
+  qd_op_rmsnorm(g, d->x, w->attn_norm, d->normed, NKT_DIM, moe.eps, 0, rows, 1,
                 NKT_DIM, NKT_DIM, NKT_DIM, NKT_DIM);
   if (!propose) {
-    cache_pairs(g, d, &aw, pos, rows);
+    cache_pairs(g, d, &w->attn, pos, rows);
     return g->failed ? -1 : 0;
   }
-  if (nca_emit_block(g, &attention, &aw, &d->a, &d->cache, d->normed, d->attention, pos, 1))
+  if (nca_emit_block(g, &attention, &w->attn, &d->a, &d->cache, d->normed, d->attention, pos, 1))
     return -1;
   // The routed shortcut sees x, the shared expert sees x + attention.
   // One residual stream with a unit read gate implements each plain RMSNorm.
-  const ncm_weights mw = {
-      .gate = {.weight = w[NKT_GATE]}, .router_bias = w[NKT_BIAS],
-      .down = packed(w[NKT_DOWN]), .up = packed(w[NKT_UP]),
-      .shared_w1 = packed(w[NKT_SHARED_UP]), .shared_w2 = packed(w[NKT_SHARED_DOWN]),
-      .latent_norm = w[NKT_LAT_NORM], .sc_read = d->unit, .ffn_read = d->unit,
-      .sc_norm = w[NKT_SC_NORM], .ffn_norm = w[NKT_FFN_NORM],
-      .up_codes = w[NKT_EXP_UP], .up_scales = d->up_scales,
-      .down_codes = w[NKT_EXP_DOWN], .down_scales = d->down_scales,
-  };
+  ncm_weights mw = w->moe;
+  mw.sc_read = mw.ffn_read = d->unit;
   qd_emit(g, "nkt_residual", B(d->x, d->attention, d->shortcut, d->residual),
           4, B(NKT_DIM), 1, NKT_DIM / 256, 1, 1, 256);
   if (ncm_emit_block(g, &moe, &mw, &d->m, d->shortcut, d->residual, d->update, 1, NCM_DECODE))
     return -1;
-  qd_emit(g, "nkt_finish", B(d->residual, d->update, w[NKT_FINAL], d->next),
+  qd_emit(g, "nkt_finish", B(d->residual, d->update, w->norm, d->next),
           4, B(qd_f32_bits(moe.eps)), 1, 1, 1, 1, 256);
-  qd_matrix_linear(g, d->next, packed(w[NKT_HEAD]), d->logits, NKT_DIM, NKT_VOCAB, 1);
+  qd_matrix_linear(g, d->next, w->head, d->logits, NKT_DIM, NKT_VOCAB, 1);
   qd_op_argmax(g, d->logits, 0, d->pairs, d->token, d->unit, NKT_VOCAB, 0, 0, 0);
   return g->failed ? -1 : 0;
 }

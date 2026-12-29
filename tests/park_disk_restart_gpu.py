@@ -9,7 +9,7 @@ window:
 
 Usage:
   quench-build gpu --consumers-paused -- python3.15 tests/park_disk_restart_gpu.py \
-      MODEL --subdir qwen4-v1 --chunk 512 --capacity 8192 [--copy-gram 8] [--dflash DIR]
+      MODEL --subdir qwen4-v1 --chunk 512 --capacity 8192 [--copy-gram 8] [--mtp 3] [--dflash DIR]
 
 Qwen4 comparison, in four fresh processes per round:
   python3.15 tests/park_disk_restart_gpu.py MODEL --subdir qwen4-v1 --chunk 2048 \
@@ -113,6 +113,7 @@ def main():
     p.add_argument("--prompt-tokens", type=int, default=2600)
     p.add_argument("--max-tokens", type=int, default=24)
     p.add_argument("--copy-gram", type=int, default=0)
+    p.add_argument("--mtp", type=int, default=0, help="drafts per step from NemoChonk's MTP head")
     p.add_argument("--dflash", type=Path)
     p.add_argument("--kv-cache", choices=["bf16", "nvfp4"], default="bf16")
     p.add_argument("--qwen4-park-tokens", type=int, default=0)
@@ -151,6 +152,8 @@ def main():
     }
     if args.copy_gram:
         base_open["copy_gram"] = args.copy_gram
+    if args.mtp:
+        base_open["mtp"] = args.mtp
     if args.dflash:
         base_open["dflash"] = str(args.dflash)
 
@@ -186,6 +189,7 @@ def main():
         hit = run_once(exe, disk_open, req)
         assert hit["out"] == baseline["out"], (hit["out"], baseline["out"])
         assert hit["source"] == SOURCE_DISK, hit
+        assert hit["accepted"] == miss["accepted"], (hit["accepted"], miss["accepted"])
         assert hit["reused"] == expected_mark, (hit["reused"], expected_mark)
 
         ctrl = run_once(exe, base_open, req)
@@ -214,7 +218,7 @@ def main():
         f"PASS {args.subdir} ({args.model.name}): "
         f"prompt={len(ids)} mark={expected_mark} tokens={len(baseline['out'])} "
         f"cold={baseline['first_id_s']:.3f}s miss={miss['first_id_s']:.3f}s "
-        f"disk_hit={hit['first_id_s']:.3f}s"
+        f"disk_hit={hit['first_id_s']:.3f}s accepted={hit['accepted']}"
     )
 
 

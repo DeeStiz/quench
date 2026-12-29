@@ -349,7 +349,7 @@ THINKING = [
 
 
 def nemo_heads(base):
-    """Only the named GGUF uses its MTP head. A sibling without a head keeps copies."""
+    """A model with an MTP head lists it and keeps its prompts, whether or not it drafts with it."""
     from nemochonk_gguf_test import SETTINGS, manifest, write_sparse
     from nemochonk_mtp_test import write_companion
 
@@ -364,8 +364,8 @@ def nemo_heads(base):
                 "--alt-model", f"nano-fast-copy={base / 'nano-fast'}") as server:
         caps = {m["id"]: set(m["quench"]["capabilities"]) for m in server.get("/v1/models")[1]["data"]}
         assert "mtp" not in caps["nano"] and "prefix_reuse" in caps["nano"], caps
-        assert "mtp" in caps["nano-fast"] and not {"prefix_reuse", "parking"} & caps["nano-fast"], caps
-        assert {"mtp", "prefix_reuse", "parking"} <= caps["nano-fast-copy"], caps
+        for name in ("nano-fast", "nano-fast-copy"):
+            assert {"mtp", "prefix_reuse", "parking"} <= caps[name], caps
 
 
 def thinking(base):

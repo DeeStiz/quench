@@ -40,7 +40,7 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 | `--image-lane-lib`, `--voice-lane-lib`, `--media-bin` | beside the executable | Override paths to `quench_image_lane.dylib`, `quench_voice_lane.dylib`, and `quench-media` |
 | `--plan-memory-gib GIB`, `--plan-gpu-family N` | this Mac | With `--plan`, plan for a Mac with this much memory or this [Apple GPU family](hardware.md) |
 | `--no-dspark` | off | Skip the Inkling sidecar and keep copy drafts enabled |
-| `--nemo-mtp [NAME=]N` | off | Use a registered [NemoChonk GGUF](nemochonk.md) model’s MTP head in `companions/` to draft 1, 2 or 3 tokens per step. The target verifies each draft. This setting disables prefix reuse and parking for that model. Omit the option to keep copied drafts. A name selects a single registration. |
+| `--nemo-mtp [NAME=]N` | off | Draft 1, 2 or 3 tokens per step with a registered [NemoChonk](nemochonk.md#mtp-drafts) model’s MTP head. The target verifies each draft. A GGUF model needs its head in `companions/`. Omit the option to keep copied drafts. A name selects a single registration. |
 | `--strict-model` | off | Reject unregistered chat model names before switching or rendering |
 | `--cache-tokenizers` | off | Retain a tokenizer per successfully loaded model until shutdown |
 | `--api-key KEY`, `--api-key-file PATH` | none | Require `Authorization: Bearer KEY` or `x-api-key: KEY` |
@@ -58,7 +58,7 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 | `--park N`, `--park-gib [NAME=]GIB` | 8, 8 | Conversations kept in host memory when another takes the caches over, and the memory they may use; `--park 0` turns it off |
 | `--early-prefix-mark` | off | Save a [complete prompt chunk](server-api.md#experimental-early-prefix-checkpoint) for requests that change the end |
 | `--record DIR` | off | Save each chat for [`quench replay`](commands.md#replay-recorded-chats). Full prompts and replies are stored unencrypted in this absolute folder |
-| `--park-dir DIR`, `--park-disk-gib GIB` | off | [Keep the prompt cache across restarts](#keep-the-prompt-cache-across-restarts), up to this much disk space. Works with Qwen4, Inkling-2, Nemotron-H, Qwen3.5, Gemma 4, NemoChonk (without `--nemo-mtp`) and Muse Glimmer. Prompt IDs and KV data are stored unencrypted. Needs `--early-prefix-mark`, reuse and parking, and excludes the Glimmer pair below |
+| `--park-dir DIR`, `--park-disk-gib GIB` | off | [Keep the prompt cache across restarts](#keep-the-prompt-cache-across-restarts), up to this much disk space. Works with Qwen4, Inkling-2, Nemotron-H, Qwen3.5, Gemma 4, NemoChonk and Muse Glimmer. Prompt IDs and KV data are stored unencrypted. Needs `--early-prefix-mark`, reuse and parking, and excludes the Glimmer pair below |
 | `--qwen4-park-tokens N` | off | Save Qwen4 prompt checkpoints in steps of 8,192 tokens up to N. Use a multiple of 8,192 up to 1,048,576 with `--park-dir` and `--park-disk-gib` |
 | `--glimmer-prefix-dir DIR`, `--glimmer-prefix-gib GIB` | off | Save [Glimmer restart checkpoints](muse-glimmer.md#restart-checkpoints) with unencrypted prompt IDs and KV data in a private directory |
 | `--keep-warm S` | 300 | During the first S idle seconds, submit a small GPU dispatch every 750 ms to reduce [wake-up delays](server-lanes.md#idle-wake-up). Use 0 to turn it off |
@@ -370,7 +370,7 @@ The files hold your prompts unencrypted, including any source code in them. Use 
 - **Space.** Each model family has its own subfolder, and the server deletes the least recently used entries once a store reaches `--park-disk-gib`. Each file's modification time is when it was last used, so the order survives a restart.
 - **Clearing it.** Stop the server and delete the folder. Leaving out the options stops the cache but keeps the files.
 
-Families without `QD_CAP_PARK_DISK` (LFM3, Qwen3, Llama 3, GLM-4.7-Flash, GPT-OSS, Mistral Small 4 and Qwen4-Exp, plus NemoChonk with `--nemo-mtp`) run without this cache. If none of the registered models supports it, the server refuses these options.
+Families without `QD_CAP_PARK_DISK` (LFM3, Qwen3, Llama 3, GLM-4.7-Flash, GPT-OSS, Mistral Small 4 and Qwen4-Exp) run without this cache. If none of the registered models supports it, the server refuses these options.
 
 ## Memory pressure
 

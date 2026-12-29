@@ -2,7 +2,7 @@
 // conversation (nemochonk_prefix.h: its IDs and the GDP state at the end of
 // its prompt) stays on the device; a request that would overwrite it first
 // copies it to host memory: its IDs, its prompt snapshot and the attention
-// rows below the prompt (K, V, indexer key and scale). Rows and state the
+// rows below the prompt (K, V, indexer key and scale), the MTP head's too. Rows and state the
 // reply's decode steps wrote are not kept, since a resume never uses them. A
 // later request that reuses more of a parked conversation than of the live
 // one (both counted at their prompts) restores it at the end of its prompt
@@ -34,7 +34,7 @@ typedef struct {
 void nk_park_init(nk_park_store *s, uint32_t park_count, uint64_t park_bytes);
 void nk_park_free(nk_park_store *s);
 // Host bytes of the attention rows of length positions plus one copy of the
-// rolling state (GDP, logits, greedy ID): a parked conversation holds this
+// rolling state (GDP, the head's last row, logits, greedy ID): a parked conversation holds this
 // at its prompt, besides its IDs.
 size_t nk_park_state_bytes(const nk_forward *f, uint32_t length);
 // Call before nk_prefix_resume, after validating the request. When a parked
@@ -51,7 +51,8 @@ int nk_park_select(nk_park_store *s, nk_prefix *live, const nk_forward *f, nk_da
 uint32_t nk_park_shed(nk_park_store *s, int level, uint64_t *freed);
 
 // Optional persistent SSD store for aligned cold prompt prefixes (src/park_store.h).
-int nk_park_disk_key(const char *model_dir, const char *library_path,
+// head_dir holds the MTP head's file, NULL without MTP.
+int nk_park_disk_key(const char *model_dir, const char *head_dir, const char *library_path,
                      uint32_t capacity, uint32_t chunk, uint8_t key[32]);
 int nk_park_disk_open(nk_park_store *s, const char *root, uint64_t budget,
                       const uint8_t key[32], char *err, size_t err_size);
@@ -66,7 +67,7 @@ uint32_t nk_park_disk_resume(nk_park_store *s, const nk_forward *f,
                              nk_data_fn data, const uint32_t *ids,
                              uint32_t limit, uint32_t chunk);
 
-// Exact GDP + attention snapshot for deterministic turn preemption (no logits/token).
+// Exact GDP + attention (+ MTP head) snapshot for deterministic turn preemption (no logits/token).
 size_t nk_park_turn_bytes(const nk_forward *f, uint32_t rows);
 // The caller must back all rows first. Returns 0, or -1 on a missing span.
 int nk_park_turn_transfer(const nk_forward *f, nk_data_fn data,

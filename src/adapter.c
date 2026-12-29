@@ -31,7 +31,7 @@ static const qd_adapter_ops *const k_adapters[QD_ARCH_COUNT] = {
     [QD_ARCH_NEMOTRON_H] = &qd_nemotron_h_adapter_ops,
     [QD_ARCH_QWEN35] = &qd_qwen35_adapter_ops,
     [QD_ARCH_GEMMA4] = &qd_gemma4_adapter_ops,
-    // Converted checkpoints only (tools/nemochonk_convert.py); text, no MTP.
+    // Converted checkpoints (tools/nemochonk_convert.py), oQ4e files and GGUF.
     [QD_ARCH_MISTRAL5] = &qd_mistral5_adapter_ops,
     // Official fractional_q4 INT4 and MLX affine checkpoints (text, BF16 KV).
     [QD_ARCH_MUSE_GLIMMER] = &qd_muse_glimmer_adapter_ops,

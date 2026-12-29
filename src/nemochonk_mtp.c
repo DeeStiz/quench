@@ -1,8 +1,7 @@
-// Native execution of the Nano GGUF MTP companion, in the target's stage
-// session. The target uses its own weights, position and rollback state.
+// Native execution of the Nano MTP head, in the target's stage session. The
+// target uses its own weights, position and rollback state.
 #include "nemochonk_mtp_internal.h"
 #include "ggml_unpack.h"
-#include "nemochonk_embedding.h"
 #include "graph_cache.h"
 #include "stage_device.h"
 #include "weight_read.h"
@@ -17,6 +16,7 @@
 struct nk_mtp {
   nkt_graph graph;
   qd_graph_cache graphs;
+  const nk_input *input; // the target's, for a checkpoint's own head
   uint32_t valid;
 };
 
@@ -46,7 +46,11 @@ static int split(int fd, uint64_t offset, uint64_t blocks, uint8_t *codes, uint8
   return st;
 }
 
-static int bind_tensor(nkt_graph *d, const nkt_file *f, uint32_t i, int fd, uint64_t base) {
+typedef struct {
+  uint32_t w[NKT_TENSORS], up_scales, down_scales;
+} handles;
+
+static int bind_tensor(handles *d, const nkt_file *f, uint32_t i, int fd, uint64_t base) {
   const qg_tensor *t = f->tensor[i];
   uint64_t offset = base + t->offset;
   int h;
@@ -89,6 +93,7 @@ static int bind_tensor(nkt_graph *d, const nkt_file *f, uint32_t i, int fd, uint
 
 static int load(nkt_graph *d, const char *directory, char *error, size_t size) {
   nkt_file f;
+  handles h = {0};
   qg_file *g = nkt_inspect(directory, &f, error, size);
   if (!g)
     return -1;
@@ -99,7 +104,7 @@ static int load(nkt_graph *d, const char *directory, char *error, size_t size) {
       (uint64_t)info.st_size != qg_file_bytes(g))
     st = fail(error, size, "cannot open the inspected companion");
   for (uint32_t i = 0; i < NKT_TENSORS && !st; ++i)
-    if (bind_tensor(d, &f, i, fd, qg_data_offset(g))) {
+    if (bind_tensor(&h, &f, i, fd, qg_data_offset(g))) {
       if (size)
         snprintf(error, size, "NemoChonk MTP: cannot bind %s", f.tensor[i]->name);
       st = -1;
@@ -107,10 +112,12 @@ static int load(nkt_graph *d, const char *directory, char *error, size_t size) {
   if (fd >= 0)
     close(fd);
   qg_close(g);
+  d->w = nkt_companion(h.w, h.up_scales, h.down_scales);
   return st;
 }
 
-nk_mtp *nk_mtp_open(const char *directory, uint32_t capacity, char *error, size_t size) {
+nk_mtp *nk_mtp_open(const char *directory, const nk_mtp_weights *own, const nk_input *input,
+                    uint32_t capacity, char *error, size_t size) {
   if (!capacity || capacity > QD_ENGINE_MAX_CAPACITY) {
     fail(error, size, "invalid capacity");
     return NULL;
@@ -120,8 +127,12 @@ nk_mtp *nk_mtp_open(const char *directory, uint32_t capacity, char *error, size_
     fail(error, size, "cannot initialize the draft graph");
     goto failed;
   }
-  if (load(&d->graph, directory, error, size))
+  if (own) {
+    d->graph.w = *own;
+    d->input = input;
+  } else if (load(&d->graph, directory, error, size)) {
     goto failed;
+  }
   if (!nkt_buffers(&d->graph, capacity, stage_buffer)) {
     fail(error, size, "cannot allocate the draft buffers");
     goto failed;
@@ -133,6 +144,8 @@ nk_mtp *nk_mtp_open(const char *directory, uint32_t capacity, char *error, size_
     goto failed;
   }
   *unit = 90.0f; // sigmoid rounds to 1 for the single-stream MoE read
+  for (uint32_t i = 0; own && i < NKT_CHUNK; ++i) // rows of the staged embeddings
+    ((uint32_t *)stage_data(d->graph.ids))[i] = i;
   return d;
 failed:
   nk_mtp_close(d);
@@ -145,12 +158,15 @@ void nk_mtp_close(nk_mtp *d) {
   free(d); // stage_close releases all buffers with the target's
 }
 
+nca_cache nk_mtp_cache(const nk_mtp *d) { return d->graph.cache; }
+void nk_mtp_resume(nk_mtp *d, uint32_t valid) { d->valid = valid; }
+
 // Use the same projected BF16 rows as the target, including any patches
 // that fall on a chunk boundary. Keep text in the companion's embedding
 // space. The shared overlay skips the row breaks and end-of-image token.
 static int image_embed(nkt_graph *d, const qv_prompt *vision, uint32_t pos,
                        const uint32_t *ids, uint32_t rows) {
-  const uint8_t *table = stage_mapped_data(d->w[NKT_EMBED]);
+  const uint8_t *table = stage_mapped_data(d->w.embed.weight);
   uint16_t *e = stage_data(d->e);
   if (!table || vision->dim != NKT_DIM || vision->count > QV_IMAGES)
     return -1;
@@ -175,7 +191,10 @@ static int run(nk_mtp *d, uint32_t pos, uint32_t hidden, uint32_t first, const u
       fail(error, size, "cannot build the draft graph");
     return -1;
   }
-  if (mode != NKT_IMAGE_FEED)
+  if (d->input) {
+    if (nk_input_stage(d->input, ids, rows))
+      return fail(error, size, "cannot stage embedding rows");
+  } else if (mode != NKT_IMAGE_FEED)
     memcpy(stage_data(d->graph.ids), ids, rows * sizeof *ids);
   d->valid = pos;
   if (qd_graph_cache_run(&d->graphs, ops, g.count, gpu, error, size))
@@ -190,9 +209,12 @@ static int feed(nk_mtp *d, uint32_t pos, uint32_t hidden, uint32_t first,
   for (uint32_t i = 0; i < rows; ++i)
     if (next[i] >= NKT_VOCAB)
       return fail(error, size, "token outside the draft vocabulary");
+  if (vision && d->input)
+    return fail(error, size, "images need the GGUF companion");
   d->valid = pos;
-  for (uint32_t i = 0; i < rows; i += NKT_CHUNK) {
-    uint32_t count = rows - i < NKT_CHUNK ? rows - i : NKT_CHUNK;
+  uint32_t most = d->input && d->input->capacity < NKT_CHUNK ? d->input->capacity : NKT_CHUNK;
+  for (uint32_t i = 0; i < rows; i += most) {
+    uint32_t count = rows - i < most ? rows - i : most;
     if (vision && image_embed(&d->graph, vision, pos + i, next + i, count))
       return fail(error, size, "cannot stage image prompt");
     if (run(d, pos + i, hidden, first + i, next + i, count, vision ? NKT_IMAGE_FEED : NKT_FEED,

@@ -32,16 +32,19 @@ static void rm_store(const char *root, const char *sub) {
   rmdir(root);
 }
 
-enum { CAP = 8, BUFS = 11 };
+enum { CAP = 8, BUFS = 16 };
 static nk_forward f;
 static unsigned char *buffers[BUFS];
 static size_t sizes[BUFS];
 // Buffer handles: GDP block 0 (1, 2), attention block 1 (3 k, 4 v, 5 ik,
-// 6 iks), GDP block 2 (7, 8), logits 9, token 10.
+// 6 iks), GDP block 2 (7, 8), logits 9, token 10. With an MTP head also the
+// last row it reads (11) and its attention cache (12 k, 13 v, 14 ik, 15 iks).
+static unsigned buffers_used(void) { return f.tail ? 16 : 11; }
+static int in_rows(unsigned i) { return (i >= 3 && i <= 6) || i >= 12; }
 
 static void *data(unsigned index) {
-  assert(index > 0 && index < BUFS);
-  assert(index < 3 || index > 6);
+  assert(index > 0 && index < buffers_used());
+  assert(!in_rows(index));
   return buffers[index];
 }
 
@@ -49,30 +52,30 @@ static void *data(unsigned index) {
 // Index scales remain contiguous. Simulate a missing second index span.
 static int unmapped;
 static unsigned char *row_at(unsigned index, uint32_t row) {
-  return buffers[index] + (row + (index != 6 && row >= 2)) * (sizes[index] / CAP);
+  return buffers[index] + (row + (index != 6 && index != 15 && row >= 2)) * (sizes[index] / CAP);
 }
 
 void *stage_span(unsigned index, size_t offset, size_t *bytes) {
-  assert(index >= 3 && index <= 6);
+  assert(in_rows(index) && index < buffers_used());
   size_t stride = sizes[index] / CAP;
   assert(offset % stride == 0);
   if (offset >= sizes[index] || (unmapped && index == 5 && offset >= 2 * stride))
     return NULL;
-  size_t end = index != 6 && offset < 2 * stride ? 2 * stride : sizes[index];
+  size_t end = index != 6 && index != 15 && offset < 2 * stride ? 2 * stride : sizes[index];
   *bytes = end - offset;
   return row_at(index, (uint32_t)(offset / stride));
 }
 
 // Rolling state (GDP, logits, token) takes tag + handle.
 static void paint_rolling(unsigned tag) {
-  for (unsigned i = 1; i < BUFS; ++i)
-    if (i < 3 || i > 6)
+  for (unsigned i = 1; i < buffers_used(); ++i)
+    if (!in_rows(i))
       memset(buffers[i], (int)(tag + i), sizes[i]);
 }
 
 static int rolling_is(unsigned tag) {
-  for (unsigned i = 1; i < BUFS; ++i)
-    if (i < 3 || i > 6)
+  for (unsigned i = 1; i < buffers_used(); ++i)
+    if (!in_rows(i))
       for (size_t j = 0; j < sizes[i]; ++j)
         if (buffers[i][j] != (unsigned char)(tag + i))
           return 0;
@@ -81,13 +84,15 @@ static int rolling_is(unsigned tag) {
 
 // Attention rows [from, to) take v in all four caches.
 static void paint_rows(uint32_t from, uint32_t to, unsigned char v) {
-  for (unsigned i = 3; i <= 6; ++i)
+  for (unsigned i = 3; i < buffers_used(); ++i)
+    if (in_rows(i))
     for (uint32_t row = from; row < to; ++row)
       memset(row_at(i, row), v + i, sizes[i] / CAP);
 }
 
 static int rows_are(uint32_t from, uint32_t to, unsigned char v) {
-  for (unsigned i = 3; i <= 6; ++i)
+  for (unsigned i = 3; i < buffers_used(); ++i)
+    if (in_rows(i))
     for (uint32_t row = from; row < to; ++row)
       for (size_t j = 0; j < sizes[i] / CAP; ++j)
         if (row_at(i, row)[j] != (unsigned char)(v + i))
@@ -121,10 +126,13 @@ static void check_turn(void) {
   assert(buf && !nk_park_turn_transfer(&f, data, buf, 5, 0));
   // Original packed format: both GDP layers, then K, V, index keys and scales.
   size_t at = 0;
-  const unsigned order[] = {1, 2, 7, 8, 3, 4, 5, 6};
+  // An MTP head adds its last row to the state and its cache to the rows.
+  const unsigned order[] = {1, 2, 7, 8, 11, 3, 4, 5, 6, 12, 13, 14, 15};
   for (size_t j = 0; j < sizeof order / sizeof *order; ++j) {
     unsigned h = order[j];
-    if (j < 4) {
+    if (h >= buffers_used())
+      continue;
+    if (!in_rows(h)) {
       assert(!memcmp(buf + at, buffers[h], sizes[h]));
       at += sizes[h];
     } else {
@@ -146,7 +154,13 @@ static void check_turn(void) {
   free(buf);
 }
 
-int main(void) {
+static void run(int mtp) {
+  f = (nk_forward){0};
+  if (mtp) {
+    f.tail = 11;
+    f.draft = (nca_cache){.k = 12, .v = 13, .ik = 14, .iks = 15, .cap = CAP};
+  }
+  f.d.res.dim = 64;
   f.capacity = CAP;
   f.blocks = 3;
   f.vocab = 63;
@@ -167,13 +181,16 @@ int main(void) {
   sizes[6] = (size_t)CAP * 4;
   sizes[9] = f.vocab * 2;
   sizes[10] = 4;
-  for (unsigned i = 1; i < BUFS; ++i) {
-    size_t gap = i >= 3 && i <= 5 ? sizes[i] / CAP : 0;
+  sizes[11] = f.d.res.dim * 2;
+  memcpy(sizes + 12, sizes + 3, 4 * sizeof *sizes);
+  for (unsigned i = 1; i < buffers_used(); ++i) {
+    size_t gap = in_rows(i) && i != 6 && i != 15 ? sizes[i] / CAP : 0;
     assert((buffers[i] = calloc(1, sizes[i] + gap)));
   }
-  assert(nk_park_state_bytes(&f, 0) == sizes[1] + sizes[2] + sizes[7] + sizes[8] + sizes[9] + 4);
+  assert(nk_park_state_bytes(&f, 0) == sizes[1] + sizes[2] + sizes[7] + sizes[8] + sizes[9] + 4 +
+                                         (mtp ? sizes[11] : 0));
   assert(nk_park_state_bytes(&f, 2) ==
-         nk_park_state_bytes(&f, 0) + 2 * (sizes[3] + sizes[4] + sizes[5] + sizes[6]) / CAP);
+         nk_park_state_bytes(&f, 0) + (mtp ? 4 : 2) * (sizes[3] + sizes[4] + sizes[5] + sizes[6]) / CAP);
 
   check_turn();
   nk_park_init(&park, 1, 1u << 20); // one slot: restores swap atomically
@@ -356,8 +373,8 @@ int main(void) {
   assert(rows_are(0, 4, 0) && buffers[1][0] == 1);
   unmapped = 0;
   assert(nk_park_disk_resume(&park, &f, data, a, 7, 4) == 4);
-  for (unsigned i = 1; i <= 8; ++i)
-    if (i < 3 || i > 6)
+  for (unsigned i = 1; i < buffers_used(); ++i)
+    if (!in_rows(i) && i != 9 && i != 10)
       assert(buffers[i][0] == (unsigned char)(0x50 + i));
   assert(rows_are(0, 4, 0x60));
   assert(buffers[9][0] == 0xaa && *(uint32_t *)buffers[10] == 42);
@@ -368,8 +385,39 @@ int main(void) {
   nk_park_free(&park);
   rm_store(tmpl, "nemochonk-v1");
 
-  for (unsigned i = 1; i < BUFS; ++i)
+  for (unsigned i = 1; i < buffers_used(); ++i)
     free(buffers[i]);
+}
+
+static void write_file(const char *path, const char *text) {
+  FILE *f = fopen(path, "w");
+  assert(f && fputs(text, f) >= 0 && !fclose(f));
+}
+
+// Another MTP companion must not read the rows of the one before.
+static void test_disk_key(void) {
+  char dir[] = "/tmp/quench_nk_key_XXXXXX", model[64], heads[64], head[80];
+  assert(mkdtemp(dir));
+  snprintf(model, sizeof model, "%s/model.gguf", dir);
+  snprintf(heads, sizeof heads, "%s/companions", dir);
+  snprintf(head, sizeof head, "%s/mtp.gguf", heads);
+  assert(!mkdir(heads, 0700));
+  write_file(model, "model");
+  write_file(head, "head");
+  uint8_t plain[32], mtp[32], same[32], other[32];
+  assert(!nk_park_disk_key(dir, NULL, model, 64, 4, plain));
+  assert(!nk_park_disk_key(dir, heads, model, 64, 4, mtp));
+  assert(!nk_park_disk_key(dir, heads, model, 64, 4, same));
+  write_file(head, "another head");
+  assert(!nk_park_disk_key(dir, heads, model, 64, 4, other));
+  assert(memcmp(plain, mtp, 32) && !memcmp(mtp, same, 32) && memcmp(mtp, other, 32));
+  assert(!unlink(head) && !rmdir(heads) && !unlink(model) && !rmdir(dir));
+}
+
+int main(void) {
+  test_disk_key();
+  run(0);
+  run(1);
   puts("nemochonk_park_test: all checks passed");
   return 0;
 }

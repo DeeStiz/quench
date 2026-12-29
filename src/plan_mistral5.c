@@ -54,7 +54,7 @@ static int m5_weights(const qd_plan_source *s, const qd_plan_settings *o, qd_mem
   const qd_plan_requant *q = &o->requant;
   if (m5_is_packed(s->directory)) {
     // The checkpoint as the engine binds it: the text trunk only.
-    // The optional GGUF companion is priced at runtime for the chosen depth.
+    // The MTP head is priced at runtime for the chosen depth.
     if (!stored(o)) {
       snprintf(error, size, "this checkpoint is planned as stored; --expert-bits and "
                             "--rest-bits plan the consolidated preview");
@@ -88,6 +88,51 @@ static int m5_weights(const qd_plan_source *s, const qd_plan_settings *o, qd_mem
   return 0;
 }
 
+// The weights of the MTP head a packed checkpoint drafts with: a GGUF's
+// companion, or the head in the checkpoint's own files.
+static int head_weights(const qd_plan_source *s, const m5_config *c, qd_memory_plan *p,
+                        char *error, size_t size) {
+  p->draft_weights = 0;
+  if (c->gguf) {
+    // The two Q8_0 vocabulary matrices are mapped separately. Each can
+    // start midway through a page.
+    p->largest_buffer =
+        qd_max64(p->largest_buffer, qd_pg((uint64_t)c->vocab * c->dim / 32 * 34 + 1));
+    return nk_mtp_companion(s->directory, &p->draft_weights, error, size);
+  }
+  m5_converted v;
+  if (m5_converted_load(s->directory, c, s->checkpoint, &v, error, size))
+    return -1;
+  int st = nk_mtp_check(c, &v, error, size);
+  uint32_t component = v.mlx ? QD_BACKBONE : QD_MTP;
+  m5_converted_free(&v);
+  return st ? -1 : bind(s, component, p, &p->draft_weights, nk_own_head, error, size);
+}
+
+int nk_mtp_head(const char *directory, char *error, size_t size) {
+  uint64_t weights;
+  if (qd_nemochonk_gguf(directory))
+    return nk_mtp_companion(directory, &weights, error, size);
+  m5_config c;
+  m5_converted v;
+  if (!m5_is_packed(directory)) {
+    snprintf(error, size, "MTP needs a converted, MLX or GGUF NemoChonk");
+    return -1;
+  }
+  if (m5_config_load(directory, &c, error, size))
+    return -1;
+  qd_checkpoint *checkpoint = qd_checkpoint_open(directory, error, size);
+  if (!checkpoint)
+    return -1;
+  int st = m5_converted_load(directory, &c, checkpoint, &v, error, size);
+  if (!st) {
+    st = nk_mtp_check(&c, &v, error, size);
+    m5_converted_free(&v);
+  }
+  qd_checkpoint_close(checkpoint);
+  return st;
+}
+
 static int m5_runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory_plan *p,
                       char *error, size_t size) {
   m5_config c;
@@ -115,17 +160,14 @@ static int m5_runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_mem
   p->per_position = per_position;
   if (o->depth) {
     uint64_t state, kv;
-    if (!c.gguf || o->requant.no_mtp) {
-      snprintf(error, size, "NemoChonk MTP requires the Nano GGUF and MXFP4 companion");
+    if (!m5_is_packed(s->directory) || o->requant.no_mtp) {
+      snprintf(error, size, "NemoChonk MTP needs a converted, MLX or GGUF checkpoint with its head");
       return -1;
     }
-    if (nk_mtp_plan(s->directory, &p->draft_weights, &state, &kv, error, size))
+    if (head_weights(s, &c, p, error, size))
       return -1;
-    // The two Q8_0 vocabulary matrices are mapped separately. Each can
-    // start midway through a page.
-    uint64_t head = (uint64_t)c.vocab * c.dim / 32 * 34;
-    p->largest_buffer = qd_max64(p->largest_buffer, qd_pg(head + 1));
-    p->state += state;
+    nk_mtp_state(&state, &kv);
+    p->state += state + qd_pg((uint64_t)c.dim * 2); // and the last row the head reads
     p->per_position += kv;
     // K and V, index keys, and index scales are four separate allocations.
     p->kv += 2 * k_bytes + ik_bytes + iks_bytes;
@@ -137,7 +179,7 @@ static int m5_runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_mem
   p->state += c.gdp_blocks * (qd_pg(gdp_state) + qd_pg(gdp_conv));
   // MTP verify: per GDP layer the state and conv window after each of the
   // 1 + depth verify rows (ncg_decode and ncg_conv with capture), when the
-  // head is planned. The engine does not run MTP yet.
+  // stored preview's head is planned. The engine does not run that checkpoint.
   if (mtp)
     p->state += c.gdp_blocks * (qd_pg((1 + c.mtp_depth) * gdp_state) +
                                 qd_pg((1 + c.mtp_depth) * gdp_conv));
