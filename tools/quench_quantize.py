@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Quench4 v2 offline quantizer: zero-overhead AWQ + full-Hessian ActOrder GPTQ + CDQuant.
+"""Quench4 offline quantizer: zero-overhead AWQ + full-Hessian ActOrder GPTQ + CDQuant.
 
 Supports layer-by-layer Hessian-aware quantization on:
 - LFM3-VL BF16 checkpoints (conv + sliding/full attention, sandwich RMSNorm, BF16 tables)
@@ -234,13 +234,17 @@ def write_safetensors(path, items):
     return offset
 
 
+def _quench_version():
+    return (Path(__file__).resolve().parents[1] / "VERSION").read_text().strip()
+
+
 def _adaptive_damp(damp, k, tokens):
     """Scale Hessian ridge up when token count is below 2*K to avoid rank-deficiency overfit."""
     ratio = float(k) / float(max(tokens, 1))
     return max(float(damp), 0.05 * ratio)
 
 
-def _quantize_linear_v2(w, x_q, x_fp, bits, group, half, damp=0.05,
+def _quantize_linear(w, x_q, x_fp, bits, group, half, damp=0.05,
                         steps=8, use_gptq=True, cd_sweeps=2, refit_tables=True,
                         compensate=False):
     """Quantize [N, K] weight under full Hessian H_q with optional W_eff compensation."""
@@ -341,7 +345,7 @@ def _validate_lfm3_quant(bits, embed_bits, group):
 def quantize_lfm3(source, target, sequences, bits=4, embed_bits=8, group=32,
                   use_awq=False, use_gptq=True, cd_sweeps=2, sequential=False,
                   damp=0.05, verbose=True):
-    """Convert an LFM3-VL BF16 checkpoint to Quench4 v2 MLX affine format."""
+    """Convert an LFM3-VL BF16 checkpoint to Quench4 MLX affine format."""
     _validate_lfm3_quant(bits, embed_bits, group)
     source, target = Path(source), Path(target)
     cfg = json.loads((source / "config.json").read_bytes())
@@ -414,7 +418,7 @@ def quantize_lfm3(source, target, sequences, bits=4, embed_bits=8, group=32,
                 in_fp_s = in_fp
                 xn_q_s = xn_q
 
-            q_in, s_in, b_in, w_in_hat = _quantize_linear_v2(
+            q_in, s_in, b_in, w_in_hat = _quantize_linear(
                 w_in, in_q, in_fp_s, bits, group, half,
                 damp=damp, use_gptq=use_gptq, cd_sweeps=cd_sweeps, compensate=sequential)
             store_quant(f"{dp}conv.in_proj", q_in, s_in, b_in, bits)
@@ -425,7 +429,7 @@ def quantize_lfm3(source, target, sequences, bits=4, embed_bits=8, group=32,
 
             # Run quantized conv to get exact input distribution for conv.out_proj
             _, _, out_q_in = _lfm3_conv_forward(xn_q_s, w_in_hat, w_conv, w_out)
-            q_out, s_out, b_out, w_out_hat = _quantize_linear_v2(
+            q_out, s_out, b_out, w_out_hat = _quantize_linear(
                 w_out, out_q_in, out_fp, bits, group, half,
                 damp=damp, use_gptq=use_gptq, cd_sweeps=cd_sweeps, compensate=sequential)
             store_quant(f"{dp}conv.out_proj", q_out, s_out, b_out, bits)
@@ -478,7 +482,7 @@ def quantize_lfm3(source, target, sequences, bits=4, embed_bits=8, group=32,
 
             _, _, o_q_in = _lfm3_attn_forward(
                 xn_q_s, wq_h, wk_h, wv_h, wg_h, wo, qn, kn, tc, kind)
-            qo, so, bo, wo_h = _quantize_linear_v2(
+            qo, so, bo, wo_h = _quantize_linear(
                 wo, o_q_in, o_fp, bits, group, half,
                 damp=damp, use_gptq=use_gptq, cd_sweeps=cd_sweeps, compensate=sequential)
             store_quant(f"{dp}self_attn.o_proj", qo, so, bo, bits)
@@ -533,7 +537,7 @@ def quantize_lfm3(source, target, sequences, bits=4, embed_bits=8, group=32,
         w3_h = dequantize_affine(q3, s3, b3, bits, group=group, half=half)
 
         _, _, d_in_q = _lfm3_ffn_forward(fn_q_s, w1_h, w3_h, w2)
-        q2, s2, b2, w2_h = _quantize_linear_v2(
+        q2, s2, b2, w2_h = _quantize_linear(
             w2, d_in_q, d_in_fp_s, bits, group, half,
             damp=damp, use_gptq=use_gptq, cd_sweeps=cd_sweeps, compensate=sequential)
         store_quant(f"{dp}feed_forward.w2", q2, s2, b2, bits)
@@ -565,17 +569,18 @@ def quantize_lfm3(source, target, sequences, bits=4, embed_bits=8, group=32,
         if src_f.is_file():
             shutil.copyfile(src_f, target / fn)
     (target / "quench_quant.json").write_text(json.dumps(dict(
-        version=2, base_model=source.name, bits=bits, embed_bits=embed_bits, group_size=group,
-        tables=tbl_dtype, awq=use_awq, gptq=use_gptq, cd_sweeps=cd_sweeps, sequential=sequential,
-        damp=damp, calibration_tokens=sum(len(s) for s in sequences)), indent=2) + "\n")
+        quench_version=_quench_version(), base_model=source.name, bits=bits, embed_bits=embed_bits,
+        group_size=group, tables=tbl_dtype, awq=use_awq, gptq=use_gptq, cd_sweeps=cd_sweeps,
+        sequential=sequential, damp=damp,
+        calibration_tokens=sum(len(s) for s in sequences)), indent=2) + "\n")
     if verbose:
-        print(f"Wrote Quench4 v2 LFM3 checkpoint to {target}", flush=True)
+        print(f"Wrote Quench4 LFM3 checkpoint to {target}", flush=True)
 
 
 def quantize_gqa_dense(source, target, sequences, bits=4, embed_bits=8, head_bits=8,
                        group=64, half=True, use_awq=True, use_gptq=True, cd_sweeps=2,
                        sequential=False, damp=0.05, verbose=True):
-    """Convert a standard Llama/Qwen3 dense GQA BF16 checkpoint to Quench4 v2."""
+    """Convert a standard Llama/Qwen3 dense GQA BF16 checkpoint to Quench4."""
     source, target = Path(source), Path(target)
     cfg = json.loads((source / "config.json").read_bytes())
     reader = SafeTensorsIndex(source)
@@ -674,7 +679,7 @@ def quantize_gqa_dense(source, target, sequences, bits=4, embed_bits=8, head_bit
             hats.append(dequantize_affine(qq, sq, bq, bits, group=group, half=half))
         wq_h, wk_h, wv_h = hats
         _, _, o_q_in = attn_pass(xn_q_s, wq_h, wk_h, wv_h, wo)
-        qo, so, bo, wo_h = _quantize_linear_v2(
+        qo, so, bo, wo_h = _quantize_linear(
             wo, o_q_in, o_fp, bits, group, half,
             damp=damp, use_gptq=use_gptq, cd_sweeps=cd_sweeps, compensate=sequential)
         store_quant(f"{lp}self_attn.o_proj", qo, so, bo, bits)
@@ -719,7 +724,7 @@ def quantize_gqa_dense(source, target, sequences, bits=4, embed_bits=8, head_bit
         wg_h = dequantize_affine(qg, sg, bg, bits, group=group, half=half)
         wu_h = dequantize_affine(qu, su, bu, bits, group=group, half=half)
         _, _, d_q_in = _lfm3_ffn_forward(mn_q_s, wg_h, wu_h, wd)
-        qd, sd, bd, wd_h = _quantize_linear_v2(
+        qd, sd, bd, wd_h = _quantize_linear(
             wd, d_q_in, d_fp_s, bits, group, half,
             damp=damp, use_gptq=use_gptq, cd_sweeps=cd_sweeps, compensate=sequential)
         store_quant(f"{lp}mlp.down_proj", qd, sd, bd, bits)
@@ -735,7 +740,7 @@ def quantize_gqa_dense(source, target, sequences, bits=4, embed_bits=8, head_bit
         wh = reader.read_f32("lm_head.weight")
         hn_fp = np.vstack([rms_norm(s, fn, eps) for s in x_fp])
         hn_q = np.vstack([rms_norm(s, fn, eps) for s in x_q])
-        qh, sh, bh, _ = _quantize_linear_v2(
+        qh, sh, bh, _ = _quantize_linear(
             wh, hn_q, hn_fp if sequential else None, head_bits, group, half,
             damp=damp, use_gptq=use_gptq, cd_sweeps=cd_sweeps, compensate=sequential)
         store_quant("lm_head", qh, sh, bh, head_bits)

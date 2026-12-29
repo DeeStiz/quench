@@ -1,6 +1,6 @@
 # LFM3-VL
 
-Liquid's LFM3-VL-2B is a small vision-language model: a 24-layer text decoder that mixes gated short convolutions with attention, and a 14-layer image tower. Quench runs the original BF16 checkpoint and MLX affine exports (4- or 8-bit in groups of 32, 64 or 128, including [Quench4 v2](quench4.md#quench4-v2-offline-quantizer-toolsquench_quantizepy)), drafts with the matching DFlash2 model and reads inline images.
+Liquid's LFM3-VL-2B is a small vision-language model: a 24-layer text decoder that mixes gated short convolutions with attention, and a 14-layer image tower. Quench runs the original BF16 checkpoint and MLX affine exports (4- or 8-bit in groups of 32, 64 or 128, including [Quench4](quench4.md#quench4-offline-quantizer-toolsquench_quantizepy)), drafts with the matching DFlash2 model and reads inline images.
 
 | Checkpoint | Size | Use |
 | --- | --- | --- |

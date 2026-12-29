@@ -96,7 +96,7 @@ Verified on the 48 GiB M5 Max (`tests/exl3_gpu_test.py`) across `stages.metallib
 | MoE 256 rows (`2048` slots, 256E) `2048×512` 4.0 bpw (`exl3_expert_*_grouped`) | 3.728 ms | 2.126 ms | **1.75×** |
 | Plain F16 `2048×4096` `r=512` (`decoder_f16_linear_nax`) | 2.147 ms | 0.321 ms | **6.69×** |
 
-## Quench4 v2 offline quantizer (ActOrder GPTQ, CDQuant, AWQ, g32/g128)
+## Quench4 offline quantizer (ActOrder GPTQ, CDQuant, AWQ, g32/g128)
 
 Extended `tools/affine_fit.{c,py}` with group sizes `32`/`64`/`128`, non-uniform 4-bit LUT fitting, multithreaded `pthread` full-Hessian ActOrder GPTQ (`affine_gptq_rows`), multi-sweep coordinate-descent refinement (`affine_cd_rows`, CDQuant), and zero-overhead AWQ scale search/folding (`awq_search_scales`, `fold_norm_scales`, `fold_up_down_scales`), plus `tools/quench_quantize.py` for end-to-end LFM3-VL and standard GQA BF16 checkpoints.
 
@@ -106,7 +106,7 @@ Evaluated on the 48 GiB M5 Max (`build/stream_cli` + `build/quench-generate --no
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `LFM3-VL-2B` (BF16 ref) | 0.00000 | 0.00000 / 0.00000 / 0.00000 | 12.933 | 192/192 (100.0%) | — | — |
 | `LFM3-VL-2B-MLX-4bit` (stock) | 0.08055 | 0.05462 / 0.09455 / 0.09248 | 14.287 | 166/192 (86.5%) | 150/163 (41 blocks) | 565.2 tok/s |
-| `LFM3-VL-2B-Quench4` (v2, `g32`) | **0.06049** (−24.9%) | **0.04801 / 0.06275 / 0.07069** | **13.943** | 162/192 (84.4%) | **157/162** (34 blocks) | **687.1 tok/s** (1.22×) |
+| `LFM3-VL-2B-Quench4` (`0.4.1`, `g32`) | **0.06049** (−24.9%) | **0.04801 / 0.06275 / 0.07069** | **13.943** | 162/192 (84.4%) | **157/162** (34 blocks) | **687.1 tok/s** (1.22×) |
 
 - **Tried and gated (`--compensate` least-squares `W_eff`):** On ~2K calibration tokens (`T < K` for `6144`-wide FFN projections), fitting `W_eff = W (X_fp^T X_q) H_q^{-1}` severely overfit the calibration corpus (`rel_rmse` on held-out sequences and KL degraded). Disabled by default (`--compensate` opt-in, gated on `T >= 4 * K` with adaptive ridge damping `max(damp, 0.05 * K / T)`). AWQ channel folding is also opt-in for BF16 scale tables (default on for F16 tables).
 

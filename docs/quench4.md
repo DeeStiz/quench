@@ -148,7 +148,7 @@ measures the full result and lists the limits of the evaluation. For
 scored questions and multi-turn calls, see the [answer and tool
 checks](experiments.md#glimmer-answer-choices-and-tools).
 
-## Quench4 v2 offline quantizer (`tools/quench_quantize.py`)
+## Quench4 offline quantizer (`tools/quench_quantize.py`)
 
 [`tools/quench_quantize.py`](../tools/quench_quantize.py) extends Quench4
 beyond Muse Glimmer to **LFM3-VL** and **standard GQA** (Llama/Qwen3-style)
@@ -167,5 +167,5 @@ BF16 checkpoints. [`tools/affine_fit.c`](../tools/affine_fit.c) and
   and gated on `T >= 4 * K`).
 
 Run `make affine-fit-test` (portable) and `make muse-glimmer-quantize-test`
-to verify the fitter and quantizer. See [the LFM3-VL-2B-Quench4 evaluation](experiments.md#quench4-v2-offline-quantizer-actorder-gptq-cdquant-awq-g32g128)
+to verify the fitter and quantizer. See [the LFM3-VL-2B-Quench4 evaluation](experiments.md#quench4-offline-quantizer-actorder-gptq-cdquant-awq-g32g128)
 (−24.9% held-out KL and 1.22× DFlash2 decode speed vs stock 4-bit).

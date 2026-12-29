@@ -52,7 +52,8 @@ seed() {
 	esac
 }
 
-brew tap-new --no-git "$tap" >/dev/null
+# Match DeeStiz/homebrew-tap (GitHub Releases, no GitHub Packages attestations).
+brew tap-new --no-git --github-releases "$tap" >/dev/null
 tapped=$(brew --repository "$tap")/Formula/quench.rb
 cp "$formula" "$tapped"
 brew trust --tap "$tap" >/dev/null
