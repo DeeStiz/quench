@@ -138,7 +138,31 @@ Counts only: no reply was timed under another rule. One model and scripted sessi
 
 **Dropped: Inkling-2's `Old_Support/` files.** They name another architecture (`inkling2`) and have other settings. The current files and `Mainline_Support/` use `inkling2_loop`, so a second table would only serve old downloads.
 
-Not run: the 12B, 26B-A4B and E4B files, a server session, and any file on an M1 to M4.
+Not run on an M1 to M4.
+
+### The other Gemma 4 sizes from GGUF
+
+On December 29, 2026 the `Q4_K_M` files of the E4B, 12B and 31B and the `UD-Q4_K_M` file of the 26B-A4B ran on the live server (`47588f8b`, 48 GiB M5 Max, temperature 0, BF16 cache). It was the first run of a 31B on real weights in any format. Each file and, except for the 31B, a 4-bit MLX model answered the same questions: 15 lookups in a list of 159 lines, and eight short questions. All four files also made a tool call, used its result and reused a 1,823-ID prefix.
+
+| | Lookups, GGUF / MLX | Questions, GGUF / MLX |
+| --- | ---: | ---: |
+| E4B | 15 / 15 | 7 / 7 |
+| 12B | 15 / 15 | 8 / 7 |
+| 26B-A4B | 15 / 15 | 8 / 8 |
+| 31B | 15 / not run | 8 / not run |
+
+The missed question asks for a word spelled backwards. In a second turn the 12B named the wrong colour for one line, with and without the cache, and so did its MLX model. These are checks that the files work. Their logits were not compared with a 32-bit reference, as those of the E2B were.
+
+**Speed.** Medians of three replies of up to 256 IDs, and one prompt of 3,620 or 3,624 IDs, on the server while other work ran on the Mac. The 31B is one reply of 320 IDs and a prompt of 1,833.
+
+| | IDs/s, GGUF | IDs/s, MLX | First ID, GGUF | First ID, MLX |
+| --- | ---: | ---: | ---: | ---: |
+| E4B | 94.9 | 101.7 | 0.99 s | 1.19 s |
+| 12B | 45.3 | 59.9 | 2.76 s | 2.81 s |
+| 26B-A4B | 86.5 | 131.1 | 1.01 s | 1.16 s |
+| 31B | 19.6 | | 4.81 s | |
+
+GGUF files decode more slowly because the [decode kernels](google-models.md#decode-kernels) take MLX's formats only (`gemma4_step_formats`). Other weights use the kernels of a short prompt, which round and pass over the row more often.
 
 ## MTP drafts from NemoChonk's own head
 
