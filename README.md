@@ -21,7 +21,7 @@ Qwen3.5 4B on the same Mac, shown at real speed and including the time to load t
 
 ## Quickstart
 
-You need an Apple silicon Mac with macOS 26.2 or later. Quench is tested on an M5 Max with macOS 27. M2 to M4 and macOS 26 should work but are [unverified](docs/hardware.md). On an M1 Max with macOS 27, 0.3.0 gave wrong output. 0.3.5 [gives the right output](docs/hardware.md) at every prompt chunk tested and reads 2,048 tokens in 3 s. If you have one of these Macs, [a 15-minute test](docs/testing-other-macs.md) would tell us.
+You need an Apple silicon Mac with macOS 26.2 or later. Quench is tested on an M5 Max with macOS 27. M2 to M4 and macOS 26 should work but are [unverified](docs/hardware.md). An M1 Max with macOS 27 [gives the right output](docs/hardware.md) and reads 2,048 Qwen4 tokens in 3 s (last tested on 0.3.5). If you have one of these Macs, [a 15-minute test](docs/testing-other-macs.md) would tell us.
 
 **1. Install it** with [Homebrew](https://brew.sh), together with `hf`, which downloads models from Hugging Face. Homebrew asks once whether you trust a formula from outside its own collection.
 
@@ -170,7 +170,7 @@ The programs are in `build/`, so type `build/quench` where the steps above say `
 | Mac | Metal 4 engine status | Notes |
 | --- | --- | --- |
 | **M5** | Supported | Verified and measured on a 48 GiB M5 Max with macOS 27. |
-| **M1** | Unverified | On an M1 Max with macOS 27, 0.3.0 gave [wrong output](https://github.com/DeeStiz/quench/issues/51#issuecomment-8015445618). 0.3.4 gives the right output at every prompt chunk tested: 4, 5, 9, 512 and 2,048. With [32 GPU cores](https://github.com/DeeStiz/quench/issues/51#issuecomment-8040868788) Qwen4 35B reads 512 tokens in 1.2 s and 2,048 in 5.4 s, and replies come at 58–61 tokens/s without drafts. On 0.3.3 those prompts took 10 s and 24 s. With [24 cores](https://github.com/DeeStiz/quench/issues/51#issuecomment-8041412159) it is 1.4 s, 7.2 s and 50–51 tokens/s. That Mac also gave right answers with Muse Glimmer 30B, but needed [310 s for 16,120 tokens](https://github.com/DeeStiz/quench/issues/51#issuecomment-8042694125). 0.3.5 has faster attention kernels for both models. The 32-core Mac now reads 2,048 Qwen4 tokens in [3.0 s](https://github.com/DeeStiz/quench/issues/51#issuecomment-8046982225) and 512 in 1.0 s, the 24-core one in [4.2 and 1.2 s](https://github.com/DeeStiz/quench/issues/51#issuecomment-8052262874), and that Mac reads the Glimmer prompt in 152 s. On 0.3.6 it wrote two Glimmer replies at [42 and 59 tokens/s](https://github.com/DeeStiz/quench/issues/51#issuecomment-8093061630). Nobody has reported on another M1 chip. |
+| **M1** | Unverified | Two M1 Max Macs with macOS 27 give the right output. Last tested on 0.3.5, Qwen4 35B reads 2,048 tokens in [3.0 s](https://github.com/DeeStiz/quench/issues/51#issuecomment-8046982225) with 32 GPU cores and [4.2 s](https://github.com/DeeStiz/quench/issues/51#issuecomment-8052262874) with 24. Muse Glimmer 30B wrote two replies at [42 and 59 tokens/s](https://github.com/DeeStiz/quench/issues/51#issuecomment-8093061630) on the 24-core Mac, last tested on 0.3.6. Nobody has reported on another M1 chip. See [the reports](docs/hardware.md). |
 | **M2 – M4** | Expected to work, unverified | Apple documents all required Metal features from M1; untested here. |
 | **M6+** | Expected to work, unverified | Accepted on capability checks; untested here. |
 | **Intel** | Not supported | Requires Apple Silicon GPU with Metal 4. |
