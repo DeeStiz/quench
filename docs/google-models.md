@@ -203,7 +203,7 @@ hf download unsloth/gemma-4-E4B-it-GGUF mtp-gemma-4-E4B-it.gguf --local-dir "$di
 build/quench serve "$dir"
 ```
 
-Either form works with either kind of target. `--dflash DIR` takes a folder with Google's `model.safetensors` and `config.json`, a folder with the GGUF file, or a model's `companions` folder, where an [image projector](#image-projectors-for-gguf) may lie beside it. `quench serve` and `quench run` look in the model's `companions` folder first, then among the installed models. A draft for another size is refused with the reason. `/v1/models` reports `draft_mode: "mtp"`.
+Either form works with either kind of target. `--dflash DIR` takes a folder with Google's `model.safetensors` and `config.json`, a folder with the GGUF file, or a model's `companions` folder, where an [image projector](#image-projectors-for-gguf) may lie beside it. `quench serve` and `quench run` look in the model's `companions` folder first, then among the installed models. A server started with `--models-dir` uses the one in the `companions` folder of a model it finds there, for the sizes and formats marked yes below. A draft for another size is refused with the reason. `/v1/models` reports `draft_mode: "mtp"`.
 
 **What you gain.** Tokens per second on a 48 GiB M5 Max over two to four prompts (a review of a long document, code, prose and math with thinking), without drafts and with the draft model and copies:
 

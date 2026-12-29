@@ -10,7 +10,7 @@ import sys
 import tempfile
 import time
 
-from chat_grammar_test import TEMPLATE, write_tokenizer
+from chat_grammar_test import TEMPLATE, write_gemma, write_tokenizer
 import model_plan_test as mp  # takes argv[1], skips adapter checks for tiny weights
 from server_queue_http_test import Server, chat, write_model
 
@@ -368,6 +368,34 @@ def nemo_heads(base):
             assert {"mtp", "prefix_reuse", "parking"} <= caps[name], caps
 
 
+def gemma_drafts(base):
+    """A Gemma 4 found in the folder drafts with the model in its companions, where that is the default."""
+    primary, root = base / "primary", base / "models"
+    checkpoint(primary)
+    for name, size, companion in (("gguf", "E2B", "E2B"), ("gguf-alone", "E2B", None),
+                                  ("gguf-other-size", "E2B", "E4B"), ("mlx", "E2B", "E2B")):
+        if name == "mlx":
+            mp.write_model(root / name, *mp.gemma4_release(size, {"group_size": 64, "bits": 4}, lambda module: 4))
+        else:
+            mp.write_gemma4_gguf(root / name, size)
+        config = root / name / "config.json"
+        kept = config.read_text() if config.exists() else None
+        write_gemma(root / name, True)
+        config.write_text(kept) if kept else config.unlink()
+        if companion:
+            mp.write_model(root / name / "companions", *mp.gemma4_draft(companion))
+    out = subprocess.run([mp.RUNNER, primary, "--models-dir", str(root), "--plan", "--plan-memory-gib", "48",
+                          "--plan-gpu-family", "10"], check=True, capture_output=True, text=True).stdout
+    rows = {m["id"]: m for m in json.loads(out)["models"] if m["role"] == "discovered"}
+    drafts = {name: m["drafts"] for name, m in rows.items()}
+    assert drafts == {"gguf": "mtp", "gguf-alone": "copy", "gguf-other-size": "copy", "mlx": "copy"}, drafts
+    assert rows["gguf"]["draft_weights"] and not rows["gguf-alone"]["draft_weights"], rows
+    with Server(mp.RUNNER, primary, "--models-dir", str(root)) as server:
+        listed = {m["id"]: m["quench"] for m in server.get("/v1/models")[1]["data"]}
+        assert listed["gguf"].get("dflash_max_rows") == 8, listed["gguf"]
+        assert "dflash_max_rows" not in listed["gguf-alone"], listed["gguf-alone"]
+
+
 def thinking(base):
     """The options of models that aren't open, and what a chat does with an effort."""
     primary = base / "primary"
@@ -419,4 +447,6 @@ if __name__ == "__main__":
         thinking(Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:
         nemo_heads(Path(tmp))
+    with tempfile.TemporaryDirectory() as tmp:
+        gemma_drafts(Path(tmp).resolve())
     print("Directory discovery, OpenCode catalog, queue and model switches passed")

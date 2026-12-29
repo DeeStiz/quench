@@ -1,6 +1,7 @@
 // On-demand discovery for the chat server. No directory names come from HTTP.
 #include "server_catalog.h"
 #include "chat.h"
+#include "gemma4_draft.h"
 #include "gguf_model.h"
 #include "nemochonk_mtp.h"
 
@@ -174,6 +175,34 @@ int qs_nemo_head(qd_arch arch, const char *directory, char *error, size_t size) 
   return nk_mtp_head(directory, error, size) ? -1 : 1;
 }
 
+// The draft in a Gemma 4 model's companions folder, where `quench serve` would
+// use it unasked too. Leaves the row alone when there is none or it does not fit.
+static void companion_draft(const qs_catalog *c, qs_model m, qs_entry *row) {
+  char path[PATH_MAX], settings[PATH_MAX];
+  struct stat st;
+  if (m.arch != QD_ARCH_GEMMA4 || !join(settings, m.directory, "config.json") ||
+      !join(path, m.directory, "companions") || lstat(path, &st) || !S_ISDIR(st.st_mode))
+    return;
+  json_t *config = qd_load_model_json(settings, 0, NULL);
+  const json_t *text = json_object_get(config, "text_config");
+  json_int_t hidden = json_integer_value(json_object_get(text ? text : config, "hidden_size"));
+  json_decref(config);
+  if (hidden <= 0 || hidden > UINT32_MAX ||
+      !gemma4_draft_by_default((uint32_t)hidden, qd_gguf_known(m.directory)))
+    return;
+  qs_model_plan plan;
+  qs_decision fit;
+  m.dflash_dir = path;
+  qs_plan_model(&m, c->hw, &plan);
+  if (!plan.planned)
+    return;
+  qs_decide(&plan, c->hw, 0, 0, 0, &fit);
+  if (fit.action != QS_LOAD)
+    return;
+  row->plan = plan;
+  strcpy(row->draft, path);
+}
+
 static int inspect(qs_catalog *c, const candidate *item, qs_entry *row) {
   qs_model m = c->defaults;
   m.directory = item->path;
@@ -204,6 +233,7 @@ static int inspect(qs_catalog *c, const candidate *item, qs_entry *row) {
   const char *backend = getenv("QUENCH_VISION_BACKEND");
   row->vision.metal = !backend || strcmp(backend, "cpu");
   strcpy(row->dir, m.directory);
+  companion_draft(c, m, row);
   row->stamp = item->stamp;
   return qs_checkpoint_current(row->dir, row->stamp);
 }
