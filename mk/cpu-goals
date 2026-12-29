@@ -112,6 +112,7 @@ nemochonk-mlx-test
 nemochonk-gguf-test
 nemochonk-mtp-test
 nemochonk-vision-file-test
+gemma-mmproj-test
 nemochonk-tokenizer-json-test
 nemochonk-embedding-test
 nemochonk-prefix-test

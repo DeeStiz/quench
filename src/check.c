@@ -6,6 +6,8 @@
 #include "docs_url.h"
 #include "gguf_model.h"
 #include "nemochonk_mtp.h"
+#include "gemma_media_memory.h"
+#include "gemma_mmproj.h"
 #include "nemochonk_vision_file.h"
 #ifdef __APPLE__
 #include "program_path.h"
@@ -284,6 +286,26 @@ static int unsupported(const char *dir, const char *reason, const qd_hardware *h
   return 3;
 }
 
+// What a Gemma 4 file can read besides text, as src/vision_adapter.c decides it.
+// planned: the plan has memory for it. note gets why a projector beside a GGUF
+// model isn't used.
+static uint32_t gemma_media(const char *dir, int planned, uint32_t caps, char *note, size_t size) {
+  int consolidated;
+  json_t *config = qd_load_model_config(dir, &consolidated, NULL, 0);
+  json_int_t hidden =
+      json_integer_value(json_object_get(json_object_get(config, "text_config"), "hidden_size"));
+  int own = json_object_get(config, "vision_config") != NULL;
+  json_decref(config);
+  if (!planned)
+    caps &= ~(uint32_t)QD_CAP_IMAGE;
+  if (!planned || hidden != GEM_WIDTH) // only the 12B's connector takes sound and video
+    caps &= ~(uint32_t)(QD_CAP_AUDIO | QD_CAP_VIDEO);
+  gemma_mmproj projector;
+  if (!own && !planned && gemma_mmproj_open(&projector, dir, (uint32_t)hidden, note, size) == 0)
+    gemma_mmproj_close(&projector), note[0] = 0;
+  return caps;
+}
+
 static void print_plan(const qd_memory_plan *p) {
   printf("  Engine: capacity %u, chunk %u, KV %s, drafts %s\n", p->capacity, p->chunk,
          qd_kv_display(p->kv_nvfp4), p->drafts);
@@ -296,6 +318,8 @@ static void print_plan(const qd_memory_plan *p) {
     printf("  Experts: %.2f of %.2f GiB in memory, included above; the others are read from the\n"
            "  SSD when they are needed (" QD_DOCS "ssd-experts.md)\n",
            (double)p->experts / GiB, (double)p->expert_all / GiB);
+  if (p->media)
+    printf("  Pictures: %.2f GiB while one is read, included above\n", (double)p->media / GiB);
   if (p->host_bytes)
     printf("  Read from disk as needed: %.2f GiB of memory-mapped tables\n",
            (double)p->host_bytes / GiB);
@@ -311,7 +335,7 @@ static void print_json(const char *dir, const qd_memory_plan *p, qd_fit fit,
                        const qd_hardware *hw, const qd_plan_options *o, json_t *variants) {
   const qd_model_family *f = qd_family(p->arch);
   json_t *out = json_pack(
-      "{s:b,s:s,s:s,s:I,s:I,s:s,s:s,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,"
+      "{s:b,s:s,s:s,s:I,s:I,s:s,s:s,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,"
       "s:s,s:s,s:s,s:s,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:{s:I,s:I,s:I,s:I,s:b,s:b,s:s}}",
       "supported", 1, "model", dir, "family", f ? f->name : "", "capacity",
       (json_int_t)p->capacity, "chunk", (json_int_t)p->chunk, "kv", qd_kv_name(p->kv_nvfp4),
@@ -319,8 +343,8 @@ static void print_json(const char *dir, const qd_memory_plan *p, qd_fit fit,
       (json_int_t)p->weight_copies, "weight_duplicates", (json_int_t)p->weight_duplicates,
       "weight_buffers", (json_int_t)p->weight_buffers,
       "draft_weights", (json_int_t)p->draft_weights, "state", (json_int_t)p->state, "kv_bytes",
-      (json_int_t)p->kv, "scratch", (json_int_t)p->scratch, "total", (json_int_t)p->total,
-      "per_position", (json_int_t)p->per_position, "largest_buffer",
+      (json_int_t)p->kv, "scratch", (json_int_t)p->scratch, "media",
+      (json_int_t)p->media, "total", (json_int_t)p->total, "per_position", (json_int_t)p->per_position, "largest_buffer",
       (json_int_t)p->largest_buffer, "host_bytes", (json_int_t)p->host_bytes, "disk_bytes",
       (json_int_t)p->disk_bytes, "fit", qd_fit_name(fit), "gpu",
       qd_gpu_status_name(gpu->status), "gpu_generation", gpu->generation, "gpu_summary",
@@ -615,6 +639,7 @@ int quench_check_main(int argc, char **argv) {
   } else {
     const qd_model_family *f = qd_family(p.arch);
     uint32_t caps_bits = qd_capabilities(p.arch);
+    char media_note[1024] = "";
     if (p.arch == QD_ARCH_QWEN35 || p.arch == QD_ARCH_QWEN4) {
       int consolidated;
       json_t *cfg = qd_load_model_config(dir, &consolidated, NULL, 0);
@@ -625,13 +650,7 @@ int quench_check_main(int argc, char **argv) {
       json_decref(cfg);
     }
     if (p.arch == QD_ARCH_GEMMA4) {
-      // No connector for the encoders of E2B and E4B (src/vision_adapter.c).
-      int consolidated;
-      json_t *cfg = qd_load_model_config(dir, &consolidated, NULL, 0);
-      if (json_integer_value(json_object_get(json_object_get(cfg, "text_config"),
-                                             "hidden_size_per_layer_input")) > 0)
-        caps_bits &= ~(uint32_t)(QD_CAP_IMAGE | QD_CAP_AUDIO | QD_CAP_VIDEO);
-      json_decref(cfg);
+      caps_bits = gemma_media(dir, p.media > 0, caps_bits, media_note, sizeof media_note);
     }
     if (m5) {
       int gguf = qd_nemochonk_gguf(dir);
@@ -640,11 +659,13 @@ int quench_check_main(int argc, char **argv) {
         caps_bits &= ~(uint32_t)QD_CAP_IMAGE;
       if (nk_mtp_head(dir, why, sizeof why))
         caps_bits &= ~(uint32_t)QD_CAP_MTP;
-    } else if (qd_gguf_known(dir))
+    } else if (p.arch != QD_ARCH_GEMMA4 && qd_gguf_known(dir))
       caps_bits &= ~(uint32_t)(QD_CAP_IMAGE | QD_CAP_AUDIO | QD_CAP_VIDEO);
     char caps[256];
     capability_list(caps_bits, caps, sizeof caps);
     printf("%s: %s\n  Can: %s\n", dir, f->display_name, caps);
+    if (media_note[0])
+      printf("  No pictures: %s\n", media_note);
     if (m5_variants)
       printf("  The engine runs converted checkpoints only\n"
              "  (" QD_DOCS "nemochonk.md#converted-checkpoint).\n"

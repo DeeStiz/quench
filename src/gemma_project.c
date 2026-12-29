@@ -1,7 +1,10 @@
 // Gemma 4 Unified has no separate tower. Normalize the raw 48x48 RGB
-// patches or 640-sample frames and project directly into language space.
+// patches or 640-sample frames and project directly into language space. With a
+// GGUF model, the weights are in the projector beside it.
 #define ACCELERATE_NEW_LAPACK
 #include "affine_load.h"
+#include "gemma_media_memory.h"
+#include "gemma_mmproj.h"
 #include "vision_input.h"
 #include "weight_read.h"
 #include <Accelerate/Accelerate.h>
@@ -11,7 +14,7 @@
 #include <stdlib.h>
 #include <unistd.h>
 
-enum { H = 3840, P = 48 * 48 * 3, A = 640 };
+enum { H = GEM_WIDTH, P = GEM_PIXELS, A = GEM_SAMPLES };
 typedef struct {
   float *ln1, *b1, *ln2, *b2, *ln3, *b3, *pos, *bias, *patch, *vision, *audio;
 } projector;
@@ -88,6 +91,29 @@ static int load(const qd_checkpoint *ck, projector *p, int audio, int visual) {
          vector(ck, "pos_embedding", 1120, FIELD(pos));
 #undef FIELD
 }
+static float *stored(const gemma_mmproj *file, const char *name, size_t count) {
+  float *x = malloc(count * sizeof *x);
+  if (x && gemma_mmproj_read(file, name, 0, count, x)) {
+    free(x);
+    x = NULL;
+  }
+  return x;
+}
+static int load_mmproj(const gemma_mmproj *file, projector *p, int audio, int visual) {
+  if (audio && !(p->audio = stored(file, "embed_audio.embedding_projection.weight", (size_t)A * H)))
+    return -1;
+  return visual &&
+         (!(p->patch = stored(file, "vision_embedder.patch_dense.weight", (size_t)P * H)) ||
+          !(p->vision = stored(file, "embed_vision.embedding_projection.weight", (size_t)H * H)) ||
+          !(p->bias = stored(file, "vision_embedder.patch_dense.bias", H)) ||
+          !(p->ln1 = stored(file, "vision_embedder.patch_ln1.weight", P)) ||
+          !(p->b1 = stored(file, "vision_embedder.patch_ln1.bias", P)) ||
+          !(p->ln2 = stored(file, "vision_embedder.patch_ln2.weight", H)) ||
+          !(p->b2 = stored(file, "vision_embedder.patch_ln2.bias", H)) ||
+          !(p->ln3 = stored(file, "vision_embedder.pos_norm.weight", H)) ||
+          !(p->b3 = stored(file, "vision_embedder.pos_norm.bias", H)) ||
+          !(p->pos = stored(file, "vision_embedder.pos_embedding", (size_t)2 * GEM_POSITIONS * H)));
+}
 int qv_gemma_weights(const qv_connector *c, const qd_checkpoint *ck) {
   return c->out == H && !load(ck, NULL, 1, 1);
 }
@@ -112,7 +138,7 @@ static void linear(float *x, float *w, float *out, int n, int width) {
   cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, n, H, width, 1, x, width,
               w, width, 0, out, H);
 }
-int qv_gemma_project(const char *dir, qv_prompt *v, const uint32_t *ids,
+int qv_gemma_project(const qv_connector *c, const char *dir, qv_prompt *v, const uint32_t *ids,
                      void **raw, char *error, size_t size) {
   int audio = 0, visual = 0, rc = -1;
   projector p = {0};
@@ -122,19 +148,28 @@ int qv_gemma_project(const char *dir, qv_prompt *v, const uint32_t *ids,
     else
       visual = 1;
   }
-  qd_checkpoint *ck = qd_checkpoint_open(dir, error, size);
-  if (!ck)
-    return -1;
-  int invalid = load(ck, &p, audio, visual);
-  qd_checkpoint_close(ck);
-  float *x = malloc(750 * P * sizeof(float)),
-        *y = malloc(750 * H * sizeof(float));
+  int invalid;
+  if (c->mmproj) {
+    gemma_mmproj file;
+    if (gemma_mmproj_open(&file, dir, H, error, size))
+      return -1;
+    invalid = load_mmproj(&file, &p, audio, visual);
+    gemma_mmproj_close(&file);
+  } else {
+    qd_checkpoint *ck = qd_checkpoint_open(dir, error, size);
+    if (!ck)
+      return -1;
+    invalid = load(ck, &p, audio, visual);
+    qd_checkpoint_close(ck);
+  }
+  float *x = malloc((size_t)GEM_ROWS * P * sizeof(float)),
+        *y = malloc((size_t)GEM_ROWS * H * sizeof(float));
   if (invalid || !x || !y)
     goto done;
   for (uint32_t k = 0; k < v->count; k++) {
     qv_image *im = v->images + k;
     int n = im->height * im->width;
-    if (n <= 0 || n > 750)
+    if (n <= 0 || n > GEM_ROWS)
       goto done;
     if (ids[im->start] == GEM_AUDIO) {
       memcpy(x, raw[k], (size_t)n * A * sizeof(float));
@@ -149,8 +184,8 @@ int qv_gemma_project(const char *dir, qv_prompt *v, const uint32_t *ids,
         for (int j = 0; j < 48; j++)
           for (int u = 0; u < 48; u++) {
             int at = 4 * ((i / w * 48 + j) * w * 48 + i % w * 48 + u);
-            for (int c = 0; c < 3; c++)
-              row[(j * 48 + u) * 3 + c] = pixels[at + c] / 255.f;
+            for (int rgb = 0; rgb < 3; rgb++)
+              row[(j * 48 + u) * 3 + rgb] = pixels[at + rgb] / 255.f;
           }
         normalize(row, P, p.ln1, p.b1);
       }

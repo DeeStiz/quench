@@ -4,6 +4,8 @@
 #include "gemma4_config.h"
 #include "verify_width.h"
 #include "gemma4_scratch.h"
+#include "gemma_media_memory.h"
+#include "gemma_mmproj.h"
 #include "model_plan_internal.h"
 
 #include <stdlib.h>
@@ -31,6 +33,39 @@ static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
     if (gemma4_is_table(qd_checkpoint_tensor(s->checkpoint, i)->name))
       p->host_bytes += qd_checkpoint_tensor(s->checkpoint, i)->bytes;
   return 0;
+}
+
+// What reading the longest input takes: with the encoder in the checkpoint, or
+// for a GGUF model the one beside it. 0 for a model that only reads text.
+static uint64_t media(const qd_plan_source *s, uint32_t hidden) {
+  const json_t *v = json_object_get(s->config, "vision_config");
+  uint64_t width = qd_plan_uint(v, "hidden_size", 0), heads = qd_plan_uint(v, "num_attention_heads", 0),
+           ff = qd_plan_uint(v, "intermediate_size", 0);
+  int unified = qd_plan_uint(v, "mm_embed_dim", 0) == GEM_WIDTH, found = 0;
+  if (!v) {
+    gemma_mmproj p;
+    if (gemma_mmproj_open(&p, s->directory, hidden, NULL, 0))
+      return 0;
+    width = (uint64_t)p.width, ff = (uint64_t)p.ff, heads = p.head ? (uint64_t)(p.width / p.head) : 0;
+    unified = p.unified;
+    gemma_mmproj_close(&p);
+  } else {
+    for (uint32_t i = 0; i < qd_checkpoint_count(s->checkpoint) && !found; ++i)
+      found = !strcmp(qd_checkpoint_tensor(s->checkpoint, i)->name,
+                      "embed_vision.embedding_projection.weight");
+    if (!found)
+      return 0;
+  }
+  if (unified)
+    return gemma_project_bytes();
+  if (!heads || !width || width > 65536 || ff > 65536)
+    return 0; // the server takes no images for such a file
+  size_t bytes[G4V_BUFFERS];
+  uint64_t total = 0;
+  gemma4_vit_sizes(width, width / heads, ff, hidden, G4V_MAX_SOFT, bytes);
+  for (int i = 0; i < G4V_BUFFERS; ++i)
+    total += qd_pg(bytes[i]);
+  return total;
 }
 
 static void scratch(qd_memory_plan *p, uint64_t bytes) {
@@ -124,6 +159,7 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
     for (uint32_t i = 0; i < GEMMA4_MOE_SCRATCH; ++i)
       scratch(p, moe_bytes[i]);
   }
+  p->media = media(s, g.hidden);
   p->state += 1u << 20; // small buffers (measured residual)
   return 0;
 }

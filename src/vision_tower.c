@@ -43,9 +43,15 @@ const qd_tensor *qv_tower_find(const qd_checkpoint *ck, const char *name) {
 
 int qv_tower_load(qv_tower *t, const char *name, uint32_t rank,
                      uint64_t rows, uint64_t cols, uint64_t depth, float *dst) {
-  const qd_tensor *q = qv_tower_find(t->ck, name);
   size_t elems =
       (size_t)rows * (cols ? (size_t)cols : 1u) * (depth ? (size_t)depth : 1u);
+  if (t->file) {
+    if (!dst || !t->read(t->file, name, elems, dst))
+      return 0;
+    snprintf(t->error, t->error_size, "cannot read %s vision tensor %s", t->family, name);
+    return -1;
+  }
+  const qd_tensor *q = qv_tower_find(t->ck, name);
   if (!q || q->dtype != QD_TYPE_BF16 || q->rank != rank || q->rows != rows ||
       q->columns != cols || q->bytes != elems * 2u) {
     snprintf(t->error, t->error_size,
