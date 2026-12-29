@@ -1,6 +1,6 @@
 # ACE-Music-V1-Flash in Quench
 
-[Commit `a71bb64`](https://github.com/DeeStiz/quench/commit/a71bb64076e68f3dea99730d6704aed125cb391c) merged the experimental `build/quench-music` CLI. It connects a Qwen3.5 LM, [flow solver and timeline](ace-flow.md), [DiT](ace-dit.md) and [audio decoder](audio.md). The integrated CPU dry run passed. The [integrated GPU test](#validation-levels) passed and a short run exercised all three real checkpoints. There is no audio server route.
+[Commit `a71bb64`](https://github.com/DeeStiz/quench/commit/a71bb64076e68f3dea99730d6704aed125cb391c) merged the experimental `build/quench-music` CLI. It connects a Qwen3.5 LM, [flow solver and timeline](ace-flow.md), [DiT](ace-dit.md) and [audio decoder](audio.md). The integrated CPU dry run passed. The [integrated GPU test](#validation-levels) passed and a short run exercised all three real checkpoints. ACE-Music runs from the command line only and has no server route.
 
 For the latest real-weight evidence see [piano, drums and strings](archive/adapter-qualification.md#full-music-pipeline). Both speed options change samples and default to off. The drum render exceeded full scale even in FP32. Independent upstream comparison and listening on longer tracks are still open.
 
@@ -85,24 +85,24 @@ blocks (3x3 conv, 4x4 transposed conv, 1024 channels, snake activations), `outpu
 ## Module boundaries
 
 Reusable pieces live in their own files and register their kernels through
-`qd_register_signatures` (src/decode_graph.h); each module adds a `mk/<module>.mk` fragment.
+`qd_register_signatures` (`src/graph_ir.h`); each module adds a `mk/<module>.mk` fragment.
 Existing kernels keep their entry points and numerics; new shapes get new, parameterized entry
 points.
 
 | Layer | Files | Reused by |
 | --- | --- | --- |
 | Qwen3.5 hybrid block ops: BF16 linear, offset RMSNorm, partial RoPE, gated GQA attention (causal + bidirectional), parameterized GatedDeltaNet | `src/layer_ops.metal`, `src/layer_ops.{h,c}` | LM, DiT tower and text encoders |
-| Qwen3.5 LM adapter with optional loop sidecar (`QD_ARCH_QWEN35`), stage head restriction, hidden taps | `src/qwen35.{h,c}`, `src/qwen35_config.c` | plain Qwen3.5 checkpoints, ACE LM |
+| Qwen3.5 LM adapter with optional loop sidecar (`QD_ARCH_QWEN35`), stage head restriction, hidden taps | `src/qwen35.{h,c}`, `src/qwen35_config.c`, `src/qwen35_forward.{h,c}` | plain Qwen3.5/Qwen3.8/MoE, Dust 9B, Sabi-Noema LoopRes, ACE LM |
 | Stage session: one stage device that several components borrow (`qd_engine_open_in_session`) | `src/stage_session.{h,c}` | LM, DiT, decoder in one process |
 | ACE stage heads as engine head restrictions (plan, abc, music) | `src/ace_head.{h,c}` | ACE LM stages |
-| Flow matching: time schedules, Euler / AB3, APG and CFG guidance, seeded noise | `src/flow.{h,c}` | DiT, future diffusion models (image, video, audio) |
-| Audio DSP: conv / transposed conv, snake, iSTFT, overlap-add; WAV/PCM output | `src/audio_dsp.{h,c,metal}`, `src/audio_io.{h,c}` | ACE decoder, future vocoders and codecs |
+| Flow matching: time schedules, Euler / AB3, APG and CFG guidance, seeded noise | `src/flow.{h,c}` | DiT, FLUX.2 Klein (`quench-image`, `quench_image_lane.dylib`) |
+| Audio DSP: conv / transposed conv, snake, iSTFT, overlap-add; WAV/PCM output | `src/audio_dsp.{h,c,metal}`, `src/audio_io.{h,c}` | ACE decoder, `quench-speech`, `quench-tts`, `quench_voice_lane.dylib` |
 | CPU sampling over an engine's last-row logits (windowed penalty, temperature, top-k, top-p) | `src/logit_sampler.{h,c}` | any pipeline that samples on the host |
 | ACE components and pipeline: stage prompts and masks, plan YAML subset and DiT condition text (`ace_condition`), DiT, decoder, window schedule and PCM timeline (`ace_timeline`), `quench-music` CLI | `src/ace_*.{h,c}`, `src/music_main.c`, `mk/ace_music.mk` | ACE only |
 
 The token-in/token-out adapter boundary (`qd_adapter_ops`) carries only the language model. The
-DiT and the decoder are component APIs composed by the pipeline, not chat models; the chat
-server is untouched until a separate audio route is designed.
+DiT and the decoder are component APIs composed by the standalone music pipeline, separate from
+the server's speech and media lanes.
 
 ## One process, one stage device
 

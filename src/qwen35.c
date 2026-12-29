@@ -739,6 +739,10 @@ static int prefill(q35_engine *e, const uint32_t *ids, uint32_t count,
           if (got > r->shared)
             r->shared = got;
           r->reuse_source = QD_REUSE_PREFIX_DISK;
+        } else if (r->shared >= e->options.chunk && r->shared < disk_mark) {
+          // On a fork, checkpoint the last full chunk common to both
+          // branches. Do not shorten the lookup or split a prefill chunk.
+          disk_mark = (r->shared / e->options.chunk) * e->options.chunk;
         }
         r->park_s += now() - tp;
       }
@@ -1167,7 +1171,6 @@ static int q35_stream(qd_adapter *a, const qd_engine_request *q,
     e->f.vision = NULL;
     e->reusing = q->reuse && ts->reuse && !e->f.restricted && !e->f.tap_count;
     e->failed = 1;
-    qd_park_clear_live(&e->park);
     qd_park_turn_transfer(&e->park, stage_data, ts->device_state, ts->pos, 1);
     if (e->reusing)
       qd_park_adopt(&e->park, ts->ids, ts->prompt_count + ts->generated);

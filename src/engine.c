@@ -788,7 +788,7 @@ static int qwen4_stream(qd_adapter *a, const qd_engine_request *q,
     e->failed = 1;
     e->used = 1;
     if (q4_park_turn_restore(pk, ts->pos, ts->prompt_count + ts->max_tokens - 1u,
-                             ts->bank, ts->device_state))
+                             ts->bank, ts->device_state, q->reuse && ts->reuse))
       return fail(e->error, sizeof e->error, "cannot restore Qwen4 turn state");
     if (qd_decoder_start(d, ts->pos, ts->bank, ts->extra_history[0],
                          ts->extra_history[1]) ||

@@ -66,7 +66,7 @@ For custom Boolean descriptions, supply `criteria` keyed by `false` and `true`.
 - Quench accepts text or JSON state and 1–512 named questions. Every question
   needs `instructions`. Choice and score need 2–256 candidates. Choice follows
   object insertion order. Score follows array order.
-- The CPU limit is 4,096 tokens per rendered question (also at most 1 MiB
+- Both CPU and Metal backends enforce a 4,096-token limit per rendered question (also at most 1 MiB
   rendered and 1 MiB per HTTP request), including the full state, options and template. Overlong inputs
   fail before inference. NVIDIA specifies up to 131,072 tokens for this model.
 - The default layout is `state_sees_own_question`. To restrict state rows to

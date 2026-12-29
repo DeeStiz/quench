@@ -30,15 +30,17 @@ import time
 SOURCE_DISK = 5  # QD_REUSE_PREFIX_DISK
 
 
-def run_once(exe, open_cfg, req_cfg):
-    payload = json.dumps({"open": open_cfg}) + "\n" + json.dumps(req_cfg) + "\n" + json.dumps({"close": True}) + "\n"
+def run_once(exe, open_cfg, req_cfg, previous=None):
+    requests = [req_cfg] if previous is None else [previous, req_cfg]
+    payload = "".join(json.dumps(row) + "\n" for row in [{"open": open_cfg}, *requests, {"close": True}])
     proc = subprocess.run([str(exe)], input=payload, text=True, capture_output=True)
     if proc.returncode != 0:
         raise RuntimeError(f"stream_cli exited {proc.returncode}: {proc.stderr[-600:]}")
     lines = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
-    if len(lines) != 3 or not lines[0].get("opened") or "error" in lines[1]:
+    if (len(lines) != len(requests) + 2 or not lines[0].get("opened") or
+            any("error" in row for row in lines[1:-1])):
         raise RuntimeError(f"unexpected output: {lines} stderr={proc.stderr[-600:]}")
-    return lines[1]
+    return lines[-2]
 
 
 def make_prompt_ids(build_dir, model, count):
@@ -189,6 +191,24 @@ def main():
         ctrl = run_once(exe, base_open, req)
         assert ctrl["out"] == baseline["out"]
         assert ctrl["reused"] == 0
+
+        if args.subdir == "qwen35-v1" and expected_mark >= 2 * args.chunk:
+            # Both siblings fork within the second chunk, before the normal
+            # checkpoint. The second request teaches the store the boundary.
+            split = args.chunk + args.chunk // 2
+            siblings = []
+            for delta in (1, 2):
+                branch = ids.copy()
+                branch[split] = (ids[split] + delta) % 100
+                siblings.append(dict(req, ids=branch))
+            first, second = siblings
+            learned = run_once(exe, disk_open, first, previous=req)
+            assert learned["shared"] == split and learned["reused"] == 0, learned
+            assert learned["out"] == run_once(exe, base_open, first)["out"]
+            restored = run_once(exe, disk_open, second)
+            assert restored["source"] == SOURCE_DISK and restored["reused"] == args.chunk, restored
+            assert restored["out"] and restored["out"] == run_once(exe, base_open, second)["out"]
+            print(f"PASS sibling branches: shared={split}, restored={restored['reused']}")
 
     print(
         f"PASS {args.subdir} ({args.model.name}): "

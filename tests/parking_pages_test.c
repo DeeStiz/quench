@@ -160,18 +160,37 @@ static void test_turn_restore(qwen4_park_state *e) {
   q4_parked *q = save_before(e, 8, 0);
   assert(!q4_preserve_range(e, 2 * Q4_PAGE_IDS, N, NULL));
   assert(!q->host_pages);
+  ids[N - 1] = 10;
+  e->live = ids;
   e->live_len = N;
   e->live_ok = 1;
-  assert(!q4_park_turn_restore(e, len, end, 0, turn));
+  assert(!q4_park_turn_restore(e, len, end, 0, turn, 1));
   assert(!e->live_ok && !e->live_len);
   assert(heads[0][0] == 0xaa && heads[1][len - 1] == 0xaa && heads[0][len] == 3);
   assert(q->host_pages == 2);
+  q4_parked *second = NULL;
+  for (uint32_t i = 0; i < Q4_PARK_SLOTS; ++i)
+    if (e->parks[i].valid && &e->parks[i] != q)
+      second = &e->parks[i];
+  assert(second && second->host_pages == 2 && second->ids[N - 1] == 10);
   memset(heads[0], 0xbb, end); // the rest of the reply
   memset(heads[1], 0xbb, end);
+  assert(!q4_cache_transfer(e, second, N, Q4_RESTORE, NULL));
+  assert(heads[0][0] == 3 && heads[1][end - 1] == 5);
+  q4_drop_parked(second);
   assert(!q4_cache_transfer(e, q, N, Q4_RESTORE, NULL));
   before[2 * N - 1] = 8;
   assert(!memcmp(heads, before, sizeof heads));
   q4_drop_parked(q);
+  e->live_len = Q4_PARK_MIN - 1;
+  e->live_ok = 1;
+  assert(!q4_park_turn_restore(e, len, end, 0, turn, 1));
+  uint32_t count;
+  assert(q4_parked_total(e, NULL, NULL, &count) && count == 1);
+  for (uint32_t i = 0; i < Q4_PARK_SLOTS; ++i)
+    q4_drop_parked(&e->parks[i]);
+  e->live = NULL;
+  memcpy(heads, before, sizeof heads);
   free(turn);
   heads[1][N - 1] = 5;
   e->state_count = 0;

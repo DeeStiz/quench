@@ -369,7 +369,11 @@ size_t qd_park_turn_bytes(const qd_park_store *st, uint32_t rows) {
   return (st->rolling_bytes - head) + st->kv_bytes_per_row * rows;
 }
 
-void qd_park_turn_transfer(const qd_park_store *st, qd_stage_data_fn data_fn,
+void qd_park_turn_transfer(qd_park_store *st, qd_stage_data_fn data_fn,
                            unsigned char *buf, uint32_t rows, int restore) {
+  if (restore) {
+    park_live(st, data_fn);
+    qd_park_clear_live(st);
+  }
   transfer_state(st, data_fn, buf, rows, restore, 0);
 }

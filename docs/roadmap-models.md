@@ -33,7 +33,7 @@ Inspection of top-level `config.json` quantization blocks confirmed that recent 
 
 Muse Glimmer [runs these files](muse-glimmer.md#mlx-affine-checkpoints) since December 22, 2026. So do [Gemma 4](google-models.md#weight-formats) and [Qwen3.5](server-api.md#qwen35-weight-formats), and NemoChonk [opens its oQ4e file](nemochonk.md#mlx-files). To add them to another adapter:
 - Keep one `qd_affine` record per matrix instead of a single `(bits, group_size)` pair. `qd_affine_parse` in [`src/affine_format.h`](../src/affine_format.h) reads `quantization.<module>`, and `qd_affine_words` and `qd_affine_groups` give the shapes to check the tensors against.
-- Take the dispatch from `qd_affine_project`. It covers 4, 5, 6 and 8 bits in groups of 64 with BF16 or F16 scales. Groups of 32 and 128 and 3-bit codes are still refused. Above eight rows its kernels round differently from the row kernels, so use `qd_affine_rows` where a row must get the same bits as when it runs alone.
+- Take the dispatch from `qd_affine_project`. It covers 3, 4, 5, 6 and 8 bits in groups of 32, 64 or 128 with BF16 or F16 scales (and `lut4` where enabled). Above eight rows its kernels round differently from the row kernels, so use `qd_affine_rows` where a row must get the same bits as when it runs alone.
 - Copy tables on the CPU with `qd_affine_load` ([`src/affine_load.h`](../src/affine_load.h)), as Gemma's image and audio projections do.
 - Check logits against FP32 and greedy IDs against `mlx_lm`, as [`tests/affine_oracle.py`](../tests/affine_oracle.py) does for Gemma 4 and Qwen3.5. Without a file in a format, its `widen` command makes one from a 4-bit file with the same weights.
 
@@ -125,7 +125,7 @@ The gates are `loop_region_gate_1_0` and `loop_region_gate_1_1`.
 
 ## Shared decoder for standard language models
 
-Agreed December 22, 2026. The [template interpreter](#prompt-templates) is built, but no model uses it yet. The rest isn't built.
+Agreed December 22, 2026 and **now built** (`src/decoder*.c`, `src/row_engine.{h,c}`, `src/chat_decoder.c`), serving Qwen3, Llama 3, GLM-4.7-Flash, GPT-OSS and Mistral Small 4; the template interpreter (`qc_template_render`) is live in `src/chat_decoder.c` for Qwen3, Llama 3, GLM-4.7-Flash and GPT-OSS. What follows records the design plan and remaining untested items.
 
 Adding LFM3 changed 74 files and added 4,672 lines. Its engine loop, config reader, graph and memory planner alone are 1,537 lines, and much of that repeats what other families already have. Seven adapters carry 3,537 lines of loop code between them. Their code for pausing a turn is 73–100% the same text, and their code for copied drafts 97–99%.
 
@@ -146,15 +146,18 @@ A model goes to the adapter that already runs its layer types. The shared decode
 
 | Model | Runs on | What is missing | Downloads |
 | --- | --- | --- | ---: |
-| `qwen3` | Shared decoder | YaRN RoPE scaling, which the most popular build (DeepSeek-R1-0528-Qwen3-8B) needs | 177,000 |
+| `qwen3` | Shared decoder | Nothing for dense/MoE MLX, EXL3 or GGUF (including YaRN RoPE scaling); real-weight DeepSeek-R1-0528-Qwen3-8B comparison remains | 177,000 |
 | `llama` | Shared decoder | Nothing for 3.1 and 3.2 text models | 328,000 |
-| `gpt_oss` 20B | Shared decoder | MXFP4 experts, attention sinks, biases, YaRN RoPE scaling, a reply parser | 164,000 |
-| `qwen3_moe` | Shared decoder | [30B-A3B](runtime.md#qwen-experts) uses the shared softmax router. More quantizations and mixed dense layers remain | 71,000 |
-| `qwen3_5_moe` | `qwen35` adapter | [35B-A3B](runtime.md#qwen-experts) combines routed and shared experts. Other formats and drafts remain | 255,000 |
+| `gpt_oss` 20B & 120B | Shared decoder | 20B runs today (MXFP4 experts, attention sinks, biases, YaRN, Harmony chat, no tools); 120B is wired with SSD experts and awaits real-checkpoint parity | 164,000 |
+| `qwen3_moe` | Shared decoder | [30B-A3B](runtime.md#qwen-experts) runs in MLX (4–8-bit g32/g64/g128), EXL3 and GGUF with Q8/K8V4 KV and SSD experts; mixed dense layers remain | 71,000 |
+| `qwen3_5_moe` | `qwen35` adapter | [35B-A3B](runtime.md#qwen-experts) runs in MLX, EXL3 and GGUF; 122B-A10B and Qwen3-Next 80B-A3B are wired with SSD experts and await real checkpoints; no DFlash2 | 255,000 |
 | Gemma 4 E2B, E4B | `gemma4` adapter | Nothing for [text](google-models.md#e2b-and-e4b). Images and audio need their own encoders | 1,220,000 |
 | Text-only LFM3 | `lfm3` adapter | Accepting a config without `text_config` | 8,000 |
 | Ornith-1.5-9B | `qwen35` adapter | Its own prompt template | 303,000 |
-| Gemma 4 31B | `gemma4` adapter | Nothing found so far | 131,000 |
+| Gemma 4 31B | `gemma4` adapter | Real-weight GPU run (config and kernels tested) | 131,000 |
+| Mistral Small 4 119B | Shared decoder | Wired (256-latent MLA, 128 softmax experts, Tekken chat, SSD experts); awaits real-checkpoint parity | — |
+| Nemotron 3.5 Bolt / Super VL | `nemotron_h` adapter | Wired (LatentMoE, NVFP4 GGUF, SSD experts); awaits real-checkpoint parity | — |
+| Qwen3.8-Flash-Next (`qwen4_exp`) | `qwen4_exp` adapter | Wired (4-stream hyper-connections, 16-head PLE, QSA sparse attention, 512 SSD experts); awaits real-checkpoint parity | — |
 
 `quench check` already accepts Ornith-1.5-9B and Gemma 4 31B. That was tested on their configs and tensor headers only, so both still need a run on real weights.
 
@@ -168,7 +171,7 @@ The alternative was to put every model on the shared decoder. That would have me
 | `src/decoder_graph.c` | Builds the graph, without Metal | The `dense_gqa` graph builder, [`src/lfm3_graph.c`](../src/lfm3_graph.c) |
 | `src/decoder.c` | The engine loop | About 600 lines of [`src/lfm3.c`](../src/lfm3.c) |
 | `src/plan_decoder.c` | Memory plan for `quench check` | [`src/plan_lfm3.c`](../src/plan_lfm3.c) |
-| `src/decoder.metal` | RoPE from a table, attention for 64- and 128-wide heads | [`src/muse_glimmer.metal`](../src/muse_glimmer.metal), the new Qwen3.5 decode kernels |
+| `src/decoder.metal`, `src/decoder_attention.metal` | RoPE from a table, attention for 64- and 128-wide heads | [`src/muse_glimmer.metal`](../src/muse_glimmer.metal), the new Qwen3.5 decode kernels |
 
 The `dense_gqa` files are gone. Their checks moved into `tests/decoder_config_test.c` and `tests/decoder_graph_test.c`.
 
@@ -176,7 +179,7 @@ The `dense_gqa` files are gone. Their checks moved into `tests/decoder_config_te
 
 A family's description gives its config keys, defaults, tensor names and the settings it refuses. When a model opens, this becomes a list of layers. Each layer states its attention (full or sliding), head counts, norms, biases and RoPE table, and its feed-forward (dense or experts, with an activation).
 
-Weight formats come from [`src/affine_format.h`](../src/affine_format.h). It knows no model family and reads 4, 5, 6 and 8-bit weights in groups of 64, mixed within one file, with BF16 or F16 scales. The decoder uses it instead of adding another format reader.
+Weight formats come from [`src/affine_format.h`](../src/affine_format.h). It knows no model family and reads 3, 4, 5, 6 and 8-bit weights in groups of 32, 64 or 128, plus `lut4`, mixed within one file, with BF16 or F16 scales. The decoder uses it instead of adding another format reader.
 
 An unsupported setting that would change the output is refused by name.
 
@@ -186,16 +189,14 @@ The builder makes no Metal calls, so the planner can run the same code to count 
 
 - **RoPE.** The CPU computes a table of frequencies for the plain, `llama3` and YaRN variants, and one kernel reads it. The tables can be tested without a GPU.
 - **Sliding windows.** The cache is a ring holding the window plus one prompt chunk, as in LFM3, so rejected drafts need no undo.
-- **Attention.** The fast kernels in the tree take 128-wide heads (Glimmer, LFM3) or 256-wide ones (Qwen3.5). Llama 3.2 1B and gpt-oss need 64, so the decoder brings its own for 64 and 128, with 2, 3, 4 or 8 query heads per key/value head. `q35_attention` takes any width up to 256 in steps of 32, but runs a slower loop below 256. Tests use it as a cross-check.
-- **Experts.** One builder for expert layers serves this decoder and the Qwen3.5 adapter. It uses Gemma 4's kernels, which take up to 256 experts of any width divisible by 64. New are a SiLU kernel for short batches and routing without Gemma's per-expert scale.
+- **Attention.** The fast kernels in the tree take 128-wide heads (Glimmer, LFM3) or 256-wide ones (Qwen3.5). Llama 3.2 1B and gpt-oss need 64, so the decoder brings its own (`src/decoder_attention.metal`) for 64 and 128, with 2, 3, 4 or 8 query heads per key/value head. `q35_attention` takes any width up to 256 in steps of 32, but runs a slower loop below 256. Tests use it as a cross-check.
+- **Experts.** One builder for expert layers (`src/expert_layer.{h,c,metal}`) serves this decoder and the Qwen3.5 adapter, supporting up to 512 experts and `top_k` up to 32 across MLX, MXFP4, GGML, EXL3 grouped NAX and SSD-paged banks (`src/moe_experts.{h,c}`).
 - **Activations.** SwiGLU, and gpt-oss's clamped form of it. GeGLU has a value in the layer description, but no planned family on this decoder uses it, so its kernels wait.
-- **F16 scales.** Llama's MLX exports store scales, biases and norms in F16. The shared weight formats handle that, but the Qwen3.5 decode kernels read only BF16 at first. The Llama PR gave those kernels an F16 form instead of converting while loading. In a simulation of a million weights, converting moved a 4-bit weight by at most 0.09 of a quantization step, where quantizing moves it by up to 0.5. Llama 3.2 1B has been [compared with its FP32 reference](experiments.md#december-23-2026-llama-on-the-shared-decoder).
+- **F16 scales.** Llama's MLX exports store scales, biases and norms in F16. The shared weight formats handle that, and the decode step kernels include F16-scale variants for 3, 4, 5, 6 and 8 bits. Llama 3.2 1B has been [compared with its FP32 reference](experiments.md#december-23-2026-llama-on-the-shared-decoder).
 
 #### Engine loop
 
-The loop is copied out of LFM3's, the newest and most general one. It has four hooks: build a graph, describe the saved state, propose drafts, and list blocked tokens. It covers prompt chunks, decode with the next step already queued, copied drafts, reuse of earlier prompts, parking, and pausing a turn for another request. The cache is BF16. Prompt caches on disk are left out at first.
-
-Existing adapters stay as they are. This adds one more copy of the loop now, and later families add none. LFM3 could move onto it and lose about 600 lines, but that is a separate decision.
+The loop lives in `src/row_engine.{h,c}`, shared by the decoder, LFM3 and Qwen4-Exp. It has hooks to build a graph, describe the saved state, propose drafts, and list blocked tokens. It covers prompt chunks, decode with the next step already queued, copied drafts, reuse of earlier prompts, parking, and pausing a turn for another request. The cache is BF16, or opt-in `q8`/`k8v4` on `head_dim 128` GQA families (Qwen3, Llama 3). Prompt caches on disk are left out for these families so far.
 
 #### Speed
 
@@ -222,9 +223,9 @@ Every family keeps its own `qd_arch`, so chat, tokenizer, server defaults and `q
     .arch = QD_ARCH_QWEN3,
     .name = "qwen3",
     .display_name = "Qwen3",
-    MATCHES({"qwen3", NULL}),
+    MATCHES({"qwen3", NULL, NULL}, {"qwen3_moe", QD_ABSENT, "Qwen3MoeForCausalLM"}),
+    .architecture = "Qwen3ForCausalLM",         // default: any
     .engine = QD_ENGINE_DECODER,                // default: the family's own adapter
-    .architectures = NAMES("Qwen3ForCausalLM"), // default: any
     // capabilities and tokenizer flags as before
 }
 ```
@@ -261,19 +262,15 @@ The split rules come from the tokenizer file, and an unknown pattern is refused 
 
 1. Tokenizer rules. Done.
 2. The template interpreter, compared with jinja2 and with today's renderers. Done.
-3. The shared decoder, with Qwen3. It merges after the Qwen3.5 decode kernels and the shared weight formats, because it uses both.
+3. The shared decoder, with Qwen3. Done ([results](experiments.md#december-22-2026-qwen3-on-the-shared-decoder)).
 4. Llama. This was the first test of the 12-file, 400-line target. Done ([results](experiments.md#december-23-2026-llama-on-the-shared-decoder)).
-5. Text-only LFM3 and Ornith-1.5-9B.
+5. Text-only LFM3 and Ornith-1.5-9B. Open.
 6. Gemma 4 E2B and E4B. Done for text ([results](experiments.md#december-23-2026-gemma-4-e2b-and-e4b)). The 31B still needs a run on real weights.
 7. Qwen3.5-MoE. Done for [MLX, EXL3 and GGUF text](runtime.md#qwen-experts).
-8. [GPT-OSS 20B](runtime.md#gpt-oss). Text with Harmony, without tools.
+8. [GPT-OSS 20B](runtime.md#gpt-oss). Done for text with Harmony (without tools); 120B wired with SSD experts.
 9. Qwen3-MoE. Done for [MLX, EXL3 and GGUF text](runtime.md#qwen-experts).
 
-The first three touch different files and can run side by side. gpt-oss gets a larger budget, about 1,500 lines, for three things no other family here has:
-
-- **Attention sinks,** described [above](#gpt_oss-20b-mlx-communitygpt-oss-20b-mxfp4-q8).
-- **MXFP4 experts.** They run on Metal 4.0 first. Metal 4.1 can multiply them directly, but only once each row is padded from 1,440 to 1,536 bytes. That means copying about 9.6 GB, at load or in a converted file. Measured load times decide which.
-- **Replies in Harmony format,** which need their own parser.
+For `gpt_oss`, attention sinks, MXFP4 experts (on Metal 4.0) and the Harmony reply parser are implemented.
 
 Every model PR reports:
 

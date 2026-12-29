@@ -63,21 +63,25 @@ def write_model(root, kind="qwen3_5_text"):
 
 
 class Server:
-    def __init__(self, binary, model, *flags, token_ms=20, **env):
+    def __init__(self, binary, model, *flags, token_ms=20, log_dir=None, capacity=8192, **env):
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             self.port = probe.getsockname()[1]
-        self.log_path = Path(model.parent, f"server-{self.port}.log")
+        self.log_path = Path(log_dir or model.parent, f"server-{self.port}.log")
         self.log_file = self.log_path.open("w")
+        if token_ms is not None:
+            env.setdefault("QUENCH_OTHER_APPS_GIB", "0")
+            env["QUENCH_STUB_TOKEN_MS"] = str(token_ms)
         self.proc = subprocess.Popen(
             [binary, str(model), "--host", "127.0.0.1", "--port", str(self.port),
-             "--model-name", "stub", "--keep-warm", "0", "--capacity", "8192", *flags],
+             "--model-name", "stub", "--keep-warm", "0", "--capacity", str(capacity), *flags],
             stdout=self.log_file, stderr=self.log_file,
-            env={**os.environ, "QUENCH_STUB_TOKEN_MS": str(token_ms), "QUENCH_OTHER_APPS_GIB": "0", **env})
+            env={**os.environ, **env})
         deadline = time.monotonic() + 60
         while "serving " not in self.log():
             if self.proc.poll() is not None or time.monotonic() > deadline:
-                raise SystemExit("the stub server did not start:\n" + self.log())
+                self.__exit__()
+                raise SystemExit("the server did not start:\n" + self.log())
             time.sleep(0.02)
 
     def log(self):
@@ -92,6 +96,7 @@ class Server:
             self.proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
             self.proc.kill()
+            self.proc.wait()
         self.log_file.close()
 
     # ---- plain requests ----------------------------------------------------

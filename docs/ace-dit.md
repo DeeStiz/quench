@@ -177,10 +177,10 @@ ones re-render a 256-frame overlap (redo 16 by default: 240 locked frames, 16 bl
 - Weights are mapped read-only in up-to-1-GiB spans (tensor slices); tensors at offsets that
   are not 8-byte aligned are copied. `proj_out` is transposed once into `[out, in]` and the
   refiner constants into `[heads, 16, dq]` at load (CPU).
-- Linear layers use `quant_bf16_linear_small` / `q35_linear_range` (the latter writes into a
-  column range of a wider buffer: the `[target | static]` concatenation and the sequence rows);
-  biased projections use `q35_linear_bias_range` (bias added in the F32 epilogue, one BF16
-  rounding, as MLX's `addmm`). These kernels are correct for any row count but were written for
+- Unbiased tower and music linear layers use `quant_bf16_linear_small` (or `projection_wide`
+  with `--fast-dit`); column-range and biased projections (such as the `[target | static]`
+  concatenation and sequence rows) use `q35_linear_bias_range` (bias added in the F32 epilogue,
+  one BF16 rounding, as MLX's `addmm`). These kernels are correct for any row count but were written for
   few rows; they are **not** tuned for the 800-3,300-row DiT sequence.
 - The solver is `flow.h` (`qf_solve`, CPU float buffers, `qf_apg` / `qf_cfg` for guidance);
   the velocity callback uploads `bf16(x)` (after the locked-row interpolation in F32), records

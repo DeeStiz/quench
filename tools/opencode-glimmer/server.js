@@ -18,9 +18,9 @@ function isDoc(path) {
 
 // Leave bounded reads and instruction files alone. Keep original line numbers
 // so the model can request every omitted section. Do not change stored results.
-function preview(input, value) {
+function preview(input, value, stable) {
   if (!isDoc(input?.path) || "limit" in input || "offset" in input ||
-      typeof value !== "string" || value.length < 10000) return value
+      typeof value !== "string" || value.length < (stable ? 4096 : 10000)) return value
   const lines = value.split("\n")
   const header = lines.shift()
   const prefix = "Read file " + input.path + ", lines 1-"
@@ -143,7 +143,7 @@ function repeatedLines(input, value, byPath) {
   return result.join("\n")
 }
 
-export function reduceContext(ctx, compacting = false) {
+export function reduceContext(ctx, compacting = false, stable = false) {
   if (ctx.model?.providerID !== "quench" || ctx.model.id !== model) return
   const seen = new Set()
   for (const part of ctx.system) {
@@ -170,7 +170,7 @@ export function reduceContext(ctx, compacting = false) {
         let value = part.result.value
         if (part.name === "read") {
           if (matches) {
-            value = preview(call.input, value)
+            value = preview(call.input, value, stable)
             reads.push({message, index, input:call.input})
           }
           // Shorter results do not count toward quench-context's
@@ -187,10 +187,16 @@ export function reduceContext(ctx, compacting = false) {
   // OpenCode 2.6.3 can send the context output directly. Check the size
   // after previews, before indexing reads. At 135,000 characters the
   // separate quench-context hook may remove the earlier copy.
-  if (compacting || chars >= 135000) return
+  if (compacting || (!stable && chars >= 135000)) return
   const byPath = new Map()
   for (const {message, index, input} of reads) {
     const part = message.content[index]
+    // Only refer to reads the downstream trimmer cannot remove. Later
+    // appends can then cross its budget without rewriting earlier notes.
+    if (stable && part.result.value.length >= 4096) {
+      byPath.delete(input?.path)
+      continue
+    }
     const value = repeatedLines(input, part.result.value, byPath)
     if (value !== part.result.value)
       message.content[index] = {...part, result:{...part.result, value}}
@@ -200,7 +206,8 @@ export function reduceContext(ctx, compacting = false) {
 export default {
   id:"quench-glimmer",
   async setup(api) {
+    const stable = process.env.QUENCH_STABLE_READS === "1"
     for (const phase of ["context", "compaction", "generate"])
-      await api.session.hook(phase, ctx => reduceContext(ctx, phase === "compaction"))
+      await api.session.hook(phase, ctx => reduceContext(ctx, phase === "compaction", stable))
   },
 }

@@ -8,6 +8,7 @@ its arguments and answers with a fixed stream, so nothing here loads a model.
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import signal
 import socket
@@ -27,6 +28,8 @@ with open(os.environ["STUB_LOG"], "a") as f:
     f.write(json.dumps({"args": sys.argv[1:], "pid": os.getpid()}) + "\\n")
 if os.environ.get("STUB_FAIL"):
     sys.exit("stub: cannot open the model")
+if os.environ.get("STUB_ARGS_ONLY"):
+    sys.exit(0)
 port = int(sys.argv[sys.argv.index("--port") + 1])
 recording = []
 name = os.environ.get("STUB_NAME") or os.path.basename(sys.argv[1])
@@ -38,7 +41,12 @@ class H(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
     def do_GET(self):
-        self.reply(200, "application/json", json.dumps({"data": [{"id": name}]}).encode())
+        if self.path == "/v1/quench/queue":
+            data = dict(running=True, waiting=3, paused=1, served=123, rejected=2)
+        else:
+            data = {"data": [{"id": name, "context_length": 8192,
+                              "quench": {"lane": "llm", "kv_cache": "bf16", "active": True}}]}
+        self.reply(200, "application/json", json.dumps(data).encode())
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         with open(os.environ["STUB_LOG"], "a") as f:
@@ -187,7 +195,9 @@ class CliTests(unittest.TestCase):
 
     def test_help(self):
         for args in (["--help"], ["-h"], ["help"], ["list", "--help"], ["run", "--help"],
-                     ["serve", "--help"], ["check", "--help"], ["inspect", "--help"]):
+                     ["serve", "--help"], ["check", "--help"], ["inspect", "--help"],
+                     ["search", "--help"], ["pull", "--help"], ["recommend", "--help"],
+                     ["top", "--help"], ["doctor", "--help"], ["optimize", "--help"]):
             with self.subTest(args=args):
                 r = self.quench(*args)
                 self.assertIn("usage: quench", r.stdout)
@@ -199,6 +209,41 @@ class CliTests(unittest.TestCase):
         shutil.rmtree(self.models)
         self.assertIn("hf download", self.quench("list").stdout)
         self.assertIn("hf download", self.run_model("tiny", "hi", status=1).stderr)
+
+    def test_search_and_recommend_local_plans(self):
+        plans.write_model(self.models / "agent", plans.QWEN35, plans.TENSORS)
+        self.assertIn("agent", self.quench("search", "GeNt").stdout)
+        self.assertIn("agent", self.quench("search", "qWen").stdout)
+        self.assertNotIn("agent", self.quench("search", "gemma").stdout)
+        self.assertIn("agent:", self.quench("recommend", "--capacity", "4096").stdout)
+        self.quench("recommend", "--capacity", "2000000", status=1)
+        if sys.platform == "darwin":
+            self.quench("recommend", QUENCH_OTHER_APPS_GIB="9999", status=1)
+            self.quench("optimize", "agent", "--workload", "coding", "--serve",
+                        QUENCH_OTHER_APPS_GIB="9999", status=1)
+        self.assertFalse(self.log.exists())
+
+    def test_recommend_uses_bf16_plan_with_nvfp4_env(self):
+        plans.write_model(self.models / "Qwen4-tiny", plans.qwen4_config(), plans.TENSORS)
+        plain = self.quench("recommend", "--capacity", "65536", QUENCH_KV_CACHE="")
+        nvfp4 = self.quench("recommend", "--capacity", "65536", QUENCH_KV_CACHE="nvfp4")
+        self.assertIn("Qwen4-tiny:", plain.stdout)
+        self.assertIn("(BF16 KV, no external draft)", plain.stdout)
+        self.assertEqual(plain.stdout, nvfp4.stdout)
+
+    def test_pull_only_prints_a_quoted_command(self):
+        root = self.home / "one's $folder"
+        repo = "org/Qwen3.5-4B"
+        r = self.quench("pull", repo, QUENCH_MODELS=str(root), PATH="")
+        self.assertEqual(shlex.split(r.stdout), ["hf", "download", repo, "--local-dir", str(root / repo)])
+        self.assertFalse(root.exists())
+        for invalid in ("../model", "org/..", "org/a/b", "org/$model", "-o/x", "org/;echo"):
+            self.assertEqual(self.quench("pull", invalid, status=2).stdout, "")
+
+    def test_doctor_missing_files_and_top_offline(self):
+        self.assertIn("stages.metallib: missing", self.quench("doctor", status=1).stdout)
+        self.assertIn("No response", self.quench("top", "--port", str(self.port), status=1).stderr)
+        self.assertFalse(self.log.exists())
 
     def test_missing_model_lists_installed(self):
         r = self.quench("serve", "absent", status=1)
@@ -290,6 +335,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(serve(), ("Qwen4-35B-A3B-DFlash2-r12", "Draft model: Qwen4-35B-A3B-DFlash2-r12 "
                                    "(the one we measured of 3; choose with --dflash)\n"))
         self.assertEqual(serve("--no-draft"), (None, ""))
+        self.assertEqual(serve("--kv-profile", "local.json"), (None, ""))
         # A server-wide NemoChonk setting leaves Qwen4 draft selection intact.
         self.assertEqual(serve("--nemo-mtp", "3"), serve())
         self.assertEqual(serve("--dflash", "draft-old")[0], "draft-old")
@@ -335,12 +381,51 @@ class CliTests(unittest.TestCase):
         self.assertIn("leave out the publisher", r.stderr)
         self.assertNotIn("hf download", self.quench("serve", "absent", status=1).stderr)
 
+    def test_optimize_prints_the_exact_command_it_serves(self):
+        model = self.models / "agent's $model"
+        plans.write_model(model, plans.QWEN35, plans.TENSORS)
+        args = ("optimize", model.name, "--workload", "coding", "--capacity", "8192", "--port", "8976")
+        cmd = shlex.split(self.quench(*args).stdout)
+        self.assertFalse(self.log.exists())
+        self.assertEqual(cmd[:2], [str(self.bin / "quench-server"), str(model)])
+        self.assertIn("--early-prefix-mark", cmd)
+        self.assertEqual(cmd[cmd.index("--kv-cache") + 1], "bf16")
+        self.assertEqual(cmd[cmd.index("--capacity") + 1], "8192")
+        self.quench(*args, "--serve", STUB_ARGS_ONLY="1")
+        self.assertEqual(json.loads(self.log.read_text())["args"], cmd[1:])
+        for work in ("chat", "long-context"):
+            self.assertNotIn("--early-prefix-mark", self.quench("optimize", model.name,
+                                                                "--workload", work).stdout)
+
+    def test_optimize_refuses_unplannable_or_invalid_settings(self):
+        self.quench("optimize", "tiny", "--workload", "chat", "--serve", status=1)
+        plans.write_model(self.models / "short", plans.QWEN35, plans.TENSORS)
+        for extra in [("--capacity", "4096x"), ("--port", "0"), ("--workload", "chat")]:
+            self.quench("optimize", "short", "--workload", "coding", *extra, status=2)
+        self.quench("optimize", "short", "--workload", "chat", "--capacity", "2000000", status=1)
+        self.assertFalse(self.log.exists())
+
     def test_serve_passes_options(self):
         r = self.quench("serve", "publisher/nested", "--dry-run", "--no-draft", "--port", "9", "--bulk-copy")
         self.assertEqual(r.stdout.split(), [str(self.bin / "quench-server"),
                                             str(self.models / "publisher/nested"),
                                             "--port", "9", "--bulk-copy"])
         self.assertIn("Name the model first", self.quench("serve", "--port", "9", status=2).stderr)
+
+    def test_workspace_cache(self):
+        cache = self.bin.parent / "private"
+        args = ("serve", "tiny", "--dry-run", "--workspace-cache", str(cache))
+        r = self.quench(*args)
+        self.assertIn(f"--early-prefix-mark --park-dir {cache} --park-disk-gib 4", r.stdout)
+        self.assertIn("unencrypted", r.stderr)
+        self.assertFalse(cache.exists())
+        r = self.quench(*args, "--early-prefix-mark", "--park-disk-gib", "1")
+        self.assertEqual(r.stdout.count("--early-prefix-mark"), 1)
+        self.assertEqual(r.stdout.count("--park-disk-gib"), 1)
+        self.assertIn("--park-disk-gib 1", r.stdout)
+        for extra in [("--park-dir", str(cache)), ("--no-reuse",), ("--workspace-cache", "/tmp/x")]:
+            self.quench(*args, *extra, status=2)
+        self.quench(*args[:-1], "relative", status=2)
 
     def test_finds_the_server_from_path_and_through_a_link(self):
         links = self.bin.parent / "links"
@@ -380,6 +465,31 @@ class CliTests(unittest.TestCase):
                   for asked, said, finish in turns]
         path.write_text("".join(json.dumps(v) + "\n" for v in lines) + '{"turn": {"cut')
         return path
+
+    def test_cache_report_offline(self):
+        path = self.recording(("secret", "one", "stop"), ("other", "two", "stop"))
+        args = ("replay", path, "--cache-report")
+        old = self.quench(*args)
+        self.assertIn("2 turns: 0 of 2 prompt tokens reused", old.stdout)
+        self.assertIn("history changed at message 1", old.stdout)
+        self.assertNotIn("secret", old.stdout)
+        lines = list(map(json.loads, path.read_text().splitlines()[:-1]))
+        lines[2]["turn"]["cache"] = dict(source="none", engine=1, pressure_drops=0)
+        turn = lines[3]["turn"]
+        turn.update(prompt_tokens=100, reused=40,
+                    cache=dict(source="parked", engine=2, pressure_drops=1, shared=80, fork=80))
+        turn["request"]["tools"] = [{"name": "private_tool"}]
+        path.write_text("".join(json.dumps(line) + "\n" for line in lines))
+        out = self.quench(*args).stdout
+        for detail in ("source: parked", "40 shared tokens not reused", "save point 80",
+                       "engine reloaded", "memory pressure", "tools changed", "61 uncached"):
+            self.assertIn(detail, out)
+        self.assertNotIn("private_tool", out)
+        self.quench(*args, "--force", status=2)
+        turn["reused"] = 101
+        path.write_text("".join(json.dumps(line) + "\n" for line in lines))
+        self.assertIn("Invalid prompt", self.quench(*args, status=1).stderr)
+        self.assertEqual(self.records("args"), [])
 
     def test_replay_compares_replies(self):
         path = self.recording(("one", "one", "stop"), ("gone", "", "client left"),
@@ -436,7 +546,7 @@ class CliTests(unittest.TestCase):
         self.assertIn("--max-tokens", self.run_model("tiny", "hi", "--max-tokens", "x", status=2).stderr)
         self.assert_stopped()
 
-    def test_run_uses_a_running_server(self):
+    def start_stub(self):
         server = subprocess.Popen([self.bin / "quench-server", "x", "--port", str(self.port)],
                                   env=dict(self.env, STUB_NAME="tiny"))
         self.addCleanup(server.wait)
@@ -446,6 +556,17 @@ class CliTests(unittest.TestCase):
                 if not s.connect_ex(("127.0.0.1", self.port)):
                     break
             time.sleep(0.05)
+        return server
+
+    def test_top_reads_queue_and_catalog_without_generating(self):
+        self.start_stub()
+        r = self.quench("top", "--port", str(self.port))
+        self.assertIn("running, 3 waiting, 1 paused, 123 served, 2 rejected", r.stdout)
+        self.assertIn("Active: tiny, 8192 positions, KV bf16", r.stdout)
+        self.assertFalse(self.records("body"))
+
+    def test_run_uses_a_running_server(self):
+        server = self.start_stub()
         self.assertEqual(self.run_model("tiny", "hi").stdout, "you said hi\n")
         self.assertEqual(self.run_model(f"{self.models}/tiny//", "hi").stdout, "you said hi\n")
         r = self.run_model("nested", "hi", status=1)

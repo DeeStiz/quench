@@ -76,7 +76,7 @@ uint64_t qd_expert_store_at(const qd_expert_store *s, uint32_t layer, uint32_t e
 int qd_expert_store_load(qd_expert_store *s, uint32_t layer, const uint32_t *ids, uint32_t count,
                          int prompt);
 // Before a long prompt chunk routes a layer: start reading what the layer's last
-// long chunk used (at first, everything), as far as there is room beside the
+// long chunk used, as far as there is room beside the
 // last load, whose experts the GPU may still be using. The layer's own load comes next.
 int qd_expert_store_ahead(qd_expert_store *s, uint32_t layer);
 // Wait until they are in memory. -1 with errno when a read failed. What was

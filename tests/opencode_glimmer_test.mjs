@@ -20,6 +20,7 @@ function fixture(path = "/repo/docs/runtime.md", options = {}) {
 }
 
 const hooks = {}
+delete process.env.QUENCH_STABLE_READS
 await plugin.setup({session:{hook(name, fn) {hooks[name] = fn}}})
 assert.deepEqual(Object.keys(hooks), ["context", "compaction", "generate"])
 const ctx = fixture()
@@ -207,4 +208,29 @@ const crowded = sample(readPair(doc, body1), readPair(doc, body2),
 const allVisible = structuredClone(crowded.messages)
 hooks.context(crowded)
 assert.deepEqual(crowded.messages, allVisible)
+
+process.env.QUENCH_STABLE_READS = "1"
+const stable = {}
+await plugin.setup({session:{hook(name, fn) {stable[name] = fn}}})
+const branch = sample(readPair(doc, body1), readPair(doc, body2))
+const short = structuredClone(branch)
+stable.context(short)
+assert.match(result(short, 1), /identical/)
+for (const suffix of ["a", "b"]) {
+  const fork = sample(readPair(doc, body1), readPair(doc, body2), readPair(doc, suffix.repeat(135000)))
+  stable.context(fork)
+  assert.deepEqual(fork.messages.slice(0, 4), short.messages)
+  const before = structuredClone(fork)
+  stable.generate(fork)
+  assert.deepEqual(fork, before)
+}
+const atRisk = sample(readPair(doc, range(doc, 1, 60)), readPair(doc, body2))
+stable.context(atRisk)
+assert.equal(result(atRisk, 1), body2)
+const medium = sample(readPair(doc, range(doc, 1, 60)), readPair(doc, body2))
+delete medium.messages[0].content[0].input.limit
+stable.context(medium)
+assert.ok(result(medium, 0).length <= 4000)
+assert.match(result(medium, 0), /Preview ends/)
+assert.match(result(medium, 1), /identical/)
 console.log("Glimmer OpenCode context tests passed")

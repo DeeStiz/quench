@@ -117,9 +117,10 @@ uint32_t qd_park_disk_resume(qd_park_store *st, qd_stage_data_fn data_fn,
                              uint32_t chunk);
 
 // Exact rolling + attention KV snapshot for deterministic turn preemption
-// (excludes logits and token IDs).
+// (excludes logits and token IDs). Restore parks the intervening conversation
+// before its device rows are overwritten, subject to the usual budgets.
 size_t qd_park_turn_bytes(const qd_park_store *st, uint32_t rows);
-void qd_park_turn_transfer(const qd_park_store *st, qd_stage_data_fn data_fn,
+void qd_park_turn_transfer(qd_park_store *st, qd_stage_data_fn data_fn,
                            unsigned char *buf, uint32_t rows, int restore);
 
 #endif

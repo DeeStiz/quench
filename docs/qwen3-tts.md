@@ -243,11 +243,11 @@ In a profile of three 54-frame decodes (816 ms in total), the vocoder convolutio
 ```sh
 make build/quench-tts       # also builds build/qwen3_tts.metallib next to it
 build/quench-tts ~/models/Qwen3-TTS-12Hz-1.7B-Base --ref VOICE.wav --text "..." --out out.wav \
-    [--language english|auto] [--seed N] [--greedy] [--temperature T] [--top-k K] [--max-frames N] \
+    [--speaker NAME] [--language english|auto] [--seed N] [--greedy] [--temperature T] [--top-k K] [--max-frames N] \
     [--stream] [--format wav|pcm]
 ```
 
-The engine samples with `generation_config.json` by default (temperature 0.9, top-k 50, repetition penalty 1.05), because greedy decoding loops and does not stop (see [Accuracy](#accuracy)). With `--stream`, each decoded block is written as it finishes (RIFF/WAVE with `0xFFFFFFFF` sizes for `--format wav`, or raw mono s16le samples for `--format pcm`). The command prints one JSON line of timings and warns when the frame limit cut the utterance short. Without `--max-frames` the limit is 40 + 8 frames per text ID ([stage d](#stage-d-server-voice-lane)).
+Use `--speaker NAME` instead of `--ref VOICE.wav` for CustomVoice checkpoints, and `--out -` to stream audio to stdout (with the JSON timing line on stderr). The engine samples with `generation_config.json` by default (temperature 0.9, top-k 50, repetition penalty 1.05), because greedy decoding loops and does not stop (see [Accuracy](#accuracy)). With `--stream`, each decoded block is written as it finishes (for `--format wav`, seekable files patch the final RIFF/data sizes on close while unseekable outputs such as `--out -` keep `0xFFFFFFFF` sizes; `--format pcm` writes raw mono s16le samples). The command prints one JSON line of timings and warns when the frame limit cut the utterance short. Without `--max-frames` the limit is 40 + 8 frames per text ID ([stage d](#stage-d-server-voice-lane)).
 
 ### Measured
 
@@ -280,7 +280,7 @@ M5 Max 48 GiB, `quench-build gpu --consumers-paused` (server stopped), reference
 - **Streaming and formats.** `POST /v1/audio/speech` accepts `"response_format": "wav" | "b64_json" | "pcm"` and `"stream": true` (or `"stream_format": "audio"`). Streaming emits HTTP chunked `audio/wav` (with a 44-byte `0xFFFFFFFF`-sized RIFF/WAVE header) or raw mono 16-bit little-endian `audio/pcm` with `X-Sample-Rate`, `X-Audio-Channels: 1` and `X-Audio-Format: s16le`, holding back HTTP 200 headers until the first decoded audio block so 400/500/503 errors still return JSON. Streaming + `"b64_json"` returns 400. Supertonic 2 also supports streaming chunk by chunk (160 ms pauses between chunks).
 - **Long input.** The endpoint takes up to 8,192 bytes. The lane splits it at sentence ends (then spaces, then character boundaries) into pieces of at most 400 bytes, well inside the talker's 496-ID prompt room. It speaks each piece with the same voice and joins them with 120 ms of silence. With no explicit limit, each piece is capped at 40 + 8 frames per text ID. Measured speech took up to 5.5 frames per ID (77 frames for 14 IDs), so a sample that never emits EOS stops after a few seconds instead of 164 s. A piece that hits the cap is logged ("reached its … cap without EOS") and its audio is kept as cut.
 - **Text** goes to the model as UTF-8. The ASCII sanitizer Supertonic needs is not applied. The language defaults to `auto`.
-- **Verification scope.** End-to-end GPU measurements below cover downloaded **1.7B-Base** weights only. **CustomVoice** speaker resolution, **0.6B** no-projection support, and streaming error paths are covered by synthetic fixtures/tests (`tests/voice_lane_test.c`, `tests/qwen3_tts_config_test.c`); real downloaded CustomVoice and 0.6B checkpoints have not yet been verified here.
+- **Verification scope.** End-to-end GPU timings below cover downloaded **1.7B-Base** weights; real downloaded **0.6B-Base**, **1.7B-CustomVoice** and **0.6B-CustomVoice** checkpoints were verified end-to-end on December 21, 2026 (config, `quench check`, CLI streaming, live HTTP `/v1/audio/speech` streaming and Qwen3-ASR transcription, summarized at the top of this guide), alongside synthetic error-path coverage in `tests/voice_lane_test.c` and `tests/qwen3_tts_config_test.c`.
 
 ### Default voice
 

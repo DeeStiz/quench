@@ -17,6 +17,7 @@ The result is specific to that model, seed and task selection.
 | `all` (alias `legacy`) | 10 | `mixed` plus `code`. This is the "strict ten-task suite" of the [service audit](archive/engine-audit.md#task-results) and the [trellis comparison](trellis.md). Its request bytes are pinned by the self-test, so old and new `--suite all` scores stay comparable. |
 | `extended` | 61 | Generated tasks from [eval_tasks.py](../tools/eval_tasks.py), suite version `eval-1`. |
 | `full` | 71 | `all` followed by `extended`. Use this for new baselines. |
+| `agent` | 3 | Separate ordered [coding workflows](#agent-workflows), version `agent-1`. Not included in `full`. |
 
 The extended tasks cover what an engine change can plausibly break:
 
@@ -51,9 +52,38 @@ python3.15 tools/reasoning_bench.py Qwen4-35B-A3B-abliterated-oQ4-mtp build/eval
 python3.15 tools/reasoning_bench.py Qwen4-35B-A3B-abliterated-oQ4-mtp build/eval-xhigh.jsonl   --port 8090 --suite full --strict-format --effort xhigh --temperature 0 --seed 117
 ```
 
-Each run writes the JSONL rows as tasks finish and `OUTPUT.results.json` at the end (override with `--results`). The results file holds the settings, the active model record, per-category totals and every row: case, category, pass, reason, seconds, completion, reasoning, prompt and cached token counts, the prompt fingerprint and all requests and replies. The console prints one line per task and a category table. The original suites exit 1 on any miss as before. `extended` and `full` exit 0 when every task passes, 1 for misses and 3 when a request failed (HTTP error, timeout, malformed reply). Rows with an `error` field are infrastructure failures, not wrong answers.
+Each run writes the JSONL rows as tasks finish and `OUTPUT.results.json` at the end (override with `--results`). The results file holds the settings, the active model record, per-category totals and every row: case, category, pass, reason, seconds, completion, reasoning, prompt and cached token counts, the prompt fingerprint and all requests and replies. The console prints one line per task and a category table. The original suites exit 1 on any miss as before. `extended`, `full` and `agent` exit 0 when every task passes, 1 for misses and 3 when a request failed (HTTP error, timeout, malformed reply). Rows with an `error` field are infrastructure failures, not wrong answers.
 
 `--list` prints the plan without a server. At the default size the full suite sends 71 tasks in 89 requests, about 160,000 characters of new prompt text (about 40,000 tokens before templates; multi-turn and tool tasks resend their history, mostly from cache). The upper bound on output is 380,948 IDs if every request ran to its limit. Expect far less: the ten original tasks used 3,444 output IDs at low effort and 9,040 at extra high on the deployed build (13.5 s and 42.1 s). The extended tasks are short apart from the five long-output tasks (a few thousand answer IDs together), so a low-effort full run should need roughly 30,000 output IDs, about three to five minutes at the measured 215 to 255 IDs per second, and extra high about two to three times that. The first baseline run calibrates these numbers. Use `--haystack-tokens 24000` (or larger, up to the server's context) to stress long prompts. Different sizes produce different prompts and are not comparable with each other. `--only a,b` reruns selected tasks.
+
+## Agent workflows
+
+```sh
+python3.15 tools/reasoning_bench.py MODEL build/agent.jsonl --port 8090 --suite agent --strict-format --effort low
+```
+
+Use an isolated server. These are simulated projects: the runner never edits
+real files, runs a suggested test or executes model output. `agent_boundary`
+requires reading a file, correcting a comparison, checking the result and
+answering a follow-up from the updated state. `agent_retry` starts with a
+failing test, reads the named file, edits it and checks again. `agent_audit`
+follows a manifest to a report without making changes. Each step needs one
+call with the right name and exact arguments, in order. Getting the calls
+right but reporting a wrong answer still fails the task.
+
+The results file's `agent` object reports successes, total wall time across
+tasks, correct calls divided by attempted calls (precision) and by required
+calls (recall), and the fraction of all prompt tokens reported cached.
+Seconds per success include time spent on misses. A missing cache counter,
+an undefined ratio or unavailable measurement is `null`, not zero. An
+infrastructure error invalidates cost per success.
+
+On macOS, optionally pass `--server-pid PID` for the isolated server on that
+port. This reads `proc_pid_rusage` before and after each task. The maximum
+endpoint physical footprint is not a sampled peak or Metal allocation.
+Energy is the process's `ri_energy_nj` delta in joules, not system or GPU
+power. The PID must be the server's, with no other clients. These three
+fixtures are regression checks, not a general coding or speed ranking.
 
 ## Comparing two builds
 

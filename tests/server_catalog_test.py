@@ -2,6 +2,7 @@
 import concurrent.futures
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -128,10 +129,37 @@ def busy_mac(root):
         assert server.get("/v1/models/one")[1]["context_length"] == 65536
 
 
+def kv_profile(base, primary):
+    """Run both controls and the automatic selection through the real HTTP path."""
+    if sys.platform != "darwin":
+        return
+    build = base / "trial"
+    build.mkdir()
+    shutil.copy2(mp.RUNNER, build / "quench-server")
+    (build / "chat_cli").symlink_to(mp.RUNNER.with_name("chat_cli"))
+    (build / "stages.metallib").write_bytes(b"fixture")
+    script = base / "answers"
+    profile = base / "profile.json"
+    cmd = [sys.executable, Path(__file__).with_name("long_context_test.py"), profile,
+           primary, "--build", build, "--capacity", "8192", "--qualify-kv"]
+    env = dict(os.environ, QUENCH_STUB_SCRIPT=str(script), QUENCH_STUB_TOKEN_MS="0")
+    for middle in ("31764,65028", "65028,31764"):
+        answers = ["90576,48213", middle, "48213,65028"]
+        script.write_text("".join(",".join(map(str, answer.encode())) + ",258\n" for answer in answers))
+        r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=90)
+        if middle == "31764,65028":
+            assert r.returncode == 1 and "Q8 not qualified" in r.stderr, (r.stdout, r.stderr)
+            assert not profile.exists()
+        else:
+            assert r.returncode == 0, (r.stdout, r.stderr)
+            assert len(json.loads(profile.read_text())["trials"]) == 3
+
+
 def run(base):
     root = base / "drop here"
     primary = root / "primary"
     checkpoint(primary)
+    kv_profile(base, primary)
     checkpoint(root / "vendor" / "one")
     checkpoint(root / "stub")  # collision with the primary's alias
     checkpoint(root / ".hidden")

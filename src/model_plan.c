@@ -602,6 +602,7 @@ static int plan_with(qd_plan_context *c, const qd_plan_options *options, uint64_
            : s.depth                       ? "mtp"
            // The consolidated preview only estimates its embedded MTP head.
            : c->arch == QD_ARCH_MISTRAL5 && p->draft_weights ? "mtp head (unused)"
+           : c->arch == QD_ARCH_QWEN35 && s.nvfp4 ? "none"
            : s.copy_gram                   ? "copy"
                                            : "none");
   qd_memory_plan base = *p;

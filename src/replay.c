@@ -20,8 +20,10 @@ enum { SERVER_PORT = 8090 };
 
 static int usage(FILE *out, int status) {
   fputs("usage: quench replay FILE [--out DIR] [--force] [-- SERVER OPTIONS]\n\n"
+        "       quench replay FILE --cache-report\n\n"
         "Runs the chats that quench serve MODEL --record DIR saved again, and reports\n"
         "the first token that differs in each reply. Stop Quench first.\n\n"
+        "  --cache-report     Explain recorded prompt reuse offline, without a server\n"
         "  --out DIR          Keep the recording of this run in a folder\n"
         "  --force            Start although something listens on port 8090\n"
         "  -- OPTIONS         Change quench-server options, for example\n"
@@ -114,6 +116,84 @@ static json_int_t number(const json_t *object, const char *key) {
   return json_integer_value(json_object_get(object, key));
 }
 
+// Compare adjacent requests, not inferred conversations: recordings can
+// interleave several clients and contain no stable conversation identifier.
+static void request_changes(const json_t *before, const json_t *after) {
+  const json_t *a = json_object_get(before, "tools"), *b = json_object_get(after, "tools");
+  if (a != b && !json_equal(a, b))
+    printf("; tools changed");
+  a = json_object_get(before, "messages");
+  b = json_object_get(after, "messages");
+  size_t i = 0;
+  while (i < json_array_size(a) && i < json_array_size(b) &&
+         json_equal(json_array_get(a, i), json_array_get(b, i)))
+    ++i;
+  if (i < json_array_size(a))
+    printf("; history changed at message %zu", i + 1);
+}
+
+static int cache_report(FILE *recording) {
+  json_t *model = NULL, *prev = NULL, *turn;
+  int changed = 0, status = 1;
+  size_t at = 0;
+  long long total = 0, hits = 0;
+  while ((turn = next_turn(recording, &model, &changed))) {
+    ++at;
+    const json_t *cache = json_object_get(turn, "cache"), *last = json_object_get(prev, "cache");
+    long long count = number(turn, "prompt_tokens"), reused = number(turn, "reused");
+    if (!json_is_integer(json_object_get(turn, "prompt_tokens")) ||
+        !json_is_integer(json_object_get(turn, "reused")) ||
+        count < 0 || count > UINT32_MAX || reused < 0 || reused > count) {
+      fprintf(stderr, "Invalid prompt or reuse count on turn %zu.\n", at);
+      json_decref(turn);
+      goto done;
+    }
+    total += count;
+    hits += reused;
+    printf("%4zu  reused %lld/%lld, uncached %lld", at, reused, count, count - reused);
+    if (cache) {
+      const char *source = text(cache, "source");
+      static const char *const known[] = {"none", "snapshot", "live", "exact", "parked",
+                                          "disk prefix", "disabled", "media", "NemoChonk MTP",
+                                          "unsupported"};
+      const char *label = "unknown";
+      for (size_t i = 0; i < sizeof known / sizeof *known; ++i)
+        if (!strcmp(source, known[i]))
+          label = known[i];
+      printf("; source: %s", label);
+      long long shared = number(cache, "shared");
+      if (shared > reused)
+        printf("; %lld shared tokens not reused", shared - reused);
+      if (number(cache, "fork"))
+        printf("; save point %lld", (long long)number(cache, "fork"));
+      if (last && number(cache, "engine") != number(last, "engine"))
+        printf("; engine reloaded");
+      if (last && number(cache, "pressure_drops") > number(last, "pressure_drops"))
+        printf("; memory pressure dropped parked conversations");
+    }
+    if (prev) {
+      if (changed)
+        printf("; model settings changed");
+      request_changes(json_object_get(prev, "request"), json_object_get(turn, "request"));
+    }
+    putchar('\n');
+    changed = 0;
+    json_decref(prev);
+    prev = turn;
+  }
+  if (ferror(recording) || !at) {
+    fputs("Cannot read recorded turns.\n", stderr);
+    goto done;
+  }
+  printf("%zu turns: %lld of %lld prompt tokens reused, %lld uncached.\n", at, hits, total,
+         total - hits);
+  status = 0;
+done:
+  json_decref(prev);
+  json_decref(model);
+  return status;
+}
+
 static int is_option(const char *arg) { return !strncmp(arg, "--", 2); }
 
 // The length of NAME= in a value that names a model, or 0.
@@ -142,7 +222,7 @@ static int is_left_out(const char *option) {
       "--image-model", "--image-staged", "--image-lane-lib", "--tts-model", "--tts-voice",
       "--asr-model", "--voice-lane-lib", "--video-model", "--media-bin", "--embedding-model",
       "--embedding-lane-lib", "--decision-model", "--decision-device", "--record", "--port",
-      "--host"};
+      "--host", "--kv-profile"};
   for (size_t i = 0; i < sizeof names / sizeof *names; ++i)
     if (!strcmp(option, names[i]))
       return 1;
@@ -322,7 +402,7 @@ static void remove_recording(const char *dir, long pid) {
 
 int quench_replay_main(int argc, char **argv) {
   const char *file = NULL, *out = NULL;
-  int force = 0, own = argc;
+  int force = 0, report = 0, own = argc;
   for (int i = 2; i < argc; ++i) {
     if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h"))
       return usage(stdout, 0);
@@ -332,6 +412,8 @@ int quench_replay_main(int argc, char **argv) {
     }
     if (!strcmp(argv[i], "--force"))
       force = 1;
+    else if (!strcmp(argv[i], "--cache-report"))
+      report = 1;
     else if (!strcmp(argv[i], "--out") && i + 1 < argc)
       out = argv[++i];
     else if (argv[i][0] != '-' && !file)
@@ -339,7 +421,7 @@ int quench_replay_main(int argc, char **argv) {
     else
       return usage(stderr, 2);
   }
-  if (!file)
+  if (!file || (report && (force || out || own < argc)))
     return usage(stderr, 2);
   if (own < argc && !is_option(argv[own]))
     return usage(stderr, 2);
@@ -358,6 +440,10 @@ int quench_replay_main(int argc, char **argv) {
   }
   if (check_lines(recording, file))
     goto done;
+  if (report) {
+    status = cache_report(recording);
+    goto done;
+  }
   if (!force && cli_port_in_use(SERVER_PORT)) {
     fprintf(stderr, "Stop the server on port %d first: two models rarely fit in memory together.\n"
                     "--force starts anyway.\n", SERVER_PORT);

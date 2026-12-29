@@ -2,6 +2,79 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Qwen3.5 4B agent workflows
+
+One `mlx-community/Qwen3.5-4B-4bit` run of the [agent suite](evaluation.md#agent-workflows)
+passed `agent_retry` and `agent_audit`. `agent_boundary` stopped on the
+second call: the model omitted the four leading spaces from the old line
+in `replace_line`. Seven of eight attempted calls were correct; the three
+workflows required nine. There were no HTTP errors. The grader returned 1.
+
+The isolated server used 8,192 positions, BF16 KV, chunk 2,048, reuse on
+and autotuning off. With `--strict-format --effort low --limit 512`,
+temperature 0 and the default seeds, 4,897 of 6,534 prompt IDs were cached.
+Wall time across the tasks was 5.43 s, including the miss. The largest
+endpoint process footprint was 3,776,515,216 bytes and the server process
+energy counter advanced by 1.11 J. These are not peak Metal memory or
+whole-machine energy. This is a single smoke run, not a speed comparison.
+
+## Recurring experts first
+
+**Dropped.** Reading experts used in both preceding long chunks before
+those used only in the last one halved reads on a constructed eight-slot
+example, but didn't reliably reduce reads or time to first ID on
+`NemoChonk-95B-A7B-KS33mg-quench`. The [SSD test](ssd-experts.md#tests)
+used `--characters 24000 --tokens 32 --baseline-stream PATH` (7,773 and
+27 prompt IDs, capacity 16,384, chunks of 2,048, BF16 KV, stock then
+candidate and the reverse, fresh processes). All SSD runs matched the
+resident control's complete IDs, final logits, reuse and draft acceptance.
+
+Without copies at 22 GiB, stock took 8.73 and 8.95 s to first ID versus
+9.01 and 8.69 s. At 8 GiB it took 10.02 and 10.33 s versus 10.37 and
+10.10 s; the first candidate read 37,821 experts against 36,561.
+The SSD runs had no new swapouts, but thermal state rose from nominal to
+fair during the second 22 GiB pair and stayed fair at 8 GiB. The resident
+control incurred swapouts. Keep the existing policy.
+
+## Keeping the second client's conversation
+
+On the 48 GiB M5 Max, `tests/turn_resume_reuse_gpu.py` interrupted a
+32-token greedy reply, ran a 12-token reply for a second client, resumed
+the first, then asked the second client's follow-up. With BF16 KV, 8,192
+positions, 512-row chunks and one 1 GiB parking slot, all three replies
+matched their uninterrupted controls ID for ID. The follow-up reused
+32 parked positions on Qwen3 0.6B and Qwen3.5 0.8B, and 43 on Qwen4
+35B-A3B-abliterated-oQ4-mtp. Qwen4 also restored 4,732 positions from a
+separate conversation spanning multiple pages. This checks continuity,
+not latency or the DFlash2 workload in the [two-client timing trial](#december-22-2026-two-clients-with-and-without---preempt).
+
+## Qwen3.5 KV retrieval qualification
+
+On the 48 GiB M5 Max, `tests/long_context_test.py --qualify-kv --capacity 8192`
+with Ornith-1.5-9B-MLX-4bit, BF16 prefill and 2,048-row chunks produced
+identical greedy output IDs with BF16 and Q8 KV on all three cold prompts.
+The required pair of definitions matched at 2,003 and 8,087 prompt IDs but
+not at 4,063. This is not evidence of a Q8 regression: the BF16 control
+also missed the required answer. The [quality gate](server.md#measured-kv-choice)
+rejected the run and wrote no profile.
+
+With the same settings, Qwen3.5-0.8B-4bit passed only the 2,003-ID task
+and also got no profile. Qwen3.5-4B-4bit returned both definitions in order
+on all three prompts, with identical BF16 and Q8 output IDs. Its profiled
+server chose Q8 under simulated memory pressure, rejected a resize and
+reproduced the first control. The ordinary startup plan kept BF16. This
+qualifies that build and checkpoint at 8,192 positions, not longer contexts.
+
+## Qwen3.5 sibling branches on disk
+
+On the 48 GiB M5 Max, `tests/park_disk_restart_gpu.py` with Ornith-1.5-9B-MLX-4bit,
+`--subdir qwen35-v1`, BF16 KV, capacity 8,192 and chunks of 512 recovered
+2,560 of 2,600 prompt IDs after a restart. The 24 output IDs matched both
+cold controls. Two other prompts diverged from the original at 768 IDs.
+The first shared 768 but reused none. After a restart the second reused
+512 IDs from the [branch checkpoint](server.md#keep-the-prompt-cache-across-restarts).
+Both matched their own cold output IDs. This checks reuse, not session speed.
+
 ## EXL3 coalesced/multi-row decode, 64×64 NAX prefill, grouped NAX MoE, and F16 NAX linear
 
 Rewrote EXL3 packed matrix and MoE projections (`src/exl3.metal`, `src/exl3_graph.c`, `src/expert_layer.c`, `src/decode_build_layers.c`, `mk/tiles.mk`) with:

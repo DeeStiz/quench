@@ -8,7 +8,7 @@ Use a Python 3.15 environment with MLX (the same environment as `make qwen35-ops
 
 ```sh
 model="$HOME/models/Sabi-Noema-1.5-MLX-4bit"
-py="$HOME/.local/share/omlx-python315/0.8.5/bin/python"
+py="${PY:-python3.15}"
 build-local "Sabi MLX CPU conversion" "$py" tools/sabi_pack.py "$model"
 make all build/stages.metallib
 build/quench check "$model" --capacity 65536
@@ -21,7 +21,7 @@ The converter uses 4-bit affine groups of 64 with BF16 scales and biases. It con
 
 Register the directory with a LoopRes-capable server using
 `--alt-model Sabi-Noema-1.5-MLX-4bit --capacity Sabi-Noema-1.5-MLX-4bit=65536`.
-Use the same ID for chat. The [Qwen3.5 text chat](server-api.md#qwen35-text-chat) defaults for the Qwen3.8 template apply: the model thinks, with the effort `xhigh`, unless a request [says otherwise](server-api.md#thinking-options). This path does not implement tools, images or speculative decoding.
+Use the same ID for chat. The [Qwen3.5 text chat](server-api.md#qwen35-text-chat) defaults for the Qwen3.8 template apply: the model thinks, with the effort `xhigh`, unless a request [says otherwise](server-api.md#thinking-options). [Copied drafts](copy-drafts.md#hybrid-recurrent-adapters) are enabled by default in the server with BF16 KV; images and DFlash2 are not supported, and tool accuracy is unverified (though the Qwen3.8 renderer accepts XML tools).
 
 The host test checks the manifest, negative cases, template IDs, dispatch parameters and planner. With [exclusive GPU approval and consumers paused](../AGENTS.md), run
 `quench-build gpu --consumers-paused -- make sabi-gpu-test`.

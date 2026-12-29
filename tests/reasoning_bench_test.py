@@ -968,6 +968,63 @@ class FakeServer:
         self.httpd.server_close()
 
 
+class AgentTest(unittest.TestCase):
+    def test_ordered_workflows(self):
+        boundary, retry, audit = E.agent_tasks()
+        read, edit, _ = boundary.turns[0].calls
+        self.assertEqual(edit.args["old"], read.result.splitlines()[1])
+        self.assertEqual(edit.args["new"], edit.args["old"].replace("<", "<="))
+        self.assertEqual(int(boundary.turns[1].grader.good()), ints(read.result)[0] + 1)
+        fail, config, change, rerun = retry.turns[0].calls
+        self.assertEqual(fail.args, rerun.args)
+        self.assertIn(change.args["old"], config.result.splitlines())
+        self.assertEqual(change.args["new"], f"retries={ints(fail.result)[0]}")
+        spec, report = audit.turns[0].calls
+        active = json.loads(spec.result)["active"]
+        job = next(j for j in csv.DictReader(report.result.splitlines()) if j["job"] == active)
+        self.assertEqual(int(audit.turns[0].grader.good()), int(job["total"]) - int(job["done"]))
+        for task in (boundary, retry, audit):
+            self.assertTrue(run(task, transcript(task))[0]["passed"])
+            self.assertFalse(run(task, transcript(task, parallel=True))[0]["passed"])
+            self.assertFalse(run(task, transcript(task, last="wrong"))[0]["passed"])
+        replies = transcript(retry)
+        replies[1], replies[2] = replies[2], replies[1]
+        row, _ = run(retry, replies)
+        self.assertFalse(row["passed"])
+        self.assertEqual((row["tool_correct"], row["tool_attempts"], row["tool_required"]), (1, 2, 4))
+
+    def test_agent_cost_includes_misses_not_infrastructure_errors(self):
+        task = E.agent_tasks()[2]
+        good, _ = run(task, transcript(task))
+        miss, _ = run(task, transcript(task, last="wrong"))
+        self.assertIsNone(RB.agent_summary([miss])["seconds_per_success"])
+        self.assertIsNone(RB.agent_summary([good])["cached_fraction"])
+        self.assertIsNone(RB.agent_summary([good])["energy_j"])
+        for row in (good, miss):
+            row.update(energy_j=3, wall_s=5, cached_tokens=60)
+            for t in row["turns"]:
+                t["response"]["usage"]["prompt_tokens_details"] = {"cached_tokens": 20}
+        metrics = RB.agent_summary([good, miss])
+        self.assertEqual(metrics["seconds_per_success"], 10)
+        self.assertEqual(metrics["joules_per_success"], 6)
+        self.assertEqual(metrics["cached_fraction"], 0.4)
+        failed, _ = run(task, [b"invalid JSON"])
+        self.assertIsNone(RB.agent_summary([good, failed])["seconds_per_success"])
+
+    def test_agent_http_summary(self):
+        server = FakeServer(E.agent_tasks(), wrong={"agent_boundary"})
+        self.addCleanup(server.close)
+        with scratch() as d, contextlib.redirect_stdout(io.StringIO()):
+            path = Path(d) / "agent.jsonl"
+            self.assertEqual(RB.main(["M", str(path), "--port", str(server.port), "--suite", "agent"]), 1)
+            result = json.loads(path.with_suffix(".results.json").read_text())
+            metrics = result["agent"]
+            self.assertEqual((metrics["successes"], metrics["tasks"]), (2, 3))
+            self.assertEqual(metrics["tool_precision"], 1)
+            self.assertEqual(metrics["tool_recall"], 1)
+            self.assertGreater(metrics["seconds_per_success"], 0)
+
+
 class EndToEndTest(unittest.TestCase):
     def test_cli_against_fake_server(self):
         tasks = E.build_tasks(haystack=800)

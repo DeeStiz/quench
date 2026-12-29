@@ -1156,6 +1156,60 @@ def effort_kwargs_off(r, size):
                   bad_usage=WITH_REASONING_USAGE)
 
 
+AGENT_VERSION = "agent-1"
+
+
+def agent_tasks(gen_seed=GEN_SEED):
+    """Ordered tool conversations, independent of the pinned extended suite."""
+    r = Rng(AGENT_VERSION, gen_seed, "limits")
+    limit = r.between(32, 96)
+    string = {"type": "string"}
+    read = tool("read_file", "Read one file from the project.", {"path": string})
+    edit = tool("replace_line", "Replace one exact line. Include indentation but not the newline.",
+                {"path": string, "old": string, "new": string})
+    check = tool("run_test", "Run one named test.", {"name": string})
+    path = "src/batch.py"
+    old = f"    return size < {limit}"
+    new = f"    return size <= {limit}"
+    patch = Task("agent_boundary", "agent", [
+        Turn("Read src/batch.py, then fix the upper bound: the maximum batch size itself is "
+             "valid. Use replace_line to change only the comparison operator. Run test_batch "
+             "after editing. Return only the number of tests passed.", Integer(3), calls=[
+                 Call("read_file", {"path": path}, f"def accepts(size):\n{old}\n"),
+                 Call("replace_line", {"path": path, "old": old, "new": new}, "1 line changed"),
+                 Call("run_test", {"name": "test_batch"}, "3 passed, 0 failed")]),
+        Turn("Without using tools again, give the smallest positive batch size now rejected. "
+             "Return only the integer.", Integer(limit + 1))], tools=[read, edit, check])
+
+    r = Rng(AGENT_VERSION, gen_seed, "retry")
+    retries = r.between(3, 9)
+    config = "config/jobs.ini"
+    retry = single("agent_retry", "agent",
+                   "Run test_jobs. If it fails, read the config file named in the failure, then "
+                   "replace the failing setting with the expected value, preserving the line's "
+                   "format. Rerun the same test. Return only the final setting line.",
+                   Exact(f"retries={retries}"), tools=[read, edit, check], calls=[
+                       Call("run_test", {"name": "test_jobs"},
+                            f"FAIL {config}: expected retries {retries}, got 1"),
+                       Call("read_file", {"path": config}, "[worker]\nretries=1\ntimeout=15\n"),
+                       Call("replace_line", {"path": config, "old": "retries=1",
+                                             "new": f"retries={retries}"}, "1 line changed"),
+                       Call("run_test", {"name": "test_jobs"}, "1 passed")])
+
+    r = Rng(AGENT_VERSION, gen_seed, "audit")
+    worker = r.choice(["parse", "export", "index"])
+    count = r.between(10, 49)
+    audit = single("agent_audit", "agent",
+                   "Read jobs.json, then read the report it names. For the active job only, "
+                   "return the number of unfinished items as an integer. Do not edit or run tests.",
+                   Integer(count - 7), tools=[read, edit, check], calls=[
+                       Call("read_file", {"path": "jobs.json"},
+                            json.dumps({"active": worker, "report": f"runs/{worker}.csv"})),
+                       Call("read_file", {"path": f"runs/{worker}.csv"},
+                            f"job,total,done\narchive,100,12\n{worker},{count},7\ncleanup,20,20\n")])
+    return [patch, retry, audit]
+
+
 BUILDERS = [
     arith_product, arith_sum40, arith_fraction, arith_gcd_lcm, arith_modpow, arith_hex,
     date_add, date_diff, weekday, utc_offset, duration_sum, unit_bytes,

@@ -53,5 +53,5 @@ reply-form-http-test: build/quench-server-stub
 	$(PYTHON) tests/reply_form_http_test.py build/quench-server-stub
 
 .PHONY: server-catalog-test
-server-catalog-test: build/quench-server-stub
+server-catalog-test: build/quench-server-stub build/chat_cli
 	$(PYTHON) tests/server_catalog_test.py build/quench-server-stub

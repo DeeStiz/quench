@@ -27,7 +27,7 @@ The same folder works with [`quench serve`](commands.md). For Qwen4 keep
 `mtp4.safetensors`. The index can omit the n-gram file. Quench reads its
 rows on demand as the token history changes. Qwen3.5 and Qwen3.8 use the
 text backbone and output head. They skip vision and auxiliary MTP weights.
-EXL3 support does not cover image inputs, LoopRes or other MoE architectures.
+EXL3 support does not cover image inputs, LoopRes, SSD expert paging or other MoE architectures. External DFlash2 drafting works on Qwen3.5/Qwen3.8 and Qwen4 EXL3 checkpoints.
 
 ## File layout
 
@@ -53,8 +53,15 @@ EXL3 support does not cover image inputs, LoopRes or other MoE architectures.
 [The Metal kernels](../src/exl3.metal) scale and rotate each input in groups
 of 128, read 16-bit windows from the circular stream of each 16 × 16 tile,
 then rotate and scale the output. The two transforms share the normalization
-factor 1/128. The decoder reuses two FP32 activation buffers across projections,
-keeps weights packed and uses BF16 activations and KV. The
+factor 1/128. Single-row decode uses coalesced threadgroup tile staging
+(`exl3_product`), 2–8-row verification reuses unpacked tiles in registers
+(`exl3_product_r2`..`exl3_product_r8`, bit-exact with `exl3_product`), prompt
+chunks (`rows >= 9`) run double-buffered 64 × 64 F16 NAX/portable/MMA tiles
+(`exl3_product_nax`), and plain FP16 matrices run `decoder_f16_linear_nax`.
+The decoder reuses two FP32 activation buffers across projections, keeps
+weights packed, uses BF16 activations, and supports BF16 KV as well as the
+adapter's quantized KV modes (`q8`/`k8v4` on Qwen3, Llama 3, Qwen3.5 and
+Qwen4, plus `nvfp4` on Qwen3.5 and Qwen4). The
 [upstream reference](https://github.com/turboderp-org/exllamav3/blob/a7c9ade2940f58281d77a556699ccb3c1bfe8454/tests/testlib/trellis.py)
 describes the bit order and codebooks.
 
@@ -64,8 +71,12 @@ The [checkpoint reader](../src/exl3_banks.c) checks every expert and builds
 a table of word offsets, bit rates and codebooks. It assembles each packed
 projection in expert order using the shared weight reader. The Metal kernels
 use the router's IDs to select factors and tiles for the gate, up and down
-projections. Qwen3 and Qwen3.5 combine eight BF16 outputs per token
-with FP32 router weights. Qwen3.5 and Qwen4 also run a shared expert.
+projections, and for prompt chunks (`rows >= 16`) group tokens by expert to
+run 64 × 64 NAX tiles (`exl3_expert_{input,product,output}_grouped`) with
+FP32 accumulation in `exl3_expert_combine_grouped` (Qwen3/Qwen3.5 MoE) or
+`exl3_q4_combine_grouped` (Qwen4). Qwen3 and Qwen3.5 combine eight BF16
+outputs per token with FP32 router weights. Qwen3.5 and Qwen4 also run a
+shared expert.
 
 [Embedding rings](https://github.com/turboderp-org/exllamav3/blob/a7c9ade2940f58281d77a556699ccb3c1bfe8454/exllamav3/modules/quant/exl3_lib/ngram_codec.py)
 store an F16 scale and little-endian symbols. Token embeddings apply a
@@ -74,6 +85,8 @@ store an F16 scale and little-endian symbols. Token embeddings apply a
 eight bits per symbol.
 
 ## Verification
+
+[Synthetic kernel benchmarks after the NAX/multi-row rewrite](experiments.md#exl3-coalescedmulti-row-decode-6464-nax-prefill-grouped-nax-moe-and-f16-nax-linear) cover `exl3_product_r2..r8`, `exl3_product_nax`, grouped NAX MoE and `decoder_f16_linear_nax` (`tests/exl3_gpu_test.py --bench`).
 
 [Qwen3 and Qwen3.5 MoE results](experiments.md#exl3-on-qwen3-and-qwen35-moe) include copied drafts and plain decoding.
 

@@ -80,7 +80,7 @@ All can be set explicitly on any chip (`--capacity`, `--chunk`, the other [tunin
 ## What is unverified on other chips
 
 - **Coverage.** The M1 Max reports do not establish correctness on all of family 7. They cover one chip, macOS 27 and two models, and only Qwen4's output was compared token by token. On 0.3.4 each Mac ran three rounds of every chunk and one of chunk 9, and both ran every chunk again on 0.3.5. Families 8, 9 and 11 still need native runs. Apple's offline compiler does turn the 1,007 kernels without tensor operations into machine code for M1, M2, M3 and M4 (`make older-gpu-test`). It cannot translate the other 189 for any GPU, the M5 included.
-- **Tensor operations.** 189 of the 1,196 kernels, in 23 of the 42 stage shaders (`STAGE_AIR`), reach Metal Performance Primitives `matmul2d`. Apple's tables list tensors and machine-learning encoding from family 7, and the operation is resolved by the OS for the GPU at pipeline build time. Chips before the M5 run it without matrix units, more slowly ([which kernels, and the cost](#kernels-with-tensor-operations)).
+- **Tensor operations.** 24 of the 45 stage shaders (`STAGE_AIR`), plus standalone `router.metal`, reach Metal Performance Primitives `matmul2d`. Apple's tables list tensors and machine-learning encoding from family 7, and the operation is resolved by the OS for the GPU at pipeline build time. Chips before the M5 run it without matrix units, more slowly ([which kernels, and the cost](#kernels-with-tensor-operations)).
 - **Thread groups.** Some Qwen4, NemoChonk, Nemotron-H and Gemma 4 kernels are dispatched with 512 or 1,024 threads in a group, and an M1 or M2 allows fewer when a kernel needs many registers. On December 22, 2026 the offline compiler's register counts put all 29 of them within the limit there. If one did not fit, the engine would stop with the kernel's name and both numbers.
 - **Token parity.** The layout of a cooperative tensor and the accumulation order inside `matmul2d` are the implementation's. Outputs on another family can differ in the last bits, and a greedy token can flip. Parity claims in the other documents are for the M5 Max.
 - **Speed and thermals.** Chunk sizes, row limits, fusion choices and thread-group shapes were chosen on the M5 Max.
@@ -93,16 +93,18 @@ An M5 or M6 GPU runs `matmul2d` on matrix units. An M1 to M4 has none, so its sh
 
 | Model | Shaders | When they run | Kernels without them |
 | --- | --- | --- | --- |
-| Qwen3.5, Qwen3.8 | `staged`, `layer_prefill` | Prompts, with the matrix-unit kernels | [Row kernels](server-api.md#qwen35-prefill-route), the default below family 10 |
+| Qwen3.5, Qwen3.8 | `staged`, `layer_prefill`, `exl3` | Prompts, and 6–16-row DFlash2 verification on Qwen3.8 27B | [Row kernels](server-api.md#qwen35-prefill-route), the default below family 10 |
 | ACE-Music | `stages`, `audio_dsp` | Optional fast projections and convolutions | The default ones |
 | Nemotron Decision | `decision` | Every question on the GPU | [The CPU engine](decision.md) |
-| Qwen4 | `staged`, `stages`, `packed`, `ple`, `dense_attention`, `sparse`, `vocabulary`, `qwen4_tile` | Prompts, and on M5 and later checking 7 or 8 tokens at once | Up to 4 rows at a time |
+| Qwen4 | `staged`, `stages`, `packed`, `ple`, `dense_attention`, `sparse`, `vocabulary`, `qwen4_tile`, `exl3` | Prompts, and on M5 and later checking 7 or 8 tokens at once | Up to 4 rows at a time |
+| Qwen4-Exp | `staged`, `q4x_ops`, `sparse`, `dense_attention` | Prompts | Up to 8 rows at a time |
 | Nemotron-H | `staged`, `kv_attention` | Prompts | Up to 8 rows at a time |
 | Inkling-2 | `staged`, `kv_attention`, `inkling2`, `quant_decode` | Prompts, and the vocabulary projection of every token | Up to 8 rows at a time, none for the vocabulary |
 | NemoChonk | `staged`, `nemochonk_moe` | Prompts | None |
 | Gemma 4 | `staged`, `gemma4` | Prompts | Up to 15 rows at a time, 8 for the 26B-A4B |
 | LFM3 | `staged`, `muse_glimmer`, `dflash` | Prompts | Up to 8 rows at a time |
-| Muse Glimmer | `muse_glimmer`, `int8_prefill` for [8-bit prompts](int8-prefill.md) on an M5, and `staged` and `ple` for [MLX files](muse-glimmer.md#mlx-affine-checkpoints) | Prompts, and checking 6 or more tokens at once with a draft | Up to 15 rows at a time, 5 with a draft or an MLX file |
+| Shared decoder (Qwen3, Llama 3, GLM-4.7-Flash, GPT-OSS, Mistral Small 4) | `staged`, `decoder_attention`, `latent_attention`, `muse_glimmer`, `exl3` | Prompts | Up to 8 rows at a time |
+| Muse Glimmer | `muse_glimmer`, `int8_prefill` for [8-bit prompts](int8-prefill.md) on an M5 (INT4 and MLX g64), and `staged` and `ple` for [MLX files](muse-glimmer.md#mlx-affine-checkpoints) | Prompts, and checking 6 or more tokens at once with a draft | Up to 15 rows at a time, 5 with a draft or an MLX file |
 | Draft models | `dflash`, `dspark`, `muse_glimmer`, `ple`, `quant_decode`, `vocabulary` | Every drafted block | None. Decode without a draft |
 
 A row is one token. The kernels for a few rows are the ones that write replies, and `--chunk` with that number makes them read a whole prompt. That is slow: on the M5 Max a 2,048-token prompt took 6 to 24 times as long as with tensor operations, except Qwen3.5 with its row kernels (4 to 5 times).
@@ -145,15 +147,15 @@ Each requirement is one of: **(a)** needs Metal 4 and macOS 26 on any Apple sili
 
 ### Shaders
 
-Forty-one files in `src/*.metal` (`STAGE_AIR` in `Makefile` and `mk/*.mk`) compile into `build/stages.metallib` with `-std=metal4.0 -mmacosx-version-min=26.2`; three more (`router.metal`, `fish.metal`, `qwen3_tts.metal`) build standalone libraries (44 `.metal` files total).
+Forty-five files in `src/*.metal` (`STAGE_AIR` in `Makefile` and `mk/*.mk`) compile into `build/stages.metallib` with `-std=metal4.0 -mmacosx-version-min=26.2`; three more (`router.metal`, `fish.metal`, `qwen3_tts.metal`) build standalone libraries (48 `.metal` files total).
 
 | Used by the shaders | Where | First family or version | Class |
 | --- | --- | --- | --- |
-| Tensors and `matmul2d` with cooperative tensors, in `execution_simdgroup` and `execution_simdgroups<N>` scope | 23 `STAGE_AIR` shaders, some through `src/kv_tiles.h` and `src/mpp_accumulator.h`, plus standalone `router.metal` | 7, MSL 4.0, macOS 26 | (a) |
+| Tensors and `matmul2d` with cooperative tensors, in `execution_simdgroup` and `execution_simdgroups<N>` scope | 24 `STAGE_AIR` shaders, some through `src/kv_tiles.h` and `src/mpp_accumulator.h`, plus standalone `router.metal` | 7, MSL 4.0, macOS 26 | (a) |
 | `bfloat` scalars and vectors | most shaders | 6, MSL 3.1 | (d) |
 | SIMD-scoped permute: `simd_shuffle`, `simd_shuffle_xor`, `simd_shuffle_down` | most shaders | 6 | (d) |
 | SIMD-scoped reduction: `simd_sum`, `simd_max`, `simd_min`, `simd_any`, prefix sums | most shaders | 7 | (b) family 7 |
-| SIMD-scoped matrix multiply: `simdgroup_float8x8` | `src/delta.metal`, `src/audio_dsp.metal`, and the matrix library through `src/mpp_accumulator.h`, `src/matrix_blocks.h`, `src/attention_blocks.h` and `src/head_blocks.h` | 7 | (b) family 7 |
+| SIMD-scoped matrix multiply: `simdgroup_float8x8` | `src/delta.metal`, `src/audio_dsp.metal`, `src/dense_attention.metal`, `src/muse_glimmer.metal`, `src/staged.metal`, and the matrix library through `src/mpp_accumulator.h`, `src/matrix_blocks.h`, `src/attention_blocks.h` and `src/head_blocks.h` | 7 | (b) family 7 |
 | 64-bit integers (`ulong`) | most shaders | 3 | (d) |
 | `atomic_uint` with relaxed ordering | counters and selectors | all | (d) |
 | Thread groups up to 1,024 threads, with thread-group arrays up to 16 KiB (limits 1,024 and 32 KiB) | dispatch widths 32 to 1,024 | the limits are the same for families 7 to 11 | (d), width checked |
@@ -165,9 +167,9 @@ So nothing the engine uses is first available above family 7. The earlier thresh
 
 | M5 assumption | Where | Effect elsewhere |
 | --- | --- | --- |
-| Hardware tensor path for `matmul2d` | [the 23 `STAGE_AIR` tensor shaders](#kernels-with-tensor-operations) (plus `router.metal`) | Slower prompts. Only Qwen3.5 has a second set of kernels for them. |
+| Hardware tensor path for `matmul2d` | [the 24 `STAGE_AIR` tensor shaders](#kernels-with-tensor-operations) (plus `router.metal`) | Slower prompts. Only Qwen3.5 has a second set of kernels for them. |
 | Kernel sweep candidates and the 3% threshold | `src/tuning.c` | None on correctness. The candidates were written for the M5, so there may be less to win. |
-| 131,072-position default: 48 GiB of memory, a 36 GiB working set, 12 GiB and 3 GiB of headroom | `tune_context` in `src/tuning.h` | Smaller Macs, and families below 10, default to 65,536. |
+| 131,072-position default: 48 GiB of memory, a 36 GiB working set, 12 GiB and 3 GiB of headroom | `tune_context` in `src/tuning.h` | Smaller Macs, and families below 10, keep the family default (65,536, or 32,768 for shared-decoder families and Qwen4-Exp). |
 | Parking cap of a sixth of memory | `tune_park` in `src/tuning.h` | Scales with memory. |
 | Working set two-thirds or three-quarters of memory, largest buffer half of memory | `qd_hardware_assume`, for `--memory-gib` only | Assumptions for a Mac that is not measured. A measured Mac uses Metal's own figures. |
 | 1 GiB mapped spans for weights | `src/checkpoint_bind.c`, `src/dflash.c`, `src/dspark.c`, `src/qwen35.c`, `src/ace_dit.c` | None. Every documented `maxBufferLength` is larger, and each span is checked. |

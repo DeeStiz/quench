@@ -244,17 +244,30 @@ int main(void) {
   resume(&st, a, 4);
   qd_park_save_prompt(&st, mock_data, a, 4, 0);
   qd_park_push_live(&st, 5);
+  unsigned char *paused = malloc(qd_park_turn_bytes(&st, 5));
+  assert(paused);
+  qd_park_turn_transfer(&st, mock_data, paused, 5, 0);
   qd_park_clear_live(&st); // paused with 6 pending
   qd_park_push_live(&st, 99);
   assert(!st.live.length);
   resume(&st, b, 4);
+  fill_rolling(0x41);
+  fill_rows(0, 4, 0x42);
   qd_park_save_prompt(&st, mock_data, b, 4, 0);
+  qd_park_turn_transfer(&st, mock_data, paused, 5, 1);
+  free(paused);
+  assert(!st.live.length && st.parked_count == 1);
   qd_park_adopt(&st, a, 6);
   qd_park_push_live(&st, 7);
   fill_rolling(0x21);
   fill_rows(0, 7, 0x22);
   r = resume(&st, a, 8);
   assert(r.reused == 7 && r.reuse_source == QD_REUSE_LIVE && rolling_is(0x21));
+  r = resume(&st, b, 6);
+  assert(r.reused == 4 && r.reuse_source == QD_REUSE_PARKED && rolling_is(0x41) &&
+         rows_are(0, 4, 0x42));
+  r = resume(&st, a, 8);
+  assert(r.reused == 7 && r.reuse_source == QD_REUSE_PARKED);
   uint32_t leaves[6] = {1, 2, 3, 4, 5, 77}; // no mark to go back to
   r = resume(&st, leaves, 6);
   assert(!r.reused && r.shared == 5 && r.parked == 1 && !st.live.length);
