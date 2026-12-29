@@ -46,9 +46,9 @@ channel. Use temperature zero for greedy output. Sampling defaults to temperatur
 
 [Sabi-Noema 1.5](sabi.md) uses this text route with a two-pass LoopRes adapter and separate state for each pass. See its guide for conversion and verification.
 
-Use a plain `qwen3_5` or `qwen3_5_text` checkpoint with the Qwen NFC ByteLevel tokenizer. For `qwen3_5_moe` (35B-A3B and 122B-A10B) and `qwen3_next` (Qwen3-Next 80B-A3B) see the [supported text checkpoints and limits](runtime.md#qwen-experts). A leading system message is optional. Include a user query and use strings or OpenAI text parts. Thinking starts as the checkpoint's `chat_template.jinja` has it: on for Qwen3.5 4B and Ornith-1.5, off for Qwen3.5 0.8B and for a checkpoint without that file. Set `enable_thinking` to change it. The renderer discards prior reasoning through the last user turn. Compatible checkpoints also accept [inline images](server-lanes.md#image-input) in user messages. Plain checkpoints support function tools, XML tool calls and grouped tool results. Dust rejects tools. Audio, video and ACE loop sidecars are rejected. Sampling is supported. [Conversation reuse](#qwen35-conversation-reuse) keeps the live conversation and parks others in host memory. Text requests with BF16 KV enable [copied drafts](copy-drafts.md#hybrid-recurrent-adapters) (`copy_gram = 8`) by default; image prompts, quantized KV (`nvfp4`, `q8`, `k8v4`), restricted heads and hidden taps decode plainly.
+Use a plain `qwen3_5` or `qwen3_5_text` checkpoint with the Qwen NFC ByteLevel tokenizer. For `qwen3_5_moe` (35B-A3B and 122B-A10B) and `qwen3_next` (Qwen3-Next 80B-A3B) see the [supported text checkpoints and limits](runtime.md#qwen-experts). A leading system message is optional. Include a user query and use strings or OpenAI text parts. The checkpoint's `chat_template.jinja` sets the native thinking default. It is on for Qwen3.5 4B and Ornith-1.5, off for Qwen3.5 0.8B and for a checkpoint without that file. Set `enable_thinking` to change it. The renderer discards prior reasoning through the last user turn. Compatible checkpoints also accept [inline images](server-lanes.md#image-input) in user messages. Plain checkpoints support function tools, XML tool calls and grouped tool results. Dust rejects tools. Audio, video and ACE loop sidecars are rejected. Sampling is supported. [Conversation reuse](#qwen35-conversation-reuse) keeps the live conversation and parks others in host memory. Text requests with BF16 KV enable [copied drafts](copy-drafts.md#hybrid-recurrent-adapters) (`copy_gram = 8`) by default; image prompts, quantized KV (`nvfp4`, `q8`, `k8v4`), restricted heads and hidden taps decode plainly.
 
-When the checkpoint uses the Qwen3.8 template, thinking defaults to `xhigh` and prior reasoning is preserved by default. Set `reasoning_effort` to `medium` for no extra reasoning instruction or `low` for a brief one. Set `enable_thinking` to false to turn thinking off.
+The Qwen3.8 template defaults to `xhigh` and preserves prior reasoning. The [Lean profile](commands.md#reasoning-defaults) turns thinking off on Qwen3.5 and Qwen3.8 27B where supported. It leaves history handling alone. Set `reasoning_effort` to `medium` for no extra reasoning instruction or `low` for a brief one. Set `enable_thinking` to false to turn thinking off.
 
 #### Qwen3.5 prefill route
 
@@ -193,7 +193,7 @@ Only the primary loads at startup. On a switch the server checks the new model's
 
 ### Messages and replies
 
-Qwen4 request fields include `messages` (system, developer, user, assistant and tool roles, with [inline images](server-lanes.md#image-input) supported in user messages), `tools`, `tool_choice`, `parallel_tool_calls` and `response_format` ([structured replies](#structured-replies)), `max_tokens` / `max_completion_tokens`, `stop` (up to four strings, applied to the content), `reasoning_effort` (`none`/`off`, `minimal`/`low`, `medium`/`high`, `xhigh`/`max`), `enable_thinking` and `chat_template_kwargs` (`enable_thinking`, `reasoning_effort`, `preserve_thinking`). Without them the checkpoint's default applies: high effort, earlier reasoning kept.
+Qwen4 request fields include `messages` (system, developer, user, assistant and tool roles, with [inline images](server-lanes.md#image-input) supported in user messages), `tools`, `tool_choice`, `parallel_tool_calls` and `response_format` ([structured replies](#structured-replies)), `max_tokens` / `max_completion_tokens`, `stop` (up to four strings, applied to the content), `reasoning_effort` (`none`/`off`, `minimal`/`low`, `medium`/`high`, `xhigh`/`max`), `enable_thinking`, [`reasoning_budget`](#experimental-qwen4-reasoning-budgets) and `chat_template_kwargs` (`enable_thinking`, `reasoning_effort`, `preserve_thinking`). Qwen4 keeps earlier reasoning and uses high effort by default. See [thinking options](#thinking-options) for how launch settings and request fields interact.
 
 Use a positive integer for either output limit. When both are present, `max_completion_tokens` wins. Omit the limits to use the remaining context. A request with `n` must ask for exactly one choice. Use a boolean for `stream` and integers for `seed` and `top_k`. Both `0` and `-1` disable top-k filtering. The server checks these options, sampling ranges and stop strings before switching to a requested model. Invalid values return HTTP 400.
 
@@ -230,11 +230,35 @@ A tool with `defer_loading: true` stays out of the prompt until a `tool_addition
 
 ### Thinking options
 
-`/v1/models`, `/v1/models/:id` and `/v1/opencode/models` say what each chat model's thinking can be set to, in a `reasoning` object with the names OpenRouter uses. This is Qwen4's:
+`/v1/models`, `/v1/models/:id` and `/v1/opencode/models` report each model's
+supported efforts and effective default in the OpenRouter `reasoning` format.
+For example, this excerpt shows Qwen4 on a server started with the
+[Lean profile](commands.md#reasoning-defaults).
 
 ```json
-"reasoning": {"mandatory": false, "default_enabled": true, "supported_efforts": ["xhigh", "high", "low", "none"], "default_effort": "high"}
+{
+  "reasoning": {
+    "mandatory": false, "default_enabled": true,
+    "supported_efforts": ["xhigh", "high", "low", "none"], "default_effort": "low"
+  }
+}
 ```
+
+On `/v1/models` and `/v1/models/:id`, `quench.thinking.default` also reports
+`low` in this example. `quench.reasoning_budget` is `32`. That field appears
+only when the launch profile sets a numeric target for this model.
+
+To keep both defaults, omit `reasoning_effort` and `enable_thinking` at the
+top level and inside `chat_template_kwargs`, and omit the top-level
+`reasoning_budget`. Any one of these controls replaces the entire launch
+profile. For example, explicitly sending `"reasoning_effort": "low"` drops
+the 32-token target. Sending just `"reasoning_budget": 64` uses Qwen4's
+native high effort with a target of 64. Setting `preserve_thinking` alone
+keeps the profile. This rule also applies to `reasoning.effort` on
+[Responses](#responses-api) and `thinking` or `output_config.effort` on
+[Messages](#thinking-and-effort-on-v1messages).
+
+The table shows native defaults without a launch profile.
 
 | Model | Thinking | `supported_efforts` | `default_effort` |
 |---|---|---|---|
@@ -257,14 +281,14 @@ A tool with `defer_loading: true` stays out of the prompt until a `tool_addition
 | DeepSeek-R1-0528-Qwen3 | Always on | | |
 | Llama 3, Dust | None | | |
 
-- Every listed effort gives a prompt of its own. The options come from one table in [`src/chat_thinking.c`](../src/chat_thinking.c), which also reads each request's effort, and `make thinking-options-test` checks them, and this list, against the prompts.
+- Each listed effort has its own prompt. `make thinking-options-test` checks the native options in [`src/chat_thinking.c`](../src/chat_thinking.c) and this table against the prompts.
 - A model that only turns thinking on or off lists `high` and `none`.
 - For your own client, `quench.thinking` in `/v1/models` has the same four fields for every chat model, for example `{"kind": "switch", "efforts": ["high", "none"], "default": "high", "can_disable": true}`. `kind` is `levels`, `switch`, `always` or `never`. `efforts` lists what to send as `reasoning_effort` and is empty when there is nothing to choose, and `default` is then `null`. Show a switch as on and off, and send `high` and `none`.
 - `mandatory` is true for a model that can't stop thinking. `reasoning_effort: "none"` and `enable_thinking: false` then get a 400.
 - A model that always thinks and has nothing to set has an empty `supported_efforts` and no `default_effort`. A model that never thinks has no `reasoning` at all.
 - For Qwen3.5 the default, and for Qwen3, DeepSeek and Llama all the options, come from the checkpoint's own chat template, so another release can differ from the table.
 
-`reasoning_effort` takes `none` (or `off`), `minimal`, `low`, `medium`, `high`, `xhigh` and `max` with every model, because clients send one without knowing the model. An effort that the model doesn't list becomes the next higher one it has, or its highest. `max` and `xhigh` are the same. A model that never thinks accepts every effort and ignores it. `enable_thinking: true` without an effort uses the model's default, or `high` where the default is off.
+`reasoning_effort` takes `none` (or `off`), `minimal`, `low`, `medium`, `high`, `xhigh` and `max` with every model, because clients send one without knowing the model. An effort that the model doesn't list becomes the next higher one it has, or its highest. `max` and `xhigh` are the same. A model that never thinks accepts every effort and ignores it. `enable_thinking: true` without an effort uses the model's native default, or `high` where the native default is off and thinking is available.
 
 ### Thinking and effort on `/v1/messages`
 
@@ -438,18 +462,19 @@ With the early checkpoint enabled throughout, four fresh greedy server runs repl
 
 ### Experimental Qwen4 reasoning budgets
 
-A server started with [`--reasoning-budget auto`](commands.md#reasoning-defaults)
-uses a per-model profile. It applies only when the request omits
-`reasoning_effort`, `enable_thinking` (including in `chat_template_kwargs`)
-and `reasoning_budget`. The same rule applies after translating Responses and
-Messages requests. An explicit `"reasoning_budget": "auto"` invokes the
-Qwen4 request classifier below, even on a server with a launch profile.
+By default the server adds no reasoning target. On Qwen4, set
+`reasoning_budget` in a Chat Completions request to override the
+[launch profile](#thinking-options) for that request. Other models reject
+this field with HTTP 400.
 
-The default server does not add a budget. Opt in per request with `"reasoning_budget": "auto"` or start `quench-server` with `--adaptive-reasoning`. A request can override the flag. Other adapters ignore the flag and reject the request field.
+The request value `"auto"` selects a target by inspecting the request.
+`--adaptive-reasoning` enables that classifier by default. The launch flag
+[`--reasoning-budget auto`](commands.md#reasoning-defaults) selects a
+profile by model, independent of the request text.
 
 | Request value | Behavior |
 | --- | --- |
-| `"auto"` | Shorten selected routine first turns. Explicit thinking or effort controls, conversation history, multimodal input and unmatched requests keep the original policy. |
+| `"auto"` | Shorten selected routine first turns. Explicit thinking or effort controls, conversation history, multimodal input and unmatched requests leave the target unset. |
 | `"steps"` | Add tool-step selection and earlier cycle detection to `"auto"`. Use `--step-reasoning` for this server default. |
 | `"unlimited"` | Bypass the extra budget. Existing loop detection, context and output limits still apply. |
 | integer 1–1048576 | Manually request a reasoning token target. This can end useful reasoning early. Thinking disabled stays disabled. |
@@ -462,9 +487,11 @@ The rules above require a read-only catalog (`read`, `glob`, `grep`, `list`) or 
 
 Step mode also watches for 12 consecutive matching prose sentences with a cycle of one to four sentences, or three complete repetitions of a five to eight sentence passage. Each must have at least five words. Numbers, code punctuation and truncated lines reset the detector. A cycle ends reasoning at the next replaceable token even on an otherwise unrestricted step. The existing 40-sentence guard still applies. Explicit thinking and effort controls bypass both new features. The ordinary loop guard remains available. Inspect `usage.quench_reasoning.step` and `loop_closed` on steps requests without explicit effort controls.
 
-When reasoning reaches its target, the next replaceable ID at the end of a verification block becomes the closing reasoning marker. A block can overshoot the target. The budget preserves a natural `</think>`, `<|im_end|>` or `<|endoftext|>` at that boundary. Answer text and tool arguments are outside the budget. The ordinary completion limit still counts everything, so a small `max_tokens` can still truncate a response. Neither the prompt template nor the sampling defaults change.
+When reasoning reaches its target, the next replaceable ID at the end of a verification block becomes the closing reasoning marker. A block can overshoot the target. The budget preserves a natural `</think>`, `<|im_end|>` or `<|endoftext|>` at that boundary. Answer text and tool arguments are outside the budget. The ordinary completion limit still counts everything, so a small `max_tokens` can still truncate a response. The request field itself leaves the native effort and sampling defaults alone.
 
-For budget-enabled requests, inspect `usage.quench_reasoning.budget` (zero means no additional limit) and `usage.quench_reasoning.closed` (the budget caused a close). Streaming requires `stream_options.include_usage`. The existing reasoning token count reports actual usage. For validation run `python3.15 tests/reasoning_server_test.py MODEL_ID` in an exclusive window against an isolated Qwen4 server on port 18296 with the flag enabled. The harness grades generated tool calls without executing them.
+On Chat Completions requests with a budget, inspect `usage.quench_reasoning.budget` (zero means no additional limit) and `usage.quench_reasoning.closed` (the budget caused a close). Streaming requires `stream_options.include_usage`. Read `usage.completion_tokens_details.reasoning_tokens` for the actual count.
+
+For validation run `python3.15 tests/reasoning_server_test.py MODEL_ID` in an exclusive window against an isolated Qwen4 server on port 18296 with `--adaptive-reasoning`. The harness grades generated tool calls without executing them.
 
 For step selection, run `python3.15 tests/step_reasoning_test.py MODEL_ID` in the same isolated setup. The harness supplies tool history, checks read calls and evaluates generated integer expressions with a restricted interpreter. It never executes model-generated commands.
 
@@ -493,7 +520,7 @@ For Inkling, `enable_thinking: false` sets the template’s effort level to zero
 
 ### Nemotron-H
 
-Nemotron 3.5 Lightning and Cascade-3 30B-A3B (MLX 4–8-bit) run today, and Bolt 74B-A9B and Super VL 120B-A12B (`nemotron_h_puzzle`/`nemotron_h_omni`, LatentMoE + `NVFP4` GGUF and [SSD expert paging](ssd-experts.md)) are wired and awaiting real-checkpoint GPU parity. The adapter uses Hugging Face ByteLevel BPE and its own C port of `chat_template.jinja`. It accepts text, streams reasoning and content, and uses XML function calls. Old reasoning is removed by default; set `chat_template_kwargs.truncate_history_thinking` to `false` to keep it. `enable_thinking: false` closes the thought in the prompt.
+Nemotron 3.5 Lightning and Cascade-3 30B-A3B (MLX 4, 5, 6 or 8-bit weights) run today, and Bolt 74B-A9B and Super VL 120B-A12B (`nemotron_h_puzzle`/`nemotron_h_omni`, LatentMoE + `NVFP4` GGUF and [SSD expert paging](ssd-experts.md)) are wired and awaiting real-checkpoint GPU parity. The adapter uses Hugging Face ByteLevel BPE and its own C port of `chat_template.jinja`. It accepts text, streams reasoning and content, and uses XML function calls. Old reasoning is removed by default; set `chat_template_kwargs.truncate_history_thinking` to `false` to keep it. `enable_thinking: false` closes the thought in the prompt.
 
 Nemotron defaults to greedy decoding. A positive temperature enables seeded
 BF16 logit sampling on the CPU with `top_k`, `top_p`, `min_p` and

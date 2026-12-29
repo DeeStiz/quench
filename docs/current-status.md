@@ -9,6 +9,7 @@ This page says what is true of `main` now and what is still open. Results and dr
 - **Chat models.** [Supported models](runtime.md#running-a-model) lists each family's inputs, drafting and KV formats, and the checkpoints we have run. `build/quench check MODEL` says whether one fits your Mac.
 - **Other models.** [Models and lanes](runtime.md#non-llm-models-and-lanes) covers speech, images, video, embeddings, decisions and music. ACE-Music runs from the command line only.
 - **Server.** [`quench-server`](server.md) keeps one chat model loaded and [switches on request](server-api.md#selecting-a-model). The [other lanes](server-lanes.md) load beside it when memory allows and replace idle ones when it doesn't.
+- **Workload planning.** [`quench optimize`](commands.md#plan-for-a-workload) prints a server command or starts it with `--serve`. The [Lean profile](commands.md#reasoning-defaults) selects reasoning settings for short proofs. Other workloads keep native reasoning unless you opt in.
 - **Hardware.** Everything here was measured on a 48 GiB M5 Max. Other Apple chips are [unverified](hardware.md#what-is-unverified-on-other-chips), and an M1 Max, which got wrong output from 0.3.0, gives the [right output](hardware.md) since 0.3.3 at every prompt chunk tested on macOS 27.
 
 Qwen4 has had the most testing. Start with its [guide](qwen4.md), then the [engine](native-engine.md), the [generator's defaults](fixed-token-generation.md#choosing-a-decoding-path) and [tuning](tuning.md).
@@ -36,6 +37,13 @@ For Qwen4, keep three comparisons separate.
 - **Python reference, bit for bit.** `tests/reference/` holds the runner the engine was ported from, as a test oracle. It takes MLX's masked attention plan, which the engine now replaces past 2,051 keys (`--masked-attention` restores it), so parity holds with that plan. Parity tests compare each C graph with it op for op, then compare output tokens and every state buffer. This covers decode, MTP with both verifiers, and prefill chunks of 1–2,048 rows, dense and sparse, verified to 32,771 keys.
 - **Pinned oMLX (`9f86abb`), for accuracy.** `tools/check_accuracy.py` judges logits and per-layer error against oMLX's own differences across chunk sizes. BF16 KV [passed at every length tested](archive/engine-audit.md#precision-choice). NVFP4 exceeded the KL limit at 12,000 IDs with 2,048-row chunks. Passing allows some disagreement on greedy IDs.
 - **Server state, exactly.** Reused, parked and save-point state must give the same output IDs as a fresh engine with the same chunk boundaries. Replaying the rows in a different batch size can change them. The draft statistics must match too, except after prefix reuse, which is checked within 0.15 of fresh acceptance. Tokenizer and chat rendering are checked against the checkpoint's Python. [Server tests](server.md#tests)
+
+[Task evaluation](evaluation.md) checks answers separately from engine parity.
+The 71-task suite, three [agent workflows](evaluation.md#agent-workflows) and
+[100 Lean proof tasks](evaluation.md#lean-proof-tasks) have separate scores.
+Compare the [first attempts with different server defaults](experiments.md#reasoning-defaults-for-lean)
+separately from the [runs with compiler feedback](experiments.md#lean-proofs-with-one-retry).
+Only the Qwen4 profile comparison covered all 100 tasks.
 
 ## Next
 
@@ -68,6 +76,7 @@ This is the only list of open work. When an item ships or is dropped, delete it 
   - the BF16 checkpoint, and any run on an M1 to M4.
 - **Looped GLMs.** Build the [loop engine](roadmap-models.md#glm-54) when a GLM with GLM-5.4's loop is released that fits a Mac.
 - **Chat templates.** Qwen3, Llama 3, GLM-4.7-Flash and GPT-OSS [run their checkpoint's own template](experiments.md#december-22-2026-running-a-checkpoints-own-chat-template), and new families will too. The older ones keep the renderers written for them. Decide whether to switch Ornith, whose prompts are wrong today. Gemma 4 keeps its [native tool declarations](experiments.md#gemma-tool-properties).
+- **Lean proof completion.** Check the [opt-in profile](experiments.md#reasoning-defaults-for-lean) on new source files and extend the smaller Qwen3.8, Glimmer and Gemma 4 samples. Qwen4's held-out baseline solved no tasks, so the time per accepted proof could not be compared on that split.
 - **Short answers and reasoning.** Check the [Glimmer IQ3_S effort result](experiments.md#glimmer-effort-and-short-answers) on native INT4 and longer coding tasks. For Qwen4 with BF16 KV, check exact answers and file selection before broadening [automatic limits](server-api.md#experimental-qwen4-reasoning-budgets).
 - **Forced replies on Muse Glimmer.** Under a schema or a required call, its grammar lets one thought follow another without limit, which kept [Inkling-2](experiments.md#december-23-2026-forced-replies-on-inkling-2-with-thinking-off) from ever making a call. Glimmer made its call on the one prompt tried. Allow a single thought if another prompt makes it repeat itself.
 - **Larger Gemma 4 models after a tool result.** With thinking off, the grammar of a [structured reply](server-api.md#structured-replies) still allows a thought there. The 12B and 26B-A4B didn't use it on the one prompt tried. Try more, or leave it out as for E2B and E4B.

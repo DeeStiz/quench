@@ -8,6 +8,16 @@ For [EXL3 checkpoints](exl3.md), keep the n-gram file alongside the indexed shar
 
 For Jundot’s mixed-precision trellis exports, see the [oQh v2 layout, validation and comparison](trellis.md). The shard counts, sizes and precision assumptions below describe the TokenAI-zer checkpoints.
 
+## Reasoning on short replies
+
+For short proof completions, [`quench optimize MODEL --workload lean`](commands.md#reasoning-defaults)
+pairs low effort with a soft target for reasoning. The server can finish a
+verification block before it closes reasoning. Allow room for the answer
+in `max_tokens`. To keep the target, [omit explicit thinking controls](server-api.md#thinking-options).
+The [profile comparison](experiments.md#reasoning-defaults-for-lean) used
+DFlash2. The [earlier retry experiment](experiments.md#lean-proofs-with-one-retry)
+used MTP and a different baseline.
+
 ## mlx-lm text exports
 
 The [mlx-community 4-bit text checkpoint](https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit-text/tree/a273992c21ffb7ce7fdfd67c360a6497d5bb364f) has no MTP head or vision tower. Give the original directory to Quench. No weight conversion on disk is needed.

@@ -52,7 +52,7 @@ Quench uses three verification tiers (see [tests/README.md](tests/README.md)):
 
    Goals listed in [`mk/cpu-goals`](mk/cpu-goals) never open the Metal stage device and can run alongside a server. Some need local checkpoint headers, tokenizers, or reference checkouts (for example `make tokenizer-test chat-test MODEL=/path/to/checkpoint`).
 
-   `make mac-cpu-test` runs the HTTP server's checks, which need macOS but no model. Run it after changing the server.
+   `make mac-cpu-test` runs the HTTP server's checks, which need macOS but no model. Run it after changing the server. For reasoning changes, `make reasoning-budget-http-test` exercises the scripted prompts and client overrides. `make server-plan-test` also checks launch flag validation.
 
 3. **Exclusive GPU checks** (macOS only):
 
@@ -84,6 +84,13 @@ Before claiming a speedup or changing kernel defaults, follow [docs/benchmarks.m
 - Pin model and reference revisions, inputs, prefill/decode settings, and precision/drafting options.
 - Alternate fresh processes and verify identical output token IDs (unless intentionally changing numerical behavior, in which case quantify quality impact separately).
 - Record timing boundaries, peak memory, thermal state, memory pressure, and swap activity.
+
+For [Lean proof tasks](docs/evaluation.md#lean-proof-tasks), `make lean-bench-test`
+runs the model-free fixtures included in `portable-test`. Actual grading needs
+the pinned Lean and Mathlib versions. Keep setup and sandboxed grading outside
+the GPU window. To [compare server defaults](docs/evaluation.md#compare-launch-profiles),
+omit client reasoning controls and report first-pass results separately from
+retry totals. Keep raw prompts, replies and local checkouts out of the PR.
 
 ## Submitting Changes
 

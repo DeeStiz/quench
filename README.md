@@ -53,6 +53,10 @@ Then point any app for the OpenAI API at `http://127.0.0.1:8090/v1`, with the mo
 
 `quench list` shows your models and whether each fits your Mac. The [command guide](docs/commands.md) covers the rest. Other guides assume a build from source and write `build/quench-server`: leave out `build/`.
 
+The guides track `main`. For [changes since 0.4.1](CHANGELOG.md#unreleased),
+[build from source](#build-from-source) and use `build/quench`. Run
+`quench --version` to check which build is on your path.
+
 ## Models to try
 
 | Mac memory | Model | Download | Tokens per second | Measured with |
@@ -84,11 +88,12 @@ quench run DeeStiz/Muse-Glimmer-1.5-30B-Quench4
 
 ## What else it does
 
-- **Pictures, audio and video.** The server takes pictures for Qwen4, Qwen3.5, Gemma 4, LFM3 and [NemoChonk Nano GGUF](docs/nemochonk.md#gguf-companions), and [audio and video](docs/google-models.md#media-inputs) for Gemma 4 12B.
+- **Pictures, audio and video.** The server accepts [pictures](docs/server-lanes.md#image-input) for Qwen4, Qwen3.5, Gemma 4, LFM3, [Inkling-2](docs/runtime.md#companions-of-inkling-2) and [NemoChonk Nano GGUF](docs/nemochonk.md#gguf-companions). Gemma 4 12B also accepts [audio and video](docs/google-models.md#media-inputs).
 - **Tools.** Coding agents that speak the OpenAI or Anthropic API can use it. There are setups for [OpenCode](docs/server.md#pointing-a-client-at-it), [Claude Code](docs/server.md#claude-code), [Codex](docs/server.md#codex) and [Xcode](docs/server.md#xcode).
 - **Long prompts and workspace caches.** The server remembers what it has read and runs models up to their configured context (up to 1,048,576 positions where memory allows). On a cool M5 Max, Qwen4 began to answer a 65,532-token prompt after 11.5 seconds, and after 0.12 seconds when the [same prompt came again](docs/archive/engine-audit.md#final-build). It can also [keep prompts on disk](docs/server.md#keep-the-prompt-cache-across-restarts) (`--workspace-cache` or `--park-dir`) across restarts, and clients can resize a model's context on demand.
 - **Copied drafts.** When a reply repeats part of the prompt, Quench proposes the next words from it, as Splash and llama.cpp can too. In a test that [renamed a variable in a file](docs/experiments.md#december-22-2026-seven-models-on-one-4096-token-prompt), that took Gemma 4 26B from 98 to 248 tokens per second. Gemma 4 12B and Qwen3.8 27B gained too. Qwen3.5 4B and two Nemotron models did not.
 - **Memory check and workload planning.** `quench check MODEL` says whether a downloaded model fits and suggests a context for this Mac, without loading it. Add `--memory-gib 16` to ask about [another Mac](docs/memory-planning.md). `quench optimize MODEL --workload coding` prints (or starts with `--serve`) a memory-checked command, and `quench doctor` / `top` / `recommend` inspect local models and the running server.
+- **Short proofs.** `build/quench optimize MODEL --workload lean` prints a server command with [reasoning defaults for that model](docs/commands.md#reasoning-defaults). On [100 Lean tasks](docs/experiments.md#reasoning-defaults-for-lean) with a 96-token reply limit, Qwen4 35B completed 22 proofs on the first try, up from one with the coding profile. Clients can override the profile per request.
 - **Models larger than memory.** Mistral 5 NemoChonk (measured) and the other seven MoE families can keep the experts they use most in memory and [read the others from the SSD](docs/ssd-experts.md).
 - **Replaying chats.** `quench serve MODEL --record DIR` saves chats to a private local file, and [`quench replay`](docs/commands.md#replay-recorded-chats) diagnoses cache hits offline (`--cache-report`) or runs them again and reports the first token that differs.
 - **Hardware diagnostics.** Stop the server. Run [`quench qualify --report`](docs/hardware.md#check-metal-kernels) without a model or [`quench diagnose MODEL --report`](docs/commands.md#diagnose-a-model) to check GPU kernels and compare prompt chunks.
@@ -222,8 +227,10 @@ Make shares engine object files across the server, generator, streaming CLI, and
 
 | Command | Scope | Requirements |
 | --- | --- | --- |
-| `make portable-test` / `bash scripts/check.sh` | C unit tests, scratch/planner/graph checks, inspector, timing, accuracy, [task suite](docs/evaluation.md) self-test, manifest lint, repo hygiene, docs checks | Jansson, Python 3 / 3.15, NumPy (macOS or Linux; no GPU or models) |
+| `make portable-test` / `bash scripts/check.sh` | C unit tests, scratch/planner/graph checks, inspector, timing, accuracy, [evaluation](docs/evaluation.md) self-tests, manifest lint, repo hygiene, docs checks | Jansson, Python 3 / 3.15, NumPy (macOS or Linux; no GPU or models) |
 | `make test` | Core C and Python unit checks (omits loop, accuracy, and lint extras) | Jansson, Python, NumPy |
+| `make lean-bench-test` | Offline fixtures for [Lean evaluation](docs/evaluation.md#lean-proof-tasks), included in `portable-test` | Python, no Lean installation or model |
+| `make mac-cpu-test` | Scripted HTTP checks, including reasoning defaults and client overrides | macOS, no GPU or weights |
 | `make docs-link-test` | Links, anchors, doc indexes, links to commits, and headline figures against the reports they cite | Python 3, full clone |
 | `make tokenizer-test chat-test MODEL=...` | Qwen4 C tokenizer and chat template parity | `tiktoken` + Qwen4 tokenizer files |
 | `make stage-test` / `make metal41-test` | Metal kernel verification (exclusive GPU window) | Python 3.15 + MLX + NumPy, idle GPU |
@@ -247,7 +254,7 @@ Hosts with `~/.config/build-router/quench` opt into `quench-build`; other hosts 
 | Binary / Target | Purpose | Guide |
 | --- | --- | --- |
 | `build/quench list` / `search` / `recommend` / `pull` | Find installed models, pick one that fits or print an `hf download` command | [Commands](docs/commands.md) |
-| `build/quench run` / `serve` / `optimize` | Chat in the terminal, start the server, or plan a workload (`--workload coding`) | [Commands](docs/commands.md#plan-for-a-workload) |
+| `build/quench run` / `serve` / `optimize` | Chat in the terminal, start the server, or plan for `coding`, `chat`, `long-context` or `lean` | [Commands](docs/commands.md#plan-for-a-workload) |
 | `build/quench doctor` / `top` | Verify GPU and runtime files, or inspect the active model and queue | [Commands](docs/commands.md) |
 | `build/quench-server` | Multi-lane OpenAI / Anthropic HTTP server (`--gpu-budget-gib`, `/v1/quench/progress/:id`) | [Server](docs/server.md) · [API](docs/server-api.md) |
 | `build/quench-generate` | Deterministic greedy fixed-token CLI for every chat adapter | [Fixed-token generation](docs/fixed-token-generation.md) |
@@ -278,11 +285,11 @@ See [supported models](docs/runtime.md#running-a-model) for the canonical compat
 | --- | --- | --- |
 | **Qwen4** | oQ4, [Swift oQ4e](docs/swift-qwen4.md), [oQ3h/oQ4h trellis](docs/trellis.md), [EXL3](docs/exl3.md), [4-bit text exports](docs/qwen4.md#mlx-lm-text-exports) and [GGUF](docs/experiments.md#december-25-2026-the-published-qwen4-q3_k-file); text and images; MTP, DFlash2 or copied drafts; BF16, NVFP4 or Q8/K8V4 KV | [qwen4.md](docs/qwen4.md) |
 | **Inkling-2** | Inkling-2 Mini in MLX 4-bit or [GGUF](docs/runtime.md#inkling-2-from-gguf); text and images; DSpark or copied drafts; BF16 or NVFP4 KV | [runtime.md](docs/runtime.md#running-a-model) |
-| **Nemotron-H** | Lightning and Cascade-3 30B-A3B, Bolt 74B-A9B and Super VL 120B-A12B (LatentMoE, MLX 4–8-bit or NVFP4 GGUF, SSD experts); text; copied drafts; BF16, NVFP4 or Q8/K8V4 KV | [runtime.md](docs/runtime.md#running-a-model) |
-| **Qwen3.5** | Plain 0.8B and 4B, [35B-A3B and 122B-A10B MoE](docs/runtime.md#qwen-experts) (MLX, EXL3 or GGUF text, SSD experts), Qwen3-Next 80B-A3B, Qwen3.8 27B, [EXL3 text](docs/exl3.md), [3 to 8-bit and GGUF](docs/server-api.md#qwen35-weight-formats), [Sandflow Dust 9B](docs/server-api.md#sandflow-dust-9b) and [Sabi-Noema 1.5 LoopRes](docs/sabi.md); text and images; DFlash2 or copied drafts; BF16, NVFP4 or Q8/K8V4 KV | [server-api.md](docs/server-api.md#qwen35-text-chat) |
-| **Gemma 4** | 12B Unified, 26B-A4B MoE and 31B Dense (31B run from GGUF only), [E2B and E4B](docs/google-models.md#e2b-and-e4b), [3 to 8-bit](docs/google-models.md#weight-formats) and [GGUF](docs/google-models.md#gguf-files) (images with [its projector](docs/google-models.md#image-projectors-for-gguf)); text, images, audio and video (audio and video on 12B only); MTP or copied drafts; BF16 KV | [google-models.md](docs/google-models.md) |
+| **Nemotron-H** | Lightning and Cascade-3 30B-A3B, Bolt 74B-A9B and Super VL 120B-A12B (LatentMoE, MLX 4, 5, 6 or 8-bit weights or NVFP4 GGUF, SSD experts); text; copied drafts; BF16, NVFP4 or Q8/K8V4 KV | [runtime.md](docs/runtime.md#running-a-model) |
+| **Qwen3.5** | Plain 0.8B and 4B, [35B-A3B and 122B-A10B MoE](docs/runtime.md#qwen-experts) (MLX, EXL3 or GGUF text, SSD experts), Qwen3-Next 80B-A3B, Qwen3.8 27B, [EXL3 text](docs/exl3.md), [3, 4, 5, 6 or 8-bit weights and GGUF](docs/server-api.md#qwen35-weight-formats), [Sandflow Dust 9B](docs/server-api.md#sandflow-dust-9b) and [Sabi-Noema 1.5 LoopRes](docs/sabi.md); text and images; DFlash2 or copied drafts; BF16, NVFP4 or Q8/K8V4 KV | [server-api.md](docs/server-api.md#qwen35-text-chat) |
+| **Gemma 4** | 12B Unified, 26B-A4B MoE and 31B Dense (31B run from GGUF only), [E2B and E4B](docs/google-models.md#e2b-and-e4b), [3, 4, 5, 6 or 8-bit weights](docs/google-models.md#weight-formats) and [GGUF](docs/google-models.md#gguf-files) (images with [its projector](docs/google-models.md#image-projectors-for-gguf)); text, images, audio and video (audio and video on 12B only); MTP or copied drafts; BF16 KV | [google-models.md](docs/google-models.md) |
 | **Mistral 5 NemoChonk** | Converted KS-33mg, oQ4e MLX or [IQ2_S GGUF](docs/nemochonk.md#gguf-files); text and images; MTP or copied drafts ([MTP guide](docs/nemochonk.md#mtp-drafts); images, and MTP with GGUF, need its companion files); BF16 KV | [nemochonk.md](docs/nemochonk.md) |
-| **Muse Glimmer 1.5** | Native `fractional_q4` INT4 or [MLX 3 to 8-bit](docs/muse-glimmer.md#mlx-affine-checkpoints) (including [Quench4](docs/quench4.md)), [GGUF](docs/muse-glimmer.md#gguf-files), `o200k_base` tokenizer, ATEM tools, [8-bit prompts](docs/int8-prefill.md) and restart checkpoints; text; DFlash2 or copied drafts; BF16 KV | [muse-glimmer.md](docs/muse-glimmer.md) |
+| **Muse Glimmer 1.5** | Native `fractional_q4` INT4 or [MLX 3, 4, 5, 6 or 8-bit weights](docs/muse-glimmer.md#mlx-affine-checkpoints) (including [Quench4](docs/quench4.md)), [GGUF](docs/muse-glimmer.md#gguf-files), `o200k_base` tokenizer, ATEM tools, [8-bit prompts](docs/int8-prefill.md) and restart checkpoints; text; DFlash2 or copied drafts; BF16 KV | [muse-glimmer.md](docs/muse-glimmer.md) |
 | **LFM3** | LFM3-VL 2B in BF16 or MLX 4/8-bit (g32/g64/g128); text and images; DFlash2 or copied drafts; BF16 KV | [lfm3.md](docs/lfm3.md) |
 | **Qwen3** | [Qwen3 30B-A3B MoE](docs/runtime.md#qwen-experts) in MLX, EXL3 or GGUF and dense Qwen3 (tested on 0.6B) in BF16, MLX 3, 4, 5, 6 or 8-bit, [EXL3](docs/exl3.md) or [GGUF](docs/experiments.md#december-25-2026-packed-gguf-weights-as-8-bit-codes); text; copied drafts; BF16 or Q8/K8V4 KV | [runtime.md](docs/runtime.md#shared-decoder) |
 | **Llama 3** | Llama 3.1 and 3.2 text models (tested on 3.2 1B) in BF16, MLX 3, 4, 5, 6 or 8-bit or [EXL3](docs/exl3.md); text; copied drafts; BF16 or Q8/K8V4 KV | [runtime.md](docs/runtime.md#shared-decoder) |
@@ -340,6 +347,7 @@ Read [AGENTS.md](AGENTS.md) for engine invariants, module routing, and GPU coord
 | **Add a checkpoint export or model family** | [docs/adding-a-model.md](docs/adding-a-model.md) → register in `src/model_family.c` → run `make model-family-test` |
 | **Add C sources, headers, or test goals** | Wire rules in `mk/*.mk`, list portable inputs in [`mk/portable-files`](mk/portable-files), list GPU-free Mac goals in [`mk/cpu-goals`](mk/cpu-goals) |
 | **Verify before opening a PR** | `bash scripts/check.sh` (or `make portable-test`), which includes the docs checks |
+| **Evaluate reasoning settings** | [Compare launch profiles](docs/evaluation.md#compare-launch-profiles) · [Measured tradeoffs](docs/experiments.md#reasoning-defaults-for-lean) |
 | **Benchmark or tune a kernel** | [docs/benchmarks.md](docs/benchmarks.md) — pin revisions/inputs, alternate fresh processes, verify exact output IDs, log memory/thermal/swap |
 | **Run Metal or live-model checks** | Stop or drain any active `quench-server` first; GPU suites require an exclusive GPU window |
 
@@ -364,7 +372,7 @@ The [docs index](docs/README.md) lists every guide.
 | [Chat server](docs/server.md) · [API](docs/server-api.md) · [Lanes](docs/server-lanes.md) | Multi-lane APIs, GPU budget coordination, request queue, LaunchAgent setup |
 | [Fixed-token generation](docs/fixed-token-generation.md) | `quench-generate` options, per-adapter draft defaults, verification |
 | [Hardware](docs/hardware.md) · [Memory planning](docs/memory-planning.md) · [Tuning](docs/tuning.md) | Capability verdicts, `quench check`, `quench hardware` / `tune` profiles |
-| [Evaluation](docs/evaluation.md) · [Benchmarks](docs/benchmarks.md) | Deterministic 71-task suite, 3-task agent suite, benchmark protocol, CSV guide |
+| [Evaluation](docs/evaluation.md) · [Benchmarks](docs/benchmarks.md) | 71 deterministic tasks, 3 agent workflows, [100 Lean proof tasks](docs/evaluation.md#lean-proof-tasks), benchmark protocol and CSV guide |
 
 <details>
 <summary><strong>Model guides, engine internals and past reports</strong></summary>
@@ -372,7 +380,8 @@ The [docs index](docs/README.md) lists every guide.
 | Document | Covers |
 | --- | --- |
 | [Qwen4](docs/qwen4.md) · [dimensions](docs/qwen4-dimensions.md) · [Swift](docs/swift-qwen4.md) · [oQ3h/oQ4h trellis](docs/trellis.md) | Qwen4 architecture, config limits, alternate checkpoints, packed trellis inference |
-| [Gemma 4](docs/google-models.md) | 12B Unified, 26B-A4B MoE and 31B Dense adapters, ViT/audio/video inputs, parking |
+| [Gemma 4](docs/google-models.md) | E2B through 31B, MLX and GGUF, [draft models](docs/google-models.md#draft-model), image input, 12B audio and video, parking |
+| [Inkling-2](docs/runtime.md#companions-of-inkling-2) · [Dory2.0](docs/dory2.md) | DSpark and image companions for Inkling-2, looped inference on Dory2.0 |
 | [Mistral 5 NemoChonk](docs/nemochonk.md) · [kernels](docs/nemochonk-kernels.md) · [studies](docs/nemochonk-studies.md) | GGUF and consolidated readers, Tekken tokenizer, converter, engine, sparse attention, server path |
 | [Muse Glimmer 1.5](docs/muse-glimmer.md) · [OpenCode replays](docs/muse-glimmer-performance.md) · [engine comparisons](docs/muse-glimmer-engines.md) | Native `fractional_q4` INT4, MLX conversions, `o200k_base`, ATEM tools, DFlash-2, INT8 quality check |
 | [Sabi-Noema 1.5](docs/sabi.md) · [Nemotron Decision](docs/decision.md) · [Quench 3D](docs/studio.md) | Qwen3.5 LoopRes, Decision 8B NVFP4 (`/v1/systemone`), Sandflow Dust 9B macOS app |

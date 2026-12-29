@@ -1,5 +1,12 @@
 # Reference performance and acceptance
 
+For task completion, see [chat and agent evaluation](evaluation.md#suites)
+or [Lean proofs](evaluation.md#lean-proof-tasks). The
+[optimizer comparison](experiments.md#reasoning-defaults-for-lean) measures
+how a reasoning profile affects accepted proofs, token use and HTTP time.
+The same request can produce a different reply length under each profile.
+Use the [engine checks](#how-to-claim-a-result) for throughput claims.
+
 The Qwen4 target is 12.0 seconds to the first correct tool delta on oQ4 with a loaded model and a cold 64K prefix-cache miss on the 48 GiB M5 Max. Compare at matched precision and record peak memory. Measure decode latency, process start to first token, and [oQ6 context headroom](qwen4.md#what-oq6-could-fit-on-48-gib) separately as those paths become available.
 
 **December 14, matched precision.** [Quench and oMLX 0.8.6rc2](archive/engine-audit.md#final-build) used the same checkpoint, BF16 KV, DFlash2 and all 65,536 input IDs. The cold medians were 11.4574 and 12.7591 s. A separate diagnostic matched the 28 output IDs. The [service request](archive/engine-audit.md#service-workload) uses 65,532 IDs because its tool schema omits an empty description.
@@ -1555,6 +1562,8 @@ Start with [reproduction and exclusions](archive/engine-audit.md#reproducing-the
 
 | Data | Compare within | Common mistake |
 | --- | --- | --- |
+| [Lean launch profiles](../benchmarks/optimize-lean-2026-12-29.csv) | Match a model's `a1` with `b1` and `a2` with `b2`. A uses coding defaults, B uses Lean defaults. Check `requests_sha256` for identical requests and `trace_sha256` for identical prompt hashes and output IDs. | Only Qwen4 ran all 100 tasks in [this trial](experiments.md#reasoning-defaults-for-lean). `http_s` excludes startup and grading. Repeats reuse the same tasks. |
+| [Lean runs](../benchmarks/lean-runs-2026-12-29.csv) and [pairs](../benchmarks/lean-pairs-2026-12-29.csv) | Match task selection, attempt count and [weight pins](../benchmarks/lean-weights-2026-12-29.csv). [Paired trials](experiments.md#paired-trials) vary specific request or engine settings. | Rows ending in `-r` already include the first round. The [Qwen4 baseline](experiments.md#lean-proofs-with-one-retry) used MTP with reasoning off, unlike the optimizer trial. |
 | [Parallel Qwen4 expert down](../benchmarks/qwen4-parallel-down-2026-12-28.csv) | Match case and pair. Exclude pair zero and keep copy separate. | [Default MTP](experiments.md#qwen4-parallel-expert-down-in-default-mtp) compares stock with `carry` at three rows. |
 | [Qwen4 experts at one and two rows](../benchmarks/qwen4-small-experts-2026-12-28.csv) | Match mode, case and pair. Exclude pair zero. | [Default MTP](experiments.md#qwen4-experts-at-one-and-two-rows) used the same parallel down kernel in both builds. |
 | [Qwen4 projections at three and four rows](../benchmarks/qwen4-projections-2026-12-28.csv) | Match case and pair within `warm` or `profile`. | Keep [copy, primers and profiles](experiments.md#warm-decode-and-verification) out of the pooled non-copy comparison. |
@@ -1602,7 +1611,13 @@ Start with [reproduction and exclusions](archive/engine-audit.md#reproducing-the
 | [Products with packed GGUF types](../benchmarks/ggml-dense-2026-12-25.csv) | Compare types within one matrix size and row count. | Random weights and single matrices. The first sample of each line warms up. Not tokens per second. |
 | [Speed history](../benchmarks/speed-history.csv) & [Trials](../benchmarks/trials.csv) | Historical Step 2 run summaries and individual samples across the December 7 baseline. | Do not compare directly across changed thermal states or KV precisions. |
 
-Compare task-suite runs between builds with [reasoning_compare.py](evaluation.md#comparing-two-builds). It reports flipped tasks and an exact McNemar p-value. On the 71-task suite, the smallest detectable difference is six one-way flips.
+Compare chat and agent runs between builds with [reasoning_compare.py](evaluation.md#comparing-two-builds). It reports flipped tasks and an exact McNemar p-value. On the 71-task suite, the smallest detectable difference at p < 0.05 is six one-way flips.
+
+Use [lean_compare.py](evaluation.md#compare-and-choose-a-setting) on graded
+Lean JSONL files. Record [server defaults](evaluation.md#compare-launch-profiles)
+separately from request overrides. Report first passes, gains and losses
+alongside time and tokens per accepted proof. When a run solves nothing,
+cost per success is undefined.
 
 For the earlier [fixed-ID baseline](archive/baseline.md) and [kernel gate](#kernel-gate), use their original controls. The [decision log](experiments.md) records which results carried forward.
 

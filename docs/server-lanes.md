@@ -111,7 +111,7 @@ connectors share preprocessing, the encoder and merged patch positions.
 
 ### Idle wake-up
 
-After startup and each request that takes an engine ticket (including a model listing), a dedicated timer waits 750 ms between submissions until `--keep-warm` seconds have elapsed. Health checks and partially received requests do not renew the window. The timer uses the engine lock and skips generation, queued work and model changes. The dispatch calls `stage_warm_residency()` across all ten text adapters (covering all 14 families) to keep the GPU awake, which can use extra power.
+After startup and each request that takes an engine ticket (including a model listing), a dedicated timer waits 750 ms between submissions until `--keep-warm` seconds have elapsed. Health checks and partially received requests do not renew the window. The timer uses the engine lock and skips generation, queued work and model changes. The active text adapter calls `stage_warm_residency()` to keep the GPU awake, which can use extra power.
 
 Set `QUENCH_PROFILE_WARM=1` to log the idle time and dispatch duration. In an exclusive window, run `python3.15 tests/server_warm_test.py MODEL` to check partial HTTP requests with one and four workers, expiry, reactivation and opt-out.
 

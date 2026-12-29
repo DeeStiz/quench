@@ -141,9 +141,9 @@ builds on [QuantEase](https://arxiv.org/abs/2309.01885) and
 [CDQuant](https://arxiv.org/abs/2406.17542).
 
 All fitting happens during conversion. The Glimmer engine reads ordinary MLX
-affine codes with a scale and bias per 64 weights (and Quench's affine kernels
-now support 3–8-bit codes in groups of 32, 64 or 128, plus `lut4`). It needs no
-new buffers or shaders. The [comparison](experiments.md#glimmer-30b-quench4)
+affine codes with a scale and bias per 64 weights. Quench also handles
+[other code widths and group sizes](muse-glimmer.md#mlx-affine-checkpoints).
+Quench4 needs no new buffers or shaders. The [comparison](experiments.md#glimmer-30b-quench4)
 measures the full result and lists the limits of the evaluation. For
 scored questions and multi-turn calls, see the [answer and tool
 checks](experiments.md#glimmer-answer-choices-and-tools).
