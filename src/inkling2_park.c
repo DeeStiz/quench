@@ -355,6 +355,13 @@ static void restore_snapshot(const ink_park_store *st, const ink_visit_state *vs
 // Picks the deepest of: the live sequence (a strict prefix of the prompt), a
 // prompt snapshot, a parked conversation (a strict prefix) or a parked
 // conversation's prompt snapshot. Ties prefer the choice that copies least.
+void ink_park_store_live(ink_park_store *st, const ink_visit_state *vs,
+                         ink_stage_data_fn data_fn, const ink_dspark_hooks *ds) {
+  if (st->park_count && st->live_len >= st->min_park_len)
+    park_live(st, vs, data_fn, ds);
+  ink_park_forget(st);
+}
+
 void ink_park_resume(ink_park_store *st, const ink_visit_state *vs,
                      ink_stage_data_fn data_fn, const ink_dspark_hooks *ds,
                      const uint32_t *ids, uint32_t count,
@@ -402,9 +409,7 @@ void ink_park_resume(ink_park_store *st, const ink_visit_state *vs,
     selected = st->parks[best_p];
     st->parks[best_p] = (ink_parked){0};
   }
-  if (st->live_len >= st->min_park_len)
-    park_live(st, vs, data_fn, ds);
-  ink_park_forget(st);
+  ink_park_store_live(st, vs, data_fn, ds);
   if (best_p >= 0) {
     ink_parked *p = &selected;
     copy_conv_all(st, vs, data_fn, p->conv_data, 0);
@@ -475,12 +480,12 @@ static uint64_t disk_payload_bytes(const ink_park_store *st,
 }
 
 int ink_park_disk_key(const char *model_dir, const char *library_path,
-                      int kv_cache_q4, int has_dspark, uint32_t capacity,
+                      int kv_cache_q4, int has_dspark, const char *companions, uint32_t capacity,
                       uint32_t chunk, uint8_t key[32]) {
   char fmt[32];
   snprintf(fmt, sizeof fmt, "%s-ds%d", kv_cache_q4 ? "nvfp4" : "bf16",
            has_dspark != 0);
-  return qp_model_namespace_hash("inkling2_loop", fmt, 1, model_dir, NULL,
+  return qp_model_namespace_hash("inkling2_loop", fmt, 1, model_dir, companions,
                                  library_path, capacity, chunk, key);
 }
 

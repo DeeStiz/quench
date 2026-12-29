@@ -5,6 +5,7 @@
 #include "cli.h"
 #include "docs_url.h"
 #include "gguf_model.h"
+#include "inkling2_vision_file.h"
 #include "nemochonk_mtp.h"
 #include "gemma_media_memory.h"
 #include "gemma_mmproj.h"
@@ -660,8 +661,18 @@ int quench_check_main(int argc, char **argv) {
         caps_bits &= ~(uint32_t)QD_CAP_IMAGE;
       if (nk_mtp_head(dir, why, sizeof why))
         caps_bits &= ~(uint32_t)QD_CAP_MTP;
+    } else if (p.arch == QD_ARCH_INKLING2) {
+      if (!p.media)
+        caps_bits &= ~(uint32_t)QD_CAP_IMAGE;
+      if (!p.draft_weights && !o.no_dspark && !o.plain)
+        caps_bits &= ~(uint32_t)QD_CAP_DSPARK;
     } else if (p.arch != QD_ARCH_GEMMA4 && qd_gguf_known(dir))
       caps_bits &= ~(uint32_t)(QD_CAP_IMAGE | QD_CAP_AUDIO | QD_CAP_VIDEO);
+    i2v_file images = {.fd = -1};
+    if (p.arch == QD_ARCH_INKLING2 && qd_gguf_known(dir) &&
+        i2v_open(&images, dir, media_note, sizeof media_note) >= 0)
+      media_note[0] = 0;
+    i2v_close(&images);
     char caps[256];
     capability_list(f->arch, caps_bits, caps, sizeof caps);
     printf("%s: %s\n  Can: %s\n", dir, f->display_name, caps);

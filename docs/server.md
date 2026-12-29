@@ -39,7 +39,7 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 | `--embedding-lane-lib PATH` | beside the executable | Override the path to `quench_embed_lane.dylib` |
 | `--image-lane-lib`, `--voice-lane-lib`, `--media-bin` | beside the executable | Override paths to `quench_image_lane.dylib`, `quench_voice_lane.dylib`, and `quench-media` |
 | `--plan-memory-gib GIB`, `--plan-gpu-family N` | this Mac | With `--plan`, plan for a Mac with this much memory or this [Apple GPU family](hardware.md) |
-| `--no-dspark` | off | Skip the Inkling sidecar and keep copy drafts enabled |
+| `--no-dspark` | off | Skip the DSpark draft of Inkling-2 (`mtp.safetensors`, or a GGUF [companion](runtime.md#companions-of-inkling-2)) and keep copied drafts |
 | `--nemo-mtp [NAME=]N` | off | Draft 1, 2 or 3 tokens per step with a registered [NemoChonk](nemochonk.md#mtp-drafts) model’s MTP head. The target verifies each draft. A GGUF model needs its head in `companions/`. Omit the option to keep copied drafts. A name selects a single registration. |
 | `--strict-model` | off | Reject unregistered chat model names before switching or rendering |
 | `--cache-tokenizers` | off | Retain a tokenizer per successfully loaded model until shutdown |

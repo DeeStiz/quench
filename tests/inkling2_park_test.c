@@ -144,6 +144,17 @@ int main(void) {
   assert(((uint8_t *)g_bufs[vs[1].k_cache])[0] == 0xBD);
   assert(ds.local[0] == 0xBE && ds.global[0] == 0xBF);
 
+  // An image request keeps nothing itself, but the conversation it replaces is parked.
+  ink_park_record_live(&st, b1, 5, b_gen, 2, 6);
+  ink_park_store_live(&st, vs, mock_data, &dsh);
+  assert(!st.live_len && ink_park_total(&st, &pcnt) > 0 && pcnt == 1);
+  memset(g_bufs[vs[0].conv_k], 0xEE, kv_conv_sz);
+  memset(g_bufs[vs[1].k_cache], 0xEE, glob_sz);
+  ink_park_resume(&st, vs, mock_data, &dsh, b2, 7, &ri);
+  assert(ri.reuse_source == QD_REUSE_PARKED && ri.from == 6);
+  assert(((uint8_t *)g_bufs[vs[0].conv_k])[0] == 0xBB);
+  assert(((uint8_t *)g_bufs[vs[1].k_cache])[0] == 0xBD);
+
   // Memory pressure drops the parked conversation (B, parked by an unrelated
   // prompt), not the live state.
   uint32_t b_more[2] = {88, 89}, c1[5] = {90, 91, 92, 93, 94};

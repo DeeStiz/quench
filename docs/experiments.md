@@ -158,6 +158,44 @@ file, 44.6 GiB in all. The table has the change in reads against the store
 
 Counts only: no reply was timed under another rule. One model and scripted sessions.
 
+## Inkling-2 companions: DSpark drafts and images
+
+**Added** on December 29, 2026. Inkling-2 Mini GGUF files take [DSpark drafts and an image encoder](runtime.md#companions-of-inkling-2) from `companions/`, and the MLX model reads images with its own vision tensors. Everything ran on the 48 GiB M5 Max with `UD-IQ2_XXS`, `dspark-Inkling-2-Mini-Q8_0.gguf` and `mmproj-BF16.gguf` at revision `8078d149`, and the 4-bit MLX model.
+
+**The files, on the CPU**
+
+- **The draft is the MLX one.** Its norms, the joint projection, 200,058 rows of the Markov embedding and the mask equal `mtp.safetensors` bit for bit. The 27 projections in Q8_0 are off by 0.5 to 0.6% (relative RMSE).
+- **The image encoder is too.** All 422 tensors equal the MLX vision tower, the patch weights after reordering.
+- **Encoder.** For five images of 1 to 96 tokens, one with transparency, the features are within 0.18% of mlx-vlm's in 32 bits on the CPU, for both files. That is BF16 rounding. The opaque pixels equal the reference processor's. Half-transparent ones are off by at most one level of 255. `make inkling2-vision-oracle` repeats this.
+- **Time.** The encoder takes 0.30 to 0.41 s for 52 to 96 tokens, and 0.84 to 1.00 s for 493. The CPU alone needs 1.04 to 1.08 s for those. Both give the same features.
+
+**Drafts from GGUF.** Greedy replies of 320 IDs, tokens per second in two fresh processes each, in opposite order:
+
+| Prompt | DSpark and copies | Copies | No drafts | DSpark run: drafts accepted |
+| --- | ---: | ---: | ---: | ---: |
+| Prose | 98.0, 97.4 | 90.4, 90.5 | 90.8, 90.2 | 174 of 374 |
+| Repeating code with a change | 147.1, 141.6 | 110.7, 109.4 | 88.3, 87.9 | 240 of 317 |
+| Reasoning | 115.2, 109.5 | 90.2, 90.1 | 90.3, 90.4 | 223 of 432 |
+
+DSpark is the default for GGUF, as for MLX, because it was fastest on all three. It adds 0.70 GiB to the plan at 65,536 positions.
+
+- **Same replies, up to ties.** Prose and code equal the reply without drafts. The reasoning reply parts at ID 281, with DSpark and with copies alone, where the two choices score 28.000 and 27.875. Steps of several rows round differently from steps of one.
+- **Kept state.** A conversation that was parked goes on with the same IDs and draft counts as one that wasn't. So do a repeated prompt, one after a cancelled reply and a paused turn. Against an engine that reads everything again, two continued replies part where both choices have the same score.
+- **MLX replies are unchanged.** Two prompts of 320 IDs, with DSpark and with copies alone, gave the IDs and draft counts of `47588f8b`. The Metal library is the same file.
+
+**Images through the server.** One `quench-server` ran the MLX model and found the GGUF one through `--models-dir`. The images are drawings of a red house with the number 47 on it.
+
+- **Replies.** Both models read the 47 in five images, among them a transparent one and a large one that was streamed. They said that a black image of the same size as another shows no number, told two images apart, and answered a question about an earlier one. Every prompt had the expected number of tokens.
+- **Conversations.** A text conversation of about 2,800 tokens went on after an image request with the same reply, from its parked state. A repeated image gave the same reply and reused no tokens.
+- **Drafts.** Three GGUF replies about images were the same with DSpark and with copies alone. In eight short image prompts, four for each model, 49 to 63% of the drafts were accepted, copies included. These replies were not timed against each other.
+- **Memory.** With drafts, 8,192 positions and 1,024-row chunks the GGUF model planned 9.195 GiB without the image buffers, and Metal had 9.199. The encoder's own 0.16 GiB is planned but was not measured.
+
+**Not built**
+
+- **Unpacking the draft to BF16.** Q8_0 projections run as they are in the file. BF16 copies would need about twice the memory for the same draft.
+- **Images past 512 tokens.** The model takes any size. Quench keeps its limit for an image and makes larger ones smaller, so a 1,700 x 1,000 screenshot gets 493 tokens instead of 1,075.
+- **Reuse with images.** The IDs of an image prompt don't tell its images apart, so its state isn't kept, as in the other families. The text conversation before it is parked.
+
 ## Gemma 4 and Inkling-2 from GGUF
 
 **Added** on December 29, 2026. Files of [Gemma 4](google-models.md#gguf-files) and [Inkling-2 Mini](runtime.md#inkling-2-from-gguf) run with their weights as packed in the file. Two files of `unsloth` ran on the 48 GiB M5 Max: `gemma-4-E2B-it-Q4_K_M` (2.89 GiB) and `Inkling-2-Mini-UD-IQ2_XXS` (7.90 GiB). Nothing was timed.

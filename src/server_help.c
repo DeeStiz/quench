@@ -36,7 +36,7 @@ static const help_line k_help[] = {
     {"--dflash-max-rows [NAME=]N", "Most tokens checked per draft step"},
     {"--alt-dflash NAME=DIR", "Draft model for an --alt-model"},
     {"--bulk-copy", "Copy long passages faster (Qwen4 with a draft)"},
-    {"--no-dspark", "Ignore Inkling's draft sidecar"},
+    {"--no-dspark", "Ignore Inkling's DSpark draft"},
     {"--nemo-mtp [NAME=]N", "Draft 1-3 tokens with NemoChonk's MTP head (off)"},
     {"--chunk N", "Prompt tokens per step, up to 2,048"},
     {"--prefill [NAME=]auto|bf16|int8", "Prompt precision; int8 is faster on an M5 (bf16)"},

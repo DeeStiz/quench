@@ -1,8 +1,10 @@
 // Reusable DSpark block-diffusion + Markov RNN speculative drafter
-// (config.json `mtp_config` + standalone BF16 `mtp.safetensors`).
+// (config.json `mtp_config` + standalone BF16 `mtp.safetensors`, or for a GGUF
+// model companions/dspark-*.gguf, see dspark_gguf.h).
 //
 // Designed as an adapter-agnostic backend component: any model adapter that
-// captures target hidden taps and supplies a Q4 affine lm_head can run DSpark
+// captures target hidden taps and supplies a Q4 affine lm_head, or the ops of
+// another one, can run DSpark
 // block-8 drafting, NVFP4/BF16 context KV caching, exact rejection sampling,
 // and snapshot/park state persistence with zero model-specific code here.
 #ifndef QUENCH_DSPARK_H
@@ -27,6 +29,11 @@ typedef struct {
   uint32_t k, vocab;    // k = hidden_size, vocab = unpadded_vocab_size
   float logit_cap;      // final_logit_softcapping (0 = none)
   uint32_t last_tap;    // highest target state the adapter captures (inclusive)
+  // A head that isn't MLX's Q4: appends the ops for y[rows, vocab] = x W^T, BF16
+  // and without the softcap. Nonzero when they don't fit in max.
+  int (*logits)(void *context, uint32_t x, uint32_t rows, uint32_t y, qd_op *ops,
+                uint32_t *count, uint32_t max);
+  void *context;
 } qd_dspark_lm;
 
 typedef struct {
@@ -56,13 +63,16 @@ struct json_t;
 // 1 when root has no mtp_config, 0 when supported, -1 with error otherwise.
 int qd_dspark_decode_config(const struct json_t *root, qd_dspark_config *ds,
                             const qd_dspark_lm *lm, char *error, size_t size);
+// 0 when the kernels support these sizes, else -1.
+int qd_dspark_config_supported(const qd_dspark_config *ds);
 int qd_dspark_layout(const qd_dspark_config *ds, const char *name, const struct json_t *tensor);
-// The loader's checks without the GPU: 1 when the sidecar or mtp_config is
-// absent, 0 when qd_dspark_open would accept it, -1 with error otherwise.
+// The loader's checks without the GPU: 1 when the sidecar or mtp_config (or a
+// GGUF model's companion) is absent, 0 when qd_dspark_open would accept it, -1 with error otherwise.
 int qd_dspark_check(const char *directory, const qd_dspark_lm *lm, char *error, size_t size);
 
-// Open DSpark sidecar (`mtp.safetensors` + `mtp_config` in `config.json`).
-// Returns NULL with error[0] == 0 if `mtp.safetensors` or `mtp_config` is absent.
+// Open DSpark sidecar (`mtp.safetensors` + `mtp_config` in `config.json`, or a
+// GGUF model's `companions/dspark-*.gguf`).
+// Returns NULL with error[0] == 0 if these are absent.
 // Returns NULL with error[0] != 0 if present but invalid or GPU fold fails.
 qd_dspark *qd_dspark_open(const char *directory, const qd_dspark_lm *lm,
                           const qd_dspark_init *init, char *error,

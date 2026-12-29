@@ -79,6 +79,8 @@ src/qwen4_config.c
 src/qwen4_config.h
 src/qwen4_park.h
 src/dspark_check.c
+src/dspark_gguf.c
+src/dspark_gguf.h
 src/dspark.h
 # Qwen3.5 chat shares the four-image limit with vision input.
 src/image_positions.h
@@ -134,6 +136,8 @@ src/gemma4_draft.h
 src/gemma4_draft.metal
 src/inkling2_graph.c
 src/inkling2_graph.h
+src/inkling2_vision_file.c
+src/inkling2_vision_file.h
 src/inkling2_park.h
 src/target_sampling.h
 tests/graph_scratch_test.c
@@ -419,6 +423,7 @@ tests/parking_pages_test.c
 tests/inkling2_config_test.c
 tests/inkling2_graph_test.c
 tests/inkling2_park_test.c
+tests/inkling2_vision_test.c
 tests/gemma4_config_test.c
 tests/gemma4_ops_test.c
 tests/gemma4_park_test.c
@@ -431,6 +436,7 @@ tests/http_body_test.c
 tests/qwen4_sampler_test.c
 tests/dflash_config_test.c
 tests/dspark_config_test.c
+tests/dspark_gguf_test.c
 tests/verify_width_test.c
 tests/graph_cache_test.c
 tests/manifest_lint_test.py

@@ -487,7 +487,7 @@ When testing reuse, fork a conversation, overwrite its suffix, then request the 
 
 Its logits [match mlx-vlm's](experiments.md#december-22-2026-inkling-2-against-mlx-vlm) within rounding. An NVFP4 cache loses more accuracy than BF16 does.
 
-Inkling uses its own chat renderer and streamed tool parser. It distinguishes minimal, low, medium, high and extra-high effort. Its sampling defaults are temperature 1, top-p 1, top-k 0 and presence penalty 0. The server uses 1,024-row chunks, enables copied drafts and loads the DSpark sidecar (`mtp.safetensors`) when available. It supports prefix reuse and parking. DFlash2 is available on Qwen4 and [Muse Glimmer 1.5](muse-glimmer.md#native-dflash-2), not Inkling.
+Inkling uses its own chat renderer and streamed tool parser. It distinguishes minimal, low, medium, high and extra-high effort. Its sampling defaults are temperature 1, top-p 1, top-k 0 and presence penalty 0. The server uses 1,024-row chunks, enables copied drafts and loads the DSpark draft (`mtp.safetensors` or a GGUF [companion](runtime.md#companions-of-inkling-2)) when available. Images go in user and tool messages, and each becomes a message of its own, as in the model's template. It supports prefix reuse and parking. DFlash2 is available on Qwen4 and [Muse Glimmer 1.5](muse-glimmer.md#native-dflash-2), not Inkling.
 
 For Inkling, `enable_thinking: false` sets the template’s effort level to zero, which the model takes as a hint. In plain chat it can still reason before the answer. A [structured reply](#structured-replies) then starts without reasoning. A short `max_tokens` budget can run out during reasoning and leave `content` empty. Check `finish_reason` and allow more tokens if it is `length`.
 

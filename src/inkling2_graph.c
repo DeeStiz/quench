@@ -299,6 +299,34 @@ static uint32_t emit_q4(ink_builder *b, uint32_t x, const ink_q4 *pr,
   return y;
 }
 
+int ink_emit_embed(ink_builder *b, uint32_t ids, uint32_t rows, uint32_t raw, uint32_t y) {
+  ink_graph *g = b->g;
+  uint32_t H = g->hidden, eps_u = f32_bits(g->eps);
+  if (!g->embed.type) {
+    EMIT(b, "ink_embed_q4_norm", B(ids, g->embed.w, g->embed.s, g->embed.b, g->embed_norm, y),
+         P(H, 64, eps_u), 1, rows, 1, 256);
+    return 0;
+  }
+  qd_op op = {0};
+  if (qd_affine_embed(qd_affine_packed(g->embed.type), H, rows, 0.0f, &op))
+    return fail(g->error, sizeof g->error, "no Inkling2 kernel for embeddings of type %u",
+                g->embed.type - QD_TYPE_GGML);
+  emit_op(b, &op, ids, &g->embed, raw);
+  EMIT(b, "ink_rmsnorm", B(raw, g->embed_norm, y), P(H, eps_u, 0, 0), 1, rows, 1, 256);
+  return 0;
+}
+
+int ink_graph_logits(void *context, uint32_t x, uint32_t rows, uint32_t y, qd_op *ops,
+                     uint32_t *count, uint32_t max) {
+  ink_graph *g = context;
+  ink_builder b = {g, ops, *count, max, 0};
+  if (rows > 8)
+    return -1;
+  emit_stored(&b, x, &g->lm_head, rows, 0.0f, y);
+  *count = b.count;
+  return b.failed ? -1 : 0;
+}
+
 // out = the packed experts ids [rows, top_k] of x by their weights.
 static void emit_packed_experts(ink_builder *b, const ink_layer *l, uint32_t x, uint32_t ids,
                                 uint32_t weights, uint32_t rows, uint32_t out) {
@@ -370,18 +398,13 @@ int ink_graph_forward(ink_graph *g, uint32_t start_pos, uint32_t rows,
 
   // 1. Embedding + embed_norm -> x_a
   uint32_t cur_x = x_a;
-  if (g->embed.type) {
-    qd_op op = {0};
-    uint32_t raw = scratch_alloc(g, (uint64_t)padded * H * 2);
-    if (qd_affine_embed(qd_affine_packed(g->embed.type), H, rows, 0.0f, &op))
-      return fail(g->error, sizeof g->error, "no Inkling2 kernel for embeddings of type %u",
-                  g->embed.type - QD_TYPE_GGML);
-    emit_op(&b, &op, g->io_ids, &g->embed, raw);
-    EMIT(&b, "ink_rmsnorm", B(raw, g->embed_norm, cur_x), P(H, eps_u, 0, 0), 1, rows, 1, 256);
-  } else {
-    EMIT(&b, "ink_embed_q4_norm",
-         B(g->io_ids, g->embed.w, g->embed.s, g->embed.b, g->embed_norm, cur_x),
-         P(H, 64, eps_u), 1, rows, 1, 256);
+  if (ink_emit_embed(&b, g->io_ids, rows,
+                     g->embed.type ? scratch_alloc(g, (uint64_t)padded * H * 2) : 0, cur_x))
+    return -1;
+  for (uint32_t i = 0; i < g->image_runs; ++i) {
+    uint32_t first = g->image_run[i].first, n = g->image_run[i].rows;
+    EMIT(&b, "ink_copy_bf16", B(g->image_rows, cur_x), P(H, n, first, first),
+         (n * H + 255u) / 256u, 1, 1, 256);
   }
 
   uint32_t n_blocks = 0;

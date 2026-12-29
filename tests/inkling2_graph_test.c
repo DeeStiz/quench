@@ -150,6 +150,43 @@ int main(void) {
     assert(ops[i].groups[0] == (200058 + columns - 1) / columns);
     assert(!strcmp(ops[i + 1].kernel, "ink_softcap") && ops[i + 1].params[0] == m * 200058);
   }
+
+  // Image rows take the place of embeddings, and only in the steps that have some.
+  model(0, 0, 0);
+  step(64, 0);
+  uint32_t plain = count, copies = find("ink_copy_bf16");
+  graph.image_rows = next_scratch++;
+  step(64, 0);
+  assert(count == plain);
+  graph.image_runs = 2;
+  graph.image_run[0].first = 0, graph.image_run[0].rows = 5;
+  graph.image_run[1].first = 40, graph.image_run[1].rows = 24;
+  step(64, 0);
+  assert(count == plain + 2 && find("ink_copy_bf16") == copies + 2);
+  assert(!strcmp(ops[0].kernel, "ink_embed_q4_norm"));
+  for (uint32_t i = 0; i < 2; ++i) {
+    const qd_op *op = &ops[1 + i];
+    uint32_t first = graph.image_run[i].first, n = graph.image_run[i].rows;
+    assert(!strcmp(op->kernel, "ink_copy_bf16") && op->buffers[0] == graph.image_rows);
+    assert(op->buffers[1] == ops[0].buffers[5] && op->params[1] == n);
+    assert(op->params[2] == first && op->params[3] == first && op->groups[0] == n * 2304 / 256);
+  }
+
+  // What a DSpark draft takes from a GGUF file's model: embeddings, and the head
+  // without the soft cap.
+  model(QD_TYPE_GGML + QG_TYPE_Q4_K, QD_TYPE_GGML + QG_TYPE_Q4_K, 0);
+  count = 0;
+  assert(!ink_graph_logits(&graph, SCRATCH, 7, SCRATCH + 1, ops, &count, INK_MAX_OPS) && count);
+  int head = 0;
+  for (uint32_t i = 0; i < ops[0].count; ++i)
+    head |= ops[0].buffers[i] == graph.lm_head.w;
+  assert(head && !find("ink_softcap") && ops[0].params[1] == 200058);
+  assert(ink_graph_logits(&graph, SCRATCH, 9, SCRATCH + 1, ops, &count, INK_MAX_OPS));
+  uint32_t full = count;
+  assert(ink_graph_logits(&graph, SCRATCH, 7, SCRATCH + 1, ops, &full, full));
+  ink_builder b = {.g = &graph, .ops = ops, .max = INK_MAX_OPS};
+  assert(!ink_emit_embed(&b, graph.io_ids, 1, SCRATCH, SCRATCH + 1) && b.count == 2 && !b.failed);
+  assert(!strcmp(ops[1].kernel, "ink_rmsnorm"));
   qd_scratch_free(&graph.scratch);
   puts("inkling2_graph_test: ok");
   return 0;
