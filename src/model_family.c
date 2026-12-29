@@ -210,6 +210,16 @@ static const qd_model_family k_families[] = {
         .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING | QD_CAP_REPETITION |
                         QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_NVFP4 | QD_CAP_SSD_EXPERTS,
     },
+    {
+        // NVIDIA Nemotron-Labs-Dory2.0 (docs/dory2.md): the BF16 and NVFP4 releases.
+        .arch = QD_ARCH_DORY2,
+        .name = "dory2",
+        .display_name = "Dory2.0",
+        MATCHES({"dory2", NULL, NULL}),
+        .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING | QD_CAP_REPETITION |
+                        QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_COPIES,
+        .tokenizer_quirks = QD_TOK_NEMOTRON_H,
+    },
 };
 
 // Checkpoints that reuse a family's tokenizer and chat format but run on

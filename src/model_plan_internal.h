@@ -161,6 +161,7 @@ typedef struct {
 
 extern const qd_family_planner qd_plan_qwen4, qd_plan_inkling2,
     qd_plan_nemotron_h, qd_plan_qwen35, qd_plan_gemma4, qd_plan_mistral5,
-    qd_plan_muse_glimmer, qd_plan_lfm3, qd_plan_qwen4_exp, qd_plan_decoder;
+    qd_plan_muse_glimmer, qd_plan_lfm3, qd_plan_qwen4_exp, qd_plan_decoder,
+    qd_plan_dory2;
 
 #endif

@@ -45,6 +45,7 @@ static const struct {
     {QD_ARCH_GPT_OSS, 0, 0, {LOW | MEDIUM | HIGH, QC_EFFORT_MEDIUM, NULL}},
     {QD_ARCH_MISTRAL4, 0, 1, {OFF | ON, QC_EFFORT_OFF, NULL}},
     {QD_ARCH_QWEN4_EXP, 0, 0, {OFF | LOW | HIGH | XHIGH, QC_EFFORT_HIGH, NULL}},
+    {QD_ARCH_DORY2, 0, 0, {OFF | ON, QC_EFFORT_HIGH, NULL}},
 };
 enum { ROWS = sizeof k_rows / sizeof *k_rows };
 

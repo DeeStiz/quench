@@ -30,7 +30,9 @@ BLOCKS = {2: (32, 18, (0,)), 8: (32, 34, (0,)), 10: (256, 84, (80, 82)), 11: (25
 
 def types():
     text = (ROOT / "src/ggml_types.h").read_text()
-    return [(int(number), name) for number, name in re.findall(r"X\((\d+), (\w+)\)", text)]
+    # nvfp4_wide is not in any GGUF file. tests/dory2_gpu.py runs its kernels.
+    return [(int(number), name) for number, name in re.findall(r"X\((\d+), (\w+)\)", text)
+            if name != "nvfp4_wide"]
 
 
 def blocks_of(rng, host, number, count):

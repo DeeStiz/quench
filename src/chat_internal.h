@@ -137,6 +137,7 @@ extern const qc_chat_ops qc_qwen4_chat_ops;
 extern const qc_chat_ops qc_qwen4_exp_chat_ops;
 extern const qc_chat_ops qc_inkling2_chat_ops;
 extern const qc_chat_ops qc_nemotron_h_chat_ops;
+extern const qc_chat_ops qc_dory2_chat_ops;
 extern const qc_chat_ops qc_qwen35_chat_ops;
 extern const qc_chat_ops qc_gemma4_chat_ops;
 extern const qc_chat_ops qc_mistral5_chat_ops;

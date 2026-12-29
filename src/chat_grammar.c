@@ -130,12 +130,12 @@ static uint32_t content_or_calls(reply *r, const char *open, uint32_t call, int 
   return free_text(r, open, qg_or(r->g, r->end, some));
 }
 
-// ---- Qwen4, Qwen3.5, LFM3 and Nemotron-H: calls as XML -------------------------
+// ---- Qwen4, Qwen3.5, LFM3, Nemotron-H and Dory2.0: calls as XML -------------------------
 
 static uint32_t xml_arguments(reply *r, const callable *f) {
   qjs_tags tags = {"<parameter=", ">\n", "\n</parameter>", "\n", NULL, qc_decode_value_json};
   char why[300] = "";
-  if (qt_format(r->t) == QT_FORMAT_NEMOTRON_H)
+  if (qt_format(r->t) == QT_FORMAT_NEMOTRON_H || qt_format(r->t) == QD_ARCH_DORY2)
     tags.read = qc_nemotron_decode;
   uint32_t close = text(r, "</function>\n", marker(r, "</tool_call>", QG_END));
   uint32_t at = qjs_members(r->json, f->parameters, &tags, !f->strict, close, why, sizeof why);
@@ -435,6 +435,7 @@ static uint32_t (*const k_replies[QD_ARCH_COUNT])(reply *) = {
     [QD_ARCH_QWEN35] = xml_reply,
     [QD_ARCH_LFM3] = xml_reply,
     [QD_ARCH_NEMOTRON_H] = xml_reply,
+    [QD_ARCH_DORY2] = xml_reply,
     [QD_ARCH_MISTRAL5] = mistral_reply,
     [QD_ARCH_GEMMA4] = gemma_reply,
     [QD_ARCH_INKLING2] = inkling_reply,

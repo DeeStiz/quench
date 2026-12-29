@@ -186,6 +186,23 @@ static const qd_provider_policy k_policies[] = {
         .plain_presence = 0.0f,
     },
     {
+        // generation_config.json.
+        .arch = QD_ARCH_DORY2,
+        .display_name = "Dory2.0",
+        .prefill_progress_sse = 1,
+        .media_label = "images",
+        .default_chunk = 2048,
+        .default_capacity = 65536,
+        .default_copy_gram = 8,
+        .batch_verify = 1,
+        .accepts_truncate_thinking = 1,
+        .supports_early_mark = 1,
+        .think_temp = 1.0f,
+        .think_top_p = 0.95f,
+        .plain_temp = 1.0f,
+        .plain_top_p = 0.95f,
+    },
+    {
         // Liquid LFM3-VL: generation_config.json. Without the penalty the 4-bit
         // model can reason about a coding request until it runs out of tokens.
         .arch = QD_ARCH_LFM3,

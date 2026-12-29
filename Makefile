@@ -80,6 +80,7 @@ PLAN_SOURCES := src/park_store.c src/check.c src/model_plan.c src/plan_qwen4.c s
   src/muse_glimmer_config.c src/muse_glimmer_graph.c src/muse_glimmer_draft.c src/plan_muse_glimmer.c \
   src/lfm3_config.c src/lfm3_graph.c src/block_draft.c src/plan_block_draft.c src/plan_lfm3.c src/int8_prefill.c \
   src/qwen4_exp_graph.c src/plan_qwen4_exp.c \
+  src/microscaled.c src/dory2_config.c src/dory2_weights.c src/dory2_graph.c src/plan_dory2.c \
   src/exl3_graph.c src/decoder_config.c src/decoder_graph.c src/latent_attention.c src/expert_layer.c src/moe_experts.c src/plan_decoder.c
 PLAN := $(addprefix $(OBJ)/,$(addsuffix .o,$(basename $(PLAN_SOURCES))))
 ifeq ($(shell uname -s),Darwin)

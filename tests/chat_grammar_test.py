@@ -33,6 +33,7 @@ FAMILIES = {
     "qwen4_exp": (None, CHATML),
     "qwen3_5": ("qwen3_5_text", CHATML),
     "nemotron_h": ("nemotron_h", CHATML + ["</s>"]),
+    "dory2": ("dory2", CHATML + ["</s>"]),
     "lfm3": ("lfm3", CHATML + ["<function=", "</function>", "<parameter=", "</parameter>"]),
     "qwen3": ("qwen3", CHATML),
     "qwen3, prompts open <think>": ("qwen3", CHATML),

@@ -27,7 +27,8 @@ CHATML = "<|im_end|>\n<|im_start|>system\n{}<|im_end|>\n"
 GEMMA = "<turn|>\n<|turn>system\n{}<turn|>\n"
 # How a format writes it in its place. The others take one only at the start.
 IN_PLACE = {
-    "qwen4": CHATML, "qwen4_exp": CHATML, "nemotron_h": CHATML, "lfm3": CHATML, "qwen3": CHATML,
+    "qwen4": CHATML, "qwen4_exp": CHATML, "nemotron_h": CHATML, "dory2": CHATML, "lfm3": CHATML,
+    "qwen3": CHATML,
     "qwen3, prompts open <think>": CHATML,
     "llama": "<|eot_id|><|start_header_id|>system<|end_header_id|>\n\n{}<|eot_id|>",
     "glm": "<|system|>{}",

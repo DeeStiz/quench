@@ -116,6 +116,7 @@ int main(void) {
   assert(detect("{\"model_type\":\"muse_glimmer_text\"}") == QD_ARCH_MUSE_GLIMMER);
   assert(detect("{\"model_type\":\"lfm3_vl\",\"text_config\":{\"model_type\":\"lfm3\"}}") == QD_ARCH_LFM3);
   assert(detect("{\"model_type\":\"lfm3\"}") == QD_ARCH_UNKNOWN);
+  assert(detect("{\"model_type\":\"dory2\",\"architectures\":[\"Dory2ForCausalLM\"]}") == QD_ARCH_DORY2);
   // Draft models declare their target's model_type, so the class decides.
   assert(detect("{\"model_type\":\"qwen3\",\"architectures\":[\"Qwen3ForCausalLM\"]}") == QD_ARCH_QWEN3);
   assert(detect("{\"model_type\":\"qwen3\",\"architectures\":[\"Other\",\"Qwen3ForCausalLM\"]}") ==

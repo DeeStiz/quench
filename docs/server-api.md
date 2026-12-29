@@ -213,7 +213,7 @@ Where it goes depends on the model's chat format ([`src/chat_late_system.c`](../
 
 | Model | Place in the prompt |
 |---|---|
-| Qwen4, Inkling-2, Muse Glimmer, Nemotron-H, LFM3, Gemma 4 | A system turn where the message stands |
+| Qwen4, Inkling-2, Muse Glimmer, Nemotron-H, Dory2.0, LFM3, Gemma 4 | A system turn where the message stands |
 | Qwen3, Llama 3 | The same, if the checkpoint's own template allows it. Qwen's and Meta's do |
 | Mistral 5 NemoChonk | A system turn after a user message, and as below after a tool result or an answer |
 | Qwen3.5, Qwen3.8 and templates that refuse, drop or move it | At the end of the user turn before it, inside `<system-reminder>` tags. After a tool result or an answer it gets a user turn of its own |
@@ -245,6 +245,7 @@ A tool with `defer_loading: true` stays out of the prompt until a `tool_addition
 | Muse Glimmer 1.5 | Levels | `xhigh`, `high`, `medium`, `low` | `xhigh` |
 | Mistral 5 NemoChonk | Levels | `max`, `high`, `low` | `high` |
 | Nemotron-H, Cascade 3 | On or off | `high`, `none` | `high` |
+| Dory2.0 | On or off | `high`, `none` | `high` |
 | LFM3 | On or off | `high`, `none` | `high` |
 | Qwen3 | On or off | `high`, `none` | `high` |
 | GLM-4.7-Flash | On or off | `high`, `none` | `high` |

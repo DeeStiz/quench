@@ -919,6 +919,7 @@ static const qc_chat_ops *const k_chat_ops[QD_ARCH_COUNT] = {
     [QD_ARCH_MISTRAL5] = &qc_mistral5_chat_ops,
     [QD_ARCH_MUSE_GLIMMER] = &qc_muse_glimmer_chat_ops,
     [QD_ARCH_LFM3] = &qc_lfm3_chat_ops,
+    [QD_ARCH_DORY2] = &qc_dory2_chat_ops,
     [QD_ARCH_QWEN3] = &qc_qwen3_chat_ops,
     [QD_ARCH_LLAMA] = &qc_llama_chat_ops,
     [QD_ARCH_GLM] = &qc_glm_chat_ops,

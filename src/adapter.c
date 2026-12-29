@@ -37,6 +37,7 @@ static const qd_adapter_ops *const k_adapters[QD_ARCH_COUNT] = {
     [QD_ARCH_MUSE_GLIMMER] = &qd_muse_glimmer_adapter_ops,
     [QD_ARCH_LFM3] = &qd_lfm3_adapter_ops,
     [QD_ARCH_QWEN4_EXP] = &qd_qwen4_exp_adapter_ops,
+    [QD_ARCH_DORY2] = &qd_dory2_adapter_ops,
 };
 
 const qd_adapter_ops *qd_adapter_for_arch(qd_arch arch) {
