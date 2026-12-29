@@ -266,11 +266,15 @@ void qd_matrix_range(qd_graph *g, uint32_t x, qd_matrix w, uint32_t y,
                      uint32_t y_row, uint32_t y_col) {
   if (in_blocks(w)) {
     // Packed GDP projections share a strided output. The weight is always whole.
+    // The tile for 9 to 16 rows has no stride, so those take the 64-row one.
     qd_op op = {0};
     const qd_affine f = qd_affine_packed(w.bits);
+    qd_affine_request request = M <= 8       ? QD_PROJECT_EXACT
+                                : y_row != N ? QD_PROJECT_TILE64
+                                             : QD_PROJECT_DEFAULT;
     if (w_row || y_row < N || y_col > y_row - N ||
         (uint64_t)(M - 1u) * y_row + y_col + N > UINT32_MAX ||
-        qd_affine_select(f, K, N, M, M <= 8 ? QD_PROJECT_EXACT : QD_PROJECT_DEFAULT, &op))
+        qd_affine_select(f, K, N, M, request, &op))
       g->failed = 1;
     else {
       if (y_row != N) {
