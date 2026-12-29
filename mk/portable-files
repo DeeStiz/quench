@@ -153,6 +153,13 @@ src/nemochonk_vision_file.h
 src/nemochonk_vision_math.h
 tests/nemochonk_vision_file_test.c
 tests/nemochonk_vision_file_test.py
+mk/gemma_mmproj.mk
+src/gemma_mmproj.c
+src/gemma_mmproj.h
+src/gemma_media_memory.h
+src/vision_tower.h
+tests/gemma_mmproj_test.c
+tests/gemma_mmproj_test.py
 src/nemochonk_embedding.c
 src/nemochonk_embedding.h
 tests/nemochonk_embedding_test.c

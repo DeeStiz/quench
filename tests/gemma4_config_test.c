@@ -436,6 +436,10 @@ static void test_table(void) {
     for (int i = 0; i < 4; i++)
       assert(!memcmp(got[p] + (size_t)i * row[p], part[p] + ids[i] * row[p], row[p]));
   assert(gemma4_table_copy(&t, outside, 2, out) == -1);
+  // A row of an image has the padding token's inputs.
+  assert(!gemma4_table_copy(&t, (const uint32_t[]){7, UINT32_MAX}, 2, out));
+  for (int p = 0; p < 3; p++)
+    assert(!memcmp(got[p], part[p] + 7 * row[p], row[p]) && !memcmp(got[p] + row[p], part[p], row[p]));
   gemma4_table_close(&t);
   gemma4_table_close(&t);
   c.layers = 3; // another width than the file's

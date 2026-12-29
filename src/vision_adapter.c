@@ -2,6 +2,7 @@
 // A text-only export may retain a full vision_config.
 #include "vision_input.h"
 #include "exl3.h"
+#include "gemma_mmproj.h"
 #include "gguf_model.h"
 #include "nemochonk_vision.h"
 #include "nemochonk_embedding.h"
@@ -91,6 +92,7 @@ static int gemma(json_t *j, qv_connector *c) {
          size_or(a, "output_proj_dims", frame) == 640;
 }
 
+// The larger encoder is that of 26B-A4B and 31B, the smaller that of E2B and E4B.
 static int gemma4_vit(json_t *j, qv_connector *c) {
   const char *mt = json_string_value(json_object_get(j, "model_type"));
   json_t *v = json_object_get(j, "vision_config");
@@ -100,28 +102,29 @@ static int gemma4_vit(json_t *j, qv_connector *c) {
   const char *act = json_string_value(json_object_get(v, "hidden_activation"));
   const char *rtype = json_string_value(json_object_get(rope, "rope_type"));
   int d = field(v, "hidden_size"), heads = field(v, "num_attention_heads"),
-      out = field(text, "hidden_size");
+      out = field(text, "hidden_size"), small = d == 768;
   if (!mt || strcmp(mt, "gemma4") || !vmt || strcmp(vmt, "gemma4_vision") ||
       !act || strcmp(act, "gelu_pytorch_tanh") || !rtype ||
-      strcmp(rtype, "default") || d != 1152 || heads != 16 ||
-      field(v, "num_key_value_heads") != 16 || field(v, "head_dim") != 72 ||
-      field(v, "intermediate_size") != 4304 ||
-      field(v, "num_hidden_layers") != 27 || field(v, "patch_size") != 16 ||
+      strcmp(rtype, "default") || (!small && d != 1152) || heads != (small ? 12 : 16) ||
+      field(v, "num_key_value_heads") != heads || field(v, "head_dim") != d / heads ||
+      field(v, "intermediate_size") != (small ? 3072 : 4304) ||
+      field(v, "num_hidden_layers") != (small ? 16 : 27) || field(v, "patch_size") != 16 ||
       field(v, "pooling_kernel_size") != 3 ||
       field(v, "position_embedding_size") != 10240 ||
       field(v, "default_output_length") != 280 ||
-      !json_is_true(json_object_get(v, "standardize")) ||
-      json_is_true(json_object_get(v, "use_clipped_linears")) ||
+      json_is_true(json_object_get(v, "standardize")) == small ||
+      json_is_true(json_object_get(v, "use_clipped_linears")) != small ||
       json_number_value(json_object_get(rope, "rope_theta")) != 100.0 ||
       field(j, "image_token_id") != GEM_IMAGE ||
       field(j, "boi_token_id") != 255999 ||
       field(j, "eoi_token_id") != 258882 || out <= 0)
     return 0;
   c->width = d;
-  c->head = 72;
-  c->ff = 4304;
-  c->depth = 27;
+  c->head = d / heads;
+  c->ff = small ? 3072 : 4304;
+  c->depth = small ? 16 : 27;
   c->out = out;
+  c->clipped = small;
   return 1;
 }
 
@@ -182,6 +185,25 @@ static const qd_vision_adapter_ops adapters[] = {
     {QD_ARCH_LFM3, QD_CAP_IMAGE, lfm3, qv_lfm3_weights, qv_lfm3_encode},
 };
 
+// The settings of a GGUF model have no vision_config. Its projector is a file of
+// its own, which gemma_mmproj_open checks. The first two adapters take it.
+static qv_connector gemma_gguf(const char *directory) {
+  char path[4096];
+  gemma_mmproj p;
+  snprintf(path, sizeof path, "%s/config.json", directory);
+  json_t *config = qd_load_model_json(path, 0, NULL);
+  int hidden = json_object_get(config, "vision_config")
+                   ? 0 : field(json_object_get(config, "text_config"), "hidden_size");
+  json_decref(config);
+  if (!hidden || gemma_mmproj_open(&p, directory, (uint32_t)hidden, NULL, 0))
+    return (qv_connector){0};
+  qv_connector c = {.ops = adapters + !p.unified, .width = p.width,
+                    .head = p.head, .ff = p.ff, .depth = p.depth, .out = p.out,
+                    .clipped = p.width == 768, .mmproj = 1};
+  gemma_mmproj_close(&p);
+  return c;
+}
+
 qv_connector qv_probe(qd_arch arch, const char *directory) {
   if (arch == QD_ARCH_MISTRAL5) {
     static const qd_vision_adapter_ops nano = {
@@ -189,6 +211,11 @@ qv_connector qv_probe(qd_arch arch, const char *directory) {
     if (qd_nemochonk_gguf(directory) && nk_vision_available(directory))
       return (qv_connector){.ops = &nano, .out = NKV_OUT, .pad = NK_IMG, .end = NK_END};
     return (qv_connector){0};
+  }
+  if (arch == QD_ARCH_GEMMA4) {
+    qv_connector c = gemma_gguf(directory);
+    if (c.ops)
+      return c;
   }
   for (size_t i = 0; i < sizeof adapters / sizeof *adapters; ++i) {
     const qd_vision_adapter_ops *ops = adapters + i;
