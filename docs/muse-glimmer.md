@@ -55,6 +55,11 @@ extraction or calculation, try `"reasoning_effort": "low"`. To keep
 with IQ3_S. Glimmer always reasons. Effort changes the strength in
 the prompt and does not impose a token limit.
 
+The [Lean workload](commands.md#reasoning-defaults) selects low effort for
+Glimmer. In the [four-task Quench4 comparison](experiments.md#reasoning-defaults-for-lean)
+it finished one proof and took longer than xhigh. Check latency as well
+as truncation on your own requests.
+
 ## Native DFlash-2
 
 Use Meta's `Muse-Glimmer-1.5-30B-INT4-assistant` with the matching 30B INT4

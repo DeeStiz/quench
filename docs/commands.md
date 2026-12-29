@@ -12,7 +12,7 @@
 | `quench top [--port N]` | Shows the active chat model and a snapshot of the local [queue](server.md#request-queue) |
 | `quench run MODEL [PROMPT]` | Answers one question, or starts a chat |
 | `quench serve MODEL` | Starts the [server](server.md) with suitable settings |
-| `quench optimize MODEL --workload coding` | Prints a [memory-checked server command](#plan-for-a-workload) |
+| `quench optimize MODEL --workload NAME` | Prints a [memory-checked server command](#plan-for-a-workload) for coding, chat, long context or Lean |
 | `quench check MODEL` | Shows a model's [memory use](memory-planning.md), suggested context and longest context |
 | `quench qualify --report` | [Check Metal kernels](hardware.md#check-metal-kernels) without a model in a local JSON report |
 | `quench diagnose MODEL --report` | [Check kernels and compare chunks](#diagnose-a-model) in a local JSON report |
@@ -74,7 +74,7 @@ If a Quench server on port 8090 has the model, `run` uses it. If a server is the
 
 | Option | Meaning |
 | --- | --- |
-| `--think`, `--no-think` | Make the model reason first and show the reasoning, or answer directly. Without either, the model's own default applies and any reasoning is hidden. Some models reason even when told not to. |
+| `--think`, `--no-think` | Make the model reason first and show the reasoning, or answer directly. Without either, `run` leaves the [server's reasoning defaults](#reasoning-defaults) in effect and hides any reasoning. Some models reason even when told not to. |
 | `--system TEXT` | A system message |
 | `--max-tokens N` | Longest reply, including reasoning |
 | `--temperature T` | 0 for the most likely reply; higher varies more |
@@ -119,22 +119,27 @@ Qwen4 DFlash2 draft is used only if it fits at the chosen capacity.
 
 ### Reasoning defaults
 
+The `lean` workload and `--reasoning-budget` were added after 0.4.1.
+If `quench optimize --help` omits them, [build from source](../README.md#build-from-source)
+and run the binary in `build/`. The first two examples print the same launch plan.
+The last one starts a server.
+
 ```sh
-quench optimize MODEL --workload lean
-quench optimize MODEL --workload coding --reasoning-budget auto
-quench optimize QWEN4_MODEL --workload lean --reasoning-budget 64 --serve
+build/quench optimize MODEL --workload lean
+build/quench optimize MODEL --workload coding --reasoning-budget auto
+build/quench optimize QWEN4_MODEL --workload lean --reasoning-budget 64 --serve
 ```
 
-The first two commands print the same launch plan. `--reasoning-budget auto`
-selects the following defaults for each served model, including alternates.
+`--reasoning-budget auto` selects these defaults for each served model,
+including alternates.
 
 | Model | Effort | Reasoning token target |
 | --- | --- | --- |
 | Qwen4 | low | 32 |
-| Qwen3.5 and Qwen3.8 | none if available | no limit |
+| Qwen3.5 and Qwen3.8 27B | none if available | no limit |
 | Gemma 4 | none if available | no limit |
 | Muse Glimmer | low | no limit |
-| Other models | checkpoint default | no limit |
+| Other families, including Qwen4-Exp (Qwen3.8-Flash-Next) | checkpoint default | no limit |
 
 Only Qwen4 supports a numeric target (`1` through `1048576`). It keeps low
 effort and may finish a verification block before closing reasoning.
@@ -143,8 +148,15 @@ effort and may finish a verification block before closing reasoning.
 
 Any explicit request effort, thinking switch or budget replaces the entire
 profile. Clients that send their own effort on every request will keep it.
-The server still enforces the request's total output limit. See the
-[server options](server.md) for how to inspect the active default.
+The server still enforces the request's total output limit. See
+[the model catalog](server-api.md#thinking-options) for the effective defaults.
+The [request field `"reasoning_budget": "auto"`](server-api.md#experimental-qwen4-reasoning-budgets)
+uses Qwen4's rules for routine requests. The launch flag selects a profile by model.
+
+The [paired Lean trial](experiments.md#reasoning-defaults-for-lean) measured
+first-pass proofs under short output limits. The `lean` workload only plans
+the server. Use the [evaluation tools](evaluation.md#lean-proof-tasks) to
+generate and check proofs.
 
 ## Qualify without a model
 

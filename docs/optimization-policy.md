@@ -2,11 +2,16 @@
 
 Quench resolves a plan at model open. The [operation registry](../src/optimization_registry.h) describes the choices each adapter can run. Hardware checks, model layout and explicit settings narrow those choices. The server can compare eligible combinations locally. The generator can reuse matching results without starting a search.
 
+[`quench optimize`](commands.md#plan-for-a-workload) chooses a launch command
+before the server starts. Its [reasoning profiles](commands.md#reasoning-defaults)
+change the default prompt or reasoning target. The calibration described
+here compares execution settings at model open.
+
 ## Controls and scope
 
 - Use `--explain` to see the selection. `--no-autotune` skips measurements and profiles while retaining built-in choices. The local search runs only under the default `--optimize auto` objective. See [tuning controls](tuning.md#controls).
 - Explicit `--chunk` pins the prefill chunk for all families, including alternate models. Explicit draft options keep their existing meaning. The search never changes KV format, prefill precision, sampling parameters or context capacity.
-- All 14 families can compare the current prefill chunk with half its size when the current chunk is at least 1,024 rows. Nemotron-H, Qwen3.5 and NemoChonk can also try disabling verified copies on BF16 KV, both alone and with the smaller chunk. Qwen4 can compare row verification and corrected batched MTP at both chunk sizes. The corrected route couples residual prediction and parallel routed expert down. Neither component is offered alone by this graph.
+- For each family in the [registry](../src/optimization_registry.h), the tuner can compare an unpinned prefill chunk of 1,024–2,048 rows with half its size. The scalar path has a separate four-row comparison below. Nemotron-H, Qwen3.5 and NemoChonk can also try disabling verified copies on BF16 KV, both alone and with the smaller chunk. Qwen4 can compare row verification and corrected batched MTP at both chunk sizes. The corrected route couples residual prediction and parallel routed expert down. Neither component is offered alone by this graph.
 - DFlash2, custom shader libraries and simulated devices skip the new search. Existing adapter-specific controls and Qwen4 kernel, prefill and deep tuning still apply. The memory planner uses the requested or default chunk and draft settings before calibration. A local winner can reduce a chunk or remove copies. Planning does not subtract those potential savings in advance.
 
 ## Local calibration
@@ -35,7 +40,7 @@ The candidates below identify where a family could use the common policy. Each r
 | Inkling-2 | Copies and DSpark, with a greedy acceptance-based pause | Draft width and pause policy with the installed compatible head |
 | Nemotron-H | Recurrent state rollback, verified copies with BF16 KV, long-context attention | Prompt chunks and copy policy by state and context regime |
 | Qwen3.5 | GatedDeltaNet, text copies with BF16 KV and checkpoint-specific LoopRes | Affine kernels, prefill and recurrent state handling by model and modality |
-| Gemma 4 | Dense and MoE checkpoints, copies and multimodal input | Qualified decode and prefill kernels by weight layout and modality |
+| Gemma 4 | Dense and MoE checkpoints, copies, [draft models](google-models.md#draft-model) and multimodal input | Qualified decode and prefill kernels by weight layout and modality |
 | Muse Glimmer 1.5 | Native optional DFlash2, long conversation cache and prefill options | Assistant policy and precision by request regime, with sampled tool replay |
 | Mistral 5 NemoChonk | Grouped experts and verified copies with GDP state rollback | Expert and prompt tiles with rounding and rollback qualification |
 | LFM3 | Short convolution and attention, image input and matching DFlash2 | Chunk and draft policy by quantization and modality |
@@ -45,6 +50,7 @@ The candidates below identify where a family could use the common policy. Each r
 | GPT-OSS | Shared decoder with MXFP4 experts, attention sinks and sliding windows | Chunk size, MXFP4 expert batching and SSD paging |
 | Mistral Small 4 | Shared decoder with 256-latent MLA and 128 softmax experts | Chunk size, latent prefill and SSD paging |
 | Qwen4-Exp | 4-stream hyper-connections, 16-head PLE, QSA sparse attention and 512 experts | Chunk size, sparse selection and SSD paging |
+| [Dory2.0](dory2.md) | Looped blocks with separate KV state and copied drafts | Prefill chunk size |
 
 ### Defaults already in use
 

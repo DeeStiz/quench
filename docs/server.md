@@ -62,8 +62,8 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 | `--qwen4-park-tokens N` | off | Save Qwen4 prompt checkpoints in steps of 8,192 tokens up to N. Use a multiple of 8,192 up to 1,048,576 with `--park-dir` and `--park-disk-gib` |
 | `--glimmer-prefix-dir DIR`, `--glimmer-prefix-gib GIB` | off | Save [Glimmer restart checkpoints](muse-glimmer.md#restart-checkpoints) with unencrypted prompt IDs and KV data in a private directory |
 | `--keep-warm S` | 300 | During the first S idle seconds, submit a small GPU dispatch every 750 ms to reduce [wake-up delays](server-lanes.md#idle-wake-up). Use 0 to turn it off |
-| `--reasoning-budget auto\|N\|unlimited` | native | Use [model-specific defaults](commands.md#reasoning-defaults), a Qwen4 target, or native settings. Incompatible with the two flags below. See `quench.thinking.default` and, for a numeric target, `quench.reasoning_budget` on `/v1/models`. |
-| `--adaptive-reasoning`, `--step-reasoning` | off | Default to the `auto` or `steps` [reasoning budget](server-api.md#experimental-qwen4-reasoning-budgets) on Qwen4, which shortens reasoning on routine requests |
+| `--reasoning-budget auto\|N\|unlimited` | native | Use [model-specific defaults](commands.md#reasoning-defaults), a numeric target or native settings. A number requires a Qwen4 primary and applies only to Qwen4 models. Cannot be combined with `--adaptive-reasoning` or `--step-reasoning`. |
+| `--adaptive-reasoning`, `--step-reasoning` | off | Use the Qwen4 [request classifier](server-api.md#experimental-qwen4-reasoning-budgets) for routine first turns (`auto`) or include tool steps (`steps`). Other models ignore these flags. |
 | `--compact-opencode-tools` | off | Shorten OpenCode's known [tool descriptions](server-api.md#experimental-opencode-tool-descriptions) for Qwen4 and Muse Glimmer |
 | `--defer-opencode-background` | off | Let foreground requests pass queued OpenCode titles and checkpoints for a named Glimmer model. See [request queue](#request-queue) |
 | `--preempt`, `--no-preempt` | off | Pause a running text generation at a completed verification block when another client waits on the same model, then resume with identical output IDs ([details](#pausing-a-running-generation)). Background requests yield immediately to foreground arrivals; foreground requests yield after `--preempt-slice-s` |
@@ -422,7 +422,13 @@ What each tool finds out by itself:
 | [Xcode](#xcode) | Models | Port |
 | Your own client | All of it, from [`quench.thinking`](server-api.md#thinking-options) and the rest of `/v1/models` | |
 
-Where a tool can't detect the efforts, any it sends still works: the server uses the nearest one the model has. Only turning thinking off is refused, and only by a [model that always thinks](server-api.md#thinking-options).
+Check `quench.thinking.default` and any `quench.reasoning_budget` in
+`/v1/models` to see what a request without thinking controls will use.
+If your client sends an effort, even one that matches the advertised
+default, it [overrides the whole profile](server-api.md#thinking-options)
+including any numeric target. Quench rounds an unsupported effort up to the
+next available level, or uses the highest. A model that always reasons
+rejects attempts to turn thinking off.
 
 ### Claude Code
 
@@ -496,6 +502,10 @@ The package needs macOS 27. On macOS 26, call [`/v1/chat/completions`](server-ap
 ## Tests
 
 `make server-catalog-test` runs the directory discovery, queue and OpenCode HTTP checks with synthetic checkpoints and the scripted engine.
+
+`make reasoning-budget-http-test` checks Qwen4 and Glimmer catalog defaults,
+rendered prompts, request overrides and usage with the scripted engine.
+It needs neither model weights nor a GPU.
 
 `make vision-input-test` runs CPU checks on the Mac. Add `MODEL=...` and
 `IMAGE_REQUEST=...` to exercise the tower with a JSON array of messages

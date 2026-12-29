@@ -1,8 +1,11 @@
 # Task evaluation suite
 
-[reasoning_bench.py](../tools/reasoning_bench.py) scores complete, non-streamed chat replies from a running Quench server with deterministic graders. Precision, drafting and KV-format changes are accepted or rejected partly on these scores, so this page states what a score can and cannot show.
+Use [reasoning_bench.py](../tools/reasoning_bench.py) for the [71-task suite](#suites)
+and [three agent workflows](#agent-workflows). Use [lean_bench.py](../tools/lean_bench.py)
+for [100 Lean proof tasks](#lean-proof-tasks) or to [compare launch profiles](#compare-launch-profiles).
+Both runners collect complete, non-streamed replies from a running Quench server.
 
-The live entry point supports Qwen4, Qwen3.5, Gemma 4 and Muse Glimmer. The
+Both support Qwen4, Qwen3.5 (including Qwen3.8 27B), Gemma 4 and Muse Glimmer. The
 [Glimmer precision experiment](muse-glimmer-engines.md#int8-prefill-quality)
 used a separate test harness for Glimmer's sampling settings and xhigh
 tasks. Both precision paths passed 24 of 24 selected tasks in one pass.
@@ -46,6 +49,10 @@ The tool never runs generated code or tools. Tool results are fixed fixtures.
 ## Running against the server
 
 Run against an isolated server or, for a baseline of the deployed build, the live service with its consumers paused. The tool checks the active model's name and architecture and sets the family's usual top-k. Use a new output name each time, because existing files are never overwritten.
+
+`reasoning_bench.py` sends an explicit effort (default `xhigh`) unless a task
+specifies its own thinking controls. This overrides the server's
+[reasoning profile](commands.md#reasoning-defaults).
 
 ```sh
 python3.15 tools/reasoning_bench.py Qwen4-35B-A3B-abliterated-oQ4-mtp build/eval-low.jsonl   --port 8090 --suite full --strict-format --effort low --temperature 0 --seed 117
@@ -95,9 +102,9 @@ The compare tool also reads JSONL rows, including runs made before this change. 
 
 How much a difference means:
 
-- At temperature 0 a build replays its own replies (the service audit found identical replies across repeated sessions), so a flip is caused by the build change. The test asks whether the change helps or hurts on tasks like these, and the sample is the set of tasks.
+- At temperature 0, repeat each build to check that it reproduces its replies before attributing a flip to a change. Repeats on the same tasks do not increase the number of independent tasks.
 - With p < 0.05 two-sided, the smallest detectable difference is six flips in one direction and none in the other (p = 0.031; five give 0.0625). With more discordant pairs the required split widens: 8 to 1 of 9, 9 to 1 of 10, 10 to 2 of 12, 15 to 5 of 20, 21 to 9 of 30. On the 71-task suite, six one-way flips are 8.5 % of the tasks, the minimum detectable difference for a clean change.
-- A category holds at most eight tasks and can never reach significance alone. Read category totals descriptively.
+- Read the small category totals descriptively. Testing many categories increases the chance of a false positive.
 - Compare each effort separately. Never pool efforts or seeds: the same template at another seed or effort is not an independent task.
 - The list of tasks with the same verdict and a different reply is the more sensitive signal for an engine change that should be exact. Any entry there means the generated text changed. Follow it with an output-ID A/B (see [benchmark acceptance](benchmarks.md)).
 - The pass rate of a single run has a wide interval. At 70 % of 71 tasks the 95 % binomial interval spans about ±11 percentage points, so compare paired runs rather than a pass rate against an older number.
@@ -190,8 +197,9 @@ the five entries, then discard the row. Ignore the sampled token.
 [lean_bench.py](../tools/lean_bench.py) runs a separate suite of 100 Lean 4
 tasks. Lean checks each proposed proof against the original statement. A
 different proof can pass. The existing `full` and `agent` suites keep their
-original requests and scores. See the [M5 Max results](experiments.md#lean-proofs-with-one-retry)
-for the measured limits and settings.
+original requests and scores. The M5 Max reports cover two different comparisons,
+[one retry with feedback](experiments.md#lean-proofs-with-one-retry) and
+[first attempts with different server defaults](experiments.md#reasoning-defaults-for-lean).
 
 [The manifest](../tools/lean_tasks.json) pins line ranges and SHA-256 hashes
 in 28 files from [constantterm/gln at 9924a353](https://github.com/constantterm/gln/tree/9924a353b78b2920c20fdf585ae0e302d6206451/ForMathlib)
@@ -244,22 +252,23 @@ its transitive axioms to `propext`, `Quot.sound` and `Classical.choice`.
 It restricts syntax, including quoted strings and native evaluation, so it can
 reject some otherwise valid proofs. It runs Lean with one worker in a macOS
 sandbox or Linux Bubblewrap. Missing isolation, failed processes, timeouts and
-incomplete verdicts invalidate the run. Run `make lean-bench-test` for offline
-tests. Set `QUENCH_TEST_LEAN` to the native executable to include a sandbox test.
+incomplete verdicts invalidate the run. The offline fixtures in `make lean-bench-test`
+also run in `make portable-test`. They need no model, Lean installation or Mathlib.
+Set `QUENCH_TEST_LEAN` to the native executable to include a sandbox test.
 
 ### Generate, check and retry
 
 Use an isolated server with one active model. Follow the [GPU window
 instructions](../AGENTS.md#quench-working-guide) before starting the server.
-For example, use a fresh private folder for each run and redirect both server
-streams to the same log. In a second shell with the same environment run the
-client while that server owns the window.
+Set the checkpoint path to your local copy. Use a fresh private folder for each
+run and redirect both server streams to the same log. In a second shell with
+the same environment, run the client while that server owns the window.
 
 ```sh
 model=Qwen3.8-27B-4bit
 run="$PWD/build/lean/plain"
 mkdir -m 700 "$run"
-build/quench-server "$HOME/models/$model" --model-name "$model" --port 18659 --capacity 16384 --chunk 2048 \
+build/quench-server "$HOME/.quench/models/$model" --model-name "$model" --port 18659 --capacity 16384 --chunk 2048 \
   --no-autotune --park 0 --keep-warm 0 --record "$run/record" >"$run/server.log" 2>&1
 ```
 
@@ -287,10 +296,11 @@ python3.15 tools/lean_bench.py build/lean/tasks.json "$run/graded.jsonl" \
 If an exclusive window ends mid-run, keep the complete JSONL lines. Start
 the same model in another window with a new recording directory, log and
 output. Repeat the original `generate` or `retry` command, adding
-`--resume PATH/TO/partial.jsonl`. A retry still needs its original graded
-`--input`. The tool verifies the ordered prefix and preserves the original
-attempts and times. Grade only the complete result. Report the restart
-because it drops the live prefix cache. A split run cannot qualify a setting.
+`--resume PATH/TO/partial.jsonl`. Both runs need `--record-dir`. A retry still
+needs its original graded `--input`. Resumes and retries must retain the
+server's effort and budget defaults. The tool verifies the ordered prefix
+and preserves the original attempts and times. Grade only the complete
+result. Report the restart because it drops the live prefix cache. A split run cannot qualify a setting.
 
 When comparing many runs, [lean_grade.py](../tools/lean_grade.py) can grade
 them in one process. It validates each run against the same task file. It
@@ -306,17 +316,6 @@ python3.15 tools/lean_grade.py build/lean/tasks.json \
   build/lean/a/raw.jsonl build/lean/b/raw.jsonl --lean "$LEAN"
 ```
 
-For a Qwen4 run matching the higher-scoring setting in that measurement,
-use `--effort low --reasoning-budget 32 --max-tokens 96`. The reasoning
-budget is a soft limit. The server can finish a verification block before
-closing reasoning. Check the actual reasoning tokens in the response.
-
-To test [`quench optimize MODEL --workload lean`](commands.md#reasoning-defaults),
-start its printed command and omit both `--effort` and `--reasoning-budget`
-from `lean_bench.py`. The comparison records the server defaults separately
-from request fields. Declare `--vary default_effort` or `--vary default_budget`
-for each default that actually changed.
-
 For a second attempt, start a fresh server with the same settings. Run
 `--mode retry --input "$run/graded.jsonl"` with the model and port and a new
 output path. Give it the new recording and log paths. It reuses the original
@@ -325,6 +324,58 @@ output offline as above. Alternatively, `--mode live --attempts 2` checks both
 rounds in one session. Truncated and empty answers fail. An infrastructure
 failure exits 3. Never compare partial batches. Treat local JSONL files as
 private because they contain responses and diagnostics.
+
+### Compare launch profiles
+
+For a Qwen4 comparison, use a name from `build/quench list` and print both
+plans from the same [source build](../README.md#build-from-source).
+
+```sh
+model=Qwen4-35B-A3B-abliterated-oQ4-mtp
+build/quench optimize "$model" --workload coding --capacity 16384 --port 18659
+build/quench optimize "$model" --workload lean   --capacity 16384 --port 18659
+```
+
+Check that the plans select the same draft. Follow the [isolated server
+procedure](#generate-check-and-retry) with the printed commands in order
+`a1` (coding), `b1` (lean), `b2` (lean), `a2` (coding). Use a fresh folder
+under `build/lean/` for each tag. Append the same `--model-name`, `--chunk`,
+`--no-autotune`, `--park` and `--keep-warm` options as above and point
+`--record` and the server log at that run's folder.
+
+In the client shell, change the folder for each run. **Omit both `--effort`
+and `--reasoning-budget`** because either field would override the
+[launch profile](commands.md#reasoning-defaults).
+
+```sh
+run="$PWD/build/lean/a1"
+python3.15 tools/lean_bench.py build/lean/tasks.json "$run/raw.jsonl" \
+  --mode generate --model Qwen4-35B-A3B-abliterated-oQ4-mtp --port 18659 --max-tokens 96 \
+  --record-dir "$run/record" --server-log "$run/server.log"
+```
+
+Stop each server before starting the next. Grade and compare offline.
+Pass the baseline first in each pair, even for the reversed launch order.
+
+```sh
+root=build/lean
+python3.15 tools/lean_grade.py "$root/tasks.json" \
+  "$root/a1/raw.jsonl" "$root/b1/raw.jsonl" "$root/b2/raw.jsonl" "$root/a2/raw.jsonl" --lean "$LEAN"
+python3.15 tools/lean_compare.py "$root/a1/pooled.jsonl" "$root/b1/pooled.jsonl" \
+  --repeat "$root/a2/pooled.jsonl" "$root/b2/pooled.jsonl" \
+  --vary default_effort --vary default_budget
+```
+
+Declare only defaults that changed. In the [recorded comparison](experiments.md#repeating-the-optimizer-comparison)
+Qwen3.8 and Glimmer needed only `--vary default_effort`. Gemma 4 kept the
+same defaults, so its comparison used `--exact` without `--vary`.
+
+For a separate **request-level** test, `lean_bench.py` accepts a positive
+Qwen4 budget below `--max-tokens`. The [earlier Qwen4 trial](experiments.md#paired-trials)
+used `--effort low --reasoning-budget 32 --max-tokens 96`. These request
+fields are named `reasoning_effort` and `reasoning_budget` in comparisons.
+The target is soft. Check reported reasoning tokens because the server can
+finish a verification block before closing reasoning.
 
 ### Compare and choose a setting
 
@@ -345,10 +396,12 @@ format, prefill and draft parameters. Unsupported efforts are rejected.
 The recommendation requires recordings from distinct generations in
 alternating order. Run on one host with a stable clock. Add `--exact` when
 neither the rendered prompt nor any output ID may change. Missing or changed
-prompt hashes or incomplete or different ID lists then exit 1. A different precision may change IDs even when Lean accepts
+prompt hashes or incomplete or different ID lists then exit 1. A different
+precision may change IDs even when Lean accepts
 both proofs. The paired results include gains, losses, a two-sided exact
 McNemar test, tokens and seconds per success including failed attempts.
-Checker time includes the shared import cost divided among checked attempts.
+`seconds_per_success` includes both request and checker time. The latter
+includes the shared import cost divided among checked attempts.
 
 [lean_compare.py](../tools/lean_compare.py) also evaluates a choice for the
 whole sample and each group. A deterministic hash of the GLN file holds out

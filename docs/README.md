@@ -9,7 +9,7 @@ Start with [current status](current-status.md) and [supported models](runtime.md
 | [current-status.md](current-status.md) | What runs now, how correctness is checked, and the one list of open work |
 | [runtime.md](runtime.md) | Canonical model compatibility matrix, modular architecture and design goals |
 | [adding-a-model.md](adding-a-model.md) | Checklist for adding a checkpoint export or a new architecture family |
-| [commands.md](commands.md) | The `quench` command: `list`, `search`, `recommend`, `doctor`, `top`, `run`, `serve`, `optimize` and the rest |
+| [commands.md](commands.md) | Find and run models, [plan a workload](commands.md#plan-for-a-workload), choose [reasoning defaults](commands.md#reasoning-defaults) and inspect a server |
 | [server.md](server.md) | Multi-lane OpenAI/Anthropic HTTP server, LaunchAgent setup, request queue, memory pressure and tests |
 | [server-api.md](server-api.md) | Chat/streaming/tool APIs, explicit model switching, directory discovery and OpenCode catalog |
 | [server-lanes.md](server-lanes.md) | Local text embeddings, inline image input across multimodal families, idle wake-up and Qwen4 limits |
@@ -22,7 +22,7 @@ Start with [current status](current-status.md) and [supported models](runtime.md
 | [optimization-policy.md](optimization-policy.md) | Design and CPU checks for automatic defaults across model families |
 | [ssd-experts.md](ssd-experts.md) | Run MoE models larger than memory, with some experts on the SSD (measured on NemoChonk, wired for eight families) |
 | [int8-prefill.md](int8-prefill.md) | `--prefill`: prompt processing with 8-bit inputs on an M5 |
-| [evaluation.md](evaluation.md) | Deterministic 71-task suite (`reasoning_bench.py`), 3-task agent suite and paired comparison (`reasoning_compare.py`) |
+| [evaluation.md](evaluation.md) | 71 deterministic tasks, 3 agent workflows and [100 Lean proof tasks](evaluation.md#lean-proof-tasks), with [paired profile comparisons](evaluation.md#compare-launch-profiles) |
 
 ## LLM family guides
 
@@ -33,7 +33,8 @@ Start with [current status](current-status.md) and [supported models](runtime.md
 | [swift-qwen4.md](swift-qwen4.md) | Swift Qwen4 oQ4e comparison on the Qwen4 adapter |
 | [trellis.md](trellis.md) | Jundot Qwen4 oQ3h/oQ4h v2 trellis layout, tiled prefill and comparisons |
 | [exl3.md](exl3.md) | EXL3 checkpoints for Qwen3, Llama 3, Qwen3.5, Qwen3.8, Qwen3/Qwen3.5 MoE and Qwen4, layouts, kernels and verification |
-| [google-models.md](google-models.md) | Gemma 4 E2B, E4B, 12B Unified, 26B-A4B MoE and 31B Dense, ViT/audio/video and fused decode/prefill |
+| [Inkling-2](runtime.md#inkling-2-from-gguf) | GGUF weights, DSpark and image companions |
+| [google-models.md](google-models.md) | Gemma 4 E2B through 31B, MLX and GGUF, [draft models](google-models.md#draft-model), pictures, 12B audio and video, fused kernels |
 | [lastkv.md](lastkv.md) | LastKV 8B fixed-token experiment, cache layout and BF16 and Q4 checks |
 | [nemochonk.md](nemochonk.md) | Mistral 5 NemoChonk reader, tokenizer, memory plan, converted checkpoint, engine and chat server |
 | [nemochonk-kernels.md](nemochonk-kernels.md) | NemoChonk expert layout, GDP mixer, sparse attention, latent MoE, wide residual and engine assembly |
@@ -63,10 +64,10 @@ Start with [current status](current-status.md) and [supported models](runtime.md
 
 | Document | Covers |
 | --- | --- |
-| [experiments.md](experiments.md) | Outcome table of accepted and rejected experiments by subsystem |
+| [experiments.md](experiments.md) | Measured results and decisions, including [Lean profiles](experiments.md#reasoning-defaults-for-lean) and [retries](experiments.md#lean-proofs-with-one-retry) |
 | [speedup-candidates.md](speedup-candidates.md) | Untested and follow-up optimization leads grounded in prior records |
 | [roadmap-models.md](roadmap-models.md) | Format/decoder history and bring-up specs for remaining targets (`GLM-5.4`, Laya and DeepSeek-V4.1) |
-| [benchmarks.md](benchmarks.md) | Acceptance rules, Core AI embedding measurements and CSV guide |
+| [benchmarks.md](benchmarks.md) | Acceptance rules, Core AI embedding measurements and [how to read the CSVs](benchmarks.md#reading-the-trial-data) |
 | [copy-drafts.md](copy-drafts.md) | Context-copy drafting for Qwen4 and the hybrid recurrent adapters |
 | [muse-glimmer-performance.md](muse-glimmer-performance.md) | Muse Glimmer OpenCode replay timings and kernel changes |
 | [muse-glimmer-engines.md](muse-glimmer-engines.md) | Muse Glimmer engine comparisons, INT8 pilot and long-history reuse |

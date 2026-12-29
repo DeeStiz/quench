@@ -2,6 +2,17 @@
 
 Changes in each release, newest first. The archives and their checksums are on the [releases page](https://github.com/DeeStiz/quench/releases).
 
+## Unreleased
+
+These changes are on `main` after 0.4.1. [Build from source](README.md#build-from-source) to try them.
+
+- **Reasoning defaults by model.** `quench optimize MODEL --workload lean` selects a [short-answer profile](docs/commands.md#reasoning-defaults). Use `--reasoning-budget auto` with other workloads, a numeric target on Qwen4, or `unlimited` for native defaults. Explicit request settings win.
+- **Lean evaluation.** [100 proof tasks](docs/evaluation.md#lean-proof-tasks) support sandboxed checking, one retry with feedback and paired comparisons. The [launch profile trial](docs/experiments.md#reasoning-defaults-for-lean) measured first attempts separately.
+- **Gemma 4.** All five sizes support [GGUF files and image projectors](docs/google-models.md#gguf-files) and [draft models](docs/google-models.md#draft-model). The server can find an assistant for a GGUF model when switching to it.
+- **Inkling-2 Mini.** Run [GGUF checkpoints](docs/runtime.md#inkling-2-from-gguf) with optional DSpark and image companions. MLX checkpoints with vision weights can also take pictures.
+- **NemoChonk Nano.** Use [MTP heads](docs/nemochonk.md#mtp-drafts) from converted or MLX checkpoints as well as GGUF companions.
+- **Dory2.0.** Run [NVIDIA's 4B NVFP4 checkpoint](docs/dory2.md) with four loops and copied drafts.
+
 ## 0.4.1
 
 - **Plan a server for your workload.** `quench optimize MODEL --workload coding` prints a [memory-checked command](docs/commands.md#plan-for-a-workload). Add `--serve` to start it. `search`, `recommend`, `doctor` and `top` help find local models and check the running server. `pull` prints a download command without running it.
