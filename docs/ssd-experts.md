@@ -52,3 +52,10 @@ Reading does not wear out an SSD. Quench writes nothing.
 | `make expert-store-test` | The pools, reading and read-ahead on small files, without a model. Damaged files and wrong expert numbers too |
 | `make nemochonk-ssd-test` | GPU, exclusive window. Every reply, its final scores and its drafts are the same with all, 22 and 8 GiB of experts |
 | `make ssd-read-tool` | Builds `build/ssd_read_bench FILE`, which times Apple's ways to read a file |
+
+To compare read-ahead policies, save the original `build/stream_cli` before
+rebuilding. Pass `--baseline-stream PATH` to `tests/nemochonk_ssd_test.py`
+in an exclusive benchmark window. It runs both drivers in both orders at
+each SSD budget, comparing IDs, final logits, reuse and accepted drafts
+against the first run. Keep `0` first in `--gib` for an all-resident control.
+See the [recurring expert trial](experiments.md#recurring-experts-first).

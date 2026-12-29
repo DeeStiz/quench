@@ -21,6 +21,8 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "tools"))
+from memory_probe import host_state
 
 
 class Cli:
@@ -70,9 +72,9 @@ def prompts(args):
     return ids
 
 
-def run(args, long, short, gib):
+def run(args, long, short, gib, stream):
     drop_cache(args.model)
-    engine = Cli(args.stream)
+    engine = Cli(stream)
     results = []
     for copies in (0, 8):
         opened = engine(open=dict(model=args.model, metallib=args.metallib, capacity=16384,
@@ -87,7 +89,8 @@ def run(args, long, short, gib):
             results.append(("short", ask(short)))
             results.append(("short again", ask(short)))
         engine(close=True)
-    engine.close()
+    if engine.close():
+        sys.exit("the stream driver failed")
     return results
 
 
@@ -99,17 +102,28 @@ def main():
     p.add_argument("--tokens", type=int, default=120)
     p.add_argument("--characters", type=int, default=16000)
     p.add_argument("--stream", default="build/stream_cli")
+    p.add_argument("--baseline-stream", help="compare two drivers in both orders for each SSD budget")
     p.add_argument("--chat", default="build/chat_cli")
     p.add_argument("--metallib", default="build/stages.metallib")
     p.add_argument("--dry-run", action="store_true", help="render the prompts, no GPU")
     args = p.parse_args()
     long, short = prompts(args)
     print(f"prompts of {len(long)} and {len(short)} IDs", flush=True)
+    trials = []
+    for gib in map(float, args.gib.split(",")):
+        pair = [args.baseline_stream, args.stream]
+        drivers = pair + pair[::-1] if args.baseline_stream and gib else [args.stream]
+        for driver in drivers:
+            if not Path(driver).is_file():
+                p.error(f"missing stream driver: {driver}")
+            trials.append((gib, driver))
     if args.dry_run:
         return 0
     base, failed = None, 0
-    for gib in map(float, args.gib.split(",")):
-        results = run(args, long, short, gib)
+    for gib, driver in trials:
+        before = host_state()
+        results = run(args, long, short, gib, driver)
+        print(f"{driver}: host (pressure, swapouts) {before} -> {host_state()}", flush=True)
         base = base or results
         for (name, r), (_, want) in zip(results, base):
             same = "" if r is want else "same" if all(
@@ -120,7 +134,8 @@ def main():
                   f"{(r['generated'] - 1) / r['decode_s']:6.1f} tokens/s  "
                   f"read {use['prompt'][1]:5d}/{use['prompt'][0]:5d} (waited {use['prompt'][2]:.2f} s), "
                   f"{use['reply'][1]:5d}/{use['reply'][0]:5d} ({use['reply'][2]:.2f} s)  "
-                  f"Metal {r['metal_bytes'] / 2**30:.1f} GiB  {same}", flush=True)
+                  f"Metal {r['metal_bytes'] / 2**30:.1f} GiB  peak {r['peak_bytes'] / 2**30:.1f} GiB "
+                  f"thermal {r['thermal']}  {same}", flush=True)
             if same == "DIFFERENT":
                 at = next((j for j, (a, b) in enumerate(zip(r["out"], want["out"])) if a != b), None)
                 print(f"      first different ID: {at}", flush=True)

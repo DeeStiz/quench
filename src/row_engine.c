@@ -219,7 +219,6 @@ int qd_rows_resume(qd_rows *e, const qd_engine_request *q, qd_engine_result *r, 
     return EFAIL(e, "cannot restore the sampler");
   e->failed = 1;
   e->reusing = q->reuse && ts->reuse;
-  qd_park_clear_live(&e->park);
   qd_park_turn_transfer(&e->park, stage_data, ts->device_state, ts->pos, 1);
   if (e->reusing)
     qd_park_adopt(&e->park, ts->ids, ts->prompt_count + ts->generated);

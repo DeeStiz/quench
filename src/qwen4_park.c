@@ -403,12 +403,10 @@ static int park_prompt(qwen4_park_state *e, q4_parked *q, uint32_t retained,
 }
 
 // Reserve host pages and save the resident conversation's private state.
-// Skip short or oversized sequences. Return -1 on a device error.
+// Skip oversized sequences. Return -1 on a device error.
 // keep (the copy the request will restore) is never dropped.
-int q4_park(qwen4_park_state *e, const q4_point *p, const q4_parked *keep,
-                int consuming, uint32_t retained) {
-  if (p->len < Q4_PARK_MIN)
-    return 0;
+static int park_point(qwen4_park_state *e, const q4_point *p, const q4_parked *keep,
+                      int consuming, uint32_t retained) {
   uint32_t marks = 0;
   for (uint32_t i = 0; i < Q4_MARKS; ++i)
     marks += q4_mark_in(&e->marks[i], p->ids, p->len);
@@ -560,6 +558,11 @@ int q4_park(qwen4_park_state *e, const q4_point *p, const q4_parked *keep,
   q->tick = ++e->tick;
   q->valid = 1;
   return 0;
+}
+
+int q4_park(qwen4_park_state *e, const q4_point *p, const q4_parked *keep,
+            int consuming, uint32_t retained) {
+  return p->len < Q4_PARK_MIN ? 0 : park_point(e, p, keep, consuming, retained);
 }
 
 // Make a q4_parked conversation the live sequence: its state goes back to the
@@ -858,7 +861,14 @@ int q4_park_turn_transfer(qwen4_park_state *e, uint32_t len, uint32_t bank,
 }
 
 int q4_park_turn_restore(qwen4_park_state *e, uint32_t len, uint32_t end,
-                         uint32_t bank, uint8_t *buf) {
+                         uint32_t bank, uint8_t *buf, int reuse) {
+  // A short reply that ran during the pause would otherwise lose even its
+  // next turn. Park it before protecting the pages this restore will write.
+  if (reuse && e->park_count && e->live_ok && e->live_len) {
+    q4_point live = {e->live, e->live_len, e->live_bank, NULL, e->live_carry};
+    if (park_point(e, &live, NULL, 0, 0))
+      return -1;
+  }
   if (q4_preserve_pages(e, end > len ? end : len, NULL))
     return -1;
   q4_park_forget(e);

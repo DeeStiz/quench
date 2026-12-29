@@ -3,14 +3,18 @@
 #include "model_dirs.h"
 #include "model_family.h"
 #include "model_plan.h"
+#include "park_store.h"
+#include "program_path.h"
 #include "server_catalog.h"
 #include "server_plan.h"
+#include "version.h"
 
 #include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 char *read_key(const char *path) {
   FILE *f = fopen(path, "r");
@@ -117,6 +121,101 @@ int cache_value(cache_settings *cache, enum cache_key key, const char *value) {
   return 0;
 }
 
+// The trial uses the stock Qwen3.5 path, no neural draft, at one capacity.
+int kv_key(const config *cfg, const qd_hardware *hw, char key[65]) {
+  const model_slot *m = &cfg->models[0];
+  if (m->arch != QD_ARCH_QWEN35 || m->dflash[0] || !cfg->tune.disabled || cfg->tune.policy != AUTO ||
+      (cfg->chunk && cfg->chunk != 2048) || !m->capacity_set || m->cache.capacity < 8192 ||
+      (m->cache.prefill != QD_PREFILL_DEFAULT && m->cache.prefill != QD_PREFILL_BF16) ||
+      m->cache.expert_bytes || hw->simulated || getenv("QUENCH_LOOP_DEPTH") ||
+      getenv("QUENCH_QWEN35_PREFILL") || getenv("QUENCH_QWEN35_DECODE"))
+    return -1;
+  char program[PATH_MAX], scope[384];
+  struct stat st;
+  if (qd_program_path(program, sizeof program) || stat(program, &st))
+    return -1;
+  snprintf(scope, sizeof scope, "q35-retrieval-v1/%s/%s/%s/%u/%u/%llu/%lld/%lld", QUENCH_VERSION,
+           QUENCH_GIT_SHA, hw->gpu, hw->apple_family, hw->measured,
+           (unsigned long long)st.st_ino, (long long)st.st_size, (long long)st.st_mtime);
+  uint8_t ns[32];
+  if (qp_model_namespace_hash(scope, "bf16-q8", 1, m->dir, NULL, cfg->metallib,
+                              m->cache.capacity, 2048, ns))
+    return -1;
+  for (size_t i = 0; i < sizeof ns; ++i)
+    snprintf(key + 2 * i, 3, "%02x", ns[i]);
+  return 0;
+}
+
+static uint32_t retrieval_tokens(const json_t *rows, uint32_t capacity) {
+  const uint32_t lengths[] = {2048, capacity / 2, capacity - 64};
+  uint32_t longest = 0;
+  if (json_array_size(rows) != 3)
+    return 0;
+  for (size_t i = 0; i < 3; ++i) {
+    const json_t *row = json_array_get(rows, i);
+    json_int_t n = json_integer_value(json_object_get(row, "prompt_tokens"));
+    const json_t *ids = json_object_get(row, "bf16");
+    const char *hash = json_string_value(json_object_get(row, "prompt_hash"));
+    if (n < lengths[i] - 512 || n > lengths[i] || !json_is_true(json_object_get(row, "retrieved")) ||
+        !hash || strlen(hash) != 16 || strspn(hash, "0123456789abcdef") != 16 ||
+        !json_array_size(ids) || json_array_size(ids) > 64 ||
+        !json_equal(ids, json_object_get(row, "q8")))
+      return 0;
+    size_t j;
+    const json_t *id;
+    json_array_foreach(ids, j, id)
+      if (!json_is_integer(id) || json_integer_value(id) < 0 || json_integer_value(id) > UINT32_MAX)
+        return 0;
+    longest = (uint32_t)n;
+  }
+  return longest;
+}
+
+int select_profile_kv(config *cfg, const qd_hardware *hw, const char *path) {
+  model_slot *m = &cfg->models[0];
+  if (kv_key(cfg, hw, m->kv_profile_key))
+    return usage_exit("--kv-profile needs Qwen3.5, --no-autotune, capacity >= 8192, "
+                      "BF16 prefill, 2048-row chunks, local weights and no draft");
+  json_error_t err;
+  json_t *profile = json_load_file(path, JSON_REJECT_DUPLICATES, &err);
+  if (!profile) {
+    fprintf(stderr, "cannot read --kv-profile: %s\n", err.text);
+    return 2;
+  }
+  const char *got = json_string_value(json_object_get(profile, "key"));
+  int matches = got && !strcmp(got, m->kv_profile_key);
+  m->kv_retrieval_tokens = retrieval_tokens(json_object_get(profile, "trials"), m->cache.capacity);
+  json_decref(profile);
+  if (!matches || !m->kv_retrieval_tokens)
+    return usage_exit(matches ? "--kv-profile failed retrieval or output parity"
+                              : "--kv-profile is for a different model, build, Mac or capacity");
+
+  qd_hardware available = *hw;
+  if (hw->measured)
+    qd_hardware_beside(&available, qd_memory_elsewhere());
+  char error[512];
+  qd_plan_context *plan = qd_plan_open(m->dir, error, sizeof error);
+  if (!plan)
+    return usage_exit(error);
+  qd_plan_options opts = {.capacity = m->cache.capacity, .chunk = 2048, .mtp_depth = -1,
+                          .expert_bytes = QD_EXPERTS_ALL, .hardware = hw, .metallib = cfg->metallib};
+  qd_memory_plan p;
+  int failed = qd_plan_eval(plan, &opts, &p, error, sizeof error);
+  if (!failed && qd_plan_fit(&p, &available) != QD_FIT_YES) {
+    opts.kv_nvfp4 = QD_KV_Q8;
+    failed = qd_plan_eval(plan, &opts, &p, error, sizeof error);
+  }
+  qd_plan_close(plan);
+  if (failed)
+    return usage_exit(error);
+  if (qd_plan_fit(&p, &available) != QD_FIT_YES)
+    return usage_exit("--kv-profile: neither BF16 nor Q8 fits with headroom; reduce memory use");
+  m->cache.kv_cache_q4 = opts.kv_nvfp4;
+  fprintf(stderr, "KV profile: %s at %u positions; 3/3 retrieval trials matched BF16\n",
+          qd_kv_name(opts.kv_nvfp4), m->cache.capacity);
+  return 0;
+}
+
 // --plan: every LLM's memory plan and the decision the server would take at
 // startup, as JSON on stdout with the log lines on stderr. Opens no model,
 // lane or stage device. Status 1 when the server would refuse to start.
@@ -146,6 +245,11 @@ int print_plan(server *s) {
     }
     json_t *entry = qs_plan_json(&plan, hw, &fit);
     if (entry) {
+      char key[65];
+      if (!i && plan.planned && !kv_key(cfg, hw, key))
+        json_object_set_new(entry, "kv_profile_key", json_string(key));
+      if (cfg->models[i].kv_retrieval_tokens)
+        json_object_set_new(entry, "kv_retrieval_tokens", json_integer(cfg->models[i].kv_retrieval_tokens));
       json_object_set_new(entry, "role", json_string(i ? "alternate" : "primary"));
       json_object_set_new(entry, "architecture", json_string(qd_arch_name(cfg->models[i].arch)));
     }

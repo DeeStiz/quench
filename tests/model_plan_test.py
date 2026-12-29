@@ -735,6 +735,7 @@ class Check(unittest.TestCase):
         # BF16 stays the default.
         q4, _ = self.check(str(self.root / "q35_hd"), "--kv-cache", "nvfp4", "--memory-gib", "64",
                            code=0)
+        self.assertEqual((plan["drafts"], q4["drafts"]), ("copy", "none"))
         self.assertEqual((q4["kv"], plan["kv"]), ("nvfp4", "bf16"))
         self.assertEqual(q4["kv_bytes"] * 16, plan["kv_bytes"] * 5)
         self.assertEqual(q4["scratch"], plan["scratch"])

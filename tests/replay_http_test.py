@@ -113,6 +113,15 @@ class Replay(unittest.TestCase):
         self.assertGreaterEqual(turns[1]["request"]["seed"], 0)
         self.assertNotIn("stream", turns[0]["request"])
         self.assertEqual(turns[3]["finish"], "client left")
+        self.assertEqual(turns[0]["cache"]["shared"], 0)
+        self.assertEqual(turns[0]["cache"]["pressure_drops"], 0)
+        self.assertGreater(turns[0]["cache"]["engine"], 0)
+        report = subprocess.check_output([self.bin / "quench", "replay", path, "--cache-report"],
+                                         text=True, timeout=10)
+        self.assertIn("4 turns:", report)
+        self.assertIn("source: " + turns[0]["cache"]["source"], report)
+        self.assertIn("tools changed", report)
+        self.assertNotIn("héllo", report)
 
         out = self.replay(path)
         self.assertIn("4 of 4 replies are the same", out)

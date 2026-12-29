@@ -26,6 +26,8 @@ ROOT = Path(__file__).resolve().parents[1]
 MLX_PYTHON = Path.home() / ".local/share/omlx-python315/0.8.5/bin/python"
 FACTS = {"Marrow Lighthouse": "48213", "Tilden Observatory": "90576",
          "Harrow Quarry": "31764", "Selby Viaduct": "65028"}
+LIMITS = {"QD_READ_LIMIT": "48213", "QD_WRITE_LIMIT": "90576",
+          "QD_QUEUE_LIMIT": "31764", "QD_BATCH_LIMIT": "65028"}
 ASK = ("\n\nSeveral access codes appear in the notes above. Reply with only the code of the {}, "
        "a comma, and the code of the {}.")
 OLD_LIMIT = 131200
@@ -72,17 +74,21 @@ def corpus():
     return "".join(f.read_text(errors="replace") for f in names)
 
 
-def prompt(model, chat_cli, text, length, facts, asked):
+def prompt(model, chat_cli, text, length, facts, asked, *, source=False):
     """The longest prompt of at most length IDs, and where each fact ends in it."""
     def render(chars, upto=None):
         parts, at = [], 0
         for name, share in facts:
             cut = text.find("\n", int(chars * share)) + 1
-            parts += [text[at:cut], f"The access code of the {name} is {FACTS[name]}.\n"]
+            fact = (f"\n#define {name} {LIMITS[name]}\n" if source else
+                    f"The access code of the {name} is {FACTS[name]}.\n")
+            parts += [text[at:cut], fact]
             at = cut
             if upto == name:
                 return "".join(parts)
-        return "".join(parts) + text[at:chars] + ASK.format(*asked)
+        ask = ("\n\nRead the #define lines above. Return the numeric values of {} and {}, "
+               "in that order. Reply with only two numbers separated by a comma." if source else ASK)
+        return "".join(parts) + text[at:chars] + ask.format(*asked)
 
     def ids(contents):
         lines = "".join(json.dumps({"messages": [{"role": "user", "content": c}],
@@ -100,6 +106,8 @@ def prompt(model, chat_cli, text, length, facts, asked):
             break
         chars = min(len(text), int(chars * (length - 24) / len(got)))
     assert length - 512 <= len(best) <= length, (len(best), length)
+    if source:
+        return render(size)
     ends = ids([render(size, name) for name, _ in facts])
     return best, {name: len(i) for (name, _), i in zip(facts, ends)}
 
@@ -240,6 +248,110 @@ def check(model, a, text, work, until, mlx_until, use_mlx):
     return row
 
 
+def qualify_kv(a, text, until):
+    """Compare cold, greedy server replies, including the IDs hidden by chat parsing."""
+    sys.path.insert(0, str(ROOT / "tests"))
+    from server_queue_http_test import Server
+
+    model, = a.models
+    binary = a.build / "quench-server"
+    flags = ["--no-autotune", "--chunk", "2048", "--prefill", "bf16"]
+
+    def plan_mode(mode):
+        cmd = [binary, model, *flags, "--capacity", str(a.capacity), "--plan", "--kv-cache", mode]
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        if result.returncode:
+            raise SystemExit(result.stderr)
+        report = json.loads(result.stdout)
+        plan = report["models"][0]
+        if not plan.get("kv_profile_key") or plan["kv"] != mode or plan["verdict"] != "fits":
+            raise SystemExit(f"{mode} needs a supported Qwen3.5 checkpoint and room for the trial")
+        return plan, report["hardware"]["memory"]
+
+    bf16, memory = plan_mode("bf16")
+    q8, _ = plan_mode("q8")
+    identity = bf16["kv_profile_key"]
+    if q8["kv_profile_key"] != identity or q8["total"] >= bf16["total"]:
+        raise SystemExit("BF16 and Q8 plans do not match")
+    names = list(LIMITS)
+    facts = list(zip(names, (0.04, 0.45, 0.62, 0.90)))
+    lengths = (2048, a.capacity // 2, a.capacity - 64)
+    requests, expected = [], []
+    for length, (i, j) in zip(lengths, [(1, 0), (3, 2), (0, 3)]):
+        content = prompt(model, a.build / "chat_cli", text, length, facts, (names[i], names[j]),
+                         source=True)
+        requests.append({"messages": [{"role": "user", "content": content}], "max_tokens": 64,
+                         "temperature": 0, "enable_thinking": False})
+        expected.append([LIMITS[names[i]], LIMITS[names[j]]])
+    print(f"{model.name}: BF16 and Q8 planned, retrieval targets {lengths}", flush=True)
+    if a.dry_run:
+        return
+
+    trials = [{} for _ in lengths]
+    with tempfile.TemporaryDirectory(prefix="quench-kv-") as work:
+        for mode in ("bf16", "q8"):
+            folder = Path(work) / mode
+            with Server(binary, model, *flags, "--kv-cache", mode, "--no-reuse", "--record",
+                        folder, token_ms=None, log_dir=work, capacity=a.capacity) as server:
+                for trial, request, want in zip(trials, requests, expected):
+                    status, _, body, _ = server.post("/v1/chat/completions", request,
+                                                     timeout=max(1, until - time.time()))
+                    if status != 200:
+                        raise SystemExit(f"{mode}: HTTP {status}: {body.get('error')}")
+                    choice = body["choices"][0]
+                    answer = choice["message"]["content"] or ""
+                    ok = choice["finish_reason"] == "stop" and [s.strip() for s in answer.split(",")] == want
+                    trial["retrieved"] = trial.get("retrieved", True) and ok
+                server.until("recording to finish", lambda q: not q["running"])
+            recording, = folder.glob("*.jsonl")
+            _, settings, *turns = map(json.loads, recording.read_text().splitlines())
+            engine = settings["model"]
+            if (engine["kv_cache"], engine["capacity"], engine["chunk"], engine["prefill"]) != (
+                    mode, a.capacity, 2048, "bf16"):
+                raise SystemExit(f"unexpected {mode} engine settings")
+            for trial, row, length in zip(trials, turns, lengths, strict=True):
+                turn = row["turn"]
+                n = turn["prompt_tokens"]
+                if (not length - 512 <= n <= length or turn["reused"] or not turn["output"]
+                        or turn["finish"] != "stop"):
+                    raise SystemExit(f"invalid {mode} trial at {n} IDs")
+                for field in ("prompt_tokens", "prompt_hash"):
+                    if trial.setdefault(field, turn[field]) != turn[field]:
+                        raise SystemExit("BF16 and Q8 saw different prompts")
+                trial[mode] = turn["output"]
+            if plan_mode(mode)[0]["kv_profile_key"] != identity:
+                raise SystemExit("model or build changed during qualification")
+        for t in trials:
+            print(f"{t['prompt_tokens']} IDs: retrieved={t['retrieved']} parity={t['bf16'] == t['q8']}")
+        if not all(t["retrieved"] and t["bf16"] == t["q8"] for t in trials):
+            raise SystemExit("Q8 not qualified; no profile written")
+        profile = Path(work) / "profile.json"
+        profile.write_text(json.dumps({"key": identity, "trials": trials}) + "\n")
+        # Simulate less free memory, not a second allocation, to exercise automatic Q8.
+        elsewhere = (memory * 7 / 8 - (bf16["total"] + q8["total"]) / 2 * 8 / 7) / 2**30
+        with Server(binary, model, *flags, "--kv-profile", profile, "--record", Path(work) / "auto",
+                    token_ms=None, log_dir=work, capacity=a.capacity,
+                    QUENCH_OTHER_APPS_GIB=str(elsewhere)) as server:
+            meta = server.get("/v1/models")[1]["data"][0]["quench"]
+            if meta["kv_cache"] != "q8" or meta["kv_retrieval_tokens"] != trials[-1]["prompt_tokens"]:
+                raise SystemExit("catalog disagrees with the qualified Q8 plan")
+            status, _, body, _ = server.post("/v1/models/load", {"model": "stub",
+                                                                "context_length": a.capacity // 2})
+            if status != 400 or "--kv-profile" not in body["error"]["message"]:
+                raise SystemExit("profiled server did not reject a context change")
+            status, _, body, _ = server.post("/v1/chat/completions", requests[0])
+            if status != 200 or body["choices"][0]["finish_reason"] != "stop":
+                raise SystemExit("profiled server did not answer")
+            server.until("recording to finish", lambda q: not q["running"])
+        recording, = (Path(work) / "auto").glob("*.jsonl")
+        header, settings, turn = map(json.loads, recording.read_text().splitlines())
+        if ("stub=q8" not in header["args"] or "--kv-profile" in header["args"] or
+                settings["model"]["kv_cache"] != "q8" or turn["turn"]["output"] != trials[0]["bf16"]):
+            raise SystemExit("automatic Q8 did not reproduce the matched control")
+        with a.out.open("x") as out:
+            out.write(profile.read_text())
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     p.add_argument("out", type=Path)
@@ -247,7 +359,8 @@ def main():
     p.add_argument("--capacity", type=int, default=262144)
     p.add_argument("--tokens", type=int, default=64)
     p.add_argument("--short", type=int, default=8192)
-    p.add_argument("--kv", choices=("bf16", "nvfp4"), default="bf16")
+    p.add_argument("--kv", choices=("bf16", "nvfp4", "q8", "k8v4"))
+    p.add_argument("--qualify-kv", action="store_true", help="write a local Qwen3.5 Q8 profile")
     p.add_argument("--build", type=Path, default=ROOT / "build")
     p.add_argument("--mlx-python", type=Path, default=MLX_PYTHON)
     p.add_argument("--no-mlx", type=int, default=0, metavar="N",
@@ -258,6 +371,11 @@ def main():
     p.add_argument("--each", type=float, default=170, help="seconds to keep for a later model")
     a = p.parse_args()
     until, rows, text = time.time() + a.limit, [], corpus()
+    if a.qualify_kv:
+        if len(a.models) != 1 or a.capacity < 8192 or a.kv or a.tokens != 64 or a.out.exists():
+            p.error("--qualify-kv needs one model, capacity >= 8192, default KV/tokens and a new file")
+        return qualify_kv(a, text, until)
+    a.kv = a.kv or "bf16"
     with tempfile.TemporaryDirectory(prefix="quench-long-") as work:
         for i, model in enumerate(a.models):
             left = len(a.models) - i - 1

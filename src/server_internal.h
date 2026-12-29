@@ -56,6 +56,8 @@ typedef struct {
   _Atomic(qd_arch) arch; // set at startup, or on first use for a late alternate
   cache_settings cache;
   int capacity_set; // --capacity named it; otherwise cache.capacity is the default
+  char kv_profile_key[65];
+  uint32_t kv_retrieval_tokens;
   uint32_t chosen;  // the context a client asked for, 0 for cache.capacity
   qv_connector vision;
   int nemo_head; // validated MTP companion
@@ -153,6 +155,7 @@ typedef struct {
   int active_dflash_cap;
   qd_engine *engine;
   uint64_t engine_gen;
+  uint64_t pressure_drops; // parked conversations shed since startup
   qt_tokenizer *tokenizer, *cached[ENGINE_SLOTS];
   struct qg_vocab *vocab; // the tokenizer's, once a reply had to be constrained
   int report_setup;
@@ -228,6 +231,8 @@ model_slot *named_slot(config *cfg, const char *name, size_t len);
 enum cache_key cache_key_for(const char *option);
 int cache_value(cache_settings *cache, enum cache_key key, const char *value);
 int print_plan(server *s);
+int kv_key(const config *cfg, const qd_hardware *hw, char key[65]);
+int select_profile_kv(config *cfg, const qd_hardware *hw, const char *path);
 
 // What the command line says besides the configuration (server_options.c).
 typedef struct {
@@ -235,7 +240,7 @@ typedef struct {
   int global_kv;                         // --kv-cache without a name
   const char *host;
   int port;
-  const char *models_dir, *prefix_dir, *park_dir;
+  const char *models_dir, *prefix_dir, *park_dir, *kv_profile;
   uint64_t prefix_bytes, park_disk_bytes;
   uint32_t qwen4_park_tokens;
 } start_options;

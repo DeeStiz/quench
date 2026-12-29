@@ -259,6 +259,41 @@ class ServerPlanFlag(unittest.TestCase):
                            timeout=60)
         return (json.loads(r.stdout) if r.stdout.strip() else None), r
 
+    def test_profile_uses_q8_only_with_evidence_and_memory_pressure(self):
+        library = self.root / "test.metallib"
+        library.write_bytes(b"fixture")
+        path = self.root / "profile.json"
+        args = (self.q35, "--plan", "--no-autotune", "--metallib", library,
+                "--plan-gpu-family", 10, "--capacity", 65536)
+        out, r = self.server(*args, "--plan-memory-gib", 16)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        bf = out["models"][0]
+        q8 = self.server(*args, "--plan-memory-gib", 16, "--kv-cache", "q8")[0]["models"][0]
+        # Set the comfortable budget between the two estimated totals.
+        gib = (bf["total"] + q8["total"]) / 2 / GIB * 1.5 * 8 / 7
+        self.assertEqual((bf["drafts"], q8["drafts"]), ("copy", "none"))
+        trials = [dict(prompt_tokens=n, prompt_hash=f"{n:016x}", bf16=[1, 2], q8=[1, 2], retrieved=True)
+                  for n in (2048, 32768, 65472)]
+        profile = dict(key=bf["kv_profile_key"], trials=trials)
+        path.write_text(json.dumps(profile))
+        args += ("--kv-profile", path, "--plan-memory-gib")
+        for budget, mode in ((16, "bf16"), (gib, "q8")):
+            out, r = self.server(*args, budget)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(out["models"][0]["kv"], mode)
+            self.assertEqual(out["models"][0]["kv_retrieval_tokens"], 65472)
+        self.assertIn("headroom", self.server(*args, 0.1)[1].stderr)
+        for change in (dict(retrieved=False), dict(q8=[1, 3]), dict(prompt_tokens=2048),
+                       dict(prompt_hash=None), dict(bf16=[], q8=[])):
+            path.write_text(json.dumps(dict(profile, trials=[*trials[:2], trials[2] | change])))
+            self.assertEqual(self.server(*args, gib)[1].returncode, 2)
+        path.write_text(json.dumps(profile))
+        self.assertEqual(self.server(*args, gib, "--kv-cache", "q8")[1].returncode, 2)
+        self.assertEqual(self.server(*args, gib, "--kv-cache", "q35=bf16")[1].returncode, 2)
+        self.assertEqual(self.server(*args, gib, "--chunk", 512)[1].returncode, 2)
+        library.write_bytes(b"changed fixture")
+        self.assertIn("different model", self.server(*args, gib)[1].stderr)
+
     def test_plan_lists_every_llm(self):
         mac = ("--plan", "--plan-memory-gib", 16, "--plan-gpu-family", 10)
         out, r = self.server(self.q35, "--model-name", "main", "--alt-model", f"side={self.nem}",

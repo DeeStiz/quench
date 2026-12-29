@@ -82,6 +82,8 @@ static json_t *describe_model(server *s, const model_slot *m, const qs_model_pla
   json_t *meta = json_pack("{s:s,s:s,s:o,s:b,s:s}", "architecture", qd_arch_name(m->arch),
                            "lane", "llm", "capabilities", caps, "active", active,
                            "kv_cache", qd_kv_name(m->cache.kv_cache_q4));
+  if (m->kv_retrieval_tokens)
+    json_object_set_new(meta, "kv_retrieval_tokens", json_integer(m->kv_retrieval_tokens));
   if (m->stamp)
     json_object_set_new(meta, "discovered", json_true());
   if (m->dflash[0])

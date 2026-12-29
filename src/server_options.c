@@ -231,6 +231,10 @@ int parse_options(int argc, char **argv, const char *metallib, config *cfg, star
         qd_model_dir(value, slot->dir, sizeof slot->dir);
         default_model_name(slot->dir, slot->name, sizeof slot->name);
       }
+    } else if (!strcmp(a, "--kv-profile")) {
+      if (o->kv_profile || !*value)
+        return usage_exit("--kv-profile needs one local report");
+      o->kv_profile = value;
     } else if (!strcmp(a, "--plan-memory-gib")) {
       if (parse_real(value, 0.0625, 16384, &cfg->plan_memory_gib))
         return usage_exit("invalid --plan-memory-gib");

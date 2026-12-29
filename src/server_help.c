@@ -46,6 +46,7 @@ static const help_line k_help[] = {
 
     {"Memory and saved conversations", NULL},
     {"--kv-cache [NAME=]bf16|nvfp4|q8|k8v4", "Context precision; q8/k8v4/nvfp4 use less memory (bf16)"},
+    {"--kv-profile FILE", "Qwen3.5: use qualified Q8 if BF16 lacks headroom at --capacity N"},
     {"--expert-memory [NAME=]auto|all|GIB", "Memory for experts, the rest on the SSD (auto)"},
     {"--gpu-budget-gib GIB", "GPU memory shared by all models (32)"},
     {"--allow-overcommit", "Load a model whose plan does not fit"},

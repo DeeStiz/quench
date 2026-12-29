@@ -9,6 +9,8 @@ Runs inside an exclusive GPU window. For each model:
      sliding rows that the pause did not keep
   4. Qwen4: a conversation parked while a reply was paused still answers from
      its own text after that reply resumed over its pages
+  5. Qwen4, Qwen3.5 and the shared row engine: the intervening client's next
+     request still reuses its completed reply after the paused client resumes
 
 Usage (--dry-run needs no GPU: it checks the files and prompts and prints the
 number of requests):
@@ -69,6 +71,26 @@ def check_reuse(exe, config, prompts, tokens):
     if gemma:
         assert rest[3]["out"] == resumed["out"], rest[3]
         assert rest[4]["reused"] == 0, rest[4]
+    return held
+
+
+def check_intervening(exe, config, prompts):
+    first, other, suffix = prompts
+    config = config | {"park": 1, "park_bytes": GIB}
+    talk = {"ids": first, "max_tokens": 32, "reuse": True}
+    second = {"ids": other, "max_tokens": 12, "reuse": True}
+    base, reply = run_session(exe, config, [talk, second])
+    ids, held = next_turn(other, reply["out"], suffix)
+    follow = {"ids": ids, "max_tokens": 16, "reuse": True}
+    want = run_session(exe, config, [second, follow])[1]
+    paused, done, resumed, after = run_session(exe, config, [
+        talk | {"preempt_at": 12}, second,
+        {"ids": [], "max_tokens": 32, "reuse": True, "resume_turn": True}, follow,
+    ])
+    assert paused.get("paused") and paused["out"] + resumed["out"] == base["out"], resumed
+    assert done["out"] == reply["out"], done
+    assert want["reused"] == held and after["reused"] == held and after["source"] == PARKED, after
+    assert after["out"] == want["out"], (after["out"], want["out"])
     return held
 
 
@@ -140,6 +162,9 @@ def main():
                                (first, other, suffix), args.max_tokens)
             print(f"PASS {model.name}: {held} positions reused after a resumed reply, "
                   f"copies {gram}", flush=True)
+        if qwen4 or arch.startswith(("qwen3_5", "lfm3", "qwen3", "llama")):
+            held = check_intervening(exe, config, (first, other, suffix))
+            print(f"PASS {model.name}: second client reused {held} parked positions", flush=True)
         if parked:
             held = check_parked(exe, config, parked)
             print(f"PASS {model.name}: {held} parked positions intact", flush=True)

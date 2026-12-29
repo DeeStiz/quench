@@ -5,8 +5,14 @@
 | Command | What it does |
 | --- | --- |
 | `quench list` | Shows your chat models, their sizes and whether each fits this Mac |
+| `quench search TEXT` | Filters that list by installed model name or family, ignoring case |
+| `quench pull PUBLISHER/MODEL` | Prints a shell-quoted `hf download` command; makes no network request |
+| `quench recommend [--capacity N]` | Finds the installed model with the lowest comfortable memory estimate at N positions |
+| `quench doctor` | Checks GPU support, the server executable and the shader library without running inference |
+| `quench top [--port N]` | Shows the active chat model and a snapshot of the local [queue](server.md#request-queue) |
 | `quench run MODEL [PROMPT]` | Answers one question, or starts a chat |
 | `quench serve MODEL` | Starts the [server](server.md) with suitable settings |
+| `quench optimize MODEL --workload coding` | Prints a [memory-checked server command](#plan-for-a-workload) |
 | `quench check MODEL` | Shows a model's [memory use](memory-planning.md) and longest context |
 | `quench diagnose MODEL --report` | [Check kernels and compare chunks](#diagnose-a-model) in a local JSON report |
 | `quench bench MODEL` | [Measures](#measure-a-model) a model's speed, checks its output and prints a report to paste |
@@ -39,6 +45,22 @@ Quench runs models where they are, so you don't need a second copy of one that a
 
 When a model is nowhere on the Mac, Quench prints the `hf download` command that puts it in its own folder. It never downloads anything itself.
 
+`quench pull mlx-community/Qwen3.5-4B-4bit` keeps the publisher in the destination
+under `QUENCH_MODELS` (by default `~/.quench/models`). Review the printed command
+and run it separately if you want the download. Quench doesn't check the remote
+repository or create any folders.
+
+`quench recommend` compares BF16 KV plans without an external draft at 8,192
+positions by default (`--capacity` takes at least 4,096). It skips models it
+can't plan and those without room beside other apps. It ranks by planned Metal
+memory, not speed or answer quality.
+
+`quench doctor` exits nonzero for an unsupported GPU or missing or unusable
+runtime files. It checks file access, not kernel correctness. `quench top`
+reads the queue and model catalog separately on `127.0.0.1:8090` by default;
+they can change between reads. Set `QUENCH_API_KEY` for an authenticated server.
+Neither command loads a model or starts the server.
+
 ## Chat from the terminal
 
 ```sh
@@ -67,7 +89,30 @@ The reply goes to stdout and everything else to stderr. Set `QUENCH_API_KEY` if 
 - **Draft model.** Qwen4, Muse Glimmer, [LFM3](lfm3.md) and [Qwen3.8 27B](server-api.md#qwen38-27b-with-a-dflash2-draft) reply faster with a DFlash2 draft model. `serve` uses one of the [installed models](#where-models-are-found), or one from the folder beside the model, when its shape matches, the [memory planner](memory-planning.md) accepts it and both fit. With several, it takes the one we [measured](experiments.md#december-21-2026-qwen4-dflash2-draft-models) as fastest overall, `Qwen4-35B-A3B-DFlash2-r12` for Qwen4, or else the newest file, and says so. Choose with `--dflash DIR`, or turn this off with `--no-draft`.
 - **Context.** When the default context does not fit, `serve` uses the longest that does. The plan uses the draft, `--kv-cache` and `--chunk` you give. A converted, MLX or GGUF NemoChonk that cannot hold 4,096 tokens [reads some experts from the SSD](ssd-experts.md). Any other such model is refused. Set your own with `--capacity N`, or ask for the longest that fits with `--capacity max`. `quench check MODEL` suggests a length for this Mac, and a client can [choose one](server-api.md#selecting-a-model) while the server runs.
 
+- **Workspace cache.** `quench serve MODEL --workspace-cache "$HOME/.quench-myproject"` enables [prefix checkpoints](server.md#keep-the-prompt-cache-across-restarts) for branches and restarts. This is shorthand for `--early-prefix-mark --park-dir DIR --park-disk-gib 4`. Set `--park-disk-gib` to change the per-store limit. Use a dedicated absolute path outside your checkout and cloud sync: **the files contain unencrypted prompts**. Choose a different directory for each workspace. All clients of the server share it; it isn't a client isolation boundary. Don't combine it with `--no-reuse`, another `--park-dir`, `--glimmer-prefix-dir` or `--glimmer-prefix-gib`.
+
+- **Measured KV choice.** `quench serve MODEL --capacity 8192 --no-autotune --kv-profile FILE` skips draft discovery and lets the server choose between BF16 and [locally qualified Q8](server.md#measured-kv-choice).
+
 `--port N` listens on another port, and `--dry-run` prints the `quench-server` command without starting it. Use that command for a [LaunchAgent](server.md#running-as-a-macos-launchagent).
+
+## Plan for a workload
+
+`quench optimize MODEL --workload coding` prints a shell-quoted `quench-server`
+command on stdout and its estimated memory use on stderr. It doesn't start
+inference or change any saved settings. Add `--serve` to run the same selection
+instead, or `--port N` to pick a port. As with a normal start, the server can
+calibrate on a cache miss; `--explain` shows what [tuning](tuning.md) applied.
+
+- `coding` uses the family's recommended context, early prefix checkpoints
+  where supported and background OpenCode deferral for Muse Glimmer.
+- `chat` caps the context at the usual server default.
+- `long-context` takes the longest comfortable context without an external draft.
+  This is a memory estimate, not a retrieval score.
+
+All three keep BF16 KV and leave an eighth of the working set free beside
+other apps. `--capacity N` requests an exact context (at least 4,096) and
+fails rather than shrinking it. For coding and chat, an installed measured
+Qwen4 DFlash2 draft is used only if it fits at the chosen capacity.
 
 ## Qualify without a model
 
@@ -88,6 +133,8 @@ After timing, `prefill_samples` lists one-token runs on a 128-token ledger prefi
 Check `kernels.qualified`, `output_as_expected` and `matching_reply_tokens`. Exit 1 means a failure or incomplete test. Keep the JSON even then. `recommended_chunk_512` minimizes median first-token time plus the time for 127 more tokens among correct fixed-size trials. It is null without a qualifying trial. It does not change server settings. Ledger accuracy depends on the model's ability to copy text. Compare the same checkpoint across releases. Use the [server calibration](optimization-policy.md#local-calibration) to compare actual draft settings.
 
 ## Replay recorded chats
+
+For a quick cache diagnosis, run `quench replay FILE --cache-report`. This reads the recording offline, without stopping Quench, loading a model or printing prompt or reply text. It totals reused and uncached tokens and compares tools and message history with the preceding completed request. These can be different clients. New recordings also show the source of reuse, shared tokens not reused, branch save points, engine reloads and memory-pressure evictions. These are observations, not proof that a particular conversation was evicted. A cancelled turn may not have processed its whole uncached suffix.
 
 A recording holds every chat that one server run answered. `quench replay` sends them again to a new server with the same options and compares the replies token by token. Use it to find where an agent's session went another way, or to check a new Quench version, a setting or a changed prompt on the same requests.
 

@@ -2,7 +2,12 @@
 
 Changes in each release, newest first. The archives and their checksums are on the [releases page](https://github.com/DeeStiz/quench/releases).
 
-## Unreleased
+## 0.4.1
+
+- **Plan a server for your workload.** `quench optimize MODEL --workload coding` prints a [memory-checked command](docs/commands.md#plan-for-a-workload). Add `--serve` to start it. `search`, `recommend`, `doctor` and `top` help find local models and check the running server. `pull` prints a download command without running it.
+- **Coding sessions.** `--workspace-cache` saves prompt prefixes across restarts in a directory you choose. The files contain unencrypted prompt data. `quench replay FILE --cache-report` shows where reuse stopped without running the model. With preemption on, [a second client's conversation](docs/experiments.md#keeping-the-second-clients-conversation) can now survive the first client's return.
+- **Measured Qwen3.5 KV choices.** An optional [local profile](docs/server.md#measured-kv-choice) lets the server choose Q8 when BF16 lacks headroom. Qualify again after changing the server build.
+- **Agent evaluation.** Three [scripted workflows](docs/evaluation.md#agent-workflows) check ordered tool calls and final answers, with cache and timing reports and optional macOS process measurements.
 
 - **Longer conversations.** A model now runs up to the maximum its configuration names, 1,048,576 tokens at most, if the memory is there. Most families stopped at 131,200 before. Ask for a length with `--capacity N`, or the longest that fits beside your open apps with `--capacity max`. The longest prompt read so far is 278,528 tokens, on Qwen4, so treat longer ones as untested. The defaults stay as they were. See [longest context](docs/memory-planning.md#longest-context).
 - **A context for each Mac, and your own choice.** `quench check` and `/v1/models` suggest a context length for each model from its speed and this Mac's memory. A client can open a model with [any length that fits](docs/server-api.md#selecting-a-model), without restarting the server.

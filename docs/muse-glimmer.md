@@ -497,6 +497,14 @@ and skips this second read pass at 135,000 characters, where the separate
 per request. Compaction receives the previews without the repeat index.
 Remove the plugin entry to disable this behavior.
 
+For branching sessions, start OpenCode with `QUENCH_STABLE_READS=1` to try
+stable previews. This previews eligible unbounded documentation reads from
+4,096 characters instead of 10,000. It indexes only results below 4,096
+characters, so appending more reads past the 135,000-character budget
+doesn't expand earlier notes or leave references to trimmable results.
+Long bounded reads stay verbatim. This can send more text on repeated large
+ranges; the speed and tool accuracy of this mode still need a session replay.
+
 In the 12-request xhigh replay below, two overlapping documentation reads
 and a repeated search reduced the last prompt from 43,205 to 38,320 IDs.
 New input across the conversation fell from 39,973 to 35,088 IDs. All

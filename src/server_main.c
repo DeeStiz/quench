@@ -571,6 +571,7 @@ static void memory_shed(void *context, int level) {
   server *s = context;
   uint64_t freed = 0;
   uint32_t dropped = s->engine ? qd_engine_shed_parked(s->engine, level, &freed) : 0;
+  s->pressure_drops += dropped;
   say("memory pressure %s: shed %u parked conversation%s (%.1f MiB)", qd_shed_name(level),
       dropped, dropped == 1 ? "" : "s", (double)freed / (double)(1u << 20));
 }
@@ -675,6 +676,13 @@ static void record_model(const server *s, const model_slot *m, const qd_engine_o
 static int reopen(server *s) {
   char error[512];
   const model_slot *m = &s->cfg->models[s->active];
+  if (m->kv_profile_key[0]) {
+    char key[65];
+    if (kv_key(s->cfg, &s->hardware, key) || strcmp(m->kv_profile_key, key)) {
+      say("--kv-profile no longer matches the model or build");
+      return -1;
+    }
+  }
   int switching = s->engine != NULL;
   double start = now();
   qv_cache_close(s->images);
@@ -1176,11 +1184,16 @@ static int render_request(const server *s, connection *c, const model_slot *m,
   return 0;
 }
 
+static const char *reuse_source(uint32_t source) {
+  static const char *const names[] = {"none", "snapshot", "live", "exact", "parked", "disk prefix"};
+  return source < sizeof names / sizeof *names ? names[source] : "unknown";
+}
+
 // Writes the request as it was rendered, which /v1/chat/completions accepts
 // whichever API it came from, with the seed that was used.
 static void record_turn(server *s, const model_slot *m, json_t *body, const reply *x,
                         const qt_ids *prompt, const qd_engine_result *result, uint64_t seed,
-                        const char *finish, uint32_t preempted) {
+                        const char *finish, uint32_t preempted, json_t *cache) {
   json_t *request = json_copy(body);
   json_object_set_new(request, "model", json_string(m->name));
   json_object_set_new(request, "seed", json_integer((json_int_t)seed));
@@ -1195,9 +1208,10 @@ static void record_turn(server *s, const model_slot *m, json_t *body, const repl
   for (int i = 0; i < 8; ++i)
     snprintf(hash + 2 * i, 3, "%02x", digest[i]);
   sr_turn(s->recorder,
-          json_pack("{s:o,s:i,s:s,s:i,s:i,s:s,s:O}", "request", request, "prompt_tokens",
+          json_pack("{s:o,s:i,s:s,s:i,s:i,s:s,s:O,s:o}", "request", request, "prompt_tokens",
                     (int)prompt->count, "prompt_hash", hash, "reused", (int)result->reused,
-                    "preempted", (int)preempted, "finish", finish, "output", x->output));
+                    "preempted", (int)preempted, "finish", finish, "output", x->output,
+                    "cache", cache));
 }
 
 static void chat_locked(server *s, connection *c, json_t *body,
@@ -1378,6 +1392,7 @@ static void chat_locked(server *s, connection *c, json_t *body,
   double decode_wall_total = 0.0;
   uint32_t preempt_count = 0;
   int have_initial = 0;
+  json_t *cache = NULL;
   uint32_t init_reused = 0, init_shared = 0, init_reuse_source = 0, init_fork = 0;
   double init_first_id_s = 0.0;
   if (c->profile)
@@ -1395,6 +1410,15 @@ static void chat_locked(server *s, connection *c, json_t *body,
       init_reuse_source = result.reuse_source;
       init_fork = result.fork;
       init_first_id_s = result.first_id_s;
+      if (x.output) {
+        const char *source = q.reuse ? reuse_source(result.reuse_source)
+                             : !s->cfg->reuse ? "disabled"
+                             : vision.count ? "media"
+                             : qs_nemo_depth(active) ? "NemoChonk MTP" : "unsupported";
+        cache = json_pack("{s:s,s:i,s:i,s:I,s:I}", "source", source, "shared", (int)result.shared,
+                          "fork", (int)result.fork, "engine", (json_int_t)start_gen,
+                          "pressure_drops", (json_int_t)s->pressure_drops);
+      }
       have_initial = 1;
     }
     decode_wall_total += result.decode_wall_s;
@@ -1549,8 +1573,6 @@ static void chat_locked(server *s, connection *c, json_t *body,
       say("engine bind %.3f s, prewarm %.3f s", result.bind_s, result.prewarm_s);
       s->report_setup = 0;
     }
-    static const char *const sources[] = {"none", "snapshot", "live", "exact",
-                                          "parked", "disk prefix"};
     double tps = decode_wall_total > 0 ? completion / decode_wall_total : 0;
     char fork[32] = "", queued[40] = "", preempted[32] = "";
     if (result.fork)
@@ -1565,7 +1587,7 @@ static void chat_locked(server *s, connection *c, json_t *body,
         "%s%s%s, %.2f s; t %.2g p %.2g k %u pp %.2g rp %.3g; drafts %u/%u (copied %u/%u "
         "in %u blocks), gpu %.2f "
         "ms/token; %u parked (%.1f GiB, %.2f s), shares %u%s%s%s%s",
-        count, result.reused, sources[result.reuse_source % (sizeof sources / sizeof *sources)],
+        count, result.reused, reuse_source(result.reuse_source),
         result.first_id_s, completion, tps, finish,
         x.closed_loop ? " (reasoning loop closed)" : x.closed_budget ? " (reasoning budget reached)" : "",
         c->stalled ? " (client stopped reading)" : c->broken ? " (client left)" : "", wall, sampling.temperature,
@@ -1584,7 +1606,7 @@ static void chat_locked(server *s, connection *c, json_t *body,
   }
 cleanup:
   if (x.output)
-    record_turn(s, active, body, &x, &ids, &result, sampling.seed, outcome, preempt_count);
+    record_turn(s, active, body, &x, &ids, &result, sampling.seed, outcome, preempt_count, cache);
   json_decref(x.output);
   qc_guard_free(guard);
   qc_parser_free(x.parser);
@@ -1987,6 +2009,10 @@ static int plan_context(server *s, uint32_t i, const json_t *want, uint32_t *cho
     ask.capacity = word ? QS_CAPACITY_MAX : (uint32_t)n;
     if (qs_resolve_capacity(&ask, hw, chosen, error, size))
       return -1;
+    if (m.kv_profile_key[0] && *chosen != m.cache.capacity) {
+      snprintf(error, size, "--kv-profile was qualified only at capacity %u", m.cache.capacity);
+      return -1;
+    }
   }
   m.chosen = *chosen;
   qs_model ask = plan_request(s->cfg, &m);
@@ -2444,6 +2470,8 @@ static int detect_models(config *cfg, const start_options *o, const qd_hardware 
     } else {
       qs_model request = plan_request(cfg, slot);
       int most = slot->cache.capacity == QS_CAPACITY_MAX;
+      if (!i && o->kv_profile && most)
+        return usage_exit("--kv-profile requires a numeric --capacity");
       char why[1280];
       if (qs_resolve_capacity(&request, hardware, &slot->cache.capacity,
                               why, sizeof why)) {
@@ -2789,6 +2817,13 @@ int main(int argc, char **argv) {
   if ((rc = detect_models(&cfg, &o, hardware_known ? &hardware : NULL)) ||
       (rc = set_disk_caches(&cfg, &o)))
     return rc;
+  if (o.kv_profile) {
+    if (o.global_kv || o.specified[CACHE_KV][0] || !cfg.model_count ||
+        !cfg.models[0].capacity_set || !hardware_known)
+      return usage_exit("--kv-profile needs a primary model, known hardware, --capacity N and no --kv-cache");
+    if ((rc = select_profile_kv(&cfg, &hardware, o.kv_profile)))
+      return rc;
+  }
   const char *names[MAX_NAMES];
   size_t name_count;
   if ((rc = lane_names(&cfg, names, &name_count)))
@@ -2833,7 +2868,11 @@ int main(int argc, char **argv) {
     return 1;
   close(listener);
   if (cfg.record_dir) {
-    if (!(s.recorder = sr_open(cfg.record_dir, argc - 1, argv + 1, error, sizeof error))) {
+    char kv[sizeof cfg.models[0].name + 16];
+    if (o.kv_profile)
+      snprintf(kv, sizeof kv, "%s=%s", cfg.models[0].name, qd_kv_name(cfg.models[0].cache.kv_cache_q4));
+    if (!(s.recorder = sr_open(cfg.record_dir, argc - 1, argv + 1, o.kv_profile ? kv : NULL,
+                               error, sizeof error))) {
       fprintf(stderr, "%s\n", error);
       return 1;
     }

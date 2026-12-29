@@ -73,6 +73,7 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 | `--queue-keepalive S` | 0 (off) | Send a waiting streaming request the event-stream head and a comment every S seconds. Changes how a later queue timeout is reported |
 | `--parallel N` | 1, or 4 with media or Decision lanes | Threads accepting connections, 1–8. Each connection gets its own thread, so this matters only [past the thread limit](#request-queue) |
 | `--kv-cache [NAME=]bf16\|nvfp4\|q8\|k8v4` | bf16 | KV precision: `nvfp4` on Qwen4, Inkling, Nemotron-H and Qwen3.5; `q8` (group-32 INT8) and `k8v4` (Q8 keys, NVFP4 values) on Qwen4, Nemotron-H, Qwen3.5 (`head_dim 256`), Qwen3 and Llama 3 (`head_dim 128` GQA). Qwen3.5 takes `nvfp4` only as the primary or when named (`NAME=nvfp4`); a server-wide `nvfp4` leaves Qwen3.5 alternates on BF16. Qwen3.5 with quantized KV decodes without copies. Gemma 4 uses BF16. Quantized KV shrinks K/V storage; other state and parked snapshots have separate costs. |
+| `--kv-profile FILE` | off | [Measured KV choice](#measured-kv-choice) for a Qwen3.5 primary: BF16 when comfortable, otherwise qualified Q8 |
 | `--expert-memory [NAME=]auto\|all\|GIB` | auto | Memory for the experts of a NemoChonk. The others are [read from the SSD](ssd-experts.md). `auto` keeps all experts in memory when the model fits, and otherwise as many as fit comfortably |
 | `--prefill [NAME=]auto\|bf16\|int8` | bf16 | [Prompt precision](int8-prefill.md) for Muse Glimmer. `int8` rounds the inputs of prompt projections to 8 bits, which an M5 multiplies faster. `auto` does so on an M5 or newer with macOS 27 and keeps BF16 elsewhere. The log's `serving` line names the precision in use |
 | `--temperature`, `--top-p`, `--top-k`, `--presence-penalty` | see [Sampling](#sampling) | Sampling for requests that leave it out |
@@ -110,6 +111,41 @@ Check `context_length` and `quench.kv_cache` in `/v1/models`. With tuning
 enabled, `--explain` also shows the applied Qwen4 parking budget in bytes.
 
 For the [oQ3h and oQ4h comparison](trellis.md), run either Qwen4 checkpoint as a standalone primary with BF16 KV. A registered alternate needs its own `--alt-dflash` setting and a named BF16 override when the global KV setting is NVFP4.
+
+### Measured KV choice
+
+`--kv-profile FILE` is opt-in for a Qwen3.5 primary with `head_dim 256`.
+At startup the server keeps BF16 if it leaves an eighth of the working set
+free after accounting for other apps. Otherwise it uses Q8 only if the same
+headroom remains and the local retrieval trials passed. If neither fits, or
+the report is missing, stale or failed, startup stops even with
+`--allow-overcommit`. Without a profile the usual defaults apply.
+
+```sh
+make all build/stages.metallib build/chat_cli
+python3.15 tests/long_context_test.py build/kv.json MODEL --qualify-kv --capacity 8192 --dry-run
+# On a managed Mac, pause consumers and drain the queue first.
+quench-build gpu --consumers-paused -- sh tests/qwen35_gpu_guard.sh \
+  python3.15 tests/long_context_test.py build/kv.json MODEL --qualify-kv --capacity 8192
+build/quench-server MODEL --capacity 8192 --no-autotune --kv-profile build/kv.json --plan
+```
+
+Use a new file outside the checkpoint. The trial needs room for BF16 too.
+It asks two numeric definitions from repository text near 2,048 tokens,
+half capacity and capacity minus 64. Both cold servers must return only the
+correct pair in order, finish normally and emit identical greedy token IDs
+on all three prompts. The last check simulates less free memory and checks
+the automatic Q8 server. `quench.kv_retrieval_tokens` in `/v1/models` is the
+longest prompt tested, **not** a guarantee for other tasks, sampling or every
+length. The profile stores prompt hashes, lengths, results and synthetic
+answer IDs, not the prompts. Use only trusted, locally generated reports.
+
+Remove `--plan` to serve. Use the same model, server build, Metal library,
+OS, GPU and numeric capacity (at least 8,192), default policy, `--no-autotune`,
+BF16 prefill and 2,048-row chunks. Do not set a primary or global `--kv-cache`,
+expert budget, DFlash draft or Qwen3.5 kernel overrides. The server rejects
+client attempts to change that capacity. Precision stays fixed for the
+process, and recordings pin the selected format instead of the profile path.
 
 ### Memory planning
 
@@ -311,7 +347,8 @@ By default a running generation finishes before the next client's request starts
 - **What is kept.** [`qd_turn_state`](../src/turn_state.h) holds a host-memory copy of the KV, rolling and draft state, the sampler position and the IDs so far. The paused request rejoins the round behind the clients already waiting. The chat model stays loaded until it has resumed, so image and decision requests cannot evict it. If its client leaves while it is paused, the request is dropped. Once the reply has finished, the client's next turn continues from the state in memory, as after any other reply. The prompt's snapshot doesn't survive the pause, so a chat format that rewrites the last reply, for example to drop its reasoning, reads the prompt again. So does [NemoChonk](current-status.md#models-and-features) on every next turn.
 - **What you see.** `GET /v1/quench/queue` counts `paused` requests and `preemptions` since startup, and the request's log line ends with `, preempted N`.
 - **How it is checked.** `tests/turn_state_parity_gpu.py MODEL` compares paused and uninterrupted runs ID for ID in an exclusive GPU window, and `tests/turn_resume_reuse_gpu.py MODEL...` checks the next turn and the parked conversations after them. `make server-queue-http-test` checks the order, streaming and disconnects with a scripted engine.
-- **What it costs.** On Qwen4 the waiting client's first token came after 0.4 s instead of 3.6 s. Its next request started later, though, because the paused reply had replaced its conversation in memory. Both clients together finished later, and memory peaked about 3 GiB higher ([measurements](experiments.md#december-22-2026-two-clients-with-and-without---preempt)). Turn it on if a quick first answer for a second client matters more to you than that.
+- **The other client's follow-up.** When a paused turn resumes, Qwen4, Qwen3.5 and the shared row engine first try to park the intervening client's completed conversation under the usual slot and byte budgets. Qwen4 does this even below its ordinary 1,024-position parking threshold. With parking off, resuming still replaces the live conversation.
+- **What it costs.** In the [earlier Qwen4 trial](experiments.md#december-22-2026-two-clients-with-and-without---preempt), the waiting client's first token came after 0.4 s instead of 3.6 s, but the follow-up lost its cached state, both clients together finished later, and memory peaked about 3 GiB higher. Those timings predate parking on resume. Preemption remains off by default.
 
 ## Keep the prompt cache across restarts
 
@@ -325,6 +362,7 @@ build/quench-server "$MODEL" --early-prefix-mark --park-gib 2 \
 The files hold your prompts unencrypted, including any source code in them. Use a folder of its own that isn't synced to a cloud service. The server creates it so that only your user can open it.
 
 - **What is saved.** By default, up to the first 12,288 tokens of a text prompt that is longer than one prefill chunk (`--chunk`) and matches nothing already in memory.
+- **Sibling branches.** On a disk miss, Qwen3.5 can see a shared prefix even when it has no usable snapshot there. If the branches split before the usual checkpoint, it saves the last complete chunk they share instead, so a third branch can reuse it. A split inside the first chunk leaves the usual checkpoint unchanged.
 - **Long Qwen4 prompts.** Add `--qwen4-park-tokens 32768` to save at 8,192, 16,384, 24,576 and 32,768 tokens. Each file holds the new keys and values, one overlapping block, the prompt IDs through that point and the state to continue. Each write adds time to the first request. On restart the server loads one file at a time, stopping before the first missing, damaged or mismatched part. The final token of the prompt must still be read, so a 32,768-token prompt resumes at 24,576 and a prompt of 32,769 or more can resume at 32,768. Prompts of at most 8,192 tokens and off-schedule branches do not create a new chain. A single part has to fit `--park-gib` and the whole chain has to fit `--park-disk-gib`. This setting keeps the model's context limit and the active cache format unchanged.
 - **What is reused.** The longest saved part that matches the new prompt exactly. Changing the model files, the draft, the shader library, `--capacity`, `--chunk` or `--kv-cache` starts afresh.
 - **How to see it.** The request's log line says `disk prefix`, and `usage.prompt_tokens_details.cached_tokens` counts the reused tokens.

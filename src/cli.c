@@ -24,6 +24,7 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -37,8 +38,14 @@ void quench_help(FILE *out) {
   fputs("Quench runs language models on Apple silicon.\n\n"
         "usage: quench COMMAND [options]\n\n"
         "  list                       Show the models you have and whether they fit this Mac\n"
+        "  search TEXT                Filter installed chat models by name or family\n"
+        "  pull PUBLISHER/MODEL       Print an hf download command without running it\n"
+        "  recommend [--capacity N]   Find the smallest comfortable memory plan\n"
+        "  doctor                     Check GPU support and local server files\n"
+        "  top [--port N]             Show the active model and queue now\n"
         "  run MODEL [PROMPT]         Ask one question, or chat when there is no prompt\n"
         "  serve MODEL [options]      Start the OpenAI- and Anthropic-compatible server\n"
+        "  optimize MODEL [options]   Plan a serve command for a workload\n"
         "  check MODEL [options]      Show a model's memory use and longest context\n"
         "  check --kernels            Check Metal tile products without loading a model\n"
         "  qualify --report           Compare Metal backends without a model (JSON)\n"
@@ -75,15 +82,29 @@ static int run_usage(FILE *out, int status) {
   return status;
 }
 
+static int optimize_usage(FILE *out, int status) {
+  fputs("usage: quench optimize MODEL --workload coding|chat|long-context [options]\n\n"
+        "Print a memory-checked serve command. No benchmark or server starts by default.\n"
+        "  --capacity N    Require this many positions instead of sizing automatically\n"
+        "  --port N        Select the server port (default 8090)\n"
+        "  --serve         Start the server instead of printing the command\n", out);
+  return status;
+}
+
 static int serve_usage(FILE *out, int status) {
   fputs("usage: quench serve MODEL [options]\n\n"
         "Starts quench-server with a matching draft model when you have one, and a\n"
         "context that fits this Mac. It listens on http://127.0.0.1:8090/v1.\n\n"
         "  --port N           Listen on another port\n"
         "  --capacity N|max   Set the context length, or use the most that fits\n"
+        "  --kv-profile FILE  Use measured Qwen3.5 KV settings; skips draft discovery\n"
+        "  --workspace-cache DIR  Save unencrypted prompt prefixes in a private folder\n"
         "  --dflash DIR       Use this draft model\n"
         "  --no-draft         Do not look for a draft model\n"
         "  --dry-run          Print the quench-server command and exit\n\n"
+        "--workspace-cache sets --early-prefix-mark, --park-dir and --park-disk-gib\n"
+        "(default 4). Don't combine it with --no-reuse, another --park-dir,\n"
+        "--glimmer-prefix-dir or --glimmer-prefix-gib.\n\n"
         "Every quench-server option works too. See quench-server --help.\n",
         out);
   return status;
@@ -280,18 +301,55 @@ static int choose(const char *dir, qd_plan_options given, int want_draft, settin
   return 0;
 }
 
-// How to get a model that is nowhere on this Mac: the one asked for when it is
-// a repository, else a small one.
-static void print_download(FILE *out, const char *arg) {
-  char root[PATH_MAX], where[PATH_MAX];
+static void print_command(FILE *out, const char *const *args) {
+  for (int i = 0; args[i]; ++i) {
+    const char *s = args[i];
+    if (i)
+      fputc(' ', out);
+    if (*s && !s[strspn(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./-")]) {
+      fputs(s, out);
+      continue;
+    }
+    fputc('\'', out);
+    for (; *s; ++s)
+      if (*s == '\'')
+        fputs("'\\''", out);
+      else
+        fputc(*s, out);
+    fputc('\'', out);
+  }
+  fputc('\n', out);
+}
+
+static int repo_id(const char *s) {
+  const char *slash = strchr(s, '/');
+  return slash && slash != s && slash[1] && !strchr(slash + 1, '/') &&
+         !s[strspn(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./-")] &&
+         !strchr(".-", *s) && !strchr(".-", slash[-1]) && !strchr(".-", slash[1]) &&
+         !strchr(".-", s[strlen(s) - 1]) && !strstr(s, "..") && !strstr(s, "--");
+}
+
+static int download_command(FILE *out, const char *repo, const char *folder) {
+  char root[PATH_MAX], path[PATH_MAX];
   qd_models_root(root, sizeof root);
-  short_path(root, where, sizeof where);
-  const char *slash = arg ? strchr(arg, '/') : NULL;
-  if (slash && slash[1] && !strchr("/.~", arg[0]) && !strchr(slash + 1, '/'))
-    fprintf(out, "To download it:\n  hf download %s --local-dir %s/%s\n", arg, where, slash + 1);
-  else
-    fprintf(out, "Download one first. This one is 3 GB and runs on most Macs:\n"
-                 "  hf download mlx-community/Qwen3.5-4B-4bit --local-dir %s/Qwen3.5-4B-4bit\n", where);
+  if (snprintf(path, sizeof path, "%s%s/%s", root[0] == '-' ? "./" : "", root, folder) >=
+      (int)sizeof path) {
+    fputs("Model directory path is too long.\n", stderr);
+    return 1;
+  }
+  const char *args[] = {"hf", "download", repo, "--local-dir", path, NULL};
+  print_command(out, args);
+  return 0;
+}
+
+static void print_download(FILE *out, const char *arg) {
+  if (arg && repo_id(arg))
+    fputs("To download it:\n  ", out);
+  else {
+    arg = "mlx-community/Qwen3.5-4B-4bit";
+    fputs("Download one first. This one is 3 GB and runs on most Macs:\n  ", out);
+  }
+  download_command(out, arg, strchr(arg, '/') + 1);
 }
 
 // The model's folder, without a trailing slash. 0 when it exists; otherwise
@@ -351,8 +409,25 @@ uint64_t cli_folder_bytes(const char *dir) {
   return bytes;
 }
 
+static int contains_text(const char *s, const char *query) {
+  size_t n = strlen(query);
+  for (; *s; ++s)
+    if (!strncasecmp(s, query, n))
+      return 1;
+  return 0;
+}
+
 static int list_main(int argc, char **argv) {
-  if (argc > 2) {
+  const char *query = NULL;
+  if (!strcmp(argv[1], "search")) {
+    if (argc != 3 || !*argv[2] || argv[2][0] == '-') {
+      int help = argc == 3 && (!strcmp(argv[2], "--help") || !strcmp(argv[2], "-h"));
+      fputs("usage: quench search TEXT\nSearch installed chat models by name or family.\n",
+            help ? stdout : stderr);
+      return help ? 0 : 2;
+    }
+    query = argv[2];
+  } else if (argc > 2) {
     int help = argc == 3 && (!strcmp(argv[2], "--help") || !strcmp(argv[2], "-h"));
     fputs("usage: quench list\n\n"
           "Shows the chat models in ~/.quench/models ($QUENCH_MODELS overrides that folder)\n"
@@ -375,6 +450,11 @@ static int list_main(int argc, char **argv) {
     const char *dir = models[i].dir;
     char error[1024], fits[64] = "unknown";
     qd_arch arch = qd_detect_arch(dir, error, sizeof error);
+    if (query && !contains_text(models[i].name, query) &&
+        (arch == QD_ARCH_UNKNOWN || !contains_text(qd_provider_policy_for_arch(arch)->display_name, query))) {
+      models[i].dir[0] = 0;
+      continue;
+    }
     qd_plan_context *plan = arch == QD_ARCH_UNKNOWN ? NULL : qd_plan_open(dir, error, sizeof error);
     if (!plan) {
       if (is_draft(dir))
@@ -416,6 +496,10 @@ static int list_main(int argc, char **argv) {
            short_path(first->dir, a, sizeof a), short_path(models[i].dir, b, sizeof b));
   }
   free(models);
+  if (query && !shown) {
+    puts("No matching installed chat models.");
+    return 0;
+  }
   if (!shown) {
     char root[PATH_MAX], where[PATH_MAX];
     qd_models_root(root, sizeof root);
@@ -456,6 +540,186 @@ static int add_settings(const settings *s, const char **args, int n, char *capac
   return n;
 }
 
+static unsigned long decimal(const char *s) {
+  return *s && !s[strspn(s, "0123456789")] ? strtoul(s, NULL, 10) : 0;
+}
+
+static int recommend(uint32_t capacity) {
+  qd_hardware hw;
+  if (qd_hardware_probe(&hw) || !hw.memory) {
+    fputs("Cannot determine this machine's memory.\n", stderr);
+    return 1;
+  }
+  qd_hardware available = hw;
+  qd_hardware_beside(&available, qd_memory_elsewhere());
+  qd_plan_options o = k_defaults;
+  o.capacity = capacity;
+  o.hardware = &hw;
+  qd_found_model *models;
+  uint32_t count = qd_find_models(&models), best = count;
+  uint64_t least = UINT64_MAX;
+  for (uint32_t i = 0; i < count; ++i) {
+    char error[512];
+    qd_plan_context *plan = qd_plan_open(models[i].dir, error, sizeof error);
+    if (!plan)
+      continue;
+    qd_memory_plan p;
+    if (!qd_plan_eval(plan, &o, &p, error, sizeof error) && p.total < least &&
+        qd_plan_fit(&p, &available) == QD_FIT_YES) {
+      least = p.total;
+      best = i;
+    }
+    qd_plan_close(plan);
+  }
+  if (best == count)
+    fprintf(stderr, "No installed model has a comfortable plan at %u positions. Try quench list.\n",
+            capacity);
+  else
+    printf("%s: %.2f GiB at %u positions (BF16 KV, no external draft)\n  %s\n",
+           models[best].name, (double)least / (1ull << 30), capacity, models[best].dir);
+  free(models);
+  return best == count;
+}
+
+static int doctor(void) {
+  qd_hardware hw;
+  if (qd_hardware_probe(&hw)) {
+    fputs("Cannot read hardware information.\n", stderr);
+    return 1;
+  }
+  qd_gpu_support gpu;
+  qd_hardware_support(&hw, &gpu);
+  qd_hardware_beside(&hw, qd_memory_elsewhere());
+  printf("%s\nGPU budget beside other apps: %.2f GiB\n", gpu.summary,
+         (double)qd_hardware_gpu_limit(&hw) / (1ull << 30));
+  int failed = !qd_hardware_runs_engine(&hw);
+  const char *files[] = {"quench-server", "stages.metallib"};
+  for (int i = 0; i < 2; ++i) {
+    char path[PATH_MAX];
+    struct stat st;
+    int ok = !qd_beside_program(files[i], path, sizeof path) && !stat(path, &st) &&
+             S_ISREG(st.st_mode) && st.st_size && !access(path, i ? R_OK : X_OK);
+    printf("%s: %s\n", files[i], ok ? "ok" : "missing or unusable");
+    failed |= !ok;
+  }
+  return failed;
+}
+
+static int optimize_main(int argc, char **argv) {
+  const char *work = NULL, *port = NULL;
+  int launch = 0;
+  qd_plan_options o = {.kv_nvfp4 = QD_KV_BF16, .mtp_depth = -1};
+  if (argc == 3 && (!strcmp(argv[2], "--help") || !strcmp(argv[2], "-h")))
+    return optimize_usage(stdout, 0);
+  if (argc < 3 || argv[2][0] == '-')
+    return optimize_usage(stderr, 2);
+  for (int i = 3; i < argc; ++i) {
+    const char *a = argv[i];
+    if (!strcmp(a, "--help") || !strcmp(a, "-h"))
+      return optimize_usage(stdout, 0);
+    if (!strcmp(a, "--serve") && !launch) {
+      launch = 1;
+      continue;
+    }
+    if (++i == argc)
+      return optimize_usage(stderr, 2);
+    const char *v = argv[i];
+    unsigned long n = decimal(v);
+    if (!strcmp(a, "--workload") && !work)
+      work = v;
+    else if (!strcmp(a, "--port") && !port && n && n <= UINT16_MAX)
+      port = v;
+    else if (!strcmp(a, "--capacity") && !o.capacity && n >= MIN_CONTEXT && n < UINT32_MAX)
+      o.capacity = (uint32_t)n;
+    else
+      return optimize_usage(stderr, 2);
+  }
+  if (!work)
+    return optimize_usage(stderr, 2);
+  int coding = !strcmp(work, "coding"), longest = !strcmp(work, "long-context");
+  if (!coding && !longest && strcmp(work, "chat"))
+    return optimize_usage(stderr, 2);
+  char dir[PATH_MAX], server[PATH_MAX], error[1024], capacity[16];
+  if (cli_find_model(argv[2], dir, sizeof dir))
+    return 1;
+  qd_hardware hw;
+  if (qd_hardware_probe(&hw) || !hw.memory) {
+    fputs("Cannot determine this machine's memory.\n", stderr);
+    return 1;
+  }
+  if (qd_beside_program("quench-server", server, sizeof server) || access(server, X_OK)) {
+    fputs("Cannot find an executable quench-server beside quench. Build it with make all.\n", stderr);
+    return 1;
+  }
+  qd_hardware available = hw;
+  qd_hardware_beside(&available, qd_memory_elsewhere());
+  qd_plan_context *plan = qd_plan_open(dir, error, sizeof error);
+  if (!plan) {
+    fprintf(stderr, "%s\n", error);
+    return 1;
+  }
+  o.hardware = &hw;
+  qd_memory_plan p;
+  if (qd_plan_eval(plan, &o, &p, error, sizeof error)) {
+    fprintf(stderr, "%s\n", error);
+    qd_plan_close(plan);
+    return 1;
+  }
+  if (!o.capacity) {
+    uint32_t fits = qd_plan_max_capacity(plan, &o, &available, QD_FIT_YES);
+    o.capacity = fits;
+    if (coding)
+      o.capacity = qd_plan_recommended(p.arch, fits, 0, &hw);
+    else if (!longest && p.capacity < fits)
+      o.capacity = p.capacity;
+    if (o.capacity < MIN_CONTEXT) {
+      fprintf(stderr, "Not enough memory with headroom. Up to %u positions fit beside other apps.\n", fits);
+      qd_plan_close(plan);
+      return 1;
+    }
+  }
+  settings s = {.arch = p.arch};
+  if (!longest && p.arch == QD_ARCH_QWEN4) {
+    find_draft(dir, plan, &o, &s);
+    if (s.measured) {
+      o.dflash_dir = s.draft;
+      if (qd_plan_eval(plan, &o, &p, error, sizeof error) || qd_plan_fit(&p, &available) != QD_FIT_YES)
+        o.dflash_dir = NULL;
+    }
+  }
+  int failed = qd_plan_eval(plan, &o, &p, error, sizeof error);
+  qd_plan_close(plan);
+  if (failed || qd_plan_fit(&p, &available) != QD_FIT_YES) {
+    fprintf(stderr, "%s\n", failed ? error : "The selected context does not fit with headroom.");
+    return 1;
+  }
+  snprintf(capacity, sizeof capacity, "%u", p.capacity);
+  const char *args[16] = {server, dir, "--capacity", capacity, "--kv-cache", "bf16", "--explain"};
+  int n = 7;
+  if (port) {
+    args[n++] = "--port";
+    args[n++] = port;
+  }
+  if (o.dflash_dir) {
+    args[n++] = "--dflash";
+    args[n++] = o.dflash_dir;
+  }
+  if (coding && qd_provider_policy_for_arch(p.arch)->supports_early_mark)
+    args[n++] = "--early-prefix-mark";
+  if (coding && p.arch == QD_ARCH_MUSE_GLIMMER)
+    args[n++] = "--defer-opencode-background";
+  fprintf(stderr, "%s: %u positions, BF16 KV, %s drafts, %.2f GiB planned. "
+                  "Server calibration remains automatic.\n", work, p.capacity, p.drafts,
+          (double)p.total / (1ull << 30));
+  if (!launch) {
+    print_command(stdout, args);
+    return 0;
+  }
+  execv(server, (char *const *)(uintptr_t)args);
+  fprintf(stderr, "cannot start %s: %s\n", server, strerror(errno));
+  return 1;
+}
+
 // The value of a [NAME=]VALUE option when it applies to the model called name.
 static const char *value_for(const char *value, const char *name) {
   const char *eq = strchr(value, '=');
@@ -468,14 +732,32 @@ static const char *value_for(const char *value, const char *name) {
 static int serve_main(int argc, char **argv) {
   if (argc < 3)
     return serve_usage(stderr, 2);
-  int want_draft = 1, dry = 0;
+  int want_draft = 1, dry = 0, disk_budget = 0, manual_store = 0;
+  const char *workspace = NULL;
   for (int i = 2; i < argc; ++i) {
     if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h"))
       return serve_usage(stdout, 0);
-    if (!strcmp(argv[i], "--no-draft"))
+    if (!strcmp(argv[i], "--no-draft") || !strcmp(argv[i], "--kv-profile"))
       want_draft = 0;
     if (!strcmp(argv[i], "--dry-run"))
       dry = 1;
+    if (!strcmp(argv[i], "--park-disk-gib"))
+      disk_budget = 1;
+    if (!strcmp(argv[i], "--park-dir") || !strcmp(argv[i], "--glimmer-prefix-dir") ||
+        !strcmp(argv[i], "--glimmer-prefix-gib") || !strcmp(argv[i], "--no-reuse"))
+      manual_store = 1;
+    if (!strcmp(argv[i], "--workspace-cache")) {
+      if (workspace || i + 1 >= argc || argv[i + 1][0] != '/' || !argv[i + 1][1]) {
+        fputs("--workspace-cache needs one absolute directory path.\n", stderr);
+        return 2;
+      }
+      workspace = argv[++i];
+    }
+  }
+  if (workspace && manual_store) {
+    fputs("--workspace-cache requires reuse and cannot be combined with another cache directory.\n",
+          stderr);
+    return 2;
   }
   if (argv[2][0] == '-') {
     fputs("Name the model first.\n\n", stderr);
@@ -536,15 +818,28 @@ static int serve_main(int argc, char **argv) {
     fputs("cannot locate quench-server\n", stderr);
     return 1;
   }
-  const char **args = calloc((size_t)argc + 8, sizeof *args);
+  const char **args = calloc((size_t)argc + 11, sizeof *args);
   if (!args)
     return 1;
   int n = 0;
   args[n++] = server;
   args[n++] = dir;
   n = add_settings(&s, args, n, capacity, sizeof capacity);
+  if (workspace) {
+    fprintf(stderr, "Workspace cache: unencrypted prompt data in %s\n", workspace);
+    args[n++] = "--early-prefix-mark";
+    args[n++] = "--park-dir";
+    args[n++] = workspace;
+    if (!disk_budget) {
+      args[n++] = "--park-disk-gib";
+      args[n++] = "4";
+    }
+  }
   for (int i = 3; i < argc; ++i)
-    if (strcmp(argv[i], "--no-draft") && strcmp(argv[i], "--dry-run"))
+    if (!strcmp(argv[i], "--workspace-cache"))
+      ++i;
+    else if (strcmp(argv[i], "--no-draft") && strcmp(argv[i], "--dry-run") &&
+             !(workspace && !strcmp(argv[i], "--early-prefix-mark")))
       args[n++] = argv[i];
   if (dry) {
     for (int i = 0; i < n; ++i)
@@ -684,6 +979,59 @@ static json_t *read_json(reader *r) {
   json_t *v = text ? json_loadb(text, n, 0, NULL) : NULL;
   free(text);
   return v;
+}
+
+static json_t *get_status(int port, const char *path) {
+  reader r;
+  int status = request(&r, port, path, NULL, 5);
+  json_t *result = status == 200 ? read_json(&r) : NULL;
+  if (status >= 0)
+    close(r.fd);
+  if (status < 0)
+    fprintf(stderr, "No response from Quench on port %d.\n", port);
+  else if (!result)
+    fprintf(stderr, "Cannot read %s (HTTP %d).%s\n", path, status,
+            status == 401 ? " Set QUENCH_API_KEY." : "");
+  return result;
+}
+
+static int top(int port) {
+  signal(SIGPIPE, SIG_IGN);
+  json_t *queue = get_status(port, "/v1/quench/queue");
+  if (!queue)
+    return 1;
+  int running, waiting, paused;
+  json_int_t served, rejected;
+  int invalid = json_unpack(queue, "{s:b,s:i,s:i,s:I,s:I}", "running", &running,
+                            "waiting", &waiting, "paused", &paused, "served", &served,
+                            "rejected", &rejected);
+  json_decref(queue);
+  if (invalid) {
+    fputs("Invalid Quench queue response.\n", stderr);
+    return 1;
+  }
+  json_t *catalog = get_status(port, "/v1/models");
+  if (!catalog)
+    return 1;
+  json_t *models = json_object_get(catalog, "data"), *model;
+  if (!json_is_array(models)) {
+    fputs("Invalid Quench model catalog.\n", stderr);
+    json_decref(catalog);
+    return 1;
+  }
+  printf("Queue: %s, %d waiting, %d paused, %lld served, %lld rejected\n",
+         running ? "running" : "idle", waiting, paused, (long long)served, (long long)rejected);
+  size_t i;
+  json_array_foreach(models, i, model) {
+    const char *id, *lane, *kv;
+    int capacity, active;
+    if (!json_unpack(model, "{s:s,s:i,s:{s:s,s:b,s:s}}", "id", &id, "context_length", &capacity,
+                     "quench", "lane", &lane, "active", &active, "kv_cache", &kv) &&
+        active && !strcmp(lane, "llm"))
+      printf("Active: %s, %d positions, KV %s\n", id, capacity, kv);
+  }
+  json_decref(catalog);
+  return 0;
 }
 
 static volatile sig_atomic_t child;
@@ -1191,10 +1539,47 @@ static int run_main(int argc, char **argv) {
 int quench_cli_main(int argc, char **argv) {
   if (argc < 2)
     return -1;
-  if (!strcmp(argv[1], "list"))
+  if (!strcmp(argv[1], "list") || !strcmp(argv[1], "search"))
     return list_main(argc, argv);
+  int help = argc == 3 && (!strcmp(argv[2], "--help") || !strcmp(argv[2], "-h"));
+  if (!strcmp(argv[1], "pull")) {
+    if (argc == 3 && repo_id(argv[2]))
+      return download_command(stdout, argv[2], argv[2]);
+    fputs("usage: quench pull PUBLISHER/MODEL\nPrint an hf download command only.\n",
+          help ? stdout : stderr);
+    return help ? 0 : 2;
+  }
+  if (!strcmp(argv[1], "recommend")) {
+    unsigned long n = argc == 2 ? 8192 : 0;
+    if (argc == 4 && !strcmp(argv[2], "--capacity"))
+      n = decimal(argv[3]);
+    if (n >= MIN_CONTEXT && n < UINT32_MAX)
+      return recommend((uint32_t)n);
+    fputs("usage: quench recommend [--capacity N]\nLeast planned memory at N positions (default 8192, minimum 4096).\n",
+          help ? stdout : stderr);
+    return help ? 0 : 2;
+  }
+  if (!strcmp(argv[1], "doctor")) {
+    if (argc == 2)
+      return doctor();
+    fputs("usage: quench doctor\nCheck GPU support and the local server and shader files.\n",
+          help ? stdout : stderr);
+    return help ? 0 : 2;
+  }
+  if (!strcmp(argv[1], "top")) {
+    unsigned long port = argc == 2 ? DEFAULT_PORT : 0;
+    if (argc == 4 && !strcmp(argv[2], "--port"))
+      port = decimal(argv[3]);
+    if (port && port <= UINT16_MAX)
+      return top((int)port);
+    fputs("usage: quench top [--port N]\nRead a local server snapshot (default port 8090).\n",
+          help ? stdout : stderr);
+    return help ? 0 : 2;
+  }
   if (!strcmp(argv[1], "serve"))
     return serve_main(argc, argv);
+  if (!strcmp(argv[1], "optimize"))
+    return optimize_main(argc, argv);
   if (!strcmp(argv[1], "run"))
     return run_main(argc, argv);
   if (!strcmp(argv[1], "qualify")) {

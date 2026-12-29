@@ -16,7 +16,8 @@ typedef struct sr_recorder sr_recorder;
 // Creates dir when it is missing. The file itself is created with the first
 // turn, so a server that answers nothing leaves none. args are the server's,
 // from the model on. Keys and addresses are left out of the recording.
-sr_recorder *sr_open(const char *dir, int count, char *const *args, char *error, size_t size);
+sr_recorder *sr_open(const char *dir, int count, char *const *args, const char *resolved_kv,
+                     char *error, size_t size);
 // Both take over the reference, and do nothing with a NULL recorder. A failed
 // write ends the recording with a message; the server keeps answering.
 void sr_model(sr_recorder *r, json_t *settings);

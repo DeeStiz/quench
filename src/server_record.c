@@ -33,7 +33,8 @@ static int is_private(const char *option) {
   return 0;
 }
 
-sr_recorder *sr_open(const char *dir, int count, char *const *args, char *error, size_t size) {
+sr_recorder *sr_open(const char *dir, int count, char *const *args, const char *resolved_kv,
+                     char *error, size_t size) {
   struct stat st;
   int failed = (mkdir(dir, 0700) && errno != EEXIST) || stat(dir, &st);
   if (!failed && !S_ISDIR(st.st_mode)) {
@@ -52,7 +53,11 @@ sr_recorder *sr_open(const char *dir, int count, char *const *args, char *error,
     for (int i = 0; i < count; ++i)
       if (i && is_private(args[i]))
         ++i;
-      else
+      else if (i && resolved_kv && !strcmp(args[i], "--kv-profile")) {
+        json_array_append_new(kept, json_string("--kv-cache"));
+        json_array_append_new(kept, json_string(resolved_kv));
+        ++i;
+      } else
         json_array_append_new(kept, json_string(args[i]));
     r->head = json_pack("{s:i,s:s,s:s,s:s,s:O}", "quench_recording", 1, "version", QUENCH_VERSION,
                         "commit", QUENCH_GIT_SHA, "folder", cwd, "args", kept);

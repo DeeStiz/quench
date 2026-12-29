@@ -6,10 +6,12 @@ code or tools. Tool responses are fixed fixtures, not a tool executor.
 Suites: mixed, code and all are the original ten tasks (all = mixed + code,
 also called legacy), unchanged so earlier scores stay comparable. extended is
 the generated suite in tools/eval_tasks.py and full runs all ten plus extended.
+agent runs ordered project tasks separately, with scripted tool results.
 Compare two runs with tools/reasoning_compare.py. See docs/evaluation.md.
 """
 import argparse
 from collections import defaultdict
+import ctypes
 import hashlib
 import json
 from pathlib import Path
@@ -205,6 +207,9 @@ def run_task(task, send, model, seed, effort, temperature, limit, strict_format,
     limit = max(limit, task.min_limit)
     messages = [dict(role="system", content=STRICT)] if strict_format else []
     turns, reason, error = [], "ok", None
+    ordered = task.category == "agent"
+    attempted = correct = 0
+    started = time.monotonic()
     try:
         for index, turn in enumerate(task.turns):
             where = f"turn {index + 1}: " if len(task.turns) > 1 else ""
@@ -234,6 +239,16 @@ def run_task(task, send, model, seed, effort, temperature, limit, strict_format,
                 finish = choice.get("finish_reason")
                 calls = message.get("tool_calls") or []
                 if calls:
+                    if ordered and (not isinstance(calls, list) or
+                                    not all(isinstance(c, dict) and isinstance(c.get("function"), dict)
+                                            for c in calls)):
+                        raise Fail(f"{where}malformed tool calls")
+                    attempted += len(calls)
+                    if ordered and len(calls) != 1:
+                        raise Fail(f"{where}expected one tool call at a time")
+                    if ordered and (calls[0].get("type") != "function" or
+                                    not isinstance(calls[0].get("id"), str) or not calls[0]["id"]):
+                        raise Fail(f"{where}expected a function call with an ID")
                     names = ", ".join(str((c.get("function") or {}).get("name")) for c in calls)
                     if task.no_tool_calls or not remaining:
                         raise Fail(f"{where}unexpected tool call {names}")
@@ -247,12 +262,14 @@ def run_task(task, send, model, seed, effort, temperature, limit, strict_format,
                         except (ValueError, TypeError):
                             raise Fail(f"{where}{fn.get('name')} arguments are not JSON: "
                                        f"{eval_tasks.short(fn.get('arguments'))}") from None
-                        same = [e for e in remaining if e.name == fn.get("name")]
+                        allowed = remaining[:1] if ordered else remaining
+                        same = [e for e in allowed if e.name == fn.get("name")]
                         hit = next((e for e in same if eval_tasks.same(e.args, args) is None), None)
                         if hit is None:
                             why = eval_tasks.same(same[0].args, args) if same else "not expected now"
                             raise Fail(f"{where}wrong call {fn.get('name')}: {why}")
                         remaining.remove(hit)
+                        correct += 1
                         replies.append(dict(role="tool", tool_call_id=call.get("id"),
                                             content=hit.result))
                     messages.extend([message, *replies])
@@ -282,6 +299,9 @@ def run_task(task, send, model, seed, effort, temperature, limit, strict_format,
                **usage_sums(turns), fingerprint=task.fingerprint(), turns=turns)
     if error:
         row["error"] = error
+    if ordered:
+        row.update(wall_s=time.monotonic() - started, tool_attempts=attempted, tool_correct=correct,
+                   tool_required=sum(len(turn.calls) for turn in task.turns))
     return row
 
 
@@ -310,11 +330,48 @@ def summarize(rows):
     return dict(cats)
 
 
+def process_sample(pid):
+    # Darwin rusage_info_v6 (sys/resource.h): phys_footprint, proc_start_abstime, energy_nj.
+    data = (ctypes.c_uint64 * 64)()
+    lib = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    if lib.proc_pid_rusage(pid, 6, ctypes.byref(data)):
+        raise OSError(ctypes.get_errno(), f"cannot measure server PID {pid}")
+    return data[9], data[10], data[42]
+
+
+def agent_summary(rows):
+    successes = sum(row["passed"] for row in rows)
+    wall = sum(row["wall_s"] for row in rows)
+    required = sum(row["tool_required"] for row in rows)
+    attempts = sum(row["tool_attempts"] for row in rows)
+    correct = sum(row["tool_correct"] for row in rows)
+    prompts = sum(row["prompt_tokens"] for row in rows)
+    cached = sum(row["cached_tokens"] for row in rows)
+    usage = [t["response"].get("usage") or {} for row in rows for t in row["turns"]]
+    cache_known = all("prompt_tokens" in u and "cached_tokens" in (u.get("prompt_tokens_details") or {})
+                      for u in usage)
+    complete = not any("error" in row for row in rows)
+    energies = [row.get("energy_j") for row in rows]
+    energy = sum(energies) if all(e is not None for e in energies) else None
+    return dict(successes=successes, tasks=len(rows), success_rate=successes / len(rows), wall_s=wall,
+                seconds_per_success=wall / successes if complete and successes else None,
+                tool_correct=correct, tool_attempts=attempts, tool_required=required,
+                tool_precision=correct / attempts if attempts else None,
+                tool_recall=correct / required if required else None,
+                cached_fraction=cached / prompts if cache_known and prompts else None,
+                max_endpoint_footprint_bytes=max((r["footprint_bytes"] for r in rows
+                                                  if "footprint_bytes" in r), default=None),
+                energy_j=energy, joules_per_success=energy / successes
+                if complete and successes and energy is not None else None)
+
+
 def plan(args):
     names = SUITES.get(args.suite, LEGACY if args.suite == "full" else [])
     tasks = []
     if args.suite in ("extended", "full"):
         tasks = eval_tasks.build_tasks(args.gen_seed, args.haystack_tokens)
+    elif args.suite == "agent":
+        tasks = eval_tasks.agent_tasks(args.gen_seed)
     if args.only:
         keep = args.only.split(",")
         names = [n for n in names if n in keep]
@@ -349,8 +406,9 @@ def main(argv=None, send=None):
     p.add_argument("model")
     p.add_argument("output", type=Path, nargs="?", help="JSONL rows, written as each task ends")
     p.add_argument("--port", type=int)
-    p.add_argument("--suite", choices=["mixed", "code", "all", "legacy", "extended", "full"],
+    p.add_argument("--suite", choices=["mixed", "code", "all", "legacy", "extended", "full", "agent"],
                    default="mixed")
+    p.add_argument("--server-pid", type=int, help="sample this macOS server's footprint and energy (agent suite)")
     p.add_argument("--seed", type=int, default=117, help="sampling seed sent to the server")
     p.add_argument("--effort", choices=["none", "low", "medium", "high", "xhigh"], default="xhigh")
     p.add_argument("--temperature", type=float, default=0.0)
@@ -368,6 +426,11 @@ def main(argv=None, send=None):
     p.add_argument("--list", action="store_true", help="print the task plan without a server")
     args = p.parse_args(argv)
     names, tasks = plan(args)
+    if args.suite == "agent" and not tasks:
+        p.error("no agent tasks selected")
+    if args.server_pid is not None and (sys.platform != "darwin" or args.suite != "agent"
+                                        or not 0 < args.server_pid < 2**31):
+        p.error("--server-pid needs a positive PID and --suite agent on macOS")
     if args.list:
         list_plan(names, tasks, args)
         return 0
@@ -403,8 +466,16 @@ def main(argv=None, send=None):
             print(name, row["passed"], round(row["seconds"], 3), row.get("tokens"),
                   row.get("reasoning"), row["reason"], flush=True)
         for task in tasks:
+            if args.server_pid:
+                memory, identity, energy = process_sample(args.server_pid)
             row = run_task(task, send, args.model, args.seed, args.effort, args.temperature,
                            args.limit, args.strict_format, top_k=args.top_k)
+            if args.server_pid:
+                after, current, end = process_sample(args.server_pid)
+                if identity != current or end < energy:
+                    raise RuntimeError("server changed or energy counter reset during task")
+                row.update(footprint_bytes=max(memory, after),
+                           energy_j=(end - energy) / 1e9 if end else None)
             rows.append(row)
             print(json.dumps(dict(active=active, **row)), file=out, flush=True)
             print(task.name, row["passed"], round(row["seconds"], 3), row["tokens"],
@@ -414,13 +485,19 @@ def main(argv=None, send=None):
         print(f"{cat:16} {c['passed']:3}/{c['total']:<3} errors {c['errors']} "
               f"{c['seconds']:9.2f} s {c['tokens']:8} output IDs", flush=True)
     results = args.results or args.output.with_suffix(".results.json")
+    extra = {}
+    version = eval_tasks.SUITE_VERSION
+    if args.suite == "agent":
+        version = eval_tasks.AGENT_VERSION
+        extra["agent"] = agent_summary(rows)
+        print("agent metrics:", json.dumps(extra["agent"]))
     with results.open("x") as f:
-        json.dump(dict(suite_version=eval_tasks.SUITE_VERSION, suite=args.suite,
+        json.dump(dict(suite_version=version, suite=args.suite,
                        gen_seed=args.gen_seed, haystack_tokens=args.haystack_tokens,
                        model=args.model, active=active, effort=args.effort, seed=args.seed,
                        temperature=args.temperature, limit=args.limit,
                        strict_format=args.strict_format, started=started, finished=time.time(),
-                       categories=summary, rows=rows), f, indent=1, default=str)
+                       categories=summary, rows=rows, **extra), f, indent=1, default=str)
     if legacy_only:
         return int(not all(r["passed"] for r in rows))
     if any("error" in r for r in rows):
