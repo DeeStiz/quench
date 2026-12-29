@@ -1,0 +1,242 @@
+{
+  "Analysis/TentFunction.lean": {
+    "sha256": "df627721506b424153543380139ed36bafb61950bf48289b50afa0bb16d9d240",
+    "tasks": [
+      {"id": "easy-01", "name": "AnalyticNumberTheory.tent_nonneg", "range": [3, 9, 9], "end": ["AnalyticNumberTheory", ""]},
+      {"id": "easy-02", "name": "AnalyticNumberTheory.abs_lt_one_of_tent_ne_zero", "range": [3, 11, 13], "end": ["AnalyticNumberTheory", ""]},
+      {"id": "intermediate-01", "name": "AnalyticNumberTheory.lipschitzWith_tent", "range": [3, 15, 23], "end": ["AnalyticNumberTheory", ""], "keep": 7},
+      {"id": "intermediate-02", "name": "AnalyticNumberTheory.exists_finset_sum_tent_eq_one", "range": [3, 25, 46], "end": ["AnalyticNumberTheory", ""], "keep": 15},
+      {"id": "repair-01", "name": "AnalyticNumberTheory.hasSum_prod_tent", "range": [3, 48, 58], "end": ["AnalyticNumberTheory", ""], "keep": 7, "broken": "rw [Finset.prod_one] at h"}
+    ]
+  },
+  "Analysis/Complex/ExpLowerBound.lean": {
+    "sha256": "70cab15a1522895a6df42ea43da16fa8b6598d61a463dabc6ccd3fff6a251d26",
+    "tasks": [
+      {"id": "easy-03", "name": "AnalyticNumberTheory.ExpBoundedBelow.mono", "range": [3, 16, 18], "end": ["AnalyticNumberTheory", ""], "keep": 1},
+      {"id": "easy-04", "name": "AnalyticNumberTheory.exp_neg_abs_log_mul_le", "range": [3, 20, 24], "end": ["AnalyticNumberTheory", ""], "keep": 3},
+      {"id": "easy-05", "name": "AnalyticNumberTheory.ExpBoundedBelow.one", "range": [3, 29, 29], "end": ["AnalyticNumberTheory", ""]},
+      {"id": "intermediate-03", "name": "AnalyticNumberTheory.ExpBoundedBelow.mul", "range": [3, 9, 14], "end": ["AnalyticNumberTheory", ""], "keep": 4},
+      {"id": "intermediate-04", "name": "AnalyticNumberTheory.ExpBoundedBelow.pow", "range": [3, 39, 42], "end": ["AnalyticNumberTheory", ""]},
+      {"id": "repair-02", "name": "AnalyticNumberTheory.ExpBoundedBelow.of_le", "range": [3, 26, 27], "end": ["AnalyticNumberTheory", ""], "broken": "exact ⟨c, fun t => h t⟩"},
+      {"id": "repair-03", "name": "AnalyticNumberTheory.ExpBoundedBelow.prod", "range": [3, 31, 37], "end": ["AnalyticNumberTheory", ""], "keep": 4, "broken": "exact ih h"}
+    ]
+  },
+  "Analysis/Integral/ExtendedLog.lean": {
+    "sha256": "310b917a6518eb1b98c5b11cded3a5b123a87367f0478953de13d6c941dcd918",
+    "tasks": [
+      {"id": "easy-06", "name": "ENNReal.log_enorm_of_ne_zero", "range": [3, 3, 5]},
+      {"id": "easy-07", "name": "Real.extendedLog_of_pos", "range": [3, 13, 13], "end": ["Real"]},
+      {"id": "easy-08", "name": "Real.extendedLog_of_nonpos", "range": [3, 15, 16], "end": ["Real"]},
+      {"id": "easy-09", "name": "Real.extendedLog_ne_top", "range": [3, 18, 19], "end": ["Real"]},
+      {"id": "easy-10", "name": "Real.extendedLog_exp", "range": [3, 21, 22], "end": ["Real"]},
+      {"id": "repair-04", "name": "Real.extendedLog_le_coe_iff", "range": [3, 24, 25], "end": ["Real"], "broken": "rw [extendedLog_exp]"},
+      {"id": "repair-05", "name": "Real.continuous_extendedLog", "range": [3, 27, 28], "end": ["Real"], "broken": "exact Real.continuous_exp"}
+    ]
+  },
+  "Analysis/SpecialFunctions/ExpTwoPiI.lean": {
+    "sha256": "e0b086226a355d39e0588290f818bdd3451cd53cea3ca2fc910aaf7748adcca1",
+    "tasks": [
+      {"id": "easy-11", "name": "AnalyticNumberTheory.expTwoPiI_intCast", "range": [3, 16, 17], "end": ["AnalyticNumberTheory", ""]},
+      {"id": "easy-12", "name": "AnalyticNumberTheory.norm_expTwoPiI", "range": [3, 22, 23], "end": ["AnalyticNumberTheory", ""]},
+      {"id": "easy-13", "name": "AnalyticNumberTheory.norm_expTwoPiI_ofReal", "range": [3, 25, 26], "end": ["AnalyticNumberTheory", ""]},
+      {"id": "easy-14", "name": "AnalyticNumberTheory.continuous_expTwoPiI", "range": [3, 34, 34], "end": ["AnalyticNumberTheory", ""]},
+      {"id": "easy-15", "name": "AnalyticNumberTheory.norm_expTwoPiI_add_neg_le", "range": [3, 28, 32], "end": ["AnalyticNumberTheory", ""], "keep": 2},
+      {"id": "intermediate-05", "name": "AnalyticNumberTheory.expTwoPiI_add", "range": [3, 13, 14], "end": ["AnalyticNumberTheory", ""]},
+      {"id": "intermediate-06", "name": "AnalyticNumberTheory.expTwoPiI_ratCast_congr", "range": [3, 19, 20], "end": ["AnalyticNumberTheory", ""]},
+      {"id": "intermediate-07", "name": "AnalyticNumberTheory.integral_exp_two_pi_I_intCast", "range": [3, 48, 53], "end": ["AnalyticNumberTheory", ""], "keep": 2},
+      {"id": "repair-06", "name": "AnalyticNumberTheory.integral_expTwoPiI_eq_zero", "range": [3, 36, 46], "end": ["AnalyticNumberTheory", ""], "keep": 7, "broken": "exact h1"}
+    ]
+  },
+  "Analysis/NormPowMul.lean": {
+    "sha256": "5764f6c05ae53f62caf09983fcfdd2139f912cda9fec69694a2c00133075e045",
+    "tasks": [
+      {"id": "intermediate-08", "name": "Science.RobbaRing.norm_pow_mul_le", "range": [8, 12, 18], "end": ["Science.RobbaRing"], "keep": 4}
+    ]
+  },
+  "Analysis/PowMulExp.lean": {
+    "sha256": "ffe8176463b88c648a62e82f708f624be91a2c51f369960815f7592fa77c3a5c",
+    "tasks": [
+      {"id": "intermediate-09", "name": "Science.Perron.exists_pow_mul_exp_le", "range": [3, 7, 16], "end": ["Science.Perron"], "keep": 5}
+    ]
+  },
+  "Analysis/GammaNorm.lean": {
+    "sha256": "90c46055d93e958ed67643b85196ff727055f5f965a1454a8da211f6f33890c6",
+    "tasks": [
+      {"id": "intermediate-10", "name": "Science.LargeSieve.Quadratic.norm_Gamma_le", "range": [3, 6, 11], "end": ["Science.LargeSieve.Quadratic"], "keep": 3}
+    ]
+  },
+  "Calculus/MatrixExpContinuous.lean": {
+    "sha256": "9271828a05fdd37089a6f66f817811221d65af6e717c54eec816378ab83e6ca8",
+    "tasks": [
+      {"id": "easy-16", "name": "Science.CompactGroups.continuous_exp_matrix", "range": [4, 11, 11], "end": ["Science.CompactGroups"]}
+    ]
+  },
+  "Combinatorics/Relabelling.lean": {
+    "sha256": "7480f0957f5f1ca2aadedd413972acde8f6eb9d4b021edc2479e8e34e09e901f",
+    "tasks": [
+      {"id": "intermediate-11", "name": "Science.TreeHopfAlgebras.exists_equiv_of_map_univ_eq", "range": [3, 7, 12], "end": ["Science.TreeHopfAlgebras"], "keep": 2}
+    ]
+  },
+  "Combinatorics/Setoid.lean": {
+    "sha256": "ec298d2301bb446d46d18a75bd155c2212596c2ebb7611f025b13b841ef52468",
+    "tasks": [
+      {"id": "intermediate-12", "name": "Setoid.iInf_iff", "range": [3, 10, 11], "end": ["Setoid"]}
+    ]
+  },
+  "Analysis/RealVariable/Superadditive.lean": {
+    "sha256": "8b913a9665e4ed8ed81f504a2747181e2966525fcce58d353165a3f30336777f",
+    "tasks": [
+      {"id": "intermediate-13", "name": "Real.exists_mul_sqrt_eq", "range": [3, 7, 12], "end": ["Real"], "keep": 1},
+      {"id": "intermediate-14", "name": "Real.eq_mul_of_superadditive", "range": [3, 14, 42], "end": ["Real"], "keep": 22}
+    ]
+  },
+  "Analysis/Fourier/MellinExp.lean": {
+    "sha256": "c86bca1c4a718e67cd5fb26039e76f535e579d7422485a233fba293c16d23797",
+    "tasks": [
+      {"id": "easy-18", "name": "AnalyticNumberTheory.exp_smul_cpow_smul_eq", "range": [3, 26, 29], "end": ["AnalyticNumberTheory", ""], "keep": 1},
+      {"id": "easy-19", "name": "AnalyticNumberTheory.mellinConvergent_iff_integrable_exp", "range": [3, 31, 34], "end": ["AnalyticNumberTheory", ""], "keep": 1},
+      {"id": "intermediate-15", "name": "AnalyticNumberTheory.ofReal_cpow_eq_exp_log_mul", "range": [3, 8, 9], "end": ["AnalyticNumberTheory", ""]},
+      {"id": "intermediate-16", "name": "AnalyticNumberTheory.ofReal_exp_cpow", "range": [3, 23, 24], "end": ["AnalyticNumberTheory", ""]},
+      {"id": "intermediate-17", "name": "AnalyticNumberTheory.mellinConvergent_exp_neg", "range": [3, 41, 44], "end": ["AnalyticNumberTheory", ""], "keep": 1},
+      {"id": "intermediate-18", "name": "AnalyticNumberTheory.gammaIntegrand_eq", "range": [3, 48, 52], "end": ["AnalyticNumberTheory", ""], "keep": 1},
+      {"id": "repair-07", "name": "AnalyticNumberTheory.mellin_eq_integral_exp", "range": [3, 36, 39], "end": ["AnalyticNumberTheory", ""], "broken": "rw [mellin, integral_Ioi_eq_integral_exp_smul, Complex.exp_add]"},
+      {"id": "repair-08", "name": "AnalyticNumberTheory.integral_gammaIntegrand", "range": [3, 61, 68], "end": ["AnalyticNumberTheory", ""], "keep": 5, "broken": "rw [abs_of_nonpos (by norm_num)]"}
+    ]
+  },
+  "Circuit/PowerOfTwoBoundCost.lean": {
+    "sha256": "c5336394373e4621508cb0ab60982a51a4457a7188e658e4dbedbd7e9609628f",
+    "tasks": [
+      {"id": "easy-20", "name": "PowerOfTwoBoundCost.le_two_pow_of_exponent_le", "range": [3, 6, 7], "end": ["PowerOfTwoBoundCost"]},
+      {"id": "easy-21", "name": "PowerOfTwoBoundCost.log_strict", "range": [3, 9, 10], "end": ["PowerOfTwoBoundCost"]},
+      {"id": "intermediate-19", "name": "PowerOfTwoBoundCost.add_le_two_pow_max_add_one", "range": [3, 12, 15], "end": ["PowerOfTwoBoundCost"]},
+      {"id": "repair-09", "name": "PowerOfTwoBoundCost.log_mul", "range": [3, 17, 18], "end": ["PowerOfTwoBoundCost"], "broken": "exact Nat.mul_le_mul h h'"},
+      {"id": "repair-10", "name": "PowerOfTwoBoundCost.log_pow", "range": [3, 20, 21], "end": ["PowerOfTwoBoundCost"], "broken": "exact Nat.pow_le_pow_left h j"}
+    ]
+  },
+  "Circuit/Defs.lean": {
+    "sha256": "7464cdf3440b479429cda522bafabfe5fe6c99a730475d8feb3044c36afea84a",
+    "tasks": [
+      {"id": "easy-22", "name": "Circuit.propIndicator_true", "range": [3, 13, 13], "end": ["Indicator", "Circuit"]},
+      {"id": "easy-23", "name": "Circuit.propIndicator_of_neg", "range": [3, 17, 17], "end": ["Indicator", "Circuit"]},
+      {"id": "easy-24", "name": "Circuit.intCast_propIndicator", "range": [3, 22, 24], "end": ["Indicator", "Circuit"]},
+      {"id": "easy-25", "name": "Circuit.sum_propIndicator_eq_mul", "range": [3, 34, 37], "end": ["Indicator", "Circuit"]},
+      {"id": "easy-26", "name": "Circuit.ShortList.ne_nil", "range": [3, 59, 59], "end": ["ShortList", "Circuit"]},
+      {"id": "easy-27", "name": "Circuit.ShortList.length_le", "range": [3, 61, 61], "end": ["ShortList", "Circuit"]},
+      {"id": "intermediate-20", "name": "Circuit.propIndicator_forall", "range": [3, 29, 32], "end": ["Indicator", "Circuit"]},
+      {"id": "intermediate-21", "name": "Circuit.eq_of_places_eq", "range": [3, 52, 55], "end": ["ShortList", "Circuit"]},
+      {"id": "intermediate-22", "name": "Circuit.ShortList.injective", "range": [3, 65, 66], "end": ["ShortList", "Circuit"]},
+      {"id": "repair-11", "name": "Circuit.propIndicator_eq_ite", "range": [3, 19, 20], "end": ["Indicator", "Circuit"], "broken": "exact if_neg"},
+      {"id": "repair-12", "name": "Circuit.ShortList.card_le", "range": [3, 70, 71], "end": ["ShortList", "Circuit"], "broken": "exact Fintype.card_le_of_injective _ (@injective α)"}
+    ]
+  },
+  "Circuit/Shellsort.lean": {
+    "sha256": "2150e3cd3eae8ebab301b82e1d73a36703cf17eb720b35d3e2f7a64f1eb88b69",
+    "tasks": [
+      {"id": "easy-28", "name": "Shellsort.extend_val", "range": [3, 12, 12], "end": ["Shellsort"]},
+      {"id": "intermediate-23", "name": "Shellsort.ordered_of_le", "range": [3, 21, 24], "end": ["Shellsort"]},
+      {"id": "intermediate-24", "name": "Shellsort.extend_pass", "range": [3, 29, 36], "end": ["Shellsort"], "keep": 5},
+      {"id": "repair-13", "name": "Shellsort.Ordered.pass", "range": [3, 38, 40], "end": ["Shellsort"], "keep": 1, "broken": "apply ordered"},
+      {"id": "repair-14", "name": "Shellsort.ordered_pass_self", "range": [3, 42, 47], "end": ["Shellsort"], "keep": 3, "broken": "exact min_le_left .."},
+      {"id": "long_context-07", "name": "Shellsort.exists_passes_eq_sort", "range": [3, 93, 110], "end": ["Shellsort"], "keep": 14}
+    ]
+  },
+  "LinearAlgebra/BlockMatrix/Diagonal.lean": {
+    "sha256": "a8dc6e83d21efe4d8e6b3f838ecbe3eda2734f1e3c03317c3bf87236480339ce",
+    "tasks": [
+      {"id": "easy-29", "name": "Matrix.trace_submatrix_equiv", "range": [3, 7, 9], "end": ["Matrix"]},
+      {"id": "easy-30", "name": "Matrix.trace_fromBlocks", "range": [3, 16, 18], "end": ["Matrix"]},
+      {"id": "repair-15", "name": "Matrix.posDef_fromBlocks_zero_iff", "range": [3, 20, 33], "end": ["Matrix"], "keep": 10, "broken": "exact hA.dotProduct_mulVec_pos hu"}
+    ]
+  },
+  "LinearAlgebra/Denominator/FractionField.lean": {
+    "sha256": "e8cd503dc73ad1fd8b286625c5870e546462eef988cc67eb78ced05ae01114f6",
+    "tasks": [
+      {"id": "easy-31", "name": "Matrix.mapAlgebraMap_smul", "range": [3, 17, 20], "end": [""]},
+      {"id": "repair-16", "name": "Matrix.mapAlgebraMap_smul_one", "range": [3, 13, 15], "end": [""], "broken": "rfl"}
+    ]
+  },
+  "LinearAlgebra/MatrixOnTuples.lean": {
+    "sha256": "7a443542471340db18e2e83cb1eb782209179621331cf5f0b514b74653e5fdf4",
+    "tasks": [
+      {"id": "easy-32", "name": "Matrix.onTuples_apply", "range": [3, 35, 36], "end": ["Matrix"]},
+      {"id": "easy-33", "name": "Matrix.onTuples_one", "range": [3, 52, 54], "end": ["Matrix"]},
+      {"id": "intermediate-25", "name": "Matrix.onTuples_apply_mem", "range": [3, 40, 45], "end": ["Matrix"], "keep": 1},
+      {"id": "intermediate-26", "name": "Matrix.onTuples_mul", "range": [3, 47, 50], "end": ["Matrix"]},
+      {"id": "intermediate-27", "name": "Matrix.onTuples_smul", "range": [3, 62, 64], "end": ["Matrix"]},
+      {"id": "repair-17", "name": "Matrix.onTuples_selectionMatrix", "range": [3, 91, 93], "end": ["Matrix"], "broken": "exact funext fun i => rfl"}
+    ]
+  },
+  "Probability/Balanced.lean": {
+    "sha256": "f76c100eda1e214e2846cbbb0a3a5747e600577ea8c383d29826a8319e52c9e4",
+    "tasks": [
+      {"id": "easy-34", "name": "Discrete.isBalanced_fst", "range": [3, 11, 11], "end": ["Discrete"]},
+      {"id": "easy-35", "name": "Discrete.isBalanced_snd", "range": [3, 13, 13], "end": ["Discrete"]},
+      {"id": "intermediate-28", "name": "Discrete.IsBalanced.of_bijective", "range": [3, 17, 18], "end": ["IsBalanced", "Discrete"]},
+      {"id": "repair-18", "name": "Discrete.IsBalanced.piMap", "range": [3, 27, 30], "end": ["IsBalanced", "Discrete"], "keep": 1, "broken": "exact ⟨_, _, bijective⟩"},
+      {"id": "repair-19", "name": "Discrete.IsBalanced.card_mul", "range": [3, 36, 43], "end": ["IsBalanced", "Discrete"], "keep": 4, "broken": "rw [Nat.card_congr part, mul_comm]"}
+    ]
+  },
+  "Growth/Scale.lean": {
+    "sha256": "44097db63f022d4c9e5c4051d85612df91709a4339e83f5c5babc807a64e45fb",
+    "tasks": [
+      {"id": "easy-36", "name": "Nat.pow_le_two_pow_mul", "range": [3, 3, 5]},
+      {"id": "easy-37", "name": "Nat.sq_le_two_pow_succ", "range": [3, 7, 12], "keep": 4},
+      {"id": "easy-38", "name": "Real.exp_natCast_le_two_pow", "range": [3, 14, 18], "keep": 3},
+      {"id": "easy-39", "name": "GrowthScale.two_le", "range": [43, 64, 64], "end": ["GrowthScale"]},
+      {"id": "easy-40", "name": "GrowthScale.one_le", "range": [43, 66, 66], "end": ["GrowthScale"]},
+      {"id": "intermediate-29", "name": "Nat.add_one_pow_le_pow_self_mul_two_pow", "range": [3, 20, 30], "keep": 2},
+      {"id": "intermediate-30", "name": "GrowthScale.pow_le_size_succ_of_le_dim", "range": [43, 68, 69], "end": ["GrowthScale"]},
+      {"id": "repair-20", "name": "Nat.le_of_le_mul_log_pow", "range": [3, 32, 41], "keep": 3, "broken": "ring"},
+      {"id": "long_context-01", "name": "GrowthScale.Absorbs.iterate_le", "range": [3, 229, 234], "end": ["GrowthScale"], "keep": 4}
+    ]
+  },
+  "Analysis/Complex/VerticalStrips.lean": {
+    "sha256": "ebc8e46d9e91dd81aeeb2a0fc0e3adbbdd889c6ca7620c7390f67868de692cee",
+    "tasks": [
+      {"id": "long_context-02", "name": "AnalyticNumberTheory.ExtendsToRightHalfPlane.congr", "range": [3, 142, 144], "end": ["AnalyticNumberTheory", ""], "keep": 1}
+    ]
+  },
+  "Analysis/SpecialFunctions/GaussianMoments.lean": {
+    "sha256": "a936fb62e1ebdb3018968e7a32b4adcf2d1a2c6c1ffa2b7cec9c17d80f9e162f",
+    "tasks": [
+      {"id": "long_context-03", "name": "AnalyticNumberTheory.integral_conj_pow_mul_complexGaussian", "range": [3, 150, 160], "end": ["AnalyticNumberTheory", ""], "keep": 6}
+    ]
+  },
+  "Analysis/Fourier/CubeUnfolding.lean": {
+    "sha256": "19749953fbf96856a90a79f083b68a66283c4746f90759afd5f1d55b452a79aa",
+    "tasks": [
+      {"id": "easy-17", "name": "AnalyticNumberTheory.coe_unitPartition_box_one", "range": [3, 15, 17], "end": ["AnalyticNumberTheory", ""]},
+      {"id": "long_context-04", "name": "AnalyticNumberTheory.hasSum_integral_comp_add_intShift", "range": [3, 115, 134], "end": ["AnalyticNumberTheory", ""], "keep": 14}
+    ]
+  },
+  "LinearAlgebra/PositiveForm/Basic.lean": {
+    "sha256": "a9e1343fde91cc9fb6ad2b1d303bcb449ea943346476c1a9292fc47a94b35a5d",
+    "tasks": [
+      {"id": "long_context-05", "name": "Matrix.PosDef.eventually_posDef", "range": [3, 150, 154], "end": ["Matrix"], "keep": 1}
+    ]
+  },
+  "Combinatorics/CardBound.lean": {
+    "sha256": "b6a597d2aa08f4f562543c3c23569a1fcec2b381a80ed714338515a48078d1a9",
+    "tasks": [
+      {"id": "long_context-06", "name": "Monotone.exists_gap", "range": [3, 168, 175], "keep": 4}
+    ]
+  },
+  "CatZeroCone/Basic.lean": {
+    "sha256": "c25128b7f5629f86d8a7c1627e38a9b7dc7e5f13908405c6719d1a09d1576139",
+    "tasks": [
+      {"id": "long_context-08", "name": "EuclideanCone.inner_le_norm_mul_norm", "range": [3, 227, 228], "end": ["EuclideanCone"]}
+    ]
+  },
+  "Probability/SampleSpace.lean": {
+    "sha256": "1cbbbb8da9a30c5903d397dc9ffd6ca082ea09010ffddcb41b4e10a7f24fd7d9",
+    "tasks": [
+      {"id": "long_context-09", "name": "Discrete.IsLocal.smul", "range": [3, 208, 210], "end": ["Discrete"], "keep": 1}
+    ]
+  },
+  "LinearAlgebra/MatrixPolynomial.lean": {
+    "sha256": "d55d21798c687497e6ccdb7f4a6956bd5bc5dc8dffc96400963fd92ca7157cc4",
+    "tasks": [
+      {"id": "long_context-10", "name": "Matrix.isSemisimple_of_map", "range": [3, 119, 124], "end": ["Matrix"], "keep": 2}
+    ]
+  }
+}
