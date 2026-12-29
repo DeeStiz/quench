@@ -109,8 +109,8 @@ static void add_tokenizer(writer *w, const char *pre) {
 // ggml's packed types: where a block has FP16 numbers, and a hash of the BF16 values
 // that ggml's own decoder gives for the 4,096 values of fill().
 static const struct {
-  uint32_t type, half[2];
-  uint64_t hash;
+  uint32_t type;
+  uint64_t half[2], hash;
 } k_packed[] = {
     {QG_TYPE_Q8_0, {0, 0}, 0x5a2cc799691d66b7},   {QG_TYPE_Q4_0, {0, 0}, 0x5ae7848530661326},
     {QG_TYPE_Q2_0, {0, 0}, 0x3b766fdcd067a472},   {QG_TYPE_Q2_K, {80, 82}, 0xef7ab718cc8d75de},
@@ -119,7 +119,11 @@ static const struct {
     {QG_TYPE_IQ1_S, {0, 0}, 0x134f58c21467c7ab},  {QG_TYPE_IQ1_M, {54, 54}, 0xb417b97f68894ada},
     {QG_TYPE_IQ2_XXS, {0, 0}, 0xbe3fe78eb21e7fe6}, {QG_TYPE_IQ2_XS, {0, 0}, 0xcedb747d7e104415},
     {QG_TYPE_IQ2_S, {0, 0}, 0xdf9fa905e2dcda90},  {QG_TYPE_IQ3_XXS, {0, 0}, 0x3cefd196eec54b9c},
-    {QG_TYPE_IQ3_S, {0, 0}, 0xab68ddb0772ff7d6},  {QG_TYPE_IQ4_XS, {0, 0}, 0x47e49f26f802e893}};
+    {QG_TYPE_IQ3_S, {0, 0}, 0xab68ddb0772ff7d6},  {QG_TYPE_IQ4_XS, {0, 0}, 0x47e49f26f802e893},
+    {QG_TYPE_Q4_1, {0, 2}, 0xecf26c1b372aa8e9},   {QG_TYPE_Q5_0, {0, 0}, 0xc0ce20fc8261e1aa},
+    {QG_TYPE_Q5_1, {0, 2}, 0x12ceb495860efb3a},   {QG_TYPE_IQ4_NL, {0, 0}, 0x2340d523f24a5d5},
+    // Its first byte is the exponent.
+    {QG_TYPE_MXFP4, {UINT64_MAX, UINT64_MAX}, 0xc81d0595d18db5c5}};
 
 // Blocks of any codes, with FP16 numbers from 0 to 2.
 static uint8_t *fill(uint32_t type, uint64_t values, uint64_t *bytes) {
@@ -228,11 +232,11 @@ static void test_tensors(void) {
   qd_checkpoint_close(c);
 
   folder("packed");
-  writer w = qwen3(QG_TYPE_Q5_0);
+  writer w = qwen3(QG_TYPE_TQ1_0);
   finish(&w, in("packed", "a.gguf"));
   c = qd_checkpoint_open(in("packed", ""), g_error, sizeof g_error);
-  assert(c && find(c, "model.embed_tokens.weight")->dtype == QD_TYPE_GGML + QG_TYPE_Q5_0);
-  assert(qd_checkpoint_runnable(c, g_error, sizeof g_error) && strstr(g_error, "packed as Q5_0,"));
+  assert(c && find(c, "model.embed_tokens.weight")->dtype == QD_TYPE_GGML + QG_TYPE_TQ1_0);
+  assert(qd_checkpoint_runnable(c, g_error, sizeof g_error) && strstr(g_error, "packed as TQ1_0,"));
   qd_checkpoint_close(c);
 }
 
@@ -292,7 +296,7 @@ static void test_unpack(void) {
   assert(!qd_ggml_unpack(QG_TYPE_F32, wide, 2, out) && widen(out[0]) == 1.5f && widen(out[1]) == -2);
   assert(!qd_ggml_unpack(QG_TYPE_F16, halves, 3, out) && widen(out[0]) == 1.5f);
   assert(widen(out[1]) == -2 && widen(out[2]) == 0x1p-24f);
-  assert(!qd_ggml_unpacks(QG_TYPE_Q5_0) && qd_ggml_unpack(QG_TYPE_Q5_0, wide, 32, out));
+  assert(!qd_ggml_unpacks(QG_TYPE_TQ1_0) && qd_ggml_unpack(QG_TYPE_TQ1_0, wide, 256, out));
   assert(qd_ggml_unpack(QG_TYPE_Q8_0, wide, 31, out)); // not a whole block
 }
 
@@ -326,7 +330,7 @@ static void test_affine(void) {
   }
   free(data);
   qd_stored other = *t->stored;
-  other.type = QG_TYPE_Q5_0;
+  other.type = QG_TYPE_TQ1_0;
   assert(qd_gguf_read_affine(fd, &other, VOCAB, WIDTH, codes, scales, biases) && errno == ENOTSUP);
   close(fd);
   qd_checkpoint_close(c);
@@ -476,7 +480,7 @@ static void test_tokenizer(void) {
   t = qt_open(in("rules", ""), g_error, sizeof g_error);
   assert(t && qt_format(t) == QD_ARCH_QWEN35 && (qt_quirks(t) & QD_TOK_QWEN38_TEMPLATE));
   qt_free(t);
-  // Unsloth Glimmer GGUFs use the inkling2 pre-tokenizer tag.
+  // Some Glimmer files name the rules of Inkling-2, which are the same.
   writer glimmer = new_writer("muse-glimmer");
   add_tokenizer(&glimmer, "inkling2");
   finish(&glimmer, in("rules", "a.gguf"));
@@ -487,11 +491,6 @@ static void test_tokenizer(void) {
   assert(glimmer_ids.count == sizeof want / sizeof *want && !memcmp(glimmer_ids.ids, want, sizeof want));
   qt_ids_free(&glimmer_ids);
   qt_free(t);
-
-  writer other = new_writer("qwen3");
-  add_tokenizer(&other, "inkling2");
-  finish(&other, in("rules", "a.gguf"));
-  assert(!qt_open(in("rules", ""), g_error, sizeof g_error) && strstr(g_error, "'inkling2'"));
 
   static const char *const rules[] = {"llama4", "somebody-elses"};
   for (int i = 0; i < 2; ++i) {
@@ -1025,6 +1024,200 @@ static void test_nvfp4_and_nemotron_h(void) {
   qd_checkpoint_close(c);
 }
 
+static void set_values(writer *w, const char *key, uint32_t count, const uint32_t *values) {
+  set_list(w, key, QG_META_UINT32, count);
+  for (uint32_t i = 0; i < count; ++i)
+    put32(&w->settings, values[i]);
+}
+
+static void set_flags(writer *w, const char *key, uint32_t count, uint32_t bits) {
+  set_list(w, key, QG_META_BOOL, count);
+  for (uint32_t i = 0; i < count; ++i)
+    put(&w->settings, &(uint8_t){bits >> i & 1}, 1);
+}
+
+// The halves of a joined bank are the gate and up matrices of each expert.
+static void check_halves(const qd_checkpoint *c, const char *dir, const char *stem, uint32_t type,
+                         uint32_t experts, uint32_t rows, const uint8_t *file, uint64_t bytes) {
+  for (int up = 0; up <= 1; ++up) {
+    char name[160];
+    snprintf(name, sizeof name, "%s.%s_proj.weight", stem, up ? "up" : "gate");
+    const qd_tensor *t = find(c, name);
+    assert(t->rank == 3 && t->rows == experts && t->columns == rows && t->bytes == bytes / 2);
+    assert(t->dtype == QD_TYPE_GGML + type);
+    uint8_t *half = read_tensor(c, dir, name);
+    const uint64_t part = bytes / experts / 2;
+    for (uint32_t e = 0; e < experts; ++e)
+      assert(!memcmp(half + e * part, file + (2 * e + (uint32_t)up) * part, part));
+    free(half);
+  }
+}
+
+// Two layers of E2B's kind, sliding then full. The second reads the keys of the first.
+static writer gemma4(void) {
+  writer w = new_writer("gemma4");
+  add_tokenizer(&w, "gemma4");
+  set_int(&w, "gemma4.block_count", 2);
+  set_int(&w, "gemma4.embedding_length", WIDTH);
+  set_int(&w, "gemma4.attention.head_count", 2);
+  set_int(&w, "gemma4.attention.key_length", 16);
+  set_int(&w, "gemma4.attention.key_length_swa", 8);
+  set_int(&w, "gemma4.attention.shared_kv_layers", 1);
+  set_int(&w, "gemma4.embedding_length_per_layer_input", WIDTH / 2);
+  set_float(&w, "gemma4.rope.freq_base", 1000000.0f);
+  set_float(&w, "gemma4.rope.freq_base_swa", 10000.0f);
+  set_flags(&w, "gemma4.attention.sliding_window_pattern", 2, 1);
+  return w;
+}
+
+static void test_gemma4(void) {
+  const char *dir = folder("gemma4");
+  uint64_t bytes, table_bytes;
+  uint8_t *packed = fill(QG_TYPE_Q4_K, 512 * WIDTH, &bytes);
+  uint8_t *table = fill(QG_TYPE_Q4_K, (uint64_t)VOCAB * WIDTH, &table_bytes);
+  static const float factors[8] = {1, 1, 1e30f, 1e30f, 1e30f, 1e30f, 1e30f, 1e30f};
+  writer w = gemma4();
+  set_values(&w, "gemma4.feed_forward_length", 2, (const uint32_t[]){512, 1024});
+  set_values(&w, "gemma4.attention.head_count_kv", 2, (const uint32_t[]){1, 2});
+  tensor(&w, "token_embd.weight", QG_TYPE_Q4_K, WIDTH, VOCAB, table, table_bytes);
+  tensor(&w, "per_layer_token_embd.weight", QG_TYPE_Q4_K, WIDTH, VOCAB, table, table_bytes);
+  tensor(&w, "rope_freqs.weight", QG_TYPE_F32, 0, 8, factors, sizeof factors);
+  tensor(&w, "blk.0.ffn_gate.weight", QG_TYPE_Q4_K, WIDTH, 512, packed, bytes);
+  tensor(&w, "blk.0.inp_gate.weight", QG_TYPE_BF16, WIDTH, 128, NULL, 2 * 128 * WIDTH);
+  tensor(&w, "blk.0.layer_output_scale.weight", QG_TYPE_F32, 0, 1, factors, 4);
+  finish(&w, in("gemma4", "a.gguf"));
+
+  json_t *root = qd_load_model_json(in("gemma4", "config.json"), 0, NULL);
+  const json_t *text = json_object_get(root, "text_config");
+  assert(text && !strcmp(json_string_value(json_object_get(root, "model_type")), "gemma4"));
+  assert(json_integer_value(json_object_get(text, "intermediate_size")) == 512);
+  assert(json_is_true(json_object_get(text, "use_double_wide_mlp")));
+  assert(json_integer_value(json_object_get(text, "num_key_value_heads")) == 1);
+  assert(json_integer_value(json_object_get(text, "num_global_key_value_heads")) == 2);
+  assert(json_integer_value(json_object_get(text, "vocab_size_per_layer_input")) == VOCAB);
+  assert(json_is_false(json_object_get(text, "enable_moe_block")));
+  const json_t *types = json_object_get(text, "layer_types");
+  assert(!strcmp(json_string_value(json_array_get(types, 0)), "sliding_attention") &&
+         !strcmp(json_string_value(json_array_get(types, 1)), "full_attention"));
+  const json_t *full = json_object_get(json_object_get(text, "rope_parameters"), "full_attention");
+  assert(json_real_value(json_object_get(full, "partial_rotary_factor")) == 0.25);
+  json_decref(root);
+
+  // What is packed stays so. The BF16 matrix becomes 8-bit affine.
+  qd_checkpoint *c = qd_checkpoint_open(dir, g_error, sizeof g_error);
+  assert(c && !qd_checkpoint_runnable(c, g_error, sizeof g_error));
+  const qd_tensor *t = find(c, "language_model.model.layers.0.mlp.gate_proj.weight");
+  assert(t->in_place && t->dtype == QD_TYPE_GGML + QG_TYPE_Q4_K && t->bytes == bytes);
+  t = find(c, "language_model.model.layers.0.per_layer_input_gate.weight");
+  assert(t->dtype == QD_TYPE_U32 && t->rows == 128 && t->columns == WIDTH / 4);
+  find(c, "language_model.model.layers.0.per_layer_input_gate.scales");
+  find(c, "language_model.model.layers.0.layer_scalar");
+  assert(find(c, "language_model.model.embed_tokens_per_layer.weight")->in_place);
+  qd_checkpoint_close(c);
+
+  // Factors in the middle of the head aren't a share that Quench knows.
+  w = gemma4();
+  static const float odd[8] = {1, 2, 1, 1, 1, 1, 1, 1};
+  tensor(&w, "rope_freqs.weight", QG_TYPE_F32, 0, 8, odd, sizeof odd);
+  finish(&w, in("gemma4", "a.gguf"));
+  root = qd_load_model_json(in("gemma4", "config.json"), 0, NULL);
+  full = json_object_get(json_object_get(json_object_get(root, "text_config"), "rope_parameters"),
+                         "full_attention");
+  assert(json_is_object(full) && !json_object_get(full, "partial_rotary_factor"));
+  json_decref(root);
+
+  // Experts, as in 26B-A4B.
+  for (int plain = 0; plain <= 1; ++plain) {
+    const uint32_t type = plain ? QG_TYPE_BF16 : QG_TYPE_Q4_0;
+    uint8_t *bank = plain ? calloc(1, bytes = 4 * 128 * WIDTH * 2) : fill(type, 4 * 128 * WIDTH, &bytes);
+    w = gemma4();
+    set_int(&w, "gemma4.expert_count", 4);
+    bank_tensor(&w, "blk.0.ffn_gate_up_exps.weight", type, WIDTH, 128, 4, bank, bytes);
+    finish(&w, in("gemma4", "a.gguf"));
+    if (plain) {
+      expect_failure("gemma4", "blk.0.ffn_gate_up_exps.weight");
+    } else {
+      c = qd_checkpoint_open(dir, g_error, sizeof g_error);
+      assert(c);
+      check_halves(c, dir, "language_model.model.layers.0.experts.switch_glu", type, 4, 64, bank, bytes);
+      qd_checkpoint_close(c);
+    }
+    free(bank);
+  }
+  free(packed);
+  free(table);
+}
+
+// Two layers, sliding and full: only the second computes a part of its convolutions.
+static void test_inkling2(void) {
+  const char *dir = folder("inkling2");
+  writer w = new_writer("inkling2_loop");
+  add_tokenizer(&w, "inkling2");
+  set_int(&w, "inkling2_loop.block_count", 2);
+  set_int(&w, "inkling2_loop.loop.start", 0);
+  set_int(&w, "inkling2_loop.loop.end", 2);
+  set_int(&w, "inkling2_loop.loop.count", 3);
+  set_float(&w, "inkling2_loop.activation.situ_beta", 4.0f);
+  set_values(&w, "inkling2_loop.attention.head_count", 2, (const uint32_t[]){24, 24});
+  set_values(&w, "inkling2_loop.attention.head_count_kv", 2, (const uint32_t[]){8, 4});
+  set_flags(&w, "inkling2_loop.attention.sliding_window_pattern", 2, 1);
+  enum { TAPS = 4, CHANNELS = 6 };
+  uint16_t taps[CHANNELS * TAPS];
+  for (int i = 0; i < CHANNELS * TAPS; ++i)
+    taps[i] = (uint16_t)(0x3f80 + i);
+  tensor(&w, "blk.0.attn_k_conv.weight", QG_TYPE_BF16, TAPS, CHANNELS, taps, sizeof taps);
+  tensor(&w, "blk.1.attn_k_conv.weight", QG_TYPE_BF16, TAPS, CHANNELS, taps, sizeof taps);
+  tensor(&w, "blk.1.attn_k_conv_proj.weight", QG_TYPE_BF16, 8, 2, NULL, 32);
+  tensor(&w, "blk.1.attn_rel_bias.weight", QG_TYPE_BF16, TAPS, CHANNELS, taps, sizeof taps);
+  uint64_t bytes;
+  uint8_t *bank = fill(QG_TYPE_IQ2_XXS, 4 * 128 * WIDTH, &bytes);
+  bank_tensor(&w, "blk.1.ffn_gate_up_exps.weight", QG_TYPE_IQ2_XXS, WIDTH, 128, 4, bank, bytes);
+  static const float scales[4] = {1, 2, 3, 0.3f};
+  tensor(&w, "blk.1.ffn_gate_up_exps.scale", QG_TYPE_F32, 0, 4, scales, sizeof scales);
+  finish(&w, in("inkling2", "a.gguf"));
+
+  json_t *root = qd_load_model_json(in("inkling2", "config.json"), 0, NULL);
+  const json_t *text = json_object_get(root, "text_config");
+  assert(text && !strcmp(json_string_value(json_object_get(root, "model_type")), "inkling2_loop"));
+  const json_t *loop = json_object_get(text, "loop_config"), *local = json_object_get(text, "local_layer_ids");
+  assert(json_integer_value(json_object_get(loop, "num_passes")) == 3);
+  assert(json_array_size(local) == 1 && !json_integer_value(json_array_get(local, 0)));
+  assert(json_integer_value(json_object_get(text, "num_attention_heads")) == 24);
+  assert(!json_object_get(text, "num_key_value_heads")); // the layers differ
+  assert(json_number_value(json_object_get(text, "mlp_gate_softcap")) == 4);
+  json_decref(root);
+
+  qd_checkpoint *c = qd_checkpoint_open(dir, g_error, sizeof g_error);
+  assert(c && !qd_checkpoint_runnable(c, g_error, sizeof g_error));
+#define INK(i) "language_model.model.layers." #i "."
+  uint16_t *got = read_tensor(c, dir, INK(0) "self_attn.k_sconv.conv.weight");
+  assert(!memcmp(got, taps, sizeof taps));
+  free(got);
+  const qd_tensor *t = find(c, INK(1) "self_attn.k_sconv.static_weight");
+  assert(t->rows == TAPS && t->columns == CHANNELS);
+  got = read_tensor(c, dir, t->name); // the last tap first
+  uint16_t *across = read_tensor(c, dir, INK(1) "self_attn.rel_proj");
+  for (int tap = 0; tap < TAPS; ++tap)
+    for (int i = 0; i < CHANNELS; ++i) {
+      assert(got[tap * CHANNELS + i] == taps[i * TAPS + TAPS - 1 - tap]);
+      assert(across[tap * CHANNELS + i] == taps[i * TAPS + tap]);
+    }
+  free(got);
+  free(across);
+  check_halves(c, dir, INK(1) "mlp.switch_mlp", QG_TYPE_IQ2_XXS, 4, 64, bank, bytes);
+  float *factors = read_tensor(c, dir, INK(1) "mlp.switch_mlp.gate_proj.weight_scale_2");
+  assert(!memcmp(factors, scales, sizeof scales));
+#undef INK
+  free(factors);
+  free(bank);
+  qd_checkpoint_close(c);
+
+  // Files of the older layout name another architecture.
+  w = new_writer("inkling2");
+  finish(&w, in("inkling2", "a.gguf"));
+  expect_failure("inkling2", "newer files of this model have 'inkling2_loop'");
+}
+
 int main(void) {
   assert(mkdtemp(g_root));
   test_settings();
@@ -1041,16 +1234,18 @@ int main(void) {
   test_qwen4_affine();
   test_ngrams();
   test_nvfp4_and_nemotron_h();
+  test_gemma4();
+  test_inkling2();
   static const char *const files[] = {
       "plain/Some-Model.gguf", "packed/a.gguf", "affine/a.gguf", "beside/model.gguf", "beside/mmproj-model.gguf",
       "beside/draft.gguf", "beside/other.gguf", "split/m-00001-of-00002.gguf",
       "split/m-00002-of-00002.gguf", "settings-first/m-00001-of-00002.gguf",
       "settings-first/m-00002-of-00002.gguf", "unknown/a.gguf", "other/a.gguf", "rules/a.gguf",
       "qwen4/a.gguf", "qwen4-affine/a.gguf", "ngrams/a.gguf", "nemochonk/a.gguf", "banks/a.gguf",
-      "nemotron-h/a.gguf", "values"};
+      "nemotron-h/a.gguf", "gemma4/a.gguf", "inkling2/a.gguf", "values"};
   static const char *const folders[] = {"plain", "packed", "affine", "beside", "split", "unknown", "settings-first",
                                         "other", "empty", "rules", "qwen4", "qwen4-affine", "ngrams",
-                                        "nemochonk", "banks", "nemotron-h"};
+                                        "nemochonk", "banks", "nemotron-h", "gemma4", "inkling2"};
   for (size_t i = 0; i < sizeof files / sizeof *files; ++i)
     assert(!unlink(in(files[i], "")));
   for (size_t i = 0; i < sizeof folders / sizeof *folders; ++i)

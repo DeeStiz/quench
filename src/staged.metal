@@ -14,6 +14,7 @@
 #include "affine_codes.h"
 #include "mpp_accumulator.h"
 #include "gemma4_geglu.h"
+#include "inkling2_glu.h"
 using namespace metal;
 using namespace mpp::tensor_ops;
 typedef bfloat B;
@@ -65,6 +66,13 @@ inline void multiply_accumulate(thread F8 &c0, thread F8 &c1, B8 a, B8 b0,
 constant uint LINEAR = 0;
 constant uint GLU_BF16 = 1; // MLX's sigmoid, rounded to BF16 at each step
 constant uint GLU_FP32 = 2; // an FP32 sigmoid, as mg15_swiglu computes it
+constant uint GEGLU_FP32 = 3; // Gemma's tanh GELU
+// Inkling's sigmoid and soft caps. scale has an expert's factors for both inputs
+// and for the result.
+constant uint GLU_SOFTCAP = 4;
+inline B softcap_glu(B a, B up, float2 scale) {
+  return B(softcapped_swiglu(float(a) * scale.x, float(up) * scale.x) * scale.y);
+}
 
 #ifdef QD_MMA_TILES
 template <uint BITS, typename TABLE> struct Affine {
@@ -76,10 +84,11 @@ template <uint BITS, typename TABLE> struct Affine {
   }
 };
 
-constant uint GEGLU_FP32 = 3; // Gemma's tanh GELU
-template <uint ACTIVATION> inline B activate(B a, B up) {
+template <uint ACTIVATION> inline B activate(B a, B up, float2 scale) {
   if constexpr (ACTIVATION == GEGLU_FP32)
     return gemma_geglu_value(a, up);
+  else if constexpr (ACTIVATION == GLU_SOFTCAP)
+    return softcap_glu(a, up, scale);
   else if constexpr (ACTIVATION == GLU_BF16)
     return B(a * gate_probability(a)) * up;
   else {
@@ -130,7 +139,8 @@ inline void linear_blocks(device const B *x, FirstRows source,
 template <uint BLOCKS, uint ACTIVATION, uint GATE, uint UP, typename TABLE, typename ROWS>
 inline void glu_blocks(device const B *x, ROWS source, Affine<GATE, TABLE> gate,
                        Affine<UP, TABLE> up, device B *y, ulong stride, uint k,
-                       uint group, uint row, uint bank, uint col, uint lane) {
+                       uint group, uint row, uint bank, uint col, uint lane,
+                       float2 scale = float2(1)) {
   uint2 at = block_coord(lane);
   simdgroup_float8x8 sum_g[BLOCKS], sum_u[BLOCKS];
   accumulate_blocks(x, source, row, gate, bank + col + at.y, up, bank + col + at.y,
@@ -142,7 +152,7 @@ inline void glu_blocks(device const B *x, ROWS source, Affine<GATE, TABLE> gate,
       uint to = row + r * 8 + at.x + e;
       if (source.stored(to))
         y[to * stride + col + at.y] = activate<ACTIVATION>(
-            B(sum_g[r].thread_elements()[e]), B(sum_u[r].thread_elements()[e]));
+            B(sum_g[r].thread_elements()[e]), B(sum_u[r].thread_elements()[e]), scale);
     }
 }
 
@@ -1164,7 +1174,10 @@ inline void glu_accumulate(thread const B4 (&current)[4][2],
 // gate and up, which may have codes of different widths. The output stays in
 // expert order for the down projection. Grid: (n / 32, bound, 1), width 128.
 // Dense dispatches use m / 64 full tiles of contiguous rows without a map.
-template <uint GATE, uint UP, bool GEGLU, bool DENSE = false>
+// ggml's blocks hold their scales, so with GLU_SOFTCAP the buffers for them have
+// an FP32 factor per expert instead: gate_scales for both inputs and up_scales
+// for the result. p[5] says whether they are there.
+template <uint GATE, uint UP, uint ACTIVATION, bool DENSE = false>
 kernel void affine_staged_glu_dual32(
     device const B *x, device const FileWord *gate,
     device const FileBF16 *gate_scales, device const FileBF16 *gate_biases,
@@ -1195,7 +1208,7 @@ kernel void affine_staged_glu_dual32(
   threadgroup B weights[2 * GLU_TILE];
   uint index = sg * 32 + lane, channel = index >> 2, shift = (index & 3) * 16;
 #endif
-  if constexpr (GEGLU) {
+  if constexpr (ACTIVATION == GEGLU_FP32 && GATE < GGML) {
     // Gemma's configurable expert bank can span more than 2^32 codes.
     // Move to its slice once, keeping the hot loop's offsets 32-bit.
     ulong offset = ulong(expert) * n * k;
@@ -1207,6 +1220,11 @@ kernel void affine_staged_glu_dual32(
     up_biases += offset / group;
     expert = 0;
   }
+  float2 scale = 1;
+  if constexpr (ACTIVATION == GLU_SOFTCAP)
+    if (p[5])
+      scale = float2(((device const float *)gate_scales)[expert],
+                     ((device const float *)up_scales)[expert]);
 #ifdef QD_MMA_TILES
   // Row 0 fills the end of a run's last tile, and a token picks an expert at
   // most once. Two zeros in a row are therefore padding from the second on,
@@ -1216,10 +1234,10 @@ kernel void affine_staged_glu_dual32(
     while (used > 1 && !(source[row + used * 8 - 9] | source[row + used * 8 - 8]))
       --used;
 #define PASS(N)                                                                \
-  glu_blocks<N, GEGLU ? GEGLU_FP32 : GLU_BF16>(                                \
+  glu_blocks<N, ACTIVATION>(                                                   \
       x, MappedRows<DENSE>{source}, Affine<GATE, FileBF16>{gate, gate_scales, gate_biases}, \
       Affine<UP, FileBF16>{up, up_scales, up_biases}, out, n, k, group,        \
-      row + done * 8, expert * n, col + sg * 8, lane)
+      row + done * 8, expert * n, col + sg * 8, lane, scale)
   BLOCK_PASSES(used, PASS)
 #undef PASS
 #else
@@ -1281,8 +1299,10 @@ kernel void affine_staged_glu_dual32(
       for (uint c = 0; c < 4; c++) {
         B a = B(acc_g[j][h * 4 + c]), u = B(acc_u[j][h * 4 + c]);
         ulong index = base + h * 8 * ulong(n) + j * 16 + c;
-        if constexpr (GEGLU)
+        if constexpr (ACTIVATION == GEGLU_FP32)
           out[index] = gemma_geglu_value(a, u);
+        else if constexpr (ACTIVATION == GLU_SOFTCAP)
+          out[index] = softcap_glu(a, u, scale);
         else
           out[index] = B(a * gate_probability(a)) * u;
       }
@@ -1297,22 +1317,25 @@ kernel void affine_staged_glu_dual32(
       device const uint *, device const FileWord *, device const FileBF16 *,  \
       device const FileBF16 *, device const uint *, constant uint *, uint3,   \
       uint, uint);
-DUAL_GLU("affine_staged_q3_glu_dual32", 3, 3, false)
-DUAL_GLU("affine_staged_q4_glu_dual32", 4, 4, false)
-DUAL_GLU("affine_staged_q4_glu_dense32", 4, 4, false, true)
-DUAL_GLU("affine_staged_q5_glu_dual32", 5, 5, false)
-DUAL_GLU("affine_staged_q6_glu_dual32", 6, 6, false)
-DUAL_GLU("affine_staged_q8_glu_dual32", 8, 8, false)
-DUAL_GLU("affine_staged_q4_glu_dual32_geglu", 4, 4, true)
+DUAL_GLU("affine_staged_q3_glu_dual32", 3, 3, GLU_BF16)
+DUAL_GLU("affine_staged_q4_glu_dual32", 4, 4, GLU_BF16)
+DUAL_GLU("affine_staged_q4_glu_dense32", 4, 4, GLU_BF16, true)
+DUAL_GLU("affine_staged_q5_glu_dual32", 5, 5, GLU_BF16)
+DUAL_GLU("affine_staged_q6_glu_dual32", 6, 6, GLU_BF16)
+DUAL_GLU("affine_staged_q8_glu_dual32", 8, 8, GLU_BF16)
+DUAL_GLU("affine_staged_q4_glu_dual32_geglu", 4, 4, GEGLU_FP32)
 #define DUAL_GEGLU(GATE, UP)                                                  \
-  DUAL_GLU("affine_staged_q" #GATE "_q" #UP "_glu_dual32_geglu", GATE, UP, true)
+  DUAL_GLU("affine_staged_q" #GATE "_q" #UP "_glu_dual32_geglu", GATE, UP, GEGLU_FP32)
 DUAL_GEGLU(3, 3) DUAL_GEGLU(3, 4) DUAL_GEGLU(3, 5) DUAL_GEGLU(3, 6) DUAL_GEGLU(3, 8)
 DUAL_GEGLU(4, 3) DUAL_GEGLU(4, 5) DUAL_GEGLU(4, 6) DUAL_GEGLU(4, 8)
 DUAL_GEGLU(5, 3) DUAL_GEGLU(5, 4) DUAL_GEGLU(5, 5) DUAL_GEGLU(5, 6) DUAL_GEGLU(5, 8)
 DUAL_GEGLU(6, 3) DUAL_GEGLU(6, 4) DUAL_GEGLU(6, 5) DUAL_GEGLU(6, 6) DUAL_GEGLU(6, 8)
 DUAL_GEGLU(8, 3) DUAL_GEGLU(8, 4) DUAL_GEGLU(8, 5) DUAL_GEGLU(8, 6) DUAL_GEGLU(8, 8)
 #undef DUAL_GEGLU
-#define X(TYPE, NAME) DUAL_GLU("affine_staged_" #NAME "_glu_dual32", GGML + TYPE, GGML + TYPE, false)
+#define X(TYPE, NAME)                                                         \
+  DUAL_GLU("affine_staged_" #NAME "_glu_dual32", GGML + TYPE, GGML + TYPE, GLU_BF16)          \
+  DUAL_GLU("affine_staged_" #NAME "_glu_dual32_geglu", GGML + TYPE, GGML + TYPE, GEGLU_FP32)  \
+  DUAL_GLU("affine_staged_" #NAME "_glu_dual32_softcap", GGML + TYPE, GGML + TYPE, GLU_SOFTCAP)
 QD_GGML_TYPES(X)
 #undef X
 #undef DUAL_GLU

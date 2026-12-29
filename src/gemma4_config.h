@@ -149,6 +149,10 @@ int gemma4_is_table(const char *name);
 // (language_model.mtp.*), which Quench does not run for Gemma.
 int gemma4_loads(const char *name);
 
+// Take input_table from the file when the table is in one of ggml's packed types.
+// Call it before the checks and sizes below.
+int gemma4_table_format(gemma4_config *c, const qd_checkpoint *ck, char *error, size_t error_size);
+
 // gemma4_bind_refs for the loaded tensors of a checkpoint index.
 int gemma4_validate_checkpoint(const gemma4_config *c, const qd_checkpoint *ck,
                                char *error, size_t error_size);

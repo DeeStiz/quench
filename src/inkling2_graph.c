@@ -1,6 +1,10 @@
 // Inkling-2 forward graph (src/inkling2_graph.h).
 #include "inkling2_graph.h"
 
+#include "affine_format.h"
+#include "expert_layer.h"
+#include "ggml_types.h"
+#include "gguf.h"
 #include "target_sampling.h"
 
 #include <math.h>
@@ -86,6 +90,94 @@ void ink_graph_configure(ink_graph *g, const ink_config *c) {
   }
 }
 
+static const qd_tensor *tensor(const qd_checkpoint *ck, const char *stem, const char *leaf) {
+  size_t n = strlen(stem);
+  for (uint32_t i = 0; i < qd_checkpoint_count(ck); ++i) {
+    const qd_tensor *t = qd_checkpoint_tensor(ck, i);
+    if (!strncmp(t->name, stem, n) && !strcmp(t->name + n, leaf))
+      return t;
+  }
+  return NULL;
+}
+
+// The type of an n x k matrix, or of one per expert: 0 when it isn't packed.
+static int packed_type(ink_graph *g, const qd_tensor *t, uint32_t experts, uint32_t k, uint32_t n,
+                       uint32_t *type) {
+  *type = 0;
+  if (!t || t->dtype < QD_TYPE_GGML)
+    return 0;
+  const uint64_t shape[] = {k, n, experts};
+  uint64_t bytes = 0;
+  if (qg_tensor_bytes(t->dtype - (uint32_t)QD_TYPE_GGML, experts ? 3u : 2u, shape, NULL, &bytes) ||
+      t->rank != (experts ? 3u : 2u) || t->bytes != bytes || !qd_affine_packed(t->dtype).bits)
+    return fail(g->error, sizeof g->error, "%s: Quench can't read %s in this shape", t->name,
+                qg_type_name(t->dtype - (uint32_t)QD_TYPE_GGML));
+  *type = t->dtype;
+  return 0;
+}
+
+int ink_graph_formats(ink_graph *g, const qd_checkpoint *ck) {
+#define MATRIX(NAME, FIELD) {NAME, offsetof(ink_layer, FIELD)}
+  static const struct {
+    const char *name;
+    size_t at;
+  } matrices[] = {
+      MATRIX("self_attn.q_proj", q_proj),       MATRIX("self_attn.k_proj", k_proj),
+      MATRIX("self_attn.v_proj", v_proj),       MATRIX("self_attn.r_proj", r_proj),
+      MATRIX("self_attn.gate_proj", gate_proj), MATRIX("self_attn.o_proj", o_proj),
+      MATRIX("self_attn.sink_proj", sink_proj),
+      MATRIX("self_attn.k_sconv.weight_proj", k_sconv_proj),
+      MATRIX("self_attn.v_sconv.weight_proj", v_sconv_proj)};
+#undef MATRIX
+  static const char experts[] = "language_model.model.layers.%u.mlp.switch_mlp.%s_proj";
+  char stem[160];
+  g->error[0] = 0;
+  const qd_tensor *embed = tensor(ck, "language_model.model.embed_tokens", ".weight");
+  if (!embed || embed->dtype == QD_TYPE_U32)
+    return 0;
+  const qd_tensor *head = tensor(ck, "language_model.lm_head", ".weight");
+  if (packed_type(g, embed, 0, g->hidden, g->vocab_size, &g->embed.type) ||
+      packed_type(g, head, 0, g->hidden, g->vocab_size, &g->lm_head.type))
+    return -1;
+  if (!g->embed.type || !g->lm_head.type)
+    return fail(g->error, sizeof g->error,
+                "Quench reads the vocabulary of Inkling-2 in 4 bits or in a packed GGUF type");
+  for (uint32_t i = 0; i < g->layers; ++i) {
+    ink_layer *l = &g->layer[i];
+    for (size_t j = 0; j < sizeof matrices / sizeof *matrices; ++j) {
+      ink_q4 *p = (ink_q4 *)((char *)l + matrices[j].at);
+      if (!p->n) // a sliding layer has no weight_proj
+        continue;
+      snprintf(stem, sizeof stem, "language_model.model.layers.%u.%s", i, matrices[j].name);
+      const qd_tensor *t = tensor(ck, stem, ".weight");
+      if (packed_type(g, t, 0, p->k, p->n, &p->type))
+        return -1;
+      if (t && t->dtype == QD_TYPE_BF16) {
+        if (t->rank != 2 || t->rows != p->n || t->columns != p->k)
+          return fail(g->error, sizeof g->error, "%s: unexpected shape", t->name);
+        p->type = QD_TYPE_BF16;
+      }
+    }
+    uint32_t up = 0;
+    snprintf(stem, sizeof stem, experts, i, "gate");
+    if (packed_type(g, tensor(ck, stem, ".weight"), g->n_experts, g->hidden, g->inter_size,
+                    &l->glu_type))
+      return -1;
+    l->scaled = tensor(ck, stem, ".weight_scale_2") != NULL;
+    snprintf(stem, sizeof stem, experts, i, "up");
+    if (packed_type(g, tensor(ck, stem, ".weight"), g->n_experts, g->hidden, g->inter_size, &up))
+      return -1;
+    snprintf(stem, sizeof stem, experts, i, "down");
+    if (packed_type(g, tensor(ck, stem, ".weight"), g->n_experts, g->inter_size, g->hidden,
+                    &l->down_type))
+      return -1;
+    if (!l->glu_type || up != l->glu_type || !l->down_type ||
+        l->scaled != (tensor(ck, stem, ".weight_scale_2") != NULL))
+      return fail(g->error, sizeof g->error, "layer %u: Quench can't read these experts", i);
+  }
+  return 0;
+}
+
 uint32_t ink_graph_parts(uint32_t start, uint32_t rows) {
   uint32_t tot = start + rows;
   if (rows > 8 || tot <= 256u)
@@ -130,6 +222,41 @@ static uint32_t tile_rows(uint32_t rows) {
   return rows <= 8 ? rows : ((rows + 31u) & ~31u);
 }
 
+static void emit_op(ink_builder *b, const qd_op *op, uint32_t x, const ink_q4 *pr, uint32_t y) {
+  ink_emit(b, op->kernel, B(x, pr->w, pr->s, pr->b, y), 5, op->params, 6, op->groups[0],
+           op->groups[1], op->groups[2], op->width);
+}
+
+// A matrix of a GGUF file. Up to eight rows, a row's result doesn't depend on the others.
+static void emit_stored(ink_builder *b, uint32_t x, const ink_q4 *pr, uint32_t rows,
+                        float softcap, uint32_t y) {
+  if (pr->type == QD_TYPE_BF16) {
+    EMIT(b, "quant_bf16_linear_small", B(x, pr->w, y), P(pr->k, pr->n, rows),
+         (pr->n + 7u) / 8u, (rows + 7u) / 8u, 1, 128);
+    return;
+  }
+  // The head leaves out the IDs that pad the vocabulary.
+  uint32_t n = (pr->n + 63u) & ~63u;
+  qd_op op = {0};
+  if (qd_affine_select(qd_affine_packed(pr->type), pr->k, n, rows,
+                       rows <= 8 ? QD_PROJECT_EXACT : QD_PROJECT_DEFAULT, &op) ||
+      (n != pr->n && rows > 8)) {
+    fail(b->g->error, sizeof b->g->error, "no Inkling2 kernel for a %u x %u matrix of type %u",
+         pr->n, pr->k, pr->type - QD_TYPE_GGML);
+    b->failed = 1;
+    return;
+  }
+  if (n != pr->n) {
+    uint32_t columns = n / op.groups[0];
+    op.params[1] = pr->n;
+    op.groups[0] = (pr->n + columns - 1u) / columns;
+  }
+  emit_op(b, &op, x, pr, y);
+  if (softcap != 0.0f)
+    EMIT(b, "ink_softcap", B(y), P(rows * pr->n, f32_bits(softcap)), (rows * pr->n + 255u) / 256u,
+         1, 1, 256);
+}
+
 static uint32_t emit_q4(ink_builder *b, uint32_t x, const ink_q4 *pr,
                         uint32_t rows, float softcap, uint32_t dst) {
   ink_graph *g = b->g;
@@ -139,7 +266,9 @@ static uint32_t emit_q4(ink_builder *b, uint32_t x, const ink_q4 *pr,
     b->failed = 1;
     return 0;
   }
-  if (rows <= 8) {
+  if (pr->type) {
+    emit_stored(b, x, pr, rows, softcap, y);
+  } else if (rows <= 8) {
     if (pr->n > 8192u && pr->k % 64u == 0) {
       // Coalesced 4-SG exact-code NAX Q4 GEMM for wide vocab projections
       // (lm_head: 6251 TGs, identical reduction across R=1..8 -> bit-exact + 10x faster!).
@@ -168,6 +297,44 @@ static uint32_t emit_q4(ink_builder *b, uint32_t x, const ink_q4 *pr,
          32);
   }
   return y;
+}
+
+// out = the packed experts ids [rows, top_k] of x by their weights.
+static void emit_packed_experts(ink_builder *b, const ink_layer *l, uint32_t x, uint32_t ids,
+                                uint32_t weights, uint32_t rows, uint32_t out) {
+  ink_graph *g = b->g;
+  uint32_t H = g->hidden, F = g->inter_size, slots = rows * g->top_k;
+  qd_graph q = {b->ops, b->count, b->max, b->failed, g->error, sizeof g->error};
+  if (rows <= 8) {
+    uint32_t mid = scratch_alloc(g, (uint64_t)slots * F * 2);
+    const qd_expert_scales scales = {l->scaled, l->gs2, l->ds2};
+    qd_expert_packed_rows(&q, (qd_matrix){l->gw, l->gw, l->gw, l->glu_type, 64},
+                          (qd_matrix){l->uw, l->uw, l->uw, l->glu_type, 64},
+                          (qd_matrix){l->dw, l->dw, l->dw, l->down_type, 64}, &scales, x, ids,
+                          weights, mid, out, H, F, g->top_k, rows);
+  } else {
+#define X(TYPE, NAME) [TYPE] = {"affine_staged_" #NAME "_glu_dual32_softcap", "affine_staged_" #NAME},
+    static const struct {
+      const char *glu, *down;
+    } kernels[] = {QD_GGML_TYPES(X)};
+#undef X
+    uint32_t cap = qd_expert_rows(slots, g->n_experts), runs = qd_expert_runs(slots, g->n_experts);
+    uint32_t pos = scratch_alloc(g, (uint64_t)slots * 4), owner = scratch_alloc(g, cap / 16u * 4u);
+    uint32_t starts = scratch_alloc(g, (runs + 1u) * 4u), source = scratch_alloc(g, (uint64_t)cap * 4);
+    uint32_t mid = scratch_alloc(g, (uint64_t)cap * F * 2), y = scratch_alloc(g, (uint64_t)cap * H * 2);
+    qd_expert_plan(&q, ids, pos, owner, starts, source, slots, g->n_experts, g->top_k);
+    // ink_graph_formats knows both types. Without scales the kernel reads no factors.
+    qd_emit(&q, kernels[l->glu_type - QD_TYPE_GGML].glu,
+            B(x, l->gw, l->scaled ? l->gs2 : l->gw, l->gw, mid, owner, starts, l->uw,
+              l->scaled ? l->ds2 : l->uw, l->uw, source),
+            11, P(H, F, cap, 64, 2, (uint32_t)l->scaled), 6, F / 32u, runs, 1, 128);
+    qd_emit(&q, kernels[l->down_type - QD_TYPE_GGML].down,
+            B(mid, l->dw, l->dw, l->dw, y, owner, starts), 7, P(F, H, cap, 64, 2, 1), 6, H / 64u,
+            runs, 1, 128);
+    qd_expert_combine(&q, y, pos, weights, out, H, g->top_k, rows);
+  }
+  b->count = q.count;
+  b->failed = q.failed;
 }
 
 // dspark_flags: bit0=capture taps, bit1=commit immediately (prefill), bit2=skip local layers.
@@ -203,9 +370,19 @@ int ink_graph_forward(ink_graph *g, uint32_t start_pos, uint32_t rows,
 
   // 1. Embedding + embed_norm -> x_a
   uint32_t cur_x = x_a;
-  EMIT(&b, "ink_embed_q4_norm",
-       B(g->io_ids, g->embed.w, g->embed.s, g->embed.b, g->embed_norm, cur_x),
-       P(H, 64, eps_u), 1, rows, 1, 256);
+  if (g->embed.type) {
+    qd_op op = {0};
+    uint32_t raw = scratch_alloc(g, (uint64_t)padded * H * 2);
+    if (qd_affine_embed(qd_affine_packed(g->embed.type), H, rows, 0.0f, &op))
+      return fail(g->error, sizeof g->error, "no Inkling2 kernel for embeddings of type %u",
+                  g->embed.type - QD_TYPE_GGML);
+    emit_op(&b, &op, g->io_ids, &g->embed, raw);
+    EMIT(&b, "ink_rmsnorm", B(raw, g->embed_norm, cur_x), P(H, eps_u, 0, 0), 1, rows, 1, 256);
+  } else {
+    EMIT(&b, "ink_embed_q4_norm",
+         B(g->io_ids, g->embed.w, g->embed.s, g->embed.b, g->embed_norm, cur_x),
+         P(H, 64, eps_u), 1, rows, 1, 256);
+  }
 
   uint32_t n_blocks = 0;
   int has_prev = 0;
@@ -254,10 +431,11 @@ int ink_graph_forward(ink_graph *g, uint32_t start_pos, uint32_t rows,
     uint32_t messages = 0;
     if (use_msg) {
       messages = scratch_alloc(g, (uint64_t)4u * rows * H * 4);
-      uint32_t q_off = (lidx - g->core_start) * 4u * H;
+      uint32_t queries = g->layer_queries ? l->message_queries : g->message_queries;
+      uint32_t q_off = g->layer_queries ? 0u : (lidx - g->core_start) * 4u * H;
       // prev_blk (1 block, stride=padded) + prev_hid (BF16 partial) -> 4 FP32 messages
       EMIT(&b, "ink_attn_res",
-           B(prev_blk, prev_hid, g->message_queries, messages),
+           B(prev_blk, prev_hid, queries, messages),
            P(H, 1, 4, rows, padded, q_off, 0, 0), 1, rows, 1, 256);
     }
 
@@ -468,9 +646,12 @@ int ink_graph_forward(ink_graph *g, uint32_t start_pos, uint32_t rows,
     EMIT(&b, "ink_moe_route_topk", B(r_logits, l->router_bias, tk_ids, tk_wts),
          P(g->n_experts, g->top_k, rscale_u), 1, rows, 1, 128);
 
-    uint32_t mid = scratch_alloc(g, (uint64_t)rows * g->top_k * g->inter_size * 2);
+    uint32_t mid =
+        l->glu_type ? 0 : scratch_alloc(g, (uint64_t)rows * g->top_k * g->inter_size * 2);
     uint32_t moe_out = scratch_alloc(g, (uint64_t)padded * H * 2);
-    if (rows == 1u) {
+    if (l->glu_type) {
+      emit_packed_experts(&b, l, mlp_in, tk_ids, tk_wts, rows, moe_out);
+    } else if (rows == 1u) {
       // Shared parallel 8-expert 0%-idle-lane single-token MoE (16-lane NVFP4
       // GLU, 8-lane NVFP4 down & MXFP8; 36 KiB slot_out stays L2-resident!).
       uint32_t slot_out = scratch_alloc(g, (uint64_t)g->top_k * H * 2u);

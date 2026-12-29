@@ -1,5 +1,6 @@
 // Gemma 4 E2B and E4B per-layer inputs; see gemma4_table.h.
 #include "gemma4_table.h"
+#include "gguf.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -14,6 +15,13 @@ void gemma4_table_strides(const gemma4_config *c, size_t stride[GEMMA4_TABLE_PAR
   memset(stride, 0, GEMMA4_TABLE_PARTS * sizeof *stride);
   if (!width || !c->input_table.group)
     return;
+  if (c->input_table.bits >= QD_TYPE_GGML) { // the blocks hold the scales
+    uint64_t bytes = 0;
+    if (!qg_tensor_bytes(c->input_table.bits - (uint32_t)QD_TYPE_GGML, 1,
+                         (const uint64_t[]){width}, NULL, &bytes))
+      stride[0] = (size_t)bytes;
+    return;
+  }
   stride[0] = (size_t)qd_affine_words(c->input_table, width) * 4u;
   stride[1] = stride[2] = (size_t)qd_affine_groups(c->input_table, width) * 2u;
 }
@@ -25,6 +33,8 @@ int gemma4_table_open(gemma4_table *t, const gemma4_config *c, const qd_checkpoi
   gemma4_table_strides(c, t->stride);
   size_t page = (size_t)sysconf(_SC_PAGESIZE);
   for (int p = 0; p < GEMMA4_TABLE_PARTS; ++p) {
+    if (p && !t->stride[p])
+      continue;
     char name[96];
     snprintf(name, sizeof name, GEMMA4_TABLE_NAME ".%s", leaves[p]);
     const qd_tensor *x = NULL;

@@ -2,6 +2,7 @@
 // Unified, 26B-A4B MoE, 31B Dense, E2B and E4B layouts in every matrix format, and what
 // a file that Quench cannot read is told.
 #include "../src/gemma4_table.h"
+#include "../src/gguf.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -152,6 +153,15 @@ static void add(file *f, const char *name, uint8_t dtype, uint32_t rank, uint64_
 static void add_matrix(file *f, const char *module, uint32_t experts, uint32_t k, uint32_t n,
                        uint32_t bits) {
   static const char *const parts[] = {".biases", ".scales", ".weight"};
+  if (bits >= QD_TYPE_GGML) { // one tensor of a GGUF file
+    char name[112];
+    snprintf(name, sizeof name, "%s.weight", module);
+    add(f, name, (uint8_t)bits, experts ? 3 : 2, experts ? experts : n, experts ? n : k, k);
+    assert(!qg_tensor_bytes(bits - (uint32_t)QD_TYPE_GGML, 1,
+                            (const uint64_t[]){(uint64_t)(experts ? experts : 1) * n * k}, NULL,
+                            &f->refs[f->count - 1].bytes));
+    return;
+  }
   for (int i = 0; i < 3; i++) {
     char name[112];
     uint64_t columns = i == 2 ? (uint64_t)k * bits / 32 : k / 64;
@@ -493,6 +503,50 @@ static void test_formats(void) {
   free(roles);
 }
 
+// GGUF: any matrix is packed or 8-bit affine, whatever config.json says.
+static void test_packed(void) {
+  static const release *const all[] = {&dense12, &moe26, &dense31, &e2b, &e4b};
+  gemma4_roles *roles = calloc(1, sizeof *roles);
+  assert(roles);
+  table = 0; // gemma4_table_format has its type
+  for (size_t r = 0; r < sizeof all / sizeof *all; r++) {
+    const gemma4_config c = parse(all[r], "{\"bits\":8,\"group_size\":64}");
+    gemma4_config file_c = c;
+    const uint32_t q4 = QD_TYPE_GGML + QG_TYPE_Q4_K, q6 = QD_TYPE_GGML + QG_TYPE_Q6_K;
+    file_c.embed.bits = file_c.input_proj.bits = file_c.input_table.bits = (uint8_t)q6;
+    for (uint32_t i = 0; i < all[r]->layers; i++)
+      for (int m = 0; m < GEMMA4_MATRICES; m++)
+        if (m != GEMMA4_ROUTER && m != GEMMA4_INPUT_PROJ) // stays affine, as from BF16
+          file_c.formats[i][m].bits = (uint8_t)(m == GEMMA4_V ? q6 : q4);
+    // Rows of 2,112 and 704 have no whole blocks of 256.
+    const uint32_t q4_0 = QD_TYPE_GGML + QG_TYPE_Q4_0;
+    for (uint32_t i = 0; all[r]->moe && i < all[r]->layers; i++)
+      file_c.formats[i][GEMMA4_DOWN].bits = file_c.formats[i][GEMMA4_EXPERT_DOWN].bits = (uint8_t)q4_0;
+    file *f = layout(all[r], &file_c, all[r]->moe);
+    if (bind(&c, f, 1, roles))
+      fprintf(stderr, "%s\n", error);
+    assert(!error[0]);
+    assert(roles->table.bits == q6 && roles->table.weight == roles->table.scales);
+    const gemma4_layer *l = &roles->layers[0];
+    assert(l->q.bits == q4 && l->v.bits == q6 && l->q.weight && l->q.weight == l->q.biases);
+    assert(!all[r]->moe || (l->moe.gate.bits == q4 && l->moe.down.bits == q4_0));
+    assert(!all[r]->shared || l->input_proj.bits == 8);
+
+    // A type without kernels, and the wrong size.
+    gemma4_tensor_ref *q = ref(f, "language_model.model.layers.2.self_attn.q_proj.weight"), kept = *q;
+    q->bytes--;
+    assert(bind(&c, f, 1, NULL) == -1 && strstr(error, "expected"));
+    *q = kept;
+    q->cols /= 2;
+    assert(bind(&c, f, 1, NULL) == -1 && strstr(error, "layers.2.self_attn.q_proj.weight is Q4_K"));
+    *q = kept;
+    assert(!bind(&c, f, 1, NULL));
+    free(f);
+  }
+  table = 1;
+  free(roles);
+}
+
 static void test_refusals(void) {
   const char *const affine = "{\"bits\":4,\"group_size\":64,\"mode\":\"affine\"}";
   gemma4_config c;
@@ -604,6 +658,7 @@ int main(int argc, char **argv) {
   test_small();
   test_table();
   test_formats();
+  test_packed();
   test_refusals();
   char path[128];
   snprintf(path, sizeof path, "%s/config.json", dir);

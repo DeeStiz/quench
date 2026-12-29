@@ -189,6 +189,16 @@ int qt_load_vocab_merges(qt_tokenizer *t, const char *directory, char *error,
   return load_root(t, root, directory, error, size);
 }
 
+// The same for Gemma 4's BPE, whose words end with their space (gemma_layout).
+static json_t *gemma_bpe(json_t *vocab, json_t *merges, json_t *added) {
+  return json_pack("{s:{s:s,s:{s:s},s:s},s:{s:s,s:{s:s},s:s,s:b},s:{s:s,s:b,s:o,s:o},s:o}",
+                   "normalizer", "type", "Replace", "pattern", "String", " ", "content", "▁",
+                   "pre_tokenizer", "type", "Split", "pattern", "String", " ", "behavior",
+                   "MergedWithPrevious", "invert", 0,
+                   "model", "type", "BPE", "byte_fallback", 1, "vocab", vocab, "merges", merges,
+                   "added_tokens", added);
+}
+
 // What tokenizer.ggml.pre says about a ByteLevel BPE: the rest is in the file.
 static const struct {
   const char *pre, *split;
@@ -197,7 +207,8 @@ static const struct {
     {"qwen2", k_letters, 1, 0},
     {"qwen35", k_marks, 1, 0},
     {"qwen4", k_marks, 0, 1},
-    {"llama4", k_cased, 0, 1}, // as in Muse Glimmer's tokenizer.json
+    {"llama4", k_cased, 0, 1},   // as in Muse Glimmer's tokenizer.json
+    {"inkling2", k_cased, 0, 1}, // as in Inkling-2's, and in some Muse Glimmer files
     {"tekken", k_tekken, 0, 1},
     {"pixtral", k_tekken, 0, 1},
 };
@@ -206,7 +217,7 @@ typedef struct {
   json_t *vocab, *added;
   const char **text; // by ID, owned by vocab or added
   uint64_t count;
-  int tekken;
+  int tekken, gemma;
 } gguf_tokens;
 
 static int add_text(void *context, uint64_t id, const qg_kv *value) {
@@ -231,12 +242,14 @@ static int sort_out(void *context, uint64_t id, const qg_kv *type) {
     return -1;
   if (v->tekken && type->val.i64 != NORMAL && type->val.i64 != CONTROL)
     return -1;
-  int whole = type->val.i64 == CONTROL || type->val.i64 == USER_DEFINED;
+  // Some Gemma files call <eos> a normal token.
+  int whole = type->val.i64 == CONTROL || type->val.i64 == USER_DEFINED ||
+              (v->gemma && !strcmp(v->text[id], "<eos>"));
   if (whole && json_array_append_new(v->added, json_pack("{s:I,s:s}", "id", (json_int_t)id,
                                                          "content", v->text[id])))
     return -1;
-  if (v->tekken)
-    return 0; // Tekken counts the leading control IDs in the vocabulary.
+  if (v->tekken || v->gemma)
+    return 0; // These count the control IDs in the vocabulary.
   return whole || type->val.i64 == UNUSED ? json_object_del(v->vocab, v->text[id]) : 0;
 }
 
@@ -255,15 +268,12 @@ int qt_load_gguf(qt_tokenizer *t, const char *directory, char *error, size_t siz
   const qg_kv *types = qg_find_kv(g, "tokenizer.ggml.token_type");
   const char *kind = model && model->type == QG_META_STRING ? model->val.str : "";
   const char *rules = pre && pre->type == QG_META_STRING ? pre->val.str : "";
-  // Some Muse Glimmer GGUFs label the same split rules as inkling2.
-  const char *arch = qg_architecture(g);
-  const char *lookup =
-      arch && !strcmp(arch, "muse-glimmer") && !strcmp(rules, "inkling2") ? "llama4" : rules;
   size_t i = 0, n = sizeof k_pre / sizeof *k_pre;
-  while (i < n && strcmp(lookup, k_pre[i].pre))
+  while (i < n && strcmp(rules, k_pre[i].pre))
     ++i;
-  int tekken = t->quirks & QD_TOK_TEKKEN;
-  if (strcmp(kind, "gpt2") || (tekken ? strcmp(rules, "tekken-num3") : i == n) ||
+  int tekken = t->quirks & QD_TOK_TEKKEN, gemma = (qt_quirks(t) & QD_TOK_GEMMA_BPE) != 0;
+  if (strcmp(kind, gemma ? "gemma4" : "gpt2") ||
+      (tekken ? strcmp(rules, "tekken-num3") : !gemma && i == n) ||
       !tokens || tokens->array_len > QT_MAX_VOCAB) {
     int status = qt_fail(error, size, "%s: unsupported GGUF tokenizer '%s' with rules '%s'",
                          directory, kind, rules);
@@ -271,7 +281,7 @@ int qt_load_gguf(qt_tokenizer *t, const char *directory, char *error, size_t siz
     return status;
   }
   gguf_tokens v = {json_object(), json_array(), calloc(tokens->array_len + 1, sizeof *v.text),
-                   tokens->array_len, tekken};
+                   tokens->array_len, tekken, gemma};
   // In tekken-num3 a token's ID already gives its rank. GGUF's pair list
   // isn't used by the Tekken pre-tokenizer or the rank-based merge.
   json_t *merges = tekken ? NULL : json_array();
@@ -290,8 +300,9 @@ int qt_load_gguf(qt_tokenizer *t, const char *directory, char *error, size_t siz
     json_decref(v.added);
     return status;
   }
-  json_t *root = byte_level_bpe(v.vocab, merges, v.added, k_pre[i].split, k_pre[i].nfc,
-                                k_pre[i].ignore_merges);
+  json_t *root = gemma ? gemma_bpe(v.vocab, merges, v.added)
+                       : byte_level_bpe(v.vocab, merges, v.added, k_pre[i].split, k_pre[i].nfc,
+                                        k_pre[i].ignore_merges);
   if (!root)
     return qt_fail(error, size, "%s: cannot read the GGUF tokenizer", directory);
   return load_root(t, root, directory, error, size);

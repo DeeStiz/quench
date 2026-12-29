@@ -288,7 +288,7 @@ static void check_gguf(enum gguf_case which, const char *why) {
   tensor(&w, "blk.0.ffn_gate_inp.weight", QG_TYPE_F32, H, E, NULL, H * E * 4);
   bank_tensor(&w, "blk.0.ffn_gate_exps.weight", QG_TYPE_Q4_0, H, F, E, NULL, E * F * H / 32 * 18);
   bank_tensor(&w, "blk.0.ffn_down_exps.weight", QG_TYPE_Q8_0, F, H, E, NULL, E * H * F / 32 * 34);
-  uint32_t up = which == MISMATCH ? QG_TYPE_Q8_0 : which == UNSUPPORTED ? QG_TYPE_Q4_1 : QG_TYPE_Q4_0;
+  uint32_t up = which == MISMATCH ? QG_TYPE_Q8_0 : which == UNSUPPORTED ? QG_TYPE_Q8_1 : QG_TYPE_Q4_0;
   uint64_t shape[] = {which == WRONG_WIDTH ? H / 2 : H, which == WRONG_AXES ? E : F,
                       which == WRONG_AXES ? F : E};
   uint64_t bytes;

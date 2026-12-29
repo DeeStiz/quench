@@ -16,7 +16,7 @@
 static const qd_gguf_family *const k_families[] = {
     &qd_gguf_qwen3, &qd_gguf_qwen3moe, &qd_gguf_qwen35, &qd_gguf_qwen35moe,
     &qd_gguf_qwen3next, &qd_gguf_qwen4, &qd_gguf_muse_glimmer, &qd_gguf_nemochonk,
-    &qd_gguf_nemotron_h_moe};
+    &qd_gguf_nemotron_h_moe, &qd_gguf_gemma4, &qd_gguf_inkling2};
 
 static int fail(char *error, size_t size, const char *format, ...) {
   if (size) {
@@ -34,6 +34,13 @@ static const qd_gguf_family *family_of(const qg_file *g) {
     if (!strcmp(name, k_families[i]->architecture))
       return k_families[i];
   return NULL;
+}
+
+static int unknown_family(const qg_file *g, char *error, size_t size) {
+  const char *name = qg_architecture(g) ? qg_architecture(g) : "";
+  // Early conversions of Inkling-2 have this name and another layout.
+  return fail(error, size, "Quench can't run the GGUF architecture '%s'%s", name,
+              strcmp(name, "inkling2") ? "" : "; newer files of this model have 'inkling2_loop'");
 }
 
 // ---- Files ------------------------------------------------------------------
@@ -220,25 +227,39 @@ int qd_gguf_tensor(const qg_file *g, const char *name, uint64_t *rows) {
   return with_tensor(g, name, 0, take_rows, rows);
 }
 
-static int take_constant(void *value, const qg_file *g, const qg_tensor *t) {
-  float all[4096];
-  if (t->type != QG_TYPE_F32 || !t->elements || t->elements > sizeof all / sizeof *all)
+typedef struct {
+  float *out;
+  uint64_t max;
+} floats;
+
+static int take_floats(void *context, const qg_file *g, const qg_tensor *t) {
+  floats *to = context;
+  if (t->type != QG_TYPE_F32 || !t->elements || t->elements > to->max)
     return -1;
   int fd = open(qg_path(g), O_RDONLY | O_CLOEXEC);
-  ssize_t got = fd < 0 ? -1 : pread(fd, all, t->bytes, (off_t)(qg_data_offset(g) + t->offset));
+  ssize_t got = fd < 0 ? -1 : pread(fd, to->out, t->bytes, (off_t)(qg_data_offset(g) + t->offset));
   if (fd >= 0)
     close(fd);
   if (got < 0 || (uint64_t)got != t->bytes)
     return -1;
-  for (uint64_t i = 1; i < t->elements; ++i)
-    if (all[i] != all[0])
-      return -1;
-  *(float *)value = all[0];
+  to->max = t->elements;
   return 0;
 }
 
+uint64_t qd_gguf_floats(const qg_file *g, const char *name, float *out, uint64_t max) {
+  floats to = {out, max};
+  return with_tensor(g, name, -1, take_floats, &to) ? 0 : to.max;
+}
+
 int qd_gguf_constant(const qg_file *g, const char *name, float *value) {
-  return with_tensor(g, name, -1, take_constant, value);
+  float all[4096];
+  uint64_t n = qd_gguf_floats(g, name, all, sizeof all / sizeof *all);
+  for (uint64_t i = 1; i < n; ++i)
+    if (all[i] != all[0])
+      return -1;
+  if (n)
+    *value = all[0];
+  return n ? 0 : -1;
 }
 
 int qd_gguf_settings(json_t *config, const qg_file *g, const qd_gguf_setting *list) {
@@ -333,8 +354,7 @@ json_t *qd_load_model_json(const char *path, size_t flags, json_error_t *error) 
   json_t *made = NULL;
   qg_file *g = qd_gguf_open(directory, why, sizeof why);
   if (g && !family_of(g))
-    fail(why, sizeof why, "Quench can't run the GGUF architecture '%s'",
-         qg_architecture(g) ? qg_architecture(g) : "");
+    unknown_family(g, why, sizeof why);
   else if (g && !(made = make(g)))
     fail(why, sizeof why, "cannot read the settings of %s", file);
   qg_close(g);
@@ -415,14 +435,25 @@ static int append_affine(lister *l, const char *name, qd_tensor made, const qd_s
   return 0;
 }
 
+static source *find(const lister *l, char *name) {
+  const qg_tensor key = {.name = name};
+  const source wanted = {.tensor = &key};
+  return bsearch(&wanted, l->sources, l->source_count, sizeof wanted, by_name);
+}
+
+static source *find_in(const lister *l, const char *prefix, const char *layer, const char *from) {
+  char name[256];
+  snprintf(name, sizeof name, "%s%s%s", prefix, layer, from);
+  return find(l, name);
+}
+
 static int add(lister *l, const char *prefix, const char *layer, const qd_gguf_name *n,
                const char *to_prefix, const char *to_layer) {
   char name[256];
   snprintf(name, sizeof name, "%s%s%s", prefix, layer, n->from);
-  const qg_tensor key = {.name = name};
-  const source wanted = {.tensor = &key};
-  source *s = bsearch(&wanted, l->sources, l->source_count, sizeof *s, by_name);
-  if (!s)
+  source *s = find(l, name);
+  if (!s || (n->with && !find_in(l, prefix, layer, n->with)) ||
+      (n->without && find_in(l, prefix, layer, n->without)))
     return 0;
   const qg_tensor *t = s->tensor;
   int one_row = (n->change & QD_GGUF_ONE_ROW) != 0, last_axis = (n->change & QD_GGUF_LAST_AXIS) != 0;
@@ -430,7 +461,7 @@ static int add(lister *l, const char *prefix, const char *layer, const qd_gguf_n
   uint64_t all = one_row ? 1 : t->shape[t->dims - 1], rows = n->rows ? n->rows : all;
   uint64_t row_values = t->elements / all, row_bytes = t->bytes / all, unit = 0;
   uint32_t rank = t->dims + (uint32_t)(one_row || last_axis);
-  if (n->first + rows > all || (half && (rank != 2 || row_values % 2)) ||
+  if (n->first + rows > all || (half && (rank < 2 || row_values % 2 || (rank == 3 && t->shape[1] % 2))) ||
       qg_type_geometry(t->type, &unit, NULL) || row_values / (half ? 2 : 1) % unit)
     return fail(l->error, l->size, "%s: unexpected shape", name);
   if (half)
@@ -444,11 +475,15 @@ static int add(lister *l, const char *prefix, const char *layer, const qd_gguf_n
     return fail(l->error, l->size, "%s: expected F32", name);
   uint8_t dtype = keep_f32 ? QD_TYPE_F32 : dtype_of(t->type);
   uint64_t bytes = dtype == QD_TYPE_BF16 ? 2 * rows * row_values : rows * row_bytes / (half ? 2 : 1);
+  if (rank == 3 && dtype < QD_TYPE_GGML && n->change & QD_GGUF_IN_PLACE)
+    return fail(l->error, l->size, "%s isn't quantized; Quench reads experts in packed types only",
+                name);
   snprintf(name, sizeof name, "%s%s%s", to_prefix, to_layer, n->to);
   qd_gguf_listing *out = l->out;
   const uint64_t offset = s->data + t->offset + n->first * row_bytes, stored = rows * row_bytes;
 
-  const int affine = n->group && (n->change & QD_GGUF_AFFINE || dtype >= QD_TYPE_GGML) &&
+  const int packed = dtype >= QD_TYPE_GGML, keep = (n->change & QD_GGUF_IN_PLACE) != 0;
+  const int affine = n->group && (n->change & QD_GGUF_AFFINE || packed != keep) &&
                      rank == 2 && row_values % n->group == 0 && qd_ggml_unpacks(t->type);
   uint32_t change = n->change & ~(uint32_t)(QD_GGUF_ONE_ROW | QD_GGUF_LAST_AXIS |
                                              QD_GGUF_AFFINE | QD_GGUF_IN_PLACE);
@@ -487,7 +522,14 @@ static int add(lister *l, const char *prefix, const char *layer, const qd_gguf_n
                     .in_place = dtype >= QD_TYPE_GGML && n->change & QD_GGUF_IN_PLACE &&
                                 qd_ggml_unpacks(t->type),
                     .columns = t->dims > 2 ? t->shape[t->dims - 2] : rank > 1 ? row_values : 0};
+  if (half && t->dims == 3)
+    made.columns /= 2;
   qd_stored how = {{offset, 0}, {stored, 0}, t->type, l->groups, l->heads, change, 0, 0};
+  if (change & QD_GGUF_TRANSPOSED) {
+    if (rank != 2 || dtype != QD_TYPE_BF16)
+      return fail(l->error, l->size, "%s: unexpected shape or type", name);
+    made.rows = row_values, made.columns = rows;
+  }
   if (change & QD_GGUF_MIX) {
     if (rank != 2 || rows != 3 || row_values != 3)
       return fail(l->error, l->size, "%s: expected a 3 x 3 retention matrix", name);
@@ -558,8 +600,7 @@ int qd_gguf_list(const char *directory, qd_gguf_listing *out, char *error, size_
   if (!opened || !(out->files = calloc(parts, sizeof *out->files)))
     status = fail(error, size, "out of memory");
   else if (!f)
-    status = fail(error, size, "%s: Quench can't run the GGUF architecture '%s'", file,
-                  qg_architecture(first) ? qg_architecture(first) : "");
+    status = unknown_family(first, error, size);
   else if (!layers || layers > 1024 || drafts >= layers || (drafts && !f->draft_layers))
     status = fail(error, size, "%s: unexpected number of layers", file);
   if (opened)

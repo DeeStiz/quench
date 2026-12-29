@@ -289,6 +289,8 @@ typedef struct {
 } layout;
 
 static const char *type_name(uint8_t dtype) {
+  if (dtype >= QD_TYPE_GGML)
+    return qg_type_name(dtype - (uint32_t)QD_TYPE_GGML);
   switch (dtype) {
   case QD_TYPE_BF16: return "BF16";
   case QD_TYPE_U32: return "U32";
@@ -369,10 +371,39 @@ static int bind_vector(binder *b, const char *prefix, const char *name,
   return bind(b, module, "", (layout){1, QD_TYPE_BF16, {count}}, NULL, out);
 }
 
+// The same matrix in one of ggml's packed types, whose blocks hold the scales.
+static int bind_packed(binder *b, const gemma4_tensor_ref *r, uint32_t experts, uint32_t k,
+                       uint32_t n, qd_matrix *m) {
+  const uint64_t shape[] = {k, n, experts};
+  uint32_t rank = experts ? 3u : 2u;
+  uint64_t bytes = 0;
+  layout got = ref_layout(r);
+  char text[96];
+  if (r->rank != rank || r->rows != (experts ? experts : n) || r->cols != (experts ? n : k) ||
+      qg_tensor_bytes(r->dtype - (uint32_t)QD_TYPE_GGML, rank, shape, NULL, &bytes) ||
+      r->bytes != bytes)
+    return fail(b->error, b->error_size, "%s is %s; expected %u outputs of %u inputs", r->name,
+                layout_text(text, &got), n, k);
+  qd_affine f = qd_affine_packed(r->dtype);
+  if (!f.bits)
+    return fail(b->error, b->error_size, "%s: Quench has no kernels for %s", r->name,
+                type_name(r->dtype));
+  if (b->bound && r->remainder)
+    return fail(b->error, b->error_size, "%s is not aligned", r->name);
+  b->used[r - b->refs] = 1;
+  *m = (qd_matrix){r->handle, r->handle, r->handle, f.bits, f.group};
+  return 0;
+}
+
 // The three tensors of an n x k matrix, or of one per expert.
 static int bind_matrix(binder *b, const char *module, uint32_t experts,
                        uint32_t k, uint32_t n, qd_affine f, qd_matrix *m) {
   uint64_t words = qd_affine_words(f, k), groups = qd_affine_groups(f, k);
+  char name[224];
+  snprintf(name, sizeof name, "%s.weight", module);
+  const gemma4_tensor_ref *r = find(b, name);
+  if (r && r->dtype >= QD_TYPE_GGML)
+    return bind_packed(b, r, experts, k, n, m);
 #define LAYOUT(TYPE, COLUMNS)                                                  \
   (experts ? (layout){3, TYPE, {experts, n, COLUMNS}}                          \
            : (layout){2, TYPE, {n, COLUMNS}})
@@ -531,7 +562,8 @@ int gemma4_bind_refs(const gemma4_config *c, const gemma4_tensor_ref *in_refs,
          bind_vector(&b, "language_model.model.",
                      "per_layer_projection_norm.weight", c->layer_inputs,
                      &roles->input_norm);
-  // The table is checked in the index and never bound.
+  // The table is checked in the index and never bound. In a GGUF file it can have
+  // another type than the other matrices (gemma4_table_format).
   qd_matrix unbound;
   if (!rc && c->layer_inputs && !bound)
     rc = bind_matrix(&b, GEMMA4_TABLE_NAME, 0, c->layers * c->layer_inputs,
@@ -558,6 +590,21 @@ int gemma4_is_table(const char *name) {
 int gemma4_loads(const char *name) {
   static const char draft[] = "language_model.mtp.";
   return strncmp(name, draft, sizeof draft - 1) != 0 && !gemma4_is_table(name);
+}
+
+int gemma4_table_format(gemma4_config *c, const qd_checkpoint *ck, char *error, size_t error_size) {
+  for (uint32_t i = 0; c->layer_inputs && i < qd_checkpoint_count(ck); i++) {
+    const qd_tensor *t = qd_checkpoint_tensor(ck, i);
+    if (strcmp(t->name, GEMMA4_TABLE_NAME ".weight"))
+      continue;
+    if (t->dtype == QD_TYPE_BF16)
+      return fail(error, error_size,
+                  "%s isn't quantized; Quench reads the per-layer inputs from quantized files only",
+                  t->name);
+    if (t->dtype >= QD_TYPE_GGML)
+      c->input_table = qd_affine_packed(t->dtype);
+  }
+  return 0;
 }
 
 int gemma4_validate_checkpoint(const gemma4_config *c, const qd_checkpoint *ck,

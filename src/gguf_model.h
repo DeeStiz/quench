@@ -21,12 +21,14 @@ enum {
   QD_GGUF_HEAD_ROWS = 4,
   QD_GGUF_HEAD_LAST_ROWS = 8,
   QD_GGUF_HEAD_COLUMNS = 16,
-  QD_GGUF_LEFT = 32, QD_GGUF_RIGHT = 64, // half of each row
+  // Half of each row. In a bank with a matrix per expert, half of each one's rows.
+  QD_GGUF_LEFT = 32, QD_GGUF_RIGHT = 64,
   // The shape only: a matrix of one row is stored as a vector, and a last axis
   // of 1 (a convolution's) is left out.
   QD_GGUF_ONE_ROW = 128, QD_GGUF_LAST_AXIS = 256,
   // What the engine reads: MLX affine only (qd_gguf_name.group), so that a matrix
-  // which isn't packed gets it too, or ggml's packed types as they are.
+  // which isn't packed gets it too, or ggml's packed types as they are. With a
+  // group as well, only the matrices that aren't packed become affine.
   QD_GGUF_AFFINE = 512, QD_GGUF_IN_PLACE = 1024,
   // Not a tensor of the original: config() reads and checks it.
   QD_GGUF_IN_CONFIG = 2048,
@@ -34,6 +36,8 @@ enum {
   // folds the read, write and retention gates and transposes the GDP updates.
   QD_GGUF_F32 = 4096, QD_GGUF_READ = 8192, QD_GGUF_WRITE = 16384,
   QD_GGUF_MIX = 32768, QD_GGUF_GDP_ROWS = 65536, QD_GGUF_GDP_CONV = 131072,
+  // The rows of the original are the columns, or the columns from the last one.
+  QD_GGUF_TRANSPOSED = 262144, QD_GGUF_REVERSED = 524288,
 };
 
 // A stored tensor, or rows of one, and the tensor it is. Two entries in a row
@@ -44,6 +48,7 @@ typedef struct {
   uint32_t first, rows; // rows 0 takes all of them
   uint16_t group;       // a packed matrix becomes MLX affine (qd_stored.group), or 0
   uint8_t bits;         // of its codes: 0 for 8, or 6
+  const char *with, *without; // only where the layer has this tensor, or hasn't
 } qd_gguf_name;
 
 // A metadata key without the architecture in front, and its name in config.json.
@@ -66,7 +71,7 @@ typedef struct {
 
 extern const qd_gguf_family qd_gguf_qwen3, qd_gguf_qwen3moe, qd_gguf_qwen35, qd_gguf_qwen35moe,
     qd_gguf_qwen3next, qd_gguf_qwen4, qd_gguf_muse_glimmer, qd_gguf_nemochonk,
-    qd_gguf_nemotron_h_moe;
+    qd_gguf_nemotron_h_moe, qd_gguf_gemma4, qd_gguf_inkling2;
 
 // The model's GGUF file in a folder, by name; of a split model, the first.
 // 0 when there is none. 1 with error set when Quench can't tell which it is.
@@ -106,5 +111,7 @@ int qd_gguf_tensor(const qg_file *g, const char *name, uint64_t *rows);
 // The value that all elements of an F32 tensor have. -1 when they differ, and for
 // other tensors and one with more than 4,096 elements.
 int qd_gguf_constant(const qg_file *g, const char *name, float *value);
+// The elements of an F32 tensor. How many, or 0 for other tensors and more than max.
+uint64_t qd_gguf_floats(const qg_file *g, const char *name, float *out, uint64_t max);
 
 #endif

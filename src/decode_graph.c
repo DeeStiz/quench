@@ -17,7 +17,8 @@ static const qd_signature signatures[] = {
   {"moe_routed_down_combine_" #NAME, 8, BIT(7), SPAN(1, 3)},                    \
   {"moe_routed_down_parallel_" #NAME, 8, BIT(7), SPAN(1, 3)},                   \
   {"affine_staged_" #NAME, 7, BIT(4), SPAN(1, 3)},                              \
-  {"affine_staged_" #NAME "_glu_dual32", 11, BIT(4), SPAN(1, 3) | SPAN(7, 9)},
+  {"affine_staged_" #NAME "_glu_dual32", 11, BIT(4), SPAN(1, 3) | SPAN(7, 9)},          \
+  {"affine_staged_" #NAME "_glu_dual32_softcap", 11, BIT(4), SPAN(1, 3) | SPAN(7, 9)},
     QD_GGML_TYPES(X)
 #undef X
     {"exl3_input", 3, BIT(2), 0},
@@ -448,6 +449,7 @@ static const qd_signature signatures[] = {
     // Inkling-2-Loop architecture adapter kernels.
     {"ink_embed_q4_norm", 6, BIT(5), BIT(1) | BIT(2) | BIT(3)},
     {"ink_rmsnorm", 3, BIT(2), 0},
+    {"ink_softcap", 1, BIT(0), 0},
     {"ink_copy_bf16", 2, BIT(1), 0},
     {"ink_attn_res", 4, BIT(3), 0},
     {"ink_attn_res_norm", 5, BIT(4), 0},

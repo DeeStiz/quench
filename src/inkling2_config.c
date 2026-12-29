@@ -57,6 +57,19 @@ int ink_config_load(ink_config *c, const char *directory, uint32_t chunk,
   c->rel_clip = (float)json_number_value(json_object_get(tc, "rel_l2_clip_threshold"));
   c->route_scale = (float)json_number_value(json_object_get(tc, "route_scale"));
   c->logit_cap = (float)json_number_value(json_object_get(tc, "final_logit_softcapping"));
+  // The kernels have these in their code.
+  static const struct {
+    const char *name;
+    double value;
+  } fixed[] = {{"mlp_gate_softcap", 4}, {"mlp_up_softcap", 25}, {"sconv_kernel_size", 4}};
+  for (size_t i = 0; i < sizeof fixed / sizeof *fixed; ++i) {
+    const json_t *v = json_object_get(tc, fixed[i].name);
+    if (json_is_number(v) && json_number_value(v) != fixed[i].value) {
+      double got = json_number_value(v);
+      json_decref(root);
+      return fail(error, error_size, "unsupported Inkling2 %s: %g", fixed[i].name, got);
+    }
+  }
 
   json_t *lc = json_object_get(tc, "loop_config");
   if (json_is_object(lc)) {

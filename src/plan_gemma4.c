@@ -110,8 +110,9 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
     }
     g.shared_ff = 2 * (uint32_t)FF;
   }
-  if (inputs && qd_affine_parse(json_object_get(s->config, "quantization"), GEMMA4_TABLE_NAME,
-                                NULL, &g.input_table, error, size))
+  if (inputs && (qd_affine_parse(json_object_get(s->config, "quantization"), GEMMA4_TABLE_NAME,
+                                 NULL, &g.input_table, error, size) ||
+                 gemma4_table_format(&g, s->checkpoint, error, size)))
     return -1;
   size_t bytes[GEMMA4_SCRATCH], moe_bytes[GEMMA4_MOE_SCRATCH];
   gemma4_scratch_sizes(&g, (uint32_t)k, o->capacity, o->copy_gram ? COPY_LIMIT : 0, bytes);
@@ -134,6 +135,7 @@ static int validate(const char *directory, char *error, size_t size) {
     snprintf(error, size, "out of memory");
   int st = !c || gemma4_parse_config(directory, c, error, size) ||
            !(ck = qd_checkpoint_open(directory, error, size)) ||
+           gemma4_table_format(c, ck, error, size) ||
            gemma4_validate_checkpoint(c, ck, error, size);
   qd_checkpoint_close(ck);
   free(c);

@@ -142,6 +142,8 @@ static int state(gemma *e, uint64_t limit) {
   if (c->layer_inputs) {
     e->in.table.bits = c->input_table.bits;
     e->in.table.group = c->input_table.group;
+    if (c->input_table.bits >= QD_TYPE_GGML)
+      e->in.table.scales = e->in.table.biases = e->in.table.weight;
     uint32_t *rows = stage_data(e->in.rows);
     for (uint32_t i = 0; i < ((e->work_rows + 15u) & ~15u); i++)
       rows[i] = i;
@@ -904,7 +906,7 @@ static int prewarm(gemma *e) {
   // position.
   static const uint32_t rows[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17};
   const uint32_t kinds = 2 * sizeof rows / sizeof *rows;
-  const char *names[128];
+  const char *names[512]; // GGUF files mix many types
   uint32_t count = 0;
   // Then the decode steps of gemma4_step.c, which only differ between one row
   // and more.
@@ -991,7 +993,7 @@ static qd_adapter *open_model(const char *dir, const char *lib,
     goto bad;
   }
   e->ck = qd_checkpoint_open(dir, e->error, sizeof e->error);
-  if (!e->ck ||
+  if (!e->ck || gemma4_table_format(&e->cfg, e->ck, e->error, sizeof e->error) ||
       gemma4_validate_checkpoint(&e->cfg, e->ck, e->error, sizeof e->error))
     goto bad;
   if (gemma4_ops_register() || gemma4_step_register() ||

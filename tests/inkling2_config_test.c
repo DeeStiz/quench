@@ -89,12 +89,24 @@ int main(int argc, char **argv) {
     }
   }
 
+  // 4. The kernels have the caps of the experts in their code, so others are refused.
+  for (int other = 0; other <= 1; ++other) {
+    char body[1024];
+    snprintf(body, sizeof body,
+             "{\"text_config\":{\"hidden_size\":2304,\"num_hidden_layers\":24,\"num_attention_heads\":24,"
+             "\"num_key_value_heads\":8,\"head_dim\":128,\"d_rel\":16,\"n_routed_experts\":128,"
+             "\"num_experts_per_tok\":8,\"mlp_gate_softcap\":%d,\"mlp_up_softcap\":25.0}}", 4 + other);
+    write_json(dir, body);
+    assert(ink_config_load(&c, dir, 512, err, sizeof err) == -other);
+  }
+  assert(strstr(err, "unsupported Inkling2 mlp_gate_softcap: 5"));
+
   char path[4096];
   snprintf(path, sizeof path, "%s/config.json", dir);
   unlink(path);
   rmdir(dir);
 
-  // 4. Optional real checkpoint check when directory is passed on CLI.
+  // 5. Optional real checkpoint check when directory is passed on CLI.
   for (int i = 1; i < argc; ++i) {
     assert(ink_config_load(&c, argv[i], 1024, err, sizeof err) == 0);
     assert(c.num_visits > 0 && c.num_visits <= INK_MAX_VISITS);

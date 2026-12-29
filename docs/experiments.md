@@ -73,6 +73,36 @@ file, 44.6 GiB in all. The table has the change in reads against the store
 
 Counts only: no reply was timed under another rule. One model and scripted sessions.
 
+## Gemma 4 and Inkling-2 from GGUF
+
+**Added** on December 29, 2026. Files of [Gemma 4](google-models.md#gguf-files) and [Inkling-2 Mini](runtime.md#inkling-2-from-gguf) run with their weights as packed in the file. Two files of `unsloth` ran on the 48 GiB M5 Max: `gemma-4-E2B-it-Q4_K_M` (2.89 GiB) and `Inkling-2-Mini-UD-IQ2_XXS` (7.90 GiB). Nothing was timed.
+
+**Reading the files, on the CPU**
+
+- **Tensors.** All 742 of E2B and 768 of Inkling-2 were read through Quench and compared with an independent decoder and the 4-bit MLX models. Packed bytes equal the file. 262 and 506 tensors equal MLX's bit for bit. E2B's 71 unpacked matrices become 8-bit codes, off by at most 0.94 of a step.
+- **What the converter changes.** It joins the gate and up matrices of each expert. For Inkling-2 it also transposes the relative positions and the fixed part of some convolutions, and turns the latter around.
+- **Tokenizer and chat.** 724 texts gave the same IDs as the MLX folder (37,450 for E2B, 28,580 for Inkling-2), and so did 32 of 32 chat prompts each.
+- **Published headers.** `quench check` accepts 49 Gemma 4 files and 10 of Inkling-2. It refuses unquantized experts (`UD-Q8_K_XL` of the 26B-A4B and of Inkling-2), E2B in BF16 and Inkling-2's `Old_Support/`.
+- **New packed types.** Q4_1, Q5_0, Q5_1, IQ4_NL and ggml's MXFP4 have kernels now, for every family that reads packed weights. The Metal library grew from 15.2 to 17.8 MB.
+
+**Logits.** The references are 32-bit logits of the same GGUF weights, computed on the CPU with mlx-vlm's model code: 32 positions after a 53 or 62-ID chat and 32 after 1,132 IDs of prose. The last row compares prompt chunks of 1 to 32, 33, 48, 63, 64, 65 and 200 rows with one-row steps. Cells are the mean KL divergence, with the [matrix kernels](hardware.md) of older Macs, forced on this one, after the slash.
+
+| | E2B Q4_K_M | Inkling-2 UD-IQ2_XXS |
+| --- | ---: | ---: |
+| Chat, against 32-bit | 0.0007 / 0.0006 | 0.0017 / 0.0021 |
+| Prose, against 32-bit | 0.0037 / 0.0055 | 0.0087 / 0.0074 |
+| Chunks, against steps | 0.0038 / 0.0029 | 0.0043 / 0.0030 |
+
+- **First choices.** Where they differ, the two logits are at most 0.25 apart, or 0.5 in one chunk of E2B. The 4-bit MLX E2B has a similar distance between chunks and steps: 0.0037 with matrix kernels.
+- **Copied drafts.** Of four replies of 160 IDs, three equal plain decoding. E2B with matrix kernels parts at ID 62, where both choices have the logit 8.812.
+- **Memory.** Plan and measurement are 1.923 and 1.918 GiB for E2B, and 8.871 GiB both for Inkling-2 with NVFP4 KV.
+- **MLX models are unchanged.** E2B, 26B-A4B and Inkling-2 in 4 bits gave the same logit bytes as `381d0fb9`, over 32 forced steps, a reply and chunks of 12 and 20 rows.
+- **A test limit was too tight.** `affine_kernels_gpu_test.py` stopped at Q4_1. Its reference has weights rounded to BF16, and a block's offset rounds with each of them. In a simulation an exact product missed the old limit of 2.2 times the rounding error in 9 of 450 cases for Q4_1 and 3 of 450 for Q5_1, and reached 2.45. The limit for these two is now 3.
+
+**Dropped: Inkling-2's `Old_Support/` files.** They name another architecture (`inkling2`) and have other settings. The current files and `Mainline_Support/` use `inkling2_loop`, so a second table would only serve old downloads.
+
+Not run: the 12B, 26B-A4B and E4B files, a server session, and any file on an M1 to M4.
+
 ## MTP drafts from NemoChonk's own head
 
 **Added** as an option on December 29, 2026: `--nemo-mtp` works with the converted checkpoint and oQ4e's layout, and with [reuse and parking](nemochonk.md#mtp-drafts). Copied drafts stay the default.

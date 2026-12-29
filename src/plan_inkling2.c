@@ -29,6 +29,7 @@ static int has_dspark(const qd_plan_source *s, char *path, size_t size) {
   FILE *f = fopen(path, "rb");
   if (f)
     fclose(f);
+  // The settings of a GGUF model have no mtp_config, and the engine takes no drafts.
   return f != NULL && json_is_object(mtp_config(s));
 }
 
@@ -177,6 +178,11 @@ static int scratch(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   }
   if (!st) {
     ink_graph_configure(g, &w->cfg);
+    if (ink_graph_formats(g, s->checkpoint)) {
+      snprintf(error, size, "%s: %s", s->directory, g->error);
+      free(w);
+      return -1;
+    }
     g->capacity = o->capacity;
     g->kv_cache_q4 = o->nvfp4;
     g->io_ids = g->dummy = g->logits_buf = g->vocab_token = g->vocab_winners = g->vocab_seen =
@@ -282,6 +288,18 @@ static int validate(const char *directory, char *error, size_t size) {
   const qd_provider_policy *pol = qd_provider_policy_for_arch(QD_ARCH_INKLING2);
   int st = !c ? (snprintf(error, size, "out of memory"), -1)
               : ink_config_load(c, directory, pol ? pol->default_chunk : 2048, error, size);
+  // The kernels have to know the types of a GGUF file.
+  ink_graph *g = st ? NULL : calloc(1, sizeof *g);
+  qd_checkpoint *ck = g ? qd_checkpoint_open(directory, error, size) : NULL;
+  if (g)
+    ink_graph_configure(g, c);
+  if (!st && (!ck || ink_graph_formats(g, ck))) {
+    if (!g || g->error[0])
+      snprintf(error, size, "%s", g ? g->error : "out of memory");
+    st = -1;
+  }
+  qd_checkpoint_close(ck);
+  free(g);
   free(c);
   return st;
 }

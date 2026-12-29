@@ -395,6 +395,7 @@ tests/optimization_policy_test.c
 tests/generate_options_test.c
 tests/parking_pages_test.c
 tests/inkling2_config_test.c
+tests/inkling2_graph_test.c
 tests/inkling2_park_test.c
 tests/gemma4_config_test.c
 tests/gemma4_ops_test.c
@@ -430,6 +431,8 @@ src/gguf_muse_glimmer.c
 src/gguf_qwen4.c
 src/gguf_nemochonk.c
 src/gguf_nemotron_h.c
+src/gguf_gemma4.c
+src/gguf_inkling2.c
 src/gguf_read.c
 src/gguf_read.h
 src/qwen4_ple.c

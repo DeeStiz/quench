@@ -187,8 +187,8 @@ static void test_dispatch(void) {
   assert(qd_affine_embed(f, 512, 1, 1e-5f, &eight)); // packed embeddings take no norm
   assert(!qd_affine_embed(f, 512, 3, 0, &eight) && !strcmp(eight.kernel, "affine_embed_iq3_s"));
   assert(qd_lookup(eight.kernel) && eight.groups[1] == 3);
-  // Q5_0 has no kernels, and an ordinary type is not packed.
-  assert(!qd_affine_packed(QD_TYPE_GGML + 6).bits && !qd_affine_packed(QD_TYPE_BF16).bits);
+  // Q8_1 has no kernels, and an ordinary type is not packed.
+  assert(!qd_affine_packed(QD_TYPE_GGML + 9).bits && !qd_affine_packed(QD_TYPE_BF16).bits);
   assert(!qd_affine_packed(QD_TYPE_GGML + 21 + 256).bits);
 
   // No kernels before the tables' type is known, or for other formats.

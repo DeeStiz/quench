@@ -265,6 +265,8 @@ class ForwardDevice(Device):
         "affine_staged_q4_glu_dense32": (1, 2, 3, 7, 8, 9),
         **{f"affine_staged_{fmt}_glu_dual32": (1, 2, 3, 7, 8, 9)
            for fmt in STAGED_FORMATS},
+        **{f"affine_staged_{fmt}_glu_dual32_softcap": (1, 2, 3, 7, 8, 9)
+           for fmt in GGML_FORMATS},
         **{f"tq_{op}_{w}": (1,) for op in ("product", "batch")
            for w in (16, 20, 24, 28, 32, 40, 48)},
         "delta_qkv_z": range(1, 7),
