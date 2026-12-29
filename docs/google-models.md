@@ -113,7 +113,7 @@ Two kinds of file are refused with the reason:
 - **Unquantized experts.** `UD-Q8_K_XL` of the 26B-A4B keeps some experts in BF16.
 - **An unquantized E2B or E4B**, because the table with inputs for every layer has to be packed.
 
-Quench doesn't use the draft model (`mtp-*.gguf`) that is published beside these files.
+The draft model (`mtp-*.gguf`) that is published beside these files [works too](#draft-model).
 
 #### Image projectors for GGUF
 
@@ -189,9 +189,45 @@ Text and tool turns reuse the resident token prefix. An exact prompt can restore
 
 When `--park` is enabled (server default 8 slots / 8 GiB, or bounded per model with `--park-gib`), switching to a different conversation or major branch parks the active conversation's global KV, active sliding ring rows (preserving keys back to `min(saved_count, valid) - window` for thought-stripped follow-ups), token history and saved prompt logits in host RAM via [`src/gemma4_park.c`](../src/gemma4_park.c). Returning to a parked conversation atomically swaps the live and parked contexts (`QD_CAP_PARK`), avoiding cold prefills when parallel coding agents alternate.
 
-The server uses an eight-token match against earlier prompt and generated IDs (`copy_gram = 8`, matching Qwen4 MoE) to propose up to seven following IDs. Gemma verifies them together in one causal pass. Decoding commits only matching predictions, stops at the first disagreement and continues from the target prediction. Sampling draws once per emitted token. The active catalog entry reports `draft_mode: "copy"`. The [fixed-token CLI](fixed-token-generation.md) opts in with `--copy-drafts 8 --copy-limit 7` (or `--copy-drafts 2` in feature tests). This method needs no assistant weights. MTP and DFlash2 are unsupported.
+The server uses an eight-token match against earlier prompt and generated IDs (`copy_gram = 8`, matching Qwen4 MoE) to propose up to seven following IDs. Gemma verifies them together in one causal pass. Decoding commits only matching predictions, stops at the first disagreement and continues from the target prediction. Sampling draws once per emitted token. The active catalog entry reports `draft_mode: "copy"`. The [fixed-token CLI](fixed-token-generation.md) opts in with `--copy-drafts 8 --copy-limit 7` (or `--copy-drafts 2` in feature tests). This method needs no other weights. A [draft model](#draft-model) can write where there is nothing to copy.
 
 To prevent runaway repetition loops on long prompts, the server enables the sentence-cycle detector and a token-level periodic repetition guard (`qc_loop_feed_id` in [`src/chat.c`](../src/chat.c)): inside reasoning, repeating periods of 1–64 tokens over at least 128 tokens (≥6 cycles) close the thought channel (`101`); outside reasoning, repeating periods over at least 384 tokens (≥8 cycles) stop generation cleanly.
+
+## Draft model
+
+Google publishes a small draft model for every size, `gemma-4-*-it-assistant`. It proposes the next few tokens, and Gemma checks them together in one step. Replies are the same tokens as without it, greedy and sampled, and come sooner when many proposals are right. GGUF collections call the same model `mtp-gemma-4-*.gguf`.
+
+```sh
+dir="$HOME/models/gemma-4-E4B-it-Q4_K_M"
+hf download unsloth/gemma-4-E4B-it-GGUF mtp-gemma-4-E4B-it.gguf --local-dir "$dir/companions"
+build/quench serve "$dir"
+```
+
+Either form works with either kind of target. `--dflash DIR` takes a folder with Google's `model.safetensors` and `config.json`, a folder with the GGUF file, or a model's `companions` folder, where an [image projector](#image-projectors-for-gguf) may lie beside it. `quench serve` and `quench run` look in the model's `companions` folder first, then among the installed models. A draft for another size is refused with the reason. `/v1/models` reports `draft_mode: "mtp"`.
+
+**What you gain.** Tokens per second on a 48 GiB M5 Max over two to four prompts (a review of a long document, code, prose and math with thinking), without drafts and with the draft model and copies:
+
+| Target | Greedy | Sampled | `quench serve` uses a draft it finds |
+| --- | ---: | ---: | --- |
+| E2B GGUF `Q4_K_M` | 151 → 229 | 145 → 209 | yes |
+| E4B GGUF `Q4_K_M` | 95 → 159 | 93 → 151 | yes |
+| 12B GGUF `Q4_K_M` | 48 → 77 | 48 → 74 | yes |
+| 26B-A4B GGUF `UD-Q4_K_M` | 86 → 147 | 86 → 139 | yes |
+| 31B GGUF `Q4_K_M` | 22 → 33 | 21 → 33 | yes |
+| E2B MLX 4-bit | 227 → 236 | 229 → 239 | no |
+| E4B MLX 4-bit | 89 → 98 | 91 → 105 | no |
+| 12B MLX 4-bit | 61 → 67 | 60 → 63 | no |
+| 26B-A4B MLX 4-bit | 133 → 129 | 123 → 128 | no |
+
+GGUF targets gained on every prompt, except that E2B's prose stayed level. MLX targets gained most on math and code and lost up to 18% on other prompts, so there you choose with `--dflash`. The 31B from MLX has not been timed and needs `--dflash` too. Nor has any M1 to M4, where `serve` decides as in the table. [All measurements](experiments.md#gemma-4s-own-draft-models) have acceptance and step times.
+
+**How it works.** The draft is four blocks that compute only queries. They read the keys and values of Gemma's last sliding and last full layer that have a cache, so the draft keeps no state, and nothing has to be undone when a token is rejected. A step takes Gemma's embedding of the last token and its last hidden row, and leaves the next token and hidden row. Its matrices run in 8 bits: GGUF files have them so, and BF16 ones are packed while they load. The code is in [`src/gemma4_draft.c`](../src/gemma4_draft.c) and [`src/gemma4_draft_run.c`](../src/gemma4_draft_run.c).
+
+- **Copies come first.** The draft model writes only where the text has nothing to copy.
+- **How many tokens.** Between none and `--dflash-max-rows` − 1 (default 8, so seven), from what was accepted lately and what a step costs on the M5 Max. When drafting doesn't pay, Gemma takes 24 plain steps and tries again. The choice counts tokens and not time, so a repeated request does the same work.
+- **Equal rows.** In a GGUF target, a checked block ends where attention would split its keys differently for a single row. Rounding would otherwise change a close choice now and then.
+- **Memory.** 0.08 GiB for E2B and E4B, 0.42 GiB for the 12B and 26B-A4B, 0.46 GiB for the 31B. `quench check MODEL --dflash DIR` includes it.
+- **Left out.** Google's files for E2B and E4B also have a head that scores only clusters of likely tokens. Quench scores all tokens, which was accepted slightly more often.
 
 ## Decode kernels
 

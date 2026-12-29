@@ -245,6 +245,99 @@ def gemma4_release(name, quantization, bits):
     return {"model_type": kind, "quantization": quantization, "text_config": text}, out
 
 
+def write_gemma4_gguf(root, name):
+    """A dense release as one GGUF file, with matrices in Q4_0. The payload is a hole."""
+    names = {"embed_tokens": "token_embd", "norm": "output_norm", "embed_tokens_per_layer": "per_layer_token_embd",
+             "per_layer_model_projection": "per_layer_model_proj", "per_layer_projection_norm": "per_layer_proj_norm",
+             "layer_scalar": "layer_output_scale.weight", "self_attn.q_proj": "attn_q", "self_attn.k_proj": "attn_k",
+             "self_attn.v_proj": "attn_v", "self_attn.o_proj": "attn_output", "self_attn.q_norm": "attn_q_norm",
+             "self_attn.k_norm": "attn_k_norm", "mlp.gate_proj": "ffn_gate", "mlp.up_proj": "ffn_up",
+             "mlp.down_proj": "ffn_down", "per_layer_input_gate": "inp_gate", "per_layer_projection": "proj",
+             "post_per_layer_input_norm": "post_norm", "input_layernorm": "attn_norm",
+             "post_attention_layernorm": "post_attention_norm", "pre_feedforward_layernorm": "ffn_norm",
+             "post_feedforward_layernorm": "post_ffw_norm"}
+    config, tensors = gemma4_release(name, None, lambda module: 0)
+    text = config["text_config"]
+    kinds = text["layer_types"]
+    shared, wide = text["num_kv_shared_layers"], text["use_double_wide_mlp"]
+
+    def string(s):
+        return struct.pack("<Q", len(s)) + s.encode()
+
+    def value(v):
+        if isinstance(v, list):
+            return struct.pack("<IIQ", 9, 7 if isinstance(v[0], bool) else 4, len(v)) + b"".join(value(x)[4:] for x in v)
+        if isinstance(v, bool):
+            return struct.pack("<I?", 7, v)
+        if isinstance(v, str):
+            return struct.pack("<I", 8) + string(v)
+        return struct.pack("<If" if isinstance(v, float) else "<II", 6 if isinstance(v, float) else 4, v)
+    settings = {
+        "block_count": len(kinds), "embedding_length": text["hidden_size"], "context_length": text["max_position_embeddings"],
+        "feed_forward_length": [text["intermediate_size"] * (2 if wide and i >= len(kinds) - shared else 1)
+                                for i in range(len(kinds))],
+        "attention.head_count": text["num_attention_heads"],
+        "attention.head_count_kv": [text["num_key_value_heads"] if kind == "sliding_attention"
+                                    else text["num_global_key_value_heads"] or text["num_key_value_heads"] for kind in kinds],
+        "attention.key_length": 512, "attention.key_length_swa": 256, "attention.layer_norm_rms_epsilon": 1e-6,
+        "attention.sliding_window": text["sliding_window"], "attention.shared_kv_layers": shared,
+        "attention.sliding_window_pattern": [kind == "sliding_attention" for kind in kinds],
+        "embedding_length_per_layer_input": text["hidden_size_per_layer_input"], "final_logit_softcapping": 30.0,
+        "rope.freq_base": 1000000.0, "rope.freq_base_swa": 10000.0}
+    meta = [("general.architecture", "gemma4")] + [("gemma4." + k, v) for k, v in settings.items()]
+    entries, offset = b"", 0
+    listed = [("rope_freqs.weight", [256])]
+    for full, _, shape in tensors:
+        part, layer = full.removeprefix("language_model.model."), ""
+        if part.startswith("layers."):
+            _, i, part = part.split(".", 2)
+            layer = f"blk.{i}."
+        stem = part.removesuffix(".weight")
+        listed.append((layer + names[stem] + (".weight" if stem != part else ""), shape))
+    for tensor, shape in listed:
+        packed = len(shape) == 2
+        entries += string(tensor) + struct.pack(f"<I{len(shape)}QIQ", len(shape), *reversed(shape), 2 if packed else 0, offset)
+        size = math.prod(shape) * 18 // 32 if packed else 4 * shape[0]
+        offset += (size + 31) // 32 * 32
+    head = b"GGUF" + struct.pack("<IQQ", 3, len(listed), len(meta))
+    head += b"".join(string(k) + value(v) for k, v in meta) + entries
+    head += b"\0" * (-len(head) % 32)
+    root.mkdir(parents=True)
+    with open(root / "model.gguf", "wb") as f:
+        f.write(head + struct.pack("<256f", *[1.0] * 64, *[1e30] * 192))
+        f.truncate(len(head) + offset)
+
+
+def gemma4_draft(name):
+    """config.json and tensors of Google's draft model for a release."""
+    _, target, _, _, heads, kv, global_kv, _ = GEMMA4[name]
+    small = name in GEMMA4_SMALL
+    hidden, ff, heads = (256, 2048, 4) if small else (1024, 8192, heads)
+    text = {"hidden_size": hidden, "intermediate_size": ff, "num_hidden_layers": 4,
+            "num_attention_heads": heads, "num_key_value_heads": kv,
+            "num_global_key_value_heads": global_kv, "head_dim": 256, "global_head_dim": 512,
+            "vocab_size": 262144, "sliding_window": 512 if small else 1024, "rms_norm_eps": 1e-6,
+            "hidden_activation": "gelu_pytorch_tanh", "tie_word_embeddings": True,
+            "layer_types": ["sliding_attention"] * 3 + ["full_attention"],
+            "rope_parameters": {
+                "sliding_attention": {"rope_type": "default", "rope_theta": 10000},
+                "full_attention": {"rope_type": "proportional", "rope_theta": 1000000,
+                                   "partial_rotary_factor": 0.25}}}
+    out = [("model.embed_tokens.weight", [262144, hidden]), ("model.norm.weight", [hidden]),
+           ("pre_projection.weight", [hidden, 2 * target]), ("post_projection.weight", [target, hidden])]
+    for i in range(4):
+        d = 512 if i == 3 else 256
+        out += [(f"model.layers.{i}.{part}", shape) for part, shape in (
+            ("input_layernorm.weight", [hidden]), ("post_attention_layernorm.weight", [hidden]),
+            ("pre_feedforward_layernorm.weight", [hidden]), ("post_feedforward_layernorm.weight", [hidden]),
+            ("layer_scalar", [1]), ("self_attn.q_norm.weight", [d]),
+            ("self_attn.q_proj.weight", [heads * d, hidden]), ("self_attn.o_proj.weight", [hidden, heads * d]),
+            ("mlp.gate_proj.weight", [ff, hidden]), ("mlp.up_proj.weight", [ff, hidden]),
+            ("mlp.down_proj.weight", [hidden, ff]))]
+    return ({"model_type": "gemma4_assistant", "backbone_hidden_size": target, "text_config": text},
+            [(part, "BF16", shape) for part, shape in out])
+
+
 def size_of(tensors):
     return sum(math.prod(shape) * SIZES[dtype] for _, dtype, shape in tensors)
 
@@ -971,6 +1064,29 @@ class Check(unittest.TestCase):
             extra = self.scratch(self.root / name) - self.scratch(self.root / name, "--plain")
             records = pages(8 * 64 * heads * 514 * 4) - pages(256 * heads * 514 * 4)
             self.assertEqual(extra, logits + records, name)
+
+    def test_gemma4_draft_memory(self):
+        # The loader packs the matrices of Google's BF16 file to 8 bits.
+        for name in GEMMA4:
+            config, tensors = gemma4_release(name, {"group_size": 64, "bits": 4}, lambda module: 4)
+            write_model(self.root / name, config, tensors)
+            config, tensors = gemma4_draft(name)
+            draft = self.root / f"{name}-draft"
+            write_model(draft, config, tensors)
+            memory = ("--memory-gib", "512", "--gpu-family", "10")
+            alone, _ = self.check(str(self.root / name), *memory, code=0)
+            plan, _ = self.check(str(self.root / name), "--dflash", str(draft), *memory, code=0)
+            self.assertEqual((alone["drafts"], plan["drafts"]), ("copy", "mtp"))
+            packed = sum(math.prod(s) + 4 * math.prod(s) // 64 for _, _, s in tensors if len(s) == 2)
+            self.assertGreaterEqual(plan["draft_weights"], packed)
+            self.assertLess(plan["draft_weights"], packed + 100 * PAGE)
+            for field in ("weights", "kv_bytes", "state"):
+                self.assertEqual(plan[field], alone[field])
+            # Its logits, and a few rows.
+            self.assertGreater(plan["scratch"] - alone["scratch"], 262144 * 2)
+            self.assertLess(plan["scratch"] - alone["scratch"], 262144 * 2 + 40 * PAGE)
+        r = self.check(str(self.root / "E2B"), "--dflash", str(self.root / "E4B-draft"), code=2)
+        self.assertIn("belongs to another Gemma 4", str(r))
 
     def test_gemma4_refusals(self):
         # 2-bit experts, another quantization mode, and a file whose tensors

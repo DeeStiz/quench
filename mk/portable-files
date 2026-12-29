@@ -118,6 +118,9 @@ src/step_ops.h
 src/gemma4_step.c
 src/gemma4_step.h
 src/gemma4_step.metal
+src/gemma4_draft.c
+src/gemma4_draft.h
+src/gemma4_draft.metal
 src/inkling2_graph.c
 src/inkling2_graph.h
 src/inkling2_park.h
@@ -390,6 +393,7 @@ mk/parking.mk
 mk/inkling2.mk
 mk/gemma4.mk
 mk/gemma4_step.mk
+mk/gemma4_draft.mk
 mk/nemotron_h.mk
 mk/http_body.mk
 mk/draft-config.mk
@@ -408,6 +412,7 @@ tests/gemma4_config_test.c
 tests/gemma4_ops_test.c
 tests/gemma4_park_test.c
 tests/gemma4_step_graph_test.c
+tests/gemma4_draft_test.c
 tests/nemotron_h_park_test.c
 tests/qwen35_formats_test.c
 tests/conversation_park_test.c
@@ -641,6 +646,7 @@ src/nemotron_h.c
 src/qwen35.c
 src/row_engine.c
 src/row_engine.h
+src/gemma4_draft_run.h
 src/gemma4_moe.h
 src/inkling2.h
 src/weight_read.c

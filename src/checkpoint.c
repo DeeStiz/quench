@@ -581,7 +581,7 @@ static qd_checkpoint *open_index(const char *directory, char *error,
   } else if (fstatat(c->directory, index_name, &st, AT_SYMLINK_NOFOLLOW) < 0 &&
              errno == ENOENT) {
     char file[NAME_MAX + 1];
-    if (!draft && fstatat(c->directory, "model.safetensors", &st, 0) < 0 && errno == ENOENT &&
+    if (fstatat(c->directory, "model.safetensors", &st, 0) < 0 && errno == ENOENT &&
         qd_gguf_find(directory, file, x.error, x.size)) {
       if (read_gguf(&x, c, directory)) {
         qd_checkpoint_close(c);

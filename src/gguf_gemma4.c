@@ -219,3 +219,54 @@ const qd_gguf_family qd_gguf_gemma4 = {
     .layer_names = k_layer_names,
     .config = config,
 };
+
+// ---- The draft model (Gemma4AssistantForCausalLM) ----------------------------
+
+// llama.cpp gives it an architecture of its own. The blocks have no keys and
+// values: they read the model's.
+#define DRAFT_WEIGHTS .change = QD_GGUF_AFFINE, .group = 64
+
+static const qd_gguf_name k_draft_names[] = {
+    {.from = "token_embd.weight", .to = "model.embed_tokens.weight", DRAFT_WEIGHTS},
+    {.from = "output_norm.weight", .to = "model.norm.weight"},
+    {.from = "nextn.pre_projection.weight", .to = "pre_projection.weight", DRAFT_WEIGHTS},
+    {.from = "nextn.post_projection.weight", .to = "post_projection.weight", DRAFT_WEIGHTS},
+    {.from = "rope_freqs.weight", .to = "", .change = QD_GGUF_IN_CONFIG},
+    {0},
+};
+
+static const qd_gguf_name k_draft_layer_names[] = {
+    {.from = "attn_norm.weight", .to = "input_layernorm.weight"},
+    {.from = "attn_q.weight", .to = "self_attn.q_proj.weight", DRAFT_WEIGHTS},
+    {.from = "attn_output.weight", .to = "self_attn.o_proj.weight", DRAFT_WEIGHTS},
+    {.from = "attn_q_norm.weight", .to = "self_attn.q_norm.weight"},
+    {.from = "post_attention_norm.weight", .to = "post_attention_layernorm.weight"},
+    {.from = "ffn_norm.weight", .to = "pre_feedforward_layernorm.weight"},
+    {.from = "ffn_gate.weight", .to = "mlp.gate_proj.weight", DRAFT_WEIGHTS},
+    {.from = "ffn_up.weight", .to = "mlp.up_proj.weight", DRAFT_WEIGHTS},
+    {.from = "ffn_down.weight", .to = "mlp.down_proj.weight", DRAFT_WEIGHTS},
+    {.from = "post_ffw_norm.weight", .to = "post_feedforward_layernorm.weight"},
+    {.from = "layer_output_scale.weight", .to = "layer_scalar"},
+    {0},
+};
+
+static json_t *draft_config(const qg_file *g) {
+  json_t *root = config(g);
+  if (root && !json_object_set_new(root, "model_type", json_string("gemma4_assistant")) &&
+      !json_object_set_new(root, "architectures",
+                           json_pack("[s]", "Gemma4AssistantForCausalLM")) &&
+      !json_object_set_new(root, "backbone_hidden_size",
+                           json_integer(whole(g, "embedding_length_out"))))
+    return root;
+  json_decref(root);
+  return NULL;
+}
+
+const qd_gguf_family qd_gguf_gemma4_draft = {
+    .architecture = "gemma4-assistant",
+    .names = k_draft_names,
+    .layers = "model.layers.",
+    .layer_names = k_draft_layer_names,
+    .draft_model = 1,
+    .config = draft_config,
+};

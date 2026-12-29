@@ -17,6 +17,7 @@ enum {
   GEMMA4_PARTS = 256,              // split-K parts of a global attention step
   GEMMA4_GLOBAL_RECORD = 512 + 2,  // values each part keeps for a head
   GEMMA4_SCRATCH = 26,             // buffers state() creates (zero: none)
+  GEMMA4_PARTIAL = 15,             // the one with the parts of attention
   GEMMA4_MOE_SCRATCH = 13,         // buffers gemma4_moe_alloc creates (zero: none)
 };
 
@@ -77,6 +78,19 @@ static inline void gemma4_scratch_sizes(const gemma4_config *c, uint32_t chunk,
   };
   for (uint32_t i = 0; i < GEMMA4_SCRATCH; i++)
     bytes[i] = sizes[i];
+}
+
+// The parts of attention where short prompt chunks check the drafts of a draft
+// model (a GGUF file, whose formats the decode steps lack). Each row then has as
+// many parts as it has alone, so that it computes the same bits.
+static inline size_t gemma4_row_part_bytes(const gemma4_config *c, uint32_t capacity,
+                                           uint32_t rows) {
+  uint32_t parts = (capacity + 63u) / 64u;
+  if (parts > GEMMA4_PARTS)
+    parts = GEMMA4_PARTS;
+  size_t each = (size_t)parts * c->heads * GEMMA4_GLOBAL_RECORD * 4u;
+  size_t step = (size_t)gemma4_step_part_bytes(c, rows);
+  return rows * each > step ? rows * each : step;
 }
 
 // The MoE block's buffers. Steps of at most eight rows take only the first

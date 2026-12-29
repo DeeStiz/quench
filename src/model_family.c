@@ -103,8 +103,11 @@ static const qd_model_family k_families[] = {
                 {"gemma4", "gemma4_text", NULL}, {"gemma4_text", QD_ABSENT, NULL}),
         .capabilities = QD_CAP_CHAT | QD_CAP_SAMPLING | QD_CAP_REPETITION | QD_CAP_COPIES |
                         QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_PARK_DISK | QD_CAP_IMAGE |
-                        QD_CAP_AUDIO | QD_CAP_VIDEO | QD_CAP_TOOLS,
+                        QD_CAP_AUDIO | QD_CAP_VIDEO | QD_CAP_TOOLS | QD_CAP_DFLASH,
         .tokenizer_quirks = QD_TOK_GEMMA_BPE,
+        .dflash_min_rows = 2,
+        .dflash_max_rows = 8, // GEMMA4_STEP_ROWS
+        .draft = "mtp",       // Google's assistant models (src/gemma4_draft.h)
     },
     {
         // Mistral 5 hybrid (NemoChonk Nano 95B-A7B Preview): consolidated
@@ -244,6 +247,11 @@ const qd_model_family *qd_family(qd_arch arch) {
     if (k_families[i].arch == arch)
       return &k_families[i];
   return NULL;
+}
+
+const char *qd_family_draft(qd_arch arch) {
+  const qd_model_family *family = qd_family(arch);
+  return family && family->draft ? family->draft : "dflash2";
 }
 
 const char *qd_arch_name(qd_arch arch) {

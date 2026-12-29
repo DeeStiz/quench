@@ -112,6 +112,7 @@ typedef struct {
   // Target rows a DFlash2 step may verify, including the pending token. The
   // maximum is the default. Zero without QD_CAP_DFLASH.
   uint8_t dflash_min_rows, dflash_max_rows;
+  const char *draft; // the kind of draft model that --dflash loads, if not DFlash2
   // Also matches the model_type derived from a Mistral consolidated
   // params.json (qd_consolidated_model_type).
   uint8_t consolidated;
@@ -119,6 +120,8 @@ typedef struct {
 
 // The family with this arch, or NULL (QD_ARCH_UNKNOWN or out of range).
 const qd_model_family *qd_family(qd_arch arch);
+// The mode a model decodes in with --dflash: "dflash2", or the family's own.
+const char *qd_family_draft(qd_arch arch);
 // Families in registry order, for listing and tests.
 uint32_t qd_family_count(void);
 const qd_model_family *qd_family_at(uint32_t i);

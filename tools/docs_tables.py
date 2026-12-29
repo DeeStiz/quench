@@ -77,6 +77,9 @@ def read_families():
         caps = re.findall(r"QD_CAP_(\w+)", row)
         rows = re.findall(r"\.dflash_m(?:in|ax)_rows = (\d+)", row)
         shared = "QD_ENGINE_DECODER" in row
+        # What --dflash loads isn't a DFlash2 model in every family.
+        own_draft = re.search(r'\.draft = "(\w+)"', row)
+        kinds = {**DRAFTS, "DFLASH": own_draft[1].upper()} if own_draft else DRAFTS
         if name not in notes:
             raise SystemExit(f"docs/data/families.toml has no [{name}]")
         note = notes.pop(name)
@@ -88,7 +91,8 @@ def read_families():
             "chat": note.get("chat", f"src/chat_{'decoder' if shared else chat[arch]}.c"),
             "plan": f"src/plan_{'decoder' if shared else plan[arch]}.c",
             "inputs": ["text"] + [word for bit, word in INPUTS.items() if bit in caps],
-            "drafts": [word for bit, word in DRAFTS.items() if bit in caps],
+            "drafts": [word for bit, word in kinds.items() if bit in caps],
+            "rows_of": kinds["DFLASH"] if "DFLASH" in caps else None,
             "rows": "–".join(rows),
             "kv": ["BF16"] + [word for bit, word in KV.items() if bit in caps],
             "other": [word for bit, word in OTHER.items() if bit in caps],
@@ -125,7 +129,7 @@ def runtime_families(families):
     usual = [word for word in USUAL.values() if all(word in f["usual"] for f in families)]
     rows = []
     for f in families:
-        drafts = [f"{d} ({f['rows']} rows)" if d == "DFlash2" else d for d in f["drafts"]]
+        drafts = [f"{d} ({f['rows']} rows)" if d == f["rows_of"] else d for d in f["drafts"]]
         lacks = [f"no {word}" for word in USUAL.values() if word not in f["usual"]]
         rows.append([
             f"[{f['title']}]({f['guide'].removeprefix('docs/')})",

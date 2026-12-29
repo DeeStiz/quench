@@ -1148,6 +1148,62 @@ static void test_gemma4(void) {
   free(table);
 }
 
+// Gemma 4's draft model beside an image projector, as in a companions folder. A
+// model in the folder comes first.
+static void test_gemma4_draft(void) {
+  const char *dir = folder("gemma4-draft");
+  uint64_t bytes;
+  uint8_t *packed = fill(QG_TYPE_Q8_0, (uint64_t)VOCAB * WIDTH, &bytes);
+  writer w = new_writer("clip");
+  set_text(&w, "general.type", "mmproj");
+  finish(&w, in("gemma4-draft", "mmproj.gguf"));
+  for (int i = 0; i < 2; ++i) {
+    w = new_writer("gemma4-assistant");
+    add_tokenizer(&w, "gemma4");
+#define KEY(name) "gemma4-assistant." name
+    set_int(&w, KEY("block_count"), 2);
+    set_int(&w, KEY("nextn_predict_layers"), 2);
+    set_int(&w, KEY("embedding_length"), WIDTH);
+    set_int(&w, KEY("embedding_length_out"), 3 * WIDTH);
+    set_int(&w, KEY("feed_forward_length"), 512);
+    set_int(&w, KEY("attention.head_count"), 2);
+    set_int(&w, KEY("attention.key_length"), 16);
+    set_int(&w, KEY("attention.key_length_swa"), 8);
+    set_values(&w, KEY("attention.head_count_kv"), 2, (const uint32_t[]){2, 1});
+    set_flags(&w, KEY("attention.sliding_window_pattern"), 2, 1);
+#undef KEY
+    tensor(&w, "token_embd.weight", QG_TYPE_Q8_0, WIDTH, VOCAB, packed, bytes);
+    tensor(&w, "blk.1.layer_output_scale.weight", QG_TYPE_F32, 0, 1, (const float[]){0.5f}, 4);
+    finish(&w, in("gemma4-draft", i ? "second.gguf" : "mtp.gguf"));
+    char file[NAME_MAX + 1];
+    if (i) {
+      expect_failure("gemma4-draft", "more than one GGUF model (mtp.gguf and second.gguf)");
+      assert(!unlink(in("gemma4-draft", "second.gguf")));
+      break;
+    }
+    assert(qd_gguf_find(dir, file, g_error, sizeof g_error) && !strcmp(file, "mtp.gguf"));
+    json_t *root = qd_load_model_json(in("gemma4-draft", "config.json"), 0, NULL);
+    const json_t *text = json_object_get(root, "text_config");
+    assert(!strcmp(json_string_value(json_object_get(root, "model_type")), "gemma4_assistant"));
+    assert(json_integer_value(json_object_get(root, "backbone_hidden_size")) == 3 * WIDTH);
+    assert(json_integer_value(json_object_get(text, "num_key_value_heads")) == 2);
+    assert(json_integer_value(json_object_get(text, "num_global_key_value_heads")) == 1);
+    json_decref(root);
+    qd_checkpoint *c = qd_checkpoint_open_draft(dir, g_error, sizeof g_error);
+    assert(c);
+    const qd_tensor *t = find(c, "model.embed_tokens.weight");
+    assert(t->dtype == QD_TYPE_U32 && t->rows == VOCAB && t->columns == WIDTH / 4);
+    find(c, "model.embed_tokens.scales");
+    assert(find(c, "model.layers.1.layer_scalar")->dtype == QD_TYPE_BF16);
+    qd_checkpoint_close(c);
+  }
+  w = qwen3(QG_TYPE_BF16);
+  finish(&w, in("gemma4-draft", "model.gguf"));
+  char file[NAME_MAX + 1];
+  assert(qd_gguf_find(dir, file, g_error, sizeof g_error) && !strcmp(file, "model.gguf"));
+  free(packed);
+}
+
 // Two layers, sliding and full: only the second computes a part of its convolutions.
 static void test_inkling2(void) {
   const char *dir = folder("inkling2");
@@ -1235,6 +1291,7 @@ int main(void) {
   test_ngrams();
   test_nvfp4_and_nemotron_h();
   test_gemma4();
+  test_gemma4_draft();
   test_inkling2();
   static const char *const files[] = {
       "plain/Some-Model.gguf", "packed/a.gguf", "affine/a.gguf", "beside/model.gguf", "beside/mmproj-model.gguf",
@@ -1242,10 +1299,11 @@ int main(void) {
       "split/m-00002-of-00002.gguf", "settings-first/m-00001-of-00002.gguf",
       "settings-first/m-00002-of-00002.gguf", "unknown/a.gguf", "other/a.gguf", "rules/a.gguf",
       "qwen4/a.gguf", "qwen4-affine/a.gguf", "ngrams/a.gguf", "nemochonk/a.gguf", "banks/a.gguf",
-      "nemotron-h/a.gguf", "gemma4/a.gguf", "inkling2/a.gguf", "values"};
+      "nemotron-h/a.gguf", "gemma4/a.gguf", "gemma4-draft/mmproj.gguf", "gemma4-draft/mtp.gguf",
+      "gemma4-draft/model.gguf", "inkling2/a.gguf", "values"};
   static const char *const folders[] = {"plain", "packed", "affine", "beside", "split", "unknown", "settings-first",
                                         "other", "empty", "rules", "qwen4", "qwen4-affine", "ngrams",
-                                        "nemochonk", "banks", "nemotron-h", "gemma4", "inkling2"};
+                                        "nemochonk", "banks", "nemotron-h", "gemma4", "gemma4-draft", "inkling2"};
   for (size_t i = 0; i < sizeof files / sizeof *files; ++i)
     assert(!unlink(in(files[i], "")));
   for (size_t i = 0; i < sizeof folders / sizeof *folders; ++i)

@@ -340,6 +340,33 @@ class CliTests(unittest.TestCase):
         self.assertEqual(serve("--nemo-mtp", "3"), serve())
         self.assertEqual(serve("--dflash", "draft-old")[0], "draft-old")
 
+    def test_gemma4_drafts(self):
+        # Drafts come on for the sizes and formats where they measured faster. One in
+        # the model's companions folder comes before the installed ones.
+        four = {"group_size": 64, "bits": 4}
+        for name in ("E2B", "E4B", "12B"):
+            plans.write_model(self.models / f"{name}-mlx", *plans.gemma4_release(name, four, lambda module: 4))
+            plans.write_gemma4_gguf(self.models / f"{name}-gguf", name)
+            plans.write_model(self.models / f"{name}-assistant", *plans.gemma4_draft(name))
+
+        def serve(name, *args):
+            r = self.quench("serve", name, "--dry-run", "--capacity", "4096", *args)
+            words = r.stdout.split()
+            return Path(words[words.index("--dflash") + 1]) if "--dflash" in words else None, r.stderr
+        for name in ("E2B", "E4B", "12B"):
+            assistant = self.models / f"{name}-assistant"
+            self.assertEqual(serve(f"{name}-gguf"), (assistant, f"Draft model: {name}-assistant\n"))
+            self.assertEqual(serve(f"{name}-gguf", "--no-draft"), (None, ""))
+        for name in ("E2B-mlx", "E4B-mlx", "12B-mlx"):
+            self.assertEqual(serve(name), (None, ""))
+        self.assertEqual(serve("12B-mlx", "--dflash", str(self.models / "12B-assistant"))[0], self.models / "12B-assistant")
+        beside = self.models / "E4B-gguf/companions"
+        plans.write_model(beside, *plans.gemma4_draft("12B"))  # another size's
+        self.assertEqual(serve("E4B-gguf")[0], self.models / "E4B-assistant")
+        plans.write_model(beside, *plans.gemma4_draft("E4B"))
+        self.assertEqual(serve("E4B-gguf"), (beside, "Draft model: in the model's companions folder\n"))
+        self.assertIn("3 draft models found", self.quench("list").stdout)
+
     def test_check_finds_models_as_serve_does(self):
         r = self.quench("check", "org/absent", status=3)
         self.assertEqual(r.stdout, "")
