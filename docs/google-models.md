@@ -209,15 +209,17 @@ Either form works with either kind of target. `--dflash DIR` takes a folder with
 
 | Target | Greedy | Sampled | `quench serve` uses a draft it finds |
 | --- | ---: | ---: | --- |
+| E2B GGUF `Q4_K_M` | 151 → 229 | 145 → 209 | yes |
 | E4B GGUF `Q4_K_M` | 95 → 159 | 93 → 151 | yes |
 | 12B GGUF `Q4_K_M` | 48 → 77 | 48 → 74 | yes |
 | 26B-A4B GGUF `UD-Q4_K_M` | 86 → 147 | 86 → 139 | yes |
 | 31B GGUF `Q4_K_M` | 22 → 33 | 21 → 33 | yes |
 | E2B MLX 4-bit | 227 → 236 | 229 → 239 | no |
+| E4B MLX 4-bit | 89 → 98 | 91 → 105 | no |
 | 12B MLX 4-bit | 61 → 67 | 60 → 63 | no |
 | 26B-A4B MLX 4-bit | 133 → 129 | 123 → 128 | no |
 
-GGUF targets gained on every prompt. MLX targets gained on code and math and lost up to 18% on prose and the review, so there you choose with `--dflash`. E2B from GGUF and E4B and 31B from MLX have not been timed and need `--dflash` too. Nor has any M1 to M4, where `serve` decides as in the table. [All measurements](experiments.md#gemma-4s-own-draft-models) have acceptance and step times.
+GGUF targets gained on every prompt, except that E2B's prose stayed level. MLX targets gained most on math and code and lost up to 18% on other prompts, so there you choose with `--dflash`. The 31B from MLX has not been timed and needs `--dflash` too. Nor has any M1 to M4, where `serve` decides as in the table. [All measurements](experiments.md#gemma-4s-own-draft-models) have acceptance and step times.
 
 **How it works.** The draft is four blocks that compute only queries. They read the keys and values of Gemma's last sliding and last full layer that have a cache, so the draft keeps no state, and nothing has to be undone when a token is rejected. A step takes Gemma's embedding of the last token and its last hidden row, and leaves the next token and hidden row. Its matrices run in 8 bits: GGUF files have them so, and BF16 ones are packed while they load. The code is in [`src/gemma4_draft.c`](../src/gemma4_draft.c) and [`src/gemma4_draft_run.c`](../src/gemma4_draft_run.c).
 

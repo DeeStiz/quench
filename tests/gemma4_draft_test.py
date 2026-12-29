@@ -7,7 +7,8 @@ ITEM is one of
                                         then the draft's logits against FP32 on the CPU
   state:MODEL:DRAFT     reused, parked and paused conversations, a cache that
                         wraps, and replies that end on the last position
-  server:MODEL:DRAFT    the same replies from quench-server with and without the draft
+  server:MODEL:DRAFT    the same replies from quench-server with and without the draft,
+                        one of them about a picture if the model reads any
   same:MODEL:BUILD_DIR  without a draft, the IDs and speed of another build
 A checked token runs the arithmetic of a one-row step, so each reply with drafts must
 have the IDs of the plain one. No item starts after N seconds (default 480).
@@ -20,6 +21,7 @@ import sys
 import time
 from urllib.request import Request, urlopen
 
+import gemma4_images_test as images
 from lfm3_state_test import Engine
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -158,8 +160,13 @@ def server(a, model, draft):
                 turns.append({"role": "assistant", "content": texts[-1]})
             r = ask("chat/completions", {"messages": turns[:1], "max_tokens": 120, "seed": 5, "temperature": 0.8})
             texts.append(r["choices"][0]["message"]["content"])
+            if "image_input" in info["capabilities"]:
+                about = images.user(images.picture(images.shapes()),
+                                    "Describe this picture, then write a Python function that draws it.")
+                r = ask("chat/completions", {"messages": [about], "max_tokens": 200, "temperature": 0})
+                texts.append(r["choices"][0]["message"]["content"])
             print(f"       server {options and 'with the draft' or 'without'}: draft_mode {info.get('draft_mode')}, "
-                  f"capabilities {info['capabilities']}, 3 replies in {time.time() - seconds:.2f} s", flush=True)
+                  f"capabilities {info['capabilities']}, {len(texts)} replies in {time.time() - seconds:.2f} s", flush=True)
             replies.append((info.get("draft_mode"), texts))
         finally:
             process.terminate()

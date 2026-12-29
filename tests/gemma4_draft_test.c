@@ -369,7 +369,7 @@ static void check_pace(void) {
       assert(c.draft > 0 && c.row > 0 && c.fixed >= 0 && gemma4_draft_count(&p, c, 7));
     }
     assert(!gemma4_draft_by_default(releases[i].target, 0));
-    assert(gemma4_draft_by_default(releases[i].target, 1) == (releases[i].target != 1536));
+    assert(gemma4_draft_by_default(releases[i].target, 1));
   }
 }
 

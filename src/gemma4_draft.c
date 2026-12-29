@@ -387,16 +387,17 @@ static const float k_prior = 0.7f, k_weight = 3.0f, k_keep = 0.9f;
 
 // Timed on an M5 Max (docs/experiments.md). A block costs MLX targets, which have
 // decode kernels of their own (src/gemma4_step.c), most of a step before its
-// first row. For GGUF targets only the rows count.
+// first row. For GGUF targets only the rows count. The E2B's numbers for GGUF and
+// the E4B's for MLX were estimates, and are the ones their speeds were timed with.
 static const struct {
   uint32_t target;
   struct {
     gemma4_draft_costs costs;
-    uint8_t faster; // than no drafts, on every prompt, greedy and sampled
+    uint8_t faster; // than no drafts: overall by far, and level or better on every prompt
   } step, row;
 } k_costs[] = {
-    {1536, {{0.090f, 0.065f, 0.95f}, 0}, {{0.090f, 0.18f, 0}, 0}}, // GGUF not timed
-    {2560, {{0.090f, 0.065f, 0.95f}, 0}, {{0.036f, 0.18f, 0}, 1}}, // MLX not timed
+    {1536, {{0.090f, 0.065f, 0.95f}, 0}, {{0.090f, 0.18f, 0}, 1}},
+    {2560, {{0.090f, 0.065f, 0.95f}, 0}, {{0.036f, 0.18f, 0}, 1}},
     {2816, {{0.140f, 0.180f, 0.37f}, 0}, {{0.100f, 0.18f, 0}, 1}},
     {3840, {{0.067f, 0.063f, 0.91f}, 0}, {{0.056f, 0.27f, 0}, 1}},
     {5376, {{0.067f, 0.063f, 0.91f}, 0}, {{0.029f, 0.38f, 0}, 1}}, // MLX not timed

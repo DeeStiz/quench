@@ -105,8 +105,8 @@ typedef struct {
 } gemma4_draft_costs;
 // For a target of this width; step_kernels: its decode steps run on src/gemma4_step.c.
 gemma4_draft_costs gemma4_draft_cost(uint32_t target, int step_kernels);
-// Whether `quench serve` drafts with it unasked: only where it was faster on
-// every prompt we timed.
+// Whether `quench serve` drafts with it unasked: only where it was clearly faster
+// and slowed no prompt we timed.
 int gemma4_draft_by_default(uint32_t target, int gguf);
 
 // Of one request. It only counts tokens, so a request repeats exactly.

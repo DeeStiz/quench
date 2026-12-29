@@ -353,11 +353,11 @@ class CliTests(unittest.TestCase):
             r = self.quench("serve", name, "--dry-run", "--capacity", "4096", *args)
             words = r.stdout.split()
             return Path(words[words.index("--dflash") + 1]) if "--dflash" in words else None, r.stderr
-        for name in ("E4B", "12B"):
+        for name in ("E2B", "E4B", "12B"):
             assistant = self.models / f"{name}-assistant"
             self.assertEqual(serve(f"{name}-gguf"), (assistant, f"Draft model: {name}-assistant\n"))
             self.assertEqual(serve(f"{name}-gguf", "--no-draft"), (None, ""))
-        for name in ("E2B-gguf", "E2B-mlx", "E4B-mlx", "12B-mlx"):
+        for name in ("E2B-mlx", "E4B-mlx", "12B-mlx"):
             self.assertEqual(serve(name), (None, ""))
         self.assertEqual(serve("12B-mlx", "--dflash", str(self.models / "12B-assistant"))[0], self.models / "12B-assistant")
         beside = self.models / "E4B-gguf/companions"
