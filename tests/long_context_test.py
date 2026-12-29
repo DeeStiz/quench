@@ -218,7 +218,9 @@ def check(model, a, text, work, until, mlx_until, use_mlx):
                capture_output=True, check=True).stdout.splitlines()]
     spent = 0.0
     for i, key in enumerate(("short", "middle", "long")[:len(got)]):
-        ids, g, said, t = prompts[i], got[i], replies[i]["content"], times[i]
+        ids, g, t = prompts[i], got[i], times[i]
+        # Inkling-2 reasons even when asked not to, and may name the codes only there.
+        said = (replies[i].get("reasoning") or "") + (replies[i]["content"] or "")
         spent = g["first_id_s"] + (spent if g["reused"] else 0.0)
         result = {"prompt_ids": len(ids), "reused": g["reused"], "facts_end": where[i],
                   "reply": said, "found": [FACTS[n] in said for n in asked[i]],

@@ -453,7 +453,8 @@ class Check(unittest.TestCase):
         self.layout("small", small, [(0, offset - 10)], copies)
 
     def test_kv_slope_and_capacity_search(self):
-        write_model(self.root / "q35", QWEN35, [("language_model.w", "BF16", [64])])
+        text = QWEN35["text_config"] | {"max_position_embeddings": 262144}
+        write_model(self.root / "q35", QWEN35 | {"text_config": text}, [("language_model.w", "BF16", [64])])
         model = str(self.root / "q35")
         plan, _ = self.check(model, "--capacity", "4096", "--memory-gib", "64", code=0)
         self.assertEqual(plan["per_position"], 2 * 8 * 8 * 256 * 2)
@@ -474,7 +475,7 @@ class Check(unittest.TestCase):
                                          "--memory-gib", str(gib))
                     self.assertEqual(past["fit"], "does not fit")
                     self.assertEqual(r.returncode, 1)
-        self.assertEqual(last, 262144)  # Qwen3.5's positions (src/model_family.c)
+        self.assertEqual(last, 262144)  # the maximum its configuration names
         plan, _ = self.check(model, "--memory-gib", "4", code=1)
         self.assertEqual(plan["fit"], "does not fit")
         # "fits" keeps an eighth of the 2.67 GiB working set free; "tight" uses it.
@@ -487,7 +488,7 @@ class Check(unittest.TestCase):
     def test_options_the_family_rejects(self):
         write_model(self.root / "nem", NEMOTRON, TENSORS)
         model = str(self.root / "nem")
-        for args in (["--dflash", str(self.root)], ["--mtp", "2"], ["--capacity", "278529"],
+        for args in (["--dflash", str(self.root)], ["--mtp", "2"], ["--capacity", "1048577"],
                      ["--chunk", "4096"], ["--kv-cache", "fp8"], ["--capacity", "0"],
                      ["--chunk", "0"], ["--memory-gib", "inf"], ["--memory-gib", "16x"],
                      ["--memory-gib", "1e300"]):
@@ -562,21 +563,23 @@ class Check(unittest.TestCase):
         more, _ = self.check(str(root), "--memory-gib", "64", "--capacity", "4096", "--chunk", "1024", code=0)
         self.assertLess(more["scratch"], plan["scratch"])
 
-    def test_each_family_has_its_own_positions(self):
-        # Glimmer allows 1,048,576 positions, and the engine runs it at 131,200.
+    def test_each_model_runs_to_its_own_maximum(self):
         write_model(self.root / "glimmer", GLIMMER, TENSORS)
         glimmer = str(self.root / "glimmer")
         plan, _ = self.check(glimmer, "--memory-gib", "512", "--gpu-family", "10", code=0)
-        self.assertEqual((plan["engine_max_capacity"], plan["model_max_context"]), (131200, 1048576))
-        self.assertEqual(plan["max_capacity_fits"], 131072)
-        _, r = self.check(glimmer, "--capacity", "200000", "--memory-gib", "512", code=2)
-        self.assertIn("131200 positions Quench runs Muse Glimmer 1.5 at", r.stderr)
-        self.assertIn("own maximum is 1048576", r.stderr)
-        # The model's own maximum stops a family whose engine goes further.
+        self.assertEqual((plan["engine_max_capacity"], plan["model_max_context"]), (1048576, 1048576))
+        self.assertEqual(plan["max_capacity_fits"], 1048576)
+        _, r = self.check(glimmer, "--capacity", "1048577", "--memory-gib", "512", code=2)
+        self.assertIn("the model's maximum of 1048576 positions", r.stderr)
         write_model(self.root / "nem", NEMOTRON | {"max_position_embeddings": 200000}, TENSORS)
         plan, _ = self.check(str(self.root / "nem"), "--capacity", "max", "--memory-gib", "512",
                              code=0)
         self.assertEqual((plan["engine_max_capacity"], plan["capacity"]), (200000, 199680))
+        # Inkling-2 calls its maximum model_max_length.
+        own = INKLING["text_config"] | {"model_max_length": 200000}
+        write_model(self.root / "ink", INKLING | {"text_config": own}, TENSORS)
+        plan, _ = self.check(str(self.root / "ink"), "--memory-gib", "512", code=0)
+        self.assertEqual((plan["engine_max_capacity"], plan["model_max_context"]), (200000, 200000))
 
     def test_unsupported_models_name_a_relative(self):
         cases = (("qwen5_moe", "qwen4", "a newer version of"),

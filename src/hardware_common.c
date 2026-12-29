@@ -21,6 +21,14 @@ uint64_t qd_hardware_gpu_limit(const qd_hardware *h) {
   return h->working_set ? h->working_set : working_set_estimate(h->memory);
 }
 
+void qd_hardware_beside(qd_hardware *h, uint64_t elsewhere) {
+  uint64_t limit = qd_hardware_gpu_limit(h), usable = h->memory - h->memory / 8;
+  if (!elsewhere)
+    return;
+  uint64_t left = usable > elsewhere ? usable - elsewhere : 1; // 0 would mean unknown
+  h->working_set = left < limit ? left : limit;
+}
+
 // Digits only: strtoul would take a sign or spaces.
 static int digits(const char **text, unsigned long *out) {
   if (**text < '0' || **text > '9')

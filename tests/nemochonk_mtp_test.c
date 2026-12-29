@@ -81,9 +81,9 @@ int main(int argc, char **argv) {
   nkt_graph d = {.up_scales = 50, .down_scales = 51};
   for (uint32_t i = 0; i < NKT_TENSORS; ++i)
     d.w[i] = i + 1;
-  uint64_t actual = nkt_buffers(&d, QD_POSITION_LIMIT, allocate);
-  assert(actual >= state + kv * QD_POSITION_LIMIT);
-  assert(actual - state - kv * QD_POSITION_LIMIT < 4u * 16384);
+  uint64_t actual = nkt_buffers(&d, QD_ENGINE_MAX_CAPACITY, allocate);
+  assert(actual >= state + kv * QD_ENGINE_MAX_CAPACITY);
+  assert(actual - state - kv * QD_ENGINE_MAX_CAPACITY < 4u * 16384);
   assert(nkt_position(0, 2, 1, 8) == 1); // after the initial zero-hidden pair
   assert(nkt_position(2, 3, 3, 8) == 3); // first three proposals
   assert(nkt_position(3, 1, 6, 8) == 4); // rewind and replace a rejected draft
@@ -94,13 +94,13 @@ int main(int argc, char **argv) {
   graph(&d, 2047, 1, 1);
   graph(&d, 2048, 1, 1);
   graph(&d, 2047, 2, 0); // overwrite rejected keys across the sparse boundary
-  graph(&d, QD_POSITION_LIMIT - 1, 1, 1);
+  graph(&d, QD_ENGINE_MAX_CAPACITY - 1, 1, 1);
   qd_op ops[NKT_OPS];
   qd_graph image = {.ops = ops, .max = NKT_OPS};
   assert(!nkt_build(&image, &d, 1, 40, 0, 3, NKT_IMAGE_FEED));
   assert(!strcmp(image.ops[0].kernel, "nkt_join")); // BF16 features already staged
   qd_graph invalid = {0};
-  assert(nkt_build(&invalid, &d, QD_POSITION_LIMIT, 40, 0, 1, 0));
+  assert(nkt_build(&invalid, &d, QD_ENGINE_MAX_CAPACITY, 40, 0, 1, 0));
   assert(nkt_build(&invalid, &d, 0, 40, 0, NKT_CHUNK + 1, 0));
   assert(nkt_build(&invalid, &d, 0, 40, UINT32_MAX, 1, 1));
   assert(nkt_build(&invalid, &d, 0, 40, 0, 2, 1));

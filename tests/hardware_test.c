@@ -240,7 +240,22 @@ static void macos_override(void) {
   unsetenv("QUENCH_MACOS");
 }
 
+// Other apps' memory lowers what a model may use.
+static void beside_other_apps(void) {
+  const uint64_t gib = 1ull << 30;
+  qd_hardware h = {.memory = 48 * gib, .working_set = 37 * gib, .measured = 1};
+  qd_hardware_beside(&h, 0); // unknown
+  assert(h.working_set == 37 * gib);
+  qd_hardware_beside(&h, 4 * gib);
+  assert(h.working_set == 37 * gib);
+  qd_hardware_beside(&h, 14 * gib);
+  assert(h.working_set == 28 * gib);
+  qd_hardware_beside(&h, 60 * gib); // nothing left, which is not the same as unknown
+  assert(qd_hardware_gpu_limit(&h) == 1);
+}
+
 int main(void) {
+  beside_other_apps();
   assert(QD_MIN_APPLE_FAMILY <= QD_VERIFIED_APPLE_FAMILY &&
          QD_VERIFIED_APPLE_FAMILY <= QD_NEWEST_KNOWN_APPLE_FAMILY);
   assert(!strcmp(qd_gpu_status_name(QD_GPU_VERIFIED), "supported"));

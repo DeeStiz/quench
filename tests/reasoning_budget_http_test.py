@@ -27,7 +27,7 @@ def qwen4(binary, root):
             assert st == 200, (st, data)
             return data["choices"][0]["message"], data["usage"]
 
-        for bad in (0, 131201, -1, 3.5, "step", True, None):
+        for bad in (0, 1048577, -1, 3.5, "step", True, None):
             st, _, err, _ = s.post("/v1/chat/completions", chat("hello", 256, reasoning_budget=bad))
             assert st == 400 and "reasoning_budget" in err["error"]["message"], (bad, st, err)
         msg, usage = post()

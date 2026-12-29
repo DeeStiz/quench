@@ -48,7 +48,6 @@ int qd_is_dust(const json_t *config, const char *directory) {
 static const qd_model_family k_families[] = {
     {
         .arch = QD_ARCH_QWEN4,
-        .max_positions = QD_ENGINE_MAX_CAPACITY,
         .name = "qwen4",
         .display_name = "Qwen4",
         MATCHES({"qwen4_moe", NULL, NULL}, {NULL, "qwen4_moe_text", NULL},
@@ -71,7 +70,6 @@ static const qd_model_family k_families[] = {
     },
     {
         .arch = QD_ARCH_NEMOTRON_H,
-        .max_positions = 262144,
         .name = "nemotron_h",
         .display_name = "Nemotron-H",
         MATCHES({"nemotron_h", NULL, NULL}, {"nemotron_h_puzzle", NULL, NULL},
@@ -84,7 +82,6 @@ static const qd_model_family k_families[] = {
     },
     {
         .arch = QD_ARCH_QWEN35,
-        .max_positions = 262144,
         .name = "qwen3_5",
         .display_name = "Qwen3.5",
         MATCHES({"qwen3_5", NULL, NULL}, {"qwen3_5_text", NULL, NULL},
@@ -206,7 +203,6 @@ static const qd_model_family k_families[] = {
     },
     {
         .arch = QD_ARCH_QWEN4_EXP,
-        .max_positions = 262144,
         .name = "qwen4_exp",
         .display_name = "Qwen4-Exp",
         MATCHES({"qwen4_exp", NULL, NULL}, {NULL, "qwen4_exp_text", NULL},
@@ -250,10 +246,6 @@ uint32_t qd_capabilities(qd_arch arch) {
   return f ? f->capabilities : 0;
 }
 
-uint32_t qd_family_positions(qd_arch arch) {
-  const qd_model_family *f = qd_family(arch);
-  return f && f->max_positions ? f->max_positions : QD_BASE_POSITIONS;
-}
 
 static int field_matches(const char *want, const char *have) {
   if (!want)
@@ -355,6 +347,34 @@ json_t *qd_load_model_config(const char *directory, int *consolidated, char *err
     return NULL;
   }
   return root;
+}
+
+uint32_t qd_config_positions(const json_t *config, uint32_t *named) {
+  const json_t *text = json_object_get(config, "text_config");
+  if (!json_is_object(text))
+    text = json_object_get(config, "llm_config");
+  const json_t *const values[] = {
+      json_object_get(text, "max_position_embeddings"),
+      json_object_get(config, "max_position_embeddings"),
+      json_object_get(text, "model_max_length"), // Inkling-2
+  };
+  json_int_t own = 0;
+  for (size_t i = 0; i < sizeof values / sizeof *values && own <= 0; ++i)
+    own = json_integer_value(values[i]);
+  if (own < 0)
+    own = 0;
+  if (named)
+    *named = own > UINT32_MAX ? UINT32_MAX : (uint32_t)own;
+  return !own ? QD_BASE_POSITIONS
+              : own < QD_ENGINE_MAX_CAPACITY ? (uint32_t)own : QD_ENGINE_MAX_CAPACITY;
+}
+
+uint32_t qd_model_positions(const char *directory) {
+  int consolidated;
+  json_t *config = qd_load_model_config(directory, &consolidated, NULL, 0);
+  uint32_t positions = qd_config_positions(config, NULL);
+  json_decref(config);
+  return positions;
 }
 
 int qd_nemochonk_gguf(const char *directory) {

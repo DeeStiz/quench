@@ -1375,9 +1375,9 @@ static qd_adapter *mg15_open(const char *directory, const char *metallib,
     mg15_close((qd_adapter *)e);
     return NULL;
   }
-  uint32_t limit = e->g.cfg.max_positions < QD_POSITION_LIMIT
+  uint32_t limit = e->g.cfg.max_positions < QD_ENGINE_MAX_CAPACITY
                        ? e->g.cfg.max_positions
-                       : QD_POSITION_LIMIT;
+                       : QD_ENGINE_MAX_CAPACITY;
   e->g.capacity = options->capacity ? options->capacity
                                     : (limit < MG15_DEFAULT_CAPACITY
                                            ? limit

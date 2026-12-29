@@ -90,11 +90,11 @@ def main():
         for flags in LONG:
             compare(a, long_ids, flags, False)
             compare(a, long_ids, flags, True)
-    refused = subprocess.run([str(a.build / "quench-generate"), str(a.model), "--tokens", "278528",
+    refused = subprocess.run([str(a.build / "quench-generate"), str(a.model), "--tokens", "1048576",
                               "--ids", *map(str, ids)], capture_output=True, text=True)
-    if refused.returncode == 0 or "below position 278528" not in refused.stderr:
-        raise AssertionError(f"a request past position 278,528 was not refused: {refused.stderr}")
-    print("a request past position 278,528 is refused")
+    if refused.returncode == 0 or "below position 1048576" not in refused.stderr:
+        raise AssertionError(f"a request past position 1,048,576 was not refused: {refused.stderr}")
+    print("a request past position 1,048,576 is refused")
 
 
 if __name__ == "__main__":

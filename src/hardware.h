@@ -123,4 +123,13 @@ void qd_hardware_assume(qd_hardware *h, uint64_t memory);
 // else the estimate qd_hardware_assume would make.
 uint64_t qd_hardware_gpu_limit(const qd_hardware *h);
 
+// Bytes of memory that the other processes on this machine hold now, compressed
+// memory included and what is swapped out not. 0 when unknown.
+// QUENCH_OTHER_APPS_GIB replaces the measured value, for tests.
+uint64_t qd_memory_elsewhere(void);
+
+// Lowers h's working set to what is left beside `elsewhere` bytes, less an
+// eighth of memory for the system and its file cache. 0 changes nothing.
+void qd_hardware_beside(qd_hardware *h, uint64_t elsewhere);
+
 #endif

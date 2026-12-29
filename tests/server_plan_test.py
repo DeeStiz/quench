@@ -162,6 +162,16 @@ class ServerPlan(unittest.TestCase):
         self.assertIn("give a number", out["capacity_error"])
         self.assertEqual(out["capacity"], 0)
 
+    @unittest.skipUnless(sys.platform == "darwin", "other apps' memory is read on macOS")
+    def test_capacity_max_counts_other_apps(self):
+        def most(gib):
+            env = dict(os.environ, QUENCH_OTHER_APPS_GIB=str(gib))
+            return cli(self.q35, "--capacity", "max", code=0, env=env)["capacity"]
+        self.assertEqual(most(0), cli(self.q35)["max_capacity_fits"])
+        # A busy Mac gets the default, never less.
+        self.assertGreater(most(0), 65536)
+        self.assertEqual(most(1000), 65536)
+
     def test_a_capacity_past_the_limit_names_both_limits(self):
         out = cli(self.gem, "--capacity", 40000, "--memory-gib", 64, code=2)
         self.assertIn("the model's maximum of 32768 positions", out["capacity_error"])

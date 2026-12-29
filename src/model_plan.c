@@ -440,15 +440,7 @@ uint32_t qd_plan_default_capacity(qd_arch arch, const char *directory,
 }
 
 uint32_t qd_plan_position_limit(const qd_plan_context *c, uint32_t *model) {
-  const json_t *text = json_object_get(c->config, "text_config");
-  if (!json_is_object(text))
-    text = json_object_get(c->config, "llm_config");
-  uint64_t own = qd_plan_uint(text, "max_position_embeddings",
-                              qd_plan_uint(c->config, "max_position_embeddings", 0));
-  if (model)
-    *model = (uint32_t)qd_min64(own, UINT32_MAX);
-  uint32_t engine = qd_family_positions(c->arch);
-  return own ? (uint32_t)qd_min64(own, engine) : engine;
+  return qd_config_positions(c->config, model);
 }
 
 int qd_plan_past_limit(const qd_plan_context *c, uint32_t capacity, char *error, size_t size) {

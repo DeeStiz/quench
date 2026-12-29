@@ -39,6 +39,13 @@ static qd_arch chat_family(const char *config) {
   return a;
 }
 
+static void positions(const char *config, uint32_t named, uint32_t most) {
+  json_t *j = json_loads(config, 0, NULL);
+  uint32_t own;
+  assert(j && qd_config_positions(j, &own) == most && own == named);
+  json_decref(j);
+}
+
 int main(void) {
   // 1. Every family is complete across layers.
   assert(qd_family_count() == QD_ARCH_COUNT - 1);
@@ -54,9 +61,6 @@ int main(void) {
                ? f->dflash_min_rows >= 2 && f->dflash_max_rows > f->dflash_min_rows
                : !f->dflash_min_rows && !f->dflash_max_rows);
     assert(qd_capabilities(f->arch) == f->capabilities);
-    assert(qd_family_positions(f->arch) ==
-           (f->max_positions ? f->max_positions : QD_BASE_POSITIONS));
-    assert(qd_family_positions(f->arch) <= QD_ENGINE_MAX_CAPACITY);
     const qd_provider_policy *p = qd_provider_policy_for_arch(f->arch);
     assert(!qd_provider_policy_missing(f->arch) && p->arch == f->arch);
     assert(!strcmp(p->display_name, f->display_name));
@@ -77,7 +81,14 @@ int main(void) {
   assert(!qd_family(QD_ARCH_UNKNOWN) && !qd_family(QD_ARCH_COUNT));
   assert(!qc_chat_ops_for_format(QD_ARCH_UNKNOWN));
   assert(qd_capabilities(QD_ARCH_UNKNOWN) == 0);
-  assert(qd_family_positions(QD_ARCH_UNKNOWN) == QD_BASE_POSITIONS);
+  // A model runs to the maximum its configuration names, wherever that is.
+  positions("{\"max_position_embeddings\":40960}", 40960, 40960);
+  positions("{\"text_config\":{\"max_position_embeddings\":262144}}", 262144, 262144);
+  positions("{\"llm_config\":{\"max_position_embeddings\":1048576}}", 1048576, 1048576);
+  positions("{\"text_config\":{\"model_max_length\":1048576}}", 1048576, 1048576);
+  positions("{\"max_position_embeddings\":4194304}", 4194304, QD_ENGINE_MAX_CAPACITY);
+  positions("{\"model_max_length\":131073}", 0, QD_BASE_POSITIONS);
+  positions("{\"max_position_embeddings\":-1}", 0, QD_BASE_POSITIONS);
   assert(!strcmp(qd_arch_name(QD_ARCH_UNKNOWN), "unknown"));
 
   // 2. Shipped config shapes map to their family.

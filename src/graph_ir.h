@@ -49,11 +49,10 @@ typedef struct {
 int qd_plan_ops(const qd_op *ops, uint32_t count, uint8_t *plan);
 
 enum {
-  QD_POSITION_LIMIT = QD_BASE_POSITIONS, // families still at the first limit
   QD_MAX_CHUNK = 2048,
   QD_INDEX_MIN_BAND_BYTES = 32u << 20,
   QD_VERIFY_ROWS = 8,
-  QD_MAX_OPS = 4096,
+  QD_MAX_OPS = 12288, // 48 sparse layers of Qwen4 score 1,048,576 positions in 64 bands each
   QD_STOP_IDS = 8,
 };
 

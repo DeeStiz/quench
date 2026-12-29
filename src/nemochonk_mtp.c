@@ -111,7 +111,7 @@ static int load(nkt_graph *d, const char *directory, char *error, size_t size) {
 }
 
 nk_mtp *nk_mtp_open(const char *directory, uint32_t capacity, char *error, size_t size) {
-  if (!capacity || capacity > QD_POSITION_LIMIT) {
+  if (!capacity || capacity > QD_ENGINE_MAX_CAPACITY) {
     fail(error, size, "invalid capacity");
     return NULL;
   }

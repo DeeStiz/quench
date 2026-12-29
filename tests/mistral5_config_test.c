@@ -735,7 +735,7 @@ int main(int argc, char **argv) {
 
   scratch_checks(&c, 8, 1);
   scratch_checks(&c, 4096, 512);
-  scratch_checks(&c, 131200, 2048);
+  scratch_checks(&c, QD_ENGINE_MAX_CAPACITY, 2048);
 
   // 2. Unknown keys and unsupported values are refused by field and reason.
   refused("foo", json_integer(1), "foo");

@@ -338,7 +338,7 @@ int main(int argc, char **argv) {
   // engine's I/O buffers for the prompt instead.
   if (o.chunk > count)
     o.chunk = count;
-  uint32_t limit = qd_family_positions(arch);
+  uint32_t limit = qd_model_positions(model);
   if (!qd_request_fits(limit, count, tokens)) {
     fprintf(stderr, "the request must stay below position %u\n", limit);
     free(ids);
