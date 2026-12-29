@@ -974,7 +974,7 @@ static void packed_experts(const spec *s) {
       QD_GGML_TYPES(X)
 #undef X
   };
-  enum { TYPES = sizeof types / sizeof *types };
+  enum { TYPES = sizeof types / sizeof *types - 1 }; // the last is nvfp4_wide, which GGUF lacks
   uint32_t count, plain[2];
   open_capacity(s, CAPACITY, 1, 0);
   for (int large = 0; large < 2; ++large) {

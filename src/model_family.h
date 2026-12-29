@@ -36,6 +36,7 @@ typedef enum {
   QD_ARCH_GPT_OSS = 12,
   QD_ARCH_MISTRAL4 = 13,
   QD_ARCH_QWEN4_EXP = 14,
+  QD_ARCH_DORY2 = 15,
   QD_ARCH_COUNT
 } qd_arch;
 

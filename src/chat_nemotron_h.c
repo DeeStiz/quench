@@ -429,3 +429,14 @@ const qc_chat_ops qc_nemotron_h_chat_ops = {
     .parser_push = qc_parser_push_default,
     .read_call = nemotron_read_call,
 };
+
+// Dory2.0's template writes the same prompts. Its medium_effort is not offered.
+const qc_chat_ops qc_dory2_chat_ops = {
+    .format = QD_ARCH_DORY2,
+    .stop_ids = nemotron_stop_ids,
+    .reasoning_close_id = nemotron_reasoning_close_id,
+    .render = nemotron_render,
+    .parser_init = nemotron_parser_init,
+    .parser_push = qc_parser_push_default,
+    .read_call = nemotron_read_call,
+};

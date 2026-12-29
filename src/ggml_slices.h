@@ -250,6 +250,14 @@ template <uint TYPE> inline Packed16 ggml_slice(device const uchar *b, uint inde
     s.codes = uint4(as_type<uint>(c0), as_type<uint>(c1),
                     as_type<uint>(c2), as_type<uint>(c3));
     ggml_symmetric(s, ggml_ue4m3(b[sub]), 128);
+  } else if (TYPE == 100) { // the same codes in file order, after four F16 scales
+    b += index / 64 * 40;
+    device const uchar *q = b + 8 + (j & 3u) * 8;
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 4; ++i)
+      s.codes[i] = as_type<uint>(uchar4(ggml_nvfp4[q[2 * i] & 15], ggml_nvfp4[q[2 * i] >> 4],
+                                        ggml_nvfp4[q[2 * i + 1] & 15], ggml_nvfp4[q[2 * i + 1] >> 4]));
+    ggml_symmetric(s, ggml_half(b + (j & 3u) * 2) * 0x1p-11f, 128);
   } else if (TYPE == 42) { // 64 weights, four neighbours in a byte
     b += index / 64 * 18;
     uint4 four = uint4(*(device const packed_uchar4 *)(b + 2 + j % 4 * 4));
@@ -278,7 +286,7 @@ template <uint TYPE> inline Packed16 ggml_slice(device const uchar *b, uint inde
   } else {
     static_assert(iq_bytes || TYPE == 14 || TYPE == 13 || TYPE == 12 || TYPE == 11 || TYPE == 10 ||
                   TYPE == 40 || TYPE == 42 || TYPE == 2 || TYPE == 8 || TYPE == 3 || TYPE == 6 ||
-                  TYPE == 7 || TYPE == 20 || TYPE == 39, "no such type");
+                  TYPE == 7 || TYPE == 20 || TYPE == 39 || TYPE == 100, "no such type");
     b += index / 256 * 210;
     s.codes = (ggml_load16(b + j / 8 * 64 + j % 4 * 16) >> (j / 4 % 2 * 4) & 0x0f0f0f0fu) |
               (ggml_load16(b + 128 + j / 8 * 32 + side) >> (j & 6) & 0x03030303u) << 4;
@@ -289,16 +297,17 @@ template <uint TYPE> inline Packed16 ggml_slice(device const uchar *b, uint inde
 
 // Byte size of n contiguous weights in ggml's packed layout (n % block == 0).
 template <uint TYPE> inline ulong ggml_bytes(ulong n) {
-  constexpr ulong blk = TYPE < 10 || TYPE == 20 || TYPE == 39 ? 32 : TYPE == 40 || TYPE == 42 ? 64 : 256;
+  constexpr ulong blk = TYPE < 10 || TYPE == 20 || TYPE == 39 ? 32
+                      : TYPE == 40 || TYPE == 42 || TYPE == 100 ? 64 : 256;
   constexpr ulong sz = TYPE == 2 ? 18 : TYPE == 8 ? 34 : TYPE == 10 ? 84 : TYPE == 11 ? 110
                      : TYPE == 12 ? 144 : TYPE == 13 ? 176 : TYPE == 14 ? 210
-                     : TYPE == 40 ? 36 : TYPE == 42 ? 18 : TYPE == 16 ? 66 : TYPE == 17 ? 74
+                     : TYPE == 40 ? 36 : TYPE == 100 ? 40 : TYPE == 42 ? 18 : TYPE == 16 ? 66 : TYPE == 17 ? 74
                      : TYPE == 18 ? 98 : TYPE == 19 ? 50 : TYPE == 21 ? 110 : TYPE == 22 ? 82
                      : TYPE == 23 ? 136 : TYPE == 3 ? 20 : TYPE == 6 ? 22 : TYPE == 7 ? 24
                      : TYPE == 20 ? 18 : TYPE == 39 ? 17 : 56;
   static_assert(TYPE == 2 || TYPE == 3 || (TYPE >= 6 && TYPE <= 8) || (TYPE >= 10 && TYPE <= 14) ||
                 (TYPE >= 16 && TYPE <= 19) || (TYPE >= 20 && TYPE <= 23) ||
-                TYPE == 29 || TYPE == 39 || TYPE == 40 || TYPE == 42, "no such type");
+                TYPE == 29 || TYPE == 39 || TYPE == 40 || TYPE == 42 || TYPE == 100, "no such type");
   return (n / blk) * sz;
 }
 

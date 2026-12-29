@@ -103,6 +103,7 @@ An M5 or M6 GPU runs `matmul2d` on matrix units. An M1 to M4 has none, so its sh
 | NemoChonk | `staged`, `nemochonk_moe` | Prompts | None |
 | Gemma 4 | `staged`, `gemma4` | Prompts | Up to 15 rows at a time, 8 for the 26B-A4B |
 | LFM3 | `staged`, `muse_glimmer`, `dflash` | Prompts | Up to 8 rows at a time |
+| Dory2.0 | `staged`, `muse_glimmer`, `dflash` | Prompts | Up to 8 rows at a time |
 | Shared decoder (Qwen3, Llama 3, GLM-4.7-Flash, GPT-OSS, Mistral Small 4) | `staged`, `decoder_attention`, `latent_attention`, `muse_glimmer`, `exl3` | Prompts | Up to 8 rows at a time |
 | Muse Glimmer | `muse_glimmer`, `int8_prefill` for [8-bit prompts](int8-prefill.md) on an M5 (INT4 and MLX g64), and `staged` and `ple` for [MLX files](muse-glimmer.md#mlx-affine-checkpoints) | Prompts, and checking 6 or more tokens at once with a draft | Up to 15 rows at a time, 5 with a draft or an MLX file |
 | Draft models | `dflash`, `dspark`, `muse_glimmer`, `ple`, `quant_decode`, `vocabulary` | Every drafted block | None. Decode without a draft |

@@ -30,6 +30,7 @@ static const qd_family_planner *const k_planners[QD_ARCH_COUNT] = {
     [QD_ARCH_MUSE_GLIMMER] = &qd_plan_muse_glimmer,
     [QD_ARCH_LFM3] = &qd_plan_lfm3,
     [QD_ARCH_QWEN4_EXP] = &qd_plan_qwen4_exp,
+    [QD_ARCH_DORY2] = &qd_plan_dory2,
 };
 
 static const qd_family_planner *planner_of(qd_arch arch) {

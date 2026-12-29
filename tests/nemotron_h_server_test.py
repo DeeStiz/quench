@@ -44,7 +44,7 @@ def main():
 
     reasoning, content, calls, finish, usage, _ = stream(base, dict(body,
         messages=[{"role": "user", "content": "What is 17 times 24? Show your reasoning."}],
-        enable_thinking=True, max_tokens=1024))
+        enable_thinking=True, max_tokens=2048))
     assert reasoning.strip() and "408" in content and not calls and finish == "stop", (reasoning, content, calls, finish)
     assert usage["completion_tokens"] > 0, usage
     print(f"Streamed reasoning and answer: 408 ({usage['completion_tokens']} tokens)", flush=True)

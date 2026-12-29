@@ -39,6 +39,7 @@ CASES = [
     ("Mistral 5 NemoChonk", "mistral5", None, None),
     ("Nemotron-H, Cascade 3", "nemotron_h", None, None),
     ("Nemotron-H, Cascade 3", "nemotron_h", CASCADE3, None),
+    ("Dory2.0", "dory2", None, None),
     ("LFM3", "lfm3", None, None),
     ("Qwen3", "qwen3", TEMPLATE + CLOSES, None),
     ("Qwen3", "qwen3, prompts open <think>", None, None),

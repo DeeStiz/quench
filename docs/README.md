@@ -40,6 +40,7 @@ Start with [current status](current-status.md) and [supported models](runtime.md
 | [nemochonk-studies.md](nemochonk-studies.md) | NemoChonk Python oracle, requantisation study and converter core |
 | [muse-glimmer.md](muse-glimmer.md) | Muse Glimmer 1.5 INT4, MLX affine, Quench4 and GGUF adapter, DFlash-2, reuse, restart checkpoints and OpenCode replays |
 | [quench4.md](quench4.md) | Glimmer 30B · Quench4 mixed-precision plan and the Quench4 offline quantizer (`tools/quench_quantize.py`) |
+| [dory2.md](dory2.md) | Dory2.0: looped GDP and attention model, weight formats, accuracy and tests |
 | [lfm3.md](lfm3.md) | LFM3-VL: architecture, DFlash2 draft, image input and tests |
 | [sabi.md](sabi.md) | Sabi-Noema 1.5 LoopRes on Qwen3.5 |
 

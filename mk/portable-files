@@ -328,6 +328,18 @@ src/chat_thinking.h
 src/chat_lfm3.c
 tests/lfm3_config_test.c
 mk/lfm3.mk
+# Dory2.0: config reader, weight conversion, graph builder and memory plan.
+src/microscaled.c
+src/microscaled.h
+src/dory2_config.c
+src/dory2_config.h
+src/dory2_weights.c
+src/dory2_weights.h
+src/dory2_graph.c
+src/dory2_graph.h
+src/plan_dory2.c
+tests/dory2_test.c
+mk/dory2.mk
 # Modular runtime headers, manifest lint, and newly wired portable C unit suites.
 src/stage_device.h
 src/graph_ir.h
@@ -616,6 +628,7 @@ src/engine.c
 src/gemma4.c
 src/inkling2.c
 src/lfm3.c
+src/dory2.c
 src/nemochonk.c
 src/nemotron_h.c
 src/qwen35.c
