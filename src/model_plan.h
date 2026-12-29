@@ -122,6 +122,11 @@ qd_fit qd_plan_fit(const qd_memory_plan *plan, const qd_hardware *hw);
 uint64_t qd_plan_scratch_limit(void);
 const char *qd_fit_name(qd_fit fit);
 
+// The context to suggest for a model on this machine, given the longest that
+// fits with room to spare and at all: what reads in reasonable time
+// (qd_provider_policy.long_context) or less memory allows. 0 when none fits.
+uint32_t qd_plan_recommended(qd_arch arch, uint32_t fits, uint32_t tight, const qd_hardware *hw);
+
 // The positions the engine allows for this model, and in *model (when not NULL)
 // the model's own maximum, 0 when its configuration has none. An adapter can
 // stop earlier for a rarer reason (a Qwen3.5 loop's initial state), which only

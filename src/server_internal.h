@@ -38,6 +38,8 @@ enum {
   // Connection threads beyond the queue depth: the running request, the
   // media lanes and the requests that never wait (health, catalog, status).
   SPARE_CONNECTIONS = 64,
+  MIN_CONTEXT = 1024, // the least a client may choose
+  MAX_CHOICES = 32, // models with a context that a client chose
 };
 
 typedef struct {
@@ -54,6 +56,7 @@ typedef struct {
   _Atomic(qd_arch) arch; // set at startup, or on first use for a late alternate
   cache_settings cache;
   int capacity_set; // --capacity named it; otherwise cache.capacity is the default
+  uint32_t chosen;  // the context a client asked for, 0 for cache.capacity
   qv_connector vision;
   int nemo_head; // validated MTP companion
   uint64_t est_bytes, stamp;
@@ -180,12 +183,20 @@ typedef struct {
   int hardware_known;
   qs_model_plan plans[ENGINE_SLOTS];
   uint8_t plan_ready[ENGINE_SLOTS];
+  // Contexts that clients chose with POST /v1/models/load, by model, until the
+  // server restarts. The plan has the name and the capacity. Also plan_lock.
+  struct {
+    uint64_t stamp; // the slot's, so a replaced checkpoint starts over
+    qs_model_plan plan;
+  } choices[MAX_CHOICES];
+  uint32_t choice_count;
   qsm_monitor memory; // memory-pressure shedding (server_memory.h)
 } server;
 
 // Core logging, planning, and lane coordination helpers (server_main.c).
 void say(const char *format, ...);
 void slot_plan(server *s, uint32_t i, qs_model_plan *out);
+int chosen_plan(server *s, const model_slot *m, qs_model_plan *out);
 void discovered_slot(const config *cfg, model_slot *m, const qs_entry *e);
 const char *tts_device(server *s, const qv_tts *t);
 void heavy_begin(server *s);

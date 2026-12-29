@@ -25,6 +25,9 @@ typedef struct {
   const char *media_label;          // Log label ("images" or "media blocks")
   uint32_t default_chunk;           // Server prefill chunk default
   uint32_t default_capacity;        // Default capacity when not auto-tuned
+  // The longest context to suggest, where an M5 Max read a prompt that long in
+  // about two minutes (docs/experiments.md). 0 suggests the default.
+  uint32_t long_context;
   uint32_t default_copy_gram;       // 0 disables copy drafting
   uint32_t default_mtp_depth;       // MTP draft depth when no DFlash2
   uint32_t default_mtp_vocab_limit; // Draft head shortlist when MTP active

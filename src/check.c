@@ -312,7 +312,7 @@ static void print_json(const char *dir, const qd_memory_plan *p, qd_fit fit,
   const qd_model_family *f = qd_family(p->arch);
   json_t *out = json_pack(
       "{s:b,s:s,s:s,s:I,s:I,s:s,s:s,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,"
-      "s:s,s:s,s:s,s:s,s:I,s:I,s:I,s:I,s:I,s:I,s:{s:I,s:I,s:I,s:I,s:b,s:b,s:s}}",
+      "s:s,s:s,s:s,s:s,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:{s:I,s:I,s:I,s:I,s:b,s:b,s:s}}",
       "supported", 1, "model", dir, "family", f ? f->name : "", "capacity",
       (json_int_t)p->capacity, "chunk", (json_int_t)p->chunk, "kv", qd_kv_name(p->kv_nvfp4),
       "drafts", p->drafts, "weights", (json_int_t)p->weights, "weight_copies",
@@ -325,8 +325,10 @@ static void print_json(const char *dir, const qd_memory_plan *p, qd_fit fit,
       (json_int_t)p->disk_bytes, "fit", qd_fit_name(fit), "gpu",
       qd_gpu_status_name(gpu->status), "gpu_generation", gpu->generation, "gpu_summary",
       gpu->summary, "max_capacity_fits", (json_int_t)fits, "max_capacity_tight",
-      (json_int_t)tight, "engine_max_capacity", (json_int_t)p->max_capacity, "model_max_context",
-      (json_int_t)p->model_positions, "prompt", (json_int_t)o->prompt, "tokens",
+      (json_int_t)tight, "recommended_context",
+      (json_int_t)qd_plan_recommended(p->arch, fits, tight, hw), "engine_max_capacity",
+      (json_int_t)p->max_capacity, "model_max_context", (json_int_t)p->model_positions,
+      "prompt", (json_int_t)o->prompt, "tokens",
       (json_int_t)(o->prompt ? o->tokens ? o->tokens : 1 : 0), "hardware", "memory",
       (json_int_t)hw->memory, "working_set", (json_int_t)qd_hardware_gpu_limit(hw), "max_buffer",
       (json_int_t)hw->max_buffer, "apple_family", (json_int_t)hw->apple_family, "measured",
@@ -683,6 +685,8 @@ int quench_check_main(int argc, char **argv) {
     if (fit != QD_FIT_NO && p.total > qd_hardware_gpu_limit(&now))
       printf("  Not beside what is open now: other apps hold %.1f GiB of memory. Close some, or use\n"
              "  less context.\n", (double)elsewhere / GiB);
+    if (tight)
+      printf("  Suggested context: %u positions\n", qd_plan_recommended(p.arch, fits, tight, &hw));
     if (fits)
       printf("  Longest context with room to spare: %u positions\n", fits);
     if (tight > fits)

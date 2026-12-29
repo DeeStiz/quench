@@ -357,15 +357,14 @@ static json_t *usage(uint32_t prompt, uint32_t completion, uint32_t cached,
 
 static int timer_stop;
 
-// Slot i as reopen() opens it, for the memory planner.
-static qs_model plan_request(const config *cfg, uint32_t i) {
-  const model_slot *m = &cfg->models[i];
+// A slot as reopen() opens it, for the memory planner.
+static qs_model plan_request(const config *cfg, const model_slot *m) {
   return (qs_model){.name = m->name,
                     .directory = m->dir,
                     .dflash_dir = m->dflash,
                     .arch = m->arch,
-                    .capacity = m->cache.capacity,
-                    .capacity_default = !m->capacity_set,
+                    .capacity = m->chosen ? m->chosen : m->cache.capacity,
+                    .capacity_default = !m->chosen && !m->capacity_set,
                     .chunk = cfg->chunk,
                     .kv_nvfp4 = m->cache.kv_cache_q4,
                     .prefill = m->cache.prefill,
@@ -387,13 +386,50 @@ void slot_plan(server *s, uint32_t i, qs_model_plan *out) {
   pthread_mutex_unlock(&s->plan_lock);
   if (ready)
     return;
-  qs_model m = plan_request(s->cfg, i);
+  qs_model m = plan_request(s->cfg, &s->cfg->models[i]);
   qs_plan_model(&m, s->hardware_known ? &s->hardware : NULL, out);
   if (m.arch == QD_ARCH_UNKNOWN)
     return;
   pthread_mutex_lock(&s->plan_lock);
+  if (s->plan_ready[i]) // a client chose another context meanwhile
+    *out = s->plans[i];
   s->plans[i] = *out;
   s->plan_ready[i] = 1;
+  pthread_mutex_unlock(&s->plan_lock);
+}
+
+// The plan at the context a client chose for this model; 0 when none did.
+int chosen_plan(server *s, const model_slot *m, qs_model_plan *out) {
+  int found = 0;
+  pthread_mutex_lock(&s->plan_lock);
+  for (uint32_t i = 0; i < s->choice_count && !found; ++i) {
+    found = s->choices[i].stamp == m->stamp && !strcmp(s->choices[i].plan.name, m->name);
+    if (found)
+      *out = s->choices[i].plan;
+  }
+  pthread_mutex_unlock(&s->plan_lock);
+  return found;
+}
+
+// Opens slot i with this plan's context from now on. A choice is remembered for
+// the model, since a discovered one loses its slot.
+static void set_context(server *s, uint32_t i, uint32_t chosen, const qs_model_plan *plan) {
+  model_slot *m = &s->cfg->models[i];
+  pthread_mutex_lock(&s->plan_lock);
+  m->chosen = chosen;
+  s->plans[i] = *plan;
+  s->plan_ready[i] = m->arch != QD_ARCH_UNKNOWN; // else planned once it is known
+  uint32_t at = 0;
+  while (at < s->choice_count && strcmp(s->choices[at].plan.name, m->name))
+    ++at;
+  if (at < s->choice_count) // drop the old choice, or the oldest of a full list
+    memmove(&s->choices[at], &s->choices[at + 1], (--s->choice_count - at) * sizeof *s->choices);
+  else if (chosen && s->choice_count == MAX_CHOICES)
+    memmove(s->choices, s->choices + 1, --s->choice_count * sizeof *s->choices);
+  if (chosen) {
+    s->choices[s->choice_count].stamp = m->stamp;
+    s->choices[s->choice_count++].plan = *plan;
+  }
   pthread_mutex_unlock(&s->plan_lock);
 }
 
@@ -654,7 +690,7 @@ static int reopen(server *s) {
   }
   const qd_provider_policy *pol = qd_provider_policy_for_arch(m->arch);
   int mtp = pol->default_mtp_depth && !m->dflash[0];
-  qd_engine_options o = {.capacity = m->cache.capacity,
+  qd_engine_options o = {.capacity = m->chosen ? m->chosen : m->cache.capacity,
                          .chunk = pol->default_chunk,
                          .depth = mtp ? pol->default_mtp_depth : 0,
                          .batch_verify = pol->batch_verify,
@@ -990,8 +1026,11 @@ static int prepare_discovered(server *s, connection *c, const qs_entry *entry,
     s->cached[i] = NULL;
   }
   discovered_slot(s->cfg, &s->cfg->models[i], entry);
+  qs_model_plan plan = entry->plan;
+  if (chosen_plan(s, &s->cfg->models[i], &plan))
+    s->cfg->models[i].chosen = plan.capacity;
   pthread_mutex_lock(&s->plan_lock);
-  s->plans[i] = entry->plan;
+  s->plans[i] = plan;
   s->plan_ready[i] = 1;
   pthread_mutex_unlock(&s->plan_lock);
   *target = i;
@@ -1907,17 +1946,88 @@ static void systemone(server *s, connection *c, const request *r) {
   json_decref(body);
 }
 
-// A model picker can start loading while the user composes a message.
-// Never accept a filesystem path or use the chat endpoint's fallback.
+// Opens the active model again, at the context its slot now has. Codes as
+// switch_model, which this leaves to load the old context after a failure.
+static int resize_model(server *s, char *error, size_t size) {
+  int drained = 0, rc = 0;
+  qs_model_plan plan;
+  qs_decision fit;
+  chat_load_begin(s);
+  chat_fit(s, s->active, &plan, &fit, &drained);
+  if (fit.action == QS_REFUSE) {
+    snprintf(error, size, "%s", fit.message);
+    rc = -2;
+  } else if (reopen(s)) {
+    snprintf(error, size, "cannot open %s with %u tokens of context", plan.name, plan.capacity);
+    rc = -1;
+  } else
+    say("%s now holds %u tokens of context", plan.name, plan.capacity);
+  chat_load_end(s);
+  if (drained)
+    heavy_end(s);
+  return rc;
+}
+
+// The context a client asks for: a number, "max", or "auto" for the server's
+// own. Plans slot i at it. 0, or -1 with the reason it cannot be.
+static int plan_context(server *s, uint32_t i, const json_t *want, uint32_t *chosen,
+                        qs_model_plan *plan, char *error, size_t size) {
+  const char *word = json_string_value(want);
+  json_int_t n = json_integer_value(want);
+  const qd_hardware *hw = s->hardware_known ? &s->hardware : NULL;
+  model_slot m = s->cfg->models[i];
+  *chosen = 0;
+  if (!word || strcmp(word, "auto")) {
+    qs_model ask = plan_request(s->cfg, &m);
+    if (word ? strcmp(word, "max") != 0 : n < MIN_CONTEXT || n >= UINT32_MAX) {
+      snprintf(error, size, "context_length must be a number of at least %d, \"max\" or \"auto\"",
+               MIN_CONTEXT);
+      return -1;
+    }
+    ask.capacity = word ? QS_CAPACITY_MAX : (uint32_t)n;
+    if (qs_resolve_capacity(&ask, hw, chosen, error, size))
+      return -1;
+  }
+  m.chosen = *chosen;
+  qs_model ask = plan_request(s->cfg, &m);
+  qs_plan_model(&ask, hw, plan);
+  return 0;
+}
+
+// Whether a plan for more context leaves the memory that other apps hold now.
+// 0, or -1 with the reason.
+static int fits_beside_apps(const server *s, const qs_model_plan *plan, char *error,
+                            size_t size) {
+  if (!plan->planned || !s->hardware.measured || s->cfg->allow_overcommit)
+    return 0;
+  const double gib = 1ull << 30;
+  uint64_t elsewhere = qd_memory_elsewhere();
+  qd_hardware now = s->hardware;
+  qd_hardware_beside(&now, elsewhere);
+  if (plan->plan.total <= qd_hardware_gpu_limit(&now))
+    return 0;
+  snprintf(error, size,
+           "%s needs %.1f GiB of memory with %u tokens of context, and other apps hold %.1f GiB "
+           "of this Mac's %.0f GiB; choose less context or close some apps",
+           plan->name, (double)plan->plan.total / gib, plan->capacity, (double)elsewhere / gib,
+           (double)s->hardware.memory / gib);
+  return -1;
+}
+
+// A model picker can start loading while the user composes a message, and
+// choose the context. Never accept a filesystem path or use the chat
+// endpoint's fallback.
 static void load_model(server *s, connection *c, const request *r) {
   json_error_t je;
   json_t *body = json_loadb(r->body ? r->body : "", r->body_len,
                             JSON_REJECT_DUPLICATES, &je);
   const char *name = json_string_value(json_object_get(body, "model"));
-  if (!name || !*name || json_object_size(body) != 1) {
+  json_t *context = json_incref(json_object_get(body, "context_length"));
+  if (!name || !*name || json_object_size(body) != (context ? 2 : 1)) {
+    json_decref(context);
     json_decref(body);
     respond_error(c, 400, "invalid_request_error", NULL,
-                  "expected a single nonempty model ID");
+                  "expected a nonempty model ID and, at most, a context_length");
     return;
   }
   int idx = find_model(s->cfg, name);
@@ -1926,7 +2036,14 @@ static void load_model(server *s, connection *c, const request *r) {
   json_t *non_llm = idx < 0 && !discovered ? lookup_non_llm(s, name) : NULL;
   json_decref(body);
   if (idx < 0 && !discovered && !non_llm) {
+    json_decref(context);
     respond_error(c, 404, "invalid_request_error", "model_not_found", "model not found");
+    return;
+  }
+  if (non_llm && context) {
+    json_decref(context);
+    json_decref(non_llm);
+    respond_error(c, 400, "invalid_request_error", NULL, "only chat models take a context_length");
     return;
   }
   if (non_llm) {
@@ -1938,17 +2055,51 @@ static void load_model(server *s, connection *c, const request *r) {
   uint32_t target = (uint32_t)idx;
   // A switch takes its turn with the chat requests instead of passing them.
   char label[SQ_LABEL] = "";
-  if (queue_enter(s, c, r, NULL, 0, 0, UINT64_MAX, label, &(sq_pass){0}))
+  if (queue_enter(s, c, r, NULL, 0, 0, UINT64_MAX, label, &(sq_pass){0})) {
+    json_decref(context);
     return;
+  }
   if (discovered && prepare_discovered(s, c, &entry, &target)) {
+    json_decref(context);
     sq_gate_leave(&s->queue);
     return;
   }
+  char error[1280];
+  uint32_t chosen = 0, before = s->cfg->models[target].chosen;
+  qs_model_plan old, plan;
+  slot_plan(s, target, &old);
+  int bad = context && plan_context(s, target, context, &chosen, &plan, error, sizeof error);
+  int set = context && !bad, resize = set && plan.capacity != old.capacity;
+  json_decref(context);
+  if (bad) {
+    sq_gate_leave(&s->queue);
+    respond_error(c, 400, "invalid_request_error", NULL, error);
+    return;
+  }
+  // The server's own setting always opens, however much other apps hold.
+  if (chosen && plan.capacity > old.capacity &&
+      plan.capacity > s->cfg->models[target].cache.capacity &&
+      fits_beside_apps(s, &plan, error, sizeof error)) {
+    sq_gate_leave(&s->queue);
+    respond_error(c, 503, "server_error", "insufficient_memory", error);
+    return;
+  }
+  if (set)
+    set_context(s, target, chosen, &plan);
   ql_acquire(&s->lanes, QL_LANE_LLM, llm_resident_bytes(s, target));
-  int changed = !s->engine || target != s->active;
+  // A media lane may have closed the active model since; the new size is checked all the same.
+  resize = resize && target == s->active;
+  int was_open = s->engine != NULL;
+  int changed = resize || !s->engine || target != s->active;
   double begin = now();
-  char error[512];
-  int rc = switch_model(s, target, error, sizeof error);
+  int rc = resize ? resize_model(s, error, sizeof error)
+                  : switch_model(s, target, error, sizeof error);
+  if (rc && set) { // the context that worked before, open again if it was
+    char ignored[512];
+    set_context(s, target, before, &old);
+    if (resize && was_open && !s->engine && switch_model(s, target, ignored, sizeof ignored))
+      say("could not open %s again: %s", old.name, ignored);
+  }
   double elapsed = now() - begin;
   llm_release(s);
   json_t *loaded = rc ? NULL : model_json(s, target, QS_LIST_OPENAI);
@@ -1958,8 +2109,20 @@ static void load_model(server *s, connection *c, const request *r) {
                   rc == -2 ? "insufficient_memory" : NULL, error);
     return;
   }
-  respond_json(c, 200, json_pack("{s:o,s:b,s:f}", "model", loaded,
-                                 "changed", changed, "load_s", elapsed));
+  json_t *reply = json_pack("{s:o,s:b,s:f}", "model", loaded, "changed", changed, "load_s",
+                            elapsed);
+  uint32_t suggested = set && plan.planned
+                           ? qd_plan_recommended(plan.plan.arch, plan.max_fits, plan.max_tight,
+                                                 &s->hardware) : 0;
+  if (chosen && suggested && chosen > suggested) {
+    snprintf(error, sizeof error,
+             chosen > plan.max_fits
+                 ? "%u tokens leave little memory for other work; %u are suggested on this Mac"
+                 : "long prompts can take minutes to read at %u tokens; %u are suggested on this Mac",
+             chosen, suggested);
+    json_object_set_new(reply, "warning", json_string(error));
+  }
+  respond_json(c, 200, reply);
 }
 
 // Refuses a request that a web page may have sent without the user's leave
@@ -2276,10 +2439,10 @@ static int detect_models(config *cfg, const start_options *o, const qd_hardware 
     // for an eligible Qwen4 with NVFP4 KV). A plan never lowers it.
     slot->capacity_set = slot->cache.capacity != 0;
     if (!slot->capacity_set) {
-      qs_model request = plan_request(cfg, i);
+      qs_model request = plan_request(cfg, slot);
       slot->cache.capacity = qs_default_capacity(&request, hardware);
     } else {
-      qs_model request = plan_request(cfg, i);
+      qs_model request = plan_request(cfg, slot);
       int most = slot->cache.capacity == QS_CAPACITY_MAX;
       char why[1280];
       if (qs_resolve_capacity(&request, hardware, &slot->cache.capacity,

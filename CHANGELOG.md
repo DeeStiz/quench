@@ -5,6 +5,7 @@ Changes in each release, newest first. The archives and their checksums are on t
 ## Unreleased
 
 - **Longer conversations.** A model now runs up to the maximum its configuration names, 1,048,576 tokens at most, if the memory is there. Most families stopped at 131,200 before. Ask for a length with `--capacity N`, or the longest that fits beside your open apps with `--capacity max`. The longest prompt read so far is 278,528 tokens, on Qwen4, so treat longer ones as untested. The defaults stay as they were. See [longest context](docs/memory-planning.md#longest-context).
+- **A context for each Mac, and your own choice.** `quench check` and `/v1/models` suggest a context length for each model from its speed and this Mac's memory. A client can open a model with [any length that fits](docs/server-api.md#selecting-a-model), without restarting the server.
 
 ## 0.4.0
 
