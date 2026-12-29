@@ -1,4 +1,4 @@
-"""GPU-free checks for tools/reasoning_bench.py, tools/eval_tasks.py and tools/reasoning_compare.py.
+"""GPU-free checks for the reasoning and coding benchmarks, task fixtures and comparison tool.
 
 No live server: tasks run through an injected responder or a fake HTTP server
 on an ephemeral loopback port. Every extended task's expected answer is
@@ -23,9 +23,11 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
+import coding_bench as CB  # noqa: E402
 import eval_tasks as E  # noqa: E402
 import reasoning_bench as RB  # noqa: E402
 import reasoning_compare as RC  # noqa: E402
@@ -1026,6 +1028,44 @@ class AgentTest(unittest.TestCase):
 
 
 class EndToEndTest(unittest.TestCase):
+    def test_server_effort_profile(self):
+        tasks = E.build_tasks(haystack=800)
+        server = FakeServer(tasks)
+        self.addCleanup(server.close)
+        with scratch() as d, contextlib.redirect_stdout(io.StringIO()):
+            path = Path(d) / "profile.jsonl"
+            self.assertEqual(RB.main(["M", str(path), "--port", str(server.port), "--suite", "full",
+                                      "--only", "tool,tool_chain,effort_none", "--effort", "default",
+                                      "--haystack-tokens", "800"]), 0)
+            rows = {r["case"]: r for r in map(json.loads, path.read_text().splitlines())}
+        for name in ("tool", "tool_chain"):
+            self.assertEqual(rows[name]["effort"], "default")
+            self.assertGreater(len(rows[name]["turns"]), 1)
+            for turn in rows[name]["turns"]:
+                self.assertNotIn("reasoning_effort", turn["request"])
+        self.assertEqual(rows["effort_none"]["turns"][0]["request"]["reasoning_effort"], "none")
+
+    def test_coding_effort_includes_warmup_and_followup(self):
+        event = b'data: {"usage":{"prompt_tokens":2,"completion_tokens":1}}\n'
+        for flags, effort in [([], "low"), (["--effort", "default"], "default"), (["--effort", "none"], "none")]:
+            with (
+                scratch() as d,
+                contextlib.redirect_stdout(io.StringIO()),
+                patch.object(CB, "prompts", return_value={name: name for name in CB.LIMITS}),
+                patch.object(CB.urllib.request, "urlopen", side_effect=lambda *a, **k: io.BytesIO(event)) as post,
+            ):
+                path = Path(d) / "coding.jsonl"
+                CB.main([str(path), "M", *flags])
+                rows = list(map(json.loads, path.read_text().splitlines()))
+            self.assertEqual([r["effort"] for r in rows], [effort] * 4)
+            self.assertEqual(post.call_count, 5)
+            for call in post.call_args_list:
+                body = json.loads(call.args[0].data)
+                if effort == "default":
+                    self.assertNotIn("reasoning_effort", body)
+                else:
+                    self.assertEqual(body["reasoning_effort"], effort)
+
     def test_cli_against_fake_server(self):
         tasks = E.build_tasks(haystack=800)
         good = FakeServer(tasks)

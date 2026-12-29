@@ -2,6 +2,33 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Multi-turn file repairs
+
+December 29, 2026. [Four repairs](evaluation.md#graded-file-repairs) on
+`9c4d2476`, suite `4a0893cb88b5`, with the same local weights in Quench
+and mlx-lm `0.32.3.dev8+g0d4d3d04f`. One process at a time in order
+Quench, mlx-lm, mlx-lm, Quench. An eight-token warmup preceded the four
+tasks. Greedy, 384 tokens per request, one request at a time. Both servers
+kept their own templates and caches. Thinking off (Qwen3.5 used
+`--reasoning-budget auto` in Quench, `enable_thinking=false` in mlx-lm).
+Quench used 8,192 positions, BF16 KV and prefill, chunk 2,048, copies,
+no autotuning, parking or keep-warm. Normal pressure, nominal thermal
+endpoints, zero swapouts. Wall time includes the missed tasks.
+
+| Model and server | Passed per run | Output tokens per run | Seconds for the suite, both runs | Peak sampled process GiB |
+| --- | ---: | ---: | ---: | ---: |
+| Gemma 4 E2B MLX 4-bit, Quench | 0/4 | 1,279 | 3.20, 3.22 | 1.64 |
+| Same, mlx-lm | 0/4 | 1,225 | 8.18, 8.01 | 3.35 |
+| Qwen3.5 4B MLX 4-bit, Quench | 2/4 | 1,396 | 7.39, 7.36 | 3.18 |
+| Same, mlx-lm | 2/4 | 1,230 | 9.69, 9.70 | 4.85 |
+
+Both E2B servers often dropped indentation and exhausted all twelve
+turns. A preliminary Quench run without the explicit four-space reminder
+also missed all four. Both Qwen servers passed the two calibration tasks
+and missed both held-out tasks. Their generated calls differed, so the
+times describe these sessions only. Neither model earned a recommendation
+for repairs from this trial.
+
 ## Neutrino-2, not merged
 
 **Dropped on December 29, 2026.** Neutrino-2 is Fermion Research's compressed Inkling-2-Mini. An adapter that reads its own weight file ran, but failed a locked accuracy test, so Quench doesn't support the model. The code was never merged.

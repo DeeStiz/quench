@@ -87,6 +87,11 @@ src/image_positions.h
 src/vision.h
 # The task suite's self-test (make reasoning-bench-test).
 tools/reasoning_bench.py
+tools/coding_bench.py
+tools/repair_bench.py
+tools/repair_tasks.py
+tests/repair_bench_test.py
+tests/repair_tasks_test.py
 tools/eval_tasks.py
 tools/reasoning_compare.py
 tests/reasoning_bench_test.py

@@ -92,6 +92,44 @@ Energy is the process's `ri_energy_nj` delta in joules, not system or GPU
 power. The PID must be the server's, with no other clients. These three
 fixtures are regression checks, not a general coding or speed ranking.
 
+## Graded file repairs
+
+Run the same command on each isolated, warmed chat server. Use a fresh
+output path for each run. A compatible local server can take the other
+side of a comparison. Its model alias and tool template can differ.
+
+```sh
+python3.15 tools/repair_bench.py MODEL build/repairs.json --port 18296 --limit 384
+python3.15 tools/repair_bench.py default_model build/other.json --port 18297 --limit 384 --engine mlx-lm
+```
+
+Each task gets a fresh directory and up to twelve greedy replies. The model
+reads files, replaces exact return lines, runs public examples and must
+confirm the repair with `FIXED`. The grader interprets a bounded subset of
+integer expressions without executing generated code. It rechecks every
+input in the declared domain, including cases the model never sees.
+`cartons` and `overlap` are calibration tasks. Reserve `cursor` (an edit
+conflict) and `retry` (two files) to check the selected settings.
+
+The JSON includes replies and tool results. Keep it private. Each row
+records client wall time through grading, time to the first valid tool
+result, token and cache counters (null if absent), first test outcome and
+final success. A valid tool call can return failing tests. The summary
+divides time across **all** tasks by successes. An infrastructure error
+or zero successes leaves this ratio undefined. Exit 0 means all passed,
+1 means a missed task and 2 means an error in a request. On macOS,
+`--server-pid PID` adds endpoint footprint samples as in the agent suite.
+
+`--effort default` omits the client override so server profiles apply.
+This is the default for repairs. The same option works in
+`tools/coding_bench.py` (otherwise low) and `tools/reasoning_bench.py`
+(otherwise xhigh except for explicit per-task settings). Output limits
+apply per request. Compare matching suite digests, limits and settings.
+Use both launch orders with fresh processes, report task flips and inspect
+tool traces. These four small tasks measure a constrained edit workflow.
+Use [competitive checks](benchmarks.md#competitive-regression-checks)
+for fixed-input generation and output-ID regression checks.
+
 ## Comparing two builds
 
 ```sh

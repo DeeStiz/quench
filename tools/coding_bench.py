@@ -1,8 +1,8 @@
 """Time four coding requests on chat models of a running Quench server.
 
-    python3.15 tools/coding_bench.py results.jsonl MODEL [MODEL ...] [--url URL]
+    python3.15 tools/coding_bench.py results.jsonl MODEL [MODEL ...] [--url URL] [--effort default]
 
-Every model gets the same greedy requests at low reasoning effort: write a
+Every model gets the same greedy requests (low effort unless overridden): write a
 module, edit a whole file, find a planted bug in two C files, then write a test
 for it in the same conversation. The files come from a fixed commit, so later
 runs send the same text. Replies are saved but not run or graded. The server
@@ -61,11 +61,13 @@ def prompts():
     }
 
 
-def ask(url, model, messages, limit):
+def ask(url, model, messages, limit, effort="low"):
     body = {
         "model": model, "messages": messages, "max_tokens": limit, "temperature": 0,
-        "reasoning_effort": "low", "stream": True, "stream_options": {"include_usage": True},
+        "reasoning_effort": effort, "stream": True, "stream_options": {"include_usage": True},
     }
+    if effort == "default":
+        del body["reasoning_effort"]
     request = urllib.request.Request(
         url + "/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"}
     )
@@ -91,24 +93,26 @@ def ask(url, model, messages, limit):
     return reply | {"total_s": round(time.monotonic() - start, 3)}
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("output")
     parser.add_argument("models", nargs="+")
     parser.add_argument("--url", default="http://127.0.0.1:8090/v1")
-    args = parser.parse_args()
+    parser.add_argument("--effort", choices=["default", "none", "low", "medium", "high", "xhigh"],
+                        default="low", help="send low unless specified, use 'default' for the server profile")
+    args = parser.parse_args(argv)
     tasks = prompts()
     with open(args.output, "x", encoding="utf-8") as output:
         for model in args.models:
-            ask(args.url, model, [{"role": "user", "content": "Say ok."}], 8)  # loads the model
+            ask(args.url, model, [{"role": "user", "content": "Say ok."}], 8, args.effort)  # loads the model
             messages = []
             for task, prompt in tasks.items():
                 if task != "test":
                     messages = []
                 messages.append({"role": "user", "content": prompt})
-                reply = ask(args.url, model, messages, LIMITS[task])
+                reply = ask(args.url, model, messages, LIMITS[task], args.effort)
                 messages.append({"role": "assistant", "content": reply["text"]})
-                output.write(json.dumps({"model": model, "task": task} | reply) + "\n")
+                output.write(json.dumps({"model": model, "task": task, "effort": args.effort} | reply) + "\n")
                 output.flush()
                 print(f"{model} {task}: {reply['usage']['prompt_tokens']} in, {reply['usage']['completion_tokens']} out, "
                       f"first {reply['first_s']} s, answer {reply['answer_s']} s, total {reply['total_s']} s, {reply['finish']}")
