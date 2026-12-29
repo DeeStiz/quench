@@ -231,9 +231,9 @@ static size_t disk_payload_bytes(const nk_forward *f, uint32_t len) {
   return (size_t)len * sizeof(uint32_t) + nk_park_state_bytes(f, len) - head;
 }
 
-int nk_park_disk_key(const char *model_dir, const char *library_path,
-                     uint32_t capacity, uint32_t chunk, int mtp, uint8_t key[32]) {
-  return qp_model_namespace_hash("mistral5", mtp ? "bf16+mtp" : "bf16", 1, model_dir, NULL,
+int nk_park_disk_key(const char *model_dir, const char *head_dir, const char *library_path,
+                     uint32_t capacity, uint32_t chunk, uint8_t key[32]) {
+  return qp_model_namespace_hash("mistral5", "bf16", 1, model_dir, head_dir,
                                  library_path, capacity, chunk, key);
 }
 

@@ -51,8 +51,9 @@ int nk_park_select(nk_park_store *s, nk_prefix *live, const nk_forward *f, nk_da
 uint32_t nk_park_shed(nk_park_store *s, int level, uint64_t *freed);
 
 // Optional persistent SSD store for aligned cold prompt prefixes (src/park_store.h).
-int nk_park_disk_key(const char *model_dir, const char *library_path,
-                     uint32_t capacity, uint32_t chunk, int mtp, uint8_t key[32]);
+// head_dir holds the MTP head's file, NULL without MTP.
+int nk_park_disk_key(const char *model_dir, const char *head_dir, const char *library_path,
+                     uint32_t capacity, uint32_t chunk, uint8_t key[32]);
 int nk_park_disk_open(nk_park_store *s, const char *root, uint64_t budget,
                       const uint8_t key[32], char *err, size_t err_size);
 void nk_park_disk_close(nk_park_store *s);

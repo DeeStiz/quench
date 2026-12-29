@@ -389,7 +389,33 @@ static void run(int mtp) {
     free(buffers[i]);
 }
 
+static void write_file(const char *path, const char *text) {
+  FILE *f = fopen(path, "w");
+  assert(f && fputs(text, f) >= 0 && !fclose(f));
+}
+
+// Another MTP companion must not read the rows of the one before.
+static void test_disk_key(void) {
+  char dir[] = "/tmp/quench_nk_key_XXXXXX", model[64], heads[64], head[80];
+  assert(mkdtemp(dir));
+  snprintf(model, sizeof model, "%s/model.gguf", dir);
+  snprintf(heads, sizeof heads, "%s/companions", dir);
+  snprintf(head, sizeof head, "%s/mtp.gguf", heads);
+  assert(!mkdir(heads, 0700));
+  write_file(model, "model");
+  write_file(head, "head");
+  uint8_t plain[32], mtp[32], same[32], other[32];
+  assert(!nk_park_disk_key(dir, NULL, model, 64, 4, plain));
+  assert(!nk_park_disk_key(dir, heads, model, 64, 4, mtp));
+  assert(!nk_park_disk_key(dir, heads, model, 64, 4, same));
+  write_file(head, "another head");
+  assert(!nk_park_disk_key(dir, heads, model, 64, 4, other));
+  assert(memcmp(plain, mtp, 32) && !memcmp(mtp, same, 32) && memcmp(mtp, other, 32));
+  assert(!unlink(head) && !rmdir(heads) && !unlink(model) && !rmdir(dir));
+}
+
 int main(void) {
+  test_disk_key();
   run(0);
   run(1);
   puts("nemochonk_park_test: all checks passed");

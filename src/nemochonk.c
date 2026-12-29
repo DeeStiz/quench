@@ -1550,10 +1550,16 @@ static qd_adapter *nk_open(const char *directory, const char *metallib,
   if (!st && own_head)
     st = nk_mtp_check(&e->c, &e->conv, e->f.error, sizeof e->f.error);
   e->f.split = e->options.expert_bytes != 0;
+  // A cache holds rows of the head it was drafted with, so its key covers that file.
+  char companions[4096];
+  const char *heads = !e->f.mtp ? NULL : own_head ? directory : companions;
+  if (!st && heads == companions &&
+      snprintf(companions, sizeof companions, "%s/companions", directory) >= (int)sizeof companions)
+    st = EFAIL(e, "the model path is too long");
   uint8_t disk_key[32] = {0};
   if (!st && disk &&
-      nk_park_disk_key(directory, metallib, e->options.capacity,
-                       e->options.chunk, e->f.mtp, disk_key))
+      nk_park_disk_key(directory, heads, metallib, e->options.capacity,
+                       e->options.chunk, disk_key))
     st = EFAIL(e, "cannot identify files for NemoChonk disk prefix reuse");
   if (!st && (qd_ops_register() || ncr_ops_register()))
     st = EFAIL(e, "cannot register the NemoChonk kernels");
@@ -1587,8 +1593,8 @@ static qd_adapter *nk_open(const char *directory, const char *metallib,
   e->bind_s = now() - t0;
   if (disk) {
     uint8_t check[32];
-    if (nk_park_disk_key(directory, metallib, e->options.capacity,
-                         e->options.chunk, e->f.mtp, check) ||
+    if (nk_park_disk_key(directory, heads, metallib, e->options.capacity,
+                         e->options.chunk, check) ||
         memcmp(check, disk_key, sizeof check)) {
       fail(error, error_size, "cannot establish a stable NemoChonk prefix cache");
       nk_close((qd_adapter *)e);
