@@ -49,8 +49,14 @@ def summarize(rows):
 
 
 def output_ids(row):
-    ids = [a.get("output_ids") for a in row["attempts"]]
-    return ids if all(isinstance(i, list) and i for i in ids) else None
+    output = []
+    for attempt in row["attempts"]:
+        ids = attempt.get("output_ids")
+        if (not isinstance(ids, list) or not ids or len(ids) != attempt["usage"]["completion_tokens"]
+                or any(type(i) is not int or i < 0 for i in ids) or not attempt.get("prompt_hash")):
+            return None
+        output.append((attempt["prompt_hash"], ids))
+    return output
 
 
 def paired(pairs):
@@ -101,10 +107,35 @@ def qualify(runs, exact):
 
 
 def configuration(row):
-    engine = row["active"]["quench"]
-    fields = ("architecture", "kv_cache", "prefill", "draft_mode", "dflash_max_rows")
-    return dict(row["settings"], model=row["model"], context_length=row["active"]["context_length"],
-                **{key: engine.get(key) for key in fields})
+    catalog = row["active"]["quench"]
+    engine = row["attempts"][0].get("engine")
+    if any(attempt.get("engine") != engine for attempt in row["attempts"]):
+        raise ValueError("effective settings changed during retry")
+    if engine is None:
+        engine = dict(kv_cache=catalog.get("kv_cache"), prefill=catalog.get("prefill"),
+                      draft=catalog.get("draft_mode"), draft_rows=catalog.get("dflash_max_rows"))
+    return {**row["settings"], "model": row["model"], "architecture": catalog["architecture"],
+            "context_length": row["active"]["context_length"],
+            **{k: v for k, v in engine.items() if k != "name"}}
+
+
+def independent(runs):
+    """Check actual launch order, including across regraded copies of the same raw data."""
+    seen = set()
+    end = 0
+    for index, pair in enumerate(runs):
+        for side in (reversed(pair) if index % 2 else pair):
+            attempts = [a for row in side.values() for a in row["attempts"]]
+            keys = {a.get("generation_id") for a in attempts}
+            if not all(keys) or any(not a.get("engine") for a in attempts):
+                return "missing generation or engine record"
+            if seen.intersection(keys):
+                return "reused generation"
+            seen.update(keys)
+            if any(not (end < a["started_ns"] <= a["ended_ns"]) for a in attempts):
+                return "expected nonoverlapping runs in alternating order"
+            end = max(a["ended_ns"] for a in attempts)
+    return None
 
 
 def compare(runs, vary=(), exact=False):
@@ -128,18 +159,23 @@ def compare(runs, vary=(), exact=False):
                     raise ValueError(f"{key}: changed settings across repeats")
             x, y = configuration(a), configuration(b)
             mismatch = {k for k in x.keys() | y.keys() if (k in x, x.get(k)) != (k in y, y.get(k))}
-            if mismatch - set(vary):
-                raise ValueError(f"{key}: unexpected differences {sorted(mismatch - set(vary))}")
+            if mismatch != set(vary):
+                raise ValueError(f"{key}: settings changed {sorted(mismatch)}, declared {sorted(vary)}")
             pairs.append((a, b))
         matched.append(pairs)
     reports = [paired(pairs) for pairs in matched]
+    reason = independent(runs)
+
+    def recommend(groups):
+        return dict(choice="baseline", reason=reason) if reason else qualify(groups, exact)
+
     categories = sorted({x["category"] for x in first[0].values()})
     result = dict(runs=reports, exact_required=exact, varied=sorted(vary),
                   settings=[configuration(next(iter(side.values()))) for side in first],
-                  overall=qualify(matched, exact), by_category={})
+                  overall=recommend(matched), by_category={})
     for category in categories:
         subset = [[(x, y) for x, y in pairs if x["category"] == category] for pairs in matched]
-        result["by_category"][category] = qualify(subset, exact)
+        result["by_category"][category] = recommend(subset)
     return result
 
 
@@ -149,15 +185,15 @@ def main(argv=None):
     parser.add_argument("candidate", type=Path)
     parser.add_argument("--repeat", nargs=2, action="append", default=[], type=Path,
                         metavar=("BASE", "CANDIDATE"), help="independent runs, launched in reverse order")
-    parser.add_argument("--vary", action="append", default=[], help="allowed request setting difference")
-    parser.add_argument("--exact", action="store_true", help="require complete matching output token IDs")
+    parser.add_argument("--vary", action="append", default=[], help="one required change in request or recorded engine settings")
+    parser.add_argument("--exact", action="store_true", help="require matching prompt hashes and complete output token IDs")
     args = parser.parse_args(argv)
     try:
         paths = [(args.baseline, args.candidate), *args.repeat]
         if len({p.resolve() for pair in paths for p in pair}) != 2 * len(paths):
             raise ValueError("each run requires a distinct file")
         report = compare([(load(a), load(b)) for a, b in paths], args.vary, args.exact)
-    except (KeyError, TypeError, ValueError, OSError) as exc:
+    except (AttributeError, KeyError, TypeError, ValueError, OSError) as exc:
         parser.error(str(exc))
     print(json.dumps(report, indent=2, allow_nan=False))
     return int(args.exact and any(r["changed_ids"] or r["missing_ids"] for r in report["runs"]))

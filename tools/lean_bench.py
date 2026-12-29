@@ -14,6 +14,7 @@ import re
 import sys
 import time
 from urllib.request import urlopen
+import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import lean_check
@@ -26,6 +27,9 @@ DRAFTS = re.compile(r"prompt (\d+) \(reused (\d+), .*?\) first token ([\d.]+) s,
                     r"(\d+) tokens .*?drafts (\d+)/(\d+) \(copied (\d+)/(\d+) in (\d+) blocks\)")
 OPTIONS = {"temperature", "top_k", "top_p", "presence_penalty", "max_tokens", "seed",
            "reasoning_effort", "reasoning_budget"}
+ENGINE_FIELDS = {"name", "fingerprint", "capacity", "chunk", "short_chunk", "narrow_below",
+                 "kv_cache", "prefill", "draft", "draft_depth", "draft_vocab", "draft_rows",
+                 "copy_gram"}
 
 
 def digest(obj):
@@ -58,6 +62,7 @@ def read_tasks(args):
     elif args.ids:
         tasks = index(tasks[key] for key in args.ids.split(","))
     plan = digest(list(tasks))
+    recorded_engine = None
     for key, task in tasks.items():
         if not all(isinstance(task[k], str) and task[k]
                    for k in ("category", "prefix", "prompt", "full_name")):
@@ -81,6 +86,13 @@ def read_tasks(args):
                 raise ValueError(f"{key}: invalid {args.mode} input status {statuses}")
             if set(row["settings"]) - OPTIONS or row["model"] != row["active"]["id"]:
                 raise ValueError(f"{key}: invalid recorded settings or model")
+            for a in row["attempts"]:
+                if "output_ids" in a or "engine" in a:
+                    check_ids(a["output_ids"], a["usage"])
+                if "engine" in a:
+                    if recorded_engine is not None and a["engine"] != recorded_engine:
+                        raise ValueError(f"{key}: different recorded engine")
+                    recorded_engine = a["engine"]
     return tasks, saved
 
 
@@ -93,11 +105,18 @@ def active_model(base, model):
     return active
 
 
+def check_effort(info, effort):
+    # Quench otherwise silently rounds unsupported efforts to a nearby level.
+    thinking = info.get("thinking", {})
+    if effort is not None and (effort not in thinking.get("efforts", [])
+                               or effort == "none" and not thinking.get("can_disable")):
+        raise ValueError(f"unsupported effort {effort} for {info['architecture']}")
+
+
 def settings(args, active):
     info = active["quench"]
     arch = info["architecture"]
-    if args.effort == "none" and info.get("thinking", {}).get("can_disable") is False:
-        raise ValueError("this model requires thinking, try --effort low")
+    check_effort(info, args.effort)
     s = dict(temperature=args.temperature, top_k=TOP_K[arch], top_p=0.95,
              presence_penalty=0, seed=args.seed, max_tokens=args.max_tokens)
     if args.effort:
@@ -126,7 +145,27 @@ def trace_files(args):
     return files
 
 
-def read_traces(args, offsets, body, attempt):
+def check_ids(ids, usage):
+    # The server records every delivered ID, including any stop token.
+    if (not isinstance(ids, list) or len(ids) != usage["completion_tokens"]
+            or not all(type(i) is int and i >= 0 for i in ids)):
+        raise ValueError("bad or incomplete output IDs in recording")
+
+
+def previous_engine(path, end):
+    # The first measured request may reuse an already loaded model. Scan
+    # that file's preceding lines just once if it has no new model header.
+    engine = None
+    with path.open("rb") as f:
+        while f.tell() < end:
+            line = f.readline()
+            if not line:
+                raise ValueError("truncated server recording")
+            engine = json.loads(line).get("model", engine)
+    return engine
+
+
+def read_traces(args, offsets, body, attempt, engines):
     """Collect only this isolated server's new lines. Don't time the file I/O."""
     pending = set()
     if args.record_dir:
@@ -147,16 +186,24 @@ def read_traces(args, offsets, body, attempt):
                 if not line.endswith(b"\n"):
                     continue
                 if kind == "record":
-                    turn = json.loads(line).get("turn")
+                    entry = json.loads(line)
+                    if "model" in entry:
+                        engines[path] = entry["model"]
+                    turn = entry.get("turn")
                     if turn is None:
                         continue
                     if (turn["request"] != body or turn["finish"] != attempt["finish_reason"]
                             or turn["prompt_tokens"] != usage["prompt_tokens"]):
                         raise ValueError("unrelated turn in recording")
-                    ids = turn["output"]
-                    if not isinstance(ids, list) or not all(type(i) is int and i >= 0 for i in ids):
-                        raise ValueError("bad output IDs in recording")
-                    attempt.update(output_ids=ids, prompt_hash=turn["prompt_hash"])
+                    if path not in engines:
+                        engines[path] = previous_engine(path, offsets.get(path, 0))
+                    engine = engines[path]
+                    if (not isinstance(engine, dict) or not ENGINE_FIELDS <= engine.keys()
+                            or engine["name"] != body["model"]):
+                        raise ValueError("missing or mismatched recording model header")
+                    check_ids(turn["output"], usage)
+                    attempt.update(output_ids=turn["output"], prompt_hash=turn["prompt_hash"],
+                                   engine=engine)
                 else:
                     m = DRAFTS.search(line.decode(errors="replace"))
                     if not m:
@@ -190,13 +237,15 @@ def counts(usage):
     return counts
 
 
-def generate(args, send, task, row):
+def generate(args, send, task, row, generation_id, engines):
     body = dict(row["settings"], model=row["model"], messages=messages(task, row["attempts"]))
     encoded = json.dumps(body, ensure_ascii=False, allow_nan=False).encode()
     offsets = {p: p.stat().st_size for p in trace_files(args)}
     before = process_sample(args.server_pid) if args.server_pid else None
     start = time.monotonic()
+    started_ns = time.time_ns()
     raw = send(encoded)
+    ended_ns = time.time_ns()
     seconds = time.monotonic() - start
     after = process_sample(args.server_pid) if args.server_pid else None
     reply = json.loads(raw)
@@ -206,6 +255,7 @@ def generate(args, send, task, row):
             or choice["finish_reason"] not in ("length", "stop", "tool_calls")):
         raise ValueError("malformed reply or different model")
     attempt = dict(candidate=content or "", finish_reason=choice["finish_reason"],
+                   generation_id=generation_id, started_ns=started_ns, ended_ns=ended_ns,
                    request_sha256=digest(body), usage=reply["usage"], request_s=seconds,
                    checker_s=None, diagnostic=None, status="ungraded", footprint_bytes=None)
     counts(reply["usage"])
@@ -213,7 +263,10 @@ def generate(args, send, task, row):
         if before[1] != after[1]:
             raise ValueError("server restarted during request")
         attempt.update(footprint_bytes=max(before[0], after[0]), energy_j=(after[2] - before[2]) / 1e9)
-    read_traces(args, offsets, body, attempt)
+    read_traces(args, offsets, body, attempt, engines)
+    if row["attempts"] and "engine" in row["attempts"][0]:
+        if row["attempts"][0]["engine"] != attempt.get("engine"):
+            raise ValueError("retry requires the original recorded engine settings")
     row["attempts"].append(attempt)
 
 
@@ -261,6 +314,9 @@ def finish(row):
 def run(args):
     tasks, saved = read_tasks(args)
     if args.mode != "grade":
+        generation_id = str(uuid.uuid4())
+        engines = {}
+        batch_engine = None
         if not args.model:
             raise ValueError("--model required for live, generate and retry")
         base = f"http://127.0.0.1:{args.port}/v1"
@@ -269,8 +325,13 @@ def run(args):
         opts = settings(args, active)
         for row in saved.values():
             old, new = row["active"]["quench"], active["quench"]
-            if row["model"] != args.model or any(old.get(k) != new.get(k) for k in (
-                    "architecture", "kv_cache", "prefill", "draft_mode", "dflash_max_rows")):
+            check_effort(new, row["settings"].get("reasoning_effort"))
+            if "engine" in row["attempts"][0] and not args.record_dir:
+                raise ValueError("retry requires --record-dir to verify the recorded engine")
+            if (row["active"].get("context_length") != active.get("context_length")
+                    or row["active"].get("max_model_len") != active.get("max_model_len")
+                    or row["model"] != args.model or any(old.get(k) != new.get(k) for k in (
+                        "architecture", "kv_cache", "prefill", "draft_mode", "dflash_max_rows"))):
                 raise ValueError("retry requires the original model and server configuration")
     plan = digest(list(tasks))
     rows = list(saved.values()) if saved else [
@@ -286,7 +347,11 @@ def run(args):
             if args.mode != "grade":
                 for row in rows:
                     if not row["attempts"] or row["attempts"][-1]["status"] == "fail":
-                        generate(args, send, tasks[row["id"]], row)
+                        generate(args, send, tasks[row["id"]], row, generation_id, engines)
+                        engine = row["attempts"][-1].get("engine")
+                        if batch_engine is not None and batch_engine != engine:
+                            raise ValueError("engine changed during batch")
+                        batch_engine = engine
                     if args.mode in ("generate", "retry"):
                         print(json.dumps(finish(row), allow_nan=False), file=out, flush=True)
             if args.mode in ("grade", "live"):

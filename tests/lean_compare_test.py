@@ -12,50 +12,58 @@ sys.path.insert(0, str(ROOT / "tools"))
 import lean_compare as lc
 
 
-def rows(seconds):
+def rows(seconds, order=1):
     plan = hashlib.sha256(json.dumps(list(map(str, range(40)))).encode()).hexdigest()
     return {str(i): dict(id=str(i), source=f"File{i}.lean#L1-L2", task_sha256=str(i),
                          category="easy", passed=True, first_pass=True, status="pass",
                          request_s=seconds, checker_s=0.25, completion_tokens=3,
-                         attempts=[dict(output_ids=[1, 2, 3])], attempt_limit=1,
-                         active=dict(context_length=8192, quench=dict(kv_cache="bf16")),
+                         attempts=[dict(output_ids=[1, 2, 3], prompt_hash="abc",
+                                        usage=dict(completion_tokens=3), engine=dict(chunk=2048),
+                                        generation_id=str(order), started_ns=order*1000+i,
+                                        ended_ns=order*1000+i+1)], attempt_limit=1,
+                         active=dict(context_length=8192, quench=dict(architecture="qwen4", kv_cache="bf16")),
                          plan_sha256=plan, task_count=40, model="model", settings={"seed": 9}) for i in range(40)}
 
 
 class CompareTest(unittest.TestCase):
     def test_holdout(self):
-        a, b = rows(2), rows(1)
+        a, b = rows(2), rows(1, 2)
         self.assertEqual(lc.compare([(a, b)])["overall"]["choice"], "baseline")
-        out = lc.compare([(a, b), (a, b)], exact=True)
+        out = lc.compare([(a, b), (rows(2, 4), rows(1, 3))], exact=True)
         self.assertEqual(out["by_category"]["easy"]["choice"], "candidate")
+        for repeat in [(a, b), (rows(2, 3), rows(1, 4))]:
+            self.assertEqual(lc.compare([(a, b), repeat])["overall"]["choice"], "baseline")
         key = next(k for k, v in a.items() if not lc.calibration_source(v))
         self.assertFalse(lc.calibration_source(dict(a[key], source=f"File{key}.lean#L99")))
         b[key].update(first_pass=False, passed=False, status="fail")
-        report = lc.compare([(a, b), (a, b)])
+        report = lc.compare([(a, b), (rows(2, 4), rows(1, 3))])
         self.assertEqual(report["runs"][0]["lost"], [key])
         self.assertEqual(report["overall"]["choice"], "baseline")
         self.assertAlmostEqual(report["runs"][0]["candidate"]["seconds_per_success"], 50/39)
 
     def test_parity(self):
-        a, b = rows(2), rows(1)
+        a, b = rows(2), rows(1, 2)
         b["1"]["attempts"][0]["output_ids"].pop()
         del b["3"]["attempts"][0]["output_ids"]
-        out = lc.compare([(a, b), (a, b)], exact=True)
-        self.assertEqual(out["runs"][0]["changed_ids"], ["1"])
-        self.assertEqual(out["runs"][0]["missing_ids"], ["3"])
+        b["2"]["attempts"][0]["prompt_hash"] = "changed"
+        out = lc.compare([(a, b), (rows(2, 4), rows(1, 3))], exact=True)
+        self.assertEqual(out["runs"][0]["changed_ids"], ["2"])
+        self.assertEqual(out["runs"][0]["missing_ids"], ["1", "3"])
         self.assertEqual(out["overall"]["choice"], "baseline")
 
     def test_inputs(self):
         a = rows(2)
         b = copy.deepcopy(a)
         for row in b.values():
-            row["active"]["quench"]["kv_cache"] = "q8"
+            row["attempts"][0]["engine"]["chunk"] = 512
         with self.assertRaises(ValueError):
             lc.compare([(a, b)])
-        lc.compare([(a, b)], ["kv_cache"])
+        lc.compare([(a, b)], ["chunk"])
+        with self.assertRaises(ValueError):
+            lc.compare([(a, b)], ["chunk", "kv_cache"])
         b["2"]["task_sha256"] = "bad"
         with self.assertRaises(ValueError):
-            lc.compare([(a, b)], ["kv_cache"])
+            lc.compare([(a, b)], ["chunk"])
         del b["2"]
         with self.assertRaises(ValueError):
             lc.compare([(a, b)])

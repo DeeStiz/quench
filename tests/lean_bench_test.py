@@ -26,7 +26,15 @@ class LeanBench(unittest.TestCase):
                  reference="HIDDEN", prompt=f"Prove ∀ x, x = x in {key}")
             for key in ("easy-01", "repair-01")]
         self.tasks.write_text(json.dumps(self.cases))
-        self.active = dict(id="m", quench=dict(architecture="qwen4", active=True, kv_cache="bf16"))
+        thinking = dict(efforts=["none", "low", "high", "xhigh"], can_disable=True)
+        self.active = dict(id="m", context_length=8192,
+                           quench=dict(architecture="qwen4", active=True, kv_cache="bf16",
+                                       thinking=thinking))
+        self.engine = dict(name="m", fingerprint="123456789abc", capacity=8192,
+                           chunk=2048, short_chunk=32, narrow_below=15, kv_cache="bf16",
+                           prefill="bf16", draft="mtp", draft_depth=2, draft_vocab=32768,
+                           draft_rows=4, copy_gram=8)
+        self.output_ids = [7, 8, 9]
         self.sent = []
         self.answers = [("rfl", "stop"), ("trivial", "stop"), ("rfl", "stop")]
         self.log = self.folder / "server.log"
@@ -49,7 +57,9 @@ class LeanBench(unittest.TestCase):
             print("prompt 50 (reused 9, live) first token 0.12 s, 3 tokens at 3.0/s, "
                   "stop, 1.00 s; t 0 p 0.95 k 20 pp 0 rp 1; drafts 2/4 (copied 1/1 in 1 blocks)", file=f)
         with self.record.open("a") as f:
-            turn = dict(request=request, finish=finish, output=[7, 8, 9], prompt_tokens=50,
+            if not f.tell():
+                print(json.dumps(dict(model=self.engine)), file=f)
+            turn = dict(request=request, finish=finish, output=self.output_ids, prompt_tokens=50,
                         prompt_hash="abcd")
             print(json.dumps(dict(turn=turn)), file=f)
         return json.dumps(dict(model="m", choices=[choice], usage=usage)).encode()
@@ -72,25 +82,34 @@ class LeanBench(unittest.TestCase):
 
     def test_offline_stages(self):
         self.log.write_text("startup\n")
-        self.record.write_text('{"quench_recording": 1}\n')
-        raw = self.cli("raw", "generate", "--effort", "low", "--reasoning-budget", "24",
-                       "--record-dir", str(self.folder), "--server-log", str(self.log))
+        self.record.write_text('{"quench_recording": 1}\n' + json.dumps(dict(model=self.engine)) + "\n")
+        with patch.object(bench, "previous_engine", wraps=bench.previous_engine) as read:
+            raw = self.cli("raw", "generate", "--effort", "low", "--reasoning-budget", "24",
+                           "--record-dir", str(self.folder), "--server-log", str(self.log))
+            read.assert_called_once()
         self.assertEqual([r["status"] for r in raw], ["ungraded", "ungraded"])
         self.assertIsNone(raw[0]["passed"])
         self.assertIsNone(raw[0]["elapsed_s"])
         self.check.assert_not_called()
         a = raw[0]["attempts"][0]
+        b = raw[1]["attempts"][0]
+        self.assertEqual(a["engine"], self.engine)
+        self.assertEqual(a["generation_id"], b["generation_id"])
+        self.assertLessEqual(a["started_ns"], a["ended_ns"])
+        self.assertLessEqual(a["ended_ns"], b["started_ns"])
         self.assertEqual((a["output_ids"], a["first_token_s"], a["draft_accepted"],
                           a["draft_proposed"]), ([7, 8, 9], .12, 2, 4))
         with patch.object(bench, "active_model", side_effect=AssertionError):
             first = self.cli("first", "grade", source="raw")
         self.assertEqual([r["passed"] for r in first], [True, False])
         self.assertEqual(first[1]["attempt_limit"], 1)
-        self.cli("retry", "retry", source="first")
+        self.cli("retry", "retry", "--record-dir", str(self.folder), source="first")
         self.assertEqual(len(self.sent), 3)
         self.assertIn("unsolved goals", self.sent[2]["messages"][-1]["content"])
         self.assertEqual(self.sent[2]["reasoning_budget"], 24)
         final = self.cli("final", "grade", source="retry")
+        self.assertEqual(final[1]["attempts"][0]["generation_id"], a["generation_id"])
+        self.assertNotEqual(final[1]["attempts"][1]["generation_id"], a["generation_id"])
         self.assertEqual([r["passed"] for r in final], [True, True])
         self.assertEqual([r["attempt_limit"] for r in final], [2, 2])
         self.assertEqual([r["first_pass"] for r in final], [True, False])
@@ -99,6 +118,28 @@ class LeanBench(unittest.TestCase):
         self.assertEqual(final[1]["reasoning_tokens"], 2)
         self.assertEqual(final[1]["elapsed_s"], final[1]["request_s"] + .2)
         self.cli("third", "retry", source="final", exit_code=3)
+
+    def test_recorded_engine_and_context_must_match(self):
+        self.answers = [("wrong", "stop"), ("rfl", "stop")]
+        self.cli("raw", "generate", "--ids", "easy-01", "--record-dir", str(self.folder))
+        self.cli("first", "grade", source="raw")
+        self.cli("missing", "retry", source="first", exit_code=3)
+        self.active["context_length"] = 4096
+        self.cli("context", "retry", "--record-dir", str(self.folder), source="first", exit_code=3)
+        self.assertEqual(len(self.sent), 1)
+        self.active["context_length"] = 8192
+        self.record = self.folder / "quench-new.jsonl"
+        self.engine["chunk"] = 1024
+        self.cli("engine", "retry", "--record-dir", str(self.folder), source="first", exit_code=3)
+        self.assertEqual(len(self.sent), 2)
+
+    def test_do_not_round_effort_or_use_incomplete_ids(self):
+        self.cli("bad-effort", "generate", "--effort", "medium", exit_code=3)
+        self.assertFalse(self.sent)
+        self.output_ids = [7, 8]
+        self.cli("short", "generate", "--ids", "easy-01", "--record-dir", str(self.folder),
+                 exit_code=3)
+        self.assertEqual(len(self.sent), 1)
 
     def test_live_and_truncated(self):
         self.answers = [(None, "length"), ("rfl", "stop")]
