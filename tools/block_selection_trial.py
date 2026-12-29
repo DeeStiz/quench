@@ -130,6 +130,11 @@ class Trial:
         self.arm = name
         mx.random.seed(7)
 
+    @staticmethod
+    def past(rows, total, start=0):
+        """Which keys from start on come no later than each of the last rows."""
+        return mx.arange(start, total) <= mx.arange(total - rows, total)[:, None]
+
     def scores(self, layer, q, keys, scale):
         """How much each KV head's queries want each block: [KV heads, rows, blocks]."""
         heads, rows, d = q.shape
@@ -139,6 +144,8 @@ class Trial:
             return mx.random.uniform(shape=(kv, rows, self.blocks))
         if self.picker == "oracle":  # the attention each block really gets
             s = (q.reshape(kv, -1, d) @ keys.astype(mx.float32).swapaxes(-1, -2)) * scale
+            s = s.reshape(kv, -1, rows, keys.shape[1])
+            s = mx.where(self.past(rows, keys.shape[1]), s, -mx.inf)
             p = mx.softmax(s, axis=-1)[..., SINKS:self.end]
             return p.reshape(kv, -1, rows, self.blocks, BLOCK).sum(-1).max(1)
         content = self.picker == "content"
@@ -175,7 +182,7 @@ class Trial:
         after = mx.concatenate([picked[..., 1:], none], -1)[..., None]
         at = mx.arange(BLOCK)
         old = picked[..., None] | (before & (at < HALO)) | (after & (at >= BLOCK - HALO))
-        recent = mx.arange(self.end, total) <= mx.arange(total - rows, total)[:, None]
+        recent = self.past(rows, total, self.end)
         return mx.concatenate([mx.ones((kv, rows, SINKS), mx.bool_), old.reshape(kv, rows, -1),
                                mx.broadcast_to(recent, (kv, *recent.shape))], -1)
 
@@ -216,6 +223,18 @@ def self_check():
     assert mx.abs(k - rope).max() < 0.03 and mx.abs(v - rope).mean() < 0.12
     k, v = quantize("kivi3", rope, rope, theta)
     assert mx.abs(k - rope).mean() < 0.25 and mx.abs(v - rope).mean() < 0.25
+    # Rows read together must pick the same blocks as rows read one at a time.
+    trial = Trial.__new__(Trial)
+    trial.theta, trial.slow, trial.k = theta, mx.tile(theta * (BLOCK - 1) < math.pi / 2, 2), 8
+    trial.document(2048)
+    q, keys = 3 * mx.random.normal((8, 24, 64)), mx.random.normal((2, 2072, 64))
+    for trial.picker in ("oracle", "centroid", "content"):
+        trial.now = 2072
+        together = trial.visible(0, q, keys, 0.125)
+        for i in range(24):
+            trial.now = 2049 + i
+            alone = trial.visible(0, q[:, i:i + 1], keys[:, :trial.now], 0.125)
+            assert (alone[:, 0] == together[:, i, :trial.now]).all(), (trial.picker, i)
 
 
 def document(tok, head, length, seed):

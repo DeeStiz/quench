@@ -6142,15 +6142,13 @@ Three XSI papers from December 2026 page, compress or skip parts of the KV cache
 | 48 blocks, their picker, 3 bits | 3 | 0.16094 | 0.39571 | 0.03829 |
 | 16 blocks, their picker | 10 | 0.39078 | 0.79404 | 0.11215 |
 | 8 blocks, their picker | 11 | 0.54943 | 1.32249 | 0.18537 |
-| 48 blocks with the most attention | 1 | 0.01872 | 0.12311 | 0.01223 |
 | 48 random blocks | 18 | 3.18683 | 3.20198 | 1.00521 |
 | None | 18 | 3.32245 | 3.36590 | 1.81011 |
 
 - **Wrong answers look right.** At 48 blocks, both answers the picker lost gave another place's code, and neither said that something was missing.
-- **A better picker would not be enough.** Choosing the 48 blocks that really get the most attention needs every key first. It still lost an answer, and its KL was 16 to 67 times that of `k8v4`.
 - **3-bit KV.** By its format it takes about 3.6 bits a value with its scales, against 6.75 for `k8v4`. It kept every answer, but its KL was 12 to 33 times as high. It could be worth another look where memory, not speed, limits the context.
 - **The test favours the methods.** A real engine would also read the document with them, not only the question.
-- **Not covered.** Their renumbered positions, block choices shared between heads, first two layers kept whole and automatic block count (at most 48). One model, one document and 22 questions, so small differences in lost answers mean little. The question that lists every place counts codes only, and exact attention put some beside the wrong place.
+- **Not covered.** Their renumbered positions, block choices shared between heads, first two layers kept whole and automatic block count (at most 48). How well an ideal choice of blocks would do is also open: our first attempt let later tokens affect the choice, so we left its numbers out. The script is fixed but was not run again on the GPU. One model, one document and 22 questions, so small differences in lost answers mean little. The question that lists every place counts codes only, and exact attention put some beside the wrong place.
 
 With every block chosen, the masked path matched exact attention on every score. The first GPU run took 371 s and peaked at 23.4 GiB. It had built the picker's index from the 3-bit keys, so the four rows with that picker come from a second run, whose 46 exact and `k8v4` results matched the first.
 
