@@ -76,7 +76,7 @@ Staging per-block weight scales/offsets and row quantization parameters into thr
 | --- | ---: | ---: |
 | `int8_packed_q4` (g256, TG-staged) | 5.78 ms (94.2 TFLOPS) | 6.37 ms (85.5 TFLOPS) |
 | `int8_affine_q4_g64_f16` (g64 4-bit) | 8.41 ms (64.7 TFLOPS) | 8.99 ms (60.5 TFLOPS) |
-| `bf16_staged_rows_q4_f16` (BF16 NAX) | 9.42 ms (57.8 TFLOPS) | 9.86 ms (55.2 TFLOPS) |
+| `affine_staged_rows_q4_f16` (BF16 NAX) | 9.42 ms (57.8 TFLOPS) | 9.86 ms (55.2 TFLOPS) |
 | `int8_affine_q8_g64_f16` (g64 8-bit) | 11.59 ms (47.0 TFLOPS) | 12.29 ms (44.3 TFLOPS) |
 
 End-to-end 2,048-token prefill on `Muse-Glimmer-1.5-30B-INT4` (`--prefill int8`) dropped from `1308.4 ms` to `1237.9 ms` (`1565 → 1654 tok/s`, **1.06×**, bit-exact). On mixed-width `Muse-Glimmer-1.5-30B-Quench4` (4/5/6/8-bit), `--prefill int8` agreed on 32/32 greedy tokens (`1927.1 ms` vs `1897.8 ms` BF16, `0.98×`) because 5/6-bit fallback layers and 8-bit `g64` projections offset the 1.10–1.12× 4-bit matmul win; BF16 remains the default.

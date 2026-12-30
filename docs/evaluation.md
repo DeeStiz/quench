@@ -229,6 +229,8 @@ How much a difference means:
 - The McNemar p-values match brute-force enumeration, and the compare report handles flips, changed replies, missing tasks, changed prompts and errors.
 - The full CLI runs against an in-process fake server on an ephemeral loopback port, with one all-correct server and one that answers seven tasks wrongly.
 
+The same target checks the repair fixtures, their grader and `tools/repair_compare.py` with scripted replies, and the plan selection and profile storage of `tools/calibrate_coding.py`.
+
 To change a task, edit its builder and verifier, bump `SUITE_VERSION` and update the pinned digest in the test. The compare tool excludes tasks whose fingerprint changed.
 
 ## Glimmer answer choices

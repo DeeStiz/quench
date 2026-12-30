@@ -39,12 +39,12 @@ The candidates below identify where a family could use the common policy. Each r
 | Qwen4 | Embedded MTP, configured DFlash2, copy drafts, sparse attention and cached tuning | Joint draft, verifier and expert kernel presets with KV and sampling guards |
 | Inkling-2 | Copies and DSpark, with a greedy acceptance-based pause | Draft width and pause policy with the installed compatible head |
 | Nemotron-H | Recurrent state rollback, verified copies with BF16 KV, long-context attention | Prompt chunks and copy policy by state and context regime |
-| Qwen3.5 | GatedDeltaNet, text copies with BF16 KV and checkpoint-specific LoopRes | Affine kernels, prefill and recurrent state handling by model and modality |
+| Qwen3.5 | GatedDeltaNet, text copies with BF16 KV, DFlash2 on Qwen3.8 27B and checkpoint-specific LoopRes | Affine kernels, prefill and recurrent state handling by model and modality |
 | Gemma 4 | Dense and MoE checkpoints, copies, [draft models](google-models.md#draft-model) and multimodal input | Qualified decode and prefill kernels by weight layout and modality |
 | Muse Glimmer 1.5 | Native optional DFlash2, long conversation cache and prefill options | Assistant policy and precision by request regime, with sampled tool replay |
-| Mistral 5 NemoChonk | Grouped experts and verified copies with GDP state rollback | Expert and prompt tiles with rounding and rollback qualification |
+| Mistral 5 NemoChonk | Grouped experts, optional MTP and verified copies with GDP state rollback | Expert and prompt tiles with rounding and rollback qualification |
 | LFM3 | Short convolution and attention, image input and matching DFlash2 | Chunk and draft policy by quantization and modality |
-| Qwen3 | Dense shared decoder with copied drafts | Shared projection, attention and prompt kernels |
+| Qwen3 | Dense and MoE shared decoder with copied drafts | Shared projection, attention and prompt kernels |
 | Llama 3 | Dense shared decoder with weight-alignment and rotary requirements | Shared kernels by weight layout and context regime |
 | GLM-4.7-Flash | Shared decoder with latent attention and expert layers | Attention crossover, grouped experts and scratch bounds |
 | GPT-OSS | Shared decoder with MXFP4 experts, attention sinks and sliding windows | Chunk size, MXFP4 expert batching and SSD paging |

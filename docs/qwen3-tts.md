@@ -1,6 +1,6 @@
 # Qwen3-TTS
 
-[Qwen3-TTS-12Hz-1.7B-Base](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base) turns text into 24 kHz speech in a voice cloned from a short reference clip. Quench is adding it as a native Metal voice-lane model in stages; this page records what the checkpoint is, the decisions taken, and what each stage verified.
+[Qwen3-TTS-12Hz-1.7B-Base](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base) turns text into 24 kHz speech in a voice cloned from a short reference clip. Quench added it as a native Metal voice-lane model in stages; this page records what the checkpoint is, the decisions taken, and what each stage verified.
 
 | Stage | Status |
 | --- | --- |

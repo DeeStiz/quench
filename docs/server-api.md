@@ -341,7 +341,8 @@ Quench returns the full thinking text whatever `thinking.display` says, without 
 | `instructions` | Goes before the first message |
 | `tools` | `function`, with optional `strict`. Functions in a `namespace` reach the model as `NAMESPACE__NAME`, and calls come back with `namespace` and `name` apart. `web_search` is accepted because Codex always sends it, but the model isn't shown it and nothing is searched |
 | `tool_choice`, `parallel_tool_calls`, `text.format`, `quench_schema_prompt` | As in [structured replies](#structured-replies). `text.format` is `response_format` with the schema one level higher |
-| `reasoning` | `effort` as `reasoning_effort`. `summary` is accepted, but no summary is written: you get the reasoning itself |
+| `reasoning` | `effort` as `reasoning_effort`. `summary` is accepted, but no summary is written: you get the reasoning itself. `context` can be `auto` or `all_turns` |
+| `text.verbosity` | Only `medium` |
 | `include` | Only `reasoning.encrypted_content` |
 | `max_output_tokens`, `temperature`, `top_p`, `stream` | As in chat completions |
 | `store` | Only `false`, which is also the default here. There is no `previous_response_id`, so send the whole conversation |
@@ -555,7 +556,7 @@ When testing reuse, fork a conversation, overwrite its suffix, then request the 
 
 Its logits [match mlx-vlm's](experiments.md#december-22-2026-inkling-2-against-mlx-vlm) within rounding. An NVFP4 cache loses more accuracy than BF16 does.
 
-Inkling uses its own chat renderer and streamed tool parser. It distinguishes minimal, low, medium, high and extra-high effort. Its sampling defaults are temperature 1, top-p 1, top-k 0 and presence penalty 0. The server uses 1,024-row chunks, enables copied drafts and loads the DSpark draft (`mtp.safetensors` or a GGUF [companion](runtime.md#companions-of-inkling-2)) when available. Images go in user and tool messages, and each becomes a message of its own, as in the model's template. It supports prefix reuse and parking. DFlash2 is available on Qwen4 and [Muse Glimmer 1.5](muse-glimmer.md#native-dflash-2), not Inkling.
+Inkling uses its own chat renderer and streamed tool parser. It distinguishes minimal, low, medium, high and extra-high effort. Its sampling defaults are temperature 1, top-p 1, top-k 0 and presence penalty 0. The server uses 1,024-row chunks, enables copied drafts and loads the DSpark draft (`mtp.safetensors` or a GGUF [companion](runtime.md#companions-of-inkling-2)) when available. Images go in user and tool messages, and each becomes a message of its own, as in the model's template. It supports prefix reuse and parking. DFlash2 is available on Qwen4, [Muse Glimmer 1.5](muse-glimmer.md#native-dflash-2), [LFM3](lfm3.md) and [Qwen3.8 27B](#qwen38-27b-with-a-dflash2-draft), not Inkling.
 
 For Inkling, `enable_thinking: false` sets the template’s effort level to zero, which the model takes as a hint. In plain chat it can still reason before the answer. A [structured reply](#structured-replies) then starts without reasoning. A short `max_tokens` budget can run out during reasoning and leave `content` empty. Check `finish_reason` and allow more tokens if it is `length`.
 

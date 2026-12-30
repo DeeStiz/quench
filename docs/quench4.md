@@ -157,9 +157,9 @@ BF16 checkpoints. [`tools/affine_fit.c`](../tools/affine_fit.c) and
 
 - Group sizes 32, 64 and 128, bit widths 3, 4, 5, 6 and 8, and non-uniform
   4-bit LUT (`lut4`) fitting.
-- Multithreaded `pthread` full-Hessian ActOrder GPTQ (`affine_gptq_rows`).
-- Multi-sweep full-Hessian coordinate-descent refinement (`affine_cd_rows`,
-  CDQuant) with joint F16/BF16 `(scale, bias)` refits.
+- Multithreaded `pthread` full-Hessian ActOrder GPTQ (`qf_gptq`).
+- Multi-sweep full-Hessian coordinate-descent refinement
+  (`qf_cd_hessian_grad`, CDQuant) with joint F16/BF16 `(scale, bias)` refits.
 - Zero-overhead AWQ channel scaling and folding (`awq_search_scales`,
   `fold_norm_scales`, `fold_up_down_scales`, default on for F16 tables and
   opt-in for BF16 tables).

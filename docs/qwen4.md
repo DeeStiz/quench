@@ -66,7 +66,7 @@ Seven chat renders gave the same IDs as the oQ4 tokenizer. A separate comparison
 
 ## Checking seven or eight tokens
 
-With drafts, one pass checks the pending token and up to seven drafted ones. On M5 and later, unless [row verification applies](#depth-two-mtp-verification), a pass over seven or eight tokens runs the projections, both hyper-connection projections and the shared expert's down projection on the GPU's matrix units ([`src/qwen4_tile.metal`](../src/qwen4_tile.metal)). It takes [less GPU time](experiments.md#december-22-2026-matrix-units-for-qwen4-from-seven-rows): 7 to 11% at eight tokens and 3 to 6% at seven.
+With drafts, one pass checks the pending token and up to seven drafted ones. On M5 and later, unless [row verification applies](#depth-two-mtp-verification), a pass over seven or eight tokens runs the projections, both hyper-connection projections and an 8-bit shared expert's down projection on the GPU's matrix units ([`src/qwen4_tile.metal`](../src/qwen4_tile.metal)). It takes [less GPU time](experiments.md#december-22-2026-matrix-units-for-qwen4-from-seven-rows): 7 to 11% at eight tokens and 3 to 6% at seven.
 
 These kernels round differently from the ones that check fewer tokens, so at a near tie greedy text with drafts can differ from plain decoding. Set `QUENCH_QWEN4_VERIFY=rows` for row verification, or `=matrix` to use the matrix-unit kernels on an older chip. [Bulk copies](copy-drafts.md#bulk-copies-with-dflash2) still use prefill kernels with either setting. Leave `--bulk-copy` off when checking row verification against plain decoding.
 
@@ -181,6 +181,8 @@ The existing oMLX process guard was 28 GiB. At that budget the projected Q6 text
 ## Qwen4-Exp (`Qwen3.8-Flash-Next`)
 
 The `qwen4_exp` family (`mk/qwen4_exp.mk`, `src/qwen4_exp.c`, `src/qwen4_exp_graph.c`, `src/plan_qwen4_exp.c`, `src/q4x_ops.metal`) wires the 2560-wide Qwen3.8-Flash-Next architecture on `src/row_engine.c` with 4-stream hyper-connections, 16-head PLE, GatedDeltaNet + QSA sparse attention, 512 experts with [SSD expert paging](ssd-experts.md), BF16 or NVFP4 KV, and Qwen4 chat (`src/chat_qwen4.c`, default context 32,768). It passes portable/unit tests (`make qwen4-exp-test`) and Metal 4 compilation and awaits real-checkpoint GPU parity runs.
+
+It decodes one row at a time without overlapping steps, and refuses MTP, DFlash2 and copied drafts.
 
 The December 30 GPU checks used synthetic inputs. For fewer than 16 rows,
 compatible contiguous affine down and injection weights share a projection.
