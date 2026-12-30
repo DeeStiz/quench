@@ -935,6 +935,11 @@ static int pause_turn(nk_engine *e, const qd_engine_request *q,
   ts->decode_gpu_s = decode_gpu_s;
   ts->device_state = dev;
   ts->device_bytes = dev_bytes;
+  nk_prefix *p = &e->prefix;
+  if (p->prompt == prompt_count && p->length >= prompt_count &&
+      !memcmp(p->ids, ts->ids, (size_t)prompt_count * sizeof *ts->ids))
+    qd_turn_state_mark(ts, q->turn_max_bytes, prompt_count,
+                       nk_park_state_bytes(&e->f, 0), &p->snapshot);
   nk_prefix_clear(&e->prefix);
   *q->turn_out = ts;
   return 1;
@@ -972,6 +977,7 @@ static int draft_decode(nk_engine *e, const qd_engine_request *q, uint32_t first
     gpu_base = resume->decode_gpu_s;
     i = resume->generated - 1u;
     id = resume->pending_id;
+    nk_prefix_push(&e->prefix, id); // the block below consumes the pending ID
     goto next_block;
   }
   memcpy(h, q->ids, (size_t)prompt_count * sizeof *h);
@@ -1034,7 +1040,7 @@ static int draft_decode(nk_engine *e, const qd_engine_request *q, uint32_t first
     }
     if (sample)
       qs_record(e->sampler, id);
-    if (!out && !resume) // streams keep the resident prefix; fixed runs do not
+    if (!out) // streams keep the resident prefix; fixed runs do not
       nk_prefix_push(&e->prefix, id);
     h[n++] = id;
     if (accepted) {
@@ -1180,6 +1186,20 @@ static int nk_stream(qd_adapter *a, const qd_engine_request *q, qd_engine_result
       return -1;
     if (nk_park_turn_transfer(&e->f, stage_data, ts->device_state, ts->pos, 1))
       return EFAIL(e, "cannot restore NemoChonk turn state");
+    // Retain the prompt's GDP checkpoint for the *next* request. The current
+    // one must keep decoding from the later state just installed above.
+    nk_prefix *p = &e->prefix;
+    if (q->reuse && ts->reuse && !e->f.tap && ts->prompt.data) {
+      p->prompt = qd_turn_mark_restore(&q->resume_turn->prompt, &p->snapshot,
+                                       nk_park_state_bytes(&e->f, 0));
+      p->capacity = e->f.capacity;
+      if (!p->prompt || !(p->ids = malloc((size_t)p->capacity * sizeof *p->ids))) {
+        nk_prefix_clear(p);
+      } else {
+        memcpy(p->ids, ts->ids, (size_t)ts->pos * sizeof *p->ids);
+        p->length = ts->pos;
+      }
+    }
     e->pos = ts->pos;
     if (drafting(e) && !e->f.tap) {
       if (draft_decode(e, q, ts->pending_id, NULL, sample, now(), ts, r))
@@ -1205,6 +1225,7 @@ static int nk_stream(qd_adapter *a, const qd_engine_request *q, qd_engine_result
         free(hist);
         return -1;
       }
+      nk_prefix_push(&e->prefix, consumed);
       if (sample) {
         int64_t choice = qs_draw(e->sampler, stage_data(e->f.logits), NULL);
         if (choice < 0) {

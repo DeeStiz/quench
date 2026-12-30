@@ -95,6 +95,7 @@ int ink_park_init(ink_park_store *st, const ink_config *cfg, uint32_t capacity,
                   uint64_t park_bytes, uint32_t min_park_len);
 void ink_park_free(ink_park_store *st);
 void ink_park_forget(ink_park_store *st);
+void ink_park_release_snapshot(void *p);
 void ink_park_reset_conv(const ink_park_store *st, const ink_visit_state *vs,
                          ink_stage_data_fn data_fn, const ink_dspark_hooks *ds);
 uint64_t ink_park_total(const ink_park_store *st, uint32_t *count);

@@ -55,6 +55,7 @@ int parse_options(int argc, char **argv, const char *metallib, config *cfg, star
     }
     if (!strcmp(a, "--defer-opencode-background")) { cfg->defer_opencode = 1; continue; }
     if (!strcmp(a, "--compact-opencode-tools")) { cfg->compact_tools = 1; continue; }
+    if (!strcmp(a, "--stable-tool-context")) { cfg->stable_tool_context = 1; continue; }
     if (!strcmp(a, "--reasoning-budget")) {
       if (budget_set || qd_parse_reasoning_budget(value, &cfg->reasoning_budget))
         return usage_exit("--reasoning-budget requires auto, unlimited or 1-1048576, once");

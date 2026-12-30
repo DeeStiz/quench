@@ -199,7 +199,7 @@ int qd_rows_pause(qd_rows *e, const qd_rows_job *j, uint32_t n, double gpu_s) {
   ts->decode_gpu_s = gpu_s;
   ts->device_state = device;
   ts->device_bytes = bytes;
-  qd_park_clear_live(&e->park);
+  qd_park_pause_marks(&e->park, ts, q->turn_max_bytes);
   *q->turn_out = ts;
   return 1;
 }
@@ -221,7 +221,7 @@ int qd_rows_resume(qd_rows *e, const qd_engine_request *q, qd_engine_result *r, 
   e->reusing = q->reuse && ts->reuse;
   qd_park_turn_transfer(&e->park, stage_data, ts->device_state, ts->pos, 1);
   if (e->reusing)
-    qd_park_adopt(&e->park, ts->ids, ts->prompt_count + ts->generated);
+    qd_park_resume_marks(&e->park, q->resume_turn);
   e->pos = ts->pos;
   memcpy(e->history, ts->ids, ((size_t)ts->prompt_count + ts->generated) * sizeof *ts->ids);
   e->copier.misses = ts->copy_misses;

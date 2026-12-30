@@ -3,9 +3,83 @@
 
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
+static unsigned releases;
+
+static void drop_prompt(void *slot) {
+  free(*(uint8_t **)slot);
+  ++releases;
+}
+
+static void optional_marks(void) {
+  qd_turn_state *ts = qd_turn_state_new();
+  assert(ts);
+  ts->prompt_count = 8;
+  uint64_t base = qd_turn_state_bytes(ts);
+  uint8_t *live = malloc(32);
+  assert(live);
+  memset(live, 0x33, 32);
+  assert(!qd_turn_state_mark(ts, 0, 8, 32, &live) && live); // reuse disabled
+  ts->reuse = 1;
+  assert(!qd_turn_state_mark(ts, base - 1, 8, 32, &live) && live);
+  assert(!qd_turn_state_mark(ts, base + 31, 8, 32, &live) && live);
+  assert(!qd_turn_state_mark(ts, 0, 9, 32, &live) && live);
+  assert(qd_turn_state_mark(ts, base + 32, 8, 32, &live) && !live);
+  assert(!qd_turn_state_mark(ts, 0, 8, 32, NULL)); // never overwrite
+  assert(!qd_turn_state_mark(ts, base + 63, 4, 32, NULL));
+  assert(qd_turn_state_mark(ts, base + 64, 4, 32, NULL));
+  assert(qd_turn_state_bytes(ts) == base + 64);
+  assert(!qd_turn_mark_restore(&ts->prompt, &live, 31) && !live);
+  uint8_t *held = ts->prompt.data;
+  assert(qd_turn_mark_restore(&ts->prompt, &live, 32) == 8);
+  assert(live == held && !ts->prompt.data && qd_turn_state_bytes(ts) == base + 32);
+  qd_turn_state_free(ts);
+  assert(live[0] == 0x33 && live[31] == 0x33);
+  free(live);
+
+  ts = qd_turn_state_new();
+  assert(ts);
+  ts->prompt_count = 8;
+  ts->reuse = 1;
+  uint16_t scores[] = {41, 53, 11}, restored[3] = {0};
+  uint32_t token = 0;
+  qd_turn_save_logits(ts, 0, 7, 1, scores, 3);
+  assert(!ts->prompt.data);
+  qd_turn_save_logits(ts, 0, 8, 1, scores, 3);
+  assert(!qd_turn_restore_logits(ts, &token, restored, 2));
+  assert(qd_turn_restore_logits(ts, &token, restored, 3) == 8);
+  assert(token == 1 && !memcmp(scores, restored, sizeof scores));
+  qd_turn_state_free(ts);
+
+  // A multi-buffer snapshot moves once, and the adapter frees the previous
+  // resident slot. Dropping a second pause frees its nested allocation too.
+  ts = qd_turn_state_new();
+  assert(ts);
+  ts->prompt_count = 8;
+  ts->reuse = 1;
+  live = malloc(32);
+  assert(live);
+  live[0] = 7;
+  uint64_t need = base + sizeof live + 32;
+  qd_turn_move_prompt(ts, need - 1, &live, sizeof live, 32, drop_prompt);
+  assert(live && !ts->prompt.data && qd_turn_state_bytes(ts) == base);
+  qd_turn_move_prompt(ts, need, &live, sizeof live, 32, drop_prompt);
+  assert(!live && ts->prompt.data && qd_turn_state_bytes(ts) == need);
+  assert(!qd_turn_install_prompt(ts, &live, sizeof live + 1, drop_prompt));
+  assert(!qd_turn_mark_restore(&ts->prompt, &live, sizeof live + 32));
+  live = malloc(32);
+  assert(qd_turn_install_prompt(ts, &live, sizeof live, drop_prompt));
+  assert(live[0] == 7 && releases == 1 && qd_turn_state_bytes(ts) == base);
+  assert(!qd_turn_install_prompt(ts, &live, sizeof live, drop_prompt));
+  qd_turn_move_prompt(ts, need, &live, sizeof live, 32, drop_prompt);
+  qd_turn_state_free(ts);
+  assert(!live && releases == 2);
+}
+
 int main(void) {
+  optional_marks();
   qd_turn_state *ts = qd_turn_state_new();
   assert(ts && ts->version == QD_TURN_STATE_VERSION);
 
@@ -25,6 +99,16 @@ int main(void) {
   assert(qd_turn_state_set_bytes(&ts->carry, &ts->carry_bytes, carry, sizeof carry) == 0);
   assert(qd_turn_state_bytes(ts) == sizeof(*ts) + 7 * 4 + sizeof dev + sizeof carry);
   assert(qd_turn_state_validate(ts, 3, 128, 100) == 0);
+  ts->reuse = 1;
+  assert(qd_turn_state_mark(ts, 0, 4, 8, NULL));
+  assert(qd_turn_state_mark(ts, 0, 3, 8, NULL));
+  assert(qd_turn_state_validate(ts, 3, 128, 100) == 0);
+  ts->header.length = 4;
+  assert(qd_turn_state_validate(ts, 3, 128, 100) != 0);
+  ts->header.length = 3;
+  ts->prompt.length = 5;
+  assert(qd_turn_state_validate(ts, 3, 128, 100) != 0);
+  ts->prompt.length = 4;
 
   // Reject wrong arch, capacity, vocab, mismatched pending_id or pos.
   assert(qd_turn_state_validate(ts, 4, 128, 100) != 0);

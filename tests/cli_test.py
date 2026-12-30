@@ -748,11 +748,38 @@ class CliTests(unittest.TestCase):
                        "engine reloaded", "memory pressure", "tools changed", "61 uncached"):
             self.assertIn(detail, out)
         self.assertNotIn("private_tool", out)
+        self.assertIn("tokens 41-80", out)
+        self.assertIn("40 uncached tokens matched", out)
         self.quench(*args, "--force", status=2)
         turn["reused"] = 101
         path.write_text("".join(json.dumps(line) + "\n" for line in lines))
         self.assertIn("Invalid prompt", self.quench(*args, status=1).stderr)
         self.assertEqual(self.records("args"), [])
+
+    def test_cache_report_change_locations_and_opt_in_text(self):
+        path = self.recording(("é\nsecret", "one", "stop"), ("é\nsecond", "two", "stop"))
+        lines = list(map(json.loads, path.read_text().splitlines()[:-1]))
+        a, b = (line["turn"]["request"] for line in lines[2:])
+        a["tools"] = [dict(function=dict(name="x", description="tool one"))]
+        b["tools"] = [dict(function=dict(name="x", description="tool two"))]
+        b["enable_thinking"] = True
+        b["messages"] += [dict(role="tool", content="z" * 4096)] * 2
+        path.write_text("".join(json.dumps(line) + "\n" for line in lines))
+        args = ("replay", path, "--cache-report")
+        out = self.quench(*args).stdout
+        self.assertIn("message 1 (content, byte offset 6)", out)
+        self.assertIn("tool 1 (description, byte offset 5)", out)
+        self.assertIn("enable_thinking changed", out)
+        self.assertIn("message 3 repeats 4096 tool bytes from message 2", out)
+        self.assertNotIn("secret", out)
+        self.assertNotIn("tool one", out)
+        shown = self.quench(*args, "--show-diff").stdout
+        self.assertIn(r"\xc3\xa9\x0asecret", shown)
+        self.assertIn('"tool one" -> "tool two"', shown)
+        self.quench("replay", path, "--show-diff", status=2)
+        b["tools"] = [dict(function=dict(description="tool one", name="x"))]
+        path.write_text("".join(json.dumps(line) + "\n" for line in lines))
+        self.assertIn("tool 1 (key order)", self.quench(*args).stdout)
 
     def test_replay_compares_replies(self):
         path = self.recording(("one", "one", "stop"), ("gone", "", "client left"),

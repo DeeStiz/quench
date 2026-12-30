@@ -18,6 +18,10 @@ void qd_turn_state_free(qd_turn_state *ts) {
   free(ts->carry);
   free(ts->aux);
   free(ts->device_state);
+  if (ts->release_prompt)
+    ts->release_prompt(ts->prompt.data);
+  free(ts->prompt.data);
+  free(ts->header.data);
   free(ts);
 }
 
@@ -26,7 +30,89 @@ uint64_t qd_turn_state_bytes(const qd_turn_state *ts) {
     return 0;
   uint64_t id_count = (uint64_t)ts->prompt_count + ts->generated;
   return (uint64_t)sizeof(*ts) + id_count * sizeof(uint32_t) + ts->carry_bytes +
-         ts->aux_bytes + ts->device_bytes;
+         ts->aux_bytes + ts->device_bytes + ts->prompt.bytes + ts->header.bytes;
+}
+
+uint8_t *qd_turn_state_mark(qd_turn_state *ts, uint64_t limit, uint32_t length,
+                            size_t bytes, uint8_t **move) {
+  if (!ts->reuse || !length || length > ts->prompt_count || !bytes)
+    return NULL;
+  qd_turn_mark *mark = length == ts->prompt_count ? &ts->prompt : &ts->header;
+  uint64_t used = qd_turn_state_bytes(ts);
+  if (!limit)
+    limit = UINT64_MAX;
+  if (mark->data || used >= limit || bytes > limit - used)
+    return NULL;
+  uint8_t *p = move ? *move : malloc(bytes);
+  if (!p)
+    return NULL;
+  *mark = (qd_turn_mark){.data = p, .bytes = bytes, .length = length};
+  if (move)
+    *move = NULL;
+  return p;
+}
+
+uint32_t qd_turn_mark_restore(qd_turn_mark *mark, uint8_t **dst, size_t bytes) {
+  if (!mark->data || mark->bytes != bytes || !mark->length || mark->descriptor_size)
+    return 0;
+  uint32_t length = mark->length;
+  free(*dst);
+  *dst = mark->data;
+  *mark = (qd_turn_mark){0};
+  return length;
+}
+
+void qd_turn_move_prompt(qd_turn_state *ts, uint64_t limit, void *slot, size_t size,
+                         uint64_t buffers, void (*release)(void *)) {
+  if (!ts->reuse || !size || size > UINT32_MAX || buffers > SIZE_MAX - size || !release)
+    return;
+  uint8_t *p = malloc(size);
+  if (!p)
+    return;
+  if (!qd_turn_state_mark(ts, limit, ts->prompt_count, size + buffers, &p)) {
+    free(p);
+    return;
+  }
+  memcpy(ts->prompt.data, slot, size);
+  memset(slot, 0, size);
+  ts->prompt.descriptor_size = (uint32_t)size;
+  ts->release_prompt = release;
+}
+
+int qd_turn_install_prompt(qd_turn_state *ts, void *slot, size_t size,
+                           void (*release)(void *)) {
+  if (!release || ts->release_prompt != release || !ts->prompt.data ||
+      ts->prompt.descriptor_size != size)
+    return 0;
+  release(slot);
+  memcpy(slot, ts->prompt.data, size);
+  free(ts->prompt.data);
+  ts->prompt = (qd_turn_mark){0};
+  ts->release_prompt = NULL;
+  return 1;
+}
+
+void qd_turn_save_logits(qd_turn_state *ts, uint64_t limit, uint32_t length,
+                         uint32_t token, const uint16_t *logits, uint32_t vocab) {
+  if (length != ts->prompt_count || token >= vocab || !logits)
+    return;
+  size_t bytes = (size_t)vocab * sizeof *logits;
+  uint8_t *p = qd_turn_state_mark(ts, limit, length, bytes, NULL);
+  if (p) {
+    memcpy(p, logits, bytes);
+    ts->prompt_token = token;
+  }
+}
+
+uint32_t qd_turn_restore_logits(const qd_turn_state *ts, uint32_t *token,
+                                uint16_t *logits, uint32_t vocab) {
+  size_t bytes = (size_t)vocab * sizeof *logits;
+  if (!ts->prompt.data || ts->prompt.descriptor_size || ts->prompt.bytes != bytes ||
+      ts->prompt_token >= vocab)
+    return 0;
+  memcpy(logits, ts->prompt.data, bytes);
+  *token = ts->prompt_token;
+  return ts->prompt_count;
 }
 
 int qd_turn_state_set_ids(qd_turn_state *ts, const uint32_t *prompt,
@@ -87,6 +173,10 @@ int qd_turn_state_validate(const qd_turn_state *ts, uint32_t arch,
   if (ts->aux_bytes && !ts->aux)
     return -1;
   if (ts->device_bytes && !ts->device_state)
+    return -1;
+  if ((ts->prompt.bytes && (!ts->prompt.data || ts->prompt.length != ts->prompt_count)) ||
+      (ts->header.bytes && (!ts->header.data || !ts->header.length ||
+                            ts->header.length >= ts->prompt_count)))
     return -1;
   return 0;
 }

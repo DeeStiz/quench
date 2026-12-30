@@ -1070,7 +1070,7 @@ int find_media_slot(const media_slot *slots, uint32_t count,
 // A chat request as the prompt of one model, and what it asks of the reply.
 typedef struct {
   qc_options options;
-  json_t *tools; // those the model is shown, borrowed from the request
+  json_t *tools; // enabled tools in client order, borrowed from the request
   qc_budget budget;
   qt_ids ids;
 } rendered;
@@ -1147,15 +1147,29 @@ static int render_request(const server *s, connection *c, const model_slot *m,
     respond_error(c, 400, "invalid_request_error", NULL, "quench_compact_tools must be boolean");
     return -1;
   }
-  if (pol->supports_compact_tools && (compact ? json_is_true(compact) : s->cfg->compact_tools)
-      && qc_compact_tools(tools, qt_format(t))) {
-    respond_error(c, 500, "server_error", NULL, "cannot shorten tool descriptions");
+  json_t *reads = json_object_get(body, "quench_compact_reads");
+  if (s->cfg->stable_tool_context && reads && !json_is_boolean(reads)) {
+    respond_error(c, 400, "invalid_request_error", NULL, "quench_compact_reads must be boolean");
     return -1;
+  }
+  *p = (rendered){.options = o, .tools = tools, .budget = budget};
+  int shorten = pol->supports_compact_tools && (compact ? json_is_true(compact) : s->cfg->compact_tools);
+  int normalize = s->cfg->omlx_tool_descriptions && pol->supports_omlx_tool_desc;
+  json_t *catalog = NULL, *shown = NULL;
+  if (s->cfg->stable_tool_context && json_is_array(tools)) {
+    catalog = qs_stable_tools(tools, shorten || normalize);
+    if (!catalog)
+      goto nomem;
+    tools = catalog;
+  }
+  if (shorten && qc_compact_tools(tools, qt_format(t))) {
+    respond_error(c, 500, "server_error", NULL, "cannot shorten tool descriptions");
+    goto failed;
   }
   // The pinned oMLX API fills absent top-level parameter descriptions
   // before invoking the Qwen4 template. Preserve the checkpoint default
   // unless the operator explicitly requests matching that serialization.
-  if (s->cfg->omlx_tool_descriptions && pol->supports_omlx_tool_desc) {
+  if (normalize) {
     size_t i;
     json_t *tool;
     json_array_foreach(tools, i, tool) {
@@ -1168,20 +1182,18 @@ static int render_request(const server *s, connection *c, const model_slot *m,
         if (json_is_object(prop) && !json_object_get(prop, "description") &&
             json_object_set_new(prop, "description", json_string(""))) {
           respond_error(c, 500, "server_error", NULL, "cannot normalize tool parameters");
-          return -1;
+          goto failed;
         }
       }
     }
   }
-  *p = (rendered){.options = o, .tools = tools, .budget = budget};
-  json_t *shown = NULL;
   int status = qc_schema_prompt(body, &shown, error, sizeof error);
   if (status) {
     if (status == -2)
       respond_error(c, 500, "server_error", NULL, "out of memory");
     else
       respond_error(c, 400, "invalid_request_error", "quench_schema_prompt", error);
-    return -1;
+    goto failed;
   }
   if (!shown && qc_guide_navigation(options, &budget, body)) {
     // Keep the history through the file list reusable. Only the renderer
@@ -1190,20 +1202,29 @@ static int render_request(const server *s, connection *c, const model_slot *m,
                        "If the user asks for one file, make just one read call.";
     shown = json_copy(messages);
     if (!shown || json_array_append_new(shown, json_pack("{s:s,s:s}", "role", "system",
-                                                       "content", hint))) {
-      json_decref(shown);
-      respond_error(c, 500, "server_error", NULL, "out of memory");
-      return -1;
-    }
+                                                       "content", hint)))
+      goto nomem;
   }
+  // Other APIs may have flattened structured results or dropped their status.
+  if (s->cfg->stable_tool_context && !c->anthropic && !c->responses && !json_is_false(reads) &&
+      qs_stable_reads(messages, &shown))
+    goto nomem;
   status = qc_render(t, shown ? shown : messages, tools, &o, &p->ids, NULL, error, sizeof error);
   json_decref(shown);
+  json_decref(catalog);
   if (status) {
     respond_error(c, 400, "invalid_request_error", NULL, error);
     qt_ids_free(&p->ids);
     return -1;
   }
   return 0;
+
+nomem:
+  respond_error(c, 500, "server_error", NULL, "out of memory");
+failed:
+  json_decref(shown);
+  json_decref(catalog);
+  return -1;
 }
 
 static const char *reuse_source(uint32_t source) {
@@ -1217,8 +1238,17 @@ static void record_turn(server *s, const model_slot *m, json_t *body, const repl
                         const qt_ids *prompt, const qd_engine_result *result, uint64_t seed,
                         const char *finish, uint32_t preempted, json_t *cache) {
   json_t *request = json_copy(body);
-  json_object_set_new(request, "model", json_string(m->name));
-  json_object_set_new(request, "seed", json_integer((json_int_t)seed));
+  // Replay always posts to Chat Completions. A converted tool result can
+  // look like a plain read after losing its original block type or status.
+  int converted = s->cfg->stable_tool_context && (x->anthropic || x->c->responses);
+  if (!request || json_object_set_new(request, "model", json_string(m->name)) ||
+      json_object_set_new(request, "seed", json_integer((json_int_t)seed)) ||
+      (converted && json_object_set_new(request, "quench_compact_reads", json_false()))) {
+    json_decref(request);
+    json_decref(cache);
+    sr_turn(s->recorder, NULL);
+    return;
+  }
   json_object_del(request, "stream");
   json_object_del(request, "stream_options");
   // /v1/messages ignores a budget that this model has no use for.

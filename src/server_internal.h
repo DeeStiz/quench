@@ -118,7 +118,7 @@ typedef struct {
   int image_resident;
   double gpu_budget_gib; // 0 = strict exclusive, >0 = co-resident budget
   int gpu_budget_set;
-  int reuse, omlx_tool_descriptions, strict_model, cache_tokenizers, no_dspark;
+  int reuse, omlx_tool_descriptions, stable_tool_context, strict_model, cache_tokenizers, no_dspark;
   // Memory planning (server_plan.h): load a model the plan says cannot fit,
   // and --plan with the Mac it may simulate.
   int allow_overcommit, plan_only;
@@ -246,6 +246,11 @@ typedef struct {
   uint32_t qwen4_park_tokens;
 } start_options;
 int parse_options(int argc, char **argv, const char *metallib, config *cfg, start_options *o);
+
+// Prompt-only tool context (server_tool_context.c). The catalog is owned by
+// the caller. Reads replace the owned projection in *shown only when needed.
+json_t *qs_stable_tools(json_t *tools, int writable);
+int qs_stable_reads(json_t *messages, json_t **shown);
 
 // Live media progress registry (server_progress.c).
 int valid_progress_id(const char *id);

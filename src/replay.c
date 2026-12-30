@@ -20,10 +20,11 @@ enum { SERVER_PORT = 8090 };
 
 static int usage(FILE *out, int status) {
   fputs("usage: quench replay FILE [--out DIR] [--force] [-- SERVER OPTIONS]\n\n"
-        "       quench replay FILE --cache-report\n\n"
+        "       quench replay FILE --cache-report [--show-diff]\n\n"
         "Runs the chats that quench serve MODEL --record DIR saved again, and reports\n"
         "the first token that differs in each reply. Stop Quench first.\n\n"
         "  --cache-report     Explain recorded prompt reuse offline, without a server\n"
+        "  --show-diff        Include private text near changed fields in the report\n"
         "  --out DIR          Keep the recording of this run in a folder\n"
         "  --force            Start although something listens on port 8090\n"
         "  -- OPTIONS         Change quench-server options, for example\n"
@@ -116,27 +117,145 @@ static json_int_t number(const json_t *object, const char *key) {
   return json_integer_value(json_object_get(object, key));
 }
 
-// Compare adjacent requests, not inferred conversations: recordings can
-// interleave several clients and contain no stable conversation identifier.
-static void request_changes(const json_t *before, const json_t *after) {
-  const json_t *a = json_object_get(before, "tools"), *b = json_object_get(after, "tools");
-  if (a != b && !json_equal(a, b))
-    printf("; tools changed");
-  a = json_object_get(before, "messages");
-  b = json_object_get(after, "messages");
-  size_t i = 0;
-  while (i < json_array_size(a) && i < json_array_size(b) &&
-         json_equal(json_array_get(a, i), json_array_get(b, i)))
-    ++i;
-  if (i < json_array_size(a))
-    printf("; history changed at message %zu", i + 1);
+// JSON object order can affect the rendered tool schema even when json_equal
+// reports equality. Never print a key from the request as a diagnostic label.
+static int same_input(json_t *a, json_t *b) {
+  if (a == b)
+    return 1;
+  if (!a || !b || json_typeof(a) != json_typeof(b))
+    return 0;
+  if (json_is_array(a)) {
+    if (json_array_size(a) != json_array_size(b))
+      return 0;
+    for (size_t i = 0; i < json_array_size(a); ++i)
+      if (!same_input(json_array_get(a, i), json_array_get(b, i)))
+        return 0;
+    return 1;
+  }
+  if (!json_is_object(a))
+    return json_equal(a, b);
+  if (json_object_size(a) != json_object_size(b))
+    return 0;
+  void *other = json_object_iter(b);
+  const char *key;
+  json_t *value;
+  json_object_foreach(a, key, value) {
+    if (strcmp(key, json_object_iter_key(other)) ||
+        !same_input(value, json_object_iter_value(other)))
+      return 0;
+    other = json_object_iter_next(b, other);
+  }
+  return 1;
 }
 
-static int cache_report(FILE *recording) {
+static void excerpt(const char *s, size_t n, size_t offset) {
+  putchar('"');
+  for (size_t i = offset > 16 ? offset - 16 : 0; i < n && i < offset + 24; ++i) {
+    unsigned char c = (unsigned char)s[i];
+    if (c >= ' ' && c <= '~' && c != '"' && c != '\\')
+      putchar(c);
+    else
+      printf("\\x%02x", c);
+  }
+  putchar('"');
+}
+
+static void field_difference(json_t *a, json_t *b, const char *const *fields, int show) {
+  if (a && b && json_equal(a, b)) {
+    printf(" (key order)");
+    return;
+  }
+  for (; *fields; ++fields) {
+    json_t *v = json_object_get(a, *fields), *w = json_object_get(b, *fields);
+    if (same_input(v, w))
+      continue;
+    printf(" (%s", *fields);
+    if (json_is_string(v) && json_is_string(w)) {
+      size_t i = 0, m = json_string_length(v), n = json_string_length(w);
+      const char *x = json_string_value(v), *y = json_string_value(w);
+      while (i < m && i < n && x[i] == y[i])
+        ++i;
+      printf(", byte offset %zu", i);
+      if (show) {
+        printf(", ");
+        excerpt(x, m, i);
+        printf(" -> ");
+        excerpt(y, n, i);
+      }
+    }
+    putchar(')');
+    return;
+  }
+}
+
+static size_t first_change(json_t *a, json_t *b) {
+  size_t i = 0;
+  while (i < json_array_size(a) && i < json_array_size(b) &&
+         same_input(json_array_get(a, i), json_array_get(b, i)))
+    ++i;
+  return i;
+}
+
+// Compare adjacent requests, not inferred conversations: recordings can
+// interleave several clients and contain no stable conversation identifier.
+static void request_changes(json_t *before, json_t *after, int show) {
+  json_t *a = json_object_get(before, "tools"), *b = json_object_get(after, "tools");
+  size_t i = first_change(a, b);
+  if (i < json_array_size(a) || i < json_array_size(b)) {
+    json_t *x = json_array_get(a, i), *y = json_array_get(b, i);
+    printf("; tools changed at tool %zu", i + 1);
+    if (!x || !y)
+      printf(" (%s)", x ? "removed" : "added");
+    else {
+      static const char *const fields[] = {"name", "description", "parameters", "strict", NULL};
+      if (json_equal(x, y))
+        printf(" (key order)");
+      else
+        field_difference(json_object_get(x, "function"), json_object_get(y, "function"),
+                         fields, show);
+    }
+  } else if (!i && !same_input(a, b))
+    printf("; tools changed");
+  static const char *const settings[] = {"chat_template_kwargs", "enable_thinking",
+                                         "reasoning_effort", "response_format", "tool_choice", NULL};
+  for (size_t j = 0; settings[j]; ++j)
+    if (!same_input(json_object_get(before, settings[j]), json_object_get(after, settings[j])))
+      printf("; %s changed", settings[j]);
+  a = json_object_get(before, "messages");
+  b = json_object_get(after, "messages");
+  i = first_change(a, b);
+  if (i < json_array_size(a)) {
+    static const char *const fields[] = {"role", "content", "tool_calls", "tool_call_id",
+                                         "reasoning_content", "reasoning", NULL};
+    printf("; history changed at message %zu", i + 1);
+    if (i == json_array_size(b))
+      printf(" (removed)");
+    else
+      field_difference(json_array_get(a, i), json_array_get(b, i), fields, show);
+  }
+  // Only flag new, large, byte-identical tool output in a bounded lookback.
+  // Repeated output alone does not mean that it is safe to remove.
+  for (; i < json_array_size(b); ++i) {
+    json_t *msg = json_array_get(b, i), *content = json_object_get(msg, "content");
+    if (strcmp(text(msg, "role"), "tool") || json_string_length(content) < 4096)
+      continue;
+    for (size_t j = i; j && i - j < 64;) {
+      json_t *prior = json_array_get(b, --j);
+      if (!strcmp(text(prior, "role"), "tool") &&
+          json_equal(content, json_object_get(prior, "content"))) {
+        printf("; message %zu repeats %zu tool bytes from message %zu", i + 1,
+               json_string_length(content), j + 1);
+        break;
+      }
+    }
+  }
+}
+
+static int cache_report(FILE *recording, int show) {
   json_t *model = NULL, *prev = NULL, *turn;
   int changed = 0, status = 1;
   size_t at = 0;
-  long long total = 0, hits = 0;
+  long long total = 0, hits = 0, missed = 0;
   while ((turn = next_turn(recording, &model, &changed))) {
     ++at;
     const json_t *cache = json_object_get(turn, "cache"), *last = json_object_get(prev, "cache");
@@ -162,8 +281,11 @@ static int cache_report(FILE *recording) {
           label = known[i];
       printf("; source: %s", label);
       long long shared = number(cache, "shared");
-      if (shared > reused)
-        printf("; %lld shared tokens not reused", shared - reused);
+      if (shared > reused && shared <= count) {
+        printf("; %lld shared tokens not reused (tokens %lld-%lld)", shared - reused,
+               reused + 1, shared);
+        missed += shared - reused;
+      }
       if (number(cache, "fork"))
         printf("; save point %lld", (long long)number(cache, "fork"));
       if (last && number(cache, "engine") != number(last, "engine"))
@@ -174,7 +296,7 @@ static int cache_report(FILE *recording) {
     if (prev) {
       if (changed)
         printf("; model settings changed");
-      request_changes(json_object_get(prev, "request"), json_object_get(turn, "request"));
+      request_changes(json_object_get(prev, "request"), json_object_get(turn, "request"), show);
     }
     putchar('\n');
     changed = 0;
@@ -187,6 +309,8 @@ static int cache_report(FILE *recording) {
   }
   printf("%zu turns: %lld of %lld prompt tokens reused, %lld uncached.\n", at, hits, total,
          total - hits);
+  if (missed)
+    printf("%lld uncached tokens matched a recorded prefix.\n", missed);
   status = 0;
 done:
   json_decref(prev);
@@ -402,7 +526,7 @@ static void remove_recording(const char *dir, long pid) {
 
 int quench_replay_main(int argc, char **argv) {
   const char *file = NULL, *out = NULL;
-  int force = 0, report = 0, own = argc;
+  int force = 0, report = 0, show = 0, own = argc;
   for (int i = 2; i < argc; ++i) {
     if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h"))
       return usage(stdout, 0);
@@ -414,6 +538,8 @@ int quench_replay_main(int argc, char **argv) {
       force = 1;
     else if (!strcmp(argv[i], "--cache-report"))
       report = 1;
+    else if (!strcmp(argv[i], "--show-diff"))
+      show = 1;
     else if (!strcmp(argv[i], "--out") && i + 1 < argc)
       out = argv[++i];
     else if (argv[i][0] != '-' && !file)
@@ -421,7 +547,7 @@ int quench_replay_main(int argc, char **argv) {
     else
       return usage(stderr, 2);
   }
-  if (!file || (report && (force || out || own < argc)))
+  if (!file || (show && !report) || (report && (force || out || own < argc)))
     return usage(stderr, 2);
   if (own < argc && !is_option(argv[own]))
     return usage(stderr, 2);
@@ -441,7 +567,7 @@ int quench_replay_main(int argc, char **argv) {
   if (check_lines(recording, file))
     goto done;
   if (report) {
-    status = cache_report(recording);
+    status = cache_report(recording, show);
     goto done;
   }
   if (!force && cli_port_in_use(SERVER_PORT)) {

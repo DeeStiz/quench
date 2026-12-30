@@ -900,7 +900,7 @@ static int pause_turn(q35_engine *e, const qd_engine_request *q,
   ts->decode_gpu_s = decode_gpu_s;
   ts->device_state = dev;
   ts->device_bytes = dev_bytes;
-  qd_park_clear_live(&e->park);
+  qd_park_pause_marks(&e->park, ts, q->turn_max_bytes);
   *q->turn_out = ts;
   return 1;
 }
@@ -1173,7 +1173,7 @@ static int q35_stream(qd_adapter *a, const qd_engine_request *q,
     e->failed = 1;
     qd_park_turn_transfer(&e->park, stage_data, ts->device_state, ts->pos, 1);
     if (e->reusing)
-      qd_park_adopt(&e->park, ts->ids, ts->prompt_count + ts->generated);
+      qd_park_resume_marks(&e->park, q->resume_turn);
     e->pos = ts->pos;
     if (drafts_on(e, q->vision)) {
       if (draft_decode(e, q, ts->pending_id, NULL, sample, now(), ts, r))

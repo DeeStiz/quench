@@ -697,6 +697,8 @@ static int pause_mg15_turn(mg15_engine *e, const qd_engine_request *q,
   ts->decode_gpu_s = decode_gpu_s;
   ts->device_state = dev;
   ts->device_bytes = (size_t)dev_bytes;
+  qd_turn_save_logits(ts, q->turn_max_bytes, e->state.saved_count,
+                      e->state.saved_token, e->state.saved_logits, e->g.cfg.vocab);
   reset_state(e);
   *q->turn_out = ts;
   return 1;
@@ -753,6 +755,9 @@ static int run_request(mg15_engine *e, const qd_engine_request *q,
       return EFAIL(e, "cannot restore the Glimmer conversation");
     e->state.valid = ts->pos;
     e->state.written = ts->extra_written;
+    if (q->reuse && ts->reuse)
+      e->state.saved_count = qd_turn_restore_logits(ts, &e->state.saved_token,
+                                                   e->state.saved_logits, vocab);
     memcpy(e->state.history, ts->ids, (size_t)ts->pos * sizeof(uint32_t));
     draft->shortlist = ts->draft_shortlist;
     misses = ts->draft_shortlist_misses;

@@ -419,11 +419,15 @@ int main(void) {
           json_object_set_new(result, "progress", s.progress);
           json_object_set_new(result, "chunks", json_integer(r.chunks));
         }
-        if (new_turn_saved)
+        if (new_turn_saved) {
           json_object_set_new(result, "paused", json_true());
-        if (new_turn_saved)
           json_object_set_new(result, "turn_bytes",
                               json_integer((json_int_t)qd_turn_state_bytes(saved_turn)));
+          json_object_set_new(result, "prompt_snapshot_bytes",
+                              json_integer((json_int_t)saved_turn->prompt.bytes));
+          json_object_set_new(result, "turn_mark_bytes",
+                              json_integer((json_int_t)saved_turn->header.bytes));
+        }
         if (s.preempted && !new_turn_saved)
           json_object_set_new(result, "pause_skipped", json_true());
       }

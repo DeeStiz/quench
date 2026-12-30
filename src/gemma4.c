@@ -624,6 +624,9 @@ static int pause_gemma_turn(gemma *e, const qd_engine_request *q,
   ts->decode_gpu_s = decode_gpu_s;
   ts->device_state = dev;
   ts->device_bytes = (size_t)dev_bytes;
+  if (!slide_start)
+    qd_turn_save_logits(ts, q->turn_max_bytes, e->saved_count, e->saved_token,
+                        e->saved, e->cfg.vocab);
   e->valid = e->saved_count = 0;
   *q->turn_out = ts;
   return 1;
@@ -683,6 +686,8 @@ static int run(gemma *e, const qd_engine_request *q, uint32_t *out,
       e->written = ts->extra_written;
     gemma4_park_turn_transfer(&e->cfg, &e->roles, stage_data, ts->device_state,
                               ts->pos, slide_start, 0);
+    if (q->reuse && ts->reuse && !slide_start)
+      e->saved_count = qd_turn_restore_logits(ts, &e->saved_token, e->saved, V);
     prompt_count = ts->prompt_count;
     max_tokens = ts->max_tokens;
     stop_count = ts->stop_count;
