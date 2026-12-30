@@ -1,0 +1,6 @@
+# Quench contributors
+
+Thank you for running benchmarks, reporting bugs and sending fixes. I especially appreciate everyone who came back after each release to check whether a fix worked on their Mac.
+
+- **[@feitelogram](https://github.com/feitelogram)** tracked down a [wrong Qwen4 answer](https://github.com/DeeStiz/quench/issues/51#issuecomment-8015445618) on a 24-core M1 Max. Changing the prompt chunk from four rows to five was enough to reproduce it. They also [tested Qwen4, Inkling-2 Mini and Muse Glimmer](https://github.com/DeeStiz/quench/issues/51#issuecomment-8222655666) and [fixed tokenizer loading for Unsloth’s Muse Glimmer GGUF files in PR #161](https://github.com/DeeStiz/quench/pull/161).
+- **[@gzorzi](https://github.com/gzorzi)** [reported Qwen4 timeouts](https://github.com/DeeStiz/quench/issues/51#issuecomment-8026874864) on a 32-core M1 Max and [retested the same checkpoint](https://github.com/DeeStiz/quench/issues/51#issuecomment-8046982225) as prompt processing got faster. Their [five runs per drafting mode](https://github.com/DeeStiz/quench/issues/51#issuecomment-8058643135) showed that Qwen4’s default settings beat `--mtp 2` on that prompt while producing exactly the same tokens.

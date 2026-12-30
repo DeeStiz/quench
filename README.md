@@ -21,7 +21,7 @@ Qwen3.5 4B on the same Mac, shown at real speed and including the time to load t
 
 ## Quickstart
 
-You need an Apple silicon Mac with macOS 26.2 or later. We test on an M5 Max with macOS 27. Contributors have also [tested two M1 Max Macs](docs/hardware.md#m1-max-reports). If you have another chip or run macOS 26, [a 15-minute test](docs/testing-other-macs.md) would help.
+You need an Apple silicon Mac with macOS 26.2 or later. We test on an M5 Max with macOS 27. [Community contributors](CONTRIBUTORS.md) have also [tested two M1 Max Macs](docs/hardware.md#m1-max-reports). If you have another chip or run macOS 26, [a 15-minute test](docs/testing-other-macs.md) would help.
 
 **1. Install it** with [Homebrew](https://brew.sh), together with `hf`, which downloads models from Hugging Face. Homebrew asks once whether you trust a formula from outside its own collection.
 
