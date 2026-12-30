@@ -11,6 +11,11 @@ used a separate test harness for Glimmer's sampling settings and xhigh
 tasks. Both precision paths passed 24 of 24 selected tasks in one pass.
 The result is specific to that model, seed and task selection.
 
+For on-disk changes use [repair_bench.py](../tools/repair_bench.py).
+Its [25 graded repairs](#graded-file-repairs) support streaming and a
+four-task calibration subset. See [recent scores and exclusions](benchmarks.md#completed-tasks-and-cache-reuse)
+before comparing runs from different suites.
+
 ## Suites
 
 | Suite | Tasks | Use |
@@ -110,6 +115,15 @@ five coordinated multi-file repairs and six bugs that require reproducing
 a failed test before editing. Four of the new cases also introduce a
 conflicting edit. Only the original four participate in coding calibration.
 The two suites have different digests. Use the **same grader** for both builds.
+
+The [December 29 regression runs](experiments.md#coding-regressions-and-prompt-reuse)
+used a 256-token limit on Qwen3.5 4B. Their harness also sent
+`chat_template_kwargs.enable_thinking=false`. The examples above
+use the server's reasoning defaults.
+The separate long-history control used the four short tasks and
+`--history .`. Both builds passed six extended tasks and no history
+tasks. The [run summaries](../benchmarks/repair-runs-2026-12-29.csv)
+include the successful case names and the thermal endpoints.
 
 With `--stream`, each turn records client time from sending the request to
 the first nonempty reasoning, content or function fragment (`first_token_s`)

@@ -14,6 +14,123 @@
 machine = "48 GiB M5 Max"
 
 [[chat]]
+model = "Qwen3.8 27B"
+settings = "4-bit, tuning off"
+workload = "2,048-token prompt, median of three fresh processes"
+first = "2.2857 s"
+date = 2026-12-30
+commit = "f81649decaba833ff166e483eb4229a6e28a183c"
+source = "docs/experiments.md#gateddeltanet-8-row-prefill-parallel-ple-copy-and-dropped-prefill-trials"
+
+[[chat]]
+model = "Qwen3 0.6B"
+settings = "MLX 4-bit, BF16 KV"
+workload = "Tokenizer rename, 1,024-token prompt, 96 output tokens, warm median"
+plain = "607.8"
+first = "24.2 ms"
+date = 2026-12-29
+commit = "ec80ab04ba7eb4feb7a27b610193e4fef42a9d07"
+source = "docs/experiments.md#short-verification-blocks-on-mlx-4-bit-weights"
+
+[[chat]]
+model = "Qwen3.5 4B"
+settings = "MLX 4-bit, BF16 KV"
+workload = "Tokenizer rename, 1,024-token prompt, 96 output tokens, warm median"
+plain = "187.1"
+first = "157.2 ms"
+date = 2026-12-29
+commit = "ec80ab04ba7eb4feb7a27b610193e4fef42a9d07"
+source = "docs/experiments.md#short-verification-blocks-on-mlx-4-bit-weights"
+
+[[chat]]
+model = "Gemma 4 E2B"
+settings = "MLX 4-bit, BF16 KV"
+workload = "Tokenizer rename, 1,024-token prompt, 96 output tokens, warm median"
+plain = "250.7"
+first = "80.6 ms"
+date = 2026-12-29
+commit = "ec80ab04ba7eb4feb7a27b610193e4fef42a9d07"
+source = "docs/experiments.md#short-verification-blocks-on-mlx-4-bit-weights"
+
+[[chat]]
+model = "Gemma 4 E2B"
+settings = "MLX 4-bit, assistant and copies"
+workload = "Five prompts, greedy, 96 tokens each, two runs"
+drafted = "290.2 / 289.8"
+date = 2026-12-29
+commit = "ec80ab04ba7eb4feb7a27b610193e4fef42a9d07"
+source = "docs/experiments.md#short-verification-blocks-on-mlx-4-bit-weights"
+
+[[chat]]
+model = "Gemma 4 E2B / E4B / 12B / 26B-A4B / 31B"
+settings = "GGUF, assistant and copies"
+workload = "Greedy, one run per size, shorter prompt set for 31B"
+plain = "151.1 / 94.9 / 48.3 / 86.3 / 21.7"
+drafted = "228.6 / 158.7 / 77.2 / 147.4 / 33.1"
+date = 2026-12-29
+commit = "d8b4f34c480248f622a52081eeb9a5b001157208"
+source = "docs/experiments.md#gemma-4s-own-draft-models"
+
+[[chat]]
+model = "Inkling-2 Mini"
+settings = "UD-IQ2_XXS GGUF, DSpark and copies"
+workload = "Repeating code with a change, greedy, 320 tokens, two runs"
+plain = "88.3 / 87.9"
+drafted = "147.1 / 141.6"
+date = 2026-12-29
+commit = "8854e12800bbf54afbe01f90c3933e2665caa8f7"
+source = "docs/experiments.md#inkling-2-companions-dspark-drafts-and-images"
+
+[[chat]]
+model = "Dory2.0 4B"
+settings = "NVFP4, copied drafts"
+workload = "Rename in a repeated file, one greedy run"
+plain = "58"
+drafted = "120"
+date = 2026-12-29
+commit = "a99eb6f42a8be3d8fe474c7ccbc78deee084c1fe"
+source = "docs/dory2.md#results"
+
+[[chat]]
+model = "Mistral 5 NemoChonk 95B-A7B"
+settings = "converted, copied drafts, BF16 KV"
+workload = "File copy (3,118 IDs) / prose / code, one greedy run each"
+plain = "84.4 / 92.1 / 92.4"
+drafted = "287.4 / 89.4 / 96.9"
+date = 2026-12-29
+commit = "60015290e453e7c5093f79f6e323c20fc2034595"
+source = "docs/experiments.md#mtp-drafts-from-nemochonks-own-head"
+
+[[chat]]
+model = "Mistral 5 NemoChonk 95B-A7B"
+settings = "converted, two MTP drafts, BF16 KV"
+workload = "File copy (3,118 IDs) / prose / code, one greedy run each"
+plain = "84.4 / 92.1 / 92.4"
+drafted = "136.1 / 89.7 / 123.0"
+date = 2026-12-29
+commit = "60015290e453e7c5093f79f6e323c20fc2034595"
+source = "docs/experiments.md#mtp-drafts-from-nemochonks-own-head"
+
+[[chat]]
+model = "Qwen4 35B-A3B oQ4"
+settings = "built-in depth-two MTP, BF16 KV, greedy"
+workload = "Coding / reasoning / prose / copy, 192 IDs after the first"
+drafted = "242.07 / 222.94 / 191.13 / 492.62"
+date = 2026-12-28
+commit = "88657761154e634135e5be66fc8e8b56f7515727"
+source = "docs/experiments.md#qwen4-parallel-expert-down-in-default-mtp"
+
+[[chat]]
+model = "Muse Glimmer 1.5 30B"
+settings = "Meta INT4 / Quench4, DFlash2, BF16 KV"
+workload = "Five sampled prompts, 65 tokens each, no prefix reuse"
+drafted = "116.2 / 127.5"
+first = "445.9 / 461.3 ms"
+date = 2026-12-27
+commit = "f612bb74f3feda6624ee0184d8b2c227631cba40"
+source = "docs/experiments.md#five-checkpoints-on-the-same-engine"
+
+[[chat]]
 model = "Qwen4 35B-A3B oQ4"
 settings = "r12 DFlash2 draft, bulk copies, BF16 KV"
 workload = "Coding: write a module / edit a file / find a bug / write a test"
@@ -155,7 +272,7 @@ workload = "2,048-token prompt"
 plain = "76.96"
 date = 2026-12-18
 commit = "2fe407dc73edc27378bdca7421a9650452adac26"
-source = "docs/nemochonk.md#sparse-attention-on-the-m5-max"
+source = "docs/nemochonk.md#earlier-scalar-comparison"
 
 [[chat]]
 model = "Muse Glimmer 1.5 30B"

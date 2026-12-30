@@ -126,7 +126,7 @@ applies separately during calibration.
 
 ### Choose a model for coding
 
-In Quench 0.5.0, compare local models and quantizations by calibrating each checkpoint at
+Use the 0.5.0 source build to compare local models and quantizations. Calibrate each checkpoint at
 the context you expect to serve. This is an offline experiment. It needs
 Python 3.15 and the matching Quench build. Start with the dry run, which
 opens no model. On a Mac with the build router, reserve an
@@ -152,6 +152,12 @@ and omits model replies. The default deadline is 500 seconds
 (`--seconds N`, maximum 570). Use `--cooldown N` to give a warm Mac extra
 idle seconds between launches, counted against the same deadline. An
 interrupted run cannot qualify a plan.
+
+In the [Glimmer Quench4 trial](experiments.md#local-coding-calibration),
+holding the draft fixed with `--require-draft` let both orders finish
+at nominal temperature. Low effort solved all four repairs twice.
+A run that also tested copies alone exceeded the thermal limit and
+wrote no profile. Recalibrate after a change to the grader digest.
 
 The tool asks `quench optimize MODEL --workload coding --calibration-plan`
 for the exact trial arguments and machine identity. This JSON mode requires

@@ -160,15 +160,17 @@ Step 3 of [Next: Metal](nemochonk.md#next-metal). These are the kernels and Meta
 | --- | --- | --- |
 | `q35_affine_linear` (reused) | `wq` into `[rows, 4,096]`; `wk` and `wv` straight into the K and V caches at row `pos0`; indexer `wk` into `[rows, 128]`; on the indexer path, `wq_b` and `weights_proj` (q8g64); `wo` | Qwen3.5's |
 | `nca_index_key` | LayerNorm with bias of the 128-wide key, then FP8 E4M3 with a power-of-two scale (`2^ceil(log2(amax / 448))`) into the indexer cache | one simdgroup a row |
-| `q35_attention` (reused) | dense causal attention when no row sees more than `topk` keys | Qwen3.5's |
+| `nca_attend_tiled` | Dense and selected rows for 256 channels and up to 16 query heads sharing one KV head | one group per row, 64 threads |
+| `q35_attention` (reused) | Dense fallback for other shapes when no row sees more than `topk` keys | Qwen3.5's |
 | `nca_layernorm` | LayerNorm with bias of x (3,072) for the indexer query | 256 threads a row |
-| `nca_index_score` | `Σ_h w_h · 128^−½ · 4^−½ · relu(q_h · k_l)` in F32 for every key up to the row's position, `-inf` past it, `-0` written as `+0` | (keys / 32, rows), 256 threads |
+| `nca_index_score_tiled` | Four indexer heads, FP8 keys expanded to BF16, F32 scores, `-inf` past the causal boundary | 32 keys × 16 rows per group, 128 threads |
+| `nca_index_score` | Scalar fallback for other indexer head counts | 32 keys × one row per group, 256 threads |
 | `nca_select` | per row with more than `topk` keys: four byte-wise radix passes over order-preserving keys find the cutoff, then each thread writes a contiguous slice, so the positions come out ascending; cutoff ties go to the lower position | 1,024 threads a row |
-| `nca_attend` | `q35_attention`'s loop over the selected keys; rows with at most `topk` keys read them all in order | (16, rows), 256 threads |
+| `nca_attend` | Sparse fallback for other shapes, reading every key for rows at or below `topk` | one group per head and row, 256 threads |
 
 - **Ops per block.** The dense path uses 7 while `pos0 + rows <= topk` (2,048). Sparse attention uses 12 for the first [score band](nemochonk.md#scratch-reuse) and two per additional band. `nca_block_ops` gives the count including all bands.
 - **Cache.** BF16 K and V `[cap, 256]`, FP8 indexer keys `[cap, 128]` and an F32 scale a position: 1,156 bytes a position and layer, as `src/plan_mistral5.c` counts. `params.json` sets `dsa.fp8_indexer`. The oracle never rounded the indexer keys, so the fixture runs it with `fp8_index_keys`. The scale rule (power of two, rounded up) is the oracle's `fp8_block`; whether vLLM's indexer uses a power-of-two or an `amax / 448` scale is not checked.
-- **Precision.** Activations between kernels are BF16 (q, the K and V caches, the projections, the normed x, the attention output); scores and everything inside a kernel are F32.
+- **Precision.** Activations between kernels are BF16 (q, the K and V caches, the projections, the normed x, the attention output). Index scores are F32. The [shared attention kernel](../src/sparse_indexed_attn.h) rounds softmax weights to half precision. Its dense and sparse rows matched between decode and prefill on the [December 30 fixtures](experiments.md#matrix-unit-indexed-sparse-attention-and-fp8-indexer-scoring), with rounding differences against scalar attention.
 - **Dimensions.** `nca_dims_check` accepts one KV head (the projections write the caches in place), head dimension a multiple of 32 up to 256, 1–8 indexer heads of 128 and any `topk`.
 
 ### Rollback
@@ -214,7 +216,7 @@ quench-build gpu --consumers-paused -- make nemochonk-attn-gpu-test
 | Selection visible: dense oracle, rows past 2,048; top-64 | 2.87%; 5.75% | must exceed 2% |
 
 - **Ties.** No real row has a tie at the cutoff, so the tie rule (lower position first) is tested only on the synthetic rows. `nca_select` reads −0 as +0.
-- **Bits.** Rows of the dense kernel and of `nca_attend`'s dense path are bit-identical. Decoding from 2,040 to 4,100 gives the prefill's bits and caches. So does top-64 decoding.
+- **Original scalar checks.** Rows of the dense kernel and of `nca_attend`'s dense path are bit-identical. Decoding from 2,040 to 4,100 gives the prefill's bits and caches. So does top-64 decoding.
 - **Rollback.** This was tested at 1,000 and at 2,046, where the verify batch straddles 2,048. A four-row verify batch has its last two drafts replaced by other rows. Two rows are accepted, then ten more are decoded. Rows and all four caches equal the uninterrupted prefill bit for bit. The caches past the live length hold NaN throughout, so a read past `pos0 + row` would show.
 - **The indexer gap is FP8 rounding.** The CPU emulation of the Metal rounding is 2.63% from the oracle's scores, the GPU's number to three digits. With the oracle's own keys it is 0.60%. The GPU is within 0.54% (RMS 0.03%) of the emulation and has 99.997% of its key values. Near the cutoff the gap swaps keys: 1,981 of the 2,052 long rows differ from the oracle by a few keys. With 2,048 keys a row that stays inside 1%. With 64 keys one swap does not: all 320 rows together are 3.9% off, which is why that case is gated on agreeing rows.
 - **Float32 indexer keys** move the oracle's output 0.37% and keep 99.47% of the selection (rows past 2,048). The Metal output is 0.34% from that oracle too.
@@ -236,9 +238,9 @@ quench-build gpu --consumers-paused -- make nemochonk-attn-gpu-test
 
 - **Converter.** `wq`, `wk`, `wv`, `wo`, indexer `wq_b` and `wk` at q4g64, `weights_proj` at q8g64, the two LayerNorms' weights and biases at BF16. `wk` and `wv` could become one `[512, 3,072]` matrix if the caches become one `[cap, 512]` buffer, but `q35_attention` reads separate K and V today.
 - **Wiring.** The input is `rmsnorm(read(streams))` in BF16, and the output goes to the stream writer (step 5). MTP's own attention layer needs its own caches.
-- **Memory plan.** Prefill chunks must bound `rows × keys × 4` bytes of scores: 1 GiB for a 2,048-row chunk at 131,072 positions. Either shrink the chunk deep in the context or score in tiles. Selection takes `rows × 8` KiB. The KV figure (1,156 bytes a position and layer) is already in `src/plan_mistral5.c`.
+- **Memory plan.** [Score bands](nemochonk.md#scratch-reuse) cap score scratch at 128 MiB in the engine. Selection takes `rows × 8` KiB. The KV figure (1,156 bytes per position and layer) is in `src/plan_mistral5.c`.
 - **Rollback and prefix reuse.** Pass the accepted length as `pos0`. Parking or prefix reuse saves the four caches up to the length.
-- **Speed.** Each `nca_attend` threadgroup reads K and V for one of 16 query heads, so they are read 16 times. Scores are a scalar loop. Measure both at long context before tuning.
+- **Speed.** The [tiled path](nemochonk.md#sparse-attention-on-the-m5-max) now shares KV reads across the 16 query heads. The original scalar comparison remains useful for other shapes.
 
 ## Latent MoE on Metal (`src/nemochonk_moe.*`)
 

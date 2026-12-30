@@ -47,7 +47,7 @@ readme = "Native `fractional_q4` INT4 or [MLX 3, 4, 5, 6 or 8-bit weights](docs/
 guide = "docs/dory2.md"
 build = "mk/dory2.mk"
 chat = "src/chat_nemotron_h.c"
-readme = "Nemotron-Labs-Dory2.0 4B from NVIDIA's NVFP4 or BF16 files; {input}; {drafting}; {kv}"
+readme = "[Nemotron-Labs-Dory2.0 4B](docs/dory2.md) from NVIDIA's NVFP4 files (BF16 loader tested on synthetic files only); {input}; {drafting}; {kv}"
 
 [lfm3]
 guide = "docs/lfm3.md"
@@ -84,4 +84,4 @@ readme = "Mistral Small 4 119B (256-latent MLA, YaRN + Llama 4 scaling, 128 soft
 guide = "docs/qwen4.md"
 build = "mk/qwen4_exp.mk"
 chat = "src/chat_qwen4.c"
-readme = "Qwen3.8-Flash-Next (2560-wide 4-stream hyper-connections, 16-head PLE, GatedDeltaNet + QSA sparse attention, 512 experts with SSD paging); {input}; {drafting}; {kv}"
+readme = "[Qwen3.8-Flash-Next](docs/qwen4.md#qwen4-exp-qwen38-flash-next) (synthetic GPU checks only, 2560-wide 4-stream hyper-connections, 16-head PLE, GatedDeltaNet + QSA sparse attention, 512 experts with SSD paging); {input}; {drafting}; {kv}"

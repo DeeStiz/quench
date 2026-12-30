@@ -54,7 +54,7 @@ The Qwen3.8 template defaults to `xhigh` and preserves prior reasoning. The [Lea
 
 On M5 and later, prefill chunks of 16 rows or more run the affine projections, the fused gate and up products and BF16 attention (`head_dim` 256) on the GPU's matrix units (`affine_staged_rows_*` in [`src/staged.metal`](../src/staged.metal), [`src/layer_prefill.metal`](../src/layer_prefill.metal)). Shorter chunks keep the row kernels, and so do ACE-Music, older GPUs and shapes the tiles do not take. Decode steps have [kernels of their own](#qwen35-decode-kernels). BF16 checkpoints such as Dust use the matrix units for attention only.
 
-With the matrix route, chunks of at least 64 rows also use a [faster GatedDeltaNet path](experiments.md#qwen35-gateddeltanet-prefill) for four-tap convolution and 128-wide key and value heads. It processes convolution in blocks of 32 rows, normalizes each query and key once and reuses the input buffer for gates. The recurrence keeps the row kernels' rounding order. Verification and rollback retain their saved inputs.
+The [GatedDeltaNet path](experiments.md#qwen35-gateddeltanet-prefill) has a separate threshold. With matrix prefill enabled, it takes chunks from **eight rows** for four-tap convolution and 128-wide key and value heads. It processes convolution in blocks of 32 rows, normalizes each query and key once and reuses the input buffer for gates. With at least 16 value heads, [the new recurrence](experiments.md#gateddeltanet-8-row-prefill-parallel-ple-copy-and-dropped-prefill-trials) handles eight value channels per SIMD group. Both versions preserve the row kernel's reduction order. Verification and rollback keep their saved inputs.
 
 The two routes round differently, so the logits after a prompt depend slightly on where its chunks end. A reply that resumes a conversation can therefore differ from a fresh one at a near tie. Set `QUENCH_QWEN35_PREFILL=rows` to keep every prompt row on the row kernels, which give the same bits for any chunking, or `=matrix` to use the matrix units on any GPU. Restart checkpoints from one route are not read by the other. `make qwen35-prefill-accuracy QWEN35_MODEL=DIR` holds the matrix route to the row kernels on a real checkpoint.
 
@@ -446,6 +446,8 @@ On `/v1/chat/completions`, later identical full reads in the same request become
 - Results must be identical plain strings of at least 4,096 UTF-8 bytes. Errors, partial reads, unknown result metadata and other tool operations such as edits end reuse. Quench leaves common leading error labels like `Error:` and `[Tool error]` intact. Report failures explicitly with `is_error: true` or an error status so other diagnostic text is also preserved.
 
 Quench keeps no read index across requests. The tool parser and `--record` still receive the original catalog and results. On a server with the option enabled, send `"quench_compact_reads": false` to keep repeated reads in a Chat Completions request while still sorting the catalog. Messages and Responses always keep repeated reads because their adapters may flatten structured results. With the option enabled, the recorder adds this opt-out to converted requests so replaying them as Chat Completions preserves those results.
+
+On [four reads with a changing catalog](experiments.md#file-reads-with-a-changing-catalog), Qwen3.5 4B saw 6,055 uncached prompt tokens with this option against 28,744 on the baseline. It reported the changed file correctly in both orders. The test combined sorting and read compaction.
 
 ### Experimental early prefix checkpoint
 

@@ -1,0 +1,24 @@
+workload,run,suite_prefix,tasks,passed,turns,prompt_tokens,cached_tokens,output_tokens,thermal_in,thermal_out,timed_pair,client_s,mean_first_visible_s,peak_bytes,passed_cases,build,trace_sha256
+extended,candidate-b1,aaaee9cdcf9f,25,6,185,170233,150570,11758,0,0,1,52.444985,0.146088,3686140808,cartons overlap timezone permissions volume tournament,473dcffc6d92-dirty,1ee455e9151097270a497afa518eaccb4928b41cd1bfe7f840b7ca4e084d91f3
+extended,candidate-b2,aaaee9cdcf9f,25,6,185,170233,150570,11758,0,1,0,54.113321,0.151383,3685796744,cartons overlap timezone permissions volume tournament,473dcffc6d92-dirty,1ee455e9151097270a497afa518eaccb4928b41cd1bfe7f840b7ca4e084d91f3
+extended,candidate-paced3,aaaee9cdcf9f,25,6,185,170233,150570,11758,0,1,0,54.2206,0.149362,3680635760,cartons overlap timezone permissions volume tournament,90f256b6fe8a-dirty,1ee455e9151097270a497afa518eaccb4928b41cd1bfe7f840b7ca4e084d91f3
+extended,mlx-ref1,aaaee9cdcf9f,25,6,189,179080,159445,11781,0,1,0,97.258364,0.299507,5087742880,cartons overlap timezone permissions volume tournament,,
+extended,omlx-ref1,aaaee9cdcf9f,25,8,186,173812,154215,11833,1,1,0,115.240294,0.380655,4643491704,cartons overlap timezone permissions volume ticks samples tournament,,
+extended,stock-a1,aaaee9cdcf9f,25,6,185,170233,150570,11758,0,0,1,52.385307,0.14618,3683847024,cartons overlap timezone permissions volume tournament,473dcffc6d92,1ee455e9151097270a497afa518eaccb4928b41cd1bfe7f840b7ca4e084d91f3
+extended,stock-a2,aaaee9cdcf9f,25,6,185,170233,150570,11758,1,1,0,55.901405,0.158433,3687746368,cartons overlap timezone permissions volume tournament,473dcffc6d92,1ee455e9151097270a497afa518eaccb4928b41cd1bfe7f840b7ca4e084d91f3
+extended,stock-paced3,aaaee9cdcf9f,25,6,185,170233,150570,11758,1,0,0,54.485891,0.150822,3678325616,cartons overlap timezone permissions volume tournament,473dcffc6d92,1ee455e9151097270a497afa518eaccb4928b41cd1bfe7f840b7ca4e084d91f3
+gguf,candidate-gg-quick-fast,34f46bd9637c,4,3,31,27465,24383,1439,0,1,0,30.015064,0.955954,2500593368,overlap cursor retry,90f256b6fe8a-dirty,81e273b0d30e44ccf1a9d29ec7702b5d79477d2bec50fb662366330b67e28c56
+gguf,llama-gg-quick-fast,34f46bd9637c,4,3,31,27465,25640,1439,1,1,0,54.062451,0.512854,10047275304,overlap cursor retry,,
+gguf,stock-gg-quick-fast,34f46bd9637c,4,3,31,27465,24383,1439,0,0,0,29.035054,0.924755,2498856616,overlap cursor retry,473dcffc6d92,81e273b0d30e44ccf1a9d29ec7702b5d79477d2bec50fb662366330b67e28c56
+gguf-dflash,candidate-gg-draft-quick-fast1,34f46bd9637c,4,3,31,27465,24383,1439,1,1,0,17.206258,0.545576,4566993944,overlap cursor retry,90f256b6fe8a-dirty,81e273b0d30e44ccf1a9d29ec7702b5d79477d2bec50fb662366330b67e28c56
+gguf-dflash,candidate-gg-draft-quick-fast2,34f46bd9637c,4,3,31,27465,24383,1439,1,1,0,20.844831,0.661243,4562439192,overlap cursor retry,90f256b6fe8a-dirty,81e273b0d30e44ccf1a9d29ec7702b5d79477d2bec50fb662366330b67e28c56
+gguf-dflash,splash-gg-quick-fast2,34f46bd9637c,4,3,31,27465,25120,1439,0,0,0,9.133106,0.153527,442665336,overlap cursor retry,,
+gguf-dflash,splash-gg-quick-fast3,34f46bd9637c,4,3,31,27465,25120,1439,1,1,0,11.222021,0.189811,842811864,overlap cursor retry,,
+gguf-dflash,stock-gg-draft-quick-fast1,34f46bd9637c,4,3,31,27465,24383,1439,1,1,0,17.262769,0.547302,4563176424,overlap cursor retry,473dcffc6d92,81e273b0d30e44ccf1a9d29ec7702b5d79477d2bec50fb662366330b67e28c56
+gguf-dflash,stock-gg-draft-quick-fast2,34f46bd9637c,4,3,31,27465,24383,1439,1,1,0,20.400248,0.646822,4562635728,overlap cursor retry,473dcffc6d92,81e273b0d30e44ccf1a9d29ec7702b5d79477d2bec50fb662366330b67e28c56
+history,candidate-long-paced3,34f46bd9637c,4,0,33,397178,349295,2191,0,1,0,22.739962,0.485794,3675474800,,90f256b6fe8a-dirty,6de628b0f74f041da214743b2698d0ce581931d5e5fe71dbb3746438e7bd5b2d
+history,candidate-long1,34f46bd9637c,4,0,33,397178,349295,2191,0,0,1,19.369799,0.420726,3677637416,,473dcffc6d92-dirty,6de628b0f74f041da214743b2698d0ce581931d5e5fe71dbb3746438e7bd5b2d
+history,candidate-long2,34f46bd9637c,4,0,33,397178,349295,2191,0,1,0,20.117838,0.442284,3678554992,,473dcffc6d92-dirty,6de628b0f74f041da214743b2698d0ce581931d5e5fe71dbb3746438e7bd5b2d
+history,stock-long-paced3,34f46bd9637c,4,0,33,397178,349295,2191,1,0,0,21.670908,0.479536,3677522776,,473dcffc6d92,6de628b0f74f041da214743b2698d0ce581931d5e5fe71dbb3746438e7bd5b2d
+history,stock-long1,34f46bd9637c,4,0,33,397178,349295,2191,0,0,1,18.976141,0.408872,3679554368,,473dcffc6d92,6de628b0f74f041da214743b2698d0ce581931d5e5fe71dbb3746438e7bd5b2d
+history,stock-long2,34f46bd9637c,4,0,33,397178,349295,2191,1,1,0,18.921962,0.406945,3679193920,,473dcffc6d92,6de628b0f74f041da214743b2698d0ce581931d5e5fe71dbb3746438e7bd5b2d

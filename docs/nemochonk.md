@@ -536,6 +536,14 @@ This supersedes the 2,048 and 8,192 rows of the table above: their 34.3 and 36.6
 
 ### Sparse attention on the M5 Max
 
+The converted model now uses [tiled attention](nemochonk-kernels.md#sparse-attention-on-metal-srcnemochonk_attn) for dense and sparse rows. Sixteen query heads share a read of the same keys and values. Above 2,048 positions, a second tiled kernel scores FP8 index keys for four heads before selection.
+
+In the [December 30 test](experiments.md#matrix-unit-indexed-sparse-attention-and-fp8-indexer-scoring), 2,048 sparse rows starting at position 4,096 took 2.020 ms in the attention kernel, down from 25.645 ms. The separate 3,072-token generation test gave a first token in 3.3298 s against 3.4118 s. **The fourth greedy token changed** in both orders. The kernel ratio cannot predict time to an identical reply.
+
+#### Earlier scalar comparison
+
+The December 18 benchmark below calls the scalar kernels directly. It does not exercise the current tiled dispatches.
+
 `nca_index_score` specializes the four indexer heads and `nca_attend` specializes the 256 channels of the converted checkpoint. Other head counts and widths keep the general loops. Both variants use the same dispatches, score bands, FP8 key conversion, top-k cutoff and order of the reductions. The 51 attention fixture cases passed, including rollback across 2,048. Separate exact tests exercise one, four and eight indexer heads and 32-, 96- and 256-wide attention with Metal API and shader validation.
 
 The [kernel comparison](../tools/nemochonk_attention_bench.py) uses synthetic tensors. It starts with 2,048, 3,583, 8,191, 32,767, 65,535 or 130,976 cached positions and appends one or 64 rows. The metallib from `cd7bda3` is the control. The next merge `a812489` produced the same control metallib. Build both with `make stage-probe build/stages.metallib`. Pass the two library paths to this command from the candidate checkout after pausing consumers and draining the service.
