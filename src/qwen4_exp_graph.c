@@ -434,10 +434,14 @@ static uint32_t emit_attention_layer(q4x_graph *g, qd_graph *lg, const q4x_layer
       EMIT(lg, "index_scores_reduced_32x128", BUFS(iq, L->bank, scores),
            PARAMS(count, width, rows, 0u), up(width, 128u), count / 32u, 1, 128);
       EMIT(lg, "select_blocks_512", BUFS(scores, picks), PARAMS(start, width, 0u), rows, 1, 1, 512);
-      EMIT(lg, g->kv_cache_q4 ? "q4x_attn_selected_q4" : "q4x_attn_selected_bf16",
-           BUFS(q, L->k_cache, L->v_cache, picks, att),
-           PARAMS(start, rows, g->capacity, c->heads, c->kv_heads, qd_f32_bits(scale)),
-           c->heads, rows, 1, 32);
+      if (g->kv_cache_q4)
+        EMIT(lg, "q4x_attn_selected_q4", BUFS(q, L->k_cache, L->v_cache, picks, att),
+             PARAMS(start, rows, g->capacity, c->heads, c->kv_heads, qd_f32_bits(scale)),
+             c->heads, rows, 1, 32);
+      else
+        EMIT(lg, "q4x_attn_selected_bf16", BUFS(q, L->k_cache, L->v_cache, picks, att),
+             PARAMS(start, rows, g->capacity, c->heads, c->kv_heads, qd_f32_bits(scale)),
+             c->kv_heads * up(c->heads / c->kv_heads, 16u), rows, 1, 64);
       goto gate_out;
     }
   }

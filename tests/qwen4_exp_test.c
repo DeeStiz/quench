@@ -153,7 +153,10 @@ static void test_config_and_graph(const char *root) {
         saw_qrope = 1;
       }
       saw_sel |= !strcmp(ops[i].kernel, "select_blocks_512");
-      saw_attn_bf16 |= !strcmp(ops[i].kernel, "q4x_attn_selected_bf16");
+      if (!strcmp(ops[i].kernel, "q4x_attn_selected_bf16")) {
+        assert(ops[i].groups[0] == g->c.kv_heads && ops[i].width == 64);
+        saw_attn_bf16 = 1;
+      }
     }
     assert(saw_bank && saw_qrope && saw_sel && saw_attn_bf16);
   }

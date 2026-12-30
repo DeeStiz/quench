@@ -58,7 +58,7 @@ static void graph(const nkt_graph *d, uint32_t pos, uint32_t rows, int propose, 
     assert(!op(&g, "ncm_route") && !op(&g, "q35_argmax"));
     return;
   }
-  const qd_op *attn = op(&g, pos >= 2048 ? "nca_attend" : "q35_attention");
+  const qd_op *attn = op(&g, "nca_attend_tiled");
   assert(attn && attn->params[0] == pos);
   assert(!!op(&g, "nca_select") == (pos >= 2048));
   assert(op(&g, up));
