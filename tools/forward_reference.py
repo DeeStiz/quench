@@ -11,7 +11,7 @@ import mlx.core as mx
 import numpy as np
 
 from pin_check import PIN, verify_release
-from memory_probe import MemoryProbe, wait_for_idle_memory
+from memory_probe import MemoryProbe, limit_bytes, wait_for_idle_memory
 from stage_replay import model_for_replay
 
 
@@ -90,7 +90,7 @@ def main():
         p.error("--force-ids needs one ID per decode step")
     verify_release(a.model)
     a.output.mkdir(parents=True, exist_ok=False)
-    mx.set_memory_limit(28 << 30)
+    mx.set_memory_limit(limit_bytes())
     mx.set_cache_limit(512 << 20)
     mx.set_wired_limit(8 << 30)
     wait_for_idle_memory()

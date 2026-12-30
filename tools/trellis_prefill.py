@@ -7,6 +7,7 @@ import subprocess as sp
 import time
 
 from adapter_bench import digest as file_hash
+from memory_probe import footprint_ok
 from trellis_bench import COMMON, DF, digest, host, lookup_prompt, model
 
 
@@ -27,7 +28,8 @@ def run(folder, path, ids, tokens, mtp):
     result = json.loads(sp.check_output(cmd, text=True, input=json.dumps(ids), timeout=240))
     after = host()
     ok = (not any(result["thermal"]) and before["pressure"] == after["pressure"] == 1
-          and before["swapouts"] == after["swapouts"] and result["peak_process_bytes"] <= 28 * 2**30)
+          and before["swapouts"] == after["swapouts"]
+          and footprint_ok(result["peak_process_bytes"], before["footprint_limit_bytes"]))
     assert result["prompt_ids"] == len(ids) and len(result["generated_ids"]) == tokens
     return dict(before=before, after=after, result=result, ok=ok,
                 output_hash=digest(result["generated_ids"]))

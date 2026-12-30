@@ -11,6 +11,7 @@ from mlx_vlm import utils as vlm
 from omlx.engine.vlm import _force_qwen4_exp_sanitize_on_load
 from omlx.model_settings import ModelSettings
 from omlx.utils.model_loading import maybe_apply_pre_load_patches
+from memory_probe import limit_bytes
 from pin_check import digest, verify
 from prefill_hooks import flatten
 
@@ -147,7 +148,7 @@ def main():
     print("Verifying benchmark inputs", flush=True)
     verify(opt.checkpoint, json.loads(opt.inputs.read_bytes()), opt.wheel)
     hashes = json.loads((opt.chunks / "hashes.json").read_bytes())
-    mx.set_memory_limit(28 * 2**30)
+    mx.set_memory_limit(limit_bytes())
     mx.set_wired_limit(8 * 2**30)
     mx.set_cache_limit(512 * 2**20)
     print("Loading lazy backbone", flush=True)

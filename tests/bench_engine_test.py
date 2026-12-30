@@ -16,7 +16,7 @@ import bench_engine as bench
 def result(engine, rate=100, ids=(7, 8), **updates):
     row = dict(generated_ids=list(ids), mtp_depth=0, decode_tokens_s=rate, first_id_s=0.05,
                thermal=[0, 0], peak_process_bytes=2**30, normal_pressure=True,
-               host_swapout_delta=0, memory_window_valid=True)
+               host_swapout_delta=0, memory_window_valid=True, footprint_limit_bytes=28 << 30)
     if engine == "quench":
         row.update(prompt_ids=4, prefill_chunks=2, chunk=4)
     else:
@@ -77,6 +77,14 @@ class BenchTest(unittest.TestCase):
             self.assertIsNone(row[engine]["decode_tokens_s"])
             self.assertIsNone(row[engine]["first_id_s"])
 
+    def test_each_process_needs_valid_footprint_evidence_under_its_own_ceiling(self):
+        for limit, peak, ok in ((64 << 30, 32 << 30, True), (8 << 30, (8 << 30) + 1, False),
+                                (None, 1, False), (float("inf"), 1, False), (1, True, False)):
+            with self.subTest(limit=limit, peak=peak):
+                row = result("omlx", footprint_limit_bytes=limit, peak_process_bytes=peak)
+                bench.validate("omlx", row, [1, 2, 3, 4], [3, 1], 0, 2048, 2)
+                self.assertEqual(row["eligible"], ok)
+
     def test_one_token_is_latency_only(self):
         row = self.run_case([result("quench", None, [7])], "--engines", "quench", "--tokens", "1")
         self.assertEqual(row["quench"]["first_id_s"], 0.05)
@@ -101,12 +109,14 @@ class BenchTest(unittest.TestCase):
             return child
 
         with (patch.object(bench, "wait_for_idle_memory"),
+              patch.object(bench, "limit_bytes", return_value=16 << 30),
               patch.object(bench, "host_state", side_effect=[(1, 7), (2, 7), (1, 8)]),
               patch.object(bench.subprocess, "Popen", side_effect=launch)):
             process = child.__enter__.return_value
             process.wait.side_effect = [subprocess.TimeoutExpired("quench", 0.5), 0]
             process.returncode = 0
             row = bench.run(["quench-generate"], log, [248001] * 90000, native=True)
+        self.assertEqual(row["footprint_limit_bytes"], 16 << 30)
         self.assertFalse(row["normal_pressure"])
         self.assertEqual(row["host_swapout_delta"], 1)
 

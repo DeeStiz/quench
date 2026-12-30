@@ -252,6 +252,16 @@ static void beside_other_apps(void) {
   assert(h.working_set == 28 * gib);
   qd_hardware_beside(&h, 60 * gib); // nothing left, which is not the same as unknown
   assert(qd_hardware_gpu_limit(&h) == 1);
+
+  // Synthetic limits. Use the measured working set even on a large Mac.
+  h = (qd_hardware){.memory = 128 * gib, .working_set = 91 * gib, .measured = 1};
+  qd_hardware_beside(&h, 12 * gib);
+  assert(qd_hardware_gpu_limit(&h) == 91 * gib);
+  qd_hardware_beside(&h, 32 * gib);
+  assert(qd_hardware_gpu_limit(&h) == 80 * gib);
+  h = (qd_hardware){.memory = 16 * gib, .working_set = 10 * gib, .measured = 1};
+  qd_hardware_beside(&h, 8 * gib);
+  assert(qd_hardware_gpu_limit(&h) == 6 * gib);
 }
 
 int main(void) {

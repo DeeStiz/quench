@@ -11,7 +11,7 @@ import mlx.core as mx
 
 from bench_stages import compare, routing_check
 from burst_stages import cool, prepare
-from memory_probe import MemoryProbe, wait_for_idle_memory
+from memory_probe import MemoryProbe, limit_bytes, wait_for_idle_memory
 import reference_path  # noqa: E402,F401  (tests/reference on sys.path)
 from native_stages import Device, Stage, Weights
 from pin_check import digest, verify_gate_bundle
@@ -167,7 +167,7 @@ def main():
     identity = verify_gate_bundle(args.checkpoint, args.bundle)
     root = args.fixtures or args.bundle / "chunks"
     hashes = json.loads((root / "hashes.json").read_bytes())
-    mx.set_memory_limit(28 << 30)
+    mx.set_memory_limit(limit_bytes())
     mx.set_wired_limit(8 << 30)
     mx.set_cache_limit(512 << 20)
     model = model_for_replay(args.checkpoint)

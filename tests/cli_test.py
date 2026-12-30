@@ -215,7 +215,9 @@ class CliTests(unittest.TestCase):
         self.assertIn("agent", self.quench("search", "GeNt").stdout)
         self.assertIn("agent", self.quench("search", "qWen").stdout)
         self.assertNotIn("agent", self.quench("search", "gemma").stdout)
-        self.assertIn("agent:", self.quench("recommend", "--capacity", "4096").stdout)
+        recommendation = self.quench("recommend", "--capacity", "4096")
+        self.assertIn("agent:", recommendation.stdout)
+        self.assertIn("GPU budget beside other apps", recommendation.stdout)
         self.quench("recommend", "--capacity", "2000000", status=1)
         if sys.platform == "darwin":
             self.quench("recommend", QUENCH_OTHER_APPS_GIB="9999", status=1)
@@ -223,7 +225,47 @@ class CliTests(unittest.TestCase):
                         QUENCH_OTHER_APPS_GIB="9999", status=1)
         self.assertFalse(self.log.exists())
 
+    def test_optimize_suggests_a_verified_shorter_context_without_changing_the_request(self):
+        (self.bin / "stages.metallib").write_bytes(b"metal")
+        config = dict(plans.QWEN35, text_config=dict(plans.QWEN35["text_config"], max_position_embeddings=8192))
+        plans.write_model(self.models / "agent", config, plans.TENSORS)
+        args = ("optimize", "agent", "--workload", "coding", "--capacity")
+        self.assertEqual(self.quench("recommend", "--capacity", "16384", status=1).stdout, "")
+        for flags in ((), ("--calibration-plan",)):
+            with self.subTest(flags=flags):
+                result = self.quench(*args, "16384", *flags, status=1)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("Try --capacity 8192", result.stderr)
+                result = self.quench(*args, "8192", *flags)
+                if flags:
+                    self.assertEqual(json.loads(result.stdout)["plan"]["capacity"], 8192)
+                else:
+                    self.assertIn("GPU budget beside other apps", result.stderr)
+                    self.assertIn("--capacity", shlex.split(result.stdout))
+        if sys.platform == "darwin":
+            result = self.quench(*args, "8192", "--calibration-plan", status=1,
+                                 QUENCH_OTHER_APPS_GIB="9999")
+            self.assertEqual(result.stdout, "")
+            self.assertIn("Free memory in other apps", result.stderr)
+            self.assertIn("lower-bit quantization", result.stderr)
+            self.assertNotIn("Try --capacity", result.stderr)
+        self.assertFalse(self.log.exists())
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS reports memory held by other apps")
+    def test_zero_other_app_memory_is_distinct_from_missing_data(self):
+        plans.write_model(self.models / "agent", plans.QWEN35, plans.TENSORS)
+        (self.bin / "stages.metallib").write_bytes(b"metal")
+        for args in (("recommend", "--capacity", "4096"),
+                     ("optimize", "agent", "--workload", "coding", "--capacity", "4096", "--calibration-plan")):
+            self.quench(*args, QUENCH_OTHER_APPS_GIB="0")
+            for bad in ("", "-1", "1junk", "nan", "inf", "1e99"):
+                with self.subTest(args=args, bad=bad):
+                    result = self.quench(*args, QUENCH_OTHER_APPS_GIB=bad, status=1)
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn("Cannot measure", result.stderr)
+
     def test_recommend_uses_bf16_plan_with_nvfp4_env(self):
+        self.env["QUENCH_OTHER_APPS_GIB"] = "0"
         plans.write_model(self.models / "Qwen4-tiny", plans.qwen4_config(), plans.TENSORS)
         plain = self.quench("recommend", "--capacity", "65536", QUENCH_KV_CACHE="")
         nvfp4 = self.quench("recommend", "--capacity", "65536", QUENCH_KV_CACHE="nvfp4")
@@ -481,6 +523,8 @@ class CliTests(unittest.TestCase):
             r = self.quench("recommend", *coding, *capacity)
             self.assertIn(Path(expected[1]).name, r.stdout)
             self.assertIn("s/success", r.stdout)
+            for field in ("weights", "drafts", "state", "KV", "scratch", "GPU budget beside other apps"):
+                self.assertIn(field, r.stdout)
             self.assertEqual(shlex.split(self.quench("optimize", *coding, *capacity).stdout), expected)
         for command in ("recommend", "optimize"):
             r = self.quench(command, *coding, "--capacity", "6144", status=1)

@@ -10,7 +10,7 @@ from pathlib import Path
 
 import mlx.core as mx
 from bench_stages import CASES
-from memory_probe import MemoryProbe, wait_for_idle_memory
+from memory_probe import MemoryProbe, limit_bytes, wait_for_idle_memory
 import reference_path  # noqa: E402,F401  (tests/reference on sys.path)
 from native_stages import Stage, Weights
 from pin_check import verify_gate_bundle
@@ -78,7 +78,7 @@ def main():
     if args.seconds < 1:
         p.error("--seconds must allow at least one second per stage")
     verify_gate_bundle(args.checkpoint, args.bundle)
-    mx.set_memory_limit(28 << 30)
+    mx.set_memory_limit(limit_bytes())
     mx.set_wired_limit(8 << 30)
     mx.set_cache_limit(512 << 20)
     chunks = args.bundle / "chunks"

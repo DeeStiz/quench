@@ -48,7 +48,8 @@ def prepare(directory):
 
 def host():
     level, swaps = memory_probe.host_state()
-    return dict(pressure=level, swapouts=swaps, **adapter_bench.host())
+    return dict(pressure=level, swapouts=swaps, footprint_limit_bytes=memory_probe.limit_bytes(),
+                **adapter_bench.host())
 
 
 def fixed(directory, rounds):
@@ -95,7 +96,8 @@ def fixed(directory, rounds):
                     speed = res["decode_tokens_s"]
                     if (before["pressure"] == after["pressure"] == 1 and
                             before["swapouts"] == after["swapouts"] and
-                            not any(res["thermal"]) and res["peak_process_bytes"] <= 28 * 2**30):
+                            not any(res["thermal"]) and
+                            memory_probe.footprint_ok(res["peak_process_bytes"], before["footprint_limit_bytes"])):
                         speeds.setdefault((task, name, mode), []).append(speed)
                     else:
                         print("check host conditions for entire round", task, r, name, flush=True)

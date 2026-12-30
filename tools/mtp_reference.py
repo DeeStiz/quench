@@ -11,7 +11,7 @@ from mlx_lm.generate import BatchGenerator
 from omlx.models.vlm import VLMModelAdapter
 from omlx.patches.mlx_lm_mtp import batch_generator
 
-from memory_probe import MemoryProbe, wait_for_idle_memory
+from memory_probe import MemoryProbe, limit_bytes, wait_for_idle_memory
 from pin_check import PIN, verify_release
 from prompt_chunks import prompt_chunks
 from stage_replay import owner_for_replay
@@ -84,7 +84,7 @@ def main():
     if args.no_context_copy:
         from omlx.patches.mlx_lm_mtp import context_copy
         context_copy.ContextCopy.propose = lambda self, limit, wide_limit=None: []
-    mx.set_memory_limit(28 << 30)
+    mx.set_memory_limit(limit_bytes())
     mx.set_cache_limit(512 << 20)
     mx.set_wired_limit(8 << 30)
     wait_for_idle_memory()

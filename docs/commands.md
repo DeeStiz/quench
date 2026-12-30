@@ -118,6 +118,12 @@ other apps. `--capacity N` requests an exact context (at least 4,096) and
 fails rather than shrinking it. For coding, lean and chat, an installed measured
 Qwen4 DFlash2 draft is used only if it fits at the chosen capacity.
 
+The memory breakdown separates weights, draft weights, model state, KV and
+scratch. It also lists resident experts and media when present. If an exact
+plan fails, check the suggested context or draft change before switching
+to smaller weights. The [benchmark process limit](memory-planning.md#benchmark-memory-limits)
+applies separately during calibration.
+
 ### Choose a model for coding
 
 In Quench 0.5.0, compare local models and quantizations by calibrating each checkpoint at
@@ -163,7 +169,7 @@ Each plan runs in a fresh process in forward and reverse order. After an
 eight-token warmup, each request allows 384 output tokens. A plan must
 pass all [four graded repairs](evaluation.md#graded-file-repairs) in both
 runs, with nominal thermal endpoints, normal pressure, zero swap-outs
-and a sampled process footprint of at most 28 GiB.
+and a sampled process footprint within [the measured process limit](memory-planning.md#benchmark-memory-limits).
 If native passes, a replacement must save at least 3% of total repair time
 in each order. The score is total client time for eight successful repairs
 divided by eight. The peak is sampled process footprint. Metal allocation

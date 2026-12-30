@@ -4,6 +4,7 @@
 #import <Metal/Metal.h>
 
 #include <mach/mach.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -45,18 +46,33 @@ int qd_hardware_probe(qd_hardware *h) {
   }
 }
 
-uint64_t qd_memory_elsewhere(void) {
+int qd_memory_elsewhere_checked(uint64_t *bytes) {
   const char *given = getenv("QUENCH_OTHER_APPS_GIB");
-  if (given)
-    return (uint64_t)(MAX(strtod(given, NULL), 0) * (double)(1ull << 30));
-  vm_statistics64_data_t vm;
-  task_vm_info_data_t own;
+  if (given) {
+    char *end;
+    double gib = strtod(given, &end);
+    if (end == given || *end || !isfinite(gib) || gib < 0 || gib >= 0x1p34)
+      return -1;
+    *bytes = (uint64_t)(gib * (double)(1ull << 30));
+    return 0;
+  }
+  vm_statistics64_data_t vm = {0};
+  task_vm_info_data_t own = {0};
   mach_msg_type_number_t vm_count = HOST_VM_INFO64_COUNT, own_count = TASK_VM_INFO_COUNT;
   if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &vm_count) ||
-      task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&own, &own_count))
-    return 0;
+      task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&own, &own_count) ||
+      !vm_kernel_page_size || !own.phys_footprint || !vm.internal_page_count)
+    return -1;
   // Mapped weights are file-backed, so no count has them.
-  uint64_t held = ((uint64_t)vm.internal_page_count + vm.compressor_page_count -
-                   vm.purgeable_count) * vm_kernel_page_size;
-  return held > own.phys_footprint ? held - own.phys_footprint : 0;
+  uint64_t pages = (uint64_t)vm.internal_page_count + vm.compressor_page_count;
+  if (pages < vm.purgeable_count)
+    return -1;
+  uint64_t held = (pages - vm.purgeable_count) * vm_kernel_page_size;
+  *bytes = held > own.phys_footprint ? held - own.phys_footprint : 0;
+  return 0;
+}
+
+uint64_t qd_memory_elsewhere(void) {
+  uint64_t bytes;
+  return qd_memory_elsewhere_checked(&bytes) ? 0 : bytes;
 }

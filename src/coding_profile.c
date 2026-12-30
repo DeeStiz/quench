@@ -86,13 +86,11 @@ static int probe(machine *m) {
       fprintf(stderr, "Unset %s to use calibrated plans.\n", options[i]);
       return -1;
     }
-  if (qd_hardware_probe(&m->hw) || !m->hw.memory || m->hw.simulated ||
+  if (cli_memory_budget(&m->hw, &m->available) || m->hw.simulated ||
       qd_beside_program("quench-server", m->server, sizeof m->server) ||
       qd_beside_program("stages.metallib", m->library, sizeof m->library) ||
       access(m->server, X_OK) || digest(m->server, m->engine) || shader_digest(m->library, m->shaders))
     return -1;
-  m->available = m->hw;
-  qd_hardware_beside(&m->available, qd_memory_elsewhere());
   return 0;
 }
 
@@ -169,7 +167,7 @@ static int plan_key(const machine *m, const choice *c, const char *reasoning, ch
 }
 
 static int prepare(const machine *m, choice *c, const char *model, uint32_t capacity,
-                   const char *reasoning, const char *draft, uint32_t rows, json_t **out) {
+                   const char *reasoning, const char *draft, uint32_t rows, int explain, json_t **out) {
   if (!realpath(model, c->model) || (*draft && !realpath(draft, c->draft)))
     return 1;
   c->automatic = !strcmp(reasoning, "auto");
@@ -182,12 +180,25 @@ static int prepare(const machine *m, choice *c, const char *model, uint32_t capa
                        .kv_nvfp4 = QD_KV_BF16, .dflash_dir = *draft ? c->draft : NULL};
   char error[512];
   qd_plan_context *plan = qd_plan_open(c->model, error, sizeof error);
-  if (!plan)
+  if (!plan) {
+    if (explain)
+      fprintf(stderr, "%s\n", error);
     return 1;
+  }
   int failed = qd_plan_eval(plan, &o, &c->memory, error, sizeof error);
-  qd_plan_close(plan);
-  if (failed || c->memory.capacity != capacity || qd_plan_fit(&c->memory, &m->available) != QD_FIT_YES)
+  if (failed || c->memory.capacity != capacity || qd_plan_fit(&c->memory, &m->available) != QD_FIT_YES) {
+    if (explain) {
+      if (failed)
+        fprintf(stderr, "%s\n", error);
+      else
+        cli_print_memory(stderr, &c->memory, &m->available);
+      if (!failed || capacity > qd_plan_position_limit(plan, NULL))
+        cli_fit_advice(plan, o, &m->available);
+    }
+    qd_plan_close(plan);
     return 1;
+  }
+  qd_plan_close(plan);
   const qd_model_family *family = qd_family(c->memory.arch);
   if (rows && (!family || rows < family->dflash_min_rows || rows > family->dflash_max_rows))
     return 2;
@@ -212,7 +223,7 @@ int qd_coding_calibration(const char *model, uint32_t capacity, const char *reas
   if (cli_find_model(model, dir, sizeof dir) || (draft && cli_find_model(draft, aux, sizeof aux)))
     return 1;
   json_t *plan = NULL;
-  int rc = probe(&m) ? 1 : prepare(&m, &c, dir, capacity, reasoning, aux, rows, &plan);
+  int rc = probe(&m) ? 1 : prepare(&m, &c, dir, capacity, reasoning, aux, rows, 1, &plan);
   if (rc) {
     fputs("Cannot calibrate this plan. Check the build, draft, row limit and memory headroom.\n", stderr);
     return rc;
@@ -280,7 +291,7 @@ int qd_coding_select(uint32_t capacity, int recommend, int serve, const char *po
           cap < 4096 || cap >= UINT32_MAX || (capacity && cap != capacity))
         continue;
       choice c = {0};
-      if (prepare(&m, &c, model, (uint32_t)cap, reasoning, draft, (uint32_t)rows, &fresh))
+      if (prepare(&m, &c, model, (uint32_t)cap, reasoning, draft, (uint32_t)rows, 0, &fresh))
         continue;
       if (json_equal(record, fresh)) {
         best = c;
@@ -304,6 +315,7 @@ int qd_coding_select(uint32_t capacity, int recommend, int serve, const char *po
           "8/8 repairs, %.3f s/success, %lld output tokens, %.2f GiB peak.\n",
           best.model, best.capacity, best.memory.drafts, best.automatic ? "auto" : "native",
           (double)best.memory.total / (1ull << 30), score, (long long)tokens, (double)peak / (1ull << 30));
+  cli_print_memory(recommend ? stdout : stderr, &best.memory, &m.available);
   if (!serve) {
     cli_print_command(stdout, args);
     return 0;

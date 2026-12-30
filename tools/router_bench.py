@@ -11,7 +11,7 @@ from pathlib import Path
 from adapter_bench import digest
 from block_oracle import LIB, PROMPTS, STOCK
 from competitive_bench import isolated, thermal, weights
-from memory_probe import host_state
+from memory_probe import footprint_ok, host_state, limit_bytes
 
 TOKENS = 257
 ROUTER = Path("build/quench-router")
@@ -74,6 +74,7 @@ def launch(arm, cmd, prompt, deadline, extra_env):
     while thermal() and deadline - time.monotonic() > 35:
         time.sleep(2)
     isolated()
+    limit = limit_bytes()
     pressure, swaps = host_state()
     cpu = child_cpu()
     start = time.monotonic()
@@ -91,9 +92,9 @@ def launch(arm, cmd, prompt, deadline, extra_env):
         raise ValueError("unexpected shader library")
     data["shader_library"] = str(LIB)
     clean = (pressure == level == 1 and swaps == after and data["thermal"] == [0, 0]
-             and 0 < data["peak_process_bytes"] <= 28 << 30)
+             and footprint_ok(data["peak_process_bytes"], limit))
     return dict(arm=arm, result=data, process_s=wall, cpu_s=cpu,
-                pressure=[pressure, level], swapouts=after - swaps, clean=clean), proc.stderr
+                footprint_limit_bytes=limit, pressure=[pressure, level], swapouts=after - swaps, clean=clean), proc.stderr
 
 
 def generate(args, arm, prompt, deadline, exe, env, *, verifier=None):

@@ -127,6 +127,9 @@ uint64_t qd_hardware_gpu_limit(const qd_hardware *h);
 // memory included and what is swapped out not. 0 when unknown.
 // QUENCH_OTHER_APPS_GIB replaces the measured value, for tests.
 uint64_t qd_memory_elsewhere(void);
+// macOS only. Distinguish a measured zero from failure (-1) when making a
+// recommendation. The server keeps qd_memory_elsewhere's best-effort policy.
+int qd_memory_elsewhere_checked(uint64_t *bytes);
 
 // Lowers h's working set to what is left beside `elsewhere` bytes, less an
 // eighth of memory for the system and its file cache. 0 changes nothing.
