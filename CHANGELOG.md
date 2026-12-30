@@ -4,6 +4,9 @@ Changes in each release, newest first. The archives and their checksums are on t
 
 ## 0.5.0
 
+- **Qwen3.5 and Qwen3.8 prompt processing.** [GatedDeltaNet](docs/server-api.md#qwen35-text-chat) now handles eligible chunks from eight rows. On a 48 GiB M5 Max, [Qwen3.8 27B](docs/experiments.md#gateddeltanet-8-row-prefill-parallel-ple-copy-and-dropped-prefill-trials) returned its first token after 2,048 prompt tokens in 2.29 s, down from 2.43 s. All eight output IDs matched in both orders.
+- **NemoChonk attention.** [Tiled attention and FP8 index scoring](docs/nemochonk.md#sparse-attention-on-the-m5-max) share work across heads. On a 3,072-token prompt, one of 16 greedy tokens differed from the previous build.
+- **Gemma 4 and Qwen4-Exp.** [E2B and E4B](docs/google-models.md#e2b-and-e4b) copy long embedding batches in parallel on macOS. [Qwen4-Exp](docs/qwen4.md#qwen4-exp-qwen38-flash-next) combines two projections on short steps and shares the tiled attention kernel for BF16 KV. Its GPU checks used synthetic inputs.
 - **Graded coding sessions.** [25 repair tasks](docs/evaluation.md#graded-file-repairs) check single-file and multi-file edits, refactoring, failed tests and conflicting edits. Use `--extended --stream` to measure time per successful repair, first output, first valid tool result, tokens and reuse. Add `--history` for a longer conversation.
 - **Memory planning.** Benchmark limits follow [installed RAM and available memory](docs/memory-planning.md#benchmark-memory-limits). Workload planning shows what consumes memory and suggests a smaller context or a different model when needed.
 - **Conversation reuse.** Paused requests can keep prompt snapshots within their memory budget. [Offline replay](docs/commands.md#replay-recorded-chats) locates changes to tools and messages. The optional [`--stable-tool-context`](docs/server-api.md) stabilizes tool ordering and shortens repeated file reads.

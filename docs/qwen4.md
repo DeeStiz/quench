@@ -181,3 +181,16 @@ The existing oMLX process guard was 28 GiB. At that budget the projected Q6 text
 ## Qwen4-Exp (`Qwen3.8-Flash-Next`)
 
 The `qwen4_exp` family (`mk/qwen4_exp.mk`, `src/qwen4_exp.c`, `src/qwen4_exp_graph.c`, `src/plan_qwen4_exp.c`, `src/q4x_ops.metal`) wires the 2560-wide Qwen3.8-Flash-Next architecture on `src/row_engine.c` with 4-stream hyper-connections, 16-head PLE, GatedDeltaNet + QSA sparse attention, 512 experts with [SSD expert paging](ssd-experts.md), BF16 or NVFP4 KV, and Qwen4 chat (`src/chat_qwen4.c`, default context 32,768). It passes portable/unit tests (`make qwen4-exp-test`) and Metal 4 compilation and awaits real-checkpoint GPU parity runs.
+
+The December 30 GPU checks used synthetic inputs. For fewer than 16 rows,
+compatible contiguous affine down and injection weights share a projection.
+[The fused activation](experiments.md#gateddeltanet-8-row-prefill-parallel-ple-copy-and-dropped-prefill-trials)
+matched the separate steps bit for bit at 1, 8 and 15 rows. Larger chunks
+keep the staged projection.
+
+For selected attention with BF16 KV, each group of 12 query heads shares
+one KV head through [the same kernel as NemoChonk](../src/sparse_indexed_attn.h).
+[At position 4,096](experiments.md#matrix-unit-indexed-sparse-attention-and-fp8-indexer-scoring),
+one row took 0.880 ms against 0.948 ms, while 2,048 rows took 3.851 ms
+against 34.686 ms. These kernel times do not cover NVFP4 KV or the
+standard Qwen4 adapter.

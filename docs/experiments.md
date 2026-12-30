@@ -4,7 +4,7 @@ Use this page before repeating a trial. Each link gives the setup and the compar
 
 ## Matrix-unit indexed sparse attention and FP8 indexer scoring
 
-December 30, 2026 on the 48 GiB M5 Max against
+December 30, 2026 on the 48 GiB M5 Max. [Tiled kernels](https://github.com/DeeStiz/quench/commit/888c54bda02d577de2d4a1edf8d620a591330afc) against
 [`71db0b43`](https://github.com/DeeStiz/quench/commit/71db0b43ea4a315153518b0c537b3bbb9a51a2d2).
 Thermal state remained nominal (`[0, 0]`), memory pressure normal (76–77%
 free), and swap unchanged (`6669.88 MiB` used) throughout the exclusive GPU
@@ -44,26 +44,26 @@ window.
 
 - **End-to-end `NemoChonk-95B-A7B-KS33mg-quench`** (`3072` prompt tokens =
   `2048` dense + `1024` sparse, `--tokens 16 --chunk 2048 --expert-memory 16 --no-autotune`,
-  alternating fresh processes, peak footprint `16.70 GiB`): median first-ID
-  latency improved from `3.4118 s` (`900.7 tok/s`) to `3.3298 s` (`922.6 tok/s`,
-  `1.025×`; sparse chunk 1 `0.907 s → 0.826 s`, `1.10×`) and decode went from
-  `55.42` to `55.92 tok/s` (`1.009×`, despite the isolated `rows=1` kernel
-  being `0.219 → 0.275 ms`, because 16× lower KV traffic leaves more weights
-  hot in SLC). Because matrix-unit `matmul2d` + `half` softmax rounds
-  differently from scalar `nca_attend` (`rms_rel <= 0.00083`), one greedy token
-  out of 16 differed on the synthetic prompt (`1050` vs `1049` at index 3; all
-  other 15 tokens matched identically across both orders).
+  alternating fresh processes, peak footprint `16.70 GiB`). Median first-ID
+  latency was 3.4118 s on the baseline and 3.3298 s with tiles (900.7 and
+  922.6 prompt tokens/s). The sparse chunk took 0.907 and 0.826 s.
+  Decode measured 55.42 and 55.92 tokens/s, while the isolated single-row
+  kernel took 0.219 and 0.275 ms. These timings do not establish a cache
+  effect. The tiled kernel rounds softmax weights to half precision.
+  **One greedy ID differed** at zero-based index 3 (1050 vs 1049) in both
+  orders. The other 15 matched. Treat these as observations on different
+  outputs and exclude the pair from matched-output speed comparisons.
 
 ## GatedDeltaNet 8-row prefill, parallel PLE copy and dropped prefill trials
 
-December 30, 2026 on the 48 GiB M5 Max against
+December 30, 2026 on the 48 GiB M5 Max. [Prefill and projection changes](https://github.com/DeeStiz/quench/commit/f81649decaba833ff166e483eb4229a6e28a183c) against
 [`96b6c3c7`](https://github.com/DeeStiz/quench/commit/96b6c3c700bcfbcfe8011ae52c49e636773c688a).
 Thermal state remained nominal (`[0, 0]`), memory pressure normal (75–76%
 free), and swap unchanged (`6709.88 MiB` used) throughout the exclusive GPU
 window.
 
 - **Kept (`q35_gdn_prefill_4`, `src/layer_ops.{c,metal}`).** Packs eight
-  value rows per SIMD group (four lanes per channel, 32 contiguous key
+  value channels per SIMD group (four lanes per channel, 32 contiguous key
   channels per lane, `width = 64`), replacing five-stage `simd_sum` with a
   balanced local tree plus two `simd_shuffle_xor` steps while keeping
   `q35_gdn_recur`'s exact FMA and reduction order. `qd_op_gdn_prefill` now
@@ -80,7 +80,7 @@ window.
 | `2048, 8, 24` | 1.517 ms | 1.028 ms | 1.48× |
 | `2048, 16, 16` (Qwen3.5 0.8B / 2B / 4B) | 1.121 ms | 0.981 ms | 1.14× |
 
-  In three alternating fresh-process runs of `Qwen3.8-27B-4bit` (`2048` prompt
+  In three alternating fresh-process pairs of `Qwen3.8-27B-4bit` (`2048` prompt
   tokens, `--tokens 8 --chunk 2048 --no-autotune`), all six runs emitted
   identical output IDs `[220, 197, 1, 317, 201, 1358, 248046, 198]` and median
   first-ID latency improved from `2.4276 s` (`843.6 tok/s`) to `2.2857 s`
@@ -127,7 +127,21 @@ Quench used BF16 KV and prefill, 16,384 positions, 2,048-row chunks,
 no tuning or parked conversations and recorded the full token sequences.
 Client wall time includes grading and failed attempts.
 
-The two builds passed the same six cases. All 185 graded turns matched
+The [run summaries](../benchmarks/repair-runs-2026-12-29.csv) include both
+orders, paced retries, the history control and the GGUF comparisons below.
+The `build` field in both CSVs comes from the recording header. A
+`-dirty` suffix means the candidate included local changes on top of
+that base. Only the separate tool-context check marked `postmerge` ran
+on the merge commit `260958a1c1c9`. Competitors have no Quench recording.
+
+For each Quench repair run, `trace_sha256` hashes a JSON array of
+`[prompt_hash, reused, finish, output]` for every graded turn in order,
+excluding the primer. Use UTF-8 and compact JSON with no spaces or final
+newline. Each workload repeated its digest, including the two GGUF draft
+settings, which also matched each other.
+
+The two builds passed the same six cases (`cartons`, `overlap`, `timezone`,
+`permissions`, `volume` and `tournament`). All 185 graded turns matched
 in prompt hash, reuse count, finish reason and every output ID. Each run
 generated 11,758 tokens and reused 150,570 of 170,233 prompt tokens.
 The [four calibration tasks](commands.md#choose-a-model-for-coding)
@@ -187,7 +201,9 @@ code every time, with identical output IDs.
 | Baseline | 28,744 | 4.84 s | 5.02 s |
 | Candidate with `--stable-tool-context` | 6,055 | 1.10 s | 1.10 s |
 
-These are summed client times after warmup. Both pairs had nominal
+These are summed client times after warmup. The [per-turn data](../benchmarks/tool-context-2026-12-29.csv)
+also include a separate check after the merge. It returned the correct
+code all four times, with 6,055 uncached prompt tokens in 1.14 s. Both pairs had nominal
 thermal endpoints, normal pressure and no new swapouts. The final
 repeat took 42 ms to first visible output with the option on. This
 deliberately repetitive workload measures both changes together.
@@ -583,7 +599,7 @@ These are single runs. With nothing to copy, a reply with copies does the work o
 | 12B MLX | 16.72 | 29.90 / 35.70 / 39.40 / 37.34 | 1.25 / 2.22 / 4.34 / 7.89 |
 | 26B-A4B MLX | 7.38 | 11.53 / 12.42 / 14.90 / 19.32 | 1.21 / 2.23 / 4.27 / 7.34 |
 
-The [decode kernels](google-models.md#decode-kernels) make a plain MLX step fast, and a second row makes it 1.5 to 1.9 times as long. A GGUF target has no such kernels and a second row costs it little. The number of tokens to draft comes from a line fitted to these times. For E2B GGUF and E4B MLX the engine still has the estimates that they were timed with. In plain steps for a draft, a row and a block, those are 0.09, 0.18 and 0 against 0.06, 0.15 and 0 measured, and 0.09, 0.065 and 0.95 against 0.04, 0.033 and 0.50. The engine therefore drafts less there than it should. With the built-in costs, E4B GGUF went from 88.1 to 146.5 greedy and 88.9 to 140.9 sampled, and the 12B GGUF on two prompts from 48.7 to 74.4 and 47.3 to 74.0.
+These measurements predate the [short verification kernels](#short-verification-blocks-on-mlx-4-bit-weights). In this run, adding a second row to a plain MLX step with the [decode kernels](google-models.md#decode-kernels) made it 1.5 to 1.9 times as long. A GGUF target has no such kernels and a second row costs it little. The number of tokens to draft comes from a line fitted to these times. For E2B GGUF and E4B MLX the engine still has the estimates that they were timed with. In plain steps for a draft, a row and a block, those are 0.09, 0.18 and 0 against 0.06, 0.15 and 0 measured, and 0.09, 0.065 and 0.95 against 0.04, 0.033 and 0.50. The engine therefore drafts less there than it should. With the built-in costs, E4B GGUF went from 88.1 to 146.5 greedy and 88.9 to 140.9 sampled, and the 12B GGUF on two prompts from 48.7 to 74.4 and 47.3 to 74.0.
 
 **Correctness.** All 64 greedy and sampled replies in the table had the IDs of plain decoding, and so did 12 more of the second run. On E2B MLX and E4B GGUF, so did 12 replies each with reuse, parking, pausing, a full context and a wrapped sliding window, also with at most three drafts and no copies. `quench-server` gave four equal replies each with E4B and 12B GGUF, one of them about a picture. A sampled reply draws once per token from Gemma's own scores and keeps a draft only if it is the drawn token, so its distribution can't change. Without a draft model, E2B MLX and E4B GGUF gave the same IDs with the same scratch memory as `47588f8b`, at 230 against 230 tokens/s and 105 against 104.
 
@@ -622,8 +638,9 @@ Not built:
 - **Caching only the last pass.** The config has a mode for it, and it would cut keys and
   values from 60 to 24 KiB for each position. Earlier passes then see only the tokens
   of their own chunk, so a reply depends on how the prompt was split. Quench refuses the mode.
-- **BF16 instead of NVFP4.** It needs a 7.67 GiB download and a quantization step of ours to
-  get to 4 bits, where NVIDIA already chose which matrices stay at 8.
+- **Requantizing the BF16 release.** The [BF16 loader](dory2.md) has synthetic
+  coverage only. The published 7.67 GiB checkpoint was not run. NVIDIA's
+  NVFP4 release already specifies which matrices stay at 8 bits.
 
 ## Pictures for every Gemma 4 size
 

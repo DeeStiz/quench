@@ -56,7 +56,9 @@ The two small models run on the same adapter as the larger ones. They add four t
 - **A window of 512 positions** in the sliding layers, against 1,024 in the larger models. Full layers have their own value projection.
 - **A feed-forward twice as wide** in E2B's shared layers.
 
-The second table takes 1.23 GiB in a 4-bit E2B file and 1.48 GiB in E4B's. A step reads one row per token, so Quench maps the table from the file, copies the rows of the current step ([`src/gemma4_table.c`](../src/gemma4_table.c)) and never gives the table to Metal. `quench check` lists it as read from disk as needed. The rest needs this much Metal memory:
+The second table takes 1.23 GiB in a 4-bit E2B file and 1.48 GiB in E4B's. A step reads one row per token, so Quench maps the table from the file, copies the rows of the current step ([`src/gemma4_table.c`](../src/gemma4_table.c)) and never gives the table to Metal. `quench check` lists it as read from disk as needed. On Apple platforms, `gemma4_table_copy` splits batches of at least 64 rows into parallel chunks of 32. In the [E4B-shaped CPU test](experiments.md#gateddeltanet-8-row-prefill-parallel-ple-copy-and-dropped-prefill-trials), copying 2,048 scattered rows took 0.120 ms against 0.609 ms with identical bytes. This measures only the copy.
+
+The rest needs this much Metal memory:
 
 | File | 8,192 positions | 65,536 positions |
 | --- | ---: | ---: |
@@ -220,6 +222,8 @@ Either form works with either kind of target. `--dflash DIR` takes a folder with
 | 26B-A4B MLX 4-bit | 133 → 129 | 123 → 128 | no |
 
 GGUF targets gained on every prompt, except that E2B's prose stayed level. MLX targets gained most on math and code and lost up to 18% on other prompts, so there you choose with `--dflash`. The 31B from MLX has not been timed and needs `--dflash` too. Nor has any M1 to M4, where `serve` decides as in the table. [All measurements](experiments.md#gemma-4s-own-draft-models) have acceptance and step times.
+
+A [later E2B MLX test](experiments.md#short-verification-blocks-on-mlx-4-bit-weights) used five prompts, 96 IDs per reply and the built-in costs. With BF16-scale Q4 weights the verifier now uses smaller kernels for two to four rows. Checking two rows fell from about 7.3 to 4.6 ms, while greedy replies with the assistant gained about 1%. Compare within that run because the prompts and reply lengths differ from the table above.
 
 **How it works.** The draft is four blocks that compute only queries. They read the keys and values of Gemma's last sliding and last full layer that have a cache, so the draft keeps no state, and nothing has to be undone when a token is rejected. A step takes Gemma's embedding of the last token and its last hidden row, and leaves the next token and hidden row. Its matrices run in 8 bits: GGUF files have them so, and BF16 ones are packed while they load. The code is in [`src/gemma4_draft.c`](../src/gemma4_draft.c) and [`src/gemma4_draft_run.c`](../src/gemma4_draft_run.c).
 

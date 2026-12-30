@@ -7,6 +7,50 @@ how a reasoning profile affects accepted proofs, token use and HTTP time.
 The same request can produce a different reply length under each profile.
 Use the [engine checks](#how-to-claim-a-result) for throughput claims.
 
+## Recent results
+
+December 28–30, 2026 on a 48 GiB M5 Max. The [README tables](../README.md#measured-performance)
+list rates by workload and build. The [trial files](#reading-the-trial-data)
+include runs excluded from timing. Use each report's baseline. These tests
+span several builds and do not constitute a rerun of every model on one revision.
+
+### Prompt and decode measurements
+
+| Test | Observation | What the comparison covers |
+| --- | --- | --- |
+| [Qwen4 35B-A3B oQ4](experiments.md#qwen4-parallel-expert-down-in-default-mtp), December 28, automatic MTP | Non-copy decode rose from 218.50 to 219.93 IDs/s. Mean process time fell from 1,589 to 1,575 ms. | All 8,878 paired IDs matched. The separate HTTP check repeated two wrong JSON shapes on both builds. |
+| [Qwen3.8 27B 4-bit](experiments.md#gateddeltanet-8-row-prefill-parallel-ple-copy-and-dropped-prefill-trials), 2,048 prompt tokens | Median first token fell from 2.4276 to 2.2857 s. Peak footprint was 15.08 GiB. | Three fresh processes per build, tuning off. All eight output IDs matched across six launches. |
+| [NemoChonk KS33mg](experiments.md#matrix-unit-indexed-sparse-attention-and-fp8-indexer-scoring), 3,072 prompt tokens, 16 GiB expert budget | First token took 3.4118 and 3.3298 s. Decode measured 55.42 and 55.92 tokens/s. | **Different outputs.** The fourth of 16 IDs changed in both orders. The 12.70× result measures one sparse attention kernel at a different shape. |
+| [Gemma 4 E2B MLX](experiments.md#short-verification-blocks-on-mlx-4-bit-weights), assistant and copies | Two-row verification fell from about 7.3 to 4.6 ms. Greedy decode moved from 285.7–286.7 to 289.8–290.2 tokens/s. | Five prompts, 96 IDs each. All 30 replies matched per process across greedy and sampled modes. The [parallel embedding copy](google-models.md#e2b-and-e4b) is a separate CPU test. |
+| [Plain MLX controls](experiments.md#short-verification-blocks-on-mlx-4-bit-weights), 1,024-token rename | Qwen3 0.6B, Qwen3.5 4B and Gemma 4 E2B wrote 607.8, 187.1 and 250.7 tokens/s on the candidate. | Warm medians, no drafts, 95 timed IDs after the first. Both native builds matched. Only E2B matched mlx-lm for all 96 IDs. |
+| [Qwen4-Exp](qwen4.md#qwen4-exp-qwen38-flash-next), BF16 selected attention | At 2,048 rows starting at 4,096, GPU time went from 34.686 to 3.851 ms. | Synthetic kernel inputs. Real-checkpoint latency and parity remain open. |
+
+For draft selection, compare [all five Gemma GGUF sizes and four MLX sizes](experiments.md#gemma-4s-own-draft-models),
+[Inkling-2 DSpark](experiments.md#inkling-2-companions-dspark-drafts-and-images),
+[NemoChonk copies and MTP](experiments.md#mtp-drafts-from-nemochonks-own-head)
+and [Dory2.0 copies](dory2.md#results) within each prompt set.
+See also [packed Q5 accuracy](experiments.md#packed-q5-projections),
+[expert retention on recorded routes](experiments.md#which-experts-to-keep-in-memory)
+and [KV block selection on Llama 3.1](experiments.md#december-29-2026-old-kv-blocks-and-3-bit-kv-on-llama-31-8b).
+
+### Completed tasks and cache reuse
+
+| Workload | Result | Limits |
+| --- | --- | --- |
+| [Qwen3.5 4B, 25 repairs](experiments.md#coding-regressions-and-prompt-reuse) | Both builds passed 6/25 with 11,758 output tokens each. Client time per success was 8.73 and 8.74 s. | All 185 turns matched. Only one pair stayed cool. With long history both passed 0/4, so time per success is undefined. |
+| [Qwen3.8 27B IQ3_S, four repairs](experiments.md#four-gguf-repairs) | Quench, llama.cpp and Splash solved the same 3/4, each generating 1,439 tokens. | Different draft settings and warm runs rule out a speed ranking. |
+| [Glimmer Quench4 with assistant](experiments.md#local-coding-calibration) | Native xhigh passed 2/4 at 10.62 s per success. Low passed 4/4 at 3.92 s per success. | Repeated in reverse order. This four-task calibration applies to that setup at 32,768 positions. |
+| [Qwen4 file selection](experiments.md#qwen4-file-selection) | With the reminder, steps and unlimited both chose 12/12 files correctly. Without it, unrestricted reasoning chose 5/12. | The prompts informed the wording. The unrestricted control also passed all 16 independent probes. |
+| [Stable tool context](experiments.md#file-reads-with-a-changing-catalog) | Uncached tokens fell from 28,744 to 6,055. Four reads took 4.84–5.02 s with the baseline and 1.10 s with the option. | Two orders, correct answers throughout. Sorting and read compaction were tested together. The option changes the prompt. |
+| [Qwen4 pause and resume](experiments.md#reusing-a-paused-prompt) | Reuse rose from 0 to 512 prompt IDs. Paused state grew from 73 to 135 MiB. | One latency observation per build. Other adapters and sliding-cache retries are in the report. |
+| [Lean first attempts](experiments.md#reasoning-defaults-for-lean) | Coding → Lean defaults gave Qwen4 1 → 22 of 100, Qwen3.8 0 → 2 of 8, Glimmer 0 → 1 of 4 and Gemma 0 → 0 of 20. | Different task counts. Keep [feedback retries](experiments.md#lean-proofs-with-one-retry) separate. |
+
+[Community M1 Max results](hardware.md#m1-max-reports) used 0.4.2 on a
+24-core, 64 GiB Mac. The [128 GiB planning check](experiments.md#simulated-capacity)
+used simulated hardware. It supplies no M2 Ultra timing.
+
+## Qwen4 long tool request
+
 The Qwen4 target is 12.0 seconds to the first correct tool delta on oQ4 with a loaded model and a cold 64K prefix-cache miss on the 48 GiB M5 Max. Compare at matched precision and record peak memory. Measure decode latency, process start to first token, and [oQ6 context headroom](qwen4.md#what-oq6-could-fit-on-48-gib) separately as those paths become available.
 
 **December 14, matched precision.** [Quench and oMLX 0.8.6rc2](archive/engine-audit.md#final-build) used the same checkpoint, BF16 KV, DFlash2 and all 65,536 input IDs. The cold medians were 11.4574 and 12.7591 s. A separate diagnostic matched the 28 output IDs. The [service request](archive/engine-audit.md#service-workload) uses 65,532 IDs because its tool schema omits an empty description.
@@ -1562,6 +1606,10 @@ Start with [reproduction and exclusions](archive/engine-audit.md#reproducing-the
 
 | Data | Compare within | Common mistake |
 | --- | --- | --- |
+| [Repair runs](../benchmarks/repair-runs-2026-12-29.csv) | Match `stock` and `candidate` within workload, suite and run number. [Qwen3.5 4B](experiments.md#coding-regressions-and-prompt-reuse) used 256 output tokens per request, [Qwen3.8 GGUF](experiments.md#four-gguf-repairs) used 512. | Use `timed_pair=1` only for client timing. Thermal 0 is nominal, 1 is fair. Exclusions apply to the pair. `peak_bytes` samples the server process. Competitor footprints can exclude worker processes. |
+| [Tool context](../benchmarks/tool-context-2026-12-29.csv) | Sum `client_s` and `uncached_tokens` over four turns per run. Compare `stable=0` with `stable=1` within pair 1 or 2. | [Post-merge verification](experiments.md#file-reads-with-a-changing-catalog) has no baseline. `first_token_s` measures the first streamed fragment. |
+| [NemoChonk drafts](../benchmarks/nemochonk-mtp-2026-12-29.csv) | Compare the same prompt and weight layout across [draft policies](experiments.md#mtp-drafts-from-nemochonks-own-head). | One run per setting. The 22 GiB expert budget changes residency. The oQ4e test covers the head layout only. |
+| [Expert retention](../benchmarks/expert-keep-rules-2026-12-29.csv) and [KV selection](../benchmarks/kv-block-selection-2026-12-29.csv) | Compare rules within a trace and memory budget, or KV choices within a prompt. | [Recorded expert picks](experiments.md#which-experts-to-keep-in-memory) measure cache behavior. [KV trials](experiments.md#december-29-2026-old-kv-blocks-and-3-bit-kv-on-llama-31-8b) simulate Llama 3.1 8B in mlx-lm and report accuracy only. |
 | [Lean launch profiles](../benchmarks/optimize-lean-2026-12-29.csv) | Match a model's `a1` with `b1` and `a2` with `b2`. A uses coding defaults, B uses Lean defaults. Check `requests_sha256` for identical requests and `trace_sha256` for identical prompt hashes and output IDs. | Only Qwen4 ran all 100 tasks in [this trial](experiments.md#reasoning-defaults-for-lean). `http_s` excludes startup and grading. Repeats reuse the same tasks. |
 | [Lean runs](../benchmarks/lean-runs-2026-12-29.csv) and [pairs](../benchmarks/lean-pairs-2026-12-29.csv) | Match task selection, attempt count and [weight pins](../benchmarks/lean-weights-2026-12-29.csv). [Paired trials](experiments.md#paired-trials) vary specific request or engine settings. | Rows ending in `-r` already include the first round. The [Qwen4 baseline](experiments.md#lean-proofs-with-one-retry) used MTP with reasoning off, unlike the optimizer trial. |
 | [Parallel Qwen4 expert down](../benchmarks/qwen4-parallel-down-2026-12-28.csv) | Match case and pair. Exclude pair zero and keep copy separate. | [Default MTP](experiments.md#qwen4-parallel-expert-down-in-default-mtp) compares stock with `carry` at three rows. |

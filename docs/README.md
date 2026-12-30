@@ -1,6 +1,6 @@
 # Quench Documentation Index
 
-Start with [current status](current-status.md) and [supported models](runtime.md#running-a-model).
+Start with [current status](current-status.md), [supported models](runtime.md#running-a-model) and [recent benchmark results](benchmarks.md#recent-results).
 
 ## Core guides
 
@@ -22,7 +22,7 @@ Start with [current status](current-status.md) and [supported models](runtime.md
 | [optimization-policy.md](optimization-policy.md) | Design and CPU checks for automatic defaults across model families |
 | [ssd-experts.md](ssd-experts.md) | Run MoE models larger than memory, with some experts on the SSD (measured on NemoChonk, wired for eight families) |
 | [int8-prefill.md](int8-prefill.md) | `--prefill`: prompt processing with 8-bit inputs on an M5 |
-| [evaluation.md](evaluation.md) | 71 deterministic tasks, 3 agent workflows and [100 Lean proof tasks](evaluation.md#lean-proof-tasks), with [paired profile comparisons](evaluation.md#compare-launch-profiles) |
+| [evaluation.md](evaluation.md) | 71 deterministic tasks, 3 agent workflows, [25 graded file repairs](evaluation.md#graded-file-repairs) and [100 Lean proof tasks](evaluation.md#lean-proof-tasks), with [paired profile comparisons](evaluation.md#compare-launch-profiles) |
 
 ## LLM family guides
 
@@ -67,7 +67,7 @@ Start with [current status](current-status.md) and [supported models](runtime.md
 | [experiments.md](experiments.md) | Measured results and decisions, including [Lean profiles](experiments.md#reasoning-defaults-for-lean) and [retries](experiments.md#lean-proofs-with-one-retry) |
 | [speedup-candidates.md](speedup-candidates.md) | Untested and follow-up optimization leads grounded in prior records |
 | [roadmap-models.md](roadmap-models.md) | Format/decoder history and bring-up specs for remaining targets (`GLM-5.4`, Laya and DeepSeek-V4.1) |
-| [benchmarks.md](benchmarks.md) | Acceptance rules, Core AI embedding measurements and [how to read the CSVs](benchmarks.md#reading-the-trial-data) |
+| [benchmarks.md](benchmarks.md) | [Recent results](benchmarks.md#recent-results), acceptance rules, Core AI embedding measurements and [how to read the CSVs](benchmarks.md#reading-the-trial-data) |
 | [copy-drafts.md](copy-drafts.md) | Context-copy drafting for Qwen4 and the hybrid recurrent adapters |
 | [muse-glimmer-performance.md](muse-glimmer-performance.md) | Muse Glimmer OpenCode replay timings and kernel changes |
 | [muse-glimmer-engines.md](muse-glimmer-engines.md) | Muse Glimmer engine comparisons, INT8 pilot and long-history reuse |
