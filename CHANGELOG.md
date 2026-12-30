@@ -8,6 +8,7 @@ Changes in each release, newest first. The archives and their checksums are on t
 - **Faster verification of short drafts.** Shared Q4 kernels now check small blocks in groups of two or four. On a 48 GiB M5 Max, [Gemma 4 E2B](docs/experiments.md#short-verification-blocks-on-mlx-4-bit-weights) took 4.6 ms to check two rows, down from 7.3 ms. Across five prompts with a draft model, throughput rose about 1%.
 - **Local coding profiles.** [Compare checkpoints, reasoning settings and an optional draft](docs/commands.md#choose-a-model-for-coding). Once calibrated, `quench recommend --workload coding` shows the fastest qualifying setup that fits and `quench optimize --workload coding --serve` starts it. The original memory-based recommendation remains available.
 - **Packed Q5 accuracy.** [Q5_K and Q5_1 projections](docs/experiments.md#packed-q5-projections) keep the normalization product in FP32 when the residual is available. All three previously failing comparisons pass at their original limits.
+- **Qwen4 file selection.** [Step reasoning](docs/server-api.md#experimental-qwen4-reasoning-budgets) reminds the model to match the path and extension after a file listing when its only tool is `read(path)`. Both repair workflows and all twelve source selections passed with BF16 KV.
 
 ## 0.4.2
 

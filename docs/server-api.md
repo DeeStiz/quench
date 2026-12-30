@@ -475,13 +475,17 @@ profile by model, independent of the request text.
 | Request value | Behavior |
 | --- | --- |
 | `"auto"` | Shorten selected routine first turns. Explicit thinking or effort controls, conversation history, multimodal input and unmatched requests leave the target unset. |
-| `"steps"` | Add tool-step selection and earlier cycle detection to `"auto"`. Use `--step-reasoning` for this server default. |
+| `"steps"` | Add tool-step selection, file lookup guidance and earlier cycle detection to `"auto"`. Use `--step-reasoning` for this server default. |
 | `"unlimited"` | Bypass the extra budget. Existing loop detection, context and output limits still apply. |
 | integer 1–1048576 | Manually request a reasoning token target. This can end useful reasoning early. Thinking disabled stays disabled. |
 
 The original `"auto"` policy uses the entire plain-text user request after any system or developer messages. It recognizes a few greetings and literal replies (16), addition of two numbers up to three digits each (32), and a single relative path in `Read file src/chat.c` form when a read tool with a path parameter is available (96). A tool result or previous assistant message excludes the request. Kernel reviews and general coding work keep their normal effort. This policy does not estimate task difficulty from prompt length.
 
 With `"steps"`, the server matches the last tool result to one assistant call by ID. A simple file list from `glob` or `list` with a read tool available gets a 96-token target. A clean test summary such as `42 passed in 1.30s` gets 256 tokens after `run_tests`, or after a recognized test command like `pytest -q`. Only the whole result counts. A failed command, mixed log, missing ID, parallel calls or a source file leaves the target unset.
+
+For a navigation step with only a plain `read(path)` tool, the server adds a short reminder after the listing to match the full path and extension and make a single call when the user asks for one file. It supplies no path and does not change the recorded request, rewrite the tool result or filter calls. The tool must have just one required string parameter named `path`. Strict functions, explicit `tool_choice`, `parallel_tool_calls` or `response_format`, and explicit effort or thinking options skip the reminder.
+
+On a server launched with `--step-reasoning`, `"unlimited"` removes the cap and earlier cycle detection but keeps this reminder so both modes see the same prompt. For a comparison with the original checkpoint prompt, use `"unlimited"` without the launch flag. A request for `"steps"` opts in on either server. The reminder uses context and can shorten prefix reuse on the following request.
 
 The rules above require a read-only catalog (`read`, `glob`, `grep`, `list`) or no tools for reporting. With mixed tools such as OpenCode's shell and editor, only a narrow first lookup gets a 96-token target (`step=lookup`). The user must name the file, the first assistant call must be a literal glob (`pages.c` or `**/pages.c`) or an exact shell command (`rg --files -g pages.c`), and the result must be one matching path. A `read` tool with a `path` parameter must be available. The next action is predicted, never forced. Multiple paths, source reads, later edits and test reports in mixed catalogs retain full reasoning.
 
@@ -501,7 +505,7 @@ On the 36 additional sums, adaptive used 863 reasoning tokens versus 1,192 and t
 
 The same configuration with `--step-reasoning` passed the original auto and unrestricted checks again. In two synthetic workflows, both modes selected the right file and reported the correct passing count. The initial edits and retries after a simulated failure matched across modes and passed 65,537 page-count and 8,256 ring-buffer inputs per pass. Simple navigation and reporting used zero reasoning tokens in both modes.
 
-**The stricter file selection gate remains open.** Across four modules and three seeds each at temperature 0.6, steps selected the exact C file in 10/12 probes and unrestricted in 8/12. Both missed the single-read requirement for pte at seed 53 and ring at seed 65. Steps used 557 reasoning tokens over 6.285 seconds versus 967 over 9.145 seconds unrestricted, summed over warm local HTTP requests with alternating order. Only four step requests reached the target. The harness requires 12/12 for steps and exits unsuccessfully on this run. Keep this experimental until it passes and real coding sessions confirm quality.
+**Earlier file selection result (December 12).** Across four modules and three seeds each at temperature 0.6, steps selected the exact C file in 10/12 probes and unrestricted in 8/12. Both missed the single-read requirement for pte at seed 53 and ring at seed 65. Steps used 557 reasoning tokens over 6.285 seconds versus 967 over 9.145 seconds unrestricted, summed over warm local HTTP requests with alternating order. Only four step requests reached the target. The harness requires 12/12 for steps and exits unsuccessfully on this run. The [December 29 BF16 run](experiments.md#qwen4-file-selection) passed the same gate with the file lookup reminder. Step reasoning remains experimental pending broader coding sessions.
 
 For mixed tools, run `python3.15 tests/mixed_steps_test.py MODEL_ID` in the same isolated window with Clang available. The harness simulates file discovery and tool responses, restricts edits to unsigned arithmetic and compiles each repair against a fixed test program. Shell strings are checked against expected calls and never executed.
 

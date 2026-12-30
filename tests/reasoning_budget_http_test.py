@@ -123,6 +123,56 @@ def check_prompts(path, pattern, levels):
 THOUGHT = "abcdefghijklmnopqrstuvwxyz0123456789"
 
 
+def navigation(binary, root):
+    # The scripted server captures actual prompt IDs. A guided request must
+    # still record the original history and tool schema, so replay adds it once.
+    from step_reasoning_test import history, tool
+    read = tool("read", "path", "Read a file.")
+    req = chat("Read the public header.", 256, tools=[read])
+    req["messages"] += history("list", {}, "include/clock.h\nlib/clock.c")
+    controls = [
+        {"reasoning_budget": "auto"}, {"reasoning_budget": 64},
+        {"reasoning_effort": "high"}, {"enable_thinking": True},
+        {"tool_choice": "none"}, {"parallel_tool_calls": True}, {"response_format": {"type": "text"}},
+        {"tools": [dict(read, function=dict(read["function"], strict=True))]},
+        {"tools": [read, tool("edit", "patch", "Apply a patch.")]},
+        {"tools": [tool("read", "id", "Read a document.")]},
+        {"messages": req["messages"][:-1] + [dict(req["messages"][-1], is_error=True)]},
+    ]
+    cases = [{}, {"reasoning_budget": "steps"}, {"reasoning_budget": "unlimited"}, *controls]
+    script = root / "navigation.txt"
+    script.write_text("260,49,258\n" * len(cases))
+
+    def render(name, *flags):
+        path = root / (name + ".prompts")
+        record = root / (name + "-records")
+        with Server(binary, root / "qwen4", *flags, "--record", str(record), token_ms=0,
+                    QUENCH_STUB_SCRIPT=str(script), QUENCH_STUB_PROMPTS=str(path)) as s:
+            for fields in cases:
+                st, _, data, _ = s.post("/v1/chat/completions", {**req, **fields})
+                assert st == 200, (fields, data)
+                if fields.get("reasoning_budget") == "unlimited":
+                    assert data["usage"]["quench_reasoning"] == {"budget": 0, "closed": False}
+        log, = record.glob("*.jsonl")
+        saved = [r["turn"]["request"] for r in map(json.loads, log.read_text().splitlines())
+                 if "turn" in r]
+        assert len(saved) == len(cases)
+        for turn in saved[:3]:
+            assert turn["messages"] == req["messages"] and turn["tools"] == req["tools"]
+        return [bytes(i if i < 256 else 0 for i in map(int, line.split(",")))
+                for line in path.read_text().splitlines()]
+
+    plain = render("plain")
+    guided = render("steps", "--step-reasoning")
+    assert len(plain) == len(guided) == len(cases)
+    assert plain[0] == plain[2]
+    assert guided[0] == guided[1] == guided[2] == plain[1] != plain[0]
+    assert guided[3:] == plain[3:]
+    cue = b"For file lookups,"
+    assert guided[0].count(cue) == 1 and guided[0].index(cue) > guided[0].index(b"lib/clock.c")
+    assert all(cue not in prompt for prompt in [plain[0], *guided[3:]])
+
+
 def launch_qwen4(binary, root):
     end, close = 258, 260
     natural = [*THOUGHT.encode(), close, *b"17", end]
@@ -193,6 +243,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         qwen4(sys.argv[1], Path(directory))
         glimmer(sys.argv[1], Path(directory))
+        navigation(sys.argv[1], Path(directory))
         launch_qwen4(sys.argv[1], Path(directory))
         launch_glimmer(sys.argv[1], Path(directory))
     print("Qwen4 reasoning limits, natural stops and Glimmer effort controls passed")

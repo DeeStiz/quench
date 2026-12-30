@@ -1183,6 +1183,19 @@ static int render_request(const server *s, connection *c, const model_slot *m,
       respond_error(c, 400, "invalid_request_error", "quench_schema_prompt", error);
     return -1;
   }
+  if (!shown && qc_guide_navigation(options, &budget, body)) {
+    // Keep the history through the file list reusable. Only the renderer
+    // sees this reminder. The recorded request and tool schema stay intact.
+    const char *hint = "For file lookups, match the full listed path and extension to the request. "
+                       "If the user asks for one file, make just one read call.";
+    shown = json_copy(messages);
+    if (!shown || json_array_append_new(shown, json_pack("{s:s,s:s}", "role", "system",
+                                                       "content", hint))) {
+      json_decref(shown);
+      respond_error(c, 500, "server_error", NULL, "out of memory");
+      return -1;
+    }
+  }
   status = qc_render(t, shown ? shown : messages, tools, &o, &p->ids, NULL, error, sizeof error);
   json_decref(shown);
   if (status) {

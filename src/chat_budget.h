@@ -30,4 +30,8 @@ typedef struct {
 const char *qc_plan_budget(qc_budget_options options, const json_t *value,
                            const json_t *messages, const json_t *tools, qc_budget *out);
 
+// Whether to include a file-selection reminder when rendering this request.
+int qc_guide_navigation(qc_budget_options options, const qc_budget *budget,
+                        const json_t *body);
+
 #endif

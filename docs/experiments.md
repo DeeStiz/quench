@@ -86,8 +86,8 @@ repairs at both native and automatic reasoning. Both missed the
 two-file retry, with 926 and 697 output tokens across the four tasks.
 BF16 KV and prefill, 8,192 positions, 2,048-row chunks, greedy,
 384 output tokens per turn. Both runs were warm enough to exclude
-timing. The separate full step workflow stopped on an incorrect
-read path on the ring task.
+timing. The separate full step workflow stopped when Qwen4 requested
+both the ring file and an unrelated file.
 
 For the [selection probes](server-api.md#experimental-qwen4-reasoning-budgets),
 use `tests/step_reasoning_test.py MODEL_ID --selection-only` on a fresh
@@ -97,7 +97,7 @@ for each of four files. Both builds scored 6/12 in steps mode (1,418
 output IDs) and 5/12 with unlimited reasoning (3,858). All 24 file
 choices, prompt hashes, output IDs, reuse counts and stop reasons
 matched across builds. Steps missed two choices where unlimited
-succeeded. Keep step reasoning experimental.
+succeeded. See the [follow-up with a file lookup reminder](#qwen4-file-selection).
 
 **Qwen3.8 27B 4-bit.** HF revision `b935172e4bb5`. Same short
 repair settings as [Qwen3.5](#multi-turn-file-repairs), suite
@@ -116,6 +116,55 @@ mlx-lm fixed and confirmed cursor only. The remaining attempts used
 all twelve turns. Neither server qualified. Pressure stayed normal,
 with no swap-outs. Five runs had at least one fair thermal endpoint,
 so the times are excluded.
+
+## Qwen4 file selection
+
+December 29, 2026. On the [same Qwen4 checkpoint and settings](#controls-on-other-models),
+the original selector often chose a header before an implementation.
+Forcing one tool call prevented extra reads but left the steps score
+at 6/12. Changing the tool description reached 11/12. Several short
+reminders after the list reached 12/12. The selected reminder asks the
+model to match the full path and extension and respect a request for
+one file. It contains no file names, suffixes or language examples.
+
+The unchanged `tests/step_reasoning_test.py` passed with BF16 KV and
+prefill, 8,192 positions, 2,048-row chunks and r12 DFlash2 at four
+rows. The page and ring repairs passed both initially and on retry,
+including 65,537 and 8,256 inputs per pass respectively. Both modes
+made one correct read and reported the right count. The edits and
+retries matched across modes.
+
+With `--step-reasoning`, both arms see the reminder. On the twelve
+alternating selection pairs at temperature 0.6, steps passed 12/12
+(723 output IDs including 349 reasoning IDs, 3.444 s). Unlimited
+passed 12/12 (732 including 358, 3.498 s). Only one step hit the cap.
+Times sum local HTTP calls after warmup in a single run. Thermal
+endpoints were nominal, pressure normal and swap-outs zero. Sampled
+peak process footprint was 1.71 GiB, excluding most mapped weights.
+These are quality checks, insufficient for a speed claim.
+
+On a fresh server without the flag, the request-level `"steps"`
+option also passed 12/12. Plain `"unlimited"` repeated the original
+5/12 and matched all twelve pre-change prompt hashes, output ID
+sequences and finish reasons. The reminder adds 35 prompt tokens
+in the measured Qwen4 navigation requests.
+
+The twelve probes informed the wording. A separate check alternated
+source and header requests for four different modules in a different
+directory, with two seeds each. Both modes returned 8/8 sources and
+8/8 headers, one call each. The plain unrestricted control also
+passed all 16. This small read-only catalog does not qualify larger
+agent sessions.
+
+A separate oMLX 0.8.5 server used the same local checkpoint, user
+messages, tool definitions and seed values. It passed both greedy
+lookups and 6/12 sampled selections (1,695 completion tokens,
+16.167 s for the twelve local HTTP calls after warmup, one client).
+It used a fresh paged cache, its own template and sampler, and no
+Quench reminder or DFlash2 assistant. The prompt lengths differed by
+four tokens from unmodified Quench. Thermal endpoints were nominal
+with normal pressure and zero swap-outs. The different prompts and
+outputs preclude a matched-token speed comparison.
 
 ## Short verification blocks on MLX 4-bit weights
 
