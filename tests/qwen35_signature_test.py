@@ -173,7 +173,7 @@ def main():
     listed = {kernels[i].decode() for i in range(kcount.value)}
     # qwen35.c compiles these from the actual prompt graph. The other
     # adapters using qd_ops_kernels need none of them.
-    prompt = {"q35_conv_silu_prefill4", "q35_gdn_prepare", "q35_gdn_prefill"}
+    prompt = {"q35_conv_silu_prefill4", "q35_gdn_prepare", "q35_gdn_prefill", "q35_gdn_prefill_4"}
     assert set(names) - listed == prompt, set(names) - listed
     assert not set(wide) & listed, set(wide) & listed
     # Projections reuse the built-in quant_bf16_linear_small entry.

@@ -105,6 +105,23 @@ kernel void q4x_hc_inject(device const B *x, device B *out, Q4X_P,
   out[i] = B(2.0f / (1.0f + exp(-float(x[i]) * 0.25f)));
 }
 
+// Split fused [rows, L + C] down+inject output and apply both activations:
+// low[r, j] = bf16(z / (1 + exp(-z))), inject[r, k] = bf16(2 / (1 + exp(-z))).
+// p: L, C, rows. Grid ((rows * (L + C) + 255) / 256, 1, 1), width 256.
+kernel void q4x_hc_low_inject(device const B *x, device B *low, device B *inj,
+                              Q4X_P, uint i [[thread_position_in_grid]]) {
+  uint L = p[0], C = p[1], stride = L + C;
+  if (i >= p[2] * stride)
+    return;
+  uint row = i / stride, col = i % stride;
+  float z = float(x[i]) * 0.25f;
+  float denom = 1.0f + exp(-z);
+  if (col < L)
+    low[ulong(row) * L + col] = B(z / denom);
+  else
+    inj[ulong(row) * C + (col - L)] = B(2.0f / denom);
+}
+
 // Residual update into C streams: y[r, s, c] = bf16(x[r, s, c] + bf16(branch[r, c] * gate[r, s])).
 // p: H, C, rows. Grid ((rows * C * H + 255) / 256, 1, 1), width 256.
 kernel void q4x_residual_write(device const B *x, device const B *branch,
