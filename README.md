@@ -21,7 +21,7 @@ Qwen3.5 4B on the same Mac, shown at real speed and including the time to load t
 
 ## Quickstart
 
-You need an Apple silicon Mac with macOS 26.2 or later. Quench is tested on an M5 Max with macOS 27. M2 to M4 and macOS 26 should work but are [unverified](docs/hardware.md). An M1 Max with macOS 27 [gives the right output](docs/hardware.md) and reads 2,048 Qwen4 tokens in 3 s (last tested on 0.3.5). If you have one of these Macs, [a 15-minute test](docs/testing-other-macs.md) would tell us.
+You need an Apple silicon Mac with macOS 26.2 or later. We test on an M5 Max with macOS 27. Contributors have also [tested two M1 Max Macs](docs/hardware.md#m1-max-reports). If you have another chip or run macOS 26, [a 15-minute test](docs/testing-other-macs.md) would help.
 
 **1. Install it** with [Homebrew](https://brew.sh), together with `hf`, which downloads models from Hugging Face. Homebrew asks once whether you trust a formula from outside its own collection.
 
@@ -181,7 +181,7 @@ The programs are in `build/`, so type `build/quench` where the steps above say `
 | Mac | Metal 4 engine status | Notes |
 | --- | --- | --- |
 | **M5** | Supported | Verified and measured on a 48 GiB M5 Max with macOS 27. |
-| **M1** | Unverified | Two M1 Max Macs with macOS 27 give the right output. Last tested on 0.3.5, Qwen4 35B reads 2,048 tokens in [3.0 s](https://github.com/DeeStiz/quench/issues/51#issuecomment-8046982225) with 32 GPU cores and [4.2 s](https://github.com/DeeStiz/quench/issues/51#issuecomment-8052262874) with 24. Muse Glimmer 30B wrote two replies at [42 and 59 tokens/s](https://github.com/DeeStiz/quench/issues/51#issuecomment-8093061630) on the 24-core Mac, last tested on 0.3.6. Nobody has reported on another M1 chip. See [the reports](docs/hardware.md). |
+| **M1** | Unverified | On macOS 27, the 24- and 32-core M1 Max passed Qwen4 prompt checks. The [0.4.2 report](docs/hardware.md#m1-max-reports) covers a 142,898-token Qwen4 prompt, Inkling-2 Mini and Muse Glimmer 1.5 on the 24-core Mac. Other M1 chips remain untested. |
 | **M2 – M4** | Expected to work, unverified | Apple documents all required Metal features from M1; untested here. |
 | **M6+** | Expected to work, unverified | Accepted on capability checks; untested here. |
 | **Intel** | Not supported | Requires Apple Silicon GPU with Metal 4. |

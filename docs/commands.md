@@ -215,7 +215,8 @@ effort and may finish a verification block before closing reasoning.
 `lean`. The other workloads leave reasoning alone unless you pass the flag.
 
 Any explicit request effort, thinking switch or budget replaces the entire
-profile. Clients that send their own effort on every request will keep it.
+profile. If your client always sends an effort, [send the numeric target
+in the same Qwen4 request](server-api.md#thinking-options) to keep both.
 The server still enforces the request's total output limit. See
 [the model catalog](server-api.md#thinking-options) for the effective defaults.
 The [request field `"reasoning_budget": "auto"`](server-api.md#experimental-qwen4-reasoning-budgets)
