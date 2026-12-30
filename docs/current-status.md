@@ -1,6 +1,6 @@
 # Current status
 
-December 29, 2026
+December 30, 2026
 
 This page says what is true of `main` now and what is still open. Results and dropped ideas go in [experiments](experiments.md). Older reports are in the [archive](archive/README.md), including [this page before it was shortened](archive/status-2026-12.md) and its [change log for December 17–21](archive/status-2026-12.md#december-17-changes).
 
@@ -10,7 +10,7 @@ This page says what is true of `main` now and what is still open. Results and dr
 - **Other models.** [Models and lanes](runtime.md#non-llm-models-and-lanes) covers speech, images, video, embeddings, decisions and music. ACE-Music runs from the command line only.
 - **Server.** [`quench-server`](server.md) keeps one chat model loaded and [switches on request](server-api.md#selecting-a-model). The [other lanes](server-lanes.md) load beside it when memory allows and replace idle ones when it doesn't.
 - **Workload planning.** [`quench optimize`](commands.md#plan-for-a-workload) prints a server command or starts it with `--serve`. The [Lean profile](commands.md#reasoning-defaults) selects reasoning settings for short proofs. [Coding profiles](commands.md#choose-a-model-for-coding) rank installed plans by measured time per successful repair and recheck that the winner fits. Without a profile, specify a model to plan for it directly.
-- **Hardware.** Everything here was measured on a 48 GiB M5 Max. Other Apple chips are [unverified](hardware.md#what-is-unverified-on-other-chips), and an M1 Max, which got wrong output from 0.3.0, gives the [right output](hardware.md) since 0.3.3 at every prompt chunk tested on macOS 27.
+- **Hardware.** The reference Mac is a 48 GiB M5 Max. [Community reports on M1 Max](hardware.md#m1-max-reports) cover Qwen4, Inkling-2 Mini and Muse Glimmer 1.5 on macOS 27. [Coverage is still limited](hardware.md#what-is-unverified-on-other-chips) on other chips.
 
 Qwen4 has had the most testing. Start with its [guide](qwen4.md), then the [engine](native-engine.md), the [generator's defaults](fixed-token-generation.md#choosing-a-decoding-path) and [tuning](tuning.md).
 

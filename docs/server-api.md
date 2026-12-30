@@ -251,14 +251,37 @@ only when the launch profile sets a numeric target for this model.
 To keep both defaults, omit `reasoning_effort` and `enable_thinking` at the
 top level and inside `chat_template_kwargs`, and omit the top-level
 `reasoning_budget`. Any one of these controls replaces the entire launch
-profile. For example, explicitly sending `"reasoning_effort": "low"` drops
-the 32-token target. Sending just `"reasoning_budget": 64` uses Qwen4's
-native high effort with a target of 64. Setting `preserve_thinking` alone
-keeps the profile. This rule also applies to `reasoning.effort` on
+profile. Setting `preserve_thinking` alone keeps the profile. The same
+override rule applies to `reasoning.effort` on
 [Responses](#responses-api) and `thinking` or `output_config.effort` on
 [Messages](#thinking-and-effort-on-v1messages).
 
-The table shows native defaults without a launch profile.
+On Qwen4, you can set **both** effort and a numeric target in one
+`/v1/chat/completions` request. Include both fields at the top level,
+alongside `messages`.
+
+```json
+{
+  "reasoning_effort": "low",
+  "reasoning_budget": 1024
+}
+```
+
+For example, with [`--reasoning-budget 1024`](commands.md#reasoning-defaults)
+at launch, these requests give the following settings.
+
+| Request controls | Qwen4 effort | Reasoning token target |
+| --- | --- | --- |
+| Omit all three controls | Low | 1,024 |
+| `"reasoning_effort": "low"` alone | Low | None |
+| `"reasoning_budget": 1024` alone | High | 1,024 |
+| Both fields as above | Low | 1,024 |
+
+The last verification block can take reasoning a few tokens past the target.
+Check [`usage.quench_reasoning`](#experimental-qwen4-reasoning-budgets) for
+the target and whether it ended reasoning. The total output limit still applies.
+
+The next table shows native defaults without a launch profile.
 
 | Model | Thinking | `supported_efforts` | `default_effort` |
 |---|---|---|---|
