@@ -486,11 +486,6 @@ static int alloc_state(decoder *e) {
   return e->run.history && e->run.ops && e->run.chunk_s ? 0 : EFAIL(e, "out of memory");
 }
 
-static int scratch_buffer(void *context, uint64_t bytes) {
-  (void)context;
-  return stage_buffer((size_t)bytes);
-}
-
 // ---- Running ----------------------------------------------------------------
 
 static_assert(QD_DECODER_STATE == (int)QD_ROWS_STATE && QD_DECODER_LAST == (int)QD_ROWS_LAST &&
@@ -504,152 +499,24 @@ static int build(void *graph, uint32_t start, uint32_t rows, int output, qd_op *
 
 // ---- Decoding ---------------------------------------------------------------
 
-// Decode from the logits the prefill left, or resume `ts`. Each step forwards
-// the last ID, plus copied IDs when the copier proposes some; a copy is accepted
-// while it equals the ID drawn from the model's own logits.
-static int decode(decoder *e, const qd_rows_job *j, const qd_turn_state *ts) {
-  const qd_engine_request *q = j->q;
-  qd_engine_result *r = j->r;
-  uint32_t *h = e->run.history, V = e->g.c.vocab;
-  uint32_t block[QD_DECODER_VERIFY_ROWS], drafts = 0, row = 0, block_start = 0, n = 0;
-  int verified = 0, pending = ts != NULL, status = -1;
-  double first_at = qd_rows_now(), gpu0 = e->run.gpu_seconds;
-  uint32_t id = 0;
-  qd_step_pipeline p = {0};
-  if (ts)
-    n = ts->generated, id = ts->pending_id;
-  for (;;) {
-    if (!pending) {
-      int64_t choice = qd_rows_pick(&e->run, j, verified, verified ? row : 0);
-      if (choice < 0) {
-        EFAIL(e, "no finite logits, or no ID may come next");
-        goto done;
-      }
-      id = (uint32_t)choice;
-      if (!n)
-        r->first_id_s = (first_at = qd_rows_now()) - j->start;
-      if (j->out)
-        j->out[n] = id;
-      uint32_t emitted = id;
-      ++n;
-      int stop = 0;
-      for (uint32_t s = 0; s < j->stop_count; ++s)
-        stop |= j->stops[s] == id;
-      if (q->emit && q->emit(q->context, &emitted, 1))
-        stop = 1;
-      id = emitted; // emit may replace the last ID
-      int accepted = verified && row < drafts && id == block[row + 1u];
-      if (accepted)
-        ++r->mtp[1], ++r->copy[2];
-      if (stop || n >= j->max_tokens) {
-        if (verified) {
-          // As after a one-row step: the consumed rows, and the logits and
-          // greedy ID of the last one in row 0.
-          e->run.pos = block_start + row + 1u;
-          uint16_t *all = stage_data(e->g.logits);
-          memmove(all, all + (size_t)row * V, (size_t)V * sizeof *all);
-          *(uint32_t *)stage_data(e->g.token) = ((uint32_t *)stage_data(e->g.row_tokens))[row];
-        }
-        break;
-      }
-      if (id >= V) {
-        EFAIL(e, "replacement token outside vocabulary");
-        goto done;
-      }
-      if (j->sampling)
-        qs_record(e->run.sampler, id);
-      if (e->run.reusing) // consumed by the accepted row or the next step
-        qd_park_push_live(&e->run.park, id);
-      h[j->prompt + n - 1u] = id;
-      if (accepted) {
-        ++row;
-        continue;
-      }
-      if (verified) {
-        e->run.pos = block_start + row + 1u;
-        qd_copy_observe(&e->run.copier, drafts, row);
-      }
-      if (q->preempt_check && q->turn_out && q->preempt_check(q->context, n)) {
-        qd_step_discard(&p);
-        int st = qd_rows_pause(&e->run, j, n, j->gpu_base + e->run.gpu_seconds - gpu0);
-        if (st < 0)
-          goto done;
-        if (st)
-          break;
-      }
-    }
-    pending = 0;
-    block[0] = id;
-    drafts = j->copies ? qd_copy_propose(&e->run.copier, h, j->prompt + n, j->max_tokens - n,
-                                         block + 1)
-                       : 0;
-    uint32_t most = QD_DECODER_VERIFY_ROWS - 1u;
-    if (drafts > most)
-      drafts = most;
-    block_start = e->run.pos;
-    if (drafts && (e->g.c.exl3 || e->g.c.sliding_window))
-      drafts = qd_decoder_exl3_drafts(block_start, drafts);
-    row = 0;
-    verified = drafts != 0;
-    ++r->mtp[2];
-    if (drafts) {
-      qd_step_discard(&p);
-      ++r->copy[0], r->copy[1] += drafts;
-      r->mtp[0] += drafts, ++r->mtp[3];
-      if (qd_rows_run(&e->run, block, drafts + 1u, QD_ROWS_VERIFY))
-        goto done;
-    } else if (qd_rows_step(&e->run, id, n + 1u < j->max_tokens, &p)) {
-      goto done;
-    }
-  }
-  status = 0;
-done:
-  qd_step_discard(&p);
-  r->generated = n;
-  r->decode_wall_s = qd_rows_now() - first_at;
-  r->decode_gpu_s = j->gpu_base + e->run.gpu_seconds - gpu0;
-  r->variants = qd_graph_cache_count(&e->run.cache);
-  r->evictions = (uint32_t)e->run.cache.evictions;
-  r->scratch_bytes = e->g.scratch.bytes;
-  return status;
-}
-
 static int run_request(decoder *e, const qd_engine_request *q, uint32_t *out,
                        qd_engine_result *r) {
-  if (qd_rows_check(&e->run, q))
-    return -1;
-  if (q->vision)
-    return EFAIL(e, "%s takes no images", e->family->display_name);
-  qd_rows_job j;
-  if (qd_rows_start(&e->run, q, out, r, &j))
-    return -1;
-  int st = qd_rows_prefill(&e->run, q, r);
-  if (st < 0 || (!st && decode(e, &j, NULL)))
-    return -1;
-  e->run.failed = 0;
-  return 0;
+  const qd_rows_policy policy = {
+      .name = e->family->display_name, .verify_rows = QD_DECODER_VERIFY_ROWS,
+      .limit_copies = e->g.c.exl3 || e->g.c.sliding_window ? qd_decoder_exl3_drafts : NULL,
+      .scratch_bytes = &e->g.scratch.bytes,
+  };
+  return qd_rows_request(&e->run, &policy, q, out, r);
 }
 
 static int decoder_generate(qd_adapter *a, const uint32_t *ids, uint32_t count, uint32_t tokens,
                          uint32_t *out, qd_engine_result *r) {
-  decoder *e = (decoder *)a;
-  qd_rows_begin(&e->run, r);
   qd_engine_request q = {.ids = ids, .count = count, .max_tokens = tokens};
-  return run_request(e, &q, out, r);
+  return run_request((decoder *)a, &q, out, r);
 }
 
 static int decoder_stream(qd_adapter *a, const qd_engine_request *q, qd_engine_result *r) {
-  decoder *e = (decoder *)a;
-  qd_rows_begin(&e->run, r);
-  if (q->turn_out)
-    *q->turn_out = NULL;
-  if (!q->resume_turn)
-    return run_request(e, q, NULL, r);
-  qd_rows_job j;
-  if (qd_rows_resume(&e->run, q, r, &j) || decode(e, &j, q->resume_turn))
-    return -1;
-  e->run.failed = 0;
-  return 0;
+  return run_request((decoder *)a, q, NULL, r);
 }
 
 // ---- Lifecycle --------------------------------------------------------------
@@ -771,7 +638,7 @@ static int open_engine(decoder *e, const char *directory, const char *metallib, 
   if (e->run.options.chunk > e->run.options.capacity)
     e->run.options.chunk = e->run.options.capacity;
   g->capacity = e->run.options.capacity;
-  g->scratch.create = scratch_buffer;
+  g->scratch.create = stage_scratch_buffer;
   g->scratch.lowest_handle = 1;
   g->scratch.limit = o->scratch_limit ? o->scratch_limit : QD_ENGINE_SCRATCH_LIMIT;
   e->run.copier.gram = o->copy_gram;

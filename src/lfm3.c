@@ -178,11 +178,6 @@ static int alloc_state(lfm3_engine *e) {
   return e->run.history && e->run.ops && e->run.chunk_s ? 0 : EFAIL(e, "out of memory");
 }
 
-static int scratch_buffer(void *context, uint64_t bytes) {
-  (void)context;
-  return stage_buffer((size_t)bytes);
-}
-
 // Image rows of the embedded prompt (lfm3_graph.overlay).
 static int overlay(lfm3_graph *g, uint32_t x, uint32_t start, uint32_t rows) {
   uint16_t *embeddings = stage_data(x);
@@ -213,8 +208,21 @@ static const double k_row_slope = 0.05;
 #ifdef LFM3_CALIBRATE
 static float calibration[BLOCK_DRAFT_ROWS];
 static int calibrating; // check every proposal and print the outcome
+
+static void observe(uint32_t drafts, uint32_t accepted) {
+  if (!calibrating)
+    return;
+  for (uint32_t i = 0; i < drafts && i <= accepted; ++i)
+    printf("%s%.4f", i ? " " : "block ", (double)calibration[i]);
+  printf(" : %u of %u\n", accepted, drafts);
+}
 #endif
-static int propose(lfm3_engine *e, uint32_t anchor, uint32_t most, uint32_t *out, int sample) {
+static int propose(void *context, uint32_t anchor, uint32_t most, uint32_t *out, int sample) {
+  lfm3_engine *e = context;
+  if (most > e->max_drafts)
+    most = e->max_drafts;
+  if (!most)
+    return 0;
   uint32_t proposal[BLOCK_DRAFT_ROWS];
   float confidence[BLOCK_DRAFT_ROWS];
   uint32_t slots = most < e->draft.block - 1u ? most : e->draft.block - 1u;
@@ -234,172 +242,28 @@ static int propose(lfm3_engine *e, uint32_t anchor, uint32_t most, uint32_t *out
   return (int)rows - 1;
 }
 
-// Decode from the logits the prefill left, or resume `ts`. Each step forwards
-// the last ID, plus copied IDs when the copier proposes some or else the draft
-// model's; a draft is accepted while it equals the ID drawn from the target's own logits.
-static int decode(lfm3_engine *e, const qd_rows_job *j, const qd_turn_state *ts) {
-  const qd_engine_request *q = j->q;
-  qd_engine_result *r = j->r;
-  uint32_t *h = e->run.history, V = e->g.c.vocab;
-  uint32_t block[LFM3_VERIFY_ROWS], drafts = 0, row = 0, block_start = 0, n = 0;
-  int verified = 0, copied = 0, pending = ts != NULL, status = -1;
-  double first_at = qd_rows_now(), gpu0 = e->run.gpu_seconds;
-  uint32_t id = 0;
-  qd_step_pipeline p = {0};
-  if (ts)
-    n = ts->generated, id = ts->pending_id;
-  for (;;) {
-    if (!pending) {
-      int64_t choice = qd_rows_pick(&e->run, j, verified, verified ? row : 0);
-      if (choice < 0) {
-        EFAIL(e, "no finite logits");
-        goto done;
-      }
-      id = (uint32_t)choice;
-      if (!n)
-        r->first_id_s = (first_at = qd_rows_now()) - j->start;
-      if (j->out)
-        j->out[n] = id;
-      uint32_t emitted = id;
-      ++n;
-      int stop = 0;
-      for (uint32_t s = 0; s < j->stop_count; ++s)
-        stop |= j->stops[s] == id;
-      if (q->emit && q->emit(q->context, &emitted, 1))
-        stop = 1;
-      id = emitted; // emit may replace the last ID
-      int accepted = verified && row < drafts && id == block[row + 1u];
-      if (accepted)
-        ++r->mtp[1], r->copy[2] += copied;
-      if (stop || n >= j->max_tokens) {
-        if (verified) {
-          // As after a one-row step: the consumed rows, and the logits and
-          // greedy ID of the last one in row 0.
-          e->run.pos = block_start + row + 1u;
-          uint16_t *all = stage_data(e->g.logits);
-          memmove(all, all + (size_t)row * V, (size_t)V * sizeof *all);
-          *(uint32_t *)stage_data(e->g.token) = ((uint32_t *)stage_data(e->g.row_tokens))[row];
-        }
-        break;
-      }
-      if (id >= V) {
-        EFAIL(e, "replacement token outside vocabulary");
-        goto done;
-      }
-      if (j->sampling)
-        qs_record(e->run.sampler, id);
-      if (e->run.reusing) // consumed by the accepted row or the next step
-        qd_park_push_live(&e->run.park, id);
-      h[j->prompt + n - 1u] = id;
-      if (accepted) {
-        ++row;
-        continue;
-      }
-      if (verified) {
-        e->run.pos = block_start + row + 1u;
-#ifdef LFM3_CALIBRATE
-        for (uint32_t i = 0; calibrating && i < drafts && i <= row; ++i)
-          printf("%s%.4f", i ? " " : "block ", (double)calibration[i]);
-        if (calibrating)
-          printf(" : %u of %u\n", row, drafts);
-#endif
-        if (copied)
-          qd_copy_observe(&e->run.copier, drafts, row);
-      }
-      if (q->preempt_check && q->turn_out && q->preempt_check(q->context, n)) {
-        qd_step_discard(&p);
-        int st = qd_rows_pause(&e->run, j, n, j->gpu_base + e->run.gpu_seconds - gpu0);
-        if (st < 0)
-          goto done;
-        if (st)
-          break;
-      }
-    }
-    pending = 0;
-    block[0] = id;
-    drafts = j->copies ? qd_copy_propose(&e->run.copier, h, j->prompt + n, j->max_tokens - n,
-                                         block + 1)
-                       : 0;
-    uint32_t most = LFM3_VERIFY_ROWS - 1u;
-    if (drafts > most)
-      drafts = most;
-    copied = drafts != 0;
-    if (most > e->max_drafts)
-      most = e->max_drafts;
-    // The last ID of a reply is never consumed, so it needs no row.
-    if (most > j->max_tokens - n - 1u)
-      most = j->max_tokens - n - 1u;
-    if (!drafts && e->g.draft && most) {
-      int proposed = propose(e, id, most, block + 1, j->sampling != NULL);
-      if (proposed < 0)
-        goto done;
-      drafts = (uint32_t)proposed;
-    }
-    block_start = e->run.pos;
-    row = 0;
-    verified = drafts != 0;
-    ++r->mtp[2];
-    if (drafts) {
-      qd_step_discard(&p);
-      r->copy[0] += copied, r->copy[1] += copied ? drafts : 0u;
-      r->mtp[0] += drafts, ++r->mtp[3];
-      if (qd_rows_run(&e->run, block, drafts + 1u, QD_ROWS_VERIFY))
-        goto done;
-    } else if (qd_rows_step(&e->run, id, !e->g.draft && n + 1u < j->max_tokens, &p)) {
-      goto done;
-    }
-  }
-  status = 0;
-done:
-  qd_step_discard(&p);
-  r->generated = n;
-  r->decode_wall_s = qd_rows_now() - first_at;
-  r->decode_gpu_s = j->gpu_base + e->run.gpu_seconds - gpu0;
-  r->variants = qd_graph_cache_count(&e->run.cache);
-  r->evictions = (uint32_t)e->run.cache.evictions;
-  r->scratch_bytes = e->g.scratch.bytes;
-  return status;
-}
-
 static int run_request(lfm3_engine *e, const qd_engine_request *q, uint32_t *out,
                        qd_engine_result *r) {
-  if (qd_rows_check(&e->run, q))
-    return -1;
-  if (q->vision && (q->reuse || !e->g.c.image_token || q->vision->pad != e->g.c.image_token ||
-                    !qv_valid(q->vision, q->ids, q->count, e->g.c.hidden)))
-    return EFAIL(e, "invalid image input");
-  qd_rows_job j;
-  if (qd_rows_start(&e->run, q, out, r, &j))
-    return -1;
-  e->g.vision = q->vision;
-  int st = qd_rows_prefill(&e->run, q, r);
-  e->g.vision = NULL;
-  if (st < 0 || (!st && decode(e, &j, NULL)))
-    return -1;
-  e->run.failed = 0;
-  return 0;
+  const qd_rows_policy policy = {
+      .name = "LFM3", .verify_rows = LFM3_VERIFY_ROWS, .context = e,
+      .propose = e->g.draft ? propose : NULL, .pick_error = "no finite logits",
+      .vision = &e->g.vision, .image_token = e->g.c.image_token, .hidden = e->g.c.hidden,
+#ifdef LFM3_CALIBRATE
+      .observe = observe,
+#endif
+      .scratch_bytes = &e->g.scratch.bytes,
+  };
+  return qd_rows_request(&e->run, &policy, q, out, r);
 }
 
 static int lfm3_generate(qd_adapter *a, const uint32_t *ids, uint32_t count, uint32_t tokens,
                          uint32_t *out, qd_engine_result *r) {
-  lfm3_engine *e = (lfm3_engine *)a;
-  qd_rows_begin(&e->run, r);
   qd_engine_request q = {.ids = ids, .count = count, .max_tokens = tokens};
-  return run_request(e, &q, out, r);
+  return run_request((lfm3_engine *)a, &q, out, r);
 }
 
 static int lfm3_stream(qd_adapter *a, const qd_engine_request *q, qd_engine_result *r) {
-  lfm3_engine *e = (lfm3_engine *)a;
-  qd_rows_begin(&e->run, r);
-  if (q->turn_out)
-    *q->turn_out = NULL;
-  if (!q->resume_turn)
-    return run_request(e, q, NULL, r);
-  qd_rows_job j;
-  if (qd_rows_resume(&e->run, q, r, &j) || decode(e, &j, q->resume_turn))
-    return -1;
-  e->run.failed = 0;
-  return 0;
+  return run_request((lfm3_engine *)a, q, NULL, r);
 }
 
 // ---- Lifecycle --------------------------------------------------------------
@@ -477,7 +341,7 @@ static int open_engine(lfm3_engine *e, const char *directory, const char *metall
     e->run.options.chunk = e->run.options.capacity;
   g->capacity = e->run.options.capacity;
   g->overlay = overlay;
-  g->scratch.create = scratch_buffer;
+  g->scratch.create = stage_scratch_buffer;
   g->scratch.lowest_handle = 1;
   g->scratch.limit = o->scratch_limit ? o->scratch_limit : QD_ENGINE_SCRATCH_LIMIT;
   e->run.copier.gram = o->copy_gram;

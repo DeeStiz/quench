@@ -172,14 +172,6 @@ static int need_q4(ink_engine *e, const w_entry *tbl, uint32_t n, ink_q4 *p,
          need_w(e, tbl, n, &p->b, "%s.biases", stem);
 }
 
-// ---- Scratch pool (src/scratch_pool.c) --------------------------------------
-
-static int scratch_buffer(void *context, uint64_t bytes) {
-  (void)context;
-  return stage_buffer(bytes);
-}
-
-
 static uint32_t alloc_zero_buf(ink_engine *e, size_t bytes) {
   int h = stage_buffer(bytes);
   if (h < 0) {
@@ -629,52 +621,33 @@ static int pause_ink_turn(ink_engine *e, const qd_engine_request *q,
       stop_count > QD_TURN_MAX_STOPS)
     return 0;
   uint64_t dev_bytes = ink_park_turn_bytes(&e->park, dsp, e->pos);
-  uint64_t est = (uint64_t)sizeof(qd_turn_state) +
-                 ((uint64_t)prompt_count + gen_count) * sizeof(uint32_t) +
-                 dev_bytes;
-  if (dev_bytes > SIZE_MAX || (q->turn_max_bytes && est > q->turn_max_bytes))
+  if (!qd_turn_fits(q->turn_max_bytes, prompt_count, gen_count, dev_bytes, 0))
     return 0;
-  qd_turn_state *ts = qd_turn_state_new();
+  const qd_turn_source source = {
+      .arch = QD_ARCH_INKLING2, .capacity = e->options.capacity, .pos = e->pos,
+      .prompt = prompt_ids, .prompt_count = prompt_count,
+      .generated = gen_ids, .gen_count = gen_count,
+      .max_tokens = max_tokens, .stops = stops, .stop_count = stop_count,
+      .sampling = e->g.sampling ? &e->g.sample : NULL,
+      .copy_misses = e->copy.misses, .copy_pause = e->copy.pause,
+      .reuse = (uint32_t)q->reuse, .mtp = mtp_stats,
+      .first_id_s = first_id_s, .decode_gpu_s = decode_gpu_s,
+  };
+  qd_turn_state *ts = qd_turn_capture(&source, dev_bytes);
   if (!ts)
     return -1;
-  uint8_t *dev = dev_bytes ? malloc((size_t)dev_bytes) : NULL;
-  if ((dev_bytes && !dev) ||
-      qd_turn_state_set_ids(ts, prompt_ids, prompt_count, gen_ids, gen_count)) {
-    free(dev);
-    qd_turn_state_free(ts);
-    return -1;
-  }
   if (dev_bytes)
-    ink_park_turn_transfer(&e->park, e->g.state, stage_data, dsp, dev, e->pos,
+    ink_park_turn_transfer(&e->park, e->g.state, stage_data, dsp, ts->device_state, e->pos,
                            1);
-  ts->arch = QD_ARCH_INKLING2;
-  ts->capacity = e->options.capacity;
-  ts->pos = e->pos;
-  ts->pending_id = gen_ids[gen_count - 1u];
-  ts->max_tokens = max_tokens;
-  ts->stop_count = stop_count;
-  if (stop_count)
-    memcpy(ts->stops, stops, (size_t)stop_count * sizeof *stops);
-  ts->has_sampling = e->g.sampling;
-  if (e->g.sampling)
-    ts->sampling = e->g.sample;
   ts->sample_cursor = gen_count;
-  ts->copy_misses = e->copy.misses;
-  ts->copy_pause = e->copy.pause;
   ts->draft_last_rows = last_ds_rows;
   ts->draft_feedback[0] = window->blocks;
   ts->draft_feedback[1] = window->offered;
   ts->draft_feedback[2] = window->hits;
   ts->draft_feedback[3] = window->resume;
-  ts->reuse = (uint32_t)q->reuse;
-  memcpy(ts->stats_mtp, mtp_stats, sizeof ts->stats_mtp);
   ts->stats_copy[0] = e->copy.blocks;
   ts->stats_copy[1] = e->copy.proposed;
   ts->stats_copy[2] = e->copy.accepted;
-  ts->first_id_s = first_id_s;
-  ts->decode_gpu_s = decode_gpu_s;
-  ts->device_state = dev;
-  ts->device_bytes = (size_t)dev_bytes;
   for (uint32_t i = 0; ts->reuse && i < INK_SNAPSHOTS; ++i) {
     ink_snapshot *s = &e->park.snaps[i];
     if (!s->valid || s->len != prompt_count ||
@@ -1363,7 +1336,7 @@ static qd_adapter *inkling2_open(const char *directory, const char *metallib,
   e->g.kv_cache_q4 = e->options.kv_cache_q4;
   // Inkling-2 takes handle 0 as a buffer and creates the buffer before it
   // records the handle (src/scratch_pool.h).
-  e->g.scratch.create = scratch_buffer;
+  e->g.scratch.create = stage_scratch_buffer;
   e->g.scratch.create_first = 1;
   e->g.scratch.limit =
       e->options.scratch_limit ? e->options.scratch_limit : QD_ENGINE_SCRATCH_LIMIT;

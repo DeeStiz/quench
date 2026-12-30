@@ -1,10 +1,6 @@
-// What the engines that run whole rows share (src/decoder.c, src/lfm3.c): forward
-// passes with the next row encoded early, prefill, and pausing and resuming a
-// reply. A rejected draft row needs no undo: the next block starts at an earlier
-// position. Conversations are kept by the shared store (conversation_park.h).
-//
-// An engine embeds a qd_rows, fills it in when it opens, and keeps its own graph,
-// weights and decode loop.
+// Shared request, prefill, verification and pause/resume loop for adapters
+// that run whole rows. Adapters own the graph and supply only the operations
+// that differ between models. See qd_rows_policy below.
 #ifndef QUENCH_ROW_ENGINE_H
 #define QUENCH_ROW_ENGINE_H
 
@@ -54,17 +50,28 @@ typedef struct {
   double *chunk_s;
 } qd_rows;
 
+// A verify block contains one pending ID followed by drafts. A plain
+// adapter leaves verify_rows zero and runs synchronous, single-row steps.
+enum { QD_ROWS_MAX_VERIFY = 16 };
 typedef struct {
-  const qd_engine_request *q;
-  qd_engine_result *r;
-  uint32_t *out; // receives the emitted IDs when set
-  uint32_t prompt, max_tokens;
-  const uint32_t *stops;
-  uint32_t stop_count;
-  const qd_engine_sampling *sampling; // NULL: greedy
-  int copies;
-  double start, gpu_base;
-} qd_rows_job;
+  const char *name;
+  const uint64_t *scratch_bytes;
+  uint32_t verify_rows;
+  void *context;
+  // Optional. Reduce the number of copies for the current position.
+  uint32_t (*limit_copies)(uint32_t start, uint32_t drafts);
+  // When copies miss, write at most 'most' proposals, returning their count
+  // or -1. Such a draft uses the graph buffers, so don't encode a step early.
+  int (*propose)(void *context, uint32_t anchor, uint32_t most, uint32_t *out, int sample);
+  // Commit the consumed prefix of a verified block to recurrent state.
+  // Position-indexed graphs need only the shared cursor update.
+  int (*commit)(void *context, uint32_t rows);
+  void (*observe)(uint32_t drafts, uint32_t accepted); // optional calibration
+  // Optional graph input, installed only during prefill.
+  const struct qv_prompt **vision;
+  uint32_t image_token, hidden;
+  const char *pick_error;
+} qd_rows_policy;
 
 double qd_rows_now(void);
 // Write the message and return -1.
@@ -74,22 +81,9 @@ int qd_rows_run(qd_rows *e, const uint32_t *ids, uint32_t rows, qd_rows_output o
 // Run one row. With more, the row after it is encoded meanwhile.
 int qd_rows_step(qd_rows *e, uint32_t id, int more, qd_step_pipeline *p);
 
-void qd_rows_begin(qd_rows *e, qd_engine_result *r);
-int qd_rows_check(qd_rows *e, const qd_engine_request *q);
-// Set up the job, sampler and history of a checked request. The engine counts
-// as failed until the caller clears e->failed.
-int qd_rows_start(qd_rows *e, const qd_engine_request *q, uint32_t *out, qd_engine_result *r,
-                  qd_rows_job *j);
-// Prefill what the reused state does not cover. 1 when the request's progress
-// callback cancels at a chunk boundary.
-int qd_rows_prefill(qd_rows *e, const qd_engine_request *q, qd_engine_result *r);
-// The ID after the logits in `row`: a seeded draw, or the greedy ID, held to
-// the request's constraint. -1 when there is none.
-int64_t qd_rows_pick(qd_rows *e, const qd_rows_job *j, int verified, uint32_t row);
-// Suspend the turn after n emitted IDs, the last of them not yet consumed.
-// 1 when suspended, 0 to go on, -1 on error.
-int qd_rows_pause(qd_rows *e, const qd_rows_job *j, uint32_t n, double gpu_s);
-// Check q->resume_turn, restore it and set up its job, as qd_rows_start does.
-int qd_rows_resume(qd_rows *e, const qd_engine_request *q, qd_engine_result *r, qd_rows_job *j);
+// A fresh request or a resumed stream. out, when set, receives picked IDs
+// before the client's emit callback can replace them.
+int qd_rows_request(qd_rows *e, const qd_rows_policy *policy, const qd_engine_request *q,
+                    uint32_t *out, qd_engine_result *r);
 
 #endif

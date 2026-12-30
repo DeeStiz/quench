@@ -69,6 +69,26 @@ typedef struct qd_turn_state {
   void (*release_prompt)(void *); // nested buffers in a moved adapter snapshot
 } qd_turn_state;
 
+// Borrowed inputs at the pause boundary. Use the original turn's limits,
+// stops and sampling settings even if this is a second pause after resume.
+typedef struct {
+  uint32_t arch, capacity, pos, max_tokens;
+  const uint32_t *prompt, *generated, *stops;
+  uint32_t prompt_count, gen_count, stop_count;
+  const qd_engine_sampling *sampling; // NULL for greedy
+  uint64_t sampler_rng;
+  uint32_t copy_misses, copy_pause, reuse;
+  const uint32_t *mtp, *copy; // four and three counters respectively, or NULL
+  double first_id_s, decode_gpu_s;
+} qd_turn_source;
+
+// Mandatory bytes only. Extra covers e.g. a residual carry or shortlist map.
+int qd_turn_fits(uint64_t limit, uint32_t prompt, uint32_t generated,
+                 uint64_t device, uint64_t extra);
+// Own the IDs and reserve device_state. The adapter fills that buffer and
+// adds family-specific state before publishing the turn. Free on any failure.
+qd_turn_state *qd_turn_capture(const qd_turn_source *src, size_t device_bytes);
+
 qd_turn_state *qd_turn_state_new(void);
 void qd_turn_state_free(qd_turn_state *ts);
 uint64_t qd_turn_state_bytes(const qd_turn_state *ts);

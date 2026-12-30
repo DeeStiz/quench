@@ -25,6 +25,53 @@ void qd_turn_state_free(qd_turn_state *ts) {
   free(ts);
 }
 
+int qd_turn_fits(uint64_t limit, uint32_t prompt, uint32_t generated,
+                 uint64_t device, uint64_t extra) {
+  if (!limit)
+    limit = UINT64_MAX;
+  uint64_t base = sizeof(qd_turn_state) + ((uint64_t)prompt + generated) * sizeof(uint32_t);
+  return device <= SIZE_MAX && base <= limit && device <= limit - base &&
+         extra <= limit - base - device;
+}
+
+qd_turn_state *qd_turn_capture(const qd_turn_source *src, size_t device_bytes) {
+  if (!src->gen_count || src->stop_count > QD_TURN_MAX_STOPS ||
+      (src->stop_count && !src->stops))
+    return NULL;
+  qd_turn_state *ts = qd_turn_state_new();
+  if (!ts)
+    return NULL;
+  if (qd_turn_state_set_ids(ts, src->prompt, src->prompt_count, src->generated, src->gen_count) ||
+      (device_bytes && !(ts->device_state = malloc(device_bytes)))) {
+    qd_turn_state_free(ts);
+    return NULL;
+  }
+  ts->device_bytes = device_bytes;
+  ts->arch = src->arch;
+  ts->capacity = src->capacity;
+  ts->pos = src->pos;
+  ts->pending_id = src->generated[src->gen_count - 1u];
+  ts->max_tokens = src->max_tokens;
+  ts->stop_count = src->stop_count;
+  if (src->stop_count)
+    memcpy(ts->stops, src->stops, src->stop_count * sizeof *src->stops);
+  if (src->sampling) {
+    ts->has_sampling = 1;
+    ts->sampling = *src->sampling;
+    ts->sampler_rng = src->sampler_rng;
+  }
+  ts->copy_misses = src->copy_misses;
+  ts->copy_pause = src->copy_pause;
+  ts->reuse = src->reuse;
+  if (src->mtp)
+    memcpy(ts->stats_mtp, src->mtp, sizeof ts->stats_mtp);
+  if (src->copy)
+    memcpy(ts->stats_copy, src->copy, sizeof ts->stats_copy);
+  ts->first_id_s = src->first_id_s;
+  ts->decode_gpu_s = src->decode_gpu_s;
+  return ts;
+}
+
 uint64_t qd_turn_state_bytes(const qd_turn_state *ts) {
   if (!ts)
     return 0;

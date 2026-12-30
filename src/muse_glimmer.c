@@ -99,11 +99,6 @@ static int fail_msg(char *error, size_t size, const char *fmt, ...) {
 
 #define EFAIL(e, ...) fail_msg((e)->g.error, sizeof (e)->g.error, __VA_ARGS__)
 
-static int scratch_alloc_cb(void *ctx, uint64_t bytes) {
-  (void)ctx;
-  return stage_buffer((size_t)bytes);
-}
-
 static int find_handle(mg15_engine *e, uint32_t *out, const char *fmt, ...) {
   char name[256];
   va_list ap;
@@ -643,60 +638,29 @@ static int pause_mg15_turn(mg15_engine *e, const qd_engine_request *q,
   uint64_t dev_bytes = mg15_park_turn_bytes(&e->g, pos);
   uint64_t aux_bytes =
       (e->g.draft && e->draft.shortlist) ? (uint64_t)MGDF_MAP_BYTES : 0;
-  uint64_t est = (uint64_t)sizeof(qd_turn_state) +
-                 ((uint64_t)prompt_count + gen_count) * sizeof(uint32_t) +
-                 aux_bytes + dev_bytes;
-  if (dev_bytes > SIZE_MAX || (q->turn_max_bytes && est > q->turn_max_bytes))
+  if (!qd_turn_fits(q->turn_max_bytes, prompt_count, gen_count, dev_bytes, aux_bytes))
     return 0;
-  qd_turn_state *ts = qd_turn_state_new();
-  if (!ts)
-    return -1;
-  uint8_t *dev = dev_bytes ? malloc((size_t)dev_bytes) : NULL;
-  if (dev_bytes && !dev) {
-    qd_turn_state_free(ts);
-    return -1;
-  }
   e->state.history[pos] = tok;
-  int ids_rc = qd_turn_state_set_ids(ts, e->state.history, prompt_count,
-                                     e->state.history + prompt_count, gen_count);
-  int aux_rc = aux_bytes ? qd_turn_state_set_bytes(
-                               &ts->aux, &ts->aux_bytes,
-                               stage_data(e->draft.channels), (size_t)aux_bytes)
-                         : 0;
-  if (ids_rc || aux_rc) {
-    free(dev);
+  const qd_turn_source source = {
+      .arch = QD_ARCH_MUSE_GLIMMER, .capacity = e->g.capacity, .pos = pos,
+      .prompt = e->state.history, .prompt_count = prompt_count,
+      .generated = e->state.history + prompt_count, .gen_count = gen_count,
+      .max_tokens = max_tokens, .stops = stops, .stop_count = stop_count,
+      .sampling = sampling ? samp : NULL, .sampler_rng = sampling ? qs_rng(e->sampler) : 0,
+      .copy_misses = e->copier.misses, .copy_pause = e->copier.pause,
+      .reuse = (uint32_t)q->reuse, .mtp = r->mtp, .copy = r->copy,
+      .first_id_s = first_id_s, .decode_gpu_s = decode_gpu_s,
+  };
+  qd_turn_state *ts = qd_turn_capture(&source, dev_bytes);
+  if (!ts || (aux_bytes && qd_turn_state_set_bytes(&ts->aux, &ts->aux_bytes,
+                                                   stage_data(e->draft.channels), aux_bytes)) ||
+      (dev_bytes && mg15_park_turn_transfer(&e->g, stage_transfer, ts->device_state, pos, 1))) {
     qd_turn_state_free(ts);
     return -1;
   }
-  if (dev_bytes && mg15_park_turn_transfer(&e->g, stage_transfer, dev, pos, 1)) {
-    free(dev);
-    qd_turn_state_free(ts);
-    return -1;
-  }
-  ts->arch = QD_ARCH_MUSE_GLIMMER;
-  ts->capacity = e->g.capacity;
-  ts->pos = pos;
-  ts->pending_id = tok;
-  ts->max_tokens = max_tokens;
-  ts->stop_count = stop_count;
-  if (stop_count)
-    memcpy(ts->stops, stops, (size_t)stop_count * sizeof *stops);
-  ts->has_sampling = sampling;
-  if (sampling && samp)
-    ts->sampling = *samp;
-  ts->sampler_rng = sampling ? qs_rng(e->sampler) : 0;
   ts->draft_shortlist = e->g.draft ? e->draft.shortlist : 0;
   ts->draft_shortlist_misses = misses;
-  ts->copy_misses = e->copier.misses;
-  ts->copy_pause = e->copier.pause;
   ts->extra_written = e->state.written;
-  ts->reuse = (uint32_t)q->reuse;
-  memcpy(ts->stats_mtp, r->mtp, sizeof ts->stats_mtp);
-  memcpy(ts->stats_copy, r->copy, sizeof ts->stats_copy);
-  ts->first_id_s = first_id_s;
-  ts->decode_gpu_s = decode_gpu_s;
-  ts->device_state = dev;
-  ts->device_bytes = (size_t)dev_bytes;
   qd_turn_save_logits(ts, q->turn_max_bytes, e->state.saved_count,
                       e->state.saved_token, e->state.saved_logits, e->g.cfg.vocab);
   reset_state(e);
@@ -1351,7 +1315,7 @@ static qd_adapter *mg15_open(const char *directory, const char *metallib,
   if (e->copier.gram && e->copier.limit >= MG15_BULK_MIN - 1u)
     verify = MG15_BULK_MAX;
   uint32_t key_rows = qd_prefix_rows_key(e->chunk, verify);
-  e->g.scratch.create = scratch_alloc_cb;
+  e->g.scratch.create = stage_scratch_buffer;
   e->g.scratch.context = e;
   e->g.scratch.lowest_handle = 1;
   e->g.scratch.limit =

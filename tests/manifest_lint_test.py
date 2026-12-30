@@ -243,9 +243,11 @@ class ManifestLintTest(unittest.TestCase):
         self.assertGreater(len(engines), 8)
         for path in engines:
             with self.subTest(path.name):
-                self.assertRegex(path.read_text(), r"\b(qs_hold|qd_decoder_constrain|qd_rows_pick)\(")
-        # src/decoder.c and src/lfm3.c choose their IDs here.
-        self.assertRegex((REPO / "src/row_engine.c").read_text(), r"\bqs_hold\(")
+                self.assertRegex(path.read_text(), r"\b(qs_hold|qd_decoder_constrain|qd_rows_request)\(")
+        # All row adapters select constrained IDs in the shared loop.
+        rows = (REPO / "src/row_engine.c").read_text()
+        self.assertRegex(rows, r"\bqs_hold\(")
+        self.assertRegex(rows, r"choice = qd_rows_pick\(")
 
     def test_every_family_has_an_engine(self):
         registry = re.sub(r"//.*", "", (REPO / "src/model_family.c").read_text())

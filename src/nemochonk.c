@@ -625,11 +625,6 @@ static void reset_state(nk_engine *e) {
   e->pos = 0;
 }
 
-static int scratch_buffer(void *context, uint64_t bytes) {
-  (void)context;
-  return stage_buffer(bytes);
-}
-
 // ---- Running ---------------------------------------------------------------
 
 static int reserve_kv(nk_engine *e, uint32_t end) {
@@ -898,43 +893,23 @@ static int pause_turn(nk_engine *e, const qd_engine_request *q,
       stop_count > QD_TURN_MAX_STOPS)
     return 0;
   size_t dev_bytes = nk_park_turn_bytes(&e->f, e->pos);
-  uint64_t est = (uint64_t)sizeof(qd_turn_state) +
-                 ((uint64_t)prompt_count + gen_count) * sizeof(uint32_t) +
-                 dev_bytes;
-  if (q->turn_max_bytes && est > q->turn_max_bytes)
+  if (!qd_turn_fits(q->turn_max_bytes, prompt_count, gen_count, dev_bytes, 0))
     return 0;
-  qd_turn_state *ts = qd_turn_state_new();
-  if (!ts)
-    return -1;
-  uint8_t *dev = dev_bytes ? malloc(dev_bytes) : NULL;
-  if ((dev_bytes && !dev) ||
-      qd_turn_state_set_ids(ts, prompt_ids, prompt_count, gen_ids, gen_count) ||
-      (dev_bytes && nk_park_turn_transfer(&e->f, stage_data, dev, e->pos, 0))) {
-    free(dev);
+  const qd_turn_source source = {
+      .arch = QD_ARCH_MISTRAL5, .capacity = e->options.capacity, .pos = e->pos,
+      .prompt = prompt_ids, .prompt_count = prompt_count,
+      .generated = gen_ids, .gen_count = gen_count,
+      .max_tokens = max_tokens, .stops = stops, .stop_count = stop_count,
+      .sampling = sample ? samp : NULL, .sampler_rng = sample ? qs_rng(e->sampler) : 0,
+      .copy_misses = e->copier.misses, .copy_pause = e->copier.pause,
+      .reuse = (uint32_t)q->reuse, .mtp = r->mtp, .copy = r->copy,
+      .first_id_s = first_id_s, .decode_gpu_s = decode_gpu_s,
+  };
+  qd_turn_state *ts = qd_turn_capture(&source, dev_bytes);
+  if (!ts || (dev_bytes && nk_park_turn_transfer(&e->f, stage_data, ts->device_state, e->pos, 0))) {
     qd_turn_state_free(ts);
     return EFAIL(e, "cannot save NemoChonk turn state");
   }
-  ts->arch = QD_ARCH_MISTRAL5;
-  ts->capacity = e->options.capacity;
-  ts->pos = e->pos;
-  ts->pending_id = gen_ids[gen_count - 1u];
-  ts->max_tokens = max_tokens;
-  ts->stop_count = stop_count;
-  if (stop_count)
-    memcpy(ts->stops, stops, (size_t)stop_count * sizeof *stops);
-  ts->has_sampling = sample;
-  if (sample && samp)
-    ts->sampling = *samp;
-  ts->sampler_rng = sample ? qs_rng(e->sampler) : 0;
-  ts->copy_misses = e->copier.misses;
-  ts->copy_pause = e->copier.pause;
-  ts->reuse = (uint32_t)q->reuse;
-  memcpy(ts->stats_mtp, r->mtp, sizeof ts->stats_mtp);
-  memcpy(ts->stats_copy, r->copy, sizeof ts->stats_copy);
-  ts->first_id_s = first_id_s;
-  ts->decode_gpu_s = decode_gpu_s;
-  ts->device_state = dev;
-  ts->device_bytes = dev_bytes;
   nk_prefix *p = &e->prefix;
   if (p->prompt == prompt_count && p->length >= prompt_count &&
       !memcmp(p->ids, ts->ids, (size_t)prompt_count * sizeof *ts->ids))
@@ -1530,7 +1505,7 @@ static qd_adapter *nk_open(const char *directory, const char *metallib,
   e->copier.gram = options->copy_gram;
   e->copier.limit = options->copy_limit ? options->copy_limit : QD_ENGINE_COPY_LIMIT;
   nk_park_init(&e->park, options->park_count, options->park_bytes);
-  e->f.scratch.create = scratch_buffer;
+  e->f.scratch.create = stage_scratch_buffer;
   e->f.scratch.lowest_handle = 1;
   e->f.scratch.limit =
       e->options.scratch_limit ? e->options.scratch_limit : QD_ENGINE_SCRATCH_LIMIT;

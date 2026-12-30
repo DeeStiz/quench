@@ -35,6 +35,12 @@ int stage_check_kernels(const char *path);
 void stage_close(void);
 
 int stage_buffer(size_t bytes);
+// qd_scratch_create backend. Each pool sets its own lowest valid handle.
+static inline int stage_scratch_buffer(void *context, uint64_t bytes) {
+  (void)context;
+  return stage_buffer((size_t)bytes);
+}
+
 // Equal buffers for state that fills from the front, or each of its `parts` (such
 // as attention heads) from its own front. They keep their address and
 // length, and get their memory as stage_grow asks for it. Returns the first

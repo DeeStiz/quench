@@ -173,6 +173,7 @@ version-test
 release-files-test
 release
 turn-state-test
+row-engine-test
 speech-split-test
 voice-asr-test
 cli-test
