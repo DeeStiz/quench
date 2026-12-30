@@ -2,8 +2,6 @@
 # graph, engine loop and its kernels.
 ENGINE_SOURCES += src/decoder_config.c src/decoder_graph.c src/decoder.c
 ENGINE_SOURCES += src/exl3_graph.c src/exl3_banks.c src/exl3_format.c src/exl3_bind.c
-# Prefill, one-row steps and pausing, shared with src/lfm3.c.
-ENGINE_SOURCES += src/row_engine.c
 STAGE_AIR += build/decoder.air build/decoder_attention.air build/exl3.air
 # Latent attention, mixture-of-experts layers and SSD expert paging, which know
 # no model family.

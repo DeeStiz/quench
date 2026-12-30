@@ -506,107 +506,28 @@ static int q4x_submit_ops(void *context, const qd_op *ops, uint32_t count, uint3
                             g->error, sizeof g->error);
 }
 
-static int decode(q4x_engine *e, const qd_rows_job *j, const qd_turn_state *ts) {
-  const qd_engine_request *q = j->q;
-  qd_engine_result *r = j->r;
-  uint32_t *h = e->run.history, V = e->g.c.vocab, n = ts ? ts->generated : 0;
-  uint32_t id = ts ? ts->pending_id : 0;
-  int pending = ts != NULL;
-  double first_at = qd_rows_now(), gpu0 = e->run.gpu_seconds;
-  for (;;) {
-    if (!pending) {
-      int64_t choice = qd_rows_pick(&e->run, j, 0, 0);
-      if (choice < 0)
-        return EFAIL(e, "no finite logits, or no ID may come next");
-      id = (uint32_t)choice;
-      if (!n)
-        r->first_id_s = (first_at = qd_rows_now()) - j->start;
-      if (j->out)
-        j->out[n] = id;
-      uint32_t emitted = id;
-      ++n;
-      int stop = 0;
-      for (uint32_t s = 0; s < j->stop_count; ++s)
-        stop |= j->stops[s] == id;
-      if (q->emit && q->emit(q->context, &emitted, 1))
-        stop = 1;
-      id = emitted;
-      if (stop || n >= j->max_tokens)
-        break;
-      if (id >= V)
-        return EFAIL(e, "replacement token outside vocabulary");
-      if (j->sampling)
-        qs_record(e->run.sampler, id);
-      if (e->run.reusing)
-        qd_park_push_live(&e->run.park, id);
-      h[j->prompt + n - 1u] = id;
-      if (q->preempt_check && q->turn_out && q->preempt_check(q->context, n)) {
-        int st = qd_rows_pause(&e->run, j, n, j->gpu_base + e->run.gpu_seconds - gpu0);
-        if (st < 0)
-          return -1;
-        if (st)
-          break;
-      }
-    }
-    pending = 0;
-    if (qd_rows_run(&e->run, &id, 1u, QD_ROWS_LAST))
-      return -1;
-  }
-  r->generated = n;
-  r->decode_wall_s = qd_rows_now() - first_at;
-  r->decode_gpu_s = j->gpu_base + e->run.gpu_seconds - gpu0;
-  r->variants = qd_graph_cache_count(&e->run.cache);
-  r->evictions = (uint32_t)e->run.cache.evictions;
-  r->scratch_bytes = e->g.scratch.bytes;
-  return 0;
-}
-
 static int run_request(q4x_engine *e, const qd_engine_request *q, uint32_t *out,
                        qd_engine_result *r) {
-  if (qd_rows_check(&e->run, q))
-    return -1;
-  if (q->vision)
-    return EFAIL(e, "Qwen4-Exp takes no images");
-  qd_rows_job j;
-  if (qd_rows_start(&e->run, q, out, r, &j))
-    return -1;
-  int st = qd_rows_prefill(&e->run, q, r);
-  if (st < 0 || (!st && decode(e, &j, NULL)))
-    return -1;
-  e->run.failed = 0;
-  return 0;
+  const qd_rows_policy policy = {
+      .name = "Qwen4-Exp",
+      .scratch_bytes = &e->g.scratch.bytes,
+  };
+  return qd_rows_request(&e->run, &policy, q, out, r);
 }
 
 static int q4x_generate(qd_adapter *a, const uint32_t *ids, uint32_t count, uint32_t tokens,
-                        uint32_t *out, qd_engine_result *r) {
-  q4x_engine *e = (q4x_engine *)a;
-  qd_rows_begin(&e->run, r);
+                         uint32_t *out, qd_engine_result *r) {
   qd_engine_request q = {.ids = ids, .count = count, .max_tokens = tokens};
-  return run_request(e, &q, out, r);
+  return run_request((q4x_engine *)a, &q, out, r);
 }
 
 static int q4x_stream(qd_adapter *a, const qd_engine_request *q, qd_engine_result *r) {
-  q4x_engine *e = (q4x_engine *)a;
-  qd_rows_begin(&e->run, r);
-  if (q->turn_out)
-    *q->turn_out = NULL;
-  if (!q->resume_turn)
-    return run_request(e, q, NULL, r);
-  qd_rows_job j;
-  if (qd_rows_resume(&e->run, q, r, &j) || decode(e, &j, q->resume_turn))
-    return -1;
-  e->run.failed = 0;
-  return 0;
+  return run_request((q4x_engine *)a, q, NULL, r);
 }
 
 // ---- Lifecycle -------------------------------------------------------------
 
 static int keep_resident(const char *name) { return !qd_moe_is_expert_tensor(name); }
-
-static int scratch_buffer(void *ctx, uint64_t bytes) {
-  (void)ctx;
-  return stage_buffer((size_t)bytes);
-}
 
 static int expert_buffer(void *ctx, uint64_t bytes, uint32_t *handle, void **data) {
   (void)ctx;
@@ -689,7 +610,7 @@ static qd_adapter *q4x_open(const char *directory, const char *metallib,
     e->run.options.chunk = e->run.options.capacity;
   e->g.capacity = e->run.options.capacity;
   e->g.kv_cache_q4 = options->kv_cache_q4;
-  e->g.scratch.create = scratch_buffer;
+  e->g.scratch.create = stage_scratch_buffer;
   e->g.scratch.lowest_handle = 1;
   e->g.scratch.limit = options->scratch_limit ? options->scratch_limit : QD_ENGINE_SCRATCH_LIMIT;
 

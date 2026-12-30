@@ -661,10 +661,7 @@ static int q4_check_preempt(void *ctx, uint32_t generated) {
   uint32_t pos = pc->prompt_count + generated - 1u;
   uint64_t dev = q4_park_turn_bytes(pc->pk, pos);
   uint64_t carry = pc->plain ? 0 : (uint64_t)Q4_STREAMS * sizeof(uint16_t);
-  uint64_t est = (uint64_t)sizeof(qd_turn_state) +
-                 ((uint64_t)pc->prompt_count + generated) * sizeof(uint32_t) +
-                 carry + dev;
-  return est <= pc->q->turn_max_bytes;
+  return qd_turn_fits(pc->q->turn_max_bytes, pc->prompt_count, generated, dev, carry);
 }
 
 static int save_q4_turn(qd_engine *e, const qd_engine_request *q,
@@ -685,46 +682,30 @@ static int save_q4_turn(qd_engine *e, const qd_engine_request *q,
   uint64_t dev_bytes = q4_park_turn_bytes(pk, position);
   if (dev_bytes > SIZE_MAX)
     return -1;
-  qd_turn_state *ts = qd_turn_state_new();
-  if (!ts)
-    return -1;
-  uint8_t *dev = dev_bytes ? malloc((size_t)dev_bytes) : NULL;
-  if ((dev_bytes && !dev) ||
-      qd_turn_state_set_ids(ts, prompt_ids, prompt_count, gen_ids, gen_count) ||
-      (!plain && qd_turn_state_set_bytes(&ts->carry, &ts->carry_bytes,
-                                         qd_decoder_last_hidden(d),
-                                         (size_t)Q4_STREAMS * sizeof(uint16_t))) ||
-      q4_park_turn_transfer(pk, position, bank, dev, 1)) {
-    free(dev);
+  const qd_turn_source source = {
+      .arch = QD_ARCH_QWEN4, .capacity = e->options.capacity, .pos = position,
+      .prompt = prompt_ids, .prompt_count = prompt_count,
+      .generated = gen_ids, .gen_count = gen_count,
+      .max_tokens = max_tokens, .stops = stops, .stop_count = stop_count,
+      .sampling = sampling ? samp : NULL,
+      .copy_misses = copy_state[0], .copy_pause = copy_state[1],
+      .reuse = (uint32_t)q->reuse, .mtp = r->mtp, .copy = copy_state + 2,
+      .first_id_s = r->first_id_s, .decode_gpu_s = r->decode_gpu_s,
+  };
+  qd_turn_state *ts = qd_turn_capture(&source, dev_bytes);
+  if (!ts || (!plain && qd_turn_state_set_bytes(&ts->carry, &ts->carry_bytes,
+                                               qd_decoder_last_hidden(d),
+                                               (size_t)Q4_STREAMS * sizeof(uint16_t))) ||
+      q4_park_turn_transfer(pk, position, bank, ts->device_state, 1)) {
     qd_turn_state_free(ts);
     return -1;
   }
-  ts->arch = QD_ARCH_QWEN4;
-  ts->capacity = e->options.capacity;
-  ts->pos = position;
   ts->bank = bank;
-  ts->pending_id = gen_ids[gen_count - 1u];
-  ts->max_tokens = max_tokens;
-  ts->stop_count = stop_count;
-  if (stop_count)
-    memcpy(ts->stops, stops, (size_t)stop_count * sizeof *stops);
-  ts->has_sampling = sampling;
-  if (sampling && samp)
-    ts->sampling = *samp;
   ts->sample_cursor = gen_count;
-  ts->copy_misses = copy_state[0];
-  ts->copy_pause = copy_state[1];
   ts->draft_head_offset = e->options.depth ? qd_decoder_head_offset(d) : 0;
   ts->draft_last_rows = last_df_rows;
   ts->extra_history[0] = older;
   ts->extra_history[1] = last;
-  ts->reuse = (uint32_t)q->reuse;
-  memcpy(ts->stats_mtp, r->mtp, sizeof ts->stats_mtp);
-  memcpy(ts->stats_copy, copy_state + 2, sizeof ts->stats_copy);
-  ts->first_id_s = r->first_id_s;
-  ts->decode_gpu_s = r->decode_gpu_s;
-  ts->device_state = dev;
-  ts->device_bytes = (size_t)dev_bytes;
   q4_pause_prompt(pk, ts, q->turn_max_bytes);
   *q->turn_out = ts;
   return 1;

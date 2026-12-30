@@ -578,13 +578,6 @@ static void reset_state(q35_engine *e) {
   e->pos = 0;
 }
 
-// ---- Scratch pool (src/scratch_pool.c) --------------------------------------
-
-static int scratch_buffer(void *context, uint64_t bytes) {
-  (void)context;
-  return stage_buffer(bytes);
-}
-
 // Image rows for the forward graph (q35_forward.overlay).
 static int overlay(q35_forward *f, uint32_t xa, uint32_t start, uint32_t rows) {
   uint32_t *positions = stage_data(f->image_positions);
@@ -862,44 +855,23 @@ static int pause_turn(q35_engine *e, const qd_engine_request *q,
       stop_count > QD_TURN_MAX_STOPS)
     return 0;
   size_t dev_bytes = qd_park_turn_bytes(&e->park, e->pos);
-  uint64_t est = (uint64_t)sizeof(qd_turn_state) +
-                 ((uint64_t)prompt_count + gen_count) * sizeof(uint32_t) +
-                 dev_bytes;
-  if (q->turn_max_bytes && est > q->turn_max_bytes)
+  if (!qd_turn_fits(q->turn_max_bytes, prompt_count, gen_count, dev_bytes, 0))
     return 0;
-  qd_turn_state *ts = qd_turn_state_new();
+  const qd_turn_source source = {
+      .arch = QD_ARCH_QWEN35, .capacity = e->options.capacity, .pos = e->pos,
+      .prompt = prompt_ids, .prompt_count = prompt_count,
+      .generated = gen_ids, .gen_count = gen_count,
+      .max_tokens = max_tokens, .stops = stops, .stop_count = stop_count,
+      .sampling = sample ? samp : NULL, .sampler_rng = sample ? qs_rng(e->sampler) : 0,
+      .copy_misses = e->copier.misses, .copy_pause = e->copier.pause,
+      .reuse = (uint32_t)e->reusing, .mtp = r->mtp, .copy = r->copy,
+      .first_id_s = first_id_s, .decode_gpu_s = decode_gpu_s,
+  };
+  qd_turn_state *ts = qd_turn_capture(&source, dev_bytes);
   if (!ts)
     return -1;
-  uint8_t *dev = dev_bytes ? malloc(dev_bytes) : NULL;
-  if ((dev_bytes && !dev) ||
-      qd_turn_state_set_ids(ts, prompt_ids, prompt_count, gen_ids, gen_count)) {
-    free(dev);
-    qd_turn_state_free(ts);
-    return -1;
-  }
   if (dev_bytes)
-    qd_park_turn_transfer(&e->park, stage_data, dev, e->pos, 0);
-  ts->arch = QD_ARCH_QWEN35;
-  ts->capacity = e->options.capacity;
-  ts->pos = e->pos;
-  ts->pending_id = gen_ids[gen_count - 1u];
-  ts->max_tokens = max_tokens;
-  ts->stop_count = stop_count;
-  if (stop_count)
-    memcpy(ts->stops, stops, (size_t)stop_count * sizeof *stops);
-  ts->has_sampling = sample;
-  if (sample && samp)
-    ts->sampling = *samp;
-  ts->sampler_rng = sample ? qs_rng(e->sampler) : 0;
-  ts->copy_misses = e->copier.misses;
-  ts->copy_pause = e->copier.pause;
-  ts->reuse = (uint32_t)e->reusing;
-  memcpy(ts->stats_mtp, r->mtp, sizeof ts->stats_mtp);
-  memcpy(ts->stats_copy, r->copy, sizeof ts->stats_copy);
-  ts->first_id_s = first_id_s;
-  ts->decode_gpu_s = decode_gpu_s;
-  ts->device_state = dev;
-  ts->device_bytes = dev_bytes;
+    qd_park_turn_transfer(&e->park, stage_data, ts->device_state, e->pos, 0);
   qd_park_pause_marks(&e->park, ts, q->turn_max_bytes);
   *q->turn_out = ts;
   return 1;
@@ -1602,7 +1574,7 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
   e->copier.gram = options->kv_cache_q4 ? 0 : options->copy_gram;
   e->copier.limit = options->copy_limit ? options->copy_limit : QD_ENGINE_COPY_LIMIT;
   e->f.overlay = overlay;
-  e->f.scratch.create = scratch_buffer;
+  e->f.scratch.create = stage_scratch_buffer;
   e->f.scratch.lowest_handle = 1;
   e->f.scratch.limit = e->options.scratch_limit ? e->options.scratch_limit
                                               : QD_ENGINE_SCRATCH_LIMIT;

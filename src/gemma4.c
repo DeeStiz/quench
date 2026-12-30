@@ -585,45 +585,24 @@ static int pause_gemma_turn(gemma *e, const qd_engine_request *q,
       kv_valid >= e->cfg.window ? kv_valid - e->cfg.window : 0u;
   uint64_t dev_bytes =
       gemma4_park_turn_bytes(&e->cfg, kv_valid, slide_start);
-  uint64_t est = (uint64_t)sizeof(qd_turn_state) +
-                 ((uint64_t)prompt_count + gen_count) * sizeof(uint32_t) +
-                 dev_bytes;
-  if (dev_bytes > SIZE_MAX || (q->turn_max_bytes && est > q->turn_max_bytes))
+  if (!qd_turn_fits(q->turn_max_bytes, prompt_count, gen_count, dev_bytes, 0))
     return 0;
-  qd_turn_state *ts = qd_turn_state_new();
+  const qd_turn_source source = {
+      .arch = QD_ARCH_GEMMA4, .capacity = e->cap, .pos = kv_valid,
+      .prompt = e->history, .prompt_count = prompt_count,
+      .generated = e->history + prompt_count, .gen_count = gen_count,
+      .max_tokens = max_tokens, .stops = stops, .stop_count = stop_count,
+      .sampling = sample ? samp : NULL, .sampler_rng = sample ? qs_rng(e->sampler) : 0,
+      .reuse = (uint32_t)q->reuse, .mtp = r->mtp, .copy = r->copy,
+      .first_id_s = first_id_s, .decode_gpu_s = decode_gpu_s,
+  };
+  qd_turn_state *ts = qd_turn_capture(&source, dev_bytes);
   if (!ts)
     return -1;
-  uint8_t *dev = dev_bytes ? malloc((size_t)dev_bytes) : NULL;
-  if ((dev_bytes && !dev) ||
-      qd_turn_state_set_ids(ts, e->history, prompt_count,
-                            e->history + prompt_count, gen_count)) {
-    free(dev);
-    qd_turn_state_free(ts);
-    return -1;
-  }
   if (dev_bytes)
-    gemma4_park_turn_transfer(&e->cfg, &e->roles, stage_data, dev, kv_valid,
+    gemma4_park_turn_transfer(&e->cfg, &e->roles, stage_data, ts->device_state, kv_valid,
                               slide_start, 1);
-  ts->arch = QD_ARCH_GEMMA4;
-  ts->capacity = e->cap;
-  ts->pos = kv_valid;
-  ts->pending_id = e->history[prompt_count + gen_count - 1u];
-  ts->max_tokens = max_tokens;
-  ts->stop_count = stop_count;
-  if (stop_count)
-    memcpy(ts->stops, stops, (size_t)stop_count * sizeof *stops);
-  ts->has_sampling = sample;
-  if (sample && samp)
-    ts->sampling = *samp;
-  ts->sampler_rng = sample ? qs_rng(e->sampler) : 0;
   ts->extra_written = e->written;
-  ts->reuse = (uint32_t)q->reuse;
-  memcpy(ts->stats_mtp, r->mtp, sizeof ts->stats_mtp);
-  memcpy(ts->stats_copy, r->copy, sizeof ts->stats_copy);
-  ts->first_id_s = first_id_s;
-  ts->decode_gpu_s = decode_gpu_s;
-  ts->device_state = dev;
-  ts->device_bytes = (size_t)dev_bytes;
   if (!slide_start)
     qd_turn_save_logits(ts, q->turn_max_bytes, e->saved_count, e->saved_token,
                         e->saved, e->cfg.vocab);

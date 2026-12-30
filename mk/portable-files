@@ -476,6 +476,7 @@ src/gguf_read.c
 src/gguf_read.h
 src/qwen4_ple.c
 mk/qwen4_exp.mk
+src/qwen4_exp.c
 src/qwen4_exp_graph.h
 src/qwen4_exp_graph.c
 src/plan_qwen4_exp.c
@@ -676,6 +677,8 @@ src/nemotron_h.c
 src/qwen35.c
 src/row_engine.c
 src/row_engine.h
+mk/row_engine.mk
+tests/row_engine_test.c
 src/gemma4_draft_run.h
 src/gemma4_moe.h
 src/inkling2.h

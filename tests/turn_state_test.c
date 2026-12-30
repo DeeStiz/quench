@@ -78,7 +78,41 @@ static void optional_marks(void) {
   assert(!live && releases == 2);
 }
 
+static void capture(void) {
+  uint32_t prompt[] = {1, 2}, generated[] = {3, 4}, stops[] = {5, 6};
+  uint32_t mtp[] = {7, 8, 9, 10}, copy[] = {11, 12, 13};
+  qd_engine_sampling sampling = {.temperature = 0.7f, .seed = 17};
+  qd_turn_source src = {
+      .arch = 2, .capacity = 32, .pos = 3, .max_tokens = 8,
+      .prompt = prompt, .prompt_count = 2, .generated = generated, .gen_count = 2,
+      .stops = stops, .stop_count = 2, .sampling = &sampling, .sampler_rng = 42,
+      .copy_misses = 1, .copy_pause = 3, .reuse = 1, .mtp = mtp, .copy = copy,
+      .first_id_s = 0.25, .decode_gpu_s = 0.5,
+  };
+  uint64_t need = sizeof(qd_turn_state) + 4 * sizeof(uint32_t) + 24;
+  assert(qd_turn_fits(need, 2, 2, 16, 8));
+  assert(!qd_turn_fits(need - 1, 2, 2, 16, 8));
+  assert(!qd_turn_fits(need, 2, 2, UINT64_MAX, 1));
+  assert(!qd_turn_fits(0, 2, 2, 1, UINT64_MAX));
+  qd_turn_state *ts = qd_turn_capture(&src, 16);
+  assert(ts && ts->device_state && qd_turn_state_bytes(ts) == need - 8);
+  prompt[0] = generated[1] = stops[0] = mtp[3] = copy[2] = 0;
+  sampling.seed = 0;
+  assert(!qd_turn_state_validate(ts, 2, 32, 10));
+  assert(ts->ids[0] == 1 && ts->pending_id == 4 && ts->stops[0] == 5);
+  assert(ts->has_sampling && ts->sampling.seed == 17 && ts->sampler_rng == 42);
+  assert(ts->reuse && ts->copy_misses == 1 && ts->copy_pause == 3);
+  assert(ts->stats_mtp[3] == 10 && ts->stats_copy[2] == 13);
+  assert(ts->first_id_s == 0.25 && ts->decode_gpu_s == 0.5);
+  qd_turn_state_free(ts);
+  src.stop_count = QD_TURN_MAX_STOPS + 1;
+  assert(!qd_turn_capture(&src, 0));
+  src.stop_count = src.gen_count = 0;
+  assert(!qd_turn_capture(&src, 0));
+}
+
 int main(void) {
+  capture();
   optional_marks();
   qd_turn_state *ts = qd_turn_state_new();
   assert(ts && ts->version == QD_TURN_STATE_VERSION);

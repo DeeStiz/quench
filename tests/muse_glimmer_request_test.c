@@ -150,7 +150,7 @@ static mg15_engine *engine(int affine) {
   e->g.capacity = CAP;
   e->g.io_ids = IO, e->g.logits = LOGITS, e->g.token = TOKEN;
   e->g.layers[0].slots = CAP;
-  e->g.scratch = (qd_scratch_pool){.create = scratch_alloc_cb, .lowest_handle = 1,
+  e->g.scratch = (qd_scratch_pool){.create = stage_scratch_buffer, .lowest_handle = 1,
                                    .limit = QD_ENGINE_SCRATCH_LIMIT};
   e->chunk = e->work_rows = CHUNK;
   e->state.history = calloc(CAP, sizeof *e->state.history);
