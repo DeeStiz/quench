@@ -2,6 +2,9 @@
 #include "gemma4_table.h"
 #include "gguf.h"
 
+#ifdef __APPLE__
+#include <dispatch/dispatch.h>
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -84,15 +87,56 @@ void gemma4_table_close(gemma4_table *t) {
   memset(t, 0, sizeof *t);
 }
 
+enum { GEMMA4_TABLE_CHUNK = 32, GEMMA4_TABLE_PARALLEL = 64 };
+
+typedef struct {
+  const gemma4_table *t;
+  const uint32_t *ids;
+  uint32_t count;
+  uint8_t *const *out;
+} table_copy_job;
+
+static void copy_table_chunk(void *context, size_t c) {
+  const table_copy_job *j = context;
+  uint32_t lo = (uint32_t)(c * GEMMA4_TABLE_CHUNK);
+  uint32_t hi = lo + GEMMA4_TABLE_CHUNK < j->count ? lo + GEMMA4_TABLE_CHUNK : j->count;
+  for (int p = 0; p < GEMMA4_TABLE_PARTS; ++p) {
+    size_t stride = j->t->stride[p];
+    if (!stride)
+      continue;
+    const uint8_t *src = j->t->data[p];
+    uint8_t *dst = j->out[p];
+    for (uint32_t i = lo; i < hi; ++i) {
+      const uint32_t id = j->ids[i] == UINT32_MAX ? 0 : j->ids[i]; // <pad>
+      memcpy(dst + (size_t)i * stride, src + (size_t)id * stride, stride);
+    }
+  }
+}
+
 int gemma4_table_copy(const gemma4_table *t, const uint32_t *ids, uint32_t count,
                       uint8_t *const out[GEMMA4_TABLE_PARTS]) {
   for (uint32_t i = 0; i < count; ++i)
     if (ids[i] >= t->rows && ids[i] != UINT32_MAX)
       return -1;
-  for (int p = 0; p < GEMMA4_TABLE_PARTS; ++p)
+  if (count >= GEMMA4_TABLE_PARALLEL) {
+    table_copy_job job = {t, ids, count, out};
+    size_t chunks = (count + GEMMA4_TABLE_CHUNK - 1u) / GEMMA4_TABLE_CHUNK;
+#ifdef __APPLE__
+    dispatch_apply_f(chunks, DISPATCH_APPLY_AUTO, &job, copy_table_chunk);
+#else
+    for (size_t c = 0; c < chunks; ++c)
+      copy_table_chunk(&job, c);
+#endif
+    return 0;
+  }
+  for (int p = 0; p < GEMMA4_TABLE_PARTS; ++p) {
+    size_t stride = t->stride[p];
+    if (!stride)
+      continue;
     for (uint32_t i = 0; i < count; ++i) {
       const uint32_t id = ids[i] == UINT32_MAX ? 0 : ids[i]; // <pad>
-      memcpy(out[p] + i * t->stride[p], t->data[p] + id * t->stride[p], t->stride[p]);
+      memcpy(out[p] + (size_t)i * stride, t->data[p] + (size_t)id * stride, stride);
     }
+  }
   return 0;
 }

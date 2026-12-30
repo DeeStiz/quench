@@ -440,6 +440,19 @@ static void test_table(void) {
   assert(!gemma4_table_copy(&t, (const uint32_t[]){7, UINT32_MAX}, 2, out));
   for (int p = 0; p < 3; p++)
     assert(!memcmp(got[p], part[p] + 7 * row[p], row[p]) && !memcmp(got[p] + row[p], part[p], row[p]));
+  // Exercise the chunked/parallel copy path (>= 64 rows, non-multiple of chunk size).
+  enum { MANY = 130 };
+  uint32_t many_ids[MANY];
+  for (int i = 0; i < MANY; i++)
+    many_ids[i] = (i % 17 == 5) ? UINT32_MAX : (uint32_t)((i * 13) % VOCAB);
+  static uint8_t many_got[3][MANY * CODES];
+  uint8_t *const many_out[] = {many_got[0], many_got[1], many_got[2]};
+  assert(!gemma4_table_copy(&t, many_ids, MANY, many_out));
+  for (int p = 0; p < 3; p++)
+    for (int i = 0; i < MANY; i++) {
+      uint32_t id = many_ids[i] == UINT32_MAX ? 0 : many_ids[i];
+      assert(!memcmp(many_got[p] + (size_t)i * row[p], part[p] + (size_t)id * row[p], row[p]));
+    }
   gemma4_table_close(&t);
   gemma4_table_close(&t);
   c.layers = 3; // another width than the file's

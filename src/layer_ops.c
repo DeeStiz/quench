@@ -36,6 +36,7 @@ static const qd_signature q35_signatures[] = {
     {"q35_gdn_recur", 7, BIT(5) | BIT(6), 0},
     {"q35_gdn_prepare", 6, BIT(0) | BIT(5), 0},
     {"q35_gdn_prefill", 4, BIT(2) | BIT(3), 0},
+    {"q35_gdn_prefill_4", 4, BIT(2) | BIT(3), 0},
     {"q35_gated_rmsnorm", 4, BIT(3), 0},
     {"q35_lr_save", 3, BIT(1) | BIT(2), 0},
     {"q35_lr_down", 5, BIT(4), 0},
@@ -565,7 +566,7 @@ int qd_op_gdn_prefill(qd_graph *g, uint32_t qkv, uint32_t weights, uint32_t wind
                       uint32_t Hk, uint32_t Hv, uint32_t Dk, uint32_t Dv,
                       uint32_t K, float eps) {
   uint32_t heads = Hk & ~QD_TILED_HEADS;
-  if (rows < 64 || rows > UINT32_MAX - 31u || K != 4 || Dk != 128 || Dv != 128 ||
+  if (rows < 8 || rows > UINT32_MAX - 31u || K != 4 || Dk != 128 || Dv != 128 ||
       !heads || !Hv || Hv % heads || 2ull * heads + Hv > UINT32_MAX / (3u * 128u))
     return -1;
   uint32_t C = (2u * heads + Hv) * 128u;
@@ -575,8 +576,14 @@ int qd_op_gdn_prefill(qd_graph *g, uint32_t qkv, uint32_t weights, uint32_t wind
   // pairs of floats. Neither this buffer nor conv is saved for rollback.
   EMIT(g, "q35_gdn_prepare", B(conv, a, b, a_log, dt_bias, qkv),
        B(heads, Hv, qd_f32_bits(eps), gdn_scales(Dk)), up(2u * heads, 4), rows, 1, 128);
-  EMIT(g, "q35_gdn_prefill", B(conv, qkv, state, y), B(rows, Hk, Hv),
-       Hv, Dv / 8u, 1, 128);
+  // Eight value channels per SIMD group (q35_gdn_prefill_4) cut cross-lane
+  // shuffles and Q/K traffic once Hv is large enough to fill the GPU cores.
+  if (Hv >= 16u)
+    EMIT(g, "q35_gdn_prefill_4", B(conv, qkv, state, y), B(rows, Hk, Hv),
+         Hv, Dv / 16u, 1, 64);
+  else
+    EMIT(g, "q35_gdn_prefill", B(conv, qkv, state, y), B(rows, Hk, Hv),
+         Hv, Dv / 8u, 1, 128);
   return 0;
 }
 

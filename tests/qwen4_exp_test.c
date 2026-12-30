@@ -174,6 +174,27 @@ static void test_config_and_graph(const char *root) {
   assert(!q4x_graph_build(g, 0, 32, 1, ops, Q4X_MAX_OPS, &count));
   assert(g->cut_count == 48 && g->expert_owner && g->expert_runs);
 
+  // 5. Fused down+inject HC weight (inject_w_row == L): fuses on decode (rows < 16)
+  // and preserves staged 64-col matmul on prefill (rows >= 16).
+  for (uint32_t l = 0; l < g->c.layers; ++l) {
+    g->layer[l].attn_hc.inject_w_row = g->c.hc_lowrank;
+    g->layer[l].mlp_hc.inject_w_row = g->c.hc_lowrank;
+  }
+  assert(!q4x_graph_build(g, 0, 1, 1, ops, Q4X_MAX_OPS, &count));
+  int fused_ops = 0, unfused_inj = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    fused_ops += !strcmp(ops[i].kernel, "q4x_hc_low_inject");
+    unfused_inj += !strcmp(ops[i].kernel, "q4x_hc_inject");
+  }
+  assert(fused_ops == (int)(2u * g->c.layers) && unfused_inj == 0);
+  assert(!q4x_graph_build(g, 0, 32, 1, ops, Q4X_MAX_OPS, &count));
+  fused_ops = unfused_inj = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    fused_ops += !strcmp(ops[i].kernel, "q4x_hc_low_inject");
+    unfused_inj += !strcmp(ops[i].kernel, "q4x_hc_inject");
+  }
+  assert(fused_ops == 0 && unfused_inj == (int)(2u * g->c.layers));
+
   qd_scratch_free(&g->scratch);
   free(ops);
   free(g);

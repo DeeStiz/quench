@@ -2,6 +2,66 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## GatedDeltaNet 8-row prefill, parallel PLE copy and dropped prefill trials
+
+December 30, 2026 on the 48 GiB M5 Max against
+[`96b6c3c7`](https://github.com/DeeStiz/quench/commit/96b6c3c700bcfbcfe8011ae52c49e636773c688a).
+Thermal state remained nominal (`[0, 0]`), memory pressure normal (75–76%
+free), and swap unchanged (`6709.88 MiB` used) throughout the exclusive GPU
+window.
+
+- **Kept (`q35_gdn_prefill_4`, `src/layer_ops.{c,metal}`).** Packs eight
+  value rows per SIMD group (four lanes per channel, 32 contiguous key
+  channels per lane, `width = 64`), replacing five-stage `simd_sum` with a
+  balanced local tree plus two `simd_shuffle_xor` steps while keeping
+  `q35_gdn_recur`'s exact FMA and reduction order. `qd_op_gdn_prefill` now
+  triggers from `rows >= 8` (matching `qwen4_exp_graph.c`) and dispatches
+  `q35_gdn_prefill_4` for `Hv >= 16`. `tests/qwen35_prefill_test.py` passed
+  with 0 bitwise mismatches in `window`, `state` and `y` across `rows` 8–2,048
+  and `Hv` 1–48. Alternating GPU kernel medians (`10` timed runs after warmup):
+
+| Shape (`rows, Hk, Hv`) | `q35_gdn_prefill` | `q35_gdn_prefill_4` | Speedup |
+| --- | ---: | ---: | ---: |
+| `512, 16, 48` (Qwen3.8 27B / Qwen4-Exp) | 0.755 ms | 0.553 ms | 1.36× |
+| `2048, 16, 48` (Qwen3.8 27B / Qwen4-Exp) | 2.612 ms | 1.824 ms | 1.43× |
+| `2048, 16, 32` (Qwen3.5 9B / 35B-A3B) | 1.821 ms | 1.311 ms | 1.39× |
+| `2048, 8, 24` | 1.517 ms | 1.028 ms | 1.48× |
+| `2048, 16, 16` (Qwen3.5 0.8B / 2B / 4B) | 1.121 ms | 0.981 ms | 1.14× |
+
+  In three alternating fresh-process runs of `Qwen3.8-27B-4bit` (`2048` prompt
+  tokens, `--tokens 8 --chunk 2048 --no-autotune`), all six runs emitted
+  identical output IDs `[220, 197, 1, 317, 201, 1358, 248046, 198]` and median
+  first-ID latency improved from `2.4276 s` (`843.6 tok/s`) to `2.2857 s`
+  (`896.0 tok/s`, `1.06×`; peak footprint `15.08 GiB`).
+- **Kept (parallel `gemma4_table_copy`, `src/gemma4_table.c`).** Splits
+  per-layer embedding table copies of `>= 64` rows into 32-row chunks via
+  `dispatch_apply_f` on Apple platforms (matching `src/park_copy.c`). On a
+  65,536-row E4B-shaped table (`stride = [5376, 336, 336]`, `2048` scattered
+  rows, 15 alternating medians), CPU copy time dropped from `0.609 ms` to
+  `0.120 ms` (`5.08×`), bitwise identical.
+- **Kept (`q4x_hc_low_inject`, `src/q4x_ops.metal`, `src/qwen4_exp_graph.c`).**
+  Fuses the contiguous `[L + C]` hyper-connection `down` + `inject` matmul and
+  activations on Qwen4-Exp decode/small-verify steps (`rows < QD_STAGED_ROWS`,
+  preserving 64-column staged `down` on prefill), eliminating 192 dispatches
+  and 96 full `norm` reads per decode step. Verified 0-ULP bitwise identical
+  to `q4x_hc_low` + `q4x_hc_inject` for `rows` 1, 8 and 15.
+- **Dropped (double-buffered `exchange` + interior-tile branch in
+  `gemma_prefill` and `q35_attention_prefill`).** `tests/matrix_attention_test.py`
+  confirmed bit-matched FP64 accuracy (`0+128` rows improved 3–8%), but
+  doubling threadgroup `exchange` memory (4→8 KiB in `gemma_local_prefill`,
+  8→16 KiB in `gemma_global_prefill`, 16→32 KiB in `q35_attention_prefill`)
+  reduced M5 dynamic-cache occupancy and regressed long-context attention:
+  `+4.5%` on `gemma_local_prefill` (`6144+2048`), `+13.7–15.6%` on
+  `gemma_global_prefill` (`6144+2048` and `14336+2048`), and `+8.2–10.0%` on
+  `q35_attention_prefill` (`6144+2048` and `14336+2048`). Reverted.
+- **Dropped (32-bit `stage_affine<5/6>` unpacking in `src/staged.metal`).**
+  Replacing the compile-time-constant `ulong` shift chain with manual 32-bit
+  `lo`/`hi` splits was bitwise identical across `tests/gemma4_kernels_gpu_test.py`
+  (487 cases), flat at `2048×4096×4096` (`0.994×` q5, `0.995×` q6), `+6.7%` on
+  `q5 2048×2816×2112`, and `-25.8%` (`0.799 -> 1.076 ms`) on `q6 2048×2816×2112`
+  because Metal already lowers the constant 64-bit shifts into compact bitfield
+  extracts. Reverted.
+
 ## Coding regressions and prompt reuse
 
 December 29, 2026 on the 48 GiB M5 Max. Compared the candidate with

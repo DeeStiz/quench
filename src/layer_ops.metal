@@ -596,8 +596,8 @@ kernel void q35_conv_silu_prefill4(device const B *x, device const B *w,
     b = d;
     d = v;
   }
-  // The prompt has at least 64 rows. The next chunk needs its last
-  // three input rows, regardless of which tile finishes first.
+  // The chunk has at least 8 rows (well past the 3-row history). The next
+  // chunk needs its last three input rows, regardless of which tile finishes first.
   if (!first)
     for (uint k = 0; k < 3u; ++k)
       state[k * C + c] = x[ulong(rows - 3u + k) * C + c];
@@ -605,11 +605,26 @@ kernel void q35_conv_silu_prefill4(device const B *x, device const B *w,
 
 // Prompt-only path for 128-wide heads. Keep the four FMAs and reduction
 // order of q35_gdn_recur, including the BF16 rounding before scaling.
-static inline float q35_dot128(float4 x, float4 y) {
+static inline float q35_fma4(float4 x, float4 y) {
   float s = fma(x.x, y.x, 0.0f);
   s = fma(x.y, y.y, s);
   s = fma(x.z, y.z, s);
-  return simd_sum(fma(x.w, y.w, s));
+  return fma(x.w, y.w, s);
+}
+
+static inline float q35_dot128(float4 x, float4 y) {
+  return simd_sum(q35_fma4(x, y));
+}
+
+// Four-lane reduction matching q35_dot128's 32-lane binary tree: each lane
+// holds eight consecutive float4s (32 key channels), reduces them in a
+// balanced tree, then folds across the four-lane group.
+static inline float q35_dot32_4(float p0, float p1, float p2, float p3,
+                                float p4, float p5, float p6, float p7) {
+  float s = ((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7));
+  s += simd_shuffle_xor(s, 1u);
+  s += simd_shuffle_xor(s, 2u);
+  return s;
 }
 
 // Normalize each Q or K just once in the convolution result. SIMD group
@@ -663,6 +678,54 @@ kernel void q35_gdn_prefill(device const B4 *conv, device const float2 *gates,
   }
   st[0] = s0;
   st[32] = s1;
+}
+
+// Eight independent value channels per SIMD group (four lanes per channel,
+// 32 contiguous key channels per lane). Keeps the four-FMA and reduction
+// order of q35_gdn_recur while cutting cross-lane shuffles and reusing each
+// Q, K and gate load across eight value channels. Grid (Hv, Dv / 16, 1), width 64.
+kernel void q35_gdn_prefill_4(device const B4 *conv, device const float2 *gates,
+                              device float4 *state, device B *y,
+                              Q35_P, Q35_GROUP, Q35_SG, Q35_LANE) {
+  uint rows = p[0], Hk = p[1] & 0x7fffffffu, Hv = p[2], hv = g.x;
+  uint hk = p[1] >> 31 ? hv % Hk : hv / (Hv / Hk);
+  uint part = lane & 3u, dv = g.y * 16u + sg * 8u + (lane >> 2);
+  device float4 *st = state + (ulong(hv) * 128u + dv) * 32u + part * 8u;
+  float4 s[8];
+#pragma clang loop unroll(full)
+  for (uint j = 0; j < 8u; ++j)
+    s[j] = st[j];
+  for (uint t = 0; t < rows; ++t) {
+    device const B4 *row = conv + ulong(t) * (2u * Hk + Hv) * 32u;
+    device const B4 *qr = row + hk * 32u + part * 8u;
+    device const B4 *kr = row + (Hk + hk) * 32u + part * 8u;
+    ulong i = ulong(t) * Hv + hv;
+    float2 factors = gates[i];
+    float v = float(((device const B *)row)[(2u * Hk + hv) * 128u + dv]);
+    B4 kv[8];
+    float dp[8];
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < 8u; ++j) {
+      s[j] *= factors.x;
+      kv[j] = kr[j];
+      dp[j] = q35_fma4(s[j], float4(kv[j]));
+    }
+    float mem = q35_dot32_4(dp[0], dp[1], dp[2], dp[3],
+                            dp[4], dp[5], dp[6], dp[7]);
+    float delta = (v - mem) * factors.y;
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < 8u; ++j) {
+      s[j] = fma(float4(kv[j]), float4(delta), s[j]);
+      dp[j] = q35_fma4(s[j], float4(qr[j]));
+    }
+    float out = q35_dot32_4(dp[0], dp[1], dp[2], dp[3],
+                            dp[4], dp[5], dp[6], dp[7]);
+    if (!part)
+      y[i * 128u + dv] = B(out);
+  }
+#pragma clang loop unroll(full)
+  for (uint j = 0; j < 8u; ++j)
+    st[j] = s[j];
 }
 
 // ---- GatedDeltaNet recurrence -----------------------------------------------------

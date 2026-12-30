@@ -46,8 +46,11 @@ def gdn_prefill(dev):
     L.qd_op_gdn_prefill.restype = ct.c_int
     D, eps, failed = 128, 1e-6, 0
     # With 33 value heads one SIMD lane must prepare a second pair of gates.
-    for rows, Hk, Hv, tiled in ((64, 3, 9, False), (65, 3, 9, True), (95, 1, 1, False),
-                                (257, 2, 6, True), (2048, 16, 32, False), (97, 3, 33, False)):
+    # Hv >= 24 exercises q35_gdn_prefill_4 (8 rows/SG, 4 lanes/row); rows=8 tests the lowered floor.
+    for rows, Hk, Hv, tiled in ((8, 3, 9, False), (8, 16, 32, True), (64, 3, 9, False),
+                                (65, 3, 9, True), (95, 1, 1, False), (257, 2, 6, True),
+                                (2048, 16, 32, False), (97, 3, 33, False), (65, 16, 48, False),
+                                (257, 16, 48, True)):
         case = f"GatedDeltaNet heads={Hk}/{Hv} rows={rows} tiled={tiled}"
         heads = Hk | (1 << 31 if tiled else 0)
         C = (2 * Hk + Hv) * D

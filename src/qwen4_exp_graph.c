@@ -218,6 +218,7 @@ static const qd_signature k_q4x_sigs[] = {
     {"q4x_hc_low", 2, BIT(1), 0},
     {"q4x_hc_mix", 3, BIT(2), 0},
     {"q4x_hc_inject", 2, BIT(1), 0},
+    {"q4x_hc_low_inject", 3, BIT(1) | BIT(2), 0},
     {"q4x_residual_write", 4, BIT(3), 0},
     {"q4x_ple_dequant", 3, BIT(2), 0},
     {"q4x_ple_rows_bf16", 2, BIT(1), 0},
@@ -235,7 +236,8 @@ static const qd_signature k_q4x_sigs[] = {
 
 static const char *const k_q4x_kernels[] = {
     "q4x_embed_repeat",        "q4x_hc_norm",            "q4x_hc_low",
-    "q4x_hc_mix",              "q4x_hc_inject",          "q4x_residual_write",
+    "q4x_hc_mix",              "q4x_hc_inject",          "q4x_hc_low_inject",
+    "q4x_residual_write",
     "q4x_ple_dequant",         "q4x_ple_rows_bf16",      "q4x_ple_rows_q8_0",
     "q4x_ple_gate",            "q4x_ple_conv",           "q4x_ple_save_conv",
     "q4x_index_append",        "q4x_index_q_rope",       "q4x_pool_normalize_bank",
@@ -285,6 +287,26 @@ static void emit_hyper(q4x_graph *g, qd_graph *lg, const q4x_hyper *h, uint32_t 
   uint32_t norm = alloc_s(g, (uint64_t)rows * S * 2u);
   EMIT(lg, "q4x_hc_norm", BUFS(x, h->norm, norm),
        PARAMS(H, C, (uint32_t)g->norm_offset, qd_f32_bits(c->eps)), C, rows, 1, 256);
+  // On decode and small verify steps (below QD_STAGED_ROWS, where staged 64-col
+  // tiles do not apply), fuse the contiguous [L + C] down+inject projection into
+  // one read of norm and one activation/split dispatch.
+  if (h->has_inject && inject_out && rows < QD_STAGED_ROWS && h->inject_w_row == L &&
+      h->down.bits < QD_TYPE_GGML && h->inject.weight == h->down.weight &&
+      h->inject.scales == h->down.scales && h->inject.biases == h->down.biases &&
+      h->inject.bits == h->down.bits && h->inject.group == h->down.group) {
+    uint32_t both = linear(g, lg, norm, h->down, S, L + C, rows, 0, 0);
+    uint32_t low = alloc_s(g, (uint64_t)rows * L * 2u);
+    uint32_t inj = alloc_s(g, (uint64_t)rows * C * 2u);
+    EMIT(lg, "q4x_hc_low_inject", BUFS(both, low, inj), PARAMS(L, C, rows),
+         up(rows * (L + C), 256), 1, 1, 256);
+    uint32_t mix = linear(g, lg, low, h->up, L, S, rows, 0, 0);
+    uint32_t mixed = alloc_s(g, (uint64_t)rows * H * 2u);
+    EMIT(lg, "q4x_hc_mix", BUFS(mix, norm, mixed), PARAMS(H, C, rows),
+         up(rows * H, 256), 1, 1, 256);
+    *mixed_out = mixed;
+    *inject_out = inj;
+    return;
+  }
   uint32_t low_raw = linear(g, lg, norm, h->down, S, L, rows, 0, 0);
   uint32_t low = alloc_s(g, (uint64_t)rows * L * 2u);
   EMIT(lg, "q4x_hc_low", BUFS(low_raw, low), PARAMS(rows * L), up(rows * L, 256), 1, 1, 256);
