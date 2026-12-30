@@ -126,8 +126,8 @@ can't be written. The server then says so. `--dflash-max-rows 5` avoids both.
 (`copy_gram = 8`) by default, both with and without the DFlash-2 assistant.
 Without the assistant (`draft_mode: "copy"`), repeated spans ramp adaptively
 through `4 → 16 → 64 → 128` rows after full hits; up to five rows (or an
-explicit `--copy-limit` of 4 or less) stay bit-exact with plain decoding, while
-32-, 64- and 128-row bulk blocks run the BF16 prefill backbone into a 1.70 MiB
+explicit `quench-generate --copy-limit` of 4 or less) stay bit-exact with
+plain decoding, while 32-, 64- and 128-row bulk blocks run the BF16 prefill backbone into a 1.63 MiB
 staging buffer and score logits in 16-row head chunks up to the first mismatch.
 With wide DFlash-2 enabled (`dflash_max_rows >= 6`), copies require a 16-token
 verbatim match inside the prompt with at least 32 continuation rows so they only
@@ -822,10 +822,11 @@ input RMSNorm. Each addition and each normalized output still rounds to
 BF16. The final residual skips the next input norm. Both hidden-state
 taps and the standalone layer reader see the rounded residual.
 
-The engine retains one Metal dispatch list for prefill, one for a single
-row, one for prediction and seven for verification widths 2–8. After the
-previous submission finishes, it compares each kernel, grid, width and
-buffer binding. It patches changed constants in place on a match and
+The engine retains one Metal dispatch list for prefill, two that alternate
+for single rows, one for prediction, three for bulk copies (32, 64 and 128
+rows), one for the 16-row head scorer and one for each verification width
+from 2 to 16. After the previous submission finishes, it compares each
+kernel, grid, width and buffer binding. It patches changed constants in place on a match and
 replaces the entire list and barrier plan on a miss. These lists hold no
 conversation history. Closing the device releases them.
 

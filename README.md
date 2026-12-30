@@ -6,7 +6,7 @@
   </picture>
 </p>
 
-Quench runs open language models on your Mac: Qwen, Gemma, Nemotron, LFM and [others](#supported-models-and-lanes). Ask a question in the terminal, or start a server for the apps you already use, with the OpenAI or Anthropic API. Quench itself is about a 15 MB download and needs neither Python nor Xcode.
+Quench runs open language models on your Mac: Qwen, Gemma, Nemotron, LFM and [others](#supported-models-and-lanes). Ask a question in the terminal, or start a server for the apps you already use, with the OpenAI or Anthropic API. Quench itself is about a 22 MB download and needs neither Python nor Xcode.
 
 On a 48 GiB M5 Max, [Qwen3.5 4B](docs/experiments.md#short-verification-blocks-on-mlx-4-bit-weights) wrote 187 tokens per second and [Gemma 4 E2B](docs/experiments.md#short-verification-blocks-on-mlx-4-bit-weights) wrote 251 on the same 1,024-token code edit. Both used 4-bit MLX weights, a warm model and no drafts.
 

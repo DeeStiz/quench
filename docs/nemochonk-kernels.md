@@ -4,7 +4,7 @@ Companion to [nemochonk.md](nemochonk.md) and [nemochonk-studies.md](nemochonk-s
 
 ## Expert layout
 
-The converter tests on `chore/cloud-setup` (`tests/nemochonk_convert_test.py`) pin affine codes as one LSB-first bit stream per row in little-endian `uint32` words, so 3-bit codes cross words. A Metal spike on synthetic experts checked that this layout decodes well before any converter is written. It is not wired into the engine.
+The [converter tests](../tests/nemochonk_convert_test.py) pin affine codes as one LSB-first bit stream per row in little-endian `uint32` words, so 3-bit codes cross words. A Metal spike on synthetic experts checked that this layout decodes well before the converter was written. The spike itself is not wired into the engine.
 
 - `tools/nemochonk_expert_layout.py` writes one layer of 512 synthetic experts at 2, 3 and 4 bits: random codes, BF16 scales and biases per 128 codes. It also writes a float64 numpy reference and a hash of every dequantised value.
 - `tools/nemochonk_expert_layout.m` and `.metal` run the latent expert path for the selected experts: up 768 → 4,096, `relu(16 tanh(x/16))²`, then down 4,096 → 768.
@@ -73,7 +73,7 @@ Step 2 of [Next: Metal](nemochonk.md#next-metal). These are the kernels and the 
 
 | Kernel | Work | Grid |
 | --- | --- | --- |
-| `q35_affine_linear` (reused) | q, k and v (q4g64) into one `[rows, 16,896]` buffer; decay and beta (q8g64) into `[rows, 96]`; output gate z (q4g64); `wo` (q4g64) | Qwen3.5's |
+| `q35_affine_linear`, or `q35_affine_rows_q4` and `_q8` from 8 rows (reused) | q, k and v (q4g64) into one `[rows, 16,896]` buffer; decay and beta (q8g64) into `[rows, 96]`; output gate z (q4g64); `wo` (q4g64) | Qwen3.5's |
 | `ncg_conv` | causal depthwise conv of width 4 over the 16,896 channels, then SiLU, rounded once to BF16. The window is BF16 `[3, C]`, read and written in place. Optional per-row window checkpoints. | one thread per channel |
 | `ncg_prefill` | the chunked recurrence for any number of rows. Each step stages 8 tokens of normalised q, k₀–k₂ and their gates in threadgroup memory. Simdgroup v normalises vector v once for the threadgroup's 16 value rows, then each row scans the chunk. | (24 heads, Dv / 16), 128 threads |
 | `ncg_decode` | the same recurrence for 1–8 rows (decode, or a draft batch) without threadgroup memory. Optional per-row F32 state checkpoints. | (24, Dv / 4), 32 threads |
@@ -146,7 +146,7 @@ A throwaway CPU emulation of that rounding (numpy over the packed codes; not com
 
 - **Converter.** Write `wq|wk|wv` as one q4g64 matrix and `w_decay|w_beta` as one q8g64 matrix. That saves dispatches and the planner's barriers between range writes to one buffer. Also `cat(q_conv1d, k_conv1d, v_conv1d)` as BF16 `[16,896, 4]`, `o_norm` as BF16, and `A_log` and `dt_bias` as F32.
 - **Wiring.** The block input is `rmsnorm(read(streams))` in BF16, and the output goes to the stream writer (step 5).
-- **Memory plan.** `src/plan_mistral5.c` already counts the state and the qkv, conv and y scratch. Add z, gates and normed (about 6 KiB per row) and the verify checkpoints above.
+- **Memory plan.** `src/plan_mistral5.c` counts the state, the verify checkpoints above and, through `nk_take_scratch`, all scratch including z, gates and normed (about 6 KiB per row).
 - **Rollback and prefix reuse.** Capture on verify and restore on rejection. Prefix reuse or parking must save the 27 MiB of state and conv window.
 - **Prefill grid.** The prefill kernel uses 96 threadgroups. Measure it at long chunks before any speed work.
 
@@ -158,7 +158,7 @@ Step 3 of [Next: Metal](nemochonk.md#next-metal). These are the kernels and Meta
 
 | Op | Work | Grid |
 | --- | --- | --- |
-| `q35_affine_linear` (reused) | `wq` into `[rows, 4,096]`; `wk` and `wv` straight into the K and V caches at row `pos0`; indexer `wk` into `[rows, 128]`; on the indexer path, `wq_b` and `weights_proj` (q8g64); `wo` | Qwen3.5's |
+| `q35_affine_linear`, or `q35_affine_rows_q4` and `_q8` from 8 rows (reused) | `wq` into `[rows, 4,096]`; `wk` and `wv` straight into the K and V caches at row `pos0`; indexer `wk` into `[rows, 128]`; on the indexer path, `wq_b` and `weights_proj` (q8g64); `wo` | Qwen3.5's |
 | `nca_index_key` | LayerNorm with bias of the 128-wide key, then FP8 E4M3 with a power-of-two scale (`2^ceil(log2(amax / 448))`) into the indexer cache | one simdgroup a row |
 | `nca_attend_tiled` | Dense and selected rows for 256 channels and up to 16 query heads sharing one KV head | one group per row, 64 threads |
 | `q35_attention` (reused) | Dense fallback for other shapes when no row sees more than `topk` keys | Qwen3.5's |
@@ -266,7 +266,7 @@ One block takes the three F32 residual streams twice: at the block input, which 
 - **3-bit tile decode.** `ncm_mm_accumulate` follows `staged_accumulate` (`src/staged.metal`). Each thread decodes 32 codes of one channel from B words with `ncm_code<B>`, which joins a code that crosses a word, so 2-, 3- and 4-bit experts share one kernel, branching once per run on the expert's width. `affine_projection` and `staged` read whole codes per word (6 bits excepted), so neither fits the 3-bit stream.
 - **Grouping.** 16-row tiles, because 5,120 slots over 512 experts average 10 rows an expert at 512 tokens. Each expert pads to whole tiles: at most `(⌈slots/16⌉ + min(E, slots))` tiles and `⌈slots/64⌉ + min(E, slots)` runs. The order of rows within an expert comes from threadgroup atomics and is not fixed. A row's result does not depend on it: the forced-routing check below gives bit-identical rows.
 - **Precision.** Gate logits, routing weights, the expert hidden layer in decode, the expert outputs and their sum are F32. Activations between kernels are BF16: `sc`, `xf`, the latent, the normed latent, the shared hidden layer, the routed and shared outputs, and the expert hidden layer in prefill. Matrix-unit kernels (`ncm_expert_mm`, `affine_staged_*`) and `q35_affine_linear` round each weight to BF16; the router and the decode experts do not.
-- **Limits.** `ncm_dims_check` takes up to 512 experts, top-k up to 16, a latent that is a multiple of 256 up to 1,024, and 1–4 streams. Matrices other than the routed experts must be q4g64 or q8g64.
+- **Limits.** `ncm_dims_check` takes up to 512 experts, top-k up to 16, a latent that is a multiple of 256 up to 1,024, and 1–4 streams. Matrices other than the routed experts must be q4g64, q8g64 or one of the packed GGUF types, and the router can also stay in BF16. MXFP4 and GGUF experts have expert kernels of their own (`ncm_expert_*_mxfp4`, `ncm_expert_*_ggml`).
 - **Ops per block.** 13 for decode (`NCM_OPS_DECODE`), 15 for prefill (`NCM_OPS_PREFILL`).
 
 ### Checks
@@ -280,7 +280,7 @@ quench-build gpu --consumers-paused -- make nemochonk-moe-gpu-test
 **Unit test.** It checks dimensions and refusals, the expert table's offsets and 16-byte alignment, the scratch sizes and grouped bounds, and the signature table against the `.metal` source. It also checks the decode and prefill op lists, their grids and parameters, and the barrier plan. It passes on Linux under `make portable-test`.
 
 **Fixture.** `tools/nemochonk_moe_fixture.py` runs the oracle on 512 IDs of mixed text (prose, code, French and German, numbers) through block 4. It captures MoE blocks 3 (after attention) and 4 (after GDP): the streams at both read points and the oracle's update with the checkpoint's weights. Then it requantises:
-- **Routed experts.** All 512 per layer, from MXFP4, by expert ID mod 3: q2g128a, q3g128c and q4g128c (the study's free affine with clip search). Real allocation comes from the knapsack later. They are packed in the expert layout described in `docs/nemochonk.md`.
+- **Routed experts.** All 512 per layer, from MXFP4, by expert ID mod 3: q2g128a, q3g128c and q4g128c (the study's free affine with clip search). Real allocation comes from the knapsack later. They are packed in the [expert layout](#expert-layout) above.
 - **Gate** q8g64. **Latent projections and shared expert** q4g64 by MLX's rule, from the BF16 source as the study's requantising policies do (FP8 qscales dropped).
 
 It reruns the oracle's own MoE pieces in `run_blocks`' order (`_read`, `rms_norm`, `_route`, `_experts`, `_dense`). The weights are dequantised exactly, as `code · scale + bias` in F32. The reader outputs are rounded to BF16 as the kernels store them. Without that rounding, 10 of 512 rows (block 3) and 17 (block 4) change their top 10.
@@ -347,7 +347,7 @@ The replays repeat the same rows, so in decode the same ten experts stay warm. E
   - Keep the block-input streams until the MoE runs. The mixer's write must go to a second stream buffer (or the shortcut read must run before the mixer).
   - The update `out` is F32 for the stream writer.
   - Decode and MTP verify (up to 8 rows) use `NCM_DECODE`, longer chunks `NCM_PREFILL`. The block has no state, so rollback needs nothing.
-- **Memory plan.** `ncm_scratch_size` gives the scratch. At a 2,048-row chunk the grouped buffers dominate: 28,672 packed rows, with a hidden layer of 224 MiB, outputs of 84 MiB and gathered latents of 42 MiB; 424 MiB in all (181 MiB at 512 rows). `src/plan_mistral5.c` should take these numbers when the adapter lands. Decode scratch at 8 rows is 2.0 MiB.
+- **Memory plan.** `ncm_scratch_size` gives the scratch. At a 2,048-row chunk the grouped buffers dominate: 28,672 packed rows, with a hidden layer of 224 MiB, outputs of 84 MiB and gathered latents of 42 MiB; 424 MiB in all (181 MiB at 512 rows). `src/plan_mistral5.c` counts them through the engine's own requests (`nk_take_scratch`). Decode scratch at 8 rows is 2.0 MiB.
 
 ## Wide residual on Metal (`src/nemochonk_residual.*`)
 
@@ -357,7 +357,7 @@ Step 5 of [Next: Metal](nemochonk.md#next-metal). These are the residual-stream 
 
 | Op | Work | Grid |
 | --- | --- | --- |
-| `ncr_embed` | the affine embedding row (4 or 8 bits, group 64) as `fma(code, scale, bias)` in F32, copied into each of the three streams | (dim / 256, rows), 256 |
+| `ncr_embed` | the affine embedding row (4 or 8 bits, group 64) as `fma(code, scale, bias)` in F32, or the BF16 row, copied into each of the three streams | (dim / 256, rows), 256 |
 | `ncm_read_norm` (reused from the MoE) | a branch's reader: `Σ sigmoid(read_s) · stream_s`, RMSNorm times the norm weight, BF16 | (1, rows), 256 |
 | `ncr_write` | `dst_s = (1 − 0.1 · sigmoid(−retention_s)) · src_s + 2 · sigmoid(write_s) · u`, `u` BF16 or F32; `dst` may be `src` | (dim / 256, rows), 256 |
 | `ncr_readout` | the readout's read in F32 (before the final norm) and its RMSNorm in BF16, the head's input | (1, rows), 256 |

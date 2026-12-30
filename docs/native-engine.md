@@ -88,7 +88,7 @@ On the 1,015-ID prompt with 16 tokens, the loop decoded through position 1,022 a
 
 Each piece of a draft submission (rollback, fold, each guess) is saved and patched as its own graph segment and replayed into one command buffer, with a barrier between segments, so the number of saved variants stays small. On December 8, 2026, five alternating fresh-process pairs per prompt compared this two-submission loop with the previous one (PR [#53](https://github.com/DeeStiz/quench/commit/dd4524f9a1b04753b53659d5eef46bca85d96aac)), in the batched configuration below (depth 2, 32,768-ID draft vocabulary, 64 tokens, chunk 8). Median rates were 182.2 against 178.5 tok/s for coding (5 of 5 pairs) and 181.7 against 177.4 for reasoning (4 of 5 pairs). All 20 runs emitted the expected IDs with unchanged acceptance, nominal thermal state, no swap-outs and the same 0.683 GiB peak footprint. GPU time stayed at about 5.0 ms per token; commit-to-GPU-start plus GPU-end-to-wake fell from about 0.27 to 0.13 ms per token. The memory-pressure guard rejected three runs, which were repeated. If a guess's logits are nonfinite, the chained guesses after it read an out-of-range embedding row before the loop detects the bad token and ends the session, which is also where Python stops. With the full vocabulary that read lands one row past the embedding table, so the session may end with a Metal dispatch failure instead.
 
-Native head and trunk positions must stay within 1,048,576. `tests/reference/reference_generate.py` uses the C loop for `--mtp 1` to `3` when the whole request fits, unless `--full-mtp-history`, a diagnostic flag or `--python-decode` is set; otherwise Python runs every block. The JSON `mtp` stats have the same fields as the Python loop.
+Native head and trunk positions must stay within 1,048,576. `tests/reference/reference_generate.py` uses the C loop for `--mtp 1` to `3` when the whole request fits, unless a diagnostic flag or `--python-decode` is set; otherwise Python runs every block. The JSON `mtp` stats have the same fields as the Python loop.
 
 The first port (PR [#52](https://github.com/DeeStiz/quench/commit/c2a10a3123f85b3649f199861eaf988d50b3c3b4)) kept the Python submission pattern, with every guess and every verified row a separate round trip; with single-row verification it could not beat plain decode. On December 8, 2026, three alternating fresh-process rounds on the Japan prompt (`--chunk 4`, 64 tokens, oMLX prefill schedule, depth 2, full draft vocabulary, 32 of 62 guesses accepted) measured:
 
@@ -209,7 +209,7 @@ All three pass. Every greedy disagreement fell where oMLX's top two logits were 
 
 ### The C graph above 8 rows
 
-`qd_model_max_rows`, called before `qd_prepare`, sets the largest prefill chunk, up to 2,048 rows (`QD_MAX_CHUNK`). A model that owns its state sizes the I/O roles and `ple.packed` for that chunk; bound roles must hold each chunk. The decoder sizes its PLE row reads for that chunk too. It primes the draft head eight rows at a time, because the head folds at most eight rows. Above 8 rows, the hyper-connections, DeltaNet, attention, MoE and PLE follow `Stage`:
+`qd_model_max_rows`, called before `qd_prepare`, sets the largest prefill chunk, up to 2,048 rows (`QD_MAX_CHUNK`). A model that owns its state sizes the I/O roles and `ple.packed` for that chunk; bound roles must hold each chunk. The decoder sizes its PLE row reads for that chunk too. It primes the draft head with the whole chunk in one fold above 8 rows, or eight rows at a time with `--prime-parts`. Above 8 rows, the hyper-connections, DeltaNet, attention, MoE and PLE follow `Stage`:
 
 - Linear projections choose kernels in the same order (`linear_large`).
 - Hyper-connections use `hc_merge_norm` (or `hc_norm` without an incoming write), `hc_low`, `hc_up_combine` for the 8-bit up projection (else the projection and `hc_combine`) and the Q8 injection.
@@ -403,6 +403,10 @@ IDs that is about to be overwritten and has prefill logits. The state,
 scores, IDs and index tail must fit the remaining parking budget. To fit
 another continuation, Quench may reclaim these optional snapshots before
 evicting a conversation. A request in the middle of a restore pins its slot.
+
+A request [paused by `--preempt`](server.md#pausing-a-running-generation) takes
+its prompt snapshot along when that fits `--preempt-max-gib`, and gets it back
+on resume. An exact retry can then still restore the prompt.
 
 A full prompt match restores the prefix and runs generation again, including
 sampling and streaming callbacks. If the optional copy of prefill scores could

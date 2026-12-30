@@ -15,6 +15,7 @@
 | `quench serve MODEL` | Starts the [server](server.md) with suitable settings |
 | `quench optimize MODEL --workload NAME` | Prints a [memory-checked server command](#plan-for-a-workload) for coding, chat, long context or Lean |
 | `quench check MODEL` | Shows a model's [memory use](memory-planning.md), suggested context and longest context |
+| `quench check --kernels` | [Checks Metal tile products](hardware.md#check-metal-kernels) without loading a model |
 | `quench qualify --report` | [Check Metal kernels](hardware.md#check-metal-kernels) without a model in a local JSON report |
 | `quench diagnose MODEL --report` | [Check kernels and compare chunks](#diagnose-a-model) in a local JSON report |
 | `quench bench MODEL` | [Measures](#measure-a-model) a model's speed, checks its output and prints a report to paste |
@@ -126,7 +127,7 @@ applies separately during calibration.
 
 ### Choose a model for coding
 
-Use the 0.5.0 source build to compare local models and quantizations. Calibrate each checkpoint at
+Use Quench 0.5.0 or newer to compare local models and quantizations. Calibrate each checkpoint at
 the context you expect to serve. This is an offline experiment. It needs
 Python 3.15 and the matching Quench build. Start with the dry run, which
 opens no model. On a Mac with the build router, reserve an
@@ -267,7 +268,7 @@ went unused, branch save points, engine reloads and pressure evictions.
 The matching prefix can come from any cached conversation. The field
 comparison uses adjacent requests, which may come from different clients.
 A change can leave the rendered prompt identical, especially with
-[`--stable-tool-context`](server-api.md). Cancelled requests may have
+[`--stable-tool-context`](server-api.md#experimental-stable-tool-context). Cancelled requests may have
 processed only part of the uncached suffix.
 
 A recording holds every chat that one server run answered. `quench replay` sends them again to a new server with the same options and compares the replies token by token. Use it to find where an agent's session went another way, or to check a new Quench version, a setting or a changed prompt on the same requests.

@@ -16,10 +16,10 @@ Nothing is uploaded by any of these. A later commit that changes a program or a 
 
 ## Publish
 
-Tag the commit that the archive was built from. `quench --version` prints it.
+Tag the commit that the archive was built from. `quench --version` prints it. With tag signing on, `git tag` fails without a message, so pass one with `-m`.
 
 ```sh
-git tag v0.5.0 COMMIT
+git tag -m "Quench 0.5.0" v0.5.0 COMMIT
 git push origin v0.5.0
 gh release create v0.5.0 -R DeeStiz/quench --verify-tag --title "Quench 0.5.0" --notes-file build/release/notes.md \
   build/release/quench-v0.5.0-macos-arm64.tar.gz build/release/quench-v0.5.0-macos-arm64.tar.gz.sha256 \

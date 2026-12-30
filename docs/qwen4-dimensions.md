@@ -37,7 +37,7 @@ The validator accepts 2 to 48 layers (`Q4_MIN_LAYERS`, `Q4_MAX_LAYERS`). The upp
 | Binding table, 4,095 names (`TABLE / 2`) | `qd_bind` | 2,696 weights, plus state and I/O roles | 3,214 weights, plus roles | about 53 layers: a layer adds 65 weights and 8 or 9 roles |
 | Per-layer arrays, 64 | `MAX_LAYERS` in the builder | 40 | 48 | 64 |
 | DFlash2 tap mask, 64 bits | `src/dflash_check.c` | taps up to 39 | taps up to 39 | 64 |
-| Op buffer, 4,096 ops (`QD_MAX_OPS`) | the decode loop | 1,676 affine, 2,108 trellis (with DFlash2, the larger form) | 2,006 affine, 2,524 trellis | about 78 layers (trellis adds 52 ops a layer) |
+| Op buffer, 12,288 ops (`QD_MAX_OPS`) | the decode loop | 1,676 affine, 2,108 trellis (with DFlash2, the larger form) | 2,006 affine, 2,524 trellis | not at 48: near position 1,048,576 the largest model needs [about 8,500](experiments.md#december-28-2026-contexts-of-1048576-positions), because long prompts score attention blocks in up to 64 bands a layer |
 | Parking tables | `Q4_STATE_PARTS`, `Q4_CACHE_PARTS` | sized by `Q4_MAX_LAYERS` | | follows the constant |
 
 To go past 48, raise `TABLE` (a power of two; the hash is by name, so lookups do not change), then `Q4_MAX_LAYERS`, and rerun the graph test, which fails if the largest model no longer fits. The trace harness `tests/trace_graph.c` records 40 layer boundaries and refuses any other count.

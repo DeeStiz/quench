@@ -108,7 +108,7 @@ All runs used a 48 GiB M5 Max (40-core GPU, 614 GB/s), fresh process per run, se
 
 When started with `--video-model ltx-2.5="$HOME/models/LTX-2.5"`, [`quench-server`](server.md) validates the checkpoint at startup and runs `build/quench-media` as an isolated child process on `QL_LANE_VIDEO` (guaranteeing 100% GPU memory release on exit and prepending `/opt/homebrew/bin:/usr/local/bin` to `PATH` so `ffmpeg` muxing succeeds under macOS `launchd`).
 
-- **Defaults & quality presets:** Defaults to `768×512`, `seconds: 2`, and `quality: "balanced"` (`mlx-q6` when packed; full-res single-stage at `<= 512×512`, two-stage above `512`). Use `"quality": "fast"` (`mlx-q4` two-stage) or `"quality": "high"` (`mlx-q6` single-stage full-res), or override `"sampler"` and `"two_stage"` directly.
+- **Defaults & quality presets:** Defaults to `768×512`, `seconds: 2`, and `quality: "balanced"` (`mlx-q6` when packed; full-res single-stage at `<= 512×512`, two-stage above `512`). The presets use two stages only when the upscaler is installed, the width and height are multiples of 64 and the sampler is not `sd`; otherwise they run single-stage. If the preferred `mlx-q6` or `mlx-q4` file is missing, they use the other one, then `auto`. Use `"quality": "fast"` (`mlx-q4` two-stage) or `"quality": "high"` (`mlx-q6` single-stage full-res), or override `"sampler"` and `"two_stage"` directly.
 - **Image-to-Video (`image_b64` & `init_image`):** `"image_b64"` accepts PNG/JPEG/HEIC (or `data:image/...;base64,...`) of up to 16,384 pixels a side and 50 megapixels and normalizes EXIF orientation, aspect-ratio center-crop, and resize to exact `W×H` via CoreGraphics/ImageIO before invoking `--image`. `"init_image": "flux2-klein"` (or `true`, with optional `"image_prompt"`, `"image_seed"`, `"return_first_frame": true`) renders frame 0 on `QL_LANE_IMAGE` and animates it on `QL_LANE_VIDEO` in a single request.
 - **Verified on December 16, 2026 (`tests/video_i2v_test.py`, 48 GiB M5 Max):** One-shot `init_image: "flux2-klein"` → `ltx-2.5` (`768×512`, `2 s`, `quality: "high"`, `mlx-q6` single-stage) took `5.77 s` first frame + `41.03 s` video (`47.49 s` wall, verified `768×512` PNG + H.264 24 fps / 48 kHz stereo AAC MP4); explicit `512×512` data-URI `image_b64` → `768×512` crop (`balanced` preset, raw MP4) completed in `40.21 s`.
 
@@ -253,11 +253,11 @@ tools/build_media_backend.sh --m5
 make build/quench-media-m5
 ```
 
-Use `build/quench-media-m5` with the same LTX arguments and GPU isolation as above. Return to `build/quench-media` for the standard kernel. The installer patches an export of [ggml 5db9ef67](https://github.com/leejet/ggml/tree/5db9ef67837ac4595b7d1470ef8070bf6c69b0f3) and installs under `~/.local/share/quench/sd-bb5af6a8-m5`. For custom paths, set `SD_M5_PREFIX` for both commands and keep it separate from `SD_PREFIX`. The patch affects the library's tensor matrix multiplies, including those outside diffusion. Only LTX on M5 Max was measured. Keep using the standard build for FLUX.3 and other hardware.
+Use `build/quench-media-m5` with the same LTX arguments and GPU isolation as above. The kernel is in the `stable-diffusion.cpp` library, so add `--sampler sd` when packed MLX weights are installed. Otherwise sampling runs in MLX and does not use it. Return to `build/quench-media` for the standard kernel. The installer patches an export of [ggml 5db9ef67](https://github.com/leejet/ggml/tree/5db9ef67837ac4595b7d1470ef8070bf6c69b0f3) and installs under `~/.local/share/quench/sd-bb5af6a8-m5`. For custom paths, set `SD_M5_PREFIX` for both commands and keep it separate from `SD_PREFIX`. The patch affects the library's tensor matrix multiplies, including those outside diffusion. Only LTX on M5 Max was measured. Keep using the standard build for FLUX.3 and other hardware.
 
 The [Metal change](../tools/ggml-m5.patch) uses a 64 × 128 output tile for large matrices. Each group stages 64 K values per row instead of 32, writes four values together and synchronizes half as often for full tiles. Half-precision scratch space rises from 4 to 8 KiB per threadgroup on large tiles. Short projections use 2 KiB. The last tile skips reads past K and retains the original scalar path for partial dense inputs. All eight joint video and audio evaluations run.
 
-Capture stderr from each executable in a separate log. The default decoder path prints one provider timing per step. Step 1 can include bringing mapped weights into memory. Steps 2–8 help isolate repeated computation. Use the full command time to judge user-visible speed. Check each pair on CPU with
+Capture stderr from each executable in a separate log. With `--sampler sd`, the provider prints one timing per step. Step 1 can include bringing mapped weights into memory. Steps 2–8 help isolate repeated computation. Use the full command time to judge user-visible speed. Check each pair on CPU with
 
 ```sh
 python3.15 tests/ltx_compare.py base.mp4 m5.mp4 --step-logs base.log m5.log
@@ -332,7 +332,7 @@ For a single clip the sampling context closes before MLX opens the VAE. [Batches
 
 ### Reproduce a comparison
 
-Build with `make media-test`. In separate approved windows, run the same command twice with fresh filenames, adding `--reference-decoder` to the baseline. Use a fresh process each time. Include `/usr/bin/time -l` **inside** the GPU wrapper to measure the command through MP4 publication. Compare the files on CPU.
+Build with `make media-test`. In separate approved windows, run the same command twice with fresh filenames, adding `--reference-decoder` to the baseline. When packed MLX weights are installed, add `--sampler sd` to the candidate so that both runs use the same sampler and audio decoder. The two options cannot be combined in one command. Use a fresh process each time. Include `/usr/bin/time -l` **inside** the GPU wrapper to measure the command through MP4 publication. Compare the files on CPU.
 
 ```sh
 python3.15 tests/media_verify.py candidate.mp4 1
