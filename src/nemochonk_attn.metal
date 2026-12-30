@@ -10,11 +10,7 @@
 // power-of-two F32 scale per position, params.json's dsa.fp8_indexer.
 // Activations between kernels are BF16; everything inside a kernel is F32.
 // Parameters are eight words at buffer(15).
-#include <metal_simdgroup>
-#include <metal_stdlib>
-using namespace metal;
-
-typedef bfloat B;
+#include "sparse_indexed_attn.h"
 
 #define NCA_P constant uint *p [[buffer(15)]]
 #define NCA_GROUP uint3 g [[threadgroup_position_in_grid]]
@@ -33,6 +29,15 @@ static inline float nca_fp8_decode(uint c) {
   float v = e ? ldexp(1.0f + float(m) * 0.125f, int(e) - 7)
               : float(m) * 0.001953125f;
   return (c & 128u) ? -v : v;
+}
+
+// Every finite E4M3 code is exact in BF16 (8-bit exponent, 7-bit mantissa).
+static inline B nca_fp8_to_bf16(uint c) {
+  uint e = (c >> 3) & 15u, m = c & 7u;
+  if (e)
+    return as_type<B>(ushort(((c & 0x80u) << 8) | ((e + 120u) << 7) | (m << 4)));
+  float v = float(m) * 0.001953125f;
+  return B((c & 0x80u) ? -v : v);
 }
 
 // Round to nearest even, saturating at 448 (the caller's values are already
@@ -200,6 +205,121 @@ kernel void nca_index_score(device const B *q, device const B *wt,
     nca_score_impl<4>(q, wt, keys, scales, scores, p, g, sg, lane);
   else
     nca_score_impl<0>(q, wt, keys, scales, scores, p, g, sg, lane);
+}
+
+// Matrix-unit tiled 4-head indexer scoring: 16 query rows x 32 keys per
+// threadgroup (4 SIMD groups x 4 query rows x 4 heads = 16x32x16 tiles).
+// Decodes the 32 FP8 keys once into 8 KiB of threadgroup BF16 memory (exact
+// for every finite E4M3 code), reduces the 4 heads in registers via two
+// simd_shuffle_xor steps, and multiplies by the positive power-of-two key
+// scale after ReLU. Strictly upper-triangular tiles exit early with -inf.
+// p: pos0, band_rows, keys (L), Hi (4), scale_bits, w_row, first_row.
+// Grid ((keys + 31) / 32, (band_rows + 15) / 16, 1), width 128.
+kernel void nca_index_score_tiled(device const B *q, device const B *wt,
+                                  device const uchar *keys,
+                                  device const float *scales,
+                                  device float *scores, NCA_P, NCA_GROUP,
+                                  NCA_TID, NCA_SG, NCA_LANE) {
+  uint pos0 = p[0], band_rows = p[1], L = p[2], first_row = p[6];
+  uint r_tg = g.y * 16u, k_base = g.x * 32u;
+  uint last_row_in_tg = first_row + min(r_tg + 15u, band_rows - 1u);
+  uint max_causal = pos0 + last_row_in_tg;
+  if (k_base > max_causal) {
+    uint rows_here = min(16u, band_rows - r_tg);
+    uint cols_here = min(32u, L - k_base);
+    for (uint idx = tid; idx < rows_here * cols_here; idx += 128u) {
+      uint r = idx / cols_here, c = idx % cols_here;
+      scores[ulong(r_tg + r) * L + k_base + c] = -INFINITY;
+    }
+    return;
+  }
+
+  threadgroup B ktile[32][128];
+  threadgroup float kscale[32];
+  uint valid_k = min(L, max_causal + 1u);
+  uint k_idx = tid >> 2, chunk = tid & 3u;
+  if (k_base + k_idx < valid_k) {
+    device const uchar4 *src =
+        (device const uchar4 *)(keys + ulong(k_base + k_idx) * NCA_DI + chunk * 32u);
+    threadgroup B4 *dst = (threadgroup B4 *)(&ktile[k_idx][chunk * 32u]);
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < 8u; ++j) {
+      uchar4 b = src[j];
+      dst[j] = B4(nca_fp8_to_bf16(b[0]), nca_fp8_to_bf16(b[1]),
+                  nca_fp8_to_bf16(b[2]), nca_fp8_to_bf16(b[3]));
+    }
+    if (chunk == 0u)
+      kscale[k_idx] = scales[k_base + k_idx];
+  } else {
+    threadgroup B4 *dst = (threadgroup B4 *)(&ktile[k_idx][chunk * 32u]);
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < 8u; ++j)
+      dst[j] = B4(B(0.0f));
+    if (chunk == 0u)
+      kscale[k_idx] = 0.0f;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  uint r_base = r_tg + sg * 4u;
+  if (r_base >= band_rows)
+    return;
+  uint2 at = kv_patch(lane);
+  uint h = at.y & 3u;
+  uint r0 = r_base + (at.y >> 2), r1 = r_base + 2u + (at.y >> 2);
+  uint sr0 = min(r0, band_rows - 1u), sr1 = min(r1, band_rows - 1u);
+  uint gr0 = first_row + sr0, gr1 = first_row + sr1;
+  device const B *q0 = q + (ulong(gr0) * 4u + h) * NCA_DI + at.x;
+  device const B *q1 = q + (ulong(gr1) * 4u + h) * NCA_DI + at.x;
+  threadgroup const B *k0 = &ktile[at.y][at.x];
+  threadgroup const B *k1 = &ktile[at.y + 8u][at.x];
+  threadgroup const B *k2 = &ktile[at.y + 16u][at.x];
+  threadgroup const B *k3 = &ktile[at.y + 24u][at.x];
+
+  F8 s[2] = {F8(0.0f), F8(0.0f)};
+#pragma clang loop unroll(full)
+  for (uint c = 0; c < NCA_DI; c += 16u)
+    kv_score_step(s[0], s[1], kv_load_dev(q0 + c, q1 + c),
+                  kv_load_tg(k0 + c, k1 + c), kv_load_tg(k2 + c, k3 + c));
+
+  float sc = as_type<float>(p[4]);
+  float w0 = float(wt[ulong(gr0) * p[5] + h]) * sc;
+  float w1 = float(wt[ulong(gr1) * p[5] + h]) * sc;
+#pragma clang loop unroll(full)
+  for (uint f = 0; f < 2u; ++f) {
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < 4u; ++j) {
+      s[f][j] = w0 * max(s[f][j], 0.0f);
+      s[f][4u + j] = w1 * max(s[f][4u + j], 0.0f);
+    }
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 8u; ++i) {
+      float v = s[f][i];
+      v += simd_shuffle_xor(v, 2u);
+      v += simd_shuffle_xor(v, 4u);
+      s[f][i] = v;
+    }
+  }
+
+  if (h == 0u) {
+    uint last0 = pos0 + gr0, last1 = pos0 + gr1;
+#pragma clang loop unroll(full)
+    for (uint f = 0; f < 2u; ++f) {
+#pragma clang loop unroll(full)
+      for (uint j = 0; j < 4u; ++j) {
+        uint col = f * 16u + at.x + j;
+        uint l = k_base + col;
+        if (l < L) {
+          float ks = kscale[col];
+          if (r0 < band_rows)
+            scores[ulong(r0) * L + l] =
+                l <= last0 ? (s[f][j] * ks + 0.0f) : -INFINITY;
+          if (r1 < band_rows)
+            scores[ulong(r1) * L + l] =
+                l <= last1 ? (s[f][4u + j] * ks + 0.0f) : -INFINITY;
+        }
+      }
+    }
+  }
 }
 
 // ---- Top-k selection ------------------------------------------------------------
@@ -374,4 +494,31 @@ kernel void nca_attend(device const B *q, device const B *k_cache,
   else
     nca_attend_impl<0>(q, k_cache, v_cache, sel, out, p, g, tid, sg, lane,
                        sm_m, sm_l, sm_acc);
+}
+
+struct NcaKeyMap {
+  device const uint *idx;
+  bool sparse;
+  inline uint operator()(uint ord) const { return sparse ? idx[ord] : ord; }
+};
+
+// Fused multi-head matrix-unit attention for MQA head_dim = 256 (up to 16
+// query heads sharing one KV head in one threadgroup). Handles both dense
+// (pos0 + row + 1 <= topk) and sparse (indexed via sel) rows identically.
+// p: pos0, rows, heads (<= 16), D (256), scale_bits, topk.
+// Grid (rows, 1, 1), width 64.
+kernel void nca_attend_tiled(device const B *q, device const B *k_cache,
+                             device const B *v_cache, device const uint *sel,
+                             device B *out, NCA_P, NCA_GROUP, NCA_SG,
+                             NCA_LANE) {
+  uint pos0 = p[0], heads = p[2], K = p[5], row = g.x;
+  float scale = as_type<float>(p[4]);
+  uint keys = pos0 + row + 1u;
+  bool sparse = keys > K;
+  uint n = sparse ? K : keys;
+  ulong q_off = ulong(row) * heads * 256ul;
+  threadgroup F8 exchange[2][64];
+  NcaKeyMap key_map = {sel + ulong(row) * K, sparse};
+  sparse_indexed_attend_256(q + q_off, k_cache, v_cache, out + q_off,
+                            heads, n, scale, sg, lane, exchange, key_map);
 }

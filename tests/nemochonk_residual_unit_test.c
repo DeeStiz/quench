@@ -368,7 +368,7 @@ static void blocks(void) {
   CHECK(ops[w2].buffers[0] == ALT && ops[w2].buffers[1] == UPD &&
         ops[w2].params[2] == 1 && ops[w2].buffers[4] == STREAMS &&
         ops[w2].buffers[2] == 26 && ops[w2].buffers[3] == 27);
-  CHECK(find(&g, "nca_attend", 0) < 0); // dense below topk
+  CHECK(find(&g, "nca_select", 0) < 0 && find(&g, "nca_attend_tiled", 0) > 0); // dense below topk
   barriers(&g);
 
   // Past the indexer threshold the attention block takes the sparse path.
@@ -376,7 +376,8 @@ static void blocks(void) {
   CHECK(ncr_emit_block(&g, &model, &b, &rs, STREAMS, 3000, 1, NCR_DECODE) == 0);
   CHECK(g.count == ncr_block_ops(&model, &b, 3000, 1, NCR_DECODE) &&
         g.count == 2 + NCA_OPS_SPARSE + NCM_OPS_DECODE + 1);
-  CHECK(find(&g, "nca_attend", 0) > 0 && find(&g, "ncm_expert_up", 0) > 0);
+  CHECK(find(&g, "nca_select", 0) > 0 && find(&g, "nca_attend_tiled", 0) > 0 &&
+        find(&g, "ncm_expert_up", 0) > 0);
 
   // GDP then MoE, decode.
   b = block(NCR_MIX_GDP, NCR_FFN_MOE);

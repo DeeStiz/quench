@@ -5,11 +5,7 @@
 // Linear projections, GatedDeltaNet, dense attention, and 512-expert SwiGLU MoE
 // reuse layer_ops.metal, step_ops.metal, staged.metal, expert_layer.metal, and
 // sparse.metal's 4-head indexer kernels unchanged.
-#include <metal_simdgroup>
-#include <metal_stdlib>
-using namespace metal;
-
-typedef bfloat B;
+#include "sparse_indexed_attn.h"
 #include "bf16_gate.h"
 #include "file_affine.h"
 #include "nvfp4.h"
@@ -332,42 +328,43 @@ kernel void q4x_pool_normalize_bank(device const B *keys, device const int *posi
   }
 }
 
+struct Q4xKeyMap {
+  device const uint *picks;
+  uint full, winners;
+  inline uint operator()(uint ord) const {
+    if (full <= 512u)
+      return ord;
+    return ord < winners * 4u ? picks[ord >> 2] * 4u + (ord & 3u)
+                              : full * 4u + (ord & 3u);
+  }
+};
+
 // Causal attention over up to 512 selected 4-token blocks (QSA) for head_dim 256,
-// any heads and kv_heads. BF16 KV cache layout: [kv_heads, cap, 256].
-// p: start, rows, cap, heads, kv_heads, scale_bits. Grid (heads, rows, 1), width 32.
+// any heads and kv_heads, via fused multi-head 16x32x16 tiles (up to 16 query
+// heads per KV head per threadgroup). BF16 KV cache layout: [kv_heads, cap, 256].
+// p: start, rows, cap, heads, kv_heads, scale_bits.
+// Grid (kv_heads * ((heads / kv_heads + 15) / 16), rows, 1), width 64.
 kernel void q4x_attn_selected_bf16(device const B *q, device const B *kc,
                                    device const B *vc, device const uint *picks,
-                                   device B *out, Q4X_P, Q4X_GROUP, Q4X_LANE) {
+                                   device B *out, Q4X_P, Q4X_GROUP, Q4X_SG,
+                                   Q4X_LANE) {
   uint start = p[0], cap = p[2], heads = p[3], kv_heads = p[4];
   float scale = as_type<float>(p[5]);
-  uint h = g.x, row = g.y, gqa = heads / kv_heads, kvh = h / gqa;
+  uint gqa = heads / kv_heads;
+  uint groups_per_kv = (gqa + 15u) / 16u;
+  uint kvh = g.x / groups_per_kv;
+  uint h_off = (g.x % groups_per_kv) * 16u;
+  uint G = min(16u, gqa - h_off);
+  uint row = g.y;
   uint end = start + row + 1u;
-  uint full = end / 4u, winners = min(full, 512u), limit = 4u * winners + (end & 3u);
-  float query[8], acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-  ulong qbase = (ulong(row) * heads + h) * 256u;
-  for (uint j = 0; j < 8u; ++j)
-    query[j] = float(q[qbase + j * 32u + lane]) * scale;
-  float peak = -INFINITY, z = 0.0f;
-  for (uint t = 0; t < limit; ++t) {
-    uint key = t;
-    if (full > 512u)
-      key = t < winners * 4u ? picks[ulong(row) * 512u + (t >> 2)] * 4u + (t & 3u)
-                             : full * 4u + (t & 3u);
-    ulong kbase = (ulong(kvh) * cap + key) * 256u;
-    float dot = 0.0f;
-    for (uint j = 0; j < 8u; ++j)
-      dot = fma(query[j], float(kc[kbase + j * 32u + lane]), dot);
-    dot = simd_sum(dot);
-    float peak2 = max(peak, dot);
-    float a = exp(peak - peak2), b = exp(dot - peak2);
-    z = z * a + b;
-    for (uint j = 0; j < 8u; ++j)
-      acc[j] = fma(float(vc[kbase + j * 32u + lane]), b, acc[j] * a);
-    peak = peak2;
-  }
-  float inv = 1.0f / z;
-  for (uint j = 0; j < 8u; ++j)
-    out[qbase + j * 32u + lane] = B(acc[j] * inv);
+  uint full = end / 4u, winners = min(full, 512u);
+  uint n = 4u * winners + (end & 3u);
+  ulong kv_off = ulong(kvh) * cap * 256ul;
+  ulong q_off = (ulong(row) * heads + kvh * gqa + h_off) * 256ul;
+  threadgroup F8 exchange[2][64];
+  Q4xKeyMap key_map = {picks + ulong(row) * 512ul, full, winners};
+  sparse_indexed_attend_256(q + q_off, kc + kv_off, vc + kv_off, out + q_off,
+                            G, n, scale, sg, lane, exchange, key_map);
 }
 
 // Same QSA selected attention over NVFP4 KV cache ([kv_heads, cap, 160] bytes).

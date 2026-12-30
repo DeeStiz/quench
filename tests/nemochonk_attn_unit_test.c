@@ -97,7 +97,7 @@ static void signatures(const char *path) {
   CHECK(n < sizeof src - 1);
   uint32_t count = 0;
   const qd_signature *table = nca_ops_signatures(&count);
-  CHECK(count == 5);
+  CHECK(count == 7);
   unsigned kernels = 0;
   for (const char *p = src; (p = strstr(p, "kernel void ")); p += 12)
     ++kernels;
@@ -186,19 +186,27 @@ static void dense(void) {
                        13) == 0);
   const char *order[] = {"q35_affine_linear", "q35_affine_linear",
                          "q35_affine_linear", "q35_affine_linear",
-                         "nca_index_key",     "q35_attention",
+                         "nca_index_key",     "nca_attend_tiled",
                          "q35_affine_linear"};
   check_order(&g, order, NCA_OPS_DENSE);
   common(ops, 100, 13);
   const qd_op *at = &ops[5];
   CHECK(at->buffers[0] == 40 && at->buffers[1] == 50 && at->buffers[2] == 51 &&
-        at->buffers[3] == 47);
-  CHECK(at->params[0] == 100 && at->params[1] == 13 && at->params[2] == 4096 &&
-        at->params[3] == 16 && at->params[4] == 1 && at->params[5] == 256 &&
-        at->params[6] == qd_f32_bits(0.0625f) && at->params[7] == 0);
+        at->buffers[3] == 46 && at->buffers[4] == 47);
+  CHECK(at->params[0] == 100 && at->params[1] == 13 && at->params[2] == 16 &&
+        at->params[3] == 256 && at->params[4] == qd_f32_bits(0.0625f) &&
+        at->params[5] == 2048 && at->groups[0] == 13 && at->groups[1] == 1 &&
+        at->width == 64);
   CHECK(ops[6].buffers[0] == 47 && ops[6].buffers[1] == 19 &&
         ops[6].buffers[4] == 2 && ops[6].params[0] == 4096 &&
         ops[6].params[1] == 3072);
+  // Shapes outside the tiled head/dim specialization keep q35_attention.
+  nca_dims wide_heads = nemochonk;
+  wide_heads.heads = 32;
+  g = graph();
+  CHECK(nca_emit_block(&g, &wide_heads, &weights, &scratch, &cache, 1, 2, 100,
+                       13) == 0);
+  CHECK(!strcmp(ops[5].kernel, "q35_attention"));
   // The last call before the indexer engages: 2,048 keys.
   g = graph();
   CHECK(nca_emit_block(&g, &nemochonk, &weights, &scratch, &cache, 1, 2, 2044,
@@ -214,8 +222,8 @@ static void sparse(void) {
                          "q35_affine_linear", "q35_affine_linear",
                          "nca_index_key",     "nca_layernorm",
                          "q35_affine_linear", "q35_affine_linear",
-                         "nca_index_score",   "nca_select",
-                         "nca_attend",        "q35_affine_linear"};
+                         "nca_index_score_tiled", "nca_select",
+                         "nca_attend_tiled",  "q35_affine_linear"};
   check_order(&g, order, NCA_OPS_SPARSE);
   common(ops, 2046, 4);
   const qd_op *ln = &ops[5];
@@ -236,7 +244,7 @@ static void sparse(void) {
         sc->params[3] == 4 && sc->params[5] == 4);
   // 128^-1/2 * 4^-1/2, as the oracle's Python double rounded once.
   CHECK(sc->params[4] == qd_f32_bits((float)0.044194173824159216));
-  CHECK(sc->groups[0] == 65 && sc->groups[1] == 4 && sc->width == 256);
+  CHECK(sc->groups[0] == 65 && sc->groups[1] == 1 && sc->width == 128);
   const qd_op *sel = &ops[9];
   CHECK(sel->buffers[0] == 45 && sel->buffers[1] == 46);
   CHECK(sel->params[0] == 2046 && sel->params[1] == 2050 &&
@@ -247,7 +255,8 @@ static void sparse(void) {
         at->buffers[3] == 46 && at->buffers[4] == 47);
   CHECK(at->params[0] == 2046 && at->params[1] == 4 && at->params[2] == 16 &&
         at->params[3] == 256 && at->params[4] == qd_f32_bits(0.0625f) &&
-        at->params[5] == 2048 && at->groups[0] == 16 && at->groups[1] == 4);
+        at->params[5] == 2048 && at->groups[0] == 4 && at->groups[1] == 1 &&
+        at->width == 64);
   // A one-row decode deep in the cache: the score grid covers every key.
   g = graph();
   CHECK(nca_emit_block(&g, &nemochonk, &weights, &scratch, &cache, 1, 2, 4000,
@@ -258,8 +267,16 @@ static void sparse(void) {
   g = graph();
   CHECK(nca_emit_attend(&g, &nemochonk, &weights, &scratch, &cache, 2, 2046,
                         4) == 0);
-  CHECK(g.count == 2 && !strcmp(ops[0].kernel, "nca_attend") &&
+  CHECK(g.count == 2 && !strcmp(ops[0].kernel, "nca_attend_tiled") &&
         !strcmp(ops[1].kernel, "q35_affine_linear"));
+  // Non-4 indexer heads and >16 query heads keep the scalar kernels.
+  nca_dims alt = nemochonk;
+  alt.heads = 32;
+  alt.index_heads = 2;
+  g = graph();
+  CHECK(nca_emit_block(&g, &alt, &weights, &scratch, &cache, 1, 2, 2046, 4) == 0);
+  CHECK(!strcmp(ops[8].kernel, "nca_index_score") &&
+        !strcmp(ops[10].kernel, "nca_attend"));
 }
 
 // A 2,048-row chunk at 131,200 positions has eight 255-row bands and an
@@ -281,7 +298,8 @@ static void score_bands(uint32_t keys, uint32_t band) {
   for (uint32_t i = 8; i < g.count - 2; i += 2) {
     const qd_op *score = &ops[i], *select = &ops[i + 1];
     uint32_t n = rows - first < band ? rows - first : band;
-    CHECK(!strcmp(score->kernel, "nca_index_score") && score->groups[1] == n &&
+    CHECK(!strcmp(score->kernel, "nca_index_score_tiled") &&
+          score->groups[1] == (n + 15u) / 16u &&
           score->params[0] == pos && score->params[1] == n && score->params[2] == keys &&
           score->params[6] == first && (uint64_t)n * keys * 4 <= bytes.scores);
     CHECK(!strcmp(select->kernel, "nca_select") && select->groups[0] == n &&
@@ -290,7 +308,7 @@ static void score_bands(uint32_t keys, uint32_t band) {
           select->buffers[1] == scratch.sel);
     first += n;
   }
-  CHECK(first == rows && ops[g.count - 2].groups[1] == rows);
+  CHECK(first == rows && ops[g.count - 2].groups[0] == rows);
 }
 
 static void refusals(void) {

@@ -2,6 +2,58 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Matrix-unit indexed sparse attention and FP8 indexer scoring
+
+December 30, 2026 on the 48 GiB M5 Max against
+[`71db0b43`](https://github.com/DeeStiz/quench/commit/71db0b43ea4a315153518b0c537b3bbb9a51a2d2).
+Thermal state remained nominal (`[0, 0]`), memory pressure normal (76–77%
+free), and swap unchanged (`6669.88 MiB` used) throughout the exclusive GPU
+window.
+
+- **Kept (`src/sparse_indexed_attn.h`, `nca_attend_tiled`, `q4x_attn_selected_bf16`).**
+  Shared multi-head indexed attention (`width = 64`, 2 SIMD groups × 128
+  channels, 4 KiB threadgroup exchange, hoisted `Q`, up to 16 query heads per
+  KV head per threadgroup, mapped onto `src/kv_tiles.h` 16×32×16 NAX / MMA /
+  portable tiles). Cuts KV reads 16× on NemoChonk (`16/1` MQA) and 12× on
+  Qwen4-Exp (`24/2` GQA) while keeping `decode == prefill` bitwise identical
+  per query row across both dense (`<= topk`) and sparse (`> topk`) rows.
+  Passed parity on both `stages.metallib` (NAX) and `stages-mma.metallib`
+  (MMA) with `max_rel <= 0.00645` (`rms_rel <= 0.00083`) vs scalar FP32
+  `nca_attend` and `max_rel <= 0.00389` vs FP64 on `q4x_attn_selected_bf16`.
+- **Kept (`nca_index_score_tiled`, `src/nemochonk_attn.{c,metal}`).**
+  Matrix-unit tiled 4-head FP8 indexer scoring (`16` query rows × `32` keys
+  per 128-thread group, 8 KiB shared BF16 key tile via exact E4M3→BF16
+  conversion, two `simd_shuffle_xor` head-sum steps, upper-triangular causal
+  early-out). Passed NAX and MMA parity within `3.5e-7` max relative error of
+  scalar `nca_index_score`, exact `-inf` causal masks, and zero `-0.0`.
+- **Alternating GPU kernel medians (`10` timed runs after warmup):**
+
+| Kernel & shape | Baseline (scalar) | Tiled (NAX) | Speedup |
+| --- | ---: | ---: | ---: |
+| `nca_attend` → `nca_attend_tiled` (`rows=64, pos0=4096`) | 0.991 ms | 0.304 ms | 3.26× |
+| `nca_attend` → `nca_attend_tiled` (`rows=512, pos0=4096`) | 6.389 ms | 0.555 ms | 11.52× |
+| `nca_attend` → `nca_attend_tiled` (`rows=2048, pos0=0`, dense) | 12.164 ms | 1.137 ms | 10.70× |
+| `nca_attend` → `nca_attend_tiled` (`rows=2048, pos0=4096`, sparse) | 25.645 ms | 2.020 ms | 12.70× |
+| `nca_index_score` → `nca_index_score_tiled` (`rows=64, keys=4160`) | 0.235 ms | 0.134 ms | 1.76× |
+| `nca_index_score` → `nca_index_score_tiled` (`rows=512, keys=4608`) | 1.128 ms | 0.220 ms | 5.14× |
+| `nca_index_score` → `nca_index_score_tiled` (`rows=512, keys=16896`) | 3.844 ms | 0.412 ms | 9.34× |
+| `q4x_attn_selected_bf16` (`H=24/2, rows=1, start=4096`) | 0.948 ms | 0.880 ms | 1.08× |
+| `q4x_attn_selected_bf16` (`H=24/2, rows=64, start=4096`) | 1.563 ms | 0.840 ms | 1.86× |
+| `q4x_attn_selected_bf16` (`H=24/2, rows=512, start=4096`) | 9.116 ms | 1.113 ms | 8.19× |
+| `q4x_attn_selected_bf16` (`H=24/2, rows=2048, start=4096`) | 34.686 ms | 3.851 ms | 9.01× |
+
+- **End-to-end `NemoChonk-95B-A7B-KS33mg-quench`** (`3072` prompt tokens =
+  `2048` dense + `1024` sparse, `--tokens 16 --chunk 2048 --expert-memory 16 --no-autotune`,
+  alternating fresh processes, peak footprint `16.70 GiB`): median first-ID
+  latency improved from `3.4118 s` (`900.7 tok/s`) to `3.3298 s` (`922.6 tok/s`,
+  `1.025×`; sparse chunk 1 `0.907 s → 0.826 s`, `1.10×`) and decode went from
+  `55.42` to `55.92 tok/s` (`1.009×`, despite the isolated `rows=1` kernel
+  being `0.219 → 0.275 ms`, because 16× lower KV traffic leaves more weights
+  hot in SLC). Because matrix-unit `matmul2d` + `half` softmax rounds
+  differently from scalar `nca_attend` (`rms_rel <= 0.00083`), one greedy token
+  out of 16 differed on the synthetic prompt (`1050` vs `1049` at index 3; all
+  other 15 tokens matched identically across both orders).
+
 ## GatedDeltaNet 8-row prefill, parallel PLE copy and dropped prefill trials
 
 December 30, 2026 on the 48 GiB M5 Max against
