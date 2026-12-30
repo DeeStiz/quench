@@ -6,7 +6,7 @@
 
 #include <stdint.h>
 
-#define QD_REPAIR_SUITE "6e6c508eb6e91008e56744b426099577413c80c1f7639bf59fa02c32dff09ced"
+#define QD_REPAIR_SUITE "34f46bd9637c2865636d67c980f8ff041b5f57a63d81a341dcac7020cd2a0f25"
 
 int qd_coding_flags(qd_arch arch, const char **args, int n);
 int qd_coding_calibration(const char *model, uint32_t capacity, const char *reasoning,

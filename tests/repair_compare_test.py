@@ -64,6 +64,26 @@ class RepairComparison(unittest.TestCase):
                 row["passed"] = False
         self.assertIsNone(self.cli(0)["B"]["seconds_per_success"])
 
+    def test_extended_requires_every_task_and_matches_suite_selection(self):
+        short = copy.deepcopy(self.runs[0])
+        for run in self.runs:
+            run["extended"] = True
+            run["rows"] = [dict(run["rows"][0], case=name, split=task.split,
+                                prompt_tokens=100, cached_tokens=20, footprint_bytes=2500,
+                                turns=[dict(first_token_s=.25, first_visible_s=None)])
+                           for name, task in compare.EXTENDED_TASKS.items()]
+        result = self.cli(0)
+        self.assertEqual(result["A"]["tasks"], 50)
+        self.assertEqual(result["A"]["mean_first_token_s"], .25)
+        self.assertIsNone(result["A"]["mean_first_visible_s"])
+        self.assertEqual(result["A"]["cached_tokens"], 1000)
+        self.assertEqual(result["A"]["peak_endpoint_bytes"], 2500)
+        self.runs[0]["rows"][0]["cached_tokens"] = None
+        self.assertIsNone(self.cli(0)["A"]["cached_tokens"])
+        self.cli(2, "--reference", runs=[short, *self.runs[1:]])
+        self.runs[3]["rows"].pop()
+        self.cli(2)
+
     def test_reference_is_descriptive_only(self):
         for run in self.runs:
             run["prefix_sha256"] = "b"*64
@@ -99,6 +119,34 @@ class RepairComparison(unittest.TestCase):
         self.cli(2, paths=self.paths[:2] * 2)
         self.runs[2] = dict(self.runs[0], engine="relabeled")
         self.cli(2, "--reference")
+
+    def test_private_recordings_check_full_ids_and_prompt_hashes(self):
+        paths = [p.with_suffix(".jsonl") for p in self.paths]
+        turn = dict(request=dict(tools=[]), prompt_tokens=7, prompt_hash="a"*16,
+                    output=[1, 5, 2], finish="stop")
+        warm = dict(turn, request=dict(max_tokens=8))
+        records = [dict(quench_recording=1), dict(model={}), dict(turn=warm)] + [dict(turn=turn)] * 4
+
+        def save(path, items):
+            path.write_text("".join(json.dumps(item) + "\n" for item in items))
+
+        for index, (path, run) in enumerate(zip(paths, self.runs)):
+            save(path, records)
+            for row in run["rows"]:
+                row.update(tokens=3, turns=[dict(first_token_s=.01 * (index + 1), response=dict(
+                    usage=dict(prompt_tokens=7, completion_tokens=3),
+                    choices=[dict(finish_reason="stop")]))])
+        flags = ["--recordings", *map(str, paths)]
+        self.assertIsNone(self.cli(0, *flags)["pairs"][1]["first_mismatch"])
+        self.cli(2, "--reference", *flags)
+        for change in (dict(output=[1, 6, 2]), dict(prompt_hash="b"*16)):
+            save(paths[3], records[:-1] + [dict(turn=dict(turn, **change))])
+            self.assertEqual(self.cli(1, *flags)["pairs"][1]["first_mismatch"], 4)
+        for change in (dict(output=[1, True, 2]), dict(prompt_tokens=8), dict(finish="length")):
+            save(paths[0], records[:-1] + [dict(turn=dict(turn, **change))])
+            self.cli(2, *flags)
+        save(paths[0], records[:-1])
+        self.cli(2, *flags)
 
 
 if __name__ == "__main__":

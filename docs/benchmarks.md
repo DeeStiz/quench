@@ -2030,6 +2030,16 @@ change rounding.
 
 ## Competitive regression checks
 
+For changes to coding, tools or prompt reuse, run the [25 graded
+repairs](evaluation.md#graded-file-repairs) with `--extended --stream`
+on both builds in both orders. Add a matched `--history` run when
+changing prefix handling. Compare with `tools/repair_compare.py` and
+investigate any lost pass or a slowdown above 5% at unchanged outcomes.
+Record output IDs for unchanged inputs and check client latency, generated
+tokens, memory pressure and completed repairs separately. Keep competitors
+with different templates or sampling implementations in a separate
+`--reference` comparison.
+
 [competitive_bench.py](../tools/competitive_bench.py) tests one checkpoint
 against a previous build and mlx-lm, or against that build and llama.cpp
 for a folder with one GGUF. Use trusted local builds from the same Mac.

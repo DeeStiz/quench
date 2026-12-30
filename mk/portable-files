@@ -96,6 +96,7 @@ tests/calibrate_coding_test.py
 tools/repair_tasks.py
 tests/repair_bench_test.py
 tests/repair_tasks_test.py
+tests/repair_workloads_test.py
 tools/eval_tasks.py
 tools/reasoning_compare.py
 tests/reasoning_bench_test.py
