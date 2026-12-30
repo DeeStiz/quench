@@ -139,7 +139,7 @@ static inline void step_weights(step_column_of<T> c, uint at, uint shift,
 // 16 at once; a verify block reads 8 at a time, because its sums need the
 // registers, except from the packed types. ROWS is a constant for the same
 // reason: a shorter block repeats its last row, and the caller drops the copies.
-template <uint BITS, uint ROWS, uint COLS, typename T>
+template <uint BITS, uint ROWS, uint COLS, bool NORM = false, typename T>
 static inline void step_dots(device const B *x,
                              thread const step_column_of<T> (&w)[COLS], uint K,
                              uint group, uint rows, uint lane,
@@ -163,8 +163,17 @@ static inline void step_dots(device const B *x,
           (device const B4 *)(x + ulong(min(r, rows - 1u)) * K + at);
       float4 v[V];
 #pragma clang loop unroll(full)
-      for (uint i = 0; i < V; ++i)
+      for (uint i = 0; i < V; ++i) {
         v[i] = float4(xr[i]);
+        if constexpr (NORM && (BITS == GGML + 13u || BITS == GGML + 7u)) {
+          // Q5_K and Q5_1 inline their scales. step_input can bind the
+          // norm here to avoid rounding x * norm to BF16 before the dot.
+          if (group & 2u) {
+            float4 norm = float4(((device const B4 *)w[0].scale)[at / 4u + i]);
+            v[i] *= (group & 1u) ? float4(B4(norm + 1.0f)) : norm;
+          }
+        }
+      }
 #pragma clang loop unroll(full)
       for (uint n = 0; n < COLS; ++n) {
         float s = sum[r][n];
@@ -208,7 +217,7 @@ static inline void step_glu(device const B *x, device const float *squares,
     c[OUT + n] = step_column_at<BITS>(uw, us, ub, first + n, K);
   }
   float sum[ROWS][2u * OUT];
-  step_dots<BITS, ROWS, 2u * OUT>(x, c, K, p[3], rows, lane, sum);
+  step_dots<BITS, ROWS, 2u * OUT, true>(x, c, K, p[3], rows, lane, sum);
 #pragma clang loop unroll(full)
   for (uint r = 0; r < ROWS; ++r) {
     float inv = step_inverse(squares, min(r, rows - 1u), K,

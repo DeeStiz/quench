@@ -79,7 +79,7 @@ void gemma4_step_out(qd_graph *g, uint32_t in, qd_matrix w, uint32_t y, uint32_t
                      uint32_t K, uint32_t H, uint32_t rows, int verify);
 // s->x = (s->x + norm(update) * post) * scale, then scaled and squares for the
 // norm with weight next. scale 0: none.
-void gemma4_step_join(qd_graph *g, const qd_step *s, uint32_t update, uint32_t squares,
+void gemma4_step_join(qd_graph *g, qd_step *s, uint32_t update, uint32_t squares,
                       uint32_t post, uint32_t scale, uint32_t next);
 // y[rows, N] = gelu(norm(x) . gate^T) * (norm(x) . up^T).
 void gemma4_step_geglu(qd_graph *g, const qd_step *s, qd_matrix gate, qd_matrix up, uint32_t y,

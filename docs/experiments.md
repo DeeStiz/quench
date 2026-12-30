@@ -201,14 +201,37 @@ in mlx-lm. Nominal thermal endpoints, normal pressure, no swap-outs.
 **Numerical checks.** Gemma passed all 3,759 synthetic checks. On E2B
 and Qwen3.5 4B the decode-versus-row test passed at 27, 600 and 3,000
 prompt IDs (64 steps each, largest mean KL 0.00104). Copies matched
-plain IDs on repeated text and zeros. The Qwen3.5 synthetic test still
-fails. Running every comparison through the end for diagnosis left the
+plain IDs on repeated text and zeros. The Qwen3.5 synthetic test failed
+before the [packed Q5 fix](#packed-q5-projections). Running every comparison through the end for diagnosis left the
 same three failures on stock and candidate. For packed Q5_K projection
 the relative RMS error was 0.006749 against 0.005244 on row kernels,
 for Q5_K GLU 0.009477 against 0.007778 and for Q5_1 projection
 0.006050 against 0.005431. These paths do not use the new kernels.
 All Q4 widths, saved convolution states, packed NVFP4 and attention
 checks passed. The test limits are unchanged.
+
+## Packed Q5 projections
+
+December 29, 2026. Repeated the three failures above on `e1cdbbc5`.
+The offset in a packed column can amplify the error from rounding
+the product of the residual and its normalization weight to BF16.
+The Q5_K and Q5_1 project, gated feed-forward and convolution kernels
+now form this product in FP32 in the dot product. If an expert already
+reused the residual buffer, they use the saved weighted row.
+No extra dispatch or intermediate buffer is needed.
+
+| Largest relative row RMS error against float64 | Before | After | Reference row kernel |
+| --- | ---: | ---: | ---: |
+| Q5_K projection | 0.006749 | 0.003043 | 0.005244 |
+| Q5_K GLU | 0.009477 | 0.004165 | 0.007778 |
+| Q5_1 projection | 0.006050 | 0.003427 | 0.005431 |
+
+The original limits and random fixtures are unchanged. The synthetic
+1,024 × 1,536 cases above and new exact cancellation and saved-row
+checks passed in `make qwen35-step-test` (13,931 checks). Gemma passed
+3,759/3,759. The real MLX Qwen3.5 4B and Gemma 4 E2B decode comparisons
+also passed at 27, 600 and 3,000 prompt IDs. These are controls for
+shared kernels. The Q5 measurements use synthetic packed blocks.
 
 ## Multi-turn file repairs
 

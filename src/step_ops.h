@@ -33,10 +33,12 @@ typedef struct {
   float eps;
   int verify;
   int f16; // scales and biases are F16, not BF16; no convolution takes them
+  uint32_t norm; // BF16 weight that produced scaled, while x is still its input
+  int has_norm;
 } qd_step;
 
 // scaled and squares of x for the norm with weight w.
-void qd_step_norm(qd_graph *g, const qd_step *s, uint32_t w);
+void qd_step_norm(qd_graph *g, qd_step *s, uint32_t w);
 // y[rows, N] = norm(x) . W^T.
 void qd_step_project(qd_graph *g, const qd_step *s, qd_matrix w, uint32_t y, uint32_t N);
 // Terminal projection only. May consume the partial sums in place.
@@ -46,7 +48,7 @@ void qd_step_glu(qd_graph *g, const qd_step *s, qd_matrix gate, qd_matrix up, ui
                  uint32_t N);
 // x += in[rows, K] . W^T, then with normed, scaled and squares for the norm
 // with weight next.
-void qd_step_residual(qd_graph *g, const qd_step *s, uint32_t in, qd_matrix w, uint32_t K,
+void qd_step_residual(qd_graph *g, qd_step *s, uint32_t in, qd_matrix w, uint32_t K,
                       int normed, uint32_t next);
 // y[rows, C] = silu(causal conv(norm(x) . W^T)), moving the window in state.
 // A verify block also stores the projected rows in save.

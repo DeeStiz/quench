@@ -28,7 +28,8 @@ TILED = 0x80000000  # QD_TILED_HEADS
 
 class Step(ct.Structure):
     _fields_ = [("x", U32), ("scaled", U32), ("squares", U32), ("H", U32), ("rows", U32),
-                ("offset", U32), ("eps", F32), ("verify", ct.c_int), ("f16", ct.c_int)]
+                ("offset", U32), ("eps", F32), ("verify", ct.c_int), ("f16", ct.c_int),
+                ("norm", U32), ("has_norm", ct.c_int)]
 
 
 def to_bf16(x):
@@ -300,6 +301,49 @@ class Test:
         self.same(f"residual {tag}: squares", d.read(s.squares, np.float32),
                   d.read(t.squares, np.float32))
 
+    def q5_norm(self):
+        # (1 + a)^2 - (1 + 2a) - a^2 cancels exactly in F32. Rounding the
+        # first product to BF16 loses a^2, which a constant column exposes.
+        d, L, H, a = self.dev, self.lib, 256, 7 / 128
+        x = np.zeros((2, H), np.float32)
+        x[0, :3] = 1 + a, -(1 + 2 * a), -a * a
+        x[1, 3] = 1  # a nonzero control row
+        weight = np.ones(H, np.float32)
+        weight[0] += a
+        for number, offset in ((13, 0), (7, 1)):
+            # Unit weights in Q5_K (eight unit subscales) and Q5_1.
+            blocks = np.zeros((H, 176) if number == 13 else (H * H // 32, 24), np.uint8)
+            blocks[:, 1] = 0x3C  # d = half(1)
+            if number == 13:
+                blocks[:, 4:8] = blocks[:, 12:16] = 1
+            blocks[:, 48 if number == 13 else 8:] = 0x11
+            b, w = d.buffer(blocks), d.buffer(to_bf16(weight - offset))
+            m = Matrix(b, b, b, GGML + number, 0)
+            s = Step(d.buffer(to_bf16(x)), self.half(2, H), d.buffer(nbytes=2 * H // 16 * 4),
+                     H, 2, offset, EPS, 1)
+            proj, glu, zeros = (self.half(2, H) for _ in range(3))
+
+            def emit(g):
+                if offset:  # a zero residual update prepares the next norm
+                    L.qd_step_residual(g, ct.byref(s), zeros, m, H, 1, w)
+                else:
+                    L.qd_step_norm(g, ct.byref(s), w)
+                L.qd_step_project(g, ct.byref(s), m, proj, H)
+                L.qd_step_glu(g, ct.byref(s), m, m, glu, H)
+            d.run(emit)
+            for op, out in (("project", proj), ("glu", glu)):
+                cancel, control = self.f(out, 2, H)
+                self.same(f"{op} {name(m.bits)} cancellation", cancel, np.zeros(H))
+                assert (control > 0).all()
+
+            # An expert may already have overwritten x. In that case use
+            # the original BF16 weighted row, even if a norm handle remains.
+            s.x, s.has_norm = zeros, 0
+            d.run(lambda g: L.qd_step_glu(g, ct.byref(s), m, m, glu, H))
+            rounded, reused = self.f(glu, 2, H)
+            self.same(f"glu {name(m.bits)} saved row", reused, control)
+            assert (rounded > 0).all()
+
     # ---- GatedDeltaNet ------------------------------------------------------------
     def linear_attention(self, H, Hk, Hv, bits, group, tiled=False):
         d, L, D, T = self.dev, self.lib, 128, 4
@@ -543,6 +587,7 @@ def main():
     for heads, kvh, offset, image, pos0 in ((8, 2, 0, 0, 0), (16, 4, 0, 0, 57), (24, 4, 1, 0, 700),
                                             (8, 4, 0, 0, 1088), (16, 4, 0, 1, 300), (16, 2, 1, 0, 1024)):
         t.attention(heads, kvh, offset, image, pos0)
+    t.q5_norm()
     print("relative error against float64, and of the kernels replaced")
     for what, new, old in t.lines:
         print(f"  {what:36s} {new:.6f}  {old:.6f}")

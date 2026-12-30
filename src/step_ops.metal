@@ -69,7 +69,7 @@ static inline void step_project(device const B *x, device const float *squares,
   for (uint n = 0; n < COLS; ++n)
     c[n] = step_column_at<BITS>(w, scales, biases, min(first + n, N - 1u), K);
   float sum[ROWS][COLS];
-  step_dots<BITS, ROWS, COLS>(x, c, K, p[3], rows, lane, sum);
+  step_dots<BITS, ROWS, COLS, true>(x, c, K, p[3], rows, lane, sum);
 #pragma clang loop unroll(full)
   for (uint r = 0; r < ROWS; ++r) {
     uint row = min(r, rows - 1u);
@@ -152,7 +152,7 @@ static inline void step_conv(device const B *x, device const float *squares,
   for (uint n = 0; n < COLS; ++n)
     c[n] = step_column_at<BITS>(w, scales, biases, first + n, K);
   float sum[ROWS][COLS], v[ROWS];
-  step_dots<BITS, ROWS, COLS>(x, c, K, p[3], rows, lane, sum);
+  step_dots<BITS, ROWS, COLS, true>(x, c, K, p[3], rows, lane, sum);
 #pragma clang loop unroll(full)
   for (uint r = 0; r < ROWS; ++r) {
     float inv = step_inverse(squares, min(r, rows - 1u), K,

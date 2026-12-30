@@ -338,8 +338,8 @@ void gemma4_draft_build(qd_graph *g, const gemma4_draft *d, const gemma4_config 
                         uint32_t pos, uint32_t steps) {
   const uint32_t *b = d->buffer, H = d->hidden, T = d->target, heads = d->heads;
   const uint32_t squares = b[G4D_UPDATE_SQUARES], spans = up(d->vocab, GEMMA4_DRAFT_SPAN);
-  const qd_step s = {.x = b[G4D_X], .scaled = b[G4D_SCALED], .squares = b[G4D_SQUARES], .H = H,
-                     .rows = 1, .eps = d->eps};
+  qd_step s = {.x = b[G4D_X], .scaled = b[G4D_SCALED], .squares = b[G4D_SQUARES], .H = H,
+               .rows = 1, .eps = d->eps};
   qd_op_copy(g, tap, b[G4D_TAP], T, row * T, 0);
   EMIT(g, "gemma_norm", B(b[G4D_TAP], r->norm, b[G4D_WIDE]), B(T, 1, 0, 0, 0), 1, 1, 1, 256);
   for (uint32_t i = 0; i < steps; ++i) {

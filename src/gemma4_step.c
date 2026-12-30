@@ -84,8 +84,10 @@ void gemma4_step_out(qd_graph *g, uint32_t in, qd_matrix w, uint32_t y, uint32_t
        B(K, H, rows, w.group), H / QD_STEP_SPAN, 1, 1, 32u * QD_STEP_SPAN / columns(verify));
 }
 
-void gemma4_step_join(qd_graph *g, const qd_step *s, uint32_t update, uint32_t squares,
+void gemma4_step_join(qd_graph *g, qd_step *s, uint32_t update, uint32_t squares,
                       uint32_t post, uint32_t scale, uint32_t next) {
+  s->norm = next;
+  s->has_norm = 1;
   EMIT(g, "gemma_step_join",
        B(update, squares, post, scale ? scale : post, next, s->x, s->scaled, s->squares),
        B(s->H, qd_f32_bits(s->eps), scale != 0), s->H / 32u, s->rows, 1, 32);
@@ -225,6 +227,7 @@ void gemma4_step_build(qd_graph *g, const gemma4_config *c, const gemma4_roles *
            B(c->num_experts, c->top_k), 1, rows, 1, 256);
       gemma4_expert_rows(g, ml, ms->h2_in, ms->ids, ms->wts, ms->mid_small, ms->h2_out, H,
                          c->moe_ff, c->top_k, rows);
+      s.norm = next;
       EMIT(g, "gemma_step_join_moe",
            B(b->update, b->update_squares, ms->h2_out, ml->post_ff1, ml->post_ff2, l->post_ff,
              l->scalar, next, s.x, s.scaled, s.squares),

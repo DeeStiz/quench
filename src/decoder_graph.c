@@ -389,6 +389,7 @@ static void build_step(qd_decoder_graph *f, qd_graph *g, uint32_t start, uint32_
       } else {
         qd_expert_step(g, &experts, &l->experts, &ew, &s);
       }
+      s.has_norm = 0; // expert down has already updated x, shared GLU needs the old row
       ++moe_idx;
     }
     if (F) {
