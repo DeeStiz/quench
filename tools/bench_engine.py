@@ -15,7 +15,7 @@ import sys
 import tempfile
 import time
 
-from memory_probe import host_state, wait_for_idle_memory
+from memory_probe import footprint_ok, host_state, limit_bytes, wait_for_idle_memory
 from prompt_chunks import prompt_chunks
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,6 +34,7 @@ def run(command, log, ids, env=None, *, native=False):
         prompt.seek(0)
         if native:
             wait_for_idle_memory()
+            limit = limit_bytes()
             level, initial = host_state()
             normal = level == 1
         with subprocess.Popen(command, stdout=out, stderr=subprocess.STDOUT,
@@ -50,8 +51,8 @@ def run(command, log, ids, env=None, *, native=False):
     if native:
         level, swaps = host_state()
         normal &= level == 1
-        row.update(normal_pressure=normal, host_swapout_delta=swaps - initial,
-                   memory_window_valid=normal and swaps == initial and 0 < row["peak_process_bytes"] <= (28 << 30))
+        row.update(normal_pressure=normal, host_swapout_delta=swaps - initial, footprint_limit_bytes=limit,
+                   memory_window_valid=normal and swaps == initial and footprint_ok(row["peak_process_bytes"], limit))
     return row
 
 
@@ -81,7 +82,7 @@ def validate(engine, row, ids, widths, depth, chunk, tokens):
         raise ValueError(f"{engine}: incomplete or excess output IDs")
     row["eligible"] = (row.get("thermal") == [0, 0] and row.get("normal_pressure") is True
                        and row.get("host_swapout_delta") == 0 and row.get("memory_window_valid") is True
-                       and 0 < row["peak_process_bytes"] <= (28 << 30))
+                       and footprint_ok(row["peak_process_bytes"], row.get("footprint_limit_bytes")))
 
 
 def summarize(rows):
@@ -93,6 +94,7 @@ def summarize(rows):
         line[engine] = dict(
             decode_tokens_s=median(rates) if rates else None,
             first_id_s=median(r["first_id_s"] for r in kept) if kept else None,
+            footprint_limit_bytes=[r.get("footprint_limit_bytes") for r in runs],
             peak_gib=max(r["peak_process_bytes"] for r in runs) / 2**30,
             runs=[round(r["decode_tokens_s"], 1) if r["decode_tokens_s"] is not None else None for r in runs],
             eligible=[r["eligible"] for r in runs],

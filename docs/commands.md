@@ -118,6 +118,12 @@ other apps. `--capacity N` requests an exact context (at least 4,096) and
 fails rather than shrinking it. For coding, lean and chat, an installed measured
 Qwen4 DFlash2 draft is used only if it fits at the chosen capacity.
 
+The memory breakdown separates weights, draft weights, model state, KV and
+scratch. It also lists resident experts and media when present. If an exact
+plan fails, check the suggested context or draft change before switching
+to smaller weights. The [benchmark process limit](memory-planning.md#benchmark-memory-limits)
+applies separately during calibration.
+
 ### Choose a model for coding
 
 In Quench 0.5.0, compare local models and quantizations by calibrating each checkpoint at
@@ -163,7 +169,7 @@ Each plan runs in a fresh process in forward and reverse order. After an
 eight-token warmup, each request allows 384 output tokens. A plan must
 pass all [four graded repairs](evaluation.md#graded-file-repairs) in both
 runs, with nominal thermal endpoints, normal pressure, zero swap-outs
-and a sampled process footprint of at most 28 GiB.
+and a sampled process footprint within [the measured process limit](memory-planning.md#benchmark-memory-limits).
 If native passes, a replacement must save at least 3% of total repair time
 in each order. The score is total client time for eight successful repairs
 divided by eight. The peak is sampled process footprint. Metal allocation
@@ -240,7 +246,22 @@ Check `kernels.qualified`, `output_as_expected` and `matching_reply_tokens`. Exi
 
 ## Replay recorded chats
 
-For a quick cache diagnosis, run `quench replay FILE --cache-report`. This reads the recording offline, without stopping Quench, loading a model or printing prompt or reply text. It totals reused and uncached tokens and compares tools and message history with the preceding completed request. These can be different clients. New recordings also show the source of reuse, shared tokens not reused, branch save points, engine reloads and memory-pressure evictions. These are observations, not proof that a particular conversation was evicted. A cancelled turn may not have processed its whole uncached suffix.
+Run `quench replay FILE --cache-report` offline while the server is live.
+It totals reused and uncached tokens, locates changes in the tool catalog,
+messages and rendering settings, and flags large tool results repeated
+within 64 messages. Tool, message and token positions start at one.
+Byte offsets start at zero within decoded UTF-8 string fields.
+The default hides request text. **Use `--show-diff` only in a private
+terminal.** It prints up to 40 bytes of each changed string around the
+first difference, escaping control and non-ASCII bytes.
+
+New recordings include the cache source, ranges of shared tokens that
+went unused, branch save points, engine reloads and pressure evictions.
+The matching prefix can come from any cached conversation. The field
+comparison uses adjacent requests, which may come from different clients.
+A change can leave the rendered prompt identical, especially with
+[`--stable-tool-context`](server-api.md). Cancelled requests may have
+processed only part of the uncached suffix.
 
 A recording holds every chat that one server run answered. `quench replay` sends them again to a new server with the same options and compares the replies token by token. Use it to find where an agent's session went another way, or to check a new Quench version, a setting or a changed prompt on the same requests.
 

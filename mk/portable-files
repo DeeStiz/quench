@@ -96,6 +96,7 @@ tests/calibrate_coding_test.py
 tools/repair_tasks.py
 tests/repair_bench_test.py
 tests/repair_tasks_test.py
+tests/repair_workloads_test.py
 tools/eval_tasks.py
 tools/reasoning_compare.py
 tests/reasoning_bench_test.py
@@ -573,6 +574,7 @@ src/server_help.c
 src/server_main.c
 src/server_cli.c
 src/server_options.c
+src/server_tool_context.c
 src/generate_main.c
 src/tune_main.c
 src/tune_device.m

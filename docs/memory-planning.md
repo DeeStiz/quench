@@ -65,6 +65,20 @@ These are reported separately and kept out of the total:
 - the memory-mapped Qwen4 PLE tables (12 GiB on the oQ4 export), read from disk as needed;
 - the DFlash2 candidate codebooks.
 
+### Planning beside other apps
+
+`quench recommend` and `quench optimize` show the weight, draft, fixed state, KV and scratch estimates for the selected plan. They include resident experts and media buffers when present. The GPU budget is the smaller of Metal’s recommended working set and the memory remaining after reserving one eighth of physical RAM for macOS and accounting for other apps. The limit with headroom leaves the final eighth of that budget free. The largest buffer, scratch and expert checks still apply. On macOS a missing Metal limit or a failed reading of memory held by other apps blocks the recommendation.
+
+For a requested context that does not fit, `optimize MODEL` checks a smaller context before suggesting it. A coding calibration with an external draft first checks whether the same context fits without it. If neither plan fits, free memory in other apps or try a lower-bit quantization or smaller model. The suggestions leave the requested launch unchanged. Diagnostics go to stderr so that command output and calibration JSON remain usable in scripts.
+
+### Benchmark memory limits
+
+The [benchmark probe](../tools/memory_probe.py) measures process footprint separately from the Metal allocation above. It reads physical RAM with `sysctl hw.memsize` and counts anonymous and compressed pages minus purgeable pages from `vm_stat`. It subtracts the initial footprint of an already running benchmark process from that count to avoid charging it twice.
+
+The ceiling is the smaller of seven twelfths of physical RAM and the memory left after other apps and the one-eighth system reserve. A lightly loaded 48 GiB Mac keeps the 28 GiB ceiling. The corresponding upper bounds on 16 GiB and 128 GiB machines are 9.33 GiB and 74.67 GiB. These are process limits. Check the actual Metal working set on each Mac before choosing a model or context.
+
+`MemoryProbe` records `footprint_limit_bytes` at the start of each window. Timings require a positive footprint within that limit, normal memory pressure and no new swapouts throughout the window. Missing telemetry or no remaining headroom stops the run. `QUENCH_ALLOW_PRESSURE=1` lets an accuracy run continue after a valid out-of-bounds sample, but the window remains ineligible for timing.
+
 ### Copied weights stay out of the file cache
 
 A tensor that the GPU can't read in place is copied into a buffer of its own. A plain `read` for that also leaves the file's pages in macOS's file cache, so for a while the model takes its size twice ([measured](experiments.md#december-23-2026-copied-weights-and-the-file-cache)). The planner can't see this, because the second copy isn't Quench's.

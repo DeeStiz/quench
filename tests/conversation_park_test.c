@@ -285,6 +285,37 @@ int main(void) {
   assert(!st.live.length);
   qd_park_free(&st);
 
+  // Pause twice around another client's prefill. A rewind must restore
+  // the prompt or the assistant header, never the intervening client's mark.
+  qd_park_init(&st, &L, 0, 0);
+  resume(&st, a, 4);
+  fill_rolling(0x11);
+  qd_park_save_turn(&st, mock_data, 2);
+  fill_rolling(0x22);
+  qd_park_save_prompt(&st, mock_data, a, 4, 0);
+  qd_park_push_live(&st, 5);
+  for (uint32_t i = 0; i < 2; ++i) {
+    qd_turn_state *ts = qd_turn_state_new();
+    assert(ts && !qd_turn_state_set_ids(ts, a, 4, a + 4, 2 + i));
+    ts->reuse = 1;
+    qd_park_pause_marks(&st, ts, 0);
+    assert(!st.live.length && ts->prompt.length == 4 && ts->header.length == 2);
+    resume(&st, b, 4);
+    fill_rolling(0x33);
+    qd_park_save_turn(&st, mock_data, 3);
+    qd_park_save_prompt(&st, mock_data, b, 4, 0);
+    fill_rolling(0x44);
+    qd_park_resume_marks(&st, ts);
+    qd_turn_state_free(ts);
+    assert(st.live.length == 6 + i && rolling_is(0x44)); // no premature rewind
+  }
+  r = resume(&st, leaves, 6);
+  assert(r.reused == 4 && r.reuse_source == QD_REUSE_SNAPSHOT && rolling_is(0x22));
+  uint32_t header[] = {1, 2, 55};
+  r = resume(&st, header, 3);
+  assert(r.reused == 2 && r.reuse_source == QD_REUSE_SNAPSHOT && rolling_is(0x11));
+  qd_park_free(&st);
+
   // Budgets: a conversation larger than park_bytes is dropped, not parked;
   // park_count bounds the list, oldest first out.
   qd_park_init(&st, &L, 4, 64);

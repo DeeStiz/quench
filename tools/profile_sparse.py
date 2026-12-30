@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 import mlx.core as mx
-from memory_probe import MemoryProbe
+from memory_probe import MemoryProbe, limit_bytes
 import reference_path  # noqa: E402,F401  (tests/reference on sys.path)
 from native_stages import Device, Stage, Weights
 from pin_check import verify_gate_bundle
@@ -32,7 +32,7 @@ def main():
     p.add_argument("--offsets", nargs="+", type=int, default=[32768])
     a = p.parse_args()
     verify_gate_bundle(a.checkpoint, a.bundle)
-    mx.set_memory_limit(28 << 30)
+    mx.set_memory_limit(limit_bytes())
     mx.set_wired_limit(8 << 30)
     root = a.bundle / "chunks"
     hashes = json.loads((root / "hashes.json").read_bytes())

@@ -11,7 +11,7 @@ from adapter_bench import CASES, digest
 from block_path import blocks, plans
 from coding_bench import WRITE
 from competitive_bench import isolated, thermal, weights
-from memory_probe import host_state
+from memory_probe import footprint_ok, host_state, limit_bytes
 
 PROMPTS = {
     "module": WRITE,
@@ -71,6 +71,7 @@ def capture(args, prepared, log, path):
             steps = zip(feed, kinds, widths, strict=True)
             path.write_text(mode + "\n" + "".join(f"{i} {k} {w}\n" for i, k, w in steps))
             child["QUENCH_TEST_BLOCKS"] = str(path)
+        limit = limit_bytes()
         pressure, swaps = host_state()
         start = time.monotonic()
         proc = subprocess.run(cmd, env=child, input=json.dumps(prompt), text=True, capture_output=True,
@@ -89,7 +90,7 @@ def capture(args, prepared, log, path):
             raise ValueError("unexpected generation configuration")
         diff = next((i for i, (a, b) in enumerate(zip(ids, reference)) if a != b), None)
         clean = (pressure == level == 1 and swaps == after and data["thermal"] == [0, 0]
-                 and 0 < data["peak_process_bytes"] <= 28 << 30)
+                 and footprint_ok(data["peak_process_bytes"], limit))
         followed = None
         if schedule:
             # The child has no continuation IDs. Check the actual output
@@ -100,7 +101,7 @@ def capture(args, prepared, log, path):
                         [(i, k, widths[i]) for i, k in enumerate(kinds) if k != "a"])
         save(case=name, arm=arm, trace=trace, result=data, process_s=wall, clean=clean,
              forced=mode in ("d", "m", "p", "c"), followed=followed,
-             pressure=[pressure, level], swapouts=after - swaps, first_difference=diff)
+             footprint_limit_bytes=limit, pressure=[pressure, level], swapouts=after - swaps, first_difference=diff)
         print(name, arm, f"{wall:.2f}s", "clean" if clean else "check conditions",
               f"{data['decode_tokens_s']:.1f} tok/s, diff={diff}" if mode in (None, "t", "r")
               else f"{sum(x[4] for x in trace)} exact blocks", flush=True)

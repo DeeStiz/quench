@@ -82,7 +82,8 @@ static void copy_global_kv(const ink_park_store *st, const ink_visit_state *vs,
   pc_free(&b);
 }
 
-static void free_snapshot(ink_snapshot *s) {
+void ink_park_release_snapshot(void *p) {
+  ink_snapshot *s = p;
   free(s->ids);
   free(s->conv_data);
   free(s->sliding_data);
@@ -98,7 +99,7 @@ static void drop_park(ink_parked *p) {
   free(p->global_data);
   free(p->dspark_local);
   free(p->dspark_global);
-  free_snapshot(&p->mark);
+  ink_park_release_snapshot(&p->mark);
   memset(p, 0, sizeof *p);
 }
 
@@ -134,7 +135,7 @@ static void install_snapshot(ink_park_store *st, ink_snapshot *from) {
     if (st->snaps[i].tick < slot->tick)
       slot = &st->snaps[i];
   }
-  free_snapshot(slot);
+  ink_park_release_snapshot(slot);
   *slot = *from;
   memset(from, 0, sizeof *from);
   slot->tick = ++st->reuse_tick;
@@ -169,7 +170,7 @@ void ink_park_free(ink_park_store *st) {
   ink_park_disk_close(st);
   free(st->live);
   for (uint32_t i = 0; i < INK_SNAPSHOTS; ++i)
-    free_snapshot(&st->snaps[i]);
+    ink_park_release_snapshot(&st->snaps[i]);
   for (uint32_t i = 0; i < INK_MAX_PARKED; ++i)
     drop_park(&st->parks[i]);
   memset(st, 0, sizeof *st);

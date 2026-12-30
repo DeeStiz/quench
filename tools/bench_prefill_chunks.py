@@ -17,7 +17,7 @@ from urllib.error import URLError
 from urllib.request import Request, urlopen
 
 from measure_tool import measure
-from memory_probe import MemoryProbe
+from memory_probe import MemoryProbe, limit_bytes
 from pin_check import digest, verify_gate_bundle
 
 TOOLS = Path(__file__).resolve().parent
@@ -123,9 +123,12 @@ def run_arm(args, folder, width, thermal):
             cmd.extend(["--ple-times", str(folder / "ple.jsonl")])
         if args.capture:
             cmd.extend(["--activations", str(folder / "chunks"), "--layers", "0"])
+        guard_gib = limit_bytes() >> 30
+        if not guard_gib:
+            raise RuntimeError("less than 1 GiB available for the reference server")
         cmd.extend(["--", "serve", "--headless", "--host", "127.0.0.1", "--port",
                     str(port), "--base-path", str(base), "--model-dir", str(models),
-                    "--memory-guard-gb", "28"])
+                    "--memory-guard-gb", str(guard_gib)])
         headers = {"Authorization": "Bearer " + key, "Content-Type": "application/json"}
         url = f"http://127.0.0.1:{port}"
         with (folder / "server.log").open("w") as log:

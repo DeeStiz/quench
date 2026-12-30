@@ -3,6 +3,8 @@
 #ifndef QUENCH_CLI_H
 #define QUENCH_CLI_H
 
+#include "model_plan.h"
+
 #include <jansson.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -17,6 +19,11 @@ int quench_cli_main(int argc, char **argv);
 // Seconds on a clock that only moves forward.
 double cli_now(void);
 void cli_print_command(FILE *out, const char *const *args);
+int cli_memory_budget(qd_hardware *hw, qd_hardware *available);
+// Keep command stdout machine-readable. Send planning details to stderr
+// except when printing a human-readable recommendation.
+void cli_print_memory(FILE *out, const qd_memory_plan *p, const qd_hardware *available);
+void cli_fit_advice(qd_plan_context *plan, qd_plan_options o, const qd_hardware *available);
 // The model's folder, without a trailing slash. 0 when it exists; otherwise
 // 1 after a message with what is installed.
 int cli_find_model(const char *arg, char *dir, size_t size);

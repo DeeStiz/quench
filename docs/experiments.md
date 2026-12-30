@@ -2,6 +2,112 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Coding regressions and prompt reuse
+
+December 29, 2026 on the 48 GiB M5 Max. Compared the candidate with
+[`473dcffc`](https://github.com/DeeStiz/quench/commit/473dcffc6d92fe1e620d0c2b9649b7fed5397455)
+on Qwen3.5 4B 4-bit (weights SHA-256 prefix `5fb9acd02468`).
+The [25 repairs](evaluation.md#graded-file-repairs)
+used suite `aaaee9cdcf9f`, greedy streaming with usage, 256 output tokens
+per request, `chat_template_kwargs.enable_thinking=false` and at most
+twelve turns. Fresh local servers, one eight-token warmup outside timing.
+Quench used BF16 KV and prefill, 16,384 positions, 2,048-row chunks,
+no tuning or parked conversations and recorded the full token sequences.
+Client wall time includes grading and failed attempts.
+
+The two builds passed the same six cases. All 185 graded turns matched
+in prompt hash, reuse count, finish reason and every output ID. Each run
+generated 11,758 tokens and reused 150,570 of 170,233 prompt tokens.
+The [four calibration tasks](commands.md#choose-a-model-for-coding)
+still run separately. Changing the grader digest requires recalibration.
+
+In the pair with nominal thermal endpoints, normal pressure and no
+new swapouts, total client time was 52.39 s on the baseline and
+52.44 s on the candidate (8.73 and 8.74 s per success). Both averaged
+146 ms to the first streamed fragment and peaked at 3.43 GiB of sampled
+server footprint. The reverse pair ended above nominal temperature,
+including a retry with two seconds between tasks. Its output counts
+for parity only. One clean pair cannot establish a speedup.
+
+With `--history .` both builds missed all four tasks. All 33 turns
+matched in both orders, including 2,191 generated tokens and 349,295
+reused out of 397,178 prompt tokens per run. The clean first pair
+took 18.98 and 19.37 s respectively. A high reuse count did not
+predict successful repairs. Time per success is undefined here.
+
+On the same weights mlx-lm `0.32.3.dev8+g0d4d3d04f` passed the same six
+and oMLX 0.8.5 passed eight. On `ticks` the Quench reply hit the output
+limit before attempting the edit. On `samples` the model passed all public
+examples but returned a negative count on some empty ranges. oMLX
+recovered from the conflicting edit on the former and clamped the latter
+to zero. The servers rendered different prompts, so these are task scores.
+The initial competitor runs ended above nominal thermal state.
+
+### Four GGUF repairs
+
+The four calibration cases also ran on Qwen3.8 27B IQ3_S (GGUF SHA-256
+prefix `64b53b64c7aa`, suite `34f46bd9637c`). Each server had 16,384
+positions and one client. Requests used the same streaming settings as
+above with a 512-token output limit. Quench and llama.cpp 1.2.0 ran
+without a separate draft. Splash 1.9.1 used the local Qwen3.8 27B
+DFlash2 weights (`67fc76d68dc5`) with automatic verification rows.
+
+All three servers solved `overlap`, `cursor` and `retry`, generating
+1,439 tokens across 31 turns. On `cartons` all three tried to iterate
+over a single count and repeated the rejected edit until the turn limit.
+Both Quench builds had identical prompt hashes, reuse, finish reasons and
+output IDs. Repeating the comparison in both orders with the same DFlash2
+weights on Quench also matched the original 31 turns exactly. Some runs
+exceeded nominal thermal state, so the scores do not support a speed ranking.
+
+### File reads with a changing catalog
+
+The [stable tool context option](server-api.md#experimental-stable-tool-context)
+was tested separately with the same 4B checkpoint. Four requests read
+180 lines of C and a final code comment, first twice with `PINE`, then
+twice after a change to `MINT`. The three tool definitions alternated
+order and a description alternated LF and CRLF. Each request asked for
+the latest code, with a 24-token limit. Both builds returned the right
+code every time, with identical output IDs.
+
+| Four-turn conversation | Uncached prompt tokens | First order | Reverse order |
+| --- | ---: | ---: | ---: |
+| Baseline | 28,744 | 4.84 s | 5.02 s |
+| Candidate with `--stable-tool-context` | 6,055 | 1.10 s | 1.10 s |
+
+These are summed client times after warmup. Both pairs had nominal
+thermal endpoints, normal pressure and no new swapouts. The final
+repeat took 42 ms to first visible output with the option on. This
+deliberately repetitive workload measures both changes together.
+The flag stays off by default because changing a prompt can change
+tool selection and responses.
+
+### Reusing a paused prompt
+
+`tests/turn_resume_reuse_gpu.py --snapshot-only` interrupted a 24-token
+reply with another request. It then resumed the reply and branched from
+the original prompt, or retried it exactly on sliding caches. On Qwen4
+the baseline reused 0 of 512 prompt IDs and the candidate reused all
+512. First output on that follow-up took 152 and 47 ms respectively in
+one observation each. The paused state grew from 73 to 135 MiB.
+Qwen3.5 4B, Qwen3 0.6B, LFM3 VL 2B, Nemotron Lightning and Inkling-2
+also recovered all 512 IDs. Exact retries recovered the last ID on
+Gemma 4 E2B and Muse Glimmer. The candidate checked each follow-up's
+output against uninterrupted generation, repeated the interruption,
+and tested a cap that fit only the state required to finish the reply.
+The Qwen4 parked-page test also kept all 4,732 reusable positions.
+NemoChonk Nano IQ2_S went from 0 to 512 reused IDs both with and
+without copied drafts. Both NemoChonk runs caused swapouts, so only
+their correctness results count.
+
+### Simulated capacity
+
+At 65,536 positions, the [memory planner](memory-planning.md) estimated
+34.03 GiB for NemoChonk 95B KS33mg, including 32.77 GiB of weights. The
+simulated 48 GiB family 10 plan was tight and the simulated 128 GiB
+family 8 plan fit with headroom. Actual M2 Ultra limits, output parity
+and speed remain unverified.
+
 ## Local coding calibration
 
 December 29, 2026, 48 GiB M5 Max. The [coding calibrator](commands.md#choose-a-model-for-coding)

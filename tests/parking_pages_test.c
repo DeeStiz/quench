@@ -261,6 +261,43 @@ static void test_mark_transfer(qwen4_park_state *e) {
   q4_release_snapshot(m);
 }
 
+static void test_turn_prompt(qwen4_park_state *e) {
+  // Decode crossed a pool boundary before pausing. The prompt's three
+  // trailing index rows are absent from the paused decoder's device copy.
+  uint32_t n = Q4_PAGE_IDS + 3;
+  uint8_t rolling = 17, *state = &rolling;
+  e->tail_parts[0] = (q4_cache_part){.unit = 1};
+  e->tail_part_count = 1;
+  e->tail_bytes = 4;
+  memset(heads[0] + n - 3, 11, 3);
+  q4_snapshot *s = &e->snapshots[0];
+  q4_take_into(e, s, 1, ids, n, 1, 29, carry, &state, 0, 1);
+  assert(s->valid);
+  s->logits = calloc(Q4_VOCAB_IDS, sizeof *s->logits);
+  assert(s->logits);
+  s->logits[0] = 23;
+  s->has_logits = 1;
+  qd_turn_state *ts = qd_turn_state_new();
+  assert(ts && !qd_turn_state_set_ids(ts, ids, n, ids + n, 9));
+  ts->pos = n + 8;
+  ts->reuse = 1;
+  uint64_t cap = qd_turn_state_bytes(ts) + sizeof *s + q4_prompt_bytes(e, s);
+  q4_pause_prompt(e, ts, cap - 1);
+  assert(!ts->prompt.data && s->valid && !s->tail);
+  q4_pause_prompt(e, ts, cap);
+  assert(qd_turn_state_bytes(ts) == cap && !s->valid && !s->data);
+  memset(heads[0] + n - 3, 99, 3);
+  assert(q4_resume_prompt(e, ts));
+  qd_turn_state_free(ts);
+  assert(s->valid && s->len == n && s->regular && s->bank == 1 && !s->tail);
+  assert(*s->data == 17 && s->first == 29 && s->has_logits && s->logits[0] == 23);
+  assert(heads[0][n - 3] == 11 && heads[0][n - 2] == 11 && heads[0][n - 1] == 11);
+  q4_release_snapshot(s);
+  memset(heads[0] + n - 3, 3, 3);
+  e->tail_part_count = 0;
+  e->tail_bytes = 0;
+}
+
 static void test_prompts(qwen4_park_state *e) {
   // One owned prompt, plus enough KV to keep a continuation. Use a
   // non-aligned length so the exact retry also needs its index tail.
@@ -484,6 +521,7 @@ int main(void) {
   memset(heads[0], 3, N);
   memset(heads[1], 5, N);
   memset(pooled, 7, sizeof pooled);
+  test_turn_prompt(e);
   test_prompts(e);
   test_mark_transfer(e);
   test_deferred_pages(e);

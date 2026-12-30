@@ -842,6 +842,45 @@ uint32_t q4_park_disk_resume(qwen4_park_state *e, const uint32_t *ids,
   return n;
 }
 
+static void release_turn_prompt(void *p) { q4_release_snapshot(p); }
+
+void q4_pause_prompt(qwen4_park_state *e, qd_turn_state *ts, uint64_t limit) {
+  for (uint32_t i = 0; ts->reuse && i < Q4_SNAPSHOTS; ++i) {
+    q4_snapshot *s = &e->snapshots[i];
+    if (!s->valid || s->len != ts->prompt_count ||
+        !q4_prefix_of(s->ids, s->len, ts->ids, ts->prompt_count))
+      continue;
+    // The turn already holds KV and pooled indexes, but only the unpooled
+    // rows of its last group of four. Rewinding to a prompt in an earlier
+    // group needs that prompt's own trailing index and position rows.
+    uint64_t tail = (s->len % 4 && s->len / 4 != ts->pos / 4) ? e->tail_bytes : 0;
+    uint64_t bytes = e->state_bytes + (uint64_t)s->len * sizeof *s->ids + tail +
+                     (s->logits ? Q4_VOCAB_IDS * sizeof *s->logits : 0);
+    if (tail && (!(s->tail = malloc(tail)) || q4_tail_copy(e, s->len, s->tail, 1))) {
+      free(s->tail);
+      s->tail = NULL;
+      return;
+    }
+    qd_turn_move_prompt(ts, limit, s, sizeof *s, bytes, release_turn_prompt);
+    free(s->tail); // only still present if the snapshot did not fit
+    s->tail = NULL;
+    return;
+  }
+}
+
+int q4_resume_prompt(qwen4_park_state *e, qd_turn_state *ts) {
+  q4_snapshot *s = &e->snapshots[0];
+  if (!qd_turn_install_prompt(ts, s, sizeof *s, release_turn_prompt))
+    return 0;
+  if (s->tail && q4_tail_copy(e, s->len, s->tail, 0)) {
+    q4_release_snapshot(s);
+    return 0;
+  }
+  free(s->tail);
+  s->tail = NULL;
+  return 1;
+}
+
 uint64_t q4_park_turn_bytes(const qwen4_park_state *e, uint32_t len) {
   return e->state_bytes + q4_cache_bytes(e, len) + e->tail_bytes;
 }

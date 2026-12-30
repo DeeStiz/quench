@@ -72,6 +72,36 @@ class Grading(unittest.TestCase):
         self.assertIsNone(bench.summary([miss])["seconds_per_success"])
 
 
+class Streaming(unittest.TestCase):
+    def event(self, finish=None, **delta):
+        choice = dict(index=0, delta=delta, finish_reason=finish)
+        return b"data: " + json.dumps(dict(choices=[choice])).encode()
+
+    def test_fragmented_call_timing_includes_reasoning_but_ignores_role(self):
+        lines = [b": comment", self.event(role="assistant"), self.event(reasoning_content="look"),
+                 self.event(tool_calls=[dict(index=0, id="a", type="function",
+                                             function=dict(name="read_", arguments='{"path":'))]),
+                 self.event(tool_calls=[dict(index=0, function=dict(name="file", arguments='"src/packing.py"}'))]),
+                 self.event("tool_calls"), b'data: {"choices":[],"usage":{"completion_tokens":12}}',
+                 b"data: [DONE]"]
+        with patch.object(bench.time, "monotonic", side_effect=range(1, 7)):
+            reply, first, visible = bench.streamed(lines, 0)
+        self.assertEqual((first, visible), (2, 3))
+        self.assertEqual(reply["usage"]["completion_tokens"], 12)
+        choice = reply["choices"][0]
+        self.assertEqual(bench.tool_call(choice["message"], choice["finish_reason"]), ("a", *READ))
+        self.assertEqual(choice["message"]["reasoning_content"], "look")
+
+    def test_incomplete_or_ambiguous_stream_is_infrastructure_failure(self):
+        end, done = self.event("stop"), b"data: [DONE]"
+        for lines in ([end], [done], [self.event(content="FIXED"), done],
+                      [end, end, done], [b'data: {"error":"bad"}', done],
+                      [self.event(tool_calls=[dict(index=1)]), end, done]):
+            with self.assertRaises(ValueError):
+                bench.streamed(lines, 0)
+        self.assertNotEqual(bench.suite_id(True), bench.suite_id())
+
+
 class History(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

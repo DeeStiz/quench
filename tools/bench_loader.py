@@ -16,7 +16,7 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 
-from memory_probe import MemoryProbe, host_state
+from memory_probe import MemoryProbe, host_state, limit_bytes
 import reference_path  # noqa: E402,F401  (tests/reference on sys.path)
 from native_stages import Device, SOURCES
 
@@ -199,7 +199,7 @@ def main():
         print(json.dumps(compare_loaders(args, extents), sort_keys=True))
         return
 
-    mx.set_memory_limit(28 << 30)
+    mx.set_memory_limit(limit_bytes())
     mx.set_wired_limit(8 << 30)
     mx.set_cache_limit(512 << 20)
     with ExitStack() as cleanup:

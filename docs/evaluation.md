@@ -101,7 +101,23 @@ side of a comparison. Its model alias and tool template can differ.
 ```sh
 python3.15 tools/repair_bench.py MODEL build/repairs.json --port 18296 --limit 384
 python3.15 tools/repair_bench.py default_model build/other.json --port 18297 --limit 384 --engine mlx-lm
+python3.15 tools/repair_bench.py MODEL build/extended.json --port 18296 --limit 384 --extended --stream
 ```
+
+Use `--extended` for the 25-case regression suite. It keeps the four short
+tasks and adds five boundary bugs, five behavior-preserving refactors,
+five coordinated multi-file repairs and six bugs that require reproducing
+a failed test before editing. Four of the new cases also introduce a
+conflicting edit. Only the original four participate in coding calibration.
+The two suites have different digests. Use the **same grader** for both builds.
+
+With `--stream`, each turn records client time from sending the request to
+the first nonempty reasoning, content or function fragment (`first_token_s`)
+and the first content or function fragment (`first_visible_s`). A server
+can buffer a tool call before sending it. Role announcements and usage
+events do not count. The means include only measured turns and report
+sample counts. A missing finish reason or missing `[DONE]` invalidates
+the request. Without streaming, both times are null.
 
 To model a longer conversation, add `--history .` on both sides from the
 same trusted Quench checkout. This includes the contents of
@@ -135,7 +151,7 @@ This is the default for repairs. The same option works in
 (otherwise xhigh except for explicit per-task settings). Output limits
 apply per request. Compare matching suite digests, limits and settings.
 Use both launch orders with fresh processes, report task flips and inspect
-tool traces. These four small tasks measure a constrained edit workflow.
+tool traces. These tasks measure constrained edits to small Python fixtures.
 Use [competitive checks](benchmarks.md#competitive-regression-checks)
 for fixed-input generation and output-ID regression checks.
 
@@ -153,6 +169,15 @@ tokens separately. Add `--reference` for a different server with its own
 model alias. This displays the results without applying the regression
 limit. The reports alone cannot verify hardware conditions or exact ID
 parity.
+
+For two Quench builds with identical inputs, also pass `--recordings`
+followed by the four private JSONL files from `--record` in the same
+A1 B1 A2 B2 order. Use one fresh recording per run, optionally starting
+with a single eight-token warmup without tools. The comparison checks
+turn counts, token counts and finish reasons against the reports. It
+flags the first differing prompt hash, output ID sequence or finish
+reason in each pair, even if the same repairs passed. Turn numbers
+start at one after warmup. Keep recordings on the benchmark host.
 
 ## Comparing two builds
 

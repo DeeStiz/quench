@@ -572,40 +572,99 @@ static unsigned long decimal(const char *s) {
   return *s && !s[strspn(s, "0123456789")] ? strtoul(s, NULL, 10) : 0;
 }
 
-static int recommend(uint32_t capacity) {
-  qd_hardware hw;
-  if (qd_hardware_probe(&hw) || !hw.memory) {
+int cli_memory_budget(qd_hardware *hw, qd_hardware *available) {
+  if (qd_hardware_probe(hw) || !hw->memory) {
     fputs("Cannot determine this machine's memory.\n", stderr);
-    return 1;
+    return -1;
   }
-  qd_hardware available = hw;
-  qd_hardware_beside(&available, qd_memory_elsewhere());
+#ifdef __APPLE__
+  uint64_t elsewhere;
+  if (!hw->working_set || !hw->max_buffer || qd_memory_elsewhere_checked(&elsewhere)) {
+    fputs("Cannot measure Metal limits or memory held by other apps.\n", stderr);
+    return -1;
+  }
+#else
+  uint64_t elsewhere = qd_memory_elsewhere(); // Model-free portable checks use estimated limits.
+#endif
+  *available = *hw;
+  qd_hardware_beside(available, elsewhere);
+  return 0;
+}
+
+void cli_print_memory(FILE *out, const qd_memory_plan *p, const qd_hardware *available) {
+  const double gib = 1ull << 30;
+  uint64_t budget = qd_hardware_gpu_limit(available);
+  fprintf(out, "Planned GiB for weights %.2f, drafts %.2f, state %.2f, KV %.2f, scratch %.2f",
+          p->weights / gib, p->draft_weights / gib, p->state / gib, p->kv / gib, p->scratch / gib);
+  if (p->experts)
+    fprintf(out, ", resident experts %.2f", p->experts / gib);
+  if (p->media)
+    fprintf(out, ", media %.2f", p->media / gib);
+  fprintf(out, ".\n%.2f GiB total, %.2f GiB GPU budget beside other apps (%.2f GiB with headroom).\n",
+          p->total / gib, budget / gib, (budget - budget / 8) / gib);
+}
+
+static int fits_exactly(qd_plan_context *plan, const qd_plan_options *o, const qd_hardware *available) {
+  char error[512];
+  qd_memory_plan p;
+  return !qd_plan_eval(plan, o, &p, error, sizeof error) && p.capacity == o->capacity &&
+         qd_plan_fit(&p, available) == QD_FIT_YES;
+}
+
+void cli_fit_advice(qd_plan_context *plan, qd_plan_options o, const qd_hardware *available) {
+  if (o.dflash_dir) {
+    qd_plan_options base = o;
+    base.dflash_dir = NULL;
+    if (fits_exactly(plan, &base, available)) {
+      fprintf(stderr, "Try %u positions without the external draft. That plan fits with headroom.\n",
+              o.capacity);
+      return;
+    }
+  }
+  uint32_t fits = qd_plan_max_capacity(plan, &o, available, QD_FIT_YES);
+  if (fits >= MIN_CONTEXT && fits < o.capacity) {
+    o.capacity = fits;
+    // Recheck with the server's hardware and expert residency defaults.
+    if (fits_exactly(plan, &o, available)) {
+      fprintf(stderr, "Try --capacity %u to fit with headroom.\n", fits);
+      return;
+    }
+  }
+  fputs("Free memory in other apps, try a lower-bit quantization or choose a smaller model.\n", stderr);
+}
+
+static int recommend(uint32_t capacity) {
+  qd_hardware hw, available;
+  if (cli_memory_budget(&hw, &available))
+    return 1;
   qd_plan_options o = k_defaults;
   o.kv_nvfp4 = QD_KV_BF16;
   o.capacity = capacity;
   o.hardware = &hw;
   qd_found_model *models;
   uint32_t count = qd_find_models(&models), best = count;
-  uint64_t least = UINT64_MAX;
+  qd_memory_plan smallest = {.total = UINT64_MAX};
   for (uint32_t i = 0; i < count; ++i) {
     char error[512];
     qd_plan_context *plan = qd_plan_open(models[i].dir, error, sizeof error);
     if (!plan)
       continue;
     qd_memory_plan p;
-    if (!qd_plan_eval(plan, &o, &p, error, sizeof error) && p.total < least &&
-        qd_plan_fit(&p, &available) == QD_FIT_YES) {
-      least = p.total;
+    if (!qd_plan_eval(plan, &o, &p, error, sizeof error) && p.capacity == capacity &&
+        p.total < smallest.total && qd_plan_fit(&p, &available) == QD_FIT_YES) {
+      smallest = p;
       best = i;
     }
     qd_plan_close(plan);
   }
   if (best == count)
-    fprintf(stderr, "No installed model has a comfortable plan at %u positions. Try quench list.\n",
-            capacity);
-  else
+    fprintf(stderr, "No installed model fits with headroom at %u positions. "
+                    "Try a shorter context or a lower-bit quantization. See quench list.\n", capacity);
+  else {
     printf("%s: %.2f GiB at %u positions (BF16 KV, no external draft)\n  %s\n",
-           models[best].name, (double)least / (1ull << 30), capacity, models[best].dir);
+           models[best].name, (double)smallest.total / (1ull << 30), capacity, models[best].dir);
+    cli_print_memory(stdout, &smallest, &available);
+  }
   free(models);
   return best == count;
 }
@@ -698,17 +757,13 @@ static int optimize_main(int argc, char **argv) {
   char dir[PATH_MAX], server[PATH_MAX], error[1024], capacity[16];
   if (cli_find_model(argv[2], dir, sizeof dir))
     return 1;
-  qd_hardware hw;
-  if (qd_hardware_probe(&hw) || !hw.memory) {
-    fputs("Cannot determine this machine's memory.\n", stderr);
+  qd_hardware hw, available;
+  if (cli_memory_budget(&hw, &available))
     return 1;
-  }
   if (qd_beside_program("quench-server", server, sizeof server) || access(server, X_OK)) {
     fputs("Cannot find an executable quench-server beside quench. Build it with make all.\n", stderr);
     return 1;
   }
-  qd_hardware available = hw;
-  qd_hardware_beside(&available, qd_memory_elsewhere());
   qd_plan_context *plan = qd_plan_open(dir, error, sizeof error);
   if (!plan) {
     fprintf(stderr, "%s\n", error);
@@ -718,6 +773,8 @@ static int optimize_main(int argc, char **argv) {
   qd_memory_plan p;
   if (qd_plan_eval(plan, &o, &p, error, sizeof error)) {
     fprintf(stderr, "%s\n", error);
+    if (o.capacity > qd_plan_position_limit(plan, NULL))
+      cli_fit_advice(plan, o, &available);
     qd_plan_close(plan);
     return 1;
   }
@@ -730,6 +787,8 @@ static int optimize_main(int argc, char **argv) {
       o.capacity = p.capacity;
     if (o.capacity < MIN_CONTEXT) {
       fprintf(stderr, "Not enough memory with headroom. Up to %u positions fit beside other apps.\n", fits);
+      cli_print_memory(stderr, &p, &available);
+      fputs("Free memory in other apps, try a lower-bit quantization or choose a smaller model.\n", stderr);
       qd_plan_close(plan);
       return 1;
     }
@@ -739,16 +798,22 @@ static int optimize_main(int argc, char **argv) {
     find_draft(dir, plan, &o, &s);
     if (s.measured) {
       o.dflash_dir = s.draft;
-      if (qd_plan_eval(plan, &o, &p, error, sizeof error) || qd_plan_fit(&p, &available) != QD_FIT_YES)
+      if (qd_plan_eval(plan, &o, &p, error, sizeof error) || p.capacity != o.capacity ||
+          qd_plan_fit(&p, &available) != QD_FIT_YES)
         o.dflash_dir = NULL;
     }
   }
   int failed = qd_plan_eval(plan, &o, &p, error, sizeof error);
-  qd_plan_close(plan);
-  if (failed || qd_plan_fit(&p, &available) != QD_FIT_YES) {
+  if (failed || p.capacity != o.capacity || qd_plan_fit(&p, &available) != QD_FIT_YES) {
     fprintf(stderr, "%s\n", failed ? error : "The selected context does not fit with headroom.");
+    if (!failed) {
+      cli_print_memory(stderr, &p, &available);
+      cli_fit_advice(plan, o, &available);
+    }
+    qd_plan_close(plan);
     return 1;
   }
+  qd_plan_close(plan);
   snprintf(capacity, sizeof capacity, "%u", p.capacity);
   qd_reasoning_profile profile = qd_reasoning_for(p.arch, budget);
   if (budget && budget != QD_REASONING_AUTO && !profile.limit) {
@@ -781,6 +846,7 @@ static int optimize_main(int argc, char **argv) {
   fprintf(stderr, "%s: %u positions, BF16 KV, %s drafts, %.2f GiB planned. "
                   "Server calibration remains automatic.\n", work, p.capacity, p.drafts,
           (double)p.total / (1ull << 30));
+  cli_print_memory(stderr, &p, &available);
   if (!launch) {
     cli_print_command(stdout, args);
     return 0;

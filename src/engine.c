@@ -725,6 +725,7 @@ static int save_q4_turn(qd_engine *e, const qd_engine_request *q,
   ts->decode_gpu_s = r->decode_gpu_s;
   ts->device_state = dev;
   ts->device_bytes = (size_t)dev_bytes;
+  q4_pause_prompt(pk, ts, q->turn_max_bytes);
   *q->turn_out = ts;
   return 1;
 }
@@ -790,6 +791,7 @@ static int qwen4_stream(qd_adapter *a, const qd_engine_request *q,
     if (q4_park_turn_restore(pk, ts->pos, ts->prompt_count + ts->max_tokens - 1u,
                              ts->bank, ts->device_state, q->reuse && ts->reuse))
       return fail(e->error, sizeof e->error, "cannot restore Qwen4 turn state");
+    int prompt = q->reuse && ts->reuse && q4_resume_prompt(pk, q->resume_turn);
     if (qd_decoder_start(d, ts->pos, ts->bank, ts->extra_history[0],
                          ts->extra_history[1]) ||
         (o->depth &&
@@ -864,8 +866,9 @@ static int qwen4_stream(qd_adapter *a, const qd_engine_request *q,
     if (paused) {
       pk->live_len = 0;
       pk->live_ok = 0;
-    } else { // the prompt's snapshot did not survive the pause
-      record_live(e, ts->ids, ts->prompt_count, out, n, 0, ts->max_tokens);
+    } else {
+      uint32_t greedy = prompt && !ts->has_sampling && !q->constraint ? ts->prompt_count : 0;
+      record_live(e, ts->ids, ts->prompt_count, out, n, greedy, ts->max_tokens);
     }
     free(out);
     r->parked_bytes = q4_parked_total(pk, NULL, NULL, &r->parked);

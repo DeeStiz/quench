@@ -9,6 +9,7 @@
 #include "engine.h"
 #include "park_store.h"
 #include "qwen4_config.h"
+#include "turn_state.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -208,6 +209,8 @@ uint32_t q4_park_disk_resume(qwen4_park_state *e, const uint32_t *ids,
                              uint16_t out_hidden[Q4_STREAMS]);
 
 // Deterministic turn-state device snapshot helpers (src/turn_state.h).
+void q4_pause_prompt(qwen4_park_state *e, qd_turn_state *ts, uint64_t limit);
+int q4_resume_prompt(qwen4_park_state *e, qd_turn_state *ts);
 uint64_t q4_park_turn_bytes(const qwen4_park_state *e, uint32_t len);
 int q4_park_turn_transfer(qwen4_park_state *e, uint32_t len, uint32_t bank,
                           uint8_t *buf, int save);

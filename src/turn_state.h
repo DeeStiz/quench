@@ -13,9 +13,16 @@
 #include <stdint.h>
 
 enum {
-  QD_TURN_STATE_VERSION = 1u,
+  QD_TURN_STATE_VERSION = 2u,
   QD_TURN_MAX_STOPS = 16u,
 };
+
+typedef struct {
+  uint8_t *data;
+  size_t bytes;
+  uint32_t length; // prefix of the turn's own prompt IDs
+  uint32_t descriptor_size; // zero for a single flat buffer
+} qd_turn_mark;
 
 typedef struct qd_turn_state {
   uint32_t arch;
@@ -56,11 +63,37 @@ typedef struct qd_turn_state {
   size_t aux_bytes;
   uint8_t *device_state;      // exact device KV/rolling/draft bytes at `pos`
   size_t device_bytes;
+  // Optional reuse after this reply. Never needed to continue decoding.
+  qd_turn_mark prompt, header;
+  uint32_t prompt_token;
+  void (*release_prompt)(void *); // nested buffers in a moved adapter snapshot
 } qd_turn_state;
 
 qd_turn_state *qd_turn_state_new(void);
 void qd_turn_state_free(qd_turn_state *ts);
 uint64_t qd_turn_state_bytes(const qd_turn_state *ts);
+// Call after all mandatory buffers are installed. At the prompt boundary (or
+// earlier, for the assistant header), take ownership of *move or, when move
+// is NULL, allocate a buffer to fill. A miss leaves both owners unchanged.
+uint8_t *qd_turn_state_mark(qd_turn_state *ts, uint64_t limit, uint32_t length,
+                            size_t bytes, uint8_t **move);
+// Move a matching flat buffer back into the live cache, returning its prefix
+// length. The caller still owns the turn and can free it after resume.
+uint32_t qd_turn_mark_restore(qd_turn_mark *mark, uint8_t **dst, size_t bytes);
+// Move a multi-buffer snapshot between the adapter and the paused request.
+// Only the descriptor is copied. release frees its nested allocations when
+// the client disconnects or a slot is replaced. Restore consumes this optional
+// cache entry, leaving the deterministic decode state untouched.
+void qd_turn_move_prompt(qd_turn_state *ts, uint64_t limit, void *slot, size_t size,
+                         uint64_t buffers, void (*release)(void *));
+int qd_turn_install_prompt(qd_turn_state *ts, void *slot, size_t size,
+                           void (*release)(void *));
+// Sliding caches need only the last prompt scores for an exact retry. The
+// adapter still decides whether the corresponding ring rows are available.
+void qd_turn_save_logits(qd_turn_state *ts, uint64_t limit, uint32_t length,
+                         uint32_t token, const uint16_t *logits, uint32_t vocab);
+uint32_t qd_turn_restore_logits(const qd_turn_state *ts, uint32_t *token,
+                                uint16_t *logits, uint32_t vocab);
 int qd_turn_state_set_ids(qd_turn_state *ts, const uint32_t *prompt,
                           uint32_t prompt_count, const uint32_t *gen,
                           uint32_t gen_count);

@@ -17,6 +17,7 @@ from omlx.custom_kernels import native_kernel_status
 from omlx.engine.vlm import _force_qwen4_exp_sanitize_on_load
 from omlx.model_settings import ModelSettings
 from omlx.utils.model_loading import maybe_apply_pre_load_patches
+from memory_probe import limit_bytes
 from pin_check import PIN, WHEEL_SHA256, verify
 
 
@@ -104,7 +105,8 @@ def main():
     kernels = native_kernel_status()
     if len(kernels) != 5 or not all(v["available"] for v in kernels.values()):
         raise RuntimeError("missing pinned native kernel extension")
-    mx.set_memory_limit(28 * 2**30)
+    guard = limit_bytes()
+    mx.set_memory_limit(guard)
     mx.set_cache_limit(512 * 2**20)
     model_dir = args.checkpoint.resolve()
     settings = ModelSettings(qwen4_ple_ssd_offload=True, mtp_enabled=False)
@@ -129,7 +131,7 @@ def main():
         "inputs_sha256": hashlib.sha256(args.inputs.read_bytes()).hexdigest(),
         "mtp": False,
         "ple": "DiskBackedShardedEmbedding",
-        "guard_bytes": 28 * 2**30,
+        "guard_bytes": guard,
         "timing": "batch=1 layer-streamed forward; fresh lazy weights, synchronized layers; diagnostic wall time only",
         "tolerances": {"logit_atol": 0.0, "logit_rtol": 0.0},
         "cases": {},

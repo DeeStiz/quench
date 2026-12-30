@@ -1,8 +1,8 @@
 """Collect host pressure, swap and process-footprint evidence around a gate run."""
 
 import ctypes
-import math
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -33,20 +33,46 @@ def thermal():
     return state(info, lib.sel_registerName(b"thermalState"))
 
 
+def _pages(stats, field):
+    match = re.search(rf"^{field}:[ \t]+([0-9]+)\.?$", stats, re.MULTILINE)
+    if not match:
+        raise RuntimeError(f"cannot read {field} from vm_stat")
+    return int(match[1])
+
+
+def limit_bytes(footprint=0):
+    """Bound process footprint before timing, leaving room for macOS and other apps."""
+    memory = int(subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True))
+    stats = subprocess.check_output(["vm_stat"], text=True)
+    page = re.search(r"page size of ([0-9]+) bytes", stats)
+    if not page or int(page[1]) not in (4096, 16384) or memory <= 0 or memory % int(page[1]):
+        raise RuntimeError("invalid physical memory or vm_stat page size")
+    # Match qd_memory_elsewhere: file-backed pages can be reclaimed. Exclude
+    # the benchmark itself when sampling a server with weights already loaded.
+    held = (_pages(stats, "Anonymous pages") + _pages(stats, "Pages occupied by compressor")
+            - _pages(stats, "Pages purgeable")) * int(page[1])
+    if held < 0 or type(footprint) is not int or not 0 <= footprint <= memory:
+        raise RuntimeError("invalid memory usage")
+    available = memory - memory // 8 - max(0, held - footprint)
+    if available <= 0:
+        raise RuntimeError("no benchmark headroom left after other applications")
+    # Preserve the 28 GiB ceiling on a 48 GiB Mac, scaled to installed RAM.
+    return min(memory * 7 // 12, available)
+
+
+def footprint_ok(peak, limit):
+    return type(peak) is int and type(limit) is int and 0 < peak <= limit
+
+
 def host_state():
-    lines = subprocess.check_output(["vm_stat"], text=True).splitlines()
-    swaps = int(
-        next(
-            line.split(":")[1].strip().rstrip(".")
-            for line in lines
-            if line.startswith("Swapouts:")
-        )
-    )
+    swaps = _pages(subprocess.check_output(["vm_stat"], text=True), "Swapouts")
     level = int(
         subprocess.check_output(
             ["sysctl", "-n", "kern.memorystatus_vm_pressure_level"], text=True
         )
     )
+    if level <= 0:
+        raise RuntimeError("invalid memory pressure level")
     return level, swaps
 
 
@@ -78,6 +104,7 @@ class MemoryProbe:
         self.count = 0
         self.max_pressure = None
         self.limit_hit = False
+        self.limit = None
         self.swapout_delta = None
 
     def sample(self):
@@ -85,13 +112,16 @@ class MemoryProbe:
         self.max_pressure = max(self.max_pressure or 0, level)
         self.swapout_delta = swaps - self.initial
         current = self.footprint()
-        if not math.isfinite(current) or current <= 0:
+        if type(current) is not int or current <= 0:
             raise RuntimeError(f"invalid footprint={current}")
+        if self.limit is None:
+            self.limit = limit_bytes(current)
         self.peak = max(self.peak, current)
         self.count += 1
-        if level != 1 or swaps != self.initial or current > 28 * 2**30:
+        if self.max_pressure != 1 or level != 1 or swaps != self.initial or current > self.limit:
             failure = _MemoryLimit(
-                f"pressure={level}, swapout delta={self.swapout_delta}, footprint={current}"
+                f"pressure={self.max_pressure}, swapout delta={self.swapout_delta}, "
+                f"footprint={current}, limit={self.limit}"
             )
             # An accuracy run can continue after a valid out-of-bounds sample.
             # Keep watching for later peaks and actual sampling failures.
@@ -104,6 +134,7 @@ class MemoryProbe:
 
     def report(self):
         return {
+            "footprint_limit_bytes": self.limit,
             "normal_pressure": self.max_pressure == 1,
             "host_swapout_delta": self.swapout_delta,
             "memory_window_valid": self.count > 0 and not self.limit_hit and self.failed is None,
@@ -119,7 +150,7 @@ class MemoryProbe:
             self.failed = exc
 
     def __enter__(self):
-        _, self.initial = host_state()
+        self.max_pressure, self.initial = host_state()
         self.sample()
         self.thread = threading.Thread(target=self.watch, daemon=True)
         self.thread.start()

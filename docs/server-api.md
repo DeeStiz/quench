@@ -412,6 +412,18 @@ On December 12, 2026 an isolated OpenCode 2.5.1 request with 12 tools and 88 ski
 
 An earlier variant also shortened edit, read and shell. It saved 679 tokens but failed the required initial build step in the repair exercise. The narrower version saves 440 tokens and retains all three original coding tool descriptions.
 
+### Experimental stable tool context
+
+Launch with `--stable-tool-context` when a client varies tool order or repeatedly reads large files. The option changes what the model sees and can affect its choices. Leave it off for the checkpoint's original prompt. For a catalog consisting entirely of functions with distinct, nonempty names, Quench orders definitions by name (UTF-8 bytes) and normalizes CRLF to LF in function descriptions. It preserves other whitespace and parameter order. Other catalog shapes keep their original order.
+
+On `/v1/chat/completions`, later identical full reads in the same request become `[Unchanged since the earlier full read of this file.]`. The first copy stays in place. Quench compares each result to the latest full read of that path, so a file changing and then reverting still shows all three versions.
+
+- Each assistant call must stand alone and be followed by its tool result with a matching ID. Parallel calls, reused IDs or unmatched results disable replacement for the history.
+- The function must be `read` or `read_file` with only a nonempty `path`, `filePath` or `file_path`. The function and arguments must match exactly, including the spelling of a JSON argument string.
+- Results must be identical plain strings of at least 4,096 UTF-8 bytes. Errors, partial reads, unknown result metadata and other tool operations such as edits end reuse. Quench leaves common leading error labels like `Error:` and `[Tool error]` intact. Report failures explicitly with `is_error: true` or an error status so other diagnostic text is also preserved.
+
+Quench keeps no read index across requests. The tool parser and `--record` still receive the original catalog and results. On a server with the option enabled, send `"quench_compact_reads": false` to keep repeated reads in a Chat Completions request while still sorting the catalog. Messages and Responses always keep repeated reads because their adapters may flatten structured results. With the option enabled, the recorder adds this opt-out to converted requests so replaying them as Chat Completions preserves those results.
+
 ### Experimental early prefix checkpoint
 
 [Glimmer](muse-glimmer.md#conversation-reuse) can also use this option. It

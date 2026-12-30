@@ -675,6 +675,18 @@ static int pause_ink_turn(ink_engine *e, const qd_engine_request *q,
   ts->decode_gpu_s = decode_gpu_s;
   ts->device_state = dev;
   ts->device_bytes = (size_t)dev_bytes;
+  for (uint32_t i = 0; ts->reuse && i < INK_SNAPSHOTS; ++i) {
+    ink_snapshot *s = &e->park.snaps[i];
+    if (!s->valid || s->len != prompt_count ||
+        memcmp(s->ids, ts->ids, (size_t)prompt_count * sizeof *s->ids))
+      continue;
+    uint64_t bytes = e->park.conv_bytes + e->park.sliding_bytes +
+                     (uint64_t)prompt_count * sizeof *s->ids +
+                     (uint64_t)e->g.unpadded_vocab * sizeof *s->logits +
+                     (s->dspark_local && dsp ? dsp->local_bytes : 0);
+    qd_turn_move_prompt(ts, q->turn_max_bytes, s, sizeof *s, bytes, ink_park_release_snapshot);
+    break;
+  }
   ink_park_forget(&e->park);
   *q->turn_out = ts;
   return 1;
@@ -1598,6 +1610,9 @@ static int stream(qd_adapter *a, const qd_engine_request *q, qd_engine_result *r
     ink_park_forget(&e->park);
     ink_park_turn_transfer(&e->park, e->g.state, stage_data, dsp,
                            ts->device_state, ts->pos, 0);
+    if (q->reuse && ts->reuse)
+      qd_turn_install_prompt(q->resume_turn, &e->park.snaps[0], sizeof e->park.snaps[0],
+                             ink_park_release_snapshot);
     e->pos = ts->pos;
     uint32_t *out = malloc((size_t)ts->max_tokens * sizeof(uint32_t));
     if (!out)

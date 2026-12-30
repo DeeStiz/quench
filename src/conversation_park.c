@@ -261,6 +261,28 @@ void qd_park_adopt(qd_park_store *st, const uint32_t *ids, uint32_t count) {
   h->length = count;
 }
 
+void qd_park_pause_marks(qd_park_store *st, qd_turn_state *ts, uint64_t limit) {
+  qd_history *h = &st->live;
+  // Only the rolling buffers are private. The turn already owns the IDs
+  // and all position-indexed rows through the prompt.
+  if (h->length >= ts->prompt_count && h->prompt == ts->prompt_count &&
+      !memcmp(h->ids, ts->ids, (size_t)h->prompt * sizeof *h->ids)) {
+    qd_turn_state_mark(ts, limit, h->prompt, st->rolling_bytes, &h->mark);
+    if (h->turn && h->turn < h->prompt)
+      qd_turn_state_mark(ts, limit, h->turn, st->rolling_bytes, &h->turn_mark);
+  }
+  qd_park_clear_live(st);
+}
+
+void qd_park_resume_marks(qd_park_store *st, qd_turn_state *ts) {
+  qd_park_adopt(st, ts->ids, ts->prompt_count + ts->generated);
+  qd_history *h = &st->live;
+  if (h->length) {
+    h->prompt = qd_turn_mark_restore(&ts->prompt, &h->mark, st->rolling_bytes);
+    h->turn = qd_turn_mark_restore(&ts->header, &h->turn_mark, st->rolling_bytes);
+  }
+}
+
 // parked[] is oldest first. Remove from the highest index down so the
 // remaining indexes stay put.
 uint32_t qd_park_shed(qd_park_store *st, int level, uint64_t *freed) {

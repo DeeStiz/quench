@@ -21,6 +21,7 @@
 #include "engine.h"
 #include "park_store.h"
 #include "qwen35.h"
+#include "turn_state.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -91,8 +92,10 @@ void qd_park_save_turn(qd_park_store *st, qd_stage_data_fn data_fn, uint32_t pos
 // Record a decoded input after it is queued for the forward step.
 void qd_park_push_live(qd_park_store *st, uint32_t id);
 // Start tracking a resumed turn: ids[0..count) are its prompt and reply so far,
-// the last of them queued for the next step. Its marks went with the pause.
+// the last of them queued for the next step.
 void qd_park_adopt(qd_park_store *st, const uint32_t *ids, uint32_t count);
+void qd_park_pause_marks(qd_park_store *st, qd_turn_state *ts, uint64_t limit);
+void qd_park_resume_marks(qd_park_store *st, qd_turn_state *ts);
 // Memory pressure (park_shed.h): drop least recent parked conversations,
 // never the live one. Returns how many; *freed gets the host bytes released.
 uint32_t qd_park_shed(qd_park_store *st, int level, uint64_t *freed);

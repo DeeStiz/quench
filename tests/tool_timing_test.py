@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import measure_tool
+import memory_probe
 
 
 def sse(*events):
@@ -26,7 +27,67 @@ def fragment(**function):
     }
 
 
+class MemoryLimitTest(unittest.TestCase):
+    def stats(self, anon=1, compressed=0, purgeable=0):
+        return (f"Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+                f"Anonymous pages: {anon << 16}.\n"
+                f"Pages occupied by compressor: {compressed << 16}.\n"
+                f"Pages purgeable: {purgeable << 16}.\n"
+                "Swapouts: 12.\n")
+
+    def limit(self, gib, stats, footprint=0):
+        with patch("memory_probe.subprocess.check_output", side_effect=[str(gib << 30), stats]):
+            return memory_probe.limit_bytes(footprint)
+
+    def test_footprint_limit_tracks_ram_and_preserves_the_48_gib_guard(self):
+        self.assertEqual(self.limit(48, self.stats()), 28 << 30)
+        for gib in (8, 16, 32, 64, 128):
+            with self.subTest(gib=gib):
+                self.assertEqual(self.limit(gib, self.stats()), (gib << 30) * 7 // 12)
+
+    def test_account_for_other_apps_but_do_not_count_the_server_twice(self):
+        stats = self.stats(anon=22, compressed=4, purgeable=1)
+        self.assertEqual(self.limit(48, stats), 17 << 30)
+        self.assertEqual(self.limit(48, stats, 4 << 30), 21 << 30)
+        self.assertEqual(self.limit(48, stats, 22 << 30), 28 << 30)
+        self.assertEqual(self.limit(128, self.stats(66)), 46 << 30)
+
+    def test_unavailable_or_invalid_measurements_fail_closed(self):
+        for gib, stats in ((0, self.stats()), (48, ""), (48, self.stats(42)),
+                           (48, self.stats(purgeable=2)), (48, self.stats().replace("Anonymous", "Missing")),
+                           (48, self.stats().replace("16384", "0"))):
+            with self.subTest(gib=gib, stats=stats), self.assertRaises(RuntimeError):
+                self.limit(gib, stats)
+        with patch("memory_probe.subprocess.check_output", side_effect=[self.stats(), "1"]):
+            self.assertEqual(memory_probe.host_state(), (1, 12))
+        with patch("memory_probe.subprocess.check_output", return_value=self.stats().replace("12.", "-1.")):
+            with self.assertRaisesRegex(RuntimeError, "Swapouts"):
+                memory_probe.host_state()
+
+
 class MemoryProbeTest(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch("memory_probe.limit_bytes", return_value=28 << 30))
+
+    def test_enforce_the_measured_limit_for_the_entire_window(self):
+        with (patch.dict(os.environ, QUENCH_ALLOW_PRESSURE="0"),
+              patch("memory_probe.host_state", return_value=(1, 10)),
+              patch("memory_probe.limit_bytes", return_value=60 << 30) as limit):
+            with memory_probe.MemoryProbe(lambda: 60 << 30) as probe:
+                pass
+            limit.assert_called_once_with(60 << 30)
+            self.assertEqual(probe.report()["footprint_limit_bytes"], 60 << 30)
+            with self.assertRaisesRegex(RuntimeError, "footprint="):
+                with memory_probe.MemoryProbe(lambda: (60 << 30) + 1):
+                    self.fail("over-limit sample was accepted")
+
+    def test_pressure_at_first_read_invalidates_the_window(self):
+        with (patch.dict(os.environ, QUENCH_ALLOW_PRESSURE="0"),
+              patch("memory_probe.host_state", side_effect=[(2, 10), (1, 10)]),
+              self.assertRaisesRegex(RuntimeError, "pressure=2")):
+            with memory_probe.MemoryProbe(lambda: 1024):
+                self.fail("pressure at the start of the window was ignored")
+
     def test_background_error_invalidates_successful_endpoints(self):
         import threading
         from memory_probe import MemoryProbe
@@ -55,7 +116,7 @@ class MemoryProbeTest(unittest.TestCase):
             with MemoryProbe(lambda: 1024) as probe:
                 probe.initial = 9
             self.assertIn("swapout delta=1", log.getvalue())
-            for value in (0, float("inf"), float("nan")):
+            for value in (0, True, None, float("inf"), float("nan")):
                 with self.subTest(value=value), self.assertRaisesRegex(RuntimeError, "invalid footprint"):
                     with MemoryProbe(lambda: 1024) as probe:
                         probe.footprint = lambda: value
@@ -72,7 +133,7 @@ class MemoryProbeTest(unittest.TestCase):
                 probe.watch()
             probe.check()
             self.assertEqual((probe.count, probe.peak), (2, 4096))
-            self.assertEqual(probe.report(), dict(normal_pressure=False,
+            self.assertEqual(probe.report(), dict(footprint_limit_bytes=28 << 30, normal_pressure=False,
                                                   host_swapout_delta=4,
                                                   memory_window_valid=False))
             self.assertEqual(log.getvalue().count("(allowed)"), 1)
@@ -260,6 +321,9 @@ class TimingTest(unittest.TestCase):
 
 
 class TimelineTest(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch("memory_probe.limit_bytes", return_value=28 << 30))
+
     def test_retries_complete_pair_in_original_order_after_thermal_change(self):
         from tempfile import TemporaryDirectory
         from types import SimpleNamespace

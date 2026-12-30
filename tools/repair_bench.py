@@ -16,7 +16,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from eval_tasks import parse_json
-from repair_tasks import Project, TASKS, TOOLS
+from repair_tasks import EXTENDED_TASKS, Project, TASKS, TOOLS
 from reasoning_bench import Fail, process_sample
 
 INSTRUCTIONS = (
@@ -66,11 +66,71 @@ def history(root):
     return result
 
 
-def suite_id():
+def suite_id(extended=False):
     h = hashlib.sha256()
     for name in ("repair_bench.py", "repair_tasks.py"):
         h.update(Path(__file__).with_name(name).read_bytes())
+    if extended:
+        h.update(b"extended")
     return h.hexdigest()
+
+
+def streamed(response, start):
+    """Time client-observed output, excluding role, heartbeat and usage events."""
+    first = visible = finish = usage = None
+    msg, calls = dict(role="assistant", content=None), {}
+    for line in response:
+        if not line.startswith(b"data:"):
+            continue
+        data = line[5:].strip()
+        if data == b"[DONE]":
+            break
+        elapsed = time.monotonic() - start
+        event = json.loads(data)
+        if not isinstance(event, dict) or event.get("error"):
+            raise ValueError("invalid stream or server error")
+        if event.get("usage"):
+            usage = event["usage"]
+        for choice in event.get("choices", []):
+            if not isinstance(choice, dict) or choice.get("index", 0) != 0 or finish is not None:
+                raise ValueError("unexpected stream choice")
+            delta = choice.get("delta", {})
+            if not isinstance(delta, dict) or delta.get("role", "assistant") != "assistant":
+                raise ValueError("unexpected stream delta")
+            for key in ("content", "reasoning_content", "reasoning"):
+                if delta.get(key):
+                    msg[key] = (msg.get(key) or "") + delta[key]
+                    if first is None:
+                        first = elapsed
+                    if key == "content" and visible is None:
+                        visible = elapsed
+            for part in delta.get("tool_calls") or []:
+                index = part["index"]
+                if type(index) is not int or not 0 <= index <= len(calls):
+                    raise ValueError("invalid tool index")
+                call = calls.setdefault(index, dict(function=dict(name="", arguments="")))
+                for key in ("id", "type"):
+                    if part.get(key):
+                        if call.setdefault(key, part[key]) != part[key]:
+                            raise ValueError("tool identity changed")
+                fn = part.get("function") or {}
+                if not isinstance(fn, dict):
+                    raise ValueError("invalid tool fragment")
+                for key in ("name", "arguments"):
+                    if fn.get(key):
+                        call["function"][key] += fn[key]
+                        if first is None:
+                            first = elapsed
+                        if visible is None:
+                            visible = elapsed
+            finish = choice.get("finish_reason")
+    else:
+        raise ValueError("stream missing [DONE]")
+    if not isinstance(finish, str) or not finish:
+        raise ValueError("stream missing finish reason")
+    if calls:
+        msg["tool_calls"] = list(calls.values())
+    return dict(choices=[dict(message=msg, finish_reason=finish)], usage=usage), first, visible
 
 
 def count(turns, *path):
@@ -107,7 +167,7 @@ def tool_call(message, finish):
 
 
 def run_task(name, settings, send, pid=None, *, prefix=()):
-    task = TASKS[name]
+    task = EXTENDED_TASKS[name]
     messages = [*prefix, dict(role="user", content=f"{task.prompt}\n{INSTRUCTIONS}")]
     turns, seen = [], set()
     first_tool = first_test = error = None
@@ -121,10 +181,15 @@ def run_task(name, settings, send, pid=None, *, prefix=()):
             for _ in range(MAX_TURNS):
                 data = json.dumps(dict(settings, messages=messages, tools=TOOLS)).encode()
                 then = time.monotonic()
-                reply = json.loads(send(data))
+                raw = send(data)
+                if isinstance(raw, tuple):
+                    reply, first, visible = raw
+                else:
+                    reply, first, visible = json.loads(raw), None, None
                 if not isinstance(reply, dict):
                     raise ValueError("expected a chat completion")
-                turns.append(dict(seconds=time.monotonic() - then, response=reply))
+                turns.append(dict(seconds=time.monotonic() - then, response=reply,
+                                  first_token_s=first, first_visible_s=visible))
                 choice = reply["choices"][0]
                 message, finish = choice["message"], choice["finish_reason"]
                 if not isinstance(message, dict) or message.get("role") != "assistant":
@@ -179,11 +244,25 @@ def summary(rows):
     successes = sum(r["passed"] for r in rows)
     wall = sum(r["wall_s"] for r in rows)
     errors = sum(r["error"] is not None for r in rows)
+    turns = [turn for row in rows for turn in row["turns"]]
     return dict(tasks=len(rows), successes=successes, errors=errors, wall_s=wall,
+                output_tokens=count(turns, "completion_tokens"),
+                prompt_tokens=count(turns, "prompt_tokens"),
+                cached_tokens=count(turns, "prompt_tokens_details", "cached_tokens"),
+                **latencies(turns),
                 seconds_per_success=wall / successes if not errors and successes else None,
                 first_checks_passed=sum(r["first_check_passed"] is True for r in rows),
                 peak_endpoint_bytes=max((r["footprint_bytes"] for r in rows
                                          if r["footprint_bytes"] is not None), default=None))
+
+
+def latencies(turns):
+    result = dict(turns=len(turns))
+    for key in ("first_token_s", "first_visible_s"):
+        times = [t[key] for t in turns if t.get(key) is not None]
+        result[key + "_samples"] = len(times)
+        result["mean_" + key] = sum(times) / len(times) if times else None
+    return result
 
 
 def main(argv=None):
@@ -192,6 +271,8 @@ def main(argv=None):
     p.add_argument("output", type=Path)
     p.add_argument("--port", required=True, type=int)
     p.add_argument("--engine", default="quench", help="label the server implementation")
+    p.add_argument("--extended", action="store_true", help="grade all 25 cases instead of the four calibration cases")
+    p.add_argument("--stream", action="store_true", help="time streamed reasoning, content and tool deltas")
     p.add_argument("--effort", default="default", choices=["default", "none", "low", "medium", "high", "xhigh"])
     p.add_argument("--limit", type=int, default=512, help="maximum tokens per request")
     p.add_argument("--server-pid", type=int, help="sample the isolated server footprint on macOS")
@@ -211,16 +292,21 @@ def main(argv=None):
         post = build_opener(ProxyHandler({}), NoRedirect()).open
 
     def send(data):
+        start = time.monotonic()
         with post(Request(url, data, {"Content-Type": "application/json"}), timeout=120) as response:
-            return response.read()
+            return streamed(response, start) if args.stream else response.read()
 
     settings = dict(model=args.model, temperature=0, max_tokens=args.limit)
+    if args.stream:
+        settings.update(stream=True, stream_options=dict(include_usage=True))
     if args.effort != "default":
         settings["reasoning_effort"] = args.effort
     os.umask(0o077)
     with args.output.open("x") as f:
-        rows = [run_task(name, settings, send, args.server_pid, prefix=prefix) for name in TASKS]
-        report = dict(suite=suite_id(), engine=args.engine, settings=settings, rows=rows,
+        tasks = EXTENDED_TASKS if args.extended else TASKS
+        rows = [run_task(name, settings, send, args.server_pid, prefix=prefix) for name in tasks]
+        report = dict(suite=suite_id(args.extended), extended=args.extended,
+                      engine=args.engine, settings=settings, rows=rows,
                       summary=summary(rows))
         if prefix:
             report["prefix_sha256"] = hashlib.sha256(json.dumps(prefix).encode()).hexdigest()
