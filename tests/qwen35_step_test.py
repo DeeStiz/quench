@@ -28,7 +28,8 @@ TILED = 0x80000000  # QD_TILED_HEADS
 
 class Step(ct.Structure):
     _fields_ = [("x", U32), ("scaled", U32), ("squares", U32), ("H", U32), ("rows", U32),
-                ("offset", U32), ("eps", F32), ("verify", ct.c_int), ("f16", ct.c_int)]
+                ("offset", U32), ("eps", F32), ("verify", ct.c_int), ("f16", ct.c_int),
+                ("norm", U32), ("has_norm", ct.c_int)]
 
 
 def to_bf16(x):
@@ -42,6 +43,7 @@ def declare(lib):
     for name, args in {
             "qd_step_norm": [P, S, U32],
             "qd_step_project": [P, S, Matrix, U32, U32],
+            "qd_step_head": [P, S, Matrix, U32, U32, ct.c_int],
             "qd_step_glu": [P, S, Matrix, Matrix, U32, U32],
             "qd_step_residual": [P, S, U32, Matrix, U32, ct.c_int, U32],
             "qd_step_conv": [P, S, Matrix, U32, U32, U32, U32, U32, U32],
@@ -181,15 +183,18 @@ class Test:
             d.run(lambda g, r=r, one=one: emit(g, one, keep, r))
             single.append([d.read(h, t) for h, (_, t) in zip(keep, outputs)])
         block = [d.buffer(nbytes=ROWS * n * np.dtype(t).itemsize) for n, t in outputs]
-        for rows in (1, 2, 3, 5, 8):
+        for rows in range(1, ROWS + 1):
             if prepare:
                 prepare(None)
             whole.rows = rows
+            for h in block:
+                d.fill(h, 0x7E)
             d.run(lambda g: emit(g, whole, block, None))
             for i, (h, (n, t)) in enumerate(zip(block, outputs)):
                 got = d.read(h, t).reshape(ROWS, n)
                 for r in range(rows):
                     self.same(f"{what}: row {r} of {rows}", got[r], single[r][i])
+                assert (got[rows:].view(np.uint8) == 0x7E).all(), f"{what}: wrote past {rows} rows"
         whole.rows = ROWS
         return [d.read(h, t).reshape(ROWS, n) for h, (n, t) in zip(block, outputs)]
 
@@ -204,6 +209,17 @@ class Test:
 
         y, = self.blocks(f"project {tag}", whole, ones, [(I, np.uint16)],
                          lambda g, s, o, r: L.qd_step_project(g, ct.byref(s), up.matrix(), o[0], I))
+        if bits == 4:
+            # The head overwrites the first sum of squares per row with the inverse RMS.
+            for rows in range(1, ROWS + 1):
+                head = Step.from_buffer_copy(whole)
+                head.rows = rows
+                head.squares = d.buffer(d.read(whole.squares, np.float32))
+                d.fill(separate, 0x7E)
+                d.run(lambda g: L.qd_step_head(g, ct.byref(head), up.matrix(), separate, I, 1))
+                got = d.read(separate, np.uint16).reshape(ROWS, I)
+                self.same(f"head {tag}: {rows} rows", got[:rows], y[:rows])
+                assert (got[rows:] == 0x7E7E).all(), f"head {tag}: wrote past {rows} rows"
         U = dense(d, up, I, H)
         old = lambda g: L.qd_matrix_range(g, old_in, up.matrix(), separate, H, I, ROWS, 0, I, 0)
         d.run(old)
@@ -252,7 +268,7 @@ class Test:
                 o = [d.buffer(X[r]), self.half(H), d.buffer(nbytes=H // 16 * 4)]
                 d.run(lambda g, r=r, o=o: emit(g, ones[r], o, r))
                 single.append([d.read(h, t) for h, t in zip(o, (np.uint16, np.uint16, np.float32))])
-            for rows in (1, 3, 8):
+            for rows in range(1, ROWS + 1):
                 o = [d.buffer(X), self.half(ROWS, H), d.buffer(nbytes=ROWS * H // 16 * 4)]
                 whole.rows = rows
                 d.run(lambda g, o=o: emit(g, whole, o, None))
@@ -285,6 +301,49 @@ class Test:
         self.same(f"residual {tag}: squares", d.read(s.squares, np.float32),
                   d.read(t.squares, np.float32))
 
+    def q5_norm(self):
+        # (1 + a)^2 - (1 + 2a) - a^2 cancels exactly in F32. Rounding the
+        # first product to BF16 loses a^2, which a constant column exposes.
+        d, L, H, a = self.dev, self.lib, 256, 7 / 128
+        x = np.zeros((2, H), np.float32)
+        x[0, :3] = 1 + a, -(1 + 2 * a), -a * a
+        x[1, 3] = 1  # a nonzero control row
+        weight = np.ones(H, np.float32)
+        weight[0] += a
+        for number, offset in ((13, 0), (7, 1)):
+            # Unit weights in Q5_K (eight unit subscales) and Q5_1.
+            blocks = np.zeros((H, 176) if number == 13 else (H * H // 32, 24), np.uint8)
+            blocks[:, 1] = 0x3C  # d = half(1)
+            if number == 13:
+                blocks[:, 4:8] = blocks[:, 12:16] = 1
+            blocks[:, 48 if number == 13 else 8:] = 0x11
+            b, w = d.buffer(blocks), d.buffer(to_bf16(weight - offset))
+            m = Matrix(b, b, b, GGML + number, 0)
+            s = Step(d.buffer(to_bf16(x)), self.half(2, H), d.buffer(nbytes=2 * H // 16 * 4),
+                     H, 2, offset, EPS, 1)
+            proj, glu, zeros = (self.half(2, H) for _ in range(3))
+
+            def emit(g):
+                if offset:  # a zero residual update prepares the next norm
+                    L.qd_step_residual(g, ct.byref(s), zeros, m, H, 1, w)
+                else:
+                    L.qd_step_norm(g, ct.byref(s), w)
+                L.qd_step_project(g, ct.byref(s), m, proj, H)
+                L.qd_step_glu(g, ct.byref(s), m, m, glu, H)
+            d.run(emit)
+            for op, out in (("project", proj), ("glu", glu)):
+                cancel, control = self.f(out, 2, H)
+                self.same(f"{op} {name(m.bits)} cancellation", cancel, np.zeros(H))
+                assert (control > 0).all()
+
+            # An expert may already have overwritten x. In that case use
+            # the original BF16 weighted row, even if a norm handle remains.
+            s.x, s.has_norm = zeros, 0
+            d.run(lambda g: L.qd_step_glu(g, ct.byref(s), m, m, glu, H))
+            rounded, reused = self.f(glu, 2, H)
+            self.same(f"glu {name(m.bits)} saved row", reused, control)
+            assert (rounded > 0).all()
+
     # ---- GatedDeltaNet ------------------------------------------------------------
     def linear_attention(self, H, Hk, Hv, bits, group, tiled=False):
         d, L, D, T = self.dev, self.lib, 128, 4
@@ -295,7 +354,6 @@ class Test:
         taps = d.buffer(bf16(self.rng, (C, T), 0.5))
         start = bf16(self.rng, (T - 1, C))
         state, save = d.buffer(start), self.half(ROWS, C)
-        kept = {}
 
         def fresh(r):
             # One-row steps follow each other; a block starts over.
@@ -318,6 +376,21 @@ class Test:
         again = self.half(ROWS, C)
         d.run(lambda g: L.qd_op_conv_silu(g, save, taps, state, again, ROWS, C, T, C))
         self.same(f"conv {tag}: rebuilt state", d.read(state, np.uint16), after)
+        if bits == 4:
+            # A partial acceptance must save exactly the same rollback rows as a full block.
+            history = np.concatenate([start, saved])
+            for rows in range(1, 5):
+                whole.rows = rows
+                fresh(None)
+                d.fill(save, 0x7E)
+                kernels, _ = d.run(lambda g: emit(g, whole, [again], None))
+                assert kernels == ["q35_step_conv_q4_rows2" if rows <= 2 else "q35_step_conv_q4_rows4"]
+                prefix = d.read(save, np.uint16).reshape(ROWS, C)
+                self.same(f"conv {tag}: saved {rows}", prefix[:rows], saved[:rows])
+                assert (prefix[rows:] == 0x7E7E).all(), f"conv {tag}: saved past {rows} rows"
+                self.same(f"conv {tag}: state at {rows}", d.read(state, np.uint16),
+                          history[rows:rows + T - 1].ravel())
+            whole.rows = ROWS
         V = N @ dense(d, qkv, C, H).T
         window = np.concatenate([bf16_float(start).astype(np.float64).reshape(T - 1, C), V])
         w = self.f(taps, C, T)
@@ -514,6 +587,7 @@ def main():
     for heads, kvh, offset, image, pos0 in ((8, 2, 0, 0, 0), (16, 4, 0, 0, 57), (24, 4, 1, 0, 700),
                                             (8, 4, 0, 0, 1088), (16, 4, 0, 1, 300), (16, 2, 1, 0, 1024)):
         t.attention(heads, kvh, offset, image, pos0)
+    t.q5_norm()
     print("relative error against float64, and of the kernels replaced")
     for what, new, old in t.lines:
         print(f"  {what:36s} {new:.6f}  {old:.6f}")

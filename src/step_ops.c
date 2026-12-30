@@ -2,6 +2,7 @@
 #include "step_ops.h"
 #include "checkpoint.h"
 #include "ggml_types.h"
+#include "gguf.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -13,7 +14,7 @@
 #define FORMAT(NAME, FORMAT, COUNT, WRITES)                                                        \
   {"q35_step_" NAME "_" FORMAT, COUNT, WRITES, 0}, {"q35_step_" NAME "_" FORMAT "_rows", COUNT, WRITES, 0}
 #define FORMATS(NAME, COUNT, WRITES)                                                               \
-  FORMAT(NAME, "q3", COUNT, WRITES), FORMAT(NAME, "q4", COUNT, WRITES),                            \
+  FORMAT(NAME, "q3", COUNT, WRITES), QD_STEP_Q4_SIGNATURES("q35_step_" NAME, COUNT, WRITES),       \
       FORMAT(NAME, "q5", COUNT, WRITES), FORMAT(NAME, "q6", COUNT, WRITES),                        \
       FORMAT(NAME, "q8", COUNT, WRITES), FORMAT(NAME, "bf16", COUNT, WRITES)
 #define F16_TABLES(NAME, COUNT, WRITES)                                                            \
@@ -28,7 +29,7 @@ static const qd_signature signatures[] = {
       FORMAT("conv", #TYPE_NAME, 9, BIT(6) | BIT(7) | BIT(8)),
     QD_GGML_TYPES(X)
 #undef X
-    FORMAT("head", "q4", 6, BIT(5)),
+    QD_STEP_Q4_SIGNATURES("q35_step_head", 6, BIT(5)),
     FORMAT("head", "q4_f16", 6, BIT(5)),
     FORMATS("project", 6, BIT(5)),
     FORMATS("glu", 9, BIT(8)),
@@ -89,16 +90,16 @@ static const packed_kernels *packed(uint32_t bits) {
   return &kernels[bits - QD_TYPE_GGML];
 }
 
-#define PICK(KIND, w, verify)                                                                      \
+#define PICK(KIND, w, verify, rows)                                                                \
   ((w).bits >= QD_TYPE_GGML ? packed((w).bits)->KIND[(verify) != 0]                                \
    : (w).bits == 3          ? ROWS(#KIND "_q3", verify)                                            \
-   : (w).bits == 4          ? ROWS(#KIND "_q4", verify)                                            \
+   : (w).bits == 4          ? QD_STEP_Q4_KERNEL("q35_step_" #KIND, verify, rows)                   \
    : (w).bits == 5          ? ROWS(#KIND "_q5", verify)                                            \
    : (w).bits == 6          ? ROWS(#KIND "_q6", verify)                                            \
    : (w).bits == 8          ? ROWS(#KIND "_q8", verify)                                            \
                             : ROWS(#KIND "_bf16", verify))
 #define PICK_TABLE(KIND, w, s)                                                                     \
-  (!(s)->f16 || !(w).bits ? PICK(KIND, w, (s)->verify)                                             \
+  (!(s)->f16 || !(w).bits ? PICK(KIND, w, (s)->verify, (s)->rows)                                  \
    : (w).bits == 3        ? ROWS(#KIND "_q3_f16", (s)->verify)                                     \
    : (w).bits == 4        ? ROWS(#KIND "_q4_f16", (s)->verify)                                     \
    : (w).bits == 5        ? ROWS(#KIND "_q5_f16", (s)->verify)                                     \
@@ -110,9 +111,25 @@ static const packed_kernels *packed(uint32_t bits) {
 // one threadgroup need more.
 static uint32_t columns(const qd_step *s) { return s->verify ? 4u : 2u; }
 
-void qd_step_norm(qd_graph *g, const qd_step *s, uint32_t w) {
+void qd_step_norm(qd_graph *g, qd_step *s, uint32_t w) {
+  s->norm = w;
+  s->has_norm = 1;
   EMIT(g, "q35_step_norm", B(s->x, w, s->scaled, s->squares), B(s->H, s->offset),
        s->H / QD_STEP_SPAN, s->rows, 1, 32);
+}
+
+// Q5_K and Q5_1 can give a large common weight to every channel, amplifying
+// the rounding in bf16(x * norm). Form that product in F32 in the dot instead.
+// GGML has no external scale table or group size, so pass norm and its flags
+// in those slots. If x was reused, scaled is still the original weighted row.
+static uint32_t step_input(const qd_step *s, qd_matrix *w) {
+  if (w->bits != QD_TYPE_GGML + QG_TYPE_Q5_K && w->bits != QD_TYPE_GGML + QG_TYPE_Q5_1)
+    return s->scaled;
+  w->group = s->has_norm ? 2u | s->offset : 0;
+  if (!s->has_norm)
+    return s->scaled;
+  w->scales = s->norm;
+  return s->x;
 }
 
 static void project(qd_graph *g, const qd_step *s, qd_matrix w, uint32_t y, uint32_t N,
@@ -127,11 +144,12 @@ static void project(qd_graph *g, const qd_step *s, qd_matrix w, uint32_t y, uint
   int shared = w.bits == 4 && (mode ? !strcmp(mode, "1") : tuned);
   if (shared)
     EMIT(g, "q35_step_inverse", B(s->squares), B(s->H, qd_f32_bits(s->eps)), 1, s->rows, 1, 32);
+  uint32_t x = step_input(s, &w);
   EMIT(g,
        !shared  ? PICK_TABLE(project, w, s)
        : s->f16 ? ROWS("head_q4_f16", s->verify)
-                : ROWS("head_q4", s->verify),
-       B(s->scaled, s->squares, w.weight, scales(w), biases(w), y),
+                : QD_STEP_Q4_KERNEL("q35_step_head", s->verify, s->rows),
+       B(x, s->squares, w.weight, scales(w), biases(w), y),
        B(s->H, N, s->rows, w.group, qd_f32_bits(s->eps)),
        up(N, simds * columns(s)), 1, 1, simds * 32u);
 }
@@ -146,14 +164,17 @@ void qd_step_head(qd_graph *g, const qd_step *s, qd_matrix w, uint32_t y, uint32
 
 void qd_step_glu(qd_graph *g, const qd_step *s, qd_matrix gate, qd_matrix upw, uint32_t y,
                  uint32_t N) {
+  uint32_t x = step_input(s, &gate);
   EMIT(g, PICK_TABLE(glu, gate, s),
-       B(s->scaled, s->squares, gate.weight, scales(gate), biases(gate), upw.weight, scales(upw),
+       B(x, s->squares, gate.weight, scales(gate), biases(gate), upw.weight, scales(upw),
          biases(upw), y),
        B(s->H, N, s->rows, gate.group, qd_f32_bits(s->eps)), up(N, 2u * columns(s)), 1, 1, 128);
 }
 
-void qd_step_residual(qd_graph *g, const qd_step *s, uint32_t in, qd_matrix w, uint32_t K,
+void qd_step_residual(qd_graph *g, qd_step *s, uint32_t in, qd_matrix w, uint32_t K,
                       int normed, uint32_t next) {
+  s->norm = next;
+  s->has_norm = normed;
   EMIT(g, PICK_TABLE(residual, w, s),
        B(in, w.weight, scales(w), biases(w), normed ? next : in, s->x, s->scaled, s->squares),
        B(K, s->H, s->rows, w.group, s->offset | (normed ? 2u : 0u)), s->H / QD_STEP_SPAN, 1, 1,
@@ -162,8 +183,9 @@ void qd_step_residual(qd_graph *g, const qd_step *s, uint32_t in, qd_matrix w, u
 
 void qd_step_conv(qd_graph *g, const qd_step *s, qd_matrix w, uint32_t taps, uint32_t state,
                   uint32_t y, uint32_t save, uint32_t C, uint32_t T) {
-  EMIT(g, PICK(conv, w, s->verify),
-       B(s->scaled, s->squares, w.weight, scales(w), biases(w), taps, state, y, save ? save : y),
+  uint32_t x = step_input(s, &w);
+  EMIT(g, PICK(conv, w, s->verify, s->rows),
+       B(x, s->squares, w.weight, scales(w), biases(w), taps, state, y, save ? save : y),
        B(s->H, C, s->rows, w.group, qd_f32_bits(s->eps), T), up(C, 4u * columns(s)), 1, 1, 128);
 }
 

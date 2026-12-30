@@ -165,6 +165,10 @@ docs-link-test:
 # Graders, prompt generation and compare mode of tools/reasoning_bench.py (no server).
 reasoning-bench-test:
 	$(PYTHON) tests/reasoning_bench_test.py
+	$(PYTHON) tests/repair_tasks_test.py
+	$(PYTHON) tests/repair_bench_test.py
+	$(PYTHON) tests/repair_compare_test.py
+	$(PYTHON) tests/calibrate_coding_test.py
 
 # Offline fixtures. The real proof checker and inference run separately.
 lean-bench-test:

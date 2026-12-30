@@ -287,3 +287,34 @@ const char *qc_plan_budget(qc_budget_options options, const json_t *value,
   }
   return NULL;
 }
+
+// Only a single plain read(path) function qualifies for the reminder.
+static int read_path_tool(const json_t *tools) {
+  if (json_array_size(tools) != 1)
+    return 0;
+  json_t *tool = json_array_get(tools, 0);
+  json_t *fn = json_object_get(tool, "function");
+  json_t *params = json_object_get(fn, "parameters");
+  json_t *fields = json_object_get(params, "properties");
+  json_t *required = json_object_get(params, "required");
+  return exact(json_object_get(tool, "type"), "function") &&
+         exact(json_object_get(fn, "name"), "read") && !json_is_true(json_object_get(fn, "strict")) &&
+         exact(json_object_get(params, "type"), "object") && json_object_size(fields) == 1 &&
+         exact(json_object_get(json_object_get(fields, "path"), "type"), "string") &&
+         json_array_size(required) == 1 && exact(json_array_get(required, 0), "path");
+}
+
+// The server flag enables the same file-selection reminder with or without
+// a cap. On a plain server the client must opt in with "steps".
+int qc_guide_navigation(qc_budget_options options, const qc_budget *budget,
+                        const json_t *body) {
+  if (!options.supported || !options.thinking || options.explicit_effort ||
+      json_object_get(body, "response_format") || json_object_get(body, "tool_choice") ||
+      json_object_get(body, "parallel_tool_calls"))
+    return 0;
+  const char *step = budget->step;
+  const json_t *tools = json_object_get(body, "tools");
+  if (!step && options.steps && exact(json_object_get(body, "reasoning_budget"), "unlimited"))
+    qc_step_budget(json_object_get(body, "messages"), tools, &step);
+  return step && !strcmp(step, "navigation") && read_path_tool(tools);
+}

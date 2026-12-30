@@ -974,11 +974,14 @@ static int prewarm(gemma *e) {
   const uint32_t kinds = 2 * sizeof rows / sizeof *rows;
   const char *names[512]; // GGUF files mix many types
   uint32_t count = 0;
-  // Then the decode steps of gemma4_step.c, which only differ between one row
-  // and more. The draft model comes last.
-  const uint32_t steps = kinds + (e->steps ? e->verify ? 2u : 1u : 0u);
+  // First width of each Q4 decode/verify kernel. The draft model comes last.
+  static const uint32_t decode[] = {1, 2, 3, 5};
+  uint32_t steps = kinds;
+  while (e->steps && steps - kinds < sizeof decode / sizeof *decode &&
+         decode[steps - kinds] <= e->verify + 1u)
+    ++steps;
   for (uint32_t i = 0; i < steps + (e->drafter != NULL); i++) {
-    uint32_t m = i < kinds ? rows[i / 2] : i == kinds ? 1u : 2u, ops = 0;
+    uint32_t m = i < kinds ? rows[i / 2] : i < steps ? decode[i - kinds] : 2u, ops = 0;
     if (m > e->work_rows)
       continue;
     uint32_t head = m <= e->verify + 1u ? m : 1u;

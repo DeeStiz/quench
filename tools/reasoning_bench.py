@@ -128,6 +128,8 @@ def trial(base, model, name, seed, effort, temperature, limit, strict_format, se
     body = dict(model=model, messages=[dict(role="user", content=prompt)],
                 temperature=temperature, top_p=0.95, top_k=top_k, presence_penalty=0,
                 seed=seed, reasoning_effort=effort, max_tokens=limit)
+    if effort == "default":
+        del body["reasoning_effort"]
     if strict_format:
         body["messages"].insert(0, dict(role="system", content=(
             "A program parses your final answer. Follow the requested output format exactly. "
@@ -220,6 +222,8 @@ def run_task(task, send, model, seed, effort, temperature, limit, strict_format,
                 body = dict(model=model, messages=messages, temperature=temperature, top_p=0.95,
                             top_k=top_k, presence_penalty=0, seed=seed, reasoning_effort=effort,
                             max_tokens=limit)
+                if effort == "default":
+                    del body["reasoning_effort"]
                 if task.tools:
                     body["tools"] = task.tools
                 for key, value in turn.request.items():
@@ -410,7 +414,9 @@ def main(argv=None, send=None):
                    default="mixed")
     p.add_argument("--server-pid", type=int, help="sample this macOS server's footprint and energy (agent suite)")
     p.add_argument("--seed", type=int, default=117, help="sampling seed sent to the server")
-    p.add_argument("--effort", choices=["none", "low", "medium", "high", "xhigh"], default="xhigh")
+    p.add_argument("--effort", choices=["default", "none", "low", "medium", "high", "xhigh"],
+                   default="xhigh", help="send xhigh unless specified, use 'default' for the server profile "
+                   "except where the task requires its own settings")
     p.add_argument("--temperature", type=float, default=0.0)
     p.add_argument("--limit", type=int, default=4096)
     p.add_argument("--strict-format", action="store_true",

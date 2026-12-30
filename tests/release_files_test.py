@@ -1,5 +1,6 @@
 """Check the texts that go out with a release: archive README, Homebrew formula and release notes."""
 
+import ast
 from pathlib import Path
 import re
 import shutil
@@ -59,6 +60,33 @@ class ReleaseFilesTests(unittest.TestCase):
         self.assertTrue(images)
         for image in images:
             self.assertIn(image, rules)
+
+    def test_archive_includes_the_calibration_imports(self):
+        rules = release_files.read("mk/release.mk").replace("\\\n", " ")
+        listed = re.search(r"^RELEASE_CALIBRATION := (.*)$", rules, re.M)
+        self.assertIsNotNone(listed)
+        self.assertIn('@cp $(RELEASE_CALIBRATION) "$(RELEASE_DIR)/tools/"', rules)
+        self.assertIn('libexec.install Dir["*"]', release_files.formula(SHA256))
+        # Check that every startup dependency is bundled or in the standard library.
+        needed = set()
+        pending = ["tools/calibrate_coding.py"]
+        while pending:
+            path = pending.pop()
+            if path in needed:
+                continue
+            needed.add(path)
+            for stmt in ast.parse(release_files.read(path), filename=path).body:
+                if isinstance(stmt, ast.Import):
+                    imports = [alias.name for alias in stmt.names]
+                elif isinstance(stmt, ast.ImportFrom):
+                    imports = [stmt.module]
+                else:
+                    continue
+                for module in imports:
+                    name = module.split(".")[0]
+                    if name not in sys.stdlib_module_names:
+                        pending.append(f"tools/{name}.py")
+        self.assertEqual(set(listed[1].split()), needed)
 
     @unittest.skipUnless(shutil.which("git"), "needs git")
     def test_refuses_uncommitted_changes(self):

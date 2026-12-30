@@ -166,7 +166,8 @@ static void check_blocks(void) {
         const qd_op *a = &one[i], *b = &block[i];
         size_t name = strlen(a->kernel);
         assert(!strncmp(a->kernel, b->kernel, name));
-        assert(!b->kernel[name] || !strcmp(b->kernel + name, "_rows"));
+        const char *suffix = rows <= 2 ? "_rows2" : rows <= 4 ? "_rows4" : "_rows";
+        assert(!strcmp(b->kernel + name, counts_rows(a) ? suffix : ""));
         assert(a->count == b->count && !memcmp(a->buffers, b->buffers, sizeof a->buffers));
         if (is(a, "gemma_embed_scale"))
           continue; // counts elements
@@ -202,6 +203,14 @@ static void check_formats(void) {
   l->down.bits = 8; // each projection picks its own kernel
   assert(gemma4_step_formats(&config, &roles));
   build(one, 0, 1, 0);
+  uint32_t n = build(block, 0, 2, 1);
+  uint32_t found = 0;
+  for (uint32_t i = 0; i < n; ++i)
+    if (is(&block[i], "gemma_step_out") && block[i].buffers[1] == l->down.weight) {
+      assert(!strcmp(block[i].kernel, "gemma_step_out_q8_rows"));
+      ++found;
+    }
+  assert(found == 1);
   l->down.bits = 6; // 3/5/6-bit supported on fused decode steps
   assert(gemma4_step_formats(&config, &roles));
   l->down.bits = 7; // unsupported width

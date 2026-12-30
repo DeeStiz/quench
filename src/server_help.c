@@ -29,7 +29,7 @@ static const help_line k_help[] = {
     {"--repetition-penalty X", "Discourage repeats (1 disables, unavailable on NemoChonk)"},
     {"--reasoning-budget auto|N|unlimited", "Short answers by model, a Qwen4 target, or native defaults"},
     {"--adaptive-reasoning", "Reason less on simple, routine requests (Qwen4)"},
-    {"--step-reasoning", "The same for each tool step, and stop loops sooner"},
+    {"--step-reasoning", "Guide file lookups, budget tool steps and stop loops sooner"},
     {"--strict-model", "Reject unknown model names"},
 
     {"Speed", NULL},

@@ -260,7 +260,7 @@ static void head_ranges(const q35_forward *f, qd_graph *g, uint32_t normed) {
 
 // ---- Decode steps -------------------------------------------------------------
 
-static void step_linear(q35_forward *f, qd_graph *g, const qd_step *s,
+static void step_linear(q35_forward *f, qd_graph *g, qd_step *s,
                         const q35_layer *L, const q35_state *S) {
   const q35_config *c = &f->c;
   uint32_t rows = s->rows, cd = q35_conv_dim(c), vd = q35_value_dim(c);
@@ -296,7 +296,7 @@ static void step_linear(q35_forward *f, qd_graph *g, const qd_step *s,
   qd_step_residual(g, s, out, L->out, vd, 1, L->post_norm);
 }
 
-static void step_attention(q35_forward *f, qd_graph *g, const qd_step *s,
+static void step_attention(q35_forward *f, qd_graph *g, qd_step *s,
                            const q35_layer *L, const q35_state *S,
                            uint32_t start) {
   const q35_config *c = &f->c;
@@ -339,6 +339,7 @@ static void step_experts(q35_forward *f, qd_graph *g, uint32_t layer_id, const q
   uint32_t score = scratch_alloc(f, (uint64_t)rows * 2u);
   uint32_t down = scratch_alloc(f, (uint64_t)rows * H * 2u);
   qd_step sum = *s;
+  sum.has_norm = 0; // sum.x will hold the gated output, not the router input
   sum.x = scratch_alloc(f, (uint64_t)rows * H * 2u);
   qd_step_project(g, s, l->shared_gate, score, 1);
   qd_matrix_linear(g, act, l->down, down, f->c.inter, H, rows);

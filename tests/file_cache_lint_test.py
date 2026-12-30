@@ -30,6 +30,7 @@ ALLOWED = {
     "bench.c": {"fread": (1, BENCH)},
     "chat_template.c": {"fread": (1, SMALL)},
     "cli.c": {"fread": (1, SMALL)},
+    "coding_profile.c": {"fread": (1, "fingerprints the server executable and Metal libraries only")},
     "decision_config.c": {"mmap": (1, IN_PLACE)},
     "decode_main.c": {"fread": (4, SMALL)},
     "dflash.c": {"mmap": (1, IN_PLACE), "pread": (1, HEADER)},

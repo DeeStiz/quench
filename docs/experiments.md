@@ -2,6 +2,313 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Local coding calibration
+
+December 29, 2026, 48 GiB M5 Max. The [coding calibrator](commands.md#choose-a-model-for-coding)
+ran [four repairs](evaluation.md#graded-file-repairs), suite `6e6c508eb6e9`,
+with Muse Glimmer 1.5 30B Quench4 and its INT4 assistant. BF16 KV and
+prefill, 2,048-row chunks, 32,768 positions, DFlash2 capped at 16 rows,
+early prefix checkpoints and background deferral. Greedy requests,
+384 output tokens each, no client effort setting. The server planned
+18.00 GiB of Metal allocation.
+
+A first run tried both copies alone and the assistant. Copies alone
+solved 2/4 at xhigh and 4/4 at low, but the Mac warmed to fair.
+Two assistant launches and the final copies baseline missed the thermal
+gate. The tool refused to write a profile. In the two usable assistant
+runs it solved 4/4 at low and 2/4 at xhigh.
+
+The repeat held the installed assistant fixed (`--require-draft`) and
+allowed 28 seconds between processes plus time to return to nominal.
+Fresh servers ran xhigh, low, low and xhigh, with an eight-token primer
+outside the timed region. Client time includes every graded request
+and all four tasks, even misses.
+
+| Reasoning | Passed per run | Seconds per run | Seconds per success | Output IDs per run | Cached prompt IDs per run |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Native (xhigh) | 2/4 | 21.21, 21.28 | 10.62 | 2,658 | 19,908 |
+| Auto (low) | 4/4 | 15.63, 15.75 | 3.92 | 1,679 | 22,609 |
+
+The first valid tool result on each repair took 1.05–1.76 s at xhigh
+and 0.54–1.30 s at low. The native setting hit the per-request output
+limit on both single-file calibration tasks. Both modes repaired the
+conflict and changed both files on the retry task. All four timed runs
+had nominal thermal endpoints, normal pressure and zero swap-outs.
+Sampled process footprint peaked at 1.49 GiB. This excludes much of the
+mapped model, so use the Metal plan for fit. The target's `SHA256SUMS`
+digest starts `24a70e8f54c6`, the assistant's HF revision `1966a87abdb3`,
+and the server's SHA-256 `3994a9989dd2`.
+
+A separate `optimize --workload coding --serve` process loaded the
+private test profile. Its catalog confirmed low reasoning, 16-row
+DFlash2, BF16 KV and 32,768 positions. It solved the conflict case
+after a 10,727-token opening prompt with the earlier review
+(`--history .`, prefix digest `3fea1d8a05b0`). The four short tasks
+alone cannot establish a general coding default. The user must opt
+into calibration before Quench uses this selection.
+
+In a separate longer replay, each fresh server solved both held-out
+tasks after the same review, with a 10,727-token opening request on
+the conflict task and 10,739 tokens on the retry. Seed 117, greedy,
+384 output tokens per request, order xhigh, low, low, xhigh. This
+control disabled parking and keep-warm, and omitted the extra prefix
+and deferral flags. Output counts for the two tasks together were
+1,295 at xhigh and 815 at low. Full output IDs repeated within each
+setting (SHA-256 prefixes `2982eb068441` and `8ba467be0e59`). Pressure
+was normal and swap-outs stayed at zero. All four runs had fair thermal
+readings, so they count for correctness and tokens only.
+
+An unassisted mlx-lm run with the same Glimmer weights and low
+reasoning did not finish the four repairs within the 150-second
+comparison limit. It provides neither a score nor a speed ratio.
+
+### Controls on other models
+
+Use the [paired report check](evaluation.md#graded-file-repairs) on
+isolated runs, and check prompt hashes and full output IDs from the
+native recordings separately. No calibrated plan was saved for the
+following checkpoints.
+
+**Qwen3.5 4B.** A second comparison used oMLX 0.8.5 with the
+[original weights](#short-verification-blocks-on-mlx-4-bit-weights)
+and the same greedy repairs at 384 output tokens per turn. Quench
+used automatic reasoning, BF16 KV and prefill, copies and 8,192
+positions. oMLX used `enable_thinking=false`, a fresh paged cache
+and one concurrent request. Fresh servers in Quench, oMLX, oMLX,
+Quench order all passed cartons and overlap only. Output counts per
+run were 1,396 and 1,461 respectively. Sampled peak process footprint
+was 3.18 and 4.05 GiB respectively, pressure normal, zero swap-outs.
+All four had fair thermal readings, ruling out a timing comparison.
+
+**Qwen4.** In a preliminary single pass on `9c4d2476`, the 35B-A3B
+abliterated oQ4 checkpoint with its built-in MTP head passed three
+repairs at both native and automatic reasoning. Both missed the
+two-file retry, with 926 and 697 output tokens across the four tasks.
+BF16 KV and prefill, 8,192 positions, 2,048-row chunks, greedy,
+384 output tokens per turn. Both runs were warm enough to exclude
+timing. The separate full step workflow stopped when Qwen4 requested
+both the ring file and an unrelated file.
+
+For the [selection probes](server-api.md#experimental-qwen4-reasoning-budgets),
+use `tests/step_reasoning_test.py MODEL_ID --selection-only` on a fresh
+server with the r12 DFlash2 assistant capped at four rows and
+`--step-reasoning`. Temperature 0.6, 4,096 output tokens, three seeds
+for each of four files. Both builds scored 6/12 in steps mode (1,418
+output IDs) and 5/12 with unlimited reasoning (3,858). All 24 file
+choices, prompt hashes, output IDs, reuse counts and stop reasons
+matched across builds. Steps missed two choices where unlimited
+succeeded. See the [follow-up with a file lookup reminder](#qwen4-file-selection).
+
+**Qwen3.8 27B 4-bit.** HF revision `b935172e4bb5`. Same short
+repair settings as [Qwen3.5](#multi-turn-file-repairs), suite
+`6e6c508eb6e9`, fresh processes in stock, candidate, mlx-lm and
+reverse order. The four native recordings matched on every prompt
+hash, output ID, reuse count and stop reason (combined SHA-256
+prefix per run `9fa412b13df7`). Each produced 1,416 output IDs.
+Each mlx-lm run produced 1,406.
+
+The strict workflow score was 0/4 on both Quench builds and 1/4 on
+mlx-lm, in both orders. Replaying each recorded tool call into a
+fresh project, checking its return value and testing all inputs on
+the final files gave a different picture. Quench fixed both overlap
+and cursor, then explained the patch instead of replying `FIXED`.
+mlx-lm fixed and confirmed cursor only. The remaining attempts used
+all twelve turns. Neither server qualified. Pressure stayed normal,
+with no swap-outs. Five runs had at least one fair thermal endpoint,
+so the times are excluded.
+
+## Qwen4 file selection
+
+December 29, 2026. On the [same Qwen4 checkpoint and settings](#controls-on-other-models),
+the original selector often chose a header before an implementation.
+Forcing one tool call prevented extra reads but left the steps score
+at 6/12. Changing the tool description reached 11/12. Several short
+reminders after the list reached 12/12. The selected reminder asks the
+model to match the full path and extension and respect a request for
+one file. It contains no file names, suffixes or language examples.
+
+The unchanged `tests/step_reasoning_test.py` passed with BF16 KV and
+prefill, 8,192 positions, 2,048-row chunks and r12 DFlash2 at four
+rows. The page and ring repairs passed both initially and on retry,
+including 65,537 and 8,256 inputs per pass respectively. Both modes
+made one correct read and reported the right count. The edits and
+retries matched across modes.
+
+With `--step-reasoning`, both arms see the reminder. On the twelve
+alternating selection pairs at temperature 0.6, steps passed 12/12
+(723 output IDs including 349 reasoning IDs, 3.444 s). Unlimited
+passed 12/12 (732 including 358, 3.498 s). Only one step hit the cap.
+Times sum local HTTP calls after warmup in a single run. Thermal
+endpoints were nominal, pressure normal and swap-outs zero. Sampled
+peak process footprint was 1.71 GiB, excluding most mapped weights.
+These are quality checks, insufficient for a speed claim.
+
+On a fresh server without the flag, the request-level `"steps"`
+option also passed 12/12. Plain `"unlimited"` repeated the original
+5/12 and matched all twelve pre-change prompt hashes, output ID
+sequences and finish reasons. The reminder adds 35 prompt tokens
+in the measured Qwen4 navigation requests.
+
+The twelve probes informed the wording. A separate check alternated
+source and header requests for four different modules in a different
+directory, with two seeds each. Both modes returned 8/8 sources and
+8/8 headers, one call each. The plain unrestricted control also
+passed all 16. This small read-only catalog does not qualify larger
+agent sessions.
+
+A separate oMLX 0.8.5 server used the same local checkpoint, user
+messages, tool definitions and seed values. It passed both greedy
+lookups and 6/12 sampled selections (1,695 completion tokens,
+16.167 s for the twelve local HTTP calls after warmup, one client).
+It used a fresh paged cache, its own template and sampler, and no
+Quench reminder or DFlash2 assistant. The prompt lengths differed by
+four tokens from unmodified Quench. Thermal endpoints were nominal
+with normal pressure and zero swap-outs. The different prompts and
+outputs preclude a matched-token speed comparison.
+
+## Short verification blocks on MLX 4-bit weights
+
+December 29, 2026, 48 GiB M5 Max, macOS 27.3 (26C62). Against `9c4d2476`,
+specializing the BF16-scale Q4 kernels cut Gemma 4 E2B verification time
+by 37% at two rows and 27% at three. Drafted replies gained about 1%.
+The kernels cover 1–2 and 3–4 verification rows. Ordinary one-row decode,
+5–8 rows, FP16 scales and packed GGUF use their existing kernels.
+The stock and candidate Metal libraries had SHA-256 prefixes
+`cae8da99a603` and `b0def4f4f1f2`.
+
+**Gemma 4 E2B.** Four fresh processes in stock, candidate, candidate,
+stock order. Both builds ran `gemma4_draft_bench` with
+`GEMMA4_BENCH_IDS` pointing at a fresh file for each process,
+`GEMMA4_BUILT_IN_COSTS=1`, 8-ID copies and the five prompts from
+[the draft test](../tests/gemma4_draft_test.py) (review, code, prose,
+math and JSON, input file SHA-256 prefix `923624bd44df`). The target was
+`gemma-4-e2b-it-4bit` with `gemma-4-E2B-it-assistant` (assistant weight
+SHA-256 `93682eb1c97639d18f007704dc880bd74cbe530adaf7b1bb561213863fdad2a6`).
+
+After a 1,458-ID prefill, each process measured nine wall times per width
+after two warmups. The two stock medians for two rows were 7.28 and
+7.33 ms, the candidate's 4.60 and 4.61 ms. Three rows went from 7.39
+and 7.41 to 5.37 and 5.41 ms. Across both builds one step took 3.98–4.00 ms,
+five rows 7.67–7.72 ms and eight 8.18–8.27 ms.
+
+Plain, copies and assistant plus copies rotated within each process.
+Each reply had 96 IDs, greedy or sampled (temperature 1, top-p 0.95,
+top-k 64, seed 7). Rates count 95 IDs after the first in each reply
+over summed decode wall time. Greedy with the assistant went from 286.7
+and 285.7 to 290.2 and 289.8 IDs/s. Sampled went from 277.5 and 273.0 to
+279.2 and 277.5. All 30 replies per process matched across builds
+(output file SHA-256 prefix `c8afe78eb32d`). Draft acceptance stayed at
+104/233 greedy and 124/276 sampled. Peak footprint was 3,111–3,113 MiB
+(`time -l`). In run order, whole-process wall times were 12.61, 12.62,
+12.61 and 12.85 s. User plus system CPU times were 1.77, 2.03, 2.17 and
+2.19 s. The changed C and Metal source in `step_ops` and `gemma4_step`
+went from 19,552 to 19,759 cl100k tokens. The separate state test
+matched all 822 IDs in 12 replies
+across plain, drafts with copies and three-token drafts, including
+parking, resume, reuse and cache wraparound.
+
+**Shared kernels.** Synthetic BF16 inputs, Q4 group 64, NumPy seed 35504.
+Query, key and GLU used K = 2,560 and N = 8,192/1,024/9,216 (Qwen3.5 4B)
+or K = 1,024 and N = 2,048/1,024/3,072 (Qwen3 0.6B). In the candidate
+library only the kernel name changed between A (eight-row capacity) and
+B (two or four). One warmup ABBA preceded ten timed ABBAs, 16 dispatches
+per submission. All 12 cases matched every BF16 output and preserved the
+guard. Median paired A/B GPU time ranged from 1.79–2.20× at two rows and
+1.42–1.65× at four. Wall ratios including encoding and wait were 1.23–1.95×
+and 1.15–1.54×. These isolate kernels, with no Qwen drafting speed claim.
+
+**Plain greedy control.** The [competitive check](benchmarks.md#competitive-regression-checks)
+used `--prompt 1024 --tokens 96 --rounds 4` on the tokenizer rename task.
+Fresh processes rotated, with no drafts or tuning, one BF16 prefill chunk
+and BF16 KV in Quench. Timings use Quench's second request and mlx-lm
+after a one-ID warmup. Total is time to first ID plus 95 IDs of decode,
+excluding load. Times and rates are warm medians for stock then candidate.
+
+| MLX 4-bit target and weight SHA-256 or HF revision prefix | First ID (ms) | Decode (IDs/s) | Total (ms) | Native peak process GiB, both builds |
+| --- | ---: | ---: | ---: | ---: |
+| E2B `038e39a37a76` | 81.0 / 80.6 | 250.5 / 250.7 | 460 / 459 | 1.43 |
+| Qwen3.5 4B `5fb9acd02468` | 157.0 / 157.2 | 182.5 / 187.1 | 680 / 665 | 2.61 |
+| Qwen3 0.6B HF `73e3e38d9813` | 24.2 / 24.2 | 604.2 / 607.8 | 181 / 181 | 0.32 |
+
+All cold and warm native IDs matched. Thermal state rose to fair in
+Qwen3.5 round two, excluding the round from timing. Retained runs had
+nominal thermal endpoints, normal pressure and no swap-outs. All native
+paired median times passed the 5% regression limit. With Python 3.15.3,
+MLX 0.32.5 and mlx-lm `0.32.3.dev8+g0d4d3d04f`, only E2B matched all
+96 IDs (43.7 ms first ID, 190.5 IDs/s, 543 ms total). The Qwen models
+shared only 21 and 20 initial IDs with mlx-lm, so neither supports a
+matched-output speed comparison.
+
+**Multi-turn control.** Repeating [the repairs](#multi-turn-file-repairs)
+on Qwen3.5 4B in order stock, candidate, mlx-lm and then the reverse,
+every run passed the same two tasks. The four Quench runs matched every
+prompt hash, output ID, reuse count and stop reason. The suite took
+7.36 and 7.47 s on stock, 7.34 and 7.44 s on the candidate and 9.61
+and 9.74 s on mlx-lm. Output counts stayed at 1,396 in Quench and 1,230
+in mlx-lm. Nominal thermal endpoints, normal pressure, no swap-outs.
+
+**Numerical checks.** Gemma passed all 3,759 synthetic checks. On E2B
+and Qwen3.5 4B the decode-versus-row test passed at 27, 600 and 3,000
+prompt IDs (64 steps each, largest mean KL 0.00104). Copies matched
+plain IDs on repeated text and zeros. The Qwen3.5 synthetic test failed
+before the [packed Q5 fix](#packed-q5-projections). Running every comparison through the end for diagnosis left the
+same three failures on stock and candidate. For packed Q5_K projection
+the relative RMS error was 0.006749 against 0.005244 on row kernels,
+for Q5_K GLU 0.009477 against 0.007778 and for Q5_1 projection
+0.006050 against 0.005431. These paths do not use the new kernels.
+All Q4 widths, saved convolution states, packed NVFP4 and attention
+checks passed. The test limits are unchanged.
+
+## Packed Q5 projections
+
+December 29, 2026. Repeated the three failures above on `e1cdbbc5`.
+The offset in a packed column can amplify the error from rounding
+the product of the residual and its normalization weight to BF16.
+The Q5_K and Q5_1 project, gated feed-forward and convolution kernels
+now form this product in FP32 in the dot product. If an expert already
+reused the residual buffer, they use the saved weighted row.
+No extra dispatch or intermediate buffer is needed.
+
+| Largest relative row RMS error against float64 | Before | After | Reference row kernel |
+| --- | ---: | ---: | ---: |
+| Q5_K projection | 0.006749 | 0.003043 | 0.005244 |
+| Q5_K GLU | 0.009477 | 0.004165 | 0.007778 |
+| Q5_1 projection | 0.006050 | 0.003427 | 0.005431 |
+
+The original limits and random fixtures are unchanged. The synthetic
+1,024 × 1,536 cases above and new exact cancellation and saved-row
+checks passed in `make qwen35-step-test` (13,931 checks). Gemma passed
+3,759/3,759. The real MLX Qwen3.5 4B and Gemma 4 E2B decode comparisons
+also passed at 27, 600 and 3,000 prompt IDs. These are controls for
+shared kernels. The Q5 measurements use synthetic packed blocks.
+
+## Multi-turn file repairs
+
+December 29, 2026. [Four repairs](evaluation.md#graded-file-repairs) on
+`9c4d2476`, suite `4a0893cb88b5`, with the same local weights in Quench
+and mlx-lm `0.32.3.dev8+g0d4d3d04f`. One process at a time in order
+Quench, mlx-lm, mlx-lm, Quench. An eight-token warmup preceded the four
+tasks. Greedy, 384 tokens per request, one request at a time. Both servers
+kept their own templates and caches. Thinking off (Qwen3.5 used
+`--reasoning-budget auto` in Quench, `enable_thinking=false` in mlx-lm).
+Quench used 8,192 positions, BF16 KV and prefill, chunk 2,048, copies,
+no autotuning, parking or keep-warm. Normal pressure, nominal thermal
+endpoints, zero swapouts. Wall time includes the missed tasks.
+
+| Model and server | Passed per run | Output tokens per run | Seconds for the suite, both runs | Peak sampled process GiB |
+| --- | ---: | ---: | ---: | ---: |
+| Gemma 4 E2B MLX 4-bit, Quench | 0/4 | 1,279 | 3.20, 3.22 | 1.64 |
+| Same, mlx-lm | 0/4 | 1,225 | 8.18, 8.01 | 3.35 |
+| Qwen3.5 4B MLX 4-bit, Quench | 2/4 | 1,396 | 7.39, 7.36 | 3.18 |
+| Same, mlx-lm | 2/4 | 1,230 | 9.69, 9.70 | 4.85 |
+
+Both E2B servers often dropped indentation and exhausted all twelve
+turns. A preliminary Quench run without the explicit four-space reminder
+also missed all four. Both Qwen servers passed the two calibration tasks
+and missed both held-out tasks. Their generated calls differed, so the
+times describe these sessions only. Neither model earned a recommendation
+for repairs from this trial.
+
 ## Neutrino-2, not merged
 
 **Dropped on December 29, 2026.** Neutrino-2 is Fermion Research's compressed Inkling-2-Mini. An adapter that reads its own weight file ran, but failed a locked accuracy test, so Quench doesn't support the model. The code was never merged.

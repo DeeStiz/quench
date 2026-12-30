@@ -87,6 +87,15 @@ src/image_positions.h
 src/vision.h
 # The task suite's self-test (make reasoning-bench-test).
 tools/reasoning_bench.py
+tools/coding_bench.py
+tools/repair_bench.py
+tools/repair_compare.py
+tests/repair_compare_test.py
+tools/calibrate_coding.py
+tests/calibrate_coding_test.py
+tools/repair_tasks.py
+tests/repair_bench_test.py
+tests/repair_tasks_test.py
 tools/eval_tasks.py
 tools/reasoning_compare.py
 tests/reasoning_bench_test.py
@@ -539,6 +548,8 @@ tests/voice_asr_test.c
 mk/speech_split.mk
 src/cli.c
 src/cli.h
+src/coding_profile.h
+src/coding_profile.c
 src/model_dirs.c
 src/model_dirs.h
 src/docs_url.h

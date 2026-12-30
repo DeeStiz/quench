@@ -16,6 +16,7 @@ int quench_cli_main(int argc, char **argv);
 
 // Seconds on a clock that only moves forward.
 double cli_now(void);
+void cli_print_command(FILE *out, const char *const *args);
 // The model's folder, without a trailing slash. 0 when it exists; otherwise
 // 1 after a message with what is installed.
 int cli_find_model(const char *arg, char *dir, size_t size);

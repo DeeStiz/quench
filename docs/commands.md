@@ -7,6 +7,7 @@
 | `quench list` | Shows your chat models, their sizes and whether each fits this Mac |
 | `quench search TEXT` | Filters that list by installed model name or family, ignoring case |
 | `quench pull PUBLISHER/MODEL` | Prints a shell-quoted `hf download` command; makes no network request |
+| `quench recommend --workload coding` | [Select a verified local plan](#choose-a-model-for-coding) by seconds per successful repair |
 | `quench recommend [--capacity N]` | Finds the installed model with the lowest comfortable memory estimate at N positions |
 | `quench doctor` | Checks GPU support, the server executable and the shader library without running inference |
 | `quench top [--port N]` | Shows the active chat model and a snapshot of the local [queue](server.md#request-queue) |
@@ -54,7 +55,7 @@ repository or create any folders.
 `quench recommend` compares BF16 KV plans without an external draft at 8,192
 positions by default (`--capacity` takes at least 4,096). It skips models it
 can't plan and those without room beside other apps. It ranks by planned Metal
-memory, not speed or answer quality.
+memory. To rank measured repairs, use [`--workload coding`](#choose-a-model-for-coding).
 
 `quench doctor` exits nonzero for an unsupported GPU or missing or unusable
 runtime files. It checks file access, not kernel correctness. `quench top`
@@ -116,6 +117,69 @@ All four keep BF16 KV and leave an eighth of the working set free beside
 other apps. `--capacity N` requests an exact context (at least 4,096) and
 fails rather than shrinking it. For coding, lean and chat, an installed measured
 Qwen4 DFlash2 draft is used only if it fits at the chosen capacity.
+
+### Choose a model for coding
+
+In Quench 0.5.0, compare local models and quantizations by calibrating each checkpoint at
+the context you expect to serve. This is an offline experiment. It needs
+Python 3.15 and the matching Quench build. Start with the dry run, which
+opens no model. On a Mac with the build router, reserve an
+[exclusive window](../AGENTS.md) for the second command.
+
+```sh
+python3.15 tools/calibrate_coding.py MODEL --capacity 32768 --dry-run
+quench-build benchmark --consumers-paused -- python3.15 tools/calibrate_coding.py MODEL --capacity 32768 --report build/trial.json
+build/quench recommend --workload coding
+build/quench optimize --workload coding --capacity 32768
+build/quench optimize --workload coding --serve
+```
+
+Without a router, stop other inference and GPU work first, then run
+`python3.15 tools/calibrate_coding.py MODEL --capacity 32768 --idle-mac`.
+It refuses to run alongside a Quench server. Use `--quench /path/to/quench`
+to select a build. In the binary archive the script finds the adjacent
+executable. With Homebrew, invoke it as
+`python3.15 -I "$(brew --prefix quench)/libexec/tools/calibrate_coding.py" MODEL --dry-run`.
+Use a new file for `--report`. It includes timings,
+effective reasoning settings, tool and cache counts, scores and paths,
+and omits model replies. The default deadline is 500 seconds
+(`--seconds N`, maximum 570). Use `--cooldown N` to give a warm Mac extra
+idle seconds between launches, counted against the same deadline. An
+interrupted run cannot qualify a plan.
+
+The tool asks `quench optimize MODEL --workload coding --calibration-plan`
+for the exact trial arguments and machine identity. This JSON mode requires
+`--capacity N`. By default it compares native reasoning and
+[`--reasoning-budget auto`](#reasoning-defaults) without an external
+assistant. Add `--dflash DIR` to the calibration command to compare both
+settings with a draft as well. Optionally set `--dflash-max-rows N` to
+a supported verification width. When the deployment requires that draft,
+`--require-draft` holds it fixed in both reasoning modes. These trials use
+BF16 KV and prefill, disable server autotuning, and retain the model's built-in drafting and
+coding cache policies. Compressed KV needs its own
+[retrieval checks](server.md#measured-kv-choice).
+
+Each plan runs in a fresh process in forward and reverse order. After an
+eight-token warmup, each request allows 384 output tokens. A plan must
+pass all [four graded repairs](evaluation.md#graded-file-repairs) in both
+runs, with nominal thermal endpoints, normal pressure, zero swap-outs
+and a sampled process footprint of at most 28 GiB.
+If native passes, a replacement must save at least 3% of total repair time
+in each order. The score is total client time for eight successful repairs
+divided by eight. The peak is sampled process footprint. Metal allocation
+is reported separately as a plan. A pass at a given capacity tests these
+short tasks, without establishing retrieval accuracy at that length.
+
+Each model and capacity gets one winning plan, up to 128 entries in
+`~/.quench/coding.json` (override with `QUENCH_CODING_PROFILES`). A complete
+retest where no plan qualifies clears that entry. Both commands recheck
+the build, shaders, OS, GPU, memory, model and assistant files, grading
+suite and current memory headroom. Without an exact `--capacity` filter,
+the fastest qualifying entry at any tested context wins.
+`recommend` prints the evidence and command. `optimize` prints a shell-quoted
+command on stdout, or starts it with `--serve`. Both stop if no profile
+qualifies. Ordinary `recommend` and `optimize MODEL` still work without a
+profile. Neither selection nor inference requires Python.
 
 ### Reasoning defaults
 

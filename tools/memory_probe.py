@@ -1,11 +1,36 @@
 """Collect host pressure, swap and process-footprint evidence around a gate run."""
 
+import ctypes
 import math
 import os
 import subprocess
 import sys
 import threading
 import time
+
+
+def isolated():
+    pid = os.getenv("BUILD_ROUTER_PID", "")
+    if os.getenv("QUENCH_SLOT") != "exclusive" or not pid.isdecimal() or not int(pid):
+        raise RuntimeError("use quench-build benchmark --consumers-paused --")
+    os.kill(int(pid), 0)
+    if subprocess.run(["pgrep", "-x", "quench-server"], stdout=subprocess.DEVNULL).returncode != 1:
+        raise RuntimeError("cannot confirm that quench-server stopped")
+
+
+def thermal():
+    # NSProcessInfo.thermalState without opening a GPU device.
+    ctypes.CDLL("/System/Library/Frameworks/Foundation.framework/Foundation")
+    lib = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
+    ptr = ctypes.c_void_p
+    lib.objc_getClass.argtypes, lib.objc_getClass.restype = [ctypes.c_char_p], ptr
+    lib.sel_registerName.argtypes, lib.sel_registerName.restype = [ctypes.c_char_p], ptr
+    send = ctypes.CFUNCTYPE(ptr, ptr, ptr)(("objc_msgSend", lib))
+    state = ctypes.CFUNCTYPE(ctypes.c_long, ptr, ptr)(("objc_msgSend", lib))
+    info = send(lib.objc_getClass(b"NSProcessInfo"), lib.sel_registerName(b"processInfo"))
+    if not info:
+        raise RuntimeError("NSProcessInfo unavailable")
+    return state(info, lib.sel_registerName(b"thermalState"))
 
 
 def host_state():
