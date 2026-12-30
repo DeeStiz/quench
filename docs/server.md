@@ -389,6 +389,10 @@ On macOS the server watches the system's memory-pressure level (`src/server_memo
 
 ## Pointing a client at it
 
+For the [official integrations](../README.md#official-integrations), follow each plugin's install guide. The OpenCode plugin writes a local model catalog for clients such as T3 Code. Use its sync command to refresh that catalog. The Hermes plugin adds reasoning choices that a custom endpoint alone cannot advertise to Hermes.
+
+### OpenCode without a plugin
+
 OpenCode v2.6.0 and later support [gateway model discovery](https://opencode.ai/docs/providers/#gateway-model-discovery). Merge this entry into `providers` in `~/.config/opencode/opencode.json`. If you already use the Quench provider, just add `discovery`. Keep any custom names, limits or reasoning variants in `models`. Those entries take precedence and remain visible even if you remove a folder.
 
 ```json

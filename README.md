@@ -103,6 +103,13 @@ Quench is written in C23, Metal 4 and Objective-C.
 
 ---
 
+## Official integrations
+
+- [OpenCode and T3 Code](https://github.com/DeeStiz/opencode-quench) can show each model's context window and reasoning choices, limit repeated tool calls and preview long documentation reads. In T3 Code, the plugin also registers background builds and tests for follow-up.
+- [Hermes Agent](https://github.com/DeeStiz/hermes-quench) adds a native Quench provider with model discovery, reasoning controls and a cached model picker for mobile clients.
+
+Both plugins are optional. For a direct connection, see [client setup](docs/server.md#pointing-a-client-at-it).
+
 ## Measured performance
 
 Each row links to the report with its inputs and run conditions, then to the build that was measured. Compare rows only when they share a report. [Memory planning](docs/memory-planning.md#calibration-m5-max-48-gib-december-20-2026) has measured memory per model.
