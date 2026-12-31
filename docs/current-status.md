@@ -20,6 +20,7 @@ The [README](../README.md#measured-performance) has one table of headline speeds
 
 | Question | Report |
 | --- | --- |
+| How long does it take to plan the model catalog? | [Five memory budgets](experiments.md#planning-a-catalog-with-gemma-4-companions) |
 | Which recent tests matched all output IDs? | [December 28–31 results and limits](benchmarks.md#recent-results) |
 | How much time did each successful repair take? | [Three larger models](experiments.md#graded-repairs-on-larger-models), [Glimmer calibration](experiments.md#local-coding-calibration) and [Qwen3.5 regression runs](experiments.md#coding-regressions-and-prompt-reuse) |
 | What changed when a client reordered its tools? | [Four repeated reads](experiments.md#file-reads-with-a-changing-catalog) |

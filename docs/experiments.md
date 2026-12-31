@@ -2,6 +2,39 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Planning a catalog with Gemma 4 companions
+
+On December 31, 2026, planning 38 models on the 48 GiB M5 Max took
+**11.17 s** against **47.91 s** at `19ef1ab2`. CPU time fell from
+47.66 to 11.14 s. Peak RSS rose from 288.7 to 297.0 MiB. The first
+reader revision sped up the catalog but slowed individual GGUF checks.
+Reading vocabulary lengths in blocks of up to 8 KiB corrected that
+regression on all six GGUF checkpoints tested.
+
+The Gemma 4 planner records the companion's scratch sizes when it
+counts the weights. NemoChonk caches the layout, MTP head bytes and
+largest head buffer within one plan. It recalculates KV and state for
+each candidate. Jansson reads model and tokenizer JSON in blocks.
+
+[Process measurements](../benchmarks/next-planning-2026-12-31.csv)
+include the original trial and the revised readers. In the
+`catalog-combined` series, `baseline`, `blocks` and `blocks+layout`
+ran forward and in reverse on macOS 27.3. The last build includes
+NemoChonk layout reuse. At 32 and 48 GiB each budget's plans matched
+byte for byte. Times include process startup and exit, with the OS
+file cache left intact, nominal thermal samples, normal pressure
+and zero swap-outs. The command opens no port and runs no inference.
+
+```sh
+build/quench-server ~/models/Qwen3-0.6B-4bit --plan --no-autotune \
+  --models-dir ~/models --plan-memory-gib 48 --plan-gpu-family 10
+```
+
+The revised reader matched 821,290 encoded IDs and all 1,541 tokenizer
+and chat records on 23 installed checkpoints. Tests cover malformed
+input, UTF-8 across blocks, string lengths that span a block boundary
+and the draft head with fixed and resident expert budgets.
+
 ## Qwen4 prompts on 8-bit inputs
 
 December 30, 2026 on the 48 GiB M5 Max with macOS 27.3. Splash 1.9.3 read long Qwen4 prompts sooner than Quench ([comparison](#coding-requests-on-quench-splash-and-omlx)), so this looked for what a prompt spends its time on. The [guide](int8-prefill.md#qwen4) has the kernels, speed and accuracy.

@@ -149,11 +149,12 @@ def main():
         path = Path(tmp).resolve() / "nano.gguf"
 
         def check(settings=SETTINGS, weights=tensors, *, memory="48", experts="auto",
-                  reject=None, code=3):
+                  reject=None, code=3, depth=0):
             payload = write_sparse(path, settings, weights)
+            mtp = ["--mtp", str(depth)] if depth else []
             result = subprocess.run([sys.argv[1], "check", str(path.parent), "--memory-gib", memory,
                                      "--expert-memory", experts, "--capacity", "2048", "--chunk",
-                                     "128", "--json"],
+                                     "128", *mtp, "--json"],
                                     capture_output=True, text=True)
             if reject:
                 assert result.returncode == code and reject in result.stderr, (
@@ -192,6 +193,22 @@ def main():
         missing = tensors.copy()
         del missing["blk.36.indexer.attn_k.weight"]
         check(weights=missing, reject="missing tensor")
+
+        # The capacity search reuses one plan. Both the fixed and resident
+        # cases must price the companion just once, at any draft depth.
+        from nemochonk_mtp_test import write_companion
+        write_companion(path.parent)
+        first = check(experts="8", depth=1)
+        assert 3_500_000_000 < first["draft_weights"] < 3_520_000_000, first
+        assert first["per_position"] == split["per_position"] + 1156, first
+        for layout, plain in (("8", split), ("all", whole)):
+            deep = check(experts=layout, memory="64", depth=3)
+            assert deep["drafts"] == "mtp" and deep["weights"] == plain["weights"], deep
+            assert deep["draft_weights"] == first["draft_weights"], deep
+            assert deep["per_position"] == first["per_position"], deep
+            assert deep["max_capacity_tight"] >= deep["capacity"], deep
+            assert deep["largest_buffer"] >= plain["largest_buffer"], deep
+        assert check(experts="8")["draft_weights"] == 0
     print("NemoChonk GGUF tensor manifest and memory plan: ok")
 
 

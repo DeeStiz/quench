@@ -169,6 +169,30 @@ static void write_text(const char *path, const char *text) {
   assert(f && fputs(text, f) >= 0 && !fclose(f));
 }
 
+// Read a tokenizer's escaped NUL with the caller's flags. Exercise the
+// callback across more than one block, including a split UTF-8 character.
+static void test_json_blocks(void) {
+  const char *path = in("plain", "vocab.json");
+  json_error_t error;
+  assert(!qd_read_json_file(path, 0, &error) && error.text[0]);
+  char text[32768];
+  memset(text, ' ', sizeof text);
+  text[0] = '[';
+  text[1] = '"';
+  strcpy(text + 16383, "\xe2\x82\xac\\u0000end\"]");
+  write_text(path, text);
+  assert(!qd_read_json_file(path, 0, &error) && error.text[0]);
+  json_t *a = qd_read_json_file(path, JSON_ALLOW_NUL, &error);
+  json_t *b = json_load_file(path, JSON_ALLOW_NUL, &error);
+  assert(a && b && json_equal(a, b) && json_string_length(json_array_get(a, 0)) == 16388);
+  json_decref(a);
+  json_decref(b);
+  text[16385] = '\0';
+  write_text(path, text);
+  assert(!qd_read_json_file(path, JSON_ALLOW_NUL, &error) && error.text[0]);
+  assert(!unlink(path));
+}
+
 static void test_settings(void) {
   const char *dir = folder("plain");
   writer w = qwen3(QG_TYPE_BF16);
@@ -1277,6 +1301,7 @@ static void test_inkling2(void) {
 int main(void) {
   assert(mkdtemp(g_root));
   test_settings();
+  test_json_blocks();
   test_tensors();
   test_expert_banks();
   test_unpack();

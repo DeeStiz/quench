@@ -47,9 +47,18 @@ static void write_valid(const char *path, uint32_t version, uint32_t align,
   put_str(f, "tokenizer.ggml.tokens");
   put_u32(f, QG_META_ARRAY);
   put_u32(f, QG_META_STRING);
-  put_u64(f, 2);
+  // A run of empty strings ends five bytes before the next 8 KiB
+  // boundary. The following length straddles it. Its payload spans two
+  // more blocks and the next array element still has to be readable.
+  put_u64(f, 1026);
+  put_str(f, "abc");
+  for (size_t i = 0; i < 1022; ++i)
+    put_str(f, "");
+  put_u64(f, 16385);
+  for (size_t i = 0; i < 16385; ++i)
+    put_u8(f, 'b');
   put_str(f, "hi");
-  put_str(f, "!");
+  put_str(f, "");
   // Tensor 0: Q4_K [256, 2] -> 2 * 144 = 288 bytes
   put_str(f, "blk.0.ffn_gate.weight");
   put_u32(f, 2);
@@ -117,11 +126,22 @@ int main(void) {
   assert(!strcmp(qg_name(g), "TestModel"));
   assert(qg_kv_count(g) == 4);
   const qg_kv *toks = qg_find_kv(g, "tokenizer.ggml.tokens");
-  assert(toks && toks->type == QG_META_ARRAY && toks->array_len == 2);
+  assert(toks && toks->type == QG_META_ARRAY && toks->array_len == 1026);
+  uint64_t offset = toks->array_offset;
   assert(qg_tensor_count(g) == 2);
   assert(qg_tensor_at(g, 0)->bytes == 288);
   assert(qg_tensor_at(g, 1)->bytes == 64);
   qg_close(g);
+
+  // Invalid length at the crossing, then a short final header.
+  FILE *file = fopen(tmpl, "r+b");
+  assert(file && !fseek(file, (long)offset + 8187, SEEK_SET));
+  put_u64(file, UINT64_MAX);
+  assert(!fclose(file));
+  assert(!qg_open(tmpl, err, sizeof err) && strstr(err, "string payload"));
+  write_valid(tmpl, 3, 64, 0, 0);
+  assert(!truncate(tmpl, (off_t)(offset + 8187 + 8 + 16385 + 10 + 7)));
+  assert(!qg_open(tmpl, err, sizeof err) && strstr(err, "string header"));
 
   // Version 2 valid
   write_valid(tmpl, 2, 32, 0, 0);

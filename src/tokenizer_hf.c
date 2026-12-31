@@ -100,7 +100,7 @@ static int load_root(qt_tokenizer *t, json_t *root, const char *path, char *erro
 int qt_load_hf_bpe(qt_tokenizer *t, const char *path, char *error,
                        size_t size) {
   json_error_t je;
-  json_t *root = json_load_file(path, 0, &je);
+  json_t *root = qd_read_json_file(path, 0, &je);
   if (!root || !json_is_object(root)) {
     json_decref(root);
     return qt_fail(error, size, "cannot parse %s: %s", path,
@@ -135,7 +135,7 @@ int qt_load_vocab_merges(qt_tokenizer *t, const char *directory, char *error,
   char path[4096];
   json_error_t je;
   snprintf(path, sizeof path, "%s/vocab.json", directory);
-  json_t *vocab = json_load_file(path, 0, &je);
+  json_t *vocab = qd_read_json_file(path, 0, &je);
   if (!json_is_object(vocab)) {
     json_decref(vocab);
     return qt_fail(error, size, "cannot parse %s", path);
@@ -165,7 +165,7 @@ int qt_load_vocab_merges(qt_tokenizer *t, const char *directory, char *error,
   fclose(f);
   json_t *added = json_array();
   snprintf(path, sizeof path, "%s/tokenizer_config.json", directory);
-  json_t *config = json_load_file(path, 0, &je);
+  json_t *config = qd_read_json_file(path, 0, &je);
   const char *key;
   json_t *val;
   json_object_foreach(json_object_get(config, "added_tokens_decoder"), key, val) {
