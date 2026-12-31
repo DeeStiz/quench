@@ -20,6 +20,12 @@ build/int8_direct_gpu_test: $(OBJ)/tests/int8_direct_gpu_test.o $(OBJ)/src/int8_
 int8-direct-gpu-test: build/int8_direct_gpu_test build/stages.metallib
 	sh tests/qwen35_gpu_guard.sh build/int8_direct_gpu_test build/stages.metallib
 
+# The release also ships a Metal 4.1 library, which another compiler mode builds.
+metal41-test: metal41-int8-test
+.PHONY: metal41-int8-test
+metal41-int8-test: build/int8_direct_gpu_test build/metal41/stages.metallib
+	sh tests/qwen35_gpu_guard.sh build/int8_direct_gpu_test build/metal41/stages.metallib
+
 int8-prefill-gpu-test: build/int8_prefill_gpu_test build/stages.metallib
 	sh tests/qwen35_gpu_guard.sh build/int8_prefill_gpu_test build/stages.metallib
 
