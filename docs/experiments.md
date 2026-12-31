@@ -110,12 +110,13 @@ passing cases and a hash of each run's IDs.
 Both runs of one precision matched every prompt hash, output ID and stop
 reason, and the BF16 trace matched the [December 30 run](#graded-repairs-on-larger-models)
 (`abeb01ff…`). Against BF16, 8-bit passed `retry`, `rounding`, `distribution`
-and `wallet`, and failed `nibbles` and `quotient`; `clip` failed on both. Two
-tasks each way is within the suite's noise (McNemar p = 0.69). The first BF16
-and the first 8-bit run started at nominal thermal state and the later ones
-at fair, so the client times are not a speed comparison; [the prompt
-timings](#qwen4-prompts-on-8-bit-inputs) cover speed. The published Q3_K
-GGUF file still needs a [longer accuracy check](int8-prefill.md#qwen4s-accuracy).
+and `wallet`, and failed `nibbles` and `quotient`; `clip` failed on both. Four
+gained and two lost is within the suite's noise (McNemar p = 0.69); the net is
++2. The first BF16 and the first 8-bit run started at nominal thermal state
+and the later ones at fair, so the client times are not a speed comparison;
+[the prompt timings](#qwen4-prompts-on-8-bit-inputs) cover speed. The
+published Q3_K GGUF file still needs a
+[longer accuracy check](int8-prefill.md#qwen4s-accuracy).
 
 ## Coding requests on Quench, Splash and oMLX
 
