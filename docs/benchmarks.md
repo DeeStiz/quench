@@ -37,6 +37,7 @@ and [KV block selection on Llama 3.1](experiments.md#december-29-2026-old-kv-blo
 
 | Workload | Result | Limits |
 | --- | --- | --- |
+| [Three larger models, 25 repairs](experiments.md#graded-repairs-on-larger-models) | Glimmer Quench4 passed 25/25 in 126 s, Qwen4 oQ4 20/25 in 53–54 s and Qwen3.8 27B 4-bit 0/25 with 10 correct final files. | 1,024 output tokens per request. Only Qwen4 was repeated. Warm runs, so the times are provisional. No valid score from another engine. |
 | [Qwen3.5 4B, 25 repairs](experiments.md#coding-regressions-and-prompt-reuse) | Both builds passed 6/25 with 11,758 output tokens each. Client time per success was 8.73 and 8.74 s. | All 185 turns matched. Only one pair stayed cool. With long history both passed 0/4, so time per success is undefined. |
 | [Qwen3.8 27B IQ3_S, four repairs](experiments.md#four-gguf-repairs) | Quench, llama.cpp and Splash solved the same 3/4, each generating 1,439 tokens. | Different draft settings and warm runs rule out a speed ranking. |
 | [Glimmer Quench4 with assistant](experiments.md#local-coding-calibration) | Native xhigh passed 2/4 at 10.62 s per success. Low passed 4/4 at 3.92 s per success. | Repeated in reverse order. This four-task calibration applies to that setup at 32,768 positions. |
@@ -1606,6 +1607,7 @@ Start with [reproduction and exclusions](archive/engine-audit.md#reproducing-the
 
 | Data | Compare within | Common mistake |
 | --- | --- | --- |
+| [Repair runs on larger models](../benchmarks/repair-runs-2026-12-30.csv) | One row per run. [Three models](experiments.md#graded-repairs-on-larger-models) at 1,024 output tokens per request. `files_correct` counts correct final files whatever the closing reply. | The mlx-lm row is incomplete, and its tool parser removed the indentation the tasks need. Don't use it as a score. |
 | [Repair runs](../benchmarks/repair-runs-2026-12-29.csv) | Match `stock` and `candidate` within workload, suite and run number. [Qwen3.5 4B](experiments.md#coding-regressions-and-prompt-reuse) used 256 output tokens per request, [Qwen3.8 GGUF](experiments.md#four-gguf-repairs) used 512. | Use `timed_pair=1` only for client timing. Thermal 0 is nominal, 1 is fair. Exclusions apply to the pair. `peak_bytes` samples the server process. Competitor footprints can exclude worker processes. |
 | [Tool context](../benchmarks/tool-context-2026-12-29.csv) | Sum `client_s` and `uncached_tokens` over four turns per run. Compare `stable=0` with `stable=1` within pair 1 or 2. | [Post-merge verification](experiments.md#file-reads-with-a-changing-catalog) has no baseline. `first_token_s` measures the first streamed fragment. |
 | [NemoChonk drafts](../benchmarks/nemochonk-mtp-2026-12-29.csv) | Compare the same prompt and weight layout across [draft policies](experiments.md#mtp-drafts-from-nemochonks-own-head). | One run per setting. The 22 GiB expert budget changes residency. The oQ4e test covers the head layout only. |

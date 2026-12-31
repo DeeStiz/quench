@@ -114,6 +114,58 @@ window.
   because Metal already lowers the constant 64-bit shifts into compact bitfield
   extracts. Reverted.
 
+## Graded repairs on larger models
+
+December 30, 2026 on the 48 GiB M5 Max. The [25 graded repairs](evaluation.md#graded-file-repairs),
+suite `aaaee9cdcf9f`, ran on `382a040759d6` with fresh servers in the
+order Quench4, Qwen4, Qwen3.8, Qwen4. Requests were greedy and streamed,
+with 1,024 output tokens each, after an eight-token warmup. Every server
+used 16,384 positions, BF16 KV and prefill, `--reasoning-budget auto`,
+`--early-prefix-mark`, `--no-autotune` and its DFlash2 draft (up to 16
+rows on Glimmer). The earlier [Qwen3.5 4B runs](#coding-regressions-and-prompt-reuse)
+allowed 256 tokens, so their scores are not directly comparable.
+
+| Model | Reasoning from `auto` | Passed | Final files correct | Output tokens | Client time |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Muse Glimmer 1.5 30B Quench4 | low | 25/25 | 25 | 12,438 | 126.4 s |
+| Qwen4 35B-A3B oQ4, r12 draft | low | 20/25 | 20 | 8,148 | 54.5, 52.6 s |
+| Qwen3.8 27B 4-bit | off | 0/25 | 10 | 9,536 | 132.5 s |
+
+The two Qwen4 runs matched on all 142 prompt hashes, output ID sequences
+and stop reasons. Quench4 and Qwen3.8 ran once. Memory pressure stayed
+normal with no swapouts, but every run ended at a fair thermal state and
+only Quench4 started at nominal. Read the times as provisional. The
+[run summaries](../benchmarks/repair-runs-2026-12-30.csv) list the
+passing cases and a hash of each run's IDs.
+
+"Final files correct" replays each recorded edit in a fresh project and
+applies the grader's full input check, whatever the model said last.
+
+- **Qwen4** asked for two files in one reply on `retry`, `wallet` and
+  `clip`, which the suite counts as a miss. `rounding` used all twelve
+  turns, and `distribution` passed the public examples but not the rest.
+- **Qwen3.8** ran without reasoning, which is what `auto` selects for its
+  family. It wrote text around `FIXED`, or read test files that don't
+  exist until the turn limit. Other efforts were not tried.
+- **Qwen4 reused no prompt tokens.** With greedy requests, a DFlash2 draft
+  and early checkpoints it resumes only at 2,048-token chunk boundaries, so
+  replies match a cold prefill (`grid` in `src/engine.c`). These prompts
+  were nearly all shorter. The Quench4 run reused 160,123 of 168,082.
+
+### mlx-lm on the same Quench4 weights, not comparable
+
+mlx-lm `0.32.3.dev8+g0d4d3d04f` ran the same tasks at low reasoning without
+a draft in a separate ten-minute window. It missed the first four and the
+window ended during the fifth. **This is not a score for the model.** Its
+`muse_spark` tool parser calls `strip()` on every string argument, while the
+model's template says spaces are kept. All 52 `replace_line` calls arrived
+without the four leading spaces the task requires and were refused.
+Qwen3.8 did not get to run there, and this mlx-lm has no Qwen4 model.
+
+Before the window, mlx-lm's tokenizer rendered every recorded request on
+the CPU. All 233 Qwen3.8 prompts had the same length as in Quench. All 133
+Glimmer prompts were 11 tokens longer. mlx-lm's include the current date.
+
 ## Coding regressions and prompt reuse
 
 December 29, 2026 on the 48 GiB M5 Max. Compared the candidate with
