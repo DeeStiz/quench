@@ -134,7 +134,9 @@ allowed 256 tokens, so their scores are not directly comparable.
 The two Qwen4 runs matched on all 142 prompt hashes, output ID sequences
 and stop reasons. Quench4 and Qwen3.8 ran once. Memory pressure stayed
 normal with no swapouts, but every run ended at a fair thermal state and
-only Quench4 started at nominal. Read the times as provisional. The
+only Quench4 started at nominal. A file search left running by mistake
+also scanned the disk throughout this window and the mlx-lm one. Don't use
+the times for a speed claim. The
 [run summaries](../benchmarks/repair-runs-2026-12-30.csv) list the
 passing cases and a hash of each run's IDs.
 

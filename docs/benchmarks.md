@@ -37,7 +37,7 @@ and [KV block selection on Llama 3.1](experiments.md#december-29-2026-old-kv-blo
 
 | Workload | Result | Limits |
 | --- | --- | --- |
-| [Three larger models, 25 repairs](experiments.md#graded-repairs-on-larger-models) | Glimmer Quench4 passed 25/25 in 126 s, Qwen4 oQ4 20/25 in 53–54 s and Qwen3.8 27B 4-bit 0/25 with 10 correct final files. | 1,024 output tokens per request. Only Qwen4 was repeated. Warm runs, so the times are provisional. No valid score from another engine. |
+| [Three larger models, 25 repairs](experiments.md#graded-repairs-on-larger-models) | Glimmer Quench4 passed 25/25 in 126 s, Qwen4 oQ4 20/25 in 53–54 s and Qwen3.8 27B 4-bit 0/25 with 10 correct final files. | 1,024 output tokens per request. Only Qwen4 was repeated. The Mac was warm and a disk search was running, so the times don't support a speed claim. No valid score from another engine. |
 | [Qwen3.5 4B, 25 repairs](experiments.md#coding-regressions-and-prompt-reuse) | Both builds passed 6/25 with 11,758 output tokens each. Client time per success was 8.73 and 8.74 s. | All 185 turns matched. Only one pair stayed cool. With long history both passed 0/4, so time per success is undefined. |
 | [Qwen3.8 27B IQ3_S, four repairs](experiments.md#four-gguf-repairs) | Quench, llama.cpp and Splash solved the same 3/4, each generating 1,439 tokens. | Different draft settings and warm runs rule out a speed ranking. |
 | [Glimmer Quench4 with assistant](experiments.md#local-coding-calibration) | Native xhigh passed 2/4 at 10.62 s per success. Low passed 4/4 at 3.92 s per success. | Repeated in reverse order. This four-task calibration applies to that setup at 32,768 positions. |
