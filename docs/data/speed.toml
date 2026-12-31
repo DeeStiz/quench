@@ -113,6 +113,15 @@ source = "docs/experiments.md#mtp-drafts-from-nemochonks-own-head"
 
 [[chat]]
 model = "Qwen4 35B-A3B oQ4"
+settings = "8-bit prompts, r12 DFlash2 draft, BF16 KV"
+workload = "Number hidden in a 60,433-token prompt, mean of four, 40 s of rest before each"
+first = "7.99 s"
+date = 2026-12-31
+commit = "9cd0914b4883950c2f7853b98d4d5b40d0f80b7e"
+source = "docs/experiments.md#after-the-8-bit-kernels"
+
+[[chat]]
+model = "Qwen4 35B-A3B oQ4"
 settings = "built-in depth-two MTP, BF16 KV, greedy"
 workload = "Coding / reasoning / prose / copy, 192 IDs after the first"
 drafted = "242.07 / 222.94 / 191.13 / 492.62"

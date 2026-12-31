@@ -35,6 +35,8 @@ On the 48 GiB M5 Max with macOS 27.3, December 30, 2026, a server with the oQ4 m
 | 14,620 tokens | 2.77 and 3.46 s | 2.21 and 2.27 s |
 | 60,429 tokens | 12.43 and 14.02 s | 10.12 and 10.22 s |
 
+Heat matters at this length. On December 31, with [reading ahead](experiments.md#after-the-8-bit-kernels) added and 40 s of rest before each one, four 60,433-token prompts took 7.88 to 8.19 s in 8 bits. BF16 was not timed that way.
+
 Without the server and the draft, a 60,337-token prompt took 12.35 and 12.20 s in BF16 and 9.29 and 9.59 s in 8 bits. Planned scratch memory fell from 1.04 to 0.93 GiB. Writing speed does not change for the same text.
 
 ### Qwen4's kernels

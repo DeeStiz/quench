@@ -1,8 +1,8 @@
 # Current status
 
-December 30, 2026
+December 31, 2026
 
-These guides track `main`. The source version is 0.5.0. The latest tag is [0.4.2](../CHANGELOG.md#042), so build from source for coding calibration, stable tool context and the December 30 kernels. Results and dropped ideas go in [experiments](experiments.md). Older reports are in the [archive](archive/README.md), including [this page before it was shortened](archive/status-2026-12.md) and its [change log for December 17–21](archive/status-2026-12.md#december-17-changes).
+These guides track `main`. The latest release is [0.5.0](../CHANGELOG.md#050). Results and dropped ideas go in [experiments](experiments.md). Older reports are in the [archive](archive/README.md), including [this page before it was shortened](archive/status-2026-12.md) and its [change log for December 17–21](archive/status-2026-12.md#december-17-changes).
 
 ## What runs
 
@@ -20,7 +20,7 @@ The [README](../README.md#measured-performance) has one table of headline speeds
 
 | Question | Report |
 | --- | --- |
-| Which recent tests matched all output IDs? | [December 28–30 results and limits](benchmarks.md#recent-results) |
+| Which recent tests matched all output IDs? | [December 28–31 results and limits](benchmarks.md#recent-results) |
 | How much time did each successful repair take? | [Three larger models](experiments.md#graded-repairs-on-larger-models), [Glimmer calibration](experiments.md#local-coding-calibration) and [Qwen3.5 regression runs](experiments.md#coding-regressions-and-prompt-reuse) |
 | What changed when a client reordered its tools? | [Four repeated reads](experiments.md#file-reads-with-a-changing-catalog) |
 | How do the chat models compare on one prompt, and with mlx-lm? | [Seven models on 4,096 tokens](experiments.md#december-22-2026-seven-models-on-one-4096-token-prompt) |
