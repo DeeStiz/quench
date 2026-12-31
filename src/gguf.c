@@ -61,14 +61,17 @@ static int read_u32(FILE *f, uint32_t *out) {
          ((uint32_t)b[3] << 24);
   return 1;
 }
+static uint64_t little_u64(const uint8_t *b) {
+  uint64_t v = 0;
+  for (int i = 0; i < 8; ++i)
+    v |= (uint64_t)b[i] << (i * 8);
+  return v;
+}
 static int read_u64(FILE *f, uint64_t *out) {
   uint8_t b[8];
   if (!read_exact(f, b, 8))
     return 0;
-  uint64_t v = 0;
-  for (int i = 0; i < 8; ++i)
-    v |= (uint64_t)b[i] << (i * 8);
-  *out = v;
+  *out = little_u64(b);
   return 1;
 }
 
@@ -124,16 +127,46 @@ static int skip_bytes(FILE *f, uint64_t n, uint64_t *file_left) {
     return 0;
   if (n > (uint64_t)INT64_MAX)
     return 0;
-  // A vocabulary can have hundreds of thousands of short strings.
-  // Consume those bytes from stdio's buffer without seeking for each token.
-  unsigned char small[256];
-  if (n <= sizeof small) {
-    if (!read_exact(f, small, (size_t)n))
-      return 0;
-  } else if (fseeko(f, (off_t)n, SEEK_CUR) != 0) {
+  if (n && fseeko(f, (off_t)n, SEEK_CUR) != 0)
     return 0;
-  }
   *file_left -= n;
+  return 1;
+}
+
+// Walk a vocabulary without a stdio call and a seek for every token.
+// Read at most the space the remaining length fields alone must occupy.
+// Thus we never read into the next key or into tensor data.
+static int skip_strings(FILE *f, uint64_t count, uint64_t *left, char *err, size_t err_sz) {
+  uint8_t block[8192];
+  size_t pos = 0, end = 0;
+  for (; count; --count) {
+    if (end - pos < 8) {
+      size_t carry = end - pos;
+      if (carry)
+        memmove(block, block + pos, carry);
+      end = count < sizeof block / 8 ? (size_t)count * 8 : sizeof block;
+      if (end > *left || !read_exact(f, block + carry, end - carry)) {
+        set_err(err, err_sz, "truncated GGUF string header");
+        return 0;
+      }
+      pos = 0;
+    }
+    uint64_t n = little_u64(block + pos);
+    pos += 8;
+    *left -= 8;
+    if (n <= end - pos) {
+      pos += (size_t)n;
+      *left -= n;
+    } else {
+      size_t avail = end - pos;
+      *left -= avail;
+      pos = end;
+      if (!skip_bytes(f, n - avail, left)) {
+        set_err(err, err_sz, "truncated GGUF string payload");
+        return 0;
+      }
+    }
+  }
   return 1;
 }
 
@@ -289,6 +322,8 @@ static int read_kv_value(FILE *f, qg_kv *kv, uint64_t *file_left, char *err,
       }
       return 1;
     }
+    if (kv->array_type == QG_META_STRING)
+      return skip_strings(f, kv->array_len, file_left, err, err_sz);
     for (uint64_t i = 0; i < kv->array_len; ++i) {
       if (!skip_value(f, kv->array_type, file_left, 1, err, err_sz))
         return 0;
