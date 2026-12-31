@@ -20,6 +20,7 @@ CONTROLS = chr(1) + chr(0x1F) + chr(0x7F)
 def load(model: Path, name: str):
     spec = importlib.util.spec_from_file_location(name, model / f"{name}.py")
     module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module  # dataclasses look their module up here
     spec.loader.exec_module(module)
     return module
 

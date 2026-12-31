@@ -1,5 +1,6 @@
 // Qwen4 scratch pool, layer emitters and trunk graph builders.
 #include "decode_build_internal.h"
+#include "int8_direct.h"
 
 void qd_db_scope(qd_model *m) {
   for (uint32_t i = 0; i < m->touched_count; ++i)
@@ -526,12 +527,113 @@ uint32_t qd_db_linear_large(qd_model *m, uint32_t x, const affine *a,
   return y;
 }
 
+// Prompt products on 8-bit inputs (src/int8_direct.metal). An input's codes are
+// made once, for all the projections that read it.
+typedef struct {
+  uint32_t codes, steps, rows; // codes 0: this chunk stays in BF16
+} coded;
+
+static int direct_chunk(const qd_model *m, uint32_t rows) {
+  return m->int8_prefill && m->fast_decode && !m->verify_rows && rows >= 64;
+}
+
+// Room for the codes of rows of k inputs, up to whole tiles of 64 rows.
+static coded coded_rows(qd_model *m, uint32_t k, uint32_t rows) {
+  uint32_t whole = (rows + 63) / 64 * 64;
+  coded c = {.rows = whole};
+  c.codes = qd_db_alloc(m, (uint64_t)whole * k);
+  c.steps = qd_db_alloc(m, (uint64_t)whole * (k / 64) * 8);
+  return c;
+}
+
+static coded code_rows(qd_model *m, uint32_t x, uint32_t k, uint32_t rows, int routed) {
+  coded c = coded_rows(m, k, rows);
+  OP(m, routed ? "int8_direct_pack_routed" : "int8_direct_pack", B(x, c.codes, c.steps),
+     P(k, c.rows), k / 256, rows, 1, 32);
+  return c;
+}
+
+static int direct_fits(const affine *a) {
+  return !a->code && a->bits == 8 && (a->group == 64 || a->group == 128) && a->k % 256 == 0 &&
+         a->n % 64 == 0;
+}
+
+static uint32_t direct_columns(qd_model *m, const affine *a) {
+  uint32_t entries = a->n * (a->k / 64);
+  uint32_t columns = qd_db_alloc(m, (uint64_t)entries * 12);
+  FLAT(m, "int8_direct_columns", B(a->w, a->s, a->b, columns), entries,
+       P(a->k, a->n, a->group));
+  return columns;
+}
+
+static uint32_t direct_linear(qd_model *m, coded x, const affine *a, uint32_t rows) {
+  uint32_t columns = direct_columns(m, a);
+  uint32_t y = qd_db_alloc(m, (uint64_t)tile_rows(rows) * a->n * 2);
+  OP(m, "int8_direct_q8", B(x.codes, a->w, columns, y, x.steps), P(a->k, a->n, rows, x.rows),
+     a->n / 64, x.rows / 64, 1, 128);
+  return y;
+}
+
+// A projection of a chunk's x, whose codes c gets with the first that takes them.
+static uint32_t chunk_linear(qd_model *m, uint32_t x, coded *c, const affine *a, uint32_t rows,
+                             int where) {
+  if (!direct_chunk(m, rows) || !direct_fits(a))
+    return qd_db_linear_large(m, x, a, rows, where);
+  if (!c->rows)
+    *c = code_rows(m, x, a->k, rows, 0);
+  return direct_linear(m, *c, a, rows);
+}
+
+// hyper_large with the normalized streams kept as codes (src/hyper_int8.metal).
+static hyper_out hyper_direct(qd_model *m, const hyper *h, uint32_t x, const uint32_t *write,
+                              uint32_t residual_to, uint32_t mixed_to, uint32_t injection_to,
+                              uint32_t rows) {
+  uint64_t padded = tile_rows(rows);
+  hyper_out out = {0};
+  out.residual = residual_to ? residual_to : qd_db_alloc(m, padded * STREAMS * 2);
+  coded norm = coded_rows(m, STREAMS, rows);
+  uint32_t factor = qd_db_alloc(m, rows * 4 * 4), parts = m->dummy;
+  const affine *inject = &h->inject;
+  uint32_t outputs = h->has_inject ? 4 : 0;
+  if (outputs)
+    parts = qd_db_alloc(m, rows * 4 * 16);
+  else
+    inject = &h->down; // bound, not read
+  OP(m, "hc_merge_int8",
+     B(x, write[0], write[1], h->norm, out.residual, norm.codes, norm.steps, factor, inject->w,
+       inject->s, inject->b, parts),
+     P(norm.rows, outputs), rows * 4, 1, 1, 256);
+  if (outputs) {
+    out.injection = injection_to ? injection_to : qd_db_alloc(m, rows * 4 * 2);
+    FLAT(m, "hc_inject_int8", B(parts, out.injection), rows, P(rows));
+  }
+  uint32_t low = direct_linear(m, norm, &h->down, rows);
+  FLAT(m, "hc_low", B(low, low), rows * LOW, P(rows * LOW));
+  coded mix = code_rows(m, low, LOW, rows, 0);
+  out.mixed = mixed_to ? mixed_to : qd_db_alloc(m, padded * HIDDEN * 2);
+  uint32_t columns = direct_columns(m, &h->up);
+  OP(m, "hc_up_int8",
+     B(mix.codes, h->up.w, columns, mix.steps, out.residual, h->norm, factor, out.mixed),
+     P(rows, mix.rows), HIDDEN / 64, mix.rows / 64, 1, 128);
+  return out;
+}
+
+static int hyper_fits(const hyper *h) {
+  const affine *a = &h->inject;
+  return direct_fits(&h->down) && h->down.k == STREAMS && h->down.n == LOW &&
+         direct_fits(&h->up) && h->up.k == LOW && h->up.n == STREAMS &&
+         (!h->has_inject ||
+          (!a->code && a->bits == 8 && a->n == 4 && a->k == STREAMS && a->group == 64));
+}
+
 // Stage.hyper above eight rows: full-width norm, staged down projection, and
 // the Q8 block injection kernel for the checkpoint's 4 x 8,192 layout.
 static hyper_out hyper_large(qd_model *m, const hyper *h, uint32_t x,
                              const uint32_t *write, uint32_t residual_to,
                              uint32_t mixed_to, uint32_t injection_to,
                              uint32_t rows) {
+  if (write && direct_chunk(m, rows) && hyper_fits(h))
+    return hyper_direct(m, h, x, write, residual_to, mixed_to, injection_to, rows);
   hyper_out out = {0};
   uint64_t padded = tile_rows(rows);
   // hc_merge_norm and hc_up_combine repeat residual_write + hc_norm and the
@@ -726,8 +828,9 @@ static uint32_t delta_block(qd_model *m, const delta *d, uint32_t x,
          P(HIDDEN, 8192, 4096, padded, d->qkv.group), (8192 + 4096) / 64,
          (padded + 63) / 64, 1, 128);
     } else {
-      qkv = qd_db_linear_large(m, x, &d->qkv, rows, IN_DELTA);
-      z = qd_db_linear_large(m, x, &d->z, rows, IN_DELTA);
+      coded c = {0};
+      qkv = chunk_linear(m, x, &c, &d->qkv, rows, IN_DELTA);
+      z = chunk_linear(m, x, &c, &d->z, rows, IN_DELTA);
     }
     a = qd_db_linear_large(m, x, &d->a, rows, IN_DELTA_AB);
     b = qd_db_linear_large(m, x, &d->b, rows, IN_DELTA_AB);
@@ -757,8 +860,15 @@ static uint32_t delta_block(qd_model *m, const delta *d, uint32_t x,
   FLAT(m, "delta_gates", B(a, b, d->a_log, d->dt_bias, gb), rows * 32,
        P(rows, 0));
   uint32_t recur = qd_db_alloc(m, (uint64_t)(rows > 8 ? padded : PADDED) * 4096 * 2);
-  if (rows >= 64 && m->fast_decode)
-    OP(m, "delta_scan_prefill_4", B(conv, gb, prev, state, recur), P(rows), 16,
+  if (direct_chunk(m, rows)) {
+    uint32_t blocks = rows / 16, solved = qd_db_alloc(m, (uint64_t)blocks * 32 * 1152);
+    OP(m, "delta_blocks_solve", B(conv, gb, solved), NONE, 16, blocks, 1, 32);
+    OP(m, "delta_blocks_scan", B(conv, solved, prev, state, recur), P(blocks), 8, 32, 1, 32);
+    if (rows % 16)
+      OP(m, "delta_scan_prefill_4", B(conv, gb, state, state, recur), P(rows, blocks * 16), 16,
+         32, 1, 32);
+  } else if (rows >= 64 && m->fast_decode)
+    OP(m, "delta_scan_prefill_4", B(conv, gb, prev, state, recur), P(rows, 0), 16,
        32, 1, 32);
   else if (rows >= 64)
     OP(m, "delta_scan_prefill", B(conv, gb, prev, state, recur), P(rows), 32,
@@ -781,7 +891,8 @@ static uint32_t delta_block(qd_model *m, const delta *d, uint32_t x,
   else
     OP(m, "delta_norm_gate", B(recur, z, d->norm, recur), NONE, rows * 32, 1, 1,
        32);
-  return rows > 8 ? qd_db_linear_large(m, recur, &d->out, rows, IN_DELTA)
+  coded c = {0};
+  return rows > 8 ? chunk_linear(m, recur, &c, &d->out, rows, IN_DELTA)
                   : qd_db_linear_rows(m, recur, &d->out, 0, rows);
 }
 
@@ -999,13 +1110,13 @@ static uint32_t sparse_attention(qd_model *m, const attention *a, uint32_t q,
 static uint32_t attention_large(qd_model *m, const attention *a, uint32_t x,
                                 uint32_t start, uint32_t pos, uint32_t rows,
                                 int cache_only) {
-  uint32_t query = cache_only ? 0 : qd_db_linear_large(m, x, &a->q, rows, IN_ATTENTION);
-  uint32_t key = qd_db_linear_large(m, x, &a->k, rows, IN_ATTENTION);
-  uint32_t value = qd_db_linear_large(m, x, &a->v, rows, IN_ATTENTION);
+  coded c = {0}, gated_codes = {0};
+  uint32_t query = cache_only ? 0 : chunk_linear(m, x, &c, &a->q, rows, IN_ATTENTION);
+  uint32_t key = chunk_linear(m, x, &c, &a->k, rows, IN_ATTENTION);
+  uint32_t value = chunk_linear(m, x, &c, &a->v, rows, IN_ATTENTION);
   uint32_t total = start + rows;
   int sparse = total / 4 > 512;
-  uint32_t raw = qd_db_linear_large(m, x, sparse ? &a->index_full : &a->index, rows,
-                              IN_ATTENTION);
+  uint32_t raw = chunk_linear(m, x, &c, sparse ? &a->index_full : &a->index, rows, IN_ATTENTION);
   uint32_t q = cache_only ? 0 : qd_db_normalized_rows(m, query, a->q_norm, pos,
                                                  256, 16, 8192, 512, rows);
   uint32_t k = qd_db_normalized_rows(m, key, a->k_norm, pos, 256, 2, 512, 256, rows);
@@ -1047,13 +1158,13 @@ static uint32_t attention_large(qd_model *m, const attention *a, uint32_t x,
          P(start, rows, m->capacity, parts), 2, rows, parts, 128);
       partition_gate(m, partial, query, gated, parts, rows);
     }
-    return qd_db_linear_large(m, gated, &a->o, rows, IN_ATTENTION);
+    return chunk_linear(m, gated, &gated_codes, &a->o, rows, IN_ATTENTION);
   }
   if (m->fast_decode && sparse && rows >= 32) {
     OP(m, "attention_selected_fast",
        B(q, a->keys, a->values, picks, query, gated),
        P(start, rows, m->capacity), rows, 2, 1, 64);
-    return qd_db_linear_large(m, gated, &a->o, rows, IN_ATTENTION);
+    return chunk_linear(m, gated, &gated_codes, &a->o, rows, IN_ATTENTION);
   }
   uint32_t splits = rows >= 32 ? 1 : 8;
   uint32_t partial = qd_db_alloc(m, (uint64_t)rows * 16 * splits * 258 * 4);
@@ -1068,7 +1179,7 @@ static uint32_t attention_large(qd_model *m, const attention *a, uint32_t x,
        P(start, rows, m->capacity), 16, rows, 8, 32);
   FLAT(m, "attention_gate", B(partial, query, gated), rows * 4096,
        P(rows, splits));
-  return qd_db_linear_large(m, gated, &a->o, rows, IN_ATTENTION);
+  return chunk_linear(m, gated, &gated_codes, &a->o, rows, IN_ATTENTION);
 }
 
 uint32_t qd_db_attention_block(qd_model *m, const attention *a, uint32_t x,
@@ -1323,11 +1434,21 @@ static void moe_large(qd_model *m, const moe *e, uint32_t x, uint32_t out,
        rows * 8, 1, 1, 32);
   }
   uint32_t act;
+  int direct = direct_chunk(m, rows) && tile == 16 && !g->packed && !u->packed && !down->packed &&
+               !g->code && !down->code && g->group == 64 && down->group == 64 && down->bits == 4 &&
+               g->k == HIDDEN && u->k == HIDDEN;
+  coded wide = {0};
+  if (direct)
+    wide = code_rows(m, x, HIDDEN, rows, 1);
   if (fused) {
     if (g->bits != 4 || u->bits != 4 || g->group != u->group)
       return (void)qd_db_fail(m, "the routed gate/up projections are not Q4");
     act = qd_db_alloc(m, (uint64_t)capacity * g->n * 2);
-    if (m->fast_decode)
+    if (direct)
+      OP(m, "int8_direct_q4_glu",
+         B(wide.codes, g->w, g->s, g->b, act, owner, runs, u->w, u->s, u->b, source, wide.steps),
+         P(g->k, g->n, capacity, g->group, 32 / tile), g->n / 32, bound, 1, 128);
+    else if (m->fast_decode)
       OP(m, g->packed ? g->packed->prompt_glu : "affine_staged_q4_glu_dual32",
          B(x, g->w, g->s, g->b, act, owner, runs, u->w, u->s, u->b, source),
          P(g->k, g->n, capacity, g->group, 32 / tile, 1), g->n / 32, bound, 1, 128);
@@ -1341,10 +1462,19 @@ static void moe_large(qd_model *m, const moe *e, uint32_t x, uint32_t out,
         linear_grouped(m, packed, u, capacity, owner, runs, total, tile, bound);
     FLAT(m, "swiglu", B(act, up, act), capacity * g->n, P(capacity * g->n));
   }
-  uint32_t experts =
-      linear_grouped(m, act, down, capacity, owner, runs, total, tile, bound);
-  uint32_t gate = qd_db_linear_large(m, x, &e->shared[0], rows, IN_MLP);
-  uint32_t up = qd_db_linear_large(m, x, &e->shared[1], rows, IN_MLP);
+  uint32_t experts;
+  if (direct) {
+    coded narrow = code_rows(m, act, down->k, capacity, 1);
+    experts = qd_db_alloc(m, (uint64_t)capacity * down->n * 2);
+    OP(m, "int8_direct_q4",
+       B(narrow.codes, down->w, down->s, down->b, experts, owner, runs, narrow.steps),
+       P(down->k, down->n, capacity, down->group, 32 / tile), down->n / 64, bound, 1, 128);
+  } else {
+    experts = linear_grouped(m, act, down, capacity, owner, runs, total, tile, bound);
+  }
+  coded c = {0};
+  uint32_t gate = chunk_linear(m, x, &c, &e->shared[0], rows, IN_MLP);
+  uint32_t up = chunk_linear(m, x, &c, &e->shared[1], rows, IN_MLP);
   FLAT(m, "swiglu", B(gate, up, gate), padded * e->shared[0].n,
        P(padded * e->shared[0].n));
   uint32_t shared = qd_db_linear_large(m, gate, &e->shared[2], rows, IN_MLP);
@@ -1892,6 +2022,20 @@ void qd_model_ple_slot(qd_model *m, uint32_t slot) {
 void qd_model_fast_decode(qd_model *m, int on) {
   m->fast_decode = on;
 }
+
+// Once the weights are known: other formats than MLX's 8-bit codes stay in BF16.
+void qd_db_int8_weights(qd_model *m) {
+  if (m->exl3 || m->trellis || !hyper_fits(&m->layer[0].attn_hyper))
+    m->int8_prefill = 0;
+}
+
+void qd_model_int8_prefill(qd_model *m, int on) {
+  m->int8_prefill = on && !qd_direct_register();
+  if (m->prepared)
+    qd_db_int8_weights(m);
+}
+
+int qd_model_has_int8_prefill(const qd_model *m) { return m->int8_prefill; }
 
 int qd_model_has_trellis(const qd_model *m) { return m->trellis || m->exl3; }
 

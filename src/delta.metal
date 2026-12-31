@@ -394,7 +394,7 @@ kernel void causal_conv_qk(device const B *qkv, device const B *prior,
 // 8 value rows per simdgroup, only 2 shuffles per dot product, 2x fewer Q/K
 // reads than 8-lane delta_scan_prefill, compact bfloat4 keys[8] in registers,
 // zero scratch memory, and exact FP32 state (~3e-8 vs 8-lane).
-// Grid: (16, 32, 1), width 32. p[0] = rows.
+// Grid: (16, 32, 1), width 32. p: rows, first row (delta_blocks_scan did the rest).
 kernel void delta_scan_prefill_4(device const B *qkv,
                                  device const float2 *decay_beta,
                                  device const float *prior, device float *next,
@@ -406,7 +406,7 @@ kernel void delta_scan_prefill_4(device const B *qkv,
   for (uint tile = 0; tile < 8u; ++tile)
     state[tile] = *(device const float4 *)(prior + srow + tile * 16u);
   uint rows = p[0], kh = head >> 1;
-  for (uint row = 0; row < rows; ++row) {
+  for (uint row = p[1]; row < rows; ++row) {
     uint base = row * 8192u + kh * 128u + 4u * part;
     float2 gates = decay_beta[row * 32u + head];
     float2 pred = 0.f;

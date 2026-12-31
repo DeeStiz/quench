@@ -2,6 +2,62 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Qwen4 prompts on 8-bit inputs
+
+December 30, 2026 on the 48 GiB M5 Max with macOS 27.3. Splash 1.9.3 read long Qwen4 prompts sooner than Quench ([comparison](#coding-requests-on-quench-splash-and-omlx)), so this looked for what a prompt spends its time on. The [guide](int8-prefill.md#qwen4) has the kernels, speed and accuracy.
+
+**Kept behind `--prefill int8`.** A 60,337-token prompt took 12.35 and 12.20 s in BF16 and 9.29 and 9.59 s in 8 bits, in the order BF16, 8-bit, 8-bit, BF16. BF16 stays the default.
+
+GPU seconds for that prompt with `quench-generate --profile-prefill`, one operation at a time:
+
+| Part | BF16 | 8-bit |
+| --- | ---: | ---: |
+| Dense projections, with packing and tables | 3.90 | 3.48 |
+| Experts, gate and up, with packing | 1.73 | 1.31 |
+| Experts, down | 1.09 | 0.70 |
+| Hyper-connections, without their down projection | 1.29 | 0.86 |
+| DeltaNet scan | 0.95 | 0.43 |
+| Selected attention | 1.00 | 1.03 |
+| Everything else | 0.80 | 0.82 |
+| Total | 10.76 | 8.63 |
+
+- **A model that amplifies rounding.** One FP32 rounding step added to one sum moved the scores as far as every 8-bit kernel together. Bit parity between two prompt paths says little about accuracy here, and a mean KL near 0.015 is this model's own noise. Compare a candidate with that floor and not with zero.
+- **Compiler bug on macOS 27.3.** A `continue` for rows past the end inside `hc_up_int8`'s loop corrupted the sums of other rows and gave nonfinite scores. Clamping the row number instead is right, and faster.
+- **Dropped, slower or no gain:** weight offsets as a separate product, 128 by 64 tiles, 32 by 32 and 64 by 32 tiles, loading a dense tile's tables one group ahead, starting several products before folding them, and Glimmer's staged group-64 kernel (47 TFLOPS). One fold for each 256 inputs was faster, at 0.66 ms against 0.83 for the largest projection, but needs weights rounded again to one scale.
+- **Not tried:** keeping the products' tables. They take 0.25 s of a 60K prompt to make and would hold about 300 MB.
+
+## Coding requests on Quench, Splash and oMLX
+
+December 30, 2026 on the 48 GiB M5 Max, macOS 27.3: Quench 0.5.0 at [`518872d0`](https://github.com/DeeStiz/quench/commit/518872d0), [Splash](https://github.com/incoai/splash) 1.9.3 and [oMLX](https://github.com/jundot/omlx) 0.8.9, each with the r12 DFlash2 draft, a fresh server per run and the greedy requests of `tools/coding_bench.py` plus a hidden number in a 60,429-token prompt ([data](../benchmarks/coding-engines-2026-12-30.csv)). Every graded reply was right. The engines wrote different text, so tokens per second also depend on what each could draft.
+
+**First window**, all on the oQ4 file. Means of two runs in mirrored order:
+
+| Engine | Module, tokens/s | Edit | Bug | Test | First token after 1,996 | after 14,620 | after 60,429 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Quench | 316 | 822 | 177 | 250 | 0.55 s | 3.11 s | 12.21 s |
+| Splash | 286 | 756 | 238 | 230 | 0.30 s | 2.13 s | 8.97 s |
+| oMLX | 180 | 351 | 152 | 190 | 1.13 s | 3.70 s | 14.78 s |
+
+oMLX was short of memory and read the n-gram table from the SSD.
+
+**Second window**, two weight files. `4-bit` is [`mlx-community/Qwen4-35B-A3B-4bit-text`](https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit-text/tree/a273992c21ffb7ce7fdfd67c360a6497d5bb364f). Both runs are shown, because later runs were warmer:
+
+| Setup | Module, tokens/s | Edit | Bug | Test | First token after 60,429 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Quench, oQ4 | 312, 273 | 866, 694 | 183, 161 | 260, 219 | 12.8, 14.8 s |
+| Quench, 4-bit | 178, 199 | 588, 698 | 208, 260 | 172, 203 | 17.4, 15.2 s |
+| Splash, oQ4 | 255, 267 | 647, 677 | 196, 200 | 185, 238 | 10.5, 10.2 s |
+| Splash, 4-bit | 355, 340 | 869, 780 | 302, 301 | 253, 249 | 7.5, 8.9 s |
+
+Splash is fastest on the plain 4-bit file and Quench on oQ4. Quench read every long prompt later. With [8-bit prompts](#qwen4-prompts-on-8-bit-inputs) it now needs 10.1 to 10.2 s for the longest one on oQ4, against 8.8 to 10.5 for Splash across the two windows.
+
+## LastKV and LEND
+
+December 30, 2026. Two long-context projects, read and not built. Speeds and scores are their authors'.
+
+- **[LastKV](https://github.com/Zefan-Cai/LastKV) for Qwen4, dropped.** One of ten attention layers keeps its whole KV. The other nine keep the first 1,024 and last 2,048 tokens and read that layer's KV through trained adapters. It saves memory, about 0.9 of 1.3 GiB at 60,000 tokens by our arithmetic, and the authors say it does not save time on a single stream. 23 of the 33 base weight files changed, so our checkpoint can't be converted. We ran their [8B model](#native-lastkv-8b) earlier, and at Q4 it returned a wrong number at 262,134 tokens. Look again if a Qwen3.8 version appears, since that model holds the most KV.
+- **[LEND](https://github.com/TUDa-HWAI/LEND), waiting for its release.** A draft model that finds older text through copies of the target's attention heads. It could raise tokens per pass after long prompts, where our drafts see only the last 2,048 tokens. The authors report 3.96 against 2.73 on text that isn't copied. The repository has no code or weights yet, and lists Qwen4-35B-A3B as coming. When a drafter exists, first measure what today's draft loses: eight prompts of about 30,000 tokens, with the relevant file next to the question and then far from it. Stop if the near version gains less than 20% in tokens per pass.
+
 ## Matrix-unit indexed sparse attention and FP8 indexer scoring
 
 December 30, 2026 on the 48 GiB M5 Max. [Tiled kernels](https://github.com/DeeStiz/quench/commit/888c54bda02d577de2d4a1edf8d620a591330afc) against

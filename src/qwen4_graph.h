@@ -66,6 +66,11 @@ void qd_model_long_attention(qd_model *m, uint32_t parts, int wide_select);
 void qd_model_deferred_delta(qd_model *m, int on);
 int qd_model_has_deferred_delta(const qd_model *m);
 void qd_model_fast_decode(qd_model *m, int on);
+// Prompt chunks of 64 rows or more multiply 8-bit inputs by the stored weight
+// codes and scan DeltaNet in blocks (src/int8_direct.h). Needs fast decode and
+// the integer matrix units. MLX affine weights only. Others keep BF16.
+void qd_model_int8_prefill(qd_model *m, int on);
+int qd_model_has_int8_prefill(const qd_model *m);
 // Verify seven or more rows on the matrix units. Their scores round differently
 // from a single row's, so a near tie can pick another token.
 void qd_model_matrix_verify(qd_model *m, int on);

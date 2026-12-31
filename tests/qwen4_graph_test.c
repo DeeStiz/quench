@@ -822,6 +822,62 @@ static void matrix_route(const spec *s) {
   shared_group = 128;
 }
 
+// Prompt chunks of 64 rows or more take the 8-bit kernels when asked to, and
+// nothing else does.
+static uint32_t chunk_ops(uint32_t start, uint32_t rows, const char *kernel) {
+  uint32_t count, found = 0;
+  if (qd_build_prefill_chunk(model, start, 0, rows, 0, ops, TEST_MAX_OPS, &count))
+    die("8-bit prompt graph");
+  for (uint32_t i = 0; i < count; ++i)
+    found += !strcmp(ops[i].kernel, kernel);
+  return found;
+}
+
+static void int8_prompts(void) {
+  static const char *const direct[] = {
+      "int8_direct_pack", "int8_direct_q8", "int8_direct_q4_glu", "int8_direct_q4", "hc_merge_int8",
+      "hc_up_int8", "delta_blocks_solve", "delta_blocks_scan"};
+  static const char *const plain[] = {"affine_staged_q4_glu_dual32", "hc_merge_norm"};
+  spec s = make(40, "LLLA", 0, 0, 1);
+  s.q8_projections = 1;
+  hyper_group = 64;
+  open_capacity(&s, CAPACITY, 1, 0);
+  CHECK(!qd_model_has_int8_prefill(model), "8-bit prompts without asking");
+  uint32_t mixers = chunk_ops(4096, CHUNK, "hc_merge_norm");
+  qd_model_int8_prefill(model, 1);
+  CHECK(qd_model_has_int8_prefill(model), "8-bit prompts are off");
+  for (uint32_t start = 0; start <= 4096; start += 4096)
+    for (uint32_t rows = 64; rows <= CHUNK; rows = rows < 100 ? rows + 35 : rows < CHUNK ? CHUNK : rows + 1) {
+      CHECK(chunk_ops(start, rows, "int8_direct_q4_glu") == 40 &&
+            chunk_ops(start, rows, "int8_direct_q4") == 40, "%u experts of %u rows", chunk_ops(start, rows, "int8_direct_q4_glu"), rows);
+      CHECK(chunk_ops(start, rows, "delta_blocks_scan") == 30 &&
+            chunk_ops(start, rows, "delta_blocks_solve") == 30 &&
+            chunk_ops(start, rows, "delta_scan_prefill_4") == (rows % 16 ? 30 : 0),
+            "DeltaNet scans of %u rows", rows);
+      CHECK(chunk_ops(start, rows, "hc_merge_int8") == mixers &&
+            chunk_ops(start, rows, "hc_up_int8") == mixers, "hyper-connections of %u rows", rows);
+      // One table for every product. qkv, z and out; q, k, v, index and o; the
+      // shared gate and up; the hyper-connections' down.
+      uint32_t dense = 30 * 3 + 10 * 5 + 40 * 2 + mixers, found = chunk_ops(start, rows, "int8_direct_q8");
+      CHECK(found == dense && chunk_ops(start, rows, "int8_direct_columns") == dense + mixers,
+            "%u dense projections of %u rows, expected %u", found, rows, dense);
+      for (size_t i = 0; i < sizeof plain / sizeof *plain; ++i)
+        CHECK(!chunk_ops(start, rows, plain[i]), "%s at %u rows", plain[i], rows);
+      // The mixers with no branch to merge first keep the BF16 kernels.
+      uint32_t kept = chunk_ops(start, rows, "hc_up_combine");
+      CHECK(kept == chunk_ops(start, rows, "hc_norm") && kept <= 2, "%u BF16 mixers at %u rows", kept, rows);
+    }
+  for (size_t i = 0; i < sizeof direct / sizeof *direct; ++i)
+    CHECK(!chunk_ops(4096, 63, direct[i]) && !matrix_ops(8, direct[i]), "%s in a short graph", direct[i]);
+  close_model();
+  // The hyper-connection kernels read one scale for each 64 weights.
+  hyper_group = 32;
+  open_capacity(&s, CAPACITY, 1, 0);
+  qd_model_int8_prefill(model, 1);
+  CHECK(!qd_model_has_int8_prefill(model), "8-bit prompts on groups of 32");
+  close_model();
+}
+
 // Every graph that appends to the caches asks for their memory first, and is
 // not built without it.
 static uint32_t asked, granted;
@@ -1075,6 +1131,7 @@ int main(int argc, char **argv) {
   resume_projection();
   matrix_route(&wide);
   narrow_projections();
+  int8_prompts();
   rows_mtp_route(&wide);
   reserves(&wide);
   ngram_rows(&wide);

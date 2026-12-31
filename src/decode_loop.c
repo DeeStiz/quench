@@ -7,6 +7,7 @@
 // cheap qd_op list, find the saved variant with the same structure, patch the
 // parameters that differ, and replay it.
 #include "decode_loop_internal.h"
+#include "int8_direct.h"
 
 int qd_dl_fail(qd_decoder *d, const char *message) {
   strncpy(d->error, message, sizeof d->error - 1);
@@ -1157,6 +1158,9 @@ int qd_decoder_prewarm(qd_decoder *d, uint32_t depth, uint32_t vocab_limit,
     if (strncmp(s->name, "tq_", 3) || qd_model_has_trellis(m))
       kernels[kinds++] = s->name;
   }
+  const char *direct;
+  for (uint32_t i = 0; qd_model_has_int8_prefill(m) && kinds < 512 && (direct = qd_direct_kernel(i)); ++i)
+    kernels[kinds++] = direct;
   if (stage_compile_pipelines(kernels, kinds))
     return qd_dl_fail(d, "cannot compile the graph pipelines");
   // The first submission waits while the mapped model becomes resident.

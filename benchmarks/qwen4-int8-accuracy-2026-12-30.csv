@@ -1,0 +1,48 @@
+setup,text,kind,prompt_ids,scored_ids,nll_bf16,nll_setup,mean_kl,p99_kl,top_choices_changed
+8-bit,bench,real text,16000,128,2.4633,2.4717,0.02283,0.1122,9
+8-bit,code60k,greedy reply,63353,128,0.3635,0.3887,0.02637,0.2276,5
+8-bit,edit,greedy reply,1984,128,0.0000,0.0000,0.00003,0.0012,0
+8-bit,exper,real text,30000,128,0.4763,0.4680,0.00456,0.0404,4
+8-bit,fix,greedy reply,14607,128,0.4932,0.5177,0.02258,0.1420,13
+8-bit,notes,greedy reply,17914,128,0.1464,0.1580,0.01015,0.0903,5
+8-bit,readme,real text,3000,128,1.7263,1.7511,0.02141,0.1740,13
+8-bit,runtime,real text,8200,128,1.8728,1.8550,0.02053,0.1537,3
+8-bit,source,real text,12000,128,0.2869,0.2838,0.01333,0.1899,2
+"bf16, one FP32 rounding step added to one sum",bench,real text,16000,128,2.4633,2.4500,0.01606,0.0673,7
+"bf16, one FP32 rounding step added to one sum",code60k,greedy reply,63353,128,0.3635,0.3813,0.02418,0.2642,5
+"bf16, one FP32 rounding step added to one sum",edit,greedy reply,1984,128,0.0000,0.0000,0.00001,0.0005,0
+"bf16, one FP32 rounding step added to one sum",exper,real text,30000,128,0.4763,0.4665,0.00230,0.0187,2
+"bf16, one FP32 rounding step added to one sum",fix,greedy reply,14607,128,0.4932,0.4908,0.02497,0.2174,8
+"bf16, one FP32 rounding step added to one sum",notes,greedy reply,17914,128,0.1464,0.1555,0.00771,0.0640,4
+"bf16, one FP32 rounding step added to one sum",readme,real text,3000,128,1.7263,1.7468,0.01507,0.1523,6
+"bf16, one FP32 rounding step added to one sum",runtime,real text,8200,128,1.8728,1.8684,0.02758,0.2667,8
+"bf16, one FP32 rounding step added to one sum",source,real text,12000,128,0.2869,0.2668,0.01105,0.1930,0
+"bf16, 1024-token chunks",bench,real text,16000,128,2.4633,2.4633,0.00000,0.0000,0
+"bf16, 1024-token chunks",code60k,greedy reply,63353,128,0.3635,0.3635,0.00000,0.0000,0
+"bf16, 1024-token chunks",edit,greedy reply,1984,128,0.0000,0.0000,0.00000,0.0000,0
+"bf16, 1024-token chunks",exper,real text,30000,128,0.4763,0.4763,0.00000,0.0000,0
+"bf16, 1024-token chunks",fix,greedy reply,14607,128,0.4932,0.4932,0.00000,0.0000,0
+"bf16, 1024-token chunks",notes,greedy reply,17914,128,0.1464,0.1464,0.00000,0.0000,0
+"bf16, 1024-token chunks",readme,real text,3000,128,1.7263,1.7263,0.00000,0.0000,0
+"bf16, 1024-token chunks",runtime,real text,8200,128,1.8728,1.8728,0.00000,0.0000,0
+"bf16, 1024-token chunks",source,real text,12000,128,0.2869,0.2839,0.00589,0.0682,2
+8-bit dense projections only,bench,real text,16000,128,2.4633,2.4768,0.01883,0.1075,8
+8-bit dense projections only,fix,greedy reply,14607,128,0.4932,0.5152,0.02239,0.1108,7
+8-bit dense projections only,readme,real text,3000,128,1.7263,1.7218,0.02027,0.2568,10
+8-bit dense projections only,runtime,real text,8200,128,1.8728,1.8744,0.01735,0.1647,7
+8-bit dense projections only,source,real text,12000,128,0.2869,0.2778,0.01470,0.0654,1
+8-bit hyper-connections only,bench,real text,16000,128,2.4633,2.4423,0.01891,0.0687,8
+8-bit hyper-connections only,fix,greedy reply,14607,128,0.4932,0.4960,0.02740,0.1700,9
+8-bit hyper-connections only,readme,real text,3000,128,1.7263,1.7181,0.01734,0.1406,8
+8-bit hyper-connections only,runtime,real text,8200,128,1.8728,1.8490,0.02053,0.1662,4
+8-bit hyper-connections only,source,real text,12000,128,0.2869,0.2752,0.01546,0.3691,2
+block DeltaNet scan only,bench,real text,16000,128,2.4633,2.4782,0.01972,0.1347,5
+block DeltaNet scan only,fix,greedy reply,14607,128,0.4932,0.5196,0.02260,0.1154,13
+block DeltaNet scan only,readme,real text,3000,128,1.7263,1.7395,0.02092,0.2037,10
+block DeltaNet scan only,runtime,real text,8200,128,1.8728,1.8477,0.01587,0.0688,4
+block DeltaNet scan only,source,real text,12000,128,0.2869,0.2765,0.00659,0.0868,1
+8-bit experts only,bench,real text,16000,128,2.4633,2.4466,0.02045,0.1323,8
+8-bit experts only,fix,greedy reply,14607,128,0.4932,0.5142,0.02052,0.1074,9
+8-bit experts only,readme,real text,3000,128,1.7263,1.7415,0.01387,0.1107,10
+8-bit experts only,runtime,real text,8200,128,1.8728,1.8517,0.01465,0.0903,8
+8-bit experts only,source,real text,12000,128,0.2869,0.2755,0.00925,0.1961,1

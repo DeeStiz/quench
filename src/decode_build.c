@@ -854,6 +854,7 @@ int qd_prepare(qd_model *m) {
   }
   if (m->error[0])
     return -1;
+  qd_db_int8_weights(m);
   m->prepared = 1;
   return 0;
 }
