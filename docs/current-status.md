@@ -20,7 +20,7 @@ The [README](../README.md#measured-performance) has one table of headline speeds
 
 | Question | Report |
 | --- | --- |
-| How long does it take to plan the model catalog? | [Five memory budgets](experiments.md#planning-a-catalog-with-gemma-4-companions) |
+| How long does it take to plan the model catalog? | [Revised reader at 32 and 48 GiB](experiments.md#planning-a-catalog-with-gemma-4-companions) and [earlier runs at five limits](performance-trials.md#catalog-discovery) |
 | Which recent tests matched all output IDs? | [December 28–31 results and limits](benchmarks.md#recent-results) |
 | How did the next-release prototypes compare with 0.5.0? | [Paired measurements and exclusions](performance-trials.md), [decisions](experiments.md#performance-trials-after-050) |
 | How much time did each successful repair take? | [Three larger models](experiments.md#graded-repairs-on-larger-models), [Glimmer calibration](experiments.md#local-coding-calibration) and [Qwen3.5 regression runs](experiments.md#coding-regressions-and-prompt-reuse) |
@@ -104,9 +104,10 @@ This is the only list of open work. When an item ships or is dropped, delete it 
 
 #### Performance work after 0.5.0
 
-The [trial record](performance-trials.md) separates measured gains from
-prototypes. This work is paused. Use the same pinned inputs on both
-sides when resuming.
+The [catalog and layout improvements](experiments.md#planning-a-catalog-with-gemma-4-companions)
+and [stream comparison tool](../tools/stream_compare.py) are in the tree.
+The [inference trials](performance-trials.md) remain experimental. Use
+the same pinned inputs on both sides when resuming.
 
 - **95B on SSD.** Compare every score row and graded coding, reasoning
   and multi-turn tool results. Run the independent SSD guard and verify

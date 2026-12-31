@@ -1,6 +1,11 @@
 # Performance trials after 0.5.0
 
-December 31, 2026 · **Paused** · Apple M5 Max, 48 GiB, macOS 27.3, internal SSD
+December 31, 2026 · Apple M5 Max, 48 GiB, macOS 27.3, internal SSD
+
+**What landed.** The [planner changes](#planning-time) and the
+[comparison tool](../tools/stream_compare.py) are in the tree.
+The inference and per-call tokenizer results below describe prototypes.
+Their remaining checks are [listed separately](current-status.md#next).
 
 The largest measured decode gain was on NemoChonk Nano 95B IQ2_S.
 With 14 GiB for experts, decode rose from **42.0 to 54.4 IDs/s**.
@@ -423,7 +428,7 @@ build/quench-server ~/models/Qwen3-0.6B-4bit --plan --no-autotune \
   --models-dir ~/models --plan-memory-gib 48 --plan-gpu-family 10
 ```
 
-## Verification at the pause
+## Verification scope
 
 - **CPU and build checks.** The portable suites for expert packing,
   slot selection, their combination, on-demand KV, layout reuse, the
@@ -444,10 +449,8 @@ build/quench-server ~/models/Qwen3-0.6B-4bit --plan --no-autotune \
   intermediate score rows across its timing and score modes. It is
   outside the 108 processes above. It does not supply the missing
   score traces for other models.
-- **Source size.** Using `cl100k_base`, the first catalog change
-  (`91fb990a`) took the nine scoped source and test files from
-  63,850 to 64,655 tokens. The comparison tool (`249a6bb7`) took
-  the four scoped tool and test files from 4,158 to 8,104. These
-  counts exclude subsequent local changes and have no bearing on
-  the number of tokens generated. Both revisions passed review
-  and remained unmerged at the pause. The revised reader is local.
+- **Source size.** Using `cl100k_base`, the revised readers and
+  planners took 11 source and test files from 71,183 to 72,984
+  tokens. The comparison tool took four tool and test files from
+  4,158 to 8,104. These counts describe code size and are independent
+  of generated token counts.

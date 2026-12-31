@@ -119,14 +119,15 @@ Splash is fastest on the plain 4-bit file and Quench on oQ4. Quench read every l
 ## Performance trials after 0.5.0
 
 December 31, 2026. [Measurements and limits](performance-trials.md)
-cover individual prototypes based on `19ef1ab2`. None changed release
-behavior. Work paused before integrated qualification.
+cover individual prototypes based on `19ef1ab2`. The planning changes
+and comparison tool are in the tree. The inference experiments stopped
+before integrated qualification. The release defaults are unchanged.
 
 - **Keep for further checks.** [Packing mixed GGUF experts](performance-trials.md#packing-mixed-gguf-experts)
   reduced SSD traffic on the 95B model. The smallest budgets gained
   little. [Growing KV](performance-trials.md#growing-kv-on-demand)
   saved memory on shorter conversations and added shutdown cost.
-- **Revise the first reader.** [Catalog planning](performance-trials.md#planning-time)
+- **Kept the revised reader.** [Catalog planning](performance-trials.md#planning-time)
   improved, but a single GGUF plan regressed. Reading vocabulary
   metadata in blocks and reusing one layout per plan fixed that case.
   [Repeated text](performance-trials.md#tokenization) encoded faster
