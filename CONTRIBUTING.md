@@ -19,7 +19,7 @@ From the repository root, build both the executables and the Metal 4.0 shader li
 make all build/stages.metallib
 ```
 
-On toolchains with Metal 4.1 (macOS 27+), you can also build the separate shader library:
+On toolchains with Metal 4.1 (macOS 27+), you can also build the separate shader library. Releases include it, so build it after changing a shader:
 
 ```sh
 make build/metal41/stages.metallib

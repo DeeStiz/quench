@@ -92,6 +92,13 @@ kernel void int8_direct_q8(device const uchar *codes, device const uchar *w,
       *(device B4 *)(y + ulong(row + at.r(i)) * p[1] + col + at.c(i)) = B4(total[i]);
 }
 
+// MSL 4.1 can keep the address space in decltype(left), which the operation then
+// refuses. References give it the plain types, as in src/mpp_accumulator.h.
+template <typename Op, typename L, typename R>
+inline auto integer_sums(thread Op &op, thread L &, thread R &) {
+  return op.template get_destination_cooperative_tensor<L, R, int>();
+}
+
 template <typename T> inline void put(thread T &operand, uint at, uint word) {
   const char4 bytes = as_type<char4>(word);
   UNROLL for (uint i = 0; i < 4; ++i)
@@ -114,7 +121,7 @@ inline void routed_tile(device const uchar *codes, device const float2 *steps, u
   matmul2d<more, execution_simdgroup> op_add;
   auto left = op.template get_left_input_cooperative_tensor<int8_t, int8_t, int>();
   auto right = op.template get_right_input_cooperative_tensor<int8_t, int8_t, int>();
-  auto c = op.template get_destination_cooperative_tensor<decltype(left), decltype(right), int>();
+  auto c = integer_sums(op, left, right);
   constexpr uint J = ROWS / 8;
   UNROLL for (uint i = 0; i < 2 * J; ++i)
     total[i] = 0;

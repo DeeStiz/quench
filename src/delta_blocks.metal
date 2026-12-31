@@ -91,6 +91,12 @@ kernel void delta_blocks_solve(device const B *qkv, device const float2 *decay_g
     to.write[i][j] = B(wrote[i]);
 }
 
+// MSL 4.1 can keep the address space in decltype(from), which the operation then
+// refuses. A reference gives it the plain type, as in src/mpp_accumulator.h.
+template <typename L, typename Op, typename R> inline auto state_sums(thread Op &op, thread R &) {
+  return op.template get_destination_cooperative_tensor<L, R, float>();
+}
+
 // p: blocks. Grid (128 / 16 state rows, 32 heads, 1), width 32. Matrices are
 // tokens or keys by state rows, so a lane has four neighbouring values.
 kernel void delta_blocks_scan(device const B *qkv, device const DeltaBlock *blocks,
@@ -107,13 +113,13 @@ kernel void delta_blocks_scan(device const B *qkv, device const DeltaBlock *bloc
   matmul2d<dm, execution_simdgroup> mix;
   matmul2d<dw, execution_simdgroup> write;
   auto from = read.get_right_input_cooperative_tensor<B, B, float>();
-  auto sk = read.get_destination_cooperative_tensor<tokens, decltype(from), float>();
-  auto sq = read.get_destination_cooperative_tensor<tokens, decltype(from), float>();
+  auto sk = state_sums<tokens>(read, from);
+  auto sq = state_sums<tokens>(read, from);
   auto rest = mix.get_right_input_cooperative_tensor<B, B, float>();
-  auto ry = mix.get_destination_cooperative_tensor<small, decltype(rest), float>();
-  auto re = mix.get_destination_cooperative_tensor<small, decltype(rest), float>();
+  auto ry = state_sums<small>(mix, rest);
+  auto re = state_sums<small>(mix, rest);
   auto wrote = write.get_right_input_cooperative_tensor<B, B, float>();
-  auto state = write.get_destination_cooperative_tensor<tokens, decltype(wrote), float>();
+  auto state = state_sums<tokens>(write, wrote);
   constexpr uint CELLS = KEY * VALUES / 32, PART = BLOCK * VALUES / 32;
 
   ushort2 cell[CELLS], at[PART];
