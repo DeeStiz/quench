@@ -47,9 +47,19 @@ static void write_valid(const char *path, uint32_t version, uint32_t align,
   put_str(f, "tokenizer.ggml.tokens");
   put_u32(f, QG_META_ARRAY);
   put_u32(f, QG_META_STRING);
-  put_u64(f, 2);
+  // Zero bytes, short strings, both sides of the buffered skip limit
+  // and a long string that crosses a stream buffer.
+  put_u64(f, 6);
+  put_str(f, "");
   put_str(f, "hi");
-  put_str(f, "!");
+  for (size_t n = 255; n <= 257; ++n) {
+    put_u64(f, n);
+    for (size_t j = 0; j < n; ++j)
+      put_u8(f, 'a');
+  }
+  put_u64(f, 16385);
+  for (size_t i = 0; i < 16385; ++i)
+    put_u8(f, 'b');
   // Tensor 0: Q4_K [256, 2] -> 2 * 144 = 288 bytes
   put_str(f, "blk.0.ffn_gate.weight");
   put_u32(f, 2);
@@ -117,7 +127,7 @@ int main(void) {
   assert(!strcmp(qg_name(g), "TestModel"));
   assert(qg_kv_count(g) == 4);
   const qg_kv *toks = qg_find_kv(g, "tokenizer.ggml.tokens");
-  assert(toks && toks->type == QG_META_ARRAY && toks->array_len == 2);
+  assert(toks && toks->type == QG_META_ARRAY && toks->array_len == 6);
   assert(qg_tensor_count(g) == 2);
   assert(qg_tensor_at(g, 0)->bytes == 288);
   assert(qg_tensor_at(g, 1)->bytes == 64);

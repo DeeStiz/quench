@@ -379,6 +379,30 @@ static int has_safetensors(const char *directory) {
   return 0;
 }
 
+// Jansson's stdio reader locks the FILE for every byte on macOS. Feed its
+// buffered reader in blocks, without holding a second copy of the vocabulary.
+static size_t read_block(void *dst, size_t size, void *stream) {
+  return fread(dst, 1, size, stream);
+}
+
+json_t *qd_read_json_file(const char *path, size_t flags, json_error_t *error) {
+  FILE *file = fopen(path, "rb");
+  const int open_error = file ? 0 : errno;
+  if (file) {
+    json_t *root = json_load_callback(read_block, file, flags, error);
+    int failed = ferror(file);
+    fclose(file);
+    if (!failed)
+      return root;
+    json_decref(root);
+  }
+  if (error) {
+    *error = (json_error_t){.line = -1, .column = -1};
+    snprintf(error->text, sizeof error->text, "%s", open_error ? strerror(open_error) : "read error");
+  }
+  return NULL;
+}
+
 json_t *qd_load_model_json(const char *path, size_t flags, json_error_t *error) {
   const char *slash = strrchr(path, '/'), *name = slash ? slash + 1 : path;
   json_t *(*make)(const qg_file *) = !strcmp(name, "config.json")             ? config_json
@@ -393,7 +417,7 @@ json_t *qd_load_model_json(const char *path, size_t flags, json_error_t *error) 
   if (!make || (own && (make != config_json || has_safetensors(directory) ||
                         !qd_gguf_known(directory))) ||
       !qd_gguf_find(directory, file, why, sizeof why))
-    return json_load_file(path, flags, error);
+    return qd_read_json_file(path, flags, error);
   json_t *made = NULL;
   qg_file *g = qd_gguf_open(directory, why, sizeof why);
   if (g && !family_of(g))

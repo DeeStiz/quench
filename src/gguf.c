@@ -124,8 +124,15 @@ static int skip_bytes(FILE *f, uint64_t n, uint64_t *file_left) {
     return 0;
   if (n > (uint64_t)INT64_MAX)
     return 0;
-  if (n && fseeko(f, (off_t)n, SEEK_CUR) != 0)
+  // A vocabulary can have hundreds of thousands of short strings.
+  // Consume those bytes from stdio's buffer without seeking for each token.
+  unsigned char small[256];
+  if (n <= sizeof small) {
+    if (!read_exact(f, small, (size_t)n))
+      return 0;
+  } else if (fseeko(f, (off_t)n, SEEK_CUR) != 0) {
     return 0;
+  }
   *file_left -= n;
   return 1;
 }

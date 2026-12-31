@@ -2,6 +2,47 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Planning a catalog with Gemma 4 companions
+
+Planning the 38-model catalog took **21.30 s** instead of **48.27 s**
+at 48 GiB. Smaller budgets admit fewer models, so less time goes to
+opening their tokenizers. Each row below compares medians of two runs
+per build. All tests ran on one 48 GiB M5 Max with macOS 27.3 on
+December 31, 2026. Only the planner's memory limit changed.
+
+| Budget (GiB) | Models | Elapsed (s) | Process CPU (s) | Peak RSS (MiB) |
+| ---: | ---: | ---: | ---: | ---: |
+| 8 | 16 | 27.71 → 17.99 | 27.47 → 17.59 | 188.9 → 194.1 |
+| 16 | 24 | 35.78 → 20.51 | 35.49 → 20.14 | 282.9 → 283.7 |
+| 32 | 35 | 43.76 → 23.04 | 43.54 → 22.46 | 281.1 → 292.5 |
+| 48 | 38 | 48.27 → 21.30 | 48.04 → 21.01 | 290.0 → 295.6 |
+| 128 | 38 | 48.27 → 21.34 | 47.92 → 21.01 | 288.2 → 290.3 |
+
+[All 20 runs](../benchmarks/catalog-plans-2026-12-31.csv) compare
+`19ef1ab2` with the new readers and planner. Each pair ran in both
+orders, from process spawn through exit. We left the OS file cache
+intact. The host had normal memory pressure and nominal temperature at
+both endpoints of every run, with zero swap-outs. All four plans for each
+budget matched byte for byte. The command below measures CPU discovery
+and planning, including validation of the installed packs. It opens no
+port and runs no inference.
+
+```sh
+build/quench-server ~/models/Qwen3-0.6B-4bit --plan --no-autotune \
+  --models-dir ~/models --plan-memory-gib 48 --plan-gpu-family 10
+```
+
+The Gemma 4 planner now records the draft's scratch sizes when it counts
+the weights. Each candidate context for that same draft uses those sizes.
+The GGUF reader consumes short strings in the stdio buffer, and Jansson
+reads model and tokenizer JSON in blocks. Across 23 local checkpoints
+the two builds produced identical output for 28 encodes, 28 decodes,
+one format lookup and ten chat queries per model. This included 821,290
+encoded IDs, escaped NULs, Unicode, special tokens, tool schemas and
+unsupported-option errors. The [reader tests](../tests/gguf_model_test.c)
+cover malformed input and a multibyte character split across blocks.
+The Qwen4 oQ4 reference matched in all 1,152,956 tokenizer cases,
+32 chat renders and six parses.
 ## Qwen4 prompts on 8-bit inputs
 
 December 30, 2026 on the 48 GiB M5 Max with macOS 27.3. Splash 1.9.3 read long Qwen4 prompts sooner than Quench ([comparison](#coding-requests-on-quench-splash-and-omlx)), so this looked for what a prompt spends its time on. The [guide](int8-prefill.md#qwen4) has the kernels, speed and accuracy.
