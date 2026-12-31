@@ -175,6 +175,135 @@ static void unwritten(const uint16_t *y, size_t from, size_t count) {
     assert(y[i] == 0xabab);
 }
 
+// The signed 256-input blocks of the single-scale path: one step per 256
+// inputs of a row, and re-rounded weights with one scale per 256 weights.
+typedef struct { float step; int8_t code[256]; } block256;
+static block256 pack256(const uint16_t *x) {
+  block256 b = {0};
+  float most = 0;
+  for (uint32_t i = 0; i < 256; ++i)
+    most = fmaxf(most, fabsf(from_bf16(x[i])));
+  b.step = fmaxf(most * (1.0f / 127.0f), 0x1p-120f);
+  float inverse = 1.0f / b.step;
+  for (uint32_t i = 0; i < 256; ++i)
+    b.code[i] = (int8_t)fminf(fmaxf(rintf(from_bf16(x[i]) * inverse), -127.0f), 127.0f);
+  return b;
+}
+static void requant256(const matrix *m, int8_t *q, float *steps) {
+  for (uint32_t j = 0; j < m->n; ++j)
+    for (uint32_t b = 0; b < m->k / 256; ++b) {
+      float w[256], most = 0;
+      for (uint32_t i = 0; i < 256; ++i) {
+        size_t at = (size_t)j * (m->k / m->group) + (b * 256 + i) / m->group;
+        w[i] = (float)weight(m, j, b * 256 + i) * from_bf16(m->scale[at]) + from_bf16(m->bias[at]);
+        most = fmaxf(most, fabsf(w[i]));
+      }
+      float step = fmaxf(most * (1.0f / 127.0f), 0x1p-120f), inverse = 1.0f / step;
+      steps[b * m->n + j] = step;
+      for (uint32_t i = 0; i < 256; ++i)
+        q[(size_t)j * m->k + b * 256 + i] =
+            (int8_t)fminf(fmaxf(rintf(w[i] * inverse), -127.0f), 127.0f);
+    }
+}
+static float product256(const int8_t *q, const float *scales, const block256 *x, uint32_t j,
+                        uint32_t k, uint32_t n) {
+  float total = 0;
+  for (uint32_t b = 0; b < k / 256; ++b) {
+    int sum = 0;
+    for (uint32_t i = 0; i < 256; ++i)
+      sum += (int)q[(size_t)j * k + b * 256 + i] * x[b].code[i];
+    total = fmaf(x[b].step * scales[b * n + j], (float)sum, total);
+  }
+  return total;
+}
+
+static void dense256(uint32_t k, uint32_t n, uint32_t m, uint32_t group) {
+  matrix w = make(k, n, 8, group, 0.06f);
+  uint32_t rows = (m + 63) / 64 * 64;
+  int x = buffer((size_t)k * m * 2), codes = buffer((size_t)k * rows),
+      steps = buffer((size_t)(k / 256) * rows * 4), q = buffer((size_t)k * n),
+      scales = buffer((size_t)(k / 256) * n * 4), y = buffer((size_t)n * (m + GUARD) * 2);
+  fill(data(x), (size_t)k * m);
+  RUN("int8_direct_requant256", k / 256, n, 256, IDS(w.w, w.s, w.b, q, scales), k, n, group);
+  RUN("int8_direct_pack256", k / 256, m, 32, IDS(x, codes, steps), k, rows);
+  RUN("int8_direct_q8_256", n / 64, rows / 64, 128, IDS(codes, q, scales, y, steps), k, n, m, rows);
+  finish();
+  int8_t *want_q = malloc((size_t)k * n);
+  float *want_s = malloc((size_t)(k / 256) * n * 4);
+  assert(want_q && want_s);
+  requant256(&w, want_q, want_s);
+  assert(!memcmp(data(q), want_q, (size_t)k * n));
+  assert(!memcmp(data(scales), want_s, (size_t)(k / 256) * n * 4));
+  const uint8_t *c = data(codes);
+  const float *s = data(steps);
+  const uint16_t *in = data(x), *out = data(y);
+  block256 *b = malloc(k / 256 * sizeof *b);
+  assert(b);
+  double error = 0, norm = 0;
+  for (uint32_t r = 0; r < m; ++r) {
+    for (uint32_t g = 0; g < k / 256; ++g) {
+      b[g] = pack256(in + (size_t)r * k + g * 256);
+      for (uint32_t i = 0; i < 256; ++i)
+        assert((int8_t)c[(size_t)r * k + g * 256 + i] == b[g].code[i]);
+      assert(s[(size_t)g * rows + r] == b[g].step);
+    }
+    for (uint32_t j = 0; j < n; ++j) {
+      float want = product256(want_q, want_s, b, j, k, n);
+      if (to_bf16(want) != out[(size_t)r * n + j]) {
+        printf("dense256 k %u n %u m %u g%u row %u output %u: %g, expected %g\n", k, n, m, group, r,
+               j, from_bf16(out[(size_t)r * n + j]), want);
+        assert(0);
+      }
+      double exact = 0;
+      for (uint32_t i = 0; i < k; ++i)
+        exact += from_bf16(in[(size_t)r * k + i]) * value(&w, j, i);
+      error += (want - exact) * (want - exact), norm += exact * exact;
+    }
+  }
+  unwritten(out, (size_t)n * m, (size_t)n * GUARD);
+  printf("dense256 k %4u n %4u m %3u g%-3u: all outputs match, relative error %.1e\n", k, n, m,
+         group, sqrt(error / norm));
+  free(b), free(want_q), free(want_s);
+  drop(&w);
+}
+
+// Times the 64-input and 256-input dense products on the same shapes.
+static void bench256(uint32_t k, uint32_t n, uint32_t m) {
+  matrix w = make(k, n, 8, 64, 0.06f);
+  uint32_t rows = (m + 63) / 64 * 64;
+  int x = buffer((size_t)k * m * 2), codes = buffer((size_t)k * rows),
+      steps = buffer((size_t)rows * (k / G) * 8), tables = buffer((size_t)n * (k / G) * 12),
+      y = buffer((size_t)n * (m + GUARD) * 2),
+      q = buffer((size_t)k * n), scales = buffer((size_t)(k / 256) * n * 4),
+      codes256 = buffer((size_t)k * rows), steps256 = buffer((size_t)(k / 256) * rows * 4);
+  fill(data(x), (size_t)k * m);
+  RUN("int8_direct_requant256", k / 256, n, 256, IDS(w.w, w.s, w.b, q, scales), k, n, 64);
+  RUN("int8_direct_pack", k / 256, m, 32, IDS(x, codes, steps), k, rows);
+  RUN("int8_direct_columns", (n * (k / G) + 127) / 128, 1, 128, IDS(w.w, w.s, w.b, tables), k, n, 64);
+  RUN("int8_direct_pack256", k / 256, m, 32, IDS(x, codes256, steps256), k, rows);
+  finish();
+  const int REPS = 10;
+  for (int pass = 0; pass < 2; ++pass) {
+    for (int r = 0; r < (pass ? REPS : 1); ++r)
+      RUN("int8_direct_q8", n / 64, rows / 64, 128, IDS(codes, w.w, tables, y, steps), k, n, m, rows);
+    double t = stage_run_range(finished, added);
+    assert(t >= 0);
+    finished = added;
+    if (pass)
+      printf("BENCH q8     k=%5u n=%5u m=%4u: %6.3f ms\n", k, n, m, t * 1e3 / REPS);
+  }
+  for (int pass = 0; pass < 2; ++pass) {
+    for (int r = 0; r < (pass ? REPS : 1); ++r)
+      RUN("int8_direct_q8_256", n / 64, rows / 64, 128, IDS(codes256, q, scales, y, steps256), k, n, m, rows);
+    double t = stage_run_range(finished, added);
+    assert(t >= 0);
+    finished = added;
+    if (pass)
+      printf("BENCH q8_256 k=%5u n=%5u m=%4u: %6.3f ms\n", k, n, m, t * 1e3 / REPS);
+  }
+  drop(&w);
+}
+
 static void dense(uint32_t k, uint32_t n, uint32_t m, uint32_t group) {
   matrix w = make(k, n, 8, group, 0.06f);
   uint32_t rows = (m + 63) / 64 * 64;
@@ -440,7 +569,21 @@ static void delta(uint32_t m) {
 }
 
 int main(int argc, char **argv) {
-  assert(argc == 2 && !qd_direct_register());
+  assert((argc == 2 || (argc == 3 && !strcmp(argv[2], "--bench"))) && !qd_direct_register());
+  if (argc == 3) {
+    assert(!stage_open(argv[1]));
+    added = finished = 0;
+    const char *names[16];
+    uint32_t count = 0;
+    while ((names[count] = qd_direct_kernel(count)))
+      ++count;
+    assert(!stage_compile_pipelines(names, count));
+    // Qwen4's dense shapes: attention and DeltaNet projections, then the shared expert.
+    bench256(2048, 8192, 64), bench256(2048, 8192, 2048), bench256(4096, 2048, 64),
+        bench256(4096, 2048, 2048), bench256(2048, 512, 64), bench256(512, 2048, 64);
+    stage_close();
+    return 0;
+  }
   for (int part = 0; part < 4; ++part) {
     assert(!stage_open(argv[1]));
     added = finished = 0;
@@ -452,6 +595,8 @@ int main(int argc, char **argv) {
     assert(!stage_compile_pipelines(names, count));
     if (part == 0) {
       dense(512, 128, 64, 64), dense(256, 192, 65, 64), dense(512, 64, 127, 128), dense(2048, 64, 100, 64);
+      dense256(512, 128, 64, 64), dense256(256, 192, 65, 64), dense256(512, 64, 127, 128),
+          dense256(2048, 64, 100, 64), dense256(2048, 512, 64, 128);
     } else if (part == 1) {
       experts(512, 64, 2), experts(2048, 128, 2), experts(512, 64, 1);
     } else if (part == 2) {

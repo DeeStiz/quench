@@ -92,6 +92,115 @@ kernel void int8_direct_q8(device const uchar *codes, device const uchar *w,
       *(device B4 *)(y + ulong(row + at.r(i)) * p[1] + col + at.c(i)) = B4(total[i]);
 }
 
+// Signed codes of 256 inputs with one step, shared by all 32 lanes of a group.
+// The weights re-rounded to one scale per 256 (int8_direct_requant256) are
+// signed too, so the product needs no offset table: sum x w = d s sum(c q).
+inline DirectCodes direct_codes256(float4 a, float4 b) {
+  float4 hi = max(abs(a), abs(b));
+  float most = simd_max(max(max(hi.x, hi.y), max(hi.z, hi.w)));
+  DirectCodes c;
+  c.step = max(most * (1.0f / 127.0f), 0x1p-120f);
+  float inverse = precise::divide(1.0f, c.step);
+  c.a = int4(clamp(rint(a * inverse), -127.0f, 127.0f));
+  c.b = int4(clamp(rint(b * inverse), -127.0f, 127.0f));
+  c.sum = 0;
+  return c;
+}
+
+// Codes and one step per 256 inputs of x[M, K], signed and in order. p: K,
+// rows of codes. Grid (K / 256, M, 1), width 32.
+kernel void int8_direct_pack256(device const B *x, device uint2 *codes, device float *steps,
+                                ID_P, ID_GROUP, ID_LANE) {
+  uint K = p[0], block = g.x;
+  device const B4 *v = (device const B4 *)(x + ulong(g.y) * K + block * 256) + 2 * lane;
+  DirectCodes c = direct_codes256(float4(v[0]), float4(v[1]));
+  codes[ulong(g.y) * (K / 8) + block * 32 + lane] =
+      uint2(as_type<uint>(char4(c.a)), as_type<uint>(char4(c.b)));
+  if (!lane)
+    steps[block * p[1] + g.y] = c.step;
+}
+
+// Re-rounds the 8-bit affine weights W[N, K] to signed bytes with one scale for
+// each 256 weights of an output. p: K, N, group. Grid (K / 256, N, 1), width 256.
+kernel void int8_direct_requant256(device const FileWord *w, device const FileBF16 *scales,
+                                   device const FileBF16 *biases, device int8_t *out,
+                                   device float *steps, ID_P, ID_GROUP,
+                                   uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup float mosts[8];
+  const uint K = p[0], N = p[1], group = p[2], block = g.x, n = g.y;
+  const uint at = n * (K / group) + block * (256 / group) + tid / group;
+  const float s = scales[at], z = biases[at];
+  const uint index = n * K + block * 256 + tid;
+  const float v = float(((device const uchar *)w)[index]) * s + z;
+  const float most = simd_max(fabs(v));
+  if ((tid & 31) == 0)
+    mosts[tid >> 5] = most;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (!tid) {
+    float all = 0;
+    UNROLL for (uint i = 0; i < 8; ++i)
+      all = max(all, mosts[i]);
+    mosts[0] = max(all * (1.0f / 127.0f), 0x1p-120f);
+    steps[block * N + n] = mosts[0];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float inverse = precise::divide(1.0f, mosts[0]);
+  out[index] = (int8_t)clamp(rint(v * inverse), -127.0f, 127.0f);
+}
+
+// The product of 64 coded rows and 64 outputs with one scale per 256 inputs
+// and weights. Four 64-input matrix products add into the integer accumulator,
+// then one fold applies their shared step and scale.
+inline void direct_tile256(device const uchar *codes, device const uchar *w,
+                           device const float *scales, device const float *steps, int K, int N,
+                           int ROWS, int row, int col, DirectRuns at, thread float4 (&total)[8]) {
+  constexpr auto add = matmul2d_descriptor(64, 64, 64, false, true, false,
+                                           matmul2d_descriptor::mode::multiply_accumulate);
+  // Both operands are signed bytes: the matrix units multiply signed by signed.
+  typedef tensor<device int8_t, dextents<int, 2>, tensor_inline> signed_bytes;
+  matmul2d<add, execution_simdgroups<4>> op;
+  auto c = op.get_destination_cooperative_tensor<signed_bytes, signed_bytes, int>();
+  signed_bytes a((device int8_t *)codes, dextents<int, 2>(K, ROWS));
+  signed_bytes b((device int8_t *)w, dextents<int, 2>(K, N));
+  UNROLL for (uint i = 0; i < 8; ++i)
+    total[i] = 0;
+  for (int kb = 0; kb < K / 256; ++kb) {
+    UNROLL for (uint i = 0; i < 32; ++i)
+      c[i] = 0;
+    UNROLL for (uint t = 0; t < 4; ++t) {
+      auto left = a.slice<64, 64>(kb * 256 + t * 64, row);
+      auto right = b.slice<64, 64>(kb * 256 + t * 64, col);
+      op.run(left, right, c);
+    }
+    // A run holds four neighbouring outputs, each with its own scale.
+    float4 s[2];
+    float e[4];
+    UNROLL for (uint h = 0; h < 2; ++h)
+      s[h] = *(device const float4 *)(scales + kb * N + col + at.col[h]);
+    UNROLL for (uint i = 0; i < 4; ++i)
+      e[i] = steps[kb * ROWS + row + at.row[i]];
+    UNROLL for (uint i = 0; i < 8; ++i) {
+      const uint q = (i & 1) + (i >> 2) * 2, h = i >> 1 & 1;
+      const float4 v = float4(int4(c[i * 4], c[i * 4 + 1], c[i * 4 + 2], c[i * 4 + 3]));
+      total[i] = fma(e[q] * s[h], v, total[i]);
+    }
+  }
+}
+
+// y[M, N] = x W^T for re-rounded weights with one scale per 256 inputs.
+// p: K, N, M, rows of codes. Grid (N / 64, M / 64 rounded up, 1), width 128.
+kernel void int8_direct_q8_256(device const uchar *codes, device const uchar *w,
+                               device const float *scales, device B *y,
+                               device const float *steps, ID_P, ID_GROUP) {
+  const uint row = g.y * 64, col = g.x * 64;
+  const DirectRuns at = direct_runs();
+  float4 total[8];
+  direct_tile256(codes, w, scales, steps, p[0], p[1], p[3], row, col, at, total);
+  UNROLL for (uint i = 0; i < 8; ++i)
+    if (row + at.r(i) < p[2])
+      *(device B4 *)(y + ulong(row + at.r(i)) * p[1] + col + at.c(i)) = B4(total[i]);
+}
+
 // MSL 4.1 can keep the address space in decltype(left), which the operation then
 // refuses. References give it the plain types, as in src/mpp_accumulator.h.
 template <typename Op, typename L, typename R>
