@@ -70,7 +70,7 @@ Any change of rounding moves this model's scores. To see how far, one BF16 kerne
 - Each of the four parts alone moved the scores as far as all of them together (mean KL 0.016 to 0.020 on five of the texts). The errors do not add up.
 - On the published Q3_K GGUF file, 384 positions of three real texts gave the same mean KL, 0.0158. The likelihood was 0.017 worse with an interval of 0.001 to 0.036, so that file needs a longer check.
 
-On the server, both precisions made the requested edit, found and fixed the bug and returned the number hidden in the 60,429-token prompt. The edit and the number came with the same answer. The other replies were worded differently, and the module's reached its limit of 2,500 tokens because it wrote more tests. Four tasks are too few to rule out a small loss.
+On the server, both precisions made the requested edit, found and fixed the bug and returned the number hidden in the 60,429-token prompt. The edit and the number came with the same answer. The other replies were worded differently, and the module's reached its limit of 2,500 tokens because it wrote more tests. Four tasks are too few to rule out a small loss. The [25 graded repairs](experiments.md#qwen4-graded-repairs-with-8-bit-prompts) passed 22/25 twice in 8 bits against 20/25 twice in BF16: `retry`, `rounding`, `distribution` and `wallet` passed and `nibbles` and `quotient` failed.
 
 ## Muse Glimmer
 
