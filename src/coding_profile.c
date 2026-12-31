@@ -4,6 +4,7 @@
 #include "coding_profile.h"
 
 #include "cli.h"
+#include "model_dirs.h"
 #include "model_plan.h"
 #include "park_store.h"
 #include "program_path.h"
@@ -267,11 +268,31 @@ static json_t *read_profiles(void) {
   return profiles;
 }
 
+// What differs between a calibrated plan and the same plan made today, or NULL
+// when it could not be made.
+static void explain_stale(const char *model, const json_t *was, const json_t *now) {
+  static const struct {
+    const char *key, *what;
+  } parts[] = {{"engine", "quench-server"}, {"shaders", "the shaders"}, {"suite", "the repair tasks"},
+               {"gpu", "the GPU"}, {"memory", "the memory size"}};
+  char name[PATH_MAX];
+  qd_model_name(model, name, sizeof name);
+  fprintf(stderr, "The calibrated plan for %s no longer applies. ", name);
+  int n = 0;
+  for (size_t i = 0; now && i < sizeof parts / sizeof *parts; ++i)
+    if (!json_equal(json_object_get(was, parts[i].key), json_object_get(now, parts[i].key)))
+      fprintf(stderr, "%s%s", n++ ? ", " : "Changed since: ", parts[i].what);
+  // The key also covers the shader file, so it says something only on its own.
+  fputs(n ? ".\n" : now ? "Its model, draft or macOS changed.\n"
+                        : "Its files are gone or it no longer fits.\n", stderr);
+}
+
 int qd_coding_select(uint32_t capacity, int recommend, int serve, const char *port) {
   json_t *profiles = read_profiles(), *entry;
   machine m;
   choice best = {0};
-  double score = 0;
+  double score = 0, stale_score = 0;
+  json_t *stale = NULL, *stale_now = NULL;
   json_int_t peak = 0, tokens = 0;
   if (json_array_size(profiles) && !probe(&m)) {
     size_t i;
@@ -291,23 +312,33 @@ int qd_coding_select(uint32_t capacity, int recommend, int serve, const char *po
           cap < 4096 || cap >= UINT32_MAX || (capacity && cap != capacity))
         continue;
       choice c = {0};
-      if (prepare(&m, &c, model, (uint32_t)cap, reasoning, draft, (uint32_t)rows, 0, &fresh))
-        continue;
-      if (json_equal(record, fresh)) {
+      int failed = prepare(&m, &c, model, (uint32_t)cap, reasoning, draft, (uint32_t)rows, 0, &fresh);
+      if (failed > 1)
+        continue; // not a plan this build could have written
+      if (!failed && json_equal(record, fresh)) {
         best = c;
         score = seconds;
         peak = bytes;
         tokens = count;
+      } else if (!stale_score || seconds < stale_score) {
+        stale_score = seconds;
+        stale = record;
+        json_decref(stale_now);
+        stale_now = json_incref(fresh);
       }
       json_decref(fresh);
     }
   }
-  json_decref(profiles);
   if (!score) {
-    fputs("No current coding profile fits. Calibrate an installed model with "
-          "tools/calibrate_coding.py MODEL --capacity N.\n", stderr);
-    return 1;
+    if (stale)
+      explain_stale(json_string_value(json_object_get(stale, "model")), stale, stale_now);
+    else
+      fputs("No calibrated coding plan for this Mac.\n", stderr);
   }
+  json_decref(stale_now);
+  json_decref(profiles);
+  if (!score)
+    return -1;
   const char *args[24];
   command(&m, &best, port, args);
   fprintf(recommend ? stdout : stderr,
