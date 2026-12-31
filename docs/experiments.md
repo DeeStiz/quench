@@ -24,7 +24,39 @@ GPU seconds for that prompt with `quench-generate --profile-prefill`, one operat
 - **A model that amplifies rounding.** One FP32 rounding step added to one sum moved the scores as far as every 8-bit kernel together. Bit parity between two prompt paths says little about accuracy here, and a mean KL near 0.015 is this model's own noise. Compare a candidate with that floor and not with zero.
 - **Compiler bug on macOS 27.3.** A `continue` for rows past the end inside `hc_up_int8`'s loop corrupted the sums of other rows and gave nonfinite scores. Clamping the row number instead is right, and faster.
 - **Dropped, slower or no gain:** weight offsets as a separate product, 128 by 64 tiles, 32 by 32 and 64 by 32 tiles, loading a dense tile's tables one group ahead, starting several products before folding them, and Glimmer's staged group-64 kernel (47 TFLOPS). One fold for each 256 inputs was faster, at 0.66 ms against 0.83 for the largest projection, but needs weights rounded again to one scale.
-- **Not tried:** keeping the products' tables. They take 0.25 s of a 60K prompt to make and would hold about 300 MB.
+
+### After the 8-bit kernels
+
+December 30 and 31, 2026, on the oQ4 file with 8-bit prompts.
+
+**Heat hid the size of the gap.** A 2,048-token chunk takes about 265 ms on a cool GPU and 345 ms after 15 to 60 s of steady work, while macOS still reports thermal state 0. Compare engines from equally cool starts. With 40 s of rest before every prompt and mirrored orders, a 60,433-token prompt got its first token after ([data](../benchmarks/qwen4-long-prompts-2026-12-31.csv), series `race` and `race-ahead`):
+
+| Window | Engine | Four prompts | Mean |
+| --- | --- | ---: | ---: |
+| First | Quench at [`7fb9c29d`](https://github.com/DeeStiz/quench/commit/7fb9c29d), `--prefill int8` | 9.01, 9.28, 8.92, 9.04 s | 9.06 s |
+| First | Splash 1.9.3 | 6.98, 6.80, 7.05, 6.74 s | 6.89 s |
+| Second | Quench, reading ahead as described below | 8.00, 8.19, 7.88, 7.91 s | 7.99 s |
+| Second | Splash 1.9.3 | 6.96, 6.71, 6.86, 6.70 s | 6.81 s |
+
+Splash still starts 1.2 s sooner. The two windows are not a paired comparison of the two Quench builds. The one below is, and it shows a smaller gain.
+
+**Kept: reading ahead across save points.** The server stops a prompt every 8,192 tokens to save the conversation. The GPU then waited 45 to 92 ms for the next chunk's n-gram rows, and another 49 to 88 ms whenever the attention caches grew. The last chunk before a stop now starts reading those rows while the GPU works, the caches get the memory for the whole prompt during its first chunk, and a save point no longer computes scores that nobody reads. The wait at a save point is now about 10 ms. With 12 s of rest, a fresh engine for every prompt and four rounds in rotating order, the first token of 60,337 came after (series `builds`):
+
+| Build | Four rounds | Mean |
+| --- | ---: | ---: |
+| `7fb9c29d` | 8.33, 8.39, 8.44, 8.29 s | 8.36 s |
+| Reading ahead | 8.14, 8.36, 8.24, 8.29 s | 8.26 s |
+| Reading ahead, kept tables and four-wide kernels | 8.29, 8.36, 8.16, 8.16 s | 8.24 s |
+
+That is 0.10 s on average, and one of the four rounds showed no gain. The waits were longer in the server after 40 s of rest, which may be why the race moved more. Tokens and draft counts were the same as before in BF16 and 8 bits, with DFlash2 and with MTP drafts.
+
+**Dropped:**
+
+- **Keeping the weight tables.** Every chunk makes the scales, biases and sums of its 8-bit products again. Making them once, in 16 bits instead of 32 and with the same bits in the result, saved 0.24 s of GPU time, but the products then took 0.14 s longer, probably because they read them from memory. The whole prompt showed no gain over reading ahead alone, for 140 MiB more memory.
+- **Four values to a thread** in `causal_conv` and `moe_scatter`, with the same bits. The first fell from 0.16 to 0.11 s of a prompt and the second stayed at 0.22. Neither showed in the whole prompt.
+- **Two prompt rows in one attention tile.** `attention_selected_fast` fills 8 of the 16 query rows of a matrix tile. A kernel that merged the blocks two neighbouring rows had picked was correct, and 1.8 to 3.2 times as fast on random picks. On the real model two rows need 696 blocks together against 512 for one, so attention took 1.33 s instead of 1.18 in 8 bits and 1.22 instead of 1.00 in BF16, plus 0.06 s of merging.
+- **Chunks of 4,096 tokens.** The engine refuses them, and an earlier trial was slower and changed output.
+- **`QUENCH_GROWING_KV=off`.** 8.41 s against 8.40.
 
 ## Coding requests on Quench, Splash and oMLX
 
@@ -49,7 +81,7 @@ oMLX was short of memory and read the n-gram table from the SSD.
 | Splash, oQ4 | 255, 267 | 647, 677 | 196, 200 | 185, 238 | 10.5, 10.2 s |
 | Splash, 4-bit | 355, 340 | 869, 780 | 302, 301 | 253, 249 | 7.5, 8.9 s |
 
-Splash is fastest on the plain 4-bit file and Quench on oQ4. Quench read every long prompt later. With [8-bit prompts](#qwen4-prompts-on-8-bit-inputs) it now needs 10.1 to 10.2 s for the longest one on oQ4, against 8.8 to 10.5 for Splash across the two windows.
+Splash is fastest on the plain 4-bit file and Quench on oQ4. Quench read every long prompt later. [8-bit prompts](#after-the-8-bit-kernels) narrow that gap, which is larger than these warm runs suggest.
 
 ## LastKV and LEND
 

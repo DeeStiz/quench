@@ -96,6 +96,10 @@ struct qd_decoder {
 #endif
   int reading;
   volatile int read_status;
+  // qd_decoder_prefill_ahead and _drop: the chunk after the next call's last one, and
+  // the one that is being read into a row buffer for the call after it.
+  const uint32_t *ahead_ids, *primed_ids;
+  uint32_t ahead_rows, primed_rows, primed_at, primed_slot, prompt_end;
   int broken; // a submission failed; GPU state may be partial
   qd_op *ops;
   uint8_t plan[MAX_OPS];

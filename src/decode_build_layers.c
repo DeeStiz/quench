@@ -945,7 +945,7 @@ void qd_db_append_rows(qd_model *m, const attention *a, uint32_t k,
                         uint32_t start, uint32_t rows, uint32_t stride) {
   if (m->exl3)
     stride = 640;
-  if (m->reserve && m->reserve(m->reserve_ctx, start + rows)) {
+  if (qd_model_grow(m, start + rows)) {
     qd_db_fail(m, "no memory for position %u of the conversation", start + rows);
     return;
   }
@@ -2109,6 +2109,10 @@ int qd_model_max_rows(qd_model *m, uint32_t rows) {
 }
 
 uint32_t qd_model_capacity(const qd_model *m) { return m->capacity; }
+int qd_model_grow(qd_model *m, uint32_t end) {
+  return m->reserve ? m->reserve(m->reserve_ctx, end) : 0;
+}
+
 void qd_model_reserve(qd_model *m, int (*fn)(void *ctx, uint32_t end), void *ctx) {
   m->reserve = fn;
   m->reserve_ctx = ctx;

@@ -913,6 +913,18 @@ void qd_decoder_prefill_progress(
 
 int qd_decoder_was_cancelled(const qd_decoder *d) { return d->cancelled; }
 
+void qd_decoder_prefill_ahead(qd_decoder *d, const uint32_t *ids, uint32_t rows, uint32_t end) {
+  d->prompt_end = end;
+  d->ahead_ids = ids;
+  d->ahead_rows = rows;
+}
+
+void qd_decoder_prefill_drop(qd_decoder *d) {
+  if (d->primed_rows)
+    qd_dl_ple_finish(d);
+  d->primed_rows = d->ahead_rows = d->prompt_end = 0;
+}
+
 int qd_decoder_prefill(qd_decoder *d, const uint32_t *ids, uint32_t count,
                        const uint32_t *chunks, uint32_t chunk_count,
                        uint32_t *next, uint16_t *hidden, double *seconds) {
@@ -944,17 +956,28 @@ int qd_decoder_prefill(qd_decoder *d, const uint32_t *ids, uint32_t count,
   if (d->carry && d->mtp && prime_head(d, d->carry_hidden, ids, 1))
     return -1;
   d->carry = 0;
-  int overlap_ple = !d->kv_store && d->has_packed_alt && chunk_count > 1 && !stage_profiling() &&
+  int overlap_ple = !d->kv_store && d->has_packed_alt && !stage_profiling() &&
                     !d->in_flight_count && !stage_slots_busy();
+  // The previous call may have started on this one's first rows.
+  int primed = overlap_ple && d->primed_rows == chunks[0] && d->primed_ids == ids &&
+               d->primed_at == d->position;
+  if (d->primed_rows && !primed)
+    qd_dl_ple_finish(d);
+  d->primed_rows = 0;
+  const uint32_t *ahead_ids = d->ahead_ids;
+  uint32_t ahead_rows = overlap_ple ? d->ahead_rows : 0, slot = primed ? d->primed_slot : 0;
+  d->ahead_rows = 0;
+  overlap_ple = overlap_ple && (chunk_count > 1 || primed || ahead_rows);
   uint32_t done = 0, rows = 0;
-  if (overlap_ple && (qd_dl_ple_plan(d, ids, chunks[0]) || ple_start_into(d, d->packed)))
+  if (overlap_ple && !primed &&
+      (qd_dl_ple_plan(d, ids, chunks[0]) || ple_start_into(d, d->packed)))
     return -1;
   for (uint32_t c = 0; c < chunk_count; ++c, done += rows) {
     rows = chunks[c];
     const uint32_t *tokens = ids + done;
     int last = c + 1 == chunk_count;
     double t0 = qd_dl_now();
-    uint32_t pbuf = overlap_ple ? (c & 1u) : 0u;
+    uint32_t pbuf = overlap_ple ? ((slot + c) & 1u) : 0u;
     qd_model_ple_slot(d->model, pbuf);
     if (!overlap_ple && (qd_dl_ple_plan(d, tokens, rows) || qd_dl_ple_start(d))) {
       qd_model_ple_slot(d->model, 0);
@@ -1004,18 +1027,24 @@ int qd_decoder_prefill(qd_decoder *d, const uint32_t *ids, uint32_t count,
           qd_dl_fail(d, "cannot submit prefill chunk");
         return -1;
       }
-      // Overlap chunk c+1's PLE gather with chunk c executing on the GPU.
-      if (!last) {
+      // Overlap the next chunk's PLE gather with chunk c executing on the GPU.
+      const uint32_t *next_ids = last ? ahead_ids : ids + done + rows;
+      uint32_t next_rows = last ? ahead_rows : chunks[c + 1];
+      if (next_rows) {
         uint32_t next_hist[2] = {d->history[0], d->history[1]};
         qd_dl_advance_history(d, next_hist, tokens, rows);
         uint32_t next_buf = (1u - pbuf) ? d->packed_alt : d->packed;
-        if (ple_plan_from(d, next_hist, ids + done + rows, chunks[c + 1]) ||
+        if (ple_plan_from(d, next_hist, next_ids, next_rows) ||
             ple_start_into(d, next_buf)) {
           stage_wait_slot(0);
           qd_model_ple_slot(d->model, 0);
           return -1;
         }
       }
+      // A step that needs memory which is missing now reports it.
+      if (d->prompt_end)
+        (void)qd_model_grow(d->model, d->prompt_end);
+      d->prompt_end = 0;
       if (qd_dl_finish_slot(d, 0)) {
         qd_dl_ple_finish(d);
         qd_model_ple_slot(d->model, 0);
@@ -1098,6 +1127,12 @@ int qd_decoder_prefill(qd_decoder *d, const uint32_t *ids, uint32_t count,
       qd_model_ple_slot(d->model, 0);
       return status;
     }
+  }
+  if (ahead_rows) {
+    d->primed_ids = ahead_ids;
+    d->primed_rows = ahead_rows;
+    d->primed_at = d->position;
+    d->primed_slot = (slot + chunk_count) & 1u;
   }
   qd_model_ple_slot(d->model, 0);
   return 0;

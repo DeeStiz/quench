@@ -157,6 +157,15 @@ def main() -> int:
               f"source {px['source']} reused {px['reused']} first_id {px['first_id_s']:.2f} s park {px['park_s']:.3f} s")
         same("parked save point matches a fresh prompt", px, fx)
         s.close()
+        # Rows after a save point are read ahead. Stop there, so nothing uses them.
+        s = Engine(cli, model, metallib, 65536, chunk, park=4, park_bytes=4 << 30)
+        stopped = s.run(L, 8, True, cancel_at=8192)
+        check("cancelled at a save point", stopped["progress"][-1:] == [8192] and not stopped["out"],
+              f"progress {stopped['progress']}")
+        same("another prompt after that", s.run(B, 48, True), ref["B"][0])
+        s.run(L, 8, True, cancel_at=8192)
+        same("a prompt with the same start after that", s.run(X, 32, True), fx)
+        s.close()
         print(f"     save point prompts: L {len(L)}, X {len(X)} IDs")
 
     print(f"{failures} failures")
