@@ -20,8 +20,9 @@ The [README](../README.md#measured-performance) has one table of headline speeds
 
 | Question | Report |
 | --- | --- |
-| How long does it take to plan the model catalog? | [Five memory budgets](experiments.md#planning-a-catalog-with-gemma-4-companions) |
+| How long does it take to plan the model catalog? | [Revised reader at 32 and 48 GiB](experiments.md#planning-a-catalog-with-gemma-4-companions) and [earlier runs at five limits](performance-trials.md#catalog-discovery) |
 | Which recent tests matched all output IDs? | [December 28–31 results and limits](benchmarks.md#recent-results) |
+| How did the next-release prototypes compare with 0.5.0? | [Paired measurements and exclusions](performance-trials.md), [decisions](experiments.md#performance-trials-after-050) |
 | How much time did each successful repair take? | [Three larger models](experiments.md#graded-repairs-on-larger-models), [Glimmer calibration](experiments.md#local-coding-calibration) and [Qwen3.5 regression runs](experiments.md#coding-regressions-and-prompt-reuse) |
 | What changed when a client reordered its tools? | [Four repeated reads](experiments.md#file-reads-with-a-changing-catalog) |
 | How do the chat models compare on one prompt, and with mlx-lm? | [Seven models on 4,096 tokens](experiments.md#december-22-2026-seven-models-on-one-4096-token-prompt) |
@@ -101,6 +102,36 @@ This is the only list of open work. When an item ships or is dropped, delete it 
 
 ### Speed
 
+#### Performance work after 0.5.0
+
+The [catalog and layout improvements](experiments.md#planning-a-catalog-with-gemma-4-companions)
+and [stream comparison tool](../tools/stream_compare.py) are in the tree.
+The [inference trials](performance-trials.md) remain experimental. Use
+the same pinned inputs on both sides when resuming.
+
+- **95B on SSD.** Compare every score row and graded coding, reasoning
+  and multi-turn tool results. Run the independent SSD guard and verify
+  generation on the other layouts. Time the faster CPU slot lookup in
+  the actual engine, separately from packing.
+- **Planning and tokenization.** Check the revised GGUF reader at the
+  remaining catalog budgets. Isolate the word scanner against the
+  simpler cache at nominal temperature. Keep the slower tool input.
+- **Context memory and attention.** Retest the smaller initial mapping,
+  close cost and parked restores. Verify retrieval at 8K, 32K, 64K and
+  supported 128K lengths. Check the reduction and paired-head kernels
+  in models before changing device selection. Collect independent
+  [hardware reports](testing-other-macs.md) for other chips and RAM sizes.
+- **Prompt reuse and generation.** Match cold and resumed Glimmer
+  prefixes before timing. Repeat GGUF Gemma and Glimmer projection
+  tests with full requests. Check the Qwen4 and resident NemoChonk
+  prototypes below against their plain and current draft paths.
+- **Integration.** Rerun the retained changes together against 0.5.0.
+  Check exact output and the task scores independently. Keep changes
+  with mismatches, incomplete controls or only isolated speedups out
+  of the defaults.
+
+#### Other speed work
+
 - **Qwen3.5 prefill.** [The 35B now starts sooner than mlx-lm](experiments.md#qwen35-gateddeltanet-prefill) on the 512 to 4,096-ID rename prompts. [Dense 4B](experiments.md#dense-qwen35-4b-prompts) trailed mlx-lm by 24 ms to the first ID at 2,048 inputs. [Unpacking pairs of codes](experiments.md#unpacking-weights-for-prompt-tiles) saved about 1% at that length on both models. Recheck against mlx-lm after the next projection change. For the 35B, measure the routed projections and shared expert separately on longer histories and other prompts.
 - **GLM-4.7-Flash prompts.** They [take half the time they did](experiments.md#december-23-2026-faster-glm-prompts), and now start sooner than in mlx-lm. Attention still grows with the square of the length. Profile a chunk by kernel before trying more.
 - **Qwen4 passes, against Splash.** On the same weights and draft, [Splash 1.9.1](experiments.md#december-22-2026-splash-on-the-same-qwen4-coding-requests) wrote 1.4 to 2.2 times as fast, mostly because a pass takes it 12 to 13 ms and Quench 20 to 21. Each extra row costs Quench more: 12.8 ms at three rows and 20.0 at eight with [oQ4](experiments.md#december-21-2026-qwen4-hyper-connection-kernels-and-draft-width), against 9.2 and 12.3. [Matrix units from seven rows](experiments.md#december-22-2026-matrix-units-for-qwen4-from-seven-rows) since took 7 to 11% off eight-row passes, and [fused 4-bit shared experts](experiments.md#december-23-2026-fused-4-bit-shared-expert-kernels-for-qwen4) raised `4bit-text` coding throughput by 23 to 65%. A [profile of whole passes](experiments.md#december-22-2026-qwen4-graph-replay-and-a-full-verification-profile) found no single large cost in the rest. [Two-step hyper-connections](experiments.md#december-22-2026-two-step-hyper-connections-for-qwen4), scalar-norm hyper-connections, and 3-to-8-row routed-expert deduplication were not faster; routed-expert deduplication saved 13% at 16 rows. [Sixteen-row verification](experiments.md#sixteen-row-qwen4-verification) reduced pass time with fused expert tiles, but lost to stock and changed two outputs. Check short-context arithmetic against stock before revisiting wider drafts. Derive any change from our own profile, not from Splash's code.
@@ -109,14 +140,14 @@ This is the only list of open work. When an item ships or is dropped, delete it 
 - **Qwen4 kernels.** [Hot verification kernel improvements](experiments.md#qwen4-verify-kernels-and-tg-staged--group-64-int8-prefill) (bit-exact unpack, parallel `R >= 3` hyper-connection rows and hoisted shared-expert unpack) gained 3 to 4% on MTP/DFlash2 decode and 14% on prefill. [Unpacking two Q4 codes at a time](experiments.md#unpacking-routed-q4-weights) saved 1 to 1.5% of decode time with MTP and DFlash2. [Pairing two expert products](experiments.md#qwen4-experts-at-one-and-two-rows) saved 7.65% on the isolated one-row projection and 0.13% on plain decode. [Keeping the first expert’s two outputs in registers](experiments.md#qwen4-parallel-expert-down-in-default-mtp) gained 0.66% on non-copy prompts with default depth-two MTP. [Three- and four-row changes](experiments.md#qwen4-projections-at-three-and-four-rows) depended on launch order. The 8-bit projections and the 4-bit expert products take the most time in both decode (`Q1`) and prefill (`Q3`, [per-dispatch profile](archive/engine-audit.md#prefill-profile)). Six prefill trials moved a 65,536-ID request by 0–3% each, so this needs a new idea. Retest full output IDs, attention boundaries, tool latency and copy throughput.
 - **Qwen4 long prompts.** With [8-bit prompts](int8-prefill.md#qwen4), off by default, a 60,433-token request starts after 8.0 s from a cool GPU, and [Splash 1.9.3](experiments.md#after-the-8-bit-kernels) needs 6.8 on the same file. The GPU now waits little, so the rest is kernel time: 2.7 s of dense 8-bit products, 1.9 s of experts and 1.0 s of selected attention. One scale for each 256 weights made the largest dense product about 20% faster, but needs a second, requantized copy of the dense weights, near 1.8 GB. Attention could multiply 8-bit keys and queries, which needs a new KV format. Before making 8-bit prompts the default, repeat the 25 repairs, and check a GGUF file on longer text.
 - **Qwen4 drafts after long prompts.** [LEND](experiments.md#lastkv-and-lend) plans a Qwen4 drafter that also reads older text. Test it when it is released.
-- **Qwen4 reuse on short prompts.** With greedy requests, a DFlash2 draft and `--early-prefix-mark`, Qwen4 reads the whole prompt again until it passes 2,048 tokens ([25 repairs](experiments.md#graded-repairs-on-larger-models), first token after 0.12–0.41 s). Measure what resuming from the last prompt saves and which output IDs change.
+- **Qwen4 reuse on short prompts.** With greedy requests, a DFlash2 draft and `--early-prefix-mark`, Qwen4 reads the whole prompt again until it passes 2,048 tokens ([25 repairs](experiments.md#graded-repairs-on-larger-models), first token after 0.12–0.41 s). Compare the shorter checkpoint boundaries with a fresh run at the same chunk size, then compare all repair grades and IDs with the shipping default.
 - **Qwen4 settings when warm.** Chunk size and row limits were chosen from cooled launches. Uncooled 65,536-ID runs took up to 23 s against 11.5 s cooled ([intermediate chunks](archive/adapter-qualification.md#qwen4-intermediate-prefill-chunks)). Check that the same settings win at fair thermal state.
 - **Qwen4 decode after large chunks.** Plain decode ran at 83–86 IDs/s after 512- and 2,048-row chunks and 91–93 after 8-row chunks, in different thermal states ([report](native-engine.md#in-the-engine)). Repeat it cooled before treating it as real.
 - **Muse Glimmer 8-bit prompts (`G2`).** `--prefill int8` is [an option](int8-prefill.md) that starts replies to long prompts about 1.4 to 1.5 times sooner on INT4 (plus a further 1.06× from [TG-staged scales](experiments.md#qwen4-verify-kernels-and-tg-staged--group-64-int8-prefill)), with scores 0.45% worse on four replies. Opt-in `--prefill int8` also covers MLX group-64 4-bit and 8-bit matrices (`0.98×` on mixed-width Quench4, where 5/6-bit layers fall back to BF16). Before making it the default on INT4, repeat the 24 [evaluation tasks](muse-glimmer-engines.md#completed-tasks) and an OpenCode session on it.
 - **Muse Glimmer long histories (`G6`).** The 4,000-unit preview and opt-in `QUENCH_STABLE_READS=1` hook are shipped ([details](muse-glimmer.md#optional-opencode-context-hook)); replay both [preview policies](muse-glimmer-engines.md#keeping-long-histories-stable) on the same 30 requests and check tool accuracy before making stable reads the default.
 - **Muse Glimmer reasoning drafts.** Reasoning accepts fewer drafts than tool calls: 1,219 of 1,870 reached slots against 1,198 of 1,253 ([assisted path](muse-glimmer.md#checking-the-assisted-path-on-opencode)). Try a separate confidence threshold for reasoning.
 - **Mistral 5 NemoChonk (`O1`).** Decode speed is [steady between launches](experiments.md#december-26-2026-nemochonk-drafts-past-2048-positions) now. Check the separate matrix-unit **projection** trial on a near tie against the CPU oracle. Those tiles are over twice as fast as the [row kernels](experiments.md#december-19-2026-projections-with-the-row-kernels-bits) but changed an output ID.
-- **NemoChonk copies, then its head.** `--nemo-mtp` turns copied drafts off. Propose a copy when one is found and use the [MTP head](experiments.md#mtp-drafts-from-nemochonks-own-head) otherwise. One draft suits prose and two suit code, so choose the number from what was accepted.
+- **NemoChonk copies, then its head.** `--nemo-mtp` turns copied drafts off. Test the resident prototype that proposes a long copy when available and uses the [MTP head](experiments.md#mtp-drafts-from-nemochonks-own-head) otherwise. Compare depths one through three, acceptance, paused state and copied tokens on prose and code.
 - **Nemotron-H past 140,000 IDs.** Lightning goes from 127 IDs/s at 8,148 IDs to 40 at 262,092. Profile a decode step at both lengths, cooled, to see [how much of that is attention](experiments.md#december-23-2026-ideas-from-three-long-context-papers) before trying to read fewer keys.
 - **Gemma 4 decode kernels (`O8`).** They [missed two accuracy limits](experiments.md#december-22-2026-gemma-4-decode-kernels) on raw text and shipped as an exception. [Twelve further texts](experiments.md#gemma-4-on-twelve-fixed-continuations) gave mixed results. Trace the four clear choices the decode kernels lost before changing how they round. They now cover 3, 4, 5, 6 and 8-bit files as well as [fused 26B-A4B MoE decode](experiments.md#mlxgguf-formats-gemma-4-moe-fused-decode-qwen38-dflash2-nax-verify-and-parallel-gguf-load) (`128.1 -> 152.9` tok/s). Time copied drafts on them.
 - **Inkling-2 and Nemotron-H decode steps.** One-token steps of [Qwen3.5](experiments.md#december-22-2026-qwen35-decode-kernels) and [Gemma 4](experiments.md#december-22-2026-gemma-4-decode-kernels) got faster when the projections took over the norm and the residual add. Both of these families still run several of those as kernels of their own. Profile a step first.
