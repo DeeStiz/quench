@@ -1,10 +1,10 @@
 # Prompt processing with 8-bit inputs
 
-`--prefill int8` rounds the inputs of a model's large matrix products to 8-bit integers while it reads a prompt. The M5's matrix units multiply small integers about twice as fast as BF16, so the first token of a long prompt comes sooner. The weights keep their stored 4-bit codes. Generated tokens, draft checks and the [assistant](muse-glimmer.md) stay in BF16.
+`--prefill int8` rounds the inputs of a model's large matrix products to 8-bit integers while it reads a prompt. The M5's matrix units multiply small integers about twice as fast as BF16, so the first token of a long prompt comes sooner. The weights keep their stored 4-bit or 8-bit codes. Generated tokens, draft checks and draft models stay in BF16.
 
-This changes precision. A reply can differ from the BF16 one, so read [quality](#quality) before turning it on.
+[Qwen4](#qwen4) and [Muse Glimmer](#muse-glimmer) have it.
 
-Muse Glimmer's packed INT4 checkpoint has it today. Meta trained that file for INT4 weights with INT8 activations: `qat_quantization_spec.json` describes the rounding, and the model card names the M5 as its target. [MLX conversions](muse-glimmer.md#mlx-affine-checkpoints) with group-64 4-bit or 8-bit weights also accept opt-in `--prefill int8` using block-64 asymmetric packing (`int8_pack_g64`, `int8_affine_q4_g64[_swiglu][_f16]`, `int8_affine_q8_g64[_f16]`); 3-bit, 5-bit, 6-bit and non-g64 matrices fall back to BF16.
+This changes precision. A reply can differ from the BF16 one, so read how it scored on [Qwen4](#qwen4s-accuracy) or [Glimmer](#quality) before turning it on.
 
 ## Turning it on
 
@@ -23,7 +23,58 @@ Pass `--prefill` to `quench-server`, `quench serve`, `quench-generate` or `quenc
 
 `auto` waits for macOS 27 because no Mac with macOS 26 was available to run the kernels. They compile for Metal 4.0 and macOS 26.2, the oldest system Quench supports, so `int8` uses them there when asked.
 
-## How it works
+## Qwen4
+
+MLX checkpoints with 8-bit dense weights and 4-bit experts in groups of 64 use it everywhere, such as the oQ4 files. In GGUF files the experts stay in BF16 and the rest changes. EXL3 and trellis files keep BF16 throughout, and so does a file whose hyper-connections use another group size. The server then says `bf16`.
+
+On the 48 GiB M5 Max with macOS 27.3, December 30, 2026, a server with the oQ4 model, the r12 DFlash2 draft and bulk copies answered the same greedy requests twice with each precision ([data](../benchmarks/qwen4-int8-prompts-2026-12-30.csv)). The order was BF16, 8-bit, 8-bit, BF16. The last run was warm, so compare runs 1 and 2 first.
+
+| Prompt | BF16, runs 1 and 4 | 8-bit, runs 2 and 3 |
+| ---: | ---: | ---: |
+| 1,996 tokens | 0.60 and 0.56 s | 0.34 and 0.36 s |
+| 14,620 tokens | 2.77 and 3.46 s | 2.21 and 2.27 s |
+| 60,429 tokens | 12.43 and 14.02 s | 10.12 and 10.22 s |
+
+Without the server and the draft, a 60,337-token prompt took 12.35 and 12.20 s in BF16 and 9.29 and 9.59 s in 8 bits. Planned scratch memory fell from 1.04 to 0.93 GiB. Writing speed does not change for the same text.
+
+### Qwen4's kernels
+
+In chunks of 64 tokens or more, four parts of each layer change. Shorter chunks, generated tokens and draft checks do not.
+
+| Part | Files | What changes |
+| --- | --- | --- |
+| Dense projections of attention, DeltaNet and the shared expert | `src/int8_direct.metal` | Inputs become codes from -127 to 127 with one step for each 64 values. The matrix units read the 8-bit weights straight from the mapped file. |
+| Routed experts | `src/int8_direct.metal` | The same codes, multiplied by the experts' 4-bit weights. |
+| Hyper-connections | `src/hyper_int8.metal` | The four normalized streams are stored as codes only, and rebuilt from the residual where the mix needs them. A third less memory is moved. |
+| DeltaNet's scan | `src/delta_blocks.metal` | Sixteen tokens at a time on the matrix units instead of one by one. The state stays in FP32. |
+
+The matrix units multiply signed by signed or unsigned by unsigned bytes. The 8-bit weights are unsigned, so their inputs are stored as `code + 128`, and a small table made for each product takes the surplus out again. Each group's sum is an exact integer. Steps and scales are applied in FP32 and the result is rounded to BF16 once.
+
+DeltaNet updates a 128 by 128 state for each head after every token. Within a block, `delta_blocks_solve` works out how much each token's update adds to what later tokens read, from the keys, queries and gates alone. `delta_blocks_scan` then reads the state once for the whole block and writes it back once.
+
+### Qwen4's accuracy
+
+The engine was fed the same tokens after a prompt read either way, and all vocabulary scores were compared at each position ([data](../benchmarks/qwen4-int8-accuracy-2026-12-30.csv)). Four texts are BF16's own greedy replies to chat prompts of 1,984 to 63,353 tokens. Five are real text and code that follows 3,000 to 30,000 tokens of the same file. Each has 128 positions.
+
+Any change of rounding moves this model's scores. To see how far, one BF16 kernel was changed to add a single FP32 rounding step to one sum. The 8-bit prompts moved the scores about as much:
+
+| All 1,152 positions | Mean negative log likelihood | Mean KL | Top choice changed |
+| --- | ---: | ---: | ---: |
+| BF16 | 0.8699 | | |
+| BF16 with one rounding step added | 0.8696 | 0.0143 | 40 |
+| 8-bit | 0.8771 | 0.0158 | 54 |
+
+- The 95% interval of the 8-bit difference is -0.003 to +0.019, which includes zero. On the five real texts the mean went from 1.3651 to 1.3659. BF16's own replies favour BF16, because each of their tokens was its top choice.
+- Each of the four parts alone moved the scores as far as all of them together (mean KL 0.016 to 0.020 on five of the texts). The errors do not add up.
+- On the published Q3_K GGUF file, 384 positions of three real texts gave the same mean KL, 0.0158. The likelihood was 0.017 worse with an interval of 0.001 to 0.036, so that file needs a longer check.
+
+On the server, both precisions made the requested edit, found and fixed the bug and returned the number hidden in the 60,429-token prompt. The edit and the number came with the same answer. The other replies were worded differently, and the module's reached its limit of 2,500 tokens because it wrote more tests. Four tasks are too few to rule out a small loss.
+
+## Muse Glimmer
+
+This section and the ones on its quality and speed are about Glimmer's packed INT4 checkpoint. Meta trained that file for INT4 weights with INT8 activations: `qat_quantization_spec.json` describes the rounding, and the model card names the M5 as its target. [MLX conversions](muse-glimmer.md#mlx-affine-checkpoints) with group-64 4-bit or 8-bit weights also accept opt-in `--prefill int8` using block-64 asymmetric packing (`int8_pack_g64`, `int8_affine_q4_g64[_swiglu][_f16]`, `int8_affine_q8_g64[_f16]`); 3-bit, 5-bit, 6-bit and non-g64 matrices fall back to BF16.
+
+### How it works
 
 `src/int8_prefill.c` chooses the precision and describes the dispatches. `src/int8_prefill.metal` has the kernels.
 
@@ -37,7 +88,7 @@ The gate and up projections of the feedforward block are two products. The secon
 
 Batches of fewer than 64 rows, and matrices whose sizes are not whole blocks and tiles, use the BF16 kernels.
 
-## Quality
+### Quality
 
 On the 48 GiB M5 Max with macOS 27.3, December 22, 2026. BF16 wrote 320 greedy tokens after each of four prompts of 1,978 to 13,426 tokens: an edit, a bug search, a test for that bug and a summary of a guide. Reading the prompts in 8 bits, the engine was then fed the same tokens, and the scores of all 202,048 vocabulary entries were compared at every position. Only the prompt differs, since both write replies in BF16.
 
@@ -55,7 +106,7 @@ Both precisions also ran the four requests of [`tools/coding_bench.py`](../tools
 
 The [first pilot](muse-glimmer-engines.md#int8-prefill-quality) used one step per token, which moved scores more (mean KL 0.0101 on another replay).
 
-## Speed
+### Speed
 
 Time to the first token on the same Mac, medians of three rounds of fresh processes that alternated the two precisions ([data](../benchmarks/glimmer-int8-prefill-2026-12-22.csv)):
 
@@ -68,7 +119,7 @@ On the server, one run each with the 8-bit one first, the bug search with 13,355
 
 At 2,048-token chunks the codes add 42 MB of scratch memory (208 to 250 MB).
 
-### Threadgroup-staged block-256 and MLX group-64 benchmarks
+#### Threadgroup-staged block-256 and MLX group-64 benchmarks
 
 Staging per-block weight scales/offsets and row quantization parameters into threadgroup memory (`tg_scale[2][64]`, `tg_offset[2][64]`, `tg_steps[2][64]`) eliminated repeated global scale loads inside the K loop while remaining bit-exact against scalar code. On the 48 GiB M5 Max (`int8_prefill_gpu_test --bench`, `m=2048`):
 
@@ -86,6 +137,9 @@ End-to-end 2,048-token prefill on `Muse-Glimmer-1.5-30B-INT4` (`--prefill int8`)
 - `make int8-prefill-test` checks which Macs take the path and the size of every dispatch, without a GPU.
 - `make muse-glimmer-config-test` checks each graph: every target projection from 64 rows up, one pack per input, buffers large enough, nothing in drafting.
 - `make int8-prefill-gpu-test` compares the kernels with scalar code on made-up data: each code and step exactly, and the products within the rounding of their FP32 sums. It needs the GPU to itself, so stop a running server first.
+- `make int8-direct-gpu-test` does the same for Qwen4's kernels, with partial tiles, weights at odd addresses and both group sizes. The projections must match scalar code bit for bit. The hyper-connections and the DeltaNet scan must stay within 1% of the exact result.
+- `make qwen4-graph-test` checks which operations a Qwen4 prompt chunk uses, without a GPU.
 - `make int8-prefill-engine-test MUSE_GLIMMER_MODEL=DIR` runs a real checkpoint on an M5 through every fallback in the table above, simulated, and checks what `quench-generate`, the server log and `/v1/models` report.
+- `STREAM_CLI_PREFILL=int8` runs the Qwen4 conversation tests with 8-bit prompts. Cancelling, resets, shared pages, parking, snapshots and draft acceptance passed on December 30. `tests/prefix_reuse_test.py` also asks a sum after a reply, at four prompt lengths. One of them failed, at 4,702 tokens: the continued conversation answered " what," and the fresh ones 144. BF16 answers " what?" there too, so that prompt has no clear answer. At the other three lengths the replies matched a prompt read one row at a time.
 - `tools/bench_prefill.py` times the first token of long prompts with both precisions, in alternating fresh processes.
 - To force a fallback on an M5, set `QUENCH_GPU_FAMILY=9` or `QUENCH_MACOS=26.2` ([hardware](hardware.md#simulating-an-older-gpu)).

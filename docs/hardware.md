@@ -91,7 +91,7 @@ The engine runs the same shader library on every accepted GPU. Three defaults we
 | [Qwen3.5 prefill](server-api.md#qwen35-prefill-route) | Matrix-unit kernels | Row kernels |
 | [Qwen4 checks of 7 or 8 drafted tokens](qwen4.md#checking-seven-or-eight-tokens) | Matrix-unit kernels | Row kernels |
 
-[8-bit prompt inputs](int8-prefill.md) are an option for Muse Glimmer. `--prefill auto` uses them on family 10 and up with macOS 27 or later (`int8_prefill` in `qd_gpu_support`), and an explicit `int8` also on macOS 26. Families 7–9 lack the integer matrix units and always keep BF16.
+[8-bit prompt inputs](int8-prefill.md) are an option for Qwen4 and Muse Glimmer. `--prefill auto` uses them on family 10 and up with macOS 27 or later (`int8_prefill` in `qd_gpu_support`), and an explicit `int8` also on macOS 26. Families 7–9 lack the integer matrix units and always keep BF16.
 
 All can be set explicitly on any chip (`--capacity`, `--chunk`, the other [tuning overrides](tuning.md), `QUENCH_QWEN35_PREFILL` and `QUENCH_QWEN4_VERIFY`). The planner follows the same rule, so `quench check` and the server agree on the default capacity. The suggested context goes past the family default for Qwen4 (262,144 positions), Inkling-2 and Nemotron-H (131,072 each) only from family 10 up, and only as far as it fits.
 
@@ -116,7 +116,7 @@ An M5 or M6 GPU runs `matmul2d` on matrix units. An M1 to M4 has none, so its sh
 | Qwen3.5, Qwen3.8 | `staged`, `layer_prefill`, `exl3` | Prompts, and 6–8-row DFlash2 verification on Qwen3.8 27B | [Row kernels](server-api.md#qwen35-prefill-route), the default below family 10 |
 | ACE-Music | `stages`, `audio_dsp` | Optional fast projections and convolutions | The default ones |
 | Nemotron Decision | `decision` | Every question on the GPU | [The CPU engine](decision.md) |
-| Qwen4 | `staged`, `stages`, `packed`, `ple`, `dense_attention`, `sparse`, `vocabulary`, `qwen4_tile`, `exl3` | Prompts, and on M5 and later checking 7 or 8 tokens at once | Up to 4 rows at a time |
+| Qwen4 | `staged`, `stages`, `packed`, `ple`, `dense_attention`, `sparse`, `vocabulary`, `qwen4_tile`, `exl3`, and `int8_direct`, `hyper_int8` and `delta_blocks` for [8-bit prompts](int8-prefill.md#qwen4) on an M5 | Prompts, and on M5 and later checking 7 or 8 tokens at once | Up to 4 rows at a time |
 | Qwen4-Exp | `staged`, `q4x_ops`, `sparse`, `dense_attention` | Prompts, and sparse attention in every step past 2,051 positions | Up to 8 rows at a time, none for sparse attention |
 | Nemotron-H | `staged`, `kv_attention` | Prompts | Up to 8 rows at a time |
 | Inkling-2 | `staged`, `kv_attention`, `inkling2`, `quant_decode` | Prompts, and the vocabulary projection of every token | Up to 8 rows at a time, none for the vocabulary |

@@ -12,6 +12,7 @@
 #include "dflash.h"
 #include "growing_kv.h"
 #include "hardware.h"
+#include "int8_prefill.h"
 #include "ple_layout.h"
 #include "stage_device.h"
 #include "turn_state.h"
@@ -275,12 +276,14 @@ static int setup(qd_engine *e, const char *directory, const char *metallib) {
   if (policy && policy->explain)
     fprintf(stderr, "quench: Qwen4, verifier %s (%s), depth %u, chunk %u, KV %s\n",
             route, choice.reason, o->depth, o->chunk, qd_kv_name(o->kv_cache_q4));
+  const int int8 = !o->masked_attention && device &&
+                   qd_int8_prefill((qd_prefill)o->prefill, device, NULL, 0);
   uint8_t disk_key[32] = {0};
   if (disk && q4_park_disk_key(directory, o->dflash_dir, metallib,
                                o->kv_cache_q4, o->depth, o->batch_verify,
                                o->vocab_limit, o->masked_attention,
                                o->prime_parts, o->short_chunk, o->capacity,
-                               o->chunk, route, disk_key))
+                               o->chunk, route, int8, disk_key))
     return fail(error, size, "cannot identify files for Qwen4 disk prefix reuse");
   qwen4_config *c = &e->config;
   if (qwen4_config_read(directory, c, error, size))
@@ -327,6 +330,7 @@ static int setup(qd_engine *e, const char *directory, const char *metallib) {
     const char *parts = getenv("QUENCH_PICKED_PARTS");
     qd_model_long_attention(e->model, parts ? (uint32_t)atoi(parts) : 32, 1);
     qd_model_fast_decode(e->model, 1);
+    qd_model_int8_prefill(e->model, int8);
     if (!qd_model_rows_mtp(e->model, route, o->depth, batch, o->kv_cache_q4))
       qd_model_matrix_verify(e->model, choice.selected == QD_VERIFY_MATRIX);
     if (o->kv_cache_q4)
@@ -389,7 +393,7 @@ static int setup(qd_engine *e, const char *directory, const char *metallib) {
     if (q4_park_disk_key(directory, o->dflash_dir, metallib, o->kv_cache_q4,
                          o->depth, o->batch_verify, o->vocab_limit,
                          o->masked_attention, o->prime_parts, o->short_chunk,
-                         o->capacity, o->chunk, route, check) ||
+                         o->capacity, o->chunk, route, int8, check) ||
         memcmp(check, disk_key, sizeof check))
       return fail(error, size, "cannot establish a stable Qwen4 prefix cache");
     if (e->park.disk_tokens) {
@@ -1308,6 +1312,10 @@ static uint32_t qwen4_shed(qd_adapter *a, int level, uint64_t *freed) {
 
 #undef qd_engine
 
+static const char *qwen4_prefill(const qd_adapter *a) {
+  return qd_model_has_int8_prefill(((const qwen4_engine *)a)->model) ? "int8" : "bf16";
+}
+
 const qd_adapter_ops qd_qwen4_adapter_ops = {
     .arch = QD_ARCH_QWEN4,
     .name = "qwen4",
@@ -1316,6 +1324,7 @@ const qd_adapter_ops qd_qwen4_adapter_ops = {
     .generate = qwen4_generate,
     .stream = qwen4_stream,
     .logits = qwen4_logits,
+    .prefill = qwen4_prefill,
     .capacity = qwen4_capacity,
     .warm = qwen4_warm,
     .error = qwen4_error,

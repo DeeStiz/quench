@@ -4,6 +4,7 @@ Changes in each release, newest first. The archives and their checksums are on t
 
 ## 0.5.0
 
+- **Faster long prompts on Qwen4, as an option.** On an M5, [`--prefill int8`](docs/int8-prefill.md#qwen4) reads prompts with 8-bit inputs. On a 48 GiB M5 Max, a 60,429-token prompt got its first token after 10.1 s instead of 12.4, and a 1,996-token one after 0.34 s instead of 0.60. It is off by default because it rounds differently.
 - **Qwen3.5 and Qwen3.8 prompt processing.** [GatedDeltaNet](docs/server-api.md#qwen35-text-chat) now handles eligible chunks from eight rows. On a 48 GiB M5 Max, [Qwen3.8 27B](docs/experiments.md#gateddeltanet-8-row-prefill-parallel-ple-copy-and-dropped-prefill-trials) returned its first token after 2,048 prompt tokens in 2.29 s, down from 2.43 s. All eight output IDs matched in both orders.
 - **NemoChonk attention.** [Tiled attention and FP8 index scoring](docs/nemochonk.md#sparse-attention-on-the-m5-max) share work across heads. On a 3,072-token prompt, one of 16 greedy tokens differed from the previous build.
 - **Gemma 4 and Qwen4-Exp.** [E2B and E4B](docs/google-models.md#e2b-and-e4b) copy long embedding batches in parallel on macOS. [Qwen4-Exp](docs/qwen4.md#qwen4-exp-qwen38-flash-next) combines two projections on short steps and shares the tiled attention kernel for BF16 KV. Its GPU checks used synthetic inputs.

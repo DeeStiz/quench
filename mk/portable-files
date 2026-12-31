@@ -623,6 +623,8 @@ tests/fit_draft_test.py
 tools/fit_draft.py
 tools/memory_probe.py
 tests/bench_prefill_test.py
+src/int8_direct.c
+src/int8_direct.h
 src/int8_prefill.c
 src/int8_prefill.h
 tests/int8_prefill_test.c

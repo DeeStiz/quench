@@ -231,6 +231,11 @@ class ServerPlan(unittest.TestCase):
         self.assertEqual((plan["capacity"], plan["action"], plan["verdict"]),
                          (65536, "warn", "does not fit"))
         self.assertLess(plan["max_capacity_tight"], 65536)
+        # 8-bit prompts keep codes where BF16 keeps whole normalized streams.
+        plain, coded = (cli(QWEN4, *big, "--prefill", p)["scratch"] for p in ("bf16", "int8"))
+        self.assertLess(coded, plain)
+        self.assertEqual(cli(QWEN4, "--memory-gib", 64, "--gpu-family", 9, "--prefill", "int8")["scratch"],
+                         cli(QWEN4, "--memory-gib", 64, "--gpu-family", 9)["scratch"])
         if Path(DFLASH, "config.json").exists():
             plan = cli(QWEN4, *big, "--kv-cache", "nvfp4", "--dflash", DFLASH, "--chunk", 2048)
             self.assertEqual((plan["capacity"], plan["drafts"]), (131072, "dflash2"))

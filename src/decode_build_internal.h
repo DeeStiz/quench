@@ -176,6 +176,8 @@ struct qd_model {
   int fast_decode;
   uint32_t resume_at; // Start of a split full-K prompt chunk, or zero.
   int resume_full_k;
+  // qd_model_int8_prefill: prompt chunks multiply 8-bit inputs.
+  int int8_prefill;
   // qd_model_matrix_verify: verify seven or more rows on the matrix units.
   int matrix_verify;
   int rows_mtp;  // Strict depth-two verification with corrected draft state.
@@ -270,6 +272,7 @@ uint32_t qd_db_linear_rows(qd_model *m, uint32_t x, const affine *a,
                            int window, uint32_t rows);
 uint32_t qd_db_linear_rows_nax(qd_model *m, uint32_t x, const affine *a,
                                int window, uint32_t rows, int nax);
+void qd_db_int8_weights(qd_model *m);
 uint32_t qd_db_linear_large(qd_model *m, uint32_t x, const affine *a,
                             uint32_t rows, int where);
 hyper_out qd_db_hyper_rows(qd_model *m, const hyper *h, uint32_t x,
